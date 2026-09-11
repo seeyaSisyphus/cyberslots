@@ -681,6 +681,8 @@ export const zh: MobileTranslations = {
     raceLaneLoadFailed: '执行过程加载失败',
     raceLaneViewAction: '查看执行过程 →',
     raceLaneRunningAction: '实时输出中 →',
+    raceWaitingOutput: '等待输出…',
+    raceNoOutput: '（无输出）',
     raceWinnerBadge: '已采纳',
     raceSectionRacers: '参赛选手',
     raceSectionExecution: '裁决与实施',

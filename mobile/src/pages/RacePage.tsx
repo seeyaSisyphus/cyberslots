@@ -1,14 +1,14 @@
 /**
  * RacePage — 手机端赛马页（实况 + 中止/继续 + 裁判决策闭环）。
- * 纵向阶段 stepper + 纵向角色 lane cards；点击 lane 打开直播内容 Sheet。
+ * 纵向阶段 stepper + 纵向角色 lane cards；点击 lane 打开执行过程抽屉（RaceLaneSheet，与主对话同一条渲染管线）。
  * judging 阶段经 RaceDecisionCard 完成采纳/批注/定稿（与桌面 JudgePanel 同语义）；
  * 产物正文（方案/反驳/最终方案）走 race.artifact 按需拉取，RaceArtifactSheet 查看。
  * 数据源 = race.list/race.get 投影 + race.messages 按需拉取（tail 窗口）；
  * race.updated 推送到达后 remoteStore 自动 refreshRaces；页面打开期 2.5s 轮询投影、
- * lane Sheet 打开期 2s 轮询该角色消息（低延迟链路下的近实时，关闭即停）。
+ * 执行过程抽屉打开期 2s 轮询该角色消息（低延迟链路下的近实时，关闭即停）。
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowUpRight, CircleAlert, MessageSquare, OctagonX, Play, RotateCcw, Scissors, SlidersHorizontal, Undo2, X } from 'lucide-react';
 
 import { useT } from '../i18n';
@@ -17,14 +17,14 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
-import { Sheet } from '../components/Sheet';
 import RaceArtifactSheet from '../components/RaceArtifactSheet';
+import RaceLaneSheet from '../components/RaceLaneSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
 import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
-import type { RemoteMessage, RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
+import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
 const STAGE_ORDER: RemoteRaceStage[] = [
   'planning',
@@ -73,28 +73,8 @@ function stageRank(stage: RemoteRaceStage): number {
   return Math.max(0, STAGE_ORDER.indexOf(stage));
 }
 
-
 function laneStatus(view: { finished: boolean; active: boolean; status?: string }, hasSession: boolean): 'running' | 'finished' | 'stopped' | 'waiting' {
   return mobileMemberStatus(view as never, hasSession);
-}
-
-function messageLine(m: RemoteMessage): { icon: string; text: string } {
-  switch (m.kind) {
-    case 'user':
-      return { icon: '↑', text: m.text };
-    case 'text':
-      return { icon: '✎', text: m.text };
-    case 'thinking':
-      return { icon: '💭', text: m.text };
-    case 'tool_call':
-      return { icon: '⚙', text: `${m.toolName ?? m.title}${m.durationMs != null ? ` · ${m.durationMs}ms` : ''}` };
-    case 'system':
-      return { icon: '·', text: m.text };
-    case 'turn_end':
-      return { icon: '✓', text: `${m.stopReason}${m.usage?.inputTokens != null ? ` · ↑${m.usage.inputTokens} ↓${m.usage.outputTokens ?? 0}` : ''}` };
-    default:
-      return { icon: '·', text: '' };
-  }
 }
 
 const RACER_LETTER: Partial<Record<RemoteRaceRole, 'A' | 'B' | 'C'>> = { racerA: 'A', racerB: 'B', racerC: 'C' };
@@ -152,42 +132,42 @@ function starPath(cx: number, cy: number, r: number): string {
   return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
 }
 
-/** 🪐 正在进行的环节：行星环绕天体引力轨道 Loading 效果 */
+/** 正在进行的环节：外侧金色引力星轨 + 三星芒环绕公转 Loading 动效（与首页同款） */
 function PlanetOrbit(): JSX.Element {
   return (
     <div className="pointer-events-none absolute -inset-2 flex items-center justify-center overflow-visible">
       <svg width="38" height="38" viewBox="0 0 38 38" fill="none" className="overflow-visible">
-        {/* 细腻金色引力轨道环 */}
+        {/* 淡淡的金色引力星轨 */}
         <circle
           cx="19"
           cy="19"
           r="16"
           stroke="var(--accent)"
           strokeWidth="0.8"
-          strokeDasharray="2 2.5"
-          opacity="0.38"
+          strokeDasharray="1.5 2.5"
+          opacity="0.35"
         />
-        {/* 顺时针公转行星系统 */}
+        {/* 顺时针公转星芒群 */}
         <g className="engine-orbit-ring" style={{ transformOrigin: '19px 19px' }}>
-          {/* 主行星 (12点方向)：带引力微晕与高光的核心天体 */}
-          <g>
-            <circle cx="19" cy="3" r="3.6" fill="var(--accent)" opacity="0.22" />
-            <circle cx="19" cy="3" r="2.2" fill="var(--brand-star, #cea54b)" />
-            <circle cx="18.3" cy="2.3" r="0.7" fill="#ffffff" opacity="0.85" />
-          </g>
-
-          {/* 次行星 (4点方向 120° 间距)：带微光的小行星 */}
-          <g>
-            <circle cx="32.86" cy="27" r="2.2" fill="var(--accent)" opacity="0.18" />
-            <circle cx="32.86" cy="27" r="1.5" fill="var(--brand-star, #cea54b)" />
-            <circle cx="32.4" cy="26.5" r="0.5" fill="#ffffff" opacity="0.8" />
-          </g>
-
-          {/* 伴星芒 (8点方向 240° 间距)：错峰脉冲星芒 */}
+          {/* 主星芒 (12点) */}
+          <path
+            className="brand-sparkle"
+            style={{ animationDelay: '0s' }}
+            d={starPath(19, 3, 2.8)}
+            fill="var(--brand-star, #cea54b)"
+          />
+          {/* 次星芒 (4点 120° 间距) */}
+          <path
+            className="brand-sparkle"
+            style={{ animationDelay: '-0.8s' }}
+            d={starPath(32.86, 27, 2.2)}
+            fill="var(--brand-star, #cea54b)"
+          />
+          {/* 伴星芒 (8点 240° 间距) */}
           <path
             className="brand-sparkle"
             style={{ animationDelay: '-0.4s' }}
-            d={starPath(5.14, 27, 2.0)}
+            d={starPath(5.14, 27, 1.8)}
             fill="var(--brand-star, #cea54b)"
           />
         </g>
@@ -269,10 +249,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const races = useRemoteStore((s) => s.races ?? []);
   const racesLoaded = useRemoteStore((s) => s.racesLoaded);
-  const raceMessages = useRemoteStore((s) => s.raceMessages);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const loadRace = useRemoteStore((s) => s.loadRace);
-  const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
   const stopRace = useRemoteStore((s) => s.stopRace);
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const eliminateRacer = useRemoteStore((s) => s.eliminateRacer);
@@ -334,14 +312,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     setArtifactKind(kind);
   };
 
-  const laneKey = laneRole ? `${raceId}:${laneRole}` : '';
-  const laneMessages = laneRole ? raceMessages[laneKey] ?? [] : [];
-  const laneBodyRef = useRef<HTMLDivElement>(null);
-  const lanePinRef = useRef(true);
-  const [laneLoading, setLaneLoading] = useState(false);
-  const [laneFailed, setLaneFailed] = useState(false);
-  const [laneReloadNonce, setLaneReloadNonce] = useState(0);
-
   // 页面打开期间投影轮询 2.5s（低延迟链路下近实时；race.updated 推送仍是主通道）。
   // 锁屏/切后台回前台时立即补拉，避免 iOS 挂起定时器造成短暂「不存在」空态。
   useEffect(() => {
@@ -365,46 +335,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     };
   }, [raceId, loadRace, refreshRaces]);
 
-  // lane 直播 Sheet 打开期间：该角色消息 tail 窗口 2s 轮询，关闭即停。
-  // 首次加载失败显示可重试错误态，不再把「请求失败」误显示成「等待中」。
-  useEffect(() => {
-    if (!laneRole) return;
-    let alive = true;
-    let hasLoaded = false;
-    setLaneLoading(true);
-    setLaneFailed(false);
-    const load = async (): Promise<void> => {
-      const ok = await loadRaceMessages(raceId, laneRole);
-      if (!alive) return;
-      if (ok) {
-        hasLoaded = true;
-        setLaneLoading(false);
-        setLaneFailed(false);
-      } else if (!hasLoaded) {
-        setLaneLoading(false);
-        setLaneFailed(true);
-      }
-    };
-    void load();
-    const timer = window.setInterval(() => void load(), 2000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, [raceId, laneRole, loadRaceMessages, laneReloadNonce]);
-
-  // 换 lane 时重置贴底跟随。
-  useEffect(() => {
-    lanePinRef.current = true;
-  }, [laneKey]);
-
-  // 直播贴底守卫：新消息到达且用户未上划时自动贴底；用户上划（距底 >40px）即解除。
-  useEffect(() => {
-    const el = laneBodyRef.current;
-    if (el && lanePinRef.current) el.scrollTop = el.scrollHeight;
-  }, [laneMessages]);
-
-  useBackIntercept(!!laneRole, () => setLaneRole(null), { modal: 'race-lane' });
   useBackIntercept(!!artifactKind, () => setArtifactKind(null), { modal: 'race-artifact' });
 
   // race 派生值：相关 hook 必须在 early return 之前无条件执行（React Hook 规则，否则 race 从
@@ -788,11 +718,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 return (
                   <div
                     key={role}
-                    onClick={() => {
-                      setLaneLoading(true);
-                      setLaneFailed(false);
-                      setLaneRole(role);
-                    }}
+                    onClick={() => setLaneRole(role)}
                     className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
                     style={{
                       borderColor: isWinner ? 'color-mix(in srgb, var(--accent) 30%, var(--line))' : 'var(--line)',
@@ -883,11 +809,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 return (
                   <div
                     key={role}
-                    onClick={() => {
-                      setLaneLoading(true);
-                      setLaneFailed(false);
-                      setLaneRole(role);
-                    }}
+                    onClick={() => setLaneRole(role)}
                     className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
                     style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
                   >
@@ -939,58 +861,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         <RaceStatsCard race={race} />
       </div>
 
-      {/* 单角色执行过程 Sheet */}
-      <Sheet open={!!laneRole} onClose={() => setLaneRole(null)} dock>
-        <div className="flex items-center justify-between px-4 pb-2 pt-3">
-          <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
-            {laneRole ? t(ROLE_KEYS[laneRole]) : ''} · {t('racePageLaneMessages')}
-          </span>
-          <button type="button" onClick={() => setLaneRole(null)} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }}>
-            ✕
-          </button>
-        </div>
-        <div
-          ref={laneBodyRef}
-          onScroll={(e) => {
-            const el = e.currentTarget;
-            lanePinRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-          }}
-          className="max-h-[70vh] overflow-y-auto px-3 py-2"
-        >
-          {laneMessages.length > 0 ? (
-            laneMessages.map((m, idx) => {
-              const line = messageLine(m);
-              if (!line.text) return null;
-              return (
-                <div key={`${m.id}-${idx}`} className="flex gap-2 border-b py-2 text-[12px]" style={{ borderColor: 'var(--line)' }}>
-                  <span className="w-5 shrink-0 text-center">{line.icon}</span>
-                  <span className="min-w-0 flex-1 whitespace-pre-wrap break-words" style={{ color: m.kind === 'tool_call' ? 'var(--ink-soft)' : 'var(--ink)' }}>
-                    {line.text}
-                  </span>
-                </div>
-              );
-            })
-          ) : laneLoading ? (
-            <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-              <BrandSpinner size={14} color="var(--accent)" /> {t('racePageLaneMessages')}…
-            </div>
-          ) : laneFailed ? (
-            <div className="flex flex-col items-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-              <span>{t('raceLaneLoadFailed')}</span>
-              <button
-                type="button"
-                onClick={() => setLaneReloadNonce((n) => n + 1)}
-                className="rounded-lg border px-3 py-1"
-                style={{ borderColor: 'var(--line)', color: 'var(--ink-soft)' }}
-              >
-                {t('raceRetry')}
-              </button>
-            </div>
-          ) : (
-            <div className="py-10 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>{t('raceArtifactEmpty')}</div>
-          )}
-        </div>
-      </Sheet>
+      {/* 单角色执行过程抽屉：与主对话同一条渲染管线（StreamItems），
+          角色消息轮询 / 贴底跟随 / 审批应答都收在 RaceLaneSheet 内。 */}
+      <RaceLaneSheet raceId={raceId} race={race} role={laneRole} onClose={() => setLaneRole(null)} />
 
       {/* 产物正文查看器（方案/反驳/最终方案） */}
       <RaceArtifactSheet raceId={raceId} kind={artifactKind} title={artifactTitle} onClose={() => setArtifactKind(null)} />
