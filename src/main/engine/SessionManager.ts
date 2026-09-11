@@ -427,11 +427,13 @@ export class SessionManager {
    *  工作（同 workspaceRemove 语义）。 */
   private sweepWorktreeWorkspaceEntities(): void {
     const settings = this.settings.get();
-    if (settings.workspaces.length === 0) return;
+    // 容错 ?? []：测试夹具与历史 settings.json 可能不带 workspaces 字段。
+    const workspaces = settings.workspaces ?? [];
+    if (workspaces.length === 0) return;
     const wtRoot = workspacePathKey(join(app.getPath('userData'), 'worktrees')) + '/';
-    const kept = settings.workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
-    if (kept.length === settings.workspaces.length) return;
-    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: settings.workspaces.length - kept.length });
+    const kept = workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
+    if (kept.length === workspaces.length) return;
+    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: workspaces.length - kept.length });
     this.settings.set({ workspaces: kept });
   }
 
