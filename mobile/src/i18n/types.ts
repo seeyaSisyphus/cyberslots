@@ -752,6 +752,7 @@ export interface MobileTranslations {
     raceRerunJudge: string;
     raceRerunJudgeWorking: string;
     raceRevokeAdopt: string;
+    raceRetryStage: string;
   // Export
   exportChat: string;
   exportLocation: string;

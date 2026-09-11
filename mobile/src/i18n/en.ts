@@ -750,6 +750,7 @@ export const en: MobileTranslations = {
     raceRerunJudge: 'Re-draft plan',
     raceRerunJudgeWorking: 'Judge re-drafting…',
     raceRevokeAdopt: 'Re-pick strategy',
+    raceRetryStage: 'Retry current stage',
   // Export
   exportChat: 'Export Conversation',
   exportLocation: 'Export Location',

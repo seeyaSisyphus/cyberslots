@@ -750,6 +750,7 @@ export const zh: MobileTranslations = {
     raceRerunJudge: '重新出方案',
     raceRerunJudgeWorking: '裁判重新出方案中…',
     raceRevokeAdopt: '重选策略',
+    raceRetryStage: '重试当前阶段',
   // Export
   exportChat: '导出对话',
   exportLocation: '导出位置',
