@@ -1300,12 +1300,15 @@ function SessionRow({
   });
   const hasRace = sessionRace != null;
   const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
-  // 隔离 worktree 待合流状态（分支图标默认高亮数据源）：冲突中（merging）琥珀、
+  // 隔离 worktree 待合流状态（分支徽标高亮数据源）：冲突中（merging）琥珀、
   // 有待合流提交或未提交改动（ahead/dirty）金色、干净/无数据中性灰。表更新时
   // 只有本会话条目引用变化才触发本行重渲染（zustand selector 引用比较）。
   const wtPending = useChatStore((s) => (meta.worktree ? s.worktreePending[meta.id] : undefined));
   const wtConflict = !!wtPending?.merging;
   const wtHasWork = !wtConflict && !!wtPending && (wtPending.ahead > 0 || !!wtPending.dirty);
+  // 待合流色调（分支徽标底衬/取色数据源）：冲突中（merging）琥珀、
+  // 有待合流提交或未提交改动（ahead/dirty）金色、干净或其他一律无色调。
+  const wtTone: 'conflict' | 'pending' | null = wtConflict ? 'conflict' : wtHasWork ? 'pending' : null;
   const wtTip = (() => {
     const base = t('worktreeBranchTip', { branch: meta.worktree?.branch ?? '' });
     if (!wtPending) return base;
@@ -1388,9 +1391,12 @@ function SessionRow({
           </span>
         </Tip>
       )}
-      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。默认高亮待
-          合流状态 —— 冲突中琥珀（text-warn）、待合流提交/未提交改动金色
-          （text-accent）、干净中性灰；Tip 详述状态，点击直达合流面板。 */}
+      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
+          不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
+          金色，均在 17px 槽位加圆形底衬 + 内描边（.wt-branch-badge），让 13px 小图标
+          在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
+          （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
+          点击直达合流面板。 */}
       {meta.worktree && (
         <Tip content={wtTip}>
           <button
@@ -1399,9 +1405,13 @@ function SessionRow({
               useChatStore.getState().openWorktreeMerge(meta.id);
             }}
             aria-label={wtTip}
-            className="flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center rounded-md p-0.5 transition hover:bg-bg-active"
+            className={`flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center transition ${
+              wtTone
+                ? `wt-branch-badge ${wtTone === 'conflict' ? 'wt-branch-badge--conflict' : 'wt-branch-badge--pending'}`
+                : 'rounded-md p-0.5 hover:bg-bg-active'
+            }`}
           >
-            <GitBranch size={13} className={`shrink-0 ${wtConflict ? 'text-warn' : wtHasWork ? 'text-accent' : 'text-ink-faint'}`} />
+            <GitBranch size={13} className={`shrink-0 ${wtTone ? '' : 'text-ink-faint'}`} />
           </button>
         </Tip>
       )}
