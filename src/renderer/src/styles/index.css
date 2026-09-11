@@ -837,17 +837,16 @@ input[type='number']::-webkit-inner-spin-button {
   color: transparent;
   -webkit-text-fill-color: transparent;
   pointer-events: none;
-  /* 宽波平滑钟形扫光：15%~85% 宽波 + 36%/64% 处 65% 浓度羽化过渡，
-   * 配合 220% tile 形成覆盖整段词语的水墨水波/亮扫波动；90deg 横向。
-   * 2.6s 连续流动周期：扫过本体 ~1.8s + 离屏空档 ~0.8s，
-   * 消除原 3.6s 周期下长达 1.3s 的文字静止死寂期，双端连贯灵动。 */
+  /* 紧凑聚敛流光：38%~62%（总宽 24%），左右各有 6% 的 color-mix 60% 双翼羽化。
+   * 相比宽波，光斑宽度大幅收窄（约覆盖 2~3 字符宽），既有短促轻盈的流光感，
+   * 又保有羽化缓冲，彻底杜绝闪黑带硬切；90deg 横向。 */
   background: linear-gradient(
       90deg,
-      transparent 15%,
-      color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
+      transparent 38%,
+      color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 44%,
       var(--shimmer-hi) 50%,
-      color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
-      transparent 85%
+      color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 56%,
+      transparent 62%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;

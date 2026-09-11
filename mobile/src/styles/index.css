@@ -575,11 +575,11 @@ body {
   pointer-events: none;
   background: linear-gradient(
     90deg,
-    transparent 15%,
-    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
+    transparent 38%,
+    color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 44%,
     var(--shimmer-hi) 50%,
-    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
-    transparent 85%
+    color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 56%,
+    transparent 62%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;
