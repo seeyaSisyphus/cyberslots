@@ -2,11 +2,13 @@
  * RaceStatsCard — 手机端赛马统计卡（与桌面 race/RaceStatsCard 同数据源 race.stats）：
  *  总计行（总用时 / ↑下行 token / 估算费用）+ 逐阶段明细行。
  *  口径：kimi 会话无真实 token 上报不计入（与「用量」页同口径）；
- *  费用为官方名义价折算 USD 的估算值，未匹配费率的回合不计入。
+ *  费用为官方名义价折算 USD 的估算值，未匹配费率的回合不计入；
+ *  展示币种随 settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
+import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteRaceGroup, RemoteRaceStageStats } from '../rpc/protocol';
 
 const ORDER = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const;
@@ -37,15 +39,22 @@ function fmtTokens(n: number): string {
   return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
-/** USD 估算费用（<1 美分显示下限）。 */
-function fmtCost(usd: number): string {
-  if (usd <= 0) return '$0.00';
-  if (usd < 0.01) return '<$0.01';
-  return `$${usd.toFixed(2)}`;
+/** 估算费用格式：与 SessionUsageSheet / UsageStatsTab 同款（CNY 显示时按汇率折算）。 */
+function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
+  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
+  const v = currency === 'cny' ? usd * rate : usd;
+  const sym = currency === 'cny' ? '¥' : '$';
+  const eps = currency === 'cny' ? 0.07 : 0.01;
+  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= eps) return `${sym}${v.toFixed(2)}`;
+  return `<${sym}${eps.toFixed(2)}`;
 }
 
 export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.Element | null {
   const t = useT();
+  const settings = useRemoteStore((s) => s.settings);
+  const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
+  const cnyRate = settings?.cnyRate ?? 7.2;
   const stats = race.stats;
   if (!stats) return null;
   const rows = ORDER.flatMap((stage) => {
@@ -99,7 +108,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
               {fmtTokens(s.outputTokens)}
             </span>
             <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
-              {fmtCost(s.costUsd ?? 0)}
+              {fmtCost(s.costUsd ?? 0, currency, cnyRate)}
             </span>
           </div>
         ))}
@@ -123,7 +132,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
           {fmtTokens(total.outputTokens)}
         </span>
         <span className="text-right font-mono text-[11px] tabular-nums text-accent whitespace-nowrap">
-          {fmtCost(total.costUsd ?? 0)}
+          {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
         </span>
       </div>
     </div>

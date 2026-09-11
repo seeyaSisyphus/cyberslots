@@ -5,12 +5,14 @@
  *
  * 口径备注：kimi code 会话无真实 token 上报（仅字符数估算），一律
  * 不参与 token 统计（与「用量」页同口径）；用时照常计入。费用为官方
- * 名义价折算 USD 的估算值，未匹配费率的模型不计入。
+ * 名义价折算 USD 的估算值，未匹配费率的模型不计入；展示币种随
+ * settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
 import type { RaceGroup, RaceStageStats } from '@shared/race';
 import { raceStageKey, useT } from '../../i18n';
 import { RACE_WORK_STAGES } from '@shared/race';
+import { useChatStore } from '../../store/chatStore';
 import { fmtCost } from '../UsageQuota';
 
 /** 毫秒 → 人话时长（1h 02m / 4m 32s / 45s）。 */
@@ -32,6 +34,8 @@ function fmtTokens(n: number): string {
 
 export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Element | null {
   const t = useT();
+  const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
+  const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const stats = race.stats;
   if (!stats) return null;
   const rows = RACE_WORK_STAGES.flatMap((stage) => {
@@ -56,7 +60,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
         {t('raceStatsTitle')}
         <span className="font-mono text-[11px] font-normal text-ink-soft">
           {t('raceStatsTotalTime')} {fmtDuration(total.durationMs)} · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
-          （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')} {fmtCost(total.costUsd ?? 0)}
+          （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')} {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
         </span>
       </div>
       <table className="w-full text-[11.5px]">
@@ -82,7 +86,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
               <td className="py-1 text-right">{fmtTokens(s.cachedTokens ?? 0)}</td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens - (s.cachedTokens ?? 0))}</td>
               <td className="py-1 text-right">{fmtTokens(s.outputTokens)}</td>
-              <td className="py-1 text-right tabular-nums">{fmtCost(s.costUsd ?? 0)}</td>
+              <td className="py-1 text-right tabular-nums">{fmtCost(s.costUsd ?? 0, currency, cnyRate)}</td>
             </tr>
           ))}
         </tbody>
