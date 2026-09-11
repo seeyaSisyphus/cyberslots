@@ -578,10 +578,8 @@ export function SessionCard({
                 </span>
                 <span className="min-w-0 flex-1">
                   <span className="flex items-baseline gap-1.5">
-                    {/* 引擎启动中只显示静态金点，不套用对话进行中的轨道环/流光。 */}
-                    {engineStarting && !raceAwaiting && !session.interrupted && (
-                      <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-accent" />
-                    )}
+                    {/* 引擎启动态（starting）不在手机列表出指示图标：移动端没人关注引擎握手
+                        进度（用户决策）。归档拦截仍由 archiveBlocked / archiveStartingToast 承担。 */}
                     <StatusBadge status={raceAwaiting ? 'awaiting' : session.status} interrupted={!!session.interrupted} />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
