@@ -279,7 +279,7 @@ export function SessionUsageSheet({
                 <div className="mt-2 flex items-baseline gap-1">
                   {loadingCost && !cost ? (
                     <div className="py-1">
-                      <BrandSpinner size={16} />
+                      <BrandSpinner size={16} color="var(--accent)" />
                     </div>
                   ) : (
                     <span className="font-mono text-[20px] font-bold tracking-tight text-accent tabular-nums">

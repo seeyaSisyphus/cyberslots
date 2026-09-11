@@ -319,7 +319,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     if (!racesLoaded) {
       return (
         <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
-          <BrandSpinner size={22} />
+          <BrandSpinner size={22} color="var(--brand-star)" />
           {t('racePageLoading')}
         </div>
       );
@@ -448,7 +448,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               ) : race.interrupted ? (
                 <span className="h-2 w-2 shrink-0 rounded-full bg-warn" />
               ) : (
-                <BrandSpinner size={13} />
+                <BrandSpinner size={13} color="var(--accent)" />
               )}
               <span className="truncate text-[12.5px] font-semibold text-ink">
                 {currentStageTitle}
@@ -823,7 +823,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             })
           ) : laneLoading ? (
             <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-              <BrandSpinner size={14} /> {t('racePageLaneMessages')}…
+              <BrandSpinner size={14} color="var(--accent)" /> {t('racePageLaneMessages')}…
             </div>
           ) : laneFailed ? (
             <div className="flex flex-col items-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>

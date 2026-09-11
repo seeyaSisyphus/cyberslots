@@ -88,7 +88,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
           {/* 状态分支 */}
           {preview === undefined ? (
             <div className="flex items-center justify-center gap-2.5 py-6 text-[13px] text-[var(--ink-faint)]">
-              <BrandSpinner size={16} />
+              <BrandSpinner size={16} color="var(--accent)" />
               <span>{t('undoPreviewLoading')}</span>
             </div>
           ) : preview === null || files === undefined ? (

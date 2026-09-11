@@ -258,7 +258,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
         <div className="md-mermaid" dangerouslySetInnerHTML={{ __html: svg }} />
       ) : (
         <div className="md-mermaid-status">
-          <BrandSpinner size={14} />
+          <BrandSpinner size={14} color="var(--accent)" />
           <span>{t('mermaidRendering')}</span>
         </div>
       )}
