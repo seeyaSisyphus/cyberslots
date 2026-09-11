@@ -63,7 +63,7 @@ function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX
       style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
     >
       <div className="flex items-center justify-center gap-2">
-        <BrandSpinner size={14} /> {text}
+        <BrandSpinner size={14} color="var(--accent)" /> {text}
       </div>
       {preview && (
         <div
@@ -324,7 +324,7 @@ export default function RaceDecisionCard({
             </MdFenceScope>
           ) : (
             <div className="flex justify-center py-4">
-              <BrandSpinner size={16} />
+              <BrandSpinner size={16} color="var(--accent)" />
             </div>
           )}
         </div>
@@ -340,7 +340,7 @@ export default function RaceDecisionCard({
 
         {pendingRevise ? (
           <div className="mt-2 flex items-center justify-center gap-1.5 py-1 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={13} /> {t('raceRevising')}
+            <BrandSpinner size={13} color="var(--accent)" /> {t('raceRevising')}
           </div>
         ) : (
           <>
