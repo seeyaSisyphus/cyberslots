@@ -77,6 +77,21 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 3. **去除重复入口**：移除 `Workspaces` 分组标题右侧原有的 `＋ 新建` 按钮，分组标题恢复为与 `Projects` 完全一致的纯文本小标题，消除单屏内功能入口重复与视觉混乱；
 4. **空状态引导同步**：暂无工作区时的引导文案统一收口为引导点击上方 `Workspace` 模式卡（中：`暂无工作区 — 点上方 Workspace 卡创建` / 英：`No workspaces yet — tap the Workspace card above to create one`）。
 
+
+## 常驻隔离 Worktree 开关与一步直达（2026-09-11，详见 §4.150）
+
+对齐桌面端 `NewSessionView` 进行移动端抽屉同构：
+1. **常驻隔离开关**：引擎选择器下方居中常驻 `WorktreeToggle` 幽灵行条，点击支持轻触振动反馈，用户偏好存入移动端 `localStorage`（`cyberslots:mobile-worktree`）；
+2. **一步直达**：点击 Projects、Workspaces、或在文件浏览器中选定目录后直接发起创建并进入会话，移除中间确认条与开始按钮；
+3. **非 Git 仓库确认弹层**：遇非 Git 目录统一弹出毛玻璃确认弹层 `ConfirmDialog`，可一键以普通模式直接创建或点击取消。
+
+## 目标级创建状态分流与就地反馈（消除点项目误转 Chat 卡困惑，2026-09-11，详见 §4.150）
+
+针对用户点击具体项目时上方 Chat 卡误冒出 BrandSpinner 与「正在创建…」的交互混淆收口：
+1. **目标级追踪（`creatingTarget`）**：将全局粗粒度 `creating` 布尔值升维为 `{ kind: 'chat' | 'project' | 'workspace', id?, name? }` 结构体，全局 `creating` 派生自 `creatingTarget !== null`；
+2. **Chat 卡互斥门禁**：仅当 `creatingTarget?.kind === 'chat'` 时才展示 20px `BrandSpinner` 与「正在创建…」；创建项目/工作区时，Chat 卡恒定保持气泡图标与「不绑定目录的普通聊天」文案，彻底消除误导；
+3. **项目与工作区就地反馈**：被点击条目激活 `var(--accent)` 金色边框与微光底衬，按钮内就地渲染 `BrandSpinner`（项目 12px / 工作区 14px），其余未选项半透明置灰；
+4. **底部提示动态命名**：底部全局提示动态带入目标名称（如「正在为「cyberslots」准备隔离工作区…」或「正在创建「cyberslots」…」），形成多层明确正反馈。
 ## 验证
 
 - `mobile/` 独立 TypeScript 类型检查（`npx tsc --noEmit -p tsconfig.json`）与 Vite 生产打包（`npx vite build`）零错误通过；
