@@ -738,6 +738,20 @@ export interface MobileTranslations {
     racePageDoneEnded: string;
     racePageAuditPassed: string;
     racePageAuditFailed: string;
+    raceTuneTitle: string;
+    raceTuneAdjust: string;
+    raceTuneSave: string;
+    raceTuneSaving: string;
+    raceTuneSaved: string;
+    raceTuneHintRespawn: string;
+    raceTuneHintAutoRerun: string;
+    raceNotInstalled: string;
+    raceRestartPlanning: string;
+    raceRestartPlanningConfirmTitle: string;
+    raceRestartPlanningConfirmMsg: string;
+    raceRerunJudge: string;
+    raceRerunJudgeWorking: string;
+    raceRevokeAdopt: string;
   // Export
   exportChat: string;
   exportLocation: string;

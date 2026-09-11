@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowUpRight, MessageSquare, OctagonX, Play, RotateCcw, Scissors } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, MessageSquare, OctagonX, Play, RotateCcw, Scissors, SlidersHorizontal } from 'lucide-react';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -22,6 +22,7 @@ import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
 import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
+import RaceTuneSheet from '../components/RaceTuneSheet';
 import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import type { RemoteMessage, RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
@@ -287,6 +288,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const [laneRole, setLaneRole] = useState<RemoteRaceRole | null>(null);
   const [artifactKind, setArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
   const [artifactTitle, setArtifactTitle] = useState('');
+  const [tuneOpen, setTuneOpen] = useState(false);
 
   const race = useMemo(() => races.find((r) => r.id === raceId), [races, raceId]);
   const parentSession = useMemo(
@@ -500,6 +502,21 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         {race.stage !== 'done' && (
           <button
             type="button"
+            onClick={() => setTuneOpen(true)}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90"
+            style={{
+              background: 'color-mix(in srgb, var(--bg-hover) 80%, transparent)',
+              color: 'var(--ink-soft)',
+            }}
+            aria-label={t('raceTuneTitle')}
+            title={t('raceTuneTitle')}
+          >
+            <SlidersHorizontal size={15} />
+          </button>
+        )}
+        {race.stage !== 'done' && (
+          <button
+            type="button"
             onClick={() => {
               if (race.interrupted) void resumeRace(race.id).then(() => showToast(t('racePageResume')));
               else void stopRace(race.id).then(() => showToast(t('racePageStop')));
@@ -628,7 +645,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         </div>
 
         {/* 裁判决策闭环（采纳/批注/定稿；非 judging 阶段内部返回 null） */}
-        <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} />
+        <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} onTune={() => setTuneOpen(true)} />
 
         {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
         <RaceAuditCard race={race} onViewArtifact={openArtifact} />
@@ -922,6 +939,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
       {/* 产物正文查看器（方案/反驳/最终方案） */}
       <RaceArtifactSheet raceId={raceId} kind={artifactKind} title={artifactTitle} onClose={() => setArtifactKind(null)} />
+
+      {/* 调整选手/裁判抽屉（改引擎/模型/思考深度，保存即生效） */}
+      <RaceTuneSheet race={race} open={tuneOpen} onClose={() => setTuneOpen(false)} />
     </div>
   );
 }

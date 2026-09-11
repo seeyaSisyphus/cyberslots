@@ -76,7 +76,7 @@ describe('RaceDecisionCard · AI初审评审中 Loading 颜色测试', () => {
     };
 
     await act(async () => {
-      root.render(<RaceDecisionCard race={race} onViewArtifact={vi.fn()} />);
+      root.render(<RaceDecisionCard race={race} onViewArtifact={vi.fn()} onTune={vi.fn()} />);
     });
 
     expect(container.textContent).toContain('AI 初审评审中…');
