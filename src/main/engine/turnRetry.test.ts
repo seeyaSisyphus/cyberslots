@@ -24,6 +24,15 @@ describe('classifyTurnError', () => {
     }
   });
 
+  it('retries malformed/unexpected tool-call generation failures', () => {
+    expect(
+      classifyTurnError('engine', 'Generation failed with finish reason: MALFORMED_FUNCTION_CALL'),
+    ).toMatchObject({ retryable: true, reason: 'engine-transient' });
+    expect(
+      classifyTurnError('provider', 'Generation failed with finish reason: UNEXPECTED_TOOL_CALL').retryable,
+    ).toBe(true);
+  });
+
   it('does not retry auth/quota/context/policy failures', () => {
     for (const message of [
       '401 Unauthorized',
