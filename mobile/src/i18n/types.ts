@@ -580,6 +580,7 @@ export interface MobileTranslations {
   sessUsageCached: string;
   sessUsageOutput: string;
   sessUsageBreakdown: string;
+  sessUsageRace: string;
   sessUsageLedgerIncluded: string;
   // Slash Menu
   slashKindCommand: string;
@@ -740,6 +741,21 @@ export interface MobileTranslations {
     racePageDoneEnded: string;
     racePageAuditPassed: string;
     racePageAuditFailed: string;
+    raceTuneTitle: string;
+    raceTuneAdjust: string;
+    raceTuneSave: string;
+    raceTuneSaving: string;
+    raceTuneSaved: string;
+    raceTuneHintRespawn: string;
+    raceTuneHintAutoRerun: string;
+    raceNotInstalled: string;
+    raceRestartPlanning: string;
+    raceRestartPlanningConfirmTitle: string;
+    raceRestartPlanningConfirmMsg: string;
+    raceRerunJudge: string;
+    raceRerunJudgeWorking: string;
+    raceRevokeAdopt: string;
+    raceRetryStage: string;
   // Export
   exportChat: string;
   exportLocation: string;

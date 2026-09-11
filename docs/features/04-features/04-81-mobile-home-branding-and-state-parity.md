@@ -57,6 +57,10 @@
     - `interrupted`：琥珀色静态圆点；
     - `error`：红色静态圆点。
 
+- **解耦引擎启动态与对话进行态（2026-09-11，功能设计遗漏与状态语义收口）**：
+  - **排序权重分流（`HomePage.tsx`）**：`statusRank` 将 `starting` 移出第一梯队，仅 `dispatching || s.status === 'running'` 才享受 rank 0 置顶；
+  - **卡片视觉分流（`SessionCard.tsx`）**：定义 `engineStarting = session.status === 'starting' && !conversationBusy`，单独出现时仅在标题前渲染 6px 静态金点，剥离左侧引擎图标引力星轨公转动效与活动行文字流光；
+  - **归档拦截提示精准分流（`SessionCard.tsx` / `i18n`）**：滑动归档拦截保留，拦截提示由笼统的「会话进行中」分流为「引擎启动中，暂不能归档」（`archiveStartingToast`，中英双语）。
 ### ⑤ 会话列表卡片元信息行精简（`SessionCard.tsx`）
 
 - 会话卡片左侧已常驻 40px 圆形引擎浅底图标（`EngineIcon`），元信息行中的引擎文字名（如 `· codex`）属于重复信息；
@@ -70,12 +74,12 @@
 
 | 文件 | 改动性质 | 关键内容 |
 |---|---|---|
-| `mobile/src/pages/HomePage.tsx` | 修改 | 顶部大标题品牌 Logo + 连接中 24px `BrandHero` 拉霸动效；`!sessionsLoaded` 列表区 56px `BrandHero` 占位态；Empty 装饰图标修正为 `BrandMark` |
+| `mobile/src/pages/HomePage.tsx` | 修改 | 顶部大标题品牌 Logo + 连接中 24px `BrandHero` 拉霸动效；`!sessionsLoaded` 列表区 56px `BrandHero` 占位态；Empty 装饰图标修正为 `BrandMark`；`statusRank` 排序权重解耦 `starting` |
 | `mobile/src/styles/index.css` | 修改 | 新增 `.page-push` / `page-push-in` 页面级向左平移推入关键帧动画 |
 | `mobile/src/App.tsx` | 修改 | 路由容器按目标页面动态分流 `.page-push`（进入深层页）与 `.page-in`（返回首页） |
 | `mobile/src/pages/SessionPage.tsx` | 修改 | 消息列表首屏落位 `key={`${sessionId}-${tailLoaded}`}` 挂载 `view-enter` 淡入上浮 |
 | `mobile/src/components/StatusBadge.tsx` | 修改 | 移除 `idle`/`closed` 绿点分支，全面对齐桌面端侧栏状态徽章规范 |
-| `mobile/src/components/SessionCard.tsx` | 修改 | 移除元信息行中冗余的引擎文字名，由左侧圆片图标统一表达 |
+| `mobile/src/components/SessionCard.tsx` | 修改 | 移除元信息行中冗余的引擎文字名，由左侧圆片图标统一表达；`engineStarting` 展示静态金点并剥离星轨/流光；归档拦截提示精准分流 `archiveStartingToast` |
 
 ---
 

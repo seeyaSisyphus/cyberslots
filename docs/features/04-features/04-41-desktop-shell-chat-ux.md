@@ -49,12 +49,22 @@
 - 无法识别为文件的非 http 链接一律 preventDefault，杜绝相对 href 误导航。
 - 测试：`src/renderer/src/components/MdLink.test.ts`。
 
+## 八、主窗显示兜底与前台唤回收口（2026-09-11）
+
+- **背景**：`pack:dir` / 免安装版在 Windows 上偶发启动后 `ready-to-show` 不触发，主窗保持 `show:false` 隐藏，而托盘已创建，表现为「只驻留系统托盘、不自动出现到前台」。
+- **实现（`src/main/index.ts`）**：
+  - `createWindow` 增加 `revealMainWindow` 一次性状态机：优先等首帧 `ready-to-show` 避免白闪；`did-finish-load` 后 500ms 仍未显示则兜底调用 `showMainWindow()`，杜绝单事件依赖。
+  - `showMainWindow()` 统一 `show → restore → focus`，Windows 平台追加 `app.focus()` 应对前台锁，提升托盘点击、开机自启与二次启动唤回成功率。
+  - `second-instance` 复用 `showMainWindow()`，不再自行拼装裸 `show/focus`。
+- **验证**：`npm run typecheck:node` 零错误；`npm run build` 通过；`git diff --check` 干净。
+
 ## 实现文件索引
 
 | 功能 | 文件 |
 |---|---|
 | 窗口记位 / 缩放 / 开机自启 | `src/main/windowState.ts`、`src/main/ipc.ts`、`src/main/index.ts`、`src/shared/types.ts`、`src/shared/ipc.ts`、`src/preload/index.ts`、`src/renderer/src/components/SettingsView.tsx` |
 | 托盘增强 | `src/main/index.ts`、`src/main/engine/SessionManager.ts`、`src/renderer/src/App.tsx`、`src/shared/ipc.ts`、`src/preload/index.ts` |
+| 主窗显示兜底与前台唤回 | `src/main/index.ts` |
 | 会话导出 | `src/main/engine/sessionExport.ts`、`src/main/ipc.ts`、`src/renderer/src/components/ChatView.tsx` |
 | MCP 测试 + 工具清单 | `src/main/extension/mcpTest.ts`、`src/main/ipc.ts`、`src/shared/extensionRegistry.ts`、`src/shared/types.ts`、`src/renderer/src/components/SettingsExtensions.tsx` |
 | @ 文件补全 | `src/renderer/src/components/AtFileMenu.tsx`、`src/renderer/src/components/ChipInput.tsx`、`src/renderer/src/components/Composer.tsx` |
@@ -63,6 +73,7 @@
 
 ## 验证
 
+- `npm run typecheck:node` 零错误；`npm run build` 通过（主窗显示兜底与前台唤回）。
 - `npm run typecheck`：node + web 双配置通过。
 - `npm run build`：electron-vite 生产构建通过。
 - 定向单测：`src/main/extension/mcpTest.test.ts`、`src/main/engine/sessionExport.test.ts`、`src/renderer/src/components/MdLink.test.ts`、`src/renderer/src/chipMarkers.test.ts` 全部通过。

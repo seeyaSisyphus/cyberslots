@@ -927,7 +927,7 @@ export default function SideChatOverlay({
 
   const workingRow = (
     <div className="flex items-center gap-1.5 text-[13px]">
-      <BrandSpinner size={14} />
+      <BrandSpinner size={14} color="var(--accent)" />
       <span className="activity-text font-medium" data-text={sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}>
         {sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}
       </span>
@@ -1010,7 +1010,7 @@ export default function SideChatOverlay({
                 >
                   {loadingOlder ? (
                     <>
-                      <BrandSpinner size={11} /> {t('loadingOlder')}
+                      <BrandSpinner size={11} color="var(--accent)" /> {t('loadingOlder')}
                     </>
                   ) : (
                     <span>↑ {t('loadOlderMessages')}</span>

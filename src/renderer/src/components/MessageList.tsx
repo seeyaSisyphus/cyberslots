@@ -731,7 +731,7 @@ function ActivityIndicator(): JSX.Element {
     <div className="flex items-baseline gap-2 text-ui">
       {/* 全局进行态指示 — 规范要求品牌 spinner，不用 lucide 图标旋转 */}
       <RowIconSlot className="self-center">
-        <BrandSpinner size={14} className="shrink-0" />
+        <BrandSpinner size={14} className="shrink-0 text-accent" />
       </RowIconSlot>
       <span className="font-medium activity-text" data-text="Working…">Working…</span>
     </div>
@@ -816,7 +816,7 @@ function VisionIndicator({
     <div className="flex flex-col gap-1">
       <div className="flex items-center gap-1.5 text-ui">
         {/* 与 ActivityIndicator 同规：品牌 spinner（Lv1）+ activity-text 双层流光文案 */}
-        <BrandSpinner size={14} className="self-center shrink-0" />
+        <BrandSpinner size={14} className="self-center shrink-0 text-accent" />
         <span className="font-medium activity-text" data-text={label}>{label}</span>
         {showSkipHistory ? (
           <button

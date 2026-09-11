@@ -92,6 +92,7 @@ const BUILTIN_PRICING: PricingEntry[] = [
   { model: 'deepseek-reasoner', currency: 'cny', input: cny(0.55), output: cny(2.19), cacheRead: cny(0.14) },
   // Kimi（Moonshot，官网人民币标价）
   { model: 'kimi-k3', currency: 'cny', input: 20.0, output: 100.0, cacheRead: 2.0 },
+  { model: 'k3-256k', currency: 'cny', input: 10.0, output: 50.0, cacheRead: 1.0 },
   { model: 'kimi-k2-thinking', currency: 'cny', input: cny(0.6), output: cny(2.5), cacheRead: cny(0.15) },
   { model: 'kimi-k2', currency: 'cny', input: cny(0.6), output: cny(2.5), cacheRead: cny(0.15) },
   // MiniMax（官网人民币标价；M3 按上下文长度分档，下为「永久五折」生效价）
@@ -167,6 +168,7 @@ function queryVariants(model: string): string[] {
   const out = modelVariants(model);
   for (const v of [...out]) {
     if (v === 'k3' || v.startsWith('k3-')) out.push(`kimi-${v}`);
+    if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));
   }
   return [...new Set(out)];
 }

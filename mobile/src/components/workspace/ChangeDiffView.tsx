@@ -102,7 +102,7 @@ export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: str
       <div className="pv-diff-scroll min-h-0 flex-1 overflow-auto" style={{ background: 'var(--bg-panel)', overscrollBehavior: 'contain' }}>
         {loading ? (
           <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={14} /> 正在读取 diff
+            <BrandSpinner size={14} color="var(--accent)" /> 正在读取 diff
           </div>
         ) : error ? (
           <div className="px-4 py-8 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>

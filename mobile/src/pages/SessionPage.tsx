@@ -3575,7 +3575,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         </div>
         {busy && (
           <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={12} /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
+            <BrandSpinner size={12} color="var(--accent)" /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
           </span>
         )}
 
@@ -3630,7 +3630,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   className="pointer-events-none flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] shadow-lg"
                   style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
                 >
-                  <BrandSpinner size={11} />
+                  <BrandSpinner size={11} color="var(--accent)" />
                   {isZh ? (connState === 'ready' ? '正在同步最新内容…' : '正在重新连接…') : connState === 'ready' ? 'Syncing latest…' : 'Reconnecting…'}
                 </div>
               )}
@@ -3668,7 +3668,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 >
                   {loadingOlder ? (
                     <>
-                      <BrandSpinner size={11} /> 正在加载历史消息…
+                      <BrandSpinner size={11} color="var(--accent)" /> 正在加载历史消息…
                     </>
                   ) : (
                     <span>↑ 上滑或点击加载更早消息</span>
@@ -3712,7 +3712,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       data-item-key={key}
                       data-msg-id={headId ?? key}
                       data-message-ids={renderItemMessageIds(it).join(' ')}
-                      className={fresh ? 'history-row-in' : undefined}
+                      className={`min-w-0 max-w-full ${fresh ? 'history-row-in' : ''}`}
                     >
                       <RenderItemNode it={it} ctx={streamCtx} />
                     </div>
@@ -3726,14 +3726,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (
               sending || enqueuing ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
-                  <BrandSpinner size={14} />
+                  <BrandSpinner size={14} color="var(--accent)" />
                   <span className="activity-text font-medium" data-text={enqueuing ? '排队中…' : '派发中…'}>
                     {enqueuing ? '排队中…' : '派发中…'}
                   </span>
                 </div>
               ) : turnBusy ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
-                  <BrandSpinner size={14} />
+                  <BrandSpinner size={14} color="var(--accent)" />
                   <span className="activity-text font-medium" data-text="Working…">
                     Working…
                   </span>
@@ -3844,7 +3844,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         )}
                         {steering && (
                           <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
-                            <BrandSpinner size={11} />
+                            <BrandSpinner size={11} color="var(--accent)" />
                             引导中…
                           </span>
                         )}
@@ -3905,7 +3905,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 >
                   <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                     {turnBusy ? (
-                      <BrandSpinner size={11} />
+                      <BrandSpinner size={11} color="var(--accent)" />
                     ) : (
                       <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
                     )}
@@ -4670,7 +4670,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                     >
                       <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                        {forking ? <BrandSpinner size={14} /> : <GitFork size={14} />}
+                        {forking ? <BrandSpinner size={14} color="var(--accent)" /> : <GitFork size={14} />}
                       </span>
                       <span>{t('forkChat')}</span>
                     </button>
@@ -4806,7 +4806,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           >
             {renaming ? (
               <>
-                <BrandSpinner size={12} /> 保存中…
+                <BrandSpinner size={12} color="#fff" /> 保存中…
               </>
             ) : (
               '确定'
@@ -4879,7 +4879,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       <EngineIcon engine={e.id} size={14} />
                     </span>
                     <span className="min-w-0 flex-1 truncate">{e.label}</span>
-                    {forkingEngine === e.id && <BrandSpinner size={12} />}
+                    {forkingEngine === e.id && <BrandSpinner size={12} color="var(--accent)" />}
                   </button>
                 );
               })}

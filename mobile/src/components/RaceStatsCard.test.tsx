@@ -1,0 +1,93 @@
+// @vitest-environment jsdom
+/**
+ * RaceStatsCard 赛马统计卡测试：
+ * - 用时列与各统计项均挂载 whitespace-nowrap 防折行；
+ * - 超过 1 分钟的用时值（如 1m 23s）完整单行呈现；
+ * - 5 列网格列宽合理分配。
+ */
+
+import { act } from 'react';
+import type { Root } from 'react-dom/client';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import type { RemoteRaceGroup } from '../rpc/protocol';
+import RaceStatsCard from './RaceStatsCard';
+import { useI18nStore } from '../i18n';
+
+describe('RaceStatsCard · 赛马统计不换行测试', () => {
+  let container: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    root = createRoot(container);
+  });
+
+  afterEach(() => {
+    act(() => {
+      root.unmount();
+    });
+    container.remove();
+  });
+
+  it('用时值与表头均包含 whitespace-nowrap，长用时（1m 23s）不折行', async () => {
+    const race: RemoteRaceGroup = {
+      id: 'race-stats-1',
+      prompt: '测试赛马统计',
+      stage: 'done',
+      repairRound: 0,
+      roles: {
+        racerA: { engine: 'codex' },
+        racerB: { engine: 'kimi' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      roleViews: {},
+      artifacts: {},
+      finalPlanVersion: 0,
+      hasFinalPlan: false,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      interrupted: false,
+      stats: {
+        planning: {
+          durationMs: 83_000, // 1m 23s
+          inputTokens: 527_706,
+          outputTokens: 21_172,
+          costUsd: 0.12,
+        },
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    await act(async () => {
+      root.render(<RaceStatsCard race={race} />);
+    });
+
+    // 1. 验证时长格式化结果为 "1m 23s"
+    expect(container.textContent).toContain('1m 23s');
+
+    // 2. 找到所有呈现 "1m 23s" 的元素（明细行与总计行）
+    const durationSpans = Array.from(container.querySelectorAll('span')).filter(
+      (el) => el.textContent?.trim() === '1m 23s',
+    );
+    expect(durationSpans.length).toBeGreaterThanOrEqual(2);
+
+    // 3. 所有用时元素必须带有 whitespace-nowrap 类，禁止折行
+    for (const span of durationSpans) {
+      expect(span.className).toContain('whitespace-nowrap');
+    }
+
+    // 4. 表头中的用时列也带有 whitespace-nowrap
+    const headerTimeSpan = Array.from(container.querySelectorAll('span')).find(
+      (el) => el.textContent?.trim() === '用时',
+    );
+    expect(headerTimeSpan).not.toBeUndefined();
+    expect(headerTimeSpan?.className).toContain('whitespace-nowrap');
+  });
+});

@@ -22,8 +22,15 @@ import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
+
+/** 角色回合后台挂起等待 drain 的绝对上限：挂起正常由「无挂起回合收尾」
+ *  （接续回合）或 KAP 30s 超时广播解除；两者都不到来（引擎账本假阳性、
+ *  后台任务僵死）时按此上限强制交卷。取值对齐角色回合本身的常见时长
+ *  （10~15min），给足合法长后台任务的宽限，又保证赛马不挂死。 */
+const BG_DRAIN_MAX_WAIT_MS = 15 * 60_000;
 
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
@@ -35,8 +42,12 @@ export class RaceManager implements RaceSessionHost {
   /** 后台挂起的角色会话：turn.ended 时 backgroundPending=true（引擎后台任务
    *  存活或待接续）即会话未「消停」——该角色回合暂缓结算、不推进阶段，
    *  等无挂起回合收尾（典型为后台结果接续回合的 stopReason='background'
-   *  结束）视为真正收尾。随订阅注销/赛马收官/会话删除清理。 */
-  private readonly awaitingBgDrain = new Set<string>();
+   *  结束）视为真正收尾。随订阅注销/赛马收官/会话删除清理。
+   *  每个挂起带一张绝对超时定时器：引擎账本假阳性/后台任务僵死时 drain
+   *  永远不会来，超时就按现有 transcript 交卷，杜绝赛马永久挂死
+   *  （2026-09-11 codex 初审 wait_agent 回合内消费完子代理结果、接续回合
+   *  不到来导致的死锁事故）。 */
+  private readonly awaitingBgDrain = new Map<string, NodeJS.Timeout>();
 
   constructor(private readonly sessions: SessionManager, private readonly settings: SettingsStore) {
     const persisted = this.loadPersisted();
@@ -235,20 +246,28 @@ export class RaceManager implements RaceSessionHost {
    *  awaitingBgDrain 等 drain，无挂起回合收尾（典型为后台结果接续
    *  回合）才按真正收尾结算。
    *  附带记账：逐内部回合累计 usage，交卷时一并上报（供赛马阶段
-   *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。 */
-  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean) => void): () => void {
+   *  统计）；含 approx 估算则整体标 approx，由编排器拒记（kimi 不计）。
+   *  交卷时按费率表（findPricing + estimateRowCostUsd，与主进程用量统计
+   *  同口径）估算 costUsd 一并上报；未匹配费率（如 relay 别名）不传，不计。 */
+  onTurnEnded(sessionId: string, cb: (stopReason: string, usage?: UsageInfo, quotaExhausted?: boolean, costUsd?: number) => void): () => void {
     let settle: NodeJS.Timeout | undefined;
     // codex 内部回合的间隔实测可达 3-4s（大任务拆回合、回合间要思考），2s
     // 静默窗会在执行者还在写文件时误判交卷 → 审计拿到空改动摘要误判 FAIL
     // （2026-08-08 fork 赛马事故）。codex 放宽到 8s，其余引擎维持 2s。
     const settleMs = this.sessions.engineRef(sessionId)?.engine === 'codex' ? 8000 : 2000;
     const acc: UsageInfo = { inputTokens: 0, outputTokens: 0 };
+    // 最后一回合的上下文占用：费用估算的 contextTiers 分档入参（累计无意义，
+    // 取最具代表性的末回合值）。
+    let lastContextUsed: number | undefined;
     const fold = (usage?: UsageInfo): void => {
       if (!usage) return;
       acc.inputTokens = (acc.inputTokens ?? 0) + (usage.inputTokens ?? 0);
       acc.outputTokens = (acc.outputTokens ?? 0) + (usage.outputTokens ?? 0);
+      acc.cachedInputTokens = (acc.cachedInputTokens ?? 0) + (usage.cachedInputTokens ?? 0);
+      if (usage.contextUsed != null) lastContextUsed = usage.contextUsed;
       if (usage.approx) acc.approx = true;
     };
+    const settleCost = (): number | undefined => this.estimateTurnCostUsd(sessionId, acc, lastContextUsed);
     const off = this.sessions.subscribe(sessionId, (event: EngineEvent) => {
       if (event.type === 'turn.started') {
         // 引擎续跑（自发回合/内部第二回合）→ 撤回待定的交卷。
@@ -259,10 +278,10 @@ export class RaceManager implements RaceSessionHost {
       if (event.type === 'background.status') {
         // KAP pendingCont 30s 超时兜底清零（接续回合始终未自起）→ 挂起的角色
         // 回合不能无限等：按 drain 处理进入静默交卷，产物以现有 transcript 为准。
-        if (event.change === 'timeout' && event.alive === 0 && event.pending === 0 && this.awaitingBgDrain.delete(sessionId)) {
+        if (event.change === 'timeout' && event.alive === 0 && event.pending === 0 && this.unmarkBgDrain(sessionId)) {
           log.info('race', 'background drain timed out; settling withheld role turn', { sessionId });
           if (settle) clearTimeout(settle);
-          settle = setTimeout(() => cb('end_turn', acc), settleMs);
+          settle = setTimeout(() => cb('end_turn', acc, undefined, settleCost()), settleMs);
         }
         return;
       }
@@ -271,8 +290,8 @@ export class RaceManager implements RaceSessionHost {
       const reason = event.stopReason;
       if (reason === 'error' || reason === 'cancelled' || reason === 'interrupted') {
         if (settle) clearTimeout(settle);
-        this.awaitingBgDrain.delete(sessionId); // 异常收束是回合终态，挂起标记随之失效
-        cb(reason, acc, event.quotaExhausted);
+        this.unmarkBgDrain(sessionId); // 异常收束是回合终态，挂起标记随之失效
+        cb(reason, acc, event.quotaExhausted, settleCost());
         return;
       }
       // 后台挂起门：回合收尾时引擎侧仍有未完结后台工作（存活或待接续）
@@ -281,28 +300,69 @@ export class RaceManager implements RaceSessionHost {
       if (event.backgroundPending === true) {
         if (settle) clearTimeout(settle);
         settle = undefined;
-        if (!this.awaitingBgDrain.has(sessionId)) {
-          this.awaitingBgDrain.add(sessionId);
-          log.info('race', 'role turn withheld pending background drain', { sessionId, stopReason: reason });
-        }
+        this.markBgDrain(sessionId, () => {
+          // 绝对超时兜底：drain 信号始终不来（引擎账本假阳性/后台任务僵死）
+          // → 按现有 transcript 交卷，赛马永不挂死。
+          log.warn('race', 'background drain wait exceeded; settling withheld role turn with current transcript', {
+            sessionId, waitMs: BG_DRAIN_MAX_WAIT_MS,
+          });
+          if (settle) clearTimeout(settle);
+          settle = setTimeout(() => cb('end_turn', acc, undefined, settleCost()), settleMs);
+        });
         return;
       }
       // 曾挂起的会话迎来无挂起回合收尾（典型 = 后台任务结果接续回合的
       // stopReason='background' 结束）→ 该角色回合的真正收尾：清标记，
       // 走下方正常交卷路径。
-      if (this.awaitingBgDrain.delete(sessionId)) {
+      if (this.unmarkBgDrain(sessionId)) {
         log.info('race', 'background drained; settling withheld role turn', { sessionId, stopReason: reason });
       }
       // 正常/background 收束：静默 settleMs 后才算交卷（background 收束同样
       // 可能是最终产物所在回合 —— 不再一律忽略）。
       if (settle) clearTimeout(settle);
-      settle = setTimeout(() => cb('end_turn', acc), settleMs);
+      settle = setTimeout(() => cb('end_turn', acc, undefined, settleCost()), settleMs);
     });
     return () => {
       if (settle) clearTimeout(settle);
-      this.awaitingBgDrain.delete(sessionId); // 订阅注销（交卷/被剔除唤醒等）顺带清挂起标记
+      this.unmarkBgDrain(sessionId); // 订阅注销（交卷/被剔除唤醒等）顺带清挂起标记
       off();
     };
+  }
+
+  /** 角色回合费用估算：按会话当前模型匹配费率表（内置 + models.dev + 用户
+   *  自定义），与主进程用量统计同口径（含错峰窗口/上下文分档/CNY 折算）。
+   *  未匹配费率（如 relay 别名）→ undefined = 不计。 */
+  private estimateTurnCostUsd(sessionId: string, usage: UsageInfo, contextUsed?: number): number | undefined {
+    const input = usage.inputTokens ?? 0;
+    const output = usage.outputTokens ?? 0;
+    if (!input && !output) return undefined;
+    const modelId = this.sessions.list().find((s) => s.id === sessionId)?.modelId ?? '';
+    const entry = findPricing(modelId, pricingTable());
+    if (!entry) return undefined;
+    const cached = Math.min(usage.cachedInputTokens ?? 0, input);
+    return estimateRowCostUsd(entry, Date.now(), input, output, cached, this.settings.get().cnyRate, contextUsed);
+  }
+
+  /** 登记后台挂起并挂绝对超时（已挂起 = 保持原定时器不重置，日志只记一次）。
+   *  超时回调由登记处的订阅闭包提供（拿得到 settle/acc/cb），标记清除即
+   *  定时器清除，绝不会过期误火。 */
+  private markBgDrain(sessionId: string, onTimeout: () => void): void {
+    if (this.awaitingBgDrain.has(sessionId)) return;
+    const timer = setTimeout(() => {
+      this.awaitingBgDrain.delete(sessionId);
+      onTimeout();
+    }, BG_DRAIN_MAX_WAIT_MS);
+    this.awaitingBgDrain.set(sessionId, timer);
+    log.info('race', 'role turn withheld pending background drain', { sessionId });
+  }
+
+  /** 摘挂起标记（并清超时定时器）；返回是否曾挂起（语义同原 Set.delete）。 */
+  private unmarkBgDrain(sessionId: string): boolean {
+    const timer = this.awaitingBgDrain.get(sessionId);
+    if (!timer) return false;
+    clearTimeout(timer);
+    this.awaitingBgDrain.delete(sessionId);
+    return true;
   }
 
   /** 会话删除时清掉其后台挂起标记（由 ipc.ts 的 sessionDelete 处理器
@@ -310,7 +370,7 @@ export class RaceManager implements RaceSessionHost {
    *  下标记也惰性失效 —— 已删会话不再产生任何回合事件，残留标记不
    *  影响判定。 */
   onSessionDeleted(sessionId: string): void {
-    this.awaitingBgDrain.delete(sessionId);
+    this.unmarkBgDrain(sessionId);
   }
 
   emit(raceId: string, event: RaceEvent): void {
@@ -364,7 +424,7 @@ export class RaceManager implements RaceSessionHost {
     if (!sessions) return;
     let cleared = 0;
     for (const sid of Object.values(sessions)) {
-      if (sid && this.awaitingBgDrain.delete(sid)) cleared += 1;
+      if (sid && this.unmarkBgDrain(sid)) cleared += 1;
     }
     if (cleared) log.info('race', 'cleared background-drain marks on race finish', { raceId, cleared });
   }
@@ -384,8 +444,20 @@ export class RaceManager implements RaceSessionHost {
       return groups.map((g) => {
         if (g.stage === 'done') return g;
         if (!g.parentSessionId || !alive.has(g.parentSessionId)) return { ...g, stage: 'done' as const };
+        // AI 初审在飞（未收场、无推荐、未采纳）不是纯等待用户 —— 进程重启
+        // 时评审链已死，必须按中断恢复（resume 会重跑 runPreJudge），否则
+        // 永远定格在「初审评审中」且无恢复入口（2026-09-11 死锁事故）。
+        const preJudgeInflight =
+          g.stage === 'judging' &&
+          !!g.preJudgeMode &&
+          g.preJudgeMode !== 'off' &&
+          g.preJudgeMode !== 'designate' &&
+          !g.adopt &&
+          !g.preJudgeRecommendation &&
+          !g.preJudgeSettled;
         const waitingUser =
           g.stage === 'judging' &&
+          !preJudgeInflight &&
           (!g.adopt || (!!g.finalPlan && g.annotations.length < g.finalPlanVersion));
         return { ...g, interrupted: !waitingUser };
       });

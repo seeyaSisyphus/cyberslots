@@ -25,10 +25,11 @@
   --ink-soft: #605e56;
   --ink-faint: #6f6b62;
   --line: #e9e4d3;
-  /* 流光高光端点（activity-text/effort-max-label）：浅色取 ink-faint↔ink
-   *  中点附近——流光是「墨色加深柔波」而非「黑带闪过」（ink 近纯黑太硬）；
+  /* 流光高光端点（activity-text/effort-max-label）：浅色统一对齐主墨色 var(--ink)，
+   *  由 15%~85% 钟形宽波 + color-mix 65% 双翼羽化承担平滑渐变，
+   *  彻底消除 16% 窄尖峰的闪黑感，同时在纯白/米色浅底上拉开视觉对比度；
    *  暗色反向取 ink 亮扫（见 dark 块）。 */
-  --shimmer-hi: #55524a;
+  --shimmer-hi: var(--ink);
   /* 浅色深金（品牌金压深适配奶油底），与暗色香槟金同属黑金体系 */
   --accent: #96721f;
   --accent-soft: #f1e8cf;
@@ -123,8 +124,8 @@
   --ink-soft: #5a5c63;
   --ink-faint: #75787f;
   --line: #e2e2e2;
-  /* 流光高光端点：米色肤同策略（ink-faint #75787f ↔ ink #2b2c30 中点）。 */
-  --shimmer-hi: #53555c;
+  /* 流光高光端点：纯白肤同策略，对齐主墨色 var(--ink)。 */
+  --shimmer-hi: var(--ink);
 }
 
 html,
@@ -836,21 +837,22 @@ input[type='number']::-webkit-inner-spin-button {
   color: transparent;
   -webkit-text-fill-color: transparent;
   pointer-events: none;
-  /* 窄光点扫过：非透明区 16% × 220% tile ≈ 35% 文字宽，接近 claude code
-   * 的 3 列字符光点；100deg 的斜切会让短文本光带宽而糊，改横向 90deg。
-   * 文字层单独用 activity-shimmer-slide，保证光点从两侧离屏进出场；
-   * shimmer-slide 仍供 card/tool 的 background-size:200% 扫描线共用。
-   * 节奏按同类实现
-   * 列离屏行程，"Thinking" 一轮 ≈6s、扫过本体 ~2.6s）：3.6s 周期 = 光带
-   * 扫过文字 ~2.3s（比 CC 略快）+ 离屏空档 ~1.3s（比 CC 短，保留连贯感）。 */
-  background: linear-gradient(90deg,
-      transparent 42%,
+  /* 宽波平滑钟形扫光：15%~85% 宽波 + 36%/64% 处 65% 浓度羽化过渡，
+   * 配合 220% tile 形成覆盖整段词语的水墨水波/亮扫波动；90deg 横向。
+   * 2.6s 连续流动周期：扫过本体 ~1.8s + 离屏空档 ~0.8s，
+   * 消除原 3.6s 周期下长达 1.3s 的文字静止死寂期，双端连贯灵动。 */
+  background: linear-gradient(
+      90deg,
+      transparent 15%,
+      color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
       var(--shimmer-hi) 50%,
-      transparent 58%);
+      color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
+      transparent 85%
+  );
   background-size: 220% 100%;
   -webkit-background-clip: text;
   background-clip: text;
-  animation: activity-shimmer-slide 3.6s linear infinite;
+  animation: activity-shimmer-slide 2.6s linear infinite;
 }
 
 @keyframes activity-shimmer-slide {

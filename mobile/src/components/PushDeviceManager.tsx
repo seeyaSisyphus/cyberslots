@@ -89,7 +89,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
 
       {devices === null ? (
         <div className="mt-3 flex items-center gap-2" style={{ color: 'var(--ink-faint)' }}>
-          <BrandSpinner size={13} />
+          <BrandSpinner size={13} color="var(--accent)" />
           <span className="text-[11.5px]">{t('loading')}</span>
         </div>
       ) : devices.length === 0 ? (

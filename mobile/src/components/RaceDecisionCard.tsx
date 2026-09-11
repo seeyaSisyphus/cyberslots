@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, Maximize2, PenLine } from 'lucide-react';
+import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
@@ -16,6 +16,7 @@ import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
+import { ConfirmDialog } from './ConfirmDialog';
 import MdPre from './MdCodeBlock';
 import { MdFenceScope } from './mdFence';
 import type { RemoteMessage, RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
@@ -63,7 +64,7 @@ function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX
       style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
     >
       <div className="flex items-center justify-center gap-2">
-        <BrandSpinner size={14} /> {text}
+        <BrandSpinner size={14} color="var(--accent)" /> {text}
       </div>
       {preview && (
         <div
@@ -81,9 +82,11 @@ function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX
 export default function RaceDecisionCard({
   race,
   onViewArtifact,
+  onTune,
 }: {
   race: RemoteRaceGroup;
   onViewArtifact: (kind: RemoteRaceArtifactKind, title: string) => void;
+  onTune: () => void;
 }): JSX.Element | null {
   const t = useT();
   const adoptRace = useRemoteStore((s) => s.adoptRace);
@@ -91,6 +94,8 @@ export default function RaceDecisionCard({
   const finalizeRace = useRemoteStore((s) => s.finalizeRace);
   const acceptPreJudge = useRemoteStore((s) => s.acceptPreJudge);
   const dismissPreJudge = useRemoteStore((s) => s.dismissPreJudge);
+  const restartRacePlanning = useRemoteStore((s) => s.restartRacePlanning);
+  const rerunRaceJudge = useRemoteStore((s) => s.rerunRaceJudge);
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const showToast = useRemoteStore((s) => s.showToast);
   const planText = useRemoteStore((s) => s.raceArtifacts[`${race.id}:finalPlan`]);
@@ -102,6 +107,9 @@ export default function RaceDecisionCard({
   const [note, setNote] = useState('');
   const [sending, setSending] = useState(false);
   const [pendingRevise, setPendingRevise] = useState(false);
+  const [pendingRework, setPendingRework] = useState(false);
+  const [confirmRestart, setConfirmRestart] = useState(false);
+  const [restartBusy, setRestartBusy] = useState(false);
   const [seenVersion, setSeenVersion] = useState(race.finalPlanVersion);
 
   // AI 初审推荐到达时自动选中推荐策略（用户可改；与桌面 AdoptStep 同行为）。
@@ -126,16 +134,20 @@ export default function RaceDecisionCard({
     if (race.awaitingFinalize) void loadRaceArtifact(race.id, 'finalPlan');
   }, [race.id, race.awaitingFinalize, race.finalPlanVersion, loadRaceArtifact]);
 
-  // 修订等待态解除：版本号前进（新方案到达）/ 裁判出错 / 赛马被打断。
+  // 修订/重出等待态解除：版本号前进（新方案到达）/ 裁判出错 / 赛马被打断。
   const judgeStatus = race.roleViews.judge?.status;
   useEffect(() => {
     if (race.finalPlanVersion !== seenVersion) {
       setSeenVersion(race.finalPlanVersion);
       setPendingRevise(false);
+      setPendingRework(false);
     }
   }, [race.finalPlanVersion, seenVersion]);
   useEffect(() => {
-    if (judgeStatus === 'error' || race.interrupted) setPendingRevise(false);
+    if (judgeStatus === 'error' || race.interrupted) {
+      setPendingRevise(false);
+      setPendingRework(false);
+    }
   }, [judgeStatus, race.interrupted]);
 
   if (race.stage !== 'judging' || race.interrupted) return null;
@@ -173,6 +185,14 @@ export default function RaceDecisionCard({
       if (!ok) showToast(t('raceDecisionError'));
     };
     const preJudge = race.preJudgeRecommendation;
+    const submitRestartPlanning = async (): Promise<void> => {
+      if (restartBusy) return;
+      setRestartBusy(true);
+      const ok = await restartRacePlanning(race.id);
+      setRestartBusy(false);
+      setConfirmRestart(false);
+      if (!ok) showToast(t('raceDecisionError'));
+    };
     return (
       <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
         <div className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('raceDecisionTitle')}</div>
@@ -257,6 +277,38 @@ export default function RaceDecisionCard({
           {sending && <BrandSpinner size={13} color="#fff" />}
           {t('raceDecisionSubmit')}
         </button>
+
+        {/* 次级操作：对方案不满意可重跑规划（确认后清空方案/反驳回炉）；或先调整选手再决策 */}
+        <div className="mt-2 flex gap-2">
+          <button
+            type="button"
+            disabled={sending}
+            onClick={() => setConfirmRestart(true)}
+            className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
+            style={{ border: '1px solid color-mix(in srgb, var(--warn) 30%, var(--line))', background: 'var(--bg-input)', color: 'var(--warn)' }}
+          >
+            <RotateCcw size={12} /> {t('raceRestartPlanning')}
+          </button>
+          <button
+            type="button"
+            disabled={sending}
+            onClick={onTune}
+            className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
+            style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+          >
+            <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+          </button>
+        </div>
+
+        <ConfirmDialog
+          open={confirmRestart}
+          title={t('raceRestartPlanningConfirmTitle')}
+          message={t('raceRestartPlanningConfirmMsg')}
+          confirmLabel={t('raceRestartPlanning')}
+          busy={restartBusy}
+          onClose={() => setConfirmRestart(false)}
+          onConfirm={() => void submitRestartPlanning()}
+        />
       </div>
     );
   }
@@ -282,6 +334,18 @@ export default function RaceDecisionCard({
       const ok = await finalizeRace(race.id);
       setSending(false);
       if (!ok) showToast(t('raceDecisionError'));
+    };
+    // 重新出方案：按既定策略白纸重出（v+1 覆盖），等待新版本号到达解除等待态。
+    const submitRerunJudge = async (): Promise<void> => {
+      if (sending) return;
+      setSending(true);
+      const ok = await rerunRaceJudge(race.id);
+      setSending(false);
+      if (!ok) {
+        showToast(t('raceDecisionError'));
+        return;
+      }
+      setPendingRework(true);
     };
     return (
       <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
@@ -324,7 +388,7 @@ export default function RaceDecisionCard({
             </MdFenceScope>
           ) : (
             <div className="flex justify-center py-4">
-              <BrandSpinner size={16} />
+              <BrandSpinner size={16} color="var(--accent)" />
             </div>
           )}
         </div>
@@ -338,9 +402,9 @@ export default function RaceDecisionCard({
           </div>
         )}
 
-        {pendingRevise ? (
+        {pendingRevise || pendingRework ? (
           <div className="mt-2 flex items-center justify-center gap-1.5 py-1 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={13} /> {t('raceRevising')}
+            <BrandSpinner size={13} color="var(--accent)" /> {pendingRevise ? t('raceRevising') : t('raceRerunJudgeWorking')}
           </div>
         ) : (
           <>
@@ -372,6 +436,27 @@ export default function RaceDecisionCard({
                 <Check size={14} /> {t('raceFinalizeSubmit')}
               </button>
             </div>
+            {/* 次级操作：不满意方案可让裁判白纸重出（v+1 覆盖）；或先调整裁判/选手再重出 */}
+            <div className="mt-2 flex gap-2">
+              <button
+                type="button"
+                disabled={sending}
+                onClick={() => void submitRerunJudge()}
+                className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
+                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+              >
+                <RefreshCw size={12} /> {t('raceRerunJudge')}
+              </button>
+              <button
+                type="button"
+                disabled={sending}
+                onClick={onTune}
+                className="flex h-8 flex-1 items-center justify-center gap-1 rounded-xl text-[11.5px] transition active:scale-[0.98] disabled:opacity-40"
+                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)', color: 'var(--ink-soft)' }}
+              >
+                <SlidersHorizontal size={12} /> {t('raceTuneAdjust')}
+              </button>
+            </div>
           </>
         )}
       </div>
@@ -379,6 +464,7 @@ export default function RaceDecisionCard({
   }
 
   // 已采纳待出稿窗口（裁判回合进行中）：lane 卡也在播，但给一张明确的等待卡。
+  // 反悔（重选策略）入口与桌面一致放在错误横幅上（裁判被中止/报错时出现）。
   if (race.adoptStrategy && !race.hasFinalPlan) return <WaitingCard text={t('raceJudgeWorkingMobile')} />;
   return null;
 }

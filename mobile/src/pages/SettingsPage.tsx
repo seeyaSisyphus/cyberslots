@@ -352,7 +352,7 @@ export default function SettingsPage(): JSX.Element {
   if (!settings) {
     return (
       <div className="mx-auto flex h-full w-full max-w-md flex-col items-center justify-center gap-2 px-5 text-ink-faint">
-        <BrandSpinner size={32} />
+        <BrandSpinner size={32} color="var(--brand-star)" />
         <span className="text-[13px]">{t('syncingSettings')}</span>
       </div>
     );
@@ -704,7 +704,7 @@ export default function SettingsPage(): JSX.Element {
 
               {catalogLoading && !catalog ? (
                 <div className="flex items-center justify-center gap-2 rounded-2xl bg-bg-panel/75 px-4 py-6 text-[12.5px] text-ink-faint">
-                  <BrandSpinner size={14} />
+                  <BrandSpinner size={14} color="var(--accent)" />
                   <span>{t('loading')}</span>
                 </div>
               ) : !catalog ? (

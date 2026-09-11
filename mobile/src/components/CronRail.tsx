@@ -157,7 +157,7 @@ function ActionRow({
       style={surface}
     >
       <span className="flex h-5 w-5 shrink-0 items-center justify-center" style={{ color: titleColor }}>
-        {busy ? <BrandSpinner size={14} /> : icon}
+        {busy ? <BrandSpinner size={14} color={isPrimary ? '#fff' : 'var(--accent)'} /> : icon}
       </span>
       <span className="min-w-0 flex-1">
         <span className="block text-[14px] font-semibold" style={{ color: titleColor }}>
