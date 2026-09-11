@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowLeft, ArrowUpRight, CircleAlert, MessageSquare, OctagonX, Play, RotateCcw, Scissors, SlidersHorizontal, Undo2, X } from 'lucide-react';
+import { ArrowLeft, ArrowUpRight, CircleAlert, MessageSquare, Play, RotateCcw, Scissors, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -478,17 +478,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               if (race.interrupted) void resumeRace(race.id).then(() => showToast(t('racePageResume')));
               else void stopRace(race.id).then(() => showToast(t('racePageStop')));
             }}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90"
-            style={{
-              background: race.interrupted
-                ? 'color-mix(in srgb, var(--accent) 15%, transparent)'
-                : 'color-mix(in srgb, var(--err) 12%, transparent)',
-              color: race.interrupted ? 'var(--accent)' : 'var(--err)',
-            }}
+            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90 ${
+              race.interrupted
+                ? 'text-accent active:bg-accent/10'
+                : 'text-ink-faint active:text-err active:bg-err/10 hover:text-ink-soft'
+            }`}
             aria-label={race.interrupted ? t('racePageResume') : t('racePageStop')}
             title={race.interrupted ? t('racePageResume') : t('racePageStop')}
           >
-            {race.interrupted ? <Play size={15} className="translate-x-[0.5px]" /> : <OctagonX size={15} />}
+            {race.interrupted ? <Play size={14} className="translate-x-[0.5px]" /> : <Square size={12} fill="currentColor" />}
           </button>
         )}
       </div>

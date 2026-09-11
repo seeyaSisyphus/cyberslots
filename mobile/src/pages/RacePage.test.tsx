@@ -283,8 +283,12 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     const backBtn = container.querySelector('button[aria-label="返回对话"]');
     expect(backBtn).not.toBeNull();
     expect(backBtn?.textContent?.trim()).toBe('');
+    // 3. 顶栏中止按钮为纯图标，不含汉字
+    const stopBtn = container.querySelector('button[aria-label="中止"]');
+    expect(stopBtn).not.toBeNull();
+    expect(stopBtn?.textContent?.trim()).toBe('');
 
-    // 3. 所属对话移至内容区面包屑胶囊中
+    // 4. 所属对话移至内容区面包屑胶囊中
     expect(container.textContent).toContain('所属对话 · 主对话');
   });
 
