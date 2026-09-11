@@ -26,6 +26,7 @@ import {
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../store/chatStore';
 import { worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -185,11 +186,14 @@ export default function GlobalSearchDialog({
     return { groups: filteredGroups, totalMatchedHits: total };
   }, [rawHits, sessionMap, filterMode]);
 
-  // 最近活跃对话（供空输入状态直接快速直达）
+  // 最近活跃对话（供空输入状态直接快速直达）。家族时间戳基于全量会话计算
+  //（候选里已滤掉 sidechat/赛马角色，但它们作为不可见子孙仍参与冒泡，
+  // 与侧栏/总控台同口径）；展示只取前 5 条普通会话。
   const recentSessions = useMemo(() => {
-    return sessions
-      .filter((s) => !s.archived && !s.raceId && !s.sidechat)
-      .sort((a, b) => b.updatedAt - a.updatedAt)
+    const candidates = sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat);
+    const familyTimes = computeFamilyTimestamps(sessions);
+    return [...candidates]
+      .sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt))
       .slice(0, 5);
   }, [sessions]);
 

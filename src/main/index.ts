@@ -47,6 +47,7 @@ import {
   resolveInitialWindowBounds,
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { IPC } from '@shared/ipc';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
@@ -249,9 +250,11 @@ function stopRunningSessions(): void {
 function refreshTrayMenu(): void {
   if (!tray) return;
   const all = sessions?.list() ?? [];
+  const familyTimes = computeFamilyTimestamps(all);
+  const t = (m: (typeof all)[number]): number => familyTimes.get(m.id) ?? m.updatedAt;
   const recent = all
     .filter((m) => !m.archived && !m.sidechat && !m.raceId)
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .sort((a, b) => t(b) - t(a))
     .slice(0, 5);
   const running = all.filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
   const recentItems: Electron.MenuItemConstructorOptions[] = recent.length

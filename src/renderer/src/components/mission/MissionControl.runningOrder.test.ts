@@ -75,6 +75,19 @@ describe('stableRunningOrder · 进行中泳道稳定排序', () => {
   });
 });
 
+describe('stableRunningOrder · 家族时间戳由调用方按全量会话传入', () => {
+  it('新成员排序用外部家族时间戳：不可见 sidechat 子孙活动把父行排到更前', () => {
+    const a = meta('a', 100);
+    const b = meta('b', 200);
+    // a 自身时间旧，但其名下 sidechat 刚跑完（900）→ 家族时间戳把 a 顶到 b 前。
+    const familyTimes = new Map([
+      ['a', 900],
+      ['b', 200],
+    ]);
+    expect(stableRunningOrder([], [b, a], familyTimes).map((s) => s.id)).toEqual(['a', 'b']);
+  });
+});
+
 describe('partitionBoardSessions · 引擎启动态与对话进行中解耦', () => {
   it('starting 单独出现进默认 done 桶，不进 running 桶', () => {
     const starting = { ...meta('s', 10), status: 'starting' as const };

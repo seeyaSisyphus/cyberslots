@@ -18,6 +18,7 @@ import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -830,10 +831,13 @@ export class SessionManager {
     this.permissionInterceptor = fn;
   }
 
+  /** 全量会话列表（含 sidechat/赛马角色会话）。按家族时间戳降序：子分支的活动
+   *  在排序期冒泡到根（computeFamilyTimestamps，宇宙取全量会话），父级自身
+   *  updatedAt 保持真实 —— 展示时间与排序解耦。 */
   list(): SessionMeta[] {
-    return [...this.sessions.values()]
-      .map((s) => s.meta)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const metas = [...this.sessions.values()].map((s) => s.meta);
+    const familyTimes = computeFamilyTimestamps(metas);
+    return metas.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt));
   }
 
   async create(req: SessionCreateRequest): Promise<SessionMeta> {
@@ -3927,7 +3931,8 @@ export class SessionManager {
 
   // -------------------------------------------------------- global search
 
-  /** 跨会话全文搜索：先匹配标题，再按 updatedAt 降序扫描消息文件匹配内容。
+  /** 跨会话全文搜索：先匹配标题，再按家族时间戳降序扫描消息文件匹配内容
+   *  （家族宇宙取全量会话 —— scope 场景下祖先/子孙缺失会安全降级为自身时间）。
    *  纯 CPU 同步搜索（消息文件已在内存），结果上限 limit（默认 50）。 */
   search(req: SessionSearchRequest): SearchHit[] {
     const q = req.query.trim().toLowerCase();
@@ -3936,11 +3941,12 @@ export class SessionManager {
     const hits: SearchHit[] = [];
     const scope = req.sessionIds ? new Set(req.sessionIds) : undefined;
 
-    // 按 updatedAt 降序排列会话（最近的优先）；传了 sessionIds 时只扫指定范围。
-    const sorted = [...this.sessions.values()]
-      .map((s) => s.meta)
-      .filter((meta) => !scope || scope.has(meta.id))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    // 家族时间戳按全量会话计算（与 list() 同口径），再按 scope 取出待扫描集合。
+    const allMetas = [...this.sessions.values()].map((s) => s.meta);
+    const familyTimes = computeFamilyTimestamps(allMetas);
+    const sorted = (scope ? allMetas.filter((meta) => scope.has(meta.id)) : allMetas).sort(
+      (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
+    );
 
     // 1. 标题匹配
     for (const meta of sorted) {
@@ -5289,9 +5295,9 @@ export class SessionManager {
           s.adapter = undefined;
         }
         // 仅真正开跑才刷 updatedAt — 预热/唤醒的状态过渡不该改变
-        // 侧栏排序（与 renderer 侧同规则）。子分支开跑同样沿祖先链冒泡，
-        // 父会话作为侧栏锚点行要跟着上浮。
-        if (event.status === 'running') this.bumpChain(s.meta);
+        // 侧栏排序（与 renderer 侧同规则）。子分支开跑时家族冒泡在排序期
+        // 生效（list() 内 computeFamilyTimestamps），父级自身时间不动。
+        if (event.status === 'running') s.meta.updatedAt = Date.now();
         // 持久化运行态：崩溃/重启后 loadPersistedMetas 才能据此识别
         // 「上次仍在执行/待回答」并标记未读（否则中断的任务无痕）。
         this.persistMetas();
@@ -5354,10 +5360,10 @@ export class SessionManager {
             }
           }
           // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 会被
-          // 已读/改名/链冒泡等刷新，表达不了完成顺序）。
+          // 已读/改名等展示态操作刷新，表达不了完成顺序）。
           s.meta.completedAt = Date.now();
         }
-        this.bumpChain(s.meta); // 真实活动 — 回合完成刷新排序时间（含祖先链冒泡）
+        s.meta.updatedAt = Date.now(); // 真实活动 — 回合完成刷新排序时间（家族冒泡在排序期推导）
         this.persistMetas();
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
         // 串行化进 scanSettle 链：changesDigest（赛马审计）会等它落地再取摘要。
@@ -5818,20 +5824,15 @@ export class SessionManager {
     return s;
   }
 
-  /** 沿祖先链刷新 updatedAt（不落盘 — 调用方负责持久化）。
-   *  fork / 切引擎 chained 子会话的活动要把整条链的排序时间一并刷新：
-   *  侧栏以根锚点行定序、子行永远缩进在父下方 —— 父会话不跟着动，子分支
-   *  里发了新任务也排不到前面。渲染层 chatStore.bumpSessionChain 同规则镜像。 */
-  private bumpChain(meta: SessionMeta): void {
-    const now = Date.now();
-    for (let cur: SessionMeta | undefined = meta; cur; ) {
-      cur.updatedAt = now;
-      cur = cur.parentId ? this.sessions.get(cur.parentId)?.meta : undefined;
-    }
-  }
-
+  /** 刷新该会话自身的 updatedAt（不落盘 — 调用方负责持久化）后落盘。
+   *  只刷本体：fork / 切引擎子分支的活动不再沿 parentId 链物理改写祖先的
+   *  updatedAt —— 「最近活动时间」属于真实发生对话的那个会话，父卡片不该
+   *  显示「刚刚」（旧实现整链覆写导致父卡时间失真并顶到「已完成」列首）。
+   *  排序期的家族冒泡（computeFamilyTimestamps，list() / search() / 托盘）
+   *  负责让有新进展的分支所在整棵树浮到顶层，父级自身时间保持真实。
+   *  渲染层 chatStore 同规则镜像。 */
   private touch(meta: SessionMeta): void {
-    this.bumpChain(meta);
+    meta.updatedAt = Date.now();
     this.persistMetas();
   }
 

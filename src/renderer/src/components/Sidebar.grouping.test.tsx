@@ -329,3 +329,36 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     host.remove();
   });
 });
+
+describe('applyFilter · 家族时间戳冒泡排序（展示时间与排序解耦）', () => {
+  it('父会话按家族最大时间参与排序：不可见 sidechat 子孙的活动把父行顶到最前', () => {
+    // 父自身很久没动（updatedAt=10），普通会话新（=50）；
+    // 父名下有一个不展示的 sidechat 子会话（=90）。
+    const parent = meta('p', { updatedAt: 10 });
+    const chat = meta('c', { updatedAt: 50 });
+    const sidechat = meta('sc', { parentId: 'p', sidechat: true, updatedAt: 90 });
+
+    // 展示集只有 parent/chat（sidechat 被视作不入侧栏成员）；家族宇宙传全量。
+    const out = applyFilter([parent, chat], DEFAULT_FILTER, {}, [parent, chat, sidechat]);
+
+    expect(out.map((s) => s.id)).toEqual(['p', 'c']);
+    // 父自身的展示时间不被物理改写（仍是自己的真实活动时间）。
+    expect(out.find((s) => s.id === 'p')!.updatedAt).toBe(10);
+  });
+
+  it('缺省家族宇宙时按展示集自身时间排序（单测/无隐藏子孙场景）', () => {
+    const parent = meta('p', { updatedAt: 10 });
+    const chat = meta('c', { updatedAt: 50 });
+    const out = applyFilter([parent, chat], DEFAULT_FILTER, {});
+
+    expect(out.map((s) => s.id)).toEqual(['c', 'p']);
+  });
+
+  it('created 排序分支不受家族时间戳影响', () => {
+    const parent = meta('p', { updatedAt: 90, createdAt: 1 });
+    const chat = meta('c', { updatedAt: 10, createdAt: 5 });
+    const out = applyFilter([parent, chat], { ...DEFAULT_FILTER, sort: 'created' }, {});
+
+    expect(out.map((s) => s.id)).toEqual(['c', 'p']);
+  });
+});

@@ -4,9 +4,10 @@ import type { SessionMeta } from '@shared/types';
  * 切引擎分支（`chained`）在数据上仍是独立新会话，但视觉上“接管”父会话：
  * 同一条对话沿 parentId 链折叠，只显示链上最新叶子。
  *
- * 总控台是平铺看板，若不折叠，父子会以同标题出两张卡；且子分支活动会经
- * `bumpSessionChain` 把整条祖先链的 `updatedAt` 一起刷新，导致早已完成的父卡
- * 被顶到「已完成」列顶部、时间显示「刚刚」——看起来就像同一个对话被重复列出。
+ * 总控台是平铺看板，若不折叠，父子会以同标题出两张卡。
+ * （历史背景：旧版 bumpSessionChain 会物理冒泡祖先链 updatedAt 导致父卡
+ * 时间失真；现已改为排序期 computeFamilyTimestamps 家族推导，父级自身
+ * updatedAt 保持真实，本折叠保留纯为去重展示。）
  *
  * 普通 fork（`␂` 前缀、`chained` 未设）不算接管，父卡保留。
  */
