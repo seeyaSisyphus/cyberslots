@@ -124,7 +124,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              {/* dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱）—— 本弹窗
+              {/* dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）；本弹窗
                   可调角色 = 选手 + 裁判，全是只读角色，dsh 一律禁选。 */}
               <Tip content={t('raceDshBuilderOnlyTip')}>
                 <select

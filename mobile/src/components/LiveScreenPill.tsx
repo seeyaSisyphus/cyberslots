@@ -71,7 +71,7 @@ export function LiveScreenPill({
             <Monitor size={12} style={{ color: 'var(--accent)' }} />
           )}
         </span>
-        <BrandSpinner size={11} spinning={acting} />
+        <BrandSpinner size={11} color={acting ? 'var(--accent)' : 'var(--ink-faint)'} spinning={acting} />
         <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
           {label}
         </span>

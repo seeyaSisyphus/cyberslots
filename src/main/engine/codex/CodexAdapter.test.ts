@@ -471,4 +471,64 @@ describe('CodexAdapter 后台子代理挂起账本（降级收账）', () => {
     expect(bg[bg.length - 1]).toMatchObject({ change: 'started', alive: 1, pending: 0 });
     void adapter.dispose();
   });
+
+  it('子代理在父回合内跑完（wait_agent 消费）→ 终结减记，父回合收尾不再挂起', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => {};
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1', 'sub-2']) });
+    // sub-1：SubAgentActivity(completed) 与子线程 turn/completed 双到 —— 只减记一次。
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'completed', agentThreadId: 'sub-1' },
+    });
+    as.onNotification('turn/completed', { threadId: 'sub-1', turn: { id: 'st-1', status: 'completed' } });
+    // sub-2：仅子线程 turn/completed 到达。
+    as.onNotification('turn/completed', { threadId: 'sub-2', turn: { id: 'st-2', status: 'completed' } });
+    expect(bgEvents(events).map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['started', 2, 0],
+      ['terminated', 1, 0],
+      ['terminated', 0, 0],
+    ]);
+    // 父回合收尾：挂起账已减空 —— backgroundPending=false（2026-09-11 初审死锁回归锚点）。
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 't1', status: 'completed' } });
+    const end = events.find((e) => e.type === 'turn.ended');
+    expect(end).toBeTruthy();
+    expect((end as { backgroundPending?: boolean }).backgroundPending).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('SubAgentActivity(interrupted) 减记并收卡 canceled', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1']) });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'interrupted', agentThreadId: 'sub-1' },
+    });
+    expect(bgEvents(events).map((e) => [e.change, e.alive])).toEqual([
+      ['started', 1],
+      ['terminated', 0],
+    ]);
+    expect(upserts(events).some((e) => e.toolCallId === 'subagent:sub-1' && e.status === 'canceled')).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('减记删出去重集：同线程再次 started 重新计数', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', { threadId: 'thread-parent', turnId: 't1', item: spawnItem('c1', ['sub-1']) });
+    as.onNotification('turn/completed', { threadId: 'sub-1', turn: { id: 'st-1', status: 'completed' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't2',
+      item: { type: 'subAgentActivity', id: 'a2', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/audit_y' },
+    });
+    expect(bgEvents(events).map((e) => [e.change, e.alive])).toEqual([
+      ['started', 1],
+      ['terminated', 0],
+      ['started', 1],
+    ]);
+    void adapter.dispose();
+  });
 });

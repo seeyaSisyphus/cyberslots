@@ -429,7 +429,7 @@ export function FilePreviewView({
       <div className="min-h-0 flex-1">
         {loading ? (
           <div className="flex h-full items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={14} /> 正在读取
+            <BrandSpinner size={14} color="var(--accent)" /> 正在读取
           </div>
         ) : error ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-[12px]" style={{ color: 'var(--ink-faint)' }}>

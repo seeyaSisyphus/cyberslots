@@ -523,9 +523,24 @@ export interface RemoteTaskCardView {
   };
 }
 
-/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard/raceResult 与工具正文 */
+/** 赛马结果汇报投影（桌面 UnifiedMessage.raceResult 的同构精简版）：
+ *  手机端据此渲染「赛马完成 · 最终方案」卡片，而非普通用户气泡。 */
+export interface RemoteRaceResult {
+  raceId: string;
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  delivered: boolean;
+  /** 审计未通过但用户人工放行交付（显示「人工放行」而非普通已交付）。 */
+  overridden?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+}
+
+/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard 与工具正文；
+ *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -930,6 +945,14 @@ export interface RemoteCronTask {
   attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
+  /** 多绑对话（批量任务）；与 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;

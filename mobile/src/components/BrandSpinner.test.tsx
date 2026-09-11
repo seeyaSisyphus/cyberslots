@@ -53,6 +53,21 @@ describe('BrandSpinner 移动端品牌星芒加载组件', () => {
     await act(async () => root.unmount());
   });
 
+  it('支持传入 var(--accent) 品牌主体色', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<BrandSpinner size={14} color="var(--accent)" />);
+    });
+
+    const svg = host.querySelector('svg');
+    expect(svg?.getAttribute('fill')).toBe('var(--accent)');
+
+    await act(async () => root.unmount());
+  });
+
   it('spinning=false 时移除 brand-sparkle 动画类定格', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

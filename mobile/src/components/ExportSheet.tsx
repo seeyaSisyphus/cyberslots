@@ -556,7 +556,7 @@ export function ExportSheet({
                 <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-ink-soft scroll-quiet">
                   {loading ? (
                     <div className="flex items-center gap-2 py-4 text-ink-faint">
-                      <BrandSpinner size={12} />
+                      <BrandSpinner size={12} color="var(--accent)" />
                       <span>{t('exportLoading')}</span>
                     </div>
                   ) : (

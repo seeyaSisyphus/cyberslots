@@ -70,6 +70,7 @@ import {
   canonicalWorkspaceRoot,
   findWorkspacesByFingerprint,
   isSameWorkspacePath,
+  normalizeWorkspacePath,
   workspaceDisplayName,
   workspacePathKey,
 } from '../workspace/workspacePaths';
@@ -426,11 +427,13 @@ export class SessionManager {
    *  工作（同 workspaceRemove 语义）。 */
   private sweepWorktreeWorkspaceEntities(): void {
     const settings = this.settings.get();
-    if (settings.workspaces.length === 0) return;
+    // 容错 ?? []：测试夹具与历史 settings.json 可能不带 workspaces 字段。
+    const workspaces = settings.workspaces ?? [];
+    if (workspaces.length === 0) return;
     const wtRoot = workspacePathKey(join(app.getPath('userData'), 'worktrees')) + '/';
-    const kept = settings.workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
-    if (kept.length === settings.workspaces.length) return;
-    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: settings.workspaces.length - kept.length });
+    const kept = workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
+    if (kept.length === workspaces.length) return;
+    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: workspaces.length - kept.length });
     this.settings.set({ workspaces: kept });
   }
 
@@ -504,6 +507,15 @@ export class SessionManager {
 
   setVisionTools(provider: VisionToolProvider | undefined): void {
     this.visionTools = provider;
+  }
+
+  /** 按宿主会话查其发起的全部赛马的角色会话 id（sessionUsageCost 赛马归并用）。
+   *  注入而非直接依赖 RaceManager —— 依赖方向是 RaceManager → SessionManager，
+   *  反向直接引用会成环；index.ts 在两者都构造完成后装配。 */
+  private raceRoleSessionsOf: (parentSessionId: string) => string[] = () => [];
+
+  setRaceRoleSessionsResolver(resolver: (parentSessionId: string) => string[]): void {
+    this.raceRoleSessionsOf = resolver;
   }
 
   /** 视觉 MCP 匹配用的模型 ID：claude 引擎把别名槽位（sonnet/haiku 等）解析为
@@ -836,7 +848,9 @@ export class SessionManager {
     // per-engine native 硬放行 (claude --add-dir / codex writable_roots /
     // omp --add-dir / opencode 会话级权限预放行；kimi acp 无任何原生
     // 通道 — 已验证 CLI/ACP 均不收多根参数，仅剩提示注入).
-    const cwd = workspace?.folders[0] ?? req.cwd ?? '';
+    // 路径表示归一（正反斜杠 / 尾斜杠）：cwd 是项目分组键（project.list、
+    // 桌面侧栏、手机端会话列表）的字符串来源，表示差异会拆出两个同名分组。
+    const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
     // workspaceTrust 卡口：引擎进程/会话创建前。未信任抛 UntrustedWorkspaceError，
     // 渲染层识别前缀弹确认框（chat/scratch 目录与 antigravity 由 trustService 豁免）。
     if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
@@ -1711,6 +1725,11 @@ export class SessionManager {
     return tracked;
   }
 
+  /** 冷启动最小间隔（ms）：重连/批量唤醒时摊开 spawn+握手，避免瞬时资源风暴。 */
+  private static readonly SPAWN_MIN_GAP_MS = 800;
+  /** 上一次真正开始 spawn 的时刻（节流用）。 */
+  private lastSpawnAt = 0;
+
   private async startRuntime(s: LiveSession): Promise<void> {
     this.noteAdapterUse(s);
     // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
@@ -1726,6 +1745,10 @@ export class SessionManager {
     if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
       await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
     }
+    // 冷启动节流：重连/批量唤醒时摊开 spawn，避免瞬时资源打满把主进程拖到未响应。
+    const gapMs = this.lastSpawnAt + SessionManager.SPAWN_MIN_GAP_MS - Date.now();
+    if (gapMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, gapMs));
+    this.lastSpawnAt = Date.now();
     this.activeSpawns += 1;
     try {
       await this.startRuntimeInner(s);
@@ -3835,7 +3858,13 @@ export class SessionManager {
       // 视觉转写）看到 in_progress/streaming 是活真相 —— 渲染层防抖落盘本就
       // 含进行中状态，此时收敛会把活动窗工具改判 canceled、剥掉思考/正文的
       // streaming，手机端「执行中展开、完成才折叠」随之失效，还会把误判回写磁盘。
-      if (this.isSessionBusy(sessionId)) return raw;
+      // 「回合进行中」之外还有另一半：回合已收尾、后台子代理仍在跨回合跑
+      // （content.background 卡，完成语义延迟走 deferredCompletion）——此时
+      // meta.status 已回 idle，但落盘 in_progress 同样是活真相；账本归零/重启后
+      // 守卫自然失效，孤儿收敛照常。
+      const rec = this.sessions.get(sessionId);
+      const bgUnsettled = !!rec && (rec.bgAlive > 0 || rec.bgPending > 0 || this.deferredCompletion.has(sessionId));
+      if (this.isSessionBusy(sessionId) || bgUnsettled) return raw;
       const reconciled = reconcilePersistedMessages(raw);
       // 收敛后回写，避免磁盘文件长期留存 in_progress 脏状态。
       if (reconciled !== raw) this.saveMessages(sessionId, reconciled);
@@ -4142,21 +4171,83 @@ export class SessionManager {
   }>();
 
   /** 单个会话累计估算费用（会话顶栏「本对话累计用量」）：
+   *  = 会话自身消耗（ownUsageCost）+ 赛马归并 —— 本对话作为宿主发起的全部
+   *  赛马的角色会话消耗。归并是展示层口径：角色会话的 turn_end 行仍只归
+   *  各角色会话，全局 usageStats 按会话各自聚合、不受影响、绝不双计。
+   *  赛马份单列返回（out.race），渲染层把 calls/token 并进面板合计、费用
+   *  拆行展示；角色会话自身（meta.raceId 有值）不做归并，天然不递归。 */
+  sessionUsageCost(sessionId: string): SessionUsageCost {
+    const own = this.ownUsageCost(sessionId);
+    const out: SessionUsageCost = own?.cost ?? {
+      costUsd: 0,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+    };
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta || meta.raceId) return out;
+    const modelMap = new Map(out.byModel.map((m) => [m.model, { ...m }]));
+    const seen = new Set<string>();
+    for (const roleId of this.raceRoleSessionsOf(sessionId)) {
+      if (!roleId || roleId === sessionId || seen.has(roleId)) continue;
+      seen.add(roleId);
+      const sub = this.ownUsageCost(roleId);
+      // 角色会话已删：其用量已沉淀删除台账（usageStats 仍计），此处不归并 ——
+      // 与 sessionUsageCost 一贯不含删除台账的口径保持一致。
+      if (!sub) continue;
+      out.race.sessions += 1;
+      out.race.calls += sub.rows.calls;
+      out.race.input += sub.rows.input;
+      out.race.output += sub.rows.output;
+      out.race.cached += sub.rows.cached;
+      out.race.costUsd += sub.cost.costUsd;
+      out.race.costPartial = out.race.costPartial || sub.cost.costPartial;
+      out.costUsd += sub.cost.costUsd;
+      out.costPartial = out.costPartial || sub.cost.costPartial;
+      for (const mb of sub.cost.byModel) {
+        const cur = modelMap.get(mb.model) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0 };
+        cur.costUsd += mb.costUsd;
+        cur.input += mb.input;
+        cur.output += mb.output;
+        cur.cached += mb.cached;
+        modelMap.set(mb.model, cur);
+      }
+    }
+    if (out.race.sessions > 0) {
+      out.byModel = [...modelMap.values()].filter((m) => m.costUsd > 0).sort((a, b) => b.costUsd - a.costUsd);
+    }
+    return out;
+  }
+
+  /** 单会话自身消耗（不含赛马归并）：
    *  与该会话 usageRows 完全同口径；fork / 切引擎复制来的历史 turn_end 行
    *  全部计入，因此切换引擎/分叉不会丢失历史费用。
    *  另叠加本会话的台账兜底行（回退台账 + 在途检查点台账 —— 中断/已回退
    *  回合无 turn_end 行，消息文件口径看不到，但消耗真实发生），去重口径与
    *  usageStats 一致：消息文件行先占 turnId 键，台账行同号让位（正常收尾
    *  回合的检查点残行不双计）；回退台账先于检查点扫描。台账行 token/请求
-   *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。 */
-  sessionUsageCost(sessionId: string): SessionUsageCost {
+   *  合计单列返回（out.ledger），渲染层并入面板数字；费用直接并入总额。
+   *  rows = 消息文件行 + 台账行的全部 token/请求合计（赛马归并的展示口径）。 */
+  private ownUsageCost(sessionId: string): { cost: SessionUsageCost; rows: { calls: number; input: number; output: number; cached: number } } | null {
     const meta = this.sessions.get(sessionId)?.meta;
-    if (!meta) return { costUsd: 0, costPartial: false, byModel: [], ledger: { calls: 0, input: 0, output: 0, cached: 0 } };
+    if (!meta) return null;
     const cnyRate = this.settings.get().cnyRate;
-    const out: SessionUsageCost = { costUsd: 0, costPartial: false, byModel: [], ledger: { calls: 0, input: 0, output: 0, cached: 0 } };
+    const out: SessionUsageCost = {
+      costUsd: 0,
+      costPartial: false,
+      byModel: [],
+      ledger: { calls: 0, input: 0, output: 0, cached: 0 },
+      race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
+    };
+    const rows = { calls: 0, input: 0, output: 0, cached: 0 };
     const modelMap = new Map<string, { costUsd: number; input: number; output: number; cached: number }>();
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
     for (const r of liveRows) {
+      rows.calls += r.calls;
+      rows.input += r.input;
+      rows.output += r.output;
+      rows.cached += r.cached;
       if (r.input + r.output + r.cached <= 0) continue;
       const entry = findPricing(r.model, pricingTable());
       if (entry) {
@@ -4192,6 +4283,10 @@ export class SessionManager {
           out.ledger.input += r.input;
           out.ledger.output += r.output;
           out.ledger.cached += r.cached;
+          rows.calls += r.calls;
+          rows.input += r.input;
+          rows.output += r.output;
+          rows.cached += r.cached;
           if (r.input + r.output + r.cached <= 0) continue;
           const entry = findPricing(r.model, pricingTable());
           if (!entry) {
@@ -4214,7 +4309,7 @@ export class SessionManager {
       if (v.costUsd > 0) out.byModel.push({ model, ...v });
     }
     out.byModel.sort((a, b) => b.costUsd - a.costUsd);
-    return out;
+    return { cost: out, rows };
   }
 
   /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，

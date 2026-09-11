@@ -114,6 +114,11 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
     return this.webBrowser?.agentViewReady(sessionId) ?? false;
   }
 
+  /** 订阅「视图变可见」一次性通知（WebBrowserService bounds 零→非零时兑现）。 */
+  onAgentViewReady(sessionId: string, cb: () => void): () => void {
+    return this.webBrowser?.onAgentViewReady(sessionId, cb) ?? (() => undefined);
+  }
+
   /** 请求渲染层展开「网页」面板（agent browser use 自动展开视图）。 */
   requestAgentPanel(sessionId: string): void {
     this.webBrowser?.agentRequestPanel(sessionId);

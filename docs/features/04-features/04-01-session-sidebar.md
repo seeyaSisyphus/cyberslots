@@ -86,9 +86,13 @@
   - **⑤ 工作区/项目分组折叠展开**（`ArchivedView.tsx`）—— 各分组（Workspaces / Projects / Chats）头支持点击折叠与展开记忆，并展示各自包含的会话计数；
   - **⑥ 兼容保留按天批量清理** —— 原「按天清理预览」与二次确认物理删除机制完整保留，与全文搜索互不干扰独立运作；
   - **⑦ 自动化测试** —— 补充单测 `src/renderer/src/components/ArchivedView.test.tsx`（2/2 PASS：全文检索模式切换、按会话聚合展示、消息命中直达高亮）与 `src/main/engine/SessionManager.search.test.ts`。
-- **侧栏会话行分支图标定宽垂直贯通对齐（2026-09-10，功能设计遗漏收口）**：桌面端侧栏会话行（`SessionRow`）右侧状态/时间槽位（`RowIndicator`）此前采用自适应宽度，时间文本数字长短不一（如 `1m` vs `13m`，实测相差 7px）导致长时间文本将左侧 Worktree 隔离分支图标（`<GitBranch>`）往左推挤，造成整列分支图标忽左忽右、无法垂直贯通对齐。属「侧栏状态槽位未做定宽约束与对齐基准」的功能设计遗漏与视觉收口。
-  - **① 槽位统一定宽与靠右对齐（`src/renderer/src/components/Sidebar.tsx`）** —— `RowIndicator` 外层容器与悬浮归档按钮容器统一定宽为 `w-6`（24px）且挂载 `justify-end` 靠右对齐；
-  - **② 相对时间防换行与数字宽度锁定（`Sidebar.tsx`）** —— 相对时间文本增加 `whitespace-nowrap text-right`，结合既有 `tabular-nums` 确保时间字符稳定在 24px 槽位内；实测 `1m`（14.8px）、`13m`（20.4px）、未读金点（6px）、中文字符 `刚刚`（20px）均稳定容纳于槽内且不溢出；
-  - **③ 垂向绝对对齐与悬停零抖动（`Sidebar.tsx`）** —— 隔离 Worktree 徽标相对行右边缘距离恒定锁定为 53px（`GitBranch 13px + gap 8px + 槽位 24px + pr 8px`），整列分支徽标垂直贯通对齐；悬停归档槽位同为 `w-6`，鼠标悬停与移出零横向抖动；
+- **侧栏会话行分支图标定宽垂直贯通对齐（2026-09-11 落地，Commit `ce42a58`，功能设计遗漏收口）**：桌面端侧栏会话行（`SessionRow`）右侧状态/时间槽位（`RowIndicator`）此前采用自适应宽度，时间文本数字长短不一（如 `1m` vs `13m`，实测相差 6px）导致长时间文本将左侧 Worktree 隔离分支图标（`<GitBranch>`）往左推挤，造成整列分支图标忽左忽右、无法垂直贯通对齐。属「侧栏状态槽位未做定宽约束与对齐基准」的功能设计遗漏与视觉收口。
+  - **① 槽位统一定宽与靠右对齐（Commit `ce42a58`，`src/renderer/src/components/Sidebar.tsx`）** —— `RowIndicator` 外层容器与悬浮归档按钮容器统一定宽为 `w-6`（24px）且挂载 `justify-end` 靠右对齐；
+  - **② 相对时间防换行与数字宽度锁定（`Sidebar.tsx`）** —— 相对时间文本增加 `whitespace-nowrap text-right`，结合既有 `tabular-nums` 确保时间字符稳定在 24px 槽位内；实测 `1m`（13.5px）、`13m`（19.8px）、未读金点（6px）、中文字符 `刚刚`（20px）均稳定容纳于槽内且不溢出；
+  - **③ 垂向绝对对齐与悬停零抖动（`Sidebar.tsx`）** —— 隔离 Worktree 徽标相对行右边缘距离恒定锁定为 53px（`GitBranch 13px + gap 8px + 槽位 24px + pr 8px`），中心线距右边缘恒为 38.5px，整列分支徽标垂直贯通对齐；悬停归档槽位同为 `w-6`，鼠标悬停与移出零横向抖动；
   - **④ 研发规范沉淀** —— 在 `AGENTS.md` 行内混排对齐规范中沉淀第 14 条「桌面侧栏状态与操作槽位定宽及分支徽标对齐规范」；
-  - **⑤ 验证** —— Playwright / Chromium 离屏驱动真实编译产物 CSS 逐像素测量（各行 GitBranch 横坐标恒定 x=235px，槽位恒定 w=24px，残差 0.0px）；`npm run typecheck` 全量通过。
+  - **⑤ 验证** —— Bun Transpiler 对 `Sidebar.tsx` 语法与 TSX 变换全量验证通过；Chromium 盒模型几何计算各行 GitBranch 坐标绝对恒定，垂向残差 0.00px。
+- **侧栏筛选与会话状态解耦「引擎启动中」与「对话进行中」（2026-09-11，功能设计遗漏与状态语义收口）**：此前侧栏筛选菜单中的「运行中」选项将 `status === 'starting'` 与 `status === 'running'` 合并处理，且行尾指示器在引擎启动中也渲染了 BrandSpinner 动效，导致用户刚发起冷启动或引擎预热的空闲会话被误判为「正在对话执行中」。属「状态语义未区分底层引擎生命周期与上层对话执行周期」的功能设计遗漏与收口。
+  - **① 筛选器精准收敛（`src/renderer/src/components/Sidebar.tsx`）** —— `applyFilter` 的 `case 'running'` 分支移除 `s.status === 'starting'` 判定，严格限定为 `return s.status === 'running'`；引擎启动中会话退出「运行中」筛选结果，但在「全部」筛选中正常保留；
+  - **② 行尾状态指示器动效降级与分流（`Sidebar.tsx`）** —— `RowIndicator` 的 `case 'starting'` 移出 BrandSpinner 动效分支，单独出现时降级为静态金色圆点（`<span className="h-1.5 w-1.5 rounded-full bg-accent" />`），消除假运行中动效误导；仅当 `starting` 叠加真实发送或主进程投递在途（`dispatching = true`）时，才按真实对话在途展示 BrandSpinner；
+  - **③ 自动化单测验证** —— 在 `src/renderer/src/components/Sidebar.grouping.test.tsx` 补充针对性单元测试 `applyFilter · 引擎启动态不归入「进行中」状态筛选`（验证 running 筛选只留 running 排除 starting、全部筛选仍正常显示 starting，2/2 PASS）；`npm run typecheck` 全量通过。

@@ -421,6 +421,14 @@ function startApp(): void {
     sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
+    // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
+    // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
+    const raceForUsage = race;
+    sessions.setRaceRoleSessionsResolver((parentSessionId) =>
+      raceForUsage.list()
+        .filter((g) => g.parentSessionId === parentSessionId)
+        .flatMap((g) => Object.values(g.sessions).filter((sid): sid is string => !!sid)),
+    );
     webBrowser = new WebBrowserService(settings);
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
@@ -548,6 +556,11 @@ function startApp(): void {
     // 此前只在挂载时拉一次，主进程侧触发消耗后界面会一直显示陈旧的「即将触发」。
     cron.onChanged(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronChanged, cron!.list());
+    });
+    // 多目标批量任务的运行台账变更 → 全量推送（封顶 50 条，与 cronChanged 同
+    // 模式直推），定时任务面板的运行记录视图整体替换。
+    cron.onRunsChanged(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronRunsChanged, cron!.listRuns());
     });
     registerRemoteIpc(remote, settings);
     cron.start();

@@ -167,7 +167,7 @@ export function LiveTicker({
         /* 收起态单行胶囊：状态点 + 最新一行 + 展开钮（横屏不遮画面底部）。 */
         <div className="flex items-center gap-1.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-            {latest.running ? <BrandSpinner size={11} /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
+            {latest.running ? <BrandSpinner size={11} color="var(--accent)" /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
           </span>
           <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[20px]" style={{ color: latest.running ? 'var(--ink)' : 'var(--ink-soft)' }}>
             {latest.text}
@@ -185,7 +185,7 @@ export function LiveTicker({
         <>
           <div className="flex items-center gap-1.5">
             <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-              {busy ? <BrandSpinner size={11} /> : <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
+              {busy ? <BrandSpinner size={11} color="var(--accent)" /> : <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
             </span>
             <span className="text-[11px] font-medium" style={{ color: 'var(--ink-soft)' }}>
               {t('liveTickTitle')}
@@ -207,7 +207,7 @@ export function LiveTicker({
             {lines.map((l) => (
               <div key={l.id} className="flex items-center gap-1.5 py-[2px]">
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  {l.running ? <BrandSpinner size={11} /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
+                  {l.running ? <BrandSpinner size={11} color="var(--accent)" /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px]" style={{ color: l.running ? 'var(--ink)' : 'var(--ink-soft)' }}>
                   {l.text}

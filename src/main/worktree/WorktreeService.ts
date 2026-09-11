@@ -31,7 +31,7 @@ import { app } from 'electron';
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import { tmpdir } from 'node:os';
 import { promisify } from 'node:util';
@@ -73,6 +73,12 @@ export class WorktreeError extends Error {
 async function git(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
   const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true });
   return stdout.trim();
+}
+
+/** git 原样输出：diff patch 不能用 trim，末尾空上下文行是 hunk 的一部分。 */
+async function gitExact(cwd: string, args: string[], timeoutMs = 15000): Promise<string> {
+  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], { timeout: timeoutMs, windowsHide: true, maxBuffer: 256 * 1024 * 1024 });
+  return stdout;
 }
 
 /** 只读 git：GIT_OPTIONAL_LOCKS=0 —— 不与 AI 自己并发的 commit 抢
@@ -461,6 +467,11 @@ class WorktreeService {
 
   private async removeCheckout(repoRoot: string, path: string): Promise<void> {
     if (!existsSync(path)) return;
+    // 先摘链再删：`git worktree remove --force` 在 Windows 会穿透 junction 删
+    // 目标内容（本机实测）——会话在检出里建过 node_modules junction 指主仓时，
+    // 合流/删除清理会顺手清空主仓依赖（2026-09 连环 node_modules 被清的根因）。
+    // Node fs.rm 已实测不穿透，兜底路径天然安全。
+    await this.stripLinks(path);
     try {
       await git(repoRoot, ['worktree', 'remove', '--force', path], 60000);
     } catch {
@@ -468,6 +479,26 @@ class WorktreeService {
       await rm(path, { recursive: true, force: true }).catch(() => undefined);
       await git(repoRoot, ['worktree', 'prune']).catch(() => undefined);
     }
+  }
+
+  /** 摘除目录树内的 symlink/junction（只解链、绝不触碰链接目标）：
+   *  用 lstat 判定（junction 在 Dirent 层报成 directory，lstat.isSymbolicLink 才可靠）。
+   *  真实 node_modules 目录不进入——巨型依赖树无检索价值，外链也不会藏在里面。 */
+  private async stripLinks(root: string): Promise<void> {
+    const walk = async (dir: string): Promise<void> => {
+      const names = await readdir(dir).catch(() => [] as string[]);
+      for (const name of names) {
+        const p = join(dir, name);
+        const st = await lstat(p).catch(() => undefined);
+        if (!st) continue;
+        if (st.isSymbolicLink()) {
+          await unlink(p).catch(() => undefined);
+          continue;
+        }
+        if (st.isDirectory() && name !== 'node_modules') await walk(p);
+      }
+    };
+    await walk(root);
   }
 
   /** 会话实时分支（头部 chip）：读失败 = null（调用方回落 meta 记录值）。 */
@@ -878,7 +909,8 @@ class WorktreeService {
   /** 单检出携带：tracked diff 补丁 + untracked 复制（有界）。apply 失败抛 MIGRATE_FAILED。 */
   private async carryOne(co: string, destPath: string, label: string, warnings: string[]): Promise<void> {
     const hasHead = await gitOk(co, ['rev-parse', '--verify', 'HEAD']);
-    const diff = await git(co, hasHead ? ['diff', '--binary', '--full-index', 'HEAD'] : ['diff', '--binary', '--full-index', '--cached'], 120000);
+    // diff 必须保留原样末尾：空上下文行是一个空格，trim 会触发 git apply: corrupt patch。
+    const diff = await gitExact(co, hasHead ? ['diff', '--binary', '--full-index', 'HEAD'] : ['diff', '--binary', '--full-index', '--cached'], 120000);
     if (diff) {
       const tmp = join(tmpdir(), `cs-migrate-${randomBytes(4).toString('hex')}.patch`);
       await writeFile(tmp, diff, 'utf8');

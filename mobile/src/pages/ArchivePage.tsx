@@ -10,6 +10,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, ChevronsUpDown, MessageSquare, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { SessionSummary } from '../rpc/protocol';
+import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -66,25 +67,8 @@ function timeAgo(ts: number, zh: boolean): string {
   return `${Math.floor(diff / 86_400_000)}d`;
 }
 
-interface SessionGroup {
-  key: string;
-  label: string;
-  sessions: SessionSummary[];
-}
-
-function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): SessionGroup[] {
-  const groups = new Map<string, SessionSummary[]>();
-  for (const s of sorted) {
-    const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
-    const list = groups.get(key);
-    if (list) list.push(s);
-    else groups.set(key, [s]);
-  }
-  const result = [...groups.entries()].map(([key, sessions]) => ({
-    key,
-    label: key ? baseName(key) : '聊天',
-    sessions,
-  }));
+function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
+  const result = groupSessionsByProject(sorted, '聊天');
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   } else if (sortKey === 'titleDesc') {
@@ -1221,7 +1205,7 @@ export default function ArchivePage(): JSX.Element {
 
         {!archivedLoaded ? (
           <div className="flex h-full flex-col items-center justify-center gap-2" style={{ color: 'var(--ink-faint)' }}>
-            <BrandSpinner size={32} />
+            <BrandSpinner size={32} color="var(--brand-star)" />
             <span className="text-[12px]">{connState === 'ready' ? '正在同步归档会话…' : '正在连接桌面…'}</span>
           </div>
         ) : preview && cleanupMatches.length === 0 ? (
@@ -1316,7 +1300,7 @@ export default function ArchivePage(): JSX.Element {
             ))}
             {flatLimit < sortedArchived.length && (
               <div className="flex items-center justify-center py-2 text-[11px] text-ink-faint">
-                <BrandSpinner size={13} />
+                <BrandSpinner size={13} color="var(--accent)" />
                 <span className="ml-1.5">已加载 {displayedFlat.length} / {sortedArchived.length}，滑动加载更多…</span>
               </div>
             )}

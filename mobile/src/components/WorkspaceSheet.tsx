@@ -301,7 +301,7 @@ export function WorkspaceSheet({
                 <div className="flex items-center justify-center gap-2 pt-2 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
                   {acting ? (
                     <>
-                      <BrandSpinner size={12} /> {t('workspaceApplying')}
+                      <BrandSpinner size={12} color="var(--accent)" /> {t('workspaceApplying')}
                     </>
                   ) : starting ? (
                     t('workspaceBusyStarting')

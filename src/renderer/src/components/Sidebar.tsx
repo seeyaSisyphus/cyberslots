@@ -828,67 +828,65 @@ function EmptyHint(): JSX.Element {
   const t = useT();
   return <div className="px-2 py-1 text-[11px] text-ink-faint/70">{t('noSessions')}</div>;
 }
-/** Workspace 悬浮目录结构 Tip：展示该工作区名称及包含的各个物理目录路径 */
+/** Workspace 悬浮目录结构 Tip：展示该工作区包含的各个物理目录路径与主目录 */
 export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo }): JSX.Element {
   const t = useT();
+  const folders = workspace.folders;
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const isZh = lang === 'zh';
-  const folders = workspace.folders;
+
+  if (folders.length === 0) {
+    return (
+      <div className="w-[240px] select-none py-1.5 text-center text-[11px] italic text-ink-faint">
+        {isZh ? '暂无包含目录' : 'No folders'}
+      </div>
+    );
+  }
 
   return (
-    <div className="w-[300px] max-w-[320px] select-none text-left py-0.5">
-      {/* 头部：工作区名称 + 目录数量徽标 */}
-      <div className="flex items-center gap-1.5 pb-1">
-        <FolderGit2 size={13} className="shrink-0 text-accent" />
-        <span className="min-w-0 flex-1 truncate text-[12px] font-semibold text-ink">
-          {workspace.name}
-        </span>
-        <span className="shrink-0 rounded bg-bg-active px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-ink-faint">
-          {isZh ? `${folders.length} 个目录` : `${folders.length} ${folders.length === 1 ? 'folder' : 'folders'}`}
-        </span>
-      </div>
-
-      {/* 轻微分割线 */}
-      <div className="my-1.5 h-px bg-line/60" />
-
-      {/* 目录列表 */}
-      {folders.length === 0 ? (
-        <div className="py-1 text-[11px] italic text-ink-faint">
-          {isZh ? '暂无包含目录' : 'No folders'}
-        </div>
-      ) : (
-        <div className="max-h-60 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
-          {folders.map((folder, idx) => {
-            const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
-            return (
-              <div
-                key={folder || idx}
-                className="group/item flex items-start gap-2 rounded-md border border-line/40 bg-bg/50 px-2 py-1.5 transition-colors"
-              >
-                <Folder size={13} className="mt-0.5 shrink-0 text-accent/80" />
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="min-w-0 flex-1 truncate text-[11.5px] font-medium text-ink leading-tight">
-                      {folderName}
-                    </span>
-                    {idx === 0 && folders.length > 1 && (
-                      <span className="shrink-0 rounded bg-accent/15 px-1 py-0.2 text-[9px] font-medium text-accent leading-none">
-                        {t('defaultFolder')}
-                      </span>
-                    )}
-                  </div>
-                  <div
-                    className="truncate font-mono text-[10px] text-ink-faint leading-tight mt-0.5"
-                    title={folder}
+    <div className="w-[280px] max-w-[320px] select-none text-left py-0.5">
+      <div className="max-h-60 divide-y divide-line/25 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
+        {folders.map((folder, idx) => {
+          const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
+          const isDefault = idx === 0 && folders.length > 1;
+          return (
+            <div
+              key={folder || idx}
+              className="flex items-start gap-2.5 py-1.5 first:pt-0.5 last:pb-0.5"
+            >
+              <div className="mt-0.5 flex size-4 shrink-0 items-center justify-center">
+                <Folder
+                  size={13.5}
+                  className={isDefault ? 'text-accent' : 'text-ink-soft/75'}
+                />
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`min-w-0 truncate text-[12px] leading-snug ${
+                      isDefault ? 'font-medium text-ink' : 'text-ink/90'
+                    }`}
+                    title={folderName}
                   >
-                    {folder}
-                  </div>
+                    {folderName}
+                  </span>
+                  {isDefault && (
+                    <span className="shrink-0 rounded-[4px] border border-accent/25 bg-accent/12 px-1.5 py-[1.5px] text-[9.5px] font-medium leading-none text-accent">
+                      {t('defaultFolder')}
+                    </span>
+                  )}
+                </div>
+                <div
+                  className="mt-0.5 truncate font-mono text-[10px] leading-tight text-ink-faint"
+                  title={folder}
+                >
+                  {folder}
                 </div>
               </div>
-            );
-          })}
-        </div>
-      )}
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }
@@ -967,6 +965,22 @@ function WorkspaceGroup({
               disabled: archiveAll.busy || !hasSessions,
               title: archiveAll.busy ? t('archiveAllBusy') : undefined,
               onClick: () => void archiveAll.run(),
+            },
+            {
+              // 批量任务：与归档全部同作用域收集，但不做 archiveBlocked 过滤 ——
+              // busy 会话主进程会排队。预填进定时任务新建表单的多目标绑定。
+              icon: <CalendarClock size={13} />,
+              label: t('cronBatchTasks'),
+              disabled: !hasSessions,
+              onClick: () =>
+                useChatStore
+                  .getState()
+                  .openCronBatch(
+                    useChatStore
+                      .getState()
+                      .sessions.filter((x) => x.workspaceId === workspace.id && !x.archived)
+                      .map((x) => x.id),
+                  ),
             },
             {
               icon: <Trash2 size={13} />,
@@ -1136,6 +1150,24 @@ function ProjectGroup({
               onClick: () => void archiveAll.run(),
             },
             {
+              // 批量任务：与归档全部同 collect（inProject + 非孤儿工作区过滤），
+              // 不做 archiveBlocked 过滤 —— busy 会话主进程会排队。
+              icon: <CalendarClock size={13} />,
+              label: t('cronBatchTasks'),
+              disabled: !hasLiveSessions,
+              onClick: () => {
+                const { sessions, settings } = useChatStore.getState();
+                const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
+                useChatStore
+                  .getState()
+                  .openCronBatch(
+                    sessions
+                      .filter((x) => !x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)))
+                      .map((x) => x.id),
+                  );
+              },
+            },
+            {
               icon: <Trash2 size={13} />,
               label: t('removeWorkspace'),
               danger: true,
@@ -1268,12 +1300,15 @@ function SessionRow({
   });
   const hasRace = sessionRace != null;
   const raceActive = hasRace && sessionRace.stage !== 'done' && sessionRace.stage !== 'config';
-  // 隔离 worktree 待合流状态（分支图标默认高亮数据源）：冲突中（merging）琥珀、
+  // 隔离 worktree 待合流状态（分支徽标高亮数据源）：冲突中（merging）琥珀、
   // 有待合流提交或未提交改动（ahead/dirty）金色、干净/无数据中性灰。表更新时
   // 只有本会话条目引用变化才触发本行重渲染（zustand selector 引用比较）。
   const wtPending = useChatStore((s) => (meta.worktree ? s.worktreePending[meta.id] : undefined));
   const wtConflict = !!wtPending?.merging;
   const wtHasWork = !wtConflict && !!wtPending && (wtPending.ahead > 0 || !!wtPending.dirty);
+  // 待合流色调（分支徽标底衬/取色数据源）：冲突中（merging）琥珀、
+  // 有待合流提交或未提交改动（ahead/dirty）金色、干净或其他一律无色调。
+  const wtTone: 'conflict' | 'pending' | null = wtConflict ? 'conflict' : wtHasWork ? 'pending' : null;
   const wtTip = (() => {
     const base = t('worktreeBranchTip', { branch: meta.worktree?.branch ?? '' });
     if (!wtPending) return base;
@@ -1356,9 +1391,12 @@ function SessionRow({
           </span>
         </Tip>
       )}
-      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。默认高亮待
-          合流状态 —— 冲突中琥珀（text-warn）、待合流提交/未提交改动金色
-          （text-accent）、干净中性灰；Tip 详述状态，点击直达合流面板。 */}
+      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
+          不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
+          金色，均在 17px 槽位加圆形底衬 + 内描边（.wt-branch-badge），让 13px 小图标
+          在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
+          （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
+          点击直达合流面板。 */}
       {meta.worktree && (
         <Tip content={wtTip}>
           <button
@@ -1367,9 +1405,13 @@ function SessionRow({
               useChatStore.getState().openWorktreeMerge(meta.id);
             }}
             aria-label={wtTip}
-            className="flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center rounded-md p-0.5 transition hover:bg-bg-active"
+            className={`flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center transition ${
+              wtTone
+                ? `wt-branch-badge ${wtTone === 'conflict' ? 'wt-branch-badge--conflict' : 'wt-branch-badge--pending'}`
+                : 'rounded-md p-0.5 hover:bg-bg-active'
+            }`}
           >
-            <GitBranch size={13} className={`shrink-0 ${wtConflict ? 'text-warn' : wtHasWork ? 'text-accent' : 'text-ink-faint'}`} />
+            <GitBranch size={13} className={`shrink-0 ${wtTone ? '' : 'text-ink-faint'}`} />
           </button>
         </Tip>
       )}

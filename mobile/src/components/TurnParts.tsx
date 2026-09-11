@@ -537,7 +537,7 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
       >
         <RowIconSlot>
           {active ? (
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           ) : (
             <span
               className="h-[12px] w-[3px] rounded-full"
@@ -702,7 +702,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         <span className="flex-1" />
         {active ? (
           <span className="flex shrink-0 items-center gap-1.5 self-center">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
             <span className="activity-text text-[12px] font-medium" data-text="Generating…">
               Generating…
             </span>
@@ -1132,7 +1132,7 @@ function ActivityWindow({
     <div className="text-[13px]">
       <div className="flex items-center gap-2" style={{ height: 22 }}>
         <RowIconSlot>
-          <BrandSpinner size={13} />
+          <BrandSpinner size={13} color="var(--accent)" />
         </RowIconSlot>
         <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={group.gkind === 'shell' ? 'Running' : 'Exploring'}>
           {group.gkind === 'shell' ? 'Running' : 'Exploring'}

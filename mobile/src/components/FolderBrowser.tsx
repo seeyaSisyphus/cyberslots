@@ -262,7 +262,7 @@ export function FolderBrowser({
               )}
               <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
             </div>
-            {loading && <BrandSpinner size={12} />}
+            {loading && <BrandSpinner size={12} color="var(--accent)" />}
           </div>
           {/* 排序触发按钮与下拉浮层 */}
           <div className="relative">
@@ -360,7 +360,7 @@ export function FolderBrowser({
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-1">
           {loading && listing == null && (
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-ink-faint">
-              <BrandSpinner size={14} /> 正在读取…
+              <BrandSpinner size={14} color="var(--accent)" /> 正在读取…
             </div>
           )}
           {!loading && error && (

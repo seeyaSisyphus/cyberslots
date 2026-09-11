@@ -91,3 +91,9 @@
 - **TypeScript 类型检查**：`npm run typecheck`（Node + Web 双配置，191 个文件）与 hooks-guard 静态守卫零错误全通过；
 - **单元测试验证**：`npx vitest run SessionPage` 全部 5 个移动端测试套件、14 项单测全绿通过；全量测试套件（174 文件、1530 项测试）全绿通过；
 - **移动端生产构建**：`npm run build:mobile` 顺利通过，PWA 资源与页面代码打包成功。
+
+---
+
+## 6. 后续演进（4.136 标题与首列图标 0px 对齐与注脚清理）
+
+在后续体验走查中，发现虽然纵向网格节奏已经恒定，但标题「会话选项」直接使用 `px-2.5`（$10\text{px}$）与下方选项居中插槽内 $14\text{px}$ 矢量图标产生 $3\text{px}$ 的墨迹水平错位（首字向左突出）；且底部注脚文字过于冗余。已在 [04-136-mobile-session-options-title-alignment-and-footer-cleanup.md](04-136-mobile-session-options-title-alignment-and-footer-cleanup.md) 中完成标题 `pl-[13px] pr-2.5` 绝对对齐与注脚彻底移除。

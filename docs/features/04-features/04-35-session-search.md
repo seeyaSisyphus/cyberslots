@@ -18,4 +18,65 @@
 - **验证**：`npm run typecheck`（node + web 双配置）通过
 - **跨端与归档范围限定（2026-09-04 补充）**：主进程 `SessionManager.search` 与远程 RPC `session.search` 扩展 `sessionIds?: string[]` 可选参数，手机端（`mobile/src/components/SearchSheet.tsx`）通过 `archivedOnly` 模式传入归档 sessionIds 集合，在服务端定向放行归档普通会话检索，详见 [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) 第 21 节。
 
+## 4.35.1 检索弹窗双端视觉与列表对齐重构（空状态规整、列式对齐与圆角层级升阶，2026-09-11）
+
+- **背景与用户诉求**：用户在桌面端全局搜索弹窗（`GlobalSearchDialog.tsx`）截取实机界面反馈排版视觉痛点：
+  1. 「“最近活跃对话”文字和左侧图标，最好和下面文字和图标位置对齐」；
+  2. 「不要“输入关键词xxx”那段小字」；
+  3. 「对话的右侧 cyberslots 和时间，各行间没有对齐」；
+  4. 「移动端同样处理。好像这块，移动端圆角还比桌面端好一些？」。
+- **根因分析**：
+  1. **标题行与卡片内边距及插槽尺寸失配**：空状态标题行使用了 `px-2`（桌面）/ `px-1`（移动端），图标直接裸放且与文字使用 `gap-1.5`；而下方会话卡片内边距为 `px-3.5`（桌面）/ `p-3`（移动端），图标为 14px/15px 且间距为 `gap-2.5`。导致标题行时钟图标（x=8px/4px）与下方会话图标（x=14px/12px）严重错位，文字首字起始线相差十余像素；
+  2. **项目名胶囊被左侧弹性容器反向推挤**：此前项目目录徽标（`meta.cwd` / `sess.cwd`）置于左侧 `min-w-0 flex-1` 容器末尾，标题文字带 `flex-1 truncate` 吃满剩余空间后将胶囊顶至左侧容器最右侧；而右侧元信息容器由于相对时间文案字符长度不一（如“刚刚”2字符约24px vs “11分钟前”6字符约52px）且未定宽，宽度浮动范围达 30px；导致每一行左侧容器的右边界各不相同，项目名胶囊呈现锯齿状左右漂移；且时间本身未定宽对齐，各行右侧信息错落；
+  3. **圆角层级断层**：移动端卡片使用 `rounded-2xl`（16px）配合微透明底衬，视觉温润饱满；而桌面端外壳已达 `rounded-[24px]`（24px），但内部会话项此前仅使用 `rounded-xl`（12px），命中条目更退化为生硬的 `rounded-lg`（8px），缺乏递进呼吸感与同心圆角韵律。
+  属「全局检索弹窗空状态缺少规范的网格化对齐与多槽位定宽约束、桌面端圆角体系层级割裂」的功能设计遗漏与双端视觉收口。
+- **落地细节**：
+  1. **标题行与卡片像素级同轴同距贯通**：
+     - 桌面端（`GlobalSearchDialog.tsx`）：标题行边距设为 `px-3.5`（14px），时钟图标挂载 `w-3.5 h-3.5` 居中插槽，间距设为 `gap-2.5`（10px），时钟图标中心线（$x=21\text{px}$）与文字首字线（$x=38\text{px}$）与下方会话卡片绝对垂直贯通；
+     - 移动端（`SearchSheet.tsx`）：标题行边距设为 `px-3`（12px），时钟图标挂载 `w-[15px] h-[15px]` 居中插槽，间距设为 `gap-2.5`（10px），时钟图标中心线（$x=19.5\text{px}$）与文字首字线（$x=37\text{px}$）与下方卡片绝对垂直贯通；
+  2. **彻底移除说明小字**：双端彻底移除标题行右侧的 `{t('searchHint')}`（“输入关键词搜索对话标题、提问或回复”），保持顶头纯净呼吸；
+  3. **右侧多槽位解耦与列式对齐**：
+     - **解耦独立**：项目目录胶囊移出左侧 `flex-1` 容器，并入右侧 `shrink-0` 容器；
+     - **时间槽定宽**：桌面端设为 `w-[62px] shrink-0 text-right tabular-nums`，移动端设为 `w-[58px] shrink-0 text-right tabular-nums`，各行相对时间严格右对齐到同一垂线；
+     - **操作指示槽定宽**：回车图标（`CornerDownLeft`）采用 `w-3.5`（14px）居中插槽，未选中 `opacity-0`、选中 `opacity-100`，物理占位恒定锁定，消除选中跳动；
+     - **移动端同构**：移动端补充同构微型项目目录胶囊（`FolderGit2` + 目录名，`max-w-[84px] truncate` 防小屏挤压），双端右侧均呈现 `[项目名] [定宽时间] [回车/指示]` 严格列式规整网格；
+  4. **双端圆角层级升阶**：
+     - 桌面端列表项升级为与移动端同构的现代饱满大圆角 **`rounded-2xl`（16px）**；
+     - 搜索命中内部条目由生硬的 `rounded-lg`（8px）升阶为 **`rounded-xl`（12px）**；
+     - 形成 `外框 24px → 卡片 16px (rounded-2xl) → 命中项 12px (rounded-xl)` 递进舒适的同心圆角体系。
+- **改动文件**：
+  - `src/renderer/src/components/GlobalSearchDialog.tsx`
+  - `mobile/src/components/SearchSheet.tsx`
+- **验证**：
+  - 单测：`npx vitest run src/renderer/src/components/GlobalSearchDialog.test.tsx mobile/src/components/SearchSheet.test.tsx`（双端 10 个测试用例全部 PASS）；
+  - 类型检查：`npm run typecheck`（Node + Web 双配置 + hooks-guard 195 个文件全部 PASS）。
+
+## 4.35.2 检索弹窗同轴对齐输入框与清空/退出双 X 交互分流（2026-09-11）
+
+- **背景与用户诉求**：用户在桌面端全局搜索弹窗截取实机交互画面提出明确排版与交互设计诉求：「搜索框做成和输入框一样宽？ 另外如果有搜索项， input里有一键清除的X， 和 关闭弹窗的X， 两个X在哪里， 怎么设计呢」。
+- **根因分析**：
+  1. **弹窗定宽与核心输入轴线失配**：主会话输入框（Composer）、消息流正文与各类操作卡片均严格基于全应用核心主轴 `max-w-3xl`（48rem = 768px）居中排布，而全局搜索弹窗写死为 `w-[700px]`，在居中显示时比下方输入框左右各缩进 34px，导致上下视线轴线错位断裂，且限制了搜索长标题与上下文高亮预览的展示空间；
+  2. **双 X 隐喻冲突与误触代价不对等**：原设计在用户键入搜索词后，右侧紧挨着渲染两个裸 X 图标（14px 清除 X + 16px 关闭 X），用户无法凭直觉区分清空文字与关闭视窗，误触右侧 X 会意外关闭整个弹窗破坏交互心流，输入框局部清除与视窗级退出的层级未做区分。
+  属「全局搜索弹窗核心轴线失配与双重退出/清空控件视觉隐喻冲突」的功能设计遗漏与交互体验收口。
+- **落地细节**：
+  1. **768px 绝对同宽同轴贯通（`GlobalSearchDialog.tsx`）**：
+     - 将弹窗宽度由 `w-[700px]` 升级为 **`w-[768px] max-w-[calc(100vw-32px)]`**；
+     - 居中时与下方 Composer 输入框及正文流绝对垂直同宽同轴对齐，彻底消除缩进割裂感；
+     - 横向释放 68px 视觉空间，显著减少命中条目长标题、项目相对路径与高亮上下文摘要的截断；
+  2. **一键清除与视窗关闭形态/语义彻底分流**：
+     - **输入内容一键清除（局部内容域）**：采用微型实底圆圈叉 **`CircleX`（15px）**，仅在 `query && !searching` 时平滑浮现；接入主题 `<Tip content={t('searchClear')}>`（中文“清空”，英文“Clear”）；点击清空搜索词与命中结果并自动重聚焦点至输入框；
+     - **视窗级退出（生命周期域）**：彻底摒弃容易混淆的第二个裸 X 图标，改为精致的微型键帽退出按钮 **`<kbd className="font-mono text-[10.5px]">Esc</kbd>`**（`h-6 px-1.5 rounded-md border border-line/60 bg-bg-panel/70 text-ink-faint shadow-xs hover:border-line hover:bg-bg-hover hover:text-ink`）；接入 `<Tip content={`${t('searchClose')} (Esc)`}>`（悬浮提示“退出 (Esc)” / “Close (Esc)”）；支持鼠标直接点击关闭与键盘 Esc 退出；
+     - **键盘协同**：保持输入框键盘 Esc 渐进式退出链路（输入框有字时按 Esc 优先清空内容，输入框为空时按 Esc 直接关闭弹窗），键鼠体验完全统一；
+  3. **国际化支持（`src/renderer/src/i18n/domains/shell.ts`）**：
+     - 补齐 `searchClear` 双语词条（zh: "清空", en: "Clear"）；
+  4. **研发与设计规范沉淀（`AGENTS.md`）**：
+     - 扩充 `AGENTS.md` 第 15 条规范，固化检索弹窗 768px 同轴对齐与清空/退出双 X 交互分流红线。
+- **改动文件**：
+  - `src/renderer/src/components/GlobalSearchDialog.tsx`
+  - `src/renderer/src/i18n/domains/shell.ts`
+  - `src/renderer/src/components/GlobalSearchDialog.test.tsx`
+- **验证**：
+  - 单元测试：`npx vitest run src/renderer/src/components/GlobalSearchDialog.test.tsx`（新增 768px 宽度与清空/Esc关闭按钮分流测试，5 项测试 100% PASS）；
+  - 类型检查：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 204 个文件零错误通过）。
+
 > [← 返回总览](../index.md)

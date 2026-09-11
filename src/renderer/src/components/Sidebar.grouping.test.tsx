@@ -271,7 +271,7 @@ describe('RowIndicator · 引擎启动态不显示任何图标（防误判未读
 });
 
 describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
-  it('展示工作区名称、目录数量及各个目录的项目名和物理路径', async () => {
+  it('展示各个目录的项目名、物理路径及默认目录标识，不展示冗余的工作区名称', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -287,8 +287,9 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
       root.render(<WorkspaceFoldersTip workspace={sampleWs} />);
     });
 
-    expect(host.textContent).toContain('Alpha Workspace');
-    expect(host.textContent).toContain('2 个目录');
+    // 鼠标停留在工作区行时，Tip 中不再重复展示工作区名称与目录数量
+    expect(host.textContent).not.toContain('Alpha Workspace');
+    expect(host.textContent).not.toContain('2 个目录');
     // 包含两个目录的叶子名称与完整路径
     expect(host.textContent).toContain('frontend');
     expect(host.textContent).toContain('C:\\projects\\frontend');
@@ -303,7 +304,7 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     host.remove();
   });
 
-  it('当工作区无目录时展示空目录提示', async () => {
+  it('当工作区无目录时展示空目录提示，不展示冗余工作区名称', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -319,8 +320,8 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
       root.render(<WorkspaceFoldersTip workspace={emptyWs} />);
     });
 
-    expect(host.textContent).toContain('Empty Workspace');
-    expect(host.textContent).toContain('0 个目录');
+    expect(host.textContent).not.toContain('Empty Workspace');
+    expect(host.textContent).not.toContain('0 个目录');
     expect(host.textContent).toMatch(/暂无包含目录|No folders/);
 
     await act(async () => {

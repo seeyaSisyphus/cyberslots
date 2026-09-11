@@ -79,7 +79,7 @@ import { log } from "../log/logger";
 import { ActingLedger } from "../actingLedger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { createBrowserHost } from "./hostFactory";
-import { isBuiltinHost, type BrowserHostLike } from "./hostTypes";
+import { isBuiltinHost, type BrowserHostLike, type BuiltinBrowserHostLike } from "./hostTypes";
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from "./mcpServerScript";
 import {
   BUDGET,
@@ -125,6 +125,8 @@ const APP_ATTACH_WAIT_MS = 5_000;
 const APP_ATTACH_POLL_MS = 250;
 /** 内置模式：ensureAgentTab（建组/空白页加载/debugger 初始化）的总预算。 */
 const BUILTIN_TAB_ENSURE_TIMEOUT_MS = 10_000;
+/** 内置模式：视图可见性等待超时后的熔断窗口（窗口内后续调用快速失败，不再烧满等待）。 */
+const BUILTIN_VIEW_CIRCUIT_MS = 12_000;
 /** 内置模式：逐页 Target.getTargetInfo 探测的单候选预算（防单个坏页挂死整个映射）。 */
 const BUILTIN_CDP_PROBE_TIMEOUT_MS = 1_000;
 const BUILTIN_CDP_DETACH_TIMEOUT_MS = 250;
@@ -308,6 +310,11 @@ export class BrowserService {
   private readonly attachingCdp = new Map<number, Promise<AttachCdpResult>>();
   /** attach 时等待应用窗口出现的上限（可测接缝：测试覆写缩短/清零）。 */
   private appAttachWaitMs = APP_ATTACH_WAIT_MS;
+  /** 内置模式：视图可见性等待超时熔断（sessionId → 熔断时刻；bounds 零→非零
+   *  事件到达立即解除，否则窗口（BUILTIN_VIEW_CIRCUIT_MS）到期后允许再次完整等待）。 */
+  private readonly viewWaitCircuit = new Map<string, number>();
+  /** 熔断解除监听退订函数（sessionId → off；releaseSession 退订防泄）。 */
+  private readonly viewWaitCircuitOff = new Map<string, () => void>();
   /** 最近一次有工具活动的会话（getState 的页面信息/截图取自它的桶）。 */
   private focusSessionId: string | undefined;
   /** 会话串行锁（promise 链尾）：同会话工具执行整串排队，跨会话并发放行。 */
@@ -667,6 +674,10 @@ export class BrowserService {
     }
     // 2) 「本会话允许」记忆按 sessionId 前缀清键。
     this.grants.deletePrefix(`${sessionId}|`);
+    // 2.5) 视图等待熔断状态随会话回收（解除监听退订防泄）。
+    this.viewWaitCircuit.delete(sessionId);
+    this.viewWaitCircuitOff.get(sessionId)?.();
+    this.viewWaitCircuitOff.delete(sessionId);
     // 3) 关标签页 + 清桶（先关页让在途执行段快速失败，再清桶；在途 newPage 也兜底关掉）。
     //    app 桶只断开接管不关页面 —— page.close 会连目标应用的窗口一起关掉；
     //    日常模式接管的用户原有标签同样不关（只摘监听，见 ownsPage）。
@@ -860,23 +871,26 @@ export class BrowserService {
         // 时需要等待；纯 agent 后台 tab 由 new_page/select_page 走独立接入路径。
         const targets = host.agentListTabs(sessionId);
         const hasUserActive = targets.some((t) => t.owner === "user");
-        if (hasUserActive || targets.length === 0) {
-          let panelRequested = false;
-          const viewDeadline = Date.now() + APP_ATTACH_WAIT_MS;
-          while (!host.agentViewReady(sessionId)) {
-            if (!panelRequested) {
-              panelRequested = true;
-              host.requestAgentPanel(sessionId);
-              log.info("browser", "agent panel requested (view not mounted)", {
-                sessionId,
-              });
-            }
-            if (Date.now() > viewDeadline) {
-              throw new Error(
-                "内置浏览器视图不可见（「网页」面板未展开或被覆盖层遮挡），等待超时",
-              );
-            }
-            await sleep(APP_ATTACH_POLL_MS);
+        if ((hasUserActive || targets.length === 0) && !host.agentViewReady(sessionId)) {
+          // 熔断窗口内快速失败（同一错误文案），不再重复烧满等待；仍补一次
+          // requestAgentPanel 保自愈通道（渲染层重载后首个请求可能丢失）。
+          const trippedAt = this.viewWaitCircuit.get(sessionId);
+          if (trippedAt !== undefined && Date.now() - trippedAt < BUILTIN_VIEW_CIRCUIT_MS) {
+            host.requestAgentPanel(sessionId);
+            throw new Error(
+              "内置浏览器视图不可见（「网页」面板未展开或被覆盖层遮挡），等待超时",
+            );
+          }
+          this.viewWaitCircuit.delete(sessionId);
+          host.requestAgentPanel(sessionId);
+          log.info("browser", "agent panel requested (view not mounted)", {
+            sessionId,
+          });
+          try {
+            await this.waitAgentViewReady(host, sessionId);
+          } catch (err) {
+            this.tripViewWaitCircuit(host, sessionId);
+            throw err;
           }
         }
         const ensured = await withTimeout(
@@ -897,6 +911,56 @@ export class BrowserService {
       });
     }
     return ref.creating;
+  }
+
+  /** 内置视图可见性等待：挂「bounds 零→非零」一次性事件即刻唤醒（不再 250ms
+   *  轮询空转），总超时不变（appAttachWaitMs，与 CDP 接管等待同字段）。 */
+  private waitAgentViewReady(
+    host: BuiltinBrowserHostLike,
+    sessionId: string,
+  ): Promise<void> {
+    if (host.agentViewReady(sessionId)) return Promise.resolve();
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const done = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        off();
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(
+        () =>
+          done(
+            new Error(
+              "内置浏览器视图不可见（「网页」面板未展开或被覆盖层遮挡），等待超时",
+            ),
+          ),
+        this.appAttachWaitMs,
+      );
+      const off = host.onAgentViewReady(sessionId, () => done());
+      // 事件可能在「初查 → 订阅」间隙漏接（视图恰好在此间就绪），订阅后兜底再查。
+      if (host.agentViewReady(sessionId)) done();
+    });
+  }
+
+  /** 视图等待超时熔断：窗口内后续调用快速失败；bounds 零→非零事件到达立即解除。 */
+  private tripViewWaitCircuit(
+    host: BuiltinBrowserHostLike,
+    sessionId: string,
+  ): void {
+    this.viewWaitCircuit.set(sessionId, Date.now());
+    log.info("browser", "agent view wait circuit tripped", { sessionId });
+    if (this.viewWaitCircuitOff.has(sessionId)) return;
+    const off = host.onAgentViewReady(sessionId, () => {
+      this.viewWaitCircuitOff.delete(sessionId);
+      if (this.viewWaitCircuit.delete(sessionId))
+        log.info("browser", "agent view wait circuit released (view visible)", {
+          sessionId,
+        });
+    });
+    this.viewWaitCircuitOff.set(sessionId, off);
   }
 
   /** 同步桥目标到 builtin 多页桶，并返回目标 Page（找不到时可 mount zero-bounds 降级后重试一次）。 */
