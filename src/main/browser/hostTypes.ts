@@ -49,6 +49,9 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   /** 该会话活动 tab 的 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
    *  renderer 惰性、页面级 CDP 命令挂死，builtin 会话页解析必须先等本判定通过。 */
   agentViewReady(sessionId: string): boolean;
+  /** 订阅该会话「活动 tab view bounds 由零变非零」一次性通知（视图变可见即唤醒，
+   *  替代轮询）；返回退订函数。 */
+  onAgentViewReady(sessionId: string, cb: () => void): () => void;
   /** 请求渲染层展开该会话的「网页」面板（视图未挂载时激活 renderer 的正规通道）。 */
   requestAgentPanel(sessionId: string): void;
 }

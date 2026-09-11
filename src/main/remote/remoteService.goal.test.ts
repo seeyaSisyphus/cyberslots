@@ -41,7 +41,7 @@ function makeService(): RemoteService {
       remoteRuntimeSnapshot: () => undefined,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
-    cron: { onChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+    cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
   };
   const svc = new RemoteService(deps, () => undefined);
   (svc as unknown as { enabled: () => boolean }).enabled = () => true;
