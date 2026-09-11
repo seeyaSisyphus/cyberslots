@@ -70,6 +70,12 @@
   - **① 独立定价条目（`src/main/usage/pricing.ts`）** —— 新增 `{ model: 'k3-256k', currency: 'cny', input: 10.0, output: 50.0, cacheRead: 1.0 }` 官方 256k 独立优惠费率条目；
   - **② 查询变体自动剥离（`queryVariants`）** —— 新增 `if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));`，使用户输入 `kimi-k3-256k` 亦能自动剥离前缀精准命中 `k3-256k` 定价条目；
   - **③ 验证** —— 单元测试 `src/main/usage/pricing.test.ts` 新增覆盖 `k3-256k` 独立命中与变体互认（PASS）。
+- **会话顶栏用量面板归并赛马角色会话消耗（2026-09-11 追加，展示层口径与不双计保障，功能设计遗漏收口，详见 §4.147）**：赛马角色会话不入侧栏，导致宿主对话用量面板只显示宿主自身几个回合，而在全局用量统计中真实记录了赛马跑出的显著消耗，出现「全局高/会话低」的严重断层。属「会话累计用量面板只规划了自身回合与回退台账、漏掉了由该对话发起的赛马角色会话消耗」的功能设计遗漏。本轮收口：
+  - **① 主进程展示层归并（`src/main/engine/SessionManager.ts`）** —— `sessionUsageCost(sessionId)` 借助 `setRaceRoleSessionsResolver` 注入解析该宿主发起的全部赛马角色会话；汇总角色会话的 calls、tokens 与费用至 `out.race` 并并入总额 `costUsd` 与模型分布 `byModel`；角色会话自身（`meta.raceId` 存在）不归并（天然不递归）；全局 `usageStats` 仍按各角色会话台账独立聚合，绝不双计；
+  - **② 桌面端用量 Chip 展开补拉与拆行（`src/renderer/src/components/SessionUsageChip.tsx`）** —— `hasRace` 纳入挂载守卫（纯赛马宿主会话正常露出 Chip）；展开弹窗时主动 `fetchCost()` 消除赛马中宿主无自身回合时的刷新盲区；展开弹窗总额下方独立拆行显示「其中赛马」（`sessUsageRace`）；
+  - **③ 移动端协议扩充与抽屉同构（`mobile/src/components/SessionUsageSheet.tsx` / `protocol.ts`）** —— 协议扩展 `SessionUsageCost.race`；移动端把赛马 calls/tokens 并入顶部合计，费用卡内拆出胶囊行展示 `sessUsageRace`；
+  - **④ 研发规范沉淀** —— 在 `AGENTS.md` 沉淀「赛马角色会话消耗展示层归并契约」；
+  - **⑤ 验证** —— `src/main/engine/SessionManager.checkpoint.test.ts` 新增「sessionUsageCost：宿主归并赛马角色会话消耗」单测（PASS）；`mobile/src/components/SessionUsageSheet.test.tsx` 补齐字段断言（PASS）。
 - 实现：`src/main/usage/providerQuota.ts`、`src/main/usage/dshCredential.ts`、`src/main/usage/ompQuota.ts`、`SessionManager.usageStats`、`src/renderer/src/components/UsageView.tsx`（大窗+趋势图+日历选择器）/ `UsageQuota.tsx`（入口按钮+小窗+QuotaRow+useProviderQuotas + `OmpAccountsGrid`/`OmpQuotaRow`/`useOmpQuota`）、`mobile/src/components/UsageStatsTab.tsx`（`OmpAccountRow`）；i18n `usage*` / `quota*` / `quotaLeft` / `quotaDaily` 词条（zh+en）
 
 > [← 返回总览](../index.md)

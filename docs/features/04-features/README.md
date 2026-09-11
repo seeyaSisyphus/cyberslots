@@ -1,4 +1,4 @@
-本章 139 个功能模块（编号至 4.146）已按模块拆分为独立文件：
+本章 140 个功能模块（编号至 4.147）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -140,3 +140,4 @@
 | 4.144 移动端赛马全链路 UI 视觉重构 · 天体引力公转星轨 Loading 动效 · 赛马详情页阶段状态机与进度面板 · 手机端首发赛马宿主会话自动命名 | [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md) |
 | 4.145 移动端首屏加载窗口触控打断机制与构建自包含化（加载期触摸手势全量捕获 · 消除内容落地视口强拽回底部 · vitest/jsdom 独立依赖补齐） | [04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md](04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md) |
 | 4.146 移动端赛马 AI 初审流式输出实时预览 · 锁屏与断连赛马列表保留及回前台补拉自愈 · 完赛冲线角色直播加载分流与失败重试 | [04-146-mobile-race-prejudge-stream-preview-and-recovery.md](04-146-mobile-race-prejudge-stream-preview-and-recovery.md) |
+| 4.147 赛马角色消耗展示层归并宿主用量 · Codex 后台子代理账本终结减记 · 角色回合后台挂起绝对超时与初审重启恢复 | [04-147-race-usage-merge-and-background-drain-deadlock-cure.md](04-147-race-usage-merge-and-background-drain-deadlock-cure.md) |

@@ -13,6 +13,8 @@ CyberSlots（赛博老虎机）— Electron 多引擎 AI 赛马桌面客户端�
 引擎协议假正常收尾改判与自动重试契约：上游引擎在模型生成失败（如畸形工具调用 `MALFORMED_FUNCTION_CALL`/`UNEXPECTED_TOOL_CALL`）时若作为普通文本流回且以 `end_turn` 正常收尾，适配层严禁盲目放行，必须通过文本缓冲区尾部特征后置改判为 `error` 结束态并派发 `provider` 错误（保留引擎上下文不发 `session.contextLost`）；`turnRetry` 必须将其纳为瞬时重试类，触发自动继续重试链，杜绝无人值守自动化任务静默停摆。
 LLM 输出流速率（t/s）与耗时口径契约：模型生成速率（单回合 t/s 与会话聚合 tok/s）必须严格以 LLM 实际吐字流式耗时（outputDurationMs，首 token 至末 token 纯输出区间累加，由 TurnOutputDurationTracker 跨工具循环多段求和）为分母，严禁将首 token 延迟（TTFT）、网络接口建立、工具执行与审批等待等回合整墙钟混入计算导致流速严重拉低失真；无该值时方可按 apiDurationMs ?? durationMs 逐级向后兼容回退。
 引擎进程销毁与热重启串行等死透契约：`adapter.dispose()` 杀子进程（Windows `taskkill` / POSIX 信号）属于异步派单，热重启（合流回源/工作区变更/迁移）紧跟重 spawn；若旧进程尚未退出，残留状态锁（如 codex sqlite state 锁）会导致新进程启动即崩（`code=1`）；`dispose` 必须通过 `awaitEngineTreeExit(child)` 串行等待子进程真正退出（超时兜底放行），严禁裸发信号立即返回。
+赛马角色会话消耗展示层归并契约：赛马角色会话不入侧栏，其消耗在会话顶栏用量面板（`sessionUsageCost`）中作为宿主对话展示层口径归并（`race: { sessions, calls, input, output, cached, costUsd }`），面板总额与模型分布含赛马且拆行展示「其中赛马」；全局用量统计（`usageStats`）仍按各角色会话台账独立聚合，绝不双计；角色会话自身（`meta.raceId`）严禁递归归并。
+后台挂起账本终结减记与绝对超时契约：引擎后台任务挂起账本（如 CodexAdapter `bgAlive`）在启动嗅探后，必须在观测到子代理终态（completed/interrupted/turn_completed）时即刻终结减记，严禁仅依赖起跑清零导致父回合内消费完成时发生假阳性无限挂起；编排层（RaceManager `awaitingBgDrain`）后台挂起等待必须挂载绝对超时定时器（15 分钟），超时强制按已有产物交卷兜底防死锁；进程重启时判定初审在飞（`preJudgeInflight`）必须作为中断恢复以重启评审链。
 
 ## 常用命令
 
