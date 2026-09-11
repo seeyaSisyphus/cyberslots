@@ -125,7 +125,7 @@ function ModelSortMenu({ open, current, anchorRect, onSelect, onClose }: ModelSo
       }}
     >
       <div
-        className={`absolute z-50 flex flex-col overflow-hidden rounded-2xl border border-[var(--line)] p-1 shadow-2xl backdrop-blur-xl transition-transform ${
+        className={`absolute z-50 flex flex-col overflow-hidden rounded-2xl border border-line p-1 shadow-2xl backdrop-blur-xl transition-transform ${
           leaving ? 'pop-out' : 'pop-in'
         }`}
         style={{
@@ -652,7 +652,7 @@ function mobileFamilyStyle(family?: string): { name: string; badgeClass: string 
   }
   return {
     name: family ? family.toUpperCase() : 'Model',
-    badgeClass: 'text-[var(--ink-soft)] bg-[var(--bg-hover)] border border-[var(--line)]',
+    badgeClass: 'text-ink-soft bg-bg-hover border border-line',
   };
 }
 

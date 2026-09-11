@@ -44,8 +44,8 @@ function filterItems(items: RemoteSlashItem[], q: string): RemoteSlashItem[] {
   ];
 }
 const SCOPE_BORDER: Record<RemoteSlashItem['scope'], string> = {
-  global: 'border-[var(--line)] text-[var(--ink-faint)]',
-  project: 'border-[var(--accent)]/40 text-[var(--accent)]',
+  global: 'border-line text-ink-faint',
+  project: 'border-accent/40 text-accent',
 };
 
 export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Props): JSX.Element | null {
@@ -58,7 +58,7 @@ export function SlashSheet({ sessionId, query, starting, onPick, onDismiss }: Pr
   };
 
   const badgeOf = (item: RemoteSlashItem): { label: string; cls: string } => {
-    if (item.kind === 'builtin') return { label: t('slashScopeEngine'), cls: 'border-[var(--info)]/40 text-[var(--info)]' };
+    if (item.kind === 'builtin') return { label: t('slashScopeEngine'), cls: 'border-info/40 text-info' };
     const label = item.scope === 'global' ? t('slashScopeGlobal') : t('slashScopeProject');
     return { label, cls: SCOPE_BORDER[item.scope] };
   };

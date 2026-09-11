@@ -85,13 +85,14 @@ export function PromptActionMenu({
       }}
     >
       <div
-        className="absolute z-50 flex items-center gap-0.5 rounded-full border border-[var(--line)]/70 px-2 py-1 text-[13px] shadow-2xl backdrop-blur-md transition-transform"
+        className="absolute z-50 flex items-center gap-0.5 rounded-full border border-line/70 px-2 py-1 text-[13px] shadow-2xl backdrop-blur-md transition-transform"
         style={{
           top: `${pos.top}px`,
           left: `${pos.left}px`,
           width: `${MENU_WIDTH}px`,
           height: `${MENU_HEIGHT}px`,
           background: 'color-mix(in srgb, var(--bg-panel) 92%, var(--bg) 8%)',
+          borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)',
           animation: 'pop-in 140ms cubic-bezier(0.16, 1, 0.3, 1) forwards',
           transformOrigin: pos.placement === 'top' ? `${pos.arrowLeft}px bottom` : `${pos.arrowLeft}px top`,
         }}
@@ -106,14 +107,14 @@ export function PromptActionMenu({
             onCopy();
             onClose();
           }}
-          className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium text-[var(--ink)] active:bg-[var(--bg-hover)]"
+          className="flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium text-ink active:bg-bg-hover"
         >
-          <Copy size={13} className="shrink-0 text-[var(--ink-soft)]" />
+          <Copy size={13} className="shrink-0 text-ink-soft" />
           <span>{t('copyQuestion')}</span>
         </button>
 
         {/* 分隔线 */}
-        <div className="h-4 w-px bg-[var(--line)]" />
+        <div className="h-4 w-px bg-line/70" />
 
         {/* 回退到此处 */}
         <button
@@ -132,11 +133,11 @@ export function PromptActionMenu({
           }}
           className={`flex flex-1 items-center justify-center gap-1.5 rounded-full py-1.5 text-[12.5px] font-medium transition-opacity ${
             canUndo
-              ? 'text-[var(--ink)] active:bg-[var(--bg-hover)]'
+              ? 'text-ink active:bg-bg-hover'
               : 'opacity-40 active:opacity-60'
           }`}
         >
-          <RotateCcw size={13} className={`shrink-0 ${canUndo ? 'text-[var(--warn)]' : 'text-[var(--ink-faint)]'}`} />
+          <RotateCcw size={13} className={`shrink-0 ${canUndo ? 'text-warn' : 'text-ink-faint'}`} />
           <span>{t('undoToHere')}</span>
         </button>
 
@@ -148,12 +149,12 @@ export function PromptActionMenu({
               ? {
                   bottom: '-6px',
                   left: `${pos.arrowLeft - 6}px`,
-                  borderTop: '6px solid var(--line)',
+                  borderTop: '6px solid color-mix(in srgb, var(--line) 70%, transparent)',
                 }
               : {
                   top: '-6px',
                   left: `${pos.arrowLeft - 6}px`,
-                  borderBottom: '6px solid var(--line)',
+                  borderBottom: '6px solid color-mix(in srgb, var(--line) 70%, transparent)',
                 }
           }
         />
