@@ -4,10 +4,9 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import type { ToolCallMsg } from './turnFold';
+import type { ToolCallMsg, ToolGroupItem } from './turnFold';
 import { toolLabel } from './turnFold';
-import { ToolStandalone, ToolLine } from './TurnParts';
-
+import { ToolStandalone, ToolLine, ActivityGroup } from './TurnParts';
 describe('TurnParts edit 工具渲染与长路径处理', () => {
   it('toolLabel 针对长物理路径能安全提取纯文件名与动词', () => {
     const editMsg: ToolCallMsg = {
@@ -82,8 +81,10 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
 
     expect(host.textContent).toContain('index.ts');
     expect(host.textContent).toContain('Generating…');
-    // 进行态渲染 12px BrandSpinner，且移除生硬重叠的 card-sweep 底部扫描线
-    expect(host.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    // 进行态渲染 12px BrandSpinner，且移除生硬重叠的 card-sweep 底部扫描线，fill 恒为主体色 var(--accent)
+    const spinner = host.querySelector('svg[aria-label="loading"]');
+    expect(spinner).not.toBeNull();
+    expect(spinner?.getAttribute('fill')).toBe('var(--accent)');
     expect(host.querySelector('.card-sweep')).toBeNull();
     const cardOuter = host.firstElementChild as HTMLElement;
     expect(cardOuter.className).toContain('border-accent/25');
@@ -210,6 +211,64 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     expect(verbSpan.className).toContain('min-w-0');
     expect(verbSpan.className).toContain('truncate');
     expect(verbSpan.className).not.toContain('shrink-0');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  it('ToolLine 处于 active 态时渲染的 BrandSpinner 具备 var(--accent) 主体色', async () => {
+    const activeToolMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc-active-tool',
+      turnId: 1,
+      title: 'read src/main.ts',
+      toolKind: 'read',
+      status: 'in_progress',
+      createdAt: 1000,
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolLine msg={activeToolMsg} />);
+    });
+
+    const spinner = host.querySelector('svg[aria-label="loading"]');
+    expect(spinner).not.toBeNull();
+    expect(spinner?.getAttribute('fill')).toBe('var(--accent)');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('ActivityGroup 处于 active 态时渲染的 Running/Exploring 头部 BrandSpinner 具备 var(--accent) 主体色', async () => {
+    const activeShellMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc-shell-1',
+      turnId: 1,
+      title: 'bash npm test',
+      toolKind: 'shell',
+      status: 'in_progress',
+      createdAt: 1000,
+    };
+    const groupItem: ToolGroupItem = {
+      type: 'tools',
+      id: 'grp-shell-1',
+      gkind: 'shell',
+      entries: [activeShellMsg],
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ActivityGroup group={groupItem} />);
+    });
+
+    expect(host.textContent).toContain('Running');
+    const spinner = host.querySelector('svg[aria-label="loading"]');
+    expect(spinner).not.toBeNull();
+    expect(spinner?.getAttribute('fill')).toBe('var(--accent)');
 
     await act(async () => root.unmount());
     host.remove();
