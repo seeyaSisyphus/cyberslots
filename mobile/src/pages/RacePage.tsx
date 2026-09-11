@@ -72,15 +72,6 @@ function stageRank(stage: RemoteRaceStage): number {
   return Math.max(0, STAGE_ORDER.indexOf(stage));
 }
 
-function dotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting'): React.CSSProperties {
-  return {
-    width: 7,
-    height: 7,
-    borderRadius: 99,
-    background: status === 'running' || status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--line)',
-    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
-  };
-}
 
 function laneStatus(view: { finished: boolean; active: boolean; status?: string }, hasSession: boolean): 'running' | 'finished' | 'stopped' | 'waiting' {
   return mobileMemberStatus(view as never, hasSession);
@@ -152,6 +143,124 @@ function RetryLaneButton({ onRetry }: { onRetry: () => void }): JSX.Element {
     >
       <RotateCcw size={10} /> {t('raceRetry')}
     </button>
+  );
+}
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
+function starPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
+/** 🪐 正在进行的环节：行星环绕天体引力轨道 Loading 效果 */
+function PlanetOrbit(): JSX.Element {
+  return (
+    <div className="pointer-events-none absolute -inset-2 flex items-center justify-center overflow-visible">
+      <svg width="38" height="38" viewBox="0 0 38 38" fill="none" className="overflow-visible">
+        {/* 细腻金色引力轨道环 */}
+        <circle
+          cx="19"
+          cy="19"
+          r="16"
+          stroke="var(--accent)"
+          strokeWidth="0.8"
+          strokeDasharray="2 2.5"
+          opacity="0.38"
+        />
+        {/* 顺时针公转行星系统 */}
+        <g className="engine-orbit-ring" style={{ transformOrigin: '19px 19px' }}>
+          {/* 主行星 (12点方向)：带引力微晕与高光的核心天体 */}
+          <g>
+            <circle cx="19" cy="3" r="3.6" fill="var(--accent)" opacity="0.22" />
+            <circle cx="19" cy="3" r="2.2" fill="var(--brand-star, #cea54b)" />
+            <circle cx="18.3" cy="2.3" r="0.7" fill="#ffffff" opacity="0.85" />
+          </g>
+
+          {/* 次行星 (4点方向 120° 间距)：带微光的小行星 */}
+          <g>
+            <circle cx="32.86" cy="27" r="2.2" fill="var(--accent)" opacity="0.18" />
+            <circle cx="32.86" cy="27" r="1.5" fill="var(--brand-star, #cea54b)" />
+            <circle cx="32.4" cy="26.5" r="0.5" fill="#ffffff" opacity="0.8" />
+          </g>
+
+          {/* 伴星芒 (8点方向 240° 间距)：错峰脉冲星芒 */}
+          <path
+            className="brand-sparkle"
+            style={{ animationDelay: '-0.4s' }}
+            d={starPath(5.14, 27, 2.0)}
+            fill="var(--brand-star, #cea54b)"
+          />
+        </g>
+      </svg>
+    </div>
+  );
+}
+
+/** 选手与实施角色引擎图标圆片（运行态挂载行星引力公转星轨 Loading 动效） */
+function RacerEngineBadge({
+  engine,
+  status,
+}: {
+  engine?: string;
+  status: 'running' | 'finished' | 'stopped' | 'waiting';
+}): JSX.Element | null {
+  if (!engine) return null;
+  const isRunning = status === 'running';
+  return (
+    <span
+      className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+        isRunning ? 'ring-1 ring-accent/35 shadow-sm' : ''
+      }`}
+      style={{
+        background: isRunning
+          ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-hover))'
+          : 'var(--bg-hover)',
+      }}
+      aria-hidden
+    >
+      <EngineIcon engine={engine} size={14} className="shrink-0" />
+      {isRunning ? (
+        <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
+            {/* 淡淡的金色引力星轨 */}
+            <circle
+              cx="16"
+              cy="16"
+              r="14"
+              stroke="var(--accent)"
+              strokeWidth="0.75"
+              strokeDasharray="1.5 2.5"
+              opacity="0.35"
+            />
+            {/* 顺时针公转星芒群 */}
+            <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
+              {/* 主星芒 (12点) */}
+              <path
+                className="brand-sparkle"
+                style={{ animationDelay: '0s' }}
+                d={starPath(16, 2, 2.6)}
+                fill="var(--brand-star, #cea54b)"
+              />
+              {/* 次星芒 (4点) */}
+              <path
+                className="brand-sparkle"
+                style={{ animationDelay: '-0.8s' }}
+                d={starPath(28.12, 23, 2.0)}
+                fill="var(--brand-star, #cea54b)"
+              />
+              {/* 伴星芒 (8点) */}
+              <path
+                className="brand-sparkle"
+                style={{ animationDelay: '-0.4s' }}
+                d={starPath(3.88, 23, 1.6)}
+                fill="var(--brand-star, #cea54b)"
+              />
+            </g>
+          </svg>
+        </div>
+      ) : status === 'stopped' ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
+      ) : null}
+    </span>
   );
 }
 
@@ -301,17 +410,6 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     [roles],
   );
   const hasRacerC = Boolean(race?.roles.racerC);
-  const raceStage = race?.stage;
-  const currentStageTitle = useMemo(() => {
-    if (!raceStage) return '';
-    if (raceStage === 'planning') {
-      return hasRacerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
-    }
-    if (raceStage === 'repairing') {
-      return `${t('raceStageBuilding')} (${t('raceStageRepairing')})`;
-    }
-    return t(STAGE_KEYS[raceStage]);
-  }, [raceStage, hasRacerC, t]);
 
   if (!race) {
     // 尚未成功同步过 race.list：优先显示加载态并继续轮询，而不是直接
@@ -319,7 +417,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     if (!racesLoaded) {
       return (
         <div className="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-[12.5px]" style={{ color: 'var(--ink-faint)' }}>
-          <BrandSpinner size={22} color="var(--brand-star)" />
+          <BrandSpinner size={22} color="var(--accent)" />
           {t('racePageLoading')}
         </div>
       );
@@ -385,39 +483,20 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   return (
     <div className="flex h-full flex-col" style={{ background: 'var(--bg)' }}>
       {/* 顶栏 */}
-      <div className="flex shrink-0 items-center gap-2 px-3 py-2.5">
+      <div className="flex shrink-0 items-center gap-2 px-3 py-2">
         <button
           type="button"
           onClick={goBack}
-          className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[12px] active:bg-bg-hover"
-          style={{ color: 'var(--ink-faint)' }}
+          className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          aria-label={parentSession ? t('racePageBackToChat') : t('racePageBack')}
+          title={parentSession ? t('racePageBackToChat') : t('racePageBack')}
         >
-          <ArrowLeft size={14} />
-          <span>{parentSession ? t('racePageBackToChat') : t('racePageBack')}</span>
+          <ArrowLeft size={16} />
         </button>
-        <div className="flex min-w-0 flex-1 flex-col justify-center">
-          <span className="truncate text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
-            🏇 {race.prompt}
-          </span>
-          {parentSession ? (
-            <button
-              type="button"
-              onClick={() => {
-                location.hash = `#session/${parentSession.id}`;
-              }}
-              className="flex items-center gap-1 text-[10.5px] text-left truncate active:opacity-70"
-              style={{ color: 'var(--ink-soft)' }}
-            >
-              <MessageSquare size={10} className="shrink-0 text-ink-faint" />
-              <span className="truncate font-medium">{t('raceParentSessionLabel', { title: parentSession.title })}</span>
-              <ArrowUpRight size={10} className="shrink-0 text-ink-faint" />
-            </button>
-          ) : race.parentSessionId && sessionsLoaded ? (
-            <span className="text-[10px] text-left truncate" style={{ color: 'var(--ink-faint)' }}>
-              {t('raceParentSessionDeleted')}
-            </span>
-          ) : null}
-        </div>
+        <h1 className="min-w-0 flex-1 truncate text-[14px] font-semibold text-ink">
+          <span className="mr-1 inline-block select-none">🏇</span>
+          <span>{race.prompt}</span>
+        </h1>
         {race.stage !== 'done' && (
           <button
             type="button"
@@ -425,59 +504,57 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
               if (race.interrupted) void resumeRace(race.id).then(() => showToast(t('racePageResume')));
               else void stopRace(race.id).then(() => showToast(t('racePageStop')));
             }}
-            className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11.5px]"
-            style={{ color: race.interrupted ? 'var(--accent)' : 'var(--err)' }}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition active:scale-90"
+            style={{
+              background: race.interrupted
+                ? 'color-mix(in srgb, var(--accent) 15%, transparent)'
+                : 'color-mix(in srgb, var(--err) 12%, transparent)',
+              color: race.interrupted ? 'var(--accent)' : 'var(--err)',
+            }}
+            aria-label={race.interrupted ? t('racePageResume') : t('racePageStop')}
+            title={race.interrupted ? t('racePageResume') : t('racePageStop')}
           >
-            {race.interrupted ? <Play size={13} /> : <OctagonX size={13} />}
-            {race.interrupted ? t('racePageResume') : t('racePageStop')}
+            {race.interrupted ? <Play size={15} className="translate-x-[0.5px]" /> : <OctagonX size={15} />}
           </button>
         )}
       </div>
 
-      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-3">
+      <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2.5">
+        {/* 所属对话轻量溯源面包屑（从顶栏移出，不挤压主标题） */}
+        {parentSession ? (
+          <div className="mb-2.5 flex items-center px-0.5">
+            <button
+              type="button"
+              onClick={() => {
+                location.hash = `#session/${parentSession.id}`;
+              }}
+              className="inline-flex max-w-full items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:opacity-70"
+              style={{
+                background: 'color-mix(in srgb, var(--bg-hover) 80%, transparent)',
+                color: 'var(--ink-soft)',
+              }}
+            >
+              <MessageSquare size={11} className="shrink-0 text-ink-faint" />
+              <span className="truncate">{t('raceParentSessionLabel', { title: parentSession.title })}</span>
+              <ArrowUpRight size={11} className="shrink-0 text-ink-faint" />
+            </button>
+          </div>
+        ) : race.parentSessionId && sessionsLoaded ? (
+          <div className="mb-2 px-1 text-[10.5px] text-ink-faint">
+            {t('raceParentSessionDeleted')}
+          </div>
+        ) : null}
         {/* 现代赛道阶段仪表板（Horizontal Circuit Stage Board） */}
         <div
-          className="mb-3 rounded-2xl border px-3.5 py-2.5 shadow-sm"
+          className="mb-3 rounded-2xl border px-3.5 py-3 shadow-sm"
           style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
         >
-          {/* 顶栏：当前阶段状态徽章与辅助信息 */}
-          <div className="flex items-center justify-between pb-2">
-            <div className="flex items-center gap-1.5 min-w-0">
-              {race.stage === 'done' ? (
-                <span className="text-[13px] leading-none">🏁</span>
-              ) : race.interrupted ? (
-                <span className="h-2 w-2 shrink-0 rounded-full bg-warn" />
-              ) : (
-                <BrandSpinner size={13} color="var(--accent)" />
-              )}
-              <span className="truncate text-[12.5px] font-semibold text-ink">
-                {currentStageTitle}
-              </span>
-            </div>
-            <div className="flex items-center gap-1.5 shrink-0 text-[11px] text-ink-faint">
-              {race.stage === 'repairing' && (
-                <span className="rounded-full bg-accent-soft px-2 py-0.5 text-[10.5px] font-medium text-accent">
-                  {t('raceStageRepairing')} · 第 {race.repairRound ?? 1} 轮
-                </span>
-              )}
-              {race.interrupted && (
-                <span className="rounded-full bg-warn/15 px-2 py-0.5 text-[10.5px] font-medium text-warn">
-                  {t('racePageStop')}
-                </span>
-              )}
-              {race.stage !== 'done' && !race.interrupted && (
-                <span className="text-[11px] font-mono text-ink-soft">
-                  {currentIdx + 1}/{STAGE_ORDER.length}
-                </span>
-              )}
-            </div>
-          </div>
 
           {/* 阶段轨道时间轴：6 节点水平分布 */}
-          <div className="relative pt-1 pb-0.5">
-            {/* 贯穿底线：居中在圆点中心高度 (4px padding-top + 11px 半径 = 15px) */}
+          <div className="relative pt-1.5 pb-0.5">
+            {/* 贯穿底线：居中在圆点中心高度 (6px padding-top + 11px 半径 = 17px) */}
             <div
-              className="absolute top-[15px] h-[2px] -translate-y-1/2 rounded-full"
+              className="absolute top-[17px] h-[2px] -translate-y-1/2 rounded-full"
               style={{
                 left: 'calc(100% / 12)',
                 right: 'calc(100% / 12)',
@@ -486,7 +563,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             />
             {/* 已完成部分高亮线 */}
             <div
-              className="absolute top-[15px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
+              className="absolute top-[17px] h-[2px] -translate-y-1/2 rounded-full transition-all duration-300"
               style={{
                 left: 'calc(100% / 12)',
                 width: `calc((100% - 100% / 6) * ${Math.min(1, Math.max(0, currentIdx / (STAGE_ORDER.length - 1)))})`,
@@ -500,6 +577,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const isPassed = rank < currentIdx;
                 const isCurrent = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
                 const isReached = rank <= currentIdx;
+                const isRunning = isCurrent && race.stage !== 'done' && !race.interrupted;
 
                 return (
                   <div key={stage} className="flex flex-col items-center text-center">
@@ -526,6 +604,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       }}
                     >
                       {isPassed ? '✓' : i + 1}
+                      {isRunning && <PlanetOrbit />}
                     </div>
 
                     {/* 节点文案 */}
@@ -620,7 +699,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const hasSession = !!race.sessions[role];
                 const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
                 const statusText =
-                  status === 'finished' ? t('racePillFinished') : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                  status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 const letter = RACER_LETTER[role];
                 const eliminateWindow = race.stage === 'planning' || race.stage === 'rebuttal' || (race.stage === 'judging' && !race.adoptStrategy);
                 const canEliminate = !!letter && eliminateWindow && activeRacers > 2;
@@ -649,8 +728,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     }}
                   >
                     <div className="flex items-center gap-2">
-                      <span style={dotStyle(status)} />
-                      {cfg && <EngineIcon engine={cfg.engine} size={14} className="shrink-0" />}
+                      <RacerEngineBadge engine={cfg?.engine} status={status} />
                       <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
                         {t(ROLE_KEYS[role])}
                       </span>
@@ -729,7 +807,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const hasSession = !!race.sessions[role];
                 const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
                 const statusText =
-                  status === 'finished' ? t('racePillFinished') : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
+                  status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 return (
                   <div
                     key={role}
@@ -742,8 +820,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
                   >
                     <div className="flex items-center gap-2">
-                      <span style={dotStyle(status)} />
-                      {cfg && <EngineIcon engine={cfg.engine} size={14} className="shrink-0" />}
+                      <RacerEngineBadge engine={cfg?.engine} status={status} />
                       <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
                         {t(ROLE_KEYS[role])}
                       </span>

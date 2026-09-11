@@ -550,9 +550,10 @@ body {
 
 /* ===== 桌面同款进行态动效（拷贝自桌面 index.css，像素级对齐）===== */
 
-/* activity-text 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
+/* activity-text / effort-max-label 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
    文字只承担高光（ramp 到 --shimmer-hi）。使用处必须带 data-text=正文。 */
-.activity-text {
+.activity-text,
+.effort-max-label {
   position: relative;
   display: inline-block;
   color: var(--ink-faint);
@@ -562,7 +563,8 @@ body {
   display: block;
 }
 
-.activity-text::after {
+.activity-text::after,
+.effort-max-label::after {
   content: attr(data-text);
   position: absolute;
   inset: 0;

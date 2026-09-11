@@ -324,7 +324,7 @@ export default function RaceDecisionCard({
             </MdFenceScope>
           ) : (
             <div className="flex justify-center py-4">
-              <BrandSpinner size={16} color="var(--brand-star)" />
+              <BrandSpinner size={16} color="var(--accent)" />
             </div>
           )}
         </div>
