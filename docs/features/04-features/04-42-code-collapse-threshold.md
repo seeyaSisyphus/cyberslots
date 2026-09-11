@@ -4,7 +4,7 @@
 - **行为**：
   - 新增设置项 `settings.codeCollapseThreshold`（number，默认 20，0 = 永不折叠，范围 0–200）。
   - AI 回答中所有经 ReactMarkdown 渲染的围栏代码块按该阈值判断是否自动折叠：`lines.length > threshold` 才进入折叠态；`threshold = 0` 关闭折叠。
-  - 折叠后始终显示前 4 行作为预览（`PREVIEW_LINES = 4`，视觉预览行数与阈值本身解耦），点击头部 chevron / 底部「展开剩余 N 行」按钮可展开/收起。
+  - 折叠后显示前 N 行作为预览（2026-08-18 早期为硬编码 4 行；2026-09-11 重构为展示阈值内前 N 行，超出阈值部分折叠），点击头部 chevron / 底部「展开剩余 N 行」按钮可展开/收起。
   - 阈值变更后**所有现有 AI 回答中的代码块立即生效**（`useChatStore` 订阅响应式重渲染），无需刷新或重新生成。
   - 覆盖面与 §4.31 一致：`MessageItem.tsx`（主聊天 + Plan 卡片预览 + 弹窗预览）+ `PlanDocPanel.tsx`（右侧 Plan 文档预览）+ `race/RaceView.tsx`（赛马审计失败报告）——侧边聊天复用 MessageItem 渲染链同步生效。
 - **设置 UI（设置 → 通用 → 代码折叠行数）**：
@@ -15,7 +15,7 @@
   - `src/shared/types.ts` `AppSettings` 接口新增 `codeCollapseThreshold: number` 字段，JSDoc 注释。
   - `src/main/config/settings.ts` `DEFAULTS` 新增 `codeCollapseThreshold: 20`；`migrate()` 新增消毒：`typeof number && isFinite` → clamp 到 0–200 取整，非法值回退默认。
   - `src/renderer/src/components/SettingsView.tsx` `GeneralPane` 新增 `collapseDraft` 状态 + `saveCollapse` 提交逻辑（与 `engineTurnTimeout` 同款 draft 模式），新增 `<Section>` 块。
-  - `src/renderer/src/components/MdCodeBlock.tsx` 移除硬编码 `COLLAPSE_LINES`，改为 `useChatStore(s => s.settings?.codeCollapseThreshold ?? 20)` 读取；保留 `PREVIEW_LINES = 4` 作为折叠后预览行数（视觉常量，与阈值解耦）；`canCollapse` 条件改为 `threshold > 0 && lines.length > threshold`。
+  - `src/renderer/src/components/MdCodeBlock.tsx` 移除硬编码 `COLLAPSE_LINES`，改为 `useChatStore(s => s.settings?.codeCollapseThreshold ?? 20)` 读取；`canCollapse` 条件为 `threshold > 0 && lines.length > threshold`；折叠预览高度与阈值联动。
 - **设计权衡**：
   - **预览行数（4）写死 vs 阈值联动**——预览行数 4 行在 12.5px 字号下约 78px 高度（`4 × 1.55 × 12.5`），刚好覆盖「展示片段 + 不抢眼」的设计意图。把它与阈值联动会让阈值大时预览很长、阈值小时预览仍可能比阈值更长，行为不可预测，故解耦。
   - **0 = 关闭 vs 仅暴露数字**——0 是用户最直观的「关」语义，且与「回合看门狗 0 = 关闭」「自动压缩 0 = 关闭」一致；避免新增独立 boolean 开关。
@@ -41,4 +41,22 @@
   - `npm run typecheck` 双配置（node + web）通过。
   - 解析器级对照：未闭合样本 `paragraph | code(4行)`（heading 与正文被吞进 code）且 `hasUnclosedFence === true`；平衡样本 `paragraph | code(1行) | heading | paragraph` 且判 false——闸门语义与现象一一对应。
 
+
+## 追加：超长代码折叠行为重构对齐 —— 阈值内行数全显 + 超出折叠 + 展开剩余行精准对账（2026-09-11）
+
+- **问题**：用户针对 AI 回答中超长代码折叠的交互提出明确纠偏：「这个超长代码折叠，设置了阈值，应该是显示阈值内的行树，超出阈值的就折叠。而不是只用阈值做是否超长的判断，然后就折叠剩下3行。明白吧」（附截图显示代码共 21 行、阈值设为 20 行，触发折叠后界面仅显示 2~3 行代码并显示「展开剩余 17 行」）。
+- **根因分析**：
+  - ① **阈值与预览行数倒挂失调（功能设计遗漏）**：2026-08-18 早期设计误将「触发阈值」与「折叠后预览行数」解耦，硬编码了 `PREVIEW_LINES = 4`。导致当用户设定阈值为 20 行甚至 50 行时，代码一旦微幅超过阈值（如 21 行），代码块直接被暴力砍成 4 行，彻底违背了用户「把阈值作为显示上限基线、只折叠超出阈值溢出内容」的认知直觉。
+  - ② **盒模型内边距未补偿导致折叠态只剩 2~3 行**：早期计算 `maxHeight: ${PREVIEW_LINES * 1.55 * 12.5}px`（77.5px）时未将 `pre` 的上下内边距（`padding: 10px 12px`）纳入计算；在 `box-sizing: border-box` 下内部实际可用高度仅剩 $77.5 - 20 = 57.5\text{px}$，再叠加横向滚动条挤压，导致可视区仅能容纳 2.9 行（视觉截断为 2~3 行）。
+  - ③ **剩余行数计算脱节**：展开按钮文案写死为 `lines.length - PREVIEW_LINES`（如 $21 - 4 = 17$），既未反映阈值内的真实剩余行数，又与用户期望的「展开剩余 1 行」严重失准。
+- **落地重构**：
+  - **① 阈值内行数全量完整展示**：彻底废除桌面与移动端硬编码常量 `PREVIEW_LINES = 4`；折叠态展示高度严格按用户配置的阈值（`threshold`）计算，并精准补偿顶部内边距（桌面端 `threshold * 1.55 * 12.5 + 10px`，移动端 `threshold * 1.55 * 12 + 10px`）——前 $N$ 行代码完全处于可视区，第 $N+1$ 行文字墨迹被 100% 裁切无露头，第 $N$ 行底部留有充足空隙，横向滚动条完全不遮挡正文。
+  - **② 展开剩余行精准对账**：底部展开按钮文案统一改为 `t('codeMoreLines', { n: lines.length - threshold })`（例如代码 25 行、阈值 20 行，折叠态展示前 20 行，按钮提示「展开剩余 5 行」；展开后按钮变为「折叠代码」，再次点击收起到前 20 行）。
+  - **③ 样式与底圆角接缝收口**：桌面端 `MdPre` 容器同步挂载 `canCollapse ? ' can-collapse' : ''`，并在 `src/renderer/src/styles/index.css` 补齐 `.md-code-block.can-collapse pre { border-radius: 0; }`，消除与底部展开按钮的重叠接缝，与移动端保持 100% 同构。
+  - **④ 规范沉淀**：在 `AGENTS.md` 沉淀第 64 条「双端代码块折叠阈值与剩余行数对账契约（强制）」。
+- **验证**：
+  - 新增桌面端测试 `src/renderer/src/components/MdCodeBlock.test.tsx`（覆盖短代码不折叠、长代码展示阈值高度与剩余行数、展开/收起切换、阈值 0 关闭折叠、未闭合围栏闸门 5 大契约，4/4 PASS）；
+  - 更新移动端测试 `mobile/src/components/MdCodeBlock.test.tsx`（阈值 5、总 15 行断言更新为 103px 与「展开剩余 10 行」，6/6 PASS）；
+  - 类型检查 `npm run typecheck`（Node + Web 双配置 + `hooks-guard` 208 个文件零错误）；
+  - 移动端生产打包 `npm run build:mobile` 顺利构建。
 > [← 返回总览](../index.md)

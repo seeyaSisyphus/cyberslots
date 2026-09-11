@@ -1,0 +1,145 @@
+# 4.137 移动端与桌面端归档会话管理全链路体验与性能升级 · 归档时间排序双端对齐 · 文件夹/平铺分段选择器 · 双向手势（左滑删除/右滑还原）· 批量清理抽屉与预览模式 · 危险管理卡片化重构 · 消除会话内按钮重复 · 450+ 节点流式分页与折叠卸载
+
+## 1. 业务背景与用户痛点
+
+随着用户日常使用 CyberSlots 进行多引擎对话分发与赛马演进，积累了大量（超 450+ 条）已归档会话。在真机使用移动端（`mobile/` PWA / 手机浏览器）与桌面端已归档会话查看器时，用户截取多张实机操作画面提出了一系列明确诉求与交互体验痛点：
+1. **排序心智失配**：「归档的排序应该加一按 归档时间先后排」——用户进入已归档会话列表，最直观的核心诉求是“找到我刚刚归档的那个会话”；原先仅提供更新时间与标题排序，无法按实际归档发生的先后顺序精确浏览；
+2. **视图切换语义不明**：「另外，按文件夹/不按的按钮我觉得语义不明，再设计一版」——原先工具栏左侧仅放置一个抽象的图层图标（`Layers`），用户无法辨识到底是图层概念还是按项目文件夹分组，也无法直观获知当前所处的模式；且按钮受限于失效类名存在塌陷变小、间隙过窄（6px）的误触缺陷；
+3. **滑动手势体验与边界问题**：「左滑露出删除，点击或者继续左滑则删除。右滑是还原，类似首页」——原设计左滑同时塞入还原与删除两个挤压小按钮；并且在手势操作时，用户进一步反馈：「还原和删除都顶到上下边缘了，有高亮效果时更是被截断了」——44px 大圆盘在 56px 紧凑卡片中上下顶格，深滑 1.15 倍放大与 6px 发光光晕在 `overflow: hidden` 下被生硬横切削顶削底；
+4. **大量会话下的严重掉帧与卡顿**：「怎么文件夹和平铺点击切换的时候有点卡，文件夹全部展开折叠时也卡」——在单项目高达 396 条、全量 459 条归档会话的真实数据下，切换平铺一次性全量挂载 4,500+ 个 DOM 节点导致主线程长时间冻结，全部展开/折叠时 10 个分组同时跑 CSS Grid 逐帧重排导致严重掉帧；动画机械线性（`200ms ease-out`）缺乏空间视差；
+5. **桌面端清理逻辑缺失与交互粗糙**：「桌面端清理归档对话的逻辑，交互移植到手机端。界面要优雅美观和其他模块搭配协调，不要有功能bug」；并在弹出清理抽屉后反馈：「清除全部归档会话不应该是下面的一个小字，怎么重新设计下」——清空全部作为不可逆操作，以一行孤零零的暗红小字丢在抽屉底部，显得廉价且易误判；
+6. **删除确认弹窗假死卡顿**：「这个刚弹出时就点击删除没反应，要等1秒呢」——弹窗点击「删除」后，界面被卡在远程网络 RPC（`session.delete`，耗时 500ms~1500ms）等待中，弹窗死卡在屏幕中央 1 秒不消失，造成极强的假死感；同时滑动防抖误伤了删除按钮的正常点击；
+7. **详情页操作按钮冗余重复**：「点进归档会话里底下有还原和删除，上边也有是不是重复」——已归档会话详情页顶部挤占了导出、还原、删除、刷新 4 个小图标，底部又常驻通栏还原与删除大按钮，产生 100% 的视觉与认知混乱。
+
+---
+
+## 2. 根因分析与判据结论
+
+- **黄金判据归类**：
+  - **功能设计遗漏与补齐**：归档时间戳追踪字段缺失；移动端批量清理与预览能力缺失；视图切换抽象图标缺乏语义；
+  - **性能架构重构与交互收口**：450+ 节点无分页全量渲染；CSS Grid 批量过渡卡顿；删除确认弹窗网络阻塞关弹窗；上下操作按钮 100% 冗余堆叠；
+  - **几何与视觉公理修复**：背景圆盘尺寸超额引发的截断顶格；失效类名导致的按钮塌陷。
+
+---
+
+## 3. 全链路落地细节与架构设计
+
+### 3.1 归档时间戳追踪与双端同构排序（`archivedAt`）
+
+1. **底层数据溯源（`src/shared/types.ts` & `src/shared/remote.ts` & `SessionManager.ts`）**：
+   - 会话元数据 `SessionMeta` 与跨端投影 `SessionSummary` 正式引入可选毫秒时间戳 `archivedAt?: number`；
+   - 主进程 `SessionManager.ts` 在 `setArchived(sessionId, archived)` 时精准打标：
+     ```ts
+     s.meta.archived = archived;
+     s.meta.archivedAt = archived ? Date.now() : undefined;
+     this.touch(s.meta);
+     this.forward(sessionId, { type: 'session.meta', patch: { archived, archivedAt: s.meta.archivedAt, unread: s.meta.unread } });
+     ```
+   - 桌面端渲染层 `chatStore.ts` 的 `archiveSession` 与远程投影 `toSessionSummary` / `toSafeMeta` / `toSummary` 全链路透传 `archivedAt`；
+   - **历史数据兼容**：对历史既有归档会话，排序算法优雅回退至 `updatedAt`（`s.archivedAt ?? s.updatedAt`），全量无缝兼容。
+2. **排序模式扩展与默认升级（`ArchivePage.tsx` & `ArchivedView.tsx`）**：
+   - 排序类型增加 `'archivedAt'`（最近归档）与 `'archivedAtAsc'`（最早归档）；
+   - 移动端 `ArchivePage` 与桌面端 `ArchivedView` 默认排序统一升级为 **`archivedAt`（最近归档，最新归档在前）**；
+   - 国际化字典（中英双语）补齐 `sortArchivedRecent` 与 `sortArchivedOldest`。
+
+### 3.2 文件夹/平铺分段视图选择器（Segmented View Switcher）
+
+- 彻底移除抽象图层按钮 `Layers`，在工具栏第二排左侧设计高品质分段胶囊：
+  ```
+  ┌─────────────────────────┐
+  │  📁 文件夹   │  ☰ 平铺   │   ( ⌃⌄ )
+  └─────────────────────────┘
+  ```
+- **形态与触感**：高度固定 $32\text{px}$，`rounded-full p-0.5` 内嵌底槽，选中项呈现高光微卡片（`bg-bg text-ink shadow-sm`），未选中态呈现中性淡色，切换时伴随微触感振动（`haptics.selection()`）；
+- **语义零歧义**：文字与图标并存，一目了然当前浏览维度；
+- **折叠按钮联动**：仅在选中「文件夹」且分组 $>1$ 时，选择器右侧平滑浮现 `( ⌃⌄ )` 全部展开/折叠圆钮；平铺模式下自动隐去。
+
+### 3.3 双向滑动手势重构（左滑删除，右滑还原，对齐首页）
+
+1. **左滑（Swipe Left）$\to$ 删除**：
+   - 短滑（$|x| \ge 32\text{px}$）：卡片停留在 $-80\text{px}$，右侧露出红色「删除」圆盘，点击直接触发删除；
+   - 深滑贯穿（$|x| \ge 135\text{px}$）：触发触觉震动，红色圆盘获得 `.disc-deep-armed-err` 红色实心发光并放大，标签跳变为「松手删除」，松手直接贯穿执行删除；
+2. **右滑（Swipe Right）$\to$ 还原**：
+   - 短滑（$x \ge 32\text{px}$）：卡片停留在 $+80\text{px}$，左侧露出金色「还原」圆盘，点击直接执行还原；
+   - 深滑贯穿（$x \ge 135\text{px}$）：触发触觉震动，金色圆盘获得 `.disc-deep-armed` 金色实心发光并放大，标签跳变为「松手还原」，松手直接贯穿执行还原；
+3. **尺寸与抗截断重构**：
+   - 卡片正面高度舒展至 $\sim 64\text{px}$（`rounded-[20px] px-3 py-3`）；
+   - 背景动作圆盘由 44px 收敛为 **`h-[34px] w-[34px]`（34px）**，内部图标微调为 `size={15}`，间隙收敛为 `gap-1`；
+   - 默认态总高仅 $48\text{px}$，卡片上下各有 $8\text{px}$ 充裕留白；
+   - 深滑放大系数优化为 `scale(1.08)`，外扩发光优化为 `box-shadow: 0 0 0 3.5px`，深滑激活总高度仅 $57.7\text{px}$，距离 $64\text{px}$ 容器上下边缘保留 $>6\text{px}$ 安全距离，彻底消除光晕与文字削顶削底截断。
+
+### 3.4 450+ 节点大规模列表性能架构与顶级物理动效
+
+1. **平铺模式渐进流式分页（首屏秒开）**：
+   - 平铺模式引入 `flatLimit`（首屏 50 条，耗时 $< 10\text{ms}$，首帧瞬间呈现）；
+   - 滚动容器 `onScroll` 在距底 $< 350\text{px}$ 时自动静默追加下一批 50 条，彻底消除 4,500+ 个 DOM 节点一次性全量挂载卡死主线程；
+2. **文件夹折叠延迟卸载（`FolderCollapsibleGroup`）**：
+   - 文件夹折叠合拢后，内部卡片自动从 DOM 树中安全卸载，396 条卡片的重排与内存开销归零；
+3. **超大项目渐进展开（`GroupSessionList`）**：
+   - 对单个包含数百条的巨型文件夹，展开时首屏加载 50 条，底部配有 `显示剩余 N 个会话…` 增量展开按钮；
+4. **全部展开/折叠批量操作跳过 CSS Transition**：
+   - 点击 `( ⌃⌄ )` 时临时跳过逐帧 CSS 过渡（`transition: none`），**1 帧内瞬间完成切换**，彻底消灭 10 组同时跑 200ms Grid 逐帧重排引起的严重掉帧；
+5. **顶级物理动效重塑（House Curve + Parallax）**：
+   - 全局缓动曲线升级为产品标准 **`220ms cubic-bezier(0.32, 0.72, 0, 1)`**（House Curve）；
+   - 增加 `.folder-collapsible-inner` 视差图层：展开时抽屉下落、卡片伴随 $-8\text{px} \to 0\text{px}$ 伴随透明度 $0 \to 1$ 浮出；折叠时向上收拢淡出；
+   - 组头右侧箭头旋转采用同款 240ms House Curve 与微按压反馈（`active:scale-[0.985]`）；
+6. **组件浅比较缓存（`React.memo(ArchivedCard)`）**：
+   - 卡片组件接入 `memo`，局部状态更新时未变动卡片 100% 零耗时跳过重渲染。
+
+### 3.5 移动端批量清理抽屉（`ArchiveCleanupSheet`）与高危专区重构
+
+1. **工具栏入口**：第二排右侧增加 $34\text{px}$ 标准圆钮 `( 📅 )`（`CalendarX2 size={16}`），预览或清理中呈现金色高光激活态；
+2. **贴底通栏抽屉（`ArchiveCleanupSheet.tsx`）**：
+   - 快捷分段胶囊：`[ 7天前 ]` `[ 30天前 ]` `[ 90天前 ]` `[ 180天前 ]` 与 `[ 自定义 ]` 天数展开输入；
+   - 实时计算并展示截止时间与匹配会话数；
+   - 双操作按钮：`[ 👁 预览这 N 个会话 ]` 与 `[ 🗑 立即清理这 N 个会话 ]`；
+3. **预览模式（Preview Mode）**：
+   - 列表仅展示匹配会话，列表顶部吸附微光黄色横幅（`border-warn/30 bg-warn/10 rounded-2xl`），带截止日期、快捷删除与退出预览按钮；
+4. **彻底重构清空全部归档（Danger Zone Card）**：
+   - 废除底部孤零零的暗红小字；
+   - 设计高品质危险管理专区卡片（`rounded-2xl p-3 bg-err/6 border-err/20`）：左侧展示标题、数量角标与不可逆说明，右侧配置规范线框胶囊按钮 `[ 清空全部 ]`，视觉严谨，防手滑误触；
+5. **彻底根治删除确认弹窗“等 1 秒”假死 Bug**：
+   - 点击确认删除立即调用 `setConfirmTarget(null)` 关闭弹窗（零延迟瞬时退出），后台静默执行网络 RPC 并在完成后 Toast，彻底消灭等待 1 秒网络回包才关弹窗的假死感；
+   - `onClickCapture` 准确放行操作按钮点击（`target?.closest?.('button[aria-label]')`），消除手势滑动防抖对按钮点击的误杀。
+
+### 3.6 消除归档会话详情页内的重复按钮
+
+- `mobile/src/pages/SessionPage.tsx` 顶栏中移除 `effectiveArchivedView` 时的 `<ArchiveRestore>` 与 `<Trash2>` 图标；
+- 顶栏仅保留 `[ 导出 ]` 与 `[ 刷新 ]`，大标题获得充裕舒展空间；
+- 还原与删除操作全量收敛至底部只读大操作区，消除 100% 的上下视觉与功能重复。
+
+---
+
+## 4. 涉及文件清单
+
+| 文件路径 | 变更性质 | 变更内容概要 |
+|---|---|---|
+| `src/shared/types.ts` | 核心类型 | `SessionMeta` 增加 `archivedAt?: number` 时间戳字段 |
+| `src/shared/remote.ts` | 共享契约 | `SessionSummary` 与 `SafeSessionMeta` 增加 `archivedAt?: number` |
+| `mobile/src/rpc/protocol.ts` | 移动协议 | `SessionSummary` 增加 `archivedAt?: number` |
+| `src/main/engine/SessionManager.ts` | 主进程会话 | `setArchived` 打标 `archivedAt` 时间戳并广播通知 |
+| `src/main/remote/settingsProjection.ts` | 远程投影 | `toSessionSummary` 与 `toSafeMeta` 透传 `archivedAt` |
+| `src/main/remote/remoteService.ts` | 远程服务 | `toSummary` 透传 `archivedAt` |
+| `src/renderer/src/store/chatStore.ts` | 桌面状态 | `archiveSession` 同步设置前端 `archivedAt` |
+| `src/renderer/src/components/ArchivedView.tsx` | 桌面归档 | 排序新增 `archived-desc` 与 `archived-asc` 并设为默认 |
+| `src/renderer/src/components/ArchivedView.test.tsx` | 桌面测试 | 增加按归档时间排序契约测试 |
+| `src/renderer/src/i18n/domains/shell.ts` | 桌面语言 | 增加 `archivedSortRecent` 与 `archivedSortOldest` 词条 |
+| `mobile/src/i18n/types.ts` | 移动语言类型 | 增加归档时间排序、清理抽屉与全清相关词条声明 |
+| `mobile/src/i18n/zh.ts` | 移动中文语言 | 增加对应中文翻译 |
+| `mobile/src/i18n/en.ts` | 移动英文语言 | 增加对应英文翻译 |
+| `mobile/src/styles/index.css` | 移动端样式 | `.collapsible` 缓动曲线升级为 House Curve；增加 `.folder-collapsible-inner` 视差图层；深滑光晕微调为 3.5px |
+| `mobile/src/components/ArchiveCleanupSheet.tsx` | 新增组件 | 移动端按天清理抽屉、预设天数胶囊、实时匹配、预览、高危管理卡片 |
+| `mobile/src/components/ArchiveCleanupSheet.test.tsx` | 新增测试 | 清理抽屉天数切换、匹配计算、预览与批量删除专项测试 |
+| `mobile/src/pages/ArchivePage.tsx` | 移动归档页 | 分段视图切换器、双向滑动手势、抗截断、渐进流式分页、折叠卸载、瞬时批量折叠、预览横幅、无延迟删除 |
+| `mobile/src/pages/ArchivePage.test.tsx` | 移动测试 | 增加双向手势、分段切换器、清理抽屉唤起契约测试 |
+| `mobile/src/pages/SessionPage.tsx` | 移动会话页 | 移除顶栏冗余的还原与删除图标，收敛至底栏黄金操作区 |
+
+---
+
+## 5. 验证结果
+
+- **全端静态类型检查**：`npm run typecheck`（Node + Web 双配置）199 个文件零错误通过；
+- **移动端 PWA 打包**：`npm run build:mobile` 顺利编译生成产物；
+- **移动端自动化单测**：全量 60 个测试套件（239 项测试）**100% PASS**（包含 `ArchiveCleanupSheet.test.tsx`、`ArchivePage.test.tsx`、`SessionPage.archived.test.tsx`）；
+- **桌面端自动化单测**：全量 46 个测试套件（280 项测试）**100% PASS**（包含 `ArchivedView.test.tsx`）；
+- **桌面端应用构建**：`npm run build` electron-vite 双端产物顺利打包成功。
