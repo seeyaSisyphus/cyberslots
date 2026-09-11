@@ -156,6 +156,10 @@ export function PermissionWaitRow({
 3. **全量单测套件**：
    - `npm test -- --run`：132 个测试套件，1258 个测试用例全部 PASS。
 
+
+### 后续演进（2026-09-11 贴底大抽屉升级与主次按钮收口）
+
+2026-09-11 进一步收口计划评审弹窗体验：此前实现虽引入了 Markdown 排版，但仍受制于 float 居中小浮窗（四周留白）、固定 `max-h-60`（240px）高度封死、多层嵌套方盒以及 3 颗大按钮纵向堆叠占地。现已全面重构升级为 `85vh` 贴底通栏大抽屉（`Sheet dock`）、自适应弹性撑满、去嵌套框通铺、顶栏清洗底层工具名噪音、首行金色全宽主操作「批准并执行」+ 次行横向双列并排次级操作，详见专属模块文档 [04-139-mobile-plan-review-dock-sheet-and-actions-parity.md](04-139-mobile-plan-review-dock-sheet-and-actions-parity.md)。
 ---
 
 > [← 返回功能索引](../index.md)

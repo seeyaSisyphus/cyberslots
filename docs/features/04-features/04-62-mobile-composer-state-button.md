@@ -71,4 +71,9 @@ placeholder={busy ? '执行中…（发送即排队）' : '输入消息…'}
    - `mobile/src/pages/HomePage.worktree.test.tsx` 新增 Chat 卡片创建在途动效断言；
    - `npm run build:mobile` 构建成功，测试全量 PASS。
 
+
+## 2026-09-11 首屏加载期发送与排队全链路禁用守卫
+
+> 详细设计与实现详见专属模块文档 [04-129-mobile-tail-loading-send-guard.md](04-129-mobile-tail-loading-send-guard.md)。  
+> 在 `tailLoaded === false`（首屏历史消息尚未拉取完成）期间，普通发送与在途排队按钮必须恒定保持禁用态（`disabled={!tailLoaded}` + `opacity: 0.3` + `disabled:pointer-events-none`）；同时 `send()` 函数与键盘 Enter 发送接入前置门控拦截，杜绝用户在首屏加载期间键入文本抢发消息引发在途乱序与视口竞态冲突。
 > [← 返回总览](../index.md)

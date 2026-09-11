@@ -580,6 +580,7 @@ export const en: MobileTranslations = {
   sessUsageCached: 'Cached',
   sessUsageOutput: 'Output',
   sessUsageBreakdown: 'Token Breakdown',
+  sessUsageRace: 'incl. races',
   sessUsageLedgerIncluded: 'Includes interrupted/fallback usage',
   // Slash Menu
   slashKindCommand: 'Commands',

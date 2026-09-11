@@ -31,6 +31,10 @@
 - **数据安全**：纯增量渲染（只读 sessions/races/goals/queue/lastActivity + 懒水合消息），不触碰消息持久化路径；全部 zustand 选择器遵守稳定引用约开（EMPTY_XXX 常量兑底，见 §五坑表）
 - **泳道头部与卡片引擎位逐像素对齐（2026-08-12 QA 实测补齐）**：泳道标题行图标左缘对齐卡内引擎图标列 —— `BoardColumn` 头部 `pl-[14px]`（= 子区 `px-0.5` 2px + 卡片 `p-3` 12px，泳道图标从 content 边缘 8px 移到 14px 与 EngineIcon 同位）；泳道标题文字左缘对齐卡内标题 —— 头部 `gap-2`（14 + icon13 + 8 = 35px = 卡片 `px-0.5`2 + `p-3`12 + EngineIcon13 + `gap-2`8 = 35px），泳道类别文字（进行中/等你处理/最近完成）与卡内标题同列
 - **头部横向对齐（2026-08-12，顶部横向对齐带）**：总控台头部（标题 + 键盘提示 + 搜索框）容器统一 `h-12`（原 `px-6 pb-3 pt-5` 自撑，中线 y≈75）——与左侧「新对话」按钮、会话头部、右侧 dock tab 栏同一条水平对齐带，标题/键盘提示/搜索框中线同落 y=64；下方「全部」过滤胶囊行 `pt-[5px]` 使胶囊中线（y=107）与左侧 SESSIONS 行（文字+搜索/筛选钮行）同线，见 §4.1 顶部横向对齐带
+- **总控台看板分桶与卡片状态解耦「引擎启动中」（2026-09-11，功能设计遗漏与状态语义收口）**：此前总控台「进行中」看板泳道将 `meta.status === 'starting'` 会话直接归入进行中泳道，卡片状态徽章带有脉冲动效，使尚未处理对话的冷启动会话长期占用进行中看板视线。属「看板泳道未解耦引擎底层启动与对话真实执行」的功能设计遗漏与收口。
+  - **① 独立分桶纯函数 `partitionBoardSessions`（`src/renderer/src/components/mission/MissionControl.tsx`）** —— 明确看板分桶规则：`starting` 是引擎生命周期状态，不是对话回合在途；单独出现时不进 `running` 泳道，落入默认 `done` 泳道；只有处于真实 `running` 或存在发送/主进程投递在途（`sending[s.id] || dispatching[s.id]`）时才进入 `running` 泳道；
+  - **② 卡片状态徽章动效降级与分流（`src/renderer/src/components/mission/SessionCard.tsx`）** —— `STATUS_STYLE.starting` 移除 `animate-pulse` 动效，改为静态金色圆点（`dot: 'bg-accent'`）+「正在启动」文字；`busyUi` 与 `live` 判定显式排除单纯的 `starting`（仅当 `starting` 叠加发送在途时才展现 BrandSpinner 动效）；
+  - **③ 自动化单测验证** —— 在 `src/renderer/src/components/mission/MissionControl.runningOrder.test.ts` 补充针对性单元测试 `partitionBoardSessions · 引擎启动态与对话进行中解耦`（验证 starting 单独出现进 done 桶不进 running 桶、starting 叠加 sending/dispatching 进 running 桶，2/2 PASS）；`npm run typecheck` 全量通过。
 - 实现：`src/renderer/src/components/mission/`（MissionControl.tsx 看板主体 / SessionCard.tsx 卡面直批 / cronNext.ts cron 前推）+ chatStore `dashboardOpen/openDashboard` + App.tsx `useTaskbarBadge`；i18n `mc*` 词条（zh+en）
 
 > [← 返回总览](../index.md)

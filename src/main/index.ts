@@ -421,6 +421,14 @@ function startApp(): void {
     sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
+    // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
+    // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
+    const raceForUsage = race;
+    sessions.setRaceRoleSessionsResolver((parentSessionId) =>
+      raceForUsage.list()
+        .filter((g) => g.parentSessionId === parentSessionId)
+        .flatMap((g) => Object.values(g.sessions).filter((sid): sid is string => !!sid)),
+    );
     webBrowser = new WebBrowserService(settings);
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
