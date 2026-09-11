@@ -36,8 +36,11 @@ const LAN_RELAY_PORT = 9190;
 /** 自签证书有效期上限（iOS 对 825 天以上的服务器证书直接拒信）。 */
 const CERT_DAYS = 825;
 /** 子进程意外退出的重启上限/间隔（端口占用等持续错误不会无限锤）。 */
-const MAX_RESTARTS = 3;
+// 只留兜底：relay 是局域网核心功能，不再因重启次数放弃，改指数退避自愈。
+const MAX_RESTARTS = Number.POSITIVE_INFINITY;
 const RESTART_DELAY_MS = 3_000;
+const RESTART_BACKOFF_MAX_MS = 60_000;
+const HEALTHY_RUN_MS = 60_000;
 
 interface LanRelayDeps {
   settings: SettingsStore;
@@ -48,6 +51,7 @@ interface LanRelayDeps {
 export class LanRelayService {
   private child?: ChildProcess;
   private restarts = 0;
+  private childStartedAt = 0;
   private restartTimer?: NodeJS.Timeout;
   private disposed = false;
   /** 地址就绪（子进程已拉起）后的 wss URL；null = 未运行/无局域网 IPv4。 */
@@ -208,6 +212,7 @@ export class LanRelayService {
       windowsHide: true,
     });
     this.child = child;
+    this.childStartedAt = Date.now();
     this.url = `wss://127.0.0.1:${LAN_RELAY_PORT}`; // 桌面腿走环回；手机腿用 LAN IP（同证书 SAN 覆盖）
     this.lastError = undefined;
     let stderrTail = '';
@@ -238,11 +243,15 @@ export class LanRelayService {
         this.setError(`relay exited (code ${code})${detail ? ` — ${detail}` : ''}`);
         return;
       }
+      if (Date.now() - this.childStartedAt > HEALTHY_RUN_MS) this.restarts = 0;
+      const backoff = Math.min(RESTART_BACKOFF_MAX_MS, RESTART_DELAY_MS * 2 ** Math.min(this.restarts, 5));
+      const delayMs = Math.round(backoff * (0.8 + Math.random() * 0.4));
+      this.lastError = 'relay 已退出（' + code + '），' + Math.round(delayMs / 1000) + 's 后自动重试'; // 成功 spawn 时清空
       this.restarts += 1;
       this.restartTimer = setTimeout(() => {
         this.restartTimer = undefined;
         if (!this.disposed && this.enabled()) this.spawnRelay();
-      }, RESTART_DELAY_MS);
+      }, delayMs);
       this.deps.onStateChange();
     });
     log.info(SCOPE, 'lan relay spawned', { port: LAN_RELAY_PORT, ips: this.certIps });

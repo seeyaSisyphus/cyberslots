@@ -1,4 +1,4 @@
-本章 140 个功能模块（编号至 4.147）已按模块拆分为独立文件：
+本章 145 个功能模块（编号至 4.152）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -141,3 +141,8 @@
 | 4.145 移动端首屏加载窗口触控打断机制与构建自包含化（加载期触摸手势全量捕获 · 消除内容落地视口强拽回底部 · vitest/jsdom 独立依赖补齐） | [04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md](04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md) |
 | 4.146 移动端赛马 AI 初审流式输出实时预览 · 锁屏与断连赛马列表保留及回前台补拉自愈 · 完赛冲线角色直播加载分流与失败重试 | [04-146-mobile-race-prejudge-stream-preview-and-recovery.md](04-146-mobile-race-prejudge-stream-preview-and-recovery.md) |
 | 4.147 赛马角色消耗展示层归并宿主用量 · Codex 后台子代理账本终结减记 · 角色回合后台挂起绝对超时与初审重启恢复 | [04-147-race-usage-merge-and-background-drain-deadlock-cure.md](04-147-race-usage-merge-and-background-drain-deadlock-cure.md) |
+| 4.148 移动端定时任务与赛马发令输入框语音输入（STT）· 提交自动收录防丢 · 弹层生命周期安全销毁与系统返回键分层拦截 | [04-148-mobile-cron-and-race-fire-voice-input.md](04-148-mobile-cron-and-race-fire-voice-input.md) |
+| 4.149 权限弹窗危险脚本与命令 AI 意图与安全风险解读 · 升级通用轻量辅助模型配置 · 异步后台分析与就地展开 | [04-149-permission-script-explain-and-auxiliary-model.md](04-149-permission-script-explain-and-auxiliary-model.md) |
+| 4.150 新建会话常驻隔离 Worktree 开关与一步直达 · 移动端目标级创建状态分流与就地 Loading 反馈 · 消除点项目误转 Chat 卡困惑 | [04-150-new-session-persistent-worktree-and-target-loading-parity.md](04-150-new-session-persistent-worktree-and-target-loading-parity.md) |
+| 4.151 移动端赛马决策审计与产物审阅全闭环 · 人工放行二段确认 · 选手剔除重试与初审采纳 · 泳道直播按需快轮询与 tail 截断 | [04-151-mobile-race-decision-audit-and-tail-stream.md](04-151-mobile-race-decision-audit-and-tail-stream.md) |
+| 4.152 跨端 RPC null 语义保真契约与移动端回退快照缺损容错防御降级 | [04-152-cross-platform-rpc-null-parity-and-mobile-undo-fallback.md](04-152-cross-platform-rpc-null-parity-and-mobile-undo-fallback.md) |

@@ -2,7 +2,7 @@
  * dsh protocol — DSH（deepseek-harness）web 协议的全部 wire 知识。
  *
  * 唯一了解「线上字节长什么样」的模块；adapter/host 只面对归一化后的
- * DshNormalizedEvent。DSH 未来版本变动时只改这里。协议 SSOT = 0.1.5-rc.1
+ * DshNormalizedEvent。DSH 未来版本变动时只改这里。协议 SSOT = 0.1.5-rc.2
  * 实读（0.1.3-alpha.1 起的事件面）：packages/client/connection（HTTP 桥 +
  * 认证 + 信任栅栏）、packages/api/gateway（/api/remote.mux 流复用 + $events
  * 转发）、packages/api/session-controller（session/* Remote、follow 帧、目录
@@ -28,7 +28,7 @@
  *   streamId, endpoint, payload}` / `{type:'cancel', streamId}`（exact-keys
  *   校验，非法帧 1008 关断）；下行 `{type:'item', streamId, value}` /
  *   `{type:'error', streamId, error:{code,message}}` / `{type:'end', streamId}`。
- *   服务端 30s ping 心跳（ws 库自动回 pong）。断线 = 物理重连后重开全部逻辑流。
+ *   服务端默认 2s ping 心跳（gateway 的 websocketHeartbeatIntervalMs 可调；ws 库自动回 pong）。断线 = 物理重连后重开全部逻辑流。
  * - $events 逻辑流（endpoint '$events'，payload {args:{}}）= 宿主级广播 + 可应答
  *   瀑布，item.value 四型：ready `{type:'ready', clientId, host:{home}}`（每代
  *   首张，clientId 绑定本代全部应答）/ emit `{type:'emit', event, args}`（目录
@@ -431,6 +431,7 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       return normalizeAssistantMessage(sessionId, data);
     case 'user/message': {
       // source: {kind:'user', rpcId, clientTimeZone?}（user-rpc 合并声明；rpcId = prompt 的 requestId）。
+      // 同回合 prompt 前宿主另追加一条 source.kind='plugin' 的 user/message（无 rpcId）；steer 确认只认 rpcId 命中。
       const source = isObj(data.source) ? data.source : {};
       return { kind: 'userMessage', sessionId, messageId: strOr(data.id) ?? '', rpcId: strOr(source.rpcId) };
     }

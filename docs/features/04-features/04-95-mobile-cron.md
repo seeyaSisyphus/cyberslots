@@ -76,6 +76,13 @@
 - **模型目录投影（`settingsProjection.ts`）**：
   - `PublicSettings` 中新增投影 `engine.settingsCatalog`，使手机端能够获取桌面端各引擎的模型元数据。
 
+### ⑥ 定时任务 Prompt 语音输入接入（STT）与防丢收录（2026-09-11 落地，详见 §4.148）
+
+- **单手黄金热区麦克风入口**：在 Prompt 输入框集成麦克风控制按钮，支持空闲状态（灰底 Mic）与录音状态（红底白方块 `<Square size={11} fill="currentColor" />` 带呼吸光晕）原位切换；
+- **动态声浪浮层与选区精准插入**：激活录音时弹出毛玻璃 `VoiceInputOverlay`，展示 5 根金色声浪律动柱与实时跳字，通过 `spliceVoiceText` 基于光标和选区精准插入；
+- **在途录音直接提交自动收录防丢（`finishVoiceInput`）**：用户在录音过程中直接点击「保存」或「保存并立即执行」按钮时，表单提交函数前置同步调用 `finishVoiceInput` 提取最新录音与临时转写内容拼装入 payload，杜绝长语音内容丢失；
+- **生命周期安全清理与返回键分层拦截**：抽屉关闭（`!open`）或组件卸载时立即 `abort()` 客户端推流并递增纪元代数（`sttEpochRef`），防止麦克风后台悬挂；`useBackIntercept` 首层优先响应系统物理返回键停止录音。
+
 ---
 
 ## 验证
@@ -88,6 +95,7 @@
    - 独立任务选择引擎后正确联动模型下拉、思考深度与远程目录选择；
    - 会话绑定任务保存成功，顶栏即时显示任务数量角标；
    - Prompt 上传图片附件后保存，桌面端 `userData/cron-attachments/` 正确落地图片文件且任务执行时正确作为视觉输入。
+   - 定时任务 Prompt 语音输入实测正常，录音中点击保存自动收录最新文字并提交，专项单测 `mobile/src/components/CronSheet.voice.test.tsx` 2/2 全部通过。
 
 ---
 

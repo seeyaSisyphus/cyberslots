@@ -71,4 +71,11 @@
   - **⑤ 手机端首发赛马宿主会话自动命名** —— `src/main/remote/rpcHandler.ts` 处理 `race.create` 成功后复用 `autoTitleRemote`，默认标题时截取任务前 24 字或异步生成 AI 标题，与桌面端对齐；
   - **⑥ 验证** —— 自动化单测 `RacePage.test.tsx`、`HomePage.raceStrip.test.tsx`、`RaceStatusPill.render.test.tsx`、`RaceStatsCard.test.tsx`、`RaceDecisionCard.test.tsx`（5 套件 12 项测试全部 PASS），详细架构与用例见 [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md)。
 
+
+- **★ 移动端赛马决策审计闭环与 tail 直播流式收口（2026-09-11，功能设计遗漏收口，详见 §4.151）**：针对手机端赛马发令后流程死锁（审计未通过无放行入口）、选手管控缺位、AI 初审无法一键采纳，以及长回合超过 120 条消息时 `race.messages` 头部分页导致直播内容永远停滞在开头的系统性遗漏，进行全闭环补齐：
+  - **① 5 大核心控制 RPC 与投影扩展** —— `race.overrideAudit`（人工放行交付）、`race.eliminateRacer`（在场 $>2$ 剔除）、`race.retryRacer`（当前阶段单路重试）、`race.acceptPreJudge`（采纳初审推荐）、`race.dismissPreJudge`（忽略推荐）；`RemoteRaceGroup` 补齐 `audit`、`auditOverridden`、`stats`、`preJudgeRecommendation` 投影字段；
+  - **② 审计卡组件与人工放行二段确认（`RaceAuditCard.tsx`）** —— 审计进行中展示 BrandSpinner；未通过展示前 5 项缺陷与报告入口，并提供 3s 武装自动复位的人工放行红钮防误触；修复中展示轮数；完赛横幅支持「人工放行已交付」状态；
+  - **③ 泳道卡选手管控与初审推荐横幅（`RacePage.tsx` / `RaceDecisionCard.tsx`）** —— 泳道卡集成 3s 武装剔除与停摆重试；决策卡顶部挂载初审推荐横幅（⚡）、一行评语与「查看理由」抽屉，支持一键采纳与忽略；
+  - **④ 产物全屏抽屉与分阶段用量统计卡** —— `RaceArtifactSheet` 统一渲染规划、反驳、方案、审计与初审全文；`RaceStatsCard` 汇总 6 阶段耗时、Token 与 USD 名义费用，锁定不折行；
+  - **⑤ 泳道直播 2s 快轮询与 `tail: true` 贴底跟随** —— `race.messages` 接入末尾 120 条切片；移动端仅在直播抽屉打开期启动 2s 快轮询（关闭即停），赛马页轮询提速至 2.5s；挂载距底 $>40\text{px}$ 滚动守卫：翻看历史暂停贴底、滑回底部自动恢复；详细架构见 [04-151-mobile-race-decision-audit-and-tail-stream.md](04-151-mobile-race-decision-audit-and-tail-stream.md)。
 > [← 返回总览](../index.md)
