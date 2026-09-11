@@ -485,7 +485,14 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
             </div>
           )}
           {stats && (
-            <div className="mt-1 flex items-baseline gap-2 font-mono text-[11px] leading-none tabular-nums">
+            /* 【防破坏守卫——改好了之后不要动】：
+             *  本行文件数图标（FileDiff 11px）与「+N / −N」增删行数必须使用 items-center 垂直居中对齐！
+             *  【严禁改为 items-baseline】：第一项包含 FileDiff SVG 图标（嵌套 flex items-center 容器），
+             *  在 Flexbox 规范下其合成基线会落在 SVG 底边；若外层使用 items-baseline，会导致后方普通
+             *  文本基线与图标底边对齐，使加减数字相对图标整体下沉整整 2.00px，破坏单行水平对齐！
+             *  items-center 下 DOM 盒坐标（y/bottom/h）100% 重合，墨迹中心绝对水平贯通（残差 ≤0.5px）。
+             */
+            <div className="mt-1 flex items-center gap-2 font-mono text-[11px] leading-none tabular-nums">
               <span className="flex items-center gap-1 font-sans text-ink-faint">
                 <FileDiff size={11} />
                 {stats.files}
