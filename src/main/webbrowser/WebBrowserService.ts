@@ -147,6 +147,8 @@ export class WebBrowserService {
   private agentTargetsNotify: (() => void) | null = null;
   /** agent CDP 事件订阅（webContentsId → 回调集；桥每页面会话一条，扇出转发）。 */
   private readonly agentCdpSubs = new Map<number, Set<(method: string, params: unknown) => void>>();
+  /** 「视图变可见」一次性订阅（sessionId → 回调集；活动 tab bounds 零→非零时兑现并清空）。 */
+  private readonly agentViewReadySubs = new Map<string, Set<() => void>>();
   /** 密码管理器（V2）：捕获/填充/确认闸全在里面；send 复用主窗推送，开关跟 settings 走。 */
   readonly passwords = new WebPasswordStore({
     send: (channel, payload) => this.send(channel, payload),
@@ -549,6 +551,7 @@ export class WebBrowserService {
       this.win.contentView.addChildView(view);
       view.setBounds(g.dockRect ?? OFF);
       g.visible = g.dockRect !== null;
+      this.maybeEmitAgentViewReady(g);
     } else {
       g.visible = false;
     }
@@ -894,6 +897,7 @@ export class WebBrowserService {
     g.popupGuests.clear();
     for (const tab of g.tabs) this.destroyView(g, tab);
     g.tabs = [];
+    this.agentViewReadySubs.delete(g.sessionId);
     this.groups.delete(g.sessionId);
   }
 
@@ -947,6 +951,7 @@ export class WebBrowserService {
     g.dockRect = r;
     tab.view?.setBounds(r);
     g.visible = true;
+    this.maybeEmitAgentViewReady(g);
     log.debug('web.bounds', 'setBounds', { sessionId, ...r });
     const narrow = r.width < WEB_NARROW_VIEWPORT_PX;
     if (narrow !== g.narrowViewport) { g.narrowViewport = narrow; this.pushState(g); }
@@ -1016,6 +1021,7 @@ export class WebBrowserService {
     if (!popup || popup.isDestroyed() || !view) return;
     const b = popup.getContentBounds();
     view.setBounds({ x: 0, y: POPUP_CHROME_TOTAL_H, width: b.width, height: Math.max(0, b.height - POPUP_CHROME_TOTAL_H) });
+    this.maybeEmitAgentViewReady(g);
   }
 
   private popOut(g: WebGroup, title?: string): void {
@@ -1468,6 +1474,30 @@ export class WebBrowserService {
     const tab = g && (g.tabs.find((t) => t.id === g.activeTabId) ?? g.tabs[0]);
     const b = tab?.view?.getBounds();
     return !!b && b.width > 0 && b.height > 0;
+  }
+
+  /** 订阅「活动 tab view bounds 由零变非零」（视图变可见）：一次性，兑现即摘；
+   *  返回退订函数（等待超时/会话回收路径必须退订防泄；组销毁统一丢弃）。 */
+  onAgentViewReady(sessionId: string, cb: () => void): () => void {
+    let set = this.agentViewReadySubs.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.agentViewReadySubs.set(sessionId, set);
+    }
+    set.add(cb);
+    return () => {
+      set.delete(cb);
+      if (!set.size) this.agentViewReadySubs.delete(sessionId);
+    };
+  }
+
+  /** bounds 零→非零挂点（setBounds/mountTab/fitPopup）统一走这里：确有等待方
+   *  且视图真就绪才兑现（防 tab.view 缺位时的假唤醒）。 */
+  private maybeEmitAgentViewReady(g: WebGroup): void {
+    const set = this.agentViewReadySubs.get(g.sessionId);
+    if (!set?.size || !this.agentViewReady(g.sessionId)) return;
+    this.agentViewReadySubs.delete(g.sessionId);
+    for (const cb of set) cb();
   }
 
   /** 请求渲染层展开该会话的「网页」面板（agent browser use 时视图未挂载 → 面板
