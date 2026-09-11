@@ -151,42 +151,42 @@ function starPath(cx: number, cy: number, r: number): string {
   return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
 }
 
-/** 🪐 正在进行的环节：行星环绕天体引力轨道 Loading 效果 */
+/** 正在进行的环节：外侧金色引力星轨 + 三星芒环绕公转 Loading 动效（与首页同款） */
 function PlanetOrbit(): JSX.Element {
   return (
     <div className="pointer-events-none absolute -inset-2 flex items-center justify-center overflow-visible">
       <svg width="38" height="38" viewBox="0 0 38 38" fill="none" className="overflow-visible">
-        {/* 细腻金色引力轨道环 */}
+        {/* 淡淡的金色引力星轨 */}
         <circle
           cx="19"
           cy="19"
           r="16"
           stroke="var(--accent)"
           strokeWidth="0.8"
-          strokeDasharray="2 2.5"
-          opacity="0.38"
+          strokeDasharray="1.5 2.5"
+          opacity="0.35"
         />
-        {/* 顺时针公转行星系统 */}
+        {/* 顺时针公转星芒群 */}
         <g className="engine-orbit-ring" style={{ transformOrigin: '19px 19px' }}>
-          {/* 主行星 (12点方向)：带引力微晕与高光的核心天体 */}
-          <g>
-            <circle cx="19" cy="3" r="3.6" fill="var(--accent)" opacity="0.22" />
-            <circle cx="19" cy="3" r="2.2" fill="var(--brand-star, #cea54b)" />
-            <circle cx="18.3" cy="2.3" r="0.7" fill="#ffffff" opacity="0.85" />
-          </g>
-
-          {/* 次行星 (4点方向 120° 间距)：带微光的小行星 */}
-          <g>
-            <circle cx="32.86" cy="27" r="2.2" fill="var(--accent)" opacity="0.18" />
-            <circle cx="32.86" cy="27" r="1.5" fill="var(--brand-star, #cea54b)" />
-            <circle cx="32.4" cy="26.5" r="0.5" fill="#ffffff" opacity="0.8" />
-          </g>
-
-          {/* 伴星芒 (8点方向 240° 间距)：错峰脉冲星芒 */}
+          {/* 主星芒 (12点) */}
+          <path
+            className="brand-sparkle"
+            style={{ animationDelay: '0s' }}
+            d={starPath(19, 3, 2.8)}
+            fill="var(--brand-star, #cea54b)"
+          />
+          {/* 次星芒 (4点 120° 间距) */}
+          <path
+            className="brand-sparkle"
+            style={{ animationDelay: '-0.8s' }}
+            d={starPath(32.86, 27, 2.2)}
+            fill="var(--brand-star, #cea54b)"
+          />
+          {/* 伴星芒 (8点 240° 间距) */}
           <path
             className="brand-sparkle"
             style={{ animationDelay: '-0.4s' }}
-            d={starPath(5.14, 27, 2.0)}
+            d={starPath(5.14, 27, 1.8)}
             fill="var(--brand-star, #cea54b)"
           />
         </g>
