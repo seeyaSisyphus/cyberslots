@@ -74,6 +74,11 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 ### ⑨ 并发安全红线
 所有只读 Git 操作（`status` / `diff` / `worktree list`）一律强制注入环境变量 `GIT_OPTIONAL_LOCKS=0`，彻底杜绝后台状态扫描与 Agent 自身的 `git commit` 争抢 `.git/index.lock` 引发的假死。
 
+### ⑩ 检出删除 junction/symlink 摘链防护（stripLinks，2026-09-11 补齐）
+- **红线**：`git worktree remove --force` 在 Windows 会**穿透 junction 删除目标内容**（本机五路删除实测：pwsh `Remove-Item -Recurse`、cmd `rd`、Git Bash `rm -rf`、Node `fs.rm` 均不穿透只解链，唯独 git 穿透）；会话在检出里手工建的 `node_modules` junction（指向主仓依赖目录，便于在检出内跑 tsc/vitest）曾导致合流/清理连环五次清空主仓 `node_modules`；
+- **防护**：`removeCheckout` 执行 git 强删前先 `stripLinks(path)` 递归摘除检出内全部 symlink/junction——`lstat` 判定（junction 在 Dirent 层误报为 directory），只 `unlink` 解链、绝不触碰链接目标；真实 `node_modules` 目录不进入（巨型依赖树无检索价值，外链不会藏在里面）；
+- **回归测试**：`WorktreeService.test.ts` 在检出内埋根 + `mobile/` 两级 junction 指外部目录，`cleanup` 后断言检出已删、目标内容完好。
+
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -85,6 +90,7 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 点击分支切换图标可展开分支选择器（`WorktreeBranchPicker`），自由选择「创建新分支 `cs/...`」或「附着现有 `cs/*` 分支」；
 2. **会话顶栏与合流面板（`ChatView` / `WorktreeMergePanel`）**：
    - 顶部工具栏展示 Worktree 分支胶囊（`GitFork` 图标 + 分支名 + 变更状态）；
+   - **分支胶囊三色待处理高亮与懒拉预检（`WorktreeBranchChip.tsx`，2026-09-11 演进）**：胶囊已拆为独立组件，按隔离区状态着色——冲突解决中琥珀（warn）/ 有待提交改动（dirty）或待合流提交（ahead）金色（accent）/ 干净中性灰，与移动端头部徽标同口径；高亮数据为组件自懒拉 precheck（进入/切换会话 + 回合收尾 + 程序化提交 nonce 三触发，token 丢弃切会话后迟到响应），刻意不读 `worktreePending` 汇总表（无 dirty 维度，表达不了「代码待提交」）；Tip 悬浮层同步展示状态行（「冲突解决中…」/「隔离区有 N 个提交待合流 · 未提交改动」）；
    - 点击唤出通透毛玻璃合流面板，展示预演结果（无冲突 / 待合并 / 冲突中）；
    - 发生冲突时，提供「让 AI 解决冲突」专属动作，自动组装冲突文件路径与上下文提示词发送至输入流，由 Agent 在隔离区内解决冲突并验证；
    - 合流成功后提示同步完成，支持一键将当前会话切回源主目录或保留隔离；
@@ -115,7 +121,7 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | 模块 / 路径 | 核心作用 |
 |---|---|
 | `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复 |
-| `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检与恢复自愈等 12 项系统级单测 |
+| `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈与 junction 摘链穿透回归等 13 项系统级单测 |
 | `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带等 18 项合流单测 |
 | `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
 | `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底 |
@@ -135,17 +141,20 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `mobile/src/pages/HomePage.worktree.test.tsx` | 移动端 Worktree 开关预查与创建会话 8 项单元测试 |
 | `mobile/src/pages/SessionPage.worktreeBadge.test.tsx` | 移动端顶栏 Worktree 分支徽标点按唤出抽屉与 rails 行条交互单元测试 |
 | `src/renderer/src/components/WorktreeMergeBar.test.tsx` | 桌面端合流行条可见性与 busy 解耦单元测试（7 项全部通过） |
+| `src/renderer/src/components/WorktreeBranchChip.tsx` | 桌面端顶栏分支胶囊独立组件：三色待处理高亮（冲突琥珀 / 待提交或待合流金色 / 干净中性）+ precheck 懒拉三触发纪律 |
+| `src/renderer/src/components/WorktreeBranchChip.test.tsx` | 分支胶囊高亮单元测试（7 项：dirty 金 / ahead 金 / 冲突琥珀 / 干净中性 / IPC 失败兜底 / 两种触发重拉） |
 
 ---
 
 ## 5. 验证结果
 
 1. **服务层与合流全链路测试**：
-   - 运行 `npx vitest run src/main/worktree/`，全量 30 项测试通过（12/12 WorktreeService，18/18 WorktreeMerge）；
-   - 验证覆盖纯 FF 合流、CAS 原子引用保护、`merge-tree` 冲突预演、conflict 状态恢复、abort 回退、中途迁移二进制补丁携带以及 fork 实时 tip 派生等全部边界。
+   - 运行 `npx vitest run src/main/worktree/`，全量 31 项测试通过（13/13 WorktreeService，18/18 WorktreeMerge）；
+   - 验证覆盖纯 FF 合流、CAS 原子引用保护、`merge-tree` 冲突预演、conflict 状态恢复、abort 回退、中途迁移二进制补丁携带、fork 实时 tip 派生以及 junction 摘链穿透回归（检出内埋两级 junction 指外部目录，cleanup 后目标内容完好）等全部边界。
 2. **移动端与交互单测**：
    - 运行 `npx vitest run mobile/src/pages/HomePage.worktree.test.tsx mobile/src/pages/SessionPage.worktreeBadge.test.tsx src/renderer/src/components/WorktreeMergePanel.test.tsx mobile/src/components/WorktreeMergeSheet.test.tsx src/main/remote/remoteService.worktreeMerge.test.ts`，全量单测全部绿标通过（新增 18 项合流相关测试）；
-   - 徽标快照收口后续验证：`SessionPage.worktreeBadge.test.tsx` 7/7 PASS（新增「pendingMerge 快照有待合流：precheck 未回前徽标首帧即金色（无灰窗）」与「precheck 回写快照：快照金色但 precheck 干净 → 徽标回落中性灰且快照被纠正」2 项用例）；`SessionPage` 全部 16 文件 42 例、`remoteService.worktreeMerge` 12 例与 `settingsProjection` 6 例全部通过，`npm run typecheck` 双配置零错误。
+   - 徽标快照收口后续验证：`SessionPage.worktreeBadge.test.tsx` 7/7 PASS（新增「pendingMerge 快照有待合流：precheck 未回前徽标首帧即金色（无灰窗）」与「precheck 回写快照：快照金色但 precheck 干净 → 徽标回落中性灰且快照被纠正」2 项用例）；`SessionPage` 全部 16 文件 42 例、`remoteService.worktreeMerge` 12 例与 `settingsProjection` 6 例全部通过，`npm run typecheck` 双配置零错误；
+   - 桌面端顶栏分支胶囊（2026-09-11）：`WorktreeBranchChip.test.tsx` 7/7 PASS（dirty 金 / ahead 金 / 冲突琥珀 / 干净中性 / IPC 失败兜底 / 两种触发重拉）；全量 `npm test` 302 文件 / 2217 用例与 `npm run typecheck` 全部通过。
 3. **远程 RPC 与跨端编排**：
    - `remoteService.worktreeMerge.test.ts` 10/10 PASS，验证了跨端忙闸保护、主进程统一提示词组装与 finalize 后 `session.updated` 即时广播机制。
 4. **架构规范守卫**：
