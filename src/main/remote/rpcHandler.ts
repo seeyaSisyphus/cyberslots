@@ -965,6 +965,9 @@ export class RpcHandler {
       designateComment,
       attachments: attachmentPaths.length ? attachmentPaths : undefined,
     });
+    // 首条消息即赛马：宿主会话仍是默认标题时，用赛马任务命名（桌面 raceStore
+    // startRace 的 autoTitleIfDefault 同口径）。
+    this.autoTitleRemote(meta.id, prompt);
     return { raceId: group.id, race: toRemoteRaceGroup(group, this.deps.sessions) };
   }
 
