@@ -77,6 +77,23 @@ swipe-root ─┤
    - 其他错误 → toast「归档失败」；
    - 所有失败分支均走 `refreshSessions()` 整页 refetch 恢复列表与桌面对账。
 
+### 3.4 手势深滑与按钮点击状态解耦及 i18n 补齐（2026-09-12 收口）
+
+用户反馈：「点击移动端归档对话按钮，不是滑动归档，为何点击后出现『松手归档』，这应该是滑动归档时才出现的」。
+
+**根因分析**：
+- 展开态下露出的背景归档按钮绑定 `onClick={() => executeArchive()}`；
+- 历史实现中 `executeArchive` 离场动画阶段无条件调用 `paint(-(w + 36), 0, true)`，将第 3 个参数 `deep` 硬编码置为 `true`；
+- 而 `paint` 内部直接依据 `deep` 决定文案：`label.textContent = locked ? t('locked') : deep ? '松手归档' : '归档'`，导致用户显式点击按钮进入离场动画时，原生 DOM 被强行覆写为滑动交互专用的「松手归档」；
+- 同时文案中写死中文硬编码，未遵守移动端国际化分流规范。
+
+**收口与设计对齐**：
+1. **解耦触发源**：`executeArchive(fromDeepSwipe = false)` 显式区分触发路径。
+   - 贯穿长滑松手（`onTouchEnd` 判定 `dist >= COMMIT_DEEP`）传入 `true`，维持手势拖动时既有的「松手归档」与放大光晕；
+   - 展开态点击背景按钮（`onClick`）传入 `false`，离场期间 `deep` 保持 `false`，文案与状态恒定保持为「归档」（`t('archive')`），彻底消除点击跳变为「松手归档」的认知倒错；
+2. **多语言规范接入**：新增 `releaseToArchive`（中：`松手归档` / 英：`Release to archive`），将 `label.textContent` 与 JSX 渲染统一迁移至 `t('releaseToArchive')` 与 `t('archive')`，背景按钮 `aria-label` 同步接入 `t('archive')`，根除硬编码；
+3. **单测守护**：`SessionCard.swipe.test.tsx` 新增点击按钮文案保持为「归档」断言及贯穿长滑触控模拟测试（5/5 PASS）。
+
 ## 4. 与既有契约对齐
 
 | 维度 | 桌面 `chatStore.archiveSession` | 手机端 `SessionCard` + `archiveSession` |
@@ -101,6 +118,11 @@ swipe-root ─┤
   - 桌面：`src/main/remote/rpcHandler.ts`（+`sessionSetArchived` handler 约 25 行 + `session.setArchived` case 路由 + `RpcHandlerDeps.race?`）+ `src/main/remote/remoteService.ts`（`RemoteServiceDeps.race?: RaceManager` + 构造透传）+ `src/main/index.ts`（`initRemoteService` 调用补 `race` 入参，单行改动）；
   - 手机端：`mobile/src/components/SessionCard.tsx`（完全重写：手势状态机 + 方向锁 + 速度采样 + busy 弹性墙 + 回弹中途接手 + 误触吞 click，约 280 行）+ `mobile/src/styles/index.css`（+`swipe-settle`/`.swipe-track`/`.swipe-disc`/`.swipe-hint`/`.swipe-label`/`.disc-armed` 动效类，约 40 行）+ `mobile/src/store/remoteStore.ts`（+`archiveSession` action 约 12 行 + 类型签名 + 失败 toast 分支）。
 
+- **2026-09-12 状态解耦与 i18n 验证**：
+  - 手机端类型检查：`npx tsc -p mobile/tsconfig.json --noEmit` 零错误；
+  - 桌面类型检查：`npm run typecheck` node + web 双配置通过；
+  - 单元测试：`npx vitest run mobile/src/components/SessionCard.swipe.test.tsx` 5/5 通过，覆盖展开态点击文案保持「归档」及长滑提示「松手归档」；
+  - 移动端全量测试：`npx vitest run mobile` 45 文件 193 用例全量通过。
 ## 7. 已知边界
 
 - **归档会话无法重命名**：手机端 ⋯ 菜单不显示「重命名对话」给已归档会话（无入口），服务端 `requireRemoteSession` 在已归档会话上仍放行 rename（一致性约束由 UI 层负责）；

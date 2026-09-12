@@ -68,4 +68,20 @@
 - **双态工具条图标 Chrome 同款化与黄金动线重构**：
   - **图标 100% 同款收口**：DevTools 彻底废弃小虫子（Bug），双端统一为 Chrome 官方代码窗口图标（`<rect>` 窗口 + `< >` 代码）；调试抽屉双端统一为标准 `PanelBottom` 底栏抽屉图标（有网络错误时均亮起右上角红点 `has-dot`）；报错给 Agent 彻底废弃文件感叹号（FileWarning），统一为 Chrome 控制台同款三角警示牌（`TriangleAlert`，有错标红、无错置灰）；批注统一为斜笔 `PenLine`；弹出独立窗使用行业标准 `ExternalLink`（废除容易误解的画中画图标），回嵌主窗使用 `PanelRight`（对应 Chrome DevTools 的 `Undock` ↔ `Dock to right`）。
   - **动线逻辑重组**：从左往右严格遵循【页面内容交互（批注）】→【开发者调试诊断（DevTools / 停靠位置 / 调试抽屉 / 错误报告）】→【窗口与布局控制（置顶 / 放大 / 弹出或回嵌 / 更多）】三大功能区，两端功能相对位置与视觉符号完全同构。
-- **弹出窗口品牌图标挂载（消除 Electron 默认蓝色原子图标）**：此前 `WebBrowserService.ts` 创建独立弹出的 `BrowserWindow` 时未声明 `icon`，导致 Windows 任务栏缩略图预览与 Alt+Tab 列表回退为 Electron 官方蓝色原子图标。收口为将 `appIconPath()` 提至 `src/main/windowTheme.ts` 共享单源，弹出窗口创建时显式注入 `icon: appIconPath()` 并在建窗后显式调用 `popup.setIcon(appIconPath())`，彻底对齐 CyberSlots 品牌图标。[→ 返回总览](../index.md)
+- **弹出窗口品牌图标挂载（消除 Electron 默认蓝色原子图标）**：此前 `WebBrowserService.ts` 创建独立弹出的 `BrowserWindow` 时未声明 `icon`，导致 Windows 任务栏缩略图预览与 Alt+Tab 列表回退为 Electron 官方蓝色原子图标。收口为将 `appIconPath()` 提至 `src/main/windowTheme.ts` 共享单源，弹出窗口创建时显式注入 `icon: appIconPath()` 并在建窗后显式调用 `popup.setIcon(appIconPath())`，彻底对齐 CyberSlots 品牌图标。
+- **默认画布底色对齐纯白（消除未显式声明背景色的浅色网页透出黑底问题）**：此前 `WebBrowserService.ts` 创建 `WebContentsView` 时将其背景色设为了 `#00000000`（完全透明）；对于未显式在 `html/body` 声明背景色的普通浅色网站（如同程旅行 `ly.com`，其样式仅声明深灰字 `body { color: #333 }` 而依赖浏览器默认白底），在 CyberSlots 暗色模式下会直接透出主窗或弹窗的 `#0F0E0E` 黑色背景，导致正文大面积发黑、顶部局部导航白底，呈现类似“半成品深色主题”的怪异视觉。收口为将 `view.setBackgroundColor('#ffffff')` 对齐标准桌面浏览器内核行为（默认纯白画布承载），浅色网页正常呈现纯白底色，自带深色样式的网站按自身 CSS 正常覆盖。
+
+## 本对话新增 / 完善的内置浏览器能力（弹出窗页签与URL上下倒错彻底纠偏 · 模仿Chrome经典双层顶栏与内嵌面板书签栏下移，2026-09-12）
+
+- **弹出窗页签与工具栏上下倒错彻底纠正（`src/renderer/popup.html` 与 `out/renderer/popup.html`）**：
+  用户使用独立弹出窗口时反馈并附现场实拍照明确裁决：「应该是页签在上边，URL在下边，现在反过来了，你要模仿chrome」（实拍照片中首层赫然为前进/后退/刷新与 URL 地址栏，次层才堆叠多页签，与主流桌面浏览器操作习惯彻底颠倒）。经研判属于**双层顶栏垂直视觉层级倒错与操作动线功能设计遗漏收口**，全面实施 Chrome 经典双层顶栏重塑：
+  - **第一层（最顶层：页签栏 `#tabs`，高 36px）**：采用 `align-items: flex-end` 贴底排列，活动页签（`.tab.active`）背景色与下方工具栏同色（`--bar-bg`），底边与工具栏无缝相融，精准呈现 Chrome 标志性的“活动 Tab 从工具栏向上隆起”的一体化卡片视觉；非活动页签背景透明，悬浮微透明高光；右侧通过 `calc(100% - env(titlebar-area-width, 100%) + 8px)` 精准让出系统原生三键安全区（`titleBarOverlay`）；紧随页签末尾配备圆形新建标签按钮（`+`），右侧留白区（`.tabs-spacer`）吃满剩余宽度并挂载 `-webkit-app-region: drag` 支持随手拖拽移动窗口；
+  - **第二层（次层：导航工具栏 `#bar`，高 38px）**：位于页签条正下方，整行 100% 宽度展开，左右对称预留 8px 内边距（摆脱原生三键挤压）；左侧为后退、前进、刷新圆形微操按钮；中间搭载 Chrome 经典全圆胶囊 Omnibox 地址栏（`#addr`，`border-radius: 9999px`，高 28px，左右内边距 14px，聚焦激活品牌金色描边），自适应弹性拉伸居中，彻底消除多余的拖拽占位符；右侧整齐排列批注、DevTools、DevTools 模式、Debug 数据、错误上报、置顶 Pin 与回嵌 Dock 按钮；
+  - **轻提示锚定（`#hint`）**：轻提示卡片 top 调整为 80px（$36\text{px} + 38\text{px} + 6\text{px}$ 偏移），紧贴工具栏功能按钮下方弹出；
+  - **三套主题变量完整适配**：适配 Dark（碳黑/黑金）、Light（暖白）与 White（纯白）在双层顶栏与胶囊地址栏上的 CSS 变量定义，原生三键背景与顶部页签栏完全同色无缝。
+- **主进程尺寸与系统三键对齐（`src/main/webbrowser/WebBrowserService.ts`）**：
+  顶部页签条常量更新为 `POPUP_TABSTRIP_H = 36`，原生标题栏控制按钮 `titleBarOverlay.height` 严格对齐 36px，使 Windows 原生最小化/最大化/关闭按钮严丝合缝嵌入顶层页签栏的最右侧；工具栏高度设为 `POPUP_TOOLBAR_H = 38`，总 Chrome 高度 `POPUP_CHROME_TOTAL_H = 74`，WebContentsView 网页视图从 y=74px 处向下铺满。
+- **内嵌面板书签条位置规范下移（`src/renderer/src/components/WebBrowserPanel.tsx`）**：
+  此前内嵌面板中书签条错误插在页签条下方、地址栏上方，破坏了桌面浏览器「页签 → 地址栏 → 书签」的操作心智。本次收口将其下移至工具条与控制行下方，使全应用浏览器在内嵌模式与弹窗模式下均严格契合「顶层页签 → 中层工具与地址栏 → 底层书签栏」的标准视觉认知流。
+
+> [← 返回总览](../index.md)

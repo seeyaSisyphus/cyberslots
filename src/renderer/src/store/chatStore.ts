@@ -758,7 +758,6 @@ let computerUnsubscribe: (() => void) | undefined;
 let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
-let webPanelRequestUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
@@ -1535,12 +1534,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return;
       }
       set({ webShortcut: { ...e, nonce: Date.now() } });
-    });
-    // agent browser use 面板展开请求：视图未挂载（view 0×0 → renderer 惰性 → CDP
-    // 挂死）时主进程推送，等价 webOpenInPanel（不抢 dockFocus）。
-    webPanelRequestUnsubscribe?.();
-    webPanelRequestUnsubscribe = window.cyberslots.onWebPanelRequest(({ sessionId }) => {
-      get().webOpenInPanel(sessionId);
     });
     // 密码管理器（V2）：主进程「保存密码？」确认推送 → webPasswordStore 确认闸。
     webPasswordAskUnsubscribe?.();
@@ -4124,7 +4117,8 @@ function markTurnErrorRecovered(set: SetFn, get: GetFn, sessionId: string, turnI
   schedulePersist(get, sessionId);
 }
 
-function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
+/** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
+export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
@@ -4201,6 +4195,14 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         messages: [...ui.messages, { kind: 'system', id: crypto.randomUUID(), turnId: -1, text: event.text, createdAt: Date.now() }],
       }));
       schedulePersist(get, sessionId);
+      return;
+    case 'session.noteAppended':
+      // 主进程直写磁盘的系统公告同步（合流提交/回源/迁移落账 note）——磁盘已是
+      // 新值，只同步内存展示（按 id 去重，未水合会话日后水合按同 id 合并天然
+      // 单份），绝不触发落盘（否则会与主进程写入互相覆盖）。
+      mutateUi(set, sessionId, (ui) =>
+        ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
+      );
       return;
     case 'background.status': {
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
