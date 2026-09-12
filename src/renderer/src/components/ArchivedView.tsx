@@ -382,8 +382,8 @@ export default function ArchivedView(): JSX.Element | null {
                     className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-soft"
                   />
                   {searching && (
-                    <span className="shrink-0 self-center text-ink-faint">
-                      <BrandSpinner size={13} />
+                    <span className="shrink-0 self-center">
+                      <BrandSpinner size={13} color="var(--accent)" />
                     </span>
                   )}
                   {query && (
@@ -553,7 +553,7 @@ export default function ArchivedView(): JSX.Element | null {
             <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
               {q && searching && (
                 <div className="flex items-center justify-center gap-2 py-3 text-[11px] text-ink-faint">
-                  <BrandSpinner size={13} />
+                  <BrandSpinner size={13} color="var(--accent)" />
                   <span>{t('archivedSearchLoading')}</span>
                 </div>
               )}
@@ -565,7 +565,7 @@ export default function ArchivedView(): JSX.Element | null {
                 </div>
               ) : q && searching && filtered.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center gap-2 text-ui text-ink-faint">
-                    <BrandSpinner size={16} />
+                    <BrandSpinner size={16} color="var(--brand-star)" />
                     <span>{t('archivedSearchLoading')}</span>
                   </div>
               ) : filtered.length === 0 ? (
@@ -674,7 +674,7 @@ export default function ArchivedView(): JSX.Element | null {
               <div className="flex items-center justify-end gap-2 px-5 pb-4 pt-4">
                 {cleaning ? (
                   <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
-                    <BrandSpinner size={13} />
+                    <BrandSpinner size={13} color="var(--accent)" />
                     <span>{t('deleting')}</span>
                   </span>
                 ) : cleanupResult?.failed ? (
@@ -1102,7 +1102,7 @@ function ConfirmTrashButton({
               : `text-ink-faint hover:bg-bg-active hover:text-err ${hoverReveal ? 'opacity-0 group-hover:opacity-100' : ''}`
         }`}
       >
-        {busy ? <BrandSpinner size={13} /> : confirming ? <Check size={14} /> : <Trash2 size={14} />}
+        {busy ? <BrandSpinner size={13} color="var(--accent)" /> : confirming ? <Check size={14} /> : <Trash2 size={14} />}
         {label && <span className="text-[11px]">{busy ? t('deleting') : confirming ? confirmTitle : label}</span>}
       </button>
     </Tip>

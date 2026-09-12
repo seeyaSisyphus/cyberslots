@@ -257,7 +257,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
                 title={cancelling ? t('stopping') : t('stop')}
                 className="flex h-8 w-8 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
               >
-                {cancelling ? <BrandSpinner size={14} /> : <Square size={13} fill="currentColor" />}
+                {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
               </button>
             ) : (
               <button

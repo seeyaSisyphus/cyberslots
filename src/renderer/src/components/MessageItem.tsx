@@ -349,7 +349,7 @@ function AttachmentThumb({ path, onOpen, onLoaded, onFailed }: { path: string; o
       {src ? (
         <img src={src} alt={name} draggable={false} className="h-full w-full object-cover" />
       ) : (
-        <BrandSpinner size={14} />
+        <BrandSpinner size={14} color="var(--accent)" />
       )}
     </button>
     </Tip>

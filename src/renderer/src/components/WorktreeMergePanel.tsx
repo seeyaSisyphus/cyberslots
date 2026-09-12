@@ -449,7 +449,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
             {effectiveCleanup && <Check size={11} />}
           </span>
           <span className="self-center">{t('worktreeMergeCleanupOption')}</span>
-          {busy === 'finalize' && <BrandSpinner size={12} className="self-center" />}
+          {busy === 'finalize' && <BrandSpinner size={12} color="var(--accent)" className="self-center" />}
         </button>
       </Tip>
     </div>
@@ -462,11 +462,11 @@ export default function WorktreeMergePanel(): JSX.Element | null {
           <>
             <button onClick={close} disabled={!!busy} className={ghostBtn}>{t('cancel')}</button>
             <button onClick={() => void doApply('manual')} disabled={actionDisabled} className={ghostBtn}>
-              {busy === 'apply' && <BrandSpinner size={13} />}
+              {busy === 'apply' && <BrandSpinner size={13} color="var(--accent)" />}
               {t('worktreeMergeManualResolve')}
             </button>
             <button data-autofocus onClick={() => void doApply('ai')} disabled={actionDisabled} className={primaryBtn}>
-              {busy === 'ai' && <BrandSpinner size={13} />}
+              {busy === 'ai' && <BrandSpinner size={13} color="#fff" />}
               {t('worktreeMergeAiResolve')}
             </button>
           </>
@@ -474,7 +474,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
           <>
             <button onClick={close} disabled={!!busy} className={ghostBtn}>{t('cancel')}</button>
             <button data-autofocus onClick={() => void doApply('plain')} disabled={actionDisabled} className={primaryBtn}>
-              {busy === 'apply' && <BrandSpinner size={13} />}
+              {busy === 'apply' && <BrandSpinner size={13} color="#fff" />}
               {t('worktreeMergeApply', { base: bases.join(' / ') || '…' })}
             </button>
           </>
@@ -486,7 +486,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
               {t('worktreeMergeAbort')}
             </button>
             <button data-autofocus onClick={() => void doFinalize()} disabled={actionDisabled} className={primaryBtn}>
-              {busy === 'finalize' && <BrandSpinner size={13} />}
+              {busy === 'finalize' && <BrandSpinner size={13} color="#fff" />}
               {t('worktreeMergeFinalize')}
             </button>
           </>
@@ -494,14 +494,14 @@ export default function WorktreeMergePanel(): JSX.Element | null {
       case 'dirty': {
         const quickBtn = (
           <button data-autofocus onClick={() => void doQuickCommit()} disabled={actionDisabled || !commitTitle.trim()} className={primaryBtn}>
-            {busy === 'commit' && <BrandSpinner size={13} />}
+            {busy === 'commit' && <BrandSpinner size={13} color="#fff" />}
             {t('worktreeMergeQuickCommit')}
           </button>
         );
         return (
           <>
             <button onClick={retry} disabled={actionDisabled} className={ghostBtn}>
-              {checking && <BrandSpinner size={13} />}
+              {checking && <BrandSpinner size={13} color="var(--accent)" />}
               {t('worktreeMergeRefresh')}
             </button>
             <button onClick={doAiCommit} disabled={actionDisabled} className={ghostBtn}>
@@ -514,7 +514,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
       case 'nothing': {
         const btn = (
           <button data-autofocus onClick={() => void doFinalize(true)} disabled={actionDisabled || !lastRef} className={primaryBtn}>
-            {busy === 'finalize' && <BrandSpinner size={13} />}
+            {busy === 'finalize' && <BrandSpinner size={13} color="#fff" />}
             {t('worktreeMergeCleanupOnly')}
           </button>
         );
@@ -530,7 +530,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
           <>
             <button onClick={close} disabled={!!busy} className={ghostBtn}>{t('worktreeMergeClose')}</button>
             <button data-autofocus onClick={retry} disabled={actionDisabled} className={ghostBtn}>
-              {checking && <BrandSpinner size={13} />}
+              {checking && <BrandSpinner size={13} color="var(--accent)" />}
               {t('worktreeMergeRetry')}
             </button>
           </>
@@ -631,7 +631,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
             {/* 冲突解决态顶部中性提示：AI 在跑 → 进行中；空闲 → 完成后点完成合流 */}
             {view === 'conflict' && (
               <div className="mb-3 flex items-baseline gap-2 rounded-lg bg-warn/10 px-3 py-2">
-                {sessionBusy && <BrandSpinner size={12} className="shrink-0 self-center" />}
+                {sessionBusy && <BrandSpinner size={12} color="var(--accent)" className="shrink-0 self-center" />}
                 <span className="min-w-0 flex-1 text-ui leading-[20px] text-ink-soft">
                   {sessionBusy ? t('worktreeMergeAiWorking') : t('worktreeMergeResolveDoneHint')}
                 </span>
@@ -705,7 +705,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
             {t('cancel')}
           </button>
           <button data-autofocus onClick={() => void doAbort()} disabled={busy === 'abort'} className={dangerBtn}>
-            {busy === 'abort' && <BrandSpinner size={13} />}
+            {busy === 'abort' && <BrandSpinner size={13} color="var(--err)" />}
             {t('worktreeMergeAbort')}
           </button>
         </div>

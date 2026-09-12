@@ -107,7 +107,7 @@ export default function WorktreeMigrateDialog({
           disabled={busy}
           className="flex items-center gap-1.5 rounded-full bg-accent px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-70"
         >
-          {busy && <BrandSpinner size={13} />}
+          {busy && <BrandSpinner size={13} color="#fff" />}
           {busy ? t('worktreeMigrateBusy') : t('worktreeMigrateRun')}
         </button>
       </div>

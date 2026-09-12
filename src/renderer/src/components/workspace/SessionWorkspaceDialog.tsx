@@ -368,7 +368,7 @@ export default function SessionWorkspaceDialog({
                 onClick={submitAdd}
                 className="flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
               >
-                {acting && <BrandSpinner size={11} />}
+                {acting && <BrandSpinner size={11} color="var(--bg)" />}
                 {t('slotAddSelected', { n: selected.length })}
               </button>
             </div>

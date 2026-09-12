@@ -3779,10 +3779,13 @@ export class SessionManager {
     return { meta: { ...s.meta }, warnings };
   }
 
-  /** 会话级系统公告落账（system 消息追加，不入回合统计）。 */
+  /** 会话级系统公告落账（system 消息追加，不入回合统计）+ 同步渲染层内存
+   *  （markPlanImplemented 同模式：直写磁盘不通知的话，打开中的会话看不到这条
+   *  公告，且渲染层下一次防抖落盘会用旧内存把磁盘上的公告盖掉）。 */
   private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
     const msgs = await this.getMessages(sessionId);
     await this.saveMessages(sessionId, [...msgs, note]);
+    this.forward(sessionId, { type: 'session.noteAppended', message: note });
   }
 
   // ------------------------------------------------------- shadow-git 维护

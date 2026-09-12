@@ -54,8 +54,7 @@
 
 - **动词表扩充**：`TOOL_VERBS` 增加 `[/edit|patch/, 'Edited']` 与 `[/write/, 'Wrote']`；
 - **对象位路径清洗**：`toolLabel` 自动从 `locations`、`diff.path` 或 `title` 中剔除 `edit/write/patch/read` 前缀与目录路径，提取纯文件名作为 `object`；
-- **ToolLine 截断保护**：`ToolLine` 中 `verb` span 替换 `shrink-0` 为 `min-w-0 max-w-[240px] truncate`，彻底防止未知长标题推跑折叠箭头。
-
+- **ToolLine 动词与对象截断分工收口（2026-09-12 纠偏演进）**：此前曾将 `ToolLine` 中 `verb` span 替换为 `min-w-0 max-w-[240px] truncate`，导致当对象位非常长时，Flexbox 等比收缩无 `shrink-0` 的动词，把谓词硬生生压缩打上省略号（如 `Searc...`）；2026-09-12 精准收口分流：`hasObject = !!object && object !== verb`，存在独立对象时动词恒定 `shrink-0`（绝不压缩、绝不省略），对象位独占 `min-w-0 truncate` 吸收变长内容；仅无独立对象时动词才作为长文本挂载 `min-w-0 truncate` 防撑宽单行。
 ---
 
 ## 3. 研发规范沉淀（`AGENTS.md`）
