@@ -102,6 +102,14 @@ interface RemoteUserAttachment {
 3. **规范沉淀**：
    - 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范】中沉淀第 85 条「移动端横向滚动容器角标零溢出与防裁剪契约（强制）」。
 
+
+## 多图草稿画廊与连续切换（2026-09-12 收口，详见 §4.159）
+
+输入框内多张图片草稿缩略图点击放大已全面升级为跨端受控图片画廊（`Lightbox`）：
+- 支持单指水平滑动切图（带 0.35 边界柔和阻尼与 `.img-swap-in` 160ms 平滑入场动效）、双侧微操切换箭头与底部 `n / m` 计数胶囊；
+- 缩略图点击精准定位至当前选中索引，放大态（`scale > 1`）自动锁定为单指平移（Pan）；
+- 支持直接在全屏画廊中左右查阅待发图片序列，消除逐张关闭重开的断裂感；
+- 详见 [04-159-cross-platform-lightbox-gallery-and-image-switching.md](04-159-cross-platform-lightbox-gallery-and-image-switching.md)。
 ## 验证
 
 - 单元测试：`mobile/src/services/images.test.ts` 覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话草稿恢复（4/4 PASS）；
