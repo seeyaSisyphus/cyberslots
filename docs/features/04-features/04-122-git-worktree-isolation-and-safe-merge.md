@@ -79,6 +79,26 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 - **防护**：`removeCheckout` 执行 git 强删前先 `stripLinks(path)` 递归摘除检出内全部 symlink/junction——`lstat` 判定（junction 在 Dirent 层误报为 directory），只 `unlink` 解链、绝不触碰链接目标；真实 `node_modules` 目录不进入（巨型依赖树无检索价值，外链不会藏在里面）；
 - **回归测试**：`WorktreeService.test.ts` 在检出内埋根 + `mobile/` 两级 junction 指外部目录，`cleanup` 后断言检出已删、目标内容完好。
 
+### ⑪ 检出写操作占用闸与跨会话互斥防护（runWorktreeOp / worktreeOpsBusy，2026-09-12 演进）
+- **背景与多会话破坏风险**：此前隔离区写操作（`quickCommit`、`mergeApply`、`mergeAbort`、`mergeFinalize`、`migrateWorktreeSession`）仅在入口判定单个会话 `status === 'running'`，缺乏会话级写操作独占锁与跨会话共享检出并发互斥机制：
+  1. **双端重入竞态**：桌面端与移动端同时触发 finalize 时会发起并发调用，造成重复 cleanup 报错与双重引擎热重启；
+  2. **跨会话共享检出破坏**：fork 或换引擎派生分支共享同一检出时，一端 AI 正在隔离区解冲突写文件，另一端被用户或另一会话发起 quickCommit 半成品、mergeAbort 丢弃解冲突进度或触发 cleanup 强删检出；
+  3. **执行期未标记忙碌（AI 撞 cleanup 强删）**：写操作执行期间（特别是 finalize 到 cleanup 的耗时窗口），会话未广播 dispatching 忙碌，用户或定时任务发出的 prompt/steer 仍能进入并启动 AI 回合，AI 在检出里写文件直接撞上 cleanup 的 `git worktree remove --force`，导致写出的代码被强删丢失！
+- **机制与实现**：
+  - **统一占用闸执行器**：在 `SessionManager` 中引入 `worktreeOpsBusy = new Set<string>()` 集合，并抽象 `runWorktreeOp(s, opLabel, opEnLabel, fn)` 守卫执行器统一包装所有写操作；
+  - **同会话重入互斥**：已在执行写操作的会话再次发起写操作直接拒绝并抛出明确错误（「会话正在执行{op}隔离区，请稍候」）；
+  - **共享检出跨会话互斥**：执行前先调用 `worktreeCheckoutsInUse(s.meta.worktree)` 扫描全量会话：若同一检出路径下有其它会话处于 `running` / `awaiting`、在途投递（`dispatching`）或正在执行写操作（`worktreeOpsBusy`），一律强力阻断，杜绝破坏其它分支的在途任务；
+  - **全程广播 dispatching 与 cron 视忙排队**：写操作期间将会话加入 `worktreeOpsBusy`，并全程广播 `session.dispatching`（`active: true`）忙碌信号；`prompt()` 与 `steer()` 校验 `worktreeOpBlocking()` 坚决拦截，`isSessionBusy(s)` 将其视忙使定时任务（cron）自动改走排队，从源头杜绝 AI 回合与 cleanup 撞车；
+  - **单测覆盖**：新增 `src/main/engine/SessionManager.worktreeOpsGuard.test.ts` 4 项单元测试全量验证同会话重入拒绝、跨会话共享检出冲突拦截、占用期 prompt/steer 拦截及 cron 视忙排队与恢复。
+
+### ⑫ finalize 与 cleanup 之间未提交改动检测兜底防强删（mergeCleanupEntry，2026-09-12 补齐）
+- **背景与漏洞**：`WorktreeService.mergeCleanupEntry` 原设计在合流 finalize 成功后无条件执行 `removeCheckout`（`git worktree remove --force`）。但若在 finalize 提交与 cleanup 物理删除之间的微小窗口期内，隔离检出被外部终端、独立进程或解冲突遗留塞入了未提交修改，原实现会无差别强删整个物理目录，造成用户未提交的代码永久丢失。
+- **机制与实现**：
+  - `WorktreeService.mergeCleanupEntry` 在执行物理删除前增加 `git status --porcelain` 强校验；
+  - 凡检测到未提交脏文件，立即放弃删除并返回 `'kept'`，任务分支与物理检出完整保留作为防丢最后防线；仅当完全干净时才执行删除并返回 `'removed'`；
+  - `SessionManager.mergeFinalize` 联动该返回值，在系统公告中明确点名「检出包含未提交改动已被安全保留在：{path}」，确保用户透明可知；
+  - **单测覆盖**：扩充 `src/main/worktree/WorktreeMerge.test.ts` 增加「finalize 与 cleanup 之间检出变脏 → cleanup 保留检出与分支」单测（19/19 PASS）。
+
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -149,7 +169,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈与 junction 摘链穿透回归等 13 项系统级单测 |
 | `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带等 18 项合流单测 |
 | `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
-| `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
+| `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
+| `src/main/engine/SessionManager.worktreeOpsGuard.test.ts` | 隔离区写操作占用闸单元测试：覆盖同会话重入拒绝、跨会话共享检出冲突拦截、占用期 prompt/steer 拦截与 cron 视忙排队及恢复（4/4 PASS） |
 | `src/main/ipc.ts` / `src/shared/ipc.ts` | 定义并注册 10 项 Worktree 专属 IPC 通道与数据结构（inspect, merge, delete-precheck 等） |
 | `src/main/remote/rpcHandler.ts` / `src/shared/remote.ts` | 注册 5 项远程合流 RPC（`worktree.mergePrecheck/Apply/Abort/Finalize/Dispatch`），复用 `SessionManager` 忙闸（4009）、末引用卡口与热重启编排；服务端拼装提示词 |
 | `src/main/remote/remoteService.worktreeMerge.test.ts` | 覆盖不可见会话 4004、非 worktree、busy 4009、AI 提交/解冲突提示词装配、finalize 补推等 10 项 RPC 单元测试 |
@@ -198,6 +219,12 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 验证 `sessionWorkspaceUpdate` 在隔离会话加目录场景下，`settings.workspaces` 实体 `folders` 恒定为宿主源码源路径，不再持久化 `userData/worktrees/` 路径；
    - 验证启动清扫逻辑，成功剔除含检出路径的存量实体；全工程 `npm run typecheck`（Node + Web 双配置）与 `hooks-guard` 零错误通过；
    - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】中沉淀命名工作区实体源路径反映射与存量清扫契约。
+
+6. **隔离区写操作占用闸与防强删兜底验证（2026-09-12 收口）**：
+   - 运行 `npx vitest run src/main/engine/SessionManager.worktreeOpsGuard.test.ts`（4/4 PASS），验证了同会话重入拒绝、共享同一检出的多会话并发写操作强阻断、占用期 prompt/steer 硬拦截与 cron 视忙改走排队队列全链路守卫；
+   - 运行 `npx vitest run src/main/worktree/WorktreeMerge.test.ts`（19/19 PASS），验证了 finalize 与 cleanup 之间隔离检出变脏时，`mergeCleanupEntry` 自动放弃删除并返回 `'kept'`，任务分支与检出完整保留；
+   - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】中沉淀「隔离检出写操作占用闸与跨会话互斥契约」及「未提交改动防强删兜底契约」；
+   - 全工程 `npm run typecheck`（Node + Web 双配置）与静态守卫扫描零错误通过。
 ---
 
 > [← 返回功能索引](../index.md)
