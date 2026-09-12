@@ -81,10 +81,11 @@ function RacerArtifact({
   const [rebutOpen, setRebutOpen] = useState(false);
   /** 放大查看中的产物（null = 未放大）。 */
   const [zoom, setZoom] = useState<'plan' | 'rebuttal' | null>(null);
-  // accent 与 warn 同为品牌金（--warn === --accent），选手徽章统一金色、
-  // 靠字母区分；C 不再用中性灰（AB 金 C 灰，用户视角像渲染残缺）。
-  const toneText = tone === 'b' ? 'text-warn' : 'text-accent';
-  const toneBorder = tone === 'b' ? 'border-warn' : 'border-accent';
+  // 选手徽章三档统一品牌金，靠字母区分；C 不再用中性灰（AB 金 C 灰，用户视角像
+  // 渲染残缺）。勿改回 warn —— warn 是警示琥珀，会让 B 从品牌金里跳出来；
+  // tone 仍留在 props 里供调用方标注 A/B/C，但已不参与取色（三档同色）。
+  const toneText = 'text-accent';
+  const toneBorder = 'border-accent';
 
   return (
     <div className={`flex min-w-0 flex-1 flex-col gap-2 ${fill ? 'min-h-0' : ''}`}>

@@ -96,38 +96,6 @@ export function arrangeSessions(
 }
 
 /**
- * 计算会话及其子孙的最大 updatedAt。
- * 当子分支有最新消息时，父级会话继承该时间戳参与排序，
- * 确保活跃家族整体浮于顶层，且父级被归档后子级原位顶替不跳跃。
- */
-export function computeFamilyTimestamps(sessions: SessionSummary[]): Map<string, number> {
-  const byId = new Map(sessions.map((s) => [s.id, s]));
-  const familyMax = new Map<string, number>();
-
-  for (const s of sessions) {
-    familyMax.set(s.id, s.updatedAt);
-  }
-
-  for (const s of sessions) {
-    let cur = s.parentId;
-    const seen = new Set<string>();
-    while (cur) {
-      if (seen.has(cur)) break; // 防环保护
-      seen.add(cur);
-      const parent = byId.get(cur);
-      if (!parent) break;
-      const curMax = familyMax.get(cur) ?? parent.updatedAt;
-      if (s.updatedAt > curMax) {
-        familyMax.set(cur, s.updatedAt);
-      }
-      cur = parent.parentId;
-    }
-  }
-
-  return familyMax;
-}
-
-/**
  * 沿深度栈过滤被折叠的子分支，返回当前可见的行列表及各节点的折叠状态。
  */
 export function filterCollapsedBranches(

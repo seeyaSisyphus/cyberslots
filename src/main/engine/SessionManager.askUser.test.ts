@@ -20,7 +20,8 @@ beforeEach(() => {
 
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ cnyRate: 7.2 }) } as never,
+    // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
+    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
     {} as never,
     {} as never,
     {} as never,

@@ -49,7 +49,7 @@
 - **顶栏极净化**：
   - 纯图标返回箭头（`ChevronLeft`，点击返回首页或前序页面）；
   - 单行主标题截断（`text-[16px] font-semibold truncate`）；
-  - 纯图标中止按钮（`<Square size={13} fill="currentColor" />`），点击触发防误触二次确认弹窗；
+  - 纯图标中止按钮（实心 `Square size={12} fill="currentColor"`），常态中性墨（`text-ink-faint`）、仅点按态转红（2026-09-11 收敛，详见 §4.153），点击触发防误触二次确认弹窗；
   - 将「所属对话」超链接解耦移出顶栏，彻底消除窄屏下的多行堆叠与挤压。
 - **赛程进度轨道（6 节点时间轴）**：
   - 废弃生硬的 "1/6" 纯文本，由 6 节点连续轨道直接呈现：双模型规划（planning）→ 交叉反驳（cross_exam）→ 裁判融合（judging）→ 实施执行（building）→ 独立审计（auditing）→ 修复回环（repairing）；
@@ -77,15 +77,20 @@
   - 桌面端发赛马经 `raceStore.startRace`，创建成功后立即调用 `chatStore.autoTitleIfDefault`：若宿主会话标题仍为默认「新会话」，立即截取任务前 24 字或异步生成 AI 标题；
   - 手机端发赛马经 WebSocket RPC `race.create`，直接调用主进程 `RaceManager.createRace`，全程绕过了桌面渲染层，主进程未处理宿主会话重命名，导致宿主标题永久停留在「新会话」哨兵状态。
 - **落地改法**：
-  - `src/main/remote/rpcHandler.ts` 在处理 `race.create` 成功返回 `raceId` 后，复用 `session.send` 同款自动命名逻辑：
+  - `src/main/remote/rpcHandler.ts` 的 `raceCreate` 方法在成功调用 `race.create(...)` 创建赛马后，追加调用 `this.autoTitleRemote(meta.id, prompt)`（复用 `session.send` 同口径的自动命名服务）：
     ```ts
-    // 手机端首发赛马时用赛马任务自动命名宿主会话（对齐桌面 raceStore.startRace）
-    if (req.params.parentSessionId && req.params.task) {
-      void autoTitleRemote(req.params.parentSessionId, req.params.task, settings);
-    }
+    // 首条消息即赛马：宿主会话仍是默认标题时，用赛马任务命名（桌面 raceStore
+    // startRace 的 autoTitleIfDefault 同口径）。
+    this.autoTitleRemote(meta.id, prompt);
     ```
-  - 若宿主会话仍为哨兵标题，立即截取任务前 24 字作为兜底标题并持久化推送；若配置了 AI 标题生成则等待主进程生成后一次性落名；期间用户若已手动改名则放弃覆盖，实现跨端体验绝对对齐。
+  - 若宿主会话仍为默认哨兵标题（「新会话」/「New chat」），未配置 AI 标题生成时立即截取任务 prompt 前 24 字作为兜底标题并持久化推送；若配置了 AI 标题生成则等待主进程生成后一次性落名（失败回退截取式）；期间用户若已手动改名（标题离开哨兵状态）则自动放弃覆盖，杜绝冲刷用户自定义标题，实现跨端体验绝对对齐。
 
+
+### 6. 发起赛马抽屉 Prompt 语音输入（STT）与在途发令收录（`RaceFireSheet.tsx`，详见 §4.148）
+
+- **Prompt 输入框语音入口**：在发令 Prompt 输入框右下角嵌入麦克风控制按钮，空闲态为灰底麦克风、录音态变形为红底白方块并展示 `VoiceInputOverlay` 声浪脉冲与跳字转写；
+- **直接发令自动收录（`finishVoiceInput`）**：录音过程中直接点击「发令 ▶」主按钮时，表单提交函数同步调用 `finishVoiceInput` 自动合并在途文本后直接创建赛马，杜绝未停止录音即发令导致的提示词丢失；
+- **抽屉关闭安全清理与返回键分层拦截**：关闭弹层或组件卸载立即 `abort()` 客户端连接并递增 epoch 销毁生命周期；系统物理返回键优先停止录音，再退出发令抽屉。
 ---
 
 ## 三、研发与设计规范沉淀（`AGENTS.md`）
@@ -118,6 +123,11 @@
    - 赛马相关 5 套件共 12 项测试全部通过（4.40s）；
    - `npm run typecheck` 双配置类型检查通过。
 
+7. **`mobile/src/components/RaceFireSheet.voice.test.tsx`（2/2 PASS）**：
+   - 验证发令 Prompt 输入框显示麦克风按钮并成功唤起 VoiceInputOverlay 录音；
+   - 验证录音中直接点击发令按钮自动收录转写文本并发起赛马。
+
+> 注：赛马发令后的移动端决策与审计闭环、人工放行二段确认、选手管控（剔除/重试）、产物全屏审阅抽屉以及泳道直播按需快轮询与 tail 截断机制，详见 [§4.151 移动端赛马决策审计与产物审阅全闭环 · 人工放行二段确认 · 选手剔除重试与初审采纳 · 泳道直播按需快轮询与 tail 截断](04-151-mobile-race-decision-audit-and-tail-stream.md)。
 ---
 
 > [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)

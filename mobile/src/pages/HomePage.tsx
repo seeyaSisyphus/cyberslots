@@ -12,7 +12,9 @@ import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper, computeFamilyTimestamps } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper } from '../components/sessionTree';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { SearchSheet } from '../components/SearchSheet';
@@ -160,12 +162,6 @@ export function statusRank(s: SessionSummary, dispatching = false): number {
   }
 }
 
-interface SessionGroup {
-  key: string;
-  label: string;
-  sessions: SessionSummary[];
-}
-
 /** 路径基名（与 SessionCard 同口径；Windows 反斜杠 / POSIX 斜杠通吃）。 */
 function baseName(p: string): string {
   const norm = p.replace(/[\\/]+$/, '');
@@ -175,19 +171,8 @@ function baseName(p: string): string {
 
 /** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
  *  组序由传入的已排序列表自然决定；标题排序时额外按项目名 A-Z 排组。 */
-function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey, chatLabel = '聊天'): SessionGroup[] {
-  const groups = new Map<string, SessionSummary[]>();
-  for (const s of sorted) {
-    const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
-    const list = groups.get(key);
-    if (list) list.push(s);
-    else groups.set(key, [s]);
-  }
-  const result = [...groups.entries()].map(([key, sessions]) => ({
-    key,
-    label: key ? baseName(key) : chatLabel,
-    sessions,
-  }));
+function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey, chatLabel = '聊天'): ProjectGroup<SessionSummary>[] {
+  const result = groupSessionsByProject(sorted, chatLabel);
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   }

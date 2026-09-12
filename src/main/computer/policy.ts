@@ -26,7 +26,7 @@ export const BUDGET = {
   screenshotQuality: 75,
   /** 截图最长边像素上限（等比缩放）。 */
   screenshotMaxDim: 1568,
-  /** 面板/卡片里的截图 data URL 字符上限（超出丢弃并记 warn）。 */
+  /** 面板/卡片里的截图 data URL 字符上限（超出先降档重编，仍超丢弃并记 warn）。 */
   screenshotDataUrlMaxChars: 600_000,
   /** get_tree 返回文本的字符上限（超出截断并标注）。 */
   treeMaxChars: 40_000,

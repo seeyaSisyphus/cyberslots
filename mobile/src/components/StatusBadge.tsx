@@ -3,7 +3,7 @@ import type { SessionStatus } from '../rpc/protocol';
 /** StatusBadge — 异常状态指示徽章（与桌面状态映射对齐）：
  *  awaiting = 黄问号呼吸；interrupted = 琥珀点；error = 红点；
  *  running/投递在途 = 由左侧引擎图标外圈星芒公转轨道表达，标题行不放冗余 spinner；
- *  starting = 引擎启动态，由调用方按场景展示静态金点，不属于对话进行中；
+ *  starting = 引擎启动态，手机端一律不绘制指示图标（用户决策，勿把桌面金点移植回来）；
  *  idle/closed = 不显示（仅异常态占视觉位）。 */
 export function StatusBadge({ status, interrupted }: { status: SessionStatus; interrupted?: boolean }): JSX.Element | null {
   if (status === 'awaiting')

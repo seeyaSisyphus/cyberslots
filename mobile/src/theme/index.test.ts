@@ -48,43 +48,28 @@ describe('theme/index status bar and DOM theme', () => {
     expect(appleMeta?.getAttribute('content')).toBe('default');
   });
 
-  it('applyThemeToDOM 应在 dark 模式下正确设置根背景、主题色及 Apple 状态栏为 black-translucent', () => {
+  it('applyThemeToDOM 应在 dark 模式下正确设置根背景与 Apple 状态栏，状态栏 theme-color 保持固定白色', () => {
     applyThemeToDOM('dark');
     expect(document.documentElement.getAttribute('data-mode')).toBe('dark');
     expect(document.documentElement.style.backgroundColor).toBe('rgb(27, 24, 20)');
     expect(document.body.style.backgroundColor).toBe('rgb(27, 24, 20)');
 
     const metaTheme = document.querySelector('meta[name="theme-color"]');
-    expect(metaTheme?.getAttribute('content')).toBe('#1b1814');
+    expect(metaTheme?.getAttribute('content')).toBe('#ffffff');
 
     const appleMeta = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
     expect(appleMeta?.getAttribute('content')).toBe('black-translucent');
   });
 
-  it('已安装 PWA（standalone）下也应忠实响应传入的深色/浅色主题色，不被白条锁死', () => {
+  it('setStatusBarThemeColor 固定设置为白色 #ffffff 规避 Chrome PWA 状态栏锁死 bug', () => {
     const meta = document.createElement('meta');
     meta.setAttribute('name', 'theme-color');
     document.head.appendChild(meta);
-    const original = window.matchMedia;
-    window.matchMedia = ((query: string) => ({
-      matches: query === '(display-mode: standalone)',
-      media: query,
-      onchange: null,
-      addEventListener() {},
-      removeEventListener() {},
-      addListener() {},
-      removeListener() {},
-      dispatchEvent: () => false,
-    })) as unknown as typeof window.matchMedia;
-    try {
-      // 深色主题传入深色，standalone 下忠实设置为深色
-      setStatusBarThemeColor('#1b1814');
-      expect(meta.getAttribute('content')).toBe('#1b1814');
-      // 浅色主题传入浅色，standalone 下忠实设置为浅色
-      setStatusBarThemeColor('#ffffff');
-      expect(meta.getAttribute('content')).toBe('#ffffff');
-    } finally {
-      window.matchMedia = original;
-    }
+
+    setStatusBarThemeColor('#1b1814');
+    expect(meta.getAttribute('content')).toBe('#ffffff');
+
+    setStatusBarThemeColor('#ffffff');
+    expect(meta.getAttribute('content')).toBe('#ffffff');
   });
 });

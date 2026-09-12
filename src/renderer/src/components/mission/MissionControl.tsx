@@ -22,6 +22,7 @@ import {
 import type { CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
 import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { raceStageKey, useT } from '../../i18n';
@@ -45,13 +46,16 @@ const DONE_HYDRATE_CAP = 12;
 
 /**
  * 进行中泳道的稳定排序：只有「新成员」置顶，已在列内的会话保持相对顺序不动。
- * 并行会话每回合开始的 updatedAt 抖动不再让列内卡片反复换位（滚动阅读不受惊扰）。
- * 新成员（首次进入本列 / 离开后重新进入）按 updatedAt 降序排在最前，老成员沿用上一次顺序。
+ * 并行会话每回合开始的排序键抖动不再让列内卡片反复换位（滚动阅读不受惊扰）。
+ * 新成员（首次进入本列 / 离开后重新进入）按家族时间戳降序排在最前（子分支
+ * 开跑 = 该树最新活动，整棵树的新成员排最前），老成员沿用上一次顺序。
  * 老成员返回的是 `next` 里的最新 meta 快照 —— 只借 prev 记顺序，不沿用旧状态，
  * 否则卡片进入本列后 status/标题等变化会一直被旧对象冻结（如续跑卡永远显示「启动中」）。
  * 纯函数，prev 取自组件 ref，导出供单测。
+ * familyTimes 由调用方按全量会话传入（家族宇宙含被滤掉的 sidechat/赛马角色），
+ * 缺省时按本列成员自行推导（单测/无外部宇宙场景）。
  */
-export function stableRunningOrder(prev: SessionMeta[], next: SessionMeta[]): SessionMeta[] {
+export function stableRunningOrder(prev: SessionMeta[], next: SessionMeta[], familyTimes?: Map<string, number>): SessionMeta[] {
   const nextById = new Map(next.map((s) => [s.id, s]));
   const keptIds = new Set<string>();
   const kept: SessionMeta[] = [];
@@ -61,17 +65,19 @@ export function stableRunningOrder(prev: SessionMeta[], next: SessionMeta[]): Se
     keptIds.add(s.id);
     kept.push(fresh);
   }
+  const ft = familyTimes ?? computeFamilyTimestamps(next);
   const fresh = next
     .filter((s) => !keptIds.has(s.id))
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+    .sort((a, b) => (ft.get(b.id) ?? b.updatedAt) - (ft.get(a.id) ?? a.updatedAt));
   return [...fresh, ...kept];
 }
 
 /**
  * 最近完成列排序键：按「完成时刻」降序（刚完成的在队首）。
- * 不能用 updatedAt —— 它会被已读/改名/切模型等展示态操作和祖先链冒泡
- * 刷新，早完成的会话可能因此被顶到刚完成的之上。completedAt 缺省
- *（旧数据 / 从未跑完回合）回落 updatedAt。导出供单测。
+ * 不能用（家族）排序时间 —— 排序期冒泡会让分支所在整棵树浮上来，且
+ * updatedAt 会被已读/改名/切模型等展示态操作刷新，早完成的会话可能因此
+ * 被顶到刚完成的之上。completedAt 缺省（旧数据 / 从未跑完回合）回落
+ * updatedAt。导出供单测。
  */
 export function byCompletionDesc(a: SessionMeta, b: SessionMeta): number {
   return (b.completedAt ?? b.updatedAt) - (a.completedAt ?? a.updatedAt);
@@ -125,9 +131,9 @@ export default function MissionControl(): JSX.Element {
 
   // ------------------------------------------------------------ grouping
 
-  // 切引擎 chained 分支“接管”父会话：沿 parentId 链折叠，只显示链上最新叶子。
-  // 否则父子同标题会在看板平铺两张卡，且子分支活动冒泡父 updatedAt，
-  // 让早已完成的父卡顶到「已完成」列顶部、显示「刚刚」。
+  // 切引擎 chained 分支「接管」父会话：沿 parentId 链折叠，只显示链上最新叶子，
+  // 否则父子同标题会在看板平铺两张卡。（updatedAt 冒泡已改为排序期家族推导，
+  // 见 computeFamilyTimestamps；折叠保留纯为去重展示。）
   const visible = useMemo(
     () =>
       collapseChainedAncestors(
@@ -153,19 +159,24 @@ export default function MissionControl(): JSX.Element {
   // 进行中泳道稳定排序的上一次快照 — 跨渲染记住列内相对顺序，
   // 新成员才置顶、老成员不动（避免并行会话每回合开跑把卡片重新洗牌）。
   const runningOrderRef = useRef<SessionMeta[]>([]);
-
   const columns = useMemo(() => {
     const { running, inbox, interrupted, done } = partitionBoardSessions(filtered, sending, dispatching);
-    const byUpdated = (a: SessionMeta, b: SessionMeta): number => b.updatedAt - a.updatedAt;
+    // 家族时间戳：子分支活动把整棵树浮上来，但父卡自身时间保持真实。
+    // 必须基于全量 sessions 计算 —— 看板已折叠 chained 祖先、滤掉赛马角色/
+    // sidechat/归档成员，这些不可见子孙的活动仍应把父卡顶到最新（与侧栏/
+    // 托盘同口径：家族宇宙 = 全量会话，展示子集只做呈现）。
+    const familyTimes = computeFamilyTimestamps(sessions);
+    const byUpdated = (a: SessionMeta, b: SessionMeta): number =>
+      (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt);
     // 进行中列走稳定排序（持 ref 快照）；最近完成列按完成时刻（completedAt），
-    // 其余列仍按 updatedAt 降序。
-    runningOrderRef.current = stableRunningOrder(runningOrderRef.current, running);
+    // 其余列仍按家族时间戳降序。
+    runningOrderRef.current = stableRunningOrder(runningOrderRef.current, running, familyTimes);
     running.splice(0, running.length, ...runningOrderRef.current);
     inbox.sort(byUpdated);
     interrupted.sort(byUpdated);
     done.sort(byCompletionDesc);
     return { running, inbox, interrupted, done: done.slice(0, 30) };
-  }, [filtered, sending, dispatching]);
+  }, [filtered, sending, dispatching, sessions]);
   // 任一 running 会话的中止请求在途 → 全部停止按钮进入进行中态。
   const stopAllBusy = useMemo(
     () => columns.running.some((s) => cancelling[s.id]),
