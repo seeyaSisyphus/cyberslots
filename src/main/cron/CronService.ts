@@ -64,6 +64,8 @@ export class CronService {
   private readonly running = new Set<string>();
   private readonly changeListeners = new Set<() => void>();
   private readonly runsListeners = new Set<() => void>();
+  /** 启动时自愈出的中断 run 摘要（start() 阶段补发通知后清空）。 */
+  private interruptedRuns: { taskId: string; done: number; total: number; sessionId?: string }[] = [];
 
   constructor(
     private readonly sessions: SessionManager,
@@ -121,6 +123,7 @@ export class CronService {
   start(): void {
     this.timer = setInterval(() => this.tick(), TICK_MS);
     this.timer.unref();
+    this.notifyInterruptedRuns();
   }
 
   stop(): void {
@@ -1201,7 +1204,8 @@ export class CronService {
   }
 
   /** 台账加载：zombie 自愈 —— 上次退出时仍 running 的 run（在途回合随进程
-   *  消失，不可能再收尾）按中断记 error，非终态 item 一并记 error。 */
+   *  消失，不可能再收尾）按中断记 error，非终态 item 一并记 error。中断信息
+   *  暂存 interruptedRuns，由 start() 阶段发通知（构造函数期通知中心未就绪）。 */
   private loadRuns(): void {
     try {
       if (!existsSync(this.runsFile)) return;
@@ -1218,6 +1222,13 @@ export class CronService {
         }
         runRec.status = 'error';
         runRec.endedAt = Date.now();
+        const done = runRec.items.filter((i) => i.status === 'done').length;
+        this.interruptedRuns.push({
+          taskId: runRec.taskId,
+          done,
+          total: runRec.items.length,
+          sessionId: (runRec.items.find((i) => i.status === 'done') ?? runRec.items[0])?.sessionId,
+        });
         reconciled++;
       }
       this.runs = parsed.slice(0, RUNS_CAP);
@@ -1227,6 +1238,26 @@ export class CronService {
       }
     } catch (err) {
       log.error('cron', 'runs load failed', { file: this.runsFile }, err);
+    }
+  }
+
+  /** 启动后补发「运行被退出中断」通知：批量任务常在后台长跑，用户重开程序
+   *  需要知道那次运行停在了哪（已完成 N/M，其余标记中断）。 */
+  private notifyInterruptedRuns(): void {
+    if (!this.interruptedRuns.length) return;
+    const interrupted = this.interruptedRuns.splice(0);
+    if (!this.settings.get().notifications.error) return;
+    for (const z of interrupted) {
+      const task = this.tasks.find((t) => t.id === z.taskId);
+      this.notify(
+        L(`定时任务被中断：${task?.name ?? z.taskId}`, `Scheduled task interrupted: ${task?.name ?? z.taskId}`),
+        L(
+          `程序退出时仍在运行：已完成 ${z.done}/${z.total}，其余 ${z.total - z.done} 项标记为中断。`,
+          `App exited mid-run: ${z.done}/${z.total} done; the other ${z.total - z.done} were marked interrupted.`,
+        ),
+        z.sessionId,
+        'error',
+      );
     }
   }
 }

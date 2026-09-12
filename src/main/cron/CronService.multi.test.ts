@@ -9,6 +9,7 @@ const state = vi.hoisted(() => ({ dir: '' }));
 
 vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 vi.mock('../titleGen', () => ({ generateTitle: vi.fn(async () => '') }));
+vi.mock('../notify', () => ({ notifyWithSession: vi.fn() }));
 vi.mock('../config/engineConfigs', () => ({
   readEngineConfigs: vi.fn(async () => ({
     kimi: { exists: true },
@@ -24,8 +25,10 @@ vi.mock('../config/engineConfigs', () => ({
 
 import { CronService } from './CronService';
 import { readEngineConfigs } from '../config/engineConfigs';
+import { notifyWithSession } from '../notify';
 
 const readEngineConfigsMock = vi.mocked(readEngineConfigs);
+const notifyMock = vi.mocked(notifyWithSession);
 const dirs: string[] = [];
 
 beforeEach(() => {
@@ -33,6 +36,7 @@ beforeEach(() => {
   mkdirSync(join(state.dir, 'logs'), { recursive: true });
   dirs.push(state.dir);
   readEngineConfigsMock.mockClear();
+  notifyMock.mockClear();
 });
 
 afterEach(() => {
@@ -76,6 +80,7 @@ function makeService(opts?: {
   metas?: SessionMeta[];
   busy?: (id: string) => boolean;
   promptImpl?: (id: string) => Promise<void>;
+  notificationsError?: boolean;
 }) {
   const metas = opts?.metas ?? [meta('s1'), meta('s2')];
   const listeners = new Map<string, Set<(e: EngineEvent) => void>>();
@@ -103,7 +108,7 @@ function makeService(opts?: {
     forkToEngine: vi.fn(async (id: string) => metas.find((m) => m.id === id)),
   };
   const settings = {
-    get: vi.fn(() => ({ titleGen: { mode: 'program' }, notifications: { taskComplete: false, error: false } })),
+    get: vi.fn(() => ({ titleGen: { mode: 'program' }, notifications: { taskComplete: false, error: opts?.notificationsError === true } })),
   };
   const svc = new CronService(sessions as never, settings as never);
   return {
@@ -235,6 +240,35 @@ describe('CronService 多目标批量任务', () => {
     (svc as unknown as { tick(): void }).tick();
     expect(svc.listRuns()).toHaveLength(0);
     expect(sessions.prompt).not.toHaveBeenCalled();
+  });
+
+  it('启动自愈中断 run：start() 阶段补发中断通知（含已完成计数）', () => {
+    writeFileSync(
+      join(state.dir, 'cron-runs.json'),
+      JSON.stringify([
+        {
+          id: 'r-zombie',
+          taskId: 't1',
+          firedAt: 1,
+          trigger: 'schedule',
+          status: 'running',
+          items: [
+            { sessionId: 's1', status: 'done' },
+            { sessionId: 's2', status: 'running' },
+          ],
+        },
+      ]),
+    );
+    const { svc } = makeService({ notificationsError: true });
+    svc.save(task({}));
+    svc.start();
+    expect(notifyMock).toHaveBeenCalledTimes(1);
+    const arg = notifyMock.mock.calls[0]![0] as { title: string; body: string; kind: string; sessionId?: string };
+    expect(arg.kind).toBe('error');
+    expect(arg.title).toContain('批量');
+    expect(arg.body).toContain('1/2');
+    expect(arg.sessionId).toBe('s1');
+    svc.stop();
   });
 
   it('台账持久化：上次退出时 running 的 zombie run 按中断自愈为 error', () => {
