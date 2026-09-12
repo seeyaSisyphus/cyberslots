@@ -757,6 +757,12 @@ export type BrowserUseMode = 'managed' | 'everyday' | 'builtin';
  *  background = 不移动鼠标、不抢占焦点：UIA 模式级联 + PostMessage 窗口消息投递。 */
 export type ComputerUseMode = 'foreground' | 'background';
 
+/** 屏幕边缘发光指示范围（settings.controlGlow）：browser / computer use 工具执行
+ *  期间程序窗口四周的品牌色脉冲光晕（渲染层 ControlGlow 覆盖层）。
+ *  off = 完全关闭；browser = 仅浏览器控制时点亮；computer = 仅桌面控制时点亮；
+ *  both = 两种控制源都点亮（默认，保持原有行为）。 */
+export type ControlGlowScope = 'off' | 'browser' | 'computer' | 'both';
+
 /** 桌面萌宠显示模式（settings.pet）：
  *  overlay = 覆盖模式：置顶，可盖在其他程序之上（默认，保持现有行为）；
  *  desktop = 桌面模式：不置顶，只出现在桌面、被打开的程序自然遮挡；
@@ -2132,6 +2138,9 @@ export interface AppSettings {
   /** 满窗降切规则表：达自动压缩阈值且当前模型命中 match 时，
    *  不压缩而是热切到命中 to 的可用模型继续任务。默认内置 k3 256k → k3。 */
   contextFallbackRules: ContextFallbackRule[];
+  /** 并行定时任务的派发并发窗口（同时在途目标数，1–20，缺省 5）；绑定目标
+   *  总数不设限（串行/并行均不限），性能由该窗口保护。 */
+  cronParallelConcurrency?: number;
   notifications: NotificationSettings;
   /** 回合级错误自动重试（无人值守档默认）。 */
   errorRetry: ErrorRetrySettings;
@@ -2209,6 +2218,9 @@ export interface AppSettings {
   /** Computer use 操作模式：foreground = 激活窗口 + 真实键鼠注入（现状默认）；
    *  background = 不移动鼠标、不抢占焦点，经 UIA 模式与窗口消息投递动作。新会话生效。 */
   computerUseMode: ComputerUseMode;
+  /** 屏幕边缘发光指示范围（默认 both = 保持原有行为）：browser / computer use
+   *  工具执行期间程序窗口四周的品牌色光晕，可按控制来源单独关闭。 */
+  controlGlow: ControlGlowScope;
   /** 桌面萌宠显示模式（overlay 置顶覆盖 / desktop 仅桌面 / off 关闭）。 */
   pet: PetMode;
   /** 萌宠窗上次拖动/吸附的位置（绝对屏幕坐标；undefined = 用默认右下角）。 */
@@ -2398,10 +2410,6 @@ export interface RemoteScreencastInputSettings {
 }
 
 // ------------------------------------------------------------ cron tasks
-
-/** 并行定时任务的绑定会话数上限（串行逐个派发不设上限）。主进程 save / 远程 RPC
- *  兜底截断与双端选择器限选共用此值（SSOT）。 */
-export const CRON_PARALLEL_MAX_TARGETS = 50;
 
 export interface CronTask {
   id: string;

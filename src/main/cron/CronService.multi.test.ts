@@ -81,6 +81,7 @@ function makeService(opts?: {
   busy?: (id: string) => boolean;
   promptImpl?: (id: string) => Promise<void>;
   notificationsError?: boolean;
+  parallelConcurrency?: number;
 }) {
   const metas = opts?.metas ?? [meta('s1'), meta('s2')];
   const listeners = new Map<string, Set<(e: EngineEvent) => void>>();
@@ -109,7 +110,7 @@ function makeService(opts?: {
     setModel: vi.fn(async () => undefined),
   };
   const settings = {
-    get: vi.fn(() => ({ titleGen: { mode: 'program' }, notifications: { taskComplete: false, error: opts?.notificationsError === true } })),
+    get: vi.fn(() => ({ titleGen: { mode: 'program' }, notifications: { taskComplete: false, error: opts?.notificationsError === true }, cronParallelConcurrency: opts?.parallelConcurrency })),
   };
   const svc = new CronService(sessions as never, settings as never);
   return {
@@ -166,6 +167,27 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     expect(maxInflight).toBeLessThanOrEqual(5);
     expect(sessions.prompt).toHaveBeenCalledTimes(7);
+    expect(svc.listRuns('t1')[0]!.items.every((i) => i.status === 'done')).toBe(true);
+  });
+
+  it('并行并发窗口尊重设置值：cronParallelConcurrency=3 时在途峰值 ≤3', async () => {
+    const ids = Array.from({ length: 6 }, (_, i) => `s${i + 1}`);
+    let inflight = 0;
+    let maxInflight = 0;
+    const { svc } = makeService({
+      metas: ids.map((id) => meta(id)),
+      parallelConcurrency: 3,
+      promptImpl: async () => {
+        inflight += 1;
+        maxInflight = Math.max(maxInflight, inflight);
+        await new Promise((r) => setTimeout(r, 15));
+        inflight -= 1;
+      },
+    });
+    svc.save(task({ sessionIds: ids }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(maxInflight).toBeLessThanOrEqual(3);
     expect(svc.listRuns('t1')[0]!.items.every((i) => i.status === 'done')).toBe(true);
   });
 
@@ -276,7 +298,7 @@ describe('CronService 多目标批量任务', () => {
     expect(sessions.prompt).not.toHaveBeenCalled();
   });
 
-  it('绑定数上限：串行不截断（60 个全保留），并行兜底截断为 50', () => {
+  it('绑定数不设限：串行/并行 60 个目标均全量保留（机器负载由并发窗口保护）', () => {
     const { svc } = makeService();
     const ids60 = Array.from({ length: 60 }, (_, i) => `s${i + 1}`);
     const bound = (t: CronTask): string[] => [t.sessionId, ...(t.sessionIds ?? [])].filter((x): x is string => !!x);
@@ -285,10 +307,7 @@ describe('CronService 多目标批量任务', () => {
     expect(bound(serial[0]!)).toHaveLength(60);
 
     const parallel = svc.save(task({ serial: undefined, sessionIds: ids60 }));
-    expect(bound(parallel[0]!)).toHaveLength(50);
-    // 截断保持顺序取前 50（规范布局：sessionId 承载首位）。
-    expect(bound(parallel[0]!)[0]).toBe('s1');
-    expect(bound(parallel[0]!).at(-1)).toBe('s50');
+    expect(bound(parallel[0]!)).toHaveLength(60);
   });
 
   it('启动自愈中断 run：start() 阶段补发中断通知（含已完成计数）', () => {

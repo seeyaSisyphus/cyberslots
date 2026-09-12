@@ -9,7 +9,6 @@ import { CalendarClock, Folder, MessageSquare, Mic, Paperclip, Pencil, Play, Plu
 import { useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
-import { CRON_PARALLEL_MAX_TARGETS } from '@shared/types';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
@@ -1145,8 +1144,7 @@ function TaskForm({
               </>
             )}
 
-            {/* 执行方式：并行 / 串行（>1 目标才有意义）；串行时再出失败策略。
-                并行上限 CRON_PARALLEL_MAX_TARGETS：目标超限的串行任务切并行时拦截 toast。 */}
+            {/* 执行方式：并行 / 串行（>1 目标才有意义）；串行时再出失败策略 */}
             {targets.length > 1 && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <div className="flex items-center gap-2">
@@ -1157,13 +1155,7 @@ function TaskForm({
                       { id: 'parallel', label: t('cronExecParallel') },
                       { id: 'serial', label: t('cronExecSerial') },
                     ]}
-                    onChange={(m) => {
-                      if (m !== 'serial' && targets.length > CRON_PARALLEL_MAX_TARGETS) {
-                        showToast(t('cronParallelBlocked', { n: CRON_PARALLEL_MAX_TARGETS, m: targets.length }));
-                        return;
-                      }
-                      onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined });
-                    }}
+                    onChange={(m) => onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined })}
                   />
                 </div>
                 {!!task.serial && (
@@ -1469,7 +1461,6 @@ function TaskForm({
       <SessionPickerSheet
         open={pickerOpen}
         selectedIds={targets}
-        maxSelectable={task.serial ? undefined : CRON_PARALLEL_MAX_TARGETS}
         onClose={() => setPickerOpen(false)}
         onConfirm={(ids) => {
           setPickerOpen(false);

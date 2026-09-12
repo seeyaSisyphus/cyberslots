@@ -239,16 +239,12 @@ function ModalBranchRail({ depth, isLastChild }: { depth: number; isLastChild: b
 export function SessionPickerModal({
   open,
   selectedIds,
-  maxSelectable,
   onConfirm,
   onClose,
 }: {
   open: boolean;
   /** 已在目标列表中的会话（行内打勾置灰，不可取消）。 */
   selectedIds: string[];
-  /** 可选总数上限（含已置灰项；并行任务传 CRON_PARALLEL_MAX_TARGETS，串行不传=不限）。
-   *  达上限后未勾行不可再选，组头/分支全选只补到上限为止。 */
-  maxSelectable?: number;
   /** 确认回调：返回勾选全集（含已置灰项），由父级并表去重。 */
   onConfirm: (ids: string[]) => void;
   onClose: () => void;
@@ -307,14 +303,12 @@ export function SessionPickerModal({
 
   const preselected = new Set(selectedIds);
   const added = [...checked].filter((id) => !preselected.has(id));
-  /** 达上限后新增勾选被拦截（取消已有勾选不受限）。 */
-  const capped = maxSelectable !== undefined && checked.size >= maxSelectable;
   const toggle = (id: string): void => {
     if (preselected.has(id)) return;
     setChecked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
-      else if (maxSelectable === undefined || next.size < maxSelectable) next.add(id);
+      else next.add(id);
       return next;
     });
   };
@@ -328,14 +322,13 @@ export function SessionPickerModal({
       return next;
     });
   };
-  /** 组头全选：非全选 → 勾上组内当前可见的非 preselected 行（上限内能勾多少勾多少）；
-   *  全选 → 移除这些行。 */
+  /** 组头全选：非全选 → 勾上组内当前可见的非 preselected 行；全选 → 移除这些行。 */
   const toggleGroup = (rows: SessionMeta[], allOn: boolean): void => {
     setChecked((prev) => {
       const next = new Set(prev);
       for (const m of rows) {
         if (allOn) next.delete(m.id);
-        else if (maxSelectable === undefined || next.size < maxSelectable) next.add(m.id);
+        else next.add(m.id);
       }
       return next;
     });
@@ -445,22 +438,19 @@ export function SessionPickerModal({
                             const next = new Set(prev);
                             for (const id of branchFamily) {
                               if (allBranchOn) next.delete(id);
-                              else if (maxSelectable === undefined || next.size < maxSelectable) next.add(id);
+                              else next.add(id);
                             }
                             return next;
                           });
                         };
 
-                        // 达上限后未勾行置灰不可选（已勾行可正常取消）。
-                        const blocked = !isPre && !on && capped;
-
                         return (
                           <div
                             key={m.id}
                             onClick={() => toggle(m.id)}
-                            aria-disabled={isPre || blocked}
+                            aria-disabled={isPre}
                             className={`group relative flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left transition ${
-                              isPre || blocked ? 'cursor-not-allowed opacity-50' : 'hover:bg-bg-hover'
+                              isPre ? 'cursor-not-allowed opacity-50' : 'hover:bg-bg-hover'
                             }`}
                             style={{ paddingLeft: `${row.depth * 18 + 8}px` }}
                           >
@@ -545,9 +535,6 @@ export function SessionPickerModal({
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-line px-5 py-3">
-          {maxSelectable !== undefined && capped && (
-            <span className="mr-auto text-[11px] text-warn">{t('cronPickerCapHint', { n: maxSelectable })}</span>
-          )}
           <button onClick={onClose} className="rounded-lg border border-line px-4 py-1.5 text-ui text-ink-soft hover:bg-bg-hover">
             {t('cancel')}
           </button>

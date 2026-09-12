@@ -16,7 +16,7 @@ import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { AppSettings, CronRun, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
-import { CRON_PARALLEL_MAX_TARGETS, ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS } from '@shared/types';
 import {
   isRemoteVisible,
   pathKey,
@@ -1618,13 +1618,12 @@ export class RpcHandler {
       // 手机端只能操作可见会话的绑定任务；归档/隐藏会话由 CronService 兜底。
       requireRemoteSession(this.deps.sessions, sessionId);
     }
-    // 多目标绑定白名单：非空 string 数组、去重；并行上限 CRON_PARALLEL_MAX_TARGETS
-    // （串行不限，与桌面 CronService.save 同口径；存在性/可见性由 CronService
-    // 运行时兜底，run 内按 item 记 skipped）。
-    const dedupedIds = Array.isArray(p.sessionIds)
+    // 多目标绑定白名单：非空 string 数组、去重（绑定总数不设限——机器负载由
+    // 并行派发并发窗口保护；存在性/可见性由 CronService 运行时兜底，run 内按
+    //  item 记 skipped）。
+    const sessionIds = Array.isArray(p.sessionIds)
       ? [...new Set(p.sessionIds.filter((x): x is string => typeof x === 'string' && !!x.trim()))]
       : undefined;
-    const sessionIds = dedupedIds && p.serial !== true ? dedupedIds.slice(0, CRON_PARALLEL_MAX_TARGETS) : dedupedIds;
     const switchEngine =
       typeof p.switchEngine === 'string' && (REMOTE_ENGINE_IDS as string[]).includes(p.switchEngine)
         ? (p.switchEngine as EngineId)

@@ -16,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
-import { CRON_PARALLEL_MAX_TARGETS, ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS } from '@shared/types';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -33,8 +33,10 @@ const TICK_MS = 20_000;
 const RUNS_CAP = 50;
 /** 串行模式等待目标会话空闲的绝对上限。 */
 const IDLE_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
-/** 并行派发的在途并发窗口（槽位空出才派下一个；普通机器扛不住全量并发）。 */
-const PARALLEL_DISPATCH_CONCURRENCY = 5;
+/** 并行派发并发窗口的缺省值与可调范围（settings.cronParallelConcurrency 覆盖缺省）。 */
+const PARALLEL_CONCURRENCY_DEFAULT = 5;
+const PARALLEL_CONCURRENCY_MIN = 1;
+const PARALLEL_CONCURRENCY_MAX = 20;
 
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
  *  在加载时按中断 reconciled）。 */
@@ -170,11 +172,9 @@ export class CronService {
       stopOnError: task.stopOnError === true ? true : undefined,
       switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
     };
-    // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。并行任务上限
-    // CRON_PARALLEL_MAX_TARGETS（双端选择器已限选，此处为兜底截断）；串行逐个
-    // 派发不设上限。
-    const boundIds = this.boundSessionIds(task);
-    this.setBoundSessions(normalized, normalized.serial ? boundIds : boundIds.slice(0, CRON_PARALLEL_MAX_TARGETS));
+    // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。绑定总数
+    // 不设限（串行/并行均不限）——机器负载由并行派发并发窗口保护。
+    this.setBoundSessions(normalized, this.boundSessionIds(task));
     // 已归档会话的定时任务不允许打开调度开关：无论 UI 传入什么，主进程一律
     // 强制 enabled=false（批量任务仅当全部绑定会话都归档；部分归档照常）。
     // 保留原 pausedByArchive 标记 —— 还原归档时只恢复原本因归档而暂停的
@@ -640,14 +640,11 @@ export class CronService {
     });
   }
 
-  /** 并行：item 进入派发（沿用单绑逻辑：空闲直发，busy 排队），但带并发窗口——
-   *  最多 PARALLEL_DISPATCH_CONCURRENCY 个在途，其余原地等槽位；普通机器扛不住
-   *  全量并发（每个在途目标 = 一个引擎进程 + 一条流式连接）。
+  /** 并行：所有 item 立即进入派发竞争（沿用单绑逻辑：空闲直发，busy 排队），
+   *  真实并发由全局信号量窗口收口（acquireParallelSlot）。
    *  drain 循环而非一次 Promise.all——执行中经对账追加的 pending 项在下一轮
    *  捞起（首轮 map 是快照，覆盖不到后到的项）；Node 单线程微任务链保证
-   *  drain 结束到 finalize 之间不会插入对账（upsert 走 IPC 宏任务）。
-   *  窗口实现为 worker 池：shift 取单在单线程下原子，worker 内全程 await 一个
-   *  item 的完整生命周期（fork/排队/回合），槽位即真实并发度。 */
+   *  drain 结束到 finalize 之间不会插入对账（upsert 走 IPC 宏任务）。 */
   private async runItemsParallel(
     task: CronTask,
     runRec: CronRun,
@@ -657,15 +654,38 @@ export class CronService {
     for (;;) {
       const pending = runRec.items.filter((i) => isPending(i));
       if (pending.length === 0) return;
-      const queue = [...pending];
-      const workers = Array.from({ length: Math.min(PARALLEL_DISPATCH_CONCURRENCY, queue.length) }, async () => {
-        for (;;) {
-          const item = queue.shift();
-          if (!item) return;
-          await this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable);
-        }
-      });
-      await Promise.all(workers);
+      await Promise.all(pending.map((item) => this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable)));
+    }
+  }
+
+  /** 并行派发全局信号量：所有并行 run 共享同一组槽位（单服务单例），同时在途
+   *  目标数 = settings.cronParallelConcurrency（缺省 5，1–20）。每个在途目标 =
+   *  一个引擎进程 + 一条流式连接，全量并发对本机内存与 provider 限速都不现实；
+   *  窗口即机器保护，绑定总数因此不设限。等槽的 item 保持 pending 不伪造进度。 */
+  private parallelInFlight = 0;
+  private parallelWaiters: Array<() => void> = [];
+
+  private effectiveParallelConcurrency(): number {
+    const n = Number(this.settings.get().cronParallelConcurrency);
+    if (!Number.isFinite(n)) return PARALLEL_CONCURRENCY_DEFAULT;
+    return Math.min(PARALLEL_CONCURRENCY_MAX, Math.max(PARALLEL_CONCURRENCY_MIN, Math.round(n)));
+  }
+
+  private async acquireParallelSlot(): Promise<void> {
+    if (this.parallelInFlight < this.effectiveParallelConcurrency()) {
+      this.parallelInFlight += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => this.parallelWaiters.push(resolve));
+  }
+
+  private releaseParallelSlot(): void {
+    this.parallelInFlight -= 1;
+    const next = this.parallelWaiters.shift();
+    if (next) {
+      // 名额直接过继给被唤醒者（递增在其恢复前完成，杜绝第三者插队抢槽）。
+      this.parallelInFlight += 1;
+      next();
     }
   }
 
@@ -676,6 +696,7 @@ export class CronService {
     ctl: RunController,
     ensureEngineUsable: () => Promise<boolean>,
   ): Promise<void> {
+    await this.acquireParallelSlot();
     try {
       if (ctl.canceled) {
         ctl.canceledByUser = true;
@@ -713,6 +734,8 @@ export class CronService {
       await this.dispatchToSession(task, runRec, item);
     } catch (err) {
       this.setItem(runRec, item, 'error', { error: errMsg(err) });
+    } finally {
+      this.releaseParallelSlot();
     }
   }
 
