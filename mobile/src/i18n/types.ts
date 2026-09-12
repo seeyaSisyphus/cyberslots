@@ -539,6 +539,8 @@ export interface MobileTranslations {
   cronExecMode: string;
   cronExecParallel: string;
   cronExecSerial: string;
+  cronParallelBlocked: string;
+  cronPickerCapHint: string;
   cronFailPolicy: string;
   cronFailSkip: string;
   cronFailStop: string;

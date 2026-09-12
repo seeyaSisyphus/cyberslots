@@ -16,7 +16,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSyn
 import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
-import { ENGINE_LABELS } from '@shared/types';
+import { CRON_PARALLEL_MAX_TARGETS, ENGINE_LABELS } from '@shared/types';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -33,8 +33,6 @@ const TICK_MS = 20_000;
 const RUNS_CAP = 50;
 /** 串行模式等待目标会话空闲的绝对上限。 */
 const IDLE_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
-/** 会话绑定数上限（与远程 RPC 白名单同口径）。 */
-const MAX_BOUND_SESSIONS = 50;
 
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
  *  在加载时按中断 reconciled）。 */
@@ -170,8 +168,11 @@ export class CronService {
       stopOnError: task.stopOnError === true ? true : undefined,
       switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
     };
-    // 多目标绑定归一：合并去重 + 上限后按规范布局回写（sessionId 首位）。
-    this.setBoundSessions(normalized, this.boundSessionIds(task).slice(0, MAX_BOUND_SESSIONS));
+    // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。并行任务上限
+    // CRON_PARALLEL_MAX_TARGETS（双端选择器已限选，此处为兜底截断）；串行逐个
+    // 派发不设上限。
+    const boundIds = this.boundSessionIds(task);
+    this.setBoundSessions(normalized, normalized.serial ? boundIds : boundIds.slice(0, CRON_PARALLEL_MAX_TARGETS));
     // 已归档会话的定时任务不允许打开调度开关：无论 UI 传入什么，主进程一律
     // 强制 enabled=false（批量任务仅当全部绑定会话都归档；部分归档照常）。
     // 保留原 pausedByArchive 标记 —— 还原归档时只恢复原本因归档而暂停的

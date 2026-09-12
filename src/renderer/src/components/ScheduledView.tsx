@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, Check, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
+import { CRON_PARALLEL_MAX_TARGETS } from '@shared/types';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
@@ -535,6 +536,9 @@ function TaskForm({
   const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
   const setTargets = (ids: string[]): void => onChange({ ...task, sessionId: undefined, sessionIds: ids });
   const [pickerOpen, setPickerOpen] = useState(false);
+  // 串行 → 并行切换拦截反馈：目标超过并行上限时拒绝切换并给出内联提示
+  // （目标减到上限内后提示自动消失，可再行切换）。
+  const [parallelBlocked, setParallelBlocked] = useState(false);
   // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦 ——
   // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
   const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
@@ -862,7 +866,8 @@ function TaskForm({
               </>
             )}
 
-            {/* 执行方式：并行 / 串行（>1 目标才有意义）；串行时再出失败策略 */}
+            {/* 执行方式：并行 / 串行（>1 目标才有意义）；串行时再出失败策略。
+                并行上限 CRON_PARALLEL_MAX_TARGETS：目标超限的串行任务切并行时拦截提示。 */}
             {targets.length > 1 && (
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <div className="flex items-center gap-2">
@@ -874,11 +879,21 @@ function TaskForm({
                       { id: 'parallel', label: t('cronExecParallel') },
                       { id: 'serial', label: t('cronExecSerial') },
                     ]}
-                    onChange={(m) =>
-                      onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined })
-                    }
+                    onChange={(m) => {
+                      if (m !== 'serial' && targets.length > CRON_PARALLEL_MAX_TARGETS) {
+                        setParallelBlocked(true);
+                        return;
+                      }
+                      setParallelBlocked(false);
+                      onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined });
+                    }}
                   />
                 </div>
+                {parallelBlocked && targets.length > CRON_PARALLEL_MAX_TARGETS && (
+                  <span className="text-[11px] text-warn">
+                    {t('cronParallelBlocked', { n: CRON_PARALLEL_MAX_TARGETS, m: targets.length })}
+                  </span>
+                )}
                 {!!task.serial && (
                   <div className="flex items-center gap-2">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFailPolicy')}</span>
@@ -1181,6 +1196,7 @@ function TaskForm({
       <SessionPickerModal
         open={pickerOpen}
         selectedIds={targets}
+        maxSelectable={task.serial ? undefined : CRON_PARALLEL_MAX_TARGETS}
         onClose={() => setPickerOpen(false)}
         onConfirm={(ids) => {
           setPickerOpen(false);

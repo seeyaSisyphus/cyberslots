@@ -255,6 +255,21 @@ describe('CronService 多目标批量任务', () => {
     expect(sessions.prompt).not.toHaveBeenCalled();
   });
 
+  it('绑定数上限：串行不截断（60 个全保留），并行兜底截断为 50', () => {
+    const { svc } = makeService();
+    const ids60 = Array.from({ length: 60 }, (_, i) => `s${i + 1}`);
+    const bound = (t: CronTask): string[] => [t.sessionId, ...(t.sessionIds ?? [])].filter((x): x is string => !!x);
+
+    const serial = svc.save(task({ serial: true, sessionIds: ids60 }));
+    expect(bound(serial[0]!)).toHaveLength(60);
+
+    const parallel = svc.save(task({ serial: undefined, sessionIds: ids60 }));
+    expect(bound(parallel[0]!)).toHaveLength(50);
+    // 截断保持顺序取前 50（规范布局：sessionId 承载首位）。
+    expect(bound(parallel[0]!)[0]).toBe('s1');
+    expect(bound(parallel[0]!).at(-1)).toBe('s50');
+  });
+
   it('启动自愈中断 run：start() 阶段补发中断通知（含已完成计数）', () => {
     writeFileSync(
       join(state.dir, 'cron-runs.json'),

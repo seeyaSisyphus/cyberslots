@@ -107,12 +107,16 @@ function PickerBranchRail({ depth, isLastChild }: { depth: number; isLastChild: 
 export function SessionPickerSheet({
   open,
   selectedIds,
+  maxSelectable,
   onConfirm,
   onClose,
 }: {
   open: boolean;
   /** 已在目标列表中的会话（行内打勾置灰，不可取消）。 */
   selectedIds: string[];
+  /** 可选总数上限（含已置灰项；并行任务传 CRON_PARALLEL_MAX_TARGETS，串行不传=不限）。
+   *  达上限后未勾行不可再选，组头全选只补到上限为止。 */
+  maxSelectable?: number;
   /** 确认回调：返回勾选全集（含已置灰项），由父级并表去重。 */
   onConfirm: (ids: string[]) => void;
   onClose: () => void;
@@ -165,17 +169,21 @@ export function SessionPickerSheet({
 
   const preselected = new Set(selectedIds);
   const added = [...checked].filter((id) => !preselected.has(id));
+  /** 达上限后新增勾选被拦截（取消已有勾选不受限）。 */
+  const capped = maxSelectable !== undefined && checked.size >= maxSelectable;
   const toggle = (id: string): void => {
     if (preselected.has(id)) return;
+    if (!checked.has(id) && capped) return;
     haptics.selection();
     setChecked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
-      else next.add(id);
+      else if (maxSelectable === undefined || next.size < maxSelectable) next.add(id);
       return next;
     });
   };
-  /** 组头全选：非全选 → 勾上组内当前可见的非 preselected 行；全选 → 移除这些行。 */
+  /** 组头全选：非全选 → 勾上组内当前可见的非 preselected 行（上限内能勾多少勾多少）；
+   *  全选 → 移除这些行。 */
   const toggleGroup = (rows: SessionSummary[], allOn: boolean): void => {
     if (rows.length === 0) return;
     haptics.selection();
@@ -183,7 +191,7 @@ export function SessionPickerSheet({
       const next = new Set(prev);
       for (const m of rows) {
         if (allOn) next.delete(m.id);
-        else next.add(m.id);
+        else if (maxSelectable === undefined || next.size < maxSelectable) next.add(m.id);
       }
       return next;
     });
@@ -332,14 +340,16 @@ export function SessionPickerSheet({
                       const isPre = preselected.has(m.id);
                       const on = checked.has(m.id);
                       const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
+                      // 达上限后未勾行置灰不可选（已勾行可正常取消）。
+                      const blocked = !isPre && !on && capped;
 
                       return (
                         <div
                           key={m.id}
                           onClick={() => toggle(m.id)}
-                          aria-disabled={isPre}
+                          aria-disabled={isPre || blocked}
                           className={`relative flex w-full items-center gap-2 rounded-xl py-2 pr-1.5 text-left transition ${
-                            isPre ? 'cursor-not-allowed opacity-50' : 'active:bg-bg-hover'
+                            isPre || blocked ? 'cursor-not-allowed opacity-50' : 'active:bg-bg-hover'
                           }`}
                           style={{
                             paddingLeft: row.depth === 1 ? '22px' : row.depth >= 2 ? '38px' : '6px',
@@ -414,8 +424,11 @@ export function SessionPickerSheet({
         )}
       </div>
 
-      {/* 底部金色通栏主按钮 */}
+      {/* 底部金色通栏主按钮（达上限时上方给出提示） */}
       <div className="shrink-0 px-4 pb-4 pt-2">
+        {maxSelectable !== undefined && capped && (
+          <div className="pb-1.5 text-center text-[11px] text-warn">{t('cronPickerCapHint', { n: maxSelectable })}</div>
+        )}
         <button
           type="button"
           disabled={added.length === 0}

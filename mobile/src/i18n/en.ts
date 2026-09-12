@@ -538,6 +538,8 @@ export const en: MobileTranslations = {
   cronExecMode: 'Execution',
   cronExecParallel: 'Run in parallel',
   cronExecSerial: 'Run sequentially',
+  cronParallelBlocked: 'Parallel runs support at most {n} chats; {m} bound — remove some or stay serial',
+  cronPickerCapHint: 'Parallel runs support at most {n} chats — limit reached',
   cronFailPolicy: 'On failure',
   cronFailSkip: 'Skip & continue',
   cronFailStop: 'Stop on error',

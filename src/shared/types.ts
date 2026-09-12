@@ -2399,6 +2399,10 @@ export interface RemoteScreencastInputSettings {
 
 // ------------------------------------------------------------ cron tasks
 
+/** 并行定时任务的绑定会话数上限（串行逐个派发不设上限）。主进程 save / 远程 RPC
+ *  兜底截断与双端选择器限选共用此值（SSOT）。 */
+export const CRON_PARALLEL_MAX_TARGETS = 50;
+
 export interface CronTask {
   id: string;
   name: string;
