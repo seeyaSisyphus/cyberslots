@@ -263,14 +263,26 @@
 }
 ```
 
+### 3. Markdown 表格全屏溢出防破框与超长文件胶囊列宽均衡（2026-09-11 专项收口）
+
+用户实机反馈：「看这个对话日志，怎么内容区还超出宽度限制了」，截图显示 AI 消息中的文档维护清单表格向右穿透了 `max-w-3xl`（768px，可用宽度 720px）正文与输入框对齐基线，向右多溢出达 92px~200px+。
+
+#### 核心病灶机制
+1. **原生 `display: table` 无法应用 `overflow`**：原 CSS 仅对 `pre` 代码块与 Mermaid 图表挂载了 `overflow-x: auto`，表格未设置 `display: block`，导致其在父级包含块未声明 `overflow: hidden` 时，以自然内容宽度强行向右溢出；
+2. **超长路径 FileChip 霸占列宽**：如 `docs/features/04-features/04-122-git-worktree-isolation-and-safe-merge.md` 长达 71 字符，`FileChip` 虽有内部截断但外层仅有 `max-w-full`，在 auto-layout 表格列宽计算中凭单行 549.5px 最小宽度强行撑满，导致第二列被极端压缩成单字竖排（34.8px），第三列长文本不可拆分折行宽度 249px，三列之和（833.3px）远超容器可用的 720px，最终强行破框；
+3. **收口方案**：
+   - `.md-body table` 挂载 `display: block; width: max-content; max-width: 100%; overflow-x: auto;`：小表格紧凑自适应，大表格横向平滑滚动，死锁在包含块宽度内绝不破框；
+   - `.md-body table .file-chip` 设置 `max-width: 18rem;`（288px）：超长路径优雅截断并保留 hover Tip 完整路径提示与一键在右侧面板打开能力，释放 240px 空间使第二列恢复为 78px 正常双行，第三列舒展至 328px；
+   - 表头 `th` 增加 `background: var(--bg-panel); font-weight: 600; white-space: nowrap;`，强化层级并彻底杜绝表头汉字被挤成单字竖排。
+
 ---
 
 ## 四、 验证与结果
 
 1. **类型与 Hook 守卫**：
-   - 桌面端：`npm run typecheck:web`（含 `hooks-guard` 216 个文件 AST 校验）零错误通过；
+   - 桌面端：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 208 个文件 AST 校验）零错误全通过；
    - 移动端：`npx tsc --noEmit -p mobile/tsconfig.json` 零错误通过。
-2. **实际阅读效果对比**：
-   - 连续 8 行技术论述段落的密集黑色色块消除，行间导轨清晰；
-   - 多级列表项在 $360\text{px}$ 手机屏上横向有效字符数充足，不碎折行；
-   - 桌面端宽屏多列表格在鼠标滑过时行高亮柔和跟随，无串行疲劳感。
+2. **实际排版与尺寸像素级实测**：
+   - **修复前实测**：包含块 768px，`table.width = 834.34px`，向右溢出包含块 +92.34px；第一列 549.5px、第二列 34.8px 单字竖排、第三列 249.0px；
+   - **修复后实测**：包含块 768px，`table.width = 716px`，向右溢出 0px（锁定在可用 720px 内）；第一列 309px 路径自然截断、第二列 77.6px 舒展双行、第三列 328.4px 充裕排版；
+   - 超宽大数据表格在达到 100% 容器边界时自适应内部平滑横向滚动，全端彻底消灭内容区破框截断。

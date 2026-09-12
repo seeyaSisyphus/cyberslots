@@ -545,7 +545,7 @@ export default function WorktreeMergeSheet(props: {
                 className={ghostBtn}
                 style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
               >
-                {acting === 'ai' && <BrandSpinner size={13} color="var(--ink-soft)" />}
+                {acting === 'ai' && <BrandSpinner size={13} color="var(--accent)" />}
                 {t('worktreeMergeAiCommit')}
               </button>
             </div>

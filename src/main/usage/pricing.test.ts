@@ -64,11 +64,20 @@ describe('findPricing', () => {
     expect(findPricing('', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
   });
 
-  it('Kimi 裸名/空格名与 kimi-k3 互认', () => {
+  it('Kimi 裸名/空格名与 kimi-k3 互认，k3-256k 命中半价独立条目', () => {
     expect(findPricing('k3', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
-    expect(findPricing('k3-256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
     expect(findPricing('kimi k3', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
-    expect(findPricing('Kimi K3 256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
+    expect(findPricing('kimi-k3', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
+
+    const k3256 = findPricing('k3-256k', BUILTIN_TABLE_FOR_TEST);
+    expect(k3256?.model).toBe('k3-256k');
+    expect(k3256?.input).toBe(10.0);
+    expect(k3256?.output).toBe(50.0);
+    expect(k3256?.cacheRead).toBe(1.0);
+
+    expect(findPricing('kimi-k3-256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('k3-256k');
+    expect(findPricing('kimi k3 256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('k3-256k');
+    expect(findPricing('Kimi K3 256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('k3-256k');
   });
 
   it('连字符/点号变体等价（claude-opus-4-6 ↔ claude-opus-4.6）', () => {
@@ -163,6 +172,10 @@ describe('pricingTable 合成', () => {
     expect(k3.output).toBe(100);
     expect(k3.cacheRead).toBe(2);
 
+    const k3256 = t.find((e) => e.model === 'k3-256k')!;
+    expect(k3256.input).toBe(10);
+    expect(k3256.output).toBe(50);
+    expect(k3256.cacheRead).toBe(1);
     const glm53 = t.find((e) => e.model === 'glm-5.3')!;
     expect(glm53.input).toBe(8);
     expect(glm53.output).toBe(28);

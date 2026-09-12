@@ -1,12 +1,12 @@
-# 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 路由级状态栏动态色彩同步 · 会话标题栏边框与 Chromium Hairline 消线收口
+# 4.84 手机端 PWA 状态栏与启动屏配色一体化 · 最新版 Chrome 状态栏锁死 Bug 应对与固定纯白收敛 · 会话标题栏边框与 Chromium Hairline 消线收口
 
 ## 1. 概述与背景
 
 用户实操手机端截图反馈视觉割裂与多余边框问题：
 1. **状态栏颜色割裂**：「手机端pwa，手机状态栏的颜色可以控制吗？能做成和pwa一体的颜色吗？不然有割裂感」——手机端 PWA 在 Android standalone 模式下状态栏呈现醒目的亮金色横条，与深色页面背景形成严重视觉色差。
 2. **会话标题栏上下分割线**：「标题header上和下的分割线不要」——会话详情页顶部标题栏带有上下两条分割线，视觉冗余且破坏整体沉浸感。
-3. **多主题切换与多页面状态栏横线接缝（后续追加）**：「图一黑色主题本来顶部没有那个横线，和手机顶部融合的，改成浅色主题，顶部出现分隔线，再改回深色主题，分隔线依然存在」「对话里操作操作，分隔线又没了。怎么彻底消除呢」——在设置页由深色切换到浅色模式后，状态栏与页面顶端交界处出现明显横线；切回深色后依然留有细痕；而在会话页中操作时该横线又自动消失。
-
+3. **多主题切换与多页面状态栏横线接缝（历史迭代）**：「图一黑色主题本来顶部没有那个横线，和手机顶部融合的，改成浅色主题，顶部出现分隔线，再改回深色主题，分隔线依然存在」「对话里操作操作，分隔线又没了。怎么彻底消除呢」——在设置页由深色切换到浅色模式后，状态栏与页面顶端交界处出现明显横线；切回深色后依然留有细痕；而在会话页中操作时该横线又自动消失。
+4. **最新版 Chrome Android PWA 状态栏锁死与变色失效（2026-09-12 追加）**：「chrome最新版有bug，pwa里手机状态栏不跟着pwa设置变色，就是固定颜色。你做成固定白色的，我主要用白色主题」——最新版 Android Chromium / WebAPK 在 standalone 模式下存在忽略后续 DOM 中 `<meta name="theme-color">` 动态变更的宿主 bug，锁死由 `manifest.json` 与首屏 HTML 初始指定的静态固定色。此前实现依赖按路由/主题动态切换 `--bg-canvas` 与 `--bg`，且 `manifest.json` 初始值与预加载脚本写死为深色 `#1b1814`，导致用户在浅色（白色）主题下运行时状态栏被强行锁定为黑色，产生视觉断层。
 ### 根因分析（功能设计遗漏与 Chromium 特性收口）
 
 1. **PWA 状态栏与 Manifest 启动屏配色脱节（功能设计遗漏）**：
@@ -102,30 +102,48 @@
     }, [route.page, effectiveTheme]);
     ```
   - 无论在深色还是浅色模式下，用户切换至设置页、配对页、首页或会话页时，系统状态栏均毫秒级同步为该页顶部的真实底色，彻底消除交界横线接缝。
+
+### ⑤ 最新版 Chrome PWA 状态栏锁死 Bug 应对 · 状态栏固定纯白收敛（2026-09-12 追加）
+
+- **Manifest 与首屏 HTML 固定纯白（`mobile/public/manifest.json` / `mobile/index.html`）**：
+  - `manifest.json` 的 `theme_color` 与 `background_color` 统一更新为 `#ffffff`，确保 Android Chromium 在安装 WebAPK 与冷启动时，原生系统窗口框架与状态栏固定锚定为纯白色，彻底规避深色底色在白色主题下的黑条断层；
+  - `index.html` 移除 `(prefers-color-scheme: dark)` 媒体查询选择器，收敛为单条静态 `<meta name="theme-color" content="#ffffff" />`，`<meta name="apple-mobile-web-app-status-bar-style">` 置为 `default`（白底黑字）；
+  - `index.html` 首屏 pre-paint 脚本中默认 theme 调整为 `'light'`，且 meta 标签染色固定写入 `#ffffff`。
+- **状态栏染色函数固定纯白防锁死（`mobile/src/theme/index.ts`）**：
+  - 导出 `FIXED_STATUS_BAR_COLOR = '#ffffff'`；
+  - `setStatusBarThemeColor` 无论入参为何，均无条件将 DOM 所有 `meta[name="theme-color"]` 写为 `#ffffff`，彻底规避动态变色被 Chromium 误判或忽略；
+  - `getInitialTheme()` 默认后备主题调整为 `'light'`，`applyThemeToDOM` 统一调用白色状态栏染色。
+- **路由联动 Effect 收敛（`mobile/src/App.tsx`）**：
+  - 移除原先路由切换时提取 `--bg-canvas` / `--bg` 的动态计算逻辑，统一收敛为调用 `setStatusBarThemeColor('#ffffff')`。
+- **自动化测试断言更新（`mobile/src/theme/index.test.ts`）**：
+  - 更新测试用例，覆盖深/浅色模式与 standalone 模式下状态栏始终锁定 `#ffffff` 的行为。
+- **启动屏状态栏下沿系统阴影定性分析**：
+  - 用户反馈白底启动屏刘海区域下方出现浅灰横条；经像素级采样分析，y≈108~130 区域为 RGB 213~255 的柔和过渡灰度，系 Android/MIUI SystemUI 原生渲染器为白底系统状态栏绘制的投射阴影（在旧版深色启动屏下隐形），非网页边框或分割线；启动屏由系统及 Chromium 外壳托管，网页层无字段可干预，待后续 Chromium 全量启用 edge-to-edge 边到边沉浸模式（状态栏全透明透明化）后该系统条带将自愈消失。
 ---
 
 ## 3. 部署与交付验证
 
-1. **前端构建**：
-   - 运行 `npm run build`（`tsc -p tsconfig.json && vite build`），全模块类型检查通过并产出精简 bundle。
+1. **前端构建与单元测试**：
+   - 运行 `npm run build:mobile`，构建输出 `mobile/dist` 正常且产物 manifest 与 HTML 均含 `#ffffff`；
+   - 运行 `npx vitest run mobile/src/theme/index.test.ts`，5 套单测用例 100% PASS（覆盖深浅色主题模式及 standalone 模式下状态栏锁定白色断言）。
 2. **VPS 生产环境部署**：
-   - 打包 `dist` 产物并通过 SSH 部署至中继服务器 `/opt/relay/mobile/`，重设权限并由 Caddy 提供 HTTPS 静态托管。
+   - 打包 `dist` 产物并通过 SSH 部署至中继服务器 `/opt/relay/mobile/`，由 Caddy 提供 HTTPS 静态托管。
 3. **线上验证**：
-   - `curl -s https://<VPS_IP>.sslip.io/manifest.json | grep theme_color` → 返回 `"theme_color": "#1b1814"`。
-   - `curl -s https://<VPS_IP>.sslip.io/ | grep theme-color` → 返回 `<meta name="theme-color" content="#1b1814" />`。
-   - 移动端 PWA 下拉刷新后，状态栏呈现无缝深色一体化，会话页 header 边框干净利落。
+   - `curl -s https://<VPS_IP>.sslip.io/manifest.json | grep -E "theme_color|background_color"` → 返回 `"theme_color": "#ffffff"`, `"background_color": "#ffffff"`。
+   - `curl -s https://<VPS_IP>.sslip.io/ | grep theme-color` → 返回 `<meta name="theme-color" content="#ffffff" />`。
+   - 移动端 PWA 完整卸载重装后，状态栏与刘海区域固定呈现无缝纯白，浅色主题下电量与时间图标对比清晰，彻底消除黑条与遮挡问题。
 
----
 
 ## 4. 关键改动文件清单
 
-- `mobile/index.html` — `theme-color` meta 标签更新
-- `mobile/public/manifest.json` — `theme_color` 与 `background_color` 统一更新为 `#1b1814`
-- `mobile/src/theme/index.ts` — 抽出 `setStatusBarThemeColor` 供全应用动态设置状态栏主题色
-- `mobile/src/App.tsx` — 新增路由与主题联动的状态栏动态同步 effect（设置/配对页 `--bg-canvas`，首页/会话页 `--bg`）
+- `mobile/index.html` — `theme-color` meta 标签固定纯白 `#ffffff`，默认模式 light
+- `mobile/public/manifest.json` — `theme_color` 与 `background_color` 统一更新为 `#ffffff`
+- `mobile/src/theme/index.ts` — 导出 `FIXED_STATUS_BAR_COLOR`，`setStatusBarThemeColor` 全局强制纯白，默认主题 light
+- `mobile/src/theme/index.test.ts` — 状态栏单测断言固定纯白行为
+- `mobile/src/App.tsx` — 路由与主题状态栏 effect 收敛为固定调用纯白
 - `mobile/src/pages/SessionPage.tsx` — 移除 header 顶栏 `borderBottom` 下边框
 - `mobile/src/styles/index.css` — `html` 显式设置 `background: var(--bg)` 消除 Chromium 状态栏 hairline
-- `AGENTS.md` — 沉淀移动端一体化规范第 5 条「状态栏顶色一体化」
+- `AGENTS.md` — 更新移动端一体化规范第 5 条为「状态栏固定纯白防锁死规范」
 ---
 
 > [← 返回总览](../index.md)

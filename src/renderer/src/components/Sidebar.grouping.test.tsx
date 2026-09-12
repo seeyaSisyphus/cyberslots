@@ -271,7 +271,7 @@ describe('RowIndicator · 引擎启动态不显示任何图标（防误判未读
 });
 
 describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
-  it('展示工作区名称、目录数量及各个目录的项目名和物理路径', async () => {
+  it('展示各个目录的项目名、物理路径及默认目录标识，不展示冗余的工作区名称', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -287,8 +287,9 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
       root.render(<WorkspaceFoldersTip workspace={sampleWs} />);
     });
 
-    expect(host.textContent).toContain('Alpha Workspace');
-    expect(host.textContent).toContain('2 个目录');
+    // 鼠标停留在工作区行时，Tip 中不再重复展示工作区名称与目录数量
+    expect(host.textContent).not.toContain('Alpha Workspace');
+    expect(host.textContent).not.toContain('2 个目录');
     // 包含两个目录的叶子名称与完整路径
     expect(host.textContent).toContain('frontend');
     expect(host.textContent).toContain('C:\\projects\\frontend');
@@ -296,6 +297,11 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     expect(host.textContent).toContain('D:\\repos\\backend');
     // 首个目录展示「默认」标签
     expect(host.textContent).toMatch(/默认|Default/);
+    // 宽度自适应内容：具有 w-max 与 min/max 约束，杜绝死板固定宽度 w-[280px] 导致右侧留白
+    const tipEl = host.firstElementChild as HTMLElement;
+    expect(tipEl.className).toContain('w-max');
+    expect(tipEl.className).toContain('max-w-[360px]');
+    expect(tipEl.className).not.toContain('w-[280px]');
 
     await act(async () => {
       root.unmount();
@@ -303,7 +309,7 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     host.remove();
   });
 
-  it('当工作区无目录时展示空目录提示', async () => {
+  it('当工作区无目录时展示空目录提示，不展示冗余工作区名称', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -319,13 +325,50 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
       root.render(<WorkspaceFoldersTip workspace={emptyWs} />);
     });
 
-    expect(host.textContent).toContain('Empty Workspace');
-    expect(host.textContent).toContain('0 个目录');
+    expect(host.textContent).not.toContain('Empty Workspace');
+    expect(host.textContent).not.toContain('0 个目录');
     expect(host.textContent).toMatch(/暂无包含目录|No folders/);
+    // 空状态同样采用自适应紧凑容器，杜绝硬编码 w-[240px]
+    const emptyEl = host.firstElementChild as HTMLElement;
+    expect(emptyEl.className).toContain('min-w-[120px]');
+    expect(emptyEl.className).not.toContain('w-[240px]');
 
     await act(async () => {
       root.unmount();
     });
     host.remove();
+  });
+});
+
+describe('applyFilter · 家族时间戳冒泡排序（展示时间与排序解耦）', () => {
+  it('父会话按家族最大时间参与排序：不可见 sidechat 子孙的活动把父行顶到最前', () => {
+    // 父自身很久没动（updatedAt=10），普通会话新（=50）；
+    // 父名下有一个不展示的 sidechat 子会话（=90）。
+    const parent = meta('p', { updatedAt: 10 });
+    const chat = meta('c', { updatedAt: 50 });
+    const sidechat = meta('sc', { parentId: 'p', sidechat: true, updatedAt: 90 });
+
+    // 展示集只有 parent/chat（sidechat 被视作不入侧栏成员）；家族宇宙传全量。
+    const out = applyFilter([parent, chat], DEFAULT_FILTER, {}, [parent, chat, sidechat]);
+
+    expect(out.map((s) => s.id)).toEqual(['p', 'c']);
+    // 父自身的展示时间不被物理改写（仍是自己的真实活动时间）。
+    expect(out.find((s) => s.id === 'p')!.updatedAt).toBe(10);
+  });
+
+  it('缺省家族宇宙时按展示集自身时间排序（单测/无隐藏子孙场景）', () => {
+    const parent = meta('p', { updatedAt: 10 });
+    const chat = meta('c', { updatedAt: 50 });
+    const out = applyFilter([parent, chat], DEFAULT_FILTER, {});
+
+    expect(out.map((s) => s.id)).toEqual(['c', 'p']);
+  });
+
+  it('created 排序分支不受家族时间戳影响', () => {
+    const parent = meta('p', { updatedAt: 90, createdAt: 1 });
+    const chat = meta('c', { updatedAt: 10, createdAt: 5 });
+    const out = applyFilter([parent, chat], { ...DEFAULT_FILTER, sort: 'created' }, {});
+
+    expect(out.map((s) => s.id)).toEqual(['c', 'p']);
   });
 });

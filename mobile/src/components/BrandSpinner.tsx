@@ -49,13 +49,15 @@ export function BrandSpinner({
     const angle = (-90 + i * 120) * (Math.PI / 180);
     return { x: cx + r * Math.cos(angle), y: cx + r * Math.sin(angle) };
   });
+  // 默认使用品牌主题色 var(--accent)；若 className 中显式声明了 text-* 颜色类则走 currentColor；支持显式 color 属性覆盖。
+  const resolvedFill = color ?? (/\btext-/.test(className) ? 'currentColor' : 'var(--accent)');
 
   return (
     <svg
       width={size}
       height={size}
       viewBox="0 0 24 24"
-      fill={color ?? 'currentColor'}
+      fill={resolvedFill}
       className={`shrink-0 self-center ${className}`.trim()}
       aria-label="loading"
     >

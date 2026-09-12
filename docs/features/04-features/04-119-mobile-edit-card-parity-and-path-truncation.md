@@ -39,7 +39,7 @@
   - 边框圆角矩形卡（`overflow-hidden rounded-lg border bg-bg-panel/60`）；
   - 左侧展示 `FileTypeIcon`，中间以 `min-w-0 flex-1 truncate font-mono text-ink` 展示提取后的纯文件名（如 `remoteService.ts`），杜绝长路径撑爆卡面；
 - **状态流光与行数变更徽章**：
-  - 执行态展示中性墨流光 `Generating…`（`activity-text`）与 `card-sweep` 底缘扫描线；
+  - 执行态展示柔焦微金描边与底衬（`border-accent/25 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]`）、右侧 12px `BrandSpinner` 品牌星芒脉冲与中性墨流光 `Generating…`（`activity-text`）（已在 4.130 消除底边 `card-sweep` 重影线）；
   - 预览态展示琥珀色 `Preview` 标签；
   - 完成态通过 `changeCounts`（优先使用引擎 additions/deletions，缺省从 patch 或 diff 行级 LCS 推算）呈现 `+N`（绿色 `text-ok`）与 `−N`（红色 `text-err`），右侧紧跟 `A / M / D` 变更性质徽章；
 - **卡内 Diff/Patch 手风琴展开**：
@@ -54,8 +54,7 @@
 
 - **动词表扩充**：`TOOL_VERBS` 增加 `[/edit|patch/, 'Edited']` 与 `[/write/, 'Wrote']`；
 - **对象位路径清洗**：`toolLabel` 自动从 `locations`、`diff.path` 或 `title` 中剔除 `edit/write/patch/read` 前缀与目录路径，提取纯文件名作为 `object`；
-- **ToolLine 截断保护**：`ToolLine` 中 `verb` span 替换 `shrink-0` 为 `min-w-0 max-w-[240px] truncate`，彻底防止未知长标题推跑折叠箭头。
-
+- **ToolLine 动词与对象截断分工收口（2026-09-12 纠偏演进）**：此前曾将 `ToolLine` 中 `verb` span 替换为 `min-w-0 max-w-[240px] truncate`，导致当对象位非常长时，Flexbox 等比收缩无 `shrink-0` 的动词，把谓词硬生生压缩打上省略号（如 `Searc...`）；2026-09-12 精准收口分流：`hasObject = !!object && object !== verb`，存在独立对象时动词恒定 `shrink-0`（绝不压缩、绝不省略），对象位独占 `min-w-0 truncate` 吸收变长内容；仅无独立对象时动词才作为长文本挂载 `min-w-0 truncate` 防撑宽单行。
 ---
 
 ## 3. 研发规范沉淀（`AGENTS.md`）

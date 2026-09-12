@@ -108,15 +108,20 @@ export class BuiltinBrowserHost implements BuiltinBrowserHostLike {
   agentMountZeroBounds(sessionId: string, tabId: string): void {
     this.webBrowser?.agentMountZeroBounds(sessionId, tabId);
   }
+
+  /** 后台 agent tab 虚拟布局视口（保持 0×0 不可见，页面按正常桌面视口布局）。 */
+  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void {
+    this.webBrowser?.agentSetBackgroundViewport(sessionId, tabId, width, height);
+  }
   /** 活动 tab view bounds 非零判定（面板未展开 = renderer 惰性 = CDP 挂死，见
    *  WebBrowserService.agentViewReady）。 */
   agentViewReady(sessionId: string): boolean {
     return this.webBrowser?.agentViewReady(sessionId) ?? false;
   }
 
-  /** 请求渲染层展开「网页」面板（agent browser use 自动展开视图）。 */
-  requestAgentPanel(sessionId: string): void {
-    this.webBrowser?.agentRequestPanel(sessionId);
+  /** 订阅「视图变可见」一次性通知（WebBrowserService bounds 零→非零时兑现）。 */
+  onAgentViewReady(sessionId: string, cb: () => void): () => void {
+    return this.webBrowser?.onAgentViewReady(sessionId, cb) ?? (() => undefined);
   }
 }
 

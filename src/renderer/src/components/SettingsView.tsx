@@ -1704,7 +1704,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
         {/* 新增弹窗（见下方 portal）；这里不再行内渲染 */}
         {table === null ? (
           <div className="flex items-center gap-2 px-4 py-4 text-ui text-ink-faint">
-            <BrandSpinner size={13} /> …
+            <BrandSpinner size={13} color="var(--accent)" /> …
           </div>
         ) : sorted.length === 0 ? (
           <div className="px-4 py-4 text-ui text-ink-faint">—</div>
@@ -2395,7 +2395,7 @@ function DataDirCard(): JSX.Element {
           disabled={busy}
           className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
         >
-          {busy ? <BrandSpinner size={12} /> : t('dataDirPick')}
+          {busy ? <BrandSpinner size={12} color="var(--accent)" /> : t('dataDirPick')}
         </button>
         <button
           onClick={() => void beginSwitch('')}
@@ -2449,7 +2449,7 @@ function DataDirCard(): JSX.Element {
                     disabled={removing}
                     className="flex items-center gap-2 rounded-lg bg-err px-3 py-1.5 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
                   >
-                    {removing ? <BrandSpinner size={12} /> : <Trash2 size={13} className="self-center" />}
+                    {removing ? <BrandSpinner size={12} color="#fff" /> : <Trash2 size={13} className="self-center" />}
                     {t('dataDirMigrateDoneRemove')}
                   </button>
                 </div>
@@ -2493,7 +2493,7 @@ function DataDirCard(): JSX.Element {
                   <div className="mt-4">
                     <div className="flex items-baseline gap-2">
                       <span className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
-                        <BrandSpinner size={13} />
+                        <BrandSpinner size={13} color="var(--accent)" />
                         {t('dataDirMigrating')}
                       </span>
                       <span className="flex-1" />
@@ -2638,7 +2638,7 @@ function StorageUsageCard(): JSX.Element {
         <span className="flex-1" />
         {scanning && (
           <span className="self-center">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           </span>
         )}
         <button onClick={() => load(true)} disabled={scanning || acting !== null} className={actionBtn}>
@@ -2648,7 +2648,7 @@ function StorageUsageCard(): JSX.Element {
       <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('storageUsageHint')}</div>
       {!usage && scanning && (
         <div className="flex items-center gap-2 py-1.5 text-[11px] text-ink-faint">
-          <BrandSpinner size={12} /> {t('storageScanning')}
+          <BrandSpinner size={12} color="var(--accent)" /> {t('storageScanning')}
         </div>
       )}
       {usage && usage.total > 0 && (
@@ -2677,10 +2677,10 @@ function StorageUsageCard(): JSX.Element {
                 {c.id === 'shadow' && (
                   <span className="flex shrink-0 items-center gap-1.5 self-center">
                     <button onClick={() => void run('clean')} disabled={acting !== null} className={actionBtn}>
-                      {acting === 'clean' ? <BrandSpinner size={11} /> : t('storageShadowClean')}
+                      {acting === 'clean' ? <BrandSpinner size={11} color="var(--accent)" /> : t('storageShadowClean')}
                     </button>
                     <button onClick={() => void run('gc')} disabled={acting !== null} className={actionBtn}>
-                      {acting === 'gc' ? <BrandSpinner size={11} /> : t('storageShadowGc')}
+                      {acting === 'gc' ? <BrandSpinner size={11} color="var(--accent)" /> : t('storageShadowGc')}
                     </button>
                   </span>
                 )}
@@ -2815,7 +2815,7 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
                   <span className="block truncate text-[11px] leading-5 text-ink-faint">{t(engineHintKey(id))}</span>
                 </span>
                 {installed === undefined ? (
-                  <BrandSpinner size={12} />
+                  <BrandSpinner size={12} color="var(--accent)" />
                 ) : (
                   <span className={`shrink-0 rounded-md px-1.5 text-[10px] ${installed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
                     {installed ? `${t('setInstalled')}${version ? ` ${version}` : ''}` : t('engineNotInstalled')}
@@ -2928,7 +2928,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         <FileLock2 size={15} className="mt-0.5 shrink-0 text-ink-faint" />
         <p className="text-[12px] leading-5 text-ink-faint">{t('modelsReadonlyHint')}</p>
         <button title={t('cfgReload')} onClick={() => reload(true)} disabled={reloadBusy} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:hover:bg-transparent">
-          {reloadBusy ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+          {reloadBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
         </button>
       </div>
 
@@ -3258,7 +3258,7 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
               disabled={catalogBusy}
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
             >
-              {catalogBusy && <BrandSpinner size={12} />}
+              {catalogBusy && <BrandSpinner size={12} color="var(--accent)" />}
               {t('ocLoadModels')}
             </button>
           )}
@@ -3330,7 +3330,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
                     disabled={catalogBusy}
                     className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
                   >
-                    {catalogBusy && <BrandSpinner size={11} />}
+                    {catalogBusy && <BrandSpinner size={11} color="var(--accent)" />}
                     {t('ompRefetch')}
                   </button>
                 </div>
@@ -3343,7 +3343,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
               disabled={catalogBusy}
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
             >
-              {catalogBusy && <BrandSpinner size={12} />}
+              {catalogBusy && <BrandSpinner size={12} color="var(--accent)" />}
               {t('ompLoadCatalog')}
             </button>
           )}
@@ -3706,7 +3706,7 @@ function AntigravityAccountsCard(): JSX.Element {
           onClick={() => loadQuota(true)}
           className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
-          {quotaBusy ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+          {quotaBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
         </button>
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">
@@ -4538,7 +4538,7 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
           const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
           const mOpts = modelOptions(d.engine);
           const effOpts = effortOptions(d.engine, d.modelId);
-          // dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱，只读角色约束不住）。
+          // dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）。
           const dshBlocked = role !== 'builder';
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">

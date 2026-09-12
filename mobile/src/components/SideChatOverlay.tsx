@@ -974,7 +974,7 @@ export default function SideChatOverlay({
           aria-label={t('sidechatDelete')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-err"
         >
-          {deleting ? <BrandSpinner size={14} /> : <Trash2 size={16} />}
+          {deleting ? <BrandSpinner size={14} color="var(--err)" /> : <Trash2 size={16} />}
         </button>
       </div>
 
@@ -1217,7 +1217,7 @@ export default function SideChatOverlay({
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                 style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
               >
-                {stopping ? <BrandSpinner size={14} /> : <Ic name="stop" size={13} />}
+                {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={13} />}
               </button>
             ) : (
               <button

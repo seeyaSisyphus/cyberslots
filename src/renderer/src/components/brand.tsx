@@ -12,6 +12,7 @@ import { useId } from 'react';
 
 interface BrandProps {
   size?: number;
+  color?: string;
   className?: string;
 }
 
@@ -78,7 +79,7 @@ if (typeof document !== 'undefined') {
   );
 }
 
-export function BrandSpinner({ size = 14, className = '', spinning = true }: BrandProps & { spinning?: boolean }): JSX.Element {
+export function BrandSpinner({ size = 14, color, className = '', spinning = true }: BrandProps & { spinning?: boolean }): JSX.Element {
   // 固定错峰 delay（配合上方 startTime 钉零实现全实例同相）；
   // 平移必须放外层 g：动画的 CSS transform 会覆盖 path 自身的 SVG transform 属性，
   // 若同层则 translate 被 scale/rotate 顶掉，星芒全部掉回左上角原点
@@ -92,8 +93,10 @@ export function BrandSpinner({ size = 14, className = '', spinning = true }: Bra
     const angle = (-90 + i * 120) * (Math.PI / 180);
     return { x: cx + r * Math.cos(angle), y: cx + r * Math.sin(angle) };
   });
+  // 默认使用品牌主题色 var(--accent)；若 className 中显式声明了 text-* 颜色类则走 currentColor；支持显式 color 覆盖。
+  const resolvedFill = color ?? (/\btext-/.test(className) ? 'currentColor' : 'var(--accent)');
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="currentColor" className={className} aria-hidden>
+    <svg width={size} height={size} viewBox="0 0 24 24" fill={resolvedFill} className={className} aria-hidden>
       {points.map((p, i) => (
         <g key={i} transform={`translate(${p.x} ${p.y})`}>
           <path d={starPath(starR)} className={spinning ? 'brand-sparkle' : undefined} style={spinning ? { animationDelay: delays[i] } : undefined} />

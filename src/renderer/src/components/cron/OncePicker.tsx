@@ -1,9 +1,10 @@
 /**
  * OncePicker — 一次性任务的「执行时间」选择器：快捷 chips（1 小时后 /
  * 3 小时后 / 明早 9:00）+ 主题化迷你月历（过去日期禁用，替代原生
- * <input type="date"> 的 OS 绘制弹层）+ 复用 TimePanel 选时分 +
- * 「执行后」去向（自动停用留档 / 自动删除）。底部实时摘要
- * （describeOnce + 倒计时 / 过期警示）。
+ * <input type="date"> 的 OS 绘制弹层）+ 复用 TimePanel 选时分。
+ * 底部实时摘要（describeOnce + 倒计时 / 过期警示）。
+ * 「执行后去向」（onceAfter）不在本组件内 —— 由 TaskForm 的滑动胶囊统一承载
+ * （手动 / 一次性两档触发计划共用同一控件）。
  *
  * 受控组件：value 为毫秒时间戳（外部真源 CronTask.onceAt），本组件把
  * 用户操作实时转成新时间戳经 onChange 回写。
@@ -40,16 +41,12 @@ function sameDay(a: number, b: number): boolean {
 
 export function OncePicker({
   value,
-  after,
   onChange,
-  onAfterChange,
   lang,
   warnPast = true,
 }: {
   value: number | undefined;
-  after: 'disable' | 'delete';
   onChange: (ts: number) => void;
-  onAfterChange: (a: 'disable' | 'delete') => void;
   lang: 'zh' | 'en';
   /** 过期时间是否给警示（编辑已触发的停用任务时是历史时刻，不算误配）。 */
   warnPast?: boolean;
@@ -125,17 +122,6 @@ export function OncePicker({
             {two(curDate.getHours())}:{two(curDate.getMinutes())}
           </button>
         </Tip>
-        <label className="ml-auto flex items-center gap-1.5 text-[12px] text-ink-faint">
-          <span className="shrink-0">{t('cronOnceAfter')}</span>
-          <select
-            value={after}
-            onChange={(e) => onAfterChange(e.target.value === 'delete' ? 'delete' : 'disable')}
-            className="rounded-lg border border-line bg-bg-input px-1.5 py-1 text-[12px] text-ink outline-none focus:border-accent"
-          >
-            <option value="disable">{t('cronOnceAfterDisable')}</option>
-            <option value="delete">{t('cronOnceAfterDelete')}</option>
-          </select>
-        </label>
         {panel === 'date' && (
           <DatePanel value={cur} lang={lang} onPick={(ts) => { setDay(ts); setPanel(null); }} onClose={() => setPanel(null)} />
         )}

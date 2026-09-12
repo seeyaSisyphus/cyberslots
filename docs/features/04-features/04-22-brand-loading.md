@@ -30,5 +30,15 @@
     - **④ 桌面端同构对齐（`src/renderer/src/components/MessageList.tsx`）**：`ActivityIndicator` 与 `VisionIndicator` 内的 `BrandSpinner` 补齐 `text-accent` 样式类；
     - **⑤ 规范沉淀与测试验证**：在 `AGENTS.md` 与 `.qoder/rules/brand-loading.md` 沉淀 BrandSpinner 颜色绑定规范；单元测试 `TurnParts.edit.test.tsx` 与 `BrandSpinner.test.tsx` 新增断言守护。
 - 实现：`brand.tsx`（三组件）+ `styles/index.css`（brand-jackpot-1/2/3 等 keyframes）+ `.dev/brand-motion-preview.html`（动效调参预览页）；规范 `AGENTS.md` / `.qoder/rules/brand-loading.md`
+- **BrandSpinner 品牌主体色全链路绑定与浅色模式墨色发黑收口（2026-09-11，视觉规范收口，详见 §4.143）**：针对移动端浅色模式下 `BrandSpinner` 默认继承 `currentColor` 导致三颗 AI 星芒呈现为脏黑灰点的问题，实施全应用 32 处调用点地毯式清扫：① 对话流底在途状态（Working…/派发中/排队中）及活动窗内部（Running/Exploring/Generating…）显式注入 `color="var(--accent)"`；② 顶栏画面观测/定时任务/斜杠菜单/语音输入等行条与浮层在途动画统一对齐 `var(--accent)`；③ ArchivePage/SettingsPage/RacePage 页面级大占位统一绑定 `var(--brand-star)` 香槟金；④ 桌面端 `MessageList` 补齐 `text-accent` 容器类保证跨端 100% 同构；⑤ 研发规范在 `AGENTS.md` 明确固化 BrandSpinner 颜色绑定契约。
+- **浅色模式文字双层流光显眼度优化与移动端拉满档流光同构（2026-09-11，视觉规范收口，Commit `1279200`）**：
+  - **桌面端流光参数升级（`src/renderer/src/styles/index.css`）**：浅色与纯白模式下 `--shimmer-hi` 解禁统一对齐主墨色 `var(--ink)`；文字流光波形由原 16% 窄尖峰升级为 15%~85% 钟形多级羽化宽波（在 36% 与 64% 处以 `color-mix(in srgb, var(--shimmer-hi) 65%, transparent)` 双翼过渡），彻底消除窄尖峰的刺眼闪黑感并在白底拉开高对比度；动画周期由 3.6s 收敛至 2.6s，消除文本离屏死寂期；
+  - **移动端拉满档流光同构（`mobile/src/styles/index.css` / `SessionToolbar.tsx`）**：将 `.effort-max-label` 纳入移动端 `.activity-text` 双层流光共享选择器组（底层墨色保 LCD 抗锯齿，`::after` 带 `data-text` 走遮罩流光）；`SessionToolbar.tsx` 中 `EffortPicker` 与 `ModelEffortPicker` 补齐 `data-text` 属性并清理冲突样式，使移动端最高思考档位与桌面端同构呈现优雅的深墨色流光。
 
+- **移动端用量统计与会话整页等待升级 BrandHero（2026-09-12，品牌动效与跨端体验收口）**：
+  - **问题与根因**：移动端在用量统计页（`UsageStatsTab.tsx`）初次拉取数据及会话详情页（`SessionPage.tsx`）冷启动/重连握手期（`!listLoaded` / `!session`），此前使用了放大至 `size={32}` 的 `BrandSpinner`。在宽高 $\ge 300\text{px} \times 60\text{px}$ 的整屏容器内，三颗放大星芒显得格外单薄空旷，且与桌面端 `UsageView`（使用 `BrandHero size={56}` 占位）及移动端 `HomePage` 首屏（`BrandHero size={56}`）同构等待脱节，属于 Lv2 大场面动效规划遗漏。
+  - **收口改动**：
+    - **① 用量统计面板等待升级（`mobile/src/components/UsageStatsTab.tsx`）**：将 `!data && loading` 处的等待态替换为 `<div className="hero-in"><BrandHero size={56} /></div>`，搭配 `.hero-in` 错峰入场（拉霸机先就位，文案 120ms 后上浮），消除全屏大空白下的空旷感，与桌面端 `UsageView` 形成同构；
+    - **② 会话详情页整页冷启动等待升级（`mobile/src/pages/SessionPage.tsx`）**：在列表尚未就绪（`!listLoaded`，F5 直达/断线重连）与会话数据在途（`!session`）时，同样统一升级为 `BrandHero size={56}` + `.hero-in` 动效，与移动端首页首屏连接建立保持 100% 体验一致；
+    - **③ 短耗时瞬态拉取保持克制**：会话内空引导保持已有的 `BrandHero size={64}`，而切入会话时的毫秒级本地消息尾部拉取（`!tailLoaded`）坚决保留轻量指示，杜绝数十毫秒瞬态请求将 3.2s 长周期拉霸动效腰斩导致的界面跳变闪烁。
 > [← 返回总览](../index.md)

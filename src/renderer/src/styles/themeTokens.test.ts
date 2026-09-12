@@ -1,0 +1,81 @@
+// @vitest-environment node
+/**
+ * 主题语义色 token 完备性守卫（桌面 + 手机）
+ *
+ * 背景：Tailwind 的 text-warn / bg-warn/10 / border-warn 等类编译为 var(--warn)
+ * （透明档为 color-mix(in srgb, var(--warn) N%, transparent)）。CSS 变量缺失时整条
+ * 声明按「保证无效值」处理并静默失效 —— 前景退化成继承墨色、背景退化成透明、
+ * 色条不绘制：页面不报错、不告警，只是「警示色不见了」。2026-09 浅色肤曾漏掉
+ * --warn，导致审批、敏感数据、合流冲突、上下文水位、cron 告警等警示类 UI 在
+ * 浅色模式下事实上全部无色。
+ *
+ * 本守卫静态解析每个皮肤实际生效的变量集合，要求语义色一应俱全；新增皮肤或
+ * 重整 token 时漏定义即红。
+ *
+ * 2026-09 同批：--warn 浅色缺失、--info 两模式缺失，均已补齐并纳入本守卫。
+ */
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+/** Tailwind theme.extend.colors 里的语义色（bg / ink / line 等结构色不在本守卫内）。 */
+const SEMANTIC_TOKENS = ['--accent', '--accent-soft', '--ok', '--warn', '--err', '--info'] as const;
+
+type Block = { selectors: string[]; body: string };
+
+/** 取 CSS 里所有 `选择器 { ... }` 块（主题块无嵌套，正则足够）。
+ *  先剥注释，否则选择器串会把前置块注释一并吃进来；选择器串可能被前置的 @import / @tailwind 语句污染，故先剔除 at 规则语句再按逗号拆。 */
+function blocks(cssRaw: string): Block[] {
+  const css = cssRaw.replace(/\/\*[\s\S]*?\*\//g, '');
+  const out: Block[] = [];
+  const re = /([^{}]+)\{([^{}]*)\}/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(css)) !== null) {
+    const selectors = (m[1] ?? '')
+      .replace(/@[^{};]*;/g, ' ')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    out.push({ selectors, body: m[2] ?? '' });
+  }
+  return out;
+}
+
+function declared(body: string): string[] {
+  return [...body.matchAll(/(--[a-z0-9-]+)\s*:/g)].map((m) => m[1]!);
+}
+
+/** 某皮肤实际生效的变量集 = 依次叠加的各层（:root 兜底 + 皮肤覆盖）。 */
+function effectiveVars(css: string, layers: string[]): Set<string> {
+  const all = blocks(css);
+  const vars = new Set<string>();
+  for (const layer of layers) {
+    for (const b of all) {
+      if (b.selectors.includes(layer)) for (const v of declared(b.body)) vars.add(v);
+    }
+  }
+  return vars;
+}
+
+const DESKTOP_CSS = readFileSync(resolve(__dirname, 'index.css'), 'utf8');
+const MOBILE_CSS = readFileSync(resolve(__dirname, '../../../../mobile/src/styles/index.css'), 'utf8');
+
+describe('主题语义色 token 完备性', () => {
+  const skins: Array<[string, string, string[]]> = [
+    ['桌面 · 浅色米色肤', DESKTOP_CSS, [':root']],
+    ['桌面 · 纯白肤', DESKTOP_CSS, [':root', "[data-mode='white']"]],
+    ['桌面 · 暗色肤', DESKTOP_CSS, [':root', "[data-mode='dark']"]],
+    ['手机 · 浅色肤', MOBILE_CSS, [':root']],
+    ['手机 · 暗色肤', MOBILE_CSS, [':root', "[data-mode='dark']"]],
+  ];
+
+  it.each(skins)('%s 定义了全部语义色', (_name, css, layers) => {
+    const missing = SEMANTIC_TOKENS.filter((t) => !effectiveVars(css, layers).has(t));
+    expect(missing).toEqual([]);
+  });
+
+  it('桌面 · 浅色米色肤确实定义了 --warn（历史漏定义回归点）', () => {
+    expect(effectiveVars(DESKTOP_CSS, [':root']).has('--warn')).toBe(true);
+  });
+});

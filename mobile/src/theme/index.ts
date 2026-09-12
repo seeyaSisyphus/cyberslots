@@ -17,7 +17,7 @@ function getInitialTheme(): MobileThemeMode {
   } catch {
     // localStorage disabled/unavailable
   }
-  return 'dark'; // default theme
+  return 'light'; // default theme
 }
 
 interface ThemeState {
@@ -30,11 +30,14 @@ interface ThemeState {
 const initialTheme = getInitialTheme();
 const initialEffective = initialTheme === 'system' ? getSystemTheme() : (initialTheme as EffectiveTheme);
 
+export const FIXED_STATUS_BAR_COLOR = '#ffffff';
+
 /** 更新全部 theme-color meta（Android Chromium PWA 状态栏 / 浏览器 UI 取色）。
- *  冷启动默认值 = --bg（首页/会话页顶部底色）；设置/配对页顶部是 --bg-canvas，
- *  由 App 按路由再调本函数对齐，否则状态栏与页顶交界处会出现一条分隔线。 */
-export function setStatusBarThemeColor(color: string): void {
+ *  固定设为纯白（#ffffff）：规避最新版 Chrome PWA 状态栏锁死固定色/不跟随动态变色的 bug，
+ *  满足浅色主题沉浸式纯白体验。 */
+export function setStatusBarThemeColor(_color?: string): void {
   if (typeof document === 'undefined') return;
+  const color = FIXED_STATUS_BAR_COLOR;
   const metaList = document.querySelectorAll('meta[name="theme-color"]');
   if (metaList.length === 0) {
     const meta = document.createElement('meta');
@@ -58,8 +61,8 @@ export function applyThemeToDOM(effective: EffectiveTheme): void {
     document.body.style.backgroundColor = themeColor;
   }
 
-  // Update all theme-color meta tags for browser & Android Chromium PWA status bars
-  setStatusBarThemeColor(themeColor);
+  // 固定使用白色状态栏，规避 Chrome 最新版 PWA 状态栏不跟随变色 bug
+  setStatusBarThemeColor(FIXED_STATUS_BAR_COLOR);
 
   // Update Apple status bar style
   const appleStatus = effective === 'light' ? 'default' : 'black-translucent';
