@@ -10,8 +10,9 @@
  *    - iOS PWA 缺失 apple-touch-startup-image 时也会抓取 icon 粗暴拉伸。
  *    - 修复：icon-512/192 改为透明底、62% 舒适视觉比例的精致纯金标（BrandMark ✦✦✦），
  *      在 Android 启动屏中央呈现精致小巧、原生级超清的金色品牌 Logo（占屏宽约 22%~25%）。
- * 2. 桌面图标裁切：
- *    - icon-maskable-512.png 采用满铺 #1b1814 实底 + 80% 安全区，供 Android 自适应裁剪圆形/圆角；
+ * 2. 桌面与启动屏图标兼容：
+ *    - PWA 图标（含 icon-maskable-512.png）统一采用透明底 + 62% 精致比例，避免 Chromium WebAPK
+ *      在生成纯白启动闪屏时错误抽取实底 maskable 图标产生突兀的深色方块边界；
  *    - apple-touch-icon.png 采用满铺 #1b1814 实底（180x180），供 iOS 裁切 Squircle 无黑边。
  *
  * 用法：node mobile/scripts/gen-icons.mjs
@@ -270,11 +271,12 @@ function renderSplash(width, height) {
 
 console.log('Generating high-res PWA icons and iOS/Android splash screens...');
 
-// 1. Android PWA Any Icons（专为 Android 启动画面与通用显示设计：透明底 + 精致比例金标）
+// 1. Android PWA Icons（专为 Android 启动画面与通用显示设计：透明底 + 精致比例金标，避免 WebAPK 启动闪屏产生方块边界）
 const anyIcons = [
   { name: 'icon.png', size: 512 },
   { name: 'icon-512.png', size: 512 },
   { name: 'icon-192.png', size: 192 },
+  { name: 'icon-maskable-512.png', size: 512 },
 ];
 for (const spec of anyIcons) {
   const buf = renderPwaAnyIcon(spec.size);
@@ -284,9 +286,8 @@ for (const spec of anyIcons) {
   console.log(`  ✓ ${spec.name} (${spec.size}x${spec.size}, mode: pwa-any-brandmark)`);
 }
 
-// 2. Android Maskable & Apple Touch Icons（实底，用于主屏幕 App 图标裁剪）
+// 2. iOS Apple Touch Icons（实底，用于主屏幕 App 图标裁剪）
 const solidIcons = [
-  { name: 'icon-maskable-512.png', size: 512, mode: 'maskable' },
   { name: 'apple-touch-icon.png', size: 180, mode: 'solid' },
 ];
 for (const spec of solidIcons) {

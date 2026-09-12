@@ -34,7 +34,17 @@
   --accent: #96721f;
   --accent-soft: #f1e8cf;
   --ok: #3a8f5f;
+  /* 警示琥珀：与 accent 深金拉开色相 —— 「待合流金 / 冲突琥珀」两态必须可辨；
+     浅色压深一档适配奶油底，文字对比度对齐 --err（≈4.9:1）。
+     注：此前只有暗色肤定义 --warn，浅色下所有 text-warn / bg-warn / var(--warn)
+     声明因变量缺失整条失效（前景退化为继承墨色、背景退化为透明、色条不绘制），
+     警示类 UI 在浅色模式事实上无色 —— 补齐此 token 即修复。 */
+  --warn: #b45309;
   --err: #c5493f;
+  /* 信息蓝：主题里唯一的蓝相，取 --code-title 同色（用户已习惯的蓝）。语义 = 「询问 /
+     进行中 / 中性信息」——权限模式图标（注释即「询问=蓝」）、MCP 测试中、git R 重命名、
+     用量与日志 info 等。此前桌面两模式都缺 --info，这些 UI 一律退化成继承墨色。 */
+  --info: #2f6feb;
   /* 文本选区背景：用 rgba 直接值（不用 color-mix —— ::selection 渲染管线
      在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
   --selection-bg: rgba(180, 150, 70, 0.14);  /* ============ Motion tokens ============
@@ -87,13 +97,16 @@
   /* 流光高光端点：亮扫（浅色为柔波，见 :root 注释）。 */
   --shimmer-hi: var(--ink);
   --line: #34312e;
-  /* accent/warn 对齐品牌香槟金（brand.tsx 星芒 #cea54b），不再用高饱和芥末黄 #d0a215 */
+  /* 品牌浅金底（accent-soft）；warn 取品牌香槟金 #cea54b（brand.tsx 星芒），
+     accent 沿用 :root 深金 —— 与浅色肤同构的「待合流金 / 冲突琥珀」两档可辨色。 */
   --accent-soft: #352e20;
   /* 选区背景：淡雅香槟金（0.14 不透明度），避免深金高 alpha 的泥土感 */
   --selection-bg: rgba(246, 226, 164, 0.16);
   --ok: #66a06b;
   --warn: #cea54b;
   --err: #d14d41;
+  /* 信息蓝暗色档：深底上提亮，与 --code-title 暗色同色（对比度 ≈7.9:1）。 */
+  --info: #66b3ff;
   /* 暗色 = Onyx 定稿香槟金，保持品牌原貌像素级不变 */
   --brand-hi: #f6e2a4;
   --brand-mid: #c99d3f;
@@ -837,17 +850,16 @@ input[type='number']::-webkit-inner-spin-button {
   color: transparent;
   -webkit-text-fill-color: transparent;
   pointer-events: none;
-  /* 宽波平滑钟形扫光：15%~85% 宽波 + 36%/64% 处 65% 浓度羽化过渡，
-   * 配合 220% tile 形成覆盖整段词语的水墨水波/亮扫波动；90deg 横向。
-   * 2.6s 连续流动周期：扫过本体 ~1.8s + 离屏空档 ~0.8s，
-   * 消除原 3.6s 周期下长达 1.3s 的文字静止死寂期，双端连贯灵动。 */
+  /* 紧凑聚敛流光：38%~62%（总宽 24%），左右各有 6% 的 color-mix 60% 双翼羽化。
+   * 相比宽波，光斑宽度大幅收窄（约覆盖 2~3 字符宽），既有短促轻盈的流光感，
+   * 又保有羽化缓冲，彻底杜绝闪黑带硬切；90deg 横向。 */
   background: linear-gradient(
       90deg,
-      transparent 15%,
-      color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
+      transparent 38%,
+      color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 44%,
       var(--shimmer-hi) 50%,
-      color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
-      transparent 85%
+      color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 56%,
+      transparent 62%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;
@@ -1185,6 +1197,34 @@ input[type='number']::-webkit-inner-spin-button {
     opacity: 1;
     transform: translateX(0);
   }
+}
+
+/* ============ 待合流分支徽标（侧栏会话行 / worktree）============
+   隔离会话有待合流代码时不止换色 —— 冲突（merging）琥珀、待合流提交或未提交
+   改动（ahead/dirty）金色，均在 17px 槽位加圆形无界底衬（无边框），使 13px 小图标在
+   密集列表中一眼可辨；干净态不加底衬（中性灰不打扰）。
+   两档色相即主题 accent（金）/ warn（琥珀），徽标只负责纯色块底衬。 */
+.wt-branch-badge {
+  border-radius: 9999px;
+  transition: background-color var(--motion-chip) ease;
+}
+
+.wt-branch-badge--pending {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.wt-branch-badge--pending:hover {
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.wt-branch-badge--conflict {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
+}
+
+.wt-branch-badge--conflict:hover {
+  background: color-mix(in srgb, var(--warn) 28%, transparent);
 }
 
 /* ============ 侧栏分组 折叠/展开（Workspaces / Projects / Chats）============

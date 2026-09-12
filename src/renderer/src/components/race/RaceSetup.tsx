@@ -311,7 +311,7 @@ export default function RaceSetup(): JSX.Element | null {
             const d = roles[role];
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
-            // dsh 仅 Builder 角色可选（minimal preset 编辑工具非沙箱，只读角色约束不住）。
+            // dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）。
             const dshBlocked = role !== 'builder';
             return (
               <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
@@ -540,7 +540,7 @@ export default function RaceSetup(): JSX.Element | null {
             onClick={() => void fire()}
             className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-30"
           >
-            {starting ? <BrandSpinner size={13} /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
+            {starting ? <BrandSpinner size={13} color="#fff" /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
           </button>
         </div>
         <Lightbox

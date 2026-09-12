@@ -280,7 +280,7 @@ export default function PairPage(): JSX.Element {
           }}
           className="flex w-full items-center justify-center gap-1.5 rounded-xl border border-line bg-bg-panel py-2.5 text-[13.5px] font-semibold text-ink shadow-xs transition hover:bg-bg-hover active:scale-[0.99] disabled:opacity-40"
         >
-          {busy ? <BrandSpinner size={14} /> : t('pairSubmit')}
+          {busy ? <BrandSpinner size={14} color="var(--accent)" /> : t('pairSubmit')}
         </button>
       </div>
     </div>

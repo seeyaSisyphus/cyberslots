@@ -52,15 +52,18 @@
   - 桌面端侧栏规范（`Sidebar.tsx:1271`）中，空闲会话（`idle` / `closed`）直接展示相对时间文本，不占用圆点指示位；手机端此前将 `idle`/`closed` 绘制成绿色圆点，属于移植时的规范理解偏差。
   - `StatusBadge` 组件中移除 `idle` 和 `closed` 状态渲染分支（直接返回 `null`）；
   - 仅在以下异常或进行态时展示徽章：
-    - `running` / 投递在途：左侧引擎图标外圈星芒轨道 + 活动行流光；`starting`：静态金点（引擎启动态，不算对话进行中）；
+    - `running` / 投递在途：左侧引擎图标外圈星芒轨道 + 活动行流光；`starting`：桌面端展示静态金点，手机端列表一律不绘制指示图标（用户决策：移动端无人关注引擎握手进度，消除视觉噪音）；
     - `awaiting`：黄问号呼吸动画（`CircleHelp` + `animate-pulse`）；
     - `interrupted`：琥珀色静态圆点；
     - `error`：红色静态圆点。
-
 - **解耦引擎启动态与对话进行态（2026-09-11，功能设计遗漏与状态语义收口）**：
   - **排序权重分流（`HomePage.tsx`）**：`statusRank` 将 `starting` 移出第一梯队，仅 `dispatching || s.status === 'running'` 才享受 rank 0 置顶；
   - **卡片视觉分流（`SessionCard.tsx`）**：定义 `engineStarting = session.status === 'starting' && !conversationBusy`，单独出现时仅在标题前渲染 6px 静态金点，剥离左侧引擎图标引力星轨公转动效与活动行文字流光；
   - **归档拦截提示精准分流（`SessionCard.tsx` / `i18n`）**：滑动归档拦截保留，拦截提示由笼统的「会话进行中」分流为「引擎启动中，暂不能归档」（`archiveStartingToast`，中英双语）。
+- **手机端会话列表移除引擎启动态金点指示（2026-09-12，视觉降噪与跨端分流收口）**：
+  - **卡片移除金点（`SessionCard.tsx`）**：用户反馈手机端会话列表卡片在 `starting` 状态下出现的 6px 金色圆点易与未读消息或进行中任务混淆，产生不必要的视觉噪音；直接移除标题行中的 `engineStarting` 金点渲染分支，手机端列表纯 `starting` 态静默呈现、不绘制任何状态图标；
+  - **规范与守卫注释同步（`StatusBadge.tsx` / `SessionCard.tsx`）**：`StatusBadge` 顶部注释明确「`starting = 引擎启动态，手机端一律不绘制指示图标（用户决策，勿把桌面金点移植回来）」；`SessionCard.tsx` 植入防破坏守卫注释锁定该口径；
+  - **功能与跨端口径保持**：左滑归档拦截（`archiveBlocked`）与「引擎启动中，暂不能归档」Toast 提示完整保留；会话详情页顶栏 `⟳ 启动中` 胶囊与发送在途 BrandSpinner 保持不变；桌面端侧栏与总控台静态金点保持不变。
 ### ⑤ 会话列表卡片元信息行精简（`SessionCard.tsx`）
 
 - 会话卡片左侧已常驻 40px 圆形引擎浅底图标（`EngineIcon`），元信息行中的引擎文字名（如 `· codex`）属于重复信息；
@@ -78,8 +81,8 @@
 | `mobile/src/styles/index.css` | 修改 | 新增 `.page-push` / `page-push-in` 页面级向左平移推入关键帧动画 |
 | `mobile/src/App.tsx` | 修改 | 路由容器按目标页面动态分流 `.page-push`（进入深层页）与 `.page-in`（返回首页） |
 | `mobile/src/pages/SessionPage.tsx` | 修改 | 消息列表首屏落位 `key={`${sessionId}-${tailLoaded}`}` 挂载 `view-enter` 淡入上浮 |
-| `mobile/src/components/StatusBadge.tsx` | 修改 | 移除 `idle`/`closed` 绿点分支，全面对齐桌面端侧栏状态徽章规范 |
-| `mobile/src/components/SessionCard.tsx` | 修改 | 移除元信息行中冗余的引擎文字名，由左侧圆片图标统一表达；`engineStarting` 展示静态金点并剥离星轨/流光；归档拦截提示精准分流 `archiveStartingToast` |
+| `mobile/src/components/StatusBadge.tsx` | 修改 | 移除 `idle`/`closed` 绿点分支；同步 `starting` 手机端不绘制指示图标规范注释 |
+| `mobile/src/components/SessionCard.tsx` | 修改 | 移除元信息行中冗余引擎文字名；移除 `starting` 静态金点指示（手机端列表视觉降噪）；归档拦截提示精准分流 `archiveStartingToast` |
 
 ---
 

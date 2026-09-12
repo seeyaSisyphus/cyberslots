@@ -1,0 +1,88 @@
+# 4.154 会话展示时间与家族排序键解耦 · computeFamilyTimestamps 排序期家族推导 · 彻底消除旧版物理 bumpChain 覆写父级真实更新时间
+
+> 对应源码：`src/shared/sessionFamily.ts`、`src/shared/sessionFamily.test.ts`、`src/shared/types.ts`、`src/main/engine/SessionManager.ts`、`src/main/index.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/Sidebar.tsx`、`src/renderer/src/components/mission/MissionControl.tsx`、`src/renderer/src/components/GlobalSearchDialog.tsx`、`src/renderer/src/components/NewSessionView.tsx`、`mobile/src/components/SearchSheet.tsx`、`src/renderer/src/store/chatStore.sessionUpdatedAt.test.ts`、`src/renderer/src/components/Sidebar.grouping.test.tsx`、`src/renderer/src/components/mission/MissionControl.runningOrder.test.ts`、`AGENTS.md`
+
+---
+
+### 一、背景与问题根因
+
+#### 1. 旧版物理递归覆写 `bumpChain` 的设计缺陷
+在桌面与移动端设计中，fork 分支、切引擎（chained）分支及 sidechat 临时对话在层级上嵌套缩进在其父会话下方（侧栏以根锚点行定序、子行缩进在父下方；总控台平铺看板折叠祖先；移动端列表以项目或主对话为单位聚集）。
+旧版设计（2026-08-12）为了让「子分支内发了新任务或跑完回合时，父会话能在侧栏和看板中上浮到最前面」，采用了**物理沿 `parentId` 祖先链整链覆写**的方案：
+- 主进程 `SessionManager.bumpChain(meta)` 与渲染层 `chatStore.bumpSessionChain(sessions, sessionId)` 在会话进入 `running` 或 `turn.ended` 时，顺着 `parentId` 递归把整条链上每个祖先的 `updatedAt` 都强行覆写为 `Date.now()`。
+
+#### 2. 产生的恶劣副作用
+1. **父会话自身真实更新时间被篡改破坏**：父会话真实的最后修改时间被永久丢失。例如一个早已完成的历史会话，仅仅因为名下一个子分支或 sidechat 跑了一轮回合，父会话的 `updatedAt` 就被刷成了最新时刻；
+2. **总控台「已完成」看板时间彻底失真**：早已完成的父卡片被刷成当前时间，在看板「已完成」列顶部显示为“刚刚”，看起来像是同一对话反复重复完成，严重破坏用户对任务完成时序的认知；
+3. **架构污染与脆弱的补丁**：为了规避上述副作用，此前总控台不得不引入特化的 `collapseChains` 逻辑去强行折叠链条，而无法真正治本。
+
+核心根因在于：**系统设计混淆了「会话展示时间」与「列表排序键」，遗漏了二者的解耦设计**。
+
+---
+
+### 二、架构重构：展示时间与家族排序键彻底解耦
+
+#### 1. 核心设计原则
+- **数据层只表达事实**：会话元数据中的 `updatedAt` 仅表达该会话本体最后一次真实发消息或活动的时间戳。严禁任何旁路逻辑因排序需要而物理修改其他会话的 `updatedAt`；
+- **排序键动态衍生**：分支活动引发的整树上浮，只在**排序期**作为衍生键（Derived Sort Key）计算，通过纯函数推导「家族时间戳（Family Timestamp）」，绝不物理写回 `meta` 或持久化存储；
+- **家族宇宙取全量会话**：家族时间戳的推导必须基于包含不可见子孙（sidechat、赛马角色会话、归档会话等）的「全量会话宇宙」，确保不可见子孙的活动依然能够精准把所属父会话上浮。
+
+#### 2. 纯函数基建 `computeFamilyTimestamps`（`src/shared/sessionFamily.ts`）
+在共享层抽象出无副作用纯函数：
+```ts
+export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<string, number>
+```
+- **自底向上最大时间冒泡**：沿 `parentId` 链，把子孙会话的最大 `updatedAt` 递归冒泡给祖先节点；
+- **防环保护（Cycle Protection）**：内部维护 `visited` 集合，遇到循环引用的异常数据时自动跳出，杜绝死循环；
+- **断链安全降级**：当父级或祖先缺失时，直接降级为会话自身的 `updatedAt`，具备极强的容错韧性。
+
+#### 3. 彻底删除物理覆写 `bumpChain`
+- **主进程 `SessionManager`**：
+  - 彻底删除 `bumpChain` 私有方法；
+  - 会话状态变为 `running` 或 `turn.ended` 时，仅将自身 `meta.updatedAt = Date.now()`，只刷本体；
+  - `list()`、跨会话全文检索 `search()`、快捷关闭排序 `stopRunningSessions()` 统一引入 `computeFamilyTimestamps` 动态排序。
+- **渲染层 `chatStore`**：
+  - 彻底删除 `bumpSessionChain`；
+  - 新增 `bumpSessionUpdatedAt`，仅就地刷新活动会话自身的 `updatedAt`；
+  - 侧栏列表、总控台看板在排序阶段按需引入家族时间戳。
+
+---
+
+### 三、全端落地与调用口径收敛
+
+| 场景 / 组件 | 文件位置 | 家族排序与时间展示行为 |
+|---|---|---|
+| **主进程列表** | `src/main/engine/SessionManager.ts` | `list()` 基于全量会话执行 `computeFamilyTimestamps` 降序排序，父级自身 `updatedAt` 保持真实 |
+| **全文检索** | `src/main/engine/SessionManager.ts` | `search()` 先按全量会话推导家族时间戳，再按 scope 提取待扫描集合降序检索 |
+| **快捷退出** | `src/main/index.ts` | `stopRunningSessions()` 按家族时间戳优先关闭最新活跃家族的会话 |
+| **远程 RPC** | `src/main/remote/rpcHandler.ts` | 项目排序时间用 `familyTimes.get(s.id) ?? s.updatedAt`，分支活动即代表项目最近使用 |
+| **桌面侧栏** | `src/renderer/src/components/Sidebar.tsx` | `applyFilter` 接收 `allSessions` 家族宇宙，排序采用家族时间戳，行内相对时间展示采用自身真实 `updatedAt`；`groupSessions` 项目组最近活跃时间同步接入 |
+| **总控台** | `src/renderer/src/components/mission/MissionControl.tsx` | `stableRunningOrder` 稳定排序接入外部传入的 `familyTimes`；看板折叠链纯粹作为视觉去重，不再受时间污染困扰 |
+| **全局检索** | `src/renderer/src/components/GlobalSearchDialog.tsx` | 空输入状态下「最近活跃对话」直达列表，基于全量会话计算家族时间戳排序，取前 5 条普通会话 |
+| **新建会话页** | `src/renderer/src/components/NewSessionView.tsx` | 项目卡片列表的最近时间采用家族时间戳，分支有活动时所属项目卡片在顶部排前 |
+| **移动端搜索** | `mobile/src/components/SearchSheet.tsx` | 空搜索态的「最近活跃对话」复用 `@shared/sessionFamily` 推导家族时间戳排序 |
+
+---
+
+### 四、研发规范沉淀（`AGENTS.md`）
+
+在根目录 `AGENTS.md` 核心架构契约中沉淀如下强制规范：
+
+> **会话展示时间与家族排序键解耦契约（强制）**：会话 `updatedAt` 恒定表达其自身真实的最后修改时间，严禁为了列表或侧栏排序沿 `parentId` 祖先链物理改写父级或祖先的 `updatedAt`（杜绝旧版 `bumpChain` 导致已完成的父会话在看板/列表中被冲刷为“刚刚”）；分支活动引发的整树上浮必须通过纯函数 `computeFamilyTimestamps`（`@shared/sessionFamily`）在排序期推导家族时间戳作为排序键，展示时间与排序键严格解耦。
+
+---
+
+### 五、自动化测试全量验证
+
+1. **核心算法纯函数单测（`src/shared/sessionFamily.test.ts`）**：
+   - 覆盖多层嵌套继承、独立分支并存、孤儿会话安全降级、循环引用防死循环等 4 大场景（全量 PASS）；
+2. **侧栏排序与分组回归单测（`src/renderer/src/components/Sidebar.grouping.test.tsx`）**：
+   - 断言不可见 sidechat 子孙的活动能够通过家族时间戳将父行排到最前，而父级自身 `updatedAt` 保持原样不变（PASS）；
+3. **总控台稳定排序单测（`src/renderer/src/components/mission/MissionControl.runningOrder.test.ts`）**：
+   - 断言外部注入的 `familyTimes` 能稳定驱动泳道排序（PASS）；
+4. **会话更新时间戳状态机单测（`src/renderer/src/store/chatStore.sessionUpdatedAt.test.ts`）**：
+   - 断言 `bumpSessionUpdatedAt` 仅修改会话本体，祖先链节点时间毫秒不差完全保留（PASS）。
+
+---
+
+> [← 返回总览](../index.md)

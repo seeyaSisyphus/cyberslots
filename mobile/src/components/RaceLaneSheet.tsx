@@ -36,6 +36,12 @@ const EMPTY_ITEMS: ReturnType<typeof buildRenderItems> = [];
 
 type LaneState = 'running' | 'finished' | 'stopped' | 'waiting';
 
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
+function starPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
 export default function RaceLaneSheet({
   raceId,
   race,
@@ -167,7 +173,7 @@ export default function RaceLaneSheet({
 
   const stateText =
     state === 'finished'
-      ? t('racePillFinished')
+      ? `${t('racePillFinished')} 🏁`
       : state === 'running'
         ? t('racePillRunningShort')
         : state === 'stopped'
@@ -186,26 +192,71 @@ export default function RaceLaneSheet({
           <div className="flex items-start justify-between gap-2 px-4 pt-3">
             <div className="flex min-w-0 items-center gap-2.5">
               <span
-                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl"
-                style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                className={`relative flex h-8 w-8 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                  state === 'running' ? 'ring-1.5 ring-accent/35 shadow-sm' : ''
+                }`}
+                style={{
+                  border: '1px solid var(--line)',
+                  background: state === 'running' ? 'color-mix(in srgb, var(--accent) 12%, var(--bg-hover))' : 'var(--bg-hover)',
+                }}
+                aria-hidden
               >
                 {cfg ? (
-                  <EngineIcon engine={cfg.engine} size={16} />
+                  <EngineIcon engine={cfg.engine} size={15} />
                 ) : (
-                  <span className="text-[13px] font-semibold" style={{ color: 'var(--ink-soft)' }}>
+                  <span className="text-[13px] font-semibold text-ink-soft">
                     {roleLabel.slice(-1)}
                   </span>
+                )}
+                {state === 'running' && (
+                  <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+                    <svg width="40" height="40" viewBox="0 0 40 40" fill="none" className="overflow-visible">
+                      {/* 淡淡的金色引力星轨 */}
+                      <circle
+                        cx="20"
+                        cy="20"
+                        r="17.5"
+                        stroke="var(--accent)"
+                        strokeWidth="0.8"
+                        strokeDasharray="1.5 2.5"
+                        opacity="0.35"
+                      />
+                      {/* 顺时针公转星芒群 */}
+                      <g className="engine-orbit-ring" style={{ transformOrigin: '20px 20px' }}>
+                        {/* 主星芒 (12点) */}
+                        <path
+                          className="brand-sparkle"
+                          style={{ animationDelay: '0s' }}
+                          d={starPath(20, 2.5, 3.4)}
+                          fill="var(--brand-star, #cea54b)"
+                        />
+                        {/* 次星芒 (4点 120° 间距) */}
+                        <path
+                          className="brand-sparkle"
+                          style={{ animationDelay: '-0.8s' }}
+                          d={starPath(32.55, 27.25, 2.6)}
+                          fill="var(--brand-star, #cea54b)"
+                        />
+                        {/* 伴星芒 (8点 240° 间距) */}
+                        <path
+                          className="brand-sparkle"
+                          style={{ animationDelay: '-0.4s' }}
+                          d={starPath(7.45, 27.25, 2.2)}
+                          fill="var(--brand-star, #cea54b)"
+                        />
+                      </g>
+                    </svg>
+                  </div>
                 )}
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
-                  <span className="truncate text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
-                    {roleLabel} {'·'} {t('racePageLaneMessages')}
+                  <span className="truncate text-[14px] font-semibold text-ink">
+                    {roleLabel} · {t('racePageLaneMessages')}
                   </span>
-                  {state === 'running' && <BrandSpinner size={12} color="var(--accent)" />}
                 </div>
                 {meta && (
-                  <div className="mt-0.5 truncate font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                  <div className="mt-0.5 truncate font-mono text-[10.5px] text-ink-faint">
                     {meta}
                   </div>
                 )}
@@ -221,8 +272,8 @@ export default function RaceLaneSheet({
             </button>
           </div>
           <div className="flex items-center gap-1.5 px-4 pb-2.5 pt-1.5 text-[10.5px]">
-            <span style={mobileMemberDotStyle(state)} />
-            <span style={{ color: stateColor }}>{stateText}</span>
+            {state !== 'running' && <span style={mobileMemberDotStyle(state)} />}
+            <span style={{ color: stateColor, fontWeight: state === 'running' ? 500 : 400 }}>{stateText}</span>
             {(view?.inputTokens != null || view?.outputTokens != null) && (
               <span className="ml-auto shrink-0 font-mono tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                  {(view?.inputTokens ?? 0).toLocaleString()} ↑ · ↓ {(view?.outputTokens ?? 0).toLocaleString()}

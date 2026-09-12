@@ -112,7 +112,7 @@ export default function UndoConfirmDialog({
 
         {preview === undefined ? (
           <div className="flex items-center gap-2 py-4 text-ui text-ink-soft">
-            <BrandSpinner size={14} />
+            <BrandSpinner size={14} color="var(--accent)" />
           </div>
         ) : preview === null ? (
           <div className="text-ui leading-6 text-ink-soft">{t('undoConfirmNoSnapshot')}</div>

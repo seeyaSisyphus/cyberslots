@@ -424,7 +424,7 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
               onClick={() => void test()}
               className={ICON_BTN_CLS}
             >
-              {testing ? <BrandSpinner size={13} className="self-center" /> : <RefreshCw size={13} className="self-center" />}
+              {testing ? <BrandSpinner size={13} color="var(--accent)" className="self-center" /> : <RefreshCw size={13} className="self-center" />}
             </button>
             <button title={t('extEdit')} onClick={onEdit} className={ICON_BTN_CLS}>
               <Pencil size={13} />
@@ -556,10 +556,10 @@ export function McpServersSection({ settings, commit }: ExtPaneProps): JSX.Eleme
             </button>
             <span className="flex-1" />
             <button disabled={importing !== null} onClick={() => void importEngine('codex')} className={BTN_CLS}>
-              {importing === 'codex' ? <BrandSpinner size={13} className="self-center" /> : <Import size={13} className="self-center" />} {t('mcpImportCodex')}
+              {importing === 'codex' ? <BrandSpinner size={13} color="var(--accent)" className="self-center" /> : <Import size={13} className="self-center" />} {t('mcpImportCodex')}
             </button>
             <button disabled={importing !== null} onClick={() => void importEngine('claude')} className={BTN_CLS}>
-              {importing === 'claude' ? <BrandSpinner size={13} className="self-center" /> : <Import size={13} className="self-center" />} {t('mcpImportClaude')}
+              {importing === 'claude' ? <BrandSpinner size={13} color="var(--accent)" className="self-center" /> : <Import size={13} className="self-center" />} {t('mcpImportClaude')}
             </button>
           </div>
           {notice && <div className={`rounded-md px-2.5 py-1 text-[11px] ${notice.warn ? 'bg-warn/10 text-warn' : 'bg-bg-input text-ink-soft'}`}>{notice.text}</div>}
@@ -650,7 +650,7 @@ function ManagedSkillRow({ entry, overlay, busyKey, onToggleTarget, onReproject,
         {drifted > 0 && <span className={WARN_CHIP_CLS}>{t('skillDriftChip')}</span>}
         {drifted > 0 && (
           <button onClick={onReproject} disabled={busyKey !== null} className={SMALL_BTN_CLS}>
-            {reprojectBusy ? <BrandSpinner size={12} className="self-center" /> : <RefreshCw size={11} className="self-center" />} {t('skillReproject')}
+            {reprojectBusy ? <BrandSpinner size={12} color="var(--accent)" className="self-center" /> : <RefreshCw size={11} className="self-center" />} {t('skillReproject')}
           </button>
         )}
         <span className="flex-1" />
@@ -681,7 +681,7 @@ function ManagedSkillRow({ entry, overlay, busyKey, onToggleTarget, onReproject,
           {editErr && <div className="rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">{editErr}</div>}
           <div className="flex items-baseline gap-2">
             <button disabled={metaBusy} onClick={() => void saveMeta()} className={PRIMARY_BTN_CLS}>
-              {metaBusy ? <BrandSpinner size={13} className="self-center" /> : <Check size={13} className="self-center" />} {t('save')}
+              {metaBusy ? <BrandSpinner size={13} color="#fff" className="self-center" /> : <Check size={13} className="self-center" />} {t('save')}
             </button>
             <button onClick={() => setEditing(false)} className={BTN_CLS}>{t('cancel')}</button>
           </div>
@@ -695,7 +695,7 @@ function ManagedSkillRow({ entry, overlay, busyKey, onToggleTarget, onReproject,
           return (
             <label key={target} className="flex cursor-pointer items-center gap-1.5">
               {busy ? (
-                <BrandSpinner size={13} />
+                <BrandSpinner size={13} color="var(--accent)" />
               ) : (
                 <input type="checkbox" checked={entry.engines[target] === true} disabled={busyKey !== null} onChange={(e) => onToggleTarget(target, e.target.checked)} />
               )}
@@ -721,7 +721,7 @@ function DiscoveredSkillRow({ item, busy, onAdopt }: { item: SlashItem; busy: bo
         {item.description}
       </span>
       <button disabled={busy} onClick={onAdopt} className={SMALL_BTN_CLS}>
-        {busy ? <BrandSpinner size={12} className="self-center" /> : <Download size={11} className="self-center" />} {t('skillAdopt')}
+        {busy ? <BrandSpinner size={12} color="var(--accent)" className="self-center" /> : <Download size={11} className="self-center" />} {t('skillAdopt')}
       </button>
     </div>
   );
@@ -807,7 +807,7 @@ function SkillConflictDialog({ conflict, onClose, onResolved }: {
                 {t('skillConflictRename')}
               </button>
               <button disabled={busy} onClick={() => void choose('adopt-existing')} className={BTN_CLS}>
-                {busy ? <BrandSpinner size={13} className="self-center" /> : null}
+                {busy ? <BrandSpinner size={13} color="var(--accent)" className="self-center" /> : null}
                 {t('skillConflictAdopt')}
               </button>
               <button disabled={busy} onClick={() => void choose('cancel')} className={BTN_CLS}>
@@ -817,7 +817,7 @@ function SkillConflictDialog({ conflict, onClose, onResolved }: {
           ) : (
             <>
               <button disabled={busy} onClick={() => void choose('rename-install')} className={PRIMARY_BTN_CLS}>
-                {busy ? <BrandSpinner size={13} className="self-center" /> : <Check size={13} className="self-center" />} {t('skillConflictRename')}
+                {busy ? <BrandSpinner size={13} color="#fff" className="self-center" /> : <Check size={13} className="self-center" />} {t('skillConflictRename')}
               </button>
               <button disabled={busy} onClick={() => setMode('pick')} className={BTN_CLS}>
                 {t('cancel')}
@@ -973,14 +973,14 @@ export function SkillsSection({ settings, commit }: ExtPaneProps): JSX.Element {
               <span className="text-[10.5px] text-ink-faint">· {t('skillNewSessionHint')}</span>
               <span className="flex-1" />
               <button disabled={installing || cleaning} onClick={() => void install()} className={SMALL_BTN_CLS}>
-                {installing ? <BrandSpinner size={12} className="self-center" /> : <FolderInput size={12} className="self-center" />} {t('skillInstallBtn')}
+                {installing ? <BrandSpinner size={12} color="var(--accent)" className="self-center" /> : <FolderInput size={12} className="self-center" />} {t('skillInstallBtn')}
               </button>
               <button
                 disabled={installing || cleaning}
                 onClick={() => (cleanArmed ? void cleanup() : setCleanArmed(true))}
                 className={`${SMALL_BTN_CLS} ${cleanArmed ? 'text-warn hover:text-warn' : ''}`}
               >
-                {cleaning ? <BrandSpinner size={12} className="self-center" /> : <Trash2 size={12} className="self-center" />}
+                {cleaning ? <BrandSpinner size={12} color="var(--err)" className="self-center" /> : <Trash2 size={12} className="self-center" />}
                 {cleanArmed ? t('skillCleanupConfirm') : t('skillCleanupBtn')}
               </button>
             </div>

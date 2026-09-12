@@ -1,4 +1,4 @@
-本章 141 个功能模块（编号至 4.148）已按模块拆分为独立文件：
+本章 155 个功能模块（编号至 4.162）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -141,4 +141,18 @@
 | 4.145 移动端首屏加载窗口触控打断机制与构建自包含化（加载期触摸手势全量捕获 · 消除内容落地视口强拽回底部 · vitest/jsdom 独立依赖补齐） | [04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md](04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md) |
 | 4.146 移动端赛马 AI 初审流式输出实时预览 · 锁屏与断连赛马列表保留及回前台补拉自愈 · 完赛冲线角色直播加载分流与失败重试 | [04-146-mobile-race-prejudge-stream-preview-and-recovery.md](04-146-mobile-race-prejudge-stream-preview-and-recovery.md) |
 | 4.147 赛马角色消耗展示层归并宿主用量 · Codex 后台子代理账本终结减记 · 角色回合后台挂起绝对超时与初审重启恢复 | [04-147-race-usage-merge-and-background-drain-deadlock-cure.md](04-147-race-usage-merge-and-background-drain-deadlock-cure.md) |
-| 4.148 移动端变更对比在途状态保持 · 首个变更块单次定位 · 上下文折叠保留 · 右上角关闭按钮视觉对齐 | [04-148-mobile-workspace-diff-scroll-preserve-and-close-align.md](04-148-mobile-workspace-diff-scroll-preserve-and-close-align.md) |
+| 4.148 移动端定时任务与赛马发令输入框语音输入（STT）· 提交自动收录防丢 · 弹层生命周期安全销毁与系统返回键分层拦截 | [04-148-mobile-cron-and-race-fire-voice-input.md](04-148-mobile-cron-and-race-fire-voice-input.md) |
+| 4.149 权限弹窗危险脚本与命令 AI 意图与安全风险解读 · 升级通用轻量辅助模型配置 · 异步后台分析与就地展开 | [04-149-permission-script-explain-and-auxiliary-model.md](04-149-permission-script-explain-and-auxiliary-model.md) |
+| 4.150 新建会话常驻隔离 Worktree 开关与一步直达 · 移动端目标级创建状态分流与就地 Loading 反馈 · 消除点项目误转 Chat 卡困惑 | [04-150-new-session-persistent-worktree-and-target-loading-parity.md](04-150-new-session-persistent-worktree-and-target-loading-parity.md) |
+| 4.151 移动端赛马决策审计与产物审阅全闭环 · 人工放行二段确认 · 选手剔除重试与初审采纳 · 泳道直播按需快轮询与 tail 截断 | [04-151-mobile-race-decision-audit-and-tail-stream.md](04-151-mobile-race-decision-audit-and-tail-stream.md) |
+| 4.152 跨端 RPC null 语义保真契约与移动端回退快照缺损容错防御降级 | [04-152-cross-platform-rpc-null-parity-and-mobile-undo-fallback.md](04-152-cross-platform-rpc-null-parity-and-mobile-undo-fallback.md) |
+| 4.153 移动端赛马结果卡跨端投影与同构渲染 · 泳道进行态角色圆片星轨环绕 · 宿主会话完赛最终方案常驻入口 · 产物芯片引擎模型标识 | [04-153-mobile-race-result-card-and-lane-polish.md](04-153-mobile-race-result-card-and-lane-polish.md) |
+| 4.154 会话展示时间与家族排序键解耦 · computeFamilyTimestamps 排序期家族推导 · 彻底消除旧版物理 bumpChain 覆写父级真实更新时间 | [04-154-session-display-time-and-family-sort-decoupling.md](04-154-session-display-time-and-family-sort-decoupling.md) |
+| 4.155 跨端项目路径键规范化与会话分组收敛 · normalizeWorkspacePath 主机源头落盘守卫 · projectGroups 跨端同源比较键 · 根除正反斜杠大小写同目录拆分两个同名分组 | [04-155-project-grouping-path-key-normalization-and-cwd-guard.md](04-155-project-grouping-path-key-normalization-and-cwd-guard.md) |
+| 4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约 · Kimi 等待卡任务具名化 · 双端展开态「任务/结果」状态机 | [04-156-subagent-receipt-and-background-lifecycle-parity.md](04-156-subagent-receipt-and-background-lifecycle-parity.md) |
+| 4.157 双端工具与任务卡片失败态去红色边框 · 中性纤细边框收敛 · 显式红色 Failed 状态文字契约 | [04-157-failed-card-neutral-border-and-text-only-error-state.md](04-157-failed-card-neutral-border-and-text-only-error-state.md) |
+| 4.158 移动端会话列表树形血统导轨架构重构 · 彻底解决间隙断裂与变色 · 16px 大圆角与主卡左缘共线贯通 · 折叠态金色品牌高亮与去悬空孤立线 | [04-158-mobile-session-tree-and-branch-rail-polish.md](04-158-mobile-session-tree-and-branch-rail-polish.md) |
+| 4.159 跨端图片灯箱受控画廊与多图连续切换 · 桌面键盘与悬浮箭头寻址 · 移动端水平滑动手势换图 · 损坏槽位自动跳过与占位分流 | [04-159-cross-platform-lightbox-gallery-and-image-switching.md](04-159-cross-platform-lightbox-gallery-and-image-switching.md) |
+| 4.160 移动端赛马调整选手与环节重跑 · 错误横幅恢复通道 · 赛马统计卡显示币种双端对齐 | [04-160-mobile-race-tune-rerun-and-stats-currency-parity.md](04-160-mobile-race-tune-rerun-and-stats-currency-parity.md) |
+| 4.161 移动端赛马执行过程抽屉与主对话统一流渲染管线 · StreamItems 公共出口抽象 · 思考折叠与活动窗同构 · 抽屉内审批直通横幅 | [04-161-mobile-race-lane-sheet-stream-items-pipeline.md](04-161-mobile-race-lane-sheet-stream-items-pipeline.md) |
+| 4.162 移动端变更对比在途状态保持 · 首个变更块单次定位 · 上下文折叠保留 · 右上角关闭按钮视觉对齐 | [04-162-mobile-workspace-diff-scroll-preserve-and-close-align.md](04-162-mobile-workspace-diff-scroll-preserve-and-close-align.md) |

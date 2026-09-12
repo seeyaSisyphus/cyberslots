@@ -77,7 +77,12 @@
   - **末尾追加兼容**：光标在末尾时保持追加分词空格，完全兼容历史行为与既有用例。
 - **光标自动重定位与焦点同步**：
   - 语音回写后通过 `requestAnimationFrame` 自动调用 `setSelectionRange(newCursor, newCursor)`，光标无缝停驻在刚刚插入的语音文本末尾，用户可立即连贯打字或继续说下一句；
-  - 全量覆盖主输入框、长文放大弹层（`ExpandedInputSheet`）与分支侧聊（`SideChatOverlay`）全部三个语音入口。
+- 全量覆盖主输入框、长文放大弹层（`ExpandedInputSheet`）、分支侧聊（`SideChatOverlay`）、定时任务配置抽屉（`CronSheet`）与发起赛马抽屉（`RaceFireSheet`）全部五大语音入口。
+
+### ⑦ 复杂表单场景语音接入与提交自动收录防丢（`CronSheet.tsx` / `RaceFireSheet.tsx`，详见 §4.148）
+- **长 Prompt 表单同构赋能**：在定时任务（`CronSheet`）与发起赛马（`RaceFireSheet`）Prompt 区域同构复用 `VoiceInputOverlay` 与 `spliceVoiceText`，支持选区精准插入与单手黄金热区控制；
+- **在途录音直接提交自动收录（`finishVoiceInput`）**：录音状态下点击「保存」或「发令 ▶」时，表单提交函数前置同步调用 `finishVoiceInput` 聚合最新在途识别文本，杜绝未停止录音即提交导致的提示词丢失；
+- **弹层销毁安全清理与返回键分层拦截**：弹层关闭或卸载时主动调用 `abort()` 并递增 `sttEpochRef` 纪元代数，彻底防止麦克风后台悬挂；`useBackIntercept` 确保系统物理返回键优先停止录音，再退出弹层。
 
 ---
 ## 验证
@@ -85,6 +90,7 @@
 1. **单元测试验证**：
    - 运行 STT 专用单测：`npx vitest run src/main/stt/stt.test.ts`（5 个用例全部 PASS，覆盖 HMAC-SHA1 签名算法、参数排序、AppId 必填校验、VoiceId 生成与 URL 组装）；
    - 运行移动端光标插入与端到端单测：`npx vitest run mobile/src/services/stt/sttInsert.test.ts mobile/src/pages/SessionPage.voice.test.tsx`（14 个用例全部 PASS，覆盖光标位置插入、选区精准替换、中英文防粘连空格、放大框录音及防打扰回显）；
+   - 运行定时任务与赛马发令语音单测：`npx vitest run mobile/src/components/CronSheet.voice.test.tsx mobile/src/components/RaceFireSheet.voice.test.tsx`（4 个用例全部 PASS，覆盖 Prompt 语音录音、直接提交自动收录文本与提交参数对账）；
    - 运行全量单元测试：全套零失败。
 2. **TypeScript 类型检查与生产构建**：
    - 桌面端双配置：`npm run typecheck`（node + web + hooks-guard）零错误通过；

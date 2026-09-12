@@ -12,6 +12,7 @@ import { createJSONStorage, persist } from 'zustand/middleware';
 import { t } from '../i18n';
 import { dualStorage } from './storage';
 import type {
+  CronRun,
   EngineInfo,
   PendingApproval,
   PublicSettings,
@@ -145,6 +146,8 @@ interface RemoteStore extends PersistedState {
   approvals: PendingApproval[];
   notifications: RemoteNotificationItem[];
   crons: RemoteCronTask[];
+  /** 多目标批量任务运行台账（cron.runs 拉取 + cron.runsUpdated 全量替换推送）。 */
+  cronRuns: CronRun[];
   settings: PublicSettings | null;
   engines: EngineInfo[];
   runtimeBySession: Record<string, SessionRuntimeView>;
@@ -250,6 +253,8 @@ interface RemoteStore extends PersistedState {
   saveCron: (task: RemoteCronTask) => Promise<void>;
   /** 删除定时任务：调用桌面 cron.delete，成功后用返回的全量列表覆盖本地。 */
   deleteCron: (id: string) => Promise<void>;
+  /** 拉取多目标批量任务运行台账（cron.runs，可带 taskId 过滤）；失败保留旧快照。 */
+  refreshCronRuns: (taskId?: string) => Promise<void>;
   /** 「定时任务去向」rail 表态（fork / 切引擎产物）：调用桌面 cron.railAct 原子
    *  批处理（候选归属实时校验 + 迁移 + 落定），成功后用响应里的会话投影刷新
    *  本地（rail 是否收起由 meta.cronRail.decision 决定）并补拉任务列表；
@@ -406,6 +411,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
       notifications: [],
       crons: [],
+      cronRuns: [],
       raceMessages: {},
       raceArtifacts: {},
       settings: null,
@@ -469,7 +475,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, toolActivity: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, toolActivity: {} });
       },
 
       refreshAll: async () => {
@@ -924,6 +930,20 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
+      refreshCronRuns: async (taskId) => {
+        try {
+          const res = await client.call<{ runs: CronRun[] }>('cron.runs', taskId ? { taskId } : {}, 30_000);
+          // 旧桌面无此方法 / 响应缺 runs：保留旧快照（cron.runsUpdated 推送自愈）。
+          if (!res || !Array.isArray(res.runs)) return;
+          const runs = res.runs;
+          // taskId 过滤拉取只覆盖该任务切片，其余任务台账保留；全量拉取整体替换。
+          if (taskId) set({ cronRuns: [...get().cronRuns.filter((r) => r.taskId !== taskId), ...runs] });
+          else set({ cronRuns: runs });
+        } catch {
+          /* 网络失败：保留旧快照 */
+        }
+      },
+
       actCronRail: async (sessionId, decision) => {
         const result = await client.call<CronRailActResult>(
           'cron.railAct',
@@ -1092,6 +1112,10 @@ export const useRemoteStore = create<RemoteStore>()(
           }
           case 'cron.updated':
             set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
+            break;
+          case 'cron.runsUpdated':
+            // 运行台账全量推送（与 cron.updated 同通道同源）：直接整体替换。
+            set({ cronRuns: Array.isArray(p.runs) ? (p.runs as CronRun[]) : get().cronRuns });
             break;
           case 'session.queued': {
             // 桌面队列快照推送（权威源）：派发/删除/编辑/拖拽/steer 全部实时到达。

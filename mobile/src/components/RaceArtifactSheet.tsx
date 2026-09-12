@@ -14,8 +14,9 @@ import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import MdPre from './MdCodeBlock';
 import { MdFenceScope } from './mdFence';
+import { EngineIcon } from './EngineIcon';
 import { Sheet } from './Sheet';
-import type { RemoteRaceArtifactKind } from '../rpc/protocol';
+import type { RemoteRaceArtifactKind, RemoteRaceRoleConfig } from '../rpc/protocol';
 
 /** 稳定 pre 渲染器：轮询刷新时避免 ReactMarkdown 因 inline 组件函数身份变化
  *  而重建 <pre>，导致代码块横向滚动位置归零（同 ApprovalCard）。 */
@@ -27,20 +28,25 @@ export default function RaceArtifactSheet({
   raceId,
   kind,
   title,
+  roleConfig,
   onClose,
 }: {
   raceId: string;
   kind: RemoteRaceArtifactKind | null;
   title: string;
+  roleConfig?: RemoteRaceRoleConfig | null;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
   const lastKeyRef = useRef('');
   const lastTitleRef = useRef('');
+  const lastRoleConfigRef = useRef<RemoteRaceRoleConfig | null>(null);
   if (kind) {
     lastKeyRef.current = `${raceId}:${kind}`;
     lastTitleRef.current = title;
+    if (roleConfig !== undefined) lastRoleConfigRef.current = roleConfig;
   }
+  const currentCfg = lastRoleConfigRef.current;
   const text = useRemoteStore((s) => (lastKeyRef.current ? s.raceArtifacts[lastKeyRef.current] : undefined));
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const [failed, setFailed] = useState(false);
@@ -61,9 +67,20 @@ export default function RaceArtifactSheet({
 
   return (
     <Sheet open={!!kind} onClose={onClose} dock>
-      <div className="flex items-center justify-between px-4 py-2.5">
-        <span className="text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>{lastTitleRef.current}</span>
-        <button type="button" onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label={t('close')}>
+      <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <span className="shrink-0 text-[14px] font-semibold text-ink">{lastTitleRef.current}</span>
+          {currentCfg && (
+            <span
+              className="inline-flex min-w-0 max-w-[220px] items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] text-ink-soft"
+              style={{ background: 'var(--bg-hover)', border: '1px solid var(--line)' }}
+            >
+              <EngineIcon engine={currentCfg.engine} size={12} className="shrink-0" />
+              <span className="truncate">{currentCfg.modelId || currentCfg.engine}</span>
+            </span>
+          )}
+        </div>
+        <button type="button" onClick={onClose} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink" aria-label={t('close')}>
           <X size={15} />
         </button>
       </div>

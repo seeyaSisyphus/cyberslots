@@ -1,6 +1,6 @@
-# 4.148 移动端变更对比在途状态保持 · 首个变更块单次定位 · 上下文折叠保留 · 右上角关闭按钮视觉对齐
+# 4.162 移动端变更对比在途状态保持 · 首个变更块单次定位 · 上下文折叠保留 · 右上角关闭按钮视觉对齐
 
-> 对应更新：2026-09-12 追加 · 归属模块：手机端工作区 / 变更对照（ChangeDiffView）· 涉及端：移动端 PWA / 手机浏览器 · 模块编号：§4.148
+> 对应更新：2026-09-12 追加 · 归属模块：手机端工作区 / 变更对照（ChangeDiffView）· 涉及端：移动端 PWA / 手机浏览器 · 模块编号：§4.162
 
 ## 一、背景与用户痛点
 
@@ -118,9 +118,9 @@ client
 
 ## 四、研发与设计规范沉淀（`AGENTS.md`）
 
-在根目录 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】增补沉淀第 74 条硬性契约：
+在根目录 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】增补沉淀第 97 条硬性契约：
 
-> **74. 移动端变更对比在途状态保持与关闭按钮视觉对齐契约（强制）**：移动端工作区代码差异视图（`ChangeDiffView`）首次定位第一个 hunk（`data-first-hunk`）必须限定在首次载入且数据归属匹配时（`loadedPathRef.current === path` 且首次触达），在途数据刷新（AI 执行推进 `workspaceRefreshKey`）严禁重复触发 `scrollIntoView`，杜绝用户横向浏览时长代码被暴力拉回最左侧，且刷新期间必须保留用户已手动展开的代码折叠上下文；头部文件统计（`DiffStat`）必须按详情栏关闭按钮内居中图标的可见墨迹右缘（约 25px）做等幅内缩补偿（`mr-2.5`），确保 `−N` 墨迹绝对不越过右上角关闭按钮。
+> **97. 移动端变更对比在途状态保持与关闭按钮视觉对齐契约（强制）**：移动端工作区代码差异视图（`ChangeDiffView`）首次定位第一个 hunk（`data-first-hunk`）必须限定在首次载入且数据归属匹配时（`loadedPathRef.current === path` 且首次触达），在途数据刷新（AI 执行推进 `workspaceRefreshKey`）严禁重复触发 `scrollIntoView`，杜绝用户横向浏览时长代码被暴力拉回最左侧，且刷新期间必须保留用户已手动展开的代码折叠上下文；头部文件统计（`DiffStat`）必须按详情栏关闭按钮内居中图标的可见墨迹右缘（约 25px）做等幅内缩补偿（`mr-2.5`），确保 `−N` 墨迹绝对不越过右上角关闭按钮。
 
 ---
 
@@ -131,9 +131,9 @@ client
 | `mobile/src/components/workspace/ChangeDiffView.tsx` | 修改 | `loadedPathRef` 与 `autoScrolledPathRef` 双守卫防重复定位；`firstLoad` 门控保护展开状态；`DiffStat` 增加 `mr-2.5` 右边缘墨迹对齐补偿 |
 | `docs/features/index.md` | 修改 | 顶部追加 2026-09-12 条目，更新最后更新时间与摘要 |
 | `docs/features/00-changelog.md` | 修改 | 顶部追加 2026-09-12 平行变更记录条目 |
-| `docs/features/04-features/04-148-mobile-workspace-diff-scroll-preserve-and-close-align.md` | 新增 | 本模块设计与实现文档 |
-| `docs/features/04-features/README.md` | 修改 | 模块总表增补 4.148 条目并更新总数至 141 个 |
-| `AGENTS.md` | 修改 | 增补第 74 条「移动端变更对比在途状态保持与关闭按钮视觉对齐契约（强制）」 |
+| `docs/features/04-features/04-162-mobile-workspace-diff-scroll-preserve-and-close-align.md` | 新增 | 本模块设计与实现文档 |
+| `docs/features/04-features/README.md` | 修改 | 模块总表增补 4.162 条目并更新总数至 155 个 |
+| `AGENTS.md` | 修改 | 增补第 97 条「移动端变更对比在途状态保持与关闭按钮视觉对齐契约（强制）」 |
 
 ---
 

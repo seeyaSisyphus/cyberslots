@@ -91,6 +91,11 @@ const CDP_RETRY_INTERVAL_MS = 500;
 /** capture_window 专用超时（JPEG 编码大窗口可超 3s 动作预算）。 */
 const WINDOW_CAPTURE_TIMEOUT_MS = 10_000;
 const CDP_ATTACH_BUDGET_MS = 10_000;
+/** 取帧空帧重试间隔：锁屏/桌面切换瞬间 desktopCapturer 会返回空帧，稍候重试一次。 */
+const EMPTY_FRAME_RETRY_DELAY_MS = 250;
+/** 截图超预算降档：先降质量重编（同帧），仍超再按此最长边重抓重编，全超才丢弃。 */
+const SCREENSHOT_FALLBACK_QUALITY = 60;
+const SCREENSHOT_FALLBACK_MAX_DIM = 1024;
 /** Chromium 系浏览器主程序名（basename 去 .exe 小写）。launch cdp 时识别浏览器
  *  目标 —— 只有浏览器才追加独立 --user-data-dir（Electron 应用有自己的 userData
  *  语义，改写其目录会导致应用数据丢失，代价远大于撞单实例锁）。 */
@@ -394,6 +399,8 @@ export class ComputerService {
   private streamSample: Uint8Array | undefined;
   private streamLastSentAt = 0;
   private streamPaused = false;
+  /** 推流失败日志节流：true = 连续失败期已记首条 warn，恢复成功前不再重复刷。 */
+  private streamFailing = false;
   private streamProfile: ComputerStreamProfile = { intervalMs: 700, quality: 60, maxDim: 1280 };
 
   onStateChange(cb: (state: ComputerPanelState, acting: ReadonlyMap<string, number>) => void): () => void {
@@ -434,6 +441,7 @@ export class ComputerService {
           clearInterval(this.streamTimer);
           this.streamTimer = undefined;
           this.streamSample = undefined;
+          this.streamFailing = false;
           log.info('computer', 'screen stream stopped', {});
         }
       },
@@ -452,6 +460,10 @@ export class ComputerService {
         return;
       }
       const thumbnail = await this.capturePrimaryThumbnail(this.streamProfile.maxDim);
+      if (this.streamFailing) {
+        this.streamFailing = false;
+        log.info('computer', 'screen stream capture recovered', {});
+      }
       const size = thumbnail.getSize();
       if (size.width <= 0 || size.height <= 0) return;
       // 帧差跳帧：画面没变不重复发（心跳带宽浪费）；至多 4s 强制一帧保活。
@@ -479,7 +491,11 @@ export class ComputerService {
       }
       for (const s of this.streamSubs) s.onFrame(frame);
     } catch (err) {
-      log.warn('computer', 'screen stream capture failed', { error: err instanceof Error ? err.message : String(err) });
+      // 连续失败期只记首条（锁屏/显卡瞬断会按 intervalMs 逐帧刷屏），恢复记一条 info。
+      if (!this.streamFailing) {
+        this.streamFailing = true;
+        log.warn('computer', 'screen stream capture failed', { error: err instanceof Error ? err.message : String(err) });
+      }
       if (!this.streamPaused) {
         this.streamPaused = true;
         for (const s of this.streamSubs) s.onState({ paused: true, reason: 'error', message: err instanceof Error ? err.message : String(err) });
@@ -893,6 +909,9 @@ export class ComputerService {
             ],
           };
         }
+        // 锁屏下 desktopCapturer 抓的是 Winlogon 安全桌面 → 必返空帧报错；read 闸口
+        // 放行后在此收口（handle 窗口截图走侧车 PrintWindow，不经 desktopCapturer 不受影响）。
+        if (this.isLocked()) return textResult('当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）', true);
         const data = await this.captureScreenJpeg();
         if (!data) return textResult('截图超出预算上限，已丢弃', true);
         this.screenshot = `data:image/jpeg;base64,${data}`;
@@ -1287,18 +1306,30 @@ export class ComputerService {
       width: Math.max(1, Math.round(width * scale)),
       height: Math.max(1, Math.round(height * scale)),
     };
-    const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
-    const source = sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
-    if (!source || source.thumbnail.isEmpty()) throw new Error('未获取到屏幕截图源');
-    return source.thumbnail;
+    // 锁屏/桌面切换瞬间 desktopCapturer 会返回空帧 —— 稍候立即重试一次，仍空才抛错。
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0) await cdpSleep(EMPTY_FRAME_RETRY_DELAY_MS);
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize });
+      const source = sources.find((s) => s.display_id === String(primary.id)) ?? sources[0];
+      if (source && !source.thumbnail.isEmpty()) return source.thumbnail;
+    }
+    throw new Error('未获取到屏幕截图源');
   }
 
-  /** 屏幕截图唯一出口：主屏缩略图 → JPEG q75，超预算丢弃（返回 undefined）。 */
+  /** 屏幕截图唯一出口：主屏缩略图 → JPEG q75；超预算先降质量重编、仍超再缩尺寸
+   *  重抓，全档仍超才丢弃（返回 undefined）。 */
   private async captureScreenJpeg(): Promise<string | undefined> {
-    const thumbnail = await this.capturePrimaryThumbnail();
-    const b64 = thumbnail.toJPEG(BUDGET.screenshotQuality).toString('base64');
+    let thumbnail = await this.capturePrimaryThumbnail();
+    let b64 = thumbnail.toJPEG(BUDGET.screenshotQuality).toString('base64');
     if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
-      log.warn('computer', 'screenshot exceeds budget, dropped', { chars: b64.length });
+      b64 = thumbnail.toJPEG(SCREENSHOT_FALLBACK_QUALITY).toString('base64');
+      if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
+        thumbnail = await this.capturePrimaryThumbnail(SCREENSHOT_FALLBACK_MAX_DIM);
+        b64 = thumbnail.toJPEG(SCREENSHOT_FALLBACK_QUALITY).toString('base64');
+      }
+    }
+    if (b64.length > BUDGET.screenshotDataUrlMaxChars) {
+      log.warn('computer', 'screenshot exceeds budget after downgrade, dropped', { chars: b64.length });
       return undefined;
     }
     this.screenshotAt = Date.now();

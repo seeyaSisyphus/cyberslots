@@ -36,9 +36,11 @@ const SRC = () => `D:\\rehome-src-${++seq}`;
 const WT = () => `C:\\rehome-wt-${seq}`;
 
 function makeSM(settingsExtra: Record<string, unknown> = {}): SessionManager {
+  // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
   const settings = {
     cnyRate: 7.2,
     workspaceAutoTrust: true,
+    workspaces: [] as unknown[],
     engineDefaults: {},
     browserUse: { enabled: false },
     computerUse: undefined,
