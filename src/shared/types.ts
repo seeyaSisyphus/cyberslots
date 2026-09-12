@@ -1182,6 +1182,11 @@ export type EngineEvent =
   /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
    *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
   | { type: 'system.notice'; turnId: number; text: string }
+  /** 主进程直写磁盘的会话公告同步（合流提交/合流回源/迁移隔离区的落账 note）——
+   *  磁盘已含此消息，渲染层只同步内存展示（按 id 去重）且不再落盘；
+   *  与 markPlanImplemented 的 sessionPlanImplemented 同模式：主进程直写磁盘必须
+   *  同步渲染层内存，否则打开中的会话看不到，且下次防抖落盘会用旧内存把它盖掉。 */
+  | { type: 'session.noteAppended'; message: UnifiedMessage }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
