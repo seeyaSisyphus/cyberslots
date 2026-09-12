@@ -56,7 +56,7 @@ LLM 输出流速率（t/s）与耗时口径契约：模型生成速率（单回�
 
 ## Tooltip 规范（强制）
 
-所有悬浮提示一律使用本程序自己的 `src/renderer/src/components/Tip.tsx` 的 `<Tip content={…}>` 组件；禁止原生 `title` 属性，禁止再引入其他 tooltip 库或自造浮层。`content` 支持 `string | ReactNode`——多行/表格类内容直接传 ReactNode（自带布局），不要传 `\n` 字符串（Tip 不做 pre-line 处理，换行会被折叠成空格）。数据列表与文本行（如 Headers、URL、日志、键值等）上的文本 Tip 必须携带 `onlyOverflow` 属性，仅在文本实际发生截断省略时才弹出，未截断的简短内容严禁弹窗遮挡。结构化浮层（如目录窥探器）严禁复读触发宿主行已有标题/数量等显性信息造成信息冗余，严禁套用带边框小方盒（Box-in-Box）导致浮层笨重；列表项采用极淡微细线（divide-y）一体化排版并依主次属性做视觉阶梯与超长省略保护。
+所有悬浮提示一律使用本程序自己的 `src/renderer/src/components/Tip.tsx` 的 `<Tip content={…}>` 组件；禁止原生 `title` 属性，禁止再引入其他 tooltip 库或自造浮层。`content` 支持 `string | ReactNode`——多行/表格类内容直接传 ReactNode（自带布局），不要传 `\n` 字符串（Tip 不做 pre-line 处理，换行会被折叠成空格）。数据列表与文本行（如 Headers、URL、日志、键值等）上的文本 Tip 必须携带 `onlyOverflow` 属性，仅在文本实际发生截断省略时才弹出，未截断的简短内容严禁弹窗遮挡。超长截断文本（如侧栏会话标题）悬浮展示完整内容必须搭配 `delay={500}` 防抖延时与 `onlyOverflow` 门禁，避免鼠标划过列表频繁误触发遮挡；结构化浮层（如目录窥探器）严禁复读触发宿主行已有标题/数量等显性信息造成信息冗余，严禁套用带边框小方盒（Box-in-Box）导致浮层笨重；列表项采用极淡微细线（divide-y）一体化排版并依主次属性做视觉阶梯与超长省略保护，应按需声明 `maxWidth`（如 380px）与 `w-max` 动态自适应，保障路径等长内容舒展排版。
 
 ## 日志系统规范（强制）
 
@@ -144,7 +144,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 | 状态 | 图标 | 写法 |
 |---|---|---|
 | running（执行中，含发送/投递在途 dispatching） | BrandSpinner（Lv1） | `<BrandSpinner size={12~13} />` |
-| starting（引擎启动中；**不是对话进行中**） | 金色静态圆点（桌面端） / 列表无图标（手机端） | 桌面 `<span className="h-1.5 w-1.5 rounded-full bg-accent" />`；手机端列表不绘制 |
+|starting（引擎启动中；**不是对话进行中**）|桌面侧栏无图标（显时间） / 总控台金点 / 手机端无图标|桌面侧栏直接显示相对时间、不绘制任何图标与圆点（防与未读金点混淆）；总控台等面板单独出现用静态金点；手机端列表不绘制|
 | awaiting（等待操作） | 黄问号呼吸 | `<CircleHelp size={13~14} className="animate-pulse text-warn" />` |
 | interrupted（被打断） | 琥珀静态圆点 | `<span className="h-1.5 w-1.5 rounded-full bg-warn" />` |
 | error（出错） | 红点或红叹号 | `bg-err` 圆点 / `<CircleAlert className="text-err" />` |
@@ -154,7 +154,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 规则：
 
 - 新增或修改任何会话状态展示（侧栏、总控台、计划面板、通知等），必须同步 `src/renderer/src/components/Sidebar.tsx` 的 `RowIndicator` 与 `src/renderer/src/components/mission/SessionCard.tsx` 两处既有实现，禁止同一状态在不同位置长得不一样。
-- 「执行中」是对话进行中语义，一律用 BrandSpinner（Lv1）。**引擎启动中（starting）是引擎生命周期状态，与对话是否进行中无关**：桌面端单独出现时用静态金点（可配「正在启动」文字），不得用 BrandSpinner / 流光 / 呼吸动效；手机端列表一律不绘制指示图标（用户决策：移动端无人关注引擎握手进度，勿把桌面金点移植回手机端）；仅当 `starting` 叠加发送或主进程投递在途（dispatching）时，才按对话进行中展示。
+- 「执行中」是对话进行中语义，一律用 BrandSpinner（Lv1）。**引擎启动中（starting）是引擎生命周期状态，与对话是否进行中无关**：桌面侧栏会话行单独出现时直接显示相对时间、不绘制任何图标与圆点（防误判为未读小黄点），总控台等面板单独出现时用静态金点（可配「正在启动」文字），不得用 BrandSpinner / 流光 / 呼吸动效；手机端列表一律不绘制指示图标（用户决策：移动端无人关注引擎握手进度，勿把金点移植回手机端）；仅当 `starting` 叠加发送或主进程投递在途（dispatching）时，才按对话进行中展示。
 - 状态徽章行内 BrandSpinner 推荐 12–13px（侧栏 13 / 总控台 12），保持 11–18px 红线内；行内需配状态文字时保持 `gap-1` 混排。
 
 ### 硬性规则
@@ -409,3 +409,4 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 90. **移动端整页/面板级等待与大场面拉霸动效契约（强制）**：全屏或容器宽高 $\ge 300\text{px} \times 60\text{px}$ 的整页未就绪态（如用量统计 `UsageStatsTab` 首次加载、会话详情 `SessionPage` 冷启动/重连握手 `!listLoaded`/`!session`）必须使用 `BrandHero size={56}` 搭配 `.hero-in` 错峰入场动效，与桌面端 `UsageView` 及移动端 `HomePage` 首屏占位保持同构；行内 `BrandSpinner`（推荐 11~18px）严禁放大至 32px 充当大场面等待导致视觉空旷单薄；切入会话时的毫秒级瞬态消息拉取（`!tailLoaded`）维持轻量指示，防 3.2s 长周期动效被腰斩闪烁。
 91. **移动端二级抽屉高抽屉压制与防底层透出契约（强制）**：在已有抽屉（如新建工作区、定时任务、导出）之上弹出的二级/子级全功能抽屉（如目录浏览器 `FolderBrowser`），卡片容器必须声明固定的高抽屉规格（`h-[88vh] max-h-[88vh]`）与 `z-50` 顶层遮罩（`bg-black/50 backdrop-blur-sm`），严禁未设固定高度仅凭 `max-h` 随内容自适应缩放（在少项或空列表时卡片高度塌缩，导致底层高达 82vh 的一级抽屉 Header 顶栏及关闭按钮在二级抽屉上方大面积透出造成视觉混乱）；高抽屉卡片顶部（12vh）在几何上必须绝对高出并压制一级抽屉（18vh），从物理上彻底遮蔽一级抽屉 Header，确保上方露出的背景纯净虚化。
 92. **移动端下拉浮层零文档流挤占与绝对定位契约（强制）**：抽屉与卡片内的下拉/弹出菜单（如排序选项、筛选菜单），必须采用绝对定位浮层（`absolute right-0 top-full mt-2 z-40`）结合全屏透明遮罩（`fixed inset-0 z-30`，点击外部自然关闭）与 `pop-in` 动效；严禁作为普通块级元素插入 DOM 文档流（会挤压推移下方的列表项，并将贴底弹性抽屉的高度撑大导致整个抽屉顶栏瞬间向上窜升数十至上百像素产生恶性视觉跳动）。
+93. **跨端图片灯箱受控画廊与多图切换契约（强制）**：全应用图片放大预览（`Lightbox`）必须统一接入受控多图画廊契约（`srcs: ReadonlyArray<LightboxSlot>` + `index: number | null` + `onIndexChange`），严禁单图孤立查看；同组多图时桌面支持悬浮翻页箭头、等宽 `n / m` 计数与键盘 ←→ 键（焦点在输入框等可编辑区必须守卫让位），移动端 1x 原始大小时支持单指水平手势滑动换图（松手 $\ge 60\text{px}$ 或 $v \ge 0.4\text{px/ms}$ 切换，边界施加 0.35 柔和阻尼跟手反馈，放大态 $scale > 1$ 严格锁定平移），单图时彻底隐去箭头与计数；损坏/丢失图片槽位统一标记为不可用特殊值（`LIGHTBOX_FAILED`）并渲染「图片不可用」占位，左右导航自动跳过损坏槽位，绝不无限转圈。

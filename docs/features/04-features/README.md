@@ -1,4 +1,4 @@
-本章 151 个功能模块（编号至 4.158）已按模块拆分为独立文件：
+本章 152 个功能模块（编号至 4.159）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -152,3 +152,4 @@
 | 4.156 跨引擎子代理/后台派发回执正名与后台活跃生命周期契约 · Kimi 等待卡任务具名化 · 双端展开态「任务/结果」状态机 | [04-156-subagent-receipt-and-background-lifecycle-parity.md](04-156-subagent-receipt-and-background-lifecycle-parity.md) |
 | 4.157 双端工具与任务卡片失败态去红色边框 · 中性纤细边框收敛 · 显式红色 Failed 状态文字契约 | [04-157-failed-card-neutral-border-and-text-only-error-state.md](04-157-failed-card-neutral-border-and-text-only-error-state.md) |
 | 4.158 移动端会话列表树形血统导轨架构重构 · 彻底解决间隙断裂与变色 · 16px 大圆角与主卡左缘共线贯通 · 折叠态金色品牌高亮与去悬空孤立线 | [04-158-mobile-session-tree-and-branch-rail-polish.md](04-158-mobile-session-tree-and-branch-rail-polish.md) |
+| 4.159 跨端图片灯箱受控画廊与多图连续切换 · 桌面键盘与悬浮箭头寻址 · 移动端水平滑动手势换图 · 损坏槽位自动跳过与占位分流 | [04-159-cross-platform-lightbox-gallery-and-image-switching.md](04-159-cross-platform-lightbox-gallery-and-image-switching.md) |
