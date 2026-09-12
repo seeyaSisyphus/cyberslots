@@ -24,6 +24,7 @@ import { CronBuilder } from './cron/CronBuilder';
 import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { SessionPickerSheet } from './cron/SessionPickerSheet';
 import { RunDetailSheet } from './cron/RunDetailSheet';
+import { InterruptedCronCard } from './cron/InterruptedCronCard';
 import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
 import { triggerImagePicker } from '../services/images';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
@@ -279,6 +280,15 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
           </div>
         ) : (
           <div className="space-y-2">
+            {/* 中断恢复卡（仅全局视图；scoped 对话内清单不打扰） */}
+            {!scoped && (
+              <InterruptedCronCard
+                onOpenSession={(sid) => {
+                  onClose();
+                  location.hash = `#session/${sid}`;
+                }}
+              />
+            )}
             {visibleTasks.map((taskItem) => (
               <TaskRow
                 key={taskItem.id}
