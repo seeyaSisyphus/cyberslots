@@ -71,4 +71,6 @@
   - **⑤ 手机端首发赛马宿主会话自动命名** —— `src/main/remote/rpcHandler.ts` 处理 `race.create` 成功后复用 `autoTitleRemote`，默认标题时截取任务前 24 字或异步生成 AI 标题，与桌面端对齐；
   - **⑥ 验证** —— 自动化单测 `RacePage.test.tsx`、`HomePage.raceStrip.test.tsx`、`RaceStatusPill.render.test.tsx`、`RaceStatsCard.test.tsx`、`RaceDecisionCard.test.tsx`（5 套件 12 项测试全部 PASS），详细架构与用例见 [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md)。
 
+- **★ 移动端赛马执行过程抽屉与主对话统一流渲染管线（2026-09-12，功能设计遗漏与管线收口，详见 §4.148）**：移动端点击赛马泳道查看执行过程此前仅通过简陋单行文字（`messageLine`）展示，思考过程全量平铺且无回合折叠；角色会话不入侧栏导致审批卡死；现抽取 `StreamItems` 公共渲染出口（`buildRenderItems` / `StreamItemNode` / `RenderItemNode`）实现与主对话 100% 同构渲染（思考折叠、活动窗、独立工具卡），抽屉内增加审批直通横幅、流式贴底跟随与 `BackToBottom` 悬浮组件，详见 [04-148-mobile-race-lane-sheet-stream-items-pipeline.md](04-148-mobile-race-lane-sheet-stream-items-pipeline.md)。
+
 > [← 返回总览](../index.md)
