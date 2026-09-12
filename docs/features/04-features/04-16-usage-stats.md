@@ -76,6 +76,11 @@
   - **③ 移动端协议扩充与抽屉同构（`mobile/src/components/SessionUsageSheet.tsx` / `protocol.ts`）** —— 协议扩展 `SessionUsageCost.race`；移动端把赛马 calls/tokens 并入顶部合计，费用卡内拆出胶囊行展示 `sessUsageRace`；
   - **④ 研发规范沉淀** —— 在 `AGENTS.md` 沉淀「赛马角色会话消耗展示层归并契约」；
   - **⑤ 验证** —— `src/main/engine/SessionManager.checkpoint.test.ts` 新增「sessionUsageCost：宿主归并赛马角色会话消耗」单测（PASS）；`mobile/src/components/SessionUsageSheet.test.tsx` 补齐字段断言（PASS）。
+- **赛马统计卡估算费用接入 displayCurrency 显示币种设置（2026-09-12 追加，双端费用展示遗漏收口，详见 §4.148）**：用户反馈设置费率显示币种为 CNY 时，赛后统计卡中依然显示为 USD。经查，费用统计核心台账统一按 USD 汇总并在入账时已根据 `cnyRate` 折算；但桌面端 `RaceStatsCard.tsx` 调 `fmtCost` 漏传 `currency` 与 `rate` 走缺省 `'usd'`，移动端 `RaceStatsCard.tsx` 本地 `fmtCost` 硬编码写死 `$` 符号。属「全局显示币种在局部展示卡片遗漏消费」的功能设计遗漏。本轮收口：
+  - **① 桌面端传参补齐（`src/renderer/src/components/race/RaceStatsCard.tsx`）** —— 从 `useChatStore` 读取 `settings.displayCurrency` 与 `settings.cnyRate`，两处 `fmtCost` 调用全量传参；
+  - **② 移动端币种感知重构（`mobile/src/components/RaceStatsCard.tsx`）** —— 本地 `fmtCost` 升级为币种感知版本，从 `useRemoteStore` 读配置，当为 `cny` 时按汇率折算、前置 `¥` 符号并使用 `<¥0.07` 极小额阈值；
+  - **③ 研发规范沉淀** —— 在 `AGENTS.md` 沉淀「用量与费用估算展示币种全局消费契约（强制）」；
+  - **④ 验证** —— 双端单测与类型检查全量通过，CNY 配置下赛后统计卡与用量看板金额口径 100% 同构对账。
 - 实现：`src/main/usage/providerQuota.ts`、`src/main/usage/dshCredential.ts`、`src/main/usage/ompQuota.ts`、`SessionManager.usageStats`、`src/renderer/src/components/UsageView.tsx`（大窗+趋势图+日历选择器）/ `UsageQuota.tsx`（入口按钮+小窗+QuotaRow+useProviderQuotas + `OmpAccountsGrid`/`OmpQuotaRow`/`useOmpQuota`）、`mobile/src/components/UsageStatsTab.tsx`（`OmpAccountRow`）；i18n `usage*` / `quota*` / `quotaLeft` / `quotaDaily` 词条（zh+en）
 
 > [← 返回总览](../index.md)

@@ -15,6 +15,7 @@ LLM 输出流速率（t/s）与耗时口径契约：模型生成速率（单回�
 引擎进程销毁与热重启串行等死透契约：`adapter.dispose()` 杀子进程（Windows `taskkill` / POSIX 信号）属于异步派单，热重启（合流回源/工作区变更/迁移）紧跟重 spawn；若旧进程尚未退出，残留状态锁（如 codex sqlite state 锁）会导致新进程启动即崩（`code=1`）；`dispose` 必须通过 `awaitEngineTreeExit(child)` 串行等待子进程真正退出（超时兜底放行），严禁裸发信号立即返回。
 赛马角色会话消耗展示层归并契约：赛马角色会话不入侧栏，其消耗在会话顶栏用量面板（`sessionUsageCost`）中作为宿主对话展示层口径归并（`race: { sessions, calls, input, output, cached, costUsd }`），面板总额与模型分布含赛马且拆行展示「其中赛马」；全局用量统计（`usageStats`）仍按各角色会话台账独立聚合，绝不双计；角色会话自身（`meta.raceId`）严禁递归归并。
 后台挂起账本终结减记与绝对超时契约：引擎后台任务挂起账本（如 CodexAdapter `bgAlive`）在启动嗅探后，必须在观测到子代理终态（completed/interrupted/turn_completed）时即刻终结减记，严禁仅依赖起跑清零导致父回合内消费完成时发生假阳性无限挂起；编排层（RaceManager `awaitingBgDrain`）后台挂起等待必须挂载绝对超时定时器（15 分钟），超时强制按已有产物交卷兜底防死锁；进程重启时判定初审在飞（`preJudgeInflight`）必须作为中断恢复以重启评审链。
+用量与费用估算展示币种全局消费契约：全应用所有费用估算展示卡片与文本（含桌面端与移动端赛马统计卡 `RaceStatsCard`、会话顶栏 `SessionUsageChip`/`SessionUsageSheet`、用量看板等）严禁硬编码 `$` 美元符号或依赖缺省 usd 参数；必须统一消费 `settings.displayCurrency`（'usd' | 'cny'）与 `settings.cnyRate` 汇率折算，保证用户设置 CNY 时全链路展示人民币（`¥`）金额与 `<¥0.07` 极小额阈值。
 
 ## 常用命令
 
@@ -384,3 +385,4 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 71. **移动端赛马全链路天体星轨动效与去文字噪声规范（强制）**：赛马进行中状态指示严禁使用脱节的独立黄色/彩色状态圆点；进行态赛马图标圆片（`RaceHorseOrbitIcon`）、选手引擎图标（`RacerEngineBadge`）与赛程进度节点一律挂载顺时针金色引力公转星轨动效（`PlanetOrbit`，`engine-orbit-ring` + 错峰脉冲星芒）；首页赛马卡与 Rail 行条严禁堆叠「赛马进行中」、「进入赛场」或「赛马 · 」等冗余文字噪音，优先展示赛马任务标题并在右侧展示精炼环节名；首发赛马宿主会话必须复用 `autoTitleRemote` 自动截取前 24 字或异步生成 AI 标题，杜绝宿主残留「新会话」哨兵标题。
 72. **首屏加载窗口触控意图捕获契约（强制）**：在会话数据加载中或整页 Loading 期（`!listLoaded || !session`），滚动容器尚未挂载（`listRef.current === null`）时，触摸跟踪器（`onTouchStart`）仍必须精准记录手势起点坐标与累计位移；严禁因容器未就绪直接 bail 导致加载期上滑对打断机制不可见，确保首屏消息上屏、恢复定时器与 ResizeObserver 均能感知打断信号保持视口位置并露出「回到底部」按钮，杜绝内容落地瞬间强拽回底部。
 73. **移动端赛马初审实时预览、断连状态保留与完赛冲线契约（强制）**：AI 初审评审等待卡（`RaceDecisionCard`）必须周期拉取 `preJudge` 角色会话最新流式正文/思考行并以紧凑滚动区展示，桌面投影与 RPC 校验严禁排除内部临时角色 `preJudge`；锁屏/断连期间 `refreshRaces` 失败必须保留上一次成功列表快照，回前台三通道（`visibilitychange/pageshow/online`）与全量刷新（`refreshAll`）必须即刻补拉，详情页以 `racesLoaded` 区分同步中与真不存在以杜绝误报；完赛态（`stage === 'done'`）跑过角色（`sessions[role]` 存在）必须统一冲线收尾，泳道抽屉拉取严格分流加载中、加载失败与无内容三态，严禁将网络错误或加载中误显为「等待中」。
+74. **赛马环节重跑与改选手入口上下文收归契约（强制）**：赛马重跑与选手配置调整严禁在顶栏等全局位置悬挂脱节按钮；必须严格收归环节上下文（选策略页「重跑规划/调整选手」、方案评审页「重新出方案/调整选手」、错误横幅「重选策略/调整选手/重试当前阶段」）；选手改动保存后由编排器感知停摆状态自动重跑，与桌面 RaceView/JudgePanel 保持统一心智。
