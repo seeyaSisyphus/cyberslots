@@ -1349,7 +1349,7 @@ function TaskForm({
           className="flex items-center gap-1.5 rounded-lg px-4 py-1.5 text-[12px] font-medium text-white"
           style={{ background: 'var(--accent)', opacity: canSave ? 1 : 0.5 }}
         >
-          {saving && <BrandSpinner size={12} />}
+          {saving && <BrandSpinner size={12} color="#fff" />}
           保存
         </button>
       </div>

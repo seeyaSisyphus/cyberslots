@@ -8,7 +8,9 @@
 
 import { useEffect, useState } from 'react';
 
-import { Loader2, X } from 'lucide-react';
+import { X } from 'lucide-react';
+
+import { BrandSpinner } from './brand';
 
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
@@ -58,7 +60,7 @@ export default function WebAcceptCompareDialog(): JSX.Element | null {
 
         {compare.phase === 'loading' ? (
           <div className="flex items-center justify-center gap-2 py-16 text-ui text-ink-soft">
-            <Loader2 size={15} className="animate-spin text-accent" />
+            <BrandSpinner size={15} color="var(--accent)" />
             {t('webAcceptLoading')}
           </div>
         ) : compare.phase === 'stale' || compare.phase === 'error' ? (

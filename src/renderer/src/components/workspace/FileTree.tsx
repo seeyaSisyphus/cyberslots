@@ -706,7 +706,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               disabled={refreshing}
               className="flex h-6 w-6 items-center justify-center rounded-md text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none disabled:opacity-50"
             >
-              {refreshing ? <BrandSpinner size={13} /> : <RefreshCw size={14} />}
+              {refreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
             </button>
           </Tip>
         </div>
@@ -770,7 +770,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         {/* 根目录未到达（undefined）= 读盘中，与空目录（[]）区分 — 避免初载瞬间的无指示空白 */}
         {children[primary] === undefined && !error ? (
           <div className="flex items-center gap-2 px-2 py-2 text-[12px] text-ink-faint">
-            <BrandSpinner size={12} /> {t('treeReadingDir')}
+            <BrandSpinner size={12} color="var(--accent)" /> {t('treeReadingDir')}
           </div>
         ) : multi ? (
           // 多根：每个项目一个可折叠分组（VS Code 多根风格），active 徽标跟随会话。
@@ -1130,7 +1130,7 @@ function DeleteConfirmModal({
             onClick={() => void handleConfirm()}
             className="flex items-center justify-center gap-1.5 rounded-lg bg-err px-5 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-60"
           >
-            {deleting && <BrandSpinner size={14} />}
+            {deleting && <BrandSpinner size={14} color="#fff" />}
             <span>{t('treeDelete')}</span>
           </button>
         </div>

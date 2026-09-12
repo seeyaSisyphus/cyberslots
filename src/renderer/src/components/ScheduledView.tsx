@@ -360,7 +360,7 @@ function TaskRow({
         {/* 多目标运行进度：终态条目/总目标 + 温和取消（不杀在途回合，只停后续派发） */}
         {runningRun && runProgress && (
           <span className="flex shrink-0 items-center gap-1.5 rounded-md bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent">
-            <BrandSpinner size={13} />
+            <BrandSpinner size={13} color="var(--accent)" />
             <span className="tabular-nums">
               {runProgress.terminal}/{runProgress.total}
             </span>
@@ -385,7 +385,7 @@ function TaskRow({
             }}
             className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-accent disabled:opacity-50"
           >
-            {running ? <BrandSpinner size={13} /> : <Play size={13} />}
+            {running ? <BrandSpinner size={13} color="var(--accent)" /> : <Play size={13} />}
           </button>
         </Tip>
         <Tip content={t('cronEdit')}>
@@ -1068,7 +1068,7 @@ function TaskForm({
               disabled={saving || !!saveBlockTip}
               className="flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90 disabled:opacity-60"
             >
-              {saving && <BrandSpinner size={12} />}
+              {saving && <BrandSpinner size={12} color="#fff" />}
               {t('cronSave')}
             </button>
           </Tip>
