@@ -266,4 +266,115 @@ describe('CronService 多目标批量任务', () => {
     svc.delete('t1');
     expect(svc.listRuns()).toHaveLength(0);
   });
+
+  it('执行中追加目标：串行轮到即跑，总数实时增长', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { svc, sessions } = makeService({
+      metas: [meta('s1'), meta('s2'), meta('s3')],
+      promptImpl: (id) => (id === 's1' ? gate : Promise.resolve()),
+    });
+    svc.save(task({ serial: true }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.items[0]?.status).toBe('running'));
+    svc.save(task({ serial: true, sessionIds: ['s1', 's2', 's3'] }));
+    expect(svc.listRuns('t1')[0]!.items).toHaveLength(3);
+    expect(svc.listRuns('t1')[0]!.items[2]!.status).toBe('pending');
+    release();
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(svc.listRuns('t1')[0]!.items.map((i) => i.status)).toEqual(['done', 'done', 'done']);
+    expect(sessions.prompt).toHaveBeenCalledTimes(3);
+  });
+
+  it('执行中追加目标：并行下一轮 drain 捞起', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { svc, sessions } = makeService({
+      metas: [meta('s1'), meta('s2'), meta('s3')],
+      promptImpl: (id) => (id === 's1' ? gate : Promise.resolve()),
+    });
+    svc.save(task({}));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.items.find((i) => i.sessionId === 's1')?.status).toBe('running'));
+    svc.save(task({ sessionIds: ['s1', 's2', 's3'] }));
+    release();
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(svc.listRuns('t1')[0]!.items.map((i) => i.status)).toEqual(['done', 'done', 'done']);
+    expect(sessions.prompt).toHaveBeenCalledTimes(3);
+  });
+
+  it('执行中移除目标：pending 项记 canceled（已从任务移除），在途项继续', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { svc } = makeService({ promptImpl: (id) => (id === 's1' ? gate : Promise.resolve()) });
+    svc.save(task({ serial: true }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.items[0]?.status).toBe('running'));
+    svc.save(task({ serial: true, sessionIds: ['s1'] }));
+    const removed = svc.listRuns('t1')[0]!.items.find((i) => i.sessionId === 's2');
+    expect(removed?.status).toBe('canceled');
+    expect(removed?.error).toContain('已从任务移除');
+    release();
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('partial'));
+  });
+
+  it('执行中保存同目标集：不重复追加；prompt 改动不影响当前 run（快照语义）', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { svc, sessions } = makeService({ promptImpl: (id) => (id === 's1' ? gate : Promise.resolve()) });
+    svc.save(task({ serial: true }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.items[0]?.status).toBe('running'));
+    svc.save(task({ serial: true, prompt: '改 prompt' }));
+    expect(svc.listRuns('t1')[0]!.items).toHaveLength(2);
+    release();
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    // 后派发的 s2 仍用起跑时快照的 prompt，编辑下次触发才生效。
+    expect(sessions.prompt).toHaveBeenNthCalledWith(2, 's2', '干活', undefined, undefined, undefined, 'auto');
+  });
+
+  it('stopOnError 中止后：执行中追加的 pending 项同样不再派发', async () => {
+    let reject!: (e: Error) => void;
+    const gate = new Promise<void>((_, rej) => {
+      reject = rej;
+    });
+    const { svc, sessions } = makeService({
+      metas: [meta('s1'), meta('s2'), meta('s3')],
+      promptImpl: (id) => (id === 's1' ? gate : Promise.resolve()),
+    });
+    svc.save(task({ sessionIds: ['s1', 's2'], serial: true, stopOnError: true }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.items[0]?.status).toBe('running'));
+    svc.save(task({ sessionIds: ['s1', 's2', 's3'], serial: true, stopOnError: true }));
+    expect(svc.listRuns('t1')[0]!.items).toHaveLength(3);
+    reject(new Error('boom'));
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('error'));
+    expect(svc.listRuns('t1')[0]!.items.map((i) => i.status)).toEqual(['error', 'canceled', 'canceled']);
+    expect(sessions.prompt).toHaveBeenCalledTimes(1);
+  });
+
+  it('执行中删除任务：收尾不崩、不回写任务字段、台账不复活', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const { svc } = makeService({ promptImpl: (id) => (id === 's1' ? gate : Promise.resolve()) });
+    svc.save(task({ serial: true }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.items[0]?.status).toBe('running'));
+    svc.delete('t1');
+    expect(svc.listRuns()).toHaveLength(0);
+    release();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(svc.list()).toHaveLength(0);
+    expect(svc.listRuns()).toHaveLength(0);
+  });
 });
