@@ -4311,6 +4311,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
         else delete next[sessionId];
         return { dispatching: next };
       });
+      // 占用结束（含 worktree 合流/迁移占用——它不产 turn.ended）踢一次出队，
+      // 防期间排队的消息滞留。noRetry 一次性探测：回合在跑时不武装重试循环，
+      // userStopped 扣留语义由 turn.ended 分支独占决定。
+      if (!event.active) dispatchNextQueued(get, set, sessionId, { noRetry: true });
       return;
       case 'subagents.update':
         mutateUi(set, sessionId, (ui) => ({
@@ -4987,8 +4991,10 @@ function canDispatchQueuedNow(get: GetFn, sessionId: string): boolean {
   return true;
 }
 
-/** 派发队列下一条（跳过 steering 项）。会话仍忙时不摘队，500ms 后重试。 */
-function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
+/** 派发队列下一条（跳过 steering 项）。会话仍忙时不摘队，500ms 后重试。
+ *  noRetry：一次性探测（不武装重试定时器）——session.dispatching 结束踢出队用，
+ *  避免重试循环悬在整个回合上、覆盖 turn.ended 的 userStopped 扣留语义。 */
+function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { noRetry?: boolean }): void {
   const existing = queueDispatchTimers.get(sessionId);
   if (existing) clearTimeout(existing);
   queueDispatchTimers.delete(sessionId);
@@ -5000,6 +5006,7 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string): void {
   // archiveSession 会重新触发 dispatchNextQueued；cron/auto 自动化来源仍可运行。
   if (nextMeta?.archived && queue[idx]!.source !== 'cron' && queue[idx]!.source !== 'auto') return;
   if (!canDispatchQueuedNow(get, sessionId)) {
+    if (opts?.noRetry) return;
     queueDispatchTimers.set(
       sessionId,
       setTimeout(() => {
