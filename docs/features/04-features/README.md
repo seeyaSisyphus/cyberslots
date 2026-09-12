@@ -1,4 +1,4 @@
-本章 138 个功能模块（编号至 4.145）已按模块拆分为独立文件：
+本章 139 个功能模块（编号至 4.146）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -139,3 +139,4 @@
 | 4.143 移动端 BrandSpinner 品牌星芒加载图标配色全链路收敛 · 消除浅色模式下继承 currentColor 导致的墨色发黑 · 全应用页面大占位与活动窗统一绑定品牌主体色 var(--accent) / var(--brand-star) | [04-143-mobile-brand-spinner-accent-color-unification.md](04-143-mobile-brand-spinner-accent-color-unification.md) |
 | 4.144 移动端赛马全链路 UI 视觉重构 · 天体引力公转星轨 Loading 动效 · 赛马详情页阶段状态机与进度面板 · 手机端首发赛马宿主会话自动命名 | [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md) |
 | 4.145 移动端首屏加载窗口触控打断机制与构建自包含化（加载期触摸手势全量捕获 · 消除内容落地视口强拽回底部 · vitest/jsdom 独立依赖补齐） | [04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md](04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md) |
+| 4.146 赛马消耗宿主对话归并 · 赛马费用链打通 · Codex 后台子代理初审死锁根治与绝对超时熔断 | [04-146-race-usage-host-aggregation-and-codex-deadlock-fix.md](04-146-race-usage-host-aggregation-and-codex-deadlock-fix.md) |

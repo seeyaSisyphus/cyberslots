@@ -70,6 +70,12 @@
   - **① 独立定价条目（`src/main/usage/pricing.ts`）** —— 新增 `{ model: 'k3-256k', currency: 'cny', input: 10.0, output: 50.0, cacheRead: 1.0 }` 官方 256k 独立优惠费率条目；
   - **② 查询变体自动剥离（`queryVariants`）** —— 新增 `if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));`，使用户输入 `kimi-k3-256k` 亦能自动剥离前缀精准命中 `k3-256k` 定价条目；
   - **③ 验证** —— 单元测试 `src/main/usage/pricing.test.ts` 新增覆盖 `k3-256k` 独立命中与变体互认（PASS）。
+- **赛马角色消耗展示层归并宿主对话用量面板（2026-09-11 追加，功能设计遗漏收口，详见 §4.146）**：用户反馈在宿主对话中发起深度赛马并消耗大量 Token 后，全屏用量统计页显示高额消耗，但宿主会话顶栏「本对话累计用量」（`SessionUsageChip`）与移动端用量卡（`SessionUsageSheet`）中仅展示宿主自身几个回合的微量消耗，赛马角色会话因侧栏隐藏而在对话层完全隐形。根因分析：系统设计了赛马寄生于宿主对话（`parentSessionId`），但在会话用量聚合（`SessionManager.sessionUsageCost`）中遗漏了名下赛马角色会话的展示层归并，属功能设计遗漏。本轮收口：
+  - **① 主进程 SSOT 归并与解耦注入（`SessionManager.ts` / `src/main/index.ts`）** —— `sessionUsageCost` 拆分为 `ownUsageCost`（会话自身口径不变）+ 赛马消耗动态归并（遍历 `raceRoleSessionsResolver` 返回的角色会话累计），结果在 `SessionUsageCost` 新增 `race` 独立拆分块（角色数/calls/input/output/cached/costUsd/costPartial）；装配层注入回调解耦 RaceManager，杜绝模块循环依赖；
+  - **② 架构红线守护** —— 归并仅在展示层只读投影，绝不把角色的 `turn_end` 行写入宿主消息文件，确保全局 `usageStats` 与各会话独立台账零双计；角色会话自身（`meta.raceId != null`）禁止递归归并；已删除角色会话安全跳过；
+  - **③ 桌面端顶栏 Chip 呈现与浮层展开重拉（`SessionUsageChip.tsx`）** —— 请求次数、Token 消耗与缓存率全量并入赛马角色份；明细卡新增「其中赛马 ¥X.XX」独立拆分行；明细浮层展开时（`open === true`）显式补拉一次 `fetchCost()`，覆盖赛马期间宿主空闲的刷新盲区；
+  - **④ 移动端用量卡同构（`mobile/src/components/SessionUsageSheet.tsx`）** —— protocol 协议扩充，移动端 Hero 双卡数字同口径并入，卡片下方展示同款「其中赛马」拆分提示，i18n 词条双语补齐；
+  - **⑤ 验证** —— `src/main/engine/SessionManager.checkpoint.test.ts` 新增 5 项归并集成单测（含全局零双计严格断言，16/16 PASS）；移动端组件单测全部通过。
 - 实现：`src/main/usage/providerQuota.ts`、`src/main/usage/dshCredential.ts`、`src/main/usage/ompQuota.ts`、`SessionManager.usageStats`、`src/renderer/src/components/UsageView.tsx`（大窗+趋势图+日历选择器）/ `UsageQuota.tsx`（入口按钮+小窗+QuotaRow+useProviderQuotas + `OmpAccountsGrid`/`OmpQuotaRow`/`useOmpQuota`）、`mobile/src/components/UsageStatsTab.tsx`（`OmpAccountRow`）；i18n `usage*` / `quota*` / `quotaLeft` / `quotaDaily` 词条（zh+en）
 
 > [← 返回总览](../index.md)

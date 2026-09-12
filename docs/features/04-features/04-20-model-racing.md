@@ -68,4 +68,11 @@
   - **⑤ 手机端首发赛马宿主会话自动命名** —— `src/main/remote/rpcHandler.ts` 处理 `race.create` 成功后复用 `autoTitleRemote`，默认标题时截取任务前 24 字或异步生成 AI 标题，与桌面端对齐；
   - **⑥ 验证** —— 自动化单测 `RacePage.test.tsx`、`HomePage.raceStrip.test.tsx`、`RaceStatusPill.render.test.tsx`、`RaceStatsCard.test.tsx`、`RaceDecisionCard.test.tsx`（5 套件 12 项测试全部 PASS），详细架构与用例见 [04-144-mobile-race-ui-and-host-auto-title.md](04-144-mobile-race-ui-and-host-auto-title.md)。
 
+- **★ 赛马阶段费用估算实时接通与持证入账（2026-09-11 追加，功能设计遗漏收口）**：赛后统计卡（`RaceStatsCard`）虽具备费用列展示，但此前主进程 `RaceManager.onTurnEnded` 仅累加了 token，未调用计价算法计算费用，导致统计卡所有环节费用恒定显示为 `$0.00`。本轮在 `RaceManager.ts` 收口：角色回合收尾时解析当前模型并调 `findPricing` + `estimateRowCostUsd`（支持错峰分段/上下文阶梯/CNY 折算/缓存折价），将 `costUsd` 与 `cachedInputTokens`、`contextUsed` 累加至 `RaceStats` 对应阶段统计桶并推流，彻底修复赛后费用全零缺陷。
+- **★ Codex 后台子代理初审死锁根治与 15 分钟绝对超时兜底（2026-09-11 追加，状态机与容错收口，详见 §4.146）**：
+  - **① CodexAdapter 子代理终结减记（`CodexAdapter.ts`）** —— 新增 `releaseBackgroundAgent`：在收到子线程 `SubAgentActivity` completed/interrupted 与 `turn/completed` 时精准从 `backgroundActiveAgents` 去重集清除并减记 `bgAlive` 广播 `terminated`，彻底根除父回合内直接消费完子代理结果时因接续回合永不触发而引发假阳性挂起（`backgroundPending: true`）的死锁根因；
+  - **② 15 分钟绝对超时熔断（`RaceManager.ts`）** —— `awaitingBgDrain` 升级为带定时器的 `Map`（`BG_DRAIN_MAX_WAIT_MS = 15 * 60 * 1000`），若 drain 信号迟迟不到，15 分钟强制交卷推进，杜绝任何引擎挂起假阳性或后台僵尸任务卡死赛马；
+  - **③ 初审在飞重启恢复** —— `loadPersisted` 将初审未出推荐且未采纳的在途状态正确识别为可恢复中断态，在界面露出「▶ 继续赛马」重跑入口；
+  - **④ 验证** —— `CodexAdapter.test.ts` 新增 3 项子代理生命周期单测（全部 PASS），端到端赛马初审流程完全畅通。
+
 > [← 返回总览](../index.md)
