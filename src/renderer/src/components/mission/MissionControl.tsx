@@ -319,7 +319,7 @@ export default function MissionControl(): JSX.Element {
                   onClick={() => setConfirmStopAll(true)}
                   className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
                 >
-                  {stopAllBusy ? <BrandSpinner size={11} /> : <OctagonX size={11} />}
+                  {stopAllBusy ? <BrandSpinner size={11} color="var(--err)" /> : <OctagonX size={11} />}
                   {t('mcStopAll')}
                 </button>
               </Tip>
@@ -345,7 +345,7 @@ export default function MissionControl(): JSX.Element {
                   onClick={resumeAll}
                   className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-ok/15 hover:text-ok disabled:opacity-40"
                 >
-                  {resumeAllBusy ? <BrandSpinner size={11} /> : <Play size={11} />}
+                  {resumeAllBusy ? <BrandSpinner size={11} color="var(--ok)" /> : <Play size={11} />}
                   {t('mcResumeAll')}
                 </button>
               </Tip>
@@ -691,7 +691,7 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
             className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-accent disabled:opacity-50"
           >
             {/* 进行中态用品牌 spinner 替换图标，不用 animate-pulse 表达 loading */}
-            {running ? <BrandSpinner size={11} /> : <Play size={11} />}
+            {running ? <BrandSpinner size={11} color="var(--accent)" /> : <Play size={11} />}
           </button>
         </Tip>
         <Tip content={t('mcCronPause')}>

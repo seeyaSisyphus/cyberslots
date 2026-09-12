@@ -164,7 +164,7 @@ export default function RaceLane({
             t('raceLaneFinished')
           ) : showBusy ? (
             <>
-              <BrandSpinner size={11} /> {t('raceLaneRunning')}
+              <BrandSpinner size={11} color="var(--accent)" /> {t('raceLaneRunning')}
               {turnStart !== undefined && (
                 <span className="tabular-nums">· {fmtElapsed(now - turnStart)}</span>
               )}
@@ -175,7 +175,7 @@ export default function RaceLane({
                     onClick={onStop}
                     className="ml-1 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
                   >
-                    {cancelling ? <BrandSpinner size={11} /> : <Square size={10} fill="currentColor" />}
+                    {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />}
                   </button>
                 </Tip>
               )}

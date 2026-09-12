@@ -29,7 +29,7 @@ export default function AtFileMenu({ query, items, active, loading, onActiveChan
       <div className="no-scrollbar max-h-60 overflow-y-auto py-1">
         {loading && items.length === 0 ? (
           <div className="flex items-center justify-center gap-2 px-3 py-4 text-[11px] text-ink-faint">
-            <BrandSpinner size={12} /> {t('atFilesLoading')}
+            <BrandSpinner size={12} color="var(--accent)" /> {t('atFilesLoading')}
           </div>
         ) : items.length === 0 ? (
           <div className="px-3 py-3 text-[11px] text-ink-faint">{t('atFilesEmpty')}</div>

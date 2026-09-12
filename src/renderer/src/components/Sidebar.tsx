@@ -973,7 +973,7 @@ function WorkspaceGroup({
           items={[
             { icon: <Pencil size={13} />, label: t('renameWorkspace'), onClick: onEdit },
             {
-              icon: archiveAll.busy ? <BrandSpinner size={13} /> : <Archive size={13} />,
+              icon: archiveAll.busy ? <BrandSpinner size={13} color="var(--accent)" /> : <Archive size={13} />,
               label: archiveAll.busy ? t('archiveAllBusy') : t('archiveAllChats'),
               confirmLabel: t('confirmArchive'),
               disabled: archiveAll.busy || !hasSessions,
@@ -1156,7 +1156,7 @@ function ProjectGroup({
           }}
           items={[
             {
-              icon: archiveAll.busy ? <BrandSpinner size={13} /> : <Archive size={13} />,
+              icon: archiveAll.busy ? <BrandSpinner size={13} color="var(--accent)" /> : <Archive size={13} />,
               label: archiveAll.busy ? t('archiveAllBusy') : t('archiveAllChats'),
               confirmLabel: t('confirmArchive'),
               disabled: archiveAll.busy || !hasLiveSessions,

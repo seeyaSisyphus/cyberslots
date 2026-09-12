@@ -426,7 +426,7 @@ export default function UsageStatsTab(): JSX.Element {
           className="flex items-center gap-1 rounded-md px-1.5 py-1 transition disabled:opacity-40"
           style={{ color: 'var(--ink-soft)' }}
         >
-          {loading ? <BrandSpinner size={12} /> : <RefreshCw size={12} />}
+          {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
           {useI18nStore.getState().locale === 'zh' ? '刷新' : 'Refresh'}
         </button>
       </div>

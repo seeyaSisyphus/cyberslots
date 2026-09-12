@@ -149,7 +149,7 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
               disabled={!!busy || copyBlocked}
               className="flex items-center gap-1 rounded-full border border-line px-2.5 py-1 text-[12px] font-medium leading-[18px] text-ink-soft transition hover:border-accent hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40"
             >
-              {busy === 'copy' && <BrandSpinner size={12} className="self-center" />}
+              {busy === 'copy' && <BrandSpinner size={12} color="var(--accent)" className="self-center" />}
               {t('cronRailCopy')}
             </button>
             <button
@@ -157,7 +157,7 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
               disabled={!!busy}
               className="flex items-center gap-1 rounded-full bg-accent px-3 py-1 text-[12px] font-medium leading-[18px] text-white transition hover:opacity-90 disabled:opacity-50"
             >
-              {busy === 'move' && <BrandSpinner size={12} className="self-center" />}
+              {busy === 'move' && <BrandSpinner size={12} color="#fff" className="self-center" />}
               {t('cronRailMove')}
             </button>
           </div>

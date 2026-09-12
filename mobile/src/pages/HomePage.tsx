@@ -775,7 +775,7 @@ export default function HomePage(): JSX.Element {
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
           >
             {manualRefreshing ? (
-              <BrandSpinner size={13} />
+              <BrandSpinner size={13} color="var(--accent)" />
             ) : (
               <RefreshCw size={14} className="transition-transform duration-200" />
             )}
