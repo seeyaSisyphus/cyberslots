@@ -224,6 +224,9 @@ interface BuiltinPageMeta {
   title: string;
 }
 
+/** 内置模式页面解析策略：create = 工具动作可静默建后台页；reuse = 观测旁路只复用已有页。 */
+type BuiltinBackgroundMode = "create" | "reuse";
+
 interface PageRef {
   page: Page | undefined;
   /** 惰性创建去重：并发首个调用共享同一次 newPage()（防重复开页）。 */
@@ -432,8 +435,8 @@ export class BrowserService {
 
   /**
    * 启动该会话活动页的画面推流。页解析复用工具链同一入口（refFor/sessionPage：
-   * 内置模式自带 view 就绪等待与面板唤起请求）。帧/状态经回调外流；
-   * stop 幂等（关页/崩溃会自动停）。
+   * 内置模式只复用已有后台页，观测请求绝不静默建页/唤起面板）。帧/状态经回调
+   * 外流；stop 幂等（关页/崩溃会自动停）。
    */
   async startScreencast(
     sessionId: string,
@@ -443,10 +446,10 @@ export class BrowserService {
     await this.stopScreencast(sessionId);
     await this.ensure();
     const ref = this.refFor(sessionId);
-    await this.sessionPage(sessionId, ref);
+    await this.sessionPage(sessionId, ref, "reuse");
     const cast = new BrowserScreencast(
       {
-        resolvePage: async () => this.sessionPage(sessionId, ref),
+        resolvePage: async () => this.sessionPage(sessionId, ref, "reuse"),
         getMeta: () => ({ title: ref.pageTitle, url: redactUrlForMeta(ref.pageUrl) }),
       },
       profile,
@@ -478,7 +481,7 @@ export class BrowserService {
   async captureNow(sessionId: string): Promise<{ data: string; width: number; height: number } | undefined> {
     await this.ensure();
     const ref = this.refFor(sessionId);
-    const page = await this.sessionPage(sessionId, ref);
+    const page = await this.sessionPage(sessionId, ref, "reuse");
     const b64 = await this.captureJpeg(ref, page);
     if (!b64) return undefined;
     const size = jpegSize(Buffer.from(b64, "base64"));
@@ -495,7 +498,7 @@ export class BrowserService {
     const t0 = Date.now();
     await this.withLock(sessionId, async () => {
       const ref = this.refFor(sessionId);
-      const page = await this.sessionPage(sessionId, ref);
+      const page = await this.sessionPage(sessionId, ref, "reuse");
       const gen = this.beginActing(sessionId);
       try {
         switch (action.kind) {
@@ -795,16 +798,39 @@ export class BrowserService {
    *  受管页固定视口兼作截图降分辨率；日常模式尊重用户窗口/页面尺寸。
    *  app 桶（origin='app'）活动页已关但 close 事件未投递（竞态）时，先落位
    *  桶内剩余活页 —— 不直接回落受管标签页，保持接管语义。 */
-  private sessionPage(sessionId: string, ref: PageRef): Promise<Page> {
-    if (ref.page && !ref.page.isClosed()) return Promise.resolve(ref.page);
+  private async sessionPage(
+    sessionId: string,
+    ref: PageRef,
+    builtinBackground: BuiltinBackgroundMode = "create",
+  ): Promise<Page> {
+    if (ref.page && !ref.page.isClosed()) {
+      // 面板在回合中途收起/被遮挡：先前绑定的用户活动 tab 转为 0×0 后页面级 CDP
+      // 不可靠；静默转本会话 agent 后台页并把原 URL 带过去，绝不切用户可视 tab。
+      if (isBuiltinHost(this.host) && !this.host.agentViewReady(sessionId)) {
+        const owner = ref.builtinPageMeta.get(ref.page)?.owner;
+        if (owner === "user") {
+          const carryUrl = ref.page.url();
+          this.clearBuiltinActionBinding(ref);
+          return this.builtinSessionPage(
+            sessionId,
+            ref,
+            builtinBackground,
+            carryUrl,
+          );
+        }
+      }
+      return ref.page;
+    }
     if (ref.origin === "app" || ref.origin === "builtin") {
       const next = this.repointAppPage(sessionId, ref);
-      if (next) return Promise.resolve(next);
+      if (next) return next;
     }
-    // 内置浏览器模式：页面语义 = 「本会话内置浏览器的活动 tab」，不走下方的
-    // 受管认领/newPage 路径（那会抢到别的会话的 tab 或经 Target.createTarget 报错）。
+    // 内置浏览器模式：面板可见时操作「本会话内置浏览器的活动 tab」（用户可在右侧
+    // 实时观看）；面板收起/窗口最小化隐藏时静默改用本会话 agent 后台 tab，不请求
+    // 展开面板、不切会话。不走下方的受管认领/newPage 路径（那会抢到别的会话的 tab
+    // 或经 Target.createTarget 报错）。
     if (isBuiltinHost(this.host))
-      return this.builtinSessionPage(sessionId, ref);
+      return this.builtinSessionPage(sessionId, ref, builtinBackground);
     if (!ref.creating) {
       ref.creating = (async () => {
         const claimed = new Set<Page>();
@@ -842,61 +868,165 @@ export class BrowserService {
   }
 
   /**
-   * 内置浏览器模式的会话页解析。
-   * - agentTabs=false：保持单活动 tab 语义（目标 = 该会话内置浏览器当前活动 tab）；
-   * - agentTabs=true：把桥暴露的本会话目标（agent tabs + 当前用户活动 tab）全部
-   *   纳入多页桶（复用 appPages），动作页 ref.page 只代表 CDP 动作目标，与用户
-   *   可视活动 tab 解耦。首次调用默认落在当前用户活动 tab；后续 new_page/
-   *   select_page 显式换动作页。
+   * 内置浏览器模式的会话页解析（静默后台优先）。
+   * - 面板可见：沿用既有语义 —— 操作该会话当前用户活动 tab（用户可实时观看）；
+   * - 面板收起/不可见（含窗口最小化、隐藏）：不请求展开面板、不切换会话、不抢
+   *   焦点，改用该会话 agent 自有后台 tab（零 bounds 保活）承接动作；用户主动
+   *   打开面板时可从标签栏点开后台页观测。
+   * - backgroundMode='reuse'（远程观测等旁路）：只复用已有后台页，不静默建页。
    */
-  private builtinSessionPage(sessionId: string, ref: PageRef): Promise<Page> {
+  private builtinSessionPage(
+    sessionId: string,
+    ref: PageRef,
+    backgroundMode: BuiltinBackgroundMode,
+    carryUrl?: string,
+  ): Promise<Page> {
     if (!ref.creating) {
       ref.creating = (async () => {
         const host = this.host;
         if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
         const root = this.sessionInfo?.(sessionId)?.root ?? "";
-        // 视图就绪前置：面板未展开时 view bounds 0×0 → renderer 惰性 → 页面级
-        // CDP 命令（Page.enable 等）挂死不回包（实测）。仅当目标包含用户活动 tab
-        // 时需要等待；纯 agent 后台 tab 由 new_page/select_page 走独立接入路径。
-        const targets = host.agentListTabs(sessionId);
-        const hasUserActive = targets.some((t) => t.owner === "user");
-        if (hasUserActive || targets.length === 0) {
-          let panelRequested = false;
-          const viewDeadline = Date.now() + APP_ATTACH_WAIT_MS;
-          while (!host.agentViewReady(sessionId)) {
-            if (!panelRequested) {
-              panelRequested = true;
-              host.requestAgentPanel(sessionId);
-              log.info("browser", "agent panel requested (view not mounted)", {
-                sessionId,
-              });
-            }
-            if (Date.now() > viewDeadline) {
-              throw new Error(
-                "内置浏览器视图不可见（「网页」面板未展开或被覆盖层遮挡），等待超时",
-              );
-            }
-            await sleep(APP_ATTACH_POLL_MS);
-          }
-        }
-        const ensured = await withTimeout(
-          host.ensureAgentTab(sessionId, root),
-          BUILTIN_TAB_ENSURE_TIMEOUT_MS,
-          "内置浏览器标签页接入超时（ensureAgentTab 未在预算内返回）",
-        );
-        if (!ensured) throw new Error("内置浏览器没有可用标签页（建组失败）");
-        const page = await this.syncBuiltinPage(
+        if (host.agentViewReady(sessionId))
+          return this.ensureBuiltinVisiblePage(sessionId, ref, root);
+        return this.ensureBuiltinBackgroundPage(
           sessionId,
           ref,
-          ensured.targetId,
+          root,
+          backgroundMode,
+          carryUrl,
         );
-        if (page) return page;
-        throw new Error("内置浏览器标签页接入超时（CDP 桥未暴露该目标）");
       })().finally(() => {
         ref.creating = undefined;
       });
     }
     return ref.creating;
+  }
+
+  /** 面板可见路径：确保该会话的活动（用户正在看的）tab 就位后接入。 */
+  private async ensureBuiltinVisiblePage(
+    sessionId: string,
+    ref: PageRef,
+    root: string,
+  ): Promise<Page> {
+    const host = this.host;
+    if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
+    const ensured = await withTimeout(
+      host.ensureAgentTab(sessionId, root),
+      BUILTIN_TAB_ENSURE_TIMEOUT_MS,
+      "内置浏览器标签页接入超时（ensureAgentTab 未在预算内返回）",
+    );
+    if (!ensured) throw new Error("内置浏览器没有可用标签页（建组失败）");
+    const page = await this.syncBuiltinPage(sessionId, ref, ensured.targetId);
+    if (page) return page;
+    throw new Error("内置浏览器标签页接入超时（CDP 桥未暴露该目标）");
+  }
+
+  /**
+   * 面板不可见路径：复用/新建 agent 后台 tab（零 bounds 保活，不打断用户）。
+   * create = 工具执行，可静默建页；reuse = 观测旁路，只跟随已有后台页。
+   * carryUrl = 面板中途收起时的原可见页 URL：新后台页仍是空白时带过去续跑。
+   */
+  private async ensureBuiltinBackgroundPage(
+    sessionId: string,
+    ref: PageRef,
+    root: string,
+    mode: BuiltinBackgroundMode,
+    carryUrl?: string,
+  ): Promise<Page> {
+    const host = this.host;
+    if (!isBuiltinHost(host)) throw new Error("宿主非内置浏览器模式");
+    const agentTabs = host
+      .agentListTabs(sessionId)
+      .filter((t) => t.owner === "agent");
+    const existing =
+      agentTabs.find((t) => t.active) ?? agentTabs[agentTabs.length - 1];
+    let page: Page | undefined;
+    let reused = false;
+    if (existing) {
+      page = await this.syncBuiltinPage(sessionId, ref, existing.targetId);
+      if (page) reused = true;
+      else if (mode === "reuse")
+        throw new Error("内置浏览器后台页面接入超时（CDP 桥未暴露该目标）");
+    } else if (mode === "reuse") {
+      throw new Error("内置浏览器面板未展开，且该会话没有后台页面可观测");
+    }
+    if (!page) {
+      const created = await withTimeout(
+        host.agentNewTab(sessionId, root),
+        BUILTIN_TAB_ENSURE_TIMEOUT_MS,
+        "内置浏览器后台标签页创建超时（agentNewTab 未在预算内返回）",
+      );
+      if (!created)
+        throw new Error(
+          "内置浏览器后台标签页创建失败（标签页数量已达上限或页面初始化失败）",
+        );
+      page = await this.syncBuiltinPage(sessionId, ref, created.targetId);
+      if (!page)
+        throw new Error("内置浏览器后台标签页接入超时（CDP 桥未暴露该目标）");
+    }
+    this.applyBuiltinBackgroundViewport(sessionId, ref, page);
+    await this.carryBuiltinBackgroundUrl(sessionId, ref, page, carryUrl);
+    log.info("browser", "builtin background page ready", { sessionId, reused });
+    return page;
+  }
+
+  /** 后台 agent 页判定：内置模式下动作页是 agent tab 且当前不在可视活动位
+   *  （WCV 0×0 时 rAF 不跑）——Playwright 的 stability 行动性检查会挂住；选择器
+   *  点击/悬停需切 force 直投；uid 路径本就走 DOM click，不受影响。 */
+  private isBackgroundAgentPage(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+  ): boolean {
+    const host = this.host;
+    if (!isBuiltinHost(host)) return false;
+    const meta = ref.builtinPageMeta.get(page);
+    if (!meta || meta.owner !== "agent") return false;
+    const live = host
+      .agentListTabs(sessionId)
+      .find((t) => t.targetId === meta.targetId);
+    return !live?.active;
+  }
+
+  /** 后台 agent 页虚拟视口：0×0 WCV 下给页面正常布局视口（响应式/懒加载/元素
+   *  点击都依赖它），不可见属性不变；meta 缺失时静默跳过。 */
+  private applyBuiltinBackgroundViewport(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+  ): void {
+    const host = this.host;
+    if (!isBuiltinHost(host)) return;
+    const meta = ref.builtinPageMeta.get(page);
+    if (!meta) return;
+    host.agentSetBackgroundViewport(
+      sessionId,
+      meta.tabId,
+      BUDGET.viewport.width,
+      BUDGET.viewport.height,
+    );
+  }
+
+  /** 面板中途收起的后台交接：仅当后台页仍是空白页时把原 URL 带过去续跑；
+   *  失败只记摘要（不带 URL）不阻塞，后台页本身仍可用。 */
+  private async carryBuiltinBackgroundUrl(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+    carryUrl: string | undefined,
+  ): Promise<void> {
+    if (!carryUrl || !/^https?:\/\//i.test(carryUrl)) return;
+    const current = page.url();
+    if (current && current !== "about:blank") return;
+    try {
+      await this.gotoResolvingLostLifecycle(page, carryUrl, TOOL_TIMEOUT_MS);
+      await this.settleDomQuiet(page);
+      await this.refreshPageInfo(ref, page);
+    } catch {
+      log.warn("browser", "builtin background handoff navigation failed", {
+        sessionId,
+      });
+    }
   }
 
   /** 同步桥目标到 builtin 多页桶，并返回目标 Page（找不到时可 mount zero-bounds 降级后重试一次）。 */
@@ -1009,14 +1139,10 @@ export class BrowserService {
       : undefined;
   }
 
-  /** 切换 builtin 动作目标页：只换 ref.page + 清 uid/domInfo/快照缓存，绝不切用户可视 tab。 */
-  private setBuiltinActionPage(
-    sessionId: string,
-    ref: PageRef,
-    page: Page,
-  ): void {
+  /** 清 builtin 动作页绑定与页级缓存（不关任何 tab；换页/转后台页共用）。 */
+  private clearBuiltinActionBinding(ref: PageRef): void {
     void this.dropPageCdp(ref);
-    ref.page = page;
+    ref.page = undefined;
     ref.origin = "builtin";
     ref.ownsPage = false;
     ref.screenshot = undefined;
@@ -1028,8 +1154,19 @@ export class BrowserService {
     ref.domInfo = undefined;
     ref.domInfoLoaders = undefined;
     ref.sensitiveUids.clear();
-    ref.pageUrl = page.url();
+    ref.pageUrl = undefined;
     ref.pageTitle = undefined;
+  }
+
+  /** 切换 builtin 动作目标页：只换 ref.page + 清 uid/domInfo/快照缓存，绝不切用户可视 tab。 */
+  private setBuiltinActionPage(
+    sessionId: string,
+    ref: PageRef,
+    page: Page,
+  ): void {
+    this.clearBuiltinActionBinding(ref);
+    ref.page = page;
+    ref.pageUrl = page.url();
     void this.refreshPageInfo(ref, page);
   }
   /** 在 playwright 默认上下文中找桥 targetId 对应的 Page（逐页 Target.getTargetInfo
@@ -1882,7 +2019,10 @@ export class BrowserService {
           const err = await this.clickByUid(ref, page, uid);
           if (err) return textResult(err, true);
         } else {
-          await page.click(selector, { timeout: 10_000 });
+          await page.click(selector, {
+            timeout: 10_000,
+            force: this.isBackgroundAgentPage(sessionId, ref, page),
+          });
         }
         await this.waitAfterAction(
           ref,
@@ -2050,17 +2190,12 @@ export class BrowserService {
         if (isBuiltinHost(this.host)) {
           if (!this.settings.get().browserUse.agentTabs) {
             return textResult(
-              "内置浏览器模式不支持 new_page：标签页由用户在内置浏览器面板管理",
+              "内置浏览器单页模式不支持 new_page：agent 复用本会话后台页（可在设置开启多页签能力）",
               true,
             );
           }
           return this.runBuiltinNewPage(sessionId, ref, args, timeout);
         }
-        if (isBuiltinHost(this.host))
-          return textResult(
-            "内置浏览器模式不支持 new_page：标签页由用户在内置浏览器面板管理",
-            true,
-          );
         if (ref.creating) await ref.creating.catch(() => undefined);
         if (ref.page && !ref.page.isClosed() && ref.ownsPage)
           await ref.page.close().catch(() => undefined);
@@ -2093,17 +2228,12 @@ export class BrowserService {
         if (isBuiltinHost(this.host)) {
           if (!this.settings.get().browserUse.agentTabs) {
             return textResult(
-              "内置浏览器模式不支持 close_page：标签页是用户资产",
+              "内置浏览器单页模式不支持 close_page：后台页由回合结束统一回收",
               true,
             );
           }
           return this.runBuiltinClosePage(sessionId, ref, args);
         }
-        if (isBuiltinHost(this.host))
-          return textResult(
-            "内置浏览器模式不支持 close_page：标签页是用户资产",
-            true,
-          );
         const index = args.index;
         if (
           typeof index !== "number" ||
@@ -2210,7 +2340,10 @@ export class BrowserService {
             rect.y + rect.height / 2,
           );
         } else if (selector) {
-          await page.hover(selector, { timeout: 10_000 });
+          await page.hover(selector, {
+          timeout: 10_000,
+          force: this.isBackgroundAgentPage(sessionId, ref, page),
+        });
         } else {
           const point = this.pointerCoords(ref, args);
           await page.mouse.move(point.x, point.y);
@@ -2415,19 +2548,11 @@ export class BrowserService {
     if (isBuiltinHost(this.host)) {
       if (!this.settings.get().browserUse.agentTabs) {
         return textResult(
-          "内置浏览器模式不支持 select_page：工具固定操作该会话内置浏览器的活动标签页",
+          "内置浏览器单页模式不支持 select_page：工具固定操作本会话后台页",
           true,
         );
       }
       return this.runBuiltinSelectPage(sessionId, ref, index);
-    }
-    // 内置浏览器模式不实现 agent 切 tab（设计决策：控制范围只到活动 tab；
-    // 切 tab 是用户动作，桥经目标消失/出现让下次调用自动跟随）。
-    if (isBuiltinHost(this.host)) {
-      return textResult(
-        "内置浏览器模式不支持 select_page：工具固定操作该会话内置浏览器的活动标签页",
-        true,
-      );
     }
     if (ref.creating) await ref.creating.catch(() => undefined);
 
@@ -2503,6 +2628,7 @@ export class BrowserService {
     if (!page)
       return textResult("内置浏览器 agent tab 已创建但 CDP 桥未暴露目标", true);
     this.setBuiltinActionPage(sessionId, ref, page);
+    this.applyBuiltinBackgroundViewport(sessionId, ref, page);
     const url =
       typeof args.url === "string" && args.url.trim() ? args.url.trim() : "";
     if (url) {

@@ -125,7 +125,7 @@ export function PushDeviceManager({ onChanged }: { onChanged?: () => void }): JS
                 className="flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[10.5px]"
                 style={{ border: '1px solid var(--line)', color: 'var(--err)', opacity: busyId !== null ? 0.5 : 1 }}
               >
-                {busyId === d.deviceId ? <BrandSpinner size={11} /> : <BellOff size={12} />}
+                {busyId === d.deviceId ? <BrandSpinner size={11} color="var(--err)" /> : <BellOff size={12} />}
                 {t('pushDeviceRemove')}
               </button>
             </li>

@@ -34,6 +34,10 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
 }
 
+// 本文件跑真实临时 git 仓库（clone/worktree/merge/commit），单用例墙钟可达数秒至
+// 数十秒；默认 testTimeout 在全量套件并行争抢 CPU 时会把慢用例误判为失败。
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
 async function makeRepo(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), 'cyberslots-mg-repo-'));
   git(dir, ['init', '-b', 'main']);
@@ -613,5 +617,20 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
     const tip = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
+  });
+});
+
+describe("carryChanges trim 回归", () => {
+  it("diff 尾部空上下文行不被 trim（corrupt patch 回归）", async () => {
+    const repo = await makeRepo();
+    git(repo, ["config", "core.autocrlf", "false"]);
+    writeFileSync(join(repo, "a.txt"), "hello\nline2\n\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "blank tail"]);
+    writeFileSync(join(repo, "a.txt"), "hello\nCHANGED\n\n");
+    const { worktree: wt } = await worktreeService.create([repo], "codex");
+    await worktreeService.carryChanges(wt.entries);
+    expect(readFileSync(join(wt.entries[0]!.path, "a.txt"), "utf8")).toBe("hello\nCHANGED\n\n");
+    await worktreeService.cleanup(wt);
   });
 });

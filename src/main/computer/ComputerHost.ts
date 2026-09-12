@@ -10,7 +10,9 @@
  *
  * 协议：stdio JSON Lines（每行 {"id",method,params} → {"id",result|error}），
  * 请求带超时（get_tree 5s、其余动作 3s）；进程崩溃自动标记 error 并拒绝全部
- * 挂起请求。Windows-only：非 win32 ensure() 直接抛友好错误。
+ * 挂起请求。另有连续超时看门狗：侧车单 STA 线程被 OLE/SendKeys/UIA 调用楔死
+ * 时进程仍活着（此后所有请求全部超时且永不自愈），连续 N 次超时树杀侧车，
+ * 走 exit 钩子既有重拉路径自愈。Windows-only：非 win32 ensure() 直接抛友好错误。
  */
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
@@ -34,6 +36,8 @@ const ACTION_TIMEOUT_MS = 3_000;
 const LAUNCH_TIMEOUT_MS = 15_000;
 const READY_TIMEOUT_MS = 30_000; // 含首次 csc 编译时间
 const COMPILE_TIMEOUT_MS = 60_000;
+/** 连续超时看门狗阈值：达到即判定 STA 线程楔死，树杀侧车走 exit 钩子自愈。 */
+const WATCHDOG_TIMEOUT_LIMIT = 3;
 
 interface PendingRequest {
   method: string;
@@ -52,6 +56,8 @@ export class ComputerHost {
   private child: ChildProcess | undefined;
   private starting: Promise<void> | undefined;
   private crashed = false;
+  /** 连续请求超时计数（任一响应到达即清零）——看门狗判定输入。 */
+  private consecutiveTimeouts = 0;
   private seq = 0;
   private readonly pending = new Map<number, PendingRequest>();
   private stdoutBuf = '';
@@ -87,6 +93,7 @@ export class ComputerHost {
     });
     this.child = child;
     this.crashed = false;
+    this.consecutiveTimeouts = 0;
     log.info(SCOPE, 'sidecar spawned', { exe, pid: child.pid });
 
     let stderrTail = '';
@@ -139,7 +146,18 @@ export class ComputerHost {
     return new Promise<unknown>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
+        this.consecutiveTimeouts += 1;
         reject(new Error(`侧车请求超时：${method}（${timeout}ms）`));
+        // 看门狗：连续超时 = STA 线程楔死（进程活着但永不响应）——树杀让 exit
+        // 事件收尾（rejectAll 其余挂起 + exitHook → 下次 ensure 自动重拉）。
+        if (this.consecutiveTimeouts >= WATCHDOG_TIMEOUT_LIMIT && this.child && !this.crashed) {
+          log.warn(SCOPE, 'sidecar watchdog: consecutive timeouts, killing wedged sidecar', {
+            timeouts: this.consecutiveTimeouts,
+            pid: this.child.pid,
+          });
+          this.consecutiveTimeouts = 0;
+          killEngineTree(this.child);
+        }
       }, timeout);
       this.pending.set(id, { method, resolve, reject, timer });
       try {
@@ -185,6 +203,8 @@ export class ComputerHost {
       if (!req) continue;
       this.pending.delete(key);
       clearTimeout(req.timer);
+      // 任一响应到达（含 error 应答）即证明线程未楔死，看门狗计数清零。
+      this.consecutiveTimeouts = 0;
       if (msg.error !== undefined && msg.error !== null) {
         req.reject(new Error(String(msg.error)));
       } else {

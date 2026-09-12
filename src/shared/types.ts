@@ -195,11 +195,14 @@ export interface SessionMeta {
   planMode: boolean;
   status: SessionStatus;
   createdAt: number;
+  /** 最近一次真实活动时刻（回合开跑/收尾/元数据变更只刷本会话自身；
+   *  fork/切引擎子分支的活动不物理改写祖先 —— 家族冒泡只发生在排序期，
+   *  见 `@shared/sessionFamily`）。展示时间与排序解耦：卡片显示本体时间，
+   *  排序用家族时间戳。 */
   updatedAt: number;
   /** 最近一个回合的完成时刻（turn.ended 盖章）— 总控台「最近完成」列
-   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作
-   *  及祖先链冒泡刷新，不能表达「完成顺序」；缺省（旧数据/从未跑完）
-   *  回落 updatedAt。 */
+   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作刷新，
+   *  不能表达「完成顺序」；缺省（旧数据/从未跑完）回落 updatedAt。 */
   completedAt?: number;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，必须解锁后才能归档（防止重要对话被误归档/删除）。 */
@@ -1179,6 +1182,11 @@ export type EngineEvent =
   /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
    *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
   | { type: 'system.notice'; turnId: number; text: string }
+  /** 主进程直写磁盘的会话公告同步（合流提交/合流回源/迁移隔离区的落账 note）——
+   *  磁盘已含此消息，渲染层只同步内存展示（按 id 去重）且不再落盘；
+   *  与 markPlanImplemented 的 sessionPlanImplemented 同模式：主进程直写磁盘必须
+   *  同步渲染层内存，否则打开中的会话看不到，且下次防抖落盘会用旧内存把它盖掉。 */
+  | { type: 'session.noteAppended'; message: UnifiedMessage }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
@@ -2421,6 +2429,14 @@ export interface CronTask {
    * 上下文延续；无该字段 = 独立任务，每次新建无头会话。
    */
   sessionId?: string;
+  /** 多绑对话（批量任务）；与旧 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
   /**
    * 一次性任务：到该时刻（毫秒时间戳）触发一次后按 onceAfter 处理，与
    * crons 互斥 —— 设置后 cron/crons 存空串/空数组。已到期且 enabled 的
@@ -2441,6 +2457,33 @@ export interface CronTask {
   lastResult?: 'ok' | 'error';
   /** Session created by the most recent run — lets the user inspect output. */
   lastSessionId?: string;
+}
+
+// ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
+
+export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
+
+export interface CronRunItem {
+  /** 当前目标会话（lazy fork 后更新为新 id）。 */
+  sessionId: string;
+  /** fork 前的原 id。 */
+  originSessionId?: string;
+  status: CronRunItemStatus;
+  /** 失败/跳过原因（摘要，不堆栈）。 */
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface CronRun {
+  id: string;
+  taskId: string;
+  firedAt: number;
+  trigger: 'schedule' | 'manual';
+  /** partial = 有成功有失败；error = 全部失败。 */
+  status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
+  items: CronRunItem[];
+  endedAt?: number;
 }
 
 // ------------------------------------------------------------ cron rail

@@ -5,7 +5,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, rm, rename } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -190,6 +190,23 @@ describe('precheckDelete / cleanup（删除预检与清理）', () => {
     await worktreeService.cleanup(wt);
     expect(existsSync(e.path)).toBe(false);
     expect(branchExists(repo, e.branch)).toBe(true); // 有提交 → 分支保留
+  });
+
+  it('检出内含 junction 指外部目录：清理只解链，链接目标内容完好（回归：git worktree remove --force 穿透 junction 误删主仓 node_modules）', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    // 模拟会话在检出里手工建的 node_modules junction（指向"主仓"依赖目录）。
+    const outside = mkdtempSync(join(tmpdir(), 'cyberslots-wt-outside-'));
+    writeFileSync(join(outside, 'precious.txt'), 'do-not-delete');
+    symlinkSync(outside, join(e.path, 'node_modules'), 'junction');
+    const nestedDir = join(e.path, 'mobile');
+    await mkdir(nestedDir);
+    symlinkSync(outside, join(nestedDir, 'node_modules'), 'junction');
+    await worktreeService.cleanup(wt);
+    expect(existsSync(e.path)).toBe(false); // 检出已删
+    expect(existsSync(join(outside, 'precious.txt'))).toBe(true); // 目标内容完好
+    await rm(outside, { recursive: true, force: true });
   });
 });
 

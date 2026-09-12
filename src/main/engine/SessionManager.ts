@@ -18,6 +18,7 @@ import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -70,6 +71,7 @@ import {
   canonicalWorkspaceRoot,
   findWorkspacesByFingerprint,
   isSameWorkspacePath,
+  normalizeWorkspacePath,
   workspaceDisplayName,
   workspacePathKey,
 } from '../workspace/workspacePaths';
@@ -426,11 +428,13 @@ export class SessionManager {
    *  工作（同 workspaceRemove 语义）。 */
   private sweepWorktreeWorkspaceEntities(): void {
     const settings = this.settings.get();
-    if (settings.workspaces.length === 0) return;
+    // 容错 ?? []：测试夹具与历史 settings.json 可能不带 workspaces 字段。
+    const workspaces = settings.workspaces ?? [];
+    if (workspaces.length === 0) return;
     const wtRoot = workspacePathKey(join(app.getPath('userData'), 'worktrees')) + '/';
-    const kept = settings.workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
-    if (kept.length === settings.workspaces.length) return;
-    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: settings.workspaces.length - kept.length });
+    const kept = workspaces.filter((w) => !w.folders.some((f) => workspacePathKey(f).startsWith(wtRoot)));
+    if (kept.length === workspaces.length) return;
+    log.info('workspace', 'swept worktree-checkout workspace entities', { removed: workspaces.length - kept.length });
     this.settings.set({ workspaces: kept });
   }
 
@@ -830,10 +834,13 @@ export class SessionManager {
     this.permissionInterceptor = fn;
   }
 
+  /** 全量会话列表（含 sidechat/赛马角色会话）。按家族时间戳降序：子分支的活动
+   *  在排序期冒泡到根（computeFamilyTimestamps，宇宙取全量会话），父级自身
+   *  updatedAt 保持真实 —— 展示时间与排序解耦。 */
   list(): SessionMeta[] {
-    return [...this.sessions.values()]
-      .map((s) => s.meta)
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const metas = [...this.sessions.values()].map((s) => s.meta);
+    const familyTimes = computeFamilyTimestamps(metas);
+    return metas.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt));
   }
 
   async create(req: SessionCreateRequest): Promise<SessionMeta> {
@@ -845,7 +852,9 @@ export class SessionManager {
     // per-engine native 硬放行 (claude --add-dir / codex writable_roots /
     // omp --add-dir / opencode 会话级权限预放行；kimi acp 无任何原生
     // 通道 — 已验证 CLI/ACP 均不收多根参数，仅剩提示注入).
-    const cwd = workspace?.folders[0] ?? req.cwd ?? '';
+    // 路径表示归一（正反斜杠 / 尾斜杠）：cwd 是项目分组键（project.list、
+    // 桌面侧栏、手机端会话列表）的字符串来源，表示差异会拆出两个同名分组。
+    const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
     // workspaceTrust 卡口：引擎进程/会话创建前。未信任抛 UntrustedWorkspaceError，
     // 渲染层识别前缀弹确认框（chat/scratch 目录与 antigravity 由 trustService 豁免）。
     if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
@@ -1720,6 +1729,11 @@ export class SessionManager {
     return tracked;
   }
 
+  /** 冷启动最小间隔（ms）：重连/批量唤醒时摊开 spawn+握手，避免瞬时资源风暴。 */
+  private static readonly SPAWN_MIN_GAP_MS = 800;
+  /** 上一次真正开始 spawn 的时刻（节流用）。 */
+  private lastSpawnAt = 0;
+
   private async startRuntime(s: LiveSession): Promise<void> {
     this.noteAdapterUse(s);
     // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
@@ -1735,6 +1749,10 @@ export class SessionManager {
     if (this.activeSpawns >= this.MAX_CONCURRENT_SPAWNS) {
       await new Promise<void>((resolve) => this.spawnQueue.push(resolve));
     }
+    // 冷启动节流：重连/批量唤醒时摊开 spawn，避免瞬时资源打满把主进程拖到未响应。
+    const gapMs = this.lastSpawnAt + SessionManager.SPAWN_MIN_GAP_MS - Date.now();
+    if (gapMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, gapMs));
+    this.lastSpawnAt = Date.now();
     this.activeSpawns += 1;
     try {
       await this.startRuntimeInner(s);
@@ -2126,11 +2144,15 @@ export class SessionManager {
    * “换引擎继续聊”入口：同会话同目标引擎的并发请求汇合到同一个 promise。
    * 渲染层已有点击单飞锁，这里兜底覆盖双击、IPC 超时重试以及未来其他调用方。
    */
-  async forkToEngine(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
-    const key = `${sessionId}->${engine}`;
+  async forkToEngine(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: { modelId?: string; effort?: string },
+  ): Promise<SessionMeta> {
+    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}`;
     const inflight = this.forkEngineInflight.get(key);
     if (inflight) return inflight;
-    const task = this.forkToEngineInner(sessionId, engine);
+    const task = this.forkToEngineInner(sessionId, engine, opts);
     this.forkEngineInflight.set(key, task);
     try {
       return await task;
@@ -2145,17 +2167,21 @@ export class SessionManager {
    * 分支模型，父会话原生上下文完整保留可无损回切），视觉上接管父会话：
    * 沿用原标题、chained 标记让侧栏折叠链上祖先、消息流末尾追加切换分割线。
    */
-  private async forkToEngineInner(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
+  private async forkToEngineInner(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: { modelId?: string; effort?: string },
+  ): Promise<SessionMeta> {
     const src = this.require(sessionId);
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     const engineChanged = engine !== src.meta.engine;
     // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults）：
-    // 切引擎时换用目标引擎配置的默认模型/思考深度，否则 modelId 硬置空串
-    // 会让 OpencodeAdapter 启动兑底回退到目录首项/免费模型（如 Phi-4-Mini），
-    // 设置里配的每引擎默认模型/思考深度在切换后的会话里全部丢失。
+    // 切引擎时换用目标引擎配置的默认模型/思考深度，显式传入 opts 时优先。
     const defaults = this.settings.get().engineDefaults?.[engine];
-    const defaultsModel = defaults?.modelId ?? '';
-    const defaultsEffort = defaults?.effort || undefined;
+    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
+    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
+    const targetModel = opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId);
+    const targetEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort);
     // 空白会话（一条消息都没有）：原地换引擎 — 无历史可保、无上下文可迁，
     // fork 只会留下一个毫无意义的空祖先（侧栏 ⎇ 噪音）；等价于新会话页
     // 重选引擎：不产生分支链、不写切换分割线；contextSeed（多根工作区提示）
@@ -2169,17 +2195,17 @@ export class SessionManager {
       // channel tag belongs to the kimi engine only -- clear it when switching
       // away (buildAdapter re-stamps it if the session ever switches back).
       if (engine !== 'kimi') src.meta.kimiChannel = undefined;
-      if (engineChanged) {
-        src.meta.modelId = defaultsModel;
+      if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
+        src.meta.modelId = targetModel;
         // 旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）→ 换用目标
         // 引擎配置默认（未配置则清除，回落目标引擎默认解析链）。
-        src.meta.effort = defaultsEffort;
+        src.meta.effort = targetEffort;
       }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
       // 原地换引擎后，旧引擎喂过的模型/思考/模式快照全部失效；清掉后
       // buildRuntimeView 才会以新引擎 + 新模型重新兜底，而不是继续显示旧引擎残留。
       // 仅真正换引擎时清/推；切到同一引擎不丢已水合的目录/模式信息。
-      if (engineChanged) {
+      if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
         this.runtimeSnaps.delete(src.meta.id);
         this.touch(src.meta);
         // 同步通知渲染层与远程旁路：engine/modelId/effort 已变，RemoteService
@@ -2217,7 +2243,7 @@ export class SessionManager {
     // 目标引擎 + 目标模型（切引擎用目标默认模型；同引擎续聊沿用当前模型）
     // 判定是否命中视觉配置 —— 命中则把历史图片转写为文字描述注入种子，
     // 让纯文本目标模型能看到历史里的图；转写成功的登记 textedImages。
-    const targetModelId = engineChanged ? defaultsModel : src.meta.modelId;
+    const targetModelId = targetModel;
     const seedImages = await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
     if (seedImages.size) {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
@@ -2240,12 +2266,12 @@ export class SessionManager {
       chained: true, // 侧栏把父会话折叠进本分支（同一条对话只显示最新叶子）
       contextSeed: serializeHistory(history, seedImages),
       // 切到不同引擎时重置模型（否则沿用上一个引擎的模型名）；空串 = 目标引擎用其默认。
-      modelId: engineChanged ? defaultsModel : src.meta.modelId,
+      modelId: targetModel,
         subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
 
       // effort 同 modelId：切引擎时丢弃旧引擎档，改接目标引擎配置默认
       //（未配置则清除，回落目标引擎默认解析链）。
-      effort: engineChanged ? defaultsEffort : src.meta.effort,
+      effort: targetEffort,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
       planMode: PLAN_MODE_SUPPORT[engine] ? src.meta.planMode : false,
@@ -3753,10 +3779,13 @@ export class SessionManager {
     return { meta: { ...s.meta }, warnings };
   }
 
-  /** 会话级系统公告落账（system 消息追加，不入回合统计）。 */
+  /** 会话级系统公告落账（system 消息追加，不入回合统计）+ 同步渲染层内存
+   *  （markPlanImplemented 同模式：直写磁盘不通知的话，打开中的会话看不到这条
+   *  公告，且渲染层下一次防抖落盘会用旧内存把磁盘上的公告盖掉）。 */
   private async appendSystemNote(sessionId: string, note: UnifiedMessage): Promise<void> {
     const msgs = await this.getMessages(sessionId);
     await this.saveMessages(sessionId, [...msgs, note]);
+    this.forward(sessionId, { type: 'session.noteAppended', message: note });
   }
 
   // ------------------------------------------------------- shadow-git 维护
@@ -3844,7 +3873,13 @@ export class SessionManager {
       // 视觉转写）看到 in_progress/streaming 是活真相 —— 渲染层防抖落盘本就
       // 含进行中状态，此时收敛会把活动窗工具改判 canceled、剥掉思考/正文的
       // streaming，手机端「执行中展开、完成才折叠」随之失效，还会把误判回写磁盘。
-      if (this.isSessionBusy(sessionId)) return raw;
+      // 「回合进行中」之外还有另一半：回合已收尾、后台子代理仍在跨回合跑
+      // （content.background 卡，完成语义延迟走 deferredCompletion）——此时
+      // meta.status 已回 idle，但落盘 in_progress 同样是活真相；账本归零/重启后
+      // 守卫自然失效，孤儿收敛照常。
+      const rec = this.sessions.get(sessionId);
+      const bgUnsettled = !!rec && (rec.bgAlive > 0 || rec.bgPending > 0 || this.deferredCompletion.has(sessionId));
+      if (this.isSessionBusy(sessionId) || bgUnsettled) return raw;
       const reconciled = reconcilePersistedMessages(raw);
       // 收敛后回写，避免磁盘文件长期留存 in_progress 脏状态。
       if (reconciled !== raw) this.saveMessages(sessionId, reconciled);
@@ -3927,7 +3962,8 @@ export class SessionManager {
 
   // -------------------------------------------------------- global search
 
-  /** 跨会话全文搜索：先匹配标题，再按 updatedAt 降序扫描消息文件匹配内容。
+  /** 跨会话全文搜索：先匹配标题，再按家族时间戳降序扫描消息文件匹配内容
+   *  （家族宇宙取全量会话 —— scope 场景下祖先/子孙缺失会安全降级为自身时间）。
    *  纯 CPU 同步搜索（消息文件已在内存），结果上限 limit（默认 50）。 */
   search(req: SessionSearchRequest): SearchHit[] {
     const q = req.query.trim().toLowerCase();
@@ -3936,11 +3972,12 @@ export class SessionManager {
     const hits: SearchHit[] = [];
     const scope = req.sessionIds ? new Set(req.sessionIds) : undefined;
 
-    // 按 updatedAt 降序排列会话（最近的优先）；传了 sessionIds 时只扫指定范围。
-    const sorted = [...this.sessions.values()]
-      .map((s) => s.meta)
-      .filter((meta) => !scope || scope.has(meta.id))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    // 家族时间戳按全量会话计算（与 list() 同口径），再按 scope 取出待扫描集合。
+    const allMetas = [...this.sessions.values()].map((s) => s.meta);
+    const familyTimes = computeFamilyTimestamps(allMetas);
+    const sorted = (scope ? allMetas.filter((meta) => scope.has(meta.id)) : allMetas).sort(
+      (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
+    );
 
     // 1. 标题匹配
     for (const meta of sorted) {
@@ -5289,9 +5326,9 @@ export class SessionManager {
           s.adapter = undefined;
         }
         // 仅真正开跑才刷 updatedAt — 预热/唤醒的状态过渡不该改变
-        // 侧栏排序（与 renderer 侧同规则）。子分支开跑同样沿祖先链冒泡，
-        // 父会话作为侧栏锚点行要跟着上浮。
-        if (event.status === 'running') this.bumpChain(s.meta);
+        // 侧栏排序（与 renderer 侧同规则）。子分支开跑时家族冒泡在排序期
+        // 生效（list() 内 computeFamilyTimestamps），父级自身时间不动。
+        if (event.status === 'running') s.meta.updatedAt = Date.now();
         // 持久化运行态：崩溃/重启后 loadPersistedMetas 才能据此识别
         // 「上次仍在执行/待回答」并标记未读（否则中断的任务无痕）。
         this.persistMetas();
@@ -5354,10 +5391,10 @@ export class SessionManager {
             }
           }
           // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 会被
-          // 已读/改名/链冒泡等刷新，表达不了完成顺序）。
+          // 已读/改名等展示态操作刷新，表达不了完成顺序）。
           s.meta.completedAt = Date.now();
         }
-        this.bumpChain(s.meta); // 真实活动 — 回合完成刷新排序时间（含祖先链冒泡）
+        s.meta.updatedAt = Date.now(); // 真实活动 — 回合完成刷新排序时间（家族冒泡在排序期推导）
         this.persistMetas();
         // shell 命令产生的文件改动没有 fileChange 事件 → 回合结束快照 diff 扫尾登记。
         // 串行化进 scanSettle 链：changesDigest（赛马审计）会等它落地再取摘要。
@@ -5818,20 +5855,15 @@ export class SessionManager {
     return s;
   }
 
-  /** 沿祖先链刷新 updatedAt（不落盘 — 调用方负责持久化）。
-   *  fork / 切引擎 chained 子会话的活动要把整条链的排序时间一并刷新：
-   *  侧栏以根锚点行定序、子行永远缩进在父下方 —— 父会话不跟着动，子分支
-   *  里发了新任务也排不到前面。渲染层 chatStore.bumpSessionChain 同规则镜像。 */
-  private bumpChain(meta: SessionMeta): void {
-    const now = Date.now();
-    for (let cur: SessionMeta | undefined = meta; cur; ) {
-      cur.updatedAt = now;
-      cur = cur.parentId ? this.sessions.get(cur.parentId)?.meta : undefined;
-    }
-  }
-
+  /** 刷新该会话自身的 updatedAt（不落盘 — 调用方负责持久化）后落盘。
+   *  只刷本体：fork / 切引擎子分支的活动不再沿 parentId 链物理改写祖先的
+   *  updatedAt —— 「最近活动时间」属于真实发生对话的那个会话，父卡片不该
+   *  显示「刚刚」（旧实现整链覆写导致父卡时间失真并顶到「已完成」列首）。
+   *  排序期的家族冒泡（computeFamilyTimestamps，list() / search() / 托盘）
+   *  负责让有新进展的分支所在整棵树浮到顶层，父级自身时间保持真实。
+   *  渲染层 chatStore 同规则镜像。 */
   private touch(meta: SessionMeta): void {
-    this.bumpChain(meta);
+    meta.updatedAt = Date.now();
     this.persistMetas();
   }
 

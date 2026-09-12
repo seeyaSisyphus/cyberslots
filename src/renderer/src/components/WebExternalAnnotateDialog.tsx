@@ -12,7 +12,8 @@
 import { useEffect, useRef, useState } from 'react';
 
 import { Tip } from './Tip';
-import { AppWindow, Loader2, RotateCw, Send, Trash2, X } from 'lucide-react';
+import { AppWindow, RotateCw, Send, Trash2, X } from 'lucide-react';
+import { BrandSpinner } from './brand';
 
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
@@ -192,7 +193,7 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
               disabled={loading}
               onClick={() => void refresh()}
             >
-              <RotateCw size={13} className={loading ? 'animate-spin' : ''} />
+              {loading ? <BrandSpinner size={13} color="var(--accent)" /> : <RotateCw size={13} />}
             </button>
             </Tip>
           )}
@@ -215,7 +216,7 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
             )}
             {loading && !windows.length ? (
               <div className="flex items-center justify-center gap-2 py-16 text-ui text-ink-soft">
-                <Loader2 size={15} className="animate-spin text-accent" />
+                <BrandSpinner size={15} color="var(--accent)" />
                 {t('webExtPickLoading')}
               </div>
             ) : !windows.length ? (
@@ -305,7 +306,7 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
                     disabled={sendDisabled}
                     onClick={() => void send()}
                   >
-                    {sending ? <Loader2 size={13} className="animate-spin" /> : <Send size={12} />}
+                    {sending ? <BrandSpinner size={13} color="#fff" /> : <Send size={12} />}
                     {t('webExtSend', { n: regions.length })}
                   </button>
                 </div>

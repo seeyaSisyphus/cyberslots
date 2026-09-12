@@ -10,6 +10,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, ChevronsUpDown, MessageSquare, RefreshCw, Search, Trash2 } from 'lucide-react';
 import type { SessionSummary } from '../rpc/protocol';
+import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -66,25 +67,8 @@ function timeAgo(ts: number, zh: boolean): string {
   return `${Math.floor(diff / 86_400_000)}d`;
 }
 
-interface SessionGroup {
-  key: string;
-  label: string;
-  sessions: SessionSummary[];
-}
-
-function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): SessionGroup[] {
-  const groups = new Map<string, SessionSummary[]>();
-  for (const s of sorted) {
-    const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
-    const list = groups.get(key);
-    if (list) list.push(s);
-    else groups.set(key, [s]);
-  }
-  const result = [...groups.entries()].map(([key, sessions]) => ({
-    key,
-    label: key ? baseName(key) : '聊天',
-    sessions,
-  }));
+function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
+  const result = groupSessionsByProject(sorted, '聊天');
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   } else if (sortKey === 'titleDesc') {
@@ -958,7 +942,7 @@ export default function ArchivePage(): JSX.Element {
           aria-label={t('refresh')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-50"
         >
-          {refreshing ? <BrandSpinner size={13} /> : <RefreshCw size={14} />}
+          {refreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
         </button>
       </div>
 

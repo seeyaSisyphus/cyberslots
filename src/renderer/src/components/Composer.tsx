@@ -1254,7 +1254,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                     disabled={cancelling}
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
                   >
-                    {cancelling ? <BrandSpinner size={14} /> : <Square size={13} fill="currentColor" />}
+                    {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
                   </button>
                 </Tip>
               ) : (
@@ -1267,7 +1267,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
                     disabled
                     className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white"
                   >
-                    <BrandSpinner size={14} />
+                    <BrandSpinner size={14} color="#fff" />
                   </button>
                 </Tip>
               )
@@ -1330,9 +1330,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
 // ------------------------------------------------------------ top rails
 
-/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 定时任务去向 → 等待发送 → 待办 → 赛马 → 合流 → 变更 → Goal
- *  均无内容时整体不渲染，避免空卡片残边。 */
-function TopRails({
+/** 输入框上方的叠层行条卡（codex 风格）：比输入框窄，顺序 worktree合流 → 定时任务去向 → 等待发送 → 待办 → 赛马 → 变更 → Goal
+ *  均无内容时整体不渲染，避免空卡片残边。worktree 的 rail 永远在最顶上。 */
+export function TopRails({
   sessionId,
   onEditGoal,
   onEditItem,
@@ -1365,11 +1365,11 @@ function TopRails({
   if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail) return null;
   return (
     <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+      {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
       {cronRail && <CronRail sessionId={sessionId} />}
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
-      {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
@@ -1497,7 +1497,7 @@ function QueuePanel({
               )}
               {(item.steering || steeringId === item.id) && (
                 <span className="flex shrink-0 items-center gap-1 self-center text-[11px] text-accent">
-                  <BrandSpinner size={11} />
+                  <BrandSpinner size={11} color="var(--accent)" />
                   {t('queueItemSteering')}
                 </span>
               )}
@@ -1626,7 +1626,7 @@ function EngineBadge({
           onClick={() => setOpen(!open)}
           className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-soft transition ${switching ? 'cursor-default opacity-70' : 'hover:bg-bg-hover hover:text-ink'}`}
         >
-          {switching ? <BrandSpinner size={14} /> : <EngineIcon engine={meta.engine} size={14} />}
+          {switching ? <BrandSpinner size={14} color="var(--accent)" /> : <EngineIcon engine={meta.engine} size={14} />}
         </button>
       </Tip>
       {open && !switching && (
@@ -2066,7 +2066,7 @@ export function ModelPicker({
       return (
         <Tip content={t('ocModelLoading')}>
           <span className="flex items-center px-2 py-1 text-ink-faint">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           </span>
         </Tip>
       );
@@ -2576,7 +2576,7 @@ export function ModelPicker({
 
             {(ompLoading || ocLoading) && (
               <div className="flex items-center gap-2 px-3 py-2 text-[11px] text-ink-faint">
-                <BrandSpinner size={12} />
+                <BrandSpinner size={12} color="var(--accent)" />
                 <span>{t('ocModelLoading')}</span>
               </div>
             )}
@@ -2734,7 +2734,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
       return (
         <>
           <span className="flex items-center px-2 py-1 text-ink-faint">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           </span>
         </>
       );
@@ -3279,7 +3279,7 @@ function GoalDeleteDialog({
             disabled={pending}
             className="flex items-center gap-1.5 rounded-lg bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
           >
-            {pending && <BrandSpinner size={12} />}
+            {pending && <BrandSpinner size={12} color="#fff" />}
             {t('goalDeleteConfirm')}
           </button>
         </div>

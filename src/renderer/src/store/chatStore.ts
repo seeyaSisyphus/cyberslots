@@ -19,6 +19,7 @@ import type {
   CompatAuditSnapshot,
   ContextFallbackRule,
   CronRailDecision,
+  CronRun,
   CronTask,
   DiffComment,
   DshCatalog,
@@ -156,6 +157,9 @@ interface ChatState {
   cronListSessionId: string | null;
   /** 「从面板『编辑既有任务』」时暂存的草稿；打开面板后清空。 */
   cronEditTask: CronTask | null;
+  /** 侧栏组头「批量任务」入口：打开定时任务面板并把新建表单预填为多目标
+   *  绑定这批会话；打开面板后清空。 */
+  cronPrefill: { sessionIds: string[] } | null;
   /** worktree 会话删除确认框（非空即显示）：precheck 命中脏工作区（丢弃确认 +
    *  force 重试）或分支有新增提交（保留提示）；删除完成后清空。 */
   worktreeDeleteConfirm: { sessionId: string; precheck: WorktreeDeletePrecheck } | null;
@@ -177,6 +181,9 @@ interface ChatState {
    *  看板卡片实时显示用；纯内存态，不入持久化。 */
   lastActivity: Record<string, string>;
   cronTasks: CronTask[];
+  /** 多目标定时任务的运行记录（每次运行一条 CronRun，主进程封顶 50 条/任务）；
+   *  启动首拉 + onCronRunsChanged 全量替换，TaskRow 进度/RunDetailModal 的数据源。 */
+  cronRuns: CronRun[];
   filter: SidebarFilter;
   /** 待合流汇总表（sessionId → ahead/merging/dirty）：事件驱动拉取（启动 init /
    *  回合收尾 / 合流面板动作 / 筛选开关），是侧栏分支图标默认高亮与「仅看待合流」
@@ -544,9 +551,15 @@ interface ChatState {
   loadCron(): Promise<void>;
   saveCron(task: CronTask): Promise<void>;
   deleteCron(id: string): Promise<void>;
-  runCronNow(id: string): Promise<void>;
+  runCronNow(id: string, onlySessionIds?: string[]): Promise<void>;
+  /** 多目标任务运行记录：启动首拉（之后靠 onCronRunsChanged 全量替换保鲜）。 */
+  loadCronRuns(): Promise<void>;
+  /** 温和取消一个进行中的 run：不杀在途回合，只停后续目标的派发。 */
+  cancelCronRun(runId: string): Promise<void>;
   /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
   openCronForSession(sessionId: string): void;
+  /** 侧栏组头「批量任务」进入：打开定时任务面板并预填多目标绑定会话（新建态）。 */
+  openCronBatch(sessionIds: string[]): void;
   /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表（无任务也弹窗，空态告知）。 */
   openCronListForSession(sessionId: string): void;
   /** 从面板编辑态进入：打开定时任务面板并载入该任务（编辑态）。 */
@@ -745,12 +758,12 @@ let computerUnsubscribe: (() => void) | undefined;
 let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
-let webPanelRequestUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
 let cronChangedUnsubscribe: (() => void) | undefined;
+let cronRunsChangedUnsubscribe: (() => void) | undefined;
 let settingsChangedUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
@@ -1114,6 +1127,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cronAttachSessionId: null,
   cronListSessionId: null,
   cronEditTask: null,
+  cronPrefill: null,
   worktreeDeleteConfirm: null,
   worktreeMergeSessionId: null,
   archivedOpen: false,
@@ -1122,6 +1136,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dashboardOpen: true,
   lastActivity: {},
   cronTasks: [],
+  cronRuns: [],
   filter: DEFAULT_FILTER,
   worktreePending: {},
   worktreeDirtyNonce: 0,
@@ -1396,6 +1411,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!Array.isArray(list)) return;
       set({ cronTasks: list });
     });
+    // 多目标任务运行记录推送（run 创建/条目状态流转/温和取消）→ 直接应用全量
+    // 列表（主进程按任务封顶 50 条）。启动首拉在下方 loadCronRuns。
+    cronRunsChangedUnsubscribe?.();
+    cronRunsChangedUnsubscribe =
+      typeof window.cyberslots.onCronRunsChanged === 'function'
+        ? window.cyberslots.onCronRunsChanged((runs) => {
+            if (!Array.isArray(runs)) return;
+            set({ cronRuns: runs });
+          })
+        : undefined;
+    void get().loadCronRuns().catch(() => undefined);
     // 主进程侧设置变更（手机端 settings.update、主进程直写等非渲染层来源）→ 直接
     // 应用随事件带来的全量设置。此前渲染层只在初始化 / 自身写入时刷新，桌面拿着
     // 旧快照下次写设置（如引擎默认卡片）会把手机端刚改的 engineDefaults 覆盖回去。
@@ -1508,12 +1534,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return;
       }
       set({ webShortcut: { ...e, nonce: Date.now() } });
-    });
-    // agent browser use 面板展开请求：视图未挂载（view 0×0 → renderer 惰性 → CDP
-    // 挂死）时主进程推送，等价 webOpenInPanel（不抢 dockFocus）。
-    webPanelRequestUnsubscribe?.();
-    webPanelRequestUnsubscribe = window.cyberslots.onWebPanelRequest(({ sessionId }) => {
-      get().webOpenInPanel(sessionId);
     });
     // 密码管理器（V2）：主进程「保存密码？」确认推送 → webPasswordStore 确认闸。
     webPasswordAskUnsubscribe?.();
@@ -3435,12 +3455,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ cronTasks: await window.cyberslots.cronDelete(id) });
   },
 
-  async runCronNow(id) {
-    await window.cyberslots.cronRunNow(id);
+  async runCronNow(id, onlySessionIds) {
+    await window.cyberslots.cronRunNow(id, onlySessionIds);
     // Refresh sessions shortly after — the run creates a new visible session.
     setTimeout(() => {
       void window.cyberslots.sessionList().then((sessions) => set({ sessions }));
     }, 1200);
+  },
+
+  async loadCronRuns() {
+    if (typeof window.cyberslots.cronRunsList !== 'function') return;
+    set({ cronRuns: await window.cyberslots.cronRunsList() });
+  },
+
+  async cancelCronRun(runId) {
+    await window.cyberslots.cronCancelRun(runId);
+    // 终态由 onCronRunsChanged 全量推送回填；这里补拉一次兜底（事件缺失时
+    // 行内进度也能在下一拍收敛）。
+    void get().loadCronRuns().catch(() => undefined);
   },
 
   /** 从对话菜单进入：打开定时任务面板并预绑定到该会话（新建态）。 */
@@ -3448,6 +3480,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 已归档会话只读：不允许新建定时任务；查看已有任务仍走 openCronListForSession。
     if (get().sessions.find((m) => m.id === sessionId)?.archived) return;
     set({ cronAttachSessionId: sessionId, cronListSessionId: null, cronOpen: true });
+  },
+
+  /** 侧栏组头「批量任务」进入：预填多目标绑定会话（不做 busy/归档过滤 ——
+   *  busy 会话主进程会排队；调用方已按作用域收集未归档会话）。 */
+  openCronBatch(sessionIds) {
+    if (!sessionIds.length) return;
+    set({
+      cronPrefill: { sessionIds },
+      cronAttachSessionId: null,
+      cronListSessionId: null,
+      cronEditTask: null,
+      cronOpen: true,
+    });
   },
 
   /** 从对话菜单进入：打开定时任务面板并只展示绑定该会话的任务列表。 */
@@ -3924,22 +3969,19 @@ function formatGoalDuration(seconds: number, lang: 'zh' | 'en'): string {
   return m > 0 ? (rest > 0 ? `${m}m ${rest}s` : `${m}m`) : `${s}s`;
 }
 
-/** 子分支（fork / 切引擎 chained）活动时把整条祖先链的 updatedAt 一并刷新 —
- *  与主进程 SessionManager.bumpChain 同规则：侧栏以根锚点行定序、子行永远
- *  缩进在父下方，父不跟着动，分支里发了新任务也排不到前面。导出供单测。 */
-export function bumpSessionChain(sessions: SessionMeta[], sessionId: string): SessionMeta[] {
+/** 活动时刷新该会话自身的 updatedAt — 与主进程 SessionManager 同规则：
+ *  只刷本体，不沿祖先链物理改写父级（父卡片显示自身真实活动时间）。
+ *  排序期的家族冒泡（computeFamilyTimestamps，侧栏/总控台）负责让有新进展
+ *  的分支所在整棵树浮到顶层。导出供单测。 */
+export function bumpSessionUpdatedAt(sessions: SessionMeta[], sessionId: string): SessionMeta[] {
   const now = Date.now();
-  const byId = new Map(sessions.map((m) => [m.id, m]));
-  const ids = new Set<string>();
-  for (
-    let cur = byId.get(sessionId);
-    cur && !ids.has(cur.id);
-    cur = cur.parentId ? byId.get(cur.parentId) : undefined
-  ) {
-    ids.add(cur.id);
-  }
-  if (ids.size === 0) return sessions;
-  return sessions.map((m) => (ids.has(m.id) ? { ...m, updatedAt: now } : m));
+  let found = false;
+  const next = sessions.map((m) => {
+    if (m.id !== sessionId) return m;
+    found = true;
+    return { ...m, updatedAt: now };
+  });
+  return found ? next : sessions;
 }
 
 type StreamDeltaEvent = Extract<EngineEvent, { type: 'text.delta' | 'thinking.delta' }>;
@@ -4075,7 +4117,8 @@ function markTurnErrorRecovered(set: SetFn, get: GetFn, sessionId: string, turnI
   schedulePersist(get, sessionId);
 }
 
-function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
+/** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
+export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
@@ -4084,13 +4127,13 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
     case 'session.status': {
       // 仅真正开跑才刷新 updatedAt — 预热/唤醒的 starting→idle 过渡
       // 不该把会话顶到侧栏顶部（曾致快速连点会话时列表顺序乱跳）。
-      // 开跑即活动：整条祖先链（fork/切引擎 chained 分支的父会话）一并
-      // 上浮 —— 侧栏以根锚点行定序。主进程侧同规则。
+      // 开跑即活动：只刷会话本体；分支所在的树整体上浮由排序期的
+      // 家族冒泡（computeFamilyTimestamps）处理。主进程侧同规则。
       const wasTurnBusy = sessionTurnBusy(get, sessionId);
       const prevStatus = get().sessions.find((m) => m.id === sessionId)?.status;
       set((s) => {
         const base = s.sessions.map((m) => (m.id === sessionId ? { ...m, status: event.status } : m));
-        return { sessions: event.status === 'running' ? bumpSessionChain(base, sessionId) : base };
+        return { sessions: event.status === 'running' ? bumpSessionUpdatedAt(base, sessionId) : base };
       });
       // 本轮计时：空闲→忙碌跳变在此兜底盖章 —— 覆盖引擎自发回合（goal 续跑/
       // background）等没有 sending/dispatching 标记的起跑；用户发送路径已在
@@ -4152,6 +4195,14 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
         messages: [...ui.messages, { kind: 'system', id: crypto.randomUUID(), turnId: -1, text: event.text, createdAt: Date.now() }],
       }));
       schedulePersist(get, sessionId);
+      return;
+    case 'session.noteAppended':
+      // 主进程直写磁盘的系统公告同步（合流提交/回源/迁移落账 note）——磁盘已是
+      // 新值，只同步内存展示（按 id 去重，未水合会话日后水合按同 id 合并天然
+      // 单份），绝不触发落盘（否则会与主进程写入互相覆盖）。
+      mutateUi(set, sessionId, (ui) =>
+        ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
+      );
       return;
     case 'background.status': {
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
@@ -4504,11 +4555,11 @@ function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEvent
       // 重试耗尽或不可重试的终态错误（无重试条目）照常点亮，提醒用户处理。
       const retryInFlight = turnErrorRetryInFlight(event.stopReason, get().turnRetry[sessionId]);
       const unread = retryInFlight ? false : !active;
-      // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不沿
-      // 祖先链冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
+      // completedAt 镜像主进程盖章（同机同时钟）—— 只盖会话本体，不走任何
+      // 家族冒泡：父会话的「完成时刻」不该被 sidechat/分支的回合刷新。
       const completedAt = Date.now();
       set((s) => ({
-        sessions: bumpSessionChain(
+        sessions: bumpSessionUpdatedAt(
           s.sessions.map((m) =>
             m.id === sessionId
               ? { ...m, unread, interrupted: active ? undefined : m.interrupted, completedAt }

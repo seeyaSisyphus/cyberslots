@@ -27,4 +27,10 @@
   - **桌面端流光参数升级（`src/renderer/src/styles/index.css`）**：浅色与纯白模式下 `--shimmer-hi` 解禁统一对齐主墨色 `var(--ink)`；文字流光波形由原 16% 窄尖峰升级为 15%~85% 钟形多级羽化宽波（在 36% 与 64% 处以 `color-mix(in srgb, var(--shimmer-hi) 65%, transparent)` 双翼过渡），彻底消除窄尖峰的刺眼闪黑感并在白底拉开高对比度；动画周期由 3.6s 收敛至 2.6s，消除文本离屏死寂期；
   - **移动端拉满档流光同构（`mobile/src/styles/index.css` / `SessionToolbar.tsx`）**：将 `.effort-max-label` 纳入移动端 `.activity-text` 双层流光共享选择器组（底层墨色保 LCD 抗锯齿，`::after` 带 `data-text` 走遮罩流光）；`SessionToolbar.tsx` 中 `EffortPicker` 与 `ModelEffortPicker` 补齐 `data-text` 属性并清理冲突样式，使移动端最高思考档位与桌面端同构呈现优雅的深墨色流光。
 
+- **移动端用量统计与会话整页等待升级 BrandHero（2026-09-12，品牌动效与跨端体验收口）**：
+  - **问题与根因**：移动端在用量统计页（`UsageStatsTab.tsx`）初次拉取数据及会话详情页（`SessionPage.tsx`）冷启动/重连握手期（`!listLoaded` / `!session`），此前使用了放大至 `size={32}` 的 `BrandSpinner`。在宽高 $\ge 300\text{px} \times 60\text{px}$ 的整屏容器内，三颗放大星芒显得格外单薄空旷，且与桌面端 `UsageView`（使用 `BrandHero size={56}` 占位）及移动端 `HomePage` 首屏（`BrandHero size={56}`）同构等待脱节，属于 Lv2 大场面动效规划遗漏。
+  - **收口改动**：
+    - **① 用量统计面板等待升级（`mobile/src/components/UsageStatsTab.tsx`）**：将 `!data && loading` 处的等待态替换为 `<div className="hero-in"><BrandHero size={56} /></div>`，搭配 `.hero-in` 错峰入场（拉霸机先就位，文案 120ms 后上浮），消除全屏大空白下的空旷感，与桌面端 `UsageView` 形成同构；
+    - **② 会话详情页整页冷启动等待升级（`mobile/src/pages/SessionPage.tsx`）**：在列表尚未就绪（`!listLoaded`，F5 直达/断线重连）与会话数据在途（`!session`）时，同样统一升级为 `BrandHero size={56}` + `.hero-in` 动效，与移动端首页首屏连接建立保持 100% 体验一致；
+    - **③ 短耗时瞬态拉取保持克制**：会话内空引导保持已有的 `BrandHero size={64}`，而切入会话时的毫秒级本地消息尾部拉取（`!tailLoaded`）坚决保留轻量指示，杜绝数十毫秒瞬态请求将 3.2s 长周期拉霸动效腰斩导致的界面跳变闪烁。
 > [← 返回总览](../index.md)

@@ -17,6 +17,7 @@ import {
   PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
+import { BrandSpinner } from './brand';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
 
@@ -476,11 +477,11 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
           </Tip>
           <Tip content={t('webReload')} side="bottom">
             <button
-              className={`rounded-lg p-1.5 transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30 ${view?.status === 'loading' ? 'animate-spin text-accent' : 'text-ink-soft'}`}
+              className="rounded-lg p-1.5 text-ink-soft transition-all hover:bg-bg/60 hover:text-ink active:scale-95 disabled:opacity-30"
               disabled={!hasView}
               onClick={() => void window.cyberslots.webReload(sessionId, false)}
             >
-              <RotateCw size={13} />
+              {view?.status === 'loading' ? <BrandSpinner size={13} color="var(--accent)" /> : <RotateCw size={13} />}
             </button>
           </Tip>
           {/* 苹果风格内嵌胶囊地址栏（无生硬灰色外边框，柔和微凹底槽） */}
