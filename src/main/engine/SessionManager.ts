@@ -961,6 +961,12 @@ export class SessionManager {
    *  0↔1 跳变时才推事件，防并发路数互相提前清除。 */
   private readonly dispatchingCount = new Map<string, number>();
 
+  /** worktree 写操作（合流/迁移）占用中的会话——执行期 prompt/steer 拒绝、
+   *  cron 视忙排队、共享同一检出的其它会话写操作与提问同拒。防止 AI 回合
+   *  在检出里写文件撞上 cleanup 强删（未提交工作丢失），及双端同时触发的
+   *  重入（双重 cleanup/双重热重启）。 */
+  private readonly worktreeOpsBusy = new Set<string>();
+
   /** 尚未真正交到引擎的投递取消控制器（sessionId → controllers）。
    *  prompt 的视觉转写/引擎启动/斜杠路由展开、steer 的视觉转写都属于
    *  「投递在途」——用户点输入框中止时这些阶段没有引擎回合可 interrupt
@@ -1357,6 +1363,12 @@ export class SessionManager {
   ): Promise<void> {
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
+    }
+    // worktree 合流/迁移占用期拒绝：AI 回合往检出写文件会撞上 cleanup 强删
+    // （未提交工作丢失）。渲染层/手机端看到 dispatching 忙碌信号会自动排队，
+    // 此处是 16ms 竞态与程序化调用方的兜底拦截。
+    if (this.worktreeOpBlocking(sessionId)) {
+      throw new Error(L('会话正在合流/迁移隔离区，完成后再发送', 'Session is merging/migrating its isolated checkout — send again once finished'));
     }
     // 任何非「重试协调器自己发出」的新 prompt 都视为用户/外部接管：撤销等待中的自动重试。
     if (!this.retryPromptMarkers.has(sessionId)) this.cancelTurnRetry(sessionId, 'superseded');
@@ -2007,11 +2019,12 @@ export class SessionManager {
   }
 
   /** 会话是否正在接收/执行消息 — cron 任务在对话里继续时跳过忙会话，
-   *  避免并发插话打断正在进行的回合。 */
+   *  避免并发插话打断正在进行的回合。worktree 合流/迁移占用同视忙
+   *  （cron 改走排队队列，占用结束出队）。 */
   isSessionBusy(sessionId: string): boolean {
     const s = this.sessions.get(sessionId);
     if (!s) return false;
-    return s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting';
+    return s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting' || this.worktreeOpsBusy.has(sessionId);
   }
 
   /** 自动发送会被安全门拦截的当前状态（running/awaiting；否则 null）。
@@ -2496,6 +2509,8 @@ export class SessionManager {
   /** Steer the running turn; false = not supported / not steerable (re-queue). */
   async steer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean> {
     if (this.undoingSessions.has(sessionId)) return false;
+    // worktree 占用期返回 false：渲染层把该条留在队列/改排队，占用结束自动出队。
+    if (this.worktreeOpBlocking(sessionId)) return false;
     const ctrl = new AbortController();
     this.trackPendingDispatchAbort(sessionId, ctrl);
     let dispatched = false;
@@ -3574,6 +3589,55 @@ export class SessionManager {
     }
   }
 
+  /** worktree 写操作占用闸：忙闸（本会话无回合）之上再加三道防线——
+   *  1. 同会话重入拒绝（双端同时触发 finalize 会双重 cleanup + 双重热重启）；
+   *  2. 共享同一检出的其它会话有回合/在途投递/占用时拒绝（fork/换引擎分支
+   *     共享检出：AI 正解冲突时被另一会话 quickCommit 半成品、mergeAbort
+   *     丢弃解冲突进度，或撞 cleanup 强删）；
+   *  3. 执行全程挂占用标记 + dispatching 忙碌信号（渲染层/手机端新消息自动
+   *     排队而非直发；prompt/steer 与 cron 的 isSessionBusy 同查此标记）。 */
+  private async runWorktreeOp<T>(s: LiveSession, actionZh: string, actionEn: string, fn: () => Promise<T>): Promise<T> {
+    if (this.worktreeOpsBusy.has(s.meta.id)) {
+      throw new Error(L(`会话正在${actionZh}，请勿重复触发`, `Session is already ${actionEn} — wait for it to finish`));
+    }
+    const wt = s.meta.worktree;
+    if (wt) {
+      for (const x of this.sessions.values()) {
+        if (x.meta.id === s.meta.id || !sharesWorktree(x.meta.worktree, wt)) continue;
+        if (
+          x.meta.status === 'running' ||
+          x.meta.status === 'awaiting' ||
+          x.meta.status === 'starting' ||
+          (this.dispatchingCount.get(x.meta.id) ?? 0) > 0 ||
+          this.worktreeOpsBusy.has(x.meta.id)
+        ) {
+          throw new Error(L(`另一会话正在共享的隔离区内执行，结束后才能${actionZh}`, `Another session sharing this isolated checkout is busy — finish it before ${actionEn}`));
+        }
+      }
+    }
+    this.worktreeOpsBusy.add(s.meta.id);
+    // dispatching 信号让渲染层/手机端把会话显示为忙碌（新消息进排队队列，
+    // 占用结束后由 dispatching=false 踢出队），而非直发撞上文件基座变更。
+    this.dispatchingBegin(s.meta.id);
+    try {
+      return await fn();
+    } finally {
+      this.dispatchingEnd(s.meta.id);
+      this.worktreeOpsBusy.delete(s.meta.id);
+    }
+  }
+
+  /** 本会话或共享同一检出的会话是否有 worktree 写操作占用（prompt/steer 拦截用）。 */
+  private worktreeOpBlocking(sessionId: string): boolean {
+    if (this.worktreeOpsBusy.has(sessionId)) return true;
+    const wt = this.sessions.get(sessionId)?.meta.worktree;
+    if (!wt) return false;
+    for (const x of this.sessions.values()) {
+      if (x.meta.id !== sessionId && this.worktreeOpsBusy.has(x.meta.id) && sharesWorktree(x.meta.worktree, wt)) return true;
+    }
+    return false;
+  }
+
   /** 合流预检（只读）；非 worktree 会话 = null。 */
   async worktreeMergePrecheck(sessionId: string): Promise<WorktreeMergePrecheck | null> {
     const wt = this.sessions.get(sessionId)?.meta.worktree;
@@ -3605,7 +3669,7 @@ export class SessionManager {
     this.assertIdleForWorktreeOps(s, '提交', 'committing');
     const title = req.title.replace(/\s+/g, ' ').trim().slice(0, 200);
     if (!title) throw new WorktreeError('MERGE_FAILED', L('提交标题不能为空', 'commit title must not be empty'));
-    const entries = await worktreeService.quickCommit(wt, title);
+    const entries = await this.runWorktreeOp(s, '提交', 'committing', () => worktreeService.quickCommit(wt, title));
     const ok = entries.every((r) => r.status === 'done' || r.status === 'noop');
     const committed = entries.filter((r) => r.status === 'done');
     if (committed.length > 0) {
@@ -3628,8 +3692,10 @@ export class SessionManager {
     const s = this.require(sessionId);
     if (!s.meta.worktree) throw new WorktreeError('MERGE_FAILED', 'not a worktree session');
     this.assertIdleForWorktreeOps(s, '合并', 'merging');
-    await worktreeService.ensureAlive(s.meta.worktree);
-    return worktreeService.mergeApply(s.meta.worktree);
+    return this.runWorktreeOp(s, '合并', 'merging', async () => {
+      await worktreeService.ensureAlive(s.meta.worktree!);
+      return worktreeService.mergeApply(s.meta.worktree!);
+    });
   }
 
   /** 冲突态中止（merge --abort）。 */
@@ -3637,7 +3703,7 @@ export class SessionManager {
     const s = this.require(sessionId);
     if (!s.meta.worktree) return;
     this.assertIdleForWorktreeOps(s, '中止合并', 'aborting the merge');
-    await worktreeService.mergeAbort(s.meta.worktree);
+    await this.runWorktreeOp(s, '中止合并', 'aborting the merge', () => worktreeService.mergeAbort(s.meta.worktree!));
   }
 
   /**
@@ -3660,42 +3726,59 @@ export class SessionManager {
         throw new WorktreeError('MERGE_FAILED', L('fork/换引擎分支仍在共享该隔离区，不能清理（可保留隔离区合并）', 'Branched sessions still share this isolated checkout; merge without cleanup'));
       }
     }
-    await worktreeService.ensureAlive(wt);
-    const rows: WorktreeMergeFinalizeEntry[] = [];
-    const tips = new Map<string, string>();
-    for (const e of uniqueWorktreeEntries(wt)) {
-      try {
-        const tip = await worktreeService.mergeFinalizeEntry(e);
-        tips.set(e.path, tip);
-        rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'done', baseTip: tip });
-      } catch (err) {
-        rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'error', error: err instanceof Error ? err.message : String(err) });
-      }
-    }
-    const ok = rows.every((r) => r.status === 'done');
-    let returned = false;
-    if (ok && req.cleanup) {
+    return this.runWorktreeOp(s, '合并', 'merging', async () => {
+      await worktreeService.ensureAlive(wt);
+      const rows: WorktreeMergeFinalizeEntry[] = [];
+      const tips = new Map<string, string>();
       for (const e of uniqueWorktreeEntries(wt)) {
-        await worktreeService.mergeCleanupEntry(e, tips.get(e.path)!).catch((err) => {
-          log.warn('worktree', 'merge cleanup entry failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
-        });
+        try {
+          const tip = await worktreeService.mergeFinalizeEntry(e);
+          tips.set(e.path, tip);
+          rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'done', baseTip: tip });
+        } catch (err) {
+          rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'error', error: err instanceof Error ? err.message : String(err) });
+        }
       }
-      const summary = rows.map((r) => `${r.branch} → ${r.baseTip?.slice(0, 8)}`).join(', ');
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(`✅ 隔离区改动已合并回源仓库（${summary}），隔离检出与任务分支已清理。`, `✅ Merged back to the source repo (${summary}); isolated checkout and task branch cleaned up.`),
-        createdAt: Date.now(),
-      };
-      await this.appendSystemNote(s.meta.id, note);
-    }
-    if (ok && req.returnToSource) {
-      await this.rebindFromWorktree(s, wt);
-      returned = true;
-    }
-    log.info('worktree', 'merge finalized', { sessionId: s.meta.id, ok, cleanup: req.cleanup, returned, entries: rows.map((r) => r.status).join(',') });
-    return { entries: rows, ok, returned };
+      const ok = rows.every((r) => r.status === 'done');
+      let returned = false;
+      if (ok && req.cleanup) {
+        const kept: string[] = [];
+        for (const e of uniqueWorktreeEntries(wt)) {
+          const r = await worktreeService.mergeCleanupEntry(e, tips.get(e.path)!).catch((err) => {
+            log.warn('worktree', 'merge cleanup entry failed', { branch: e.branch, path: e.path }, err instanceof Error ? err : undefined);
+            return 'failed' as const;
+          });
+          if (r === 'kept') kept.push(e.path);
+        }
+        const summary = rows.map((r) => `${r.branch} → ${r.baseTip?.slice(0, 8)}`).join(', ');
+        // kept：检出在 finalize 与 cleanup 之间被塞了未提交改动（外部终端/另一实例），
+        // 绝不强删——公告点名保留路径（此时分支也随检出保留，公告不提清理）。
+        const text =
+          kept.length > 0
+            ? L(
+                `✅ 隔离区改动已合并回源仓库（${summary}）。\n⚠ 检出仍有未提交改动，已保留未删：${kept.join('、')}`,
+                `✅ Merged back to the source repo (${summary}).\n⚠ Checkout(s) had uncommitted changes and were preserved: ${kept.join(', ')}`,
+              )
+            : L(
+                `✅ 隔离区改动已合并回源仓库（${summary}），隔离检出与任务分支已清理。`,
+                `✅ Merged back to the source repo (${summary}); isolated checkout and task branch cleaned up.`,
+              );
+        const note: UnifiedMessage = {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text,
+          createdAt: Date.now(),
+        };
+        await this.appendSystemNote(s.meta.id, note);
+      }
+      if (ok && req.returnToSource) {
+        await this.rebindFromWorktree(s, wt);
+        returned = true;
+      }
+      log.info('worktree', 'merge finalized', { sessionId: s.meta.id, ok, cleanup: req.cleanup, returned, entries: rows.map((r) => r.status).join(',') });
+      return { entries: rows, ok, returned };
+    });
   }
 
   /** 合流后会话回源：反映射 cwd/workspaceRoots、清 worktree 身份、公告 + 热重启。 */
@@ -3732,51 +3815,53 @@ export class SessionManager {
     if (s.meta.worktree) throw new Error(L('本会话已是隔离会话', 'This session is already isolated'));
     if (s.meta.raceId) throw new Error(L('赛马角色会话不支持隔离迁移', 'Race role sessions cannot migrate to an isolated worktree'));
     this.assertIdleForWorktreeOps(s, '迁移到隔离区', 'migrating to an isolated worktree');
-    const roots = this.effectiveWorkspaceRoots(s.meta);
-    if (roots.length === 0) throw new WorktreeError('NOT_GIT', s.meta.cwd);
-    const created = await worktreeService.create(roots, s.meta.engine);
-    const warnings = [...created.warnings];
-    if (req.carryChanges) {
-      try {
-        const carried = await worktreeService.carryChanges(created.worktree.entries);
-        warnings.push(...carried.warnings);
-      } catch (err) {
-        // 携带失败全回滚：删检出删分支（无提交，cleanup 语义刚好覆盖），会话不动。
-        await worktreeService.cleanup(created.worktree).catch(() => undefined);
-        throw err;
+    return this.runWorktreeOp(s, '迁移到隔离区', 'migrating to an isolated worktree', async () => {
+      const roots = this.effectiveWorkspaceRoots(s.meta);
+      if (roots.length === 0) throw new WorktreeError('NOT_GIT', s.meta.cwd);
+      const created = await worktreeService.create(roots, s.meta.engine);
+      const warnings = [...created.warnings];
+      if (req.carryChanges) {
+        try {
+          const carried = await worktreeService.carryChanges(created.worktree.entries);
+          warnings.push(...carried.warnings);
+        } catch (err) {
+          // 携带失败全回滚：删检出删分支（无提交，cleanup 语义刚好覆盖），会话不动。
+          await worktreeService.cleanup(created.worktree).catch(() => undefined);
+          throw err;
+        }
       }
-    }
-    s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
-    if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
-    s.meta.worktree = created.worktree;
-    this.touch(s.meta);
-    this.forward(s.meta.id, {
-      type: 'session.meta',
-      patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
+      s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
+      if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
+      s.meta.worktree = created.worktree;
+      this.touch(s.meta);
+      this.forward(s.meta.id, {
+        type: 'session.meta',
+        patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
+      });
+      const seed = L(
+        `本会话已迁移到隔离 worktree（分支 ${created.worktree.branch}）继续工作，改动不再直接写入源目录。当前工作目录（相对路径基准）：${s.meta.cwd}\n当前根目录列表：\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
+        `This conversation was migrated to an isolated worktree (branch ${created.worktree.branch}); changes no longer write to the source folders directly. Current working directory: ${s.meta.cwd}\nRoots:\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
+      );
+      s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
+      this.persistMetas();
+      if (warnings.length > 0) {
+        const note: UnifiedMessage = {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text: warnings.map((w) => `⚠ ${w}`).join('\n'),
+          createdAt: Date.now(),
+        };
+        await this.appendSystemNote(s.meta.id, note);
+      }
+      log.info('worktree', 'session migrated to worktree', { sessionId: s.meta.id, branch: created.worktree.branch, carried: req.carryChanges, warnings: warnings.length });
+      if (s.adapter) {
+        const adapter = s.adapter;
+        s.adapter = undefined;
+        void this.trackStarting(s, this.rehomeRuntime(s, adapter)).catch(() => undefined);
+      }
+      return { meta: { ...s.meta }, warnings };
     });
-    const seed = L(
-      `本会话已迁移到隔离 worktree（分支 ${created.worktree.branch}）继续工作，改动不再直接写入源目录。当前工作目录（相对路径基准）：${s.meta.cwd}\n当前根目录列表：\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
-      `This conversation was migrated to an isolated worktree (branch ${created.worktree.branch}); changes no longer write to the source folders directly. Current working directory: ${s.meta.cwd}\nRoots:\n${(s.meta.workspaceRoots ?? [s.meta.cwd]).join('\n')}`,
-    );
-    s.meta.contextSeed = s.meta.contextSeed ? `${s.meta.contextSeed}\n\n${seed}` : seed;
-    this.persistMetas();
-    if (warnings.length > 0) {
-      const note: UnifiedMessage = {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: warnings.map((w) => `⚠ ${w}`).join('\n'),
-        createdAt: Date.now(),
-      };
-      await this.appendSystemNote(s.meta.id, note);
-    }
-    log.info('worktree', 'session migrated to worktree', { sessionId: s.meta.id, branch: created.worktree.branch, carried: req.carryChanges, warnings: warnings.length });
-    if (s.adapter) {
-      const adapter = s.adapter;
-      s.adapter = undefined;
-      void this.trackStarting(s, this.rehomeRuntime(s, adapter)).catch(() => undefined);
-    }
-    return { meta: { ...s.meta }, warnings };
   }
 
   /** 会话级系统公告落账（system 消息追加，不入回合统计）+ 同步渲染层内存
