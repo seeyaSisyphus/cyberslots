@@ -47,6 +47,8 @@
 | `fsBrowse.ts` | `fs.browse` 远程目录浏览（只读、只列子目录；Windows 枚举盘符） |
 | `deviceTransfer.ts` | 已配对设备到另一个浏览器上下文的迁移票（10 分钟一次性 sha256 兑换） |
 | `webPushService.ts` | Web Push 系统级离线通知（VAPID 与 safeStorage 加密；Chrome FCM / iOS APNs 直连；订阅列表与脱敏管理，见 [04-94](04-94-web-push-mobile-notifications-and-device-manager.md)） |
+| `screencastHub.ts` | 画面观测与推流中枢；Browser/Computer 双源调度、二进制帧分流、触控接管安全闸口，详见 [04-123](04-123-mobile-remote-live-screen-and-binary-screencast.md) |
+| `inputUnlock.ts` | 远程触控接管口令安全校验（加盐哈希比对、防爆破速率限制、5 分钟过期） |
 | `remoteIpc.ts` | 渲染层 IPC 桥（设置页 push、状态查询） |
 | `index.ts` | 组装入口（`initRemoteService` + `registerRemoteIpc`） |
 
@@ -522,13 +524,14 @@
 为提升移动端与桌面端的同构能力与历史数据治理体验，本轮针对移动端（`mobile/` PWA）补齐了四项关键能力：
 
 ### 1. 移动端会话目标模式（Goal Mode）与 GoalStatusPill 状态横条
-- **交互入口**：在 `SessionPage` 的输入框左侧「＋」加号菜单中新增「目标模式（Goal）」切换项；点击后加号右侧浮出 Target 目标图标，输入框发送按钮就地变形为 Target 目标图标；
-- **状态横条（`GoalStatusPill.tsx`）**：输入框上方挂载轻柔通透的 Goal 状态横条：
-  - 展示当前目标文本内容；
-  - 实时动态耗时计时器（`00:00`）；
-  - 状态胶囊展示：运行中（金色脉冲）、已暂停（定格不外推）、已完成（绿色 Check 勾选）；
-  - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约 100% 保持一致；
-- **协议与投影**：服务端 `remoteService.ts` 随会话状态向移动端投影 `goal?: GoalInfo | null`，由 `goal.update` 事件实时响应。
+- **交互入口**：在 `SessionPage` 的输入框左侧「＋」加号菜单中新增「目标模式（Goal）」切换项（不支持的引擎整行置灰可点、弹「不支持」提示）；开启后加号右侧浮出金色 Target 状态图标（点击弹 Tip 浮层可退出），输入框发送按钮就地变形为 Target 目标图标；提交即退出模式（桌面 Composer 同语义）；
+- **状态横条（`GoalStatusPill.tsx`）**：输入框上方（等待发送队列/赛马行条同槽位）挂载 Goal 状态横条：
+  - 状态文案标签五档：目标进行中 / 已暂停 / 已阻塞 / 额度受限 / 预算受限（i18n 双语 `goalPillActive/Paused/Blocked/UsageLimited/BudgetLimited`）；Target 图标 active 态金色、其余淡墨；
+  - 展示当前目标文本内容（单行截断）；
+  - 耗时计时器（`m:ss`，≥1 小时 `h:mm:ss`）：数据源为引擎结算点（回合边界/goal 工具调用）推送的 `timeUsedSeconds`，两次推送间本地墙钟外推；模块级 `clockLedger` 按 sessionId 锚定、`shown` 单调不回跳（切会话重挂载不丢基线，桌面 GoalBar 同法）；goal 清除后回收台账条目；
+  - 目标完成（complete）或清除（clear）→ 投影置 `null`，横条即时收起，无完成驻留态；
+  - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约保持一致；
+- **协议与投影**：`src/shared/remote.ts` 的 `SessionRuntimeView` 恒携带 `goal?: GoalInfo | null`（`null` = 无活跃 goal）；服务端 `remoteService.ts` 的 `goal.update` 事件分支把快照喂进 runtime 缓存（complete/null → 清 `null`），经 `session.runtime` 推送与 `session.getRuntime` 拉取双通道同构下发；`mobile/src/rpc/protocol.ts` 维护 `RemoteGoalView` 同构精简拷贝。
 
 ### 2. 移动端已归档会话批量管理与清理抽屉（ArchiveCleanupSheet）
 - **批量清理入口**：在归档管理页（`ArchivePage.tsx`）右上角搜索按钮左侧新增「批量清理」入口；
@@ -539,16 +542,16 @@
   - 底部提供实色危险大按钮，并配备安全二次确认防误删，一键调用批量删除 RPC 清理历史会话。
 
 ### 3. 移动端会话树形拓扑与父子血统导轨（sessionTree.rail）
-- **父子分支导轨**：移动端会话列表（`sessionTree.tsx` / `SessionCard.tsx`）全面引入树形血统连线导轨；
-- **视觉呈现**：针对从父会话派生、Fork 或由 Sidechat 分支出来的子会话，左侧渲染精细中性淡墨的纵向贯通线与折角导轨（`└─`）；
-- **层级缩进与呼吸节奏**：每级缩进严格计算（16px 步长），导轨中心与父级图标精准贯穿，使会话演进血统关系一目了然，滚动流畅无抖动。
-
+- **父子分支导轨**：移动端会话列表（`sessionTree.tsx` / `SessionCard.tsx` / `HomePage.tsx`）全面引入树形血统连线导轨；
+- **视觉呈现与架构重构**：针对从父会话派生、Fork 或由 Sidechat 分支出来的子会话，导轨（`BranchRail`）移至卡片外层行容器，杜绝 `.collapsible` 内部 `overflow:hidden` 造成的间隙断裂与双重半透明变色；左侧主干与主卡片左边缘共线贯通（`left: 1px`），拐角采用统一的 16px 大圆角（`rounded-bl-[16px]`），导轨采用 11% 极淡微弱墨色；多级分支移除悬空断头线，子分支折叠后父会话图标激活金色品牌 Accent 高亮；
+- **层级缩进与呼吸节奏**：留白紧凑收敛至 18px（`pl-[18px]`），最大化保障子卡片横向可用宽度；
+- **详见专属架构重构文档**：[04-158-mobile-session-tree-and-branch-rail-polish.md](04-158-mobile-session-tree-and-branch-rail-polish.md)。
 ### 4. 移动端 Worktree 隔离工作区状态与分支徽标展示
 - **首页创建条**：`HomePage` 选定目标项目后，即时通过 `worktree.inspect` 探测该目录是否支持 Git 隔离，并在输入区上方浮出「隔离工作区 (Worktree)」卡片开关；
 - **分支徽标与源目录展示**：`SessionPage` 顶部工具栏展示 Worktree 分支胶囊（`worktreeBranch`，如 `cs/0906-ab12`）；点击弹出详情面板，展示映射后的源工程目录（`worktreeSource`），内部物理路径（`userData/worktrees/...`）保持静默不露，保证跨端心智纯净。
 
 **验证**：
-- 运行单测 `mobile/src/components/GoalStatusPill.test.tsx`（4/4 PASS）、`mobile/src/pages/SessionPage.goalMode.test.tsx`（3/3 PASS）、`mobile/src/components/ArchiveCleanupSheet.test.tsx`（1/1 PASS）、`mobile/src/components/sessionTree.rail.test.tsx`（2/2 PASS）、`mobile/src/pages/HomePage.worktree.test.tsx`（8/8 PASS）、`mobile/src/pages/SessionPage.worktreeBadge.test.tsx`（2/2 PASS），全部通过。
+- 运行单测 `mobile/src/components/GoalStatusPill.test.tsx`（4/4 PASS）、`mobile/src/pages/SessionPage.goalMode.test.tsx`（3/3 PASS）、`src/main/remote/remoteService.goal.test.ts`（4/4 PASS，goal.update → runtime 投影 active/complete/clear 三态）、`mobile/src/components/ArchiveCleanupSheet.test.tsx`（1/1 PASS）、`mobile/src/components/sessionTree.rail.test.tsx`（2/2 PASS）、`mobile/src/pages/HomePage.worktree.test.tsx`（8/8 PASS）、`mobile/src/pages/SessionPage.worktreeBadge.test.tsx`（2/2 PASS），全部通过。
 
 ---
 
@@ -627,4 +630,83 @@
 - 双端 `npm run typecheck`（Node + Web 双配置及 hooks-guard 静态守卫）零错误通过；
 - 移动端 `npm run build` 打包成功；
 - 离屏探针模拟会话流式推流，实测高延迟（250ms）与低延迟（10ms）下进入会话立刻上滑、中途上滑与快速上滑均稳定保持用户视口位置，距底距离恒定，贴底解除成功率 100%。
+
+## 25. 移动端首页置顶分组（PinnedGroup）折叠展开交互收口（2026-09-10）
+
+### 1. 需求与背景
+在移动端首页（`HomePage.tsx`）中，普通项目分组（ProjectGroup）此前已完整支持点击头部折叠与平滑展开交互，但列表顶部的「置顶对话」（`PinnedGroup`）长期保持为无交互的静态展开卡片。当用户置顶了多个会话时，置顶列表会霸占大部分首屏垂直空间，导致下方活跃的项目分组严重下沉，用户必须大幅滑动才能看到日常工作区。
+
+### 2. 交互设计与状态机对齐
+1. **整卡可点击大热区与视觉统一**：
+   - 将 `PinnedGroup` 头部改为全宽 `<button onClick={onToggle}>` 交互，维持原先 `px-2.5 py-2` 对称内边距与 `bg-hover` 底衬；
+   - 左侧常驻金色图钉（`Pin`）图标，中间为「置顶对话」标题与总数微徽章，右侧新增定宽 13px 旋转箭头（`Ic chevR`），展开时 `rotate(90deg)`、折叠时 `rotate(0deg)`，带 200ms 平滑动效；
+2. **平滑折叠容器包裹**：
+   - 内部会话列表改由 `<CollapsibleGroup open={!collapsed}>` 容器包裹，依靠 CSS grid-template-rows 实现内容高度自适应平滑开合；
+3. **状态持久化与状态机同构**：
+   - 状态机完全复用既有的 `collapsedGroups` 集合，引入全局专用虚拟分组键 `const PINNED_GROUP_KEY = '__pinned__'`；
+   - 折叠状态自动持久化至 `localStorage`（键 `cs.mobile.home.collapsedProjects`），切换标签页、刷新页面或重新打开 PWA 应用后，用户的折叠/展开偏好恒定保留。
+
+### 3. 验证
+- 新增单元测试 `mobile/src/pages/HomePage.pinnedCollapse.test.tsx`（断言置顶头点击切换折叠、Chevron 角度变换、列表挂载/收起与 localStorage 同步更新，全部 PASS）；
+- 移动端 `npx tsc --noEmit` 零错误，Vite 构建打包正常。
+
+## 26. 移动端搜索抽屉与弹出菜单同心圆角几何体系收口（2026-09-11）
+
+### 1. 需求背景与痛点
+用户在手机端使用全局搜索与各类浮层菜单时，截取实机画面反馈排版与几何不协调问题：「搜索页顶部圆角太大了吧，而且还和搜索输入框圆角不匹配」，并进一步提请「手机端弹出菜单，地毯式排查圆角问题」。
+
+### 2. 根因分析（黄金判据：功能设计遗漏与同心圆角视觉体验收口）
+1. **底层抽屉类名去重缺失与生硬覆盖**：
+   - 底层抽屉外壳组件 `Sheet.tsx` 的 `dock` 模式此前硬编码拼接了 `rounded-t-[28px]`；
+   - 当外部业务组件（如 `SearchSheet.tsx`）通过 `cardClassName` 传递自定义圆角类（`rounded-t-[20px]`）时，由于缺乏 `hasCustomRounded` 过滤守卫且没有引入 `twMerge`，在 CSS 级联规则中后声明的 `rounded-t-[28px]` 永远强制生效，导致搜索页在真机上渲染出高达 28px 的突兀大弧肩；
+2. **输入框形态与外壳切角脱节**：
+   - 搜索输入框外层使用了 `rounded-[22px]`，在 40px 高度下退化为两端全半圆的跑道胶囊（Pill）；
+   - 距抽屉顶边仅 8px（`pt-2`），外壳的大圆角弧线与胶囊左侧的半圆凸出弧线走向截然相反，形成明显的双重圆弧打架与内外形态割裂；
+3. **全局浮层菜单地毯式排查发现的圆角畸变与碎片化**：
+   - **Tip 浮层严重变形**：`SessionPage.tsx` 中的 `planTipMenu` 与 `goalTipMenu` 卡片高度仅约 44px，却套用了 `rounded-[24px]`，导致整张单行卡片被拉扯成扁长胶囊，左侧文字与右侧退出按钮被 24px 大切角严重挤压；
+   - **Popover 菜单普遍偏大圆钝**：`moreMenu`、`titleMenu`、`engineMenu`、`ModelPicker`、`EffortPicker` 等小尺寸弹出菜单（宽仅 240~256px）普遍写死 `rounded-[24px]` 或 `rounded-[22px]`，视觉上呈现出厚重、下垂的“大圆头”；
+   - **内层小按钮退化为矮胶囊**：`engineMenu` 内层双列网格按钮高度仅 36px 却使用了 `rounded-2xl`（16px），退化为矮胖椭圆；
+   - **排序选项生硬**：`HomePage.tsx` 排序/视图切换浮层内部选项使用了 `rounded-lg`（8px），与全站选项菜单的 12px 节奏不一致。
+
+### 3. 落地细节
+1. **`Sheet.tsx` 解绑强制覆盖并收敛默认圆角**：
+   - 引入 `hasCustomRounded = cardClassName.includes('rounded-')` 守卫：外部显式传递圆角时不再注入默认圆角，确保外部定制 100% 纯净生效；
+   - 默认 dock 抽屉圆角由 28px 收敛为移动端标准优雅的 `20px`（`rounded-t-[20px]`），默认 float 悬浮卡片圆角由 24px 收敛为 `20px`（`rounded-[20px]`）；
+2. **`SearchSheet.tsx` 顶栏同心圆角矩形重构**：
+   - **外壳**：生效 `rounded-t-[20px]`，消除夸张下垂切角；
+   - **输入框**：由全圆角跑道胶囊（`rounded-[22px]`）升级为标准圆角矩形 **`rounded-[14px]`**；
+   - **同心几何**：顶栏内边距优化为 `pt-3 pb-2`，外层与内层半径差 $20\text{px} - 14\text{px} \approx 6\text{px}$ 与留白形成完美的同心平行圆弧，彻底根除双重弧线打架，并与下方会话卡片（`rounded-2xl` 16px）保持视觉同构；
+3. **Tip 浮层畸变矫正（`SessionPage.tsx`）**：
+   - `planTipMenu` 与 `goalTipMenu` 由畸变胶囊 `rounded-[24px] p-2.5` 修正为标准卡片 **`rounded-2xl px-3.5 py-2.5`**（16px）；
+   - 恢复平整舒展的卡片气泡质感，消除文字与按钮边缘挤压；
+4. **移动端 Popover 操作菜单统一收敛为 `rounded-[20px]`**：
+   - `SessionPage.tsx` 的 `moreMenu`、`titleMenu`、`engineMenu` 外壳全部统一为 **`rounded-[20px]`**；
+   - `SessionToolbar.tsx` 的 `ModelPicker` 与 `EffortPicker` 外壳统一为 **`rounded-[20px]`**；
+   - `HomeMoreMenu.tsx` 首页管理小卡片由 22px 统一为 **`rounded-[20px]`**；
+   - 结合 `p-2` ~ `p-2.5` 内边距与内层 `rounded-xl`（12px）选项按钮，全平台达成黄金同心圆角（$20\text{px} - (8\sim 10)\text{px} \approx 12\text{px}$）；
+5. **内层选项与网格按钮圆角规范化**：
+   - `engineMenu` 内部双列 36px 引擎按钮由 `rounded-2xl` (16px) 修正为 **`rounded-xl` (12px)**，网格排版平整紧凑；
+   - `HomePage.tsx` 排序筛选内部选项按钮由 `rounded-lg` (8px) 升级为 **`rounded-xl` (12px)**。
+
+### 4. 研发规范沉淀
+- 在根目录 `AGENTS.md` 移动端无硬线/无生硬嵌套框一体化规范中沉淀第 57 条「移动端抽屉与弹出菜单同心圆角几何规范（强制）」。
+
+### 5. 验证
+- **单元测试**：`mobile/src/components/SearchSheet.test.tsx` 6 项测试全部通过；移动端全量 57 个测试套件 225 个测试 100% PASS；
+- **类型检查**：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 197 文件静态守卫）零错误通过；
+- **生产打包**：`npm run build --prefix mobile` 构建打包通过；
+- **视觉验证**：通过无头浏览器离屏渲染生成实测对比图，确认抽屉顶部切角舒展、搜索框与抽屉内外圆弧严格同心、Tip 浮层不再畸变胶囊化、全站弹出菜单圆角视觉语言高度统一。
+
+## 27. 移动端派生会话（Fork/切引擎）系统返回键直达首页（2026-09-11）
+
+### 1. 背景与诉求
+用户在手机端（`mobile/` PWA）与 AI 会话时，通过标题菜单「创建分支」（`forkChat`）或「切换引擎」（`forkToEngine`）派生出新会话后，按下手机底部的系统物理返回键、全面屏侧滑手势返回或浏览器后退按钮时，界面倒退回溯到了刚刚的主对话，打破了移动端离开会话直达列表的黄金心智，并在多轮分支场景下形成 3~5 层返回死循环。
+
+### 2. 核心机制
+1. **`replaceState` 覆盖主会话历史**：`forkChat` 与 `forkToEngine` 在后端返回新会话后，全面废弃 `location.hash = ...` 压栈，统一升级为 `history.replaceState(null, '', '#session/' + newId)` 并派发 `HashChangeEvent`；原主会话历史帧被新会话原位重写覆盖，历史栈深度恒定保持为 `[#home, #session/新会话]`，系统返回键一步直达首页会话列表；
+2. **引擎选择器抽屉发起 RPC 前置立即收起**：用户在抽屉中点击目标引擎发起切换的那一瞬间，前置立即执行 `setShowEnginePicker(false)`，使抽屉对应的 `useBackIntercept` 监听立即注销并在微任务中触发 `history.back()` 将虚拟历史干净出栈；在后端分叉 RPC 期间界面浮现 `正在分叉到 Kimi…` Toast；RPC 返回时历史栈已稳定就位，彻底消除虚拟历史与新会话历史交错竞态；
+3. **规范与测试**：在 `AGENTS.md` 沉淀第 69 条「移动端派生会话（Fork/切引擎）历史栈覆盖契约（强制）」；新增专属单元测试 `mobile/src/pages/SessionPage.forkBack.test.tsx`。
+
+> 完整架构设计、状态机拓扑图与代码细节详见独立文档：[04-142-mobile-fork-and-engine-switch-back-to-home.md](04-142-mobile-fork-and-engine-switch-back-to-home.md)。
+
 > [← 返回总览](../index.md)

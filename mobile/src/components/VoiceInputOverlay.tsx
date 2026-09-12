@@ -131,7 +131,7 @@ export function VoiceInputOverlay({
                 </>
               ) : (
                 <>
-                  <BrandSpinner size={13} />
+                  <BrandSpinner size={13} color="var(--accent)" />
                   <span className="activity-text font-medium text-ink-soft" data-text={t('voiceConnecting')}>
                     {t('voiceConnecting')}
                   </span>

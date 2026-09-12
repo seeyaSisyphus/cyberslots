@@ -1,0 +1,64 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it } from 'vitest';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+
+import { FilterMenu } from './Sidebar';
+import { DEFAULT_FILTER, useChatStore } from '../store/chatStore';
+
+describe('FilterMenu 筛选菜单浮层规范与交互测试', () => {
+  let container: HTMLDivElement;
+
+  beforeEach(() => {
+    container = document.createElement('div');
+    document.body.appendChild(container);
+    useChatStore.setState({ filter: DEFAULT_FILTER });
+    return () => {
+      container.remove();
+      document.body.innerHTML = '';
+    };
+  });
+
+  it('点击筛选按钮：弹层通过 createPortal 渲染到 document.body，且使用 fixed 定位与右锚定', async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<FilterMenu />);
+    });
+
+    const trigger = container.querySelector('button');
+    expect(trigger).not.toBeNull();
+
+    // 初始菜单未打开
+    expect(document.body.querySelector('.w-52')).toBeNull();
+
+    // 点击打开
+    await act(async () => {
+      trigger!.click();
+    });
+
+    // 弹层必须直接挂在 document.body（通过 portal），绝不在 container 内部
+    const menuInContainer = container.querySelector('.w-52');
+    expect(menuInContainer).toBeNull();
+
+    const menuInBody = document.body.querySelector('.w-52') as HTMLDivElement | null;
+    expect(menuInBody).not.toBeNull();
+    expect(menuInBody!.style.position).toBe('fixed');
+    expect(menuInBody!.style.zIndex).toBe('50');
+
+    // 验证包含核心筛选项
+    expect(menuInBody!.textContent).toContain('更新时间');
+    expect(menuInBody!.textContent).toContain('创建时间');
+    expect(menuInBody!.textContent).toContain('运行中');
+    expect(menuInBody!.textContent).toContain('重置');
+
+    // 点击重置应恢复 DEFAULT_FILTER
+    const resetBtn = Array.from(menuInBody!.querySelectorAll('button')).find((b) => b.textContent?.includes('重置'));
+    expect(resetBtn).toBeDefined();
+
+    await act(async () => {
+      resetBtn!.click();
+    });
+
+    expect(useChatStore.getState().filter).toEqual(DEFAULT_FILTER);
+  });
+});

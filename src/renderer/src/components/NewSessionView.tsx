@@ -9,6 +9,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { isEditableTarget } from '../shortcuts';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../store/chatStore';
 import { engineHintTooltip, enginePseudoWsKey, useT } from '../i18n';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
@@ -33,7 +34,9 @@ function useProjects(): Array<{ cwd: string; name: string }> {
     const wsIds = new Set(workspaces.map((w) => w.id));
     // 分组键与侧栏 groupSessions 同源：worktree 会话归源仓库主工作区根
     // （pathKey 归一化表示差），不另立「worktree 检出目录」小块；
-    // 点该小块创建的是源仓库里的普通会话。
+    // 点该小块创建的是源仓库里的普通会话。项目排序时间用家族时间戳
+    //（分支活动 = 项目最近使用），与侧栏项目组同口径。
+    const familyTimes = computeFamilyTimestamps(sessions);
     const byKey = new Map<string, { cwd: string; latest: number }>();
     for (const s of sessions) {
       if (s.raceId || s.sidechat) continue;
@@ -42,7 +45,7 @@ function useProjects(): Array<{ cwd: string; name: string }> {
       const raw = sessionProjectKey(s);
       const k = pathKey(raw);
       const slot = byKey.get(k) ?? { cwd: raw, latest: 0 };
-      slot.latest = Math.max(slot.latest, s.updatedAt);
+      slot.latest = Math.max(slot.latest, familyTimes.get(s.id) ?? s.updatedAt);
       byKey.set(k, slot);
     }
     return [...byKey.values()]
@@ -324,21 +327,22 @@ export default function NewSessionView(): JSX.Element {
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3 text-[14px] font-medium text-white shadow-md transition hover:brightness-105 active:scale-[0.99] disabled:opacity-50"
             >
               {creating ? (
-                <BrandSpinner size={15} />
+                <BrandSpinner size={15} color="#fff" />
               ) : (
                 <Sparkles size={15} />
               )}
               <span>{t('startConversationWith', { engine: ENGINE_LABELS[engine] })}</span>
-              <kbd className="ml-1 rounded bg-black/20 px-1.5 py-0.5 font-mono text-[10px] font-normal text-white/90">
-                Enter
-              </kbd>
             </button>
 
-            <div className="flex items-center gap-1 text-[11.5px] text-ink-faint">
-              <span>按</span>
-              <kbd className="rounded border border-line bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">Enter</kbd>
-              <span>立即开始，或按</span>
-              <kbd className="rounded border border-line bg-bg-panel px-1.5 py-0.5 font-mono text-[10px] text-ink-soft">Esc</kbd>
+            <div className="flex items-center gap-1.5 text-[11.5px] text-ink-faint">
+              <span>{t('pressKey')}</span>
+              <kbd className="relative -top-px inline-flex h-4 items-center justify-center rounded border border-line bg-bg-panel px-1.5 font-mono text-[10px] leading-none text-ink-soft">
+                Enter
+              </kbd>
+              <span>{t('toStartOr')}</span>
+              <kbd className="relative -top-px inline-flex h-4 items-center justify-center rounded border border-line bg-bg-panel px-1.5 font-mono text-[10px] leading-none text-ink-soft">
+                Esc
+              </kbd>
               <button
                 onClick={() => setExternalProjectTarget(null)}
                 className="ml-0.5 text-accent underline underline-offset-2 transition hover:brightness-110"
@@ -437,7 +441,7 @@ export default function NewSessionView(): JSX.Element {
 
       {creating && (
         <div className="flex items-center gap-2 text-ui text-ink-soft">
-          <BrandSpinner size={14} />{' '}
+          <BrandSpinner size={14} color="var(--accent)" />{' '}
           {creatingWorktree
             ? t('worktreePreparing')
             : `${t('startingEngine')} ${ENGINE_LABELS[creatingEngine ?? engine]} …`}

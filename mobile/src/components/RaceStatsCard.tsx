@@ -2,11 +2,13 @@
  * RaceStatsCard — 手机端赛马统计卡（与桌面 race/RaceStatsCard 同数据源 race.stats）：
  *  总计行（总用时 / ↑下行 token / 估算费用）+ 逐阶段明细行。
  *  口径：kimi 会话无真实 token 上报不计入（与「用量」页同口径）；
- *  费用为官方名义价折算 USD 的估算值，未匹配费率的回合不计入。
+ *  费用为官方名义价折算 USD 的估算值，未匹配费率的回合不计入；
+ *  展示币种随 settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
+import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteRaceGroup, RemoteRaceStageStats } from '../rpc/protocol';
 
 const ORDER = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const;
@@ -37,15 +39,22 @@ function fmtTokens(n: number): string {
   return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
-/** USD 估算费用（<1 美分显示下限）。 */
-function fmtCost(usd: number): string {
-  if (usd <= 0) return '$0.00';
-  if (usd < 0.01) return '<$0.01';
-  return `$${usd.toFixed(2)}`;
+/** 估算费用格式：与 SessionUsageSheet / UsageStatsTab 同款（CNY 显示时按汇率折算）。 */
+function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
+  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
+  const v = currency === 'cny' ? usd * rate : usd;
+  const sym = currency === 'cny' ? '¥' : '$';
+  const eps = currency === 'cny' ? 0.07 : 0.01;
+  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
+  if (v >= eps) return `${sym}${v.toFixed(2)}`;
+  return `<${sym}${eps.toFixed(2)}`;
 }
 
 export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.Element | null {
   const t = useT();
+  const settings = useRemoteStore((s) => s.settings);
+  const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
+  const cnyRate = settings?.cnyRate ?? 7.2;
   const stats = race.stats;
   if (!stats) return null;
   const rows = ORDER.flatMap((stage) => {
@@ -72,35 +81,34 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
       </div>
 
       {/* 结构化表头：用时、上行、下行、费用垂直贯通 */}
-      <div className="grid grid-cols-[1fr_42px_56px_56px_44px] items-center gap-x-1.5 pb-1 text-[9.5px] text-ink-faint select-none">
+      <div className="grid grid-cols-[1fr_56px_52px_52px_44px] items-center gap-x-1.5 pb-1 text-[9.5px] text-ink-faint select-none whitespace-nowrap">
         <span className="truncate">{t('raceStatsColStage')}</span>
-        <span className="text-right font-mono">{t('raceStatsColTime')}</span>
-        <span className="text-right font-mono">↑ {t('raceStatsUp')}</span>
-        <span className="text-right font-mono">↓ {t('raceStatsDown')}</span>
-        <span className="text-right font-mono">{t('raceStatsCost')}</span>
+        <span className="text-right font-mono whitespace-nowrap">{t('raceStatsColTime')}</span>
+        <span className="text-right font-mono whitespace-nowrap">↑ {t('raceStatsUp')}</span>
+        <span className="text-right font-mono whitespace-nowrap">↓ {t('raceStatsDown')}</span>
+        <span className="text-right font-mono whitespace-nowrap">{t('raceStatsCost')}</span>
       </div>
-
       {/* 逐阶段明细行 */}
       <div className="space-y-1.5 border-t py-2" style={{ borderColor: 'var(--line)' }}>
         {rows.map(([stage, s]) => (
           <div
             key={stage}
-            className="grid grid-cols-[1fr_42px_56px_56px_44px] items-center gap-x-1.5 text-[11px]"
+            className="grid grid-cols-[1fr_56px_52px_52px_44px] items-center gap-x-1.5 text-[11px]"
           >
             <span className="truncate font-medium text-ink" style={{ color: 'var(--ink)' }}>
               {stage === 'planning' && hasRacerC ? t('raceStagePlanningThree') : t(STAGE_KEY[stage])}
             </span>
-            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
               {fmtDuration(s.durationMs)}
             </span>
-            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft">
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft whitespace-nowrap">
               {fmtTokens(s.inputTokens)}
             </span>
-            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft">
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft whitespace-nowrap">
               {fmtTokens(s.outputTokens)}
             </span>
-            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint">
-              {fmtCost(s.costUsd ?? 0)}
+            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
+              {fmtCost(s.costUsd ?? 0, currency, cnyRate)}
             </span>
           </div>
         ))}
@@ -108,23 +116,23 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
 
       {/* 总计行：加顶边线与加粗高亮对齐 */}
       <div
-        className="grid grid-cols-[1fr_42px_56px_56px_44px] items-center gap-x-1.5 border-t pt-2 text-[11px] font-semibold"
+        className="grid grid-cols-[1fr_56px_52px_52px_44px] items-center gap-x-1.5 border-t pt-2 text-[11px] font-semibold"
         style={{ borderColor: 'var(--line)' }}
       >
         <span className="truncate text-ink" style={{ color: 'var(--ink)' }}>
           {t('raceStatsTotal')}
         </span>
-        <span className="text-right font-mono text-[11px] tabular-nums text-ink">
+        <span className="text-right font-mono text-[11px] tabular-nums text-ink whitespace-nowrap">
           {fmtDuration(total.durationMs)}
         </span>
-        <span className="text-right font-mono text-[11px] tabular-nums text-accent">
+        <span className="text-right font-mono text-[11px] tabular-nums text-accent whitespace-nowrap">
           {fmtTokens(total.inputTokens)}
         </span>
-        <span className="text-right font-mono text-[11px] tabular-nums text-accent">
+        <span className="text-right font-mono text-[11px] tabular-nums text-accent whitespace-nowrap">
           {fmtTokens(total.outputTokens)}
         </span>
-        <span className="text-right font-mono text-[11px] tabular-nums text-accent">
-          {fmtCost(total.costUsd ?? 0)}
+        <span className="text-right font-mono text-[11px] tabular-nums text-accent whitespace-nowrap">
+          {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
         </span>
       </div>
     </div>

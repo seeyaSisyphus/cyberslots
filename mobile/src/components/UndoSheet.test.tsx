@@ -46,7 +46,7 @@ describe('UndoSheet 移动端回退确认抽屉', () => {
 
     expect(document.body.textContent).toContain('index.ts');
     expect(document.body.textContent).toContain('+12');
-    expect(document.body.textContent).toContain('-3');
+    expect(document.body.textContent).toContain('−3');
 
     const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('确认回退'),

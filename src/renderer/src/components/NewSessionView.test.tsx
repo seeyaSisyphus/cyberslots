@@ -187,6 +187,7 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
     const startBtn = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('开始新对话'))!;
     expect(startBtn).toBeDefined();
     expect(startBtn.textContent).toContain('Codex');
+    expect(startBtn.textContent).not.toContain('Enter');
 
     // 点击开始新对话
     await act(async () => {

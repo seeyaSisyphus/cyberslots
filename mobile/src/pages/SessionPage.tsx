@@ -11,7 +11,6 @@ import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, Cli
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
-import { MessageBubble } from '../components/MessageBubble';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConnIndicator } from '../components/ConnIndicator';
@@ -20,12 +19,14 @@ import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
 import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
-import { ActivityGroup, Ic, PermissionWaitRow, QuestionRecordCard, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from '../components/TurnParts';
+import { Ic, useTurnTexts } from '../components/TurnParts';
+import { BackToBottom } from '../components/BackToBottom';
+import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from '../components/turnFold';
+import { hasVisibleActivity, mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
@@ -43,6 +44,7 @@ import { activeMobileRace } from '../components/RaceStatusPill';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import PlanWidget from '../components/PlanWidget';
+import CronRail, { useCronRailView } from '../components/CronRail';
 import { resolveVisiblePlan } from '../components/planVisibility';
 import { resolveVisibleChanges } from '../components/changesVisibility';
 import { RaceHorse } from '../components/RaceHorse';
@@ -312,8 +314,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [previews, setPreviews] = useState<Record<string, string[]>>({});
   /** 历史用户消息图片 data URL（session.getUserImages 拉取，按 messageId 缓存）。 */
   const [userImages, setUserImages] = useState<Record<string, string[]>>(() => getCachedUserImages(sessionId) ?? {});
-  /** 输入框缩略图点击后的全屏预览（Lightbox 负责拦截系统返回键）。 */
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
+  /** 输入框缩略图点击后的全屏预览索引（多图共用灯箱可左右滑动切换；index=null 即关闭）。 */
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   /** busy 路径 session.enqueue 的 RPC 在途锁：防快速连点产生重复排队项。 */
   const [enqueuing, setEnqueuing] = useState(false);
@@ -959,8 +961,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）
   const enginePopupStyle = (): CSSProperties => {
     const r = engineBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
     const width = Math.min(300, window.innerWidth - 16);
+    if (!r) {
+      return {
+        position: 'fixed',
+        bottom: 60,
+        left: 8,
+        width,
+        zIndex: 40,
+      };
+    }
     return {
       position: 'fixed',
       bottom: window.innerHeight - r.top + 4,
@@ -2605,13 +2615,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return { mergeInProgress, totalAhead };
   }, [mergePrecheck, isWorktreeSession]);
   // ── 输入框上方 Rails 卡片整体进离场状态机（桌面 TopRails 同款）──
+  // worktree 的 rail 永远在最顶上，其次定时任务去向等等。
+  const cronRail = useCronRailView(sessionId);
   const railsActive =
+    !!mergeBar ||
+    !!cronRail ||
     queued.length > 0 ||
     leavingIds.size > 0 ||
     showPlanPill ||
     hasRace ||
     showGoalPill ||
-    !!mergeBar ||
     showLivePill ||
     showChangesPill;
   const railsVis = useEnterLeave(railsActive, 200);
@@ -3388,7 +3401,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 已结束回合的过程块折叠成「Worked for Xm Xs」行 → 结论/trailing text 常驻。
   // deps 用稳定引用（baseMessages 无流时 === messages，echo 不变）：无关重渲染不再整段重扫。
   const items = useMemo(
-    () => foldFinishedTurns(buildStream(shown), shown),
+    () => buildRenderItems(shown),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [shown],
   );
@@ -3466,43 +3479,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     );
   }
 
-  const renderItemNode = (it: RenderItem): JSX.Element => {
-    if (it.type === 'worked') {
-      return <WorkedForRow durationMs={it.durationMs} items={it.items} renderItem={renderItem} />;
-    }
-    return renderItem(it);
-  };
-  const renderItem = (it: StreamItem): JSX.Element => {
-    if (it.type === 'tools') return <ActivityGroup group={it} />;
-    const m = it.msg;
-    // 独立过程消息（不入组的 edit/write 等工具、游离思考）走同款紧凑渲染
-    if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
-    if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;
-    if (m.kind === 'turn_end') {
-      return (
-        <TurnStats
-          msg={m}
-          turnTexts={turnTexts.get(m.turnId) ?? []}
-          sessionEngine={session?.engine}
-          sessionModelId={session?.modelId}
-          onToast={showToast}
-        />
-      );
-    }
-    if (m.kind === 'permission') return <PermissionWaitRow title={m.title} onOpen={() => openApprovalFor(m.requestId)} />;
-    if (m.kind === 'ask_user') return <QuestionRecordCard msg={m} onOpen={() => openApprovalFor(m.requestId)} />;
-    return (
-      <MessageBubble
-        msg={m}
-        previews={m.kind === 'user' ? (previews[m.id] ?? userImages[m.id]) : undefined}
-        onCopyUserPrompt={handleCopyQuestion}
-        onRequestUndo={handleRequestUndo}
-        canUndo={!effectiveArchivedView && !busy && !undoing}
-        onBusyUndoClick={() => showToast(t('undoBusyToast'))}
-        onImplementPlan={effectiveArchivedView ? undefined : handleImplementPlan}
-        busy={busy}
-      />
-    );
+  // 流项渲染口径统一收在 StreamItems（与赛马执行过程抽屉共用同一出口）：
+  // 思考卡 / 活动窗 / 工具卡 / 审批提问行 / Markdown 气泡 / 回合统计行。
+  const streamCtx: StreamRenderContext = {
+    sessionEngine: session?.engine,
+    sessionModelId: session?.modelId,
+    turnTexts,
+    onToast: showToast,
+    onOpenApproval: openApprovalFor,
+    onCopyUserPrompt: handleCopyQuestion,
+    onRequestUndo: handleRequestUndo,
+    canUndo: !effectiveArchivedView && !busy && !undoing,
+    onBusyUndoClick: () => showToast(t('undoBusyToast')),
+    onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
+    busy,
+    userPreviews: (id) => previews[id] ?? userImages[id],
   };
 
   return (
@@ -3584,7 +3575,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         </div>
         {busy && (
           <span className="flex shrink-0 items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-            <BrandSpinner size={12} /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
+            <BrandSpinner size={12} color="var(--accent)" /> {sending ? '派发中' : enqueuing ? '排队中' : engineStarting ? '启动中' : '执行中'}
           </span>
         )}
 
@@ -3608,7 +3599,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
         >
           {manualSyncing || syncState === 'syncing' ? (
-            <BrandSpinner size={13} />
+            <BrandSpinner size={13} color="var(--accent)" />
           ) : (
             <RefreshCw size={14} className="transition-transform duration-200" />
           )}
@@ -3639,7 +3630,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   className="pointer-events-none flex items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] shadow-lg"
                   style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
                 >
-                  <BrandSpinner size={11} />
+                  <BrandSpinner size={11} color="var(--accent)" />
                   {isZh ? (connState === 'ready' ? '正在同步最新内容…' : '正在重新连接…') : connState === 'ready' ? 'Syncing latest…' : 'Reconnecting…'}
                 </div>
               )}
@@ -3677,7 +3668,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 >
                   {loadingOlder ? (
                     <>
-                      <BrandSpinner size={11} /> 正在加载历史消息…
+                      <BrandSpinner size={11} color="var(--accent)" /> 正在加载历史消息…
                     </>
                   ) : (
                     <span>↑ 上滑或点击加载更早消息</span>
@@ -3721,9 +3712,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       data-item-key={key}
                       data-msg-id={headId ?? key}
                       data-message-ids={renderItemMessageIds(it).join(' ')}
-                      className={fresh ? 'history-row-in' : undefined}
+                      className={`min-w-0 max-w-full ${fresh ? 'history-row-in' : ''}`}
                     >
-                      {renderItemNode(it)}
+                      <RenderItemNode it={it} ctx={streamCtx} />
                     </div>
                   );
                 })}
@@ -3735,14 +3726,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {tailLoaded && items.length > 0 && !hasVisibleActivity(shown) && (
               sending || enqueuing ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
-                  <BrandSpinner size={14} />
+                  <BrandSpinner size={14} color="var(--accent)" />
                   <span className="activity-text font-medium" data-text={enqueuing ? '排队中…' : '派发中…'}>
                     {enqueuing ? '排队中…' : '派发中…'}
                   </span>
                 </div>
               ) : turnBusy ? (
                 <div className="flex items-center gap-1.5 text-[13px]">
-                  <BrandSpinner size={14} />
+                  <BrandSpinner size={14} color="var(--accent)" />
                   <span className="activity-text font-medium" data-text="Working…">
                     Working…
                   </span>
@@ -3775,11 +3766,57 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               pointerEvents: railsVis.leaving ? 'none' : undefined,
             }}
           >
+            {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
+                永远在最顶上；下方还有行条时补分隔线（桌面 TopRails 同款）。
+                图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
+            {mergeBar && (
+              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill) ? '1px solid var(--line)' : undefined }}>
+                <button
+                  onClick={() => {
+                    haptics.impact('light');
+                    setMergeOpen(true);
+                  }}
+                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px]"
+                  style={{ color: 'var(--ink-faint)' }}
+                >
+                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                    {turnBusy ? (
+                      <BrandSpinner size={11} color="var(--accent)" />
+                    ) : (
+                      <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
+                    )}
+                  </span>
+                  {/* 文案恒为合流状态：turnBusy 只换图标——任何编程回合都会 busy，
+                      与合流动作无关，曾用「AI 正在处理…」顶替合流文案实测误导 */}
+                  <span
+                    className="min-w-0 flex-1 truncate font-medium"
+                    style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
+                  >
+                    {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
+                  </span>
+                  <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
+                    <span className="shrink-0">{t('worktreeMergeOpen')}</span>
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <ChevronRight size={12} className="shrink-0" />
+                    </span>
+                  </span>
+                </button>
+              </div>
+            )}
+            {/* 定时任务去向行条（桌面 CronRail 同构）：fork / 切引擎产物的一次性把关，
+                整行点按呼起底部抽屉（三个去向动作由主进程原子处理）。 */}
+            {cronRail && (
+              <CronRail
+                sessionId={sessionId}
+                separator={queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill}
+              />
+            )}
             {queueVis.mounted && (
               <div
                 className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
-                  borderBottom: showPlanPill || hasRace || showGoalPill || mergeBar || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
+                  borderTop: (mergeBar || cronRail) ? '1px solid var(--line)' : undefined,
+                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -3844,7 +3881,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         )}
                         {steering && (
                           <span className="flex shrink-0 items-center gap-1 self-center text-[11px]" style={{ color: 'var(--accent)' }}>
-                            <BrandSpinner size={11} />
+                            <BrandSpinner size={11} color="var(--accent)" />
                             引导中…
                           </span>
                         )}
@@ -3887,55 +3924,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 messages={messages}
                 running={sessionRunning}
-                separatorBottom={!!mergeBar || hasRace || showGoalPill || showLivePill || showChangesPill}
+                separatorBottom={hasRace || showGoalPill || showLivePill || showChangesPill}
               />
-            )}
-            {/* 合流行条（桌面 WorktreeMergeBar 同构）：有待合流提交/冲突解决中时浮现，
-                整行点按开合流抽屉；下方还有行条时补分隔线（队列段同手法）。
-                图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
-            {mergeBar && (
-              <div style={{ borderBottom: hasRace || showGoalPill || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined }}>
-                <button
-                  onClick={() => {
-                    haptics.impact('light');
-                    setMergeOpen(true);
-                  }}
-                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left text-[11.5px]"
-                  style={{ color: 'var(--ink-faint)' }}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    {turnBusy ? (
-                      <BrandSpinner size={11} />
-                    ) : (
-                      <GitMerge size={12} style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink-faint)' }} />
-                    )}
-                  </span>
-                  {/* 文案恒为合流状态：turnBusy 只换图标——任何编程回合都会 busy，
-                      与合流动作无关，曾用「AI 正在处理…」顶替合流文案实测误导 */}
-                  <span
-                    className="min-w-0 flex-1 truncate font-medium"
-                    style={{ color: mergeBar.mergeInProgress ? 'var(--warn)' : 'var(--ink)' }}
-                  >
-                    {mergeBar.mergeInProgress ? t('worktreeMergeBarConflict') : t('worktreeMergeBarPending', { n: mergeBar.totalAhead })}
-                  </span>
-                  <span className="ml-auto flex shrink-0 items-center font-medium" style={{ color: 'var(--accent)' }}>
-                    <span className="shrink-0">{t('worktreeMergeOpen')}</span>
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <ChevronRight size={12} className="shrink-0" />
-                    </span>
-                  </span>
-                </button>
-              </div>
             )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} />}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
-            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!queueVis.mounted && !showPlanPill && !mergeBar && hasRace} />}
+            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && hasRace} />}
             {/* 画面观测行条：acting 浮现、结束后驻留 30s 定格态，整行点按开观测层。 */}
             {showLivePill && (
               <LiveScreenPill
                 sessionId={sessionId}
-                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill}
                 onOpen={() => setShowLive(true)}
               />
             )}
@@ -3944,13 +3944,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <ChangesStatusPill
                 sessionId={sessionId}
                 entries={changes}
-                separator={queueVis.mounted || showPlanPill || !!mergeBar || hasRace || showGoalPill || showLivePill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
                 onOpen={() => void openChangesSheet()}
               />
             )}
           </div>
         )}
-        <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+        <Lightbox
+          srcs={images.map((im) => im.previewUrl)}
+          index={previewIndex}
+          onIndexChange={setPreviewIndex}
+          onClose={() => setPreviewIndex(null)}
+        />
         {/* 斜线命令菜单 — 贴输入卡正上方（与桌面 SlashMenu 同款位置）*/}
         {slashOpen && (
           <SlashSheet
@@ -3978,12 +3983,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           {images.length > 0 && (
             <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
-              {images.map((im) => (
+              {images.map((im, i) => (
                 <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
                   <img
                     src={im.previewUrl}
                     alt=""
-                    onClick={() => setPreviewImage(im.previewUrl)}
+                    onClick={() => setPreviewIndex(i)}
                     className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
                     style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
                   />
@@ -4665,7 +4670,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                     >
                       <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">
-                        {forking ? <BrandSpinner size={14} /> : <GitFork size={14} />}
+                        {forking ? <BrandSpinner size={14} color="var(--accent)" /> : <GitFork size={14} />}
                       </span>
                       <span>{t('forkChat')}</span>
                     </button>
@@ -4801,7 +4806,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           >
             {renaming ? (
               <>
-                <BrandSpinner size={12} /> 保存中…
+                <BrandSpinner size={12} color="#fff" /> 保存中…
               </>
             ) : (
               '确定'
@@ -4844,33 +4849,44 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            className={`rounded-[20px] p-4 shadow-2xl ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            style={{ ...enginePopupStyle(), background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            className={`rounded-[20px] p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="text-[13px] font-medium">切换引擎（将 fork 新会话）</div>
+            <div className="text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>
             <p className="mt-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-              当前对话上下文完整保留在新分支中；原会话不受影响。
+              {isZh ? '当前对话上下文完整保留在新分支中；原会话不受影响。' : 'Current context is carried over to the new branch; original session remains unchanged.'}
             </p>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              {engines.filter((e) => e.available).map((e) => (
-                <button
-                  key={e.id}
-                  disabled={forkingEngine !== null}
-                  onClick={() => void forkToEngine(e.id)}
-                  className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition active:scale-[0.98]"
-                  style={{ border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)' }}
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    <EngineIcon engine={e.id} size={14} />
-                  </span>
-                  <span className="min-w-0 flex-1">{e.label}</span>
-                  {forkingEngine === e.id && <BrandSpinner size={12} />}
-                </button>
-              ))}
+              {engines.filter((e) => e.available).map((e) => {
+                const isCurrent = e.id === session.engine;
+                return (
+                  <button
+                    key={e.id}
+                    disabled={forkingEngine !== null}
+                    onClick={() => void forkToEngine(e.id)}
+                    className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                    style={{
+                      border: isCurrent
+                        ? '1px solid color-mix(in srgb, var(--accent) 55%, transparent)'
+                        : '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
+                      background: isCurrent
+                        ? 'color-mix(in srgb, var(--accent) 8%, transparent)'
+                        : undefined,
+                    }}
+                  >
+                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                      <EngineIcon engine={e.id} size={14} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate">{e.label}</span>
+                    {forkingEngine === e.id && <BrandSpinner size={12} color="var(--accent)" />}
+                  </button>
+                );
+              })}
             </div>
             {forkingEngine && (
               <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                正在复制上下文并启动新引擎，可能需要几十秒…
+                {isZh ? '正在复制上下文并启动新引擎，可能需要几十秒…' : 'Copying context and launching new engine, may take tens of seconds…'}
               </p>
             )}
           </div>
@@ -5173,25 +5189,5 @@ function ExpandedInputSheet({
         </div>
       </div>
     </Sheet>
-  );
-}
-
-/** 「回到底部」悬浮钮：进离场状态机播 pop-in/out 后才卸载。外层 span 负责
- *  定位（-translate-x-1/2），内层按钮承担动画 —— pop 动画的 transform 会整体
- *  覆盖元素自身 transform，同元素叠用会横向跳位。 */
-function BackToBottom({ show, onClick }: { show: boolean; onClick: () => void }): JSX.Element | null {
-  const { mounted, leaving } = useEnterLeave(show, 150);
-  if (!mounted) return null;
-  return (
-    <span className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2">
-      <button
-        onClick={onClick}
-        aria-label="回到底部"
-        className={`flex h-9 w-9 items-center justify-center rounded-full text-[15px] shadow-md ${leaving ? 'pop-out' : 'pop-in'}`}
-        style={{ border: '1px solid var(--line)', background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
-      >
-        ↓
-      </button>
-    </span>
   );
 }

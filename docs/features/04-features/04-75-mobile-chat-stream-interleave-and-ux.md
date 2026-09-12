@@ -67,6 +67,16 @@
   - 当 `sawDivider` 为真且下一批 `text.delta` 到达时，自动在文本前注入 `\n\n`（Markdown 段落分隔符），手机端天然分段排版；换回合或回合开头事件自动复位，不带多余空行；
   - `noteStreamDelta` 移除了丢弃裸 ``` 围栏 delta 的逻辑，使 `session.stream` 累积流与渲染层 `foldMessage` 落盘消息保持**逐字节严格一致**，消除了系统性内容分叉源（空代码块的渲染顾虑由渲染层 `buildStream` 与 `MdFenceScope`/`MdCodeBlock` 统一兜底）。
 
+### ⑨ 思考行收尾时机与实时正文同帧对齐（`mergeStreamEcho` 收尾证据 · 2026-09-10 补充 · 功能设计遗漏收口）
+
+- **用户实测**：手机端「thinking 后面都已经输出正文几个字了，thinking 才变成 Thought for xx s」——思考行收尾明显滞后于正文上屏。
+- **根因**：移动端思考卡的 `streaming` 标志只有一个数据源 = 桌面落盘快照（主进程 `session.invalidate` 2.5s 节流 → 手机端三段式 refetch；渲染层落盘另有 400ms 防抖、连续流式最长 2s 兜底），而正文另有实时 `session.stream` 通道（300ms 攒批 + `useDripText` 打字机）。桌面 `foldMessage` 的「新正文段开启 = 上一段流式内容收尾」契约只被写进落盘快照，手机端没有与实时正文同帧的收尾判据 —— 纯正文流式期间没有任何事件触发 invalidate，思考行会一直挂着 `Thinking` 流光，直到下一次 refetch 或回合收尾才翻成 `Thought for Xs`。属「思考收尾只按落盘快照单通道规划、漏掉与实时正文通道同帧对齐」的功能设计遗漏。
+- **改法**：`mergeStreamEcho` 的前缀对齐本就逐段消耗实时正文，现复用同一次计算判定「实时正文是否超出快照覆盖范围（存在未落盘的正文尾巴）」——命中即桌面契约的「新正文段开启」时刻，把它之前的流式思考就地收尾（`endStaleThinking`：`streaming: false` + `durationMs = now - createdAt` 墙钟估算，随后落盘 refetch 携带的引擎权威 `durationMs` 直接覆盖）。收尾范围以「快照中最后一条被实时正文覆盖的消息下标」（`upTo`）界定，而非一刀切全列表：同回合「正文 → 工具 → 思考2」形态下实时正文与落盘正文全等（无可对齐尾巴，根本不进入收尾调用点），思考2 保持 `Thinking` 不被误收尾。观测层 `LiveTicker` 复用同一份对齐视图（`mergeStreamEcho(...).base`）收集动态行，正文开写后不再残留「思考中…」。
+- **关键文件**：`mobile/src/components/turnFold.ts`（`mergeStreamEcho` 段带下标 + `endStaleThinking` / `spliceAt`）、`mobile/src/components/LiveTicker.tsx`、`mobile/src/components/turnFold.streamEcho.test.ts`（新增 5 例）、`mobile/src/pages/SessionPage.thinkingEnd.test.tsx`（新增，整链路 2 例）、`mobile/src/components/LiveTicker.test.tsx`（新增 2 例）；规范沉淀见 `AGENTS.md`「思考过程折叠展开契约」。
+- **测试**：`npx vitest run mobile` 94 文件 / 409 用例全过；`npx tsc --noEmit -p mobile/tsconfig.json` 零错误；`mobile/` `vite build` 通过；把 `endStaleThinking` 临时短路复跑，失败信息即用户所报症状（正文已上屏而思考仍为 `Thinking`），恢复修复后全绿。
+
+---
+
 ## 三、代码落地清单
 
 | 文件 | 改动性质 | 核心改动说明 |
@@ -79,6 +89,10 @@
 | `src/renderer/src/components/ChatView.tsx` | 桌面端对齐 | ResizeObserver 增加内容不满一屏时的贴底态自动收敛分支 |
 | `src/main/remote/remoteService.ts` | 主进程流通道增强 | 重构 `StreamBuffer`；新增 `noteStreamDivider` 与 `noteToolDivider`，在思考、新工具行与审批卡边界自动向 `session.stream` 增量注入 `\n\n`；移除围栏 delta 丢弃以保证流与落盘逐字节一致 |
 | `src/main/remote/remoteService.streamDivider.test.ts` | 新增单测 | 覆盖思考/工具/审批边界注入、同 ID 刷新免切、换回合复位、冲刷空窗边界时序、围栏 delta 原样保留 4 项场景 |
+| `mobile/src/components/turnFold.ts` | 补充收尾（2026-09-10 ⑨） | `mergeStreamEcho` 段带下标 + `endStaleThinking` / `spliceAt`：实时正文超出落盘快照覆盖范围即同帧收尾流式思考（`durationMs` 墙钟估算，refetch 权威值覆盖；后段思考防误伤） |
+| `mobile/src/components/LiveTicker.tsx` | 补充（2026-09-10 ⑨） | 「执行动态」滚动区改用同一份对齐视图（`mergeStreamEcho(...).base`）收集动态行，正文开写后不再残留「思考中…」 |
+| `mobile/src/pages/SessionPage.thinkingEnd.test.tsx` | 新增单测（2026-09-10 ⑨） | 整链路锁定「实时正文一到，思考行立即收尾为 Thought for」与「同回合后段思考不误收尾」 |
+| `mobile/src/components/LiveTicker.test.tsx` | 补充单测（2026-09-10 ⑨） | 锁定观测层同口径：实时正文已写出不再报「思考中…」、后段思考仍报 |
 
 ---
 
@@ -93,5 +107,8 @@
    - `npx vitest run src/main/remote/remoteService.streamDivider.test.ts` 4/4 全部通过。
 4. **视觉与几何探针**：
    - 使用构建产物 CSS 与真实定位数学在 390×844 视口下验证短标题、长标题截断、菜单弹出左对齐及执行中状态，无溢出与错位。
+5. **思考行收尾时机（2026-09-10 补充 ⑨）**：
+   - `npx vitest run mobile`：94 文件 / 409 用例全过（新增 `turnFold` 思考收尾 5 例、`SessionPage.thinkingEnd` 整链路 2 例、`LiveTicker` 2 例）；
+   - 修复前后对照：临时短路 `endStaleThinking` 复跑，失败断言即用户所报症状（正文已可见而思考仍 `Thinking`）；`npx tsc --noEmit -p mobile/tsconfig.json` 与 `mobile/` 下 `vite build` 均通过。
 
 > [← 返回总览](../index.md)

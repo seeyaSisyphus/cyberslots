@@ -119,7 +119,7 @@ export function PinSheet({
           className="mt-4 flex w-full items-center justify-center gap-2 rounded-2xl py-3 text-[14px] font-semibold transition active:scale-[0.98] disabled:opacity-40"
           style={{ background: 'var(--accent)', color: '#fff' }}
         >
-          {busy ? <BrandSpinner size={14} /> : null}
+          {busy ? <BrandSpinner size={14} color="#fff" /> : null}
           {t('livePinSubmit')}
         </button>
       </div>

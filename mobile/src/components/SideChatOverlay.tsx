@@ -190,8 +190,8 @@ export default function SideChatOverlay({
   const [userImages, setUserImages] = useState<Record<string, string[]>>(() => getCachedUserImages(sessionId) ?? {});
   const userImageFetchingRef = useRef<Set<string>>(new Set());
   const userImageMissedRef = useRef<Set<string>>(new Set());
-  /** 输入框缩略图点击后的全屏预览。 */
-  const [previewImage, setPreviewImage] = useState<string | null>(null);
+  /** 输入框缩略图点击后的全屏预览索引（多图共用灯箱可左右滑动切换；index=null 即关闭）。 */
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const listRef = useRef<HTMLDivElement>(null);
@@ -927,7 +927,7 @@ export default function SideChatOverlay({
 
   const workingRow = (
     <div className="flex items-center gap-1.5 text-[13px]">
-      <BrandSpinner size={14} />
+      <BrandSpinner size={14} color="var(--accent)" />
       <span className="activity-text font-medium" data-text={sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}>
         {sending ? (isZh ? '派发中…' : 'Sending…') : 'Working…'}
       </span>
@@ -974,7 +974,7 @@ export default function SideChatOverlay({
           aria-label={t('sidechatDelete')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-err"
         >
-          {deleting ? <BrandSpinner size={14} /> : <Trash2 size={16} />}
+          {deleting ? <BrandSpinner size={14} color="var(--err)" /> : <Trash2 size={16} />}
         </button>
       </div>
 
@@ -1010,7 +1010,7 @@ export default function SideChatOverlay({
                 >
                   {loadingOlder ? (
                     <>
-                      <BrandSpinner size={11} /> {t('loadingOlder')}
+                      <BrandSpinner size={11} color="var(--accent)" /> {t('loadingOlder')}
                     </>
                   ) : (
                     <span>↑ {t('loadOlderMessages')}</span>
@@ -1059,7 +1059,12 @@ export default function SideChatOverlay({
       {/* 迷你 composer（无斜线/排队）：与 SessionPage 输入区同构 ——
           一张圆角卡片，无边框输入框 + 底部控件行融为一体；图片附件条同 SessionPage。 */}
       <div className="shrink-0 px-3.5 pb-3 pt-1">
-        <Lightbox src={previewImage} onClose={() => setPreviewImage(null)} />
+        <Lightbox
+          srcs={images.map((im) => im.previewUrl)}
+          index={previewIndex}
+          onIndexChange={setPreviewIndex}
+          onClose={() => setPreviewIndex(null)}
+        />
         {/* 实时语音输入灵动微抽屉（Sidechat 迷你 composer 同款） */}
         <VoiceInputOverlay
           active={sttActive}
@@ -1099,12 +1104,12 @@ export default function SideChatOverlay({
         >
           {images.length > 0 && (
             <div className="view-enter flex gap-2 overflow-x-auto px-3.5 pt-2.5 pb-0.5 no-scrollbar">
-              {images.map((im) => (
+              {images.map((im, i) => (
                 <div key={im.previewUrl} className="relative shrink-0 pt-1 pr-1">
                   <img
                     src={im.previewUrl}
                     alt=""
-                    onClick={() => setPreviewImage(im.previewUrl)}
+                    onClick={() => setPreviewIndex(i)}
                     className="h-11 w-11 cursor-zoom-in rounded-lg object-cover active:opacity-70"
                     style={{ border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)' }}
                   />
@@ -1212,7 +1217,7 @@ export default function SideChatOverlay({
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90"
                 style={{ background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }}
               >
-                {stopping ? <BrandSpinner size={14} /> : <Ic name="stop" size={13} />}
+                {stopping ? <BrandSpinner size={14} color="currentColor" /> : <Ic name="stop" size={13} />}
               </button>
             ) : (
               <button

@@ -155,9 +155,12 @@ export interface RaceRoleMode {
  * 两者都强制 `auto` 自动批准，只读约束由 READONLY_GUARD 提示词护栏兑底。
  * claude 的 plan 是引擎级真只读沙箱（且适配器在 plan 下自动放行 can_use_tool
  * 的只读项，不会死锁），故与 codex 同走 planMode:true。
- * dsh 当前仅对接 minimal preset：str_replace_editor 挂 fs-local（非沙箱），
- * 没有真只读约束 —— 与 kimi 同组强制 `auto`；且 UI 层只放行 Builder 角色
- * 选 dsh（只读角色置灰），此处是误配兜底。
+ * dsh 当前仅对接 minimal preset：唯一工具是持久 shell（win32 = pwsh，POSIX =
+ * bash，0.1.3 起已移除绕过沙箱的 str_replace_editor）—— 赛马无人值守跑长链路、
+ * 泳道又没有审批操作区，故与 kimi 同组强制 `auto`；且 UI 层只放行 Builder 角色
+ * 选 dsh（只读角色置灰），此处是误配兜底。宿主 preset 表虽带 `read-only`
+ * 档，但 minimal preset 的持久 shell 在只读沙箱下到不了就绪态（shell 调用挂到
+ * 300s 超时），故只读角色仍不可选；实测见 04-47「赛马只读角色评估」。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
   return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh'

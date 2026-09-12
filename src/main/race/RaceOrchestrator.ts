@@ -1149,9 +1149,9 @@ export class RaceOrchestrator {
     });
   }
 
-  /** kimi/agy/dsh 的只读角色需要提示词护栏（三者都没有只读沙箱——dsh minimal
-   *  的 str_replace_editor 挂 fs-local，赛马里以 auto 自动批准跑，靠
-   *  READONLY_GUARD 兑底；dsh 另有 UI 层只放行 Builder 的前置闸）。 */
+  /** kimi/agy/dsh 的只读角色需要提示词护栏（kimi/agy 没有只读沙箱；dsh minimal
+   *  虽只剩受沙箱约束的持久 shell，但赛马泳道没有审批操作区、以 auto 自动批准
+   *  跑，靠 READONLY_GUARD 兑底；dsh 另有 UI 层只放行 Builder 的前置闸）。 */
   private needsGuard(role: RaceRole, cfg: RaceRoleConfig): boolean {
     return role !== 'builder' && (cfg.engine === 'kimi' || cfg.engine === 'antigravity' || cfg.engine === 'dsh');
   }

@@ -13,7 +13,7 @@
           → 系统相册/照片选择器
             → onChange(e.target.files) → addImageFiles
               → WHITELIST 内走 FileReader / 外走 canvas（§4.57）
-                → 渲染 56×56 缩略图 + ✕ 移除
+                → 渲染 44×44 缩略图 + 磨砂 ✕ 移除
                   → 点击发送 → session.send { text, attachments: [{name, mime, dataBase64}, ...] }
 ```
 
@@ -21,9 +21,9 @@
 
 ## 缩略图与移除
 
-附件区（位于 Composer 卡片上方、`max-h-44 overflow-x-auto` 横向滚动）：
+附件区（位于 Composer 输入卡片内部置顶、`overflow-x-auto` 横向滚动）：
 
-- 每张 56×56 缩略图 + 右上角红 ✕（移除按钮）
+- 每张 44×44 缩略图（`h-11 w-11 rounded-lg`）+ 右上角暗色磨砂微胶囊 ✕ 移除钮（`bg-black/65`，9px 细线条叉号）
 - 移除时 `URL.revokeObjectURL(im.previewUrl)` 释放内存 + 同步更新 `images` 列表
 - 移除后其余缩略图位置自动重排（纯 flex gap）
 
@@ -64,11 +64,57 @@ interface RemoteUserAttachment {
    - 不序列化进 `localStorage`（防止大尺寸 Base64 撑爆移动端 Web Storage 配额并拖慢应用）；
    - 切会话原位恢复，发送成功/排队即时清空，关闭应用后自然释放，与桌面端草稿附件机制严格同构。
 
+
+## 结构咬合归位与内嵌一体化重构（2026-09-11 收口）
+
+用户在手机端输入框添加图片附件草稿且上方存在等待发送队列（或赛马/合流/Goal 状态 Rail）时反馈界面断裂破损：上方等待发送 Pill 采用 `rounded-t-xl -mb-px border-b-0` 设计，原本意图与下方输入框顶边直接咬合，但图片预览容器被错误渲染在 Pill 与输入框之间，导致 Pill 底边敞开悬空，图片缩略图孤立漂浮且刺眼的高饱和度红底 ✕ 按钮破坏界面质感。收口方案如下：
+
+1. **结构咬合归位（`SessionPage.tsx` / `SideChatOverlay.tsx`）**：
+   - 将图片预览容器从输入卡片外部移入 `rounded-[24px]`（分支对话为 `rounded-2xl`）输入卡片本体内部最顶端；
+   - 无论用户是否添加图片，上方 TopRail Pill（队列/赛马/合流/Goal）的 `-mb-px` 与 `border-b-0` 永远与输入卡片顶边紧密相接，彻底消除悬空断裂；
+2. **缩略图几何与移除按钮重构**：
+   - 缩略图尺寸规整为 `h-11 w-11`（44×44px，`rounded-lg`），横向平铺滚动（`px-3.5 pt-2.5 pb-0.5`）；
+   - 废弃原先突兀的纯红底圆圈（`var(--err)`），升级为极简暗色磨砂微胶囊按钮（`bg-black/65 text-white/90 backdrop-blur-md`，9px 细线条叉号），与桌面端极简风格同构；
+3. **输入框内边距动态收紧**：
+   - 当存在图片草稿时，下方 `textarea` 顶部 padding 动态调整为 `pt-1.5`（无图片时 `pt-3`），使缩略图与文字正文垂直间距紧凑自然（8px 呼吸留白）；
+4. **规范沉淀**：
+   - 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范】中沉淀第 70 条「移动端输入框内嵌图片草稿与顶栏 Rail 咬合契约（强制）」。
+## 图片缩略图删除按钮顶部截断修复与角标零溢出契约（2026-09-12 收口）
+
+用户在手机端（Chrome Android / PWA）添加图片草稿时反馈并附截图，指出缩略图右上角的删除按钮顶部圆弧被生硬水平截断削平（「图片红色X按钮顶部被截断了」）。
+
+### 根因分析
+
+1. **横向滚动容器隐式纵向裁剪（W3C 标准规范）**：包含多张缩略图的横向滚动容器声明了 `overflow-x: auto`。根据 CSS 规范，当一个容器横向开启滚动时，若其垂直方向为默认的 `visible`，浏览器会自动将其提升为 `auto` / 裁剪容器；任何超出 padding box 区域的像素均会被生硬切除。
+2. **负坐标定位溢出父项**：此前的删除按钮采用 `absolute -right-1 -top-1`（即 `top: -4px`），相对于缩略图向上突出了 $4\text{px}$；而外层滚动容器顶部仅设置了 `py-0.5`（$2\text{px}$ 上内边距），导致按钮顶部直接突出了容器内容区 $2\text{px}$（$2\text{px} - 4\text{px} = -2\text{px}$），被外层滚动视口顶部裁成平头；最右侧也存在潜在横向裁剪风险。
+3. **字体字符渲染不均**：此前删除按钮使用 Unicode 字符 `✕`（U+2715），在不同安卓字体与系统缩放比例下存在字形向上或向下偏移的问题。
+
+### 收口方案
+
+1. **专属呼吸槽正向留白与零溢出定位（`SessionPage.tsx` / `SideChatOverlay.tsx` / `RaceFireSheet.tsx`）**：
+   - 缩略图外包层统一增加正向内边距 `pt-1 pr-1`（内嵌输入框场景，搭配 `h-11 w-11`）或 `pt-1.5 pr-1.5`（表单场景 `RaceFireSheet`，搭配 `h-14 w-14`）；
+   - 删除按钮定位由负定位收敛为正向 `top-0 right-0`：按钮完全包裹在子项容器的内边距区域内，无任何负坐标溢出；悬浮角标感完全由正向内边距自然垫出；
+   - 外层滚动容器配合挂载 `no-scrollbar` 隐藏原生滚动条，垂直方向预留安全内边距（`py-1` / `pt-2.5 pb-0.5`），彻底杜绝各平台顶部及右边缘裁剪。
+2. **统一矢量图标与交互微质感**：
+   - 废弃不可控的文本字符 `✕`，统一使用 Lucide 矢量图标 `<X size={9~10} strokeWidth={2.5} />`，严格保证多端绝对居中；
+   - 按钮增加 `e.stopPropagation()` 阻止事件穿透触发图片放大预览；
+   - 增加 `shadow-sm` 与 `active:scale-90 transition`，增强按下触控回弹反馈。
+3. **规范沉淀**：
+   - 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范】中沉淀第 85 条「移动端横向滚动容器角标零溢出与防裁剪契约（强制）」。
+
+
+## 多图草稿画廊与连续切换（2026-09-12 收口，详见 §4.159）
+
+输入框内多张图片草稿缩略图点击放大已全面升级为跨端受控图片画廊（`Lightbox`）：
+- 支持单指水平滑动切图（带 0.35 边界柔和阻尼与 `.img-swap-in` 160ms 平滑入场动效）、双侧微操切换箭头与底部 `n / m` 计数胶囊；
+- 缩略图点击精准定位至当前选中索引，放大态（`scale > 1`）自动锁定为单指平移（Pan）；
+- 支持直接在全屏画廊中左右查阅待发图片序列，消除逐张关闭重开的断裂感；
+- 详见 [04-159-cross-platform-lightbox-gallery-and-image-switching.md](04-159-cross-platform-lightbox-gallery-and-image-switching.md)。
 ## 验证
 
-- 单元测试：新增 `mobile/src/services/images.test.ts`（4/4 PASS），覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话（`s1 -> s2 -> s1`）草稿恢复；
-- 全量测试：`npx vitest run mobile` 38 套件 167 项单测全绿；
-- 类型检查：`npx tsc --noEmit -p mobile/tsconfig.json` 与全项目 `npm run typecheck` 零错误通过；
+- 单元测试：`mobile/src/services/images.test.ts` 覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话草稿恢复（4/4 PASS）；
+- 全量测试：`npx vitest run mobile` 45 套件 193 项单测全绿；
+- 类型检查：`npm run typecheck`（node + web 双配置）与 `scripts/hooks-guard.mjs` 零错误通过；
 - 生产打包：`npm run build:mobile` 构建成功。
 
 > [← 返回总览](../index.md)

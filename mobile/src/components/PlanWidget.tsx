@@ -5,14 +5,13 @@
  * 内容不变保持隐藏；待办真更新（增删改条目/状态翻转）或新回合起跑后自动重新出现。
  */
 import { useRef, useState } from 'react';
-import { Check, ChevronRight, X } from 'lucide-react';
-
+import { ChevronRight, Circle, CircleCheck } from 'lucide-react';
+import { SwipeRail } from './SwipeRail';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
-import { RowIconSlot } from './TurnParts';
 import { latestTurnId, planDismissKey, planSignature, resolveVisiblePlan, type RemotePlanMsg } from './planVisibility';
 
 export interface PlanWidgetProps {
@@ -51,16 +50,37 @@ export function PlanWidget({
 
   if (!plan) return null;
 
+  const handleDismiss = (): void => {
+    if (dismissing) return;
+    const clickedSig = signature;
+    setDismissingSig(clickedSig);
+    setOpen(false);
+    onDismiss?.();
+    setTimeout(() => {
+      setDismissingSig(null);
+      const { plan: latestPlan, messages: latestMessages } = latestRef.current;
+      if (!latestPlan || planSignature(latestPlan) !== clickedSig) return;
+      dismissPlan(sessionId, planDismissKey(latestPlan, latestTurnId(latestMessages)));
+    }, 210);
+  };
+
+  const handleUndoDismiss = (): void => {
+    dismissPlan(sessionId, '');
+    setDismissingSig(null);
+  };
+
   return (
-    <div
-      className={`bg-bg-panel ${dismissing ? 'rail-row-out' : 'rail-row-in'}`}
-      style={{
-        borderTop: separator ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
-        borderBottom: separatorBottom && !dismissing ? '1px solid var(--line)' : undefined,
-      }}
+    <SwipeRail
+      onDismiss={handleDismiss}
+      onUndoDismiss={handleUndoDismiss}
+      dismissToastText={t('todoDismissToast')}
+      dismissing={dismissing}
+      separator={separator}
+      separatorBottom={separatorBottom}
     >
       <div className="flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
+          type="button"
           onClick={() => {
             haptics.impact('light');
             setOpen((v) => !v);
@@ -82,35 +102,11 @@ export function PlanWidget({
           <span className="shrink-0 font-mono text-[11px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
             {done}/{plan.entries.length}
           </span>
-        </button>
-        <button
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            haptics.impact('light');
-            if (dismissing) return;
-            const clickedSig = signature;
-            setDismissingSig(clickedSig);
-            setOpen(false);
-            onDismiss?.();
-            // 落库完整关闭键（签名@回合号，动画末尾以最新数据计算，与
-            // resolveVisiblePlan 尾扫同源）：同回合内容不变保持隐藏，待办真更新
-            // 或新回合起跑自动复活；窗口期内待办真更新（签名变化）→ 取消落键。
-            setTimeout(() => {
-              setDismissingSig(null);
-              const { plan: latestPlan, messages: latestMessages } = latestRef.current;
-              if (!latestPlan || planSignature(latestPlan) !== clickedSig) return;
-              dismissPlan(sessionId, planDismissKey(latestPlan, latestTurnId(latestMessages)));
-            }, 210);
-          }}
-          title={t('todoDismissHint')}
-          aria-label={t('todoDismissHint')}
-          className="flex h-5 w-5 shrink-0 items-center justify-center rounded transition active:bg-bg-hover text-ink-faint active:text-ink"
-        >
-          <X size={12} />
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
+            <ChevronRight size={12} className="shrink-0" />
+          </span>
         </button>
       </div>
-
       {/* 原地展开：使用 collapsible 机制实现平滑动画过渡 */}
       <div className={`collapsible ${open ? 'open' : ''}`}>
         <div>
@@ -119,22 +115,22 @@ export function PlanWidget({
             style={{ borderColor: 'color-mix(in srgb, var(--line) 50%, transparent)' }}
           >
             {plan.entries.map((e, i) => (
-              <div key={i} className="flex items-baseline gap-2 text-[12.5px]">
-                <RowIconSlot>
+              <div key={i} className="flex items-start gap-1.5 py-0.5 text-[12px]">
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                   {e.status === 'completed' ? (
-                    <Check size={13} className="text-ok shrink-0" />
+                    <CircleCheck size={13} className="shrink-0 text-ink-faint" />
                   ) : e.status === 'in_progress' ? (
                     running ? (
-                      <BrandSpinner size={13} className="text-accent" />
+                      <BrandSpinner size={13} className="shrink-0 text-accent" />
                     ) : (
-                      <BrandSpinner size={13} spinning={false} className="text-ink-faint" />
+                      <BrandSpinner size={13} spinning={false} className="shrink-0 text-ink-faint" />
                     )
                   ) : (
-                    <span className="block h-2.5 w-2.5 rounded-full border border-ink-faint/50 shrink-0" />
+                    <Circle size={13} className="shrink-0 text-ink-faint" />
                   )}
-                </RowIconSlot>
+                </span>
                 <span
-                  className="min-w-0 flex-1 break-words leading-snug"
+                  className="min-w-0 flex-1 break-words leading-5"
                   style={{
                     color: e.status === 'completed' ? 'var(--ink-soft)' : 'var(--ink)',
                     fontWeight: e.status === 'in_progress' ? 500 : undefined,
@@ -147,7 +143,7 @@ export function PlanWidget({
           </div>
         </div>
       </div>
-    </div>
+    </SwipeRail>
   );
 }
 

@@ -46,11 +46,13 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     pinned: m.pinned,
       locked: m.locked,
     updatedAt: m.updatedAt,
+    createdAt: m.createdAt,
     archivedAt: m.archivedAt,
     completedAt: m.completedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
     parentId: m.parentId,
     chained: m.chained,
+    cronRail: m.cronRail,
     worktreeBranch: m.worktree?.branch,
     worktreeSource: m.worktree ? mapWorktreeToRoot(m.worktree, m.cwd) : undefined,
     worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
@@ -83,6 +85,7 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     kimiChannel: m.kimiChannel,
     parentId: m.parentId,
     chained: m.chained,
+    cronRail: m.cronRail,
     worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
   };
 }
@@ -162,7 +165,8 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   };
 }
 
-/** UnifiedMessage → 手机可渲染投影：剥附件/选区/webDebugCard/raceResult 与工具正文。 */
+/** UnifiedMessage → 手机可渲染投影：剥附件/选区/webDebugCard 与工具正文；
+ *  raceResult 以精简投影保留（赛马结果卡手机端同构呈现）。 */
 export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
   const out: RemoteMessage[] = [];
   for (const raw of msgs) {
@@ -180,6 +184,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           imageCount: (raw.attachments ?? []).some((p) => /\.(png|jpe?g|webp|gif)$/i.test(p))
             ? (raw.attachments ?? []).filter((p) => /\.(png|jpe?g|webp|gif)$/i.test(p)).length
             : undefined,
+          raceResult: raw.raceResult,
         });
         break;
       case 'text':
@@ -397,11 +402,13 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
   return {
     themeMode: s.themeMode,
     language: s.language,
+    // 桌面窗口关闭行为为桌面独占（手机端无入口）：仍投影只为旧版缓存包不崩。
     closeBehavior: s.closeBehavior,
     defaultPermissionMode: s.defaultPermissionMode,
     defaultPlanMode: s.defaultPlanMode,
     engineOrder: s.engineOrder,
     notifications: s.notifications,
+    // 视觉转写为桌面独占配置（手机端无入口）：仍投影 enabled 只为旧版缓存包不崩。
     vision: { enabled: s.vision.enabled },
     browserUse: { enabled: s.browserUse.enabled, mode: s.browserUse.mode },
     computerUse: s.computerUse,
@@ -416,6 +423,10 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     mobileTheme: s.remote?.mobileTheme ?? 'dark',
     mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
+    errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
+    workspaceAutoTrust: s.workspaceAutoTrust,
+    terminalScrollback: s.terminalScrollback,
+    contextFallbackRules: s.contextFallbackRules ?? [],
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。
@@ -432,11 +443,16 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
 }
 
 /** CronTask → 手机视图：保留 prompt/attachments/cwd/workspaceId 等编辑所需字段；
- *  绑定不可见会话的任务过滤掉。 */
+ *  绑定会话全部不可见（archived/sidechat/race/已删）的任务才过滤掉（多绑任务
+ *  任一目标可见即保留，与桌面可见性口径一致）。 */
 export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronTask | undefined {
-  if (t.sessionId) {
-    const bound = metas.find((m) => m.id === t.sessionId);
-    if (!bound || !isRemoteVisible(bound)) return undefined;
+  const bound = [...new Set([t.sessionId, ...(t.sessionIds ?? [])].filter((x): x is string => !!x))];
+  if (bound.length > 0) {
+    const anyVisible = bound.some((id) => {
+      const meta = metas.find((m) => m.id === id);
+      return !!meta && isRemoteVisible(meta);
+    });
+    if (!anyVisible) return undefined;
   }
   return {
     id: t.id,
@@ -452,6 +468,10 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     attachments: t.attachments,
     enabled: t.enabled,
     sessionId: t.sessionId,
+    sessionIds: t.sessionIds,
+    serial: t.serial,
+    stopOnError: t.stopOnError,
+    switchEngine: t.switchEngine,
     onceAt: t.onceAt,
     onceAfter: t.onceAfter,
     createdAt: t.createdAt,

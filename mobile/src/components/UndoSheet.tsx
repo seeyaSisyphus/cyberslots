@@ -1,9 +1,10 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { AlertTriangle, RotateCcw, X } from 'lucide-react';
 
 import type { RemoteSessionChangeEntry, RemoteUndoPreview } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { BrandSpinner } from './BrandSpinner';
+import { changeStatCh, DiffStat } from './changeStats';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
@@ -30,6 +31,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
   // preview 为真值但 files 缺失时按「无快照」分支渲染，绝不能让整页崩到错误边界。
   const files = preview != null && Array.isArray(preview.files) ? preview.files : undefined;
   const unattributed = preview != null && typeof preview.unattributed === 'number' ? preview.unattributed : 0;
+  const statCh = useMemo(() => changeStatCh(files ?? []), [files]);
 
   useBackIntercept(open, () => {
     if (!busy) onClose();
@@ -86,7 +88,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
           {/* 状态分支 */}
           {preview === undefined ? (
             <div className="flex items-center justify-center gap-2.5 py-6 text-[13px] text-[var(--ink-faint)]">
-              <BrandSpinner size={16} />
+              <BrandSpinner size={16} color="var(--accent)" />
               <span>{t('undoPreviewLoading')}</span>
             </div>
           ) : preview === null || files === undefined ? (
@@ -125,8 +127,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
                           {f.sessions} 会话
                         </span>
                       )}
-                      <span className="shrink-0 font-mono text-[11px] text-[var(--ok)]">+{f.adds}</span>
-                      <span className="shrink-0 font-mono text-[11px] text-[var(--err)]">-{f.dels}</span>
+                      <DiffStat adds={f.adds} dels={f.dels} ch={statCh} />
                     </div>
                   );
                 })}
@@ -168,7 +169,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
           >
             {busy ? (
               <>
-                <BrandSpinner size={14} />
+                <BrandSpinner size={14} color="#fff" />
                 <span>{t('undoingBtn')}</span>
               </>
             ) : (

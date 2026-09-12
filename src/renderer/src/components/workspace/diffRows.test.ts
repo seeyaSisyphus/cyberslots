@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildRows, foldRows, type Row } from './diffRows';
+import { alignRows, buildRows, foldRows, type Row } from './diffRows';
 
 /** 连续 ctx 行（oldN/newN 同步递增，便于断言内容）。 */
 const ctx = (n: number, start = 1): Row[] =>
@@ -71,5 +71,72 @@ describe('foldRows', () => {
     expect(segs[1]!.rows[3]!.text).toBe('L50');
     expect(segs[1]!.rows[4]!.text).toBe('L50 changed');
     expect(segs[2]!.rows).toHaveLength(47);
+  });
+});
+
+describe('alignRows', () => {
+  it('空行序列 → 空对齐行', () => {
+    expect(alignRows([])).toEqual([]);
+  });
+
+  it('完全相同的文件 → 每个对齐行两侧是同一 ctx 行', () => {
+    const aligned = alignRows(buildRows('a\nb\nc', 'a\nb\nc'));
+    expect(aligned).toHaveLength(3);
+    for (const row of aligned) {
+      expect(row.before).toBe(row.after);
+      expect(row.before?.t).toBe('ctx');
+    }
+    expect(aligned.map((r) => r.before?.oldN)).toEqual([1, 2, 3]);
+    expect(aligned.map((r) => r.after?.newN)).toEqual([1, 2, 3]);
+  });
+
+  it('纯新增块 → 改前侧 null 占位', () => {
+    const aligned = alignRows(buildRows('a\nb', 'a\nb\nc'));
+    expect(aligned).toHaveLength(3);
+    expect(aligned[2]!.before).toBeNull();
+    expect(aligned[2]!.after?.t).toBe('add');
+    expect(aligned[2]!.after?.text).toBe('c');
+  });
+
+  it('纯删除块 → 改后侧 null 占位', () => {
+    const aligned = alignRows(buildRows('a\nb\nc', 'a\nc'));
+    expect(aligned).toHaveLength(3);
+    expect(aligned[1]!.before?.t).toBe('del');
+    expect(aligned[1]!.before?.text).toBe('b');
+    expect(aligned[1]!.after).toBeNull();
+  });
+
+  it('等长替换（改一行）→ del 与 add 落在同一对齐行', () => {
+    const aligned = alignRows(buildRows('a\nb', 'a\nc'));
+    expect(aligned).toHaveLength(2);
+    expect(aligned[1]!.before?.text).toBe('b');
+    expect(aligned[1]!.after?.text).toBe('c');
+  });
+
+  it('不等长替换（2 删 1 增）→ 短侧补 null', () => {
+    const aligned = alignRows(buildRows('a\nb\nc', 'a\nx'));
+    expect(aligned).toHaveLength(3);
+    expect(aligned[1]!.before?.text).toBe('b');
+    expect(aligned[1]!.after?.text).toBe('x');
+    expect(aligned[2]!.before?.text).toBe('c');
+    expect(aligned[2]!.after).toBeNull();
+  });
+
+  it('交错块 [del, add, del] → 两类各自按序收集后配对', () => {
+    const aligned = alignRows([del('d1'), add('a1'), del('d2')]);
+    expect(aligned).toHaveLength(2);
+    expect(aligned[0]!.before?.text).toBe('d1');
+    expect(aligned[0]!.after?.text).toBe('a1');
+    expect(aligned[1]!.before?.text).toBe('d2');
+    expect(aligned[1]!.after).toBeNull();
+  });
+
+  it('折叠后按段对齐：hunk 段内配对不影响 ctx 行', () => {
+    const rows = [...ctx(4), del('d1'), add('a1'), ...ctx(4, 5)];
+    const aligned = alignRows(rows);
+    expect(aligned).toHaveLength(9);
+    expect(aligned.map((r) => r.before === null)).toEqual([false, false, false, false, false, false, false, false, false]);
+    expect(aligned[4]!.before?.t).toBe('del');
+    expect(aligned[4]!.after?.t).toBe('add');
   });
 });

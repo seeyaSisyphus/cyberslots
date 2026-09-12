@@ -286,4 +286,33 @@ describe('SessionPage 隔离 worktree 合流入口', () => {
 
     await act(async () => root.unmount());
   });
+
+  it('当同时存在合流行条与其他 rail 时，合流行条永远在最顶上（第 1 个子元素）', async () => {
+    mergePrecheckResult = MERGEABLE_PRECHECK;
+    seed('sess-wt-top', {
+      worktreeBranch: 'cs/0906-ab12',
+      cronRail: { from: 's-src', taskIds: ['t1'] },
+    });
+    useRemoteStore.setState({
+      crons: [{ id: 't1', name: '定时构建', enabled: true, cron: '0 0 * * *', crons: ['0 0 * * *'], sessionId: 's-src', prompt: 'build', engine: 'kimi', cwd: 'C:/repo', createdAt: 1 } as never],
+      queues: {
+        'sess-wt-top': [{ id: 'q1', text: '排队消息', createdAt: 1 }],
+      },
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="sess-wt-top" />);
+    });
+
+    const railsContainer = host.querySelector('.rounded-t-xl');
+    expect(railsContainer).not.toBeNull();
+    const children = railsContainer!.children;
+    expect(children.length).toBeGreaterThanOrEqual(2);
+
+    // 第 1 个子元素必须是 worktree 合流行条（包含「隔离区有 2 个提交待合流」）
+    expect(children[0].textContent).toContain('隔离区有 2 个提交待合流');
+
+    await act(async () => root.unmount());
+  });
 });

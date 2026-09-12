@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { CompatAuditSnapshot, ContextMenuStatus, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
@@ -173,11 +173,24 @@ const api: CyberSlotsApi = {
   cronList: () => ipcRenderer.invoke(IPC.cronList),
   cronSave: (task) => ipcRenderer.invoke(IPC.cronSave, task),
   cronDelete: (id) => ipcRenderer.invoke(IPC.cronDelete, id),
-  cronRunNow: (id) => ipcRenderer.invoke(IPC.cronRunNow, id),
+  cronRunNow: (id, onlySessionIds) => ipcRenderer.invoke(IPC.cronRunNow, id, onlySessionIds),
+  cronRunsList: (taskId) => ipcRenderer.invoke(IPC.cronRunsList, taskId),
+  cronCancelRun: (runId) => ipcRenderer.invoke(IPC.cronCancelRun, runId),
+  cronRailAct: (sessionId, decision) => ipcRenderer.invoke(IPC.cronRailAct, sessionId, decision),
   onCronChanged: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, tasks: CronTask[]): void => listener(tasks);
     ipcRenderer.on(IPC.cronChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.cronChanged, wrapped);
+  },
+  onCronRunsChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, runs: CronRun[]): void => listener(runs);
+    ipcRenderer.on(IPC.cronRunsChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.cronRunsChanged, wrapped);
+  },
+  onSettingsChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, settings: AppSettings): void => listener(settings);
+    ipcRenderer.on(IPC.settingsChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.settingsChanged, wrapped);
   },
   dialogPickFolder: () => ipcRenderer.invoke(IPC.dialogPickFolder),
   fsBrowse: (path) => ipcRenderer.invoke(IPC.fsBrowse, path),
@@ -355,11 +368,6 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebShortcutEvent): void => listener(evt);
     ipcRenderer.on(IPC.webShortcut, wrapped);
     return () => ipcRenderer.removeListener(IPC.webShortcut, wrapped);
-  },
-  onWebPanelRequest: (listener) => {
-    const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string }): void => listener(evt);
-    ipcRenderer.on(IPC.webPanelRequest, wrapped);
-    return () => ipcRenderer.removeListener(IPC.webPanelRequest, wrapped);
   },
   compatAuditGet: () => ipcRenderer.invoke(IPC.compatAuditGet),
   onCompatAudit: (listener) => {

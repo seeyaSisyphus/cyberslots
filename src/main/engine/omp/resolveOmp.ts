@@ -160,100 +160,70 @@ export function readOmpSnapshotAsync(explicitPath?: string): Promise<OmpConfigSn
   return probeVersionAsync(explicitPath).then((version) => buildOmpSnapshot(explicitPath, version));
 }
 
-/** 拉取模型目录（`omp models --json`）并归一化。无凭据时目录为空
- *  （probe-omp-findings §4）— 调用方用「引擎默认」兑底。兼容多种
- *  输出形态（数组 / {models} / {providers:{models}}），字段宽松解析。
+/** 拉取模型目录（`omp models --json --no-extensions`）并归一化。
+ *  无凭据时目录为空（probe-omp-findings §4）— 调用方用「引擎默认」兑底。
+ *  兼容多种输出形态（数组 / {models} / {providers:{models}}），字段宽松解析。
  *
- *  默认带扩展发现：codebuddy 等 runtime-provider 扩展（pi-codebuddy-sdk）
- *  只在使用者「已登录 + 已跑过 discovery」后才有缓存；omp 的
- *  `--no-extensions` 会把这类扩展模型整个排除。为了设置页/赛马能看到
- *  codebuddy 模型（与会话内 ACP 可用集对齐），先尝试带扩展的完整目录；
- *  超时（扩展要 spawn CLI 重新发现，首次可达 ~15s）则回退到
- *  `--no-extensions` 的静态快照，避免设置页长时间转圈。 */
-/** 已知运行时扩展 provider（`omp models --json` 带扩展才会出现；--no-extensions 快照没有）。 */
-const RUNTIME_PROVIDERS = ['codebuddy'];
-
-function hasRuntimeProviders(models: OmpModelEntry[]): boolean {
-	const seen = new Set(models.map((m) => (m.provider || '').toLowerCase()));
-	return RUNTIME_PROVIDERS.every((p) => seen.has(p));
+ *  直接走 --no-extensions，跳过 codebuddy 扩展发现（冷启动可达 ~60s×2）。 */
+export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
+	const { promise, resolve } = Promise.withResolvers<OmpCatalog>();
+	const spec = resolveOmpCli(['models', '--json', '--no-extensions'], explicitPath);
+	const child = spawn(spec.command, spec.args, {
+		shell: spec.shell ?? false,
+		windowsHide: true,
+		env: ompSpawnEnv(),
+		stdio: ['ignore', 'pipe', 'pipe'],
+	});
+	let out = '';
+	let err = '';
+	child.stdout.setEncoding('utf8');
+	child.stdout.on('data', (d: string) => (out += d));
+	child.stderr.setEncoding('utf8');
+	child.stderr.on('data', (d: string) => (err += d));
+	const done = (r: { models: OmpModelEntry[] } | { error: string }) => {
+		clearTimeout(timer);
+		if ('models' in r) resolve({ models: r.models });
+		else {
+			log.warn('engine.omp', 'fetch model catalog failed', { detail: r.error });
+			resolve({ models: [], error: r.error });
+		}
+	};
+	const timer = setTimeout(() => {
+		try { child.kill(); } catch { /* ignore */ }
+		done({ error: L('omp models --json 超时', 'omp models --json timed out') });
+	}, 15_000);
+	child.on('error', (e) => {
+		done({ error: `${L('无法运行 omp CLI', 'Failed to run the omp CLI')}: ${e.message}` });
+	});
+	child.on('close', () => {
+		try {
+			done({ models: normalizeCatalog(JSON.parse(out)) });
+		} catch {
+			done({ error: err.trim().slice(0, 300) || L('模型目录解析失败（可能未登录/无凭据）', 'Failed to parse the model catalog (possibly not logged in / no credentials)') });
+		}
+	});
+	return promise;
 }
 
-export function fetchOmpCatalog(explicitPath?: string): Promise<OmpCatalog> {
-	return new Promise((resolve) => {
-		const runOnce = (args: string[], timeoutMs: number): Promise<{ models: OmpModelEntry[] } | { error: string }> =>
-			new Promise((done) => {
-				const spec = resolveOmpCli(args, explicitPath);
-				const child = spawn(spec.command, spec.args, {
-					shell: spec.shell ?? false,
-					windowsHide: true,
-					env: ompSpawnEnv(),
-					stdio: ['ignore', 'pipe', 'pipe'],
-				});
-				let out = '';
-				let err = '';
-				child.stdout.setEncoding('utf8');
-				child.stdout.on('data', (d: string) => (out += d));
-				child.stderr.setEncoding('utf8');
-				child.stderr.on('data', (d: string) => (err += d));
-				const timer = setTimeout(() => {
-					try {
-						child.kill();
-					} catch {
-						/* ignore */
-					}
-					// 超时时若已读到部分 JSON（omp 流式输出常见），尝试解析部分结果
-					// —— 全量超时切回 --no-extensions 会丢 codebuddy 等运行时扩展，
-					// 部分解析至少保留到超时的可见模型。
-					let partial: OmpModelEntry[] = [];
-					try {
-						partial = normalizeCatalog(JSON.parse(out));
-					} catch {
-						/* 解析失败按 timeout 处理 */
-					}
-					if (partial.length > 0) {
-						done({ models: partial });
-					} else {
-						done({ error: L('omp models --json 超时', 'omp models --json timed out') });
-					}
-				}, timeoutMs);
-				child.on('error', (e) => {
-					clearTimeout(timer);
-					done({ error: `${L('无法运行 omp CLI', 'Failed to run the omp CLI')}: ${e.message}` });
-				});
-				child.on('close', () => {
-					clearTimeout(timer);
-					try {
-						done({ models: normalizeCatalog(JSON.parse(out)) });
-					} catch {
-						done({ error: err.trim().slice(0, 300) || L('模型目录解析失败（可能未登录/无凭据）', 'Failed to parse the model catalog (possibly not logged in / no credentials)') });
-					}
-				});
-			});
+/** 进程级目录缓存 —— IPC（桌面设置页）与远程 RPC（手机端设置页）共用同一份：
+ *  避免每次请求都 spawn omp models --json。失败结果不缓存（下次调用可重探）；
+ *  并发调用单飞；force = 显式重拉。 */
+let ompCatalogCache: OmpCatalog | undefined;
+let ompCatalogInflight: Promise<OmpCatalog> | undefined;
 
-		void (async () => {
-			// 1) 优先完整目录（含 codebuddy 扩展模型）。给足扩展发现时间。
-			let full = await runOnce(['models', '--json'], 60_000);
-			// 超时部分解析可能只拿到静态 provider（codebuddy 扩展模型在扩展发现后
-			// 才流式输出，冷启动易被截断）→ 缺运行时 provider 时再给一次完整重试，
-			// 避免把缺扩展的目录当最终结果。
-			if ('models' in full && full.models.length > 0 && !hasRuntimeProviders(full.models)) {
-				full = await runOnce(['models', '--json'], 60_000);
-			}
-			if ('models' in full && full.models.length > 0) {
-				resolve({ models: full.models });
-				return;
-			}
-			// 2) full 失败/超时/空 → 回退静态快照（无扩展，但快）。
-			const fast = await runOnce(['models', '--json', '--no-extensions'], 15_000);
-			if ('models' in fast) {
-				resolve({ models: fast.models });
-				return;
-			}
-			const msg = 'error' in full ? full.error : fast.error;
-			log.warn('engine.omp', 'fetch model catalog failed', { detail: msg });
-			resolve({ models: [], error: msg });
-		})();
-	});
+export function fetchOmpCatalogCached(force = false): Promise<OmpCatalog> {
+  if (!force && ompCatalogCache && !ompCatalogCache.error) return Promise.resolve(ompCatalogCache);
+  if (!force && ompCatalogInflight) return ompCatalogInflight;
+  const load = fetchOmpCatalog().then((catalog) => {
+    ompCatalogCache = catalog;
+    return catalog;
+  });
+  let tracked: Promise<OmpCatalog>;
+  tracked = load.finally(() => {
+    if (ompCatalogInflight === tracked) ompCatalogInflight = undefined;
+  });
+  ompCatalogInflight = tracked;
+  return tracked;
 }
 
 type Json = Record<string, unknown>;

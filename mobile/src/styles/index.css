@@ -247,17 +247,57 @@ body {
   animation: breathe 1.6s ease-in-out infinite;
 }
 
-/* markdown 正文（SessionPage 气泡内） */
+/* markdown 正文（SessionPage 气泡内：移动端阅读体验优化） */
 .md-body {
-  font-size: 14px;
-  line-height: 1.65;
+  font-size: 14.5px;
+  /* 1.78 行高：为连续 5 行以上的技术论述长段落注入行间导向与通透感 */
+  line-height: 1.78;
   word-break: break-word;
   overflow-wrap: anywhere;
   max-width: 100%;
+  /* 微降纯黑饱和度，消除密集大段落的“黑铁块”压迫感 */
+  color: color-mix(in srgb, var(--ink) 93%, transparent);
 }
+
+/* 消除首尾元素的冗余外边距，与上方折叠工具条/下方操作区紧密贴合 */
+.md-body > :first-child {
+  margin-top: 0 !important;
+}
+.md-body > :last-child {
+  margin-bottom: 0 !important;
+}
+
+/* 段落呼吸感提升：杜绝密集文字块黏连成墙 */
 .md-body p {
-  margin: 0.35em 0;
+  margin: 0.7em 0;
 }
+
+/* 标题字阶与视觉锚点：分层清晰，避免与正文混为一团 */
+.md-body h1,
+.md-body h2,
+.md-body h3,
+.md-body h4 {
+  font-weight: 650;
+  color: var(--ink);
+  line-height: 1.4;
+}
+.md-body h1 {
+  font-size: 1.25em;
+  margin: 1.15em 0 0.45em;
+}
+.md-body h2 {
+  font-size: 1.14em;
+  margin: 1.0em 0 0.4em;
+}
+.md-body h3 {
+  font-size: 1.05em;
+  margin: 0.85em 0 0.3em;
+}
+.md-body h4 {
+  font-size: 0.98em;
+  margin: 0.75em 0 0.25em;
+}
+
 .md-body pre {
   background: var(--bg-active);
   border-radius: 8px;
@@ -266,35 +306,115 @@ body {
   max-width: 100%;
   font-size: 12px;
 }
+
+/* 行内代码胶囊：柔化半透明背景 + 细微描边，告别深色狗皮膏药感，保持文字通读流畅 */
 .md-body code {
   font-family: ui-monospace, Menlo, Consolas, monospace;
-  font-size: 0.92em;
-  background: var(--bg-active);
-  border-radius: 4px;
-  padding: 0.08em 0.3em;
+  font-size: 0.88em;
+  background: color-mix(in srgb, var(--ink) 5.5%, transparent);
+  border: 1px solid color-mix(in srgb, var(--line) 55%, transparent);
+  border-radius: 5px;
+  padding: 0.06em 0.32em;
+  vertical-align: 0.04em;
 }
 .md-body pre code {
   background: transparent;
+  border: none;
   padding: 0;
+  vertical-align: baseline;
 }
+
 .md-body a {
   color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
+
+/* 列表节奏化：项与项之间拉开呼吸间距，复合段落列表条理分明 */
 .md-body ul,
 .md-body ol {
-  padding-left: 1.3em;
-  margin: 0.3em 0;
+  padding-left: 1.35em;
+  margin: 0.55em 0;
 }
+.md-body ul {
+  list-style: disc;
+}
+.md-body ol {
+  list-style: decimal;
+}
+.md-body li {
+  margin: 0.25em 0;
+}
+.md-body li + li {
+  margin-top: 0.5em;
+}
+
+/* 嵌套列表缩进紧凑化：次级列表缩进从 1.35em 收紧到 1.15em，窄屏下多级要点不被挤成细条 */
+.md-body ul ul,
+.md-body ul ol,
+.md-body ol ul,
+.md-body ol ol {
+  padding-left: 1.15em;
+  margin: 0.25em 0;
+}
+
+/* 引用块：极简左侧细线，不加厚重彩底 */
+.md-body blockquote {
+  margin: 0.65em 0;
+  padding-left: 0.8em;
+  border-left: 2.5px solid color-mix(in srgb, var(--ink) 25%, transparent);
+  color: var(--ink-soft);
+}
+.md-body blockquote p {
+  margin: 0.25em 0;
+}
+
+/* 表格：去网格线修容（仅保留极淡行横线，无外层卡片嵌套与死板纵网格），横向自然舒展 */
 .md-body table {
   border-collapse: collapse;
   display: block;
   max-width: 100%;
   overflow-x: auto; /* 宽表格在自身内部滚动，不撑破对话区 */
+  margin: 0.65em 0;
+  -webkit-overflow-scrolling: touch;
 }
-.md-body td,
+.md-body th,
+.md-body td {
+  border: none;
+  border-bottom: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  padding: 6px 10px;
+  font-size: 0.92em;
+  text-align: left;
+}
 .md-body th {
-  border: 1px solid var(--line);
-  padding: 3px 7px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  border-bottom: 1.5px solid var(--line);
+}
+.md-body tr:last-child td {
+  border-bottom: 1px solid var(--line);
+}
+.md-body table::-webkit-scrollbar {
+  height: 4px;
+}
+.md-body table::-webkit-scrollbar-track {
+  background: transparent;
+}
+.md-body table::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+.md-body table::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--ink) 14%, transparent);
+  border-radius: 9999px;
+}
+
+.md-body hr {
+  border: none;
+  border-top: 1px solid color-mix(in srgb, var(--line) 60%, transparent);
+  margin: 0.9em 0;
 }
 
 /* ============ KaTeX 数学公式渲染 ============ */
@@ -430,9 +550,10 @@ body {
 
 /* ===== 桌面同款进行态动效（拷贝自桌面 index.css，像素级对齐）===== */
 
-/* activity-text 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
+/* activity-text / effort-max-label 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
    文字只承担高光（ramp 到 --shimmer-hi）。使用处必须带 data-text=正文。 */
-.activity-text {
+.activity-text,
+.effort-max-label {
   position: relative;
   display: inline-block;
   color: var(--ink-faint);
@@ -442,7 +563,8 @@ body {
   display: block;
 }
 
-.activity-text::after {
+.activity-text::after,
+.effort-max-label::after {
   content: attr(data-text);
   position: absolute;
   inset: 0;
@@ -453,11 +575,11 @@ body {
   pointer-events: none;
   background: linear-gradient(
     90deg,
-    transparent 15%,
-    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 36%,
+    transparent 38%,
+    color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 44%,
     var(--shimmer-hi) 50%,
-    color-mix(in srgb, var(--shimmer-hi) 65%, transparent) 64%,
-    transparent 85%
+    color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 56%,
+    transparent 62%
   );
   background-size: 220% 100%;
   -webkit-background-clip: text;
@@ -656,6 +778,24 @@ body {
   background: var(--err) !important;
   border-color: var(--err) !important;
   box-shadow: 0 0 0 3.5px color-mix(in srgb, var(--err) 30%, transparent), 0 2px 10px rgba(0, 0, 0, 0.2) !important;
+}
+
+/* ===== 待合流分支徽标（会话卡 / worktree）=====
+   有待合流代码（ahead>0 / dirty）或冲突（merging）时，在 15px 槽位给分支图标加
+   圆形底衬 —— 小图标只换颜色在列表里太弱，底衬让状态一眼可辨；
+   无界纯色块，无边框（符合移动端无硬线/无生硬嵌套框一体化规范）；
+   干净态不加底衬（中性灰不打扰）。移动端 --warn 深浅两模式均已定义，无需兜底。 */
+.wt-branch-badge {
+  border-radius: 9999px;
+  transition: background-color 160ms ease;
+}
+.wt-branch-badge--pending {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
+}
+.wt-branch-badge--conflict {
+  color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
 }
 
 /* ===== EffortPicker 思考深度滑轨（拷贝桌面 index.css，样式逐像素对齐）===== */
@@ -1606,4 +1746,39 @@ body {
 .search-flash {
   animation: search-flash-pulse 2s ease-out;
   border-radius: 1rem;
+}
+
+/* ===== 图片灯箱换图进场（Lightbox 滑动/箭头切图）=====
+   左滑切下一张时新图自右侧滑入，右滑切上一张时自左侧滑入；
+   配合 img 按换图 nonce 重挂载重播——跟手期间的 translate 随旧节点一起丢弃，不会残留。 */
+.img-swap-in-left {
+  animation: img-swap-in-left 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@keyframes img-swap-in-left {
+  from {
+    transform: translateX(8%);
+    opacity: 0.4;
+  }
+
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+.img-swap-in-right {
+  animation: img-swap-in-right 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@keyframes img-swap-in-right {
+  from {
+    transform: translateX(-8%);
+    opacity: 0.4;
+  }
+
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
 }

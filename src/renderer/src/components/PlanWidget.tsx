@@ -5,7 +5,7 @@
  */
 
 import { useState } from 'react';
-import { Check, ChevronRight, X } from 'lucide-react';
+import { ChevronRight, Circle, CircleCheck, X } from 'lucide-react';
 
 import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -64,17 +64,17 @@ export default function PlanWidget({ sessionId }: { sessionId: string }): JSX.El
             <li key={i} className="flex items-start gap-2 text-ui transition hover:bg-bg-hover">
               <span className="mt-0.5 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center">
                 {e.status === 'completed' ? (
-                  <Check size={13} className="text-ok" />
+                  <CircleCheck size={13} className="shrink-0 text-ink-faint" />
                 ) : e.status === 'in_progress' ? (
                   // 会话不在运行态（停止/暂停/重启恢复/error）时转轮定格淡化显示，避免一直滚动误导
                   running ? (
-                    <BrandSpinner size={13} className="text-accent" />
+                    <BrandSpinner size={13} className="shrink-0 text-accent" />
                   ) : (
-                    <BrandSpinner size={13} spinning={false} className="text-ink-faint" />
+                    <BrandSpinner size={13} spinning={false} className="shrink-0 text-ink-faint" />
                   )
                 ) : (
-                  <span className="block h-3 w-3 rounded-full border border-ink-faint/50" />
-                  )}
+                  <Circle size={13} className="shrink-0 text-ink-faint" />
+                )}
               </span>
               <span className={e.status === 'completed' ? 'text-ink-soft' : e.status === 'in_progress' ? (running ? 'font-medium text-ink' : 'text-ink') : 'text-ink'}>
                 {e.content}

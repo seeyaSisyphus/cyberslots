@@ -250,7 +250,7 @@ export function FolderBrowserModal({
               style={{ color: atRoots ? 'var(--ink-faint)' : 'var(--ink)' }}
             >
               <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
-              {loading && <BrandSpinner size={12} />}
+              {loading && <BrandSpinner size={12} color="var(--accent)" />}
             </div>
           </Tip>
 
@@ -295,7 +295,7 @@ export function FolderBrowserModal({
         <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-2">
           {loading && listing == null && (
             <div className="flex items-center justify-center gap-2 py-16 text-ui text-ink-faint">
-              <BrandSpinner size={14} /> 正在读取…
+              <BrandSpinner size={14} color="var(--accent)" /> 正在读取…
             </div>
           )}
 

@@ -84,8 +84,9 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
 };
 
 /** 引擎是否支持 Plan 模式独立开关。dsh 只对接 minimal preset —— 该预设仅组合
- *  bash + str_replace_editor，不挂 plan-mode 插件 —— 因此 dsh 会话不提供、
- *  不落盘、也不接受 Plan 切换；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
+ *  一个持久 shell（win32 = pwsh，POSIX = bash；0.1.3 起已无 str_replace_editor
+ *  与 fs-local），不挂 plan-mode 插件 —— 因此 dsh 会话不提供、不落盘、也不接受
+ *  Plan 切换；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
 export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   codex: true,
   kimi: true,
@@ -194,11 +195,14 @@ export interface SessionMeta {
   planMode: boolean;
   status: SessionStatus;
   createdAt: number;
+  /** 最近一次真实活动时刻（回合开跑/收尾/元数据变更只刷本会话自身；
+   *  fork/切引擎子分支的活动不物理改写祖先 —— 家族冒泡只发生在排序期，
+   *  见 `@shared/sessionFamily`）。展示时间与排序解耦：卡片显示本体时间，
+   *  排序用家族时间戳。 */
   updatedAt: number;
   /** 最近一个回合的完成时刻（turn.ended 盖章）— 总控台「最近完成」列
-   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作
-   *  及祖先链冒泡刷新，不能表达「完成顺序」；缺省（旧数据/从未跑完）
-   *  回落 updatedAt。 */
+   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作刷新，
+   *  不能表达「完成顺序」；缺省（旧数据/从未跑完）回落 updatedAt。 */
   completedAt?: number;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，必须解锁后才能归档（防止重要对话被误归档/删除）。 */
@@ -255,6 +259,8 @@ export interface SessionMeta {
    * parentId 链折叠，同一条对话永远只显示链上最新叶子。
    */
   chained?: boolean;
+  /** fork / 切引擎产生新会话时的「定时任务去向」rail（一次性；见 CronRailState）。 */
+  cronRail?: CronRailState;
   /**
    * Claude 原生分叉待就：新会话首个 prompt 时以 --resume <此 id> --fork-session
    * 从父会话分叉出独立副本（引擎侧真分支，无需重放历史）。
@@ -996,7 +1002,8 @@ export interface UsageStatsResult {
  *  主进程按该会话消息文件里的全部 turn_end 行计算 —— fork / 切引擎会把
  *  完整历史复制进新会话消息文件，因此历史费用随消息历史自然保留。
  *  台账兜底回合（中断/在途检查点、已回退回合）无 turn_end 行，消息文件
- *  口径看不到，但费用已并入 costUsd —— 它们同样是本对话内真实发生的消耗。 */
+ *  口径看不到，但费用已并入 costUsd —— 它们同样是本对话内真实发生的消耗。
+ *  赛马角色会话的消耗按宿主对话展示层归并（race 字段），全局统计不受影响。 */
 export interface SessionUsageCost {
   /** 累计估算费用（USD；CNY 原价条目已按 settings.cnyRate 折算）。 */
   costUsd: number;
@@ -1007,6 +1014,10 @@ export interface SessionUsageCost {
   /** 台账兜底回合的用量合计（费用已含在 costUsd / byModel 内，勿重复计价）。
    *  渲染层把它并进请求次数 / token 合计，面板口径即与全局统计对齐。 */
   ledger: { calls: number; input: number; output: number; cached: number };
+  /** 赛马归并：本对话作为宿主发起的全部赛马的角色会话消耗合计（展示层归并，
+   *  全局用量统计按会话各自聚合、不受影响）。其 costUsd 已并入上方总额与
+   *  byModel；渲染层把 calls/token 并进面板合计，并把 costUsd 拆行展示。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
 }
 
 /** 单个模型在该会话中的累计费用。 */
@@ -1171,6 +1182,11 @@ export type EngineEvent =
   /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
    *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
   | { type: 'system.notice'; turnId: number; text: string }
+  /** 主进程直写磁盘的会话公告同步（合流提交/合流回源/迁移隔离区的落账 note）——
+   *  磁盘已含此消息，渲染层只同步内存展示（按 id 去重）且不再落盘；
+   *  与 markPlanImplemented 的 sessionPlanImplemented 同模式：主进程直写磁盘必须
+   *  同步渲染层内存，否则打开中的会话看不到，且下次防抖落盘会用旧内存把它盖掉。 */
+  | { type: 'session.noteAppended'; message: UnifiedMessage }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
@@ -1708,7 +1724,7 @@ export interface OpencodeConfigSnapshot {
 }
 
 /** DSH (deepseek-harness) 模型目录条目 —— 由 host 级 `session/modelCatalog`
- *  Remote（0.1.2-alpha.1；旧名 llm.models 已移除）归一化而来。slug =
+ *  Remote（0.1.5-rc.1；旧名 llm.models 已移除）归一化而来。slug =
  *  `provider/model`（cyberslots modelId 编码，opencode/omp 先例）；
  *  reasoningEffort 走 SessionMeta.effort 独立轴。 */
 export interface DshModelEntry {
@@ -2171,7 +2187,7 @@ export interface AppSettings {
    *  不支持 shell 别名（Set-Alias/alias 非可执行文件，spawn 无法解析）。 */
   claudeCliPath?: string;
   /** DSH (deepseek-harness) 预览引擎总开关（默认关）：关闭时新建会话/赛马等
-   *  引擎入口不展示 dsh。web 协议无版本协商（0.1.2-alpha.1 曾整体重构），本程序侧以协议版本闸口兜底（低于它拒绝启动），故作预览引擎处理。 */
+   *  引擎入口不展示 dsh。web 协议无版本协商（0.1.2/0.1.3 两轮换面），本程序侧以协议版本闸口兜底（低于它拒绝启动），故作预览引擎处理。 */
   dshEnabled?: boolean;
   /** DSH CLI 路径覆盖（空 = 自动探测 PATH 上的 dsh / 源码树）。 */
   dshCliPath?: string;
@@ -2413,6 +2429,14 @@ export interface CronTask {
    * 上下文延续；无该字段 = 独立任务，每次新建无头会话。
    */
   sessionId?: string;
+  /** 多绑对话（批量任务）；与旧 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
   /**
    * 一次性任务：到该时刻（毫秒时间戳）触发一次后按 onceAfter 处理，与
    * crons 互斥 —— 设置后 cron/crons 存空串/空数组。已到期且 enabled 的
@@ -2433,4 +2457,53 @@ export interface CronTask {
   lastResult?: 'ok' | 'error';
   /** Session created by the most recent run — lets the user inspect output. */
   lastSessionId?: string;
+}
+
+// ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
+
+export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
+
+export interface CronRunItem {
+  /** 当前目标会话（lazy fork 后更新为新 id）。 */
+  sessionId: string;
+  /** fork 前的原 id。 */
+  originSessionId?: string;
+  status: CronRunItemStatus;
+  /** 失败/跳过原因（摘要，不堆栈）。 */
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface CronRun {
+  id: string;
+  taskId: string;
+  firedAt: number;
+  trigger: 'schedule' | 'manual';
+  /** partial = 有成功有失败；error = 全部失败。 */
+  status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
+  items: CronRunItem[];
+  endedAt?: number;
+}
+
+// ------------------------------------------------------------ cron rail
+
+/** rail 表态动作：move=跟随迁移 / copy=复制一份 / keep=保持原样。 */
+export type CronRailDecision = 'move' | 'copy' | 'keep';
+
+/**
+ * 「定时任务去向」rail：fork / 切引擎产生新会话时挂在子会话上的一次性状态。
+ * taskIds 是创建那一刻的成员快照（之后新增的任务永不进入候选）；行内容对
+ * 这批 id 实时读取（改名/停用/删除跟随）。用户表态（decision 落定）后
+ * rail 永久消失，不再因源会话变化重新点亮。
+ */
+export interface CronRailState {
+  /** 源会话（fork / 切引擎时的父会话）。 */
+  from: string;
+  /** 创建 rail 时源会话绑定任务的 id 快照（成员资格冻结）。 */
+  taskIds: string[];
+  /** 已表态；undefined = 未表态（rail 展示中）。 */
+  decision?: CronRailDecision;
+  /** 表态落定时间（ms）。 */
+  at?: number;
 }

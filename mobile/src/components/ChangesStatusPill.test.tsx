@@ -71,7 +71,7 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     // 真减号 U+2212 契约
     expect(host.textContent).toContain('\u22128');
 
-    const btn = host.querySelector('button')!;
+    const btn = host.querySelector('.swipe-track button')!;
     expect(btn).not.toBeNull();
     act(() => btn.dispatchEvent(new MouseEvent('click', { bubbles: true })));
     expect(onOpen).toHaveBeenCalledTimes(1);
@@ -109,13 +109,11 @@ describe('ChangesStatusPill 移动端输入框上方变更行条', () => {
     expect(host.textContent).toContain('\u22122');
   });
 
-  it('右侧 X 关闭按钮挂载在 h-5 w-5 定宽插槽内，与待办行条关闭按钮同轴对齐', () => {
+  it('右侧右向微箭头挂载在 h-5 w-5 定宽插槽内，与其它行条右侧插槽同轴对齐', () => {
     renderPill({ sessionId: 's1', entries: [entry('D:/demo/a.ts')], onOpen: () => undefined });
-    const closeBtn = host.querySelector('button[aria-label*="隐藏"]') as HTMLButtonElement;
-    expect(closeBtn).not.toBeNull();
-    expect(closeBtn.className).toContain('h-5');
-    expect(closeBtn.className).toContain('w-5');
-    expect(closeBtn.querySelector('svg')).not.toBeNull();
+    const rightSlot = host.querySelector('.swipe-track span.h-5.w-5:last-child') as HTMLElement;
+    expect(rightSlot).not.toBeNull();
+    expect(rightSlot.querySelector('svg')).not.toBeNull();
   });
 
   it('点击 X 关闭按钮播放离场动画后卸载，并记录关闭签名', () => {

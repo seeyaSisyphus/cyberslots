@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import type { EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
+import type { AppSettings, EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import {
   REMOTE_PROTOCOL_VERSION,
@@ -154,6 +154,8 @@ export interface RemoteServiceDeps {
     browser?: BrowserService;
     /** 可选：画面观测 computer 源（缺省 = computer 源不可用降级）。 */
     computer?: ComputerService;
+    /** 可选：手机端修改公开设置后的通知（桌面渲染层 settings 跟手，防旧快照整表写回）。 */
+    onSettingsChanged?: (settings: AppSettings) => void;
 }
 
 export class RemoteService {
@@ -216,6 +218,8 @@ export class RemoteService {
   private attachedTerminals = new Map<string, string>();
   /** CronService.onChanged 订阅的取消函数（dispose 摘除）。 */
   private cronChangedUnsubscribe: (() => void) | undefined;
+  /** CronService.onRunsChanged 订阅的取消函数（dispose 摘除）。 */
+  private cronRunsChangedUnsubscribe: (() => void) | undefined;
 
   /** terminal.attach RPC 登记附着（幂等）。 */
   attachTerminal(sessionId: string, terminalId: string): void {
@@ -269,6 +273,7 @@ export class RemoteService {
       ...(deps.terminal ? { terminal: deps.terminal } : {}),
       ...(deps.opencodeHost ? { opencodeHost: deps.opencodeHost } : {}),
       ...(deps.dshCatalog ? { dshCatalog: deps.dshCatalog } : {}),
+      ...(deps.onSettingsChanged ? { onSettingsChanged: deps.onSettingsChanged } : {}),
       hub: this.hub,
     });
     // 远程终端输出 tap：TerminalService 旁路所有 PTY（含桌面 tab），这里按
@@ -278,6 +283,9 @@ export class RemoteService {
     // 删除、执行结果回写、RPC 编辑）都经 persist → onChanged 单点推出，手机端
     // 任务列表与主进程实时对账；dispose 时摘除。
     this.cronChangedUnsubscribe = deps.cron.onChanged(() => this.rpc.pushCronUpdated());
+    // 多目标批量任务的运行台账变更（run/item 每次状态迁移）→ 全量推手机端，
+    // 与桌面 cron:runs-changed 同源；dispose 时摘除。
+    this.cronRunsChangedUnsubscribe = deps.cron.onRunsChanged(() => this.rpc.pushCronRunsUpdated());
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
@@ -438,6 +446,8 @@ export class RemoteService {
     this.deps.terminal?.setRemoteTap(undefined);
     this.cronChangedUnsubscribe?.();
     this.cronChangedUnsubscribe = undefined;
+    this.cronRunsChangedUnsubscribe?.();
+    this.cronRunsChangedUnsubscribe = undefined;
     this.attachedTerminals.clear();
     this.lanRelay?.dispose();
     for (const leg of this.legs.values()) leg.dispose();
@@ -884,6 +894,9 @@ export class RemoteService {
         break;
       case 'session.meta': {
         if (!meta) break;
+        // rail 表态（桌面侧发起 / 远程侧落定）后立即补推会话投影，让其它在线端
+        // 收起「定时任务去向」rail —— 手机端没有全量台账订阅，只有这条推送。
+        if ('cronRail' in ev.patch) this.markUpdated(meta.id);
         const engineChanged = typeof ev.patch.engine === 'string';
         // 原地换引擎（空白会话 forkToEngine）后，旧引擎喂过的 models/thinking/
         // modes 全部失效：清掉本地 runtime 缓存，让 buildRuntimeView 从新 meta

@@ -317,6 +317,7 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
     <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
       {data.accounts.map((account, i) => {
         const hasRemain = account.windows.some((w) => (w.remainingFraction ?? 0) > 0);
+        const hasCd = account.windows.some((w) => Boolean(countdown(w.resetsAt)));
         const groups = groupWindowsByFamily(account.windows);
         return (
           <div
@@ -365,17 +366,17 @@ export function OmpAccountsGrid({ data }: { data: OmpQuota }): JSX.Element {
                           return (
                             <div key={w.windowId} className="min-w-0">
                               <div className="flex items-baseline justify-between gap-1 text-[11px]">
-                                <span className={`flex min-w-0 items-center gap-1 truncate font-medium ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
+                                <span className={`flex min-w-0 items-baseline gap-1 truncate font-medium ${weekly ? 'text-ink-soft' : 'text-ink-faint'}`}>
                                   <WinIcon size={10} className="shrink-0 self-center" />
-                                  {label}
+                                  <span>{label}</span>
                                 </span>
-                                <span className="flex items-center gap-1.5">
-                                  <span className={`shrink-0 font-mono font-semibold ${color}`}>
+                                <span className="flex shrink-0 items-baseline gap-1.5">
+                                  <span className={`w-[34px] shrink-0 text-right font-mono font-semibold tabular-nums ${color}`}>
                                     {remain !== undefined ? `${remain}%` : '—'}
                                   </span>
-                                  {cd && (
-                                    <span className="text-[10px] text-ink-faint">
-                                      ({cd})
+                                  {hasCd && (
+                                    <span className="w-[48px] shrink-0 text-right text-[10px] tabular-nums text-ink-faint">
+                                      {cd ? `(${cd})` : ''}
                                     </span>
                                   )}
                                 </span>
@@ -639,8 +640,7 @@ export function UsageQuickButton(): JSX.Element {
 
   const totals = today?.totals;
   /* totals 未到达时的占位 — 孤立「…」无动效不合规范，统一用行内品牌 spinner */
-  const pending = <BrandSpinner size={11} />;
-
+  const pending = <BrandSpinner size={11} color="var(--accent)" />;
   return (
     <div className="relative" onMouseEnter={show} onMouseLeave={hide}>
       <button
@@ -678,7 +678,7 @@ export function UsageQuickButton(): JSX.Element {
           />
           {quotas === undefined ? (
             <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-[11px] text-ink-faint">
-              <BrandSpinner size={11} /> {t('quotaLoading')}
+              <BrandSpinner size={11} color="var(--accent)" /> {t('quotaLoading')}
             </div>
           ) : quotas.length > 0 ? (
             <div className="mt-2.5 flex flex-col gap-2 border-t border-line pt-2.5">

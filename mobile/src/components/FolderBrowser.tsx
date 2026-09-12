@@ -256,13 +256,13 @@ export function FolderBrowser({
           >
             <div className="flex min-w-0 items-center gap-1.5 truncate">
               {atRoots ? (
-                <HardDrive size={13} className="shrink-0 text-accent" />
+                <HardDrive size={13} className="shrink-0 text-ink-soft" />
               ) : (
-                <Folder size={13} className="shrink-0 text-accent fill-accent/20" />
+                <Folder size={13} className="shrink-0 text-ink-soft" />
               )}
               <span className="truncate">{listing == null ? '…' : atRoots ? '此电脑' : listing.path}</span>
             </div>
-            {loading && <BrandSpinner size={12} />}
+            {loading && <BrandSpinner size={12} color="var(--accent)" />}
           </div>
           {/* 排序触发按钮与下拉浮层 */}
           <div className="relative">
@@ -360,7 +360,7 @@ export function FolderBrowser({
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-1">
           {loading && listing == null && (
             <div className="flex items-center justify-center gap-2 py-12 text-[12px] text-ink-faint">
-              <BrandSpinner size={14} /> 正在读取…
+              <BrandSpinner size={14} color="var(--accent)" /> 正在读取…
             </div>
           )}
           {!loading && error && (
@@ -425,8 +425,12 @@ export function FolderBrowser({
                             onClick={() => load(d.path)}
                             className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
                           >
-                            <div className="flex size-10 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent transition-transform group-hover:scale-105">
-                              <Folder size={20} className="fill-accent/25" strokeWidth={1.8} />
+                            <div
+                              className={`flex size-10 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
+                                multi && isSelected ? 'bg-accent/15 text-accent' : 'bg-bg-panel text-ink-soft'
+                              }`}
+                            >
+                              <Folder size={20} strokeWidth={1.6} />
                             </div>
                             <div className="min-w-0 flex-1 pr-1">
                               <div className="truncate text-[12.5px] font-medium leading-snug text-ink" title={d.name}>
@@ -480,8 +484,12 @@ export function FolderBrowser({
                               multi ? 'pl-1' : 'pl-3'
                             }`}
                           >
-                            <div className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-accent/10 text-accent transition-transform group-hover:scale-105">
-                              <Folder size={18} className="fill-accent/25" strokeWidth={1.8} />
+                            <div
+                              className={`flex size-9 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
+                                multi && isSelected ? 'bg-accent/15 text-accent' : 'bg-bg-panel text-ink-soft'
+                              }`}
+                            >
+                              <Folder size={18} strokeWidth={1.6} />
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-[13.5px] font-medium text-ink">
@@ -578,11 +586,11 @@ export function FolderBrowser({
           ) : (
             <>
               <div className="flex min-w-0 flex-1 items-center gap-2 truncate">
-                <div className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-accent/10 text-accent">
+                <div className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink-soft">
                   {atRoots ? (
                     <HardDrive size={13} />
                   ) : (
-                    <Folder size={13} className="fill-accent/20" />
+                    <Folder size={13} />
                   )}
                 </div>
                 <span

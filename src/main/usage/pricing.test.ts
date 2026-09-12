@@ -38,17 +38,46 @@ describe('findPricing', () => {
   it('裸名不被短前缀误吞（deepseek-v4-flash 不落 deepseek-v4 档）', () => {
     expect(findPricing('deepseek-v4-flash', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4-flash');
   });
+  it('deepseek-v4.1-flash 与 deepseek-flash 命中（不被 deepseek-v4 吞并）', () => {
+    const v41 = findPricing('deepseek-v4.1-flash', BUILTIN_TABLE_FOR_TEST);
+    expect(v41?.model).toBe('deepseek-v4.1-flash');
+    expect(v41?.input).toBe(2.0);
+    expect(v41?.output).toBe(8.0);
+    expect(v41?.cacheRead).toBe(0.04);
+    expect(v41?.offpeak?.input).toBe(1.0);
+    expect(v41?.offpeak?.output).toBe(4.0);
+    expect(v41?.offpeak?.cacheRead).toBe(0.02);
+
+    expect(findPricing('deepseek-v4-1-flash', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4.1-flash');
+    expect(findPricing('deepseek-v4.1-flash-expires-on-0910', BUILTIN_TABLE_FOR_TEST)?.model).toBe('deepseek-v4.1-flash');
+
+    const flash = findPricing('deepseek-flash', BUILTIN_TABLE_FOR_TEST);
+    expect(flash?.model).toBe('deepseek-flash');
+    expect(flash?.input).toBe(2.0);
+    expect(flash?.output).toBe(8.0);
+    expect(flash?.cacheRead).toBe(0.04);
+    expect(flash?.offpeak?.input).toBe(1.0);
+  });
 
   it('未知模型返回 undefined', () => {
     expect(findPricing('totally-unknown', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
     expect(findPricing('', BUILTIN_TABLE_FOR_TEST)).toBeUndefined();
   });
 
-  it('Kimi 裸名/空格名与 kimi-k3 互认', () => {
+  it('Kimi 裸名/空格名与 kimi-k3 互认，k3-256k 命中半价独立条目', () => {
     expect(findPricing('k3', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
-    expect(findPricing('k3-256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
     expect(findPricing('kimi k3', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
-    expect(findPricing('Kimi K3 256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
+    expect(findPricing('kimi-k3', BUILTIN_TABLE_FOR_TEST)?.model).toBe('kimi-k3');
+
+    const k3256 = findPricing('k3-256k', BUILTIN_TABLE_FOR_TEST);
+    expect(k3256?.model).toBe('k3-256k');
+    expect(k3256?.input).toBe(10.0);
+    expect(k3256?.output).toBe(50.0);
+    expect(k3256?.cacheRead).toBe(1.0);
+
+    expect(findPricing('kimi-k3-256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('k3-256k');
+    expect(findPricing('kimi k3 256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('k3-256k');
+    expect(findPricing('Kimi K3 256k', BUILTIN_TABLE_FOR_TEST)?.model).toBe('k3-256k');
   });
 
   it('连字符/点号变体等价（claude-opus-4-6 ↔ claude-opus-4.6）', () => {
@@ -143,6 +172,10 @@ describe('pricingTable 合成', () => {
     expect(k3.output).toBe(100);
     expect(k3.cacheRead).toBe(2);
 
+    const k3256 = t.find((e) => e.model === 'k3-256k')!;
+    expect(k3256.input).toBe(10);
+    expect(k3256.output).toBe(50);
+    expect(k3256.cacheRead).toBe(1);
     const glm53 = t.find((e) => e.model === 'glm-5.3')!;
     expect(glm53.input).toBe(8);
     expect(glm53.output).toBe(28);

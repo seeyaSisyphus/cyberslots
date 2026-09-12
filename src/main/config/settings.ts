@@ -16,6 +16,7 @@ import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
+import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { log } from '../log/logger';
@@ -933,6 +934,11 @@ export class SettingsStore {
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
     if (patch.stt !== undefined) clean.stt = sanitizeSTTSettings({ ...(this.get().stt ?? defaultSTTSettings()), ...patch.stt });
+    // engineDefaults 是「每引擎一条」映射：按引擎维度合并（未提供的引擎保留原值，
+    //  '' / null / 纯空白 = 清除该字段），避免部分表写入洗掉其它引擎的默认值。
+    if (patch.engineDefaults !== undefined) {
+      clean.engineDefaults = mergeEngineDefaultsPatch(this.get().engineDefaults, patch.engineDefaults);
+    }
     const next = { ...this.get(), ...clean };
     this.persist(next);
     this.cached = next;

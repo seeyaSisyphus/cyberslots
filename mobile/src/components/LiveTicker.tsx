@@ -13,7 +13,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 
 import type { RemoteMessage } from '../rpc/protocol';
-import { toolLabel } from './turnFold';
+import { mergeStreamEcho, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
@@ -116,10 +116,18 @@ export function LiveTicker({
   const listRef = useRef<HTMLDivElement>(null);
 
   const lines = useMemo(() => {
-    const collected = collectLines(messages, t('liveTickThinking'));
+    // 思考收尾同口径（桌面 foldMessage 契约：新正文段开启 = 上一段流式内容收尾）：
+    // 快照里仍标 streaming 的思考，一旦实时正文超出快照覆盖范围就已结束，不能再报
+    // 「思考中…」——思考卡的 streaming 只能来自节流 refetch，正文却有实时通道。
+    const view = mergeStreamEcho(
+      messages,
+      stream ? { turnId: stream.turnId, text: stream.text } : null,
+      0,
+    ).base;
+    const collected = collectLines(view, t('liveTickThinking'));
     // stream 通道的活正文：落盘流式段缺席时补一条（滚动区只要「正在进行」语义）。
     if (stream && !stream.ended && stream.text.trim()) {
-      const hasLiveText = messages.some((m) => m.kind === 'text' && m.streaming && m.turnId === stream.turnId);
+      const hasLiveText = view.some((m) => m.kind === 'text' && m.streaming && m.turnId === stream.turnId);
       if (!hasLiveText) collected.unshift({ id: `stream-${stream.turnId}`, text: plain(snippetOf(stream.text)), running: true });
     }
     if (collected.length > 0) return collected.reverse();
@@ -159,7 +167,7 @@ export function LiveTicker({
         /* 收起态单行胶囊：状态点 + 最新一行 + 展开钮（横屏不遮画面底部）。 */
         <div className="flex items-center gap-1.5">
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-            {latest.running ? <BrandSpinner size={11} /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
+            {latest.running ? <BrandSpinner size={11} color="var(--accent)" /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
           </span>
           <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[20px]" style={{ color: latest.running ? 'var(--ink)' : 'var(--ink-soft)' }}>
             {latest.text}
@@ -177,7 +185,7 @@ export function LiveTicker({
         <>
           <div className="flex items-center gap-1.5">
             <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-              {busy ? <BrandSpinner size={11} /> : <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
+              {busy ? <BrandSpinner size={11} color="var(--accent)" /> : <span className="h-1.5 w-1.5 rounded-full bg-accent" />}
             </span>
             <span className="text-[11px] font-medium" style={{ color: 'var(--ink-soft)' }}>
               {t('liveTickTitle')}
@@ -199,7 +207,7 @@ export function LiveTicker({
             {lines.map((l) => (
               <div key={l.id} className="flex items-center gap-1.5 py-[2px]">
                 <span className="flex h-4 w-4 shrink-0 items-center justify-center">
-                  {l.running ? <BrandSpinner size={11} /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
+                  {l.running ? <BrandSpinner size={11} color="var(--accent)" /> : <Check size={11} style={{ color: 'var(--ink-faint)' }} />}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-[11.5px] leading-[18px]" style={{ color: l.running ? 'var(--ink)' : 'var(--ink-soft)' }}>
                   {l.text}

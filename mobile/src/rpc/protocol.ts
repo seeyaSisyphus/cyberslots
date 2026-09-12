@@ -178,6 +178,43 @@ export const SCREENCAST_ERR = {
   inputDisabled: 4025,
 } as const;
 
+/** 「定时任务去向」rail 表态动作：move=跟随迁移 / copy=复制一份 / keep=保持原样。 */
+export type CronRailDecision = 'move' | 'copy' | 'keep';
+
+/**
+ * 「定时任务去向」rail（桌面 SessionMeta.cronRail 的远程投影）：fork / 切引擎
+ * 产生新会话时挂在子会话上的一次性把关。taskIds 是创建那一刻源会话绑定任务的
+ * id 快照（成员资格冻结，之后新增的任务不进候选），行内容对这批 id 实时读取；
+ * 用户表态（decision 落定）后 rail 永久消失，不再因源会话变化重新点亮。
+ */
+export interface CronRailState {
+  /** 源会话（fork / 切引擎时的父会话）。 */
+  from: string;
+  /** 创建 rail 时源会话绑定任务的 id 快照。 */
+  taskIds: string[];
+  /** 已表态；缺省 = 未表态（rail 展示中）。 */
+  decision?: CronRailDecision;
+  /** 表态落定时间（ms）。 */
+  at?: number;
+}
+
+/** rail 表态里某项未能处理的原因（rail 保留时的说明文案依据）。 */
+export type CronRailSkipReason = 'missing' | 'notBound' | 'running' | 'onceCopy';
+
+/** cron.railAct 响应：主进程权威的表态结果 + 表态后的本会话投影。 */
+export interface CronRailActResult {
+  /** 实际迁移 / 复制的任务 id。 */
+  applied: string[];
+  /** 未能处理的候选与原因。 */
+  skipped: { id: string; reason: CronRailSkipReason }[];
+  /** 处理完后仍绑定源会话的候选 id；>0 = rail 保留继续处理。 */
+  remaining: string[];
+  /** 表态是否已落定（true = rail 应消失）。 */
+  resolved: boolean;
+  /** 表态后的本会话投影（cronRail.decision 已写入）。 */
+  session: SessionSummary;
+}
+
 export interface SessionSummary {
   id: string;
   engine: EngineId;
@@ -196,6 +233,8 @@ export interface SessionSummary {
   /** 锁定对话：锁定时禁止归档，手机端归档入口需禁用/提示。 */
   locked?: boolean;
   updatedAt: number;
+  /** 创建时刻（可选投影：旧桌面不下发，消费处 `?? updatedAt` 回退，规则 75）。 */
+  createdAt?: number;
   archivedAt?: number;
   completedAt?: number;
   interrupted?: { at: number };
@@ -203,6 +242,8 @@ export interface SessionSummary {
   parentId?: string;
   /** 切换引擎接管标记（forkToEngine 产物）。 */
   chained?: boolean;
+  /** 「定时任务去向」rail 状态（fork / 切引擎产物的子会话；表态后 decision 落定）。 */
+  cronRail?: CronRailState;
   /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——列表/头部徽标展示用。 */
   worktreeBranch?: string;
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——项目名/分组键用。 */
@@ -427,9 +468,21 @@ export interface RemoteTaskCardView {
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
+/** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
+export interface RemoteRaceResult {
+  raceId: string;
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  delivered: boolean;
+  overridden?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+}
+
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -933,7 +986,17 @@ export interface RemoteEngineModelOption {
 }
 
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
+export type RemoteEngineSettingsCatalog = Partial<
+  Record<
+    EngineId,
+    {
+      models: RemoteEngineModelOption[];
+      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
+       *  空数组 = 必须先选模型，与桌面同口径）。旧版桌面可能不下发该字段。 */
+      defaultEfforts?: string[];
+    }
+  >
+>;
 
 export type STTProviderType = 'tencent-asr';
 
@@ -967,11 +1030,15 @@ export interface PublicSTTSettingsPatch {
 export interface PublicSettings {
   themeMode: string;
   language: string;
+  /** 桌面窗口关闭行为：桌面独占，手机端无入口；
+   *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.closeBehavior）。 */
   closeBehavior: 'quit' | 'tray';
   defaultPermissionMode: PermissionMode;
   defaultPlanMode: boolean;
   engineOrder: EngineId[];
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
+  /** 视觉转写（Vision Bridge）：桌面独占配置，手机端不提供入口；
+   *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.vision.enabled）。 */
   vision: { enabled: boolean };
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
@@ -995,12 +1062,30 @@ export interface PublicSettings {
   stt?: PublicSTTSettings;
   /** 画面观测/接管能力投影。 */
   screencast?: PublicScreencastSettings;
+  /** 回合级错误自动重试（无人值守档）：只投影开关与次数。 */
+  errorRetry?: { enabled: boolean; maxAttempts: number };
+  /** 打开未信任项目/工作区时自动信任。 */
+  workspaceAutoTrust?: boolean;
+  /** 终端滚动历史落盘（终端面板重开还原）。 */
+  terminalScrollback?: boolean;
+  /** 满窗降切规则（达压缩阈值且模型命中时热切目标模型续跑）。 */
+  contextFallbackRules?: ContextFallbackRule[];
+}
+
+/** 满窗降切规则（settings.contextFallbackRules）。 */
+export interface ContextFallbackRule {
+  /** 命中当前模型的词元串，如 "k3 256k"。 */
+  match: string;
+  /** 降切目标的词元串，如 "k3"（在可用模型列表里找命中者）。 */
+  to: string;
 }
 
 /** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry'>
 > & {
+  /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
+  errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
   notifications?: Partial<PublicSettings['notifications']>;
   vision?: Partial<PublicSettings['vision']>;
   browserUse?: Partial<PublicSettings['browserUse']>;
@@ -1023,12 +1108,47 @@ export interface RemoteCronTask {
   attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
+  /** 多绑对话（批量任务）；与 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';
   lastSessionId?: string;
+}
+
+// ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
+
+export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
+
+export interface CronRunItem {
+  /** 当前目标会话（lazy fork 后更新为新 id）。 */
+  sessionId: string;
+  /** fork 前的原 id。 */
+  originSessionId?: string;
+  status: CronRunItemStatus;
+  /** 失败/跳过原因（摘要，不堆栈）。 */
+  error?: string;
+  startedAt?: number;
+  endedAt?: number;
+}
+
+export interface CronRun {
+  id: string;
+  taskId: string;
+  firedAt: number;
+  trigger: 'schedule' | 'manual';
+  /** partial = 有成功有失败；error = 全部失败。 */
+  status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
+  items: CronRunItem[];
+  endedAt?: number;
 }
 
 export interface UsageStatsQuery {
@@ -1095,6 +1215,9 @@ export interface SessionUsageCost {
   costPartial: boolean;
   byModel: SessionModelCost[];
   ledger: { calls: number; input: number; output: number; cached: number };
+  /** 赛马归并（与桌面 SessionUsageCost 同构）：本对话作为宿主的全部赛马角色
+   *  会话消耗合计；costUsd 已并入总额与 byModel。 */
+  race: { sessions: number; calls: number; input: number; output: number; cached: number; costUsd: number; costPartial: boolean };
 }
 
 export type QuotaProviderId = 'kimi' | 'minimax' | 'deepseek';

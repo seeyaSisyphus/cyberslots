@@ -17,6 +17,7 @@ import { BrandSpinner } from '../BrandSpinner';
 import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
+import { changeStatCh, DiffStat } from '../changeStats';
 
 // ---------------------------------------------------------------- 路径工具
 
@@ -311,7 +312,7 @@ export function WorkspaceFilesSheet({
             </button>
           ) : (
             <>
-              <BrandSpinner size={11} /> 正在读取
+              <BrandSpinner size={11} color="var(--accent)" /> 正在读取
             </>
           )}
         </div>,
@@ -376,6 +377,10 @@ export function WorkspaceFilesSheet({
   const [changesError, setChangesError] = useState('');
   const [changesTick, setChangesTick] = useState(0);
   const changesSeqRef = useRef(0);
+  const statCh = useMemo(
+    () => changeStatCh(changes.filter((c) => c.tracked !== false)),
+    [changes],
+  );
 
   // 组件复用时（路由 key 未强制重挂）按会话复位清单缓存视图。
   useEffect(() => {
@@ -532,7 +537,7 @@ export function WorkspaceFilesSheet({
                 )}
                 {treeLoading && children[roots[0]!] === undefined && !treeError ? (
                   <div className="flex items-center gap-2 px-2 py-3 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                    <BrandSpinner size={12} /> 正在读取目录
+                    <BrandSpinner size={12} color="var(--accent)" /> 正在读取目录
                   </div>
                 ) : roots.length > 1 ? (
                   roots.map((r) => {
@@ -574,7 +579,7 @@ export function WorkspaceFilesSheet({
             <div className="min-h-0 flex-1 overflow-y-auto px-3 pt-3 pb-4">
               {changesLoading && changes.length === 0 ? (
                 <div className="flex items-center justify-center gap-2 py-10 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
-                  <BrandSpinner size={13} /> 正在读取变更清单
+                  <BrandSpinner size={13} color="var(--accent)" /> 正在读取变更清单
                 </div>
               ) : changesError ? (
                 <div className="py-8 text-center">
@@ -611,12 +616,7 @@ export function WorkspaceFilesSheet({
                             无基线
                           </span>
                         )}
-                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ok)' }}>
-                          +{c.adds}
-                        </span>
-                        <span className="shrink-0 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--err)' }}>
-                          -{c.dels}
-                        </span>
+                        <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
                         <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold" style={{ color: st.color }}>
                           {st.label}
                         </span>

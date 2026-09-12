@@ -2,7 +2,7 @@
  * SessionManager cwd 绑死引擎（dsh/omp）rehome 兜底回归测试 —— worktree 合流
  * 回源/迁移把会话 cwd 换到新目录后：
  *  1. buildAdapter 接线：engineSessionCwd 锚点与 cwd 失配 → dsh/omp 分支拿到的
- *     resumeSessionId 被抹掉（resume 必败：dsh session-conflict 永久卡死、omp
+ *     resumeSessionId 被抹掉（resume 必败：dsh session/conflict 永久卡死、omp
  *     按 cwd 分目录找不到弹红横幅）；锚点一致 → resume 照常下传。
  *  2. startRuntimeInner：降级成全新 engineSessionId 时，本地历史序列化前置进
  *     contextSeed（合流一句话注记保留在尾部），模型不失忆；已是全量历史种子
@@ -36,9 +36,11 @@ const SRC = () => `D:\\rehome-src-${++seq}`;
 const WT = () => `C:\\rehome-wt-${seq}`;
 
 function makeSM(settingsExtra: Record<string, unknown> = {}): SessionManager {
+  // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
   const settings = {
     cnyRate: 7.2,
     workspaceAutoTrust: true,
+    workspaces: [] as unknown[],
     engineDefaults: {},
     browserUse: { enabled: false },
     computerUse: undefined,

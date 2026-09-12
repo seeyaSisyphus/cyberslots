@@ -876,6 +876,94 @@ describe('OmpAdapter 上游会话冲突假回合检测', () => {
   });
 });
 
+describe('OmpAdapter 上游生成失败假正常检测', () => {
+  /** 事故原样签名（gemini-3.8-flash 经 omp 的原文，dump 与失败行连写无换行）。 */
+  const DUMP_TEXT =
+    'call:default_api:write{content:{"handle":460956},i:Activating CyberSlots window,path:xd://mcp__cyberslots_computer_activate}Generation failed with finish reason: MALFORMED_FUNCTION_CALL';
+  const mockTurnWith = (as: AdapterInternals, text: string): void => {
+    as.client = {
+      prompt: async () => {
+        if (text) as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 36, totalTokens: 46 } };
+      },
+    };
+  };
+
+  it('dump 原文命中 → 转 provider 错误 + 失败收尾（引擎上下文完好，不发 contextLost）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        // 失败前已有正常工具调用（事故回合即如此）：不妨碍识别。
+        as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-g1', status: 'in_progress', rawInput: {} } });
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: DUMP_TEXT } } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 36, totalTokens: 46 } };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('依次执行');
+    const err = events.find((e) => e.type === 'error');
+    expect(err).toMatchObject({ source: 'provider' });
+    expect(String((err as { message?: string } | undefined)?.message)).toContain('MALFORMED_FUNCTION_CALL');
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    const ends = events.filter((e) => e.type === 'turn.ended');
+    expect(ends).toHaveLength(1); // 只发一次收尾（失败版），不再走常规 end_turn
+    expect(ends[0]).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('尾部命中、前文带正常回答也改判（omp agent loop 失败即弃局，失败原话必收尾）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurnWith(as, `先说一句。\n${DUMP_TEXT}`);
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toMatchObject({ source: 'provider' });
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('短语出现在中段、后面仍有正文不误判', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurnWith(as, '上次报错 Generation failed with finish reason: MALFORMED_FUNCTION_CALL 的原因是……结论如下。');
+    events.length = 0;
+    await adapter.prompt('为什么会报这个错');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('内容类 finish reason（SAFETY）不误判（不在工具调用类名单）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    mockTurnWith(as, 'Generation failed with finish reason: SAFETY');
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('跨回合重置：上一回合的失败签名不泄漏进下一回合判定', async () => {
+    const { adapter, as, events } = makeAdapter();
+    let first = true;
+    as.client = {
+      prompt: async () => {
+        if (first) {
+          first = false;
+          as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: DUMP_TEXT } } });
+          return { stopReason: 'end_turn' };
+        }
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好' } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    await adapter.prompt('第一问'); // 命中检测的回合
+    events.length = 0;
+    await adapter.prompt('第二问');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+});
+
 
 /**
  * omp plan 审批（xd://propose）经 ACP elicitation 的回归锚点 ——
@@ -1135,6 +1223,8 @@ describe('OmpAdapter /compact 压缩后水位回填', () => {
     expect(end).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
     expect(end?.usage).toMatchObject({ contextUsed: 90500, contextMax: 1048576 });
     expect(as.lastUsage).toEqual({ used: 90500, size: 1048576 });
+    const textDelta = events.find((e) => e.type === 'text.delta');
+    expect(textDelta).toMatchObject({ type: 'text.delta', text: '已压缩上下文：201k (19.2%) → 90.5k (8.6%) · 释放 111k' });
     await adapter.dispose();
   });
 

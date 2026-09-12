@@ -72,6 +72,7 @@ import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
+import { formatCompactionTitle } from '../compactionFormat';
 import { claudeSpawnEnv, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -1362,13 +1363,15 @@ export class ClaudeAdapter implements EngineAdapter {
       const meta = (ev.compactMetadata ?? {}) as Record<string, unknown>;
       const pre = num(meta.preTokens);
       const post = num(meta.postTokens);
+      let text = L('已压缩上下文', 'Context compacted');
+      if (pre != null && post != null) {
+        const t = formatCompactionTitle(pre, post, this.lastContextSize || undefined, false);
+        text = L(t.zh, t.en);
+      }
       this.emit({
         type: 'text.delta',
         turnId: this.turnId,
-        text:
-          pre != null && post != null
-            ? L('已压缩上下文：' + pre + ' → ' + post + ' tokens', 'Context compacted: ' + pre + ' → ' + post + ' tokens')
-            : L('已压缩上下文', 'Context compacted'),
+        text,
       });
       // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
       this.applyCompactTokens(post);
@@ -1382,14 +1385,16 @@ export class ClaudeAdapter implements EngineAdapter {
       const meta = (ev.compactMetadata ?? {}) as Record<string, unknown>;
       const pre = num(meta.preTokens);
       const post = num(meta.postTokens);
+      let title = L('已自动压缩上下文', 'Context auto-compacted');
+      if (pre != null && post != null) {
+        const t = formatCompactionTitle(pre, post, this.lastContextSize || undefined, true);
+        title = L(t.zh, t.en);
+      }
       this.emit({
         type: 'tool.upsert',
         turnId: this.turnId,
         toolCallId: 'auto-compact-' + String(this.turnId),
-        title:
-          pre != null && post != null
-            ? L('已自动压缩上下文：' + pre + ' → ' + post + ' tokens', 'Context auto-compacted: ' + pre + ' → ' + post + ' tokens')
-            : L('已自动压缩上下文', 'Context auto-compacted'),
+        title,
         toolKind: 'other',
         status: 'completed',
       });

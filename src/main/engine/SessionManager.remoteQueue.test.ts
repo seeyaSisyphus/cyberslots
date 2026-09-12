@@ -39,7 +39,8 @@ beforeEach(() => {
 /** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可（同 checkpoint 测试）。 */
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ cnyRate: 7.2 }) } as never,
+    // workspaces 必须存在：构造函数会跑 sweepWorktreeWorkspaceEntities（读其长度）。
+    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
     {} as never,
     {} as never,
     {} as never,

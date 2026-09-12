@@ -16,6 +16,7 @@ import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnF
 import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
+import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from './workspace/diffRows';
 import { useT } from '../i18n';
 // ------------------------------------------------------------------ 图标
@@ -503,7 +504,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {summary && (
             <div>
               <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                {taskView?.receipt ? t('subagentReceipt') : t('subagentResult')}
+                {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
               </div>
               <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
                 {summary}
@@ -536,7 +537,7 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
       >
         <RowIconSlot>
           {active ? (
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           ) : (
             <span
               className="h-[12px] w-[3px] rounded-full"
@@ -701,7 +702,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         <span className="flex-1" />
         {active ? (
           <span className="flex shrink-0 items-center gap-1.5 self-center">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
             <span className="activity-text text-[12px] font-medium" data-text="Generating…">
               Generating…
             </span>
@@ -715,23 +716,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : msg.status === 'canceled' ? (
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
-          <span
-            className="inline-grid shrink-0 items-baseline gap-x-2 font-mono text-[11px] leading-none tabular-nums"
-            style={{ gridTemplateColumns: '4ch 4ch' }}
-          >
-            <span
-              className={`text-right leading-none text-ok ${counts.adds > 0 ? '' : 'invisible'}`}
-              aria-hidden={counts.adds > 0 ? undefined : 'true'}
-            >
-              +{counts.adds}
-            </span>
-            <span
-              className={`text-right leading-none text-err ${counts.dels > 0 ? '' : 'invisible'}`}
-              aria-hidden={counts.dels > 0 ? undefined : 'true'}
-            >
-              −{counts.dels}
-            </span>
-          </span>
+          <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} />
         ) : null}
         <span className="flex w-4 shrink-0 items-center justify-end self-center text-ink-faint">
           {hasDetail && <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
@@ -1147,7 +1132,7 @@ function ActivityWindow({
     <div className="text-[13px]">
       <div className="flex items-center gap-2" style={{ height: 22 }}>
         <RowIconSlot>
-          <BrandSpinner size={13} />
+          <BrandSpinner size={13} color="var(--accent)" />
         </RowIconSlot>
         <span className="activity-text text-[12.5px] font-medium leading-[22px]" data-text={group.gkind === 'shell' ? 'Running' : 'Exploring'}>
           {group.gkind === 'shell' ? 'Running' : 'Exploring'}

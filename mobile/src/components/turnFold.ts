@@ -214,6 +214,9 @@ const liveBubble = (turnId: number, text: string, createdAt: number): TextMsg =>
  *   定位最后落盘段，只把它之后的内容接出：\n\n 开头 = 比全部落盘都新的新段 →
  *   置底气泡；否则 = 末段续写 → 原位并入；连末段都定位不到（含段内子串误命中，
  *   有段边界守卫）→ live=null 静默等 refetch 收口（秒级），不重影不乱序。
+ * 同一次对齐顺带做「思考收尾」：实时正文一旦超出快照覆盖范围，就是桌面
+ * foldMessage 的「新正文段开启 = 上一段流式内容收尾」时刻，快照里仍在流式的
+ * 思考就地收尾成 Thought for Xs（详见 endStaleThinking）。
  * stream 为 null（未在流式 / 消息未加载完）时原样返回。
  */
 export function mergeStreamEcho(
@@ -223,15 +226,17 @@ export function mergeStreamEcho(
 ): StreamEchoMerge {
   if (!stream || !stream.text.trim()) return { base: messages, live: null };
   const live = stream.text;
-  const segs = messages.filter(
-    (m): m is TextMsg => m.kind === 'text' && m.turnId === stream.turnId && !!m.text.trim(),
-  );
+  // 段带下标：思考收尾要用「实时正文覆盖到哪一条」判定新旧（见 endStaleThinking）。
+  const segs: Array<{ msg: TextMsg; idx: number }> = [];
+  messages.forEach((m, idx) => {
+    if (m.kind === 'text' && m.turnId === stream.turnId && !!m.text.trim()) segs.push({ msg: m, idx });
+  });
   let pos = 0;
-  let lastMatched: TextMsg | null = null;
+  let lastMatched: { msg: TextMsg; idx: number } | null = null;
   for (const seg of segs) {
     const start = live.startsWith('\n\n', pos) ? pos + 2 : pos;
-    if (!live.startsWith(seg.text, start)) break;
-    pos = start + seg.text.length;
+    if (!live.startsWith(seg.msg.text, start)) break;
+    pos = start + seg.msg.text.length;
     lastMatched = seg;
   }
 
@@ -240,36 +245,68 @@ export function mergeStreamEcho(
     // 防「末段文本是正文/代码块子串」的误命中；q<pos 的命中落在已对齐前缀里，
     // 属重复段内容，同样拒收。
     const lastSeg = segs[segs.length - 1]!;
-    let q = live.lastIndexOf(lastSeg.text);
+    let q = live.lastIndexOf(lastSeg.msg.text);
     while (q >= 0 && !(q >= pos && (q === 0 || live.startsWith('\n\n', q - 2)))) {
-      q = q > 0 ? live.lastIndexOf(lastSeg.text, q - 1) : -1;
+      q = q > 0 ? live.lastIndexOf(lastSeg.msg.text, q - 1) : -1;
     }
     if (q < 0) return { base: messages, live: null };
-    const rest = live.slice(q + lastSeg.text.length);
+    const rest = live.slice(q + lastSeg.msg.text.length);
     if (!rest.trim()) return { base: messages, live: null };
     if (!rest.startsWith('\n\n')) {
       // 末段续写（落盘是截断前缀）→ 原位并入末段。
-      const merged: TextMsg = { ...lastSeg, text: live.slice(q), streaming: true };
-      return { base: messages.map((m) => (m.id === lastSeg.id ? merged : m)), live: null };
+      const merged: TextMsg = { ...lastSeg.msg, text: live.slice(q), streaming: true };
+      return { base: endStaleThinking(spliceAt(messages, lastSeg.idx, merged), lastSeg.idx), live: null };
     }
     // 末段之后的新段：比所有落盘消息都新，列表尾即正确位置。
-    return { base: messages, live: liveBubble(stream.turnId, rest.slice(2), liveCreatedAt) };
+    return { base: endStaleThinking(messages, messages.length), live: liveBubble(stream.turnId, rest.slice(2), liveCreatedAt) };
   }
 
   const tail = live.slice(pos);
   if (tail.trim()) {
     if (lastMatched && !tail.startsWith('\n\n')) {
       // 续写：并入最后已对齐段，原位增长（不新增气泡、段不裂）。
-      const merged: TextMsg = { ...lastMatched, text: live.slice(pos - lastMatched.text.length), streaming: true };
-      return { base: messages.map((m) => (m.id === lastMatched.id ? merged : m)), live: null };
+      const merged: TextMsg = { ...lastMatched.msg, text: live.slice(pos - lastMatched.msg.text.length), streaming: true };
+      return { base: endStaleThinking(spliceAt(messages, lastMatched.idx, merged), lastMatched.idx), live: null };
     }
     // 新段（段分隔开头 / 尚无任何落盘正文段）：剥掉段分隔后作流式气泡。
     return {
-      base: messages,
+      base: endStaleThinking(messages, messages.length),
       live: liveBubble(stream.turnId, tail.startsWith('\n\n') ? tail.slice(2) : tail, liveCreatedAt),
     };
   }
   return { base: messages, live: null };
+}
+
+/** 原位替换第 idx 条（其余元素引用不变 → 下游 memo 可跳过）。 */
+function spliceAt(messages: RemoteMessage[], idx: number, replaced: RemoteMessage): RemoteMessage[] {
+  const next = messages.slice();
+  next[idx] = replaced;
+  return next;
+}
+
+/**
+ * 思考收尾（桌面 foldMessage 同一契约：新正文段开启 = 上一段流式内容收尾）。
+ *
+ * 手机端思考卡的 streaming 只能来自落盘快照：思考流本身不走实时通道，靠节流
+ * invalidate → refetch 拉取（最长滞后数秒），而正文有实时 stream 通道 —— 于是
+ * 出现「思考早已结束、正文都写出几个字了，思考行还挂着 Thinking 流光，直到下一次
+ * refetch 才翻成 Thought for Xs」的系统性滞后。这里把实时正文当权威证据：一旦它
+ * 超出快照覆盖范围（upTo = 快照里最后一条被实时正文覆盖的消息下标），它之前的
+ * 流式思考就地收尾。时长按墙钟估算（now - createdAt，与 ThinkingBlock 流式走表
+ * 同口径），随后到达的 refetch 落盘值（引擎权威 durationMs）会直接覆盖。
+ *
+ * upTo 用下标而非「一刀切全列表」：同回合后段思考（正文 → 工具 → 思考2）出现在
+ * 正文之后，实时正文位于它之前，不得误收尾。该形态下实时正文恰与落盘正文全等
+ * （无可对齐的尾巴），根本不会进到收尾调用点。
+ */
+function endStaleThinking(messages: RemoteMessage[], upTo: number): RemoteMessage[] {
+  let changed = false;
+  const next = messages.map((m, i) => {
+    if (i >= upTo || m.kind !== 'thinking' || !m.streaming) return m;
+    changed = true;
+    return { ...m, streaming: false, durationMs: m.durationMs ?? Math.max(0, Date.now() - m.createdAt) };
+  });
+  return changed ? next : messages;
 }
 
 /** 流尾是否有可见进行态（同桌面 hasVisibleActivity）：有则 Working… 指示器

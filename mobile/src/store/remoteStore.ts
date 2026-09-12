@@ -9,8 +9,10 @@
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 
+import { t } from '../i18n';
 import { dualStorage } from './storage';
 import type {
+  CronRun,
   EngineInfo,
   PendingApproval,
   PublicSettings,
@@ -35,6 +37,8 @@ import type {
   SessionDigest,
   SessionRuntimeView,
   SessionSummary,
+  CronRailActResult,
+  CronRailDecision,
   WorktreePendingSummary,
 } from '../rpc/protocol';
 import { RpcClient, RpcError } from '../rpc/client';
@@ -142,6 +146,8 @@ interface RemoteStore extends PersistedState {
   approvals: PendingApproval[];
   notifications: RemoteNotificationItem[];
   crons: RemoteCronTask[];
+  /** 多目标批量任务运行台账（cron.runs 拉取 + cron.runsUpdated 全量替换推送）。 */
+  cronRuns: CronRun[];
   settings: PublicSettings | null;
   engines: EngineInfo[];
   runtimeBySession: Record<string, SessionRuntimeView>;
@@ -213,6 +219,14 @@ interface RemoteStore extends PersistedState {
   acceptPreJudge: (raceId: string) => Promise<boolean>;
   /** 忽略 AI 初审推荐（race.dismissPreJudge）。 */
   dismissPreJudge: (raceId: string) => Promise<boolean>;
+  /** 改选手/裁判的引擎/模型/思考档（race.updateRole；引擎/模型变更由编排器弃用旧会话并按需自动重跑）。 */
+  updateRaceRole: (raceId: string, role: RemoteRaceRole, cfg: RemoteRaceRoleConfig) => Promise<boolean>;
+  /** 对方案不满意，清空方案与反驳重跑规划（race.restartPlanning）。 */
+  restartRacePlanning: (raceId: string) => Promise<boolean>;
+  /** 按既定策略让裁判重新出方案（race.rerunJudge；新版本 v+1 覆盖）。 */
+  rerunRaceJudge: (raceId: string) => Promise<boolean>;
+  /** 撤回采纳决策，回到选策略关口（race.revokeAdopt；仅裁判未出方案时）。 */
+  revokeRaceAdopt: (raceId: string) => Promise<boolean>;
   refreshSessions: () => Promise<void>;
   /** 拉取已归档会话（归档页；旧桌面无此方法时静默空数组并标记已加载）。 */
   refreshArchivedSessions: () => Promise<void>;
@@ -239,6 +253,13 @@ interface RemoteStore extends PersistedState {
   saveCron: (task: RemoteCronTask) => Promise<void>;
   /** 删除定时任务：调用桌面 cron.delete，成功后用返回的全量列表覆盖本地。 */
   deleteCron: (id: string) => Promise<void>;
+  /** 拉取多目标批量任务运行台账（cron.runs，可带 taskId 过滤）；失败保留旧快照。 */
+  refreshCronRuns: (taskId?: string) => Promise<void>;
+  /** 「定时任务去向」rail 表态（fork / 切引擎产物）：调用桌面 cron.railAct 原子
+   *  批处理（候选归属实时校验 + 迁移 + 落定），成功后用响应里的会话投影刷新
+   *  本地（rail 是否收起由 meta.cronRail.decision 决定）并补拉任务列表；
+   *  失败抛错，由调用方就地提示。 */
+  actCronRail: (sessionId: string, decision: CronRailDecision) => Promise<CronRailActResult>;
   /** 修改桌面公开设置（settings.update）：成功用返回的最新 PublicSettings 覆盖本地。 */
   updateSettings: (patch: PublicSettingsPatch) => Promise<void>;
   showToast: (input: ToastInput, opts?: { actionLabel?: string; onAction?: () => void; duration?: number }) => void;
@@ -390,6 +411,7 @@ export const useRemoteStore = create<RemoteStore>()(
       },
       notifications: [],
       crons: [],
+      cronRuns: [],
       raceMessages: {},
       raceArtifacts: {},
       settings: null,
@@ -453,7 +475,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, toolActivity: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, toolActivity: {} });
       },
 
       refreshAll: async () => {
@@ -699,6 +721,46 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
+      updateRaceRole: async (raceId, role, cfg) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.updateRole', { raceId, role, cfg }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      restartRacePlanning: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.restartPlanning', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      rerunRaceJudge: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.rerunJudge', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      revokeRaceAdopt: async (raceId) => {
+        try {
+          const race = await client.call<RemoteRaceGroup>('race.revokeAdopt', { raceId }, 15_000);
+          set({ races: [race, ...(get().races ?? []).filter((r) => r.id !== race.id)] });
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
       upsertSession: (summary) => {
         set({
           sessions: [summary, ...get().sessions.filter((s) => s.id !== summary.id)],
@@ -868,12 +930,44 @@ export const useRemoteStore = create<RemoteStore>()(
         }
       },
 
+      refreshCronRuns: async (taskId) => {
+        try {
+          const res = await client.call<{ runs: CronRun[] }>('cron.runs', taskId ? { taskId } : {}, 30_000);
+          // 旧桌面无此方法 / 响应缺 runs：保留旧快照（cron.runsUpdated 推送自愈）。
+          if (!res || !Array.isArray(res.runs)) return;
+          const runs = res.runs;
+          // taskId 过滤拉取只覆盖该任务切片，其余任务台账保留；全量拉取整体替换。
+          if (taskId) set({ cronRuns: [...get().cronRuns.filter((r) => r.taskId !== taskId), ...runs] });
+          else set({ cronRuns: runs });
+        } catch {
+          /* 网络失败：保留旧快照 */
+        }
+      },
+
+      actCronRail: async (sessionId, decision) => {
+        const result = await client.call<CronRailActResult>(
+          'cron.railAct',
+          { sessionId, decision },
+          60_000,
+        );
+        if (result.session) get().upsertSession(result.session);
+        // 任务归属/列表变了：补拉全量任务，火起来的徽标与候选清单立即对齐
+        // （桌面 cron.updated 推送仍会二次自愈，失败不阻断表态）。
+        try {
+          const crons = await client.call<RemoteCronTask[]>('cron.list');
+          set({ crons });
+        } catch {
+          /* 忽略：推送自愈 */
+        }
+        return result;
+      },
+
       updateSettings: async (patch) => {
         try {
           const next = await client.call<PublicSettings>('settings.update', patch);
           set({ settings: next });
         } catch {
-          get().showToast('设置保存失败');
+          get().showToast(t('settingsSaveFailed'));
           void get().refreshAll(); // 与桌面重新对齐
         }
       },
@@ -900,6 +994,13 @@ export const useRemoteStore = create<RemoteStore>()(
       handleEvent: (method, paramsRaw) => {
         const p = (paramsRaw ?? {}) as Record<string, unknown>;
         switch (method) {
+          case 'settings.updated': {
+            // 桌面侧任意来源的设置变更（桌面设置页、手机端另一设备）→ 权威投影直接覆盖：
+            // 否则本机 store 会拿着旧快照继续渲染/回写，跨端互相覆盖。
+            // 以 engineOrder 数组做形状校验，异常/空载荷直接忽略，不清空本地设置。
+            if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
+            break;
+          }
           case 'race.updated':
             // 编排器事件到达：刷新赛马投影。RacePage 也保留低频轮询兜底。
             void get().refreshRaces();
@@ -1011,6 +1112,10 @@ export const useRemoteStore = create<RemoteStore>()(
           }
           case 'cron.updated':
             set({ crons: Array.isArray(p.items) ? (p.items as RemoteCronTask[]) : get().crons });
+            break;
+          case 'cron.runsUpdated':
+            // 运行台账全量推送（与 cron.updated 同通道同源）：直接整体替换。
+            set({ cronRuns: Array.isArray(p.runs) ? (p.runs as CronRun[]) : get().cronRuns });
             break;
           case 'session.queued': {
             // 桌面队列快照推送（权威源）：派发/删除/编辑/拖拽/steer 全部实时到达。

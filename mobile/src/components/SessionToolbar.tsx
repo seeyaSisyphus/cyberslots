@@ -482,11 +482,11 @@ export function EffortPicker({
         aria-label={`${t('thinking')}: ${label}`}
         className={`flex items-center gap-1 self-center transition active:scale-95 active:bg-bg-hover ${
           isMax
-            ? 'text-[11px] font-semibold text-accent hover:opacity-85'
+            ? 'text-[11px] font-semibold hover:opacity-85'
             : 'text-[10.5px] font-medium text-ink-soft hover:text-ink'
         } ${buttonClass}`}
       >
-        <span className={`min-w-0 truncate ${isMax ? 'effort-max-label' : ''}`}>{label}</span>
+        <span className={`min-w-0 truncate ${isMax ? 'effort-max-label' : ''}`} data-text={label}>{label}</span>
         {!compact && (
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
             <path d="m6 9 6 6 6-6" />
@@ -506,7 +506,7 @@ export function EffortPicker({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center">
-              <span className={`text-[12px] font-medium text-ink ${!followDefault && index === available.length - 1 ? 'effort-max-label' : ''}`}>{label}</span>
+              <span className={`text-[12px] font-medium ${!followDefault && index === available.length - 1 ? 'effort-max-label' : 'text-ink'}`} data-text={label}>{label}</span>
             </div>
             <EffortSlider index={index} count={available.length} onSelect={select} />
             <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -639,7 +639,7 @@ export function ModelEffortPicker({
           <>
             <span className="h-2.5 w-px shrink-0 self-center bg-line/90" />
             <span
-              className={`shrink-0 font-medium ${isMaxEffort ? 'effort-max-label font-semibold text-ink' : 'text-ink-soft'}`}
+              className={`shrink-0 font-medium ${isMaxEffort ? 'effort-max-label font-semibold' : 'text-ink-soft'}`}
               data-text={effortName}
             >
               {effortName}

@@ -106,6 +106,12 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     fetchCost();
   }, [sessionId, fetchCost]);
 
+  // 浮层展开时补拉一次：赛马进行期宿主没有自身回合，「回合结束 / 转入 error」
+  // 两个既有触发点都覆盖不到赛马角色会话的消耗增长，打开明细即得最新归并值。
+  useEffect(() => {
+    if (open) fetchCost();
+  }, [open, fetchCost]);
+
   // 回合被中断/出错收尾时不产生 turn_end 行（token 求和口径不变），但主进程
   // 会在检查点台账终账 —— 会话状态转入 error 时重拉，把兜底账目并进面板。
   const sessStatus = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
@@ -217,16 +223,20 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
 
   // 台账兜底回合（中断/已回退，无 turn_end 行）并入合计：请求/token 与全局
   // 统计同口径；耗时/速率类无台账数据，仍只反映正常收尾回合。
+  // 赛马归并（本对话作为宿主的全部角色会话消耗）同口径并入面板数字。
   const ledgerAgg = cost?.ledger;
+  const raceAgg = cost?.race;
   const hasLedger =
     ledgerAgg != null && ledgerAgg.calls + ledgerAgg.input + ledgerAgg.output + ledgerAgg.cached > 0;
-  if (summary.turns === 0 && !hasLedger) return null;
+  const hasRace = raceAgg != null && raceAgg.sessions > 0;
+  const showRaceCost = hasRace && ((raceAgg?.costUsd ?? 0) > 0 || raceAgg?.costPartial === true);
+  if (summary.turns === 0 && !hasLedger && !hasRace) return null;
 
-  const noData = summary.countableTurns === 0 && !hasLedger;
-  const calls = summary.calls + (ledgerAgg?.calls ?? 0);
-  const input = summary.input + (ledgerAgg?.input ?? 0);
-  const output = summary.output + (ledgerAgg?.output ?? 0);
-  const cached = summary.cached + (ledgerAgg?.cached ?? 0);
+  const noData = summary.countableTurns === 0 && !hasLedger && !hasRace;
+  const calls = summary.calls + (ledgerAgg?.calls ?? 0) + (raceAgg?.calls ?? 0);
+  const input = summary.input + (ledgerAgg?.input ?? 0) + (raceAgg?.input ?? 0);
+  const output = summary.output + (ledgerAgg?.output ?? 0) + (raceAgg?.output ?? 0);
+  const cached = summary.cached + (ledgerAgg?.cached ?? 0) + (raceAgg?.cached ?? 0);
   const total = input + output;
   const fresh = Math.max(0, input - cached);
   const cacheRate = !noData && input > 0 ? `${((cached / input) * 100).toFixed(1)}%` : '—';
@@ -251,18 +261,20 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
       ? `${prevCost.costPartial ? '≥ ' : ''}${fmtCost(prevCost.costUsd, currency, cnyRate)}`
       : undefined;
   const prevLedger = rollFrom.cost?.ledger;
+  const prevRace = rollFrom.cost?.race;
   const prevHas =
     prev != null &&
     (prev.countableTurns > 0 ||
-      (prevLedger != null && prevLedger.calls + prevLedger.input + prevLedger.output + prevLedger.cached > 0));
-  const prevInput = (prev?.input ?? 0) + (prevLedger?.input ?? 0);
-  const prevCached = (prev?.cached ?? 0) + (prevLedger?.cached ?? 0);
+      (prevLedger != null && prevLedger.calls + prevLedger.input + prevLedger.output + prevLedger.cached > 0) ||
+      (prevRace != null && prevRace.sessions > 0));
+  const prevInput = (prev?.input ?? 0) + (prevLedger?.input ?? 0) + (prevRace?.input ?? 0);
+  const prevCached = (prev?.cached ?? 0) + (prevLedger?.cached ?? 0) + (prevRace?.cached ?? 0);
   const prevCountable = prev != null && prev.countableTurns > 0;
   const fromValues = {
-    requests: prevHas ? fmtInt((prev?.calls ?? 0) + (prevLedger?.calls ?? 0)) : undefined,
+    requests: prevHas ? fmtInt((prev?.calls ?? 0) + (prevLedger?.calls ?? 0) + (prevRace?.calls ?? 0)) : undefined,
     input: prevHas ? fmtShort(prevInput, lang) : undefined,
     fresh: prevHas ? fmtShort(Math.max(0, prevInput - prevCached), lang) : undefined,
-    output: prevHas ? fmtShort((prev?.output ?? 0) + (prevLedger?.output ?? 0), lang) : undefined,
+    output: prevHas ? fmtShort((prev?.output ?? 0) + (prevLedger?.output ?? 0) + (prevRace?.output ?? 0), lang) : undefined,
     cacheRate:
       prevHas && prevInput > 0 ? `${((prevCached / prevInput) * 100).toFixed(1)}%` : undefined,
     llm: prevCountable && prev.llmMs > 0 ? fmtDurationCompact(prev.llmMs) : undefined,
@@ -356,6 +368,14 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                         />
                       </span>
                     </div>
+                    {showRaceCost && (
+                      <div className="flex items-center justify-between text-[10.5px] leading-[1.6] text-ink-faint">
+                        <span className="truncate pr-2">{t('sessUsageRace')}</span>
+                        <span className="shrink-0 tabular-nums">
+                          {`${raceAgg?.costPartial ? '≥ ' : ''}${fmtCost(raceAgg?.costUsd ?? 0, currency, cnyRate)}`}
+                        </span>
+                      </div>
+                    )}
                     {cost.byModel.length > 1 &&
                       cost.byModel.map((mb) => (
                         <div

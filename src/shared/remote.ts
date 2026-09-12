@@ -9,6 +9,7 @@
 import type {
   BrowserActionPreview,
   ChatSelection,
+  CronRailState,
   ComputerActionPreview,
   EngineId,
   GoalInfo,
@@ -17,6 +18,7 @@ import type {
   OmpModelFamily,
   OmpQuota,
   OmpQuotaWindow,
+  ContextFallbackRule,
   PermissionMode,
   PermissionOptionView as PermissionOptionViewFull,
   PlanEntry,
@@ -39,7 +41,17 @@ export interface RemoteEngineModelOption {
 }
 
 /** 引擎设置页模型/思考深度目录（settings 引擎分类用）。 */
-export type RemoteEngineSettingsCatalog = Partial<Record<EngineId, { models: RemoteEngineModelOption[] }>>;
+export type RemoteEngineSettingsCatalog = Partial<
+  Record<
+    EngineId,
+    {
+      models: RemoteEngineModelOption[];
+      /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
+       *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
+      defaultEfforts?: string[];
+    }
+  >
+>;
 
 export { type PairedDevicePublic, type RemoteDeviceRecord } from './types';
 export type { OmpAccountQuota, OmpModelFamily, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaTierInfo };
@@ -258,6 +270,8 @@ export interface SessionSummary {
   /** 锁定对话：锁定时禁止归档，手机端归档入口需据此禁用/提示。 */
   locked?: boolean;
   updatedAt: number;
+  /** 创建时刻（可选：旧桌面版本不下发，手机端消费处一律 `?? updatedAt` 回退）。 */
+  createdAt?: number;
   archivedAt?: number;
   completedAt?: number;
   interrupted?: { at: number };
@@ -265,6 +279,8 @@ export interface SessionSummary {
   parentId?: string;
   /** 切换引擎接管标记（forkToEngine 产物）。 */
   chained?: boolean;
+  /** 「定时任务去向」rail 状态（fork/切引擎产物的子会话；表态后 decision 落定）。 */
+  cronRail?: CronRailState;
   /** 隔离 worktree 任务分支名（非 worktree 会话缺省）——手机端徽标展示用。 */
   worktreeBranch?: string;
   /** worktree 会话的用户侧源目录（cwd 反映射；普通会话缺省）——手机端项目名/分组键用，
@@ -304,6 +320,7 @@ export type SafeSessionMeta = Pick<
   | 'workspaceId'
   | 'workspaceRoots'
   | 'chained'
+  | 'cronRail'
 > & {
   /** 隔离检出 → 源仓库映射（非 worktree 会话缺省）：同 SessionSummary.worktreeEntries，
    *  getMeta/workspaceUpdate 返回路径也要带（手机端工作区管理展示源项目名）。 */
@@ -508,9 +525,24 @@ export interface RemoteTaskCardView {
   };
 }
 
-/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard/raceResult 与工具正文 */
+/** 赛马结果汇报投影（桌面 UnifiedMessage.raceResult 的同构精简版）：
+ *  手机端据此渲染「赛马完成 · 最终方案」卡片，而非普通用户气泡。 */
+export interface RemoteRaceResult {
+  raceId: string;
+  prompt: string;
+  finalPlan: string;
+  version: number;
+  delivered: boolean;
+  /** 审计未通过但用户人工放行交付（显示「人工放行」而非普通已交付）。 */
+  overridden?: boolean;
+  auditPassed: boolean;
+  repairRound: number;
+}
+
+/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard 与工具正文；
+ *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -872,6 +904,14 @@ export interface PublicSettings {
   stt?: PublicSTTSettings;
   /** 远程画面观测/接管公开投影（口令本体与 hash 永不下发，只给 pinSet 布尔）。 */
   screencast?: PublicScreencastSettings;
+  /** 回合级错误自动重试（无人值守档）：只投影开关与次数，退避细节留桌面。 */
+  errorRetry?: { enabled: boolean; maxAttempts: number };
+  /** 打开未信任项目/工作区时自动信任（手机端建会话不再被信任门打断）。 */
+  workspaceAutoTrust?: boolean;
+  /** 终端滚动历史落盘（手机端终端面板重开可还原输出）。 */
+  terminalScrollback?: boolean;
+  /** 满窗降切规则（长任务续跑：达压缩阈值且模型命中时热切目标模型）。 */
+  contextFallbackRules?: ContextFallbackRule[];
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */
@@ -907,6 +947,14 @@ export interface RemoteCronTask {
   attachments?: RemoteCronAttachment[];
   enabled: boolean;
   sessionId?: string;
+  /** 多绑对话（批量任务）；与 sessionId 单绑字段并存，读取时合并去重。 */
+  sessionIds?: string[];
+  /** 多目标依次执行；缺省 = 并行。 */
+  serial?: boolean;
+  /** 串行时出错即停；缺省 = 跳过继续。 */
+  stopOnError?: boolean;
+  /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
+  switchEngine?: EngineId;
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;

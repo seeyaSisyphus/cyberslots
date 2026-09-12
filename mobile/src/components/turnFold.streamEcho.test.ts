@@ -5,6 +5,7 @@ import type { RemoteMessage } from '../rpc/protocol';
 
 type TextMsg = Extract<RemoteMessage, { kind: 'text' }>;
 type ToolMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+type ThinkingMsg = Extract<RemoteMessage, { kind: 'thinking' }>;
 
 let seq = 0;
 const text = (turnId: number, t: string, streaming = false): TextMsg => ({
@@ -34,6 +35,14 @@ const user = (turnId: number): Extract<RemoteMessage, { kind: 'user' }> => ({
 });
 
 const streamOf = (turnId: number, t: string) => ({ turnId, text: t });
+const thinking = (turnId: number, streaming: boolean, t = '推理正文'): ThinkingMsg => ({
+  kind: 'thinking',
+  id: `h${++seq}`,
+  turnId,
+  text: t,
+  streaming,
+  createdAt: 1000 + seq,
+});
 
 describe('mergeStreamEcho', () => {
   it('无流 / 空流：原样返回', () => {
@@ -190,6 +199,53 @@ describe('mergeStreamEcho', () => {
     const textItems = items.filter((it) => it.type === 'msg' && it.msg.kind === 'text');
     expect(textItems[0]).toMatchObject({ msg: { kind: 'text', text: '前置中文结论' } });
     expect(textItems[1]).toMatchObject({ msg: { kind: 'text', text: '流式尾巴' } });
+  });
+});
+
+describe('mergeStreamEcho 思考收尾（实时正文 = 收尾证据）', () => {
+  it('实时正文一到，快照里仍在流式的思考就地收尾（不再等下一次 refetch）', () => {
+    const th = thinking(1, true);
+    const msgs = [user(1), th];
+    const r = mergeStreamEcho(msgs, streamOf(1, '正文正文'), 42);
+    expect(r.live).toMatchObject({ text: '正文正文', turnId: 1, streaming: true });
+    const ended = r.base[1] as ThinkingMsg;
+    expect(ended).toMatchObject({ kind: 'thinking', id: th.id, streaming: false });
+    expect(ended.durationMs).toBeGreaterThan(0);
+    expect(msgs[1]).toBe(th); // 原快照不被就地改写
+  });
+
+  it('无实时正文：思考保持流式（等 refetch 收口）', () => {
+    const th = thinking(1, true);
+    const msgs = [user(1), th];
+    expect(mergeStreamEcho(msgs, null, 0).base).toBe(msgs);
+    expect(mergeStreamEcho(msgs, streamOf(1, '   '), 0).base).toBe(msgs);
+  });
+
+  it('同回合后段思考（正文 → 思考2）：实时正文续写不误收尾', () => {
+    const s1 = text(1, '正文前半');
+    const th2 = thinking(1, true);
+    const msgs = [user(1), s1, th2];
+    const r = mergeStreamEcho(msgs, streamOf(1, '正文前半续写'), 0);
+    expect(r.live).toBeNull();
+    expect(r.base.find((m) => m.kind === 'text')).toMatchObject({ text: '正文前半续写' });
+    expect(r.base.find((m) => m.kind === 'thinking')).toMatchObject({ id: th2.id, streaming: true });
+  });
+
+  it('落盘正文与累积文本全等（思考在后）：不收尾、不改写（原引用）', () => {
+    const s1 = text(1, 'S1');
+    const th2 = thinking(1, true);
+    const msgs = [user(1), s1, th2];
+    expect(mergeStreamEcho(msgs, streamOf(1, 'S1'), 0).base).toBe(msgs);
+  });
+
+  it('端到端：收尾后的思考经 buildStream 落到终态行、正文尾随其后', () => {
+    const th = thinking(1, true);
+    const msgs = [user(1), th];
+    const r = mergeStreamEcho(msgs, streamOf(1, '正文正文'), 7);
+    const items: StreamItem[] = buildStream([...r.base, ...(r.live ? [r.live] : [])]);
+    const thinkItem = items.find((it) => it.type === 'msg' && it.msg.kind === 'thinking');
+    expect(thinkItem).toMatchObject({ msg: { streaming: false } });
+    expect(items[items.length - 1]).toMatchObject({ msg: { kind: 'text', streaming: true } });
   });
 });
 

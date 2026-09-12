@@ -1,8 +1,14 @@
 import { extname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { brotliCompressSync, constants, gzipSync } from 'node:zlib';
 import { defineConfig, type Plugin } from 'vite';
 import react from '@vitejs/plugin-react';
+
+// 平台无关纯逻辑（如会话家族时间戳推导）单一实现放桌面 src/shared，移动端经
+// `@shared/*` 别名复用，禁止再抄一份副本（构建期由 Vite 打包进产物，运行时无跨端依赖）。
+const SHARED_DIR = fileURLToPath(new URL('../src/shared', import.meta.url));
+const REPO_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 /** 构建期预压缩：为 Caddy `file_server { precompressed br gzip }` 生成 .br/.gz 静态副本。
  *  VPS 零运行时 CPU（动态 `encode zstd gzip` 只兜底未预压缩的类型），
@@ -52,6 +58,9 @@ function versionPlugin(): Plugin {
 
 export default defineConfig({
   plugins: [react(), versionPlugin(), precompress('dist')],
+  resolve: { alias: { '@shared': SHARED_DIR } },
+  // dev server 默认只允许项目根内的文件；共享实现位于上一级仓库根的 src/shared。
+  server: { fs: { allow: [REPO_ROOT] } },
   base: './',
   define: {
     __BUILD_AT__: JSON.stringify(BUILD_AT),

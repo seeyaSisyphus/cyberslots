@@ -12,7 +12,6 @@ describe('OncePicker 移动端一次性定时任务选择器', () => {
   it('不包含任何原生 datetime-local 控件，支持快捷选择与变更回调', async () => {
     useI18nStore.setState({ locale: 'zh' });
     const onChange = vi.fn();
-    const onAfterChange = vi.fn();
 
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -24,9 +23,7 @@ describe('OncePicker 移动端一次性定时任务选择器', () => {
       root.render(
         <OncePicker
           value={futureTs}
-          after="disable"
           onChange={onChange}
-          onAfterChange={onAfterChange}
         />,
       );
     });

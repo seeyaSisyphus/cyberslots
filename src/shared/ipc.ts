@@ -16,6 +16,8 @@ import type {
   ContextMenuStatus,
   CompatAuditSnapshot,
   CronTask,
+  CronRailDecision,
+  CronRun,
   ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
@@ -184,8 +186,19 @@ export const IPC = {
   cronSave: 'cron:save',
   cronDelete: 'cron:delete',
   cronRunNow: 'cron:run-now',
+  /** 多目标批量任务的运行台账查询（可带 taskId 过滤，firedAt 倒序）。 */
+  cronRunsList: 'cron:runs-list',
+  /** 温和取消一个进行中的 run（不杀在途回合，只停未派发项）。 */
+  cronCancelRun: 'cron:cancel-run',
+  /** 「定时任务去向」rail 表态（跟随迁移 / 复制 / 保持原样），主进程原子批处理。 */
+  cronRailAct: 'cron:rail-act',
   /** 定时任务列表变更推送（任务触发消耗/自动停用删除、远程编辑等主进程侧变更）→ 携带全量列表。 */
   cronChanged: 'cron:changed',
+  /** 多目标运行台账变更推送 → 携带全量 runs（封顶 50 条），渲染层整体替换。 */
+  cronRunsChanged: 'cron:runs-changed',
+  /** 设置变更推送（非渲染层来源：手机端 RPC 改公开设置、主进程直写）→ 携带全量 AppSettings。
+   *  桌面渲染层据此跟手，避免拿旧快照把手机端刚改的 engineDefaults 整表写回。 */
+  settingsChanged: 'settings:changed',
   enginesStatus: 'engines:status',
   compatAuditGet: 'compat:audit-get',
   dialogPickFolder: 'dialog:pick-folder',
@@ -322,9 +335,6 @@ export const IPC = {
   webAnnotation: 'web:annotation',
   webShortcut: 'web:shortcut',
   webDebugEvent: 'web:debug-event',
-  /** agent browser use 请求渲染层展开该会话的「网页」面板（view 0×0 时 renderer 惰性、
-   *  页面级 CDP 命令挂死不回包，必须展开面板让 WebBrowserPanel 上报非零 bounds）。 */
-  webPanelRequest: 'web:panel-request',
   // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
   computerGetState: 'computer:get-state',
   computerEnsure: 'computer:ensure',
@@ -1049,6 +1059,21 @@ export interface TrustConfirmResult {
 }
 
 /** Renderer-facing API exposed by the preload bridge. */
+/** rail 表态里某项未能处理的原因（rail 保留时的说明文案依据）。 */
+export type CronRailSkipReason = 'missing' | 'notBound' | 'running' | 'onceCopy';
+
+/** rail 表态结果（主进程权威）：迁移到哪些、剩哪些、是否已落定。 */
+export interface CronRailActResult {
+  /** 实际迁移/复制的任务 id。 */
+  applied: string[];
+  /** 未能处理的候选与原因。 */
+  skipped: { id: string; reason: CronRailSkipReason }[];
+  /** 处理完后仍绑定源会话的候选 id；>0 = rail 保留继续处理。 */
+  remaining: string[];
+  /** 表态是否已落定（true = rail 应消失）。 */
+  resolved: boolean;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1254,9 +1279,20 @@ export interface CyberSlotsApi {
   cronList(): Promise<CronTask[]>;
   cronSave(task: CronTask): Promise<CronTask[]>;
   cronDelete(id: string): Promise<CronTask[]>;
-  cronRunNow(id: string): Promise<void>;
+  /** onlySessionIds：仅重跑指定目标（多目标任务「重试失败项」用）。 */
+  cronRunNow(id: string, onlySessionIds?: string[]): Promise<void>;
+  /** 多目标批量任务的运行台账（firedAt 倒序，可带 taskId 过滤）。 */
+  cronRunsList(taskId?: string): Promise<CronRun[]>;
+  /** 温和取消进行中的 run：不杀在途回合，未派发项记 canceled。 */
+  cronCancelRun(runId: string): Promise<void>;
+  /** 「定时任务去向」rail 表态：move=跟随迁移 / copy=复制 / keep=保持原样。 */
+  cronRailAct(sessionId: string, decision: CronRailDecision): Promise<CronRailActResult>;
   /** 定时任务列表变更推送（主进程侧触发消耗/自动停用删除、远程编辑等）→ 携带全量列表，返回取消订阅函数。 */
   onCronChanged(listener: (tasks: CronTask[]) => void): () => void;
+  /** 多目标运行台账变更推送 → 携带全量 runs，返回取消订阅函数。 */
+  onCronRunsChanged(listener: (runs: CronRun[]) => void): () => void;
+  /** 设置变更推送（手机端改公开设置、主进程直写等非渲染层来源）→ 携带全量设置，返回取消订阅函数。 */
+  onSettingsChanged(listener: (settings: AppSettings) => void): () => void;
   dialogPickFolder(): Promise<string | null>;
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
@@ -1464,8 +1500,6 @@ export interface CyberSlotsApi {
   onWebAnnotation(listener: (e: WebAnnotationEvent) => void): () => void;
   /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */
   onWebShortcut(listener: (e: WebShortcutEvent) => void): () => void;
-  /** 订阅 agent 面板展开请求（agent browser use 时视图未挂载，主进程请求展开该会话「网页」面板）。 */
-  onWebPanelRequest(listener: (e: { sessionId: string }) => void): () => void;
   /** 引擎事件订阅：主进程 16ms 合批后一次可能送来单条或数组。 */
   onEngineEvent(listener: (e: EngineEventEnvelope | EngineEventEnvelope[]) => void): () => void;
   /** 系统通知点击 → 主进程要求定位到某会话（sessionId）。 */

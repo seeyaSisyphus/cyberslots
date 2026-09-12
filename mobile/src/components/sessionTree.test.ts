@@ -3,7 +3,8 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
-import { arrangeSessions, filterCollapsedBranches, computeFamilyTimestamps } from './sessionTree';
+import { arrangeSessions, filterCollapsedBranches } from './sessionTree';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 
 const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
   id,

@@ -1,3 +1,37 @@
+describe('toPublicSettings — 跨端设置补齐投影', () => {
+  it('投影错误重试/自动信任/终端回滚/满窗降切，且不下发密钥类内部字段', () => {
+    const s = {
+      themeMode: 'dark',
+      language: 'zh',
+      closeBehavior: 'tray',
+      defaultPermissionMode: 'default',
+      defaultPlanMode: false,
+      engineOrder: ['codex'],
+      notifications: { taskComplete: true, question: true, error: true },
+      vision: { enabled: true, apiKey: 'SECRET-KEY' },
+      browserUse: { enabled: false, mode: 'managed' },
+      computerUse: false,
+      computerUseMode: 'foreground',
+      kimiPreferKap: false,
+      autoCompactRatio: 80,
+      engineTurnTimeoutMin: 30,
+      errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
+      workspaceAutoTrust: true,
+      terminalScrollback: true,
+      contextFallbackRules: [{ match: 'k3 256k', to: 'k3' }],
+      displayCurrency: 'cny',
+      cnyRate: 7.2,
+      codeCollapseThreshold: 20,
+    } as unknown as AppSettings;
+    const pub = toPublicSettings(s);
+    expect(pub.errorRetry).toEqual({ enabled: true, maxAttempts: 5 });
+    expect(pub.workspaceAutoTrust).toBe(true);
+    expect(pub.terminalScrollback).toBe(true);
+    expect(pub.contextFallbackRules).toEqual([{ match: 'k3 256k', to: 'k3' }]);
+    expect(JSON.stringify(pub)).not.toContain('SECRET-KEY');
+  });
+});
+
 /**
  * settingsProjection 子代理任务卡投影单测：UnifiedMessage(tool_call) →
  * RemoteMessage.task（桌面 TaskCard 同构视图）。回归锚点 ——
@@ -6,8 +40,8 @@
  * ③ 非 task 工具不带 task 视图；纯 Task 工具调用（无 content）也给卡壳。
  */
 import { describe, expect, it } from 'vitest';
-import type { ToolCallContent, UnifiedMessage } from '@shared/types';
-import { toRemoteMessages } from './settingsProjection';
+import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
+import { toPublicSettings, toRemoteMessages } from './settingsProjection';
 
 function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> & { content?: ToolCallContent }): Extract<UnifiedMessage, { kind: 'tool_call' }> {
   return {

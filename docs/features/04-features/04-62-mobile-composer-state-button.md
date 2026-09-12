@@ -48,10 +48,32 @@ placeholder={busy ? '执行中…（发送即排队）' : '输入消息…'}
 
 执行中输入框仍可写——按发送即排队（同桌面 `Composer`「执行中…发送即排队」placeholder 文案）。
 
-## 验证
+## 2026-09-10 发送与开始创建按钮 BrandSpinner loading 动效与顶层在途状态机收口
 
-- `tsc -p tsconfig.web.json` 通过；改动文件零类型错误
-- 改动 = `mobile/src/pages/SessionPage.tsx`（`busy` / `turnBusy` / `inFlight` 三常量 + 四态按钮 JSX + 注释同桌面状态机口径）
-- 不动：草稿保留 / 发送乐观回显 / 对账阶梯 / 队列派发（见 §4.5 桌面发送队列与本对话《手机端队列 outbox》）
+> 用户反馈移动端「说的是开始和发送按钮，没有loading效果啊」。根因分析：
+> 1. 输入框发送按钮在点击发送后，`sending === true`（请求发送在途）期间仅将按钮 `opacity` 降为 0.3，内部图标依然死死渲染静态箭头 `<Ic name="send" />`，完全缺少品牌 `BrandSpinner` 动效；
+> 2. `turnBusy` 粗暴包含了 `sending`（`sending || ...`），且 `sendDirect` 会在点击瞬间同步清空输入框文本，导致点击瞬间状态机直接误判跳入「停止」（黑底方块 `<Ic name="stop" />`）分支，造成「在途期间没有 loading 反而闪出不可用的停止按钮」的严重交互误判；在途排队输入提交（`enqueuing`）期间同样未展示 loading；
+> 3. 移动端新建抽屉中普通「Chat」卡片直接创建在途期间，卡片仅有半透明，未展示任何 spinner 与进度文案；未信任目录确认按钮与配对连接页「开始连接」按钮同样缺少 loading；目标创建条「开始」按钮动效尺寸偏小。
+> 属「移动端主操作按钮在途状态机判定边界混乱、且违反全应用统一品牌 loading 规范」的功能设计遗漏与体验收口。
 
+### 落地实现
+
+1. **发送按钮状态机顶层重构（`mobile/src/pages/SessionPage.tsx`）**：
+   - 将 `sending || enqueuing` 提升至顶层第一决策分支：只要处于发送请求或入队请求在途期间，发送按钮恒定渲染实色 `var(--accent)` 底色 + 白色 `BrandSpinner size={15}`（三颗 AI 星芒错峰脉冲动效），`aria-label` 动态映射为「发送中」或「排队中」，彻底杜绝清空输入瞬间误跳「停止」按钮；
+   - 停止按钮收紧约束：仅当 `turnBusy && session && (session.status === 'running' || session.status === 'awaiting')` 时（即服务端真实接单且回合进入执行），才平滑切入黑底反色方块的「停止」按钮；
+   - 副会话弹层（`mobile/src/components/SideChatOverlay.tsx`）同步将顶层分支重构为 `{sending ? <BrandSpinner size={15} color="#fff" /> : ...}`。
+2. **新建与配对开始按钮 BrandSpinner 补齐（`mobile/src/pages/HomePage.tsx` / `PairPage.tsx`）**：
+   - 首页点击「Chat」卡片创建在途期间，卡片图标替换为 `BrandSpinner size={20} color="var(--accent)"`，副文案动态切换为「正在创建…」；
+   - 目标创建条「开始」按钮动效尺寸升级为规范标准 14px（`BrandSpinner size={14} color="#fff"`），保持尺寸恒定；未信任弹窗确认按钮补齐 `BrandSpinner`；
+   - 配对连接页（`PairPage.tsx`）「开始连接」按钮在 `busy` 期间由静态文字替换为 `<BrandSpinner size={14} />`。
+3. **测试覆盖**：
+   - `mobile/src/pages/SessionPage.expand.test.tsx` 新增发送在途 `BrandSpinner` 渲染断言；
+   - `mobile/src/pages/HomePage.worktree.test.tsx` 新增 Chat 卡片创建在途动效断言；
+   - `npm run build:mobile` 构建成功，测试全量 PASS。
+
+
+## 2026-09-11 首屏加载期发送与排队全链路禁用守卫
+
+> 详细设计与实现详见专属模块文档 [04-129-mobile-tail-loading-send-guard.md](04-129-mobile-tail-loading-send-guard.md)。  
+> 在 `tailLoaded === false`（首屏历史消息尚未拉取完成）期间，普通发送与在途排队按钮必须恒定保持禁用态（`disabled={!tailLoaded}` + `opacity: 0.3` + `disabled:pointer-events-none`）；同时 `send()` 函数与键盘 Enter 发送接入前置门控拦截，杜绝用户在首屏加载期间键入文本抢发消息引发在途乱序与视口竞态冲突。
 > [← 返回总览](../index.md)

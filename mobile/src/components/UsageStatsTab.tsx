@@ -125,7 +125,7 @@ function ModelSortMenu({ open, current, anchorRect, onSelect, onClose }: ModelSo
       }}
     >
       <div
-        className={`absolute z-50 flex flex-col overflow-hidden rounded-2xl border border-[var(--line)] p-1 shadow-2xl backdrop-blur-xl transition-transform ${
+        className={`absolute z-50 flex flex-col overflow-hidden rounded-2xl border border-line p-1 shadow-2xl backdrop-blur-xl transition-transform ${
           leaving ? 'pop-out' : 'pop-in'
         }`}
         style={{
@@ -426,7 +426,7 @@ export default function UsageStatsTab(): JSX.Element {
           className="flex items-center gap-1 rounded-md px-1.5 py-1 transition disabled:opacity-40"
           style={{ color: 'var(--ink-soft)' }}
         >
-          {loading ? <BrandSpinner size={12} /> : <RefreshCw size={12} />}
+          {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
           {useI18nStore.getState().locale === 'zh' ? '刷新' : 'Refresh'}
         </button>
       </div>
@@ -652,7 +652,7 @@ function mobileFamilyStyle(family?: string): { name: string; badgeClass: string 
   }
   return {
     name: family ? family.toUpperCase() : 'Model',
-    badgeClass: 'text-[var(--ink-soft)] bg-[var(--bg-hover)] border border-[var(--line)]',
+    badgeClass: 'text-ink-soft bg-bg-hover border border-line',
   };
 }
 

@@ -15,9 +15,12 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 
-import type { CronTask, NotificationKind } from '@shared/types';
+import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
+import { ENGINE_LABELS } from '@shared/types';
+import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
+import { readEngineConfigs } from '../config/engineConfigs';
 import { cronMatches, validateCron } from './cronMatch';
 import { L } from '../i18n';
 import { log } from '../log/logger';
@@ -26,14 +29,39 @@ import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 
 const TICK_MS = 20_000;
+/** 运行台账上限（超出删最旧；全量推送体积小）。 */
+const RUNS_CAP = 50;
+/** 串行模式等待目标会话空闲的绝对上限。 */
+const IDLE_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
+/** 会话绑定数上限（与远程 RPC 白名单同口径）。 */
+const MAX_BOUND_SESSIONS = 50;
+
+/** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
+ *  在加载时按中断 reconciled）。 */
+interface RunController {
+  /** 用户已请求取消（串行循环下个 item 前检查即停）。 */
+  canceled: boolean;
+  /** 取消真正生效过（有 item 因此被记 canceled）——run 收尾据此记 'canceled'。 */
+  canceledByUser: boolean;
+}
+
+/** rail 批量迁移结果（applied = 已处理；skipped = 未处理 + 原因）。 */
+export interface CronMigrateOutcome {
+  applied: string[];
+  skipped: { id: string; reason: CronRailSkipReason }[];
+}
 
 export class CronService {
   private tasks: CronTask[] = [];
+  /** 多目标批量任务的运行台账（firedAt 倒序，新条目 unshift 在头部）。 */
+  private runs: CronRun[] = [];
+  private readonly runControllers = new Map<string, RunController>();
   private timer: NodeJS.Timeout | undefined;
   /** Minute key of the last evaluated tick — guarantees one firing per minute. */
   private lastMinuteKey = '';
   private readonly running = new Set<string>();
   private readonly changeListeners = new Set<() => void>();
+  private readonly runsListeners = new Set<() => void>();
 
   constructor(
     private readonly sessions: SessionManager,
@@ -42,7 +70,34 @@ export class CronService {
     private readonly directUsage?: DirectUsageRecorder,
   ) {
     this.load();
+    this.loadRuns();
     this.reconcileArchivedBindings();
+  }
+
+  /** 任务绑定的全部目标会话：旧 sessionId 单绑 + sessionIds 多绑合并去重
+   * （sessionId 始终排首位，保持读取顺序稳定）。 */
+  private boundSessionIds(task: CronTask): string[] {
+    const out: string[] = [];
+    if (task.sessionId) out.push(task.sessionId);
+    for (const id of task.sessionIds ?? []) {
+      if (id && !out.includes(id)) out.push(id);
+    }
+    return out;
+  }
+
+  /** 规范布局回写绑定：sessionId 承载首个目标，其余进 sessionIds（读取口径
+   *  是合并集，布局归一不改变语义；fork 换绑 / rail 迁移 / save 归一化共用）。 */
+  private setBoundSessions(task: CronTask, ids: string[]): void {
+    const deduped = [...new Set(ids.filter(Boolean))];
+    task.sessionId = deduped[0];
+    task.sessionIds = deduped.length > 1 ? deduped.slice(1) : undefined;
+  }
+
+  /** 全部绑定会话都已归档 = 调度暂停口径（部分归档照常触发，归档目标在
+   *  run 内按 item 记 skipped）。 */
+  private allBoundArchived(task: CronTask): boolean {
+    const bound = this.boundSessionIds(task);
+    return bound.length > 0 && bound.every((id) => this.sessions.isArchived(id));
   }
 
   /** 启动自愈：绑定会话已归档但任务仍 enabled 的存量脏数据（历史上远程归档
@@ -51,12 +106,12 @@ export class CronService {
   private reconcileArchivedBindings(): void {
     let changed = false;
     for (const task of this.tasks) {
-      if (!task.sessionId || !task.enabled || task.pausedByArchive) continue;
-      if (!this.sessions.isArchived(task.sessionId)) continue;
+      if (!task.enabled || task.pausedByArchive) continue;
+      if (!this.allBoundArchived(task)) continue;
       task.enabled = false;
       task.pausedByArchive = true;
       changed = true;
-      log.info('cron', 'paused task bound to archived session (startup reconcile)', { taskId: task.id, name: task.name, sessionId: task.sessionId });
+      log.info('cron', 'paused task bound to archived session (startup reconcile)', { taskId: task.id, name: task.name, sessions: this.boundSessionIds(task).length });
     }
     if (changed) this.persist();
   }
@@ -76,6 +131,14 @@ export class CronService {
   }
 
   save(task: CronTask): CronTask[] {
+    this.upsert(task);
+    this.persist();
+    return this.list();
+  }
+
+  /** 归一化 + 落数组（不落盘）——save 与 rail 批量迁移共用同一套校验，
+   *  迁移路径因此不会绕过 cron 校验 / 附件物化 / 归档强制停用。 */
+  private upsert(task: CronTask): CronTask {
     if (!task.name.trim()) throw new Error(L('任务名不能为空', 'Task name is required'));
     if (!task.prompt.trim()) throw new Error(L('prompt 不能为空', 'Prompt is required'));
     const isOnce = typeof task.onceAt === 'number' && Number.isFinite(task.onceAt) && task.onceAt > 0;
@@ -87,8 +150,8 @@ export class CronService {
       crons = [];
     } else {
       // 一个任务可配多个时间点 = 多条 cron，任一命中即触发；全部校验。
+      // 无 crons 且无 onceAt = 纯手动任务：合法，tick 永不触发，只经 runNow。
       crons = [...new Set(this.effectiveCrons(task).map((c) => c.trim()).filter(Boolean))];
-      if (!crons.length) throw new Error(L('至少需要配置一个时间点', 'At least one schedule is required'));
       for (const c of crons) validateCron(c);
     }
     const normalized: CronTask = {
@@ -98,11 +161,17 @@ export class CronService {
       cron: crons[0] ?? '',
       onceAt: isOnce ? Math.round(task.onceAt!) : undefined,
       onceAfter: isOnce ? (task.onceAfter === 'delete' ? 'delete' : 'disable') : undefined,
+      serial: task.serial === true ? true : undefined,
+      stopOnError: task.stopOnError === true ? true : undefined,
+      switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
     };
+    // 多目标绑定归一：合并去重 + 上限后按规范布局回写（sessionId 首位）。
+    this.setBoundSessions(normalized, this.boundSessionIds(task).slice(0, MAX_BOUND_SESSIONS));
     // 已归档会话的定时任务不允许打开调度开关：无论 UI 传入什么，主进程一律
-    // 强制 enabled=false。保留原 pausedByArchive 标记 —— 还原归档时只恢复
-    // 原本因归档而暂停的任务；用户原本就关闭的任务不会被误开。
-    if (normalized.sessionId && this.sessions.isArchived(normalized.sessionId)) {
+    // 强制 enabled=false（批量任务仅当全部绑定会话都归档；部分归档照常）。
+    // 保留原 pausedByArchive 标记 —— 还原归档时只恢复原本因归档而暂停的
+    // 任务；用户原本就关闭的任务不会被误开。
+    if (this.allBoundArchived(normalized)) {
       normalized.enabled = false;
     }
     // 附件先复制出持久副本（任务延迟到未来才触发，原始路径可能已失效）。
@@ -111,13 +180,17 @@ export class CronService {
     const idx = this.tasks.findIndex((t) => t.id === normalized.id);
     if (idx >= 0) this.tasks[idx] = normalized;
     else this.tasks.push({ ...normalized, createdAt: Date.now() });
-    this.persist();
-    return this.list();
+    return normalized;
   }
 
   delete(id: string): CronTask[] {
     this.tasks = this.tasks.filter((t) => t.id !== id);
     this.persist();
+    // 级联删该任务的运行台账（对账随任务生命周期走，不留孤儿记录）。
+    if (this.runs.some((r) => r.taskId === id)) {
+      this.runs = this.runs.filter((r) => r.taskId !== id);
+      this.persistRuns();
+    }
     // 顺带清理该任务在托管目录下的附件副本，避免磁盘泄漏。
     try {
       const dir = this.attachDirFor(id);
@@ -131,7 +204,99 @@ export class CronService {
     return this.list();
   }
 
-  /** 当前正在执行的定时任务数（迁移前置检查用：>0 说明有 cron 正在写数据）。 */
+  /** 源会话当前绑定任务的 id（rail 快照 / 候选实时判定共用）——多绑任务
+   *  任一目标命中即算绑定。 */
+  boundTaskIds(sessionId: string): string[] {
+    return this.tasks.filter((t) => this.boundSessionIds(t).includes(sessionId)).map((t) => t.id);
+  }
+
+  /**
+   * rail 表态的批量迁移：整批同步完成（循环内无 await），Node 单线程下第二个
+   * 并发请求只会看到改写后的状态 —— 先到先得、幂等，不需要额外锁。
+   * 归属校验（合并绑定集含 from）是防多分支竞态的核心条件：任务已被
+   * 别的分支取走就跳过，绝不"从当前持有者手里抢"。
+   * move：只换绑 from → to（多绑任务其余目标保留）+ 用目标会话刷新兜底
+   * 字段（绑定会话将来被删时按目标会话重建无头会话，不会拿旧引擎复活）；
+   * copy：新 id + 附件复制到新任务目录（复制件只绑目标会话），一次性任务
+   * 不复制（同一时刻会双触发，rail 侧已拦，这里兜底）。
+   */
+  migrateToSession(from: string, to: string, mode: 'move' | 'copy', ids: string[]): CronMigrateOutcome {
+    const applied: string[] = [];
+    const skipped: { id: string; reason: CronRailSkipReason }[] = [];
+    const target = this.sessions.list().find((s) => s.id === to);
+    const fallback = target
+      ? {
+          engine: target.engine,
+          cwd: target.cwd,
+          workspaceId: target.workspaceId,
+          modelId: target.modelId || undefined,
+          effort: target.effort,
+        }
+      : {};
+    for (const id of ids) {
+      const task = this.tasks.find((t) => t.id === id);
+      if (!task) {
+        skipped.push({ id, reason: 'missing' });
+        continue;
+      }
+      // 归属校验（多绑合并集）：任务仍绑定源会话才可迁移，绝不"从当前持有者手里抢"。
+      if (!this.boundSessionIds(task).includes(from)) {
+        skipped.push({ id, reason: 'notBound' });
+        continue;
+      }
+      // 执行中的任务不动：run() 的收尾会写回该任务，迁移会让本次执行落到
+      // 旧会话、且一次性任务的自动停用可能落空。
+      if (this.running.has(id)) {
+        skipped.push({ id, reason: 'running' });
+        continue;
+      }
+      if (mode === 'copy') {
+        if (task.onceAt != null) {
+          skipped.push({ id, reason: 'onceCopy' });
+          continue;
+        }
+        const created = this.upsert({
+          ...task,
+          ...fallback,
+          id: '',
+          sessionId: to,
+          sessionIds: undefined, // 复制件只绑目标会话（与单绑 copy 语义一致）
+          lastRunAt: undefined,
+          lastResult: undefined,
+          lastSessionId: undefined,
+          // 归档暂停的任务迁入未归档会话：暂停理由消失，随迁移恢复调度
+          //（目标仍归档时 upsert 会再强制 disabled，无需这里判断）。
+          enabled: task.pausedByArchive ? true : task.enabled,
+          pausedByArchive: undefined,
+        });
+        applied.push(created.id);
+        continue;
+      }
+      // move：只换绑 from → to，多绑任务的其余目标保留（upsert 归一化布局）。
+      const rebound = this.boundSessionIds(task).map((x) => (x === from ? to : x));
+      this.upsert({
+        ...task,
+        ...fallback,
+        sessionId: rebound[0],
+        sessionIds: rebound.slice(1),
+        enabled: task.pausedByArchive ? true : task.enabled,
+        pausedByArchive: undefined,
+      });
+      applied.push(id);
+    }
+    if (applied.length) this.persist();
+    log.info('cron', 'rail act applied', {
+      from,
+      to,
+      mode,
+      applied: applied.length,
+      skipped: skipped.length,
+    });
+    return { applied, skipped };
+  }
+
+  /** 当前正在执行的定时任务数（迁移前置检查用：>0 说明有 cron 正在写数据）。
+   *  多目标 run 全程持有 running 标记（run 收尾才释放），在此口径内。 */
   runningCount(): number {
     return this.running.size;
   }
@@ -144,15 +309,51 @@ export class CronService {
     return () => this.changeListeners.delete(listener);
   }
 
-  /** Manual "run now" from the UI — fires in the background. */
-  runNow(id: string): void {
+  /** 运行台账变更监听（返回取消函数）；run/item 每次状态迁移即触发 ——
+   *  与 onChanged 同模式直推，桌面 IPC 与远程 RPC 各自接线全量推送。 */
+  onRunsChanged(listener: () => void): () => void {
+    this.runsListeners.add(listener);
+    return () => this.runsListeners.delete(listener);
+  }
+
+  /** 运行台账（firedAt 倒序）；taskId 过滤用于任务级对账视图。 */
+  listRuns(taskId?: string): CronRun[] {
+    return taskId ? this.runs.filter((r) => r.taskId === taskId) : [...this.runs];
+  }
+
+  /** 温和取消：仅对 running 的 run 生效 —— 置取消标记 + 未派发项记 canceled；
+   *  串行循环在下个 item 前检查即停；在途回合/已排队 prompt 一律不杀。 */
+  cancelRun(runId: string): void {
+    const runRec = this.runs.find((r) => r.id === runId);
+    if (!runRec || runRec.status !== 'running') return;
+    const ctl = this.runControllers.get(runId);
+    if (!ctl) return; // zombie（重启 reconciled 前无控制器），无从取消
+    ctl.canceled = true;
+    let touched = false;
+    for (const item of runRec.items) {
+      if (item.status !== 'pending') continue;
+      item.status = 'canceled';
+      item.error = L('已取消', 'Canceled');
+      item.endedAt = Date.now();
+      touched = true;
+    }
+    if (touched) {
+      ctl.canceledByUser = true;
+      this.persistRuns();
+    }
+    log.info('cron', 'run cancel requested', { runId, taskId: runRec.taskId, canceled: touched });
+  }
+
+  /** Manual "run now" from the UI — fires in the background.
+   *  onlySessionIds：仅重跑指定目标（多目标任务「重试失败项」入口），产生新 run。 */
+  runNow(id: string, onlySessionIds?: string[]): void {
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error(`unknown cron task: ${id}`);
-    if (task.sessionId && this.sessions.isArchived(task.sessionId)) {
+    if (this.allBoundArchived(task)) {
       throw new Error(L('已归档会话的定时任务已暂停，请先还原归档', 'Scheduled tasks for this archived chat are paused — restore the chat first'));
     }
     // 手动试跑不消耗一次性任务的计划（到点仍会触发），与重复任务语义一致。
-    void this.run(task, { manual: true });
+    void this.run(task, { manual: true, onlySessionIds });
   }
 
   // ---------------------------------------------------------------- private
@@ -164,14 +365,17 @@ export class CronService {
     this.lastMinuteKey = key;
     for (const task of this.tasks) {
       if (!task.enabled || this.running.has(task.id)) continue;
-      // 绑定会话已归档：调度暂停（任务保留，还原会话后由 setSessionArchived 恢复）。
-      if (task.sessionId && this.sessions.isArchived(task.sessionId)) continue;
+      // 绑定会话全部已归档：调度暂停（任务保留，还原会话后由 setSessionArchived
+      // 恢复）；部分归档照常触发，归档目标在 run 内按 item 记 skipped。
+      if (this.allBoundArchived(task)) continue;
       // 一次性任务：到点即触发（含应用关闭错过时刻的补触发），触发一次后
       // 按 onceAfter 停用/删除（见 run 收尾）。
       if (task.onceAt != null) {
         if (now.getTime() >= task.onceAt) void this.run(task);
         continue;
       }
+      // 纯手动任务（无 crons 无 onceAt）：tick 永不触发，只经 runNow。
+      if (!this.effectiveCrons(task).filter(Boolean).length) continue;
       try {
         for (const expr of this.effectiveCrons(task)) {
           if (cronMatches(expr, now)) {
@@ -185,16 +389,31 @@ export class CronService {
     }
   }
 
+  /** 任务对象可能已被 save / rail 迁移替换 —— 写回一律按 id 回查数组里的
+   *  当前对象，避免"执行中被替换"导致收尾写丢（一次性任务会重复触发）。 */
+  private current(task: CronTask): CronTask {
+    return this.tasks.find((t) => t.id === task.id) ?? task;
+  }
+
   /** 任务的触发时间点列表：优先 `crons`，旧任务回落单条 `cron`。 */
   private effectiveCrons(task: CronTask): string[] {
     return task.crons?.length ? task.crons : [task.cron];
   }
 
-  private async run(task: CronTask, opts: { manual?: boolean } = {}): Promise<void> {
+  private async run(task: CronTask, opts: { manual?: boolean; onlySessionIds?: string[] } = {}): Promise<void> {
     if (this.running.has(task.id)) return;
-    // 绑定会话已归档：调度已暂停，兜底跳过任何迟到/手动触发的执行。
-    if (task.sessionId && this.sessions.isArchived(task.sessionId)) {
-      log.warn('cron', 'skipped task bound to archived session', { taskId: task.id, name: task.name, sessionId: task.sessionId });
+    const boundAll = this.boundSessionIds(task);
+    // 绑定会话全部已归档：调度已暂停，兜底跳过任何迟到/手动触发的执行。
+    if (boundAll.length > 0 && boundAll.every((id) => this.sessions.isArchived(id))) {
+      log.warn('cron', 'skipped task bound to archived session', { taskId: task.id, name: task.name, sessions: boundAll.length });
+      return;
+    }
+    // 仅重跑指定目标（失败重试）；过滤后为空 = 无事可做。
+    const bound = opts.onlySessionIds?.length ? boundAll.filter((id) => opts.onlySessionIds!.includes(id)) : boundAll;
+    // 多目标路径：合并后 >1 或任务带 sessionIds 字段（单元素也走台账口径）。
+    const isMulti = bound.length > 1 || (task.sessionIds?.length ?? 0) > 0;
+    if (isMulti && !bound.length) {
+      log.info('cron', 'run skipped: no matching targets', { taskId: task.id, name: task.name });
       return;
     }
     this.running.add(task.id);
@@ -206,6 +425,7 @@ export class CronService {
       effort: task.effort || undefined,
       workspaceId: task.workspaceId || undefined,
       sessionId: task.sessionId || undefined,
+      targets: bound.length || undefined,
       attachments: task.attachments?.length ?? 0,
       cwd: task.cwd,
     });
@@ -216,36 +436,45 @@ export class CronService {
     /** 一次性任务是否已真正消耗（发起 prompt / 插入排队即算，失败也消耗）。 */
     let fired = false;
     try {
+      if (isMulti) {
+        // 多目标批量任务：创建运行台账并行/串行扇出；item 终态、run 收尾、
+        // 结果通知全部在 runMulti 内完成（schedule 触发的消耗在 finally 统一处理）。
+        fired = true;
+        await this.runMulti(task, bound, { manual: opts.manual === true });
+        return;
+      }
       // 会话内定时任务：对话仍在忙碌时插入其排队队列（回合结束自动出队），
       // 空闲时直接在该会话里继续 prompt，沿用其引擎/模型/思考/目录，上下文延续。
-      if (task.sessionId) {
-        if (this.sessions.hasSession(task.sessionId)) {
-          if (this.sessions.isSessionBusy(task.sessionId)) {
+      const singleBound = bound[0];
+      if (singleBound) {
+        if (this.sessions.hasSession(singleBound)) {
+          if (this.sessions.isSessionBusy(singleBound)) {
             // 会话忙碌不再跳过/顺延：插入该会话的排队队列（与用户手打排队
             // 同一 FIFO），当前回合结束后自动出队作为新一轮发送。队列经渲染层
             // outbox 落盘（重启不丢），一次性任务入队即算消耗（fired=true →
             // finally 里按 onceAfter 停用/删除；手动试跑不消耗）。
-            this.sessions.enqueueCron(task.sessionId, task.prompt, task.attachments, task.name);
+            this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name);
             fired = true;
-            task.lastRunAt = Date.now();
-            log.info('cron', 'task queued (session busy)', { taskId: task.id, name: task.name, sessionId: task.sessionId });
+            this.current(task).lastRunAt = Date.now();
+            log.info('cron', 'task queued (session busy)', { taskId: task.id, name: task.name, sessionId: singleBound });
             return;
           }
-          runSessionId = task.sessionId;
+          runSessionId = singleBound;
           fired = true;
           // 定时任务直发不经渲染层 sendPromptTo：绑定的新会话（默认标题）也要
           // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
-          this.autoTitleFirstPrompt(task.sessionId, task.prompt);
-          this.sessions.announceUser(task.sessionId, task.prompt, task.attachments);
-          await this.sessions.prompt(task.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
-          task.lastSessionId = task.sessionId;
-          task.lastResult = 'ok';
-          log.info('cron', 'task completed in session', { taskId: task.id, name: task.name, sessionId: task.sessionId, ms: Date.now() - startTs });
-          this.notifySuccess(task, task.sessionId);
+          this.autoTitleFirstPrompt(singleBound, task.prompt);
+          this.sessions.announceUser(singleBound, task.prompt, task.attachments);
+          await this.sessions.prompt(singleBound, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+          const landed = this.current(task);
+          landed.lastSessionId = singleBound;
+          landed.lastResult = 'ok';
+          log.info('cron', 'task completed in session', { taskId: task.id, name: task.name, sessionId: singleBound, ms: Date.now() - startTs });
+          this.notifySuccess(task, singleBound);
           return;
         }
         // 绑定会话已被删除（正常路径会级联清理，这里是兜底）：降级为独立任务。
-        log.warn('cron', 'bound session gone, falling back to fresh session', { taskId: task.id, sessionId: task.sessionId });
+        log.warn('cron', 'bound session gone, falling back to fresh session', { taskId: task.id, sessionId: singleBound });
       }
       // 独立任务：新建无头会话。
       const meta = await this.sessions.create({
@@ -256,36 +485,438 @@ export class CronService {
         workspaceId: task.workspaceId,
         title: `⏰ ${task.name}`,
       });
-      task.lastSessionId = meta.id;
+      this.current(task).lastSessionId = meta.id;
       runSessionId = meta.id;
       fired = true;
       // Echo the prompt so the session transcript shows what was asked.
       this.sessions.announceUser(meta.id, task.prompt, task.attachments);
       await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
-      task.lastResult = 'ok';
+      this.current(task).lastResult = 'ok';
       log.info('cron', 'task completed', { taskId: task.id, name: task.name, sessionId: meta.id, ms: Date.now() - startTs });
       this.notifySuccess(task, meta.id);
     } catch (err) {
-      task.lastResult = 'error';
+      this.current(task).lastResult = 'error';
       log.error('cron', 'task failed', { taskId: task.id, name: task.name, ms: Date.now() - startTs }, err);
       if (this.settings.get().notifications.error) {
         this.notify(L(`定时任务失败：${task.name}`, `Scheduled task failed: ${task.name}`), err instanceof Error ? err.message : String(err), runSessionId, 'error');
       }
     } finally {
       this.running.delete(task.id);
-      task.lastRunAt = Date.now();
-      // 一次性任务触发一次即终结：按配置自动删除（连带清托管附件副本）
-      // 或自动停用留档；手动试跑（manual）不消耗。
-      if (fired && !opts.manual && task.onceAt != null) {
-        if (task.onceAfter === 'delete') {
-          log.info('cron', 'once task consumed, auto-deleted', { taskId: task.id, name: task.name });
-          this.delete(task.id);
+      // 收尾一律回查当前对象（可能已被 save / rail 迁移替换）：否则一次性任务
+      // 的自动停用会写到被替换掉的旧对象上，迁移后在新会话里再触发一次。
+      const cur = this.current(task);
+      cur.lastRunAt = Date.now();
+      // 一次性任务触发一次即终结：按配置自动删除（连带清托管附件副本与运行
+      // 台账）或自动停用留档；手动试跑（manual）不消耗。多目标 run 完全结束
+      // 后才走到这里（onceAfter 逻辑在 run 收尾之后执行）。
+      if (fired && !opts.manual && cur.onceAt != null) {
+        if (cur.onceAfter === 'delete') {
+          log.info('cron', 'once task consumed, auto-deleted', { taskId: cur.id, name: cur.name });
+          this.delete(cur.id);
           return;
         }
-        task.enabled = false;
-        log.info('cron', 'once task consumed, auto-disabled', { taskId: task.id, name: task.name });
+        cur.enabled = false;
+        log.info('cron', 'once task consumed, auto-disabled', { taskId: cur.id, name: cur.name });
+      } else if (
+        opts.manual &&
+        cur.onceAfter === 'delete' &&
+        cur.onceAt == null &&
+        !this.effectiveCrons(cur).filter(Boolean).length
+      ) {
+        // 纯手动任务 + onceAfter='delete'：手动 run 完全结束后删除任务（级联含台账）。
+        log.info('cron', 'manual once-after-delete task consumed, auto-deleted', { taskId: cur.id, name: cur.name });
+        this.delete(cur.id);
+        return;
       }
       this.persist();
+    }
+  }
+
+  // ------------------------------------------------------------ 多目标批量任务
+
+  /** 多目标 run：创建台账（trigger 按来源 schedule/manual），并行/串行扇出，
+   *  全部 item 终态后 finalizeRun 统一收尾（状态汇聚 + 任务回写 + 通知）。 */
+  private async runMulti(task: CronTask, targets: string[], opts: { manual: boolean }): Promise<void> {
+    const runRec: CronRun = {
+      id: randomUUID(),
+      taskId: task.id,
+      firedAt: Date.now(),
+      trigger: opts.manual ? 'manual' : 'schedule',
+      status: 'running',
+      items: targets.map((sessionId) => ({ sessionId, status: 'pending' as const })),
+    };
+    const ctl: RunController = { canceled: false, canceledByUser: false };
+    this.runControllers.set(runRec.id, ctl);
+    this.runs.unshift(runRec);
+    if (this.runs.length > RUNS_CAP) this.runs.length = RUNS_CAP;
+    this.persistRuns();
+    log.info('cron', 'multi-target run started', {
+      taskId: task.id,
+      runId: runRec.id,
+      targets: targets.length,
+      mode: task.serial ? 'serial' : 'parallel',
+      switchEngine: task.switchEngine,
+      trigger: runRec.trigger,
+    });
+    // switchEngine 的可用性探测整个 run 只做一次（CLI 版本探测有进程开销）。
+    let engineProbe: Promise<boolean> | undefined;
+    const ensureEngineUsable = (): Promise<boolean> => {
+      if (!engineProbe) engineProbe = this.probeEngineUsable(task.switchEngine!);
+      return engineProbe;
+    };
+    try {
+      if (task.serial) await this.runItemsSerial(task, runRec, ctl, ensureEngineUsable);
+      else await this.runItemsParallel(task, runRec, ctl, ensureEngineUsable);
+    } finally {
+      this.runControllers.delete(runRec.id);
+    }
+    this.finalizeRun(task, runRec, ctl);
+    log.info('cron', 'multi-target run finished', {
+      taskId: task.id,
+      runId: runRec.id,
+      status: runRec.status,
+      done: runRec.items.filter((i) => i.status === 'done').length,
+      total: runRec.items.length,
+      ms: Date.now() - runRec.firedAt,
+    });
+  }
+
+  /** 并行：所有 item 立即进入派发（沿用单绑逻辑：空闲直发，busy 排队）。 */
+  private async runItemsParallel(
+    task: CronTask,
+    runRec: CronRun,
+    ctl: RunController,
+    ensureEngineUsable: () => Promise<boolean>,
+  ): Promise<void> {
+    await Promise.all(runRec.items.map((item) => this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable)));
+  }
+
+  private async runItemParallel(
+    task: CronTask,
+    runRec: CronRun,
+    item: CronRunItem,
+    ctl: RunController,
+    ensureEngineUsable: () => Promise<boolean>,
+  ): Promise<void> {
+    try {
+      if (ctl.canceled) {
+        ctl.canceledByUser = true;
+        this.setItem(runRec, item, 'canceled', { error: L('已取消', 'Canceled') });
+        return;
+      }
+      if (!this.sessions.hasSession(item.sessionId)) {
+        this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
+        return;
+      }
+      if (this.sessions.isArchived(item.sessionId)) {
+        this.setItem(runRec, item, 'skipped', { error: L('会话已归档', 'Session archived') });
+        return;
+      }
+      // switchEngine：并行模式开工即 fork（无 lazy 必要），绑定同步替换。
+      if (task.switchEngine && !(await this.switchTargetEngine(task, runRec, item, ensureEngineUsable))) return;
+      // fork 等待期间用户可能已取消（cancelRun 已把本项记 canceled）——派发前
+      // 复查，保证「未派发项取消」不被后续状态覆盖。
+      if (ctl.canceled || item.status === 'canceled') {
+        if (item.status !== 'canceled') this.setItem(runRec, item, 'canceled', { error: L('已取消', 'Canceled') });
+        if (ctl.canceled) ctl.canceledByUser = true;
+        return;
+      }
+      if (this.sessions.isSessionBusy(item.sessionId)) {
+        // 沿用单绑逻辑：busy 插入排队队列（回合结束自动出队）；排队的 item 记
+        // dispatching，终态靠订阅该会话排队回合的收尾回填（不杀不抢）。
+        this.sessions.enqueueCron(item.sessionId, task.prompt, task.attachments, task.name);
+        this.setItem(runRec, item, 'dispatching', { startedAt: Date.now() });
+        log.info('cron', 'run item queued (session busy)', { taskId: task.id, runId: runRec.id, sessionId: item.sessionId });
+        const outcome = await this.awaitQueuedTurn(item.sessionId, IDLE_WAIT_TIMEOUT_MS);
+        if (outcome.ok) this.setItem(runRec, item, 'done');
+        else this.setItem(runRec, item, 'error', { error: outcome.error });
+        return;
+      }
+      await this.dispatchToSession(task, runRec, item);
+    } catch (err) {
+      this.setItem(runRec, item, 'error', { error: errMsg(err) });
+    }
+  }
+
+  /** 串行：for..of 逐 item —— 先等目标空闲 → lazy fork（switchEngine 且引擎
+   *  不同才此刻 fork）→ 派发 await prompt → 记终态 → 下一个。stopOnError
+   *  遇 error 把剩余 pending 记 canceled 收尾。 */
+  private async runItemsSerial(
+    task: CronTask,
+    runRec: CronRun,
+    ctl: RunController,
+    ensureEngineUsable: () => Promise<boolean>,
+  ): Promise<void> {
+    for (const item of runRec.items) {
+      // 已被前序 stopOnError 中止 / cancelRun 落定的项直接跳过（经函数取值判定，
+      // 不让 TS 把 item.status 收窄成 'pending'——本轮内 setItem 还会迁移它）。
+      if (!isPending(item)) continue;
+      // 用户取消：下个 item 前检查即停（在途回合不杀，温和取消）。
+      if (ctl.canceled) {
+        ctl.canceledByUser = true;
+        this.setItem(runRec, item, 'canceled', { error: L('已取消', 'Canceled') });
+        continue;
+      }
+      try {
+        if (!this.sessions.hasSession(item.sessionId)) {
+          this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
+          continue;
+        }
+        if (this.sessions.isArchived(item.sessionId)) {
+          this.setItem(runRec, item, 'skipped', { error: L('会话已归档', 'Session archived') });
+          continue;
+        }
+        // 先等目标空闲（absolute 上限 60 分钟；超时记 error，按 stopOnError
+        // 决定跳过继续还是中止剩余）。
+        const wait = await this.waitForSessionIdle(item.sessionId, IDLE_WAIT_TIMEOUT_MS, () => ctl.canceled);
+        if (wait === 'canceled') {
+          ctl.canceledByUser = true;
+          this.setItem(runRec, item, 'canceled', { error: L('已取消', 'Canceled') });
+          continue;
+        }
+        if (wait === 'gone') {
+          this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
+          continue;
+        }
+        if (wait === 'archived') {
+          this.setItem(runRec, item, 'skipped', { error: L('会话已归档', 'Session archived') });
+          continue;
+        }
+        if (wait === 'timeout') {
+          this.setItem(runRec, item, 'error', { error: L('等待会话空闲超时', 'Timed out waiting for the session to become idle') });
+          if (task.stopOnError) this.cancelRemaining(runRec);
+          continue;
+        }
+        // lazy fork：目标引擎与 switchEngine 不同此刻才切（空白会话原地换引擎
+        // = 同 id，绑定无需替换）。
+        if (task.switchEngine && !(await this.switchTargetEngine(task, runRec, item, ensureEngineUsable))) {
+          if (task.stopOnError && item.status === 'error') this.cancelRemaining(runRec);
+          continue;
+        }
+        // 等待/fork 期间用户可能已取消 —— 派发前复查（不覆盖已记的 canceled；
+        // stopOnError 中止的项不算用户取消，run 收尾按成败分布计）。
+        if (ctl.canceled || item.status === 'canceled') {
+          if (item.status !== 'canceled') this.setItem(runRec, item, 'canceled', { error: L('已取消', 'Canceled') });
+          if (ctl.canceled) ctl.canceledByUser = true;
+          continue;
+        }
+        await this.dispatchToSession(task, runRec, item);
+      } catch (err) {
+        this.setItem(runRec, item, 'error', { error: errMsg(err) });
+      }
+      if (item.status === 'error' && task.stopOnError) this.cancelRemaining(runRec);
+    }
+  }
+
+  /** 空闲直发：announceUser + prompt(origin 'auto')；与单绑路径同口径。 */
+  private async dispatchToSession(task: CronTask, runRec: CronRun, item: CronRunItem): Promise<void> {
+    this.setItem(runRec, item, 'running', { startedAt: Date.now() });
+    this.autoTitleFirstPrompt(item.sessionId, task.prompt);
+    this.sessions.announceUser(item.sessionId, task.prompt, task.attachments);
+    await this.sessions.prompt(item.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+    this.setItem(runRec, item, 'done');
+    log.info('cron', 'run item completed', { taskId: task.id, runId: runRec.id, sessionId: item.sessionId });
+  }
+
+  /** switchEngine 时把目标切到指定引擎。引擎不可用/fork 失败记 error 返回
+   *  false；fork 产出新会话（非原地）时 item 记录 originSessionId 并把任务
+   *  绑定里的旧 id 原子替换为新 id（persist，自动迁移不走 rail 表态）。 */
+  private async switchTargetEngine(
+    task: CronTask,
+    runRec: CronRun,
+    item: CronRunItem,
+    ensureEngineUsable: () => Promise<boolean>,
+  ): Promise<boolean> {
+    const target = task.switchEngine!;
+    const meta = this.sessions.list().find((m) => m.id === item.sessionId);
+    if (!meta) {
+      this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
+      return false;
+    }
+    if (meta.engine === target) {
+      if (task.modelId && meta.modelId !== task.modelId) {
+        try {
+          await this.sessions.setModel(item.sessionId, task.modelId);
+        } catch (err) {
+          log.warn('cron', 'failed to set model on existing session', { sessionId: item.sessionId, modelId: task.modelId, err });
+        }
+      }
+      return true;
+    }
+    if (!(await ensureEngineUsable())) {
+      this.setItem(runRec, item, 'error', { error: L(`引擎不可用：${ENGINE_LABELS[target]}`, `Engine unavailable: ${ENGINE_LABELS[target]}`) });
+      return false;
+    }
+    try {
+      const created = await this.sessions.forkToEngine(item.sessionId, target, {
+        modelId: task.modelId || undefined,
+        effort: task.effort || undefined,
+      });
+      if (created.id !== item.sessionId) {
+        const from = item.sessionId;
+        item.originSessionId = from;
+        item.sessionId = created.id;
+        const cur = this.current(task);
+        this.setBoundSessions(cur, this.boundSessionIds(cur).map((x) => (x === from ? created.id : x)));
+        this.persist();
+        this.persistRuns();
+        log.info('cron', 'run item forked to engine', { taskId: task.id, runId: runRec.id, from, to: created.id, engine: target });
+      }
+      return true;
+    } catch (err) {
+      this.setItem(runRec, item, 'error', { error: errMsg(err) });
+      return false;
+    }
+  }
+
+  /** 串行模式等待目标会话空闲：订阅引擎事件即时唤醒 + 轮询兜底（删除/归档
+   *  等无事件变化也能收敛），absolute 上限到点记 timeout。 */
+  private waitForSessionIdle(
+    sessionId: string,
+    timeoutMs: number,
+    isCanceled: () => boolean,
+  ): Promise<'idle' | 'timeout' | 'gone' | 'archived' | 'canceled'> {
+    type WaitResult = 'idle' | 'timeout' | 'gone' | 'archived' | 'canceled';
+    return new Promise<WaitResult>((resolve) => {
+      let done = false;
+      let unsubscribe: (() => void) | undefined;
+      let poll: NodeJS.Timeout | undefined;
+      let deadline: NodeJS.Timeout | undefined;
+      const finish = (r: WaitResult): void => {
+        if (done) return;
+        done = true;
+        unsubscribe?.();
+        if (poll) clearInterval(poll);
+        if (deadline) clearTimeout(deadline);
+        resolve(r);
+      };
+      const check = (): void => {
+        if (done) return;
+        if (isCanceled()) return finish('canceled');
+        if (!this.sessions.hasSession(sessionId)) return finish('gone');
+        if (this.sessions.isArchived(sessionId)) return finish('archived');
+        if (!this.sessions.isSessionBusy(sessionId)) return finish('idle');
+      };
+      check();
+      if (done) return;
+      unsubscribe = this.sessions.subscribe(sessionId, check);
+      poll = setInterval(check, 1000);
+      poll.unref?.();
+      deadline = setTimeout(() => finish('timeout'), timeoutMs);
+      deadline.unref?.();
+    });
+  }
+
+  /** 并行 busy 排队项的终态回填：enqueueCron 无 promise 可等 —— 订阅该会话
+   *  引擎事件，当前在途回合结束后启动的下一个回合（FIFO 出队大概率即本次
+   *  排队的 prompt；用户队列前有其它消息时只是记账略早，不杀不抢）收尾即
+   *  终态；会话删除/超时兜底记 error。 */
+  private awaitQueuedTurn(sessionId: string, timeoutMs: number): Promise<{ ok: boolean; error?: string }> {
+    return new Promise((resolve) => {
+      let sawStarted = false;
+      let done = false;
+      let unsubscribe: (() => void) | undefined;
+      let poll: NodeJS.Timeout | undefined;
+      let deadline: NodeJS.Timeout | undefined;
+      const finish = (r: { ok: boolean; error?: string }): void => {
+        if (done) return;
+        done = true;
+        unsubscribe?.();
+        if (poll) clearInterval(poll);
+        if (deadline) clearTimeout(deadline);
+        resolve(r);
+      };
+      unsubscribe = this.sessions.subscribe(sessionId, (event) => {
+        if (event.type === 'turn.started') {
+          sawStarted = true;
+        } else if (event.type === 'turn.ended' && sawStarted) {
+          if (event.stopReason === 'error') finish({ ok: false, error: L('回合出错', 'Turn failed') });
+          else if (event.stopReason === 'interrupted') finish({ ok: false, error: L('回合被打断', 'Turn interrupted') });
+          else finish({ ok: true });
+        }
+      });
+      poll = setInterval(() => {
+        if (!this.sessions.hasSession(sessionId)) finish({ ok: false, error: L('会话已删除', 'Session deleted') });
+      }, 2000);
+      poll.unref?.();
+      deadline = setTimeout(() => finish({ ok: false, error: L('等待排队回合完成超时', 'Timed out waiting for the queued turn') }), timeoutMs);
+      deadline.unref?.();
+    });
+  }
+
+  /** stopOnError 中止：剩余 pending 记 canceled（非用户取消 —— run 收尾按
+   *  成功/失败分布计 partial/error，不计 canceledByUser）。 */
+  private cancelRemaining(runRec: CronRun): void {
+    for (const rest of runRec.items) {
+      if (rest.status === 'pending') {
+        this.setItem(runRec, rest, 'canceled', { error: L('前序目标失败，已中止', 'Aborted after an earlier target failed') });
+      }
+    }
+  }
+
+  /** item 状态迁移：每次迁移即 persist + 触发 runsChanged 广播（IPC + 远程）。 */
+  private setItem(runRec: CronRun, item: CronRunItem, status: CronRunItem['status'], extra?: { error?: string; startedAt?: number }): void {
+    item.status = status;
+    if (extra?.error !== undefined) item.error = extra.error;
+    if (extra?.startedAt !== undefined) item.startedAt = extra.startedAt;
+    if (status === 'done' || status === 'error' || status === 'skipped' || status === 'canceled') item.endedAt = Date.now();
+    this.persistRuns();
+  }
+
+  /** run 收尾：全部 item 终态后算 run.status（全 done→done；有成功有失败→
+   *  partial；无成功→error；用户取消→canceled），写 endedAt，回写任务
+   *  lastRunAt/lastResult（done→ok，其余→error）/lastSessionId（首个 done
+   *  item，没有则首个 item），落盘 + 通知（成功 kind cron / 失败 kind
+   *  error，文案带 N/M 成功摘要）。 */
+  private finalizeRun(task: CronTask, runRec: CronRun, ctl: RunController): void {
+    const items = runRec.items;
+    const doneCount = items.filter((i) => i.status === 'done').length;
+    if (ctl.canceledByUser) runRec.status = 'canceled';
+    else if (doneCount === items.length) runRec.status = 'done';
+    else if (doneCount > 0) runRec.status = 'partial';
+    else runRec.status = 'error';
+    runRec.endedAt = Date.now();
+    const cur = this.current(task);
+    cur.lastResult = runRec.status === 'done' ? 'ok' : 'error';
+    cur.lastSessionId = (items.find((i) => i.status === 'done') ?? items[0])?.sessionId;
+    this.persistRuns();
+    this.persist();
+    const total = items.length;
+    const body = L(`${doneCount}/${total} 个目标成功`, `${doneCount}/${total} targets succeeded`);
+    if (runRec.status === 'done') {
+      if (this.settings.get().notifications.taskComplete) {
+        this.notify(L(`定时任务完成：${cur.name}`, `Scheduled task done: ${cur.name}`), body, cur.lastSessionId, 'cron');
+      }
+    } else if (this.settings.get().notifications.error) {
+      this.notify(L(`定时任务失败：${cur.name}`, `Scheduled task failed: ${cur.name}`), body, cur.lastSessionId, 'error');
+    }
+  }
+
+  /** switchEngine 目标引擎可用性探测（与渲染层 engineAvailability 同口径）。
+   *  save 不拦（引擎可能后装）；探测本身异常按可用放行 —— 让 prompt 的真实
+   *  错误落到 item 上，而不是探测失败把 run 搞崩。 */
+  private async probeEngineUsable(engine: EngineId): Promise<boolean> {
+    try {
+      const s = this.settings.get();
+      const snap = await readEngineConfigs({ claudeCliPath: s.claudeCliPath, dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir });
+      switch (engine) {
+        case 'kimi':
+          return snap.kimi.exists;
+        case 'codex':
+          return snap.codex.exists;
+        case 'opencode':
+          return snap.opencode.installed;
+        case 'omp':
+          return snap.omp.installed;
+        case 'antigravity':
+          return snap.antigravity.installed;
+        case 'claude':
+          return snap.claude.installed;
+        case 'dsh':
+          return !!s.dshEnabled && snap.dsh.installed;
+      }
+    } catch {
+      return true;
     }
   }
 
@@ -324,20 +955,21 @@ export class CronService {
       .catch(() => applyFallback());
   }
 
-  /** 会话归档/还原时暂停/恢复其绑定任务的调度。
-   *  只停用归档前 enabled 的任务并标记 pausedByArchive；还原时只恢复这些任务，
-   *  用户原本就关闭的任务保持关闭。 */
+  /** 会话归档/还原时暂停/恢复其绑定任务的调度（多绑合并集命中）。
+   *  批量任务仅当全部绑定会话都归档才暂停；部分归档照常触发（归档目标在
+   *  run 内按 item 记 skipped）。只停用归档前 enabled 的任务并标记
+   *  pausedByArchive；还原时只恢复这些任务，用户原本就关闭的任务保持关闭。 */
   setSessionArchived(sessionId: string, archived: boolean): void {
     let changed = false;
     for (const task of this.tasks) {
-      if (task.sessionId !== sessionId) continue;
+      if (!this.boundSessionIds(task).includes(sessionId)) continue;
       if (archived) {
-        if (task.enabled) {
+        if (task.enabled && this.allBoundArchived(task)) {
           task.enabled = false;
           task.pausedByArchive = true;
           changed = true;
         }
-      } else if (task.pausedByArchive) {
+      } else if (task.pausedByArchive && !this.allBoundArchived(task)) {
         task.enabled = true;
         task.pausedByArchive = false;
         changed = true;
@@ -349,14 +981,36 @@ export class CronService {
     }
   }
 
-  /** 删除某会话时级联清理其绑定的定时任务（避免孤儿任务向已删会话里发）。 */
+  /** 删除某会话时级联清理其绑定的定时任务（避免孤儿任务向已删会话里发）。
+   *  多绑任务只摘除该绑定，剩余目标继续；最后一个绑定被摘除时任务随之删除
+   *  （与单绑级联语义一致），其运行台账随任务级联清除。 */
   deleteBySession(sessionId: string): void {
-    const before = this.tasks.length;
-    this.tasks = this.tasks.filter((t) => t.sessionId !== sessionId);
-    if (this.tasks.length !== before) {
-      this.persist();
-      log.info('cron', 'removed tasks of deleted session', { sessionId, removed: before - this.tasks.length });
+    const removed: string[] = [];
+    let rebound = 0;
+    const kept: CronTask[] = [];
+    for (const task of this.tasks) {
+      const bound = this.boundSessionIds(task);
+      if (!bound.includes(sessionId)) {
+        kept.push(task);
+        continue;
+      }
+      const rest = bound.filter((id) => id !== sessionId);
+      if (!rest.length) {
+        removed.push(task.id);
+        continue;
+      }
+      this.setBoundSessions(task, rest);
+      rebound++;
+      kept.push(task);
     }
+    if (!removed.length && !rebound) return;
+    this.tasks = kept;
+    this.persist();
+    if (removed.length && this.runs.some((r) => removed.includes(r.taskId))) {
+      this.runs = this.runs.filter((r) => !removed.includes(r.taskId));
+      this.persistRuns();
+    }
+    log.info('cron', 'removed tasks of deleted session', { sessionId, removed: removed.length, rebound });
   }
 
   private notifySuccess(task: CronTask, sessionId: string): void {
@@ -441,6 +1095,10 @@ export class CronService {
     return join(app.getPath('userData'), 'cron-tasks.json');
   }
 
+  private get runsFile(): string {
+    return join(app.getPath('userData'), 'cron-runs.json');
+  }
+
   private persist(): void {
     try {
       writeFileSync(this.file, JSON.stringify(this.tasks, null, 2), 'utf8');
@@ -456,6 +1114,22 @@ export class CronService {
     }
   }
 
+  /** 台账落盘（与 cron-tasks.json 同模式全量重写）+ 触发 runsChanged 广播。 */
+  private persistRuns(): void {
+    try {
+      writeFileSync(this.runsFile, JSON.stringify(this.runs, null, 2), 'utf8');
+    } catch (err) {
+      log.error('cron', 'runs persist failed', { file: this.runsFile }, err);
+    }
+    for (const listener of this.runsListeners) {
+      try {
+        listener();
+      } catch (err) {
+        log.warn('cron', 'runs listener failed', undefined, err);
+      }
+    }
+  }
+
   private load(): void {
     try {
       if (!existsSync(this.file)) return;
@@ -464,4 +1138,45 @@ export class CronService {
       log.error('cron', 'load failed', { file: this.file }, err);
     }
   }
+
+  /** 台账加载：zombie 自愈 —— 上次退出时仍 running 的 run（在途回合随进程
+   *  消失，不可能再收尾）按中断记 error，非终态 item 一并记 error。 */
+  private loadRuns(): void {
+    try {
+      if (!existsSync(this.runsFile)) return;
+      const parsed = JSON.parse(readFileSync(this.runsFile, 'utf8')) as CronRun[];
+      if (!Array.isArray(parsed)) return;
+      let reconciled = 0;
+      for (const runRec of parsed) {
+        if (runRec.status !== 'running') continue;
+        for (const item of runRec.items) {
+          if (item.status === 'pending' || item.status === 'dispatching' || item.status === 'running') {
+            item.status = 'error';
+            item.error = L('应用退出中断', 'Interrupted by app exit');
+          }
+        }
+        runRec.status = 'error';
+        runRec.endedAt = Date.now();
+        reconciled++;
+      }
+      this.runs = parsed.slice(0, RUNS_CAP);
+      if (reconciled) {
+        log.info('cron', 'reconciled interrupted runs on startup', { reconciled });
+        this.persistRuns();
+      }
+    } catch (err) {
+      log.error('cron', 'runs load failed', { file: this.runsFile }, err);
+    }
+  }
+}
+
+/** 台账失败/跳过原因摘要（不堆栈）。 */
+function errMsg(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 200);
+}
+
+/** item 是否仍待派发（函数判定避免 TS 控制流收窄 status——循环体内 setItem
+ *  会把它迁移到其它状态）。 */
+function isPending(item: CronRunItem): boolean {
+  return item.status === 'pending';
 }

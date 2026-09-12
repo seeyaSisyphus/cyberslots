@@ -40,6 +40,7 @@ import { cleanGoalObjective } from '@shared/goal';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
+import { formatCompactionTitle } from '../compactionFormat';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import type { KapServerHost, KapServerInfo } from './KapServerHost';
@@ -1426,13 +1427,17 @@ export class KimiKapAdapter implements EngineAdapter {
       }
       case 'compaction.completed': {
         const r = (p.result ?? {}) as Json;
+        const before = Number(r.tokensBefore ?? 0);
+        const after = Number(r.tokensAfter ?? 0);
+        const size = this.lastCtx?.size;
         if (this.compactTurn !== undefined) {
           // 同 id 合并刷新「正在压缩…」行 — 见 compaction.started 的 transcript 注释。
+          const t = formatCompactionTitle(before, after, size, false);
           this.emit({
             type: 'tool.upsert',
             turnId: this.compactTurn,
             toolCallId: 'kap-compact-turn',
-            title: `${L('上下文压缩完成：', 'Context compaction finished: ')}${fmtTokens(Number(r.tokensBefore ?? 0))} → ${fmtTokens(Number(r.tokensAfter ?? 0))} tokens`,
+            title: L(t.zh, t.en),
             toolKind: 'other',
             status: 'completed',
           });
@@ -1443,11 +1448,12 @@ export class KimiKapAdapter implements EngineAdapter {
           // 引擎内部压缩（活跃回合内发生，无合成回合）：完成态工具行提示 ——
           // completed 不进 trackTurnText 重置分支，赛马 transcript 无损；
           // 进行中状态不发（in_progress 会触发重置）。
+          const t = formatCompactionTitle(before, after, size, true);
           this.emit({
             type: 'tool.upsert',
             turnId: this.turnId,
             toolCallId: 'kap-compact-' + String(this.turnId),
-            title: `${L('已自动压缩上下文：', 'Context auto-compacted: ')}${fmtTokens(Number(r.tokensBefore ?? 0))} → ${fmtTokens(Number(r.tokensAfter ?? 0))} tokens`,
+            title: L(t.zh, t.en),
             toolKind: 'other',
             status: 'completed',
           });

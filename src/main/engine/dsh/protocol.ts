@@ -2,11 +2,12 @@
  * dsh protocol — DSH（deepseek-harness）web 协议的全部 wire 知识。
  *
  * 唯一了解「线上字节长什么样」的模块；adapter/host 只面对归一化后的
- * DshNormalizedEvent。DSH 未来版本变动时只改这里。协议 SSOT = 0.1.2-alpha.1
- * 实读（apiproxy 已移除）：packages/client/connection（HTTP 桥 + 认证 +
- * 信任栅栏）、packages/api/gateway（/api/remote.mux 流复用 + $events 转发）、
- * packages/api/session-controller（session/* Remote、follow 帧、目录投影）、
- * packages/interaction/{commands,user-approval,user-questions}（命令与瀑布应答）。
+ * DshNormalizedEvent。DSH 未来版本变动时只改这里。协议 SSOT = 0.1.5-rc.2
+ * 实读（0.1.3-alpha.1 起的事件面）：packages/client/connection（HTTP 桥 +
+ * 认证 + 信任栅栏）、packages/api/gateway（/api/remote.mux 流复用 + $events
+ * 转发）、packages/api/session-controller（session/* Remote、follow 帧、目录
+ * 投影、进程内 assistant-stream 帧）、packages/interaction/{commands,
+ * user-approval,user-questions}（命令与瀑布应答）。
  *
  * - 认证（0.1.2 起强制，loopback 也不例外）：启动行 `dsh web:
  *   http://127.0.0.1:<port>/?token=<t>` 是官方就绪信号（Loader 全量落位后才
@@ -18,14 +19,16 @@
  *   body = client-request `{type:'client-request', rpcId, method:<必须等于 URL
  *   端点>, payload:{args:{...}}}`（payload 必须恰好一个 args 键；args 内字段名 =
  *   方法参数名 —— session/* 是单个 request 参数，commands/execute 是
- *   agentId/line/images）。响应恒 200 + server-response `{type:'server-response',
+ *   agentId/line/submittedAttachments）。响应恒 200 + server-response `{type:'server-response',
  *   rpcId, result:{ok:true, value?}|{ok:false, error:{code,message}}}`（void 结果
  *   无 value 键；404 未认领端点 / 415 非 JSON / 400 非 JSON body 只描述载体）。
+ *   业务错误码 0.1.3 起全部命名空间化（斜杠形：session/conflict、
+ *   agent-preset/conflict、gateway/arguments-invalid…），连字符旧形已被取代。
  * - 事件流：单条 WS `/api/remote.mux` 多路复用逻辑流。上行 `{type:'open',
  *   streamId, endpoint, payload}` / `{type:'cancel', streamId}`（exact-keys
  *   校验，非法帧 1008 关断）；下行 `{type:'item', streamId, value}` /
  *   `{type:'error', streamId, error:{code,message}}` / `{type:'end', streamId}`。
- *   服务端 30s ping 心跳（ws 库自动回 pong）。断线 = 物理重连后重开全部逻辑流。
+ *   服务端默认 2s ping 心跳（gateway 的 websocketHeartbeatIntervalMs 可调；ws 库自动回 pong）。断线 = 物理重连后重开全部逻辑流。
  * - $events 逻辑流（endpoint '$events'，payload {args:{}}）= 宿主级广播 + 可应答
  *   瀑布，item.value 四型：ready `{type:'ready', clientId, host:{home}}`（每代
  *   首张，clientId 绑定本代全部应答）/ emit `{type:'emit', event, args}`（目录
@@ -40,12 +43,24 @@
  *   custom?}]}）| {kind:'next'} | {kind:'rejected', error:{name, message, code?}}
  *   （整批取消提问用）。回执 = 普通 server-response；迟到/重复应答服务端幂等无视。
  * - 会话事件流：逻辑流 session/follow，payload {args:{request:{address:
- *   {kind:'session', sessionId}}}}。首帧 snapshot `{type:'snapshot', header,
- *   cursor, records, hasMore, projections}`（records = 最近窗口历史，chunk 连续段
- *   打包为 chunkrow/* 行；projections.values.modelSelection = {lastUsed, next}
- *   是模型路由投影），随后 `{type:'event', event:{type, seq, time, data}}` 从
- *   cursor+1 起无缝续传（seq 跳号服务端直接断流）。重连重开后用快照按 seq 去重
- *   补齐断档。
+ *   {kind:'session', sessionId}, assistantStream:true}}}}（assistantStream 是
+ *   实时增量开关，缺省只下发 step 级 settlement）。首帧 snapshot
+ *   `{type:'snapshot', header, cursor, records, hasMore, projections,
+ *   assistantStream?}`（records = 逐条原始事件，不再有打包行；
+ *   projections.values.modelSelection = {lastUsed, next} 是模型路由投影；
+ *   assistantStream = 进程内活跃 attempt 的紧凑基线 {revision,
+ *   activeAttempt?}），随后 `{type:'event', event:{type, seq, time, data}}`
+ *   与 `{type:'assistant-stream', frame}` 按观察顺序无缝续传（seq 跳号服务端
+ *   直接断流）。重连重开后耐久事件按 seq 去重补档，实时文本拿基线紧凑 stream
+ *   做前缀比对只补缺口。
+ * - 实时增量：assistant-stream 帧是进程内瞬态、无 seq、不落盘 ——
+ *   start `{attemptId, revision, startedAfterSeq, turn, step}` / chunk
+ *   `{attemptId, revision, index, time, chunk:StreamChunk}` / end
+ *   `{attemptId, revision, index, outcome:{kind:'committed', eventType, seq} |
+ *   {kind:'abandoned'}}`。0.1.3 起持久日志不再有 assistant/chunk：每个模型
+ *   attempt 只落一条 assistant/message（成功/中断，message + 内嵌紧凑 stream +
+ *   usage）或 assistant/attempt（失败/取消/重试，日志-only 无 surface），
+ *   settlement 先于 committed end 帧追加。
  * - session/prompt 必带客户端铸造的 requestId（落库为 user/message 的
  *   source.rpcId —— steer 确认凭据）；rc.1 的 prompt 斜杠拦截宿主端已删（'/'
  *   开头文本现在直接发给模型），/permission 等仍走 commands/execute Remote
@@ -55,6 +70,9 @@
  *   （= session/modelCatalog，{default, routableProviders, groups, failures}）、
  *   /api/events.mux、/api/events.host、/api/respond、tool 事件的帧级 view 槽
  *   （ToolEventView 取消，官方 UI 改为按原始事件客户端侧派生卡片）。
+ * - 0.1.3 起再移除：assistant/chunk 持久事件（并入 assistant/message 的内嵌
+ *   stream 与 assistant-stream 实时帧）、chunkrow/* 历史打包行、tool 事件的
+ *   tool/code-dispatch* 命名（→ tool/ptc-dispatch*）。
  *
  * 宽容解析约定：未知字段跳过、缺字段给默认、未知帧/事件/chunk 类型归一为
  * {kind:'unknown'}、整体解析失败返回 null —— 调用方（host/adapter）据此记
@@ -146,9 +164,9 @@ export function buildStreamCancel(streamId: string): string {
 /** $events 开流载荷（REMOTE_EVENT_STREAM_PAYLOAD）。 */
 export const DSH_EVENTS_OPEN_PAYLOAD: Record<string, unknown> = { args: {} };
 
-/** session/follow 开流载荷。 */
+/** session/follow 开流载荷（assistantStream:true 打开进程内实时增量帧面）。 */
 export function followOpenPayload(sessionId: string): Record<string, unknown> {
-  return { args: { request: { address: { kind: 'session', sessionId } } } };
+  return { args: { request: { address: { kind: 'session', sessionId }, assistantStream: true } } };
 }
 
 /** 下行流帧（parseStreamMessage 的宽容读取面）。 */
@@ -217,23 +235,33 @@ export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | '
 
 /**
  * 归一化内部事件 — adapter 唯一面对的事件类型。会话日志事件（follow 流）带
- * seq（断线重连后按 seq 去重补档）；$events 瀑布/广播事件无 seq。
+ * seq（断线重连后按 seq 去重补档）；$events 瀑布/广播与实时 assistant-stream
+ * 帧无 seq（后者靠 attemptId 与前缀比对补档）。
  */
 export type DshNormalizedEvent =
-  /** follow 流首帧：最近窗口历史（已解包 chunkrow、过滤已知静默类型，各携 seq）
+  /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）。 */
   | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
-  | { kind: 'textDelta'; sessionId: string; text: string; seq?: number }
-  | { kind: 'thinkingDelta'; sessionId: string; text: string; seq?: number }
+  /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
+  | { kind: 'textDelta'; sessionId: string; text: string; attemptId?: string; seq?: number }
+  /** 实时思考增量（同上）。 */
+  | { kind: 'thinkingDelta'; sessionId: string; text: string; attemptId?: string; seq?: number }
+  /** follow 快照的进程内 attempt 基线（紧凑 stream 展开后的正文/思考全文；
+   *  无活跃 attempt = 无 attemptId）。 */
+  | { kind: 'assistantBaseline'; sessionId: string; attemptId?: string; text: string; thinking: string }
+  /** step 级 settlement（assistant/message）：正文/思考全文 + usage ——
+   *  实时帧曾丢档时由 adapter 按前缀比对补缺口、补 usage。 */
+  | { kind: 'assistantSettled'; sessionId: string; turn: number; step: number; text: string; thinking: string; usage?: DshTokenUsage; seq?: number }
   /** 用户消息落库回声（source.rpcId = prompt/steer 的 requestId — steer 确认用）。 */
   | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; seq?: number }
   /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
   | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number }
-  /** meta = 工具自报 presentationMeta（minimal preset 的 bash/editor 均未声明，防御性透传）。 */
+  /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。 */
   | { kind: 'toolResult'; sessionId: string; callId: string; isError: boolean; text: string; meta?: unknown; seq?: number }
-  /** 一次真实 API 调用的 token 计量（assistant/chunk 的 usage chunk）。 */
+  /** 一次真实 API 调用的 token 计量（assistant-stream 的 usage chunk；
+   *  settlement 兜底走 assistantSettled.usage，二者互斥由 adapter 判重）。 */
   | { kind: 'usage'; sessionId: string; usage: DshTokenUsage; seq?: number }
   /** 路由元数据（request/context：provider/model/contextWindow，变化时才记）。 */
   | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number }
@@ -254,21 +282,25 @@ export type DshNormalizedEvent =
 
 /**
  * 已知且刻意静默的会话事件类型（SessionEventMap 中本客户端不消费的分支）：
- * step 边界（工具卡与 usage 已覆盖可观测面）；assistant/message 是拼装完成的
- * step 级结果（chunk 流已逐块下发，避免双计）；command/permission/sandbox/
- * approval 审计对（/permission 断言的状态回声与审批审计，适配器以瀑布/应答
- * 为准）；todo、end-seed、收件箱、自动标题、模型选择落库（投影已读）、
- * preset 选中回声、PTC 派发对（minimal preset 不挂 code-mode 插件，防御性静默）。
+ * step 边界（工具卡与 usage 已覆盖可观测面）；assistant/attempt 是无可视正文的
+ * 失败/重试 settlement（实时帧已呈现部分输出，再出账会双计）；system/message 是
+ * 系统提示词 surface 节点（v3 起每回合落一条，本客户端不自建镜像）；command/
+ * permission/sandbox/approval 审计对（/permission 断言的状态回声与审批审计，
+ * 适配器以瀑布/应答为准）；llm/retry 自动重试（无对应 UI 面）；todo、end-seed、
+ * 收件箱、自动标题、模型选择落库（投影已读）、preset 选中回声、PTC 派发对
+ * （minimal preset 不挂 code-mode 插件，防御性静默）。
  */
 const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'step/start', 'step/end',
-  'assistant/message',
+  'assistant/attempt',
+  'system/message',
+  'llm/retry', 'llm/retry-started',
   'todo/write', 'request/header', 'session/end-seed', 'command/run', 'command/done',
   'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
   'agent/inbox/spliced',
   'session/title', 'session/title-llm-request',
   'model/selection', 'agent-preset/selected',
-  'tool/code-dispatch-start', 'tool/code-dispatch',
+  'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
 ]);
 /** 已知且刻意静默的 chunk 类型（block 边界 / 工具参数增量：卡片由 tool/call 事件驱动）。 */
 const KNOWN_IGNORED_CHUNKS = new Set(['block-start', 'tool-call-delta', 'block-end', 'finish']);
@@ -357,20 +389,23 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
       const evt = normalizeHistoryRecord(sessionId, record);
       if (evt) events.push(...evt);
     }
+    // 进程内 attempt 基线排在历史之后：adapter 只在重连补档时按它补实时文本缺口。
+    const baseline = normalizeAssistantBaseline(sessionId, value.assistantStream);
+    if (baseline) events.push(baseline);
     return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
+  if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
   return { kind: 'unknown', sessionId, frameType: `follow:${String(value.type)}`, raw: value };
 }
 
-/** 快照 records 条目 → 零或多个归一化事件（chunkrow 行逐成员解包）。 */
+/** 快照 records 条目 → 零或多个归一化事件（0.1.3 起 records 只有逐条原始事件）。 */
 function normalizeHistoryRecord(sessionId: string, record: unknown): DshNormalizedEvent[] | null {
   if (!isObj(record)) return null;
   if (record.type === 'event') {
     const evt = normalizeWireEvent(sessionId, record.event);
     return evt ? [evt] : null;
   }
-  if (record.type === 'chunks') return expandChunkRow(sessionId, record.event);
   return [{ kind: 'unknown', sessionId, frameType: `record:${String(record.type)}`, raw: record }];
 }
 
@@ -392,10 +427,11 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       return { kind: 'turnStart', sessionId, turn: numOr(data.turn) ?? 0 };
     case 'turn/end':
       return normalizeTurnEnd(sessionId, data);
-    case 'assistant/chunk':
-      return normalizeChunk(sessionId, data.chunk);
+    case 'assistant/message':
+      return normalizeAssistantMessage(sessionId, data);
     case 'user/message': {
       // source: {kind:'user', rpcId, clientTimeZone?}（user-rpc 合并声明；rpcId = prompt 的 requestId）。
+      // 同回合 prompt 前宿主另追加一条 source.kind='plugin' 的 user/message（无 rpcId）；steer 确认只认 rpcId 命中。
       const source = isObj(data.source) ? data.source : {};
       return { kind: 'userMessage', sessionId, messageId: strOr(data.id) ?? '', rpcId: strOr(source.rpcId) };
     }
@@ -444,7 +480,7 @@ function normalizeTurnEnd(sessionId: string, data: Record<string, unknown>): Dsh
   return { kind: 'turnEnd', sessionId, turn: numOr(data.turn) ?? 0, reason: mapped, errorMessage };
 }
 
-/** assistant/chunk → 流式增量。usage 每条 = 一次真实 API 调用。 */
+/** 实时 chunk（assistant-stream 帧内）→ 流式增量。usage 每条 = 一次真实 API 调用。 */
 function normalizeChunk(sessionId: string, chunk: unknown): DshNormalizedEvent | null {
   if (!isObj(chunk)) return null;
   switch (strOr(chunk.type) ?? '') {
@@ -452,26 +488,112 @@ function normalizeChunk(sessionId: string, chunk: unknown): DshNormalizedEvent |
       return { kind: 'textDelta', sessionId, text: typeof chunk.text === 'string' ? chunk.text : '' };
     case 'reasoning-delta':
       return { kind: 'thinkingDelta', sessionId, text: typeof chunk.text === 'string' ? chunk.text : '' };
-    case 'usage': {
-      const u = isObj(chunk.usage) ? chunk.usage : {};
-      return {
-        kind: 'usage',
-        sessionId,
-        usage: {
-          input: numOr(u.inputTokens) ?? 0,
-          output: numOr(u.outputTokens) ?? 0,
-          cacheRead: numOr(u.cacheReadTokens) ?? 0,
-          cacheWrite: numOr(u.cacheWriteTokens) ?? 0,
-          reasoning: numOr(u.reasoningTokens) ?? 0,
-        },
-      };
-    }
+    case 'usage':
+      return { kind: 'usage', sessionId, usage: parseUsage(chunk.usage) };
     default: {
       const t = strOr(chunk.type) ?? '';
       if (KNOWN_IGNORED_CHUNKS.has(t)) return null;
       return { kind: 'unknown', sessionId, frameType: `chunk:${t}`, raw: chunk };
     }
   }
+}
+
+/** TokenUsage（inputTokens/outputTokens/cacheRead/cacheWrite/reasoningTokens）→ 归一化计数。 */
+function parseUsage(value: unknown): DshTokenUsage {
+  const u = isObj(value) ? value : {};
+  return {
+    input: numOr(u.inputTokens) ?? 0,
+    output: numOr(u.outputTokens) ?? 0,
+    cacheRead: numOr(u.cacheReadTokens) ?? 0,
+    cacheWrite: numOr(u.cacheWriteTokens) ?? 0,
+    reasoning: numOr(u.reasoningTokens) ?? 0,
+  };
+}
+
+/**
+ * assistant-stream 帧 → 归一化事件：chunk 复用增量面（text/reasoning 携
+ * attemptId，usage 与 block 边界照旧）；start/end 是台账边界，由首帧增量与
+ * settlement 自愈，本层静默。
+ */
+function normalizeAssistantFrame(sessionId: string, frame: unknown): DshNormalizedEvent | null {
+  if (!isObj(frame)) return null;
+  const attemptId = strOr(frame.attemptId) ?? '';
+  switch (strOr(frame.type) ?? '') {
+    case 'start':
+    case 'end':
+      return null;
+    case 'chunk': {
+      const evt = normalizeChunk(sessionId, frame.chunk);
+      if (!evt || !attemptId) return evt;
+      return evt.kind === 'textDelta' || evt.kind === 'thinkingDelta' ? { ...evt, attemptId } : evt;
+    }
+    default:
+      return { kind: 'unknown', sessionId, frameType: `assistant-stream:${String(frame.type)}`, raw: frame };
+  }
+}
+
+/** 快照 assistantStream 基线 → assistantBaseline（无活跃 attempt 也下发以清台账）。 */
+function normalizeAssistantBaseline(sessionId: string, value: unknown): DshNormalizedEvent | null {
+  if (!isObj(value)) return null;
+  const attempt = isObj(value.activeAttempt) ? value.activeAttempt : undefined;
+  if (!attempt) return { kind: 'assistantBaseline', sessionId, text: '', thinking: '' };
+  const expanded = expandLiveStream(attempt.stream);
+  return { kind: 'assistantBaseline', sessionId, attemptId: strOr(attempt.attemptId), ...expanded };
+}
+
+/**
+ * 紧凑 Assistant stream 记录 → 正文/思考全文（补档只用可视增量：
+ * text-chunks/reasoning-chunks 与夹带的同名 raw chunk；工具参数等不参与）。
+ */
+function expandLiveStream(stream: unknown): { text: string; thinking: string } {
+  let text = '';
+  let thinking = '';
+  for (const record of Array.isArray(stream) ? stream : []) {
+    if (!isObj(record)) continue;
+    switch (strOr(record.type) ?? '') {
+      case 'text-chunks':
+        text += joinTexts(record.texts);
+        break;
+      case 'reasoning-chunks':
+        thinking += joinTexts(record.texts);
+        break;
+      case 'chunk': {
+        const chunk = isObj(record.chunk) ? record.chunk : {};
+        const body = typeof chunk.text === 'string' ? chunk.text : '';
+        if (chunk.type === 'text-delta') text += body;
+        else if (chunk.type === 'reasoning-delta') thinking += body;
+        break;
+      }
+      default:
+        break;
+    }
+  }
+  return { text, thinking };
+}
+
+function joinTexts(value: unknown): string {
+  return (Array.isArray(value) ? value : []).filter((t): t is string => typeof t === 'string').join('');
+}
+
+/** assistant/message settlement → 正文/思考全文 + usage（实时帧丢档时的补档来源）。 */
+function normalizeAssistantMessage(sessionId: string, data: Record<string, unknown>): DshNormalizedEvent {
+  const message = isObj(data.message) ? data.message : {};
+  let text = '';
+  let thinking = '';
+  for (const block of Array.isArray(message.content) ? message.content : []) {
+    if (!isObj(block) || typeof block.text !== 'string') continue;
+    if (block.type === 'text') text += block.text;
+    else if (block.type === 'reasoning') thinking += block.text;
+  }
+  return {
+    kind: 'assistantSettled',
+    sessionId,
+    turn: numOr(data.turn) ?? 0,
+    step: numOr(data.step) ?? 0,
+    text,
+    thinking,
+    usage: isObj(data.usage) ? parseUsage(data.usage) : undefined,
+  };
 }
 
 /** tool/result → 归一化（callId 从 ToolResultBlock 取，正文拼 text 块；meta 透传）。 */
@@ -493,36 +615,6 @@ function normalizeToolResult(sessionId: string, data: Record<string, unknown>): 
     text,
     meta: data.meta,
   };
-}
-
-/** chunkrow/* 打包行 → 逐成员解包为归一化增量事件（seq = seq0 + k）。
- *  tool-call-chunks 行只含 tool-call-delta（已知静默类型），不解包直接跳过。 */
-function expandChunkRow(sessionId: string, event: unknown): DshNormalizedEvent[] | null {
-  if (!isObj(event)) return null;
-  const type = strOr(event.type) ?? '';
-  const chunkType =
-    type === 'chunkrow/text-chunks' ? 'text-delta'
-      : type === 'chunkrow/reasoning-chunks' ? 'reasoning-delta'
-        : '';
-  if (!chunkType) {
-    return type === 'chunkrow/tool-call-chunks' ? null : [{ kind: 'unknown', sessionId, frameType: `chunkrow:${type}`, raw: event }];
-  }
-  const seq0 = numOr(event.seq);
-  const data = isObj(event.data) ? event.data : {};
-  const index = numOr(data.index) ?? 0;
-  const texts = Array.isArray(data.texts) ? data.texts : [];
-  if (seq0 === undefined || texts.length === 0) {
-    return [{ kind: 'unknown', sessionId, frameType: `chunkrow:${type}:malformed`, raw: event }];
-  }
-  const out: DshNormalizedEvent[] = [];
-  for (let k = 0; k < texts.length; k++) {
-    const evt = normalizeChunk(sessionId, { type: chunkType, index, text: typeof texts[k] === 'string' ? texts[k] : '' });
-    if (evt) {
-      (evt as { seq?: number }).seq = seq0 + k;
-      out.push(evt);
-    }
-  }
-  return out;
 }
 
 /** modelSelection 投影（{lastUsed, next}）→ 生效选择（next ?? lastUsed）。 */
@@ -570,9 +662,10 @@ export function sessionSelectModelArgs(sessionId: string, provider: string, mode
   return { request: { sessionId, provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) } };
 }
 
-/** commands/execute 的 args（位置参数 → 命名字段；/permission 等斜杠命令走这里）。 */
-export function commandsExecuteArgs(agentId: string, line: string, images: Array<Record<string, unknown>> = []): Record<string, unknown> {
-  return { agentId, line, images };
+/** commands/execute 的 args（位置参数 → 命名字段；/permission 等斜杠命令走这里。
+ *  第三参 0.1.3 起叫 submittedAttachments —— 旧名 images 会被 exact-keys 校验拒绝）。 */
+export function commandsExecuteArgs(agentId: string, line: string, submittedAttachments: Array<Record<string, unknown>> = []): Record<string, unknown> {
+  return { agentId, line, submittedAttachments };
 }
 
 /** $events/result 的 args（瀑布应答；clientId = 本代 ready 帧回执值）。 */

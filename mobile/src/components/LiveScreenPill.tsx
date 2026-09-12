@@ -8,7 +8,7 @@
  * 样式遵循 rails 行条范式（GoalStatusPill 同款）：20px 定宽图标槽 + gap-1.5，
  * acting = BrandSpinner（会话状态图标统一映射：执行中一律 Lv1）。
  */
-import { Globe, Monitor } from 'lucide-react';
+import { ChevronRight, Globe, Monitor } from 'lucide-react';
 
 import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteToolActivity } from '../rpc/protocol';
@@ -71,7 +71,7 @@ export function LiveScreenPill({
             <Monitor size={12} style={{ color: 'var(--accent)' }} />
           )}
         </span>
-        <BrandSpinner size={11} spinning={acting} />
+        <BrandSpinner size={11} color={acting ? 'var(--accent)' : 'var(--ink-faint)'} spinning={acting} />
         <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
           {label}
         </span>
@@ -80,8 +80,11 @@ export function LiveScreenPill({
             {pick.summary}
           </span>
         )}
-        <span className="ml-auto shrink-0 font-medium" style={{ color: 'var(--accent)' }}>
-          {t('livePillOpen')}
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 font-medium" style={{ color: 'var(--accent)' }}>
+          <span className="shrink-0">{t('livePillOpen')}</span>
+          <span className="flex h-5 w-5 shrink-0 items-center justify-center text-accent">
+            <ChevronRight size={12} className="shrink-0" />
+          </span>
         </span>
       </button>
     </div>

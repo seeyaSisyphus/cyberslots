@@ -1,7 +1,16 @@
 /**
  * DiffView — before/after 行级对照（见同类 StructuredDiff：
- * LCS 回溯出增/删/上下文行，红/绿着色的统一 diff）。数据来自主进程
+ * LCS 回溯出增/删/上下文行，红/绿着色）。数据来自主进程
  * ChangeTracker 的编辑前基线 vs 当前磁盘内容。超大文件降级为纯统计。
+ *
+ * 三种视图布局（对标 VS Code 的 diff 视图切换，选择落 localStorage）：
+ *   inline = 单栏统一 diff（默认，最省横向空间）
+ *   side   = 左右两栏对照（旧 | 新）
+ *   stack  = 上下两栏对照（面板窄、长行多时竖着放更好读）
+ * 两栏模式用 alignRows 把统一行序折成两侧对齐行（ctx 两侧共享、del/add 按序
+ * 配对、短侧补占位空行），因此两侧行高严格一致：纵向滚动同步（横向各自独立，
+ * 便于同一行里对比两种缩进），行级批注只落在「改动后」一侧，改前一侧渲染同构
+ * 的不可见副本占位，不让批注条把两栏行错开。
  *
  * 聚焦渲染（codex「N unmodified lines」样式）：foldRows 把行序列折成
  * hunk（改动块 + 上下 3 行）与 gap（未改动区），gap 默认折叠为可展开
@@ -10,8 +19,8 @@
  * tab + 打开预览，WorkspacePanel 消费信号后自动关掉本 diff）。
  */
 
-import { Fragment, useEffect, useRef, useState } from 'react';
-import { ChevronRight, FileCode, MessageSquarePlus, RotateCcw, Send, Trash2, X } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { AlignJustify, ChevronRight, Columns2, FileCode, MessageSquarePlus, RotateCcw, Rows2, Send, Trash2, X } from 'lucide-react';
 
 import type { SessionChangeDiff } from '@shared/ipc';
 import type { DiffComment } from '@shared/types';
@@ -20,12 +29,32 @@ import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
-import { buildRows, foldRows, type Row } from './diffRows';
+import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from './diffRows';
 import { Tip } from '../Tip';
 
 
 /** zustand selector 返回稳定空数组，避免每次渲染新引用触发订阅风暴。 */
 const NO_DIFF_COMMENTS: DiffComment[] = [];
+
+/** 视图布局：inline = 单栏统一 diff；side = 左右两栏；stack = 上下两栏。 */
+type DiffLayout = 'inline' | 'side' | 'stack';
+
+/** 布局是纯展示偏好，与 cs.changesWidthPreview 同类落 localStorage，不进 settings。 */
+const DIFF_LAYOUT_LS_KEY = 'cs.diffLayout';
+
+const readDiffLayout = (): DiffLayout => {
+  const v = localStorage.getItem(DIFF_LAYOUT_LS_KEY);
+  return v === 'side' || v === 'stack' ? v : 'inline';
+};
+
+/** 批注卡缩进 = 对应视图的 gutter 宽度，让批注左缘与代码列对齐。
+ *  单栏 gutter = pl-2 + 旧行号 w-9 + 新行号 w-9 + 标记 w-3 = 92px；
+ *  两栏单侧 gutter = pl-2 + 行号 w-9 + 标记 w-3 + 批注槽 w-4 = 72px。 */
+const INLINE_GUTTER_CLASS = 'ml-[92px]';
+const PANE_GUTTER_CLASS = 'ml-[72px]';
+
+/** 两栏模式单侧滚动容器（纵向滚动器 + 横向独立滚动，gutter sticky 固定）。 */
+const PANE_SCROLL_CLASS = 'min-h-0 min-w-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5';
 
 export default function DiffView({
   sessionId,
@@ -54,6 +83,11 @@ export default function DiffView({
   // 展开的 gap 段（按段下标记）；数据重取后重置回折叠态。
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const bodyRef = useRef<HTMLDivElement | null>(null);
+  // 视图布局（单栏 / 左右两栏 / 上下两栏）：纯前端展示偏好，跨会话、跨文件记忆。
+  const [layout, setLayout] = useState<DiffLayout>(readDiffLayout);
+  // 两栏模式的两个滚动容器：纵向滚动互相同步，横向各自独立。
+  const paneBeforeRef = useRef<HTMLDivElement | null>(null);
+  const paneAfterRef = useRef<HTMLDivElement | null>(null);
   // diff 行批注：当前文件 + 当前会话；行内 composer 一次只开一行。
   const allComments = useChatStore((s) => s.diffComments[sessionId] ?? NO_DIFF_COMMENTS);
   const fileComments = allComments.filter((c) => c.path === path);
@@ -82,8 +116,14 @@ export default function DiffView({
   }, [sessionId, path, nonce]);
 
   const name = path.split(/[\\/]/).pop() ?? path;
-  const rows = data ? buildRows(data.before, data.after) : null;
-  const segments = rows ? foldRows(rows) : null;
+  // LCS 与折叠分别是 O(n·m) / O(n)：memo 掉，避免写批注等高频重渲染时重算。
+  const rows = useMemo(() => (data ? buildRows(data.before, data.after) : null), [data]);
+  const segments = useMemo(() => (rows ? foldRows(rows) : null), [rows]);
+  // 两栏模式的对齐行（与 segments 同构：hunk / gap 分段各自对齐）。
+  const paneSegments = useMemo(
+    () => (segments ? segments.map((s) => ({ t: s.t, rows: alignRows(s.rows) })) : null),
+    [segments],
+  );
   const adds = rows?.reduce((n, r) => n + (r.t === 'add' ? 1 : 0), 0) ?? 0;
   const dels = rows?.reduce((n, r) => n + (r.t === 'del' ? 1 : 0), 0) ?? 0;
   const firstHunkIdx = segments?.findIndex((s) => s.t === 'hunk') ?? -1;
@@ -155,11 +195,134 @@ export default function DiffView({
     );
   });
 
-  // 打开（或重取）后滚动定位到第一个改动块；展开/收起 gap 不触发（data 未变）。
+  /** 两栏模式的批注渲染：改后侧渲染真实批注与输入框；改前侧渲染同构的不可见副本，
+   *  只为占住同等高度——两栏纵向滚动同步要求两侧每一行严格等高。 */
+  const paneCommentNodes = (list: DiffComment[], anchor: number, decorative: boolean, stale: boolean): JSX.Element => (
+    <>
+      {list.map((c) => (
+        <CommentCard
+          key={c.id}
+          comment={c}
+          stale={stale && c.line !== 0}
+          indentClass={PANE_GUTTER_CLASS}
+          onDelete={() => useChatStore.getState().deleteDiffComment(sessionId, c.id)}
+        />
+      ))}
+      {commentLine === anchor && (
+        <CommentComposer
+          value={commentDraft}
+          onChange={setCommentDraft}
+          onCancel={() => setCommentLine(null)}
+          onSubmit={() => submitComment(anchor)}
+          indentClass={PANE_GUTTER_CLASS}
+          decorative={decorative}
+        />
+      )}
+    </>
+  );
+
+  /** 两栏模式：渲染某一侧的一串对齐行；本侧没有内容的对齐行渲染斜纹占位行。
+   *  批注锚定新文件行号，因此只会出现在改后侧。 */
+  const renderPaneRows = (list: AlignedRow[], side: 'before' | 'after'): JSX.Element[] =>
+    list.map((aligned, ri) => {
+      const r = side === 'before' ? aligned.before : aligned.after;
+      if (!r) return <FillerRow key={`filler-${ri}`} />;
+      const anchor = side === 'after' ? r.newN : undefined;
+      const lineComments = anchor === undefined ? [] : commentsForLine(anchor);
+      const decorative = side === 'before';
+      return (
+        <Fragment key={`${side}-${anchor ?? 'd'}-${ri}`}>
+          <DiffPaneRow
+            row={r}
+            side={side}
+            hasComments={lineComments.length > 0}
+            addCommentTitle={t('diffCommentAdd')}
+            onAddComment={anchor === undefined ? undefined : () => { setCommentLine(anchor); setCommentDraft(''); }}
+          />
+          {anchor !== undefined && (lineComments.length > 0 || commentLine === anchor) && (
+            <div className={decorative ? 'invisible' : undefined} aria-hidden={decorative || undefined}>
+              {paneCommentNodes(lineComments, anchor, decorative, false)}
+            </div>
+          )}
+        </Fragment>
+      );
+    });
+
+  /** 两栏模式：单侧 pane 正文（文件级批注 + hunk / 可展开 gap 段）。 */
+  const renderPaneBody = (side: 'before' | 'after'): JSX.Element => {
+    const decorative = side === 'before';
+    return (
+      <>
+        {(orphanComments.length > 0 || commentLine === 0) && (
+          <div
+            className={`border-b border-line/60 px-2 py-1.5 ${decorative ? 'invisible' : ''}`}
+            aria-hidden={decorative || undefined}
+          >
+            {paneCommentNodes(orphanComments, 0, decorative, true)}
+          </div>
+        )}
+        {paneSegments !== null && paneSegments.length === 0 && (
+          <div className={`px-3 py-8 text-center text-ink-faint ${decorative ? 'invisible' : ''}`} aria-hidden={decorative || undefined}>
+            {t('diffNoChange')}
+          </div>
+        )}
+        {paneSegments?.map((seg, si) =>
+          seg.t === 'hunk' ? (
+            <div key={si} {...(si === firstHunkIdx ? { 'data-first-hunk': true } : {})}>
+              {renderPaneRows(seg.rows, side)}
+            </div>
+          ) : (
+            <div key={si}>
+              <button
+                onClick={() => toggleGap(si)}
+                className="flex w-full items-center gap-1 bg-bg-hover/50 px-2 py-0.5 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+              >
+                <ChevronRight size={11} className={`shrink-0 transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`} />
+                {t('diffUnmodifiedLines', { n: seg.rows.length })}
+              </button>
+              {expanded.has(si) && renderPaneRows(seg.rows, side)}
+            </div>
+          ),
+        )}
+      </>
+    );
+  };
+
+  /** 面板内容区级等待按规范用 BrandHero；两栏模式下两栏共享同一个等待块。 */
+  const loadingBlock = (
+    <div className="flex min-h-0 w-full flex-1 flex-col items-center justify-center gap-2 px-3 py-8 text-ink-faint">
+      <BrandHero size={48} />
+      {t('loading')}
+    </div>
+  );
+
+  // 打开（或重取、切换布局）后滚动定位到第一个改动块；展开/收起 gap 不触发（data 未变）。
   useEffect(() => {
     if (!data) return;
-    bodyRef.current?.querySelector('[data-first-hunk]')?.scrollIntoView({ block: 'nearest' });
-  }, [data]);
+    const panes = layout === 'inline' ? [bodyRef.current] : [paneBeforeRef.current, paneAfterRef.current];
+    for (const pane of panes) pane?.querySelector('[data-first-hunk]')?.scrollIntoView({ block: 'nearest' });
+  }, [data, layout]);
+
+  // 两栏模式：两侧纵向滚动同步（VS Code 同款；横向滚动各自独立，方便同一行里
+  // 对比两种缩进）。对齐行模型保证两侧等高，scrollTop 直接对拷即可；值相等就
+  // 跳过，于是对拷触发的 scroll 事件不会来回反弹。
+  useEffect(() => {
+    if (layout === 'inline') return;
+    const before = paneBeforeRef.current;
+    const after = paneAfterRef.current;
+    if (!before || !after) return;
+    const link = (src: HTMLDivElement, dst: HTMLDivElement) => (): void => {
+      if (dst.scrollTop !== src.scrollTop) dst.scrollTop = src.scrollTop;
+    };
+    const onBefore = link(before, after);
+    const onAfter = link(after, before);
+    before.addEventListener('scroll', onBefore, { passive: true });
+    after.addEventListener('scroll', onAfter, { passive: true });
+    return () => {
+      before.removeEventListener('scroll', onBefore);
+      after.removeEventListener('scroll', onAfter);
+    };
+  }, [layout, data]);
 
   const toggleGap = (idx: number): void =>
     setExpanded((prev) => {
@@ -168,6 +331,14 @@ export default function DiffView({
       else next.add(idx);
       return next;
     });
+
+  const chooseLayout = (next: DiffLayout): void => {
+    setLayout(next);
+    localStorage.setItem(DIFF_LAYOUT_LS_KEY, next);
+  };
+
+  const layoutButtonClass = (id: DiffLayout): string =>
+    `rounded p-0.5 transition ${layout === id ? 'bg-bg-active text-ink' : 'text-ink-faint hover:bg-bg-active hover:text-ink'}`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
@@ -178,6 +349,24 @@ export default function DiffView({
         </span>
         <span className="font-mono text-[11px] text-ok">+{adds}</span>
         <span className="font-mono text-[11px] text-err">−{dels}</span>
+        {/* 布局切换（对标 VS Code diff 的 Inline / Side by Side）：选择跨会话记忆 */}
+        <div className="flex shrink-0 items-center gap-0.5 rounded-md border border-line p-0.5">
+          <Tip content={t('diffLayoutInline')}>
+            <button data-diff-layout="inline" aria-pressed={layout === 'inline'} onClick={() => chooseLayout('inline')} className={layoutButtonClass('inline')}>
+              <AlignJustify size={12} />
+            </button>
+          </Tip>
+          <Tip content={t('diffLayoutSide')}>
+            <button data-diff-layout="side" aria-pressed={layout === 'side'} onClick={() => chooseLayout('side')} className={layoutButtonClass('side')}>
+              <Columns2 size={12} />
+            </button>
+          </Tip>
+          <Tip content={t('diffLayoutStack')}>
+            <button data-diff-layout="stack" aria-pressed={layout === 'stack'} onClick={() => chooseLayout('stack')} className={layoutButtonClass('stack')}>
+              <Rows2 size={12} />
+            </button>
+          </Tip>
+        </div>
         {/* 文件级批注（line=0）：对整份改动写总评 */}
         <Tip content={t('diffCommentAddFile')}>
           <button
@@ -234,61 +423,70 @@ export default function DiffView({
           <X size={14} />
         </button></Tip>
       </div>
-      <div ref={bodyRef} className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5">
-        {segments === null ? (
-          <div className="flex flex-col items-center justify-center gap-2 px-3 py-8 text-ink-faint">
-            {/* 面板内容区级等待按规范用 BrandHero */}
-            <BrandHero size={48} />
-            {t('loading')}
-          </div>
-        ) : (
-          <>
-            {/* 文件级批注 + 锚定行已消失的批注（不丢数据） */}
-            {(orphanComments.length > 0 || commentLine === 0) && (
-              <div className="border-b border-line/60 px-2 py-1.5">
-                {orphanComments.map((c) => (
-                  <CommentCard
-                    key={c.id}
-                    comment={c}
-                    stale={c.line !== 0}
-                    onDelete={() => useChatStore.getState().deleteDiffComment(sessionId, c.id)}
-                  />
-                ))}
-                {commentLine === 0 && (
-                  <CommentComposer
-                    value={commentDraft}
-                    onChange={setCommentDraft}
-                    onCancel={() => setCommentLine(null)}
-                    onSubmit={() => submitComment(0)}
-                  />
-                )}
-              </div>
-            )}
-            {segments.length === 0 ? (
-              <div className="px-3 py-8 text-center text-ink-faint">{t('diffNoChange')}</div>
-            ) : (
-              segments.map((seg, si) =>
-                seg.t === 'hunk' ? (
-                  <div key={si} {...(si === firstHunkIdx ? { 'data-first-hunk': true } : {})}>
-                    {renderRows(seg.rows)}
-                  </div>
-                ) : (
-                  <div key={si}>
-                    <button
-                      onClick={() => toggleGap(si)}
-                      className="flex w-full items-center gap-1 bg-bg-hover/50 px-2 py-0.5 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
-                    >
-                      <ChevronRight size={11} className={`shrink-0 transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`} />
-                      {t('diffUnmodifiedLines', { n: seg.rows.length })}
-                    </button>
-                    {expanded.has(si) && renderRows(seg.rows)}
-                  </div>
-                ),
-              )
-            )}
-          </>
-        )}
-      </div>
+      {layout === 'inline' ? (
+        <div ref={bodyRef} className="min-h-0 flex-1 overflow-auto font-mono text-[11.5px] leading-5">
+          {segments === null ? loadingBlock : (
+            <>
+              {/* 文件级批注 + 锚定行已消失的批注（不丢数据） */}
+              {(orphanComments.length > 0 || commentLine === 0) && (
+                <div className="border-b border-line/60 px-2 py-1.5">
+                  {orphanComments.map((c) => (
+                    <CommentCard
+                      key={c.id}
+                      comment={c}
+                      stale={c.line !== 0}
+                      indentClass={INLINE_GUTTER_CLASS}
+                      onDelete={() => useChatStore.getState().deleteDiffComment(sessionId, c.id)}
+                    />
+                  ))}
+                  {commentLine === 0 && (
+                    <CommentComposer
+                      value={commentDraft}
+                      onChange={setCommentDraft}
+                      onCancel={() => setCommentLine(null)}
+                      onSubmit={() => submitComment(0)}
+                      indentClass={INLINE_GUTTER_CLASS}
+                    />
+                  )}
+                </div>
+              )}
+              {segments.length === 0 ? (
+                <div className="px-3 py-8 text-center text-ink-faint">{t('diffNoChange')}</div>
+              ) : (
+                segments.map((seg, si) =>
+                  seg.t === 'hunk' ? (
+                    <div key={si} {...(si === firstHunkIdx ? { 'data-first-hunk': true } : {})}>
+                      {renderRows(seg.rows)}
+                    </div>
+                  ) : (
+                    <div key={si}>
+                      <button
+                        onClick={() => toggleGap(si)}
+                        className="flex w-full items-center gap-1 bg-bg-hover/50 px-2 py-0.5 text-left text-ink-faint transition hover:bg-bg-hover hover:text-ink-soft"
+                      >
+                        <ChevronRight size={11} className={`shrink-0 transition-transform ${expanded.has(si) ? 'rotate-90' : ''}`} />
+                        {t('diffUnmodifiedLines', { n: seg.rows.length })}
+                      </button>
+                      {expanded.has(si) && renderRows(seg.rows)}
+                    </div>
+                  ),
+                )
+              )}
+            </>
+          )}
+        </div>
+      ) : (
+        <div className={`flex min-h-0 flex-1 ${layout === 'side' ? 'flex-row' : 'flex-col'}`}>
+          {paneSegments === null ? loadingBlock : (
+            <>
+              <div ref={paneBeforeRef} className={PANE_SCROLL_CLASS} data-diff-pane="before">{renderPaneBody('before')}</div>
+              {/* 中缝：左右模式竖线 / 上下模式横线 */}
+              <div className={layout === 'side' ? 'w-px shrink-0 bg-line' : 'h-px shrink-0 bg-line'} />
+              <div ref={paneAfterRef} className={PANE_SCROLL_CLASS} data-diff-pane="after">{renderPaneBody('after')}</div>
+            </>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -329,11 +527,73 @@ function DiffRow({ row: r, hasComments, onAddComment, addCommentTitle }: { row: 
   );
 }
 
+/** 两栏模式：本侧没有对应行的占位行（对角斜纹填充），维持两栏逐行等高。 */
+function FillerRow(): JSX.Element {
+  return <div className="diff-filler h-5 w-max min-w-full" />;
+}
+
+/** 两栏模式的单侧行：只显示本侧行号（改前 = 旧行号，改后 = 新行号）。
+ *  gutter = pl-2 + 行号 w-9 + 标记 w-3 + 批注槽 w-4 = 72px，两侧同宽保证代码列对齐。 */
+function DiffPaneRow({
+  row: r,
+  side,
+  hasComments,
+  onAddComment,
+  addCommentTitle,
+}: {
+  row: Row;
+  side: 'before' | 'after';
+  hasComments: boolean;
+  onAddComment?: () => void;
+  addCommentTitle: string;
+}): JSX.Element {
+  const tint = r.t === 'add' ? 'bg-ok/10' : r.t === 'del' ? 'bg-err/10' : '';
+  const n = side === 'before' ? r.oldN : r.newN;
+  return (
+    <div className={`group flex h-5 w-max min-w-full whitespace-pre ${tint}`}>
+      <span className="sticky left-0 z-10 flex shrink-0 items-center bg-bg-panel pl-2">
+        {tint && <span aria-hidden className={`pointer-events-none absolute inset-0 ${tint}`} />}
+        <span className="relative w-9 shrink-0 select-none pr-2 text-right text-ink-faint/70">{n ?? ''}</span>
+        <span className={`relative w-3 shrink-0 select-none ${r.t === 'add' ? 'text-ok' : r.t === 'del' ? 'text-err' : 'text-transparent'}`}>
+          {r.t === 'add' ? '+' : r.t === 'del' ? '-' : ' '}
+        </span>
+        <span className="relative flex w-4 shrink-0 items-center justify-center">
+          {onAddComment && (
+            <Tip content={addCommentTitle}>
+              <button
+                onClick={onAddComment}
+                className={`shrink-0 rounded transition ${
+                  hasComments
+                    ? 'text-accent opacity-100'
+                    : 'text-ink-faint opacity-0 hover:bg-bg-active hover:text-ink group-hover:opacity-100'
+                }`}
+              >
+                <MessageSquarePlus size={10} />
+              </button>
+            </Tip>
+          )}
+        </span>
+      </span>
+      <span className="shrink-0 pr-2">{r.text || ' '}</span>
+    </div>
+  );
+}
+
 /** 行批注卡：左缘品牌金竖线，已发送标 sentAt，可单独删除。 */
-function CommentCard({ comment, onDelete, stale = false }: { comment: DiffComment; onDelete: () => void; stale?: boolean }): JSX.Element {
+function CommentCard({
+  comment,
+  onDelete,
+  stale = false,
+  indentClass = INLINE_GUTTER_CLASS,
+}: {
+  comment: DiffComment;
+  onDelete: () => void;
+  stale?: boolean;
+  indentClass?: string;
+}): JSX.Element {
   const t = useT();
   return (
-    <div className="mb-1 ml-[92px] rounded-r-md border-l-2 border-accent/60 bg-bg-panel px-2 py-1 font-sans">
+    <div className={`mb-1 ${indentClass} rounded-r-md border-l-2 border-accent/60 bg-bg-panel px-2 py-1 font-sans`}>
       <div className="flex items-center gap-1.5 text-[10.5px] text-ink-faint">
         <span className="font-mono">{comment.line > 0 ? `L${comment.line}` : t('diffCommentFileScope')}</span>
         {comment.sentAt ? (
@@ -362,17 +622,22 @@ function CommentComposer({
   onChange,
   onCancel,
   onSubmit,
+  indentClass = INLINE_GUTTER_CLASS,
+  decorative = false,
 }: {
   value: string;
   onChange: (v: string) => void;
   onCancel: () => void;
   onSubmit: () => void;
+  indentClass?: string;
+  /** 改前侧的等高占位副本：不可见、不抢焦点（真实输入框只在改后侧）。 */
+  decorative?: boolean;
 }): JSX.Element {
   const t = useT();
   return (
-    <div className="mb-1 ml-[92px] rounded-md border border-line bg-bg-panel p-1.5 font-sans">
+    <div className={`mb-1 ${indentClass} rounded-md border border-line bg-bg-panel p-1.5 font-sans`}>
       <textarea
-        autoFocus
+        autoFocus={!decorative}
         value={value}
         placeholder={t('diffCommentPlaceholder')}
         onChange={(e) => onChange(e.target.value)}

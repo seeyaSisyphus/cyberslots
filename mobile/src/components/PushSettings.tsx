@@ -92,7 +92,7 @@ export function PushSettings(): JSX.Element {
         <span className="text-[13px] font-medium">{t('pushSectionTitle')}</span>
         <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
           {busy === 'checking' ? (
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           ) : subscribed ? (
             t('pushStatusEnabled')
           ) : permission === 'denied' ? (
@@ -119,7 +119,7 @@ export function PushSettings(): JSX.Element {
             className="flex items-center justify-center gap-1 rounded-xl py-2 text-[12.5px]"
             style={{ border: '1px solid var(--line)', opacity: busy !== null ? 0.55 : 1 }}
           >
-            {busy === 'testing' && <BrandSpinner size={12} />}
+            {busy === 'testing' && <BrandSpinner size={12} color="var(--accent)" />}
             {t('pushSendTest')}
           </button>
           <button
@@ -138,7 +138,7 @@ export function PushSettings(): JSX.Element {
           className="mt-2.5 flex w-full items-center justify-center gap-1 rounded-xl py-2 text-[12.5px] font-medium text-white"
           style={{ background: 'var(--accent)', opacity: busy !== null || !connected ? 0.5 : 1 }}
         >
-          {busy === 'enabling' && <BrandSpinner size={12} />}
+          {busy === 'enabling' && <BrandSpinner size={12} color="#fff" />}
           {busy === 'enabling' ? t('pushEnabling') : connected ? t('pushEnable') : t('pushConnectFirst')}
         </button>
       )}

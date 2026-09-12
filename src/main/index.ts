@@ -47,6 +47,7 @@ import {
   resolveInitialWindowBounds,
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { IPC } from '@shared/ipc';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
@@ -249,9 +250,11 @@ function stopRunningSessions(): void {
 function refreshTrayMenu(): void {
   if (!tray) return;
   const all = sessions?.list() ?? [];
+  const familyTimes = computeFamilyTimestamps(all);
+  const t = (m: (typeof all)[number]): number => familyTimes.get(m.id) ?? m.updatedAt;
   const recent = all
     .filter((m) => !m.archived && !m.sidechat && !m.raceId)
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .sort((a, b) => t(b) - t(a))
     .slice(0, 5);
   const running = all.filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
   const recentItems: Electron.MenuItemConstructorOptions[] = recent.length
@@ -421,6 +424,14 @@ function startApp(): void {
     sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
+    // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
+    // （展示层归并；全局 usageStats 按会话各自聚合不受影响）。
+    const raceForUsage = race;
+    sessions.setRaceRoleSessionsResolver((parentSessionId) =>
+      raceForUsage.list()
+        .filter((g) => g.parentSessionId === parentSessionId)
+        .flatMap((g) => Object.values(g.sessions).filter((sid): sid is string => !!sid)),
+    );
     webBrowser = new WebBrowserService(settings);
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
@@ -492,7 +503,25 @@ function startApp(): void {
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
     // attach 时也不漏；Browser/Computer 直发仍遵守自身 fail-closed。
-    remote = initRemoteService({ settings, sessions, notifications: notificationCenter(), cron: cron!, race, directUsage, opencodeHost, dshCatalog, terminal, browser, computer, getMainWindow: () => mainWindow });
+    remote = initRemoteService({
+      settings,
+      sessions,
+      notifications: notificationCenter(),
+      cron: cron!,
+      race,
+      directUsage,
+      opencodeHost,
+      dshCatalog,
+      terminal,
+      browser,
+      computer,
+      getMainWindow: () => mainWindow,
+      // 手机端改公开设置（settings.update）→ 推给桌面渲染层重载 settings：
+      //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
+      onSettingsChanged: (next) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+      },
+    });
     race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));
     // engine:event tap：恢复远程审批同步，并在任何事件路径（桌面审批 / 自动
     // resolved / turn.ended / contextLost）把源头上已消费的 question 通知置已读，
@@ -530,6 +559,11 @@ function startApp(): void {
     // 此前只在挂载时拉一次，主进程侧触发消耗后界面会一直显示陈旧的「即将触发」。
     cron.onChanged(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronChanged, cron!.list());
+    });
+    // 多目标批量任务的运行台账变更 → 全量推送（封顶 50 条，与 cronChanged 同
+    // 模式直推），定时任务面板的运行记录视图整体替换。
+    cron.onRunsChanged(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronRunsChanged, cron!.listRuns());
     });
     registerRemoteIpc(remote, settings);
     cron.start();

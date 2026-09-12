@@ -6,12 +6,13 @@
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
+import RaceArtifactSheet from './RaceArtifactSheet';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
   RemoteRaceGroup,
@@ -46,6 +47,12 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
     .filter((r) => r.stage === 'done' && r.delivered === false)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (undelivered.length > 0) return undelivered[0];
+
+  // 4. 赛马完成后：宿主会话保留最近一场已产出最终方案的赛马，作为「最终方案」栏目展示供用户查看
+  const doneWithPlan = list
+    .filter((r) => r.stage === 'done' && (r.hasFinalPlan || (r.finalPlanVersion ?? 0) > 0))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (doneWithPlan.length > 0) return doneWithPlan[0];
 
   return undefined;
 }
@@ -91,6 +98,20 @@ export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRace
   return [];
 }
 
+/** 成员状态圆点：running 呼吸脉冲 / finished 品牌金 / stopped 琥珀 / waiting 线色。
+ *  lane 卡与执行过程抽屉头部共用同一视觉口径。 */
+export function mobileMemberDotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting'): CSSProperties {
+  return {
+    width: 7,
+    height: 7,
+    borderRadius: 99,
+    flexShrink: 0,
+    background:
+      status === 'running' || status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--line)',
+    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
+  };
+}
+
 export function mobileMemberStatus(
   view: RemoteRaceRoleView | undefined,
   hasSession: boolean,
@@ -132,7 +153,8 @@ const STAGE_KEY: Record<RemoteRaceStage, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
-const ROLE_KEY: Record<RemoteRaceRole, MobileMsgKey> = {
+/** 角色名 i18n key（RacePage / RaceLaneSheet 共用出口）。 */
+export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
   racerB: 'raceRoleRacerB',
   racerC: 'raceRoleRacerC',
@@ -154,24 +176,85 @@ function fmtElapsed(ms: number): string {
 
 const EMPTY_RACES: RemoteRaceGroup[] = [];
 
-function dotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting' | 'error'): React.CSSProperties {
-  return {
-    width: 7,
-    height: 7,
-    borderRadius: 99,
-    flexShrink: 0,
-    background:
-      status === 'running'
-        ? 'var(--accent)'
-        : status === 'finished'
-          ? 'var(--accent)'
-          : status === 'stopped'
-            ? 'var(--warn)'
-            : status === 'error'
-              ? 'var(--err)'
-              : 'var(--line)',
-    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
-  };
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
+function starPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
+/** 赛马图标圆片（运行态挂载行星引力星轨公转绕转动效，无独立状态圆点） */
+function RaceHorseOrbitIcon({
+  running,
+  tone,
+  interrupted,
+}: {
+  running: boolean;
+  tone: MobileRaceTone;
+  interrupted?: boolean;
+}): JSX.Element {
+  return (
+    <span
+      className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+        running ? 'ring-1 ring-accent/35 shadow-sm' : ''
+      }`}
+      style={{
+        background: running
+          ? 'color-mix(in srgb, var(--accent) 14%, var(--bg-hover))'
+          : 'var(--bg-hover)',
+      }}
+      aria-hidden
+    >
+      <span className="text-[12px] leading-none select-none">🏇</span>
+      {running ? (
+        <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
+            {/* 淡淡的金色引力星轨 */}
+            <circle
+              cx="16"
+              cy="16"
+              r="14"
+              stroke="var(--accent)"
+              strokeWidth="0.75"
+              strokeDasharray="1.5 2.5"
+              opacity="0.35"
+            />
+            {/* 顺时针公转星芒群 */}
+            <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
+              {/* 主星芒 (12点) */}
+              <path
+                className="brand-sparkle"
+                style={{ animationDelay: '0s' }}
+                d={starPath(16, 2, 2.6)}
+                fill="var(--brand-star, #cea54b)"
+              />
+              {/* 次星芒 (4点) */}
+              <path
+                className="brand-sparkle"
+                style={{ animationDelay: '-0.8s' }}
+                d={starPath(28.12, 23, 2.0)}
+                fill="var(--brand-star, #cea54b)"
+              />
+              {/* 伴星芒 (8点) */}
+              <path
+                className="brand-sparkle"
+                style={{ animationDelay: '-0.4s' }}
+                d={starPath(3.88, 23, 1.6)}
+                fill="var(--brand-star, #cea54b)"
+              />
+            </g>
+          </svg>
+        </div>
+      ) : tone === 'error' ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-err ring-1 ring-bg-panel" />
+      ) : interrupted || tone === 'attention' ? (
+        <span
+          className={`absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full ${
+            tone === 'attention' ? 'bg-accent animate-pulse' : 'bg-warn'
+          } ring-1 ring-bg-panel`}
+        />
+      ) : null}
+    </span>
+  );
 }
 
 export default function MobileRaceStatusPill({ sessionId }: { sessionId: string }): JSX.Element | null {
@@ -179,6 +262,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
   const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const [open, setOpen] = useState(false);
+  const [viewPlan, setViewPlan] = useState(false);
 
   const race = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
 
@@ -201,21 +285,45 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
     return () => window.clearInterval(timer);
   }, [race, race?.interrupted]);
 
+  // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
+  const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
+
   if (!race) return null;
 
   const tone = mobileRaceTone(race);
-  const titleKey = mobileRaceTitleKey(race);
-  const title =
-    titleKey === 'racePillRunning' || titleKey === 'racePillInterrupted'
-      ? t(titleKey, { stage: t(STAGE_KEY[race.stage]) })
-      : t(titleKey);
+  const stageLabel = currentRole
+    ? t('raceRoleSessionBanner', { role: t(MOBILE_ROLE_KEYS[currentRole]) })
+    : tone === 'error'
+      ? t('racePillError')
+      : race.interrupted
+        ? t('racePillStopped')
+        : race.awaitingDecision || race.awaitingFinalize
+          ? t('raceStageJudging')
+          : race.stage === 'planning'
+            ? race.roles?.racerC
+              ? t('raceStagePlanningThree')
+              : t('raceStagePlanning')
+            : race.stage === 'building' && race.repairRound
+              ? t('raceStageRepairing')
+              : race.stage === 'done'
+                ? race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0
+                  ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
+                  : t('raceStageDone')
+                : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
   const elapsed = race.stageAt != null ? fmtElapsed(now - race.stageAt) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
-
-  const currentRole = useMemo(() => findSessionRole(race, sessionId), [race, sessionId]);
+  const isDonePlan = race.stage === 'done' && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
   const handleOpenRace = (): void => {
     location.hash = `race/${race.id}`;
+  };
+
+  const handleRowClick = (): void => {
+    if (isDonePlan) {
+      setViewPlan(true);
+    } else {
+      setOpen((v) => !v);
+    }
   };
 
   const handleBackToHost = (): void => {
@@ -227,23 +335,43 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
       <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
-          className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+          onClick={handleRowClick}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           <ChevronRight
             size={12}
-            className={`shrink-0 transition-transform ${open ? 'rotate-90' : ''}`}
+            className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
           />
-          <span className="text-[12px] shrink-0">🏇</span>
-          <span style={dotStyle(tone === 'error' ? 'error' : tone === 'attention' ? 'stopped' : 'running')} />
-          <span className="shrink-0 font-medium" style={{ color: 'var(--ink)' }}>
-            {currentRole ? t('raceRoleSessionBanner', { role: t(ROLE_KEY[currentRole]) }) : title}
-          </span>
-          <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+          <RaceHorseOrbitIcon
+            running={tone === 'running' && !race.interrupted}
+            tone={tone}
+            interrupted={!!race.interrupted}
+          />
+
+          {/* 任务标题优先展示：独占横向主要视口 */}
+          <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
             {race.prompt}
           </span>
+
+          {/* 右侧展示当前环节名或角色身份 */}
+          <span
+            className="shrink-0 text-[11px] font-medium"
+            style={{
+              color:
+                tone === 'error'
+                  ? 'var(--err)'
+                  : race.interrupted
+                    ? 'var(--warn)'
+                    : tone === 'attention'
+                      ? 'var(--accent)'
+                      : 'var(--accent)',
+            }}
+          >
+            {stageLabel}
+          </span>
+
           {elapsed != null && (
-            <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+            <span className="shrink-0 font-mono text-[10px] tabular-nums text-ink-faint">
               {elapsed}
             </span>
           )}
@@ -283,7 +411,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
               const status = mobileMemberStatus(view, hasSession);
               const statusText =
                 status === 'finished'
-                  ? t('racePillFinished')
+                  ? `${t('racePillFinished')} 🏁`
                   : status === 'running'
                     ? t('racePillRunningShort')
                     : status === 'stopped'
@@ -295,7 +423,6 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
                   onClick={handleOpenRace}
                   className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:bg-bg-hover cursor-pointer"
                 >
-                  <span style={dotStyle(view?.status === 'error' ? 'error' : status)} />
                   <span
                     className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold"
                     style={{
@@ -304,11 +431,11 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
                       color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
                     }}
                   >
-                    {t(ROLE_KEY[role]).slice(-1)}
+                    {t(MOBILE_ROLE_KEYS[role]).slice(-1)}
                   </span>
                   {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                   <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
-                    {t(ROLE_KEY[role])}
+                    {t(MOBILE_ROLE_KEYS[role])}
                   </span>
                   <span
                     className="shrink-0 text-[10px]"
@@ -328,6 +455,17 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
           </div>
         </div>
       </div>
+
+      {/* 最终方案查看器抽屉 */}
+      {isDonePlan && (
+        <RaceArtifactSheet
+          raceId={race.id}
+          kind={viewPlan ? 'finalPlan' : null}
+          title={`${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`}
+          roleConfig={race.roles.judge}
+          onClose={() => setViewPlan(false)}
+        />
+      )}
     </div>
   );
 }

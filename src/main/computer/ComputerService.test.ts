@@ -129,7 +129,7 @@ describe('本会话允许（allow_session）', () => {
 });
 
 describe('锁屏安全底线（不吃记忆与免审批档）', () => {
-  it('记忆命中仍被锁屏硬拒；read（截图）锁屏下照常放行', async () => {
+  it('记忆命中仍被锁屏硬拒；read（截图）锁屏下闸口照常放行', async () => {
     const { svc, send } = harness();
     const p1 = svc.execute('s1', 'click', { id: 1 });
     await waitRequests(send, 1);
@@ -143,8 +143,19 @@ describe('锁屏安全底线（不吃记忆与免审批档）', () => {
     expect((denied.content[0] as { text: string }).text).toContain('锁屏');
     expect(requests(send).length).toBe(1); // 未再弹卡，直接拒绝
 
-    // read 不受锁屏影响
+    // read 闸口不受锁屏影响（截图的空帧硬拒在取帧路径，run 已 stub 不涉及）
     expect((await svc.execute('s1', 'screenshot', {})).isError).toBeUndefined();
+  });
+
+  it('screenshot 锁屏硬拒：真实 run 在取帧前直接报错，不走到 desktopCapturer 空帧', async () => {
+    const { svc } = harness();
+    (svc as unknown as { run: unknown }).run = (
+      ComputerService.prototype as unknown as { run: unknown }
+    ).run;
+    svc.setLockResolver(() => true);
+    const denied = await svc.execute('s1', 'screenshot', {});
+    expect(denied.isError).toBe(true);
+    expect((denied.content[0] as { text: string }).text).toContain('锁屏');
   });
 
   it('yolo 直通同样被锁屏硬拒', async () => {

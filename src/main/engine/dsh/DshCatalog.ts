@@ -2,7 +2,7 @@
  * DshCatalog — DSH 模型目录拉取与归一化（per-generation 缓存 + 事件驱动失效，
  * 仿 OpencodeServerHost.getCatalog 模式）。
  *
- * 数据源 = host 级 `session/modelCatalog` Remote（0.1.2-alpha.1；rc8 的
+ * 数据源 = host 级 `session/modelCatalog` Remote（0.1.5-rc.1；rc8 的
  * llm.models 已移除）：groups 按 provider 分组 + default 引擎默认路由 +
  * failures 局部失败不拖垮成功分组。归一化：slug = `provider/model`
  * （cyberslots modelId 编码，opencode/omp 先例）；efforts 取 adapter 实报的

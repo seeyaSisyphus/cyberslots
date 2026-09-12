@@ -76,6 +76,42 @@
 - **模型目录投影（`settingsProjection.ts`）**：
   - `PublicSettings` 中新增投影 `engine.settingsCatalog`，使手机端能够获取桌面端各引擎的模型元数据。
 
+### ⑥ 定时任务 Prompt 语音输入接入（STT）与防丢收录（2026-09-11 落地，详见 §4.148）
+
+- **单手黄金热区麦克风入口**：在 Prompt 输入框集成麦克风控制按钮，支持空闲状态（灰底 Mic）与录音状态（红底白方块 `<Square size={11} fill="currentColor" />` 带呼吸光晕）原位切换；
+- **动态声浪浮层与选区精准插入**：激活录音时弹出毛玻璃 `VoiceInputOverlay`，展示 5 根金色声浪律动柱与实时跳字，通过 `spliceVoiceText` 基于光标和选区精准插入；
+- **在途录音直接提交自动收录防丢（`finishVoiceInput`）**：用户在录音过程中直接点击「保存」或「保存并立即执行」按钮时，表单提交函数前置同步调用 `finishVoiceInput` 提取最新录音与临时转写内容拼装入 payload，杜绝长语音内容丢失；
+- **生命周期安全清理与返回键分层拦截**：抽屉关闭（`!open`）或组件卸载时立即 `abort()` 客户端推流并递增纪元代数（`sttEpochRef`），防止麦克风后台悬挂；`useBackIntercept` 首层优先响应系统物理返回键停止录音。
+
+### ⑦ 目标会话选择器升级 · 分组三态全选与双时间维度筛选（`SessionPickerSheet.tsx` / 2026-09-12 追加）
+
+- **项目/聊天分组展示与 Worktree 自动归源**：移动端选择器按 Projects 与 Chats 分组排布；隔离 Worktree 会话经工作区反查自动归属源项目组，最近活跃组优先展示；
+- **组头三态全选（Three-state Select All）**：组头复选框支持全选 ✓ / 部分选 − / 空白 □，点击仅批量作用于当前可见子集；已在任务目标中的会话（锁定态）不计入状态计算、不受全选点击影响，避免误触破坏既有任务配置；
+- **创建/更新时间双字段与 5 档快捷筛选**：支持「创建时间 ｜ 更新时间」自由切换，提供「全部 ｜ 今天 ｜ 近3天 ｜ 近7天 ｜ 近30天」5 档快捷预设；过滤先于排序和分组执行，列表项相对时间及排序依据动态跟随所选时间字段切换；
+- **投影字段补充与容错回退**：`settingsProjection.ts` 透传 `SessionSummary.createdAt`，移动端增加 `createdAt ?? updatedAt` 防御回退（规则 75 容错契约）。
+
+### ⑧ 一次性任务选择器 OncePicker 重构 · 纯净主题化日期与时间抽屉（`OncePicker.tsx` / `DatePickerSheet.tsx` / `TimePickerSheet.tsx`）与会话角标数量同构（2026-09-12 追加）
+
+- **背景与根因（功能设计遗漏收口）**：
+  - 移动端一次性定时任务此前直接使用原生 `<input type="datetime-local">`，重复任务时间点使用原生 `<input type="time">`，在 Android / PWA 容器中会唤起操作系统白底灰框滚轮/表盘原生弹窗（破坏 CyberSlots 主题一体化体验）；
+  - 会话顶栏绑定任务角标此前写死 `sessionCrons.length > 1` 门禁，导致绑定 1 个任务时数字被隐藏，与桌面端始终展示数字的口径不一致。
+- **纯净主题化时间选择抽屉（`mobile/src/components/cron/TimePickerSheet.tsx`）**：
+  - 统一贴底时间选择抽屉（`Sheet dock`）：支持小时（00-23）与分钟（00-59）双列平滑滚动列表，挂载 `useLayoutEffect` + `scrollIntoView` 防御居中滚入对齐；
+  - 居中大字符等宽时间预览（如 `09 : 30`），提供常用整点/半点快捷预设 chips（`09:00 / 12:00 / 14:30 / 18:00 / 21:00`）；
+  - 底部大确定按钮配合点按轻触触觉反馈（`haptics.impact('light')`）。
+- **纯净主题化日期选择抽屉（`mobile/src/components/cron/DatePickerSheet.tsx`）**：
+  - 统一贴底日期选择抽屉（`Sheet dock`）：提供月份前后翻转导航、居中选中日期大字预览卡片、大触控舒适月历网格（40px 触控单元）；
+  - 今天细圈金色高亮、过去日期置灰禁用、一键「回今天」快捷钮与确认。
+- **一次性任务选择器（`mobile/src/components/cron/OncePicker.tsx`）**：
+  - 封装移动端一次性任务专用组件，集成「1小时后 / 3小时后 / 明早9:00 / 今晚20:00」一键快捷 chips；
+  - 日期选择卡（唤起 `DatePickerSheet`）与时间选择卡（唤起 `TimePickerSheet`）；
+  - 执行后去向选择（`MobileSelect`：执行后自动停用保留记录 / 执行后自动删除）；
+  - 底部日历时钟徽标、人话日期摘要（如「今天 16:30」）与自然语言倒计时提示（如「约 45分钟后执行」），选过去时刻标红警示。
+- **重复任务时间点接入（`mobile/src/components/cron/CronBuilder.tsx`）**：
+  - 移除原本写死为 `<input type="time">` 的输入框，全面升级为带时钟图标的高质感胶囊按钮，点击直接唤起 `TimePickerSheet`，全应用彻底消灭原生时间输入控件。
+- **会话顶栏定时任务角标数量双端同构（`mobile/src/pages/SessionPage.tsx`）**：
+  - 移除 `> 1` 过滤门禁，只要当前会话绑定任务数 $> 0$，角标始终同时展示 `CalendarClock` 图标与任务数量数字（如 `1`、`2`），与桌面端保持完全一致。
+
 ---
 
 ## 验证
@@ -83,12 +119,14 @@
 1. **构建与类型检查**：
    - 移动端 TypeScript 类型检查与 Vite 打包通过：`cd mobile && npm run build`（产物 0 错误生成）；
    - 根目录全量 TypeScript 双配置检查通过：`npm run typecheck`。
-2. **功能实测**：
+2. **功能与单测实测**：
    - 手机端首页与会话页成功打开 `CronSheet` 并展示现有定时任务；
    - 独立任务选择引擎后正确联动模型下拉、思考深度与远程目录选择；
    - 会话绑定任务保存成功，顶栏即时显示任务数量角标；
-   - Prompt 上传图片附件后保存，桌面端 `userData/cron-attachments/` 正确落地图片文件且任务执行时正确作为视觉输入。
-
+   - Prompt 上传图片附件后保存，桌面端 `userData/cron-attachments/` 正确落地图片文件且任务执行时正确作为视觉输入；
+   - 定时任务 Prompt 语音输入实测正常，录音中点击保存自动收录最新文字并提交，专项单测 `mobile/src/components/CronSheet.voice.test.tsx` 2/2 全部通过；
+   - 移动端会话选择器测试 `mobile/src/components/cron/SessionPickerSheet.test.tsx` 4/4 全部通过，完整覆盖分组排序、组头三态全选、双字段时间范围过滤与锁定会话豁免；
+   - 新增 `TimePickerSheet.test.tsx`、`DatePickerSheet.test.tsx`、`OncePicker.test.tsx` 与 `SessionPage.cronBadge.test.tsx`，全量移动端 50 套测试 201 项用例全绿通过。
 ---
 
 > [← 返回总览](../index.md)

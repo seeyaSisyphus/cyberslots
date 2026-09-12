@@ -39,7 +39,7 @@ const FILE_LIST_CAP = 20;
 const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
 
 type TFn = ReturnType<typeof useT>;
-type Acting = 'apply' | 'finalize' | 'abort' | 'ai' | 'commit';
+type Acting = 'apply' | 'finalize' | 'abort' | 'ai' | 'commit' | 'done';
 type View = 'loading' | 'dirty' | 'conflict' | 'blocked' | 'nothing' | 'merge' | 'success';
 
 function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Element {
@@ -65,26 +65,43 @@ function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Elem
 }
 
 /** 逐仓合流行：仓库名 + branch → baseBranch + 「N 个提交」+ 基线前进/预演冲突提示。 */
-function MergeEntryRow({ e, t }: { e: WorktreeMergePrecheckEntry; t: TFn }): JSX.Element {
+function MergeEntryRow({
+  e,
+  t,
+  resultEntry,
+}: {
+  e: WorktreeMergePrecheckEntry;
+  t: TFn;
+  resultEntry?: { status: 'done' | 'error'; baseTip?: string };
+}): JSX.Element {
+  const isDone = resultEntry?.status === 'done';
+  const baseTipShort = resultEntry?.baseTip?.slice(0, 8);
   return (
     <div className="px-3 py-2">
       <div className="flex items-center gap-2">
+        {isDone && <Check size={13} className="shrink-0" style={{ color: 'var(--ok)' }} />}
         <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
           {baseName(e.sourceRepo)}
           <span className="ml-2 font-mono text-[11px] font-normal" style={{ color: 'var(--ink-faint)' }}>
             {e.branch}{e.baseBranch ? ` → ${e.baseBranch}` : ''}
           </span>
         </span>
-        <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-          {t('worktreeMergeCommitsAhead', { n: e.commitsAhead })}
-        </span>
+        {baseTipShort ? (
+          <span className="shrink-0 font-mono text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+            → {baseTipShort}
+          </span>
+        ) : (
+          <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-soft)' }}>
+            {t('worktreeMergeCommitsAhead', { n: e.commitsAhead })}
+          </span>
+        )}
       </div>
-      {e.baseMoved && e.behind > 0 && (
+      {e.baseMoved && e.behind > 0 && !isDone && (
         <div className="mt-0.5 text-[11px] leading-4" style={{ color: 'var(--ink-faint)' }}>
           {t('worktreeMergeBaseMoved', { n: e.behind })}
         </div>
       )}
-      {(e.conflictFiles?.length ?? 0) > 0 && (
+      {(e.conflictFiles?.length ?? 0) > 0 && !isDone && (
         <div className="mt-0.5 text-[11px] leading-4" style={{ color: 'var(--warn)' }}>
           {t('worktreeMergeConflictPreview', { n: e.conflictFiles!.length })}
         </div>
@@ -126,6 +143,13 @@ export default function WorktreeMergeSheet(props: {
   const [commitOutcome, setCommitOutcome] = useState<{ kind: 'done'; title: string; hashes: string } | { kind: 'noop' } | null>(null);
   // 在途 precheck 归属的抽屉实例：关闭/换会话后迟到的响应直接丢弃。
   const reqToken = useRef(0);
+  const closeTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(closeTimerRef.current ?? undefined);
+    };
+  }, []);
 
   const refresh = useCallback(async (sid: string): Promise<void> => {
     const token = ++reqToken.current;
@@ -148,6 +172,10 @@ export default function WorktreeMergeSheet(props: {
   // 打开/换目标会话：重置全部抽屉态并拉首次 precheck。
   useEffect(() => {
     if (!open) return;
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
     setData(null);
     setResult(null);
     setError(null);
@@ -161,7 +189,11 @@ export default function WorktreeMergeSheet(props: {
   }, [open, sessionId, refresh]);
 
   const handleClose = useCallback((): void => {
-    if (acting) return; // 动作在途禁关（防误触丢失执行语义）
+    if (acting && acting !== 'done') return; // 动作在途禁关（防误触丢失执行语义），完成态允许关闭
+    if (closeTimerRef.current) {
+      clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
     onClose();
   }, [acting, onClose]);
   useBackIntercept(open, handleClose, { modal: 'worktree-merge' });
@@ -250,13 +282,22 @@ export default function WorktreeMergeSheet(props: {
   const doFinalize = async (cl: boolean): Promise<void> => {
     setActing('finalize');
     setError(null);
-    setCommitOutcome(null);
+    let ok = false;
     try {
       const r = await client.call('worktree.mergeFinalize', { sessionId, cleanup: cl }) as WorktreeMergeFinalizeResult;
       if (r.ok) {
+        ok = true;
         setResult(r);
+        setActing('done');
+        haptics.notification('success');
         onFinalized();
         onChanged();
+        closeTimerRef.current = window.setTimeout(() => {
+          useRemoteStore.getState().showToast(
+            r.returned ? tg('worktreeMergeSuccessReturned') : tg('worktreeMergeSuccessKept')
+          );
+          onClose();
+        }, 600);
       } else {
         const msg = r.entries.find((e) => e.status === 'error' && e.error)?.error;
         setError(msg ?? t('worktreeMergeFailed'));
@@ -266,7 +307,7 @@ export default function WorktreeMergeSheet(props: {
     } catch (err) {
       setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
-      setActing(null);
+      if (!ok) setActing(null);
     }
   };
 
@@ -276,11 +317,12 @@ export default function WorktreeMergeSheet(props: {
     haptics.impact('light');
     setActing('apply');
     setError(null);
-    setCommitOutcome(null);
+    let finalized = false;
     try {
       const r = await client.call('worktree.mergeApply', { sessionId }) as WorktreeMergeApplyResult;
       onChanged();
       if (r.readyToFinalize) {
+        finalized = true;
         await doFinalize(cleanup && lastRef);
         return;
       }
@@ -292,7 +334,7 @@ export default function WorktreeMergeSheet(props: {
     } catch (err) {
       setError(rpcErrorMessage(err, t('worktreeMergeFailed')));
     } finally {
-      setActing(null);
+      if (!finalized) setActing(null);
     }
   };
 
@@ -309,7 +351,7 @@ export default function WorktreeMergeSheet(props: {
   // 从未产生提交 = 「无新增提交」中性徽标（不暗示发生过并入）。
   const anyMerged = entries.some((e) => e.alreadyMerged);
 
-  const view: View = result
+  const view: View = result && acting !== 'done'
     ? 'success'
     : !data
       ? 'loading'
@@ -329,13 +371,14 @@ export default function WorktreeMergeSheet(props: {
   /** 「带入对话标题」：会话未命名（新会话/New chat）时隐藏，同桌面面板口径。 */
   const canUseChatTitle = !!chatTitle && chatTitle !== '新会话' && chatTitle !== 'New chat';
 
+  const isSuccess = acting === 'done';
   const primaryBtn =
-    'flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50';
+    'flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13.5px] font-semibold text-white shadow-sm transition-all duration-200 active:scale-[0.98] disabled:opacity-50';
   const ghostBtn =
     'flex w-full items-center justify-center gap-1.5 rounded-full py-2.5 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-50';
 
   return (
-    <Sheet open={open} onClose={handleClose} dock dismissable={!showTitleInput} cardClassName="min-h-[30vh]">
+    <Sheet open={open} onClose={handleClose} dock dismissable={!showTitleInput}>
       {/* 顶部标题栏：去硬线，自然留白分层 */}
       <div className="flex items-center justify-between px-4 pb-2 pt-3">
         <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
@@ -502,7 +545,7 @@ export default function WorktreeMergeSheet(props: {
                 className={ghostBtn}
                 style={{ background: 'var(--bg-panel)', color: 'var(--ink)' }}
               >
-                {acting === 'ai' && <BrandSpinner size={13} color="var(--ink-soft)" />}
+                {acting === 'ai' && <BrandSpinner size={13} color="var(--accent)" />}
                 {t('worktreeMergeAiCommit')}
               </button>
             </div>
@@ -606,6 +649,11 @@ export default function WorktreeMergeSheet(props: {
             <p className="mt-2 text-[12.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
               {anyMerged ? t('worktreeMergeNothing') : t('worktreeMergeNothingEmpty')}
             </p>
+            {result?.entries?.some((r) => r.baseTip) && (
+              <div className="mt-2 text-[11px] font-mono" style={{ color: 'var(--ink-faint)' }}>
+                {result.entries.map((r) => r.baseTip?.slice(0, 8)).filter(Boolean).join(', ')}
+              </div>
+            )}
             {!lastRef && (
               <p className="mt-2 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
                 {t('worktreeMergeCleanupBlocked')}
@@ -617,10 +665,22 @@ export default function WorktreeMergeSheet(props: {
                 disabled={disabled || !lastRef}
                 onClick={() => void doFinalize(true)}
                 className={primaryBtn}
-                style={{ background: 'var(--accent)' }}
+                style={{
+                  background: isSuccess ? 'var(--ok)' : 'var(--accent)',
+                  opacity: isSuccess ? 1 : undefined,
+                }}
               >
-                {acting === 'finalize' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
-                {t('worktreeMergeCleanupOnly')}
+                {isSuccess ? (
+                  <>
+                    <Check size={14} className="stroke-[2.5]" />
+                    <span>{t('worktreeMergeCleanupDoneBtn')}</span>
+                  </>
+                ) : (
+                  <>
+                    {acting === 'finalize' && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
+                    <span>{t('worktreeMergeCleanupOnly')}</span>
+                  </>
+                )}
               </button>
             </div>
           </div>
@@ -630,7 +690,12 @@ export default function WorktreeMergeSheet(props: {
           <div>
             <div className="rounded-2xl py-1" style={{ background: 'var(--bg-panel)' }}>
               {mergeEntries.map((e) => (
-                <MergeEntryRow key={entryKey(e)} e={e} t={t} />
+                <MergeEntryRow
+                  key={entryKey(e)}
+                  e={e}
+                  t={t}
+                  resultEntry={result?.entries.find((r) => r.sourceRepo === e.sourceRepo && r.branch === e.branch)}
+                />
               ))}
             </div>
             {/* cleanup 勾选行（默认勾；非末引用置灰 + 说明） */}
@@ -665,10 +730,24 @@ export default function WorktreeMergeSheet(props: {
                 disabled={disabled}
                 onClick={() => void doApply()}
                 className={primaryBtn}
-                style={{ background: 'var(--accent)' }}
+                style={{
+                  background: isSuccess ? 'var(--ok)' : 'var(--accent)',
+                  opacity: isSuccess ? 1 : undefined,
+                }}
               >
-                {(acting === 'apply' || acting === 'finalize') && <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />}
-                {t('worktreeMergeApply')}
+                {isSuccess ? (
+                  <>
+                    <Check size={14} className="stroke-[2.5]" />
+                    <span>{t('worktreeMergeSuccessBtn')}</span>
+                  </>
+                ) : (
+                  <>
+                    {(acting === 'apply' || acting === 'finalize') && (
+                      <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />
+                    )}
+                    <span>{t('worktreeMergeApply')}</span>
+                  </>
+                )}
               </button>
             </div>
           </div>

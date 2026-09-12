@@ -67,6 +67,7 @@ import { acpMcpServerNames } from '../mcpServerNames';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
+import { formatCompactionTitle } from '../compactionFormat';
 import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -76,6 +77,12 @@ const BACKGROUND_QUIET_MS = 1_500;
  *  把这句错误当正常文本流回、prompt 正常 resolve —— 协议层无 error 信号，
  *  只能做文本后置识别；配合 detectUpstreamSessionConflict 的护栏防误伤）。 */
 const UPSTREAM_SESSION_CONFLICT_RE = /^session\s+\S+\s+is already in use\b/i;
+/** 上游生成失败假正常签名（实测 gemini-3.8-flash 经 omp：模型输出畸形工具调用时，
+ *  omp 把 `call:default_api:write{...}Generation failed with finish reason:
+ *  MALFORMED_FUNCTION_CALL` 当普通文本流回、回合按 end_turn 正常收尾 —— 回合实际
+ *  中止未完成，协议层无 error 信号，只能做文本后置识别（见 detectGenerationFailure）。
+ *  只收工具调用类 finish reason；SAFETY/RECITATION 等内容类不在此列（重试无意义）。 */
+const GENERATION_FAILED_RE = /Generation failed with finish reason:\s*(MALFORMED_FUNCTION_CALL|UNEXPECTED_TOOL_CALL)\s*$/i;
 /** /compact 结果文本签名（omp builtin-lifecycle.ts 的 runtime.output，实测
  *  17.1.8 / 18.1.4 同格式）：omp ACP 内建命令路径压缩后不推 usage_update
  * （usage_update 仅 agent_end 发，slash 命令回合没有 agent_end），压缩后水位
@@ -219,6 +226,8 @@ export class OmpAdapter implements EngineAdapter {
   private watchdogKilling = false;
   /** compact() 触发的 /compact 回合标记 — 见 prompt() 的 compactTurn。 */
   private compactTurnActive = false;
+  /** 当前回合是否为 /compact 回合（收拢压缩结果统一格式化发射，防生硬原文流出）。 */
+  private compactPromptActive = false;
   private mode: PermissionMode;
   /** plan 独立开关（与 mode 的审批轴正交）：运行时 ACP set_mode 承载，
    *  不进审批桶；respawn 后由 start 尾部按此重新施加。 */
@@ -315,7 +324,7 @@ export class OmpAdapter implements EngineAdapter {
   private buildSpawnArgs(): string[] {
     const args: string[] = [];
     for (const f of this.opts.configFiles ?? []) args.push('--config', f);
-    args.push('acp', ...approvalArgs(this.mode));
+    args.push('acp', ...approvalArgs(this.mode), '--no-extensions');
     if (this.currentModelId) args.push('--model', this.currentModelId);
     if (this.opts.thinking) args.push('--thinking', this.opts.thinking);
     if (this.opts.tools?.length) args.push('--tools', this.opts.tools.join(','));
@@ -519,6 +528,7 @@ export class OmpAdapter implements EngineAdapter {
     // 收尾，chatStore 会拿着旧 usage 再次触发自动压缩
     // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
+    this.compactPromptActive = compactTurn;
     const turnId = ++this.turnId;
     this.turnToolCallIds.clear();
     this.splitter.reset();
@@ -568,6 +578,12 @@ export class OmpAdapter implements EngineAdapter {
         if (this.lastUsage && Number.isFinite(after) && after >= 0 && after < before) {
           this.lastUsage = { used: after, size: this.lastUsage.size };
           this.emit({ type: 'usage.update', used: after, size: this.lastUsage.size });
+        }
+        if (Number.isFinite(before) && Number.isFinite(after) && after < before) {
+          const t = formatCompactionTitle(before, after, this.lastUsage?.size, false);
+          this.emit({ type: 'text.delta', turnId, text: L(t.zh, t.en) });
+        } else if (this.turnTextBuffer) {
+          this.emit({ type: 'text.delta', turnId, text: this.turnTextBuffer });
         }
       }
       // 优先级：prompt 响应的真实 usage（实测 17.1.8 带 inputTokens/
@@ -628,6 +644,36 @@ export class OmpAdapter implements EngineAdapter {
         });
         return;
       }
+      // 上游生成失败假正常检测（GENERATION_FAILED_RE）：omp 把模型畸形工具调用
+      // 当普通文本流回、按 end_turn 收尾，客户端眼里回合「成功」→ 无错误态、
+      // 不重试、无人值守循环静默停摆。改判 error 回合，自动重试链（继续）接管；
+      // 引擎侧上下文完好，不发 contextLost。
+      const failedReason = this.detectGenerationFailure();
+      if (failedReason) {
+        log.warn('engine.omp', 'generation-failure signature detected in turn text', {
+          turnId,
+          reason: failedReason,
+          elapsedMs: Date.now() - started,
+        });
+        this.emit({
+          type: 'error',
+          turnId,
+          source: 'provider',
+          message: L(
+            `模型生成了畸形的工具调用（${failedReason}），本回合未完成；将自动重试续跑。`,
+            `The model produced a malformed tool call (${failedReason}); the turn did not complete and will be retried automatically.`,
+          ),
+        });
+        this.emit({
+          type: 'turn.ended',
+          turnId,
+          stopReason: 'error',
+          usage,
+          durationMs: Date.now() - started,
+          backgroundPending: this.bgAlive > 0,
+        });
+        return;
+      }
       this.emit({
         type: 'turn.ended',
         turnId,
@@ -653,6 +699,7 @@ export class OmpAdapter implements EngineAdapter {
     } finally {
       this.turnWatchdog.disarm();
       this.promptActive = false;
+      this.compactPromptActive = false;
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -666,6 +713,15 @@ export class OmpAdapter implements EngineAdapter {
     const text = this.turnTextBuffer.trim();
     if (!text || text.length >= 200) return undefined;
     return UPSTREAM_SESSION_CONFLICT_RE.test(text) ? text : undefined;
+  }
+
+  /** 上游生成失败假正常识别：回合文本尾部命中 GENERATION_FAILED_RE 即认定。
+   *  omp 的失败原话必定独占收尾（其 agent loop 在该次生成失败后直接放弃本回合），
+   *  尾部锚定让「模型先答了几句再失败」也能命中；正常回答极少以此结尾，误伤
+   *  代价仅为一次「继续」自动重试。命中返回 finish reason，否则 undefined。 */
+  private detectGenerationFailure(): string | undefined {
+    const m = GENERATION_FAILED_RE.exec(this.turnTextBuffer.trim());
+    return m ? m[1] : undefined;
   }
 
   /** 看门狗火灾 = 引擎连续 min 分钟零协议输出。session/cancel 是通知
@@ -920,6 +976,10 @@ export class OmpAdapter implements EngineAdapter {
         this.turnOutputChars += text.length;
         if (this.turnTextBuffer.length < TURN_TEXT_BUFFER_CAP) {
           this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, TURN_TEXT_BUFFER_CAP);
+        }
+        if (this.compactPromptActive) {
+          // /compact 回合延迟到收尾统一格式化发射，防生硬原文流出
+          return;
         }
         if (this.promptActive) {
           for (const part of this.splitter.push(text)) {

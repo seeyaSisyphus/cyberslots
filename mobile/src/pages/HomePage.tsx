@@ -12,7 +12,9 @@ import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper, computeFamilyTimestamps } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper } from '../components/sessionTree';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { SearchSheet } from '../components/SearchSheet';
@@ -50,10 +52,17 @@ const STAGE_KEYS: Record<string, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
+/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
+function orbitStarPath(cx: number, cy: number, r: number): string {
+  const q = r * 0.22;
+  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
+}
+
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.home.collapsedProjects';
 
+const PINNED_GROUP_KEY = '__pinned__';
 function readStoredSort(): SessionSortKey {
   try {
     const v = localStorage.getItem(SORT_STORAGE_KEY);
@@ -153,12 +162,6 @@ export function statusRank(s: SessionSummary, dispatching = false): number {
   }
 }
 
-interface SessionGroup {
-  key: string;
-  label: string;
-  sessions: SessionSummary[];
-}
-
 /** 路径基名（与 SessionCard 同口径；Windows 反斜杠 / POSIX 斜杠通吃）。 */
 function baseName(p: string): string {
   const norm = p.replace(/[\\/]+$/, '');
@@ -168,19 +171,8 @@ function baseName(p: string): string {
 
 /** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
  *  组序由传入的已排序列表自然决定；标题排序时额外按项目名 A-Z 排组。 */
-function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey, chatLabel = '聊天'): SessionGroup[] {
-  const groups = new Map<string, SessionSummary[]>();
-  for (const s of sorted) {
-    const key = s.chatMode === 'work' && (s.worktreeSource ?? s.cwd) ? (s.worktreeSource ?? s.cwd)! : '';
-    const list = groups.get(key);
-    if (list) list.push(s);
-    else groups.set(key, [s]);
-  }
-  const result = [...groups.entries()].map(([key, sessions]) => ({
-    key,
-    label: key ? baseName(key) : chatLabel,
-    sessions,
-  }));
+function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey, chatLabel = '聊天'): ProjectGroup<SessionSummary>[] {
+  const result = groupSessionsByProject(sorted, chatLabel);
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   }
@@ -240,38 +232,52 @@ function SessionListRows({
 function PinnedGroup({
   sessions,
   allSessions,
+  collapsed,
+  onToggle,
   collapsedBranches,
   onToggleBranch,
   label,
 }: {
   sessions: SessionSummary[];
   allSessions: SessionSummary[];
+  collapsed: boolean;
+  onToggle: () => void;
   collapsedBranches: ReadonlySet<string>;
   onToggleBranch: (id: string) => void;
   label: string;
 }): JSX.Element {
   return (
     <div className="overflow-hidden rounded-[20px]">
-      <div
-        className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2"
+      <button
+        onClick={onToggle}
+        title={label}
+        className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2 text-left"
         style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
       >
-        <Pin size={14} style={{ color: 'var(--accent)' }} />
+        <Pin size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
         <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
           {label}
         </span>
         <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
           {sessions.length}
         </span>
-      </div>
-      <div className="mt-1.5 space-y-2 pl-1">
-        <SessionListRows
-          sessions={sessions}
-          allSessions={allSessions}
-          collapsedBranches={collapsedBranches}
-          onToggleBranch={onToggleBranch}
-        />
-      </div>
+        <span
+          className="shrink-0 transition-transform duration-200"
+          style={{ transform: collapsed ? 'rotate(0deg)' : 'rotate(90deg)' }}
+        >
+          <Ic name="chevR" size={13} />
+        </span>
+      </button>
+      <CollapsibleGroup open={!collapsed}>
+        <div className="mt-1.5 space-y-2 pl-1">
+          <SessionListRows
+            sessions={sessions}
+            allSessions={allSessions}
+            collapsedBranches={collapsedBranches}
+            onToggleBranch={onToggleBranch}
+          />
+        </div>
+      </CollapsibleGroup>
     </div>
   );
 }
@@ -769,7 +775,7 @@ export default function HomePage(): JSX.Element {
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
           >
             {manualRefreshing ? (
-              <BrandSpinner size={13} />
+              <BrandSpinner size={13} color="var(--accent)" />
             ) : (
               <RefreshCw size={14} className="transition-transform duration-200" />
             )}
@@ -806,53 +812,113 @@ export default function HomePage(): JSX.Element {
           ) : (
             <>
               {/* 活跃/待处理赛马专属条：仅在有活跃/中断赛马时浮现，点击直达赛马大厅 */}
-              {activeHomeRace && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    haptics.impact('light');
-                    location.hash = `#race/${activeHomeRace.id}`;
-                  }}
-                  className="flex w-full items-center justify-between gap-2.5 overflow-hidden rounded-[18px] p-2.5 text-left transition active:scale-[0.98] active:bg-bg-hover"
-                  style={{
-                    background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
-                    border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
-                  }}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-2">
-                    <span className="text-[14px] shrink-0">🏇</span>
-                    {activeHomeRace.stage !== 'done' && !activeHomeRace.interrupted && !activeHomeRace.error && !activeHomeRace.awaitingDecision && !activeHomeRace.awaitingFinalize ? (
-                      <BrandSpinner size={13} color="var(--accent)" />
-                    ) : (
+              {activeHomeRace && (() => {
+                const raceBusy =
+                  activeHomeRace.stage !== 'done' &&
+                  !activeHomeRace.interrupted &&
+                  !activeHomeRace.error &&
+                  !activeHomeRace.awaitingDecision &&
+                  !activeHomeRace.awaitingFinalize;
+                const stageLabel =
+                  activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
+                    ? t('raceHomeStripError')
+                    : activeHomeRace.interrupted
+                      ? t('racePillStopped')
+                      : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize
+                        ? t('raceStageJudging')
+                        : activeHomeRace.stage === 'planning'
+                          ? activeHomeRace.roles?.racerC
+                            ? t('raceStagePlanningThree')
+                            : t('raceStagePlanning')
+                          : activeHomeRace.stage === 'building' && activeHomeRace.repairRound
+                            ? t('raceStageRepairing')
+                            : t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStagePlanning');
+
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.impact('light');
+                      location.hash = `#race/${activeHomeRace.id}`;
+                    }}
+                    className="flex w-full items-center justify-between gap-2.5 overflow-hidden rounded-[18px] p-2.5 text-left transition active:scale-[0.98] active:bg-bg-hover"
+                    style={{
+                      background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
+                      border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
+                    }}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {/* 赛马图标圆片：执行态外圈行星引力星轨公转绕转 */}
                       <span
-                        className="h-2 w-2 shrink-0 rounded-full"
-                        style={{
-                          background:
-                            activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
-                              ? 'var(--err)'
-                              : 'var(--warn)',
-                        }}
-                      />
-                    )}
-                    <span className="shrink-0 text-[12.5px] font-semibold text-accent">
-                      {activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
-                        ? t('raceHomeStripError')
-                        : activeHomeRace.interrupted
-                          ? t('raceHomeStripInterrupted', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStageDone') })
-                          : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize
-                            ? t('raceHomeStripAttention', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStageJudging') })
-                            : t('raceHomeStripRunning', { stage: t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStagePlanning') })}
+                        className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                          raceBusy ? 'ring-1 ring-accent/35 shadow-sm' : ''
+                        }`}
+                        style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
+                        aria-hidden
+                      >
+                        <span className="text-[14px] leading-none select-none">🏇</span>
+                        {raceBusy ? (
+                          <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
+                            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" className="overflow-visible">
+                              {/* 淡淡的金色引力星轨 */}
+                              <circle
+                                cx="18"
+                                cy="18"
+                                r="15.5"
+                                stroke="var(--accent)"
+                                strokeWidth="0.8"
+                                strokeDasharray="1.5 2.5"
+                                opacity="0.35"
+                              />
+                              {/* 顺时针公转星芒群 */}
+                              <g className="engine-orbit-ring" style={{ transformOrigin: '18px 18px' }}>
+                                {/* 主星芒 (12点) */}
+                                <path
+                                  className="brand-sparkle"
+                                  style={{ animationDelay: '0s' }}
+                                  d={orbitStarPath(18, 2.5, 3.0)}
+                                  fill="var(--brand-star, #cea54b)"
+                                />
+                                {/* 次星芒 (4点) */}
+                                <path
+                                  className="brand-sparkle"
+                                  style={{ animationDelay: '-0.8s' }}
+                                  d={orbitStarPath(29.69, 24.75, 2.3)}
+                                  fill="var(--brand-star, #cea54b)"
+                                />
+                                {/* 伴星芒 (8点) */}
+                                <path
+                                  className="brand-sparkle"
+                                  style={{ animationDelay: '-0.4s' }}
+                                  d={orbitStarPath(6.31, 24.75, 1.9)}
+                                  fill="var(--brand-star, #cea54b)"
+                                />
+                              </g>
+                            </svg>
+                          </div>
+                        ) : activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered) ? (
+                          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
+                        ) : activeHomeRace.interrupted ? (
+                          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
+                        ) : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize ? (
+                          <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
+                        ) : null}
+                      </span>
+
+                      {/* 赛马任务标题：居中独占主要横向视口 */}
+                      <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
+                        {activeHomeRace.prompt}
+                      </span>
+                    </div>
+
+                    {/* 右侧环节名：精炼呈现当前环节并保留直达箭头 */}
+                    <span className="flex shrink-0 items-center gap-0.5 text-[11.5px] font-semibold text-accent">
+                      <span>{stageLabel}</span>
+                      <ArrowUpRight size={12} className="opacity-75" />
                     </span>
-                    <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
-                      {activeHomeRace.prompt}
-                    </span>
-                  </div>
-                  <span className="flex shrink-0 items-center gap-0.5 text-[11px] font-medium text-accent">
-                    <span>{t('raceHomeStripEnter')}</span>
-                    <ArrowUpRight size={12} />
-                  </span>
-                </button>
-              )}
+                  </button>
+                );
+              })()}
               {/* 待审批动态提醒卡片：有待审批或待提问时在会话列表最顶部自然浮现 */}
               {approvals.length > 0 && (
                 <div
@@ -916,6 +982,8 @@ export default function HomePage(): JSX.Element {
                 <PinnedGroup
                   sessions={pinnedSessions}
                   allSessions={sessions}
+                  collapsed={Boolean(collapsedGroups[PINNED_GROUP_KEY])}
+                  onToggle={() => toggleGroup(PINNED_GROUP_KEY)}
                   collapsedBranches={collapsedBranches}
                   onToggleBranch={toggleBranch}
                   label={t('pinnedChats')}
@@ -1139,7 +1207,7 @@ export default function HomePage(): JSX.Element {
               className="flex items-center justify-center gap-2 rounded-xl px-3 py-3 text-[12px]"
               style={{ border: '1px dashed var(--line)', color: 'var(--ink-faint)' }}
             >
-              {enginesLoading && <BrandSpinner size={13} />} 正在获取引擎…
+              {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
             </div>
           ) : (
             <EnginePicker engines={engines} engineId={engineId} onSelect={setEngineId} />
@@ -1314,7 +1382,7 @@ export default function HomePage(): JSX.Element {
           )}
           {creating && (
             <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              <BrandSpinner size={13} />{' '}
+              <BrandSpinner size={13} color="var(--accent)" />{' '}
               {worktreeOn
                 ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
                 : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}

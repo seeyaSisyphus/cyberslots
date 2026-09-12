@@ -519,7 +519,7 @@ function ActionPreview({ card }: { card: PendingApproval }): JSX.Element {
           )}
         </div>
       )}
-      {zoom && <Lightbox src={zoom} onClose={() => setZoom(null)} />}
+      <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
     </div>
   );
 }
