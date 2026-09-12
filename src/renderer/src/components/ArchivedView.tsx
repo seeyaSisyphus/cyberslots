@@ -15,6 +15,7 @@ import {
   ArchiveRestore,
   CalendarX2,
   Check,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   ChevronsUpDown,
@@ -23,6 +24,7 @@ import {
   Folder,
   Layers,
   MessageCircle,
+  Minus,
   Search,
   Sparkles,
   Trash2,
@@ -42,6 +44,36 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
+
+/** 圆形复选指示器（未选为清爽细圈，全选为实心带勾，半选为实心带减号）。 */
+function SelectionCircle({
+  state,
+  onClick,
+  className = '',
+}: {
+  state: 'checked' | 'indeterminate' | 'unchecked';
+  onClick?: (e: React.MouseEvent) => void;
+  className?: string;
+}): JSX.Element {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full transition-all duration-150 ${
+        state === 'checked' || state === 'indeterminate'
+          ? 'bg-accent text-white shadow-xs'
+          : 'border border-line/80 bg-transparent hover:border-accent text-transparent'
+      } ${className}`}
+      aria-checked={state === 'checked' ? 'true' : state === 'indeterminate' ? 'mixed' : 'false'}
+    >
+      {state === 'checked' ? (
+        <Check size={10} strokeWidth={3} className="text-white" />
+      ) : state === 'indeterminate' ? (
+        <Minus size={10} strokeWidth={3} className="text-white" />
+      ) : null}
+    </button>
+  );
+}
 
 const EMPTY_WORKSPACES: WorkspaceInfo[] = [];
 const SEARCH_DEBOUNCE_MS = 120;
@@ -182,6 +214,89 @@ export default function ArchivedView(): JSX.Element | null {
   const toggleGroup = (key: string): void => {
     setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
   };
+  // 批量选择模式：开启后会话左侧出现选择框，支持按项目全选与批量删除/还原。
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchDeleting, setBatchDeleting] = useState(false);
+  const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
+
+  const allFilteredIds = useMemo(() => filtered.map((s) => s.id), [filtered]);
+  const allSelected = allFilteredIds.length > 0 && allFilteredIds.every((id) => selectedIds.has(id));
+  const someSelected = allFilteredIds.some((id) => selectedIds.has(id));
+
+  const toggleSelectOne = useCallback((id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const selectMultiple = useCallback((ids: string[], select: boolean) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) {
+        if (select) next.add(id);
+        else next.delete(id);
+      }
+      return next;
+    });
+  }, []);
+
+  const toggleSelectAll = useCallback(() => {
+    if (allSelected) {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of allFilteredIds) next.delete(id);
+        return next;
+      });
+    } else {
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of allFilteredIds) next.add(id);
+        return next;
+      });
+    }
+  }, [allSelected, allFilteredIds]);
+
+  const runBatchDelete = async (): Promise<void> => {
+    if (batchDeleting || selectedIds.size === 0) return;
+    setBatchDeleting(true);
+    try {
+      const targets = [...selectedIds];
+      for (const id of targets) {
+        try {
+          await useChatStore.getState().deleteSession(id);
+        } catch {
+          // deleteSession 内部已记 rlog
+        }
+      }
+      setSelectedIds(new Set());
+      setBatchDeleteConfirmOpen(false);
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
+  const runBatchRestore = async (): Promise<void> => {
+    if (batchDeleting || selectedIds.size === 0) return;
+    setBatchDeleting(true);
+    try {
+      const targets = [...selectedIds];
+      for (const id of targets) {
+        try {
+          await useChatStore.getState().archiveSession(id, false);
+        } catch {
+          // 忽略单项异常
+        }
+      }
+      setSelectedIds(new Set());
+    } finally {
+      setBatchDeleting(false);
+    }
+  };
+
 
   // 搜索时只在 query / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
   useEffect(() => {
@@ -201,19 +316,34 @@ export default function ArchivedView(): JSX.Element | null {
     } else {
       if (listRef.current) savedScrollTop.current = listRef.current.scrollTop;
       setConfirmOpen(false);
+      setBatchDeleteConfirmOpen(false);
+      setBatchMode(false);
+      setSelectedIds(new Set());
     }
   }, [open]);
 
   // 编辑/输入类弹窗策略：归档弹窗禁止 click-outside 关闭，只允许
   // 关闭按钮或 Esc。删除进行中连 Esc/关闭按钮也一并拦截。
   const closeModal = (): void => {
-    if (cleaning) return;
+    if (cleaning || batchDeleting) return;
+    setBatchMode(false);
+    setSelectedIds(new Set());
+    setBatchDeleteConfirmOpen(false);
     useChatStore.setState({ archivedOpen: false });
   };
   const close = (): void => {
-    if (cleaning) return;
+    if (cleaning || batchDeleting) return;
+    if (batchDeleteConfirmOpen) {
+      setBatchDeleteConfirmOpen(false);
+      return;
+    }
     if (confirmOpen) {
       setConfirmOpen(false);
+      return;
+    }
+    if (batchMode) {
+      setBatchMode(false);
+      setSelectedIds(new Set());
       return;
     }
     closeModal();
@@ -232,6 +362,7 @@ export default function ArchivedView(): JSX.Element | null {
   useEscClose(open, close);
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
+  const batchConfirmTransition = useOverlayTransition(batchDeleteConfirmOpen, MOTION_MODAL);
 
   if (!mounted) return null;
 
@@ -338,6 +469,19 @@ export default function ArchivedView(): JSX.Element | null {
                       busy={clearingAll}
                       onConfirm={() => void clearAll()}
                     />
+                    <Tip content={batchMode ? t('archivedBatchExit') : t('archivedBatchSelect')}>
+                      <button
+                        type="button"
+                        aria-label={batchMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
+                        onClick={() => {
+                          setBatchMode(!batchMode);
+                          setSelectedIds(new Set());
+                        }}
+                        className={`rounded-md p-1 transition hover:bg-bg-hover ${batchMode ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}
+                      >
+                        <CheckSquare size={15} />
+                      </button>
+                    </Tip>
                     <Tip content={t('archivedCleanup')}>
                       <button
                         onClick={() => {
@@ -453,6 +597,70 @@ export default function ArchivedView(): JSX.Element | null {
                     <ChevronDown size={11} className="pointer-events-none absolute right-1.5 text-ink-faint" />
                   </div>
                 </div>
+                {batchMode && (
+                  <div className="mt-2 flex items-center justify-between rounded-xl border border-accent/30 bg-accent/5 px-3 py-1.5 shadow-xs">
+                    <div className="flex items-center gap-2">
+                      <div
+                        role="button"
+                        tabIndex={0}
+                        onClick={toggleSelectAll}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            toggleSelectAll();
+                          }
+                        }}
+                        className="flex cursor-pointer select-none items-center gap-1.5 text-[11.5px] font-medium text-ink transition hover:text-accent"
+                      >
+                        <SelectionCircle
+                          state={allSelected ? 'checked' : someSelected ? 'indeterminate' : 'unchecked'}
+                        />
+                        <span>{t('archivedBatchSelected', { n: selectedIds.size })}</span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={toggleSelectAll}
+                        className="rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        {allSelected ? t('deselectAll') : t('selectAll')}
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      {selectedIds.size > 0 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => void runBatchRestore()}
+                            disabled={batchDeleting}
+                            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-accent transition hover:bg-accent/15 disabled:opacity-50"
+                          >
+                            <ArchiveRestore size={13} />
+                            <span>{t('archivedBatchRestore', { n: selectedIds.size })}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setBatchDeleteConfirmOpen(true)}
+                            disabled={batchDeleting}
+                            className="flex items-center gap-1 rounded-lg bg-err/10 px-2.5 py-1 text-[11.5px] font-medium text-err transition hover:bg-err/20 disabled:opacity-50"
+                          >
+                            <Trash2 size={13} />
+                            <span>{t('archivedBatchDelete', { n: selectedIds.size })}</span>
+                          </button>
+                        </>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setBatchMode(false);
+                          setSelectedIds(new Set());
+                        }}
+                        className="rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                      >
+                        {t('archivedBatchExit')}
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -589,6 +797,10 @@ export default function ArchivedView(): JSX.Element | null {
                       collapsed={!!collapsedGroups[workspace.id]}
                       onToggleCollapse={() => toggleGroup(workspace.id)}
                       onOpen={closeModal}
+                      batchMode={batchMode}
+                      selectedIds={selectedIds}
+                      onToggleSelect={toggleSelectOne}
+                      onSelectMultiple={selectMultiple}
                     />
                   ))}
                   {groups.projects.map(({ cwd, name, sessions: list }) => (
@@ -620,6 +832,10 @@ export default function ArchivedView(): JSX.Element | null {
                       collapsed={!!collapsedGroups[cwd]}
                       onToggleCollapse={() => toggleGroup(cwd)}
                       onOpen={closeModal}
+                      batchMode={batchMode}
+                      selectedIds={selectedIds}
+                      onToggleSelect={toggleSelectOne}
+                      onSelectMultiple={selectMultiple}
                     />
                   ))}
                   {groups.chats.length > 0 && (
@@ -640,6 +856,10 @@ export default function ArchivedView(): JSX.Element | null {
                       collapsed={!!collapsedGroups['__chats__']}
                       onToggleCollapse={() => toggleGroup('__chats__')}
                       onOpen={closeModal}
+                      batchMode={batchMode}
+                      selectedIds={selectedIds}
+                      onToggleSelect={toggleSelectOne}
+                      onSelectMultiple={selectMultiple}
                     />
                   )}
                 </>
@@ -702,6 +922,50 @@ export default function ArchivedView(): JSX.Element | null {
                     </button>
                     <button
                       onClick={() => void runCleanup()}
+                      className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                    >
+                      {t('archivedCleanupConfirmRun')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
+      {batchConfirmTransition.mounted &&
+        createPortal(
+          <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${batchConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+            <div
+              className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${batchConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+            >
+              <div className="flex items-start gap-3 px-5 pt-4">
+                <span className="mt-0.5 shrink-0 rounded-xl bg-err/15 p-2 text-err">
+                  <Trash2 size={15} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold text-ink">
+                    {t('archivedBatchDeleteConfirmTitle', { n: selectedIds.size })}
+                  </div>
+                  <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedBatchDeleteConfirmBody')}</div>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 px-5 pb-4 pt-4">
+                {batchDeleting ? (
+                  <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
+                    <BrandSpinner size={13} />
+                    <span>{t('deleting')}</span>
+                  </span>
+                ) : (
+                  <>
+                    <button
+                      onClick={() => setBatchDeleteConfirmOpen(false)}
+                      className="rounded-xl px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('archivedCleanupCancel')}
+                    </button>
+                    <button
+                      onClick={() => void runBatchDelete()}
                       className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
                     >
                       {t('archivedCleanupConfirmRun')}
@@ -800,6 +1064,10 @@ function GroupBlock({
   onOpenHit,
   collapsed,
   onToggleCollapse,
+  batchMode,
+  selectedIds,
+  onToggleSelect,
+  onSelectMultiple,
 }: {
   icon: React.ReactNode;
   label: string;
@@ -815,6 +1083,10 @@ function GroupBlock({
   onOpenHit: (sessionId: string, messageId?: string) => void;
   collapsed?: boolean;
   onToggleCollapse?: () => void;
+  batchMode?: boolean;
+  selectedIds?: Set<string>;
+  onToggleSelect?: (id: string) => void;
+  onSelectMultiple?: (ids: string[], select: boolean) => void;
 }): JSX.Element {
   const t = useT();
   const [clearing, setClearing] = useState(false);
@@ -824,6 +1096,11 @@ function GroupBlock({
     if (onToggleCollapse) onToggleCollapse();
     else setLocalCollapsed((c) => !c);
   };
+
+  const groupSessionIds = useMemo(() => list.map((s) => s.id), [list]);
+  const groupAllSelected = groupSessionIds.length > 0 && groupSessionIds.every((id) => selectedIds?.has(id));
+  const groupSomeSelected = groupSessionIds.some((id) => selectedIds?.has(id));
+  const groupState = groupAllSelected ? 'checked' : groupSomeSelected ? 'indeterminate' : 'unchecked';
 
   const clearGroup = async (): Promise<void> => {
     setClearing(true);
@@ -844,6 +1121,16 @@ function GroupBlock({
   return (
     <div className="pb-1">
       <div className="group flex items-center gap-1.5 px-2.5 pb-1 pt-3">
+        {batchMode && onSelectMultiple && (
+          <SelectionCircle
+            state={groupState}
+            onClick={(e) => {
+              e.stopPropagation();
+              onSelectMultiple(groupSessionIds, !groupAllSelected);
+            }}
+            className="mr-0.5"
+          />
+        )}
         <Tip content={hint} side="bottom">
           <button
             type="button"
@@ -860,13 +1147,15 @@ function GroupBlock({
             <span className="shrink-0 font-normal tabular-nums text-ink-faint/70">{list.length}</span>
           </button>
         </Tip>
-        <ConfirmTrashButton
-          title={t('archivedClearGroup')}
-          confirmTitle={t('confirmDelete')}
-          hoverReveal
-          busy={clearing}
-          onConfirm={() => void clearGroup()}
-        />
+        {!batchMode && (
+          <ConfirmTrashButton
+            title={t('archivedClearGroup')}
+            confirmTitle={t('confirmDelete')}
+            hoverReveal
+            busy={clearing}
+            onConfirm={() => void clearGroup()}
+          />
+        )}
       </div>
       <CollapsibleGroup expanded={!isCollapsed}>
         <div className="pl-[18px]">
@@ -879,6 +1168,9 @@ function GroupBlock({
               searchQuery={searchQuery}
               onOpen={onOpen}
               onOpenHit={onOpenHit}
+              batchMode={batchMode}
+              selected={selectedIds?.has(meta.id)}
+              onToggleSelect={onToggleSelect}
             />
           ))}
         </div>
@@ -894,6 +1186,9 @@ function ArchivedRow({
   searchQuery,
   onOpen,
   onOpenHit,
+  batchMode,
+  selected,
+  onToggleSelect,
 }: {
   meta: SessionMeta;
   result?: SessionSearchResult;
@@ -901,6 +1196,9 @@ function ArchivedRow({
   searchQuery: string;
   onOpen: () => void;
   onOpenHit: (sessionId: string, messageId?: string) => void;
+  batchMode?: boolean;
+  selected?: boolean;
+  onToggleSelect?: (id: string) => void;
 }): JSX.Element {
   const t = useT();
   const selectSession = useChatStore((s) => s.selectSession);
@@ -917,12 +1215,25 @@ function ArchivedRow({
 
   return (
     <div>
-      <Tip content={t('archivedOpenSession')} side="bottom">
+      <Tip content={batchMode ? undefined : t('archivedOpenSession')} side="bottom">
         <div
-          onClick={openSession}
+          onClick={batchMode ? () => onToggleSelect?.(meta.id) : openSession}
           data-session-id={meta.id}
-          className="group flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 transition hover:bg-bg-hover"
+          className={`group flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 transition ${
+            selected
+              ? 'border border-accent/35 bg-accent/10 shadow-2xs hover:bg-accent/15'
+              : 'border border-transparent hover:bg-bg-hover'
+          }`}
         >
+          {batchMode && (
+            <SelectionCircle
+              state={selected ? 'checked' : 'unchecked'}
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSelect?.(meta.id);
+              }}
+            />
+          )}
           {/* 引擎标签定宽居中 —— 不同长度引擎名（Codex ~ Antigravity）行间对齐。
               文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
               仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
@@ -932,39 +1243,41 @@ function ArchivedRow({
           <span className="min-w-0 flex-1 truncate text-ui text-ink">
             {searching && result ? <HighlightText text={meta.title} query={searchQuery} /> : meta.title}
           </span>
-            {searching && result && (
-              <span className="shrink-0 rounded-full bg-bg-panel px-1.5 py-0.5 text-[9.5px] tabular-nums text-ink-faint">
-                {result.totalMatches}
-              </span>
-            )}
+          {searching && result && (
+            <span className="shrink-0 rounded-full bg-bg-panel px-1.5 py-0.5 text-[9.5px] tabular-nums text-ink-faint">
+              {result.totalMatches}
+            </span>
+          )}
           <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>
-          <Tip content={t('unarchive')}>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                void archiveSession(meta.id, false);
-              }}
-              className="rounded-lg p-1 text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-active hover:text-accent group-hover:opacity-100"
-            >
-              <ArchiveRestore size={14} />
-            </button>
-          </Tip>
-          <ConfirmTrashButton
-            title={t('remove')}
-            confirmTitle={t('confirmDelete')}
-            hoverReveal
-            busy={deleting}
-            onConfirm={() => {
-              setDeleting(true);
-              // worktree 会话先走删除预检（脏工作区/分支有提交 → 弹确认框）；
-              // 预检期间 busy 保持 BrandSpinner。
-              void useChatStore
-                .getState()
-                .requestDeleteSession(meta.id)
-                .catch(() => undefined) // deleteSession 内已落 rlog
-                .finally(() => setDeleting(false));
-            }}
-          />
+          {!batchMode && (
+            <>
+              <Tip content={t('unarchive')}>
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void archiveSession(meta.id, false);
+                  }}
+                  className="rounded-lg p-1 text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-active hover:text-accent group-hover:opacity-100"
+                >
+                  <ArchiveRestore size={14} />
+                </button>
+              </Tip>
+              <ConfirmTrashButton
+                title={t('remove')}
+                confirmTitle={t('confirmDelete')}
+                hoverReveal
+                busy={deleting}
+                onConfirm={() => {
+                  setDeleting(true);
+                  void useChatStore
+                    .getState()
+                    .requestDeleteSession(meta.id)
+                    .catch(() => undefined)
+                    .finally(() => setDeleting(false));
+                }}
+              />
+            </>
+          )}
         </div>
       </Tip>
 
@@ -980,8 +1293,8 @@ function ArchivedRow({
                 <FileText size={10} className="self-center" />
                 {t('searchTitleMatch')}
               </span>
-              <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-soft">
-                <HighlightText text={meta.title} query={searchQuery} />
+              <span className="min-w-0 truncate text-[11.5px] text-ink-soft">
+                <HighlightText text={result.titleHit.snippet} query={searchQuery} />
               </span>
             </button>
           )}

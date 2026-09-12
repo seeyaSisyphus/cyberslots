@@ -176,4 +176,67 @@ describe('ArchivedView', () => {
     expect(highlight?.messageId).toBe('m-1');
     expect(highlight?.query).toBe('needle');
   });
+
+  it('supports batch selection, project-level select all, and batch deletion', async () => {
+    const deleteSessionSpy = vi.fn().mockImplementation(async (id: string) => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.filter((m) => m.id !== id),
+      }));
+    });
+    useChatStore.setState({ deleteSession: deleteSessionSpy });
+
+    await mount(<ArchivedView />);
+
+    // 找到开启批量选择按钮
+    const batchToggleBtn = document.body.querySelector<HTMLButtonElement>('button[aria-label="批量选择"]');
+    expect(batchToggleBtn).toBeDefined();
+
+    // 点击开启批量选择
+    await act(async () => {
+      batchToggleBtn!.click();
+    });
+
+    // 此时出现批量操作条，已选 0 项
+    expect(document.body.textContent).toContain('已选 0 项');
+
+    // 找到项目组头的选择圆圈
+    const groupCheckbox = document.body.querySelector<HTMLButtonElement>('.group button[aria-checked]');
+    expect(groupCheckbox).toBeDefined();
+    expect(groupCheckbox?.getAttribute('aria-checked')).toBe('false');
+
+    // 点击项目组头选择框进行全选
+    await act(async () => {
+      groupCheckbox!.click();
+    });
+
+    // 该项目下 2 个会话全选
+    expect(document.body.textContent).toContain('已选 2 项');
+    expect(groupCheckbox?.getAttribute('aria-checked')).toBe('true');
+
+    // 找到批量删除按钮
+    const batchDeleteBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((btn) =>
+      btn.textContent?.includes('批量删除'),
+    );
+    expect(batchDeleteBtn).toBeDefined();
+
+    // 点击批量删除打开二次确认弹窗
+    await act(async () => {
+      batchDeleteBtn!.click();
+    });
+
+    expect(document.body.textContent).toContain('永久删除选中的 2 个归档会话？');
+
+    // 找到弹窗内的确认删除按钮
+    const confirmDeleteBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+      (btn) => btn.className.includes('bg-err') && btn.textContent?.includes('确认删除'),
+    );
+    expect(confirmDeleteBtn).toBeDefined();
+
+    await act(async () => {
+      confirmDeleteBtn!.click();
+    });
+
+    expect(deleteSessionSpy).toHaveBeenCalledWith('s-1');
+    expect(deleteSessionSpy).toHaveBeenCalledWith('s-2');
+  });
 });
