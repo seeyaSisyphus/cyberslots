@@ -78,4 +78,11 @@
   - **③ 泳道卡选手管控与初审推荐横幅（`RacePage.tsx` / `RaceDecisionCard.tsx`）** —— 泳道卡集成 3s 武装剔除与停摆重试；决策卡顶部挂载初审推荐横幅（⚡）、一行评语与「查看理由」抽屉，支持一键采纳与忽略；
   - **④ 产物全屏抽屉与分阶段用量统计卡** —— `RaceArtifactSheet` 统一渲染规划、反驳、方案、审计与初审全文；`RaceStatsCard` 汇总 6 阶段耗时、Token 与 USD 名义费用，锁定不折行；
   - **⑤ 泳道直播 2s 快轮询与 `tail: true` 贴底跟随** —— `race.messages` 接入末尾 120 条切片；移动端仅在直播抽屉打开期启动 2s 快轮询（关闭即停），赛马页轮询提速至 2.5s；挂载距底 $>40\text{px}$ 滚动守卫：翻看历史暂停贴底、滑回底部自动恢复；详细架构见 [04-151-mobile-race-decision-audit-and-tail-stream.md](04-151-mobile-race-decision-audit-and-tail-stream.md)。
+
+- **★ 移动端调整选手与环节重跑 · 错误横幅与恢复通道 · 统计卡显示币种双端对齐（2026-09-12，功能设计遗漏与全链路闭环，详见 §4.160）**：
+  - **① 远程通道与控制 RPC 补齐（`rpcHandler.ts` + `remoteStore.ts`）** —— 补齐 `race.updateRole`（逐角色更新引擎/模型/思考深度）、`race.restartPlanning`（重跑规划，未采纳阶段）、`race.rerunJudge`（重新出方案，版本追踪）、`race.revokeAdopt`（撤回采纳，未出终稿反悔窗口）四个 RPC，响应回写最新投影就地更新；
+  - **② 移动端调整选手抽屉 `RaceTuneSheet`** —— 桌面 `RoleTuneDialog` 移动端同构抽屉版；逐角色独立草稿，空值物化防幻影 dirty，仅变更角色触发 updateRole；未安装/DSH 引擎禁用保护；表单编辑类抽屉禁止手势下滑或点击遮罩误关（`dragToDismiss={false}`）；保存后停摆角色与出方案中裁判自动重跑；
+  - **③ 入口上下文收归与桌面同款错误横幅（`RacePage.tsx` + `RaceDecisionCard.tsx`）** —— 坚决废弃顶栏全局脱节按钮；选策略页提供「重跑规划」（ConfirmDialog 二次确认）与「调整选手」；方案评审页提供「重新出方案」（版本追踪等待态）与「调整选手」；赛马报错时弹出桌面同款红色错误横幅（`race.error`），支持重选策略、调整选手、重试当前阶段与 ✕ 本地隐藏，重试拉活后清空 error 自然离场；
+  - **④ 赛马统计卡估算费用接入 `displayCurrency` 显示币种设置（双端收口）** —— 桌面端 `RaceStatsCard.tsx` 从 `useChatStore` 读 `displayCurrency` / `cnyRate` 并传参 `fmtCost`；移动端 `RaceStatsCard.tsx` 本地 `fmtCost` 升级为币种感知版本，从 `useRemoteStore` 读取设置，配置 CNY 时正确以 `¥` 符号与汇率折算显示，彻底解决设置 CNY 仍显 USD 的功能遗漏；
+  - **⑤ 验证** —— 移动端赛马相关测试套件（`RacePage.test.tsx`、`RaceDecisionCard.test.tsx`、`RaceStatsCard.test.tsx` 等 7 个套件 32 项单测）全部 PASS；双端类型检查 0 错误。
 > [← 返回总览](../index.md)
