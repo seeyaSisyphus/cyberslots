@@ -161,6 +161,15 @@ export interface MobileTranslations {
   archivedClearAllConfirmTitle: string;
   archivedClearAllConfirmBody: string;
   archivedCleanupDoneToast: string;
+  archivedBatchSelect: string;
+  archivedBatchExit: string;
+  archivedBatchSelected: string;
+  archivedBatchDelete: string;
+  archivedBatchRestore: string;
+  archivedBatchDeleteConfirmTitle: string;
+  archivedBatchDeleteConfirmMessage: string;
+  selectAll: string;
+  deselectAll: string;
   archivedCleanupFailedPartial: string;
   archivedClearAllDoneToast: string;
   delete: string;

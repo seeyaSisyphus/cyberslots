@@ -158,4 +158,70 @@ describe('ArchivePage', () => {
     });
     expect(document.body.textContent).toContain('符合条件的会话');
   });
+
+  it('支持开启批量选择模式、按项目全选与批量删除二次确认', async () => {
+    const deleteSpy = vi.fn().mockResolvedValue(true);
+    useRemoteStore.setState({ deleteArchivedSession: deleteSpy });
+
+    const container = await mount();
+
+    // 找到开启批量选择按钮
+    const batchBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.getAttribute('aria-label')?.includes('批量选择'),
+    );
+    expect(batchBtn).toBeTruthy();
+
+    // 点击进入批量选择模式
+    await act(async () => {
+      batchBtn!.click();
+    });
+
+    // 出现已选 0 项底栏
+    expect(document.body.textContent).toContain('已选 0 项');
+
+    // 找到项目组头的复选框
+    const groupCheckbox = container.querySelector('div[role="checkbox"]');
+    expect(groupCheckbox).toBeTruthy();
+
+    // 点击项目组头进行该项目全选
+    await act(async () => {
+      (groupCheckbox as HTMLElement).click();
+    });
+
+    // 选中该项目下的 1 项
+    expect(document.body.textContent).toContain('已选 1 项');
+
+    // 点击底栏的「全选」按钮
+    const selectAllBtn = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.textContent === '全选',
+    );
+    expect(selectAllBtn).toBeTruthy();
+    await act(async () => {
+      selectAllBtn!.click();
+    });
+
+    // 找到批量删除按钮
+    const batchDeleteBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('删除 (2)'),
+    );
+    expect(batchDeleteBtn).toBeTruthy();
+    // 点击批量删除弹出确认弹窗
+    await act(async () => {
+      batchDeleteBtn!.click();
+    });
+
+    expect(document.body.textContent).toContain('永久删除选中的 2 个归档会话？');
+
+    // 找到确认弹窗中的删除按钮
+    const confirmBtn = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(
+      (b) => b.textContent === '删除',
+    );
+    expect(confirmBtn).toBeTruthy();
+
+    await act(async () => {
+      confirmBtn!.click();
+    });
+    expect(deleteSpy).toHaveBeenCalledWith('a-1');
+    expect(deleteSpy).toHaveBeenCalledWith('a-2');
+  });
 });
