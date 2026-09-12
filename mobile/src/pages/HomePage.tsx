@@ -787,8 +787,9 @@ export default function HomePage(): JSX.Element {
       <div
         ref={listRef}
         onScroll={handleHomeScroll}
-        className={`view-enter min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-2.5 pb-32 ${!sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
+        className={`view-enter scrollbar-stable min-h-0 flex-1 space-y-2.5 overflow-y-auto pl-4 pr-3 py-2.5 pb-32 [scrollbar-gutter:stable] ${!sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
         style={{
+          scrollbarGutter: 'stable',
           WebkitMaskImage: hasScrolledTop
             ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 calc(100% - 36px), transparent 100%)'
             : 'linear-gradient(to bottom, #000 calc(100% - 36px), transparent 100%)',

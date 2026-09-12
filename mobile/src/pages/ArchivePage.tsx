@@ -1150,7 +1150,8 @@ export default function ArchivePage(): JSX.Element {
             }
           }
         }}
-        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-6"
+        className="scrollbar-stable min-h-0 flex-1 space-y-2.5 overflow-y-auto pl-4 pr-3 pb-6 [scrollbar-gutter:stable]"
+        style={{ scrollbarGutter: 'stable' }}
       >
         {/* 预览清理模式黄色高光横幅 */}
         {preview && (
