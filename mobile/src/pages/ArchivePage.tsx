@@ -942,7 +942,7 @@ export default function ArchivePage(): JSX.Element {
           aria-label={t('refresh')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-50"
         >
-          {refreshing ? <BrandSpinner size={13} /> : <RefreshCw size={14} />}
+          {refreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
         </button>
       </div>
 
@@ -1150,7 +1150,8 @@ export default function ArchivePage(): JSX.Element {
             }
           }
         }}
-        className="min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-6"
+        className="scrollbar-stable min-h-0 flex-1 space-y-2.5 overflow-y-auto pl-4 pr-3 pb-6 [scrollbar-gutter:stable]"
+        style={{ scrollbarGutter: 'stable' }}
       >
         {/* 预览清理模式黄色高光横幅 */}
         {preview && (

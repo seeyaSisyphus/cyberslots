@@ -335,11 +335,11 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
           {/* 状态图标与左侧会话列表保持一致：执行中/后台挂起=品牌三星动效，
               等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
           {bgRunning ? (
-            <BrandSpinner size={12} className="shrink-0" />
+            <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
           ) : !meta.interrupted && meta.status === 'awaiting' ? (
             <CircleHelp size={13} className="shrink-0 animate-pulse" />
           ) : !meta.interrupted && busyUi ? (
-            <BrandSpinner size={12} className="shrink-0" />
+            <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
           ) : (
             <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
           )}
@@ -470,7 +470,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
             }}
             className="flex shrink-0 items-center gap-1 rounded-md border border-err/40 px-2 py-0.5 text-[11.5px] text-err transition hover:bg-err/15 disabled:opacity-50"
           >
-            {retrying ? <BrandSpinner size={11} /> : <RotateCcw size={11} />}
+            {retrying ? <BrandSpinner size={11} color="var(--err)" /> : <RotateCcw size={11} />}
             {t('mcRetry')}
           </button>
         </div>
@@ -536,7 +536,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
           }}
           className="mt-1.5 flex w-full items-center justify-center gap-1.5 rounded-lg bg-warn/15 px-3 py-1.5 text-[11.5px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-60"
         >
-          {resuming ? <BrandSpinner size={11} /> : <Play size={11} />}
+          {resuming ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
           {t('mcInterruptedResume')}
         </button>
       )}
@@ -561,7 +561,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
               onClick={() => void useChatStore.getState().cancelSession(meta.id)}
               className="rounded-md p-1 text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
             >
-              {cancelling ? <BrandSpinner size={12} /> : <Square size={12} />}
+              {cancelling ? <BrandSpinner size={12} color="var(--accent)" /> : <Square size={12} />}
             </button>
           </Tip>
         )}

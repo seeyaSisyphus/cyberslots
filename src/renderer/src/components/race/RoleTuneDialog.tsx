@@ -190,7 +190,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
             disabled={saving}
             className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-40"
           >
-            {saving && <BrandSpinner size={12} />}
+            {saving && <BrandSpinner size={12} color="#fff" />}
             {saving ? t('raceSaving') : t('raceSaveConfig')}
           </button>
         </div>

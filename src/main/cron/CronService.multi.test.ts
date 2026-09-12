@@ -106,6 +106,7 @@ function makeService(opts?: {
       };
     }),
     forkToEngine: vi.fn(async (id: string) => metas.find((m) => m.id === id)),
+    setModel: vi.fn(async () => undefined),
   };
   const settings = {
     get: vi.fn(() => ({ titleGen: { mode: 'program' }, notifications: { taskComplete: false, error: opts?.notificationsError === true } })),
@@ -212,6 +213,18 @@ describe('CronService 多目标批量任务', () => {
     expect(forked?.sessionId).toBe('s1-fork');
     const t = svc.list().find((x) => x.id === 't1')!;
     expect([t.sessionId, ...(t.sessionIds ?? [])].sort()).toEqual(['s1-fork', 's2'].sort());
+  });
+  it('switchEngine 携带 modelId 与 effort 时透传给 forkToEngine，同引擎会话同步调用 setModel', async () => {
+    const metas = [meta('s1'), { ...meta('s2'), engine: 'kimi' as const, modelId: 'old-model' }];
+    const { svc, sessions } = makeService({ metas });
+    const branch = { ...meta('s1-fork'), engine: 'kimi' as const, modelId: 'kimi-k2' };
+    sessions.forkToEngine = vi.fn(async (_id: string, _engine?: string, _opts?: { modelId?: string; effort?: string }) => branch);
+    sessions.setModel = vi.fn(async () => undefined);
+    svc.save(task({ switchEngine: 'kimi', modelId: 'kimi-k2', effort: 'high' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(sessions.forkToEngine).toHaveBeenCalledWith('s1', 'kimi', { modelId: 'kimi-k2', effort: 'high' });
+    expect(sessions.setModel).toHaveBeenCalledWith('s2', 'kimi-k2');
   });
 
   it('switchEngine 引擎不可用 → item 记 error（原因注明），run 不崩', async () => {

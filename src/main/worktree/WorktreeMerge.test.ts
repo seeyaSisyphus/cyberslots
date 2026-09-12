@@ -126,6 +126,22 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     expect(() => git(repo, ['config', `branch.${e.branch}.base`])).toThrow();
   });
 
+  it('finalize 与 cleanup 之间检出变脏 → cleanup 保留检出与分支（未提交工作最后防线）', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const taskTip = commitIn(e.path, 'b.txt', 'from task', 'task work');
+    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    expect(newTip).toBe(taskTip);
+    // 防线场景：finalize 通过后、cleanup 前检出被塞了未提交改动（外部终端/另一实例）。
+    writeFileSync(join(e.path, 'dirty.txt'), 'uncommitted');
+    await expect(worktreeService.mergeCleanupEntry(e, newTip)).resolves.toBe('kept');
+    // 检出与未提交文件原样保留；任务分支也保留（检出挂着 git 拒删，属预期）。
+    expect(existsSync(e.path)).toBe(true);
+    expect(readFileSync(join(e.path, 'dirty.txt'), 'utf8')).toBe('uncommitted');
+    expect(branchExists(repo, e.branch)).toBe(true);
+  });
+
   it('基分支无检出时走 update-ref CAS（不碰任何工作树）', async () => {
     const repo = await makeRepo();
     const { worktree: wt } = await worktreeService.create([repo], 'codex');

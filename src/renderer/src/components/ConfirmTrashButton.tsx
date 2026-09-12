@@ -68,7 +68,7 @@ export function ConfirmTrashButton({
               : `text-ink-faint hover:bg-bg-active hover:text-err ${hoverReveal ? 'opacity-0 group-hover:opacity-100' : ''}`
         }`}
       >
-        {busy ? <BrandSpinner size={13} /> : confirming ? <Check size={iconSize} /> : <Trash2 size={iconSize} />}
+        {busy ? <BrandSpinner size={13} color="var(--accent)" /> : confirming ? <Check size={iconSize} /> : <Trash2 size={iconSize} />}
         {label && <span className="text-[11px]">{busy ? t('deleting') : confirming ? confirmTitle : label}</span>}
       </button>
     </Tip>

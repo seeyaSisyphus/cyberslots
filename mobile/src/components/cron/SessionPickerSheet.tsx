@@ -9,7 +9,9 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
+import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
+
+import { arrangeSessions, filterCollapsedBranches } from '../sessionTree';
 
 import type { SessionSummary } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
@@ -67,6 +69,41 @@ interface SessionGroup {
   sessions: SessionSummary[];
 }
 
+/** 移动端会话选择器单行导轨组件（1.5px 极简半透明圆角引线） */
+function PickerBranchRail({ depth, isLastChild }: { depth: number; isLastChild: boolean }): JSX.Element {
+  const isDepth2 = depth >= 2;
+  const trunkLeft = isDepth2 ? 22 : 8;
+  const lineColor = 'color-mix(in srgb, var(--ink) 12%, transparent)';
+  return (
+    <div className="pointer-events-none absolute bottom-0 left-0 top-0 overflow-visible" aria-hidden="true">
+      {/* 顶部进线 */}
+      <span
+        className="absolute top-0 w-[1.5px]"
+        style={{ left: trunkLeft, height: '50%', background: lineColor }}
+      />
+      {/* 拐角横向弧线 */}
+      <span
+        className="absolute rounded-bl-[10px]"
+        style={{
+          left: trunkLeft,
+          top: 'calc(50% - 10px)',
+          width: 14,
+          height: 10,
+          borderLeft: `1.5px solid ${lineColor}`,
+          borderBottom: `1.5px solid ${lineColor}`,
+        }}
+      />
+      {/* 若非末尾兄弟，向下延展 */}
+      {!isLastChild && (
+        <span
+          className="absolute bottom-0 w-[1.5px]"
+          style={{ left: trunkLeft, top: '50%', background: lineColor }}
+        />
+      )}
+    </div>
+  );
+}
+
 export function SessionPickerSheet({
   open,
   selectedIds,
@@ -86,6 +123,7 @@ export function SessionPickerSheet({
   const [timeField, setTimeField] = useState<TimeField>('updated');
   const [timeRange, setTimeRange] = useState<TimeRange>('all');
   const [checked, setChecked] = useState<Set<string>>(() => new Set(selectedIds));
+  const [collapsedBranchIds, setCollapsedBranchIds] = useState<Set<string>>(() => new Set());
 
   // 每次打开重置勾选集、搜索词与时间筛选（selectedIds 取打开瞬间快照即可）。
   useEffect(() => {
@@ -94,6 +132,7 @@ export function SessionPickerSheet({
     setQuery('');
     setTimeField('updated');
     setTimeRange('all');
+    setCollapsedBranchIds(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -146,6 +185,16 @@ export function SessionPickerSheet({
         if (allOn) next.delete(m.id);
         else next.add(m.id);
       }
+      return next;
+    });
+  };
+
+  const toggleCollapse = (id: string, e: React.MouseEvent): void => {
+    e.stopPropagation();
+    setCollapsedBranchIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
       return next;
     });
   };
@@ -275,47 +324,89 @@ export function SessionPickerSheet({
                   )}
                 </div>
                 <div className="space-y-0.5">
-                  {g.sessions.map((m) => {
-                    const isPre = preselected.has(m.id);
-                    const on = checked.has(m.id);
-                    return (
-                      <div
-                        key={m.id}
-                        onClick={() => toggle(m.id)}
-                        aria-disabled={isPre}
-                        className={`flex w-full items-center gap-2.5 rounded-xl px-1.5 py-2 text-left transition ${
-                          isPre ? 'cursor-not-allowed opacity-50' : 'active:bg-bg-hover'
-                        }`}
-                      >
-                        {/* checkbox 独立盲操区（与行点击解耦的自身热区） */}
-                        <button
-                          type="button"
-                          tabIndex={-1}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            toggle(m.id);
+                  {(() => {
+                    const arranged = arrangeSessions(g.sessions, sessions);
+                    const visibleRows = filterCollapsedBranches(arranged, collapsedBranchIds);
+                    return visibleRows.map((row) => {
+                      const m = row.session;
+                      const isPre = preselected.has(m.id);
+                      const on = checked.has(m.id);
+                      const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
+
+                      return (
+                        <div
+                          key={m.id}
+                          onClick={() => toggle(m.id)}
+                          aria-disabled={isPre}
+                          className={`relative flex w-full items-center gap-2 rounded-xl py-2 pr-1.5 text-left transition ${
+                            isPre ? 'cursor-not-allowed opacity-50' : 'active:bg-bg-hover'
+                          }`}
+                          style={{
+                            paddingLeft: row.depth === 1 ? '22px' : row.depth >= 2 ? '38px' : '6px',
                           }}
-                          aria-label={m.title}
-                          className="flex h-8 w-8 shrink-0 items-center justify-center self-center"
                         >
-                          <span
-                            className={`flex h-4 w-4 items-center justify-center rounded border transition ${
-                              on ? (isPre ? 'border-line bg-bg-active text-ink-faint' : 'border-accent bg-accent text-white') : 'border-line bg-bg-input'
-                            }`}
+                          {/* 分支导轨引线 */}
+                          {row.isBranch && <PickerBranchRail depth={row.depth} isLastChild={row.isLastChild} />}
+
+                          {/* checkbox 独立盲操区（与行点击解耦的自身热区，规则 63） */}
+                          <button
+                            type="button"
+                            tabIndex={-1}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggle(m.id);
+                            }}
+                            aria-label={m.title}
+                            className="flex h-8 w-8 shrink-0 items-center justify-center self-center"
                           >
-                            {on && <Check size={11} />}
+                            <span
+                              className={`flex h-4 w-4 items-center justify-center rounded border transition ${
+                                on ? (isPre ? 'border-line bg-bg-active text-ink-faint' : 'border-accent bg-accent text-white') : 'border-line bg-bg-input'
+                              }`}
+                            >
+                              {on && <Check size={11} />}
+                            </span>
+                          </button>
+
+                          {/* 引擎图标 + 切引擎/分支微标 */}
+                          <span className="flex shrink-0 items-center gap-1 self-center">
+                            {isSwitched ? (
+                              <span className="text-[10px] font-semibold text-accent">⇄</span>
+                            ) : row.isBranch ? (
+                              <span className="text-[10px] text-ink-faint">↳</span>
+                            ) : null}
+                            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
+                              <EngineIcon engine={m.engine} size={14} />
+                            </span>
                           </span>
-                        </button>
-                        <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
-                          <EngineIcon engine={m.engine} size={14} />
-                        </span>
-                        <span className={`min-w-0 flex-1 truncate text-[13px] ${isPre ? 'text-ink-faint' : 'text-ink'}`}>{m.title}</span>
-                        <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
-                          {timeAgo(tsOf(m, timeField))}
-                        </span>
-                      </div>
-                    );
-                  })}
+
+                          {/* 标题 */}
+                          <span className={`min-w-0 flex-1 truncate text-[13px] ${isPre ? 'text-ink-faint' : 'text-ink'}`}>{m.title}</span>
+
+                          {/* 有子分支时折叠手风琴按钮 */}
+                          {row.hasChildren && (
+                            <button
+                              type="button"
+                              tabIndex={-1}
+                              onClick={(e) => toggleCollapse(m.id, e)}
+                              aria-label={row.childrenCollapsed ? '展开分支' : '折叠分支'}
+                              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition active:bg-bg-hover active:text-ink"
+                            >
+                              <ChevronRight
+                                size={12}
+                                className={`transition-transform duration-150 ${row.childrenCollapsed ? '' : 'rotate-90'}`}
+                              />
+                            </button>
+                          )}
+
+                          {/* 时间 */}
+                          <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
+                            {timeAgo(tsOf(m, timeField))}
+                          </span>
+                        </div>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
             );

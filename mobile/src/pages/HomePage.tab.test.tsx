@@ -122,4 +122,26 @@ describe('HomePage 顶部 Tab 切换测试', () => {
       root.unmount();
     });
   });
+
+  it('首页内容列表容器挂载 scrollbar-stable 与对称补偿 padding 防展开折叠时宽度跳变', async () => {
+    const root = createRoot(container);
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+
+    const scrollEl = container.querySelector('.overflow-y-auto') as HTMLDivElement | null;
+    expect(scrollEl).toBeTruthy();
+    expect(scrollEl?.classList.contains('scrollbar-stable')).toBe(true);
+    expect(scrollEl?.classList.contains('pl-4')).toBe(true);
+    expect(scrollEl?.classList.contains('pr-3')).toBe(true);
+
+    // 验证 style 声明了 scrollbarGutter: 'stable'
+    const key = Object.keys(scrollEl!).find((k) => k.startsWith('__reactProps'));
+    const style = (key ? (scrollEl as unknown as Record<string, { style?: Record<string, string> }>)[key]?.style : {}) ?? {};
+    expect(style.scrollbarGutter || scrollEl?.style.scrollbarGutter).toBe('stable');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });
