@@ -2144,11 +2144,15 @@ export class SessionManager {
    * “换引擎继续聊”入口：同会话同目标引擎的并发请求汇合到同一个 promise。
    * 渲染层已有点击单飞锁，这里兜底覆盖双击、IPC 超时重试以及未来其他调用方。
    */
-  async forkToEngine(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
-    const key = `${sessionId}->${engine}`;
+  async forkToEngine(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: { modelId?: string; effort?: string },
+  ): Promise<SessionMeta> {
+    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}`;
     const inflight = this.forkEngineInflight.get(key);
     if (inflight) return inflight;
-    const task = this.forkToEngineInner(sessionId, engine);
+    const task = this.forkToEngineInner(sessionId, engine, opts);
     this.forkEngineInflight.set(key, task);
     try {
       return await task;
@@ -2163,17 +2167,21 @@ export class SessionManager {
    * 分支模型，父会话原生上下文完整保留可无损回切），视觉上接管父会话：
    * 沿用原标题、chained 标记让侧栏折叠链上祖先、消息流末尾追加切换分割线。
    */
-  private async forkToEngineInner(sessionId: string, engine: SessionMeta['engine']): Promise<SessionMeta> {
+  private async forkToEngineInner(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: { modelId?: string; effort?: string },
+  ): Promise<SessionMeta> {
     const src = this.require(sessionId);
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     const engineChanged = engine !== src.meta.engine;
     // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults）：
-    // 切引擎时换用目标引擎配置的默认模型/思考深度，否则 modelId 硬置空串
-    // 会让 OpencodeAdapter 启动兑底回退到目录首项/免费模型（如 Phi-4-Mini），
-    // 设置里配的每引擎默认模型/思考深度在切换后的会话里全部丢失。
+    // 切引擎时换用目标引擎配置的默认模型/思考深度，显式传入 opts 时优先。
     const defaults = this.settings.get().engineDefaults?.[engine];
-    const defaultsModel = defaults?.modelId ?? '';
-    const defaultsEffort = defaults?.effort || undefined;
+    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
+    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
+    const targetModel = opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId);
+    const targetEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort);
     // 空白会话（一条消息都没有）：原地换引擎 — 无历史可保、无上下文可迁，
     // fork 只会留下一个毫无意义的空祖先（侧栏 ⎇ 噪音）；等价于新会话页
     // 重选引擎：不产生分支链、不写切换分割线；contextSeed（多根工作区提示）
@@ -2187,17 +2195,17 @@ export class SessionManager {
       // channel tag belongs to the kimi engine only -- clear it when switching
       // away (buildAdapter re-stamps it if the session ever switches back).
       if (engine !== 'kimi') src.meta.kimiChannel = undefined;
-      if (engineChanged) {
-        src.meta.modelId = defaultsModel;
+      if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
+        src.meta.modelId = targetModel;
         // 旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）→ 换用目标
         // 引擎配置默认（未配置则清除，回落目标引擎默认解析链）。
-        src.meta.effort = defaultsEffort;
+        src.meta.effort = targetEffort;
       }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
       // 原地换引擎后，旧引擎喂过的模型/思考/模式快照全部失效；清掉后
       // buildRuntimeView 才会以新引擎 + 新模型重新兜底，而不是继续显示旧引擎残留。
       // 仅真正换引擎时清/推；切到同一引擎不丢已水合的目录/模式信息。
-      if (engineChanged) {
+      if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
         this.runtimeSnaps.delete(src.meta.id);
         this.touch(src.meta);
         // 同步通知渲染层与远程旁路：engine/modelId/effort 已变，RemoteService
@@ -2235,7 +2243,7 @@ export class SessionManager {
     // 目标引擎 + 目标模型（切引擎用目标默认模型；同引擎续聊沿用当前模型）
     // 判定是否命中视觉配置 —— 命中则把历史图片转写为文字描述注入种子，
     // 让纯文本目标模型能看到历史里的图；转写成功的登记 textedImages。
-    const targetModelId = engineChanged ? defaultsModel : src.meta.modelId;
+    const targetModelId = targetModel;
     const seedImages = await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
     if (seedImages.size) {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
@@ -2258,12 +2266,12 @@ export class SessionManager {
       chained: true, // 侧栏把父会话折叠进本分支（同一条对话只显示最新叶子）
       contextSeed: serializeHistory(history, seedImages),
       // 切到不同引擎时重置模型（否则沿用上一个引擎的模型名）；空串 = 目标引擎用其默认。
-      modelId: engineChanged ? defaultsModel : src.meta.modelId,
+      modelId: targetModel,
         subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
 
       // effort 同 modelId：切引擎时丢弃旧引擎档，改接目标引擎配置默认
       //（未配置则清除，回落目标引擎默认解析链）。
-      effort: engineChanged ? defaultsEffort : src.meta.effort,
+      effort: targetEffort,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
       planMode: PLAN_MODE_SUPPORT[engine] ? src.meta.planMode : false,

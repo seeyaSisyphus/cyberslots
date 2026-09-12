@@ -733,13 +733,25 @@ export class CronService {
       this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
       return false;
     }
-    if (meta.engine === target) return true;
+    if (meta.engine === target) {
+      if (task.modelId && meta.modelId !== task.modelId) {
+        try {
+          await this.sessions.setModel(item.sessionId, task.modelId);
+        } catch (err) {
+          log.warn('cron', 'failed to set model on existing session', { sessionId: item.sessionId, modelId: task.modelId, err });
+        }
+      }
+      return true;
+    }
     if (!(await ensureEngineUsable())) {
       this.setItem(runRec, item, 'error', { error: L(`引擎不可用：${ENGINE_LABELS[target]}`, `Engine unavailable: ${ENGINE_LABELS[target]}`) });
       return false;
     }
     try {
-      const created = await this.sessions.forkToEngine(item.sessionId, target);
+      const created = await this.sessions.forkToEngine(item.sessionId, target, {
+        modelId: task.modelId || undefined,
+        effort: task.effort || undefined,
+      });
       if (created.id !== item.sessionId) {
         const from = item.sessionId;
         item.originSessionId = from;

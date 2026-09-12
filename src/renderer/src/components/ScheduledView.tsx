@@ -402,10 +402,14 @@ function TaskRow({
 
       {hasMeta && (
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-9 text-[10.5px]">
-          <span className="flex items-center gap-1 text-ink-soft">
-            <EngineIcon engine={task.engine} size={11} />
-            {ENGINE_LABELS[task.engine]}
-          </span>
+          {targets.length > 0 && !task.switchEngine ? (
+            <span className="rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft">{t('cronEngineFollow')}</span>
+          ) : (
+            <span className="flex items-center gap-1 text-ink-soft">
+              <EngineIcon engine={task.switchEngine ?? task.engine} size={11} />
+              {ENGINE_LABELS[task.switchEngine ?? task.engine]}
+            </span>
+          )}
           {task.modelId && <span className="rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft">{modelLabel || task.modelId}</span>}
           {task.effort && <span className="rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft">{effortLabel(task.effort)}</span>}
           {ws && <span className="rounded bg-accent-soft px-1.5 py-0.5 text-accent">{ws.name}</span>}
@@ -524,6 +528,8 @@ function TaskForm({
         sessionId: undefined,
         sessionIds: targets,
         switchEngine: engineMode === 'switch' ? task.switchEngine : undefined,
+        modelId: engineMode === 'switch' ? task.modelId || undefined : undefined,
+        effort: engineMode === 'switch' ? task.effort || undefined : undefined,
         serial: task.serial ? true : undefined,
         stopOnError: task.serial && task.stopOnError ? true : undefined,
       };
@@ -626,21 +632,25 @@ function TaskForm({
     commitAtts(atts.filter((a) => a.path !== path));
   };
 
+  // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
+  const targetEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
+
   // 模型选项（含持久化但已从目录消失的 modelId — 保持回显不至于误导「引擎默认」）。
   const modelOptions = useMemo(() => {
-    const opts = role.modelOptions(task.engine);
+    if (!targetEngine) return [];
+    const opts = role.modelOptions(targetEngine);
     if (task.modelId && !opts.some((o) => o.value === task.modelId)) {
       return [{ value: task.modelId, label: task.modelId }, ...opts];
     }
     return opts;
-  }, [role, task.engine, task.modelId]);
+  }, [role, targetEngine, task.modelId]);
 
   // 当前生效模型（未显选 = 该引擎默认模型），据此解析思考档。
-  const activeModel = task.modelId || role.defaultModel(task.engine);
+  const activeModel = task.modelId || (targetEngine ? role.defaultModel(targetEngine) : '');
   const effortOptions = useMemo(
-    () => role.effortOptions(task.engine, activeModel),
+    () => (targetEngine ? role.effortOptions(targetEngine, activeModel) : []),
     // role 的闭包在 snap/目录变化后引用会更新 — 以其数据源为依赖。
-    [role.snap, role.ocCatalog, role.ompCatalog, task.engine, activeModel],
+    [role.snap, role.ocCatalog, role.ompCatalog, targetEngine, activeModel],
   );
 
   const switchEngine = (engine: EngineId): void => {
@@ -649,7 +659,8 @@ function TaskForm({
   };
   const pickModel = (id: string): void => {
     // 换模型后若已选的思考档不在新模型支持列表，重置为跟随默认。
-    const opts = role.effortOptions(task.engine, id || role.defaultModel(task.engine));
+    if (!targetEngine) return;
+    const opts = role.effortOptions(targetEngine, id || role.defaultModel(targetEngine));
     if (task.effort && opts.length && !opts.includes(task.effort)) onChange({ ...task, modelId: id || undefined, effort: undefined });
     else onChange({ ...task, modelId: id || undefined });
   };
@@ -762,29 +773,70 @@ function TaskForm({
                       tip: `${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`,
                     };
                   })}
-                  onChange={(id) => onChange({ ...task, switchEngine: id as EngineId })}
+                  onChange={(id) => onChange({ ...task, switchEngine: id as EngineId, modelId: '', effort: undefined })}
                 />
                 <div className="text-[11px] leading-relaxed text-ink-faint">{t('cronSwitchEngineHint')}</div>
+                {task.switchEngine && (
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1">
+                    <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
+                      <span className="shrink-0">{t('cronFieldModel')}</span>
+                      <select
+                        value={task.modelId ?? ''}
+                        onChange={(e) => pickModel(e.target.value)}
+                        className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
+                      >
+                        <option value="">{t('cronModelDefault')}</option>
+                        {modelOptions.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex min-w-64 flex-1 items-center gap-3">
+                      <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
+                      {effortOptions.length ? (
+                        <div className="min-w-0 flex-1">
+                          <EffortSlider
+                            index={effortIdx}
+                            count={effortOptions.length + 1}
+                            onSelect={(i) => onChange({ ...task, effort: i === 0 ? undefined : effortOptions[i - 1] })}
+                          />
+                          <div className="mt-0.5 flex justify-between text-[10px] leading-none text-ink-faint">
+                            <span>{t('cronEffortDefault')}</span>
+                            {effortOptions.map((ef) => (
+                              <span key={ef}>{effortLabel(ef)}</span>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="py-1 text-[11.5px] text-ink-faint">{t('cronEffortUnsupported')}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </>
             )}
 
             {/* 执行方式：并行 / 串行（>1 目标才有意义）；串行时再出失败策略 */}
             {targets.length > 1 && (
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                <span className="shrink-0 text-[12px] text-ink-faint">{t('cronExecMode')}</span>
-                <SlideTabs
-                  small
-                  value={task.serial ? 'serial' : 'parallel'}
-                  options={[
-                    { id: 'parallel', label: t('cronExecParallel') },
-                    { id: 'serial', label: t('cronExecSerial') },
-                  ]}
-                  onChange={(m) =>
-                    onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined })
-                  }
-                />
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-[12px] text-ink-faint">{t('cronExecMode')}</span>
+                  <SlideTabs
+                    small
+                    value={task.serial ? 'serial' : 'parallel'}
+                    options={[
+                      { id: 'parallel', label: t('cronExecParallel') },
+                      { id: 'serial', label: t('cronExecSerial') },
+                    ]}
+                    onChange={(m) =>
+                      onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined })
+                    }
+                  />
+                </div>
                 {!!task.serial && (
-                  <>
+                  <div className="flex items-center gap-2">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFailPolicy')}</span>
                     <SlideTabs
                       small
@@ -795,10 +847,11 @@ function TaskForm({
                       ]}
                       onChange={(p) => onChange({ ...task, stopOnError: p === 'stop' ? true : undefined })}
                     />
-                  </>
+                  </div>
                 )}
               </div>
             )}
+
           </div>
         )}
       </Field>

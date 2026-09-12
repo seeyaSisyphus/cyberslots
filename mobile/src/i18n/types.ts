@@ -528,6 +528,10 @@ export interface MobileTranslations {
   cronEngineFollow: string;
   cronEngineSwitch: string;
   cronSwitchEngineHint: string;
+  cronFieldModel: string;
+  cronFieldEffort: string;
+  cronModelDefault: string;
+  cronEffortNotSupported: string;
   cronInheritHint: string;
   cronExecMode: string;
   cronExecParallel: string;

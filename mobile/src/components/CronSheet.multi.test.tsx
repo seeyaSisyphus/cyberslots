@@ -197,4 +197,43 @@ describe('CronSheet 多目标批量任务', () => {
     expect(payload.sessionIds).toEqual(['s1', 's2']);
     await act(async () => root.unmount());
   });
+
+  it('switchEngine 模式下编辑保存：保留 modelId 与 effort 并写回载荷', async () => {
+    useRemoteStore.setState({
+      crons: [{ ...multiTask, sessionIds: ['s1', 's2'], switchEngine: 'omp', modelId: 'gemini-2.5-flash', effort: 'high' }] as never,
+    });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<CronSheet open={true} onClose={() => undefined} />);
+    });
+    await act(async () => {});
+    const editBtn = [...host.querySelectorAll('button')].find((b) => b.getAttribute('aria-label') === '编辑');
+    await act(async () => {
+      editBtn!.click();
+    });
+    await act(async () => {});
+    expect(host.textContent).toContain('统一切换到');
+    expect(host.textContent).toContain('模型');
+
+    const saveBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '保存');
+    await act(async () => {
+      saveBtn!.click();
+    });
+    await act(async () => {});
+    interface CronSaveParams {
+      task: RemoteCronTask;
+    }
+    const calls = vi.mocked(client.call).mock.calls;
+    const saveCall = calls.find((c) => {
+      if (c[0] !== 'cron.save') return false;
+      const params = c[1] as CronSaveParams;
+      return params?.task?.switchEngine === 'omp';
+    });
+    expect(saveCall).toBeDefined();
+    const params = saveCall![1] as CronSaveParams;
+    expect(params.task.switchEngine).toBe('omp');
+    expect(params.task.modelId).toBe('gemini-2.5-flash');
+    expect(params.task.effort).toBe('high');
+    await act(async () => root.unmount());
+  });
 });
