@@ -356,7 +356,7 @@ export function FilePreviewView({
               className="flex shrink-0 items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-medium text-white transition active:scale-95 disabled:opacity-40"
               style={{ background: 'var(--accent)' }}
             >
-              {saving ? <BrandSpinner size={12} /> : <Save size={13} className="shrink-0" />}
+              {saving ? <BrandSpinner size={12} color="#fff" /> : <Save size={13} className="shrink-0" />}
               保存
             </button>
             <button
@@ -376,7 +376,7 @@ export function FilePreviewView({
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
                 aria-label="编辑"
               >
-                {enteringEdit ? <BrandSpinner size={12} /> : <Pencil size={13} />}
+                {enteringEdit ? <BrandSpinner size={12} color="var(--accent)" /> : <Pencil size={13} />}
               </button>
             )}
             {MD_EXTS.has(data?.ext ?? '') && (
@@ -494,7 +494,7 @@ export function FilePreviewView({
                 className="flex w-full items-center justify-center gap-1.5 rounded-xl px-4 py-2 text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
                 style={{ background: 'var(--accent)' }}
               >
-                {saving && <BrandSpinner size={13} />}
+                {saving && <BrandSpinner size={13} color="#fff" />}
                 保存并退出
               </button>
               <div className="flex items-center justify-end gap-2">

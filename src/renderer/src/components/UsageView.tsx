@@ -321,7 +321,7 @@ export default function UsageView(): JSX.Element | null {
                     disabled={quotaRefreshing}
                     className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
                   >
-                    {quotaRefreshing ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+                    {quotaRefreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
                   </button>
                 </Tip>
               </div>
@@ -348,7 +348,7 @@ export default function UsageView(): JSX.Element | null {
                     disabled={ompRefreshing}
                     className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:pointer-events-none"
                   >
-                    {ompRefreshing ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+                    {ompRefreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
                   </button>
                 </Tip>
               </div>

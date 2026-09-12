@@ -34,6 +34,10 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
 }
 
+// 本文件跑真实临时 git 仓库（clone/worktree/merge/commit），单用例墙钟可达数秒至
+// 数十秒；默认 testTimeout 在全量套件并行争抢 CPU 时会把慢用例误判为失败。
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
 async function makeRepo(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), 'cyberslots-mg-repo-'));
   git(dir, ['init', '-b', 'main']);
@@ -120,6 +124,22 @@ describe('合流：基线未动（纯 ff 路径）', () => {
     expect(branchExists(repo, e.branch)).toBe(false); // 内容已含入基线 → 分支安全删除
     // config 双写已清（未设置的 key 读出非零退码）
     expect(() => git(repo, ['config', `branch.${e.branch}.base`])).toThrow();
+  });
+
+  it('finalize 与 cleanup 之间检出变脏 → cleanup 保留检出与分支（未提交工作最后防线）', async () => {
+    const repo = await makeRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const taskTip = commitIn(e.path, 'b.txt', 'from task', 'task work');
+    const newTip = await worktreeService.mergeFinalizeEntry(e);
+    expect(newTip).toBe(taskTip);
+    // 防线场景：finalize 通过后、cleanup 前检出被塞了未提交改动（外部终端/另一实例）。
+    writeFileSync(join(e.path, 'dirty.txt'), 'uncommitted');
+    await expect(worktreeService.mergeCleanupEntry(e, newTip)).resolves.toBe('kept');
+    // 检出与未提交文件原样保留；任务分支也保留（检出挂着 git 拒删，属预期）。
+    expect(existsSync(e.path)).toBe(true);
+    expect(readFileSync(join(e.path, 'dirty.txt'), 'utf8')).toBe('uncommitted');
+    expect(branchExists(repo, e.branch)).toBe(true);
   });
 
   it('基分支无检出时走 update-ref CAS（不碰任何工作树）', async () => {
@@ -613,5 +633,20 @@ describe('程序化快速提交（quickCommit，「立即提交」按钮）', ()
     const tip = await worktreeService.mergeFinalizeEntry(e);
     await worktreeService.mergeCleanupEntry(e, tip);
     expect(git(repo, ['log', '-1', '--pretty=%s', 'main'])).toBe('feat: 我的提交标题');
+  });
+});
+
+describe("carryChanges trim 回归", () => {
+  it("diff 尾部空上下文行不被 trim（corrupt patch 回归）", async () => {
+    const repo = await makeRepo();
+    git(repo, ["config", "core.autocrlf", "false"]);
+    writeFileSync(join(repo, "a.txt"), "hello\nline2\n\n");
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "blank tail"]);
+    writeFileSync(join(repo, "a.txt"), "hello\nCHANGED\n\n");
+    const { worktree: wt } = await worktreeService.create([repo], "codex");
+    await worktreeService.carryChanges(wt.entries);
+    expect(readFileSync(join(wt.entries[0]!.path, "a.txt"), "utf8")).toBe("hello\nCHANGED\n\n");
+    await worktreeService.cleanup(wt);
   });
 });

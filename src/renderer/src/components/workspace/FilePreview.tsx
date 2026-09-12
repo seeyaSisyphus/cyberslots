@@ -1746,7 +1746,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         {!imageUrl && !binary &&
           (mode !== 'edit' ? (
             <IconBtn data-action="edit" title={t('fpEdit')} onClick={() => void enterEdit()}>
-              {loadingFull ? <BrandSpinner size={13} /> : <Pencil size={13} />}
+              {loadingFull ? <BrandSpinner size={13} color="var(--accent)" /> : <Pencil size={13} />}
             </IconBtn>
           ) : (
             <>
@@ -1759,7 +1759,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
                 disabled={saving || !dirty}
                 accent={dirty && !saving}
               >
-                {saving ? <BrandSpinner size={13} /> : <Save size={13} />}
+                {saving ? <BrandSpinner size={13} color="var(--accent)" /> : <Save size={13} />}
               </IconBtn>
               <IconBtn title={t('fpExitEdit')} onClick={exitEdit}>
                 <Eye size={13} />
@@ -1852,7 +1852,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             <div className="p-4 text-ui text-ink-faint">{t('fpBinary')}</div>
           ) : text === null && !error ? (
             <div className="flex items-center gap-2 p-4 text-ui text-ink-faint">
-              <BrandSpinner size={12} /> {t('loading')}
+              <BrandSpinner size={12} color="var(--accent)" /> {t('loading')}
             </div>
           ) : mode === 'edit' ? (
             <div className="flex h-full min-h-0 flex-col">
@@ -2863,7 +2863,7 @@ function UnsavedChangesDialog({
             disabled={saving}
             className="flex items-center gap-1.5 rounded-full bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
           >
-            {saving && <BrandSpinner size={12} />}
+            {saving && <BrandSpinner size={12} color="#fff" />}
             {saving ? t('fpSaving') : t(variant === 'close' ? 'fpSaveClose' : 'fpSaveExit')}
           </button>
         </div>

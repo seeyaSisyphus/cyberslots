@@ -299,4 +299,17 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
 
     await act(async () => root.unmount());
   });
+
+  it('同目录的正反斜杠写法合并为一个项目分组', async () => {
+    const back = { ...makeSession('sess-dup-1'), title: '反斜杠会话', cwd: 'D:\\ai-agent\\cyberslots' };
+    const fwd = { ...makeSession('sess-dup-2'), title: '正斜杠会话', cwd: 'D:/ai-agent/cyberslots' };
+    useRemoteStore.setState({ sessions: [back, fwd] });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<HomePage />);
+    });
+    const headers = [...host.querySelectorAll('button[title]')].filter((b) => (b.getAttribute('title') ?? '').includes('cyberslots'));
+    expect(headers).toHaveLength(1);
+    await act(async () => root.unmount());
+  });
 });

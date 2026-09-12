@@ -170,6 +170,9 @@ export class ChangeTracker {
   private readonly dir = join(app.getPath('userData'), 'changes');
   /** isGitInvisible 的按目录缓存（目录 → 该级是否存在 .git 条目；实例级，不持久化）。 */
   private readonly gitInvisibleCache = new Map<string, boolean>();
+  /** diffStat 结果缓存（5s TTL）与在飞去重，见 diffStatShared()。 */
+  private readonly diffStatCache = new Map<string, { at: number; value: Map<string, DiffEntry> }>();
+  private readonly diffStatInflight = new Map<string, Promise<Map<string, DiffEntry>>>();
 
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   async onTurnStart(sessionId: string, root: string): Promise<void> {
@@ -307,6 +310,21 @@ export class ChangeTracker {
     if (dirty) this.persist(sessionId);
   }
 
+  /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。 */
+  private diffStatShared(root: string, hash: string): Promise<Map<string, DiffEntry>> {
+    const key = root + '|' + hash;
+    const hit = this.diffStatCache.get(key);
+    if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
+    const run = this.diffStatInflight.get(key);
+    if (run) return run;
+    const p = this.shadow.diffStat(root, hash).then((value) => {
+      this.diffStatCache.set(key, { at: Date.now(), value });
+      return value;
+    }).finally(() => this.diffStatInflight.delete(key));
+    this.diffStatInflight.set(key, p);
+    return p;
+  }
+
   /** 本会话 AI 编辑过、且与基线有差异的文件清单（已接受文件也保留展示）。
    *  引擎事件直报但影子 git 不可见的文件（嵌套 git 仓库/会话目录之外，diffStat
    *  永远不含它们）仍输出，tracked=false 标记 —— 无行数统计、不可回退。 */
@@ -315,7 +333,7 @@ export class ChangeTracker {
     const s = this.state(sessionId);
     if (s.touched.size === 0 && s.accepted.size === 0) return [];
     // 基线缺失（影子 git 整体失败/尚未拍到）= diffStat 恒为空，git 不可见条目照常输出。
-    const stat = s.baselineHash ? await this.shadow.diffStat(root, s.baselineHash) : new Map<string, DiffEntry>();
+    const stat = s.baselineHash ? await this.diffStatShared(root, s.baselineHash) : new Map<string, DiffEntry>();
     const out: SessionChangeEntry[] = [];
     for (const abs of s.touched.keys()) {
       const rel = normRel(root, abs);
@@ -446,6 +464,7 @@ export class ChangeTracker {
    * 返回 { reverted, conflicts }；动手改盘前拍反悔快照（lastUndoSafety）。
    */
   async revert(sessionId: string, root: string, path?: string, force = false): Promise<SessionRevertResult> {
+    this.diffStatCache.clear(); // 变更已落盘：立刻可见，不吃 TTL 陈旧值
     this.ensureLoaded(sessionId);
     const s = this.state(sessionId);
     const result: SessionRevertResult = { reverted: [], conflicts: [] };
@@ -672,6 +691,7 @@ export class ChangeTracker {
 
   /** 接受（保留改动、标记已接受，不动磁盘）；path 省略 = 全部。 */
   async accept(sessionId: string, root: string, path?: string): Promise<void> {
+    this.diffStatCache.clear(); // 变更已落盘：立刻可见，不吃 TTL 陈旧值
     this.ensureLoaded(sessionId);
     const s = this.state(sessionId);
     if (!s.baselineHash) return;

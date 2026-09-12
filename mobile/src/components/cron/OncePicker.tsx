@@ -4,15 +4,15 @@
  * 彻底消除移动端浏览器原生 <input type="datetime-local"> 调起的白色系统滚轮弹窗，
  * 采用快捷 chips（1小时后 / 3小时后 / 明早9:00 / 今晚20:00）+
  * CyberSlots 统一风格的 DatePickerSheet 与 TimePickerSheet +
- * 执行后去向选择 + 实时人话摘要与倒计时。
+ * 实时人话摘要与倒计时。「跑完后」去向由外层 TaskForm 的 Segmented 统一承载
+ * （手动 / 一次性共用 onceAfter 字段，与桌面 TaskForm 同构）。
  */
 
 import { useMemo, useState } from 'react';
 import { CalendarClock, CalendarDays, Clock } from 'lucide-react';
 
-import { useI18nStore, useT } from '../../i18n';
+import { useI18nStore } from '../../i18n';
 import { haptics } from '../../services/haptics';
-import { MobileSelect } from '../SelectSheet';
 import { DatePickerSheet } from './DatePickerSheet';
 import { TimePickerSheet } from './TimePickerSheet';
 import { describeOnce, fmtEta } from './cronFmt';
@@ -28,20 +28,15 @@ export function defaultOnceAt(now = Date.now()): number {
 
 export interface OncePickerProps {
   value: number | undefined;
-  after: 'disable' | 'delete';
   onChange: (ts: number) => void;
-  onAfterChange: (after: 'disable' | 'delete') => void;
   warnPast?: boolean;
 }
 
 export function OncePicker({
   value,
-  after,
   onChange,
-  onAfterChange,
   warnPast = true,
 }: OncePickerProps): JSX.Element {
-  const t = useT();
   const locale = useI18nStore((s) => s.locale);
   const isZh = locale === 'zh';
 
@@ -188,24 +183,6 @@ export function OncePicker({
           <span className="text-[11px] text-ink-faint">{isZh ? '修改' : 'Edit'}</span>
         </button>
       </div>
-
-      {/* 执行后操作 */}
-      <MobileSelect
-        title={isZh ? '执行后操作' : 'After Execution'}
-        value={after}
-        options={[
-          {
-            value: 'disable',
-            label: isZh ? '执行后自动停用（保留记录）' : 'Auto-disable after run (keep record)',
-          },
-          {
-            value: 'delete',
-            label: isZh ? '执行后自动删除' : 'Auto-delete after run',
-          },
-        ]}
-        onChange={(val) => onAfterChange(val === 'delete' ? 'delete' : 'disable')}
-        className="w-full"
-      />
 
       {/* 底部实时摘要 + 倒计时 / 过期警示 */}
       <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-bg-panel/70 px-2.5 py-1.5 text-[11.5px]">

@@ -46,7 +46,7 @@ export default function EngineReadyPanel(): JSX.Element {
               <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">{engineHintTooltip(t, id)}</span>
               {!availability ? (
                 <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-ink-faint">
-                  <BrandSpinner size={12} /> {t('onboardingEngineChecking')}
+                  <BrandSpinner size={12} color="var(--accent)" /> {t('onboardingEngineChecking')}
                 </span>
               ) : state ? (
                 <span className="flex shrink-0 items-center gap-1 text-[11px] font-medium text-accent">
@@ -68,7 +68,7 @@ export default function EngineReadyPanel(): JSX.Element {
           disabled={probing}
           className="flex shrink-0 items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
         >
-          {probing ? <BrandSpinner size={12} /> : <RotateCcw size={12} />}
+          {probing ? <BrandSpinner size={12} color="var(--accent)" /> : <RotateCcw size={12} />}
           {t('onboardingReprobe')}
         </button>
       </div>

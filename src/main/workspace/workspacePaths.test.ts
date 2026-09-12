@@ -2,7 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 
 vi.mock('electron', () => ({ app: { getPath: () => '' } }));
 
-import { canonicalWorkspaceFolders, findWorkspacesByFingerprint, workspaceDisplayName, workspaceFingerprint, workspacePathKey } from './workspacePaths';
+import {
+  canonicalWorkspaceFolders,
+  findWorkspacesByFingerprint,
+  normalizeWorkspacePath,
+  workspaceDisplayName,
+  workspaceFingerprint,
+  workspacePathKey,
+} from './workspacePaths';
 import type { WorkspaceInfo } from '@shared/types';
 
 const root = process.platform === 'win32' ? 'C:\\repo\\a' : '/repo/a';
@@ -27,5 +34,20 @@ describe('workspacePaths', () => {
   it('normalizes windows-style separators when comparing keys', () => {
     const p = process.platform === 'win32' ? 'C:\\Repo' : '/tmp/repo';
     expect(workspacePathKey(p)).toBe(workspacePathKey(p));
+  });
+});
+
+describe('normalizeWorkspacePath', () => {
+  it('归一正反斜杠 / 重复分隔符 / 尾分隔符（Windows 语义）', () => {
+    if (process.platform !== 'win32') return;
+    expect(normalizeWorkspacePath('D:/ai-agent/cyberslots')).toBe('D:\\ai-agent\\cyberslots');
+    expect(normalizeWorkspacePath('D:\\ai-agent\\cyberslots\\')).toBe('D:\\ai-agent\\cyberslots');
+    expect(normalizeWorkspacePath('  D:/ai-agent//cyberslots/  ')).toBe('D:\\ai-agent\\cyberslots');
+  });
+
+  it('空串归一为空；盘根不去尾分隔符', () => {
+    expect(normalizeWorkspacePath('   ')).toBe('');
+    if (process.platform !== 'win32') return;
+    expect(normalizeWorkspacePath('D:\\')).toBe('D:\\');
   });
 });

@@ -36,7 +36,7 @@
 - **Oh My Pi 引擎 Google 配额与双模型系列展示（2026-09-03 追加，Claude 与 Gemini 双系列补齐 + 5小时/7天智能识别）**：用量看板此前展示 OMP 已登录 Google 账号配额时仅显示 Claude 系列，Gemini 配额被底层硬编码跳过；且时间窗单一展示为 daily，未按 Google 真实配额模型区分 5小时短期滚动与 7天长期周额度。属「OMP 账号配额提取与用量看板只按单系列规划、遗漏了 Gemini 系列与 5h/7d 复合时间窗识别」的功能设计遗漏。本轮补齐：
   - **① 数据结构与协议扩充**（`src/shared/types.ts` / `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`）：新增 `OmpModelFamily = 'claude' | 'gemini' | 'openai'`，时间窗 `OmpQuotaWindow` 扩充 `family?: OmpModelFamily` 字段；
   - **② 主进程提取与复合去重**（`src/main/usage/ompQuota.ts`）：`resolveFamily` 自动归类 `:anthropic:`（`claude`）与 `:google:`（`gemini`）；升级去重策略为 `${family}:${windowId}` 复合键，杜绝同为 `daily` 或同为 `weekly` 时不同系列互相顶替覆盖；按 Claude 优先、Gemini 随后稳定排序输出；
-  - **③ 5小时滚动窗与 7天周额度智能识别**（`UsageQuota.tsx` / `UsageStatsTab.tsx`）：结合 `resetsAt` 智能判定周期口径（距离当前 $> 24\text{h}$ 归为 7天周额度，$\le 5.5\text{h}$ 的短期滚动窗智能映射为 5小时额度）；`usage.ts` 补齐 `quotaDaily: "每日"` 与 `quotaResetsIn: "恢复"`；
+  - **③ 5小时滚动窗与 7天周额度智能识别与临界到期收口**（`ompQuota.ts` / `UsageQuota.tsx` / `UsageStatsTab.tsx`）：结合 `resetsAt` 智能判定周期口径（距离当前 $> 24\text{h}$ 归为 7天周额度，非周额度的短期滚动窗一律恒定归一映射为 5小时额度，杜绝 resetsAt 到期判空时标签误退化为字面「每日」的缺陷；主进程保留原始合法时间戳防临界边界状态丢失）；`usage.ts` 补齐 `quotaDaily: "每日"` 与 `quotaResetsIn: "恢复"`；
   - **④ 桌面端大窗卡片网格 `OmpAccountsGrid`**（`UsageQuota.tsx`）：每个账号卡片内按系列优雅分组，Claude 配 Anthropic 琥珀微胶囊徽章、Gemini 配 Google 极光蓝微胶囊徽章，分别匹配 `Clock`（5小时）与 `CalendarDays`（7天）图标，展示独立彩色胶囊进度条与倒计时；悬浮小窗 `OmpQuotaRow` 同构支持多行对齐；
   - **⑤ 移动端 `OmpAccountRow` 一体化设计**（`mobile/src/components/UsageStatsTab.tsx`）：严格遵循去硬线/去嵌套框规范，采用 `bg-[var(--bg-input)]` 柔和底衬，分列展示双系列徽标、中英时间窗、粗体剩余百分比、恢复倒计时及 4px 微胶囊彩色进度条；
   - **⑥ 验证**：新增主进程单测 `src/main/usage/ompQuota.test.ts` 与移动端测试 `mobile/src/components/UsageStatsTab.test.tsx` 全部 PASS，全量类型检查零错误。
@@ -70,12 +70,23 @@
   - **① 独立定价条目（`src/main/usage/pricing.ts`）** —— 新增 `{ model: 'k3-256k', currency: 'cny', input: 10.0, output: 50.0, cacheRead: 1.0 }` 官方 256k 独立优惠费率条目；
   - **② 查询变体自动剥离（`queryVariants`）** —— 新增 `if (v === 'kimi-k3' || v.startsWith('kimi-k3-')) out.push(v.slice('kimi-'.length));`，使用户输入 `kimi-k3-256k` 亦能自动剥离前缀精准命中 `k3-256k` 定价条目；
   - **③ 验证** —— 单元测试 `src/main/usage/pricing.test.ts` 新增覆盖 `k3-256k` 独立命中与变体互认（PASS）。
-- **赛马角色消耗展示层归并宿主对话用量面板（2026-09-11 追加，功能设计遗漏收口，详见 §4.146）**：用户反馈在宿主对话中发起深度赛马并消耗大量 Token 后，全屏用量统计页显示高额消耗，但宿主会话顶栏「本对话累计用量」（`SessionUsageChip`）与移动端用量卡（`SessionUsageSheet`）中仅展示宿主自身几个回合的微量消耗，赛马角色会话因侧栏隐藏而在对话层完全隐形。根因分析：系统设计了赛马寄生于宿主对话（`parentSessionId`），但在会话用量聚合（`SessionManager.sessionUsageCost`）中遗漏了名下赛马角色会话的展示层归并，属功能设计遗漏。本轮收口：
-  - **① 主进程 SSOT 归并与解耦注入（`SessionManager.ts` / `src/main/index.ts`）** —— `sessionUsageCost` 拆分为 `ownUsageCost`（会话自身口径不变）+ 赛马消耗动态归并（遍历 `raceRoleSessionsResolver` 返回的角色会话累计），结果在 `SessionUsageCost` 新增 `race` 独立拆分块（角色数/calls/input/output/cached/costUsd/costPartial）；装配层注入回调解耦 RaceManager，杜绝模块循环依赖；
-  - **② 架构红线守护** —— 归并仅在展示层只读投影，绝不把角色的 `turn_end` 行写入宿主消息文件，确保全局 `usageStats` 与各会话独立台账零双计；角色会话自身（`meta.raceId != null`）禁止递归归并；已删除角色会话安全跳过；
-  - **③ 桌面端顶栏 Chip 呈现与浮层展开重拉（`SessionUsageChip.tsx`）** —— 请求次数、Token 消耗与缓存率全量并入赛马角色份；明细卡新增「其中赛马 ¥X.XX」独立拆分行；明细浮层展开时（`open === true`）显式补拉一次 `fetchCost()`，覆盖赛马期间宿主空闲的刷新盲区；
-  - **④ 移动端用量卡同构（`mobile/src/components/SessionUsageSheet.tsx`）** —— protocol 协议扩充，移动端 Hero 双卡数字同口径并入，卡片下方展示同款「其中赛马」拆分提示，i18n 词条双语补齐；
-  - **⑤ 验证** —— `src/main/engine/SessionManager.checkpoint.test.ts` 新增 5 项归并集成单测（含全局零双计严格断言，16/16 PASS）；移动端组件单测全部通过。
+- **会话顶栏用量面板归并赛马角色会话消耗（2026-09-11 追加，展示层口径与不双计保障，功能设计遗漏收口，详见 §4.147）**：赛马角色会话不入侧栏，导致宿主对话用量面板只显示宿主自身几个回合，而在全局用量统计中真实记录了赛马跑出的显著消耗，出现「全局高/会话低」的严重断层。属「会话累计用量面板只规划了自身回合与回退台账、漏掉了由该对话发起的赛马角色会话消耗」的功能设计遗漏。本轮收口：
+  - **① 主进程展示层归并（`src/main/engine/SessionManager.ts`）** —— `sessionUsageCost(sessionId)` 借助 `setRaceRoleSessionsResolver` 注入解析该宿主发起的全部赛马角色会话；汇总角色会话的 calls、tokens 与费用至 `out.race` 并并入总额 `costUsd` 与模型分布 `byModel`；角色会话自身（`meta.raceId` 存在）不归并（天然不递归）；全局 `usageStats` 仍按各角色会话台账独立聚合，绝不双计；
+  - **② 桌面端用量 Chip 展开补拉与拆行（`src/renderer/src/components/SessionUsageChip.tsx`）** —— `hasRace` 纳入挂载守卫（纯赛马宿主会话正常露出 Chip）；展开弹窗时主动 `fetchCost()` 消除赛马中宿主无自身回合时的刷新盲区；展开弹窗总额下方独立拆行显示「其中赛马」（`sessUsageRace`）；
+  - **③ 移动端协议扩充与抽屉同构（`mobile/src/components/SessionUsageSheet.tsx` / `protocol.ts`）** —— 协议扩展 `SessionUsageCost.race`；移动端把赛马 calls/tokens 并入顶部合计，费用卡内拆出胶囊行展示 `sessUsageRace`；
+  - **④ 研发规范沉淀** —— 在 `AGENTS.md` 沉淀「赛马角色会话消耗展示层归并契约」；
+  - **⑤ 验证** —— `src/main/engine/SessionManager.checkpoint.test.ts` 新增「sessionUsageCost：宿主归并赛马角色会话消耗」单测（PASS）；`mobile/src/components/SessionUsageSheet.test.tsx` 补齐字段断言（PASS）。
+- **赛马统计卡估算费用接入 displayCurrency 显示币种设置（2026-09-12 追加，双端费用展示遗漏收口，详见 §4.160）**：用户反馈设置费率显示币种为 CNY 时，赛后统计卡中依然显示为 USD。经查，费用统计核心台账统一按 USD 汇总并在入账时已根据 `cnyRate` 折算；但桌面端 `RaceStatsCard.tsx` 调 `fmtCost` 漏传 `currency` 与 `rate` 走缺省 `'usd'`，移动端 `RaceStatsCard.tsx` 本地 `fmtCost` 硬编码写死 `$` 符号。属「全局显示币种在局部展示卡片遗漏消费」的功能设计遗漏。本轮收口：
+  - **① 桌面端传参补齐（`src/renderer/src/components/race/RaceStatsCard.tsx`）** —— 从 `useChatStore` 读取 `settings.displayCurrency` 与 `settings.cnyRate`，两处 `fmtCost` 调用全量传参；
+  - **② 移动端币种感知重构（`mobile/src/components/RaceStatsCard.tsx`）** —— 本地 `fmtCost` 升级为币种感知版本，从 `useRemoteStore` 读配置，当为 `cny` 时按汇率折算、前置 `¥` 符号并使用 `<¥0.07` 极小额阈值；
+  - **③ 研发规范沉淀** —— 在 `AGENTS.md` 沉淀「用量与费用估算展示币种全局消费契约（强制）」；
+  - **④ 验证** —— 双端单测与类型检查全量通过，CNY 配置下赛后统计卡与用量看板金额口径 100% 同构对账。
+- **移动端套餐余量网格对齐与重置倒计时纵向贯通（2026-09-12 追加，CSS Grid 三列弹性排布与 % 号贯通对齐，功能设计遗漏与排版对齐收口）**：用户在手机端（PWA / 移动浏览器）用量页观察 Kimi 套餐余量（5小时与7天滚动窗口）时反馈并附实测截图：「kimi的“恢复”文字两处对齐？」，指出两行的「恢复」二字在水平方向显著错位（第一行偏左，第二行偏右）。根因分析：桌面端套餐余量早已规划并落地了「各段定宽成列、百分比列右对齐、倒计时纵向对齐」规范（`w-14 / w-[52px]` + `w-12 / w-11 text-right`），但在移植移动端 `ProviderQuotaRow` 时遗漏了分列网格，直接采用单行 `flex justify-between` 将左侧标签与右侧数值（`[百分比] gap-1.5 [恢复 {cd}]`）推向两端；因百分比字符数不同（`0%` 为 2 字符，`23%` 为 3 字符）且未定宽、倒计时文本长度不同（`4h54m` 5 字符，`6d0h` 4 字符），在整体右对齐下，第一行较长的倒计时把「恢复」二字向左反向推挤了整整 1 字符宽度（约 7~8px），两行「恢复」无法垂直对齐。属「套餐余量多时间窗展示只按桌面端定宽规划、漏掉了移动端窄屏下列宽自适应与垂直对齐契约」的功能设计遗漏与排版细节收口。本轮收口：
+  - **① CSS Grid 弹性三列排布（`mobile/src/components/UsageStatsTab.tsx`）** —— `ProviderQuotaRow` 重构为 `grid grid-cols-[1fr_auto_auto] items-center gap-x-2.5 gap-y-1 tabular-nums`：第 1 列（`1fr`）时间窗标签左对齐撑满剩余空间；第 2 列（`auto`）百分比声明 `justify-self-end text-right font-medium`，整列宽度由两行最大百分比自动决定，两行 `%` 符号右边缘绝对垂直对齐；第 3 列（`auto`）恢复倒计时声明 `justify-self-start text-left`，两行的「恢复」二字严格锚定在第 3 列轨道的左起始线上，无论后续倒计时长短，「恢复」二字水平坐标残差绝对归零（$0.00\text{px}$）；
+  - **② 容错与无倒计时自适应** —— 所有时间窗均无有效倒计时（`!hasAnyCd`）时，网格自动降级为两列 `grid-cols-[1fr_auto]`，百分比自然靠右，不产生多余空白；单行无倒计时渲染空占位 `span` 保持列位不坍塌；
+  - **③ 国际化与同类组件规范统一** —— `ProviderQuotaRow` 补齐 `lang` 属性并规范中英文文本（`5h/7d`、`resets {cd}`、`Query failed`、`Balance`）；`OmpAccountRow` 百分比同步接入 `min-w-[3ch] text-right` 定宽规范；
+  - **④ 研发与设计规范沉淀（`AGENTS.md`）** —— 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】第 86 条沉淀「移动端套餐余量网格对齐与重置倒计时纵向贯通契约（强制）」；
+  - **⑤ 自动化测试验证** —— `mobile/src/components/UsageStatsTab.test.tsx` 新增 Kimi 套餐余量网格对齐与分列类名断言测试（6/6 PASS）；双端类型检查 `mobile/tsconfig.json` + `tsconfig.node.json` + `tsconfig.web.json` + `hooks-guard` 全量通过。
 - 实现：`src/main/usage/providerQuota.ts`、`src/main/usage/dshCredential.ts`、`src/main/usage/ompQuota.ts`、`SessionManager.usageStats`、`src/renderer/src/components/UsageView.tsx`（大窗+趋势图+日历选择器）/ `UsageQuota.tsx`（入口按钮+小窗+QuotaRow+useProviderQuotas + `OmpAccountsGrid`/`OmpQuotaRow`/`useOmpQuota`）、`mobile/src/components/UsageStatsTab.tsx`（`OmpAccountRow`）；i18n `usage*` / `quota*` / `quotaLeft` / `quotaDaily` 词条（zh+en）
 
 > [← 返回总览](../index.md)

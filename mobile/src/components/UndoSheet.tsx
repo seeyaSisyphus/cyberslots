@@ -169,7 +169,7 @@ export function UndoSheet({ open, promptText, preview, onConfirm, onClose }: Pro
           >
             {busy ? (
               <>
-                <BrandSpinner size={14} />
+                <BrandSpinner size={14} color="#fff" />
                 <span>{t('undoingBtn')}</span>
               </>
             ) : (

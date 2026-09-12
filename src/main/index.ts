@@ -47,6 +47,7 @@ import {
   resolveInitialWindowBounds,
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
+import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { IPC } from '@shared/ipc';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
@@ -249,9 +250,11 @@ function stopRunningSessions(): void {
 function refreshTrayMenu(): void {
   if (!tray) return;
   const all = sessions?.list() ?? [];
+  const familyTimes = computeFamilyTimestamps(all);
+  const t = (m: (typeof all)[number]): number => familyTimes.get(m.id) ?? m.updatedAt;
   const recent = all
     .filter((m) => !m.archived && !m.sidechat && !m.raceId)
-    .sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))
+    .sort((a, b) => t(b) - t(a))
     .slice(0, 5);
   const running = all.filter((m) => m.status === 'running' || m.status === 'starting' || m.status === 'awaiting');
   const recentItems: Electron.MenuItemConstructorOptions[] = recent.length
@@ -556,6 +559,11 @@ function startApp(): void {
     // 此前只在挂载时拉一次，主进程侧触发消耗后界面会一直显示陈旧的「即将触发」。
     cron.onChanged(() => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronChanged, cron!.list());
+    });
+    // 多目标批量任务的运行台账变更 → 全量推送（封顶 50 条，与 cronChanged 同
+    // 模式直推），定时任务面板的运行记录视图整体替换。
+    cron.onRunsChanged(() => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.cronRunsChanged, cron!.listRuns());
     });
     registerRemoteIpc(remote, settings);
     cron.start();

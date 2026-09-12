@@ -139,7 +139,7 @@ function makeService(
     notifications: {} as RemoteServiceDeps['notifications'],
     // e1a1124 起 RemoteService 构造即接 cron.onChanged（全端实时对账）——空对象
     // 会炸构造；给最小 stub（其余 cron 能力本文件用不到）。
-    cron: { onChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+    cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
   };
   const svc = new RemoteService(deps, () => undefined);
   const pushes: { method: string; params: unknown }[] = [];

@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal, Undo2 } from 'lucide-react';
+import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
@@ -52,7 +52,7 @@ function latestPreJudgeText(messages: RemoteMessage[]): string {
   return '';
 }
 
-function WaitingCard({ text, preview, action }: { text: string; preview?: string; action?: ReactNode }): JSX.Element {
+function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX.Element {
   const scrollRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const el = scrollRef.current;
@@ -75,7 +75,6 @@ function WaitingCard({ text, preview, action }: { text: string; preview?: string
           <p className="whitespace-pre-wrap break-all">{preview}</p>
         </div>
       )}
-      {action}
     </div>
   );
 }
@@ -97,7 +96,6 @@ export default function RaceDecisionCard({
   const dismissPreJudge = useRemoteStore((s) => s.dismissPreJudge);
   const restartRacePlanning = useRemoteStore((s) => s.restartRacePlanning);
   const rerunRaceJudge = useRemoteStore((s) => s.rerunRaceJudge);
-  const revokeRaceAdopt = useRemoteStore((s) => s.revokeRaceAdopt);
   const loadRaceArtifact = useRemoteStore((s) => s.loadRaceArtifact);
   const showToast = useRemoteStore((s) => s.showToast);
   const planText = useRemoteStore((s) => s.raceArtifacts[`${race.id}:finalPlan`]);
@@ -465,33 +463,8 @@ export default function RaceDecisionCard({
     );
   }
 
-  // 已采纳待出稿窗口（裁判回合进行中）：lane 卡也在播，但给一张明确的等待卡；
-  // 附上「重选策略」反悔入口（撤回采纳回到选策略关口，仅裁判尚未出方案时可用）。
-  if (race.adoptStrategy && !race.hasFinalPlan) {
-    const submitRevokeAdopt = async (): Promise<void> => {
-      if (sending) return;
-      setSending(true);
-      const ok = await revokeRaceAdopt(race.id);
-      setSending(false);
-      if (!ok) showToast(t('raceDecisionError'));
-    };
-    return (
-      <WaitingCard
-        text={t('raceJudgeWorkingMobile')}
-        action={
-          <button
-            type="button"
-            disabled={sending}
-            onClick={() => void submitRevokeAdopt()}
-            className="mt-0.5 flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] transition active:scale-[0.97] disabled:opacity-40"
-            style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
-          >
-            {sending ? <BrandSpinner size={11} color="var(--ink-faint)" /> : <Undo2 size={11} />}
-            {t('raceRevokeAdopt')}
-          </button>
-        }
-      />
-    );
-  }
+  // 已采纳待出稿窗口（裁判回合进行中）：lane 卡也在播，但给一张明确的等待卡。
+  // 反悔（重选策略）入口与桌面一致放在错误横幅上（裁判被中止/报错时出现）。
+  if (race.adoptStrategy && !race.hasFinalPlan) return <WaitingCard text={t('raceJudgeWorkingMobile')} />;
   return null;
 }

@@ -222,7 +222,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
               disabled={busy || (!editing && folders.length < 2)}
               className="flex items-center gap-1.5 rounded-lg bg-ink px-4 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
             >
-              {busy && <BrandSpinner size={12} />}
+              {busy && <BrandSpinner size={12} color="var(--bg)" />}
               {editing ? t('save') : t('createProject')}
             </button>
           </div>

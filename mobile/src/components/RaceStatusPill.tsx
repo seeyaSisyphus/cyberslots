@@ -6,12 +6,13 @@
  * 轮询一次（P0，后续 race.updated 推送到达后改为事件驱动 + 兜底轮询）。
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
+import RaceArtifactSheet from './RaceArtifactSheet';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
   RemoteRaceGroup,
@@ -46,6 +47,12 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
     .filter((r) => r.stage === 'done' && r.delivered === false)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (undelivered.length > 0) return undelivered[0];
+
+  // 4. 赛马完成后：宿主会话保留最近一场已产出最终方案的赛马，作为「最终方案」栏目展示供用户查看
+  const doneWithPlan = list
+    .filter((r) => r.stage === 'done' && (r.hasFinalPlan || (r.finalPlanVersion ?? 0) > 0))
+    .sort((a, b) => b.updatedAt - a.updatedAt);
+  if (doneWithPlan.length > 0) return doneWithPlan[0];
 
   return undefined;
 }
@@ -91,6 +98,20 @@ export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRace
   return [];
 }
 
+/** 成员状态圆点：running 呼吸脉冲 / finished 品牌金 / stopped 琥珀 / waiting 线色。
+ *  lane 卡与执行过程抽屉头部共用同一视觉口径。 */
+export function mobileMemberDotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting'): CSSProperties {
+  return {
+    width: 7,
+    height: 7,
+    borderRadius: 99,
+    flexShrink: 0,
+    background:
+      status === 'running' || status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--line)',
+    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
+  };
+}
+
 export function mobileMemberStatus(
   view: RemoteRaceRoleView | undefined,
   hasSession: boolean,
@@ -132,7 +153,8 @@ const STAGE_KEY: Record<RemoteRaceStage, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
-const ROLE_KEY: Record<RemoteRaceRole, MobileMsgKey> = {
+/** 角色名 i18n key（RacePage / RaceLaneSheet 共用出口）。 */
+export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
   racerB: 'raceRoleRacerB',
   racerC: 'raceRoleRacerC',
@@ -240,6 +262,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
   const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const [open, setOpen] = useState(false);
+  const [viewPlan, setViewPlan] = useState(false);
 
   const race = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
 
@@ -269,7 +292,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
 
   const tone = mobileRaceTone(race);
   const stageLabel = currentRole
-    ? t('raceRoleSessionBanner', { role: t(ROLE_KEY[currentRole]) })
+    ? t('raceRoleSessionBanner', { role: t(MOBILE_ROLE_KEYS[currentRole]) })
     : tone === 'error'
       ? t('racePillError')
       : race.interrupted
@@ -282,12 +305,25 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
               : t('raceStagePlanning')
             : race.stage === 'building' && race.repairRound
               ? t('raceStageRepairing')
-              : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
+              : race.stage === 'done'
+                ? race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0
+                  ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
+                  : t('raceStageDone')
+                : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
   const elapsed = race.stageAt != null ? fmtElapsed(now - race.stageAt) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
+  const isDonePlan = race.stage === 'done' && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
   const handleOpenRace = (): void => {
     location.hash = `race/${race.id}`;
+  };
+
+  const handleRowClick = (): void => {
+    if (isDonePlan) {
+      setViewPlan(true);
+    } else {
+      setOpen((v) => !v);
+    }
   };
 
   const handleBackToHost = (): void => {
@@ -299,7 +335,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
       <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
-          onClick={() => setOpen((v) => !v)}
+          onClick={handleRowClick}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
           <ChevronRight
@@ -395,11 +431,11 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
                       color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
                     }}
                   >
-                    {t(ROLE_KEY[role]).slice(-1)}
+                    {t(MOBILE_ROLE_KEYS[role]).slice(-1)}
                   </span>
                   {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                   <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
-                    {t(ROLE_KEY[role])}
+                    {t(MOBILE_ROLE_KEYS[role])}
                   </span>
                   <span
                     className="shrink-0 text-[10px]"
@@ -419,6 +455,17 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
           </div>
         </div>
       </div>
+
+      {/* 最终方案查看器抽屉 */}
+      {isDonePlan && (
+        <RaceArtifactSheet
+          raceId={race.id}
+          kind={viewPlan ? 'finalPlan' : null}
+          title={`${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`}
+          roleConfig={race.roles.judge}
+          onClose={() => setViewPlan(false)}
+        />
+      )}
     </div>
   );
 }

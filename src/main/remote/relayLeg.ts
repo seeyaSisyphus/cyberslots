@@ -27,7 +27,8 @@ const HEALTHY_SESSION_MS = 60_000;
  *  睡眠/断网后 TCP 半开不会自动触发 close —— 没有应用层活性检测，唤醒后
  *  会长时间挂着「假在线」，手机端一直看不到 host 回来（实测反馈）。 */
 const KEEPALIVE_INTERVAL_MS = 20_000;
-const KEEPALIVE_DEAD_MS = 60_000;
+const KEEPALIVE_DEAD_MS = 90_000;
+const KEEPALIVE_STALL_TOLERANCE_MS = KEEPALIVE_INTERVAL_MS * 2;
 
 export interface RelayLegCallbacks {
   /** 连接前取凭据；解密失败/配置缺失返回 undefined（fail closed，本腿保持离线）。 */
@@ -55,6 +56,7 @@ export class RelayLeg {
   lastError?: string;
   /** keepalive 活性时间戳：收到 pong 或任何入站帧即刷新。 */
   private lastRelayPong = 0;
+  private lastKeepaliveTickAt = 0;
   private keepaliveTimer?: NodeJS.Timeout;
   /** 当前连接的建立时刻（onOpen）；用于 onClose 判定会话是否健康存活过。 */
   private connectedAt = 0;
@@ -216,10 +218,25 @@ export class RelayLeg {
    *  60s 无 pong 即 terminate 走 onClose 重连，不等 OS 超时。 */
   private startKeepalive(): void {
     this.stopKeepalive();
+    this.lastKeepaliveTickAt = Date.now();
+    this.lastRelayPong = Date.now();
     this.keepaliveTimer = setInterval(() => {
       const ws = this.ws;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - this.lastRelayPong > KEEPALIVE_DEAD_MS) {
+      const now = Date.now();
+      const sinceTick = this.lastKeepaliveTickAt ? now - this.lastKeepaliveTickAt : KEEPALIVE_INTERVAL_MS;
+      this.lastKeepaliveTickAt = now;
+      if (now - this.lastRelayPong > KEEPALIVE_DEAD_MS) {
+        if (sinceTick > KEEPALIVE_STALL_TOLERANCE_MS) {
+          log.warn(SCOPE, 'keepalive stall: grace ping', { leg: this.tag });
+          this.lastRelayPong = now - KEEPALIVE_DEAD_MS; // 下一个 tick 未收到任何帧即判死
+          try {
+            ws.ping();
+          } catch {
+            /* ignore */
+          }
+          return;
+        }
         log.warn(SCOPE, 'relay connection dead (no pong), reconnecting', { leg: this.tag });
         try {
           ws.terminate();

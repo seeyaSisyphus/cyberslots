@@ -14,7 +14,10 @@
     "strict": true,
     "noUnusedLocals": false,
     "noUnusedParameters": false,
-    "noFallthroughCasesInSwitch": true
+    "noFallthroughCasesInSwitch": true,
+    // 桌面 src/shared 平台无关纯逻辑共享（与 vite.config.ts 的 resolve.alias 同源）。
+    "baseUrl": ".",
+    "paths": { "@shared/*": ["../src/shared/*"] }
   },
   "include": ["src"]
 }

@@ -51,6 +51,7 @@
 - 实证后台形态 = collab v2 `spawn_agent` 异步子代理（`wait_agent` 工具描述原文："…**a notification message will be received** containing the same completed status…"，`followup_task` 描述明确 "trigger a turn **if it is idle**"）；
 - 嗅探路径：spawn 入参 + Activity（双路径去重）；`unified exec` 后台终端明确排除（无完成自起形态）；
 - `runTurn` 与引擎自发回合（`backgroundTurnActive`）两个起点收账归零 + 广播 `terminated`。
+- **终结减记与死锁根治（2026-09-11 补充，功能设计遗漏收口，详见 §4.147）**：此前 `bgAlive` 账本只增不减、只在「新回合起跑/引擎重启」清零；但在父回合内 `wait_agent` 消费完子代理结果时当前任务直接完结，不会再有接续回合自起，导致 `bgAlive > 0` 无法清零、父回合收尾事件带 `backgroundPending: true`，上游 `RaceManager` 挂起门永久死锁。补齐 `releaseBackgroundAgent(agentThread)`：在观测到子代理终态（`SubAgentActivity` 的 `completed`/`interrupted` 以及子线程 `turn/completed`）时从去重集删除并减一广播 `terminated`（幂等双到无害），彻底根除假阳性挂起。
 - 单测 22 例全绿。
 
 ### opencode（降级收账 + 自发回合建模，`src/main/engine/opencode/OpencodeAdapter.ts`）
@@ -89,6 +90,7 @@
   - **drain 分支**：挂着标记的会话迎来无挂起 `turn.ended` → 清标记 + 落入原 settle 路径按真正收尾结算；
   - 退订函数顺带清标记。
 - **KAP 30s 超时兜底**：超时 → 静默按 drain 交卷，防赛马僵死（背景任务已死，编排器不应等）。
+- **15 分钟绝对超时兜底（2026-09-11 补充，详见 §4.147）**：`awaitingBgDrain` 从简单 `Set` 升级为带定时器的 `Map<string, NodeJS.Timeout>`；挂起达 `BG_DRAIN_MAX_WAIT_MS`（15 分钟）而 drain 信号未到时，强制按已有 transcript 与累计用量结算交卷（`cb('end_turn', acc, undefined, settleCost())`），赛马永不挂死；正常 drain 到达或订阅注销清理定时器（`unmarkBgDrain`）；交卷按费率表同口径计算 `costUsd` 并上报。
 - 详见 §4.20 「交卷判定 = 静默收敛」段。
 
 ### IPC `sessionDelete` 级联清 race（`src/main/ipc.ts`）
