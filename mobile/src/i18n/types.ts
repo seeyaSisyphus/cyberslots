@@ -554,6 +554,10 @@ export interface MobileTranslations {
   cronRunOpenDetail: string;
   cronReconcileAdded: string;
   cronReconcileRemoved: string;
+  cronInterruptedTitle: string;
+  cronInterruptedProgress: string;
+  cronInterruptedResume: string;
+  cronInterruptedDismiss: string;
   cronRunSummaryOk: string;
   cronRunSummaryFail: string;
   cronRunRetryFailed: string;

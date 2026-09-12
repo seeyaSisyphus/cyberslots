@@ -236,4 +236,38 @@ describe('CronSheet 多目标批量任务', () => {
     expect(params.task.effort).toBe('high');
     await act(async () => root.unmount());
   });
+
+  it('中断恢复卡：interrupted run 常驻提示，「继续剩余 N 项」走 cron.trigger onlySessionIds', async () => {
+    const interruptedRun: CronRun = {
+      id: 'r-int',
+      taskId: 't-multi',
+      firedAt: Date.now() - 3_600_000,
+      trigger: 'schedule',
+      status: 'error',
+      interrupted: true,
+      endedAt: Date.now() - 3_500_000,
+      items: [
+        { sessionId: 's1', status: 'done' },
+        { sessionId: 's2', status: 'error', error: '应用退出中断' },
+        { sessionId: 's3', status: 'error', error: '应用退出中断' },
+      ],
+    };
+    useRemoteStore.setState({ cronRuns: [interruptedRun] as never });
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<CronSheet open={true} onClose={() => undefined} />);
+    });
+    await act(async () => {});
+    expect(host.textContent).toContain('定时任务被中断');
+    expect(host.textContent).toContain('已完成 1/3');
+    const resumeBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('继续剩余 2 项'));
+    expect(resumeBtn).toBeDefined();
+    await act(async () => {
+      resumeBtn!.click();
+    });
+    expect(
+      vi.mocked(client.call).mock.calls.some((c) => c[0] === 'cron.trigger' && JSON.stringify(c[1]) === JSON.stringify({ id: 't-multi', onlySessionIds: ['s2', 's3'] })),
+    ).toBe(true);
+    await act(async () => root.unmount());
+  });
 });
