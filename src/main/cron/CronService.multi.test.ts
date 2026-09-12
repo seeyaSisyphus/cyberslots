@@ -148,6 +148,27 @@ describe('CronService 多目标批量任务', () => {
     expect(svc.list().find((x) => x.id === 't1')!.lastResult).toBe('error');
   });
 
+  it('并行并发窗口：7 个目标最多 5 个在途，槽位空出才派下一个，全部跑完', async () => {
+    const ids = Array.from({ length: 7 }, (_, i) => `s${i + 1}`);
+    let inflight = 0;
+    let maxInflight = 0;
+    const { svc, sessions } = makeService({
+      metas: ids.map((id) => meta(id)),
+      promptImpl: async () => {
+        inflight += 1;
+        maxInflight = Math.max(maxInflight, inflight);
+        await new Promise((r) => setTimeout(r, 15));
+        inflight -= 1;
+      },
+    });
+    svc.save(task({ sessionIds: ids }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(maxInflight).toBeLessThanOrEqual(5);
+    expect(sessions.prompt).toHaveBeenCalledTimes(7);
+    expect(svc.listRuns('t1')[0]!.items.every((i) => i.status === 'done')).toBe(true);
+  });
+
   it('串行 + stopOnError：首个出错 → 剩余 pending 记 canceled，run 记 error', async () => {
     const { svc, sessions } = makeService({
       metas: [meta('s1'), meta('s2'), meta('s3')],

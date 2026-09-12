@@ -33,6 +33,8 @@ const TICK_MS = 20_000;
 const RUNS_CAP = 50;
 /** 串行模式等待目标会话空闲的绝对上限。 */
 const IDLE_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
+/** 并行派发的在途并发窗口（槽位空出才派下一个；普通机器扛不住全量并发）。 */
+const PARALLEL_DISPATCH_CONCURRENCY = 5;
 
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
  *  在加载时按中断 reconciled）。 */
@@ -638,10 +640,14 @@ export class CronService {
     });
   }
 
-  /** 并行：所有 item 立即进入派发（沿用单绑逻辑：空闲直发，busy 排队）。
+  /** 并行：item 进入派发（沿用单绑逻辑：空闲直发，busy 排队），但带并发窗口——
+   *  最多 PARALLEL_DISPATCH_CONCURRENCY 个在途，其余原地等槽位；普通机器扛不住
+   *  全量并发（每个在途目标 = 一个引擎进程 + 一条流式连接）。
    *  drain 循环而非一次 Promise.all——执行中经对账追加的 pending 项在下一轮
    *  捞起（首轮 map 是快照，覆盖不到后到的项）；Node 单线程微任务链保证
-   *  drain 结束到 finalize 之间不会插入对账（upsert 走 IPC 宏任务）。 */
+   *  drain 结束到 finalize 之间不会插入对账（upsert 走 IPC 宏任务）。
+   *  窗口实现为 worker 池：shift 取单在单线程下原子，worker 内全程 await 一个
+   *  item 的完整生命周期（fork/排队/回合），槽位即真实并发度。 */
   private async runItemsParallel(
     task: CronTask,
     runRec: CronRun,
@@ -651,7 +657,15 @@ export class CronService {
     for (;;) {
       const pending = runRec.items.filter((i) => isPending(i));
       if (pending.length === 0) return;
-      await Promise.all(pending.map((item) => this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable)));
+      const queue = [...pending];
+      const workers = Array.from({ length: Math.min(PARALLEL_DISPATCH_CONCURRENCY, queue.length) }, async () => {
+        for (;;) {
+          const item = queue.shift();
+          if (!item) return;
+          await this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable);
+        }
+      });
+      await Promise.all(workers);
     }
   }
 
