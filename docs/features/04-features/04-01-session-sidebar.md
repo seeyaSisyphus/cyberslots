@@ -94,12 +94,17 @@
   - **⑤ 验证** —— Bun Transpiler 对 `Sidebar.tsx` 语法与 TSX 变换全量验证通过；Chromium 盒模型几何计算各行 GitBranch 坐标绝对恒定，垂向残差 0.00px。
 - **侧栏筛选与会话状态解耦「引擎启动中」与「对话进行中」（2026-09-11，功能设计遗漏与状态语义收口）**：此前侧栏筛选菜单中的「运行中」选项将 `status === 'starting'` 与 `status === 'running'` 合并处理，且行尾指示器在引擎启动中也渲染了 BrandSpinner 动效，导致用户刚发起冷启动或引擎预热的空闲会话被误判为「正在对话执行中」。属「状态语义未区分底层引擎生命周期与上层对话执行周期」的功能设计遗漏与收口。
   - **① 筛选器精准收敛（`src/renderer/src/components/Sidebar.tsx`）** —— `applyFilter` 的 `case 'running'` 分支移除 `s.status === 'starting'` 判定，严格限定为 `return s.status === 'running'`；引擎启动中会话退出「运行中」筛选结果，但在「全部」筛选中正常保留；
-  - **② 行尾状态指示器动效降级与分流（`Sidebar.tsx`）** —— `RowIndicator` 的 `case 'starting'` 移出 BrandSpinner 动效分支，单独出现时降级为静态金色圆点（`<span className="h-1.5 w-1.5 rounded-full bg-accent" />`），消除假运行中动效误导；仅当 `starting` 叠加真实发送或主进程投递在途（`dispatching = true`）时，才按真实对话在途展示 BrandSpinner；
+  - **② 行尾状态指示器动效降级与分流（`Sidebar.tsx`）** —— `RowIndicator` 的 `case 'starting'` 移出 BrandSpinner 动效分支，**桌面侧栏会话行单独出现时直接显示相对时间、不显示任何图标或圆点**（2026-09-12 收口，防与未读状态金色小圆点在同槽位产生视觉混淆），总控台等面板单独出现时保留静态金点；仅当 `starting` 叠加真实发送或主进程投递在途（`dispatching = true`）时，才按真实对话在途展示 BrandSpinner；
   - **③ 自动化单测验证** —— 在 `src/renderer/src/components/Sidebar.grouping.test.tsx` 补充针对性单元测试 `applyFilter · 引擎启动态不归入「进行中」状态筛选`（验证 running 筛选只留 running 排除 starting、全部筛选仍正常显示 starting，2/2 PASS）；`npm run typecheck` 全量通过。
 - **跨端项目路径键规范化与会话分组收敛（2026-09-12 落地，功能设计遗漏与跨端路径契约收口，详见 §4.155）**：移动端会话列表与归档页此前因直接拿原始异构路径（Node 反斜杠 vs Git 正斜杠）做 Map 分组键，导致同一项目（如 `cyberslots`）被拆成两个同名分组。本次通过 `mobile/src/pages/projectGroups.ts` 的 `projectPathKey` 统一跨平台路径比较键，并在主机侧 `SessionManager.createSession` 落盘前接入 `normalizeWorkspacePath` 统一原生分隔符，彻底消除分组分裂问题。
-- **工作区悬浮目录窥探弹窗精简与去嵌套框视觉收口（2026-09-12 落地，Commit `df429e3`，体验收口与设计规范统一）**：鼠标悬停在侧栏工作区名称时触发的目录窥探浮层（`WorkspaceFoldersTip`）此前在顶部重复显示工作区名称与「N 个目录」徽标，并带有生硬的水平分割线；且每个目录条目包裹了带灰框与深色底的小矩形方盒（`border border-line/40 bg-bg/50`），在暗色毛玻璃 Tip 面板内呈现厚重的多层嵌套方盒感（Box-in-Box），信息冗余且视觉压抑。属「悬浮提示未遵循轻量穿透型检查器定位与去嵌套框规范」的设计遗漏收口：
-  - **① 消除信息冗余（去冗余复读）** —— 彻底移除顶部工作区名称、目录数量统计与横向分割线；触发目标行本身已呈现工作区标题与目录数，悬浮浮层直接聚焦于物理目录结构本身，定位为纯粹轻盈的「目录窥探器（Directory Inspector）」；
-  - **② 去嵌套框（Box-in-Box）一体化纯净排版（`src/renderer/src/components/Sidebar.tsx`）** —— 废除每个目录条目的外层小方盒矩形边框与独立底色，改为一体化纯净列表排版，条目之间以极淡微细线（`divide-y divide-line/25`）自然分割，与 Tip 毛玻璃底衬浑然一体；
-  - **③ 主次目录与层级清晰贯通** —— 左侧统一使用 16px 居中图标插槽（`<Folder size={13.5} />`）。首个默认目录赋予品牌金色主体高亮（`text-accent`），紧随精致微胶囊徽标（`defaultFolder` 9.5px）；从属目录采用次级中性浅墨色（`text-ink-soft/75`）；次行以等宽字体（`font-mono text-[10px] text-ink-faint`）紧凑展示完整物理路径，超长自适应省略截断并带原生 title 浮窗兜底；
-  - **④ 溢出保护与空态容错** —— 多目录配备 `max-h-60 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet` 静音内部滚动条；无目录时展示纯净空态提示（`暂无包含目录` / `No folders`）；
-  - **⑤ 自动化单测验证** —— 在 `src/renderer/src/components/Sidebar.grouping.test.tsx` 同步更新单元测试，严格断言不再重复渲染工作区名称与数量徽标，并覆盖多目录、默认目录标识与空目录状态（17/17 PASS）。
+- **工作区悬浮目录窥探透视与自适应宽度（2026-09-12 落地，Commit `baeb822` / `df429e3` / `0ed6fef`，功能设计补齐与体验收口）**：用户在侧栏使用工作区跨项目管理时反馈：「workspace悬浮后tip显示workspace下的各个目录？样式要好好设计」。此前侧栏仅展示工作区名称与目录数（×N），缺乏快速透视物理目录结构的能力。经系统设计落地并经去嵌套框与宽度自适应精细化打磨：
+  - **① 消除信息冗余（去冗余复读）** —— 浮层定位为纯粹轻盈的「目录窥探器（Directory Inspector）」，彻底移除顶部重复显示的工作区名称、目录数量统计与横向分割线（触发目标行本身已有）；
+  - **② 去嵌套框（Box-in-Box）一体化纯净排版与自适应宽度（`src/renderer/src/components/Sidebar.tsx`）** —— 废除每个目录条目的外层小方盒矩形边框与独立底色，改为一体化纯净列表排版，条目之间以极淡微细线（`divide-y divide-line/25`）自然分割，与 Tip 毛玻璃底衬浑然一体；外层采用 `w-max min-w-[140px] max-w-[360px]` 动态内容自适应，Tip 挂载 `maxWidth={380}`，彻底根除死板定宽导致的右侧多余留白或超长路径挤压；
+  - **③ 主次目录与层级清晰贯通** —— 左侧统一使用 16px 居中图标插槽（`<Folder size={13.5} />`）。首个默认目录赋予品牌金色主体高亮（`text-accent`），紧随精致微胶囊徽标（`defaultFolder` 9.5px）；从属目录采用次级中性浅墨色（`text-ink-soft/75`）；次行以等宽字体（`font-mono text-[10px] text-ink-faint`）紧凑展示完整物理路径，超长自适应省略截断；
+  - **④ 溢出保护与操作闭环** —— 多目录配备 `max-h-60 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet` 静音内部滚动条；无目录时展示纯净空态提示（`暂无包含目录` / `No folders`）；点击折叠/展开按钮时通过 `onPointerDown` 即刻关闭 Tip，操作干脆丝滑；
+  - **⑤ 自动化单测验证** —— 在 `src/renderer/src/components/Sidebar.grouping.test.tsx` 建立完备单元测试，断言目录名、物理路径、默认目录徽标、空目录自适应与宽度 class 约束（17/17 PASS）。
+- **侧栏超长截断会话标题 500ms 智能延时悬浮完整对话名（2026-09-12 落地，Commit `baeb822`，功能设计遗漏与交互体验补齐）**：用户在侧栏浏览会话时反馈：「低于超长显示了省略号的对话标题，悬浮后500ms tip显示完整对话名」。此前会话行标题直接以 `truncate` 截断，超长标题尾部被裁剪为省略号且无法查看全貌；若给每行无脑添加原生 title 或常规 Tip，鼠标快速划过侧栏列表时会频繁闪现实弹浮层遮挡视线，造成严重的视觉噪音。属「侧栏标题截断展示未规划智能延时与溢出感知 Tooltip」的功能设计遗漏与体验收口：
+  - **① 智能溢出检测门禁（`onlyOverflow`）** —— 复用 Tip 组件内置的 `isElementOverflowing` 动态溢出检测（`el.scrollWidth > el.clientWidth + 1`）；仅在标题字符因侧栏宽度受限实际产生省略号时才激活，未截断的简短标题悬浮绝不弹窗遮挡；
+  - **② 500ms 延时防抖（`delay={500}`）** —— 鼠标在标题上平稳停顿达到 500ms 后才优雅浮出，用户快速上下划动扫视侧栏时零闪烁、零视觉干扰；
+  - **③ 视口贴合与多行折行排版** —— 设置 `side="top" align="start"`，浮层沿标题左边缘垂直向上展开，样式采用 `break-words text-[11.5px] leading-relaxed text-ink`，自动处理复杂中英文与长文件名折行；
+  - **④ 自动化单测守卫** —— 在 `src/renderer/src/components/Tip.test.tsx` 中建立针对 `delay={500}`、`onlyOverflow` 与 `maxWidth` 的专属单测（3/3 PASS）。
