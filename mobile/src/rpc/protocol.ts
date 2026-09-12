@@ -1070,6 +1070,8 @@ export interface PublicSettings {
   terminalScrollback?: boolean;
   /** 满窗降切规则（达压缩阈值且模型命中时热切目标模型续跑）。 */
   contextFallbackRules?: ContextFallbackRule[];
+  /** 并行定时任务派发并发窗口（1–20，缺省 5）。 */
+  cronParallelConcurrency?: number;
 }
 
 /** 满窗降切规则（settings.contextFallbackRules）。 */

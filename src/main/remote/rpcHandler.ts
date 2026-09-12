@@ -297,6 +297,11 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
       patch.engineTurnTimeoutMin = Math.max(0, Math.min(720, Math.round(p.engineTurnTimeoutMin)));
     }
   }
+  if (p.cronParallelConcurrency !== undefined) {
+    if (typeof p.cronParallelConcurrency === 'number' && Number.isFinite(p.cronParallelConcurrency)) {
+      patch.cronParallelConcurrency = Math.max(1, Math.min(20, Math.round(p.cronParallelConcurrency)));
+    }
+  }
 
   // 手机端首选主题/语言存在 settings.remote 下：整对象合并写回（sanitizeRemoteSettings
   //  保留 hostSecretEncrypted/devices 等既有字段，不会因这次写丢配对信息）。

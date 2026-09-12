@@ -538,6 +538,7 @@ export const en: MobileTranslations = {
   cronExecMode: 'Execution',
   cronExecParallel: 'Run in parallel',
   cronExecSerial: 'Run sequentially',
+  cronConcurrency: 'Concurrency',
   cronFailPolicy: 'On failure',
   cronFailSkip: 'Skip & continue',
   cronFailStop: 'Stop on error',

@@ -912,6 +912,8 @@ export interface PublicSettings {
   terminalScrollback?: boolean;
   /** 满窗降切规则（长任务续跑：达压缩阈值且模型命中时热切目标模型）。 */
   contextFallbackRules?: ContextFallbackRule[];
+  /** 并行定时任务派发并发窗口（1–20，缺省 5；手机端在定时任务编辑表单就地调）。 */
+  cronParallelConcurrency?: number;
 }
 
 /** 手机端观测能力投影（settings.getPublic 下发）：LivePill 显隐与触控档位文案用。 */

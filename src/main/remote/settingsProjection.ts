@@ -427,6 +427,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     workspaceAutoTrust: s.workspaceAutoTrust,
     terminalScrollback: s.terminalScrollback,
     contextFallbackRules: s.contextFallbackRules ?? [],
+    cronParallelConcurrency: s.cronParallelConcurrency ?? 5,
       fullLoadRttMs: s.fullLoadRttMs ?? 200,
     stt,
     // 画面观测能力投影：口令/hash 永不下发，只给 pinSet 布尔与档位。

@@ -535,6 +535,18 @@ function TaskForm({
   const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
   const setTargets = (ids: string[]): void => onChange({ ...task, sessionId: undefined, sessionIds: ids });
   const [pickerOpen, setPickerOpen] = useState(false);
+  // 并行派发并发窗口（全局设置，记住上次值）：绑定总数不设限，机器负载由该窗口
+  // 保护；在「执行方式=并行」旁就地编辑，对所有并行任务生效。
+  const cronConc = useChatStore((s) => s.settings?.cronParallelConcurrency ?? 5);
+  const [concDraft, setConcDraft] = useState(String(cronConc));
+  useEffect(() => setConcDraft(String(cronConc)), [cronConc]);
+  const saveConc = (): void => {
+    const raw = concDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : 5;
+    setConcDraft(String(next));
+    if (next !== cronConc) void useChatStore.getState().saveSettings({ cronParallelConcurrency: next });
+  };
   // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦 ——
   // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
   const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
@@ -879,6 +891,22 @@ function TaskForm({
                     }
                   />
                 </div>
+                {/* 并行时出并发窗口输入（全局设置持久化，记住上次值） */}
+                {!task.serial && (
+                  <div className="flex items-center gap-2">
+                    <Tip content={t('cronConcurrencyHint')}>
+                      <span className="shrink-0 text-[12px] text-ink-faint">{t('cronConcurrency')}</span>
+                    </Tip>
+                    <input
+                      value={concDraft}
+                      inputMode="numeric"
+                      onChange={(e) => setConcDraft(e.target.value)}
+                      onBlur={saveConc}
+                      onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                      className="w-14 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                    />
+                  </div>
+                )}
                 {!!task.serial && (
                   <div className="flex items-center gap-2">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFailPolicy')}</span>

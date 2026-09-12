@@ -605,17 +605,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setTreeWDraft(String(next));
     if (next !== treeW) commit({ treeMiniWidth: next });
   };
-  // 定时任务并行并发窗口：同时在途目标数（1–20）；非法/空输入回退默认 5。
-  const cronConc = settings.cronParallelConcurrency ?? 5;
-  const [cronConcDraft, setCronConcDraft] = useState(String(cronConc));
-  useEffect(() => setCronConcDraft(String(cronConc)), [cronConc]);
-  const saveCronConc = (): void => {
-    const raw = cronConcDraft.trim();
-    const n = Math.round(Number(raw));
-    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : 5;
-    setCronConcDraft(String(next));
-    if (next !== cronConc) commit({ cronParallelConcurrency: next });
-  };
   return (
     <div className="space-y-7">
       <Section title={t('language')}>
@@ -808,25 +797,6 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
-      </Section>
-      <Section title={t('cronParallelConcurrency')}>
-        <div className="flex items-center gap-2">
-          <input
-            value={cronConcDraft}
-            inputMode="numeric"
-            onChange={(e) => setCronConcDraft(e.target.value)}
-            onBlur={saveCronConc}
-            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-            className="w-20 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
-          />
-          <button
-            onClick={() => commit({ cronParallelConcurrency: 5 })}
-            className="rounded-lg px-2 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('settingsWidthReset')}
-          </button>
-        </div>
-        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('cronParallelConcurrencyHint')}</p>
       </Section>
       <Section title={t('errorRetry')}>
         <div className="flex items-center justify-between">

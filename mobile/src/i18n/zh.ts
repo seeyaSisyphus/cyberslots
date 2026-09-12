@@ -538,6 +538,7 @@ export const zh: MobileTranslations = {
   cronExecMode: '执行方式',
   cronExecParallel: '并行同时跑',
   cronExecSerial: '串行依次跑',
+  cronConcurrency: '并发数',
   cronFailPolicy: '失败策略',
   cronFailSkip: '跳过继续',
   cronFailStop: '出错即停',
