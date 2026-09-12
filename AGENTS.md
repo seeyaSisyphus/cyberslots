@@ -170,6 +170,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 - 进行态文字禁止把 `background-clip:text` / `-webkit-background-clip: text` 渐变遮罩直接挂到正文：遮罩绘制路径丢 LCD 亚像素抗锯齿，文字发虚。如需流光动效，一律用 `.activity-text` + `data-text` 双层流光（底层 `ink-faint` 实色文字保 LCD 清晰，`::after` 以 `content: attr(data-text)` 复制一层、只让这层高光 ramp 到 `--shimmer-hi` 走遮罩流光——全主题 `--shimmer-hi` 统一为 `var(--ink)` 主墨色拉开对比度，波形统一为 `38%~62%` 紧凑短光束搭配 `44%/56%` 处 `color-mix 60%` 双翼羽化，光斑聚拢在 2~3 字符宽轻盈掠过，杜绝过宽大面积发黑或窄尖峰闪黑带）并搭配 BrandSpinner。进行态文字一律中性墨配色、不用金色；effort 拉满档 `.effort-max-label` 双端同构中性墨流光（与 `.activity-text` 选择器组单点共享），仅以 `font-weight: 600` 区分，同带 `data-text`，拉满判定通配 `index === options.length - 1`（末档即拉满，勿按档位名硬编码）。
 - BrandSpinner 内部默认绑定品牌主体色（`var(--accent)`），无需调用方手动传参；仅在定制语义（实色按钮 `color="#fff"`、警告 `text-warn`、错误 `text-err`、定格 `text-ink-faint` 或大占位 `var(--brand-star)`）时显式覆盖。
 - **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、引擎启动中（starting）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中」是进行中语义，必须用 BrandSpinner，不适用本例外。
+- **BrandSpinner 颜色绑定规范**：进行态 BrandSpinner 必须显式绑定品牌主体色（行内常规用 `color="var(--accent)"` 或 `className="text-accent"`，页面级/居中大 loading 用 `color="var(--brand-star)"`，反色/高亮按钮内用 `#fff`）；严禁在未定义前景色或中性深墨色（`--ink`）容器中裸用 `<BrandSpinner />` 导致浅色模式下继承墨色发黑；文字与图标混排时，文字保持中性墨色流光，图标保持金色主体色，严禁把 BrandSpinner 与文字打包置于同色深灰容器中。
 
 ### SVG 动效技术红线（改 brand.tsx 时）
 
@@ -293,6 +294,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 - **下拉浮层二级导航头规范（Header Bar）**：从主菜单深入二级子视图（如子代理模型选择）时，顶部严禁使用普通菜单项或名词（如「主模型」）充当返回按钮（易被误判为页面标题或选项引发层级倒错）；必须采用带返回箭头的二级导航头（`‹` + 当前视图标题，如 `‹ 子代理模型`）并配合整行点击大热区与底部分割线，与主菜单入口文案 100% 同构，消除操作歧义。
 - **输入框底栏响应式收纳与平滑动效规范**：控件条挤压收缩时，核心认知资产（模型名与发送按钮）死守到底，严禁无视可用宽度对模型名施加 `max-w-[100px]` 等死板截断限制；左侧低频与模式开关必须按留存优先级（Plan > Permission > Swarm > Race > Goal）单项精确识别逐个收纳进 `+` 菜单，禁止一锅端打包粗暴收起；收纳与展开必须通过 `AnimatedBarItem` 包装实现 200ms 平滑进出场动效（宽/透明度/微缩放协同），并以负 margin 消除 Flex 容器 gap。
 - **文件树与上下文浮层菜单防遮挡与锚定规范（强制）**：无论向上翻转还是向下展开，右键菜单等上下文浮层任何时候都严禁遮挡触发目标所在行（`rect.top` ~ `rect.bottom`）：向下展开时顶部锚定在目标行底边下方（`top = rect.bottom + GAP`），向上翻转时底部锚定在目标行顶边上方（`bottom = vh - rect.top + GAP`），两向均留 $4\text{px}$ 呼吸间隙，目标行完整高亮暴露；下方可用高度不足（$< 430\text{px}$）且上方空间更充裕时必须自动向上翻转（Flip-Up），并结合 `maxHeight` 约束与 `overflow-y-auto overscroll-contain scroll-quiet` 确保不溢出视口。
+- **桌面萌宠与伴随气泡进离场与视口边界守卫**：萌宠（PetWindow）与伴随气泡（PetBubbleWindow）全链路严禁瞬间显隐硬切；萌宠出现必配果冻冒泡弹入（`pet-spawn`），离场（恢复主窗、失焦复原、点击萌宠）必须经主进程状态机下发 `pet:leaving` 播完 200ms 潜水钻回动画后再调用 `win.hide()`（支持重入打断自愈）；气泡全量隐藏（超时、鼠标离开、任务切换）必须走 160ms `bubble-out` 柔和渐隐收拢后再隐藏窗口；伴随气泡指示箭头必须按目标中心与气泡视口的绝对几何差动态 clamp 锚定在安全圆角内（`[33, BUBBLE_W-33]`），严禁硬编码固定百分比导致边缘脱节；紧凑独立小窗（如 100×96 萌宠）内部件旋转必须结合透视形变（scaleY+translateY）严格收在物理包围盒内（如拉杆旋转约束在 $\le 10^\circ$ 并伴随透视缩短），严禁大幅甩出窗口透明边界导致光栅化硬切。
 
 ## 行内混排对齐规范（强制）
 
