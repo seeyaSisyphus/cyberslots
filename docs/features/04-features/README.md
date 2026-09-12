@@ -1,4 +1,4 @@
-本章 146 个功能模块（编号至 4.153）已按模块拆分为独立文件：
+本章 147 个功能模块（编号至 4.154）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -147,3 +147,4 @@
 | 4.151 移动端赛马决策审计与产物审阅全闭环 · 人工放行二段确认 · 选手剔除重试与初审采纳 · 泳道直播按需快轮询与 tail 截断 | [04-151-mobile-race-decision-audit-and-tail-stream.md](04-151-mobile-race-decision-audit-and-tail-stream.md) |
 | 4.152 跨端 RPC null 语义保真契约与移动端回退快照缺损容错防御降级 | [04-152-cross-platform-rpc-null-parity-and-mobile-undo-fallback.md](04-152-cross-platform-rpc-null-parity-and-mobile-undo-fallback.md) |
 | 4.153 移动端赛马结果卡跨端投影与同构渲染 · 泳道进行态角色圆片星轨环绕 · 宿主会话完赛最终方案常驻入口 · 产物芯片引擎模型标识 | [04-153-mobile-race-result-card-and-lane-polish.md](04-153-mobile-race-result-card-and-lane-polish.md) |
+| 4.154 会话家族时间戳排序 · 展示时间与排序键解耦（`@shared/sessionFamily` 单一实现 · 活动只刷本体 · 列表/侧栏/总控台/托盘/检索/项目组统一按家族时间戳定序 · 家族宇宙 = 全量会话 · 移动端经 `@shared` 别名复用） | [04-154-session-family-timestamp-ordering.md](04-154-session-family-timestamp-ordering.md) |
