@@ -851,14 +851,14 @@ export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo })
 
   if (folders.length === 0) {
     return (
-      <div className="w-[240px] select-none py-1.5 text-center text-[11px] italic text-ink-faint">
+      <div className="min-w-[120px] select-none px-2 py-1.5 text-center text-[11px] italic text-ink-faint">
         {isZh ? '暂无包含目录' : 'No folders'}
       </div>
     );
   }
 
   return (
-    <div className="w-[280px] max-w-[320px] select-none text-left py-0.5">
+    <div className="w-max min-w-[140px] max-w-[360px] select-none text-left py-0.5">
       <div className="max-h-60 divide-y divide-line/25 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
         {folders.map((folder, idx) => {
           const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
@@ -951,7 +951,7 @@ function WorkspaceGroup({
           content={<WorkspaceFoldersTip workspace={workspace} />}
           side="bottom"
           align="start"
-          maxWidth={340}
+          maxWidth={380}
           delay={400}
         >
           <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
@@ -1407,7 +1407,7 @@ function SessionRow({
       )}
       {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
           不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
-          金色，均在 17px 槽位加圆形底衬 + 内描边（.wt-branch-badge），让 13px 小图标
+          金色，均在 17px 槽位加圆形无界底衬（.wt-branch-badge，无边框），让 13px 小图标
           在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
           （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
           点击直达合流面板。 */}

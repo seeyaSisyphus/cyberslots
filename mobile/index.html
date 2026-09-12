@@ -8,16 +8,15 @@
     <!-- interactive-widget=resizes-content：Android Chromium 键盘弹出时收缩布局视口，
          fixed 贴底弹层/输入条自动落在键盘上方（iOS 等走 useKeyboardInset 兜底） -->
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no, interactive-widget=resizes-content" />
-    <meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff" />
-    <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#1b1814" />
+    <meta name="theme-color" content="#ffffff" />
     <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
-    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <script>
       (function() {
         try {
           // 首帧铺底与 theme/index.ts 默认主题一致，避免页面首帧与启动屏之间闪色
-          var mode = localStorage.getItem('cs_mobile_theme') || 'dark';
+          var mode = localStorage.getItem('cs_mobile_theme') || 'light';
           if (mode === 'system') {
             mode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
           }
@@ -26,7 +25,7 @@
           document.documentElement.style.backgroundColor = bg;
           var metas = document.querySelectorAll('meta[name="theme-color"]');
           for (var i = 0; i < metas.length; i++) {
-            metas[i].setAttribute('content', bg);
+            metas[i].setAttribute('content', '#ffffff');
           }
         } catch (e) {}
       })();

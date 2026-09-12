@@ -10,7 +10,7 @@
  *   30+ 种常见类型；未命中的扩展名走兜底 FileText。
  * - 配色限定在主题语义色板内（accent / ok / err / ink-soft / ink-faint），不引入
  *   独立硬编码十六进制——浅深两模式由 CSS 变量自动切换，与皮肤完全一致。
- *   （浅色 :root 未定义 --warn/--info，故不用这两档；只用两模式都有定义的色。
+ *   （浅色 :root 仍未定义 --info，故不用这一档；warn 深浅两模式均已定义。
  *   品牌 logo 的固定色不在此约束内，见 fileBrandLogos.tsx 的配色策略。）
  * - 目录图标不在本组件管辖——FileTree 继续用 Folder/FolderOpen，不分类型。
  */
