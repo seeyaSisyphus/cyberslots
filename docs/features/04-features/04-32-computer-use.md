@@ -116,7 +116,7 @@
 - `npx vitest run src/main/computer` 75/75 通过（policy 25 + ComputerService 44 + mcpServerScript 6，其中 bg 变体 4 例 + bg 路由 7 例为新增）
 - `node scripts/probe-computer-bg.mjs` ALL PASS —— 真实 csc 编译侧车 + 真实 notepad 端到端：capture_window b64 image 36756 字节非平凡、bg type 文本落盘（窗口标题变化作为客观证据）、bg click 回执含 `bg`、bg activate `mode:"no-activate"`、bg hotkey 回执含 `bg posted hotkey`
 
-## 2026-09-12 稳定性与容错加固（锁屏截屏硬拒 · 空帧重试 · 侧车看门狗 · 降档重编 · 日志节流，详见 §4.148）
+## 2026-09-12 稳定性与容错加固（锁屏截屏硬拒 · 空帧重试 · 侧车看门狗 · 降档重编 · 日志节流，详见 §4.163）
 
 > 针对 `/browser-computer-errors` 线上错误扫描中暴露的截屏踩空帧、侧车单线程挂死不自愈、超限丢弃与刷屏问题进行系统性收口。
 
@@ -131,4 +131,4 @@
 - **超限降档重编**：`captureScreenJpeg()` 超出 600k 字符预算后不再整张丢弃，先降为 q60 质量重编，仍超再降为 1024px 缩略图重编，全档仍超才丢弃，大幅改善高分屏复杂桌面截图成功率。
 - **推流日志节流**：连续取帧失败期仅记录首条 `log.warn`，恢复时记 `log.info`，消除 700ms 逐帧刷屏。
 
-详见独立模块文档 [04-148-browser-and-computer-stability-and-watchdog.md](04-148-browser-and-computer-stability-and-watchdog.md)。
+详见独立模块文档 [04-163-browser-and-computer-stability-and-watchdog.md](04-163-browser-and-computer-stability-and-watchdog.md)。

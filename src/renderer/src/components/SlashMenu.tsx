@@ -48,7 +48,7 @@ export default function SlashMenu({ items, active, starting, onActiveChange, onP
         {items.length === 0 &&
           (starting ? (
             <div className="flex items-center gap-2 px-3 py-2.5 text-ui text-ink-faint">
-              <BrandSpinner size={12} />
+              <BrandSpinner size={12} color="var(--accent)" />
               <span>{t('slashStarting')}</span>
             </div>
           ) : (

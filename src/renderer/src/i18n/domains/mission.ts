@@ -45,6 +45,10 @@ export const zh = {
   mcCronLastSession: "查看上次会话",
   mcCronOnce: "一次性",
   mcCronWindowHint: "仅展示 5 小时内临近执行的任务；已暂停或时间更远的任务见「定时任务」管理面板",
+  mcCronInterruptedTitle: "定时任务被中断",
+  mcCronInterruptedProgress: "已完成 {done}/{total}",
+  mcCronInterruptedResume: "继续剩余 {n} 项",
+  mcCronInterruptedDismiss: "本次不再提示",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -89,4 +93,8 @@ export const en: Record<keyof typeof zh, string> = {
   mcCronLastSession: "View last session",
   mcCronOnce: "one-shot",
   mcCronWindowHint: "Only tasks due within 5 hours are shown; paused or later tasks live in the Scheduled panel",
+  mcCronInterruptedTitle: "Scheduled run interrupted",
+  mcCronInterruptedProgress: "{done}/{total} done",
+  mcCronInterruptedResume: "Resume {n} remaining",
+  mcCronInterruptedDismiss: "Dismiss for this session",
 };

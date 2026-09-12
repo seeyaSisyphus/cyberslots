@@ -106,7 +106,7 @@ export default function WorktreeMergeBar({
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         <button onClick={open} className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 text-left">
           {busy ? (
-            <BrandSpinner size={12} className="shrink-0 self-center" />
+            <BrandSpinner size={12} color="var(--accent)" className="shrink-0 self-center" />
           ) : (
             <GitMerge size={12} className={`shrink-0 self-center ${mergeInProgress ? 'text-warn' : 'text-ink-faint'}`} />
           )}

@@ -32,10 +32,11 @@ beforeEach(() => {
 
 const ERROR_RETRY = { enabled: true, maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 };
 
-/** 构造被测对象：其余 7 个构造依赖在本功能路径上零调用，空桩即可。 */
+/** 构造被测对象：其余 7 个构造依赖在本功能路径上零调用，空桩即可
+ *（settings.workspaces 必须存在 —— 构造函数会跑 sweepWorktreeWorkspaceEntities）。 */
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ errorRetry: ERROR_RETRY, notifications: {} }) } as never,
+    { get: () => ({ errorRetry: ERROR_RETRY, notifications: {}, workspaces: [] }) } as never,
     {} as never,
     {} as never,
     {} as never,

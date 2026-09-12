@@ -112,7 +112,7 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
             className="flex items-baseline gap-1.5 self-center rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {testState === 'running' ? (
-              <BrandSpinner size={14} className="self-center" />
+              <BrandSpinner size={14} color="#fff" className="self-center" />
             ) : (
               <Zap size={14} className="self-center" />
             )}
@@ -480,7 +480,7 @@ function VisionModelPicker({
               <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
                 {!catalogReady && (
                   <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-ink-faint">
-                    <BrandSpinner size={12} />
+                    <BrandSpinner size={12} color="var(--accent)" />
                     {t('visionModelsLoading')}
                   </div>
                 )}

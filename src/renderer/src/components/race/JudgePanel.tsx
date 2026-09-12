@@ -401,7 +401,7 @@ function Working({
   return (
     <div className="mx-auto mt-4 flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-1">
       <div className="flex shrink-0 items-center justify-center gap-3 rounded-2xl border border-line bg-bg-panel px-4 py-2.5 text-[13px] text-ink-soft">
-        <BrandSpinner size={13} />
+        <BrandSpinner size={13} color="var(--accent)" />
         {label}
         {onRevoke && (
           <Tip content={t('raceRevokeWorkingTitle')}>
@@ -420,7 +420,7 @@ function Working({
             onClick={onStop}
             className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-[12px] text-ink-faint transition hover:border-err hover:text-err disabled:opacity-40"
           >
-            {cancelling ? <BrandSpinner size={11} /> : <Square size={10} fill="currentColor" />} {t('raceCancel')}
+            {cancelling ? <BrandSpinner size={11} color="var(--accent)" /> : <Square size={10} fill="currentColor" />} {t('raceCancel')}
           </button>
           </Tip>
         )}

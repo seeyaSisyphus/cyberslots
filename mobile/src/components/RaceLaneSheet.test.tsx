@@ -208,4 +208,22 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     const worked = items.find((it) => it.type === "worked");
     expect(worked && worked.type === "worked" ? worked.durationMs : undefined).toBe(1500);
   });
+
+  it("抽屉头部：执行中角色引擎图标挂载三星芒公转星轨loading动效，已完成角色显示“已冲线 🏁”", async () => {
+    const r = await renderSheet(RUNNING_MSGS);
+    root = r.root;
+
+    // 1. 包含引力星轨圆环（r="17.5"）
+    const orbit = r.host.querySelector('circle[r="17.5"]');
+    expect(orbit).not.toBeNull();
+    expect(orbit?.getAttribute("stroke")).toBe("var(--accent)");
+
+    // 2. 包含公转的 engine-orbit-ring 组
+    const orbitGroup = r.host.querySelector(".engine-orbit-ring");
+    expect(orbitGroup).not.toBeNull();
+
+    // 3. 包含三颗错峰脉冲星芒
+    const sparkles = orbitGroup?.querySelectorAll(".brand-sparkle") ?? [];
+    expect(sparkles.length).toBe(3);
+  });
 });
