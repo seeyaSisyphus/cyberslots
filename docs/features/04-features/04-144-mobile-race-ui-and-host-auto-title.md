@@ -77,14 +77,13 @@
   - 桌面端发赛马经 `raceStore.startRace`，创建成功后立即调用 `chatStore.autoTitleIfDefault`：若宿主会话标题仍为默认「新会话」，立即截取任务前 24 字或异步生成 AI 标题；
   - 手机端发赛马经 WebSocket RPC `race.create`，直接调用主进程 `RaceManager.createRace`，全程绕过了桌面渲染层，主进程未处理宿主会话重命名，导致宿主标题永久停留在「新会话」哨兵状态。
 - **落地改法**：
-  - `src/main/remote/rpcHandler.ts` 在处理 `race.create` 成功返回 `raceId` 后，复用 `session.send` 同款自动命名逻辑：
+  - `src/main/remote/rpcHandler.ts` 的 `raceCreate` 方法在成功调用 `race.create(...)` 创建赛马后，追加调用 `this.autoTitleRemote(meta.id, prompt)`（复用 `session.send` 同口径的自动命名服务）：
     ```ts
-    // 手机端首发赛马时用赛马任务自动命名宿主会话（对齐桌面 raceStore.startRace）
-    if (req.params.parentSessionId && req.params.task) {
-      void autoTitleRemote(req.params.parentSessionId, req.params.task, settings);
-    }
+    // 首条消息即赛马：宿主会话仍是默认标题时，用赛马任务命名（桌面 raceStore
+    // startRace 的 autoTitleIfDefault 同口径）。
+    this.autoTitleRemote(meta.id, prompt);
     ```
-  - 若宿主会话仍为哨兵标题，立即截取任务前 24 字作为兜底标题并持久化推送；若配置了 AI 标题生成则等待主进程生成后一次性落名；期间用户若已手动改名则放弃覆盖，实现跨端体验绝对对齐。
+  - 若宿主会话仍为默认哨兵标题（「新会话」/「New chat」），未配置 AI 标题生成时立即截取任务 prompt 前 24 字作为兜底标题并持久化推送；若配置了 AI 标题生成则等待主进程生成后一次性落名（失败回退截取式）；期间用户若已手动改名（标题离开哨兵状态）则自动放弃覆盖，杜绝冲刷用户自定义标题，实现跨端体验绝对对齐。
 
 
 ### 6. 发起赛马抽屉 Prompt 语音输入（STT）与在途发令收录（`RaceFireSheet.tsx`，详见 §4.148）

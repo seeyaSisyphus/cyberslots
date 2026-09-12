@@ -34,6 +34,10 @@ function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
 }
 
+// 本文件跑真实临时 git 仓库（clone/worktree/merge/commit），单用例墙钟可达数秒至
+// 数十秒；默认 testTimeout 在全量套件并行争抢 CPU 时会把慢用例误判为失败。
+vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
+
 async function makeRepo(): Promise<string> {
   const dir = mkdtempSync(join(tmpdir(), 'cyberslots-mg-repo-'));
   git(dir, ['init', '-b', 'main']);

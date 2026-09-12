@@ -41,6 +41,10 @@
      警示类 UI 在浅色模式事实上无色 —— 补齐此 token 即修复。 */
   --warn: #b45309;
   --err: #c5493f;
+  /* 信息蓝：主题里唯一的蓝相，取 --code-title 同色（用户已习惯的蓝）。语义 = 「询问 /
+     进行中 / 中性信息」——权限模式图标（注释即「询问=蓝」）、MCP 测试中、git R 重命名、
+     用量与日志 info 等。此前桌面两模式都缺 --info，这些 UI 一律退化成继承墨色。 */
+  --info: #2f6feb;
   /* 文本选区背景：用 rgba 直接值（不用 color-mix —— ::selection 渲染管线
      在部分 Chromium 下不正确解析 color-mix() 输出，会回退到系统默认蓝/白）。 */
   --selection-bg: rgba(180, 150, 70, 0.14);  /* ============ Motion tokens ============
@@ -101,6 +105,8 @@
   --ok: #66a06b;
   --warn: #cea54b;
   --err: #d14d41;
+  /* 信息蓝暗色档：深底上提亮，与 --code-title 暗色同色（对比度 ≈7.9:1）。 */
+  --info: #66b3ff;
   /* 暗色 = Onyx 定稿香槟金，保持品牌原貌像素级不变 */
   --brand-hi: #f6e2a4;
   --brand-mid: #c99d3f;
@@ -1195,9 +1201,9 @@ input[type='number']::-webkit-inner-spin-button {
 
 /* ============ 待合流分支徽标（侧栏会话行 / worktree）============
    隔离会话有待合流代码时不止换色 —— 冲突（merging）琥珀、待合流提交或未提交
-   改动（ahead/dirty）金色，均在 17px 槽位加圆形底衬 + 内描边，使 13px 小图标在
+   改动（ahead/dirty）金色，均在 17px 槽位加圆形无界底衬（无边框），使 13px 小图标在
    密集列表中一眼可辨；干净态不加底衬（中性灰不打扰）。
-   两档色相即主题 accent（金）/ warn（琥珀），徽标只负责底衬与内描边。 */
+   两档色相即主题 accent（金）/ warn（琥珀），徽标只负责纯色块底衬。 */
 .wt-branch-badge {
   border-radius: 9999px;
   transition: background-color var(--motion-chip) ease;
@@ -1205,22 +1211,20 @@ input[type='number']::-webkit-inner-spin-button {
 
 .wt-branch-badge--pending {
   color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 30%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 60%, transparent);
+  background: color-mix(in srgb, var(--accent) 18%, transparent);
 }
 
 .wt-branch-badge--pending:hover {
-  background: color-mix(in srgb, var(--accent) 42%, transparent);
+  background: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 .wt-branch-badge--conflict {
   color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 30%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 60%, transparent);
+  background: color-mix(in srgb, var(--warn) 18%, transparent);
 }
 
 .wt-branch-badge--conflict:hover {
-  background: color-mix(in srgb, var(--warn) 42%, transparent);
+  background: color-mix(in srgb, var(--warn) 28%, transparent);
 }
 
 /* ============ 侧栏分组 折叠/展开（Workspaces / Projects / Chats）============

@@ -233,6 +233,8 @@ export interface SessionSummary {
   /** 锁定对话：锁定时禁止归档，手机端归档入口需禁用/提示。 */
   locked?: boolean;
   updatedAt: number;
+  /** 创建时刻（可选投影：旧桌面不下发，消费处 `?? updatedAt` 回退，规则 75）。 */
+  createdAt?: number;
   archivedAt?: number;
   completedAt?: number;
   interrupted?: { at: number };

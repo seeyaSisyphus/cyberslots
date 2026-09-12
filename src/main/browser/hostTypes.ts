@@ -46,14 +46,14 @@ export interface BuiltinBrowserHostLike extends BrowserHostLike {
   closeAgentTabs(sessionId: string): void;
   /** 后台 tab 保活降级：把未挂载 WCV 挂到零 bounds 视口区。 */
   agentMountZeroBounds(sessionId: string, tabId: string): void;
+  /** 给后台 agent tab 设虚拟布局视口（WCV 仍 0×0 不可见；页面需已有已提交文档）。 */
+  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void;
   /** 该会话活动 tab 的 view bounds 是否非零（面板展开/popup 弹出）。view 0×0 时
-   *  renderer 惰性、页面级 CDP 命令挂死，builtin 会话页解析必须先等本判定通过。 */
+   *  截图不可用、页面级 CDP 不可靠：builtin 会话页解析据此选可见页或后台 agent 页。 */
   agentViewReady(sessionId: string): boolean;
   /** 订阅该会话「活动 tab view bounds 由零变非零」一次性通知（视图变可见即唤醒，
    *  替代轮询）；返回退订函数。 */
   onAgentViewReady(sessionId: string, cb: () => void): () => void;
-  /** 请求渲染层展开该会话的「网页」面板（视图未挂载时激活 renderer 的正规通道）。 */
-  requestAgentPanel(sessionId: string): void;
 }
 
 export function isBuiltinHost(host: BrowserHostLike): host is BuiltinBrowserHostLike {

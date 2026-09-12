@@ -31,10 +31,11 @@ beforeEach(() => {
   dirs.push(state.dir);
 });
 
-/** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可。 */
+/** 构造被测对象：8 个构造依赖在本功能路径上零调用，空桩即可
+ *（settings.workspaces 必须存在 —— 构造函数会跑 sweepWorktreeWorkspaceEntities）。 */
 function makeSM(): SessionManager {
   return new SessionManager(
-    { get: () => ({ notifications: { taskComplete: true, question: true, error: true }, errorRetry: { enabled: false } }) } as never,
+    { get: () => ({ notifications: { taskComplete: true, question: true, error: true }, errorRetry: { enabled: false }, workspaces: [] }) } as never,
     {} as never,
     {} as never,
     {} as never,

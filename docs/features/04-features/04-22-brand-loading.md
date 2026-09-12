@@ -27,4 +27,11 @@
   - **问题与演进根因**：用户反馈白色/浅色模式下文字流光（Thinking / Running / 工具动词 / 拉满档位等）效果很弱几乎看不出。排查发现桌面端此前为防闪黑将浅色 `--shimmer-hi` 人工压制在中点灰阶（#55524a / #53555c，明度差仅 13%），且有效波宽仅 16% 尖峰、周期 3.6s（离屏死寂期 1.3s）；初次放宽为 70% 宽波后用户又反馈光斑过宽（整段文字同时大面积变深、缺乏游走流光感）。最终定案收敛为 **24% 紧凑聚敛短光束**，兼顾高对比度、柔和过渡与轻盈动感。
   - **双端流光波形与端点升级（`src/renderer/src/styles/index.css` / `mobile/src/styles/index.css`）**：浅色与纯白模式下 `--shimmer-hi` 解禁统一对齐当前主题主墨色 `var(--ink)`；渐变波形统一收敛为 `transparent 38%, color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 44%, var(--shimmer-hi) 50%, color-mix(in srgb, var(--shimmer-hi) 60%, transparent) 56%, transparent 62%`（总跨度 24%，核心高光约 2 字符宽、两翼各 6% 双翼羽化平滑过渡，杜绝突兀硬切）；桌面端周期由 3.6s 收敛为 2.6s（扫过本体 1.8s + 离屏 0.8s）、移动端 2.4s，保持连贯轻快的流光掠过体验；
   - **移动端拉满档流光同构补齐（`mobile/src/styles/index.css` / `SessionToolbar.tsx`）**：移动端此前漏将 `.effort-max-label` 纳入双层流光共享选择器组，且 `SessionToolbar.tsx` 漏写 `data-text={label}` 并残留硬编码 `text-ink` / `text-accent` 导致样式冲突。本轮将 `.effort-max-label` 补入 `.activity-text` 共享组，补齐 `data-text` 属性并清理冲突样式，使移动端最高思考档位与桌面端同构呈现纯净的中性墨双层流光。
+
+- **移动端用量统计与会话整页等待升级 BrandHero（2026-09-12，品牌动效与跨端体验收口）**：
+  - **问题与根因**：移动端在用量统计页（`UsageStatsTab.tsx`）初次拉取数据及会话详情页（`SessionPage.tsx`）冷启动/重连握手期（`!listLoaded` / `!session`），此前使用了放大至 `size={32}` 的 `BrandSpinner`。在宽高 $\ge 300\text{px} \times 60\text{px}$ 的整屏容器内，三颗放大星芒显得格外单薄空旷，且与桌面端 `UsageView`（使用 `BrandHero size={56}` 占位）及移动端 `HomePage` 首屏（`BrandHero size={56}`）同构等待脱节，属于 Lv2 大场面动效规划遗漏。
+  - **收口改动**：
+    - **① 用量统计面板等待升级（`mobile/src/components/UsageStatsTab.tsx`）**：将 `!data && loading` 处的等待态替换为 `<div className="hero-in"><BrandHero size={56} /></div>`，搭配 `.hero-in` 错峰入场（拉霸机先就位，文案 120ms 后上浮），消除全屏大空白下的空旷感，与桌面端 `UsageView` 形成同构；
+    - **② 会话详情页整页冷启动等待升级（`mobile/src/pages/SessionPage.tsx`）**：在列表尚未就绪（`!listLoaded`，F5 直达/断线重连）与会话数据在途（`!session`）时，同样统一升级为 `BrandHero size={56}` + `.hero-in` 动效，与移动端首页首屏连接建立保持 100% 体验一致；
+    - **③ 短耗时瞬态拉取保持克制**：会话内空引导保持已有的 `BrandHero size={64}`，而切入会话时的毫秒级本地消息尾部拉取（`!tailLoaded`）坚决保留轻量指示，杜绝数十毫秒瞬态请求将 3.2s 长周期拉霸动效腰斩导致的界面跳变闪烁。
 > [← 返回总览](../index.md)

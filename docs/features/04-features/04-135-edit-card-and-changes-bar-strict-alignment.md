@@ -68,10 +68,9 @@
 - 全量重新打包构建至 `mobile/dist`（`cd mobile && npm run build`）。
 
 #### 4. 全局同类场景排查与整改（`SessionCard.tsx`）
-- 总控台任务卡片变更行由 `items-center` 修正为 **`items-baseline gap-2 font-mono text-[11px] leading-none tabular-nums`**；
+- **总控台变更行居中规范收口（2026-09-12 最终定案）**：总控台任务卡片变更行（`SessionCard.tsx`）必须使用 **`flex items-center gap-2 font-mono text-[11px] leading-none tabular-nums`** 垂直居中对齐，严禁改为 `items-baseline`；此前排查误改 `items-baseline` 导致嵌套无基线 `<FileDiff>` SVG 的 flex 容器基线落于底边、后方普通文本下沉整整 2.00px，现已修正并注入防破坏注释永久锁定；
 - 移除了遗留的 `relative top-[0.2px]` 偏移；
-- 连字符 ASCII `-` 统一升级为数学真减号 `−`（U+2212）。
-
+- 连字符 ASCII `-` 统一升级为数学真减号 `−`（U+2212），加减号横线中心高度一致。
 #### 5. 防破坏守卫与研发设计规范固化（`AGENTS.md`）
 - 在 `src/renderer/src/components/changeStats.tsx`、`src/renderer/src/components/MessageItem.tsx`、`src/renderer/src/components/ChangesBar.tsx`、`mobile/src/components/TurnParts.tsx` 关键代码处添加严格的【防破坏守卫注释——非主动要求严禁修改】；
 - 在 `AGENTS.md` 强制规范第 12 条与第 37 条中固化双列网格、32px 动作槽位同构、消除幽灵空格与真减号基线对齐红线。

@@ -195,11 +195,14 @@ export interface SessionMeta {
   planMode: boolean;
   status: SessionStatus;
   createdAt: number;
+  /** 最近一次真实活动时刻（回合开跑/收尾/元数据变更只刷本会话自身；
+   *  fork/切引擎子分支的活动不物理改写祖先 —— 家族冒泡只发生在排序期，
+   *  见 `@shared/sessionFamily`）。展示时间与排序解耦：卡片显示本体时间，
+   *  排序用家族时间戳。 */
   updatedAt: number;
   /** 最近一个回合的完成时刻（turn.ended 盖章）— 总控台「最近完成」列
-   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作
-   *  及祖先链冒泡刷新，不能表达「完成顺序」；缺省（旧数据/从未跑完）
-   *  回落 updatedAt。 */
+   *  的排序/时间展示专用。updatedAt 会被已读/改名/切模型等展示态操作刷新，
+   *  不能表达「完成顺序」；缺省（旧数据/从未跑完）回落 updatedAt。 */
   completedAt?: number;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，必须解锁后才能归档（防止重要对话被误归档/删除）。 */
@@ -1179,6 +1182,11 @@ export type EngineEvent =
   /** 主进程发起的会话内系统公告（无引擎事件源，如 MCP 注入面降级提示）——
    *  渲染层折叠为 kind:'system' 消息（turnId -1 无回合哨兵），与 announceSystem 同形。 */
   | { type: 'system.notice'; turnId: number; text: string }
+  /** 主进程直写磁盘的会话公告同步（合流提交/合流回源/迁移隔离区的落账 note）——
+   *  磁盘已含此消息，渲染层只同步内存展示（按 id 去重）且不再落盘；
+   *  与 markPlanImplemented 的 sessionPlanImplemented 同模式：主进程直写磁盘必须
+   *  同步渲染层内存，否则打开中的会话看不到，且下次防抖落盘会用旧内存把它盖掉。 */
+  | { type: 'session.noteAppended'; message: UnifiedMessage }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
