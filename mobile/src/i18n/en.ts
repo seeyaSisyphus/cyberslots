@@ -523,6 +523,8 @@ export const en: MobileTranslations = {
   cronPickerRange30d: 'Last 30 days',
   cronPickerGroupToggle: 'Select / deselect all visible chats in this group',
   cronPickerSelCount: '{n}/{total}',
+  cronPickerBranch: 'Branch',
+  cronPickerSwitched: 'Switched from {engine}',
   cronEngineMode: 'Engine mode',
   cronEngineFollow: 'Follow each chat',
   cronEngineSwitch: 'Switch all to',

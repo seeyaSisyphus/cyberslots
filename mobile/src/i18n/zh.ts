@@ -523,6 +523,8 @@ export const zh: MobileTranslations = {
   cronPickerRange30d: '近 30 天',
   cronPickerGroupToggle: '全选 / 取消全选本组可见对话',
   cronPickerSelCount: '{n}/{total}',
+  cronPickerBranch: '分支',
+  cronPickerSwitched: '切引擎自 {engine}',
   cronEngineMode: '引擎方式',
   cronEngineFollow: '跟随各对话',
   cronEngineSwitch: '统一切换到',

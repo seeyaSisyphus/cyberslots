@@ -524,6 +524,8 @@ export interface MobileTranslations {
   cronPickerRange30d: string;
   cronPickerGroupToggle: string;
   cronPickerSelCount: string;
+  cronPickerBranch: string;
+  cronPickerSwitched: string;
   cronEngineMode: string;
   cronEngineFollow: string;
   cronEngineSwitch: string;

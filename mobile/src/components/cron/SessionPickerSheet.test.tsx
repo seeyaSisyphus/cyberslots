@@ -270,4 +270,48 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     await act(async () => {});
     expect(confirmed).toEqual(expect.arrayContaining(['s-a1', 's-a2']));
   });
+
+  it('展示树形缩进、分支符号与切引擎符号，并支持折叠子分支', async () => {
+    const sParent = mkSession({ id: 'p1', title: '主干任务', engine: 'codex', chatMode: 'work', cwd: 'D:/tree-proj', updatedAt: NOW });
+    const sFork = mkSession({ id: 'f1', parentId: 'p1', title: '派生分支', engine: 'codex', chatMode: 'work', cwd: 'D:/tree-proj', updatedAt: NOW - 1000 });
+    const sSwitch = mkSession({ id: 'sw1', parentId: 'f1', title: '切换引擎分支', engine: 'kimi', chatMode: 'work', cwd: 'D:/tree-proj', updatedAt: NOW - 2000 });
+
+    useRemoteStore.setState({ sessions: [sParent, sFork, sSwitch] as never });
+
+    await render([]);
+
+    expect(document.body.textContent).toContain('主干任务');
+    expect(document.body.textContent).toContain('派生分支');
+    expect(document.body.textContent).toContain('切换引擎分支');
+
+    // 同引擎分支包含 ↳，切引擎分支包含 ⇄
+    expect(document.body.textContent).toContain('↳');
+    expect(document.body.textContent).toContain('⇄');
+
+    // 查找折叠分支按钮
+    const collapseBtns = document.body.querySelectorAll('button[aria-label="折叠分支"]');
+    expect(collapseBtns.length).toBeGreaterThan(0);
+
+    // 点击折叠父节点
+    await act(async () => {
+      (collapseBtns[0] as HTMLButtonElement).click();
+    });
+    await act(async () => {});
+
+    // 折叠后子分支隐藏
+    expect(document.body.textContent).toContain('主干任务');
+    expect(document.body.textContent).not.toContain('派生分支');
+    expect(document.body.textContent).not.toContain('切换引擎分支');
+
+    // 再次点击展开分支
+    const expandBtn = document.body.querySelector('button[aria-label="展开分支"]');
+    expect(expandBtn).toBeTruthy();
+    await act(async () => {
+      (expandBtn as HTMLButtonElement).click();
+    });
+    await act(async () => {});
+
+    // 恢复可见
+    expect(document.body.textContent).toContain('派生分支');
+  });
 });
