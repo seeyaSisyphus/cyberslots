@@ -540,7 +540,7 @@ export default function RaceSetup(): JSX.Element | null {
             onClick={() => void fire()}
             className="flex items-center gap-1.5 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-semibold text-white transition hover:opacity-90 disabled:opacity-30"
           >
-            {starting ? <BrandSpinner size={13} /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
+            {starting ? <BrandSpinner size={13} color="#fff" /> : <Flag size={13} />} {starting ? t('raceFiring') : t('raceFire')}
           </button>
         </div>
         <Lightbox

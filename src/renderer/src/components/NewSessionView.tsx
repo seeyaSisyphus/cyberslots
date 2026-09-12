@@ -327,7 +327,7 @@ export default function NewSessionView(): JSX.Element {
               className="flex w-full items-center justify-center gap-2 rounded-xl bg-accent px-5 py-3 text-[14px] font-medium text-white shadow-md transition hover:brightness-105 active:scale-[0.99] disabled:opacity-50"
             >
               {creating ? (
-                <BrandSpinner size={15} />
+                <BrandSpinner size={15} color="#fff" />
               ) : (
                 <Sparkles size={15} />
               )}
@@ -441,7 +441,7 @@ export default function NewSessionView(): JSX.Element {
 
       {creating && (
         <div className="flex items-center gap-2 text-ui text-ink-soft">
-          <BrandSpinner size={14} />{' '}
+          <BrandSpinner size={14} color="var(--accent)" />{' '}
           {creatingWorktree
             ? t('worktreePreparing')
             : `${t('startingEngine')} ${ENGINE_LABELS[creatingEngine ?? engine]} …`}

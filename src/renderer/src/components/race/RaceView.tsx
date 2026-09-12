@@ -158,7 +158,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
               onClick={() => void cancelRace()}
               className="flex items-center gap-1 rounded-lg px-2 py-1 text-[12px] text-ink-faint transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
             >
-              {cancellingRace ? <BrandSpinner size={12} /> : <OctagonX size={13} />} {t('raceCancel')}
+              {cancellingRace ? <BrandSpinner size={12} color="var(--accent)" /> : <OctagonX size={13} />} {t('raceCancel')}
             </button>
           </Tip>
         )}

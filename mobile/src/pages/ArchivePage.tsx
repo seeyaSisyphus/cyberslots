@@ -942,7 +942,7 @@ export default function ArchivePage(): JSX.Element {
           aria-label={t('refresh')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-50"
         >
-          {refreshing ? <BrandSpinner size={13} /> : <RefreshCw size={14} />}
+          {refreshing ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={14} />}
         </button>
       </div>
 
