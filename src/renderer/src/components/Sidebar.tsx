@@ -851,14 +851,14 @@ export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo })
 
   if (folders.length === 0) {
     return (
-      <div className="w-[240px] select-none py-1.5 text-center text-[11px] italic text-ink-faint">
+      <div className="min-w-[120px] select-none px-2 py-1.5 text-center text-[11px] italic text-ink-faint">
         {isZh ? '暂无包含目录' : 'No folders'}
       </div>
     );
   }
 
   return (
-    <div className="w-[280px] max-w-[320px] select-none text-left py-0.5">
+    <div className="w-max min-w-[140px] max-w-[360px] select-none text-left py-0.5">
       <div className="max-h-60 divide-y divide-line/25 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
         {folders.map((folder, idx) => {
           const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
@@ -951,7 +951,7 @@ function WorkspaceGroup({
           content={<WorkspaceFoldersTip workspace={workspace} />}
           side="bottom"
           align="start"
-          maxWidth={340}
+          maxWidth={380}
           delay={400}
         >
           <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">

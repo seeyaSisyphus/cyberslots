@@ -297,6 +297,11 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     expect(host.textContent).toContain('D:\\repos\\backend');
     // 首个目录展示「默认」标签
     expect(host.textContent).toMatch(/默认|Default/);
+    // 宽度自适应内容：具有 w-max 与 min/max 约束，杜绝死板固定宽度 w-[280px] 导致右侧留白
+    const tipEl = host.firstElementChild as HTMLElement;
+    expect(tipEl.className).toContain('w-max');
+    expect(tipEl.className).toContain('max-w-[360px]');
+    expect(tipEl.className).not.toContain('w-[280px]');
 
     await act(async () => {
       root.unmount();
@@ -323,6 +328,10 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     expect(host.textContent).not.toContain('Empty Workspace');
     expect(host.textContent).not.toContain('0 个目录');
     expect(host.textContent).toMatch(/暂无包含目录|No folders/);
+    // 空状态同样采用自适应紧凑容器，杜绝硬编码 w-[240px]
+    const emptyEl = host.firstElementChild as HTMLElement;
+    expect(emptyEl.className).toContain('min-w-[120px]');
+    expect(emptyEl.className).not.toContain('w-[240px]');
 
     await act(async () => {
       root.unmount();
