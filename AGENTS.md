@@ -155,6 +155,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 - 同一状态语义全应用必须同一表达（见「会话状态图标统一映射」），禁止一处 BrandSpinner、另一处呼吸灯圆点表达同一个「执行中」。
 - 进行态文字禁止把 `background-clip:text` / `-webkit-background-clip: text` 渐变遮罩直接挂到正文：遮罩绘制路径丢 LCD 亚像素抗锯齿，文字发虚。如需流光动效，一律用 `.activity-text` + `data-text` 双层流光（底层 `ink-faint` 实色文字保 LCD 清晰，`::after` 以 `content: attr(data-text)` 复制一层、只让这层高光 ramp 到 `--shimmer-hi` 走遮罩流光——浅色为 ink-faint↔ink 中点柔波防闪黑带、暗色为 ink 亮扫，语义 token 主题单点维护）并搭配 BrandSpinner。进行态文字一律中性墨配色、不用金色；effort 拉满档 `.effort-max-label` 同款中性墨流光（选择器组单点共享），仅以 `font-weight: 600` 区分，同带 `data-text`，拉满判定通配 `index === options.length - 1`（末档即拉满，勿按档位名硬编码）。
 - **例外（不属于 loading，不受本规范约束）**：静态状态点与状态呼吸灯——仅限纯存在状态（被打断 / 出错 / 已完成 / 未读圆点）、引擎启动中（starting）、等待操作黄问号（`CircleHelp` + `animate-pulse`）、待回答提醒、当前阶段高亮等 `animate-pulse` 状态指示。「执行中」是进行中语义，必须用 BrandSpinner，不适用本例外。
+- **BrandSpinner 颜色绑定规范**：进行态 BrandSpinner 必须显式绑定品牌主体色（行内常规用 `color="var(--accent)"` 或 `className="text-accent"`，页面级/居中大 loading 用 `color="var(--brand-star)"`，反色/高亮按钮内用 `#fff`）；严禁在未定义前景色或中性深墨色（`--ink`）容器中裸用 `<BrandSpinner />` 导致浅色模式下继承墨色发黑；文字与图标混排时，文字保持中性墨色流光，图标保持金色主体色，严禁把 BrandSpinner 与文字打包置于同色深灰容器中。
 
 ### SVG 动效技术红线（改 brand.tsx 时）
 
