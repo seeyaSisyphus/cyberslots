@@ -545,6 +545,9 @@ export interface MobileTranslations {
   cronNeedSwitchEngine: string;
   cronSelectEngine: string;
   cronRunCancel: string;
+  cronRunOpenDetail: string;
+  cronReconcileAdded: string;
+  cronReconcileRemoved: string;
   cronRunSummaryOk: string;
   cronRunSummaryFail: string;
   cronRunRetryFailed: string;

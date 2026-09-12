@@ -198,7 +198,24 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     setSaving(true);
     setError('');
     try {
+      // 执行中编辑的目标对账提示（与桌面横幅同语义，这里走全局 toast）。
+      const prev = crons.find((x) => x.id === task.id);
       await saveCron(task);
+      if (prev) {
+        const runRec = cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
+        if (runRec) {
+          const prevIds = new Set([prev.sessionId, ...(prev.sessionIds ?? [])].filter(Boolean) as string[]);
+          const nextIds = new Set([task.sessionId, ...(task.sessionIds ?? [])].filter(Boolean) as string[]);
+          const known = new Set(runRec.items.flatMap((i) => [i.sessionId, i.originSessionId].filter(Boolean) as string[]));
+          const added = [...nextIds].filter((x) => !prevIds.has(x) && !known.has(x)).length;
+          const removed = runRec.items.filter((i) => i.status === 'pending' && !nextIds.has(i.sessionId)).length;
+          const parts = [
+            added > 0 ? t('cronReconcileAdded', { n: added }) : '',
+            removed > 0 ? t('cronReconcileRemoved', { n: removed }) : '',
+          ].filter(Boolean);
+          if (parts.length) showToast(parts.join(' · '));
+        }
+      }
       setEditing(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存失败');
@@ -378,14 +395,19 @@ function TaskRow({
           </span>
         </div>
 
-        {/* 多目标进行中进度：已终态数/总数（温和取消在运行详情里） */}
+        {/* 多目标进行中进度：已终态数/总数（点击开运行详情；温和取消在详情里） */}
         {runningRun && runProgress && (
-          <span className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px]" style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}>
+          <button
+            onClick={() => setDetailOpen(true)}
+            aria-label={t('cronRunOpenDetail')}
+            className="flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] transition active:opacity-60"
+            style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
+          >
             <BrandSpinner size={13} color="var(--accent)" />
             <span className="tabular-nums">
               {runProgress.terminal}/{runProgress.total}
             </span>
-          </span>
+          </button>
         )}
 
         {/* 操作按钮组：始终靠右固定展示，防止窄屏挤压溢出；run 进行中禁止重复

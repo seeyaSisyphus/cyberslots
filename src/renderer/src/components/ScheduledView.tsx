@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarClock, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
+import { CalendarClock, Check, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
@@ -73,6 +73,14 @@ export default function ScheduledView(): JSX.Element | null {
   /* 列表未到达前 cronTasks 是初始 []，与真正的空态不可分 — 用本地标志区分三态 */
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+  /* 执行中编辑的目标对账提示（保存后短暂横幅：追加/移除已同步到进行中的运行） */
+  const [reconcileHint, setReconcileHint] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!reconcileHint) return;
+    const timer = setTimeout(() => setReconcileHint(null), 6000);
+    return () => clearTimeout(timer);
+  }, [reconcileHint]);
 
   useEffect(() => {
     if (!open) return;
@@ -161,7 +169,25 @@ export default function ScheduledView(): JSX.Element | null {
     if (!task) return;
     setSaving(true);
     try {
+      // 执行中编辑的目标对账提示：保存成功后按「进行中的 run 实际会发生的
+      // 变化」给反馈（追加 = 新目标且不在 run 项里；移除 = pending 项被移出）。
+      const prev = tasks.find((x) => x.id === task.id);
       await saveCron(task);
+      if (prev) {
+        const runRec = useChatStore.getState().cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
+        if (runRec) {
+          const prevIds = new Set([prev.sessionId, ...(prev.sessionIds ?? [])].filter(Boolean) as string[]);
+          const nextIds = new Set([task.sessionId, ...(task.sessionIds ?? [])].filter(Boolean) as string[]);
+          const known = new Set(runRec.items.flatMap((i) => [i.sessionId, i.originSessionId].filter(Boolean) as string[]));
+          const added = [...nextIds].filter((x) => !prevIds.has(x) && !known.has(x)).length;
+          const removed = runRec.items.filter((i) => i.status === 'pending' && !nextIds.has(i.sessionId)).length;
+          const parts = [
+            added > 0 ? t('cronReconcileAdded', { n: added }) : '',
+            removed > 0 ? t('cronReconcileRemoved', { n: removed }) : '',
+          ].filter(Boolean);
+          if (parts.length) setReconcileHint(parts.join(' · '));
+        }
+      }
       setEditing(null);
       setError('');
     } catch (err) {
@@ -207,6 +233,16 @@ export default function ScheduledView(): JSX.Element | null {
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4">
+          {/* 执行中编辑的目标对账提示（6s 自动消失，可手动关） */}
+          {reconcileHint && !editing && (
+            <div className="mb-3 flex items-center gap-2 rounded-lg bg-accent-soft px-3 py-2 text-[12px] text-accent">
+              <Check size={13} className="shrink-0 self-center" />
+              <span className="min-w-0 flex-1 truncate">{reconcileHint}</span>
+              <button onClick={() => setReconcileHint(null)} className="shrink-0 rounded p-0.5 hover:opacity-70" aria-label={t('close')}>
+                <X size={12} />
+              </button>
+            </div>
+          )}
           {editing ? (
             <TaskForm
               key={editing.id || 'new'}
@@ -358,13 +394,17 @@ function TaskRow({
             {isOnce ? describeOnce(task.onceAt!, lang) : isManual ? t('cronKindManual') : describeCrons(effectiveCrons, lang)}
           </span>
         </Tip>
-        {/* 多目标运行进度：终态条目/总目标 + 温和取消（不杀在途回合，只停后续派发） */}
+        {/* 多目标运行进度：终态条目/总目标（点击开运行详情）+ 温和取消（不杀在途回合，只停后续派发） */}
         {runningRun && runProgress && (
           <span className="flex shrink-0 items-center gap-1.5 rounded-md bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent">
-            <BrandSpinner size={13} />
-            <span className="tabular-nums">
-              {runProgress.terminal}/{runProgress.total}
-            </span>
+            <Tip content={t('cronRunOpenDetail')}>
+              <button onClick={() => setDetailOpen(true)} className="flex items-center gap-1.5 hover:opacity-75">
+                <BrandSpinner size={13} />
+                <span className="tabular-nums">
+                  {runProgress.terminal}/{runProgress.total}
+                </span>
+              </button>
+            </Tip>
             <Tip content={t('cronRunCancel')}>
               <button
                 onClick={() =>
