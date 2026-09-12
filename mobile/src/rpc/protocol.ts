@@ -1147,6 +1147,8 @@ export interface CronRun {
   trigger: 'schedule' | 'manual';
   /** partial = 有成功有失败；error = 全部失败。 */
   status: 'running' | 'done' | 'partial' | 'error' | 'canceled';
+  /** 应用退出中断自愈标记（启动时 zombie 收敛打出；旧桌面可能不下发，消费方按缺省 false 处理）。 */
+  interrupted?: boolean;
   items: CronRunItem[];
   endedAt?: number;
 }

@@ -288,6 +288,7 @@ describe('CronService 多目标批量任务', () => {
     const { svc } = makeService();
     const runRec = svc.listRuns()[0]!;
     expect(runRec.status).toBe('error');
+    expect(runRec.interrupted).toBe(true);
     expect(runRec.items[0]!.status).toBe('error');
     expect(runRec.endedAt).toBeTypeOf('number');
   });

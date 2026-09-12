@@ -1221,6 +1221,7 @@ export class CronService {
           }
         }
         runRec.status = 'error';
+        runRec.interrupted = true;
         runRec.endedAt = Date.now();
         const done = runRec.items.filter((i) => i.status === 'done').length;
         this.interruptedRuns.push({
