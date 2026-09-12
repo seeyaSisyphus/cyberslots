@@ -339,7 +339,7 @@ export default function GlobalSearchDialog({
 
         {searching && (
           <div className="flex shrink-0 items-center self-center px-1">
-            <BrandSpinner size={15} />
+            <BrandSpinner size={15} color="var(--accent)" />
           </div>
         )}
 
@@ -496,7 +496,7 @@ export default function GlobalSearchDialog({
         {/* 2. 搜索中状态 */}
         {searching && query.trim() && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-16">
-            <BrandSpinner size={20} />
+            <BrandSpinner size={20} color="var(--brand-star)" />
             <span className="text-xs text-ink-soft">正在全量检索…</span>
           </div>
         )}

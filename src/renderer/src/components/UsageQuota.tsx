@@ -640,8 +640,7 @@ export function UsageQuickButton(): JSX.Element {
 
   const totals = today?.totals;
   /* totals 未到达时的占位 — 孤立「…」无动效不合规范，统一用行内品牌 spinner */
-  const pending = <BrandSpinner size={11} />;
-
+  const pending = <BrandSpinner size={11} color="var(--accent)" />;
   return (
     <div className="relative" onMouseEnter={show} onMouseLeave={hide}>
       <button
@@ -679,7 +678,7 @@ export function UsageQuickButton(): JSX.Element {
           />
           {quotas === undefined ? (
             <div className="mt-2.5 flex items-center gap-1.5 border-t border-line pt-2.5 text-[11px] text-ink-faint">
-              <BrandSpinner size={11} /> {t('quotaLoading')}
+              <BrandSpinner size={11} color="var(--accent)" /> {t('quotaLoading')}
             </div>
           ) : quotas.length > 0 ? (
             <div className="mt-2.5 flex flex-col gap-2 border-t border-line pt-2.5">

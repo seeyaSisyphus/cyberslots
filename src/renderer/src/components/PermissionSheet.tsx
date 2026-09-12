@@ -415,7 +415,7 @@ function ApprovalCard({
       {/* 方案 B：轻量辅助模型自动异步解读脚本用途与风险 */}
       {loading && (
         <div className="mx-4 mt-1.5 flex items-center gap-2 rounded-xl border border-line/60 bg-bg px-3.5 py-2 text-[12px]">
-          <BrandSpinner size={13} />
+          <BrandSpinner size={13} color="var(--accent)" />
           <span className="activity-text text-ink-faint" data-text={t('scriptExplaining')}>
             {t('scriptExplaining')}
           </span>
