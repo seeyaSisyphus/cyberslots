@@ -8,7 +8,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent,
 import { CalendarClock, Folder, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { useT, useI18nStore } from '../i18n';
 
-import type { EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
+import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
@@ -119,9 +119,19 @@ function blankTask(sessionId?: string, session?: SessionSummary): RemoteCronTask
     createdAt: Date.now(),
   };
 }
+
+/** 删除确认文案：任务有进行中的 run 时明示「停止剩余派发、在途回合跑完」，
+ *  与桌面 ConfirmTrashButton 的执行中确认文案同语义。 */
+function deleteConfirmMessage(task: RemoteCronTask, cronRuns: CronRun[], t: (key: 'cronDeleteConfirm' | 'cronDeleteRunningMsg', params?: Record<string, string | number>) => string): string {
+  const running = cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
+  if (!running) return `${t('cronDeleteConfirm')} (${task.name})`;
+  const remaining = running.items.filter((i) => i.status === 'pending' || i.status === 'dispatching').length;
+  return t('cronDeleteRunningMsg', { name: task.name, n: remaining });
+}
 export default function CronSheet({ open, onClose, sessionId, initialCreate = false }: CronSheetProps): JSX.Element | null {
   const crons = useRemoteStore((s) => (Array.isArray(s.crons) ? s.crons : (EMPTY_ARR as never)));
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
+  const cronRuns = useRemoteStore((s) => (Array.isArray(s.cronRuns) ? s.cronRuns : (EMPTY_ARR as never)));
   const saveCron = useRemoteStore((s) => s.saveCron);
   const deleteCron = useRemoteStore((s) => s.deleteCron);
   const refreshAll = useRemoteStore((s) => s.refreshAll);
@@ -278,7 +288,7 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       <ConfirmDialog
         open={!!confirm}
         title={confirm ? (confirm.kind === 'run' ? '立即运行' : t('cronDelete')) : ''}
-        message={confirm ? (confirm.kind === 'run' ? `立即运行「${confirm.task.name}」？` : `${t('cronDeleteConfirm')} (${confirm.task.name})`) : ''}
+        message={confirm ? (confirm.kind === 'run' ? `立即运行「${confirm.task.name}」？` : deleteConfirmMessage(confirm.task, cronRuns, t)) : ''}
         confirmLabel={confirm?.kind === 'run' ? '立即运行' : undefined}
         danger={confirm?.kind === 'delete'}
         onClose={() => setConfirm(null)}
@@ -378,11 +388,13 @@ function TaskRow({
           </span>
         )}
 
-        {/* 操作按钮组：始终靠右固定展示，防止窄屏挤压溢出 */}
+        {/* 操作按钮组：始终靠右固定展示，防止窄屏挤压溢出；run 进行中禁止重复
+            立即运行（主进程 running 闸口本就静默吞掉，按钮置灰是诚实反馈） */}
         <div className="flex shrink-0 items-center gap-1">
           <button
             onClick={onRun}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60"
+            disabled={!!runningRun}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60 disabled:opacity-30"
             style={{ color: 'var(--ink-faint)' }}
             aria-label="立即运行"
           >

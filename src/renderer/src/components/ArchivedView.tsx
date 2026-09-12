@@ -38,6 +38,7 @@ import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
+import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
@@ -1049,66 +1050,6 @@ function SearchModeButton({
 
 /** 两步确认的危险按钮：首次点击进入确认态（图标换勾 + err 染色），3 秒内
  *  二次点击才执行；鼠标移出或超时复位。行删除 / 组清空 / 全部清空共用。 */
-function ConfirmTrashButton({
-  title,
-  confirmTitle,
-  label,
-  hoverReveal = false,
-  busy = false,
-  onConfirm,
-}: {
-  title: string;
-  confirmTitle: string;
-  /** 常驻文字标签（标题栏「清空全部」用）；缺省为纯图标钮。 */
-  label?: string;
-  /** true = 平时隐藏，父级 .group hover 才显（会话行 / 组头内用）。 */
-  hoverReveal?: boolean;
-  /** true = 删除进行中：BrandSpinner + 「删除中」，按钮禁用防重复触发。 */
-  busy?: boolean;
-  onConfirm: () => void;
-}): JSX.Element {
-  const t = useT();
-  const [confirming, setConfirming] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout>>();
-
-  const onClick = (e: React.MouseEvent): void => {
-    e.stopPropagation();
-    if (busy) return;
-    if (!confirming) {
-      setConfirming(true);
-      timer.current = setTimeout(() => setConfirming(false), 3000);
-      return;
-    }
-    clearTimeout(timer.current);
-    setConfirming(false);
-    onConfirm();
-  };
-
-  const tipContent = busy ? t('deleting') : confirming ? confirmTitle : title;
-  return (
-    <Tip content={tipContent}>
-      <button
-        onClick={onClick}
-        onMouseLeave={() => {
-          clearTimeout(timer.current);
-          setConfirming(false);
-        }}
-        disabled={busy}
-        className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 transition ${
-          busy
-            ? 'cursor-default opacity-100'
-            : confirming
-              ? 'bg-err/15 text-err opacity-100'
-              : `text-ink-faint hover:bg-bg-active hover:text-err ${hoverReveal ? 'opacity-0 group-hover:opacity-100' : ''}`
-        }`}
-      >
-        {busy ? <BrandSpinner size={13} /> : confirming ? <Check size={14} /> : <Trash2 size={14} />}
-        {label && <span className="text-[11px]">{busy ? t('deleting') : confirming ? confirmTitle : label}</span>}
-      </button>
-    </Tip>
-  );
-}
-
 function formatCutoff(ts: number): string {
   const lang = useChatStore.getState().settings?.language ?? 'zh';
   return new Date(ts).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US');

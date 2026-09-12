@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarClock, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
+import { CalendarClock, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
@@ -27,6 +27,7 @@ import { describeCrons, describeOnce } from './cron/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
+import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { effortLabel, modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
@@ -376,9 +377,9 @@ function TaskRow({
             </Tip>
           </span>
         )}
-        <Tip content={archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}>
+        <Tip content={runningRun ? t('cronTaskRunning') : archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}>
           <button
-            disabled={running || archivedBound}
+            disabled={running || archivedBound || !!runningRun}
             onClick={() => {
               setRunning(true);
               void onRun().finally(() => setTimeout(() => setRunning(false), 1500));
@@ -393,11 +394,14 @@ function TaskRow({
             <Pencil size={13} />
           </button>
         </Tip>
-        <Tip content={t('cronDelete')}>
-          <button onClick={onDelete} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-err">
-            <Trash2 size={13} />
-          </button>
-        </Tip>
+        {/* 删除统一走二段武装确认（与归档页同一 idiom）；执行中删除的确认文案
+            明示「停止剩余派发」，主进程会温和收尾在途回合。 */}
+        <ConfirmTrashButton
+          compact
+          title={t('cronDelete')}
+          confirmTitle={runningRun ? t('cronDeleteRunningConfirm') : t('confirmDelete')}
+          onConfirm={onDelete}
+        />
       </div>
 
       {hasMeta && (

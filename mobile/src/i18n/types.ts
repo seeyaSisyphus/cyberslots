@@ -501,6 +501,7 @@ export interface MobileTranslations {
   cronSave: string;
   cronDelete: string;
   cronDeleteConfirm: string;
+  cronDeleteRunningMsg: string;
   cronRuns: string;
   cronLastRun: string;
   cronNextRun: string;

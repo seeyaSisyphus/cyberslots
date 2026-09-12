@@ -500,6 +500,7 @@ export const zh: MobileTranslations = {
   cronSave: '保存任务',
   cronDelete: '删除任务',
   cronDeleteConfirm: '确定要删除此定时任务吗？此操作无法撤销。',
+  cronDeleteRunningMsg: '「{name}」正在执行，删除将停止剩余 {n} 项派发（在途回合会跑完），且无法撤销。',
   cronRuns: '触发历史',
   cronLastRun: '上次运行',
   cronNextRun: '下次执行',

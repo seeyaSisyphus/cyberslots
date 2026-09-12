@@ -500,6 +500,7 @@ export const en: MobileTranslations = {
   cronSave: 'Save Task',
   cronDelete: 'Delete Task',
   cronDeleteConfirm: 'Are you sure you want to delete this scheduled task? This cannot be undone.',
+  cronDeleteRunningMsg: '"{name}" is running. Deleting stops the remaining {n} dispatch(es) (in-flight turns will finish) and cannot be undone.',
   cronRuns: 'Trigger History',
   cronLastRun: 'Last Run',
   cronNextRun: 'Next Run',
