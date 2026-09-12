@@ -68,4 +68,11 @@
 - **双态工具条图标 Chrome 同款化与黄金动线重构**：
   - **图标 100% 同款收口**：DevTools 彻底废弃小虫子（Bug），双端统一为 Chrome 官方代码窗口图标（`<rect>` 窗口 + `< >` 代码）；调试抽屉双端统一为标准 `PanelBottom` 底栏抽屉图标（有网络错误时均亮起右上角红点 `has-dot`）；报错给 Agent 彻底废弃文件感叹号（FileWarning），统一为 Chrome 控制台同款三角警示牌（`TriangleAlert`，有错标红、无错置灰）；批注统一为斜笔 `PenLine`；弹出独立窗使用行业标准 `ExternalLink`（废除容易误解的画中画图标），回嵌主窗使用 `PanelRight`（对应 Chrome DevTools 的 `Undock` ↔ `Dock to right`）。
   - **动线逻辑重组**：从左往右严格遵循【页面内容交互（批注）】→【开发者调试诊断（DevTools / 停靠位置 / 调试抽屉 / 错误报告）】→【窗口与布局控制（置顶 / 放大 / 弹出或回嵌 / 更多）】三大功能区，两端功能相对位置与视觉符号完全同构。
-- **弹出窗口品牌图标挂载（消除 Electron 默认蓝色原子图标）**：此前 `WebBrowserService.ts` 创建独立弹出的 `BrowserWindow` 时未声明 `icon`，导致 Windows 任务栏缩略图预览与 Alt+Tab 列表回退为 Electron 官方蓝色原子图标。收口为将 `appIconPath()` 提至 `src/main/windowTheme.ts` 共享单源，弹出窗口创建时显式注入 `icon: appIconPath()` 并在建窗后显式调用 `popup.setIcon(appIconPath())`，彻底对齐 CyberSlots 品牌图标。[→ 返回总览](../index.md)
+- **弹出窗口品牌图标挂载（消除 Electron 默认蓝色原子图标）**：此前 `WebBrowserService.ts` 创建独立弹出的 `BrowserWindow` 时未声明 `icon`，导致 Windows 任务栏缩略图预览与 Alt+Tab 列表回退为 Electron 官方蓝色原子图标。收口为将 `appIconPath()` 提至 `src/main/windowTheme.ts` 共享单源，弹出窗口创建时显式注入 `icon: appIconPath()` 并在建窗后显式调用 `popup.setIcon(appIconPath())`，彻底对齐 CyberSlots 品牌图标。
+
+## 本对话新增 / 完善的内置浏览器能力（内置视图可见性等待事件驱动与 12s 超时熔断，2026-09-12，详见 §4.148）
+
+- **可见性等待改事件驱动（消除 250ms 轮询延迟）**：`WebBrowserService.ts` 引入 `agentViewReadySubs` 一次性订阅体系与 `onAgentViewReady(sessionId, cb)` 接口，在 dock 挂载（`setBounds`）、主窗挂载（`mountTab`）与独立弹出窗（`fitPopup`）三处 bounds 零→非零关键路径统一兑现（兑现前复核 `agentViewReady` 防止假唤醒）；`BrowserService.ts` 的 `builtinSessionPage` 解析等待从 250ms 轮询升级为「挂载事件监听 + `appAttachWaitMs` 总超时」，一旦面板就绪立即唤醒，大幅消除空转延迟；并在挂载后增加兜底复核，堵住初查与订阅间隙的极微小漏接竞态。
+- **12s 超时快速熔断（根治重试链雪崩）**：针对面板被覆盖层（设置/审批/赛马等）遮挡导致的超时异常，引入会话级熔断器 `viewWaitCircuit`（`BUILTIN_VIEW_CIRCUIT_MS = 12_000ms`）。超时后 12 秒内该会话后续发起的浏览器工具调用不再强制等待 5 秒，而是以同款文案即刻抛出错误快速失败；熔断期内仍每次调用 `requestAgentPanel` 保证展开自愈通道；一旦覆盖层收起或网页面板重新可见，`onAgentViewReady` 事件触发立即解除熔断，自愈恢复正常执行。
+
+详见独立模块文档 [04-148-browser-and-computer-stability-and-watchdog.md](04-148-browser-and-computer-stability-and-watchdog.md)。[→ 返回总览](../index.md)

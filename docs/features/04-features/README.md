@@ -1,4 +1,4 @@
-本章 140 个功能模块（编号至 4.147）已按模块拆分为独立文件：
+本章 141 个功能模块（编号至 4.148）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -141,3 +141,4 @@
 | 4.145 移动端首屏加载窗口触控打断机制与构建自包含化（加载期触摸手势全量捕获 · 消除内容落地视口强拽回底部 · vitest/jsdom 独立依赖补齐） | [04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md](04-145-mobile-loading-window-touch-interrupt-and-standalone-build.md) |
 | 4.146 移动端赛马 AI 初审流式输出实时预览 · 锁屏与断连赛马列表保留及回前台补拉自愈 · 完赛冲线角色直播加载分流与失败重试 | [04-146-mobile-race-prejudge-stream-preview-and-recovery.md](04-146-mobile-race-prejudge-stream-preview-and-recovery.md) |
 | 4.147 赛马角色消耗展示层归并宿主用量 · Codex 后台子代理账本终结减记 · 角色回合后台挂起绝对超时与初审重启恢复 | [04-147-race-usage-merge-and-background-drain-deadlock-cure.md](04-147-race-usage-merge-and-background-drain-deadlock-cure.md) |
+| 4.148 浏览器与桌面控制稳定性加固（内置浏览器可见性等待事件驱动与 12s 熔断 · 截屏锁屏守卫与空帧重试 · 侧车连续超时看门狗 · 截图超限两档降编与推流日志节流） | [04-148-browser-and-computer-stability-and-watchdog.md](04-148-browser-and-computer-stability-and-watchdog.md) |

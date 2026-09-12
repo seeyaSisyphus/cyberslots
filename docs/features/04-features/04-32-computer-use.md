@@ -115,3 +115,20 @@
 - `npm run typecheck` 双配置通过（`historySeed.ts` / `WebBrowserService.ts` 两处报错为仓库预存问题，git diff HEAD 确认本对话未碰）
 - `npx vitest run src/main/computer` 75/75 通过（policy 25 + ComputerService 44 + mcpServerScript 6，其中 bg 变体 4 例 + bg 路由 7 例为新增）
 - `node scripts/probe-computer-bg.mjs` ALL PASS —— 真实 csc 编译侧车 + 真实 notepad 端到端：capture_window b64 image 36756 字节非平凡、bg type 文本落盘（窗口标题变化作为客观证据）、bg click 回执含 `bg`、bg activate `mode:"no-activate"`、bg hotkey 回执含 `bg posted hotkey`
+
+## 2026-09-12 稳定性与容错加固（锁屏截屏硬拒 · 空帧重试 · 侧车看门狗 · 降档重编 · 日志节流，详见 §4.148）
+
+> 针对 `/browser-computer-errors` 线上错误扫描中暴露的截屏踩空帧、侧车单线程挂死不自愈、超限丢弃与刷屏问题进行系统性收口。
+
+### 1. Screenshot 锁屏守卫与空帧立即重试
+- **主屏取帧锁屏硬拒**：`ComputerService.ts` 主屏截图前先测 `isLocked()`；若会话处于锁屏状态直接返回友好错误「当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）」，不再走到 `desktopCapturer` 抓取 Winlogon 安全桌面导致空缩略图异常；带 `handle` 的窗口截图走侧车 `PrintWindow` 仍可工作，刻意放行。
+- **空帧立即重试**：`capturePrimaryThumbnail()` 遇到空缩略图时延时 250ms（`EMPTY_FRAME_RETRY_DELAY_MS`）重新枚举 `desktopCapturer.getSources` 一次，吸收显示器切换与驱动瞬态抖动，推流与写后验证同步受益。
+
+### 2. 侧车连续超时看门狗自愈
+- **死锁树杀重拉**：`ComputerHost.ts` 引入 `consecutiveTimeouts` 计数器与 `WATCHDOG_TIMEOUT_LIMIT = 3` 阈值；当侧车因剪贴板 OLE / SendKeys / UIA COM 跨进程调用陷入未响应导致请求连续 3 次超时时，立即调用 `killEngineTree` 树杀侧车进程，借由 `exitHook` 既有重拉机制完成重启自愈；任一响应到达即重置计数。
+
+### 3. 截屏超限双档降级重编与推流日志节流
+- **超限降档重编**：`captureScreenJpeg()` 超出 600k 字符预算后不再整张丢弃，先降为 q60 质量重编，仍超再降为 1024px 缩略图重编，全档仍超才丢弃，大幅改善高分屏复杂桌面截图成功率。
+- **推流日志节流**：连续取帧失败期仅记录首条 `log.warn`，恢复时记 `log.info`，消除 700ms 逐帧刷屏。
+
+详见独立模块文档 [04-148-browser-and-computer-stability-and-watchdog.md](04-148-browser-and-computer-stability-and-watchdog.md)。
