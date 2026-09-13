@@ -114,6 +114,7 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
   }
   ```
 - 写入会话运行时的 `--config` 覆盖层文件，进程启动时即时生效。
+- **运行时实际解析模型提取（2026-09-13 补齐，详见 §4.203）**：除了配置下发覆盖，OMP 适配器现从 ACP `tool_call_update.rawOutput.details.progress[].resolvedModel` 提取运行时真实解析的模型，单发与批量并行槽位双级回填任务卡 `subagent.model`，实现配置覆盖与回退态的真实可视。
 
 ### 3.2 Codex 角色映射
 - 区分内置角色与自定义角色：

@@ -92,4 +92,5 @@
   - **③ 主进程健全性保障与防覆（createEntry / fs:create）** —— 严格双重边界检查（`assertInside`）防目录逃逸，敏感路径受 `fsGuard` 闸口硬性阻断，文件创建采用 `flag: 'wx'` 独占模式遇到同名冲突强阻断（`EEXIST`），目录创建单层防深层幽灵建树；
   - **④ 刷新按钮 BrandSpinner 品牌动效与全量异步等待** —— 刷新期间切换为 13px BrandSpinner 品牌动效并禁用交互；全量并发等待根目录、git 状态与所有展开子目录重载完成，结合递增序列号（`refreshSeq`）消除并发早闭；
   - **⑤ 详见独立详解文档**：[04-186-workspace-filetree-inline-create-and-smart-target.md](04-186-workspace-filetree-inline-create-and-smart-target.md)。
+- **DockReveal 轨道右对齐锁死（2026-09-13 追加，过渡动画收口）**：RightDock 外部收合过渡容器 `DockReveal`（`ChatView.tsx`）外层网格容器补齐 `justify-end` 属性，保证 dock 在 `grid-template-columns: 0fr ↔ 1fr` 展开/收合动画插值过渡期间，面板内容右边缘焊死在右侧 rail 导轨上，杜绝收合时面板内容意外脱轨向左收拢的视觉跳动。
 > [← 返回总览](../index.md)

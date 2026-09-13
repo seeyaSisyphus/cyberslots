@@ -202,6 +202,17 @@
    - 新增 `TimePickerSheet.test.tsx`、`DatePickerSheet.test.tsx`、`OncePicker.test.tsx` 与 `SessionPage.cronBadge.test.tsx`，全量移动端 50 套测试 201 项用例全绿通过；
    - 新增 `mobile/src/components/CronSheet.multi.test.tsx` 中断恢复卡 InterruptedCronCard 呈现与一键续跑 trigger onlySessionIds 断言单测（22/22 PASS）；
    - 新增 `mobile/src/components/CronRail.test.tsx`（5/5 PASS）与 `mobile/src/components/CronSheet.scoped.test.tsx`（2/2 PASS），全量移动端测试全绿通过。
+
+## 定时任务抽屉列表标题全局运行中 BrandSpinner 动效指示（2026-09-13 追加，详见 [§4.194 独立文档](04-194-cron-list-header-running-brand-spinner.md)）
+
+- **运行中全局感知**：移动端 `CronSheet.tsx` 响应式读取 `cronRuns.some((r) => r.status === 'running')`，在列表态抽屉标题旁紧随展示 13px `BrandSpinner` 动效；
+- **编辑态互斥**：切换为编辑表单态时自动互斥隐藏，保持具体任务表单语义纯粹，与桌面端 `ScheduledView` 达成跨端设计一致。
+---
+
+## 表单全场景 MobileSelect 与立即运行/删除 ConfirmDialog 接入（2026-09-13 追加，详见 [§4.197 独立文档](04-197-mobile-in-app-select-sheet-and-confirm-dialog.md)）
+
+- **表单单选收口应用内抽屉**：切换引擎（`cronSelectEngine`）、模型选择（`cronFieldModel`）、思考深度（`cronFieldEffort`）、运行位置（`targetMode`）与一次性任务执行后去向（`onceAfter`）全面由原生 `<select>` 升级为应用内 `MobileSelect` / `SelectSheet`；
+- **二次确认接入 ConfirmDialog**：任务列表「立即运行」与「删除任务」（带级联运行中提醒）二次确认彻底废除浏览器原生 `window.confirm()`，统一由应用内居中毛玻璃 `ConfirmDialog` 接管，接入 `useBackIntercept` 物理返回键拦截与 `busy` 防误触。
 ---
 
 > [← 返回总览](../index.md)

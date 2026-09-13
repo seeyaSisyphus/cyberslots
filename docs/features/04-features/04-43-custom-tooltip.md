@@ -60,6 +60,13 @@
 - **用量入口触发按钮 Tip 撤除**（`UsageQuota.tsx` 侧栏入口）—— `<Tip content={t('usageEntry')}>` 包在 hover 触发的小窗按钮上时，hover 期间 tip 与小窗**同时浮出叠加**遮挡小窗内文字。已撤除外层 Tip（小窗内部 truncate 文本的 Tip 仍保留——那些是给「邮件地址截断 / 错误信息截断」补充完整内容，与触发不冲突）。
 - **超长截断文本 500ms 延时悬浮展示（2026-09-12，侧栏会话标题收口）**：在侧栏会话行（`SessionRow`）等高密列表中，标题超长截断（`truncate`）后用户需要查看全貌，但若鼠标随意划过就立刻弹出气泡会造成严重的视觉闪烁与干扰。通过 `<Tip content={...} delay={500} onlyOverflow side="top" align="start">`，达成双重守卫：未发生截断的短标题 100% 静默不弹，发生截断的标题必须悬停停顿满 500ms 才优雅浮出，兼顾可访问性与免打扰。
 - **自定义最大宽度与结构化浮层排版（2026-09-12，工作区目录透视收口）**：扩展 `maxWidth` 属性，打破默认 280px 限制；在工作区目录透视卡片（`WorkspaceFoldersTip`）中传 `maxWidth={380}`，结合 `w-max min-w-[140px] max-w-[360px]` 容器，让绝对物理路径等内容舒展呈现。
+
+## 内容尺寸变化自适应重定位（2026-09-13 收口，二段确认文案切换场景，详见 [§4.195 独立文档](04-195-tip-content-resize-adaptive-reposition.md)）
+
+- **背景与根因**：在 `ConfirmTrashButton` 等具备「二段确认」交互的控件中，用户点击后 Tip 悬停文案由「删除」（2字）原位切换为「再点击一次停止任务并删除」（13字），3 秒后复原。由于鼠标未移出，Tip 保持 `visible` 未卸载，此前定位逻辑仅在初次显示与窗口 scroll/resize 时触发，导致浮层依然沿用旧的窄尺寸坐标，浮层与指示箭头严重脱节悬空；
+- **`useLayoutEffect` 绘制前重算锚定**：在 `Tip.tsx` 引入 `useLayoutEffect` 监听 `[content, visible, side, align]`，在 DOM 绘制上屏前按最新 `offsetWidth / offsetHeight` 同步调用 `calcPosition` 重算坐标；
+- **坐标全等保活阻断重渲染循环**：在 `setPos` 中严格比对 5 维几何属性，全等时保留旧 `prev` 对象引用，阻断「新 pos $\to$ 重渲染 $\to$ 再触发」的死循环；
+- **单测保障**：`Tip.test.tsx` 补充宽/窄/宽文案动态切换测试，4/4 全绿通过。
 ## 视觉规范
 
 - **色板**：背景 `var(--bg-panel)`、边框 `var(--line)`、文字 `var(--ink)`，与项目其他 popover/菜单/dialog 同族，主题切换自动跟随。
@@ -71,7 +78,7 @@
 
 - 组件：`src/renderer/src/components/Tip.tsx`（核心组件，纯 portal + 定位 + 状态机）；
 - CSS：`src/renderer/src/styles/index.css`（`tip-in` / `tip-out` keyframes + `--tip-dy/--tip-dx` 自定义属性驱动方向）；
-- 验证：`npm run typecheck` 双配置通过；专项单测 `src/renderer/src/components/Tip.test.tsx`（3/3 PASS：验证自定义 `maxWidth`、`onlyOverflow` 截断门禁检测、`delay={500}` 延时计时机制）。
+- 验证：`npm run typecheck` 双配置通过；专项单测 `src/renderer/src/components/Tip.test.tsx`（4/4 PASS：验证自定义 `maxWidth`、`onlyOverflow` 截断门禁检测、`delay={500}` 延时计时机制、内容尺寸动态变化自适应重定位）。
 
 ## 相关
 

@@ -1,4 +1,4 @@
-本章 186 个功能模块（编号至 4.193）已按模块拆分为独立文件：
+本章 204 个功能模块（编号至 4.211）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -170,7 +170,6 @@
 | 4.174 向用户提问自定义回答全链路持久化与状态机闭环 · SessionManager answeredNote 记账与 '__note__' 哨兵 · Kimi KAP permission.resolved note 透传 · 根除无预设选项自定义作答误判已跳过 | [04-174-ask-user-custom-reply-persistence-and-state-parity.md](04-174-ask-user-custom-reply-persistence-and-state-parity.md) |
 | 4.175 手机端提问级回退原图附件 Base64 提取与输入框草稿恢复闭环 · 桌面物理路径转 Data URL · 移动端 handleConfirmUndo 图片草稿与聚焦对齐 | [04-175-mobile-undo-prompt-image-draft-restoration.md](04-175-mobile-undo-prompt-image-draft-restoration.md) |
 | 4.176 双端代码编辑卡片真实数据呈现 · 去伪 M 状态字母与三槽列位保位 · 主进程 LCS 行数同源补算 · 展开 Diff 行级折叠与未改动行收拢 | [04-176-edit-card-diff-hunk-folding-and-count-parity.md](04-176-edit-card-diff-hunk-folding-and-count-parity.md) |
-| 4.177 双端 Codex 现代几何层级重塑 · 同心圆环律与垂直贯穿对齐 · 文本输入呼吸安全区 · 贴底抽屉 20px 黄金圆角 · 移动端未安装引擎过滤 | [04-177-codex-style-geometry-hierarchy-and-alignment-parity.md](04-177-codex-style-geometry-hierarchy-and-alignment-parity.md) |
 | 4.178 双端赛马横条 TopRails 架构重塑与原地手风琴展开 · 告别悬浮浮层与底部抽屉 · 统一贴合输入框上卡 · 点击原地平滑展开态势 | [04-178-race-bar-toprails-in-place-accordion-parity.md](04-178-race-bar-toprails-in-place-accordion-parity.md) |
 | 4.179 桌面端工作区文件预览 Ctrl+A 选区收敛与大文件全文复制 · 根除页面外壳越界全选 · 源码与 Markdown 模式分流 · 快捷键清单收录 | [04-179-desktop-workspace-file-preview-select-all-parity.md](04-179-desktop-workspace-file-preview-select-all-parity.md) |
 | 4.180 各类魔法贴原内容查看大窗 · 提问回退选区快照保真 · 页面批注打通与截断知情权 | [04-180-magic-chips-viewer-and-undo-selections-parity.md](04-180-magic-chips-viewer-and-undo-selections-parity.md) |
@@ -187,3 +186,21 @@
 | 4.191 计划批注驳回与审批卡生命周期闭环（批注重审按 body 精确配对结束挂起卡 · reject 类选项应答 · Claude 回合内 deny message 附批注直接修订 · 多引擎计划驳回闭环） | [04-191-plan-annotation-rejection-and-approval-closure.md](04-191-plan-annotation-rejection-and-approval-closure.md) |
 | 4.192 移动端 Sidechat 语音输入接入与应用内删除确认模态窗（STT 实时转写微抽屉 · 录音雷达动效 · 自动收敛发信 · 废除 window.confirm 替换应用内弹窗 · 独立返回键栈帧） | [04-192-mobile-sidechat-voice-input-and-in-app-delete-confirm.md](04-192-mobile-sidechat-voice-input-and-in-app-delete-confirm.md) |
 | 4.193 移动端纯图片消息发送与服务端 RPC 校验全链路放行（Image-Only Prompt · 多处输入区放宽门禁 · session.send/enqueue/steerQueued 放行 hasAttachments） | [04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md](04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md) |
+| 4.194 定时任务列表标题全局运行中 BrandSpinner 动效指示（双端对齐 · 桌面 ScheduledView 与手机端 CronSheet · 非编辑态感知后台任务执行 · 编辑态互斥防歧义） | [04-194-cron-list-header-running-brand-spinner.md](04-194-cron-list-header-running-brand-spinner.md) |
+| 4.195 Tip 悬浮组件内容尺寸变化自适应重定位（二段确认文案动态切换 · useLayoutEffect 绘制前重算锚定 · 坐标防抖阻断重渲染循环） | [04-195-tip-content-resize-adaptive-reposition.md](04-195-tip-content-resize-adaptive-reposition.md) |
+| 4.196 移动端 WebAPK 独立窗口状态栏底色降级与图标高对比度收口（Chromium 锁色缺陷收敛 · manifest theme_color 与 background_color 同步为 #1b1814 · 解决深底深字不可读） | [04-196-mobile-webapk-statusbar-theme-fallback-and-contrast.md](04-196-mobile-webapk-statusbar-theme-fallback-and-contrast.md) |
+| 4.197 移动端全面消除系统原生单选与确认弹层（SelectSheet / MobileSelect / ConfirmDialog · 覆盖设置/定时任务/推送/配对全场景 · 毛玻璃遮罩 · 触觉反馈与系统返回键拦截） | [04-197-mobile-in-app-select-sheet-and-confirm-dialog.md](04-197-mobile-in-app-select-sheet-and-confirm-dialog.md) |
+| 4.198 移动端上下文占用圆环（ContextRing）主动压缩与远程 session.compact 全链路闭环（消除「请在桌面端操作」单向死胡同 · 180s 宽裕超时 · 4009 busy 互斥与引擎能力提示） | [04-198-mobile-context-ring-compact.md](04-198-mobile-context-ring-compact.md) |
+| 4.199 浏览器与桌面控制 Token 效率与可靠性重构（Computer Use tree-first 感知 + screen 物理坐标默认 + 像素验证降级 · Browser Use 60k 大载荷落盘 + ≤600ms DOM 静默 settle + 快照降级链 + find 祖先路径 · 本地代理层历史图片迟滞剥离） | [04-199-browser-computer-token-efficiency-and-reliability.md](04-199-browser-computer-token-efficiency-and-reliability.md) |
+| 4.200 移动端网络层性能优化 · WebSocket 帧压缩 · Caddy 细粒度缓存与预压缩 · 路由与组件级懒加载拆包 | [04-200-mobile-network-caching-and-bundle-optimization.md](04-200-mobile-network-caching-and-bundle-optimization.md) |
+| 4.201 移动端远程终端触控原生滚动穿透与包含块遮罩 Portal 提升（xterm 屏幕层 pointer-events 穿透 · 1:1 原生手势与平台惯性 fling · 宿主点按补偿聚焦唤起键盘 · Header 毛玻璃包含块逃逸 · 彻底解决滑动卡顿与无法回滚） | [04-201-mobile-terminal-touch-scroll-and-portal-modals.md](04-201-mobile-terminal-touch-scroll-and-portal-modals.md) |
+| 4.202 内置浏览器弹出页（popup / window.open / target=_blank）完整支持与纯决策分流（about:blank/blob:/data:/POST 原生客窗放行 · SSO 与对话框尺寸保真 · 外链转应用内新标签 · did-create-window 全生命周期纳管与防孤儿） | [04-202-builtin-browser-popup-window-open-policy.md](04-202-builtin-browser-popup-window-open-policy.md) |
+| 4.203 OMP 引擎子代理实际解析模型（resolvedModel）提取与任务卡徽标回填（单发直显 · 批量 fanout 槽位逐卡匹配 · 进度与终态常驻 · 真实上报模型对齐） | [04-203-omp-subagent-resolved-model-badge.md](04-203-omp-subagent-resolved-model-badge.md) |
+| 4.204 桌面端远程连接设置凭据交互容错与状态透明化（Host Secret 读取/轮换显式错误反馈 · 未配置空态显式化 · 未展开前置重新生成 · 中继输入框无歧义纯净化） | [04-204-remote-settings-secret-error-state-and-placeholder-cleanup.md](04-204-remote-settings-secret-error-state-and-placeholder-cleanup.md) |
+| 4.205 内置局域网中继端口占用自愈与父进程看门狗（EADDRINUSE 自动回收 · 孤儿与僵尸两级处置 · 父死自杀看门狗 · 回归单测保障） | [04-205-lan-relay-port-reclaim-and-watchdog.md](04-205-lan-relay-port-reclaim-and-watchdog.md) |
+| 4.206 侧栏会话成员谓词与展示集同源收口（isSidebarMember 权威收归 · 隐藏会话不占位 · 工作区/项目移除守卫解卡 · 快捷键精准导航） | [04-206-sidebar-member-predicate-and-parity.md](04-206-sidebar-member-predicate-and-parity.md) |
+| 4.207 总控台会话卡片右上角操作悬浮置换与键盘流一键追加（s 键直达 steer 弹层 · 操作胶囊右上角置换不占高 · 状态指示器与侧栏同构） | [04-207-mission-control-steer-shortcut-and-card-hover-action.md](04-207-mission-control-steer-shortcut-and-card-hover-action.md) |
+| 4.208 会话用量悬浮小窗锁定常驻与外部点击关闭（pinnedRef 锁定状态机 · 展开态点击升级为常驻 · 避免误移出即关 · pointerdown 捕获判定） | [04-208-session-usage-chip-pin-and-click-outside.md](04-208-session-usage-chip-pin-and-click-outside.md) |
+| 4.209 移动端软键盘动态避让内核盲区保底与布局底盒差值测算（真实 body bottom 差值计算 · 无信号内核 40% 保守垫高兜底 · 失焦归零与精确让位 · 底部面板全量抬升） | [04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md](04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md) |
+| 4.210 双端 Codex 现代几何层级重塑 · 同心圆环律与垂直贯穿对齐 · 文本输入呼吸安全区 · 贴底抽屉 20px 黄金圆角 · 移动端未安装引擎过滤 | [04-210-codex-style-geometry-hierarchy-and-alignment-parity.md](04-210-codex-style-geometry-hierarchy-and-alignment-parity.md) |
+| 4.211 输入框文件与目录魔法贴同路径多胶囊支持 · 消除人为去重限制 · 粘贴结构化还原与发送标记对齐 | [04-211-composer-multi-chip-same-path.md](04-211-composer-multi-chip-same-path.md) |

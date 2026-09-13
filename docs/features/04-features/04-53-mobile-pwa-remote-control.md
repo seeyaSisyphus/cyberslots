@@ -709,4 +709,41 @@
 
 > 完整架构设计、状态机拓扑图与代码细节详见独立文档：[04-142-mobile-fork-and-engine-switch-back-to-home.md](04-142-mobile-fork-and-engine-switch-back-to-home.md)。
 
+## 28. 移动端网络层性能优化 · WebSocket 帧压缩 · Caddy 细粒度缓存与预压缩 · 路由与组件级懒加载拆包（2026-09-13）
+
+针对移动端长连接流量开销大、缺乏静态强缓存导致每次打开重新下载全量 JS、首屏包体过大（1.38MB 单包）阻塞解析等性能短板，实施了覆盖全链路的系统级性能优化：
+1. **WebSocket 帧压缩（`perMessageDeflate`）**：中继服务 `relay.js` 与桌面端 `remoteService.ts` / `relayLeg.ts` 开启帧压缩（双端 `noContextTakeover` + 1KB 阈值），历史分页与消息列表等大 JSON 帧传输体积降低 70%~90%；
+2. **Caddyfile 细粒度缓存控制与静态预压缩**：`/assets/*` 带 hash 静态资源配置 1 年 immutable 强缓存，入口文件（`/`, `/index.html`, `/manifest.json`, `/sw.js`）配置 `no-cache`（ETag 304 保障即时发版），PNG 图片 7 天缓存，注入 HSTS，开启 `file_server { precompressed br gzip }`（VPS 零运行时 CPU 开销），引导开启 UDP 443 放行 HTTP/3；
+3. **构建期零依赖预压缩插件**：基于 Node 原生 `zlib` 为 >1KB 的文本产物自动生成 `.br`（质量 11）与 `.gz`（级别 9）静态副本；
+4. **依赖拆包与按需懒加载**：Rollup `manualChunks` 提取 `react-vendor` 独立 chunk 保障长期缓存稳定；`PairPage`（带 jsQR）、`SessionPage`、`SettingsPage` 升级为 `React.lazy` 路由级懒加载；`TerminalOverlay`（带 xterm ~300KB）升级为组件级按需懒加载；首屏 JS 体积从 1.38MB 骤降至 557KB（实际传输仅约 146KB brotli），二次打开静态资源近乎零流量消耗。
+
+> 完整技术方案、Caddyfile 配置细节与实测数据对比详见独立模块文档：[04-200-mobile-network-caching-and-bundle-optimization.md](04-200-mobile-network-caching-and-bundle-optimization.md)。
+
+## 29. 桌面端远程连接设置凭据交互容错与状态透明化（2026-09-13）
+
+针对桌面端远程连接设置中 Host Secret 读取失败静默无反馈、未配置凭据虚假显示掩码圆点、未展开隐藏重新生成入口以及中继地址输入框示例 placeholder 引发配置认知混淆等痛点，实施了凭据状态透明化与容错交互收口：
+1. **凭据异常就地错误反馈**：`SettingsRemote.tsx` 引入 `secretError` 状态管理，捕获 `showSecret` 与 `regenerateSecret` IPC 异常并就地渲染红字错误提示，彻底消除点击「显示」静默无响应的假死现象；
+2. **未配置空态显式化**：绑定 `status.hostSecretPresent` 权威状态，未生成凭据时显式呈现「未配置」（`remoteSecretEmpty`），严禁使用假掩码圆点误导用户；
+3. **前置自愈通路**：未展开密钥时并排提供「显示」与「重新生成」按钮，保障在安全存储读取异常时仍可直接触发凭据重置；
+4. **输入框纯净化**：移除中继地址输入框 `relayDraft` 的 `placeholder="wss://relay.example.com/ws"` 声明，杜绝与用户真实配置产生视觉认知混淆。
+
+> 完整交互设计、错误状态机与多语言词条详见独立模块文档：[04-204-remote-settings-secret-error-state-and-placeholder-cleanup.md](04-204-remote-settings-secret-error-state-and-placeholder-cleanup.md)。
+
+## 30. 内置局域网中继端口占用自愈与父进程看门狗（2026-09-13）
+
+针对桌面端内置局域网中继（`LanRelayService`，固定端口 9190）在主进程崩溃或强杀后子进程残留霸占端口、新实例启动遭遇 `EADDRINUSE` 死循环等稳定性痛点，落地双层自愈防线：
+1. **父进程自杀看门狗（`relay.js`）**：主进程派生子进程时注入 `RELAY_PARENT_PID`，`relay.js` 启动 5 秒周期探活定时器（`process.kill(PARENT_PID, 0)`），主进程消亡后子进程 5 秒内自动退出，不留孤儿；
+2. **EADDRINUSE 自动回收与四态分流（`lanRelayReclaim.ts`）**：遭遇端口占用时触发节流异步回收（每分钟最多 1 次），通过 PowerShell 精准查询占位进程四态分流：孤儿进程（`orphan`）直接杀；无窗口僵尸进程（`zombie`）延时 8 秒复探确认后连树强杀；健康实例（`healthy`）与非 relay 进程（`foreign`）绝不误杀。
+
+> 完整架构设计、决策模型与测试探针详见独立模块文档：[04-205-lan-relay-port-reclaim-and-watchdog.md](04-205-lan-relay-port-reclaim-and-watchdog.md)。
+
+## 31. 移动端软键盘动态避让内核盲区保底与布局底盒差值测算（2026-09-13）
+
+针对部分 Android 沉浸式模式/WebAPK 环境下软键盘弹出时完全不派发视口变化信号（盲区内核）导致输入框被完全吞没的跨平台痛点，构建了三层协同的动态避让算法：
+1. **布局底盒差值测算**：统一以真实 `document.body.getBoundingClientRect().bottom` 与 `visualViewport` 差值测算遮挡，自适应页面滚动平移与安全区，彻底废除易失的 `clientHeight`；
+2. **无信号内核 700ms 盲区保守兜底**：在粗指针设备且聚焦点位于屏幕下半区（>60%）时施加 700ms 探测保底，无几何信号时按 40% 屏高（夹紧在 220~340px）稳固垫高输入区；
+3. **动态让位与失焦归零**：一旦检测到真实视口收缩（>120px）或平移（>60px）立即让位给精确值；输入框失焦时立即清零，彻底消除盲打与悬空残留。
+
+> 完整避让算法、状态机与单测用例详见独立模块文档：[04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md](04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md)。
+
 > [← 返回总览](../index.md)

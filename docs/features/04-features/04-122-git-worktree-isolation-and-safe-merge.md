@@ -99,6 +99,14 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
   - `SessionManager.mergeFinalize` 联动该返回值，在系统公告中明确点名「检出包含未提交改动已被安全保留在：{path}」，确保用户透明可知；
   - **单测覆盖**：扩充 `src/main/worktree/WorktreeMerge.test.ts` 增加「finalize 与 cleanup 之间检出变脏 → cleanup 保留检出与分支」单测（19/19 PASS）。
 
+
+### ⑬ 检出迁移改动携带 diff 格式逐字节保真（gitExact，2026-09-13 补齐）
+- **背景与 Corrupt Patch 漏洞**：用户在切换引擎（`forkToEngine` / `fork`）或迁移 Worktree 会话携带未提交修改时，偶发报错 `error: corrupt patch at line N` 并抛出 `WORKTREE_MIGRATE_FAILED` 导致迁移回滚。排查确认：`WorktreeService.carryOne` 调用通用 `git()` 辅助函数生成 tracked diff，该函数统一执行了 `stdout.trim()`；在 unified diff 规范中，空的上下文行（首字符空格）与末尾换行是 hunk 声明行数（`@@ -a,b +c,d @@`）的物理组成部分。若最后一个 hunk 以空上下文行结尾，`.trim()` 会将该行吃掉，导致 `git apply` 校验实际行数与元数据失配引发 `corrupt patch`；同时通用 `git()` 的默认 `maxBuffer` 偏小，大型补丁存在溢出截断风险。
+- **机制与实现**：
+  - 新增专用命令执行器 `gitExact(cwd, args, timeoutMs)`，原样返回 `stdout`，严禁 `.trim()` 截断；
+  - `maxBuffer` 显式扩容至 256MB（`256 * 1024 * 1024`），确保大型项目改动补丁无损载入；
+  - `carryOne` 中无论是否有 HEAD 提交（`HEAD` 或 `--cached` diff），统一改用 `gitExact` 生成补丁文件；
+  - **回归测试**：`src/main/worktree/WorktreeMerge.test.ts` 新增「diff 尾部空上下文行不被 trim（corrupt patch 回归）」用例，真实模拟末尾空行场景，单测绿灯通过。
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -165,9 +173,9 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 
 | 模块 / 路径 | 核心作用 |
 |---|---|
-| `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复 |
+| `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复；实现 `gitExact` 保证迁移补丁逐字节保真无损输出 |
 | `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈与 junction 摘链穿透回归等 13 项系统级单测 |
-| `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带等 18 项合流单测 |
+| `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带及 diff 尾部空上下文行不被 trim（corrupt patch 回归）等 26 项合流单测 |
 | `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
 | `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；在 `appendSystemNote`（提交/合流/迁移系统公告）直写磁盘后通过 `session.noteAppended` 事件广播同步渲染层内存，消灭旧内存覆盖缺陷；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
 | `src/main/engine/SessionManager.worktreeOpsGuard.test.ts` | 隔离区写操作占用闸单元测试：覆盖同会话重入拒绝、跨会话共享检出冲突拦截、占用期 prompt/steer 拦截与 cron 视忙排队及恢复（4/4 PASS） |
@@ -231,6 +239,11 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 运行 `npx vitest run src/renderer/src/store/chatStore.noteAppended.test.ts`（3/3 PASS），验证了主进程在 `quickCommit`、`mergeFinalize` 与 `migrateWorktreeSession` 直写系统公告后，通过 `session.noteAppended` 事件推送即时追加进渲染层内存消息流，打开中的会话首帧可见；
    - 验证了同 ID 幂等查重机制以及追加时不触发 `schedulePersist`，彻底根除桌面端持旧内存副本在后续防抖保存时将磁盘新公告抹除覆灭的隐患；
    - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范】沉淀「主进程直写系统公告内存与磁盘实时同步契约（强制）」。
+
+8. **改动携带 diff 原样输出与 corrupt patch 根治验证（2026-09-13 收口）**：
+   - 运行 `npx vitest run src/main/worktree/WorktreeMerge.test.ts`，新增用例「diff 尾部空上下文行不被 trim（corrupt patch 回归）」及全量 26 项用例全部 PASS；
+   - 最小 Git 仓库复现确认：未 trim 补丁 `git apply --check` 顺利通过，经 `.trim()` 后必报 `error: corrupt patch at line 8`；
+   - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】沉淀「未提交改动携带（carryChanges）补丁保真契约（强制）」。
 ---
 
 > [← 返回功能索引](../index.md)

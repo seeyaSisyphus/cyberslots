@@ -97,4 +97,30 @@
   - 单元测试 `src/shared/visionQuery.test.ts` 新增断言全绿通过；
   - 纯函数改动无类型面与运行时代价，未改动任何业务依赖。
 
+## 目标模型目录勾选多选器、精准匹配收敛与 Claude 实际模型映射统一（2026-09-13 追加）
+
+- **背景与痛点**：
+  1. **自由文本输入易错与通配符误命中**：视觉 MCP 设置中「引擎 / 模型名单」原为自由文本输入框（手动键入逗号分隔的 slug），不仅输入繁琐容易手滑拼错，且与底层各引擎真实的 model catalog 完全脱节；旧匹配器（`matchVisionModel`）支持 `*` 通配与子串包含匹配、并自动剥离 `provider/` 前缀，极易发生意外碰撞（例如配置 `gpt-5.1` 会被动命中 `gpt-5.1-codex`，`openai/gpt-4o` 与 `azure/gpt-4o` 相互串扰）。用户明确决策：无需兼容旧通配配置，模型名单直接从目录精确勾选。
+  2. **Claude 第三方网关别名与实际模型名脱节**：Claude Code CLI 用户在 `~/.claude/settings.json` env 段配置 `ANTHROPIC_DEFAULT_<ALIAS>_MODEL`（或 `ANTHROPIC_MODEL`）将别名重定向到第三方实际模型（如 `sonnet -> deepseek-chat`）。此前设置页直接呈现原生别名（`sonnet`），用户无法识别真实模型名；且别名解析逻辑分散在 `resolveClaudeActualModelId`、`readModelLabels` 等多处，导致设置白名单与运行时判定脱节。
+  3. **选择器弹层靠近视口底部遮挡截断**：模型勾选弹层靠近主窗口底部时向下弹出，超出窗口下边界导致部分模型选项被削平截断。
+- **改动与实现细节**：
+  - **模型目录勾选多选器（`VisionModelPicker`，`src/renderer/src/components/SettingsVision.tsx`）**：
+    - 将自由文本输入框替换为动态目录勾选多选下拉弹层，复用各引擎 model catalog（`useRoleCatalogs`：codex 读取配置目录、kimi 读取 providers 别名、opencode/omp/dsh 异步加载目录、claude 读取映射后的实际模型）；
+    - 支持实时搜索过滤、全选、清空（清空 = 未选择/不生效）、已选计数提示、加载态 BrandSpinner 与空目录提示；
+    - 切换目标引擎时自动重置选项；目标行在 catalog 成功就绪后自动清理不在当前目录内的失效条目（空目录时保留不清理，防止因未就绪误删导致反转为全量）；
+  - **运行时模型匹配严格精准化（`src/shared/vision.ts`）**：
+    - `matchVisionModel` 彻底移除 `*` 通配符与子串包含匹配，直接执行 `m.toLowerCase() === p.toLowerCase()` 严格全等匹配，`provider/` 前缀同等参与比对；
+    - 勾选什么模型就精确命中什么模型，消除子串模糊碰撞风险；更新 `src/shared/types.ts` 注释；
+  - **Claude 别名到实际模型映射收敛至单一真源（`src/main/engine/claude/resolveClaude.ts`）**：
+    - 抽离公共方法 `readClaudeAliasModelMap()` 作为 SSOT，统一解析 `~/.claude/settings.json` env，输出所有别名槽位到 `{ actualId, label? }` 的完整映射；
+    - `buildClaudeSnapshot` 的 `modelLabels` 与新增的 `actualModels`（别名到实际下发模型 ID）均由该公共表统一派生，不再分散读取 env；
+    - `resolveClaudeActualModelId` 改为该公共方法的薄封装，供 SessionManager 运行时精确匹配；
+    - 视觉设置页（`SettingsVision.tsx`）针对 Claude 引擎自动使用 `actualModels` 映射解析出的真实模型 ID 展示与勾选（展示形态如 `deepseek-chat (sonnet)`），相同实际模型自动去重；
+  - **弹层视口自适应翻转与动态限高（`src/renderer/src/components/SettingsVision.tsx`）**：
+    - `VisionModelPicker` 测量按钮相对视口坐标：当下方可用高度不足 240px 且上方空间更充裕时，自动向上翻转展开（`bottom` 锚定）；
+    - `maxHeight` 依据当前展开方向的实际可用空间动态 clamp（`min(380px, 70vh, 可用空间 - 16)`），内部启用滚动条；配合 `popRef` 滚轮捕获放行与 `overscroll-contain`，彻底消除边缘遮挡与滚动穿透。
+- **验证结果**：
+  - 单测 `src/shared/vision.test.ts`（覆盖全称匹配、通配符失效、前缀区分与前缀碰撞防护）、`src/main/engine/claude/resolveClaude.test.ts`（覆盖 `readClaudeAliasModelMap` 整表派生与对账）全量绿灯通过；
+  - 全量 `npm run typecheck`（Node + Web + hooks-guard 189 文件）双配置零错误通过。
+
 [← 返回总览](../index.md)

@@ -65,37 +65,49 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
                     └── 命中瞬时可重试
                             │
                             ▼
-               turn.retry.scheduled (记录 attempt, 算延时, unread: false)
+               turn.retry.scheduled (记录 attempt, 算延时, unread: false, phase: 'waiting')
                             │
-             ┌──────────────┴──────────────┐
-             │                             │
-    [用户手动输入 / 归档 / 取消]     [退避定时器到期]
-             │                             │
-             ▼                             ▼
-      取消定时器 (撤销重试)          turn.retry.started
-                                           │
-                                           ▼
-                                 sessions.prompt('继续', origin: 'auto')
-                                           │
-                          ┌────────────────┴────────────────┐
-                          ▼                                 ▼
-                     [重试回合成功]                   [重试回合仍失败]
-                          │                                 │
-                          ▼                                 ▼
-               turn.retry.recovered                 是否达到 maxAttempts?
-                          │                                 │
-                          ▼                         ┌───────┴───────┐
-                  原错误卡追加已恢复标记              ▼               ▼
-                  正常完成盖章与未读处理            [否: 下轮退避]    [是: 耗尽]
-                                                                      │
-                                                                      ▼
-                                                            turn.retry.exhausted
-                                                                      │
-                                                                      ▼
-                                                             标未读 (unread: true)
-                                                             弹自动重试失败通知
-                                                             保持发送队列阻塞
+             ┌──────────────┴────────────────────────────┐
+             │                                           │
+    [用户手动输入 / 归档 / 取消]                   [退避等待期 (waiting)]
+             │                                           │
+             ▼                                           ├── 无关并发/后台回合到达（error 或 end_turn）
+      取消定时器 (撤销重试)                               │   └── 绝对事件隔离：直接 return 忽略，防误推进/误消除
+                                                         │
+                                                  [退避定时器到期]
+                                                         │
+                                                         ▼
+                                                turn.retry.started (phase: 'running')
+                                                         │
+                                                         ▼
+                                               sessions.prompt('继续', origin: 'auto')
+                                                         │
+                                        ┌────────────────┴────────────────┐
+                                        ▼                                 ▼
+                                   [重试回合成功]                   [重试回合仍失败]
+                                        │                                 │
+                                        ▼                                 ▼
+                             turn.retry.recovered                 是否达到 maxAttempts?
+                                        │                                 │
+                                        ▼                         ┌───────┴───────┐
+                                原错误卡追加已恢复标记              ▼               ▼
+                                正常完成盖章与未读处理            [否: 下轮退避]    [是: 耗尽]
+                                                                                    │
+                                                                                    ▼
+                                                                          turn.retry.exhausted
+                                                                                    │
+                                                                                    ▼
+                                                                           标未读 (unread: true)
+                                                                           弹自动重试失败通知
+                                                                           保持发送队列阻塞
 ```
+
+### 3.1 退避等待期事件绝对隔离（`pending.phase === 'waiting'`）
+
+在退避等待阶段，重试 Prompt 尚未正式点火派发（`activeTurnId` 为 `undefined`）。在此窗口内，会话可能接收到引擎自发回合（如长任务后台嗅探结果、目标完成通知或 `/compact` 压缩回合）的收尾事件。
+- **错误回合隔离**：若在此阶段收到 `error` 回合，该错误必与本重试链无关，状态机直接 `return` 忽略，严禁误将重试计数 `attempt` 递增或重排定时器；
+- **成功与取消回合隔离**：若在此阶段收到 `end_turn` 或 `background` 收尾，严禁误判为重试成功（`recovered`）而提前删除重试链，杜绝原失败任务丢失重试机会；若收到 `cancelled`，同样直接忽略以等待退避定时器正常触发。
+- **运行期精确匹配**：进入 `running` 阶段后，仅认领本重试链明确绑定的 `activeTurnId`，实现重试生命周期与引擎并发事件的严格解耦。
 
 ---
 
@@ -104,16 +116,22 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 针对「出错了自动重试时不要对话列表有未读图标」的交互规范，在主进程与渲染层完成双向状态机收口：
 
 1. **主进程未读记账守卫（`src/main/engine/SessionManager.ts`）**：
-   - 在 `turn.ended` 处理分支中，检测到回合属于可重试错误且重试调度成功时，将 `s.meta.unread` 明确置为 `false`；
+   - 在 `turn.ended` 处理分支中，检测到回合属于可重试错误且重试调度成功（`this.turnRetries.has(sessionId)`）时，将 `s.meta.unread` 明确置为 `false`；
    - 只有重试链达到最大上限耗尽（`turn.retry.exhausted`）或初次遇到终态不可重试错误时，才置 `s.meta.unread = true`；
    - 避免后台自愈过程中给会话点亮黄色未读圆点。
-2. **渲染层即时消除与防抖对账（`src/renderer/src/store/chatStore.ts`）**：
+2. **渲染层纯函数判定与终态保真收口（`src/renderer/src/store/chatStore.ts`）**：
    - 收到 `turn.retry.scheduled` 事件时，即刻将本地 `sessions` 列表中该会话的 `unread` 清除；
-   - 在 `turn.ended(error)` 本地折叠时，只要该错误处于自动重试活跃态（`waiting` 或 `running`），不执行未读点亮；
-   - 确保侧栏与总控台在自愈期间零视觉噪音。
+   - 提炼并导出纯函数 `turnErrorRetryInFlight(stopReason, retry)`：
+     ```ts
+     export function turnErrorRetryInFlight(stopReason: string, retry: TurnRetryViewState | undefined): boolean {
+       return stopReason === 'error' && !!retry && retry.phase !== 'exhausted';
+     }
+     ```
+   - 修复此前直接使用 `retry?.phase !== 'exhausted'` 判定导致的假阳性漏洞：当发生鉴权失效（auth）、账户欠费（quota）、上下文溢出（context）等不可重试的终态错误时，前端未登记 `turnRetry` 条目（`undefined`），`undefined?.phase !== 'exhausted'` 恒为 `true` 导致终态错误被误判为重试在途而将未读点错误压灭；
+   - 收口后严格要求**必须存在活跃重试条目且非 exhausted** 才抑制未读，无重试条目的终态错误与耗尽错误如实点亮侧栏与总控台未读点，与主进程 `turnRetries.has()` 语义绝对对齐。
 3. **通知降噪策略**：
    - 重试退避期间禁止弹出任何 OS 系统通知或悬浮气泡；
-   - 仅在重试耗尽时，向通知中心统一推送一次「自动重试失败」通知，提醒用户人工介入。
+   - 仅在重试耗尽或初次终态错误时，向通知中心统一推送通知，提醒用户人工介入。
 
 ---
 
@@ -177,18 +195,17 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 ---
 
 ## 8. 关键改动文件清单
-
-| 文件路径 | 改动类型 | 职责与关键实现 |
-|---|---|---|
 | `src/main/engine/turnRetry.ts` | **新增** | 瞬时与终态错误分类器 `classifyTurnError`，Full Jitter 指数退避延时计算 `computeTurnRetryDelay` |
 | `src/main/engine/turnRetry.test.ts` | **新增** | 单元测试，覆盖各类网络错误、HTTP 5xx、假正常改判、终态错误排除与延时抖动区间 |
+| `src/main/engine/SessionManager.turnRetry.test.ts` | **新增** | 状态机集成测试，覆盖起链、waiting 期无关错误与正常收尾事件隔离、running 期推进与 auth 终态拦截（6 例） |
+| `src/renderer/src/store/chatStore.turnRetry.test.ts` | **新增** | 渲染层纯函数单元测试，覆盖 `turnErrorRetryInFlight` 各阶段判定与终态错误回归（5 例） |
 | `src/main/config/settings.ts` | 配置升级 | 新增 `ErrorRetrySettings` 配置模型、消毒逻辑与默认值（`maxAttempts: 5`） |
 | `src/shared/types.ts` | 类型定义 | 新增重试事件 `turn.retry.*`、视图状态 `TurnRetryViewState`、错误卡 `retry` 字段 |
 | `src/shared/ipc.ts` | 协议扩展 | 新增 `IPC.sessionRetryCancel` 通道及请求类型 |
 | `src/preload/index.ts` | 预加载桥 | 暴露 `sessionRetryCancel(sessionId)` 预加载接口 |
 | `src/main/ipc.ts` | 主进程 IPC | 注册 `IPC.sessionRetryCancel` 处理器，桥接 `SessionManager.cancelAutoRetry` |
-| `src/main/engine/SessionManager.ts` | 核心编排 | 接入重试生命周期与定时器管理、未读状态机守卫（重试中 `unread: false`）、就地取消与中断处理 |
-| `src/renderer/src/store/chatStore.ts` | 状态归约 | 监听重试事件更新错误卡状态、重试期间消除未读标志、`canDispatchQueuedNow` 队列阻塞、就地取消方法 |
+| `src/main/engine/SessionManager.ts` | 核心编排 | 接入重试生命周期管理、waiting 期事件绝对隔离、未读状态机守卫（重试中 `unread: false`）、就地取消与中断处理 |
+| `src/renderer/src/store/chatStore.ts` | 状态归约 | 监听重试事件更新错误卡状态、`turnErrorRetryInFlight` 终态未读保真、`canDispatchQueuedNow` 队列阻塞、就地取消方法 |
 | `src/renderer/src/components/MessageItem.tsx` | UI 交互 | 错误卡重试倒计时、执行中展示、恢复成功标签、耗尽后重试当前任务按钮、「取消」按钮及操作回调 |
 | `src/renderer/src/components/SettingsView.tsx` | 设置面板 | 桌面端通用设置面板新增「错误自动重试」控制区块与说明 |
 | `src/renderer/src/i18n.ts` | 多语言 | 补齐重试中英文文案（`errorRetry*` 系列词条） |
@@ -197,17 +214,18 @@ $$\text{delay} = \min\left(\text{maxDelayMs}, \text{initialDelayMs} \times \text
 
 ## 9. 验证与回归记录
 
-1. **单元测试验证**：
-   - 运行 `npx vitest run src/main/engine/turnRetry.test.ts src/main/config/settings.test.ts`：17 项测试全部通过（17/17 PASS），验证了网络瞬时抖动、5xx 响应、超时、假正常改判错误分类与退避延时抖动算法；
+1. **重试状态机与未读判定专项测试验证**：
+   - 运行 `npx vitest run src/main/engine/SessionManager.turnRetry.test.ts src/main/engine/turnRetry.test.ts src/renderer/src/store/chatStore.turnRetry.test.ts`：15 项测试全部通过（15/15 PASS）；
+   - 验证 SessionManager 状态机：验证起链、退避等待（waiting）期无关错误回合不推进计数、waiting 期无关正常收尾不误判 recovered、running 期认领回合正常推进、running 期无关回合不推进、auth 终态不可重试错误不起链；
+   - 验证 chatStore 判定：验证 `turnErrorRetryInFlight` 在 waiting/running 返回 true，在 exhausted、已恢复、成功收尾及无重试条目的终态错误下恒返回 false；
 2. **全量静态类型检查**：
-   - 运行 `npm run typecheck:web`（渲染层 Web 端）：100% 编译通过，无类型错误；
-   - 检查 `turnRetry` 与 `SessionManager` 相关 Node 端代码无类型缺陷；
+   - 运行 `npm run typecheck`（`typecheck:node` 与 `typecheck:web` 双配置 + `hooks-guard`）：100% 编译通过，无类型错误与 Hook 违规；
 3. **交互与场景覆盖验证**：
    - 验证网络错误触发自动重试时，会话列表不出现未读红点；
    - 验证等待倒计时与执行中点击「取消」按钮，重试状态即刻停止，定时器安全释放；
    - 验证重试成功后原错误卡展示 `（已自动恢复）`，会话恢复正常交互；
+   - 验证终态错误（如 auth 失败）发生时，即使重试功能全局开启，也立即点亮未读红点并弹出错误通知；
    - 验证重试耗尽后正确亮起未读红点并弹出错误通知，队列安全阻断。
-
 ---
 
 > [← 返回功能索引](../index.md)

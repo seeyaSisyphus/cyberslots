@@ -113,3 +113,8 @@
   - **① 17px 定宽居中插槽（`Sidebar.tsx`）** —— `RowIndicator` 为所有状态指示物（未读金点、被打断琥珀点、BrandSpinner loading、CircleHelp 问号、CircleAlert 叹号等）统一封装 `w-[17px] h-[17px] flex items-center justify-center` 居中插槽，中心线严格锁定在距右边缘 8.5px，垂直中线残差 0.0px，彻底根除横向漂移；
   - **② 归档二段确认状态机与按钮显示类名修复（`Sidebar.tsx`）** —— 将按钮显示类名重构为条件分支 `${confirming ? 'flex' : 'hidden group-hover:flex'}`，确保确认状态下黄色勾选确认按钮正常展示，并在确认态互斥隐藏 `RowIndicator`；
   - **③ 相对时间保持自然排版** —— 空闲已读状态的 `timeAgo` 相对时间文本不受 17px 约束，保持自然文本排版。
+- **侧栏会话成员谓词与展示集同源收口（2026-09-13 落地，功能设计遗漏与架构口径收口，详见 §4.206）**：赛马角色会话（`raceId`）与 Sidechat 临时分支（`sidechat: true`）永远不入侧栏。此前工作区与项目移除守卫（`hasSessions`）直接统计全量未归档会话，未排除这两类隐藏会话，导致包含隐藏会话的工作区在侧栏可见会话全部归档后仍被永久锁定无法移除；且快捷键导航序列（`orderedSessionIds`）未过滤隐藏会话导致 `Alt+↑/↓` 跳入不可见的幽灵会话。现全面收口：
+  - **① 权威成员谓词 `isSidebarMember`（`Sidebar.tsx`）** —— 导出统一谓词 `isSidebarMember(meta): boolean = !meta.raceId && !meta.sidechat` 作为全应用侧栏成员判定的唯一权威源；
+  - **② 派生同源管理守卫** —— 派生 `isLiveWorkspaceMember(meta, workspaceId)` 与 `isLiveProjectMember(meta, cwd, wsIds)`，使展示集、移除守卫、批量归档及空项目组常驻检查全部同源；隐藏会话不再计入组内活动成员，解开工作区/项目移除死锁；
+  - **③ 快捷键导航序列同源（`shortcuts.ts`）** —— `orderedSessionIds()` 统一先经 `isSidebarMember` 过滤，快捷键切换与数字直达序列与侧栏视觉呈现 100% 吻合；
+  - **④ 单元测试保障** —— `Sidebar.grouping.test.tsx` 补充成员判定与移除守卫单测，`shortcuts.test.ts` 补充快捷键序列测试全量 PASS。

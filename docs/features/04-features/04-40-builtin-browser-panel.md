@@ -131,4 +131,15 @@
 - **自动化测试与验证**：
   - 全量通过 `npm run typecheck`（Node + Web 双配置）与 `scripts/hooks-guard.mjs` 静态守卫扫描；`npx vitest run src/main/webbrowser` 4 个测试套件 45 项单元测试全部 PASS。
 
+## 本对话新增 / 完善的内置浏览器能力（内置浏览器弹出页 popup / window.open / target=_blank 完整支持与纯决策分流，2026-09-13）
+
+用户在实际网页调试与业务使用中反馈：内置浏览器对弹窗页面支持不全，打印预览、报表导出等空白页写入失效，部分带尺寸对话框被压扁成标签页，外链被踢出系统浏览器。全面实施「**弹出页纯函数决策与客窗全生命周期纳管**」机制：
+
+- **纯函数决策解耦（`src/main/webbrowser/windowOpenPolicy.ts`）**：提取独立纯决策模块，输入 URL、features、disposition、postBody 等状态，按序输出 5 种决策（`allow-popup` / `new-tab` / `navigate-current` / `open-external` / `deny`）；
+- **原生客窗放行保障窗口句柄有效性**：对 `about:blank`（空 URL）、`blob:`、`data:` 及带 POST 请求体的表单提交放行真实原生客窗（BrowserWindow），确保前端脚本获取到非空的 `window.open` 句柄，彻底解救 `document.write`、`postMessage` 与报表打印；
+- **SSO 登录与对话框尺寸保真**：SSO 特征保留 520×720，带 `width/height` 或 `popup` 标记的 `new-window` 对话框严格按页面指定尺寸弹原生小窗，并由主进程自动夹紧至当前显示器工作区；
+- **外链弹窗转应用内新标签页**：工程外部 HTTP(S) 外链弹窗默认在内置浏览器内新开标签页打开（标签页达到上限时优雅回退系统默认浏览器），避免强行弹出系统浏览器打断工作流；
+- **did-create-window 生命周期全纳管与防孤儿**：接入 Electron 33 `did-create-window` 事件，将原生客窗纳入 `WebGroup.popupGuests` 纳管，每组限制上限 4 个防刷屏，监听 `closed` 自动摘除，会话与组销毁（`destroyGroup`）时统一清理防孤儿，客窗内嵌套弹窗递归同一策略；
+- **专项单测全覆盖**：新增 `src/main/webbrowser/windowOpenPolicy.test.ts` 20 项单元测试全绿通过；详见独立模块文档 [04-202-builtin-browser-popup-window-open-policy.md](04-202-builtin-browser-popup-window-open-policy.md)。
+
 [→ 返回总览](../index.md)

@@ -133,6 +133,18 @@
 - **测试覆盖（`mobile/src/theme/index.test.ts`）**：
   - 增加 `stubMatchMedia` 模拟测试，断言普通标签页模式下深色生效 `#1b1814`，独立窗口下纯白 `#ffffff` 兜底（7/7 PASS）。
 
+
+### ⑦ 独立窗口 WebAPK 状态栏 manifest 烘焙深色对齐与高对比度图标收口（2026-09-13 追加，详见 [§4.196 独立文档](04-196-mobile-webapk-statusbar-theme-fallback-and-contrast.md)）
+
+- **演进背景与机制澄清**：
+  Chromium WebAPK 在独立窗口模式下，系统状态栏底色会被锁死在安装期 `manifest.json` 的 `theme_color` 烘焙值（现与深色启动闪屏同源设为 `#1b1814`）。运行时无论通过 JavaScript 怎样修改 meta 标签，真实状态栏底色均不改变，meta 变动仅会反转系统图标文字对比度（亮色写深色图标、暗色写浅色图标）。若误写纯白 `#ffffff`，系统会误判为浅底而强行启用黑色图标，导致「深底配黑字」不可读；
+- **双底色同源对齐与分流**：
+  - `mobile/public/manifest.json` 中 `theme_color` 与 `background_color` 统一固定为 `#1b1814`；
+  - `mobile/src/theme/index.ts` 导出 `FALLBACK_STATUS_BAR_COLOR = '#1b1814'`；
+  - `resolveStatusBarColor` 分流：独立窗口且未进边到边时，恒定降级写入 `#1b1814`，确保 Android 选用白色图标；普通标签页或已进边到边模式严格跟随当前主题色（`#ffffff` / `#1b1814`）；
+  - `mobile/index.html` 首帧预载脚本保持同口径：`var bar = (standalone && !edgeToEdge) ? '#1b1814' : bg;`；
+- **单测保障**：
+  - `mobile/src/theme/index.test.ts` 9/9 单元测试全量通过。
 ---
 
 ## 3. 部署与交付验证
