@@ -30,30 +30,77 @@ interface ThemeState {
 const initialTheme = getInitialTheme();
 const initialEffective = initialTheme === 'system' ? getSystemTheme() : (initialTheme as EffectiveTheme);
 
+/** 主题 → Chrome 顶部 UI / 状态栏底色（与 applyThemeToDOM 的根背景同源，深浅切换零断层）。 */
+export function statusBarColorFor(effective: EffectiveTheme): string {
+  return effective === 'light' ? '#ffffff' : '#1b1814';
+}
+
+/** 独立窗口（WebAPK standalone）兜底底色：Chromium 把系统状态栏底色锁死在安装期 manifest
+ *  烘焙色（现为纯白），meta 变色只会翻转图标对比度 —— 深色 meta 会让亮色图标压在白底不可读，
+ *  故独立窗口恒定写纯白。 */
 export const FIXED_STATUS_BAR_COLOR = '#ffffff';
 
-/** 更新全部 theme-color meta（Android Chromium PWA 状态栏 / 浏览器 UI 取色）。
- *  固定设为纯白（#ffffff）：规避最新版 Chrome PWA 状态栏锁死固定色/不跟随动态变色的 bug，
- *  满足浅色主题沉浸式纯白体验。 */
-export function setStatusBarThemeColor(_color?: string): void {
+/** 是否运行在「已添加到主屏幕」的独立窗口（Android WebAPK standalone / iOS standalone）。 */
+export function isStandaloneDisplay(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)').matches) {
+      return true;
+    }
+    return (window.navigator as Navigator & { standalone?: boolean }).standalone === true;
+  } catch {
+    return false;
+  }
+}
+
+/** 读取顶部安全区内边距（px）。> 0 说明页面已绘制到系统状态栏之下（Android 15 边到边
+ *  WebAPK / iOS 刘海），此时状态栏透明、肉眼所见即页面自身底色，meta 应跟随主题色；
+ *  = 0 说明状态栏仍是不透明系统栏（会被 Chromium 锁死在安装期烘焙色），只能走纯白兜底。 */
+export function statusBarOverlayInset(): number {
+  if (typeof document === 'undefined' || !document.body) return 0;
+  const probe = document.createElement('div');
+  probe.setAttribute('aria-hidden', 'true');
+  probe.style.cssText =
+    'position:fixed;top:0;left:0;width:0;height:0;visibility:hidden;pointer-events:none;' +
+    'padding-top:env(safe-area-inset-top,0px)';
+  document.body.appendChild(probe);
+  const inset = Number.parseFloat(getComputedStyle(probe).paddingTop) || 0;
+  probe.remove();
+  return inset;
+}
+
+/** 状态栏实际写入的 theme-color：独立窗口且状态栏未覆盖页面（未进边到边）时走纯白兜底，
+ *  其余情况忠实跟随主题色（浏览器标签页、以及已进边到边的透明状态栏）。 */
+export function resolveStatusBarColor(color: string, standalone: boolean, overlaid: boolean): string {
+  return standalone && !overlaid ? FIXED_STATUS_BAR_COLOR : color;
+}
+
+/** 更新全部 theme-color meta（Android Chromium 顶部 UI / 状态栏取色）。
+ *  - 浏览器标签页模式：Chrome 顶部 UI 忠实跟随 meta 实时变色，按传入主题色取色
+ *    （浅色 #ffffff / 深色 #1b1814），与页顶底色无缝衔接；
+ *  - 独立窗口（WebAPK standalone）且状态栏不透明：降级为固定纯白，规避 Chromium
+ *    锁色缺陷（issue 554055703）下深色 meta 令亮色图标压固定底色不可读；
+ *  - 独立窗口但已进边到边（页面绘制到状态栏之下）：状态栏透明，跟随主题色，
+ *    此时其底色即页面自身底色，不会出现锁死色断层。 */
+export function setStatusBarThemeColor(color: string): void {
   if (typeof document === 'undefined') return;
-  const color = FIXED_STATUS_BAR_COLOR;
+  const applied = resolveStatusBarColor(color, isStandaloneDisplay(), statusBarOverlayInset() > 0);
   const metaList = document.querySelectorAll('meta[name="theme-color"]');
   if (metaList.length === 0) {
     const meta = document.createElement('meta');
     meta.setAttribute('name', 'theme-color');
-    meta.setAttribute('content', color);
+    meta.setAttribute('content', applied);
     document.head.appendChild(meta);
   } else {
     metaList.forEach((meta) => {
-      meta.setAttribute('content', color);
+      meta.setAttribute('content', applied);
     });
   }
 }
 
 export function applyThemeToDOM(effective: EffectiveTheme): void {
   if (typeof document === 'undefined') return;
-  const themeColor = effective === 'light' ? '#ffffff' : '#1b1814';
+  const themeColor = statusBarColorFor(effective);
   document.documentElement.setAttribute('data-mode', effective);
   document.documentElement.style.backgroundColor = themeColor;
   if (document.body) {
@@ -61,8 +108,8 @@ export function applyThemeToDOM(effective: EffectiveTheme): void {
     document.body.style.backgroundColor = themeColor;
   }
 
-  // 固定使用白色状态栏，规避 Chrome 最新版 PWA 状态栏不跟随变色 bug
-  setStatusBarThemeColor(FIXED_STATUS_BAR_COLOR);
+  // 顶部 UI / 状态栏取色跟随主题（独立窗口内由 setStatusBarThemeColor 降级为纯白兜底）
+  setStatusBarThemeColor(themeColor);
 
   // Update Apple status bar style
   const appleStatus = effective === 'light' ? 'default' : 'black-translucent';
