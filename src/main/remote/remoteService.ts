@@ -24,7 +24,7 @@ import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
 import type { AppSettings, EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
-import { ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteEventVisible,
@@ -98,7 +98,6 @@ const TERMINAL_FLUSH_MS = 150;
 /** 思考深度兜底值域（与桌面 src/renderer/src/effort.ts 保持同口径）。 */
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const OMP_BASE_EFFORTS = ['off', 'auto'];
 
 /** 目录水合后的思考档兜底：efforts = 选择器值域；defaultEffort = 未显选时
  *  展示/下发的默认档（无默认声明的 opencode/dsh 保持 undefined → 跟随引擎）。 */
@@ -858,13 +857,19 @@ export class RemoteService {
     switch (ev.type) {
       case 'models.update':
         if (meta) {
-          this.runtimeFor(meta).models = { current: ev.current, available: ev.available };
+          const rt = this.runtimeFor(meta);
+          // 空值域视为无更新（omp setModel 乐观回发不带模型值域）：保留已知列表，
+          // 与桌面 chatStore 同口径，否则手机端模型列表塌缩为仅当前模型。
+          rt.models = {
+            current: ev.current,
+            available: ev.available.length ? ev.available : (rt.models?.available ?? []),
+          };
           this.pushRuntime(meta);
         }
         break;
       case 'thinking.update':
         if (meta) {
-          this.runtimeFor(meta).thinking = { current: ev.current, available: ev.available };
+          this.runtimeFor(meta).thinking = { current: ev.current, available: ev.available, model: ev.model };
           this.pushRuntime(meta);
         }
         break;
@@ -1055,6 +1060,11 @@ export class RemoteService {
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
     const models = { ...rawModels, available: this.filterHiddenModels(meta, rawModels.available) };
     let thinking = c.thinking ?? snap?.thinking;
+    // 值域归属比对（omp 的 thinking[] 随模型变化）：快照带 model 标记时与当前
+    // 模型不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型
+    // 的档位（与桌面 effort.ts 同口径），此处降级到目录兜底。
+    if (thinking && thinking.model && thinking.model !== models.current) thinking = undefined;
+    if (thinking && !thinking.available.some(Boolean)) thinking = undefined;
     if (!thinking) thinking = this.fallbackThinking(meta);
     if (thinking) {
       // 显式思考深度覆盖：meta.effort 是用户主动指定的 SSOT，必须优先覆盖缓存/快照中

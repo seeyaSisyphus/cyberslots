@@ -2130,41 +2130,60 @@ export function ModelPicker({
     }
     void setModel(id, sessionId);
 
-    // 解析新模型的思考深度合法值域与默认档
+    // 解析新模型的思考深度合法值域与默认档。
+    // domainKnown=false（目标模型的档位值域未知，如 omp 静态目录未就绪且运行时
+    // 未推送）时不清不猜：清掉 override 反而丢用户选择，解析期
+    // （resolveEffectiveEffort）自会按当前可用值域兜底，界面同样不会停在旧模型。
     let newOptions: string[] = [];
     let defaultEffort: string | undefined;
+    let domainKnown = false;
 
     if (isOmp) {
       const oEntry = ompEntryOf(id);
-      if (oEntry?.reasoning !== false) {
-        newOptions = oEntry?.efforts?.length
-          ? [...OMP_BASE_EFFORTS, ...oEntry.efforts]
-          : OMP_BASE_EFFORTS;
+      // 运行时值域带 model 归属：命中本次选择的新模型才可用（旧模型的档位对
+      // 新模型无效，不能拿来当默认档）。
+      const rtOptions = ompThinking?.model === id && ompThinking.available.length ? ompThinking.available : undefined;
+      if (rtOptions) {
+        newOptions = [...rtOptions];
         defaultEffort = newOptions[newOptions.length - 1];
+        domainKnown = true;
+      } else if (oEntry) {
+        domainKnown = true;
+        if (oEntry.reasoning !== false) {
+          newOptions = oEntry.efforts?.length ? [...OMP_BASE_EFFORTS, ...oEntry.efforts] : OMP_BASE_EFFORTS;
+          defaultEffort = newOptions[newOptions.length - 1];
+        }
       }
     } else if (isOpencode) {
       const ocEntry = ocEntryOf(id);
+      domainKnown = !!ocEntry;
       newOptions = ocEntry?.efforts ?? [];
       defaultEffort = ocEntry?.defaultEffort ?? newOptions[0];
     } else if (meta?.engine === 'dsh') {
       const dEntry = dshCatalog?.models.find((m) => m.slug === id);
+      domainKnown = !!dEntry;
       newOptions = dEntry?.efforts ?? [];
       defaultEffort = dEntry?.defaultEffort;
     } else if (meta?.engine === 'kimi') {
       const kEntry = kimiModels.find((m) => m.alias === id);
+      domainKnown = !!kEntry;
       newOptions = kEntry?.efforts ?? [];
       defaultEffort = kEntry?.defaultEffort;
     } else if (meta?.engine === 'claude') {
       newOptions = [...CLAUDE_EFFORTS];
       defaultEffort = 'max';
+      domainKnown = true;
     } else {
       const entry = entryOf(id);
       newOptions = entry?.efforts ?? EFFORTS;
       defaultEffort = entry?.defaultEffort ?? cfgDefault ?? 'medium';
+      domainKnown = true;
     }
 
     const cur = useChatStore.getState().efforts[sessionId];
-    if (newOptions.length < 2) {
+    if (!domainKnown) {
+      // 值域未知：保留现有 override 交给解析期兜底。
+    } else if (newOptions.length < 2) {
       // 新模型不支持思考：清除显式 override，避免残留脏配置
       if (cur) {
         useChatStore.getState().setSessionEffort(sessionId, null);
@@ -2728,9 +2747,13 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
   }
   // omp：值域 = off/auto + 目录 thinking[] 精细档；非 reasoning 模型隐控件。
   if (isOmp) {
-    // 目录未就绪（懒拉取中）且 ACP 未推送 thinking 值域 → BrandSpinner 占位，
-    // 避免先展示 off/auto 假两档误导选择；ACP 已推送时跳过等待。
-    if (!ompCatalog && !ompThinking?.available.length) {
+    // 目录未就绪（懒拉取中）且 ACP 未推送「当前模型」的 thinking 值域 →
+    // BrandSpinner 占位，避免先展示 off/auto 假两档误导选择；ACP 已推送时跳过
+    // 等待。运行时值域按 model 归属判定 —— 切模型后引擎未回推时旧值域等同未就绪。
+    const rtForActiveModel =
+      !!ompThinking?.available.length &&
+      (!ompThinking.model || !activeModel || ompThinking.model === activeModel);
+    if (!ompCatalog && !rtForActiveModel) {
       return (
         <>
           <span className="flex items-center px-2 py-1 text-ink-faint">

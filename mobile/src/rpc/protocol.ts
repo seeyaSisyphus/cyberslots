@@ -583,7 +583,8 @@ export interface RemoteGoalView {
 
 export interface SessionRuntimeView {
   models: { current: string; available: string[] };
-  thinking?: { current: string; available: string[] };
+  /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
+  thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
   kimiChannel?: 'kap' | 'acp';

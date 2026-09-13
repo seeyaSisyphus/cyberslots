@@ -1611,7 +1611,17 @@ export class OmpAdapter implements EngineAdapter {
 
   private applyConfigOptions(raw: unknown): void {
     if (!Array.isArray(raw)) return;
-    for (const opt of raw as Array<Record<string, unknown>>) {
+    const options = raw as Array<Record<string, unknown>>;
+    // model 项与 thinking 项顺序无契约：先扫一遍把 currentModelId 对齐引擎实报值，
+    // 后面的 thinking 值域才能打上正确归属（omp 的 thinking[] 随模型变化，渲染层
+    // 与远端都按该归属丢弃旧模型值域，见 src/renderer/src/effort.ts）。
+    for (const opt of options) {
+      if (String(opt.id ?? '') !== 'model') continue;
+      const reported = String(opt.currentValue ?? '');
+      if (reported) this.currentModelId = reported;
+      break;
+    }
+    for (const opt of options) {
       const id = String(opt.id ?? '');
       const current = String(opt.currentValue ?? '');
       const values = Array.isArray(opt.options)
@@ -1625,8 +1635,10 @@ export class OmpAdapter implements EngineAdapter {
         this.emit({ type: 'modes.update', current: this.mode, available: AVAILABLE_MODES, planMode: this.plan });
       } else if (id === 'thinking') {
         // omp ACP 的 thinking configOption 带完整精细档（off/auto + high/max 等）。
-        // 推给 renderer 让 effort 选择器展示全部档位。
-        this.emit({ type: 'thinking.update', current, available: values });
+        // 推给 renderer 让 effort 选择器展示全部档位；model = 该值域归属 —— 该
+        // configOption 是模型相关的（带模型 spawn 后才扩展出精细档），归属与
+        // 当前模型不符时渲染层会忽略整份值域，避免停留在上一个模型的档位。
+        this.emit({ type: 'thinking.update', current, available: values, model: this.currentModelId });
       }
     }
   }

@@ -96,8 +96,9 @@ export interface SessionUiState {
   commands: SlashCommandInfo[];
   /** 引擎原生 swarm 模式状态（kimi KAP；swarm.update 推送，含自发退出）。 */
   swarm?: boolean;
-  /** omp ACP 推送的 thinking 配置选项值域（off/auto + 精细档）。 */
-  thinking?: { current: string; available: string[] };
+  /** omp ACP 推送的 thinking 配置选项值域（off/auto + 精细档）；model = 该值域
+   *  所属模型（omp 的 thinking[] 随模型变化，切模型后旧值域作废）。 */
+  thinking?: { current: string; available: string[]; model?: string };
   /** 引擎后台任务计数快照（background.status 事件）：alive=存活后台任务数，
    *  pending=已完成但接续回合尚未开始的任务数。alive+pending>0 且无活跃回合
    *  即「后台运行中」派生态，组件按需读取。易失运行态，不落盘（persistNow
@@ -4386,7 +4387,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       }));
       return;
     case 'thinking.update':
-      mutateUi(set, sessionId, (ui) => ({ ...ui, thinking: { current: event.current, available: event.available } }));
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        thinking: { current: event.current, available: event.available, model: event.model },
+      }));
       return;
     case 'commands.update':
       mutateUi(set, sessionId, (ui) => ({ ...ui, commands: event.commands }));

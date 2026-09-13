@@ -23,6 +23,7 @@ type AdapterInternals = {
   turnId: number;
   sessionId: string;
   bgAlive: number;
+  currentModelId?: string;
   lastUsage: { used: number; size: number } | undefined;
   onSessionUpdate(n: { update: Json }): void;
   applyMode(modeId: 'plan' | 'default'): Promise<void>;
@@ -1268,6 +1269,66 @@ describe('OmpAdapter /compact 压缩后水位回填', () => {
     await adapter.prompt('继续');
     expect(events.find((e) => e.type === 'usage.update')).toBeUndefined();
     expect(events.find((e) => e.type === 'turn.ended')?.usage).toMatchObject({ contextUsed: 201210 });
+    await adapter.dispose();
+  });
+});
+
+/**
+ * omp thinking 值域的模型归属回归锚点 —— 渲染层与远端都按 \`model\` 归属丢弃旧模型
+ * 值域（桌面 src/renderer/src/effort.ts omp 分支 / 远端 remoteService 视图）。
+ * omp 的 thinking configOption 是模型相关的（带模型 spawn 后才扩展出精细档），
+ * 而切模型后引擎不保证回推 config_option_update：thinking.update 少了归属，
+ * 界面就会一直挂着上一个模型的档位。锚点：① 引擎实报模型优先打标；② 模型项与
+ * thinking 项顺序无关；③ 运行时面无模型项时用适配器当前模型兜底。
+ */
+describe('OmpAdapter thinking 值域的模型归属', () => {
+  const thinkingEvents = (events: EngineEvent[]) => events.filter((e) => e.type === 'thinking.update');
+  const configUpdate = (options: Json[]): { update: Json } => ({
+    update: { sessionUpdate: 'config_option_update', configOptions: options },
+  });
+  const thinkingOption: Json = {
+    id: 'thinking',
+    currentValue: 'high',
+    options: [{ value: 'off' }, { value: 'auto' }, { value: 'high' }, { value: 'max' }],
+  };
+
+  it('引擎实报模型回填 currentModelId，thinking 值域带该归属', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.currentModelId = 'old/model';
+    as.onSessionUpdate(configUpdate([
+      { id: 'model', currentValue: 'new/model', options: [{ value: 'old/model' }, { value: 'new/model' }] },
+      thinkingOption,
+    ]));
+    expect(as.currentModelId).toBe('new/model');
+    expect(thinkingEvents(events)[0]).toMatchObject({ type: 'thinking.update', current: 'high', model: 'new/model' });
+    await adapter.dispose();
+  });
+
+  it('模型项排在 thinking 之后同样打对归属（项顺序无契约）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.currentModelId = 'old/model';
+    as.onSessionUpdate(configUpdate([
+      thinkingOption,
+      { id: 'model', currentValue: 'new/model', options: [{ value: 'new/model' }] },
+    ]));
+    expect(thinkingEvents(events)[0]).toMatchObject({ model: 'new/model' });
+    await adapter.dispose();
+  });
+
+  it('运行时面无模型项（空 currentValue）时归属回退到适配器当前模型', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.currentModelId = 'p/a';
+    as.onSessionUpdate(configUpdate([{ id: 'model', currentValue: '', options: [] }, thinkingOption]));
+    expect(as.currentModelId).toBe('p/a');
+    expect(thinkingEvents(events)[0]).toMatchObject({ model: 'p/a' });
+    await adapter.dispose();
+  });
+
+  it('setModel 成功后的乐观 models.update 不影响后续 thinking 归属来源', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.currentModelId = 'p/a';
+    as.onSessionUpdate(configUpdate([thinkingOption]));
+    expect(thinkingEvents(events)[0]).toMatchObject({ model: 'p/a' });
     await adapter.dispose();
   });
 });

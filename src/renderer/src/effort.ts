@@ -13,15 +13,17 @@
  * 声明（kimi 无可选档 / omp 非 reasoning / opencode 无 variants）。
  */
 
-import type { CodexCatalogModel, DshCatalog, EngineId, KimiConfigModel, OmpCatalog, OpencodeCatalog } from '@shared/types';
+import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineId, type KimiConfigModel, type OmpCatalog, type OpencodeCatalog } from '@shared/types';
 
 /** codex 系通用四档（无 catalog 声明时的兜底值域）。 */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 /** claude 思考档（/effort 斜杠命令值域，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 /** omp ACP 面基础两档（精细档由目录 thinking[] 扩展；下发时适配器原值
- *  直发、被拒降级 auto，见 OmpAdapter.applyThinking）。 */
-export const OMP_BASE_EFFORTS = ['off', 'auto'];
+ *  直发、被拒降级 auto，见 OmpAdapter.applyThinking）—— 定义在 @shared/types
+ *  单一真源（主进程目录水合 / 远端兜底 / 渲染层解析同源），此处 re-export
+ *  保持既有 import 路径（Composer 等）。 */
+export { OMP_BASE_EFFORTS };
 
 export interface EffectiveEffort {
   /** 生效档（显示值 = 下发值）。 */
@@ -49,8 +51,9 @@ export interface EffortResolveContext {
   opencodeCatalog: OpencodeCatalog | null | undefined;
   ompCatalog: OmpCatalog | null | undefined;
   dshCatalog: DshCatalog | null | undefined;
-  /** omp ACP 运行时推送的 thinking 配置选项值域（优先于静态目录）。 */
-  ompThinking?: { current: string; available: string[] };
+  /** omp ACP 运行时推送的 thinking 配置选项值域（优先于静态目录）。
+   *  model = 该值域所属模型；与 activeModel 不符即整份作废（见 omp 分支）。 */
+  ompThinking?: { current: string; available: string[]; model?: string };
 }
 
 function finalize(override: string | undefined, options: string[], fallback: string, explicit = true): EffectiveEffort {
@@ -68,8 +71,15 @@ export function resolveEffectiveEffort(ctx: EffortResolveContext): EffectiveEffo
       return finalize(ctx.override, options, entry?.defaultEffort ?? options[options.length - 1]!);
     }
     case 'omp': {
-      // ACP 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）。
-      if (ctx.ompThinking?.available.length) {
+      // ACP 运行时推送的 thinking configOptions 优先（精细档 = off/auto/high/max 等）
+      // —— 但该值域是「模型相关」的：omp 的 thinking[] 随模型变化，而切模型后
+      // 引擎不保证回推 config_option_update（OmpAdapter.setModel 只乐观回发
+      // models.update）。快照带 model 归属时必须与当前模型一致才可用，否则旧模型
+      // 的档位会一直挂在界面与下发值上；无归属（旧事件）按兼容继续信任。
+      if (
+        ctx.ompThinking?.available.length &&
+        (!ctx.ompThinking.model || !ctx.activeModel || ctx.ompThinking.model === ctx.activeModel)
+      ) {
         const options = ctx.ompThinking.available;
         return finalize(ctx.override, options, ctx.ompThinking.current || options[0]!);
       }

@@ -13,7 +13,7 @@ import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
 import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
-import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
@@ -39,6 +39,7 @@ import { UsageLedger, type LedgerEngineId, type UsageRow } from '../usage/usageL
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
+import { fetchOmpCatalogCached } from './omp/resolveOmp';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
 import { resolveClaudeActualModelId } from './claude/resolveClaude';
@@ -242,7 +243,7 @@ export class SessionManager {
     string,
     {
       models?: { current: string; available: string[] };
-      thinking?: { current: string; available: string[] };
+      thinking?: { current: string; available: string[]; model?: string };
       modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
       commands?: SlashCommandInfo[];
     }
@@ -252,7 +253,7 @@ export class SessionManager {
   remoteRuntimeSnapshot(sessionId: string):
     | {
         models?: { current: string; available: string[] };
-        thinking?: { current: string; available: string[] };
+        thinking?: { current: string; available: string[]; model?: string };
         modes?: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
         commands?: SlashCommandInfo[];
       }
@@ -285,11 +286,20 @@ export class SessionManager {
 
   /** 引擎运行时目录 → 指定模型的思考档位值域与默认档（远程手机端选择器
    *  水合用）。opencode = /config/providers 的 reasoning variants 键名；
-   *  dsh = session/modelCatalog 的 reasoning.efforts。目录拉取失败/模型无声明/引擎
-   *  不适用 → undefined（手机端选择器保持隐藏）。 */
+   *  dsh = session/modelCatalog 的 reasoning.efforts；omp = 模型目录 thinking[]
+   *  （off/auto + 精细档，与桌面 effort.ts 的 omp 值域同口径）。目录拉取失败/模型
+   *  无声明/引擎不适用 → undefined（手机端选择器保持隐藏）。 */
   async engineEffortsFor(engine: EngineId, modelId: string): Promise<{ efforts: string[]; defaultEffort?: string } | undefined> {
     if (!modelId) return undefined;
     try {
+      if (engine === 'omp') {
+        // omp 的 thinking[] 是模型相关的：切模型后必须按新模型水合，否则手机端
+        // 只剩基础两档且下发 auto（引擎侧精细档丢失，与桌面所见即所得脱节）。
+        const entry = (await fetchOmpCatalogCached()).models.find((m) => m.slug === modelId);
+        if (entry?.reasoning === false) return undefined; // 非思考模型无档位面
+        const efforts = entry?.efforts?.length ? [...OMP_BASE_EFFORTS, ...entry.efforts] : [...OMP_BASE_EFFORTS];
+        return { efforts, defaultEffort: efforts[efforts.length - 1] };
+      }
       if (engine === 'opencode') {
         const entry = (await this.opencodeHost.getCatalog(false)).models.find((m) => m.slug === modelId);
         return entry?.efforts?.length ? { efforts: entry.efforts, defaultEffort: entry.defaultEffort } : undefined;
@@ -5439,9 +5449,19 @@ export class SessionManager {
         } else {
           s.meta.modelId = event.current;
         }
-        this.noteRuntimeSnap(sessionId, { models: { current: event.current, available: event.available } });
+        // 空值域按无更新处理（omp setModel 乐观回发不带模型值域）：保留上一次
+        // 已知列表，否则远端 runtime 快照被空数组覆盖，手机端模型列表塌缩。
+        const knownModels = this.runtimeSnaps.get(sessionId)?.models;
+        this.noteRuntimeSnap(sessionId, {
+          models: {
+            current: event.current,
+            available: event.available.length ? event.available : (knownModels?.available ?? []),
+          },
+        });
       } else if (event.type === 'thinking.update') {
-        this.noteRuntimeSnap(sessionId, { thinking: { current: event.current, available: event.available } });
+        this.noteRuntimeSnap(sessionId, {
+          thinking: { current: event.current, available: event.available, model: event.model },
+        });
       } else if (event.type === 'modes.update' && event.current) {
         s.meta.permissionMode = event.current;
         s.meta.planMode = event.planMode === true && PLAN_MODE_SUPPORT[s.meta.engine];

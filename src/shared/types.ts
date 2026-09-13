@@ -56,6 +56,11 @@ export interface SubagentProgressEvent {
  *  选到该 provider 的模型时引擎需 respawn 去 --no-extensions。详见 §4.17。 */
 export const OMP_RUNTIME_PROVIDERS: readonly string[] = ['codebuddy'];
 
+/** omp ACP 面的基础思考档 —— 精细档由模型目录 thinking[] 扩展（值域随模型变化）。
+ *  桌面 effort 解析、远端目录水合、手机端兜底共用此单一真源；下发被拒时适配器
+ *  自行降级 auto（OmpAdapter.applyThinking）。 */
+export const OMP_BASE_EFFORTS: string[] = ['off', 'auto'];
+
 /** 引擎展示名 — renderer 徽标与主进程系统公告共用（单一真源，勿在别处再定义）。 */
 export const ENGINE_LABELS: Record<EngineId, string> = {
   codex: 'Codex',
@@ -1288,8 +1293,11 @@ export type EngineEvent =
   | { type: 'subagents.conflict'; env?: string; active: boolean }
 
   | { type: 'modes.update'; current: PermissionMode; available: PermissionMode[]; planMode: boolean }
-  /** omp ACP 推送的 thinking 配置选项值域（精细档动态扩展）。 */
-  | { type: 'thinking.update'; current: string; available: string[] }
+  /** omp ACP 推送的 thinking 配置选项值域（精细档动态扩展）。model = 该值域
+   *  所属模型 —— omp 的 thinking[] 随模型变化，且切模型后引擎不保证回推
+   *  config_option_update：消费方按 model 比对丢弃旧模型的陈旧值域，避免
+   *  界面档位与下发值停留在上一个模型。 */
+  | { type: 'thinking.update'; current: string; available: string[]; model?: string }
   | { type: 'usage.update'; used: number; size: number; costUsd?: number }
   /** 引擎原生 swarm 模式状态（kimi KAP；开关回声与引擎自发退出同源）。 */
   | { type: 'swarm.update'; active: boolean }

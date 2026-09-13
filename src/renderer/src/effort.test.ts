@@ -1,0 +1,115 @@
+/**
+ * effort.ts resolveEffectiveEffort — omp ACP 运行时 thinking 快照的「模型作用域」契约。
+ *
+ * 背景：omp 的思考档位依赖当前激活模型（切模型后档位值域会变），而引擎不保证
+ * 切模型后重新推送 thinking 配置。渲染层若无条件信任运行时快照，就会显示旧模型的
+ * 档位。约定：快照只在「无 model 标签（旧仓兼容）或 model === activeModel」时生效，
+ * 否则回退静态目录（omp models --json），目录也不全时宁可不猜（返回 undefined 隐藏控件）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import type { OmpCatalog } from '@shared/types';
+
+import type { EffortResolveContext } from './effort';
+import { OMP_BASE_EFFORTS, resolveEffectiveEffort } from './effort';
+
+/** omp 场景最小 ctx：除 omp 相关字段外全空。 */
+function ompCtx(over: Partial<EffortResolveContext>): EffortResolveContext {
+  return {
+    engine: 'omp',
+    override: undefined,
+    activeModel: undefined,
+    kimiModels: [],
+    codexCatalog: [],
+    codexDefaultEffort: undefined,
+    opencodeCatalog: null,
+    ompCatalog: null,
+    dshCatalog: null,
+    ...over,
+  };
+}
+
+describe('resolveEffectiveEffort — omp 运行时 thinking 快照的模型作用域', () => {
+  it('快照 model 与 activeModel 一致：采用快照值域与 current', () => {
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        activeModel: 'p/a',
+        ompThinking: { current: 'high', available: ['off', 'auto', 'low', 'high', 'max'], model: 'p/a' },
+      }),
+    );
+    expect(r?.options).toEqual(['off', 'auto', 'low', 'high', 'max']);
+    expect(r?.value).toBe('high');
+    expect(r?.index).toBe(3);
+  });
+
+  it('快照命名为另一个模型（切模型后引擎未重推）：忽略快照，回退目录末档', () => {
+    const catalog: OmpCatalog = {
+      models: [{ slug: 'p/b', provider: 'p', modelID: 'b', reasoning: true, efforts: ['minimal', 'low'] }],
+    };
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        activeModel: 'p/b',
+        ompCatalog: catalog,
+        // 陈旧快照：模型作用域是 p/a，值域与 p/b 完全不同。
+        ompThinking: { current: 'high', available: ['off', 'auto', 'low', 'high', 'max'], model: 'p/a' },
+      }),
+    );
+    expect(OMP_BASE_EFFORTS).toEqual(['off', 'auto']); // 目录兜底值域的前缀
+    expect(r?.options).toEqual([...OMP_BASE_EFFORTS, 'minimal', 'low']);
+    expect(r?.value).toBe('low'); // 目录末档为默认，而非陈旧快照的 high
+    expect(r?.index).toBe(3);
+  });
+
+  it('陈旧快照的 current 在其自身值域内：仍不得借用，回退目录末档', () => {
+    const catalog: OmpCatalog = {
+      models: [{ slug: 'p/b', provider: 'p', modelID: 'b', reasoning: true, efforts: ['minimal', 'low'] }],
+    };
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        activeModel: 'p/b',
+        ompCatalog: catalog,
+        // current 存在于快照自己的 available 中，且不在新模型目录值域里 —— 误用即现形。
+        ompThinking: { current: 'max', available: ['off', 'auto', 'max'], model: 'p/a' },
+      }),
+    );
+    expect(r?.options).toEqual(['off', 'auto', 'minimal', 'low']);
+    expect(r?.value).toBe('low');
+    expect(r?.index).toBe(3);
+  });
+
+  it('快照无 model 标签（旧仓形态）：依然信任，快照优先于目录', () => {
+    const catalog: OmpCatalog = {
+      models: [{ slug: 'p/b', provider: 'p', modelID: 'b', reasoning: true, efforts: ['minimal', 'low'] }],
+    };
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        activeModel: 'p/b',
+        ompCatalog: catalog,
+        ompThinking: { current: 'high', available: ['off', 'auto', 'low', 'high', 'max'] },
+      }),
+    );
+    expect(r?.options).toEqual(['off', 'auto', 'low', 'high', 'max']);
+    expect(r?.value).toBe('high');
+    expect(r?.index).toBe(3);
+  });
+
+  it('陈旧快照且目录未就绪（ompCatalog === null）：不猜，返回 undefined 隐藏控件', () => {
+    const r = resolveEffectiveEffort(
+      ompCtx({
+        activeModel: 'p/b',
+        ompCatalog: null,
+        ompThinking: { current: 'high', available: ['off', 'auto', 'high'], model: 'p/a' },
+      }),
+    );
+    expect(r).toBeUndefined();
+  });
+
+  it('无运行时快照且目录标记 reasoning:false：非思考模型无档位面', () => {
+    const catalog: OmpCatalog = {
+      models: [{ slug: 'p/c', provider: 'p', modelID: 'c', reasoning: false }],
+    };
+    const r = resolveEffectiveEffort(ompCtx({ activeModel: 'p/c', ompCatalog: catalog }));
+    expect(r).toBeUndefined();
+  });
+});
