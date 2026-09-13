@@ -23,12 +23,12 @@
           document.documentElement.setAttribute('data-mode', mode);
           var bg = mode === 'light' ? '#ffffff' : '#1b1814';
           document.documentElement.style.backgroundColor = bg;
-          // 顶部 UI 取色与 theme/index.ts 同口径：浏览器标签页模式跟随主题色，
-          // 独立窗口（WebAPK standalone）状态栏被 Chromium 锁死安装期烘焙色（纯白），
-          // 写深色只会让亮色图标压白底不可读，故独立窗口固定纯白。
+          // 顶部 UI 取色与 theme/index.ts 同口径：浏览器标签页/边到边（透明状态栏）跟随主题色；
+          // 独立窗口且未进边到边时状态栏被 Chromium 锁死在安装期烘焙色（manifest theme_color
+          // = #1b1814），meta 必须写同色，否则深色底配深色图标不可读。
           var standalone = !!(window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
             || window.navigator.standalone === true;
-          var bar = standalone ? '#ffffff' : bg;
+          var bar = standalone ? '#1b1814' : bg;
           var metas = document.querySelectorAll('meta[name="theme-color"]');
           for (var i = 0; i < metas.length; i++) {
             metas[i].setAttribute('content', bar);

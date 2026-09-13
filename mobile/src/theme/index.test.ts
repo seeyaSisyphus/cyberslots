@@ -91,9 +91,13 @@ describe('theme/index status bar and DOM theme', () => {
     expect(appleMeta?.getAttribute('content')).toBe('black-translucent');
   });
 
-  it('resolveStatusBarColor 只在「独立窗口 + 状态栏不透明」时降级纯白，其余情况跟随主题', () => {
-    expect(resolveStatusBarColor(statusBarColorFor('dark'), true, false)).toBe('#ffffff');
+  it('resolveStatusBarColor 只在「独立窗口 + 状态栏不透明」时降级为 manifest 烘焙兜底色，其余情况跟随主题', () => {
+    // 兜底色 = manifest theme_color = #1b1814（与锁死的状态栏底色同源，保证图标对比度可读）
+    expect(resolveStatusBarColor(statusBarColorFor('light'), true, false)).toBe('#1b1814');
+    expect(resolveStatusBarColor(statusBarColorFor('dark'), true, false)).toBe('#1b1814');
+    // 已进边到边（透明状态栏）与浏览器标签页：忠实跟随主题
     expect(resolveStatusBarColor(statusBarColorFor('dark'), true, true)).toBe('#1b1814');
+    expect(resolveStatusBarColor(statusBarColorFor('light'), true, true)).toBe('#ffffff');
     expect(resolveStatusBarColor(statusBarColorFor('dark'), false, false)).toBe('#1b1814');
     expect(resolveStatusBarColor(statusBarColorFor('light'), false, true)).toBe('#ffffff');
   });
@@ -120,7 +124,7 @@ describe('theme/index status bar and DOM theme', () => {
     }
   });
 
-  it('独立窗口（standalone）下 theme-color 降级为固定纯白，规避 Chromium 锁色缺陷下的图标不可读', () => {
+  it('独立窗口（standalone）且状态栏未进边到边时，theme-color 降级为 manifest 烘焙兜底色（保证图标可读）', () => {
     const restore = stubMatchMedia(true);
     try {
       expect(isStandaloneDisplay()).toBe(true);
@@ -128,11 +132,12 @@ describe('theme/index status bar and DOM theme', () => {
       meta.setAttribute('name', 'theme-color');
       document.head.appendChild(meta);
 
-      setStatusBarThemeColor(statusBarColorFor('dark'));
-      expect(meta.getAttribute('content')).toBe('#ffffff');
+      // 浅色主题 + 锁死的深色状态栏 → 仍写深色，图标保持浅色可读
+      setStatusBarThemeColor(statusBarColorFor('light'));
+      expect(meta.getAttribute('content')).toBe('#1b1814');
 
       applyThemeToDOM('dark');
-      expect(meta.getAttribute('content')).toBe('#ffffff');
+      expect(meta.getAttribute('content')).toBe('#1b1814');
       expect(document.documentElement.style.backgroundColor).toBe('rgb(27, 24, 20)');
     } finally {
       restore();

@@ -35,10 +35,13 @@ export function statusBarColorFor(effective: EffectiveTheme): string {
   return effective === 'light' ? '#ffffff' : '#1b1814';
 }
 
-/** 独立窗口（WebAPK standalone）兜底底色：Chromium 把系统状态栏底色锁死在安装期 manifest
- *  烘焙色（现为纯白），meta 变色只会翻转图标对比度 —— 深色 meta 会让亮色图标压在白底不可读，
- *  故独立窗口恒定写纯白。 */
-export const FIXED_STATUS_BAR_COLOR = '#ffffff';
+/** 未进边到边（状态栏不透明）时的兜底取色。
+ *
+ *  必须与 manifest 的 `theme_color`（WebAPK 安装期烘焙色）**保持同色**：Chromium 现网缺陷
+ *  （issue 554055703）下系统状态栏底色锁死在烘焙色、只有图标明暗跟着 meta 走，一旦两者不一致
+ *  就会出现「同色图标压同色底」不可读。故这里的常量 = manifest theme_color = 启动屏底色
+ *  （#1b1814），三者同源。 */
+export const FIXED_STATUS_BAR_COLOR = '#1b1814';
 
 /** 是否运行在「已添加到主屏幕」的独立窗口（Android WebAPK standalone / iOS standalone）。 */
 export function isStandaloneDisplay(): boolean {
