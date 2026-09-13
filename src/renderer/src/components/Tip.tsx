@@ -22,6 +22,7 @@ import {
   isValidElement,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactElement,
@@ -263,6 +264,28 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       rafRef.current = undefined;
     };
   }, [visible, evaluatePosition, hideImmediate]);
+
+  // 内容变化重定位：content 尺寸变化（如二段确认「删除 ⇄ 再点击一次…」文案切换）
+  // 后 tip 不卸载直接换内容，旧坐标会让新尺寸的 tip 漂移悬空——绘制前按新宽高
+  // 重算锚定；坐标未变时沿用旧对象阻断「新 pos 对象 → 重渲染 → 再触发」循环。
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const el = triggerRef.current;
+    const tip = tipRef.current;
+    if (!el || !tip) return;
+    const rect = el.getBoundingClientRect();
+    const next = calcPosition(rect, tip.offsetWidth, tip.offsetHeight, side, align);
+    setPos((prev) =>
+      prev &&
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.actualSide === next.actualSide &&
+      prev.arrowLeft === next.arrowLeft &&
+      prev.arrowTop === next.arrowTop
+        ? prev
+        : next,
+    );
+  }, [content, visible, side, align]);
 
   // 清理定时器
   useEffect(() => () => {

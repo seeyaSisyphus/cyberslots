@@ -137,4 +137,61 @@ describe('Tip 组件功能规格单测', () => {
     host.remove();
     tooltip?.remove();
   });
+
+  it('内容变化时按新尺寸重算位置（二段确认文案切换后不错位）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="再点击一次停止任务并删除" delay={0}>
+          <button id="btn-swap">删</button>
+        </Tip>,
+      );
+    });
+    const btn = host.querySelector('#btn-swap') as HTMLButtonElement;
+    // 固定触发元素几何：cx = 110，top = 200
+    Object.defineProperty(btn, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 100, top: 200, right: 120, bottom: 220, width: 20, height: 20, x: 100, y: 200, toJSON: () => ({}) }),
+    });
+
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+
+    // 宽 tip（确认文案 160×24）：left = 110−80 = 30，top = 200−24−9 = 167
+    Object.defineProperty(tooltip, 'offsetWidth', { configurable: true, value: 160 });
+    Object.defineProperty(tooltip, 'offsetHeight', { configurable: true, value: 24 });
+    await act(async () => {
+      root.render(
+        <Tip content="删除" delay={0}>
+          <button id="btn-swap">删</button>
+        </Tip>,
+      );
+    });
+    expect(tooltip.style.left).toBe('30px');
+    expect(tooltip.style.top).toBe('167px');
+
+    // 窄 tip（40×24）再换回长文案：left = 110−20 = 90
+    Object.defineProperty(tooltip, 'offsetWidth', { configurable: true, value: 40 });
+    await act(async () => {
+      root.render(
+        <Tip content="再点击一次停止任务并删除" delay={0}>
+          <button id="btn-swap">删</button>
+        </Tip>,
+      );
+    });
+    expect(tooltip.style.left).toBe('90px');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    tooltip?.remove();
+  });
 });
