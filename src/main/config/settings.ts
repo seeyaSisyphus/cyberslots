@@ -526,6 +526,7 @@ const DEFAULTS: AppSettings = {
   sendKey: 'enter',
   autoCompactRatio: 90,
   contextFallbackRules: [{ match: 'k3 256k', to: 'k3' }],
+  cronParallelConcurrency: 5,
   notifications: { taskComplete: true, question: true, error: true },
   errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 },
   titleGen: { mode: 'program', baseUrl: '', apiKey: '', model: '' },
@@ -559,6 +560,7 @@ const DEFAULTS: AppSettings = {
   },
   computerUse: false,
   computerUseMode: 'foreground',
+  controlGlow: 'both',
   pet: 'overlay',
   vision: defaultVisionSettings(),
   documentAttachments: {
@@ -784,6 +786,10 @@ function migrate(stored: Record<string, unknown>): AppSettings {
           .map((r) => ({ match: r.match.trim(), to: r.to.trim() }))
           .filter((r) => r.match && r.to)
       : DEFAULTS.contextFallbackRules,
+    cronParallelConcurrency:
+      typeof s.cronParallelConcurrency === 'number' && Number.isFinite(s.cronParallelConcurrency)
+        ? Math.max(1, Math.min(20, Math.round(s.cronParallelConcurrency)))
+        : DEFAULTS.cronParallelConcurrency,
     notifications: { ...DEFAULTS.notifications, ...(s.notifications ?? {}) },
     errorRetry: sanitizeErrorRetry(s.errorRetry),
     titleGen: { ...DEFAULTS.titleGen, ...(s.titleGen ?? {}) },
@@ -821,6 +827,10 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
     computerUseMode: s.computerUseMode === 'background' ? 'background' : DEFAULTS.computerUseMode,
+    controlGlow:
+      s.controlGlow === 'off' || s.controlGlow === 'browser' || s.controlGlow === 'computer'
+        ? s.controlGlow
+        : DEFAULTS.controlGlow,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,
     petPos: sanitizePetPos(s.petPos),
     vision: sanitizeVision(s.vision),

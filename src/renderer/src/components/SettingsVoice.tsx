@@ -55,8 +55,8 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
     <Section title={t('sttSection')}>
       <div className="space-y-4">
         {/* 全局开关 */}
-        <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-          <div>
+        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t('sttEnableLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('sttEnableHint')}</div>
           </div>

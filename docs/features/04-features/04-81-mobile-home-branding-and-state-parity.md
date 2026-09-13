@@ -9,6 +9,7 @@
 3. **页面级深层推入与首屏消息平滑落位**：优化从首页列表点击进入会话的转场手感，采用原生 push 质感的 `page-push` 转场（向左平移 32px + 淡入）；消息列表首次加载落位整组挂载 `view-enter` 上浮淡入，消除数据到达时的硬切跳突感。
 4. **会话状态徽章对齐桌面规范（功能设计遗漏收口）**：桌面侧栏对空闲会话仅显示时间、不展示圆点；手机端此前把 `idle` / `closed` 绘制为绿点属于移植偏差——全面对齐桌面规范，空闲态不展示徽章，仅保留进行态、等待操作、出错与打断等异常/进行态徽章。
 5. **会话卡片元信息行精简**：移除元信息行中冗余的引擎文字名称及点分隔符（where · what · when 简化为 where · when），引擎类型由左侧 40px 圆片图标直观展示。
+6. **首页长列表展开折叠防抖（scrollbar-gutter 恒定槽位）**：展开项目分组时列表超出视口触发垂直滚动条，Blink 引擎因自定义滚动条（`::-webkit-scrollbar` 4px）将 overlay 降级为占位式排版，导致容器可用宽度收缩 4px~7px、project 栏目与会话卡片右边缘向左抽动（Layout Shift）——常驻锁定 `scrollbar-gutter: stable` 搭配 `pl-4 pr-3` 对称呼吸留白补偿，实现展开折叠零宽度差。
 
 ---
 
@@ -52,15 +53,18 @@
   - 桌面端侧栏规范（`Sidebar.tsx:1271`）中，空闲会话（`idle` / `closed`）直接展示相对时间文本，不占用圆点指示位；手机端此前将 `idle`/`closed` 绘制成绿色圆点，属于移植时的规范理解偏差。
   - `StatusBadge` 组件中移除 `idle` 和 `closed` 状态渲染分支（直接返回 `null`）；
   - 仅在以下异常或进行态时展示徽章：
-    - `running` / 投递在途：左侧引擎图标外圈星芒轨道 + 活动行流光；`starting`：静态金点（引擎启动态，不算对话进行中）；
+    - `running` / 投递在途：左侧引擎图标外圈星芒轨道 + 活动行流光；`starting`：桌面端展示静态金点，手机端列表一律不绘制指示图标（用户决策：移动端无人关注引擎握手进度，消除视觉噪音）；
     - `awaiting`：黄问号呼吸动画（`CircleHelp` + `animate-pulse`）；
     - `interrupted`：琥珀色静态圆点；
     - `error`：红色静态圆点。
-
 - **解耦引擎启动态与对话进行态（2026-09-11，功能设计遗漏与状态语义收口）**：
   - **排序权重分流（`HomePage.tsx`）**：`statusRank` 将 `starting` 移出第一梯队，仅 `dispatching || s.status === 'running'` 才享受 rank 0 置顶；
   - **卡片视觉分流（`SessionCard.tsx`）**：定义 `engineStarting = session.status === 'starting' && !conversationBusy`，单独出现时仅在标题前渲染 6px 静态金点，剥离左侧引擎图标引力星轨公转动效与活动行文字流光；
   - **归档拦截提示精准分流（`SessionCard.tsx` / `i18n`）**：滑动归档拦截保留，拦截提示由笼统的「会话进行中」分流为「引擎启动中，暂不能归档」（`archiveStartingToast`，中英双语）。
+- **手机端会话列表移除引擎启动态金点指示（2026-09-12，视觉降噪与跨端分流收口）**：
+  - **卡片移除金点（`SessionCard.tsx`）**：用户反馈手机端会话列表卡片在 `starting` 状态下出现的 6px 金色圆点易与未读消息或进行中任务混淆，产生不必要的视觉噪音；直接移除标题行中的 `engineStarting` 金点渲染分支，手机端列表纯 `starting` 态静默呈现、不绘制任何状态图标；
+  - **规范与守卫注释同步（`StatusBadge.tsx` / `SessionCard.tsx`）**：`StatusBadge` 顶部注释明确「`starting = 引擎启动态，手机端一律不绘制指示图标（用户决策，勿把桌面金点移植回来）」；`SessionCard.tsx` 植入防破坏守卫注释锁定该口径；
+  - **功能与跨端口径保持**：左滑归档拦截（`archiveBlocked`）与「引擎启动中，暂不能归档」Toast 提示完整保留；会话详情页顶栏 `⟳ 启动中` 胶囊与发送在途 BrandSpinner 保持不变；桌面端侧栏与总控台静态金点保持不变。
 ### ⑤ 会话列表卡片元信息行精简（`SessionCard.tsx`）
 
 - 会话卡片左侧已常驻 40px 圆形引擎浅底图标（`EngineIcon`），元信息行中的引擎文字名（如 `· codex`）属于重复信息；
@@ -68,19 +72,31 @@
   - **where**：文件夹图标 + mono 10.5px 工作区基名 + 多根工作区 `+N` 徽标；
   - **when**：相对时间右对齐。
 
+
+### ⑥ 移动端长列表滚动条槽位恒定防抖与对称呼吸留白（`HomePage.tsx` / `ArchivePage.tsx` / `index.css`，2026-09-12 收口）
+
+- **问题根因（功能设计遗漏）**：
+  - 移动端全局样式自绘了极细滚动条（`::-webkit-scrollbar { width: 4px; }`）；Blink / WebKit 内核只要检测到自定义滚动条样式，便会自动禁用移动端的 Overlay Scrollbar 机制，强制退化为 Classic 占位滚动条（占据真实布局宽度）；
+  - 首页在所有项目折叠状态下内容未超一屏，无垂直滚动条，容器 `clientWidth` 为满宽；一旦用户展开项目（如展开 `.omp`），列表高度溢出视口，右侧立即渲染出 4px 自定义滚动条，容器可用宽度瞬间缩水 4px（在不同 DPR 屏幕实测缩水 6px~7px）；
+  - 导致 Project 分组标题栏及内部会话卡片的右边缘发生向左骤缩跳动（Layout Shift），折叠回去时又向右弹开，产生强烈视觉顿挫感。
+- **槽位常驻锁定与对称留白几何补偿**：
+  - **槽位恒定（`scrollbar-gutter: stable`）**：在 `mobile/src/styles/index.css` 中定义 `.scrollbar-stable` 实用类（`scrollbar-gutter: stable`），并在 `HomePage.tsx` 与 `ArchivePage.tsx` 滚动容器上统一挂载（配合 `style={{ scrollbarGutter: 'stable' }}` 双重守卫）；无论内容是否溢出，浏览器均常驻预留 4px 滚动条槽位，彻底消除无/有滚动条切换时的 `clientWidth` 跳变；
+  - **左右对称呼吸留白补偿（`pl-4 pr-3`）**：左内边距保持 `pl-4`（16px）；右内边距从原本的 `px-4`（16px）调整为 `pr-3`（12px），加上常驻预留的 4px gutter 槽位，右边缘总留白恒定为 $12\text{px} + 4\text{px} = 16\text{px}$；
+  - **贯通对齐与零抖动契约**：卡片左右两侧到屏幕视口边缘的距离无论有无滚动条均恒定为 16px，与顶部 Header 栏（`px-4`）绝对垂直贯通，卡片宽度恒定（`widthDiff = 0`），展开折叠零抽搐。
 ---
 
 ## 3. 关键改动文件清单
 
 | 文件 | 改动性质 | 关键内容 |
 |---|---|---|
-| `mobile/src/pages/HomePage.tsx` | 修改 | 顶部大标题品牌 Logo + 连接中 24px `BrandHero` 拉霸动效；`!sessionsLoaded` 列表区 56px `BrandHero` 占位态；Empty 装饰图标修正为 `BrandMark`；`statusRank` 排序权重解耦 `starting` |
-| `mobile/src/styles/index.css` | 修改 | 新增 `.page-push` / `page-push-in` 页面级向左平移推入关键帧动画 |
+| `mobile/src/pages/HomePage.tsx` | 修改 | 顶部大标题品牌 Logo + 连接中 24px `BrandHero` 拉霸动效；`!sessionsLoaded` 列表区 56px `BrandHero` 占位态；Empty 装饰图标修正为 `BrandMark`；`statusRank` 排序权重解耦 `starting`；主列表容器挂载 `.scrollbar-stable` + `pl-4 pr-3` 消除展开折叠宽度跳动 |
+| `mobile/src/pages/ArchivePage.tsx` | 修改 | 归档长列表容器同步挂载 `.scrollbar-stable` + `pl-4 pr-3` 槽位恒定防抖 |
+| `mobile/src/styles/index.css` | 修改 | 新增 `.page-push` / `page-push-in` 页面级向左平移推入关键帧动画；新增 `.scrollbar-stable`（`scrollbar-gutter: stable`）实用类 |
 | `mobile/src/App.tsx` | 修改 | 路由容器按目标页面动态分流 `.page-push`（进入深层页）与 `.page-in`（返回首页） |
 | `mobile/src/pages/SessionPage.tsx` | 修改 | 消息列表首屏落位 `key={`${sessionId}-${tailLoaded}`}` 挂载 `view-enter` 淡入上浮 |
-| `mobile/src/components/StatusBadge.tsx` | 修改 | 移除 `idle`/`closed` 绿点分支，全面对齐桌面端侧栏状态徽章规范 |
-| `mobile/src/components/SessionCard.tsx` | 修改 | 移除元信息行中冗余的引擎文字名，由左侧圆片图标统一表达；`engineStarting` 展示静态金点并剥离星轨/流光；归档拦截提示精准分流 `archiveStartingToast` |
-
+| `mobile/src/components/StatusBadge.tsx` | 修改 | 移除 `idle`/`closed` 绿点分支；同步 `starting` 手机端不绘制指示图标规范注释 |
+| `mobile/src/components/SessionCard.tsx` | 修改 | 移除元信息行中冗余引擎文字名；移除 `starting` 静态金点指示（手机端列表视觉降噪）；归档拦截提示精准分流 `archiveStartingToast` |
+| `mobile/src/pages/HomePage.tab.test.tsx` | 修改 | 增加滚动容器挂载 `.scrollbar-stable` 与 `pl-4 pr-3` 对称补偿 padding 防回退测试 |
 ---
 
 ## 4. 验证与测试
@@ -94,4 +110,8 @@
   - 首页点击会话卡片进入详情页，整页平滑向左推入（`page-push`），首屏消息淡入上浮（`view-enter`），无硬切跳动；
   - 空闲会话卡片与详情页头部不再出现绿色圆点，视觉干净清爽；会话卡片元信息行仅保留工作区目录与相对时间。
 
+- **长列表展开折叠槽位防抖与对称验证（2026-09-12）**：
+  - 运行 `npm run test -- mobile/src/pages/HomePage` 全量 26 项单元测试通过（含 `HomePage.tab.test.tsx` 新增的 `.scrollbar-stable` 样式类与 `pl-4 pr-3` 对称 padding 自动化守卫测试）；
+  - 经真实视口（390×844 等）与无滚动条/长内容滚动条模拟对比实测，展开折叠项目前后卡片宽度绝对恒定（`widthDiff = 0`），卡片左右边距均严格等于 16px，彻底消除无/有滚动条切换时的横向抽搐与 Layout Shift；
+  - 移动端生产打包 `npm run build:mobile` 顺利通过，全工程 `npm run typecheck` 双配置零错误。
 > [← 返回总览](../index.md)

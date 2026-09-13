@@ -11,4 +11,31 @@
 - **窗口/交互细节**：`frame:false / transparent / resizable:false / minimizable:false / skipTaskbar:true / hasShadow:false`，`showInactive()` 显示不抢焦点；hover 萌宠触发独立 CSS `pet-wiggle` keyframes（translateY+scale+rotate 三拍），transform 独立于 JS 切帧互不干扰；帧图 `width/height:100%` + 内缩 padding（8px 7px 5px 7px）留透明边距——hover 跳起/放大时头脚不被窗口裁切（修复历史「跳起头被截」「整体透明」两 bug）；IPC 通道在 PetWindow 内 `e.sender !== this.win?.webContents` 直接丢弃（防主渲染进程误触发）。
 - 实现：`src/main/pet/PetWindow.ts`（窗口生命周期+模式+拖动）/ `resources/slotbot/pet.html`（帧动画+wiggle+手势阈值）/ `resources/slotbot/pet-preload.cjs`（contextBridge `petAPI.clicked/dragStart/dragEnd(moved)`）/ `src/main/index.ts`（app ready `new PetWindow(() => mainWindow, settings)`，createWindow 内 `pet.watch(mainWindow)`）/ `src/main/ipc.ts`（registerIpc 注入 pet + settingsSet → `pet.applyMode()`）/ `src/shared/types.ts`（`PetMode` + `AppSettings.pet`/`petPos?`）/ `src/main/config/settings.ts`（`DEFAULTS.pet='overlay'` + migrate 校验 + `sanitizePetPos` 有限数字对，非法回退 undefined 走默认右下角）/ `src/shared/ipc.ts`（petClick/petDragStart/petDragEnd 三通道）/ `src/renderer/src/components/SettingsView.tsx`（PetSection，独立顶级分类 `tool-pet`——位于存储之后、关于之前，PawPrint）/ i18n（zh+en：子页 `petSection/petModeHint/petOverlay/petDesktop/petOff` + 工具项 `settingsToolPet/settingsToolPetHint`）。
 
+### 4.28.1 运行态实时输出流式看板、多任务抽屉与硬切全链路动效重构（2026-09-12 追加）
+- **运行态最新输出流式呈现（替代写死文案）**：
+  - 此前执行中气泡固定硬编码「AI 思考与工具调度中，点击查看…」，无法反映任务真实动态；
+  - 在主进程 `SessionManager` 中新增 `liveSnippets` 实时输出台账与 `onLiveActivity` 订阅广播总线；
+  - **文本流**（`text.delta`）：自动过滤 markdown 代码围栏与格式标记，提取当前最新生成的一行有效文本摘要（最多 60 字符）；
+  - **工具调度**（`tool.upsert`）：动态捕获当前正在执行的工具名称与参数，呈现直观中文动态（如 `执行命令: npm test`、`读取文件: index.ts`、`正在操作浏览器…` 等）；
+  - **思考过程**（`thinking.delta`）：未产出正文时显示精炼思考片段（`思考中: …`）；
+  - **启动与回退**：若会话刚启动或尚未收到 delta，自动回退提取最近一条已落盘的 assistant 文本，彻底消除生硬空白与写死文案；
+  - **无闪烁打字机式实时跟随**：当鼠标悬停在萌宠或气泡上时，通过 `pet:bubble-update-body` 通道进行行内原位更新，文本伴随 AI 推流像打字机一样实时跳动。
+- **气泡样式收口与指示微箭头边缘对准几何算法**：
+  - **去除悬浮金边与发光**：修改 `bubble.html` 中 `#card:hover` 样式，移除原有的 `border-color: rgba(245, 208, 111, 0.55)` 与外发光，悬停时维持内敛自然的黑曜石深色微阴影；
+  - **移除右侧 ✕ 关闭按钮**：清理 `#close-btn` DOM 与事件，气泡右侧内边距扩展至 14px，整卡点击直达会话，为标题和最新输出释放更多横向排版空间；
+  - **无死角小箭头对准算法**：此前箭头固定在 `50%`，当机器人靠屏幕边缘时气泡受工作区安全余量限制无法外移导致错位；现由 `PetBubbleWindow.calculatePosition` 计算萌宠中心相对气泡左侧的真实像素偏移，结合 `[33, BUBBLE_W - 33]` 安全圆角约束计算 `arrowOffset` 下发，无论机器人在任何贴边位置，小箭头始终精准指向机器人头顶正中。
+- **多任务并发治理（方案 C：多任务微抽屉展开交互）**：
+  - **紧迫度仲裁矩阵**：`awaiting (待审批确认, 0)` > `error (报错中断, 1)` > `working (流式运行中, 2)`，默认折叠卡片直接呈现最紧急任务；
+  - **多任务微胶囊（Drawer Trigger）**：活跃任务数量 $\ge 2$ 时，卡片右侧自动浮现柔和呼吸的微型金色胶囊按钮（如 `3 任务 ▾`），单任务时静默隐藏；
+  - **自适应向上锚定展开**：点击胶囊时气泡向上自适应拉高（底部小箭头坐标固定紧扣机器人头顶），列表项每行错峰 35ms 瀑布式级联滑入，支持独立点击任意任务唤醒并直达该会话。
+- **机械拉杆物理图层分离与真 3D 透视拉霸动效**：
+  - **无损分离**：原画中拉杆与机身焊死在一张图中，通过精细双区域几何包络（$y \le 150$ 设为 $x \ge 805$ 保留 $100\times 99$ 完整金球，$150 < y \le 465$ 设为 $x \ge 835$ 保留连杆）分离为 `resources/slotbot/lever.png`，底图对等擦除，彻底根除切平截面与重影；
+  - **真 3D 老虎机透视下压动效**：机械顺时针微倾（$+9^\circ \sim +10^\circ$）+ 纵向透视缩短（`scaleY(0.85)`）+ 下沉（`translateY(4px)`），金球最大 X 坐标严格控制在 95px（留有 5px 安全留白，绝不触碰 100px 边界）；回弹超调限制在 $-3.5^\circ \sim -4^\circ$（在视口腹地安全微晃），彻底消除了拉杆被视口边界裁切的视觉硬伤；
+  - **面屏三星芒错峰闪烁（BrandSpinner）**：运行态面屏呈现三颗四角 AI 星芒（✦✦✦），1.2s 周期错峰脉冲旋转发光（0s, 0.4s, 0.8s），生动呼应老虎机开奖律动。
+- **全链路硬切消除与进离场动画**：
+  - **机器人入场（Spawn Pop-in）**：`pet-spawn`（280ms 果冻冒泡弹入，`translateY(18px) scale(0.65, 1.35) -> scale(1)`）+ 地面物理阴影同步放大；
+  - **机器人离场（Dive-out）**：`pet-dive-out`（200ms 潜入收拢钻回桌面）+ 200ms 延迟 hide 状态机，消除失焦/点击时的瞬间蒸发；
+  - **气泡双向弹性入场与全场景收束**：`bubble-in-down` / `bubble-in-up` 定向弹出 + 全量收起场景（超时、鼠标离开、窗口失焦、点击切会话）统一接入 160ms `bubble-out` 柔和渐隐收束状态机。
+
+
 > [← 返回总览](../index.md)

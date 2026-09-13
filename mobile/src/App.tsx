@@ -4,7 +4,7 @@ import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } fro
 import { LayoutGrid } from 'lucide-react';
 
 import { useRemoteStore, type ToastItem } from './store/remoteStore';
-import { useThemeStore, setStatusBarThemeColor } from './theme';
+import { useThemeStore, setStatusBarThemeColor, statusBarColorFor } from './theme';
 import { useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
@@ -101,11 +101,11 @@ export default function App(): JSX.Element {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 状态栏颜色固定纯白（#ffffff）：
-  // 规避 Chrome 最新版 PWA 状态栏锁死固定色/不跟随动态变色的 bug，保持浅色主题沉浸式纯白。
+  // 状态栏 / Chrome 顶部 UI 取色跟随主题（浅色纯白 / 深色墨黑）：
+  // 独立窗口（WebAPK standalone）下由 theme 模块内部降级为纯白兜底，规避 Chromium 锁色缺陷。
   useEffect(() => {
-    setStatusBarThemeColor('#ffffff');
-  }, [route.page, effectiveTheme]);
+    setStatusBarThemeColor(statusBarColorFor(effectiveTheme));
+  }, [effectiveTheme]);
 
   // 未配对强制回 #pair —— 必须等 persist 水合完成再判定（F5 首帧 token 还是空）。
   useEffect(() => {
@@ -157,7 +157,14 @@ export default function App(): JSX.Element {
   const lastToastRef = useRef<ToastItem>({ message: '' });
   if (toast) lastToastRef.current = toast;
   return (
-    <div className="flex h-full flex-col" data-mode={effectiveTheme}>
+    // 顶部安全区：Android 15 边到边 WebAPK（chrome://flags/#web-app-short-edges-cutout-mode）
+    // 与 iOS 刘海会把页面铺到状态栏之下，此处只让内容避开状态栏、其下保留主题底色，
+    // 与底部导航的 env(safe-area-inset-bottom) 对称；非边到边环境下该值为 0，行为不变。
+    <div
+      className="flex h-full flex-col"
+      data-mode={effectiveTheme}
+      style={{ paddingTop: 'env(safe-area-inset-top, 0px)' }}
+    >
       {/* 页面级切换：进入更深层页（首页→会话/设置）播 page-push 自右推入；
           回首页保持纯 opacity 的 page-in（首页有固定 FAB，transform 动画期会劫持其定位基准）。
           key=page 换页重挂重播；session→session 不换 key 不重播 */}

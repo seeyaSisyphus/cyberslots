@@ -17,10 +17,12 @@
   - `content: ReactNode` —— 必填，传 `null` / 空串 / `disabled:true` 时原样渲染 children、不渲染 tooltip；
   - `side?: 'top' | 'bottom' | 'left' | 'right'` —— 弹出方向，默认 `top`；
   - `align?: 'start' | 'center' | 'end'` —— 沿边对齐，默认 `center`；
-  - `delay?: number` —— 进入延迟 ms，默认 `400`（与原生 title 体感接近）；
+  - `delay?: number` —— 进入延迟 ms，默认 `400`（与原生 title 体感接近；侧栏标题防抖传 `500`）；
   - `disabled?: boolean` —— 条件性关闭（如无 `statsTitle` 时不弹 token tip）；
-  - `nowrap?: boolean` —— 强制单行（`whitespace: nowrap` + `maxWidth: none` + `wordBreak: normal`），适合短文本 token 统计、角色标签等不需要折行的场景；默认 false（仍走原 `maxWidth: 280px` + `wordBreak: break-word` 折行策略）。
-- **行为细节**：`pointer-events: none`（不拦截点击）；点击触发元素立即关闭（操作反馈优先）；hover 进入 400ms 延迟、离开 100ms 退出动画；视口碰边自动翻转（上下 / 左右单轴）+ 箭头自动重定位。
+  - `nowrap?: boolean` —— 强制单行（`whitespace: nowrap` + `maxWidth: none` + `wordBreak: normal`），适合短文本 token 统计、角色标签等不需要折行的场景；默认 false；
+  - `maxWidth?: number | string` —— 自定义最大宽度（默认 `280px`；`nowrap` 时为 none）。支持结构化浮层（如 Workspace 目录透视 `maxWidth={380}`）舒展排版；
+  - `onlyOverflow?: boolean` —— 仅在目标元素内容实际产生横向或纵向溢出截断（`el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1`）时才激活 tooltip。数据列表、URL、日志、超长会话标题等场景标配。
+- **行为细节**：`pointer-events: none`（不拦截点击）；点击触发元素立即关闭（操作反馈优先）；hover 进入 400ms 延迟（可配置）、离开 100ms 退出动画；视口碰边自动翻转（上下 / 左右单轴）+ 箭头自动重定位。
 
 ## 实现关键
 
@@ -56,19 +58,20 @@
 - **触发元素必须单一意图**：trigger 元素 = 单一可 hover 目标；同一元素承载「按钮 + 浮层」两套交互时，Tip 应只包裹真正需要悬浮提示的部分，**不裹整行**——否则「点 A 按钮」也会弹「B 元素」的 tip，串台。
 - **Token 统计行 tip 收口**（`MessageItem.tsx` TurnStats）—— 早期实现把整个 stats 行 `<div>` 裹在 `<Tip content={statsTitle}>` 里，导致「点只复制最终结论按钮 / 上下文环 / 复制整回合回答按钮」都触发 token tip 浮出遮挡内容。已收口为：外层 `<div>` 不挂 Tip，**只把 `parts.map(...)` 数字文本 `<span>` 单独裹 Tip**，并加 `nowrap` 强制单行（「↑ 本回合累计上行（含写/读内为缓存命中率）· ↓ 下行 · t/s 输出速度 · 用时」整条不再折行）。
 - **用量入口触发按钮 Tip 撤除**（`UsageQuota.tsx` 侧栏入口）—— `<Tip content={t('usageEntry')}>` 包在 hover 触发的小窗按钮上时，hover 期间 tip 与小窗**同时浮出叠加**遮挡小窗内文字。已撤除外层 Tip（小窗内部 truncate 文本的 Tip 仍保留——那些是给「邮件地址截断 / 错误信息截断」补充完整内容，与触发不冲突）。
-
+- **超长截断文本 500ms 延时悬浮展示（2026-09-12，侧栏会话标题收口）**：在侧栏会话行（`SessionRow`）等高密列表中，标题超长截断（`truncate`）后用户需要查看全貌，但若鼠标随意划过就立刻弹出气泡会造成严重的视觉闪烁与干扰。通过 `<Tip content={...} delay={500} onlyOverflow side="top" align="start">`，达成双重守卫：未发生截断的短标题 100% 静默不弹，发生截断的标题必须悬停停顿满 500ms 才优雅浮出，兼顾可访问性与免打扰。
+- **自定义最大宽度与结构化浮层排版（2026-09-12，工作区目录透视收口）**：扩展 `maxWidth` 属性，打破默认 280px 限制；在工作区目录透视卡片（`WorkspaceFoldersTip`）中传 `maxWidth={380}`，结合 `w-max min-w-[140px] max-w-[360px]` 容器，让绝对物理路径等内容舒展呈现。
 ## 视觉规范
 
 - **色板**：背景 `var(--bg-panel)`、边框 `var(--line)`、文字 `var(--ink)`，与项目其他 popover/菜单/dialog 同族，主题切换自动跟随。
 - **尺寸**：`padding 4px 8px`、`fontSize 12px` / `lineHeight 1.4`、`borderRadius 6px`、`boxShadow 0 2px 8px rgba(0,0,0,0.12)`，暗色主题阴影自然加重。
-- **`max-width`**：默认 `280px` + `word-break: break-word`（长句/多行场景折行）；`nowrap` 时取消宽度上限、`white-space: nowrap` 强制一行。
+- **`max-width`**：默认 `280px` + `word-break: break-word`（长句/多行场景折行）；支持通过 `maxWidth` prop 自定义（如 380px）；`nowrap` 时取消宽度上限、`white-space: nowrap` 强制一行。
 - **箭头色**：与 tooltip 同 `var(--bg-panel)` 描边，视觉与边框融合为单一边框，5px 三角不喧宾夺主。
 
 ## 实现
 
 - 组件：`src/renderer/src/components/Tip.tsx`（核心组件，纯 portal + 定位 + 状态机）；
 - CSS：`src/renderer/src/styles/index.css`（`tip-in` / `tip-out` keyframes + `--tip-dy/--tip-dx` 自定义属性驱动方向）；
-- 验证：`npm run typecheck` 双配置通过（除 `@codemirror/*` 类型声明缺失与 `chipMarkers.ts` `AnnotationSelection` 的预先存在问题外零新增错误）。
+- 验证：`npm run typecheck` 双配置通过；专项单测 `src/renderer/src/components/Tip.test.tsx`（3/3 PASS：验证自定义 `maxWidth`、`onlyOverflow` 截断门禁检测、`delay={500}` 延时计时机制）。
 
 ## 相关
 

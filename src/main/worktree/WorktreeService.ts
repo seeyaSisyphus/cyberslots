@@ -872,10 +872,20 @@ class WorktreeService {
 
   /** 合流后清理单条目（先删检出再删分支——分支挂在检出上时 git 拒删）：
    *  删除条件 = 基线 tip == 任务分支 tip（内容已完整含入基线）或分支本就
-   *  无新增提交（无产出，ref 只是指向旧提交）；满足才删分支 + 清 config 双写。 */
-  async mergeCleanupEntry(e: WorktreeEntry, expectedTip: string): Promise<void> {
+   *  无新增提交（无产出，ref 只是指向旧提交）；满足才删分支 + 清 config 双写。
+   *  最后防线：finalize 与 cleanup 之间检出被塞了未提交改动（外部终端/另一
+   *  实例——正常路径已被 SessionManager 占用闸封死）时绝不强删，整条目保留
+   *  返回 'kept'，由编排方在公告里点名（分支也删不动：检出挂着 git 拒删）。 */
+  async mergeCleanupEntry(e: WorktreeEntry, expectedTip: string): Promise<'removed' | 'kept'> {
+    if (existsSync(e.path)) {
+      const dirty = await gitRead(e.path, ['status', '--porcelain'], 30000).catch(() => '');
+      if (dirty) {
+        log.warn('worktree', 'merge cleanup kept dirty checkout', { branch: e.branch, path: e.path });
+        return 'kept';
+      }
+    }
     await this.removeCheckout(e.repoRoot, e.path);
-    if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${e.branch}`]))) return;
+    if (!(await gitOk(e.repoRoot, ['show-ref', '--verify', '--quiet', `refs/heads/${e.branch}`]))) return 'removed';
     const { baseBranch } = await this.resolveBaseBranch(e);
     const tip = baseBranch ? await git(e.repoRoot, ['rev-parse', '--verify', `refs/heads/${baseBranch}`]).catch(() => '') : '';
     const contained = tip !== '' && tip === expectedTip;
@@ -885,6 +895,7 @@ class WorktreeService {
       await git(e.repoRoot, ['config', '--unset', `branch.${e.branch}.base`]).catch(() => undefined);
       log.info('worktree', 'task branch deleted after merge', { branch: e.branch, base: baseBranch, contained, noProduce });
     }
+    return 'removed';
   }
 
   // ------------------------------------------------------------ 中途迁移（WT-43）

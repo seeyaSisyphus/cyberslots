@@ -775,7 +775,7 @@ export default function HomePage(): JSX.Element {
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
           >
             {manualRefreshing ? (
-              <BrandSpinner size={13} />
+              <BrandSpinner size={13} color="var(--accent)" />
             ) : (
               <RefreshCw size={14} className="transition-transform duration-200" />
             )}
@@ -787,8 +787,9 @@ export default function HomePage(): JSX.Element {
       <div
         ref={listRef}
         onScroll={handleHomeScroll}
-        className={`view-enter min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 py-2.5 pb-32 ${!sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
+        className={`view-enter scrollbar-stable min-h-0 flex-1 space-y-2.5 overflow-y-auto pl-4 pr-3 py-2.5 pb-32 [scrollbar-gutter:stable] ${!sessionsLoaded ? 'flex min-h-full flex-col items-center justify-center' : ''}`}
         style={{
+          scrollbarGutter: 'stable',
           WebkitMaskImage: hasScrolledTop
             ? 'linear-gradient(to bottom, transparent 0px, #000 36px, #000 calc(100% - 36px), transparent 100%)'
             : 'linear-gradient(to bottom, #000 calc(100% - 36px), transparent 100%)',

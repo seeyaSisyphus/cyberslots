@@ -31,7 +31,7 @@ import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
+import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
@@ -1040,10 +1040,10 @@ export class WebBrowserService {
       autoHideMenuBar: true,
       backgroundColor: chrome.bg,
       icon: appIconPath(),
-      // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区由 titleBarOverlay
-      // 按主题上色（顶部 36px 自绘页签条右侧正好作为系统控制钮区）。
+      // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区背景全透明交给页面
+      // （顶部 36px 自绘页签条已按 env(titlebar-area-width) 让位并自绘同色底）。
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
+      titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
       title: title?.trim() || tab.title || 'CyberSlots Browser',
       show: false,
       webPreferences: {
@@ -1500,13 +1500,6 @@ export class WebBrowserService {
     for (const cb of set) cb();
   }
 
-  /** 请求渲染层展开该会话的「网页」面板（agent browser use 时视图未挂载 → 面板
-   *  挂载 → WebBrowserPanel 上报 bounds → renderer 激活）。渲染层收到后等价
-   *  webOpenInPanel(sessionId)，不抢 dockFocus。 */
-  agentRequestPanel(sessionId: string): void {
-    this.send(IPC.webPanelRequest, { sessionId });
-  }
-
   /** 当前暴露给 agent 的 CDP 目标集：该会话全部 agent tabs + 当前用户活动 tab
    *  （view 存活 + mainFrameId 就绪才暴露）。agent tab 不入用户活动 tab 展示
    *  焦点，但用户点击 rail 后它就是活动 tab（active=true）。 */
@@ -1611,7 +1604,10 @@ export class WebBrowserService {
     const view = hit?.tab.view;
     if (!hit || !view) throw new Error('目标标签页不存在或已销毁');
     const b = view.getBounds();
-    if (b.width <= 0 || b.height <= 0) throw new Error('内置浏览器视图当前不可见，无法截图');
+    if (b.width <= 0 || b.height <= 0)
+      throw new Error(
+        '内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可改用 snapshot/extract_content 等文本工具',
+      );
     const img = await view.webContents.capturePage();
     if (img.isEmpty()) throw new Error('截图为空');
     // capturePage 输出设备像素（2x 屏 = 2x 图），重采样回 CSS 尺寸对齐 CDP 语义（同 cropElement）
@@ -1709,6 +1705,30 @@ export class WebBrowserService {
       }
     } catch (err) {
       log.warn('web.view', 'agentMountZeroBounds failed', { sessionId, tabId }, err);
+    }
+  }
+
+  /** 后台 agent tab 的虚拟布局视口：WCV 保持 0×0 不可见，但页面按正常桌面尺寸
+   *  布局（否则 innerWidth=0，响应式/懒加载/元素点击都失真）。须已有已提交文档
+   *  （P13：首载前 enableDeviceEmulation 会崩主进程），调用点保证 agent tab 已
+   *  load about:blank。 */
+  agentSetBackgroundViewport(sessionId: string, tabId: string, width: number, height: number): void {
+    const g = this.groups.get(sessionId);
+    const tab = g?.tabs.find((t) => t.id === tabId);
+    const wc = tab?.view?.webContents;
+    if (!g || !tab || tab.owner !== 'agent' || !wc || wc.isDestroyed()) return;
+    if (!wc.getURL()) return;
+    try {
+      wc.enableDeviceEmulation({
+        screenPosition: 'desktop',
+        screenSize: { width, height },
+        viewSize: { width, height },
+        deviceScaleFactor: 1,
+        viewPosition: { x: 0, y: 0 },
+        scale: 1,
+      });
+    } catch (err) {
+      log.warn('web.view', 'agent background viewport failed', { sessionId, tabId }, err);
     }
   }
 

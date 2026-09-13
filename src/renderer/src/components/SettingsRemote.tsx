@@ -25,7 +25,7 @@ const BTN_GHOST_CLS = 'shrink-0 rounded-lg border border-line px-3 py-1.5 text-u
 /** 连接状态点：连接中 BrandSpinner、已连绿点、离线灰点（会话状态图标统一映射）。 */
 function StatusDot({ status }: { status: RemoteStatusView }): JSX.Element {
   if (status.enabled && !status.connected && !status.lastError) {
-    return <BrandSpinner size={13} />;
+    return <BrandSpinner size={13} color="var(--accent)" />;
   }
   return <span className={`h-2 w-2 shrink-0 self-center rounded-full ${status.connected ? 'bg-ok' : 'bg-ink-faint'}`} />;
 }
@@ -297,7 +297,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   if (!status) {
     return (
       <Section title={t('settingsToolRemote')}>
-        <BrandSpinner size={14} />
+        <BrandSpinner size={14} color="var(--accent)" />
       </Section>
     );
   }
@@ -309,8 +309,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
     <Section title={t('settingsToolRemote')}>
       <div className="space-y-3">
         {/* 总开关 */}
-        <div className="flex items-center justify-between gap-4 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t('remoteEnableLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteEnableHint')}</div>
           </div>
@@ -388,8 +388,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
 
         {/* 局域网中继（内置本机腿）：wss 自签证书，手机安装一次证书后局域网直连 */}
         <div className="rounded-xl border border-line px-4 py-3">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
+          <div className="flex items-center justify-between gap-6">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('remoteLanRelayLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteLanRelayHint')}</div>
             </div>
@@ -401,7 +401,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
                 {status.lanRelay.running && status.lanRelay.url ? (
                   <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-ok" />
                 ) : (
-                  <BrandSpinner size={12} />
+                  <BrandSpinner size={12} color="var(--accent)" />
                 )}
                 <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{status.lanRelay.url ?? t('remoteLanRelayStarting')}</span>
                 {status.lanRelay.url && (
@@ -495,8 +495,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         </div>
         {/* 手机画面观测与触控接管 */}
         <div className="rounded-xl border border-line px-4 py-3">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
+          <div className="flex items-center justify-between gap-6">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('remoteCastLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteCastHint')}</div>
             </div>
@@ -747,7 +747,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remotePushDevicesHint')}</div>
           {pushDevices === null ? (
             <div className="mt-3 flex items-center gap-2 text-ink-faint">
-              <BrandSpinner size={13} />
+              <BrandSpinner size={13} color="var(--accent)" />
               <span className="text-[11.5px]"></span>
             </div>
           ) : pushDevices.length === 0 ? (

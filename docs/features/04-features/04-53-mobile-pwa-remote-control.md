@@ -542,10 +542,10 @@
   - 底部提供实色危险大按钮，并配备安全二次确认防误删，一键调用批量删除 RPC 清理历史会话。
 
 ### 3. 移动端会话树形拓扑与父子血统导轨（sessionTree.rail）
-- **父子分支导轨**：移动端会话列表（`sessionTree.tsx` / `SessionCard.tsx`）全面引入树形血统连线导轨；
-- **视觉呈现**：针对从父会话派生、Fork 或由 Sidechat 分支出来的子会话，左侧渲染精细中性淡墨的纵向贯通线与折角导轨（`└─`）；
-- **层级缩进与呼吸节奏**：每级缩进严格计算（16px 步长），导轨中心与父级图标精准贯穿，使会话演进血统关系一目了然，滚动流畅无抖动。
-
+- **父子分支导轨**：移动端会话列表（`sessionTree.tsx` / `SessionCard.tsx` / `HomePage.tsx`）全面引入树形血统连线导轨；
+- **视觉呈现与架构重构**：针对从父会话派生、Fork 或由 Sidechat 分支出来的子会话，导轨（`BranchRail`）移至卡片外层行容器，杜绝 `.collapsible` 内部 `overflow:hidden` 造成的间隙断裂与双重半透明变色；左侧主干与主卡片左边缘共线贯通（`left: 1px`），拐角采用统一的 16px 大圆角（`rounded-bl-[16px]`），导轨采用 11% 极淡微弱墨色；多级分支移除悬空断头线，子分支折叠后父会话图标激活金色品牌 Accent 高亮；
+- **层级缩进与呼吸节奏**：留白紧凑收敛至 18px（`pl-[18px]`），最大化保障子卡片横向可用宽度；
+- **详见专属架构重构文档**：[04-158-mobile-session-tree-and-branch-rail-polish.md](04-158-mobile-session-tree-and-branch-rail-polish.md)。
 ### 4. 移动端 Worktree 隔离工作区状态与分支徽标展示
 - **首页创建条**：`HomePage` 选定目标项目后，即时通过 `worktree.inspect` 探测该目录是否支持 Git 隔离，并在输入区上方浮出「隔离工作区 (Worktree)」卡片开关；
 - **分支徽标与源目录展示**：`SessionPage` 顶部工具栏展示 Worktree 分支胶囊（`worktreeBranch`，如 `cs/0906-ab12`）；点击弹出详情面板，展示映射后的源工程目录（`worktreeSource`），内部物理路径（`userData/worktrees/...`）保持静默不露，保证跨端心智纯净。

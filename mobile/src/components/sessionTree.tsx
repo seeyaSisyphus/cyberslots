@@ -40,12 +40,16 @@ export function arrangeSessions(
   /** 沿 parentId 链寻找当前展示集 ids 中的最近存活祖先；防御环检测 */
   const nearestAncestor = (s: SessionSummary): string | null => {
     let cur: string | undefined = s.parentId;
-    const seen = new Set<string>();
+    const chain: string[] = [];
+    const seen = new Set<string>([s.id]);
     while (cur) {
-      if (seen.has(cur)) return null; // 环检测防御：降级为 root
+      if (seen.has(cur)) return null; // 环检测防御：命中环则降级为 root
       seen.add(cur);
-      if (ids.has(cur)) return cur;
-      cur = byId.get(cur)?.parentId; // 父级不可见时沿链继续向上寻找
+      chain.push(cur);
+      cur = byId.get(cur)?.parentId;
+    }
+    for (const id of chain) {
+      if (ids.has(id)) return id;
     }
     return null;
   };
@@ -62,9 +66,11 @@ export function arrangeSessions(
   }
 
   const out: ArrangedSessionRow[] = [];
+  const globalVisited = new Set<string>();
   const walk = (session: SessionSummary, depth: number, stack: Set<string>, isLastChild: boolean): void => {
-    if (stack.has(session.id)) return;
+    if (stack.has(session.id) || globalVisited.has(session.id)) return;
     stack.add(session.id);
+    globalVisited.add(session.id);
 
     const children = byParent.get(session.id) ?? [];
     const directParent = session.parentId ? byId.get(session.parentId) : undefined;
@@ -90,6 +96,15 @@ export function arrangeSessions(
 
   for (const r of roots) {
     walk(r, 0, new Set(), false);
+  }
+
+  // 兜底：若存在相互成环导致无根节点的孤岛，将未被遍历到的节点作为 root 补全，确保零漏单
+  if (out.length < sessions.length) {
+    for (const s of sessions) {
+      if (!globalVisited.has(s.id)) {
+        walk(s, 0, new Set(), false);
+      }
+    }
   }
 
   return out;

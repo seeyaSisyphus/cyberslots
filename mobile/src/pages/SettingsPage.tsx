@@ -8,6 +8,7 @@ import { BrandSpinner } from '../components/BrandSpinner';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EngineIcon } from '../components/EngineIcon';
 import { PushDeviceManager } from '../components/PushDeviceManager';
+import { InstallCard } from '../components/InstallCard';
 import { PushSettings } from '../components/PushSettings';
 import { MobileSelect } from '../components/SelectSheet';
 import { Segmented } from '../components/Segmented';
@@ -494,6 +495,9 @@ export default function SettingsPage(): JSX.Element {
                 )}
               </SettingGroup>
             </Section>
+
+            {/* 安装到桌面：三态卡片（已安装 / 可一键安装 / 手动引导），见 install.ts */}
+            <InstallCard />
 
             <Section title={t('pricingDisplay')}>
               <SettingGroup>

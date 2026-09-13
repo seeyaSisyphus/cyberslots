@@ -33,4 +33,9 @@
   - **CodexAdapter 接入（`src/main/engine/codex/CodexAdapter.ts`）**：在 `dispose()` 中，执行 `killEngineTree(child)` 之后紧接着 `await awaitEngineTreeExit(child)`，串行等待旧进程退出、释放 SQLite 状态库独占锁与孙进程可能持有的 `SingletonLock` 句柄，彻底杜绝合流回源与工作区切换时的启动即败。
   - **单元测试（`src/main/engine/killTree.test.ts`）**：新增 3 项专项测试（3/3 PASS），分别覆盖「已退出进程立即返回」、「未退出进程挂起直至 exit 事件才放行」、「迟迟不退出时超时兜底放行」。
 
+- **Codex 后台子代理账本终结减记与 releaseBackgroundAgent（2026-09-11 追加，功能设计遗漏收口，详见 §4.146）**：
+  - **背景与根因**：`CodexAdapter` 维护 `bgAlive` 活跃子代理计数与 `backgroundActiveAgents` 去重集合。原设计假设子代理晚于父回合完成，引擎自起接续回合时在 `settleBackgroundLedgerOnTurnStart` 清零账本。然而当父回合在回合内直接通过 `wait_agent` 工具消费完子代理并正常结束时，引擎不再产生接续回合；`bgAlive` 假阳性使父回合 `turn.ended` 恒背 `backgroundPending: true`，进而引发上层挂起门（如赛马初审）永久死锁。属「子代理账本生命周期只规划了接续回合起跑清理、漏掉了父回合内消费完成时的即时减记」的功能设计遗漏。
+  - **终结减记机制 `releaseBackgroundAgent`（`src/main/engine/codex/CodexAdapter.ts`）**：新增 `releaseBackgroundAgent(agentThreadId: string)`；当收到子线程 `SubAgentActivity` completed/interrupted 或子线程 `turn/completed` 时，精准从 `backgroundActiveAgents` 集合清除并减记 `bgAlive`；计数降为 0 时对外广播 `session.backgroundTask: terminated`；起跑兜底收账连同去重集一并清零。
+  - **单元测试（`src/main/engine/codex/CodexAdapter.test.ts`）**：新增 3 项生命周期单测（父回合内消费完成即刻减记不挂起、interrupted 减记收卡、减记后同线程重计），全部 PASS。
+
 > [← 返回总览](../index.md)

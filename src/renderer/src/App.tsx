@@ -244,8 +244,9 @@ export default function App(): JSX.Element {
 
   return (
     <div className="flex h-full flex-col bg-bg-canvas text-ink">
-      {/* 40px 拖拽标题条 — 与侧栏同色融合（codex 桌面版风），无分隔线 */}
-      <header className="drag flex h-10 shrink-0 items-center gap-2 px-4">
+      {/* 40px 拖拽标题条 — 与侧栏同色融合（codex 桌面版风），无分隔线；
+          右侧让出原生三键区（titlebar-right-inset），铃铛与右上角光晕不再被三键盖住 */}
+      <header className="drag titlebar-right-inset flex h-10 shrink-0 items-center gap-2 pl-4">
         {/* 品牌占标题栏最左（Windows 应用图标惯例位，品牌优先）；
             折叠按钮紧随其后 — 品牌宽度恒定，按钮在两种状态下位置依然不变，图标交叉旋转淡入淡出 */}
         <span className="flex items-center gap-1 text-[12px] font-semibold tracking-wide text-ink-soft">

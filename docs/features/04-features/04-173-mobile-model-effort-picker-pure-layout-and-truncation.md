@@ -1,0 +1,74 @@
+# 4.173 移动端模型与思考深度选择器纯净微排版 · 去除生硬斜线与箭头 · 零底色无大胶囊 · 忠实色彩语义与字阶微差 · 根除末字羽化发虚缺陷
+
+## 1. 概述与背景
+
+用户在移动端会话输入框（Composer）的使用过程中，针对底栏的模型与思考深度选择交互提出了明确的设计优化诉求与缺陷反馈：
+1. **去除生硬斜线与箭头指示器**：「怎么见codex优化下本程序移动端的模型和思考深度选择器呢，是否可以把中间的斜线去掉了？是否可以不要箭头？」。此前移动端将模型名与思考深度作为两个独立按钮并排，中间硬编码插入了一个生硬的 `<span aria-hidden="true">/</span>` 字符，不仅造成文件路径般的语法割裂感，还占用了宝贵的横向排版宽度；且右侧箭头在寸土寸金的移动端底栏加剧了图标密集度；
+2. **拒绝外层大胶囊底衬（去 Box-in-Box）**：「最好不要外层胶囊样式？」，用户明确要求不要在已具备独立底色的输入框卡片内再嵌套一层带有浅灰底衬的大跑道胶囊（`rounded-full bg-bg-panel`），追求更加通透、纯净、无边框的界面呼吸感；
+3. **严格忠实思考深度既有色彩语义**：「而且思考深度按现有逻辑只有最大思考深度才会有金色高亮颜色，怎么设计下？」，全引擎系统现有规范严格规定只有最大拉满档位（如 `Max` / `xhigh`）才触发金色流光（`.effort-max-label` / `text-accent`），普通档位（如 `Auto` / `Low` / `Medium` / `High`）必须保持中性低调墨色，不能为追求区分而将普通档强行全量染金；
+4. **根除模型末尾字符被遮罩羽化截断的缺陷**：用户敏锐截屏指出「gemini-3.8-flash的h显示不全吗？还在羽化里」。经排查发现此前模型文本 span 错误挂载了 `.fade-text-right`（CSS `-webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent 100%)`），该 CSS 遮罩不管文本是否溢出容器，都会对 span 自身末尾 14px 施加透明渐变，导致即使宽度完全容纳，末尾字母（如 `gemini-3.8-flash` 的 `h`）也必掉进透明区变淡发虚。
+
+本功能全面重构移动端 `ModelEffortPicker`，通过**纯净字阶微差、去斜线、去箭头、零底色幽灵排版、忠实色彩语义与标准 truncate 实色截断**，达成极简、通透、高信息密度的现代移动端底栏体验。
+
+---
+
+## 2. 核心设计与实现细节
+
+核心改动收敛于 `mobile/src/components/SessionToolbar.tsx`：
+
+### 2.1 彻底移除斜线 `/` 与箭头指示器（空间极致释放）
+- 移除 `ModelEffortPicker` 内部硬编码的 `<span aria-hidden="true">/</span>` 字符节点；
+- 在底栏 `compact` 模式下，`ModelPicker` 与 `EffortPicker` 均不再渲染 SVG 下拉箭头，释放约 16px 关键宽度预算；
+- 两者之间仅通过 `gap-1.5`（约 6px）的纯视觉微留白自然过渡，整行排版轻盈流畅。
+
+### 2.2 零底色、无外层大胶囊（坚决杜绝 Box-in-Box）
+- 移除外层 `rounded-full bg-bg-panel/75 p-0.5` 胶囊背景与边框，恢复为纯通透的 flex 容器：
+  ```tsx
+  <div className={`flex h-7 min-w-0 ${hasEffort ? 'max-w-[56vw]' : 'max-w-[48vw]'} shrink items-center gap-1.5 self-center`}>
+    <ModelPicker sessionId={sessionId} runtime={runtime} onToast={onToast} compact />
+    {hasEffort && (
+      <EffortPicker sessionId={sessionId} runtime={runtime} engine={engine} onToast={onToast} compact />
+    )}
+  </div>
+  ```
+- 两个按钮各自保持独立的微型点击反馈（`active:scale-95 active:bg-bg-hover rounded-md`），点击模型名弹出模型选择浮层，点击深度弹出滑轨抽屉，交互直觉且互不干扰。
+
+### 2.3 严格忠实色彩语义与次级参数字阶微差（方案 2 落地）
+- **判定拉满档位**：
+  ```tsx
+  const isMax = !followDefault && index === available.length - 1;
+  ```
+- **普通档位（Off / Low / Medium / High / Auto）**：
+  - 文字颜色保持中性墨色 `text-ink-soft hover:text-ink`，**绝不带金色**，忠实维持中性克制；
+  - 字号微调为小半号 `text-[10.5px] font-medium`，与模型名称（`text-[11.5px] font-medium`）形成优雅柔和的次级参数字阶层次，即使无任何色彩高亮与标点，用户也能一眼区分模型与深度；
+- **最大拉满档位（Max / xhigh）**：
+  - 文字呈现高亮金色 `text-[11px] font-semibold text-accent hover:opacity-85`，并自动挂载既有的 `.effort-max-label` 金色璀璨流光动效；
+- **单模型无深度状态**：
+  - 当当前模型或引擎无多档思考深度时（`!hasEffort`），右侧组件自动隐藏，左侧模型名平滑独立展示。
+
+### 2.4 根除末字羽化发虚缺陷（标准 truncate 与宽度预算放宽）
+- **彻底废除 `.fade-text-right` 伪羽化**：
+  - 原 `.fade-text-right` 的 CSS `mask-image` 是相对于 span 自身的 border-box 宽度计算的，当文字未超宽时，span 宽度即内容宽度，末尾 14px（最后 1~2 个字母）必然被强制蒙上一层半透明渐变，引发用户反馈的“`h` 处于羽化中、显示不全”；
+  - 替换为标准的 `.truncate`（`overflow: hidden; text-overflow: ellipsis; white-space: nowrap;`）：未溢出时 100% 完整实色渲染，每一个字尾笔画清晰锐利；真正溢出时原生标准省略；
+- **放宽模型名最大宽度预算**：
+  - `ModelPicker` 在 `compact` 模式下的 `max-w` 预算由 `38vw` 适当放宽至 `44vw`（在彻底移除斜线和箭头后释放了横向空间）；
+  - 在常见手机视口（360~390px）下，`gemini-3.8-flash`（16 字符）等常见长模型名称均能全名完整展现，零截断。
+
+---
+
+## 3. 效果对比
+
+| 状态 | 历史旧版（图 2） | 方案 2 优化后最终效果 |
+| :--- | :--- | :--- |
+| **普通档位（如 High）** | `gemini-3.8-flas(h)` `/` `High` *(有硬斜线，无箭头，h被羽化吃掉)* | `gemini-3.8-flash`  `High` *(全字清晰实色，无斜线，字阶微差中性墨色)* |
+| **拉满档位（如 Max）** | `k3-256k` `/` `Max` *(有硬斜线)* | `k3-256k`  `Max✦` *(无斜线，金色流光璀璨夺目)* |
+| **单模型档（无多档深度）** | `gemini-3.8-flas(h)` *(h被羽化吃掉)* | `gemini-3.8-flash` *(全字实色清晰，右侧无冗余内容)* |
+| **整体容器风格** | 散乱文字夹硬斜线 | 零底色、无大胶囊、纯净通透、呼吸感极佳 |
+
+---
+
+## 4. 验证结果
+
+- **自动化测试**：运行 `npm test -- mobile`，移动端 44 个测试套件（186 项测试）全量 100% 通过；
+- **类型检查**：运行 `npm run typecheck`，Node 与 Web 双配置全部零错误通过；
+- **PWA 编译打包**：运行 `npm run build:mobile`，高精度图标生成、TypeScript 类型检查与 Vite 生产构建全部完成。

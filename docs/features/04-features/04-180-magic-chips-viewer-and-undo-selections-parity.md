@@ -1,0 +1,57 @@
+# 4.180 各类魔法贴原内容查看大窗 · 提问回退选区快照保真 · 页面批注打通与截断知情权（Magic Chips Viewer & Undo Selections Parity）
+
+- **背景与痛点**：
+  - 用户在输入框（Composer）和历史气泡（MessageItem）中使用代码选区、终端选区或页面批注等「魔法贴（Magic Chips）」时，界面此前仅展示极简标签（例如 `文件名 #L10-25`、`终端名 (23 行)`、`🔖 批注指令`），无法查看添加进对话时的原始代码/日志全文及元数据；
+  - 页面批注魔法贴（`AnnotationSelection`）存在交互断层：输入框内因缺少属性委托无法点击，气泡内仅渲染为静态 `<span>`，缺乏大窗查看能力；输入框内的文件胶囊亦无法点击预先在右侧打开文件预览；
+  - 提问级回退（Undo to prompt）存在重大设计遗漏：底层 `SessionManager.undoToMessage`、IPC 契约及状态层 `chatStore.composerDrafts` 只带回了 `{ text, attachments }`，丢弃了 `selections`，导致回填输入框时 `splitChipMarkers` 无法匹配标记，选区胶囊退化为纯文本路径，背后的代码/终端快照被彻底丢弃；
+  - 超长选区（>12,000 字符）在发送时会被静默截断，用户在胶囊和查看弹窗中缺乏明确的截断知情权。
+- **选区快照查看模态大窗（`SelectionViewerModal`）**：
+  - **动画与规范生命周期**：严格遵循项目模态弹窗设计规范，基于 `useOverlayTransition` + `MODAL_DURATION` 呈现中心微缩放与淡入淡出（`modal-scale-in/out` + `overlay-fade-in/out`），配合 `useEscClose` 支持一键按下 `Esc` 或点击遮罩轻量关闭；使用 `createPortal` 挂载至 `document.body` 避开父级包含块渲染约束；
+  - **顶部 Header 导航与操作栏**：
+    - **身份识别与类型分流**：根据选区类型展示金色终端图标（`<Terminal />`）或代码图标（`<FileCode2 />`），展示文件名/终端标签、类型徽章（终端 / 语言扩展名）及行数/范围标签；出处路径支持一键点击在操作系统的资源管理器中打开定位（`<Folder />`）；
+    - **多选区快速切换**：支持一次性传入多个选区对象（如来自排队项或多选区查看），顶部展示等宽数字分页（`1 / N`）与左右切换箭头按钮（`<ChevronLeft />` / `<ChevronRight />`），并支持键盘 `←` / `→` 键穿梭切换；
+    - **自动换行（Soft Wrap）切换**：针对终端长日志或复杂代码输出，默认保持单行横向平滑滚动，并支持一键切换为自动折行（`<WrapText />`）以便舒适阅读；
+    - **完整内容复制（Copy All）**：一键将当前快照的完整原始内容写入系统剪贴板，带 1.5 秒绿色打勾状态微反馈（`✓ 已复制`）；
+  - **代码与终端查看主体（Body）**：
+    - 采用暗黑面板底色与等宽字体（`font-mono`），实现**行内按行渲染模型**（Row-based Flex Gutter）：左侧为右对齐且不可选取的行号列（`select-none`），右侧为正文。即便单行开启 Soft Wrap 折行撑高，行号与行首文字始终保持严格对齐；
+    - 支持原生鼠标拖拽框选任意部分，局部复制时天然排除行号字符；内嵌极简轻量通透滚动条（`scroll-quiet`）；
+  - **页面批注专属查看分支**：
+    - 当查看 `AnnotationSelection` 时，弹窗主体展示批注指令全文、元素裁剪截图标注（通过 `attachmentDataUrl` 加载并支持缩放查看）、目标元素选择器（`selector`）、前端组件路径（`componentPath`）及坐标包围盒（`box`），完整复原添加批注时的现场上下文；复制时调用 `serializeAnnotationSelection` 导出与发送同款的结构化数据块；
+  - **超长截断（>12,000 字符）知情权警示横幅**：
+    - 当快照字符数超出 `MAX_SELECTION_CHARS`（12,000 字符）时，弹窗顶部展示醒目的黄色截断警告横幅，明确提示「选区超出 12,000 字符上限，发送给 AI 时将被截断，建议分段引用」；
+  - **底部状态栏（Footer）**：
+    - 说明选区快照性质（`📌 选区快照 · 记录于添加到对话时`），统计总行数与总字符数，并提示快捷操作说明。
+- **输入框与气泡交互全面打通**：
+  - **`ChipInput` 胶囊点击委托**：
+    - 统一为 `[data-selid]` 与 `[data-annid]` 双通道挂载点击监听，胶囊挂载 `cursor-pointer` 与 hover 高亮反馈；点击时触发 `onSelectionClick` 回调；
+    - 新增 `onFileClick` 委托：用户在输入框内点击非目录文件胶囊时，直接调用 `useChatStore.getState().requestFilePreview(sessionId, path)` 在右侧 Dock 打开文件预览，无需先发送或手动在文件树中翻找；
+  - **`MessageItem` 气泡正文交互升级**：
+    - `renderUserTextWithChips` 将历史气泡中的 `seg.type === 'sel'` 选区胶囊升级为交互式按钮，点击即可唤起 `SelectionViewerModal`；
+    - 页面批注胶囊（`seg.type === 'ann'`）与顶部的 `AnnotationSelectionCard` 摘要卡同样支持点击唤起大窗查看；
+  - **`TopRails / QueuePanel` 排队面板选区直达预览**：
+    - 排队项上的 `+{n} 选区引用` 徽标升级为可点击入口，点击直接调用 `onViewSelection(item.selections)`，在无需打回输入框的情况下即可展开查看排队项携带的完整选区快照。
+- **提问级回退（Undo to prompt）选区快照保真与原位重建闭环**：
+  - **主进程状态契约补齐（`SessionManager.ts`）**：`undoToMessage(sessionId, messageId)` 返回类型由 `{ text, attachments }` 升级为 `{ text, attachments, selections }`，在消息截断时将目标被移除消息的 `selections` 快照原样随返回值交付；
+  - **IPC 与远程协议对齐（`ipc.ts` / `remote.ts` / `protocol.ts`）**：`sessionUndo` IPC 接口与移动端 `RemoteUndoResult` 协议同步扩充 `selections?: ChatSelection[]` 字段；
+  - **状态层防丢保障（`chatStore.ts`）**：`composerDrafts` 类型与 `undoToMessage` 实现同步存储 `removed.selections`；
+  - **输入框原位无损回填（`Composer.tsx`）**：`restoreMessage` 接收回退带回的 `undoDraft.selections`，在回填前将其预先注册进会话 store 并挂载 `skipSelInsert` 防重影守卫，使 `splitChipMarkers` 能够基于完整 selections 数组原位切出选区标记并重建彩色胶囊，彻底消灭回退导致魔法贴丢失退化为纯文本的重大缺陷。
+- **改动文件清单**：
+  - `src/renderer/src/components/SelectionViewerModal.tsx`（新增选区快照大窗查看器组件）
+  - `src/renderer/src/components/ChipInput.tsx`（选区与批注点击委托、文件胶囊预览支持）
+  - `src/renderer/src/components/Composer.tsx`（弹窗状态管理、回退选区透传、排队面板选区查看连接）
+  - `src/renderer/src/components/MessageItem.tsx`（气泡正文选区/批注胶囊与批注卡可点击交互打通）
+  - `src/renderer/src/selections.ts`（导出批注序列化函数）
+  - `src/renderer/src/store/chatStore.ts`（`composerDrafts` 增加 `selections` 状态保存）
+  - `src/renderer/src/i18n/domains/misc.ts`（新增选区查看器中英文双语词条）
+  - `src/main/engine/SessionManager.ts`（`undoToMessage` 返回被移除提问的 selections）
+  - `src/main/engine/SessionManager.undo.test.ts`（补充带 selections 的回退测试用例）
+  - `src/shared/ipc.ts`（`sessionUndo` IPC 契约同步）
+  - `src/shared/remote.ts`（远程回退返回类型同步）
+  - `mobile/src/rpc/protocol.ts`（移动端协议类型兼容对齐）
+- **验证与测试**：
+  - 类型检查：`npm run typecheck`（Node + Web 双配置）100% 零错误通过；
+  - 静态 AST 检查：`node scripts/hooks-guard.mjs` 214 个文件全部合规；
+  - 单元测试：`vitest run src/renderer/src/chipMarkers.test.ts`（14/14 PASS）、`vitest run src/main/engine/SessionManager.undo.test.ts`（5/5 PASS）；
+  - 实测覆盖：输入框与气泡内点击代码/终端选区大窗查看、Soft Wrap 折行切换、一键复制全文、超 12,000 字符截断警示、输入框点击文件胶囊右侧打开预览、排队项选区点击查看、提问回退后选区胶囊原位无损恢复。
+
+> [← 返回总览](../index.md)

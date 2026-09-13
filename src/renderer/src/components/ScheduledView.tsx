@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarClock, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, Trash2, X } from 'lucide-react';
+import { CalendarClock, Check, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
@@ -27,6 +27,7 @@ import { describeCrons, describeOnce } from './cron/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
+import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { effortLabel, modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
@@ -72,6 +73,14 @@ export default function ScheduledView(): JSX.Element | null {
   /* 列表未到达前 cronTasks 是初始 []，与真正的空态不可分 — 用本地标志区分三态 */
   const [loaded, setLoaded] = useState(false);
   const [saving, setSaving] = useState(false);
+  /* 执行中编辑的目标对账提示（保存后短暂横幅：追加/移除已同步到进行中的运行） */
+  const [reconcileHint, setReconcileHint] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!reconcileHint) return;
+    const timer = setTimeout(() => setReconcileHint(null), 6000);
+    return () => clearTimeout(timer);
+  }, [reconcileHint]);
 
   useEffect(() => {
     if (!open) return;
@@ -160,7 +169,25 @@ export default function ScheduledView(): JSX.Element | null {
     if (!task) return;
     setSaving(true);
     try {
+      // 执行中编辑的目标对账提示：保存成功后按「进行中的 run 实际会发生的
+      // 变化」给反馈（追加 = 新目标且不在 run 项里；移除 = pending 项被移出）。
+      const prev = tasks.find((x) => x.id === task.id);
       await saveCron(task);
+      if (prev) {
+        const runRec = useChatStore.getState().cronRuns.find((r) => r.taskId === task.id && r.status === 'running');
+        if (runRec) {
+          const prevIds = new Set([prev.sessionId, ...(prev.sessionIds ?? [])].filter(Boolean) as string[]);
+          const nextIds = new Set([task.sessionId, ...(task.sessionIds ?? [])].filter(Boolean) as string[]);
+          const known = new Set(runRec.items.flatMap((i) => [i.sessionId, i.originSessionId].filter(Boolean) as string[]));
+          const added = [...nextIds].filter((x) => !prevIds.has(x) && !known.has(x)).length;
+          const removed = runRec.items.filter((i) => i.status === 'pending' && !nextIds.has(i.sessionId)).length;
+          const parts = [
+            added > 0 ? t('cronReconcileAdded', { n: added }) : '',
+            removed > 0 ? t('cronReconcileRemoved', { n: removed }) : '',
+          ].filter(Boolean);
+          if (parts.length) setReconcileHint(parts.join(' · '));
+        }
+      }
       setEditing(null);
       setError('');
     } catch (err) {
@@ -206,6 +233,16 @@ export default function ScheduledView(): JSX.Element | null {
         </div>
 
         <div className="flex-1 overflow-y-auto px-5 py-4">
+          {/* 执行中编辑的目标对账提示（6s 自动消失，可手动关） */}
+          {reconcileHint && !editing && (
+            <div className="mb-3 flex items-center gap-2 rounded-lg bg-accent-soft px-3 py-2 text-[12px] text-accent">
+              <Check size={13} className="shrink-0 self-center" />
+              <span className="min-w-0 flex-1 truncate">{reconcileHint}</span>
+              <button onClick={() => setReconcileHint(null)} className="shrink-0 rounded p-0.5 hover:opacity-70" aria-label={t('close')}>
+                <X size={12} />
+              </button>
+            </div>
+          )}
           {editing ? (
             <TaskForm
               key={editing.id || 'new'}
@@ -357,13 +394,17 @@ function TaskRow({
             {isOnce ? describeOnce(task.onceAt!, lang) : isManual ? t('cronKindManual') : describeCrons(effectiveCrons, lang)}
           </span>
         </Tip>
-        {/* 多目标运行进度：终态条目/总目标 + 温和取消（不杀在途回合，只停后续派发） */}
+        {/* 多目标运行进度：终态条目/总目标（点击开运行详情）+ 温和取消（不杀在途回合，只停后续派发） */}
         {runningRun && runProgress && (
           <span className="flex shrink-0 items-center gap-1.5 rounded-md bg-accent-soft px-1.5 py-0.5 text-[11px] text-accent">
-            <BrandSpinner size={13} />
-            <span className="tabular-nums">
-              {runProgress.terminal}/{runProgress.total}
-            </span>
+            <Tip content={t('cronRunOpenDetail')}>
+              <button onClick={() => setDetailOpen(true)} className="flex items-center gap-1.5 hover:opacity-75">
+                <BrandSpinner size={13} color="var(--accent)" />
+                <span className="tabular-nums">
+                  {runProgress.terminal}/{runProgress.total}
+                </span>
+              </button>
+            </Tip>
             <Tip content={t('cronRunCancel')}>
               <button
                 onClick={() =>
@@ -376,16 +417,16 @@ function TaskRow({
             </Tip>
           </span>
         )}
-        <Tip content={archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}>
+        <Tip content={runningRun ? t('cronTaskRunning') : archivedBound ? t('cronArchivedPaused') : t('mcCronRunNow')}>
           <button
-            disabled={running || archivedBound}
+            disabled={running || archivedBound || !!runningRun}
             onClick={() => {
               setRunning(true);
               void onRun().finally(() => setTimeout(() => setRunning(false), 1500));
             }}
             className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-accent disabled:opacity-50"
           >
-            {running ? <BrandSpinner size={13} /> : <Play size={13} />}
+            {running ? <BrandSpinner size={13} color="var(--accent)" /> : <Play size={13} />}
           </button>
         </Tip>
         <Tip content={t('cronEdit')}>
@@ -393,19 +434,26 @@ function TaskRow({
             <Pencil size={13} />
           </button>
         </Tip>
-        <Tip content={t('cronDelete')}>
-          <button onClick={onDelete} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-err">
-            <Trash2 size={13} />
-          </button>
-        </Tip>
+        {/* 删除统一走二段武装确认（与归档页同一 idiom）；执行中删除的确认文案
+            明示「停止剩余派发」，主进程会温和收尾在途回合。 */}
+        <ConfirmTrashButton
+          compact
+          title={t('cronDelete')}
+          confirmTitle={runningRun ? t('cronDeleteRunningConfirm') : t('confirmDelete')}
+          onConfirm={onDelete}
+        />
       </div>
 
       {hasMeta && (
         <div className="mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 pl-9 text-[10.5px]">
-          <span className="flex items-center gap-1 text-ink-soft">
-            <EngineIcon engine={task.engine} size={11} />
-            {ENGINE_LABELS[task.engine]}
-          </span>
+          {targets.length > 0 && !task.switchEngine ? (
+            <span className="rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft">{t('cronEngineFollow')}</span>
+          ) : (
+            <span className="flex items-center gap-1 text-ink-soft">
+              <EngineIcon engine={task.switchEngine ?? task.engine} size={11} />
+              {ENGINE_LABELS[task.switchEngine ?? task.engine]}
+            </span>
+          )}
           {task.modelId && <span className="rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft">{modelLabel || task.modelId}</span>}
           {task.effort && <span className="rounded bg-bg-hover px-1.5 py-0.5 text-ink-soft">{effortLabel(task.effort)}</span>}
           {ws && <span className="rounded bg-accent-soft px-1.5 py-0.5 text-accent">{ws.name}</span>}
@@ -487,6 +535,18 @@ function TaskForm({
   const targets = useMemo(() => taskTargetIds(task), [task.sessionId, task.sessionIds]);
   const setTargets = (ids: string[]): void => onChange({ ...task, sessionId: undefined, sessionIds: ids });
   const [pickerOpen, setPickerOpen] = useState(false);
+  // 并行派发并发窗口（全局设置，记住上次值）：绑定总数不设限，机器负载由该窗口
+  // 保护；在「执行方式=并行」旁就地编辑，对所有并行任务生效。
+  const cronConc = useChatStore((s) => s.settings?.cronParallelConcurrency ?? 5);
+  const [concDraft, setConcDraft] = useState(String(cronConc));
+  useEffect(() => setConcDraft(String(cronConc)), [cronConc]);
+  const saveConc = (): void => {
+    const raw = concDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(1, Math.min(20, n)) : 5;
+    setConcDraft(String(next));
+    if (next !== cronConc) void useChatStore.getState().saveSettings({ cronParallelConcurrency: next });
+  };
   // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦 ——
   // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
   const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
@@ -524,6 +584,8 @@ function TaskForm({
         sessionId: undefined,
         sessionIds: targets,
         switchEngine: engineMode === 'switch' ? task.switchEngine : undefined,
+        modelId: engineMode === 'switch' ? task.modelId || undefined : undefined,
+        effort: engineMode === 'switch' ? task.effort || undefined : undefined,
         serial: task.serial ? true : undefined,
         stopOnError: task.serial && task.stopOnError ? true : undefined,
       };
@@ -626,21 +688,25 @@ function TaskForm({
     commitAtts(atts.filter((a) => a.path !== path));
   };
 
+  // 目标引擎：无头模式为 task.engine，绑定模式切换引擎时为 task.switchEngine。
+  const targetEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
+
   // 模型选项（含持久化但已从目录消失的 modelId — 保持回显不至于误导「引擎默认」）。
   const modelOptions = useMemo(() => {
-    const opts = role.modelOptions(task.engine);
+    if (!targetEngine) return [];
+    const opts = role.modelOptions(targetEngine);
     if (task.modelId && !opts.some((o) => o.value === task.modelId)) {
       return [{ value: task.modelId, label: task.modelId }, ...opts];
     }
     return opts;
-  }, [role, task.engine, task.modelId]);
+  }, [role, targetEngine, task.modelId]);
 
   // 当前生效模型（未显选 = 该引擎默认模型），据此解析思考档。
-  const activeModel = task.modelId || role.defaultModel(task.engine);
+  const activeModel = task.modelId || (targetEngine ? role.defaultModel(targetEngine) : '');
   const effortOptions = useMemo(
-    () => role.effortOptions(task.engine, activeModel),
+    () => (targetEngine ? role.effortOptions(targetEngine, activeModel) : []),
     // role 的闭包在 snap/目录变化后引用会更新 — 以其数据源为依赖。
-    [role.snap, role.ocCatalog, role.ompCatalog, task.engine, activeModel],
+    [role.snap, role.ocCatalog, role.ompCatalog, targetEngine, activeModel],
   );
 
   const switchEngine = (engine: EngineId): void => {
@@ -649,7 +715,8 @@ function TaskForm({
   };
   const pickModel = (id: string): void => {
     // 换模型后若已选的思考档不在新模型支持列表，重置为跟随默认。
-    const opts = role.effortOptions(task.engine, id || role.defaultModel(task.engine));
+    if (!targetEngine) return;
+    const opts = role.effortOptions(targetEngine, id || role.defaultModel(targetEngine));
     if (task.effort && opts.length && !opts.includes(task.effort)) onChange({ ...task, modelId: id || undefined, effort: undefined });
     else onChange({ ...task, modelId: id || undefined });
   };
@@ -762,29 +829,86 @@ function TaskForm({
                       tip: `${ENGINE_LABELS[engine]}${unavailable ? ` · ${t('engineNotInstalled')}` : ''}`,
                     };
                   })}
-                  onChange={(id) => onChange({ ...task, switchEngine: id as EngineId })}
+                  onChange={(id) => onChange({ ...task, switchEngine: id as EngineId, modelId: '', effort: undefined })}
                 />
                 <div className="text-[11px] leading-relaxed text-ink-faint">{t('cronSwitchEngineHint')}</div>
+                {task.switchEngine && (
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1">
+                    <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
+                      <span className="shrink-0">{t('cronFieldModel')}</span>
+                      <select
+                        value={task.modelId ?? ''}
+                        onChange={(e) => pickModel(e.target.value)}
+                        className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
+                      >
+                        <option value="">{t('cronModelDefault')}</option>
+                        {modelOptions.map((o) => (
+                          <option key={o.value} value={o.value}>
+                            {o.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <div className="flex min-w-64 flex-1 items-center gap-3">
+                      <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
+                      {effortOptions.length ? (
+                        <div className="min-w-0 flex-1">
+                          <EffortSlider
+                            index={effortIdx}
+                            count={effortOptions.length + 1}
+                            onSelect={(i) => onChange({ ...task, effort: i === 0 ? undefined : effortOptions[i - 1] })}
+                          />
+                          <div className="mt-0.5 flex justify-between text-[10px] leading-none text-ink-faint">
+                            <span>{t('cronEffortDefault')}</span>
+                            {effortOptions.map((ef) => (
+                              <span key={ef}>{effortLabel(ef)}</span>
+                            ))}
+                          </div>
+                        </div>
+                      ) : (
+                        <span className="py-1 text-[11.5px] text-ink-faint">{t('cronEffortUnsupported')}</span>
+                      )}
+                    </div>
+                  </div>
+                )}
               </>
             )}
 
             {/* 执行方式：并行 / 串行（>1 目标才有意义）；串行时再出失败策略 */}
             {targets.length > 1 && (
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
-                <span className="shrink-0 text-[12px] text-ink-faint">{t('cronExecMode')}</span>
-                <SlideTabs
-                  small
-                  value={task.serial ? 'serial' : 'parallel'}
-                  options={[
-                    { id: 'parallel', label: t('cronExecParallel') },
-                    { id: 'serial', label: t('cronExecSerial') },
-                  ]}
-                  onChange={(m) =>
-                    onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined })
-                  }
-                />
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 text-[12px] text-ink-faint">{t('cronExecMode')}</span>
+                  <SlideTabs
+                    small
+                    value={task.serial ? 'serial' : 'parallel'}
+                    options={[
+                      { id: 'parallel', label: t('cronExecParallel') },
+                      { id: 'serial', label: t('cronExecSerial') },
+                    ]}
+                    onChange={(m) =>
+                      onChange(m === 'serial' ? { ...task, serial: true } : { ...task, serial: undefined, stopOnError: undefined })
+                    }
+                  />
+                </div>
+                {/* 并行时出并发窗口输入（全局设置持久化，记住上次值） */}
+                {!task.serial && (
+                  <div className="flex items-center gap-2">
+                    <Tip content={t('cronConcurrencyHint')}>
+                      <span className="shrink-0 text-[12px] text-ink-faint">{t('cronConcurrency')}</span>
+                    </Tip>
+                    <input
+                      value={concDraft}
+                      inputMode="numeric"
+                      onChange={(e) => setConcDraft(e.target.value)}
+                      onBlur={saveConc}
+                      onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                      className="w-14 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                    />
+                  </div>
+                )}
                 {!!task.serial && (
-                  <>
+                  <div className="flex items-center gap-2">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFailPolicy')}</span>
                     <SlideTabs
                       small
@@ -795,10 +919,11 @@ function TaskForm({
                       ]}
                       onChange={(p) => onChange({ ...task, stopOnError: p === 'stop' ? true : undefined })}
                     />
-                  </>
+                  </div>
                 )}
               </div>
             )}
+
           </div>
         )}
       </Field>
@@ -1068,7 +1193,7 @@ function TaskForm({
               disabled={saving || !!saveBlockTip}
               className="flex items-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90 disabled:opacity-60"
             >
-              {saving && <BrandSpinner size={12} />}
+              {saving && <BrandSpinner size={12} color="#fff" />}
               {t('cronSave')}
             </button>
           </Tip>

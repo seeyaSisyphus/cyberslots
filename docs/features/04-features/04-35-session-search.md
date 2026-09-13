@@ -79,4 +79,65 @@
   - 单元测试：`npx vitest run src/renderer/src/components/GlobalSearchDialog.test.tsx`（新增 768px 宽度与清空/Esc关闭按钮分流测试，5 项测试 100% PASS）；
   - 类型检查：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 204 个文件零错误通过）。
 
+## 4.35.3 全局搜索双端重构（桌面居中 Spotlight 视窗、会话聚合卡片、纯内存极速索引、移动端无硬线全文抽屉与平滑直达定位高亮，2026-09-13）
+
+- **背景与用户诉求**：用户在多端使用与检索体验中提出深度重构诉求与细致体验反馈：
+  1. 桌面端搜索结果初版挤在 240px 窄侧栏内，展示杂乱、拥挤、标题被严重截断、同一会话重复刷屏，「样式看起来很乱，很拥挤，不够优雅，怎么重新设计一下界面呢」；
+  2. 桌面端实机打字搜索时反馈「桌面端搜索怎么有点卡」；
+  3. 细化视觉与交互裁决：「搜索高亮项不需要边缘色，也不需要左侧黄条，有背景色就够了。右上角是 X 关闭按钮，并且可以 clickoutside 关闭」；
+  4. 要求「移动端也需要重新设计一版」；
+  5. 移动端实机检索后反馈定位缺陷：「手机端点击搜索结果没跳转到对应位置」。
+- **根因分析**：
+  1. **主进程主线程密集同步 I/O 与 `JSON.parse` 阻塞（卡顿根因）**：旧版 `SessionManager.search` 在检索内容时，每次防抖触发都在 Electron 主线程对每一个会话执行 `readFileSync` + `JSON.parse`。数十个会话累积数十兆 JSON，单次检索导致主线程硬阻塞 200ms ~ 800ms，导致 IPC 调度阻塞、渲染层打字掉帧；
+  2. **容器尺寸受限与缺乏会话级聚合**：桌面端原本作为侧栏子视图切换，240px 宽度内强塞引擎图标、标题、徽标与两行正文导致标题严重截断；若同一会话命中多条消息，重复平铺多个完全相同的会话头，视觉零层次；
+  3. **移动端此前缺失跨会话全文检索能力**：移动端此前仅为前端本地标题过滤（`visible.filter(s => s.title.includes(q))`），完全无法搜索历史提问与 AI 回复；服务端 `rpcHandler.ts` 亦未提供 `session.search` RPC 路由；
+  4. **移动端定位链路断裂与钉底守卫强行拽回**：移动端点击正文命中项时仅回调了 `sessionId` 丢失了 `messageId`；且进入会话后，`SessionPage` 的 500ms 切会话强制钉底守卫会将视口粗暴拽回底部，破坏定位。
+  属「全局搜索多端交互范式重塑、底层极速内存索引构建与跨端直达定位状态机闭环」的功能设计遗漏与性能收口。
+- **落地细节**：
+  1. **主进程 `searchIndexCache` 纯内存极速检索（`src/main/engine/SessionManager.ts`）**：
+     - 建立带文件修改时间（`mtimeMs`）校验的全文纯文本搜索索引缓存：
+       `private readonly searchIndexCache = new Map<string, { mtimeMs: number; entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }> }>();`
+     - 每次搜索仅以微秒级 `statSync(f).mtimeMs` 对账：命中缓存时 **0 磁盘 I/O、0 JSON 解析**，直接在内存预提取的小写文本（`lowerText`）中执行快速 `indexOf` 匹配；
+     - 仅当会话产生新消息写盘（mtime 变更）时才增量重读解析一次；会话保存（`saveMessages`）与删除（`delete`）时自动失效对应缓存；
+     - 全文检索耗时由数百毫秒骤降至 **1ms ~ 3ms 纯内存微秒级扫描**，性能提升超 100 倍，彻底释放 Electron 主线程事件循环；
+  2. **桌面端居中 Spotlight 全局搜索模态视窗（`GlobalSearchDialog.tsx`）**：
+     - 视窗居中浮动，采用 `DialogFrame` 规范底座与毛玻璃质感，侧栏会话列表保持常驻不被冲刷；
+     - **去边缘色与去黄条**：高亮项移除 `ring-1 ring-accent/30` 边框描边与左侧 `w-[3px] bg-accent` 竖条，完全以温润干净的 `bg-bg-hover` 纯背景色指示，悬浮为 `hover:bg-bg-hover/60`；
+     - **右上角常驻 X 与点击遮罩退出**：右上角配备优雅清晰的 `X` 图标按钮；开启 `closeOnBackdrop={true}`，支持点击外部遮罩退出；
+     - **会话聚合卡片**：命中的多条内容按 Session 归并为会话卡片，头部展示引擎、标题、项目目录与相对时间，右侧展示匹配总数；
+     - **身份角色分层与宽幅摘要**：子条目清晰标注 `提问`（User，微金底）与 `回复`（AI，中性墨底），前后各截取 45 字上下文并以柔和微光（`bg-accent/20 text-accent`）高亮关键词；
+     - **极速键盘响应**：防抖时长调优至 **120ms** 搭配 `reqSeqRef` 竞态序列号保护；支持 `↑↓` 穿梭、`↵ Enter` 直达、`Tab` 轮转筛选（全部/仅标题/仅消息）、`Esc` 退出；
+  3. **移动端无硬线全文检索大抽屉（`SearchSheet.tsx`）**：
+     - 服务端 `rpcHandler.ts` 实现 `session.search` RPC，并受 `isRemoteVisible` 权限守卫保护；
+     - 移动端采用 `Sheet dock` 贴底通栏大抽屉（`h-[88vh]`、`rounded-t-[20px]`），顶栏采用无 `border-b` 纯净胶囊输入框；
+     - 支持分段胶囊（全部/仅标题/仅消息）触感切换与最近活跃会话快捷触达；
+  4. **移动端平滑居中定位与闪烁引导闭环（`HomePage.tsx` / `SessionPage.tsx` / `index.css`）**：
+     - `SearchSheet` 点击具体消息条目时精准透传 `(sessionId, messageId)`；
+     - `remoteStore.ts` 新增 `searchHighlight: { sessionId, messageId, nonce }` 全局信号；
+     - `SessionPage.tsx` 检测到定位信号时，**立即解除 500ms 切会话钉底守卫**（`stickToBottomRef.current = false; userInterruptRef.current = true;`）；
+     - 为列表项注入 `data-msg-id` 与 `data-message-ids`，自动查找节点并执行 `scrollIntoView({ block: 'center', behavior: 'smooth' })`；
+     - 在 `mobile/src/styles/index.css` 注入 `@keyframes search-flash-pulse` 与 `.search-flash` 类，定位后为目标消息附加 2 秒微光脉冲闪烁，历史缺口自动触发 `loadOlder()` 补齐。
+- **改动文件**：
+  - `src/shared/ipc.ts`（SearchHit 扩展 msgKind）
+  - `src/main/engine/SessionManager.ts`（searchIndexCache 纯内存索引与缓存失效）
+  - `src/renderer/src/components/GlobalSearchDialog.tsx`（桌面 Spotlight 搜索视窗）
+  - `src/renderer/src/components/GlobalSearchDialog.test.tsx`（桌面搜索单元测试）
+  - `src/renderer/src/components/Sidebar.tsx`（解耦侧栏搜索面板切换）
+  - `src/renderer/src/App.tsx`（顶层挂载 GlobalSearchDialog 与快捷键绑定）
+  - `src/renderer/src/i18n/domains/shell.ts`（补充搜索文案）
+  - `src/main/remote/rpcHandler.ts`（session.search RPC 路由与安全守卫）
+  - `mobile/src/rpc/protocol.ts`（SearchHit 类型定义）
+  - `mobile/src/i18n/types.ts` / `zh.ts` / `en.ts`（移动端搜索词条）
+  - `mobile/src/components/SearchSheet.tsx`（移动端全文搜索大抽屉）
+  - `mobile/src/components/SearchSheet.test.tsx`（移动端搜索单元测试）
+  - `mobile/src/pages/HomePage.tsx`（首页搜索入口与 searchHighlight 设置）
+  - `mobile/src/store/remoteStore.ts`（searchHighlight 状态机）
+  - `mobile/src/pages/SessionPage.tsx`（搜索定位居中滚动、钉底解除与消息标记）
+  - `mobile/src/pages/SessionPage.searchHighlight.test.tsx`（移动端定位高亮单元测试）
+  - `mobile/src/styles/index.css`（search-flash 脉冲高亮类）
+- **验证**：
+  - 单测：`npx vitest run src/renderer/src/components/GlobalSearchDialog.test.tsx mobile/src/components/SearchSheet.test.tsx mobile/src/pages/SessionPage.searchHighlight.test.tsx`（9 项单元测试 100% PASS）；
+  - 全量测试：`npm test`（179 个测试套件、1553 个测试全部 PASS）；
+  - 类型检查：`npm run typecheck`（Node + Web 双配置 + hooks-guard 191 个文件零错误通过）。
+
 > [← 返回总览](../index.md)

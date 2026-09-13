@@ -369,11 +369,6 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.webShortcut, wrapped);
     return () => ipcRenderer.removeListener(IPC.webShortcut, wrapped);
   },
-  onWebPanelRequest: (listener) => {
-    const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string }): void => listener(evt);
-    ipcRenderer.on(IPC.webPanelRequest, wrapped);
-    return () => ipcRenderer.removeListener(IPC.webPanelRequest, wrapped);
-  },
   compatAuditGet: () => ipcRenderer.invoke(IPC.compatAuditGet),
   onCompatAudit: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, snap: CompatAuditSnapshot): void => listener(snap);

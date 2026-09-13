@@ -96,8 +96,8 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   return (
     <Section title={t('visionSection')}>
       <div className="space-y-3">
-        <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-          <div>
+        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t('visionEnabledLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('visionEnabledHint')}</div>
           </div>
@@ -112,7 +112,7 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
             className="flex items-baseline gap-1.5 self-center rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
           >
             {testState === 'running' ? (
-              <BrandSpinner size={14} className="self-center" />
+              <BrandSpinner size={14} color="#fff" className="self-center" />
             ) : (
               <Zap size={14} className="self-center" />
             )}
@@ -256,8 +256,8 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
             <span className="mt-1 block text-[11px] text-ink-faint">{t('visionPromptHint')}</span>
           </label>
 
-          <div className="flex items-center justify-between sm:col-span-2">
-            <div>
+          <div className="flex items-center justify-between gap-6 sm:col-span-2">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('visionQueryConditioned')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('visionQueryConditionedHint')}</div>
             </div>
@@ -480,7 +480,7 @@ function VisionModelPicker({
               <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain py-1">
                 {!catalogReady && (
                   <div className="flex items-center gap-2 px-3 py-2 text-[12px] text-ink-faint">
-                    <BrandSpinner size={12} />
+                    <BrandSpinner size={12} color="var(--accent)" />
                     {t('visionModelsLoading')}
                   </div>
                 )}

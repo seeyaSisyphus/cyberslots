@@ -297,6 +297,11 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
       patch.engineTurnTimeoutMin = Math.max(0, Math.min(720, Math.round(p.engineTurnTimeoutMin)));
     }
   }
+  if (p.cronParallelConcurrency !== undefined) {
+    if (typeof p.cronParallelConcurrency === 'number' && Number.isFinite(p.cronParallelConcurrency)) {
+      patch.cronParallelConcurrency = Math.max(1, Math.min(20, Math.round(p.cronParallelConcurrency)));
+    }
+  }
 
   // 手机端首选主题/语言存在 settings.remote 下：整对象合并写回（sanitizeRemoteSettings
   //  保留 hostSecretEncrypted/devices 等既有字段，不会因这次写丢配对信息）。
@@ -1489,13 +1494,19 @@ export class RpcHandler {
     if (!patch) throw new RemoteError(-32602, 'invalid_params');
     const next = this.deps.settings.set(patch);
     if (patch.language !== undefined) setMainLang(next.language);
-    const projected = toPublicSettings(next);
-    // 变更广播（桌面 + 在线手机端）：桌面渲染层 settings 此前只在初始化 / 自身写入时
-    //  刷新，拿着旧快照下次写回会把手机端刚改的 engineDefaults 整表覆盖；手机端也靠它
-    //  实时跟进桌面侧改动，不必等重连或回到前台才对齐。
+    this.broadcastSettings(next);
+    return toPublicSettings(next);
+  }
+
+  /** 主进程侧 settings 落库后的统一广播出口（桌面渲染层 + 在线手机端）。
+   *  桌面渲染层的 settings 快照只在初始化 / 自身写入时刷新，主进程直写的变更
+   *  （典型：手机端建命名工作区 / 会话工作区重绑自动建实体）不推就会让渲染层
+   *  拿着旧快照渲染 —— 侧栏 groupSessions 的 wsIds 匹配不上新 workspaceId，
+   *  会话被降级按 cwd 归进「Projects」，工作区自定义名字随之消失；手机端同样
+   *  会拿着旧快照继续渲染 / 回写。 */
+  private broadcastSettings(next: AppSettings): void {
     this.deps.onSettingsChanged?.(next);
-    this.deps.service.push('settings.updated', projected);
-    return projected;
+    this.deps.service.push('settings.updated', toPublicSettings(next));
   }
 
 
@@ -1618,10 +1629,11 @@ export class RpcHandler {
       // 手机端只能操作可见会话的绑定任务；归档/隐藏会话由 CronService 兜底。
       requireRemoteSession(this.deps.sessions, sessionId);
     }
-    // 多目标绑定白名单：非空 string 数组、去重、上限 50（存在性/可见性由
-    // CronService 运行时兜底，run 内按 item 记 skipped）。
+    // 多目标绑定白名单：非空 string 数组、去重（绑定总数不设限——机器负载由
+    // 并行派发并发窗口保护；存在性/可见性由 CronService 运行时兜底，run 内按
+    //  item 记 skipped）。
     const sessionIds = Array.isArray(p.sessionIds)
-      ? [...new Set(p.sessionIds.filter((x): x is string => typeof x === 'string' && !!x.trim()))].slice(0, 50)
+      ? [...new Set(p.sessionIds.filter((x): x is string => typeof x === 'string' && !!x.trim()))]
       : undefined;
     const switchEngine =
       typeof p.switchEngine === 'string' && (REMOTE_ENGINE_IDS as string[]).includes(p.switchEngine)
@@ -2322,9 +2334,13 @@ export class RpcHandler {
       if (path.includes('\0')) throw new RemoteError(-32602, 'invalid_params: folders[]');
       return path;
     });
+    const before = this.deps.settings.get();
     try {
       const r = await this.deps.sessions.workspaceCreate({ name, folders });
       log.info(SCOPE, 'workspace created via remote', { workspaceId: r.workspace.id, reused: r.reused, folderCount: r.workspace.folders.length });
+      // 新实体落库 → 立刻广播设置快照：桌面侧栏必须当场拿到新 workspaceId，
+      // 否则手机端建的会话因 wsIds 匹配不上被降级归进 Projects、自定义名字消失。
+      if (r.settings !== before) this.broadcastSettings(r.settings);
       return {
         workspace: { id: r.workspace.id, name: r.workspace.name, folderCount: r.workspace.folders.length },
         reused: r.reused,
@@ -2558,9 +2574,13 @@ export class RpcHandler {
     }
     const activeCwd = typeof params.activeCwd === 'string' && params.activeCwd.trim() ? params.activeCwd.trim().slice(0, 1024) : undefined;
     const workspaceId = typeof params.workspaceId === 'string' && params.workspaceId ? params.workspaceId.slice(0, 128) : undefined;
+    const before = this.deps.settings.get();
     try {
       const r = await this.deps.sessions.sessionWorkspaceUpdate({ sessionId: meta.id, ...(members !== undefined ? { members } : {}), ...(activeCwd ? { activeCwd } : {}), ...(workspaceId ? { workspaceId } : {}) });
       log.info(SCOPE, 'session workspace updated via remote', { sessionId: meta.id, ambiguous: !!r.ambiguous, untrusted: !!r.untrusted });
+      // 目录集合变更可能新落一个工作区实体（指纹未命中）→ 与 workspace.create 同口径
+      // 广播，让桌面侧栏 / 其它手机端立刻拿到新实体（否则同样被降级成项目分组）。
+      if (r.settings !== before) this.broadcastSettings(r.settings);
       return {
         meta: toSafeMeta(r.meta),
         ...(r.ambiguous ? { ambiguous: r.ambiguous.map((w) => ({ id: w.id, name: w.name, folderCount: w.folders.length })) } : {}),

@@ -130,6 +130,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
     'browserNavWhitelist', 'browserDevtoolsWhitelist', 'computerUseLabel', 'computerUseModeLabel',
+    'controlGlowLabel', 'controlGlowHint',
     'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeEveryday', 'browserUseModeBuiltin',
   ],
   'tool-webbrowser': [
@@ -941,8 +942,8 @@ function PermissionsPane({ settings, commit }: PaneProps): JSX.Element {
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPermModeHint')}</p>
       </Section>
       <Section title={t('workspaceTrustSection')}>
-        <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-          <div>
+        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t('workspaceAutoTrustLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('workspaceAutoTrustHint')}</div>
           </div>
@@ -1037,12 +1038,12 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
     <div className="space-y-7">
       <Section title={t('browserUseSection')}>
         <div className="space-y-3">
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('browserUseLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
             </div>
-              <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
+            <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
@@ -1065,8 +1066,8 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
           </div>
             {bu.mode === 'builtin' && (
               <>
-                <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-                  <div>
+                <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+                  <div className="min-w-0 flex-1">
                     <div className="text-ui font-medium">{t('browserUseAgentTabsLabel')}</div>
                     <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseAgentTabsHint')}</div>
                   </div>
@@ -1087,12 +1088,12 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
                 </div>
               </>
             )}
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('browserUseWarmStartLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseWarmStartHint')}</div>
             </div>
-              <Toggle checked={settings.browserUse.warmStart} onChange={(v) => commit({ browserUse: { ...settings.browserUse, warmStart: v } })} />
+            <Toggle checked={settings.browserUse.warmStart} onChange={(v) => commit({ browserUse: { ...settings.browserUse, warmStart: v } })} />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
@@ -1116,8 +1117,8 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
             />
           </div>
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('computerUseLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
             </div>
@@ -1137,6 +1138,31 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             {settings.computerUseMode === 'background' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('computerUseModeBgHint')}</p>
             )}
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('controlGlowLabel')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('controlGlowHint')}</div>
+            <select
+              value={settings.controlGlow === 'off' || settings.controlGlow === 'browser' || settings.controlGlow === 'computer' ? settings.controlGlow : 'both'}
+              onChange={(e) =>
+                commit({
+                  controlGlow:
+                    e.target.value === 'off'
+                      ? 'off'
+                      : e.target.value === 'browser'
+                        ? 'browser'
+                        : e.target.value === 'computer'
+                          ? 'computer'
+                          : 'both',
+                })
+              }
+              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="both">{t('controlGlowBoth')}</option>
+              <option value="browser">{t('controlGlowBrowser')}</option>
+              <option value="computer">{t('controlGlowComputer')}</option>
+              <option value="off">{t('controlGlowOff')}</option>
+            </select>
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
@@ -1704,7 +1730,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
         {/* 新增弹窗（见下方 portal）；这里不再行内渲染 */}
         {table === null ? (
           <div className="flex items-center gap-2 px-4 py-4 text-ui text-ink-faint">
-            <BrandSpinner size={13} /> …
+            <BrandSpinner size={13} color="var(--accent)" /> …
           </div>
         ) : sorted.length === 0 ? (
           <div className="px-4 py-4 text-ui text-ink-faint">—</div>
@@ -2395,7 +2421,7 @@ function DataDirCard(): JSX.Element {
           disabled={busy}
           className="shrink-0 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
         >
-          {busy ? <BrandSpinner size={12} /> : t('dataDirPick')}
+          {busy ? <BrandSpinner size={12} color="var(--accent)" /> : t('dataDirPick')}
         </button>
         <button
           onClick={() => void beginSwitch('')}
@@ -2449,7 +2475,7 @@ function DataDirCard(): JSX.Element {
                     disabled={removing}
                     className="flex items-center gap-2 rounded-lg bg-err px-3 py-1.5 text-[12px] font-medium text-white transition hover:opacity-90 disabled:opacity-50"
                   >
-                    {removing ? <BrandSpinner size={12} /> : <Trash2 size={13} className="self-center" />}
+                    {removing ? <BrandSpinner size={12} color="#fff" /> : <Trash2 size={13} className="self-center" />}
                     {t('dataDirMigrateDoneRemove')}
                   </button>
                 </div>
@@ -2493,7 +2519,7 @@ function DataDirCard(): JSX.Element {
                   <div className="mt-4">
                     <div className="flex items-baseline gap-2">
                       <span className="flex items-center gap-1.5 text-[12.5px] font-medium text-ink">
-                        <BrandSpinner size={13} />
+                        <BrandSpinner size={13} color="var(--accent)" />
                         {t('dataDirMigrating')}
                       </span>
                       <span className="flex-1" />
@@ -2638,7 +2664,7 @@ function StorageUsageCard(): JSX.Element {
         <span className="flex-1" />
         {scanning && (
           <span className="self-center">
-            <BrandSpinner size={12} />
+            <BrandSpinner size={12} color="var(--accent)" />
           </span>
         )}
         <button onClick={() => load(true)} disabled={scanning || acting !== null} className={actionBtn}>
@@ -2648,7 +2674,7 @@ function StorageUsageCard(): JSX.Element {
       <div className="mb-2 text-[11px] leading-5 text-ink-faint">{t('storageUsageHint')}</div>
       {!usage && scanning && (
         <div className="flex items-center gap-2 py-1.5 text-[11px] text-ink-faint">
-          <BrandSpinner size={12} /> {t('storageScanning')}
+          <BrandSpinner size={12} color="var(--accent)" /> {t('storageScanning')}
         </div>
       )}
       {usage && usage.total > 0 && (
@@ -2677,10 +2703,10 @@ function StorageUsageCard(): JSX.Element {
                 {c.id === 'shadow' && (
                   <span className="flex shrink-0 items-center gap-1.5 self-center">
                     <button onClick={() => void run('clean')} disabled={acting !== null} className={actionBtn}>
-                      {acting === 'clean' ? <BrandSpinner size={11} /> : t('storageShadowClean')}
+                      {acting === 'clean' ? <BrandSpinner size={11} color="var(--accent)" /> : t('storageShadowClean')}
                     </button>
                     <button onClick={() => void run('gc')} disabled={acting !== null} className={actionBtn}>
-                      {acting === 'gc' ? <BrandSpinner size={11} /> : t('storageShadowGc')}
+                      {acting === 'gc' ? <BrandSpinner size={11} color="var(--accent)" /> : t('storageShadowGc')}
                     </button>
                   </span>
                 )}
@@ -2815,7 +2841,7 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
                   <span className="block truncate text-[11px] leading-5 text-ink-faint">{t(engineHintKey(id))}</span>
                 </span>
                 {installed === undefined ? (
-                  <BrandSpinner size={12} />
+                  <BrandSpinner size={12} color="var(--accent)" />
                 ) : (
                   <span className={`shrink-0 rounded-md px-1.5 text-[10px] ${installed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'}`}>
                     {installed ? `${t('setInstalled')}${version ? ` ${version}` : ''}` : t('engineNotInstalled')}
@@ -2928,7 +2954,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         <FileLock2 size={15} className="mt-0.5 shrink-0 text-ink-faint" />
         <p className="text-[12px] leading-5 text-ink-faint">{t('modelsReadonlyHint')}</p>
         <button title={t('cfgReload')} onClick={() => reload(true)} disabled={reloadBusy} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:hover:bg-transparent">
-          {reloadBusy ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+          {reloadBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
         </button>
       </div>
 
@@ -3258,7 +3284,7 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
               disabled={catalogBusy}
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
             >
-              {catalogBusy && <BrandSpinner size={12} />}
+              {catalogBusy && <BrandSpinner size={12} color="var(--accent)" />}
               {t('ocLoadModels')}
             </button>
           )}
@@ -3330,7 +3356,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
                     disabled={catalogBusy}
                     className="inline-flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10.5px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
                   >
-                    {catalogBusy && <BrandSpinner size={11} />}
+                    {catalogBusy && <BrandSpinner size={11} color="var(--accent)" />}
                     {t('ompRefetch')}
                   </button>
                 </div>
@@ -3343,7 +3369,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
               disabled={catalogBusy}
               className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover disabled:cursor-default disabled:hover:bg-transparent"
             >
-              {catalogBusy && <BrandSpinner size={12} />}
+              {catalogBusy && <BrandSpinner size={12} color="var(--accent)" />}
               {t('ompLoadCatalog')}
             </button>
           )}
@@ -3474,8 +3500,8 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
         </span>
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">{t('dshHint')}</div>
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <div>
+      <div className="mb-3 flex items-center justify-between gap-6">
+        <div className="min-w-0 flex-1">
           <div className="text-ui font-medium">{t('dshEnableLabel')}</div>
           <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('dshEnableHint')}</div>
         </div>
@@ -3706,7 +3732,7 @@ function AntigravityAccountsCard(): JSX.Element {
           onClick={() => loadQuota(true)}
           className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
-          {quotaBusy ? <BrandSpinner size={13} /> : <RefreshCw size={13} />}
+          {quotaBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
         </button>
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">
@@ -4408,8 +4434,8 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
   return (
     <div className="space-y-8">
       <Section title={t('raceLineup')}>
-        <label className="flex cursor-pointer select-none items-center justify-between">
-          <div>
+        <label className="flex cursor-pointer select-none items-center justify-between gap-6">
+          <div className="min-w-0 flex-1">
             <div className="text-body">{t('raceEnableCDefault')}</div>
             <div className="mt-0.5 text-[12px] text-ink-faint">{t('raceEnableCHint')}</div>
           </div>
@@ -4609,8 +4635,8 @@ function NotificationsPane({ settings, commit }: PaneProps): JSX.Element {
   return (
     <div className="space-y-3">
       {rows.map((r) => (
-        <div key={r.key} className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-          <div>
+        <div key={r.key} className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t(r.label)}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t(r.hint)}</div>
           </div>

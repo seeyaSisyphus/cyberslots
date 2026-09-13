@@ -33,8 +33,10 @@ const TICK_MS = 20_000;
 const RUNS_CAP = 50;
 /** 串行模式等待目标会话空闲的绝对上限。 */
 const IDLE_WAIT_TIMEOUT_MS = 60 * 60 * 1000;
-/** 会话绑定数上限（与远程 RPC 白名单同口径）。 */
-const MAX_BOUND_SESSIONS = 50;
+/** 并行派发并发窗口的缺省值与可调范围（settings.cronParallelConcurrency 覆盖缺省）。 */
+const PARALLEL_CONCURRENCY_DEFAULT = 5;
+const PARALLEL_CONCURRENCY_MIN = 1;
+const PARALLEL_CONCURRENCY_MAX = 20;
 
 /** 进行中 run 的内存控制器：取消标记随进程存活，不落盘（重启后 zombie run
  *  在加载时按中断 reconciled）。 */
@@ -43,6 +45,8 @@ interface RunController {
   canceled: boolean;
   /** 取消真正生效过（有 item 因此被记 canceled）——run 收尾据此记 'canceled'。 */
   canceledByUser: boolean;
+  /** stopOnError 已中止后续派发——执行中新追加的 pending 项同样不再派发。 */
+  aborted: boolean;
 }
 
 /** rail 批量迁移结果（applied = 已处理；skipped = 未处理 + 原因）。 */
@@ -62,6 +66,8 @@ export class CronService {
   private readonly running = new Set<string>();
   private readonly changeListeners = new Set<() => void>();
   private readonly runsListeners = new Set<() => void>();
+  /** 启动时自愈出的中断 run 摘要（start() 阶段补发通知后清空）。 */
+  private interruptedRuns: { taskId: string; done: number; total: number; sessionId?: string }[] = [];
 
   constructor(
     private readonly sessions: SessionManager,
@@ -119,6 +125,7 @@ export class CronService {
   start(): void {
     this.timer = setInterval(() => this.tick(), TICK_MS);
     this.timer.unref();
+    this.notifyInterruptedRuns();
   }
 
   stop(): void {
@@ -165,8 +172,9 @@ export class CronService {
       stopOnError: task.stopOnError === true ? true : undefined,
       switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
     };
-    // 多目标绑定归一：合并去重 + 上限后按规范布局回写（sessionId 首位）。
-    this.setBoundSessions(normalized, this.boundSessionIds(task).slice(0, MAX_BOUND_SESSIONS));
+    // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。绑定总数
+    // 不设限（串行/并行均不限）——机器负载由并行派发并发窗口保护。
+    this.setBoundSessions(normalized, this.boundSessionIds(task));
     // 已归档会话的定时任务不允许打开调度开关：无论 UI 传入什么，主进程一律
     // 强制 enabled=false（批量任务仅当全部绑定会话都归档；部分归档照常）。
     // 保留原 pausedByArchive 标记 —— 还原归档时只恢复原本因归档而暂停的
@@ -178,12 +186,20 @@ export class CronService {
     const attachments = this.materializeAttachments(normalized.id, normalized.attachments);
     normalized.attachments = attachments.length ? attachments : undefined;
     const idx = this.tasks.findIndex((t) => t.id === normalized.id);
+    const prev = idx >= 0 ? this.tasks[idx] : undefined;
     if (idx >= 0) this.tasks[idx] = normalized;
     else this.tasks.push({ ...normalized, createdAt: Date.now() });
+    // 执行中编辑的目标集实时对账（仅目标增删同步当前 run，其余配置下次生效）。
+    this.reconcileRunningRunTargets(prev, normalized);
     return normalized;
   }
 
   delete(id: string): CronTask[] {
+    // 执行中删除：先停掉进行中 run 的后续派发（在途回合不杀），台账收尾由
+    // finalizeRun 防御处理（任务已不存在 → 只结状态，不回写字段、不发通知）。
+    const running = this.runs.find((r) => r.taskId === id && r.status === 'running');
+    const runningCtl = running ? this.runControllers.get(running.id) : undefined;
+    if (runningCtl) runningCtl.canceled = true;
     this.tasks = this.tasks.filter((t) => t.id !== id);
     this.persist();
     // 级联删该任务的运行台账（对账随任务生命周期走，不留孤儿记录）。
@@ -202,6 +218,49 @@ export class CronService {
       log.warn('cron', 'failed to remove task attachment dir', { taskId: id }, err);
     }
     return this.list();
+  }
+
+  /**
+   * 执行中编辑的目标集实时对账：仅目标增删同步到进行中的 run——新增目标追加
+   * 为 pending（串行轮到即跑 / 并行下一轮 drain 捞起，总数经 runsChanged 实时
+   * 同步双端）；被移除目标的 pending 项记 canceled，在途项继续（已发消息不可
+   * 撤回）。其余配置（prompt/引擎/串并行/失败策略）改动不影响当前 run——run
+   * 内派发读的是起跑时的任务快照，下次触发生效。
+   * 去重按 item 当前 sessionId 与 originSessionId 双重比对：fork 换绑后绑定里
+   * 已是新 id，防止把 fork 前的原会话重复追加。
+   */
+  private reconcileRunningRunTargets(prev: CronTask | undefined, next: CronTask): void {
+    if (!prev) return;
+    const runRec = this.runs.find((r) => r.taskId === next.id && r.status === 'running');
+    // 控制器在 run 收尾 finally 里先行摘除——以其存在为「仍可追加」的硬闸门，
+    // 彻底关闭 drain 结束与 finalize 之间的竞态窗口。
+    if (!runRec || !this.runControllers.has(runRec.id)) return;
+    const prevIds = new Set(this.boundSessionIds(prev));
+    const nextIds = this.boundSessionIds(next);
+    const nextSet = new Set(nextIds);
+    let touched = false;
+    for (const item of runRec.items) {
+      if (item.status !== 'pending' || nextSet.has(item.sessionId)) continue;
+      item.status = 'canceled';
+      item.error = L('已从任务移除', 'Removed from task');
+      item.endedAt = Date.now();
+      touched = true;
+    }
+    const known = new Set<string>();
+    for (const i of runRec.items) {
+      known.add(i.sessionId);
+      if (i.originSessionId) known.add(i.originSessionId);
+    }
+    for (const id of nextIds) {
+      if (prevIds.has(id) || known.has(id)) continue;
+      runRec.items.push({ sessionId: id, status: 'pending' });
+      known.add(id);
+      touched = true;
+    }
+    if (touched) {
+      log.info('cron', 'running run targets reconciled', { taskId: next.id, runId: runRec.id, total: runRec.items.length });
+      this.persistRuns();
+    }
   }
 
   /** 源会话当前绑定任务的 id（rail 快照 / 候选实时判定共用）——多绑任务
@@ -545,7 +604,7 @@ export class CronService {
       status: 'running',
       items: targets.map((sessionId) => ({ sessionId, status: 'pending' as const })),
     };
-    const ctl: RunController = { canceled: false, canceledByUser: false };
+    const ctl: RunController = { canceled: false, canceledByUser: false, aborted: false };
     this.runControllers.set(runRec.id, ctl);
     this.runs.unshift(runRec);
     if (this.runs.length > RUNS_CAP) this.runs.length = RUNS_CAP;
@@ -581,14 +640,53 @@ export class CronService {
     });
   }
 
-  /** 并行：所有 item 立即进入派发（沿用单绑逻辑：空闲直发，busy 排队）。 */
+  /** 并行：所有 item 立即进入派发竞争（沿用单绑逻辑：空闲直发，busy 排队），
+   *  真实并发由全局信号量窗口收口（acquireParallelSlot）。
+   *  drain 循环而非一次 Promise.all——执行中经对账追加的 pending 项在下一轮
+   *  捞起（首轮 map 是快照，覆盖不到后到的项）；Node 单线程微任务链保证
+   *  drain 结束到 finalize 之间不会插入对账（upsert 走 IPC 宏任务）。 */
   private async runItemsParallel(
     task: CronTask,
     runRec: CronRun,
     ctl: RunController,
     ensureEngineUsable: () => Promise<boolean>,
   ): Promise<void> {
-    await Promise.all(runRec.items.map((item) => this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable)));
+    for (;;) {
+      const pending = runRec.items.filter((i) => isPending(i));
+      if (pending.length === 0) return;
+      await Promise.all(pending.map((item) => this.runItemParallel(task, runRec, item, ctl, ensureEngineUsable)));
+    }
+  }
+
+  /** 并行派发全局信号量：所有并行 run 共享同一组槽位（单服务单例），同时在途
+   *  目标数 = settings.cronParallelConcurrency（缺省 5，1–20）。每个在途目标 =
+   *  一个引擎进程 + 一条流式连接，全量并发对本机内存与 provider 限速都不现实；
+   *  窗口即机器保护，绑定总数因此不设限。等槽的 item 保持 pending 不伪造进度。 */
+  private parallelInFlight = 0;
+  private parallelWaiters: Array<() => void> = [];
+
+  private effectiveParallelConcurrency(): number {
+    const n = Number(this.settings.get().cronParallelConcurrency);
+    if (!Number.isFinite(n)) return PARALLEL_CONCURRENCY_DEFAULT;
+    return Math.min(PARALLEL_CONCURRENCY_MAX, Math.max(PARALLEL_CONCURRENCY_MIN, Math.round(n)));
+  }
+
+  private async acquireParallelSlot(): Promise<void> {
+    if (this.parallelInFlight < this.effectiveParallelConcurrency()) {
+      this.parallelInFlight += 1;
+      return;
+    }
+    await new Promise<void>((resolve) => this.parallelWaiters.push(resolve));
+  }
+
+  private releaseParallelSlot(): void {
+    this.parallelInFlight -= 1;
+    const next = this.parallelWaiters.shift();
+    if (next) {
+      // 名额直接过继给被唤醒者（递增在其恢复前完成，杜绝第三者插队抢槽）。
+      this.parallelInFlight += 1;
+      next();
+    }
   }
 
   private async runItemParallel(
@@ -598,6 +696,7 @@ export class CronService {
     ctl: RunController,
     ensureEngineUsable: () => Promise<boolean>,
   ): Promise<void> {
+    await this.acquireParallelSlot();
     try {
       if (ctl.canceled) {
         ctl.canceledByUser = true;
@@ -635,6 +734,8 @@ export class CronService {
       await this.dispatchToSession(task, runRec, item);
     } catch (err) {
       this.setItem(runRec, item, 'error', { error: errMsg(err) });
+    } finally {
+      this.releaseParallelSlot();
     }
   }
 
@@ -655,6 +756,11 @@ export class CronService {
       if (ctl.canceled) {
         ctl.canceledByUser = true;
         this.setItem(runRec, item, 'canceled', { error: L('已取消', 'Canceled') });
+        continue;
+      }
+      // stopOnError 已中止：对账后到的 pending 项同口径不再派发。
+      if (ctl.aborted) {
+        this.setItem(runRec, item, 'canceled', { error: L('前序目标失败，已中止', 'Aborted after an earlier target failed') });
         continue;
       }
       try {
@@ -684,13 +790,13 @@ export class CronService {
         }
         if (wait === 'timeout') {
           this.setItem(runRec, item, 'error', { error: L('等待会话空闲超时', 'Timed out waiting for the session to become idle') });
-          if (task.stopOnError) this.cancelRemaining(runRec);
+          if (task.stopOnError) this.cancelRemaining(runRec, ctl);
           continue;
         }
         // lazy fork：目标引擎与 switchEngine 不同此刻才切（空白会话原地换引擎
         // = 同 id，绑定无需替换）。
         if (task.switchEngine && !(await this.switchTargetEngine(task, runRec, item, ensureEngineUsable))) {
-          if (task.stopOnError && item.status === 'error') this.cancelRemaining(runRec);
+          if (task.stopOnError && item.status === 'error') this.cancelRemaining(runRec, ctl);
           continue;
         }
         // 等待/fork 期间用户可能已取消 —— 派发前复查（不覆盖已记的 canceled；
@@ -704,7 +810,7 @@ export class CronService {
       } catch (err) {
         this.setItem(runRec, item, 'error', { error: errMsg(err) });
       }
-      if (item.status === 'error' && task.stopOnError) this.cancelRemaining(runRec);
+      if (item.status === 'error' && task.stopOnError) this.cancelRemaining(runRec, ctl);
     }
   }
 
@@ -733,13 +839,25 @@ export class CronService {
       this.setItem(runRec, item, 'skipped', { error: L('会话已删除', 'Session deleted') });
       return false;
     }
-    if (meta.engine === target) return true;
+    if (meta.engine === target) {
+      if (task.modelId && meta.modelId !== task.modelId) {
+        try {
+          await this.sessions.setModel(item.sessionId, task.modelId);
+        } catch (err) {
+          log.warn('cron', 'failed to set model on existing session', { sessionId: item.sessionId, modelId: task.modelId, err });
+        }
+      }
+      return true;
+    }
     if (!(await ensureEngineUsable())) {
       this.setItem(runRec, item, 'error', { error: L(`引擎不可用：${ENGINE_LABELS[target]}`, `Engine unavailable: ${ENGINE_LABELS[target]}`) });
       return false;
     }
     try {
-      const created = await this.sessions.forkToEngine(item.sessionId, target);
+      const created = await this.sessions.forkToEngine(item.sessionId, target, {
+        modelId: task.modelId || undefined,
+        effort: task.effort || undefined,
+      });
       if (created.id !== item.sessionId) {
         const from = item.sessionId;
         item.originSessionId = from;
@@ -834,7 +952,10 @@ export class CronService {
 
   /** stopOnError 中止：剩余 pending 记 canceled（非用户取消 —— run 收尾按
    *  成功/失败分布计 partial/error，不计 canceledByUser）。 */
-  private cancelRemaining(runRec: CronRun): void {
+  /** stopOnError 中止后续：现有 pending 全部记 canceled，并置 aborted 标记——
+   *  执行中经对账后到的 pending 项同样不再派发（串行循环逐 item 检查）。 */
+  private cancelRemaining(runRec: CronRun, ctl: RunController): void {
+    ctl.aborted = true;
     for (const rest of runRec.items) {
       if (rest.status === 'pending') {
         this.setItem(runRec, rest, 'canceled', { error: L('前序目标失败，已中止', 'Aborted after an earlier target failed') });
@@ -864,6 +985,11 @@ export class CronService {
     else if (doneCount > 0) runRec.status = 'partial';
     else runRec.status = 'error';
     runRec.endedAt = Date.now();
+    // 任务已在执行中删除：只结台账状态，不回写任务字段、不发通知。
+    if (!this.tasks.some((t) => t.id === task.id)) {
+      this.persistRuns();
+      return;
+    }
     const cur = this.current(task);
     cur.lastResult = runRec.status === 'done' ? 'ok' : 'error';
     cur.lastSessionId = (items.find((i) => i.status === 'done') ?? items[0])?.sessionId;
@@ -1128,7 +1254,8 @@ export class CronService {
   }
 
   /** 台账加载：zombie 自愈 —— 上次退出时仍 running 的 run（在途回合随进程
-   *  消失，不可能再收尾）按中断记 error，非终态 item 一并记 error。 */
+   *  消失，不可能再收尾）按中断记 error，非终态 item 一并记 error。中断信息
+   *  暂存 interruptedRuns，由 start() 阶段发通知（构造函数期通知中心未就绪）。 */
   private loadRuns(): void {
     try {
       if (!existsSync(this.runsFile)) return;
@@ -1144,7 +1271,15 @@ export class CronService {
           }
         }
         runRec.status = 'error';
+        runRec.interrupted = true;
         runRec.endedAt = Date.now();
+        const done = runRec.items.filter((i) => i.status === 'done').length;
+        this.interruptedRuns.push({
+          taskId: runRec.taskId,
+          done,
+          total: runRec.items.length,
+          sessionId: (runRec.items.find((i) => i.status === 'done') ?? runRec.items[0])?.sessionId,
+        });
         reconciled++;
       }
       this.runs = parsed.slice(0, RUNS_CAP);
@@ -1154,6 +1289,26 @@ export class CronService {
       }
     } catch (err) {
       log.error('cron', 'runs load failed', { file: this.runsFile }, err);
+    }
+  }
+
+  /** 启动后补发「运行被退出中断」通知：批量任务常在后台长跑，用户重开程序
+   *  需要知道那次运行停在了哪（已完成 N/M，其余标记中断）。 */
+  private notifyInterruptedRuns(): void {
+    if (!this.interruptedRuns.length) return;
+    const interrupted = this.interruptedRuns.splice(0);
+    if (!this.settings.get().notifications.error) return;
+    for (const z of interrupted) {
+      const task = this.tasks.find((t) => t.id === z.taskId);
+      this.notify(
+        L(`定时任务被中断：${task?.name ?? z.taskId}`, `Scheduled task interrupted: ${task?.name ?? z.taskId}`),
+        L(
+          `程序退出时仍在运行：已完成 ${z.done}/${z.total}，其余 ${z.total - z.done} 项标记为中断。`,
+          `App exited mid-run: ${z.done}/${z.total} done; the other ${z.total - z.done} were marked interrupted.`,
+        ),
+        z.sessionId,
+        'error',
+      );
     }
   }
 }

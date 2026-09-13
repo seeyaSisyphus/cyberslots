@@ -160,6 +160,15 @@ body,
   -webkit-app-region: no-drag;
 }
 
+/* WCO 三键安全区（主窗 40px 标题条右侧）：titleBarOverlay 由系统绘制在网页之上、
+   不参与页面布局 —— 右侧内容必须自己让出三键区宽度，否则会被整块盖住（历史 bug：
+   通知中心铃铛在标题条最右，被三键完全遮挡，既不可见也不可点）。三键区宽 = 标题条
+   宽 100% - env(titlebar-area-width)（= 窗口宽），+8px 取内置浏览器页签条同款呼吸
+   间距；env 缺失（非 WCO 环境，回退 100%）时为 16px = 原 px-4 右内边距，不塌陷。 */
+.titlebar-right-inset {
+  padding-right: max(16px, calc(100% - env(titlebar-area-width, 100%) + 8px));
+}
+
 body {
   /* Windows 小字号 CJK 用灰阶 antialiased 时斜笔/点画阶梯感重；
      subpixel-antialiased（= -webkit-font-smoothing:auto）启用 ClearType

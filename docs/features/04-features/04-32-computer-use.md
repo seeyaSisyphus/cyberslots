@@ -5,7 +5,7 @@
 - **定位**：computer use 是 browser use 的桌面对称物——让引擎控制本机桌面（启动程序、点按钮、输文本、切窗口、截图验证）。Windows-only：非 win32 直接抛友好错误。与 browser use 共用：MCP 注入、分级审批闸口、写动作自验证、审计只记摘要不落正文。桌面侧特有的则是 UIA/SendInput 侧车 + desktopCapturer 现抓截图 + `write 会话独占`互斥。
 
 ## 宿主与侧车
-- `ComputerHost` 托管 C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（首次运行 csc.exe 编译进 `userData/computer-sidecar/`，源文件指纹未变则跳过；同 notify-sidecar 模式），UIA 树 / Invoke / focus + SendInput 输入注入。
+- `ComputerHost` 托管 C# UIA 侧车 `resources/computer-sidecar/DesktopSidecar.cs`（dist 打包期预编译随包分发 + PE 元数据/asInvoker 清单/图标嵌入，运行时校验 `sidecar.dist.json` 源码 sha1 匹配直接拷贝进 `userData/computer-sidecar/sidecar.exe` 免去本地编译以锁定全网稳定哈希，不匹配或缺失回退 csc.exe 动态编译；同 notify-sidecar 模式），UIA 树 / Invoke / focus + SendInput 输入注入。
 - 截图**不经侧车**：Electron `desktopCapturer` 主屏现抓 → toJPEG(75)、最长边 ≤1568px（预算见 `policy.ts` BUDGET）。
 - 上下文预算硬约束：截图 JPEG q75 ≤1568px、树文本 40000 字符上限、回执 200 字符截断；输入文本只记长度、日志/审批卡/历史均不落正文（防泄漏）。
 
@@ -115,3 +115,68 @@
 - `npm run typecheck` 双配置通过（`historySeed.ts` / `WebBrowserService.ts` 两处报错为仓库预存问题，git diff HEAD 确认本对话未碰）
 - `npx vitest run src/main/computer` 75/75 通过（policy 25 + ComputerService 44 + mcpServerScript 6，其中 bg 变体 4 例 + bg 路由 7 例为新增）
 - `node scripts/probe-computer-bg.mjs` ALL PASS —— 真实 csc 编译侧车 + 真实 notepad 端到端：capture_window b64 image 36756 字节非平凡、bg type 文本落盘（窗口标题变化作为客观证据）、bg click 回执含 `bg`、bg activate `mode:"no-activate"`、bg hotkey 回执含 `bg posted hotkey`
+
+## 2026-09-12 稳定性与容错加固（锁屏截屏硬拒 · 空帧重试 · 侧车看门狗 · 降档重编 · 日志节流，详见 §4.163）
+
+> 针对 `/browser-computer-errors` 线上错误扫描中暴露的截屏踩空帧、侧车单线程挂死不自愈、超限丢弃与刷屏问题进行系统性收口。
+
+### 1. Screenshot 锁屏守卫与空帧立即重试
+- **主屏取帧锁屏硬拒**：`ComputerService.ts` 主屏截图前先测 `isLocked()`；若会话处于锁屏状态直接返回友好错误「当前 Windows 会话处于锁屏状态，无法截取屏幕（锁屏画面不出主机，解锁后重试）」，不再走到 `desktopCapturer` 抓取 Winlogon 安全桌面导致空缩略图异常；带 `handle` 的窗口截图走侧车 `PrintWindow` 仍可工作，刻意放行。
+- **空帧立即重试**：`capturePrimaryThumbnail()` 遇到空缩略图时延时 250ms（`EMPTY_FRAME_RETRY_DELAY_MS`）重新枚举 `desktopCapturer.getSources` 一次，吸收显示器切换与驱动瞬态抖动，推流与写后验证同步受益。
+
+### 2. 侧车连续超时看门狗自愈
+- **死锁树杀重拉**：`ComputerHost.ts` 引入 `consecutiveTimeouts` 计数器与 `WATCHDOG_TIMEOUT_LIMIT = 3` 阈值；当侧车因剪贴板 OLE / SendKeys / UIA COM 跨进程调用陷入未响应导致请求连续 3 次超时时，立即调用 `killEngineTree` 树杀侧车进程，借由 `exitHook` 既有重拉机制完成重启自愈；任一响应到达即重置计数。
+
+### 3. 截屏超限双档降级重编与推流日志节流
+- **超限降档重编**：`captureScreenJpeg()` 超出 600k 字符预算后不再整张丢弃，先降为 q60 质量重编，仍超再降为 1024px 缩略图重编，全档仍超才丢弃，大幅改善高分屏复杂桌面截图成功率。
+- **推流日志节流**：连续取帧失败期仅记录首条 `log.warn`，恢复时记 `log.info`，消除 700ms 逐帧刷屏。
+
+详见独立模块文档 [04-163-browser-and-computer-stability-and-watchdog.md](04-163-browser-and-computer-stability-and-watchdog.md)。
+
+## 2026-09-13 侧车防杀软误报加固（PE 元数据与 asInvoker 清单嵌入 · 打包期预编译随包分发 · 源码 SHA1 指纹核验直接拷贝 · 全网同哈希免编译，功能设计遗漏与防护机制完善）
+
+> 针对用户反馈「computer use 写入 userData/computer-sidecar/sidecar.exe 被奇安信等杀毒软件报毒」的问题，从 **PE 元数据补齐、清单/图标嵌入、打包期预编译随包分发、稳定哈希信誉沉淀与运行时指纹对账直接拷贝** 五个维度彻底加固桌面侧车安全信誉架构。
+
+### 1. 问题背景与根因分析（判据：功能设计遗漏与防护机制收口）
+- **现象**：用户在开启或使用 computer use 时，本地杀毒软件（如奇安信、微软 Defender 启发式等）将 `%APPDATA%\CyberSlots\computer-sidecar\sidecar.exe` 识别报毒并告警阻断。
+- **根因**：
+  1. **裸 PE 启发式扣分重**：`DesktopSidecar.cs` 原先仅作为源码文件随包放置在 `resources/` 下，首次启动时主进程调用本地 `csc.exe` 进行纯裸编译——无 `AssemblyTitle`/`Company`/`Product`/`FileVersion` 版本资源，无 win32manifest 清单，无 win32icon 图标，直接触发杀软针对“无签名、无版本资源、动态在 AppData 落地生成并由父进程管道调起”的典型木马 PE 特征扣分；
+  2. **每次编译哈希动态随机（MVID 漂移）**：旧版 .NET Framework 自带的 `csc.exe` 每次编译均会在 PE 头部生成随机 GUID（MVID），导致每台机器、每个用户即便源码一模一样，编译出来的 `sidecar.exe` 二进制 SHA1 / SHA256 也全网各异。这使得全网无法沉淀该程序的安全信誉，且向杀毒软件厂商（如奇安信软申 softclaim 平台、微软 Defender portal）提交误报排除加白时无法全员受益；
+  3. **底层行为特征与 RAT 高度重合**：侧车核心职责即包含 `SendInput`/`SetCursorPos` 模拟键鼠输入、`PrintWindow` 窗口后台截屏、UI Automation 全局控件树遍历，天然落在安全软件行为监控的敏感情报面。
+
+### 2. 架构设计与落地细节
+
+#### ① PE 程序集元数据注入（`resources/computer-sidecar/DesktopSidecar.cs`）
+在 C# 源码头部补全标准程序集特性，消灭版本资源为空的扣分项：
+- `AssemblyTitle("CyberSlots Desktop Sidecar")`
+- `AssemblyProduct("CyberSlots")`
+- `AssemblyCompany("CyberSlots")`
+- `AssemblyVersion("0.1.0.0")`
+- `AssemblyFileVersion("0.1.0.0")`
+- `AssemblyCopyright("Copyright (c) CyberSlots contributors")`
+- **纯 ASCII 守卫**：版权与元数据全部采用纯 ASCII 英文，防止部分宿主环境使用旧版 csc 按本地 ANSI 代码页编译时产生中文字符乱码或编码异常。
+
+#### ② asInvoker 清单与品牌图标嵌入（`resources/computer-sidecar/sidecar.manifest` / `icon.ico`）
+- **应用程序清单**：新增 `sidecar.manifest`，显式声明 `requestedExecutionLevel level="asInvoker" uiAccess="false"`，告知操作系统和杀软该子进程仅以调用者普通权限运行、不申请管理员提权；
+- **严格维持 DPI-unaware 契约**：清单内**严禁**声明 `<dpiAware>` 或 `<dpiAwareness>`——侧车进程必须维持操作系统默认 DPI 虚拟化空间，确保其坐标与 Electron DIP 空间自洽（若被误设为 DPI-aware，在 125%/150% 缩放下将导致键鼠点击坐标发生倍数偏移）；
+- **编译参数集成**：`ComputerHost.ts` 动态编译参数追加 `/win32manifest` 与 `/win32icon:resources/icon.ico`（仅在文件真实存在时追加，文件缺失时优雅略过，绝不炸编译）。
+
+#### ③ 打包期预编译随包分发（`scripts/build-sidecar.mjs` / `scripts/dist.mjs`）
+- **构建阶段前置预编译**：新增独立编译脚本 `scripts/build-sidecar.mjs`，接入 `scripts/dist.mjs` 分发构建流水线；
+- **全网统一稳定哈希**：在构建打包机上统一调用 csc.exe 产出 `resources/computer-sidecar/sidecar.exe`，打包随安装包直接分发至目标用户的 `process.resourcesPath/computer-sidecar/`；
+- **指纹文件生成**：自动提取 `DesktopSidecar.cs` 源码的 SHA1 指纹写入 `sidecar.dist.json`，与预编译二进制协同发布；若环境缺少 csc.exe，脚本仅发出 warning 告警而不阻断打包流程，保证 CI 兼容性。
+
+#### ④ 运行时指纹对账与直接拷贝（`src/main/computer/ComputerHost.ts`）
+- **启动优先校验指纹直接复制**：`ComputerHost.ensureExe` 在启动前置阶段，优先读取 `sourceDir` 下的 `sidecar.dist.json` 与 `sidecar.exe`；
+- 计算当前 `DesktopSidecar.cs` 源码文件的实时 SHA1 指纹；若与 `sidecar.dist.json` 记录严格一致且预编译 exe 存在：直接通过 `copyFileSync` 拷贝至 `userData/computer-sidecar/sidecar.exe`，**彻底跳过本地编译步骤**；
+- **全量用户一致稳定哈希**：所有用户运行的均是打包机统一定版的同一份二进制产物，拥有恒定不变的 SHA1 哈希值。开发者或团队只需向杀毒厂商误报通道提交一次样本加白，即可直接覆盖全量用户，彻底终结单机误报死循环。
+
+#### ⑤ 源码漂移自动回退动态编译兜底
+- 若用户处于开发调试环境、本地对 `DesktopSidecar.cs` 源码做了二次修改、或安装包中预编译文件损坏/丢失：指纹校验失配后，系统自动且平滑地回退至原有 `csc.exe` 本地动态编译管线；
+- 回退编译依然享有元数据、清单与图标参数注入保护，确保开发自测环境与低配环境始终具备完备的可用性保障。
+
+### 3. 验证结果
+- **预编译执行验证**：执行 `node scripts/build-sidecar.mjs`，成功调用 64 位 `csc.exe` 编译生成 `resources/computer-sidecar/sidecar.exe` 与 `sidecar.dist.json`，源码 SHA1 指纹记录正确；
+- **PE 元数据校验**：PowerShell 读取生成的 `sidecar.exe` 的 `VersionInfo`，验证 `ProductName=CyberSlots`、`FileDescription=CyberSlots Desktop Sidecar`、`CompanyName=CyberSlots`、`FileVersion=0.1.0.0`、`LegalCopyright=Copyright (c) CyberSlots contributors` 均已完整且标准地嵌入 PE 资源区；
+- **侧车功能冒烟测试**：通过 Node.js 脚本直接拉起生成的 `sidecar.exe` 并通过 stdio JSON Lines 通道发送 `list_windows` 指令，顺利收到 `id: 1` 且包含 15 个活跃桌面窗口的正确回执，耗时在毫秒级内，无任何异常抛出；
+- **全项目类型检查**：运行 `npm run typecheck`，主进程 Node 与渲染层 Web 双配置无缝编译，类型 100% 零错误通过。

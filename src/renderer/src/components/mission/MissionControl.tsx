@@ -8,6 +8,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   AlarmClock,
+  CircleAlert,
   CircleCheck,
   Inbox,
   Info,
@@ -16,10 +17,11 @@ import {
   Play,
   Power,
   Search,
+  X,
   Zap,
 } from 'lucide-react';
 
-import type { CronTask, SessionMeta } from '@shared/types';
+import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
 import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
@@ -28,6 +30,7 @@ import { useRaceStore } from '../../store/raceStore';
 import { raceStageKey, useT } from '../../i18n';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
 import { collapseChainedAncestors } from './collapseChains';
+import { RunDetailModal } from '../cron/RunDetailModal';
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
 import { fmtEta, nextRunAtAny } from './cronNext';
@@ -302,6 +305,7 @@ export default function MissionControl(): JSX.Element {
       {/* 全局条带：赛马泳道 + cron */}
       <div className="flex shrink-0 flex-col gap-2 px-6 pb-3">
         {liveRaces.length > 0 && <RaceStrip races={liveRaces} />}
+        <InterruptedCronCard />
         <CronStrip />
       </div>
 
@@ -319,7 +323,7 @@ export default function MissionControl(): JSX.Element {
                   onClick={() => setConfirmStopAll(true)}
                   className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
                 >
-                  {stopAllBusy ? <BrandSpinner size={11} /> : <OctagonX size={11} />}
+                  {stopAllBusy ? <BrandSpinner size={11} color="var(--err)" /> : <OctagonX size={11} />}
                   {t('mcStopAll')}
                 </button>
               </Tip>
@@ -345,7 +349,7 @@ export default function MissionControl(): JSX.Element {
                   onClick={resumeAll}
                   className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-ok/15 hover:text-ok disabled:opacity-40"
                 >
-                  {resumeAllBusy ? <BrandSpinner size={11} /> : <Play size={11} />}
+                  {resumeAllBusy ? <BrandSpinner size={11} color="var(--ok)" /> : <Play size={11} />}
                   {t('mcResumeAll')}
                 </button>
               </Tip>
@@ -556,6 +560,92 @@ function RaceDecisionCard({ race, selected }: { race: RaceGroup; selected: boole
 
 // ------------------------------------------------------------ cron strip
 
+/** 会话级（应用运行期）已暂缓的中断 run id——点 × 后本次运行期不再打扰；
+ *  重启应用若仍未处理（无新 run 顶替）会再次出现，与「未处理事实」一致。 */
+const dismissedInterruptedRuns = new Set<string>();
+
+/** 中断恢复卡：启动自愈标记的 interrupted run（每任务只取最新一条，被「继续」
+ *  产生的新 run 顶替后自然消失）。「继续剩余 N 项」复用 runNow(onlySessionIds)
+ *  重跑未完成目标——产生新 run，历史留痕可回查。 */
+function InterruptedCronCard(): JSX.Element | null {
+  const t = useT();
+  const cronRuns = useChatStore((s) => s.cronRuns);
+  const cronTasks = useChatStore((s) => s.cronTasks);
+  const [resumeBusy, setResumeBusy] = useState<string | null>(null);
+  const [detailTask, setDetailTask] = useState<CronTask | null>(null);
+  const [dismissBump, setDismissBump] = useState(0);
+
+  const entries = useMemo(() => {
+    void dismissBump; // 模块级暂缓集合变更后触发重算
+    const latestByTask = new Map<string, (typeof cronRuns)[number]>();
+    for (const r of cronRuns) {
+      const cur = latestByTask.get(r.taskId);
+      if (!cur || r.firedAt > cur.firedAt) latestByTask.set(r.taskId, r);
+    }
+    return [...latestByTask.values()]
+      .filter((r) => r.interrupted === true && !dismissedInterruptedRuns.has(r.id))
+      .map((r) => ({
+        run: r,
+        task: cronTasks.find((x) => x.id === r.taskId),
+        done: r.items.filter((i) => i.status === 'done').length,
+        remaining: r.items.filter((i) => i.status !== 'done').map((i) => i.sessionId),
+      }))
+      .filter((e) => e.task && e.remaining.length > 0);
+  }, [cronRuns, cronTasks, dismissBump]);
+
+  if (entries.length === 0) return null;
+
+  const resume = async (runId: string, taskId: string, remaining: string[]): Promise<void> => {
+    setResumeBusy(runId);
+    try {
+      await useChatStore.getState().runCronNow(taskId, remaining);
+    } finally {
+      setResumeBusy(null);
+    }
+  };
+
+  return (
+    <div className="rounded-xl border border-warn/40 bg-bg-panel px-3 py-2">
+      <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-ink-soft">
+        <CircleAlert size={12} className="text-warn" />
+        {t('mcCronInterruptedTitle')}
+      </div>
+      <div className="flex flex-col gap-1">
+        {entries.map(({ run, task, done, remaining }) => (
+          <div key={run.id} className="flex items-center gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
+            <button onClick={() => setDetailTask(task!)} className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left">
+              <span className="min-w-0 truncate text-[12.5px] text-ink">{task!.name}</span>
+              <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">
+                {t('mcCronInterruptedProgress', { done, total: run.items.length })}
+              </span>
+            </button>
+            <button
+              disabled={resumeBusy === run.id}
+              onClick={() => void resume(run.id, run.taskId, remaining)}
+              className="flex shrink-0 items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-60"
+            >
+              {resumeBusy === run.id && <BrandSpinner size={11} />}
+              {t('mcCronInterruptedResume', { n: remaining.length })}
+            </button>
+            <Tip content={t('mcCronInterruptedDismiss')}>
+              <button
+                onClick={() => {
+                  dismissedInterruptedRuns.add(run.id);
+                  setDismissBump((n) => n + 1);
+                }}
+                className="shrink-0 rounded p-0.5 text-ink-faint hover:text-ink"
+              >
+                <X size={11} />
+              </button>
+            </Tip>
+          </div>
+        ))}
+      </div>
+      {detailTask && <RunDetailModal open task={detailTask} onClose={() => setDetailTask(null)} />}
+    </div>
+  );
+}
+
 /** 总控台 cron 条只展示临近执行窗口内的任务；暂停 / 更远的任务去「定时任务」管理面板。 */
 const CRON_STRIP_WINDOW_MS = 5 * 3600_000;
 
@@ -691,7 +781,7 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
             className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-accent disabled:opacity-50"
           >
             {/* 进行中态用品牌 spinner 替换图标，不用 animate-pulse 表达 loading */}
-            {running ? <BrandSpinner size={11} /> : <Play size={11} />}
+            {running ? <BrandSpinner size={11} color="var(--accent)" /> : <Play size={11} />}
           </button>
         </Tip>
         <Tip content={t('mcCronPause')}>

@@ -17,6 +17,7 @@ import { ConnIndicator } from '../components/ConnIndicator';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
+import { KeyboardInsetSpacer } from '../components/KeyboardInsetSpacer';
 import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
 import { Ic, useTurnTexts } from '../components/TurnParts';
@@ -3599,7 +3600,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:pointer-events-none"
         >
           {manualSyncing || syncState === 'syncing' ? (
-            <BrandSpinner size={13} />
+            <BrandSpinner size={13} color="var(--accent)" />
           ) : (
             <RefreshCw size={14} className="transition-transform duration-200" />
           )}
@@ -4244,6 +4245,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         </div>
       )}
 
+      {/* 输入法避让垫高：iOS Safari 等不收缩布局视口的平台，按 visualViewport
+          遮挡高度把输入区整体抬到键盘上方；Android resizes-content 下恒 0，零补偿。
+          必须放在输入区之后（根 flex 列尾），由消息区 flex-1 min-h-0 让出高度。 */}
+      <KeyboardInsetSpacer />
       {/* 隐藏的相册选择入口：type=file accept=image/* 在手机浏览器/PWA 上
           直接唤起系统相册/照片选择器 */}
       <input

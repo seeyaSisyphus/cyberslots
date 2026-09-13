@@ -8,9 +8,9 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Check, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
+import { Check, ChevronRight, Folder, GitBranch, MessageSquare, Minus, Search, X } from 'lucide-react';
 
-import type { SessionMeta } from '@shared/types';
+import type { EngineId, SessionMeta } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
@@ -69,6 +69,173 @@ interface SessionGroup {
   sessions: SessionMeta[];
 }
 
+export interface ArrangedModalRow {
+  meta: SessionMeta;
+  depth: number;
+  isBranch: boolean;
+  isLastChild: boolean;
+  hasChildren: boolean;
+  childrenIds: string[];
+  parentEngine?: EngineId;
+}
+
+/** 将组内会话沿 parentId 编排为带层级深度的树形展开序列。 */
+export function arrangeModalSessions(
+  sessions: SessionMeta[],
+  allSessions: SessionMeta[],
+): ArrangedModalRow[] {
+  const ids = new Set(sessions.map((s) => s.id));
+  const byId = new Map(allSessions.map((s) => [s.id, s]));
+  const byParent = new Map<string, SessionMeta[]>();
+  const roots: SessionMeta[] = [];
+
+  /** 寻找在当前展示集 sessions 中的最近存活祖先；防环检测 */
+  const nearestAncestor = (s: SessionMeta): string | null => {
+    let cur: string | undefined = s.parentId;
+    const chain: string[] = [];
+    const seen = new Set<string>([s.id]);
+    while (cur) {
+      if (seen.has(cur)) return null; // 环检测防御：命中环则降级为 root
+      seen.add(cur);
+      chain.push(cur);
+      cur = byId.get(cur)?.parentId;
+    }
+    for (const id of chain) {
+      if (ids.has(id)) return id;
+    }
+    return null;
+  };
+
+  for (const s of sessions) {
+    const anchor = nearestAncestor(s);
+    if (anchor) {
+      const list = byParent.get(anchor) ?? [];
+      list.push(s);
+      byParent.set(anchor, list);
+    } else {
+      roots.push(s);
+    }
+  }
+
+  // 获取以某节点为根的全部后代（包含间接后代）ID
+  const collectDescendantIds = (rootId: string): string[] => {
+    const result: string[] = [];
+    const q = [...(byParent.get(rootId) ?? [])];
+    const visited = new Set<string>();
+    while (q.length > 0) {
+      const curr = q.shift()!;
+      if (visited.has(curr.id)) continue;
+      visited.add(curr.id);
+      result.push(curr.id);
+      const kids = byParent.get(curr.id);
+      if (kids) q.push(...kids);
+    }
+    return result;
+  };
+
+  const out: ArrangedModalRow[] = [];
+  const globalVisited = new Set<string>();
+  const walk = (meta: SessionMeta, depth: number, stack: Set<string>, isLastChild: boolean): void => {
+    if (stack.has(meta.id) || globalVisited.has(meta.id)) return;
+    stack.add(meta.id);
+    globalVisited.add(meta.id);
+
+    const children = byParent.get(meta.id) ?? [];
+    const directParent = meta.parentId ? byId.get(meta.parentId) : undefined;
+
+    out.push({
+      meta,
+      depth,
+      isBranch: depth > 0,
+      isLastChild,
+      hasChildren: children.length > 0,
+      childrenIds: collectDescendantIds(meta.id),
+      parentEngine: directParent?.engine,
+    });
+
+    children.forEach((child, index) => {
+      walk(child, Math.min(depth + 1, 3), stack, index === children.length - 1);
+    });
+
+    stack.delete(meta.id);
+  };
+
+  for (const r of roots) {
+    walk(r, 0, new Set(), false);
+  }
+
+  // 兜底：若存在孤岛未遍历，将未访问的节点作为 root 补全，确保零漏单
+  if (out.length < sessions.length) {
+    for (const s of sessions) {
+      if (!globalVisited.has(s.id)) {
+        walk(s, 0, new Set(), false);
+      }
+    }
+  }
+  return out;
+}
+
+/** 沿深度栈过滤被折叠的子分支 */
+function filterCollapsedRows(
+  rows: ArrangedModalRow[],
+  collapsedIds: ReadonlySet<string>,
+): Array<ArrangedModalRow & { childrenCollapsed: boolean }> {
+  const stack: { depth: number; collapsed: boolean }[] = [];
+  const result: Array<ArrangedModalRow & { childrenCollapsed: boolean }> = [];
+
+  for (const row of rows) {
+    while (stack.length > 0) {
+      const top = stack[stack.length - 1];
+      if (!top || top.depth < row.depth) break;
+      stack.pop();
+    }
+    const hidden = stack.some((e) => e.collapsed);
+    const childrenCollapsed = collapsedIds.has(row.meta.id);
+
+    if (!hidden) {
+      result.push({
+        ...row,
+        childrenCollapsed,
+      });
+    }
+
+    stack.push({ depth: row.depth, collapsed: childrenCollapsed });
+  }
+
+  return result;
+}
+
+/** 桌面端单行导轨组件 */
+function ModalBranchRail({ depth, isLastChild }: { depth: number; isLastChild: boolean }): JSX.Element {
+  const trunkLeft = (depth - 1) * 18 + 14;
+  return (
+    <div className="pointer-events-none absolute bottom-0 left-0 top-0 overflow-visible" aria-hidden="true">
+      {/* 顶部垂线下拉 */}
+      <span
+        className="absolute top-0 w-[1.5px] bg-line/60"
+        style={{ left: trunkLeft, height: '50%' }}
+      />
+      {/* 拐角横向引线 */}
+      <span
+        className="absolute rounded-bl-[6px] border-b-[1.5px] border-l-[1.5px] border-line/60"
+        style={{
+          left: trunkLeft,
+          top: 'calc(50% - 6px)',
+          width: 10,
+          height: 6,
+        }}
+      />
+      {/* 向下贯通至下一个兄弟 */}
+      {!isLastChild && (
+        <span
+          className="absolute bottom-0 w-[1.5px] bg-line/60"
+          style={{ left: trunkLeft, top: '50%' }}
+        />
+      )}
+    </div>
+  );
+}
+
 export function SessionPickerModal({
   open,
   selectedIds,
@@ -88,6 +255,7 @@ export function SessionPickerModal({
   const [timeField, setTimeField] = useState<TimeField>('updated');
   const [timeRange, setTimeRange] = useState<TimeRange>('all');
   const [checked, setChecked] = useState<Set<string>>(() => new Set(selectedIds));
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
 
   // 每次打开重置勾选集、搜索词与时间筛选（selectedIds 取打开瞬间快照即可）。
   useEffect(() => {
@@ -96,6 +264,7 @@ export function SessionPickerModal({
     setQuery('');
     setTimeField('updated');
     setTimeRange('all');
+    setCollapsedIds(new Set());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
@@ -137,6 +306,16 @@ export function SessionPickerModal({
   const toggle = (id: string): void => {
     if (preselected.has(id)) return;
     setChecked((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleCollapse = (id: string, e: React.MouseEvent): void => {
+    e.stopPropagation();
+    setCollapsedIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -242,35 +421,112 @@ export function SessionPickerModal({
                     )}
                   </button>
                   <div className="space-y-0.5">
-                    {g.sessions.map((m) => {
-                      const isPre = preselected.has(m.id);
-                      const on = checked.has(m.id);
-                      return (
-                        <button
-                          key={m.id}
-                          onClick={() => toggle(m.id)}
-                          aria-disabled={isPre}
-                          className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left transition ${
-                            isPre ? 'cursor-not-allowed opacity-50' : 'hover:bg-bg-hover'
-                          }`}
-                        >
-                          <span
-                            className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                              on ? (isPre ? 'border-line bg-bg-active text-ink-faint' : 'border-accent bg-accent text-white') : 'border-line bg-bg-input'
+                    {(() => {
+                      const arranged = arrangeModalSessions(g.sessions, sessions);
+                      const visibleRows = filterCollapsedRows(arranged, collapsedIds);
+                      return visibleRows.map((row) => {
+                        const m = row.meta;
+                        const isPre = preselected.has(m.id);
+                        const on = checked.has(m.id);
+                        const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
+                        const branchFamily = [m.id, ...row.childrenIds].filter((id) => !preselected.has(id));
+                        const allBranchOn = branchFamily.length > 0 && branchFamily.every((id) => checked.has(id));
+
+                        const toggleBranch = (e: React.MouseEvent): void => {
+                          e.stopPropagation();
+                          setChecked((prev) => {
+                            const next = new Set(prev);
+                            for (const id of branchFamily) {
+                              if (allBranchOn) next.delete(id);
+                              else next.add(id);
+                            }
+                            return next;
+                          });
+                        };
+
+                        return (
+                          <div
+                            key={m.id}
+                            onClick={() => toggle(m.id)}
+                            aria-disabled={isPre}
+                            className={`group relative flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left transition ${
+                              isPre ? 'cursor-not-allowed opacity-50' : 'hover:bg-bg-hover'
                             }`}
+                            style={{ paddingLeft: `${row.depth * 18 + 8}px` }}
                           >
-                            {on && <Check size={11} />}
-                          </span>
-                          <EngineIcon engine={m.engine} size={13} className="shrink-0 self-center text-ink-faint" />
-                          <Tip content={m.title} onlyOverflow>
-                            <span className={`min-w-0 flex-1 truncate text-[13px] ${isPre ? 'text-ink-faint' : 'text-ink'}`}>{m.title}</span>
-                          </Tip>
-                          <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
-                            {timeAgo(timeField === 'created' ? m.createdAt : m.updatedAt)}
-                          </span>
-                        </button>
-                      );
-                    })}
+                            {/* 分支拐角导轨引线 */}
+                            {row.isBranch && <ModalBranchRail depth={row.depth} isLastChild={row.isLastChild} />}
+
+                            {/* 折叠/展开微型插槽或占位 */}
+                            <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
+                              {row.hasChildren ? (
+                                <button
+                                  type="button"
+                                  tabIndex={-1}
+                                  onClick={(e) => toggleCollapse(m.id, e)}
+                                  aria-label={row.childrenCollapsed ? '展开分支' : '折叠分支'}
+                                  className="flex h-3.5 w-3.5 items-center justify-center text-ink-faint transition hover:text-ink"
+                                >
+                                  <ChevronRight
+                                    size={11}
+                                    className={`transition-transform duration-150 ${row.childrenCollapsed ? '' : 'rotate-90'}`}
+                                  />
+                                </button>
+                              ) : null}
+                            </span>
+
+                            {/* Checkbox */}
+                            <span
+                              className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
+                                on ? (isPre ? 'border-line bg-bg-active text-ink-faint' : 'border-accent bg-accent text-white') : 'border-line bg-bg-input'
+                              }`}
+                            >
+                              {on && <Check size={11} />}
+                            </span>
+
+                            {/* 引擎图标 + 切引擎/分支微标 */}
+                            <span className="flex shrink-0 items-center gap-1 self-center">
+                              {isSwitched ? (
+                                <Tip content={t('cronPickerSwitched', { engine: row.parentEngine ?? '' })}>
+                                  <span className="text-[10px] font-semibold text-accent">⇄</span>
+                                </Tip>
+                              ) : row.isBranch ? (
+                                <Tip content={t('cronPickerBranch')}>
+                                  <span className="text-[10px] text-ink-faint">↳</span>
+                                </Tip>
+                              ) : null}
+                              <EngineIcon engine={m.engine} size={13} className="text-ink-faint" />
+                            </span>
+
+                            {/* 标题 */}
+                            <Tip content={m.title} onlyOverflow>
+                              <span className={`min-w-0 flex-1 truncate text-[13px] ${isPre ? 'text-ink-faint' : 'text-ink'}`}>{m.title}</span>
+                            </Tip>
+
+                            {/* 父节点有子分支时：全选本分支快捷按钮 */}
+                            {row.hasChildren && branchFamily.length > 1 && !isPre && (
+                              <Tip content={allBranchOn ? t('cronPickerDeselectBranch') : t('cronPickerSelectBranch')}>
+                                <button
+                                  type="button"
+                                  onClick={toggleBranch}
+                                  className="flex shrink-0 items-center gap-1 rounded bg-bg-active/80 px-1.5 py-0.5 text-[10px] text-ink-soft opacity-0 transition group-hover:opacity-100 hover:bg-bg-hover hover:text-ink"
+                                >
+                                  <GitBranch size={10} />
+                                  <span className="tabular-nums">
+                                    {branchFamily.filter((id) => checked.has(id)).length}/{branchFamily.length}
+                                  </span>
+                                </button>
+                              </Tip>
+                            )}
+
+                            {/* 时间 */}
+                            <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
+                              {timeAgo(timeField === 'created' ? m.createdAt : m.updatedAt)}
+                            </span>
+                          </div>
+                        );
+                      });
+                    })()}
                   </div>
                 </div>
               );
