@@ -112,6 +112,79 @@
 - **会话顶栏定时任务角标数量双端同构（`mobile/src/pages/SessionPage.tsx`）**：
   - 移除 `> 1` 过滤门禁，只要当前会话绑定任务数 $> 0$，角标始终同时展示 `CalendarClock` 图标与任务数量数字（如 `1`、`2`），与桌面端保持完全一致。
 
+### ⑨ 统一切换引擎增配模型与思考深度 · 失败策略同行排版收口（`mobile/src/components/CronSheet.tsx` / 2026-09-12 追加）
+
+- **切换引擎动态展开模型与思考深度**：
+  - 绑定会话模式下选择「统一切换到」指定引擎后，表单动态根据 `task.switchEngine` 解析对应引擎的模型目录（`catalog[effectiveEngine].models`）与思考深度选项；
+  - 切换引擎时原子重置 `modelId: undefined` 与 `effort: undefined`，防跨引擎脏配置残留；
+  - 任务列表项状态同构展示：未切引擎显示「跟随各对话」，配置了 `switchEngine` 时准确展示目标引擎、模型与思考深度徽标。
+- **失败策略同行排版收口**：
+  - 将「执行方式」和「失败策略」各自包裹为独立不可分割的 flex 项（`items-center gap-2`），窄屏折行时整项作为单元向下折行，彻底消除「失败策略」标签与其分段选择器被拆开跨行的断裂问题。
+- **测试覆盖**：
+  - `mobile/src/components/CronSheet.multi.test.tsx` 新增 switchEngine 模式下编辑保存保留并写回 `modelId` / `effort` 载荷单测。
+
+### ⑩ 目标会话选择器树形层级导轨与手风琴折叠（`mobile/src/components/cron/SessionPickerSheet.tsx` / 2026-09-12 追加）
+
+- **深度硬封顶与防环穿透算法**：
+  - 接入 `arrangeSessions` 算法，沿 `parentId` 向上寻找可见最近存活祖先；父节点被时间或关键词过滤时子节点自动向上挂靠，整链不可见时兜底 root（确保活跃子分支零漏单）；
+  - 移动端视口深度严格硬封顶 2 级（`depth <= 2`），行缩进分为 0 级 `pl-1.5`、1 级 `pl-[22px]`、2 级 `pl-[38px]`，防止窄屏下右侧标题与时间挤压折行；
+- **极简通透导轨引线（`PickerBranchRail`）**：
+  - 遵循移动端去硬线规范，采用 `color-mix(in srgb, var(--ink) 12%, transparent)` 1.5px 极淡微墨色圆角引线；非同级末尾兄弟向下贯通到底部；
+  - 同引擎分支展示浅灰 `↳` 徽标，切引擎分支展示金色 `⇄` 徽标；
+- **手风琴折叠展开与触控盲操区保全**：
+  - 父节点前置微型手风琴展开箭头（`<ChevronRight size={13} />`，展开旋转 90°）；
+  - 复选框保持独立的 `h-8 w-8` 居中盲操大热区与行点击解耦；
+- **测试覆盖**：
+  - `mobile/src/components/cron/SessionPickerSheet.test.tsx` 扩充树形缩进、分支/切引擎符号与折叠子分支测试（5/5 PASS）。
+
+
+### ⑪ 移动端定时任务中断恢复卡与一键续跑（`mobile/src/components/cron/InterruptedCronCard.tsx` / 2026-09-12 追加）
+
+- **常驻恢复入口与去硬线排版**：
+  - 在 CronSheet 全局任务列表顶部挂载 `InterruptedCronCard`（会话内局部视图不展示，避免视觉打扰）；
+  - 严格遵循移动端去硬线与 61 号规范轻柔警示卡标准（`bg-warn/6 border border-warn/22 rounded-2xl p-3`）；
+  - 每行展示：任务名称 + 已完成进度（如 `已完成 33/50`）+ **「继续剩余 17 项」** 琥珀胶囊按钮 + 点击整行展开 `RunDetailSheet` + `×` 暂缓按钮；
+- **一键续跑闭环（`cron.trigger onlySessionIds`）**：
+  - 点击「继续」发起 RPC `cron.trigger`，携带 `onlySessionIds`（自动过滤出未完成与中断的会话列表）；
+  - 服务端生成全新 run 执行并落盘，新 run 起跑后立即顶替原中断 run 成为最新记录，前端恢复卡自动消费隐藏；
+  - 暂缓记录在前端模块级内存 Set 中，当次应用运行期有效；若重启应用后该任务仍未处理，卡片将再次浮现确保不遗忘。
+
+### ⑫ 执行中编辑实时对账反馈与状态防误触（`mobile/src/components/CronSheet.tsx` / 2026-09-12 追加）
+
+- **执行中编辑对账 Toast 反馈**：
+  - 在任务执行中被编辑保存时，端侧比对当前 run 的实际增删情况并弹出全局 Toast：如「已追加 N 个目标到进行中的运行」或「已从进行中的运行移除 N 个目标」；
+  - 进度计数与 run 详情随服务端 `runsChanged` / `cron.updated` 事件实时推送更新；
+- **运行进度入口直达详情**：
+  - 任务列表行中的运行进度文本（如 `33/50`）升格为可点按钮，点击直接唤起 `RunDetailSheet`，可实时查看目标完成状态与「重试失败项」；
+- **状态防并发与删除警示**：
+  - 执行中的任务其「立即运行」按钮置灰禁用，防止用户重复触发；
+  - 执行中任务点击删除时，确认弹窗动态改用警示文案明示「该任务正在执行中，删除将停止剩余目标的派发，正在运行的会话将继续执行完毕」。
+### ⑬ 绑定目标不设限 · 并行全局并发窗口信号量受控 · CronSheet 就地配置并发数（2026-09-12 演进追加）
+
+- **撤销 50 数量硬限制，目标数完全放开**：
+  - 彻底撤销 `CRON_PARALLEL_MAX_TARGETS` 常量；`SessionPickerSheet` 移除 `maxSelectable=50` 约束与置灰禁用逻辑，组头全选不再截断，串行与并行均放行选择任意数量（如 60+）目标；
+  - 表单切换「并行」彻底解除阻断拦截，杜绝 Toast 误报；
+- **全局信号量并发控制（`settings.cronParallelConcurrency` 1–20 默认 5）**：
+  - 服务端 `runItemsParallel` 升级为全局信号量调度机制；所有并行任务共享并发槽位，即便同时触发多个任务也不会瞬时并发超额，杜绝压垮服务端内存或遭遇供应商 429 限流；
+  - 槽位满时未派发目标保持 `pending` 状态且不伪造执行中进度，槽位释放即刻捞起后续目标；
+- **CronSheet 就地配置并发数并持久化记住上次值**：
+  - 在 `CronSheet.tsx` 的 `TaskForm` 中，选择「执行方式 = 并行」时，右侧就地动态展开数字输入框（`1–20`，默认 5）；
+  - 失焦即刻调用 `updateSettings({ cronParallelConcurrency: next })` 存入全局配置，天然持久化记住用户偏好；
+  - 移动端严格遵循第 99 条设置项准入契约：并发数配置仅收拢在定时任务表单这一处上下文入口，坚决不进入移动端设置页。
+---
+### ⑭ 移动端 CronRail 去向把关抽屉 · 信息区扁平化与层级分流 · 会话专属任务列表精简（2026-09-12 追加，详见 §4.166）
+
+- **TopRails 接入同构 CronRail 行条（`mobile/src/components/CronRail.tsx`）**：
+  - 挂载于 `SessionPage.tsx` 的 `railsVis` 容器，仅在子会话存在继承且未表态的任务时浮现；
+  - 定宽居中时钟图标插槽（`h-5 w-5`）+ 候选任务摘要 + 右侧「处理 ›」，点按唤起贴底主题化把关抽屉；
+  - 表态成功后行条立即收起，抽屉平滑播放 420ms 离场动画关闭。
+- **把关抽屉信息区扁平化与按钮三级层级分流**：
+  - 候选任务清单彻底移除卡片描边、独立图标方块与右侧箭头，改用 `rounded-xl bg-bg-panel` 扁平无框卡片与极细发丝线分隔，清晰定性为只读信息区；
+  - 动作按钮分为三级：移动主按钮（实色 accent 高亮）、复制次按钮（轻量细线描边，含一次性任务时置灰并展示琥珀色原因）、保持原样中性按钮（浅底无框），彻底杜绝按钮与任务条外观雷同；
+  - 表态一次性（无撤销、无倒计时），多分支并发先到先得。
+- **会话专属任务列表（scoped 模式）精简与去除逃逸跳转（`mobile/src/components/CronSheet.tsx`）**：
+  - 任务列表项在 `scoped` 模式下隐藏「绑定对话名」与「工作区 cwd」胶囊，消灭复读噪音；
+  - 标题栏彻底删除「全部任务」与「只看本对话」切换器及内部 `viewAll` 状态，会话内列表恒定锁定当前会话任务。
 ---
 
 ## 验证
@@ -126,7 +199,9 @@
    - Prompt 上传图片附件后保存，桌面端 `userData/cron-attachments/` 正确落地图片文件且任务执行时正确作为视觉输入；
    - 定时任务 Prompt 语音输入实测正常，录音中点击保存自动收录最新文字并提交，专项单测 `mobile/src/components/CronSheet.voice.test.tsx` 2/2 全部通过；
    - 移动端会话选择器测试 `mobile/src/components/cron/SessionPickerSheet.test.tsx` 4/4 全部通过，完整覆盖分组排序、组头三态全选、双字段时间范围过滤与锁定会话豁免；
-   - 新增 `TimePickerSheet.test.tsx`、`DatePickerSheet.test.tsx`、`OncePicker.test.tsx` 与 `SessionPage.cronBadge.test.tsx`，全量移动端 50 套测试 201 项用例全绿通过。
+   - 新增 `TimePickerSheet.test.tsx`、`DatePickerSheet.test.tsx`、`OncePicker.test.tsx` 与 `SessionPage.cronBadge.test.tsx`，全量移动端 50 套测试 201 项用例全绿通过；
+   - 新增 `mobile/src/components/CronSheet.multi.test.tsx` 中断恢复卡 InterruptedCronCard 呈现与一键续跑 trigger onlySessionIds 断言单测（22/22 PASS）；
+   - 新增 `mobile/src/components/CronRail.test.tsx`（5/5 PASS）与 `mobile/src/components/CronSheet.scoped.test.tsx`（2/2 PASS），全量移动端测试全绿通过。
 ---
 
 > [← 返回总览](../index.md)

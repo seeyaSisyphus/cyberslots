@@ -119,6 +119,20 @@
   - 更新测试用例，覆盖深/浅色模式与 standalone 模式下状态栏始终锁定 `#ffffff` 的行为。
 - **启动屏状态栏下沿系统阴影定性分析**：
   - 用户反馈白底启动屏刘海区域下方出现浅灰横条；经像素级采样分析，y≈108~130 区域为 RGB 213~255 的柔和过渡灰度，系 Android/MIUI SystemUI 原生渲染器为白底系统状态栏绘制的投射阴影（在旧版深色启动屏下隐形），非网页边框或分割线；启动屏由系统及 Chromium 外壳托管，网页层无字段可干预，待后续 Chromium 全量启用 edge-to-edge 边到边沉浸模式（状态栏全透明透明化）后该系统条带将自愈消失。
+### ⑥ 顶部 UI 取色跟随主题（浅白/深黑）与独立窗口 WebAPK 纯白兜底演进（2026-09-12 追加）
+
+- **背景与根因（黄金判据：体验收口与环境分流）**：
+  此前一刀切将 `setStatusBarThemeColor` 强制写死为 `#ffffff` 虽规避了 WebAPK 安装期锁死导致浅色下变黑的问题，但导致用户在普通浏览器标签页模式下使用深色模式时，Chrome / Safari 顶部工具栏依然被强制染白，产生刺眼的白条断层。属环境分流设计不完善引发的体验收口；
+- **环境探测与单点映射（`mobile/src/theme/index.ts`）**：
+  - 提炼 `statusBarColorFor(effective)`：`light` 返回 `#ffffff`，`dark` 返回 `#1b1814`（与 `applyThemeToDOM` 根背景色严格同源）；
+  - 提炼 `isStandaloneDisplay()`：检查 `window.matchMedia('(display-mode: standalone)').matches` 或 `window.navigator.standalone === true`；
+  - `setStatusBarThemeColor` 分流策略：普通浏览器标签页模式下，严格跟随传入的 `themeColor`（深浅模式无缝同步）；独立窗口模式下，因 Chromium 锁死缺陷自动安全降级为纯白兜底；
+- **App 与首帧预载同步（`mobile/src/App.tsx` / `mobile/index.html`）**：
+  - `App.tsx` 动态监听 `effectiveTheme` 并调用 `setStatusBarThemeColor(statusBarColorFor(effectiveTheme))`；
+  - `index.html` 首帧预载脚本同步增加 `standalone` 检测，标签页模式首帧即铺设对应主题色，独立窗口首帧铺设 `#ffffff`；
+- **测试覆盖（`mobile/src/theme/index.test.ts`）**：
+  - 增加 `stubMatchMedia` 模拟测试，断言普通标签页模式下深色生效 `#1b1814`，独立窗口下纯白 `#ffffff` 兜底（7/7 PASS）。
+
 ---
 
 ## 3. 部署与交付验证

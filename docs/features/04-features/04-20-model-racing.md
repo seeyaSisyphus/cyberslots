@@ -93,4 +93,11 @@
   - **⑤ 验证** —— 移动端赛马相关测试套件（`RacePage.test.tsx`、`RaceDecisionCard.test.tsx`、`RaceStatsCard.test.tsx` 等 7 个套件 32 项单测）全部 PASS；双端类型检查 0 错误。
 
 - **★ 移动端赛马执行过程抽屉与主对话统一流渲染管线（2026-09-12，功能设计遗漏与管线收口，详见 §4.161）**：移动端点击赛马泳道查看执行过程此前仅通过简陋单行文字（`messageLine`）展示，思考过程全量平铺且无回合折叠；角色会话不入侧栏导致审批卡死；现抽取 `StreamItems` 公共渲染出口（`buildRenderItems` / `StreamItemNode` / `RenderItemNode`）实现与主对话 100% 同构渲染（思考折叠、活动窗、独立工具卡），抽屉内增加审批直通横幅、流式贴底跟随与 `BackToBottom` 悬浮组件，详见 [04-161-mobile-race-lane-sheet-stream-items-pipeline.md](04-161-mobile-race-lane-sheet-stream-items-pipeline.md)。
+- **★ 移动端赛马全链路回路与克制苹果风重构（2026-09-12，功能设计遗漏与全链路收口，详见 §4.168）**：
+  - **① 输入框赛马条自适应与加号菜单直达分流（`RaceStatusPill.tsx` / `SessionPage.tsx`）** —— `activeMobileRace` 放宽覆盖 `delivered === false` 意外终结态，异常终止时赛马条不蒸发并展示 `racePillUndelivered` 错误态，点击直入赛场排查；身处角色会话自适应展示角色身份与返回宿主/查看赛马双回路；加号菜单活跃赛马点击直接跳转（消灭阻断 Toast），仅已完赛时分流发起新赛马与查看上一场；
+  - **② 赛马大厅顶栏关联宿主直达与安全回退（`RacePage.tsx`）** —— 顶栏展示 `所属对话 · {title} ↗` 直达链接；左上角返回按钮在宿主存活时标为 `← 返回对话`，宿主已被物理删除或无宿主时安全自适应为 `← 返回首页`（导航至 `#home`），杜绝因跳转空 ID 造成 404/白屏与迷航；
+  - **③ 首页专属赛马看板条与已归档已删除强隔离（`HomePage.tsx` / `MissionControl.tsx`）** —— 移动端首页仅在存在未完赛/异常未交付赛马时浮现顶部专属看板条；严格执行用户决策——已归档或已删除对话名下的赛马 100% 排除出首页；桌面端 `MissionControl.tsx` 同步对齐过滤已删除/已归档宿主；宿主会话卡片（`SessionCard.tsx`）标题右侧挂载 `🏇` 标识；
+  - **④ 赛马页面极简克制苹果风重构与执行过程正名（`RacePage.tsx`）** —— 彻底废除「直播」术语，卡片底端操作与抽屉标题统一正名为「执行过程」；阶段轨道贯穿横线校准为 `top: 15px` 与圆圈垂直几何中心绝对对齐（消除 4px padding 偏差，残差 0.0px）；消灭角色卡片与统计卡贴边粘连（补充 `mb-3` 间距）；去油降噪，坚决贯彻苹果风（移除夸张渐变与发光阴影，采纳方案静默微胶囊，产物去除 Emoji 堆砌）；
+  - **⑤ 桌面端侧栏会话行（`SessionRow`）标题右侧赛马徽标（`Sidebar.tsx`）** —— 紧跟标题右侧展示 `RaceHorse` 徽标（活跃金色、完赛浅灰），鼠标悬停 `<Tip>` 提示；
+  - **⑥ 数据流与持久化健壮性（`remoteStore.ts` / `RaceOrchestrator.ts`）** —— `refreshRaces` 修复单会话刷新冲刷全局 Store Bug，采用 upsert 增量合并；编排器阶段链崩溃持久化 `interrupted = true` 与 `error` 摘要。
 > [← 返回总览](../index.md)

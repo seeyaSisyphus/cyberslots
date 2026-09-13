@@ -47,4 +47,10 @@
 - 实现：`src/renderer/src/components/mission/`（MissionControl.tsx 看板主体 / SessionCard.tsx 卡面直批 / cronNext.ts cron 前推）+ chatStore `dashboardOpen/openDashboard` + App.tsx `useTaskbarBadge`；i18n `mc*` 词条（zh+en）
 - **看板各列排序口径 = 家族时间戳（2026-09-12，排序语义功能设计遗漏收口，详见 §4.154）**：看板「进行中 / 等你处理 / 被打断」列的排序键与「进行中」列新成员置顶键，均从裸 `updatedAt` 改为 `@shared/sessionFamily` 的家族时间戳（`computeFamilyTimestamps`）；家族宇宙取**全量 `sessions`**（而非看板 `filtered`），因为看板在排序前已折叠 chained 祖先并滤掉赛马角色 / sidechat / 归档成员——用展示集当宇宙会让这些不可见子孙的活动顶不起父卡。`stableRunningOrder(prev, next, familyTimes?)` 新增可选第三参（缺省时按本列成员自行推导，供单测）；「最近完成」列仍按 `completedAt`（家族排序键是推导值、`updatedAt` 会被展示态操作刷新，都表达不了完成顺序）。组件 `columns` memo 依赖追加 `sessions`。
 
+- **总控台中断定时任务恢复卡与一键续跑（2026-09-12，Commit `184b0e1` 落地，功能设计遗漏收口）**：
+  - **背景与根因**：多目标长跑任务被客户端退出或关机打断后，启动补发的系统通知是瞬态的，划走后即丢失；总控台作为全局任务态势看板，此前缺乏中断任务的常驻展示与续跑入口，用户需要去历史运行记录里手动查找并重跑；
+  - **赛马/cron 条带区恢复卡（`MissionControl.tsx` `InterruptedCronCard`）**：在总控台赛马泳道与 cron 条带上方新增轻透琥珀恢复卡（`border-warn/30 bg-warn/5`）；扫描全量定时任务最新一条带有 `interrupted: true` 的 run：展示 `AlarmClock` 图标 + 任务名 + `已完成 N/M` 进度 + **「继续剩余 N 项」** 琥珀按钮 + `×` 暂缓按钮；
+  - **行点击与一键续跑交互**：点击卡片整行即可原地呼出任务运行详情弹窗，核对每个对话的具体执行状态与错误原因；点击「继续」复用 `runNow(onlySessionIds)`，直接以未完成的目标列表触发新一轮运行并生成新 run；新 run 起跑后原中断记录自动被顶替，恢复卡即刻平滑消除；
+  - **当次暂缓状态机**：`dismissedTasks` 本地状态记录用户点击的 `×` 暂缓，仅在当次窗口期生效；重启应用若任务仍处于中断未完成状态，恢复卡会再次浮现提醒，杜绝任务永久被遗忘。
+
 > [← 返回总览](../index.md)

@@ -1,6 +1,6 @@
-# 4.80 手机端 Composer 控件行动线优化 · 模型弹层向上锚定不遮挡 · 满宽弹卡口径 · ContextRing 紧邻发送钮
+# 4.80 手机端 Composer 控件行动线优化 · 模型弹层向上锚定不遮挡 · 满宽弹卡口径 · ContextRing 紧邻发送钮 · 切换引擎弹窗定位与背景收口
 
-> 2026-08-26 落地 · 手机端（PWA `mobile/`）输入区 Composer 控件行与弹层交互全面收口：**① 模型选择弹层向上锚定弹出**（`ModelSheet` 改为测量式锚定在模型按钮上方 4px 弹出，水平居中满宽 ±8px 边距，高度自适应压缩，彻底消除底部抽屉对当前模型名字的遮挡）；**② ＋ 弹出卡统一满宽口径**（宽度由 320px 扩展至 `innerWidth - 16`，消除视觉窄块不协调）；**③ ContextRing 上下文圆环固定紧邻发送钮**（从左侧换行容器剥离，与发送按钮右侧成组，防止换行冲散）；**④ 控件行操作动线重排**（`引擎 → ＋ → 模型 → 思考深度`，会话级入口在前、本轮提问参数在后）。功能设计遗漏与移动端交互体验收口（与 §4.63、§4.70、§4.76、§4.79 同源）。
+> 2026-08-26 落地，2026-09-12 追加 · 手机端（PWA `mobile/`）输入区 Composer 控件行与弹层交互全面收口：**① 模型选择弹层向上锚定弹出**（`ModelSheet` 改为测量式锚定在模型按钮上方 4px 弹出，水平居中满宽 ±8px 边距，高度自适应压缩，彻底消除底部抽屉对当前模型名字的遮挡）；**② ＋ 弹出卡统一满宽口径**（宽度由 320px 扩展至 `innerWidth - 16`，消除视觉窄块不协调）；**③ ContextRing 上下文圆环固定紧邻发送钮**（从左侧换行容器剥离，与发送按钮右侧成组，防止换行冲散）；**④ 控件行操作动线重排**（`引擎 → ＋ → 模型 → 思考深度`，会话级入口在前、本轮提问参数在后）；**⑤ 切换引擎弹窗锚定定位与实体背景收口（2026-09-12）**（补齐 `enginePopupStyle()` 与 `background: var(--bg)` 内联绑定，根除浮层跑顶与透明穿透，补齐异常几何兜底与当前引擎微金高亮）。功能设计遗漏与移动端交互体验收口（与 §4.63、§4.70、§4.76、§4.79 同源）。
 
 ## 背景与用户反馈
 
@@ -98,23 +98,38 @@ const morePopupStyle = (): CSSProperties => {
 - **层次一（会话级与工具入口）**：最左侧聚合引擎图标（切换/fork 引擎）与 ＋ 按钮（相册附件、权限模式、Plan 模式等全局工具）；
 - **层次二（单轮参数配置）**：随后跟随本次提问的模型与思考深度调节，符合「先确认环境与工具，再微调模型参数，最后输入内容发送」的自然操作动线。
 
+
+### ⑤ 切换引擎弹窗锚定定位与实体背景收口（2026-09-12 追加）
+
+用户反馈在手机端点击左下角引擎图标时，切换引擎弹窗跑到了屏幕顶部，且背景透明与底层消息严重穿透重叠。
+
+根因排查：
+1. `SessionPage.tsx` 中虽然实现了测量式定位函数 `enginePopupStyle()`，但在 JSX 渲染内层卡片时**漏传了 `style` 属性**；内层卡片容器因缺少定位属性，在 `fixed inset-0` 全屏遮罩容器中按默认普通文档流排版，直接顶格掉落至屏幕左上角（表现为“跑顶”）；
+2. 弹窗卡片未指定背景色，继承 CSS 默认 `transparent`，导致底层消息正文、代码块无阻隔透视穿透（表现为“透明”）。
+
+落地收口（`mobile/src/pages/SessionPage.tsx`）：
+- **内联定位与实体底色挂载**：在切换引擎弹窗卡片上绑定 `style={{ ...enginePopupStyle(), background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}`，以主题底色（深色模式为 Onyx `#1b1814`）彻底遮蔽底层内容，并补全 `border border-white/10` 浮层边框；
+- **异常几何安全兜底**：在 `enginePopupStyle()` 中增加 `!r` 测量缺失防御（默认 `position: fixed, bottom: 60, left: 8, width`），确保无论何种极端情况绝不会上浮至顶部；
+- **当前引擎高亮指示**：正在使用的引擎（`session.engine === e.id`）赋予微金描边与微金背景衬底，非当前引擎支持 `active:bg-bg-hover` 点击高亮反馈；中英文双语接入 `isZh`。
 ---
 
 ## 验证
 
 1. **构建与类型检查**：
    - 运行 `mobile/` 构建 `npm run build`，Vite 编译打包与 TS 类型检查全绿通过（`built in 3.75s`）；
-   - `npx tsc --noEmit` 检查 `SessionToolbar.tsx` 与 `SessionPage.tsx` 零错误。
-2. **交互实测**：
-   - 点按模型选择按钮：弹层平滑在按钮上方升起，触发按钮与当前模型名称完全露出，支持即时搜索与 provider 分组点选，选中国际模型/长名模型时列表自适应滚动；
-   - 点按 ＋ 按钮：菜单满宽展开，左右各 8px 边距，排版大方协调；
-   - 切换不同长短模型名与不同分辨率视口：左侧控件自适应换行，右侧 ContextRing 始终稳固吸附在发送按钮左侧，无任何跳动与割裂。
+   - `npx tsc --noEmit -p mobile/tsconfig.json` 与 `npm run typecheck` 双配置 0 错误。
+2. **单元测试覆盖**：
+   - `mobile/src/pages/SessionPage.forkBack.test.tsx` 补充针对切换引擎弹窗卡片 `background: var(--bg)`、`position: fixed` 与浮层边框的断言测试，3/3 测试全绿通过。
+3. **交互实测**：
+   - 点按引擎图标：弹窗底端准确锚定在图标上方 4px 弹出，卡片带有实体背景色和优雅边框，完全遮蔽底层消息；
+   - 当前引擎清晰带有微金底色高亮标识，点击其他引擎正常发起分叉。
 
 ---
 
 ## 改动文件清单
 
 - `mobile/src/components/SessionToolbar.tsx`（`ModelPicker` 传入 `anchorRef`；`ModelSheet` 重构为向上测量式锚定满宽弹层 + `useEnterLeave` 进离场动效与 `useKeyboardInset` 键盘避让）
-- `mobile/src/pages/SessionPage.tsx`（`morePopupStyle` 宽度撑满屏宽 `innerWidth - 16`；控件行结构调整：`ContextRing` 移出左侧换行区固定居右紧邻发送键；左侧元素顺序排布为 `引擎 → ＋ → 模型 → 思考深度`）
-
+- `mobile/src/pages/SessionPage.tsx`（`morePopupStyle` 宽度撑满屏宽 `innerWidth - 16`；控件行结构调整；`enginePopupStyle()` 挂载与实体背景绑定、异常几何安全兜底与当前引擎高亮）
+- `mobile/src/pages/SessionPage.forkBack.test.tsx`（切换引擎弹窗样式与定位断言）
+- `AGENTS.md`（沉淀移动端弹出菜单测量式锚定与实体背景遮蔽契约）
 > [← 返回总览](../index.md)

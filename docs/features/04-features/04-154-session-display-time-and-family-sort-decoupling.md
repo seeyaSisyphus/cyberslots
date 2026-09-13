@@ -1,6 +1,6 @@
 # 4.154 会话展示时间与家族排序键解耦 · computeFamilyTimestamps 排序期家族推导 · 彻底消除旧版物理 bumpChain 覆写父级真实更新时间
 
-> 对应源码：`src/shared/sessionFamily.ts`、`src/shared/sessionFamily.test.ts`、`src/shared/types.ts`、`src/main/engine/SessionManager.ts`、`src/main/index.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/Sidebar.tsx`、`src/renderer/src/components/mission/MissionControl.tsx`、`src/renderer/src/components/GlobalSearchDialog.tsx`、`src/renderer/src/components/NewSessionView.tsx`、`mobile/src/components/SearchSheet.tsx`、`src/renderer/src/store/chatStore.sessionUpdatedAt.test.ts`、`src/renderer/src/components/Sidebar.grouping.test.tsx`、`src/renderer/src/components/mission/MissionControl.runningOrder.test.ts`、`AGENTS.md`
+> 对应源码：`src/shared/sessionFamily.ts`、`src/shared/sessionFamily.test.ts`、`src/shared/types.ts`、`src/main/engine/SessionManager.ts`、`src/main/index.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/Sidebar.tsx`、`src/renderer/src/components/mission/MissionControl.tsx`、`src/renderer/src/components/GlobalSearchDialog.tsx`、`src/renderer/src/components/NewSessionView.tsx`、`mobile/src/pages/HomePage.tsx`、`mobile/src/components/SearchSheet.tsx`、`mobile/vite.config.ts`、`mobile/tsconfig.json`、`src/renderer/src/store/chatStore.sessionUpdatedAt.test.ts`、`src/renderer/src/components/Sidebar.grouping.test.tsx`、`src/renderer/src/components/mission/MissionControl.runningOrder.test.ts`、`AGENTS.md`
 
 ---
 
@@ -25,7 +25,7 @@
 #### 1. 核心设计原则
 - **数据层只表达事实**：会话元数据中的 `updatedAt` 仅表达该会话本体最后一次真实发消息或活动的时间戳。严禁任何旁路逻辑因排序需要而物理修改其他会话的 `updatedAt`；
 - **排序键动态衍生**：分支活动引发的整树上浮，只在**排序期**作为衍生键（Derived Sort Key）计算，通过纯函数推导「家族时间戳（Family Timestamp）」，绝不物理写回 `meta` 或持久化存储；
-- **家族宇宙取全量会话**：家族时间戳的推导必须基于包含不可见子孙（sidechat、赛马角色会话、归档会话等）的「全量会话宇宙」，确保不可见子孙的活动依然能够精准把所属父会话上浮。
+- **家族宇宙取全量会话**：家族时间戳的推导必须基于包含不可见子孙（sidechat、赛马角色会话、归档会话等）的「全量会话宇宙」，确保不可见子孙的活动依然能够精准把所属父会话上浮；侧栏与总控台看板会在排序前滤掉这些成员，若拿展示子集当宇宙，不可见子孙的活动就顶不起父行；归档页保持用户显式排序选择器口径，不套家族冒泡。
 
 #### 2. 纯函数基建 `computeFamilyTimestamps`（`src/shared/sessionFamily.ts`）
 在共享层抽象出无副作用纯函数：
@@ -60,7 +60,9 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
 | **总控台** | `src/renderer/src/components/mission/MissionControl.tsx` | `stableRunningOrder` 稳定排序接入外部传入的 `familyTimes`；看板折叠链纯粹作为视觉去重，不再受时间污染困扰 |
 | **全局检索** | `src/renderer/src/components/GlobalSearchDialog.tsx` | 空输入状态下「最近活跃对话」直达列表，基于全量会话计算家族时间戳排序，取前 5 条普通会话 |
 | **新建会话页** | `src/renderer/src/components/NewSessionView.tsx` | 项目卡片列表的最近时间采用家族时间戳，分支有活动时所属项目卡片在顶部排前 |
+| **移动端首页** | `mobile/src/pages/HomePage.tsx` | 会话列表「最近活跃」默认排序分支按家族时间戳定序（标题 / 状态 / 未读等显式排序模式仍以自身 `updatedAt` 兜底），血统树按同一顺序排列 |
 | **移动端搜索** | `mobile/src/components/SearchSheet.tsx` | 空搜索态的「最近活跃对话」复用 `@shared/sessionFamily` 推导家族时间戳排序 |
+| **跨端共享通道** | `mobile/vite.config.ts` / `mobile/tsconfig.json` | 移动端经 `@shared` 别名（dev 侧 `server.fs.allow` 放行仓库根）+ tsconfig `paths` 直接复用桌面 `src/shared/sessionFamily.ts`，构建期打包进产物、运行时无跨端依赖；`mobile/src/components/sessionTree.tsx` 内的旧副本已删除 |
 
 ---
 
@@ -68,7 +70,11 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
 
 在根目录 `AGENTS.md` 核心架构契约中沉淀如下强制规范：
 
-> **会话展示时间与家族排序键解耦契约（强制）**：会话 `updatedAt` 恒定表达其自身真实的最后修改时间，严禁为了列表或侧栏排序沿 `parentId` 祖先链物理改写父级或祖先的 `updatedAt`（杜绝旧版 `bumpChain` 导致已完成的父会话在看板/列表中被冲刷为“刚刚”）；分支活动引发的整树上浮必须通过纯函数 `computeFamilyTimestamps`（`@shared/sessionFamily`）在排序期推导家族时间戳作为排序键，展示时间与排序键严格解耦。
+> **会话展示时间与家族排序键解耦契约**：会话 `updatedAt` 恒定表达其自身真实的最后修改时间，严禁为了列表或侧栏排序沿 `parentId` 祖先链物理改写父级或祖先的 `updatedAt`（杜绝旧版 `bumpChain` 导致已完成的父会话在看板/列表中被冲刷为“刚刚”）；分支活动引发的整树上浮必须通过纯函数 `computeFamilyTimestamps`（`@shared/sessionFamily`）在排序期推导家族时间戳作为排序键，展示时间与排序键严格解耦；**家族宇宙必须取全量会话**（含 sidechat / 赛马角色 / 已归档 / 被筛选隐藏者），侧栏与看板会在排序前滤掉这些成员——用展示子集当宇宙会让不可见子孙的活动顶不起父行；归档页保持用户显式排序选择器口径，不套家族冒泡。
+
+> **跨端共享纯逻辑单实现契约（强制）**：平台无关纯逻辑（如会话家族时间戳推导）单一实现放在桌面 `src/shared/`，移动端 PWA 经 `mobile/vite.config.ts` 的 `@shared` 别名（dev 需 `server.fs.allow` 放行仓库根）+ `mobile/tsconfig.json` 的 `paths` 复用同一份源码（构建期打包进产物、运行时无跨端依赖），严禁在 `mobile/src` 再抄副本；`include` 保持 `["src"]`，共享文件经 import 传递类型检查，不得把整个 `src/shared` 拉进移动端编译。
+
+该条规范即本特性跨端收敛的依据：移动端此前在 `mobile/src/components/sessionTree.tsx` 内维护了一份家族推导副本，现改为直接 import `@shared/sessionFamily`，副本删除后双端仅存一份实现。
 
 ---
 
@@ -81,7 +87,9 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
 3. **总控台稳定排序单测（`src/renderer/src/components/mission/MissionControl.runningOrder.test.ts`）**：
    - 断言外部注入的 `familyTimes` 能稳定驱动泳道排序（PASS）；
 4. **会话更新时间戳状态机单测（`src/renderer/src/store/chatStore.sessionUpdatedAt.test.ts`）**：
-   - 断言 `bumpSessionUpdatedAt` 仅修改会话本体，祖先链节点时间毫秒不差完全保留（PASS）。
+   - 断言 `bumpSessionUpdatedAt` 仅修改会话本体，祖先链节点时间毫秒不差完全保留（PASS）；
+5. **移动端跨端共享实现单测（`mobile/src/components/sessionTree.test.ts`）**：
+   - 断言直接复用 `@shared/sessionFamily` 的实现同样能向上冒泡后代最大 `updatedAt`（父 1000 / 子 5000 / 孙 8000 → 父取 8000）并具备环形引用防护（PASS）。
 
 ---
 

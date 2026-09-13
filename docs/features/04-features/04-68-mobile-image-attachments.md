@@ -110,6 +110,14 @@ interface RemoteUserAttachment {
 - 缩略图点击精准定位至当前选中索引，放大态（`scale > 1`）自动锁定为单指平移（Pan）；
 - 支持直接在全屏画廊中左右查阅待发图片序列，消除逐张关闭重开的断裂感；
 - 详见 [04-159-cross-platform-lightbox-gallery-and-image-switching.md](04-159-cross-platform-lightbox-gallery-and-image-switching.md)。
+## 提问级回退原图附件恢复闭环（2026-09-13 收口，详见 §4.175）
+
+用户在手机端执行提问级回退（Undo to prompt，[§4.19](04-19-undo-to-prompt.md)）时，原提问中的图片附件已全面接入恢复闭环：
+- 主进程 `session.undo` RPC 在原有物理路径之外，将白名单图片转为自包含 Base64 Data URL 随 `images` 字段返回；
+- 移动端 `handleConfirmUndo` 接收 `res.images`，提取 `mime` 与 `dataBase64` 还原为 `LocalImage[]` 灌入当前会话的 `draftImages` 状态；
+- 输入框顶部即时恢复 44×44 缩略图（带磨砂微胶囊删除叉号），图文同回，支持修改文字后再次派发；
+- 详见 [04-175-mobile-undo-prompt-image-draft-restoration.md](04-175-mobile-undo-prompt-image-draft-restoration.md)。
+
 ## 验证
 
 - 单元测试：`mobile/src/services/images.test.ts` 覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话草稿恢复（4/4 PASS）；

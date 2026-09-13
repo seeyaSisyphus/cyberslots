@@ -56,7 +56,7 @@
    - 选项联动：选择引擎后展示其默认模型、思考深度（`EffortPicker`）及系统提示词；
    - 系统提示词多行文本采用本地草稿状态管理，输入完成失焦后自动持久化；
    - 支持显式清空回到「跟随引擎默认」（`engineDefaultFollow`）；
-8. **下架桌面专有配置**：从手机端 UI 彻底下架「关闭窗口行为」（`closeBehavior`）与「视觉 MCP」（`toolVision`），仅在 `PublicSettings` 协议投影层保留字段兼容旧版本缓存包。
+8. **下架桌面专有配置**：严格恪守「手机端设置项准入原则」，从手机端 UI 彻底下架「关闭窗口行为」（`closeBehavior`，Windows 专有行为）与「视觉 MCP」（`toolVision`，桌面端重度配置且手机发图自动复用服务端策略），并在 `PublicSettings` 协议投影层保留只读字段打标兼容历史 PWA 离线/缓存包。
 
 ### 2.2 跨端增量合并与显式清空规范（`mergeEngineDefaultsPatch`）
 `engineDefaults` 是按引擎划分的配置表（`Partial<Record<EngineId, EngineDefaults>>`）。为解决跨端修改时整表覆盖踩踏：
@@ -89,6 +89,20 @@
    - 引入 `fetchOmpCatalogCached(force = false)`，建立进程级缓存与并发 `ompCatalogInflight` 单飞 Promise 保护；
    - 桌面 IPC `omp:catalog-get` 与远程 RPC `engine.settingsCatalog` 共享同一缓存通道，杜绝短时间内并发多次 spawn `omp models --json` 压垮 CPU。
 
+
+### 2.5 手机端设置项准入收口与桌面专有入口彻底下架（2026-09-12 追加）
+
+1. **用户反馈与认知割裂排查**：
+   - 用户在手机端实测设置页时先后反馈并截图指出：① 工具设置中包含「视觉 MCP」开关行，但转写名单与参数均在桌面端维护，手机发图自动由服务端按桌面策略转写，手机侧开关形同虚设且引发误解，明确要求「手机端不需要配置视觉转写，去掉」；② 通用设置中包含「关闭窗口时（缩到托盘 / 直接退出）」选项，提示文案甚至标有「Windows 桌面端生效」，在手机 PWA 环境下完全脱节无意义，用户反馈截图要求「手机端不要这个」。
+2. **物理剔除与死词条彻底清扫**：
+   - 从 `mobile/src/pages/SettingsPage.tsx` 中彻底删除视觉转写与关闭窗口行为的 `<SettingRow>` UI 代码与交互绑定，通用与工具分组彻底纯净；
+   - 从 `mobile/src/i18n/types.ts`、`zh.ts`、`en.ts` 中彻底删除 `toolVision`、`closeBehaviorLabel`、`closeBehaviorHint`、`closeBehaviorTray`、`closeBehaviorQuit` 5 个死词条，杜绝无效文本打包进静态资源；
+3. **PWA 旧缓存包只读投影兼容防护**：
+   - 移动端作为 PWA 具备强缓存特性，若直接从服务端投影中剔除字段，用户手机端未更新的旧版 JS 将因读取 `settings.vision.enabled` 或 `settings.closeBehavior` 触发未捕获异常导致设置页白屏；
+   - 主进程 `src/main/remote/settingsProjection.ts` 与移动端协议 `mobile/src/rpc/protocol.ts` 刻意保留只读字段，显式打标为「桌面专有配置，手机端无入口，保留字段仅为兼容旧版缓存包」，下架写入入口，待旧版缓存自然换代淘汰；
+4. **研发契约沉淀与部署验证**：
+   - 在根目录 `AGENTS.md` 移动端无硬线规范第 99 条沉淀「移动端设置项准入与桌面专有入口彻底下架契约（强制）」；
+   - 重新执行 `npm run build:mobile` 与 `npm run deploy:lan` 编译部署，自动化扫描静态 bundle 产物确认无残留下架文案。
 ---
 
 ## 3. 涉及文件与改动清单

@@ -1,35 +1,67 @@
-# 4.140 手机端工作区文件预览与在线编辑 · git gutter 行级变更色条（跨端同构）
+# 4.140 手机端工作区文件预览与在线编辑 · CodeEditor 叠层高亮 · 防丢防冲突三层防护 · git gutter 行级色条
 
 ## 1. 概述与背景
 
-手机端（`mobile/` PWA）在会话详情页经「工作区」抽屉可浏览远程工作区文件：白名单小图直接渲染，Markdown 默认渲染预览、可切源码，其他文本走 `CodeViewer`（语法高亮 + 行号 + git gutter）。为让手机端具备与桌面端一致的轻量改码能力，此前已落地「预览态 / 编辑态严格分离」的在线编辑能力（`mobile/src/components/workspace/CodeEditor.tsx` / `FilePreviewView.tsx`：只读预览、显式进入编辑、截断文件强制全量读、未保存草稿快照与磁盘冲突防护）。
+手机端（`mobile/` PWA）在会话详情页经「工作区」抽屉可浏览远程工作区文件：白名单小图直接渲染，Markdown 默认渲染预览、可切源码，其他文本走 `CodeViewer`（语法高亮 + 行号 + git gutter）。
 
-本轮补齐的是编辑态的 **git 行级变更可视化（git gutter）**：桌面端 `FilePreview` 的编辑态与预览态早已有行号左缘 A/M/D 三色条（见 [04-07-dock-panels.md](04-07-dock-panels.md)），但手机端只有只读 `CodeViewer` 预览态有色条、进入编辑态后的 `CodeEditor` 没有；用户在手机上直接改码时无法判断哪些行相对 HEAD 有增/改/删。属「跨端编辑态行级变更可视化只规划了桌面端与只读预览、漏掉移动端编辑态」的功能设计遗漏与跨端同构收口（2026-09-09，commit `c290eb6`）。
+此前系统在手机端仅支持只读预览，无法直接修改代码，移动端改码闭环缺失。为让手机端具备与桌面端一致的轻量改码能力，系统建立了「预览态 / 编辑态严格分离」的在线编辑体系：
+1. **轻量在线编辑体验**：引入自研轻量代码编辑器（`CodeEditor`），通过透明原生 `textarea` 叠加底层 `highlight.js` 高亮与独立行号列，保障移动端原生输入法、长按选区与平滑滚动的极致流畅体验，杜绝引入重型编辑器（如 CodeMirror）导致的首屏加载与弱网卡顿；
+2. **安全读写底座**：桌面端新增 `fs.write` RPC 并扩展 `fs.read` 全量读取，严格校验会话根边界与敏感目录保护规则（`settings.fsGuard`），超过 512KB 预览上限的文件进入编辑前强制全量拉取，超过 2MB（`FS_EDIT_MAX_BYTES`）强制拦截禁止编辑，绝不使用截断内容充当草稿写回覆盖原文件；
+3. **防丢与并发冲突三层防护**：引入内存草稿快照（切文件/关抽屉原位恢复）、未保存离开拦截（返回/关闭/系统物理返回触发三选确认）、外部磁盘修改冲突提示条（外部修改绝不盲目覆盖草稿）；
+4. **视觉与交互极致收口**：根据移动端窄屏实际体验，顶栏「编辑」与「添加到对话」收敛为 28px 纯图标按钮（`h-7 w-7` Pencil / MessageSquarePlus 图标），释放宝贵横向排版空间；编辑态接入与桌面端同口径的 **git gutter 行级变更色条**（A/M/D 三色指示）。
 
 ---
 
 ## 2. 详细设计与实现
 
-### ① 编辑态 gutter 复用只读预览同一套色条口径（`CodeEditor.tsx` / `sourcePreview.ts` / `diffRows.ts`）
+### ① 桌面端安全读写底座（`remoteFs.ts` / `rpcHandler.ts`）
 
-- `CodeEditor` 新增可选 `lineDiff?: LineDiff`（缺省 `EMPTY_LINE_DIFF`，不传时行为完全不变）；行号列每行通过 `gutterKind(lineDiff, i)` 取 add/mod/del，命中时挂 `pv-diff-gutter-{kind}`。
-- 三色条 CSS 直接复用只读 `CodeViewer` 已有的 `.pv-diff-gutter-add/mod/del`（`inset 2px 0 0 color-mix(...)`，绿 add / 琥珀 mod / 红 del），色条不占布局宽度；编辑态与预览态切换时配色不跳变，与桌面端 `cm-diff-gutter-*` 同语义。
-- 行级 diff 仍走 `diffRows.ts` 的 `computeLineDiff`（LCS 回溯；add = 纯新增、mod = 相邻 del+add 修改块、del = 纯删除块红条挂块后首个新行 / 文件尾挂末行；`splitLines` 归一化 CRLF/CR/LF）；`sourcePreview.ts` 的 `previewLineDiff(gitBase, current)` 作为预览态与编辑态共用入口，`!status || base == null` 或超 240KB / 3000 行时返回 `EMPTY_LINE_DIFF`（与只读预览同门槛）。
+- **编辑上限常量定义（`src/main/remote/remoteFs.ts`）**：定义 `FS_EDIT_MAX_BYTES = 2 * 1024 * 1024`（2MB）。超过 2MB 的超大文件在手机端强行在线编辑会面临性能劣化与打字掉帧，明确阻断并引导至电脑端编辑。
+- **全量读取参数 `full: true`（`src/main/remote/rpcHandler.ts`）**：针对大于 512KB 预览上限但小于 2MB 的文本文件，手机端点击「编辑」时发起携带 `full: true` 的 `fs.read` RPC。服务端直接读取完整文本；若文件超出 2MB 则抛出 `file_too_large`，手机端弹 Toast 提示「文件过大，请在电脑端编辑」，严禁拿仅包含首 512KB 的截断文本充当编辑草稿写回磁盘导致文件截断损坏。
+- **安全写盘 `fs.write` RPC（`src/main/remote/rpcHandler.ts`）**：
+  - 复用 `resolveSessionFs` 校验目标会话与多工作区根路径，通过 `assertInside` 严格限制写盘目标必须位于当前会话的工作区根目录树内，杜绝路径穿越；
+  - 接入 `writeFileChecked(settings.fsGuard)`：写入前执行 realpath 解析与 `matchFsGuard` 敏感目录规则匹配，命中 `deny` 规则直接硬阻断并回传详细原因，写操作与桌面端 IPC `fs:write` 具备 100% 同等安全防护口径。
 
-### ② 行号列几何与色条位置收口（`CodeEditor.tsx`）
+### ② 轻量代码编辑器 `CodeEditor` 叠层与度量对齐（`CodeEditor.tsx`）
 
-- 行号行自身挂 `pl-2 pr-2`，`gutterBox` 容器不再带 padding；色条 inset box-shadow 画在行号列最左缘，与只读 `CodeViewer` 的 `.pv-gutter`（`pr-2` + inset 色条）位置一致，编辑/预览切换代码起始 x 不变。
-- 行号列宽度仍以真实测量 `offsetWidth` 回灌 textarea `paddingLeft`（数字位数变化才重测），两位 / 五位数行号下代码起始 x 严格一致。
+- **透明 `textarea` 叠高亮底层架构**：
+  - 顶层使用原生单层 `<textarea>`：文字颜色设为透明（`text-transparent caret-[var(--accent)]`），仅露出发光光标与系统原生选区；原生承载输入法组合键、手势选择与滚动。
+  - 底层使用绝对定位 `<pre><code>`：由 `highlight.js`（`buildHighlightedSource`）输出带语法着色（`.hljs-*`）的代码节点，完全复用只读预览的配色主题。
+  - 滚动同步：在 `textarea` 的 `onScroll` 事件中直接通过 ref 变更底层的 `transform = translate(...)`，绕过 React 状态机调度，达到 60fps 零延迟跟手同步。
+- **独立行号列与背景遮蔽（消除横滑穿透）**：
+  - 行号列独立为左侧定宽容器；行号列宽度通过 `offsetWidth` 真实物理测量（数字位数从两位跨到三位时自适应重测）并动态回灌为 `textarea` 的 `paddingLeft`，杜绝使用 `ch` 估算在不同字号下漂移。
+  - 行号列使用实体背景底色（`bg-[var(--bg)]`），横向滑动代码行时，右侧滚入的代码被行号列完全遮蔽，根除桌面端曾踩过的 sticky gutter 透明透字缺陷。
+- **尾行补齐与空行对齐**：底层 `<pre>` 内容末尾主动补 `\n`，确保当 `textarea` 尾部存在回车空行时，底层预排版高度与光标严格同高，杜绝末尾空行光标下沉错位。
+- **大文件安全降级阈值**：手机端逐键打字实时重排要求极高性能。编辑态将高亮阈值设为更保守的 60KB / 3000 行（只读预览为 240KB / 8000 行）；超出阈值时平滑降级为纯文本排版，确保打字永不掉帧。
 
-### ③ 性能：草稿逐键重算不重排行号列（`CodeEditor.tsx`）
+### ③ 三层防丢与并发冲突保护机制（`FilePreviewView.tsx` / `WorkspaceFilesSheet.tsx`）
 
-- `Gutter` 为 `memo` 组件；自定义比较器用 `sameLineDiff` 按 `rows` / `dels` 集合内容相等比较 —— 草稿每次输入都会重算 `computeLineDiff` 产生新对象，但只有变更行集合真正变化时才重排行号列，保住「大文件逐键输入只动 pre/textarea 底层」的性能约定。
-- 高亮阈值维持编辑态更保守的 60KB / 3000 行（只读预览为 240KB / 8000 行）。
+- **第一层：内存草稿快照（`draftSnapshots` Map）**：
+  - 以 `${sessionId}|${path}` 为键在模块级 Map 中维护草稿快照。
+  - 当用户不慎关闭工作区抽屉、或在文件树中临时切换到其他文件时，当前未保存草稿与基准文本不会被垃圾回收；再次打开同一文件时立即原位恢复编辑态并还原打字内容。
+  - 保存成功、显式放弃修改时，先同步重置内部 ref 再退出，消除了「同帧卸载将已放弃草稿重新写入快照」的竞态。
+- **第二层：未保存离开系统级拦截守卫（`leaveGuardRef` / `registerLeaveGuard`）**：
+  - `WorkspaceFilesSheet` 的「← 返回文件树」、「✕ 关闭抽屉」以及系统物理返回键（Android 手势/物理 Back 与浏览器后退键，`useBackIntercept` 挂载）三条出口统一步调受控于 `leaveGuardRef`。
+  - 当检测到存在脏草稿时，拦截离开行为并弹出标准确认弹层（`ConfirmDialog`），提供清晰三选决策：「保存并退出」、「放弃修改」、「取消」。
+  - 弹层支持 Esc 或系统返回取消，点击遮罩不关闭（防误触），保存失败时关闭弹窗留在编辑界面并显式暴露错误条，绝不丢弃任何草稿。
+- **第三层：外部磁盘修改并发冲突提示（`conflictText`）**：
+  - 会话执行过程中 AI 或外部工具可能在后台改写磁盘文件，触发会话 `refreshKey` 刷新；
+  - 若检测到磁盘文本发生变化：干净编辑态（草稿未修改）自动跟随磁盘平滑重载；若存在用户手动编辑的脏草稿，则绝对禁止用磁盘新内容强行覆盖，而是弹出醒目的「文件在外部已被修改」冲突横幅，提供「保留我的修改」与「放弃并重载」双向选择，将决策权完全交给用户。
 
-### ④ 编辑态与预览态 diff 源同步（`FilePreviewView.tsx`）
+### ④ 顶栏操作栏纯图标化收口（`FilePreviewView.tsx`）
 
-- `lineDiff` 用 `useMemo` 统一计算：编辑且草稿非空时对未保存草稿 `draft` 实时重算（与桌面端编辑态口径一致），否则对预览文本 `data.text` 计算；`<CodeEditor lineDiff={lineDiff}>` 与只读 `<CodeViewer lineDiff={lineDiff}>` 共用同一份结果。
-- 修复恢复未保存草稿快照进入编辑态时跳过 `setGitBase` 的缺陷：现在 `gitBase`（HEAD 基准 + 文件状态）无论干净 / 脏草稿都会落地，否则行号 gutter 与头部 git 状态徽标会一直缺失；恢复后若磁盘已变仍走原有冲突条逻辑，不覆盖草稿。
+- 手机端屏幕视口极窄，原先顶部右侧并排堆叠带文字的「编辑」与「添加到对话」按钮，在文件名较长或展示分支/git 状态时会产生严重的横向挤压与标题折行。
+- 将顶部操作按钮全面收敛为标准 28px（`h-7 w-7`）纯图标按钮：
+  - 「编辑」收敛为 `<Pencil size={13} />`，配备 `aria-label="编辑文件"`；
+  - 「添加到对话」收敛为 `<MessageSquarePlus size={13} />`，配备 `aria-label="添加到对话"`；
+  - 仅纯文本可编辑文件才展示编辑图标；图片、二进制文件、草稿恢复中不显示；
+  - 进入编辑态后，顶部右侧切换为实色「保存」与幽灵「退出」文本按钮，因编辑态隐藏了其他只读动作，头部空间自然宽裕。
+
+### ⑤ 编辑态 git gutter 行级变更可视化（跨端同构，`CodeEditor.tsx`）
+
+- **口径全量复用**：编辑态行号列复用只读预览 `sourcePreview.ts` 的同一套 `diffRows.computeLineDiff` 计算，行号每行通过 `gutterKind` 取 add/mod/del，挂载 `.pv-diff-gutter-add/mod/del`（绿 add / 琥珀 mod / 红 del，`inset 2px 0 0` 不占布局宽度）；
+- **几何与位置完全对齐**：行号列内边距下沉至单行，色条绘制在行号列最左缘，与只读 `CodeViewer` 的 `.pv-gutter` 几何完全重合，预览与编辑切换时代码起始 X 坐标 0 像素抖动；
+- **草稿实时重算的 memo 性能保护**：`Gutter` 为 React `memo` 组件，自定义比较器 `sameLineDiff` 按变更行号集合做深度内容比较；打字过程中虽然每次输入都会重算 diff 产生新对象，但只要产生 diff 的行号集合不变就不重排行号列 DOM，保障大文件打字性能。
 
 ---
 
@@ -37,17 +69,27 @@
 
 | 文件 | 改动性质 | 关键内容 |
 |---|---|---|
-| `mobile/src/components/workspace/CodeEditor.tsx` | 修改 | 新增 `lineDiff` 入参；行号列渲染 `pv-diff-gutter-*`；`pl-2` 下沉至行号行；`Gutter` memo + `sameLineDiff` 内容比较 |
-| `mobile/src/components/workspace/FilePreviewView.tsx` | 修改 | `lineDiff` 按编辑 / 预览分流（草稿实时重算）；`<CodeEditor>` 传入；恢复快照时补 `setGitBase` |
-| `mobile/src/components/workspace/sourcePreview.ts` | 修改 | `previewLineDiff` 注释明确为源码预览与编辑态共用 |
-| `mobile/src/components/workspace/CodeEditor.test.tsx` | 新增 | add / mod / del 三色条渲染、草稿更新刷新与无 diff 无色条 |
-| `mobile/src/components/workspace/diffRows.ts` | 复用 | 行级 diff 与删除块关联口径（未改） |
-| `mobile/src/styles/index.css` | 复用 | `.pv-diff-gutter-add/mod/del` 色条（未改） |
+| `src/main/remote/remoteFs.ts` | 修改 | 新增 `FS_EDIT_MAX_BYTES = 2MB` 在线编辑安全体积上限常量 |
+| `src/main/remote/rpcHandler.ts` | 修改 | `fs.read` 支持 `full: true` 全量读与超限拦截；新增 `fs.write` RPC（`assertInside` 会话边界 + `writeFileChecked(settings.fsGuard)` 敏感目录闸口） |
+| `src/shared/remote.ts` | 修改 | 扩展公共协议定义，`fs.read` 参数增加 `full?: boolean` |
+| `mobile/src/rpc/protocol.ts` | 修改 | 移动端 RPC 协议同步声明 `fs.read` 的 `full?: boolean` 参数 |
+| `mobile/src/components/workspace/CodeEditor.tsx` | 新增/优化 | 移动端轻量代码编辑器：透明 textarea + highlight.js 叠层；独立行号列与背景遮蔽；尾行对齐补齐；长文件降级；`lineDiff` 支持与 memo 比较 |
+| `mobile/src/components/workspace/FilePreviewView.tsx` | 修改 | 预览/编辑模式切换；全量读取前置流；三层防丢防冲突（草稿快照、离开守卫、外部冲突条）；顶栏按钮纯图标化（Pencil / MessageSquarePlus） |
+| `mobile/src/components/workspace/WorkspaceFilesSheet.tsx` | 修改 | 挂载 `leaveGuardRef`：返回文件树、关闭抽屉与系统物理返回全量接入未保存拦截 |
+| `mobile/src/pages/SessionPage.tsx` | 修改 | 会话工作区抽屉入口与属性透传对齐 |
+| `AGENTS.md` | 追加 | 沉淀第 114 条「移动端工作区代码在线编辑与防丢防冲突保护契约（强制）」 |
 
 ---
 
 ## 4. 验证记录
 
-- `npx tsc --noEmit -p tsconfig.json`（mobile）通过。
-- `npm run build`（gen-icons + tsc + vite build）通过。
-- `npx vitest run`：79 个测试文件、335 个用例全部通过；其中 `CodeEditor.test.tsx` 覆盖 add / mod / del 三色条、草稿更新刷新与无 diff 无色条。
+- **全量类型检查（双配置）**：`npm run typecheck`（Node + Web 双配置 + 189 个 hooks-guard AST 守卫），100% 零错误通过。
+- **移动端编译与打包**：`cd mobile && npx tsc --noEmit` 零错误；`cd mobile && npx vite build` 5.95s 顺利打包出产物。
+- **移动端单测回归**：`cd mobile && npx vitest run`：30 个测试套件、118 项单元测试全量 PASS（含 `MessageBubble.codeScroll.test.tsx` 等复杂交互测试）。
+- **服务端远程测试**：`npx vitest run src/main/remote`：10 个测试文件、44 项单元测试全部通过（包含 `remoteFs.test.ts`、`fsBrowse.test.ts`、`deviceRegistry.test.ts` 等）。
+- **人工场景验证**：
+  - 纯文本文件点击铅笔图标流畅进入编辑态，语法高亮与行号对齐无偏移；
+  - 超过 512KB 文件进入编辑前平滑展示全量加载指示；
+  - 编辑打字期间关闭抽屉再次进入，草稿原位无损恢复；
+  - 有未保存改动时点击返回、关闭或按物理返回键，精准弹出三选确认框，放弃后干净退出、取消后留在原地、保存后成功落盘；
+  - 外部修改文件时弹出冲突条，点击「保留我的修改」维持用户输入。

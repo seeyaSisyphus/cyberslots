@@ -1,4 +1,4 @@
-本章 156 个功能模块（编号至 4.163）已按模块拆分为独立文件：
+本章 173 个功能模块（编号至 4.180）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -83,7 +83,7 @@
 | 4.86 手机端斜线命令补全 · 跨引擎推送命令主进程缓存与生命周期同步 · 桌面 SlashMenu 同构 | [04-86-mobile-slash-commands.md](04-86-mobile-slash-commands.md) |
 | 4.87 手机端 Plan 模式交互降噪与防误触 · 控件行纯图标化 · 顶栏减负 · 气泡释义与退出按钮 | [04-87-mobile-plan-mode-ux.md](04-87-mobile-plan-mode-ux.md) |
 | 4.88 手机端 sidechat（分支对话）支持 · 独立只读分支 · 跨端协议通道 · 全屏覆层与参数独立配置 | [04-88-mobile-sidechat.md](04-88-mobile-sidechat.md) |
-| 4.89 手机端渐进式加载滚动跳拽消除 · 用户意图即时解守卫 · 异步图片等高骨架网格 | [04-89-mobile-progressive-load-smoothness-and-img-skeleton.md](04-89-mobile-progressive-load-smoothness-and-img-skeleton.md) |
+| 4.89 手机端渐进式加载滚动跳拽消除 · 首屏完整回合保障与 Paint 前滚动恢复 · 异步图片等高骨架网格 | [04-89-mobile-progressive-load-smoothness-and-img-skeleton.md](04-89-mobile-progressive-load-smoothness-and-img-skeleton.md) |
 | 4.90 手机端用量统计模型聚合多列排序 · 右上角排序按钮 · 本地持久化与恢复 | [04-90-mobile-usage-model-sort.md](04-90-mobile-usage-model-sort.md) |
 | 4.91 手机端会话操作弹窗精简与排版对齐（去重复标题 · 图标左右对称间距 · 顺序与文案精炼重排） | [04-91-mobile-session-title-menu-polish.md](04-91-mobile-session-title-menu-polish.md) |
 | 4.92 手机端消息流与输入框 12px 呼吸间距收口（消息滚动区 pb-3 + 输入框 pt-1 · 消除输出中与回合统计栏紧贴局促感） | [04-92-mobile-session-composer-breathing-space.md](04-92-mobile-session-composer-breathing-space.md) |
@@ -133,7 +133,7 @@
 | 4.137 移动端与桌面端归档会话管理全链路体验与性能升级（归档时间排序双端对齐 · 文件夹/平铺分段选择器 · 双向手势左滑删除/右滑还原 · 批量清理抽屉与预览模式 · 危险管理卡片化重构 · 消除会话内按钮重复 · 450+ 节点流式分页与折叠卸载） | [04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md](04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md) |
 | 4.138 跨端文件夹选择器升级 · 应用内置多选与购物车体系 · 桌面端拖拽导入 · 通用设置双模切换 · 移动端列表化与无缝下钻防闪烁 | [04-138-folder-picker-multi-select-and-builtin-browser.md](04-138-folder-picker-multi-select-and-builtin-browser.md) |
 | 4.139 移动端计划评审贴底大抽屉形态升级与主次操作收口 · 告别 240px 狭小浮窗 · 去除嵌套框一体化通铺 · 顶栏清洗底层工具名 · 主次按钮横向栅格重构 | [04-139-mobile-plan-review-dock-sheet-and-actions-parity.md](04-139-mobile-plan-review-dock-sheet-and-actions-parity.md) |
-| 4.140 手机端工作区文件预览与在线编辑 · git gutter 行级变更色条（跨端同构） | [04-140-mobile-workspace-file-preview-edit.md](04-140-mobile-workspace-file-preview-edit.md) |
+| 4.140 手机端工作区文件预览与在线编辑 · CodeEditor 叠层高亮 · 防丢防冲突三层防护 · git gutter 行级色条 | [04-140-mobile-workspace-file-preview-edit.md](04-140-mobile-workspace-file-preview-edit.md) |
 | 4.141 跨端 Mermaid 语法自动修复容错管线与特殊符号自愈体系（原始源码优先 · 多规则逐级自愈 · 沙盒二次校验 · 嵌套方括号与特殊形状保护 · 回归语料固化） | [04-141-mermaid-repair-pipeline-and-llm-syntax-healing.md](04-141-mermaid-repair-pipeline-and-llm-syntax-healing.md) |
 | 4.142 手机端切换引擎与 Fork 分支系统返回键直达首页与草稿无损继承（replaceState 历史栈覆盖 · 根除回溯原主会话 · 抽屉虚拟历史前置出栈 · 切引擎正文与图片草稿迁移 · 契约 69） | [04-142-mobile-fork-and-engine-switch-back-to-home.md](04-142-mobile-fork-and-engine-switch-back-to-home.md) |
 | 4.143 移动端 BrandSpinner 品牌星芒加载图标配色全链路收敛 · 消除浅色模式下继承 currentColor 导致的墨色发黑 · 全应用页面大占位与活动窗统一绑定品牌主体色 var(--accent) / var(--brand-star) | [04-143-mobile-brand-spinner-accent-color-unification.md](04-143-mobile-brand-spinner-accent-color-unification.md) |
@@ -157,3 +157,20 @@
 | 4.161 移动端赛马执行过程抽屉与主对话统一流渲染管线 · StreamItems 公共出口抽象 · 思考折叠与活动窗同构 · 抽屉内审批直通横幅 | [04-161-mobile-race-lane-sheet-stream-items-pipeline.md](04-161-mobile-race-lane-sheet-stream-items-pipeline.md) |
 | 4.162 移动端变更对比在途状态保持 · 首个变更块单次定位 · 上下文折叠保留 · 右上角关闭按钮视觉对齐 | [04-162-mobile-workspace-diff-scroll-preserve-and-close-align.md](04-162-mobile-workspace-diff-scroll-preserve-and-close-align.md) |
 | 4.163 浏览器与桌面控制稳定性加固（内置浏览器可见性等待事件驱动与 12s 熔断 · 截屏锁屏守卫与空帧重试 · 侧车连续超时看门狗 · 截图超限两档降编与推流日志节流） | [04-163-browser-and-computer-stability-and-watchdog.md](04-163-browser-and-computer-stability-and-watchdog.md) |
+| 4.164 上下文压缩结果前后对称百分比与释放量全引擎统一展示 · 根除单百分比歧义 · Codex / Claude / Kimi KAP / omp 跨引擎对齐与优雅降级 | [04-164-context-compaction-symmetric-percentage-parity.md](04-164-context-compaction-symmetric-percentage-parity.md) |
+| 4.165 桌面端代码变更 diff 视图三档布局切换 · 单栏统一 / 左右两栏 / 上下两栏 · 纵向滚动实时同步横向各自独立 · 斜纹占位行与批注等高占位 | [04-165-desktop-workspace-diff-layout-switch.md](04-165-desktop-workspace-diff-layout-switch.md) |
+| 4.166 衍生会话定时任务去向一次性把关行条 CronRail · 会话专属定时任务视图精简与去全部跳转 · 抽屉信息与操作层级分流 | [04-166-cron-rail-and-scoped-session-cron-view.md](04-166-cron-rail-and-scoped-session-cron-view.md) |
+| 4.167 桌面端 opencode 模型选择与思考深度收归统一 ModelPicker · 复合算力仪表盘与 Provider 分组归并 · 移动端 Sidechat 输入框圆角与底栏规范收口 | [04-167-opencode-model-picker-unified-and-sidechat-layout-parity.md](04-167-opencode-model-picker-unified-and-sidechat-layout-parity.md) |
+| 4.168 移动端赛马全链路回路与克制苹果风重构 · 首页专属赛马看板条与已归档已删除排除 · 赛马大厅极简克制苹果风重构与执行过程正名 · 桌面侧栏会话行赛马徽标 | [04-168-mobile-race-navigation-loop-and-restrained-ui.md](04-168-mobile-race-navigation-loop-and-restrained-ui.md) |
+| 4.169 移动端会话流与侧聊对话顶部动态羽化渐变遮罩 · 消除滚出 Header 文本硬切 · 与首页同构 36px 平滑淡出 · 最顶端实色保真 | [04-169-mobile-conversation-top-mask-feathering.md](04-169-mobile-conversation-top-mask-feathering.md) |
+| 4.170 移动端弹层下拉手势移除与去横条 · Header下方去线 · 独立关闭按钮与回退拦截闭环 | [04-170-mobile-sheet-pull-to-dismiss-removal-and-header-delimiters.md](04-170-mobile-sheet-pull-to-dismiss-removal-and-header-delimiters.md) |
+| 4.171 移动端首页 Tab 栏下方动态羽化渐变遮罩 · 消除卡片上滑硬切 · 上下 36px 对称羽化 · 顶端实色保真与 Tab 切换自愈 | [04-171-mobile-home-top-mask-feathering.md](04-171-mobile-home-top-mask-feathering.md) |
+| 4.172 移动端通知 Tab 栏目移除与 4-Tab 黄金等分布局 · 告别低频只读已读日志堆 · 彻底释放 25% 顶栏排版宽度 · CronCard 组件解耦与底层推送对账保真 | [04-172-mobile-notification-tab-removal-and-four-tab-layout.md](04-172-mobile-notification-tab-removal-and-four-tab-layout.md) |
+| 4.173 移动端模型与思考深度选择器纯净微排版 · 去除生硬斜线与箭头 · 零底色无大胶囊 · 忠实色彩语义与字阶微差 · 根除末字羽化发虚缺陷 | [04-173-mobile-model-effort-picker-pure-layout-and-truncation.md](04-173-mobile-model-effort-picker-pure-layout-and-truncation.md) |
+| 4.174 向用户提问自定义回答全链路持久化与状态机闭环 · SessionManager answeredNote 记账与 '__note__' 哨兵 · Kimi KAP permission.resolved note 透传 · 根除无预设选项自定义作答误判已跳过 | [04-174-ask-user-custom-reply-persistence-and-state-parity.md](04-174-ask-user-custom-reply-persistence-and-state-parity.md) |
+| 4.175 手机端提问级回退原图附件 Base64 提取与输入框草稿恢复闭环 · 桌面物理路径转 Data URL · 移动端 handleConfirmUndo 图片草稿与聚焦对齐 | [04-175-mobile-undo-prompt-image-draft-restoration.md](04-175-mobile-undo-prompt-image-draft-restoration.md) |
+| 4.176 双端代码编辑卡片真实数据呈现 · 去伪 M 状态字母与三槽列位保位 · 主进程 LCS 行数同源补算 · 展开 Diff 行级折叠与未改动行收拢 | [04-176-edit-card-diff-hunk-folding-and-count-parity.md](04-176-edit-card-diff-hunk-folding-and-count-parity.md) |
+| 4.177 双端 Codex 现代几何层级重塑 · 同心圆环律与垂直贯穿对齐 · 文本输入呼吸安全区 · 贴底抽屉 20px 黄金圆角 · 移动端未安装引擎过滤 | [04-177-codex-style-geometry-hierarchy-and-alignment-parity.md](04-177-codex-style-geometry-hierarchy-and-alignment-parity.md) |
+| 4.178 双端赛马横条 TopRails 架构重塑与原地手风琴展开 · 告别悬浮浮层与底部抽屉 · 统一贴合输入框上卡 · 点击原地平滑展开态势 | [04-178-race-bar-toprails-in-place-accordion-parity.md](04-178-race-bar-toprails-in-place-accordion-parity.md) |
+| 4.179 桌面端工作区文件预览 Ctrl+A 选区收敛与大文件全文复制 · 根除页面外壳越界全选 · 源码与 Markdown 模式分流 · 快捷键清单收录 | [04-179-desktop-workspace-file-preview-select-all-parity.md](04-179-desktop-workspace-file-preview-select-all-parity.md) |
+| 4.180 各类魔法贴原内容查看大窗 · 提问回退选区快照保真 · 页面批注打通与截断知情权 | [04-180-magic-chips-viewer-and-undo-selections-parity.md](04-180-magic-chips-viewer-and-undo-selections-parity.md) |

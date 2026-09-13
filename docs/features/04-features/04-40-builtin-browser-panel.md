@@ -89,4 +89,46 @@
 - **可见性等待改事件驱动（消除 250ms 轮询延迟）**：`WebBrowserService.ts` 引入 `agentViewReadySubs` 一次性订阅体系与 `onAgentViewReady(sessionId, cb)` 接口，在 dock 挂载（`setBounds`）、主窗挂载（`mountTab`）与独立弹出窗（`fitPopup`）三处 bounds 零→非零关键路径统一兑现（兑现前复核 `agentViewReady` 防止假唤醒）；`BrowserService.ts` 的 `builtinSessionPage` 解析等待从 250ms 轮询升级为「挂载事件监听 + `appAttachWaitMs` 总超时」，一旦面板就绪立即唤醒，大幅消除空转延迟；并在挂载后增加兜底复核，堵住初查与订阅间隙的极微小漏接竞态。
 - **12s 超时快速熔断（根治重试链雪崩）**：针对面板被覆盖层（设置/审批/赛马等）遮挡导致的超时异常，引入会话级熔断器 `viewWaitCircuit`（`BUILTIN_VIEW_CIRCUIT_MS = 12_000ms`）。超时后 12 秒内该会话后续发起的浏览器工具调用不再强制等待 5 秒，而是以同款文案即刻抛出错误快速失败；熔断期内仍每次调用 `requestAgentPanel` 保证展开自愈通道；一旦覆盖层收起或网页面板重新可见，`onAgentViewReady` 事件触发立即解除熔断，自愈恢复正常执行。
 
-详见独立模块文档 [04-163-browser-and-computer-stability-and-watchdog.md](04-163-browser-and-computer-stability-and-watchdog.md)。[→ 返回总览](../index.md)
+## 本对话新增 / 完善的内置浏览器能力（内置浏览器静默后台优先运行 · 彻底废弃强弹面板通道 · 后台虚拟视口与无 rAF 直投保障 · 截图明确降级引导，2026-09-12，Commit `978eb9d`）
+
+用户在实际使用中反馈：AI 引擎调用内置浏览器（`browserUseMode === 'builtin'`）时，总会强行展开右侧面板抢占焦点打扰正常操作；若面板被覆盖层遮挡或窗口最小化，则会陷入等待超时或熔断报错；同时针对用户关切的「最小化能否截图？不截图 agent 还能正常操作网页吗？」进行了深入技术研判与架构重构。全面实施「**静默后台优先**」机制并解决无 display surface 与无 rAF 驱动的系统级断裂：
+
+- **彻底废弃强弹面板 IPC 通道（`BrowserService.ts` / `WebBrowserService.ts` / `ipc.ts` / `preload/index.ts` / `chatStore.ts`）**：
+  全面移除 `IPC.webPanelRequest`（`web:panel-request`）、`BuiltinBrowserHost.requestAgentPanel` 与渲染层 `chatStore.onWebPanelRequest` 链路；浏览器工具层执行时彻底与桌面视图解耦，不再强弹右侧面板、不切会话、不抢焦点，网页面板纯粹作为用户自主观察与人工调试的窗口。
+- **面板不可见自动改用 agent 后台标签页（`BrowserService.ts`）**：
+  当 `!host.agentViewReady(sessionId)`（右侧面板未展开、窗口最小化、被覆盖层遮挡）时，不等待视图就绪、不弹面板、不熔断报错，自动复用或新建该会话专属的 agent 后台标签页（`mountTab` 0×0 bounds 保活挂载）；彻底废弃旧版的 `viewWaitCircuit` 熔断器，秒级切入后台静默执行。
+- **后台虚拟桌面视口注入（`hostTypes.ts` / `BuiltinBrowserHost.ts` / `WebBrowserService.ts` / `BrowserService.ts`）**：
+  实测发现 Electron WCV 在 0×0 挂载下，浏览器默认 `window.innerWidth / innerHeight` 均为 0，导致现代网页的响应式媒体查询、骨架屏懒加载、`IntersectionObserver`、无限滚动等全部崩溃失真。系统新增 `agentSetBackgroundViewport` 接口，后台 agent tab 在挂载及每次导航就绪时，通过 CDP `Emulation.setDeviceMetricsOverride` 注入 1280×800 虚拟桌面视口（DPR=1，mobile=false），确保 WCV 在保持 0×0 物理不可见的同时，DOM 具备标准桌面布局几何。
+- **后台无 rAF 环境点击与悬停 force 直投（`BrowserService.ts`）**：
+  实测探针发现 Electron 0×0 视口下即使开启 `backgroundThrottling: false`，Chromium 也不会触发 `requestAnimationFrame`（rAF），导致 Playwright 在选择器点击（click）与悬停（hover）前默认的 actionability 稳定性检查（等待元素停止位移）挂死超时。引入 `isBackgroundAgentPage` 判定：后台 agent 页的选择器点击与悬停自动开启 `force: true`，绕过无 rAF 下的稳定性检查，按元素中心坐标直接通过 CDP 派发鼠标事件直投；uid 路径走原生 DOM `.click()` 不受影响；动作后等待 `waitAfterAction` 避免在后台页等待页面稳定。
+- **回合中途面板收起无缝交接（`BrowserService.ts`）**：
+  若 agent 之前正在操作用户可见页，用户在回合中途收起面板，系统检测到可见性丢失后自动转移至 agent 后台页，并通过 `carryBuiltinBackgroundUrl` 将当前 URL 迁移过去继续执行，用户本身的标签页不受任何触碰与干扰。
+- **观测旁路防副作用保障（`BrowserService.ts`）**：
+  手机端投屏推流（screencast）、单帧获取等观测旁路标记为 `builtinBackground: "reuse"` 模式，只复用已有后台页，绝不因单纯的外部观测而静默新建后台页；若当前无后台页可用则快速返回错误。
+- **后台截图明确降级引导（`BrowserService.ts`）**：
+  实测证实 Electron WCV 在窗口隐藏、最小化或 0×0 挂载时缺乏真实 display surface，`capturePage` 与 CDP 离屏截图均无法出图。`take_screenshot` 明确抛出友好降级错误：「内置浏览器后台运行中（面板未展开/窗口最小化），无法截图；可改用 snapshot/extract_content 等文本工具」，引导 AI 引擎平滑降级到 DOM/AX 树等文本工具高效完成任务。
+- **自动化单测与回归验证**：
+  `src/main/browser/BrowserServiceBuiltin.test.ts` 17 项单元测试全量 PASS，覆盖后台建页、复用、中途交接、CDP 虚拟视口、选择器 force 直投、观测旁路不建页与截图降级提示等全链路分支。
+详见独立模块文档 [04-163-browser-and-computer-stability-and-watchdog.md](04-163-browser-and-computer-stability-and-watchdog.md)。
+
+## 本对话新增 / 完善的内置浏览器能力（弹出窗左上角会话微胶囊与点击定位 · 书签栏按需折叠与更多菜单动效 · 批注光标穿透修复，2026-09-12，Commit `688b5be` / `ca010bd`）
+
+用户在多会话并发开发时反馈：「弹出的浏览器，左上角显示对话名称？不然也不知道哪个里的？合理吗？怎么设计」。经技术研判属于**多任务多会话场景下弹出独立窗口缺少会话归属标识与一键回溯定位能力的功能设计遗漏收口**。全面实施弹窗会话微胶囊、主窗一键定位与面板体验打磨：
+
+- **弹出窗左上角所属会话微胶囊（Session Pill，`src/renderer/popup.html` 与 `src/renderer/src/popup/main.ts`）**：
+  - **视觉形态与布局**：在 Chrome 经典双层顶栏的最顶层 `#tabs` 最左端首位渲染 `.session-pill` 徽章按钮，内置 11.5px 对话小气泡图标（`MessageSquare` SVG）与会话短标题，右侧通过纤细半透明竖分割线（`.session-divider`）与网页标签页优雅隔离；
+  - **自适应截断保护**：微胶囊声明 `max-w-[160px]` 配合 `truncate` 文本截断，无论会话名称多长均保证不挤占右侧标签页与系统控制按钮；底衬采用自适应主题色的柔和微金/微墨色槽（`color-mix(in srgb, var(--accent) 14%, transparent)`），深浅色模式均高级通透；
+  - **双语悬浮提示（Tooltip）**：鼠标悬停展示两行清晰提示：「所属对话: <会话名> · <工作区路径>\n点击在主窗口中定位此对话」（英文为 `Chat Session: ...\nClick to locate this session in main window`），完整交代会话名称与工程上下文。
+- **主进程 Query 透传与点击穿透主窗定位（`WebBrowserService.ts` / `ipc.ts` / `preload/index.ts`）**：
+  - **Query 参数透传**：`WebBrowserService.ts` 的 `popOut` 创建弹出窗时，在加载 `popup.html` 的 Query 参数中注入 `&sessionTitle=${encodeURIComponent(sessionTitle)}`，并在 `WebGroup` 实例中留存 `sessionTitle`；
+  - **点击唤起主窗与侧栏定位（`webFocusSession`）**：微胶囊声明 `-webkit-app-region: no-drag` 并绑定点击交互，通过新增 `webFocusSession` IPC 调用主进程 `focusSession(sessionId)`：先执行 `focusMainWindow()` 将主窗口置于前台，再通过 `IPC.sessionActivate` 推送渲染层退出遮罩并在侧栏中精准展开、高亮并滚动到该会话，打通「弹出网页 → 宿主对话」双向闭环；周围留白区依然保持原生窗口拖拽移动能力。
+- **内嵌面板书签栏按需折叠与更多菜单动效（`src/renderer/src/components/WebBrowserPanel.tsx`）**：
+  - **更多菜单动画与 Esc 关闭**：内嵌面板工具栏更多下拉菜单（`MoreHorizontal`）接入 `useMenuAnimation`（160ms `pop-in`/`pop-out` 与 `leaving` 态指针保护）与 `useEscClose`，消除生硬硬切与失焦悬挂；
+  - **书签栏按需折叠与持久化记忆**：内置浏览器定位为开发调试与自动化观测工具而非主力浏览器，重度书签管理器 ROI 极低。在更多菜单中增加「显示书签栏」独立开关项，通过 `localStorage`（`cs.webShowBookmarks`）记忆用户偏好，关闭后彻底隐藏书签栏，将 28px 垂直空间完整释放给网页视图；
+  - **Agent 控制页签专属标注**：自动化 Agent 正在控制的后台或可见页签在页签条上显式标注机器人图标与「Agent 正在控制的标签页（禁止冻结）」多语言提示，与人类页签清晰分流。
+- **批注模式光标防穿透修复（`src/main/webbrowser/annotationLayer.ts`）**：
+  - 此前批注模式下为捕获页面元素在全局注入了 `*{cursor:crosshair!important}`，该规则强行穿透污染了批注卡片内部控件。修复为在批注卡宿主容器 `#__cyber-annotate-host`、卡片本体、文本框（`textarea`）与按钮上显式声明 `cursor: auto!important` / `cursor: text!important` / `cursor: pointer!important`，阻止十字准星穿透，输入框与按钮指针恢复标准交互。
+- **自动化测试与验证**：
+  - 全量通过 `npm run typecheck`（Node + Web 双配置）与 `scripts/hooks-guard.mjs` 静态守卫扫描；`npx vitest run src/main/webbrowser` 4 个测试套件 45 项单元测试全部 PASS。
+
+[→ 返回总览](../index.md)

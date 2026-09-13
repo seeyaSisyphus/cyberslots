@@ -42,4 +42,13 @@
     - **① 用量统计面板等待升级（`mobile/src/components/UsageStatsTab.tsx`）**：将 `!data && loading` 处的等待态替换为 `<div className="hero-in"><BrandHero size={56} /></div>`，搭配 `.hero-in` 错峰入场（拉霸机先就位，文案 120ms 后上浮），消除全屏大空白下的空旷感，与桌面端 `UsageView` 形成同构；
     - **② 会话详情页整页冷启动等待升级（`mobile/src/pages/SessionPage.tsx`）**：在列表尚未就绪（`!listLoaded`，F5 直达/断线重连）与会话数据在途（`!session`）时，同样统一升级为 `BrandHero size={56}` + `.hero-in` 动效，与移动端首页首屏连接建立保持 100% 体验一致；
     - **③ 短耗时瞬态拉取保持克制**：会话内空引导保持已有的 `BrandHero size={64}`，而切入会话时的毫秒级本地消息尾部拉取（`!tailLoaded`）坚决保留轻量指示，杜绝数十毫秒瞬态请求将 3.2s 长周期拉霸动效腰斩导致的界面跳变闪烁。
+
+- **BrandSpinner 组件级默认绑定主题色与全仓违规 loading 清零（2026-09-12，组件封装设计遗漏与规范收口，Commit `7f1b587`）**：
+  - **问题与根因（组件封装设计遗漏）**：此前排查浅色模式下继承正文墨色发黑问题时，仅依赖在业务调用层人肉添加 `color="var(--accent)"` 或 `className="text-accent"` 规避；这种把样式保障义务推给业务调用方的做法违背了组件封装契约，导致调用方极易漏传（典型如输入框上方隔离区待合流行条 `WorktreeMergeBar.tsx` 仅写 `<BrandSpinner size={12} className="shrink-0 self-center" />`，在暗色模式下继承文字正文颜色退化为 3 个发灰发白的小点，用户直接质询「loading 不是封装成一个组件各处调用的吗」）；同时代码库中仍残留少量未合规的 `lucide Loader2` + `animate-spin` 与 `RotateCw animate-spin`（如 `WebAcceptCompareDialog`、`WebExternalAnnotateDialog`、`WebBrowserPanel`）。
+  - **收口改动**：
+    - **① 底座组件智能默认主题色封装（`src/renderer/src/components/brand.tsx` / `mobile/src/components/BrandSpinner.tsx`）**：双端底座组件内部统一扩展并收敛为 `const resolvedFill = color ?? (/\btext-/.test(className) ? 'currentColor' : 'var(--accent)');`。调用方直接调用 `<BrandSpinner />` 零心智负担，内部天生默认呈现金色品牌主体色（`var(--accent)`），杜绝因父容器带有 `text-ink-faint` / `text-ink-soft` 或未声明前景色导致退化为灰点；当 `className` 中包含 `text-*` 语义类（如 `text-warn`、`text-err`、`text-ink-faint`）时自动回退为 `currentColor`；当显式传入 `color` 属性（如实色按钮上的 `#fff`、`var(--bg)`）时拥有最高优先级覆盖。
+    - **② 违规通用 Spinner 全量清零（`WebAcceptCompareDialog.tsx` / `WebExternalAnnotateDialog.tsx` / `WebBrowserPanel.tsx`）**：全面移除残留的 `lucide Loader2` 与 `animate-spin`，统一接入 `BrandSpinner`；网页重载按钮状态机接入 `{loading ? <BrandSpinner size={13} /> : <RotateCw size={13} />}`。
+    - **③ 双端 50 余处调用点实色高对比与语义状态色核查**：`WorktreeMergeBar.tsx` 待合流忙碌态恢复金色品牌色；实色背景主按钮（`WorkspaceDialog`、`WorktreeDeleteDialog`、`FilePreview`、`RaceSetup` 等）显式绑定 `color="#fff"` 或 `color="var(--bg)"` 保证高对比可读；删除/中断/错误操作绑定 `color="var(--err)"`，警告/继续操作绑定 `color="var(--warn)"`，定格态绑定 `text-ink-faint`。
+    - **④ 研发规范精简收口（`AGENTS.md`）**：在 `AGENTS.md` 品牌 loading 动效规范中精简为单条约束：明确组件内部默认绑定品牌主题色，无需业务调用方手动传参，仅在定制语义或实色按钮时显式覆盖；同步废弃已合入主干的旧规则冗余文件 `.qoder/rules/brand-loading.md`。
+    - **⑤ 自动化回归与测试验证**：扩充并验证 `BrandSpinner.test.tsx`、`WorktreeMergeBar.test.tsx`、`WorktreeMergePanel.test.tsx` 单元测试通过；双端 `npm run typecheck`（Node + Web 双配置 + 462 个文件 hooks 守卫）零错误通过。
 > [← 返回总览](../index.md)

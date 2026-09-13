@@ -169,8 +169,9 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈与 junction 摘链穿透回归等 13 项系统级单测 |
 | `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带等 18 项合流单测 |
 | `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
-| `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
+| `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；在 `appendSystemNote`（提交/合流/迁移系统公告）直写磁盘后通过 `session.noteAppended` 事件广播同步渲染层内存，消灭旧内存覆盖缺陷；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
 | `src/main/engine/SessionManager.worktreeOpsGuard.test.ts` | 隔离区写操作占用闸单元测试：覆盖同会话重入拒绝、跨会话共享检出冲突拦截、占用期 prompt/steer 拦截与 cron 视忙排队及恢复（4/4 PASS） |
+| `src/renderer/src/store/chatStore.noteAppended.test.ts` | 主进程系统公告推送事件单元测试：覆盖渲染层折叠追加可见性、同 ID 幂等查重与不触发二次落盘调度（3/3 PASS） |
 | `src/main/ipc.ts` / `src/shared/ipc.ts` | 定义并注册 10 项 Worktree 专属 IPC 通道与数据结构（inspect, merge, delete-precheck 等） |
 | `src/main/remote/rpcHandler.ts` / `src/shared/remote.ts` | 注册 5 项远程合流 RPC（`worktree.mergePrecheck/Apply/Abort/Finalize/Dispatch`），复用 `SessionManager` 忙闸（4009）、末引用卡口与热重启编排；服务端拼装提示词 |
 | `src/main/remote/remoteService.worktreeMerge.test.ts` | 覆盖不可见会话 4004、非 worktree、busy 4009、AI 提交/解冲突提示词装配、finalize 补推等 10 项 RPC 单元测试 |
@@ -225,6 +226,11 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 运行 `npx vitest run src/main/worktree/WorktreeMerge.test.ts`（19/19 PASS），验证了 finalize 与 cleanup 之间隔离检出变脏时，`mergeCleanupEntry` 自动放弃删除并返回 `'kept'`，任务分支与检出完整保留；
    - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】中沉淀「隔离检出写操作占用闸与跨会话互斥契约」及「未提交改动防强删兜底契约」；
    - 全工程 `npm run typecheck`（Node + Web 双配置）与静态守卫扫描零错误通过。
+
+7. **系统公告内存与磁盘实时同步验证（2026-09-13 收口）**：
+   - 运行 `npx vitest run src/renderer/src/store/chatStore.noteAppended.test.ts`（3/3 PASS），验证了主进程在 `quickCommit`、`mergeFinalize` 与 `migrateWorktreeSession` 直写系统公告后，通过 `session.noteAppended` 事件推送即时追加进渲染层内存消息流，打开中的会话首帧可见；
+   - 验证了同 ID 幂等查重机制以及追加时不触发 `schedulePersist`，彻底根除桌面端持旧内存副本在后续防抖保存时将磁盘新公告抹除覆灭的隐患；
+   - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范】沉淀「主进程直写系统公告内存与磁盘实时同步契约（强制）」。
 ---
 
 > [← 返回功能索引](../index.md)
