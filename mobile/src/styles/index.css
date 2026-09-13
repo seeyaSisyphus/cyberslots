@@ -1429,6 +1429,13 @@ body {
   transition: height 140ms cubic-bezier(0.55, 0.06, 0.68, 0.19);
 }
 
+/* edge-to-edge 接管模式（html[data-kb-takeover]，见 useKeyboardInset）：内核按帧推送键盘
+   几何，垫高必须直接跟随 —— 再叠自己的缓动会与 IME 动画互相追赶，观感即"不够丝滑"。 */
+html[data-kb-takeover='1'] .keyboard-inset-in,
+html[data-kb-takeover='1'] .keyboard-inset-out {
+  transition: none;
+}
+
 /* 底部导航条：滑入/滑出（随页面显隐，不再硬切） */
 @keyframes navbar-up {
   from {
