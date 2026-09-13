@@ -35,6 +35,7 @@ import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, ty
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
+import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
@@ -812,6 +813,9 @@ export default function SideChatOverlay({
     [shown],
   );
   const turnTexts = useTurnTexts(messages);
+  // 键盘避让：整屏浮层根节点按系统输入法占高让出底部空间（resizes-content 生效时恒 0，零介入），
+  // 让列尾 shrink-0 的 composer 抬到键盘上方；不依赖内核是否自动平移可视视口。
+  const kbInset = useKeyboardInset();
 
   if (!mounted) return null;
 
@@ -821,8 +825,8 @@ export default function SideChatOverlay({
   if (!branch) {
     return (
       <div
-        className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-        style={{ background: 'var(--bg)' }}
+        className={`fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        style={{ background: 'var(--bg)', paddingBottom: kbInset || undefined }}
       >
         <div
           className="relative z-10 flex shrink-0 items-center gap-2 px-3.5 py-2.5"
@@ -936,8 +940,8 @@ export default function SideChatOverlay({
 
   return (
     <div
-      className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-      style={{ background: 'var(--bg)' }}
+      className={`fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+      style={{ background: 'var(--bg)', paddingBottom: kbInset || undefined }}
     >
       {/* 头部：高通透毛玻璃、零分割线（移动端一体化规范） */}
       <div

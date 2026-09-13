@@ -206,74 +206,84 @@ export default function App(): JSX.Element {
         </div>
       )}
 
-      {/* Toast：进场 pop-in，离场 pop-out 播完才卸载 */}
-      {toastAnim.mounted && (
-        <div
-          className={`fixed left-0 right-0 top-3 z-50 flex justify-center px-4 ${toastAnim.leaving ? 'overlay-out pointer-events-none' : 'overlay-in'} ${lastToastRef.current.actionLabel ? '' : 'pointer-events-none'}`}
-        >
-          <div
-            className={`flex items-center gap-3 rounded-full py-1.5 pl-4 pr-2 text-[12.5px] ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
-            style={{
-              background: 'var(--bg-active)',
-              color: 'var(--ink)',
-              border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
-              boxShadow: '0 4px 16px rgba(0,0,0,.25)',
-            }}
-          >
-            <span className={lastToastRef.current.actionLabel ? '' : 'pr-2'}>{lastToastRef.current.message}</span>
-            {lastToastRef.current.actionLabel && (
+      {/* 顶部浮层栈：更新提示与 Toast 共用一处定位 —— 统一避让系统状态栏（edge-to-edge 下
+          fixed 元素不吃应用外壳的 padding-top），纵向排列避免两条胶囊在同一坐标互相压叠。
+          更新提示常驻在最上方，Toast 出现在其下方，避免常驻元素被推来推去。 */}
+      <div
+        className="fixed left-0 right-0 z-50 flex flex-col items-center gap-2 px-4 pointer-events-none"
+        style={{ top: 'calc(env(safe-area-inset-top, 0px) + 12px)' }}
+      >
+        {/* 发现新版本非侵入式更新提示：用户自主决定何时更新，绝不静默刷新打断输入 */}
+        {hasUpdate && (
+          <div className="flex w-full justify-center pointer-events-none">
+            <div
+              className="pointer-events-auto flex items-center gap-2.5 rounded-full py-1.5 pl-3.5 pr-2 text-[12px] shadow-lg animate-fade-in"
+              style={{
+                background: 'var(--bg-panel)',
+                color: 'var(--ink)',
+                border: '1px solid color-mix(in srgb, var(--accent) 55%, var(--line))',
+                boxShadow: '0 4px 20px rgba(0,0,0,.25)',
+              }}
+            >
+              <span className="flex h-2 w-2 shrink-0 rounded-full bg-accent animate-pulse" />
+              <span className="font-medium text-ink">{t('versionUpdateAvailable')}</span>
               <button
-                onClick={() => {
-                  const fn = lastToastRef.current.onAction;
-                  useRemoteStore.setState({ toast: null });
-                  fn?.();
-                }}
-                className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold transition-transform active:scale-95"
-                style={{
-                  background: 'var(--accent)',
-                  color: '#fff',
-                }}
+                type="button"
+                onClick={applyUpdate}
+                className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold text-white transition active:scale-95"
+                style={{ background: 'var(--accent)' }}
               >
-                {lastToastRef.current.actionLabel}
+                {t('updateNow')}
               </button>
-            )}
+              <button
+                type="button"
+                onClick={dismissUpdate}
+                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] text-ink-faint hover:text-ink transition active:scale-90"
+                aria-label={t('updateLater')}
+                title={t('updateLater')}
+              >
+                ✕
+              </button>
+            </div>
           </div>
-        </div>
-      )}
-      {/* 发现新版本非侵入式更新提示：用户自主决定何时更新，绝不静默刷新打断输入 */}
-      {hasUpdate && (
-        <div className="fixed left-0 right-0 top-3 z-50 flex justify-center px-4 pointer-events-none">
+        )}
+
+        {/* Toast：进场 pop-in，离场 pop-out 播完才卸载 */}
+        {toastAnim.mounted && (
           <div
-            className="pointer-events-auto flex items-center gap-2.5 rounded-full py-1.5 pl-3.5 pr-2 text-[12px] shadow-lg animate-fade-in"
-            style={{
-              background: 'var(--bg-panel)',
-              color: 'var(--ink)',
-              border: '1px solid color-mix(in srgb, var(--accent) 55%, var(--line))',
-              boxShadow: '0 4px 20px rgba(0,0,0,.25)',
-            }}
+            className={`flex w-full justify-center ${toastAnim.leaving ? 'overlay-out' : 'overlay-in'} ${lastToastRef.current.actionLabel ? 'pointer-events-auto' : 'pointer-events-none'}`}
           >
-            <span className="flex h-2 w-2 shrink-0 rounded-full bg-accent animate-pulse" />
-            <span className="font-medium text-ink">{t('versionUpdateAvailable')}</span>
-            <button
-              type="button"
-              onClick={applyUpdate}
-              className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold text-white transition active:scale-95"
-              style={{ background: 'var(--accent)' }}
+            <div
+              className={`flex items-center gap-3 rounded-full py-1.5 pl-4 pr-2 text-[12.5px] ${toastAnim.leaving ? 'pop-out' : 'pop-in'}`}
+              style={{
+                background: 'var(--bg-active)',
+                color: 'var(--ink)',
+                border: '1px solid color-mix(in srgb, var(--line) 70%, transparent)',
+                boxShadow: '0 4px 16px rgba(0,0,0,.25)',
+              }}
             >
-              {t('updateNow')}
-            </button>
-            <button
-              type="button"
-              onClick={dismissUpdate}
-              className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[11px] text-ink-faint hover:text-ink transition active:scale-90"
-              aria-label={t('updateLater')}
-              title={t('updateLater')}
-            >
-              ✕
-            </button>
+              <span className={lastToastRef.current.actionLabel ? '' : 'pr-2'}>{lastToastRef.current.message}</span>
+              {lastToastRef.current.actionLabel && (
+                <button
+                  onClick={() => {
+                    const fn = lastToastRef.current.onAction;
+                    useRemoteStore.setState({ toast: null });
+                    fn?.();
+                  }}
+                  className="rounded-full px-2.5 py-0.5 text-[11.5px] font-semibold transition-transform active:scale-95"
+                  style={{
+                    background: 'var(--accent)',
+                    color: '#fff',
+                  }}
+                >
+                  {lastToastRef.current.actionLabel}
+                </button>
+              )}
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
+
       <HomeMoreMenu
         open={moreOpen}
         onClose={handleCloseMore}

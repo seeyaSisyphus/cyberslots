@@ -5138,8 +5138,8 @@ function ExpandedInputSheet({
           }}
         />
 
-        {/* 底部操作区：收起 / 语音输入 / 发送 */}
-        <div className="mt-3 flex items-center justify-between gap-2.5">
+        {/* 底部操作区：收起 / 语音输入 / 发送 —— shrink-0：键盘避让压缩抽屉高度时该行必须留在可视区 */}
+        <div className="mt-3 flex shrink-0 items-center justify-between gap-2.5">
           <button
             type="button"
             onClick={onClose}

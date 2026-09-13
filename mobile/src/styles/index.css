@@ -1797,3 +1797,19 @@ body {
     opacity: 1;
   }
 }
+
+/* ============ 系统安全区（edge-to-edge：Android 15+ WebAPK / iOS 刘海） ============
+   Android 15 起状态栏与手势条区域可由页面自行绘制（Chrome WebAPK 开
+   chrome://flags/#web-app-short-edges-cutout-mode 即进入该模式），此时 fixed 定位的浮层
+   不吃应用外壳的 padding，必须自行避让：
+   - .safe-top-inset：全屏面板/浮层顶部预留状态栏高度；
+   - .safe-bottom-spacer：贴底面板用 ::after 占位预留手势条高度（不覆盖容器已有 padding）。 */
+.safe-top-inset {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+.safe-bottom-spacer::after {
+  content: '';
+  display: block;
+  flex: 0 0 auto;
+  height: env(safe-area-inset-bottom, 0px);
+}

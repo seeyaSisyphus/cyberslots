@@ -45,6 +45,7 @@ import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useMediaQuery } from '../hooks/useMediaQuery';
+import { useKeyboardInset } from '../hooks/useKeyboardInset';
 
 /** 滞后帧丢弃阈值（有效滞后 = 裸差 − 最快帧基线，吸收双端钟差；超此值的帧渲染出来也是旧画面）。 */
 const STALE_DROP_MS = 1500;
@@ -617,6 +618,9 @@ export function LiveScreenOverlay({
   const activeKind = streamState?.activeKind ?? kindRef.current;
   const paused = streamState?.paused === true;
   const waiting = !paused && phase === 'live' && !hasFrame;
+  // 键盘避让：触控态文字输入条贴底，根节点让出输入法占高避免被键盘整条覆盖
+  // （resizes-content 生效时 hook 恒 0，零介入）。
+  const kbInset = useKeyboardInset();
   const sourceOptions = [
     { id: 'auto', label: t('liveSourceAuto') },
     ...(castCap?.browserEnabled ? [{ id: 'browser', label: t('liveSourceBrowser') }] : []),
@@ -649,7 +653,7 @@ export function LiveScreenOverlay({
   return (
     <div
       className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-      style={{ background: 'var(--bg-canvas)' }}
+      style={{ background: 'var(--bg-canvas)', paddingBottom: kbInset || undefined }}
     >
       {/* 头部：返回 + 源图标 + 标题/URL + 刷新 + 触控开关（毛玻璃悬浮，无分割线）；
           手动横屏时整行隐藏——垂直空间全给画面，退出横屏即恢复。 */}

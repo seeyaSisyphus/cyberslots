@@ -21,6 +21,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { createPortal } from 'react-dom';
 import { Info, Monitor, X } from 'lucide-react';
 import { Terminal } from '@xterm/xterm';
@@ -297,11 +298,14 @@ export default function TerminalOverlay({
 
   const viewing = view.kind === 'desktop';
   const title = view.kind === 'desktop' ? view.label || '桌面终端' : '终端';
+  // 键盘避让：根节点让出系统输入法占高，终端尾部若干行与光标不被键盘压住（resizes-content
+  // 生效时 hook 恒 0，零介入；否则由 fit 随容器收缩重排）。
+  const kbInset = useKeyboardInset();
 
   return (
     <div
-      className={`fixed inset-0 z-40 flex flex-col ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
-      style={{ background: 'var(--bg)' }}
+      className={`fixed inset-0 z-40 flex flex-col safe-top-inset safe-bottom-spacer ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+      style={{ background: 'var(--bg)', paddingBottom: kbInset || undefined }}
     >
       {/* 头部：高通透毛玻璃、零分割线（移动端一体化规范） */}
       <div

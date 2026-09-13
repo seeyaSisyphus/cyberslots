@@ -98,23 +98,38 @@ export function Sheet({
     ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
     : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
   const hasCustomRounded = cardClassName.includes('rounded-');
+  // edge-to-edge（Android 15+ / iOS 刘海）：贴底抽屉给手势条留高、顶格通栏抽屉给状态栏留高
   const cardCls = dock
     ? fullHeight
-      ? `flex h-[100dvh] max-h-[100dvh] w-full max-w-md flex-col shadow-2xl ${cardClassName}`
-      : `flex max-h-[82vh] w-full max-w-md flex-col ${hasCustomRounded ? '' : 'rounded-t-[20px]'} shadow-2xl border-t border-white/10 ${cardClassName}`
+      ? `flex h-[100dvh] max-h-[100dvh] w-full max-w-md flex-col shadow-2xl safe-top-inset safe-bottom-spacer ${cardClassName}`
+      : `flex max-h-[82vh] w-full max-w-md flex-col ${hasCustomRounded ? '' : 'rounded-t-[20px]'} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
     : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-[20px]'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
   const content = (
     <div
       className={`${overlayCls} ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}
-      style={leaving ? { pointerEvents: 'none' } : undefined}
+      style={
+        leaving
+          ? { pointerEvents: 'none', paddingBottom: dock ? undefined : 'calc(40px + env(safe-area-inset-bottom, 0px))' }
+          : { paddingBottom: dock ? undefined : 'calc(40px + env(safe-area-inset-bottom, 0px))' }
+      }
       onClick={dismissable ? onClose : undefined}
     >
       <div
         className={`${cardCls} ${leaving ? (dock ? 'sheet-dock-out' : 'sheet-card-out') : dock ? 'sheet-dock-in' : 'sheet-card-in'}`}
         style={{
           background: 'var(--bg)',
-          marginBottom: fullHeight ? undefined : kbInset || undefined,
-          maxHeight: dock && !fullHeight && kbInset ? `calc(82vh - ${kbInset}px)` : undefined,
+          // 键盘避让：贴底抽屉整体抬到键盘上方（resizes-visual / meta 未生效的内核）。
+          // fullHeight 通栏抽屉（放大输入框等，100dvh）不能只加 marginBottom —— 那会把卡片顶到
+          // 屏幕外；必须同时用 maxHeight 扣掉键盘高度，两者配合后卡片恰好铺满可视区。
+          // meta interactive-widget=resizes-content 生效时 kbInset 恒 0，此处完全不介入。
+          marginBottom: kbInset || undefined,
+          maxHeight: kbInset
+            ? fullHeight
+              ? `calc(100dvh - ${kbInset}px)`
+              : dock
+                ? `calc(82vh - ${kbInset}px)`
+                : undefined
+            : undefined,
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
           transition: draggingRef.current ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
         }}

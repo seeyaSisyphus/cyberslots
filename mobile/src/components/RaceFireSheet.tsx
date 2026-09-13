@@ -699,7 +699,7 @@ export default function RaceFireSheet({
           </div>
         </div>
 
-        <div className="border-t px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+        <div className="shrink-0 border-t px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
           <button
             type="button"
               disabled={sending || loading}
