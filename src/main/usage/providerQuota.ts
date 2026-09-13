@@ -4,15 +4,14 @@
  * - MiniMax Coding Plan：GET api.minimax{i.com,io}/v1/api/openplatform/coding_plan/remains
  * - DeepSeek：GET api.deepseek.com/user/balance（无 token plan，查余额）
  *
- * apiKey 从三个引擎的本地配置探测（kimi config.toml / codex env_key 环境
- * 变量 / opencode 配置与 auth.json）；启用 dsh 引擎（预览）时再从 dsh 凭据链
- * 只读探测 DeepSeek key（dshCredential.ts，环境 > .credentials.yaml > 主目录
- * .env，对齐 dsh-credentials-local 优先级）。全程只在主进程使用，从不跨进
- * renderer。结果带 5 分钟 TTL 缓存 + in-flight 去重（force 跳过缓存）。
+ * apiKey 从两个引擎的本地配置探测（kimi config.toml / codex env_key 环境
+ * 变量）；启用 dsh 引擎（预览）时再从 dsh 凭据链只读探测 DeepSeek key
+ * （dshCredential.ts，环境 > .credentials.yaml > 主目录 .env，对齐
+ * dsh-credentials-local 优先级）。全程只在主进程使用，从不跨进 renderer。
+ * 结果带 5 分钟 TTL 缓存 + in-flight 去重（force 跳过缓存）。
  */
 
 import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { parse as tomlParse } from 'smol-toml';
 
@@ -95,23 +94,6 @@ function classifyUrl(rawUrl: string): { p: QuotaProviderId; intl?: boolean } | u
   return undefined;
 }
 
-/** opencode 侧按 provider id 归类（配置无 baseURL 时的兜底）。 */
-function classifyId(id: string): QuotaProviderId | undefined {
-  const low = id.toLowerCase();
-  if (low === 'deepseek') return 'deepseek';
-  if (low === 'minimax') return 'minimax';
-  if (low === 'kimi' || low.startsWith('kimi-')) return 'kimi';
-  return undefined;
-}
-
-/** opencode 配置里 apiKey 常见 `{env:NAME}` 模板 — 解析为环境变量值。 */
-function resolveEnvTemplate(v: string | undefined): string | undefined {
-  if (!v) return undefined;
-  const m = /^\{env:([^}]+)\}$/.exec(v.trim());
-  if (m?.[1]) return process.env[m[1]] || undefined;
-  return v;
-}
-
 function detectKeys(dshEnabled = false): Map<QuotaProviderId, DetectedKey> {
   const found = new Map<QuotaProviderId, DetectedKey>();
   const offer = (p: QuotaProviderId | undefined, key: string | undefined, intl?: boolean): void => {
@@ -148,37 +130,8 @@ function detectKeys(dshEnabled = false): Map<QuotaProviderId, DetectedKey> {
     /* ignore */
   }
 
-  // opencode：全局 opencode.json 的 provider.*.options + auth.json
-  try {
-    const cfgDir = join(homedir(), '.config', 'opencode');
-    for (const name of ['opencode.json', 'opencode.jsonc']) {
-      const path = join(cfgDir, name);
-      if (!existsSync(path)) continue;
-      const doc = JSON.parse(readFileSync(path, 'utf8').replace(/^\uFEFF/, '')) as Json;
-      for (const [id, p] of Object.entries((doc.provider ?? {}) as Record<string, Json>)) {
-        const opts = (p.options ?? {}) as Json;
-        const hit = classifyUrl(str(opts.baseURL) ?? '');
-        offer(hit?.p ?? classifyId(id), resolveEnvTemplate(str(opts.apiKey)), hit?.intl);
-      }
-      break;
-    }
-  } catch {
-    /* jsonc 带注释等解析失败 — 跳过 */
-  }
-  try {
-    const authPath = join(homedir(), '.local', 'share', 'opencode', 'auth.json');
-    if (existsSync(authPath)) {
-      const doc = JSON.parse(readFileSync(authPath, 'utf8')) as Record<string, Json>;
-      for (const [id, entry] of Object.entries(doc)) {
-        if (str(entry.type) === 'api') offer(classifyId(id), str(entry.key));
-      }
-    }
-  } catch {
-    /* ignore */
-  }
-
   // dsh 引擎（预览）：dsh 凭据链只读探测 DeepSeek key（环境 > .credentials.yaml
-  // refs > 主目录 .env，对齐 dsh-credentials-local 固定优先级）。已从前三个
+  // refs > 主目录 .env，对齐 dsh-credentials-local 固定优先级）。已从前序
   // 引擎探测到 deepseek key 时 offer 语义不变（先到先得，dsh 仅作补充来源）。
   if (dshEnabled) offer('deepseek', detectDshDeepseekKey(dshHome()));
 

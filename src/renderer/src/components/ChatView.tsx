@@ -1058,7 +1058,8 @@ function DockReveal({ open, children }: { open: boolean; children: React.ReactNo
   return (
     <div
       // min-w-0（非 shrink-0）：窗口不够宽时由 dock 被裁剪收缩，中间列保住保底宽度
-      className="grid h-full min-h-0 min-w-0"
+      // justify-end：轨道右对齐，保证收合过渡中面板内容右缘焊死在右侧 rail 上，不发生脱轨向左收拢
+      className="grid h-full min-h-0 min-w-0 justify-end"
       // minmax(0, …fr)：裸 1fr 的隐式最小宽度是内容宽（minmax(auto,1fr)），
       // 窄窗口下轨道拒绝收缩会把 dock 整体顶出屏外；锁死最小 0 才能
       // 落地「裁剪而非溢出」的设计（dock 贴右缘露出可用部分）。
