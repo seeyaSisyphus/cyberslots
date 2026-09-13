@@ -19,6 +19,8 @@
   --line: #e2e8f0;
   --accent: #b48324;
   --accent-soft: #fdf8ee;
+  /* 最大思考深度文字颜色：静态柔和琥珀金，不加粗、无流光 */
+  --effort-max: #b48324;
   --ok: #16a34a;
   --warn: #d97706;
   --err: #dc2626;
@@ -45,6 +47,7 @@
   --line: #34312e;
   --accent: #d4a853;
   --accent-soft: #352e20;
+  --effort-max: #d4a853;
   --ok: #66a06b;
   --warn: #cea54b;
   --err: #d14d41;
@@ -555,10 +558,9 @@ body {
 
 /* ===== 桌面同款进行态动效（拷贝自桌面 index.css，像素级对齐）===== */
 
-/* activity-text / effort-max-label 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
+/* activity-text 双层流光：底层 ink-faint 实色保 LCD 抗锯齿，::after 复制
    文字只承担高光（ramp 到 --shimmer-hi）。使用处必须带 data-text=正文。 */
-.activity-text,
-.effort-max-label {
+.activity-text {
   position: relative;
   display: inline-block;
   color: var(--ink-faint);
@@ -568,8 +570,7 @@ body {
   display: block;
 }
 
-.activity-text::after,
-.effort-max-label::after {
+.activity-text::after {
   content: attr(data-text);
   position: absolute;
   inset: 0;
@@ -914,9 +915,10 @@ body {
   animation: effort-thumb-pulse 1.8s ease-in-out infinite;
 }
 
-/* 拉满档档位文字 */
+/* 拉满档档位文字：静态柔和金琥珀色，无流光、不加粗 */
 .effort-max-label {
-  font-weight: 600;
+  color: var(--effort-max, #b48324);
+  transition: color 0.15s ease;
 }
 
 /* 星座刻度节点 */
