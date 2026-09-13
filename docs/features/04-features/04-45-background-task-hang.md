@@ -67,8 +67,12 @@
 - 实证无 `run_in_background` 入参（bash 工具 schema = `{command,timeout}`，task 工具 = `{agent,task}` / `{context,tasks[]}`），后台化是引擎侧决策（`bash.autoBackground` 长命令 / `async.enabled` 批量 spawn / `/tan` 斜杠命令）；
 - 派发回执 = 工具结果 `details.async = {state:'running', jobId, type:'bash'|'task'}`（SDK `zToolCallUpdate` 声明 `rawOutput: z.unknown().optional()` 透传到客户端）→ 嗅探 state='running' 即后台作业在跑；
 - **prompt 回合起点收账**（注入恰折进活跃回合时账本可能永久挂起 —— 与 kimi ACP 同型）；
-- 完成信号 = 结果注入的自发回合；收账快照从 `terminated` 改 `timeout`（避免渲染层「结果将在本轮结束后自动接续」公告文案对不上）。
-- 单测 21 例全绿。
+- 完成信号 = 结果注入的自发回合；收账快照从 `terminated` 改 `timeout`（避免渲染层「结果将在本轮结束后自动接续」公告文案对不上）；
+- **同回合 hub 轮询终态收账与 ACP 空闲期闭环（2026-09-13 追加，功能设计遗漏收口，详见 §4.187）**：
+  - **缺陷根因**：原设计仅在「注入接续回合」与「新 prompt 回合起点」收账；当模型同回合调用 `hub wait`/`jobs`/`cancel` 消费后台结果时，omp 上游 `buildJobResult` 调 `acknowledgeDeliveries` 抑制后续注入，导致接续回合永远不来，若无新消息则账本永久挂起；
+  - **在途终态嗅探（`sniffBackgroundSettle`）**：`bgAlive` 改造为 `bgJobs: Map<string, string>` 具名台账，在 `tool_call_update` 实时嗅探 `task` 聚合终态回执与 `hub wait/jobs/cancel` 终态快照，同回合结清减记并广播 `timeout`；`task` 批次与快照隔离防止提前误收；
+  - **ACP 空闲期静默决策**：查证 omp ACP 源码在空闲期直接抛弃全部事件。按用户决策不在客户端硬加可能误伤常驻开发服务的虚假超时，随新回合起跑自动对账自愈；
+- 单测 47 例全绿（包含 4 例专属在途终态收账单测）。
 
 ## 主进程接入
 

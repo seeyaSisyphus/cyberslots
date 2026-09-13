@@ -84,6 +84,38 @@
 - **在途录音直接提交自动收录（`finishVoiceInput`）**：录音状态下点击「保存」或「发令 ▶」时，表单提交函数前置同步调用 `finishVoiceInput` 聚合最新在途识别文本，杜绝未停止录音即提交导致的提示词丢失；
 - **弹层销毁安全清理与返回键分层拦截**：弹层关闭或卸载时主动调用 `abort()` 并递增 `sttEpochRef` 纪元代数，彻底防止麦克风后台悬挂；`useBackIntercept` 确保系统物理返回键优先停止录音，再退出弹层。
 
+### ⑧ 移动端语音输入实时浮层流式预览与结束回显闭环（录音不污染输入框 · 发送自动收口 · 放大框语音同构）
+- **问题根因**：
+  1. 此前移动端在收到腾讯云 ASR `onFinal` 分句确认时，直接调用 `setInput(next)` 实时将确认文本写入 `<textarea>`，导致用户边说、输入框文字边跳动，破坏长文与复杂草稿的稳定阅读；
+  2. 录音状态下想直接发走时，因输入框尚未回显文本导致发送按钮处于置灰禁用态（`disabled`），无法一键结束录音并发送；
+  3. 放大输入框（`ExpandedInputSheet`）此前缺少语音输入入口。
+- **录音期间严格不回显与浮层流式预览**：
+  - 录音活跃态（`sttActive`）严格不调用 `setInput`，已确认的分句累计文本（`sttFinalTextRef`）与当前分句中间跳字（`sttInterim`）通过 `useMemo` 合成 `sttLiveText` 单向灌入 `VoiceInputOverlay` 毛玻璃浮层呈现，输入框保持原样；
+  - 主动点停止、点浮层、按返回键或报错时，由 `finishVoiceInput()` 将累积识别文本一次性回显（`setInput`）至输入框，并同步重置 STT 状态机。
+- **录音中点击发送自动收敛并投递**：
+  - 发送按钮可用态收敛为 `canSend = Boolean(input.trim() || sttActive)`，录音期间保持激活可用；
+  - `send()` 发送入口前置检测 `if (sttActiveRef.current)`，未结束录音时自动调用 `finishVoiceInput()` 停止录音、回显文本并提取最新完整文本直接投递发送。
+- **放大输入框（`ExpandedInputSheet`）语音能力全量同构**：
+  - 底部操作栏右侧（发送按钮左邻）挂载与主界面同构的麦克风按钮（空闲灰色麦克风 / 录音红底白方块呼吸态）；
+  - 录音时在放大弹层标题下方挂载 `VoiceInputOverlay` 浮层；弹层内支持停止回显以及直接点击发送自动收口。
+
+### ⑨ 移动端语音输入灵动微抽屉与高质感美学重构（`VoiceInputOverlay.tsx` / `SessionPage.tsx` / `mobile/src/styles/index.css`）
+- **问题根因**：此前移动端语音浮层采用 `fixed inset-x-0 bottom-28` 固定魔法值悬浮在页面底部，在输入框单行、多行高度自适应变化或携带图片附件时，产生生硬的悬空断层甚至直接遮挡输入框占位符；且浮层带有实线边框与大投影，与下方输入卡片形成双层盒子（Box-in-Box）冲突；声浪波形（`VoiceWaveform`）在静音或小音量时所有柱高收缩为 3px，退化为横排 5 个句号点 `.....` 类似打字省略号，极具粗糙感；录音按钮缺乏收音状态的动态声波扩散反馈。属「移动端语音输入高质感视觉与空间层级」的功能设计遗漏与体验收口。
+- **输入卡片附着微抽屉（Attached Drawer）**：
+  - 彻底废除 `fixed bottom-28` 悬空定位，将 `VoiceInputOverlay` 重构为**紧贴输入卡片正上方的附着微抽屉**；
+  - 无论键盘升起、输入框多行伸缩或携带图片草稿，浮层均随输入区域自适应升降，彻底根除悬空断层与遮挡；
+  - 采用通透超轻毛玻璃：`color-mix(in srgb, var(--bg-panel) 84%, transparent)` + `backdrop-filter: blur(24px) saturate(160%)`；
+  - 内嵌 `inset 0 1px 0 0 rgba(255, 255, 255, 0.16)` 顶边微高光内描边与柔和弥散阴影（`0 10px 30px -6px rgba(0,0,0,0.14)`），入场挂 `voice-card-enter` 弹性微上浮淡入。
+- **拟物声浪与静音微波呼吸（`VoiceWaveform`）**：
+  - 5 根声浪柱采用对称高斯正弦分布（`[5, 9, 15, 9, 5]px`），彻底杜绝静音态缩为横排点状方块；
+  - 静音/倾听中，5 根柱子通过错峰 120ms 的 CSS `@keyframes voice-wave-idle` 保持优雅微幅呼吸起伏（Wave Shimmer），表达有生命的敏锐捕捉感；
+  - 发声转写时根据麦克风输入音量（0.0~1.0）弹性拉伸高度，柱顶全圆角胶囊形，填充金色微渐变（`var(--brand-mid)` $\to$ `var(--brand-hi)`）与金辉微光晕。
+- **倾听态流光与转写金色胶囊光标**：
+  - 倾听态文案接入系统级 `.activity-text` 中性墨双层流光，右侧配备极简淡雅的「点按完成」微标；
+  - 实时转写跳字态尾随 2px 细圆角金色发光胶囊光标（`.voice-cursor` / `@keyframes voice-cursor-glow`），容器内嵌静默平滑滚动条（`.scroll-quiet`）。
+- **单手操作区录音按钮双层雷达波纹（Radar Ripple）**：
+  - 录音激活态按钮挂载 `.voice-recording-active`，背后向外持续扩散出两层柔和同心半透明雷达波纹（`@keyframes voice-ripple-1/2`），显著提升单手操作区收音状态感知。
+
 ---
 ## 验证
 
@@ -108,8 +140,9 @@
 - `mobile/src/services/stt/AudioCapture.ts`（移动端 16kHz PCM 麦克风采集）
 - `mobile/src/services/stt/STTClient.ts`（移动端 STT 直连协调器、code=0 首帧推流时序与错误码透传）
 - `mobile/src/components/ErrorBoundary.tsx`（移动端 React 错误边界组件）
-- `mobile/src/components/VoiceInputOverlay.tsx`（移动端转写浮层瘦身、去硬线与音频波浪脉冲律动）
-- `mobile/src/pages/SessionPage.tsx`（移动端工具栏录音按钮右移至发送按钮左邻、原位变形与停止交互收口）
+- `mobile/src/components/VoiceInputOverlay.tsx`（移动端转写灵动微抽屉、高斯拟物声浪、静音微波呼吸与流光跳字）
+- `mobile/src/pages/SessionPage.tsx`（输入框上方附着挂载、随高度自然升降、录音按钮双层雷达波纹）
+- `mobile/src/styles/index.css`（语音抽屉入场、声浪微波、金色光标与雷达波纹关键帧动画）
 - `mobile/src/pages/SettingsPage.tsx`（移动端设置页语音配置收敛）
 - `mobile/src/store/remoteStore.ts`（移除 sttMode 路由持久化残留）
 - `mobile/src/main.tsx`（错误边界挂载与全局错误监听）

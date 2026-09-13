@@ -1,4 +1,4 @@
-本章 173 个功能模块（编号至 4.180）已按模块拆分为独立文件：
+本章 184 个功能模块（编号至 4.191）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -174,3 +174,14 @@
 | 4.178 双端赛马横条 TopRails 架构重塑与原地手风琴展开 · 告别悬浮浮层与底部抽屉 · 统一贴合输入框上卡 · 点击原地平滑展开态势 | [04-178-race-bar-toprails-in-place-accordion-parity.md](04-178-race-bar-toprails-in-place-accordion-parity.md) |
 | 4.179 桌面端工作区文件预览 Ctrl+A 选区收敛与大文件全文复制 · 根除页面外壳越界全选 · 源码与 Markdown 模式分流 · 快捷键清单收录 | [04-179-desktop-workspace-file-preview-select-all-parity.md](04-179-desktop-workspace-file-preview-select-all-parity.md) |
 | 4.180 各类魔法贴原内容查看大窗 · 提问回退选区快照保真 · 页面批注打通与截断知情权 | [04-180-magic-chips-viewer-and-undo-selections-parity.md](04-180-magic-chips-viewer-and-undo-selections-parity.md) |
+| 4.181 browser/computer 工具层错误扫描 skill（browser-computer-errors · 读时归一 · 错误签名去重聚合 · 项目级 agents skill） | [04-181-browser-computer-errors-scan-skill.md](04-181-browser-computer-errors-scan-skill.md) |
+| 4.182 移动端长对话首屏加载与流式上滑两级打断与回滚复挂状态机（upwardGesture 与 userInterrupt 信号解耦 · 捕获阶段监听 · 向下回滚手势复挂门禁 · 首屏校准避让） | [04-182-mobile-scroll-two-stage-interrupt-and-rearm-guard.md](04-182-mobile-scroll-two-stage-interrupt-and-rearm-guard.md) |
+| 4.183 移动端文件与变更弹窗仅点击 X 按钮关闭（禁用向下滑动与遮罩误触 · 统一关闭入口与单测保障） | [04-183-mobile-workspace-files-sheet-close-only-by-x.md](04-183-mobile-workspace-files-sheet-close-only-by-x.md) |
+| 4.184 双端会话操作菜单四大逻辑区块分组与通透微线重构 · DotMenu divider 分隔线支持 · 自动化与数据流出有序分流 · 移动端会话内归档入口补齐与体验收口 | [04-184-session-menu-grouping-and-dividers-parity.md](04-184-session-menu-grouping-and-dividers-parity.md) |
+| 4.185 桌面端侧栏状态指示与归档按钮 17px 定宽插槽中线贯通及二段确认状态机收口 | [04-185-sidebar-indicator-slot-alignment-and-archive-confirm.md](04-185-sidebar-indicator-slot-alignment-and-archive-confirm.md) |
+| 4.186 桌面工作区文件树内联新建文件/文件夹与智能目标推导 · VS Code 同款交互 · 主进程 fsGuard 闸口防覆 · 刷新 BrandSpinner Loading 闭环 | [04-186-workspace-filetree-inline-create-and-smart-target.md](04-186-workspace-filetree-inline-create-and-smart-target.md) |
+| 4.187 OMP 引擎后台任务账本同回合轮询终态收账与 ACP 空闲期缺口闭环 | [04-187-omp-background-ledger-same-turn-settle.md](04-187-omp-background-ledger-same-turn-settle.md) |
+| 4.188 浏览器网络请求数据访问审批会话级授权与独立归键（get_network includeBody 本会话允许 · 域级别精准授权与摘要档互不连带 · 保持 localStorage 存储 values 强制逐次审批安全红线） | [04-188-browser-network-body-session-grant-and-gate.md](04-188-browser-network-body-session-grant-and-gate.md) |
+| 4.189 回合错误自动重试机制与生命周期控制（瞬时错误指数退避续跑 · 重试中未读静默防打扰 · 错误卡倒计时与执行中就地取消 · 队列阻塞与模型隔离安全红线 · 默认 5 次） | [04-189-turn-error-auto-retry-and-cancel.md](04-189-turn-error-auto-retry-and-cancel.md) |
+| 4.190 多引擎子代理角色配置与内置角色模型覆盖体系（Claude 动态下发 · OMP/Codex/OpenCode 内置角色只选模型 · Kimi 统一次级模型 · 会话级独立覆盖与任务卡指标回填） | [04-190-multi-engine-subagent-roles-and-builtin-models.md](04-190-multi-engine-subagent-roles-and-builtin-models.md) |
+| 4.191 计划批注驳回与审批卡生命周期闭环（批注重审按 body 精确配对结束挂起卡 · reject 类选项应答 · Claude 回合内 deny message 附批注直接修订 · 多引擎计划驳回闭环） | [04-191-plan-annotation-rejection-and-approval-closure.md](04-191-plan-annotation-rejection-and-approval-closure.md) |

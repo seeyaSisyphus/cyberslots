@@ -65,6 +65,7 @@
 - **rail 图标职责收口（2026-08-12）**：rail 各图标（文件/变更/终端/browser/computer）点击**只负责「打开右侧面板并激活对应 tab」**，不再兼职折叠——再次点击已激活的图标保持面板打开（幂等；终端钮在已有终端时激活最近一个，已在终端 tab 也不收起）；面板开合**唯一**由 rail 顶部首个按钮负责（左侧侧栏开合同样只归标题栏折叠按钮）；无终端时 rail 终端钮单目录直接新建、多目录弹目录菜单，新开第二个终端走 dock「+」菜单
 - **rail 顶部首个按钮折叠/展开整个右侧面板区**（rail 图标列常驻不折叠；开着显 PanelRightClose、收起显 PanelRightOpen，按钮固定占位、激活态高亮）；展开回最近激活 tab，chat 会话无 tab 时直接新开 sidechat；折叠停在 plan tab 时清 planPreview 防自动重弹
 - **关闭 plan 预览 tab 时 dock 跟随收起（2026-08-19，与 PlanDocCard「收起预览」行为对齐）**：plan tab 是 `planPreview` 置位时自动弹出的预览面板，用户心智模型里「计划预览面板」是临时挂件；`ChatView.closeTab('plan')` 此前在 plan tab 正激活时只清 `planPreview` + 激活态落到邻居 tab（web / files 等），dock 保持展开——残留一个用户已点 × 关闭的预览面板，要再手动折叠 dock 才能彻底收掉；而 `PlanDocCard`「收起预览」按钮（`MessageItem.tsx:874-879`）早已实现「`planPreview` 置位即弹、关闭时 dock 一起合拢」的设计先例。`closeTab` 改为：plan + 正激活时 `setRightPanel(sessionId, { open: false })` 直接收起整个 dock、不再落到邻居 tab；非激活态关 plan tab（停在别的 tab 顺手关掉预览）仅移除 tab、不动 dock；其余 tab 类型（terminal / sidechat）维持原邻居回退逻辑。属「dock tab 关闭与卡片收起两条入口只规划了后者、前者未按同一行为对齐」的功能设计不一致收口。
+- **计划预览面板批注重审与计划审批卡闭环（2026-09-13，功能设计遗漏收口，详见 [§4.191](04-191-plan-annotation-rejection-and-approval-closure.md)）**：用户在 `PlanDocPanel` 点击「根据批注重审方案」时，系统自动按 `body === text` 精确配对当前会话挂起的未答计划审批卡，以 reject 类选项应答结束旧卡，消除待批弹层常驻遮蔽与流内等待指示；Claude Code 引擎并发 prompt 受阻场景下批注原文随 `deny message` 喂回模型在当前回合内直接修订重交，OMP / Kimi 等引擎应答后按计划模式投递批注 prompt。
 - **双端文件目录树选择器（2026-09-06 追加，`FolderBrowser` / `FolderBrowserModal` 跨端目录树浏览与路径交互）**：系统在新建工作区、调整目录、以及跨端远程控制场景下，此前过度依赖宿主系统的原生文件选择窗口；在手机端 PWA 远程交互或特定容器/无头环境下无法唤起系统对话框，且桌面端原生窗口无法平滑融入统一设计语言。本轮构建了桌面端与移动端同构的文件目录树浏览与选择组件：
   - **① 跨盘符与多根支持** —— 支持 Windows 盘符（C: / D: 等）以及 Unix 根目录探测；顶部配备可视化盘符分段切换与路径面包屑导航条，支持一键点击任意祖先节点极速回溯跳转；
   - **② 树状懒加载与新建目录** —— 目录列表采用逐级展开的异步懒加载机制，避免大磁盘单次扫描超时；配备「新建文件夹」行内直接输入确认能力，自动生成对应目录并选中；
@@ -84,4 +85,11 @@
   - **③ 顶部错误条升级带图标与关闭按钮 & 行内重命名异步保护（`FileTree.tsx`）** —— 文件树顶部错误提示栏由生硬无图标文本升级为具备 `AlertCircle` 警示图标、轻柔底衬（`bg-err/10 border-err/20`）与 `X` 手动关闭按钮的现代提示条；行内重命名 `fsRename` 补齐 `async try...catch` 错误捕获，杜绝重命名冲突或被占用时静默失败；
   - **④ 主进程 deleteEntry 与 renameEntry 友好化本地化提示（`fsService.ts`）** —— 捕获底核原生的 `EBUSY`、`EPERM`、`EACCES` 系统错误，统一转换为中英文本地化友好解释：“删除失败，文件或目录正被其他程序占用：<文件名>”（Delete failed, file or directory is locked by another program）与“删除失败，没有权限或文件受保护：<文件名>”（Delete failed, permission denied or protected），杜绝向前端抛出生硬底层错误码；
   - **⑤ 验证** —— 扩充 `FileTree.contextMenu.test.tsx` 新增删除被占用文件失败时弹窗保持开启、就地渲染错误卡片、顶部同步更新错误状态单测，以及删除成功正常流转单测（4/4 PASS）；`npm run typecheck`（Node + Web 双配置）零错误通过。
+
+- **文件树内联新建文件/文件夹、智能目标推导与刷新 BrandSpinner Loading（2026-09-13 追加，§4.186，VS Code 同款内联交互 · 智能推导目标目录 · 主进程 fsGuard 闸口防覆 · 刷新全量异步等待）**：
+  - **① 内联新建行（Phantom Row）** —— 支持在目标父目录下内联渲染新建输入行，自动聚焦并带文件/文件夹类型图标与层级缩进；Enter 确认、Escape 取消、失焦安全提交；新建文件夹自动展开并选中，新建文件自动在编辑器中打开；
+  - **② 智能目标目录推导（getTargetDir）与右键高亮保活** —— 优先继承当前文件树选中节点（目录取自身、文件取父级），次级对齐活跃打开文件父级，兜底使用当前工作区根目录；右键呼出菜单时节点行背景高亮稳定保持，根除高亮闪失；
+  - **③ 主进程健全性保障与防覆（createEntry / fs:create）** —— 严格双重边界检查（`assertInside`）防目录逃逸，敏感路径受 `fsGuard` 闸口硬性阻断，文件创建采用 `flag: 'wx'` 独占模式遇到同名冲突强阻断（`EEXIST`），目录创建单层防深层幽灵建树；
+  - **④ 刷新按钮 BrandSpinner 品牌动效与全量异步等待** —— 刷新期间切换为 13px BrandSpinner 品牌动效并禁用交互；全量并发等待根目录、git 状态与所有展开子目录重载完成，结合递增序列号（`refreshSeq`）消除并发早闭；
+  - **⑤ 详见独立详解文档**：[04-186-workspace-filetree-inline-create-and-smart-target.md](04-186-workspace-filetree-inline-create-and-smart-target.md)。
 > [← 返回总览](../index.md)

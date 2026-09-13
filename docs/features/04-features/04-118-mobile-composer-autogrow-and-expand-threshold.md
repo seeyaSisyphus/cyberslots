@@ -40,21 +40,32 @@
   - $\ge 4$ 行时：加号右侧自动浮现放大按钮（`<Maximize2 size={13} />`），点击直接打开 `ExpandedInputSheet` 全屏长文编辑抽屉；
   - 退回 $\le 3$ 行时：放大按钮平滑收起，输入框高度平滑缩回对应行数。
 
+### 3.3 放大输入框贴底大抽屉与收起/发送语义重构（ExpandedInputSheet）
+
+针对点击放大按钮或加号菜单内「放大输入框」弹出的编辑视图进行全屏沉浸重构：
+- **大抽屉贴底形态**：将 `ExpandedInputSheet` 由误用的悬浮卡片形态切换为 `Sheet` 的 `dock={true}` 贴底抽屉模式，设置 `cardClassName="h-[82vh]"`；内部容器 `flex h-full min-h-0 flex-1 flex-col`，让多行输入 textarea（`flex-1 min-h-0 w-full`）占满剩余全部高度；
+- **视觉与微排版**：采用 `bg-[var(--bg-panel)]` 柔和底衬与 15px 舒适字阶，无生硬外框，支持自动聚焦 `autoFocus` 与软键盘（`kbInset`）自适应高度调整；
+- **顶部把手与标题**：顶部居中挂载 36px 拖拽把手，左侧展示「长文输入」标题，右上角配备 `X` 快捷收起按钮；
+- **按钮更名与草稿保真**：底部关闭按钮由「取消」更名为「收起」（`{t('collapse')}` / `Collapse`），准确传达“关闭后原样回填保留草稿”的交互心智；发送按钮支持强调色与 `BrandSpinner` 动效，直接发送当前编辑结果。
+
 ---
 
 ## 4. 关键改动文件与落地细节
 
-1. **`mobile/src/pages/SessionPage.tsx`（主会话输入区）**：
+1. **`mobile/src/pages/SessionPage.tsx`（主会话输入区与长文抽屉）**：
    - 移除原 `scrollOverFive` / `isOverFiveLines`（阈值 108px / 5行），引入 `scrollOverThree`（阈值 72px）与 `adjustInputHeight` 高度测量状态机；
    - `adjustInputHeight` 在 `useLayoutEffect` 同步执行，先将 `el.style.height = 'auto'`，计算 `nextHeight = Math.min(82, Math.max(52, el.scrollHeight))`，设置回元素；并保留 `prevScrollTop` 避免输入过程中视口颠簸；
    - 监听 `window.resize`（旋转屏/键盘弹出时重算）；
-   - textarea 挂载 `rows={1}`、`max-h-[82px] min-h-[52px]`、`overflow-y-auto` 与 `leading-[20px]`。
+   - textarea 挂载 `rows={1}`、`max-h-[82px] min-h-[52px]`、`overflow-y-auto` 与 `leading-[20px]`；
+   - `ExpandedInputSheet` 切换为 `dock` 模式（`h-[82vh]`），内嵌把手、标题栏、右上角 `X`、大面积 textarea 与「收起」/「发送」操作组。
 2. **`mobile/src/components/SideChatOverlay.tsx`（分支会话输入区）**：
    - 同步接入 `adjustInputHeight` 与 `max-h-[82px] min-h-[52px]`，分支对话内输入长短文同样享受 2 行保底至 3.5 行封顶的平滑自适应体验。
-3. **`mobile/src/pages/SessionPage.expand.test.tsx`（单元回归测试）**：
+3. **`mobile/src/i18n/`（国际化字典）**：
+   - 补齐 `longInputTitle` / `expandInput` / `collapse` 等中英文对照词条。
+4. **`mobile/src/pages/SessionPage.expand.test.tsx`（单元回归测试）**：
    - 更新测试用例断言：3 行时不显示放大按钮，4 行时立即出现放大按钮，删除回 3 行按钮消失；
-   - 补充 1 行（52px 保底）、2 行（52px）、3 行（72px）、4 行（82px 截断）及删除缩回（52px）的全量高度阶梯自动化测试。
-
+   - 补充 1 行（52px 保底）、2 行（52px）、3 行（72px）、4 行（82px 截断）及删除缩回（52px）的全量高度阶梯自动化测试；
+   - 断言对齐「收起」文案与大抽屉编辑/发送生命周期。
 ---
 
 ## 5. 验证结果

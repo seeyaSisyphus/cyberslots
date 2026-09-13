@@ -62,7 +62,17 @@
 
 **结果**：之前显示「已关闭（只读）」的 31 个会话在手机端全部可正常打字发送，引擎首次 prompt 自动复活（与桌面行为完全一致）。
 
-## ⑤ 联动影响
+
+## ⑤ 内容超过五行加号右侧直显放大按钮（mobile/src/pages/SessionPage.tsx）
+
+**问题**：用户输入或粘贴多行长文本时，文本超过 5 行后触发内部滚动，用户需点开 `＋` 菜单寻找「放大输入框」才能进入全屏编辑，操作路径长且不够直观。
+
+**解法**：
+- 结合 `input.split('\n').length > 5`（硬换行）与 `textarea.scrollHeight > 108`（软折行）双模判定 `isOverFiveLines`；
+- 满足条件时，在底栏 `＋` 菜单按钮右邻直接呈现 `Maximize2` 放大按钮（`h-7 w-7 rounded-lg transition active:scale-95`）；
+- 点击直达 `ExpandedInputSheet` 全屏长文编辑弹层；内容回落至 5 行以内时自动隐退。
+
+## ⑥ 联动影响
 
 桌面 `remote/remoteService.ts` 的 `filterHiddenModels`（`settings.antigravityHiddenModels` / `ompHiddenModels` / `opencodeHiddenModels`）也属于本对话收口 —— 详见 [04-53-mobile-pwa-remote-control.md](04-53-mobile-pwa-remote-control.md) §13 规格偏差表第 3 条。
 
