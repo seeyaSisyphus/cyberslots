@@ -172,6 +172,9 @@ export interface MobileTranslations {
   deselectAll: string;
   archivedCleanupFailedPartial: string;
   archivedClearAllDoneToast: string;
+  archivedDeletingProgress: string;
+  archivedDeleteStop: string;
+  archivedDeleteStoppedToast: string;
   delete: string;
   rename: string;
   renamePrompt: string;
@@ -198,7 +201,6 @@ export interface MobileTranslations {
   planModeToastOff: string;
   planModeNotSupported: string;
   goalMode: string;
-  goalUnsupported: string;
   inputPlaceholderGoal: string;
   goalModeTipTitle: string;
   goalModeTipDesc: string;

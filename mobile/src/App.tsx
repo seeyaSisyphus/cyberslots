@@ -1,7 +1,7 @@
 /** App —— hash 路由：#pair / #home / #archive / #session/:id[?archive=1] / #settings（规格 §5.1）。 */
 
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { LayoutGrid } from 'lucide-react';
+import { CircleGauge, Settings } from 'lucide-react';
 
 import { useRemoteStore, type ToastItem } from './store/remoteStore';
 import { useThemeStore, setStatusBarThemeColor, statusBarColorFor } from './theme';
@@ -14,6 +14,7 @@ import HomePage from './pages/HomePage';
 import { HomeMoreMenu } from './components/HomeMoreMenu';
 import CronSheet from './components/CronSheet';
 import { UsageSheet } from './components/UsageSheet';
+import { haptics } from './services/haptics';
 
 // 路由级懒加载：冷启动只载壳子 + 首页；markdown/highlight 链随会话页、
 // jsQR 随配对页按需加载（原来 1.38MB 单包全量压在首屏）。
@@ -188,20 +189,47 @@ export default function App(): JSX.Element {
             paddingBottom: 'max(16px, env(safe-area-inset-bottom, 0px))',
           }}
         >
-          <button
-            onClick={handleToggleMore}
-            className="flex h-8 w-8 items-center justify-center rounded-full transition-all duration-150 active:scale-90"
-            style={{
-              color: moreOpen ? 'var(--accent)' : 'var(--ink-soft)',
-              background: moreOpen ? 'var(--accent-soft)' : 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
-              border: '1px solid color-mix(in srgb, var(--line) 30%, transparent)',
-            }}
-            aria-label={t('navManageTools')}
-            aria-expanded={moreOpen}
-            title={t('navManageTools')}
-          >
-            <LayoutGrid size={15} className="shrink-0" />
-          </button>
+          <div className="flex items-center gap-2">
+            {/* 用量入口常驻底部栏，在设置左侧 — 点击直接唤出用量统计抽屉（对齐桌面侧栏左下角布局与 CircleGauge 图标） */}
+            <button
+              type="button"
+              onClick={() => {
+                haptics.impact('light');
+                if (moreOpen) handleCloseMore();
+                setUsageOpen((v) => !v);
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-full transition-all duration-150 active:scale-90"
+              style={{
+                color: usageOpen ? 'var(--accent)' : 'var(--ink-soft)',
+                background: usageOpen ? 'var(--accent-soft)' : 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--line) 30%, transparent)',
+              }}
+              aria-label={t('tabUsage')}
+              aria-expanded={usageOpen}
+              title={t('tabUsage')}
+            >
+              <CircleGauge size={15} className="shrink-0" />
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                haptics.impact('light');
+                if (usageOpen) setUsageOpen(false);
+                handleToggleMore();
+              }}
+              className="flex h-8 w-8 items-center justify-center rounded-full transition-all duration-150 active:scale-90"
+              style={{
+                color: moreOpen ? 'var(--accent)' : 'var(--ink-soft)',
+                background: moreOpen ? 'var(--accent-soft)' : 'color-mix(in srgb, var(--bg-panel) 75%, transparent)',
+                border: '1px solid color-mix(in srgb, var(--line) 30%, transparent)',
+              }}
+              aria-label={t('navSettings')}
+              aria-expanded={moreOpen}
+              title={t('navSettings')}
+            >
+              <Settings size={15} className="shrink-0" />
+            </button>
+          </div>
           <ConnIndicator />
         </div>
       )}

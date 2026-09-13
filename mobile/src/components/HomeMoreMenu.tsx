@@ -4,7 +4,7 @@
  */
 import { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, BarChart2, CalendarClock, Settings } from 'lucide-react';
+import { Archive, CalendarClock, CircleGauge, Settings } from 'lucide-react';
 
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -156,7 +156,7 @@ export function HomeMoreMenu({
             style={{ color: 'var(--ink)' }}
           >
             <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-              <BarChart2 size={15} />
+              <CircleGauge size={15} />
             </span>
             <span className="min-w-0 flex-1 truncate">{t('tabUsage')}</span>
             <span className="shrink-0 text-ink-faint opacity-50">
