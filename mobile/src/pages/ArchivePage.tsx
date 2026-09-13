@@ -260,7 +260,7 @@ const ArchivedCard = memo(function ArchivedCard({
 
   /** 执行还原操作（深滑直接贯穿滑出并提交） */
   const executeRestore = (fromDeepSwipe = false): void => {
-    if (committingRef.current || collapsed) return;
+    if (busy || committingRef.current || collapsed) return;
     committingRef.current = true;
     setActiveSwipeId(null);
     const root = rootRef.current;
@@ -276,7 +276,7 @@ const ArchivedCard = memo(function ArchivedCard({
 
   /** 执行删除操作（深滑直接贯穿滑出并提交） */
   const executeDelete = (fromDeepSwipe = false): void => {
-    if (committingRef.current || collapsed) return;
+    if (busy || committingRef.current || collapsed) return;
     committingRef.current = true;
     setActiveSwipeId(null);
     const root = rootRef.current;
@@ -291,7 +291,7 @@ const ArchivedCard = memo(function ArchivedCard({
   };
 
   const onTouchStart = (e: React.TouchEvent): void => {
-    if (selectionMode) return;
+    if (selectionMode || busy) return;
     if (committingRef.current || collapsed) return;
     const root = rootRef.current;
     const track = trackRef.current;
@@ -677,6 +677,7 @@ const ArchivedCard = memo(function ArchivedCard({
 function GroupSessionList({
   sessions,
   busyId,
+  locked,
   onOpen,
   onRestore,
   onDelete,
@@ -686,6 +687,8 @@ function GroupSessionList({
 }: {
   sessions: SessionSummary[];
   busyId: string | null;
+  /** 全局互斥在途（批量删除/批量还原）：锁死卡片滑动区的还原与删除入口。 */
+  locked?: boolean;
   onOpen: (id: string) => void;
   onRestore: (id: string) => void;
   onDelete: (s: SessionSummary) => void;
@@ -703,7 +706,7 @@ function GroupSessionList({
         <ArchivedCard
           key={s.id}
           session={s}
-          busy={busyId === s.id}
+          busy={!!locked || busyId === s.id}
           onOpen={() => onOpen(s.id)}
           onRestore={() => onRestore(s.id)}
           onDelete={() => onDelete(s)}
@@ -792,7 +795,19 @@ export default function ArchivePage(): JSX.Element {
   const [preview, setPreview] = useState(false);
   const [confirmCleanupTargets, setConfirmCleanupTargets] = useState<SessionSummary[] | null>(null);
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
-  const [cleaningBatch, setCleaningBatch] = useState(false);
+  /** 批量删除流程运行态（唯一执行器）：null = 空闲，否则给出「正在处理第 current 条 / 共 total 条」。 */
+  const [cleaning, setCleaning] = useState<{ current: number; total: number } | null>(null);
+  /** 批量还原在途（非破坏性，但与删除共用同一套全局互斥语义）。 */
+  const [batchRestoring, setBatchRestoring] = useState(false);
+  /** 中止请求已提交：横幅「停止」钮进入禁用态，防重复点击。 */
+  const [stopRequested, setStopRequested] = useState(false);
+  const deleteAbortRef = useRef(false);
+  const deleteRunningRef = useRef(false);
+
+  /** 批量删除在途。 */
+  const deleting = cleaning !== null;
+  /** 全局互斥：删除流程 / 批量还原 / 单条在途期间，锁死所有还原与删除类入口。 */
+  const locked = deleting || batchRestoring || busyId !== null;
 
   const [searchOpen, setSearchOpen] = useState(false);
   const [sortKey, setSortKey] = useState<ArchiveSortKey>('archivedAt');
@@ -870,9 +885,16 @@ export default function ArchivePage(): JSX.Element {
 
   // 返回键拦截：多选模式开启时按系统返回键退出多选，不直接离开归档页
   useBackIntercept(selectionMode, () => {
+    if (deleteRunningRef.current) return;
     setSelectionMode(false);
     setSelectedIds(new Set());
   });
+
+  // 删除在途拦截：系统返回只吞掉这一下，绝不离开页面、也绝不触发还原/删除动作；
+  // 流程收尾（正常结束或中止）时由 hook 自行回收虚拟历史记录。
+  useBackIntercept(deleting, () => {
+    /* 删除在途：吞掉返回键，等待流程收尾或用户点「停止」 */
+  }, { modal: 'archive-delete-busy' });
 
   const allVisibleIds = useMemo(() => {
     return groupByProject ? activeSessions.map((s) => s.id) : displayedFlat.map((s) => s.id);
@@ -910,8 +932,8 @@ export default function ArchivePage(): JSX.Element {
   }, [allSelected, allVisibleIds]);
 
   const handleBatchRestore = async (): Promise<void> => {
-    if (selectedIds.size === 0 || cleaningBatch) return;
-    setCleaningBatch(true);
+    if (selectedIds.size === 0 || locked) return;
+    setBatchRestoring(true);
     haptics.impact('medium');
 
     const ids = [...selectedIds];
@@ -922,7 +944,7 @@ export default function ArchivePage(): JSX.Element {
       if (ok) restored += 1;
     }
 
-    setCleaningBatch(false);
+    setBatchRestoring(false);
     setSelectedIds(new Set());
     setSelectionMode(false);
 
@@ -934,83 +956,105 @@ export default function ArchivePage(): JSX.Element {
     void refreshArchivedSessions();
   };
 
-  const handleManualBatchDelete = async (targets: SessionSummary[]): Promise<void> => {
-    if (targets.length === 0 || cleaningBatch) return;
-    setConfirmBatchTargets(null);
-    setCleaningBatch(true);
+  /** 批量删除唯一执行器（清空全部 / 按天清理 / 勾选批量删除共用）：
+   *  - 逐条 await deleteArchivedSession；每条执行前用实时归档列表对账，目标已不在
+   *    列表（已被还原 / 已在别处删除）→ 跳过且不计成功失败，杜绝「点了还原仍被删」；
+   *  - 进度写入 cleaning：列表上方横幅常驻「正在删除 current/total」；
+   *  - 中止：停止钮只置 deleteAbortRef，循环在每条之间检查并 break（在途那条自然收尾），
+   *    保留量 kept = total - deleted（被还原 / 失败 / 未处理都算保留）；
+   *  - 执行期由 locked 全局互斥锁死所有还原与删除类入口。 */
+  const runDeleteFlow = async (
+    targets: SessionSummary[],
+    kind: 'clearAll' | 'cleanup' | 'manual',
+  ): Promise<void> => {
+    if (deleteRunningRef.current || batchRestoring || busyId || targets.length === 0) return;
+    deleteRunningRef.current = true;
+    deleteAbortRef.current = false;
+    setStopRequested(false);
     haptics.impact('heavy');
 
-    const ids = targets.map((s) => s.id);
-    let deleted = 0;
-    let failed = 0;
-
-    for (const id of ids) {
-      const ok = await deleteArchivedSession(id);
-      if (ok) deleted += 1;
-      else failed += 1;
-    }
-
-    setCleaningBatch(false);
-    setSelectedIds(new Set());
-    setSelectionMode(false);
-
-    if (failed === 0) {
-      showToast(t('archivedCleanupDoneToast', { n: deleted }));
-    } else {
-      showToast(t('archivedCleanupFailedPartial', { deleted, failed }));
-      void refreshArchivedSessions();
-    }
-  };
-
-  // 批量删除执行：逐条删除并在完成后弹出结果提示
-  const handleBatchDelete = async (targets: SessionSummary[]): Promise<void> => {
-    if (targets.length === 0 || cleaningBatch) return;
-    setConfirmCleanupTargets(null);
-    setPreview(false);
-    setCleaningBatch(true);
-    haptics.impact('heavy');
-
-    const ids = targets.map((s) => s.id);
-    let deleted = 0;
-    let failed = 0;
-
-    for (const id of ids) {
-      const ok = await deleteArchivedSession(id);
-      if (ok) deleted += 1;
-      else failed += 1;
-    }
-
-    setCleaningBatch(false);
-
-    if (failed === 0) {
-      showToast(t('archivedCleanupDoneToast', { n: deleted }));
-    } else {
-      showToast(t('archivedCleanupFailedPartial', { deleted, failed }));
-      void refreshArchivedSessions();
-    }
-  };
-
-  // 一键清空全部已归档会话
-  const handleClearAll = async (): Promise<void> => {
-    if (archivedSessions.length === 0 || cleaningBatch) return;
+    // 执行期先收拢所有入口：确认框、清理抽屉、滑动展开态一并归零
     setConfirmClearAllOpen(false);
-    setPreview(false);
-    setCleaningBatch(true);
-    haptics.impact('heavy');
+    setConfirmCleanupTargets(null);
+    setConfirmBatchTargets(null);
+    setCleanupSheetOpen(false);
+    if (kind !== 'manual') setPreview(false);
+    useRemoteStore.getState().setActiveSwipeId(null);
 
-    const ids = archivedSessions.map((s) => s.id);
+    const total = targets.length;
+    setCleaning({ current: 1, total });
+
     let deleted = 0;
-    for (const id of ids) {
-      const ok = await deleteArchivedSession(id);
+    let failed = 0;
+    let processed = 0;
+
+    for (const target of targets) {
+      if (deleteAbortRef.current) break;
+      const live = useRemoteStore.getState().archivedSessions;
+      const stillArchived = (Array.isArray(live) ? live : []).some((s) => s.id === target.id);
+      if (!stillArchived) {
+        // 已在别处还原/删除：跳过，绝不误删
+        processed += 1;
+        continue;
+      }
+      setCleaning({ current: Math.min(processed + 1, total), total });
+      const ok = await deleteArchivedSession(target.id);
       if (ok) deleted += 1;
+      else failed += 1;
+      processed += 1;
     }
 
-    setCleaningBatch(false);
+    const aborted = deleteAbortRef.current;
+    deleteAbortRef.current = false;
+    deleteRunningRef.current = false;
+    setStopRequested(false);
+    setCleaning(null);
 
-    if (deleted > 0) {
-      showToast(t('archivedClearAllDoneToast'));
+    if (kind === 'manual') {
+      setSelectedIds(new Set());
+      setSelectionMode(false);
     }
+
+    if (aborted) {
+      showToast(t('archivedDeleteStoppedToast', { deleted, kept: total - deleted }));
+      void refreshArchivedSessions();
+      return;
+    }
+    if (failed > 0) {
+      showToast(t('archivedCleanupFailedPartial', { deleted, failed }));
+      void refreshArchivedSessions();
+      return;
+    }
+    if (kind === 'clearAll') {
+      if (deleted > 0) showToast(t('archivedClearAllDoneToast'));
+      return;
+    }
+    showToast(t('archivedCleanupDoneToast', { n: deleted }));
   };
+
+  /** 中止：只置标记，循环在每条之间检查；在途那条自然收尾后才汇总提示。 */
+  const stopDeleteFlow = (): void => {
+    if (!deleteRunningRef.current || deleteAbortRef.current) return;
+    deleteAbortRef.current = true;
+    setStopRequested(true);
+    haptics.impact('medium');
+  };
+
+  // 勾选批量删除（多选底栏）：走唯一执行器
+  const handleManualBatchDelete = async (targets: SessionSummary[]): Promise<void> => {
+    await runDeleteFlow(targets, 'manual');
+  };
+
+  // 按天批量清理（清理抽屉 → 二次确认后执行）：走唯一执行器
+  const handleBatchDelete = async (targets: SessionSummary[]): Promise<void> => {
+    await runDeleteFlow(targets, 'cleanup');
+  };
+
+  // 一键清空全部已归档会话：走唯一执行器
+  const handleClearAll = async (): Promise<void> => {
+    await runDeleteFlow([...archivedSessions], 'clearAll');
+  };
+
   const allGroupKeys = useMemo(() => groups.map((g) => g.key), [groups]);
   const allCollapsed = allGroupKeys.length > 0 && allGroupKeys.every((k) => !!collapsedGroups[k]);
 
@@ -1048,14 +1092,14 @@ export default function ArchivePage(): JSX.Element {
   }, [archivedLoaded, deviceToken, refreshArchivedSessions]);
 
   const handleRefresh = async (): Promise<void> => {
-    if (refreshing) return;
+    if (refreshing || deleteRunningRef.current) return;
     setRefreshing(true);
     await refreshArchivedSessions();
     setRefreshing(false);
   };
 
   const handleRestore = async (id: string): Promise<void> => {
-    if (busyId) return;
+    if (busyId || deleteRunningRef.current) return;
     haptics.impact('light');
     setBusyId(id);
     await restoreArchivedSession(id);
@@ -1064,7 +1108,7 @@ export default function ArchivePage(): JSX.Element {
 
   const handleDelete = async (): Promise<void> => {
     const target = confirmTarget;
-    if (!target || busyId) return;
+    if (!target || busyId || deleteRunningRef.current) return;
     setConfirmTarget(null);
     setBusyId(target.id);
     await deleteArchivedSession(target.id);
@@ -1085,10 +1129,12 @@ export default function ArchivePage(): JSX.Element {
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
             onClick={() => {
+              if (deleteRunningRef.current) return;
               haptics.impact('light');
               location.hash = '#home';
             }}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            disabled={locked}
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
             aria-label={t('navBack')}
           >
             <Ic name="chevL" size={18} />
@@ -1105,7 +1151,7 @@ export default function ArchivePage(): JSX.Element {
 
         <button
           onClick={() => void handleRefresh()}
-          disabled={refreshing}
+          disabled={refreshing || locked}
           aria-label={t('refresh')}
           className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-50"
         >
@@ -1209,14 +1255,16 @@ export default function ArchivePage(): JSX.Element {
           <button
             type="button"
             onClick={() => {
+              if (locked) return;
               haptics.impact('light');
               const next = !selectionMode;
               setSelectionMode(next);
               if (!next) setSelectedIds(new Set());
             }}
+            disabled={locked}
             aria-label={selectionMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
             title={selectionMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
-            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90"
+            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 disabled:opacity-50"
             style={
               selectionMode
                 ? {
@@ -1237,12 +1285,14 @@ export default function ArchivePage(): JSX.Element {
           <button
             type="button"
             onClick={() => {
+              if (deleting) return;
               haptics.impact('light');
               setCleanupSheetOpen(true);
             }}
+            disabled={locked}
             aria-label={t('archivedCleanup')}
             title={t('archivedCleanup')}
-            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90"
+            className="flex h-[34px] w-[34px] items-center justify-center rounded-full transition active:scale-90 disabled:opacity-50"
             style={
               preview || cleanupSheetOpen
                 ? {
@@ -1331,6 +1381,38 @@ export default function ArchivePage(): JSX.Element {
           />
         </div>
       </div>
+
+      {/* 批量删除进度横幅：常驻在列表滚动区上方，内嵌唯一的中止出口 */}
+      {cleaning && (
+        <div
+          className="mx-4 mb-2 flex shrink-0 items-center gap-2 rounded-2xl px-3 py-2"
+          style={{
+            background: 'color-mix(in srgb, var(--err) 8%, transparent)',
+            border: '1px solid color-mix(in srgb, var(--err) 22%, transparent)',
+          }}
+        >
+          <BrandSpinner size={14} color="var(--err)" />
+          <span
+            className="min-w-0 flex-1 truncate text-[12px] font-medium tabular-nums"
+            style={{ color: 'var(--ink)' }}
+          >
+            {t('archivedDeletingProgress', { current: cleaning.current, total: cleaning.total })}
+          </span>
+          <button
+            type="button"
+            onClick={stopDeleteFlow}
+            disabled={stopRequested}
+            className="shrink-0 rounded-full px-2.5 py-1 text-[11.5px] font-medium transition active:scale-95 disabled:opacity-40"
+            style={{
+              background: 'color-mix(in srgb, var(--err) 14%, transparent)',
+              border: '1px solid color-mix(in srgb, var(--err) 32%, transparent)',
+              color: 'var(--err)',
+            }}
+          >
+            {t('archivedDeleteStop')}
+          </button>
+        </div>
+      )}
 
       {/* 滚动列表区：滚动时自动收起在途滑动展开态 */}
       <div
@@ -1479,6 +1561,7 @@ export default function ArchivePage(): JSX.Element {
                     <GroupSessionList
                       sessions={g.sessions}
                       busyId={busyId}
+                      locked={locked}
                       onOpen={(id) => {
                         haptics.impact('light');
                         location.hash = `#session/${id}?archive=1`;
@@ -1503,7 +1586,7 @@ export default function ArchivePage(): JSX.Element {
               <ArchivedCard
                 key={s.id}
                 session={s}
-                busy={busyId === s.id}
+                busy={locked}
                 onOpen={() => {
                   haptics.impact('light');
                   location.hash = `#session/${s.id}?archive=1`;
@@ -1564,8 +1647,15 @@ export default function ArchivePage(): JSX.Element {
         days={cleanupDays}
         onDaysChange={(d) => setCleanupDays(d)}
         onPreview={() => setPreview(true)}
-        onRunCleanup={() => setConfirmCleanupTargets(cleanupMatches)}
-        onClearAll={() => setConfirmClearAllOpen(true)}
+        onRunCleanup={() => {
+          if (deleting) return;
+          setConfirmCleanupTargets(cleanupMatches);
+        }}
+        onClearAll={() => {
+          if (deleting) return;
+          setConfirmClearAllOpen(true);
+        }}
+        busy={deleting}
       />
 
       {/* 按天批量清理二次确认弹窗 */}
@@ -1575,6 +1665,7 @@ export default function ArchivePage(): JSX.Element {
         message={t('archivedCleanupConfirmBody')}
         confirmLabel={t('archivedDelete')}
         danger
+        busy={deleting}
         onConfirm={() => {
           if (confirmCleanupTargets) void handleBatchDelete(confirmCleanupTargets);
         }}
@@ -1588,6 +1679,7 @@ export default function ArchivePage(): JSX.Element {
         message={t('archivedClearAllConfirmBody', { n: archivedSessions.length })}
         confirmLabel={t('archivedClearAll')}
         danger
+        busy={deleting}
         onConfirm={() => void handleClearAll()}
         onClose={() => setConfirmClearAllOpen(false)}
       />
@@ -1635,7 +1727,7 @@ export default function ArchivePage(): JSX.Element {
                   <button
                     type="button"
                     onClick={() => void handleBatchRestore()}
-                    disabled={cleaningBatch}
+                    disabled={locked}
                     className="rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 disabled:opacity-50"
                     style={{
                       background: 'color-mix(in srgb, var(--accent) 15%, transparent)',
@@ -1647,11 +1739,12 @@ export default function ArchivePage(): JSX.Element {
                   <button
                     type="button"
                     onClick={() => {
+                      if (locked) return;
                       haptics.impact('medium');
                       const targets = sortedArchived.filter((s) => selectedIds.has(s.id));
                       setConfirmBatchTargets(targets);
                     }}
-                    disabled={cleaningBatch}
+                    disabled={locked}
                     className="rounded-full bg-err px-3.5 py-1.5 text-[12px] font-semibold text-white shadow-xs transition active:scale-95 disabled:opacity-50"
                   >
                     {t('archivedBatchDelete', { n: selectedIds.size })}
@@ -1661,11 +1754,13 @@ export default function ArchivePage(): JSX.Element {
               <button
                 type="button"
                 onClick={() => {
+                  if (deleting) return;
                   haptics.impact('light');
                   setSelectionMode(false);
                   setSelectedIds(new Set());
                 }}
-                className="rounded-full border border-line bg-bg-panel px-3 py-1.5 text-[12px] text-ink-soft transition active:scale-95"
+                disabled={deleting}
+                className="rounded-full border border-line bg-bg-panel px-3 py-1.5 text-[12px] text-ink-soft transition active:scale-95 disabled:opacity-50"
               >
                 {t('archivedBatchExit')}
               </button>
@@ -1681,12 +1776,12 @@ export default function ArchivePage(): JSX.Element {
         message={t('archivedBatchDeleteConfirmMessage')}
         confirmLabel={t('archivedDelete')}
         danger
-        busy={cleaningBatch}
+        busy={deleting}
         onConfirm={() => {
           if (confirmBatchTargets) void handleManualBatchDelete(confirmBatchTargets);
         }}
         onClose={() => {
-          if (!cleaningBatch) setConfirmBatchTargets(null);
+          if (!deleting) setConfirmBatchTargets(null);
         }}
       />
     </div>

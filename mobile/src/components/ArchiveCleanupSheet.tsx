@@ -22,6 +22,8 @@ export interface ArchiveCleanupSheetProps {
   onPreview: () => void;
   onRunCleanup: () => void;
   onClearAll: () => void;
+  /** 批量删除在途：抽屉整体只读（不可关、不可再触发破坏性动作）。 */
+  busy?: boolean;
 }
 
 export function ArchiveCleanupSheet({
@@ -33,6 +35,7 @@ export function ArchiveCleanupSheet({
   onPreview,
   onRunCleanup,
   onClearAll,
+  busy = false,
 }: ArchiveCleanupSheetProps): JSX.Element | null {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
@@ -40,7 +43,7 @@ export function ArchiveCleanupSheet({
   const [customInputOpen, setCustomInputOpen] = useState(false);
   const [customDays, setCustomDays] = useState(String(days));
 
-  useBackIntercept(open, onClose, { modal: 'archive-cleanup' });
+  useBackIntercept(open, () => { if (!busy) onClose(); }, { modal: 'archive-cleanup' });
 
   const isPreset = (PRESET_DAYS as readonly number[]).includes(days);
 
@@ -72,7 +75,7 @@ export function ArchiveCleanupSheet({
   };
 
   return (
-    <Sheet open={open} onClose={onClose} dock dismissable cardClassName="p-4">
+    <Sheet open={open} onClose={onClose} dock dismissable={!busy} cardClassName="p-4">
       {/* 头部标题与关闭按钮 */}
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2">
@@ -84,8 +87,9 @@ export function ArchiveCleanupSheet({
         <button
           type="button"
           onClick={onClose}
+          disabled={busy}
           aria-label={t('close')}
-          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink disabled:opacity-40"
         >
           <X size={16} />
         </button>
@@ -107,7 +111,8 @@ export function ArchiveCleanupSheet({
               key={d}
               type="button"
               onClick={() => handleSelectDays(d)}
-              className="flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95"
+              disabled={busy}
+              className="flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 disabled:opacity-50"
               style={
                 active
                   ? { background: 'var(--accent)', color: '#fff', boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 30%, transparent)' }
@@ -126,7 +131,8 @@ export function ArchiveCleanupSheet({
             haptics.selection();
             setCustomInputOpen((v) => !v);
           }}
-          className="flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95"
+          disabled={busy}
+          className="flex items-center gap-1 rounded-full px-3 py-1.5 text-[12px] font-medium transition active:scale-95 disabled:opacity-50"
           style={
             customInputOpen || !isPreset
               ? { background: 'var(--accent)', color: '#fff', boxShadow: '0 2px 6px color-mix(in srgb, var(--accent) 30%, transparent)' }
@@ -156,7 +162,8 @@ export function ArchiveCleanupSheet({
           <button
             type="button"
             onClick={handleApplyCustom}
-            className="ml-auto rounded-lg bg-accent px-3 py-1 text-[12px] font-medium text-white shadow-xs transition active:scale-95"
+            disabled={busy}
+            className="ml-auto rounded-lg bg-accent px-3 py-1 text-[12px] font-medium text-white shadow-xs transition active:scale-95 disabled:opacity-50"
           >
             {zh ? '确定' : 'Apply'}
           </button>
@@ -191,7 +198,8 @@ export function ArchiveCleanupSheet({
                 onClose();
                 onPreview();
               }}
-              className="flex h-10 items-center justify-center gap-1.5 rounded-xl text-[12.5px] font-medium transition active:scale-[0.98]"
+              disabled={busy}
+              className="flex h-10 items-center justify-center gap-1.5 rounded-xl text-[12.5px] font-medium transition active:scale-[0.98] disabled:opacity-50"
               style={{
                 background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
                 border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
@@ -209,7 +217,8 @@ export function ArchiveCleanupSheet({
                 onClose();
                 onRunCleanup();
               }}
-              className="flex h-10 items-center justify-center gap-1.5 rounded-xl bg-err text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98]"
+              disabled={busy}
+              className="flex h-10 items-center justify-center gap-1.5 rounded-xl bg-err text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:opacity-50"
             >
               <Trash2 size={14} />
               <span>{t('archivedCleanupRun', { n: matchCount })}</span>
@@ -251,7 +260,8 @@ export function ArchiveCleanupSheet({
                   onClose();
                   onClearAll();
                 }}
-                className="shrink-0 rounded-full px-3 py-1.5 text-[11.5px] font-semibold text-err shadow-xs transition active:scale-95"
+                disabled={busy}
+                className="shrink-0 rounded-full px-3 py-1.5 text-[11.5px] font-semibold text-err shadow-xs transition active:scale-95 disabled:opacity-50"
                 style={{
                   background: 'var(--bg)',
                   border: '1px solid color-mix(in srgb, var(--err) 35%, transparent)',

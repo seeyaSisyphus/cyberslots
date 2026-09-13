@@ -17,6 +17,7 @@ export function ConfirmTrashButton({
   label,
   hoverReveal = false,
   busy = false,
+  disabled = false,
   compact = false,
   onConfirm,
 }: {
@@ -28,6 +29,8 @@ export function ConfirmTrashButton({
   hoverReveal?: boolean;
   /** true = 删除进行中：BrandSpinner + 「删除中」，按钮禁用防重复触发。 */
   busy?: boolean;
+  /** true = 其他删除流程在途（全局互斥闸）：整体置灰不可点，不进入二段确认。 */
+  disabled?: boolean;
   /** true = 行内小按钮（13px 图标 + p-1，与列表行按钮组同节奏）。 */
   compact?: boolean;
   onConfirm: () => void;
@@ -38,7 +41,7 @@ export function ConfirmTrashButton({
 
   const onClick = (e: React.MouseEvent): void => {
     e.stopPropagation();
-    if (busy) return;
+    if (busy || disabled) return;
     if (!confirming) {
       setConfirming(true);
       timer.current = setTimeout(() => setConfirming(false), 3000);
@@ -49,7 +52,7 @@ export function ConfirmTrashButton({
     onConfirm();
   };
 
-  const tipContent = busy ? t('deleting') : confirming ? confirmTitle : title;
+  const tipContent = busy ? t('deleting') : disabled ? title : confirming ? confirmTitle : title;
   const iconSize = compact ? 13 : 14;
   return (
     <Tip content={tipContent}>
@@ -59,11 +62,13 @@ export function ConfirmTrashButton({
           clearTimeout(timer.current);
           setConfirming(false);
         }}
-        disabled={busy}
+        disabled={busy || disabled}
         className={`flex shrink-0 items-center gap-1 transition ${compact ? 'rounded-md p-1' : 'rounded-lg px-2 py-1'} ${
           busy
             ? 'cursor-default opacity-100'
-            : confirming
+            : disabled
+              ? 'cursor-default opacity-40'
+              : confirming
               ? 'bg-err/15 text-err opacity-100'
               : `text-ink-faint hover:bg-bg-active hover:text-err ${hoverReveal ? 'opacity-0 group-hover:opacity-100' : ''}`
         }`}

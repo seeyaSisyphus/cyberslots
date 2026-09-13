@@ -91,11 +91,50 @@ interface SessionSearchResult {
   totalMatches: number;
 }
 
+/** 删除流程类别：父级三类批量流程（清空全部 / 按天清理 / 批量删除）与两个
+ *  子级入口（单行删除 / 清空本组）。全部收口到同一个执行器，保证同一时刻
+ *  只有一个删除在跑（全局互斥闸）。 */
+type DeleteFlowKind = 'clearAll' | 'cleanup' | 'batch' | 'row' | 'group';
+
+/** 删除流程运行态：kind 是流程类别，key 是作用对象（单行 = 会话 id，
+ *  清空本组 = 组键），current/total 是实时进度（已处理 / 目标总数）。 */
+interface DeleteFlowState {
+  kind: DeleteFlowKind;
+  key?: string;
+  current: number;
+  total: number;
+}
+
+/** 删除流程收尾结果：deleted 成功删除数，failed 失败数，kept 保留数
+ *  （未处理 + 已跳过 + 失败），aborted 是否被用户中止。 */
+interface DeleteOutcome {
+  kind: DeleteFlowKind;
+  deleted: number;
+  failed: number;
+  kept: number;
+  aborted: boolean;
+}
+
 export default function ArchivedView(): JSX.Element | null {
   const t = useT();
   const open = useChatStore((s) => s.archivedOpen);
   const sessions = useChatStore((s) => s.sessions);
-  const [clearingAll, setClearingAll] = useState(false);
+  // 删除流程中枢（单飞闸口 + 实时进度 + 可中止）：历史上的「清空全部 / 按天
+  // 清理 / 批量删除」是黑盒长循环 —— 没有进度、无法中止，且删除期间还能点
+  // 「还原」，快照里已被还原的会话照样被物理删除。现在全部删除入口（含单行
+  // 删除 / 清空本组）统一走 runDeleteFlow：同一时刻只允许一个在跑，其余破坏性
+  // 与还原入口、关窗动作全部锁定。
+  const flowRef = useRef<DeleteFlowState | null>(null);
+  const [activeFlow, setActiveFlow] = useState<DeleteFlowState | null>(null);
+  /** 中止令牌：循环在两条之间检查；点击「停止」后在途那一条自然收尾。 */
+  const abortRef = useRef(false);
+  const [abortPending, setAbortPending] = useState(false);
+  /** 批量流程结束后的结果条（成功 / 部分失败 / 已中止都如实收尾）。 */
+  const [outcome, setOutcome] = useState<DeleteOutcome | null>(null);
+  const deletingAny = activeFlow !== null;
+  const clearingAll = activeFlow?.kind === 'clearAll';
+  const cleaning = activeFlow?.kind === 'cleanup';
+  const batchDeleting = activeFlow?.kind === 'batch';
   // Stable fallback —— 与侧栏同理：内联 `?? []` 每次快照都是新数组，
   // 会把 useSyncExternalStore 送进无限重渲染。
   const workspaces = useChatStore((s) => s.settings?.workspaces) ?? EMPTY_WORKSPACES;
@@ -120,9 +159,12 @@ export default function ArchivedView(): JSX.Element | null {
   // 二次确认弹窗（方案 A：物理删除，不可撤销，无 undo）。
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [confirmCount, setConfirmCount] = useState(0);
+  // 「清空全部」独立确认弹窗：数量 + 不可恢复 + 可中止声明。批量高危操作不该
+  // 只靠按钮二段武装，必须有独立确认面（并在执行期就地展示进度与「停止」）。
+  const [clearAllConfirmOpen, setClearAllConfirmOpen] = useState(false);
+  const [clearAllCount, setClearAllCount] = useState(0);
   const [days, setDays] = useState(30);
-  const [cleaning, setCleaning] = useState(false);
-  const [cleanupResult, setCleanupResult] = useState<{ deleted: number; failed: number } | null>(null);
+  const [cleanupResult, setCleanupResult] = useState<{ deleted: number; failed: number; kept: number; aborted: boolean } | null>(null);
   // Soft keep-alive：组件本身常驻在 App 树里，关闭弹窗只是 return null，
   // 所有 useState 都还在。这里额外保存列表滚动位置，重开时恢复。
   const listRef = useRef<HTMLDivElement | null>(null);
@@ -218,7 +260,7 @@ export default function ArchivedView(): JSX.Element | null {
   // 批量选择模式：开启后会话左侧出现选择框，支持按项目全选与批量删除/还原。
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [batchDeleting, setBatchDeleting] = useState(false);
+  const [batchRestoring, setBatchRestoring] = useState(false);
   const [batchDeleteConfirmOpen, setBatchDeleteConfirmOpen] = useState(false);
 
   const allFilteredIds = useMemo(() => filtered.map((s) => s.id), [filtered]);
@@ -261,28 +303,68 @@ export default function ArchivedView(): JSX.Element | null {
     }
   }, [allSelected, allFilteredIds]);
 
-  const runBatchDelete = async (): Promise<void> => {
-    if (batchDeleting || selectedIds.size === 0) return;
-    setBatchDeleting(true);
-    try {
-      const targets = [...selectedIds];
-      for (const id of targets) {
+  /** 删除流程执行器（唯一入口）——单飞闸口 + 逐条实时对账 + 进度 + 可中止。
+   *  · 每条之前重查 live store：目标已不在归档态（被还原 / 被别处删掉）即跳过，
+   *    杜绝「点了还原仍被删」的旧竞态；
+   *  · 中止令牌只在两条之间检查，在途那一条自然收尾（IPC 无法半途取消）；
+   *  · 单项失败不阻断其余，最后统一汇总（deleteSession 内部已落 rlog）。 */
+  const runDeleteFlow = async (
+    kind: DeleteFlowKind,
+    targets: SessionMeta[],
+    opts?: { key?: string; isTarget?: (fresh: SessionMeta) => boolean },
+  ): Promise<DeleteOutcome | null> => {
+    if (flowRef.current || targets.length === 0) return null;
+    const key = opts?.key;
+    const stillTarget = opts?.isTarget ?? ((s: SessionMeta) => s.archived);
+    flowRef.current = { kind, key, current: 0, total: targets.length };
+    abortRef.current = false;
+    setAbortPending(false);
+    setActiveFlow({ kind, key, current: 0, total: targets.length });
+    let deleted = 0;
+    let failed = 0;
+    let processed = 0;
+    for (const target of targets) {
+      if (abortRef.current) break;
+      const fresh = useChatStore.getState().sessions.find((s) => s.id === target.id);
+      if (fresh && stillTarget(fresh)) {
         try {
-          await useChatStore.getState().deleteSession(id);
+          await useChatStore.getState().deleteSession(target.id);
+          deleted += 1;
         } catch {
-          // deleteSession 内部已记 rlog
+          failed += 1;
         }
       }
-      setSelectedIds(new Set());
-      setBatchDeleteConfirmOpen(false);
-    } finally {
-      setBatchDeleting(false);
+      processed += 1;
+      setActiveFlow({ kind, key, current: processed, total: targets.length });
     }
+    const aborted = abortRef.current;
+    flowRef.current = null;
+    abortRef.current = false;
+    setAbortPending(false);
+    setActiveFlow(null);
+    return { kind, deleted, failed, kept: targets.length - deleted, aborted };
+  };
+
+  /** 「停止」：只置中止令牌，由执行器在两条之间收尾（在途那条不半途打断）。 */
+  const requestAbort = (): void => {
+    if (!flowRef.current) return;
+    abortRef.current = true;
+    setAbortPending(true);
+  };
+
+  const runBatchDelete = async (): Promise<void> => {
+    if (deletingAny || selectedIds.size === 0) return;
+    const targets = useChatStore.getState().sessions.filter((s) => selectedIds.has(s.id));
+    const result = await runDeleteFlow('batch', targets);
+    if (!result) return;
+    setSelectedIds(new Set());
+    setBatchDeleteConfirmOpen(false);
+    setOutcome(result);
   };
 
   const runBatchRestore = async (): Promise<void> => {
-    if (batchDeleting || selectedIds.size === 0) return;
-    setBatchDeleting(true);
+    if (deletingAny || batchRestoring || selectedIds.size === 0) return;
+    setBatchRestoring(true);
     try {
       const targets = [...selectedIds];
       for (const id of targets) {
@@ -294,7 +376,7 @@ export default function ArchivedView(): JSX.Element | null {
       }
       setSelectedIds(new Set());
     } finally {
-      setBatchDeleting(false);
+      setBatchRestoring(false);
     }
   };
 
@@ -317,6 +399,7 @@ export default function ArchivedView(): JSX.Element | null {
     } else {
       if (listRef.current) savedScrollTop.current = listRef.current.scrollTop;
       setConfirmOpen(false);
+      setClearAllConfirmOpen(false);
       setBatchDeleteConfirmOpen(false);
       setBatchMode(false);
       setSelectedIds(new Set());
@@ -324,16 +407,21 @@ export default function ArchivedView(): JSX.Element | null {
   }, [open]);
 
   // 编辑/输入类弹窗策略：归档弹窗禁止 click-outside 关闭，只允许
-  // 关闭按钮或 Esc。删除进行中连 Esc/关闭按钮也一并拦截。
+  // 关闭按钮或 Esc。任一删除流程进行中连 Esc/关闭按钮也一并拦截。
   const closeModal = (): void => {
-    if (cleaning || batchDeleting) return;
+    if (deletingAny) return;
     setBatchMode(false);
     setSelectedIds(new Set());
     setBatchDeleteConfirmOpen(false);
+    setOutcome(null);
     useChatStore.setState({ archivedOpen: false });
   };
   const close = (): void => {
-    if (cleaning || batchDeleting) return;
+    if (deletingAny) return;
+    if (clearAllConfirmOpen) {
+      setClearAllConfirmOpen(false);
+      return;
+    }
     if (batchDeleteConfirmOpen) {
       setBatchDeleteConfirmOpen(false);
       return;
@@ -363,70 +451,84 @@ export default function ArchivedView(): JSX.Element | null {
   useEscClose(open, close);
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const confirmTransition = useOverlayTransition(confirmOpen, MOTION_MODAL);
+  const clearAllConfirmTransition = useOverlayTransition(clearAllConfirmOpen, MOTION_MODAL);
   const batchConfirmTransition = useOverlayTransition(batchDeleteConfirmOpen, MOTION_MODAL);
 
   if (!mounted) return null;
 
   const openConfirm = (): void => {
-    if (cleaning || matchCount === 0) return;
+    if (deletingAny || matchCount === 0) return;
     setCleanupResult(null);
     setConfirmCount(matchCount);
     setConfirmOpen(true);
   };
 
-  /** 一键清空全部已归档 —— 取全量快照重过滤，逐条走 store 删除（与逐行删同路径）。
-   *  单项失败不阻断其余（脏 worktree 会话会由 deleteSession 兜底弹确认框）。 */
-  const clearAll = async (): Promise<void> => {
-    setClearingAll(true);
-    try {
-      const list = useChatStore.getState().sessions.filter((s) => s.archived);
-      for (const s of list) {
-        try {
-          await useChatStore.getState().deleteSession(s.id);
-        } catch {
-          // deleteSession 内部已落 rlog；继续删除剩余项。
-        }
-      }
-    } finally {
-      setClearingAll(false);
-    }
+  /** 「清空全部」入口：先弹独立确认面（数量 + 不可恢复 + 可中止声明）。 */
+  const openClearAllConfirm = (): void => {
+    if (deletingAny || archived.length === 0) return;
+    setOutcome(null);
+    setClearAllCount(archived.length);
+    setClearAllConfirmOpen(true);
   };
 
-  /** 清理 N 天前的归档会话 —— 物理删除，逐条执行；失败项汇总后可重试剩余。
-   *  loading（删除中）保持到整个删除流程结束（全部成功/全部失败/部分失败），
-   *  中途不允许关闭弹窗或 Esc 中断。 */
+  /** 一键清空全部已归档 —— 取全量快照重过滤，走统一执行器（互斥 + 进度 + 可中止）。
+   *  单项失败不阻断其余（脏 worktree 会话会由 deleteSession 兜底弹确认框）。 */
+  const clearAll = async (): Promise<void> => {
+    const targets = useChatStore.getState().sessions.filter((s) => s.archived);
+    const result = await runDeleteFlow('clearAll', targets);
+    setClearAllConfirmOpen(false);
+    if (result) setOutcome(result);
+  };
+
+  /** 清理 N 天前的归档会话 —— 物理删除，逐条执行（互斥 + 进度 + 可中止）；
+   *  失败项与被中止的剩余项都汇总后可重试。 */
   const runCleanup = async (): Promise<void> => {
-    if (cleaning) return;
-    setCleaning(true);
+    if (deletingAny) return;
     setCleanupResult(null);
     // 重试时确认弹窗标题同步到剩余数量；首次执行 matchCount 与 confirmCount 一致。
     setConfirmCount(matchCount);
-    let deleted = 0;
-    try {
-      const deadline = Date.now() - days * 86_400_000;
-      const list = useChatStore.getState().sessions.filter((s) => s.archived && s.updatedAt < deadline);
-      for (const s of list) {
-        try {
-          await useChatStore.getState().deleteSession(s.id);
-          deleted += 1;
-        } catch {
-          // deleteSession 内部已落 rlog；这里继续删除剩余项，最后统一汇总失败。
-        }
-      }
-      const failed = list.length - deleted;
-      setCleanupResult({ deleted, failed });
-      if (failed === 0) {
-        setPreview(false);
-        setConfirmOpen(false);
-      } else {
-        // 保留弹窗展示失败明细；标题数量同步为剩余可重试项。
-        setConfirmCount(failed);
-      }
-    } finally {
-      setCleaning(false);
+    const deadline = Date.now() - days * 86_400_000;
+    const targets = useChatStore.getState().sessions.filter((s) => s.archived && s.updatedAt < deadline);
+    const result = await runDeleteFlow('cleanup', targets, {
+      // 实时对账：期间被还原、或已被改到截止线之后的会话不再删除。
+      isTarget: (fresh) => fresh.updatedAt < deadline,
+    });
+    if (!result) return;
+    setCleanupResult({
+      deleted: result.deleted,
+      failed: result.failed,
+      kept: result.kept,
+      aborted: result.aborted,
+    });
+    if (!result.aborted && result.failed === 0) {
+      setPreview(false);
+      setConfirmOpen(false);
     }
   };
 
+
+  /** 单行删除（worktree 感知的 requestDeleteSession）：同样纳入互斥闸，
+   *  在途时其余入口全锁，避免与批量流程并发删除同一条。 */
+  const runRowDelete = async (id: string): Promise<void> => {
+    if (flowRef.current) return;
+    flowRef.current = { kind: 'row', key: id, current: 0, total: 1 };
+    setActiveFlow({ kind: 'row', key: id, current: 0, total: 1 });
+    try {
+      await useChatStore.getState().requestDeleteSession(id);
+    } catch {
+      // requestDeleteSession 内部已记 rlog（脏 worktree 会弹确认框交用户决策）。
+    } finally {
+      flowRef.current = null;
+      setActiveFlow(null);
+    }
+  };
+
+  /** 清空本组：收集谓词与分组同源（由 GroupBlock 传入），循环由统一执行器编排，
+   *  组头就地显示进度与「停止」。 */
+  const runGroupClear = async (key: string, collect: () => SessionMeta[]): Promise<void> => {
+    const result = await runDeleteFlow('group', collect(), { key });
+    if (result) setOutcome(result);
+  };
 
   /** 打开命中项：与 GlobalSearchDialog 同构 —— 选中会话，若命中具体消息则
    *  发出一次性 searchHighlight 信号，由 ChatView 滚动定位并闪烁。 */
@@ -463,34 +565,44 @@ export default function ArchivedView(): JSX.Element | null {
               <span className="flex items-center gap-1">
                 {archived.length > 0 && (
                   <>
-                    <ConfirmTrashButton
-                      label={t('archivedClearAll')}
-                      title={t('archivedClearAll')}
-                      confirmTitle={t('confirmDelete')}
-                      busy={clearingAll}
-                      onConfirm={() => void clearAll()}
-                    />
+                    {clearingAll && activeFlow ? (
+                      <DeleteProgressInline progress={activeFlow} pending={abortPending} onAbort={requestAbort} />
+                    ) : (
+                      <Tip content={t('archivedClearAll')}>
+                        <button
+                          type="button"
+                          onClick={openClearAllConfirm}
+                          disabled={deletingAny}
+                          className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-ink-faint transition hover:bg-bg-active hover:text-err disabled:cursor-default disabled:opacity-40"
+                        >
+                          <Trash2 size={14} />
+                          <span>{t('archivedClearAll')}</span>
+                        </button>
+                      </Tip>
+                    )}
                     <Tip content={batchMode ? t('archivedBatchExit') : t('archivedBatchSelect')}>
                       <button
                         type="button"
                         aria-label={batchMode ? t('archivedBatchExit') : t('archivedBatchSelect')}
+                        disabled={deletingAny}
                         onClick={() => {
                           setBatchMode(!batchMode);
                           setSelectedIds(new Set());
                         }}
-                        className={`rounded-md p-1 transition hover:bg-bg-hover ${batchMode ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}
+                        className={`rounded-md p-1 transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 ${batchMode ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:text-ink'}`}
                       >
                         <CheckSquare size={15} />
                       </button>
                     </Tip>
                     <Tip content={t('archivedCleanup')}>
                       <button
+                        disabled={deletingAny}
                         onClick={() => {
                           setCleanupOpen(!cleanupOpen);
                           setCleanupResult(null);
                           if (cleanupOpen) setPreview(false);
                         }}
-                        className={`rounded-md p-1 transition hover:bg-bg-hover ${cleanupOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
+                        className={`rounded-md p-1 transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40 ${cleanupOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
                       >
                         <CalendarX2 size={15} />
                       </button>
@@ -499,7 +611,7 @@ export default function ArchivedView(): JSX.Element | null {
                 )}
                 <button
                   onClick={closeModal}
-                  disabled={cleaning}
+                  disabled={deletingAny}
                   className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                 >
                   <X size={16} />
@@ -604,14 +716,18 @@ export default function ArchivedView(): JSX.Element | null {
                       <div
                         role="button"
                         tabIndex={0}
-                        onClick={toggleSelectAll}
+                        aria-disabled={deletingAny}
+                        onClick={() => {
+                          if (!deletingAny) toggleSelectAll();
+                        }}
                         onKeyDown={(e) => {
+                          if (deletingAny) return;
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.preventDefault();
                             toggleSelectAll();
                           }
                         }}
-                        className="flex cursor-pointer select-none items-center gap-1.5 text-[11.5px] font-medium text-ink transition hover:text-accent"
+                        className={`flex select-none items-center gap-1.5 text-[11.5px] font-medium text-ink transition hover:text-accent ${deletingAny ? 'cursor-default opacity-50' : 'cursor-pointer'}`}
                       >
                         <SelectionCircle
                           state={allSelected ? 'checked' : someSelected ? 'indeterminate' : 'unchecked'}
@@ -621,7 +737,8 @@ export default function ArchivedView(): JSX.Element | null {
                       <button
                         type="button"
                         onClick={toggleSelectAll}
-                        className="rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                        disabled={deletingAny}
+                        className="rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                       >
                         {allSelected ? t('deselectAll') : t('selectAll')}
                       </button>
@@ -632,8 +749,8 @@ export default function ArchivedView(): JSX.Element | null {
                           <button
                             type="button"
                             onClick={() => void runBatchRestore()}
-                            disabled={batchDeleting}
-                            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-accent transition hover:bg-accent/15 disabled:opacity-50"
+                            disabled={deletingAny || batchRestoring}
+                            className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11.5px] font-medium text-accent transition hover:bg-accent/15 disabled:cursor-default disabled:opacity-50"
                           >
                             <ArchiveRestore size={13} />
                             <span>{t('archivedBatchRestore', { n: selectedIds.size })}</span>
@@ -641,8 +758,8 @@ export default function ArchivedView(): JSX.Element | null {
                           <button
                             type="button"
                             onClick={() => setBatchDeleteConfirmOpen(true)}
-                            disabled={batchDeleting}
-                            className="flex items-center gap-1 rounded-lg bg-err/10 px-2.5 py-1 text-[11.5px] font-medium text-err transition hover:bg-err/20 disabled:opacity-50"
+                            disabled={deletingAny}
+                            className="flex items-center gap-1 rounded-lg bg-err/10 px-2.5 py-1 text-[11.5px] font-medium text-err transition hover:bg-err/20 disabled:cursor-default disabled:opacity-50"
                           >
                             <Trash2 size={13} />
                             <span>{t('archivedBatchDelete', { n: selectedIds.size })}</span>
@@ -655,7 +772,8 @@ export default function ArchivedView(): JSX.Element | null {
                           setBatchMode(false);
                           setSelectedIds(new Set());
                         }}
-                        className="rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                        disabled={deletingAny}
+                        className="rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                       >
                         {t('archivedBatchExit')}
                       </button>
@@ -693,29 +811,30 @@ export default function ArchivedView(): JSX.Element | null {
                   {cleanupResult === null && matchCount > 0 && (
                     <button
                       onClick={openConfirm}
-                      disabled={cleaning}
-                      className="flex h-[26px] shrink-0 items-center gap-1 self-center rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-active hover:text-err disabled:opacity-50"
+                      disabled={deletingAny}
+                      className="flex h-[26px] shrink-0 items-center gap-1 self-center rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-active hover:text-err disabled:cursor-default disabled:opacity-50"
                     >
                       <Trash2 size={14} />
                       <span>{t('archivedCleanupRun')}</span>
                     </button>
                   )}
                 </div>
-                {cleanupResult?.failed ? (
+                {cleanupResult && (cleanupResult.failed > 0 || cleanupResult.aborted) ? (
                   <div className="flex items-center gap-2 px-5 pb-2">
                     <button
                       onClick={openConfirm}
-                      disabled={cleaning || matchCount === 0}
-                      className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] text-err transition hover:bg-bg-active disabled:opacity-50"
+                      disabled={deletingAny || matchCount === 0}
+                      className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] text-err transition hover:bg-bg-active disabled:cursor-default disabled:opacity-50"
                     >
                       {t('archivedCleanupRetry', { n: matchCount })}
                     </button>
                   </div>
-                ) : cleanupResult === null && matchCount > 0 && !preview && !cleaning ? (
+                ) : cleanupResult === null && matchCount > 0 && !preview && !deletingAny ? (
                   <div className="px-5 pb-2">
                     <button
                       onClick={() => setPreview(true)}
-                      className="flex h-[26px] items-center gap-1.5 rounded-lg px-2 text-[11.5px] text-accent transition hover:bg-bg-hover"
+                      disabled={deletingAny}
+                      className="flex h-[26px] items-center gap-1.5 rounded-lg px-2 text-[11.5px] text-accent transition hover:bg-bg-hover disabled:cursor-default disabled:opacity-40"
                     >
                       <Eye size={13} />
                       {t('archivedCleanupPreview', { n: matchCount })}
@@ -736,7 +855,8 @@ export default function ArchivedView(): JSX.Element | null {
                   </span>
                   <button
                     onClick={() => setPreview(false)}
-                    className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] text-warn transition hover:bg-bg-hover hover:text-ink"
+                    disabled={deletingAny}
+                    className="shrink-0 rounded-lg px-2 py-0.5 text-[11px] text-warn transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
                   >
                     {t('archivedCleanupPreviewExit')}
                   </button>
@@ -758,6 +878,8 @@ export default function ArchivedView(): JSX.Element | null {
                 )}
               </div>
             )}
+
+            {outcome && <DeleteOutcomeBanner outcome={outcome} onDismiss={() => setOutcome(null)} />}
 
             <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto px-3.5 pb-3">
               {q && searching && (
@@ -795,6 +917,13 @@ export default function ArchivedView(): JSX.Element | null {
                       collect={() =>
                         useChatStore.getState().sessions.filter((s) => s.archived && s.workspaceId === workspace.id)
                       }
+                      flowKey={workspace.id}
+                      locked={deletingAny}
+                      activeFlow={activeFlow}
+                      abortPending={abortPending}
+                      onAbort={requestAbort}
+                      onClearGroup={(collect) => void runGroupClear(workspace.id, collect)}
+                      onDeleteRow={(id) => void runRowDelete(id)}
                       collapsed={!!collapsedGroups[workspace.id]}
                       onToggleCollapse={() => toggleGroup(workspace.id)}
                       onOpen={closeModal}
@@ -830,6 +959,13 @@ export default function ArchivedView(): JSX.Element | null {
                               (!s.workspaceId || !wsIds.has(s.workspaceId)),
                           );
                       }}
+                      flowKey={cwd}
+                      locked={deletingAny}
+                      activeFlow={activeFlow}
+                      abortPending={abortPending}
+                      onAbort={requestAbort}
+                      onClearGroup={(collect) => void runGroupClear(cwd, collect)}
+                      onDeleteRow={(id) => void runRowDelete(id)}
                       collapsed={!!collapsedGroups[cwd]}
                       onToggleCollapse={() => toggleGroup(cwd)}
                       onOpen={closeModal}
@@ -854,6 +990,13 @@ export default function ArchivedView(): JSX.Element | null {
                           .getState()
                           .sessions.filter((s) => s.archived && s.chatMode !== 'work' && !(s.workspaceId && wsIds.has(s.workspaceId)));
                       }}
+                      flowKey="__chats__"
+                      locked={deletingAny}
+                      activeFlow={activeFlow}
+                      abortPending={abortPending}
+                      onAbort={requestAbort}
+                      onClearGroup={(collect) => void runGroupClear('__chats__', collect)}
+                      onDeleteRow={(id) => void runRowDelete(id)}
                       collapsed={!!collapsedGroups['__chats__']}
                       onToggleCollapse={() => toggleGroup('__chats__')}
                       onOpen={closeModal}
@@ -870,6 +1013,48 @@ export default function ArchivedView(): JSX.Element | null {
         </div>,
         document.body,
       )}
+      {clearAllConfirmTransition.mounted &&
+        createPortal(
+          <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${clearAllConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
+            <div
+              className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${clearAllConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+            >
+              <div className="flex items-start gap-3 px-5 pt-4">
+                <span className="mt-0.5 shrink-0 rounded-xl bg-err/15 p-2 text-err">
+                  <Trash2 size={15} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="text-sm font-semibold text-ink">
+                    {t('archivedClearAllConfirmTitle', { n: clearAllCount })}
+                  </div>
+                  <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedClearAllConfirmBody')}</div>
+                  <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('archivedDeleteAbortHint')}</div>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2 px-5 pb-4 pt-4">
+                {clearingAll && activeFlow ? (
+                  <DeleteProgressInline progress={activeFlow} pending={abortPending} onAbort={requestAbort} />
+                ) : (
+                  <>
+                    <button
+                      onClick={() => setClearAllConfirmOpen(false)}
+                      className="rounded-xl px-4 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {t('archivedCleanupCancel')}
+                    </button>
+                    <button
+                      onClick={() => void clearAll()}
+                      className="rounded-xl bg-err px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                    >
+                      {t('archivedCleanupConfirmRun')}
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>,
+          document.body,
+        )}
       {confirmTransition.mounted &&
         createPortal(
           <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
@@ -885,7 +1070,12 @@ export default function ArchivedView(): JSX.Element | null {
                     {t('archivedCleanupConfirmTitle', { n: confirmCount })}
                   </div>
                   <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedCleanupConfirmBody')}</div>
-                  {cleanupResult?.failed ? (
+                  <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('archivedDeleteAbortHint')}</div>
+                  {cleanupResult?.aborted ? (
+                    <div className="mt-2 text-[11px] leading-4 text-warn">
+                      {t('archivedAbortSummary', { deleted: cleanupResult.deleted, kept: cleanupResult.kept })}
+                    </div>
+                  ) : cleanupResult?.failed ? (
                     <div className="mt-2 text-[11px] leading-4 text-err">
                       {t('archivedCleanupFailedPartial', { deleted: cleanupResult.deleted, failed: cleanupResult.failed })}
                     </div>
@@ -893,12 +1083,9 @@ export default function ArchivedView(): JSX.Element | null {
                 </div>
               </div>
               <div className="flex items-center justify-end gap-2 px-5 pb-4 pt-4">
-                {cleaning ? (
-                  <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
-                    <BrandSpinner size={13} color="var(--accent)" />
-                    <span>{t('deleting')}</span>
-                  </span>
-                ) : cleanupResult?.failed ? (
+                {cleaning && activeFlow ? (
+                  <DeleteProgressInline progress={activeFlow} pending={abortPending} onAbort={requestAbort} />
+                ) : cleanupResult && (cleanupResult.failed > 0 || cleanupResult.aborted) ? (
                   <>
                     <button
                       onClick={() => setConfirmOpen(false)}
@@ -949,14 +1136,12 @@ export default function ArchivedView(): JSX.Element | null {
                     {t('archivedBatchDeleteConfirmTitle', { n: selectedIds.size })}
                   </div>
                   <div className="mt-1 text-[11.5px] leading-5 text-ink-soft">{t('archivedBatchDeleteConfirmBody')}</div>
+                  <div className="mt-1 text-[11px] leading-4 text-ink-faint">{t('archivedDeleteAbortHint')}</div>
                 </div>
               </div>
               <div className="flex items-center justify-end gap-2 px-5 pb-4 pt-4">
-                {batchDeleting ? (
-                  <span className="flex items-center gap-1.5 text-[11px] text-ink-soft">
-                    <BrandSpinner size={13} />
-                    <span>{t('deleting')}</span>
-                  </span>
+                {batchDeleting && activeFlow ? (
+                  <DeleteProgressInline progress={activeFlow} pending={abortPending} onAbort={requestAbort} />
                 ) : (
                   <>
                     <button
@@ -979,6 +1164,72 @@ export default function ArchivedView(): JSX.Element | null {
           document.body,
         )}
     </>
+  );
+}
+
+
+// ------------------------------------------------------------- delete widgets
+
+/** 删除进度指示（标题栏 / 组头 / 确认弹窗底部共用）：`正在删除 142/688` + 「停止」。
+ *  中止只在两条之间生效（在途那一条自然收尾），点后按钮置灰防连点。 */
+function DeleteProgressInline({
+  progress,
+  pending,
+  onAbort,
+}: {
+  progress: { current: number; total: number };
+  pending: boolean;
+  onAbort: () => void;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <span className="flex shrink-0 items-center gap-1.5 text-[11px] text-ink-soft">
+      <BrandSpinner size={13} color="var(--accent)" />
+      <span className="tabular-nums">
+        {t('archivedDeletingProgress', { current: progress.current, total: progress.total })}
+      </span>
+      <button
+        type="button"
+        onClick={onAbort}
+        disabled={pending}
+        className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err transition hover:bg-err/20 disabled:cursor-default disabled:opacity-50"
+      >
+        {t('archivedAbortDelete')}
+      </button>
+    </span>
+  );
+}
+
+/** 批量删除收尾条：成功 / 部分失败 / 已中止都如实展示（绝不静默吞掉失败项），
+ *  可手动关掉；新流程开始或关窗时自动清空。 */
+function DeleteOutcomeBanner({
+  outcome,
+  onDismiss,
+}: {
+  outcome: DeleteOutcome;
+  onDismiss: () => void;
+}): JSX.Element {
+  const t = useT();
+  const warn = outcome.aborted || outcome.failed > 0;
+  return (
+    <div className="mx-5 mb-2 flex items-center gap-1.5 rounded-xl border border-line/60 bg-bg-panel/60 px-3 py-1.5 text-[11.5px] shadow-xs">
+      <Trash2 size={13} className={`shrink-0 ${warn ? 'text-warn' : 'text-accent'}`} />
+      <span className={`min-w-0 flex-1 truncate ${warn ? 'text-warn' : 'text-ink-soft'}`}>
+        {outcome.aborted
+          ? t('archivedAbortSummary', { deleted: outcome.deleted, kept: outcome.kept })
+          : outcome.failed > 0
+            ? t('archivedCleanupFailedPartial', { deleted: outcome.deleted, failed: outcome.failed })
+            : t('archivedCleanupDone', { n: outcome.deleted })}
+      </span>
+      <button
+        type="button"
+        onClick={onDismiss}
+        aria-label={t('close')}
+        className="shrink-0 rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+      >
+        <X size={12} />
+      </button>
+    </div>
   );
 }
 
@@ -1056,6 +1307,7 @@ function GroupBlock({
   icon,
   label,
   hint,
+  flowKey,
   sessions: list,
   searchResults,
   searchMode,
@@ -1069,11 +1321,19 @@ function GroupBlock({
   selectedIds,
   onToggleSelect,
   onSelectMultiple,
+  locked,
+  activeFlow,
+  abortPending,
+  onAbort,
+  onClearGroup,
+  onDeleteRow,
 }: {
   icon: React.ReactNode;
   label: string;
   /** 悬浮提示（project 组传完整 cwd）。 */
   hint?: string;
+  /** 删除流程归属键（workspace id / cwd / __chats__），与 activeFlow.key 对齐。 */
+  flowKey: string;
   sessions: SessionMeta[];
   searchResults: Map<string, SessionSearchResult>;
   searchMode: ArchiveSearchMode;
@@ -1088,9 +1348,18 @@ function GroupBlock({
   selectedIds?: Set<string>;
   onToggleSelect?: (id: string) => void;
   onSelectMultiple?: (ids: string[], select: boolean) => void;
+  /** 任一删除在途：本组破坏性与还原入口全部锁定。 */
+  locked?: boolean;
+  /** 当前删除流程（本组清空时组头就地显示进度与「停止」）。 */
+  activeFlow: DeleteFlowState | null;
+  abortPending: boolean;
+  onAbort: () => void;
+  /** 清空本组的循环由父级统一执行器编排（互斥 + 进度 + 可中止）。 */
+  onClearGroup: (collect: () => SessionMeta[]) => void;
+  /** 单行删除同走父级执行器（worktree 感知 + 互斥闸）。 */
+  onDeleteRow: (id: string) => void;
 }): JSX.Element {
   const t = useT();
-  const [clearing, setClearing] = useState(false);
   const [localCollapsed, setLocalCollapsed] = useState(false);
   const isCollapsed = collapsed !== undefined ? collapsed : localCollapsed;
   const handleToggle = (): void => {
@@ -1103,21 +1372,8 @@ function GroupBlock({
   const groupSomeSelected = groupSessionIds.some((id) => selectedIds?.has(id));
   const groupState = groupAllSelected ? 'checked' : groupSomeSelected ? 'indeterminate' : 'unchecked';
 
-  const clearGroup = async (): Promise<void> => {
-    setClearing(true);
-    try {
-      // 单项失败不阻断其余（脏 worktree 会话会由 deleteSession 兜底弹确认框）。
-      for (const s of collect()) {
-        try {
-          await useChatStore.getState().deleteSession(s.id);
-        } catch {
-          // deleteSession 内部已落 rlog；继续删除剩余项。
-        }
-      }
-    } finally {
-      setClearing(false);
-    }
-  };
+  /** 本组正在被「清空本组」删除（组头就地显示进度与「停止」）。 */
+  const groupProgress = activeFlow?.kind === 'group' && activeFlow.key === flowKey ? activeFlow : null;
 
   return (
     <div className="pb-1">
@@ -1148,15 +1404,18 @@ function GroupBlock({
             <span className="shrink-0 font-normal tabular-nums text-ink-faint/70">{list.length}</span>
           </button>
         </Tip>
-        {!batchMode && (
-          <ConfirmTrashButton
-            title={t('archivedClearGroup')}
-            confirmTitle={t('confirmDelete')}
-            hoverReveal
-            busy={clearing}
-            onConfirm={() => void clearGroup()}
-          />
-        )}
+        {!batchMode &&
+          (groupProgress ? (
+            <DeleteProgressInline progress={groupProgress} pending={abortPending} onAbort={onAbort} />
+          ) : (
+            <ConfirmTrashButton
+              title={t('archivedClearGroup')}
+              confirmTitle={t('confirmDelete')}
+              hoverReveal
+              disabled={locked}
+              onConfirm={() => onClearGroup(collect)}
+            />
+          ))}
       </div>
       <CollapsibleGroup expanded={!isCollapsed}>
         <div className="pl-[18px]">
@@ -1172,6 +1431,9 @@ function GroupBlock({
               batchMode={batchMode}
               selected={selectedIds?.has(meta.id)}
               onToggleSelect={onToggleSelect}
+              locked={locked}
+              busy={activeFlow?.kind === 'row' && activeFlow.key === meta.id}
+              onDelete={onDeleteRow}
             />
           ))}
         </div>
@@ -1190,6 +1452,9 @@ function ArchivedRow({
   batchMode,
   selected,
   onToggleSelect,
+  locked,
+  busy,
+  onDelete,
 }: {
   meta: SessionMeta;
   result?: SessionSearchResult;
@@ -1200,11 +1465,16 @@ function ArchivedRow({
   batchMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (id: string) => void;
+  /** 任一删除在途：本行还原/删除入口锁定（同一条不会被并发删两次）。 */
+  locked?: boolean;
+  /** 本行删除在途：删除按钮转 BrandSpinner「删除中」。 */
+  busy?: boolean;
+  /** 删除动作由父级执行器接管（worktree 预检 + 全局互斥闸）。 */
+  onDelete: (id: string) => void;
 }): JSX.Element {
   const t = useT();
   const selectSession = useChatStore((s) => s.selectSession);
   const archiveSession = useChatStore((s) => s.archiveSession);
-  const [deleting, setDeleting] = useState(false);
 
   const openSession = (): void => {
     // 查看不强制还原 —— 仍是归档态，只是临时打开阅读。
@@ -1254,11 +1524,12 @@ function ArchivedRow({
             <>
               <Tip content={t('unarchive')}>
                 <button
+                  disabled={locked}
                   onClick={(e) => {
                     e.stopPropagation();
                     void archiveSession(meta.id, false);
                   }}
-                  className="rounded-lg p-1 text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-active hover:text-accent group-hover:opacity-100"
+                  className={`rounded-lg p-1 text-ink-faint transition-opacity duration-150 hover:bg-bg-active hover:text-accent disabled:cursor-default ${locked ? 'opacity-0' : 'opacity-0 group-hover:opacity-100'}`}
                 >
                   <ArchiveRestore size={14} />
                 </button>
@@ -1267,15 +1538,9 @@ function ArchivedRow({
                 title={t('remove')}
                 confirmTitle={t('confirmDelete')}
                 hoverReveal
-                busy={deleting}
-                onConfirm={() => {
-                  setDeleting(true);
-                  void useChatStore
-                    .getState()
-                    .requestDeleteSession(meta.id)
-                    .catch(() => undefined)
-                    .finally(() => setDeleting(false));
-                }}
+                disabled={locked}
+                busy={busy}
+                onConfirm={() => onDelete(meta.id)}
               />
             </>
           )}

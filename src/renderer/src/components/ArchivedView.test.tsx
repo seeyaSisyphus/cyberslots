@@ -239,4 +239,149 @@ describe('ArchivedView', () => {
     expect(deleteSessionSpy).toHaveBeenCalledWith('s-1');
     expect(deleteSessionSpy).toHaveBeenCalledWith('s-2');
   });
+
+  it('clear-all: confirm modal, live progress, stop keeps the remaining sessions', async () => {
+    const pending: Array<() => void> = [];
+    const deleteSessionSpy = vi.fn().mockImplementation(async (id: string) => {
+      // 挂起第一条：模拟删除在途，由测试决定何时放行。
+      await new Promise<void>((resolve) => {
+        pending.push(() => {
+          useChatStore.setState((s) => ({ sessions: s.sessions.filter((m) => m.id !== id) }));
+          resolve();
+        });
+      });
+    });
+    useChatStore.setState({ deleteSession: deleteSessionSpy });
+
+    await mount(<ArchivedView />);
+
+    const findButton = (pred: (b: HTMLButtonElement) => boolean): HTMLButtonElement | undefined =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(pred);
+
+    // 批量高危操作必须过确认面（不再靠按钮二段武装直接开跑）。
+    const clearAllBtn = findButton((b) => b.textContent?.trim() === '清空全部');
+    expect(clearAllBtn).toBeDefined();
+    await act(async () => {
+      clearAllBtn!.click();
+    });
+    expect(document.body.textContent).toContain('永久删除全部 2 个归档会话？');
+    expect(document.body.textContent).toContain('删除过程中可随时点「停止」');
+
+    const confirmBtn = findButton((b) => b.className.includes('bg-err') && !!b.textContent?.includes('确认删除'));
+    expect(confirmBtn).toBeDefined();
+    await act(async () => {
+      confirmBtn!.click();
+    });
+
+    // 进度可见，且只有第一条在途。
+    expect(document.body.textContent).toContain('正在删除 0/2');
+    expect(deleteSessionSpy).toHaveBeenCalledTimes(1);
+
+    // 中止：在途那条自然收尾，剩余会话不再删除。
+    const stopBtn = findButton((b) => b.textContent === '停止');
+    expect(stopBtn).toBeDefined();
+    await act(async () => {
+      stopBtn!.click();
+    });
+    await act(async () => {
+      pending.shift()!();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(deleteSessionSpy).toHaveBeenCalledTimes(1);
+    expect(useChatStore.getState().sessions.map((s) => s.id)).toEqual(['s-2']);
+    expect(document.body.textContent).toContain('已中止：已删除 1 条，保留 1 条');
+  });
+
+  it('clear-all: re-checks live state and skips sessions restored mid-run', async () => {
+    const pending: Array<() => void> = [];
+    const deleteSessionSpy = vi.fn().mockImplementation(async (id: string) => {
+      await new Promise<void>((resolve) => {
+        pending.push(() => {
+          useChatStore.setState((s) => ({ sessions: s.sessions.filter((m) => m.id !== id) }));
+          resolve();
+        });
+      });
+    });
+    useChatStore.setState({ deleteSession: deleteSessionSpy });
+
+    await mount(<ArchivedView />);
+
+    const findButton = (pred: (b: HTMLButtonElement) => boolean): HTMLButtonElement | undefined =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(pred);
+
+    await act(async () => {
+      findButton((b) => b.textContent?.trim() === '清空全部')!.click();
+    });
+    await act(async () => {
+      findButton((b) => b.className.includes('bg-err') && !!b.textContent?.includes('确认删除'))!.click();
+    });
+
+    // 第一条在途时，另一端把 s-2 还原：它必须逃过这次清空。
+    await act(async () => {
+      useChatStore.setState((s) => ({
+        sessions: s.sessions.map((m) => (m.id === 's-2' ? { ...m, archived: false } : m)),
+      }));
+    });
+    await act(async () => {
+      pending.shift()!();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(deleteSessionSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSessionSpy).toHaveBeenCalledWith('s-1');
+    expect(useChatStore.getState().sessions.map((s) => s.id)).toEqual(['s-2']);
+  });
+
+  it('locks restore/delete entries while a delete flow is in flight', async () => {
+    const pending: Array<() => void> = [];
+    const deleteSessionSpy = vi.fn().mockImplementation(async () => {
+      await new Promise<void>((resolve) => pending.push(resolve));
+    });
+    const archiveSessionSpy = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState({ deleteSession: deleteSessionSpy, archiveSession: archiveSessionSpy });
+
+    await mount(<ArchivedView />);
+
+    const findButton = (pred: (b: HTMLButtonElement) => boolean): HTMLButtonElement | undefined =>
+      [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(pred);
+
+    await act(async () => {
+      findButton((b) => b.textContent?.trim() === '清空全部')!.click();
+    });
+    await act(async () => {
+      findButton((b) => b.className.includes('bg-err') && !!b.textContent?.includes('确认删除'))!.click();
+    });
+
+    // 行内「还原 / 删除」全部锁定：点击不产生任何写操作。
+    const row = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+    const rowButtons = [...row.querySelectorAll<HTMLButtonElement>('button')];
+    const [restoreBtn, deleteBtn] = rowButtons;
+    expect(restoreBtn?.disabled).toBe(true);
+    expect(deleteBtn?.disabled).toBe(true);
+    await act(async () => {
+      restoreBtn!.click();
+      deleteBtn!.click();
+    });
+    expect(archiveSessionSpy).not.toHaveBeenCalled();
+
+    // 工具入口（批量选择 / 按天清理）同样锁定。
+    expect(document.body.querySelector<HTMLButtonElement>('button[aria-label="批量选择"]')!.disabled).toBe(true);
+
+    // 收尾：停止 + 放行在途删除，避免流程悬挂到下一个用例。
+    await act(async () => {
+      findButton((b) => b.textContent === '停止')!.click();
+    });
+    await act(async () => {
+      pending.shift()!();
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(deleteSessionSpy).toHaveBeenCalledTimes(1);
+  });
 });
