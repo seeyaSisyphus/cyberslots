@@ -46,10 +46,8 @@ import type {
   WorkspaceInfo,
 } from '@shared/types';
 import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
-import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
-import { buildSwarmPrompt } from '@shared/swarmPrompt';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
@@ -150,7 +148,6 @@ interface ChatState {
   /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
    *  自动打开判定在 App.tsx 启动蒙层淡出处：!onboardingCompleted && 无会话。 */
   onboardingOpen: boolean;
-  swarmBoost: boolean;
   cronOpen: boolean;
   /** 「从对话菜单进入新建绑定任务」时记录的会话 id；关闭面板后清空。 */
   cronAttachSessionId: string | null;
@@ -523,7 +520,7 @@ interface ChatState {
   /** 面向指定会话的 goal 提交（队列派发用；setGoal 是 activeSession 便捷入口）。 */
   setGoalTo(sessionId: string, objective: string, attachments?: string[]): Promise<void>;
   controlGoal(action: GoalControlAction): Promise<void>;
-  /** 原生 swarm 开关（仅 capabilities.swarm 会话；其余引擎用 swarmBoost 前缀）。 */
+  /** 原生 swarm 开关（仅 capabilities.swarm 会话，kimi KAP）。 */
   setSwarm(sessionId: string, active: boolean): Promise<void>;
   renameSession(id: string, title: string): Promise<void>;
   /** 置顶/取消置顶：置顶到侧栏「置顶对话」分组（纯展示态）。 */
@@ -1123,7 +1120,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
   settings: null,
   settingsOpen: false,
   onboardingOpen: false,
-  swarmBoost: false,
   cronOpen: false,
   cronAttachSessionId: null,
   cronListSessionId: null,
@@ -2364,7 +2360,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async sendPromptTo(sessionId, text, attachments, enginePrefix, selections, webDebugCard, origin = 'user') {
-    const { swarmBoost, efforts } = get();
+    const { efforts } = get();
     // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
     // 才点的停止残留标记，误伤下个正常回合的队列派发。
     stopRequested.delete(sessionId);
@@ -2374,9 +2370,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 选区引用序列化后注在正文最前（上下文在前、提问在后；
     // 引擎前缀/机器人指令仍保持最前）。
     text = serializeSelections(selections) + text;
-    // enginePrefix（如 sidechat 只读指令）优先于 swarm 前缀，且不入气泡。
-    // 原生 swarm 会话（kimi KAP）不叠加提示词前缀 — swarm_mode 由引擎
-    // 强制，再拼引导语只会污染提问。
+    // enginePrefix（如 sidechat 只读指令）不入气泡，仅随请求下发。
     const sessionMeta = get().sessions.find((m) => m.id === sessionId);
     // 已归档会话只读：渲染层兜底拦截用户来源发送（不插乐观气泡，直接抛错），
     // cron/auto 等自动化来源仍走原链路。
@@ -2387,30 +2381,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
           : 'This chat is archived — restore it before sending messages',
       );
     }
-    const nativeSwarm = !!sessionMeta?.capabilities?.swarm;
-    const sessionEngine = sessionMeta?.engine;
-    // codex：先按 config feature/agents、会话粘性、当前模型目录解析出实际
-    // 生效的 multi-agent 版本（v2/v1/off），再选择对应的协作工具提示词。
-    // 其余引擎走各自真实工具面（claude=Agent、omp=task batch、opencode=task），
-    // kimi KAP 原生 swarm 不叠加提示词；antigravity 保持冻结前行为。
-    const codexMultiAgentVersion = sessionEngine === 'codex'
-      ? resolveCodexMultiAgentVersion({
-          config: {
-            multiAgentV2: get().codexMultiAgentV2,
-            multiAgent: get().codexMultiAgentCollab,
-            agentsEnabled: get().codexAgentsEnabled,
-          },
-          modelId: sessionMeta?.modelId || get().ui[sessionId]?.models?.current || get().codexDefaultModel || '',
-          catalogModels: get().codexCatalog,
-          sessionVersion: sessionMeta?.codexMultiAgentVersion,
-        })
-      : 'v1';
-    const swarmPrompt = sessionEngine ? buildSwarmPrompt(sessionEngine, text, codexMultiAgentVersion) : text;
-    const finalText = enginePrefix
-      ? `${enginePrefix}\n\n${text}`
-      : swarmBoost && !nativeSwarm
-        ? swarmPrompt
-        : text;
+    // 发送正文不再注入任何子代理委派提示词（swarmBoost 软引导已废除）：
+    // 子代理派发交由模型按任务自主决策；kimi KAP 的原生 swarm_mode 由
+    // ⚡ SwarmToggle 走 profile 下发，与正文无关。
+    const finalText = enginePrefix ? `${enginePrefix}\n\n${text}` : text;
     // 自动化来源先过渲染层安全门：running/awaiting 时不直接投递，转排队等
     // 回合/审批结束后再发（避免先插乐观气泡又被主进程安全门撤回）。starting
     // 不拦截 —— 主进程 prompt 会等启动完成后投递，这里排队反而会滞留到

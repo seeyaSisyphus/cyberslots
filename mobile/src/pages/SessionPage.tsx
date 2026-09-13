@@ -1041,8 +1041,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   // ── 目标模式（同桌面 Composer 🎯）：模式开关而非即时发送 —— 开启后点发送才把
   // 输入作为 objective 提交引擎原生 Goal（session.goalSet RPC）。与 Plan 互斥。
-  // 能力判定同桌面口径：会话能力快照优先，未启动过按 codex 兜底；不支持的引擎
-  // 菜单行置灰但可点（弹「不支持」提示，显式告知而非隐藏）。
+  // 能力判定同桌面口径：会话能力快照优先，未启动过按 codex 兜底；不支持的
+  // 引擎菜单行整体隐藏（支持则保留，与桌面 Composer 同一口径）。
   const [goalMode, setGoalMode] = useState(false);
   const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
   useEffect(() => setGoalMode(false), [sessionId]);
@@ -1076,13 +1076,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (!isPlan) setShowPlanTip(false);
   }, [isPlan, sessionId]);
 
-  /** 目标模式开关：不支持置灰可点（toast 告知）；开启时静默退出 Plan（互斥），
-   *  失败不阻塞模式切换（桌面侧 Plan 状态随后经 runtime 推送回声纠正）。 */
+  /** 目标模式开关：控件已按引擎能力隐藏，此处为兜；开启时静默退出 Plan
+   *  （互斥），失败不阻塞模式切换（桌面侧 Plan 状态随后经 runtime 回声纠正）。 */
   const toggleGoalMode = (active: boolean): void => {
-    if (!goalCapable) {
-      showToast(t('goalUnsupported'));
-      return;
-    }
+    if (!goalCapable) return;
     if (active && isPlan) {
       void client
         .call('session.setPlanMode', { sessionId, active: false }, 60_000)
@@ -2953,7 +2950,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       showToast('图片处理中，请稍候');
       return;
     }
-    const asGoal = goalMode && goalCapable;
+    const asGoal = goalMode;
     // 目标必须有文本（goal API 无附件载体，图片只是附注材料，不能单独成目标）。
     if (asGoal && !text) return;
     if (asGoal) setGoalMode(false); // 提交即退出模式（桌面 Composer 同语义）
@@ -4091,7 +4088,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 </button>
               )}
               {/* Goal 模式同款：激活时浮出金色 Target 图标，点击弹 Tip 浮层可退出（与 Plan 互斥不会同现） */}
-              {goalMode && goalCapable && (
+              {goalMode && (
                 <button
                   ref={goalBtnRef}
                   type="button"
@@ -4197,7 +4194,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               >
                 {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
                     Target 是三层同心圆，保持描边不靠 fill。 */}
-                {goalMode && goalCapable ? (
+                {goalMode ? (
                   <Target size={15} />
                 ) : (
                   <Ic name="send" size={15} />
@@ -4428,29 +4425,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     </button>
                   </div>
 
-                  {/* 目标模式：不支持原生 Goal 的引擎整行置灰但胶囊仍可点 ——
-                      点击弹「不支持」提示（显式告知而非隐藏，同桌面 Composer 决策）。 */}
-                  <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <Target size={14} className={!goalCapable ? 'text-ink-faint/50' : goalMode ? 'text-accent' : 'text-ink-soft'} />
-                    </span>
-                    <span className={`min-w-0 flex-1 ${goalCapable ? 'text-ink' : 'text-ink-faint/60'}`}>{t('goalMode')}</span>
-                    <button
-                      onClick={() => {
-                        toggleGoalMode(!goalMode);
-                        if (goalCapable) setShowMore(false);
-                      }}
-                      className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                      style={{
-                        borderColor: goalMode && goalCapable ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                        background: goalMode && goalCapable ? 'var(--accent)' : 'var(--bg-panel)',
-                        color: goalMode && goalCapable ? '#fff' : 'var(--ink-faint)',
-                        ...(goalCapable ? {} : { opacity: 0.5 }),
-                      }}
-                    >
-                      {goalMode && goalCapable ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
-                    </button>
-                  </div>
+                  {/* 目标模式：引擎不支持原生 Goal 时整行隐藏（支持则保留，同桌面 Composer）。 */}
+                  {goalCapable && (
+                    <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                        <Target size={14} className={goalMode ? 'text-accent' : 'text-ink-soft'} />
+                      </span>
+                      <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
+                      <button
+                        onClick={() => {
+                          toggleGoalMode(!goalMode);
+                          if (goalCapable) setShowMore(false);
+                        }}
+                        className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                        style={{
+                          borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                          background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
+                          color: goalMode ? '#fff' : 'var(--ink-faint)',
+                        }}
+                      >
+                        {goalMode ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
+                      </button>
+                    </div>
+
+                  )}
                 </>
               )}
             </div>

@@ -130,6 +130,23 @@ describe('SessionPage · Goal 模式', () => {
     expect(goalBtns).toHaveLength(2);
   });
 
+  it('引擎不支持原生 Goal：＋ 菜单不渲染「目标模式」行（支持则保留）', async () => {
+    seedSession('s-goal-unsupported', {
+      capabilities: { goal: false, steer: true, fork: true, compact: true },
+    });
+    await mountSession('s-goal-unsupported');
+
+    const moreButton = Array.from(document.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '会话选项',
+    )!;
+    await act(async () => { moreButton.click(); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 220)); });
+
+    // Plan 行仍在（对照组），Goal 行整体隐藏且不留置灰残影。
+    expect(document.body.textContent).toContain('计划模式');
+    expect(document.body.textContent).not.toContain('目标模式');
+  });
+
   it('引擎 goal 状态投影：输入框上方渲染 Goal 状态横条（目标正文 + 计时）', async () => {
     seedSession('s-goal-pill', {
       goal: { objective: '收敛全部回归测试', status: 'active', tokensUsed: 10, timeUsedSeconds: 125 },

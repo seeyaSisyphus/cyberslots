@@ -95,7 +95,7 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
   controlGoal?(action: GoalControlAction): Promise<void>;
   /**
    * Engine-native swarm mode toggle (kimi KAP agent_config.swarm_mode)。
-   * 无原生面的引擎缺省 — UI 退回提示词引导（swarmBoost 前缀）。
+   * 无原生面的引擎缺省 — UI 不渲染该控件（委派交由模型自主决策）。
    */
   setSwarm?(active: boolean): Promise<void>;
   /**

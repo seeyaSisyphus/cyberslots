@@ -2802,8 +2802,8 @@ export class SessionManager {
     await s.adapter.controlGoal(action);
   }
 
-  /** 原生 swarm 模式开关（kimi KAP）。无原生面的引擎抛错 — UI 已按
-   *  capabilities.swarm 分流到提示词引导，正常不会走到这。 */
+  /** 原生 swarm 模式开关（kimi KAP）。无原生面的引擎 UI 不渲染该控件
+   *  （capabilities.swarm 门控），正常不会走到这。 */
   async setSwarm(sessionId: string, active: boolean): Promise<void> {
     const s = this.require(sessionId);
     await this.ensureRuntime(s);

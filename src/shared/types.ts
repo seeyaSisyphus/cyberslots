@@ -141,8 +141,8 @@ export interface SessionCapabilities {
   steer: boolean;
   fork: boolean;
   compact: boolean;
-  /** 引擎原生 swarm 模式开关（kimi KAP swarm_mode）；无则 UI 退回
-   *  提示词引导（swarmBoost 前缀）。旧快照缺此字段 = 不支持。 */
+  /** 引擎原生 swarm 模式开关（kimi KAP swarm_mode）；无原生面的引擎不渲染
+   *  该控件（委派交由模型自主决策）。旧快照缺此字段 = 不支持。 */
   swarm?: boolean;
 }
 

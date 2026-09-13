@@ -46,7 +46,6 @@ import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpMod
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
-import { resolveCodexMultiAgentVersion } from '@shared/codexMultiAgent';
 import { cleanGoalObjective } from '@shared/goal';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -190,13 +189,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   }, [archived]);
   const [ctxFullOpen, setCtxFullOpen] = useState(false);
   const [goalMode, setGoalMode] = useState(false);
-  // 不支持 Goal 的引擎（opencode）点 goal 图标 → 瞬态提示条（自动消失）。
-  const [goalNotice, setGoalNotice] = useState(false);
-  useEffect(() => {
-    if (!goalNotice) return;
-    const timer = setTimeout(() => setGoalNotice(false), 2600);
-    return () => clearTimeout(timer);
-  }, [goalNotice]);
   // 无会话级 MCP 注入面的引擎点 + 菜单的浏览器/电脑控制 → 同款瞬态提示。
   const [toolBlocked, setToolBlocked] = useState<Exclude<McpToolSupport, 'supported'> | null>(null);
   useEffect(() => {
@@ -401,12 +393,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
    *  不支持的引擎按钮照常展示，点击弹「不支持」提示（产品要求：
    *  显式告知而非隐藏）。 */
   const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
+  /** 目标控件可见性（底栏 + 收进 + 菜单单一真源）：引擎支持则保留；
+   *  不支持则整体隐藏，但已有活跃 goal 时例外保留（防状态被静默降级）。 */
+  const showGoal = goalCapable || goalActive;
+  // ⚡ Swarm 仅 kimi KAP 原生面可切（会话能力快照）：+ 菜单据此决定是否收录该项。
+  const swarmCapable = !!meta?.capabilities?.swarm;
   const toggleGoalMode = (): void => {
     if (archived) return;
-    if (!goalCapable) {
-      setGoalNotice(true);
-      return;
-    }
+    if (!goalCapable) return; // 兜底：控件本不渲染，仅防能力快照竞态
     if (isPlan) void useChatStore.getState().setPlanMode(false); // 互斥：退出 Plan
     setGoalMode((v) => !v);
     chipRef.current?.focus();
@@ -1132,14 +1126,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               {t('ompMagicHint')}
             </div>
           )}
-
-          {/* 不支持 Goal 的引擎点击 goal 图标 → 瞬态提示（2.6s 自动消失）*/}
-          {goalNotice && (
-            <div className="mx-3 mb-1 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-              {meta?.engine} {t('goalUnsupported')}
-            </div>
-          )}
-
           {/* 无 MCP 注入面的引擎点击浏览器/电脑控制 → 瞬态提示（2.6s 自动消失）*/}
           {toolBlocked && meta && (
             <div className="mx-3 mb-1 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
@@ -1158,6 +1144,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               hideGoal={hideGoal}
               hideRace={hideRace}
               hideSwarm={hideSwarm}
+              swarmCapable={swarmCapable}
               hidePermission={hidePermission}
               hidePlan={hidePlan}
               isPlan={isPlan}
@@ -1165,7 +1152,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               planSupported={planSupported}
               goalMode={goalMode}
               goalActive={goalActive}
-              goalCapable={!!goalCapable}
+              goalCapable={showGoal}
               onToggleGoal={toggleGoalMode}
               onExpand={() => setExpanded(true)}
               onPickFiles={() => fileInputRef.current?.click()}
@@ -1210,16 +1197,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             </AnimatedBarItem>
 
             {/* Goal: 独立平滑动画展开/收起 */}
-            <AnimatedBarItem visible={!hideGoal}>
-              <Tip content={goalCapable ? t('goalToggle') : `${meta?.engine} ${t('goalUnsupported')}`}>
+            <AnimatedBarItem visible={!hideGoal && showGoal}>
+              <Tip content={t('goalToggle')}>
                 <button
                   onClick={toggleGoalMode}
-                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${!goalCapable
-                    ? 'cursor-not-allowed text-ink-faint/50'
-                    : goalMode || goalActive
-                      ? 'bg-accent-soft font-medium text-accent'
-                      : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
-                    }`}
+                  className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${goalMode || goalActive ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'}`}
                 >
                   {/* Target 是三层同心圆，fill 会糊成纯色圆点 — 保持描边，激活态靠底色/文字色区分 */}
                   <Target size={13} />
@@ -1754,49 +1736,27 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
   );
 }
 
-/** ⚡ Swarm — 两套实现按会话能力分流：
- *  · 原生（kimi KAP，capabilities.swarm）：会话级 swarm_mode 开关（引擎
- *    IAgentSwarmService，强制并行模式），状态由 swarm.update 回声驱动。
- *    含引擎自发退出；
- *  · 其余引擎：全局 swarmBoost 提示词前缀（软引导，发送时拼入）。 */
-function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element {
+/** ⚡ Swarm — 仅 kimi KAP 有原生面（capabilities.swarm）：会话级 swarm_mode
+ *  开关（引擎 IAgentSwarmService，强制并行模式），状态由 swarm.update 回声驱动（含引擎自发退出）。
+ *  其余引擎无原生面不渲染 —— 子代理委派交由模型按任务自主决策，
+ *  不再注入提示词软引导（swarmBoost 已废除）。 */
+function SwarmToggle({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
-  const swarmBoost = useChatStore((s) => s.swarmBoost);
   const nativeCapable = useChatStore(
     (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.swarm,
   );
-  const nativeOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
-  // codex agents/multi_agent 全关时没有 spawn_agent 工具面，软引导会诱导模型
-  // 调用不存在的工具 —— 直接禁用开关，而不是发一条必然落空的提示词。
-  const codexOff = useChatStore((s) => {
-    const m = s.sessions.find((x) => x.id === sessionId);
-    if (m?.engine !== 'codex') return false;
-    return resolveCodexMultiAgentVersion({
-      config: {
-        multiAgentV2: s.codexMultiAgentV2,
-        multiAgent: s.codexMultiAgentCollab,
-        agentsEnabled: s.codexAgentsEnabled,
-      },
-      modelId: m.modelId || s.ui[sessionId]?.models?.current || s.codexDefaultModel || '',
-      catalogModels: s.codexCatalog,
-      sessionVersion: m.codexMultiAgentVersion,
-    }) === 'off';
-  });
-  const disabled = codexOff;
-  const on = disabled ? false : nativeCapable ? nativeOn : swarmBoost;
+  const on = useChatStore((s) => !!s.ui[sessionId]?.swarm);
+  if (!nativeCapable) return null;
   const toggle = (): void => {
-    if (disabled) return;
-    if (nativeCapable) void useChatStore.getState().setSwarm(sessionId, !nativeOn);
-    else useChatStore.setState({ swarmBoost: !swarmBoost });
+    void useChatStore.getState().setSwarm(sessionId, !on);
   };
   return (
-    <Tip content={disabled ? t('swarmCodexOff') : `${on ? t('swarmOn') : t('swarmOff')}${nativeCapable ? t('swarmNativeTag') : ''}`}>
+    <Tip content={`${on ? t('swarmOn') : t('swarmOff')}${t('swarmNativeTag')}`}>
       <button
         onClick={toggle}
-        disabled={disabled}
-        className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${disabled
-          ? 'cursor-not-allowed text-ink-faint opacity-50'
-          : on ? 'bg-accent-soft font-medium text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+        className={`flex items-center gap-1 rounded-full px-2.5 py-1 text-ui transition ${on
+          ? 'bg-accent-soft font-medium text-accent'
+          : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
           }`}
       >
         <Zap size={13} fill={on ? 'currentColor' : 'none'} />
@@ -2242,8 +2202,7 @@ export function ModelPicker({
           <>
             <span className="h-3 w-px shrink-0 self-center bg-line/90" />
             <span
-              className={`shrink-0 font-medium ${effortMaxed ? 'effort-max-label font-semibold' : 'text-ink-soft'}`}
-              data-text={effortDisplay}
+              className={`shrink-0 font-medium ${effortMaxed ? 'effort-max-label' : 'text-ink-soft'}`}
             >
               {effortDisplay}
             </span>
@@ -2331,7 +2290,6 @@ export function ModelPicker({
                           className={`text-[12px] font-medium transition-colors duration-200 ${
                             effortMaxed ? 'effort-max-label' : 'text-ink'
                           }`}
-                          data-text={effortDisplay}
                         >
                           {effortDisplay}
                         </span>
@@ -2723,7 +2681,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             }}
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''} data-text={kLabel(kEffort)}>{kLabel(kEffort)}</span>
+            <span className={kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''}>{kLabel(kEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2731,7 +2689,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''}`} data-text={kLabel(kEffort)}>{kLabel(kEffort)}</span>
+                <span className={`text-ui font-medium ${kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''}`}>{kLabel(kEffort)}</span>
               </div>
               <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2778,7 +2736,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
+            <span className={ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}>{ompLabel(ompEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2786,7 +2744,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}`} data-text={ompLabel(ompEffort)}>{ompLabel(ompEffort)}</span>
+                <span className={`text-ui font-medium ${ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}`}>{ompLabel(ompEffort)}</span>
               </div>
               <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2819,7 +2777,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
+            <span className={cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}>{cLabel(cEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2827,7 +2785,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}`} data-text={cLabel(cEffort)}>{cLabel(cEffort)}</span>
+                <span className={`text-ui font-medium ${cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}`}>{cLabel(cEffort)}</span>
               </div>
               <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2868,7 +2826,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           }}
           className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
-          <span className={!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
+          <span className={!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}>
             {showFollowDefault ? t('effortFollowDefault') : label(effort)}
           </span>
         </button>
@@ -2878,7 +2836,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
           <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}`} data-text={showFollowDefault ? t('effortFollowDefault') : label(effort)}>
+                <span className={`text-ui font-medium ${!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}`}>
                   {showFollowDefault ? t('effortFollowDefault') : label(effort)}
                 </span>
             </div>
@@ -3316,12 +3274,13 @@ function GoalDeleteDialog({
 /** 控件条的 + 菜单（codex 同款）：选择文件 / 放大输入框 / 浏览器控制 / 电脑控制。
  *  当控件条因右侧面板挤压变窄时，按梯队承接底栏退避的模式开关（Goal/Swarm/Race/Plan/Permission），
  *  并在内部存在活跃模式时点亮金色微标，彻底释放右侧空间以保全模型与思考深度。 */
-function AddMenu({
+export function AddMenu({
   sessionId,
   disabled = false,
   hideGoal = false,
   hideRace = false,
   hideSwarm = false,
+  swarmCapable = false,
   hidePermission = false,
   hidePlan = false,
   isPlan = false,
@@ -3341,6 +3300,7 @@ function AddMenu({
   hideGoal?: boolean;
   hideRace?: boolean;
   hideSwarm?: boolean;
+  swarmCapable?: boolean;
   hidePermission?: boolean;
   hidePlan?: boolean;
   isPlan?: boolean;
@@ -3402,32 +3362,11 @@ function AddMenu({
   };
 
   // --- 折叠收纳项的状态与交互 ---
-  // 1. Swarm
-  const swarmBoost = useChatStore((s) => s.swarmBoost);
-  const nativeCapable = useChatStore(
-    (s) => !!s.sessions.find((m) => m.id === sessionId)?.capabilities?.swarm,
-  );
-  const nativeOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
-  const codexOff = useChatStore((s) => {
-    const m = s.sessions.find((x) => x.id === sessionId);
-    if (m?.engine !== 'codex') return false;
-    return resolveCodexMultiAgentVersion({
-      config: {
-        multiAgentV2: s.codexMultiAgentV2,
-        multiAgent: s.codexMultiAgentCollab,
-        agentsEnabled: s.codexAgentsEnabled,
-      },
-      modelId: m.modelId || s.ui[sessionId]?.models?.current || s.codexDefaultModel || '',
-      catalogModels: s.codexCatalog,
-      sessionVersion: m.codexMultiAgentVersion,
-    }) === 'off';
-  });
-  const swarmDisabled = codexOff;
-  const swarmOn = swarmDisabled ? false : nativeCapable ? nativeOn : swarmBoost;
+  // 1. Swarm（仅 kimi KAP 原生面有此项：其余引擎不渲染，委派交由模型自主。
+  //    能力经 swarmCapable prop 从 Composer 传入）
+  const swarmOn = useChatStore((s) => !!s.ui[sessionId]?.swarm);
   const toggleSwarm = (): void => {
-    if (swarmDisabled) return;
-    if (nativeCapable) void useChatStore.getState().setSwarm(sessionId, !nativeOn);
-    else useChatStore.setState({ swarmBoost: !swarmBoost });
+    void useChatStore.getState().setSwarm(sessionId, !swarmOn);
   };
 
   // 2. Race
@@ -3570,28 +3509,25 @@ function AddMenu({
                 </button>
               )}
 
-              {/* Swarm 进菜单 */}
-              {hideSwarm && (
-                <Tip content={swarmDisabled ? t('swarmCodexOff') : undefined} disabled={!swarmDisabled}>
-                  <button
-                    onClick={() => {
-                      setOpen(false);
-                      toggleSwarm();
-                    }}
-                    disabled={swarmDisabled}
-                    className={`${item} justify-between ${swarmDisabled ? 'opacity-45 cursor-not-allowed' : ''}`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
-                      <span>Swarm</span>
+              {/* Swarm 进菜单（仅 kimi KAP 原生面） */}
+              {hideSwarm && swarmCapable && (
+                <button
+                  onClick={() => {
+                    setOpen(false);
+                    toggleSwarm();
+                  }}
+                  className={`${item} justify-between`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Zap size={13} className={swarmOn ? 'text-accent' : 'text-ink-faint'} fill={swarmOn ? 'currentColor' : 'none'} />
+                    <span>Swarm</span>
+                  </span>
+                  {swarmOn && (
+                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      ON
                     </span>
-                    {swarmOn && (
-                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                        ON
-                      </span>
-                    )}
-                  </button>
-                </Tip>
+                  )}
+                </button>
               )}
 
               {/* Race 进菜单 */}
@@ -3619,29 +3555,27 @@ function AddMenu({
                 </button>
               )}
 
-              {/* Goal 进菜单 */}
-              {hideGoal && (
-                <Tip content={!goalCapable ? `${meta?.engine} ${t('goalUnsupported')}` : undefined} disabled={goalCapable}>
-                  <button
-                    onClick={() => {
-                      setOpen(false);
-                      onToggleGoal?.();
-                    }}
-                    disabled={!goalCapable}
-                    className={`${item} justify-between ${!goalCapable ? 'opacity-45 cursor-not-allowed' : ''}`}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
-                      <span>{t('goalSet')}</span>
+              {/* Goal 进菜单（引擎不支持原生 Goal 时整体隐藏，与底栏同闸口） */}
+              {hideGoal && goalCapable && (
+                <button
+                  onClick={() => {
+                    setOpen(false);
+                    onToggleGoal?.();
+                  }}
+                  className={`${item} justify-between`}
+                >
+                  <span className="flex items-center gap-2">
+                    <Target size={13} className={goalOn ? 'text-accent' : 'text-ink-faint'} />
+                    <span>{t('goalSet')}</span>
+                  </span>
+                  {goalOn && (
+                    <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                      ON
                     </span>
-                    {goalOn && (
-                      <span className="rounded bg-accent-soft px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                        ON
-                      </span>
-                    )}
-                  </button>
-                </Tip>
+                  )}
+                </button>
               )}
+
             </>
           )}
         </Dropdown>
