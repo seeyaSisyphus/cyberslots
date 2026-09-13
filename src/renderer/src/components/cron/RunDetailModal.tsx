@@ -133,47 +133,46 @@ export function RunDetailModal({
         ref={dialogRef}
         className={`flex max-h-[82vh] w-[560px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
-        <div className="flex items-center justify-between gap-2 border-b border-line px-5 py-3">
-          <span className="min-w-0 flex-1 truncate text-sm font-semibold">
-            {task.name}
-            {run && (
-              <span className="ml-2 text-[11px] font-normal text-ink-faint">
-                {run.trigger === 'manual' ? t('cronRunTriggerManual') : t('cronRunTriggerSchedule')} · {new Date(run.firedAt).toLocaleString()}
+        {/* 一体化顶栏：标题 + 翻页/关闭，自然衔接汇总与取消操作，全区仅底边单线 */}
+        <div className="border-b border-line/60 px-5 pb-2.5 pt-3.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">
+              {task.name}
+              {run && (
+                <span className="ml-2 text-[11px] font-normal text-ink-faint">
+                  {run.trigger === 'manual' ? t('cronRunTriggerManual') : t('cronRunTriggerSchedule')} · {new Date(run.firedAt).toLocaleString()}
+                </span>
+              )}
+            </span>
+            {runs.length > 1 && (
+              <span className="flex shrink-0 items-center gap-0.5 text-ink-faint">
+                <button
+                  disabled={curIdx <= 0}
+                  onClick={() => setSelId(runs[curIdx - 1]!.id)}
+                  className="rounded-lg p-1 transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+                >
+                  <ChevronLeft size={14} />
+                </button>
+                <span className="text-[10.5px] tabular-nums">
+                  {curIdx + 1}/{runs.length}
+                </span>
+                <button
+                  disabled={curIdx < 0 || curIdx >= runs.length - 1}
+                  onClick={() => setSelId(runs[curIdx + 1]!.id)}
+                  className="rounded-lg p-1 transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+                >
+                  <ChevronRight size={14} />
+                </button>
               </span>
             )}
-          </span>
-          {runs.length > 1 && (
-            <span className="flex shrink-0 items-center gap-0.5 text-ink-faint">
-              <button
-                disabled={curIdx <= 0}
-                onClick={() => setSelId(runs[curIdx - 1]!.id)}
-                className="rounded-md p-1 hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-              >
-                <ChevronLeft size={14} />
-              </button>
-              <span className="text-[10.5px] tabular-nums">
-                {curIdx + 1}/{runs.length}
-              </span>
-              <button
-                disabled={curIdx < 0 || curIdx >= runs.length - 1}
-                onClick={() => setSelId(runs[curIdx + 1]!.id)}
-                className="rounded-md p-1 hover:bg-bg-hover hover:text-ink disabled:opacity-40"
-              >
-                <ChevronRight size={14} />
-              </button>
-            </span>
-          )}
-          <button onClick={onClose} className="shrink-0 rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
-            <X size={16} />
-          </button>
-        </div>
+            <button onClick={onClose} className="shrink-0 rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+              <X size={16} />
+            </button>
+          </div>
 
-        {!run ? (
-          <div className="py-12 text-center text-ui text-ink-faint">{t('cronRunEmpty')}</div>
-        ) : (
-          <>
-            {/* 汇总行：共 N · 成功 x · 失败 y · 未跑 z（+ 进行中「取消剩余」） */}
-            <div className="flex items-center gap-2.5 border-b border-line px-5 py-2 text-[12px] text-ink-soft">
+          {/* 汇总行：自然排布在标题下方，消除紧贴的双重硬线分割 */}
+          {run && (
+            <div className="mt-2 flex items-center gap-2.5 text-[12px] text-ink-soft">
               <span>{t('cronRunTotal', { n: total })}</span>
               <span className="text-ok">{t('cronRunOk', { n: okCount })}</span>
               {failCount > 0 && <span className="text-err">{t('cronRunFailed', { n: failCount })}</span>}
@@ -187,22 +186,29 @@ export function RunDetailModal({
                       .catch((err) => rlog.error('chat', 'cron cancel run failed', { runId: run.id }, err))
                       .finally(() => setCancelBusy(false));
                   }}
-                  className="ml-auto flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-60"
+                  className="ml-auto flex items-center gap-1.5 rounded-xl border border-line/60 px-3 py-0.5 text-[11.5px] text-ink-soft transition hover:border-err/40 hover:bg-bg-hover hover:text-err disabled:opacity-60"
                 >
                   {cancelBusy ? <BrandSpinner size={11} className="text-accent" /> : null}
                   {t('cronRunCancel')}
                 </button>
               )}
             </div>
+          )}
+        </div>
 
-            <div className="flex-1 overflow-y-auto scroll-quiet px-5 py-2">
+        {!run ? (
+          <div className="py-12 text-center text-ui text-ink-faint">{t('cronRunEmpty')}</div>
+        ) : (
+          <>
+            {/* 目标条目列表：纯净行排版，彻底移除每行生硬边框（去 Box-in-Box 盒套盒）与大圆角同心对齐 */}
+            <div className="flex-1 overflow-y-auto scroll-quiet px-3.5 py-2">
               <div className="space-y-0.5">
                 {items.map((item) => {
                   const key = `${run.id}:${item.sessionId}`;
                   const hasErr = !!item.error && (item.status === 'error' || item.status === 'skipped');
                   const isOpen = expanded === key;
                   return (
-                    <div key={key} className="rounded-lg border border-line/60 px-2.5 py-1.5">
+                    <div key={key} className="group rounded-xl px-3 py-2 transition hover:bg-bg-hover">
                       <div className="flex items-center gap-2">
                         <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
                           <RunItemIcon status={item.status} />
@@ -217,7 +223,7 @@ export function RunDetailModal({
                         {hasErr && (
                           <button
                             onClick={() => setExpanded(isOpen ? null : key)}
-                            className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                            className="shrink-0 rounded-md p-0.5 text-ink-faint transition hover:bg-bg-active hover:text-ink"
                           >
                             <ChevronDown size={12} className={`transition ${isOpen ? 'rotate-180' : ''}`} />
                           </button>
@@ -225,7 +231,7 @@ export function RunDetailModal({
                         <Tip content={t('cronRunOpen')}>
                           <button
                             onClick={() => openSession(item.sessionId)}
-                            className="flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-accent"
+                            className="flex shrink-0 items-center gap-0.5 rounded-lg px-2 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-active hover:text-accent"
                           >
                             {t('cronRunOpen')}
                             <ExternalLink size={10} className="self-center" />
@@ -233,7 +239,7 @@ export function RunDetailModal({
                         </Tip>
                       </div>
                       {hasErr && isOpen && (
-                        <div className="ml-[22px] mt-1 whitespace-pre-wrap break-words rounded-md bg-err/5 px-2 py-1.5 text-[11.5px] leading-relaxed text-err">
+                        <div className="ml-[22px] mt-1.5 whitespace-pre-wrap break-words rounded-xl border border-err/15 bg-err/5 px-3 py-2 text-[11.5px] leading-relaxed text-err">
                           {item.error}
                         </div>
                       )}
@@ -244,7 +250,7 @@ export function RunDetailModal({
             </div>
 
             {run.status !== 'running' && failedIds.length > 0 && (
-              <div className="flex items-center justify-end border-t border-line px-5 py-3">
+              <div className="flex items-center justify-end border-t border-line/50 px-5 py-3">
                 <button
                   onClick={() => {
                     onClose();
@@ -252,7 +258,7 @@ export function RunDetailModal({
                       rlog.error('chat', 'cron retry failed items failed', { taskId: task.id, count: failedIds.length }, err),
                     );
                   }}
-                  className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90"
+                  className="rounded-xl bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 active:scale-[0.98]"
                 >
                   {t('cronRunRetryFailed', { n: failedIds.length })}
                 </button>
