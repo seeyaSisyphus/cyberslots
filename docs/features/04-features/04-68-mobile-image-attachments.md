@@ -118,6 +118,14 @@ interface RemoteUserAttachment {
 - 输入框顶部即时恢复 44×44 缩略图（带磨砂微胶囊删除叉号），图文同回，支持修改文字后再次派发；
 - 详见 [04-175-mobile-undo-prompt-image-draft-restoration.md](04-175-mobile-undo-prompt-image-draft-restoration.md)。
 
+## 纯图片消息发送与服务端 RPC 放行（2026-09-13 收口，详见 §4.193）
+
+针对多模态模型纯图片输入（Image-Only Prompt）场景，打通移动端输入区与服务端 RPC 校验全链路：
+- **前端输入区放行**：主会话输入框（`SessionPage.tsx`）、Sidechat 迷你输入框（`SideChatOverlay.tsx`）与长文放大输入抽屉（`ExpandedInputSheet`）发送按钮门禁放宽为 `disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0)}`，有图片即可点击发送；
+- **执行函数守卫**：`send()` 执行函数仅在 `!text && images.length === 0` 时拦截，持有有效图片附件即可正常投递；
+- **服务端 RPC 联合放行**：`src/main/remote/rpcHandler.ts` 的 `session.send`、`session.enqueue` 与 `session.steerQueued` 参数校验中支持 `hasAttachments`，有附件时允许 `text` 为空字符串，解决纯图片消息被 `-32602 invalid_params: text` 拦截的缺陷；
+- 详见 [04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md](04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md)。
+
 ## 验证
 
 - 单元测试：`mobile/src/services/images.test.ts` 覆盖 Base64 Data URL 升级替换、临时 blob 回收、`File[]` 粘贴解析与切会话草稿恢复（4/4 PASS）；

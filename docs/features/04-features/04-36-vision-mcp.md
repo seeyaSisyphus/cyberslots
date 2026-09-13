@@ -6,7 +6,7 @@
 
 ## 五个能力
 
-1. **query-conditioned 问题感知转写**（`src/shared/visionQuery.ts`，纯函数）：检测用户文本里的视觉属性关键词（颜色/色值/rgb/hex、间距/距离/gap/px、对齐/居中/align、布局/layout、位置/坐标、尺寸/宽高/width/height，中英双语、大小写不敏感），命中时改写转写 prompt——前置「【量化转写指令】」块（按命中类别展开「给 HEX / 像素估算 / 对齐关系」等指令）+ 注入「【用户问题】原文」+ 附原默认 prompt；未命中返回原样（零行为变化）。`transcribeForModel` 命中时经 `describeImagePath(path, {prompt})` 传入改写后的 prompt；**有改写 prompt 时不走 VisionService 指纹缓存**（不同问题需不同描述）。设置项 `settings.vision.queryConditioned` 默认开（设置页「视觉 MCP」→「问题感知转写」开关，i18n `visionQueryConditioned*`）。无关键词仍走缓存，零额外开销。
+1. **query-conditioned 问题感知转写**（`src/shared/visionQuery.ts`，纯函数）：检测用户文本里的视觉属性关键词（颜色/色值/rgb/hex、间距/距离/gap/px、对齐/居中/align、布局/layout、位置/坐标、尺寸/宽高/width/height，中英双语、大小写不敏感），命中时改写转写 prompt——前置「你是图片转写器，不是问答助手」角色声明 +「【量化转写指令】」块（按命中类别展开「给 HEX / 像素估算 / 对齐关系」等指令）+ 注入「【用户问题】原文」并紧跟「禁止回答/解释/建议」负向守卫 + 附原默认 prompt；未命中返回原样（零行为变化）。`transcribeForModel` 命中时经 `describeImagePath(path, {prompt})` 传入改写后的 prompt；**有改写 prompt 时不走 VisionService 指纹缓存**（不同问题需不同描述）。设置项 `settings.vision.queryConditioned` 默认开（设置页「视觉 MCP」→「问题感知转写」开关，i18n `visionQueryConditioned*`）。无关键词仍走缓存，零额外开销。
 2. **`sample_color` 确定性颜色采样工具**（`src/main/vision/color.ts`，纯函数 + VisionService.sampleColor）：**读原始字节**（`nativeImage.toBitmap()`，不经 maybeCompress——JPEG q80 压缩会改像素值），像素级精确返回 HEX/RGB + 3×3 邻域均值（抗 JPEG 边缘/抗锯齿噪声）+ 区域主色/调色板（4-bit/通道直方图 16³=4096 桶，桶内平均还原，channels≥4 时跳过 alpha=0 透明像素）。**零 API 消耗、零幻觉**（不调视觉模型，不依赖 baseUrl/key）。坐标基于原始图片像素：`x,y` 像素坐标（越界 clamp 到最近合法像素并注明）/ `point` 相对百分比 / `region` 相对区域。**字节序关键**：Windows 下 `toBitmap()` 是 **BGRA**（`off+0=B, +1=G, +2=R`），与 `computer/screenDiff.ts` 的 sampleBitmap 约定一致——已用 Electron 构造纯红 PNG 实测 `[0,0,255,255]` 验证，红蓝不会颠倒。
 3. **`measure` 几何测量工具**（`src/main/vision/measure.ts`，纯函数 + VisionService.measure）：视觉模型识别元素并输出 bbox（`{"elements":[{"label":"…","bbox":[x0,y0,x1,y1]}]}`，0-1000 归一化 OpenAI 惯例），**主进程**解析后确定性计算坐标/距离/对齐/尺寸——`parseBboxJson`（容错：剥离 markdown 围栏、定位首个 JSON 对象、接受 `[x0,y0,x1,y1]`/`[x,y,w,h]`/`{x,y,width,height}`/`{x,y,w,h}` 四种形态、0-1 系自动 ×1000、越界 clamp、非法元素丢弃）/ `bboxToPixels`（归一化→压缩图像素）/ `mapCompressedToOriginal`（等比投影回原始图像素，与 sample_color 同坐标系）/ `distance`（中心差 + 水平/垂直间隙 + 欧氏距离，重叠=null）/ `alignment`（center/left/right × middle/top/bottom + 偏移像素，tol 默认较大矩形宽 2%）/ `sizeOf`（宽高 + 占比）。**降级硬性**：视觉模型不给合法 bbox → `parseBboxJson` 返回 null → 返回「未含结构化坐标，已降级为纯描述」+ 原文截断 2000 字，**绝不猜坐标**、绝不抛错阻塞。measure 单请求整图不分块（bbox 需全局），压缩到 maxSide。
 4. **`compare` 多图对比工具**（VisionService.compare + describeImages）：多张图放同一次视觉请求里对比差异（哪里不一样/配色一致/元素增减/文字变化），避免逐图描述后脑补。`messages[0].content = [text, ...N 个 image_url]`，每图独立 maybeCompress，prompt 强制「逐张编号对比」。**token 爆炸防护**：单次 ≤6 张，单张读失败跳过、剩余 <2 报错。从 `transcribeOnce` 抽出共享 `doFetch` 内核（OpenAI 兼容 + 重试 1 次 + 全局限流），单图/多图共用避免复制。
@@ -51,7 +51,7 @@
 - **验证**：`typecheck:node` / `typecheck:web` / `npm run build` 通过；`visionBridge.test.ts` + `limiter.test.ts` 35 例通过（含 signal 中止、排队中止用例）。
 ## 验证与边界
 
-- 单测：`color.test.ts`（BGRA 字节序读取 / rgbToHex 往返 / 主色 ratio / 调色板降序+封顶 / 越界 null）、`measure.test.ts`（parseBboxJson 四种形态+0-1 检测+围栏剥离 / distance 重叠 null / alignment 居中·左·阈值·none / compressedSize 镜像 / imageToScreenScale 匹配）、`visionQuery.test.ts`（中英文命中 / 多类去重 / 永不抛错 / buildConditionedPrompt 命中含量化指令）、`resolveClaude.test.ts`（别名→实际模型 / 非别名原样）、`visionBridge.test.ts`（query-conditioned 命中注入用户问题 / queryConditioned=false 不带 opts / 无关键词走缓存）。
+- 单测：`color.test.ts`（BGRA 字节序读取 / rgbToHex 往返 / 主色 ratio / 调色板降序+封顶 / 越界 null）、`measure.test.ts`（parseBboxJson 四种形态+0-1 检测+围栏剥离 / distance 重叠 null / alignment 居中·左·阈值·none / compressedSize 镜像 / imageToScreenScale 匹配）、`visionQuery.test.ts`（中英文命中 / 多类去重 / 永不抛错 / buildConditionedPrompt 命中含量化指令 / 命中含只转写不解答角色约束与负向守卫）、`resolveClaude.test.ts`（别名→实际模型 / 非别名原样）、`visionBridge.test.ts`（query-conditioned 命中注入用户问题 / queryConditioned=false 不带 opts / 无关键词走缓存）。
 - 端到端（`scripts/e2e-vision-probe.ts`，esbuild + electron）：真实 MiniMax 端点验证 codex/opencode/omp/claude 四引擎 deepseek 模型自动转写全部命中（`transcribed=true`）；修复前 claude 别名 MISS。
 - 边界：`measure` 距离/对齐是 **bbox 级近似**（精度取决于视觉模型 grounding，通常 ±几像素）；超大图压缩后 bbox 精度下降（measure 单请求不分块）；桌面联动仅主屏、仅整屏截图；新工具（sample_color/measure/compare）与 view_image 一样是引擎级注入，opencode/antigravity 无注入面无法主动调用（自动转写仍生效）。
 
@@ -84,4 +84,17 @@
 - **验证结果**：
   - 单元测试 `src/shared/vision.test.ts` 更新空名单用例断言（15/15 PASS）；
   - 全量 `npm run typecheck`（Node + Web + hooks-guard）双配置零错误通过。
+## 问题感知转写提示词注入守卫与角色防越界（2026-09-13 追加）
+
+- **背景（用户反馈）**：用户在使用视觉 MCP（Vision Bridge）进行图片转写时反馈交互与模型输出越界痛点：「视觉转写的提示词，不是也会把用户提问发给模型吗，应该告诉模型只是转写图片，不要尝试解答用户的问题？我看有时候转写模型还在提供用户提问的解答」。
+- **根因分析（功能设计遗漏收口）**：视觉 MCP 的问题感知转写（`query-conditioned`）机制检测到用户提问包含视觉属性（颜色、间距、布局等）关键词时，通过 `buildConditionedPrompt` 将用户提问原文以 `【用户问题】${userText}` 形式注入给视觉模型，以便提示模型重点捕捉哪些视觉属性。然而原设计存在提示词守卫的功能设计遗漏：未对视觉模型做严格的角色定义与负向约束，部分具备强推理倾向的通用多模态视觉模型接收到用户问题后，误将自身视作问答助手，在生成图片描述的过程中顺带尝试回答问题、提供方案建议甚至主观判断推论，打破了「纯图片描述转写器」的单一职责，导致注入给主模型的转写文本受到污染。
+- **改动与实现细节**：
+  - **前置强角色声明（`src/shared/visionQuery.ts`）**：在 `buildConditionedPrompt` 组装提示词的最首行置入绝对角色约束：`'你是图片转写器，不是问答助手：只客观转述图片中实际可见的内容，输出的是「图片描述」。'`，从首 token 起确立图片转写器的单一工具定位；
+  - **紧跟负向守卫与边界声明（`src/shared/visionQuery.ts`）**：在 `【用户问题】${userText}` 行下方紧跟显式负向指令：`'（该问题只用于提示重点转写哪些视觉属性，禁止回答、解释或尝试解决它，禁止给建议、判断或结论）'`，明确将用户提问限定为「视觉属性提取偏好提示」，斩断模型的答题意图；
+  - **全视觉链路排查审计**：对全应用视觉调用链路进行逐一审计排查（`historySeed.ts` 历史图片重播转写、MCP 工具 `view_image`、`measure`、`compare` 等），确认除 `buildConditionedPrompt` 这一处外，其余路径均不携带用户提问原文，无需修改；
+  - **自动化回归测试（`src/shared/visionQuery.test.ts`）**：新增专项单测用例 `it('含「只转写不解答」角色约束（用户问题仅作上下文）')`，硬性断言角色声明和禁止回答文案存在；未命中关键词路径继续保持返回原样。
+- **验证结果**：
+  - 单元测试 `src/shared/visionQuery.test.ts` 新增断言全绿通过；
+  - 纯函数改动无类型面与运行时代价，未改动任何业务依赖。
+
 [← 返回总览](../index.md)

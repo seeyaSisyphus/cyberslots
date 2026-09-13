@@ -1,4 +1,4 @@
-本章 184 个功能模块（编号至 4.191）已按模块拆分为独立文件：
+本章 186 个功能模块（编号至 4.193）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -185,3 +185,5 @@
 | 4.189 回合错误自动重试机制与生命周期控制（瞬时错误指数退避续跑 · 重试中未读静默防打扰 · 错误卡倒计时与执行中就地取消 · 队列阻塞与模型隔离安全红线 · 默认 5 次） | [04-189-turn-error-auto-retry-and-cancel.md](04-189-turn-error-auto-retry-and-cancel.md) |
 | 4.190 多引擎子代理角色配置与内置角色模型覆盖体系（Claude 动态下发 · OMP/Codex/OpenCode 内置角色只选模型 · Kimi 统一次级模型 · 会话级独立覆盖与任务卡指标回填） | [04-190-multi-engine-subagent-roles-and-builtin-models.md](04-190-multi-engine-subagent-roles-and-builtin-models.md) |
 | 4.191 计划批注驳回与审批卡生命周期闭环（批注重审按 body 精确配对结束挂起卡 · reject 类选项应答 · Claude 回合内 deny message 附批注直接修订 · 多引擎计划驳回闭环） | [04-191-plan-annotation-rejection-and-approval-closure.md](04-191-plan-annotation-rejection-and-approval-closure.md) |
+| 4.192 移动端 Sidechat 语音输入接入与应用内删除确认模态窗（STT 实时转写微抽屉 · 录音雷达动效 · 自动收敛发信 · 废除 window.confirm 替换应用内弹窗 · 独立返回键栈帧） | [04-192-mobile-sidechat-voice-input-and-in-app-delete-confirm.md](04-192-mobile-sidechat-voice-input-and-in-app-delete-confirm.md) |
+| 4.193 移动端纯图片消息发送与服务端 RPC 校验全链路放行（Image-Only Prompt · 多处输入区放宽门禁 · session.send/enqueue/steerQueued 放行 hasAttachments） | [04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md](04-193-mobile-image-only-prompt-dispatch-and-rpc-gate-relaxation.md) |

@@ -82,6 +82,12 @@
 - **服务端 RPC 守卫放行**（`src/main/remote/rpcHandler.ts`）：
   将 `session.getUserImages` 的守卫函数由 `requireRemoteSession` 升级为 `requireRemoteSessionOrSidechat`，解决移动端重新打开 Sidechat 分支后拉取历史图片被 4004 拒绝的设计遗漏。
 
+
+### ⑥ 语音输入（STT）接入与应用内删除确认模态窗（2026-09-13 追加，详见 [§4.192 独立文档](04-192-mobile-sidechat-voice-input-and-in-app-delete-confirm.md)）
+
+- **Sidechat 迷你输入框语音输入接入**：引入麦克风控件（`settings?.stt?.enabled` 门控），激活态呈现红底白方块与双层雷达波纹；输入框正上方附着 `VoiceInputOverlay` 灵动微抽屉，支持声浪呼吸、中性墨双层流光、转写预览与金色光标；切分支或发送时自动调用 `finishVoiceInput` 智能插入选区并不丢字；物理返回键挂载 `useBackIntercept(sttActive, ...)` 优先停止录音。
+- **废除原生 `window.confirm`**：删除分支弹窗全面重构为移动端统一的应用内居中模态弹层（`showDeleteConfirm`），大圆角毛玻璃、主题底色、取消与删除主次按钮分明，由 `useBackIntercept` 挂载独立返回键栈帧安全关闭。
+- **纯图片消息发送支持**：发送按钮与发送函数判定放宽，只要携带有效图片附件（`images.length > 0`），即使文本为空亦允许直接触发发送，支持副分支中的纯图片多模态探讨。
 ---
 
 ## 改动文件清单
