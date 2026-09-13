@@ -59,7 +59,7 @@ export function SlideTabs({
   return (
     <div
       className={`relative items-center gap-0.5 rounded-lg border border-line bg-bg-panel ${small ? 'p-0.5' : 'p-1'} ${
-        scrollable ? 'flex w-full overflow-x-auto scroll-quiet' : 'inline-flex'
+        scrollable ? 'flex w-full overflow-x-auto scroll-quiet no-scrollbar' : 'inline-flex'
       } ${className}`}
     >
       {/* 滑动高亮胶囊：跟随选中项平移；无选中（value=''）时不渲染 */}

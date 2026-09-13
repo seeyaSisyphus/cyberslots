@@ -207,7 +207,7 @@ export default function ScheduledView(): JSX.Element | null {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[88vh] w-[780px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[88vh] w-[800px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="flex items-center justify-between border-b border-line px-5 py-3">
           {/* 新建/编辑时标题直接切到「新建定时任务」，不再在右侧放个看着像按钮的图标 */}
@@ -820,7 +820,7 @@ function TaskForm({
             {engineMode === 'switch' && (
               <>
                 <SlideTabs
-                  scrollable
+                  small
                   value={task.switchEngine ?? ''}
                   options={engines.map((engine) => {
                     const unavailable = availability ? !availability[engine] : false;
@@ -933,10 +933,10 @@ function TaskForm({
 
       {!bound && (
         <>
-      {/* 引擎（滑动胶囊，单行横向滚动不换行） */}
+      {/* 引擎（滑动胶囊） */}
       <Field label={t('engine')}>
         <SlideTabs
-          scrollable
+          small
           value={task.engine}
           options={engines.map((engine) => {
             const unavailable = availability ? !availability[engine] : false;
