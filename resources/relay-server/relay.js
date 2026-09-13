@@ -29,6 +29,25 @@ if (!HOST_SECRET || HOST_SECRET.length < 24) {
   process.exit(1);
 }
 
+// 父进程看门狗：仅桌面端内置中继（LanRelayService）注入 RELAY_PARENT_PID 时启用。
+// 桌面主进程崩溃/被强杀时，Windows 上 spawn 的子进程不会随之退出 —— 孤儿 relay 会
+// 长期占住端口，新实例只能 EADDRINUSE 死循环。周期探活，父进程消失立即退出让位。
+// （PID 复用的极小窗口漏检由桌面端 EADDRINUSE 回收逻辑兜底。）
+const PARENT_PID = Number.parseInt(process.env.RELAY_PARENT_PID || '', 10);
+if (Number.isInteger(PARENT_PID) && PARENT_PID > 0) {
+  setInterval(() => {
+    try {
+      process.kill(PARENT_PID, 0);
+    } catch (err) {
+      // ESRCH = 进程不存在；EPERM 等 = 存在但无权限，视为存活
+      if (err && err.code === 'ESRCH') {
+        console.log('parent gone, relay exiting');
+        process.exit(0);
+      }
+    }
+  }, 5_000).unref();
+}
+
 // hostId 由桌面端生成 randomUUID；严格白名单格式，避免 relay Map 被灌任意 key。
 const HOST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_PAYLOAD = 8 * 1024 * 1024; // 单帧 8MB：50 条长消息分页 + 审批截图 dataURL 的余量

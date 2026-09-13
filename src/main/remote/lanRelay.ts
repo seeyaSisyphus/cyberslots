@@ -6,7 +6,9 @@
  *     basicConstraints cA:true 便于手机按「CA 证书」安装；IP 集合变化自动重签 —— 手机端
  *     需重新安装证书，UI 有提示；建议路由器 DHCP 保留固定 IP）。
  *  2. ELECTRON_RUN_AS_NODE spawn resources/relay-server/relay.js（RELAY_TLS_* 内置 TLS），
- *     RELAY_HOST_SECRET 复用远程控制的 hostSecret（与 VPS relay 同一密钥语义）。
+ *     RELAY_HOST_SECRET 复用远程控制的 hostSecret（与 VPS relay 同一密钥语义）；
+ *     RELAY_PARENT_PID 让 relay 带父死自杀看门狗（主进程崩溃不留孤儿占住端口），
+ *     spawn 撞 EADDRINUSE 时经 lanRelayReclaim 回收崩溃残留的孤儿/僵尸实例 relay。
  *  3. RemoteService 把 activeUrl 并入生效中继列表（不占 relayExtraUrls 配额、不落盘，
  *     关停/IP 变化自动消失），桌面腿经 resolveCa 信任这张自签证书（CA 即证书本体，
  *     无需系统/Node 证书库、无需 NODE_EXTRA_CA_CERTS）。
@@ -28,6 +30,7 @@ import selfsigned from 'selfsigned';
 import type { LanRelayView } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { reclaimOrphanedRelay } from './lanRelayReclaim';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 
 const SCOPE = 'remote.lanrelay';
@@ -61,6 +64,8 @@ export class LanRelayService {
   private certIps: string[] = [];
   private certPem?: string;
   private starting = false;
+  /** EADDRINUSE 回收节流：退避重试循环会反复撞占用，探测+杀进程每分钟最多一次。 */
+  private lastReclaimAt = 0;
 
   constructor(private readonly deps: LanRelayDeps) {}
 
@@ -207,6 +212,8 @@ export class LanRelayService {
         RELAY_TLS_CERT: this.certPath,
         RELAY_TLS_KEY: this.keyPath,
         RELAY_STATIC_DIR: staticDir,
+        // 父死自杀看门狗：主进程崩溃/强杀时 relay 子进程探活失败自行退出，不留孤儿占端口。
+        RELAY_PARENT_PID: String(process.pid),
       },
       stdio: ['ignore', 'ignore', 'pipe'],
       windowsHide: true,
@@ -227,13 +234,18 @@ export class LanRelayService {
       this.child = undefined;
       this.url = null;
       // Node 崩溃转储的尾行只是版本号（"Node.js vX.Y.Z"）；优先取首个 Error 行
-      // 作为真实原因（如 Cannot find module），兜底尾行。
+      // 作为真实原因（如 Cannot find module / EADDRINUSE）——转储首行的
+      // "node:events:NNN" 只是 throw 位置，不是原因；兜底尾行。
       const lines = stderrTail
         .trim()
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean);
-      const detail = (lines.find((l) => l.startsWith('Error') || l.startsWith('node:')) ?? lines[lines.length - 1])?.slice(0, 120);
+      const detail = (
+        lines.find((l) => l.startsWith('Error')) ??
+        lines.find((l) => l.startsWith('node:')) ??
+        lines[lines.length - 1]
+      )?.slice(0, 120);
       log.warn(SCOPE, 'lan relay exited', { code, signal, detail });
       if (this.disposed || !this.enabled()) {
         this.deps.onStateChange();
@@ -244,6 +256,8 @@ export class LanRelayService {
         return;
       }
       if (Date.now() - this.childStartedAt > HEALTHY_RUN_MS) this.restarts = 0;
+      // 端口被崩溃残留的孤儿/僵尸 relay 占用：触发异步回收（节流），随后正常退避重试。
+      if (stderrTail.includes('EADDRINUSE')) this.maybeReclaimPort();
       const backoff = Math.min(RESTART_BACKOFF_MAX_MS, RESTART_DELAY_MS * 2 ** Math.min(this.restarts, 5));
       const delayMs = Math.round(backoff * (0.8 + Math.random() * 0.4));
       this.lastError = 'relay 已退出（' + code + '），' + Math.round(delayMs / 1000) + 's 后自动重试'; // 成功 spawn 时清空
@@ -256,6 +270,16 @@ export class LanRelayService {
     });
     log.info(SCOPE, 'lan relay spawned', { port: LAN_RELAY_PORT, ips: this.certIps });
     this.deps.onStateChange();
+  }
+
+  /** EADDRINUSE 自愈：回收崩溃残留的孤儿/僵尸 relay（节流、异步；随后退避重试自然接管）。 */
+  private maybeReclaimPort(): void {
+    const now = Date.now();
+    if (now - this.lastReclaimAt < 60_000) return;
+    this.lastReclaimAt = now;
+    void reclaimOrphanedRelay(LAN_RELAY_PORT).catch((err) => {
+      log.warn(SCOPE, 'lan relay reclaim failed', { port: LAN_RELAY_PORT }, err);
+    });
   }
 
   private stop(): void {
