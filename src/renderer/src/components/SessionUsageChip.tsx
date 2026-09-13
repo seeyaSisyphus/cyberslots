@@ -83,6 +83,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const chipRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const hovering = useRef(false);
+  const pinnedRef = useRef(false);
   const openTimer = useRef(0);
   const closeTimer = useRef(0);
   const prevRef = useRef<{ sid: string; turns: number } | null>(null);
@@ -101,6 +102,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
 
   // 会话切换时清空旧费用与上一份滚动起点。
   useEffect(() => {
+    pinnedRef.current = false;
     setCost(null);
     setRollFrom(EMPTY_ROLL_FROM);
     fetchCost();
@@ -129,6 +131,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const panelOpen = useChatStore((s) => s.rightPanels[sessionId]?.open ?? false);
   const dockFocus = useChatStore((s) => s.dockFocus);
   useEffect(() => {
+    pinnedRef.current = false;
     setOpen(false);
   }, [panelOpen, dockFocus, sidebarCollapsed]);
 
@@ -137,7 +140,10 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   // 视觉上就是「收起时金额又滚回变小了」。用 layout effect 保证在
   // pop-out 重挂帧之前清空，展开/收起都显示当前值。
   useLayoutEffect(() => {
-    if (!open) setRollFrom(EMPTY_ROLL_FROM);
+    if (!open) {
+      pinnedRef.current = false;
+      setRollFrom(EMPTY_ROLL_FROM);
+    }
   }, [open]);
 
   useEffect(
@@ -151,7 +157,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const scheduleClose = (ms: number): void => {
     window.clearTimeout(closeTimer.current);
     closeTimer.current = window.setTimeout(() => {
-      if (!hovering.current) setOpen(false);
+      if (!hovering.current && !pinnedRef.current) setOpen(false);
     }, ms);
   };
 
@@ -172,6 +178,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     if (st.usageOpen || st.settingsOpen || st.archivedOpen || st.cronOpen) return;
     if (!document.hasFocus()) return;
     // 记录上一回合累计值与旧费用：浮层里的数字从旧值滚到新值（而非挂载即终值）。
+    pinnedRef.current = false;
     setRollFrom({ summary: prevSummary, cost });
     setOpen(true);
     scheduleClose(AUTO_POP_MS);
@@ -181,24 +188,39 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
     hovering.current = true;
     window.clearTimeout(closeTimer.current);
     window.clearTimeout(openTimer.current);
-    openTimer.current = window.setTimeout(() => setOpen(true), 180);
+    if (!open) {
+      openTimer.current = window.setTimeout(() => setOpen(true), 180);
+    }
   };
   const onLeave = (): void => {
     hovering.current = false;
     window.clearTimeout(openTimer.current);
-    scheduleClose(160);
+    if (!pinnedRef.current) {
+      scheduleClose(160);
+    }
   };
 
   const onToggle = (): void => {
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
     setOpen((prev) => {
-      if (prev) hovering.current = false;
-      return !prev;
+      if (!prev) {
+        pinnedRef.current = true;
+        return true;
+      }
+      if (!pinnedRef.current) {
+        // 当前虽展开但未锁定（hover 临时弹出或回合结束自动弹出），点击升级为锁定常驻，不关
+        pinnedRef.current = true;
+        return true;
+      }
+      pinnedRef.current = false;
+      hovering.current = false;
+      return false;
     });
   };
 
   useEscClose(open, () => {
+    pinnedRef.current = false;
     hovering.current = false;
     window.clearTimeout(openTimer.current);
     window.clearTimeout(closeTimer.current);
@@ -212,6 +234,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
       const target = e.target;
       if (!(target instanceof Node)) return;
       if (panelRef.current?.contains(target) || chipRef.current?.contains(target)) return;
+      pinnedRef.current = false;
       hovering.current = false;
       window.clearTimeout(openTimer.current);
       window.clearTimeout(closeTimer.current);
