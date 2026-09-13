@@ -143,3 +143,7 @@
 - **移动端自动化单测**：全量 60 个测试套件（239 项测试）**100% PASS**（包含 `ArchiveCleanupSheet.test.tsx`、`ArchivePage.test.tsx`、`SessionPage.archived.test.tsx`）；
 - **桌面端自动化单测**：全量 46 个测试套件（280 项测试）**100% PASS**（包含 `ArchivedView.test.tsx`）；
 - **桌面端应用构建**：`npm run build` electron-vite 双端产物顺利打包成功。
+
+---
+
+> **后续演进**：已归档会话多选管理与按项目一键全选体系，已进一步升级收口并沉淀独立模块，详见 [4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系](04-214-archived-sessions-batch-selection-and-project-select-all.md)。

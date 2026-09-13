@@ -103,6 +103,21 @@
 4. **研发契约沉淀与部署验证**：
    - 在根目录 `AGENTS.md` 移动端无硬线规范第 99 条沉淀「移动端设置项准入与桌面专有入口彻底下架契约（强制）」；
    - 重新执行 `npm run build:mobile` 与 `npm run deploy:lan` 编译部署，自动化扫描静态 bundle 产物确认无残留下架文案。
+
+### 2.6 远程新建与更新工作区即时广播设置快照（2026-09-13 追加）
+
+1. **问题排查与根因分析**：
+   - 用户在手机端通过 `workspace.create` 新建多目录工作区（例如命名为 `agents`，包含 5 个子目录），或者通过 `session.workspaceUpdate` 调整工作区根目录时，主进程虽已将新生成的 `WorkspaceInfo` 实体写入 `settings.json` 并持久化，但仅返回给手机端，**漏掉了向桌面渲染层触发 `onSettingsChanged` 广播**；
+   - 桌面渲染层 `chatStore.settings` 依然持有冷启动时的旧快照；
+   - 当侧栏（`Sidebar.tsx`）按会话的 `workspaceId` 归类时，`wsIds.has(s.workspaceId)` 判定为 false，会话被降级归入以 `cwd`（源仓库路径）命名的普通项目（Projects）分组中，导致用户自定义的工作区名称 `agents` 在桌面端完全消失；必须手动重启桌面端才能重新从磁盘加载。
+2. **统一广播出口 `broadcastSettings` 改造**：
+   - 在 `src/main/remote/rpcHandler.ts` 中提取私有统一广播方法 `broadcastSettings(next: AppSettings): void`：
+     - 同时调用 `this.deps.onSettingsChanged?.(next)`（触发桌面端 `IPC.settingsChanged`，实时刷新渲染层 Zustand 快照）以及 `this.deps.service.broadcastSettings(toPublicSettings(next))`（向所有连接的移动端推送 `settings.updated`）；
+   - 在 `workspaceCreate` 与 `sessionWorkspaceUpdate` 核心落地链路中，检测 `r.settings !== before`，实体落库后即刻调用 `this.broadcastSettings(r.settings)`；指纹命中复用已有工作区时保持静默不发空通知；
+   - 桌面端侧栏即刻感知新的 `workspaceId`，会话在不重启客户端的前提下无感留在 `Workspaces > agents` 分组中，彻底解决自定义名称丢失与分类降级问题。
+3. **研发契约沉淀与回归覆盖**：
+   - 在根目录 `AGENTS.md` 契约第 46 条【跨端设置增量合并与主进程实时广播防覆盖规范】中明确要求：所有修改 `settings` 的远程 RPC 入口（含 `settings.update`、`workspace.create` 与 `session.workspaceUpdate` 等）在落盘后必须统一通过 `broadcastSettings` 向桌面渲染层（`IPC.settingsChanged`）与移动端（`settings.updated`）即时广播最新快照；
+   - 新增针对性回归测试 `src/main/remote/rpcHandler.workspaceBroadcast.test.ts`（4 项用例全绿），覆盖新建多目录工作区广播、会话更新工作区广播、复用已有工作区不重复广播及无设置变更不广播。
 ---
 
 ## 3. 涉及文件与改动清单
@@ -134,6 +149,7 @@
 | `mobile/src/pages/SettingsPage.engineDefaults.test.tsx` | **新建** | 验证移动端引擎默认模型、思考档位切换与清空回落逻辑 |
 | `mobile/src/store/remoteStore.settingsPush.test.ts` | **新建** | 验证移动端设置保存与远程同步状态机 |
 | `mobile/src/i18n/zh.ts` / `en.ts` / `types.ts` | 国际化 | 补充错误重试、费用汇率、自动信任、代码折叠、满窗降切等中英文词条 |
+| `src/main/remote/rpcHandler.workspaceBroadcast.test.ts` | **新建** | 4 项单元测试，验证远程新建工作区与会话工作区更新时即时广播 settings 快照 |
 
 ---
 
@@ -145,6 +161,7 @@
    - `npx vitest run src/main/config/settings.test.ts`（全部 PASS）
    - `npx vitest run src/main/remote/settingsProjection.test.ts`（全部 PASS）
    - `npx vitest run src/main/remote/rpcHandler.settingsPatch.test.ts`（7/7 PASS）
+   - `npx vitest run src/main/remote/rpcHandler.workspaceBroadcast.test.ts`（4/4 PASS）
 2. **移动端单元测试**：
    - `npx vitest run mobile/src/pages/SettingsPage.parity.test.tsx`（全部 PASS）
    - `npx vitest run mobile/src/pages/SettingsPage.engineDefaults.test.tsx`（全部 PASS）

@@ -1,4 +1,4 @@
-本章 206 个功能模块（编号至 4.213）已按模块拆分为独立文件：
+本章 208 个功能模块（编号至 4.215）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -206,3 +206,5 @@
 | 4.211 输入框文件与目录魔法贴同路径多胶囊支持 · 消除人为去重限制 · 粘贴结构化还原与发送标记对齐 | [04-211-composer-multi-chip-same-path.md](04-211-composer-multi-chip-same-path.md) |
 | 4.212 右侧面板 DockReveal 轨道右对齐锁死与全端动效平滑缓动曲线统一（根除收合向左倒吸抽搐与双向收拢假象 · 侧栏分组折叠 240ms cubic-bezier 升级 · 移动端 Tab 药丸与页面切换缓动对齐 · 契约 139） | [04-212-dock-reveal-grid-alignment-and-cross-platform-motion-easing.md](04-212-dock-reveal-grid-alignment-and-cross-platform-motion-easing.md) |
 | 4.213 屏幕边缘发光指示（ControlGlow）范围配置化（分控制源控制 · browser/computer use 执行可见性提示分级 · 4 档偏好切换 · 设置持久化与首帧未回流安全兜底） | [04-213-control-glow-scope-configuration.md](04-213-control-glow-scope-configuration.md) |
+| 4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系（Radio-Checkbox 视觉心智 · 项目三态联动全选 · 移动端多选吸底操作栏与返回键拦截 · 左右滑动手势互斥 · 批量还原与删除二次确认） | [04-214-archived-sessions-batch-selection-and-project-select-all.md](04-214-archived-sessions-batch-selection-and-project-select-all.md) |
+| 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 144） | [04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) |

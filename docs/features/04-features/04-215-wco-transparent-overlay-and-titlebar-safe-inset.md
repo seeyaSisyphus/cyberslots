@@ -1,0 +1,149 @@
+# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 142）
+
+## 1. 概述与设计背景
+
+在 Windows 平台下，CyberSlots 采用 Electron 的无边框窗口形态（`titleBarStyle: 'hidden'` 搭配 `titleBarOverlay` 窗口控制覆盖层），由系统原生渲染最小化、最大化和关闭三键（Window Controls Overlay，简称 WCO）。
+
+在既有设计与交互实现中，存在两项长期隐蔽的视觉遮挡与交互缺陷：
+1. **控制光晕（ControlGlow）在右上角被实心方角截断**：当 AI 引擎调用 browser use（受管浏览器）或 computer use（桌面控制）工具时，屏幕四周会浮现品牌色脉冲光晕（`ControlGlow`，`position: fixed; inset: 0` 内描边发光）。然而，系统 WCO 三键此前被填充为不透明的画布底色（`chrome.bg`），作为置顶的原生覆盖层，直接盖住了网页渲染内容，导致右上角发光线条被生硬截断为一个与边缘光线不匹配的实心方角，视觉上呈现严重断裂；
+2. **标题栏通知中心铃铛被三键完全遮挡，不可见且无法交互**：在主窗口顶部 40px 拖拽标题条（`App.tsx` 的 `<header>`）中，最右侧规划并挂载了通知中心铃铛按钮（`NotificationCenterButton`）。由于三键覆盖层是系统直接绘制在网页之上的独立层（不参与网页的 DOM 布局流），且标题栏仅简单使用了对称内边距 `px-4`（16px），实测铃铛右边缘物理坐标落在 1184px，直接穿入了三键区覆盖范围（三键区左边缘位于 1064px），导致铃铛被原生三键整块盖死在底层，长期处于“代码中存在但界面上既看不到也点不到”的状态，与通知中心设计规格严重脱节。
+
+本项收口通过将 WCO 原生覆盖层背景设为完全透明，使控制光晕能够自然穿透并连续包裹整个窗口边缘；同时在标题条引入 `env(titlebar-area-width)` 动态安全区让位样式（`.titlebar-right-inset`），使铃铛回到三键区左侧，彻底修复遮挡与点击失效缺陷。
+
+---
+
+## 2. 根因分析与黄金判据
+
+### 2.1 根因剖析
+
+1. **WCO 层级特性与不透明底色冲突**：
+   - Electron 的 `titleBarOverlay` 机制由操作系统在渲染层网页画布顶端独立图层绘制原生三键；
+   - 历史实现（`src/main/windowTheme.ts`）在 `applyWindowTheme` 中将 `color` 属性传为当前主题的画布底色（`colors.bg`，深色 `#0f0e0e` / 浅色 `#f0ecdf` / 纯白 `#ececec`）；
+   - 该不透明色块强制遮盖了位于网页顶层的任何 CSS 动效（包括 `ControlGlow` 的 inset 阴影脉冲），由于三键不会跟随光晕变色，便产生了一个静态的不透明实心方块。
+2. **DOM 布局流缺乏三键安全区感知**：
+   - 网页容器的 Flexbox 自动排版（`justify-between` / `gap-2`）将最右侧子项推到容器最右边；
+   - 在未配置 `env(titlebar-area-width)` 让位的情况下，右侧 100~136px 的物理视口实际上被原生三键霸占；
+   - 40px 标题栏未让出三键安全区，导致通知中心铃铛被完全盖住。
+
+### 2.2 判据结论：功能设计遗漏与视觉交互体验收口
+
+本项变更属于**功能设计遗漏与视觉交互体验收口**：
+- 系统设计规划了全屏控制光晕与标题栏通知中心铃铛，但漏掉了“WCO 覆盖层属于独立置顶图层，必须保持透明以透出网页动效，且网页必须主动让出三键安全区防止交互控件被遮挡”的技术适配约束；
+- 将 WCO 设为透明背景并将标题栏挂载安全区让位后，既让控制光晕达成全边缘连续呼吸，又使通知中心铃铛重新浮出界面并恢复正常的点击交互。
+
+---
+
+## 3. 关键实现细节
+
+### 3.1 主进程 WCO 背景全透明化（`src/main/windowTheme.ts`）
+
+定义全局常量 `WCO_OVERLAY_COLOR` 并重构 `applyWindowTheme` 窗口主题应用函数：
+
+```ts
+/** WCO（系统窗口控制三键区）背景色 —— 恒定全透明。
+ *  三键由系统绘制在网页之上的独立层（titleBarOverlay），不参与页面布局；若填不透明
+ *  底色，渲染层自绘的顶栏底色与「控制光晕」会被整块盖住：电脑/浏览器控制期间四周泛起
+ *  品牌金脉冲时，右上角留下一块与边缘光线不匹配的方角（用户实测反馈）。透明后该区域
+ *  颜色完全交给页面 —— 主窗 40px 标题条与内置浏览器弹窗 36px 页签条都已按
+ *  env(titlebar-area-width) 让出三键区并自绘同色底，静止态像素与原先一致。 */
+export const WCO_OVERLAY_COLOR = 'rgba(0, 0, 0, 0)';
+
+export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearance, overlayHeight = TITLEBAR_HEIGHT): void {
+  const colors = chromeFor(appearance);
+  win.setBackgroundColor(colors.bg);
+  try {
+    win.setTitleBarOverlay({ color: WCO_OVERLAY_COLOR, symbolColor: colors.symbol, height: overlayHeight });
+  } catch {
+    /* overlay not enabled on this window (e.g. legacy frame) */
+  }
+}
+```
+
+- **全透明穿透**：将 `color` 统一设为 `'rgba(0, 0, 0, 0)'`，无论深色、浅色还是纯白肤色切换，三键底色始终保持全透明；
+- **底色归属解耦**：静止状态下三键背后透出的是网页自身的 `--bg-canvas`，视觉色彩与原先不透明状态完全一致；在发光状态下，则自然透出脉冲金光。
+
+### 3.2 窗口创建初始化同步（`src/main/index.ts` / `src/main/webbrowser/WebBrowserService.ts`）
+
+确保所有使用 WCO 的窗口在首帧实例化时即应用全透明配置：
+
+- **主窗口（`src/main/index.ts`）**：
+  ```ts
+  mainWindow = new BrowserWindow({
+    // ...
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT },
+    // ...
+  });
+  ```
+- **内置浏览器独立弹出窗（`WebBrowserService.ts`）**：
+  ```ts
+  const popup = new BrowserWindow({
+    // ...
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
+    // ...
+  });
+  ```
+
+### 3.3 标题栏让位样式规则（`src/renderer/src/styles/index.css`）
+
+新增 `.titlebar-right-inset` 通用安全区让位类，计算公式与内置浏览器弹出窗保持同构：
+
+```css
+/* WCO 三键安全区（主窗 40px 标题条右侧）：titleBarOverlay 由系统绘制在网页之上、
+   不参与页面布局 —— 右侧内容必须自己让出三键区宽度，否则会被整块盖住（历史 bug：
+   通知中心铃铛在标题条最右，被三键完全遮挡，既不可见也不可点）。三键区宽 = 标题条
+   宽 100% - env(titlebar-area-width)（= 窗口宽），+8px 取内置浏览器页签条同款呼吸
+   间距；env 缺失（非 WCO 环境，回退 100%）时为 16px = 原 px-4 右内边距，不塌陷。 */
+.titlebar-right-inset {
+  padding-right: max(16px, calc(100% - env(titlebar-area-width, 100%) + 8px));
+}
+```
+
+- **精准动态让位**：`100% - env(titlebar-area-width, 100%)` 实时测算当前系统三键物理占用宽度；
+- **8px 呼吸间距**：右侧在三键边缘基础上追加 8px 间隙，与内置浏览器页签条（`popup.html`）右侧规范一致；
+- **非 WCO 优雅降级**：非 WCO 或不支持该 env 属性的环境下，回退至保底 `max(16px, ...)`，维持原 `px-4` 内边距不崩塌。
+
+### 3.4 主界面拖拽标题栏排版接入（`src/renderer/src/App.tsx`）
+
+在主界面根部 40px 标题条上移除原写死的 `px-4`，改用 `pl-4` 搭配 `.titlebar-right-inset`：
+
+```tsx
+{/* 40px 拖拽标题条 — 与侧栏同色融合（codex 桌面版风），无分隔线；
+    右侧让出原生三键区（titlebar-right-inset），铃铛与右上角光晕不再被三键盖住 */}
+<header className="drag titlebar-right-inset flex h-10 shrink-0 items-center gap-2 pl-4">
+  {/* 品牌占标题栏最左（Windows 应用图标惯例位，品牌优先） */}
+  {/* ... 中间会话状态、侧栏开关等 ... */}
+  <NotificationCenterButton />
+</header>
+```
+
+---
+
+## 4. 验证与探针实测数据
+
+### 4.1 无头探针像素采样对比（Electron 33 + 本机 WCO，1200×800 视口）
+
+通过无头探针在同等发光态及窗口坐标下采样分析各区域真实像素 RGB：
+
+| 采样位置 | 改前（不透明底色） | 改后（全透明底色） | 表现分析 |
+|---|---|---|---|
+| **三键区内顶边** | `15, 14, 14`（纯画布暗色） | `116, 95, 47`（金光连续穿透） | 彻底消除实心黑角，金光无断点 |
+| **三键区外顶边** | `88, 73, 39`（基准金光） | `88, 73, 39`（基准金光） | 保持一致 |
+| **三键区中部** | `15, 14, 14`（纯画布暗色） | `48, 41, 25`（微弱金漫射） | 自然呈现漫射层次 |
+| **三键区外中部** | `47, 40, 25`（画布底色见） | `47, 40, 25`（画布底色见） | 像素级同构，静止态零视觉回归 |
+
+### 4.2 铃铛物理位置与碰撞测试
+
+- **改前**：铃铛左边缘 1156px，右边缘 1184px。三键覆盖区左边缘为 1064px。
+  - `bellRight (1184) > buttonsLeft (1064)`，判定为 `bellInsideButtons: true`（被三键完全遮盖，无法感知，点击被系统三键拦截）。
+- **改后**：让位后铃铛左边缘 1028px，右边缘 1056px。
+  - `bellRight (1056) < buttonsLeft (1064)`，判定为 `bellInsideButtons: false`（完整裸露，与三键左边缘保持 8px 呼吸间隙，正常接收 hover/click 事件）。
+
+### 4.3 自动化构建与类型守卫
+
+- `npm run typecheck`（Node + Web 双配置）100% 零错误通过；
+- `npm run build` 产物中验证 `.titlebar-right-inset`、`.pl-4` 及主进程 `WCO_OVERLAY_COLOR = "rgba(0, 0, 0, 0)"` 均正确打包；
+- 运行 `npx vitest run src/renderer/src/components/ControlGlow.test.tsx` 7 项测试全绿通过。
+
+> [← 返回总览](../index.md)

@@ -253,6 +253,16 @@
 
 - `src/main/remote/remoteService.ts`（`buildRuntimeView` 增加 `meta.effort` SSOT 覆盖逻辑与防同类缺陷注释）
 
+**模型归属失效与 omp 档位水合补齐（2026-09-13 追加，功能设计遗漏收口，详见 §4.17）**：
+
+- **值域按模型归属失效**：运行时档位值域（`runtime.thinking`）现携带所属模型 `model`；`RemoteService.buildRuntimeView` 投影前按 `thinking.model` 与当前 `models.current` 比对，不符即整份作废回退目录兜底（空值域同样视为无更新），杜绝切模型后手机端仍显示上一个模型的档位；
+- **切模型重新水合（`SessionManager.engineEffortsFor` / `rpcHandler.hydrateThinkingCatalog`）**：omp 从「固定 off/auto」改为按模型目录取档（off/auto + 目录 `thinking[]`，默认末档），手机端 `session.setModel` 后立即拿到新模型精细档，而不是只剩基础两档；
+- **空模型列表兜底**：`models.update` 空 `available`（omp `setModel` 乐观回发不带值域）不再覆盖已知列表，防手机端模型下拉塌缩为仅当前模型。
+
+**验证**：`npm run typecheck`（node + web）与移动端 `npx tsc --noEmit -p mobile/tsconfig.json` 通过；全量 `npx vitest run` 320 文件 / 2343 用例全绿（含 `src/renderer/src/effort.test.ts` 6 例、`OmpAdapter.test.ts` 新增 4 例）。
+
+**改动文件**：`src/main/remote/remoteService.ts`、`src/main/remote/rpcHandler.ts`、`src/main/engine/SessionManager.ts`、`src/shared/remote.ts`、`mobile/src/rpc/protocol.ts`
+
 ## 16. 手机端设置页分类导航体系与引擎默认配置（2026-08-29）
 
 **问题**：手机端设置页随着功能演进变成超长一页式列表，查找不便；且手机端缺少桌面端各引擎新建会话默认模型（`modelId`）与默认思考深度（`effort`）的配置入口与数据目录支持。

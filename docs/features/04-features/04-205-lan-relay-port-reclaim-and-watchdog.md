@@ -30,32 +30,38 @@
 针对上述痛点，构建了「第一防线（看门狗自动殉爆）+ 第二防线（EADDRINUSE 自动回收分流）」的双层高可用自愈架构：
 
 ### 3.1 第一防线：父进程探活自杀看门狗（`relay.js`）
-在 `src/main/remote/lanRelay.ts` 启动子进程时，向环境注入桌面主进程 PID：
 ```ts
-const env: Record<string, string> = {
-  ...process.env,
-  PORT: String(LAN_RELAY_PORT),
-  RELAY_HOST_SECRET: this.hostSecret,
-  RELAY_PARENT_PID: String(process.pid),
-};
+const child = spawn(process.execPath, [script], {
+  env: {
+    ...process.env,
+    ELECTRON_RUN_AS_NODE: '1',
+    RELAY_HOST_SECRET: secret,
+    RELAY_PORT: String(LAN_RELAY_PORT),
+    RELAY_TLS_CERT: this.certPath,
+    RELAY_TLS_KEY: this.keyPath,
+    RELAY_STATIC_DIR: staticDir,
+    // 父死自杀看门狗：主进程崩溃/强杀时 relay 子进程探活失败自行退出，不留孤儿占端口。
+    RELAY_PARENT_PID: String(process.pid),
+  },
+  stdio: ['ignore', 'ignore', 'pipe'],
+  windowsHide: true,
+});
 ```
 在 `resources/relay-server/relay.js` 中接入看门狗逻辑：
 ```javascript
 const PARENT_PID = Number.parseInt(process.env.RELAY_PARENT_PID || '', 10);
 if (Number.isInteger(PARENT_PID) && PARENT_PID > 0) {
-  const PARENT_PROBE_INTERVAL_MS = 5000;
-  const parentWatchdog = setInterval(() => {
+  setInterval(() => {
     try {
-      // 信号 0 仅用于测试目标 PID 是否存在，不向目标发送真实终止信号
       process.kill(PARENT_PID, 0);
     } catch (err) {
-      if (err && (err.code === 'ESRCH' || err.code === 'EPERM')) {
-        clearInterval(parentWatchdog);
+      // ESRCH = 进程不存在；EPERM 等 = 存在但无权限，视为存活
+      if (err && err.code === 'ESRCH') {
+        console.log('parent gone, relay exiting');
         process.exit(0);
       }
     }
-  }, PARENT_PROBE_INTERVAL_MS);
-  if (typeof parentWatchdog.unref === 'function') parentWatchdog.unref();
+  }, 5_000).unref();
 }
 ```
 当主进程崩溃或被强杀后，`relay.js` 最多在 5 秒内通过 `process.kill(PARENT_PID, 0)` 探测到父进程消亡（`ESRCH`），主动释放 9190 端口并退出。
@@ -70,7 +76,7 @@ private maybeReclaimPort(): void {
   if (now - this.lastReclaimAt < 60_000) return;
   this.lastReclaimAt = now;
   void reclaimOrphanedRelay(LAN_RELAY_PORT).catch((err) => {
-    log.warn(SCOPE, 'lan relay port reclaim failed', { port: LAN_RELAY_PORT }, err);
+    log.warn(SCOPE, 'lan relay reclaim failed', { port: LAN_RELAY_PORT }, err);
   });
 }
 ```
@@ -103,6 +109,13 @@ private maybeReclaimPort(): void {
      - 父进程已死正确判定为 `orphan`；
      - 父进程为 CyberSlots 但无渲染窗口正确判定为 `zombie`；
      - 包含活动渲染窗口的实例正确判定为 `healthy`。
-2. **崩溃模拟验证**：
-   - 启动桌面端内置中继后，通过任务管理器强杀主进程，`relay.js` 在 5 秒内自愈退出，端口即时释放；
-   - 人为构造孤儿占位场景，重新启动 CyberSlots，主进程撞 `EADDRINUSE` 后于首轮退避期间精准识别孤儿 PID 并清理，次轮重试即刻成功绑定 9190 端口，局域网中继无缝自愈。
+2. **集成探针与崩溃模拟验证（`scripts/probe-lan-relay.mjs`）**：
+   - 运行 `node scripts/probe-lan-relay.mjs` 验证 12 项断言全量绿灯：
+     - **探针 A**：父进程已死时 relay 看门狗 5 秒内自杀退出（exit=0）并打印 `parent gone, relay exiting`；
+     - **探针 B**：父进程存活时 relay 看门狗不误动作，保持正常监听；
+     - **探针 C**：人为构造的孤儿 relay 进程被精准识别并回收（`result=killed`），占用端口立即释放；
+     - **探针 D**：当前运行的健康客户端实例被判定为 `healthy`（`renderers > 0`），绝不误碰误杀；
+     - **探针 E**：非 relay 外部监听进程判定为 `foreign`，绝不误杀；
+     - **探针 F**：主进程无 renderer 假主进程与孤儿 relay 构成的僵尸实例被连树回收（`result=killed`），彻底根除死锁源头。
+3. **类型检查**：
+   - 运行 `npm run typecheck`（Node + Web 双配置）100% 零错误通过。
