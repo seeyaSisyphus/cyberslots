@@ -401,7 +401,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
 /** 远程思考档水合兜底（与桌面 effort.ts / RemoteService.fallbackThinking 同口径）。 */
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-const OMP_BASE_EFFORTS = ['off', 'auto'];
 
 interface SendInFlightEntry {
   promise: Promise<{ accepted: true; messageId: string }>;
@@ -2063,10 +2062,12 @@ export class RpcHandler {
         efforts = CLAUDE_EFFORTS;
         defaultEffort = 'max';
       } else if (meta.engine === 'omp') {
-        // ACP 启动后会推 thinking.update（runtime 事件优先）；启动前先给
-        // off/auto 基础值域，选择器不消失。
-        efforts = OMP_BASE_EFFORTS;
-        defaultEffort = 'auto';
+        // ACP 启动后会推 thinking.update（runtime 事件优先）；启动/切模型前先按
+        // 模型目录水合 off/auto + 精细档（omp 的 thinking[] 随模型变化，见
+        // SessionManager.engineEffortsFor），否则切模型后手机端只剩基础两档。
+        const info = await this.deps.sessions.engineEffortsFor('omp', meta.modelId);
+        efforts = info?.efforts;
+        defaultEffort = info?.defaultEffort;
       } else if (meta.engine === 'opencode' || meta.engine === 'dsh') {
         // 运行时目录（opencode serve /config/providers、dsh session/modelCatalog）在
         // SessionManager 手里，经其统一取档；defaultEffort 一并水合，无声明
