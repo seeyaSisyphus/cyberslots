@@ -258,8 +258,8 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
       {/* 密码（V2 密码管理器） */}
       <Section title={t('webSecPassword')}>
         <div className="space-y-3">
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('webSetPwManager')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetPwManagerHint')}</div>
             </div>
@@ -547,8 +547,8 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
             </div>
           </div>
 
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('webSetEnvConfirm')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webSetEnvConfirmHint')}</div>
             </div>

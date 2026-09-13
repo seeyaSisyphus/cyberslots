@@ -130,6 +130,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
     'browserNavWhitelist', 'browserDevtoolsWhitelist', 'computerUseLabel', 'computerUseModeLabel',
+    'controlGlowLabel', 'controlGlowHint',
     'mcpEnginesLabel', 'browserUseModeManaged', 'browserUseModeEveryday', 'browserUseModeBuiltin',
   ],
   'tool-webbrowser': [
@@ -941,8 +942,8 @@ function PermissionsPane({ settings, commit }: PaneProps): JSX.Element {
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('defaultPermModeHint')}</p>
       </Section>
       <Section title={t('workspaceTrustSection')}>
-        <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-          <div>
+        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t('workspaceAutoTrustLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('workspaceAutoTrustHint')}</div>
           </div>
@@ -1037,12 +1038,12 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
     <div className="space-y-7">
       <Section title={t('browserUseSection')}>
         <div className="space-y-3">
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('browserUseLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseHint')}</div>
             </div>
-              <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
+            <Toggle checked={settings.browserUse.enabled} onChange={(v) => commit({ browserUse: { ...settings.browserUse, enabled: v } })} />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
@@ -1065,8 +1066,8 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
           </div>
             {bu.mode === 'builtin' && (
               <>
-                <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-                  <div>
+                <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+                  <div className="min-w-0 flex-1">
                     <div className="text-ui font-medium">{t('browserUseAgentTabsLabel')}</div>
                     <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseAgentTabsHint')}</div>
                   </div>
@@ -1087,12 +1088,12 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
                 </div>
               </>
             )}
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('browserUseWarmStartLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseWarmStartHint')}</div>
             </div>
-              <Toggle checked={settings.browserUse.warmStart} onChange={(v) => commit({ browserUse: { ...settings.browserUse, warmStart: v } })} />
+            <Toggle checked={settings.browserUse.warmStart} onChange={(v) => commit({ browserUse: { ...settings.browserUse, warmStart: v } })} />
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserNavWhitelist')}</div>
@@ -1116,8 +1117,8 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               className="mt-2 w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none"
             />
           </div>
-          <div className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-            <div>
+          <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('computerUseLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseHint')}</div>
             </div>
@@ -1137,6 +1138,31 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             {settings.computerUseMode === 'background' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('computerUseModeBgHint')}</p>
             )}
+          </div>
+          <div className="rounded-xl border border-line px-4 py-3">
+            <div className="text-ui font-medium">{t('controlGlowLabel')}</div>
+            <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('controlGlowHint')}</div>
+            <select
+              value={settings.controlGlow === 'off' || settings.controlGlow === 'browser' || settings.controlGlow === 'computer' ? settings.controlGlow : 'both'}
+              onChange={(e) =>
+                commit({
+                  controlGlow:
+                    e.target.value === 'off'
+                      ? 'off'
+                      : e.target.value === 'browser'
+                        ? 'browser'
+                        : e.target.value === 'computer'
+                          ? 'computer'
+                          : 'both',
+                })
+              }
+              className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
+            >
+              <option value="both">{t('controlGlowBoth')}</option>
+              <option value="browser">{t('controlGlowBrowser')}</option>
+              <option value="computer">{t('controlGlowComputer')}</option>
+              <option value="off">{t('controlGlowOff')}</option>
+            </select>
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
@@ -3474,8 +3500,8 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
         </span>
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">{t('dshHint')}</div>
-      <div className="mb-3 flex items-center justify-between gap-3">
-        <div>
+      <div className="mb-3 flex items-center justify-between gap-6">
+        <div className="min-w-0 flex-1">
           <div className="text-ui font-medium">{t('dshEnableLabel')}</div>
           <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('dshEnableHint')}</div>
         </div>
@@ -4408,8 +4434,8 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
   return (
     <div className="space-y-8">
       <Section title={t('raceLineup')}>
-        <label className="flex cursor-pointer select-none items-center justify-between">
-          <div>
+        <label className="flex cursor-pointer select-none items-center justify-between gap-6">
+          <div className="min-w-0 flex-1">
             <div className="text-body">{t('raceEnableCDefault')}</div>
             <div className="mt-0.5 text-[12px] text-ink-faint">{t('raceEnableCHint')}</div>
           </div>
@@ -4609,8 +4635,8 @@ function NotificationsPane({ settings, commit }: PaneProps): JSX.Element {
   return (
     <div className="space-y-3">
       {rows.map((r) => (
-        <div key={r.key} className="flex items-center justify-between rounded-xl border border-line px-4 py-3">
-          <div>
+        <div key={r.key} className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t(r.label)}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t(r.hint)}</div>
           </div>

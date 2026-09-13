@@ -309,8 +309,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
     <Section title={t('settingsToolRemote')}>
       <div className="space-y-3">
         {/* 总开关 */}
-        <div className="flex items-center justify-between gap-4 rounded-xl border border-line px-4 py-3">
-          <div className="min-w-0">
+        <div className="flex items-center justify-between gap-6 rounded-xl border border-line px-4 py-3">
+          <div className="min-w-0 flex-1">
             <div className="text-ui font-medium">{t('remoteEnableLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteEnableHint')}</div>
           </div>
@@ -388,8 +388,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
 
         {/* 局域网中继（内置本机腿）：wss 自签证书，手机安装一次证书后局域网直连 */}
         <div className="rounded-xl border border-line px-4 py-3">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
+          <div className="flex items-center justify-between gap-6">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('remoteLanRelayLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteLanRelayHint')}</div>
             </div>
@@ -495,8 +495,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
         </div>
         {/* 手机画面观测与触控接管 */}
         <div className="rounded-xl border border-line px-4 py-3">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0">
+          <div className="flex items-center justify-between gap-6">
+            <div className="min-w-0 flex-1">
               <div className="text-ui font-medium">{t('remoteCastLabel')}</div>
               <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('remoteCastHint')}</div>
             </div>

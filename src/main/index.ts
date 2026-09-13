@@ -38,7 +38,7 @@ import { WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
-import { TITLEBAR_HEIGHT, appIconPath, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
+import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
 import {
   applyZoom,
   attachWindowBoundsPersistence,
@@ -116,8 +116,10 @@ function createWindow(appSettings: AppSettings): void {
     autoHideMenuBar: true,
     // Frameless-with-overlay: the renderer owns the header strip so the
     // window chrome follows the active theme (主题切换时顶部融为一体).
+    // 三键区背景透明（WCO_OVERLAY_COLOR）后右上一小块同样归渲染层：控制光晕
+    // 才能从三键背后透出，不被系统不透明底色截断成方角。
     titleBarStyle: 'hidden',
-    titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT },
+    titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: TITLEBAR_HEIGHT },
     webPreferences: {
       preload: join(import.meta.dirname, '../preload/index.cjs'),
       // 首帧主题：把建窗时已解析的明暗传下去，preload 在页面脚本执行前

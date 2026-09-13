@@ -31,7 +31,7 @@ import type { ResolvedMode } from '../../shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
-import { appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
+import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
@@ -1040,10 +1040,10 @@ export class WebBrowserService {
       autoHideMenuBar: true,
       backgroundColor: chrome.bg,
       icon: appIconPath(),
-      // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区由 titleBarOverlay
-      // 按主题上色（顶部 36px 自绘页签条右侧正好作为系统控制钮区）。
+      // 与主窗一致：隐藏系统标题栏，右上角原生窗口控制按钮区背景全透明交给页面
+      // （顶部 36px 自绘页签条已按 env(titlebar-area-width) 让位并自绘同色底）。
       titleBarStyle: 'hidden',
-      titleBarOverlay: { color: chrome.bg, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
+      titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
       title: title?.trim() || tab.title || 'CyberSlots Browser',
       show: false,
       webPreferences: {

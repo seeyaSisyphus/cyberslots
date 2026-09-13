@@ -44,11 +44,19 @@ export function chromeFor(appearance: WindowAppearance): ChromeColors {
   return THEME_CHROME[appearance.mode] ?? THEME_CHROME.light;
 }
 
+/** WCO（系统窗口控制三键区）背景色 —— 恒定全透明。
+ *  三键由系统绘制在网页之上的独立层（titleBarOverlay），不参与页面布局；若填不透明
+ *  底色，渲染层自绘的顶栏底色与「控制光晕」会被整块盖住：电脑/浏览器控制期间四周泛起
+ *  品牌金脉冲时，右上角留下一块与边缘光线不匹配的方角（用户实测反馈）。透明后该区域
+ *  颜色完全交给页面 —— 主窗 40px 标题条与内置浏览器弹窗 36px 页签条都已按
+ *  env(titlebar-area-width) 让出三键区并自绘同色底，静止态像素与原先一致。 */
+export const WCO_OVERLAY_COLOR = 'rgba(0, 0, 0, 0)';
+
 export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearance, overlayHeight = TITLEBAR_HEIGHT): void {
   const colors = chromeFor(appearance);
   win.setBackgroundColor(colors.bg);
   try {
-    win.setTitleBarOverlay({ color: colors.bg, symbolColor: colors.symbol, height: overlayHeight });
+    win.setTitleBarOverlay({ color: WCO_OVERLAY_COLOR, symbolColor: colors.symbol, height: overlayHeight });
   } catch {
     /* overlay not enabled on this window (e.g. legacy frame) */
   }
