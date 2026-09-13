@@ -234,12 +234,15 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     : scoped
       ? `${t('cronTitle')} · ${session?.title ?? sessionId}`
       : t('cronTitle');
+  // 任一 run 在执行 → 列表态标题处挂进行态指示（编辑态标题属于具体任务，不混淆语义）。
+  const anyRunning = cronRuns.some((r) => r.status === 'running');
   return (
     <Sheet open={open} onClose={close} dock dismissable={!editing} cardClassName="min-h-[40vh]">
       <div className="flex items-center justify-between px-4 pb-2 pt-3">
         <span className="flex min-w-0 items-center gap-1.5 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
           <CalendarClock size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
           <span className="truncate">{title}</span>
+          {!editing && anyRunning && <BrandSpinner size={13} />}
         </span>
         <div className="flex items-center gap-1">
           <button onClick={close} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }}>
