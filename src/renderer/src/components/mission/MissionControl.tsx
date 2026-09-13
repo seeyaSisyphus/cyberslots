@@ -1,7 +1,7 @@
 /**
  * MissionControl — One-Man Army 看板（无活动会话时的首页）。
  * 三列看板（执行中 / 等待指令 / 最近完成）+ 搜索
- * + 赛马泳道 + cron 任务条 + 键盘流（j/k/Enter/a，/ 聚焦搜索）。
+ * + 赛马泳道 + cron 任务条 + 键盘流（j/k/Enter/a/s，/ 聚焦搜索）。
  * 所有卡面操作都不必切入会话；纯增量渲染，不触碰消息持久化路径。
  */
 
@@ -263,6 +263,12 @@ export default function MissionControl(): JSX.Element {
         }
         const req = findPendingRequest(useChatStore.getState().ui[item.id]?.messages);
         if (req) void useChatStore.getState().answerPermissionTo(item.id, req.requestId, defaultAllowOption(req));
+      } else if (e.key === 's' && idx >= 0) {
+        const item = flat[idx]!;
+        if (item.kind === 'session') {
+          e.preventDefault();
+          window.dispatchEvent(new CustomEvent('mc:steer', { detail: { sessionId: item.id } }));
+        }
       }
     };
     window.addEventListener('keydown', onKey);

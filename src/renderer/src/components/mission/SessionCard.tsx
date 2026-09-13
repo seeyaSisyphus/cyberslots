@@ -232,6 +232,15 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   }, [selected]);
 
   useEffect(() => () => clearTimeout(tipTimer.current), []);
+  useEffect(() => {
+    const onSteer = (e: Event): void => {
+      const ce = e as CustomEvent<{ sessionId: string }>;
+      if (ce.detail?.sessionId === meta.id) setSteerOpen(true);
+    };
+    window.addEventListener('mc:steer', onSteer);
+    return () => window.removeEventListener('mc:steer', onSteer);
+  }, [meta.id]);
+
 
   const messages = ui?.messages;
   const pending = useMemo(() => findPendingRequest(messages), [messages]);
@@ -281,6 +290,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     const text = steerText.trim();
     if (!text) return;
     setSteerText('');
+    setSteerOpen(false);
     const result = await useChatStore.getState().steerLive(meta.id, text);
     showTip(result === 'steered' ? t('mcSteered') : result === 'queued' ? t('mcQueuedTip') : t('mcSentTip'));
   };
@@ -323,7 +333,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         cs.selectSession(meta.id);
         cs.requestSidebarReveal(meta.id);
       }}
-      className={`group cursor-pointer rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
+      className={`group relative cursor-pointer rounded-xl border bg-bg-panel p-3 transition-all duration-200 hover:bg-bg-hover hover:shadow-md ${selected ? 'border-accent shadow-md ring-1 ring-accent/40' : 'border-line'
         }`}
     >
       {/* 头行：引擎 + 标题 + 状态 + 时间 */}
@@ -331,24 +341,73 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
         {meta.unread && !meta.interrupted && <Tip content={t('unreadOnly')}><span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" /></Tip>}
-        <span className={`flex shrink-0 items-center gap-1 text-[11px] ${style.text}`}>
-          {/* 状态图标与左侧会话列表保持一致：执行中/后台挂起=品牌三星动效，
-              等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
-          {bgRunning ? (
-            <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
-          ) : !meta.interrupted && meta.status === 'awaiting' ? (
-            <CircleHelp size={13} className="shrink-0 animate-pulse" />
-          ) : !meta.interrupted && busyUi ? (
-            <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
-          ) : (
-            <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
-          )}
-          {statusLabel}
-        </span>
-        {/* done 列显示完成时刻（与列排序键一致），其余列显示最近活动。 */}
-        <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">
-          {timeAgo(column === 'done' ? (meta.completedAt ?? meta.updatedAt) : meta.updatedAt, lang)}
-        </span>
+        {/* 常规态右侧：状态指示 + 相对时间（hover/打开追加时淡出让位给操作胶囊） */}
+        <div
+          className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${
+            steerOpen ? 'opacity-0' : 'group-hover:opacity-0 group-focus-within:opacity-0'
+          }`}
+        >
+          <span className={`flex shrink-0 items-center gap-1 text-[11px] ${style.text}`}>
+            {/* 状态图标与左侧会话列表保持一致：执行中/后台挂起=品牌三星动效，
+                等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
+            {bgRunning ? (
+              <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
+            ) : !meta.interrupted && meta.status === 'awaiting' ? (
+              <CircleHelp size={13} className="shrink-0 animate-pulse" />
+            ) : !meta.interrupted && busyUi ? (
+              <BrandSpinner size={12} color="var(--accent)" className="shrink-0" />
+            ) : (
+              <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} />
+            )}
+            {statusLabel}
+          </span>
+          {/* done 列显示完成时刻（与列排序键一致），其余列显示最近活动。 */}
+          <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">
+            {timeAgo(column === 'done' ? (meta.completedAt ?? meta.updatedAt) : meta.updatedAt, lang)}
+          </span>
+        </div>
+      </div>
+
+      {/* 操作行：右上角悬浮胶囊，hover 时平滑淡入置换，平时不占卡片高度 */}
+      <div
+        className={`absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg border border-line/60 bg-bg-panel/95 p-0.5 shadow-sm backdrop-blur-sm transition-opacity duration-150 ${
+          steerOpen
+            ? 'opacity-100'
+            : 'pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100'
+        }`}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <Tip content={t('mcSteerTitle')}>
+          <button
+            onClick={() => setSteerOpen((v) => !v)}
+            className={`flex h-6 w-6 items-center justify-center rounded-md transition ${
+              steerOpen ? 'bg-accent/15 text-accent' : 'text-ink-faint hover:bg-bg-hover hover:text-ink'
+            }`}
+          >
+            <MessageSquarePlus size={13} />
+          </button>
+        </Tip>
+        {live && (
+          <Tip content={cancelling ? t('stopping') : t('mcStop')}>
+            <button
+              disabled={cancelling}
+              onClick={() => void useChatStore.getState().cancelSession(meta.id)}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
+            >
+              {cancelling ? <BrandSpinner size={12} color="var(--accent)" /> : <Square size={12} />}
+            </button>
+          </Tip>
+        )}
+        {(meta.unread || meta.interrupted) && (
+          <Tip content={t('mcMarkRead')}>
+            <button
+              onClick={() => void useChatStore.getState().markSessionRead(meta.id)}
+              className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ListChecks size={13} />
+            </button>
+          </Tip>
+        )}
       </div>
 
       {/* 归属行：workspace/project 小字标识（弱化一档墨色，truncate 截断，hover 见全路径）。
@@ -541,41 +600,6 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         </button>
       )}
 
-      {/* 操作行：hover 浮现，不干扰浏览 */}
-      <div
-        className="mt-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover:opacity-100 group-focus-within:opacity-100"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <Tip content={t('mcSteerTitle')}>
-          <button
-            onClick={() => setSteerOpen((v) => !v)}
-            className={`rounded-md p-1 transition hover:bg-bg-hover ${steerOpen ? 'text-accent' : 'text-ink-faint hover:text-ink'}`}
-          >
-            <MessageSquarePlus size={13} />
-          </button>
-        </Tip>
-        {live && (
-          <Tip content={cancelling ? t('stopping') : t('mcStop')}>
-            <button
-              disabled={cancelling}
-              onClick={() => void useChatStore.getState().cancelSession(meta.id)}
-              className="rounded-md p-1 text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
-            >
-              {cancelling ? <BrandSpinner size={12} color="var(--accent)" /> : <Square size={12} />}
-            </button>
-          </Tip>
-        )}
-        {(meta.unread || meta.interrupted) && (
-          <Tip content={t('mcMarkRead')}>
-            <button
-              onClick={() => void useChatStore.getState().markSessionRead(meta.id)}
-              className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-            >
-              <ListChecks size={13} />
-            </button>
-          </Tip>
-        )}
-      </div>
     </div>
   );
 }
