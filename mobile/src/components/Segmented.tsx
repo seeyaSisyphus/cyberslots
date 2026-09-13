@@ -52,7 +52,7 @@ export function Segmented({
     >
       {pill && (
         <div
-          className={`pointer-events-none absolute ${innerRadiusCls} bg-bg transition-all duration-200 ease-out`}
+          className={`pointer-events-none absolute ${innerRadiusCls} bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]`}
           style={{
             left: pill.left,
             top: pill.top,

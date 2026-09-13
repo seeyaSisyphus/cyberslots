@@ -1122,12 +1122,12 @@ body {
 }
 
 .view-enter {
-  animation: view-swap 220ms ease-out;
+  animation: view-swap 240ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* 大标题随 tab 切换的换字过渡 */
 .title-swap {
-  animation: view-swap 200ms ease-out;
+  animation: view-swap 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 /* FAB：进场弹性冒出（back-out 过冲），离场缩回淡出 */

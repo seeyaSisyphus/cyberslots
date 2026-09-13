@@ -198,7 +198,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           编辑草稿、折叠、滚动状态都不会因为切换 files↔changes 而丢失。 */}
       {openFile && (
         <aside
-          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel`}
+          className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg-panel`}
           style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
         >
           <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFile.line} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
@@ -206,7 +206,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
       )}
       {openDiff && (
         <aside
-          className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 animate-[sheet-in_.15s_ease-out] flex-col border-r border-line bg-bg-panel`}
+          className={`${tab === 'changes' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg-panel`}
           style={tab === 'changes' ? { width: effectivePreviewWidth } : undefined}
         >
           <DiffView

@@ -1068,7 +1068,7 @@ function DockReveal({ open, children }: { open: boolean; children: React.ReactNo
       style={{
         gridTemplateColumns: expanded ? 'minmax(0, 1fr)' : 'minmax(0, 0fr)',
         gridTemplateRows: 'minmax(0, 1fr)',
-        transition: 'grid-template-columns 220ms ease-out',
+        transition: 'grid-template-columns 280ms cubic-bezier(0.32, 0.72, 0, 1)',
       }}
       onTransitionEnd={(e) => {
         if (e.propertyName === 'grid-template-columns' && !open) setMounted(false);

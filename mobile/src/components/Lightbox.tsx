@@ -562,20 +562,20 @@ export function Lightbox({
 
     if (shouldClose) {
       if (containerRef.current) {
-        containerRef.current.style.transition = 'background-color 160ms ease-out';
+        containerRef.current.style.transition = 'background-color 200ms cubic-bezier(0.32, 0.72, 0, 1)';
         containerRef.current.style.backgroundColor = 'rgba(0, 0, 0, 0)';
       }
       if (imgRef.current) {
-        imgRef.current.style.transition = 'transform 160ms ease-out, opacity 160ms ease-out';
+        imgRef.current.style.transition = 'transform 200ms cubic-bezier(0.32, 0.72, 0, 1), opacity 180ms ease-out';
         imgRef.current.style.transform = `translate3d(${(dx * 0.35).toFixed(1)}px, ${(dy + 180).toFixed(1)}px, 0) scale(0.6)`;
         imgRef.current.style.opacity = '0';
       }
       if (btnRef.current) {
-        btnRef.current.style.transition = 'opacity 160ms ease-out';
+        btnRef.current.style.transition = 'opacity 180ms ease-out';
         btnRef.current.style.opacity = '0';
       }
       if (navRef.current) {
-        navRef.current.style.transition = 'opacity 160ms ease-out';
+        navRef.current.style.transition = 'opacity 180ms ease-out';
         navRef.current.style.opacity = '0';
       }
       onClose();

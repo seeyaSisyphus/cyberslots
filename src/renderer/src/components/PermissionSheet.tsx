@@ -227,7 +227,7 @@ function QuestionCard({
         <MessageCircleQuestion size={12.5} />
         {t('modelQuestion')}
       </div>
-      <div className="animate-[sheet-in_.18s_ease-out] rounded-2xl border border-line bg-bg-panel shadow-lg">
+      <div className="sheet-in rounded-2xl border border-line bg-bg-panel shadow-lg">
         {/* 头部：问题标题 + 回上一题（多问流程）+ 分页器 + 收起 + 关闭（取消提问） */}
         <div className="flex items-start gap-2 px-4 pb-2 pt-3.5">
           <div className="min-w-0 flex-1 text-[14px] font-semibold leading-snug">{msg.question}</div>
@@ -401,7 +401,7 @@ function ApprovalCard({
   }, [msg.requestId, msg.body, msg.title, msg.planReview, msg.origin, isAiMode]);
 
   return (
-    <div className="animate-[sheet-in_.18s_ease-out] rounded-2xl border border-line bg-bg-input shadow-lg">
+    <div className="sheet-in rounded-2xl border border-line bg-bg-input shadow-lg">
       <div className="flex items-center gap-2.5 px-4 pb-1 pt-3">
         <span className="flex h-7 w-7 items-center justify-center rounded-full bg-warn/15 text-warn">
           <KeyRound size={15} />

@@ -200,11 +200,12 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
   - 全屏覆盖层：`overlay-slide-in` / `overlay-slide-out`（右侧滑入 + 淡入，280ms）
   - 模态弹窗本体：`modal-scale-in` / `modal-scale-out`（中心缩放 + 轻浮，200ms）
   - 模态弹窗遮罩：`overlay-fade-in` / `overlay-fade-out`（纯淡入淡出，200ms）
-  - 侧栏分组折叠/展开：`group-collapse` + `.expanded`（CSS grid-template-rows 0fr↔1fr，200ms）
+  - 侧栏分组折叠/展开：`group-collapse` + `.expanded`（CSS grid-template-rows 0fr↔1fr，240ms，`cubic-bezier(0.32,0.72,0,1)`）
   - 主视图淡入：`view-enter`（淡入 + 轻微上浮，220ms）
   - 下拉弹出菜单：`pop-in` / `pop-out`（缩放弹入弹出，160ms，配合 `useMenuAnimation`）
   - RightDock tab 条开合：`tab-in` / `tab-out`（右滑入/滑出，160ms）
-  - RightDock 内容面板切换：`panel-in`（右侧滑入 + 淡入，220ms）
+  - RightDock 内容面板切换：`panel-in`（右侧滑入 + 淡入，240ms，`cubic-bezier(0.32,0.72,0,1)`）
+  - RightDock 展开/收合：`DockReveal`（CSS grid-template-columns 0fr↔1fr，280ms，`cubic-bezier(0.32,0.72,0,1)` + 外层 `justify-end` 轨道右对齐）
 
 ### 用法模式
 
@@ -290,7 +291,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 - **禁止硬切**：新增任何全屏覆盖层或模态弹窗时，必须使用 `useOverlayTransition` + 对应 CSS 动画类。直接 `if (!open) return null` 无过渡的写法会被 review 打回。
 - **时长同步**：CSS keyframes 时长必须与 hook 的 `OVERLAY_DURATION`（280ms）/ `MODAL_DURATION`（200ms）保持一致。修改任一处时必须同步另一处。
 - **离场期 pointer-events**：离场动画期间 CSS 类已自带 `pointer-events: none`（`overlay-slide-out` / `modal-scale-out` / `overlay-fade-out`），不要重复添加。
-- **缓动曲线**：全屏滑入用 `cubic-bezier(0.32, 0.72, 0, 1)`（与侧栏滑动同曲线），模态弹入用同一曲线，弹出用 `ease-in`。不要用 `linear` 或 `ease`。
+- **缓动曲线**：全屏滑入用 `cubic-bezier(0.32, 0.72, 0, 1)`（与侧栏滑动同曲线），模态弹入用同一曲线，弹出用 `ease-in`。结构性位移与大面板开合（DockReveal / group-collapse / panel-in / sheet-dock / Segmented 胶囊）一律采用平滑减速贝塞尔曲线（`cubic-bezier(0.32, 0.72, 0, 1)` 或移动端 Decelerate `cubic-bezier(0.22, 1, 0.36, 1)`），严禁使用末端缺乏阻尼刹车的裸 `ease-out` 或线性动画。
 - **useLayoutEffect 红线**：`useOverlayTransition` / `useMenuAnimation` 的状态翻转**必须保持 `useLayoutEffect`（勿改回 `useEffect`）**——`useEffect` 在浏览器绘制后才跑，open→false 时派生值（`menuOpen=open||leaving` / `mounted=open||stage==='leaving'`）会先变 false 把浮层**硬切卸载一帧**、effect 再置 leaving 重挂载播离场动画——表现为「闪一下 + 离场动画根本没播」（pop-out/slide-out 每次都是先硬切消失再重挂载）。`useLayoutEffect` 绘制前同步跑、二次渲染合并进同一帧。改回 `useEffect` 会重新引入此 bug（实测踩坑）。
 - **动画只用 transform/opacity；will-change 只给离场类**：进场/常驻类（`view-enter` / `panel-in` / `tab-in` / `pop-in` 等）不再挂 `will-change`——它们常在动画结束后继续留在 DOM，常驻 `will-change: transform, opacity` 会让整棵子树停在 GPU 合成层，小号文字纹理化后丢失亚像素抗锯齿、表现为发虚（Windows 低 DPI 尤甚，2026-08-18 清晰度收口）。只有 `*-out` 离场类（动画结束即随 DOM 卸载）保留 will-change 防首帧掉帧。新增动画**只用 transform/opacity 两个 compositor 可处理属性**（不触发 layout/paint），禁止动画 layout 属性（margin/top/width/height 等；侧栏折叠的 `grid-template-rows` 是唯一例外，见下条）。
 - **group-collapse 禁 opacity（侧栏分组折叠）**：`.group-collapse` 容器**禁止加 opacity 过渡**——侧栏频繁重渲染（会话状态变更等 store 更新）时 `opacity 0→1` 过渡会被样式重算意外重播、分组内容闪烁；`grid-template-rows: 0fr` + 内层 `overflow:hidden` 已足够隐藏折叠内容。内层 `.group-collapse-inner` 已挂 `contain: layout style` 隔离 grid 过渡的重排范围，勿移除。
@@ -465,7 +466,8 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 132. **安全敏感凭据交互反馈与空态显式化契约（强制）**：桌面端与移动端涉及系统级安全敏感凭据（如远程控制 Host Secret、系统安全存储密钥、API Token）的展示与交互时，读取或轮换失败必须在界面提供明确可见的就地错误反馈，严禁仅打印控制台/日志导致用户点击静默无响应；当凭据未配置或不存在时，必须明确展示空态占位（如「未配置」），严禁使用掩码圆点（••••）伪造已有密钥假象；凭据未展开查看时必须前置提供重新生成或自愈入口，确保在读取故障时仍具备凭据重置与恢复通路；地址与敏感凭据输入框严禁使用具有实际指向性的示例占位符（placeholder），防止用户与真实配置产生认知混淆。
 133. **局域网内置中继端口自愈与父进程看门狗契约（强制）**：桌面端内置局域网中继（LanRelayService，固定端口 9190）启动子进程时必须注入 `RELAY_PARENT_PID` 环境变量，`relay.js` 启动 5 秒周期探活定时器（`process.kill(PARENT_PID, 0)`），主进程崩溃或强杀时子进程自行退出，严禁残留孤儿长期霸占端口；遭遇 EADDRINUSE 时必须经 `reclaimOrphanedRelay` 执行异步节流回收（每分钟最多 1 次），通过 PowerShell 区分孤儿进程（直接杀）、无渲染窗口僵尸实例（8 秒复探确认后连树强杀）与健康/外部进程（绝不误杀），随后退避重试自然接管。
 134. **侧栏会话成员谓词与展示集同源契约（强制）**：赛马角色会话（`raceId`）与 Sidechat 临时分支（`sidechat: true`）永远不入侧栏；分组管理（成员判定 `isSidebarMember` / 工作区移除守卫 `isLiveWorkspaceMember` / 项目移除守卫 `isLiveProjectMember` / 批量归档 / 空项目组常驻）以及快捷键导航序列（`orderedSessionIds`）必须与侧栏展示集严格同源，严禁将不入侧栏的隐藏会话计入组内活动成员导致工作区/项目永久无法从侧栏移除，严禁快捷键导航跳入侧栏不可见的会话。
-135. **总控台会话卡片操作栏悬浮置换与键盘流一键追加契约（强制）**：总控台（MissionControl）会话卡片快捷操作按钮（追加 Prompt、停止、标已读）必须作为右上角悬浮微胶囊绝对定位呈现，平时完全不占卡片垂直高度，hover 或打开弹窗时平滑淡入原位置换常规状态与时间文本，严禁在卡片底部堆叠独立操作行导致高度跳动（Zero Height Jitter）；卡片列表必须支持单键快捷流（j/k 导航、Enter 打开、a 归档、s 键直达追加提示词弹层 `mc:steer`），状态指示器必须与侧栏规范完全同构。
-136. **轻量详情卡锁定常驻与外部点击关闭契约（强制）**：会话顶栏用量等轻量详情卡（SessionUsageChip）在 hover 或自动弹出展开态下点击触发器，必须升级为锁定常驻（`pinned = true`），处于锁定态时移出鼠标严禁调度自动关闭定时器；外部点击关闭优先采用 document 捕获阶段 pointerdown 坐标命中测试，避免使用全屏阻断遮罩影响底层正文或控件交互；Esc 键、切会话或再次点击触发器原子释放锁定并关闭。
+135. **总控台会话卡片操作栏悬浮置换与键盘流一键追加契约（强制）**：总控台（MissionControl）会话卡片快捷操作按钮（追加 Prompt、停止、标已读）必须作为右上角悬浮微胶囊绝对定位呈现，平时完全不占卡片垂直高度，hover 或打开弹窗时平滑淡入原位置换常规状态与时间文本，严禁在卡片底部堆叠独立操作行导致高度跳动（Zero Height Jitter）或常驻空白占位；追加指令输入完成后回车发送自动收起并恢复紧凑排版；卡片列表必须支持单键快捷流（j/k 导航、Enter 打开、a 归档、s 键直达追加提示词弹层 `mc:steer`），状态指示器必须与侧栏规范完全同构。
+136. **轻量详情卡锁定常驻与外部点击关闭契约（强制）**：会话顶栏用量等轻量详情卡（SessionUsageChip）在 hover 或自动弹出展开态下点击触发器，必须升级为锁定常驻（`pinned = true`），处于锁定态时移出鼠标严禁调度自动关闭定时器；光标移入悬停定时器（如 180ms）抢跑与随后点击发生时序竞态时，点击必须统一收敛为升级常驻而非反向翻转关闭，根除先弹后关闪退缺陷；外部点击关闭优先采用 document 捕获阶段 pointerdown 坐标命中测试，避免使用全屏阻断遮罩影响底层正文或控件交互；Esc 键、切会话或再次点击触发器原子释放锁定并关闭。
 137. **移动端软键盘动态避让与盲区内核兜底契约（强制）**：移动端软键盘避让（`useKeyboardInset` / `KeyboardInsetSpacer`）必须以真实 `document.body.getBoundingClientRect().bottom` 与 `visualViewport` 差值测算实际遮挡，自动扣除页面滚动平移与安全区，严禁使用随视口缩小的 clientHeight 作为被减数；对不派发任何视口变化几何信号的边缘 Android 安装形态（盲区内核），在粗指针触屏设备且输入焦点位于屏幕下半区（>60%）时施加 700ms 探测保底（按 40% 屏高垫高并夹紧在 220~340px），一旦捕获真实视口缩小或平移立即让位精确值，失焦即刻归零。
 138. **输入框文件与目录胶囊多处引用与去重拦截放开契约（强制）**：输入框（`ChipInput`）在插入文件/文件夹魔法贴胶囊（`insertFileChip`）与粘贴还原（`restoreChip`）时，严禁施加「同路径已存在即阻断」或「重复粘贴降级纯文本」的人为单路径去重限制；用户正文中多处引用同一文件或文件夹属合法多段引用场景，气泡渲染（`splitChipMarkers`）与还原序列（`setSegments`）按 DOM 标记与下标一一映射；图片附件去重策略保持独立，严禁将图片缩略图防重逻辑误泛化至行内富文本胶囊。
+139. **全端动效平滑缓动曲线与 DockReveal 轨道右对齐锁死契约（强制）**：右侧面板开合过渡容器（`DockReveal`）外层 Grid 容器必须声明 `justify-end`（`justify-content: flex-end`）且内层挂载 `overflow-clip`，杜绝外层缺省导致轨道在 `0fr↔1fr` 插值期间因默认 `start` 发生二次分数缩放引发右边缘向左抽搐与双向收拢假象；全端所有结构性位移、面板进退、高度伸缩与导航交互（`DockReveal` / `.group-collapse` / `.panel-in` / `.sheet-in` / `Segmented` 胶囊）一律统一为平滑减速贝塞尔曲线（`cubic-bezier(0.32, 0.72, 0, 1)` 或移动端 Decelerate `cubic-bezier(0.22, 1, 0.36, 1)`），严禁使用末端缺乏阻尼刹车的裸 `ease-out` 或线性动画。

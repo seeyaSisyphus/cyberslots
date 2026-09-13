@@ -300,7 +300,7 @@ export default function App(): JSX.Element {
             <div
               onMouseEnter={peekEnter}
               onMouseLeave={peekLeave}
-              className={`absolute bottom-0 left-0 top-0 z-30 shadow-2xl transition-[margin-left,opacity] duration-300 ease-out ${peek ? 'ml-0 opacity-100' : '-ml-64 opacity-0'
+              className={`absolute bottom-0 left-0 top-0 z-30 shadow-2xl transition-[margin-left,opacity] duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] ${peek ? 'ml-0 opacity-100' : '-ml-64 opacity-0'
                 }`}
             >
               <Sidebar overlay />

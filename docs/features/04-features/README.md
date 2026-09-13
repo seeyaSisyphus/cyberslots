@@ -1,4 +1,4 @@
-本章 204 个功能模块（编号至 4.211）已按模块拆分为独立文件：
+本章 206 个功能模块（编号至 4.213）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -204,3 +204,5 @@
 | 4.209 移动端软键盘动态避让内核盲区保底与布局底盒差值测算（真实 body bottom 差值计算 · 无信号内核 40% 保守垫高兜底 · 失焦归零与精确让位 · 底部面板全量抬升） | [04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md](04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md) |
 | 4.210 双端 Codex 现代几何层级重塑 · 同心圆环律与垂直贯穿对齐 · 文本输入呼吸安全区 · 贴底抽屉 20px 黄金圆角 · 移动端未安装引擎过滤 | [04-210-codex-style-geometry-hierarchy-and-alignment-parity.md](04-210-codex-style-geometry-hierarchy-and-alignment-parity.md) |
 | 4.211 输入框文件与目录魔法贴同路径多胶囊支持 · 消除人为去重限制 · 粘贴结构化还原与发送标记对齐 | [04-211-composer-multi-chip-same-path.md](04-211-composer-multi-chip-same-path.md) |
+| 4.212 右侧面板 DockReveal 轨道右对齐锁死与全端动效平滑缓动曲线统一（根除收合向左倒吸抽搐与双向收拢假象 · 侧栏分组折叠 240ms cubic-bezier 升级 · 移动端 Tab 药丸与页面切换缓动对齐 · 契约 139） | [04-212-dock-reveal-grid-alignment-and-cross-platform-motion-easing.md](04-212-dock-reveal-grid-alignment-and-cross-platform-motion-easing.md) |
+| 4.213 屏幕边缘发光指示（ControlGlow）范围配置化（分控制源控制 · browser/computer use 执行可见性提示分级 · 4 档偏好切换 · 设置持久化与首帧未回流安全兜底） | [04-213-control-glow-scope-configuration.md](04-213-control-glow-scope-configuration.md) |
