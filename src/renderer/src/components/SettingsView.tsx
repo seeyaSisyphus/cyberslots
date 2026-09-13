@@ -2278,8 +2278,18 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
 /** 数据目录卡 — 自定义 userData 落盘位置。选目录后弹确认框：「迁移数据并重启」
  *  （主进程全量复制，跳过 Chromium 缓存）或「仅切换」写指针；指针写入后重启生效，
  *  目录不存在时主进程会在下次启动自动创建。
- *  迁移弹窗三态：confirm（选择）→ migrating（不可关闭，进度条 + 总百分比）→
- *  done（复制完成、指针已写，选删/留原目录后重启）。 */
+ *  迁移弹窗四态：checking（目标预检中：可写性 + 剩余空间比对，先亮窗再回填）→
+ *  confirm（选择）→ migrating（不可关闭，进度条 + 总百分比）→ done（复制完成、
+ *  指针已写，选删/留原目录后重启）。 */
+
+/** 剥掉 ipcRenderer.invoke 的错误包装前缀（Error invoking remote method '<channel>':
+ *  Error: …），只把主进程的真实原因交给用户，避免界面贴一串技术噪声。 */
+function stripIpcError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
+  return (m?.[1] || raw).trim();
+}
+
 function DataDirCard(): JSX.Element {
   const t = useT();
   const [current, setCurrent] = useState<string | null>(null);
@@ -2290,6 +2300,10 @@ function DataDirCard(): JSX.Element {
   const [migInfo, setMigInfo] = useState<DataDirInspect | null>(null);
   const [migrating, setMigrating] = useState(false);
   const [migFailed, setMigFailed] = useState(false);
+  const [migErrorMsg, setMigErrorMsg] = useState<string | null>(null);
+  // 预检失败（inspect IPC 异常）：复制根本没开始，不能复用「迁移失败，已保持原
+  //  目录」的总结，单独一条提示 + 真实原因。
+  const [migPreflightErr, setMigPreflightErr] = useState<string | null>(null);
   const [migProgress, setMigProgress] = useState<DataDirMigrateProgress | null>(null);
   // 前置检查不通过的业务提示（有任务进行中）；与 migFailed（IPC 异常）分开呈现。
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
@@ -2300,8 +2314,15 @@ function DataDirCard(): JSX.Element {
   const [removeFail, setRemoveFail] = useState(false);
   const modalOpen = migPath !== null || migDone !== null;
   const { mounted, stage } = useOverlayTransition(modalOpen, MOTION_MODAL);
+  // 预检请求序号：目标目录预扫（逐层统计，GB 级目录可达数秒）期间弹窗先亮着，
+  // 用户换目录/关窗时序号自增 → 在途结果作废，杜绝慢扫描回来重新点亮弹窗。
+  const migSeq = useRef(0);
+  const closeModal = (): void => {
+    migSeq.current += 1;
+    setMigPath(null);
+  };
   useEscClose(modalOpen, () => {
-    if (!migrating && !migDone) setMigPath(null);
+    if (!migrating && !migDone) closeModal();
   });
   useEffect(() => {
     void window.cyberslots.dataDirGet().then(setCurrent).catch(() => undefined);
@@ -2319,18 +2340,29 @@ function DataDirCard(): JSX.Element {
     }
   };
   const beginSwitch = async (path: string): Promise<void> => {
+    const seq = (migSeq.current += 1);
+    // 先亮弹窗（migInfo=null = 预检中）再等主进程预扫：目标目录统计期间界面必须
+    // 有反馈，否则点完选目录后到弹窗出现之间的静默期像卡死。
+    setMigPath(path);
+    setMigInfo(null);
+    setMigFailed(false);
+    setMigErrorMsg(null);
+    setMigPreflightErr(null);
+    setBusyMsg(null);
     try {
       const info = await window.cyberslots.dataDirInspect(path);
+      if (seq !== migSeq.current) return;
       // 目标即当前目录：无数据可迁，直接写指针（用于撤销未重启的 pending 变更）。
       if (info.isCurrent) {
+        setMigPath(null);
         void apply(path);
         return;
       }
       setMigInfo(info);
-      setMigPath(path);
-      setMigFailed(false);
-    } catch {
-      /* 主进程已记日志 */
+    } catch (err) {
+      if (seq !== migSeq.current) return;
+      // 预检本身失败（IPC 异常）：就地给真实原因，不留空弹窗、也不放行迁移。
+      setMigPreflightErr(stripIpcError(err));
     }
   };
   const migrate = async (): Promise<void> => {
@@ -2338,6 +2370,8 @@ function DataDirCard(): JSX.Element {
     const path = migPath;
     setMigrating(true);
     setMigFailed(false);
+    setMigErrorMsg(null);
+    setBusyMsg(null);
     setMigProgress(null);
     // 前置闸口：主进程拒绝（运行中会话/赛马/定时任务）→ 弹窗内提示，不进入复制。
     try {
@@ -2363,8 +2397,9 @@ function DataDirCard(): JSX.Element {
       // 复制完成、指针已写：切换到 done 态（删除/保留原目录二选一后重启）。
       setMigDone({ target: res.target, sourceDir: res.sourceDir, beaconAtSource: res.beaconAtSource });
       return;
-    } catch {
+    } catch (err) {
       setMigFailed(true);
+      setMigErrorMsg(stripIpcError(err));
     } finally {
       offProgress();
       setMigrating(false);
@@ -2398,7 +2433,7 @@ function DataDirCard(): JSX.Element {
   const switchOnly = (): void => {
     if (migPath === null || migrating) return;
     const path = migPath;
-    setMigPath(null);
+    closeModal();
     void apply(path);
   };
   const changed = !!pending && pending !== current;
@@ -2490,7 +2525,7 @@ function DataDirCard(): JSX.Element {
                   </span>
                   {/* 迁移进行中不可关闭 —— 关窗不中止主进程复制，半途而废毫无收益 */}
                   {!migrating && (
-                    <button onClick={() => setMigPath(null)} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+                    <button onClick={closeModal} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
                       <X size={16} />
                     </button>
                   )}
@@ -2505,15 +2540,44 @@ function DataDirCard(): JSX.Element {
                   </div>
                   <div className="flex items-baseline gap-2">
                     <span className="shrink-0 text-[11px] text-ink-faint">{t('dataDirModalTarget')}</span>
-                    <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={migInfo?.target ?? ''}>
-                      {migInfo?.target}
+                    <span className="min-w-0 truncate font-mono text-[10.5px] text-ink-soft" title={migInfo?.target ?? migPath ?? ''}>
+                      {migInfo?.target || migPath || '…'}
                     </span>
                   </div>
                 </div>
+                {migInfo === null && !migPreflightErr && (
+                  <div className="mt-2 flex items-center gap-1.5 text-[11px] leading-5 text-ink-soft">
+                    <BrandSpinner size={12} color="var(--accent)" />
+                    {t('dataDirChecking')}
+                  </div>
+                )}
+                {migPreflightErr && (
+                  <div className="mt-2 text-[11px] leading-5 text-err">
+                    <div>{t('dataDirPreflightFail')}</div>
+                    <div className="mt-0.5 break-all font-mono text-[10.5px] text-err/90">{migPreflightErr}</div>
+                  </div>
+                )}
                 {migInfo?.nonEmpty && !migrating && <div className="mt-2 text-[11px] leading-5 text-warn">{t('dataDirModalNonEmpty')}</div>}
-                {migFailed && <div className="mt-2 text-[11px] leading-5 text-err">{t('dataDirMigrateFail')}</div>}
+                {migInfo?.writeError && !migrating && (
+                  <div className="mt-2 text-[11px] leading-5 text-err">
+                    {t('dataDirModalWriteErr')}（{migInfo.writeError}）
+                  </div>
+                )}
+                {migInfo?.insufficientSpace && !migrating && (
+                  <div className="mt-2 text-[11px] leading-5 text-err">
+                    {t('dataDirModalSpaceErr', {
+                      free: (migInfo.freeBytes ? migInfo.freeBytes / (1024 * 1024 * 1024) : 0).toFixed(1),
+                      req: (migInfo.requiredBytes / (1024 * 1024 * 1024)).toFixed(1),
+                    })}
+                  </div>
+                )}
+                {migFailed && (
+                  <div className="mt-2 text-[11px] leading-5 text-err">
+                    <div>{t('dataDirMigrateFail')}</div>
+                    {migErrorMsg && <div className="mt-0.5 break-all font-mono text-[10.5px] text-err/90">{migErrorMsg}</div>}
+                  </div>
+                )}
                 {busyMsg && !migrating && <div className="mt-2 text-[11px] leading-5 text-warn">{busyMsg}</div>}
-
                 {migrating ? (
                   /* 迁移中：进度条 + 百分比 + 活性行。percent=null（预扫失败）→ 不定进度动画。 */
                   <div className="mt-4">
@@ -2551,7 +2615,7 @@ function DataDirCard(): JSX.Element {
                   <div className="mt-4 space-y-1.5">
                     <button
                       onClick={() => void migrate()}
-                      disabled={migrating}
+                      disabled={migrating || migInfo === null || migInfo.writable === false || migInfo.insufficientSpace}
                       className="flex w-full items-center gap-2 rounded-lg border border-line px-3 py-2 text-left transition hover:border-accent hover:bg-bg-hover disabled:opacity-50"
                     >
                       <FolderInput size={13} className="shrink-0 self-center text-accent" />
@@ -2577,7 +2641,7 @@ function DataDirCard(): JSX.Element {
                 {!migrating && (
                   <div className="mt-4 flex items-center justify-end">
                     <button
-                      onClick={() => setMigPath(null)}
+                      onClick={closeModal}
                       className="rounded-lg border border-line px-3 py-1.5 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
                     >
                       {t('cancel')}

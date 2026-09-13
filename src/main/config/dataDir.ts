@@ -15,11 +15,12 @@
 
 import { app, shell } from 'electron';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
-import { cp, readdir, stat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, normalize, relative } from 'node:path';
+import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path';
 
 import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } from '@shared/ipc';
 import { dirSize } from '../fs/dirSize';
+import { L } from '../i18n';
 import { log } from '../log/logger';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
@@ -180,7 +181,31 @@ const MIGRATE_SKIP = new Set([
   'data-path.json',
 ]);
 
-/** 预览迁移目标（供渲染层弹窗展示路径与非空警告）。path '' = 默认目录。 */
+/** 测试目标目录是否可写（尝试在目标目录写入并删除一个微型探针文件）。 */
+async function checkWritable(target: string): Promise<{ writable: boolean; error?: string }> {
+  try {
+    mkdirSync(target, { recursive: true });
+    const probe = join(target, `.migrate-perm-test-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`);
+    await writeFile(probe, '');
+    await unlink(probe);
+    return { writable: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return { writable: false, error: msg };
+  }
+}
+
+/** 获取目标路径所在驱动器的可用空间（字节）。 */
+async function checkDiskSpace(target: string): Promise<{ freeBytes: number | null }> {
+  try {
+    const s = await statfs(target);
+    return { freeBytes: s.bavail * s.bsize };
+  } catch {
+    return { freeBytes: null };
+  }
+}
+
+/** 预览迁移目标（供渲染层弹窗展示路径与空间/权限前置健康检查）。path '' = 默认目录。 */
 export async function inspectDataDir(path: string): Promise<DataDirInspect> {
   const target = normalize(path.trim() || defaultDataDir());
   const current = app.getPath('userData');
@@ -190,26 +215,49 @@ export async function inspectDataDir(path: string): Promise<DataDirInspect> {
   } catch {
     /* 目标不存在 → 空 */
   }
-  return { target, isCurrent: target === current, nonEmpty };
+
+  const { writable, error: writeError } = await checkWritable(target);
+
+  let requiredBytes = 0;
+  try {
+    const entries = await readdir(current, { withFileTypes: true });
+    const copyable = entries.filter((e) => !MIGRATE_SKIP.has(e.name));
+    requiredBytes = await prescanBytes(copyable, current);
+  } catch {
+    /* 预扫失败按 0 */
+  }
+
+  const { freeBytes } = await checkDiskSpace(target);
+  const insufficientSpace = freeBytes !== null && requiredBytes > 0 && freeBytes < requiredBytes;
+
+  return { target, isCurrent: target === current, nonEmpty, writable, writeError, freeBytes, requiredBytes, insufficientSpace };
 }
 
 /** 进度推送节流间隔（ms）——大目录复制期间 cp filter 逐条回调，
  *  不节流会把 IPC 通道刷爆。 */
 const PROGRESS_THROTTLE_MS = 120;
 
-/** 复制前预扫当前 userData 字节数（用于总进度百分比）。
+/** 复制前预扫当前 userData 字节数（用于总进度百分比 + 目标空间充足性）。
+ *  口径必须与复制阶段严格一致：跳过 node_modules（cp filter 排除的依赖目录）
+ *  与符号链接/junction（只复制链接本身、不穿透目标），否则空间闸口会虚高误拦。
  *  扫描失败按 0 返回 —— percent 退化为 null（不定进度），复制照常。 */
 async function prescanBytes(entries: { name: string; isDirectory(): boolean }[], base: string): Promise<number> {
-  let total = 0;
-  await Promise.all(
+  // 逐条 await 求值后收集再求和 —— 严禁在并发回调里写 `total += await …`：
+  //  复合赋值先读后写，读与写之间隔着 await 挂起点，并发兄弟会彼此覆盖
+  //  （实测 N 个条目只剩最后完成项的字节数），空间闸口与总进度都会严重失真。
+  const parts = await Promise.all(
     entries.map(async (e) => {
       try {
-        total += e.isDirectory() ? await dirSize(join(base, e.name)) : (await stat(join(base, e.name))).size;
+        return e.isDirectory()
+          ? await dirSize(join(base, e.name), { skipNodeModules: true })
+          : (await stat(join(base, e.name))).size;
       } catch {
-        /* 单点失败按 0 —— 概率极低（readdir 刚成功），总量略小无害 */
+        return 0; /* 单点失败按 0 —— 概率极低（readdir 刚成功），总量略小无害 */
       }
     }),
   );
+  let total = 0;
+  for (const n of parts) total += n;
   return total;
 }
 
@@ -226,28 +274,41 @@ export async function migrateDataDir(
   const started = Date.now();
   const target = normalize(path.trim() || defaultDataDir());
   if (path.trim() && !isAbsolute(path.trim())) {
-    throw new Error(`data dir must be an absolute path: ${path}`);
+    throw new Error(L(`数据目录必须是绝对路径: ${path}`, `Data dir must be an absolute path: ${path}`));
   }
   const current = app.getPath('userData');
   if (target === current) {
-    throw new Error(`data dir migration target is the current directory: ${target}`);
+    throw new Error(L(`迁移目标就是当前数据目录: ${target}`, `Migration target is the current data directory: ${target}`));
   }
   // 嵌套拒绝：current↔target 互为祖先会让 cp 自我递归/覆盖源。
   const rel = relative(current, target);
   if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
-    throw new Error('data dir migration target must not be inside the current directory');
+    throw new Error(L('迁移目标不能位于当前数据目录内部', 'Migration target must not be inside the current data directory'));
   }
   const relBack = relative(target, current);
   if (relBack && !relBack.startsWith('..') && !isAbsolute(relBack)) {
-    throw new Error('data dir migration target must not contain the current directory');
+    throw new Error(L('迁移目标不能包含当前数据目录', 'Migration target must not contain the current data directory'));
+  }
+  // 前置检查 1：目标目录写权限
+  const { writable, error: writeError } = await checkWritable(target);
+  if (!writable) {
+    throw new Error(`${L('目标目录不可写入或无权限', 'Target directory is not writable')}: ${writeError ?? target}`);
   }
 
-  mkdirSync(target, { recursive: true });
   const entries = await readdir(current, { withFileTypes: true });
   // 预扫待复制条目字节数（跳过项不计）。GB 级目录秒级耗时，一次性成本。
   const copyable = entries.filter((e) => !MIGRATE_SKIP.has(e.name));
   const totalBytes = await prescanBytes(copyable, current);
   const hasBytes = totalBytes > 0;
+
+  // 前置检查 2：目标磁盘可用空间充足性
+  const { freeBytes } = await checkDiskSpace(target);
+  if (freeBytes !== null && hasBytes && freeBytes < totalBytes) {
+    const freeGb = (freeBytes / (1024 * 1024 * 1024)).toFixed(2);
+    const reqGb = (totalBytes / (1024 * 1024 * 1024)).toFixed(2);
+    throw new Error(L(`目标磁盘可用空间不足（剩余 ${freeGb} GB，需 ${reqGb} GB）`, `Insufficient disk space (${freeGb} GB free, ${reqGb} GB required)`));
+  }
+
   const skipped = entries.length - copyable.length;
   let copied = 0;
   let copiedBytes = 0;
@@ -265,31 +326,60 @@ export async function migrateDataDir(
       /* 进度回调异常不阻断复制 */
     }
   };
-  for (const e of copyable) {
-    emit(e.name, true);
-    // preserveTimestamps：vision 缓存按 path+size+mtime 指纹去重，
-    // 保留 mtime 避免迁移后整库重转写（白烧 API）。
-    await cp(join(current, e.name), join(target, e.name), {
-      recursive: true,
-      force: true,
-      preserveTimestamps: true,
-      // filter 逐条经过（目录+文件）：累计字节并节流推送，大目录期间证明活性。
-      filter: async (src) => {
-        items += 1;
-        try {
-          const s = await stat(src);
-          if (s.isFile()) copiedBytes += s.size;
-        } catch {
-          /* stat 失败不计数 */
-        }
-        emit(e.name);
-        return true;
-      },
-    });
-    copied += 1;
-    emit(e.name, true);
+
+  // 复制阶段：临时禁用 Electron ASAR 拦截。Electron 对任何含 `.asar` 的路径都
+  //  走归档分支（实测 33.x：非归档包路径直接抛 `Invalid package <path>`），
+  //  userData 内的检出目录常带 .asar 资源，不旁路必崩；finally 保证复原。
+  type ElectronProcess = NodeJS.Process & { noAsar?: boolean };
+  const ep = process as ElectronProcess;
+  const prevNoAsar = ep.noAsar;
+  ep.noAsar = true;
+  try {
+    for (const e of copyable) {
+      emit(e.name, true);
+      // preserveTimestamps：vision 缓存按 path+size+mtime 指纹去重，
+      // 保留 mtime 避免迁移后整库重转写（白烧 API）。
+      await cp(join(current, e.name), join(target, e.name), {
+        recursive: true,
+        force: true,
+        preserveTimestamps: true,
+        filter: async (src, dest) => {
+          // 1. 依赖目录 node_modules 绝不迁移（非业务数据，体积庞大且可能含损坏外链/ASAR）
+          if (basename(src) === 'node_modules') return false;
+
+          // 2. 符号链接安全处理（Windows 普通权限无法创建 symlink 时不致命阻断）
+          try {
+            const ls = await lstat(src);
+            if (ls.isSymbolicLink()) {
+              try {
+                const linkTarget = await readlink(src);
+                if (process.platform === 'win32') {
+                  const targetStat = await stat(linkTarget).catch(() => null);
+                  const type = targetStat?.isDirectory() ? 'junction' : 'file';
+                  await symlink(linkTarget, dest, type);
+                } else {
+                  await symlink(linkTarget, dest);
+                }
+              } catch (linkErr) {
+                log.warn('settings', 'skipped symlink during migration due to permissions', { src, dest }, linkErr);
+              }
+              return false;
+            }
+            if (ls.isFile()) copiedBytes += ls.size;
+          } catch {
+            /* 状态获取失败跳过 */
+          }
+          items += 1;
+          emit(e.name);
+          return true;
+        },
+      });
+      copied += 1;
+      emit(e.name, true);
+    }
+  } finally {
+    ep.noAsar = prevNoAsar;
   }
-  // 全部条目完成：百分比显式置 100（emit 内钳在 99 防止字节近似越过）。
   if (onProgress) {
     try {
       onProgress({ current: '', items, entries: copied, totalEntries: entries.length, percent: hasBytes ? 100 : null });

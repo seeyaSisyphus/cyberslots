@@ -689,6 +689,16 @@ export interface DataDirInspect {
   isCurrent: boolean;
   /** 目标目录已存在且非空（迁移会覆盖同名文件）。 */
   nonEmpty: boolean;
+  /** 目标路径是否具备写权限。 */
+  writable: boolean;
+  /** 不可写时的具体错误说明。 */
+  writeError?: string;
+  /** 目标驱动器剩余可用字节数（statfs 失败则为 null）。 */
+  freeBytes: number | null;
+  /** 待迁移源目录预估字节数。 */
+  requiredBytes: number;
+  /** 目标可用空间是否不足（freeBytes !== null 且 freeBytes < requiredBytes）。 */
+  insufficientSpace: boolean;
 }
 
 /** 数据目录迁移结果摘要（IPC 返回）。 */
