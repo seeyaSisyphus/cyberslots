@@ -44,7 +44,7 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
     expect(document.body.textContent).toContain('设置');
     expect(document.body.textContent).toContain('已归档会话');
     expect(document.body.textContent).toContain('450');
-    expect(document.body.textContent).toContain('定时任务');
+    expect(document.body.textContent).toContain('自动任务');
     expect(document.body.textContent).toContain('3');
     expect(document.body.textContent).toContain('用量');
 
@@ -59,9 +59,9 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
     expect(onClose).toHaveBeenCalled();
     expect(location.hash).toBe('#archive');
 
-    // 测试点击定时任务
+    // 测试点击自动任务
     const cronBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('定时任务'),
+      b.textContent?.includes('自动任务'),
     );
     expect(cronBtn).toBeDefined();
     await act(async () => {

@@ -409,7 +409,7 @@ export class CronService {
     const task = this.tasks.find((t) => t.id === id);
     if (!task) throw new Error(`unknown cron task: ${id}`);
     if (this.allBoundArchived(task)) {
-      throw new Error(L('已归档会话的定时任务已暂停，请先还原归档', 'Scheduled tasks for this archived chat are paused — restore the chat first'));
+      throw new Error(L('已归档会话的自动任务已暂停，请先还原归档', 'Automations for this archived chat are paused — restore the chat first'));
     }
     // 手动试跑不消耗一次性任务的计划（到点仍会触发），与重复任务语义一致。
     void this.run(task, { manual: true, onlySessionIds });
@@ -557,7 +557,7 @@ export class CronService {
       this.current(task).lastResult = 'error';
       log.error('cron', 'task failed', { taskId: task.id, name: task.name, ms: Date.now() - startTs }, err);
       if (this.settings.get().notifications.error) {
-        this.notify(L(`定时任务失败：${task.name}`, `Scheduled task failed: ${task.name}`), err instanceof Error ? err.message : String(err), runSessionId, 'error');
+        this.notify(L(`自动任务失败：${task.name}`, `Automation failed: ${task.name}`), err instanceof Error ? err.message : String(err), runSessionId, 'error');
       }
     } finally {
       this.running.delete(task.id);
@@ -999,10 +999,10 @@ export class CronService {
     const body = L(`${doneCount}/${total} 个目标成功`, `${doneCount}/${total} targets succeeded`);
     if (runRec.status === 'done') {
       if (this.settings.get().notifications.taskComplete) {
-        this.notify(L(`定时任务完成：${cur.name}`, `Scheduled task done: ${cur.name}`), body, cur.lastSessionId, 'cron');
+        this.notify(L(`自动任务完成：${cur.name}`, `Automation done: ${cur.name}`), body, cur.lastSessionId, 'cron');
       }
     } else if (this.settings.get().notifications.error) {
-      this.notify(L(`定时任务失败：${cur.name}`, `Scheduled task failed: ${cur.name}`), body, cur.lastSessionId, 'error');
+      this.notify(L(`自动任务失败：${cur.name}`, `Automation failed: ${cur.name}`), body, cur.lastSessionId, 'error');
     }
   }
 
@@ -1129,7 +1129,7 @@ export class CronService {
 
   private notifySuccess(task: CronTask, sessionId: string): void {
     if (this.settings.get().notifications.taskComplete) {
-      this.notify(L(`定时任务完成：${task.name}`, `Scheduled task done: ${task.name}`), L('点击查看该会话结果。', 'Click to open the result session.'), sessionId, 'cron');
+      this.notify(L(`自动任务完成：${task.name}`, `Automation done: ${task.name}`), L('点击查看该会话结果。', 'Click to open the result session.'), sessionId, 'cron');
     }
   }
 
@@ -1301,7 +1301,7 @@ export class CronService {
     for (const z of interrupted) {
       const task = this.tasks.find((t) => t.id === z.taskId);
       this.notify(
-        L(`定时任务被中断：${task?.name ?? z.taskId}`, `Scheduled task interrupted: ${task?.name ?? z.taskId}`),
+        L(`自动任务被中断：${task?.name ?? z.taskId}`, `Automation interrupted: ${task?.name ?? z.taskId}`),
         L(
           `程序退出时仍在运行：已完成 ${z.done}/${z.total}，其余 ${z.total - z.done} 项标记为中断。`,
           `App exited mid-run: ${z.done}/${z.total} done; the other ${z.total - z.done} were marked interrupted.`,
