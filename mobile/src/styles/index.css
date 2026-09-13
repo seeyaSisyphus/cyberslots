@@ -1419,6 +1419,16 @@ body {
   animation: page-push-in 280ms cubic-bezier(0.32, 0.72, 0, 1);
 }
 
+/* 会话页输入区键盘避让垫高：弹出 ease-out 减速入位、收起 ease-in 加速下落。
+   Android `interactive-widget=resizes-content` 下高度恒 0，不产生任何过渡开销。 */
+.keyboard-inset-in {
+  transition: height 160ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.keyboard-inset-out {
+  transition: height 140ms cubic-bezier(0.55, 0.06, 0.68, 0.19);
+}
+
 /* 底部导航条：滑入/滑出（随页面显隐，不再硬切） */
 @keyframes navbar-up {
   from {

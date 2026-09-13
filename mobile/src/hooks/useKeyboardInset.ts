@@ -9,8 +9,9 @@
  *   visualViewport 兜底 —— 遮挡 = 布局视口高 − 可视视口高 − 可视视口顶部偏移
  *   （浏览器为露出焦点平移页面时扣除偏移量，只补剩余被盖住的部分，不重复补偿）。
  *
- * 消费方式：底部弹层（Sheet / ModelSheet / FolderBrowser / WorkspaceSheet）把返回值
- * 加到卡片 marginBottom 上，把输入框与按钮完整抬到键盘上方。
+ * 消费方式：SessionPage 输入区底部用 KeyboardInsetSpacer 按返回值垫高 `height`，把输入条
+ * 与消息区一起抬到键盘上方；底部弹层（Sheet / ModelSheet / FolderBrowser /
+ * WorkspaceSheet）把返回值加到卡片 marginBottom 上，把输入框与按钮完整抬到键盘上方。
  */
 import { useLayoutEffect, useState } from 'react';
 
