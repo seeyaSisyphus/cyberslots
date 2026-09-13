@@ -61,6 +61,8 @@ export default function ScheduledView(): JSX.Element | null {
   const t = useT();
   const open = useChatStore((s) => s.cronOpen);
   const tasks = useChatStore((s) => s.cronTasks);
+  // 任一 run 在执行 → 列表态标题处挂进行态指示（编辑态标题属于具体任务，不混淆语义）。
+  const anyRunning = useChatStore((s) => s.cronRuns.some((r) => r.status === 'running'));
   const sessions = useChatStore((s) => s.sessions);
   const attachSessionId = useChatStore((s) => s.cronAttachSessionId);
   const listSessionId = useChatStore((s) => s.cronListSessionId);
@@ -224,6 +226,7 @@ export default function ScheduledView(): JSX.Element | null {
             ) : (
               t('scheduled')
             )}
+            {!editing && anyRunning && <BrandSpinner size={13} className="shrink-0" />}
           </span>
           <div className="flex items-center gap-1">
             <button onClick={close} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
