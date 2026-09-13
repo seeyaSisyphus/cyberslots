@@ -75,6 +75,27 @@ function archiveBlocked(meta: SessionMeta): boolean {
   return Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === meta.id && isRaceActive(g));
 }
 
+/** 侧栏成员谓词（唯一来源）：赛马角色会话（raceId）与 sidechat 临时分支永远不进
+ *  侧栏 —— 赛马寄生于宿主对话（🏇 入口查看），sidechat 只活在右侧 SideChatPanel。
+ *  分组管理（成员判定 / 批量归档 / 批量任务 / 移除守卫 / 空项目组常驻）必须与展示
+ *  口径同源：这些会话用户既看不见也归档不了，若被算作组内成员，工作区/项目会被
+ *  永久卡在「组内还有对话」而不能从侧栏移除。 */
+export function isSidebarMember(meta: SessionMeta): boolean {
+  return !meta.raceId && !meta.sidechat;
+}
+
+/** Workspace 组的「未归档侧栏成员」谓词：移除守卫与批量作用域同源。 */
+export function isLiveWorkspaceMember(meta: SessionMeta, workspaceId: string): boolean {
+  return isSidebarMember(meta) && !meta.archived && meta.workspaceId === workspaceId;
+}
+
+/** Project 组的「未归档侧栏成员」谓词：谓词与 groupSessions 项目分组同源
+ *  （inProject：worktree 会话归源仓库组；无 workspaceId 或其 workspaceId 不在
+ *  现有工作区集内（孤儿）才算本项目成员）。 */
+export function isLiveProjectMember(meta: SessionMeta, cwd: string, wsIds: Set<string>): boolean {
+  return isSidebarMember(meta) && !meta.archived && inProject(meta, cwd) && (!meta.workspaceId || !wsIds.has(meta.workspaceId));
+}
+
 interface ArchiveAllResult {
   archived: number;
   skipped: number;
@@ -173,7 +194,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
-  const visible = useMemo(() => applyFilter(sessions.filter((m) => !m.raceId && !m.sidechat), filter, worktreePending, sessions), [sessions, filter, worktreePending]);
+  const visible = useMemo(() => applyFilter(sessions.filter(isSidebarMember), filter, worktreePending, sessions), [sessions, filter, worktreePending]);
   const groups = useMemo(() => groupSessions(visible, workspaces, sessions), [visible, workspaces, sessions]);
   const archivedCount = useMemo(() => sessions.filter((s) => s.archived).length, [sessions]);
   // 总控制台入口角标：等你处理的会话数（awaiting/error）+ 等决策的赛马。
@@ -450,7 +471,8 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
   const familyTimes = computeFamilyTimestamps(allSessions);
   const latestByCwd = new Map<string, number>();
   for (const s of allSessions) {
-    if (s.raceId || s.pinned || s.chatMode !== 'work' || (s.workspaceId && wsIds.has(s.workspaceId))) continue;
+    // 隐藏成员（sidechat/赛马角色）不撑起空项目组：常驻只认侧栏成员的归档态。
+    if (!isSidebarMember(s) || s.pinned || s.chatMode !== 'work' || (s.workspaceId && wsIds.has(s.workspaceId))) continue;
     const k = pathKey(sessionProjectKey(s));
     if (!byCwd.has(k)) {
       byCwd.set(k, []);
@@ -926,13 +948,15 @@ function WorkspaceGroup({
   const removeWorkspace = useChatStore((s) => s.removeWorkspace);
   const createSession = useChatStore((s) => s.createSession);
   // 组内还有对话时禁止移除（查全量列表，不受侧栏筛选器影响；已归档的不算）。
-  const hasSessions = useChatStore((s) => s.sessions.some((x) => x.workspaceId === workspace.id && !x.archived));
+  // 口径与展示集同源（isLiveWorkspaceMember）：不入侧栏的 sidechat 分支/赛马角色
+  // 会话不算成员 —— 用户看不见它们，也就无从归档，计入会永久卡住移除。
+  const hasSessions = useChatStore((s) => s.sessions.some((x) => isLiveWorkspaceMember(x, workspace.id)));
   const [expanded, setExpanded] = useState(true);
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
   const [menuOpen, setMenuOpen] = useState(false);
   const revealHandled = useRef(0);
   const archiveAll = useArchiveAll(() =>
-    useChatStore.getState().sessions.filter((x) => x.workspaceId === workspace.id && !x.archived),
+    useChatStore.getState().sessions.filter((x) => isLiveWorkspaceMember(x, workspace.id)),
   );
   // 定位请求：目标在本组则展开分组；落在「显示更多」分页切片外的把切片放大到包含它。
   useEffect(() => {
@@ -992,7 +1016,7 @@ function WorkspaceGroup({
                   .openCronBatch(
                     useChatStore
                       .getState()
-                      .sessions.filter((x) => x.workspaceId === workspace.id && !x.archived)
+                      .sessions.filter((x) => isLiveWorkspaceMember(x, workspace.id))
                       .map((x) => x.id),
                   ),
             },
@@ -1089,9 +1113,7 @@ function ProjectGroup({
   // ——与下方 archiveAll 同源。
   const hasLiveSessions = useChatStore((s) => {
     const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
-    return s.sessions.some(
-      (x) => !x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)),
-    );
+    return s.sessions.some((x) => isLiveProjectMember(x, cwd, wsIds));
   });
   const [expanded, setExpanded] = useState(true);
   const [visibleCount, setVisibleCount] = useState(GROUP_VISIBLE_LIMIT);
@@ -1100,12 +1122,7 @@ function ProjectGroup({
   const archiveAll = useArchiveAll(() => {
     const { sessions, settings } = useChatStore.getState();
     const wsIds = new Set((settings?.workspaces ?? []).map((w) => w.id));
-    return sessions.filter(
-      (x) =>
-        !x.archived &&
-        inProject(x, cwd) &&
-        (!x.workspaceId || !wsIds.has(x.workspaceId)),
-    );
+    return sessions.filter((x) => isLiveProjectMember(x, cwd, wsIds));
   });
   // 定位请求：目标在本组则展开分组；落在「显示更多」分页切片外的把切片放大到包含它。
   useEffect(() => {
@@ -1176,7 +1193,7 @@ function ProjectGroup({
                   .getState()
                   .openCronBatch(
                     sessions
-                      .filter((x) => !x.archived && inProject(x, cwd) && (!x.workspaceId || !wsIds.has(x.workspaceId)))
+                      .filter((x) => isLiveProjectMember(x, cwd, wsIds))
                       .map((x) => x.id),
                   );
               },

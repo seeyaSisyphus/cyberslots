@@ -16,7 +16,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { useChatStore } from './store/chatStore';
 import { useRaceStore } from './store/raceStore';
 import { useWebSendGateStore } from './store/webSendGateStore';
-import { applyFilter } from './components/Sidebar';
+import { applyFilter, isSidebarMember } from './components/Sidebar';
 
 // ------------------------------------------------------------ 守卫 predicate
 
@@ -56,10 +56,13 @@ export const focusComposer = (): void => composerHandler?.focus();
 
 // ------------------------------------------------------------ 会话导航
 
-/** 侧栏可见顺序的会话 id 序列（复用侧栏 applyFilter：排序/筛选口径一致）。 */
-const orderedSessionIds = (): string[] => {
+/** 侧栏可见顺序的会话 id 序列（复用侧栏 applyFilter：排序/筛选口径一致）。
+ *  成员口径必须与 Sidebar 展示集同源：不入侧栏的 sidechat 分支与赛马角色会话
+ *  不能进序列，否则 Alt+↑/↓、Alt+N 会跳进侧栏里根本不存在的对话；
+ *  家族宇宙同样传全量，保证与侧栏同一时刻的冒泡排序一致。export：单测断言导航序列用。 */
+export const orderedSessionIds = (): string[] => {
   const s = useChatStore.getState();
-  return applyFilter(s.sessions, s.filter, s.worktreePending).map((m) => m.id);
+  return applyFilter(s.sessions.filter(isSidebarMember), s.filter, s.worktreePending, s.sessions).map((m) => m.id);
 };
 
 const cycleSession = (dir: 1 | -1): void => {

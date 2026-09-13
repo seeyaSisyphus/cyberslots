@@ -7,7 +7,15 @@ import { createRoot } from 'react-dom/client';
 
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
-import { groupSessions, applyFilter, RowIndicator, WorkspaceFoldersTip } from './Sidebar';
+import {
+  groupSessions,
+  applyFilter,
+  isSidebarMember,
+  isLiveWorkspaceMember,
+  isLiveProjectMember,
+  RowIndicator,
+  WorkspaceFoldersTip,
+} from './Sidebar';
 import { DEFAULT_FILTER } from '../store/chatStore';
 
 const meta = (id: string, patch: Partial<SessionMeta> = {}): SessionMeta => ({
@@ -370,5 +378,56 @@ describe('applyFilter · 家族时间戳冒泡排序（展示时间与排序解�
     const out = applyFilter([parent, chat], { ...DEFAULT_FILTER, sort: 'created' }, {});
 
     expect(out.map((s) => s.id)).toEqual(['c', 'p']);
+  });
+});
+
+describe('分组管理成员谓词 · 不入侧栏的隐藏会话不算组内成员', () => {
+  it('isSidebarMember 只放行普通对话（sidechat 分支与赛马角色会话不入侧栏）', () => {
+    expect(isSidebarMember(meta('n'))).toBe(true);
+    expect(isSidebarMember(meta('sc', { sidechat: true }))).toBe(false);
+    expect(isSidebarMember(meta('rc', { raceId: 'r1' }))).toBe(false);
+  });
+
+  it('workspace 守卫忽略 sidechat 分支/赛马角色，也照旧忽略已归档与别的工作区', () => {
+    expect(isLiveWorkspaceMember(meta('sc', { workspaceId: 'w1', sidechat: true }), 'w1')).toBe(false);
+    expect(isLiveWorkspaceMember(meta('rc', { workspaceId: 'w1', raceId: 'r1' }), 'w1')).toBe(false);
+    expect(isLiveWorkspaceMember(meta('arch', { workspaceId: 'w1', archived: true }), 'w1')).toBe(false);
+    expect(isLiveWorkspaceMember(meta('other', { workspaceId: 'w2' }), 'w1')).toBe(false);
+    expect(isLiveWorkspaceMember(meta('live', { workspaceId: 'w1' }), 'w1')).toBe(true);
+  });
+
+  it('sidechat 残留不阻塞「从侧栏移除」：可见对话全部归档后守卫解禁', () => {
+    // 历史遗留的 live sidechat 分支（重启后 store 的 sidechats 映射已空，面板不再
+    // 打开、关不掉）：它不该让工作区永久卡在「组内还有对话」。
+    const archived = meta('v', { workspaceId: 'w1', archived: true });
+    const zombie = meta('sc', { workspaceId: 'w1', sidechat: true });
+    expect([archived, zombie].some((x) => isLiveWorkspaceMember(x, 'w1'))).toBe(false);
+    // 对照组：还有一条未归档的可见对话时守卫生效。
+    expect([archived, zombie, meta('live', { workspaceId: 'w1' })].some((x) => isLiveWorkspaceMember(x, 'w1'))).toBe(true);
+  });
+
+  it('project 守卫忽略隔离检出里跑的赛马角色会话与 sidechat 分支', () => {
+    const wsIds = new Set(['w1']);
+    const race = meta('rc', { cwd: 'C:\\proj', chatMode: 'work', raceId: 'r1' });
+    const sidechat = meta('sc', { cwd: 'C:\\proj', chatMode: 'work', sidechat: true });
+    expect(isLiveProjectMember(race, 'C:\\proj', wsIds)).toBe(false);
+    expect(isLiveProjectMember(sidechat, 'C:\\proj', wsIds)).toBe(false);
+    expect(isLiveProjectMember(meta('live', { cwd: 'C:\\proj', chatMode: 'work' }), 'C:\\proj', wsIds)).toBe(true);
+    // 归属有效工作区的会话不算项目成员；孤儿 workspaceId（实体已删）回落项目组。
+    expect(isLiveProjectMember(meta('w', { cwd: 'C:\\proj', chatMode: 'work', workspaceId: 'w1' }), 'C:\\proj', wsIds)).toBe(false);
+    expect(isLiveProjectMember(meta('orphan', { cwd: 'C:\\proj', chatMode: 'work', workspaceId: 'gone' }), 'C:\\proj', wsIds)).toBe(true);
+  });
+});
+
+describe('groupSessions · 空项目组常驻不依赖不入侧栏的隐藏会话', () => {
+  it('仅剩 sidechat/赛马角色残留时不撑起空项目组，归档的可见会话仍常驻', () => {
+    const zombie = meta('sc', { cwd: 'C:\\proj', chatMode: 'work', sidechat: true });
+    const race = meta('rc', { cwd: 'C:\\proj', chatMode: 'work', raceId: 'r1' });
+    expect(groupSessions([], [], [zombie, race]).projects).toEqual([]);
+
+    const archived = meta('a', { cwd: 'C:\\proj', chatMode: 'work', archived: true });
+    const g = groupSessions([], [], [archived]);
+    expect(g.projects.map((p) => p.cwd)).toEqual(['C:\\proj']);
+    expect(g.projects[0]!.sessions).toEqual([]);
   });
 });
