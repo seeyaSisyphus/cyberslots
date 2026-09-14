@@ -1,0 +1,139 @@
+// @vitest-environment jsdom
+/**
+ * 字形数据下沉（梯队 3.6 / WS-E）—— 移动端壳渲染等价测试。
+ *
+ * 断言链条：@shared/fileBrandLogos + @shared/engineGlyphs 的**唯一真源**字节由
+ * src/shared/*.test.ts 的迁移前指纹钉死；本文件钉死「移动端壳只消费同一份数据、
+ * 渲染出的 SVG 逐项等于真源」，两侧合起来等价覆盖「同一输入 → 同一 SVG 输出」。
+ * 迁移前后的完整渲染串取证（35 个文件名取样 + 7 个引擎 id）已逐字节一致。
+ */
+
+import { act, createElement, type ReactElement } from 'react';
+import { createRoot } from 'react-dom/client';
+import { describe, expect, it } from 'vitest';
+
+import { AGY_ARCH_PATH, AGY_STOPS, ENGINE_GLYPH_PATHS, METAL_STOPS, OMP_STOPS } from '@shared/engineGlyphs';
+import { BRAND_LOGOS, brandSpecFor as sharedBrandSpecFor, brandSpecForFilename as sharedBrandSpecForFilename, type BrandLogoKey } from '@shared/fileBrandLogos';
+
+import { EngineIcon } from './EngineIcon';
+import { BrandLogoGlyph, FileTypeIcon, brandSpecFor, brandSpecForFilename, type BrandSpec } from './fileBrandLogos';
+
+const ENGINE_IDS = ['codex', 'kimi', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'] as const;
+
+/** 挂载组件并返回渲染出的根元素（jsdom 环境）。 */
+function mount(node: ReactElement): { el: Element; unmount: () => void } {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  act(() => {
+    root.render(node);
+  });
+  const el = host.firstElementChild;
+  if (!el) throw new Error('组件未渲染出根元素');
+  return {
+    el,
+    unmount: () => {
+      act(() => root.unmount());
+      host.remove();
+    },
+  };
+}
+
+const stopPairs = (el: Element): Array<[string | null, string | null]> =>
+  [...el.querySelectorAll('stop')].map((s) => [s.getAttribute('offset'), s.getAttribute('stop-color')]);
+
+
+describe('品牌字形壳 → @shared/fileBrandLogos（唯一真源贯通）', () => {
+  it('24 个品牌键渲染出的字形与真源逐字节一致', () => {
+    const keys = Object.keys(BRAND_LOGOS) as BrandLogoKey[];
+    expect(keys).toHaveLength(24);
+    for (const key of keys) {
+      const spec: BrandSpec = BRAND_LOGOS[key];
+      const { el, unmount } = mount(createElement(BrandLogoGlyph, { spec }));
+      expect(el.tagName.toLowerCase()).toBe('svg');
+      expect(el.getAttribute('viewBox')).toBe('0 0 24 24');
+      expect(el.getAttribute('aria-hidden')).toBe('true');
+      expect(el.getAttribute('fill'), `品牌 ${key} 配色漂移`).toBe(spec.color ?? 'currentColor');
+      const path = el.querySelector('path');
+      expect(path?.getAttribute('d'), `品牌 ${key} 渲染的 path 漂移`).toBe(spec.d);
+      unmount();
+    }
+  });
+
+  it('size / className 透传（默认 13）', () => {
+    const big = mount(createElement(BrandLogoGlyph, { spec: BRAND_LOGOS.vue, size: 18, className: 'oc-chip-logo' }));
+    expect(big.el.getAttribute('width')).toBe('18');
+    expect(big.el.getAttribute('height')).toBe('18');
+    expect(big.el.getAttribute('class')).toBe('oc-chip-logo');
+    big.unmount();
+    const dflt = mount(createElement(BrandLogoGlyph, { spec: BRAND_LOGOS.vue }));
+    expect(dflt.el.getAttribute('width')).toBe('13');
+    expect(dflt.el.getAttribute('height')).toBe('13');
+    dflt.unmount();
+  });
+
+  it('壳内的查表函数就是 shared 唯一实现（未端内重抄）', () => {
+    expect(brandSpecFor).toBe(sharedBrandSpecFor);
+    expect(brandSpecForFilename).toBe(sharedBrandSpecForFilename);
+  });
+
+  it('FileTypeIcon：命中品牌走 shared 字形，未命中回退 lucide 线稿', () => {
+    const hit = mount(createElement(FileTypeIcon, { name: 'app.vue' }));
+    expect(hit.el.getAttribute('fill')).toBe(BRAND_LOGOS.vue.color);
+    expect(hit.el.querySelector('path')?.getAttribute('d')).toBe(BRAND_LOGOS.vue.d);
+    hit.unmount();
+    const miss = mount(createElement(FileTypeIcon, { name: 'unknown.xyz' }));
+    expect(miss.el.getAttribute('class') ?? '').toContain('text-ink-faint');
+    expect(miss.el.querySelector('path')?.getAttribute('d')).not.toBe(BRAND_LOGOS.vue.d);
+    miss.unmount();
+  });
+});
+
+
+describe('引擎字形壳 → @shared/engineGlyphs（唯一真源贯通）', () => {
+  it('7 个引擎 id 渲染出的字形 / 渐变与真源逐字节一致', () => {
+    for (const id of ENGINE_IDS) {
+      const { el, unmount } = mount(createElement(EngineIcon, { engine: id }));
+      expect(el.tagName.toLowerCase()).toBe('svg');
+      expect(el.getAttribute('aria-hidden')).toBe('true');
+      expect(el.getAttribute('width')).toBe('14');
+      if (id === 'antigravity') {
+        expect(el.getAttribute('viewBox')).toBe('0 0 24 24');
+        expect(el.getAttribute('fill')).toBe('none');
+        const path = el.querySelector('path');
+        expect(path?.getAttribute('d')).toBe(AGY_ARCH_PATH);
+        expect(path?.getAttribute('stroke-width')).toBe('3');
+        expect(stopPairs(el)).toEqual(AGY_STOPS.map(([offset, color]) => [offset, color]));
+      } else {
+        expect(el.getAttribute('viewBox')).toBe(id === 'dsh' ? '0 0 50 50' : '0 0 24 24');
+        const path = el.querySelector('path');
+        expect(path?.getAttribute('d'), `引擎 ${id} 字形漂移`).toBe(ENGINE_GLYPH_PATHS[id]);
+        if (id === 'opencode') {
+          expect(el.getAttribute('fill')).toBe(`url(#${el.querySelector('linearGradient')?.id})`);
+          expect(stopPairs(el)).toEqual(METAL_STOPS.map(([offset, color]) => [offset, color]));
+        } else if (id === 'omp') {
+          expect(el.getAttribute('fill')).toBe(`url(#${el.querySelector('linearGradient')?.id})`);
+          expect(stopPairs(el)).toEqual(OMP_STOPS.map(([offset, color]) => [offset, color]));
+        } else {
+          expect(el.getAttribute('fill')).toBe('currentColor');
+          expect(el.querySelectorAll('stop')).toHaveLength(0);
+        }
+        if (id === 'claude') {
+          expect(el.getAttribute('style') ?? '').toContain('var(--claude-brand');
+        }
+      }
+      unmount();
+    }
+  });
+
+  it('size / className 透传（默认 14）', () => {
+    const big = mount(createElement(EngineIcon, { engine: 'codex', size: 22, className: 'shrink-0' }));
+    expect(big.el.getAttribute('width')).toBe('22');
+    expect(big.el.getAttribute('height')).toBe('22');
+    expect(big.el.getAttribute('class')).toBe('shrink-0');
+    big.unmount();
+    const dflt = mount(createElement(EngineIcon, { engine: 'codex' }));
+    expect(dflt.el.getAttribute('width')).toBe('14');
+    dflt.unmount();
+  });
+});
