@@ -1,0 +1,2773 @@
+/**
+ * turnFold 共享真源测试 —— 抽取前录制的双端 golden（60 组边界语料）。
+ *
+ * 录制纪律：改任何生产代码之前，先用同一份语料分别驱动「桌面 MessageList
+ * 私有实现（逐字复制的临时夹具）」「手机端同构移植实现」，把 `buildStream`
+ * 的 items 序列、`foldFinishedTurns` 的 RenderItem 序列、流尾活动位、
+ * `toolLabel` 输出序列化落盘；两端实测 60/60 完全一致。共享真源建成后，
+ * 三者逐字节相等（含条目顺序、组 id 生成、gkind、worked key/durationMs）。
+ * 一次性对拍脚本与临时夹具已按纪律删除；语料与投影在本文件内联，不参与应用构建。
+ *
+ * 覆盖：空数组 / 单条 / plan（空 / sessionLevel / turnId=0）/ 已定稿空 text /
+ * streaming 空 text / 已作答与未作答 permission / 未作答 ask_user / todo 工具行 /
+ * explore 与 shell 连续成组 / 同类组不相邻 / 组前 thinking 回拉 / 组间 thinking
+ * 并入 / 非分组工具独立渲染 / 同 turnId 撞号跨代 / 多回合 / trailing text /
+ * 单 text 不折叠 / 无 turn_end 进行中 / 组内含进行中工具 / planDoc / 中文 /
+ * 超长行 / 围栏碎片 / toolLabel 全动词表 + 双端 diff 形态。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { buildStream, foldFinishedTurns, hasVisibleActivity, toolLabel } from './turnFold';
+
+/** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
+const GOLDEN: Record<string, TurnFoldGolden> = {
+ "空数组": {
+  "stream": [],
+  "folded": [],
+  "activity": false,
+  "labels": []
+ },
+ "单条 user": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "单条 thinking 流式": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "thinking",
+    "id": "m2"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "thinking",
+    "id": "m2"
+   }
+  ],
+  "activity": true,
+  "labels": []
+ },
+ "plan 空 entries": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "plan sessionLevel": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "plan turnId=0": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "已定稿空 text": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "streaming 空 text 保留": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m2"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m2"
+   }
+  ],
+  "activity": true,
+  "labels": []
+ },
+ "已作答 permission": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "未作答 permission": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "permission",
+    "id": "m2"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "permission",
+    "id": "m2"
+   }
+  ],
+  "activity": true,
+  "labels": []
+ },
+ "未作答 ask_user": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "ask_user",
+    "id": "m2"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "ask_user",
+    "id": "m2"
+   }
+  ],
+  "activity": true,
+  "labels": []
+ },
+ "todo 工具行跳过": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "explore",
+    "e": [
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 5000,
+    "items": [
+     "tools:tools-m3[tool_call:m3]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Planned",
+    "object": "todowrite"
+   },
+   {
+    "verb": "Read",
+    "object": "c.ts"
+   }
+  ]
+ },
+ "read+search+fetch 连续成组": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2",
+     "tool_call:m3",
+     "tool_call:m4"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 9000,
+    "items": [
+     "tools:tools-m2[tool_call:m2|tool_call:m3|tool_call:m4]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   },
+   {
+    "verb": "Grepped",
+    "object": "b.ts"
+   },
+   {
+    "verb": "Fetched",
+    "object": "c.ts"
+   }
+  ]
+ },
+ "execute 成组": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "shell",
+    "e": [
+     "tool_call:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 4000,
+    "items": [
+     "tools:tools-m2[tool_call:m2|tool_call:m3]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "execute 2"
+   },
+   {
+    "verb": "execute 3"
+   }
+  ]
+ },
+ "同类组不相邻": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2"
+    ]
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "shell",
+    "e": [
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "tools",
+    "id": "tools-m4",
+    "g": "explore",
+    "e": [
+     "tool_call:m4"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 7000,
+    "items": [
+     "tools:tools-m2[tool_call:m2]",
+     "tools:tools-m3[tool_call:m3]",
+     "tools:tools-m4[tool_call:m4]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   },
+   {
+    "verb": "execute 3"
+   },
+   {
+    "verb": "Read",
+    "object": "b.ts"
+   }
+  ]
+ },
+ "组前紧邻 thinking 回拉": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "explore",
+    "e": [
+     "thinking:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 3000,
+    "items": [
+     "tools:tools-m3[thinking:m2|tool_call:m3]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   }
+  ]
+ },
+ "组间 thinking 并入": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2",
+     "thinking:m3",
+     "tool_call:m4"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 8000,
+    "items": [
+     "tools:tools-m2[tool_call:m2|thinking:m3|tool_call:m4]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   },
+   {
+    "verb": "Read",
+    "object": "b.ts"
+   }
+  ]
+ },
+ "非分组工具独立渲染": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 6000,
+    "items": [
+     "tool_call:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Edited",
+    "object": "a.ts"
+   },
+   {
+    "verb": "other 3"
+   }
+  ]
+ },
+ "同 turnId 撞号跨代": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m5"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m6",
+    "g": "explore",
+    "e": [
+     "tool_call:m6"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m7"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m8"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 3000,
+    "items": [
+     "tools:tools-m2[tool_call:m2]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m5"
+   },
+   {
+    "t": "worked",
+    "key": "1#1",
+    "d": 2500,
+    "items": [
+     "tools:tools-m6[tool_call:m6]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m7"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m8"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   },
+   {
+    "verb": "Read",
+    "object": "b.ts"
+   }
+  ]
+ },
+ "多回合多 turn_end 进行中尾回合": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "shell",
+    "e": [
+     "thinking:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m6"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m8",
+    "g": "explore",
+    "e": [
+     "thinking:m7",
+     "tool_call:m8"
+    ]
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 1000,
+    "items": [
+     "tools:tools-m3[thinking:m2|tool_call:m3]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m6"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m8",
+    "g": "explore",
+    "e": [
+     "thinking:m7",
+     "tool_call:m8"
+    ]
+   }
+  ],
+  "activity": true,
+  "labels": [
+   {
+    "verb": "execute 3"
+   },
+   {
+    "verb": "Read",
+    "object": "z.ts"
+   }
+  ]
+ },
+ "trailing text 保持可见": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m2"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "explore",
+    "e": [
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 12000,
+    "items": [
+     "text:m2",
+     "tools:tools-m3[tool_call:m3]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   }
+  ]
+ },
+ "单个 text 不折叠": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 2000,
+    "items": [
+     "tools:tools-m2[tool_call:m2]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   }
+  ]
+ },
+ "无 turn_end 进行中不折叠": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "explore",
+    "e": [
+     "thinking:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "explore",
+    "e": [
+     "thinking:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   }
+  ],
+  "activity": true,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   }
+  ]
+ },
+ "组内含进行中工具不折叠": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m5"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m6"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   },
+   {
+    "verb": "Read",
+    "object": "b.ts"
+   }
+  ]
+ },
+ "planDoc text": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "thinking",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 2000,
+    "items": [
+     "thinking:m2"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "activity": false,
+  "labels": []
+ },
+ "中文内容 + system + error": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "system",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "error",
+    "id": "m3"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m5",
+    "g": "shell",
+    "e": [
+     "thinking:m4",
+     "tool_call:m5"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m6"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m7"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "system",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "error",
+    "id": "m3"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 3000,
+    "items": [
+     "tools:tools-m5[thinking:m4|tool_call:m5]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m6"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m7"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "execute 5"
+   }
+  ]
+ },
+ "超长行与特殊字符": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m2",
+    "g": "explore",
+    "e": [
+     "tool_call:m2"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 1000,
+    "items": [
+     "tools:tools-m2[tool_call:m2]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m4"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.ts"
+   }
+  ]
+ },
+ "空字符串 toolName 与缺失字段": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m3"
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 1,
+    "items": [
+     "tool_call:m2",
+     "tool_call:m3"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m4"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m5"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": " 2"
+   },
+   {
+    "verb": "orphan"
+   }
+  ]
+ },
+ "嵌套中括号 markdown 围栏碎片": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m3",
+    "g": "explore",
+    "e": [
+     "tool_call:m3",
+     "tool_call:m5"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m6"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m7"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "user",
+    "id": "m1"
+   },
+   {
+    "t": "worked",
+    "key": "1#0",
+    "d": 1000,
+    "items": [
+     "tools:tools-m3[tool_call:m3|tool_call:m5]"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "text",
+    "id": "m6"
+   },
+   {
+    "t": "msg",
+    "k": "turn_end",
+    "id": "m7"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "a.ts"
+   },
+   {
+    "verb": "Read",
+    "object": "b.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 grep": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Grepped",
+    "object": "grep.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 glob": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Globbed",
+    "object": "glob.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 read": {
+  "stream": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   }
+  ],
+  "folded": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "read.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 ls": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Listed",
+    "object": "ls.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 list_dir": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Listed",
+    "object": "list_dir.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 web_search": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Searched web",
+    "object": "web_search.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 search": {
+  "stream": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   }
+  ],
+  "folded": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Searched",
+    "object": "search.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 fetch": {
+  "stream": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   }
+  ],
+  "folded": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Fetched",
+    "object": "fetch.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 todo": {
+  "stream": [],
+  "folded": [],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Planned",
+    "object": "todo.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 plan": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Planned",
+    "object": "plan.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 task": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Delegated",
+    "object": "task.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 agent": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Delegated",
+    "object": "agent.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 lsp": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Inspected",
+    "object": "lsp.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 debug": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Debugged",
+    "object": "debug.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 browser": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Browsed",
+    "object": "browser.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 eval": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Evaluated",
+    "object": "eval.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 python": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Evaluated",
+    "object": "python.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 notebook": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Evaluated",
+    "object": "notebook.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 hub": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Coordinated",
+    "object": "hub.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 ast_grep": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Grepped",
+    "object": "ast_grep.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 inspect_image": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Inspected",
+    "object": "inspect_image.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 vision": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Inspected",
+    "object": "vision.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 generate_image": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Generated",
+    "object": "generate_image.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 edit": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Edited",
+    "object": "edit.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 patch": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Edited",
+    "object": "patch.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 write": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Wrote",
+    "object": "write.ts"
+   }
+  ]
+ },
+ "toolLabel 动词表 unknown_tool": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "unknown_tool",
+    "object": "obj.ts"
+   }
+  ]
+ },
+ "toolLabel 顶层 diff 形态（手机端）": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Edited",
+    "object": "a.ts"
+   }
+  ]
+ },
+ "toolLabel content.diff 形态（桌面端）": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Edited",
+    "object": "b.ts"
+   }
+  ]
+ },
+ "toolLabel 无 locations 用标题路径": {
+  "stream": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "folded": [
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m1"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Edited",
+    "object": "file.ts"
+   }
+  ]
+ },
+ "toolLabel kind 回退（read/search/fetch/edit/write/other）": {
+  "stream": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m3"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m4",
+    "g": "explore",
+    "e": [
+     "tool_call:m4",
+     "tool_call:m5"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m6"
+   }
+  ],
+  "folded": [
+   {
+    "t": "tools",
+    "id": "tools-m1",
+    "g": "explore",
+    "e": [
+     "tool_call:m1"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m2"
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m3"
+   },
+   {
+    "t": "tools",
+    "id": "tools-m4",
+    "g": "explore",
+    "e": [
+     "tool_call:m4",
+     "tool_call:m5"
+    ]
+   },
+   {
+    "t": "msg",
+    "k": "tool_call",
+    "id": "m6"
+   }
+  ],
+  "activity": false,
+  "labels": [
+   {
+    "verb": "Read",
+    "object": "x.ts"
+   },
+   {
+    "verb": "Edited",
+    "object": "y.ts"
+   },
+   {
+    "verb": "Wrote",
+    "object": "z.ts"
+   },
+   {
+    "verb": "Searched",
+    "object": "搜索关键字"
+   },
+   {
+    "verb": "Fetched",
+    "object": "抓取 URL"
+   },
+   {
+    "verb": "Plain 标题"
+   }
+  ]
+ }
+};
+
+// ---------------------------------------------------------------- 录制语料（内联，不参与应用构建）
+
+/**
+ * turnFold 录制语料 —— 抽取共享真源前，用同一份语料分别驱动
+ * 桌面私有实现与手机端移植实现，把输出序列钉成 golden。
+ *
+ * 语料为「双端共有字段子集」的普通对象：桌面 UnifiedMessage 与手机
+ * RemoteMessage 都是其超集。仅 toolLabel 需要 diff 路径，故两种平台的
+ * 形状各给一组用例（content.diff / 顶层 diff）。
+ */
+
+/** 语料消息：双端共有字段子集（宽类型，便于两端各自消费）。 */
+interface CorpusMsg {
+  kind: string;
+  id: string;
+  turnId: number;
+  text?: string;
+  streaming?: boolean;
+  planDoc?: boolean;
+  sessionLevel?: boolean;
+  entries?: Array<{ content: string; status: string; priority?: string }>;
+  requestId?: string;
+  title?: string;
+  question?: string;
+  options?: unknown[];
+  answeredOptionId?: string;
+  toolCallId?: string;
+  toolKind?: string;
+  toolName?: string;
+  status?: string;
+  locations?: string[];
+  createdAt?: number;
+  durationMs?: number;
+  stopReason?: string;
+  engine?: string;
+  modelId?: string;
+  message?: string;
+  content?: { diff?: { path: string; oldText?: string; newText?: string } };
+  diff?: { path: string; oldText?: string; newText?: string };
+  planImplemented?: boolean;
+}
+
+interface CorpusCase {
+  name: string;
+  messages: CorpusMsg[];
+}
+
+let seq = 0;
+
+/** 稳定 id 生成（批次内递增，跨批次重置）。 */
+function resetCorpusSeq(): void {
+  seq = 0;
+}
+
+const id = (): string => `m${++seq}`;
+
+const base = () => ({ id: id(), createdAt: 1000 + seq });
+
+const user = (turnId: number, text: string): CorpusMsg => ({ ...base(), kind: 'user', turnId, text });
+const text = (turnId: number, t: string, streaming = false, planDoc = false): CorpusMsg => ({
+  ...base(),
+  kind: 'text',
+  turnId,
+  text: t,
+  streaming,
+  planDoc,
+});
+const thinking = (turnId: number, t: string, streaming = false, durationMs?: number): CorpusMsg => ({
+  ...base(),
+  kind: 'thinking',
+  turnId,
+  text: t,
+  streaming,
+  durationMs,
+});
+const tool = (
+  turnId: number,
+  toolKind: string,
+  extra: Partial<CorpusMsg> = {},
+): CorpusMsg => ({
+  ...base(),
+  kind: 'tool_call',
+  turnId,
+  title: `${toolKind} ${seq}`,
+  toolKind,
+  toolName: toolKind,
+  status: 'completed',
+  ...extra,
+});
+const turnEnd = (turnId: number, durationMs?: number): CorpusMsg => ({
+  ...base(),
+  kind: 'turn_end',
+  turnId,
+  stopReason: 'end_turn',
+  durationMs,
+  engine: 'codex',
+  modelId: 'gpt-5-codex',
+});
+const plan = (
+  turnId: number,
+  entries: Array<{ content: string; status: string }>,
+  sessionLevel = false,
+): CorpusMsg => ({ ...base(), kind: 'plan', turnId, entries, sessionLevel });
+const permission = (turnId: number, answered: boolean): CorpusMsg => ({
+  ...base(),
+  kind: 'permission',
+  turnId,
+  requestId: `req-${seq}`,
+  title: 'allow?',
+  options: [],
+  ...(answered ? { answeredOptionId: 'allow' } : {}),
+});
+const askUser = (turnId: number, answered: boolean): CorpusMsg => ({
+  ...base(),
+  kind: 'ask_user',
+  turnId,
+  requestId: `req-${seq}`,
+  question: 'which?',
+  options: [],
+  ...(answered ? { answeredOptionId: 'a' } : {}),
+});
+const system = (turnId: number, t: string): CorpusMsg => ({ ...base(), kind: 'system', turnId, text: t });
+const error = (turnId: number, m: string): CorpusMsg => ({ ...base(), kind: 'error', turnId, message: m });
+
+/** 规范化投影（录制器与永久测试共用同一把尺子）：保留折叠结构与顺序、
+ *  分组 id / gkind、条目 kind:id 序列、worked key/durationMs、流尾活动位、
+ *  toolLabel 输出；消息正文不投影（由结构化对拍与实际数据驱动断言覆盖）。 */
+interface TurnFoldGolden {
+  stream: Array<Record<string, unknown>>;
+  folded: Array<Record<string, unknown>>;
+  activity: boolean;
+  labels: Array<{ verb: string; object?: string }>;
+}
+
+function projectTurnFold(
+  stream: ReadonlyArray<{ type: string; msg?: { kind: string; id: string }; id?: string; gkind?: string; entries?: ReadonlyArray<{ kind: string; id: string }> }>,
+  folded: ReadonlyArray<object>,
+  activity: boolean,
+  labels: Array<{ verb: string; object?: string }>,
+): TurnFoldGolden {
+  const entryKey = (e: { kind: string; id: string }): string => `${e.kind}:${e.id}`;
+  const streamItem = (it: (typeof stream)[number]): Record<string, unknown> =>
+    it.type === 'msg'
+      ? { t: 'msg', k: it.msg!.kind, id: it.msg!.id }
+      : { t: 'tools', id: it.id, g: it.gkind, e: (it.entries ?? []).map(entryKey) };
+  return {
+    stream: stream.map(streamItem),
+    folded: folded.map((raw): Record<string, unknown> => {
+      const it = raw as unknown as {
+        type: string;
+        msg?: { kind: string; id: string };
+        id?: string;
+        gkind?: string;
+        entries?: Array<{ kind: string; id: string }>;
+        key?: string;
+        durationMs?: number;
+        items?: Array<{ type: string; msg?: { kind: string; id: string }; id?: string; gkind?: string; entries?: Array<{ kind: string; id: string }> }>;
+      };
+      if (it.type === 'worked') {
+        return {
+          t: 'worked',
+          key: it.key,
+          d: it.durationMs ?? null,
+          items: (it.items ?? []).map((c) => (c.type === 'msg' ? `${c.msg!.kind}:${c.msg!.id}` : `tools:${c.id}[${(c.entries ?? []).map(entryKey).join('|')}]`)),
+        };
+      }
+      return streamItem(it as (typeof stream)[number]);
+    }),
+    activity,
+    labels,
+  };
+}
+
+const ENTRIES = [
+  { content: 'step 1', status: 'completed' },
+  { content: 'step 2', status: 'pending' },
+];
+
+/** ≥20 组边界语料（含双端共有与各自形态各一）。 */
+function corpusCases(): CorpusCase[] {
+  resetCorpusSeq();
+  const cases: CorpusCase[] = [];
+  const add = (name: string, messages: CorpusMsg[], reset = true): void => {
+    if (reset) resetCorpusSeq();
+    cases.push({ name, messages });
+  };
+
+  add('空数组', []);
+
+  add('单条 user', [user(1, '你好')]);
+
+  add('单条 thinking 流式', [user(1, '问题'), thinking(1, '推理中…', true)]);
+
+  add('plan 空 entries', [user(1, 'q'), plan(1, [])]);
+
+  add('plan sessionLevel', [user(1, 'q'), plan(1, ENTRIES, true)]);
+
+  add('plan turnId=0', [user(1, 'q'), plan(0, ENTRIES)]);
+
+  add('已定稿空 text', [user(1, 'q'), text(1, '   '), text(1, '结论')]);
+
+  add('streaming 空 text 保留', [user(1, 'q'), text(1, '', true)]);
+
+  add('已作答 permission', [user(1, 'q'), permission(1, true), text(1, 'ok')]);
+
+  add('未作答 permission', [user(1, 'q'), permission(1, false)]);
+
+  add('未作答 ask_user', [user(1, 'q'), askUser(1, false)]);
+
+  add('todo 工具行跳过', [
+    user(1, 'q'),
+    tool(1, 'other', { toolName: 'todowrite', title: 'todowrite' }),
+    tool(1, 'read', { locations: ['/a/b/c.ts'] }),
+    turnEnd(1, 5000),
+  ]);
+
+  add('read+search+fetch 连续成组', [
+    user(1, 'q'),
+    tool(1, 'read', { toolName: 'read', locations: ['/p/a.ts'] }),
+    tool(1, 'search', { toolName: 'grep', locations: ['/p/b.ts'] }),
+    tool(1, 'fetch', { toolName: 'fetch', locations: ['/p/c.ts'] }),
+    text(1, '完成'),
+    turnEnd(1, 9000),
+  ]);
+
+  add('execute 成组', [
+    user(1, 'q'),
+    tool(1, 'execute', { toolName: 'bash' }),
+    tool(1, 'execute', { toolName: 'bash' }),
+    text(1, 'done'),
+    turnEnd(1, 4000),
+  ]);
+
+  add('同类组不相邻', [
+    user(1, 'q'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    tool(1, 'execute', { toolName: 'bash' }),
+    tool(1, 'read', { locations: ['/p/b.ts'] }),
+    text(1, 'done'),
+    turnEnd(1, 7000),
+  ]);
+
+  add('组前紧邻 thinking 回拉', [
+    user(1, 'q'),
+    thinking(1, '先看看'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    text(1, '结论'),
+    turnEnd(1, 3000),
+  ]);
+
+  add('组间 thinking 并入', [
+    user(1, 'q'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    thinking(1, '再看看'),
+    tool(1, 'read', { locations: ['/p/b.ts'] }),
+    text(1, '结论'),
+    turnEnd(1, 8000),
+  ]);
+
+  add('非分组工具独立渲染', [
+    user(1, 'q'),
+    tool(1, 'edit', { toolName: 'edit', locations: ['/p/a.ts'] }),
+    tool(1, 'other', { toolName: 'mcp__x__y' }),
+    text(1, 'done'),
+    turnEnd(1, 6000),
+  ]);
+
+  add('同 turnId 撞号跨代', [
+    user(1, '第一轮'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    text(1, '第一轮结论'),
+    turnEnd(1, 3000),
+    user(1, '第二轮'),
+    tool(1, 'read', { locations: ['/p/b.ts'] }),
+    text(1, '第二轮结论'),
+    turnEnd(1, 2500),
+  ]);
+
+  add('多回合多 turn_end 进行中尾回合', [
+    user(1, 'q1'),
+    thinking(1, 't1'),
+    tool(1, 'execute', { toolName: 'bash' }),
+    text(1, 'r1'),
+    turnEnd(1, 1000),
+    user(2, 'q2'),
+    thinking(2, 't2', true),
+    tool(2, 'read', { locations: ['/p/z.ts'] }),
+  ]);
+
+  add('trailing text 保持可见', [
+    user(1, 'q'),
+    text(1, '中间陈述'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    text(1, '最终结论'),
+    turnEnd(1, 12000),
+  ]);
+
+  add('单个 text 不折叠', [
+    user(1, 'q'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    text(1, '唯一结论'),
+    turnEnd(1, 2000),
+  ]);
+
+  add('无 turn_end 进行中不折叠', [
+    user(1, 'q'),
+    thinking(1, '还在想', true),
+    tool(1, 'read', { locations: ['/p/a.ts'], status: 'in_progress' }),
+    text(1, '半截'),
+  ]);
+
+  add('组内含进行中工具不折叠', [
+    user(1, 'q'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    tool(1, 'read', { locations: ['/p/b.ts'], status: 'in_progress' }),
+    text(1, '中间过程陈述'),
+    text(1, '结论'),
+    turnEnd(1, 15000),
+  ]);
+
+  add('planDoc text', [
+    user(1, 'q'),
+    thinking(1, '规划'),
+    text(1, '## 计划\n1. 做', false, true),
+    turnEnd(1, 2000),
+  ]);
+
+  add('中文内容 + system + error', [
+    user(1, '请修复中文乱码'),
+    system(1, '系统提示：已重置'),
+    error(1, '失败原因：超时'),
+    thinking(1, '中文推理，含标点。'),
+    tool(1, 'execute', { toolName: 'bash', locations: ['C:\\工作\\脚本.ps1'] }),
+    text(1, '中文结论'),
+    turnEnd(1, 3000),
+  ]);
+
+  add('超长行与特殊字符', [
+    user(1, 'q'),
+    tool(1, 'read', { locations: [`/p/${'x'.repeat(5000)}.ts`], title: `${'y'.repeat(1000)}` }),
+    text(1, `${'z'.repeat(20000)}`),
+    turnEnd(1, 1000),
+  ]);
+
+  add('空字符串 toolName 与缺失字段', [
+    user(1, 'q'),
+    tool(1, '', { toolName: '', locations: [] }),
+    { kind: 'tool_call', id: id(), turnId: 1, title: 'orphan' } as CorpusMsg,
+    { kind: 'text', id: id(), turnId: 1, text: 'tail' } as CorpusMsg,
+    turnEnd(1, 1),
+  ]);
+
+  add('嵌套中括号 markdown 围栏碎片', [
+    user(1, 'q'),
+    text(1, '```'),
+    tool(1, 'read', { locations: ['/p/a.ts'] }),
+    text(1, '~~~'),
+    tool(1, 'read', { locations: ['/p/b.ts'] }),
+    text(1, '[link [nested]]'),
+    turnEnd(1, 1000),
+  ]);
+
+  // toolLabel 专属：两端各自 diff 形态 + 动词表全档
+  const labelCases = [
+    'grep', 'glob', 'read', 'ls', 'list_dir', 'web_search', 'search', 'fetch', 'todo', 'plan',
+    'task', 'agent', 'lsp', 'debug', 'browser', 'eval', 'python', 'notebook', 'hub', 'ast_grep',
+    'inspect_image', 'vision', 'generate_image', 'edit', 'patch', 'write', 'unknown_tool',
+  ];
+  for (const name of labelCases) {
+    add(`toolLabel 动词表 ${name}`, [
+      tool(1, name, { locations: [`/dir/sub/${name}.ts`], title: `${name} /dir/sub/obj.ts` }),
+    ]);
+  }
+
+  add('toolLabel 顶层 diff 形态（手机端）', [
+    tool(1, 'edit', { diff: { path: '/p/a.ts' }, title: 'edit /p/a.ts' }),
+  ]);
+  add('toolLabel content.diff 形态（桌面端）', [
+    tool(1, 'edit', { content: { diff: { path: '/p/b.ts' } }, title: 'edit /p/b.ts' }),
+  ]);
+  add('toolLabel 无 locations 用标题路径', [
+    tool(1, 'unknown_raw', { title: 'Edited /very/long/path/file.ts' }),
+  ]);
+  add('toolLabel kind 回退（read/search/fetch/edit/write/other）', [
+    tool(1, 'other', { toolKind: 'read', title: 'Read /p/x.ts' }),
+    tool(1, 'other', { toolKind: 'edit', title: 'Edit /p/y.ts' }),
+    tool(1, 'other', { toolKind: 'write', title: 'Write /p/z.ts' }),
+    tool(1, 'other', { toolKind: 'search', title: '搜索关键字' }),
+    tool(1, 'other', { toolKind: 'fetch', title: '抓取 URL' }),
+    tool(1, 'other', { toolKind: 'other', title: 'Plain 标题' }),
+  ]);
+
+  return cases;
+}
+
+
+
+
+
+describe('turnFold 共享真源（录制 golden 对拍）', () => {
+  const cases = corpusCases();
+
+  it('语料规模 ≥ 20 组边界', () => {
+    expect(cases.length).toBeGreaterThanOrEqual(20);
+    expect(cases.length).toBe(60);
+  });
+
+  for (const c of cases) {
+    it(`逐项等价：${c.name}`, () => {
+      // 语料是「双端共有字段子集」的宽类型（故意不绑任一平台消息类型）。
+      const msgs = c.messages as never;
+      const stream = buildStream(msgs);
+      const got = projectTurnFold(
+        stream,
+        foldFinishedTurns(stream, msgs),
+        hasVisibleActivity(msgs),
+        c.messages.filter((m) => m.kind === 'tool_call').map((m) => toolLabel(m as never)),
+      );
+      expect(got).toEqual(GOLDEN[c.name]);
+    });
+  }
+
+  it('流尾活动位与折叠规则勾选（防 golden 全 false 假绿）', () => {
+    const byName = new Map(cases.map((c) => [c.name, c.messages]));
+    const activity = (name: string): boolean => hasVisibleActivity(byName.get(name)!);
+    expect(activity('未作答 permission')).toBe(true);
+    expect(activity('未作答 ask_user')).toBe(true);
+    expect(activity('无 turn_end 进行中不折叠')).toBe(true);
+    expect(activity('单条 user')).toBe(false);
+    expect(activity('已作答 permission')).toBe(false);
+    // 已封闭回合的流式思考不算可见活动（turn_end 之后不得再报进行态）。
+    expect(
+      hasVisibleActivity([
+        { kind: 'thinking', id: 'h', turnId: 1, text: 'x', streaming: true, createdAt: 1 },
+        { kind: 'turn_end', id: 'e', turnId: 1, stopReason: 'end_turn', createdAt: 2 },
+      ]),
+    ).toBe(false);
+  });
+
+  it('foldFinishedTurns 不破坏进行中回合（无 turn_end → 原样返回）', () => {
+    const msgs = cases.find((c) => c.name === '无 turn_end 进行中不折叠')!.messages;
+    const stream = buildStream(msgs);
+    expect(foldFinishedTurns(stream, msgs)).toEqual(stream);
+  });
+
+  it('同 turnId 撞号跨代按代折叠（key 带代号）', () => {
+    const msgs = cases.find((c) => c.name === '同 turnId 撞号跨代')!.messages;
+    const folded = foldFinishedTurns(buildStream(msgs), msgs);
+    const worked = folded.filter((it) => it.type === 'worked').map((it) => (it as { key: string }).key);
+    expect(worked).toEqual(['1#0', '1#1']);
+  });
+
+  it('大序列（10650 条 / 150 回合）走热路径且结果稳定', () => {
+    const big: Array<Record<string, unknown>> = [];
+    // 每回合：thinking → read/search 工具组 → 中间陈述 text → 结论 text → turn_end
+    for (let turn = 0; turn < 150; turn++) {
+      const t = turn + 1;
+      let n = turn * 38;
+      big.push({ kind: 'thinking', id: `h${t}`, turnId: t, text: `think ${t}`, streaming: false, createdAt: 1000 + n++ });
+      for (let k = 0; k < 35; k++) {
+        big.push({ kind: 'tool_call', id: `k${n}`, turnId: t, title: `read ${n}`, toolKind: k % 2 ? 'search' : 'read', toolName: 'read', status: 'completed', createdAt: 1000 + n++ });
+      }
+      for (let k = 0; k < 32; k++) {
+        big.push({ kind: 'text', id: `w${n}`, turnId: t, text: `mid ${t}-${k}`, streaming: false, createdAt: 1000 + n++ });
+      }
+      big.push({ kind: 'text', id: `f${t}`, turnId: t, text: `final ${t}`, streaming: false, createdAt: 1000 + n++ });
+      for (let k = 0; k < 32; k++) {
+        big.push({ kind: 'text', id: `w${n}`, turnId: t, text: `mid ${t}-${k}`, streaming: false, createdAt: 1000 + n++ });
+      }
+      big.push({ kind: 'turn_end', id: `e${t}`, turnId: t, stopReason: 'end_turn', durationMs: 5, createdAt: 99999 });
+    }
+    const t0 = Date.now();
+    const stream = buildStream(big as never);
+    const folded = foldFinishedTurns(stream, big as never);
+    const elapsed = Date.now() - t0;
+    expect(stream.length).toBe(10050); // 150 回合 × 71 条 − 600 条空 text 段（被 buildStream 跳过）
+    expect(folded.filter((it) => it.type === 'worked').length).toBe(150);
+    expect(elapsed).toBeLessThan(2000); // 宽松上限，防 flaky；实测 ~10ms
+  });
+});
+
+
+
+

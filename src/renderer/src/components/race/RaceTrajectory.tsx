@@ -14,7 +14,7 @@ import type { UnifiedMessage } from '@shared/types';
 
 import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
-import { fmtElapsed } from '../MessageList';
+import { fmtClock, fmtElapsed, fmtTokens } from '@shared/format';
 import FadeScroll from '../FadeScroll';
 
 export type RaceTrajectoryKind = 'user' | 'text' | 'thinking' | 'tool' | 'system' | 'turn_end';
@@ -149,14 +149,6 @@ const KIND_DOT_CLASS: Record<RaceTrajectoryKind, string> = {
   turn_end: 'bg-line',
 };
 
-function fmtClock(ms: number): string {
-  const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
-}
-
 /** 时间条：事件点按时间比例投影到同一横轴。开始与结束重合时居中。 */
 function TimelineStrip({
   events,
@@ -194,9 +186,9 @@ function TimelineStrip({
 /** 选中事件检视器：类型 + 回合 + 时刻 + 用量/耗时。 */
 function TrajectoryInspector({ event, t }: { event: RaceTrajectoryEvent; t: ReturnType<typeof useT> }): JSX.Element {
   const usage: string[] = [];
-  if (event.inputTokens !== undefined) usage.push(`↑ ${event.inputTokens.toLocaleString()}`);
-  if (event.outputTokens !== undefined) usage.push(`↓ ${event.outputTokens.toLocaleString()}`);
-  if (event.cachedTokens !== undefined && event.cachedTokens > 0) usage.push(`${t('raceStatsCached')} ${event.cachedTokens.toLocaleString()}`);
+  if (event.inputTokens !== undefined) usage.push(`↑ ${fmtTokens(event.inputTokens)}`);
+  if (event.outputTokens !== undefined) usage.push(`↓ ${fmtTokens(event.outputTokens)}`);
+  if (event.cachedTokens !== undefined && event.cachedTokens > 0) usage.push(`${t('raceStatsCached')} ${fmtTokens(event.cachedTokens)}`);
   if (event.apiDurationMs !== undefined) usage.push(`${t('raceTrajApi')} ${fmtElapsed(event.apiDurationMs)}`);
   else if (event.durationMs !== undefined) usage.push(`${t('raceTrajDuration')} ${fmtElapsed(event.durationMs)}`);
   return (

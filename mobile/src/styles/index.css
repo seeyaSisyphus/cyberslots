@@ -19,8 +19,6 @@
   --line: #e2e8f0;
   --accent: #b48324;
   --accent-soft: #fdf8ee;
-  /* 最大思考深度文字颜色：静态柔和琥珀金，不加粗、无流光 */
-  --effort-max: #b48324;
   --ok: #16a34a;
   --warn: #d97706;
   --err: #dc2626;
@@ -47,7 +45,6 @@
   --line: #34312e;
   --accent: #d4a853;
   --accent-soft: #352e20;
-  --effort-max: #d4a853;
   --ok: #66a06b;
   --warn: #cea54b;
   --err: #d14d41;
@@ -330,6 +327,16 @@ body {
   border: none;
   padding: 0;
   vertical-align: baseline;
+}
+
+/* 行内代码拉丁上下文钩子（rehypeCodeContext 注入 code-latin-ctx，契约 ⑨ ①）。
+   桌面在本类下把上抬量 0.10em → 0.06em（真机实测：英文偏差 −1.2px → −0.2px）；
+   本端基线为 0.04em（见上一条 .md-body code），拉丁上下文所需差值**尚未在真机
+   （窄屏 15px/1.7 正文 + 目标字体栈）实测**——按契约 ⑨ ④「新增行内胶囊对齐值必须
+   真实环境实测后才能认为合格」，此处先与基线同值（即：管线与类名已就位、视觉零变化），
+   实测出墨迹质心差后只改下面这一个数，并在此附实测记录与推导（同 index.css ⑤ 注释链纪律）。 */
+.md-body code.code-latin-ctx {
+  vertical-align: 0.04em;
 }
 
 .md-body a {
@@ -915,11 +922,6 @@ body {
   animation: effort-thumb-pulse 1.8s ease-in-out infinite;
 }
 
-/* 拉满档档位文字：静态柔和金琥珀色，无流光、不加粗 */
-.effort-max-label {
-  color: var(--effort-max, #b48324);
-  transition: color 0.15s ease;
-}
 
 /* 星座刻度节点 */
 .effort-node-active,

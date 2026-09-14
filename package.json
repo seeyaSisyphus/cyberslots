@@ -21,7 +21,7 @@
     "deploy:all": "node scripts/deploy-all.mjs",
     "start": "electron-vite preview",
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false --incremental false",
-    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false --incremental false && node scripts/hooks-guard.mjs",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false --incremental false && node scripts/hooks-guard.mjs && node scripts/check-reuse.mjs",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
     "phase0": "node scripts/phase0-verify.mjs",

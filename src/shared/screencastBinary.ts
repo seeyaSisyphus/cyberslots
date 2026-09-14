@@ -11,7 +11,16 @@
  *
  * 兼容：按订阅协商（screencast.subscribe params.binary=true）——支持二进制的 conn
  * 走本格式，未声明的 conn 保持 JSON base64（screencast.frame 事件），新旧混跑不炸。
- * 移动端镜像解码器：mobile/src/rpc/screencastBinary.ts（改动必须双端同步）。
+ *
+ * 【分工与「为何不合并」（梯队 1 验证闸实测结论：非同构）】
+ * 本文件是**生产端 + 线格式语义解码**：
+ *  - encodeScreencastBinary / screencastHeaderFromFrame = 唯一编码器（Node Buffer，主进程 remoteService 发送用）；
+ *  - decodeScreencastBinary = 线格式语义校验口径（单测/relay 语义）：零拷贝 subarray、宽松校验
+ *    （只认 sessionId/frameId）、头部原样返回（含 relay 路由字段 conn）。
+ * 手机端 mobile/src/rpc/screencastBinary.ts 是**消费端解析器**，刻意不合并 —— 输出契约与入参类型都不同：
+ *  投影成 UI 帧模型（metadata 重组、width/height 兜底 0）、JPEG 独立拷贝（Blob 上屏不持 socket 视图）、
+ *  丢弃 conn、严格校验 timestamp/kind、入参 ArrayBuffer；强行合并任一端都会改变另一端的可观测行为。
+ * 但两端必须遵守同一条线格式：契约由 test/screencastBinary.wire-format.test.ts 对拍钉死，勿单端漂移。
  */
 
 import type { RemoteScreencastFrame, RemoteScreencastKind } from './remote';

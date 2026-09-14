@@ -23,7 +23,7 @@ import { useChatStore } from '../store/chatStore';
 import { MENU_SWAP_MS, useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
-import { fmtCost, fmtInt, fmtShort } from './UsageQuota';
+import { fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { RollingNumber } from './RollingNumber';
 import type { SessionUsageCost } from '@shared/types';
 

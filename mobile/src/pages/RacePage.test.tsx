@@ -97,6 +97,8 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
 
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
+    // ���物正文缓存跨用例复位，避免缓存命中让「拉取失败」用例变成顺序相关的偶发
+    useRemoteStore.setState({ raceArtifacts: {} });
     container = document.createElement('div');
     document.body.appendChild(container);
     root = createRoot(container);
@@ -127,13 +129,43 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     // 进度卡片内不应该存在 "1/6" 文本
     expect(container.textContent).not.toContain('1/6');
 
-    // 6 个短阶段名依然在时间轴节点下方完整呈现
+    // 6 个短阶段名依然在时间轴节点下方完整呈现，与桌面端保持一致
     expect(container.textContent).toContain('双规划');
-    expect(container.textContent).toContain('反驳');
-    expect(container.textContent).toContain('融合');
+    expect(container.textContent).toContain('交叉反驳');
+    expect(container.textContent).toContain('裁判');
     expect(container.textContent).toContain('执行');
     expect(container.textContent).toContain('审计');
-    expect(container.textContent).toContain('完成');
+    expect(container.textContent).toContain('统计');
+  });
+
+  it('有三个选手时，赛程轨道首节点呈现「三规划」', async () => {
+    const race = makeRace({
+      roles: {
+        racerA: { engine: 'codex', modelId: 'm1' },
+        racerB: { engine: 'codex', modelId: 'm2' },
+        racerC: { engine: 'codex', modelId: 'm3' },
+        judge: { engine: 'codex', modelId: 'm1' },
+        builder: { engine: 'codex', modelId: 'm1' },
+      },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    expect(container.textContent).toContain('三规划');
+    expect(container.textContent).toContain('交叉反驳');
+    expect(container.textContent).toContain('裁判');
+    expect(container.textContent).toContain('执行');
+    expect(container.textContent).toContain('审计');
+    expect(container.textContent).toContain('统计');
   });
 
   it('正在进行的环节（planning）：当前圆球节点渲染行星环绕天体动效', async () => {
@@ -256,6 +288,41 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).toContain('已冲线 🏁');
   });
 
+  it('选手对决区：Token 用量一律展示为 M/k 紧凑格式，彻底杜绝千分位逗号', async () => {
+    const race = makeRace({
+      stage: 'planning',
+      interrupted: false,
+      roleViews: {
+        racerA: { active: false, finished: true, status: 'idle', inputTokens: 5_391_052, outputTokens: 44_509 },
+        racerB: { active: true, finished: false, status: 'running', inputTokens: 619_307, outputTokens: 9_040 },
+      },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 选手 A：5.39M 与 44.5k
+    expect(container.textContent).toContain('5.39M');
+    expect(container.textContent).toContain('44.5k');
+    // 选手 B：619.3k 与 9k
+    expect(container.textContent).toContain('619.3k');
+    expect(container.textContent).toContain('9k');
+
+    // 彻底杜绝千分位逗号
+    expect(container.textContent).not.toContain('5,391,052');
+    expect(container.textContent).not.toContain('44,509');
+    expect(container.textContent).not.toContain('619,307');
+    expect(container.textContent).not.toContain('9,040');
+  });
+
   it('顶栏方案一整改：纯图标返回、纯图标中止、单行大标题，所属对话移出顶栏', async () => {
     const parent = { id: 'sess-parent', title: '主对话' };
     const race = makeRace({
@@ -313,5 +380,190 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).toContain('deepseek-flash');
     expect(container.textContent).toContain('方案 B');
     expect(container.textContent).toContain('k3-256k');
+  });
+
+  it('产物区域：每个选手占独立一行，包含其方案与反驳', async () => {
+    const race = makeRace({
+      stage: 'judging',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k' },
+        racerC: { engine: 'opencode', modelId: 'workbuddy/glm-5.3' },
+        judge: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      artifacts: {
+        planA: true,
+        rebuttalA: true,
+        planB: true,
+        rebuttalB: true,
+        planC: true,
+      },
+      hasFinalPlan: true,
+      finalPlanVersion: 1,
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 1. 选手 A 的行：独立包含方案 A 与反驳 A，两列严格网格对齐
+    const rowA = container.querySelector('[data-racer-row="A"]');
+    expect(rowA).not.toBeNull();
+    expect(rowA?.className).toContain('grid-cols-2');
+    expect(rowA?.textContent).toContain('方案 A');
+    expect(rowA?.textContent).toContain('反驳 A');
+    expect(rowA?.textContent).not.toContain('方案 B');
+    expect(rowA?.textContent).not.toContain('反驳 B');
+    // 2. 选手 B 的行：独立包含方案 B 与反驳 B
+    const rowB = container.querySelector('[data-racer-row="B"]');
+    expect(rowB).not.toBeNull();
+    expect(rowB?.className).toContain('grid-cols-2');
+    expect(rowB?.textContent).toContain('方案 B');
+    expect(rowB?.textContent).toContain('反驳 B');
+    expect(rowB?.textContent).not.toContain('方案 A');
+    expect(rowB?.textContent).not.toContain('反驳 A');
+    // 3. 选手 C 的行：包含方案 C
+    const rowC = container.querySelector('[data-racer-row="C"]');
+    expect(rowC).not.toBeNull();
+    expect(rowC?.textContent).toContain('方案 C');
+    expect(rowC?.textContent).not.toContain('方案 A');
+    expect(rowC?.textContent).not.toContain('方案 B');
+
+    // 4. 最终方案独立展示
+    expect(container.textContent).toContain('最终方案');
+  });
+
+  it('参赛选手标题栏纯净排版：右侧不展示多余的“已采纳方案”文字噪声', async () => {
+    const race = makeRace({
+      stage: 'done',
+      adoptStrategy: 'adoptA',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k' },
+      },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 选手区卡片内仍有金色 [已采纳] 徽章
+    expect(container.textContent).toContain('已采纳');
+    // 但标题栏右侧绝对不挂冗余裸字 "已采纳方案"
+    expect(container.textContent).not.toContain('已采纳方案');
+  });
+
+  it('审计报告兜底摘要走 i18n：中/英均按当前语言呈现，不再是硬编码中文', async () => {
+    const race = makeRace({
+      stage: 'done',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      audit: { passed: true, issues: [], hasBody: true },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    // 页面挂载后会先异步拉一次投影，统一用宏任务冲净，避免 act 噪音
+    const settle = async (): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    await settle();
+
+    const auditChip = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('审计报告'),
+    );
+    expect(auditChip).toBeTruthy();
+    await act(async () => {
+      auditChip?.click();
+    });
+    await settle();
+    await settle();
+
+    // 正文经 race.artifact 拉取（此处 mock 环境拉取失败），首帧起就有本地摘要
+    expect(container.textContent).toContain('审计结论：通过');
+    expect(container.textContent).toContain('正文加载失败');
+    expect(container.textContent).not.toContain('Audit verdict');
+
+    // 切英文后，同一份兜底摘要必须按英文呈现
+    await act(async () => {
+      useI18nStore.setState({ locale: 'en' });
+    });
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    await settle();
+    expect(container.textContent).toContain('Audit verdict: passed');
+  });
+
+  it('审计未通过：兜底摘要带「发现的问题」条目，不再出现暂无内容', async () => {
+    const race = makeRace({
+      stage: 'done',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k' },
+        auditor: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      audit: { passed: false, issues: ['问题一', '问题二'], hasBody: true },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+    const settle = async (): Promise<void> => {
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      });
+    };
+    await settle();
+
+    const auditChip = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('审计报告'),
+    );
+    expect(auditChip).toBeTruthy();
+    await act(async () => {
+      auditChip?.click();
+    });
+    await settle();
+
+    expect(container.textContent).toContain('审计结论：未通过');
+    expect(container.textContent).toContain('发现的问题');
+    expect(container.textContent).toContain('问题一');
+    expect(container.textContent).toContain('问题二');
+    expect(container.textContent).not.toContain('暂无内容');
   });
 });

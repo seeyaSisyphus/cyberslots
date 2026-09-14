@@ -12,7 +12,8 @@ import { useLongPress } from '../hooks/useLongPress';
 import { useT } from '../i18n';
 import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
-import { sanitizeGoalSystemMessage } from '../services/goal';
+import { haptics } from '../services/haptics';
+import { sanitizeGoalSystemMessage } from '@shared/goal';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -510,7 +511,10 @@ function TodoCard({ entries }: { entries: Extract<RemoteMessage, { kind: 'plan' 
   return (
     <div className="overflow-hidden rounded-xl border text-[13px] transition" style={{ borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)', background: 'var(--bg-panel)' }}>
       <button
-        onClick={() => setOpen(!open)}
+        onClick={() => {
+          haptics.impact('light');
+          setOpen(!open);
+        }}
         className="flex w-full items-center gap-2 px-3 py-2 text-left"
       >
         <ChevronRight

@@ -8,6 +8,7 @@ import { EngineIcon } from './EngineIcon';
 import { Ic } from './TurnParts';
 import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
+import { baseName } from '@shared/format';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -45,13 +46,6 @@ const LOCK_AT = 8;
 const V_WINDOW_MS = 110;
 /** busy 会话允许的最大拖距（px）：弹性反馈但到不了任何操作阈值。 */
 const BUSY_CAP = 22;
-
-/** 路径基名（Windows 反斜杠 / POSIX 斜杠通吃；去尾分隔符）。 */
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
-}
 
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
 function starPath(cx: number, cy: number, r: number): string {
@@ -459,11 +453,12 @@ export function SessionCard({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                    if (locked) {
-                      closeReveal();
-                      showToast(t('archiveLockedToast'));
-                      return;
-                    }
+                  if (locked) {
+                    closeReveal();
+                    showToast(t('archiveLockedToast'));
+                    return;
+                  }
+                  haptics.impact('medium');
                   executeArchive(false);
                 }}
                 className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
@@ -603,11 +598,13 @@ export function SessionCard({
                         tabIndex={0}
                         onClick={(e) => {
                           e.stopPropagation();
+                          haptics.impact('light');
                           onToggleChildren?.();
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.stopPropagation();
+                            haptics.impact('light');
                             onToggleChildren?.();
                           }
                         }}

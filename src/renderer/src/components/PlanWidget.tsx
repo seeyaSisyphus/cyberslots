@@ -1,7 +1,7 @@
 /**
  * PlanWidget — “待办”行条，内嵌输入框顶部（与 Goal / 等待发送行条一体）：
- * 默认收起仅显示进度，点击展开完整列表。可见性判定统一在 planVisibility.ts
- * （与 Composer 外层容器共用，防「内容已藏、边框还在」的空壳条）。
+ * 默认收起仅显示进度，点击展开完整列表。可见性判定统一在 @shared/planVisibility
+ * （唯一真源，与 Composer 外层容器共用，防「内容已藏、边框还在」的空壳条）。
  */
 
 import { useState } from 'react';
@@ -12,7 +12,7 @@ import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import { HeightMorph } from './HeightMorph';
-import { latestTurnId, planDismissKey, resolveVisiblePlan } from './planVisibility';
+import { latestTurnId, planDismissKey, resolveVisiblePlan } from '@shared/planVisibility';
 
 const EMPTY_MESSAGES: UnifiedMessage[] = [];
 

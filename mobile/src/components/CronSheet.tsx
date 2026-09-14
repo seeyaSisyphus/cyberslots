@@ -6,6 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import { CalendarClock, Folder, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { baseName, effortLabel, timeAgo } from '@shared/format';
 import { useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -49,23 +50,6 @@ function taskTargetIds(task: RemoteCronTask): string[] {
   return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
 }
 
-/** 相对时间短格式（与桌面 timeAgo 同口径：刚刚 / Nm / Nh / Nd）。 */
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const isZh = useI18nStore.getState().locale === 'zh';
-  if (diff < 60_000) return isZh ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
-}
-
-/** 路径基名（与首页 baseName 同口径：worktree 会话归源项目名展示）。 */
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
-}
-
 interface CronDraftAttachment {
   key: string;
   name: string;
@@ -74,20 +58,6 @@ interface CronDraftAttachment {
   preview?: string;
   dataBase64?: string;
   mime?: string;
-}
-
-const EFFORT_LABELS: Record<string, string> = {
-  off: 'Off',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Max',
-  auto: 'Auto',
-};
-
-function effortLabel(id: string): string {
-  return EFFORT_LABELS[id.toLowerCase()] ?? id;
 }
 
 interface CronSheetProps {
@@ -536,7 +506,7 @@ function TaskRow({
               </>
             )}
             {' · '}
-            {timeAgo(latestRun.endedAt ?? latestRun.firedAt)}
+            {timeAgo(latestRun.endedAt ?? latestRun.firedAt, useI18nStore.getState().locale)}
           </button>
         </div>
       ) : (

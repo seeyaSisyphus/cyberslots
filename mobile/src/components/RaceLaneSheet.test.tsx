@@ -226,4 +226,32 @@ describe("RaceLaneSheet 执行过程渲染", () => {
     const sparkles = orbitGroup?.querySelectorAll(".brand-sparkle") ?? [];
     expect(sparkles.length).toBe(3);
   });
+
+  it("抽屉头部：已冲线角色展示“已冲线 🏁”，且前面不渲染黄点图标", async () => {
+    const finishedRace: RemoteRaceGroup = {
+      ...RACE,
+      roleViews: {
+        racerB: { status: "idle", finished: true, active: false, inputTokens: 1234, outputTokens: 567 },
+      },
+    };
+    seed(CLOSED_MSGS);
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const r = createRoot(host);
+    root = r;
+    await act(async () => {
+      r.render(<RaceLaneSheet raceId="r1" race={finishedRace} role="racerB" onClose={() => undefined} />);
+    });
+    await act(async () => {
+      await new Promise((res) => setTimeout(res, 30));
+    });
+
+    // 1. 文本展示已冲线
+    expect(host.textContent).toContain("已冲线 🏁");
+
+    // 2. 状态栏文字前不渲染任何黄色圆点（已冲线前面不带圆点）
+    const headerStatusRow = host.querySelector(".text-\\[10\\.5px\\]");
+    const dots = headerStatusRow?.querySelectorAll("span[style*='border-radius: 99']");
+    expect(dots?.length ?? 0).toBe(0);
+  });
 });

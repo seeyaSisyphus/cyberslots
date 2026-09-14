@@ -23,13 +23,15 @@ import {
 
 import type { SearchHit, SessionSummary } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
-import { useT } from '../i18n';
+import { timeAgo } from '@shared/format';
+import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { baseName as pathBaseName } from '@shared/format';
 
 const DEBOUNCE_MS = 160;
 
@@ -44,14 +46,6 @@ interface AggregatedGroup {
   titleHit?: SearchHit;
   contentHits: SearchHit[];
   totalMatches: number;
-}
-
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return '刚刚';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
 }
 
 export function SearchSheet({
@@ -366,7 +360,7 @@ export function SearchSheet({
                     {sess.chatMode === 'work' && (sess.worktreeSource ?? sess.cwd) ? (
                       <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">
                         <FolderGit2 size={10} className="self-center text-ink-softer" />
-                        <span className="max-w-[84px] truncate">{(sess.worktreeSource ?? sess.cwd!).split(/[\\/]/).pop()}</span>
+                        <span className="max-w-[84px] truncate">{pathBaseName(sess.worktreeSource ?? sess.cwd!)}</span>
                       </span>
                     ) : (
                       <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">
@@ -375,7 +369,7 @@ export function SearchSheet({
                       </span>
                     )}
                     <span className="w-[58px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
-                      {timeAgo(sess.updatedAt)}
+                      {timeAgo(sess.updatedAt, useI18nStore.getState().locale)}
                     </span>
                   </div>
                 </button>
@@ -433,7 +427,7 @@ export function SearchSheet({
                     <div className="flex shrink-0 items-center gap-2 pl-2">
                       {sess && (
                         <span className="text-[10.5px] tabular-nums text-ink-faint">
-                          {timeAgo(sess.updatedAt)}
+                          {timeAgo(sess.updatedAt, useI18nStore.getState().locale)}
                         </span>
                       )}
                       <span className="rounded-md bg-bg/80 px-2 py-0.5 text-[10px] font-medium text-ink-soft">

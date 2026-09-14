@@ -32,6 +32,7 @@ import type { ScriptExplanation, UnifiedMessage } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { Tip } from './Tip';
 import { BrandSpinner } from './brand';
+import { isRejectKind } from '@shared/approvalOptions';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 
@@ -194,8 +195,8 @@ function QuestionCard({
 }): JSX.Element {
   const t = useT();
   const [note, setNote] = useState('');
-  const choices = msg.options.filter((o) => !o.kind.startsWith('reject'));
-  const skipOption = msg.options.find((o) => o.kind.startsWith('reject'));
+  const choices = msg.options.filter((o) => !isRejectKind(o.kind));
+  const skipOption = msg.options.find((o) => isRejectKind(o.kind));
   const skip = (): void => (skipOption ? onAnswer(skipOption.optionId) : onDismiss());
   // 多选题（模型声明）：选项变复选，确认后按数组作答；单选维持点选即答。
   const multi = msg.multiSelect === true;
@@ -548,7 +549,7 @@ function ApprovalCard({
       )}
       <div className="flex flex-wrap gap-2 px-4 pb-3.5 pt-2">
         {msg.options.map((o, i) => {
-          const rejecting = o.kind.startsWith('reject');
+          const rejecting = isRejectKind(o.kind);
           return (
             <button
               key={o.optionId}

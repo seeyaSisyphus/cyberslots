@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * CronRail 行条测试（对话内「定时任务去向」，fork / 切引擎产物）：
+ * CronRail 行条测试（对话内「自动任务去向」，fork / 切引擎产物）：
  * 1. 未表态 + 候选实时存在 → 一行标题 + 「处理」；展开列出任务与三个动作；
  * 2. 已表态（decision 落定）→ 不渲染；
  * 3. 候选已被别的分支取走 / 任务已删 → 不渲染（rail 自动收起）；
@@ -105,7 +105,7 @@ describe('CronRail', () => {
       cronTasks: [task({}), task({ id: 't2', name: '周报汇总' })],
     });
     const container = await mount();
-    expect(container.textContent).toContain('原对话有 2 个定时任务');
+    expect(container.textContent).toContain('原对话有 2 个自动任务');
     expect(container.textContent).toContain('处理');
 
     const toggle = [...container.querySelectorAll('button')].find((b) => b.textContent?.includes('处理'))!;

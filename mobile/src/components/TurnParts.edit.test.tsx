@@ -4,8 +4,11 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it } from 'vitest';
-import type { ToolCallMsg, ToolGroupItem } from './turnFold';
-import { toolLabel } from './turnFold';
+import { toolLabel, type ToolGroupItemOf } from '@shared/turnFold';
+import type { RemoteMessage } from '../rpc/protocol';
+
+type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 import { ToolStandalone, ToolLine, ActivityGroup } from './TurnParts';
 describe('TurnParts edit 工具渲染与长路径处理', () => {
   it('toolLabel 针对长物理路径能安全提取纯文件名与动词', () => {

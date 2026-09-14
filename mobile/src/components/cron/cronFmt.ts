@@ -236,6 +236,9 @@ export function describeOnce(onceAt: number, lang: 'zh' | 'en' = 'zh', now = Dat
   return lang === 'zh' ? `一次性 · ${day} ${time}` : `Once · ${day} ${time}`;
 }
 
+/** 相对时间「人话档」（3分钟 / 2小时 / 1天）。
+ *  **刻意分叉**：桌面端同位置用紧凑款（src/renderer/src/components/mission/cronNext.ts），
+ *  两端表款不同属产品决定，已在 scripts/check-reuse.mjs 的 divergence allowlist 登记，勿顺手统一。 */
 export function fmtEta(ts: number, now = Date.now(), isZh = true): string {
   const diff = Math.max(0, ts - now);
   const m = Math.ceil(diff / 60_000);

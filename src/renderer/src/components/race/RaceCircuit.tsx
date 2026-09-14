@@ -9,8 +9,8 @@ import type { RaceStage } from '@shared/race';
 import { RACE_STAGE_ORDER } from '@shared/race';
 import { useT, type MsgKey } from '../../i18n';
 
-const NODES: { labelKey: MsgKey; icon: string; stage: RaceStage }[] = [
-  { labelKey: 'raceStagePlanning', icon: '⚑', stage: 'planning' },
+const NODES: { labelKey: MsgKey; labelKeyThree?: MsgKey; icon: string; stage: RaceStage }[] = [
+  { labelKey: 'raceStagePlanning', labelKeyThree: 'raceStagePlanningThree', icon: '⚑', stage: 'planning' },
   { labelKey: 'raceStageRebuttal', icon: '⚔', stage: 'rebuttal' },
   { labelKey: 'raceRoleJudge', icon: '⚖', stage: 'judging' },
   { labelKey: 'raceStageBuilding', icon: '🔨', stage: 'building' },
@@ -50,12 +50,15 @@ export default function RaceCircuit({
   stage,
   repairRound,
   viewing,
+  hasRacerC,
   onPick,
 }: {
   stage: RaceStage;
   repairRound: number;
   /** 当前正在查看的阶段（回看时高亮对应节点）；缺省=跟随实际 stage。 */
   viewing?: RaceStage;
+  /** 是否有三个选手（首节点展示「三规划」）。 */
+  hasRacerC?: boolean;
   /** 提供则节点可点击回看（仅已到达的节点）。 */
   onPick?: (stage: RaceStage) => void;
 }): JSX.Element {
@@ -67,7 +70,7 @@ export default function RaceCircuit({
   return (
     <div className="mx-auto flex w-full max-w-3xl items-start px-6 py-4">
       {NODES.map((n, i) => {
-        const label = t(n.labelKey);
+        const label = t(n.labelKeyThree && hasRacerC ? n.labelKeyThree : n.labelKey);
         const finished = stage === 'done';
         const done = finished || active > i;
         const isActive = !finished && active === i;

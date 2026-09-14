@@ -47,6 +47,7 @@ import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@sha
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { cleanGoalObjective } from '@shared/goal';
+import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey, raceStageKey } from '../i18n';
@@ -72,11 +73,11 @@ import { activeFirstRoots } from '../workspaceContext';
 import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
-import { resolveVisiblePlan } from './planVisibility';
+import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
-import { resolveVisibleChanges } from './changesVisibility';
+import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
@@ -1788,7 +1789,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   const unfinishedTip = activeUnfinished
     ? activeUnfinished.interrupted
       ? t('composerRaceResume')
-      : `${t('composerRaceRunning')} · ${t(raceStageKey(activeUnfinished.stage))}`
+      : `${t('composerRaceRunning')} · ${t(raceStageKey(activeUnfinished.stage, Boolean(activeUnfinished.roles?.racerC)))}`
     : t('composerRaceRunning');
   // 图标与 text 着色（currentColor）：进行中=accent 色字、待继续=warn 色字。
   const tint = running
@@ -2082,7 +2083,6 @@ export function ModelPicker({
       ? t('effortFollowDefault')
       : effortItemLabel(resolved.value)
     : '';
-  const effortMaxed = resolved ? !showFollowDefault && resolved.index === resolved.options.length - 1 : false;
 
   const pick = (id: string): void => {
     if (effectBusy && id !== activeId) {
@@ -2201,9 +2201,7 @@ export function ModelPicker({
         {!hideEffort && resolved && (
           <>
             <span className="h-3 w-px shrink-0 self-center bg-line/90" />
-            <span
-              className={`shrink-0 font-medium ${effortMaxed ? 'effort-max-label' : 'text-ink-soft'}`}
-            >
+            <span className="shrink-0 font-medium text-ink-soft">
               {effortDisplay}
             </span>
           </>
@@ -2286,11 +2284,7 @@ export function ModelPicker({
                         <span className="text-[11px] font-medium text-ink-faint">
                           {t('effort')}
                         </span>
-                        <span
-                          className={`text-[12px] font-medium transition-colors duration-200 ${
-                            effortMaxed ? 'effort-max-label' : 'text-ink'
-                          }`}
-                        >
+                        <span className="text-[12px] font-medium text-ink transition-colors duration-200">
                           {effortDisplay}
                         </span>
                       </div>
@@ -2564,13 +2558,6 @@ export function ModelPicker({
   );
 }
 
-/** 上下文窗口紧凑格式：1000000 → 1M、256000 → 256K。 */
-function fmtCtxWindow(n: number): string {
-  if (n >= 1_000_000) return `${n % 1_000_000 === 0 ? n / 1_000_000 : (n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1000) return `${Math.round(n / 1000)}K`;
-  return String(n);
-}
-
 /** 思考深度 — codex 桌面版同款滑条交互：弹层里一列 4 档滑轨，
  *  拖动/点击档位即选，标题行实时显示当前档位名。sidechat 复用（align="left"）。
  *  opencode：档位 = 模型 reasoning variants 键名（none/high 等），无 variants
@@ -2681,7 +2668,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             }}
             className="flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''}>{kLabel(kEffort)}</span>
+            <span>{kLabel(kEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2689,7 +2676,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-2xl border border-line bg-bg-input p-4 shadow-lg ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${kIdx === kEfforts.length - 1 ? 'effort-max-label' : ''}`}>{kLabel(kEffort)}</span>
+                <span className="text-ui font-medium text-ink">{kLabel(kEffort)}</span>
               </div>
               <EffortSlider index={kIdx} count={kEfforts.length} onSelect={kSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2736,7 +2723,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}>{ompLabel(ompEffort)}</span>
+            <span>{ompLabel(ompEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2744,7 +2731,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${ompIdx === ompEfforts.length - 1 ? 'effort-max-label' : ''}`}>{ompLabel(ompEffort)}</span>
+                <span className="text-ui font-medium text-ink">{ompLabel(ompEffort)}</span>
               </div>
               <EffortSlider index={ompIdx} count={ompEfforts.length} onSelect={ompSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2777,7 +2764,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             onClick={() => setOpen(!open)}
             className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
           >
-            <span className={cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}>{cLabel(cEffort)}</span>
+            <span>{cLabel(cEffort)}</span>
           </button>
         </>
         {menuOpen && (
@@ -2785,7 +2772,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
             <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
             <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
               <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${cIdx === CLAUDE_EFFORTS.length - 1 ? 'effort-max-label' : ''}`}>{cLabel(cEffort)}</span>
+                <span className="text-ui font-medium text-ink">{cLabel(cEffort)}</span>
               </div>
               <EffortSlider index={cIdx} count={CLAUDE_EFFORTS.length} onSelect={cSelect} />
               <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2826,9 +2813,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           }}
           className="flex items-center gap-1 whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
-          <span className={!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}>
-            {showFollowDefault ? t('effortFollowDefault') : label(effort)}
-          </span>
+          <span>{showFollowDefault ? t('effortFollowDefault') : label(effort)}</span>
         </button>
       </>
       {menuOpen && (
@@ -2836,9 +2821,7 @@ export function EffortPicker({ sessionId, align = 'right' }: { sessionId: string
           <div className={`fixed inset-0 z-30 ${effortLeaving ? 'overlay-out' : 'overlay-in'}`} onClick={() => setOpen(false)} />
           <div style={popupStyle()} className={`z-40 rounded-[22px] border border-line/70 bg-bg-input p-4 shadow-xl ${effortLeaving ? 'pop-out pointer-events-none' : 'pop-in'}`}>
             <div className="mb-3 flex items-center">
-                <span className={`text-ui font-medium ${!showFollowDefault && idx === efforts.length - 1 ? 'effort-max-label' : ''}`}>
-                  {showFollowDefault ? t('effortFollowDefault') : label(effort)}
-                </span>
+                <span className="text-ui font-medium text-ink">{showFollowDefault ? t('effortFollowDefault') : label(effort)}</span>
             </div>
             <EffortSlider index={idx} count={efforts.length} onSelect={select} />
             <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -2939,7 +2922,7 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
 
   return (
     <div className="relative">
-      <Tip content={`${t('context')} ${Math.round(pct * 100)}% · ${usage.used.toLocaleString()} / ${usage.size.toLocaleString()} tokens`}>
+      <Tip content={`${t('context')} ${Math.round(pct * 100)}% · ${fmtTokens(usage.used)} / ${fmtTokens(usage.size)} tokens`}>
         <button
           onClick={() => setOpen(!open)}
           className="flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-bg-hover"
@@ -3061,11 +3044,6 @@ function CtxFullDialog({
   );
 }
 
-function fmtTokens(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`;
-  return String(n);
-}
-
 // ------------------------------------------------------------------ goal
 
 /** GoalBar 计时锚点台账（模块级，按 sessionId）—— 引擎只在结算点（回合边界/
@@ -3148,7 +3126,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
     <div className="border-b border-line bg-bg-panel">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
         {/* tokens/预算是 goal 级统计 —— tip 挂目标图标；计时器自解释不挂 tip。 */}
-        <Tip content={`${t('goalTokensTitle', { n: goal.tokensUsed.toLocaleString() })}${goal.tokenBudget ? t('goalTokensBudget', { n: goal.tokenBudget.toLocaleString() }) : ''}`} side="bottom">
+        <Tip content={`${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`} side="bottom">
           <span className="inline-flex shrink-0 self-center">
             <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
           </span>
@@ -3162,7 +3140,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
         <span
           className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
         >
-          {formatElapsed(displaySeconds * 1000)}
+          {fmtElapsedClock(displaySeconds * 1000)}
         </span>
         {!terminalGoal && (paused ? (
           <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
@@ -3711,12 +3689,4 @@ function DropdownItem({
       {children}
     </button>
   );
-}
-
-function formatElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
 }

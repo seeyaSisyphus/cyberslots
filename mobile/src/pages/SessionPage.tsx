@@ -27,7 +27,8 @@ import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
 import WorktreeMergeSheet from '../components/WorktreeMergeSheet';
-import { hasVisibleActivity, mergeStreamEcho } from '../components/turnFold';
+import { hasVisibleActivity } from '@shared/turnFold';
+import { mergeStreamEcho } from '../components/turnFold';
 import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
@@ -46,8 +47,8 @@ import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
 import PlanWidget from '../components/PlanWidget';
 import CronRail, { useCronRailView } from '../components/CronRail';
-import { resolveVisiblePlan } from '../components/planVisibility';
-import { resolveVisibleChanges } from '../components/changesVisibility';
+import { resolveVisiblePlan } from '@shared/planVisibility';
+import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -3177,6 +3178,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   /** 删除队列项：synced 项先本地乐观移除再转发桌面（快照推送随后最终对账）。 */
   const deleteQueuedItem = async (q: QueuedMessage): Promise<void> => {
+    haptics.impact('light');
     if (q.synced && connState !== 'ready') {
       showToast('未连接，无法同步删除');
       return;
@@ -3195,6 +3197,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *  手机自己上传的图片（imageDatas 仍在内存）可完整回填；桌面来源只回填正文。
    *  goal 队列项编辑后仍以 goal 提交（恢复目标模式开关，同桌面 Composer）。 */
   const editQueuedItem = (q: QueuedMessage): void => {
+    haptics.impact('light');
     if (q.synced && connState !== 'ready') {
       showToast('未连接，无法同步编辑');
       return;
@@ -3221,6 +3224,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *  本机注入路径（接受即出队，不接受降级队首），空闲竞态直接发送。 */
   const steerQueuedItem = async (q: QueuedMessage): Promise<void> => {
     if (steeringId || q.steering || !session) return;
+    haptics.impact('light');
     setSteeringId(q.id);
     setQueuedSteering(sessionId, q.id, true);
     try {
@@ -3292,6 +3296,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const t = e.touches[0]!;
     const q = displayQueue[index];
     if (!q || leavingIds.has(q.id) || leavingIds.size > 0) return;
+    haptics.selection();
     const fromList = q.synced
       ? (useRemoteStore.getState().queues[sessionId] ?? []).filter((x) => x.synced)
       : [];
@@ -3314,6 +3319,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
     }
     if (target !== d.index) {
+      haptics.selection();
       moveQueued(sessionId, d.index, target);
       dragRef.current = { ...d, index: target, startY: t.clientY };
       setDragIndex(target);
@@ -3529,7 +3535,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <button
             ref={titleBtnRef}
-            onClick={() => setShowTitleMenu(true)}
+            onClick={() => {
+              haptics.impact('light');
+              setShowTitleMenu(true);
+            }}
             aria-label="对话操作"
             className="min-w-0 truncate rounded-lg px-1 py-1 text-left text-[14px] font-medium transition-opacity active:opacity-60"
           >
@@ -3549,7 +3558,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     ? ` · ${t('worktreeTipPending')}`
                     : ''
               }`}
-              onClick={() => setMergeOpen(true)}
+              onClick={() => {
+                haptics.impact('light');
+                setMergeOpen(true);
+              }}
               className="flex shrink-0 items-center rounded-md px-1.5 py-0.5 text-[11px] transition active:scale-95"
               style={
                 wtBadgeTone === 'conflict'
@@ -3565,6 +3577,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           {sessionCrons.length > 0 && (
             <button
               onClick={() => {
+                haptics.impact('light');
                 setCronInitialCreate(false);
                 setShowCron(true);
               }}
@@ -3585,7 +3598,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
         {effectiveArchivedView && (
           <button
-            onClick={() => setShowExport(true)}
+            onClick={() => {
+              haptics.impact('light');
+              setShowExport(true);
+            }}
             aria-label={t('exportChat')}
             title={t('exportChat')}
             className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
@@ -3828,7 +3844,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     key=queueBump 新消息入队时整条闪 accent（桌面 queue-bump 同款）。 */}
             {/* 图标槽与列表项拖拽手柄统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴横向错位 */}
             <div key={queueBump} className="queue-bump flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
-              <button onClick={() => setQueueExpanded((v) => !v)} className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
+              <button
+                type="button"
+                onClick={() => {
+                  haptics.impact('light');
+                  setQueueExpanded((v) => !v);
+                }}
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                aria-expanded={queueExpanded}
+              >
                 <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                   <ChevronRight size={12} className={`shrink-0 transition-transform ${queueExpanded ? 'rotate-90' : ''}`} />
                 </span>
@@ -4000,6 +4024,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
+                      haptics.impact('light');
                       if (im.previewUrl.startsWith('blob:')) {
                         try { URL.revokeObjectURL(im.previewUrl); } catch { /* ignore */ }
                       }
@@ -4048,7 +4073,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             <div className="flex shrink-0 items-center">
               <button
                 ref={engineBtnRef}
-                onClick={() => setShowEnginePicker(true)}
+                onClick={() => {
+                  haptics.impact('light');
+                  setShowEnginePicker(true);
+                }}
                 aria-label={`引擎：${ENGINE_DISPLAY[session.engine] ?? session.engine}`}
                 className="flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition hover:text-ink active:bg-bg-hover active:text-ink active:scale-90"
               >
@@ -4062,7 +4090,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   且随输入卡（含键盘避让抬升）整体同步移动。 */}
               <div className="relative -ml-1 shrink-0 self-center">
                 <button
-                  onClick={() => setShowMore(true)}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowMore(true);
+                  }}
                   aria-label="会话选项"
                   className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
                   style={{
@@ -4102,6 +4133,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         <button
                           type="button"
                           onClick={() => {
+                            haptics.impact('light');
                             triggerImagePicker(fileInputRef.current, () => setShowMore(false));
                           }}
                           className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
@@ -4117,6 +4149,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
                         <button
                           onClick={() => {
+                            haptics.impact('light');
                             setShowMore(false);
                             setShowExpandedInput(true);
                           }}
@@ -4131,6 +4164,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         {unfinishedRace ? (
                           <button
                             onClick={() => {
+                              haptics.impact('light');
                               setShowMore(false);
                               location.hash = `race/${unfinishedRace.id}`;
                             }}
@@ -4146,6 +4180,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           <>
                             <button
                               onClick={() => {
+                                haptics.impact('light');
                                 setShowMore(false);
                                 setRaceFireOpen(true);
                               }}
@@ -4159,6 +4194,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                             {lastFinishedRace && (
                               <button
                                 onClick={() => {
+                                  haptics.impact('light');
                                   setShowMore(false);
                                   location.hash = `race/${lastFinishedRace.id}`;
                                 }}
@@ -4222,6 +4258,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                               <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
                               <button
                                 onClick={() => {
+                                  haptics.impact('light');
                                   togglePlanMode(!isPlan);
                                   setShowMore(false);
                                 }}
@@ -4245,6 +4282,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                                 <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
                                 <button
                                   onClick={() => {
+                                    haptics.impact('light');
                                     toggleGoalMode(!goalMode);
                                     if (goalCapable) setShowMore(false);
                                   }}
@@ -4271,7 +4309,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               {isOverThreeLines && (
                 <button
                   type="button"
-                  onClick={() => setShowExpandedInput(true)}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowExpandedInput(true);
+                  }}
                   aria-label={t('expandInput')}
                   title={t('expandInput')}
                   className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-ink-soft transition active:bg-bg-hover active:text-ink active:scale-90"
@@ -4284,7 +4325,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <button
                   ref={planBtnRef}
                   type="button"
-                  onClick={() => setShowPlanTip((v) => !v)}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowPlanTip((v) => !v);
+                  }}
                   aria-label={t('planMode')}
                   className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
@@ -4299,7 +4343,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <button
                   ref={goalBtnRef}
                   type="button"
-                  onClick={() => setShowGoalTip((v) => !v)}
+                  onClick={() => {
+                    haptics.impact('light');
+                    setShowGoalTip((v) => !v);
+                  }}
                   aria-label={t('goalMode')}
                   className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full transition active:bg-bg-hover active:scale-90"
                   style={{
@@ -4509,6 +4556,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <button
                 type="button"
                 onClick={() => {
+                  haptics.impact('light');
                   setShowPlanTip(false);
                   togglePlanMode(false);
                 }}
@@ -4557,6 +4605,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               <button
                 type="button"
                 onClick={() => {
+                  haptics.impact('light');
                   setShowGoalTip(false);
                   setGoalMode(false);
                 }}
@@ -4591,6 +4640,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {/* 组 1：基础配置与工作区 */}
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         setRenameDraft(session?.title ?? '');
                         setShowRename(true);
@@ -4603,8 +4653,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     </button>
                     {session?.chatMode === 'work' && (
                       <button
-                        onClick={() => void openWorkspaceSheet()}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                        onClick={() => {
+                          haptics.impact('light');
+                          void openWorkspaceSheet();
+                        }}
                       >
                         <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗂</span>
                         <span>工作区与目录</span>
@@ -4612,8 +4664,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     )}
                     {session?.chatMode === 'work' && (
                       <button
-                        onClick={() => void openFilesSheet()}
-                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                        onClick={() => {
+                          haptics.impact('light');
+                          void openFilesSheet();
+                        }}
                       >
                         <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📄</span>
                         <span>文件与变更</span>
@@ -4622,6 +4676,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {session?.chatMode === 'work' && (
                       <button
                         onClick={() => {
+                          haptics.impact('light');
                           setShowTitleMenu(false);
                           setShowTerm(true);
                         }}
@@ -4635,6 +4690,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {liveCapable && (
                       <button
                         onClick={() => {
+                          haptics.impact('light');
                           setShowTitleMenu(false);
                           setShowLive(true);
                         }}
@@ -4653,6 +4709,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {/* 组 2：状态、分支与归档 */}
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         void pinSession(sessionId, !session?.pinned);
                       }}
@@ -4665,6 +4722,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     </button>
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         void lockSession(sessionId, !session?.locked);
                       }}
@@ -4677,6 +4735,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     </button>
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         openSidechat();
                       }}
@@ -4687,6 +4746,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     </button>
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         void forkChat();
                       }}
@@ -4704,6 +4764,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           showToast(t('archiveLockedToast'));
                           return;
                         }
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         void archiveSession(sessionId).then(() => {
                           window.location.hash = '#/';
@@ -4721,6 +4782,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {/* 组 3：定时任务 */}
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         setCronInitialCreate(true);
                         setShowCron(true);
@@ -4732,6 +4794,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     </button>
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         setCronInitialCreate(false);
                         setShowCron(true);
@@ -4750,6 +4813,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                     {/* 已归档会话可用只读菜单项 */}
                     <button
                       onClick={() => {
+                        haptics.impact('light');
                         setShowTitleMenu(false);
                         setCronInitialCreate(false);
                         setShowCron(true);
@@ -4767,6 +4831,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 {/* 组 4：数据导出与用量 */}
                 <button
                   onClick={() => {
+                    haptics.impact('light');
                     setShowTitleMenu(false);
                     setShowExport(true);
                   }}
@@ -4779,6 +4844,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 </button>
                 <button
                   onClick={() => {
+                    haptics.impact('light');
                     setShowTitleMenu(false);
                     setShowUsageSheet(true);
                   }}

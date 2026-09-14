@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ArrowUp, ArrowUpDown, Check, ChevronRight, ChevronUp, Folder, FolderPlus, LayoutGrid, List, Monitor, X } from 'lucide-react';
 
 import type { RemoteFsListing } from '@shared/remote';
+import { formatMtime } from '@shared/format';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
@@ -49,16 +50,6 @@ const readSavedSort = (): FolderSortMode => {
   return 'name-asc';
 };
 
-function formatMtime(mtimeMs?: number): string {
-  if (!mtimeMs) return '';
-  const d = new Date(mtimeMs);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hour = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${year}/${month}/${day} ${hour}:${min}`;
-}
 export function FolderBrowserModal({
   open,
   onClose,

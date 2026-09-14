@@ -11,7 +11,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
 
-import { arrangeSessions, filterCollapsedBranches } from '../sessionTree';
+import { baseName, timeAgo } from '@shared/format';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse } from '../sessionTree';
 
 import type { SessionSummary } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
@@ -21,22 +22,6 @@ import { haptics } from '../../services/haptics';
 import { Sheet } from '../Sheet';
 import { EngineIcon } from '../EngineIcon';
 import { Segmented } from '../Segmented';
-
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
-}
-
-/** 相对时间短格式（与 CronSheet timeAgo 同口径：刚刚 / Nm / Nh / Nd）。 */
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const isZh = useI18nStore.getState().locale === 'zh';
-  if (diff < 60_000) return isZh ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
-}
 
 type TimeField = 'created' | 'updated';
 type TimeRange = 'all' | 'today' | 'd3' | 'd7' | 'd30';
@@ -119,6 +104,12 @@ export function SessionPickerSheet({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useRemoteStore((s) => s.sessions);
+  const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  // 树形宇宙含归档成员：父级归档后子会话仍沿 parentId 链挂靠最近存活祖先。
+  const treeUniverse = useMemo(
+    () => mergeSessionUniverse(sessions, archivedSessions),
+    [sessions, archivedSessions],
+  );
   const [query, setQuery] = useState('');
   const [timeField, setTimeField] = useState<TimeField>('updated');
   const [timeRange, setTimeRange] = useState<TimeRange>('all');
@@ -325,7 +316,7 @@ export function SessionPickerSheet({
                 </div>
                 <div className="space-y-0.5">
                   {(() => {
-                    const arranged = arrangeSessions(g.sessions, sessions);
+                    const arranged = arrangeSessions(g.sessions, treeUniverse);
                     const visibleRows = filterCollapsedBranches(arranged, collapsedBranchIds);
                     return visibleRows.map((row) => {
                       const m = row.session;
@@ -401,7 +392,7 @@ export function SessionPickerSheet({
 
                           {/* 时间 */}
                           <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
-                            {timeAgo(tsOf(m, timeField))}
+                            {timeAgo(tsOf(m, timeField), useI18nStore.getState().locale)}
                           </span>
                         </div>
                       );

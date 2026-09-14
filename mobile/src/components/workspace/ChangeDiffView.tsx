@@ -10,7 +10,7 @@ import { client } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import { BrandSpinner } from '../BrandSpinner';
 import { DiffStat } from '../changeStats';
-import { buildRows, foldRows, type Row } from './diffRows';
+import { buildRows, foldRows, type Row } from '@shared/diffRows';
 
 export function ChangeDiffView({ sessionId, path, refreshKey }: { sessionId: string; path: string; refreshKey: number | string }): JSX.Element {
   const [data, setData] = useState<RemoteSessionChangeDiff | null>(null);

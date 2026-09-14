@@ -11,7 +11,7 @@ import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT } from '../i18n';
-import { findParseableMermaidSource } from './mermaidRepair';
+import { findParseableMermaidSource } from '@shared/mermaidRepair';
 import { rlog } from '../log/logger';
 
 type MermaidApi = (typeof import('mermaid'))['default'];

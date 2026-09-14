@@ -11,6 +11,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, Check, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
+import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { rlog } from '../log/logger';
 import { useT } from '../i18n';
@@ -28,7 +29,7 @@ import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
-import { effortLabel, modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
+import { modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { FolderBrowserModal } from './FolderBrowserModal';
 
 /** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
@@ -36,15 +37,6 @@ function taskTargetIds(task: CronTask): string[] {
   return [...new Set([...(task.sessionId ? [task.sessionId] : []), ...(task.sessionIds ?? [])])];
 }
 
-/** 相对时间短格式（与侧栏 timeAgo 同口径：刚刚 / Nm / Nh / Nd）。 */
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
-}
 const EMPTY: CronTask = {
   id: '',
   name: '',
@@ -484,7 +476,7 @@ function TaskRow({
               </>
             )}
             {' · '}
-            {timeAgo(latestRun.endedAt ?? latestRun.firedAt)}
+            {timeAgo(latestRun.endedAt ?? latestRun.firedAt, lang)}
           </button>
         </div>
       ) : (

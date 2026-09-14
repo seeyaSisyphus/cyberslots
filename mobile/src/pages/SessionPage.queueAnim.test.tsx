@@ -31,13 +31,20 @@ vi.mock('../rpc/client', async (importOriginal) => {
     onState(): () => void { return () => undefined; }
     onRefresh(): () => void { return () => undefined; }
   }
-  return { ...orig, RpcClient: RpcClientMock };
+  class RpcErrorMock extends Error {
+    constructor(public code: number, message: string) {
+      super(message);
+      this.name = 'RpcError';
+    }
+  }
+  return { ...orig, RpcClient: RpcClientMock, RpcError: RpcErrorMock };
 });
 
 import SessionPage from './SessionPage';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 import type { SessionRuntimeView, SessionSummary } from '../rpc/protocol';
+import { haptics } from '../services/haptics';
 
 function seedSession(id: string, extra?: Partial<SessionSummary>): void {
   useRemoteStore.setState({
@@ -161,5 +168,32 @@ describe('SessionPage 排队队列动画集成测试', () => {
     expect(host.querySelector('.queue-bump')).toBeNull();
     // 消息流中成功桥接出该项的用户气泡
     expect(host.textContent).toContain('第一条排队消息');
+  });
+
+  it('点击等待发送队列头部切换展开/折叠时触发 light 触觉反馈', async () => {
+    const impactSpy = vi.spyOn(haptics, 'impact');
+    seedSession('s-q-2');
+    useRemoteStore.setState({
+      queues: {
+        's-q-2': [
+          { id: 'item-1', text: '待发送消息', createdAt: 1000, synced: true },
+        ],
+      },
+    });
+
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<SessionPage sessionId="s-q-2" />);
+      await vi.advanceTimersByTimeAsync(50);
+    });
+    const toggleBtn = host.querySelector('.queue-bump button') as HTMLButtonElement;
+    expect(toggleBtn).not.toBeNull();
+
+    await act(async () => {
+      toggleBtn.click();
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    expect(impactSpy).toHaveBeenCalledWith('light');
   });
 });

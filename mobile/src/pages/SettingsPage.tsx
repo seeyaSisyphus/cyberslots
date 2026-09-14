@@ -69,6 +69,10 @@ const CATEGORIES: CategoryItem[] = [
 ];
 
 function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPatch): PublicSettings {
+  // engineDefaults 本地乐观投影：**刻意与服务端 sanitize 口径相反** —— 这里必须保留显式空串
+  // （'' = 清空信号，JSON 会丢 undefined，用 undefined 表达清空会被服务端当作「未提供」保留旧值）；
+  // 而 @shared/engineDefaults 的 mergeEngineDefaultsPatch 是服务端 sanitize（空串 = 删除字段回落引擎默认）。
+  // 二者语义不同（复用准入两问第一问不成立），故不合并，勿改成共享实现（详见 AGENTS.md 复用契约）。
   const engineDefaults = { ...(prev.engineDefaults ?? {}) };
   if (patch.engineDefaults) {
     for (const [engine, entry] of Object.entries(patch.engineDefaults)) {

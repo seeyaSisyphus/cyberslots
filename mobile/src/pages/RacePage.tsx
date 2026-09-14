@@ -17,6 +17,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
+import { PlanetOrbit } from '../components/PlanetOrbit';
 import RaceArtifactSheet from '../components/RaceArtifactSheet';
 import RaceLaneSheet from '../components/RaceLaneSheet';
 import RaceAuditCard from '../components/RaceAuditCard';
@@ -24,16 +25,13 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
+import { RACE_STAGE_ORDER, isTerminalStage } from '@shared/race';
+import { fmtTokens } from '@shared/format';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
-const STAGE_ORDER: RemoteRaceStage[] = [
-  'planning',
-  'rebuttal',
-  'judging',
-  'building',
-  'auditing',
-  'done',
-];
+/** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
+ *  顺序唯一真源在 @shared/race 的 RACE_STAGE_ORDER，端内不再重定义。 */
+const STAGE_ORDER: RemoteRaceStage[] = RACE_STAGE_ORDER.filter((stage) => stage !== 'config');
 
 const ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
@@ -146,55 +144,7 @@ function artifactRoleOf(kind: RemoteRaceArtifactKind): RemoteRaceRole {
       return 'preJudge';
   }
 }
-/** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
 
-/** 正在进行的环节：外侧金色引力星轨 + 三星芒环绕公转 Loading 动效（与首页同款） */
-function PlanetOrbit(): JSX.Element {
-  return (
-    <div className="pointer-events-none absolute -inset-2 flex items-center justify-center overflow-visible">
-      <svg width="38" height="38" viewBox="0 0 38 38" fill="none" className="overflow-visible">
-        {/* 淡淡的金色引力星轨 */}
-        <circle
-          cx="19"
-          cy="19"
-          r="14"
-          stroke="var(--accent)"
-          strokeWidth="0.8"
-          strokeDasharray="1.5 2.5"
-          opacity="0.35"
-        />
-        {/* 顺时针公转星芒群 */}
-        <g className="engine-orbit-ring" style={{ transformOrigin: '19px 19px' }}>
-          {/* 主星芒 (12点) */}
-          <path
-            className="brand-sparkle"
-            style={{ animationDelay: '0s' }}
-            d={starPath(19, 5, 2.2)}
-            fill="var(--brand-star, #cea54b)"
-          />
-          {/* 次星芒 (4点 120° 间距) */}
-          <path
-            className="brand-sparkle"
-            style={{ animationDelay: '-0.8s' }}
-            d={starPath(31.12, 26, 1.8)}
-            fill="var(--brand-star, #cea54b)"
-          />
-          {/* 伴星芒 (8点 240° 间距) */}
-          <path
-            className="brand-sparkle"
-            style={{ animationDelay: '-0.4s' }}
-            d={starPath(6.88, 26, 1.4)}
-            fill="var(--brand-star, #cea54b)"
-          />
-        </g>
-      </svg>
-    </div>
-  );
-}
 
 /** 选手与实施角色引擎图标圆片（运行态挂载行星引力公转星轨 Loading 动效） */
 function RacerEngineBadge({
@@ -219,48 +169,10 @@ function RacerEngineBadge({
       aria-hidden
     >
       <EngineIcon engine={engine} size={14} className="shrink-0" />
-      {isRunning ? (
-        <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-            {/* 淡淡的金色引力星轨 */}
-            <circle
-              cx="16"
-              cy="16"
-              r="14"
-              stroke="var(--accent)"
-              strokeWidth="0.75"
-              strokeDasharray="1.5 2.5"
-              opacity="0.35"
-            />
-            {/* 顺时针公转星芒群 */}
-            <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-              {/* 主星芒 (12点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '0s' }}
-                d={starPath(16, 2, 2.6)}
-                fill="var(--brand-star, #cea54b)"
-              />
-              {/* 次星芒 (4点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '-0.8s' }}
-                d={starPath(28.12, 23, 2.0)}
-                fill="var(--brand-star, #cea54b)"
-              />
-              {/* 伴星芒 (8点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '-0.4s' }}
-                d={starPath(3.88, 23, 1.6)}
-                fill="var(--brand-star, #cea54b)"
-              />
-            </g>
-          </svg>
-        </div>
-      ) : status === 'stopped' ? (
+      {isRunning && <PlanetOrbit orbitRadius={14} starSizes={[3.2, 2.6, 2.0]} />}
+      {status === 'stopped' && (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
-      ) : null}
+      )}
     </span>
   );
 }
@@ -310,43 +222,111 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   }, [race?.adoptStrategy]);
 
 
-  // 产物 chips：存在性位图驱动（planA/B/C、rebuttalA/B/C）+ 最终方案，并携带产出它的引擎与模型。
-  const artifactChips = useMemo(() => {
+  // 产物分组：每个选手独占一行（包含该选手的方案和反驳），交付产物（最终方案/审计）独立一行。
+  const artifactGroups = useMemo(() => {
     const art: Record<string, boolean | undefined> = race?.artifacts ?? {};
-    const chips: {
+    type ChipItem = {
       kind: RemoteRaceArtifactKind;
       title: string;
       engine?: string;
       modelId?: string;
-    }[] = [];
+    };
+    const racerRows: { role: RemoteRaceRole; letter: 'A' | 'B' | 'C'; chips: ChipItem[] }[] = [];
+
     for (const letter of ['A', 'B', 'C'] as const) {
-      const kind = `plan${letter}` as RemoteRaceArtifactKind;
       const role = `racer${letter}` as const;
       const cfg = race?.roles[role];
-      if (art[kind]) chips.push({ kind, title: t('raceArtifactPlan', { letter }), engine: cfg?.engine, modelId: cfg?.modelId });
+      if (!cfg) continue;
+
+      const chips: ChipItem[] = [];
+      const planKind = `plan${letter}` as RemoteRaceArtifactKind;
+      const rebuttalKind = `rebuttal${letter}` as RemoteRaceArtifactKind;
+
+      if (art[planKind]) {
+        chips.push({
+          kind: planKind,
+          title: t('raceArtifactPlan', { letter }),
+          engine: cfg.engine,
+          modelId: cfg.modelId,
+        });
+      }
+      if (art[rebuttalKind]) {
+        chips.push({
+          kind: rebuttalKind,
+          title: t('raceArtifactRebuttal', { letter }),
+          engine: cfg.engine,
+          modelId: cfg.modelId,
+        });
+      }
+
+      if (chips.length > 0) {
+        racerRows.push({ role, letter, chips });
+      }
     }
-    for (const letter of ['A', 'B', 'C'] as const) {
-      const kind = `rebuttal${letter}` as RemoteRaceArtifactKind;
-      const role = `racer${letter}` as const;
-      const cfg = race?.roles[role];
-      if (art[kind]) chips.push({ kind, title: t('raceArtifactRebuttal', { letter }), engine: cfg?.engine, modelId: cfg?.modelId });
-    }
+
+    const deliveryChips: ChipItem[] = [];
     if (race?.hasFinalPlan) {
       const cfg = race.roles.judge;
-      chips.push({ kind: 'finalPlan', title: t('raceFinalPlanTitle'), engine: cfg?.engine, modelId: cfg?.modelId });
+      deliveryChips.push({ kind: 'finalPlan', title: t('raceFinalPlanTitle'), engine: cfg?.engine, modelId: cfg?.modelId });
     }
     if (race?.audit?.hasBody) {
       const cfg = race.roles.auditor;
-      chips.push({ kind: 'audit', title: t('raceAuditReport'), engine: cfg?.engine, modelId: cfg?.modelId });
+      deliveryChips.push({ kind: 'audit', title: t('raceAuditReport'), engine: cfg?.engine, modelId: cfg?.modelId });
     }
-    return chips;
+
+    const totalCount = racerRows.reduce((sum, r) => sum + r.chips.length, 0) + deliveryChips.length;
+    return { racerRows, deliveryChips, totalCount };
   }, [race, t]);
 
   const openArtifact = (kind: RemoteRaceArtifactKind, title: string): void => {
     setArtifactTitle(title);
     setArtifactKind(kind);
   };
+  const renderArtifactChip = (c: {
+    kind: RemoteRaceArtifactKind;
+    title: string;
+    engine?: string;
+    modelId?: string;
+  }): JSX.Element => {
+    const isFinal = c.kind === 'finalPlan';
+    return (
+      <button
+        key={c.kind}
+        type="button"
+        onClick={() => openArtifact(c.kind, c.title)}
+        className="flex w-full min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95 text-left box-border"
+        style={{
+          border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
+          background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
+          color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
+        }}
+      >
+        {c.engine && <EngineIcon engine={c.engine} size={12} className="shrink-0 text-ink-faint" />}
+        <span className="shrink-0">{c.title}</span>
+        {c.modelId && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] opacity-60">
+            {c.modelId}
+          </span>
+        )}
+      </button>
+    );
+  };
 
+
+  /** 审计正文的本地摘要兜底（网络在途/失败时首帧即有内容可用）。
+   *  正文经 race.artifact 拉取；摘要在客户端按自身语言生成 —— 主进程只回正文，
+   *  不合成用户可见文案（手机端 locale 由设备决定，服务端无从得知）。 */
+  const artifactFallbackText = useMemo(() => {
+    if (!artifactKind || !race) return undefined;
+    const audit = artifactKind === 'audit' ? race.audit : undefined;
+    if (!audit) return undefined;
+    if (audit.issues.length > 0) {
+      const issues = audit.issues.map((it) => '- ' + it).join('\n');
+      return `## ${t('raceAuditSummaryFailedTitle')}\n\n### ${t('raceAuditSummaryIssues')}\n\n${issues}`;
+    }
+    if (audit.passed) return `## ${t('raceAuditSummaryPassedTitle')}\n\n✓ ${t('raceAuditSummaryPassedBody')}`;
+    return `## ${t('raceAuditSummaryFailedTitle')}\n\n${t('raceAuditSummaryNoIssues')}`;
+  }, [artifactKind, race, t]);
   // 页面打开期间投影轮询 2.5s（低延迟链路下近实时；race.updated 推送仍是主通道）。
   // 锁屏/切后台回前台时立即补拉，避免 iOS 挂起定时器造成短暂「不存在」空态。
   useEffect(() => {
@@ -471,7 +451,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           <span className="mr-1 inline-block select-none">🏇</span>
           <span>{race.prompt}</span>
         </h1>
-        {race.stage !== 'done' && (
+        {!isTerminalStage(race.stage) && (
           <button
             type="button"
             onClick={() => {
@@ -549,7 +529,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const isPassed = rank < currentIdx;
                 const isCurrent = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
                 const isReached = rank <= currentIdx;
-                const isRunning = isCurrent && race.stage !== 'done' && !race.interrupted;
+                const isRunning = isCurrent && !isTerminalStage(race.stage) && !race.interrupted;
 
                 return (
                   <div key={stage} className="flex flex-col items-center text-center">
@@ -624,7 +604,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 <X size={12} />
               </button>
             </div>
-            {race.stage !== 'done' && (
+            {!isTerminalStage(race.stage) && (
               <div className="mt-2 flex gap-1.5">
                 {/* 裁判出方案前被中止/报错 → 可反悔回选策略关口（而非按原策略重跑） */}
                 {race.stage === 'judging' && race.adoptStrategy && !race.hasFinalPlan && (
@@ -668,7 +648,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
         <RaceAuditCard race={race} onViewArtifact={openArtifact} />
 
-        {race.stage === 'done' ? (
+        {isTerminalStage(race.stage) ? (
           <div
             className="mb-3 rounded-2xl border px-3.5 py-2.5 text-[12px]"
             style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
@@ -693,35 +673,23 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           </div>
         ) : null}
 
-        {/* 产物 chips（方案/反驳/最终方案，点击看正文） */}
-        {artifactChips.length > 0 && (
+        {/* 产物区：每选手占一行（方案 + 反驳），交付产物独立一行 */}
+        {artifactGroups.totalCount > 0 && (
           <div className="mb-3">
-            <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">{t('raceArtifacts')}</div>
-            <div className="flex flex-wrap gap-1.5">
-              {artifactChips.map((c) => {
-                const isFinal = c.kind === 'finalPlan';
-                return (
-                  <button
-                    key={c.kind}
-                    type="button"
-                    onClick={() => openArtifact(c.kind, c.title)}
-                    className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95"
-                    style={{
-                      border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
-                      background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
-                      color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
-                    }}
-                  >
-                    {c.engine && <EngineIcon engine={c.engine} size={12} className="shrink-0 text-ink-faint" />}
-                    <span>{c.title}</span>
-                    {c.modelId && (
-                      <span className="max-w-[80px] truncate font-mono text-[9.5px] opacity-60">
-                        {c.modelId}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
+            <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+              {t('raceArtifacts')}
+            </div>
+            <div className="space-y-1.5">
+              {artifactGroups.racerRows.map((row) => (
+                <div key={row.role} data-racer-row={row.letter} className="grid grid-cols-2 gap-1.5">
+                  {row.chips.map((c) => renderArtifactChip(c))}
+                </div>
+              ))}
+              {artifactGroups.deliveryChips.length > 0 && (
+                <div className="grid grid-cols-2 gap-1.5">
+                  {artifactGroups.deliveryChips.map((c) => renderArtifactChip(c))}
+                </div>
+              )}
             </div>
           </div>
         )}
@@ -729,16 +697,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         {/* 参赛选手对决区 */}
         {racerRoles.length > 0 && (
           <div className="mb-3">
-            <div className="mb-1.5 flex items-center justify-between px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+            <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
               <span>{t('raceSectionRacers')}</span>
-              {adoptedRacer && <span className="text-[10px] text-ink-faint">已采纳方案</span>}
             </div>
             <div className="space-y-2">
               {racerRoles.map((role) => {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const status = isTerminalStage(race.stage) && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
                 const statusText =
                   status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 const letter = RACER_LETTER[role];
@@ -764,8 +731,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       background: 'var(--bg-panel)',
                     }}
                   >
-                    <div className="flex items-center gap-2">
-                      <RacerEngineBadge engine={cfg?.engine} status={status} />
+                    <div className="flex items-baseline gap-2">
+                      <span className="self-center shrink-0">
+                        <RacerEngineBadge engine={cfg?.engine} status={status} />
+                      </span>
                       <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
                         {t(ROLE_KEYS[role])}
                       </span>
@@ -775,7 +744,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                         </span>
                       )}
                       {isWinner && (
-                        <span className="rounded px-1.5 py-0.5 text-[9.5px] font-medium text-accent" style={{ background: 'var(--accent-soft)' }}>
+                        <span className="self-center rounded px-1.5 py-0.5 text-[9.5px] font-medium text-accent" style={{ background: 'var(--accent-soft)' }}>
                           {t('raceWinnerBadge')}
                         </span>
                       )}
@@ -797,7 +766,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           }
                         />
                       )}
-                      <span className="ml-auto text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                      <span className="ml-auto self-center text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
                         {statusText}
                       </span>
                     </div>
@@ -810,11 +779,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       <div className="mt-1.5 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                         <span className="inline-flex items-center gap-1">
                           <span className="font-semibold text-ink-soft">↑</span>
-                          <span>{(view.inputTokens ?? 0).toLocaleString()}</span>
+                          <span>{fmtTokens(view.inputTokens)}</span>
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <span className="font-semibold text-ink-soft">↓</span>
-                          <span>{(view.outputTokens ?? 0).toLocaleString()}</span>
+                          <span>{fmtTokens(view.outputTokens)}</span>
                         </span>
                       </div>
                     )}
@@ -842,7 +811,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const status = isTerminalStage(race.stage) && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
                 const statusText =
                   status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 return (
@@ -852,8 +821,10 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     className="w-full cursor-pointer rounded-2xl border p-3 text-left transition active:scale-[0.99]"
                     style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
                   >
-                    <div className="flex items-center gap-2">
-                      <RacerEngineBadge engine={cfg?.engine} status={status} />
+                    <div className="flex items-baseline gap-2">
+                      <span className="self-center shrink-0">
+                        <RacerEngineBadge engine={cfg?.engine} status={status} />
+                      </span>
                       <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
                         {t(ROLE_KEYS[role])}
                       </span>
@@ -862,7 +833,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           {cfg.modelId}
                         </span>
                       )}
-                      <span className="ml-auto text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                      <span className="ml-auto self-center text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
                         {statusText}
                       </span>
                     </div>
@@ -875,11 +846,11 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       <div className="mt-1.5 inline-grid grid-cols-2 gap-x-4 font-mono text-[10.5px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
                         <span className="inline-flex items-center gap-1">
                           <span className="font-semibold text-ink-soft">↑</span>
-                          <span>{(view.inputTokens ?? 0).toLocaleString()}</span>
+                          <span>{fmtTokens(view.inputTokens)}</span>
                         </span>
                         <span className="inline-flex items-center gap-1">
                           <span className="font-semibold text-ink-soft">↓</span>
-                          <span>{(view.outputTokens ?? 0).toLocaleString()}</span>
+                          <span>{fmtTokens(view.outputTokens)}</span>
                         </span>
                       </div>
                     )}
@@ -910,6 +881,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         kind={artifactKind}
         title={artifactTitle}
         roleConfig={artifactKind && race ? race.roles[artifactRoleOf(artifactKind)] : undefined}
+        fallbackText={artifactFallbackText}
         onClose={() => setArtifactKind(null)}
       />
 

@@ -10,6 +10,7 @@ import { Lightbox } from './Lightbox';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { MdFenceScope } from './mdFence';
+import { KIND_MAIN, isRejectOption } from '@shared/approvalOptions';
 import MdPre from './MdCodeBlock';
 
 
@@ -17,17 +18,6 @@ import MdPre from './MdCodeBlock';
  *  而重建 <pre>，导致代码块横向滚动位置归零。 */
 function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
   return <MdPre>{children}</MdPre>;
-}
-const KIND_MAIN: Record<string, true> = { allow_once: true, allow_always: true };
-function isRejectOption(o: { optionId: string; kind: string; name: string }): boolean {
-  return (
-    o.kind.startsWith('reject') ||
-    o.optionId === 'skip' ||
-    o.optionId === '__cancel__' ||
-    o.optionId === '__reject__' ||
-    o.name === '跳过' ||
-    o.name === 'Skip'
-  );
 }
 /** ApprovalCard — 审批/提问卡（规格 §5.4） */
 export function ApprovalCard({

@@ -6,7 +6,7 @@ import { act } from 'react-dom/test-utils';
 import { describe, expect, it, vi } from 'vitest';
 
 import { CodeEditor } from './CodeEditor';
-import { computeLineDiff, EMPTY_LINE_DIFF } from './diffRows';
+import { computeLineDiff, EMPTY_LINE_DIFF } from '@shared/diffRows';
 
 describe('CodeEditor 编辑态 git gutter', () => {
   it('在行号行左缘渲染 add / mod / del 同口径色条', async () => {

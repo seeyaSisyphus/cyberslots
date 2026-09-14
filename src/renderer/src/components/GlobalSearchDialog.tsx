@@ -27,8 +27,9 @@ import {
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { timeAgoLong } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
-import { worktreeDisplayRoot } from '../workspaceContext';
+import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
@@ -58,22 +59,6 @@ interface SelectableHitItem {
   snippet: string;
   msgKind?: string;
   meta: SessionMeta;
-}
-
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'just now';
-  if (diff < 3_600_000) {
-    const m = Math.floor(diff / 60_000);
-    return lang === 'zh' ? `${m} 分钟前` : `${m}m ago`;
-  }
-  if (diff < 86_400_000) {
-    const h = Math.floor(diff / 3_600_000);
-    return lang === 'zh' ? `${h} 小时前` : `${h}h ago`;
-  }
-  const d = Math.floor(diff / 86_400_000);
-  return lang === 'zh' ? `${d} 天前` : `${d}d ago`;
 }
 
 export default function GlobalSearchDialog({
@@ -473,11 +458,11 @@ export default function GlobalSearchDialog({
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-faint sm:flex">
                           <FolderGit2 size={11} className="self-center text-ink-softer" />
-                          <span className="max-w-[140px] truncate">{worktreeDisplayRoot(meta.worktree, meta.cwd).split(/[\\/]/).pop()}</span>
+                          <span className="max-w-[140px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
                         </span>
                       )}
                       <span className="w-[62px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
-                        {timeAgo(meta.updatedAt)}
+                        {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
                       </span>
                       <div className="flex w-3.5 shrink-0 items-center justify-center">
                         <CornerDownLeft
@@ -535,13 +520,13 @@ export default function GlobalSearchDialog({
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
                           <FolderGit2 size={10.5} className="self-center text-ink-softer" />
-                          <span className="max-w-[130px] truncate">{worktreeDisplayRoot(meta.worktree, meta.cwd).split(/[\\/]/).pop()}</span>
+                          <span className="max-w-[130px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
                         </span>
                       )}
                     </div>
                     <div className="flex shrink-0 items-center gap-2 pl-2">
                       <span className="text-[10.5px] tabular-nums text-ink-faint">
-                        {timeAgo(meta.updatedAt)}
+                        {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
                       </span>
                       <span className="rounded-full bg-bg px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
                         {group.totalMatches} 处匹配

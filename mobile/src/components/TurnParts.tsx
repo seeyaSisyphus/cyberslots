@@ -11,14 +11,22 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
-import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
-import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
+
+// 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
+type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
+type GroupEntry = GroupEntryOf<RemoteMessage>;
+type StreamItem = StreamItemOf<RemoteMessage>;
+import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { isFenceOnlyText } from '@shared/mdFence';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
-import { buildRows, foldRows, type Row } from './workspace/diffRows';
+import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
+import { haptics } from '../services/haptics';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
@@ -232,7 +240,14 @@ export function ThinkingBlock({
 
   return (
     <div>
-      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="flex items-center gap-2 py-0.5 text-left text-[13px]">
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          if (controlled) onExpandedChange?.(!open);
+          else setUserOpen(!open);
+        }}
+        className="flex items-center gap-2 py-0.5 text-left text-[13px]"
+      >
         <RowIconSlot style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
           <Ic name="brain" size={13} />
         </RowIconSlot>
@@ -241,7 +256,7 @@ export function ThinkingBlock({
             Thinking
           </span>
         ) : (
-          <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}</span>
+          <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDurationShort(elapsed)}` : ''}</span>
         )}
         {!!text && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
@@ -458,7 +473,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {/* 性能指标三维胶囊 */}
           {stats && (
             <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>⚡ {stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
               {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
               {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
             </div>
@@ -531,7 +546,11 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
   return (
     <div className="text-[13px]">
       <button
-        onClick={() => detail && setOpen(!open)}
+        onClick={() => {
+          if (!detail) return;
+          haptics.impact('light');
+          setOpen(!open);
+        }}
         className={`flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
@@ -687,7 +706,11 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       }`}
     >
       <button
-        onClick={() => hasDetail && setOpen(!open)}
+        onClick={() => {
+          if (!hasDetail) return;
+          haptics.impact('light');
+          setOpen(!open);
+        }}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
           hasDetail ? '' : 'cursor-default'
         }`}
@@ -972,10 +995,18 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
 function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { kind: 'thinking' }>; expanded: boolean; onToggle: () => void }): JSX.Element {
   const running = msg.streaming;
   const hasText = !!msg.text;
-  const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDuration(msg.durationMs)}` : ''}`;
+  const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
   return (
     <>
-      <button onClick={() => hasText && onToggle()} className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ minHeight: 20 }}>
+      <button
+        onClick={() => {
+          if (!hasText) return;
+          haptics.impact('light');
+          onToggle();
+        }}
+        className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`}
+        style={{ minHeight: 20 }}
+      >
         <RowIconSlot>
           <span
             className={`h-[12px] w-[3px] rounded-full ${running ? 'tool-tick-run' : ''}`}
@@ -1196,7 +1227,14 @@ function ToolSummary({
 }): JSX.Element {
   return (
     <div className="text-[13px]">
-      <button onClick={() => onOpenChange(!open)} className="flex items-center gap-2 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          onOpenChange(!open);
+        }}
+        className="flex items-center gap-2 py-0.5 text-left"
+        style={{ color: 'var(--ink-faint)' }}
+      >
         <RowIconSlot>
           <Ic name={gkind === 'shell' ? 'terminalSquare' : 'telescope'} size={13} />
         </RowIconSlot>
@@ -1238,11 +1276,18 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
   const [open, setOpen] = useState(false);
   return (
     <div>
-      <button onClick={() => setOpen(!open)} className="flex items-center gap-2 py-0.5 text-left text-[13px]" style={{ color: 'var(--ink-faint)' }}>
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          setOpen(!open);
+        }}
+        className="flex items-center gap-2 py-0.5 text-left text-[13px]"
+        style={{ color: 'var(--ink-faint)' }}
+      >
         <RowIconSlot>
           <Ic name="clock" size={13} />
         </RowIconSlot>
-        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDuration(durationMs)}` : ''}</span>
+        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDurationShort(durationMs)}` : ''}</span>
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
           <Ic name={open ? 'chevD' : 'chevR'} size={12} />
         </span>
@@ -1285,26 +1330,28 @@ export function TurnStats({
   const showTokens = !u?.approx;
   if (showTokens && input > 0) {
     const cachePct = cached > 0 ? ` (${((cached / input) * 100).toFixed(1)}%)` : '';
-    parts.push(`↑ ${fmtK(input)}${cachePct}`);
+    parts.push(`↑ ${fmtTokens(input)}${cachePct}`);
   } else if (showTokens && (u?.contextUsed ?? 0) > 0) {
-    parts.push(`↑ ${fmtK(u!.contextUsed!)}`);
+    parts.push(`↑ ${fmtTokens(u!.contextUsed!)}`);
   }
   if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
-    parts.push(`↓ ${fmtK(u.outputTokens)}`);
+    parts.push(`↓ ${fmtTokens(u.outputTokens)}`);
     // 同桌面：t/s 只按 LLM 实际输出流耗时；旧消息退回 apiDurationMs / 墙钟。
     const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
     if (rateMs != null && rateMs > 500) parts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
   }
-  if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
+  if (msg.durationMs) parts.push(fmtDurationShort(msg.durationMs));
   if (msg.stopReason === 'cancelled') parts.unshift('已停止');
   if (parts.length === 0 && msg.stopReason !== 'cancelled') return null;
 
   const copy = async (text: string, tag: 'answer' | 'conclusion'): Promise<void> => {
     try {
       await navigator.clipboard.writeText(text);
+      haptics.notification('success');
       setCopied(tag);
       setTimeout(() => setCopied(null), 1500);
     } catch {
+      haptics.notification('error');
       onToast('复制失败');
     }
   };
@@ -1325,7 +1372,14 @@ export function TurnStats({
             <Ic name={copied === 'answer' ? 'check' : 'copy'} size={11} />
           </button>
         )}
-        <button onClick={() => setInfoOpen((v) => !v)} className="shrink-0 rounded p-1" aria-label="回答信息">
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            setInfoOpen((v) => !v);
+          }}
+          className="shrink-0 rounded p-1"
+          aria-label="回答信息"
+        >
           <Ic name="info" size={11} />
         </button>
         {parts.map((part, i) => (

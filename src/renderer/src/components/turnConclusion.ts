@@ -1,5 +1,5 @@
 import type { UnifiedMessage } from '@shared/types';
-import { isFenceOnlyText } from '../mdFence';
+import { isFenceOnlyText } from '@shared/mdFence';
 
 type TextMessage = Extract<UnifiedMessage, { kind: 'text' }>;
 type TurnEndMessage = Extract<UnifiedMessage, { kind: 'turn_end' }>;

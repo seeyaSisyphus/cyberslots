@@ -21,11 +21,9 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
     vi.restoreAllMocks();
   });
 
-  it('渲染设置、归档、定时、用量四个选项，并正确响应点击', async () => {
+  it('渲染设置、归档、定时三个选项，不包含已常驻底栏的用量，并正确响应点击', async () => {
     const onClose = vi.fn();
     const onOpenCron = vi.fn();
-    const onOpenUsage = vi.fn();
-
     const root = createRoot(container);
     await act(async () => {
       root.render(
@@ -35,7 +33,6 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
           archivedCount={450}
           activeCronCount={3}
           onOpenCron={onOpenCron}
-          onOpenUsage={onOpenUsage}
         />,
       );
     });
@@ -44,10 +41,10 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
     expect(document.body.textContent).toContain('设置');
     expect(document.body.textContent).toContain('已归档会话');
     expect(document.body.textContent).toContain('450');
-    expect(document.body.textContent).toContain('定时任务');
+    expect(document.body.textContent).toContain('自动任务');
     expect(document.body.textContent).toContain('3');
-    expect(document.body.textContent).toContain('用量');
-
+    // 用量已常驻底部栏，更多菜单中不再包含用量入口
+    expect(document.body.textContent).not.toContain('用量');
     // 测试点击已归档
     const archiveBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('已归档会话'),
@@ -59,25 +56,15 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
     expect(onClose).toHaveBeenCalled();
     expect(location.hash).toBe('#archive');
 
-    // 测试点击定时任务
+    // 测试点击自动任务
     const cronBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('定时任务'),
+      b.textContent?.includes('自动任务'),
     );
     expect(cronBtn).toBeDefined();
     await act(async () => {
       cronBtn!.click();
     });
     expect(onOpenCron).toHaveBeenCalled();
-
-    // 测试点击用量统计
-    const usageBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('用量'),
-    );
-    expect(usageBtn).toBeDefined();
-    await act(async () => {
-      usageBtn!.click();
-    });
-    expect(onOpenUsage).toHaveBeenCalled();
 
     await act(async () => {
       root.unmount();
@@ -95,7 +82,6 @@ describe('HomeMoreMenu 首页底部管理与工具弹出卡片', () => {
           archivedCount={0}
           activeCronCount={0}
           onOpenCron={vi.fn()}
-          onOpenUsage={vi.fn()}
         />,
       );
     });

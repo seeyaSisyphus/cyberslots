@@ -8,7 +8,7 @@
  */
 
 import type { RemoteMessage } from '../rpc/protocol';
-import type { RenderItem } from '../components/turnFold';
+import type { RenderItemOf } from '@shared/turnFold';
 
 export interface MessageWindow {
   sessionId: string;
@@ -126,21 +126,21 @@ export function mergeGapWindow(
 }
 
 /** 渲染项稳定 key（与 SessionPage 渲染 key 保持同一套规则）。 */
-export function renderItemKey(it: RenderItem): string {
+export function renderItemKey(it: RenderItemOf<RemoteMessage>): string {
   if (it.type === 'worked') return `worked-${it.key}`;
   if (it.type === 'tools') return it.id;
   return it.msg.id;
 }
 
 /** 渲染项覆盖的消息 id（用于在折叠后的列表里定位「缺口右侧」锚点）。 */
-export function renderItemMessageIds(it: RenderItem): string[] {
+export function renderItemMessageIds(it: RenderItemOf<RemoteMessage>): string[] {
   if (it.type === 'msg') return [it.msg.id];
   if (it.type === 'tools') return it.entries.map((e) => e.id);
   return it.items.flatMap((x) => renderItemMessageIds(x));
 }
 
 /** 渲染项头部消息 id（用于标记「新前插内容」的入场动画范围）。 */
-export function renderItemHeadId(it: RenderItem): string | undefined {
+export function renderItemHeadId(it: RenderItemOf<RemoteMessage>): string | undefined {
   if (it.type === 'msg') return it.msg.id;
   if (it.type === 'tools') return it.entries[0]?.id;
   return it.items[0] ? renderItemHeadId(it.items[0]) : undefined;

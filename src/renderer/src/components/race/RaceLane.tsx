@@ -13,7 +13,8 @@ import { BrandHero, BrandSpinner } from '../brand';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import EliminateButton from './EliminateButton';
-import MessageList, { fmtElapsed } from '../MessageList';
+import MessageList from '../MessageList';
+import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
 
 export default function RaceLane({

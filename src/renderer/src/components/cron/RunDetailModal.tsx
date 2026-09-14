@@ -18,6 +18,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition } from '../../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
 import { Tip } from '../Tip';
+import { fmtDurationCron } from '@shared/format';
 
 const STATUS_KEY: Record<CronRunItemStatus, MsgKey> = {
   pending: 'cronRunStatusPending',
@@ -39,14 +40,6 @@ function RunItemIcon({ status }: { status: CronRunItemStatus }): JSX.Element {
 }
 
 /** 耗时短格式：42s / 3m12s / 1h5m。 */
-function fmtDur(ms: number): string {
-  const s = Math.max(0, Math.round(ms / 1000));
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${s % 60 > 0 ? `${s % 60}s` : ''}`;
-  return `${Math.floor(m / 60)}h${m % 60 > 0 ? `${m % 60}m` : ''}`;
-}
-
 export function RunDetailModal({
   open,
   task,
@@ -218,7 +211,7 @@ export function RunDetailModal({
                         </Tip>
                         <span className={`shrink-0 text-[10.5px] ${item.status === 'error' ? 'text-err' : 'text-ink-faint'}`}>{t(STATUS_KEY[item.status])}</span>
                         <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">
-                          {item.startedAt != null && item.endedAt != null ? fmtDur(item.endedAt - item.startedAt) : ''}
+                          {item.startedAt != null && item.endedAt != null ? fmtDurationCron(item.endedAt - item.startedAt) : ''}
                         </span>
                         {hasErr && (
                           <button

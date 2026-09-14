@@ -286,7 +286,8 @@ export const useRaceStore = create<RaceState>((set, get) => ({
     });
     // 发起痕迹回流宿主对话 —— 历史里能翻到"这里跑过一场赛马"。
     if (parentSessionId) {
-      announceSystem(parentSessionId, translate('raceAnnounceStarted', { prompt: prompt.slice(0, 40) }));
+      const announceKey = roles?.racerC ? 'raceAnnounceStartedThree' : 'raceAnnounceStarted';
+      announceSystem(parentSessionId, translate(announceKey, { prompt: prompt.slice(0, 40) }));
       // 无提问直发赛马：宿主对话仍是默认标题时，用赛马任务当首条消息命名。
       autoTitleIfDefault(parentSessionId, prompt);
     }

@@ -11,6 +11,7 @@ import { useState } from 'react';
 import { ArrowDown, Monitor, Smartphone } from 'lucide-react';
 
 import type { ComputerActionRecord, ComputerPanelState } from '@shared/types';
+import { fmtDuration, timeAgoHuman } from '@shared/format';
 import { useStickToBottom } from '../hooks/useStickToBottom';
 import { useChatStore } from '../store/chatStore';
 import { useT, type MsgKey, type TParams } from '../i18n';
@@ -30,26 +31,6 @@ const STATUS_DOT: Record<ComputerPanelState['status'], string> = {
   running: 'bg-ok',
   error: 'bg-err',
 };
-
-/** 相对时间（刚刚 / N秒前 / N分钟前 / N小时前）— 动作列表随推送重渲染，不做秒级 tick。 */
-function timeAgo(ts: number, t: (key: MsgKey, params?: TParams) => string): string {
-  const diff = Date.now() - ts;
-  if (diff < 10_000) return t('justNow');
-  if (diff < 60_000) return t('timeSecsAgo', { n: Math.floor(diff / 1000) });
-  if (diff < 3_600_000) return t('timeMinsAgo', { n: Math.floor(diff / 60_000) });
-  return t('timeHoursAgo', { n: Math.floor(diff / 3_600_000) });
-}
-
-/** 秒值人性化：一位小数精度，整秒自动去掉 .0。 */
-function fmtSec(s: number): string {
-  const v = Math.round(s * 10) / 10;
-  return Number.isInteger(v) ? String(v) : v.toFixed(1);
-}
-
-/** 耗时人性化：不足 1s 显示毫秒，否则一位小数（整秒去 .0）。 */
-function fmtDuration(ms: number): string {
-  return ms < 1000 ? `${ms}ms` : `${fmtSec(ms / 1000)}s`;
-}
 
 export default function ComputerPanel({ width }: { width: number }): JSX.Element {
   const t = useT();
@@ -198,7 +179,7 @@ function ActionRow({ action: a, t }: { action: ComputerActionRecord; t: (key: Ms
         <span className="min-w-0 flex-1 truncate text-ink-soft" title={a.summary}>
           {a.summary}
         </span>
-        <span className="shrink-0 self-center text-[10.5px] tabular-nums text-ink-faint">{timeAgo(a.at, t)}</span>
+        <span className="shrink-0 self-center text-[10.5px] tabular-nums text-ink-faint">{timeAgoHuman(a.at, t)}</span>
       </div>
       {(a.durationMs !== undefined || (!a.ok && a.error)) && (
         <div className="ml-3.5 mt-0.5 flex items-baseline gap-2 text-[10.5px] text-ink-faint">

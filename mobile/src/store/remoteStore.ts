@@ -329,7 +329,7 @@ const PLAN_DISMISS_KEY = 'cs.planDismissed';
 /** 手动关闭变更行条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.changesDismissed 同构）。 */
 const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 
-/** 签名随 planVisibility.planSignature 直接读写：历史遗留的旧格式
+/** 签名随 shared/planVisibility 的 planSignature 直接读写：历史遗留的旧格式
  *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
  *  一次性行条重现，无需读时清洗。 */
 function readDismissedMap(key: string): Record<string, string | undefined> {
@@ -666,7 +666,7 @@ export const useRemoteStore = create<RemoteStore>()(
           set({ raceArtifacts: { ...get().raceArtifacts, [`${raceId}:${kind}`]: result.text } });
           return true;
         } catch {
-          // 旧桌面无此方法（method_not_found）时保持缓存缺省，查看器显示空态。
+          // 旧桌面无此方法（method_not_found）时保持缓存缺省：查看器转重试态，有本地摘要则先展示摘要。
           return false;
         }
       },
@@ -780,6 +780,11 @@ export const useRemoteStore = create<RemoteStore>()(
 
         // 乐观移除：卡片离场动画由组件自己播完，这里只负责数据与 RPC。
         set({ sessions: prevSessions.filter((s) => s.id !== sessionId) });
+        // 归档投影同步（全量宇宙 = sessions ∪ archivedSessions）：首页 / 会话选择器的
+        // 树形编排要沿 parentId 链穿过归档父级、把子会话挂到最近存活祖先下；只移除
+        // 展示项会让归档瞬间子会话被提升为一级 root（层级塌陷）。
+        const prevArchived = Array.isArray(get().archivedSessions) ? get().archivedSessions : [];
+        set({ archivedSessions: [target, ...prevArchived.filter((s) => s.id !== sessionId)] });
         try {
           await client.call('session.setArchived', { sessionId, archived: true });
         } catch (err) {
@@ -788,6 +793,7 @@ export const useRemoteStore = create<RemoteStore>()(
           else if (code === 4009) get().showToast('会话进行中，无法归档');
           else get().showToast('归档失败');
           void get().refreshSessions(); // 回滚乐观移除并与桌面对齐
+          void get().refreshArchivedSessions(); // 同步撤回归档投影，避免幽灵归档条目
           return;
         }
 
@@ -804,12 +810,19 @@ export const useRemoteStore = create<RemoteStore>()(
               next.splice(insertAt, 0, target);
               set({ sessions: next });
             }
+            // 撤销同时撤回归档投影（否则全量宇宙残留 + 归档页幽灵条目）。
+            set({
+              archivedSessions: (Array.isArray(get().archivedSessions) ? get().archivedSessions : []).filter(
+                (s) => s.id !== sessionId,
+              ),
+            });
             try {
               await client.call('session.setArchived', { sessionId, archived: false });
               get().showToast('已恢复对话');
             } catch {
               get().showToast('恢复失败');
               void get().refreshSessions();
+              void get().refreshArchivedSessions();
             }
           },
         });

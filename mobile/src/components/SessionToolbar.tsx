@@ -12,6 +12,8 @@ import { MobileSelect } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
+import { effortLabel, fmtTokens } from '@shared/format';
+
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
  *  卡内提供主动压缩入口（桌面 ContextRing 同款能力）。 */
@@ -39,7 +41,6 @@ export function ContextRing({
   const CIRC = 2 * Math.PI * R;
   const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-faint)';
   const barColor = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--accent)';
-  const fmtTokens = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}K` : String(n));
 
   const startCompact = (): void => {
     if (compacting) return;
@@ -313,20 +314,6 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
   );
 }
 
-const EFFORT_LABELS: Record<string, string> = {
-  off: 'Off',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Max',
-  auto: 'Auto',
-};
-
-function effortLabel(id: string): string {
-  return EFFORT_LABELS[id.toLowerCase()] ?? id;
-}
-
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {
   const trackRef = useRef<HTMLDivElement>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -427,7 +414,6 @@ export function EffortPicker({
   const followDefault = !current || !available.includes(current);
   const index = followDefault ? 0 : available.indexOf(current);
   const label = followDefault ? t('langAuto') : effortLabel(current);
-  const isMax = !followDefault && index === available.length - 1;
   const buttonClass = compact
     ? 'h-full shrink-0 whitespace-nowrap rounded-md px-1.5 py-0.5'
     : 'shrink-0 whitespace-nowrap rounded-md px-1.5 py-1';
@@ -480,13 +466,9 @@ export function EffortPicker({
         ref={btnRef}
         onClick={() => setOpen(!open)}
         aria-label={`${t('thinking')}: ${label}`}
-        className={`flex items-center gap-1 self-center transition active:scale-95 active:bg-bg-hover ${
-          isMax
-            ? 'text-[10.5px] font-medium hover:opacity-85'
-            : 'text-[10.5px] font-medium text-ink-soft hover:text-ink'
-        } ${buttonClass}`}
+        className={`flex items-center gap-1 self-center transition active:scale-95 active:bg-bg-hover text-[10.5px] font-medium text-ink-soft hover:text-ink ${buttonClass}`}
       >
-        <span className={`min-w-0 truncate ${isMax ? 'effort-max-label' : ''}`}>{label}</span>
+        <span className="min-w-0 truncate">{label}</span>
         {!compact && (
           <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" className="shrink-0 text-ink-faint">
             <path d="m6 9 6 6 6-6" />
@@ -506,7 +488,7 @@ export function EffortPicker({
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center">
-              <span className={`text-[12px] font-medium ${!followDefault && index === available.length - 1 ? 'effort-max-label' : 'text-ink'}`}>{label}</span>
+              <span className="text-[12px] font-medium text-ink">{label}</span>
             </div>
             <EffortSlider index={index} count={available.length} onSelect={select} />
             <div className="mt-2 flex justify-between text-[10px] text-ink-faint">
@@ -575,7 +557,6 @@ export function ModelEffortPicker({
   const followDefaultEffort = !currentEffort || !effortAvailable.includes(currentEffort);
   const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
   const effortName = followDefaultEffort ? t('langAuto') : effortLabel(currentEffort);
-  const isMaxEffort = !followDefaultEffort && effortIndex === effortAvailable.length - 1;
 
   const groups = groupModels(availableModels);
   const q = query.trim().toLowerCase();
@@ -638,9 +619,7 @@ export function ModelEffortPicker({
         {hasEffort && (
           <>
             <span className="h-2.5 w-px shrink-0 self-center bg-line/90" />
-            <span
-              className={`shrink-0 font-medium ${isMaxEffort ? 'effort-max-label' : 'text-ink-soft'}`}
-            >
+            <span className="shrink-0 font-medium text-ink-soft">
               {effortName}
             </span>
           </>
@@ -705,11 +684,7 @@ export function ModelEffortPicker({
                     <span className="text-[11.5px] font-medium text-ink-faint">
                       {t('thinking')}
                     </span>
-                    <span
-                      className={`text-[12.5px] font-medium ${
-                        isMaxEffort ? 'effort-max-label' : 'text-ink'
-                      }`}
-                    >
+                    <span className="text-[12.5px] font-medium text-ink">
                       {effortName}
                     </span>
                   </div>

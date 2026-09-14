@@ -10,6 +10,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
+import { toolLabel } from '@shared/turnFold';
 import {
   Bot,
   Brain,
@@ -51,7 +52,8 @@ import type { UndoPreview } from '@shared/ipc';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
-import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
+import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
+import { escapeHtml } from '@shared/text';
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../selections';
 import type { ChatSelection } from '@shared/types';
 import { useRaceStore } from '../store/raceStore';
@@ -65,11 +67,11 @@ import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath } from './MdLink';
 import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
-import { effortLabel, modelDisplayLabel } from './race/modelCatalogs';
+import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
-import { fmtCostNative } from './UsageQuota';
+import { effortLabel, fmtCostNative, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
-import { buildRows, foldRows, type Row } from './workspace/diffRows';
+import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { changeStatCh, DiffStat } from './changeStats';
 import { changesCache } from './workspace/WorkspacePanel';
 
@@ -840,13 +842,13 @@ function TurnStats({
       normalized.cached > 0
         ? ` (${((normalized.cached / normalized.input) * 100).toFixed(1)}%)`
         : '';
-    parts.push(`↑ ${fmtK(normalized.input)}${cachePct}`);
+    parts.push(`↑ ${fmtTokens(normalized.input)}${cachePct}`);
   } else if (showTokens && u?.contextUsed != null && u.contextUsed > 0) {
-    parts.push(`↑ ${fmtK(u.contextUsed)}`);
+    parts.push(`↑ ${fmtTokens(u.contextUsed)}`);
   }
   // 估算值（approx，kimi ACP 不推真实 usage）不展示 token 数——只留用时。
   if (showTokens && !u?.approx) {
-    if (u?.outputTokens != null && u.outputTokens > 0) parts.push(`↓ ${fmtK(u.outputTokens)}`);
+    if (u?.outputTokens != null && u.outputTokens > 0) parts.push(`↓ ${fmtTokens(u.outputTokens)}`);
     // t/s 只按 LLM 实际输出流耗时算（首 token → 末 token，多段求和；
     // 不含首 token 等待 / 网络与接口调用 / 工具执行与审批等待）。
     // 旧消息没有 outputDurationMs 时退回 apiDurationMs / 回合墙钟。
@@ -1196,23 +1198,12 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   );
 }
 
-function fmtK(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`;
-  return String(n);
-}
-
-/** 秒值人性化：一位小数精度，整秒自动去掉 .0（7 / 7.5 / 12.6）。 */
-export function fmtSeconds(s: number): string {
-  const v = Math.round(s * 10) / 10;
-  return Number.isInteger(v) ? String(v) : v.toFixed(1);
-}
-
-export function fmtDuration(ms: number): string {
-  const s = ms / 1000;
-  if (s < 60) return `${fmtSeconds(s)}s`;
-  const m = Math.floor(s / 60);
-  return `${m}m ${Math.round(s % 60)}s`;
-}
+/* 时长/秒值显示统一走 @shared/format 唯一实现（见文件顶部 import 别名）：
+ *  - 本文件历史 fmtDuration 语义（<60s 走 `12.3s`，否则 `3m 12s`）＝ shared 的 fmtElapsed，
+ *    故按该名引入并保留本地别名，用户可见文案逐字节不变（shared 的 fmtDuration 是
+ *    `500ms`/`12.3s` 另一款面板表款，不是本处替换项）；
+ *  - fmtK → fmtTokens（带 M 档单实现，≥1e5 精度 / ≥1e6 单位变化属计划内统一）。
+ *  无兼容出口：MessageList 等消费方直接 import @shared/format。 */
 
 /** 可折叠容器 — 高度用 grid-rows 0fr↔1fr 过渡（无需测量内容高度），
  *  避免完成态自动收起时整块内容一帧内消失导致页面跳变；配合滚动区
@@ -1502,56 +1493,7 @@ function isTaskTool(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolea
   return (msg.toolName ?? '').toLowerCase() === 'task' || msg.toolKind === 'task' || !!msg.content?.progress;
 }
 
-/** 原始工具名 → 英文过去式动词（qoder/claude code 风格明细行）。 */
-const TOOL_VERBS: Array<[RegExp, string]> = [
-  [/grep/, 'Grepped'],
-  [/glob/, 'Globbed'],
-  [/read/, 'Read'],
-  [/list|^ls$/, 'Listed'],
-  [/web_search/, 'Searched web'],
-  [/search/, 'Searched'],
-  [/fetch/, 'Fetched'],
-  [/todo|plan/, 'Planned'],
-  [/task|agent/, 'Delegated'],
-  // omp 扩展工具面（lsp/debug/browser/eval/hub/ast）。
-  [/^lsp$/, 'Inspected'],
-  [/debug/, 'Debugged'],
-  [/browser/, 'Browsed'],
-  [/eval|python|notebook/, 'Evaluated'],
-  [/^hub$/, 'Coordinated'],
-  [/ast_grep/, 'Matched'],
-  [/inspect_image|vision/, 'Inspected'],
-  [/generate_image/, 'Generated'],
-  [/edit|patch/, 'Edited'],
-  [/write/, 'Wrote'],
-];
-
-export function toolLabel(msg: Extract<UnifiedMessage, { kind: 'tool_call' }>): { verb: string; object?: string } {
-  const name = (msg.toolName ?? '').toLowerCase();
-  const rawTarget = msg.locations?.[0] ?? msg.content?.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify|read)\s+/i, '').trim();
-  const cleanFile = rawTarget.split(/[\\/]/).pop() || rawTarget;
-  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return { verb, object: cleanFile };
-  switch (msg.toolKind) {
-    case 'read':
-      return { verb: 'Read', object: cleanFile };
-    case 'edit':
-      return { verb: 'Edited', object: cleanFile };
-    case 'write':
-      return { verb: 'Wrote', object: cleanFile };
-    case 'search':
-      return { verb: 'Searched', object: msg.title };
-    case 'fetch':
-      return { verb: 'Fetched', object: msg.title };
-    default: {
-      const verbMatch = msg.title.match(/^(\w+)\s+(.+)$/);
-      if (verbMatch && verbMatch[2] && (verbMatch[2].includes('/') || verbMatch[2].includes('\\'))) {
-        const obj = verbMatch[2].split(/[\\/]/).pop() || verbMatch[2];
-        return { verb: verbMatch[1]!, object: obj };
-      }
-      return { verb: msg.title };
-    }
-  }
-}
+/** 工具动词/对象标签的唯一实现在 @shared/turnFold；此处再导出保持端内消费点稳定。 */
 
 /** 无框工具明细行（20px 紧凑态）：左侧 3px 状态刻度 + 动词 + 对象 +
  *  命中数；进行中用 BrandSpinner + `activity-text` 双层流光动词（单独渲染时无组级
@@ -1709,7 +1651,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {stats && (
             <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>{stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
               {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
               {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
             </div>
@@ -1800,7 +1742,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
 
       {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
         <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11px] text-ink-faint">
-          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtInt(usage.totalTokens) })}</span>}
+          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtTokens(usage.totalTokens) })}</span>}
           {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
           {usage.durationMs > 0 && <span>{fmtDuration(usage.durationMs)}</span>}
         </div>
@@ -1849,7 +1791,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                     )}
                     {agent.tokens != null && (
                       <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {t('workflowTokens', { n: fmtInt(agent.tokens) })}
+                        {t('workflowTokens', { n: fmtTokens(agent.tokens) })}
                       </span>
                     )}
                     {agent.durationMs != null && (
@@ -1891,10 +1833,6 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
       </Collapsible>
     </div>
   );
-}
-
-function fmtInt(n: number | undefined): string {
-  return n == null ? '' : new Intl.NumberFormat().format(n);
 }
 
 function fmtAgentDuration(ms: number | undefined): string {

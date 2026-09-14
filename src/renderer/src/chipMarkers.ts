@@ -10,6 +10,7 @@
  */
 
 import type { ChatSelection } from '@shared/types';
+import { escapeHtml } from '@shared/text';
 
 import type { MsgKey } from './i18n';
 import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from './selections';
@@ -82,11 +83,6 @@ export function splitChipMarkers(
   if (cursor === 0) return null; // 无命中 → 调用方原样渲染
   if (cursor < text.length) parts.push({ type: 'text', text: text.slice(cursor) });
   return parts;
-}
-
-/** HTML 文本内容转义（`& < >`）。 */
-export function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
 /** HTML 双引号属性值转义（`& < > " '` 全转，任一种引号包裹的属性都安全）。 */

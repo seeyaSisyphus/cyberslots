@@ -318,7 +318,6 @@ export default function App(): JSX.Element {
         archivedCount={archivedCount}
         activeCronCount={activeCronCount}
         onOpenCron={() => setCronOpen(true)}
-        onOpenUsage={() => setUsageOpen(true)}
       />
       <CronSheet
         open={cronOpen}

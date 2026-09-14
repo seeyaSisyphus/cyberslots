@@ -33,6 +33,7 @@ import type { RemoteTerminalEntry, RemoteTerminalOpenResult } from '../rpc/proto
 import { client } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { baseName as pathBaseName } from '@shared/format';
 
 /** 键入攒批窗口：xterm onData 是逐键粒度，直接发会打穿 relay 60 次/分钟限速。 */
 const INPUT_FLUSH_MS = 120;
@@ -111,8 +112,9 @@ function readTheme(): Record<string, string> {
   };
 }
 
+/** 终端标签的项目名：与手机端项目分组同口径（盘根 / 尾分隔符不落空串）。 */
 function cwdBase(cwd: string): string {
-  return cwd.split(/[\\/]/).filter(Boolean).pop() ?? '';
+  return pathBaseName(cwd);
 }
 
 /** 单个 xterm 实例的生命周期（按 view source 整棵重挂载）。 */

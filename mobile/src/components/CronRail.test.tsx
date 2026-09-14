@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 /**
- * CronRail 移动端行条测试（对话内「定时任务去向」，fork / 切引擎产物）：
+ * CronRail 移动端行条测试（对话内「自动任务去向」，fork / 切引擎产物）：
  * 1. 未表态 + 候选实时存在 → 单行标题 + 「处理」，整行点按呼起底部抽屉（候选清单 + 三动作）；
  * 2. 已表态（decision 落定）→ 不渲染；
  * 3. 候选已被别的分支取走 / 任务已删 → 不渲染（行条自动收起）；
@@ -118,10 +118,10 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('CronRail 移动端「定时任务去向」行条', () => {
+describe('CronRail 移动端「自动任务去向」行条', () => {
   it('未表态且有候选：单行标题 + 处理；整行点按呼起抽屉列出候选与三个动作', async () => {
     await mount();
-    expect(host.textContent).toContain('原对话有 2 个定时任务');
+    expect(host.textContent).toContain('原对话有 2 个自动任务');
     expect(host.textContent).toContain('处理');
     // 行条未展开时抽屉不挂载
     expect(findButton('移动到本对话')).toBeUndefined();
@@ -131,7 +131,7 @@ describe('CronRail 移动端「定时任务去向」行条', () => {
       row.click();
     });
 
-    expect(document.body.textContent).toContain('定时任务去向');
+    expect(document.body.textContent).toContain('自动任务去向');
     expect(document.body.textContent).toContain('每日巡检');
     expect(document.body.textContent).toContain('周报汇总');
     expect(findButton('移动到本对话')).toBeTruthy();
@@ -232,7 +232,7 @@ describe('CronRail 移动端「定时任务去向」行条', () => {
       await Promise.resolve();
     });
 
-    expect(host.textContent).toContain('原对话有 2 个定时任务');
+    expect(host.textContent).toContain('原对话有 2 个自动任务');
     expect(document.body.textContent).toContain('正在触发中');
   });
 });

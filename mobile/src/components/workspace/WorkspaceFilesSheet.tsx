@@ -13,20 +13,18 @@ import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import { Sheet } from '../Sheet';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
+import { haptics } from '../../services/haptics';
 import { BrandSpinner } from '../BrandSpinner';
 import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
+import { baseName } from '@shared/format';
 import { changeStatCh, DiffStat } from '../changeStats';
 
 // ---------------------------------------------------------------- 路径工具
 
 function normKey(p: string): string {
   return p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
-}
-
-function baseName(p: string): string {
-  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 }
 
 /** 与桌面 ownerRoot 同口径：最长归属根优先（多根嵌套时选最内层根）。 */
@@ -337,6 +335,7 @@ export function WorkspaceFilesSheet({
         <div key={n.path}>
           <button
             onClick={() => {
+              haptics.impact('light');
               if (n.dir) toggleDir(n.path);
               else setDetail({ kind: 'file', path: n.path });
             }}
@@ -483,8 +482,10 @@ export function WorkspaceFilesSheet({
           <div className="flex shrink-0 items-center gap-2 px-4 pb-1 pt-3">
             <div className="flex items-center gap-1 rounded-xl bg-bg-panel p-1">
               <button
-                onClick={() => setTab('files')}
-                className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
+                onClick={() => {
+                  haptics.selection();
+                  setTab('files');
+                }}
                 style={{
                   background: tab === 'files' ? 'var(--bg-active)' : 'transparent',
                   color: tab === 'files' ? 'var(--ink)' : 'var(--ink-faint)',
@@ -493,8 +494,10 @@ export function WorkspaceFilesSheet({
                 文件
               </button>
               <button
-                onClick={() => setTab('changes')}
-                className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
+                onClick={() => {
+                  haptics.selection();
+                  setTab('changes');
+                }}
                 style={{
                   background: tab === 'changes' ? 'var(--bg-active)' : 'transparent',
                   color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)',
@@ -505,7 +508,10 @@ export function WorkspaceFilesSheet({
             </div>
             <div className="flex-1" />
             <button
-              onClick={doRefresh}
+              onClick={() => {
+                haptics.impact('light');
+                doRefresh();
+              }}
               className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
               aria-label="刷新"
             >

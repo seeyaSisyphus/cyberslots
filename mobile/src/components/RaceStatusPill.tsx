@@ -12,7 +12,9 @@ import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
+import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
+import { haptics } from '../services/haptics';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
   RemoteRaceGroup,
@@ -20,7 +22,10 @@ import type {
   RemoteRaceRoleView,
   RemoteRaceStage,
 } from '../rpc/protocol';
-export type MobileRaceTone = 'running' | 'attention' | 'error';
+import { fmtElapsedClock } from '@shared/format';
+import { isTerminalStage } from '@shared/race';
+
+export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
 
 export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
   if (!race) return undefined;
@@ -35,7 +40,7 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
   if (!list.length) return undefined;
 
   // 1. 优先取未完成赛马（运行中/待决策/被打断等）
-  const uncompleted = list.filter((r) => r.stage !== 'done' && r.stage !== 'config').sort((a, b) => b.updatedAt - a.updatedAt);
+  const uncompleted = list.filter((r) => !isTerminalStage(r.stage) && r.stage !== 'config').sort((a, b) => b.updatedAt - a.updatedAt);
   if (uncompleted.length > 0) return uncompleted[0];
 
   // 2. 若当前会话本身是角色会话，即便已完成也返回（角色会话需要回跳赛马与宿主）
@@ -44,13 +49,13 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
 
   // 3. 若最近一场赛马是意外终结（明确未交付 delivered === false），依然保留展示供回看排查
   const undelivered = list
-    .filter((r) => r.stage === 'done' && r.delivered === false)
+    .filter((r) => isTerminalStage(r.stage) && r.delivered === false)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (undelivered.length > 0) return undelivered[0];
 
   // 4. 赛马完成后：宿主会话保留最近一场已产出最终方案的赛马，作为「最终方案」栏目展示供用户查看
   const doneWithPlan = list
-    .filter((r) => r.stage === 'done' && (r.hasFinalPlan || (r.finalPlanVersion ?? 0) > 0))
+    .filter((r) => isTerminalStage(r.stage) && (r.hasFinalPlan || (r.finalPlanVersion ?? 0) > 0))
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (doneWithPlan.length > 0) return doneWithPlan[0];
 
@@ -59,9 +64,9 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
 
 export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
-  if (race.stage === 'done' && !race.delivered) return 'error';
+  if (isTerminalStage(race.stage) && !race.delivered) return 'error';
   if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
-  if (race.stage === 'done') return 'attention';
+  if (isTerminalStage(race.stage)) return 'done';
   return 'running';
 }
 
@@ -76,8 +81,8 @@ export type MobileRaceTitleKey =
 
 export function mobileRaceTitleKey(race: RemoteRaceGroup): MobileRaceTitleKey {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'racePillError';
-  if (race.stage === 'done' && !race.delivered) return 'racePillUndelivered';
-  if (race.stage === 'done') return 'racePillDone';
+  if (isTerminalStage(race.stage) && !race.delivered) return 'racePillUndelivered';
+  if (isTerminalStage(race.stage)) return 'racePillDone';
   if (race.interrupted) return 'racePillInterrupted';
   if (race.awaitingDecision) return 'racePillDecision';
   if (race.awaitingFinalize) return 'racePillFinalize';
@@ -94,21 +99,19 @@ export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRace
     if (stage === 'judging') return (['preJudge', 'judge'] as RemoteRaceRole[]).filter(has);
   if (stage === 'building') return ['builder'];
   if (stage === 'auditing' || stage === 'repairing') return ['builder', 'auditor'];
-  if (stage === 'done') return (['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as RemoteRaceRole[]).filter(has);
+  if (isTerminalStage(stage)) return (['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as RemoteRaceRole[]).filter(has);
   return [];
 }
 
-/** 成员状态圆点：running 呼吸脉冲 / finished 品牌金 / stopped 琥珀 / waiting 线色。
- *  lane 卡与执行过程抽屉头部共用同一视觉口径。 */
-export function mobileMemberDotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting'): CSSProperties {
+/** 成员状态圆点：stopped 琥珀 / waiting 线色。
+ *  （已冲线 finished 与进行中 running 严禁使用黄色状态圆点，彻底杜绝与应用内未读金点混淆）。 */
+export function mobileMemberDotStyle(status: 'stopped' | 'waiting'): CSSProperties {
   return {
     width: 7,
     height: 7,
     borderRadius: 99,
     flexShrink: 0,
-    background:
-      status === 'running' || status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--line)',
-    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
+    background: status === 'stopped' ? 'var(--warn)' : 'var(--line)',
   };
 }
 
@@ -135,7 +138,7 @@ export function mobileRaceHintForSession(
   let running = false;
   for (const r of races ?? []) {
     if (r.parentSessionId !== sessionId) continue;
-    if (r.stage === 'done' || r.stage === 'config') continue;
+    if (isTerminalStage(r.stage) || r.stage === 'config') continue;
     if (r.awaitingDecision || r.awaitingFinalize) return 'awaiting';
     if (!r.interrupted) running = true;
   }
@@ -164,23 +167,7 @@ export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   preJudge: 'raceRolePreJudge',
 };
 
-function fmtElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(s / 60);
-  if (m >= 60) {
-    const h = Math.floor(m / 60);
-    return `${h}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-  }
-  return `${m}:${String(s % 60).padStart(2, '0')}`;
-}
-
 const EMPTY_RACES: RemoteRaceGroup[] = [];
-
-/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
 
 /** 赛马图标圆片（运行态挂载行星引力星轨公转绕转动效，无独立状态圆点） */
 function RaceHorseOrbitIcon({
@@ -206,52 +193,13 @@ function RaceHorseOrbitIcon({
     >
       <span className="text-[12px] leading-none select-none">🏇</span>
       {running ? (
-        <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-            {/* 淡淡的金色引力星轨 */}
-            <circle
-              cx="16"
-              cy="16"
-              r="14"
-              stroke="var(--accent)"
-              strokeWidth="0.75"
-              strokeDasharray="1.5 2.5"
-              opacity="0.35"
-            />
-            {/* 顺时针公转星芒群 */}
-            <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-              {/* 主星芒 (12点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '0s' }}
-                d={starPath(16, 2, 2.6)}
-                fill="var(--brand-star, #cea54b)"
-              />
-              {/* 次星芒 (4点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '-0.8s' }}
-                d={starPath(28.12, 23, 2.0)}
-                fill="var(--brand-star, #cea54b)"
-              />
-              {/* 伴星芒 (8点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '-0.4s' }}
-                d={starPath(3.88, 23, 1.6)}
-                fill="var(--brand-star, #cea54b)"
-              />
-            </g>
-          </svg>
-        </div>
+        <PlanetOrbit targetSize={24} orbitRadius={14} />
       ) : tone === 'error' ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-err ring-1 ring-bg-panel" />
-      ) : interrupted || tone === 'attention' ? (
-        <span
-          className={`absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full ${
-            tone === 'attention' ? 'bg-accent animate-pulse' : 'bg-warn'
-          } ring-1 ring-bg-panel`}
-        />
+      ) : interrupted ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
+      ) : tone === 'attention' ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent animate-pulse ring-1 ring-bg-panel" />
       ) : null}
     </span>
   );
@@ -305,20 +253,22 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
               : t('raceStagePlanning')
             : race.stage === 'building' && race.repairRound
               ? t('raceStageRepairing')
-              : race.stage === 'done'
+              : isTerminalStage(race.stage)
                 ? race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0
                   ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
                   : t('raceStageDone')
                 : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
-  const elapsed = race.stageAt != null ? fmtElapsed(now - race.stageAt) : null;
+  const elapsed = race.stageAt != null ? fmtElapsedClock(now - race.stageAt) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
-  const isDonePlan = race.stage === 'done' && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
+  const isDonePlan = isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
   const handleOpenRace = (): void => {
+    haptics.impact('light');
     location.hash = `race/${race.id}`;
   };
 
   const handleRowClick = (): void => {
+    haptics.impact('light');
     if (isDonePlan) {
       setViewPlan(true);
     } else {
@@ -327,6 +277,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
   };
 
   const handleBackToHost = (): void => {
+    haptics.impact('light');
     if (race.parentSessionId) location.hash = `session/${race.parentSessionId}`;
   };
 

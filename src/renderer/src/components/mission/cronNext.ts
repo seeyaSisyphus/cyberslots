@@ -63,6 +63,9 @@ export function nextRunAtAny(exprs: string[], now = Date.now()): number | null {
 }
 
 /** 倒计时短格式："32s 内"级别无意义，最小粒度分钟：3m / 2h5m / 1d3h。 */
+/** 相对时间「紧凑档」（3m / 2h / 1d）。
+ *  **刻意分叉**：手机端同位置用「3分钟」人话款（mobile/src/components/cron/cronFmt.ts），
+ *  两端表款不同属产品决定，已在 scripts/check-reuse.mjs 的 divergence allowlist 登记，勿顺手统一。 */
 export function fmtEta(ts: number, now = Date.now()): string {
   const diff = Math.max(0, ts - now);
   const m = Math.ceil(diff / 60_000);

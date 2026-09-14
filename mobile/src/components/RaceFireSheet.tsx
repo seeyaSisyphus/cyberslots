@@ -376,7 +376,8 @@ export default function RaceFireSheet({
     if (!cfg.modelId) return '' ;
     return catalog[cfg.engine]?.models?.find((m) => m.value === cfg.modelId)?.label ?? cfg.modelId;
   };
-  const effortLabel = (cfg: RemoteRaceRoleConfig): string => cfg.effort || '' ;
+  // 取角色配置里的原始档位 id（与 @shared/format 的展示标签 effortLabel 不同语义，故另名）。
+  const roleEffort = (cfg: RemoteRaceRoleConfig): string => cfg.effort || '' ;
   const setRole = (role: RemoteRaceRole, patch: Partial<RemoteRaceRoleConfig>): void => {
     setRoles((prev) => ({ ...prev, [role]: { ...prev[role], ...patch } }));
   };
@@ -640,7 +641,7 @@ export default function RaceFireSheet({
                         }`}
                         style={{ color: 'var(--ink-soft)' }}
                       >
-                        {hasEffort ? (effortLabel(cfg) || t('raceFireEffortDefault')) : '—'}
+                        {hasEffort ? (roleEffort(cfg) || t('raceFireEffortDefault')) : '—'}
                       </button>
                     </>
                     <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />

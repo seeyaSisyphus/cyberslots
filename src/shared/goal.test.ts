@@ -1,4 +1,13 @@
+/**
+ * Goal 目标文本/展示标题清洗纯函数测试（桌面 + 移动端唯一真源）。
+ *
+ * 迁移取证（梯队 1）：本模块此前在移动端有字节级同构副本 mobile/src/services/goal.ts，
+ * 收敛前先以「特征化边界表」在两侧实现上跑出完全一致的输出（含 3000 组模糊对拍），
+ * 再删除副本 —— 因此下表既是行为锁，也是双端等价的历史证据。
+ * 边界覆盖：中英、空串/空白、CRLF、未闭合标记、保底分支、超长输入、null/undefined。
+ */
 import { describe, expect, it } from 'vitest';
+
 import { cleanGoalObjective, sanitizeGoalSystemMessage } from './goal';
 
 describe('cleanGoalObjective', () => {
@@ -74,4 +83,62 @@ describe('sanitizeGoalSystemMessage', () => {
     expect(sanitizeGoalSystemMessage('⇄ 切换引擎为 kimi')).toBe('⇄ 切换引擎为 kimi');
     expect(sanitizeGoalSystemMessage('普通系统通知')).toBe('普通系统通知');
   });
+});
+
+const LONG_A = 'A'.repeat(10_000);
+const LONG_B = 'B'.repeat(5_000);
+const LONG_C = 'C'.repeat(5_000);
+
+/** 特征化边界表：输入 → 逐字节期望输出（两侧实现实测一致后固化）。 */
+const CLEAN_CASES: ReadonlyArray<readonly [name: string, input: string, expected: string]> = [
+  ['纯英文目标', 'Fix the login bug', 'Fix the login bug'],
+  ['emoji 目标', '🎯 目标 🚀 完成 ✅', '🎯 目标 🚀 完成 ✅'],
+  ['空白串退化为空串', '   ', ''],
+  ['目标前后多余换行被 trim', '\n\n目标文本\n\n', '目标文本'],
+  ['CRLF 追加 [图片]', '目标文本\r\n[图片] C:\\a\\b.png', '目标文本'],
+  ['换行追加 [附件]', '目标文本\n[附件] C:\\a\\b.docx', '目标文本'],
+  ['英文 image/attachment 混合标记', 'Fix bug\n[image] /tmp/a.png\n[attachment] /tmp/b.txt', 'Fix bug'],
+  ['英文转写块（Image）', 'Read spec\n\n【Image 1（shot.png）】\nvisual text', 'Read spec'],
+  ['纯附件标记（保底不返空）', '[附件]', '[附件]'],
+  ['未闭合视觉块整段剥离', '目标文本\n【附件 1（未闭合', '目标文本'],
+  ['畸形标记原样保留', '目标文本 【图片abc】 保留', '目标文本 【图片abc】 保留'],
+  ['同行标记后文本一并截断（既有行为）', '修复 [图片] 上传按钮', '修复'],
+  ['英文同形文本 (Image) 不受影响', 'Fix bug (Image) now', 'Fix bug (Image) now'],
+  ['超长文本 + 尾随图片路径', `${LONG_A}\n[图片] C:\\x.png`, LONG_A],
+  ['超长文本 + 转写块', `${LONG_B}\n【附件 1（f.pdf，已自动提取文本）】\n${LONG_C}`, LONG_B],
+];
+
+for (const [name, input, expected] of CLEAN_CASES) {
+  it(`cleanGoalObjective 特征化：${name}`, () => {
+    expect(cleanGoalObjective(input)).toBe(expected);
+  });
+}
+
+it('cleanGoalObjective 特征化：null / undefined / 非字符串入参退化为空串', () => {
+  expect(cleanGoalObjective(null as unknown as string)).toBe('');
+  expect(cleanGoalObjective(undefined as unknown as string)).toBe('');
+  expect(cleanGoalObjective(0 as unknown as string)).toBe('');
+  expect(cleanGoalObjective(false as unknown as string)).toBe('');
+});
+
+const SANITIZE_CASES: ReadonlyArray<readonly [name: string, input: string, expected: string]> = [
+  ['中文弯引号公告', '🎯 Goal“目标[图片] C:\\a.png”执行完成 · 用时 1 分', '🎯 Goal“目标”执行完成 · 用时 1 分'],
+  ['中文方引号公告（无附件）', '🎯 Goal「目标」执行完成 · 用时 1 分', '🎯 Goal「目标」执行完成 · 用时 1 分'],
+  ['空串原样返回', '', ''],
+  ['有 🎯 无 Goal 原样返回', '🎯 完成', '🎯 完成'],
+  ['有 Goal 无 🎯 原样返回', 'Goal completed', 'Goal completed'],
+  ['未带引号的普通公告原样返回', 'Goal "x" completed · took 1s', 'Goal "x" completed · took 1s'],
+  // 既有行为：标题内出现 [图片] 标记时按「标记���截断」清洗（两端一致，本次迁移不改）
+  ['标题内含图片标记（既有截断行为）', '🎯 Goal「看图 [图片] C:\\x.png 再说」执行完成 · 用时 2 分', '🎯 Goal「看图」执行完成 · 用时 2 分'],
+];
+
+for (const [name, input, expected] of SANITIZE_CASES) {
+  it(`sanitizeGoalSystemMessage 特征化：${name}`, () => {
+    expect(sanitizeGoalSystemMessage(input)).toBe(expected);
+  });
+}
+
+it('sanitizeGoalSystemMessage 特征化：null / undefined 原样返回', () => {
+  expect(sanitizeGoalSystemMessage(null as unknown as string)).toBe(null);
+  expect(sanitizeGoalSystemMessage(undefined as unknown as string)).toBe(undefined);
 });

@@ -8,7 +8,8 @@
 
 import hljs from 'highlight.js/lib/common';
 
-import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
+import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
+import { escapeHtml } from '@shared/text';
 
 /** ext → highlight.js language id（与桌面 FilePreview LANG_BY_EXT 同表）。 */
 const LANG_BY_EXT: Record<string, string> = {
@@ -36,10 +37,6 @@ const LANG_BY_EXT: Record<string, string> = {
 export const MOBILE_HLJS_MAX_CHARS = 240_000;
 export const MOBILE_HLJS_MAX_LINES = 8000;
 const HLJS_AUTO_MAX_CHARS = 60_000;
-
-export function escapeHtml(s: string): string {
-  return s.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : c === '>' ? '&gt;' : c));
-}
 
 /**
  * 把整块 highlight.js 输出切分为「每行一段、标签自平衡」的 HTML 行段：

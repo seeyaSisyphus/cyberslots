@@ -9,6 +9,7 @@
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, Check, CheckSquare, ChevronsUpDown, MessageSquare, Minus, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { baseName, timeAgo } from '@shared/format';
 import type { SessionSummary } from '../rpc/protocol';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
@@ -83,20 +84,6 @@ function readStoredCollapsed(): Record<string, boolean> {
   } catch {
     return {};
   }
-}
-
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
-}
-
-function timeAgo(ts: number, zh: boolean): string {
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return zh ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
 }
 
 function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
@@ -663,7 +650,7 @@ const ArchivedCard = memo(function ArchivedCard({
             </span>
             {/* 右侧相对时间戳 */}
             <span className="shrink-0 self-center pr-1 text-right font-mono text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-              {timeAgo(session.updatedAt, zh)}
+              {timeAgo(session.updatedAt, locale)}
             </span>
           </div>
         </div>

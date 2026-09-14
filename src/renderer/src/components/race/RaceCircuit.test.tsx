@@ -19,13 +19,13 @@ import RaceCircuit from './RaceCircuit';
 
 const roots: Root[] = [];
 
-async function mount(props: { stage: RaceStage; repairRound?: number; onPick?: (s: RaceStage) => void }): Promise<{ container: HTMLDivElement }> {
+async function mount(props: { stage: RaceStage; repairRound?: number; hasRacerC?: boolean; onPick?: (s: RaceStage) => void }): Promise<{ container: HTMLDivElement }> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   roots.push(root);
   await act(async () => {
-    root.render(<RaceCircuit stage={props.stage} repairRound={props.repairRound ?? 0} onPick={props.onPick} />);
+    root.render(<RaceCircuit stage={props.stage} repairRound={props.repairRound ?? 0} hasRacerC={props.hasRacerC} onPick={props.onPick} />);
   });
   return { container };
 }
@@ -51,6 +51,17 @@ describe('RaceCircuit · 「统计」终点节点', () => {
     expect(labels).toHaveLength(6);
     // textContent 含节点图标字形（⚑/🔨/🛡/📊），按包含匹配。
     expect(labels[0]).toContain('双规划');
+    expect(labels[1]).toContain('交叉反驳');
+    expect(labels[2]).toContain('裁判');
+    expect(labels[3]).toContain('执行');
+    expect(labels[4]).toContain('审计');
+    expect(labels[5]).toContain('统计');
+  });
+
+  it('有三个选手时（hasRacerC=true），首节点呈现「三规划」', async () => {
+    const { container } = await mount({ stage: 'building', hasRacerC: true });
+    const labels = nodes(container).map((n) => n.textContent ?? '');
+    expect(labels[0]).toContain('三规划');
     expect(labels[1]).toContain('交叉反驳');
     expect(labels[2]).toContain('裁判');
     expect(labels[3]).toContain('执行');

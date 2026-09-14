@@ -12,7 +12,10 @@ import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
-import { latestTurnId, planDismissKey, planSignature, resolveVisiblePlan, type RemotePlanMsg } from './planVisibility';
+import { latestTurnId, planDismissKey, planSignature, resolveVisiblePlan } from '@shared/planVisibility';
+
+/** 端内协议类型派生：shared 真源只依赖最小结构，不引入移动端协议类型。 */
+type RemotePlanMsg = Extract<RemoteMessage, { kind: 'plan' }>;
 
 export interface PlanWidgetProps {
   sessionId: string;

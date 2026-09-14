@@ -8,12 +8,12 @@
 
 import { GitBranch } from 'lucide-react';
 
+import { baseName } from '@shared/format';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { Toggle } from './SettingsView';
 import { Tip } from './Tip';
 
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 export default function WorktreeToggle({
   checked,

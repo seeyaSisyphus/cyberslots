@@ -17,11 +17,12 @@ import type { SessionMeta, SessionStatus, UnifiedMessage } from '@shared/types';
 import { raceRoleKey, raceStageKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
+import { BrandSpinner } from '../brand';
 import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
 import { Tip } from '../Tip';
-import { fmtElapsed } from '../MessageList';
+import { fmtElapsed } from '@shared/format';
 import {
   latestChipActivity,
   pitRolesForStage,
@@ -154,11 +155,42 @@ export function pillActivityForRace(
   return best;
 }
 
-const TONE_DOT_CLASS: Record<RacePillTone, string> = {
-  running: 'race-pit-dot--running',
-  attention: 'race-pit-dot--stopped',
-  error: 'race-pit-dot--error',
-};
+/** 整场赛马状态指示器：进行中用 loading 图标，打断/错误用状态圆点，杜绝与未读金点混淆。 */
+function PillToneIcon({ tone }: { tone: RacePillTone }): JSX.Element {
+  if (tone === 'running') {
+    return <BrandSpinner size={12} />;
+  }
+  if (tone === 'error') {
+    return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-err" />;
+  }
+  return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />;
+}
+
+/** 冲线旗（Checkered Finish Flag）图标：赛马冲线状态专用。 */
+export function FinishFlag({ size = 12, className = '' }: { size?: number; className?: string }): JSX.Element {
+  return (
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 16 16"
+      fill="none"
+      xmlns="http://www.w3.org/2000/svg"
+      className={`shrink-0 ${className}`}
+    >
+      <line x1="2.5" y1="1.5" x2="2.5" y2="14.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" />
+      <path
+        d="M2.5 2 C5.5 1 8 3 13.5 2 V8.5 C8 9.5 5.5 7.5 2.5 8.5 Z"
+        fill="currentColor"
+        fillOpacity="0.2"
+        stroke="currentColor"
+        strokeWidth="1"
+        strokeLinejoin="round"
+      />
+      <path d="M2.5 2 C4.5 1.5 6 2.2 8 2 V5.25 C6 5.45 4.5 4.75 2.5 5.25 Z" fill="currentColor" />
+      <path d="M8 5.25 C10 5.45 11.5 4.75 13.5 5.25 V8.5 C11.5 8.7 10 8 8 8.5 Z" fill="currentColor" />
+    </svg>
+  );
+}
 
 /** 每秒走针；仅在 race 活跃时启动。 */
 function useNow(active: boolean): number {
@@ -172,17 +204,18 @@ function useNow(active: boolean): number {
   return now;
 }
 
-/** 成员 chip 的小号状态点（复用 RacePitWall 的 dot class）。 */
-function MiniChipDot({ status }: { status: RaceChipStatus }): JSX.Element {
-  const cls =
-    status === 'running'
-      ? 'race-pit-dot race-pit-dot--running'
-      : status === 'finished' || status === 'done'
-        ? 'race-pit-dot race-pit-dot--finished'
-        : status === 'stopped'
-          ? 'race-pit-dot race-pit-dot--stopped'
-          : 'race-pit-dot race-pit-dot--waiting';
-  return <span className={cls} />;
+/** 成员状态指示器：进行中用 loading 图标，已完成/冲线用冲线旗图标，停止与等待用圆点。 */
+function PillStatusIcon({ status, mode }: { status: RaceChipStatus; mode: 'mini' | 'row' }): JSX.Element {
+  if (status === 'running') {
+    return <BrandSpinner size={mode === 'mini' ? 11 : 12} />;
+  }
+  if (status === 'finished' || status === 'done') {
+    return <FinishFlag size={mode === 'mini' ? 10 : 12} className="text-accent" />;
+  }
+  if (status === 'stopped') {
+    return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />;
+  }
+  return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-line" />;
 }
 
 export default function RaceStatusPill({ sessionId }: { sessionId: string }): JSX.Element | null {
@@ -215,7 +248,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const shortActionKey = pillShortActionKeyForRace(race, tone);
   const title =
     titleKey === 'raceStatusRunning' || titleKey === 'raceStatusInterrupted'
-      ? t(titleKey, { stage: t(raceStageKey(race.stage)) })
+      ? t(titleKey, { stage: t(raceStageKey(race.stage, Boolean(race.roles?.racerC))) })
       : t(titleKey);
   const roles = pitRolesForStage(race, race.stage);
   const elapsed = race.stageAt != null ? fmtElapsed(Math.max(0, now - race.stageAt)) : null;
@@ -251,7 +284,9 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
           <span className="grid h-4 w-4 shrink-0 place-items-center rounded bg-accent-soft text-accent">
             <RaceHorse size={11} />
           </span>
-          <span className={`race-pit-dot shrink-0 ${TONE_DOT_CLASS[tone]}`} />
+          <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+            <PillToneIcon tone={tone} />
+          </span>
           <span className="shrink-0 font-medium text-ink">{title}</span>
           <Tip content={race.prompt} side="bottom">
             <span className="min-w-0 max-w-[200px] truncate text-ink-soft">
@@ -271,7 +306,7 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                       : 'text-ink-soft'
                 }`}
               >
-                <MiniChipDot status={m.status} />
+                <PillStatusIcon status={m.status} mode="mini" />
                 {t(raceRoleKey(m.role)).slice(-1)}
               </span>
             ))}
@@ -319,7 +354,9 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                   onClick={goRace}
                   className="flex items-center gap-2 rounded-md px-2 py-1 text-ui transition hover:bg-bg-hover cursor-pointer"
                 >
-                  <MiniChipDot status={m.status} />
+                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                    <PillStatusIcon status={m.status} mode="row" />
+                  </span>
                   <span
                     className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border border-line bg-bg-input text-[10px] font-bold ${
                       m.status === 'finished' || m.status === 'done'

@@ -15,6 +15,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { formatMtime } from '@shared/format';
 import { haptics } from '../services/haptics';
 
 export type FolderViewMode = 'details' | 'grid';
@@ -49,16 +50,6 @@ const readSavedSort = (): FolderSortMode => {
   return 'name-asc';
 };
 
-function formatMtime(mtimeMs?: number): string {
-  if (!mtimeMs) return '';
-  const d = new Date(mtimeMs);
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, '0');
-  const day = String(d.getDate()).padStart(2, '0');
-  const hour = String(d.getHours()).padStart(2, '0');
-  const min = String(d.getMinutes()).padStart(2, '0');
-  return `${year}/${month}/${day} ${hour}:${min}`;
-}
 export function FolderBrowser({
   open,
   onClose,

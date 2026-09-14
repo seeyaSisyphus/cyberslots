@@ -42,18 +42,16 @@ import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { fmtInt, fmtShort, fmtCost, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
+import { fmtCost, fmtInt, fmtShort } from '@shared/format';
+import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
+import { OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
 // 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy
 // result.usage，claude 走 result.usage + total_cost_usd）。
 // 引擎筛选按钮顺序跟随设置 engineOrder（useEngineOrder），与各处引擎选择列表一致。
 
-// 趋势图序列色 — 固定品牌色（明暗主题下均有足够对比度），与 cc-switch 同源。
-const COLOR_INPUT = '#3b82f6';
-const COLOR_OUTPUT = '#22c55e';
-const COLOR_CACHE = '#a855f7';
-const COLOR_REQ = '#f97316';
+// 趋势图序列色（固定品牌色）与几何/刻度函数统一由 @shared/usageChart 提供（两端同图同色同口径）。
 
 const DAY_MS = 86_400_000;
 const REFRESH_MS = 30_000;
@@ -116,21 +114,6 @@ const fmtDT = (ms: number): string => {
   const d = new Date(ms);
   return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${fmtTime(ms)}`;
 };
-
-/** 轴刻度上限取整到 1/2/5×10^k，避免顶格贴边。 */
-function niceCeil(v: number): number {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  const m = v / p;
-  const mm = m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10;
-  return mm * p;
-}
-
-function fmtAxis(v: number): string {
-  if (v >= 1_000_000) return `${Math.round(v / 100_000) / 10}M`;
-  if (v >= 1000) return `${Math.round(v / 100) / 10}k`;
-  return String(Math.round(v));
-}
 
 // ---------------------------------------------------------------- view
 
@@ -943,20 +926,6 @@ function TooltipRow({ color, label, value }: { color: string; label: string; val
       <span className="ml-auto pl-3 font-medium tabular-nums text-ink">{value}</span>
     </div>
   );
-}
-
-/** 相邻点间用对称三次贝塞尔平滑（控制点取中点，纵向不越界）。 */
-function smoothPath(pts: Array<{ x: number; y: number }>): string {
-  const head = pts[0];
-  if (!head) return '';
-  let d = `M${head.x},${head.y}`;
-  let prev = head;
-  for (const p of pts.slice(1)) {
-    const mx = (prev.x + p.x) / 2;
-    d += ` C${mx},${prev.y} ${mx},${p.y} ${p.x},${p.y}`;
-    prev = p;
-  }
-  return d;
 }
 
 // ---------------------------------------------------------------- picker

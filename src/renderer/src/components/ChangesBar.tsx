@@ -3,7 +3,7 @@
  * 默认收起仅显示计数与 tracked 条目的 +a/−b 合计，点击展开文件清单（tracked
  * 条目点击跳右侧变更面板 diff；git 不可见条目只展示、挂说明图标）。行内路径
  * = 相对 cwd 目录前缀（弱化色）+ 文件名（FileLabel，与变更面板同规则）。可见性
- * 判定统一在 changesVisibility.ts（与 Composer 外层容器共用，防空壳条）。
+ * 判定统一在 @shared/changesVisibility（唯一真源，与 Composer 外层容器共用，防空壳条）。
  * 数据复用 useChangedFiles（主进程台账，编辑/回合结束自动重取），不另建推送。
  * 展开/收起走 CollapsibleGroup 高度动画（grid-template-rows 0fr↔1fr 200ms）。
  */
@@ -14,7 +14,7 @@ import { ChevronRight, Info, X } from 'lucide-react';
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { changesSignature } from './changesVisibility';
+import { changesSignature } from '@shared/changesVisibility';
 import { changeStatCh, DiffStat } from './changeStats';
 import { FileLabel } from './changedFilePath';
 import { CollapsibleGroup } from './CollapsibleGroup';

@@ -20,6 +20,7 @@ import type {
   WorktreeMergePrecheck,
   WorktreeMergePrecheckEntry,
 } from '@shared/ipc';
+import { baseName } from '@shared/format';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
@@ -29,28 +30,24 @@ import { BrandHero, BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
 import { Tip } from './Tip';
 
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
-/** 文件清单展示截断（dirty/conflict/unresolved 都可能很长，面板只给样本）。 */
-const FILE_LIST_CAP = 20;
-
 const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
 type TFn = ReturnType<typeof useT>;
 type BusyKind = 'apply' | 'ai' | 'finalize' | 'abort' | 'commit';
 
+/** 文件清单：容器内独立滚动 + 全量渲染（截断成样本会让「+N」之后的文件永远看不到）。 */
 function FileList({ files, tone = 'text-ink-soft' }: { files: string[]; tone?: string }): JSX.Element {
-  const shown = files.slice(0, FILE_LIST_CAP);
   return (
-    <div className="mt-1">
-      {shown.map((f) => (
+    <div
+      data-testid="worktree-file-list"
+      className="scroll-quiet mt-1 max-h-56 overflow-y-auto overscroll-contain"
+    >
+      {files.map((f) => (
         <div key={f} className={`break-all font-mono text-[11.5px] leading-5 ${tone}`}>
           {f}
         </div>
       ))}
-      {files.length > shown.length && (
-        <div className="text-[10.5px] leading-4 text-ink-faint">… +{files.length - shown.length}</div>
-      )}
     </div>
   );
 }

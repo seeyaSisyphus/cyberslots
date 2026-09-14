@@ -17,11 +17,9 @@ import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
+import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
+import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
-const COLOR_INPUT = '#3b82f6';
-const COLOR_OUTPUT = '#22c55e';
-const COLOR_CACHE = '#a855f7';
-const COLOR_REQ = '#f97316';
 
 const ENGINE_LABELS: Record<string, string> = {
   kimi: 'Kimi',
@@ -209,57 +207,6 @@ function resolveRange(preset: RangePreset, now = Date.now()): { start: number; e
     case '30d':
       return { start: dayStart(now - 29 * DAY_MS), end: now };
   }
-}
-
-function fmtInt(n: number): string {
-  return n.toLocaleString('en-US');
-}
-
-function fmtShort(n: number, lang: string): string {
-  if (lang === 'zh') {
-    if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
-    if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
-  }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
-}
-
-function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
-  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
-  const v = currency === 'cny' ? usd * rate : usd;
-  const sym = currency === 'cny' ? '¥' : '$';
-  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
-  if (v >= (currency === 'cny' ? 0.07 : 0.01)) return `${sym}${v.toFixed(2)}`;
-  return `<${sym}${(currency === 'cny' ? 0.07 : 0.01).toFixed(2)}`;
-}
-
-/** 窗口恢复倒计时：>24h 显示 Nd Nh，否则 Nh Nm / Nm（与桌面端一致）。 */
-function countdown(resetsAt?: number): string | null {
-  if (!resetsAt) return null;
-  const diff = resetsAt - Date.now();
-  if (diff <= 0) return null;
-  const hours = Math.floor(diff / 3_600_000);
-  const minutes = Math.floor((diff % 3_600_000) / 60_000);
-  if (hours > 24) return `${Math.floor(hours / 24)}d${hours % 24}h`;
-  if (hours > 0) return `${hours}h${minutes}m`;
-  return `${minutes}m`;
-}
-
-function niceCeil(v: number): number {
-  if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
-  const m = v / p;
-  const mm = m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10;
-  return mm * p;
-}
-
-function fmtAxis(v: number): string {
-  if (v >= 1_000_000) return `${Math.round(v / 100_000) / 10}M`;
-  if (v >= 1000) return `${Math.round(v / 100) / 10}k`;
-  return String(Math.round(v));
 }
 
 export default function UsageStatsTab(): JSX.Element {
@@ -1031,15 +978,3 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
   );
 }
 
-function smoothPath(pts: Array<{ x: number; y: number }>): string {
-  const head = pts[0];
-  if (!head) return '';
-  let d = `M${head.x},${head.y}`;
-  let prev = head;
-  for (const p of pts.slice(1)) {
-    const mx = (prev.x + p.x) / 2;
-    d += ` C${mx},${prev.y} ${mx},${p.y} ${p.x},${p.y}`;
-    prev = p;
-  }
-  return d;
-}

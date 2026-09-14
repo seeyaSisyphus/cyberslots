@@ -1,7 +1,7 @@
 /**
  * @vitest-environment jsdom
  *
- * 多目标批量定时任务（手机端）回归：
+ * 多目标批量自动任务（手机端）回归：
  * 1. 任务列表行：合并 sessionId+sessionIds >1 → 「N 对话」徽标；进行中 run →
  *    行右侧 spinner + 已终态数/总数；最新 run → 「ok/total 成功 · N 失败 · 相对时间」摘要行；
  * 2. 摘要行点击 → RunDetailSheet 展开目标条目（状态/标题）与「重试失败项」；
@@ -258,7 +258,7 @@ describe('CronSheet 多目标批量任务', () => {
       root.render(<CronSheet open={true} onClose={() => undefined} />);
     });
     await act(async () => {});
-    expect(host.textContent).toContain('定时任务被中断');
+    expect(host.textContent).toContain('自动任务被中断');
     expect(host.textContent).toContain('已完成 1/3');
     const resumeBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('继续剩余 2 项'));
     expect(resumeBtn).toBeDefined();

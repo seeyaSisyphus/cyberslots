@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildRows, computeLineDiff, foldRows, splitLines } from './diffRows';
-import { escapeHtml, splitHighlightLines, visualCols } from './sourcePreview';
+import { buildRows, computeLineDiff, foldRows, splitLines } from '@shared/diffRows';
+import { escapeHtml } from '@shared/text';
+import { splitHighlightLines, visualCols } from './sourcePreview';
 
 describe('diffRows 移动端复用', () => {
   it('CRLF/CR/LF 行尾归一化', () => {
