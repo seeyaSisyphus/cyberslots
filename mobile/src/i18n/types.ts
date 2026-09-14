@@ -738,6 +738,7 @@ export interface MobileTranslations {
     raceStageShortAuditing: string;
     raceStageShortDone: string;
     raceStageDone: string;
+    raceStageStats: string;
     raceRoleRacerA: string;
     raceRoleRacerB: string;
     raceRoleRacerC: string;
@@ -815,6 +816,12 @@ export interface MobileTranslations {
     raceArtifactPlan: string;
     raceArtifactRebuttal: string;
     raceArtifactEmpty: string;
+    raceAuditSummaryFailedTitle: string;
+    raceAuditSummaryPassedTitle: string;
+    raceAuditSummaryPassedBody: string;
+    raceAuditSummaryIssues: string;
+    raceAuditSummaryNoIssues: string;
+    raceArtifactLoadFailed: string;
     raceAuditRunning: string;
     raceAuditFailedN: string;
     raceAuditViewReport: string;
