@@ -47,6 +47,7 @@ import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@sha
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { cleanGoalObjective } from '@shared/goal';
+import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey, raceStageKey } from '../i18n';
@@ -72,11 +73,11 @@ import { activeFirstRoots } from '../workspaceContext';
 import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
 import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
-import { resolveVisiblePlan } from './planVisibility';
+import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
-import { resolveVisibleChanges } from './changesVisibility';
+import { resolveVisibleChanges } from '@shared/changesVisibility';
 import { useChangedFiles } from './workspace/WorkspacePanel';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
@@ -2564,13 +2565,6 @@ export function ModelPicker({
   );
 }
 
-/** 上下文窗口紧凑格式：1000000 → 1M、256000 → 256K。 */
-function fmtCtxWindow(n: number): string {
-  if (n >= 1_000_000) return `${n % 1_000_000 === 0 ? n / 1_000_000 : (n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1000) return `${Math.round(n / 1000)}K`;
-  return String(n);
-}
-
 /** 思考深度 — codex 桌面版同款滑条交互：弹层里一列 4 档滑轨，
  *  拖动/点击档位即选，标题行实时显示当前档位名。sidechat 复用（align="left"）。
  *  opencode：档位 = 模型 reasoning variants 键名（none/high 等），无 variants
@@ -3061,11 +3055,6 @@ function CtxFullDialog({
   );
 }
 
-function fmtTokens(n: number): string {
-  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1)}k`;
-  return String(n);
-}
-
 // ------------------------------------------------------------------ goal
 
 /** GoalBar 计时锚点台账（模块级，按 sessionId）—— 引擎只在结算点（回合边界/
@@ -3162,7 +3151,7 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
         <span
           className="shrink-0 min-w-[4.2rem] text-right font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint"
         >
-          {formatElapsed(displaySeconds * 1000)}
+          {fmtElapsedClock(displaySeconds * 1000)}
         </span>
         {!terminalGoal && (paused ? (
           <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
@@ -3711,12 +3700,4 @@ function DropdownItem({
       {children}
     </button>
   );
-}
-
-function formatElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const h = Math.floor(s / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  const sec = s % 60;
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${String(sec).padStart(2, '0')}` : `${m}:${String(sec).padStart(2, '0')}`;
 }

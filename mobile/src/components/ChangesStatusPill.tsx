@@ -13,7 +13,7 @@ import { ChevronRight, FileCode2 } from 'lucide-react';
 import type { RemoteSessionChangeEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { changesSignature, resolveVisibleChanges } from './changesVisibility';
+import { changesSignature, resolveVisibleChanges } from '@shared/changesVisibility';
 import { SwipeRail } from './SwipeRail';
 
 export interface ChangesStatusPillProps {

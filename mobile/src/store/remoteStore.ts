@@ -329,7 +329,7 @@ const PLAN_DISMISS_KEY = 'cs.planDismissed';
 /** 手动关闭变更行条的 localStorage 键（按会话 id 键控，重启保留，与桌面端 cs.changesDismissed 同构）。 */
 const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 
-/** 签名随 planVisibility.planSignature 直接读写：历史遗留的旧格式
+/** 签名随 shared/planVisibility 的 planSignature 直接读写：历史遗留的旧格式
  *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
  *  一次性行条重现，无需读时清洗。 */
 function readDismissedMap(key: string): Record<string, string | undefined> {
