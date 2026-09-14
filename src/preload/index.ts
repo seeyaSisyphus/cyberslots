@@ -5,10 +5,10 @@
 
 import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
-import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
+import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
-import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { WebAnnotationEvent, WebConsoleEntry, WebExternalOpenAsk, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
@@ -344,6 +344,12 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.webPasswordSaveAsk, wrapped);
     return () => ipcRenderer.removeListener(IPC.webPasswordSaveAsk, wrapped);
   },
+  webExternalOpenAnswer: (requestId, decision) => ipcRenderer.invoke(IPC.webExternalOpenAnswer, { requestId, decision }),
+  onWebExternalOpenAsk: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, ask: WebExternalOpenAsk | null): void => listener(ask);
+    ipcRenderer.on(IPC.webExternalOpenAsk, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webExternalOpenAsk, wrapped);
+  },
   onWebDebugEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[] }): void => listener(evt);
     ipcRenderer.on(IPC.webDebugEvent, wrapped);
@@ -411,6 +417,12 @@ const api: CyberSlotsApi = {
   },
   outboxLoad: () => ipcRenderer.invoke(IPC.outboxLoad),
   outboxSave: (outbox) => ipcRenderer.invoke(IPC.outboxSave, outbox),
+
+  // HTML 代码块预览（cs-preview:// 自定义协议）：发布/释放 + 两个出口。
+  htmlPreviewPublish: (req: HtmlPreviewPublishRequest) => ipcRenderer.invoke(IPC.htmlPreviewPublish, req),
+  htmlPreviewRelease: (id: string) => ipcRenderer.invoke(IPC.htmlPreviewRelease, id),
+  htmlPreviewOpenExternal: (id: string) => ipcRenderer.invoke(IPC.htmlPreviewOpenExternal, id),
+  htmlPreviewSave: (id: string) => ipcRenderer.invoke(IPC.htmlPreviewSave, id),
   // --- 远程控制（设置页「远程连接」区块） ---
   remoteGetStatus: () => ipcRenderer.invoke(IPC.remoteGetStatus) as Promise<RemoteStatusView>,
   remoteConfigure: (req: RemoteConfigureRequest) => ipcRenderer.invoke(IPC.remoteConfigure, req) as Promise<RemoteStatusView>,

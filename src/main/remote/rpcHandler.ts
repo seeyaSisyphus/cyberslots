@@ -337,6 +337,14 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
   if (p.workspaceAutoTrust !== undefined) {
     if (typeof p.workspaceAutoTrust === 'boolean') patch.workspaceAutoTrust = p.workspaceAutoTrust;
   }
+  if (p.htmlPreviewEnabled !== undefined) {
+    if (typeof p.htmlPreviewEnabled === 'boolean') patch.htmlPreviewEnabled = p.htmlPreviewEnabled;
+  }
+  if (p.htmlPreviewExternalResources !== undefined) {
+    if (typeof p.htmlPreviewExternalResources === 'boolean') {
+      patch.htmlPreviewExternalResources = p.htmlPreviewExternalResources;
+    }
+  }
   if (p.terminalScrollback !== undefined) {
     if (typeof p.terminalScrollback === 'boolean') patch.terminalScrollback = p.terminalScrollback;
   }

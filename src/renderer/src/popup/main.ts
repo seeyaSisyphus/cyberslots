@@ -3,7 +3,7 @@
  * 参数经 query string 下发：sessionId / lang（zh|en）/ theme（dark|light|white）。
  * 通信全部走 preload 暴露的 window.cyberslots.* API（仅置顶 pin 新增 webPopupPin IPC）。
  */
-import type { WebViewState } from '@shared/webBrowser';
+import type { WebExternalOpenAsk, WebExternalOpenDecision, WebViewState } from '@shared/webBrowser';
 import { escapeHtml } from '@shared/text';
 
 const query = new URLSearchParams(location.search);
@@ -39,6 +39,15 @@ const I18N = {
     tabAgent: 'AI 页签',
     sessionPrefix: '所属对话',
     clickToFocusSession: '点击在主窗口中定位此对话',
+    extTitle: '想要打开外部应用',
+    extApp: '应用',
+    extFrom: '来源页面',
+    extLink: '链接',
+    extOpen: '打开',
+    extDeny: '拒绝',
+    extAlwaysOpen: '本对话一律打开',
+    extAlwaysDeny: '本对话一律拒绝',
+    extRemember: '「一律」按 {scheme} 协议记住，仅本对话内生效',
   },
   en: {
     back: 'Back',
@@ -65,6 +74,15 @@ const I18N = {
     tabAgent: 'AI tab',
     sessionPrefix: 'Chat Session',
     clickToFocusSession: 'Click to locate this session in main window',
+    extTitle: 'Open external application',
+    extApp: 'App',
+    extFrom: 'From page',
+    extLink: 'Link',
+    extOpen: 'Open',
+    extDeny: 'Deny',
+    extAlwaysOpen: 'Always open in this chat',
+    extAlwaysDeny: 'Always deny in this chat',
+    extRemember: '"Always" choices are remembered for {scheme} in this chat only',
   },
 } as const;
 const t = I18N[lang];
@@ -266,3 +284,64 @@ window.cyberslots.onWebTheme((mode) => {
 });
 // 首帧：推送可能先于页面加载完成，主动拉一次当前态
 void window.cyberslots.webGetState(sessionId).then(applyState);
+
+// ---------- 「打开外部应用」确认模态（openExternal 自绘闸；主窗 React 版同款四键） ----------
+const extOverlay = el<HTMLDivElement>('ext-overlay');
+const extApp = el<HTMLSpanElement>('ext-app');
+const extOrigin = el<HTMLSpanElement>('ext-origin');
+const extRowOrigin = el<HTMLDivElement>('ext-row-origin');
+const extUrl = el<HTMLSpanElement>('ext-url');
+const extHint = el<HTMLDivElement>('ext-hint');
+
+el<HTMLSpanElement>('ext-title').textContent = t.extTitle;
+el<HTMLSpanElement>('ext-l-app').textContent = t.extApp;
+el<HTMLSpanElement>('ext-l-from').textContent = t.extFrom;
+el<HTMLSpanElement>('ext-l-link').textContent = t.extLink;
+el<HTMLButtonElement>('ext-open').textContent = t.extOpen;
+el<HTMLButtonElement>('ext-deny').textContent = t.extDeny;
+el<HTMLButtonElement>('ext-always-open').textContent = t.extAlwaysOpen;
+el<HTMLButtonElement>('ext-always-deny').textContent = t.extAlwaysDeny;
+
+let extRequestId: string | null = null;
+
+function showExternalAsk(ask: WebExternalOpenAsk): void {
+  extRequestId = ask.requestId;
+  extApp.textContent = ask.appName ? `${ask.appName}（${ask.scheme}://）` : `${ask.scheme}://`;
+  extRowOrigin.style.display = ask.origin ? '' : 'none';
+  extOrigin.textContent = ask.origin;
+  extUrl.textContent = ask.url;
+  extUrl.title = ask.url;
+  extHint.textContent = t.extRemember.replace('{scheme}', `${ask.scheme}://`);
+  extOverlay.classList.add('show');
+}
+
+function hideExternalAsk(): void {
+  extRequestId = null;
+  extOverlay.classList.remove('show');
+}
+
+function answerExternal(decision: WebExternalOpenDecision): void {
+  const id = extRequestId;
+  if (!id) return;
+  hideExternalAsk();
+  void window.cyberslots.webExternalOpenAnswer(id, decision).catch(() => undefined);
+}
+
+el<HTMLButtonElement>('ext-open').addEventListener('click', () => answerExternal('open'));
+el<HTMLButtonElement>('ext-deny').addEventListener('click', () => answerExternal('deny'));
+el<HTMLButtonElement>('ext-always-open').addEventListener('click', () => answerExternal('always-open'));
+el<HTMLButtonElement>('ext-always-deny').addEventListener('click', () => answerExternal('always-deny'));
+// 无输入框——X / 遮罩 / Esc 均按「拒绝（仅本次）」安全兑现。
+el<HTMLButtonElement>('ext-x').addEventListener('click', () => answerExternal('deny'));
+extOverlay.addEventListener('click', (e) => {
+  if (e.target === extOverlay) answerExternal('deny');
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && extRequestId) answerExternal('deny');
+});
+
+// openExternal 确认推送：null = 主进程已了结收弹窗；按 sessionId 过滤归属。
+window.cyberslots.onWebExternalOpenAsk((ask) => {
+  if (!ask) { hideExternalAsk(); return; }
+  if (ask.sessionId === sessionId) showExternalAsk(ask);
+});

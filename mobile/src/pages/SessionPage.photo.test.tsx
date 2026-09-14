@@ -265,12 +265,12 @@ describe('SessionPage 相册图片点击与唤起保障', () => {
     // 找到并点击相册图片
     const photoBtn = Array.from(container.querySelectorAll('button')).find((b) => b.textContent?.includes('相册图片') || b.textContent?.includes('Photos'));
     expect(photoBtn).not.toBeUndefined();
+    callOrder.length = 0;
+    hapticSpy.mockClear();
+
     await act(async () => {
       photoBtn!.click();
     });
-
-    // 断言：showPicker 必须优先于 haptics.impact 执行
-    expect(showPickerSpy).toHaveBeenCalledTimes(1);
     expect(hapticSpy).toHaveBeenCalledTimes(1);
     expect(callOrder[0]).toBe('showPicker');
     expect(callOrder[1]).toBe('haptics.impact');

@@ -5,8 +5,9 @@
 
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { join } from 'node:path';
+import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
@@ -613,4 +614,11 @@ export function registerIpc(
   // 排队队列（outbox）持久化：渲染层防抖写、启动恢复读。
   handle(IPC.outboxLoad, () => loadOutbox());
   handle(IPC.outboxSave, (_e, outbox: Record<string, QueuedMessage[]>) => saveOutbox(outbox));
+
+  // HTML 代码块预览：发布/释放走内存 store（cs-preview:// 协议承载），出口走
+  // 系统浏览器与另存对话框。失败一律结构化结果，不向上抛（publish 侧自身吞异常）。
+  handle(IPC.htmlPreviewPublish, (_e, req: HtmlPreviewPublishRequest) => publishPreview(req));
+  handle(IPC.htmlPreviewRelease, (_e, id: string) => releasePreview(id));
+  handle(IPC.htmlPreviewOpenExternal, (_e, id: string) => openPreviewExternal(id));
+  handle(IPC.htmlPreviewSave, (e, id: string) => savePreviewAs(id, BrowserWindow.fromWebContents(e.sender)));
 }

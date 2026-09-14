@@ -53,6 +53,7 @@ import { findNestedRepos } from '../fs/fsService';
 import { log } from '../log/logger';
 import { trustService } from '../trust/trustService';
 import { canonicalWorkspaceRoot, isSameWorkspacePath } from '../workspace/workspacePaths';
+import { linkSharedDeps, sourceTopOf } from './sharedDeps';
 
 const execFileAsync = promisify(execFile);
 
@@ -266,11 +267,16 @@ class WorktreeService {
     const entries: WorktreeEntry[] = [];
     // 回滚账本：已建（path, branch, repoRoot）三元组。
     const built: { path: string; branch: string; repoRoot: string }[] = [];
+    // 依赖清单漂移的 package 根（未共享 node_modules，创建警告透出）。
+    const drifted: string[] = [];
     try {
       for (const repo of repos) {
         await this.repoMutex(repo.repoRoot, async () => {
           const one = await this.addOne(repo.checkoutTop, repo.repoRoot, wanted);
           built.push({ path: one.path, branch: one.branch, repoRoot: repo.repoRoot });
+          for (const rel of (await linkSharedDeps(one.path, repo.checkoutTop)).drifted) {
+            drifted.push(rel ? `${repo.checkoutTop}/${rel}` : repo.checkoutTop);
+          }
           for (const f of repo.folders) {
             entries.push({
               sourceRepo: f.sourceRepo,
@@ -299,6 +305,9 @@ class WorktreeService {
     const targets = [...new Set(entries.map((e) => mapRootToWorktree(worktree, e.sourceRepo)))];
     await trustService.inheritTrusted(engine, targets);
     const warnings = await this.collectWarnings(entries);
+    if (drifted.length > 0) {
+      warnings.push(L(`以下目录依赖清单与源仓不一致，未共享 node_modules（需在隔离检出内跑验证时请先 npm install）：\n${drifted.join('\n')}`, `Dependency manifests differ from the source; node_modules was not shared for (run npm install inside the checkout to verify):\n${drifted.join('\n')}`));
+    }
     if (passedThrough.length > 0) {
       warnings.push(L(`以下目录不在 git 仓库内，未做隔离（改动将直写源目录）：\n${passedThrough.join('\n')}`, `Not in git repositories, changes go straight to the source folders:\n${passedThrough.join('\n')}`));
     }
@@ -369,6 +378,7 @@ class WorktreeService {
       await this.repoMutex(e.repoRoot, async () => {
         await git(e.repoRoot, ['worktree', 'add', e.path, e.branch], 60000);
       });
+      await linkSharedDeps(e.path, sourceTopOf(e));
       log.info('worktree', 'worktree restored from branch', { branch: e.branch, path: e.path });
     }
   }
@@ -980,6 +990,8 @@ class WorktreeService {
     const built: { path: string; branch: string; repoRoot: string }[] = [];
     const warnings: string[] = [];
     const pathMap: { from: string; to: string }[] = [];
+    // 依赖清单漂移的 package 根（未共享 node_modules，fork 警告透出）。
+    const drifted: string[] = [];
     try {
       for (const pe of uniqueByPath(parent.entries)) {
         await this.repoMutex(pe.repoRoot, async () => {
@@ -998,6 +1010,9 @@ class WorktreeService {
             await git(pe.repoRoot, ['config', `branch.${branch}.base`, pe.baseBranch]).catch(() => undefined);
           }
           built.push({ path, branch, repoRoot: pe.repoRoot });
+          for (const rel of (await linkSharedDeps(path, sourceTopOf(pe))).drifted) {
+            drifted.push(rel ? `${sourceTopOf(pe)}/${rel}` : sourceTopOf(pe));
+          }
           // 同仓多目录共享同一检出：fork 条目与父条目一一对应（同 path/branch）
           for (const se of parent.entries.filter((x) => isSameWorkspacePath(x.path, pe.path))) {
             entries.push({
@@ -1033,6 +1048,9 @@ class WorktreeService {
     const worktree: SessionWorktree = { branch: entries[0]?.branch ?? wanted, entries };
     const targets = [...new Set(entries.map((e) => mapRootToWorktree(worktree, e.sourceRepo)))];
     await trustService.inheritTrusted(engine, targets);
+    if (drifted.length > 0) {
+      warnings.push(L(`以下目录依赖清单与源仓不一致，未共享 node_modules（需在隔离检出内跑验证时请先 npm install）：\n${drifted.join('\n')}`, `Dependency manifests differ from the source; node_modules was not shared for (run npm install inside the checkout to verify):\n${drifted.join('\n')}`));
+    }
     log.info('worktree', 'worktree forked', { engine, from: parent.branch, branch: worktree.branch, repos: built.length, ms: Date.now() - started });
     return { worktree, warnings, pathMap };
   }

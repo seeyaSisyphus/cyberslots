@@ -5,8 +5,8 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, rm, rename } from 'node:fs/promises';
+import { existsSync, lstatSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdir, rm, rename, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -28,6 +28,7 @@ vi.mock('../trust/trustService', () => ({
 vi.mock('../fs/fsService', () => ({ findNestedRepos: async () => [] }));
 
 import { baseBranchName, mapRootToWorktree, sharesWorktree, WorktreeError, worktreeService } from './WorktreeService';
+import { linkSharedDeps } from './sharedDeps';
 
 function git(cwd: string, args: string[]): string {
   return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', windowsHide: true }).trim();
@@ -207,6 +208,93 @@ describe('precheckDelete / cleanup（删除预检与清理）', () => {
     expect(existsSync(e.path)).toBe(false); // 检出已删
     expect(existsSync(join(outside, 'precious.txt'))).toBe(true); // 目标内容完好
     await rm(outside, { recursive: true, force: true });
+  });
+});
+
+describe('共享依赖软链（create/ensureAlive 自动 junction node_modules）', () => {
+  /** 仓库提交 package.json + lockfile + .gitignore，并在工作树种好 node_modules（含标记文件）。 */
+  async function makePkgRepo(): Promise<string> {
+    const repo = await makeRepo();
+    writeFileSync(join(repo, 'package.json'), '{"name":"t","version":"1.0.0"}');
+    writeFileSync(join(repo, 'package-lock.json'), '{"name":"t","lockfileVersion":3}');
+    writeFileSync(join(repo, '.gitignore'), 'node_modules/\n');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'pkg']);
+    await mkdir(join(repo, 'node_modules'));
+    writeFileSync(join(repo, 'node_modules', 'marker.txt'), 'shared-deps');
+    return repo;
+  }
+
+  it('lockfile 一致 → 检出自动建链指源仓；cleanup 摘链目标完好', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    const link = join(e.path, 'node_modules');
+    expect(lstatSync(link).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(link, 'marker.txt'))).toBe(true); // 穿透可读
+    await worktreeService.cleanup(wt);
+    expect(existsSync(e.path)).toBe(false);
+    expect(existsSync(join(repo, 'node_modules', 'marker.txt'))).toBe(true); // 源仓依赖完好
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('lockfile 漂移 → 不建链（防链错版本）', async () => {
+    const repo = await makePkgRepo();
+    // 源工作树 lockfile 未提交改动 → 检出（HEAD v3）与源（v4）不一致。
+    writeFileSync(join(repo, 'package-lock.json'), '{"name":"t","lockfileVersion":4}');
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    expect(existsSync(join(e.path, 'node_modules'))).toBe(false);
+    await worktreeService.cleanup(wt);
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('嵌套 package 根各自比对：根漂移不链、mobile 一致照链', async () => {
+    const repo = await makePkgRepo();
+    await mkdir(join(repo, 'mobile'));
+    writeFileSync(join(repo, 'mobile', 'package.json'), '{"name":"m"}');
+    writeFileSync(join(repo, 'mobile', 'package-lock.json'), '{"lockfileVersion":3}');
+    git(repo, ['add', '.']);
+    git(repo, ['commit', '-m', 'mobile']);
+    await mkdir(join(repo, 'mobile', 'node_modules'));
+    // 根 lockfile 漂移（未提交），mobile 保持一致。
+    writeFileSync(join(repo, 'package-lock.json'), '{"name":"t","lockfileVersion":4}');
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    expect(existsSync(join(e.path, 'node_modules'))).toBe(false);
+    expect(lstatSync(join(e.path, 'mobile', 'node_modules')).isSymbolicLink()).toBe(true);
+    await worktreeService.cleanup(wt);
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('目标已有真实 node_modules → 不覆盖（幂等只增）', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    // 摘掉自动链，换成会话自装的真实目录。
+    await rm(join(e.path, 'node_modules'));
+    await mkdir(join(e.path, 'node_modules'));
+    writeFileSync(join(e.path, 'node_modules', 'own.txt'), 'self-installed');
+    const res = await linkSharedDeps(e.path, repo);
+    expect(res.linked).toHaveLength(0);
+    expect(lstatSync(join(e.path, 'node_modules')).isSymbolicLink()).toBe(false);
+    expect(existsSync(join(e.path, 'node_modules', 'own.txt'))).toBe(true);
+    await worktreeService.cleanup(wt);
+    await rm(repo, { recursive: true, force: true });
+  });
+
+  it('ensureAlive 重建检出后链恢复', async () => {
+    const repo = await makePkgRepo();
+    const { worktree: wt } = await worktreeService.create([repo], 'codex');
+    const e = wt.entries[0]!;
+    // 摘链再删（git worktree remove --force 在 Windows 穿透 junction，同 stripLinks 防线）。
+    await unlink(join(e.path, 'node_modules'));
+    git(repo, ['worktree', 'remove', '--force', e.path]);
+    await worktreeService.ensureAlive(wt);
+    expect(lstatSync(join(e.path, 'node_modules')).isSymbolicLink()).toBe(true);
+    expect(existsSync(join(e.path, 'node_modules', 'marker.txt'))).toBe(true);
+    await worktreeService.cleanup(wt);
+    await rm(repo, { recursive: true, force: true });
   });
 });
 

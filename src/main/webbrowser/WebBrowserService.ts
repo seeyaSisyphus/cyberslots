@@ -23,7 +23,7 @@ import { IPC } from '../../shared/ipc';
 import type {
   WebAnnotation, WebAnnotationEvent, WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
   WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebPermission,
-  WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
+  WebDomPickResult, WebErrorReport, WebExternalOpenAsk, WebExternalOpenDecision, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
   WebShortcutEvent, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
 } from '../../shared/webBrowser';
 import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
@@ -40,6 +40,7 @@ import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bo
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
 import { removeChromeHistory } from './chromeHistoryStore';
 import { WebPasswordStore } from './passwordStore';
+import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -123,6 +124,8 @@ interface WebGroup {
   /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
    *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
   popupGuests: Set<BrowserWindow>;
+  /** 「打开外部应用」记忆决策（scheme → allow/deny）：纯内存，组销毁即失效 = 「本对话内」。 */
+  externalDecisions: Map<string, 'allow' | 'deny'>;
 }
 
 const OFF = { x: 0, y: 0, width: 0, height: 0 };
@@ -184,35 +187,15 @@ export class WebBrowserService {
     if (!anyS.__csPermBound) {
       anyS.__csPermBound = true;
       // §7.4 权限 API：按 settings.browser.permissions 执行 allow/deny/ask。
-      // ask 走原生确认框（Chrome 同语义），不引入新的渲染层弹窗链路。
+      // ask 走原生确认框（Chrome 同语义）；openExternal 例外——走自绘确认闸（见 gateExternalOpen）。
       const policyOf = (perm: string): WebBrowserSettings['permissions'][WebPermission] =>
         this.cfg().permissions[perm as WebPermission] ?? 'ask';
-      const confirm = (wc: Electron.WebContents, perm: WebPermission, cb: (ok: boolean) => void): void => {
-        const policy = policyOf(perm);
-        if (policy === 'allow') { cb(true); return; }
-        if (policy === 'deny') { cb(false); return; }
-        const win = BrowserWindow.fromWebContents(wc) ?? this.win ?? undefined;
-        const msg = perm === 'geolocation' ? L('此网页想要获取你的位置信息', 'This page wants to know your location')
-          : perm === 'notifications' ? L('此网页想要发送通知', 'This page wants to send notifications')
-          : perm === 'media' ? L('此网页想要使用摄像头/麦克风', 'This page wants to use camera/microphone')
-          : perm === 'pointerLock' ? L('此网页想要锁定鼠标指针', 'This page wants to lock the pointer')
-          : perm === 'fullscreen' ? L('此网页想要进入全屏', 'This page wants to enter fullscreen')
-          : L('此网页想要打开外部应用', 'This page wants to open an external application');
-        const opts = {
-          type: 'question' as const,
-          title: 'CyberSlots',
-          message: msg,
-          buttons: [L('允许', 'Allow'), L('拒绝', 'Deny')],
-          defaultId: 1,
-          cancelId: 1,
-          noLink: true,
-        };
-        void (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
-          .then((r) => cb(r.response === 0))
-          .catch(() => cb(false));
-      };
-      ses.setPermissionRequestHandler((wc, perm, cb) => {
-        confirm(wc, perm as WebPermission, cb);
+      ses.setPermissionRequestHandler((wc, perm, cb, details) => {
+        if (perm === 'openExternal') {
+          void this.gateExternalOpen(wc, cb, details);
+          return;
+        }
+        this.confirmPermission(wc, perm as WebPermission, cb);
       });
       ses.setPermissionCheckHandler((_wc, perm) => policyOf(perm) !== 'deny');
       ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
@@ -268,6 +251,120 @@ export class WebBrowserService {
       });
     }
     return ses;
+  }
+
+  /** ask 策略权限的原生确认框（Chrome 同语义）；openExternal 之外的权限走这里，
+   *  SSO 客窗的 openExternal 也回退到这里（客窗无自绘 UI）。 */
+  private confirmPermission(wc: Electron.WebContents, perm: WebPermission, cb: (ok: boolean) => void): void {
+    const policy = this.cfg().permissions[perm] ?? 'ask';
+    if (policy === 'allow') { cb(true); return; }
+    if (policy === 'deny') { cb(false); return; }
+    const win = BrowserWindow.fromWebContents(wc) ?? this.win ?? undefined;
+    const msg = perm === 'geolocation' ? L('此网页想要获取你的位置信息', 'This page wants to know your location')
+      : perm === 'notifications' ? L('此网页想要发送通知', 'This page wants to send notifications')
+      : perm === 'media' ? L('此网页想要使用摄像头/麦克风', 'This page wants to use camera/microphone')
+      : perm === 'pointerLock' ? L('此网页想要锁定鼠标指针', 'This page wants to lock the pointer')
+      : perm === 'fullscreen' ? L('此网页想要进入全屏', 'This page wants to enter fullscreen')
+      : L('此网页想要打开外部应用', 'This page wants to open an external application');
+    const opts = {
+      type: 'question' as const,
+      title: 'CyberSlots',
+      message: msg,
+      buttons: [L('允许', 'Allow'), L('拒绝', 'Deny')],
+      defaultId: 1,
+      cancelId: 1,
+      noLink: true,
+    };
+    void (win ? dialog.showMessageBox(win, opts) : dialog.showMessageBox(opts))
+      .then((r) => cb(r.response === 0))
+      .catch(() => cb(false));
+  }
+
+  // ---------- 「打开外部应用」自绘确认闸 ----------
+
+  /** 挂起槽：全局单 pending（新请求顶替旧的，旧请求按拒了结；组销毁/TTL 同路径收口）。 */
+  private externalPending: {
+    requestId: string;
+    g: WebGroup;
+    scheme: string;
+    cb: (ok: boolean) => void;
+    timer: NodeJS.Timeout;
+  } | null = null;
+
+  /** 发起 webContents → 组路由：tab view 命中 = 普通页；popupGuests 命中 = SSO 客窗。 */
+  private groupForWebContents(wc: Electron.WebContents): { g: WebGroup; guest: boolean } | null {
+    for (const g of this.groups.values()) {
+      for (const t of g.tabs) {
+        if (t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === wc.id) return { g, guest: false };
+      }
+      for (const win of g.popupGuests) {
+        if (!win.isDestroyed() && win.webContents.id === wc.id) return { g, guest: true };
+      }
+    }
+    return null;
+  }
+
+  /** openExternal 闸口：全局策略 allow/deny 先行；组记忆（本对话×协议）命中秒回；
+   *  否则推送自绘确认（主窗 React / 弹出窗原生 TS，按 popped 路由）。
+   *  红线：完整 externalURL 可能携带 SSO token，只进界面展示，绝不进日志。 */
+  private async gateExternalOpen(wc: Electron.WebContents, cb: (ok: boolean) => void, details: unknown): Promise<void> {
+    const policy = this.cfg().permissions.openExternal ?? 'ask';
+    if (policy === 'allow') { cb(true); return; }
+    if (policy === 'deny') { cb(false); return; }
+    const externalURL = (details as { externalURL?: string } | undefined)?.externalURL ?? '';
+    const scheme = schemeOfExternalUrl(externalURL);
+    const hit = this.groupForWebContents(wc);
+    // 协议形态漂移 / SSO 客窗（无自绘 UI）：回退系统确认框。
+    if (!scheme || !hit || hit.guest) {
+      this.confirmPermission(wc, 'openExternal', cb);
+      return;
+    }
+    const { g } = hit;
+    const remembered = g.externalDecisions.get(scheme);
+    if (remembered) {
+      log.info('web.perm', 'external open remembered', { sessionId: g.sessionId, scheme, decision: remembered });
+      cb(remembered === 'allow');
+      return;
+    }
+    // 单 pending：新请求顶替旧请求（旧请求按拒了结并收弹窗）。
+    this.settleExternalPending(null, 'deny');
+    const requestId = `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const timer = setTimeout(() => this.settleExternalPending(requestId, 'deny'), 60_000);
+    this.externalPending = { requestId, g, scheme, cb, timer };
+    const appName = await lookupProtocolName(scheme);
+    // await 期间被顶替 / destroyGroup 了结：pending 已易主，不再推送。
+    if (this.externalPending?.requestId !== requestId) return;
+    let origin = '';
+    try { origin = new URL(wc.getURL()).origin; } catch { /* 保持空串 */ }
+    const ask: WebExternalOpenAsk = { requestId, sessionId: g.sessionId, origin, scheme, appName, url: externalURL };
+    if (g.popped && g.popup && !g.popup.isDestroyed()) {
+      g.popup.webContents.send(IPC.webExternalOpenAsk, ask);
+    } else {
+      this.send(IPC.webExternalOpenAsk, ask);
+    }
+    log.info('web.perm', 'external open asked', { sessionId: g.sessionId, scheme, origin });
+  }
+
+  /** 渲染层答复入口（IPC webExternalOpenAnswer）。 */
+  answerExternalOpen(requestId: string, decision: WebExternalOpenDecision): void {
+    this.settleExternalPending(requestId, decision);
+  }
+
+  /** 了结挂起闸：requestId=null = 顶替/销毁兜底（无条件拒当前 pending）；
+   *  always-* 写入组记忆（本对话×协议）；了结后广播 clear 收两端弹窗。 */
+  private settleExternalPending(requestId: string | null, decision: WebExternalOpenDecision): void {
+    const p = this.externalPending;
+    if (!p) return;
+    if (requestId !== null && p.requestId !== requestId) return;
+    this.externalPending = null;
+    clearTimeout(p.timer);
+    if (decision === 'always-open') p.g.externalDecisions.set(p.scheme, 'allow');
+    if (decision === 'always-deny') p.g.externalDecisions.set(p.scheme, 'deny');
+    const allow = decision === 'open' || decision === 'always-open';
+    log.info('web.perm', 'external open settled', { sessionId: p.g.sessionId, scheme: p.scheme, decision });
+    this.send(IPC.webExternalOpenAsk, null);
+    if (p.g.popup && !p.g.popup.isDestroyed()) p.g.popup.webContents.send(IPC.webExternalOpenAsk, null);
+    p.cb(allow);
   }
 
   // ---------- 状态推送 ----------
@@ -334,6 +431,7 @@ export class WebBrowserService {
       viewportPreset: this.cfg().viewportDefault,
       debugWatchWanted: false, popped: false, popup: null,
       popupGuests: new Set(),
+      externalDecisions: new Map(),
     };
     this.groups.set(sessionId, g);
     this.newTab(g, url);
@@ -795,10 +893,17 @@ export class WebBrowserService {
         log.info('web.pop', 'window.open → current tab', { sessionId: g.sessionId, target: d.target });
         navCurrent(d.target);
         return { action: 'deny' };
-      case 'open-external':
+      case 'open-external': {
+        // 组记忆（本对话×协议）deny：window.open 直交系统的路径同样收口，不再拉起。
+        const scheme = schemeOfExternalUrl(d.url);
+        if (scheme && g.externalDecisions.get(scheme) === 'deny') {
+          log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
+          return { action: 'deny' };
+        }
         log.info('web.pop', 'window.open → external', { sessionId: g.sessionId, url: d.url });
         void shell.openExternal(d.url);
         return { action: 'deny' };
+      }
       default:
         log.warn('web.pop', 'window.open denied', { sessionId: g.sessionId, reason: d.kind === 'deny' ? d.reason : 'unknown' });
         return { action: 'deny' };
@@ -890,6 +995,8 @@ export class WebBrowserService {
   }
 
   private destroyGroup(g: WebGroup): void {
+    // 挂起的「打开外部应用」闸属于本组：按拒了结并收弹窗（须先于 popup 销毁）。
+    if (this.externalPending?.g === g) this.settleExternalPending(null, 'deny');
     // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
     // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
@@ -2731,6 +2838,9 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   // 设置页管理与确认框答复（主窗渲染层；渲染层只见 origin/username，不见密码）。
   ipcMain.handle(IPC.webPasswordSaveAnswer, (_e, a: { requestId: string; decision: WebPasswordSaveDecision }) =>
     service.passwords.answer(a.requestId, a.decision));
+  // 「打开外部应用？」自绘确认框答复（open/deny=仅本次；always-*=记忆 本对话×协议）。
+  ipcMain.handle(IPC.webExternalOpenAnswer, (_e, a: { requestId: string; decision: WebExternalOpenDecision }) =>
+    service.answerExternalOpen(a.requestId, a.decision));
   ipcMain.handle(IPC.webPasswordList, () => service.passwords.snapshot());
   ipcMain.handle(IPC.webPasswordDelete, (_e, a: { id: string }) => service.passwords.remove(a.id));
   ipcMain.handle(IPC.webPasswordClear, () => service.passwords.clearAll());

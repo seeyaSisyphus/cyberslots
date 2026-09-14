@@ -1057,6 +1057,10 @@ export interface PublicSettings {
   mobileLanguage?: 'zh' | 'en' | 'auto';
   /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
   codeCollapseThreshold?: number;
+  /** HTML 实时预览总开关（桌面 SSOT 投影；缺省 true）。 */
+  htmlPreviewEnabled?: boolean;
+  /** 预览默认允许外部资源（https）与联网（缺省 false）。 */
+  htmlPreviewExternalResources?: boolean;
   /** 手机端整段加载延迟阈值（ms）；缺省 120，50-2000。 */
   fullLoadRttMs?: number;
   /** 语音转文字（STT / Voice Input）公开设置。 */

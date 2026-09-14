@@ -1,0 +1,222 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * QuestionPin 移动端吸顶提问胶囊规格单测：
+ * 1. 无 user 消息或提问尚未滚出视口时：不渲染（返回 null）；
+ * 2. 提问底缘滚出视口顶端时：浮出吸顶胶囊并展示提问文本与 ↑ 箭头；
+ * 3. 点击吸顶胶囊：触发 scroller.scrollTo 平滑回跳到该提问、触发 onJump 回调并给节点加 search-flash 脉冲高亮；
+ * 4. 多轮对话滚动推进：底缘越过顶部的最新提问成为当前钉住项；
+ * 5. hidden 为 true 时（如顶部同步条浮现）：强制隐藏不渲染，防视觉遮挡。
+ */
+
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+
+import { QuestionPin, type QuestionPinProps } from './QuestionPin';
+import { useI18nStore } from '../i18n';
+import type { RemoteMessage } from '../rpc/protocol';
+
+class ResizeObserverStub {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown; IS_REACT_ACT_ENVIRONMENT?: boolean };
+globalTarget.ResizeObserver = ResizeObserverStub;
+globalTarget.IS_REACT_ACT_ENVIRONMENT = true;
+
+let host: HTMLDivElement;
+let root: Root;
+
+function renderPin(props: QuestionPinProps): void {
+  act(() => {
+    root.render(React.createElement(QuestionPin, props));
+  });
+}
+
+function userMsg(id: string, text: string, turnId = 1): RemoteMessage {
+  return {
+    id,
+    kind: 'user',
+    text,
+    turnId,
+    createdAt: 1000,
+  } as unknown as RemoteMessage;
+}
+
+describe('QuestionPin 移动端吸顶提问胶囊', () => {
+  let scroller: HTMLDivElement;
+  let content: HTMLDivElement;
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    useI18nStore.getState().setLocale('zh');
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    // 模拟滚动容器与内容区
+    scroller = document.createElement('div');
+    content = document.createElement('div');
+    scroller.appendChild(content);
+    document.body.appendChild(scroller);
+
+    // 给 scroller 模拟 scrollTo 方法
+    scroller.scrollTo = vi.fn((opts?: ScrollToOptions | number) => {
+      if (typeof opts === 'object' && opts && typeof opts.top === 'number') {
+        scroller.scrollTop = opts.top;
+      }
+    }) as unknown as typeof scroller.scrollTo;
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    scroller.remove();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('无用户提问或提问底缘未滚出视口时，不渲染胶囊', () => {
+    const scrollRef = { current: scroller };
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [],
+    });
+    expect(host.querySelector('button')).toBeNull();
+
+    // 提问在视口内（offsetTop=50, offsetHeight=40, scroller.scrollTop=0）
+    const msgEl = document.createElement('div');
+    msgEl.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(msgEl, 'offsetTop', { value: 50, configurable: true });
+    Object.defineProperty(msgEl, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl);
+
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [userMsg('u-1', '你好，请帮我分析代码')],
+    });
+    expect(host.querySelector('button')).toBeNull();
+  });
+
+  it('提问底缘完全滚出视口顶端时，展示吸顶胶囊与提问文本', () => {
+    const scrollRef = { current: scroller };
+    const msgEl = document.createElement('div');
+    msgEl.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(msgEl, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(msgEl, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl);
+
+    // 视口已向下滚动到 100px（10 + 40 = 50 < 100 + 4，已完全滚出）
+    scroller.scrollTop = 100;
+
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [userMsg('u-1', '如何优化移动端性能？')],
+    });
+
+    const btn = host.querySelector('button');
+    expect(btn).not.toBeNull();
+    expect(btn?.textContent).toContain('如何优化移动端性能？');
+    expect(btn?.textContent).toContain('↑');
+    expect(btn?.getAttribute('aria-label')).toBe('回到这条提问');
+  });
+
+  it('点击胶囊平滑回跳到对应提问，触发 onJump 并添加脉冲高亮', () => {
+    const scrollRef = { current: scroller };
+    const msgEl = document.createElement('div');
+    msgEl.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(msgEl, 'offsetTop', { value: 30, configurable: true });
+    Object.defineProperty(msgEl, 'offsetHeight', { value: 50, configurable: true });
+    content.appendChild(msgEl);
+
+    scroller.scrollTop = 200;
+    const onJump = vi.fn();
+
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [userMsg('u-1', '实现一个虚拟列表')],
+      onJump,
+    });
+
+    const btn = host.querySelector('button');
+    expect(btn).not.toBeNull();
+
+    act(() => {
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    expect(onJump).toHaveBeenCalledWith('u-1');
+    // scrollTo 目标为 Math.max(0, 30 - 12) = 18
+    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 18, behavior: 'smooth' });
+    expect(msgEl.classList.contains('search-flash')).toBe(true);
+
+    // 2 秒后脉冲高亮自动移除
+    act(() => {
+      vi.advanceTimersByTime(2000);
+    });
+    expect(msgEl.classList.contains('search-flash')).toBe(false);
+  });
+
+  it('长会话推进时自动钉住最新已滚出的提问', () => {
+    const scrollRef = { current: scroller };
+    const msgEl1 = document.createElement('div');
+    msgEl1.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(msgEl1, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(msgEl1, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl1);
+
+    const msgEl2 = document.createElement('div');
+    msgEl2.setAttribute('data-msg-id', 'u-2');
+    Object.defineProperty(msgEl2, 'offsetTop', { value: 300, configurable: true });
+    Object.defineProperty(msgEl2, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl2);
+
+    // 第一阶段：滚动到 150，第一条滚出、第二条未滚出
+    scroller.scrollTop = 150;
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [userMsg('u-1', '第一问：关于缓存'), userMsg('u-2', '第二问：关于通信')],
+    });
+
+    let btn = host.querySelector('button');
+    expect(btn?.textContent).toContain('第一问：关于缓存');
+
+    // 第二阶段：滚动到 500，第二条也滚出视口顶边缘
+    scroller.scrollTop = 500;
+    act(() => {
+      scroller.dispatchEvent(new Event('scroll'));
+      vi.advanceTimersByTime(50);
+    });
+    btn = host.querySelector('button');
+    expect(btn?.textContent).toContain('第二问：关于通信');
+  });
+
+  it('当 hidden 为 true 时，即使提问已滚出也不渲染，防视觉遮挡', () => {
+    const scrollRef = { current: scroller };
+    const msgEl = document.createElement('div');
+    msgEl.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(msgEl, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(msgEl, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl);
+
+    scroller.scrollTop = 200;
+
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [userMsg('u-1', '测试同步条避让')],
+      hidden: true,
+    });
+
+    expect(host.querySelector('button')).toBeNull();
+  });
+});

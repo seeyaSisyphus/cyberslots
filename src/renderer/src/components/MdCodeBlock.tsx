@@ -6,11 +6,13 @@
  */
 
 import { Children, createContext, Fragment, isValidElement, useContext, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Copy, Eye } from 'lucide-react';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
+import { classifyHtmlFence } from '@shared/htmlPreview';
 import MdMermaid from './MdMermaid';
-import { MdFenceUnclosedContext } from '../mdFence';
+import MdHtmlPreview from './MdHtmlPreview';
+import { MdFenceUnclosedContext, MdStreamingContext } from '../mdFence';
 
 
 /** true = 当前 code 组件渲染发生在 MdPre（块级围栏）内部。react-markdown v9
@@ -54,11 +56,33 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   // 源文本存在未闭合围栏时，本消息会出现吞掉后续正文的伪巨型代码块
   // （阈值「失效」假象的根源）—— 禁用自动折叠，别把正文藏进折叠预览。
   const canCollapse = !sourceUnclosed && threshold > 0 && lines.length > threshold;
+  // 消息级流式标志（MdStreamingContext）优先，其次看源文本围栏是否闭合；
+  // HTML 预览据此区分「流式半截（脚本必禁）」与「收尾（可交互）」。
+  const streamingCtx = useContext(MdStreamingContext);
+  const streaming = streamingCtx || sourceUnclosed;
+  const info = useMemo(() => classifyHtmlFence(rawText, lang, streaming), [rawText, lang, streaming]);
+  const previewEnabled = useChatStore((s) => s.settings?.htmlPreviewEnabled ?? true);
+  const [manualView, setManualView] = useState<'preview' | 'code' | null>(null);
+  const previewable = previewEnabled && info.kind !== 'none' && !isDiff;
     // 空代码块没有可读内容，直接隐藏（引擎裸 ``` 工具噪音的兜底）。
     if (!rawText.trim()) return null;
 
   // mermaid 围栏走图表渲染（解析失败/流式半截在组件内回退源码）
   if (lang.toLowerCase() === 'mermaid' && rawText) return <MdMermaid code={rawText} />;
+
+  // HTML 围栏预览态：整体替换代码块（用户点「查看源码」切回代码态）。
+  // 默认视图 = 完整文档进预览、片段留在代码态；manualView 一旦被点过就永久尊重。
+  const defaultView = info.kind === 'document' ? 'preview' : 'code';
+  if (previewable && (manualView ?? defaultView) === 'preview') {
+    return (
+      <MdHtmlPreview
+        rawText={rawText}
+        info={info}
+        streaming={streaming}
+        onShowSource={() => setManualView('code')}
+      />
+    );
+  }
 
   const copy = (): void => {
     const text = preRef.current?.textContent ?? '';
@@ -83,6 +107,17 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
     <div className={`md-code-block${canCollapse ? ' can-collapse' : ''}`}>
       <div className="flex items-center gap-2 rounded-t-lg border border-b-0 border-line bg-bg-panel px-3 py-1">
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-faint">{lang || t('codeBlock')}</span>
+        {previewable && (
+          <button
+            type="button"
+            onClick={() => setManualView('preview')}
+            title={t('htmlPreviewShowPreview')}
+            aria-label={t('htmlPreviewShowPreview')}
+            className="flex shrink-0 items-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+          >
+            <Eye size={12} />
+          </button>
+        )}
         {canCollapse && (
           <button
             type="button"
