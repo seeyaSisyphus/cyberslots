@@ -12,7 +12,7 @@ import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper } from '../components/sessionTree';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -306,6 +306,13 @@ export default function HomePage(): JSX.Element {
   const restoredRef = useRef(false);
   const [hasScrolledTop, setHasScrolledTop] = useState(() => homeSavedScroll > 2);
   const sessions = useRemoteStore((s) => s.sessions);
+  const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  // 树形编排的「全量宇宙」= 展示集 ∪ 归档集：归档会话不展示，但必须参与 parentId
+  // 链上溯 —— 中间层归档后其子会话要挂到最近存活祖先下，严禁提升为一级 root。
+  const treeUniverse = useMemo(
+    () => mergeSessionUniverse(sessions, archivedSessions),
+    [sessions, archivedSessions],
+  );
   const dispatching = useRemoteStore((s) => s.dispatching);
   const approvals = useRemoteStore((s) => s.approvals);
   const crons = useRemoteStore((s) => s.crons);
@@ -982,7 +989,7 @@ export default function HomePage(): JSX.Element {
               {pinnedSessions.length > 0 && (
                 <PinnedGroup
                   sessions={pinnedSessions}
-                  allSessions={sessions}
+                  allSessions={treeUniverse}
                   collapsed={Boolean(collapsedGroups[PINNED_GROUP_KEY])}
                   onToggle={() => toggleGroup(PINNED_GROUP_KEY)}
                   collapsedBranches={collapsedBranches}
@@ -1016,7 +1023,7 @@ export default function HomePage(): JSX.Element {
                     <div className="mt-1.5 space-y-2 pl-1">
                       <SessionListRows
                         sessions={g.sessions}
-                        allSessions={sessions}
+                        allSessions={treeUniverse}
                         collapsedBranches={collapsedBranches}
                         onToggleBranch={toggleBranch}
                       />
@@ -1029,7 +1036,7 @@ export default function HomePage(): JSX.Element {
             <div className="space-y-2">
               <SessionListRows
                 sessions={pinnedSessions.length > 0 ? [...pinnedSessions, ...regularSessions] : filtered}
-                allSessions={sessions}
+                allSessions={treeUniverse}
                 collapsedBranches={collapsedBranches}
                 onToggleBranch={toggleBranch}
               />
