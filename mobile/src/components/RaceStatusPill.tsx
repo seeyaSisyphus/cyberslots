@@ -20,6 +20,9 @@ import type {
   RemoteRaceRoleView,
   RemoteRaceStage,
 } from '../rpc/protocol';
+import { fmtElapsedClock } from '@shared/format';
+import { isTerminalStage } from '@shared/race';
+
 export type MobileRaceTone = 'running' | 'attention' | 'error';
 
 export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
@@ -35,7 +38,7 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
   if (!list.length) return undefined;
 
   // 1. 优先取未完成赛马（运行中/待决策/被打断等）
-  const uncompleted = list.filter((r) => r.stage !== 'done' && r.stage !== 'config').sort((a, b) => b.updatedAt - a.updatedAt);
+  const uncompleted = list.filter((r) => !isTerminalStage(r.stage) && r.stage !== 'config').sort((a, b) => b.updatedAt - a.updatedAt);
   if (uncompleted.length > 0) return uncompleted[0];
 
   // 2. 若当前会话本身是角色会话，即便已完成也返回（角色会话需要回跳赛马与宿主）
@@ -44,13 +47,13 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
 
   // 3. 若最近一场赛马是意外终结（明确未交付 delivered === false），依然保留展示供回看排查
   const undelivered = list
-    .filter((r) => r.stage === 'done' && r.delivered === false)
+    .filter((r) => isTerminalStage(r.stage) && r.delivered === false)
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (undelivered.length > 0) return undelivered[0];
 
   // 4. 赛马完成后：宿主会话保留最近一场已产出最终方案的赛马，作为「最终方案」栏目展示供用户查看
   const doneWithPlan = list
-    .filter((r) => r.stage === 'done' && (r.hasFinalPlan || (r.finalPlanVersion ?? 0) > 0))
+    .filter((r) => isTerminalStage(r.stage) && (r.hasFinalPlan || (r.finalPlanVersion ?? 0) > 0))
     .sort((a, b) => b.updatedAt - a.updatedAt);
   if (doneWithPlan.length > 0) return doneWithPlan[0];
 
@@ -59,9 +62,9 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
 
 export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
-  if (race.stage === 'done' && !race.delivered) return 'error';
+  if (isTerminalStage(race.stage) && !race.delivered) return 'error';
   if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
-  if (race.stage === 'done') return 'attention';
+  if (isTerminalStage(race.stage)) return 'attention';
   return 'running';
 }
 
@@ -76,8 +79,8 @@ export type MobileRaceTitleKey =
 
 export function mobileRaceTitleKey(race: RemoteRaceGroup): MobileRaceTitleKey {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'racePillError';
-  if (race.stage === 'done' && !race.delivered) return 'racePillUndelivered';
-  if (race.stage === 'done') return 'racePillDone';
+  if (isTerminalStage(race.stage) && !race.delivered) return 'racePillUndelivered';
+  if (isTerminalStage(race.stage)) return 'racePillDone';
   if (race.interrupted) return 'racePillInterrupted';
   if (race.awaitingDecision) return 'racePillDecision';
   if (race.awaitingFinalize) return 'racePillFinalize';
@@ -94,7 +97,7 @@ export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRace
     if (stage === 'judging') return (['preJudge', 'judge'] as RemoteRaceRole[]).filter(has);
   if (stage === 'building') return ['builder'];
   if (stage === 'auditing' || stage === 'repairing') return ['builder', 'auditor'];
-  if (stage === 'done') return (['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as RemoteRaceRole[]).filter(has);
+  if (isTerminalStage(stage)) return (['racerA', 'racerB', 'racerC', 'judge', 'builder', 'auditor'] as RemoteRaceRole[]).filter(has);
   return [];
 }
 
@@ -135,7 +138,7 @@ export function mobileRaceHintForSession(
   let running = false;
   for (const r of races ?? []) {
     if (r.parentSessionId !== sessionId) continue;
-    if (r.stage === 'done' || r.stage === 'config') continue;
+    if (isTerminalStage(r.stage) || r.stage === 'config') continue;
     if (r.awaitingDecision || r.awaitingFinalize) return 'awaiting';
     if (!r.interrupted) running = true;
   }
@@ -163,16 +166,6 @@ export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   auditor: 'raceRoleAuditor',
   preJudge: 'raceRolePreJudge',
 };
-
-function fmtElapsed(ms: number): string {
-  const s = Math.max(0, Math.floor(ms / 1000));
-  const m = Math.floor(s / 60);
-  if (m >= 60) {
-    const h = Math.floor(m / 60);
-    return `${h}:${String(m % 60).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
-  }
-  return `${m}:${String(s % 60).padStart(2, '0')}`;
-}
 
 const EMPTY_RACES: RemoteRaceGroup[] = [];
 
@@ -305,14 +298,14 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
               : t('raceStagePlanning')
             : race.stage === 'building' && race.repairRound
               ? t('raceStageRepairing')
-              : race.stage === 'done'
+              : isTerminalStage(race.stage)
                 ? race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0
                   ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
                   : t('raceStageDone')
                 : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
-  const elapsed = race.stageAt != null ? fmtElapsed(now - race.stageAt) : null;
+  const elapsed = race.stageAt != null ? fmtElapsedClock(now - race.stageAt) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
-  const isDonePlan = race.stage === 'done' && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
+  const isDonePlan = isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
   const handleOpenRace = (): void => {
     location.hash = `race/${race.id}`;

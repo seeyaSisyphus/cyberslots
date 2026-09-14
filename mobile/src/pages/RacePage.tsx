@@ -24,16 +24,12 @@ import RaceDecisionCard from '../components/RaceDecisionCard';
 import RaceStatsCard from '../components/RaceStatsCard';
 import RaceTuneSheet from '../components/RaceTuneSheet';
 import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
+import { RACE_STAGE_ORDER, isTerminalStage } from '@shared/race';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
-const STAGE_ORDER: RemoteRaceStage[] = [
-  'planning',
-  'rebuttal',
-  'judging',
-  'building',
-  'auditing',
-  'done',
-];
+/** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
+ *  顺序唯一真源在 @shared/race 的 RACE_STAGE_ORDER，端内不再重定义。 */
+const STAGE_ORDER: RemoteRaceStage[] = RACE_STAGE_ORDER.filter((stage) => stage !== 'config');
 
 const ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   racerA: 'raceRoleRacerA',
@@ -471,7 +467,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
           <span className="mr-1 inline-block select-none">🏇</span>
           <span>{race.prompt}</span>
         </h1>
-        {race.stage !== 'done' && (
+        {!isTerminalStage(race.stage) && (
           <button
             type="button"
             onClick={() => {
@@ -549,7 +545,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const isPassed = rank < currentIdx;
                 const isCurrent = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
                 const isReached = rank <= currentIdx;
-                const isRunning = isCurrent && race.stage !== 'done' && !race.interrupted;
+                const isRunning = isCurrent && !isTerminalStage(race.stage) && !race.interrupted;
 
                 return (
                   <div key={stage} className="flex flex-col items-center text-center">
@@ -624,7 +620,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 <X size={12} />
               </button>
             </div>
-            {race.stage !== 'done' && (
+            {!isTerminalStage(race.stage) && (
               <div className="mt-2 flex gap-1.5">
                 {/* 裁判出方案前被中止/报错 → 可反悔回选策略关口（而非按原策略重跑） */}
                 {race.stage === 'judging' && race.adoptStrategy && !race.hasFinalPlan && (
@@ -668,7 +664,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
         <RaceAuditCard race={race} onViewArtifact={openArtifact} />
 
-        {race.stage === 'done' ? (
+        {isTerminalStage(race.stage) ? (
           <div
             className="mb-3 rounded-2xl border px-3.5 py-2.5 text-[12px]"
             style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
@@ -738,7 +734,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const status = isTerminalStage(race.stage) && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
                 const statusText =
                   status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 const letter = RACER_LETTER[role];
@@ -842,7 +838,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const view = race.roleViews[role];
                 const cfg = race.roles[role];
                 const hasSession = !!race.sessions[role];
-                const status = race.stage === 'done' && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
+                const status = isTerminalStage(race.stage) && hasSession ? 'finished' : laneStatus(view ?? { finished: false, active: false }, hasSession);
                 const statusText =
                   status === 'finished' ? `${t('racePillFinished')} 🏁` : status === 'running' ? t('racePillRunningShort') : status === 'stopped' ? t('racePillStopped') : t('racePillWaiting');
                 return (
