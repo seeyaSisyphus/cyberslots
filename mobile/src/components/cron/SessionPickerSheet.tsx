@@ -11,7 +11,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
 
-import { arrangeSessions, filterCollapsedBranches } from '../sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse } from '../sessionTree';
 
 import type { SessionSummary } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
@@ -119,6 +119,12 @@ export function SessionPickerSheet({
 }): JSX.Element | null {
   const t = useT();
   const sessions = useRemoteStore((s) => s.sessions);
+  const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  // 树形宇宙含归档成员：父级归档后子会话仍沿 parentId 链挂靠最近存活祖先。
+  const treeUniverse = useMemo(
+    () => mergeSessionUniverse(sessions, archivedSessions),
+    [sessions, archivedSessions],
+  );
   const [query, setQuery] = useState('');
   const [timeField, setTimeField] = useState<TimeField>('updated');
   const [timeRange, setTimeRange] = useState<TimeRange>('all');
@@ -325,7 +331,7 @@ export function SessionPickerSheet({
                 </div>
                 <div className="space-y-0.5">
                   {(() => {
-                    const arranged = arrangeSessions(g.sessions, sessions);
+                    const arranged = arrangeSessions(g.sessions, treeUniverse);
                     const visibleRows = filterCollapsedBranches(arranged, collapsedBranchIds);
                     return visibleRows.map((row) => {
                       const m = row.session;

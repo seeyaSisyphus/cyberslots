@@ -3,7 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
-import { arrangeSessions, filterCollapsedBranches } from './sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse } from './sessionTree';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 
 const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
@@ -117,5 +117,18 @@ describe('sessionTree 移动端树形编排算法', () => {
     const loopTimes = computeFamilyTimestamps([loopX, loopY]);
     expect(loopTimes.get('X')).toBe(4000);
     expect(loopTimes.get('Y')).toBe(4000);
+  });
+
+  it('mergeSessionUniverse 补回归档父级：子会话挂到最近存活祖先而非提升为一级', () => {
+    const universe = mergeSessionUniverse([rootA, forkC], [forkB, rootA]);
+    // 同 id 以展示集为准不重复；隐藏集仅补齐缺失的血统节点
+    expect(universe.map((s) => s.id)).toEqual(['A', 'C', 'B']);
+    const arranged = arrangeSessions([rootA, forkC], universe);
+    expect(arranged.map((r) => [r.session.id, r.depth])).toEqual([
+      ['A', 0],
+      ['C', 1], // 父级 forkB 归档 → 挂到最近存活祖先 rootA 下
+    ]);
+    // 误传展示集（缺归档父级）会断链：子会话被错误提升为一级 root，即本轮回归的层级塌陷
+    expect(arrangeSessions([rootA, forkC], [rootA, forkC]).map((r) => r.depth)).toEqual([0, 0]);
   });
 });
