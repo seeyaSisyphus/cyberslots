@@ -56,6 +56,8 @@ const STAGE_TOAST_ICONS: Record<RaceStage, string> = {
 function StageToast({ raceId }: { raceId: string }): JSX.Element | null {
   const t = useT();
   const flash = useRaceStore((s) => s.stageFlash);
+  const race = useRaceStore((s) => s.races[raceId]);
+  const hasRacerC = Boolean(race?.roles?.racerC);
   if (!flash || flash.raceId !== raceId) return null;
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-10 z-30 flex justify-center">
@@ -65,7 +67,7 @@ function StageToast({ raceId }: { raceId: string }): JSX.Element | null {
       >
         {flash.stage === 'done'
           ? t('raceToastDone')
-          : `${STAGE_TOAST_ICONS[flash.stage]} ${t('raceToastEnter', { stage: t(raceStageKey(flash.stage)) })}`}
+          : `${STAGE_TOAST_ICONS[flash.stage]} ${t('raceToastEnter', { stage: t(raceStageKey(flash.stage, hasRacerC)) })}`}
       </div>
     </div>
   );
@@ -74,6 +76,7 @@ function StageToast({ raceId }: { raceId: string }): JSX.Element | null {
 export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
   const race = useRaceStore((s) => s.races[raceId]);
+  const hasRacerC = Boolean(race?.roles?.racerC);
   const error = useRaceStore((s) => s.errors[raceId]);
   const closeRace = useRaceStore((s) => s.closeRace);
   const selectSession = useChatStore((s) => s.selectSession);
@@ -149,7 +152,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           </span>
         </Tip>
         <span className="rounded-full border border-line bg-accent-soft px-3 py-1 text-[11px] text-accent">
-          {t(raceStageKey(stage))}
+          {t(raceStageKey(stage, hasRacerC))}
         </span>
         {stage !== 'done' && (
           <Tip content={cancellingRace ? t('stopping') : t('raceCancelTitle')} side="bottom">
@@ -164,18 +167,18 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         )}
       </div>
 
-      <RaceCircuit stage={stage} repairRound={race.repairRound} viewing={shown} onPick={setViewStage} />
+      <RaceCircuit stage={stage} repairRound={race.repairRound} viewing={shown} hasRacerC={hasRacerC} onPick={setViewStage} />
 
         {reviewing && (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-line bg-bg-input px-3 py-2 text-[12px]">
           <span className="flex-1 text-ink-soft">
-            {t('raceReviewingBanner', { stage: t(raceStageKey(shown)) })}
+            {t('raceReviewingBanner', { stage: t(raceStageKey(shown, hasRacerC)) })}
           </span>
           <button
             onClick={() => setViewStage(null)}
             className="shrink-0 rounded-lg border border-line px-3 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
-            {t('raceBackToCurrent', { stage: t(raceStageKey(stage)) })}
+            {t('raceBackToCurrent', { stage: t(raceStageKey(stage, hasRacerC)) })}
           </button>
         </div>
       )}
@@ -183,7 +186,7 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
       {race.interrupted && stage !== 'done' && (
         <div className="mx-6 mb-2 flex items-center gap-3 rounded-lg border border-warn bg-bg-input px-3 py-2 text-[12px]">
           <span className="flex-1 text-warn">
-            {t('raceInterruptedBanner', { stage: t(raceStageKey(stage)) })}
+            {t('raceInterruptedBanner', { stage: t(raceStageKey(stage, hasRacerC)) })}
           </span>
           <button
             onClick={() => void resumeRace()}
@@ -392,7 +395,7 @@ function AuditElapsed({ since }: { since: number }): JSX.Element {
 /** 泳道放大弹层：ArtifactZoom 同款遮罩壳；body 双页签 ——
  *  「直播」复用 RaceLane 实时流，「轨迹」复用 RaceTrajectory 事件时间线。
  *  只读观看 —— 不传中止/重试/剔除，操作仍在原位泳道；Esc/点遮罩/✕ 关闭。 */
-function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClose }: {
+export function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClose }: {
   title: string;
   subtitle: string;
   sessionId?: string;
@@ -445,7 +448,7 @@ function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running, onClo
             <X size={16} />
           </button>
         </div>
-        <div className="min-h-0 flex-1 overflow-hidden px-4 py-3">
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {tab === 'live' ? (
             <RaceLane title={title} subtitle={subtitle} sessionId={sessionId} tone={tone} running={running} fill />
           ) : (
