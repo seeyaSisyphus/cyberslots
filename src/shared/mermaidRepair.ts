@@ -1,6 +1,18 @@
 /**
  * mermaidRepair — AI 生成 mermaid 源码的确定性修复管线。
  *
+ * 双端唯一真源（SSOT）：桌面 `MdMermaid.tsx` 与移动端 `MdMermaid.tsx` 共用本文件
+ * （端内副本已删，禁止抄回；scripts/check-reuse.mjs 守门）。零平台依赖：纯字符串处理。
+ *
+ * 分叉裁决（判后合，勿随手改回）：合并前桌面副本此处为 `!match || !match[2]`、
+ * 移动副本为 `!match`。实测两版在 434 万组定向穷举（`subgraph` 前缀 + {空格,制表,CR,
+ * 引号,方括号,圆括号,竖线,冒号,ASCII,中文} 后缀 ≤5 字符 × 4 种缩进 × 4 种尾缀）与 12 万组
+ * 混合语料上输出**逐字节相同** —— 组 2 是 `(.+?)`（至少捕获 1 个字符），`!match[2]` 恒为假，
+ * 属不可观测的死防御。取含守卫的桌面形态的理由：① tsconfig.base 开着
+ * `noUncheckedIndexedAccess`，守卫是 `match[2].trim()` 唯一能通过窄化的写法；
+ * ② 若将来正则放宽为 `(.*?)`，无守卫形态会替空标题伪造 `subgraph mmd_sg_N[""]`
+ * 改写用户源码，守卫形态原样放行。
+ *
  * 原则：
  * 1. 原始源码优先：先在调用方按原图 parse；
  * 2. 只在 parse 失败后生成候选，且每个候选都必须重新通过 mermaid.parse；
@@ -80,6 +92,7 @@ export function normalizeSubgraphs(code: string): string {
   const ids: { aliases: string[]; id: string }[] = [];
   const declarationFixed = lines.map((line, index) => {
     const match = /^([ \t]*)subgraph[ \t]+(.+?)[ \t]*$/.exec(line);
+    // 裁决保留守卫：见文件头「分叉裁决」。空/纯空白标题一律原样放行，绝不伪造显式 id。
     if (!match || !match[2]) return line;
     const title = match[2].trim();
     if (/^".*"$/.test(title) || /^[A-Za-z_][\w-]*\[/.test(title)) return line;

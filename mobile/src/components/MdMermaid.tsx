@@ -10,7 +10,7 @@ import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { useThemeStore } from '../theme';
-import { findParseableMermaidSource } from './mermaidRepair';
+import { findParseableMermaidSource } from '@shared/mermaidRepair';
 import { haptics } from '../services/haptics';
 
 type MermaidApi = (typeof import('mermaid'))['default'];
