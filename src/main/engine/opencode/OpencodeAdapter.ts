@@ -1147,7 +1147,7 @@ export class OpencodeAdapter implements EngineAdapter {
           toolCallId: String(part.callID ?? partID),
           title:
             firstString(state.title, input.command, input.pattern) ??
-            (loc ? String(loc).split(/[\\/]/).pop()! : tool),
+            (loc ? String(loc).split(/[\\/]/).filter(Boolean).pop() || tool : tool),
           toolKind: mapToolKind(tool),
           toolName: tool,
           status: mapToolStatus(status),

@@ -28,7 +28,7 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../store/chatStore';
-import { worktreeDisplayRoot } from '../workspaceContext';
+import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './brand';
@@ -473,7 +473,7 @@ export default function GlobalSearchDialog({
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-faint sm:flex">
                           <FolderGit2 size={11} className="self-center text-ink-softer" />
-                          <span className="max-w-[140px] truncate">{worktreeDisplayRoot(meta.worktree, meta.cwd).split(/[\\/]/).pop()}</span>
+                          <span className="max-w-[140px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
                         </span>
                       )}
                       <span className="w-[62px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
@@ -535,7 +535,7 @@ export default function GlobalSearchDialog({
                       {meta.cwd && (
                         <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
                           <FolderGit2 size={10.5} className="self-center text-ink-softer" />
-                          <span className="max-w-[130px] truncate">{worktreeDisplayRoot(meta.worktree, meta.cwd).split(/[\\/]/).pop()}</span>
+                          <span className="max-w-[130px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
                         </span>
                       )}
                     </div>

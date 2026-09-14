@@ -370,6 +370,18 @@ export function sessionProjectKey(meta: Pick<SessionMeta, 'cwd' | 'worktree'>): 
   return meta.worktree?.entries[0]?.repoRoot ?? meta.cwd;
 }
 
+/** 路径显示基名：先剥尾分隔符再取末段（Windows 反斜杠 / POSIX 斜杠通吃）。
+ *  侧栏项目组名 / 会话归属名 / 文件树根名等展示位统一走这里，禁止再手写
+ *  split(/[\\/]/).pop() ?? p 这类写法 —— 磁盘根（C:\）与任何带尾分隔符的
+ *  路径末段都是空串，而「??」兜不住空串（空串不是 nullish），会渲染成
+ *  没有标题的空行。末段为空时回退到剥离后的路径本身：C:\ → C:、/ → /。 */
+export function pathBaseName(p: string): string {
+  let s = p;
+  while (s.length > 1 && (s.endsWith('/') || s.endsWith('\\'))) s = s.slice(0, -1);
+  const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+  return (i >= 0 ? s.slice(i + 1) : s) || s;
+}
+
 /** workspace.list 条目 — 多目录工作区（folders 路径不外发，只给数量）。 */
 export interface RemoteWorkspaceEntry {
   id: string;
