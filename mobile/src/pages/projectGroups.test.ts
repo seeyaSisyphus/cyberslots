@@ -4,22 +4,26 @@
  * cwd 有两条到达路径：realpath 规范化后的反斜杠（普通会话）与 git 输出 /
  * worktree repoRoot 的正斜杠（worktree 归源项目）；分组键不归一会把同一
  * 目录拆成两个同名分类（历史事故：手机端两个 cyberslots）。
+ *
+ * 分组键/基名已收敛到共享真源：本测试直接消费 @shared/remote 的 pathKey
+ * 与 @shared/format 的 baseName，端内不再有 projectPathKey/pathBaseName 副本。
  */
 import { describe, expect, it } from 'vitest';
 
 import type { SessionSummary } from '../rpc/protocol';
-import { groupSessionsByProject, projectPathKey, projectRawKey } from './projectGroups';
+import { pathKey } from '@shared/remote';
+import { groupSessionsByProject, projectRawKey } from './projectGroups';
 
 type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource'>;
 
 const work = (cwd: string, worktreeSource?: string): Mini => ({ chatMode: 'work', cwd, worktreeSource });
 const chat = (): Mini => ({ chatMode: 'chat', cwd: '' });
 
-describe('projectPathKey', () => {
+describe('pathKey（@shared/remote 真源）', () => {
   it('反斜杠 / 正斜杠 / 大小写 / 尾斜杠归一为同一键', () => {
-    expect(projectPathKey('D:\\ai-agent\\cyberslots')).toBe(projectPathKey('D:/ai-agent/cyberslots'));
-    expect(projectPathKey('D:/ai-agent/CyberSlots/')).toBe(projectPathKey('d:\\ai-agent\\cyberslots'));
-    expect(projectPathKey('D:\\ai-agent\\cyberslots\\')).toBe('d:/ai-agent/cyberslots');
+    expect(pathKey('D:\\ai-agent\\cyberslots')).toBe(pathKey('D:/ai-agent/cyberslots'));
+    expect(pathKey('D:/ai-agent/CyberSlots/')).toBe(pathKey('d:\\ai-agent\\cyberslots'));
+    expect(pathKey('D:\\ai-agent\\cyberslots\\')).toBe('d:/ai-agent/cyberslots');
   });
 });
 

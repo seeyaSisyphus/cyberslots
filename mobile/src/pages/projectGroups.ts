@@ -6,9 +6,13 @@
  * worktree repoRoot 的正斜杠（worktree 归源项目），大小写与尾斜杠也可能不同。
  * 直接当 key 会把同一目录拆成两个同名分组（历史症状：手机端两个 cyberslots）。
  *
- * 归一化口径与主机侧 @shared/remote 的 pathKey、桌面 Sidebar / project.list
- * 一致（正斜杠 + 去尾斜杠 + 小写），三处同源，避免再次漂移。
+ * 路径键与基名都不再端内自持实现：分组键 = @shared/remote 的 pathKey
+ * （正斜杠 + 去尾斜杠 + 小写，与桌面 Sidebar / project.list 同键，契约 78），
+ * 展示名 = @shared/format 的 baseName（段末；纯分隔符原样返回）。
  */
+
+import { baseName } from '@shared/format';
+import { pathKey } from '@shared/remote';
 
 import type { SessionSummary } from '../rpc/protocol';
 
@@ -16,21 +20,6 @@ import type { SessionSummary } from '../rpc/protocol';
 export function projectRawKey(s: Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource'>): string {
   if (s.chatMode !== 'work') return '';
   return s.worktreeSource ?? s.cwd ?? '';
-}
-
-/** 跨平台路径比较键：反斜杠 → 正斜杠、去尾斜杠、小写（Windows 不区分大小写）。 */
-export function projectPathKey(p: string): string {
-  let s = p.split('\\').join('/');
-  while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
-  return s.toLowerCase();
-}
-
-/** 路径基名（与 SessionCard 同口径；Windows 反斜杠 / POSIX 斜杠通吃）。 */
-export function pathBaseName(p: string): string {
-  let s = p;
-  while (s.length > 1 && (s.endsWith('/') || s.endsWith('\\'))) s = s.slice(0, -1);
-  const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
-  return i >= 0 ? s.slice(i + 1) : s;
 }
 
 export interface ProjectGroup<T> {
@@ -50,14 +39,14 @@ export function groupSessionsByProject<T extends Pick<SessionSummary, 'chatMode'
   const groups = new Map<string, { raw: string; sessions: T[] }>();
   for (const s of sorted) {
     const raw = projectRawKey(s);
-    const key = raw ? projectPathKey(raw) : '';
+    const key = raw ? pathKey(raw) : '';
     const hit = groups.get(key);
     if (hit) hit.sessions.push(s);
     else groups.set(key, { raw, sessions: [s] });
   }
   return [...groups.entries()].map(([key, g]) => ({
     key,
-    label: key ? pathBaseName(g.raw) : chatLabel,
+    label: key ? baseName(g.raw) : chatLabel,
     sessions: g.sessions,
   }));
 }
