@@ -152,6 +152,25 @@ function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
 
 
 
+/** 触发钮锚点：返回抵掉按钮自身按压回弹（active:scale-*）中间态的静止布局几何。
+ *  getBoundingClientRect() 含元素自身 transform，按压过渡（150ms）期间每次采样都不同；
+ *  弹层开启期间会话页会持续重渲染（流式输出 / 键盘避让），逐次采样会让弹层先偏 1~2px
+ *  再回落——用户看到的「弹层稍微左右移动一下」。offsetWidth/Height 取布局盒（不含
+ *  transform），据此把中心缩放偏差折回静止态，几何在整个开启期间恒定。 */
+function anchorPoint(el: HTMLElement | null): { top: number; left: number; bottom: number; right: number } | null {
+  if (!el) return null;
+  const r = el.getBoundingClientRect();
+  const dx = (el.offsetWidth - r.width) / 2;
+  const dy = (el.offsetHeight - r.height) / 2;
+  const fix = (v: number): number => (Number.isFinite(v) ? v : 0);
+  return {
+    top: r.top - fix(dy),
+    left: r.left - fix(dx),
+    bottom: r.bottom + fix(dy),
+    right: r.right + fix(dx),
+  };
+}
+
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
   const t = useT();
   const isZh = useI18nStore((s) => s.locale) === 'zh';
@@ -584,8 +603,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       sttClientRef.current?.abort();
     };
   }, [sessionId]);
-  // ＋ 菜单 / 标题 ⋯ 菜单 / Plan Tip 的触发钮锚点（弹层按实测坐标定位，不盖按钮）
-  const moreBtnRef = useRef<HTMLButtonElement>(null);
+  // 标题 ⋯ 菜单 / 引擎选择 / Plan Tip / Goal Tip 的触发钮锚点（弹层按实测坐标定位，不盖按钮）
+  // 注：＋ 菜单已改 CSS 锚定（relative 容器 + absolute 卡片），不再需要实测锚点 ref
   const titleBtnRef = useRef<HTMLButtonElement>(null);
   const engineBtnRef = useRef<HTMLButtonElement>(null);
   const planBtnRef = useRef<HTMLButtonElement>(null);
@@ -920,50 +939,37 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const touchStartTopRef = useRef<number | null>(null);
   const touchEpochRef = useRef(0);
   const touchStartNearBottomRef = useRef(false);
-  // ＋ 弹层定位：锚定触发钮上方、左缘与触发钮左缘对齐（＋ 在控件行左侧，弹层向右展开）
-  const morePopupStyle = (): CSSProperties => {
-    const r = moreBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
-    const width = Math.min(270, window.innerWidth - 16);
-    return {
-      position: 'fixed',
-      bottom: window.innerHeight - r.top + 4,
-      width,
-      left: Math.max(8, Math.min(r.left, window.innerWidth - width - 8)),
-      zIndex: 40,
-    };
-  };
   // Plan 模式提示浮层定位：锚定 Plan 图标上方、左缘与图标对齐（向右展开）
   const planPopupStyle = (): CSSProperties => {
-    const r = planBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
+    const a = anchorPoint(planBtnRef.current);
+    if (!a) return {};
     const width = Math.min(270, window.innerWidth - 16);
     return {
       position: 'fixed',
-      bottom: window.innerHeight - r.top + 6,
-      left: Math.max(8, Math.min(r.left - 4, window.innerWidth - width - 8)),
+      bottom: window.innerHeight - a.top + 6,
+      left: Math.max(8, Math.min(a.left - 4, window.innerWidth - width - 8)),
       width,
       zIndex: 40,
     };
   };
   // Goal 模式提示浮层定位：同 Plan，锚定 Goal 图标上方
   const goalPopupStyle = (): CSSProperties => {
-    const r = goalBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
+    const a = anchorPoint(goalBtnRef.current);
+    if (!a) return {};
     const width = Math.min(270, window.innerWidth - 16);
     return {
       position: 'fixed',
-      bottom: window.innerHeight - r.top + 6,
-      left: Math.max(8, Math.min(r.left - 4, window.innerWidth - width - 8)),
+      bottom: window.innerHeight - a.top + 6,
+      left: Math.max(8, Math.min(a.left - 4, window.innerWidth - width - 8)),
       width,
       zIndex: 40,
     };
   };
   // 引擎选择定位：锚定引擎图标上方、左缘与图标左缘对齐（图标在最左，弹卡向右展开）
   const enginePopupStyle = (): CSSProperties => {
-    const r = engineBtnRef.current?.getBoundingClientRect();
+    const a = anchorPoint(engineBtnRef.current);
     const width = Math.min(300, window.innerWidth - 16);
-    if (!r) {
+    if (!a) {
       return {
         position: 'fixed',
         bottom: 60,
@@ -974,19 +980,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     return {
       position: 'fixed',
-      bottom: window.innerHeight - r.top + 4,
-      left: Math.max(8, Math.min(r.left - 6, window.innerWidth - width - 8)),
+      bottom: window.innerHeight - a.top + 4,
+      left: Math.max(8, Math.min(a.left - 6, window.innerWidth - width - 8)),
       width,
       zIndex: 40,
     };
   };
   // 标题操作菜单定位：点击标题后在标题正下方弹出，左缘与标题左缘对齐。
   const titleMenuStyle = (): CSSProperties => {
-    const r = titleBtnRef.current?.getBoundingClientRect();
-    if (!r) return {};
+    const a = anchorPoint(titleBtnRef.current);
+    if (!a) return {};
     const width = 256;
-    const left = Math.max(8, Math.min(r.left - 6, window.innerWidth - width - 8));
-    return { position: 'fixed', top: r.bottom + 6, left, width, zIndex: 40 };
+    const left = Math.max(8, Math.min(a.left - 6, window.innerWidth - width - 8));
+    return { position: 'fixed', top: a.bottom + 6, left, width, zIndex: 40 };
   };
   // ── 贴底跟随 + 切会话恢复（同桌面 ChatView 三件套）──
   // stickToBottom：贴底才自动跟随；atBottom state 镜像仅驱动「回到底部」按钮显隐。
@@ -4048,18 +4054,219 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               >
                 <EngineIcon engine={session.engine} size={15.5} />
               </button>
-              {/* 权限/Plan/附件收进 ＋ 菜单（手机宽度有限）；菜单内有激活的模式（Plan/Goal）时金色提示 */}
-              <button
-                ref={moreBtnRef}
-                onClick={() => setShowMore(true)}
-                aria-label="会话选项"
-                className="relative -ml-1 flex h-8 w-8 shrink-0 items-center justify-center self-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
-                style={{
-                  color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
-                }}
-              >
-                ＋
-              </button>
+              {/* 权限/Plan/附件收进 ＋ 菜单（手机宽度有限）；菜单内有激活的模式（Plan/Goal）时金色提示。
+                  触发钮外包一层 relative 锚点容器：弹层改为 CSS 锚定（absolute 贴按钮上方），
+                  不再每次渲染实测 getBoundingClientRect()——弹层开启期间会话页会持续重渲染，
+                  实测定位会把按钮按压回弹（active:scale-90）的中间态几何采样进去，菜单先偏
+                  几像素再回落（用户可见的「稍微左右移动一下」）。CSS 锚定零布局读取，
+                  且随输入卡（含键盘避让抬升）整体同步移动。 */}
+              <div className="relative -ml-1 shrink-0 self-center">
+                <button
+                  onClick={() => setShowMore(true)}
+                  aria-label="会话选项"
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[16px] leading-none transition active:bg-bg-hover active:scale-90"
+                  style={{
+                    color: isPlan || goalMode ? 'var(--accent)' : 'var(--ink-soft)',
+                  }}
+                >
+                  ＋
+                </button>
+                {/* ＋ 菜单：附件 / 权限模式 / 计划模式（低频控制项，收纳省宽度）——
+                    贴 ＋ 钮上方弹出（左缘与 ＋ 钮左缘对齐，向右展开），透明遮罩点击关闭，不盖住按钮；
+                    离场播 pop-out，播完才卸载。宽度上限 = 100vw − 锚点左侧占位 51px − 右边距 8px
+                    （14 输入区左内边距 + 1 卡片边框 + 8 控件行 px-2 + 32 引擎钮 + 4 ＋ 左侧负边距 = 51），
+                    常态取 270px，窄屏自适应收窄防右侧出屏。 */}
+                {moreMenu.mounted && (
+                  <>
+                    <div
+                      className={`fixed inset-0 z-30 ${moreMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
+                      style={moreMenu.leaving ? { pointerEvents: 'none' } : undefined}
+                      onClick={() => setShowMore(false)}
+                    />
+                    <div
+                      style={{
+                        background: 'var(--bg)',
+                        pointerEvents: moreMenu.leaving ? 'none' : undefined,
+                        /* 锚定角在左下：pop-in 的 scale 从 ＋ 钮那一角生长。默认居中原点会让
+                           270px 宽卡片左缘先右移约 5px 再弹回，观感同样是「菜单左右挪一下」。 */
+                        transformOrigin: 'bottom left',
+                      }}
+                      className={`absolute bottom-full left-0 z-40 mb-1 w-[min(270px,calc(100vw-59px))] rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {/* 标题：pl-[13px] 与下方选项图标左边缘（px-2.5 10px + h-5 内 14px 图标居中缩进 3px = 13px）垂直绝对对齐 */}
+                      <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
+
+                      {/* 选项列表：统一单项尺寸与纵向网格节奏 */}
+                      <div className="space-y-0.5">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            triggerImagePicker(fileInputRef.current, () => setShowMore(false));
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                        >
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                            <ImageIcon size={14} className="text-info" />
+                          </span>
+                          <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
+                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                            {isZh ? `最多 ${MAX_IMAGES} 张` : `Max ${MAX_IMAGES}`}
+                          </span>
+                        </button>
+
+                        <button
+                          onClick={() => {
+                            setShowMore(false);
+                            setShowExpandedInput(true);
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                        >
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                            <Maximize2 size={14} className="text-ink-soft" />
+                          </span>
+                          <span className="min-w-0 flex-1 text-ink">{t('expandInput')}</span>
+                        </button>
+
+                        {unfinishedRace ? (
+                          <button
+                            onClick={() => {
+                              setShowMore(false);
+                              location.hash = `race/${unfinishedRace.id}`;
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                          >
+                            <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                              <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                            </span>
+                            <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
+                            <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              onClick={() => {
+                                setShowMore(false);
+                                setRaceFireOpen(true);
+                              }}
+                              className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                            >
+                              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
+                              </span>
+                              <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
+                            </button>
+                            {lastFinishedRace && (
+                              <button
+                                onClick={() => {
+                                  setShowMore(false);
+                                  location.hash = `race/${lastFinishedRace.id}`;
+                                }}
+                                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
+                              >
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <ArrowUpRight size={14} className="text-ink-soft" />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
+                              </button>
+                            )}
+                          </>
+                        )}
+
+                        {runtime?.modes && (
+                          <>
+                            {(() => {
+                              const mode = runtime.modes.current ?? 'default';
+                              const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
+                              const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
+                              return (
+                                <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                    <PermIcon size={14} className={permTint} />
+                                  </span>
+                                  <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
+                                  <MobileSelect
+                                    title={t('permission')}
+                                    value={mode}
+                                    options={(runtime.modes.available?.length ? runtime.modes.available : [mode]).map((m) => ({
+                                      value: m,
+                                      label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
+                                    }))}
+                                    onChange={(m) => {
+                                      setShowMore(false);
+                                      void client
+                                        .call('session.setMode', { sessionId, mode: m }, 60_000)
+                                        .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
+                                        .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
+                                        .catch(() => showToast(isZh ? '切换失败' : 'Failed to switch'));
+                                    }}
+                                    searchable={false}
+                                    renderTrigger={(selected, handleOpen) => (
+                                      <button
+                                        type="button"
+                                        onClick={handleOpen}
+                                        className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
+                                      >
+                                        <span className="font-mono">{selected?.label ?? runtime.modes.current}</span>
+                                      </button>
+                                    )}
+                                  />
+                                </div>
+                              );
+                            })()}
+
+                            <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
+                              </span>
+                              <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
+                              <button
+                                onClick={() => {
+                                  togglePlanMode(!isPlan);
+                                  setShowMore(false);
+                                }}
+                                className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                style={{
+                                  borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                  background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
+                                  color: isPlan ? '#fff' : 'var(--ink-faint)',
+                                }}
+                              >
+                                {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
+                              </button>
+                            </div>
+
+                            {/* 目标模式：引擎不支持原生 Goal 时整行隐藏（支持则保留，同桌面 Composer）。 */}
+                            {goalCapable && (
+                              <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
+                                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                                  <Target size={14} className={goalMode ? 'text-accent' : 'text-ink-soft'} />
+                                </span>
+                                <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
+                                <button
+                                  onClick={() => {
+                                    toggleGoalMode(!goalMode);
+                                    if (goalCapable) setShowMore(false);
+                                  }}
+                                  className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
+                                  style={{
+                                    borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
+                                    background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
+                                    color: goalMode ? '#fff' : 'var(--ink-faint)',
+                                  }}
+                                >
+                                  {goalMode ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
+                                </button>
+                              </div>
+
+                            )}
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
               {/* 框里的内容超出三行（大于等于四行）时，加号右侧默认显示放大按钮 */}
               {isOverThreeLines && (
                 <button
@@ -4270,192 +4477,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }}
       />
 
-      {/* ＋ 菜单：附件 / 权限模式 / 计划模式（低频控制项，收纳省宽度）——
-          锚定 ＋ 钮上方弹出（透明遮罩点击关闭），不盖住按钮；离场播 pop-out 后卸载 */}
-      {moreMenu.mounted && (
-        <div
-          className={`fixed inset-0 z-30 ${moreMenu.leaving ? 'overlay-out' : 'overlay-in'}`}
-          style={moreMenu.leaving ? { pointerEvents: 'none' } : undefined}
-          onClick={() => setShowMore(false)}
-        >
-          <div
-            style={{ ...morePopupStyle(), background: 'var(--bg)', pointerEvents: moreMenu.leaving ? 'none' : undefined }}
-            className={`w-64 rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* 标题：pl-[13px] 与下方选项图标左边缘（px-2.5 10px + h-5 内 14px 图标居中缩进 3px = 13px）垂直绝对对齐 */}
-            <div className="pl-[13px] pr-2.5 pt-1 pb-1.5 text-[13px] font-semibold text-ink">会话选项</div>
-
-            {/* 选项列表：统一单项尺寸与纵向网格节奏 */}
-            <div className="space-y-0.5">
-              <button
-                type="button"
-                onClick={() => {
-                  triggerImagePicker(fileInputRef.current, () => setShowMore(false));
-                }}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                  <ImageIcon size={14} className="text-info" />
-                </span>
-                <span className="min-w-0 flex-1 text-ink">{isZh ? '相册图片' : 'Photos'}</span>
-                <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                  {isZh ? `最多 ${MAX_IMAGES} 张` : `Max ${MAX_IMAGES}`}
-                </span>
-              </button>
-
-              <button
-                onClick={() => {
-                  setShowMore(false);
-                  setShowExpandedInput(true);
-                }}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-              >
-                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                  <Maximize2 size={14} className="text-ink-soft" />
-                </span>
-                <span className="min-w-0 flex-1 text-ink">{t('expandInput')}</span>
-              </button>
-
-              {unfinishedRace ? (
-                <button
-                  onClick={() => {
-                    setShowMore(false);
-                    location.hash = `race/${unfinishedRace.id}`;
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                >
-                  <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                    <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
-                  </span>
-                  <span className="min-w-0 flex-1 text-ink font-medium">{t('raceHomeStripEnter')}</span>
-                  <ArrowUpRight size={13} className="text-ink-faint shrink-0" />
-                </button>
-              ) : (
-                <>
-                  <button
-                    onClick={() => {
-                      setShowMore(false);
-                      setRaceFireOpen(true);
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                  >
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <RaceHorse size={15} strokeWidth={1.5} className="text-accent" />
-                    </span>
-                    <span className="min-w-0 flex-1 text-ink">{t('raceMenuFireNew')}</span>
-                  </button>
-                  {lastFinishedRace && (
-                    <button
-                      onClick={() => {
-                        setShowMore(false);
-                        location.hash = `race/${lastFinishedRace.id}`;
-                      }}
-                      className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
-                    >
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                        <ArrowUpRight size={14} className="text-ink-soft" />
-                      </span>
-                      <span className="min-w-0 flex-1 text-ink-soft">{t('raceMenuReviewLast')}</span>
-                    </button>
-                  )}
-                </>
-              )}
-
-              {runtime?.modes && (
-                <>
-                  {(() => {
-                    const mode = runtime.modes.current ?? 'default';
-                    const PermIcon = mode === 'yolo' ? Flame : mode === 'auto' ? ShieldCheck : Hand;
-                    const permTint = mode === 'yolo' ? 'text-warn' : mode === 'auto' ? 'text-ok' : 'text-info';
-                    return (
-                      <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                        <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                          <PermIcon size={14} className={permTint} />
-                        </span>
-                        <span className="min-w-0 flex-1 text-ink">{t('permission')}</span>
-                        <MobileSelect
-                          title={t('permission')}
-                          value={mode}
-                          options={(runtime.modes.available?.length ? runtime.modes.available : [mode]).map((m) => ({
-                            value: m,
-                            label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
-                          }))}
-                          onChange={(m) => {
-                            setShowMore(false);
-                            void client
-                              .call('session.setMode', { sessionId, mode: m }, 60_000)
-                              .then(() => client.call('session.getRuntime', { sessionId }, 60_000))
-                              .then((v) => setRuntime(sessionId, v as SessionRuntimeView))
-                              .catch(() => showToast(isZh ? '切换失败' : 'Failed to switch'));
-                          }}
-                          searchable={false}
-                          renderTrigger={(selected, handleOpen) => (
-                            <button
-                              type="button"
-                              onClick={handleOpen}
-                              className="rounded-full border border-line/60 bg-bg-panel px-2.5 py-0.5 text-[11.5px] font-medium text-ink-soft transition active:scale-95"
-                            >
-                              <span className="font-mono">{selected?.label ?? runtime.modes.current}</span>
-                            </button>
-                          )}
-                        />
-                      </div>
-                    );
-                  })()}
-
-                  <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                    <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                      <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
-                    </span>
-                    <span className="min-w-0 flex-1 text-ink">{t('planMode')}</span>
-                    <button
-                      onClick={() => {
-                        togglePlanMode(!isPlan);
-                        setShowMore(false);
-                      }}
-                      className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                      style={{
-                        borderColor: isPlan ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                        background: isPlan ? 'var(--accent)' : 'var(--bg-panel)',
-                        color: isPlan ? '#fff' : 'var(--ink-faint)',
-                      }}
-                    >
-                      {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
-                    </button>
-                  </div>
-
-                  {/* 目标模式：引擎不支持原生 Goal 时整行隐藏（支持则保留，同桌面 Composer）。 */}
-                  {goalCapable && (
-                    <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
-                      <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                        <Target size={14} className={goalMode ? 'text-accent' : 'text-ink-soft'} />
-                      </span>
-                      <span className="min-w-0 flex-1 text-ink">{t('goalMode')}</span>
-                      <button
-                        onClick={() => {
-                          toggleGoalMode(!goalMode);
-                          if (goalCapable) setShowMore(false);
-                        }}
-                        className="rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition active:scale-95"
-                        style={{
-                          borderColor: goalMode ? 'transparent' : 'color-mix(in srgb, var(--line) 60%, transparent)',
-                          background: goalMode ? 'var(--accent)' : 'var(--bg-panel)',
-                          color: goalMode ? '#fff' : 'var(--ink-faint)',
-                        }}
-                      >
-                        {goalMode ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
-                      </button>
-                    </div>
-
-                  )}
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
-
       {/* Plan 模式状态 Tip 浮层：纯净无硬线卡片，说明当前处于计划模式并提供退出按钮 */}
       {planTipMenu.mounted && (
         <div
@@ -4464,7 +4485,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowPlanTip(false)}
         >
           <div
-            style={{ ...planPopupStyle(), background: 'var(--bg)', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
+            style={{ ...planPopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: planTipMenu.leaving ? 'none' : undefined }}
             className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${planTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -4512,7 +4533,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowGoalTip(false)}
         >
           <div
-            style={{ ...goalPopupStyle(), background: 'var(--bg)', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
+            style={{ ...goalPopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: goalTipMenu.leaving ? 'none' : undefined }}
             className={`rounded-2xl px-3.5 py-2.5 shadow-2xl border border-white/10 ${goalTipMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
@@ -4560,7 +4581,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             onClick={() => setShowTitleMenu(false)}
           >
             <div
-              style={{ ...titleMenuStyle(), background: 'var(--bg)', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
+              style={{ ...titleMenuStyle(), background: 'var(--bg)', transformOrigin: 'top left', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
               className={`w-64 rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
               onClick={(e) => e.stopPropagation()}
             >
@@ -4852,7 +4873,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClick={() => setShowEnginePicker(false)}
         >
           <div
-            style={{ ...enginePopupStyle(), background: 'var(--bg)', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
+            style={{ ...enginePopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
             className={`rounded-[20px] p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
