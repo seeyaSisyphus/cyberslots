@@ -491,7 +491,12 @@ describe('OmpAdapter system prompt 注入（--append-system-prompt）', () => {
  * ③ 回合内在途收账（omp buildJobResult 对被 hub wait/jobs/cancel 消费的终态作业
  *   acknowledgeDeliveries 抑制注入，接续回合永远不来）：回执 details.async 终态 /
  *   details.jobs[] / details.cancelled[] 快照命中已跟踪 jobId 即逐笔收账；
- * ④ 全部 turn.ended 发射点带 backgroundPending 快照；⑤ 引擎（重）启动归零广播 reset。
+ * ④ 带内收账/守卫（2026-09-13 台账假阳性挂 1 整夜致等待队列死锁实证）：作业
+ *   自动后台化后结果仍随原工具调用前台返回时（宿主卡终态且无「Backgrounded as
+ *   job」回执标记），模型不再轮询 hub，①②③ 全部失效 —— 派发嗅探守卫跳过
+ *   迟到 running 回执的登记，宿主卡翻终态时 settleInBandBackground 即时结清；
+ *   task 型「派发即完成」回执卡同形态不收，只向「少计」方向容错；
+ * ⑤ 全部 turn.ended 发射点带 backgroundPending 快照；⑥ 引擎（重）启动归零广播 reset。
  */
 describe('OmpAdapter 后台作业账本', () => {
   const bgEvents = (events: EngineEvent[]) => events.filter((e) => e.type === 'background.status');
@@ -691,6 +696,101 @@ describe('OmpAdapter 后台作业账本', () => {
     const bg = bgEvents(events);
     expect(bg).toHaveLength(2);
     expect(bg[1]).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('带内送达守卫：宿主卡已前台终态（无后台化标记），迟到 running 回执不挂账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 前台完整结果先收尾（omp 自动后台化后结果仍随原调用返回的形态）：
+    // status completed + 完整输出文本，无「Backgrounded as job」标记。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-inband1',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'vite ✓ built in 40.2s（完整构建输出）' } }],
+      },
+    });
+    // 迟到的后台化 running 残帧（omp 缺陷：完成回执 details 被 onProgress 丢弃后只剩它）。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-inband1',
+        status: 'completed',
+        rawOutput: { details: { async: { state: 'running', jobId: 'bg_4', type: 'bash' } } },
+      },
+    });
+    expect(as.bgAlive).toBe(0);
+    expect(bgEvents(events)).toHaveLength(0); // 无 started/收账广播，账本保持归零
+    await adapter.dispose();
+  });
+
+  it('带内收账：running 登记后宿主卡以完整结果翻终态 → 即时结清并广播', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // running 回执先到（结果未返、卡未终态）→ 正常记账。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-inband2',
+        status: 'in_progress',
+        rawOutput: { details: { async: { state: 'running', jobId: 'bg_7', type: 'bash' } } },
+      },
+    });
+    expect(as.bgAlive).toBe(1);
+    // 结果随原调用前台返回：终态 + 完整输出、无后台化标记 → 立即收账（不等 hub/注入）。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-inband2',
+        status: 'completed',
+        content: [{ type: 'content', content: { type: 'text', text: 'npm run build:mobile 全量输出 ✓' } }],
+      },
+    });
+    expect(as.bgAlive).toBe(0);
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(2);
+    expect(bg[1]).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+    await adapter.dispose();
+  });
+
+  it('真后台化派发回执（completed + 标记 + running 同帧）照常记账，守卫不误伤', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(dispatchUpdate('tc-bg15', 'bg_9'));
+    expect(as.bgAlive).toBe(1);
+    expect(bgEvents(events)).toHaveLength(1); // 只有 started
+    // 同卡后续再带标记文本的终态 update：不触发带内收账（结果应走 hub/注入路径）。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bg15',
+        status: 'completed',
+        rawOutput: { content: [{ type: 'text', text: 'Backgrounded as job bg_9; result will be delivered automatically.' }] },
+      },
+    });
+    expect(as.bgAlive).toBe(1);
+    expect(bgEvents(events)).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('task 型「派发即完成」终态卡（无 bash 标记）不触发带内收账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 单发 task 派发回执：completed 终态 + 无 bash 后台化标记 + details.async running
+    // —— 与带内送达同形态，但 task 收账归注入/聚合回执，带内路径必须绕开。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bg16',
+        status: 'completed',
+        rawOutput: {
+          content: [{ type: 'text', text: '子代理已后台派发，结果将在完成后自动接续。' }],
+          details: { async: { state: 'running', jobId: 'AgentB', type: 'task' } },
+        },
+      },
+    });
+    expect(as.bgAlive).toBe(1);
+    const bg = bgEvents(events);
+    expect(bg).toHaveLength(1); // 只有 started，无收账快照
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0 });
     await adapter.dispose();
   });
 });
