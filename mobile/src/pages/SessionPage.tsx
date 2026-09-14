@@ -22,6 +22,7 @@ import { MobileSelect } from '../components/SelectSheet';
 import { ContextRing, ModeSwitch, ModelEffortPicker } from '../components/SessionToolbar';
 import { Ic, useTurnTexts } from '../components/TurnParts';
 import { BackToBottom } from '../components/BackToBottom';
+import { QuestionPin } from '../components/QuestionPin';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -2242,6 +2243,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
+  /** 点击吸顶提问胶囊回跳：解除贴底跟随、标记打断，防止在途推流把视口拽回底部。 */
+  const handleJumpToQuestion = useCallback((_msgId: string): void => {
+    stickToBottomRef.current = false;
+    userInterruptRef.current = true;
+    switchGuardRef.current = false;
+    setAtBottom(false);
+  }, []);
+
   // ResizeObserver 追高（同桌面）：贴底期间内容/视口任何高度变化（新消息、
   // 流式增长、图片加载、键盘顶起视口）都逐帧贴底，离底则完全不干预。
   // 注意依赖可渲染状态：sessionsLoaded/session 就绪前列表未挂载（refs 为
@@ -3762,6 +3771,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             )}
           </div>
         </div>
+        <QuestionPin
+          sessionId={sessionId}
+          scrollRef={listRef}
+          messages={shown}
+          hidden={syncVis.mounted}
+          onJump={handleJumpToQuestion}
+        />
         <BackToBottom show={!atBottom} onClick={scrollToBottom} />
       </div>
 
@@ -4133,7 +4149,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                         <button
                           type="button"
                           onClick={() => {
-                            haptics.impact('light');
                             triggerImagePicker(fileInputRef.current, () => setShowMore(false));
                           }}
                           className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
@@ -4657,6 +4672,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           haptics.impact('light');
                           void openWorkspaceSheet();
                         }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                       >
                         <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">🗂</span>
                         <span>工作区与目录</span>
@@ -4668,6 +4684,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           haptics.impact('light');
                           void openFilesSheet();
                         }}
+                        className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                       >
                         <span className="flex w-5 shrink-0 items-center justify-center text-[14px]">📄</span>
                         <span>文件与变更</span>

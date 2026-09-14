@@ -1809,6 +1809,22 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
   }
 }
 
+/* 顶部钉住的提问胶囊：浮现/换字时从上缘轻滑入（key=消息 id 触发重播） */
+.question-pin {
+  animation: question-pin-in 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes question-pin-in {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
 /* ============ 系统安全区（edge-to-edge：Android 15+ WebAPK / iOS 刘海） ============
    Android 15 起状态栏与手势条区域可由页面自行绘制（Chrome WebAPK 开
    chrome://flags/#web-app-short-edges-cutout-mode 即进入该模式），此时 fixed 定位的浮层
