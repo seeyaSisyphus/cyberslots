@@ -49,6 +49,7 @@ import { ENGINE_LABELS } from '@shared/types';
 import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebugCard } from '@shared/types';
 import type { UndoPreview } from '@shared/ipc';
 import { normalizeTurnUsage } from '@shared/usageSummary';
+import { fmtTokens } from '@shared/formatTokens';
 import { useChatStore } from '../store/chatStore';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from '../chipMarkers';
@@ -1709,7 +1710,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {stats && (
             <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>{stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
               {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
               {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
             </div>
@@ -1800,7 +1801,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
 
       {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
         <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11px] text-ink-faint">
-          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtInt(usage.totalTokens) })}</span>}
+          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtTokens(usage.totalTokens) })}</span>}
           {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
           {usage.durationMs > 0 && <span>{fmtDuration(usage.durationMs)}</span>}
         </div>
@@ -1849,7 +1850,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                     )}
                     {agent.tokens != null && (
                       <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {t('workflowTokens', { n: fmtInt(agent.tokens) })}
+                        {t('workflowTokens', { n: fmtTokens(agent.tokens) })}
                       </span>
                     )}
                     {agent.durationMs != null && (
