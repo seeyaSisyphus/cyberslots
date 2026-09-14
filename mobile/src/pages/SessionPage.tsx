@@ -69,6 +69,9 @@ const REFETCH_DELAYS = [300, 1200, 4000];
 // 定格态仍可点开观测层），防「一闪而过来不及点」；驻留期再动作则续期。
 const LIVE_PILL_LINGER_MS = 30_000;
 
+/** 光标落点（主输入框/长文放大框通用坐标 = 文本字符下标）。 */
+type CaretHint = { start: number; end: number };
+
 /** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
  *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。 */
 const FIRST_PAINT_TAIL = 80;
@@ -434,8 +437,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sttFinalTextRef = useRef('');
   const sttInterimRef = useRef('');
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const expandedInputRef = useRef<HTMLTextAreaElement>(null);
+  const expandedInputRef = useRef<HTMLTextAreaElement | null>(null);
   const sttSelectionRef = useRef<TextSelection | null>(null);
+  /** 主输入框/长文框最近一次「用户落点」：只由 select/click/keyup/编辑事件写入，
+   *  程序化 focus 不写（否则自动聚焦的 0 会被当成用户意图）。 */
+  const inputCaretRef = useRef<CaretHint | null>(null);
+  /** 打开长文放大框瞬间的光标快照（null = 原输入框无可用落点 → 落到末尾）。 */
+  const expandCaretRef = useRef<CaretHint | null>(null);
 
   /** 实时记录用户在输入框（主输入框或长文放大框）中的光标/选区位置 */
   const recordSelection = useCallback((targetEl?: HTMLTextAreaElement | null) => {
@@ -447,6 +455,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       };
     }
   }, [showExpandedInput]);
+
+  /** 记用户落点（长文放大框打开时继承它） */
+  const rememberInputCaret = useCallback((el: HTMLTextAreaElement) => {
+    const start = typeof el.selectionStart === 'number' ? el.selectionStart : 0;
+    inputCaretRef.current = { start, end: typeof el.selectionEnd === 'number' ? el.selectionEnd : start };
+  }, []);
+
+  /** 用户驱动的光标/选区事件统一出口：同时喂 STT 落点与长文框继承落点 */
+  const trackCaret = useCallback((el: HTMLTextAreaElement) => {
+    recordSelection(el);
+    rememberInputCaret(el);
+  }, [recordSelection, rememberInputCaret]);
+
+  /** 打开长文放大框：光标跟随原输入框（聚焦时取实时选区，否则用最近用户落点）；
+   *  两者都没有（从未聚焦/从未落点）→ 交给弹层落到末尾，绝不回到开头。 */
+  const openExpandedInput = useCallback((): void => {
+    const el = inputRef.current;
+    const live: CaretHint | null =
+      el && document.activeElement === el && typeof el.selectionStart === 'number'
+        ? { start: el.selectionStart, end: typeof el.selectionEnd === 'number' ? el.selectionEnd : el.selectionStart }
+        : null;
+    expandCaretRef.current = live ?? inputCaretRef.current;
+    setShowExpandedInput(true);
+  }, []);
+
+  /** 长文放大框 textarea 的挂载钩子（身份稳定：避免父级重渲染换 ref 身份时把用户光标抢回初始落点）。 */
+  const setExpandedTextareaEl = useCallback((node: HTMLTextAreaElement | null): void => {
+    expandedInputRef.current = node;
+    if (node) applyExpandCaret(node, expandCaretRef.current);
+  }, []);
 
   // 转写预览实时文本：已确认的句子与正在说的词流式拼接，展示在浮层中，不回显到输入框
   const sttLiveText = useMemo(() => {
@@ -4041,10 +4079,14 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
           <textarea ref={inputRef}
             value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onSelect={(e) => recordSelection(e.currentTarget)}
-            onClick={(e) => recordSelection(e.currentTarget)}
-            onKeyUp={(e) => recordSelection(e.currentTarget)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              // 输入/粘贴后浏览器已把光标移到新位置，顺手刷新落点（比 keyup 更贴合粘贴场景）
+              rememberInputCaret(e.currentTarget);
+            }}
+            onSelect={(e) => trackCaret(e.currentTarget)}
+            onClick={(e) => trackCaret(e.currentTarget)}
+            onKeyUp={(e) => trackCaret(e.currentTarget)}
             onFocus={(e) => recordSelection(e.currentTarget)}
             onPaste={(e) => {
               const items = Array.from(e.clipboardData?.items ?? []);
@@ -4151,7 +4193,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                           onClick={() => {
                             haptics.impact('light');
                             setShowMore(false);
-                            setShowExpandedInput(true);
+                            openExpandedInput();
                           }}
                           className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] transition active:bg-bg-hover active:scale-[0.98]"
                         >
@@ -4311,7 +4353,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   type="button"
                   onClick={() => {
                     haptics.impact('light');
-                    setShowExpandedInput(true);
+                    openExpandedInput();
                   }}
                   aria-label={t('expandInput')}
                   title={t('expandInput')}
@@ -4928,8 +4970,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         sttLiveText={sttLiveText}
         onToggleVoice={toggleVoiceInput}
         onStopVoice={stopVoiceInput}
-        textareaRef={expandedInputRef}
-        onRecordSelection={(el) => recordSelection(el)}
+        textareaRef={setExpandedTextareaEl}
+        onRecordSelection={trackCaret}
         onPickImages={() => triggerImagePicker(fileInputRef.current)}
       />
       {engineMenu.mounted && (
@@ -5125,6 +5167,26 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   );
 }
 
+/** 长文放大框挂载时落点：有继承光标就跟随（clamp 到文本范围），没有则落到末尾——
+ *  程序化聚焦会让浏览器把光标停在开头，绝不沿用这个默认值。 */
+function applyExpandCaret(el: HTMLTextAreaElement, hint: CaretHint | null): void {
+  const max = el.value.length;
+  if (document.activeElement !== el) {
+    try {
+      el.focus({ preventScroll: true });
+    } catch {
+      /* 老内核不支持 preventScroll 时忽略：聚焦仍由 autoFocus 兜底 */
+    }
+  }
+  const start = hint ? Math.min(Math.max(hint.start, 0), max) : max;
+  const end = hint ? Math.min(Math.max(hint.end, start), max) : max;
+  try {
+    el.setSelectionRange(start, end);
+  } catch {
+    /* 元素不可选中（极端内核）时静默忽略，禁止因此中断弹层挂载 */
+  }
+}
+
 function ExpandedInputSheet({
   open,
   value,
@@ -5162,7 +5224,7 @@ function ExpandedInputSheet({
   sttLiveText?: string;
   onToggleVoice?: () => void;
   onStopVoice?: () => void;
-  textareaRef?: React.RefObject<HTMLTextAreaElement>;
+  textareaRef?: React.Ref<HTMLTextAreaElement>;
   onRecordSelection?: (el: HTMLTextAreaElement) => void;
   onPickImages?: () => void;
 }): JSX.Element {

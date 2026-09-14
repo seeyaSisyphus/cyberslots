@@ -45,6 +45,10 @@ export interface ChipInputHandle {
   setPlainText(v: string): void;
   /** 在插入点插入纯文本（打字即聚焦路由用）：先聚焦，字符落到当前/最后光标处。 */
   insertTextAtCaret(s: string): void;
+  /** 光标（实时选区，退化到记忆的最后落点）在「排除胶囊文本」的纯文本坐标系
+   *  中的偏移 —— 与父组件 value / getSerializedText 同一坐标系，供「放大输入框」
+   *  把落点带过去；框内既无实时选区又无记忆落点 → null。纯读取，不动用户选区。 */
+  caretTextOffset(): number | null;
   /** @ 补全上下文：当前光标所在文本节点里，距光标最近的未闭合 @query；
    *  query 不含 @（可为空串）。无选区/无文本节点/光标前无 @ 返回 null。 */
   atMentionQuery(): { query: string } | null;
@@ -459,6 +463,25 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
       sel?.addRange(range);
       document.execCommand('insertText', false, s);
       emit();
+    },
+    caretTextOffset: () => {
+      const el = elRef.current;
+      if (!el) return null;
+      // 优先级：实时选区落在框内 → 用它；否则用记忆的最后落点（焦点移去
+      // 外部区域后仍能取到）；两者都没有 = 无可用光标。
+      const sel = window.getSelection();
+      const live = sel && sel.rangeCount > 0 && el.contains(sel.anchorNode) ? sel.getRangeAt(0) : null;
+      const saved = lastRange.current;
+      const at = live ?? (saved && el.contains(saved.startContainer) ? saved : null);
+      if (!at) return null;
+      // 纯读取：把「el 起点 → 光标点」克隆进临时 div 再复用 serialize 口径
+      // （逐字符自己累加会把 <br>/<div> 换行与胶囊文本算错）。
+      const probe = document.createRange();
+      probe.selectNodeContents(el);
+      probe.setEnd(at.startContainer, at.startOffset);
+      const holder = document.createElement('div');
+      holder.appendChild(probe.cloneContents());
+      return serialize(holder, false).length;
     },
     getSerializedText: () => serialize(elRef.current ?? document.createElement('div'), true),
   }));

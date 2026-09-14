@@ -326,6 +326,80 @@ describe('SessionPage 长文输入弹层', () => {
     }
   });
 
+  it('长文输入弹层光标跟随原输入框落点；原输入框无落点则落到末尾', async () => {
+    seedSession('s-expand-caret');
+    // 草稿从 store 恢复（用户没碰过输入框）→ 没有任何「用户落点」可继承
+    const draftText = '第一行内容\n第二行内容\n第三行内容';
+    useRemoteStore.setState({ drafts: { 's-expand-caret': draftText } });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const findSheetTextarea = (): HTMLTextAreaElement => {
+      const editors = Array.from(document.querySelectorAll('textarea'));
+      expect(editors.length).toBe(2);
+      return editors[1]!;
+    };
+    const openExpand = async (): Promise<HTMLTextAreaElement> => {
+      const moreButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '会话选项',
+      )!;
+      await act(async () => { moreButton.click(); });
+      const expandButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.includes('放大输入框'),
+      )!;
+      await act(async () => { expandButton.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+      return findSheetTextarea();
+    };
+    const collapse = async (): Promise<void> => {
+      const button = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.textContent?.trim() === '收起',
+      )!;
+      await act(async () => { button.click(); });
+      await act(async () => { await new Promise((r) => setTimeout(r, 260)); });
+    };
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-expand-caret" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const original = document.querySelector('textarea')!;
+      expect(original.value).toBe(draftText);
+
+      // ① 无落点：自动聚焦到末尾（回归点：旧实现落到开头 0）
+      const first = await openExpand();
+      expect(first.selectionStart).toBe(draftText.length);
+      expect(first.selectionEnd).toBe(draftText.length);
+      await collapse();
+
+      // ② 主输入框里的用户落点被继承（模拟点按/键盘移动光标）
+      await act(async () => {
+        original.setSelectionRange(4, 4);
+        original.dispatchEvent(new Event('keyup', { bubbles: true }));
+      });
+      const second = await openExpand();
+      expect(second.selectionStart).toBe(4);
+      expect(second.selectionEnd).toBe(4);
+
+      // ③ 长文框里改过的落点收起后再打开仍跟随（长文框 ↔ 主输入框同一落点）
+      await act(async () => {
+        second.setSelectionRange(9, 9);
+        second.dispatchEvent(new Event('keyup', { bubbles: true }));
+      });
+      await collapse();
+      const third = await openExpand();
+      expect(third.selectionStart).toBe(9);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      useRemoteStore.setState({ drafts: {} });
+    }
+  });
+
   it('发送消息在途（sending）期间：主发送按钮渲染 BrandSpinner 三星芒 loading 动效', async () => {
     seedSession('s-send-loading');
     const { promise: sendPromise, resolve: resolveSend } = Promise.withResolvers<unknown>();

@@ -6,7 +6,7 @@
  * status line, and click-to-compact context ring.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ColumnOverlay from './ColumnOverlay';
 import { HeightMorph } from './HeightMorph';
@@ -201,6 +201,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
+  // 「放大输入框」打开瞬间从 ChipInput 取到的原光标（排除胶囊文本的纯文本
+  // 偏移；null = 无可用落点）。只在 onExpand 写入、由 ExpandDialog 挂载时消费，
+  // 不参与渲染，故用 ref 而非 state（不额外触发重渲染）。
+  const expandCaretRef = useRef<number | null>(null);
   // 「+ 选择文件」的隐藏系统文件选择器。
   const fileInputRef = useRef<HTMLInputElement>(null);
   // 控件条响应式收缩：右侧面板挤压变窄时，核心认知资产（模型名/发送按钮）死守到底。
@@ -1155,7 +1159,12 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               goalActive={goalActive}
               goalCapable={showGoal}
               onToggleGoal={toggleGoalMode}
-              onExpand={() => setExpanded(true)}
+              onExpand={() => {
+                // 先把原输入框的落点抓下来（焦点已移去菜单/外部时取记忆的最后
+                // 光标），再开弹窗 —— ExpandDialog 无落点时统一兜底到末尾。
+                expandCaretRef.current = chipRef.current?.caretTextOffset() ?? null;
+                setExpanded(true);
+              }}
               onPickFiles={() => fileInputRef.current?.click()}
               onToolBlocked={setToolBlocked}
             />
@@ -1272,6 +1281,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       {expanded && (
         <ExpandDialog
           value={text}
+          caret={expandCaretRef.current}
           onChange={setText}
           onSend={() => {
             setExpanded(false);
@@ -3566,16 +3576,35 @@ export function AddMenu({
 
 function ExpandDialog({
   value,
+  caret = null,
   onChange,
   onSend,
   onClose,
 }: {
   value: string;
+  /** 打开瞬间原输入框的光标偏移（排除胶囊文本的纯文本坐标系；null = 无落点）。 */
+  caret?: number | null;
   onChange: (v: string) => void;
   onSend: () => void;
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
+  const taRef = useRef<HTMLTextAreaElement>(null);
+  // 挂载时把光标落到原输入框的落点（缺省/越界 → 末尾）：layout 阶段执行，
+  // 先于绘制、与 autoFocus 同一提交，改掉 textarea 挂载「光标恒在开头」的
+  // 默认行为；只跑一次，之后用户打字不再被重置。
+  const caretAtMount = useRef(caret);
+  useLayoutEffect(() => {
+    const ta = taRef.current;
+    if (!ta) return;
+    // autoFocus 已在同一提交内聚焦（子节点先于本 layout effect）；这里再 focus
+    // 一次是幂等兜底：万一聚焦排在后面，先拿到焦点也能保证落点不被覆盖回开头。
+    ta.focus();
+    const len = ta.value.length;
+    const c = caretAtMount.current;
+    const pos = c == null || c < 0 || c > len ? len : c;
+    ta.setSelectionRange(pos, pos);
+  }, []);
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
@@ -3587,6 +3616,7 @@ function ExpandDialog({
           </button>
         </div>
         <textarea
+          ref={taRef}
           autoFocus
           value={value}
           onChange={(e) => onChange(e.target.value)}
