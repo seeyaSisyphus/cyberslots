@@ -353,3 +353,71 @@ describe('桌面 MdHtmlPreview：闸门、懒挂载与释放', () => {
     expect(releaseMock).toHaveBeenCalledWith(id);
   });
 });
+
+describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
+  const SCRIPT_DOC = '<!DOCTYPE html>\\n<html lang="zh"><head><title>s</title></head><body><script>1</script></body></html>';
+
+  it('含脚本的收尾文档：不盖「点击放大」层，但头部放大按钮可用', async () => {
+    const { container } = await mount(<MdHtmlPreview {...props(SCRIPT_DOC, false)} />);
+    expect(container.querySelector('.md-html-preview-tap')).toBeNull();
+    const maximize = container.querySelector('button[title="' + translate('htmlPreviewZoomOpen') + '"]');
+    expect(maximize).not.toBeNull();
+    expect((maximize as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it('无脚本文档：覆盖「点击放大」层，点击后弹出放大弹窗（快照 URL + 恒 allow-scripts）', async () => {
+    const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
+    const tap = container.querySelector('.md-html-preview-tap');
+    expect(tap).not.toBeNull();
+    expect(tap?.getAttribute('title')).toBe(translate('htmlPreviewTapToZoom'));
+
+    await act(async () => {
+      (tap as HTMLElement).click();
+    });
+
+    const modal = document.body.querySelector('.md-html-preview-zoom');
+    expect(modal).not.toBeNull();
+    const frame = modal?.querySelector('iframe') as HTMLIFrameElement;
+    expect(frame.getAttribute('src')).toBe(URL_OK);
+    expect(frame.getAttribute('sandbox')).toBe('allow-scripts');
+
+    await act(async () => {
+      (document.body.querySelector('.md-html-preview-zoom-dialog') as HTMLElement).click();
+    });
+    expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
+
+    await act(async () => {
+      ((document.body.querySelectorAll('button[title="' + translate('close') + '"]') as unknown as HTMLButtonElement[])[0]!).click();
+    });
+    expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
+    expect(container.querySelector('iframe')).not.toBeNull();
+  });
+
+  it('流式生成中即使含脚本也盖「点击放大」层（流式期帧内本就不放行脚本）', async () => {
+    const { container } = await mount(<MdHtmlPreview {...props(SCRIPT_DOC, true)} />);
+    expect(container.querySelector('.md-html-preview-tap')).not.toBeNull();
+  });
+
+  it('切换源码时顺带关掉弹窗，不留悬挂 overlay', async () => {
+    const onShowSource = vi.fn();
+    const { container } = await mount(<MdHtmlPreview {...props(DOC, false, onShowSource)} />);
+    await act(async () => {
+      container.querySelector('.md-html-preview-zoom-fab')?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
+
+    await act(async () => {
+      (container.querySelector('button[title="' + translate('htmlPreviewShowSource') + '"]') as HTMLButtonElement).click();
+    });
+    expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
+    expect(onShowSource).toHaveBeenCalledTimes(1);
+  });
+
+  it('放大按钮在发布失败（无 URL）时禁用', async () => {
+    publishMock.mockReset();
+    publishMock.mockResolvedValue({ ok: false, error: 'boom' });
+    const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
+    const maximize = container.querySelector('button[title="' + translate('htmlPreviewZoomOpen') + '"]') as HTMLButtonElement;
+    expect(maximize.disabled).toBe(true);
+  });
+});

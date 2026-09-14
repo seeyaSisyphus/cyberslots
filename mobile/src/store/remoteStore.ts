@@ -46,6 +46,10 @@ import { rpcErrorMessage } from '../rpc/errors';
 import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
+import type { DraftFileChip } from '@shared/fileChips';
+
+/** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
+export type DraftFileRef = DraftFileChip;
 
 export type HomeTab = 'sessions' | 'approvals' | 'crons' | 'usage';
 
@@ -78,6 +82,9 @@ export interface QueuedMessage {
   createdAt: number;
   imageCount?: number;
   imageDatas?: RemoteUserAttachment[];
+  /** 文件引用魔法贴路径（非图片附件）：session.send/enqueue/steer 透传桌面登记，
+   *  编辑回填时按标记从正文摘除并重建输入框胶囊。体积小可随队列持久化。 */
+  fileAttachments?: string[];
   /** 已委托桌面队列：回合结束由桌面派发；手机端 steer/编辑/删除/排序均实时转发桌面，并以快照对账为准。 */
   synced?: boolean;
   /** 引导已注入运行中回合、等待引擎消费（桌面快照推送的瞬态标记）。 */
@@ -111,6 +118,8 @@ interface PersistedState {
   queues: Record<string, QueuedMessage[]>;
   /** 输入框草稿（按会话记忆，切换/重开不丢；图片附件不持久化）。 */
   drafts: Record<string, string>;
+  /** 输入框文件引用魔法贴草稿（纯路径小对象，随 drafts 持久化防重启丢引用）。 */
+  draftFiles: Record<string, DraftFileRef[]>;
   /** 本机已读账（sessionId → 已读到的桌面 updatedAt）：桌面 unread 只反映
    *  桌面窗口焦点——手机正看着/刚看完的会话被失焦置未读时，用它压掉列表
    *  黄点。比较的是桌面时间戳本身（同源时钟），不引入跨设备钟差。 */
@@ -179,6 +188,8 @@ interface RemoteStore extends PersistedState {
   drafts: Record<string, string>;
   /** 输入框未发送图片草稿（按会话记忆，切会话不丢；纯内存，重启不保留）。 */
   draftImages: Record<string, LocalImage[]>;
+  /** 输入框文件引用魔法贴草稿（按会话记忆；纯路径与文件名，随 drafts 持久化）。 */
+  draftFiles: Record<string, DraftFileRef[]>;
   toast: ToastItem | null;
   /** 当前展开露出动作区的卡片 ID（全局单卡互斥）。 */
   activeSwipeId: string | null;
@@ -282,6 +293,10 @@ interface RemoteStore extends PersistedState {
   setDraftImages: (
     sessionId: string,
     images: LocalImage[] | ((prev: LocalImage[]) => LocalImage[]),
+  ) => void;
+  setDraftFiles: (
+    sessionId: string,
+    files: DraftFileRef[] | ((prev: DraftFileRef[]) => DraftFileRef[]),
   ) => void;
   /** 记本机已读：打开/离开会话页及查看中 updatedAt 跳变时调用。 */
   markLocallyRead: (sessionId: string, updatedAt: number) => void;
@@ -429,6 +444,7 @@ export const useRemoteStore = create<RemoteStore>()(
       consumedQueued: {},
       drafts: {},
       draftImages: {},
+      draftFiles: {},
       locallyRead: {},
       toast: null,
       activeSwipeId: null,
@@ -475,7 +491,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, toolActivity: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {} });
       },
 
       refreshAll: async () => {
@@ -1237,6 +1253,8 @@ export const useRemoteStore = create<RemoteStore>()(
             createdAt: old?.createdAt ?? Date.now(),
             imageCount: it.imageCount ?? old?.imageDatas?.length,
             imageDatas: old?.imageDatas,
+            // 文件魔法贴：桌面快照优先，旧桌面（无此字段）回退本机暂存，编辑回填不丢胶囊。
+            fileAttachments: it.fileAttachments ?? old?.fileAttachments,
             steering: it.steering,
             goal: it.goal || undefined,
             synced: true,
@@ -1274,6 +1292,12 @@ export const useRemoteStore = create<RemoteStore>()(
         set({ draftImages: { ...get().draftImages, [sessionId]: next } });
       },
 
+      setDraftFiles: (sessionId, files) => {
+        const cur = get().draftFiles[sessionId] ?? [];
+        const next = typeof files === 'function' ? files(cur) : files;
+        set({ draftFiles: { ...get().draftFiles, [sessionId]: next } });
+      },
+
       markLocallyRead: (sessionId, updatedAt) => {
         if (!updatedAt || get().locallyRead[sessionId] === updatedAt) return;
         const next = { ...get().locallyRead, [sessionId]: updatedAt };
@@ -1301,6 +1325,7 @@ export const useRemoteStore = create<RemoteStore>()(
               text: q.text,
               createdAt: q.createdAt,
               imageCount: q.imageDatas?.length || q.imageCount,
+              fileAttachments: q.fileAttachments,
               synced: q.synced,
               retryNonce: q.retryNonce,
               fallbackForClientId: q.fallbackForClientId,
@@ -1313,6 +1338,12 @@ export const useRemoteStore = create<RemoteStore>()(
             .filter(([, t]) => t.trim())
             .slice(-10)
             .map(([sid, t]) => [sid, t.slice(0, 20_000)]),
+        ),
+        // 文件魔法贴草稿与 drafts 同口径只留最近 10 个会话（纯路径小对象）。
+        draftFiles: Object.fromEntries(
+          Object.entries(s.draftFiles ?? {})
+            .filter(([, f]) => f.length > 0)
+            .slice(-10),
         ),
         // 本机已读账原样持久化（纯数字映射，体积可忽略；上限裁剪在 action 里）。
         locallyRead: s.locallyRead,

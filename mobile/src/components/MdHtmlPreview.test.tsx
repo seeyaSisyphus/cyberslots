@@ -276,6 +276,59 @@ describe('MdHtmlPreview 手机端 HTML 实时预览', () => {
     expect(m.host.textContent).toContain(label('htmlPreviewTooLarge'));
     await m.unmount();
   });
+
+  it('放大入口：含作者脚本的收尾文档不铺点击放大层，头部图标打开弹窗', async () => {
+    const m = await mount(DOC);
+    // 帧内可交互：不能盖透明层抢走点击
+    expect(m.host.querySelector('button[aria-label="' + label('htmlPreviewTapToZoom') + '"]')).toBeNull();
+    const open = m.host.querySelector('button[aria-label="' + label('htmlPreviewZoomOpen') + '"]');
+    expect(open).toBeTruthy();
+
+    await act(async () => {
+      (open as HTMLButtonElement).click();
+    });
+    const dialog = document.body.querySelector('[role="dialog"]');
+    expect(dialog).toBeTruthy();
+    const frame = dialog?.querySelector('iframe');
+    expect(frame?.getAttribute('sandbox')).toBe('allow-scripts');
+    expect(frame?.getAttribute('srcdoc')).toBe(m.doc());
+    // 弹窗把文档当快照渲染，卡片自身 iframe 不受影响
+    expect(m.frame()).toBeTruthy();
+
+    await m.unmount();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('放大入口：无脚本文档铺点击放大层，点帧区即进弹窗', async () => {
+    const m = await mount(FRAGMENT);
+    const tap = m.host.querySelector('button[aria-label="' + label('htmlPreviewTapToZoom') + '"]');
+    expect(tap).toBeTruthy();
+    await act(async () => {
+      (tap as HTMLButtonElement).click();
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeTruthy();
+    await m.unmount();
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+  });
+
+  it('切源码时放大弹窗同步关闭', async () => {
+    const onShowSource = vi.fn();
+    const m = await mount(DOC, { onShowSource });
+    const open = m.host.querySelector('button[aria-label="' + label('htmlPreviewZoomOpen') + '"]');
+    await act(async () => {
+      (open as HTMLButtonElement).click();
+    });
+    expect(document.body.querySelector('[role="dialog"]')).toBeTruthy();
+
+    const src = m.host.querySelector('button[aria-label="' + label('htmlPreviewShowSource') + '"]');
+    expect(src).toBeTruthy();
+    await act(async () => {
+      (src as HTMLButtonElement).click();
+    });
+    expect(onShowSource).toHaveBeenCalledTimes(1);
+    expect(document.body.querySelector('[role="dialog"]')).toBeNull();
+    await m.unmount();
+  });
 });
 
 /** 真实探测模块（本文件上方对 ./htmlPreviewSandbox 做了 mock，这里走 importActual 单独验）。 */

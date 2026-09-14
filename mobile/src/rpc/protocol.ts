@@ -50,6 +50,8 @@ export interface RemoteQueuedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
+  fileAttachments?: string[];
   /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
   steering?: boolean;
   /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
@@ -63,6 +65,8 @@ export interface RemoteQueueConsumedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
+  fileAttachments?: string[];
   goal?: boolean;
 }
 
@@ -482,7 +486,7 @@ export interface RemoteRaceResult {
 
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -846,6 +850,8 @@ export interface RemoteUndoResult {
   /** 被移除提问携带的选区引用快照（桌面端回填重建魔法贴用；手机端纯文本通道无选区胶囊概念，忽略）。
    *  桌面侧类型为 ChatSelection[]，移动端不消费故以 unknown[] 占位保持字段对齐。 */
   selections?: unknown[];
+  /** 被移除的提问是作为 Goal 发送的：回填后重发必须恢复目标模式（goal 编辑语义）。 */
+  sentAsGoal?: boolean;
 }
 
 /** slash.list 返回 — 斜线命令候选投影（桌面 shared/remote.ts 同构拷贝）。 */

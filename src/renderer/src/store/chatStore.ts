@@ -52,6 +52,7 @@ import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { ATTACHMENT_IMAGE_RE } from '../chipMarkers';
 import {
   agyWindowThreshold,
   blockedEmailsOf,
@@ -234,8 +235,9 @@ interface ChatState {
   /** 提问回退事务进行中（按会话）：确认弹窗立即关闭，进度改为非阻塞角标；
    *  该会话在回退完成前禁止再次回退/直接投递，但允许切换到其他对话。 */
   undoing: Record<string, boolean>;
-  /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
-  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; nonce: number } | undefined>;
+  /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
+   *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
+  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; nonce: number } | undefined>;
   /** 输入框未发送草稿（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
   drafts: Record<string, string>;
   /** 输入框未发送附件（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
@@ -979,13 +981,21 @@ function flushQueueSync(get: () => ChatState): void {
   }
   const entries = Object.entries(get().queues).map(([sessionId, items]) => ({
     sessionId,
-    items: items.map((q) => ({
-      id: q.id,
-      text: q.text,
-      imageCount: q.attachments?.length,
-      steering: q.steering || undefined,
-      goal: q.goal || undefined,
-    })),
+    // 附件分类投影：图片只给张数（📷 徽标），文件引用路径保留给手机端魔法贴
+    // 气泡/编辑回填切分——此前 imageCount 混计全附件，带文件胶囊的队列项会被误标为图片。
+    items: items.map((q) => {
+      const atts = q.attachments ?? [];
+      const imgN = atts.filter((p) => ATTACHMENT_IMAGE_RE.test(p)).length;
+      const fileAtts = atts.filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
+      return {
+        id: q.id,
+        text: q.text,
+        imageCount: imgN > 0 ? imgN : undefined,
+        fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
+        steering: q.steering || undefined,
+        goal: q.goal || undefined,
+      };
+    }),
   }));
   try {
     window.cyberslots.remoteQueueSync(entries);
@@ -2742,7 +2752,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
-          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, nonce: Date.now() },
+          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, nonce: Date.now() },
         },
       }));
       completed = true;
@@ -5011,9 +5021,19 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   // Working…）。显式推送「派发消费」让手机端先补 pending 气泡——手动删除/编辑
   // 出队不发此信号，手机端据此精确区分，不会为删除补出幽灵气泡。
   try {
+    // 与 flushQueueSync 同口径：图片只给张数，文件引用路径供手机桥接气泡魔法贴切分。
+    const consumedAtts = next!.attachments ?? [];
+    const consumedImgN = consumedAtts.filter((p) => ATTACHMENT_IMAGE_RE.test(p)).length;
+    const consumedFileAtts = consumedAtts.filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
     window.cyberslots.remoteQueueConsumed({
       sessionId,
-      item: { id: next!.id, text: next!.text, imageCount: next!.attachments?.length, goal: next!.goal || undefined },
+      item: {
+        id: next!.id,
+        text: next!.text,
+        imageCount: consumedImgN > 0 ? consumedImgN : undefined,
+        fileAttachments: consumedFileAtts.length > 0 ? consumedFileAtts : undefined,
+        goal: next!.goal || undefined,
+      },
     });
   } catch {
     /* 推送失败静默：空窗不补气泡，回显经 refetch 落账（旧行为） */

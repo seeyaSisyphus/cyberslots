@@ -1,19 +1,20 @@
 /**
- * 文件预览 → 输入框草稿片段（与桌面协议同构，纯函数）：
- *  - 文件引用：`name(path)` —— 桌面 ChipInput 胶囊的序列化格式，引擎按路径理解；
+ * 文件预览 → 输入框草稿片段：
+ *  - 文件引用：走魔法贴胶囊通道（onAddFileRef → 输入框胶囊行），本模块的
+ *    `fileRefSnippet` 仅作缺省回退与选区引用并列的序列化格式（`name(path)`，
+ *    与共享 fileChips.fileChipMarker 单实现同源），引擎按路径理解；
  *  - 选区引用：`<selection path lines>` 代码块 —— 桌面 serializeSelections 同款
- *    快照语义（选中即快照，AI 之后改文件也不会让行号与内容错位）。
- * 手机端 session.send 只走纯文本通道（attachments 仅相册图片 base64），
- * 因此引用以文本形态进草稿，引擎侧无需任何改动。
+ *    快照语义（选中即快照，AI 之后改文件也不会让行号与内容错位），维持文本形态。
  */
+
+import { fileChipMarker } from '@shared/fileChips';
 
 /** 单个选区注入内容的字符上限（对齐桌面 selections.ts MAX_SELECTION_CHARS）。 */
 export const MAX_SNIPPET_CHARS = 2000;
 
-/** 文件引用标记：`name(path)`。 */
+/** 文件引用标记：`name(path)`（共享 fileChipMarker 单实现，与桌面逐字节一致）。 */
 export function fileRefSnippet(path: string): string {
-  const name = path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-  return `${name}(${path})`;
+  return fileChipMarker(path);
 }
 
 export interface SelectionQuoteInput {

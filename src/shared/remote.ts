@@ -490,6 +490,8 @@ export interface RemoteUndoResult {
   selections?: ChatSelection[];
   /** 附件中白名单图片（≤2MB）转成的 data URL，供手机端输入框回填缩略图。 */
   images?: string[];
+  /** 被移除的提问是作为 Goal 发送的：回填后重发必须恢复目标模式（goal 编辑语义）。 */
+  sentAsGoal?: boolean;
 }
 
 /** slash.list 返回 — 斜线命令候选投影（手机端只需名称/描述/类别/来源）。 */
@@ -551,10 +553,11 @@ export interface RemoteRaceResult {
   repairRound: number;
 }
 
-/** 手机可渲染消息投影：剥 attachments/selections/webDebugCard 与工具正文；
- *  raceResult 以 RemoteRaceResult 精简投影保留（赛马结果卡在手机端同构呈现）。 */
+/** 手机可渲染消息投影：剥附件本体/选区/webDebugCard 与工具正文（图片只给 imageCount，
+ *  文件引用路径以 fileAttachments 保留供魔法贴切分）；raceResult 以 RemoteRaceResult
+ *  精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {
@@ -829,6 +832,8 @@ export interface RemoteQueuedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
+  fileAttachments?: string[];
   /** 引导已注入、等待引擎消费（user.echo）——手机行内显示「引导中」。 */
   steering?: boolean;
   /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
@@ -843,6 +848,8 @@ export interface RemoteQueueConsumedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
+  fileAttachments?: string[];
   /** 该队列项按 Goal 派发（手机桥接气泡带 sentAsGoal 语义）。 */
   goal?: boolean;
 }

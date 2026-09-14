@@ -21,10 +21,11 @@
  *    CodeMirror），原文进原文出、不动行尾；超 60KB/3000 行退化纯文本高亮
  *    （防逐键整块 hljs 卡输入）；gutter 随未保存草稿实时重算（同桌面口径）；
  *
- * 「添加到对话」：头部按钮引用整个文件（`name(path)` 标记）；源码视图选中
- * 一段文本后弹「添加到对话」气泡，引用选区快照（<selection> 块）—— 两种
- * 片段格式与桌面 ChipInput/serializeSelections 同构，经 onAddToDraft 交
- * 上层追加进输入框草稿。编辑态下两个入口都关闭（草稿与磁盘可能不一致）。
+ * 「添加到对话」：头部按钮引用整个文件 —— 优先经 onAddFileRef 落成输入框
+ * 魔法贴胶囊（发送时正文拼装 `name(path)` 标记 + fileAttachments 附件通道）；
+ * 未提供时回退 onAddToDraft 文本标记。源码视图选中一段文本后弹「添加到对话」
+ * 气泡，引用选区快照（<selection> 块，维持文本形态）—— 与桌面
+ * ChipInput/serializeSelections 同构。编辑态下两个入口都关闭（草稿与磁盘可能不一致）。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -68,13 +69,16 @@ export function FilePreviewView({
   path,
   refreshKey,
   onAddToDraft,
+  onAddFileRef,
   registerLeaveGuard,
 }: {
   sessionId: string;
   path: string;
   refreshKey: number | string;
-  /** 片段引用出口（文件引用 / 选区引用），未传则引用按钮与选区气泡关闭。 */
+  /** 片段引用出口（选区引用 / 文件引用缺省回退），未传则引用按钮与选区气泡关闭。 */
   onAddToDraft?: (snippet: string) => void;
+  /** 文件引用魔法贴出口（输入框胶囊行）；提供后「添加到对话」优先走胶囊通道。 */
+  onAddFileRef?: (ref: { name: string; path: string }) => void;
   /** 父层（返回/关闭/系统返回）注册的离开拦截：有未保存草稿时先弹确认再走 proceed。 */
   registerLeaveGuard?: (guard: ((proceed: () => void) => void) | null) => void;
 }): JSX.Element {
@@ -199,7 +203,9 @@ export function FilePreviewView({
   const fileName = path.split(/[\\/]/).pop() ?? path;
 
   const addFileRef = (): void => {
-    onAddToDraft?.(fileRefSnippet(path));
+    // 魔法贴胶囊通道优先；未提供时回退纯文本标记（旧行为）。
+    if (onAddFileRef) onAddFileRef({ name: fileName, path });
+    else onAddToDraft?.(fileRefSnippet(path));
   };
   const addSelection = (sel: CodeViewerSelection): void => {
     // CodeViewer 的行号是 number | null（行号识别失败的兜底），这里收窄成可选。
@@ -387,7 +393,7 @@ export function FilePreviewView({
                 {mode === 'preview' ? '源码' : '预览'}
               </button>
             )}
-            {data && onAddToDraft && (
+            {data && (onAddToDraft || onAddFileRef) && (
               <button
                 onClick={addFileRef}
                 className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink transition active:scale-90 active:bg-bg-hover"

@@ -210,6 +210,7 @@ export interface MobileTranslations {
   goalPillBlocked: string;
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
+  sentAsGoal: string;
   statusRunning: string;
   statusAwaiting: string;
   statusInterrupted: string;
@@ -225,6 +226,9 @@ export interface MobileTranslations {
   queueClear: string;
   steerInject: string;
   addImage: string;
+  addedToDraft: string;
+  removeFileRef: string;
+  fileRefLimit: string;
   slashCommands: string;
   stopTurn: string;
   stopped: string;
@@ -303,6 +307,15 @@ export interface MobileTranslations {
   htmlPreviewUnsupported: string;
   htmlPreviewStaticNotice: string;
   htmlPreviewTooLarge: string;
+  htmlPreviewZoomOpen: string;
+  htmlPreviewZoomIn: string;
+  htmlPreviewZoomOut: string;
+  htmlPreviewZoomFit: string;
+  htmlPreviewZoomReset: string;
+  htmlPreviewGestureMode: string;
+  htmlPreviewInteractMode: string;
+  htmlPreviewGestureHint: string;
+  htmlPreviewTapToZoom: string;
 
   // Sidechat（分支对话）
   sidechatTitle: string;

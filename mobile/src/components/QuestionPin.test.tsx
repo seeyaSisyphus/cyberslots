@@ -190,10 +190,19 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     let btn = host.querySelector('button');
     expect(btn?.textContent).toContain('第一问：关于缓存');
 
+    // 稳定态守卫：先冲干净第一阶段 effect 挂起的 rAF。此后状态重算只能由真实
+    // scroll 事件驱动（回归守卫：曾漏挂 scroll 监听 → 真机滚动时胶囊永不更新）。
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(host.querySelector('button')?.textContent).toContain('第一问：关于缓存');
+
     // 第二阶段：滚动到 500，第二条也滚出视口顶边缘
     scroller.scrollTop = 500;
     act(() => {
       scroller.dispatchEvent(new Event('scroll'));
+    });
+    act(() => {
       vi.advanceTimersByTime(50);
     });
     btn = host.querySelector('button');

@@ -84,6 +84,7 @@ export function WorkspaceFilesSheet({
   initialTab,
   onClose,
   onAddToDraft,
+  onAddFileRef,
 }: {
   initialTab?: 'files' | 'changes';
   open: boolean;
@@ -94,6 +95,8 @@ export function WorkspaceFilesSheet({
   onClose: () => void;
   /** 文件/选区片段引用出口（透传 FilePreviewView）；未传则引用按钮与选区气泡关闭。 */
   onAddToDraft?: (snippet: string) => void;
+  /** 文件引用魔法贴出口（透传 FilePreviewView，输入框胶囊行）。 */
+  onAddFileRef?: (ref: { name: string; path: string }) => void;
 }): JSX.Element | null {
   const showToast = useRemoteStore((s) => s.showToast);
   const roots = useMemo<string[]>(() => {
@@ -471,7 +474,7 @@ export function WorkspaceFilesSheet({
           </div>
           <div className="min-h-0 flex-1">
             {detail.kind === 'file' ? (
-              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} onAddToDraft={onAddToDraft} registerLeaveGuard={registerLeaveGuard} />
+              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} onAddToDraft={onAddToDraft} onAddFileRef={onAddFileRef} registerLeaveGuard={registerLeaveGuard} />
             ) : (
               <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
             )}

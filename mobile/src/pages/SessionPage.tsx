@@ -10,7 +10,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
-import { client, loadRuntime, loadTailWindow, useRemoteStore, type QueuedMessage } from '../store/remoteStore';
+import { client, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
+import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
+import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConnIndicator } from '../components/ConnIndicator';
@@ -66,6 +68,8 @@ import { useT, useI18nStore } from '../i18n';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
 const REFETCH_DELAYS = [300, 1200, 4000];
+/** 输入框文件魔法贴软上限（对齐桌面 RPC MAX_FILE_ATTACHMENTS）。 */
+const MAX_FILE_CHIPS = 20;
 // 画面观测行条驻留：acting 是秒级瞬逝信号，结束后再驻留 30s（期间转「操作了 ×」
 // 定格态仍可点开观测层），防「一闪而过来不及点」；驻留期再动作则续期。
 const LIVE_PILL_LINGER_MS = 30_000;
@@ -255,6 +259,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const setDraft = useRemoteStore((s) => s.setDraft);
   const draftImages = useRemoteStore((s) => s.draftImages[sessionId]);
   const setDraftImages = useRemoteStore((s) => s.setDraftImages);
+  // 文件引用魔法贴草稿（按会话；发送时正文拼装标记 + fileAttachments 通道）。
+  const draftFiles = useRemoteStore((s) => s.draftFiles[sessionId]);
+  const setDraftFiles = useRemoteStore((s) => s.setDraftFiles);
   // 文字草稿持久化；图片草稿按会话留在 store —— 切换对话再切回不丢。
   const input = draft;
   const setInput = (v: string): void => setDraft(sessionId, v);
@@ -268,6 +275,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionId, setDraft, showToast, isZh],
   );
+  /** 文件预览「添加到对话」魔法贴通道：文件引用落成输入框胶囊（同路径允许多次
+   *  引用，与桌面 ChipInput 同契约）；软上限对齐 RPC MAX_FILE_ATTACHMENTS。 */
+  const addDraftFileRef = useCallback(
+    (ref: DraftFileRef): void => {
+      const cur = useRemoteStore.getState().draftFiles[sessionId] ?? [];
+      if (cur.length >= MAX_FILE_CHIPS) {
+        showToast(t('fileRefLimit'));
+        return;
+      }
+      setDraftFiles(sessionId, [...cur, ref]);
+      showToast(t('addedToDraft'));
+    },
+    [sessionId, setDraftFiles, showToast, t],
+  );
   // STT 多个 final 连续到达时，用 ref 拿到最新草稿，避免互相覆盖。
   const sttInputRef = useRef(input);
   sttInputRef.current = input;
@@ -276,6 +297,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const slashQuery = /^\/[^\s]*$/.test(input) ? input.slice(1) : null;
   const slashOpen = slashQuery !== null && slashDismissed !== input;
   const images = draftImages ?? [];
+  const fileChips = useMemo(() => draftFiles ?? [], [draftFiles]);
   const setImages = useCallback(
     (update: Parameters<typeof setDraftImages>[1]): void => {
       setDraftImages(sessionId, update);
@@ -873,7 +895,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setPending((p) =>
           p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === q.text))
             ? p
-            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount }],
+            : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: q.text, createdAt: q.createdAt || Date.now(), imageCount: q.imageCount, fileAttachments: q.fileAttachments }],
         );
       }
       const removedIds = removed.map((q) => q.id);
@@ -940,7 +962,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setPending((p) =>
         p.some((x) => x.id === bridgeId || (x.kind === 'user' && x.text === item.text))
           ? p
-          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, sentAsGoal: item.goal || undefined }],
+          : [...p, { kind: 'user', id: bridgeId, turnId: -1, text: item.text, createdAt: Date.now(), imageCount: item.imageCount, fileAttachments: item.fileAttachments, sentAsGoal: item.goal || undefined }],
       );
     }
     dismissConsumedQueued(sessionId, dismissIds);
@@ -2838,17 +2860,24 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         commitWindow(newWin);
       }
 
-      // 2. 输入框回填原提问正文与图片（data URL 拆回 mime+base64，同队列失败回填范式）
+      // 2. 输入框回填原提问正文与图片（data URL 拆回 mime+base64，同队列失败回填范式）；
+      //    文件魔法贴按 attachments 非图片路径从正文摘除标记并重建胶囊（防双重显示）。
+      const undoFilePaths = (res.attachments ?? []).filter((p) => !FILE_CHIP_IMAGE_RE.test(p));
+      const restored = extractFileChips(res.text ?? '', undoFilePaths);
       if (res.text) {
-        setInput(res.text);
+        setInput(restored.text);
         setTimeout(() => {
           const textarea = inputRef.current;
           if (textarea) {
             textarea.focus();
-            textarea.setSelectionRange(res.text.length, res.text.length);
+            textarea.setSelectionRange(restored.text.length, restored.text.length);
           }
         }, 50);
       }
+      if (restored.chips.length) setDraftFiles(sessionId, restored.chips);
+      // goal 提问回退后仍以 goal 重发（goal 编辑语义，与桌面 Composer 同口径）；
+      // 能力守卫防引擎不支持 goal 时用户困在无出口的目标模式。
+      if (res.sentAsGoal && goalCapable) setGoalMode(true);
       if (res.images?.length) {
         setImages(res.images.map((url) => {
           const mime = url.slice(url.indexOf(':') + 1, url.indexOf(';'));
@@ -2875,13 +2904,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     } finally {
       setUndoing(false);
     }
-  }, [undoTarget, undoing, sessionId, showToast, t]);
+  }, [undoTarget, undoing, sessionId, showToast, t, goalCapable]);
 
 
   /** 实际投递：乐观上屏 → session.send（即时返回）→ 对账阶梯。
    *  返回 {ok, code, nonce}：code 供调用方决定转排队/恢复输入；nonce 供
    *  超时兜底队列复用，服务端按 deviceId|sessionId|nonce 去重。
-   *  previews：本机待发图片的 object URL（乐观气泡内联预览；队列出队无本地预览）。 */
+   *  previews：本机待发图片的 object URL（乐观气泡内联预览；队列出队无本地预览）。
+   *  fileAtts：文件魔法贴路径（正文已含标记；经 fileAttachments 登记为消息附件，
+   *  供双端气泡切分渲染胶囊）。 */
   const doSend = async (
     text: string,
     imgs?: { mime: string; dataBase64: string }[],
@@ -2889,6 +2920,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     optimistic = true,
     nonceOverride?: string,
     silentError = false,
+    fileAtts?: string[],
   ): Promise<{ ok: boolean; code?: number; nonce?: string }> => {
     if (!session) return { ok: false };
     // 每次新的发送都生成新 nonce；nonceOverride 仅用于「不确定是否送达」的
@@ -2899,11 +2931,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const attachments: RemoteUserAttachment[] | undefined = imgs?.length
       ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
       : undefined;
+    const files: string[] | undefined = fileAtts?.length ? fileAtts : undefined;
     // 乐观回显：空闲直发点击即上屏。quiet 模式（busy -> not_busy 竞态降级直发）不先上屏，
     // 避免服务器复验 busy 时气泡在主对话闪一下又被撤回。
     const localId = `pending-${nonce}`;
     if (optimistic) {
-      setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined }]);
+      setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined, fileAttachments: files }]);
       if (previews?.length) setPreviews((pv) => ({ ...pv, [localId]: previews }));
     }
     let expectId: string = localId;
@@ -2913,6 +2946,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         text,
         nonce,
         ...(attachments ? { attachments } : {}),
+        ...(files ? { fileAttachments: files } : {}),
       }, sendTimeoutMs(attachments));
       expectId = r.messageId ?? localId;
       if (optimistic) {
@@ -2926,7 +2960,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       } else {
         setPending((p) => [
           ...p.filter((x) => x.id !== expectId),
-          { kind: 'user', id: expectId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined },
+          { kind: 'user', id: expectId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs?.length || undefined, fileAttachments: files },
         ]);
         if (previews?.length) setPreviews((pv) => ({ ...pv, [expectId]: previews }));
       }
@@ -2963,6 +2997,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     imgs?: { mime: string; dataBase64: string }[],
     fallback?: { retryNonce?: string; fallbackForClientId?: string },
     goal?: boolean,
+    files?: DraftFileRef[],
   ): boolean => {
     const ok = enqueueTo(sessionId, {
       id: crypto.randomUUID(),
@@ -2970,6 +3005,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       createdAt: Date.now(),
       imageCount: imgs?.length || undefined,
       imageDatas: imgs?.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+      fileAttachments: files?.length ? files.map((f) => f.path) : undefined,
       retryNonce: fallback?.retryNonce,
       fallbackForClientId: fallback?.fallbackForClientId,
       goal: goal || undefined,
@@ -2984,21 +3020,25 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *  或断连/超时（-32000/非 RpcError）带 goal 标记入本机队列，空闲后按 goal 补发。 */
   const sendGoal = async (text: string): Promise<void> => {
     const imgs = images;
+    const files = fileChips;
     setImages([]);
+    setDraftFiles(sessionId, []);
     setInput('');
     const nonce = crypto.randomUUID();
     const attachments: RemoteUserAttachment[] | undefined = imgs.length
       ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
       : undefined;
+    const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
     const localId = `pending-${nonce}`;
     setSending(true);
-    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs.length || undefined, sentAsGoal: true }]);
+    setPending((p) => [...p, { kind: 'user', id: localId, turnId: -1, text, createdAt: Date.now(), imageCount: imgs.length || undefined, fileAttachments: fileAtts, sentAsGoal: true }]);
     try {
       const r = await client.call<{ accepted: true; messageId?: string }>('session.goalSet', {
         sessionId,
         text,
         nonce,
         ...(attachments ? { attachments } : {}),
+        ...(fileAtts ? { fileAttachments: fileAtts } : {}),
       }, sendTimeoutMs(attachments));
       const expectId = r.messageId ?? localId;
       setPending((p) => p.map((x) => (x.id === localId ? { ...x, id: expectId } : x)));
@@ -3008,20 +3048,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       const code = err instanceof RpcError ? err.code : undefined;
       if (code === 4009) {
         // 竞态撞忙：本机队列带 goal 标记，回合结束空闲后按 goal 补发。
-        if (enqueueLocal(text, imgs, undefined, true)) showToast('会话正忙 · 已加入队列');
+        if (enqueueLocal(text, imgs, undefined, true, files)) showToast('会话正忙 · 已加入队列');
         else {
           setInput(text);
           setImages(imgs);
+          setDraftFiles(sessionId, files);
         }
       } else if (code === -32000 || code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true)) showToast('连接不稳定 · 已加入队列');
+        if (enqueueLocal(text, imgs, { retryNonce: nonce }, true, files)) showToast('连接不稳定 · 已加入队列');
         else {
           setInput(text);
           setImages(imgs);
+          setDraftFiles(sessionId, files);
         }
       } else {
         setInput(text); // 失败恢复输入框与图片
         setImages(imgs);
+        setDraftFiles(sessionId, files);
         if (code === 4003) showToast('会话已关闭');
         else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : (isZh ? '目标创建失败，请重试' : 'Failed to set goal'));
       }
@@ -3034,26 +3077,31 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *  → 带着原 nonce 入本机兜底队列，补发前先与历史对账，桌面已接单则不再重发。 */
   const sendDirect = async (text: string, opts?: { quiet?: boolean }): Promise<void> => {
     const imgs = images;
+    const files = fileChips;
     setImages([]);
+    setDraftFiles(sessionId, []);
     setInput('');
-    const r = await doSend(text, imgs, imgs.map((im) => im.previewUrl), opts?.quiet);
+    const r = await doSend(text, imgs, imgs.map((im) => im.previewUrl), opts?.quiet, undefined, false, files.length ? files.map((f) => f.path) : undefined);
     if (!r.ok) {
       if (r.code === 4009) {
         // 队列满入列失败：恢复输入框与图片，不制造「已加入队列」假象。
-        if (enqueueLocal(text, imgs)) showToast('会话正忙 · 已加入队列');
+        if (enqueueLocal(text, imgs, undefined, undefined, files)) showToast('会话正忙 · 已加入队列');
         else {
           setInput(text);
           setImages(imgs);
+          setDraftFiles(sessionId, files);
         }
       } else if (r.code === -32000 || r.code === undefined) {
-        if (enqueueLocal(text, imgs, { retryNonce: r.nonce })) showToast('连接不稳定 · 已加入队列');
+        if (enqueueLocal(text, imgs, { retryNonce: r.nonce }, undefined, files)) showToast('连接不稳定 · 已加入队列');
         else {
           setInput(text);
           setImages(imgs);
+          setDraftFiles(sessionId, files);
         }
       } else {
         setInput(text); // 失败恢复输入框与图片
         setImages(imgs);
+        setDraftFiles(sessionId, files);
       }
     }
   };
@@ -3076,30 +3124,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       // 录音中（含收尾冲刷窗口）点击发送：同步结算全部识别文本后投递
       text = completeVoiceFinish(explicitText !== undefined ? explicitText : input).trim();
     }
-    if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0) || !session || sending || enqueuing) return;
+    if (!tailLoaded || !tailLoadedRef.current || (!text && images.length === 0 && fileChips.length === 0) || !session || sending || enqueuing) return;
     if (images.some((im) => !im.dataBase64)) {
       showToast('图片处理中，请稍候');
       return;
     }
     const asGoal = goalMode;
-    // 目标必须有文本（goal API 无附件载体，图片只是附注材料，不能单独成目标）。
+    // 目标必须有文本（goal API 无附件载体，图片/文件引用只是附注材料，不能单独成目标）。
     if (asGoal && !text) return;
+    // 文件魔法贴仅随输入框直发拼装（explicitText 为计划实施等旁路发送，不吃胶囊）：
+    // 标记恒以整行追加正文末尾，引擎语义与旧文本通道一致；路径走 fileAttachments 附件通道。
+    if (explicitText === undefined && fileChips.length > 0) text = composeWithFileChips(text, fileChips);
     if (asGoal) setGoalMode(false); // 提交即退出模式（桌面 Composer 同语义）
     haptics.impact('light');
     // 未连接（桌面重启/网络切换的重连窗口）：直接进本机队列，连接恢复后派发。
     // 队列满未入列时保留输入框与图片，不丢用户文本。
     if (connState !== 'ready') {
-      if (!enqueueLocal(text, images, undefined, asGoal)) return;
+      if (!enqueueLocal(text, images, undefined, asGoal, fileChips)) return;
       setInput('');
       setImages([]);
+      setDraftFiles(sessionId, []);
       showToast('未连接 · 已加入本机队列');
       return;
     }
     if (queueBusy) {
       const imgs = images;
+      const files = fileChips;
       const atts: RemoteUserAttachment[] | undefined = imgs.length
         ? imgs.map((im, i) => ({ name: `photo-${i + 1}`, mime: im.mime, dataBase64: im.dataBase64 }))
         : undefined;
+      const fileAtts: string[] | undefined = files.length ? files.map((f) => f.path) : undefined;
       // 手机端先生成镜像 id 并作为 clientId 传给桌面：两端同源 ID，随后到达的
       // session.queued 快照直接对账更新而不是整行换 id 重挂载。
       const clientId = crypto.randomUUID();
@@ -3112,6 +3166,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         createdAt: Date.now(),
         imageCount: imgs.length || undefined,
         imageDatas: imgs.length ? imgs.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64 })) : undefined,
+        fileAttachments: fileAtts,
         goal: asGoal || undefined,
         synced: true,
       });
@@ -3119,9 +3174,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setQueueExpanded(true);
       setInput('');
       setImages([]);
+      setDraftFiles(sessionId, []);
       setEnqueuing(true);
       try {
-        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}), ...(asGoal ? { goal: true } : {}) }, sendTimeoutMs(atts, 20_000));
+        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}), ...(fileAtts ? { fileAttachments: fileAtts } : {}), ...(asGoal ? { goal: true } : {}) }, sendTimeoutMs(atts, 20_000));
         showToast('已加入队列 · 桌面同步可见');
       } catch (err) {
         removeQueued(sessionId, clientId); // 委托失败：撤下乐观 synced 镜像
@@ -3133,10 +3189,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         } else if (code === 4003) {
           setInput(text);
           setImages(imgs);
+          setDraftFiles(sessionId, files);
           showToast('会话已关闭');
         } else if (code === 4009) {
           setInput(text);
           setImages(imgs);
+          setDraftFiles(sessionId, files);
           showToast('会话正在回退，请稍候再试');
         } else {
           // 老桌面无 session.enqueue（-32601）等确定性失败 → 本机队列兜底。
@@ -3144,9 +3202,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           // 原 clientId，后续桌面快照一旦包含它即撤掉本机项，避免重复行。
           const uncertain = code === -32000 || code === undefined;
           // 本机兜底也满：恢复输入框与图片，不丢用户文本。
-          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal)) {
+          if (!enqueueLocal(text, imgs, uncertain ? { retryNonce: crypto.randomUUID(), fallbackForClientId: clientId } : undefined, asGoal, files)) {
             setInput(text);
             setImages(imgs);
+            setDraftFiles(sessionId, files);
           } else {
             showToast('已加入本机队列 · 回合结束自动发送');
           }
@@ -3182,6 +3241,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           text: head.text,
           nonce: head.retryNonce ?? crypto.randomUUID(),
           ...(head.imageDatas?.length ? { attachments: head.imageDatas } : {}),
+          ...(head.fileAttachments?.length ? { fileAttachments: head.fileAttachments } : {}),
         }, sendTimeoutMs(head.imageDatas));
         return { ok: true };
       } catch (err) {
@@ -3198,14 +3258,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       clearLocalDispatchInFlight(head.id);
       const attempt = head.goal
         ? resendGoal()
-        : doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true);
+        : doSend(head.text, head.imageDatas, undefined, true, head.retryNonce, true, head.fileAttachments);
       void attempt.then((r) => {
         if (r.ok) return;
         // 自动重派由退避表驱动：失败提示只在首轮出现一次，之后静默重试防刷屏。
         const attempts = localRetryRef.current.get(head.id)?.attempts ?? 0;
         if (r.code === 4003 || r.code === -32602) {
           // 确定性失败（会话已关闭 / 附件非法）：重试永远不会成功，回填输入框止损。
-          setInput(head.text);
+          // 正文含魔法贴标记：回填时按路径摘除并重建输入框胶囊（防双重显示）。
+          const restored = extractFileChips(head.text, head.fileAttachments ?? []);
+          setInput(restored.text);
+          if (restored.chips.length) setDraftFiles(sessionId, restored.chips);
           if (head.imageDatas?.length) {
             setImages(head.imageDatas.map((im) => ({ mime: im.mime, dataBase64: im.dataBase64, previewUrl: `data:${im.mime};base64,${im.dataBase64}` })));
           }
@@ -3319,6 +3382,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   /** 编辑队列项：与桌面 QueuePanel 编辑同语义 —— 回填输入框并移出队列。
    *  手机自己上传的图片（imageDatas 仍在内存）可完整回填；桌面来源只回填正文。
+   *  文件魔法贴按标记从正文摘除并重建胶囊（防正文/胶囊双重显示）。
    *  goal 队列项编辑后仍以 goal 提交（恢复目标模式开关，同桌面 Composer）。 */
   const editQueuedItem = (q: QueuedMessage): void => {
     haptics.impact('light');
@@ -3326,7 +3390,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       showToast('未连接，无法同步编辑');
       return;
     }
-    setInput(q.text);
+    const restored = extractFileChips(q.text, q.fileAttachments ?? []);
+    setInput(restored.text);
+    setDraftFiles(sessionId, restored.chips);
     if (q.goal && goalCapable) setGoalMode(true);
     if (q.imageDatas?.length) {
       setImages(
@@ -3370,7 +3436,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         : undefined;
       const r = await client.call<{ ok: true; steered?: boolean }>(
         'session.steerQueued',
-        { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}) },
+        { sessionId, id: q.id, text: q.text, ...(attachments ? { attachments } : {}), ...(q.fileAttachments?.length ? { fileAttachments: q.fileAttachments } : {}) },
         120_000,
       );
       if (r?.steered) {
@@ -3391,7 +3457,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         steerBridgeSkipRef.current.add(q.id);
         dispatchedIdsRef.current.add(q.id);
         removeQueued(sessionId, q.id);
-        void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce).then((r) => {
+        void doSend(q.text, q.imageDatas, undefined, true, q.retryNonce, undefined, q.fileAttachments).then((r) => {
           if (!r.ok) enqueueTo(sessionId, q);
         });
         showToast('会话空闲 · 已直接发送');
@@ -4170,6 +4236,33 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               ))}
             </div>
           )}
+          {fileChips.length > 0 && (
+            // 文件引用魔法贴胶囊行：与图片缩略图行同契约（输入卡片内部顶端、横向
+            // 滚动 no-scrollbar、角标内联不负坐标），发送时正文末尾拼装 name(path) 标记。
+            <div className="view-enter flex gap-1.5 overflow-x-auto px-3.5 pt-1.5 pb-0.5 no-scrollbar">
+              {fileChips.map((c, i) => (
+                <span
+                  key={`${c.path}#${i}`}
+                  className="flex shrink-0 items-center gap-1 rounded-lg bg-bg-panel py-1 pl-1.5 pr-1 text-[11.5px]"
+                  style={{ color: 'var(--ink)' }}
+                >
+                  <FileIcon name={c.name} size={12} className="shrink-0" />
+                  <span className="max-w-[140px] truncate">{c.name}</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.impact('light');
+                      setDraftFiles(sessionId, (list) => list.filter((_, j) => j !== i));
+                    }}
+                    className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover"
+                    aria-label={t('removeFileRef')}
+                  >
+                    <X size={10} strokeWidth={2.5} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
           <textarea ref={inputRef}
             value={input}
             onChange={(e) => {
@@ -4200,7 +4293,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
             placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
-            className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
+            className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 || fileChips.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
           {/* 控件行：与桌面 Composer 同构 —— 左侧引擎/＋，弹性空位，模型/思考深度/上下文紧贴发送钮 */}
@@ -4535,7 +4628,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <BrandSpinner size={15} color="#fff" />
               </button>
             ) : inFlight ? (
-              (input.trim() || sttActive || images.length > 0) ? (
+              (input.trim() || sttActive || images.length > 0 || fileChips.length > 0) ? (
                 <button
                   onClick={() => void send()}
                   disabled={!tailLoaded}
@@ -4560,7 +4653,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                   <BrandSpinner size={14} color="#fff" />
                 </button>
               )
-            ) : isStarting && (!input.trim() && !sttActive && images.length === 0) ? (
+            ) : isStarting && (!input.trim() && !sttActive && images.length === 0 && fileChips.length === 0) ? (
               <button
                 disabled
                 aria-label={isZh ? '引擎启动中…（可直接输入发送）' : 'Starting… (auto deliver)'}
@@ -4572,12 +4665,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             ) : (
               <button
                 onClick={() => void send()}
-                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0)}
+                disabled={!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && fileChips.length === 0)}
                 aria-label={goalMode ? t('goalMode') : '发送'}
                 className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
                 style={{
                   background: 'var(--accent)',
-                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0)) ? 0.3 : 1,
+                  opacity: (!tailLoaded || (!input.trim() && !sttActive && images.length === 0 && fileChips.length === 0)) ? 0.3 : 1,
                 }}
               >
                 {/* 目标模式：发送钮变形为 Target（同桌面 Composer 发送钮语义）；
@@ -5056,6 +5149,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           void send();
         }}
         hasImages={images.length > 0}
+        hasFiles={fileChips.length > 0}
         onPasteImages={(files) => addImageFiles(files, images, setImages, showToast)}
         sttAvailable={Boolean(settings?.stt?.enabled)}
         sttActive={sttActive}
@@ -5150,6 +5244,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           refreshKey={workspaceRefreshKey}
           onClose={() => setShowFiles(false)}
           onAddToDraft={appendDraftSnippet}
+          onAddFileRef={addDraftFileRef}
         />
       )}
       {/* 会话工作区调整（增删目录/切换工作目录；桌面负责引擎热重启）—— open 驱动进离场动画 */}
@@ -5290,6 +5385,7 @@ function ExpandedInputSheet({
   tailLoaded = true,
   onSend,
   hasImages,
+  hasFiles,
   onPasteImages,
   sttAvailable,
   sttActive,
@@ -5310,6 +5406,7 @@ function ExpandedInputSheet({
   tailLoaded?: boolean;
   onSend: () => void;
   hasImages: boolean;
+  hasFiles?: boolean;
   onPasteImages?: (files: File[]) => void;
   sttAvailable?: boolean;
   sttActive?: boolean;
@@ -5323,7 +5420,7 @@ function ExpandedInputSheet({
   onPickImages?: () => void;
 }): JSX.Element {
   const t = useT();
-  const canSend = Boolean(tailLoaded && (value.trim() || sttActive || hasImages));
+  const canSend = Boolean(tailLoaded && (value.trim() || sttActive || hasImages || hasFiles));
   return (
     <Sheet open={open} onClose={onClose} dock fullHeight dismissable={false} cardClassName="h-[100dvh] flex flex-col">
       <div className="flex h-full min-h-0 flex-1 flex-col px-4 pb-4 pt-3.5">
