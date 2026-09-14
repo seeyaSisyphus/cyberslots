@@ -2391,7 +2391,10 @@ export class SessionManager {
    * 上下文（下次 prompt 以截断后历史作 contextSeed 新建引擎会话）。
    * 返回被移除的提问内容供输入框回填。
    */
-  async undoToMessage(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[] }> {
+  async undoToMessage(
+    sessionId: string,
+    messageId: string,
+  ): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }> {
     const s = this.require(sessionId);
     if (s.meta.archived) {
       throw new Error(L('已归档会话不能回退提问', 'Archived sessions cannot undo a prompt'));
@@ -2469,6 +2472,12 @@ export class SessionManager {
       await this.close(sessionId);
       s.meta.engineSessionId = undefined;
       s.meta.engineSessionCwd = undefined;
+      // goal 随引擎会话一起消亡（codex/kimi 的 goal 绑定 engineSessionId，上面已重置）：
+      // 清本地台账并向渲染层/移动端投影 clear（双端同语义），否则 GoalBar 幽灵常驻、
+      // canSuspendAdapter / cancel 的 goal 判定对着一个引擎已不存在的目标误判。
+      if (this.goalStatus.delete(sessionId)) {
+        this.forward(sessionId, { type: 'goal.update', goal: null });
+      }
       // 引擎会话已换新：旧会话里「图片已以文本进过引擎」的登记不再成立，必须
       // 清掉 —— 下一条 prompt 的 buildHistoryImageNote 才会把截断后历史里的
       // 图片描述补注进新会话（走缓存/截止线/进度/跳过按钮）。
@@ -2490,7 +2499,9 @@ export class SessionManager {
 
       // selections 快照一并返回：回填输入框时按标记原位重建选区/批注胶囊，
       // 否则魔法贴退化为纯文本、发送时不再携带快照内容。
-      return { text: target.text, attachments: target.attachments, selections: target.selections };
+      // sentAsGoal 一并返回：goal 提问回退后重发必须仍走 setGoal（goal 编辑语义），
+      // 否则退化为普通消息（队列项编辑路径的 item.goal 是同口径对照）。
+      return { text: target.text, attachments: target.attachments, selections: target.selections, sentAsGoal: target.sentAsGoal };
     } finally {
       this.undoingSessions.delete(sessionId);
     }

@@ -181,4 +181,67 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     expect(entry.meta.contextSeed).toContain('text of u1');
     expect(entry.meta.contextSeed).not.toContain('text of u2');
   });
+
+  it('goal 提问回退：sentAsGoal 随返回值透传（重发仍走 setGoal 编辑语义）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex');
+    const goalMsg = { ...userMsg('u2', 2), sentAsGoal: true } as UnifiedMessage;
+    writeMessages('s1', [userMsg('u1', 1), goalMsg]);
+
+    const removed = await sm.undoToMessage('s1', 'u2');
+
+    expect(removed.sentAsGoal).toBe(true);
+  });
+
+  it('普通提问回退：sentAsGoal 为空', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex');
+    writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
+
+    const removed = await sm.undoToMessage('s1', 'u2');
+
+    expect(removed.sentAsGoal).toBeUndefined();
+  });
+
+  it('回退后引擎侧 goal 必然消亡：goalStatus 清除并广播 goal.update null（防幽灵 GoalBar）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex');
+    writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
+    const goalStatus = (sm as unknown as { goalStatus: Map<string, string> }).goalStatus;
+    goalStatus.set('s1', 'active');
+    const { wc, send } = stubTarget();
+    sm.attach(wc);
+
+    await sm.undoToMessage('s1', 'u2');
+
+    expect(goalStatus.has('s1')).toBe(false);
+    // goal.update 经 16ms 合批窗口后随 IPC.engineEvent 批量下发。
+    await new Promise((r) => setTimeout(r, 100));
+    const goalPush = send.mock.calls.find(
+      (call) =>
+        call[0] === IPC.engineEvent &&
+        Array.isArray(call[1]) &&
+        (call[1] as unknown[]).some((e) => (e as { event?: { type?: string } }).event?.type === 'goal.update'),
+    );
+    expect(goalPush).toBeTruthy();
+  });
+
+  it('回退前无 goal 状态：不广播 goal.update（避免无意义投影刷新）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex');
+    writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
+    const { wc, send } = stubTarget();
+    sm.attach(wc);
+
+    await sm.undoToMessage('s1', 'u2');
+
+    await new Promise((r) => setTimeout(r, 100));
+    const goalPush = send.mock.calls.find(
+      (call) =>
+        call[0] === IPC.engineEvent &&
+        Array.isArray(call[1]) &&
+        (call[1] as unknown[]).some((e) => (e as { event?: { type?: string } }).event?.type === 'goal.update'),
+    );
+    expect(goalPush).toBeUndefined();
+  });
 });

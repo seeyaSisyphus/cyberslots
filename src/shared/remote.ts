@@ -490,6 +490,8 @@ export interface RemoteUndoResult {
   selections?: ChatSelection[];
   /** 附件中白名单图片（≤2MB）转成的 data URL，供手机端输入框回填缩略图。 */
   images?: string[];
+  /** 被移除的提问是作为 Goal 发送的：回填后重发必须恢复目标模式（goal 编辑语义）。 */
+  sentAsGoal?: boolean;
 }
 
 /** slash.list 返回 — 斜线命令候选投影（手机端只需名称/描述/类别/来源）。 */

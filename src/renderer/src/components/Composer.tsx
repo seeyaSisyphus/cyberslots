@@ -228,6 +228,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const hideEffort = cardWidth < 280;
   const ui = useChatStore((s) => s.ui[sessionId]);
   const goalActive = useChatStore((s) => !!s.goals[sessionId]);
+  // 🎯 Goal 能力判定（底栏控件与回退回填共用单一真源）：看会话能力快照
+  //（主进程侧 adapter 可选方法推送；kimi 只有 KAP 通道有 goal，ACP 降级会话
+  //  没有）；未启动过时按 codex 兜底。
+  const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const sendPrompt = useChatStore((s) => s.sendPrompt);
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
@@ -281,9 +285,13 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       return;
     }
     restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
+    // goal 提问回退后仍以 goal 重发（= goal 编辑语义，与队列项编辑路径同口径）。
+    // 能力守卫：引擎不支持 goal 时置 goalMode 会让用户困在无出口的目标模式
+    //（目标开关按 showGoal 隐藏），退化为普通消息回填。
+    if (undoDraft.goal && goalCapable) setGoalMode(true);
     chipRef.current?.focus();
     useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
-  }, [undoDraft, sessionId, archived]);
+  }, [undoDraft, sessionId, archived, goalCapable]);
 
   // 快捷键体系（shortcuts.ts）：注册输入框聚焦/插字能力；切会话挂载即自动聚焦
   //（ChatView 按 key 整树重建 → 每次切会话聚焦一次），读消息用 Esc 乒乓切焦点。
@@ -393,11 +401,8 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   /** 🎯 Goal — 目标是「模式」而非即时发送：点击只切换目标编辑模式
    *（不提交），随后按发送/回车才把输入作为 objective 提交给引擎
    *（codex thread/goal/set 与 kimi KAP goal_objective）。与 Plan 互斥。
-   *  能否用看会话能力快照（主进程侧 adapter 可选方法推送；kimi 只有
-   *  KAP 通道有 goal，ACP 降级会话没有）；未启动过时按 codex 兑底。
    *  不支持的引擎按钮照常展示，点击弹「不支持」提示（产品要求：
    *  显式告知而非隐藏）。 */
-  const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
   /** 目标控件可见性（底栏 + 收进 + 菜单单一真源）：引擎支持则保留；
    *  不支持则整体隐藏，但已有活跃 goal 时例外保留（防状态被静默降级）。 */
   const showGoal = goalCapable || goalActive;

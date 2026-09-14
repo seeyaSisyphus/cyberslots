@@ -2773,6 +2773,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           }
         }, 50);
       }
+      // goal 提问回退后仍以 goal 重发（goal 编辑语义，与桌面 Composer 同口径）；
+      // 能力守卫防引擎不支持 goal 时用户困在无出口的目标模式。
+      if (res.sentAsGoal && goalCapable) setGoalMode(true);
       if (res.images?.length) {
         setImages(res.images.map((url) => {
           const mime = url.slice(url.indexOf(':') + 1, url.indexOf(';'));
@@ -2799,7 +2802,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     } finally {
       setUndoing(false);
     }
-  }, [undoTarget, undoing, sessionId, showToast, t]);
+  }, [undoTarget, undoing, sessionId, showToast, t, goalCapable]);
 
 
   /** 实际投递：乐观上屏 → session.send（即时返回）→ 对账阶梯。

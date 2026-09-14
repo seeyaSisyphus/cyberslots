@@ -234,8 +234,9 @@ interface ChatState {
   /** 提问回退事务进行中（按会话）：确认弹窗立即关闭，进度改为非阻塞角标；
    *  该会话在回退完成前禁止再次回退/直接投递，但允许切换到其他对话。 */
   undoing: Record<string, boolean>;
-  /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。 */
-  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; nonce: number } | undefined>;
+  /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
+   *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
+  composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; nonce: number } | undefined>;
   /** 输入框未发送草稿（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
   drafts: Record<string, string>;
   /** 输入框未发送附件（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
@@ -2742,7 +2743,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
-          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, nonce: Date.now() },
+          [sessionId]: { text: removed.text, attachments: removed.attachments, selections: removed.selections, goal: removed.sentAsGoal || undefined, nonce: Date.now() },
         },
       }));
       completed = true;
