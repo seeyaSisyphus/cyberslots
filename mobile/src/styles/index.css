@@ -332,6 +332,16 @@ body {
   vertical-align: baseline;
 }
 
+/* 行内代码拉丁上下文钩子（rehypeCodeContext 注入 code-latin-ctx，契约 ⑨ ①）。
+   桌面在本类下把上抬量 0.10em → 0.06em（真机实测：英文偏差 −1.2px → −0.2px）；
+   本端基线为 0.04em（见上一条 .md-body code），拉丁上下文所需差值**尚未在真机
+   （窄屏 15px/1.7 正文 + 目标字体栈）实测**——按契约 ⑨ ④「新增行内胶囊对齐值必须
+   真实环境实测后才能认为合格」，此处先与基线同值（即：管线与类名已就位、视觉零变化），
+   实测出墨迹质心差后只改下面这一个数，并在此附实测记录与推导（同 index.css ⑤ 注释链纪律）。 */
+.md-body code.code-latin-ctx {
+  vertical-align: 0.04em;
+}
+
 .md-body a {
   color: var(--accent);
   text-decoration: underline;

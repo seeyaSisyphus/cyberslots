@@ -6,7 +6,7 @@ import { act } from 'react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { PublicSettings } from '../rpc/protocol';
 
-import { hasUnclosedFence, MdFenceScope, MdStreamingContext } from './mdFence';
+import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
@@ -14,14 +14,6 @@ import { useI18nStore } from '../i18n';
 describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
-  });
-
-  it('hasUnclosedFence 正确检测未闭合与闭合的围栏', () => {
-    expect(hasUnclosedFence('```ts\nconst a = 1;\n```')).toBe(false);
-    expect(hasUnclosedFence('```ts\nconst a = 1;')).toBe(true);
-    expect(hasUnclosedFence('~~~js\nconsole.log(1);\n~~~')).toBe(false);
-    expect(hasUnclosedFence('~~~js\nconsole.log(1);')).toBe(true);
-    expect(hasUnclosedFence('普通文本没有任何围栏')).toBe(false);
   });
 
   it('短代码（<=阈值）不触发自动折叠', async () => {

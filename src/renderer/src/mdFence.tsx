@@ -16,49 +16,13 @@
  *
  * 已知边界：列表项容器缩进、blockquote 前缀（"> ```"）不做上下文分析，
  * 极端嵌套下可能误报「未闭合」—— 误报的方向是多显示不折叠，安全。
+ *
+ * 唯一真源：hasUnclosedFence / isFenceOnlyText 已下沉 src/shared/mdFence.ts，
+ * 本文件只保留 React context / MdFenceScope 组件壳（纯函数一律从 @shared import）。
  */
 
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
-/** 行首围栏行（含 info string）：0–3 空格缩进 + ≥3 个 ` 或 ~；尾部容忍
- *  空白与 CRLF 残留的 \r（split('\n') 后挂在行尾，而 JS 的 . 不匹配 \r）。 */
-const FENCE_LINE_RE = /^ {0,3}(`{3,}|~{3,})(.*)[ \t]*\r?$/;
-
-/** 源文本扫描：扫完仍处于开栏状态 → 存在未闭合围栏。O(n)，流式增量可承受。 */
-export function hasUnclosedFence(text: string): boolean {
-  let openChar = '';
-  let openLen = 0;
-  for (const line of text.split('\n')) {
-    const m = FENCE_LINE_RE.exec(line);
-    const fence = m?.[1];
-    if (!fence) continue;
-    const ch = fence[0];
-    if (!ch) continue;
-    const info = m[2] ?? '';
-    if (!openChar) {
-      // 开栏：反引号围栏的 info string 不允许再出现反引号（否则非围栏）。
-      if (ch === '`' && info.includes('`')) continue;
-      openChar = ch;
-      openLen = fence.length;
-    } else if (ch === openChar && fence.length >= openLen && info.trim() === '') {
-      // 闭栏：同字符、长度不短于开栏、后随仅空白（兼容 CRLF 残留的 \r）。
-      openChar = '';
-      openLen = 0;
-    }
-  }
-  return openChar !== '';
-}
-
-/** 判断文本是否只由 Markdown 围栏碎片组成。
- *  这类文本一般是引擎在工具调用之间吐出的裸 ``` / ~~~ 行，
- *  不是真实代码块，渲染出来只会变成空代码块/灰块，并会切断工具分组。 */
-export function isFenceOnlyText(text: string): boolean {
-  const nonEmpty = text
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (nonEmpty.length === 0) return false;
-  return nonEmpty.every((line) => /^(`{3,}|~{3,})/.test(line));
-}
+import { hasUnclosedFence } from '@shared/mdFence';
 
 /** true = 当前 markdown 源文本存在未闭合围栏（伪巨型代码块的信号）。 */
 export const MdFenceUnclosedContext = createContext(false);
