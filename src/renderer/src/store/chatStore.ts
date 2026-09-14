@@ -52,6 +52,7 @@ import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { ATTACHMENT_IMAGE_RE } from '../chipMarkers';
 import {
   agyWindowThreshold,
   blockedEmailsOf,
@@ -980,13 +981,21 @@ function flushQueueSync(get: () => ChatState): void {
   }
   const entries = Object.entries(get().queues).map(([sessionId, items]) => ({
     sessionId,
-    items: items.map((q) => ({
-      id: q.id,
-      text: q.text,
-      imageCount: q.attachments?.length,
-      steering: q.steering || undefined,
-      goal: q.goal || undefined,
-    })),
+    // 附件分类投影：图片只给张数（📷 徽标），文件引用路径保留给手机端魔法贴
+    // 气泡/编辑回填切分——此前 imageCount 混计全附件，带文件胶囊的队列项会被误标为图片。
+    items: items.map((q) => {
+      const atts = q.attachments ?? [];
+      const imgN = atts.filter((p) => ATTACHMENT_IMAGE_RE.test(p)).length;
+      const fileAtts = atts.filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
+      return {
+        id: q.id,
+        text: q.text,
+        imageCount: imgN > 0 ? imgN : undefined,
+        fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
+        steering: q.steering || undefined,
+        goal: q.goal || undefined,
+      };
+    }),
   }));
   try {
     window.cyberslots.remoteQueueSync(entries);
@@ -5012,9 +5021,19 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   // Working…）。显式推送「派发消费」让手机端先补 pending 气泡——手动删除/编辑
   // 出队不发此信号，手机端据此精确区分，不会为删除补出幽灵气泡。
   try {
+    // 与 flushQueueSync 同口径：图片只给张数，文件引用路径供手机桥接气泡魔法贴切分。
+    const consumedAtts = next!.attachments ?? [];
+    const consumedImgN = consumedAtts.filter((p) => ATTACHMENT_IMAGE_RE.test(p)).length;
+    const consumedFileAtts = consumedAtts.filter((p) => !ATTACHMENT_IMAGE_RE.test(p));
     window.cyberslots.remoteQueueConsumed({
       sessionId,
-      item: { id: next!.id, text: next!.text, imageCount: next!.attachments?.length, goal: next!.goal || undefined },
+      item: {
+        id: next!.id,
+        text: next!.text,
+        imageCount: consumedImgN > 0 ? consumedImgN : undefined,
+        fileAttachments: consumedFileAtts.length > 0 ? consumedFileAtts : undefined,
+        goal: next!.goal || undefined,
+      },
     });
   } catch {
     /* 推送失败静默：空窗不补气泡，回显经 refetch 落账（旧行为） */
