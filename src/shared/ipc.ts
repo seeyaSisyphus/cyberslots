@@ -55,7 +55,7 @@ import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
+import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalOpenAsk, WebExternalOpenDecision, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
   // renderer → main (invoke/handle)
@@ -326,6 +326,8 @@ export const IPC = {
   webPasswordFill: 'web:password-fill',
   webPasswordSaveAsk: 'web:password-save-ask',
   webPasswordSaveAnswer: 'web:password-save-answer',
+  webExternalOpenAsk: 'web:external-open-ask',
+  webExternalOpenAnswer: 'web:external-open-answer',
   webPasswordList: 'web:password-list',
   webPasswordDelete: 'web:password-delete',
   webPasswordClear: 'web:password-clear',
@@ -1500,6 +1502,10 @@ export interface CyberSlotsApi {
   webPasswordSaveAnswer(requestId: string, decision: WebPasswordSaveDecision): Promise<void>;
   /** 订阅保存确认请求（捕获到新密码且需用户决策时主进程推送）。 */
   onWebPasswordSaveAsk(listener: (ask: WebPasswordSaveAsk) => void): () => void;
+  /** 「打开外部应用？」确认框答复（open/deny=仅本次；always-*=记忆 本对话×协议）。 */
+  webExternalOpenAnswer(requestId: string, decision: WebExternalOpenDecision): Promise<void>;
+  /** 订阅外部应用拉起确认请求（null = 主进程已了结，渲染层收弹窗）。 */
+  onWebExternalOpenAsk(listener: (ask: WebExternalOpenAsk | null) => void): () => void;
   /** 订阅调试数据增量推送（debugWatch 开启期间；network 按 id 合并）。 */
   onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[]; reset?: boolean }) => void): () => void;
   /** 订阅视图状态推送（main → renderer，按 sessionId 分桶全量）。 */

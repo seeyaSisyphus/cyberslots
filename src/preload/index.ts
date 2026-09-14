@@ -8,7 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CyberSlotsApi, DataDirMigrateProgress, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
-import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { WebAnnotationEvent, WebConsoleEntry, WebExternalOpenAsk, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
@@ -343,6 +343,12 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, ask: WebPasswordSaveAsk): void => listener(ask);
     ipcRenderer.on(IPC.webPasswordSaveAsk, wrapped);
     return () => ipcRenderer.removeListener(IPC.webPasswordSaveAsk, wrapped);
+  },
+  webExternalOpenAnswer: (requestId, decision) => ipcRenderer.invoke(IPC.webExternalOpenAnswer, { requestId, decision }),
+  onWebExternalOpenAsk: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, ask: WebExternalOpenAsk | null): void => listener(ask);
+    ipcRenderer.on(IPC.webExternalOpenAsk, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webExternalOpenAsk, wrapped);
   },
   onWebDebugEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[] }): void => listener(evt);

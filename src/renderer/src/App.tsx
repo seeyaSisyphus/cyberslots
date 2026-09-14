@@ -22,6 +22,7 @@ import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import GlobalSearchDialog from './components/GlobalSearchDialog';
 import TrustDialog from './components/TrustDialog';
 import WebPasswordSaveDialog from './components/WebPasswordSaveDialog';
+import WebExternalOpenDialog from './components/WebExternalOpenDialog';
 import WebSendConfirmDialog from './components/WebSendConfirmDialog';
 import WebAcceptCompareDialog from './components/WebAcceptCompareDialog';
 import WebExternalAnnotateDialog from './components/WebExternalAnnotateDialog';
@@ -338,6 +339,7 @@ export default function App(): JSX.Element {
       <AntigravityAccountDialog />
       <TrustDialog />
       {passwordAskPopped && <WebPasswordSaveDialog anchor="global" />}
+      <WebExternalOpenDialog />
       <WebSendConfirmDialog />
       <WebAcceptCompareDialog />
       <WebExternalAnnotateDialog />

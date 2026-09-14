@@ -71,6 +71,7 @@ import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { useWebPasswordStore } from './webPasswordStore';
+import { useWebExternalStore } from './webExternalStore';
 
 export interface SidebarFilter {
   sort: 'updated' | 'created';
@@ -757,6 +758,7 @@ let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
+let webExternalAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
@@ -1536,6 +1538,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     webPasswordAskUnsubscribe?.();
     webPasswordAskUnsubscribe = window.cyberslots.onWebPasswordSaveAsk((ask) => {
       useWebPasswordStore.getState().setPending(ask);
+    });
+    // 「打开外部应用？」：主进程拦截 openExternal 推送 → webExternalStore 自绘确认闸。
+    webExternalAskUnsubscribe?.();
+    webExternalAskUnsubscribe = window.cyberslots.onWebExternalOpenAsk((ask) => {
+      useWebExternalStore.getState().setPending(ask);
     });
     // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
     window.addEventListener('beforeunload', () => {
