@@ -27,6 +27,7 @@ import {
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { timeAgoLong } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -58,22 +59,6 @@ interface SelectableHitItem {
   snippet: string;
   msgKind?: string;
   meta: SessionMeta;
-}
-
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'just now';
-  if (diff < 3_600_000) {
-    const m = Math.floor(diff / 60_000);
-    return lang === 'zh' ? `${m} 分钟前` : `${m}m ago`;
-  }
-  if (diff < 86_400_000) {
-    const h = Math.floor(diff / 3_600_000);
-    return lang === 'zh' ? `${h} 小时前` : `${h}h ago`;
-  }
-  const d = Math.floor(diff / 86_400_000);
-  return lang === 'zh' ? `${d} 天前` : `${d}d ago`;
 }
 
 export default function GlobalSearchDialog({
@@ -477,7 +462,7 @@ export default function GlobalSearchDialog({
                         </span>
                       )}
                       <span className="w-[62px] shrink-0 text-right text-[11px] tabular-nums text-ink-faint">
-                        {timeAgo(meta.updatedAt)}
+                        {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
                       </span>
                       <div className="flex w-3.5 shrink-0 items-center justify-center">
                         <CornerDownLeft
@@ -541,7 +526,7 @@ export default function GlobalSearchDialog({
                     </div>
                     <div className="flex shrink-0 items-center gap-2 pl-2">
                       <span className="text-[10.5px] tabular-nums text-ink-faint">
-                        {timeAgo(meta.updatedAt)}
+                        {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
                       </span>
                       <span className="rounded-full bg-bg px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
                         {group.totalMatches} 处匹配

@@ -21,7 +21,7 @@ import { CollapsibleGroup } from '../CollapsibleGroup';
 import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
 import { Tip } from '../Tip';
-import { fmtElapsed } from '../MessageList';
+import { fmtElapsed } from '@shared/format';
 import {
   latestChipActivity,
   pitRolesForStage,

@@ -20,10 +20,7 @@ export interface ModelOption {
 }
 
 export const CODEX_FALLBACK_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
-// 思考深度档位刻意不本地化 —— 各处一律英文显示（产品决定，勿“规范化”回来）。
-const EFFORT_LABELS_EN: Record<string, string> = { minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Max', none: 'Off', off: 'Off', auto: 'Auto', thinking: 'Thinking' };
-/** Effort label (English-only by design); falls back to the raw effort id. */
-export const effortLabel = (ef: string): string => EFFORT_LABELS_EN[ef] ?? ef;
+// 思考档位标签统一由 @shared/format 的 effortLabel 提供（英文口径，刻意不本地化）。
 
 /** antigravity 静态模型清单（slug 取自 `agy models` 实测，见 headless-mode.md）。
  *  adapter 接受任意合法 slug；gemini flash slug 已含档位，claude 系支持 --effort。 */

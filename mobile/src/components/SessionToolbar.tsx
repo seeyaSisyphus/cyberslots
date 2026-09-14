@@ -12,6 +12,8 @@ import { MobileSelect } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
+import { effortLabel, fmtTokens } from '@shared/format';
+
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
  *  卡内提供主动压缩入口（桌面 ContextRing 同款能力）。 */
@@ -39,7 +41,6 @@ export function ContextRing({
   const CIRC = 2 * Math.PI * R;
   const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-faint)';
   const barColor = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--accent)';
-  const fmtTokens = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}K` : String(n));
 
   const startCompact = (): void => {
     if (compacting) return;
@@ -311,20 +312,6 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
       </div>
     </>
   );
-}
-
-const EFFORT_LABELS: Record<string, string> = {
-  off: 'Off',
-  low: 'Low',
-  medium: 'Medium',
-  high: 'High',
-  xhigh: 'Extra high',
-  max: 'Max',
-  auto: 'Auto',
-};
-
-function effortLabel(id: string): string {
-  return EFFORT_LABELS[id.toLowerCase()] ?? id;
 }
 
 function EffortSlider({ index, count, onSelect }: { index: number; count: number; onSelect: (i: number) => void }): JSX.Element {

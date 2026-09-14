@@ -20,6 +20,7 @@ import type {
   WorktreeMergePrecheck,
   WorktreeMergePrecheckEntry,
 } from '@shared/ipc';
+import { baseName } from '@shared/format';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import { useChatStore } from '../store/chatStore';
 import { isLastWorktreeRef } from '../workspaceContext';
@@ -29,7 +30,6 @@ import { BrandHero, BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
 import { Tip } from './Tip';
 
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 /** 文件清单展示截断（dirty/conflict/unresolved 都可能很长，面板只给样本）。 */
 const FILE_LIST_CAP = 20;
 

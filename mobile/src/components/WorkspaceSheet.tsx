@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { RemoteSessionWorkspaceUpdateResult, RemoteWorkspaceEntry, SafeSessionMeta } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
+import { baseName } from '@shared/format';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -23,7 +24,6 @@ import { useKeyboardInset } from '../hooks/useKeyboardInset';
 
 /** 与桌面 SessionWorkspaceDialog 同口径的路径比较键。 */
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 interface UpdateArgs {
   members?: string[];

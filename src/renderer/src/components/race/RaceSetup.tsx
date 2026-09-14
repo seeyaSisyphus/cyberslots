@@ -24,7 +24,8 @@ import { useChatStore, type DraftAttachment } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { Tip } from '../Tip';
-import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { effortLabel } from '@shared/format';
+import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 

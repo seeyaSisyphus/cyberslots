@@ -30,9 +30,9 @@ import { haptics } from '../services/haptics';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
+import { baseName } from '@shared/format';
 import { BrandHero } from './BrandHero';
 
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 /** 文件清单展示截断（dirty/conflict/unresolved 都可能很长，抽屉只给样本）。 */
 const FILE_LIST_CAP = 20;
 

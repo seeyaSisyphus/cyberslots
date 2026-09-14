@@ -22,7 +22,8 @@ import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, transla
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
-import { effortLabel, useRoleCatalogs } from './race/modelCatalogs';
+import { effortLabel, fmtBytes, fmtCtxWindow } from '@shared/format';
+import { useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
 import { useEscClose } from '../hooks/useEscClose';
 import { createPortal } from 'react-dom';
@@ -2677,13 +2678,6 @@ const STORAGE_CAT_KEYS: Record<StorageCategoryId, MsgKey> = {
 /** 堆叠条按序取色（分类数不定，循环使用品牌/语义色板）。 */
 const STORAGE_PALETTE = ['var(--accent)', 'var(--ok)', 'var(--warn)', 'var(--err)', 'var(--ink-soft)', 'var(--ink-faint)'];
 
-function fmtBytes(n: number): string {
-  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(1)} GB`;
-  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(1)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${n} B`;
-}
-
 /** 存储占用卡 — userData 分类占用一览 + 影子快照的孤儿清理 / 安全压缩。 */
 function StorageUsageCard(): JSX.Element {
   const t = useT();
@@ -4436,7 +4430,7 @@ function ModelVisibility({
                       >
                         <span className="min-w-0 flex-1 truncate text-ui">{m.label}</span>
                         {m.contextWindow ? (
-                          <span className="shrink-0 text-[11px] text-ink-faint">{fmtCtxK(m.contextWindow)}</span>
+                          <span className="shrink-0 text-[11px] text-ink-faint">{fmtCtxWindow(m.contextWindow)}</span>
                         ) : null}
                         {/* 眼睛常驻可见 — 隐藏/显示的可操作性一目了然，hover 提亮 */}
                         <span
@@ -4457,12 +4451,6 @@ function ModelVisibility({
       </div>
     </div>
   );
-}
-
-function fmtCtxK(n: number): string {
-  if (n >= 1_000_000) return `${n % 1_000_000 === 0 ? n / 1_000_000 : (n / 1_000_000).toFixed(1)}M`;
-  if (n >= 1000) return `${Math.round(n / 1000)}K`;
-  return String(n);
 }
 
 // ------------------------------------------------------------ notifications

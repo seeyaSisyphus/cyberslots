@@ -14,7 +14,7 @@ import type { UnifiedMessage } from '@shared/types';
 
 import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
-import { fmtElapsed } from '../MessageList';
+import { fmtClock, fmtElapsed } from '@shared/format';
 import FadeScroll from '../FadeScroll';
 
 export type RaceTrajectoryKind = 'user' | 'text' | 'thinking' | 'tool' | 'system' | 'turn_end';
@@ -148,14 +148,6 @@ const KIND_DOT_CLASS: Record<RaceTrajectoryKind, string> = {
   system: 'bg-warn',
   turn_end: 'bg-line',
 };
-
-function fmtClock(ms: number): string {
-  const d = new Date(ms);
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mm = String(d.getMinutes()).padStart(2, '0');
-  const ss = String(d.getSeconds()).padStart(2, '0');
-  return `${hh}:${mm}:${ss}`;
-}
 
 /** 时间条：事件点按时间比例投影到同一横轴。开始与结束重合时居中。 */
 function TimelineStrip({

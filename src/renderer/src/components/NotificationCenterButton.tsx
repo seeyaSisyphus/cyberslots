@@ -9,6 +9,7 @@ import { useRef, useState } from 'react';
 import { Bell, CheckCheck, Trash2 } from 'lucide-react';
 
 import type { NotificationCenterItem, NotificationKind } from '@shared/types';
+import { timeAgoHuman } from '@shared/format';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { useNotificationStore } from '../store/notificationStore';
@@ -23,14 +24,6 @@ const KIND_KEY: Record<NotificationKind, Parameters<TFunc>[0]> = {
   goal: 'notifKindGoal',
   cron: 'notifKindCron',
 };
-
-function timeAgo(ts: number, t: TFunc): string {
-  const diff = Date.now() - ts;
-  if (diff < 10_000) return t('justNow');
-  if (diff < 60_000) return t('timeSecsAgo', { n: Math.floor(diff / 1000) });
-  if (diff < 3_600_000) return t('timeMinsAgo', { n: Math.floor(diff / 60_000) });
-  return t('timeHoursAgo', { n: Math.floor(diff / 3_600_000) });
-}
 
 export default function NotificationCenterButton(): JSX.Element {
   const t = useT();
@@ -125,7 +118,7 @@ export default function NotificationCenterButton(): JSX.Element {
                         {t(KIND_KEY[item.kind])}
                       </span>
                       <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">
-                        {timeAgo(item.createdAt, t)}
+                        {timeAgoHuman(item.createdAt, t)}
                       </span>
                     </span>
                     <span className="w-full text-[12px] font-medium leading-[16px] text-ink">{item.title}</span>

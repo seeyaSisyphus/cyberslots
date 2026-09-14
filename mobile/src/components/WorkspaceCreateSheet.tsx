@@ -15,6 +15,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { RemoteWorkspaceCreateResult, RemoteWorkspaceEntry } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
+import { baseName } from '@shared/format';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { Sheet } from './Sheet';
@@ -25,7 +26,6 @@ import { haptics } from '../services/haptics';
 
 /** 跨平台目录比较键：去尾斜杠 + 正斜杠 + 小写（与 WorkspaceSheet 同口径）。 */
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 /** 两个目录相同或互相嵌套（任一方包含另一方）时不能共存于同一工作区。 */
 function nestedOrSame(a: string, b: string): boolean {

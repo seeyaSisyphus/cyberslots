@@ -23,8 +23,7 @@ import { useChatStore } from '../../store/chatStore';
 import { EngineIcon } from '../EngineIcon';
 import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
-import { fmtElapsed } from '../MessageList';
-import { fmtCost } from '../UsageQuota';
+import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
 
 export type RaceChipStatus = 'running' | 'finished' | 'stopped' | 'waiting' | 'done';
 
@@ -288,13 +287,6 @@ function RacePitChip({
       <span className="race-pit-activity">{activity ?? (status === 'waiting' ? t('racePitNoActivity') : '')}</span>
     </button>
   );
-}
-
-/** token 紧凑展示（与赛后统计卡同语感）。 */
-function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
 }
 
 /** 阶段计时：live 时每秒走针；回看只读不续跑计时。 */

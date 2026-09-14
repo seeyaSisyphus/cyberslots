@@ -13,6 +13,7 @@ import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
 import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper } from '../components/sessionTree';
+import { baseName } from '@shared/format';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
@@ -160,13 +161,6 @@ export function statusRank(s: SessionSummary, dispatching = false): number {
     default:
       return 3;
   }
-}
-
-/** 路径基名（与 SessionCard 同口径；Windows 反斜杠 / POSIX 斜杠通吃）。 */
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
 }
 
 /** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。

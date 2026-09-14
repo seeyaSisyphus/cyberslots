@@ -13,24 +13,7 @@ import type { RaceGroup, RaceStageStats } from '@shared/race';
 import { raceStageKey, useT } from '../../i18n';
 import { RACE_WORK_STAGES } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
-import { fmtCost } from '../UsageQuota';
-
-/** 毫秒 → 人话时长（1h 02m / 4m 32s / 45s）。 */
-function fmtDuration(ms: number): string {
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h ${String(m % 60).padStart(2, '0')}m`;
-}
-
-/** token 数紧凑展示（1.2k / 3.4M）。 */
-function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
-}
+import { fmtCost, fmtDurationPadded, fmtTokens } from '@shared/format';
 
 export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Element | null {
   const t = useT();
@@ -59,7 +42,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
       <div className="mb-2 flex items-baseline gap-3 text-[13px] font-semibold text-ink">
         {t('raceStatsTitle')}
         <span className="font-mono text-[11px] font-normal text-ink-soft">
-          {t('raceStatsTotalTime')} {fmtDuration(total.durationMs)} · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
+          {t('raceStatsTotalTime')} {fmtDurationPadded(total.durationMs)} · {t('raceStatsTotalToken')} {fmtTokens(total.inputTokens + total.outputTokens)}
           （↑{fmtTokens(total.inputTokens)} / ↓{fmtTokens(total.outputTokens)}）· {t('raceStatsCost')} {fmtCost(total.costUsd ?? 0, currency, cnyRate)}
         </span>
       </div>
@@ -80,7 +63,7 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
           {rows.map(([stage, s]) => (
             <tr key={stage} className="border-t border-line/60">
               <td className="py-1 font-sans text-ink">{t(raceStageKey(stage))}</td>
-              <td className="py-1 text-right">{fmtDuration(s.durationMs)}</td>
+              <td className="py-1 text-right">{fmtDurationPadded(s.durationMs)}</td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens + s.outputTokens)}</td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens)}</td>
               <td className="py-1 text-right">{fmtTokens(s.cachedTokens ?? 0)}</td>

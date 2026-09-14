@@ -273,4 +273,20 @@ describe('SearchSheet 移动端全局搜索抽屉', () => {
       expect(btn.className).not.toContain('rounded-full');
     });
   });
+
+  it('相对时间跟随 locale：zh 显示「刚刚」、en 显示 now（原硬编码中文的 i18n 修正）', async () => {
+    const onClose = vi.fn();
+    const onSelect = vi.fn();
+
+    useI18nStore.setState({ locale: 'zh' });
+    const zh = await mount(<SearchSheet open onClose={onClose} onSelectSession={onSelect} />);
+    expect(zh.container.textContent).toContain('刚刚');
+
+    await act(async () => {
+      useI18nStore.setState({ locale: 'en' });
+    });
+    const en = await mount(<SearchSheet open onClose={onClose} onSelectSession={onSelect} />);
+    expect(en.container.textContent).toContain('now');
+    expect(en.container.textContent).not.toContain('刚刚');
+  });
 });

@@ -2170,10 +2170,6 @@ function displaySummary(raw: unknown): string {
   return kind;
 }
 
-function fmtTokens(n: number): string {
-  return n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n);
-}
-
 /** 缓冲区末尾的最后一行非空文本（子代理卡进度行）。 */
 function lastLine(buf: string): string {
   const lines = buf.split(/\r?\n/);

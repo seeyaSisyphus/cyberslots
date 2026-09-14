@@ -41,6 +41,7 @@ import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } f
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { timeAgo } from '@shared/format';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
@@ -1494,7 +1495,9 @@ function SessionRow({
 /** 行尾状态指示（取代左侧小图标）：spinner=运行 / 金点=未读 /
  *  黄问号=等回答 / 红叹号=报错；空闲与引擎启动中显示相对时间（启动中不显示图标防误判未读）。会话自身空闲且名下
  *  有赛马时兜底提示赛马状态：黄问号=赛马等处理（待决策/定稿/恢复），
- *  spinner=赛马进行中。 */
+ *  spinner=赛马进行中。
+ *
+ *  空闲/启动中行的相对时间非响应式读语言（settings 变更重渲染侧栏即刷新）。 */
 export function RowIndicator({ meta, raceHint, dispatching }: {
   meta: SessionMeta;
   raceHint: 'awaiting' | 'running' | null;
@@ -1516,7 +1519,7 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
     case 'running':
       return slot(<BrandSpinner size={15} className="text-[var(--brand-star)]" />);
     case 'starting':
-      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt)}</span>;
+      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
     case 'awaiting':
       // 黄色醒目 — 需要用户行动（授权/回答），不能淹没在灰色里。
       return slot(<CircleHelp size={14} className="animate-pulse text-warn" />);
@@ -1556,7 +1559,7 @@ export function RowIndicator({ meta, raceHint, dispatching }: {
             {slot(<span className="h-2 w-2 rounded-full bg-accent" />)}
           </Tip>
         );
-      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt)}</span>;
+      return <span className="text-right text-[10px] tabular-nums text-ink-faint whitespace-nowrap">{timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}</span>;
   }
 }
 
@@ -1785,14 +1788,4 @@ function SubMenu({ icon, label, align = 'top', children }: {
       )}
     </div>
   );
-}
-
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  // 非响应式读语言：语言切换会重渲染侧栏（settings 订阅），相对时间随之刷新。
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
 }

@@ -27,7 +27,7 @@ import { useT } from '../../i18n';
 import { sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
-import { fmtShort } from '../UsageQuota';
+import { fmtShort, timeAgo } from '@shared/format';
 import { Tip } from '../Tip';
 
 // ------------------------------------------------------------- helpers
@@ -47,16 +47,6 @@ export function findPendingRequest(
 /** 默认批准项：第一个 allow 类选项（键盘流 a 键与卡面主按钮共用）。 */
 export function defaultAllowOption(req: Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>): string | undefined {
   return (req.options.find((o) => o.kind.startsWith('allow')) ?? req.options[0])?.optionId;
-}
-
-function timeAgo(ts: number, lang: 'zh' | 'en'): string {
-  const diff = Date.now() - ts;
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'now';
-  const m = Math.floor(diff / 60_000);
-  if (m < 60) return `${m}m`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h`;
-  return `${Math.floor(h / 24)}d`;
 }
 
 /** done 列成果摘要：最后一段正文的首两行。 */

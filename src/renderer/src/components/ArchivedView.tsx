@@ -34,6 +34,7 @@ import {
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
+import { timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
@@ -1519,7 +1520,10 @@ function ArchivedRow({
               {result.totalMatches}
             </span>
           )}
-          <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">{timeAgo(meta.updatedAt)}</span>
+          {/* 非响应式读语言：本视图随 settings 变更重渲染，相对时间随之刷新。 */}
+          <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">
+            {timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
+          </span>
           {!batchMode && (
             <>
               <Tip content={t('unarchive')}>
@@ -1631,16 +1635,6 @@ function SearchModeButton({
 function formatCutoff(ts: number): string {
   const lang = useChatStore.getState().settings?.language ?? 'zh';
   return new Date(ts).toLocaleString(lang === 'zh' ? 'zh-CN' : 'en-US');
-}
-
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  // 非响应式读语言：本视图随 settings 变更重渲染，相对时间随之刷新。
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
 }
 
 /** 关键词高亮渲染组件（与 GlobalSearchDialog 同款微光强调）。 */

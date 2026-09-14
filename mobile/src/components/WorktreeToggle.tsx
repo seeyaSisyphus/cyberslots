@@ -7,16 +7,10 @@
 
 import { GitBranch } from 'lucide-react';
 
+import { baseName } from '@shared/format';
 import { useI18nStore, useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
-
-/** 路径基名（Windows 反斜杠 / POSIX 斜杠通吃；去尾分隔符）。 */
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
-}
 
 export function WorktreeToggle({
   checked,

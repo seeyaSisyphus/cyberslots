@@ -19,7 +19,8 @@ import { useRaceStore } from '../../store/raceStore';
 import { useChatStore } from '../../store/chatStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { Tip } from '../Tip';
-import { effortLabel, maxEffort, useRoleCatalogs } from './modelCatalogs';
+import { effortLabel } from '@shared/format';
+import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 
 type TuneRole = RacerRole | 'judge';

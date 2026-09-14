@@ -15,45 +15,8 @@ import type { RemoteMessage, SessionUsageCost } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
+import { fmtCost, fmtDurationUsage, fmtInt, fmtShort } from '@shared/format';
 import { useT, useI18nStore } from '../i18n';
-
-// -------------------------------------------------------------- 格式化工具
-
-function fmtInt(n: number): string {
-  return Math.round(n).toLocaleString('en-US');
-}
-
-/** 大数短格式：zh 用 万/亿，en 用 k/M/B。 */
-function fmtShort(n: number, lang: string): string {
-  if (lang === 'zh') {
-    if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
-    if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
-  }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
-}
-
-function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
-  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
-  const v = currency === 'cny' ? usd * rate : usd;
-  const sym = currency === 'cny' ? '¥' : '$';
-  const eps = currency === 'cny' ? 0.07 : 0.01;
-  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
-  if (v >= eps) return `${sym}${v.toFixed(2)}`;
-  return `<${sym}${eps.toFixed(2)}`;
-}
-
-function fmtDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '0s';
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  const sec = s % 60;
-  return sec > 0 ? `${m}m ${sec}s` : `${m}m`;
-}
 
 // -------------------------------------------------------------- 消息汇总计算
 
@@ -361,10 +324,10 @@ export function SessionUsageSheet({
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between">
                   <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
-                    {fmtDuration(summary.llmMs)}
+                    {fmtDurationUsage(summary.llmMs)}
                   </span>
                   <span className="text-[10.5px] text-ink-faint">
-                    总 {fmtDuration(summary.durationMs)}
+                    总 {fmtDurationUsage(summary.durationMs)}
                   </span>
                 </div>
               </div>
@@ -383,7 +346,7 @@ export function SessionUsageSheet({
                     {summary.toolCallsCount} <span className="text-[11px] font-normal text-ink-faint">次</span>
                   </span>
                   <span className="text-[10.5px] font-mono text-ink-faint tabular-nums">
-                    {fmtDuration(summary.toolMs)}
+                    {fmtDurationUsage(summary.toolMs)}
                   </span>
                 </div>
               </div>

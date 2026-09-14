@@ -11,6 +11,7 @@ import { Tip } from './Tip';
 
 
 import type { AgyActiveQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
+import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
@@ -23,58 +24,6 @@ export const QUOTA_LABELS: Record<QuotaProviderId, string> = {
 };
 
 // -------------------------------------------------------------- helpers
-
-export function fmtInt(n: number): string {
-  return n.toLocaleString('en-US');
-}
-
-/** 大数短格式：zh 用 万/亿，en 用 k/M/B。 */
-export function fmtShort(n: number, lang: 'zh' | 'en'): string {
-  if (lang === 'zh') {
-    if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
-    if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
-  }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
-}
-
-function fmtMoney(v: number, sym: string, eps: number): string {
-  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
-  if (v >= eps) return `${sym}${v.toFixed(2)}`;
-  return `<${sym}${eps.toFixed(2)}`;
-}
-
-/** 估算费用格式：costUsd 汇总值按显示币种折算（CNY 显示时按汇率换算）。
- *  USD: $1,234 / $12.34 / $0.05 / <$0.01；CNY: ¥8,856 / ¥88.56 / ¥0.36 / <¥0.07。 */
-export function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
-  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
-  const v = currency === 'cny' ? usd * rate : usd;
-  const sym = currency === 'cny' ? '¥' : '$';
-  const eps = currency === 'cny' ? 0.07 : 0.01; // 极小额阈值（CNY 按汇率放大）
-  return fmtMoney(v, sym, eps);
-}
-
-/** 原币金额格式（单条回答费用用）：¥/CNY 与 $/USD 都精确到 0.01。
- *  USD: $1,234 / $0.05 / <$0.01；CNY: ¥8,856 / ¥0.36 / <¥0.01。 */
-export function fmtCostNative(value: number, currency: 'usd' | 'cny'): string {
-  if (!Number.isFinite(value) || value <= 0) return currency === 'cny' ? '¥0' : '$0';
-  return fmtMoney(value, currency === 'cny' ? '¥' : '$', 0.01);
-}
-
-/** 重置倒计时（cc-switch 同款）：>24h 显示 Nd Nh，否则 Nh Nm / Nm。 */
-function countdown(resetsAt?: number): string | null {
-  if (!resetsAt) return null;
-  const diff = resetsAt - Date.now();
-  if (diff <= 0) return null;
-  const hours = Math.floor(diff / 3_600_000);
-  const minutes = Math.floor((diff % 3_600_000) / 60_000);
-  if (hours > 24) return `${Math.floor(hours / 24)}d${hours % 24}h`;
-  if (hours > 0) return `${hours}h${minutes}m`;
-  return `${minutes}m`;
-}
 
 /** 已用百分比 → 颜色（离上限越近越警示）。 */
 function utilColor(u: number): string {

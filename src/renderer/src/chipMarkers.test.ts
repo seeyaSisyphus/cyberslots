@@ -11,7 +11,8 @@ import { describe, expect, it } from 'vitest';
 import type { ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
 import type { MsgKey } from './i18n';
 
-import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, escapeHtml, splitChipMarkers } from './chipMarkers';
+import { escapeHtml } from '@shared/text';
+import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, splitChipMarkers } from './chipMarkers';
 
 /** 与 i18n selLineCount（'{n} 行'）同格式的假 t。 */
 const t = (key: MsgKey, params?: Record<string, string | number>): string =>

@@ -3,13 +3,15 @@
  *  总计行（总用时 / ↑下行 token / 估算费用）+ 逐阶段明细行。
  *  口径：kimi 会话无真实 token 上报不计入（与「用量」页同口径）；
  *  费用为官方名义价折算 USD 的估算值，未匹配费率的回合不计入；
- *  展示币种随 settings.displayCurrency / cnyRate 折算（与用量页同口径）。
+ *  展示币种随 settings.displayCurrency / cnyRate 折算（与用量页同口径）；
+ *  时长 / token / 费用格式化消费 @shared/format 真源，端内不再自持副本。
  */
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
 import type { RemoteRaceGroup, RemoteRaceStageStats } from '../rpc/protocol';
+import { fmtCost, fmtDurationPadded, fmtTokens } from '@shared/format';
 
 const ORDER = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const;
 
@@ -21,34 +23,6 @@ const STAGE_KEY: Record<(typeof ORDER)[number], MobileMsgKey> = {
   auditing: 'raceStageAuditing',
   repairing: 'raceStageRepairing',
 };
-
-/** 毫秒 → 人话时长（1h 02m / 4m 32s / 45s），与桌面同口径。 */
-function fmtDuration(ms: number): string {
-  const s = Math.round(ms / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m ${String(s % 60).padStart(2, '0')}s`;
-  const h = Math.floor(m / 60);
-  return `${h}h ${String(m % 60).padStart(2, '0')}m`;
-}
-
-/** token 数紧凑展示（1.2k / 3.4M）。 */
-function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
-}
-
-/** 估算费用格式：与 SessionUsageSheet / UsageStatsTab 同款（CNY 显示时按汇率折算）。 */
-function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
-  if (!Number.isFinite(usd) || usd <= 0) return currency === 'cny' ? '¥0' : '$0';
-  const v = currency === 'cny' ? usd * rate : usd;
-  const sym = currency === 'cny' ? '¥' : '$';
-  const eps = currency === 'cny' ? 0.07 : 0.01;
-  if (v >= 1000) return `${sym}${Math.round(v).toLocaleString('en-US')}`;
-  if (v >= eps) return `${sym}${v.toFixed(2)}`;
-  return `<${sym}${eps.toFixed(2)}`;
-}
 
 export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.Element | null {
   const t = useT();
@@ -99,7 +73,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
               {stage === 'planning' && hasRacerC ? t('raceStagePlanningThree') : t(STAGE_KEY[stage])}
             </span>
             <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
-              {fmtDuration(s.durationMs)}
+              {fmtDurationPadded(s.durationMs)}
             </span>
             <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft whitespace-nowrap">
               {fmtTokens(s.inputTokens)}
@@ -123,7 +97,7 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
           {t('raceStatsTotal')}
         </span>
         <span className="text-right font-mono text-[11px] tabular-nums text-ink whitespace-nowrap">
-          {fmtDuration(total.durationMs)}
+          {fmtDurationPadded(total.durationMs)}
         </span>
         <span className="text-right font-mono text-[11px] tabular-nums text-accent whitespace-nowrap">
           {fmtTokens(total.inputTokens)}

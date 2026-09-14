@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
 
+import { baseName, timeAgo } from '@shared/format';
 import { arrangeSessions, filterCollapsedBranches } from '../sessionTree';
 
 import type { SessionSummary } from '../../rpc/protocol';
@@ -21,22 +22,6 @@ import { haptics } from '../../services/haptics';
 import { Sheet } from '../Sheet';
 import { EngineIcon } from '../EngineIcon';
 import { Segmented } from '../Segmented';
-
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
-}
-
-/** 相对时间短格式（与 CronSheet timeAgo 同口径：刚刚 / Nm / Nh / Nd）。 */
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const isZh = useI18nStore.getState().locale === 'zh';
-  if (diff < 60_000) return isZh ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
-}
 
 type TimeField = 'created' | 'updated';
 type TimeRange = 'all' | 'today' | 'd3' | 'd7' | 'd30';
@@ -401,7 +386,7 @@ export function SessionPickerSheet({
 
                           {/* 时间 */}
                           <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
-                            {timeAgo(tsOf(m, timeField))}
+                            {timeAgo(tsOf(m, timeField), useI18nStore.getState().locale)}
                           </span>
                         </div>
                       );
