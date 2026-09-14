@@ -15,6 +15,7 @@ import type {
   UnifiedMessage,
 } from '@shared/types';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
+import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import type {
   PublicSettings,
@@ -165,13 +166,19 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   };
 }
 
-/** UnifiedMessage → 手机可渲染投影：剥附件/选区/webDebugCard 与工具正文；
+/** UnifiedMessage → 手机可渲染投影：剥附件本体/选区/webDebugCard 与工具正文（图片
+ *  只给张数；文件引用路径以 fileAttachments 保留，供手机端魔法贴气泡切分渲染）；
  *  raceResult 以精简投影保留（赛马结果卡手机端同构呈现）。 */
 export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
   const out: RemoteMessage[] = [];
   for (const raw of msgs) {
     switch (raw.kind) {
-      case 'user':
+      case 'user': {
+        // 附件本体不外发（体积大）；图片只给张数渲染 📷 徽标，文件引用路径
+        // （本地路径，手机端 fs.* 同边界可见）保留供魔法贴切分。
+        const atts = raw.attachments ?? [];
+        const imgN = atts.filter((p) => FILE_CHIP_IMAGE_RE.test(p)).length;
+        const fileAtts = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p));
         out.push({
           kind: 'user',
           id: raw.id,
@@ -180,13 +187,12 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           createdAt: raw.createdAt,
           steer: raw.steer,
           sentAsGoal: raw.sentAsGoal,
-          // 附件本体不外发（体积大且含本地路径）；只给图片张数供手机端渲染 📷 徽标。
-          imageCount: (raw.attachments ?? []).some((p) => /\.(png|jpe?g|webp|gif)$/i.test(p))
-            ? (raw.attachments ?? []).filter((p) => /\.(png|jpe?g|webp|gif)$/i.test(p)).length
-            : undefined,
+          imageCount: imgN > 0 ? imgN : undefined,
+          fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
           raceResult: raw.raceResult,
         });
         break;
+      }
       case 'text':
         out.push({
           kind: 'text',

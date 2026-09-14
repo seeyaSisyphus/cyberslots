@@ -24,7 +24,7 @@
  *     消息里的成堆 HTML 预览拖垮内存。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Download, Globe, RotateCw } from 'lucide-react';
+import { Code2, Download, Globe, Maximize2, RotateCw } from 'lucide-react';
 
 import {
   HTML_PREVIEW_LIMITS,
@@ -40,6 +40,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
 import type { PublicSettings } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
+import HtmlPreviewZoom from './HtmlPreviewZoom';
 import { probeSandboxEnforced } from './htmlPreviewSandbox';
 
 /** iframe → 父窗口的量高协议标记（与 shared runtime 里的 SOURCE 常量逐字一致）。 */
@@ -123,6 +124,7 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
   const [loadedDoc, setLoadedDoc] = useState('');
   const [stalled, setStalled] = useState(false);
   const [liveHtml, setLiveHtml] = useState<string | null>(null);
+  const [zoomOpen, setZoomOpen] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -286,7 +288,16 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
   const showSource = (e: React.MouseEvent): void => {
     e.stopPropagation();
     haptics.impact('light');
+    // 切源码会整块换成代码块，弹窗必须先收掉（否则残留在 body 上）
+    setZoomOpen(false);
     onShowSource();
+  };
+
+  /** 打开「放大查看」弹窗（卡片头部图标 / 帧区浮动图标 / 点击放大层三处共用）。 */
+  const openZoom = (e: React.MouseEvent): void => {
+    e.stopPropagation();
+    haptics.impact('light');
+    setZoomOpen(true);
   };
 
   const refresh = (e: React.MouseEvent): void => {
@@ -312,9 +323,8 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
     setAllowExternal((v) => !v);
   };
 
-  const saveFile = (e: React.MouseEvent): void => {
-    e.stopPropagation();
-    haptics.impact('light');
+  /** 导出完整 HTML：卡片工具条与放大弹窗共用同一实现（弹窗不传事件）。 */
+  const exportHtml = (): void => {
     void (async () => {
       try {
         const filename = suggestHtmlFilename(rawText, info, 'html-preview');
@@ -349,6 +359,12 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
     })();
   };
 
+  const saveFile = (e: React.MouseEvent): void => {
+    e.stopPropagation();
+    haptics.impact('light');
+    exportHtml();
+  };
+
   const onFrameLoad = (): void => {
     setLoadedDoc(liveHtml ?? '');
     setStalled(false);
@@ -361,6 +377,12 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
   const framePx = Math.round(
     Math.max(HTML_PREVIEW_LIMITS.minHeightPx, Math.min(HTML_PREVIEW_LIMITS.maxHeightPx, frameHeight)),
   );
+  // 放大入口：文档已生成且未超限才给（超限/未生成时没有可看的文档）
+  const canZoom = liveHtml !== null && !blockedBySize;
+  // 点击放大层：帧内没有可交互脚本时（无脚本 / 流式半截 / 沙箱降级）才铺满帧区，
+  // 含脚本的收尾文档保留帧内交互，改由右下角浮动按钮进放大。
+  const tapToZoom = !info.needs.inlineScripts || streaming || (probed && !sandboxOk);
+  const zoomInteractive = info.needs.inlineScripts && !streaming && sandboxOk;
   const notice = probed && !sandboxOk
     ? t('htmlPreviewStaticNotice')
     : stalled
@@ -377,66 +399,39 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
   };
 
   return (
-    <div className="md-code-block" ref={containerRef}>
-      <div
-        className="flex items-center gap-2 rounded-t-lg border border-b-0 px-3 py-1"
-        style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
-      >
-        <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-          {kindLabel}
-          {streaming ? ' · ' + t('htmlPreviewGenerating') : ''}
-          {showBlockedExternal ? ' · ' + t('htmlPreviewBlockedExternal', { n: info.needs.externalRefs }) : ''}
-        </span>
-        <button
-          type="button"
-          onClick={showSource}
-          title={t('htmlPreviewShowSource')}
-          aria-label={t('htmlPreviewShowSource')}
-          className={ICON_BTN}
-          style={{ color: 'var(--ink-faint)' }}
+    <>
+      <div className="md-code-block" ref={containerRef}>
+        <div
+          className="flex items-center gap-2 rounded-t-lg border border-b-0 px-3 py-1"
+          style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
         >
-          <Code2 size={12} />
-        </button>
-        <button
-          type="button"
-          onClick={refresh}
-          title={t('htmlPreviewRefresh')}
-          aria-label={t('htmlPreviewRefresh')}
-          className={ICON_BTN}
-          style={{ color: 'var(--ink-faint)' }}
-        >
-          <RotateCw size={12} />
-        </button>
-        {info.needs.externalRefs > 0 && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4" style={{ color: 'var(--ink-faint)' }}>
+            {kindLabel}
+            {streaming ? ' · ' + t('htmlPreviewGenerating') : ''}
+            {showBlockedExternal ? ' · ' + t('htmlPreviewBlockedExternal', { n: info.needs.externalRefs }) : ''}
+          </span>
+          {canZoom ? (
+            <button
+              type="button"
+              onClick={openZoom}
+              title={t('htmlPreviewZoomOpen')}
+              aria-label={t('htmlPreviewZoomOpen')}
+              className={ICON_BTN}
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              <Maximize2 size={12} />
+            </button>
+          ) : null}
           <button
             type="button"
-            onClick={toggleExternal}
-            title={t('htmlPreviewAllowExternal')}
-            aria-label={t('htmlPreviewAllowExternal')}
+            onClick={showSource}
+            title={t('htmlPreviewShowSource')}
+            aria-label={t('htmlPreviewShowSource')}
             className={ICON_BTN}
-            style={{ color: allowExternal ? 'var(--accent)' : 'var(--ink-faint)' }}
+            style={{ color: 'var(--ink-faint)' }}
           >
-            <Globe size={12} />
+            <Code2 size={12} />
           </button>
-        )}
-        <button
-          type="button"
-          onClick={saveFile}
-          title={t('htmlPreviewSave')}
-          aria-label={t('htmlPreviewSave')}
-          className={ICON_BTN}
-          style={{ color: 'var(--ink-faint)' }}
-        >
-          <Download size={12} />
-        </button>
-      </div>
-
-      {blockedBySize || !target ? (
-        <div
-          className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-center text-[11px] leading-4"
-          style={{ ...panelStyle, minHeight: HTML_PREVIEW_LIMITS.minHeightPx + 'px' }}
-        >
-          <span>{tooLargeLive ? t('htmlPreviewTooLarge') : t('htmlPreviewFailed')}</span>
           <button
             type="button"
             onClick={refresh}
@@ -447,43 +442,126 @@ export default function MdHtmlPreview({ rawText, info, streaming, onShowSource }
           >
             <RotateCw size={12} />
           </button>
+          {info.needs.externalRefs > 0 && (
+            <button
+              type="button"
+              onClick={toggleExternal}
+              title={t('htmlPreviewAllowExternal')}
+              aria-label={t('htmlPreviewAllowExternal')}
+              className={ICON_BTN}
+              style={{ color: allowExternal ? 'var(--accent)' : 'var(--ink-faint)' }}
+            >
+              <Globe size={12} />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={saveFile}
+            title={t('htmlPreviewSave')}
+            aria-label={t('htmlPreviewSave')}
+            className={ICON_BTN}
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            <Download size={12} />
+          </button>
         </div>
-      ) : !visible || liveHtml === null ? (
-        <div
-          className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-[11px] leading-4"
-          style={{ ...panelStyle, minHeight: HTML_PREVIEW_LIMITS.minHeightPx + 'px' }}
-        >
-          <BrandSpinner size={14} color="var(--accent)" />
-          <span>{t('loading')}</span>
-        </div>
-      ) : (
-        <>
-          <iframe
-            key={rev}
-            ref={iframeRef}
-            title={kindLabel}
-            sandbox="allow-scripts"
-            srcDoc={liveHtml}
-            referrerPolicy="no-referrer"
-            allow=""
-            onLoad={onFrameLoad}
-            style={{
-              display: 'block',
-              width: '100%',
-              height: framePx + 'px',
-              border: '1px solid var(--line)',
-              borderTop: 'none',
-              borderRadius: notice ? '0' : '0 0 8px 8px',
-              background: theme.background ?? 'transparent',
-            }}
-          />
-          {notice ? (
-            <div className="flex items-start gap-2 px-3 py-1 text-[11px] leading-4" style={panelStyle}>
-              <span className="min-w-0 flex-1 break-words">{notice}</span>
+
+        {blockedBySize || !target ? (
+          <div
+            className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-center text-[11px] leading-4"
+            style={{ ...panelStyle, minHeight: HTML_PREVIEW_LIMITS.minHeightPx + 'px' }}
+          >
+            <span>{tooLargeLive ? t('htmlPreviewTooLarge') : t('htmlPreviewFailed')}</span>
+            <button
+              type="button"
+              onClick={refresh}
+              title={t('htmlPreviewRefresh')}
+              aria-label={t('htmlPreviewRefresh')}
+              className={ICON_BTN}
+              style={{ color: 'var(--ink-faint)' }}
+            >
+              <RotateCw size={12} />
+            </button>
+          </div>
+        ) : !visible || liveHtml === null ? (
+          <div
+            className="flex flex-col items-center justify-center gap-1.5 px-3 py-4 text-[11px] leading-4"
+            style={{ ...panelStyle, minHeight: HTML_PREVIEW_LIMITS.minHeightPx + 'px' }}
+          >
+            <BrandSpinner size={14} color="var(--accent)" />
+            <span>{t('loading')}</span>
+          </div>
+        ) : (
+          <>
+            <div className="relative">
+              <iframe
+                key={rev}
+                ref={iframeRef}
+                title={kindLabel}
+                sandbox="allow-scripts"
+                srcDoc={liveHtml}
+                referrerPolicy="no-referrer"
+                allow=""
+                onLoad={onFrameLoad}
+                style={{
+                  display: 'block',
+                  width: '100%',
+                  height: framePx + 'px',
+                  border: '1px solid var(--line)',
+                  borderTop: 'none',
+                  borderRadius: notice ? '0' : '0 0 8px 8px',
+                  background: theme.background ?? 'transparent',
+                }}
+              />
+              {tapToZoom && canZoom ? (
+                <button
+                  type="button"
+                  onClick={openZoom}
+                  title={t('htmlPreviewTapToZoom')}
+                  aria-label={t('htmlPreviewTapToZoom')}
+                  className="absolute inset-0 h-full w-full"
+                  style={{ background: 'transparent', border: 'none', touchAction: 'pan-y' }}
+                />
+              ) : null}
+              {canZoom ? (
+                <button
+                  type="button"
+                  onClick={openZoom}
+                  title={t('htmlPreviewZoomOpen')}
+                  aria-label={t('htmlPreviewZoomOpen')}
+                  className="absolute flex items-center justify-center rounded-md transition active:scale-95"
+                  style={{
+                    right: 8,
+                    bottom: 8,
+                    width: 28,
+                    height: 28,
+                    border: 'none',
+                    background: 'rgba(0,0,0,0.42)',
+                    color: '#fff',
+                    backdropFilter: 'blur(6px)',
+                  }}
+                >
+                  <Maximize2 size={14} />
+                </button>
+              ) : null}
             </div>
-          ) : null}
-        </>
-      )}
-    </div>
+            {notice ? (
+              <div className="flex items-start gap-2 px-3 py-1 text-[11px] leading-4" style={panelStyle}>
+                <span className="min-w-0 flex-1 break-words">{notice}</span>
+              </div>
+            ) : null}
+          </>
+        )}
+      </div>
+      {zoomOpen && liveHtml ? (
+        <HtmlPreviewZoom
+          html={liveHtml}
+          title={kindLabel}
+          interactiveDoc={zoomInteractive}
+          onClose={() => setZoomOpen(false)}
+          onSave={exportHtml}
+        />
+      ) : null}
+    </>
   );
 }

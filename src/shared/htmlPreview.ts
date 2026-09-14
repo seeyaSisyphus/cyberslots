@@ -314,12 +314,14 @@ function runtimeScript(nonce: string, nonceAttr: boolean): string {
   const attr = nonceAttr ? ' nonce="' + nonce + '"' : '';
   const lines = [
     '<script' + attr + '>(function(){',
-    'var SOURCE="cs-preview";var MAX=' + String(HTML_PREVIEW_LIMITS.maxHeightPx) + ';',
+    // 上报真实高度（卡片自己做显示夹紧；「放大查看」弹窗需要完整高度做平移画布），
+    // 仅保留 30000px 病态兜底，防止构造出的无限高文档把父层尺寸打爆。
+    'var SOURCE="cs-preview";var CAP=' + String(30000) + ';',
     'function post(msg){try{parent.postMessage(msg,"*");}catch(e){}}',
     'function calc(){try{var d=document;if(!d)return 0;',
     'var b=d.body;var e=d.documentElement;',
     'var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,e?e.scrollHeight:0,e?e.offsetHeight:0);',
-    'if(!h||h<0)h=0;if(h>MAX)h=MAX;return h;}catch(e){return 0;}}',
+    'if(!h||h<0)h=0;if(h>CAP)h=CAP;return h;}catch(e){return 0;}}',
     'function report(){try{post({source:SOURCE,type:"height",height:calc()});}catch(e){}}',
     'try{addEventListener("load",report);addEventListener("resize",report);}catch(e){}',
     'try{if(typeof ResizeObserver==="function"){',

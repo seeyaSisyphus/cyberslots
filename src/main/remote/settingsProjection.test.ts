@@ -184,3 +184,40 @@ describe('toRemoteMessages 编辑类工具投影', () => {
     expect(out.locations).toEqual(['src/index.ts']);
   });
 });
+
+describe('toRemoteMessages 用户消息附件投影', () => {
+  it('混合附件分类：图片只给 imageCount，文件引用路径进 fileAttachments', () => {
+    const msg: Extract<UnifiedMessage, { kind: 'user' }> = {
+      kind: 'user',
+      id: 'u1',
+      turnId: 1,
+      text: '看下\n\nmain.ts(D:/p/main.ts)',
+      createdAt: 1,
+      attachments: ['D:/p/shot.png', 'D:/p/main.ts', 'D:/p/photo.jpg', 'D:/p/docs'],
+    };
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    expect(out.imageCount).toBe(2);
+    expect(out.fileAttachments).toEqual(['D:/p/main.ts', 'D:/p/docs']);
+  });
+
+  it('无附件 / 纯图片附件时两字段均为 undefined', () => {
+    const plain = toRemoteMessages([{ kind: 'user', id: 'u2', turnId: 1, text: 'hi', createdAt: 1 }])[0];
+    if (!plain || plain.kind !== 'user') throw new Error('kind mismatch');
+    expect(plain.imageCount).toBeUndefined();
+    expect(plain.fileAttachments).toBeUndefined();
+
+    const imgOnly: Extract<UnifiedMessage, { kind: 'user' }> = {
+      kind: 'user',
+      id: 'u3',
+      turnId: 1,
+      text: '图',
+      createdAt: 1,
+      attachments: ['D:/p/a.webp'],
+    };
+    const out = toRemoteMessages([imgOnly])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    expect(out.imageCount).toBe(1);
+    expect(out.fileAttachments).toBeUndefined();
+  });
+});

@@ -18,13 +18,14 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Code2, Download, ExternalLink, Globe, RotateCw } from 'lucide-react';
+import { Code2, Download, ExternalLink, Globe, Maximize2, RotateCw } from 'lucide-react';
 
 import { HTML_PREVIEW_LIMITS, type HtmlFenceInfo, type HtmlPreviewTheme } from '@shared/htmlPreview';
 import type { HtmlPreviewActionResult, HtmlPreviewPublishRequest, HtmlPreviewPublishResult } from '@shared/ipc';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
+import HtmlPreviewZoom from './HtmlPreviewZoom';
 
 /** 发布节流：流式每帧都在变，600ms 跟手且不打爆主进程重建。 */
 const PUBLISH_THROTTLE_MS = 600;
@@ -96,6 +97,7 @@ export default function MdHtmlPreview({
   const [actionError, setActionError] = useState<string | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [rawHeight, setRawHeight] = useState(HTML_PREVIEW_LIMITS.minHeightPx);
+  const [zoomOpen, setZoomOpen] = useState(false);
   const [viewportHeight, setViewportHeight] = useState(() => window.innerHeight || 800);
 
   const containerRef = useRef<HTMLDivElement>(null);
@@ -110,6 +112,9 @@ export default function MdHtmlPreview({
   const tooLargeLive = streaming && rawText.length > HTML_PREVIEW_LIMITS.liveMaxBytes;
   const tooLargeFinal = !streaming && rawText.length > HTML_PREVIEW_LIMITS.maxBytes;
   const blocked = tooLargeLive || tooLargeFinal;
+
+  /** 无作者脚本（或仍在流式生成）时，整帧覆盖一层「点击放大」，保帧内不可交互。 */
+  const tapToZoom = !info.needs.inlineScripts || streaming;
 
   const badge = info.kind === 'fragment' ? t('htmlPreviewFragment') : t('htmlPreviewDoc');
   const blockedExternal = info.needs.externalRefs > 0 && !allowExternal;
@@ -251,6 +256,12 @@ export default function MdHtmlPreview({
       .catch(() => setActionError(t('htmlPreviewFailed')));
   };
 
+  /** 弹窗内触发的出口动作：先关弹窗（focus 回卡片），再复用卡片同一条桥接出口。 */
+  const runFromZoom = (action?: (id: string) => Promise<HtmlPreviewActionResult>): void => {
+    setZoomOpen(false);
+    runAction(action);
+  };
+
   const toggleExternal = (): void => {
     const next = !allowExternal;
     setAllowExternal(next);
@@ -305,11 +316,31 @@ export default function MdHtmlPreview({
             onError={() => setFailed(t('htmlPreviewFailed'))}
           />
         )}
+        {tapToZoom && (
+          <button
+            type="button"
+            className="md-html-preview-tap"
+            title={t('htmlPreviewTapToZoom')}
+            aria-label={t('htmlPreviewTapToZoom')}
+            onClick={() => setZoomOpen(true)}
+          />
+        )}
         {!loaded && (
           <div className="md-html-preview-loading">
             <BrandSpinner size={14} color="var(--accent)" />
             <span>{streaming ? t('htmlPreviewGenerating') : t('htmlPreviewShowPreview')}</span>
           </div>
+        )}
+        {url !== null && (
+          <button
+            type="button"
+            className="md-html-preview-zoom-fab"
+            title={t('htmlPreviewZoomOpen')}
+            aria-label={t('htmlPreviewZoomOpen')}
+            onClick={() => setZoomOpen(true)}
+          >
+            <Maximize2 size={13} />
+          </button>
         )}
       </div>
     );
@@ -329,12 +360,25 @@ export default function MdHtmlPreview({
         </span>
         <button
           type="button"
-          onClick={onShowSource}
+          onClick={() => {
+            setZoomOpen(false);
+            onShowSource();
+          }}
           title={t('htmlPreviewShowSource')}
           aria-label={t('htmlPreviewShowSource')}
           className={iconBtn}
         >
           <Code2 size={12} />
+        </button>
+        <button
+          type="button"
+          onClick={() => setZoomOpen(true)}
+          disabled={url === null || blocked}
+          title={t('htmlPreviewZoomOpen')}
+          aria-label={t('htmlPreviewZoomOpen')}
+          className={iconBtn + ' disabled:cursor-default disabled:opacity-40'}
+        >
+          <Maximize2 size={12} />
         </button>
         <button
           type="button"
@@ -379,6 +423,16 @@ export default function MdHtmlPreview({
       {body}
       {note && <div className="md-html-preview-note">{note}</div>}
       {runtimeError && !failed && <div className="md-html-preview-note">{runtimeError}</div>}
+      {zoomOpen && url !== null && !blocked && (
+        <HtmlPreviewZoom
+          url={url}
+          title={badge}
+          interactiveDoc={info.needs.inlineScripts}
+          onClose={() => setZoomOpen(false)}
+          onOpenExternal={() => runFromZoom(previewBridge().htmlPreviewOpenExternal)}
+          onSave={() => runFromZoom(previewBridge().htmlPreviewSave)}
+        />
+      )}
     </div>
   );
 }
