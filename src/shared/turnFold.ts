@@ -1,0 +1,318 @@
+/**
+ * turnFold — 回合流构建与「Worked for」折叠（双端唯一真源，纯函数零平台依赖）。
+ *
+ * 来源：桌面 MessageList 的 buildStream / foldFinishedTurns / hasVisibleActivity
+ * 与 MessageItem 的 toolLabel，以及手机端同构移植（含 todo 工具行跳过、围栏
+ * 碎片跳过两处共同修正）。抽取前用 60 组语料对拍两端实现，输出序列逐项相等
+ * （见 turnFold.test.ts；录制脚本已删除）。
+ *
+ * buildStream（桌面同款规则）：
+ *  - 跳过：空 plan、会话级/无回合 plan、已定稿空 text、作答过的授权/提问、
+ *    todo 工具行、裸 ``` / ~~~ 围栏碎片（会切断工具分组）；
+ *  - read/search/fetch → explore 组；execute → shell 组；其余工具独立渲染；
+ *  - 同类组相���合并；紧邻组前的 thinking 回拉并入组头（Thought 行开头）；
+ *    工具间隙的思考并入所在组尾（不切断分组）。
+ *
+ * foldFinishedTurns：回合级二次折叠 —— 只对已有 turn_end 的回合生效：
+ * 过程块归入一个「Worked for Xm Xs」可展开行；trailing text（最终结论）、
+ * plan 文档卡、error/system/user 气泡保持可见。进行中回合永不折叠。
+ *
+ * 边界：本文件只依赖 shared 内部纯逻辑（mdFence），不触 react / DOM / node /
+ * 三方包（守门脚本 R2 强制）。mergeStreamEcho（手机端流式回显对齐 + 思考
+ * 收尾）为手机端专有，留在 mobile/src/components/turnFold.ts。
+ */
+
+import { isFenceOnlyText } from './mdFence';
+
+/** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */
+export interface StreamMsg {
+  kind: string;
+  id: string;
+  turnId: number;
+  text?: string;
+  streaming?: boolean;
+  planDoc?: boolean;
+  sessionLevel?: boolean;
+  entries?: Array<{ content: string; status: string; priority?: string }>;
+  question?: string;
+  answeredOptionId?: string;
+  toolName?: string;
+  toolKind?: string;
+  status?: string;
+  durationMs?: number;
+  createdAt?: number;
+}
+
+/** 工具调用所需的最小结构：locations / title / toolKind，diff 路径两形态皆容。 */
+export interface ToolCallView extends StreamMsg {
+  title: string;
+  toolKind: string;
+  locations?: string[];
+  content?: { diff?: { path: string; oldText?: string; newText?: string } };
+  diff?: { path: string; oldText?: string; newText?: string };
+}
+
+/** 工具组条目：思考行或工具调用（思考可回拉/并入组内）。以调用方消息类型
+ *  收口，保证组内条目仍可下钻到端内消息的完整字段（content/toolCallId 等）。 */
+export type GroupEntryOf<T> = Extract<T, { kind: 'thinking' } | { kind: 'tool_call' }>;
+
+export interface StreamMsgItemOf<T> {
+  type: 'msg';
+  msg: T;
+}
+
+export interface ToolGroupItemOf<T> {
+  type: 'tools';
+  id: string;
+  gkind: 'explore' | 'shell';
+  entries: Array<GroupEntryOf<T>>;
+}
+
+/** 流项：单条消息 或 折叠工具组。 */
+export type StreamItemOf<T> = StreamMsgItemOf<T> | ToolGroupItemOf<T>;
+
+/** 渲染项：流项 或 回合折叠行（Worked for）。 */
+export type RenderItemOf<T> =
+  | StreamItemOf<T>
+  | { type: 'worked'; key: string; durationMs?: number; items: Array<StreamItemOf<T>> };
+
+type AnyMsg = StreamMsg | ToolCallView;
+
+const EXPLORE_KINDS = new Set(['read', 'search', 'fetch']);
+
+/** 该工具调用归属哪类可折叠组（null = 不入组，单独渲染）。 */
+function groupKindOf(m: ToolCallView): 'explore' | 'shell' | null {
+  if (m.toolKind && EXPLORE_KINDS.has(m.toolKind)) return 'explore';
+  if (m.toolKind === 'execute') return 'shell';
+  return null;
+}
+
+export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamItemOf<T>> {
+  const items: Array<StreamItemOf<T>> = [];
+  for (const m of messages) {
+    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办（turnId=0）
+    // 不属于任何回合，只喂 PlanWidget，不落对话流。
+    if (m.kind === 'plan' && ((m.entries ?? []).length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
+    // 已定稿的空 text 段跳过（流式中的保留——正在往里写）。
+    if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
+    // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
+    if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text ?? '')) continue;
+    // 已作答的授权/提问不留痕——授权结果不展示（只在进行中给一行知情提示）。
+    if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;
+    // todowrite/todoread 工具行不渲染 —— 内容已由内联 To-dos 卡片呈现。
+    if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
+    if (m.kind === 'tool_call') {
+      const tool = m as unknown as ToolCallView;
+      const gk = groupKindOf(tool);
+      if (gk) {
+        const last = items[items.length - 1];
+        if (last && last.type === 'tools' && last.gkind === gk) {
+          last.entries.push(m as unknown as GroupEntryOf<T>);
+          continue;
+        }
+        // 紧邻的前一段思考回拉并入新组（qoder：组可以 Thought 行开头）。
+        if (last && last.type === 'msg' && last.msg.kind === 'thinking') {
+          items[items.length - 1] = { type: 'tools', id: `tools-${m.id}`, gkind: gk, entries: [last.msg as unknown as GroupEntryOf<T>, m as unknown as GroupEntryOf<T>] };
+          continue;
+        }
+        items.push({ type: 'tools', id: `tools-${m.id}`, gkind: gk, entries: [m as unknown as GroupEntryOf<T>] });
+        continue;
+      }
+    }
+    // 工具间隙的思考不切断分组 — 作为组内 Thought 行继续收集。
+    if (m.kind === 'thinking') {
+      const last = items[items.length - 1];
+      if (last && last.type === 'tools') {
+        last.entries.push(m as unknown as GroupEntryOf<T>);
+        continue;
+      }
+    }
+    items.push({ type: 'msg', msg: m });
+  }
+  return items;
+}
+
+/** 过程块判定（思考 / 独立工具 / 工具组）— trailing text 分界用。 */
+function isProcessItem(it: StreamItemOf<AnyMsg>): boolean {
+  return it.type === 'tools' || (it.type === 'msg' && (it.msg.kind === 'thinking' || it.msg.kind === 'tool_call'));
+}
+
+/** 流项头部消息（组取首个条目）。 */
+function itemHead(it: StreamItemOf<AnyMsg>): AnyMsg {
+  return it.type === 'msg' ? it.msg : it.entries[0]!;
+}
+
+/**
+ * 回合级二次折叠（codex 桌面版 “Worked for Xm Xs” 同款）：只对「已有
+ * turn_end 的回合」生效 — 把该回合的过程块（思考 / 工具组 / 独立工具 /
+ * 夹在中间的陈述 text）归入一个 Worked for 折叠行；回合末尾的 trailing
+ * text（最终结论）、To-dos / Plan 文档卡、error / system / turn_end / 用户
+ * 气泡保持可见。进行中回合（无 turn_end）完全走现状渲染，折叠只在回合
+ * 边界发生一次，不破坏活动窗/流式贴底体验。
+ */
+export function foldFinishedTurns<T extends StreamMsg>(
+  items: Array<StreamItemOf<T>>,
+  messages: T[],
+): Array<RenderItemOf<T>> {
+  // 回合「代」划分：同一 turnId 一旦被 turn_end 封闭，之后再出现的同号
+  // 消息属于新一代 —— 引擎切换/重启后 turnId 从 1 重计的存量数据会撞号
+  // （新数据已由主进程重映射保证全局唯一，这里兜底存量）；折叠以「代」
+  // 为单位，进行中的代（其后无 turn_end）永不折叠。
+  const genOf = new Map<string, number>(); // message.id → 代
+  const turnEnds = new Map<string, { durationMs?: number; createdAt: number }>(); // 代键 → turn_end
+  const nextGen = new Map<number, number>();
+  for (const m of messages) {
+    const gen = nextGen.get(m.turnId) ?? 0;
+    genOf.set(m.id, gen);
+    if (m.kind === 'turn_end') {
+      turnEnds.set(`${m.turnId}#${gen}`, { durationMs: m.durationMs, createdAt: m.createdAt ?? 0 });
+      nextGen.set(m.turnId, gen + 1);
+    }
+  }
+  if (turnEnds.size === 0) return items;
+
+  const view = items as unknown as Array<StreamItemOf<AnyMsg>>;
+  const itemGenKey = (it: StreamItemOf<AnyMsg>): string => {
+    const head = itemHead(it);
+    return `${head.turnId}#${genOf.get(head.id) ?? 0}`;
+  };
+
+  // 各回合最后一个过程块的位置 — 之后的 text 是最终结论（pinned）。
+  const lastProcessIdx = new Map<string, number>();
+  view.forEach((it, i) => {
+    if (isProcessItem(it)) lastProcessIdx.set(itemGenKey(it), i);
+  });
+  // 各回合最后一个 text 段的位置 — 若该位置在最后一个过程块之后，则
+  // 存在真正的 trailing text（最终结论）；否则整段 text 都是中间陈述。
+  const lastTextIdx = new Map<string, number>();
+  view.forEach((it, i) => {
+    if (it.type === 'msg' && it.msg.kind === 'text' && !it.msg.planDoc) {
+      lastTextIdx.set(itemGenKey(it), i);
+    }
+  });
+
+  const collapsed = (it: StreamItemOf<AnyMsg>, i: number): boolean => {
+    const key = itemGenKey(it);
+    if (!turnEnds.has(key)) return false; // 进行中回合一律走现状。
+    if (it.type === 'tools') {
+      // 组内有仍在跑的卡（异步后台工具跨回合执行）→ 整组不折叠，保住实时进度。
+      // 泛型体内 EntryOf<AnyMsg> 无法静态收窄，收敛为运行时同口径的局部判定。
+      const entries = it.entries as ReadonlyArray<{ kind: string; status?: string }>;
+      return !entries.some((e) => e.kind === 'tool_call' && (e.status === 'in_progress' || e.status === 'pending'));
+    }
+    const m = it.msg;
+    // 仍在跑的子代理卡（claude 异步 Agent 跨回合执行是常态）不折叠 —— 折进
+    // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
+    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
+    if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
+    // 中间陈述 text（在末个过程块之前）收进折叠；trailing / planDoc 保持可见。
+    // 关键修正：仅当存在真正的 trailing text（最后一个 text 段位于最后一个
+    // 过程块之后）时，中间的 text 才折叠。若整段只有一个 text 段（无论前面
+    // 是否有工具调用），该 text 就是最终结论，必须保持可见——否则会出现
+    // 「Worked for 下面只剩 token 统计、正文全被吞」的过度折叠。
+    if (m.kind === 'text' && !m.planDoc) {
+      const hasTrailing = (lastTextIdx.get(key) ?? -1) > (lastProcessIdx.get(key) ?? -1);
+      return hasTrailing && i < (lastProcessIdx.get(key) ?? -1);
+    }
+    return false; // user / plan / turn_end / system / error / ask_user … 均 pinned。
+  };
+
+  const rendered: Array<RenderItemOf<T>> = [];
+  const workedByTurn = new Map<string, { type: 'worked'; key: string; durationMs?: number; items: Array<StreamItemOf<T>> }>();
+  view.forEach((it, i) => {
+    if (!collapsed(it, i)) {
+      rendered.push(it as unknown as RenderItemOf<T>);
+      return;
+    }
+    const key = itemGenKey(it);
+    let w = workedByTurn.get(key);
+    if (!w) {
+      const end = turnEnds.get(key)!;
+      // 历史数据缺 durationMs → 退回「首个过程块 → turn_end」时间跨度。
+      const start = itemHead(it).createdAt ?? 0;
+      const fallback = end.createdAt > start ? end.createdAt - start : undefined;
+      w = { type: 'worked', key, durationMs: end.durationMs ?? fallback, items: [] };
+      workedByTurn.set(key, w);
+      rendered.push(w as unknown as RenderItemOf<T>);
+    }
+    w.items.push(it as unknown as StreamItemOf<T>);
+  });
+  return rendered;
+}
+
+/**
+ * 流尾是否有可见进行态（同桌面 hasVisibleActivity）：有则 Working… 指示器
+ * 静默，避免同词重复。倒扫遇 turn_end 封闭该回合；user 气泡即止。
+ * 与渲染管线两条同规约定（违反即「指示器静默但画面全空」）：
+ *  ① todo 工具行不渲染（buildStream 同规）→ 不算可见活动；
+ *  ② 已被 turn_end 封闭的「代」折进 Worked 行不可见（foldFinishedTurns 同规）。
+ */
+export function hasVisibleActivity<T extends StreamMsg>(messages: T[]): boolean {
+  const closedTurns = new Set<number>();
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'turn_end') {
+      closedTurns.add(m.turnId);
+      continue;
+    }
+    if (closedTurns.has(m.turnId)) continue;
+    if (m.kind === 'user') return false;
+    if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
+    if ((m.kind === 'thinking' || m.kind === 'text') && m.streaming) return true;
+    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return true;
+    if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) return true;
+  }
+  return false;
+}
+
+/** 原始工具名 → 英文过去式动词（qoder/claude code 风格明细行）。 */
+const TOOL_VERBS: Array<[RegExp, string]> = [
+  [/grep/, 'Grepped'],
+  [/glob/, 'Globbed'],
+  [/read/, 'Read'],
+  [/list|^ls$/, 'Listed'],
+  [/web_search/, 'Searched web'],
+  [/search/, 'Searched'],
+  [/fetch/, 'Fetched'],
+  [/todo|plan/, 'Planned'],
+  [/task|agent/, 'Delegated'],
+  // omp 扩展工具面（lsp/debug/browser/eval/hub/ast）。
+  [/^lsp$/, 'Inspected'],
+  [/debug/, 'Debugged'],
+  [/browser/, 'Browsed'],
+  [/eval|python|notebook/, 'Evaluated'],
+  [/^hub$/, 'Coordinated'],
+  [/ast_grep/, 'Matched'],
+  [/inspect_image|vision/, 'Inspected'],
+  [/generate_image/, 'Generated'],
+  [/edit|patch/, 'Edited'],
+  [/write/, 'Wrote'],
+];
+
+/** 动词位 + 对象位（文件类提取纯文件名，防止全路径撑爆排版）。 */
+export function toolLabel(msg: ToolCallView): { verb: string; object?: string } {
+  const name = (msg.toolName ?? '').toLowerCase();
+  const rawTarget = msg.locations?.[0] ?? msg.diff?.path ?? msg.content?.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify|read)\s+/i, '').trim();
+  const cleanFile = rawTarget.split(/[\\/]/).pop() || rawTarget;
+  for (const [re, verb] of TOOL_VERBS) if (name && re.test(name)) return { verb, object: cleanFile };
+  switch (msg.toolKind) {
+    case 'read':
+      return { verb: 'Read', object: cleanFile };
+    case 'edit':
+      return { verb: 'Edited', object: cleanFile };
+    case 'write':
+      return { verb: 'Wrote', object: cleanFile };
+    case 'search':
+      return { verb: 'Searched', object: msg.title };
+    case 'fetch':
+      return { verb: 'Fetched', object: msg.title };
+    default: {
+      const verbMatch = msg.title.match(/^(\w+)\s+(.+)$/);
+      if (verbMatch && verbMatch[2] && (verbMatch[2].includes('/') || verbMatch[2].includes('\\'))) {
+        const obj = verbMatch[2].split(/[\\/]/).pop() || verbMatch[2];
+        return { verb: verbMatch[1]!, object: obj };
+      }
+      return { verb: msg.title };
+    }
+  }
+}

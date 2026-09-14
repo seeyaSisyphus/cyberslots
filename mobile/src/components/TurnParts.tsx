@@ -11,13 +11,20 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
+import { toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
-import type { GroupEntry, StreamItem, ToolCallMsg, ToolGroupItem } from './turnFold';
-import { fmtDuration, fmtElapsed, fmtK, isFenceOnlyText, toolLabel } from './turnFold';
+
+// 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
+type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
+type GroupEntry = GroupEntryOf<RemoteMessage>;
+type StreamItem = StreamItemOf<RemoteMessage>;
+import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { isFenceOnlyText } from '@shared/mdFence';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
-import { buildRows, foldRows, type Row } from './workspace/diffRows';
+import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 // ------------------------------------------------------------------ 图标
 
@@ -241,7 +248,7 @@ export function ThinkingBlock({
             Thinking
           </span>
         ) : (
-          <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDuration(elapsed)}` : ''}</span>
+          <span style={{ color: 'var(--ink-soft)' }}>Thought{elapsed != null && elapsed > 0 ? ` for ${fmtDurationShort(elapsed)}` : ''}</span>
         )}
         {!!text && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
@@ -972,7 +979,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
 function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { kind: 'thinking' }>; expanded: boolean; onToggle: () => void }): JSX.Element {
   const running = msg.streaming;
   const hasText = !!msg.text;
-  const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDuration(msg.durationMs)}` : ''}`;
+  const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
   return (
     <>
       <button onClick={() => hasText && onToggle()} className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ minHeight: 20 }}>
@@ -1242,7 +1249,7 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
         <RowIconSlot>
           <Ic name="clock" size={13} />
         </RowIconSlot>
-        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDuration(durationMs)}` : ''}</span>
+        <span>Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDurationShort(durationMs)}` : ''}</span>
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
           <Ic name={open ? 'chevD' : 'chevR'} size={12} />
         </span>
@@ -1285,17 +1292,17 @@ export function TurnStats({
   const showTokens = !u?.approx;
   if (showTokens && input > 0) {
     const cachePct = cached > 0 ? ` (${((cached / input) * 100).toFixed(1)}%)` : '';
-    parts.push(`↑ ${fmtK(input)}${cachePct}`);
+    parts.push(`↑ ${fmtTokens(input)}${cachePct}`);
   } else if (showTokens && (u?.contextUsed ?? 0) > 0) {
-    parts.push(`↑ ${fmtK(u!.contextUsed!)}`);
+    parts.push(`↑ ${fmtTokens(u!.contextUsed!)}`);
   }
   if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
-    parts.push(`↓ ${fmtK(u.outputTokens)}`);
+    parts.push(`↓ ${fmtTokens(u.outputTokens)}`);
     // 同桌面：t/s 只按 LLM 实际输出流耗时；旧消息退回 apiDurationMs / 墙钟。
     const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
     if (rateMs != null && rateMs > 500) parts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
   }
-  if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
+  if (msg.durationMs) parts.push(fmtDurationShort(msg.durationMs));
   if (msg.stopReason === 'cancelled') parts.unshift('已停止');
   if (parts.length === 0 && msg.stopReason !== 'cancelled') return null;
 

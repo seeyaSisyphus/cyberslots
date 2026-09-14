@@ -20,6 +20,10 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { GitFork, CircleAlert, Image as ImageIcon, Mic, Square, Trash2, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteUserAttachment, SidechatOpenResult } from '../rpc/protocol';
+
+// 共享真源泛型落地为手机端消息类型（本地别名）。
+type RenderItem = RenderItemOf<RemoteMessage>;
+type StreamItem = StreamItemOf<RemoteMessage>;
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { MessageBubble } from './MessageBubble';
@@ -31,7 +35,8 @@ import { STTClient } from '../services/stt/STTClient';
 import { spliceVoiceText, type TextSelection } from '../services/stt/sttInsert';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
-import { buildStream, foldFinishedTurns, hasVisibleActivity, mergeStreamEcho, type RenderItem, type StreamItem } from './turnFold';
+import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';

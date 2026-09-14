@@ -1,7 +1,10 @@
 import { describe, expect, it } from 'vitest';
 
-import { buildStream, mergeStreamEcho, type StreamItem } from './turnFold';
+import { buildStream, type StreamItemOf } from '@shared/turnFold';
+import { mergeStreamEcho } from './turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
+
+type StreamItem = StreamItemOf<RemoteMessage>;
 
 type TextMsg = Extract<RemoteMessage, { kind: 'text' }>;
 type ToolMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;

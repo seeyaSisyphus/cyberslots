@@ -13,7 +13,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { Check, ChevronDown, ChevronUp } from 'lucide-react';
 
 import type { RemoteMessage } from '../rpc/protocol';
-import { mergeStreamEcho, toolLabel } from './turnFold';
+import { mergeStreamEcho } from './turnFold';
+import { toolLabel } from '@shared/turnFold';
 import { BrandSpinner } from './BrandSpinner';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';

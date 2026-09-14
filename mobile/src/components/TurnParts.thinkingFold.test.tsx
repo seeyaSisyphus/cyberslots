@@ -10,7 +10,10 @@ import { createRoot, type Root } from 'react-dom/client';
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { ToolGroupItem } from './turnFold';
+import type { ToolGroupItemOf } from '@shared/turnFold';
+import type { RemoteMessage } from '../rpc/protocol';
+
+type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 import { ActivityGroup } from './TurnParts';
 
 const roots: Root[] = [];

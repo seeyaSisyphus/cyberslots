@@ -15,178 +15,30 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'rea
 import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'lucide-react';
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
+import { fmtElapsed } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine, fmtDuration, fmtSeconds, toolLabel } from './MessageItem';
+import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
-import { isFenceOnlyText } from '../mdFence';
+import {
+  buildStream,
+  foldFinishedTurns,
+  hasVisibleActivity,
+  toolLabel,
+  type GroupEntryOf,
+  type RenderItemOf,
+  type StreamItemOf,
+} from '@shared/turnFold';
 
+// 流构建 / 回合折叠 / 活动判定 / 工具标签的唯一实现在 @shared/turnFold（双端共享，
+// 由 scripts/check-reuse.mjs 守门）；这里按桌面消息类型落地泛型别名，组件壳留端内。
 type ToolMsg = Extract<UnifiedMessage, { kind: 'tool_call' }>;
 type ThinkMsg = Extract<UnifiedMessage, { kind: 'thinking' }>;
-type GroupEntry = ToolMsg | ThinkMsg;
+type GroupEntry = GroupEntryOf<UnifiedMessage>;
 type GroupKind = 'explore' | 'shell';
-
-const EXPLORE_KINDS = new Set(['read', 'search', 'fetch']);
-
-/** 该工具调用归属哪类可折叠组（null = 不入组，单独渲染）。 */
-function groupKindOf(m: ToolMsg): GroupKind | null {
-  if (EXPLORE_KINDS.has(m.toolKind)) return 'explore';
-  if (m.toolKind === 'execute') return 'shell';
-  return null;
-}
-
-type StreamItem =
-  | { type: 'msg'; msg: UnifiedMessage }
-  | { type: 'tools'; id: string; gkind: GroupKind; entries: GroupEntry[] };
-
-function buildStream(messages: UnifiedMessage[]): StreamItem[] {
-  const items: StreamItem[] = [];
-  for (const m of messages) {
-    // 空计划不渲染（避免空 wrapper 撑大 flex gap）；会话级待办卡（引擎持久
-    // 待办的启动回填，turnId=0）不属于任何回合，只喂输入框上方 PlanWidget，
-    // 不落对话流 —— 否则恢复会话后卡片拖在最后一回合统计行后面。
-    if (m.kind === 'plan' && (m.entries.length === 0 || m.sessionLevel === true || m.turnId === 0)) continue;
-    // 已定稿的空 text 段同理跳过（个别引擎回合里会留下空段，
-    // 空 md-body 也会白占一个 gap 槽位）；流式中的保留——正在往里写。
-    if (m.kind === 'text' && !m.streaming && !m.planDoc && !m.text.trim()) continue;
-      // 引擎在工具调用之间吐出的裸 ``` / ~~~ 围栏碎片：不是真实代码块，
-      // 渲染成空代码块卡片也会切断工具分组，直接跳过。
-      if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text)) continue;
-    // 已作答的授权/提问不留痕——授权结果不展示（只在进行中给一行知情提示），
-    // 空 wrapper 也会撑出多余 flex gap，故在建流阶段整体跳过。
-    if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;
-    // todowrite/todoread 工具行不渲染 — 内容已由内联 To-dos 卡片呈现。
-    if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
-    if (m.kind === 'tool_call') {
-      const gk = groupKindOf(m);
-      if (gk) {
-        const last = items[items.length - 1];
-        if (last && last.type === 'tools' && last.gkind === gk) {
-          last.entries.push(m);
-          continue;
-        }
-        // 紧邻的前一段思考回拉并入新组（qoder：组可以 Thought 行开头）。
-        if (last && last.type === 'msg' && last.msg.kind === 'thinking') {
-          items[items.length - 1] = { type: 'tools', id: `tools-${m.id}`, gkind: gk, entries: [last.msg, m] };
-          continue;
-        }
-        items.push({ type: 'tools', id: `tools-${m.id}`, gkind: gk, entries: [m] });
-        continue;
-      }
-    }
-    // 工具间隙的思考不切断分组 — 作为组内 Thought 行继续收集。
-    if (m.kind === 'thinking') {
-      const last = items[items.length - 1];
-      if (last && last.type === 'tools') {
-        last.entries.push(m);
-        continue;
-      }
-    }
-    items.push({ type: 'msg', msg: m });
-  }
-  return items;
-}
-
-// --------------------------------------------- turn-level "Worked for" fold
-
-type RenderItem = StreamItem | { type: 'worked'; key: string; durationMs?: number; items: StreamItem[] };
-
-/** 过程块判定（思考 / 独立工具 / 工具组）— trailing text 分界用。 */
-const isProcessItem = (it: StreamItem): boolean =>
-  it.type === 'tools' || (it.type === 'msg' && (it.msg.kind === 'thinking' || it.msg.kind === 'tool_call'));
-
-/**
- * 回合级二次坦缩（codex 桌面版 “Worked for Xm Xs” 同款）：只对「已有
- * turn_end 的回合」生效 — 把该回合的过程块（思考 / 工具组 / 独立工具 /
- * 夹在中间的陈述 text）归入一个 Worked for 折叠行；回合末尾的 trailing
- * text（最终结论）、To-dos / Plan 文档卡、error / system / turn_end / 用户
- * 气泡保持可见。进行中回合（无 turn_end）完全走现状渲染，折叠只在回合
- * 边界发生一次，不破坏活动窗/流式贴底体验。
- */
-function foldFinishedTurns(items: StreamItem[], messages: UnifiedMessage[]): RenderItem[] {
-  // 回合「代」划分：同一 turnId 一旦被 turn_end 封闭，之后再出现的同号
-  // 消息属于新一代 —— 引擎切换/重启后 turnId 从 1 重计的存量数据会撞号
-  // （新数据已由主进程重映射保证全局唯一，这里兜底存量）；折叠以「代」
-  // 为单位，进行中的代（其后无 turn_end）永不折叠。
-  const genOf = new Map<string, number>(); // message.id → 代
-  const turnEnds = new Map<string, { durationMs?: number; createdAt: number }>(); // 代键 → turn_end（Worked for 的数据源）
-  const nextGen = new Map<number, number>();
-  for (const m of messages) {
-    const gen = nextGen.get(m.turnId) ?? 0;
-    genOf.set(m.id, gen);
-    if (m.kind === 'turn_end') {
-      turnEnds.set(m.turnId + '#' + gen, { durationMs: m.durationMs, createdAt: m.createdAt });
-      nextGen.set(m.turnId, gen + 1);
-    }
-  }
-  if (turnEnds.size === 0) return items;
-
-  const itemGenKey = (it: StreamItem): string => {
-    const head = it.type === 'msg' ? it.msg : it.entries[0]!;
-    return head.turnId + '#' + (genOf.get(head.id) ?? 0);
-  };
-
-  // 各回合最后一个过程块的位置 — 之后的 text 是最终结论（pinned）。
-  const lastProcessIdx = new Map<string, number>();
-  items.forEach((it, i) => {
-    if (isProcessItem(it)) lastProcessIdx.set(itemGenKey(it), i);
-  });
-  // 各回合最后一个 text 段的位置 — 若该位置在最后一个过程块之后，则
-  // 存在真正的 trailing text（最终结论）；否则整段 text 都是中间陈述。
-  const lastTextIdx = new Map<string, number>();
-  items.forEach((it, i) => {
-    if (it.type === 'msg' && it.msg.kind === 'text' && !it.msg.planDoc) {
-      lastTextIdx.set(itemGenKey(it), i);
-    }
-  });
-
-  const collapsed = (it: StreamItem, i: number): boolean => {
-    const key = itemGenKey(it);
-    if (!turnEnds.has(key)) return false; // 进行中回合一律走现状。
-    if (it.type === 'tools') {
-      // 组内有仍在跑的卡（异步后台工具跨回合执行）→ 整组不折叠，保住实时进度。
-      return !it.entries.some((e) => e.kind === 'tool_call' && (e.status === 'in_progress' || e.status === 'pending'));
-    }
-    const m = it.msg;
-    // 仍在跑的子代理卡（claude 异步 Agent 跨回合执行是常态）不折叠 —— 折进
-    // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
-    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
-    if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
-    // 中间陈述 text（在末个过程块之前）收进折叠；trailing / planDoc 保持可见。
-    // 关键修正：仅当存在真正的 trailing text（最后一个 text 段位于最后一个
-    // 过程块之后）时，中间的 text 才折叠。若整段只有一个 text 段（无论前面
-    // 是否有工具调用），该 text 就是最终结论，必须保持可见——否则会出现
-    // 「Worked for 下面只剩 token 统计、正文全被吞」的过度折叠。
-    if (m.kind === 'text' && !m.planDoc) {
-      const hasTrailing = (lastTextIdx.get(key) ?? -1) > (lastProcessIdx.get(key) ?? -1);
-      return hasTrailing && i < (lastProcessIdx.get(key) ?? -1);
-    }
-    return false; // user / plan / turn_end / system / error / ask_user … 均 pinned。
-  };
-
-  const rendered: RenderItem[] = [];
-  const workedByTurn = new Map<string, Extract<RenderItem, { type: 'worked' }>>();
-  items.forEach((it, i) => {
-    if (!collapsed(it, i)) {
-      rendered.push(it);
-      return;
-    }
-    const key = itemGenKey(it);
-    let w = workedByTurn.get(key);
-    if (!w) {
-      const end = turnEnds.get(key)!;
-      // 历史数据缺 durationMs → 退回「首个过程块 → turn_end」时间跨度。
-      const start = it.type === 'msg' ? it.msg.createdAt : it.entries[0]!.createdAt;
-      const fallback = end.createdAt > start ? end.createdAt - start : undefined;
-      w = { type: 'worked', key, durationMs: end.durationMs ?? fallback, items: [] };
-      workedByTurn.set(key, w);
-      rendered.push(w);
-    }
-    w.items.push(it);
-  });
-  return rendered;
-}
+type StreamItem = StreamItemOf<UnifiedMessage>;
+type RenderItem = RenderItemOf<UnifiedMessage>;
 
 function MessageList({
   sessionId,
@@ -324,7 +176,7 @@ function WorkedFor({
           <Clock size={13} className="shrink-0 text-ink-faint transition group-hover:text-ink-soft" />
         </RowIconSlot>
         <span className="text-ink-faint transition group-hover:text-ink-soft">
-          Worked{durationMs != null && durationMs > 0 ? ` for ${fmtDuration(durationMs)}` : ''}
+          Worked{durationMs != null && durationMs > 0 ? ` for ${fmtElapsed(durationMs)}` : ''}
         </span>
         {open ? (
           <ChevronDown size={12} className="shrink-0 text-ink-faint" />
@@ -692,14 +544,6 @@ function ToolSummary({
   );
 }
 
-/** 活动窗计时：秒级一位小数，整秒去掉 .0（7s / 7.5s / 1m 2s）。
- *  直接取整会丢 <500ms，快速思考会误导成「Thought for 0s」。 */
-export function fmtElapsed(ms: number): string {
-  const s = Math.max(0, ms) / 1000;
-  if (s < 60) return `${fmtSeconds(s)}s`;
-  return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
-}
-
 // ------------------------------------------------------ activity indicator
 
 /** 流末尾是否已有可见的进行态元素（自带 Thinking/Exploring/Generating/
@@ -708,24 +552,6 @@ export function fmtElapsed(ms: number): string {
  *  ① todo 工具行不渲染（buildStream 同规）→ 不算可见活动；
  *  ② 已被 turn_end 封闭的「代」折进 Worked 行不可见（foldFinishedTurns
  *  同规；撞号存量数据里同号新一代位置更晚，不受 closedTurns 影响）。 */
-function hasVisibleActivity(messages: UnifiedMessage[]): boolean {
-  const closedTurns = new Set<number>(); // 倒扫途中已遇 turn_end 的 turnId
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!;
-    if (m.kind === 'turn_end') {
-      closedTurns.add(m.turnId);
-      continue;
-    }
-    if (closedTurns.has(m.turnId)) continue;
-    if (m.kind === 'user') return false;
-    if (m.kind === 'tool_call' && (m.toolName ?? '').toLowerCase().includes('todo')) continue;
-    if ((m.kind === 'thinking' || m.kind === 'text') && m.streaming) return true;
-    if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return true;
-    if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) return true;
-  }
-  return false;
-}
-
 function ActivityIndicator(): JSX.Element {
   return (
     <div className="flex items-baseline gap-2 text-ui">

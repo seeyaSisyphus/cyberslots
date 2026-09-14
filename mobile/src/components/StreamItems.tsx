@@ -15,6 +15,10 @@
  * 回合边界，仅过滤掉最终渲染项，与桌面 RaceLane 口径一致）。
  */
 import type { RemoteMessage } from '../rpc/protocol';
+
+// 共享真源泛型落地为手机端消息类型（本地别名）。
+type RenderItem = RenderItemOf<RemoteMessage>;
+type StreamItem = StreamItemOf<RemoteMessage>;
 import { MessageBubble } from './MessageBubble';
 import {
   ActivityGroup,
@@ -25,7 +29,7 @@ import {
   TurnStats,
   WorkedForRow,
 } from './TurnParts';
-import { buildStream, foldFinishedTurns, type RenderItem, type StreamItem } from './turnFold';
+import { buildStream, foldFinishedTurns, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 
 /** 单项渲染上下文：可选项缺省时组件各自退化为只读/默认态。 */
 export interface StreamRenderContext {
