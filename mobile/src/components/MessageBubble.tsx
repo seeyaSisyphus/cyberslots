@@ -12,7 +12,7 @@ import { useLongPress } from '../hooks/useLongPress';
 import { useT } from '../i18n';
 import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
-import { sanitizeGoalSystemMessage } from '../services/goal';
+import { sanitizeGoalSystemMessage } from '@shared/goal';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
