@@ -13,8 +13,6 @@ files:
 asarUnpack:
   - "**/@lydell/node-pty*/**"
 extraResources:
-  - from: resources/ai-server
-    to: ai-server
   # computer use 桌面侧车 C# 源码（ComputerHost 首次运行用系统 csc.exe 编译）
   - from: resources/computer-sidecar
     to: computer-sidecar

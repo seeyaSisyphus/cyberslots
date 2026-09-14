@@ -46,7 +46,6 @@ function makeSM(): SessionManager {
     {} as never,
     {} as never,
     {} as never,
-    {} as never,
     { entries: () => [], record: () => undefined } as never,
   );
 }

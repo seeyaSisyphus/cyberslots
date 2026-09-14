@@ -14,7 +14,7 @@ import { stringify } from 'smol-toml';
 import type { McpServer } from '@agentclientprotocol/sdk';
 import type { McpServerEntry } from '@shared/types';
 
-/** codex `-c` 覆盖参数总字符数硬上限：给路由覆盖参数与 spawn 基础命令行留余量后的
+/** codex `-c` 覆盖参数总字符数硬上限：给 spawn 覆盖参数与基础命令行留余量后的
  *  保守预算（Windows 命令行上限 32767）。超出即抛 McpProjectionError，绝不静默截断。 */
 export const CODEX_ARGS_BUDGET = 8000;
 

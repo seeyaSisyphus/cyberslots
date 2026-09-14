@@ -22,7 +22,6 @@ cyberslots/
 │  ├ race/              RaceOrchestrator.ts(赛马状态机,依赖注入RaceSessionHost) RaceManager.ts(组合根,桥SessionManager+IPC+races.json) racePrompts.ts(各阶段提示词, §4.20)
 │  ├ usage/providerQuota.ts 供应商套餐余量/余额（key探测+代查+TTL缓存，§4.16）
 │  ├ terminal/TerminalService.ts 内嵌终端后端（@lydell/node-pty 真 PTY，按会话复用）
-│  ├ proxy/AiServerHost.ts 内置代理托管（utilityProcess、动态端口、协议槽位）
 │  ├ cron/              CronService.ts cronMatch.ts
 │  ├ slash/slashService.ts 斜线命令候选扫描（引擎全局+项目级 skills/commands，只读）
 │  ├ pet/               PetWindow.ts 桌面萌宠窗（模式切换/拖动跟随/位置持久化，§4.28）
@@ -42,7 +41,6 @@ cyberslots/
 │                       SettingsView(全页) ScheduledView(定时任务管理+绑定态锁定+会话过滤空态, §4.9) WorkspaceDialog ErrorBoundary
 │                       cron/(CronBuilder可视化多时间点 TimePicker主题化时间选择 cronFmt多时间点描述, §4.9) CronMigrateDialog(fork/切引擎迁移确认, §4.9)
 │                       workspace/(Panel FileTree(拖放导入) FilePreview(划选添加到对话) DiffView)
-├ resources/ai-server/  内嵌代理（上游原样 + config.js shim + package.json CJS 标记）
 ├ resources/slotbot/    桌面萌宠自包含页（pet.html + pet-preload.cjs + f1~f4 帧图，§4.28）
 ├ scripts/              phase0-verify.mjs probe-fork.mjs probe-endpoints.mjs probe-opencode.mjs 等探针
 ├ docs/phase0-findings.md

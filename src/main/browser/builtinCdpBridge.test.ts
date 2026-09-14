@@ -65,7 +65,7 @@ class CdpClient {
   private seq = 0;
   private readonly pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
   readonly events: Array<{ method: string; params: Record<string, unknown>; sessionId?: string }> = [];
-  /** 全部命令应答的原始 id/sessionId（协议路由断言用）。 */
+  /** 全部命令应答的原始 id/sessionId（按 id/sessionId 路由断言用）。 */
   readonly responses: Array<{ id: number; sessionId?: string }> = [];
 
   private constructor(ws: WebSocket) {

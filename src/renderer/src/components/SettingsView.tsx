@@ -2,7 +2,7 @@
  * SettingsView — full-page settings with a category rail (通用 / 权限 / 存储 /
  * 引擎 / 工具 / 赛马 / 通知 / 快捷键 / 关于). 全页实时保存：无草稿/保存钮，每个控件改动
  * 直接按字段 patch 写回 settings。模型页是 CLI 配置的只读快照
- * （~/.kimi-code、~/.codex）加每引擎一个协议路由开关 — 本程序
+ * （~/.kimi-code、~/.codex）— 本程序
  * 不提供任何配置文件修改功能。
  */
 
@@ -11,7 +11,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, Ci
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, RouteSupport, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
@@ -2979,13 +2979,11 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
   );
 }
 
-// 每引擎一个子页：只读展示 CLI 自己的配置（本程序永不写入）+ 协议路由
-// 开关 + 该引擎的兼容性诊断。未安装时卡片自带安装指引（导航只置灰不禁点）。
+// 每引擎一个子页：只读展示 CLI 自己的配置（本程序永不写入）+ 该引擎的
+// 兼容性诊断。未安装时卡片自带安装指引（导航只置灰不禁点）。
 
 function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const t = useT();
-  const settings = useChatStore((s) => s.settings);
-  const saveSettings = useChatStore((s) => s.saveSettings);
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
@@ -3008,13 +3006,6 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   };
   // 切换引擎子页时重读一次 — 配置文件是磁盘上的活物。
   useEffect(() => reload(), [engine]);
-
-  // 路由开关即时保存（同通知开关），并提示仅对新开会话生效。
-  const setRouting = (e: 'kimi' | 'codex', on: boolean): void => {
-    const routing = { ...(settings?.routing ?? { kimi: false, codex: false }), [e]: on };
-    void saveSettings({ routing });
-  };
-  const routing = settings?.routing ?? { kimi: false, codex: false };
 
   // antigravity 无 CLI 配置快照 — 账号导入池卡片自成一页。
   if (engine === 'antigravity') {
@@ -3053,22 +3044,8 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
         </div>
       ) : (
         <>
-          {engine === 'codex' && (
-            <CodexConfigCard
-              snap={snap.codex}
-              support={snap.routeSupport.codex}
-              routing={routing.codex}
-              onToggle={(on) => setRouting('codex', on)}
-            />
-          )}
-          {engine === 'kimi' && (
-            <KimiConfigCard
-              snap={snap.kimi}
-              support={snap.routeSupport.kimi}
-              routing={routing.kimi}
-              onToggle={(on) => setRouting('kimi', on)}
-            />
-          )}
+          {engine === 'codex' && <CodexConfigCard snap={snap.codex} />}
+          {engine === 'kimi' && <KimiConfigCard snap={snap.kimi} />}
           {engine === 'opencode' && <OpencodeConfigCard snap={snap.opencode} />}
           {engine === 'omp' && <OmpConfigCard snap={snap.omp} />}
           {engine === 'claude' && <ClaudeConfigCard snap={snap.claude} />}
@@ -3178,55 +3155,31 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
 function CardShell({
   title,
   configPath,
-  routing,
-  support,
-  onToggle,
   children,
 }: {
   title: string;
   configPath: string;
-  routing: boolean;
-  support: RouteSupport;
-  onToggle: (on: boolean) => void;
   children: React.ReactNode;
 }): JSX.Element {
-  const t = useT();
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3.5">
-      <div className="mb-1 flex items-center gap-3">
+      <div className="mb-3 flex items-center gap-3">
         <span className="text-[13px] font-semibold">{title}</span>
         <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-ink-faint" title={configPath}>
           {configPath}
         </span>
-        <span className="text-[11px] text-ink-soft">{t('routingSwitch')}</span>
-        <Toggle checked={routing} onChange={onToggle} disabled={!support.ok && !routing} />
-      </div>
-      <div className="mb-3 text-[11px] leading-5 text-ink-faint">
-        {routing ? t('routingOnHint') : t('routingOffHint')}
-        {!support.ok && support.reason && <span className="ml-1 text-warn">⚠ {support.reason}</span>}
-        <span className="ml-1 text-ink-faint/70">{t('routingApplyHint')}</span>
       </div>
       {children}
     </div>
   );
 }
 
-function CodexConfigCard({
-  snap,
-  support,
-  routing,
-  onToggle,
-}: {
-  snap: CodexConfigSnapshot;
-  support: RouteSupport;
-  routing: boolean;
-  onToggle: (on: boolean) => void;
-}): JSX.Element {
+function CodexConfigCard({ snap }: { snap: CodexConfigSnapshot }): JSX.Element {
   const t = useT();
   const authLabel =
     snap.authMode === 'chatgpt' ? t('cfgAuthChatGPT') : snap.authMode === 'apikey' ? t('cfgAuthApiKey') : t('cfgAuthNone');
   return (
-    <CardShell title="Codex" configPath={snap.configPath} routing={routing} support={support} onToggle={onToggle}>
+    <CardShell title="Codex" configPath={snap.configPath}>
       {!snap.exists ? (
         <div className="text-ui text-ink-faint">{t('cfgNotFound')}</div>
       ) : snap.error ? (
@@ -3258,20 +3211,10 @@ function CodexConfigCard({
   );
 }
 
-function KimiConfigCard({
-  snap,
-  support,
-  routing,
-  onToggle,
-}: {
-  snap: KimiConfigSnapshot;
-  support: RouteSupport;
-  routing: boolean;
-  onToggle: (on: boolean) => void;
-}): JSX.Element {
+function KimiConfigCard({ snap }: { snap: KimiConfigSnapshot }): JSX.Element {
   const t = useT();
   return (
-    <CardShell title="Kimi Code" configPath={snap.configPath} routing={routing} support={support} onToggle={onToggle}>
+    <CardShell title="Kimi Code" configPath={snap.configPath}>
       {!snap.exists ? (
         <div className="text-ui text-ink-faint">{t('cfgNotFound')}</div>
       ) : snap.error ? (
@@ -3316,7 +3259,7 @@ function ReadonlyRow({ label, value }: { label: string; value: string }): JSX.El
   );
 }
 
-/** opencode 区块 — 无路由开关（不经 ai-server 协议代理），无 provider
+/** opencode 区块 — 无 provider
  *  管理（凭据/模型完全委托 opencode 自身：zen 免费模型免登录可用）。
  *  catalog 加载后展示「模型展示」管理区 — openchamber 同款黑名单机制，
  *  隐藏的模型不再出现在选择器/赛马配置里（不碰 opencode 配置文件）。 */
@@ -3376,7 +3319,7 @@ function OpencodeConfigCard({ snap }: { snap: OpencodeConfigSnapshot }): JSX.Ele
   );
 }
 
-/** omp (Oh My Pi) 区块 — 无路由开关，凭据/模型完全委托 omp 自身（~/.omp，
+/** omp (Oh My Pi) 区块 — 无 provider 管理，凭据/模型完全委托 omp 自身（~/.omp，
  *  终端运行 `omp` 登录）。展示安装/版本（pin 基线 17.1.8，越线提示契约
  *  风险）与目录加载；并常驻两条行为提示：子代理免审批、魔法关键词。 */
 const OMP_PINNED_VERSION = '17.1.8';
@@ -3461,7 +3404,7 @@ function OmpConfigCard({ snap }: { snap: OmpConfigSnapshot }): JSX.Element {
   );
 }
 
-/** Claude Code 区块 — 无路由开关，凭据/模型完全委托 claude 自身
+/** Claude Code 区块 — 无 provider 管理，凭据/模型完全委托 claude 自身
  *  （终端运行 `claude` 或 `claude login` 登录，或设 ANTHROPIC_API_KEY）。
  *  展示安装/版本/登录布尔态 — 本程序只读不写 ~/.claude，绝不外泄凭据。 */
 function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element {
@@ -4315,7 +4258,7 @@ function OmpModelVisibility({ catalog }: { catalog: OmpCatalog }): JSX.Element {
 
 /** 模型展示管理 — provider 可折叠分组，每行一个眼睛开关（隐藏行半透明
  *  保留在列表里可随时恢复），搭配 provider 级批量隐藏/显示与搜索过滤。
- *  黑名单经 onPersist 即时写回 settings（同本页路由开关 — 不依赖底部保存按钮）。 */
+ *  黑名单经 onPersist 即时写回 settings（即时保存，不依赖底部保存按钮）。 */
 function ModelVisibility({
   rows,
   hiddenList,

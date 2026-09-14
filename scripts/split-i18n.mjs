@@ -35,7 +35,7 @@ const GROUP_TO_DOMAIN = new Map([
   ['统一扩展管理（MCP 服务器 / 技能注册表；新会话生效）', 'settings'],
   ['workspaceTrust 确认框（打开未信任目录时弹出）', 'settings'],
   ['敏感目录权限控制表（fsGuard）', 'settings'],
-  ['模型页（CLI 配置只读展示 + 路由开关）', 'settings'],
+  ['模型页（CLI 配置只读展示）', 'settings'],
   ['设置页（引擎详情 / 账号 / 诊断 / 模型展示 / 赛马默认）', 'settings'],
   ['??????????????', 'settings'],
   ['workspace dialog', 'workspace'],

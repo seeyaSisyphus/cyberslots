@@ -50,4 +50,13 @@
 - **回合错误自动重试机制与生命周期控制（2026-09-13 追加，功能设计遗漏与生命周期收口，详见 §4.189）**：
   - **背景与机制**：针对网络抖动、HTTP 5xx、超时与假正常改判等瞬时故障，主进程 `SessionManager` 协同 `turnRetry.ts` 自动触发带 Full Jitter 的指数退避「继续」重试链（默认 5 次，最大 5 分钟），避免自动化长任务意外中断挂起。
   - **未读状态机与取消收口**：重试退避期间会话 `unread: false` 且不弹系统通知，消除侧栏未读红点干扰；错误卡（`ErrorCard`）提供实时倒计时与「取消」按钮（`IPC.sessionRetryCancel`，waiting 时清理定时器，running 时顺带调用 `adapter.cancel()` 中断在途回合）；重试中与耗尽后强力阻断后续发送队列（`canDispatchQueuedNow`），严格锁定当前模型。
+
+- **协议路由功能整体移除（2026-09-14，功能整体下线，详见 §4.10 与 [index.md](../index.md) 同日条目）**：
+  - **决策与范围**：用户指示「把协议路由相关代码去掉，不需要这个功能了，别波及其他功能」。协议路由原为 kimi / codex 两引擎各一个开关（开 = 本程序 spawn CLI 时前置内置协议转换 server，关 = CLI 直连自己配置的端点）；本次整体下线，两引擎恒定直连各自 CLI 配置，本程序零注入。
+  - **拆除清单**：`src/main/proxy/AiServerHost.ts` 与 `resources/ai-server/**`（codex-server.js / openai-server.js / config.js / client-access.js / kimi-effort.js / kimi-quota-guard.js / codex-multiagent.js）删除，`electron-builder.yml` 的 extraResources 条目移除；`SessionManager` 拆除 kimi 路由镜像 home（`buildKimiRouteMirror`：镜像 config.toml 把 chat base_url 改写指向本地前端）与 codex `-c model_provider=cyberslots` 覆盖（`codexRouteOverrideArgs` / `resolveCodexRouteUpstreams`）；`settings.routing`（`EngineRoutingSettings` / DEFAULTS / migrate 回填）与 `EngineConfigsSnapshot.routeSupport`（`RouteSupport`）删除；设置页开关与中英 i18n 词条删除；`CodexAdapter.modelProvider`、`KimiAdapter` / `KimiKapAdapter` 的 `kimiHome` 注入参数删除；探针 `scripts/probe-routing.mjs`、`scripts/probe-img-strip.mjs` 删除。
+  - **直连现状**：codex 按用户 `~/.codex` 直连（`codexSpawnEnv` 不覆盖 `CODEX_HOME`），模型候选与默认模型取自 model_catalog_json 目录；kimi 不设 `KIMI_CODE_HOME`，ACP 走 `kimi acp`、KAP 走 `KapServerHost.ensure()` 求值默认 home，信任桥 `kimiTrustApi` 与 adapter 走同一 home 解析（不会互相换代重启）。
+  - **保留面**：MCP 注入（`-c mcp_servers.*` / ACP session/new / claude --mcp-config）、directExposureCatalog 的 Deferred 暴露补丁、视觉转写、工具使用提示、回合看门狗、KAP / ACP 双通道、usage 记账等均不受影响。
+  - **随之下线**：responses↔chat 转换（用自备第三方号跑 codex）、代理侧 `stripOldImages` 历史图片迟滞剥离、代理侧 tool_search→function 降级与 `mcp__` 命名空间回程拆分、MiniMax Anthropic web_search 侧信道、kimi 额度守护 / effort 注入 —— 这些能力原先只在路由模式可达，随代理层一并消失。
+  - **验证**：`npm run typecheck` 双配置 + hooks-guard / check-reuse 通过；`npm test` 342 文件 / 2781 用例全绿；`npm run build` 通过。
+
 > [← 返回总览](../index.md)

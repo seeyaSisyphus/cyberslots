@@ -13,13 +13,12 @@ Renderer (React+Tailwind+zustand, i18n zh/en, 二维主题)
         ├ OpencodeServerHost ── 懒启动单例 serve（自选空闲端口 + 随机 Basic 密码）
         ├ OpencodeEventHub ── 每 directory 一条 SSE，按 sessionID 分发到 adapter
         ├ TerminalService ── 每会话一个真 PTY（@lydell/node-pty ConPTY），面板内嵌终端后端
-        ├ AiServerHost ── utilityProcess.fork(codex-server.js)，127.0.0.1 动态端口
         ├ ConfigWriter ── userData/kimi-home/config.toml + userData/codex-home/config.toml
         ├ CronService ── 定时任务（零依赖 cron 匹配器 + 无头/绑定会话）
         └ windowTheme ── 无边框标题栏随主题换色（titleBarOverlay）
 
   kimi acp  → 各 provider 官方端点直连（config.toml type=openai / openai_responses）
-  codex     → 内置代理 →（模型名含协议路由：chat 槽走 responses↔chat 转换，responses 槽直通）
+  codex     → 直连用户 ~/.codex 配置/登录（app-server 直接发起；2026-09-14 起内置代理与协议路由已整体移除）
 ```
 
 - 数据目录：dev 为 `%APPDATA%/cyberslots`，打包版为 exe 同级 `./data`

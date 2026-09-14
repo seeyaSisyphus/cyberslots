@@ -128,8 +128,6 @@ interface QuestionFlow {
 
 export interface KimiKapAdapterOptions {
   host: KapServerHost;
-  /** 路由镜像 home（KIMI_CODE_HOME）；缺省 = 用户自己的 ~/.kimi-code。 */
-  kimiHome?: string;
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
@@ -269,7 +267,7 @@ export class KimiKapAdapter implements EngineAdapter {
 
   async start(): Promise<{ engineSessionId: string }> {
     this.emit({ type: 'session.status', status: 'starting' });
-    this.server = await this.opts.host.ensure(this.opts.kimiHome);
+    this.server = await this.opts.host.ensure();
 
     this.sessionId = await this.openSession();
     await this.connectWs();
@@ -1063,7 +1061,7 @@ export class KimiKapAdapter implements EngineAdapter {
     setTimeout(() => {
       if (this.disposed || this.ws) return;
       void this.opts.host
-        .ensure(this.opts.kimiHome)
+        .ensure()
         .then((server) => {
           this.server = server;
           return this.connectWs();

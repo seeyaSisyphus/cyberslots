@@ -1291,7 +1291,7 @@ export interface CyberSlotsApi {
   providerQuota(force?: boolean): Promise<ProviderQuotaInfo[]>;
   /** 当前生效费率表（含来源标记 user/online/builtin）— 设置页费率管理用。 */
   pricingTable(): Promise<PricingSourceEntry[]>;
-  /** CLI 配置只读快照（~/.kimi-code、~/.codex）+ 路由可用性。
+  /** CLI 配置只读快照（~/.kimi-code、~/.codex 及各引擎 CLI 探测）。
    *  force = 跳过主进程短 TTL 缓存；选择器展开等非显式场景不传。 */
   engineConfigsGet(force?: boolean): Promise<EngineConfigsSnapshot>;
   /** opencode 模型目录（主进程代理 /config/providers，按需启动 server）。 */

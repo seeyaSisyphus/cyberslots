@@ -3,9 +3,8 @@
  * v2 thread/turn/item surface, verified against codex CLI 0.145.0 docs)
  * and translates its event stream into engine-agnostic `EngineEvent`s.
  *
- * The model provider is always the embedded ai-server proxy
- * ("cyberslots" in the app-managed CODEX_HOME/config.toml): routing to
- * kimi/minimax hides in the model name, so codex never sees a real key.
+ * 模型与凭据完全委托 codex 自身：CLI 直连用户 ~/.codex 的登录/端点配置，
+ * 本程序只做进程级参数覆盖（MCP 注入、catalog 补丁、developer_instructions）。
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
@@ -103,13 +102,12 @@ export interface CodexAdapterOptions {
   unattended?: boolean;
   /** Optional explicit path to codex bin/codex.js (settings override). */
   cliEntry?: string;
-  /** 路由开启时的 `-c key=value` 命令行覆盖（零文件写入）。 */
+  /** `-c key=value` 命令行覆盖（零文件写入；MCP 注入 / catalog 补丁 /
+   *  developer_instructions / 子代理角色等）。 */
   configOverrideArgs?: string[];
   /** 多根工作区的其余根目录 — 并入 workspace-write 沙盒的额外可写根
    *  （提示注入只让模型「知道」目录，沙盒放行必须走这里）。 */
   extraWritableRoots?: string[];
-  /** 路由开启时指定的 model_provider；缺省 = 用户配置默认。 */
-  modelProvider?: string;
   /** Model aliases to surface in the model picker. */
   availableModels?: string[];
   /** model_catalog_json 里当前模型的 input_modalities（自动识别文档输入能力）。 */
@@ -404,7 +402,6 @@ export class CodexAdapter implements EngineAdapter {
     // 静默忽略 — 那时靠 spawn 级 `-c writable_roots` 覆盖兑底（两者等效）。
     const extraRoots = this.opts.extraWritableRoots ?? [];
     if (extraRoots.length) threadParams.runtimeWorkspaceRoots = [this.opts.cwd, ...extraRoots];
-    if (this.opts.modelProvider) threadParams.modelProvider = this.opts.modelProvider;
     if (this.modelId) threadParams.model = this.modelId;
 
     const thread = this.opts.resumeThreadId

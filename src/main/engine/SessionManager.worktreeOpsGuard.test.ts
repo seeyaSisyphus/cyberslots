@@ -46,7 +46,6 @@ function makeSM(): SessionManager {
     {} as never,
     {} as never,
     {} as never,
-    {} as never,
     { ensure: vi.fn(async () => ({ origin: 'http://127.0.0.1:1', gen: 1 })) } as never,
     {} as never,
     { entries: () => [], record: () => undefined } as never,

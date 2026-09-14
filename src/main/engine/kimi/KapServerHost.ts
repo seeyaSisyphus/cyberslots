@@ -100,7 +100,7 @@ export function detectKap(explicitHome?: string): KapDetection {
 export class KapServerHost {
   private child: ChildProcess | undefined;
   private info: KapServerInfo | undefined;
-  /** 本次 info 对应的 home（路由镜像切换后需换 server）。 */
+  /** 本次 info 对应的 home（切换后需换 server）。 */
   private homeKey = '';
   /** 复用的外来实例（用户自己跑的 kimi web）— 不归我们杀。 */
   private external = false;
@@ -136,7 +136,7 @@ export class KapServerHost {
     return this.detection;
   }
 
-  /** 确保 server 可用（幂等；并发汇合）。home 变化（路由镜像开关）时换代重启。 */
+  /** 确保 server 可用（幂等；并发汇合）。home 变化时换代重启。 */
   ensure(explicitHome?: string, secondaryModel?: { key: string; payload: Record<string, unknown> }): Promise<KapServerInfo> {
     const home = kimiHomeOf(explicitHome);
     if (secondaryModel) this.secondaryModel = secondaryModel;
@@ -349,7 +349,7 @@ export class KapServerHost {
   }
 }
 
-/** kimiSpawnEnv 语义：仅显式 home（路由镜像）才设 KIMI_CODE_HOME；
+/** kimiSpawnEnv 语义：仅显式 home 才设 KIMI_CODE_HOME；
  *  home 等于默认 ~/.kimi-code 时传 undefined 让 kimi 用自己的解析。 */
 function explicitOrUndefined(home: string): string | undefined {
   const def = join(homedir(), '.kimi-code');

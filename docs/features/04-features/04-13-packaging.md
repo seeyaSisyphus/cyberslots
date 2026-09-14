@@ -28,7 +28,7 @@
 - `signAndEditExecutable: false` + `forceCodeSigning: false`：当前不签名，规避 winCodeSign 相关联网/权限问题
 - `afterPack: scripts/after-pack.cjs`：用 resedit 离线把品牌图标写入 `CyberSlots.exe`
 - `asarUnpack: **/@lydell/node-pty*/**`：内嵌终端原生 `.node` 必须解包才能 dlopen
-- `extraResources`：ai-server、computer-sidecar、notify-sidecar、icon、slotbot、notify-popup 等随包携带
+- `extraResources`：computer-sidecar、notify-sidecar、icon、slotbot、notify-popup 等随包携带
 
 ## 数据目录
 

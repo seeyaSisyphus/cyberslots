@@ -19,7 +19,6 @@ vi.mock('../config/engineConfigs', () => ({
     antigravity: { installed: true },
     claude: { installed: true },
     dsh: { installed: true },
-    routeSupport: { kimi: { ok: true }, codex: { ok: true } },
   })),
 }));
 
@@ -279,7 +278,6 @@ describe('CronService 多目标批量任务', () => {
       antigravity: { installed: true },
       claude: { installed: true },
       dsh: { installed: true },
-      routeSupport: { kimi: { ok: false }, codex: { ok: true } },
     } as never);
     const { svc, sessions } = makeService();
     svc.save(task({ switchEngine: 'kimi' }));

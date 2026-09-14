@@ -50,7 +50,7 @@ export function resolveKimiCli(extraArgs: string[], explicitEntry?: string): Spa
 /** Env for spawned kimi processes:
  *  用自带 Electron 跑 JS 脚本时需 ELECTRON_RUN_AS_NODE=1；
  *  若跑系统 Node 或 PATH shim，则清除此变量保持纯净环境。
- *  kimiHome 仅在路由开启时传入（镜像 home）；不传则不设
+ *  kimiHome 仅在内嵌宿主显式指定 home 时传入；不传则不设
  *  KIMI_CODE_HOME → kimi 用自己的 ~/.kimi-code（用户配置直连）。 */
 export function kimiSpawnEnv(kimiHome?: string, command?: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };

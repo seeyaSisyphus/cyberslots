@@ -86,6 +86,8 @@ flowchart TD
 
 ### 3. 本地 AI-Server 代理层：历史图片 Cache-Aware 迟滞剥离
 
+> ⚠️ **2026-09-14 状态更新**：该能力所依托的内置 ai-server 代理层（`resources/ai-server/`）已随「协议路由功能整体移除」删除，本节保留为历史设计记录，当前代码中不再存在该实现（详见 [04-12-engine-layer.md](04-12-engine-layer.md) 与 [../index.md](../index.md) 同日条目）。
+
 - **切点分析与精准下沉**：
   - 应用层每轮只向引擎投递最新增量消息，不重放历史；真正的历史图片累积发生在「引擎内部会话历史 $\to$ LLM Provider API」链路中；
   - 因此将图片剥离能力下沉到本机的本地反向代理服务（`resources/ai-server/`），在 `codex-server.js` 与 `openai-server.js` 处理多轮请求体时单点接入。
@@ -111,11 +113,11 @@ flowchart TD
 | `src/main/browser/snapshot.test.ts` | 单元测试 | 新增 ancestorPath 深度边界、单节点、多级父系等 4 个单测及断言更新（23/23 全绿） |
 | `src/main/browser/BrowserService.ts` | 核心服务 | 大载荷自动落盘（spillPayloadResult/prunePayloadDir）；写后 ≤600ms settle；快照 10s 超时 $\to$ stale $\to$ 探针降级链 |
 | `src/main/browser/BrowserService.test.ts` | 单元测试 | 补充大载荷落盘与滚动清理、写动作 settle 调用、快照降级链等 11 个专项单测 |
-| `resources/ai-server/config.js` | 代理配置 | 声明 IMG_STRIP_KEEP（默认 2）与 IMG_STRIP_BATCH（默认 4）环境变量与默认值 |
-| `resources/ai-server/codex-server.js` | 代理服务 | codex 路由单点接入 stripOldImagesFromInput 迟滞批量剥离 |
-| `resources/ai-server/openai-server.js` | 代理服务 | kimi 路由单点接入 stripOldImagesFromMessages 迟滞批量剥离 |
-| `scripts/probe-img-strip.mjs` | 验证探针 | 自包含双路由代理集成探针（12/12 测试项全绿） |
-| `AGENTS.md` | 研发规范 | 根目录规范沉淀：browser/computer token 工程、tree-first 与 screen 默认坐标、代理层历史图片迟滞剥离 |
+| `resources/ai-server/config.js` | 代理配置 | 声明 IMG_STRIP_KEEP（默认 2）与 IMG_STRIP_BATCH（默认 4）环境变量与默认值（2026-09-14 已随协议路由功能整体移除） |
+| `resources/ai-server/codex-server.js` | 代理服务 | codex 路由单点接入 stripOldImagesFromInput 迟滞批量剥离（2026-09-14 已随协议路由功能整体移除） |
+| `resources/ai-server/openai-server.js` | 代理服务 | kimi 路由单点接入 stripOldImagesFromMessages 迟滞批量剥离（2026-09-14 已随协议路由功能整体移除） |
+| `scripts/probe-img-strip.mjs` | 验证探针 | 自包含双路由代理集成探针（12/12 测试项全绿）（2026-09-14 已随协议路由功能整体移除） |
+| `AGENTS.md` | 研发规范 | 根目录规范沉淀：browser/computer token 工程、tree-first 与 screen 默认坐标、代理层历史图片迟滞剥离（2026-09-14 已随协议路由功能整体移除） |
 
 ---
 

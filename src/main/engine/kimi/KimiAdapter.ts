@@ -58,8 +58,6 @@ const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
 const QUESTION_OPTION_RE = /^q\d+_(opt_\d+|skip)$/;
 
 export interface KimiAdapterOptions {
-  /** 路由镜像 home（设 KIMI_CODE_HOME）；缺省 = 用户自己的 ~/.kimi-code。 */
-  kimiHome?: string;
   /** Session working directory. */
   cwd: string;
   modelId?: string;
@@ -148,7 +146,7 @@ export class KimiAdapter implements EngineAdapter {
     const child = spawn(spec.command, spec.args, {
       cwd: this.opts.cwd,
       shell: spec.shell ?? false,
-      env: kimiSpawnEnv(this.opts.kimiHome, spec.command),
+      env: kimiSpawnEnv(undefined, spec.command),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     });

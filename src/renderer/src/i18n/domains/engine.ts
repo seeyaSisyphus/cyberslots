@@ -4,9 +4,9 @@
  */
 
 export const zh = {
-  engineHintCodex: "主引擎 · app-server · 直连 ~/.codex 配置/登录（可开协议路由）",
+  engineHintCodex: "主引擎 · app-server · 直连 ~/.codex 配置/登录",
   engineHintOpencode: "第二引擎 · HTTP · 直连 opencode 已连接的 provider（zen 免费模型免登录可用）",
-  engineHintKimi: "第三引擎 · ACP · 直连 ~/.kimi-code 配置（可开协议路由）",
+  engineHintKimi: "第三引擎 · ACP · 直连 ~/.kimi-code 配置",
   engineHintOmp: "第四引擎 · ACP · 直连 ~/.omp 配置（原生 fork/plan 沙箱，子代理/LSP 全工具面）",
   engineHintAntigravity: "第五引擎 · headless · agy CLI（Gemini/Claude 多模型，支持账号切换）",
   engineHintClaude: "第六引擎 · stream-json · claude CLI（直连 ~/.claude 登录/ANTHROPIC_API_KEY，原生 plan/权限审批）",
@@ -55,9 +55,9 @@ export const zh = {
 };
 
 export const en: Record<keyof typeof zh, string> = {
-  engineHintCodex: "Primary · app-server · direct to ~/.codex config/login (protocol routing optional)",
+  engineHintCodex: "Primary · app-server · direct to ~/.codex config/login",
   engineHintOpencode: "Second · HTTP · direct to opencode-connected providers (zen free models, no login)",
-  engineHintKimi: "Third · ACP · direct to ~/.kimi-code config (protocol routing optional)",
+  engineHintKimi: "Third · ACP · direct to ~/.kimi-code config",
   engineHintOmp: "Fourth · ACP · direct to ~/.omp config (native fork/plan sandbox, subagents/LSP full toolset)",
   engineHintAntigravity: "Fifth · headless · agy CLI (Gemini/Claude multi-model, account switching)",
   engineHintClaude: "Sixth · stream-json · claude CLI (direct ~/.claude login/ANTHROPIC_API_KEY, native plan/permission approval)",

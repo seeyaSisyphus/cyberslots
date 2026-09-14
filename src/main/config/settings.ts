@@ -1,8 +1,8 @@
 /**
- * App settings — persisted under userData/settings.json. 自「配置只读 +
- * 路由开关」改版后不再存储任何供应商/密钥：模型端点的唯一真源是
+ * App settings — persisted under userData/settings.json. 自「配置只读」
+ * 改版后不再存储任何供应商/密钥：模型端点的唯一真源是
  * CLI 自己的配置文件（~/.kimi-code、~/.codex，只读），这里只保留
- * UI 偏好与每引擎的路由开关。
+ * UI 偏好。
  */
 
 import { app } from 'electron';
@@ -531,7 +531,6 @@ const DEFAULTS: AppSettings = {
   errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 5_000, maxDelayMs: 300_000, jitterRatio: 0.25 },
   titleGen: { mode: 'program', baseUrl: '', apiKey: '', model: '' },
   workspaces: [],
-  routing: { kimi: false, codex: false },
   opencodeHiddenModels: [],
   ompHiddenModels: [],
   antigravityDefaultModel: '',
@@ -755,7 +754,7 @@ function sanitizeUserPricing(raw: unknown): PricingEntry[] {
 }
 
 /** Backfill fields added over time; silently drop the legacy provider
- *  store (pre-routing builds kept providers/keys in settings.json). */
+ *  store (legacy builds kept providers/keys in settings.json). */
 function migrate(stored: Record<string, unknown>): AppSettings {
   const s = stored as Partial<AppSettings> & {
     providers?: unknown;
@@ -796,7 +795,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     errorRetry: sanitizeErrorRetry(s.errorRetry),
     titleGen: { ...DEFAULTS.titleGen, ...(s.titleGen ?? {}) },
     workspaces: s.workspaces ?? [],
-    routing: { ...DEFAULTS.routing, ...(s.routing ?? {}) },
     opencodeHiddenModels: Array.isArray(s.opencodeHiddenModels)
       ? s.opencodeHiddenModels.filter((x): x is string => typeof x === 'string')
       : [],

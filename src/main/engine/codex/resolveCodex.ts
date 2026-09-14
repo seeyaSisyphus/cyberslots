@@ -65,7 +65,7 @@ export function resolveCodexCli(extraArgs: string[], explicitEntry?: string): Co
 
 /** Env for spawned codex processes: Electron-as-Node；不再覆盖
  *  CODEX_HOME — codex 始终用用户自己的 ~/.codex（登录/会话/配置），
- *  路由开关只通过 `-c` 命令行覆盖生效，零文件写入。
+ *  本程序只做进程级环境准备，不写任何配置文件。
  *  直启 vendor exe（managedRoot 存在）时补回 codex.js 启动器原本会设的
  *  CODEX_MANAGED_* 变量，保持行为一致。 */
 export function codexSpawnEnv(managedRoot?: string): NodeJS.ProcessEnv {

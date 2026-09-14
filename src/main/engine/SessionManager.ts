@@ -48,21 +48,12 @@ import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
 import { DshAdapter } from './dsh/DshAdapter';
 import type { DshServerHost } from './dsh/DshServerHost';
 import type { DshCatalogService } from './dsh/DshCatalog';
-import {
-  buildKimiRouteMirror,
-  codexRouteOverrideArgs,
-  kimiHomeDir,
-  readCodexConfig,
-  readKimiConfig,
-  resolveCodexRouteUpstreams,
-  resolveKimiRouteUpstreams,
-} from '../config/engineConfigs';
+import { kimiHomeDir, readCodexConfig } from '../config/engineConfigs';
 import type { SettingsStore } from '../config/settings';
 import { L } from '../i18n';
 import { dirKey, trustService, UntrustedWorkspaceError } from '../trust/trustService';
 import { mapRootToWorktree, mapWorktreeToRoot, sharesWorktree, uniqueWorktreeEntries, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { notifyWithSession } from '../notify';
-import type { AiServerHost } from '../proxy/AiServerHost';
 import { routeSlashPrompt } from '../slash/slashService';
 import { mergeMcpServerMaps, McpProjectionError, registryAcpServers, registryClaudeServers, registryCodexArgs, tomlScalar } from '../extension/mcpProjection';
 import { codexDeveloperInstructionsArgs, mcpInjectedToolHint } from './mcpToolHints';
@@ -405,7 +396,6 @@ export class SessionManager {
 
   constructor(
     private readonly settings: SettingsStore,
-    private readonly proxy: AiServerHost,
     private readonly opencodeHost: OpencodeServerHost,
     private readonly opencodeHub: OpencodeEventHub,
     private readonly kapHost: KapServerHost,
@@ -450,18 +440,8 @@ export class SessionManager {
 
   // ---------------------------------------------------------- workspaceTrust（kimi 桥）
 
-  /** 与 buildAdapter 的 kimi 分支同一套 home 解析：路由开 → 镜像 home；关 → 用户 home。 */
-  private async kimiTrustHome(): Promise<string> {
-    const settings = this.settings.get();
-    if (!settings.routing.kimi) return kimiHomeDir();
-    const kimiCfg = readKimiConfig();
-    if (!kimiCfg.exists) throw new Error(L(`未找到 Kimi Code 配置（${kimiCfg.configPath}），无法启用路由`, `Kimi Code config not found (${kimiCfg.configPath}) — cannot enable routing`));
-    const port = await this.proxy.ensureKimiFront(resolveKimiRouteUpstreams(kimiCfg));
-    return buildKimiRouteMirror(app.getPath('userData'), kimiCfg, port);
-  }
-
   private async kimiTrustApi<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
-    const home = await this.kimiTrustHome();
+    const home = kimiHomeDir();
     const info = await this.kapHost.ensure(home);
     const res = await fetch(`${info.origin}/api/v1${path}`, {
       method,
@@ -4866,19 +4846,10 @@ export class SessionManager {
     const sessionRoots = this.effectiveWorkspaceRoots(meta);
     const extraRoots = sessionRoots.filter((f) => !isSameWorkspacePath(f, meta.cwd));
     if (meta.engine === 'kimi') {
-      // 路由开：镜像 home（base_url 指向本地 chat 前端）；关：不设
-      // KIMI_CODE_HOME → kimi 直接用用户自己的 ~/.kimi-code 配置。
+      // 不设 KIMI_CODE_HOME → kimi 直接用用户自己的 ~/.kimi-code 配置。
       // 多根工作区：kimi 无原生多根通道 — 仅靠 contextSeed 提示注入，
       // 好在 kimi 的文件工具允许绝对路径访问工作区外目录。
-      let kimiHome: string | undefined;
-      if (settings.routing.kimi) {
-        const kimiCfg = readKimiConfig();
-        if (!kimiCfg.exists) throw new Error(L(`未找到 Kimi Code 配置（${kimiCfg.configPath}），无法启用路由`, `Kimi Code config not found (${kimiCfg.configPath}) — cannot enable routing`));
-        const port = await this.proxy.ensureKimiFront(resolveKimiRouteUpstreams(kimiCfg));
-        kimiHome = buildKimiRouteMirror(app.getPath('userData'), kimiCfg, port);
-      }
       const kimiOpts = {
-        kimiHome,
         cwd: meta.cwd,
         modelId: meta.modelId,
         permissionMode: meta.permissionMode,
@@ -4899,7 +4870,7 @@ export class SessionManager {
         meta.kimiChannel === 'acp' && !!resumeSessionId && this.getMessages(meta.id).length > 0;
       if (settings.kimiPreferKap && !stickyAcp) {
         try {
-          await this.kapHost.ensure(kimiHome);
+          await this.kapHost.ensure();
           meta.kimiChannel = 'kap';
           // KAP 通道暂无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
           browserTools?.logDegraded('kimi');
@@ -4923,31 +4894,19 @@ export class SessionManager {
       return new KimiAdapter({ ...kimiOpts, mcpServers: kimiMcp.length ? kimiMcp : undefined }, sink);
     }
     if (meta.engine === 'codex') {
-      // 路由开：纯 `-c` 命令行覆盖指向本地 responses 前端（零文件写入）；
-      // 关：不加覆盖，codex 完全按用户 ~/.codex 配置/登录直连。
-      let overrideArgs: string[] = [];
+      // 不加任何模型侧 `-c` 覆盖，codex 完全按用户 ~/.codex 配置/登录直连。
       let availableModels: string[] = [];
       const codexCfg = readCodexConfig();
-      if (settings.routing.codex) {
-        const kimiCfg = readKimiConfig();
-        const ups = resolveCodexRouteUpstreams(codexCfg, kimiCfg);
-        if (!ups.chat && !ups.responses) throw new Error(L('Codex 路由无可用上游端点（见设置-模型页）', 'Codex routing has no usable upstream endpoint (see Settings → Engines)'));
-        const port = await this.proxy.ensureCodexFront(ups);
-        overrideArgs = codexRouteOverrideArgs(port);
-        // 路由模式下模型名驱动路由：候选 = kimi 配置的模型别名。
-        availableModels = kimiCfg.providers.flatMap((p) => p.models.map((m) => m.alias));
-      } else {
-        // 直连：候选 = model_catalog_json 目录（slug 即 model 参数），无目录
-        // 时退回配置默认模型；配置默认模型不在目录里时也补进候选。
-        const catalog = codexCfg.catalogModels ?? [];
-        if (catalog.length) availableModels = catalog.map((m) => m.slug);
-        else if (codexCfg.model) availableModels = [codexCfg.model];
-        if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
-      }
-      // 直连未显式选模型时加载 ~/.codex/config.toml 的默认 model —
+      // 模型候选 = model_catalog_json 目录（slug 即 model 参数），无目录
+      // 时退回配置默认模型；配置默认模型不在目录里时也补进候选。
+      const catalog = codexCfg.catalogModels ?? [];
+      if (catalog.length) availableModels = catalog.map((m) => m.slug);
+      else if (codexCfg.model) availableModels = [codexCfg.model];
+      if (codexCfg.model && !availableModels.includes(codexCfg.model)) availableModels.unshift(codexCfg.model);
+      // 未显式选模型时加载 ~/.codex/config.toml 的默认 model —
       // UI 与实际生效模型一致，且下发值等于 codex 自身默认，不改变行为。
-      const directModelId = meta.modelId || codexCfg.model || '';
-      const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === directModelId)?.inputModalities;
+      const configuredModelId = meta.modelId || codexCfg.model || '';
+      const codexModelInputModalities = codexCfg.catalogModels?.find((m) => m.slug === configuredModelId)?.inputModalities;
       // codexConfigArgs 真实注入 browser/computer MCP → 会话 system prompt 注入
       // 工具使用提示（-c developer_instructions=，AGENTS.md 独立通道不受影响）。
       const toolHint = mcpInjectedToolHint({
@@ -4969,7 +4928,7 @@ export class SessionManager {
       return new CodexAdapter(
         {
           cwd: meta.cwd,
-          modelId: settings.routing.codex ? meta.modelId : directModelId,
+          modelId: configuredModelId,
           permissionMode: meta.permissionMode,
           planMode: meta.planMode,
           resumeThreadId: resumeSessionId,
@@ -4977,7 +4936,6 @@ export class SessionManager {
           // 赛马角色会话无人值守（对齐 claude unattended）。
           unattended: !!meta.raceId,
           configOverrideArgs: [
-            ...overrideArgs,
             ...mcpOverrideArgs,
             ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
             ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPrompt(engineSysPrompt, toolHint) ?? ''),
@@ -4987,7 +4945,6 @@ export class SessionManager {
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
           // OS 沙盒会硬拦写的引擎）。
           extraWritableRoots: extraRoots,
-          modelProvider: settings.routing.codex ? 'cyberslots' : undefined,
           availableModels,
           modelInputModalities: codexModelInputModalities,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
@@ -4998,7 +4955,7 @@ export class SessionManager {
     }
     if (meta.engine === 'opencode') {
       // 共享单例 serve（按 x-opencode-directory 头路由多目录）；
-      // 模型/凭据完全委托 opencode 自身配置，无协议路由。
+      // 模型/凭据完全委托 opencode 自身配置。
       // opencode 为共享 server 进程：无 per-session MCP 注入面（全局配置只读
       // 政策不改写）→ 浏览器/桌面工具对该引擎降级关闭。
       browserTools?.logDegraded('opencode');
@@ -5031,7 +4988,7 @@ export class SessionManager {
     }
     if (meta.engine === 'dsh') {
       // 共享单例 `dsh web`（host 级单进程多会话，懒启动 ensure 驱动）；
-      // 模型/凭据完全委托 DSH 自身配置，无协议路由。dsh 为共享 server
+      // 模型/凭据完全委托 DSH 自身配置。dsh 为共享 server
       // 进程：无 per-session MCP 注入面 → 浏览器/桌面/视觉工具对该引擎降级关闭。
       browserTools?.logDegraded('dsh');
       computerTools?.logDegraded('dsh');
@@ -5063,7 +5020,7 @@ export class SessionManager {
       const ompMcpServers: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'omp')];
       // 每会话一个 `omp acp` 子进程（ACP，同 kimi 基建）。approval 与
       // 精细思考档走 spawn flag（probe-omp-findings §3）；模型/凭据完全
-      // 委托 omp 自身（~/.omp），无协议路由。
+      // 委托 omp 自身（~/.omp）。
       // ACP 通道真实注入 browser/computer MCP → 会话 system prompt 注入
       // 工具使用提示（omp acp --append-system-prompt，进程级即会话级）。
       const toolHint = mcpInjectedToolHint({
@@ -5123,7 +5080,7 @@ export class SessionManager {
     if (meta.engine === 'claude') {
       // 常驻 `claude -p --input-format stream-json --output-format stream-json`
       // 子进程（双向 stream-json）。模型/凭据完全委托 claude 自身
-      // （OAuth token / ANTHROPIC_API_KEY），无协议路由。多根工作区的其余
+      // （OAuth token / ANTHROPIC_API_KEY）。多根工作区的其余
       // 根目录经 --add-dir 放行（首个根是进程 cwd）。
       // claudeMergedMcpConfigPath 真实注入 browser/computer MCP → 会话 system
       // prompt 注入工具使用提示（--append-system-prompt，追加不覆盖默认 system）。

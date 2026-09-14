@@ -5,7 +5,7 @@
  *   kimi        引擎原生：home 持久化 workspace-trust 文档，KAP REST
  *               GET/POST /v1/workspaces/{id}/trust；ACP 每次新进程启动读同一
  *               记录，故经 KAP 写入即两通道覆盖。桥由 SessionManager 注册
- *               （它持有 kapHost 与路由镜像逻辑）。
+ *               （它持有 kapHost ，负责 KAP REST 调用）。
  *   codex       ~/.codex/config.toml [projects."<path>"] trust_level="trusted"；
  *               未决定 → 默认只读沙盒 + 项目本地配置/hooks 禁用。本服务直接
  *               读写该文件（官方 set_project_trust_level 同款格式，键优先 git

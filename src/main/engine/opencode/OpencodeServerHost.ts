@@ -3,7 +3,7 @@
  *
  * 全部 opencode 会话共享一个 server 进程（opencode 官方设计即单实例、
  * 按请求 x-opencode-directory 头路由多目录）。生命周期模式沿用
- * AiServerHost：starting promise 去重、exit 自清理、退出树杀；不做
+ * 共用模式：starting promise 去重、exit 自清理、退出树杀；不做
  * 周期健康守护 —— 进程挂了走「error 态 + 下次操作懒重启」。
  *
  * 安全：serve 未设 OPENCODE_SERVER_PASSWORD 时 127.0.0.1 上无鉴权，

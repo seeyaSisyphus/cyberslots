@@ -32,8 +32,8 @@ describe('mcpServerNamesFromCodexArgs', () => {
     expect(mcpServerNamesFromCodexArgs(args)).toEqual(['beta', 'alpha']);
   });
 
-  it('无 mcp 覆盖参数 → 空数组（路由 -c 覆盖不误配）', () => {
-    const args = ['app-server', '-c', 'model_provider="cyberslots"', '-c', 'features.default_mode_request_user_input=true'];
+  it('无 mcp 覆盖参数 → 空数组（其他 -c 覆盖不误配）', () => {
+    const args = ['app-server', '-c', 'model_provider="custom"', '-c', 'features.default_mode_request_user_input=true'];
     expect(mcpServerNamesFromCodexArgs(args)).toEqual([]);
   });
 });

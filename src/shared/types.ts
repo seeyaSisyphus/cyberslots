@@ -1587,13 +1587,6 @@ export interface ManagedSkillEntry {
 
 // ------------------------------------------------------------- settings
 
-/** 每引擎的协议路由开关：true = 调用 CLI 时前置本程序的协议转换
- *  server；false = CLI 直连其自己配置文件里的端点（本程序零干预）。 */
-export interface EngineRoutingSettings {
-  kimi: boolean;
-  codex: boolean;
-}
-
 // 本程序只读取 CLI 自己的配置文件（~/.kimi-code、~/.codex），永不写入；
 // key 绝不以明文跨进 renderer，只给 hasKey 标记。
 
@@ -1812,12 +1805,6 @@ export interface OmpConfigSnapshot {
   error?: string;
 }
 
-export interface RouteSupport {
-  ok: boolean;
-  /** 不可路由时的人话原因（已 i18n 化的中文，renderer 直接展示）。 */
-  reason?: string;
-}
-
 /** Antigravity CLI (`agy`) 只读快照（静态探测，不进会话）。永不写入。 */
 export interface AntigravityConfigSnapshot {
   installed: boolean;
@@ -1976,7 +1963,6 @@ export interface EngineConfigsSnapshot {
   antigravity: AntigravityConfigSnapshot;
   claude: ClaudeConfigSnapshot;
   dsh: DshConfigSnapshot;
-  routeSupport: { kimi: RouteSupport; codex: RouteSupport };
 }
 
 /** A named multi-folder workspace (sidebar top-level group). */
@@ -2157,8 +2143,6 @@ export interface AppSettings {
   workspaces: WorkspaceInfo[];
   /** 赛马默认配置（各角色引擎/模型/思考档 + 第三选手开关）。 */
   race: RaceSettings;
-  /** 协议路由开关（仅影响本程序内 spawn 的 CLI，不碰用户配置文件）。 */
-  routing: EngineRoutingSettings;
   /** opencode 隐藏模型黑名单（slug = providerID/modelID）。默认全显示，
    *  只影响本程序内的选择器/赛马配置展示 — 不写 opencode 配置文件。 */
   opencodeHiddenModels: string[];

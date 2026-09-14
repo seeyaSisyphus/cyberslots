@@ -16,7 +16,6 @@ import { SessionManager } from './engine/SessionManager';
 import { compatAudit } from './engine/compatAudit';
 import { CronService } from './cron/CronService';
 import { RaceManager } from './race/RaceManager';
-import { AiServerHost } from './proxy/AiServerHost';
 import { OpencodeServerHost } from './engine/opencode/OpencodeServerHost';
 import { OpencodeEventHub } from './engine/opencode/OpencodeEventHub';
 import { KapServerHost } from './engine/kimi/KapServerHost';
@@ -85,7 +84,6 @@ try {
 let mainWindow: BrowserWindow | undefined;
 let sessions: SessionManager | undefined;
 let cron: CronService | undefined;
-let proxy: AiServerHost | undefined;
 let opencodeHost: OpencodeServerHost | undefined;
 let kapHost: KapServerHost | undefined;
 let dshHost: DshServerHost | undefined;
@@ -442,7 +440,6 @@ function startApp(): void {
     sweepOldShards();
     setMainLang(settings.get().language);
     initNotificationCenter(settings, () => mainWindow);
-    proxy = new AiServerHost();
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost();
@@ -459,7 +456,7 @@ function startApp(): void {
     terminal = new TerminalService();
     // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
-    sessions = new SessionManager(settings, proxy, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
+    sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id
@@ -659,7 +656,6 @@ function startApp(): void {
     log.info('app.shutdown', 'before-quit: disposing services', { cleanedUp, isDev });
     remote?.dispose(); // 关闭 relay WSS + 退订回调
     cron?.stop();
-    proxy?.stop();
     opencodeHost?.stop();
     kapHost?.stop();
     dshHost?.stop();

@@ -8,8 +8,7 @@
  * Kimi chat 转换）三个环节都不兼容：上游静默丢弃 tool_search/namespace 条目、
  * 三方模型不会发 tool_search_call、chat 协议没有 namespace 字段
  * → 模型永远看不见 MCP 工具（实测 deepseek 报「没有 MCP 工具」）。
- * 代理侧（resources/ai-server/codex-server.js）已做双向翻译兜底；本模块是更
- * 干净的上游解法：catalog 模型 supports_search_tool=false 时 core 走
+ * 解法：catalog 模型 supports_search_tool=false 时 core 走
  * ToolExposure::Direct，MCP 工具以 namespace:mcp__<server> 容器直接进 tools[]
  * （core/src/tools/spec_plan.rs 闸口，v17 探针实证）。
  *
