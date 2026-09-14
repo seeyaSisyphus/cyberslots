@@ -619,7 +619,9 @@ export default function HomePage(): JSX.Element {
         if (err.code === 4030 && data && typeof data === 'object' && 'cwd' in data && typeof data.cwd === 'string') {
           const engine = 'engine' in data && typeof data.engine === 'string' ? data.engine : engineId;
           setTrustAsk({ engine, cwd: data.cwd, opts, targetLabel: name });
-        } else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
+        }
+        // worktree 类型化错误先按 message 归因（桌面以 -32602 透传 WORKTREE_ 前缀
+        // message，不能先进 -32602 通用分支）：非 git 目录弹确认层转普通模式。
         else if (opts.worktree && (err.message.includes('NOT_GIT') || err.message.includes('not a git repository'))) {
           setNonGitConfirm({
             cwd: opts.cwd,
@@ -627,9 +629,10 @@ export default function HomePage(): JSX.Element {
             label: targetLabel || opts.cwd?.split(/[\\/]/).filter(Boolean).pop() || '当前目录',
           });
         }
-        // worktree 类型化错误（WORKTREE_* 前缀）；旧桌面内部错误码被掩码为
+        // 其余 worktree 类型化错误（WORKTREE_* 前缀）；旧桌面内部错误码被掩码为
         // -32603 internal_error，此时仅凭本次请求带 worktree 归因到隔离创建失败。
         else if (err.message.startsWith('WORKTREE_') || (opts.worktree && err.code === -32603)) showToast(t('worktreeCreateFailed'));
+        else if (err.code === -32602) showToast('参数无效（工作区可能已被删除）');
         else showToast('新建失败（引擎可能未安装）');
       } else {
         showToast('新建失败（连接可能已断开）');

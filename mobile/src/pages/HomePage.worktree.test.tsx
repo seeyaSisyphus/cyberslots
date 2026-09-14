@@ -173,7 +173,7 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
 
   it('目录非 git 抛出 NOT_GIT 时弹出 ConfirmDialog，支持以普通模式创建', async () => {
     localStorage.setItem('cyberslots:mobile-worktree', 'true');
-    createError = new RpcError(-32603, 'WORKTREE_NOT_GIT: D:\\repo\\alpha');
+    createError = new RpcError(-32602, 'WORKTREE_NOT_GIT: D:\\repo\\alpha');
     const root = await openCreateSheet();
 
     await click(projectButton());
@@ -195,7 +195,7 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
 
   it('目录非 git 弹层点击取消关闭确认框', async () => {
     localStorage.setItem('cyberslots:mobile-worktree', 'true');
-    createError = new RpcError(-32603, 'WORKTREE_NOT_GIT: D:\\repo\\alpha');
+    createError = new RpcError(-32602, 'WORKTREE_NOT_GIT: D:\\repo\\alpha');
     const root = await openCreateSheet();
     await click(projectButton());
     const dialog = host.querySelector('[role="dialog"]');
