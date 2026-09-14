@@ -28,6 +28,8 @@ import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
 import { MOBILE_ROLE_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
+import { PlanetOrbit } from './PlanetOrbit';
+import { fmtTokens } from '@shared/formatTokens';
 import { Sheet } from './Sheet';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from './StreamItems';
 
@@ -35,12 +37,6 @@ const EMPTY_MESSAGES: RemoteMessage[] = [];
 const EMPTY_ITEMS: ReturnType<typeof buildRenderItems> = [];
 
 type LaneState = 'running' | 'finished' | 'stopped' | 'waiting';
-
-/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
 
 export default function RaceLaneSheet({
   raceId,
@@ -208,46 +204,7 @@ export default function RaceLaneSheet({
                     {roleLabel.slice(-1)}
                   </span>
                 )}
-                {state === 'running' && (
-                  <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                    <svg width="40" height="40" viewBox="0 0 40 40" fill="none" className="overflow-visible">
-                      {/* 淡淡的金色引力星轨 */}
-                      <circle
-                        cx="20"
-                        cy="20"
-                        r="17.5"
-                        stroke="var(--accent)"
-                        strokeWidth="0.8"
-                        strokeDasharray="1.5 2.5"
-                        opacity="0.35"
-                      />
-                      {/* 顺时针公转星芒群 */}
-                      <g className="engine-orbit-ring" style={{ transformOrigin: '20px 20px' }}>
-                        {/* 主星芒 (12点) */}
-                        <path
-                          className="brand-sparkle"
-                          style={{ animationDelay: '0s' }}
-                          d={starPath(20, 2.5, 3.4)}
-                          fill="var(--brand-star, #cea54b)"
-                        />
-                        {/* 次星芒 (4点 120° 间距) */}
-                        <path
-                          className="brand-sparkle"
-                          style={{ animationDelay: '-0.8s' }}
-                          d={starPath(32.55, 27.25, 2.6)}
-                          fill="var(--brand-star, #cea54b)"
-                        />
-                        {/* 伴星芒 (8点 240° 间距) */}
-                        <path
-                          className="brand-sparkle"
-                          style={{ animationDelay: '-0.4s' }}
-                          d={starPath(7.45, 27.25, 2.2)}
-                          fill="var(--brand-star, #cea54b)"
-                        />
-                      </g>
-                    </svg>
-                  </div>
-                )}
+                {state === 'running' && <PlanetOrbit targetSize={32} />}
               </span>
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5">
@@ -272,11 +229,11 @@ export default function RaceLaneSheet({
             </button>
           </div>
           <div className="flex items-center gap-1.5 px-4 pb-2.5 pt-1.5 text-[10.5px]">
-            {state !== 'running' && <span style={mobileMemberDotStyle(state)} />}
+            {(state === 'stopped' || state === 'waiting') && <span style={mobileMemberDotStyle(state)} />}
             <span style={{ color: stateColor, fontWeight: state === 'running' ? 500 : 400 }}>{stateText}</span>
             {(view?.inputTokens != null || view?.outputTokens != null) && (
               <span className="ml-auto shrink-0 font-mono tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-                 {(view?.inputTokens ?? 0).toLocaleString()} ↑ · ↓ {(view?.outputTokens ?? 0).toLocaleString()}
+                ↑ {fmtTokens(view?.inputTokens)} · ↓ {fmtTokens(view?.outputTokens)}
               </span>
             )}
           </div>

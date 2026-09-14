@@ -666,7 +666,7 @@ export const useRemoteStore = create<RemoteStore>()(
           set({ raceArtifacts: { ...get().raceArtifacts, [`${raceId}:${kind}`]: result.text } });
           return true;
         } catch {
-          // 旧桌面无此方法（method_not_found）时保持缓存缺省，查看器显示空态。
+          // 旧桌面无此方法（method_not_found）时保持缓存缺省：查看器转重试态，有本地摘要则先展示摘要。
           return false;
         }
       },

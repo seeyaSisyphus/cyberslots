@@ -25,12 +25,14 @@ export function projectPathKey(p: string): string {
   return s.toLowerCase();
 }
 
-/** 路径基名（与 SessionCard 同口径；Windows 反斜杠 / POSIX 斜杠通吃）。 */
+/** 路径基名（与桌面 @shared/remote 的 pathBaseName 同口径）。
+ *  先剥尾分隔符再取末段；末段为空回退剥离后的路径本身 —— 磁盘根 C:\ → C:、
+ *  POSIX 根 / → /，避免尾分隔符路径派生出空标题。 */
 export function pathBaseName(p: string): string {
   let s = p;
   while (s.length > 1 && (s.endsWith('/') || s.endsWith('\\'))) s = s.slice(0, -1);
   const i = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
-  return i >= 0 ? s.slice(i + 1) : s;
+  return (i >= 0 ? s.slice(i + 1) : s) || s;
 }
 
 export interface ProjectGroup<T> {

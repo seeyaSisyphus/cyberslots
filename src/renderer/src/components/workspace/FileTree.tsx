@@ -16,6 +16,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { useChatStore } from '../../store/chatStore';
+import { pathBaseName } from '../../workspaceContext';
 import { Tip } from '../Tip';
 
 
@@ -680,7 +681,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
       <div className="flex items-center justify-between px-2 py-1.5">
         <Tip content={multi ? roots.join('\n') : primary}>
           <span className="truncate font-mono text-[11px] text-ink-faint">
-            {multi ? t('treeProjectCount', { n: roots.length }) : primary.split(/[\\/]/).pop()}
+            {multi ? t('treeProjectCount', { n: roots.length }) : pathBaseName(primary)}
           </span>
         </Tip>
         <div className="flex shrink-0 items-center gap-0.5">
@@ -746,7 +747,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         onContextMenu={(e) => {
           // 在空白处右键：呼出当前根目录的右键菜单
           if (e.target === e.currentTarget) {
-            const rootNode: FsNode = { name: primary.split(/[\\/]/).pop() ?? primary, path: primary, dir: true };
+            const rootNode: FsNode = { name: pathBaseName(primary), path: primary, dir: true };
             setSelectedNode(rootNode);
             focusedNode.current = rootNode;
             openMenu(e, rootNode);
@@ -766,7 +767,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             </button>
           </div>
         )}
-        {dragOver && <div className="px-2 py-1 text-[11px] text-accent">{t('treeDropImport', { name: primary.split(/[\\/]/).pop() ?? '' })}</div>}
+        {dragOver && <div className="px-2 py-1 text-[11px] text-accent">{t('treeDropImport', { name: pathBaseName(primary) })}</div>}
         {/* 根目录未到达（undefined）= 读盘中，与空目录（[]）区分 — 避免初载瞬间的无指示空白 */}
         {children[primary] === undefined && !error ? (
           <div className="flex items-center gap-2 px-2 py-2 text-[12px] text-ink-faint">
@@ -779,8 +780,8 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             // 多根项目本身也按 dirsWithChanges 染色；与递归节点同一组 key 空间，
             // 无需重复造前缀汇总。含变更时给 text-warn/85 + 圆点。
             const rootChanged = dirsWithChanges.has(normKey(r));
-            const rootName = r.split(/[\\/]/).filter(Boolean).pop();
-            const rootNode: FsNode = { name: rootName ?? r, path: r, dir: true };
+            const rootName = pathBaseName(r);
+            const rootNode: FsNode = { name: rootName, path: r, dir: true };
             const isRootMenuTarget = menuShown && menu !== null && normKey(menu.node.path) === normKey(r);
             const isRootSelected = selectedNode !== null && normKey(selectedNode.path) === normKey(r);
             const isRootHighlighted = isRootMenuTarget || isRootSelected;

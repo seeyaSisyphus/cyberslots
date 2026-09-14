@@ -19,6 +19,7 @@ import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from './workspace/diffRows';
 import { useT } from '../i18n';
+import { fmtTokens } from '@shared/formatTokens';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
@@ -458,7 +459,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {/* 性能指标三维胶囊 */}
           {stats && (
             <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>⚡ {stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
               {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
               {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
             </div>

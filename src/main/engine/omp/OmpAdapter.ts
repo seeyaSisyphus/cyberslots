@@ -73,6 +73,10 @@ import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
 const INIT_TIMEOUT_MS = 30_000;
 /** 后台自发回合的静默收尾窗口（无更多事件即判定该 background 回合结束）。 */
 const BACKGROUND_QUIET_MS = 1_500;
+/** omp bash 自动后台化的派发回执文本标记（实测：真后台化的工具卡终态文本
+ *  恒为「…Backgrounded as job bg_N; result will be delivered automatically.」）。
+ *  收账路径④ 的带内送达判别信号，fail-open 语义见 toolBgReceiptMarked。 */
+const BG_RECEIPT_MARK = 'Backgrounded as job';
 /** 上游「会话已在用」冲突签名（实测 omp/codebuddy 在上游会话被残留占用时，
  *  把这句错误当正常文本流回、prompt 正常 resolve —— 协议层无 error 信号，
  *  只能做文本后置识别；配合 detectUpstreamSessionConflict 的护栏防误伤）。 */
@@ -258,24 +262,37 @@ export class OmpAdapter implements EngineAdapter {
   /** 后台自发回合（异步 task/jobs 结果注入）进行中标记 + 静默收尾计时器。 */
   private backgroundTurnId = 0;
   private backgroundTimer: NodeJS.Timeout | undefined;
-  /** 后台作业存活台账（降级嗅探）：jobId → 派发回执 details.async.type
-   * （'bash'|'task'|'eval'）。omp 工具入参无 run_in_background 形态
-   * （bash={command,timeout}、task={agent,task}/{context,tasks[]}，17.1.8 exe
-   *  内嵌源码实证），后台化是引擎侧决策（bash.autoBackground / async.enabled /
-   *  /tan），派发回执 = 工具结果 details.async={state:'running',jobId,type}，
-   *  ACP mapper 把整个结果放进 tool_call_update.rawOutput（SDK zod schema 声明
-   *  rawOutput 透传）。完成无独立协议事件，收账三路径：① 结果注入的自发接续
-   *  回合开启（ensureBackgroundTurn）；② prompt 回合起点兜底（注入折进上一
-   *  活跃回合时）；③ 回合内在途终态嗅探（sniffBackgroundSettle）——模型经
-   *  hub wait/jobs/cancel 同回合轮询消费结果时 omp 会 acknowledgeDeliveries
+  /** 后台作业存活台账（降级嗅探）：jobId → 派发回执 details.async
+   * （type='bash'|'task'|'eval' + 宿主 toolCallId）。omp 工具入参无
+   *  run_in_background 形态（bash={command,timeout}、task={agent,task}/
+   *  {context,tasks[]}，17.1.8 exe 内嵌源码实证），后台化是引擎侧决策
+   * （bash.autoBackground / async.enabled / /tan），派发回执 = 工具结果
+   *  details.async={state:'running',jobId,type}，ACP mapper 把整个结果放进
+   *  tool_call_update.rawOutput（SDK zod schema 声明 rawOutput 透传）。
+   *  完成无独立协议事件，收账四路径：① 结果注入的自发接续回合开启
+   * （ensureBackgroundTurn）；② prompt 回合起点兜底（注入折进上一活跃回合
+   *  时）；③ 回合内在途终态嗅探（sniffBackgroundSettle）——模型经 hub
+   *  wait/jobs/cancel 同回合轮询消费结果时 omp 会 acknowledgeDeliveries
    *  抑制后续注入，①② 永远等不到，必须靠回执自带终态收账（否则会话永久
-   * 「后台任务运行中」）。不开 pendingCont（降级模式同 KimiAdapter）。 */
-  private readonly bgJobs = new Map<string, string>();
+   * 「后台任务运行中」）；④ 带内收账/守卫（sniffBackgroundDispatch 守卫 +
+   *  settleInBandBackground）——作业自动后台化后结果仍随原工具调用前台
+   *  返回时（宿主卡终态且无后台化回执标记），模型不再轮询 hub，①②③ 全部
+   *  失效，曾实证台账挂 1 整夜致等待队列死锁（2026-09-13）。④ 只向「少计」
+   *  方向容错：omp 将来修复回执语义或改变标记文本，最坏退化为无后台跟踪
+   *  旧行为，绝不向「多计卡死」方向错。不开 pendingCont（降级模式同
+   *  KimiAdapter）。 */
+  private readonly bgJobs = new Map<string, { type: string; toolCallId: string }>();
   /** 无 jobId 派发回执的匿名兜底计数（omp 回执恒带 jobId，此路径仅防协议漂移）。 */
   private bgAliveAnon = 0;
   /** 匿名兜底的已计数 toolCallId：进度回执重复携带 details.async，去重防一次
    *  派发计多回（有 jobId 时由 bgJobs 键天然幂等）。 */
   private readonly bgSniffedToolCalls = new Set<string>();
+  /** 出现过「Backgrounded as job」后台化回执标记的 toolCallId 台账：真后台化
+   *  的工具卡终态文本必带此标记（omp bash autoBackground 实证）；前台完整结果
+   * （running 回执迟到场景）不带 —— 收账路径④ 据此区分「结果带内送达」与
+   * 「真后台化」。omp 将来改变标记文本时最坏只是真后台作业被少计（fail-open），
+   *  与整条嗅探链同向容错。 */
+  private readonly toolBgReceiptMarked = new Set<string>();
   private get bgAlive(): number {
     return this.bgJobs.size + this.bgAliveAnon;
   }
@@ -997,11 +1014,14 @@ export class OmpAdapter implements EngineAdapter {
       }
       case 'tool_call':
       case 'tool_call_update': {
+        const toolCallId = String(u.toolCallId ?? '');
+        // 后台化回执标记台账（必须先于派发嗅探：真后台化的派发回执与标记同帧
+        // 到达，收账路径④ 的带内送达守卫据此放行真后台作业）。
+        if (toolCallId && toolUpdateText(u).includes(BG_RECEIPT_MARK)) this.toolBgReceiptMarked.add(toolCallId);
         // 后台作业派发嗅探（rawOutput.details.async 可见引擎侧后台化决策）。
         this.sniffBackgroundDispatch(u, turnId);
         // 回合内收账嗅探（同回合 hub 轮询消费结果后 omp 抑制注入，接续回合不来）。
         this.sniffBackgroundSettle(u);
-        const toolCallId = String(u.toolCallId ?? '');
         if (toolCallId) this.turnToolCallIds.add(toolCallId);
         let toolName = extractToolName(u);
         const content = mapToolContent(u);
@@ -1056,6 +1076,16 @@ export class OmpAdapter implements EngineAdapter {
           }
         } else if (toolCallId && (status === 'completed' || status === 'failed' || status === 'canceled')) {
           this.settledTools.set(toolCallId, status);
+        }
+        // 带内收账（收账路径④）：宿主卡终态且从无后台化回执标记 = 名下后台
+        // 作业的结果已随原调用前台返回 —— 终态 details 被 onProgress 丢弃、
+        // 模型不再轮询 hub、注入被抑制，其余收账路径全部失效，此处立即结清。
+        if (
+          toolCallId &&
+          (status === 'completed' || status === 'failed' || status === 'canceled') &&
+          !this.toolBgReceiptMarked.has(toolCallId)
+        ) {
+          this.settleInBandBackground(toolCallId);
         }
         // task 卡附引擎实测模型徽标：omp ≥15.5 起 task 工具回执 details
         // （TaskToolDetails.progress/results[].resolvedModel，<provider>/<id>[:level]）
@@ -1175,11 +1205,30 @@ export class OmpAdapter implements EngineAdapter {
     const rawOut = u.rawOutput as { details?: { async?: { state?: unknown; jobId?: unknown; type?: unknown } } } | undefined;
     if (rawOut?.details?.async?.state !== 'running') return;
     const jobId = rawOut.details?.async?.jobId;
+    const toolCallId = String(u.toolCallId ?? '');
+    const type = String(rawOut.details?.async?.type ?? '');
+    // 带内送达守卫（收账路径④）：宿主卡已终态（或本事件自带终态）且从无后台化
+    // 回执标记 = 作业结果已随原调用前台返回，running 回执只是迟到残帧 —— 登记
+    // 即留下所有收账路径都收不掉的假账（2026-09-13 实证挂 1 整夜致队列死锁）。
+    // task 型不走此路：「派发即完成」回执卡是其固有形态，收账由注入/聚合回执负责。
+    // 守卫只向「少计」方向容错：omp 修复回执语义后此分支自然不再触发。
+    if (
+      type !== 'task' &&
+      toolCallId &&
+      !this.toolBgReceiptMarked.has(toolCallId) &&
+      (this.settledTools.has(toolCallId) ||
+        ['completed', 'failed', 'canceled'].includes(mapStatus(String(u.status ?? ''))))
+    ) {
+      log.info('engine.omp', 'background dispatch skipped — result already delivered in-band', {
+        jobId: typeof jobId === 'string' ? jobId : undefined,
+        toolCallId,
+      });
+      return;
+    }
     if (typeof jobId === 'string' && jobId) {
       if (this.bgJobs.has(jobId)) return;
-      this.bgJobs.set(jobId, String(rawOut.details?.async?.type ?? ''));
+      this.bgJobs.set(jobId, { type, toolCallId });
     } else {
-      const toolCallId = String(u.toolCallId ?? '');
       if (this.bgSniffedToolCalls.has(toolCallId)) return;
       this.bgSniffedToolCalls.add(toolCallId);
       this.bgAliveAnon += 1;
@@ -1193,7 +1242,6 @@ export class OmpAdapter implements EngineAdapter {
     // 首发 tool_call 同帧、台账尚未登记」的时序（否则会给本不发卡的父 id 造出
     // 幻影卡）。
     if (rawOut.details?.async?.type === 'task') {
-      const toolCallId = String(u.toolCallId ?? '');
       const rawIn = u.rawInput as Record<string, unknown> | undefined;
       const isFanout =
         this.taskFanouts.has(toolCallId) || (Array.isArray(rawIn?.tasks) && (rawIn.tasks as unknown[]).length > 0);
@@ -1238,7 +1286,7 @@ export class OmpAdapter implements EngineAdapter {
         const id = (j as { id?: unknown } | null)?.id;
         const status = (j as { status?: unknown } | null)?.status;
         if (typeof id !== 'string' || typeof status !== 'string' || status === 'running') continue;
-        if (this.bgJobs.get(id) === 'task') continue; // task 批终态走聚合回执（①）
+        if (this.bgJobs.get(id)?.type === 'task') continue; // task 批终态走聚合回执（①）
         if (this.bgJobs.delete(id)) settled += 1;
       }
     }
@@ -1247,13 +1295,33 @@ export class OmpAdapter implements EngineAdapter {
       for (const c of cancelled) {
         const id = (c as { id?: unknown } | null)?.id;
         if (typeof id !== 'string') continue;
-        if (this.bgJobs.get(id) === 'task') continue;
+        if (this.bgJobs.get(id)?.type === 'task') continue;
         if (this.bgJobs.delete(id)) settled += 1;
       }
     }
     if (settled === 0) return;
     this.emit({ type: 'background.status', change: 'timeout', alive: this.bgAlive, pending: 0 });
     log.info('engine.omp', 'background job(s) settled in-turn', { settled, alive: this.bgAlive });
+  }
+
+  /** 带内收账（收账路径④）：结清 toolCallId 名下登记的非 task 后台作业 ——
+   *  宿主卡以「无后台化回执标记的完整结果」翻终态时调用（omp 自动后台化后
+   *  结果仍随原工具调用前台返回的场景，其余收账路径全部失效，假账挂起曾
+   *  致等待队列整夜死锁）。task 型不收：「派发即完成」回执卡同形态，其收账
+   *  由结果注入（bg-turn / turn-start）与聚合回执负责。匿名兜底账无法反查
+   *  归属（omp 回执恒带 jobId，匿名路径仅防协议漂移），不在此收。
+   *  只向「少计」方向容错：误判最坏是真后台作业提前销账（退化无跟踪旧行为）。 */
+  private settleInBandBackground(toolCallId: string): void {
+    if (this.bgAlive === 0) return;
+    let settled = 0;
+    for (const [jobId, rec] of this.bgJobs) {
+      if (rec.toolCallId !== toolCallId || rec.type === 'task') continue;
+      this.bgJobs.delete(jobId);
+      settled += 1;
+    }
+    if (!settled) return;
+    this.emit({ type: 'background.status', change: 'timeout', alive: this.bgAlive, pending: 0 });
+    log.info('engine.omp', 'background job(s) settled via in-band tool result', { settled, alive: this.bgAlive, toolCallId });
   }
 
   /** 批量 task 拆卡：为 tasks[i] 各发一张独立子卡（toolCallId 后缀 ::i），
@@ -1434,6 +1502,7 @@ export class OmpAdapter implements EngineAdapter {
     this.bgJobs.clear();
     this.bgAliveAnon = 0;
     this.bgSniffedToolCalls.clear();
+    this.toolBgReceiptMarked.clear();
     this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
     log.info('engine.omp', 'background sniff counters reset', { alive: 0, pending: 0 });
   }
@@ -1842,6 +1911,29 @@ function taskModelEntries(u: Record<string, unknown>): OmpTaskModelEntry[] {
     }
   }
   return out;
+}
+
+/** 从 tool_call/_update 事件提取可见文本（嗅探标记用，双通道）：u.content
+ *  的 {type:'content',content:{type:'text'}} 形态（渲染正文通道）与
+ *  rawOutput.content 的 {type:'text'} 形态（omp 后台化回执实测通道）都收。
+ *  渲染正文仍走 mapToolContent 单通道，这里只为收账路径④ 的标记判别服务。 */
+function toolUpdateText(u: Record<string, unknown>): string {
+  const parts: string[] = [];
+  const collect = (raw: unknown): void => {
+    if (!Array.isArray(raw)) return;
+    for (const item of raw as Array<Record<string, unknown> | null | undefined>) {
+      if (!item) continue;
+      if (item.type === 'content') {
+        const inner = item.content as { type?: string; text?: string } | undefined;
+        if (inner?.type === 'text' && inner.text) parts.push(inner.text);
+      } else if (item.type === 'text' && typeof item.text === 'string') {
+        parts.push(item.text);
+      }
+    }
+  };
+  collect(u.content);
+  collect((u.rawOutput as Record<string, unknown> | undefined)?.content);
+  return parts.join('\n');
 }
 
 function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined {

@@ -74,5 +74,5 @@ nsis:
 # 当前分发不签名；杀软误报属已知问题（代码签名列为后期项）
 forceCodeSigning: false
 npmRebuild: false
-# 打包完成后用 resedit 离线写入品牌 exe 图标
+# 打包完成后用 resedit 离线写入品牌 exe 图标与版本资源（signAndEditExecutable:false 已跳过 rcedit）
 afterPack: scripts/after-pack.cjs

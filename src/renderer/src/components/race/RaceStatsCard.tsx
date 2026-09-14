@@ -9,11 +9,14 @@
  * settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
 
+import { useEffect, useState } from 'react';
 import type { RaceGroup, RaceStageStats } from '@shared/race';
 import { raceStageKey, useT } from '../../i18n';
 import { RACE_WORK_STAGES } from '@shared/race';
 import { useChatStore } from '../../store/chatStore';
+import { BrandSpinner } from '../brand';
 import { fmtCost } from '../UsageQuota';
+import { fmtTokens } from '@shared/formatTokens';
 
 /** 毫秒 → 人话时长（1h 02m / 4m 32s / 45s）。 */
 function fmtDuration(ms: number): string {
@@ -24,18 +27,26 @@ function fmtDuration(ms: number): string {
   const h = Math.floor(m / 60);
   return `${h}h ${String(m % 60).padStart(2, '0')}m`;
 }
-
-/** token 数紧凑展示（1.2k / 3.4M）。 */
-function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
 }
+
+
 
 export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Element | null {
   const t = useT();
   const currency = useChatStore((s) => s.settings?.displayCurrency ?? 'usd');
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
+  const hasRacerC = Boolean(race.roles?.racerC);
+  const isLive = race.stage !== 'done' && !race.interrupted;
+  const now = useNow(isLive);
   const stats = race.stats;
   if (!stats) return null;
   const rows = RACE_WORK_STAGES.flatMap((stage) => {
@@ -43,14 +54,21 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
     return s ? [[stage, s] as const] : [];
   });
   if (rows.length === 0) return null;
+  const liveStage = race.stage !== 'done' ? race.stage : null;
+  const liveElapsed = liveStage && race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
+
   const total = rows.reduce<RaceStageStats>(
-    (acc, [, s]) => ({
-      durationMs: acc.durationMs + s.durationMs,
-      inputTokens: acc.inputTokens + s.inputTokens,
-      outputTokens: acc.outputTokens + s.outputTokens,
-      cachedTokens: (acc.cachedTokens ?? 0) + (s.cachedTokens ?? 0),
-      costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
-    }),
+    (acc, [stage, s]) => {
+      const isCur = stage === liveStage;
+      const stageDuration = isCur ? s.durationMs + liveElapsed : s.durationMs;
+      return {
+        durationMs: acc.durationMs + stageDuration,
+        inputTokens: acc.inputTokens + s.inputTokens,
+        outputTokens: acc.outputTokens + s.outputTokens,
+        cachedTokens: (acc.cachedTokens ?? 0) + (s.cachedTokens ?? 0),
+        costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
+      };
+    },
     { durationMs: 0, inputTokens: 0, outputTokens: 0 },
   );
 
@@ -79,8 +97,17 @@ export default function RaceStatsCard({ race }: { race: RaceGroup }): JSX.Elemen
         <tbody className="font-mono text-ink-soft">
           {rows.map(([stage, s]) => (
             <tr key={stage} className="border-t border-line/60">
-              <td className="py-1 font-sans text-ink">{t(raceStageKey(stage))}</td>
-              <td className="py-1 text-right">{fmtDuration(s.durationMs)}</td>
+              <td className="py-1 font-sans text-ink">{t(raceStageKey(stage, hasRacerC))}</td>
+              <td className="py-1 text-right">
+                {stage === liveStage ? (
+                  <span className="flex items-center justify-end gap-1 font-mono text-[10.5px] tabular-nums text-accent whitespace-nowrap">
+                    {isLive && <BrandSpinner size={10} />}
+                    <span>{liveElapsed > 0 ? fmtDuration(s.durationMs + liveElapsed) : t('raceLaneRunning')}</span>
+                  </span>
+                ) : (
+                  fmtDuration(s.durationMs)
+                )}
+              </td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens + s.outputTokens)}</td>
               <td className="py-1 text-right">{fmtTokens(s.inputTokens)}</td>
               <td className="py-1 text-right">{fmtTokens(s.cachedTokens ?? 0)}</td>

@@ -9,8 +9,8 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import { CalendarDays, ChevronRight, CircleGauge, Clock } from 'lucide-react';
 import { Tip } from './Tip';
 
-
 import type { AgyActiveQuota, OmpQuota, OmpQuotaWindow, ProviderQuotaInfo, QuotaProviderId, UsageStatsResult } from '@shared/types';
+import { fmtTokens } from '@shared/formatTokens';
 import { useChatStore } from '../store/chatStore';
 import { useMenuAnimation, MENU_SWAP_MS } from '../hooks/useMenuAnimation';
 import { BrandSpinner } from './brand';
@@ -33,12 +33,9 @@ export function fmtShort(n: number, lang: 'zh' | 'en'): string {
   if (lang === 'zh') {
     if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
     if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
+    return fmtTokens(n);
   }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
+  return fmtTokens(n);
 }
 
 function fmtMoney(v: number, sym: string, eps: number): string {

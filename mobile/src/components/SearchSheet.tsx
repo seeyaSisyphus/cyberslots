@@ -30,6 +30,7 @@ import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { pathBaseName } from '../pages/projectGroups';
 
 const DEBOUNCE_MS = 160;
 
@@ -366,7 +367,7 @@ export function SearchSheet({
                     {sess.chatMode === 'work' && (sess.worktreeSource ?? sess.cwd) ? (
                       <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">
                         <FolderGit2 size={10} className="self-center text-ink-softer" />
-                        <span className="max-w-[84px] truncate">{(sess.worktreeSource ?? sess.cwd!).split(/[\\/]/).pop()}</span>
+                        <span className="max-w-[84px] truncate">{pathBaseName(sess.worktreeSource ?? sess.cwd!)}</span>
                       </span>
                     ) : (
                       <span className="flex shrink-0 items-center gap-1 rounded bg-bg/80 px-1.5 py-0.5 text-[10px] text-ink-faint">

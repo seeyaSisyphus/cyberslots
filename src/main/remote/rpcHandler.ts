@@ -19,6 +19,7 @@ import type { AppSettings, CronRun, CronTask, EngineConfigsSnapshot, EngineId, S
 import { ENGINE_LABELS } from '@shared/types';
 import {
   isRemoteVisible,
+  pathBaseName,
   pathKey,
   sessionProjectKey,
   type EngineInfo,
@@ -1087,14 +1088,20 @@ export class RpcHandler {
       throw new RemoteError(-32602, 'invalid_params: kind');
     }
     const kind = raw as RemoteRaceArtifactKind;
-    const text =
-      kind === 'finalPlan'
-        ? group.finalPlan ?? ''
-        : kind === 'audit'
-          ? group.audit?.body ?? ''
-          : kind === 'preJudgeDetail'
-            ? group.preJudgeRecommendation?.detail ?? ''
-            : group.artifacts?.[kind] ?? '';
+    let text = '';
+    if (kind === 'finalPlan') {
+      text = group.finalPlan ?? '';
+    } else if (kind === 'audit') {
+      // 只回审计正文本身：passed/issues 已随投影下发，降级摘要由客户端按自身语言生成
+      // （手机端 locale 由设备决定，主进程合成用户可见文案必然语言错配，且与客户端重复一份）。
+      // 纯空白正文按「无正文」归一，交由客户端走空态/摘要分支。
+      const body = group.audit?.body ?? '';
+      text = body.trim() ? body : '';
+    } else if (kind === 'preJudgeDetail') {
+      text = group.preJudgeRecommendation?.detail ?? '';
+    } else {
+      text = group.artifacts?.[kind] ?? '';
+    }
     return { kind, text };
   }
 
@@ -2159,14 +2166,15 @@ export class RpcHandler {
       const raw = sessionProjectKey(s);
       if (!raw) continue;
       const k = pathKey(raw);
-      const normalizedCwd = normalize(raw).replace(/[\\/]+$/, '');
+      // 剥尾分隔符后为空只可能是 POSIX 根（'/'）：回退原路径，别把项目名丢成空串。
+      const normalizedCwd = normalize(raw).replace(/[\\/]+$/, '') || raw;
       const slot = byKey.get(k) ?? { cwd: normalizedCwd, latest: 0 };
       slot.latest = Math.max(slot.latest, familyTimes.get(s.id) ?? s.updatedAt);
       byKey.set(k, slot);
     }
     return [...byKey.values()]
       .sort((a, b) => b.latest - a.latest)
-      .map((v) => ({ cwd: v.cwd, name: v.cwd.split(/[\\/]/).pop() || v.cwd }));
+      .map((v) => ({ cwd: v.cwd, name: pathBaseName(v.cwd) || v.cwd }));
   }
 
   /** worktree 开关可用性预查（手机端创建流）：cwd 项目 / workspaceId 工作区二选一。 */

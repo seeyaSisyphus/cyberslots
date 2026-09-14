@@ -505,7 +505,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
               {/* 阶段分段进度条 */}
               <span className="flex shrink-0 items-center gap-0.5">
                 {RACE_STAGE_ORDER.slice(1, -1).map((st, i) => (
-                  <Tip content={t(raceStageKey(st))} side="bottom">
+                  <Tip content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
                     <span
                       key={st}
                       className={`h-1 w-5 rounded-full transition-colors ${i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
@@ -515,7 +515,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                 ))}
               </span>
               <span className="w-16 shrink-0 text-[11px] text-ink-soft">
-                {t(raceStageKey(g.stage))}
+                {t(raceStageKey(g.stage, Boolean(g.roles?.racerC)))}
               </span>
               {waiting ? (
                 <span className="shrink-0 animate-pulse rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">

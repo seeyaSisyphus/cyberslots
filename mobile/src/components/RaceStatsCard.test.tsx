@@ -90,4 +90,58 @@ describe('RaceStatsCard · 赛马统计不换行测试', () => {
     expect(headerTimeSpan).not.toBeUndefined();
     expect(headerTimeSpan?.className).toContain('whitespace-nowrap');
   });
+
+  it('进行中的阶段（rebuttal）展示动态用时与 BrandSpinner，绝不显示 0s', async () => {
+    const race: RemoteRaceGroup = {
+      id: 'race-stats-2',
+      prompt: '测试赛马统计',
+      stage: 'rebuttal',
+      stageAt: Date.now() - 45_000,
+      repairRound: 0,
+      roles: {
+        racerA: { engine: 'codex' },
+        racerB: { engine: 'kimi' },
+      },
+      sessions: { racerA: 'sa', racerB: 'sb' },
+      roleViews: {},
+      artifacts: {},
+      finalPlanVersion: 0,
+      hasFinalPlan: false,
+      awaitingDecision: false,
+      awaitingFinalize: false,
+      preJudgeReviewing: false,
+      maxRepairRounds: 3,
+      interrupted: false,
+      stats: {
+        planning: {
+          durationMs: 60_000,
+          inputTokens: 10_000,
+          outputTokens: 5_000,
+          costUsd: 0.1,
+        },
+        rebuttal: {
+          durationMs: 0,
+          inputTokens: 20_000,
+          outputTokens: 8_000,
+          costUsd: 0.2,
+        },
+      },
+      createdAt: 1000,
+      updatedAt: 2000,
+    };
+
+    await act(async () => {
+      root.render(<RaceStatsCard race={race} />);
+    });
+
+    // 1. 交叉反驳绝不展示 "0s"
+    expect(container.textContent).not.toMatch(/交叉反驳\s*0s/);
+
+    // 2. 包含反驳阶段的动态用时 "45s"
+    expect(container.textContent).toContain('45s');
+
+    // 3. 包含 BrandSpinner loading 动效
+    const sparkles = container.querySelectorAll('.brand-sparkle');
+    expect(sparkles.length).toBeGreaterThanOrEqual(1);
+  });
 });

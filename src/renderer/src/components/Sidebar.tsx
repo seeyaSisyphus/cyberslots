@@ -41,7 +41,7 @@ import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } f
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
-import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
 import { OpenInList } from './OpenInRail';
@@ -487,7 +487,8 @@ export function groupSessions(sessions: SessionMeta[], workspaces: WorkspaceInfo
     projects: [...byCwd.entries()]
       .map(([k, list]) => {
         const cwd = rawByKey.get(k) ?? k;
-        return { cwd, name: cwd.split(/[\\/]/).pop() ?? cwd, sessions: list };
+        // 展示名走共享 pathBaseName：磁盘根 cwd（如 C:\）不能落成空标题。
+        return { cwd, name: pathBaseName(cwd), sessions: list };
       })
       .sort((a, b) => (latestByCwd.get(pathKey(b.cwd)) ?? 0) - (latestByCwd.get(pathKey(a.cwd)) ?? 0)),
     chats,
