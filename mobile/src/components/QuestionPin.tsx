@@ -85,6 +85,8 @@ export function QuestionPin({
       raf = requestAnimationFrame(() => updateRef.current());
     };
     run();
+    // 滚动驱动：scroll 不冒泡，但在容器自身直接监听即可拿到每次滚动；passive 不阻塞惯性滚动。
+    scroller.addEventListener('scroll', run, { passive: true });
     const content = scroller.firstElementChild;
     let ro: ResizeObserver | undefined;
     if (typeof ResizeObserver !== 'undefined' && content) {
