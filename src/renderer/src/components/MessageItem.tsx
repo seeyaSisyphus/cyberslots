@@ -97,7 +97,7 @@ function MessageItem({
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
       return (
         <div className="md-body max-w-none">
-          <MdFenceScope text={msg.text}>
+          <MdFenceScope text={msg.text} streaming={msg.streaming === true}>
             <ReactMarkdown
               remarkPlugins={defaultRemarkPlugins}
               rehypePlugins={defaultRehypePlugins}
@@ -1137,7 +1137,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         {/* md 内容预览 — 限高截断 + 底部渐隐 */}
         <div className="relative max-h-64 overflow-hidden px-4 pb-3 pt-1">
           <div className="md-body max-w-none">
-            <MdFenceScope text={msg.text}>
+            <MdFenceScope text={msg.text} streaming={msg.streaming === true}>
               <ReactMarkdown
                 remarkPlugins={defaultRemarkPlugins}
                 rehypePlugins={defaultRehypePlugins}
@@ -1188,7 +1188,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <MdFenceScope text={msg.text}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
+                <MdFenceScope text={msg.text} streaming={msg.streaming === true}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
               </div>
             </div>
           </div>

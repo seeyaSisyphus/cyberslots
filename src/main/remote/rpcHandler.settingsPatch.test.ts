@@ -53,6 +53,20 @@ describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
     expect(patch?.codeCollapseThreshold).toBe(0);
   });
 
+  it('HTML 预览开关：合法布尔值落盘，非法值静默忽略', () => {
+    const ok = sanitizeRemotePublicPatch({ htmlPreviewEnabled: false, htmlPreviewExternalResources: true }, settings());
+    expect(ok?.htmlPreviewEnabled).toBe(false);
+    expect(ok?.htmlPreviewExternalResources).toBe(true);
+
+    // 非法值（字符串/数值/缺失）不写入，也不报错
+    const bad = sanitizeRemotePublicPatch(
+      { htmlPreviewEnabled: 'yes', htmlPreviewExternalResources: 1 } as unknown as Record<string, unknown>,
+      settings(),
+    );
+    expect(bad?.htmlPreviewEnabled).toBeUndefined();
+    expect(bad?.htmlPreviewExternalResources).toBeUndefined();
+  });
+
   it('新增的无人值守/自动信任/终端回滚/降切规则走各自校验', () => {
     const patch = sanitizeRemotePublicPatch(
       {

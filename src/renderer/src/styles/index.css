@@ -707,6 +707,95 @@ input[type='number']::-webkit-inner-spin-button {
   white-space: pre-wrap;
 }
 
+/* Markdown HTML 预览卡（MdHtmlPreview）— 与 .md-code-block / .md-mermaid 同构：
+   头部沿用代码块 chrome（语言标签位换成文档/片段徽标 + 纯图标动作区），主体是
+   沙箱 iframe（不透明源；脚本/外链能力由主进程响应头 CSP 决定），状态条与
+   mermaid 状态块同款居中排版。iframe 底色先铺 panel 色，重建文档时不白闪。 */
+.md-html-preview-body {
+  position: relative;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  overflow: hidden;
+}
+
+.md-html-preview-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: var(--bg-panel);
+}
+
+.md-html-preview-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background: var(--bg-panel);
+  color: var(--ink-faint);
+  font-size: 12px;
+  /* 加载态不拦截点击：文档就绪前用户仍可点头部动作（切源码/另存）。 */
+  pointer-events: none;
+}
+
+.md-html-preview-status {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 80px;
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  padding: 18px 12px;
+  color: var(--ink-faint);
+  font-size: 12px;
+}
+
+.md-html-preview-retry,
+.md-html-preview-show {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+  padding: 2px 8px;
+  color: var(--ink-soft);
+  transition: background var(--motion-chip) ease, color var(--motion-chip) ease;
+}
+
+.md-html-preview-retry:hover,
+.md-html-preview-show:hover {
+  background: var(--bg-hover);
+  color: var(--ink);
+}
+
+.md-html-preview-note {
+  border: 1px solid var(--line);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--bg-panel);
+  padding: 5px 12px;
+  color: var(--ink-faint);
+  font-size: 11px;
+}
+
+/* 有底部细条（静态降级提示 / 出口报错）时，圆角下移到最下一条上。 */
+.md-html-preview.has-note .md-html-preview-body,
+.md-html-preview.has-note .md-html-preview-status {
+  border-radius: 0;
+}
+
+.md-html-preview-note + .md-html-preview-note {
+  border-radius: 0;
+}
+
 .md-code-block pre code > .md-diff-add {
   display: inline;
   white-space: pre-wrap;

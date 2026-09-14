@@ -486,6 +486,7 @@ export function WorkspaceFilesSheet({
                   haptics.selection();
                   setTab('files');
                 }}
+                className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
                 style={{
                   background: tab === 'files' ? 'var(--bg-active)' : 'transparent',
                   color: tab === 'files' ? 'var(--ink)' : 'var(--ink-faint)',
@@ -498,6 +499,7 @@ export function WorkspaceFilesSheet({
                   haptics.selection();
                   setTab('changes');
                 }}
+                className="rounded-lg px-3 py-1 text-[12px] font-medium transition active:scale-95"
                 style={{
                   background: tab === 'changes' ? 'var(--bg-active)' : 'transparent',
                   color: tab === 'changes' ? 'var(--ink)' : 'var(--ink-faint)',

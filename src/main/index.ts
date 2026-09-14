@@ -4,6 +4,7 @@
  */
 
 import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
+import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { existsSync, statSync, unlinkSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
@@ -60,6 +61,9 @@ if (isDev) {
   app.commandLine.appendSwitch('disable-http-cache');
 }
 
+// HTML 预览自定义协议必须在 app ready 前注册 scheme 权限（Electron 硬约束：
+// ready 后再调 registerSchemesAsPrivileged 无效）。协议本体在 ready 后安装。
+registerPreviewScheme();
 // 数据目录解析（自定义指针 → 默认）：dev 与打包版统一默认 %APPDATA%\CyberSlots。
 // 目标目录不存在会自动创建。必须在 app ready 之前设置（否则 userData
 // 已被锁定到默认 userData）。
@@ -170,6 +174,16 @@ function createWindow(appSettings: AppSettings): void {
     }
   });
 
+  // 子帧导航闸（HTML 预览安全边界）：预览 iframe 只允许留在 cs-preview:// 与
+  // about:blank；模型产出的任何跳转（含 https 外链、file:、自定义 scheme）一律
+  // 拦下，避免预览帧被当作导航入口。主帧不干预（沿用既有行为）。
+  mainWindow.webContents.on('will-frame-navigate', (details) => {
+    if (details.isMainFrame) return;
+    if (isAllowedPreviewFrameUrl(details.url)) return;
+    details.preventDefault();
+    log.warn('preview.navigate-blocked', 'subframe navigation blocked', { url: sanitizePreviewUrl(details.url) });
+  });
+
   // External links open in the default browser, never in-app.
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
@@ -224,6 +238,28 @@ function extractFolderFromArgv(argv: string[]): string | null {
 }
 
 let pendingExternalFolder: string | null = null;
+
+/**
+ * 外部文件夹事件去重投递：单实例锁自愈链（同进程重试 + --cs-swept relaunch）
+ * 会让同一次右键「通过 CyberSlots 打开」向首实例重复派发 second-instance，
+ * 重复投递 openExternalFolder 会把用户已创建并进入的新会话硬拉回新建会话页
+ * （activeSessionId 被重置为 null）。同文件夹在窗口期内只投递第一次；
+ * 窗口聚焦（showMainWindow）不去重。
+ */
+const EXTERNAL_FOLDER_DEDUP_MS = 10_000;
+let lastExternalFolderSent: { key: string; at: number } | null = null;
+
+function sendExternalFolderToRenderer(folder: string): void {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  const key = process.platform === 'win32' ? folder.toLowerCase() : folder;
+  const now = Date.now();
+  if (lastExternalFolderSent && lastExternalFolderSent.key === key && now - lastExternalFolderSent.at < EXTERNAL_FOLDER_DEDUP_MS) {
+    log.info('app.startup', 'duplicate external folder event suppressed', { folder });
+    return;
+  }
+  lastExternalFolderSent = { key, at: now };
+  mainWindow.webContents.send(IPC.appOpenExternalFolder, folder);
+}
 
 
 function focusSession(sessionId: string): void {
@@ -381,7 +417,7 @@ function startApp(): void {
       const folder = extractFolderFromArgv(argv);
       if (folder) {
         log.info('app.startup', 'external folder received via second-instance', { folder });
-        mainWindow.webContents.send(IPC.appOpenExternalFolder, folder);
+        sendExternalFolderToRenderer(folder);
       }
     }
   });
@@ -570,6 +606,8 @@ function startApp(): void {
     registerRemoteIpc(remote, settings);
     cron.start();
     registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
+    // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
+    installPreviewProtocol();
     createWindow(settings.get());
     ensureTray();
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
@@ -580,9 +618,7 @@ function startApp(): void {
         const target = pendingExternalFolder;
         pendingExternalFolder = null;
         setTimeout(() => {
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send(IPC.appOpenExternalFolder, target);
-          }
+          sendExternalFolderToRenderer(target);
         }, 120);
       }
     });

@@ -1,14 +1,17 @@
 /**
  * MdPre — 手机端 markdown 围栏代码块（桌面端 MdCodeBlock 像素级移植）：
- * 顶部语言标签 + 一键复制 + 超长代码折叠 + diff 行着色 + mermaid 图表渲染。
+ * 顶部语言标签 + 一键复制 + 超长代码折叠 + diff 行着色 + mermaid 图表渲染
+ * + html 实时预览（完整文档默认进预览、片段默认代码 + Eye 图标按钮切预览）。
  */
 
 import { Children, Fragment, isValidElement, useContext, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
-import { Check, ChevronDown, ChevronUp, Copy } from 'lucide-react';
+import { Check, ChevronDown, ChevronUp, Copy, Eye } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { MdFenceUnclosedContext, MdStreamingContext } from './mdFence';
 import MdMermaid from './MdMermaid';
+import MdHtmlPreview, { type HtmlPreviewSettings } from './MdHtmlPreview';
+import { classifyHtmlFence } from '@shared/htmlPreview';
 import { haptics } from '../services/haptics';
 
 
@@ -51,11 +54,35 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
     const canCollapse =
       collapseAllowedRef.current && !sourceUnclosed && threshold > 0 && lines.length > threshold;
 
+  // HTML 实时预览（mobile/src/components/MdHtmlPreview.tsx）：分类走 shared 唯一真源
+  // （完整文档 / 片段 / 非 HTML 三态）。完整文档默认直接进预览，片段默认仍看代码
+  // ——头部 Eye 图标按钮一键切预览；预览卡片头部 Code2 图标切回源码。
+  const isStreaming = streaming || sourceUnclosed;
+  const htmlInfo = useMemo(() => classifyHtmlFence(rawText, lang, isStreaming), [rawText, lang, isStreaming]);
+  const previewEnabled = useRemoteStore(
+    (s) => (s.settings as HtmlPreviewSettings | null)?.htmlPreviewEnabled ?? true,
+  );
+  const [manualView, setManualView] = useState<'code' | 'preview' | null>(null);
+  const previewable = previewEnabled && htmlInfo.kind !== 'none' && !isDiff;
+  const view = manualView ?? (htmlInfo.kind === 'document' ? 'preview' : 'code');
+
   // 空代码块没有可读内容，直接隐藏（引擎裸 ``` 工具噪音的兜底）
   if (!rawText.trim()) return null;
 
   // mermaid 围栏走图表渲染（解析失败/流式半截在组件内回退源码）
   if (lang.toLowerCase() === 'mermaid' && rawText) return <MdMermaid code={rawText} />;
+
+  // HTML 预览态：整块换成预览卡片（卡片头部自带「切源码」图标按钮）
+  if (previewable && view === 'preview') {
+    return (
+      <MdHtmlPreview
+        rawText={rawText}
+        info={htmlInfo}
+        streaming={isStreaming}
+        onShowSource={() => setManualView('code')}
+      />
+    );
+  }
 
   const copy = (e: React.MouseEvent): void => {
     e.stopPropagation();
@@ -89,6 +116,22 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4" style={{ color: 'var(--ink-faint)' }}>
           {lang || t('codeBlock')}
         </span>
+        {previewable && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              haptics.impact('light');
+              setManualView('preview');
+            }}
+            title={t('htmlPreviewShowPreview')}
+            aria-label={t('htmlPreviewShowPreview')}
+            className="flex shrink-0 items-center rounded-md p-1 transition active:scale-95"
+            style={{ color: 'var(--ink-faint)' }}
+          >
+            <Eye size={12} />
+          </button>
+        )}
         {canCollapse && (
           <button
             type="button"

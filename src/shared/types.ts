@@ -2314,6 +2314,14 @@ export interface AppSettings {
   logRetentionDays: number;
   /** AI 回答中代码块自动折叠的行数阈值：代码超过该行数时默认折叠；0 = 不折叠。默认 20。 */
   codeCollapseThreshold: number;
+  /** HTML 实时预览总开关（默认 true）：AI 输出 html 代码块时渲染为沙箱预览，
+   *  隔离于应用源（不透明源 + CSP 白名单），可随时切回源码。
+   *  违规点：预览文档只经 cs-preview:// 协议（桌面）或 sandbox srcdoc（移动）喂入，
+   *  永不加 allow-same-origin，永远读不到宿主 localStorage / window.cyberslots。 */
+  htmlPreviewEnabled: boolean;
+  /** 预览默认允许外部资源（https 图片/脚本/样式/请求，默认 false）。
+   *  仅放行 https:，http:/局域网地址永不放行；检测到外链时卡片另有一次性放行入口。 */
+  htmlPreviewExternalResources: boolean;
   /** 手机端整段加载延迟阈值（ms）：RTT <= 该值时进入会话一次性全量加载；默认 200，范围 50-2000。 */
   fullLoadRttMs?: number;
   /** 右侧辅助面板默认宽度（px）：设置页与面板左缘拖拽把手共用此值。默认 800，范围 200–1140（渲染层再按窗口宽动态钳制）。 */

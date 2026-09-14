@@ -117,6 +117,7 @@ export interface MobileTranslations {
   pin: string;
   unpin: string;
   pinnedChats: string;
+  pinnedQuestionJump: string;
   lock: string;
   unlock: string;
   locked: string;
@@ -288,6 +289,20 @@ export interface MobileTranslations {
   mermaidInvalid: string;
   mermaidExportPng: string;
   mermaidExportSvg: string;
+  htmlPreviewDoc: string;
+  htmlPreviewFragment: string;
+  htmlPreviewGenerating: string;
+  htmlPreviewShowSource: string;
+  htmlPreviewShowPreview: string;
+  htmlPreviewRefresh: string;
+  htmlPreviewAllowExternal: string;
+  htmlPreviewBlockedExternal: string;
+  htmlPreviewOpenBrowser: string;
+  htmlPreviewSave: string;
+  htmlPreviewFailed: string;
+  htmlPreviewUnsupported: string;
+  htmlPreviewStaticNotice: string;
+  htmlPreviewTooLarge: string;
 
   // Sidechat（分支对话）
   sidechatTitle: string;
@@ -347,6 +362,10 @@ export interface MobileTranslations {
   workspaceAutoTrustHint: string;
   codeCollapseThreshold: string;
   codeCollapseThresholdHint: string;
+  htmlPreviewEnabled: string;
+  htmlPreviewEnabledHint: string;
+  htmlPreviewExternalResources: string;
+  htmlPreviewExternalResourcesHint: string;
   contextFallbackTitle: string;
   contextFallbackHint: string;
   contextFallbackMatch: string;
