@@ -115,7 +115,10 @@ const RACE_STAGE_KEYS: Record<RaceStage, MsgKey> = {
   repairing: 'raceStageRepairing',
   done: 'raceStageDone',
 };
-export const raceStageKey = (stage: RaceStage): MsgKey => RACE_STAGE_KEYS[stage];
+export const raceStageKey = (stage: RaceStage, hasRacerC?: boolean): MsgKey => {
+  if (stage === 'planning' && hasRacerC) return 'raceStagePlanningThree';
+  return RACE_STAGE_KEYS[stage];
+};
 
 const RACE_ROLE_KEYS: Record<RaceRole, MsgKey> = {
   racerA: 'raceRoleRacerA',
