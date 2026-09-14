@@ -21,7 +21,7 @@ import type {
   RemoteRaceRoleView,
   RemoteRaceStage,
 } from '../rpc/protocol';
-export type MobileRaceTone = 'running' | 'attention' | 'error';
+export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
 
 export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
   if (!race) return undefined;
@@ -62,7 +62,7 @@ export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
   if (race.stage === 'done' && !race.delivered) return 'error';
   if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
-  if (race.stage === 'done') return 'attention';
+  if (race.stage === 'done') return 'done';
   return 'running';
 }
 
@@ -202,12 +202,10 @@ function RaceHorseOrbitIcon({
         <PlanetOrbit targetSize={24} orbitRadius={14} />
       ) : tone === 'error' ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-err ring-1 ring-bg-panel" />
-      ) : interrupted || tone === 'attention' ? (
-        <span
-          className={`absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full ${
-            tone === 'attention' ? 'bg-accent animate-pulse' : 'bg-warn'
-          } ring-1 ring-bg-panel`}
-        />
+      ) : interrupted ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
+      ) : tone === 'attention' ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent animate-pulse ring-1 ring-bg-panel" />
       ) : null}
     </span>
   );

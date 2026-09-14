@@ -89,6 +89,11 @@ describe('MobileRaceStatusPill · tone / title', () => {
     expect(mobileRaceTone(race)).toBe('error');
     expect(mobileRaceTitleKey(race)).toBe('racePillUndelivered');
   });
+  it('delivered=true (正常完成交付) → done (不挂载小圆点)', () => {
+    const race = makeRace({ stage: 'done', delivered: true });
+    expect(mobileRaceTone(race)).toBe('done');
+    expect(mobileRaceTitleKey(race)).toBe('racePillDone');
+  });
 });
 
 describe('MobileRaceStatusPill · roles & member status', () => {
