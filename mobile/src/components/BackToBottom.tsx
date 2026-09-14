@@ -6,6 +6,7 @@
  * 同元素叠用会横向跳位。
  */
 import { useEnterLeave } from '../hooks/useEnterLeave';
+import { haptics } from '../services/haptics';
 
 export function BackToBottom({ show, onClick }: { show: boolean; onClick: () => void }): JSX.Element | null {
   const { mounted, leaving } = useEnterLeave(show, 150);
@@ -13,7 +14,10 @@ export function BackToBottom({ show, onClick }: { show: boolean; onClick: () => 
   return (
     <span className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2">
       <button
-        onClick={onClick}
+        onClick={() => {
+          haptics.impact('light');
+          onClick();
+        }}
         aria-label="回到底部"
         className={`flex h-9 w-9 items-center justify-center rounded-full text-[15px] shadow-md ${leaving ? 'pop-out' : 'pop-in'}`}
         style={{ border: '1px solid var(--line)', background: 'var(--bg-active)', color: 'var(--ink-soft)' }}

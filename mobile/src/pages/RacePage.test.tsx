@@ -413,22 +413,22 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
 
-    // 1. 选手 A 的行：独立包含方案 A 与反驳 A
+    // 1. 选手 A 的行：独立包含方案 A 与反驳 A，两列严格网格对齐
     const rowA = container.querySelector('[data-racer-row="A"]');
     expect(rowA).not.toBeNull();
+    expect(rowA?.className).toContain('grid-cols-2');
     expect(rowA?.textContent).toContain('方案 A');
     expect(rowA?.textContent).toContain('反驳 A');
     expect(rowA?.textContent).not.toContain('方案 B');
     expect(rowA?.textContent).not.toContain('反驳 B');
-
     // 2. 选手 B 的行：独立包含方案 B 与反驳 B
     const rowB = container.querySelector('[data-racer-row="B"]');
     expect(rowB).not.toBeNull();
+    expect(rowB?.className).toContain('grid-cols-2');
     expect(rowB?.textContent).toContain('方案 B');
     expect(rowB?.textContent).toContain('反驳 B');
     expect(rowB?.textContent).not.toContain('方案 A');
     expect(rowB?.textContent).not.toContain('反驳 A');
-
     // 3. 选手 C 的行：包含方案 C
     const rowC = container.querySelector('[data-racer-row="C"]');
     expect(rowC).not.toBeNull();
@@ -438,6 +438,33 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
 
     // 4. 最终方案独立展示
     expect(container.textContent).toContain('最终方案');
+  });
+
+  it('参赛选手标题栏纯净排版：右侧不展示多余的“已采纳方案”文字噪声', async () => {
+    const race = makeRace({
+      stage: 'done',
+      adoptStrategy: 'adoptA',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k' },
+      },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    // 选手区卡片内仍有金色 [已采纳] 徽章
+    expect(container.textContent).toContain('已采纳');
+    // 但标题栏右侧绝对不挂冗余裸字 "已采纳方案"
+    expect(container.textContent).not.toContain('已采纳方案');
   });
 
   it('审计报告兜底摘要走 i18n：中/英均按当前语言呈现，不再是硬编码中文', async () => {

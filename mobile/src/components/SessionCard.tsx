@@ -453,11 +453,12 @@ export function SessionCard({
                 type="button"
                 onClick={(e) => {
                   e.stopPropagation();
-                    if (locked) {
-                      closeReveal();
-                      showToast(t('archiveLockedToast'));
-                      return;
-                    }
+                  if (locked) {
+                    closeReveal();
+                    showToast(t('archiveLockedToast'));
+                    return;
+                  }
+                  haptics.impact('medium');
                   executeArchive(false);
                 }}
                 className="flex flex-col items-center gap-[3px] active:scale-95 transition-transform"
@@ -597,11 +598,13 @@ export function SessionCard({
                         tabIndex={0}
                         onClick={(e) => {
                           e.stopPropagation();
+                          haptics.impact('light');
                           onToggleChildren?.();
                         }}
                         onKeyDown={(e) => {
                           if (e.key === 'Enter' || e.key === ' ') {
                             e.stopPropagation();
+                            haptics.impact('light');
                             onToggleChildren?.();
                           }
                         }}

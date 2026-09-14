@@ -430,9 +430,13 @@ export default function HomePage(): JSX.Element {
     fetchPendingMerge();
   }, [fetchPendingMerge]);
 
-  const toggleGroup = (key: string): void => setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  const toggleGroup = (key: string): void => {
+    haptics.impact('light');
+    setCollapsedGroups((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
   const [collapsedBranches, setCollapsedBranches] = useState<ReadonlySet<string>>(new Set());
   const toggleBranch = useCallback((id: string) => {
+    haptics.impact('light');
     setCollapsedBranches((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);

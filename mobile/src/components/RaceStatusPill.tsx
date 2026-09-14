@@ -14,6 +14,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
 import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
+import { haptics } from '../services/haptics';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
   RemoteRaceGroup,
@@ -262,10 +263,12 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
   const isDonePlan = isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
   const handleOpenRace = (): void => {
+    haptics.impact('light');
     location.hash = `race/${race.id}`;
   };
 
   const handleRowClick = (): void => {
+    haptics.impact('light');
     if (isDonePlan) {
       setViewPlan(true);
     } else {
@@ -274,6 +277,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
   };
 
   const handleBackToHost = (): void => {
+    haptics.impact('light');
     if (race.parentSessionId) location.hash = `session/${race.parentSessionId}`;
   };
 

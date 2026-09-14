@@ -282,6 +282,36 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     setArtifactTitle(title);
     setArtifactKind(kind);
   };
+  const renderArtifactChip = (c: {
+    kind: RemoteRaceArtifactKind;
+    title: string;
+    engine?: string;
+    modelId?: string;
+  }): JSX.Element => {
+    const isFinal = c.kind === 'finalPlan';
+    return (
+      <button
+        key={c.kind}
+        type="button"
+        onClick={() => openArtifact(c.kind, c.title)}
+        className="flex w-full min-w-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95 text-left box-border"
+        style={{
+          border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
+          background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
+          color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
+        }}
+      >
+        {c.engine && <EngineIcon engine={c.engine} size={12} className="shrink-0 text-ink-faint" />}
+        <span className="shrink-0">{c.title}</span>
+        {c.modelId && (
+          <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] opacity-60">
+            {c.modelId}
+          </span>
+        )}
+      </button>
+    );
+  };
+
 
   /** 审计正文的本地摘要兜底（网络在途/失败时首帧即有内容可用）。
    *  正文经 race.artifact 拉取；摘要在客户端按自身语言生成 —— 主进程只回正文，
@@ -651,59 +681,13 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
             </div>
             <div className="space-y-1.5">
               {artifactGroups.racerRows.map((row) => (
-                <div key={row.role} data-racer-row={row.letter} className="flex flex-wrap items-center gap-1.5">
-                  {row.chips.map((c) => {
-                    const isFinal = c.kind === 'finalPlan';
-                    return (
-                      <button
-                        key={c.kind}
-                        type="button"
-                        onClick={() => openArtifact(c.kind, c.title)}
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95"
-                        style={{
-                          border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
-                          background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
-                          color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
-                        }}
-                      >
-                        {c.engine && <EngineIcon engine={c.engine} size={12} className="shrink-0 text-ink-faint" />}
-                        <span>{c.title}</span>
-                        {c.modelId && (
-                          <span className="max-w-[80px] truncate font-mono text-[9.5px] opacity-60">
-                            {c.modelId}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
+                <div key={row.role} data-racer-row={row.letter} className="grid grid-cols-2 gap-1.5">
+                  {row.chips.map((c) => renderArtifactChip(c))}
                 </div>
               ))}
               {artifactGroups.deliveryChips.length > 0 && (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {artifactGroups.deliveryChips.map((c) => {
-                    const isFinal = c.kind === 'finalPlan';
-                    return (
-                      <button
-                        key={c.kind}
-                        type="button"
-                        onClick={() => openArtifact(c.kind, c.title)}
-                        className="inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium transition active:scale-95"
-                        style={{
-                          border: isFinal ? '1px solid color-mix(in srgb, var(--accent) 35%, transparent)' : '1px solid var(--line)',
-                          background: isFinal ? 'var(--accent-soft)' : 'var(--bg-panel)',
-                          color: isFinal ? 'var(--accent)' : 'var(--ink-soft)',
-                        }}
-                      >
-                        {c.engine && <EngineIcon engine={c.engine} size={12} className="shrink-0 text-ink-faint" />}
-                        <span>{c.title}</span>
-                        {c.modelId && (
-                          <span className="max-w-[80px] truncate font-mono text-[9.5px] opacity-60">
-                            {c.modelId}
-                          </span>
-                        )}
-                      </button>
-                    );
-                  })}
+                <div className="grid grid-cols-2 gap-1.5">
+                  {artifactGroups.deliveryChips.map((c) => renderArtifactChip(c))}
                 </div>
               )}
             </div>
@@ -713,9 +697,8 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         {/* 参赛选手对决区 */}
         {racerRoles.length > 0 && (
           <div className="mb-3">
-            <div className="mb-1.5 flex items-center justify-between px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
+            <div className="mb-1.5 px-0.5 text-[10.5px] font-medium uppercase tracking-wider text-ink-faint">
               <span>{t('raceSectionRacers')}</span>
-              {adoptedRacer && <span className="text-[10px] text-ink-faint">已采纳方案</span>}
             </div>
             <div className="space-y-2">
               {racerRoles.map((role) => {

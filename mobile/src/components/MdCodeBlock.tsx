@@ -94,6 +94,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              haptics.impact('light');
               setExpanded((v) => !v);
             }}
             title={expanded ? t('codeCollapse') : t('codeExpand')}
@@ -124,6 +125,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
           type="button"
           onClick={(e) => {
             e.stopPropagation();
+            haptics.impact('light');
             setExpanded((v) => !v);
           }}
           className="flex w-full items-center justify-center gap-1 rounded-b-lg border border-t-0 px-3 py-1 text-[11px] transition active:opacity-70"

@@ -26,6 +26,7 @@ import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
+import { haptics } from '../services/haptics';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
@@ -239,7 +240,14 @@ export function ThinkingBlock({
 
   return (
     <div>
-      <button onClick={() => (controlled ? onExpandedChange?.(!open) : setUserOpen(!open))} className="flex items-center gap-2 py-0.5 text-left text-[13px]">
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          if (controlled) onExpandedChange?.(!open);
+          else setUserOpen(!open);
+        }}
+        className="flex items-center gap-2 py-0.5 text-left text-[13px]"
+      >
         <RowIconSlot style={{ color: streaming ? 'var(--accent)' : 'var(--ink-soft)' }}>
           <Ic name="brain" size={13} />
         </RowIconSlot>
@@ -538,7 +546,11 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
   return (
     <div className="text-[13px]">
       <button
-        onClick={() => detail && setOpen(!open)}
+        onClick={() => {
+          if (!detail) return;
+          haptics.impact('light');
+          setOpen(!open);
+        }}
         className={`flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
@@ -694,7 +706,11 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       }`}
     >
       <button
-        onClick={() => hasDetail && setOpen(!open)}
+        onClick={() => {
+          if (!hasDetail) return;
+          haptics.impact('light');
+          setOpen(!open);
+        }}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
           hasDetail ? '' : 'cursor-default'
         }`}
@@ -982,7 +998,15 @@ function ThinkRow({ msg, expanded, onToggle }: { msg: Extract<RemoteMessage, { k
   const verb = running ? 'Thinking' : `Thought${msg.durationMs ? ` for ${fmtDurationShort(msg.durationMs)}` : ''}`;
   return (
     <>
-      <button onClick={() => hasText && onToggle()} className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`} style={{ minHeight: 20 }}>
+      <button
+        onClick={() => {
+          if (!hasText) return;
+          haptics.impact('light');
+          onToggle();
+        }}
+        className={`flex w-full items-baseline gap-2 text-left ${hasText ? '' : 'cursor-default'}`}
+        style={{ minHeight: 20 }}
+      >
         <RowIconSlot>
           <span
             className={`h-[12px] w-[3px] rounded-full ${running ? 'tool-tick-run' : ''}`}
@@ -1203,7 +1227,14 @@ function ToolSummary({
 }): JSX.Element {
   return (
     <div className="text-[13px]">
-      <button onClick={() => onOpenChange(!open)} className="flex items-center gap-2 py-0.5 text-left" style={{ color: 'var(--ink-faint)' }}>
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          onOpenChange(!open);
+        }}
+        className="flex items-center gap-2 py-0.5 text-left"
+        style={{ color: 'var(--ink-faint)' }}
+      >
         <RowIconSlot>
           <Ic name={gkind === 'shell' ? 'terminalSquare' : 'telescope'} size={13} />
         </RowIconSlot>
@@ -1245,7 +1276,14 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
   const [open, setOpen] = useState(false);
   return (
     <div>
-      <button onClick={() => setOpen(!open)} className="flex items-center gap-2 py-0.5 text-left text-[13px]" style={{ color: 'var(--ink-faint)' }}>
+      <button
+        onClick={() => {
+          haptics.impact('light');
+          setOpen(!open);
+        }}
+        className="flex items-center gap-2 py-0.5 text-left text-[13px]"
+        style={{ color: 'var(--ink-faint)' }}
+      >
         <RowIconSlot>
           <Ic name="clock" size={13} />
         </RowIconSlot>
@@ -1309,9 +1347,11 @@ export function TurnStats({
   const copy = async (text: string, tag: 'answer' | 'conclusion'): Promise<void> => {
     try {
       await navigator.clipboard.writeText(text);
+      haptics.notification('success');
       setCopied(tag);
       setTimeout(() => setCopied(null), 1500);
     } catch {
+      haptics.notification('error');
       onToast('复制失败');
     }
   };
@@ -1332,7 +1372,14 @@ export function TurnStats({
             <Ic name={copied === 'answer' ? 'check' : 'copy'} size={11} />
           </button>
         )}
-        <button onClick={() => setInfoOpen((v) => !v)} className="shrink-0 rounded p-1" aria-label="回答信息">
+        <button
+          onClick={() => {
+            haptics.impact('light');
+            setInfoOpen((v) => !v);
+          }}
+          className="shrink-0 rounded p-1"
+          aria-label="回答信息"
+        >
           <Ic name="info" size={11} />
         </button>
         {parts.map((part, i) => (

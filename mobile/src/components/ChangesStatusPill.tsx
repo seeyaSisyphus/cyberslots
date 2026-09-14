@@ -15,6 +15,7 @@ import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { changesSignature, resolveVisibleChanges } from '@shared/changesVisibility';
 import { SwipeRail } from './SwipeRail';
+import { haptics } from '../services/haptics';
 
 export interface ChangesStatusPillProps {
   sessionId: string;
@@ -72,7 +73,10 @@ export function ChangesStatusPill({
       <div className="flex items-center px-3 py-1 text-[11.5px]" style={{ color: 'var(--ink-faint)' }}>
         <button
           type="button"
-          onClick={() => onOpen()}
+          onClick={() => {
+            haptics.impact('light');
+            onOpen();
+          }}
           className="flex min-w-0 flex-1 items-center gap-1.5 text-left active:opacity-70 transition"
         >
           <span className="flex h-5 w-5 shrink-0 items-center justify-center">
