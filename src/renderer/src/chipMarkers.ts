@@ -11,12 +11,14 @@
 
 import type { ChatSelection } from '@shared/types';
 import { escapeHtml } from '@shared/text';
+import { FILE_CHIP_IMAGE_RE, fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
 
 import type { MsgKey } from './i18n';
 import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from './selections';
 
-/** 图片附件判定白名单（png/jpg/gif/webp）——与主进程内联白名单对齐。 */
-export const ATTACHMENT_IMAGE_RE = /\.(png|jpe?g|gif|webp)$/i;
+/** 图片附件判定白名单（png/jpg/gif/webp）——共享 fileChips 单实现的别名 re-export
+ *  （MessageItem/chatStore 等既有引用不动；与主进程内联白名单对齐）。 */
+export const ATTACHMENT_IMAGE_RE = FILE_CHIP_IMAGE_RE;
 
 export type ChipSegment =
   | { type: 'text'; text: string }
@@ -40,11 +42,10 @@ export function splitChipMarkers(
   type Marker = { marker: string; seg: ChipSegment };
   const markers: Marker[] = [];
 
-  // 文件附件 markers：非图片路径 → `name(path)` 字面量。
+  // 文件附件 markers：非图片路径 → `name(path)` 字面量（共享 fileChips 单实现）。
   for (const p of attachments ?? []) {
     if (ATTACHMENT_IMAGE_RE.test(p)) continue;
-    const name = p.split(/[\\/]/).pop() ?? p;
-    markers.push({ marker: `${name}(${p})`, seg: { type: 'file', name, path: p } });
+    markers.push({ marker: fileChipMarker(p), seg: { type: 'file', name: fileChipName(p), path: p } });
   }
   // 选区引用 markers：复现 Composer insertSelectionChip → serialize 的 `name+rangeLabel(path)` 格式。
     for (const s of selections ?? []) {
@@ -66,23 +67,8 @@ export function splitChipMarkers(
     }
   if (!markers.length) return null;
 
-  // 贪心前向扫描，命中 marker 就切分（与气泡渲染原有算法一致）。
-  const parts: ChipSegment[] = [];
-  let cursor = 0;
-  while (cursor < text.length) {
-    let best: { idx: number; m: Marker } | null = null;
-    for (const m of markers) {
-      const idx = text.indexOf(m.marker, cursor);
-      if (idx >= 0 && (best === null || idx < best.idx)) best = { idx, m };
-    }
-    if (!best) break;
-    if (best.idx > cursor) parts.push({ type: 'text', text: text.slice(cursor, best.idx) });
-    parts.push(best.m.seg);
-    cursor = best.idx + best.m.marker.length;
-  }
-  if (cursor === 0) return null; // 无命中 → 调用方原样渲染
-  if (cursor < text.length) parts.push({ type: 'text', text: text.slice(cursor) });
-  return parts;
+  // 贪心前向扫描（共享 fileChips 单实现，与手机端气泡切分同源）。
+  return splitTextByMarkers(text, markers);
 }
 
 /** HTML 双引号属性值转义（`& < > " '` 全转，任一种引号包裹的属性都安全）。 */

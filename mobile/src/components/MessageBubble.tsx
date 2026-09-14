@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
@@ -14,6 +14,8 @@ import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
 import { haptics } from '../services/haptics';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
+import { splitFileChipMarkers } from '@shared/fileChips';
+import FileIcon from './workspace/fileIcons';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -386,6 +388,12 @@ function UserMessageBubble({
   const [zoomIndex, setZoomIndex] = useState<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [targetRect, setTargetRect] = useState<DOMRect | null>(null);
+  // 文件魔法贴切分：按附件路径把正文里的 `name(path)` 标记原位切回胶囊
+  // （共享 fileChips 单实现，与桌面气泡同口径；无命中 → null 原样纯文本渲染）。
+  const chipSegs = useMemo(
+    () => (msg.fileAttachments?.length ? splitFileChipMarkers(msg.text, msg.fileAttachments) : null),
+    [msg.text, msg.fileAttachments],
+  );
   // 超长提问折叠（桌面端同款）：默认限高约 10 行，确实溢出才显展开/收起。
   const [textExpanded, setTextExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
@@ -405,21 +413,23 @@ function UserMessageBubble({
   });
 
   return (
-    <div className="flex justify-end">
-      <div
-        {...longPress}
-        className="max-w-[85%] min-w-0 select-none rounded-[22px] px-3.5 py-2.5 text-[13.5px]"
-        style={{
-          background: 'var(--accent-soft)',
-          color: 'var(--ink)',
-          touchAction: 'pan-y',
-          WebkitTouchCallout: 'none',
-          WebkitUserSelect: 'none',
-          userSelect: 'none',
-        }}
-      >
-        {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
-        {msg.sentAsGoal && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>Sent as goal</div>}
+    <div className="flex justify-end pt-3 pb-1">
+      <div className="max-w-[85%]">
+        <div
+          {...longPress}
+          className="min-w-0 select-none rounded-[22px] px-4 py-2.5 text-[13.5px] leading-relaxed shadow-sm"
+          style={{
+            background: 'var(--bg-hover)',
+            border: '1px solid color-mix(in srgb, var(--line) 75%, transparent)',
+            boxShadow: '0 1px 2px rgba(0, 0, 0, 0.03)',
+            color: 'var(--ink)',
+            touchAction: 'pan-y',
+            WebkitTouchCallout: 'none',
+            WebkitUserSelect: 'none',
+            userSelect: 'none',
+          }}
+        >
+          {msg.steer && <div className="mb-0.5 text-[10px]" style={{ color: 'var(--ink-faint)' }}>steer</div>}
         {previews && previews.length > 0 && (
           <div className="mb-1 flex flex-wrap gap-1">
             {previews.map((u, i) => (
@@ -457,12 +467,27 @@ function UserMessageBubble({
               wordBreak: 'break-word',
             }}
           >
-            {msg.text}
+            {chipSegs
+              ? chipSegs.map((seg, i) =>
+                  seg.type === 'text' ? (
+                    <span key={i}>{seg.text}</span>
+                  ) : (
+                    <span
+                      key={i}
+                      className="inline-flex max-w-full items-center gap-1 rounded-md bg-bg-panel px-1.5 py-px align-middle text-[12px] leading-normal"
+                      style={{ color: 'var(--ink)' }}
+                    >
+                      <FileIcon name={seg.name} size={11} className="shrink-0" />
+                      <span className="truncate">{seg.name}</span>
+                    </span>
+                  ),
+                )
+              : msg.text}
           </div>
           {overflowing && !textExpanded && (
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-12"
-              style={{ background: 'linear-gradient(to top, var(--accent-soft), transparent)' }}
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-12 rounded-b-[22px]"
+              style={{ background: 'linear-gradient(to top, var(--bg-hover), transparent)' }}
             />
           )}
         </div>
@@ -479,6 +504,13 @@ function UserMessageBubble({
             {textExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
             {textExpanded ? t('collapse') : t('expand')}
           </button>
+        )}
+        </div>
+        {msg.sentAsGoal && (
+          <div className="mt-1 flex items-center justify-end gap-1 pr-1 text-[11px] text-ink-faint">
+            <Target size={10} />
+            {t('sentAsGoal')}
+          </div>
         )}
       </div>
       <Lightbox

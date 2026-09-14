@@ -2210,7 +2210,7 @@ export class SessionManager {
       // 仅真正换引擎时清/推；切到同一引擎不丢已水合的目录/模式信息。
       if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
         this.runtimeSnaps.delete(src.meta.id);
-        this.touch(src.meta);
+        this.persistMetas();
         // 同步通知渲染层与远程旁路：engine/modelId/effort 已变，RemoteService
         // 据此清掉自己的 runtime 缓存并立即重推，手机端不用回首页再进才能刷新。
         this.forward(src.meta.id, {
@@ -2224,7 +2224,7 @@ export class SessionManager {
           },
         });
       } else {
-        this.touch(src.meta);
+        this.persistMetas();
       }
       log.info('session', 'empty session engine switched in place', { sessionId, engine });
       return src.meta;
@@ -2816,7 +2816,7 @@ export class SessionManager {
     } finally {
       if (s.desiredModel === modelId) s.desiredModel = undefined;
     }
-    this.touch(s.meta);
+    this.persistMetas();
   }
 
   /** 子代理模型会话覆盖：写 meta 并持久化，随后通知活跃 adapter（claude 会在
@@ -2832,7 +2832,7 @@ export class SessionManager {
     engineOverrides[slug] = model;
     s.meta.subagentOverrides = { ...(s.meta.subagentOverrides ?? {}), [engine]: engineOverrides };
     this.forward(sessionId, { type: 'session.meta', patch: { subagentOverrides: s.meta.subagentOverrides } });
-    this.touch(s.meta);
+    this.persistMetas();
     const defs = this.resolveSubagentDefs(s.meta);
     await s.adapter?.setSubagentModels?.(defs);
     log.info('session', 'subagent model set', { sessionId, engine, slug, model, prev });
@@ -2951,7 +2951,7 @@ export class SessionManager {
     if (s.meta.effort === next) return;
     s.meta.effort = next;
     this.forward(sessionId, { type: 'session.meta', patch: { effort: next } });
-    this.touch(s.meta);
+    this.persistMetas();
     log.info('session', 'session effort set', { sessionId, effort: next });
   }
 
@@ -2960,7 +2960,7 @@ export class SessionManager {
     if (s.starting) await s.starting;
     await s.adapter?.setMode(mode);
     s.meta.permissionMode = mode;
-    this.touch(s.meta);
+    this.persistMetas();
     return mode;
   }
 
@@ -2974,7 +2974,7 @@ export class SessionManager {
     const effective = active && PLAN_MODE_SUPPORT[s.meta.engine];
     await s.adapter?.setPlanMode(effective);
     s.meta.planMode = effective;
-    this.touch(s.meta);
+    this.persistMetas();
     return effective;
   }
 
@@ -3112,7 +3112,7 @@ export class SessionManager {
   rename(sessionId: string, title: string): void {
     const s = this.require(sessionId);
     s.meta.title = title;
-    this.touch(s.meta);
+    this.persistMetas();
   }
 
   markRead(sessionId: string): void {
@@ -3123,7 +3123,7 @@ export class SessionManager {
     if (!wasUnread && !wasInterrupted) return;
     s.meta.unread = false;
     s.meta.interrupted = undefined;
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(sessionId, {
       type: 'session.meta',
       patch: { unread: false, interrupted: undefined },
@@ -3143,7 +3143,7 @@ export class SessionManager {
       s.meta.unread = false;
       this.cancelTurnRetry(sessionId, 'closed', false);
     }
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(sessionId, { type: 'session.meta', patch: { archived, archivedAt: s.meta.archivedAt, unread: s.meta.unread } });
   }
 
@@ -3151,7 +3151,7 @@ export class SessionManager {
   setPinned(sessionId: string, pinned: boolean): void {
     const s = this.require(sessionId);
     s.meta.pinned = pinned;
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(sessionId, { type: 'session.meta', patch: { pinned } });
   }
 
@@ -3159,7 +3159,7 @@ export class SessionManager {
   setLocked(sessionId: string, locked: boolean): void {
     const s = this.require(sessionId);
     s.meta.locked = locked;
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(sessionId, { type: 'session.meta', patch: { locked } });
   }
 
@@ -3168,7 +3168,7 @@ export class SessionManager {
   setCronRail(sessionId: string, rail: CronRailState): void {
     const s = this.require(sessionId);
     s.meta.cronRail = rail;
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(sessionId, { type: 'session.meta', patch: { cronRail: rail } });
   }
 
@@ -3179,7 +3179,7 @@ export class SessionManager {
     if (!rail) return;
     const next: CronRailState = { ...rail, decision, at: Date.now() };
     s.meta.cronRail = next;
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(sessionId, { type: 'session.meta', patch: { cronRail: next } });
   }
 
@@ -3387,7 +3387,7 @@ export class SessionManager {
     s.meta.workspaceRoots = members;
     s.meta.cwd = activeCwd;
     s.meta.chatMode = 'work';
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(s.meta.id, {
       type: 'session.meta',
       patch: {
@@ -3482,7 +3482,7 @@ export class SessionManager {
     }
     s.meta.status = 'closed';
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
-    this.touch(s.meta);
+    this.persistMetas();
   }
 
   async delete(sessionId: string, opts?: { worktreeForce?: boolean }): Promise<void> {
@@ -3787,7 +3787,7 @@ export class SessionManager {
     s.meta.cwd = mapWorktreeToRoot(wt, s.meta.cwd);
     if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapWorktreeToRoot(wt, r));
     s.meta.worktree = undefined;
-    this.touch(s.meta);
+    this.persistMetas();
     this.forward(s.meta.id, {
       type: 'session.meta',
       patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: undefined },
@@ -3834,7 +3834,7 @@ export class SessionManager {
       s.meta.cwd = mapRootToWorktree(created.worktree, s.meta.cwd);
       if (s.meta.workspaceRoots) s.meta.workspaceRoots = s.meta.workspaceRoots.map((r) => mapRootToWorktree(created.worktree, r));
       s.meta.worktree = created.worktree;
-      this.touch(s.meta);
+      this.persistMetas();
       this.forward(s.meta.id, {
         type: 'session.meta',
         patch: { cwd: s.meta.cwd, workspaceRoots: s.meta.workspaceRoots, worktree: created.worktree },
@@ -5463,8 +5463,8 @@ export class SessionManager {
               this.notifyTaskComplete(s.meta);
             }
           }
-          // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 会被
-          // 已读/改名等展示态操作刷新，表达不了完成顺序）。
+          // 完成时刻独立盖章 — 总控台「最近完成」列按它定序（updatedAt 在
+          // 回合开跑时也会刷新，表达不了完成顺序）。
           s.meta.completedAt = Date.now();
         }
         s.meta.updatedAt = Date.now(); // 真实活动 — 回合完成刷新排序时间（家族冒泡在排序期推导）
@@ -5928,7 +5928,9 @@ export class SessionManager {
     return s;
   }
 
-  /** 刷新该会话自身的 updatedAt（不落盘 — 调用方负责持久化）后落盘。
+  /** 刷新该会话自身的 updatedAt 后落盘 —— 仅限真实对话活动（prompt 派发、
+   *  回合开跑/结束）调用；置顶/锁定/归档/已读/重命名/模型/思考/权限/工作区/
+   *  切引擎等展示态与配置操作一律直接 persistMetas()，绝不刷「最近活动时间」。
    *  只刷本体：fork / 切引擎子分支的活动不再沿 parentId 链物理改写祖先的
    *  updatedAt —— 「最近活动时间」属于真实发生对话的那个会话，父卡片不该
    *  显示「刚刚」（旧实现整链覆写导致父卡时间失真并顶到「已完成」列首）。

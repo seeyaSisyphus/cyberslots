@@ -50,6 +50,8 @@ export interface RemoteQueuedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 文件引用路径（非图片附件）：手机端魔法贴气泡/编辑回填切分用。 */
+  fileAttachments?: string[];
   /** 引导已注入运行中回合、等待引擎消费（user.echo）。 */
   steering?: boolean;
   /** 该队列项按 Goal 提交（回合结束后桌面派发走 setGoal 而非普通回合）。 */
@@ -63,6 +65,8 @@ export interface RemoteQueueConsumedItem {
   id: string;
   text: string;
   imageCount?: number;
+  /** 文件引用路径（非图片附件）：桥接 pending 气泡的魔法贴切分用。 */
+  fileAttachments?: string[];
   goal?: boolean;
 }
 
@@ -482,7 +486,7 @@ export interface RemoteRaceResult {
 
 
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {

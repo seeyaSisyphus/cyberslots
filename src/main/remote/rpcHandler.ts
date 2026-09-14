@@ -120,6 +120,8 @@ export function remoteTerminalKey(sessionId: string): string {
 /** session.send 附件上限：6 张 / base64 合计 ≤ 5MB（host ws maxPayload 8MB 内）。 */
 const MAX_ATTACHMENTS = 6;
 const MAX_ATTACHMENTS_BASE64_TOTAL = 5 * 1024 * 1024;
+/** session.send 系 fileAttachments（文件魔法贴路径）上限：单条消息最多引用 20 个文件。 */
+const MAX_FILE_ATTACHMENTS = 20;
 /** 历史消息图片回传单文件上限：按手机上传 base64 总量折算，约 3.75MB 原图。 */
 
 
@@ -1758,7 +1760,11 @@ export class RpcHandler {
     if (existing) return existing.promise;
 
     // 附件（手机相册图片）：先校验落盘，失败即整个请求报错（不产生半条消息）。
-    const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
+    // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
+    const attachmentPaths = [
+      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...this.ingestFileAttachments(meta, params.fileAttachments),
+    ];
 
     // ⚠ 不能 await prompt()：adapter.prompt 语义 = 等到回合结束才 resolve
     // （实测长回合 871s），await 会把 RPC 拖过手机端超时 → 手机误判失败、
@@ -1807,7 +1813,10 @@ export class RpcHandler {
     const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
     const existing = goalInFlight.get(key);
     if (existing) return existing.promise;
-    const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
+    const attachmentPaths = [
+      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...this.ingestFileAttachments(meta, params.fileAttachments),
+    ];
     const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
       const messageId = randomUUID();
       this.autoTitleRemote(meta.id, objective);
@@ -1893,6 +1902,23 @@ export class RpcHandler {
     return join(app.getPath('userData'), 'remote-attachments');
   }
 
+  /** session.send 系 fileAttachments（手机端文件魔法贴路径）校验：必须为绝对路径且
+   *  落在会话 workspace 根之一（resolveSessionFs 词法边界，与 fs.* 同闸口），
+   *  防手机端越权把任意磁盘文件引为 prompt 附件；返回归一化路径。 */
+  private ingestFileAttachments(meta: SessionMeta, raw: unknown): string[] {
+    if (raw === undefined || raw === null) return [];
+    if (!Array.isArray(raw)) throw new RemoteError(-32602, 'invalid_params: fileAttachments');
+    if (raw.length > MAX_FILE_ATTACHMENTS) throw new RemoteError(-32602, 'invalid_params: too many file attachments');
+    return raw.map((p) => {
+      const s = str(p, 'fileAttachments[]', 1024);
+      try {
+        return resolveSessionFs(meta, s).target;
+      } catch {
+        throw new RemoteError(-32602, 'invalid_params: file_attachment');
+      }
+    });
+  }
+
   /** session.enqueue：手机端在会话忙碌时排队 —— 委托给桌面渲染层队列（唯一
    *  权威）：桌面同款可见、outbox.json 落盘、回合结束自动派发；手机端只镜像
    *  展示不重复派发。真正空闲（无运行态且无投递在途）才回 4005，手机端降级为直接发送。 */
@@ -1912,7 +1938,10 @@ export class RpcHandler {
     // goal 标记随队列项落桌面 FIFO（桌面 QueuedMessage.goal），回合结束派发时
     // 走 setGoalTo 而非普通 prompt —— 与桌面 Composer 目标模式 busy 入队同语义。
     const goal = params.goal === true;
-    const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
+    const attachmentPaths = [
+      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...this.ingestFileAttachments(meta, params.fileAttachments),
+    ];
     // ack 红线：必须等渲染层实际应用队列变更（桌面队列是唯一权威：可见/outbox
     // 落盘/回合结束派发）。渲染帧不可用/回执超时/应用失败 → 抛错让手机端走本机
     // 兜底队列（带 fallbackForClientId 防双发），绝不返回「假成功」。
@@ -1957,7 +1986,10 @@ export class RpcHandler {
     }
     const busy = meta.status === 'starting' || meta.status === 'running' || meta.status === 'awaiting';
     if (!busy && !sessions.isDispatching(meta.id)) throw new RemoteError(4005, 'not_busy');
-    const attachmentPaths = await this.ingestAttachments(meta.id, params.attachments);
+    const attachmentPaths = [
+      ...(await this.ingestAttachments(meta.id, params.attachments)),
+      ...this.ingestFileAttachments(meta, params.fileAttachments),
+    ];
     const steered = await sessions.steer(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined);
     log.info(SCOPE, 'queued steer via remote', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length, steered });
     return { ok: true, steered };
