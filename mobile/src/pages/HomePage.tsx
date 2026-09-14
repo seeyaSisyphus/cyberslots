@@ -298,6 +298,13 @@ function createCacheFresh(): boolean {
   return createCache.at > 0 && Date.now() - createCache.at < CREATE_DATA_TTL_MS;
 }
 
+export function clearCreateCacheForTest(): void {
+  createCache.at = 0;
+  createCache.engines = undefined;
+  createCache.projects = undefined;
+  createCache.workspaces = undefined;
+}
+
 export default function HomePage(): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
@@ -525,6 +532,7 @@ export default function HomePage(): JSX.Element {
     void client
       .call<EngineInfo[]>('engine.listAvailable', {})
       .then((list) => {
+        if (!Array.isArray(list)) return;
         createCache.engines = list;
         createCache.at = Date.now();
         adoptEngines(list);
@@ -534,6 +542,7 @@ export default function HomePage(): JSX.Element {
     void client
       .call<RemoteProjectEntry[]>('project.list', {})
       .then((list) => {
+        if (!Array.isArray(list)) return;
         createCache.projects = list;
         setProjects(list);
       })
@@ -543,7 +552,7 @@ export default function HomePage(): JSX.Element {
       .call<RemoteWorkspaceEntry[]>('workspace.list', {})
       .then((list) => {
         // 创建工作区或更新的请求已发出 → 本响应是旧快照，不能覆盖新列表。
-        if (wsSeq !== workspaceListSeqRef.current) return;
+        if (wsSeq !== workspaceListSeqRef.current || !Array.isArray(list)) return;
         createCache.workspaces = list;
         setWorkspaces(list);
       })
@@ -581,8 +590,8 @@ export default function HomePage(): JSX.Element {
   const createSession = async (
     opts: { cwd?: string; workspaceId?: string; worktree?: boolean },
     targetLabel?: string,
-  ): Promise<void> => {
-    if (!engineId || creating) return;
+  ): Promise<boolean> => {
+    if (!engineId || creating) return false;
     const kind: 'chat' | 'project' | 'workspace' = opts.workspaceId ? 'workspace' : opts.cwd ? 'project' : 'chat';
     const id = opts.workspaceId || opts.cwd;
     const name = targetLabel || (opts.cwd ? opts.cwd.split(/[\\/]/).filter(Boolean).pop() : undefined);
@@ -601,6 +610,7 @@ export default function HomePage(): JSX.Element {
       setNonGitConfirm(null);
       haptics.notification('success');
       location.hash = `#session/${r.sessionId}`;
+      return true;
     } catch (err) {
       if (err instanceof RpcError) {
         // 未信任目录：桌面在 error.data 里带回 engine/cwd → 就地确认后重试。
@@ -623,22 +633,24 @@ export default function HomePage(): JSX.Element {
       } else {
         showToast('新建失败（连接可能已断开）');
       }
+      return false;
     } finally {
       setCreatingTarget(null);
     }
   };
 
   /** Workspace 卡创建成功：同步本地缓存与新建抽屉列表，直接发起会话创建。 */
-  const handleWorkspaceCreated = (workspace: RemoteWorkspaceEntry, reused: boolean): void => {
-    setShowWsCreate(false);
+  const handleWorkspaceCreated = async (workspace: RemoteWorkspaceEntry, reused: boolean): Promise<void> => {
     workspaceListSeqRef.current += 1; // 使创建前发出的 workspace.list 旧响应作废
     setWorkspaces((prev) => {
-      const next = prev.some((w) => w.id === workspace.id) ? prev : [...prev, workspace];
+      const next = [workspace, ...prev.filter((w) => w.id !== workspace.id)];
       createCache.workspaces = next;
       return next;
     });
-    showToast(reused ? t('workspaceReused') : t('workspaceCreated'));
-    void createSession({ cwd: '', workspaceId: workspace.id, worktree: worktreeOn }, workspace.name);
+    const ok = await createSession({ cwd: '', workspaceId: workspace.id, worktree: worktreeOn }, workspace.name);
+    if (!ok) {
+      setShowWsCreate(false);
+    }
   };
 
   /** trustAsk 确认：写信任记录（trust.confirm）→ 原参数重试创建。 */
@@ -1381,15 +1393,26 @@ export default function HomePage(): JSX.Element {
               </div>
             </div>
           )}
-          {creating && (
-            <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              <BrandSpinner size={13} color="var(--accent)" />{' '}
+        </div>
+        {/* 常驻吸底在途状态栏（Sticky Bottom Bar）：脱离滚动流，无论列表多长都恒定在视口内 */}
+        {creating && (
+          <div
+            className="flex shrink-0 items-center justify-center gap-2 border-t px-4 py-2.5 text-[12.5px] font-medium"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)',
+              background: 'color-mix(in srgb, var(--bg-panel) 92%, transparent)',
+              color: 'var(--ink-soft)',
+              paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))',
+            }}
+          >
+            <BrandSpinner size={13} color="var(--accent)" />{' '}
+            <span className="truncate">
               {worktreeOn
                 ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
                 : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}
-            </div>
-          )}
-        </div>
+            </span>
+          </div>
+        )}
       </Sheet>
       {/* 远程目录浏览器：选定目录直接发起创建 */}
       <FolderBrowser
@@ -1404,6 +1427,7 @@ export default function HomePage(): JSX.Element {
       {/* Workspace 卡：新建多目录工作区 → workspace.create 成功后立即在其中开会话 */}
       <WorkspaceCreateSheet
         open={showWsCreate}
+        worktreeOn={worktreeOn}
         onClose={() => setShowWsCreate(false)}
         onCreated={handleWorkspaceCreated}
       />

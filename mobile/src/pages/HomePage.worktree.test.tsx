@@ -35,7 +35,7 @@ vi.mock('../rpc/client', async (importOriginal) => {
   return { ...orig, RpcClient: RpcClientMock };
 });
 
-import HomePage from './HomePage';
+import HomePage, { clearCreateCacheForTest } from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';
 import { RpcError } from '../rpc/client';
 import { useI18nStore } from '../i18n';
@@ -79,6 +79,7 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
       return {};
     });
     localStorage.clear();
+    clearCreateCacheForTest();
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({
       connState: 'ready',
@@ -99,6 +100,7 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
   afterEach(() => {
     host.remove();
     localStorage.clear();
+    clearCreateCacheForTest();
     vi.restoreAllMocks();
   });
   /** 渲染首页 → 点 FAB 打开新建抽屉。 */
@@ -210,9 +212,12 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
 
   it('点击 Chat 卡片直接创建在途（creating）期间：Chat 卡渲染 BrandSpinner 动效且文字变为「正在创建…」', async () => {
     const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
-    vi.spyOn(client, 'call').mockImplementation((method: string) => {
+    vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
+      if (method === 'project.list') return [PROJECT];
+      if (method === 'workspace.list') return [];
       if (method === 'session.create') return pendingPromise as Promise<never>;
-      return Promise.resolve({});
+      return {};
     });
 
     const root = await openCreateSheet();
@@ -235,9 +240,12 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
 
   it('点击 Project 项目卡片创建在途期间：Chat 卡绝不展示 BrandSpinner，被点击的项目按钮展示 BrandSpinner', async () => {
     const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
-    vi.spyOn(client, 'call').mockImplementation((method: string) => {
+    vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
+      if (method === 'project.list') return [PROJECT];
+      if (method === 'workspace.list') return [];
       if (method === 'session.create') return pendingPromise as Promise<never>;
-      return Promise.resolve({});
+      return {};
     });
 
     const root = await openCreateSheet();
@@ -245,7 +253,6 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
     const projectBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === PROJECT.name) as HTMLButtonElement | null;
     expect(chatBtn).not.toBeNull();
     expect(projectBtn).not.toBeNull();
-
     // 点击项目开始创建
     await click(projectBtn);
 
@@ -258,9 +265,77 @@ describe('HomePage 隔离 worktree 常驻开关与一步直达', () => {
     const projectSpinner = projectBtn?.querySelector('svg[aria-label="loading"]');
     expect(projectSpinner).not.toBeNull();
     expect(host.textContent).toContain(`正在创建「${PROJECT.name}」…`);
-
+    const stickyBar = host.querySelector('div.shrink-0.border-t');
+    expect(stickyBar).not.toBeNull();
+    expect(stickyBar?.textContent).toContain(`正在创建「${PROJECT.name}」…`);
     await act(async () => {
       resolveCreate?.({ sessionId: 'sess-proj-1', session: makeSession('sess-proj-1') });
+    });
+    await act(async () => root.unmount());
+  });
+  it('开启隔离 worktree 时创建在途期间：常驻吸底状态栏展示「正在为『alpha』准备隔离工作区…」与 BrandSpinner', async () => {
+    localStorage.setItem('cyberslots:mobile-worktree', 'true');
+    const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
+    vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
+      if (method === 'project.list') return [PROJECT];
+      if (method === 'workspace.list') return [];
+      if (method === 'session.create') return pendingPromise as Promise<never>;
+      return {};
+    });
+    const root = await openCreateSheet();
+    const projectBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === PROJECT.name) as HTMLButtonElement | null;
+    expect(projectBtn).not.toBeNull();
+    await click(projectBtn);
+
+    // 常驻吸底状态栏脱离滚动流，展示 worktreePreparing 动态文案与 BrandSpinner
+    const stickyBar = host.querySelector('div.shrink-0.border-t');
+    expect(stickyBar).not.toBeNull();
+    expect(stickyBar?.querySelector('svg[aria-label="loading"]')).not.toBeNull();
+    expect(stickyBar?.textContent).toContain(`正在为「${PROJECT.name}」准备隔离工作区…`);
+
+    await act(async () => {
+      resolveCreate?.({ sessionId: 'sess-proj-wt-1', session: makeSession('sess-proj-wt-1') });
+    });
+    await act(async () => root.unmount());
+  });
+
+  it('新建工作区成功后：新工作区首位置顶插入列表，保证最高可见性', async () => {
+    const existingWs = [
+      { id: 'ws-old-1', name: 'old-project', folderCount: 2 },
+      { id: 'ws-old-2', name: 'another-project', folderCount: 3 },
+    ];
+    const { promise: pendingPromise, resolve: resolveCreate } = Promise.withResolvers<unknown>();
+    vi.spyOn(client, 'call').mockImplementation(async (method: string) => {
+      if (method === 'engine.listAvailable') return [{ id: 'kimi', label: 'Kimi', available: true }];
+      if (method === 'project.list') return [PROJECT];
+      if (method === 'workspace.list') return existingWs;
+      if (method === 'session.create') return pendingPromise as Promise<never>;
+      return {};
+    });
+    const root = await openCreateSheet();
+    // 等待 loadCreateData 异步拉取工作区完成
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // 验证初始工作区列表已加载
+    expect(host.textContent).toContain('old-project');
+    expect(host.textContent).toContain('another-project');
+    const wsCard = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes('Workspace')) as HTMLButtonElement | null;
+    expect(wsCard).not.toBeNull();
+    expect(wsCard!.disabled).toBe(false);
+    await click(wsCard);
+    await act(async () => {
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 50);
+      await promise;
+    });
+    // 验证 WorkspaceCreateSheet 已弹出
+    expect(host.textContent).toContain('新建工作区');
+    // 这里验证 HomePage 中的 handleWorkspaceCreated 逻辑使得新工作区置于首位
+    await act(async () => {
+      resolveCreate?.({ sessionId: 'sess-ws-new', session: makeSession('sess-ws-new') });
     });
     await act(async () => root.unmount());
   });

@@ -486,6 +486,7 @@ export const zh: MobileTranslations = {
   workspaceNeedTwoFolders: '至少添加 2 个目录才能创建工作区',
   workspaceCreateBtn: '创建并开始对话',
   workspaceCreating: '正在创建工作区…',
+  startingSession: '正在准备对话…',
   workspaceCreated: '工作区已创建',
   workspaceReused: '该目录组合已有工作区，已为你选定',
   workspaceDuplicateFolder: '该目录已添加',

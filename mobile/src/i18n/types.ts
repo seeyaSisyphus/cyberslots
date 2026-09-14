@@ -487,6 +487,7 @@ export interface MobileTranslations {
   workspaceNeedTwoFolders: string;
   workspaceCreateBtn: string;
   workspaceCreating: string;
+  startingSession: string;
   workspaceCreated: string;
   workspaceReused: string;
   workspaceDuplicateFolder: string;
@@ -737,8 +738,9 @@ export interface MobileTranslations {
     raceStageShortBuilding: string;
     raceStageShortAuditing: string;
     raceStageShortDone: string;
-    raceStageDone: string;
-    raceRoleRacerA: string;
+  raceStageDone: string;
+  raceStageStats: string;
+  raceRoleRacerA: string;
     raceRoleRacerB: string;
     raceRoleRacerC: string;
     raceRoleJudge: string;

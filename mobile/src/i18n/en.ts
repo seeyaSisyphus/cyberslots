@@ -486,6 +486,7 @@ export const en: MobileTranslations = {
   workspaceNeedTwoFolders: 'Add at least 2 folders to create a workspace',
   workspaceCreateBtn: 'Create & Start Chat',
   workspaceCreating: 'Creating workspace…',
+  startingSession: 'Preparing conversation…',
   workspaceCreated: 'Workspace created',
   workspaceReused: 'Existing workspace matched — selected for you',
   workspaceDuplicateFolder: 'This folder is already added',
