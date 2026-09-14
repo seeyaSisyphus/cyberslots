@@ -98,8 +98,7 @@ export function fmtInt(n: number | null | undefined): string {
   return n == null ? '' : n.toLocaleString('en-US');
 }
 
-/** 大数短格式（token/请求等用量计数专用）：zh ≥1e4 用 万/亿，其余一律走
- *  fmtTokens 的 k/M 紧凑款（彻底禁止千分位逗号展示 token 数量）。 */
+/** 大数短格式（用量统计页专用）：zh 用 万/亿，en 用 k/M/B。 */
 export function fmtShort(n: number, lang: FmtLang): string {
   if (lang === 'zh') {
     if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;

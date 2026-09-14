@@ -17,7 +17,7 @@ import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
-import { countdown, fmtCost, fmtInt, fmtTokens } from '@shared/format';
+import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
 
@@ -397,8 +397,13 @@ export default function UsageStatsTab(): JSX.Element {
             </div>
             <div className="mt-1 flex items-baseline gap-2">
               <span className="text-[28px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink)' }}>
-                {fmtTokens(totals?.totalTokens ?? 0)}
+                {fmtInt(totals?.totalTokens ?? 0)}
               </span>
+              {(totals?.totalTokens ?? 0) >= 10_000 && (
+                <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                  ≈ {fmtShort(totals?.totalTokens ?? 0, lang)}
+                </span>
+              )}
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2">
               <MiniStat icon={<MessageCircle size={13} />} label={useI18nStore.getState().locale === 'zh' ? '提问' : 'Questions'} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
@@ -406,9 +411,9 @@ export default function UsageStatsTab(): JSX.Element {
               <MiniStat icon={<Coins size={13} />} label={useI18nStore.getState().locale === 'zh' ? '费用' : 'Cost'} value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              <MiniStat icon={<ArrowUpFromLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'} value={fmtTokens(freshInput)} color={COLOR_INPUT} />
-              <MiniStat icon={<ArrowDownToLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'} value={fmtTokens(totals?.outputTokens ?? 0)} color={COLOR_OUTPUT} />
-              <MiniStat icon={<Sparkles size={12} />} label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'} value={fmtTokens(totals?.cachedTokens ?? 0)} color={COLOR_CACHE} />
+              <MiniStat icon={<ArrowUpFromLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
+              <MiniStat icon={<ArrowDownToLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
+              <MiniStat icon={<Sparkles size={12} />} label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
               <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
                 <div className="flex items-center justify-between text-[10.5px]">
                   <span style={{ color: 'var(--ink-faint)' }}>{useI18nStore.getState().locale === 'zh' ? '缓存命中' : 'Cache Hit'}</span>
@@ -711,16 +716,16 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
         <div className="flex items-center justify-end gap-2 tabular-nums">
           <span className="flex items-center gap-0.5" style={{ color: COLOR_INPUT }}>
             <ArrowUpFromLine size={9} />
-            <span>{fmtTokens(fresh)}</span>
+            <span>{fmtShort(fresh, lang)}</span>
             {hasCache && (
               <span className="font-normal text-[9.5px]" style={{ color: 'var(--ink-faint)' }}>
-                / {fmtTokens(row.inputTokens)}
+                / {fmtShort(row.inputTokens, lang)}
               </span>
             )}
           </span>
           <span className="flex items-center gap-0.5" style={{ color: COLOR_OUTPUT }}>
             <ArrowDownToLine size={9} />
-            <span>{fmtTokens(row.outputTokens)}</span>
+            <span>{fmtShort(row.outputTokens, lang)}</span>
           </span>
           {hasCache && (
             <span className="flex items-center gap-0.5 font-medium" style={{ color: 'var(--ok)' }}>

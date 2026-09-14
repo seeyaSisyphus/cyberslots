@@ -15,7 +15,7 @@ import type { RemoteMessage, SessionUsageCost } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
-import { fmtCost, fmtDurationUsage, fmtTokens } from '@shared/format';
+import { fmtCost, fmtDurationUsage, fmtShort } from '@shared/format';
 import { useT, useI18nStore } from '../i18n';
 
 // -------------------------------------------------------------- 消息汇总计算
@@ -126,6 +126,7 @@ export function SessionUsageSheet({
   messages: RemoteMessage[];
 }): JSX.Element | null {
   const t = useT();
+  const lang = useI18nStore((s) => s.locale);
   const settings = useRemoteStore((s) => s.settings);
   const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = settings?.cnyRate ?? 7.2;
@@ -220,13 +221,13 @@ export function SessionUsageSheet({
                 </div>
                 <div className="mt-2">
                   <span className="font-mono text-[20px] font-bold tracking-tight text-ink tabular-nums">
-                    {fmtTokens(totalTokens)}
+                    {fmtShort(totalTokens, lang)}
                   </span>
                 </div>
                 <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono text-ink-faint tabular-nums">
-                  <span>↑{fmtTokens(totalInput)}</span>
+                  <span>↑{fmtShort(totalInput, lang)}</span>
                   <span>·</span>
-                  <span>↓{fmtTokens(totalOutput)}</span>
+                  <span>↓{fmtShort(totalOutput, lang)}</span>
                 </div>
               </div>
 
@@ -307,7 +308,7 @@ export function SessionUsageSheet({
                     {cachePct.toFixed(1)}%
                   </span>
                   <span className="text-[10.5px] font-mono text-ink-faint tabular-nums">
-                    省 {fmtTokens(totalCached)}
+                    省 {fmtShort(totalCached, lang)}
                   </span>
                 </div>
               </div>
@@ -379,10 +380,10 @@ export function SessionUsageSheet({
                         </div>
                         <div className="mt-1.5 flex items-center justify-between text-[10.5px] font-mono text-ink-faint tabular-nums">
                           <span>
-                            ↑{fmtTokens(bm.input)}
-                            {rowCachePct > 0 ? `（实 ${fmtTokens(rowFresh)} · ${rowCachePct === 100 ? '100' : rowCachePct.toFixed(1)}%）` : ''}
+                            ↑{fmtShort(bm.input, lang)}
+                            {rowCachePct > 0 ? `（实 ${fmtShort(rowFresh, lang)} · ${rowCachePct === 100 ? '100' : rowCachePct.toFixed(1)}%）` : ''}
                           </span>
-                          <span>↓{fmtTokens(bm.output)}</span>
+                          <span>↓{fmtShort(bm.output, lang)}</span>
                         </div>
                       </div>
                     );
