@@ -4,6 +4,8 @@ const zlib = require('zlib');
 const { NtExecutable, NtExecutableResource } = require('pe-library');
 const ResEdit = require('resedit');
 
+const pkg = require('../package.json');
+
 const ICON_SIZES = [16, 32, 48, 256];
 
 function crcTable() {
@@ -147,7 +149,74 @@ async function replaceWithRetry(tmpPath, targetPath) {
   throw lastError;
 }
 
-async function patchExeIcon(exePath, pngPath) {
+/**
+ * 品牌元数据：Windows 的「任务管理器进程组名」「任务栏右键菜单标题」「文件属性」
+ * 「防火墙/安全软件提示」读的都是 exe 的 PE 版本资源（FileDescription / ProductName），
+ * 与 package.json 的 productName、app.setName() / app.setAppUserModelId() 无关。
+ *
+ * electron-builder.yml 关掉了 signAndEditExecutable（避免联网下载 winCodeSign 走 rcedit），
+ * electron-builder 便不再改写 exe 元数据，本钩子必须自己补齐；否则产物 exe 永远带着
+ * node_modules/electron/dist/electron.exe 的原版元信息（Electron / electron.exe），
+ * 任务管理器与任务栏右键菜单都会显示 Electron。
+ */
+function brandMeta(context) {
+  const appInfo = context && context.packager ? context.packager.appInfo : null;
+  const productFilename = (appInfo && appInfo.productFilename) || pkg.productName || pkg.name || 'CyberSlots';
+  const productName = (appInfo && appInfo.productName) || pkg.productName || productFilename;
+  const version = (appInfo && appInfo.version) || pkg.version || '0.0.0';
+  const author = typeof pkg.author === 'string' ? pkg.author : (pkg.author && pkg.author.name) || '';
+  const copyright =
+    (appInfo && appInfo.copyright) ||
+    pkg.copyright ||
+    'Copyright (C) ' + (author || productName) + '. All rights reserved.';
+  return {
+    productFilename,
+    productName,
+    version,
+    copyright,
+    companyName: (appInfo && appInfo.companyName) || author || productName,
+  };
+}
+
+/** PE 固定版本信息只接受四段 0-65535 整数，这里取版本号数字核心并补足 4 段。 */
+function numericVersion(version) {
+  const parts = String(version)
+    .split('-')[0]
+    .split('.')
+    .map((part) => Number.parseInt(part, 10))
+    .filter((part) => Number.isFinite(part) && part >= 0)
+    .slice(0, 4);
+  while (parts.length < 4) parts.push(0);
+  return parts.join('.');
+}
+
+/** 覆盖版本资源里的字符串表与固定版本信息（资源已存在，只改写既有语言，不新增语言块）。 */
+function applyBrandVersionInfo(entries, meta, exeName) {
+  const infos = ResEdit.Resource.VersionInfo.fromEntries(entries);
+  if (infos.length === 0) throw new Error('No version info resource found in exe');
+  const version = numericVersion(meta.version);
+  const values = {
+    CompanyName: meta.companyName,
+    FileDescription: meta.productName,
+    FileVersion: version,
+    InternalName: exeName,
+    LegalCopyright: meta.copyright,
+    OriginalFilename: exeName,
+    ProductName: meta.productName,
+    ProductVersion: version,
+  };
+  for (const info of infos) {
+    const languages = info.getAllLanguagesForStringValues();
+    if (languages.length === 0) languages.push({ lang: 1033, codepage: 1200 });
+    for (const language of languages) info.setStringValues(language, values, true);
+    info.setFileVersion(version);
+    info.setProductVersion(version);
+    info.outputToResourceEntries(entries);
+  }
+}
+
+/** 图标 + 版本资源一次改写（同一份 PE 只重写一次，避免反复落盘）。 */
+async function patchExe(exePath, pngPath, meta) {
   const png = decodePng(fs.readFileSync(pngPath));
   const items = ICON_SIZES.map((size) => {
     const resized = size === png.width ? png.rgba : resizeRgba(png.rgba, png.width, png.height, size, size);
@@ -161,26 +230,30 @@ async function patchExeIcon(exePath, pngPath) {
   if (groups.length === 0) throw new Error('No icon resource found in exe');
   const target = groups[0];
   ResEdit.Resource.IconGroupEntry.replaceIconsForResource(res.entries, target.id, target.lang, items);
+  applyBrandVersionInfo(res.entries, meta, path.basename(exePath));
   res.outputResource(exe);
   const newBinary = Buffer.from(exe.generate());
-  const tmpPath = exePath + '.icon.tmp';
+  const tmpPath = exePath + '.brand.tmp';
   fs.writeFileSync(tmpPath, newBinary);
   await replaceWithRetry(tmpPath, exePath);
-  console.log('Patched exe icon: ' + exePath);
+  console.log(
+    'Patched exe: ' + exePath + ' (name=' + meta.productName + ', version=' + numericVersion(meta.version) + ')',
+  );
 }
 
 async function afterPack(context) {
-  const exePath = path.join(context.appOutDir, 'CyberSlots.exe');
+  const meta = brandMeta(context);
+  const exePath = path.join(context.appOutDir, meta.productFilename + '.exe');
   const pngPath = path.resolve(__dirname, '..', 'resources', 'icon.png');
   if (!fs.existsSync(exePath)) throw new Error('missing exe: ' + exePath);
   if (!fs.existsSync(pngPath)) throw new Error('missing icon: ' + pngPath);
-  await patchExeIcon(exePath, pngPath);
+  await patchExe(exePath, pngPath, meta);
 }
 
 if (require.main === module) {
   const [exeArg, pngArg] = process.argv.slice(2);
   if (!exeArg) throw new Error('usage: node scripts/after-pack.cjs <exe> [png]');
-  patchExeIcon(path.resolve(exeArg), path.resolve(pngArg || 'resources/icon.png')).catch((error) => {
+  patchExe(path.resolve(exeArg), path.resolve(pngArg || 'resources/icon.png'), brandMeta(null)).catch((error) => {
     console.error(error);
     process.exit(1);
   });
