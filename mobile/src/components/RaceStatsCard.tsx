@@ -5,11 +5,13 @@
  *  费用为官方名义价折算 USD 的估算值，未匹配费率的回合不计入；
  *  展示币种随 settings.displayCurrency / cnyRate 折算（与用量页同口径）。
  */
-
+import { useEffect, useState } from 'react';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
 import type { RemoteRaceGroup, RemoteRaceStageStats } from '../rpc/protocol';
+import { fmtTokens } from '@shared/formatTokens';
 
 const ORDER = ['planning', 'rebuttal', 'judging', 'building', 'auditing', 'repairing'] as const;
 
@@ -32,12 +34,17 @@ function fmtDuration(ms: number): string {
   return `${h}h ${String(m % 60).padStart(2, '0')}m`;
 }
 
-/** token 数紧凑展示（1.2k / 3.4M）。 */
-function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
 }
+
 
 /** 估算费用格式：与 SessionUsageSheet / UsageStatsTab 同款（CNY 显示时按汇率折算）。 */
 function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
@@ -55,6 +62,8 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
   const settings = useRemoteStore((s) => s.settings);
   const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = settings?.cnyRate ?? 7.2;
+  const isLive = race.stage !== 'done' && !race.interrupted;
+  const now = useNow(isLive);
   const stats = race.stats;
   if (!stats) return null;
   const rows = ORDER.flatMap((stage) => {
@@ -62,16 +71,22 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
     return s ? [[stage, s] as const] : [];
   });
   if (rows.length === 0) return null;
+  const liveStage = race.stage !== 'done' ? race.stage : null;
+  const liveElapsed = liveStage && race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
+
   const total = rows.reduce<RemoteRaceStageStats>(
-    (acc, [, s]) => ({
-      durationMs: acc.durationMs + s.durationMs,
-      inputTokens: acc.inputTokens + s.inputTokens,
-      outputTokens: acc.outputTokens + s.outputTokens,
-      costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
-    }),
+    (acc, [stage, s]) => {
+      const isCur = stage === liveStage;
+      const stageDuration = isCur ? s.durationMs + liveElapsed : s.durationMs;
+      return {
+        durationMs: acc.durationMs + stageDuration,
+        inputTokens: acc.inputTokens + s.inputTokens,
+        outputTokens: acc.outputTokens + s.outputTokens,
+        costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
+      };
+    },
     { durationMs: 0, inputTokens: 0, outputTokens: 0 },
   );
-
   const hasRacerC = Boolean(race.roles.racerC);
 
   return (
@@ -98,9 +113,16 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
             <span className="truncate font-medium text-ink" style={{ color: 'var(--ink)' }}>
               {stage === 'planning' && hasRacerC ? t('raceStagePlanningThree') : t(STAGE_KEY[stage])}
             </span>
-            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
-              {fmtDuration(s.durationMs)}
-            </span>
+            {stage === liveStage ? (
+              <span className="flex items-center justify-end gap-1 font-mono text-[10.5px] tabular-nums text-accent whitespace-nowrap">
+                {isLive && <BrandSpinner size={10} />}
+                <span>{liveElapsed > 0 ? fmtDuration(s.durationMs + liveElapsed) : t('racePillRunningShort')}</span>
+              </span>
+            ) : (
+              <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
+                {fmtDuration(s.durationMs)}
+              </span>
+            )}
             <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft whitespace-nowrap">
               {fmtTokens(s.inputTokens)}
             </span>

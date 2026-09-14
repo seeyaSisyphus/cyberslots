@@ -18,6 +18,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
+import { fmtTokens } from '@shared/formatTokens';
 const COLOR_INPUT = '#3b82f6';
 const COLOR_OUTPUT = '#22c55e';
 const COLOR_CACHE = '#a855f7';
@@ -215,16 +216,8 @@ function fmtInt(n: number): string {
   return n.toLocaleString('en-US');
 }
 
-function fmtShort(n: number, lang: string): string {
-  if (lang === 'zh') {
-    if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
-    if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
-  }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
+function fmtShort(n: number, _lang?: string): string {
+  return fmtTokens(n);
 }
 
 function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
@@ -450,13 +443,8 @@ export default function UsageStatsTab(): JSX.Element {
             </div>
             <div className="mt-1 flex items-baseline gap-2">
               <span className="text-[28px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink)' }}>
-                {fmtInt(totals?.totalTokens ?? 0)}
+                {fmtTokens(totals?.totalTokens ?? 0)}
               </span>
-              {(totals?.totalTokens ?? 0) >= 10_000 && (
-                <span className="text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                  ≈ {fmtShort(totals?.totalTokens ?? 0, lang)}
-                </span>
-              )}
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2">
               <MiniStat icon={<MessageCircle size={13} />} label={useI18nStore.getState().locale === 'zh' ? '提问' : 'Questions'} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />

@@ -677,7 +677,8 @@ export class RaceOrchestrator {
         await this.runRebuttal(g);
         return;
       }
-      throw new Error(failures.join('；') || L('双规划未完成', 'Dual planning incomplete'));
+      const defaultErr = g.roles.racerC ? L('三规划未完成', 'Triple planning incomplete') : L('双规划未完成', 'Dual planning incomplete');
+      throw new Error(failures.join('；') || defaultErr);
     }
     await this.runRebuttal(g);
   }

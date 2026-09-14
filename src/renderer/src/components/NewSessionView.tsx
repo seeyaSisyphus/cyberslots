@@ -12,7 +12,7 @@ import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../store/chatStore';
 import { engineHintTooltip, enginePseudoWsKey, useT } from '../i18n';
-import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import WorkspaceDialog from './WorkspaceDialog';
 import { FolderBrowserModal } from './FolderBrowserModal';
 import DialogFrame from './DialogFrame';
@@ -50,10 +50,8 @@ function useProjects(): Array<{ cwd: string; name: string }> {
     }
     return [...byKey.values()]
       .sort((a, b) => b.latest - a.latest)
-      .map((v) => {
-        const clean = v.cwd.replace(/[\\/]+$/, '');
-        return { cwd: v.cwd, name: clean.split(/[\\/]/).pop() || clean };
-      });
+      // 展示名走共享 pathBaseName：磁盘根 cwd（如 C:\）显示为 C:，不留空条目。
+      .map((v) => ({ cwd: v.cwd, name: pathBaseName(v.cwd) }));
   }, [sessions, workspaces]);
 }
 

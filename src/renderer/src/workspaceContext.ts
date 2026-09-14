@@ -5,8 +5,8 @@
  */
 
 import type { SessionMeta, SessionWorktree, WorkspaceInfo } from '@shared/types';
-import { pathKey, sessionProjectKey } from '@shared/remote';
-export { pathKey, sessionProjectKey };
+import { pathBaseName, pathKey, sessionProjectKey } from '@shared/remote';
+export { pathBaseName, pathKey, sessionProjectKey };
 
 /** 会话 slot 顺序的根目录列表（不去重排序，保持加入顺序）。 */
 export function sessionWorkspaceRoots(meta: SessionMeta | undefined, workspace: WorkspaceInfo | undefined): string[] {
