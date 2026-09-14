@@ -11,6 +11,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, GitBranch, MessageSquare, Minus, Search, X } from 'lucide-react';
 
 import type { EngineId, SessionMeta } from '@shared/types';
+import { baseName, timeAgo } from '@shared/format';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
@@ -21,26 +22,9 @@ import { EngineIcon } from '../EngineIcon';
 import { Tip } from '../Tip';
 import { SlideTabs } from '../SlideTabs';
 
-/** 相对时间短格式（与侧栏 timeAgo 同口径：刚刚 / Nm / Nh / Nd）。 */
-function timeAgo(ts: number): string {
-  const diff = Date.now() - ts;
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  if (diff < 60_000) return lang === 'zh' ? '刚刚' : 'now';
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`;
-  return `${Math.floor(diff / 86_400_000)}d`;
-}
-
 /** 可选会话：未归档、非赛马角色会话、非 sidechat 分支。 */
 function pickable(m: SessionMeta): boolean {
   return !m.archived && !m.raceId && !m.sidechat;
-}
-
-/** 路径基名（正反斜杠与尾斜杠归一，与移动端 baseName 同口径）。 */
-function baseName(p: string): string {
-  const norm = p.replace(/[\\/]+$/, '');
-  const i = Math.max(norm.lastIndexOf('/'), norm.lastIndexOf('\\'));
-  return i >= 0 ? norm.slice(i + 1) : norm;
 }
 
 type TimeField = 'created' | 'updated';
@@ -521,7 +505,7 @@ export function SessionPickerModal({
 
                             {/* 时间 */}
                             <span className="shrink-0 whitespace-nowrap text-right text-[10px] tabular-nums text-ink-faint">
-                              {timeAgo(timeField === 'created' ? m.createdAt : m.updatedAt)}
+                              {timeAgo(timeField === 'created' ? m.createdAt : m.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
                             </span>
                           </div>
                         );

@@ -4,6 +4,7 @@
  * 通信全部走 preload 暴露的 window.cyberslots.* API（仅置顶 pin 新增 webPopupPin IPC）。
  */
 import type { WebViewState } from '@shared/webBrowser';
+import { escapeHtml } from '@shared/text';
 
 const query = new URLSearchParams(location.search);
 const sessionId = query.get('sessionId') ?? '';
@@ -70,10 +71,6 @@ const t = I18N[lang];
 
 document.documentElement.dataset.theme = theme;
 document.documentElement.lang = lang === 'en' ? 'en' : 'zh-CN';
-
-function escapeHtml(s: string): string {
-  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
-}
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);

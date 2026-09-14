@@ -17,16 +17,13 @@ import { BrandSpinner } from '../BrandSpinner';
 import FileIcon from './fileIcons';
 import { ChangeDiffView } from './ChangeDiffView';
 import { FilePreviewView } from './FilePreviewView';
+import { baseName } from '@shared/format';
 import { changeStatCh, DiffStat } from '../changeStats';
 
 // ---------------------------------------------------------------- 路径工具
 
 function normKey(p: string): string {
   return p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase();
-}
-
-function baseName(p: string): string {
-  return p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 }
 
 /** 与桌面 ownerRoot 同口径：最长归属根优先（多根嵌套时选最内层根）。 */

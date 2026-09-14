@@ -13,6 +13,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import ColumnOverlay from '../ColumnOverlay';
 import { Check, ChevronLeft, Folder, FolderPlus, Layers, Search, X } from 'lucide-react';
 import { FolderBrowserModal } from '../FolderBrowserModal';
+import { baseName } from '@shared/format';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
@@ -22,7 +23,6 @@ import { BrandHero, BrandSpinner } from '../brand';
 import { Tip } from '../Tip';
 
 const normPath = (p: string): string => p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-const baseName = (p: string): string => p.split(/[\\/]/).filter(Boolean).pop() ?? p;
 
 /** 隔离会话的检出路径换回源仓库路径展示（userData\worktrees\…\cs-MMDD-xxxx 检出
  *  目录名对用户无意义）；直通目录（非 git，未隔离）不在 entries 内，原样返回。 */
