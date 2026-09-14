@@ -142,6 +142,7 @@ export class PetWindow {
     const tasks: PetTaskItem[] = [];
 
     for (const s of list) {
+      if (s.archivedAt) continue;
       if (s.status === 'awaiting') {
         tasks.push({
           id: s.id,
@@ -156,7 +157,7 @@ export class PetWindow {
           kind: 'error',
           body: s.interrupted ? '任务已被手动打断' : '发生执行报错或阻断 · 点击排查问题',
         });
-      } else if (s.status === 'running' || s.status === 'starting') {
+      } else if (s.status === 'running' || s.status === 'starting' || (this.sessions?.isDispatching(s.id) ?? false)) {
         const live = this.sessions?.getLiveSnippet(s.id);
         tasks.push({
           id: s.id,
@@ -366,6 +367,7 @@ export class PetWindow {
     if (!this.win) this.create();
     if (!this.win) return;
     this.syncStatus();
+    this.bubble.warmup();
     if (!this.win.isVisible()) {
       this.win.showInactive(); // 不抢焦点
       this.win.webContents.send('pet:entering');

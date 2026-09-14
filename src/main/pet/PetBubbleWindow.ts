@@ -125,6 +125,11 @@ export class PetBubbleWindow {
       arrow,
       arrowOffset,
     });
+
+    if (!this.win.isVisible()) {
+      this.win.showInactive();
+    }
+
     // 仅非 hover 气泡自动计时淡出；hover 气泡随鼠标离开萌宠和气泡触发淡出
     if (!isHoverStatus) {
       const duration = payload.duration ?? (payload.kind === 'awaiting' ? 14000 : DEFAULT_DURATION_MS);
@@ -282,7 +287,16 @@ export class PetBubbleWindow {
     }
   }
 
+  /** 静默预载气泡窗口（萌宠就绪时提前完成 loadFile，杜绝首次 hover 冷启动延迟）。 */
+  warmup(): void {
+    if (this.settings.get().pet === 'off') return;
+    if (!this.win || this.win.isDestroyed()) {
+      this.create();
+    }
+  }
+
   private create(): void {
+    if (this.win && !this.win.isDestroyed()) return;
     const dir = app.isPackaged
       ? join(process.resourcesPath, 'slotbot')
       : join(app.getAppPath(), 'resources', 'slotbot');
@@ -312,6 +326,21 @@ export class PetBubbleWindow {
     this.win.on('closed', () => {
       this.win = undefined;
     });
+    this.win.webContents.on('did-finish-load', () => {
+      if (this.currentPayload && this.win && !this.win.isDestroyed() && this.win.isVisible()) {
+        const petBounds = this.lastPetBounds;
+        if (petBounds) {
+          const targetH = this.isExpanded ? this.win.getBounds().height : BUBBLE_H;
+          const { arrow, arrowOffset } = this.calculatePosition(petBounds, targetH);
+          this.win.webContents.send(IPC.petBubbleShow, {
+            ...this.currentPayload,
+            arrow,
+            arrowOffset,
+          });
+        }
+      }
+    });
+
 
     void this.win.loadFile(join(dir, 'bubble.html')).catch((e) => {
       log.warn(SCOPE, 'bubble page load failed', undefined, e);

@@ -10,25 +10,35 @@ vi.mock('electron', () => {
     app: {
       isPackaged: false,
       getAppPath: () => 'C:/dummy',
+      getPath: () => 'C:/dummy/userData',
     },
     screen: {
       getDisplayNearestPoint: () => ({
         workArea: mockWorkArea,
       }),
     },
-    BrowserWindow: vi.fn().mockImplementation(() => ({
-      isDestroyed: () => false,
-      isVisible: () => true,
-      setPosition: vi.fn(),
-      showInactive: vi.fn(),
-      hide: vi.fn(),
-      destroy: vi.fn(),
-      on: vi.fn(),
-      loadFile: vi.fn().mockResolvedValue(undefined),
-      webContents: {
-        send: vi.fn(),
-      },
-    })),
+    BrowserWindow: vi.fn().mockImplementation(() => {
+      let visible = false;
+      return {
+        isDestroyed: () => false,
+        isVisible: () => visible,
+        setBounds: vi.fn(),
+        setPosition: vi.fn(),
+        showInactive: vi.fn().mockImplementation(() => {
+          visible = true;
+        }),
+        hide: vi.fn().mockImplementation(() => {
+          visible = false;
+        }),
+        destroy: vi.fn(),
+        on: vi.fn(),
+        loadFile: vi.fn().mockResolvedValue(undefined),
+        webContents: {
+          send: vi.fn(),
+          on: vi.fn(),
+        },
+      };
+    }),
     ipcMain: {
       on: vi.fn(),
     },
@@ -143,5 +153,73 @@ describe('方案 C：多并发任务仲裁与抽屉列表聚合', () => {
     expect(tasks[1]!.id).toBe('s-err-1');
     expect(tasks[2]!.id).toBe('s-run-1');
     expect(tasks[3]!.id).toBe('s-run-2');
+  });
+});
+
+describe('PetBubbleWindow lifecycle and showInactive', () => {
+  const mockSettings = {
+    get: () => ({ pet: 'overlay' }),
+  } as unknown as SettingsStore;
+
+  it('当调用 showBubble 时，气泡窗口必须调用 showInactive() 无焦展现', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    const petBounds = { x: 900, y: 500, width: 100, height: 96 };
+    bubble.showBubble(
+      {
+        id: 'test-1',
+        kind: 'working',
+        title: '正在执行任务',
+        body: 'npm test',
+      },
+      petBounds,
+      true,
+    );
+
+    const win = bubble.getWindow();
+    expect(win).toBeDefined();
+    expect(win?.showInactive).toHaveBeenCalled();
+    expect(win?.isVisible()).toBe(true);
+    expect(win?.webContents.send).toHaveBeenCalled();
+  });
+
+  it('悬浮展示多任务时，IPC pet:bubble-show 正确携带 tasks 列表', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    const petBounds = { x: 900, y: 500, width: 100, height: 96 };
+    const tasks = [
+      { id: 's1', title: '待审批：更新配置', kind: 'awaiting' as const, body: '等待确认' },
+      { id: 's2', title: '运行中：编译构建', kind: 'working' as const, body: 'npm run build' },
+    ];
+
+    bubble.showBubble(
+      {
+        id: 'test-multi',
+        kind: 'awaiting',
+        title: '待审批：更新配置',
+        body: '等待确认',
+        tasks,
+      },
+      petBounds,
+      true,
+    );
+
+    const win = bubble.getWindow();
+    expect(win?.showInactive).toHaveBeenCalled();
+    expect(win?.webContents.send).toHaveBeenCalledWith(
+      'pet:bubble-show',
+      expect.objectContaining({
+        id: 'test-multi',
+        tasks,
+        arrow: 'down',
+      }),
+    );
+  });
+
+  it('warmup 能够静默预载气泡窗口且保持隐藏状态', () => {
+    const bubble = new PetBubbleWindow(mockSettings);
+    bubble.warmup();
+    const win = bubble.getWindow();
+    expect(win).toBeDefined();
+    expect(win?.isVisible()).toBe(false);
+    expect(win?.loadFile).toHaveBeenCalled();
   });
 });
