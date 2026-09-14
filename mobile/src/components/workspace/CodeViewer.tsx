@@ -15,7 +15,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { MessageSquarePlus } from 'lucide-react';
 
-import type { LineDiff } from './diffRows';
+import type { LineDiff } from '@shared/diffRows';
 import { buildHighlightedSource, gutterKind, visualCols } from './sourcePreview';
 
 const ROW_H = 20;

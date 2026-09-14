@@ -1,3 +1,18 @@
+/**
+ * 行级 diff 共享真源（桌面 renderer + 手机端 PWA 唯一实现，WS-B 梯队 3.1 下沉）。
+ *
+ * 下沉等价性依据（迁移前实测，非推测）：
+ *   - 桌面 components/workspace/diffRows.ts 与移动端 mobile/src/components/workspace/
+ *     diffRows.ts 逐行比对：移动端恰为桌面版删去本文件「AlignedRow / alignRows」整块
+ *     （原第 99–137 行）后的逐字节子集（子集关系已用脚本验证 byte-identical），
+ *     除 alignRows（仅桌面消费、纯增量）外无任何语义分歧 —— 因此直接取桌面版为基线，
+ *     不裁决、不改写任何一行既有实现，双端输出逐字节等价。
+ *   - 迁移前后由 src/shared/diffRows.test.ts 钉死：两端既有用例合并 + 32 组边界 golden
+ *     （inline snapshot，文本走 JSON.stringify 逐字节可辨）+ 5000 行降级/阈值用例。
+ *
+ * 依赖纪律：纯函数 / 纯类型，零 react / electron / zustand / DOM / node 内建依赖
+ *  （scripts/check-reuse.mjs R2 守门）；renderer / mobile 一律经 @shared/diffRows 消费。
+ */
 /** 行级 diff 工具 — DiffView（变更对照）与 FilePreview（编辑器行标记）共用。
  *  统一 LCS 回溯出 ctx/add/del 行序列，避免两处各自实现导致口径漂移。 */
 
@@ -94,6 +109,45 @@ export function foldRows(rows: Row[], context = 3): DiffSegment[] {
   }
   if (i < rows.length) segments.push({ t: 'gap', rows: rows.slice(i) });
   return segments;
+}
+
+/** 两栏 diff 的对齐行：before = 编辑前（左右模式的左侧 / 上下模式的上侧），
+ *  after = 编辑后；null = 该侧在这一对齐行没有内容（UI 渲染为占位填充行）。 */
+export interface AlignedRow {
+  before: Row | null;
+  after: Row | null;
+}
+
+/**
+ * 把统一 diff 行序列折成两栏对齐行（DiffView 左右/上下对照用）：
+ * ctx 行两侧共享同一行；每个最大非 ctx 连续块内，del 与 add 按各自出现顺序
+ * 一一配对，长短不齐时短侧补 null（UI 画斜纹占位行）。
+ * 纯函数 O(n)：两栏视图靠它保证两侧逐行等高，纵向滚动同步依赖严格对齐。
+ */
+export function alignRows(rows: Row[]): AlignedRow[] {
+  const out: AlignedRow[] = [];
+  let i = 0;
+  while (i < rows.length) {
+    const r = rows[i]!;
+    if (r.t === 'ctx') {
+      out.push({ before: r, after: r });
+      i++;
+      continue;
+    }
+    // LCS 回溯按 dp 择优推入，块内 del/add 可能交错（del,add,del…）：
+    // 先按类型分桶，再按序配对，两类各自的顺序都保留。
+    const dels: Row[] = [];
+    const adds: Row[] = [];
+    while (i < rows.length && rows[i]!.t !== 'ctx') {
+      const cur = rows[i]!;
+      if (cur.t === 'del') dels.push(cur);
+      else adds.push(cur);
+      i++;
+    }
+    const pairs = Math.max(dels.length, adds.length);
+    for (let k = 0; k < pairs; k++) out.push({ before: dels[k] ?? null, after: adds[k] ?? null });
+  }
+  return out;
 }
 
 /** 编辑器行标记：add = 纯新增行（绿），mod = 修改块内的新行（琥珀，

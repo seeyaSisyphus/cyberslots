@@ -5,7 +5,7 @@
  *  - 两栏模式渲染 before/after 两个滚动容器：ctx 行两侧各一份，del 只在改前侧、
  *    add 只在改后侧，对侧没有对应行的位置渲染斜纹占位行（.diff-filler）；
  *  - 布局按钮切换并落 localStorage（跨会话记忆）。
- * 对齐算法的边界由 diffRows.test.ts（alignRows）覆盖，这里只验接线与 DOM 结构。
+ * 对齐算法的边界由 src/shared/diffRows.test.ts（alignRows 共享真源）覆盖，这里只验接线与 DOM 结构。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';

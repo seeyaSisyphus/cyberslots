@@ -19,8 +19,9 @@
 
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
-import { buildHighlightedSource, escapeHtml, gutterKind } from './sourcePreview';
+import { EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
+import { buildHighlightedSource, gutterKind } from './sourcePreview';
+import { escapeHtml } from '@shared/text';
 
 const ROW_H = 20;
 /** 逐键重高亮的输入可接受上限（只读预览是 240KB/8000 行，一次性渲染可以慢，打字不行）。 */

@@ -28,7 +28,8 @@ import { translate, useT, type MsgKey, type TParams } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { anyOverlayOpen } from '../../shortcuts';
-import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from './diffRows';
+import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
+import { escapeHtml } from '@shared/text';
 import MdLink from '../MdLink';
 import { Tip } from '../Tip';
 
@@ -553,12 +554,6 @@ function countTextLines(s: string): number {
   let n = 1;
   for (let i = 0; i < s.length; i++) if (s.charCodeAt(i) === 10) n++;
   return n;
-}
-
-/** 转义纯文本行（hljs 未覆盖/大文件纯文本路径），顺带修掉把原始文本直接
- *  dangerouslySetInnerHTML 注入的 XSS 风险。 */
-function escapeHtml(s: string): string {
-  return s.replace(/[&<>]/g, (c) => (c === '&' ? '&amp;' : c === '<' ? '&lt;' : '&gt;'));
 }
 
 /** 收集预览搜索命中。普通/大小写/全词走线性 indexOf（大文件每键 ~10ms）；

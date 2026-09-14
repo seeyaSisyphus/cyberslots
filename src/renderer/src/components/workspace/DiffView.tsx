@@ -29,7 +29,7 @@ import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
-import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from './diffRows';
+import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from '@shared/diffRows';
 import { Tip } from '../Tip';
 
 

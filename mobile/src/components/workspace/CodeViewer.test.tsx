@@ -6,7 +6,7 @@ import { act } from 'react-dom/test-utils';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { CodeViewer, type CodeViewerSelection } from './CodeViewer';
-import { computeLineDiff, EMPTY_LINE_DIFF } from './diffRows';
+import { computeLineDiff, EMPTY_LINE_DIFF } from '@shared/diffRows';
 
 describe('CodeViewer 只读渲染', () => {
   it('渲染行号 + hljs token，并给修改块行挂 amber gutter', async () => {
