@@ -42,6 +42,7 @@ import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
+import { fmtTokens } from '@shared/formatTokens';
 import { fmtInt, fmtShort, fmtCost, OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
@@ -248,11 +249,8 @@ export default function UsageView(): JSX.Element | null {
                 </div>
                 <div className="mt-1 flex items-baseline gap-2">
                   <span className="text-[30px] font-semibold leading-none tabular-nums text-ink">
-                    {fmtInt(totals?.totalTokens ?? 0)}
+                    {fmtTokens(totals?.totalTokens ?? 0)}
                   </span>
-                  {(totals?.totalTokens ?? 0) >= 10_000 && (
-                    <span className="text-ui text-ink-faint">≈ {fmtShort(totals?.totalTokens ?? 0, lang)}</span>
-                  )}
                 </div>
               </div>
               <div className="flex gap-3">

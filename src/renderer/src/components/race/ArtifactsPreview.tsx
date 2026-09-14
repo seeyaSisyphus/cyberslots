@@ -90,9 +90,9 @@ function RacerArtifact({
   return (
     <div className={`flex min-w-0 flex-1 flex-col gap-2 ${fill ? 'min-h-0' : ''}`}>
       {/* 头部：选手标识 + 引擎/模型 */}
-      <div className="flex shrink-0 items-center gap-2 px-1">
+      <div className="flex shrink-0 items-baseline gap-2 px-1">
         <span
-          className={`flex h-6 w-6 items-center justify-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
+          className={`flex h-6 w-6 shrink-0 items-center justify-center self-center rounded-md border bg-bg-input text-[11px] font-bold ${toneText} ${toneBorder}`}
         >
           {letter}
         </span>

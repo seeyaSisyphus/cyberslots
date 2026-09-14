@@ -431,3 +431,20 @@ describe('groupSessions · 空项目组常驻不依赖不入侧栏的隐藏会�
     expect(g.projects[0]!.sessions).toEqual([]);
   });
 });
+
+describe('groupSessions · 项目组展示名（pathBaseName）', () => {
+  it('磁盘根 cwd 不再渲染成空标题（C:\\ → C:）', () => {
+    const s = meta('root', { cwd: 'C:\\', chatMode: 'work' });
+    const g = groupSessions([s], [], [s]);
+    expect(g.projects).toHaveLength(1);
+    // cwd 原样保留（分组键与新建会话落点用），只归一展示名。
+    expect(g.projects[0]!.cwd).toBe('C:\\');
+    expect(g.projects[0]!.name).toBe('C:');
+  });
+
+  it('带尾分隔符的普通目录：剥尾取末段，不留空串', () => {
+    const s = meta('tail', { cwd: 'C:\\Users\\me\\proj\\', chatMode: 'work' });
+    const g = groupSessions([s], [], [s]);
+    expect(g.projects[0]!.name).toBe('proj');
+  });
+});

@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { SessionSummary } from '../rpc/protocol';
-import { groupSessionsByProject, projectPathKey, projectRawKey } from './projectGroups';
+import { groupSessionsByProject, pathBaseName, projectPathKey, projectRawKey } from './projectGroups';
 
 type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource'>;
 
@@ -28,6 +28,15 @@ describe('projectRawKey', () => {
     expect(projectRawKey(work('C:\\wt\\cs-0906-ab12', 'D:\\repo\\alpha'))).toBe('D:\\repo\\alpha');
     expect(projectRawKey(work('C:\\repo\\alpha'))).toBe('C:\\repo\\alpha');
     expect(projectRawKey(chat())).toBe('');
+  });
+});
+
+describe('pathBaseName', () => {
+  it('磁盘根 / 尾分隔符不落空串（桌面侧栏同名函数的跨端同口径）', () => {
+    expect(pathBaseName('C:\\')).toBe('C:');
+    expect(pathBaseName('C:/')).toBe('C:');
+    expect(pathBaseName('C:\\Users\\me\\proj\\')).toBe('proj');
+    expect(pathBaseName('/')).toBe('/');
   });
 });
 

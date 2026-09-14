@@ -6,6 +6,7 @@
 export const zh = {
   raceStageConfig: "配置",
   raceStagePlanning: "双规划",
+  raceStagePlanningThree: "三规划",
   raceStageRebuttal: "交叉反驳",
   raceStageJudging: "裁判融合",
   raceStageBuilding: "执行",
@@ -60,7 +61,7 @@ export const zh = {
   raceAdoptDesc: "读完各选手的方案与反驳/辩护后，选择采纳策略；裁判将严格按你的决策产出最终方案。",
   raceAdoptCommentPlaceholder: "评语（可选）：给裁判的指导意见，如「保留 A 的回滚设计，B 的第 2 步太激进不要」…",
   raceTuneAllTitle: "调整各选手的引擎/模型/思考档（配合重跑生效）",
-  raceRestartPlanningTitle: "清空各方方案与反驳，重新双规划（会重新消耗回合）",
+  raceRestartPlanningTitle: "清空各方方案与反驳，重新规划（会重新消耗回合）",
   raceRestartPlanning: "↩ 对方案不满意，重跑规划",
   raceSubmitDecision: "提交决策，让裁判出方案 →",
   raceFinalPlan: "📋 最终方案",
@@ -183,7 +184,7 @@ export const zh = {
   raceEliminateConfirm: "确认剔除?",
   raceEliminate: "剔除",
   raceTuneDialogTitle: "⚙ 调整角色配置",
-  raceTuneDialogHint: "选手保存后点「↻ 重试当前阶段」或「↩ 重跑双规划」生效；裁判在出方案/修订中或已报错时，保存即自动重跑该步。改引擎或模型会重建会话。",
+  raceTuneDialogHint: "选手保存后点「↻ 重试当前阶段」或「↩ 重跑规划」生效；裁判在出方案/修订中或已报错时，保存即自动重跑该步。改引擎或模型会重建会话。",
   raceSaving: "保存中…",
   raceSaveConfig: "保存配置",
   raceAnnounceEliminated: "✂ 赛马中已剔除{role}，剩余选手继续比赛",
@@ -203,11 +204,13 @@ export const zh = {
   raceResultOverrideNotice: "⚠ 审计未通过，交付为人工放行：不代表问题已解决或代码已实施",
   raceResultPlanShortWarning: "⚠ 最终方案内容过短，可能只是状态声明/占位符",
   raceAnnounceStarted: "🏇 已发起赛马：「{prompt}」—— 双方规划中，点输入栏 🏇 进入观战",
+  raceAnnounceStartedThree: "🏇 已发起赛马：「{prompt}」—— 三方规划中，点输入栏 🏇 进入观战",
 };
 
 export const en: Record<keyof typeof zh, string> = {
   raceStageConfig: "Setup",
   raceStagePlanning: "Dual planning",
+  raceStagePlanningThree: "Triple planning",
   raceStageRebuttal: "Cross-rebuttal",
   raceStageJudging: "Judge fusion",
   raceStageBuilding: "Build",
@@ -262,7 +265,7 @@ export const en: Record<keyof typeof zh, string> = {
   raceAdoptDesc: "After reading each racer’s plan and rebuttal/defense, pick an adoption strategy; the judge will produce the final plan strictly per your decision.",
   raceAdoptCommentPlaceholder: "Comment (optional): guidance for the judge, e.g. “keep A’s rollback design; B’s step 2 is too aggressive, drop it”…",
   raceTuneAllTitle: "Adjust each racer’s engine/model/effort (takes effect with a re-run)",
-  raceRestartPlanningTitle: "Clear all plans & rebuttals and re-run dual planning (consumes new turns)",
+  raceRestartPlanningTitle: "Clear all plans & rebuttals and re-run planning (consumes new turns)",
   raceRestartPlanning: "↩ Unhappy with the plans, re-run planning",
   raceSubmitDecision: "Submit decision, let the judge draft →",
   raceFinalPlan: "📋 Final plan",
@@ -385,7 +388,7 @@ export const en: Record<keyof typeof zh, string> = {
   raceEliminateConfirm: "Confirm?",
   raceEliminate: "Eliminate",
   raceTuneDialogTitle: "⚙ Adjust role config",
-  raceTuneDialogHint: "For racers, click “↻ Retry current stage” or “↩ Re-run dual planning” to apply; for the judge, saving auto-re-runs the step while drafting/revising or after an error. Changing engine or model rebuilds the session.",
+  raceTuneDialogHint: "For racers, click “↻ Retry current stage” or “↩ Re-run planning” to apply; for the judge, saving auto-re-runs the step while drafting/revising or after an error. Changing engine or model rebuilds the session.",
   raceSaving: "Saving…",
   raceSaveConfig: "Save config",
   raceAnnounceEliminated: "✂ Eliminated {role} mid-race; remaining racers continue",
@@ -405,4 +408,5 @@ export const en: Record<keyof typeof zh, string> = {
   raceResultOverrideNotice: "⚠ Audit failed; delivered via manual override. This does not mean the issue is fixed or the code was implemented.",
   raceResultPlanShortWarning: "⚠ Final plan is very short; it may be only a status statement/placeholder",
   raceAnnounceStarted: "🏇 Race started: “{prompt}” — both sides planning, click 🏇 in the composer to watch",
+  raceAnnounceStartedThree: "🏇 Race started: “{prompt}” — three sides planning, click 🏇 in the composer to watch",
 };

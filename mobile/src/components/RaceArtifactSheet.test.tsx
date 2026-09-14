@@ -78,4 +78,218 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     const engineSvg = container.querySelector('svg');
     expect(engineSvg).not.toBeNull();
   });
+
+  it('从 kind=null 打开 kind=audit 时，异步拉取正文并正确呈现，而不是显示暂无内容', async () => {
+    const loadMock = vi.fn().mockImplementation(async (raceId, kind) => {
+      useRemoteStore.setState({
+        raceArtifacts: {
+          [`${raceId}:${kind}`]: '# 审计报告\n\n测试测试审计内容',
+        },
+      });
+      return true;
+    });
+    useRemoteStore.setState({
+      raceArtifacts: {},
+      loadRaceArtifact: loadMock,
+    });
+
+    // 1. 初次挂载（kind=null）
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind={null}
+          title=""
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    // 2. 打开 audit 产物
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(loadMock).toHaveBeenCalledWith('race-1', 'audit');
+    expect(container.textContent).toContain('审计报告');
+    expect(container.textContent).toContain('测试测试审计内容');
+    expect(container.textContent).not.toContain('暂无内容');
+  });
+
+  it('拉取成功但正文为空串：展示空态而不是无限转圈', async () => {
+    useRemoteStore.setState({
+      raceArtifacts: {},
+      loadRaceArtifact: vi.fn().mockImplementation(async (raceId, kind) => {
+        useRemoteStore.setState({ raceArtifacts: { [`${raceId}:${kind}`]: '' } });
+        return true;
+      }),
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="preJudgeDetail"
+          title="初审详情"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('暂无内容');
+  });
+
+  it('拉取失败：展示错误与重试；点击重试重新拉取并在成功后渲染正文', async () => {
+    const loadMock = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async (raceId, kind) => {
+        useRemoteStore.setState({ raceArtifacts: { [`${raceId}:${kind}`]: '# 方案正文' } });
+        return true;
+      });
+    useRemoteStore.setState({ raceArtifacts: {}, loadRaceArtifact: loadMock });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="planA"
+          title="方案 A"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('正文加载失败');
+    const retry = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '重试');
+    expect(retry).toBeTruthy();
+
+    await act(async () => {
+      retry?.click();
+    });
+
+    expect(loadMock).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toContain('方案正文');
+    expect(container.textContent).not.toContain('执行过程加载失败');
+  });
+
+  it('有本地摘要时失败：保留摘要 + 提示可重试；重试成功后切换为服务端正文', async () => {
+    const loadMock = vi
+      .fn()
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async (raceId, kind) => {
+        useRemoteStore.setState({ raceArtifacts: { [`${raceId}:${kind}`]: '## 服务端审计正文' } });
+        return true;
+      });
+    useRemoteStore.setState({ raceArtifacts: {}, loadRaceArtifact: loadMock });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          fallbackText="## 审计结论：通过"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    // 失败后仍能看到摘要，同时明确告知正文没拉到、并给出重试入口
+    expect(container.textContent).toContain('审计结论：通过');
+    expect(container.textContent).toContain('正文加载失败');
+    const retry = Array.from(container.querySelectorAll('button')).find((b) => b.textContent === '重试');
+    expect(retry).toBeTruthy();
+
+    await act(async () => {
+      retry?.click();
+    });
+
+    expect(container.textContent).toContain('服务端审计正文');
+    expect(container.textContent).not.toContain('正文加载失败，当前显示摘要');
+  });
+
+  it('拉取在途：首帧即展示本地摘要，不空等 spinner', async () => {
+    let resolveLoad: (ok: boolean) => void = () => undefined;
+    const pending = new Promise<boolean>((resolve) => {
+      resolveLoad = resolve;
+    });
+    useRemoteStore.setState({ raceArtifacts: {}, loadRaceArtifact: vi.fn(() => pending) });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          fallbackText="## 审计结论：未通过"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('审计结论：未通过');
+
+    await act(async () => {
+      resolveLoad(true);
+    });
+  });
+
+  it('拉取在途且无本地摘要：显示加载态，不误判为空态/失败态', async () => {
+    let resolveLoad: (ok: boolean) => void = () => undefined;
+    const pending = new Promise<boolean>((resolve) => {
+      resolveLoad = resolve;
+    });
+    useRemoteStore.setState({ raceArtifacts: {}, loadRaceArtifact: vi.fn(() => pending) });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="planA"
+          title="方案 A"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).not.toContain('暂无内容');
+    expect(container.textContent).not.toContain('正文加载失败');
+
+    await act(async () => {
+      resolveLoad(true);
+    });
+  });
+
+  it('服务端返回空正文但有本地摘要：展示摘要且不提示加载失败', async () => {
+    useRemoteStore.setState({
+      raceArtifacts: {},
+      loadRaceArtifact: vi.fn().mockImplementation(async (raceId, kind) => {
+        useRemoteStore.setState({ raceArtifacts: { [`${raceId}:${kind}`]: '' } });
+        return true;
+      }),
+    });
+
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          fallbackText="## 审计结论：未通过"
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    expect(container.textContent).toContain('审计结论：未通过');
+    expect(container.textContent).not.toContain('正文加载失败');
+  });
 });

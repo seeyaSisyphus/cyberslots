@@ -17,6 +17,7 @@ import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
+import { PlanetOrbit } from '../components/PlanetOrbit';
 import { SearchSheet } from '../components/SearchSheet';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
@@ -52,11 +53,6 @@ const STAGE_KEYS: Record<string, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
-/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
-function orbitStarPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
@@ -871,44 +867,7 @@ export default function HomePage(): JSX.Element {
                       >
                         <span className="text-[14px] leading-none select-none">🏇</span>
                         {raceBusy ? (
-                          <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" className="overflow-visible">
-                              {/* 淡淡的金色引力星轨 */}
-                              <circle
-                                cx="18"
-                                cy="18"
-                                r="15.5"
-                                stroke="var(--accent)"
-                                strokeWidth="0.8"
-                                strokeDasharray="1.5 2.5"
-                                opacity="0.35"
-                              />
-                              {/* 顺时针公转星芒群 */}
-                              <g className="engine-orbit-ring" style={{ transformOrigin: '18px 18px' }}>
-                                {/* 主星芒 (12点) */}
-                                <path
-                                  className="brand-sparkle"
-                                  style={{ animationDelay: '0s' }}
-                                  d={orbitStarPath(18, 2.5, 3.0)}
-                                  fill="var(--brand-star, #cea54b)"
-                                />
-                                {/* 次星芒 (4点) */}
-                                <path
-                                  className="brand-sparkle"
-                                  style={{ animationDelay: '-0.8s' }}
-                                  d={orbitStarPath(29.69, 24.75, 2.3)}
-                                  fill="var(--brand-star, #cea54b)"
-                                />
-                                {/* 伴星芒 (8点) */}
-                                <path
-                                  className="brand-sparkle"
-                                  style={{ animationDelay: '-0.4s' }}
-                                  d={orbitStarPath(6.31, 24.75, 1.9)}
-                                  fill="var(--brand-star, #cea54b)"
-                                />
-                              </g>
-                            </svg>
-                          </div>
+                          <PlanetOrbit targetSize={28} />
                         ) : activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered) ? (
                           <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
                         ) : activeHomeRace.interrupted ? (

@@ -16,6 +16,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
 import { useT, useI18nStore } from '../i18n';
+import { fmtTokens } from '@shared/formatTokens';
 
 // -------------------------------------------------------------- 格式化工具
 
@@ -23,17 +24,9 @@ function fmtInt(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
-/** 大数短格式：zh 用 万/亿，en 用 k/M/B。 */
-function fmtShort(n: number, lang: string): string {
-  if (lang === 'zh') {
-    if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
-    if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
-  }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
+/** Token 紧凑格式化：彻底禁止千分位逗号，一律使用 M / k。 */
+function fmtShort(n: number, _lang?: string): string {
+  return fmtTokens(n);
 }
 
 function fmtCost(usd: number, currency: 'usd' | 'cny' = 'usd', rate = 7.2): string {
