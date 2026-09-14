@@ -412,6 +412,11 @@ export const IPC = {
   remoteQueueOpAck: 'remote:queue-op-ack',
   outboxLoad: 'outbox:load',
   outboxSave: 'outbox:save',
+  // HTML 代码块预览（cs-preview:// 自定义协议承载；响应头 CSP 由主进程决定）
+  htmlPreviewPublish: 'html-preview:publish',
+  htmlPreviewRelease: 'html-preview:release',
+  htmlPreviewOpenExternal: 'html-preview:open-external',
+  htmlPreviewSave: 'html-preview:save',
   trustCheck: 'trust:check',
   trustConfirm: 'trust:confirm',
 } as const;
@@ -1084,6 +1089,44 @@ export interface CronRailActResult {
   resolved: boolean;
 }
 
+// --- HTML 预览（cs-preview:// 管道）---
+// 主题形状与共享判定器 @shared/htmlPreview 的结构严格一致（那边是唯一真源），
+// 这里按 IPC 契约独立声明：契约文件保持 dependency-free（不引平台模块）。
+export interface HtmlPreviewTheme {
+  mode: 'dark' | 'light';
+  background?: string;
+  foreground?: string;
+}
+
+/** 发布/更新一条预览条目（渲染层每次重建文档与 revision 递增时调用）。 */
+export interface HtmlPreviewPublishRequest {
+  /** 预览条目 id：^[A-Za-z0-9_-]{8,64}$（渲染层生成，卸载时用于 release）。 */
+  id: string;
+  /** 原始 HTML 文本（主进程负责分类、限长与 CSP 生成）。 */
+  raw: string;
+  /** 代码块语言标签（html/htm/html5/xhtml 才算预览候选）。 */
+  lang: string;
+  /** 流式生成中：脚本强制 block，超过 liveMaxBytes 拒绝发布。 */
+  streaming: boolean;
+  /** 每次内容变化递增；同一 revision 重复发布幂等覆盖。 */
+  revision: number;
+  /** 仅这两个开关可由渲染层决定；eval 恒由主进程置 false。 */
+  policy: { scripts: 'run' | 'block'; external: 'allow' | 'block' };
+  theme?: HtmlPreviewTheme;
+}
+
+export type HtmlPreviewPublishResult =
+  | { ok: true; url: string; mode: 'streaming' | 'final'; kind: 'document' | 'fragment' }
+  | { ok: false; error: string };
+
+/** 预览条目出口（在浏览器打开 / 另存为）统一结果形状。 */
+export interface HtmlPreviewActionResult {
+  ok: boolean;
+  canceled?: boolean;
+  path?: string;
+  error?: string;
+}
+
 export interface CyberSlotsApi {
   sessionCreate(req: SessionCreateRequest): Promise<SessionMeta>;
   /** workspaceTrust：打开项目/工作区前预查目录信任状态。 */
@@ -1610,6 +1653,15 @@ export interface CyberSlotsApi {
   outboxLoad(): Promise<Record<string, QueuedMessage[]>>;
   /** 保存排队队列快照（防抖落盘；空对象也保存以清空旧文件）。 */
   outboxSave(outbox: Record<string, QueuedMessage[]>): Promise<void>;
+  // --- HTML 代码块预览（cs-preview:// 自定义协议；脚本/外链能力由主进程 CSP 钉死）---
+  /** 发布预览文档（栅栏内容变化时节流调用）。失败返回 { ok:false, error }，绝不抛。 */
+  htmlPreviewPublish(req: HtmlPreviewPublishRequest): Promise<HtmlPreviewPublishResult>;
+  /** 释放条目（预览卡卸载/切回源码时调用，防内存滞留）。 */
+  htmlPreviewRelease(id: string): Promise<void>;
+  /** 导出到 userData/html-preview 后交系统默认浏览器打开。 */
+  htmlPreviewOpenExternal(id: string): Promise<HtmlPreviewActionResult>;
+  /** 另存为 .html（系统对话框；取消返回 canceled:true）。 */
+  htmlPreviewSave(id: string): Promise<HtmlPreviewActionResult>;
   /** 排队队列快照推送（fire-and-forget）：主进程转发手机 session.queued 并
    *  维护 session.getQueued 镜像；失败静默（下一轮队列变更会再推）。 */
   remoteQueueSync(entries: Array<{ sessionId: string; items: RemoteQueuedItem[] }>): void;

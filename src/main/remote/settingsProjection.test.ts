@@ -22,16 +22,51 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
       displayCurrency: 'cny',
       cnyRate: 7.2,
       codeCollapseThreshold: 20,
+      htmlPreviewEnabled: true,
+      htmlPreviewExternalResources: false,
     } as unknown as AppSettings;
     const pub = toPublicSettings(s);
     expect(pub.errorRetry).toEqual({ enabled: true, maxAttempts: 5 });
     expect(pub.workspaceAutoTrust).toBe(true);
     expect(pub.terminalScrollback).toBe(true);
     expect(pub.contextFallbackRules).toEqual([{ match: 'k3 256k', to: 'k3' }]);
+    expect(pub.htmlPreviewEnabled).toBe(true);
+    expect(pub.htmlPreviewExternalResources).toBe(false);
     expect(JSON.stringify(pub)).not.toContain('SECRET-KEY');
   });
 });
 
+
+/** 旧存档最小夹具：只填 toPublicSettings 必须解引用的字段，用来验证新字段缺失时的默认投影。 */
+function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
+  return {
+    themeMode: 'dark',
+    language: 'zh',
+    notifications: { taskComplete: true, question: true, error: true },
+    vision: { enabled: false },
+    browserUse: { enabled: false, mode: 'managed' },
+    computerUse: false,
+    computerUseMode: 'foreground',
+    contextFallbackRules: [],
+    errorRetry: { enabled: false, maxAttempts: 3, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },
+    remote: { enabled: false },
+    ...extra,
+  } as unknown as AppSettings;
+}
+
+describe('toPublicSettings — HTML 预览开关投影', () => {
+  it('旧存档缺失字段时默认开启预览、默认阻止外部资源', () => {
+    const pub = toPublicSettings(legacySettings());
+    expect(pub.htmlPreviewEnabled).toBe(true);
+    expect(pub.htmlPreviewExternalResources).toBe(false);
+  });
+
+  it('显式关闭预览 / 显式允许外部资源时如实下发', () => {
+    const pub = toPublicSettings(legacySettings({ htmlPreviewEnabled: false, htmlPreviewExternalResources: true }));
+    expect(pub.htmlPreviewEnabled).toBe(false);
+    expect(pub.htmlPreviewExternalResources).toBe(true);
+  });
+});
 /**
  * settingsProjection 子代理任务卡投影单测：UnifiedMessage(tool_call) →
  * RemoteMessage.task（桌面 TaskCard 同构视图）。回归锚点 ——

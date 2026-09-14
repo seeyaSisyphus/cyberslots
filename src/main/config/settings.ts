@@ -632,6 +632,8 @@ const DEFAULTS: AppSettings = {
   onboardingCompleted: false,
   logRetentionDays: 14,
   codeCollapseThreshold: 20,
+  htmlPreviewEnabled: true,
+  htmlPreviewExternalResources: false,
   panelDefaultWidth: 800,
   treeMiniWidth: 240,
   stt: defaultSTTSettings(),
@@ -880,6 +882,12 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       typeof s.codeCollapseThreshold === 'number' && Number.isFinite(s.codeCollapseThreshold)
         ? Math.max(0, Math.min(200, Math.round(s.codeCollapseThreshold)))
         : DEFAULTS.codeCollapseThreshold,
+    htmlPreviewEnabled:
+      typeof s.htmlPreviewEnabled === 'boolean' ? s.htmlPreviewEnabled : DEFAULTS.htmlPreviewEnabled,
+    htmlPreviewExternalResources:
+      typeof s.htmlPreviewExternalResources === 'boolean'
+        ? s.htmlPreviewExternalResources
+        : DEFAULTS.htmlPreviewExternalResources,
     panelDefaultWidth:
       typeof s.panelDefaultWidth === 'number' && Number.isFinite(s.panelDefaultWidth)
         ? Math.max(200, Math.min(1140, Math.round(s.panelDefaultWidth)))
