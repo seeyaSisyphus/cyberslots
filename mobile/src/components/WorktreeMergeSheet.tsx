@@ -33,20 +33,21 @@ import { BrandSpinner } from './BrandSpinner';
 import { baseName } from '@shared/format';
 import { BrandHero } from './BrandHero';
 
-/** 文件清单展示截断（dirty/conflict/unresolved 都可能很长，抽屉只给样本）。 */
-const FILE_LIST_CAP = 20;
-
 const entryKey = (e: { sourceRepo: string; branch: string }): string => `${e.sourceRepo}|${e.branch}`;
 
 type TFn = ReturnType<typeof useT>;
 type Acting = 'apply' | 'finalize' | 'abort' | 'ai' | 'commit' | 'done';
 type View = 'loading' | 'dirty' | 'conflict' | 'blocked' | 'nothing' | 'merge' | 'success';
 
+/** 文件清单：容器内独立滚动 + 全量渲染（dirty/conflict/unresolved 动辄几十上百条，
+ *  截断成样本会让「+N」之后的文件永远看不到；限高保证提交标题与动作钮常驻可见）。 */
 function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Element {
-  const shown = files.slice(0, FILE_LIST_CAP);
   return (
-    <div className="mt-1">
-      {shown.map((f) => (
+    <div
+      data-testid="worktree-file-list"
+      className="mt-1 max-h-[38vh] overflow-y-auto overscroll-contain"
+    >
+      {files.map((f) => (
         <div
           key={f}
           className="break-all font-mono text-[11.5px] leading-5"
@@ -55,11 +56,6 @@ function FileList({ files, tone }: { files: string[]; tone?: string }): JSX.Elem
           {f}
         </div>
       ))}
-      {files.length > shown.length && (
-        <div className="text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-          … +{files.length - shown.length}
-        </div>
-      )}
     </div>
   );
 }

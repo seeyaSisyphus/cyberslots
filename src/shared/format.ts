@@ -98,17 +98,14 @@ export function fmtInt(n: number | null | undefined): string {
   return n == null ? '' : n.toLocaleString('en-US');
 }
 
-/** 大数短格式：zh 用 万/亿，en 用 k/M/B。 */
+/** 大数短格式（token/请求等用量计数专用）：zh ≥1e4 用 万/亿，其余一律走
+ *  fmtTokens 的 k/M 紧凑款（彻底禁止千分位逗号展示 token 数量）。 */
 export function fmtShort(n: number, lang: FmtLang): string {
   if (lang === 'zh') {
     if (n >= 1e8) return `${(n / 1e8).toFixed(2)} 亿`;
     if (n >= 1e4) return `${(n / 1e4).toFixed(1)} 万`;
-    return fmtInt(n);
   }
-  if (n >= 1e9) return `${(n / 1e9).toFixed(2)}B`;
-  if (n >= 1e6) return `${(n / 1e6).toFixed(2)}M`;
-  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
-  return fmtInt(n);
+  return fmtTokens(n);
 }
 
 /** 金额表款：≥1000 取整千分位；≥eps 两位小数；小于极小额阈值显示 `<sym>eps`。 */
@@ -134,12 +131,18 @@ export function fmtCostNative(value: number, currency: 'usd' | 'cny'): string {
   return fmtMoney(value, currency === 'cny' ? '¥' : '$', 0.01);
 }
 
-/** Token 数短格式（带 M 档）：<1000 原值 · <1e6 一位小数 k · ≥1e6 两位小数 M。
- *  历史上有「只到 k 档」的若干副本（100k 以上精度/单位不一致），统一到带 M 档这一版。 */
-export function fmtTokens(n: number): string {
-  if (n < 1000) return String(n);
-  if (n < 1_000_000) return `${(n / 1000).toFixed(1)}k`;
-  return `${(n / 1_000_000).toFixed(2)}M`;
+/** Token 数紧凑格式（带 M 档单实现；彻底禁止千分位逗号展示 token 数量）：
+ *  空值/非法/非正 → '0'；<1000 取整原值；<1e6 一位小数 k（末尾 .0 自动消除）；
+ *  ≥1e6 两位小数 M（多余 0 自动消除）。 */
+export function fmtTokens(n: number | undefined | null): string {
+  if (n == null || !Number.isFinite(n) || n <= 0) return '0';
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) {
+    const k = (n / 1000).toFixed(1).replace(/\.0$/, '');
+    return `${k}k`;
+  }
+  const m = (n / 1_000_000).toFixed(2).replace(/\.00$/, '').replace(/(\.[1-9])0$/, '$1');
+  return `${m}M`;
 }
 
 /** 上下文窗口档位：1M（整百万去小数）/ 1.5M / 200K / 原值。 */

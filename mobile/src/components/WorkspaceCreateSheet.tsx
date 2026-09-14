@@ -39,10 +39,12 @@ export function WorkspaceCreateSheet({
   open,
   onClose,
   onCreated,
+  worktreeOn = false,
 }: {
   open: boolean;
   onClose: () => void;
-  onCreated: (workspace: RemoteWorkspaceEntry, reused: boolean) => void;
+  onCreated: (workspace: RemoteWorkspaceEntry, reused: boolean) => Promise<boolean | void> | void;
+  worktreeOn?: boolean;
 }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
@@ -50,8 +52,8 @@ export function WorkspaceCreateSheet({
   const [folders, setFolders] = useState<string[]>([]);
   const [browserOpen, setBrowserOpen] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [busyStep, setBusyStep] = useState<'workspace' | 'session'>('workspace');
   const [error, setError] = useState('');
-  /** 同一 tick 内连点提交的硬锁（state 更新尚未渲染前 ref 已生效）。 */
   const busyRef = useRef(false);
 
   const autoName = useMemo(() => (folders.length ? folders.map(baseName).join(' + ') : ''), [folders]);
@@ -63,6 +65,7 @@ export function WorkspaceCreateSheet({
     if (!open) {
       setBrowserOpen(false);
       setBusy(false);
+      setBusyStep('workspace');
       busyRef.current = false;
       return;
     }
@@ -72,6 +75,7 @@ export function WorkspaceCreateSheet({
     setBusy(false);
     setError('');
     busyRef.current = false;
+    setBusyStep('workspace');
   }, [open]);
 
   // 系统返回：busy 时不响应返回防止半途状态分叉；二级目录浏览器由 FolderBrowser 自身独立压栈拦截。
@@ -144,6 +148,7 @@ export function WorkspaceCreateSheet({
     }
     busyRef.current = true;
     setBusy(true);
+    setBusyStep('workspace');
     setError('');
     try {
       const r = await client.call<RemoteWorkspaceCreateResult>(
@@ -151,7 +156,8 @@ export function WorkspaceCreateSheet({
         { name: name.trim(), folders },
         60_000,
       );
-      onCreated(r.workspace, r.reused);
+      setBusyStep('session');
+      await onCreated(r.workspace, r.reused);
     } catch (err) {
       if (err instanceof RpcError) {
         if (err.code === -32601) setError(t('workspaceOldDesktop'));
@@ -163,6 +169,7 @@ export function WorkspaceCreateSheet({
     } finally {
       busyRef.current = false;
       setBusy(false);
+      setBusyStep('workspace');
     }
   };
 
@@ -329,8 +336,12 @@ export function WorkspaceCreateSheet({
           >
             {busy ? (
               <>
-                <BrandSpinner size={13} color="var(--accent)" />
-                <span>{t('workspaceCreating')}</span>
+                <BrandSpinner size={13} color="#fff" />
+                <span className="truncate">
+                  {busyStep === 'session'
+                    ? (worktreeOn ? t('worktreePreparing') : t('startingSession'))
+                    : t('workspaceCreating')}
+                </span>
               </>
             ) : (
               t('workspaceCreateBtn')

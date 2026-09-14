@@ -182,7 +182,7 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
       !!g.preJudgeMode && g.preJudgeMode !== 'off' && !g.preJudgeSettled && !g.preJudgeRecommendation && !g.adopt,
     adoptStrategy: g.adopt?.strategy,
     lastAnnotation: g.annotations.length ? g.annotations[g.annotations.length - 1] : undefined,
-    audit: g.audit ? { passed: g.audit.passed, issues: g.audit.issues, hasBody: !!g.audit.body } : undefined,
+    audit: g.audit ? { passed: g.audit.passed, issues: g.audit.issues, hasBody: !!g.audit.body?.trim() } : undefined,
     auditOverridden: g.auditOverridden || undefined,
     stats: g.stats,
     preJudgeRecommendation: g.preJudgeRecommendation

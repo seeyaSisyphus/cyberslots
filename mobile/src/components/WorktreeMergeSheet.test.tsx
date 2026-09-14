@@ -448,4 +448,25 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     // 清理入口仍可用
     expect(btnByText('清理并回主目录')).not.toBeNull();
   });
+
+  it('dirty 文件很多：清单容器内可滚动且全量渲染（不再截断成 … +N）', async () => {
+    const files = Array.from(
+      { length: 34 },
+      (_, i) => `mobile/src/components/file-${String(i + 1).padStart(2, '0')}.tsx`,
+    );
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: files })]), lastRef: true };
+    await mount();
+
+    const list = host.querySelector('[data-testid="worktree-file-list"]');
+    expect(list).not.toBeNull();
+    // 容器自身滚动（抽屉整体滚动之外，清单区独立可滚，动作钮保持可见）
+    expect(list!.className).toContain('overflow-y-auto');
+    // 旧实现被截掉的首条（第 21 条）与最后一条都必须真实在 DOM 里
+    expect(host.textContent).toContain('file-21.tsx');
+    expect(host.textContent).toContain('file-34.tsx');
+    expect(host.textContent).not.toContain('… +');
+    // 提交标题输入与动作钮仍在（限高滚动不挤压）
+    expect(host.querySelector('input')).not.toBeNull();
+    expect(btnByText('立即提交')).not.toBeNull();
+  });
 });

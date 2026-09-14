@@ -12,12 +12,13 @@ import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, BranchRailWrapper } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper } from '../components/sessionTree';
 import { baseName } from '@shared/format';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
+import { PlanetOrbit } from '../components/PlanetOrbit';
 import { SearchSheet } from '../components/SearchSheet';
 import { FolderBrowser } from '../components/FolderBrowser';
 import { WorkspaceCreateSheet } from '../components/WorkspaceCreateSheet';
@@ -53,11 +54,6 @@ const STAGE_KEYS: Record<string, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
-/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
-function orbitStarPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
@@ -292,6 +288,13 @@ function createCacheFresh(): boolean {
   return createCache.at > 0 && Date.now() - createCache.at < CREATE_DATA_TTL_MS;
 }
 
+export function clearCreateCacheForTest(): void {
+  createCache.at = 0;
+  createCache.engines = undefined;
+  createCache.projects = undefined;
+  createCache.workspaces = undefined;
+}
+
 export default function HomePage(): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
@@ -300,6 +303,13 @@ export default function HomePage(): JSX.Element {
   const restoredRef = useRef(false);
   const [hasScrolledTop, setHasScrolledTop] = useState(() => homeSavedScroll > 2);
   const sessions = useRemoteStore((s) => s.sessions);
+  const archivedSessions = useRemoteStore((s) => s.archivedSessions);
+  // 树形编排的「全量宇宙」= 展示集 ∪ 归档集：归档会话不展示，但必须参与 parentId
+  // 链上溯 —— 中间层归档后其子会话要挂到最近存活祖先下，严禁提升为一级 root。
+  const treeUniverse = useMemo(
+    () => mergeSessionUniverse(sessions, archivedSessions),
+    [sessions, archivedSessions],
+  );
   const dispatching = useRemoteStore((s) => s.dispatching);
   const approvals = useRemoteStore((s) => s.approvals);
   const crons = useRemoteStore((s) => s.crons);
@@ -519,6 +529,7 @@ export default function HomePage(): JSX.Element {
     void client
       .call<EngineInfo[]>('engine.listAvailable', {})
       .then((list) => {
+        if (!Array.isArray(list)) return;
         createCache.engines = list;
         createCache.at = Date.now();
         adoptEngines(list);
@@ -528,6 +539,7 @@ export default function HomePage(): JSX.Element {
     void client
       .call<RemoteProjectEntry[]>('project.list', {})
       .then((list) => {
+        if (!Array.isArray(list)) return;
         createCache.projects = list;
         setProjects(list);
       })
@@ -537,7 +549,7 @@ export default function HomePage(): JSX.Element {
       .call<RemoteWorkspaceEntry[]>('workspace.list', {})
       .then((list) => {
         // 创建工作区或更新的请求已发出 → 本响应是旧快照，不能覆盖新列表。
-        if (wsSeq !== workspaceListSeqRef.current) return;
+        if (wsSeq !== workspaceListSeqRef.current || !Array.isArray(list)) return;
         createCache.workspaces = list;
         setWorkspaces(list);
       })
@@ -575,8 +587,8 @@ export default function HomePage(): JSX.Element {
   const createSession = async (
     opts: { cwd?: string; workspaceId?: string; worktree?: boolean },
     targetLabel?: string,
-  ): Promise<void> => {
-    if (!engineId || creating) return;
+  ): Promise<boolean> => {
+    if (!engineId || creating) return false;
     const kind: 'chat' | 'project' | 'workspace' = opts.workspaceId ? 'workspace' : opts.cwd ? 'project' : 'chat';
     const id = opts.workspaceId || opts.cwd;
     const name = targetLabel || (opts.cwd ? opts.cwd.split(/[\\/]/).filter(Boolean).pop() : undefined);
@@ -595,6 +607,7 @@ export default function HomePage(): JSX.Element {
       setNonGitConfirm(null);
       haptics.notification('success');
       location.hash = `#session/${r.sessionId}`;
+      return true;
     } catch (err) {
       if (err instanceof RpcError) {
         // 未信任目录：桌面在 error.data 里带回 engine/cwd → 就地确认后重试。
@@ -617,22 +630,24 @@ export default function HomePage(): JSX.Element {
       } else {
         showToast('新建失败（连接可能已断开）');
       }
+      return false;
     } finally {
       setCreatingTarget(null);
     }
   };
 
   /** Workspace 卡创建成功：同步本地缓存与新建抽屉列表，直接发起会话创建。 */
-  const handleWorkspaceCreated = (workspace: RemoteWorkspaceEntry, reused: boolean): void => {
-    setShowWsCreate(false);
+  const handleWorkspaceCreated = async (workspace: RemoteWorkspaceEntry, reused: boolean): Promise<void> => {
     workspaceListSeqRef.current += 1; // 使创建前发出的 workspace.list 旧响应作废
     setWorkspaces((prev) => {
-      const next = prev.some((w) => w.id === workspace.id) ? prev : [...prev, workspace];
+      const next = [workspace, ...prev.filter((w) => w.id !== workspace.id)];
       createCache.workspaces = next;
       return next;
     });
-    showToast(reused ? t('workspaceReused') : t('workspaceCreated'));
-    void createSession({ cwd: '', workspaceId: workspace.id, worktree: worktreeOn }, workspace.name);
+    const ok = await createSession({ cwd: '', workspaceId: workspace.id, worktree: worktreeOn }, workspace.name);
+    if (!ok) {
+      setShowWsCreate(false);
+    }
   };
 
   /** trustAsk 确认：写信任记录（trust.confirm）→ 原参数重试创建。 */
@@ -853,44 +868,7 @@ export default function HomePage(): JSX.Element {
                       >
                         <span className="text-[14px] leading-none select-none">🏇</span>
                         {raceBusy ? (
-                          <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-                            <svg width="36" height="36" viewBox="0 0 36 36" fill="none" className="overflow-visible">
-                              {/* 淡淡的金色引力星轨 */}
-                              <circle
-                                cx="18"
-                                cy="18"
-                                r="15.5"
-                                stroke="var(--accent)"
-                                strokeWidth="0.8"
-                                strokeDasharray="1.5 2.5"
-                                opacity="0.35"
-                              />
-                              {/* 顺时针公转星芒群 */}
-                              <g className="engine-orbit-ring" style={{ transformOrigin: '18px 18px' }}>
-                                {/* 主星芒 (12点) */}
-                                <path
-                                  className="brand-sparkle"
-                                  style={{ animationDelay: '0s' }}
-                                  d={orbitStarPath(18, 2.5, 3.0)}
-                                  fill="var(--brand-star, #cea54b)"
-                                />
-                                {/* 次星芒 (4点) */}
-                                <path
-                                  className="brand-sparkle"
-                                  style={{ animationDelay: '-0.8s' }}
-                                  d={orbitStarPath(29.69, 24.75, 2.3)}
-                                  fill="var(--brand-star, #cea54b)"
-                                />
-                                {/* 伴星芒 (8点) */}
-                                <path
-                                  className="brand-sparkle"
-                                  style={{ animationDelay: '-0.4s' }}
-                                  d={orbitStarPath(6.31, 24.75, 1.9)}
-                                  fill="var(--brand-star, #cea54b)"
-                                />
-                              </g>
-                            </svg>
-                          </div>
+                          <PlanetOrbit targetSize={28} />
                         ) : activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered) ? (
                           <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
                         ) : activeHomeRace.interrupted ? (
@@ -976,7 +954,7 @@ export default function HomePage(): JSX.Element {
               {pinnedSessions.length > 0 && (
                 <PinnedGroup
                   sessions={pinnedSessions}
-                  allSessions={sessions}
+                  allSessions={treeUniverse}
                   collapsed={Boolean(collapsedGroups[PINNED_GROUP_KEY])}
                   onToggle={() => toggleGroup(PINNED_GROUP_KEY)}
                   collapsedBranches={collapsedBranches}
@@ -1010,7 +988,7 @@ export default function HomePage(): JSX.Element {
                     <div className="mt-1.5 space-y-2 pl-1">
                       <SessionListRows
                         sessions={g.sessions}
-                        allSessions={sessions}
+                        allSessions={treeUniverse}
                         collapsedBranches={collapsedBranches}
                         onToggleBranch={toggleBranch}
                       />
@@ -1023,7 +1001,7 @@ export default function HomePage(): JSX.Element {
             <div className="space-y-2">
               <SessionListRows
                 sessions={pinnedSessions.length > 0 ? [...pinnedSessions, ...regularSessions] : filtered}
-                allSessions={sessions}
+                allSessions={treeUniverse}
                 collapsedBranches={collapsedBranches}
                 onToggleBranch={toggleBranch}
               />
@@ -1375,15 +1353,26 @@ export default function HomePage(): JSX.Element {
               </div>
             </div>
           )}
-          {creating && (
-            <div className="flex items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-soft)' }}>
-              <BrandSpinner size={13} color="var(--accent)" />{' '}
+        </div>
+        {/* 常驻吸底在途状态栏（Sticky Bottom Bar）：脱离滚动流，无论列表多长都恒定在视口内 */}
+        {creating && (
+          <div
+            className="flex shrink-0 items-center justify-center gap-2 border-t px-4 py-2.5 text-[12.5px] font-medium"
+            style={{
+              borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)',
+              background: 'color-mix(in srgb, var(--bg-panel) 92%, transparent)',
+              color: 'var(--ink-soft)',
+              paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))',
+            }}
+          >
+            <BrandSpinner size={13} color="var(--accent)" />{' '}
+            <span className="truncate">
               {worktreeOn
                 ? (creatingTarget?.name ? `正在为「${creatingTarget.name}」准备隔离工作区…` : t('worktreePreparing'))
                 : (creatingTarget?.name ? `正在创建「${creatingTarget.name}」…` : '正在创建…')}
-            </div>
-          )}
-        </div>
+            </span>
+          </div>
+        )}
       </Sheet>
       {/* 远程目录浏览器：选定目录直接发起创建 */}
       <FolderBrowser
@@ -1398,6 +1387,7 @@ export default function HomePage(): JSX.Element {
       {/* Workspace 卡：新建多目录工作区 → workspace.create 成功后立即在其中开会话 */}
       <WorkspaceCreateSheet
         open={showWsCreate}
+        worktreeOn={worktreeOn}
         onClose={() => setShowWsCreate(false)}
         onCreated={handleWorkspaceCreated}
       />

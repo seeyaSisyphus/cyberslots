@@ -42,7 +42,7 @@ import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT, type MsgKey } from '../i18n';
 import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
-import { fmtCost, fmtInt, fmtShort } from '@shared/format';
+import { fmtCost, fmtInt, fmtShort, fmtTokens } from '@shared/format';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
 
@@ -231,11 +231,8 @@ export default function UsageView(): JSX.Element | null {
                 </div>
                 <div className="mt-1 flex items-baseline gap-2">
                   <span className="text-[30px] font-semibold leading-none tabular-nums text-ink">
-                    {fmtInt(totals?.totalTokens ?? 0)}
+                    {fmtTokens(totals?.totalTokens ?? 0)}
                   </span>
-                  {(totals?.totalTokens ?? 0) >= 10_000 && (
-                    <span className="text-ui text-ink-faint">≈ {fmtShort(totals?.totalTokens ?? 0, lang)}</span>
-                  )}
                 </div>
               </div>
               <div className="flex gap-3">

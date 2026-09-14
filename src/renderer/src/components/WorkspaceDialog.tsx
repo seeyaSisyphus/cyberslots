@@ -14,6 +14,7 @@ import type { WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
 import { useT } from '../i18n';
+import { pathBaseName } from '../workspaceContext';
 import { useOverlayTransition, MODAL_DURATION } from '../hooks/useOverlayTransition';
 import { useEscClose } from '../hooks/useEscClose';
 
@@ -59,7 +60,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       return updated;
     });
     if (!name.trim() && newDirs[0]) {
-      setName(newDirs[0].split(/[\\/]/).pop() ?? '');
+      setName(pathBaseName(newDirs[0]));
     }
   };
 
@@ -105,7 +106,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       if (editing) {
         await updateWorkspace(editing.id, name);
       } else {
-        const ws = await addWorkspace(name.trim() || folders[0]!.split(/[\\/]/).pop() || 'workspace', folders);
+        const ws = await addWorkspace(name.trim() || pathBaseName(folders[0]!) || 'workspace', folders);
         onCreated?.(ws);
       }
       onClose();
@@ -177,7 +178,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                     <div className="min-w-0 flex-1">
                       <Tip content={f}>
                         <span className="block truncate text-ui">
-                          {f.split(/[\\/]/).pop()}
+                          {pathBaseName(f)}
                         </span>
                       </Tip>
                     </div>

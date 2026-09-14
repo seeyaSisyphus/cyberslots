@@ -14,17 +14,17 @@ import {
   FolderGit2,
   ListChecks,
   MessageSquarePlus,
+  OctagonX,
   Pause,
   Play,
   RotateCcw,
-  Square,
 } from 'lucide-react';
 
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
-import { sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
+import { pathBaseName, sessionProjectKey, worktreeDisplayRoot } from '../../workspaceContext';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { fmtShort, timeAgo } from '@shared/format';
@@ -245,7 +245,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     const key = sessionProjectKey(meta);
     return ws
       ? { name: ws.name, workspace: true }
-      : { name: key.split(/[\\/]/).pop() ?? key, workspace: false };
+      : { name: pathBaseName(key), workspace: false };
   }, [meta, workspaces]);
   const err = meta.status === 'error' ? lastError(messages) : null;
   const summary = column === 'done' ? finalReply(messages) : null;
@@ -381,10 +381,11 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
           <Tip content={cancelling ? t('stopping') : t('mcStop')}>
             <button
               disabled={cancelling}
+              aria-label={cancelling ? t('stopping') : t('mcStop')}
               onClick={() => void useChatStore.getState().cancelSession(meta.id)}
               className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-err/15 hover:text-err disabled:opacity-40"
             >
-              {cancelling ? <BrandSpinner size={12} color="var(--accent)" /> : <Square size={12} />}
+              {cancelling ? <BrandSpinner size={12} color="var(--err)" /> : <OctagonX size={13} />}
             </button>
           </Tip>
         )}

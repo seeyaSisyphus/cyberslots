@@ -142,6 +142,23 @@ afterEach(async () => {
 });
 
 describe('WorktreeMergePanel', () => {
+  it('dirty 文件很多：清单容器内可滚动且全量渲染（不再截断成 … +N）', async () => {
+    const files = Array.from(
+      { length: 34 },
+      (_, i) => `src/file-${String(i + 1).padStart(2, '0')}.ts`,
+    );
+    mockPrecheck.mockResolvedValue(precheckOf([entry({ commitsAhead: 0, dirtyFiles: files })]));
+    await mount();
+
+    const list = document.querySelector('[data-testid="worktree-file-list"]');
+    expect(list).not.toBeNull();
+    expect(list!.className).toContain('overflow-y-auto');
+    expect(document.body.textContent).toContain('file-21.ts');
+    expect(document.body.textContent).toContain('file-34.ts');
+    expect(document.body.textContent).not.toContain('… +');
+  });
+
+
   it('无冲突可合流：合并按钮直通 finalize 并展示成功态', async () => {
     mockPrecheck.mockResolvedValue(precheckOf([entry()]));
     mockApply.mockResolvedValue({

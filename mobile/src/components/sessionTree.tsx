@@ -4,6 +4,8 @@
  * 核心设计契约：
  * 1. 沿 parentId 链寻找当前展示集中仍存活的最近祖先；
  *    若父级被归档/筛选隐藏，自动挂靠最近存活祖先；整链不可见才兜底 root（深度 0）。
+ *    allSessions 必须是「全量宇宙」（含归档等隐藏成员，经 mergeSessionUniverse 装配）：
+ *    只传展示集会让上溯在归档父级处断链，子会话被错误提升为一级 root（层级塌陷）。
  * 2. 深度硬封顶：移动端视口有限，最大深度限制为 depth <= 2（0: 根会话，1: 一级分支，2: 二级分支），
  *    防止多重切引擎/连续 fork 导致的卡片过度缩进与右侧文本挤压。
  * 3. 树遍历严格保留同层级兄弟间的原有排序顺序（按传入 sessions 的排序权重）。
@@ -23,6 +25,30 @@ export interface ArrangedSessionRow {
   isLastChild: boolean;
   hasChildren: boolean;
   childrenCount: number;
+}
+
+/**
+ * 装配树形编排所需的「全量宇宙」（arrangeSessions 的 allSessions 实参）。
+ *
+ * 展示集只负责呈现；沿 parentId 上溯找「最近存活祖先」必须能穿过已归档等不可见
+ * 成员 —— 否则中间层归档后，其子会话会被错误提升为一级 root（层级塌陷，与桌面
+ * Sidebar 的 allSessions 家族宇宙契约同义）。同 id 以展示集为准，隐藏集仅补齐
+ * 缺失的血统节点；数据零改写，父级还原后自动缩回原位。
+ */
+export function mergeSessionUniverse(
+  sessions: readonly SessionSummary[] | null | undefined,
+  hidden: readonly SessionSummary[] | null | undefined = [],
+): SessionSummary[] {
+  // 两侧都对非数组载荷兜底（旧桌面 / 持久化残留 / 单测桩可能给出 {} 或 undefined），
+  // 与 store 内 Array.isArray 防御同源，绝不让编排层因脏数据崩溃。
+  const out: SessionSummary[] = Array.isArray(sessions) ? [...sessions] : [];
+  const seen = new Set(out.map((s) => s.id));
+  for (const s of Array.isArray(hidden) ? hidden : []) {
+    if (seen.has(s.id)) continue;
+    seen.add(s.id);
+    out.push(s);
+  }
+  return out;
 }
 
 /**

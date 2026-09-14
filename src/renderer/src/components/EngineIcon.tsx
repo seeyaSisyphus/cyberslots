@@ -121,7 +121,7 @@ export function EngineIcon({
           </linearGradient>
         </defs>
       )}
-      <path d={ENGINE_PATHS[engine]} />
+      <path d={ENGINE_PATHS[engine]} transform={engine === 'kimi' ? 'translate(0, 1.24)' : undefined} />
     </svg>
   );
 }

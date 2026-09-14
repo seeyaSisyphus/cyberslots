@@ -37,7 +37,7 @@ import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 import { timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
-import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ENGINE_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
@@ -1293,7 +1293,7 @@ function groupArchived(archived: SessionMeta[], workspaces: WorkspaceInfo[]): Ar
     // 在的 cwd；默认 updatedAt 降序时与旧的「组内最新活跃」排序完全一致。
     projects: [...byCwd.values()].map(({ raw, list }) => ({
       cwd: raw,
-      name: raw.split(/[\\/]/).pop() ?? raw,
+      name: pathBaseName(raw),
       sessions: list,
     })),
     chats,

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { activeFirstRoots, pathKey, sessionProjectKey, sessionWorkspaceRoots, worktreeDisplayRoot } from './workspaceContext';
+import { activeFirstRoots, pathBaseName, pathKey, sessionProjectKey, sessionWorkspaceRoots, worktreeDisplayRoot } from './workspaceContext';
 import type { SessionMeta, WorkspaceInfo } from '@shared/types';
 
 const meta = (cwd: string, roots?: string[], workspaceId?: string): SessionMeta => ({
@@ -76,5 +76,18 @@ describe('workspaceContext', () => {
   it('pathKey: 斜杠向与大小写归一（Windows 不区分大小写）', () => {
     expect(pathKey('C:\\Proj\\')).toBe('c:/proj');
     expect(pathKey('C:/proj')).toBe(pathKey('c:\\PROJ'));
+  });
+
+  it('pathBaseName: 磁盘根/尾分隔符不落空串（回归：C:\\ 项目名显示为空）', () => {
+    // 病根：磁盘根 split 后末段是空串，空串穿不过 ?? 兜底。
+    expect(pathBaseName('C:\\')).toBe('C:');
+    expect(pathBaseName('C:/')).toBe('C:');
+    expect(pathBaseName('D:\\')).toBe('D:');
+    expect(pathBaseName('/')).toBe('/');
+    // 带尾分隔符的普通目录剥尾后取末段，混合写法同样收敛。
+    expect(pathBaseName('C:\\Users\\me\\proj\\')).toBe('proj');
+    expect(pathBaseName('C:/Users/me/proj/')).toBe('proj');
+    expect(pathBaseName('C:\\proj')).toBe('proj');
+    expect(pathBaseName('')).toBe('');
   });
 });

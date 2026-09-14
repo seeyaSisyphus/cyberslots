@@ -69,7 +69,7 @@ import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
-import { effortLabel, fmtCostNative, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens as fmtK } from '@shared/format';
+import { effortLabel, fmtCostNative, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { changeStatCh, DiffStat } from './changeStats';
@@ -842,13 +842,13 @@ function TurnStats({
       normalized.cached > 0
         ? ` (${((normalized.cached / normalized.input) * 100).toFixed(1)}%)`
         : '';
-    parts.push(`↑ ${fmtK(normalized.input)}${cachePct}`);
+    parts.push(`↑ ${fmtTokens(normalized.input)}${cachePct}`);
   } else if (showTokens && u?.contextUsed != null && u.contextUsed > 0) {
-    parts.push(`↑ ${fmtK(u.contextUsed)}`);
+    parts.push(`↑ ${fmtTokens(u.contextUsed)}`);
   }
   // 估算值（approx，kimi ACP 不推真实 usage）不展示 token 数——只留用时。
   if (showTokens && !u?.approx) {
-    if (u?.outputTokens != null && u.outputTokens > 0) parts.push(`↓ ${fmtK(u.outputTokens)}`);
+    if (u?.outputTokens != null && u.outputTokens > 0) parts.push(`↓ ${fmtTokens(u.outputTokens)}`);
     // t/s 只按 LLM 实际输出流耗时算（首 token → 末 token，多段求和；
     // 不含首 token 等待 / 网络与接口调用 / 工具执行与审批等待）。
     // 旧消息没有 outputDurationMs 时退回 apiDurationMs / 回合墙钟。
@@ -1651,7 +1651,7 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
           {stats && (
             <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>{stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
               {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
               {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
             </div>
@@ -1742,7 +1742,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
 
       {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
         <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11px] text-ink-faint">
-          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtInt(usage.totalTokens) })}</span>}
+          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtTokens(usage.totalTokens) })}</span>}
           {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
           {usage.durationMs > 0 && <span>{fmtDuration(usage.durationMs)}</span>}
         </div>
@@ -1791,7 +1791,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                     )}
                     {agent.tokens != null && (
                       <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {t('workflowTokens', { n: fmtInt(agent.tokens) })}
+                        {t('workflowTokens', { n: fmtTokens(agent.tokens) })}
                       </span>
                     )}
                     {agent.durationMs != null && (

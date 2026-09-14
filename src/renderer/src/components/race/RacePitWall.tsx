@@ -20,7 +20,9 @@ import type { UnifiedMessage } from '@shared/types';
 
 import { raceRoleKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
+import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
+import { FinishFlag } from './RaceStatusPill';
 import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
@@ -274,7 +276,15 @@ function RacePitChip({
       className={`race-pit-chip ${focusable ? 'race-pit-chip--focusable' : 'cursor-default'}${status === 'running' ? ' race-pit-chip--running' : ''}`}
     >
       <span className="flex min-w-0 items-center gap-1.5">
-        <span className={`race-pit-dot ${STATUS_DOT_CLASS[status]}`} />
+        <span className="flex h-3 w-3 shrink-0 items-center justify-center">
+          {status === 'running' ? (
+            <BrandSpinner size={11} />
+          ) : status === 'done' || status === 'finished' ? (
+            <FinishFlag size={11} className="text-accent" />
+          ) : (
+            <span className={`race-pit-dot ${STATUS_DOT_CLASS[status]}`} />
+          )}
+        </span>
         <span className={`race-pit-badge ${status === 'done' || status === 'finished' ? 'text-accent' : 'text-ink-soft'}`}>
           {roleLabel.slice(-1)}
         </span>
@@ -288,6 +298,7 @@ function RacePitChip({
     </button>
   );
 }
+
 
 /** 阶段计时：live 时每秒走针；回看只读不续跑计时。 */
 function StageElapsed({ since, live }: { since?: number; live: boolean }): JSX.Element | null {

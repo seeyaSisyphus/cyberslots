@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { SessionSummary } from '../rpc/protocol';
 import { pathKey } from '@shared/remote';
+import { baseName } from '@shared/format';
 import { groupSessionsByProject, projectRawKey } from './projectGroups';
 
 type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource'>;
@@ -32,6 +33,15 @@ describe('projectRawKey', () => {
     expect(projectRawKey(work('C:\\wt\\cs-0906-ab12', 'D:\\repo\\alpha'))).toBe('D:\\repo\\alpha');
     expect(projectRawKey(work('C:\\repo\\alpha'))).toBe('C:\\repo\\alpha');
     expect(projectRawKey(chat())).toBe('');
+  });
+});
+
+describe('baseName（@shared/format 真源）', () => {
+  it('磁盘根 / 尾分隔符不落空串（桌面侧栏同名函数的跨端同口径）', () => {
+    expect(baseName('C:\\')).toBe('C:');
+    expect(baseName('C:/')).toBe('C:');
+    expect(baseName('C:\\Users\\me\\proj\\')).toBe('proj');
+    expect(baseName('/')).toBe('/');
   });
 });
 

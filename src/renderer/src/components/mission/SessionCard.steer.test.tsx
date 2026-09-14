@@ -176,4 +176,31 @@ describe('SessionCard 追加指令空间利用率与悬浮胶囊交互契约', (
     // 提示信息浮现
     expect(container.textContent).toContain('已注入运行中任务');
   });
+
+  it('悬浮操作胶囊中止按钮具有明确的停止语义与红色提示，点击调用 cancelSession', async () => {
+    const cancelSessionMock = vi.fn().mockResolvedValue(undefined);
+    useChatStore.setState((s) => ({
+      ...s,
+      cancelSession: cancelSessionMock,
+    }));
+
+    const meta = mockMeta({ status: 'running' });
+    const { container } = await mount(
+      <SessionCard meta={meta} column="running" selected={false} hydrate={true} />
+    );
+
+    // 胶囊内存在中止按钮
+    const stopBtn = container.querySelector('button[aria-label="停止"]');
+    expect(stopBtn).not.toBeNull();
+    // 常态下保持胶囊统一的低调中性色，悬浮时点亮警示红
+    expect(stopBtn?.className).toContain('text-ink-faint');
+    expect(stopBtn?.className).toContain('hover:text-err');
+
+    // 点击中止按钮
+    await act(async () => {
+      stopBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    expect(cancelSessionMock).toHaveBeenCalledWith('s-steer-1');
+  });
 });

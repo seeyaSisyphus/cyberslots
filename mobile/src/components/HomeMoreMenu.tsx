@@ -4,7 +4,7 @@
  */
 import { useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, CalendarClock, CircleGauge, Settings } from 'lucide-react';
+import { Archive, CalendarClock, Settings } from 'lucide-react';
 
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -18,7 +18,6 @@ interface Props {
   archivedCount: number;
   activeCronCount: number;
   onOpenCron: () => void;
-  onOpenUsage: () => void;
 }
 
 export function HomeMoreMenu({
@@ -27,7 +26,6 @@ export function HomeMoreMenu({
   archivedCount,
   activeCronCount,
   onOpenCron,
-  onOpenUsage,
 }: Props): JSX.Element | null {
   const t = useT();
   const { mounted, leaving } = useEnterLeave(open, 160);
@@ -142,26 +140,6 @@ export function HomeMoreMenu({
                 <Ic name="chevR" size={11} />
               </span>
             )}
-          </button>
-
-          {/* 📊 用量与统计 */}
-          <button
-            type="button"
-            onClick={() => {
-              haptics.impact('light');
-              onClose();
-              onOpenUsage();
-            }}
-            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium transition active:scale-[0.98] active:bg-bg-hover"
-            style={{ color: 'var(--ink)' }}
-          >
-            <span className="flex h-5 w-5 shrink-0 items-center justify-center text-ink-faint">
-              <CircleGauge size={15} />
-            </span>
-            <span className="min-w-0 flex-1 truncate">{t('tabUsage')}</span>
-            <span className="shrink-0 text-ink-faint opacity-50">
-              <Ic name="chevR" size={11} />
-            </span>
           </button>
         </div>
       </div>

@@ -41,7 +41,7 @@ export default function EliminateButton({
           setArmed(true);
         }
       }}
-      className={`flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition ${armed
+      className={`flex self-center items-center gap-1 rounded-md border px-1.5 py-0.5 text-[11px] transition ${armed
           ? 'border-err bg-err/10 font-medium text-err'
           : 'border-line text-ink-faint hover:border-err/50 hover:text-err'
         }`}

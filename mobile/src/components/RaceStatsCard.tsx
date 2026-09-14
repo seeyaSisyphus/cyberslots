@@ -6,10 +6,11 @@
  *  展示币种随 settings.displayCurrency / cnyRate 折算（与用量页同口径）；
  *  时长 / token / 费用格式化消费 @shared/format 真源，端内不再自持副本。
  */
-
+import { useEffect, useState } from 'react';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
+import { BrandSpinner } from './BrandSpinner';
 import type { RemoteRaceGroup, RemoteRaceStageStats } from '../rpc/protocol';
 import { fmtCost, fmtDurationPadded, fmtTokens } from '@shared/format';
 
@@ -24,11 +25,24 @@ const STAGE_KEY: Record<(typeof ORDER)[number], MobileMsgKey> = {
   repairing: 'raceStageRepairing',
 };
 
+function useNow(active: boolean): number {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [active]);
+  return now;
+}
+
 export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.Element | null {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const currency = (settings?.displayCurrency ?? 'usd') as 'usd' | 'cny';
   const cnyRate = settings?.cnyRate ?? 7.2;
+  const isLive = race.stage !== 'done' && !race.interrupted;
+  const now = useNow(isLive);
   const stats = race.stats;
   if (!stats) return null;
   const rows = ORDER.flatMap((stage) => {
@@ -36,16 +50,22 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
     return s ? [[stage, s] as const] : [];
   });
   if (rows.length === 0) return null;
+  const liveStage = race.stage !== 'done' ? race.stage : null;
+  const liveElapsed = liveStage && race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
+
   const total = rows.reduce<RemoteRaceStageStats>(
-    (acc, [, s]) => ({
-      durationMs: acc.durationMs + s.durationMs,
-      inputTokens: acc.inputTokens + s.inputTokens,
-      outputTokens: acc.outputTokens + s.outputTokens,
-      costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
-    }),
+    (acc, [stage, s]) => {
+      const isCur = stage === liveStage;
+      const stageDuration = isCur ? s.durationMs + liveElapsed : s.durationMs;
+      return {
+        durationMs: acc.durationMs + stageDuration,
+        inputTokens: acc.inputTokens + s.inputTokens,
+        outputTokens: acc.outputTokens + s.outputTokens,
+        costUsd: (acc.costUsd ?? 0) + (s.costUsd ?? 0),
+      };
+    },
     { durationMs: 0, inputTokens: 0, outputTokens: 0 },
   );
-
   const hasRacerC = Boolean(race.roles.racerC);
 
   return (
@@ -72,9 +92,16 @@ export default function RaceStatsCard({ race }: { race: RemoteRaceGroup }): JSX.
             <span className="truncate font-medium text-ink" style={{ color: 'var(--ink)' }}>
               {stage === 'planning' && hasRacerC ? t('raceStagePlanningThree') : t(STAGE_KEY[stage])}
             </span>
-            <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
-              {fmtDurationPadded(s.durationMs)}
-            </span>
+            {stage === liveStage ? (
+              <span className="flex items-center justify-end gap-1 font-mono text-[10.5px] tabular-nums text-accent whitespace-nowrap">
+                {isLive && <BrandSpinner size={10} />}
+                <span>{liveElapsed > 0 ? fmtDurationPadded(s.durationMs + liveElapsed) : t('racePillRunningShort')}</span>
+              </span>
+            ) : (
+              <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-faint whitespace-nowrap">
+                {fmtDurationPadded(s.durationMs)}
+              </span>
+            )}
             <span className="text-right font-mono text-[10.5px] tabular-nums text-ink-soft whitespace-nowrap">
               {fmtTokens(s.inputTokens)}
             </span>

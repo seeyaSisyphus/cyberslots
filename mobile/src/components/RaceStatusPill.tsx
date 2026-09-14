@@ -12,6 +12,7 @@ import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
+import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
@@ -23,7 +24,7 @@ import type {
 import { fmtElapsedClock } from '@shared/format';
 import { isTerminalStage } from '@shared/race';
 
-export type MobileRaceTone = 'running' | 'attention' | 'error';
+export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
 
 export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
   if (!race) return undefined;
@@ -64,7 +65,7 @@ export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
   if (isTerminalStage(race.stage) && !race.delivered) return 'error';
   if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
-  if (isTerminalStage(race.stage)) return 'attention';
+  if (isTerminalStage(race.stage)) return 'done';
   return 'running';
 }
 
@@ -101,17 +102,15 @@ export function mobileRaceRolesForStage(race: RemoteRaceGroup, stage: RemoteRace
   return [];
 }
 
-/** 成员状态圆点：running 呼吸脉冲 / finished 品牌金 / stopped 琥珀 / waiting 线色。
- *  lane 卡与执行过程抽屉头部共用同一视觉口径。 */
-export function mobileMemberDotStyle(status: 'running' | 'finished' | 'stopped' | 'waiting'): CSSProperties {
+/** 成员状态圆点：stopped 琥珀 / waiting 线色。
+ *  （已冲线 finished 与进行中 running 严禁使用黄色状态圆点，彻底杜绝与应用内未读金点混淆）。 */
+export function mobileMemberDotStyle(status: 'stopped' | 'waiting'): CSSProperties {
   return {
     width: 7,
     height: 7,
     borderRadius: 99,
     flexShrink: 0,
-    background:
-      status === 'running' || status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--line)',
-    animation: status === 'running' ? 'race-pill-pulse 1.2s ease-in-out infinite' : undefined,
+    background: status === 'stopped' ? 'var(--warn)' : 'var(--line)',
   };
 }
 
@@ -169,12 +168,6 @@ export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
 
 const EMPTY_RACES: RemoteRaceGroup[] = [];
 
-/** 四角星芒路径：中心点 + 四个尖角（凹菱形，供星轨行星绕转）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
-
 /** 赛马图标圆片（运行态挂载行星引力星轨公转绕转动效，无独立状态圆点） */
 function RaceHorseOrbitIcon({
   running,
@@ -199,52 +192,13 @@ function RaceHorseOrbitIcon({
     >
       <span className="text-[12px] leading-none select-none">🏇</span>
       {running ? (
-        <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
-            {/* 淡淡的金色引力星轨 */}
-            <circle
-              cx="16"
-              cy="16"
-              r="14"
-              stroke="var(--accent)"
-              strokeWidth="0.75"
-              strokeDasharray="1.5 2.5"
-              opacity="0.35"
-            />
-            {/* 顺时针公转星芒群 */}
-            <g className="engine-orbit-ring" style={{ transformOrigin: '16px 16px' }}>
-              {/* 主星芒 (12点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '0s' }}
-                d={starPath(16, 2, 2.6)}
-                fill="var(--brand-star, #cea54b)"
-              />
-              {/* 次星芒 (4点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '-0.8s' }}
-                d={starPath(28.12, 23, 2.0)}
-                fill="var(--brand-star, #cea54b)"
-              />
-              {/* 伴星芒 (8点) */}
-              <path
-                className="brand-sparkle"
-                style={{ animationDelay: '-0.4s' }}
-                d={starPath(3.88, 23, 1.6)}
-                fill="var(--brand-star, #cea54b)"
-              />
-            </g>
-          </svg>
-        </div>
+        <PlanetOrbit targetSize={24} orbitRadius={14} />
       ) : tone === 'error' ? (
         <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-err ring-1 ring-bg-panel" />
-      ) : interrupted || tone === 'attention' ? (
-        <span
-          className={`absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full ${
-            tone === 'attention' ? 'bg-accent animate-pulse' : 'bg-warn'
-          } ring-1 ring-bg-panel`}
-        />
+      ) : interrupted ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-warn ring-1 ring-bg-panel" />
+      ) : tone === 'attention' ? (
+        <span className="absolute -top-0.5 -right-0.5 h-1.5 w-1.5 rounded-full bg-accent animate-pulse ring-1 ring-bg-panel" />
       ) : null}
     </span>
   );

@@ -465,7 +465,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           {/* 性能指标三维胶囊 */}
           {stats && (
             <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>⚡ {stats.totalTokens.toLocaleString()} tok</span>}
+              {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
               {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
               {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
             </div>
