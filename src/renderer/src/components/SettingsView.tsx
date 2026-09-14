@@ -80,7 +80,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
   general: [
     'language', 'themeMode', 'closeBehavior', 'settingsOpenAtLogin', 'settingsContextMenu', 'settingsZoom',
     'settingsPanelWidth', 'settingsTreeMiniWidth', 'sendKey', 'engineTurnTimeout',
-    'errorRetry', 'codeCollapseThreshold', 'autoCompact', 'contextFallback',
+    'errorRetry', 'codeCollapseThreshold', 'htmlPreviewEnabled', 'htmlPreviewExternalResources', 'autoCompact', 'contextFallback',
     'langZh', 'langEn', 'modeLight', 'modeWhite', 'modeDark', 'modeSystem',
     'closeToTray', 'closeQuit', 'sendEnter', 'sendCtrlEnter',
     'settingsZoomReset', 'settingsWidthReset', 'errorRetryAttempts', 'errorRetryMaxDelay',
@@ -842,6 +842,24 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('codeCollapseThresholdHint')}</p>
+      </Section>
+      <Section title={t('htmlPreviewEnabled')}>
+        <div className="flex items-center justify-between">
+          <Toggle
+            checked={settings.htmlPreviewEnabled !== false}
+            onChange={(htmlPreviewEnabled) => commit({ htmlPreviewEnabled })}
+          />
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('htmlPreviewEnabledHint')}</p>
+      </Section>
+      <Section title={t('htmlPreviewExternalResources')}>
+        <div className="flex items-center justify-between">
+          <Toggle
+            checked={settings.htmlPreviewExternalResources === true}
+            onChange={(htmlPreviewExternalResources) => commit({ htmlPreviewExternalResources })}
+          />
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('htmlPreviewExternalResourcesHint')}</p>
       </Section>
       <Section title={t('autoCompact')}>
         <Segmented
@@ -2971,6 +2989,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   const loadOmpCatalog = useChatStore((s) => s.loadOmpCatalog);
   const loadOpencodeCatalog = useChatStore((s) => s.loadOpencodeCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   const [snap, setSnap] = useState<EngineConfigsSnapshot | null>(null);
   // ↻ 刷新进行中 — 图标按钮 busy 态换 BrandSpinner（完成即停，回到 ↻）。
   const [reloadBusy, setReloadBusy] = useState(false);
@@ -2984,6 +3003,7 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
     const jobs: Promise<unknown>[] = [refreshEngineConfigs(true).then(setSnap)];
     if (forceCatalog && engine === 'omp') jobs.push(loadOmpCatalog(true));
     if (forceCatalog && engine === 'opencode') jobs.push(loadOpencodeCatalog(true));
+    if (forceCatalog && engine === 'dsh') jobs.push(loadDshCatalog(true));
     void Promise.allSettled(jobs).then(() => setReloadBusy(false));
   };
   // 切换引擎子页时重读一次 — 配置文件是磁盘上的活物。
@@ -3067,10 +3087,13 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const t = useT();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
-  const { modelOptions, effortOptions } = useRoleCatalogs(true);
+  const { modelOptions, effortOptions, dshCatalog } = useRoleCatalogs(true);
+  const dshCatalogLoading = useChatStore((s) => s.dshCatalogLoading);
   const def = settings?.engineDefaults?.[engine] ?? {};
   const models = modelOptions(engine);
   const efforts = effortOptions(engine, def.modelId ?? '');
+  // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
+  const dshPending = engine === 'dsh' && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
   const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string }>): void => {
     // 只提交本引擎条目（SettingsStore.set 按引擎合并）：避免用本地快照的整表
     // 覆盖另一端（手机端 RPC settings.update）刚改的其它引擎默认值。
@@ -3106,9 +3129,10 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
           <select
             value={def.modelId ?? ''}
             onChange={(e) => patch({ modelId: e.target.value, effort: '' })}
-            className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
+            disabled={dshPending}
+            className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
           >
-            <option value="">{t('engineDefaultFollow')}</option>
+            <option value="">{dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow')}</option>
             {models.map((m) => (
               <option key={m.value} value={m.value}>
                 {m.label}
@@ -3124,7 +3148,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             disabled={!efforts.length}
             className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
           >
-            <option value="">{t('engineDefaultFollow')}</option>
+            <option value="">{dshPending ? t('dshCatalogLoading') : t('engineDefaultFollow')}</option>
             {efforts.map((e) => (
               <option key={e} value={e}>
                 {effortLabel(e)}

@@ -1,11 +1,13 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
+import type { HtmlPreviewPublishRequest } from '@shared/ipc';
 import { useChatStore } from '../store/chatStore';
+import { translate } from '../i18n';
 import MdPre from './MdCodeBlock';
-import { MdFenceUnclosedContext } from '../mdFence';
+import { MdFenceUnclosedContext, MdStreamingContext } from '../mdFence';
 import type { AppSettings } from '@shared/types';
 
 const roots: Root[] = [];
@@ -134,5 +136,201 @@ describe('桌面端 MdCodeBlock 超长代码折叠契约', () => {
     expect(block).toBeTruthy();
     expect(block?.classList.contains('can-collapse')).toBe(false);
     expect(container.textContent).not.toContain('展开剩余');
+  });
+});
+
+/* ============ HTML 预览分流（MdPre ↔ MdHtmlPreview） ============ */
+
+const HTML_DOC = '<!DOCTYPE html>\n<html lang="zh"><head><meta charset="utf-8"><title>t</title></head><body>\n<h1>hi</h1>\n</body></html>';
+const HTML_FRAGMENT = '<div class="a"><style>.a{color:red}</style><p>hi</p></div>';
+const TSX_SNIPPET = 'export function App(): JSX.Element { return <div className="x">hi</div>; }';
+
+let publishMock: Mock;
+let releaseMock: Mock;
+
+/** jsdom 无 IntersectionObserver：可见性判定立即回 isIntersecting=true。 */
+class VisibleObserver {
+  private readonly cb: (entries: IntersectionObserverEntry[]) => void;
+
+  constructor(cb: (entries: IntersectionObserverEntry[]) => void) {
+    this.cb = cb;
+  }
+
+  observe(): void {
+    this.cb([{ isIntersecting: true } as IntersectionObserverEntry]);
+  }
+
+  unobserve(): void {}
+  disconnect(): void {}
+  takeRecords(): IntersectionObserverEntry[] {
+    return [];
+  }
+}
+
+function htmlPreviewSettings(extra: Partial<AppSettings>): AppSettings {
+  return {
+    language: 'zh',
+    codeCollapseThreshold: 20,
+    htmlPreviewEnabled: true,
+    htmlPreviewExternalResources: false,
+    ...extra,
+  } as unknown as AppSettings;
+}
+
+function previewButton(container: HTMLElement, label: string): HTMLButtonElement | null {
+  return container.querySelector('button[title="' + label + '"]');
+}
+
+/** 首个发布请求（calls[0] 带 noUncheckedIndexedAccess，取不到时由用例断言兜底）。 */
+function firstPublishRequest(): HtmlPreviewPublishRequest {
+  return publishMock.mock.calls[0]?.[0] as HtmlPreviewPublishRequest;
+}
+
+/** 预览卡的发布是异步 promise：挂载后再空转两轮微任务，让状态更新落在 act 内。 */
+async function mountFlushed(ui: React.ReactElement): Promise<{ container: HTMLDivElement; root: Root }> {
+  const mounted = await mount(ui);
+  await act(async () => {
+    await Promise.resolve();
+    await Promise.resolve();
+  });
+  return mounted;
+}
+
+describe('桌面端 MdPre：HTML 围栏预览分流', () => {
+  beforeEach(() => {
+    (globalThis as unknown as { IntersectionObserver: unknown }).IntersectionObserver = VisibleObserver;
+    publishMock = vi.fn().mockResolvedValue({ ok: true, url: 'cs-preview://doc/mdpre-1?r=1', mode: 'final', kind: 'document' });
+    releaseMock = vi.fn().mockResolvedValue(undefined);
+    (window as unknown as { cyberslots: unknown }).cyberslots = {
+      htmlPreviewPublish: publishMock,
+      htmlPreviewRelease: releaseMock,
+      htmlPreviewOpenExternal: vi.fn().mockResolvedValue({ ok: true }),
+      htmlPreviewSave: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    useChatStore.setState({ settings: htmlPreviewSettings({}) });
+  });
+
+  afterEach(async () => {
+    // 本文件首个 describe 的卸载循环是其作用域内的，不外溢到本块；
+    // 未卸载的组件会在下一次 store 变更时产生 out-of-act 重渲染告警。
+    while (roots.length > 0) {
+      const root = roots.pop();
+      if (root) {
+        await act(async () => {
+          root.unmount();
+        });
+      }
+    }
+    delete (globalThis as unknown as { IntersectionObserver?: unknown }).IntersectionObserver;
+  });
+
+  it('lang=html 的完整文档默认渲染预览卡，点源码图标切回代码块', async () => {
+    const { container } = await mountFlushed(
+      <MdPre>
+        <code className="language-html">{HTML_DOC}</code>
+      </MdPre>,
+    );
+
+    expect(container.querySelector('.md-html-preview')).not.toBeNull();
+    expect(container.querySelector('pre')).toBeNull();
+    expect(publishMock).toHaveBeenCalledTimes(1);
+    expect(firstPublishRequest().lang).toBe('html');
+
+    const source = previewButton(container, translate('htmlPreviewShowSource'));
+    expect(source).not.toBeNull();
+    await act(async () => {
+      (source as HTMLButtonElement).click();
+    });
+
+    // 切回源码：预览卡消失、代码块回归（内容原样可见）
+    expect(container.querySelector('.md-html-preview')).toBeNull();
+    expect(container.querySelector('pre')).not.toBeNull();
+    expect(container.textContent).toContain('DOCTYPE');
+    // 代码态又出现「查看预览」入口，可以再切回
+    expect(previewButton(container, translate('htmlPreviewShowPreview'))).not.toBeNull();
+  });
+
+  it('lang=html 的片段默认留在代码块，Eye 图标点开才进预览', async () => {
+    const { container } = await mountFlushed(
+      <MdPre>
+        <code className="language-html">{HTML_FRAGMENT}</code>
+      </MdPre>,
+    );
+
+    expect(container.querySelector('.md-html-preview')).toBeNull();
+    expect(container.querySelector('pre')).not.toBeNull();
+
+    const eye = previewButton(container, translate('htmlPreviewShowPreview'));
+    expect(eye).not.toBeNull();
+    await act(async () => {
+      (eye as HTMLButtonElement).click();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(container.querySelector('.md-html-preview')).not.toBeNull();
+    expect(publishMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('lang=tsx 不出现任何预览入口（不猜模板语言）', async () => {
+    const { container } = await mountFlushed(
+      <MdPre>
+        <code className="language-tsx">{TSX_SNIPPET}</code>
+      </MdPre>,
+    );
+
+    expect(container.querySelector('.md-html-preview')).toBeNull();
+    expect(previewButton(container, translate('htmlPreviewShowPreview'))).toBeNull();
+    expect(previewButton(container, translate('htmlPreviewShowSource'))).toBeNull();
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  it('htmlPreviewEnabled=false 时完整文档也走代码块，零预览 UI、零发布', async () => {
+    useChatStore.setState({ settings: htmlPreviewSettings({ htmlPreviewEnabled: false }) });
+    const { container } = await mountFlushed(
+      <MdPre>
+        <code className="language-html">{HTML_DOC}</code>
+      </MdPre>,
+    );
+
+    expect(container.querySelector('.md-html-preview')).toBeNull();
+    expect(container.querySelector('pre')).not.toBeNull();
+    expect(previewButton(container, translate('htmlPreviewShowPreview'))).toBeNull();
+    expect(publishMock).not.toHaveBeenCalled();
+  });
+
+  it('消息级流式标志（MdStreamingContext）让预览走禁脚本策略', async () => {
+    const { container } = await mountFlushed(
+      <MdStreamingContext.Provider value={true}>
+        <MdPre>
+          <code className="language-html">{HTML_DOC}</code>
+        </MdPre>
+      </MdStreamingContext.Provider>,
+    );
+
+    expect(container.querySelector('.md-html-preview')).not.toBeNull();
+    expect(firstPublishRequest().policy.scripts).toBe('block');
+    expect(container.textContent).toContain(translate('htmlPreviewGenerating'));
+  });
+
+  it('未闭合围栏（伪巨型块）同样按流式处理，且不触发代码折叠', async () => {
+    const longHtml = HTML_DOC + '\n<div>' + 'x'.repeat(200) + '</div>';
+    const { container } = await mountFlushed(
+      <MdFenceUnclosedContext.Provider value={true}>
+        <MdPre>
+          <code className="language-html">{longHtml}</code>
+        </MdPre>
+      </MdFenceUnclosedContext.Provider>,
+    );
+
+    expect(container.querySelector('.md-html-preview')).not.toBeNull();
+    expect(firstPublishRequest().policy.scripts).toBe('block');
+
+    // 切源码后仍禁用自动折叠（未闭合围栏契约不变）
+    const source = previewButton(container, translate('htmlPreviewShowSource'));
+    await act(async () => {
+      (source as HTMLButtonElement).click();
+    });
+    expect(container.querySelector('.md-code-block')?.classList.contains('can-collapse')).toBe(false);
   });
 });

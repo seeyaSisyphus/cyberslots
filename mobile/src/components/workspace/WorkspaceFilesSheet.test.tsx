@@ -203,4 +203,60 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('文件与变更 Tab 按钮持有正确的 rounded-lg 与 padding 样式类名', async () => {
+    const onClose = vi.fn();
+    const meta: SafeSessionMeta = {
+      id: 'session-tab-style',
+      title: '测试会话',
+      engine: 'codex',
+      chatMode: 'work',
+      modelId: 'gpt-4',
+      permissionMode: 'default',
+      planMode: false,
+      pinned: false,
+      status: 'idle',
+      cwd: '/workspace/project',
+      workspaceRoots: ['/workspace/project'],
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+
+    vi.spyOn(client, 'call').mockImplementation(async () => ({}));
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <WorkspaceFilesSheet
+          open={true}
+          sessionId="session-tab-style"
+          meta={meta}
+          refreshKey={1}
+          onClose={onClose}
+        />,
+      );
+    });
+
+    const buttons = Array.from(host.querySelectorAll<HTMLButtonElement>('button'));
+    const fileTab = buttons.find((b) => b.textContent?.trim() === '文件');
+    const changesTab = buttons.find((b) => b.textContent?.includes('变更'));
+
+    expect(fileTab).not.toBeUndefined();
+    expect(fileTab?.className).toContain('rounded-lg');
+    expect(fileTab?.className).toContain('px-3');
+    expect(fileTab?.className).toContain('py-1');
+    expect(fileTab?.className).toContain('text-[12px]');
+
+    expect(changesTab).not.toBeUndefined();
+    expect(changesTab?.className).toContain('rounded-lg');
+    expect(changesTab?.className).toContain('px-3');
+    expect(changesTab?.className).toContain('py-1');
+    expect(changesTab?.className).toContain('text-[12px]');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

@@ -19,6 +19,10 @@
  *
  * 唯一真源：hasUnclosedFence / isFenceOnlyText 已下沉 src/shared/mdFence.ts，
  * 本文件只保留 React context / MdFenceScope 组件壳（纯函数一律从 @shared import）。
+ *
+ * MdStreamingContext 由消息层下发（MessageItem / PlanDocCard 传 streaming）——
+ * HTML 预览卡据此区分「流式半截文档（脚本必禁）」与「收尾（可交互）」，
+ * 组件层拿不到消息级 streaming 标志，只能由消息壳显式注入。
  */
 
 import { createContext, useContext, useMemo, type ReactNode } from 'react';
@@ -26,6 +30,9 @@ import { hasUnclosedFence } from '@shared/mdFence';
 
 /** true = 当前 markdown 源文本存在未闭合围栏（伪巨型代码块的信号）。 */
 export const MdFenceUnclosedContext = createContext(false);
+
+/** true = 当前消息仍在流式生成（消息层下发，比围栏级探测更权威）。 */
+export const MdStreamingContext = createContext(false);
 
 /** MdPre 消费：本次渲染的源文本是否带未闭合围栏。 */
 export function useSourceHasUnclosedFence(): boolean {
@@ -36,7 +43,11 @@ export function useSourceHasUnclosedFence(): boolean {
  * 包住 ReactMarkdown：按源文本计算未闭合围栏并下发。已平衡文本走相同
  * 计算（useMemo 按 text 缓存），结果恒为 false，MdPre 行为零变化。
  */
-export function MdFenceScope({ text, children }: { text: string; children: ReactNode }): JSX.Element {
+export function MdFenceScope({ text, streaming = false, children }: { text: string; streaming?: boolean; children: ReactNode }): JSX.Element {
   const unclosed = useMemo(() => hasUnclosedFence(text), [text]);
-  return <MdFenceUnclosedContext.Provider value={unclosed}>{children}</MdFenceUnclosedContext.Provider>;
+  return (
+    <MdFenceUnclosedContext.Provider value={unclosed}>
+      <MdStreamingContext.Provider value={streaming}>{children}</MdStreamingContext.Provider>
+    </MdFenceUnclosedContext.Provider>
+  );
 }

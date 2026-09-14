@@ -594,6 +594,18 @@ export default function SettingsPage(): JSX.Element {
                     onCommit={(codeCollapseThreshold) => commit({ codeCollapseThreshold })}
                   />
                 </SettingRow>
+                <SettingRow label={t('htmlPreviewEnabled')} hint={t('htmlPreviewEnabledHint')}>
+                  <Toggle
+                    checked={settings.htmlPreviewEnabled !== false}
+                    onChange={(v) => commit({ htmlPreviewEnabled: v })}
+                  />
+                </SettingRow>
+                <SettingRow label={t('htmlPreviewExternalResources')} hint={t('htmlPreviewExternalResourcesHint')}>
+                  <Toggle
+                    checked={settings.htmlPreviewExternalResources === true}
+                    onChange={(v) => commit({ htmlPreviewExternalResources: v })}
+                  />
+                </SettingRow>
               </SettingGroup>
             </Section>
 

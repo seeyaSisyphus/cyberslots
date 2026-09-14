@@ -3,14 +3,50 @@
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PublicSettings } from '../rpc/protocol';
 
 import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
 import { useRemoteStore } from '../store/remoteStore';
-import { useI18nStore } from '../i18n';
+import { useI18nStore, translate, type MobileMsgKey } from '../i18n';
 
+/** i18n key -> 当前语言文案（key 未落地时 translate 回退为 key 本身，断言两端同源）。 */
+function label(key: string): string {
+  return translate(key as MobileMsgKey);
+}
+
+type IOCallback = IntersectionObserverCallback;
+
+class MockIntersectionObserver {
+  static instances: MockIntersectionObserver[] = [];
+  readonly root: Element | null = null;
+  readonly rootMargin = '400px';
+  readonly thresholds: readonly number[] = [];
+  private readonly cb: IOCallback;
+  constructor(cb: IOCallback) {
+    this.cb = cb;
+    MockIntersectionObserver.instances.push(this);
+  }
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+  takeRecords(): IntersectionObserverEntry[] {
+    return [];
+  }
+  fire(isIntersecting: boolean): void {
+    this.cb([{ isIntersecting } as IntersectionObserverEntry], this as unknown as IntersectionObserver);
+  }
+}
+
+// 沙箱探测（htmlPreviewSandbox）真实实现要等 800ms 超时（jsdom 不执行 srcdoc 沙箱
+// 脚本），且整页只探一次：单测直接钉死结果 —— 预览卡片只按「沙箱是否被强制」
+// 这一位决定收尾文档是否放行作者脚本。
+const probeState = vi.hoisted(() => ({ result: true }));
+vi.mock('./htmlPreviewSandbox', () => ({
+  SANDBOX_PROBE_SOURCE: 'cs-sandbox-probe',
+  probeSandboxEnforced: () => Promise.resolve(probeState.result),
+}));
 describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
   beforeEach(() => {
     useI18nStore.setState({ locale: 'zh' });
@@ -178,6 +214,141 @@ describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
     });
     // 同一代码块实例在流式期已首帧冻结，流式结束不突然折叠。
     expect(host.querySelector('.md-code-block')?.classList.contains('can-collapse')).toBe(false);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+});
+
+describe('MdCodeBlock HTML 预览集成（手机端）', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    MockIntersectionObserver.instances = [];
+    vi.stubGlobal('IntersectionObserver', MockIntersectionObserver);
+    probeState.result = true;
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 20 } as unknown as PublicSettings });
+  });
+
+  it('完整 html 文档默认进预览：无 pre / 有 iframe，图标按钮一键切回源码', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const doc = '<!doctype html><html><body><h1>Hi</h1></body></html>';
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={'```html\n' + doc + '\n```'}>
+          <MdPre>
+            <code className="language-html">{doc}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+    await act(async () => {
+      MockIntersectionObserver.instances.at(-1)?.fire(true);
+    });
+
+    expect(host.querySelector('pre')).toBeNull();
+    const frame = host.querySelector('iframe');
+    expect(frame).toBeTruthy();
+    expect(frame?.getAttribute('sandbox')).toBe('allow-scripts');
+
+    const toSource = host.querySelector(
+      'button[aria-label="' + label('htmlPreviewShowSource') + '"]',
+    ) as HTMLButtonElement | null;
+    expect(toSource).toBeTruthy();
+    await act(async () => {
+      toSource?.click();
+    });
+
+    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('pre')?.textContent).toContain('Hi');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('html 片段默认仍是代码块，头部 Eye 图标按钮一键切预览', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const frag = '<div class="card">hi</div>';
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={'```html\n' + frag + '\n```'}>
+          <MdPre>
+            <code className="language-html">{frag}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    expect(host.querySelector('pre')).toBeTruthy();
+    expect(host.querySelector('iframe')).toBeNull();
+
+    const eye = host.querySelector(
+      'button[aria-label="' + label('htmlPreviewShowPreview') + '"]',
+    ) as HTMLButtonElement | null;
+    expect(eye).toBeTruthy();
+    await act(async () => {
+      eye?.click();
+    });
+    await act(async () => {
+      MockIntersectionObserver.instances.at(-1)?.fire(true);
+    });
+
+    expect(host.querySelector('iframe')).toBeTruthy();
+    expect(host.querySelector('pre')).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('tsx 等非 html 语言不出现预览入口', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const code = '<div className="x">hi</div>';
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={'```tsx\n' + code + '\n```'}>
+          <MdPre>
+            <code className="language-tsx">{code}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    expect(host.querySelector('pre')).toBeTruthy();
+    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('button[aria-label="' + label('htmlPreviewShowPreview') + '"]')).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('设置关闭 htmlPreviewEnabled 后完整文档也只出代码块', async () => {
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 20, htmlPreviewEnabled: false } as unknown as PublicSettings });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const doc = '<!doctype html><html><body><h1>Hi</h1></body></html>';
+
+    await act(async () => {
+      root.render(
+        <MdFenceScope text={'```html\n' + doc + '\n```'}>
+          <MdPre>
+            <code className="language-html">{doc}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+
+    expect(host.querySelector('iframe')).toBeNull();
+    expect(host.querySelector('pre')?.textContent).toContain('Hi');
+    expect(host.querySelector('button[aria-label="' + label('htmlPreviewShowPreview') + '"]')).toBeNull();
 
     await act(async () => root.unmount());
     host.remove();

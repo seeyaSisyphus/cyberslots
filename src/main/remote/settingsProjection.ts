@@ -423,6 +423,8 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     mobileTheme: s.remote?.mobileTheme ?? 'dark',
     mobileLanguage: s.remote?.mobileLanguage ?? 'zh',
     codeCollapseThreshold: s.codeCollapseThreshold ?? 20,
+    htmlPreviewEnabled: s.htmlPreviewEnabled ?? true,
+    htmlPreviewExternalResources: s.htmlPreviewExternalResources ?? false,
     errorRetry: { enabled: s.errorRetry.enabled, maxAttempts: s.errorRetry.maxAttempts },
     workspaceAutoTrust: s.workspaceAutoTrust,
     terminalScrollback: s.terminalScrollback,

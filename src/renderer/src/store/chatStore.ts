@@ -326,6 +326,8 @@ interface ChatState {
   loadOmpCatalog(force?: boolean): Promise<void>;
   /** dsh 模型目录（懒加载 — 主进程读 DSH host 配置归一化，无凭据时为空目录）。 */
   dshCatalog: DshCatalog | null;
+  /** dsh 目录拉取在途标记（源码树形态 dsh web 冷启动可达十几秒 — UI 据此显「读取中」）。 */
+  dshCatalogLoading: boolean;
   loadDshCatalog(force?: boolean): Promise<void>;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败）— 齿轮小黄点
    *  与设置页诊断卡的数据源；null = 尚未拉取。 */
@@ -793,9 +795,6 @@ async function withIpcTimeout<T>(p: Promise<T>, label: string, ms: number = SESS
 /** loadOmpCatalog 的 in-flight 标记（模块级，不入 store）。 */
 let ompCatalogLoading = false;
 
-/** loadDshCatalog 的 in-flight 标记（模块级，不入 store）。 */
-let dshCatalogLoading = false;
-
 /** refreshEngineConfigs 的 in-flight 去重（并发调用汇合到同一次 IPC）。 */
 let engineConfigsRefresh: Promise<EngineConfigsSnapshot> | null = null;
 /** 选择器展开触发的懒刷新节流 — 展开重读的意图是「改完 catalog 无需重启
@@ -1186,6 +1185,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   opencodeCatalog: null,
   ompCatalog: null,
   dshCatalog: null,
+  dshCatalogLoading: false,
   engineAvailability: null,
   openerAvailability: null,
   agySwitchFor: null,
@@ -1240,17 +1240,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
   },
 
-  /** 懒加载 dsh 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
+  /** 懒加载 dsh 模型目录（in-flight 去重）。失败/空目录不短路下次调用 —— 撞上
+   *  dsh web 启动窗口（源码树形态冷启动十几秒）会拿到 error/空结果，必须允许
+   *  后续调用重试自愈，否则本窗口内目录永久为空（设置页下拉只剩「跟随默认」）。 */
   async loadDshCatalog(force) {
-    if (!force && (get().dshCatalog || dshCatalogLoading)) return;
-    dshCatalogLoading = true;
+    const cur = get().dshCatalog;
+    if (!force && ((cur != null && !cur.error && cur.models.length > 0) || get().dshCatalogLoading)) return;
+    set({ dshCatalogLoading: true });
     try {
       const catalog = await window.cyberslots.dshCatalogGet(force);
       set({ dshCatalog: catalog });
     } catch (err) {
       set({ dshCatalog: { models: [], error: err instanceof Error ? err.message : String(err) } });
     } finally {
-      dshCatalogLoading = false;
+      set({ dshCatalogLoading: false });
     }
   },
 

@@ -4,7 +4,7 @@
  * 手机端设置跨端补齐回归（本次「手机端设置做全」新增项）：
  * - 通用：错误自动重试（无人值守跑任务）/ 费用显示币种与汇率；
  * - 权限：未信任目录自动信任；
- * - 上下文：代码折叠行数、满窗降切规则增删改；
+ * - 上下文：代码折叠行数、满窗降切规则增删改、HTML 实时预览两个开关；
  * - 工具：终端滚动历史。
  * 断言落在 settings.update 的实际 patch 上（这些字段必须真的发给桌面）。
  */
@@ -62,6 +62,8 @@ function baseSettings(): never {
     mobileTheme: 'dark',
     mobileLanguage: 'zh',
     codeCollapseThreshold: 20,
+    htmlPreviewEnabled: true,
+    htmlPreviewExternalResources: false,
     fullLoadRttMs: 200,
     errorRetry: { enabled: false, maxAttempts: 3 },
     workspaceAutoTrust: false,
@@ -194,6 +196,16 @@ describe('SettingsPage 跨端设置补齐', () => {
     await blur(toInput as HTMLInputElement);
     const calls = updateSettings.mock.calls.map((c) => JSON.stringify(c[0]));
     expect(calls.some((c) => c.includes('"contextFallbackRules":[{"match":"k3 256k","to":"k3"}]'))).toBe(true);
+  });
+
+  it('HTML 预览：总开关与外部资源默认开关都真的发出 patch', async () => {
+    await openCategory('上下文');
+    // 默认开启：点一下就关闭
+    await click(toggleFor('HTML 实时预览'));
+    expect(updateSettings).toHaveBeenLastCalledWith({ htmlPreviewEnabled: false });
+    // 默认阻止：点一下就允许
+    await click(toggleFor('预览默认允许外部资源'));
+    expect(updateSettings).toHaveBeenLastCalledWith({ htmlPreviewExternalResources: true });
   });
 
   it('工具：终端滚动历史开关发出 patch', async () => {

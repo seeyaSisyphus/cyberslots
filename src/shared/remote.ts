@@ -913,6 +913,10 @@ export interface PublicSettings {
     fullLoadRttMs?: number;
   /** AI 回答中代码块自动折叠行数阈值（0 = 不折叠；默认 20）。 */
   codeCollapseThreshold?: number;
+  /** HTML 实时预览总开关（桌面 SSOT 投影；缺省 true）。 */
+  htmlPreviewEnabled?: boolean;
+  /** 预览默认允许外部资源（https）与联网（缺省 false，只放行 https）。 */
+  htmlPreviewExternalResources?: boolean;
   /** 语音转文字（STT / Voice Input）公开设置。 */
   stt?: PublicSTTSettings;
   /** 远程画面观测/接管公开投影（口令本体与 hash 永不下发，只给 pinSet 布尔）。 */
