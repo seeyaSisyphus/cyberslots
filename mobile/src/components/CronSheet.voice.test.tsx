@@ -28,7 +28,9 @@ const mockStart = vi.fn((_sessionId: string, cb: STTClientCallbacks) => {
   return Promise.resolve();
 });
 const mockStop = vi.fn(() => {
+  const cb = latestCallbacks;
   latestCallbacks = null;
+  cb?.onStopped?.();
 });
 const mockAbort = vi.fn(() => {
   latestCallbacks = null;

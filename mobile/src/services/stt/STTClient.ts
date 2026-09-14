@@ -17,10 +17,13 @@ import { AudioCapture } from './AudioCapture';
 
 export interface STTClientCallbacks {
   onReady?: () => void;
-  onInterim?: (text: string) => void;
+  /** interim 跳字；sliceType 透传服务端分句类型（0=分句开始 1=分句进行中），供上层做未结算分句保护。 */
+  onInterim?: (text: string, sliceType?: number) => void;
   onFinal?: (text: string) => void;
   onError?: (err: Error) => void;
   onVolume?: (level: number) => void;
+  /** stop() 的收尾冲刷窗口结束（收到 final=1 / 连接关闭 / 兜底超时），上层据此结算文本落框。 */
+  onStopped?: () => void;
 }
 
 /** 连接超时：签名申请 15s / WebSocket 握手 10s。 */
@@ -66,6 +69,12 @@ export class STTClient {
   private isRunning = false;
   private isConnected = false;
   private connectTimer: number | null = null;
+  /** stop() 收尾冲刷定时器：必须跟踪并在 cleanup/start 时取消——否则旧定时器
+   *  会在 600ms 内重开的新会话中段触发 cleanup()，静默杀死新录音（关 WS/停采集）。 */
+  private stopTimer: number | null = null;
+  /** stop() 收尾冲刷在途标记：cleanup() 据此向组件派发 onStopped 结算信号。 */
+  private stopFlushPending = false;
+  private callbacks: STTClientCallbacks | null = null;
   private sessionId = '';
   private voiceId = '';
 
@@ -77,6 +86,7 @@ export class STTClient {
     this.isRunning = true;
     this.isConnected = false;
     this.sessionId = sessionId;
+    this.callbacks = callbacks;
 
     // 1. 等 RPC 就绪（签名申请要走桌面，瞬时断线先等重连）
     try {
@@ -250,11 +260,13 @@ export class STTClient {
             }
 
             const res = payload.result;
-            if (res && typeof res.voice_text_str === 'string' && res.voice_text_str.length > 0) {
+            if (res && typeof res.voice_text_str === 'string') {
               if (res.slice_type === 2) {
-                callbacks.onFinal?.(res.voice_text_str);
+                if (res.voice_text_str.length > 0) callbacks.onFinal?.(res.voice_text_str);
               } else {
-                callbacks.onInterim?.(res.voice_text_str);
+                // slice_type=0（新分句开始）即使文本为空也必须派发：上层据此把上一分句
+                // 未收到 final 的 interim 提升结算，防止整句被新分句替换蒸发。
+                callbacks.onInterim?.(res.voice_text_str, res.slice_type ?? 1);
               }
             }
 
@@ -329,9 +341,12 @@ export class STTClient {
       }
     }
 
-    // 停止采集，但给 600ms 窗口接收最后的转写文本
+    // 停止采集，但给 600ms 窗口接收最后的转写文本（服务端会回冲当前分句的稳态结果）
+    this.stopFlushPending = true;
     this.capture.stop();
-    setTimeout(() => {
+    if (this.stopTimer !== null) clearTimeout(this.stopTimer);
+    this.stopTimer = window.setTimeout(() => {
+      this.stopTimer = null;
       this.cleanup();
     }, 600);
   }
@@ -342,6 +357,14 @@ export class STTClient {
   }
 
   private cleanup(): void {
+    if (this.stopTimer !== null) {
+      clearTimeout(this.stopTimer);
+      this.stopTimer = null;
+    }
+    // stop() 收尾冲刷结束：抢在状态清空前通知组件结算（onStopped 只发一次，
+    // final=1 / onclose / 600ms 兜底任一路径先到即触发）。
+    const flushCompleted = this.stopFlushPending;
+    this.stopFlushPending = false;
     this.isRunning = false;
     this.isConnected = false;
     if (this.connectTimer !== null) {
@@ -358,6 +381,13 @@ export class STTClient {
         // 忽略
       }
       this.ws = null;
+    }
+    if (flushCompleted) {
+      try {
+        this.callbacks?.onStopped?.();
+      } catch {
+        // 组件结算异常不影响连接清理
+      }
     }
   }
 }

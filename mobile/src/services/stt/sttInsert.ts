@@ -29,6 +29,15 @@ function isAlphaNum(ch?: string): boolean {
   return /[a-zA-Z0-9]/.test(ch);
 }
 
+/** 分句去重比对键：去首尾空白与两端句读标点，用于「interim 提升结算 vs 服务端迟到 final」
+ *  的同句判重——final 常带句末标点而 interim 不带，逐字比较会漏判导致重复插入。 */
+export function sentenceDedupeKey(text: string): string {
+  return text
+    .trim()
+    .replace(/^[。，！？；：、,.!?;:'"“”‘’…—~·\s]+/u, '')
+    .replace(/[。，！？；：、,.!?;:'"“”‘’…—~·\s]+$/u, '');
+}
+
 /**
  * 将语音识别结果插入到 base 文本的光标或选区处。
  *

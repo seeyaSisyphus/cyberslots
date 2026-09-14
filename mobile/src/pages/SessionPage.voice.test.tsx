@@ -21,13 +21,18 @@ class ResizeObserverStub {
 Element.prototype.scrollTo = (): void => undefined;
 
 let latestCallbacks: STTClientCallbacks | null = null;
+/** true 时 mockStop 不自动结束冲刷窗口，由测试手动驱动迟到的 onFinal/onStopped。 */
+let stopHoldWindow = false;
 const mockStart = vi.fn((_sessionId: string, cb: STTClientCallbacks) => {
   latestCallbacks = cb;
   cb.onReady?.();
   return Promise.resolve();
 });
 const mockStop = vi.fn(() => {
+  if (stopHoldWindow) return; // 保持收尾冲刷窗口打开
+  const cb = latestCallbacks;
   latestCallbacks = null;
+  cb?.onStopped?.();
 });
 const mockAbort = vi.fn(() => {
   latestCallbacks = null;
@@ -128,6 +133,7 @@ describe('SessionPage 语音输入交互', () => {
     mockStop.mockClear();
     mockAbort.mockClear();
     latestCallbacks = null;
+    stopHoldWindow = false;
   });
 
   afterEach(() => {
@@ -433,6 +439,220 @@ describe('SessionPage 语音输入交互', () => {
       // 验证选中的 "错误" 被精准替换为 "美丽"
       expect(textarea.value).toBe('你好美丽世界');
     } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('收尾冲刷窗口内迟到的 final 一并结算落框，句尾不丢字', async () => {
+    seedSession('s-voice-flush');
+    stopHoldWindow = true; // 保持冲刷窗口打开，手动驱动迟到的服务端回冲
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-flush" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      const micButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      )!;
+      await act(async () => {
+        micButton.click();
+      });
+
+      await act(async () => {
+        latestCallbacks?.onInterim?.('帮我写一个', 1);
+      });
+      expect(textarea.value).toBe('');
+
+      // 点击停止：进入收尾冲刷窗口，文本暂不落框但也不封 epoch
+      const stopButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '点击停止录音',
+      )!;
+      await act(async () => {
+        stopButton.click();
+      });
+      expect(mockStop).toHaveBeenCalled();
+
+      // 服务端在冲刷窗口内回冲当前分句的稳态结果（含 interim 未覆盖的句尾）
+      await act(async () => {
+        latestCallbacks?.onFinal?.('帮我写一个函数。');
+      });
+      // 冲刷结束：一次性结算
+      await act(async () => {
+        latestCallbacks?.onStopped?.();
+      });
+
+      expect(textarea.value).toBe('帮我写一个函数。');
+    } finally {
+      stopHoldWindow = false;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('新分句开始但未收到上一分句 final 时提升结算，整句不蒸发', async () => {
+    seedSession('s-voice-promote');
+    stopHoldWindow = true;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-promote" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      const micButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      )!;
+      await act(async () => {
+        micButton.click();
+      });
+
+      // 第一句只有 interim，final（slice_type=2）因网络/服务端原因从未到达；
+      // 第二句以 slice_type=0 开始 —— 旧实现这里会直接替换 interim 吞掉第一句
+      await act(async () => {
+        latestCallbacks?.onInterim?.('第一句话', 1);
+      });
+      await act(async () => {
+        latestCallbacks?.onInterim?.('第二句话开始了', 0);
+      });
+
+      const stopButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '点击停止录音',
+      )!;
+      await act(async () => {
+        stopButton.click();
+      });
+      await act(async () => {
+        latestCallbacks?.onStopped?.();
+      });
+
+      expect(textarea.value).toBe('第一句话 第二句话开始了');
+    } finally {
+      stopHoldWindow = false;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('提升结算后服务端迟到的同句 final 被去重，不产生双份文本', async () => {
+    seedSession('s-voice-dedupe');
+    stopHoldWindow = true;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-dedupe" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      const micButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '语音输入',
+      )!;
+      await act(async () => {
+        micButton.click();
+      });
+
+      await act(async () => {
+        latestCallbacks?.onInterim?.('第一句话', 1);
+      });
+      // 新分句开始 → 「第一句话」被提升结算
+      await act(async () => {
+        latestCallbacks?.onInterim?.('第二句', 0);
+      });
+      // 服务端迟到的 final 此时才到（带句末标点）——必须去重而非再追加一份
+      await act(async () => {
+        latestCallbacks?.onFinal?.('第一句话。');
+      });
+
+      const stopButton = Array.from(document.querySelectorAll('button')).find(
+        (b) => b.getAttribute('aria-label') === '点击停止录音',
+      )!;
+      await act(async () => {
+        stopButton.click();
+      });
+      await act(async () => {
+        latestCallbacks?.onStopped?.();
+      });
+
+      expect(textarea.value).toBe('第一句话 第二句');
+    } finally {
+      stopHoldWindow = false;
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('收尾冲刷窗口内立即重开录音：上一轮文本先同步结算落框，互不丢失', async () => {
+    seedSession('s-voice-restart');
+    stopHoldWindow = true;
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-voice-restart" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      const findByLabel = (label: string): HTMLButtonElement =>
+        Array.from(document.querySelectorAll('button')).find(
+          (b) => b.getAttribute('aria-label') === label,
+        )! as HTMLButtonElement;
+
+      // 第一轮录音
+      await act(async () => {
+        findByLabel('语音输入').click();
+      });
+      await act(async () => {
+        latestCallbacks?.onFinal?.('第一轮内容');
+      });
+      // 停止（冲刷窗口保持打开，模拟服务端回冲未到）
+      await act(async () => {
+        findByLabel('点击停止录音').click();
+      });
+      expect(textarea.value).toBe(''); // 尚未结算
+
+      // 冲刷中再点红色按钮 = 立即结算落框
+      await act(async () => {
+        findByLabel('点击停止录音').click();
+      });
+      expect(textarea.value).toBe('第一轮内容');
+
+      // 按钮已回到麦克风态，用户立即重开第二轮录音
+      await act(async () => {
+        findByLabel('语音输入').click();
+      });
+      expect(mockStart).toHaveBeenCalledTimes(2);
+
+      // 第二轮录音正常识别并结算
+      await act(async () => {
+        latestCallbacks?.onInterim?.('第二轮', 1);
+      });
+      await act(async () => {
+        findByLabel('点击停止录音').click();
+      });
+      await act(async () => {
+        latestCallbacks?.onStopped?.();
+      });
+
+      expect(textarea.value).toBe('第一轮内容 第二轮');
+    } finally {
+      stopHoldWindow = false;
       await act(async () => root.unmount());
       host.remove();
     }
