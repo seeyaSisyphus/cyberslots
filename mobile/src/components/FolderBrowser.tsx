@@ -66,6 +66,7 @@ export function FolderBrowser({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [cart, setCart] = useState<Map<string, { name: string; path: string }>>(() => new Map());
+  const [selectedDir, setSelectedDir] = useState<{ name: string; path: string } | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [viewMode, setViewMode] = useState<FolderViewMode>(readSavedView);
   const [sortMode, setSortMode] = useState<FolderSortMode>(readSavedSort);
@@ -77,8 +78,8 @@ export function FolderBrowser({
 
   const atRoots = listing != null && listing.path === '';
   const canPick = listing != null && !atRoots && !loading;
+  const canConfirm = multi ? (cart.size > 0 || canPick) : (selectedDir != null || canPick);
   const canGoUp = listing != null && !atRoots && Boolean(listing.parent);
-
   // 系统返回键拦截：
   // 1. 购物车展开时优先收起购物车
   // 2. 在子目录中时返回上一级目录
@@ -95,6 +96,7 @@ export function FolderBrowser({
   const load = useCallback((p?: string): void => {
     setLoading(true);
     setError('');
+    setSelectedDir(null);
     client
       .call<RemoteFsListing>('fs.browse', p === undefined ? {} : { path: p })
       .then(setListing)
@@ -109,6 +111,7 @@ export function FolderBrowser({
   useEffect(() => {
     if (open) {
       setCart(new Map());
+      setSelectedDir(null);
       setCartOpen(false);
       setSortOpen(false);
       setViewMode(readSavedView());
@@ -159,6 +162,11 @@ export function FolderBrowser({
     });
   };
 
+  const toggleRadio = (dir: { name: string; path: string }, e?: React.MouseEvent): void => {
+    e?.stopPropagation();
+    haptics.selection();
+    setSelectedDir((prev) => (prev?.path === dir.path ? null : dir));
+  };
   const removeFromCart = (path: string, e?: React.MouseEvent): void => {
     e?.stopPropagation();
     haptics.selection();
@@ -179,6 +187,8 @@ export function FolderBrowser({
     if (multi && cart.size > 0) {
       const all = Array.from(cart.values()).map((item) => item.path);
       onPick(all[0]!, all);
+    } else if (!multi && selectedDir != null) {
+      onPick(selectedDir.path, [selectedDir.path]);
     } else if (canPick) {
       onPick(listing!.path, [listing!.path]);
     }
@@ -382,48 +392,67 @@ export function FolderBrowser({
                 {viewMode === 'grid' ? (
                   <div className="grid grid-cols-2 gap-2.5 p-1">
                     {sortedDirs.map((d) => {
-                      const isSelected = cart.has(d.path);
-                      return (
-                        <div
-                          key={d.path}
-                          className={`group relative flex min-h-[58px] items-center rounded-2xl border p-2.5 transition ${
-                            multi && isSelected
-                              ? 'border-accent/40 bg-accent/10 shadow-sm'
-                              : 'border-line/40 bg-bg-panel/40 hover:bg-bg-panel/80 active:bg-bg-panel active:scale-[0.98]'
-                          }`}
+                    const isSelected = multi ? cart.has(d.path) : selectedDir?.path === d.path;
+                    return (
+                      <div
+                        key={d.path}
+                        className={`group relative flex min-h-[58px] items-center rounded-2xl border p-2.5 transition ${
+                          isSelected
+                            ? 'border-accent/40 bg-accent/10 shadow-sm'
+                            : 'border-line/40 bg-bg-panel/40 hover:bg-bg-panel/80 active:bg-bg-panel active:scale-[0.98]'
+                        }`}
+                      >
+                        {/* 勾选 / 单选按钮（大图标模式） */}
+                        <button
+                          type="button"
+                          onClick={(e) => (multi ? toggleSelect(d, e) : toggleRadio(d, e))}
+                          aria-label={
+                            multi
+                              ? isSelected
+                                ? `取消勾选 ${d.name}`
+                                : `勾选 ${d.name}`
+                              : isSelected
+                                ? `取消选择 ${d.name}`
+                                : `选择 ${d.name}`
+                          }
+                          className="absolute right-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-full transition active:scale-90"
                         >
-                          {multi && (
-                            <button
-                              type="button"
-                              onClick={(e) => toggleSelect(d, e)}
-                              aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                              className="absolute right-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-full transition active:scale-90"
-                            >
-                              <span
-                                className={`flex size-[17px] shrink-0 items-center justify-center rounded-full border transition-all ${
-                                  isSelected
-                                    ? 'border-accent bg-accent text-bg shadow-sm'
-                                    : 'border-line/80 bg-bg/90'
-                                }`}
-                              >
-                                {isSelected && <Check size={10} strokeWidth={3} />}
-                              </span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={loading}
-                            onClick={() => load(d.path)}
-                            className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
-                          >
-                            <div
-                              className={`flex size-10 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
-                                multi && isSelected ? 'bg-accent/15 text-accent' : 'bg-bg-panel text-ink-soft'
+                          {multi ? (
+                            <span
+                              className={`flex size-[17px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent text-bg shadow-sm'
+                                  : 'border-line/80 bg-bg/90'
                               }`}
                             >
-                              <Folder size={20} strokeWidth={1.6} />
-                            </div>
-                            <div className="min-w-0 flex-1 pr-1">
+                              {isSelected && <Check size={10} strokeWidth={3} />}
+                            </span>
+                          ) : (
+                            <span
+                              className={`flex size-[17px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent/20'
+                                  : 'border-line/80 bg-bg/90'
+                              }`}
+                            >
+                              {isSelected && <span className="size-1.5 rounded-full bg-accent shadow-sm" />}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loading}
+                          onClick={() => load(d.path)}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+                        >
+                          <div
+                            className={`flex size-10 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
+                              isSelected ? 'bg-accent/15 text-accent' : 'bg-bg-panel text-ink-soft'
+                            }`}
+                          >
+                            <Folder size={20} strokeWidth={1.6} />
+                          </div>
+                          <div className="min-w-0 flex-1 pr-1">
                               <div className="truncate text-[12.5px] font-medium leading-snug text-ink" title={d.name}>
                                 {d.name}
                               </div>
@@ -439,49 +468,66 @@ export function FolderBrowser({
                 ) : (
                   <div className="space-y-1.5">
                     {sortedDirs.map((d) => {
-                      const isSelected = cart.has(d.path);
+                      const isSelected = multi ? cart.has(d.path) : selectedDir?.path === d.path;
                       return (
-                        <div
-                          key={d.path}
-                          className={`group flex items-center rounded-2xl border transition ${
-                            multi && isSelected
-                              ? 'border-accent/40 bg-accent/10 shadow-sm'
-                              : 'border-transparent hover:bg-bg-panel/50 active:bg-bg-panel/80'
-                          }`}
+                      <div
+                        key={d.path}
+                        className={`group flex items-center rounded-2xl border transition ${
+                          isSelected
+                            ? 'border-accent/40 bg-accent/10 shadow-sm'
+                            : 'border-transparent hover:bg-bg-panel/50 active:bg-bg-panel/80'
+                        }`}
+                      >
+                        {/* 勾选 / 单选按钮（详细信息模式） */}
+                        <button
+                          type="button"
+                          onClick={(e) => (multi ? toggleSelect(d, e) : toggleRadio(d, e))}
+                          aria-label={
+                            multi
+                              ? isSelected
+                                ? `取消勾选 ${d.name}`
+                                : `勾选 ${d.name}`
+                              : isSelected
+                                ? `取消选择 ${d.name}`
+                                : `选择 ${d.name}`
+                          }
+                          className="flex h-12 w-10 shrink-0 items-center justify-center pl-2"
                         >
-                          {multi && (
-                            <button
-                              type="button"
-                              onClick={(e) => toggleSelect(d, e)}
-                              aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                              className="flex h-12 w-10 shrink-0 items-center justify-center pl-2"
-                            >
-                              <span
-                                className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
-                                  isSelected
-                                    ? 'border-accent bg-accent text-bg shadow-sm'
-                                    : 'border-line/90 bg-bg-panel/40'
-                                }`}
-                              >
-                                {isSelected && <Check size={11} strokeWidth={3} />}
-                              </span>
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={loading}
-                            onClick={() => load(d.path)}
-                            className={`flex min-h-[52px] min-w-0 flex-1 items-center gap-3 py-2 pr-3 text-left transition active:scale-[0.99] ${
-                              multi ? 'pl-1' : 'pl-3'
-                            }`}
-                          >
-                            <div
-                              className={`flex size-9 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
-                                multi && isSelected ? 'bg-accent/15 text-accent' : 'bg-bg-panel text-ink-soft'
+                          {multi ? (
+                            <span
+                              className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent text-bg shadow-sm'
+                                  : 'border-line/90 bg-bg-panel/40'
                               }`}
                             >
-                              <Folder size={18} strokeWidth={1.6} />
-                            </div>
+                              {isSelected && <Check size={11} strokeWidth={3} />}
+                            </span>
+                          ) : (
+                            <span
+                              className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent/20'
+                                  : 'border-line/90 bg-bg-panel/40'
+                              }`}
+                            >
+                              {isSelected && <span className="size-2 rounded-full bg-accent shadow-sm" />}
+                            </span>
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={loading}
+                          onClick={() => load(d.path)}
+                          className="flex min-h-[52px] min-w-0 flex-1 items-center gap-3 py-2 pr-3 text-left transition active:scale-[0.99] pl-1"
+                        >
+                          <div
+                            className={`flex size-9 shrink-0 items-center justify-center rounded-xl transition-transform group-hover:scale-105 ${
+                              isSelected ? 'bg-accent/15 text-accent' : 'bg-bg-panel text-ink-soft'
+                            }`}
+                          >
+                            <Folder size={18} strokeWidth={1.6} />
+                          </div>
                             <div className="min-w-0 flex-1">
                               <div className="truncate text-[13.5px] font-medium text-ink">
                                 {d.name}
@@ -578,7 +624,9 @@ export function FolderBrowser({
             <>
               <div className="flex min-w-0 flex-1 items-center gap-2 truncate">
                 <div className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-bg-panel text-ink-soft">
-                  {atRoots ? (
+                  {selectedDir ? (
+                    <Folder size={13} className="text-accent" />
+                  ) : atRoots ? (
                     <HardDrive size={13} />
                   ) : (
                     <Folder size={13} />
@@ -586,18 +634,24 @@ export function FolderBrowser({
                 </div>
                 <span
                   className="truncate font-mono text-[11px] text-ink-soft"
-                  title={listing?.path}
+                  title={selectedDir?.path || listing?.path}
                 >
-                  {canPick ? listing!.path : '点击进入文件夹后选择'}
+                  {selectedDir ? (
+                    <span className="font-medium text-accent">已选: {selectedDir.name}</span>
+                  ) : canPick ? (
+                    listing!.path
+                  ) : (
+                    '点击进入文件夹后选择'
+                  )}
                 </span>
               </div>
               <button
                 type="button"
-                disabled={!canPick}
+                disabled={!canConfirm}
                 onClick={handleConfirm}
                 className="shrink-0 rounded-xl bg-accent px-5 py-2 text-[12.5px] font-medium text-white shadow-sm transition active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-40"
               >
-                选择此文件夹
+                {selectedDir ? `选择 "${selectedDir.name}"` : '选择此文件夹'}
               </button>
             </>
           )}

@@ -320,6 +320,43 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
 
     expect(onPick).toHaveBeenCalledWith('C:\\Projects', ['C:\\Projects']);
   });
+  it('multi=false 模式下支持直接点击 Radio 单选子文件夹并确认，无需进入该文件夹', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue(cListing);
+
+    const onPick = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowser open={true} multi={false} onClose={vi.fn()} onPick={onPick} />);
+    });
+
+    // 找到 frontend 的单选 Radio 按钮（aria-label="选择 frontend"）
+    const frontendRadio = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '选择 frontend',
+    );
+    expect(frontendRadio).toBeDefined();
+
+    // 点击该 Radio 选中 frontend
+    await act(async () => {
+      frontendRadio?.click();
+    });
+
+    // 底部路径胶囊变为已选状态，按钮文案变为「选择 "frontend"」
+    expect(document.body.textContent).toContain('选择 "frontend"');
+    expect(document.body.textContent).toContain('已选: frontend');
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选择 "frontend"'),
+    );
+    expect(confirmBtn).toBeDefined();
+
+    await act(async () => {
+      confirmBtn?.click();
+    });
+
+    // 确认交付 frontend 路径
+    expect(onPick).toHaveBeenCalledWith('C:\\Projects\\frontend', ['C:\\Projects\\frontend']);
+  });
 
   it('支持切换大图标视图与排序方式，并记忆到 localStorage', async () => {
     vi.spyOn(client, 'call').mockResolvedValue(cListing);
