@@ -47,6 +47,7 @@ import {
   fitWidthScale,
   midpoint,
   pinchUpdate,
+  topAlignedTransform,
   wheelScale,
   zoomAround,
   type ZoomPoint,
@@ -91,20 +92,10 @@ function clampContentH(value: number): number {
 }
 
 /**
- * 顶部对齐位姿（横向居中 + 纵向把内容顶边贴住舞台顶边）。
- *
- * 符号红线（真实 Chromium 用本案同一套 DOM/CSS 实测钉死，勿凭直觉改）：本画布把
- * transform.y 原样喂给 `translate(x px, y px)`（向下为正），因此「长文档显示开头」
- * = 内容整体下移 = **y = +溢出/2**；y = 0 是垂直居中（旧 bug：一打开就停在文档
- * 中段），y = -溢出/2 反而落在文档末尾。@shared/zoomPan 的 topAlignedTransform 目前
- * 给的是 -溢出/2（与它自己的注释相反），shared 侧修正后本函数可换成该调用。
+ * 顶部对齐位姿统一由 @shared/zoomPan.topAlignedTransform 提供（与手机端同一实现）。
+ * 符号红线（真实 Chromium 实测钉死）：本画布把 y 原样喂给 translate(向下为正)，
+ * 「长文档显示开头」= 内容整体下移 = y = +溢出/2；y = 0 是垂直居中（旧 bug）。
  */
-function topAlignedPose(view: ZoomSize, content: ZoomSize, scale: number): ZoomTransform {
-  const resolved = clampScale(scale);
-  const overflowY = Math.max(0, (content.height * resolved - view.height) / 2);
-  return clampTransform({ scale: resolved, x: 0, y: overflowY }, view, content);
-}
-
 export default function HtmlPreviewZoom({
   url,
   title,
@@ -192,7 +183,7 @@ export default function HtmlPreviewZoom({
   // 用户动过（pan / pinch / 滚轮 / 双击 / 缩放按钮）之后只做夹紧，绝不抢回位姿。
   useEffect(() => {
     if (!userMovedRef.current) {
-      commitTransform(topAlignedPose(view, content, fitWidthScale(view, content)));
+      commitTransform(topAlignedTransform(view, content, fitWidthScale(view, content)));
       return;
     }
     const cur = transformRef.current;
@@ -250,14 +241,14 @@ export default function HtmlPreviewZoom({
   const fitWidth = useCallback((): void => {
     userMovedRef.current = true;
     setMode('gesture');
-    commitTransform(topAlignedPose(view, content, fitWidthScale(view, content)));
+    commitTransform(topAlignedTransform(view, content, fitWidthScale(view, content)));
   }, [commitTransform, view, content]);
 
   /** 重置到 1×（原始尺寸）+ 顶边对齐（长文档回到开头）。 */
   const reset = useCallback((): void => {
     userMovedRef.current = true;
     setMode('gesture');
-    commitTransform(topAlignedPose(view, content, 1));
+    commitTransform(topAlignedTransform(view, content, 1));
   }, [commitTransform, view, content]);
 
   /** 双击：1× ⇄ doubleTap（放大锚点 = 落点）；回到 1× 时同步回到文档开头。 */
@@ -267,7 +258,7 @@ export default function HtmlPreviewZoom({
       const cur = transformRef.current;
       const next =
         cur.scale > 1 + ONE_X_EPSILON
-          ? topAlignedPose(view, content, 1)
+          ? topAlignedTransform(view, content, 1)
           : zoomAround(cur, ZOOM_LIMITS.doubleTap, point);
       commitTransform(clampNow(next));
     },
@@ -389,7 +380,7 @@ export default function HtmlPreviewZoom({
     setMode(toGesture ? 'gesture' : 'interact');
     // 回到手势画布：用户没动过就重新顶部对齐（此刻高度可能已变），动过则保留其位姿。
     if (toGesture && !userMovedRef.current) {
-      commitTransform(topAlignedPose(view, content, fitWidthScale(view, content)));
+      commitTransform(topAlignedTransform(view, content, fitWidthScale(view, content)));
     }
   };
 

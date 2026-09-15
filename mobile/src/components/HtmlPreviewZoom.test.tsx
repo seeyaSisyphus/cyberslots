@@ -248,6 +248,8 @@ describe('HtmlPreviewZoom 放大查看弹窗', () => {
       el.dispatchEvent(new MouseEvent('dblclick', { bubbles: true, clientX: 200, clientY: 300 }));
     });
     expect(percent()).toBe(100);
+    // 回到 1× 时同样顶部对齐（长文档不该跳回中段）
+    expect(transformOf().y).toBe(+((DEFAULT_CONTENT_H - STAGE_H) / 2));
     await m.unmount();
   });
 

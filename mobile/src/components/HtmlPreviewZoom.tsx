@@ -255,12 +255,15 @@ export default function HtmlPreviewZoom({
     (point: ZoomPoint): void => {
       userMovedRef.current = true;
       const cur = transformRef.current;
+      // 放大态双击 → 回到 1× 且**顶部对齐**（长文档不该跳回中段，与桌面端同款）
       const next =
-        cur.scale > 1 + ONE_X_EPSILON ? IDENTITY : zoomAround(cur, ZOOM_LIMITS.doubleTap, point);
+        cur.scale > 1 + ONE_X_EPSILON
+          ? topAlignedTransform(view, content, 1)
+          : zoomAround(cur, ZOOM_LIMITS.doubleTap, point);
       commitTransform(clampNow(next));
       haptics.impact('light');
     },
-    [commitTransform, clampNow],
+    [commitTransform, clampNow, view, content],
   );
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
