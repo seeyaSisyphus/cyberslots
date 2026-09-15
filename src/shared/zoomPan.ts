@@ -212,3 +212,22 @@ export function midpoint(a: ZoomPoint, b: ZoomPoint): ZoomPoint {
   if (!isFinitePoint(a) || !isFinitePoint(b)) return { x: 0, y: 0 };
   return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
 }
+
+/**
+ * 顶部对齐（打开弹窗 / 适应宽度 / 重置时的初始位姿）：横向居中，纵向把内容
+ * **顶边贴住舞台顶边**（长文档一打开就看到开头，而不是被垂直居中到中段）。
+ * 内容比舞台矮时纵向本就无处可滚，等价居中（y = 0）。
+ */
+export function topAlignedTransform(
+  view: ZoomSize,
+  content: ZoomSize,
+  scale?: number,
+  limits?: ZoomLimits,
+): ZoomTransform {
+  const resolved = clampScale(scale === undefined ? fitWidthScale(view, content) : scale, limits);
+  const overflowY = Math.max(0, (content.height * resolved - view.height) / 2);
+  // 注意符号：本画布的 y 是**内容中心相对舞台中心的向下平移量**（不是 scrollTop）。
+  // 长文档要看到开头，必须把内容整体**下移** → y = +溢出/2（顶边正好贴舞台顶边）；
+  // 取负值会把内容再往上推 溢出/2，看到的是文档末尾。
+  return clampTransform({ scale: resolved, x: 0, y: overflowY }, view, content, limits);
+}

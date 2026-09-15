@@ -2,14 +2,20 @@
  * HtmlPreviewZoom — HTML 预览卡的放大查看弹窗（桌面端）。
  *
  * 交互契约（手势模式 / 交互模式二分，顶栏 Hand ⇄ MousePointerClick 切换）：
- * - 手势模式（默认：文档无作者脚本）：舞台接管指针 → 拖动平移、滚轮缩放、双击
- *   在 1× ⇄ ZOOM_LIMITS.doubleTap 之间切换；iframe \`pointer-events: none\`，
- *   模型产出的页面收不到任何输入。
- * - 交互模式（文档含脚本）：iframe 收回指针（按钮/链接可用），舞台不再拦截拖动
- *   与滚轮；工具条缩放仍可用，避免与应用内滚动/页面自身手势打架。
+ * - 手势模式（默认：文档无作者脚本）：画布 = 整篇文档高度（runtime 真实高度），
+ *   舞台接管指针 → 拖动平移、普通滚轮滚动（Ctrl/⌘ + 滚轮缩放）、双击在 1× ⇄
+ *   ZOOM_LIMITS.doubleTap 之间切换；iframe `pointer-events: none`，模型产出的
+ *   页面收不到任何输入。
+ * - 交互模式（文档含脚本）：iframe 收回指针，帧按「舞台尺寸」渲染且不套画布变换 ——
+ *   帧内保留浏览器原生滚动（长文档一弹开就能滚，而不是被撑成整篇高度后无处可滚）；
+ *   该模式不接管拖动与滚轮，缩放类按钮点击即自动切回手势模式。
+ *
+ * 位姿契约：打开瞬间（以及用户尚未动手时的高度晚到 / 窗口缩放 / 转屏）恒为顶部对齐
+ * （横向居中 + 内容顶边贴舞台顶边）→ 长文档先看到开头；用户动过之后再变只夹紧，
+ * 绝不抢回位姿。
  *
  * 几何真源是 @shared/zoomPan（与移动端同一实现，两端不漂移）：内容中心 = 舞台
- * 中心，渲染 = 居中定位 + \`transform: translate(x px, y px) scale(s)\` +
+ * 中心，渲染 = 居中定位 + `transform: translate(x px, y px) scale(s)` +
  * transform-origin: center；每次变更都过 clampTransform，保证「不拖出空隙」。
  *
  * 安全：iframe 恒 \`sandbox="allow-scripts"\`（绝无 allow-same-origin）、
@@ -84,6 +90,21 @@ function clampContentH(value: number): number {
   return Math.round(Math.max(MIN_CONTENT_H, Math.min(MAX_CONTENT_H, value)));
 }
 
+/**
+ * 顶部对齐位姿（横向居中 + 纵向把内容顶边贴住舞台顶边）。
+ *
+ * 符号红线（真实 Chromium 用本案同一套 DOM/CSS 实测钉死，勿凭直觉改）：本画布把
+ * transform.y 原样喂给 `translate(x px, y px)`（向下为正），因此「长文档显示开头」
+ * = 内容整体下移 = **y = +溢出/2**；y = 0 是垂直居中（旧 bug：一打开就停在文档
+ * 中段），y = -溢出/2 反而落在文档末尾。@shared/zoomPan 的 topAlignedTransform 目前
+ * 给的是 -溢出/2（与它自己的注释相反），shared 侧修正后本函数可换成该调用。
+ */
+function topAlignedPose(view: ZoomSize, content: ZoomSize, scale: number): ZoomTransform {
+  const resolved = clampScale(scale);
+  const overflowY = Math.max(0, (content.height * resolved - view.height) / 2);
+  return clampTransform({ scale: resolved, x: 0, y: overflowY }, view, content);
+}
+
 export default function HtmlPreviewZoom({
   url,
   title,
@@ -111,7 +132,11 @@ export default function HtmlPreviewZoom({
   const pointersRef = useRef<Map<number, ZoomPoint>>(new Map());
   /** 捏合基准：起始变换 + 起始锚点/间距。 */
   const pinchRef = useRef<{ base: ZoomTransform; anchor: ZoomPoint; distance: number } | null>(null);
-  const didFitRef = useRef(false);
+  /**
+   * 用户是否亲手调过位姿（pan / pinch / 滚轮 / 双击 / 缩放按钮）。
+   * 未动过 → view/content 一变就重算顶部对齐；动过 → 只夹紧，绝不抢回位姿。
+   */
+  const userMovedRef = useRef(false);
 
   const gestureEnabled = mode === 'gesture';
   const view = useMemo<ZoomSize>(
@@ -125,6 +150,9 @@ export default function HtmlPreviewZoom({
     () => ({ width: view.width, height: clampContentH(contentH) }),
     [view.width, contentH],
   );
+  /** 画布尺寸：手势模式 = 整篇文档（runtime 真实高度，可平移/缩放）；交互模式 =
+   *  舞台尺寸（帧内保留浏览器原生滚动，长文档不再「撑满后无处可滚」）。 */
+  const canvasSize: ZoomSize = gestureEnabled ? content : view;
 
   const commitTransform = useCallback((next: ZoomTransform): void => {
     transformRef.current = next;
@@ -158,16 +186,15 @@ export default function HtmlPreviewZoom({
     return () => observer.disconnect();
   }, []);
 
-  // 初始变换：适应宽度（只在舞台测到真实尺寸后落一次，之后不打扰用户的手动缩放）。
+  // 打开瞬间 + 用户尚未动手期间：位姿恒为顶部对齐（适应宽度 + 顶边贴舞台顶边）。
+  // 依赖 view/content → runtime 真实高度晚到（800px 占位 → 3000px）、窗口缩放、转屏
+  // 都会重算，长文档不会被垂直居中到中段。
+  // 用户动过（pan / pinch / 滚轮 / 双击 / 缩放按钮）之后只做夹紧，绝不抢回位姿。
   useEffect(() => {
-    if (didFitRef.current) return;
-    if (stage.width <= 0 || stage.height <= 0) return;
-    didFitRef.current = true;
-    commitTransform(clampNow({ scale: clampScale(fitWidthScale(view, content)), x: 0, y: 0 }));
-  }, [stage.width, stage.height, view, content, commitTransform, clampNow]);
-
-  // 舞台/内容尺寸变化（窗口缩放、文档长高）后把现有变换夹回合法区间。
-  useEffect(() => {
+    if (!userMovedRef.current) {
+      commitTransform(topAlignedPose(view, content, fitWidthScale(view, content)));
+      return;
+    }
     const cur = transformRef.current;
     const next = clampTransform(cur, view, content);
     if (next.scale !== cur.scale || next.x !== cur.x || next.y !== cur.y) commitTransform(next);
@@ -208,44 +235,62 @@ export default function HtmlPreviewZoom({
     [view.width, view.height],
   );
 
-  /** 工具条缩放：锚点 = 舞台中心。 */
+  /** 工具条缩放：锚点 = 舞台中心；交互模式下先自动切回手势模式（点完必有反应）。 */
   const zoomBy = useCallback(
     (factor: number): void => {
+      userMovedRef.current = true;
+      setMode('gesture');
       const cur = transformRef.current;
       commitTransform(clampNow(zoomAround(cur, cur.scale * factor, CENTER)));
     },
     [commitTransform, clampNow],
   );
 
-  /** 适应宽度：内容宽度恰好铺满舞台，平移归零。 */
+  /** 适应宽度：内容宽度恰好铺满舞台 + 顶边对齐（不是垂直居中）。 */
   const fitWidth = useCallback((): void => {
-    commitTransform(clampNow({ scale: clampScale(fitWidthScale(view, content)), x: 0, y: 0 }));
-  }, [commitTransform, clampNow, view, content]);
+    userMovedRef.current = true;
+    setMode('gesture');
+    commitTransform(topAlignedPose(view, content, fitWidthScale(view, content)));
+  }, [commitTransform, view, content]);
 
-  /** 重置到 1×（原始尺寸）。 */
+  /** 重置到 1×（原始尺寸）+ 顶边对齐（长文档回到开头）。 */
   const reset = useCallback((): void => {
-    commitTransform(clampNow({ ...IDENTITY }));
-  }, [commitTransform, clampNow]);
+    userMovedRef.current = true;
+    setMode('gesture');
+    commitTransform(topAlignedPose(view, content, 1));
+  }, [commitTransform, view, content]);
 
-  /** 双击：1× ⇄ doubleTap（锚点 = 落点），放大态一键回 1×。 */
+  /** 双击：1× ⇄ doubleTap（放大锚点 = 落点）；回到 1× 时同步回到文档开头。 */
   const toggleZoomAt = useCallback(
     (point: ZoomPoint): void => {
+      userMovedRef.current = true;
       const cur = transformRef.current;
-      const next = cur.scale > 1 + ONE_X_EPSILON ? IDENTITY : zoomAround(cur, ZOOM_LIMITS.doubleTap, point);
+      const next =
+        cur.scale > 1 + ONE_X_EPSILON
+          ? topAlignedPose(view, content, 1)
+          : zoomAround(cur, ZOOM_LIMITS.doubleTap, point);
       commitTransform(clampNow(next));
     },
-    [commitTransform, clampNow],
+    [commitTransform, clampNow, view, content],
   );
 
-  // 滚轮缩放：手抓一下才能 preventDefault（否则浏览器把 Ctrl+滚轮吃掉当整页缩放）。
-  // 交互模式下不接管，让页面自己处理滚动。
+  // 滚轮语义对齐浏览器（仅手势模式；交互模式不接管，交给帧内原生滚动）：
+  // - 普通滚轮 = 平移/滚动，向下滚看到下文；
+  // - Ctrl/⌘ + 滚轮 = 以指针为锚点缩放（触控板双指捏合在 Chromium 里就是它）。
+  // 两者都要 preventDefault：必须手抓 + passive:false，否则浏览器会把 Ctrl+滚轮当
+  // 整页缩放、普通滚轮把舞台滚走。
   useEffect(() => {
     const el = stageRef.current;
     if (!el || !gestureEnabled) return;
     const onWheel = (event: WheelEvent): void => {
       event.preventDefault();
+      userMovedRef.current = true;
       const cur = transformRef.current;
-      commitTransform(clampNow(zoomAround(cur, wheelScale(cur.scale, event.deltaY), toStagePoint(event))));
+      if (event.ctrlKey || event.metaKey) {
+        commitTransform(clampNow(zoomAround(cur, wheelScale(cur.scale, event.deltaY), toStagePoint(event))));
+        return;
+      }
+      commitTransform(clampNow(applyPan(cur, -event.deltaX, -event.deltaY)));
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
@@ -297,6 +342,7 @@ export default function HtmlPreviewZoom({
         };
         return;
       }
+      userMovedRef.current = true;
       commitTransform(
         clampNow(
           pinchUpdate(
@@ -312,6 +358,7 @@ export default function HtmlPreviewZoom({
     const dx = next.x - prev.x;
     const dy = next.y - prev.y;
     if (dx === 0 && dy === 0) return;
+    userMovedRef.current = true;
     commitTransform(clampNow(applyPan(transformRef.current, dx, dy)));
   };
 
@@ -338,7 +385,12 @@ export default function HtmlPreviewZoom({
 
   const toggleMode = (): void => {
     resetPointers();
-    setMode((prev) => (prev === 'gesture' ? 'interact' : 'gesture'));
+    const toGesture = !gestureEnabled;
+    setMode(toGesture ? 'gesture' : 'interact');
+    // 回到手势画布：用户没动过就重新顶部对齐（此刻高度可能已变），动过则保留其位姿。
+    if (toGesture && !userMovedRef.current) {
+      commitTransform(topAlignedPose(view, content, fitWidthScale(view, content)));
+    }
   };
 
   const runAction = (action?: () => void): void => {
@@ -356,7 +408,8 @@ export default function HtmlPreviewZoom({
 
   const iconBtn =
     'flex shrink-0 items-center justify-center rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink';
-  const percent = Math.round(transform.scale * 100);
+  /** 交互模式不缩放（帧内原生滚动），百分比恒 100%。 */
+  const percent = gestureEnabled ? Math.round(transform.scale * 100) : 100;
 
   const overlay = (
     <div
@@ -463,14 +516,17 @@ export default function HtmlPreviewZoom({
           <div
             className="md-html-preview-zoom-content absolute left-1/2 top-1/2"
             style={{
-              width: content.width,
-              height: content.height,
+              width: canvasSize.width,
+              height: canvasSize.height,
               // 居中契约（与手机端同款）：left/top:50% 把左上角钉在舞台中心，
               // 必须再回退半个内容尺寸，内容中心才真正落在舞台中心（缺这两行
               // 会把画面整体推向右下 1/2 尺寸，平移边界也随之偏移）。
-              marginLeft: -Math.round(content.width / 2),
-              marginTop: -Math.round(content.height / 2),
-              transform: 'translate(' + transform.x + 'px, ' + transform.y + 'px) scale(' + transform.scale + ')',
+              marginLeft: -Math.round(canvasSize.width / 2),
+              marginTop: -Math.round(canvasSize.height / 2),
+              // 交互模式不套画布变换（帧 = 舞台尺寸，帧内原生滚动）；手势模式才套。
+              transform: gestureEnabled
+                ? 'translate(' + transform.x + 'px, ' + transform.y + 'px) scale(' + transform.scale + ')'
+                : 'none',
               transformOrigin: 'center',
             }}
           >
@@ -482,7 +538,7 @@ export default function HtmlPreviewZoom({
               sandbox="allow-scripts"
               referrerPolicy="no-referrer"
               allow=""
-              style={{ width: content.width, height: content.height }}
+              style={{ width: canvasSize.width, height: canvasSize.height }}
             />
           </div>
         </div>

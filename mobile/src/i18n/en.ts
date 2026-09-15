@@ -316,7 +316,7 @@ export const en: MobileTranslations = {
   htmlPreviewZoomReset: 'Reset zoom',
   htmlPreviewGestureMode: 'Gesture mode',
   htmlPreviewInteractMode: 'Interact mode',
-  htmlPreviewGestureHint: 'Drag to pan · pinch or wheel to zoom · double-tap to reset; switch to Interact to click the page',
+  htmlPreviewGestureHint: 'Drag to pan · wheel scrolls · Ctrl/Cmd+wheel or pinch to zoom · double-tap to reset; switch to Interact to click the page and scroll natively',
   htmlPreviewTapToZoom: 'Tap to enlarge',
 
   // Sidechat

@@ -20,6 +20,8 @@ const DOC =
 
 const STAGE_W = 400;
 const STAGE_H = 600;
+/** 组件里 runtime 首帧占位高度（与实现同口径）：手势模式画布从它起始。 */
+const DEFAULT_CONTENT_H = 800;
 
 /** ResizeObserver 桩：observe 时立刻回调一次；组件读不到真实 rect 时保留视口兜底尺寸。 */
 class MockResizeObserver {
@@ -181,7 +183,8 @@ describe('HtmlPreviewZoom 放大查看弹窗', () => {
     await act(async () => button('htmlPreviewZoomIn').click());
     await act(async () => button('htmlPreviewZoomReset').click());
     expect(percent()).toBe(100);
-    expect(transformOf()).toEqual({ x: 0, y: 0, scale: 1 });
+    // 重置 = 100% + 顶部对齐（长文档回到开头，而不是被垂直居中到中段）
+    expect(transformOf()).toEqual({ x: 0, y: +((DEFAULT_CONTENT_H - STAGE_H) / 2), scale: 1 });
     await m.unmount();
   });
 
@@ -284,24 +287,30 @@ describe('HtmlPreviewZoom 放大查看弹窗', () => {
     await m.unmount();
   });
 
-  it('交互模式：iframe 接指针、舞台不拦截也不平移', async () => {
+  it('交互模式：iframe = 舞台尺寸 + 恒等位姿（原生滚动），舞台不拦截不平移', async () => {
     const m = await mount({ interactiveDoc: true });
     const frame = m.frame() as HTMLIFrameElement;
     expect(frame.style.pointerEvents).toBe('auto');
+    expect(frame.style.width).toBe(STAGE_W + 'px');
     expect(stage().style.touchAction).toBe('auto');
+    // iframe 缩成舞台尺寸 → 帧内自成一屏可原生滚动（撑成整页高度时帧内无滚动区）
+    expect(frame.style.height).toBe(STAGE_H + 'px');
+    expect(canvas().style.transform).toBe('none');
+    expect(percent()).toBe(100);
 
-    const before = transformOf();
     const el = stage();
     await act(async () => {
       el.dispatchEvent(ptr('pointerdown', 1, 200, 300));
       el.dispatchEvent(ptr('pointermove', 1, 260, 340));
       el.dispatchEvent(ptr('pointerup', 1, 260, 340));
     });
-    expect(transformOf()).toEqual(before);
+    expect(percent()).toBe(100);
+    expect(canvas().style.transform).toBe('none');
 
-    // 交互模式下工具条仍可用
+    // 交互模式下点工具条 → 自动切回手势模式（整页画布）并生效
     await act(async () => button('htmlPreviewZoomIn').click());
     expect(percent()).toBeGreaterThan(100);
+    expect(frame.style.height).toBe(DEFAULT_CONTENT_H + 'px');
     await m.unmount();
   });
 
@@ -313,5 +322,123 @@ describe('HtmlPreviewZoom 放大查看弹窗', () => {
     expect((m.frame() as HTMLIFrameElement).style.pointerEvents).toBe('none');
     expect(stage().style.touchAction).toBe('none');
     await m.unmount();
+  });
+
+  it('初始顶部对齐：长文档打开即停在开头（不垂直居中到中段）', async () => {
+    const m = await mount();
+    const frame = m.frame() as HTMLIFrameElement;
+    await act(async () => {
+      postFromFrame(frame, { source: 'cs-preview', type: 'height', height: 3000 });
+    });
+    const cur = transformOf();
+    expect(cur.scale).toBe(1);
+    // y = +溢出/2：把内容整体下移，顶边才贴住舞台顶边（取负会看到文档末尾）
+    expect(cur.y).toBe(+((3000 * cur.scale - STAGE_H) / 2));
+    expect(cur.y).not.toBe(0);
+    // 不变量：舞台高/2 + y - 画布高/2 === 0 ⇔ 内容顶边 == 舞台顶边
+    expect(STAGE_H / 2 + cur.y - Number((canvas().style.height || '0px').replace('px', '')) / 2).toBe(0);
+    await m.unmount();
+  });
+
+  it('占位高度即顶部对齐；真实高度晚到（800 → 3000）且未交互时重算', async () => {
+    const m = await mount();
+    const frame = m.frame() as HTMLIFrameElement;
+    expect(transformOf().y).toBe(+((DEFAULT_CONTENT_H - STAGE_H) / 2));
+    await act(async () => {
+      postFromFrame(frame, { source: 'cs-preview', type: 'height', height: 3000 });
+    });
+    expect(transformOf().y).toBe(+((3000 - STAGE_H) / 2));
+    await m.unmount();
+  });
+
+  it('手势模式画布 = 文档真实高度（含 height 消息更新）', async () => {
+    const m = await mount();
+    const frame = m.frame() as HTMLIFrameElement;
+    expect(frame.style.height).toBe(DEFAULT_CONTENT_H + 'px');
+    await act(async () => {
+      postFromFrame(frame, { source: 'cs-preview', type: 'height', height: 2400 });
+    });
+    expect(frame.style.height).toBe('2400px');
+    await m.unmount();
+  });
+
+  it('用户拖动过之后高度消息只夹紧，不强制回顶部', async () => {
+    const m = await mount();
+    const frame = m.frame() as HTMLIFrameElement;
+    await act(async () => {
+      postFromFrame(frame, { source: 'cs-preview', type: 'height', height: 3000 });
+    });
+    const topAligned = +((3000 - STAGE_H) / 2);
+    expect(transformOf().y).toBe(topAligned);
+
+    // 顶边已经在夹紧边界上：只能往上拖（向下拖会被 clamp 顶回 0 位移）
+    const el = stage();
+    await act(async () => {
+      el.dispatchEvent(ptr('pointerdown', 1, 200, 500));
+      el.dispatchEvent(ptr('pointermove', 1, 200, 300));
+      el.dispatchEvent(ptr('pointerup', 1, 200, 300));
+    });
+    const moved = transformOf().y;
+    expect(moved).toBeLessThan(topAligned);
+
+    await act(async () => {
+      postFromFrame(frame, { source: 'cs-preview', type: 'height', height: 6000 });
+    });
+    expect(transformOf().y).toBe(moved);
+    await m.unmount();
+  });
+
+  it('适应宽度与重置缩放都落回顶部对齐（不是垂直居中）', async () => {
+    const m = await mount();
+    const frame = m.frame() as HTMLIFrameElement;
+    await act(async () => {
+      postFromFrame(frame, { source: 'cs-preview', type: 'height', height: 3000 });
+    });
+    const topAligned = { x: 0, y: +((3000 - STAGE_H) / 2), scale: 1 };
+    await act(async () => button('htmlPreviewZoomIn').click());
+    await act(async () => button('htmlPreviewZoomReset').click());
+    expect(transformOf()).toEqual(topAligned);
+    await act(async () => button('htmlPreviewZoomIn').click());
+    await act(async () => button('htmlPreviewZoomFit').click());
+    expect(transformOf()).toEqual(topAligned);
+    await m.unmount();
+  });
+
+  it('交互模式点缩放按钮自动切回手势模式且位姿在夹紧区间内', async () => {
+    const m = await mount({ interactiveDoc: true });
+    const frame = m.frame() as HTMLIFrameElement;
+    expect(canvas().style.transform).toBe('none');
+    await act(async () => button('htmlPreviewZoomIn').click());
+    expect(percent()).toBeGreaterThan(100);
+    expect(frame.style.height).toBe(DEFAULT_CONTENT_H + 'px');
+    const cur = transformOf();
+    expect(cur.scale).toBeGreaterThan(1);
+    const limitY = (DEFAULT_CONTENT_H * cur.scale - STAGE_H) / 2;
+    expect(Math.abs(cur.y)).toBeLessThanOrEqual(limitY + 1e-9);
+    await m.unmount();
+  });
+
+  it('交互 → 手势：未交互过重新顶部对齐，交互过保留原变换', async () => {
+    const a = await mount({ interactiveDoc: true });
+    const frameA = a.frame() as HTMLIFrameElement;
+    await act(async () => {
+      postFromFrame(frameA, { source: 'cs-preview', type: 'height', height: 3000 });
+    });
+    await act(async () => button('htmlPreviewInteractMode').click());
+    expect(transformOf().y).toBe(+((3000 - STAGE_H) / 2));
+    await a.unmount();
+
+    const b = await mount();
+    const frameB = b.frame() as HTMLIFrameElement;
+    await act(async () => {
+      postFromFrame(frameB, { source: 'cs-preview', type: 'height', height: 3000 });
+    });
+    await act(async () => button('htmlPreviewZoomIn').click());
+    const before = transformOf();
+    expect(before.scale).toBeGreaterThan(1);
+    await act(async () => button('htmlPreviewGestureMode').click());
+    await act(async () => button('htmlPreviewInteractMode').click());
+    expect(transformOf()).toEqual(before);
+    await b.unmount();
   });
 });

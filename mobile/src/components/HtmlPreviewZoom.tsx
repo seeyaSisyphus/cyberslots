@@ -7,15 +7,23 @@
  * event.source === iframe.contentWindow + data.source === 'cs-preview' 双重校验（与卡片同口径）。
  *
  * 两种模式：
- *  - 手势模式（文档无作者脚本时的默认）：舞台接管指针 —— 单指/鼠标拖动平移、双指
- *    捏合缩放（夹住时同步平移）、双击 1x ⇄ ZOOM_LIMITS.doubleTap；iframe 自身
- *    pointer-events:none（否则帧内会吃掉指针）。
- *  - 交互模式（文档含作者脚本时的默认）：iframe 直接收指针（按钮/链接可用），舞台
- *    不拦截不平移；缩放工具条仍生效，锚点 = 舞台中心。
+ *  - 手势模式（文档无作者脚本时的默认）：整页画布（width = 舞台宽、height = 文档真实
+ *    高度）+ transform 位姿，舞台接管指针 —— 单指/鼠标拖动平移、双指捏合缩放（夹住时
+ *    同步平移）、双击 1x ⇄ ZOOM_LIMITS.doubleTap；iframe 自身 pointer-events:none
+ *    （否则帧内会吃掉指针）。
+ *  - 交互模式（文档含作者脚本时的默认）：iframe 缩成舞台尺寸且不套 transform —— 单指
+ *    上下滑就是帧内原生滚动（若把 iframe 撑成整页高度，帧内不存在滚动区、舞台又不接管
+ *    手势，长文档会完全滚不动），按钮/链接直接可点；工具条缩放按钮点击即自动切回手势
+ *    模式再执行，避免「点了没反应」。
  *
  * 几何真源是 @shared/zoomPan（与桌面端同一实现）：内容中心 = 舞台中心，渲染 = 居中
  * 定位 + transform: translate(x px, y px) scale(s) + transform-origin:center；每次变更
- * 都过 clampTransform，保证「不拖出空隙」。
+ * 都过 clampTransform，保证「不拖出空隙」。顶部对齐位姿统一由 topAlignedTransform 给出
+ * （打开 / 适应宽度 / 重置），长文档打开即停在开头。
+ *
+ * 位姿同步契约：用户尚未动手（userMovedRef === false）时，任何 view / content 变化都会
+ * 重算「适应宽度 + 顶部对齐」——runtime 真实高度晚到、转屏、键盘/安全区变化都让文档停在
+ * 开头，而不是被垂直居中到长文档中段；用户动过之后只做 clampTransform 夹紧。
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -24,12 +32,12 @@ import { Download, Hand, Maximize, MousePointerClick, RotateCcw, X, ZoomIn, Zoom
 import {
   ZOOM_LIMITS,
   applyPan,
-  clampScale,
   clampTransform,
   distance,
   fitWidthScale,
   midpoint,
   pinchUpdate,
+  topAlignedTransform,
   zoomAround,
   type ZoomPoint,
   type ZoomSize,
@@ -103,7 +111,8 @@ export default function HtmlPreviewZoom({
   const tapRef = useRef<{ point: ZoomPoint; at: number; moved: boolean } | null>(null);
   const lastTapRef = useRef<{ point: ZoomPoint; at: number } | null>(null);
   const lastDoubleTapRef = useRef(0);
-  const didFitRef = useRef(false);
+  /** 用户是否已亲手动过位姿（拖动 / 捏合 / 双击 / 缩放按钮）：false 期间恒顶部对齐。 */
+  const userMovedRef = useRef(false);
 
   const gestureEnabled = mode === 'gesture';
 
@@ -166,21 +175,19 @@ export default function HtmlPreviewZoom({
     [view, content],
   );
 
-  // 初始变换：适应宽度（只在舞台测到真实尺寸后落一次，之后不打扰用户的手动缩放）。
+  // 位姿同步（唯一入口）：
+  //  - 用户尚未动手 → 恒「适应宽度 + 顶部对齐」重算：打开时、runtime 真实高度晚到、
+  //    转屏、键盘/安全区变化都让文档停在开头（长文档不再从中间看起）；
+  //  - 用户动过 → 只把现有变换夹回合法区间（内容变矮 / 舞台变化时吸附边界，
+  //    不打扰已经手动摆好的位姿）。
   useEffect(() => {
-    if (didFitRef.current) return;
     if (stage.width <= 0 || stage.height <= 0) return;
-    didFitRef.current = true;
-    commitTransform(clampNow({ scale: clampScale(fitWidthScale(view, content)), x: 0, y: 0 }));
-  }, [stage.width, stage.height, view, content, commitTransform, clampNow]);
-
-  // 舞台/内容尺寸变化（转屏、文档长高、键盘收起）后把现有变换夹回合法区间：
-  // 内容变矮时旧的平移量会越界，靠这一步吸附回边界，不需要用户手动拖回来。
-  useEffect(() => {
     const cur = transformRef.current;
-    const next = clampTransform(cur, view, content);
+    const next = userMovedRef.current
+      ? clampTransform(cur, view, content)
+      : topAlignedTransform(view, content, fitWidthScale(view, content));
     if (next.scale !== cur.scale || next.x !== cur.x || next.y !== cur.y) commitTransform(next);
-  }, [view, content, commitTransform]);
+  }, [stage.width, stage.height, view, content, commitTransform]);
 
   // 量高：必须来自本帧 contentWindow（杜绝外部消息伪造画布尺寸）。
   useEffect(() => {
@@ -208,18 +215,45 @@ export default function HtmlPreviewZoom({
     [view.width, view.height],
   );
 
+  const resetPointers = (): void => {
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    tapRef.current = null;
+  };
+
+  /**
+   * 工具条动作统一入口：交互模式画布是「舞台尺寸 + 恒等位姿」，按钮点了在画面上看不到
+   * 任何变化，故点击即自动切回手势模式（整页画布）再执行；同时标记用户已亲手动过位姿。
+   */
+  const runToolAction = (action: () => void): void => {
+    userMovedRef.current = true;
+    resetPointers();
+    if (!gestureEnabled) setMode('gesture');
+    action();
+  };
+
   /** 工具条缩放：锚点 = 舞台中心（zoomAround 的第二参是目标倍率，不是增量）。 */
-  const zoomBy = useCallback(
-    (factor: number): void => {
+  const zoomBy = (factor: number): void => {
+    runToolAction(() => {
       const cur = transformRef.current;
       commitTransform(clampNow(zoomAround(cur, cur.scale * factor, { x: 0, y: 0 })));
-    },
-    [commitTransform, clampNow],
-  );
+    });
+  };
+
+  /** 适应宽度：fit width + 顶部对齐（与打开时的初始位姿同口径）。 */
+  const fitWidth = (): void => {
+    runToolAction(() => commitTransform(topAlignedTransform(view, content, fitWidthScale(view, content))));
+  };
+
+  /** 重置缩放：100% + 顶部对齐。 */
+  const resetZoom = (): void => {
+    runToolAction(() => commitTransform(topAlignedTransform(view, content, 1)));
+  };
 
   /** 双击/双触：1x ⇄ doubleTap（锚点 = 手势落点），放大态一键回 1x。 */
   const toggleZoomAt = useCallback(
     (point: ZoomPoint): void => {
+      userMovedRef.current = true;
       const cur = transformRef.current;
       const next =
         cur.scale > 1 + ONE_X_EPSILON ? IDENTITY : zoomAround(cur, ZOOM_LIMITS.doubleTap, point);
@@ -228,12 +262,6 @@ export default function HtmlPreviewZoom({
     },
     [commitTransform, clampNow],
   );
-
-  const resetPointers = (): void => {
-    pointersRef.current.clear();
-    pinchRef.current = null;
-    tapRef.current = null;
-  };
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (!gestureEnabled) return;
@@ -279,6 +307,7 @@ export default function HtmlPreviewZoom({
         };
         return;
       }
+      userMovedRef.current = true;
       commitTransform(
         clampNow(
           pinchUpdate(
@@ -299,6 +328,7 @@ export default function HtmlPreviewZoom({
     const dx = next.x - prev.x;
     const dy = next.y - prev.y;
     if (dx === 0 && dy === 0) return;
+    userMovedRef.current = true;
     commitTransform(clampNow(applyPan(transformRef.current, dx, dy)));
   };
 
@@ -345,7 +375,12 @@ export default function HtmlPreviewZoom({
     haptics.impact('light');
     resetPointers();
     lastTapRef.current = null;
-    setMode((prev) => (prev === 'gesture' ? 'interact' : 'gesture'));
+    const next = gestureEnabled ? 'interact' : 'gesture';
+    // 交互 → 手势：没动过位姿就重新顶部对齐（长文档从头看起），动过则保留原变换。
+    if (next === 'gesture' && !userMovedRef.current) {
+      commitTransform(topAlignedTransform(view, content, fitWidthScale(view, content)));
+    }
+    setMode(next);
   };
 
   const close = (): void => {
@@ -367,20 +402,31 @@ export default function HtmlPreviewZoom({
     }
   };
 
-  const percent = Math.round(transform.scale * 100);
+  // 交互模式恒等位姿 → 百分比恒 100%（真实缩放由帧内原生滚动取代）。
+  const percent = gestureEnabled ? Math.round(transform.scale * 100) : 100;
   const hint = gestureEnabled ? t('htmlPreviewGestureHint') : t('htmlPreviewInteractMode');
+  // 画布高度：手势模式 = 整页（文档真实高度，单指拖动 = 平移整页）；交互模式 = 舞台
+  // 高度（帧内自成一屏，单指上下滑 = 帧内原生滚动）。
+  const canvasHeight = gestureEnabled ? content.height : view.height;
   const canvasStyle: React.CSSProperties = {
     position: 'absolute',
     left: '50%',
     top: '50%',
     width: view.width,
-    height: content.height,
+    height: canvasHeight,
     marginLeft: -Math.round(view.width / 2),
-    marginTop: -Math.round(content.height / 2),
-    transform:
-      'translate(' + Math.round(transform.x) + 'px, ' + Math.round(transform.y) + 'px) scale(' + transform.scale + ')',
+    marginTop: -Math.round(canvasHeight / 2),
+    transform: gestureEnabled
+      ? 'translate(' +
+        Math.round(transform.x) +
+        'px, ' +
+        Math.round(transform.y) +
+        'px) scale(' +
+        transform.scale +
+        ')'
+      : 'none',
     transformOrigin: 'center',
-    willChange: 'transform',
+    willChange: gestureEnabled ? 'transform' : undefined,
   };
 
   const node = (
@@ -441,8 +487,9 @@ export default function HtmlPreviewZoom({
             allow=""
             style={{
               display: 'block',
-              width: '100%',
-              height: '100%',
+              width: view.width + 'px',
+              // 交互模式 = 舞台高度（帧内原生滚动）；手势模式 = 画布整页高度。
+              height: canvasHeight + 'px',
               border: 'none',
               background: 'transparent',
               pointerEvents: gestureEnabled ? 'none' : 'auto',
@@ -500,7 +547,7 @@ export default function HtmlPreviewZoom({
             type="button"
             onClick={() => {
               haptics.impact('light');
-              commitTransform(clampNow({ scale: clampScale(fitWidthScale(view, content)), x: 0, y: 0 }));
+              fitWidth();
             }}
             title={t('htmlPreviewZoomFit')}
             aria-label={t('htmlPreviewZoomFit')}
@@ -513,7 +560,7 @@ export default function HtmlPreviewZoom({
             type="button"
             onClick={() => {
               haptics.impact('light');
-              commitTransform(clampNow(IDENTITY));
+              resetZoom();
             }}
             title={t('htmlPreviewZoomReset')}
             aria-label={t('htmlPreviewZoomReset')}

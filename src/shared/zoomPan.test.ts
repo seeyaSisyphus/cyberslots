@@ -18,6 +18,7 @@ import {
   fitWidthScale,
   midpoint,
   pinchUpdate,
+  topAlignedTransform,
   wheelScale,
   zoomAround,
 } from './zoomPan';
@@ -331,5 +332,47 @@ describe('端到端语义（组合）：双击放大 → 拖拽 → 边界吸附
     // 1 × 2000 = 2000 > 800 → 半空隙 600
     expect(panned.y).toBe(600);
     expect(panned.x).toBe(0);
+  });
+});
+
+describe('topAlignedTransform（弹窗初始位姿：顶部对齐 + 横向居中）', () => {
+  const view = { width: 1000, height: 800 };
+  const longContent = { width: 1000, height: 3000 };
+
+  it('长文档：fit width 后顶边贴舞台顶边（y = +溢出/2，内容下移），x 居中锁 0', () => {
+    const t = topAlignedTransform(view, longContent);
+    expect(t.scale).toBe(1);
+    // 1 × 3000 = 3000 > 800 → 半空隙 (3000-800)/2 = 1100；y 取正 = 内容下移，顶边贴顶
+    expect(t.y).toBe(1100);
+    expect(t.x).toBe(0);
+  });
+
+  it('缩放态同理：2× 时顶部对齐到新的上边界', () => {
+    const t = topAlignedTransform(view, longContent, 2);
+    expect(t.scale).toBe(2);
+    // 2 × 3000 = 6000 → 半空隙 (6000-800)/2 = 2600（同样取正 = 顶部对齐）
+    expect(t.y).toBe(2600);
+  });
+
+  it('短文档（内容比舞台矮）：纵向无处可滚 → y = 0（等价居中）', () => {
+    const t = topAlignedTransform(view, { width: 1000, height: 300 });
+    expect(t.y).toBe(0);
+    expect(t.x).toBe(0);
+  });
+
+  it('超宽内容：scale 缺省走 fit width（=1 时横向无空隙），显式 scale 会被夹紧', () => {
+    const wide = { width: 4000, height: 3000 };
+    const t = topAlignedTransform(view, wide);
+    expect(t.scale).toBeCloseTo(0.25, 12);
+    expect(t.x).toBe(0);
+    const capped = topAlignedTransform(view, wide, 999);
+    expect(capped.scale).toBe(ZOOM_LIMITS.max);
+  });
+
+  it('尺寸退化（0 / NaN）：不产生 NaN，等价于 {scale:1,x:0,y:0}', () => {
+    const t = topAlignedTransform({ width: 0, height: 0 }, { width: Number.NaN, height: 10 });
+    expect(Number.isFinite(t.scale)).toBe(true);
+    expect(Number.isFinite(t.x)).toBe(true);
+    expect(Number.isFinite(t.y)).toBe(true);
   });
 });

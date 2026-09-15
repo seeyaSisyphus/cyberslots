@@ -2,7 +2,8 @@
 /**
  * HtmlPreviewZoom（桌面放大弹窗）契约单测：
  * 沙箱红线（永远只有 allow-scripts）、快照 URL 捕获、按钮/滚轮/双击缩放与
- * 夹紧、拖动平移、Escape/遮罩关闭、量高消息双闸校验、手势/交互模式切换。
+ * 夹紧、拖动平移、滚轮滚动 / Ctrl+滚轮缩放、打开与高度晚到的顶部对齐、交互模式
+ * 帧内原生滚动、Escape/遮罩关闭、量高消息双闸校验、手势/交互模式切换。
  * 文案断言一律走 translate() 真源；缩放几何走真实 @shared/zoomPan 纯函数
  * （舞台测量在 jsdom 里退化为组件内的兜底尺寸 800×600）。
  */
@@ -10,6 +11,8 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { ZOOM_LIMITS, fitWidthScale } from '@shared/zoomPan';
 
 import { translate } from '../i18n';
 import HtmlPreviewZoom from './HtmlPreviewZoom';
@@ -54,6 +57,24 @@ function stageOf(_container?: HTMLElement): HTMLDivElement {
   const stage = queryOne('.md-html-preview-zoom-stage');
   expect(stage).not.toBeNull();
   return stage as HTMLDivElement;
+}
+
+/** 画布（承��� iframe 的居中容器）：手势模式套 translate/scale，交互模式恒 none。 */
+function contentOf(): HTMLElement {
+  return lastOne('.md-html-preview-zoom-content');
+}
+
+/** 当前画布位姿：交互模式不套画布变换 → 视作恒等位姿。 */
+function poseOf(): { x: number; y: number; scale: number } {
+  const style = contentOf().style.transform;
+  if (style === 'none' || style === '') return { x: 0, y: 0, scale: 1 };
+  const match = /translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\((-?[\d.]+)\)/.exec(style);
+  expect(match).not.toBeNull();
+  return {
+    x: Number.parseFloat(match![1]!),
+    y: Number.parseFloat(match![2]!),
+    scale: Number.parseFloat(match![3]!),
+  };
 }
 
 function buttonOf(_container: HTMLElement | undefined, label: string): HTMLButtonElement {
@@ -136,13 +157,18 @@ function props(overrides: Partial<React.ComponentProps<typeof HtmlPreviewZoom>> 
   };
 }
 
-/** 舞台命中区域（jsdom 零尺寸 → 组件用 800×600 兜底，中心即原点）。 */
-function dispatchWheel(stage: HTMLElement, deltaY: number, clientX = 0, clientY = 0): void {
-  const event = new WheelEvent('wheel', { deltaY, clientX, clientY, bubbles: true, cancelable: true });
-  event.preventDefault = vi.fn();
+/** 滚轮派发：默认落在舞台中心；preventDefault 换成 spy 以断言「手抓过、没把页面滚走」。 */
+function dispatchWheel(
+  stage: HTMLElement,
+  init: { deltaY?: number; deltaX?: number; ctrlKey?: boolean; clientX?: number; clientY?: number } = {},
+): { preventDefault: ReturnType<typeof vi.fn> } {
+  const event = new WheelEvent('wheel', { clientX: 0, clientY: 0, bubbles: true, cancelable: true, ...init });
+  const preventDefault = vi.fn();
+  event.preventDefault = preventDefault;
   act(() => {
     stage.dispatchEvent(event);
   });
+  return { preventDefault };
 }
 
 function dispatchPointer(
@@ -153,6 +179,16 @@ function dispatchPointer(
   const event = new PointerEvent(type, { bubbles: true, cancelable: true, ...init });
   act(() => {
     stage.dispatchEvent(event);
+  });
+}
+
+/** 帧内量高消息（runtime 协议：source 必须就是本帧 contentWindow，否则被双闸丢弃）。 */
+async function dispatchHeight(height: number): Promise<void> {
+  const source = frameOf().contentWindow as unknown as MessageEventSource;
+  await act(async () => {
+    window.dispatchEvent(
+      new MessageEvent('message', { data: { source: 'cs-preview', type: 'height', height }, source }),
+    );
   });
 }
 
@@ -233,15 +269,23 @@ describe('桌面 HtmlPreviewZoom：缩放与平移', () => {
     expect(percentOf(container)).toBe(25);
   });
 
-  it('滚轮缩放（非 passive 监听，preventDefault 被调用）', async () => {
+  it('滚轮语义对齐浏览器：普通滚轮 = 平移滚动（缩放不变），Ctrl/⌘ + 滚轮 = 缩放', async () => {
     const { container } = await mount(<HtmlPreviewZoom {...props()} />);
     const stage = stageOf();
-    dispatchWheel(stage, -200);
-    expect(percentOf(container)).toBeGreaterThan(100);
+    await dispatchHeight(3000); // 长文档才有滚动余量（初始顶部对齐 y = +1200）
+    const before = poseOf();
+    expect(before.scale).toBe(1);
 
-    const zoomed = percentOf(container);
-    dispatchWheel(stage, 400);
-    expect(percentOf(container)).toBeLessThan(zoomed);
+    const scrolled = dispatchWheel(stage, { deltaY: 200 });
+    const after = poseOf();
+    expect(scrolled.preventDefault).toHaveBeenCalledTimes(1);
+    expect(after.scale).toBe(before.scale); // 普通滚轮不改缩放
+    expect(after.y).toBeCloseTo(before.y - 200, 5); // 向下滚 → 内容上移 → 看到下文
+
+    const zoomed = dispatchWheel(stage, { deltaY: -200, ctrlKey: true });
+    expect(zoomed.preventDefault).toHaveBeenCalledTimes(1);
+    expect(poseOf().scale).toBeGreaterThan(after.scale); // Ctrl+滚轮才缩放
+    expect(percentOf(container)).toBeGreaterThan(100);
   });
 
   it('手势模式拖动平移改 x/y，交互模式不再拖动', async () => {
@@ -270,13 +314,19 @@ describe('桌面 HtmlPreviewZoom：缩放与平移', () => {
     dispatchPointer(stage, 'pointerup', { pointerId: 1, clientX: 30, clientY: 0 });
     expect(readX()).toBe(30);
 
-    // 切到交互模式：拖动不再生效（模型页面收回指针）
+    // 切到交互模式：拖动不再生效（帧拿回指针 + 帧内原生滚动），百分比恒 100%
     await act(async () => {
       buttonOf(container, translate('htmlPreviewGestureMode')).click();
     });
+    expect(percentOf(container)).toBe(100);
     dispatchPointer(stage, 'pointerdown', { pointerId: 2, clientX: 0, clientY: 0 });
     dispatchPointer(stage, 'pointermove', { pointerId: 2, clientX: 90, clientY: 0 });
     dispatchPointer(stage, 'pointerup', { pointerId: 2, clientX: 90, clientY: 0 });
+
+    // 切回手势模式：位姿原样保留（交互模式既没被拖动污染，也没丢用户缩放）
+    await act(async () => {
+      buttonOf(container, translate('htmlPreviewInteractMode')).click();
+    });
     expect(readX()).toBe(30);
     expect(percentOf(container)).toBe(before);
   });
@@ -435,10 +485,75 @@ describe('桌面 HtmlPreviewZoom：量高与出口', () => {
   });
 });
 
+describe('桌面 HtmlPreviewZoom：顶部对齐与交互模式原生滚动', () => {
+  const STAGE = { width: 1000, height: 600 };
+  const longDoc = { width: 1000, height: 3000 };
 
+  it('打开即顶部对齐：长文档 y = +溢出/2（内容顶边贴舞台顶边），不是垂直居中', async () => {
+    await mount(<HtmlPreviewZoom {...props()} />);
+    await dispatchHeight(3000);
 
+    const pose = poseOf();
+    const scale = fitWidthScale(STAGE, longDoc);
+    // 顶部对齐 = 内容整体下移半个溢出量（+）：0 是垂直居中（旧 bug：一打开停在文档中段），
+    // 负值反而是文档末尾 —— 真实 Chromium 实测（同一套 DOM/CSS），别按 scrollTop 的心智写。
+    expect(pose.y).toBeCloseTo((longDoc.height * scale - STAGE.height) / 2, 5);
+    expect(pose.y).toBeGreaterThan(0);
 
+    // 语义断言（比数字更硬）：内容顶边（居中 margin + translate(y)）恰好落在舞台顶边。
+    const canvasH = Number.parseFloat(contentOf().style.height);
+    expect(STAGE.height / 2 + pose.y - canvasH / 2).toBeCloseTo(0, 5);
+  });
 
+  it('高度晚到（800 占位 → 3000 真实）仍顶部对齐，不开在中段', async () => {
+    await mount(<HtmlPreviewZoom {...props()} />);
+    expect(poseOf().y).toBeCloseTo((800 - STAGE.height) / 2, 5);
 
+    await dispatchHeight(3000);
+    expect(poseOf().y).toBeCloseTo((3000 - STAGE.height) / 2, 5);
+  });
 
+  it('交互模式帧 = 舞台高度（帧内原生滚动），手势模式帧 = 整篇高度', async () => {
+    const interactive = await mount(<HtmlPreviewZoom {...props({ interactiveDoc: true })} />);
+    await dispatchHeight(3000);
+    // 帧收进舞台尺寸 → 帧内浏览器原生滚动可用（旧 bug：帧被撑成整篇高度后无处可滚）
+    expect(Number.parseFloat(frameOf().style.height)).toBe(STAGE.height);
+    expect(contentOf().style.transform).toBe('none'); // 交互模式不套画布变换
+    await teardown(interactive.root);
 
+    await mount(<HtmlPreviewZoom {...props()} />);
+    await dispatchHeight(3000);
+    expect(Number.parseFloat(frameOf().style.height)).toBe(3000); // 手势模式 = 整页画布
+  });
+
+  it('交互模式点缩放按钮：自动切回手势模式并生效（不再「点了没反应」）', async () => {
+    const { container } = await mount(<HtmlPreviewZoom {...props({ interactiveDoc: true })} />);
+    await dispatchHeight(3000);
+    expect(percentOf(container)).toBe(100);
+
+    await act(async () => {
+      buttonOf(container, translate('htmlPreviewZoomIn')).click();
+    });
+
+    expect(poseOf().scale).toBeCloseTo(ZOOM_LIMITS.step, 5);
+    expect(percentOf(container)).toBe(125);
+    expect(Number.parseFloat(frameOf().style.height)).toBe(3000); // 画布回到整篇高度
+    const toggle = queryOne('button[title="' + translate('htmlPreviewGestureMode') + '"]');
+    expect(toggle?.getAttribute('aria-pressed')).toBe('false'); // 已切回手势模式
+  });
+
+  it('用户动过之后高度再变只夹紧：绝不抢回顶部对齐位姿', async () => {
+    await mount(<HtmlPreviewZoom {...props()} />);
+    await dispatchHeight(3000);
+    const stage = stageOf();
+
+    // 向上拖 200px：内容跟手（y 从 +1200 → +1000）
+    dispatchPointer(stage, 'pointerdown', { pointerId: 1, clientX: 0, clientY: 0 });
+    dispatchPointer(stage, 'pointermove', { pointerId: 1, clientX: 0, clientY: -200 });
+    dispatchPointer(stage, 'pointerup', { pointerId: 1, clientX: 0, clientY: -200 });
+    expect(poseOf().y).toBeCloseTo(1000, 5);
+
+    await dispatchHeight(5000); // 新的半空隙 ±2200：只夹紧，绝不回 +2200
+    expect(poseOf().y).toBeCloseTo(1000, 5);
+  });
+});

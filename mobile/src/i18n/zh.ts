@@ -316,7 +316,7 @@ export const zh: MobileTranslations = {
   htmlPreviewZoomReset: '重置缩放',
   htmlPreviewGestureMode: '手势模式',
   htmlPreviewInteractMode: '交互模式',
-  htmlPreviewGestureHint: '拖动平移 · 双指或滚轮缩放 · 双击复位；切到「交互」可点按页面',
+  htmlPreviewGestureHint: '拖动平移 · 滚轮滚动 · Ctrl/⌘+滚轮或双指缩放 · 双击复位；切到「交互」可点按页面并原生滚动',
   htmlPreviewTapToZoom: '点击放大',
 
   // Sidechat
