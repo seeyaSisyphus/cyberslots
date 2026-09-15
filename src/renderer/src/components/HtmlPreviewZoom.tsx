@@ -41,7 +41,6 @@ import {
 import {
   ZOOM_LIMITS,
   applyPan,
-  clampScale,
   clampTransform,
   distance,
   fitWidthScale,
