@@ -379,16 +379,16 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
           <CalendarClock size={15} />
           {t('scheduled')}
         </button>
-        {archivedCount > 0 && (
-          <button
-            onClick={() => useChatStore.setState({ archivedOpen: true })}
-            className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            <Archive size={15} />
-            <span className="min-w-0 flex-1 truncate text-left">{t('archivedEntry')}</span>
+        <button
+          onClick={() => useChatStore.setState({ archivedOpen: true })}
+          className="flex w-full items-center gap-2.5 rounded-lg px-2 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          <Archive size={15} />
+          <span className="min-w-0 flex-1 truncate text-left">{t('archivedEntry')}</span>
+          {archivedCount > 0 && (
             <span className="shrink-0 rounded-md bg-bg-active px-1.5 text-[10.5px] tabular-nums text-ink-faint">{archivedCount}</span>
-          </button>
-        )}
+          )}
+        </button>
         <div className="mt-1 flex items-center justify-between px-2 pt-1">
           <span className="flex items-center gap-2 text-[11px] text-ink-faint">
             {/* ≥20px 完整形态 + accent 金色 —— 否则退化成认不出的灰色小方框。
