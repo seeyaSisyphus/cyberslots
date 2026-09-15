@@ -2,7 +2,7 @@
 
 ## 1. 业务背景与问题痛点
 
-在 CyberSlots 桌面端工作区（RightDock `WorkspacePanel`）浏览项目文件时，支持三种查看模式：代码/纯文本高亮带行号模式（`NumberedSource`）、Markdown 渲染预览模式（`ReactMarkdown` + `remarkGfm`）以及内嵌代码编辑模式（CodeMirror 6）。
+在 CyberSlots 桌面端工作区（RightDock `WorkspacePanel`）浏览项目文件时，支持三种查看模式：代码/纯文本高亮带行号模式（`NumberedSource`）、Markdown 渲染预览模式（`ReactMarkdown` + `remarkGfm`）以及内嵌代码编辑模式（CodeMirror 6）。（2026-09-15 追加：.html / .htm 默认走 cs-preview:// 沙箱渲染预览，见 §2.4）
 
 用户在实际操作中敏锐反馈：「桌面端文件预览是 ctrl A 把文件外的内容也选择了，编辑时就可以全选文件内容」。
 
@@ -84,6 +84,12 @@
 2. **多语言词条补齐**：
    - `src/renderer/src/i18n/domains/files.ts`：新增 `fpCopiedAll`（中：`已复制全部 {n} 行` / 英：`Copied all {n} lines`）；
    - `src/renderer/src/i18n/domains/settings.ts`：新增 `shortcutSelectAllFile`（中：`全选文件内容（预览 / 编辑）` / 英：`Select all file contents (preview / edit)`）。
+
+### 2.4 HTML 文件沙箱预览模式（2026-09-15）
+
+- .html / .htm 文件现在默认进入渲染预览：组件读取文本后调用 htmlPreviewPublish，由主进程 cs-preview://doc/<id> 承载并返回沙箱 URL。
+- iframe 恒为 sandbox="allow-scripts"，不带 allow-same-origin；响应头 CSP 默认 default-src 'none'，脚本默认 block、外部资源默认 block，预览页无法访问宿主能力。
+- .md 仍走 ReactMarkdown 渲染预览，代码/纯文本仍走 NumberedSource 高亮源码；canPreview 统一控制「看源码 / 看预览」按钮。本地文件链接普通点击即进入该预览，Alt+点击才另开右侧内置浏览器执行脚本。详见 [04-03-conversation.md](04-03-conversation.md)。
 
 ---
 

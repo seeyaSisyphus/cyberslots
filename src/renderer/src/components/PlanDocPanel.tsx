@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
@@ -445,7 +445,7 @@ export default function PlanDocPanel({
 
         {/* Markdown 内容（z-[1]：在高亮之上以保持可选中） */}
         <div className={`relative z-[1] md-body py-3 text-[13px] pl-4 ${highlights.length > 0 ? 'pr-8' : 'pr-4'}`}>
-          <MdFenceScope text={text}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown></MdFenceScope>
+          <MdFenceScope text={text}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown></MdFenceScope>
         </div>
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}

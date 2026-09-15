@@ -142,11 +142,11 @@ export default function TerminalPanel({
       new TerminalLinkProvider(term, (e, uri) => {
         if (!/^https?:\/\//i.test(uri)) return;
         if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) {
-          useChatStore.getState().webOpenInPanel(sessionId, uri, true);
+          void useChatStore.getState().webOpenInPanel(sessionId, uri, true).catch(() => undefined);
           return;
         }
         if (e.altKey && !e.ctrlKey && !e.metaKey) {
-          useChatStore.getState().webOpenInPanel(sessionId, uri);
+          void useChatStore.getState().webOpenInPanel(sessionId, uri).catch(() => undefined);
           return;
         }
         window.open(uri, '_blank', 'noopener');

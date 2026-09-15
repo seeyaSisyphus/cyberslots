@@ -52,6 +52,7 @@ import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
 import { ATTACHMENT_IMAGE_RE } from '../chipMarkers';
 import {
   agyWindowThreshold,
@@ -350,7 +351,7 @@ interface ChatState {
   consumeWebDebugDrawerRequest(sessionId: string): void;
   /** 打开内置浏览器面板并（可选）导航；视图惰性创建。 */
   /** expand = Ctrl+Shift+点击终端链接：打开内置浏览器并同时进入放大模式。 */
-  webOpenInPanel(sessionId: string, url?: string, expand?: boolean): void;
+  webOpenInPanel(sessionId: string, url?: string, expand?: boolean): Promise<void>;
   /** 从批注清单移除一条。 */
   removeWebAnnotation(sessionId: string, annotationId: string): void;
   /** 编辑清单中一条批注的指令文本。 */
@@ -431,7 +432,7 @@ interface ChatState {
   /** 清除某文件已发送的批注（保留未发送批注）。 */
   clearSentDiffComments(sessionId: string, path: string): void;
   /** AI 正文文件 chip 点击 → 右侧 files tab 打开该文件预览（仅 work 会话；相对路径按 cwd 拼绝对）。 */
-  requestFilePreview(sessionId: string, rawPath: string, line?: number): void;
+  requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string): void;
   forkToEngine(id: string, engine: SessionMeta['engine']): Promise<void>;
@@ -2019,7 +2020,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   webOpenInPanel(sessionId, url, expand) {
     get().setRightPanel(sessionId, { open: true, activeTab: 'web' });
     if (expand && !get().dockFocus) get().toggleDockFocus();
-    void window.cyberslots.webOpen(sessionId, url).catch(() => undefined);
+    return window.cyberslots.webOpen(sessionId, url);
   },
 
   consumeWebDebugDrawerRequest(sessionId) {
@@ -2265,24 +2266,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ diffComments: next });
   },
 
-  requestFilePreview(sessionId, rawPath, line) {
-    const meta = get().sessions.find((m) => m.id === sessionId);
-    // 非 work 会话没有文件面板 — chip 仅作展示，点击无动作。
-    if (!meta || meta.chatMode !== 'work') return;
-    // AI 常写裸文件名（`SettingsView.tsx`）或省略目录前缀，直接拼 cwd 会 ENOENT —
-    // 先让主进程在工作区内模糊定位真实文件，定位不到就不打开（避免面板报 ENOENT）。
-    void window.cyberslots
-      .fsResolve(meta.cwd, rawPath)
-      .then((path) => {
-        if (!path) {
-          rlog.info('chat', 'file preview skipped: path not found in workspace', { sessionId, rawPath });
-          return;
-        }
-        set((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: { path, nonce: Date.now(), ...(line ? { line } : {}) } } }));
-      })
-      .catch((err) => rlog.error('chat', 'fsResolve ipc failed', { sessionId }, err));
+  async requestFilePreview(sessionId, rawPath, line) {
+    const result = await resolveSessionFile(sessionId, rawPath);
+    if (!result.ok) return result;
+    set((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: { path: result.path, nonce: Date.now(), ...(line ? { line } : {}) } } }));
+    return result;
   },
-
   requestChangePreview(sessionId, rawPath) {
     const meta = get().sessions.find((m) => m.id === sessionId);
     // 非 work 会话没有变更面板 — 点击回退为卡内展开（EditCard 自行判断）。
@@ -5487,5 +5476,38 @@ export function foldMessage(
 
     default:
       return messages;
+  }
+}
+
+
+
+/** requestFilePreview / 文件链接动作的结构化结果（失败不 reject，交给 UI 说明原因）。 */
+export type FileLinkFailureReason = 'no-session' | 'not-work' | 'outside-workspace' | 'not-found' | 'resolve-failed';
+export type SessionFileResolution =
+  | { ok: true; path: string; meta: SessionMeta }
+  | { ok: false; reason: FileLinkFailureReason; sessionId?: string; rawPath: string; detail?: string };
+
+/** 文件链接动作共用的工作区文件解析：校验会话 / work 模式 / 工作区边界，
+ *  再交给主进程 fsResolve 模糊定位。失败返回结构化原因而不是静默 return。 */
+export async function resolveSessionFile(sessionId: string, rawPath: string): Promise<SessionFileResolution> {
+  const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
+  if (!meta) return { ok: false, reason: 'no-session', sessionId, rawPath };
+  if (meta.chatMode !== 'work') return { ok: false, reason: 'not-work', sessionId, rawPath };
+  const clean = rawPath.trim();
+  if (ABS_PATH_RE.test(clean) && !isPathInside(clean, meta.cwd)) {
+    return { ok: false, reason: 'outside-workspace', sessionId, rawPath: clean };
+  }
+  try {
+    const bridge = window.cyberslots;
+    if (!bridge || typeof bridge.fsResolve !== 'function') {
+      if (ABS_PATH_RE.test(clean)) return { ok: true, path: clean, meta };
+      return { ok: false, reason: 'resolve-failed', sessionId, rawPath: clean, detail: 'fsResolve unavailable' };
+    }
+    const path = await bridge.fsResolve(meta.cwd, clean);
+    if (!path) return { ok: false, reason: 'not-found', sessionId, rawPath: clean };
+    return { ok: true, path, meta };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    return { ok: false, reason: 'resolve-failed', sessionId, rawPath: clean, detail };
   }
 }

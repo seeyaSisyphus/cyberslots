@@ -1,10 +1,14 @@
 // @vitest-environment jsdom
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
-import { describe, expect, it, vi } from 'vitest';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { useChatStore } from '../store/chatStore';
-import MdLink, { parseLocalFileHref } from './MdLink';
+import MdLink, { markdownUrlTransform, parseLocalFileHref } from './MdLink';
+
+type AnyBridge = Record<string, unknown>;
+const bridge = (): AnyBridge => (window as unknown as { cyberslots?: AnyBridge }).cyberslots ?? {};
 
 describe('parseLocalFileHref', () => {
   it('parses path:line:col', () => {
@@ -16,18 +20,11 @@ describe('parseLocalFileHref', () => {
   });
 
   it('parses path#L ranges', () => {
-    expect(parseLocalFileHref('src/a.ts#L10-L20')).toMatchObject({
-      path: 'src/a.ts',
-      line: 10,
-      endLine: 20,
-    });
+    expect(parseLocalFileHref('src/a.ts#L10-L20')).toMatchObject({ path: 'src/a.ts', line: 10, endLine: 20 });
   });
 
   it('parses file:///C:/ paths and strips leading slash before drive', () => {
-    expect(parseLocalFileHref('file:///C:/work/app.ts:5')).toMatchObject({
-      path: 'C:/work/app.ts',
-      line: 5,
-    });
+    expect(parseLocalFileHref('file:///C:/work/app.ts:5')).toMatchObject({ path: 'C:/work/app.ts', line: 5 });
   });
 
   it('rejects non-file config-like strings', () => {
@@ -36,94 +33,142 @@ describe('parseLocalFileHref', () => {
   });
 });
 
+describe('markdownUrlTransform', () => {
+  it('keeps file/custom protocols and Windows drive paths', () => {
+    expect(markdownUrlTransform('D:/a/b.html')).toBe('D:/a/b.html');
+    expect(markdownUrlTransform('file:///D:/a/b.html')).toBe('file:///D:/a/b.html');
+    expect(markdownUrlTransform('vscode://file/D:/a.ts')).toBe('vscode://file/D:/a.ts');
+    expect(markdownUrlTransform('src/a.ts:12')).toBe('src/a.ts:12');
+  });
+
+  it('blanks script-injection protocols', () => {
+    expect(markdownUrlTransform('javascript:alert(1)')).toBe('');
+    expect(markdownUrlTransform('java\nscript:alert(1)')).toBe('');
+    expect(markdownUrlTransform('vbscript:msgbox(1)')).toBe('');
+    expect(markdownUrlTransform('data:text/html,x')).toBe('');
+  });
+});
+
+function setSession(chatMode: 'work' | 'chat' = 'work'): void {
+  useChatStore.setState({
+    activeSessionId: 's-test',
+    sessions: [{ id: 's-test', chatMode, cwd: 'D:/work' } as never],
+    settings: undefined,
+  } as never);
+}
+
+function installBridge(extra: AnyBridge = {}): AnyBridge {
+  const cyberslots: AnyBridge = {
+    fsResolve: vi.fn().mockResolvedValue('D:/work/a.ts'),
+    openIn: vi.fn().mockResolvedValue(undefined),
+    webOpen: vi.fn().mockResolvedValue(undefined),
+    ...extra,
+  };
+  (window as unknown as { cyberslots?: AnyBridge }).cyberslots = cyberslots;
+  return cyberslots;
+}
+
+async function mountLink(href: string, sessionId?: string): Promise<{ root: ReturnType<typeof createRoot>; a: HTMLAnchorElement }> {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  await act(async () => {
+    root.render(<MdLink href={href} sessionId={sessionId}>link</MdLink>);
+  });
+  const a = container.querySelector('a');
+  if (!a) throw new Error('no anchor');
+  return { root, a };
+}
+
 describe('MdLink component', () => {
-  it('renders web URLs with target="_blank" and without preventDefault', async () => {
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(<MdLink href="https://nodejs.org/">Node.js</MdLink>);
-    });
-
-    const a = container.querySelector('a');
-    expect(a).not.toBeNull();
-    expect(a?.getAttribute('href')).toBe('https://nodejs.org/');
-    expect(a?.getAttribute('target')).toBe('_blank');
-    expect(a?.getAttribute('rel')).toBe('noreferrer');
-
-    // 点击时不会被 preventDefault
-    const event = new MouseEvent('click', { bubbles: true, cancelable: true });
-    a?.dispatchEvent(event);
-    expect(event.defaultPrevented).toBe(false);
-
-    // Ctrl 点击时同样不会被 preventDefault
-    const ctrlEvent = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
-    a?.dispatchEvent(ctrlEvent);
-    expect(ctrlEvent.defaultPrevented).toBe(false);
-
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
+  beforeEach(() => {
+    setSession('work');
+    installBridge();
   });
 
-  it('opens web URLs in built-in browser on Alt+click or Ctrl+Shift+click', async () => {
-    const webOpenInPanelMock = vi.fn();
-    const originalWebOpen = useChatStore.getState().webOpenInPanel;
-    useChatStore.setState({ webOpenInPanel: webOpenInPanelMock });
-
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
-
-    await act(async () => {
-      root.render(<MdLink href="https://nodejs.org/" sessionId="s-test">Node.js</MdLink>);
-    });
-
-    const a = container.querySelector('a');
-    expect(a).not.toBeNull();
-
-    // Alt+点击：触发 webOpenInPanel 且 preventDefault
-    const altEvent = new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true });
-    a?.dispatchEvent(altEvent);
-    expect(altEvent.defaultPrevented).toBe(true);
-    expect(webOpenInPanelMock).toHaveBeenCalledWith('s-test', 'https://nodejs.org/');
-
-    webOpenInPanelMock.mockClear();
-
-    // Ctrl+Shift+点击：触发 webOpenInPanel(..., true) 且 preventDefault
-    const ctrlShiftEvent = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, shiftKey: true });
-    a?.dispatchEvent(ctrlShiftEvent);
-    expect(ctrlShiftEvent.defaultPrevented).toBe(true);
-    expect(webOpenInPanelMock).toHaveBeenCalledWith('s-test', 'https://nodejs.org/', true);
-
-    useChatStore.setState({ webOpenInPanel: originalWebOpen });
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
+  afterEach(() => {
+    delete (window as unknown as { cyberslots?: AnyBridge }).cyberslots;
   });
 
-  it('intercepts unrecognized non-http links with preventDefault', async () => {
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
+  it('uses browser setting for plain web URL and explicit browser target for Ctrl', async () => {
+    useChatStore.setState({ settings: { language: 'zh', browser: { urlOpenPreference: 'external' } } } as never);
+    const b = installBridge();
+    const { root, a } = await mountLink('https://nodejs.org/', 's-test');
+    const plain = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(plain));
+    expect(plain.defaultPrevented).toBe(true);
+    expect(b.openIn).toHaveBeenCalledWith('browser', 'https://nodejs.org/');
 
-    await act(async () => {
-      root.render(<MdLink href="custom-app://unknown">Bad Link</MdLink>);
-    });
-    const a = container.querySelector('a');
-    expect(a).not.toBeNull();
-    expect(a?.getAttribute('target')).toBeNull();
+    const ctrl = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
+    await act(async () => a.dispatchEvent(ctrl));
+    expect(ctrl.defaultPrevented).toBe(true);
+    expect(b.openIn).toHaveBeenCalledTimes(2);
 
-    const event = new MouseEvent('click', { bubbles: true, cancelable: true });
-    a?.dispatchEvent(event);
-    expect(event.defaultPrevented).toBe(true);
+    await act(async () => root.unmount());
+  });
 
-    await act(async () => {
-      root.unmount();
-    });
-    container.remove();
+  it('keeps Alt / Ctrl+Shift web gestures going to the built-in browser', async () => {
+    const webOpenInPanel = vi.fn();
+    useChatStore.setState({ webOpenInPanel } as never);
+    const { root, a } = await mountLink('https://nodejs.org/', 's-test');
+    const alt = new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true });
+    await act(async () => a.dispatchEvent(alt));
+    expect(alt.defaultPrevented).toBe(true);
+    expect(webOpenInPanel).toHaveBeenCalledWith('s-test', 'https://nodejs.org/');
+    webOpenInPanel.mockClear();
+    const ctrlShift = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true, shiftKey: true });
+    await act(async () => a.dispatchEvent(ctrlShift));
+    expect(ctrlShift.defaultPrevented).toBe(true);
+    expect(webOpenInPanel).toHaveBeenCalledWith('s-test', 'https://nodejs.org/', true);
+    await act(async () => root.unmount());
+  });
+
+  it('requests workspace file preview on plain local-file click', async () => {
+    const b = installBridge();
+    const { root, a } = await mountLink('D:/work/a.ts', 's-test');
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(ev));
+    expect(ev.defaultPrevented).toBe(true);
+    expect(b.fsResolve).toHaveBeenCalledWith('D:/work', 'D:/work/a.ts');
+    await act(async () => { await Promise.resolve(); });
+    expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe('D:/work/a.ts');
+    await act(async () => root.unmount());
+  });
+
+  it('opens workspace local files in built-in browser on Alt and system browser on Ctrl', async () => {
+    const webOpenInPanel = vi.fn();
+    useChatStore.setState({ webOpenInPanel } as never);
+    const b = installBridge();
+    const { root, a } = await mountLink('D:/work/a.ts', 's-test');
+    const alt = new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true });
+    await act(async () => a.dispatchEvent(alt));
+    await act(async () => { await Promise.resolve(); });
+    expect(webOpenInPanel).toHaveBeenCalledWith('s-test', 'file:///D:/work/a.ts');
+    const ctrl = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
+    await act(async () => a.dispatchEvent(ctrl));
+    await act(async () => { await Promise.resolve(); });
+    expect(b.openIn).toHaveBeenCalledWith('browser', 'D:/work/a.ts');
+    await act(async () => root.unmount());
+  });
+
+  it('falls back to explorer for plain clicks outside the workspace', async () => {
+    const b = installBridge();
+    const { root, a } = await mountLink('D:/other/a.ts', 's-test');
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(ev));
+    expect(ev.defaultPrevented).toBe(true);
+    expect(b.openIn).toHaveBeenCalledWith('explorer', 'D:/other/a.ts');
+    expect(b.fsResolve).not.toHaveBeenCalled();
+    await act(async () => root.unmount());
+  });
+});
+
+describe('MdLink unsupported', () => {
+  it('intercepts unrecognized non-http links', async () => {
+    const { root, a } = await mountLink('custom-app://unknown');
+    const ev = new MouseEvent('click', { bubbles: true, cancelable: true });
+    await act(async () => a.dispatchEvent(ev));
+    expect(ev.defaultPrevented).toBe(true);
+    await act(async () => root.unmount());
   });
 });

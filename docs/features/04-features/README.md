@@ -4,7 +4,7 @@
 |---|---|
 | 4.1 会话与侧栏（含外部台账变更主进程→渲染层实时同步通道） | [04-01-session-sidebar.md](04-01-session-sidebar.md) |
 | 4.2 新会话页 | [04-02-new-session.md](04-02-new-session.md) |
-| 4.3 对话流 | [04-03-conversation.md](04-03-conversation.md) |
+| 4.3 对话流（本地文件链接三键分流 · HTML 文件沙箱预览） | [04-03-conversation.md](04-03-conversation.md) |
 | 4.4 Composer（输入区） | [04-04-composer.md](04-04-composer.md) |
 | 4.5 发送队列与 steer | [04-05-send-queue-steer.md](04-05-send-queue-steer.md) |
 | 4.6 执行心跳（网络中断可观察 · 本轮实时计时 · store 跳变盖章 · 重启续聊计时器残影修复） | [04-06-exec-heartbeat.md](04-06-exec-heartbeat.md) |
@@ -42,7 +42,7 @@
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-39-automated-delivery-guard.md) |
 | 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode） | [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) |
-| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接解析） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
+| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接三键分流与打开偏好） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
 | 4.42 AI 回答代码块自动折叠行数阈值可配置（设置 → 通用，默认 20，0 = 不折叠） | [04-42-code-collapse-threshold.md](04-42-code-collapse-threshold.md) |
 | 4.43 主题化自定义 Tooltip（替代原生 `title=`，Tip 组件 + 主题色板 + portal/避边 + 触发范围收口） | [04-43-custom-tooltip.md](04-43-custom-tooltip.md) |
 | 4.44 AI 回答「只复制最终结论」按钮（回合统计行新增 ClipboardCheck，只复制 Worked for 折叠区之外的最终结论） | [04-44-copy-final-conclusion.md](04-44-copy-final-conclusion.md) |
@@ -171,7 +171,7 @@
 | 4.175 手机端提问级回退原图附件 Base64 提取与输入框草稿恢复闭环 · 桌面物理路径转 Data URL · 移动端 handleConfirmUndo 图片草稿与聚焦对齐 | [04-175-mobile-undo-prompt-image-draft-restoration.md](04-175-mobile-undo-prompt-image-draft-restoration.md) |
 | 4.176 双端代码编辑卡片真实数据呈现 · 去伪 M 状态字母与三槽列位保位 · 主进程 LCS 行数同源补算 · 展开 Diff 行级折叠与未改动行收拢 | [04-176-edit-card-diff-hunk-folding-and-count-parity.md](04-176-edit-card-diff-hunk-folding-and-count-parity.md) |
 | 4.178 双端赛马横条 TopRails 架构重塑与原地手风琴展开 · 告别悬浮浮层与底部抽屉 · 统一贴合输入框上卡 · 点击原地平滑展开态势 | [04-178-race-bar-toprails-in-place-accordion-parity.md](04-178-race-bar-toprails-in-place-accordion-parity.md) |
-| 4.179 桌面端工作区文件预览 Ctrl+A 选区收敛与大文件全文复制 · 根除页面外壳越界全选 · 源码与 Markdown 模式分流 · 快捷键清单收录 | [04-179-desktop-workspace-file-preview-select-all-parity.md](04-179-desktop-workspace-file-preview-select-all-parity.md) |
+| 4.179 桌面端工作区文件预览 Ctrl+A 选区收敛与大文件全文复制 · 根除页面外壳越界全选 · 源码/Markdown/HTML 沙箱模式分流 · 快捷键清单收录 | [04-179-desktop-workspace-file-preview-select-all-parity.md](04-179-desktop-workspace-file-preview-select-all-parity.md) |
 | 4.180 各类魔法贴原内容查看大窗 · 提问回退选区快照保真 · 页面批注打通与截断知情权 | [04-180-magic-chips-viewer-and-undo-selections-parity.md](04-180-magic-chips-viewer-and-undo-selections-parity.md) |
 | 4.181 browser/computer 工具层错误扫描 skill（browser-computer-errors · 读时归一 · 错误签名去重聚合 · 项目级 agents skill） | [04-181-browser-computer-errors-scan-skill.md](04-181-browser-computer-errors-scan-skill.md) |
 | 4.182 移动端长对话首屏加载与流式上滑两级打断与回滚复挂状态机（upwardGesture 与 userInterrupt 信号解耦 · 捕获阶段监听 · 向下回滚手势复挂门禁 · 首屏校准避让） | [04-182-mobile-scroll-two-stage-interrupt-and-rearm-guard.md](04-182-mobile-scroll-two-stage-interrupt-and-rearm-guard.md) |

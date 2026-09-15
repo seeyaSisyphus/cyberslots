@@ -49,6 +49,7 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { cleanGoalObjective } from '@shared/goal';
 import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
+import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
 import { useT, type MsgKey, raceStageKey } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
@@ -1123,7 +1124,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
               const found = cur.find((s) => s.id === selId);
               if (found) setViewingSels([found]);
             }}
-            onFileClick={(p) => useChatStore.getState().requestFilePreview(sessionId, p)}
+            onFileClick={(p) => void requestFilePreviewWithFeedback(sessionId, p)}
             onFullCopyCut={onFullCopyCut}
             placeholder={composerPlaceholder}
             className="no-scrollbar max-h-32 min-h-[3.25rem] overflow-y-auto px-4 pb-1 pt-3 text-body"

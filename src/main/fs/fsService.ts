@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync, writeFileSync
 import { cp, mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve, sep, extname, isAbsolute } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { app, BrowserWindow, dialog, shell } from 'electron';
 
@@ -419,6 +420,21 @@ export async function openIn(target: OpenTarget, path: string): Promise<void> {
         if (await launchExe(exe, [`--cd=${dir}`], dir)) return;
       }
       await reportMissing('gitbash');
+      return;
+    }
+    case 'browser': {
+      const raw = path.trim();
+      const isWindowsDrive = /^[A-Za-z]:[\\/]/.test(raw);
+      const isScheme = /^[a-z][a-z0-9+.-]*:/i.test(raw) && !isWindowsDrive;
+      if (!isScheme && !existsSync(resolve(raw))) {
+        throw new Error(L(`文件不存在，无法在浏览器中打开：${raw}`, `File does not exist: ${raw}`));
+      }
+      const target = isScheme ? raw : pathToFileURL(resolve(raw)).href;
+      try {
+        await shell.openExternal(target);
+      } catch (err) {
+        throw new Error(L(`无法调用系统默认浏览器打开：${path}`, `Could not open in default browser: ${path}`));
+      }
       return;
     }
     default:

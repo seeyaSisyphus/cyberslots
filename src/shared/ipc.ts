@@ -855,7 +855,7 @@ export interface GitStatusWithIgnored {
   ignored: string[];
 }
 
-export type OpenTarget = 'vscode' | 'cursor' | 'antigravity' | 'explorer' | 'gitbash' | 'wt';
+export type OpenTarget = 'vscode' | 'cursor' | 'antigravity' | 'explorer' | 'gitbash' | 'wt' | 'browser';
 
 /** 需本机安装才可用的「外部打开」目标（explorer/wt/terminal 系统自带，不检测）。 */
 export type OpenerId = 'vscode' | 'cursor' | 'antigravity' | 'gitbash';

@@ -11,6 +11,7 @@
   - 拾取后先弹确认卡：元素截图预览 + 目标 / 组件 / 源码 / 关键样式 + 修改意图输入框；
   - 确认发送时截图落盘为临时附件，HTML + computed styles + 用户意图组装 prompt，走现有 `sendPromptTo` 管线。
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
+- **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
 
 > [← 返回总览](../index.md)
 

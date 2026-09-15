@@ -8,7 +8,7 @@
 import { Check, Maximize2, PenLine, Square, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
@@ -295,7 +295,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{race.finalPlan ?? ''}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{race.finalPlan ?? ''}</ReactMarkdown>
           </div>
         </div>
       </div>

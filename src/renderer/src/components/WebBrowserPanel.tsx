@@ -283,7 +283,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     setAddrFocused(false);
     addrRef.current?.blur();
     if (hasView) void window.cyberslots.webNavigate(sessionId, url).catch(() => undefined);
-    else webOpenInPanel(sessionId, url);
+    else void webOpenInPanel(sessionId, url).catch(() => undefined);
   }, [hasView, sessionId, webOpenInPanel]);
 
   const loadPool = useCallback((): void => {

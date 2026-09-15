@@ -7,7 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 import hljs from 'highlight.js';
 import CodeMirror from '@uiw/react-codemirror';
 import { languages } from '@codemirror/language-data';
@@ -1093,6 +1093,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   }, [findIndex, findData.matches.length]);
 
   const isMd = ext === 'md' || ext === 'markdown';
+  const isHtml = ext === 'html' || ext === 'htm';
+  const canPreview = isMd || isHtml;
   const fileName = useMemo(() => path.split(/[\\/]/).pop() ?? path, [path]);
   const draftRef = useRef(draft);
   draftRef.current = draft;
@@ -1166,7 +1168,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     fullLoadedRef.current = persisted?.full === true;
     nonTextRef.current = false;
     const e = path.split(/[.]/).pop()?.toLowerCase() ?? '';
-    const fallbackMode = e === 'md' || e === 'markdown' ? 'preview' : 'source';
+    const fallbackMode = e === 'md' || e === 'markdown' || e === 'html' || e === 'htm' ? 'preview' : 'source';
     // 图片：走 data URL 直接渲染；读不出来（非真图片/损坏）落回二进制提示。
     if (IMG_EXTS.has(e)) {
       nonTextRef.current = true;
@@ -1295,11 +1297,11 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       await window.cyberslots.fsWrite(path, draft, root);
       setText(draft);
       setConflict(null);
-      setMode(isMd ? 'preview' : 'source');
+      setMode(canPreview ? 'preview' : 'source');
       // 先同步清掉 dirty 快照，再让 React 状态落地；即使保存后立刻切会话，
       // 回来也不会把已保存内容误当未保存草稿恢复。
       useChatStore.getState().setFilePreviewView(sessionId, path, {
-        mode: isMd ? 'preview' : 'source',
+        mode: canPreview ? 'preview' : 'source',
         ...(fullLoadedRef.current ? { full: true } : {}),
       });
       return true;
@@ -1309,7 +1311,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     } finally {
       setSaving(false);
     }
-  }, [draft, isMd, path, root, sessionId, text]);
+  }, [draft, canPreview, path, root, sessionId, text]);
 
   // keymap 引用最新 save，但不随每次输入重建扩展（避免编辑器频繁重配置）。
   const saveRef = useRef(save);
@@ -1383,7 +1385,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           return;
         }
         // md 渲染预览按行号搜索没有意义：切到源码视图再开搜索（与「查看源码」同一入口）。
-        if (isMd && mode === 'preview') setMode('source');
+        if (canPreview && mode === 'preview') setMode('source');
         if (findOpen) { setFindOpen(false); return; }
         setFindOpen(true);
         setFindFocusNonce((n) => n + 1);
@@ -1408,7 +1410,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [hidden, mode, isMd, text, binary, imageUrl, findOpen, goFind, selectAllContent]);
+  }, [hidden, mode, canPreview, text, binary, imageUrl, findOpen, goFind, selectAllContent]);
 
   // 当前命中滚动到视口中线（源码视图行高恒定 20px）。折叠态由 NumberedSource
   // 收到 activeFind.line 后自动展开该行所在折叠块。
@@ -1452,11 +1454,11 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     previewScrollSaveRef.current = editorViewRef.current?.scrollDOM?.scrollTop ?? 0;
     setEditSelBtn(null);
     if (!dirty) {
-      setMode(isMd ? 'preview' : 'source');
+      setMode(canPreview ? 'preview' : 'source');
       return;
     }
     setUnsavedAsk('exit');
-  }, [dirty, isMd]);
+  }, [dirty, canPreview]);
 
   /** 自动换行（Alt+Z）：走 Compartment 显式 reconfig，不进 editExtensions
    *  依赖——整套扩展重建会抖掉折叠状态。 */
@@ -1570,7 +1572,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   /** 当前文档行数（编辑中随草稿实时变），供 DiffOverview 比例映射。 */
   const totalLines = useMemo(() => countTextLines(draft), [draft]);
   const showDiffOverview =
-    text !== null && (lineDiff.rows.size > 0 || lineDiff.dels.size > 0) && !(isMd && mode === 'preview');
+    text !== null && (lineDiff.rows.size > 0 || lineDiff.dels.size > 0) && !(canPreview && mode === 'preview');
   /** 点击概览条竖条跳转：编辑态走 CodeMirror scrollIntoView；源码态按行高比例滚。 */
   const jumpToLine = useCallback(
     (line: number): void => {
@@ -1727,7 +1729,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             {gitBase.status}
           </span>
         )}
-        {isMd && mode !== 'edit' && !imageUrl && !binary && (
+        {canPreview && mode !== 'edit' && !imageUrl && !binary && (
           <IconBtn
             title={mode === 'preview' ? t('fpViewSource') : t('fpPreview')}
             onClick={() => {
@@ -1927,6 +1929,8 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               addSelection={addSelection}
               t={t}
             />
+          ) : isHtml && mode === 'preview' ? (
+            <SandboxedHtmlPreview text={text ?? ''} path={path} />
           ) : (
             <NumberedSource
               text={text ?? ''}
@@ -1962,10 +1966,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             onClose();
           } else {
             setDraft(text ?? ''); // 放弃修改：草稿回滚到已存内容
-            setMode(isMd ? 'preview' : 'source');
+            setMode(canPreview ? 'preview' : 'source');
             // 同步清掉 dirty 快照，防止随后立即切会话又复活已放弃的草稿。
             useChatStore.getState().setFilePreviewView(sessionId, path, {
-              mode: isMd ? 'preview' : 'source',
+              mode: canPreview ? 'preview' : 'source',
               ...(fullLoadedRef.current ? { full: true } : {}),
             });
           }
@@ -2193,7 +2197,7 @@ function MdSelectionArea({
       onKeyUp={(e) => { if (e.shiftKey) evalSelection(); }}
     >
       <div className="md-body px-4 py-3">
-        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{text}</ReactMarkdown>
+        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} /> }}>{text}</ReactMarkdown>
       </div>
       {selBtn && (
         <button
@@ -2903,5 +2907,101 @@ function IconBtn({
         {children}
       </button>
     </Tip>
+  );
+}
+
+
+
+
+
+
+
+
+
+/** 文件预览 HTML 沙箱：与代码块预览共用 cs-preview:// 管道（响应头 CSP
+ *  default-src 'none' / 外部资源默认全禁 / iframe 无 allow-same-origin）。
+ *  普通点击的 HTML 文件走这里；要跑脚本/DevTools/批注请用 Alt+点击。 */
+function createHtmlPreviewId(): string {
+  try {
+    const uuid = globalThis.crypto?.randomUUID?.();
+    if (uuid) return uuid;
+  } catch {
+    /* 无 crypto.randomUUID 的环境走随机兜底 */
+  }
+  return 'p-' + Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+function readFilePreviewTheme(): { mode: 'dark' | 'light'; background?: string; foreground?: string } {
+  const root = document.documentElement;
+  const mode: 'dark' | 'light' = root.dataset.mode === 'dark' ? 'dark' : 'light';
+  let background: string | undefined;
+  let foreground: string | undefined;
+  try {
+    const style = getComputedStyle(root);
+    background = style.getPropertyValue('--bg').trim() || undefined;
+    foreground = style.getPropertyValue('--ink').trim() || undefined;
+  } catch {
+    /* 极端环境下不传色，主进程按 mode 回落缺省 */
+  }
+  return { mode, background, foreground };
+}
+
+function SandboxedHtmlPreview({ text, path }: { text: string; path: string }): JSX.Element {
+  const t = useT();
+  const [url, setUrl] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const idRef = useRef<string | null>(null);
+  if (idRef.current === null) idRef.current = createHtmlPreviewId();
+  const revisionRef = useRef(0);
+  useEffect(() => {
+    const id = idRef.current;
+    if (!id) return;
+    const publish = window.cyberslots.htmlPreviewPublish;
+    if (typeof publish !== 'function') {
+      setError(t('htmlPreviewUnsupported'));
+      return;
+    }
+    const revision = ++revisionRef.current;
+    setUrl(null);
+    setError(null);
+    void publish({
+      id,
+      raw: text,
+      lang: 'html',
+      streaming: false,
+      revision,
+      policy: { scripts: 'block', external: 'block' },
+      theme: readFilePreviewTheme(),
+    })
+      .then((res) => {
+        if (revision !== revisionRef.current) return;
+        if (res.ok) setUrl(res.url);
+        else setError(res.error === 'too-large' ? t('htmlPreviewTooLarge') : t('htmlPreviewFailed'));
+      })
+      .catch(() => {
+        if (revision === revisionRef.current) setError(t('htmlPreviewFailed'));
+      });
+  }, [text]);
+  useEffect(() => () => {
+    const id = idRef.current;
+    const release = window.cyberslots.htmlPreviewRelease;
+    if (id && typeof release === 'function') void release.call(window.cyberslots, id).catch(() => undefined);
+  }, []);
+
+  if (error) return <div className="p-4 text-ui text-ink-faint">{error}</div>;
+  if (!url) {
+    return (
+      <div className="flex h-full items-center justify-center gap-2 p-4 text-ui text-ink-faint">
+        <BrandSpinner size={12} color="var(--accent)" /> {t('loading')}
+      </div>
+    );
+  }
+  return (
+    <iframe
+      title={path}
+      src={url}
+      sandbox="allow-scripts"
+      referrerPolicy="no-referrer"
+      className="h-full w-full border-0 bg-white"
+    />
   );
 }

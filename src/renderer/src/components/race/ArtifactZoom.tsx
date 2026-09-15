@@ -7,7 +7,7 @@
 import { Download, X } from 'lucide-react';
 import { useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
@@ -56,7 +56,7 @@ export default function ArtifactZoom({
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{text}</ReactMarkdown>
           </div>
         </div>
       </div>

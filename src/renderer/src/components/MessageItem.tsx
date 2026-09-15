@@ -7,7 +7,7 @@
 
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { toolLabel } from '@shared/turnFold';
@@ -64,7 +64,8 @@ import SelectionViewerModal from './SelectionViewerModal';
 import ColumnOverlay from './ColumnOverlay';
 import { LIGHTBOX_FAILED, Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
-import MdLink, { looksLikeFilePath } from './MdLink';
+import MdLink, { looksLikeFilePath, parseLocalFileHref } from './MdLink';
+import { activateLocalFileLink, requestFilePreviewWithFeedback } from '../linkActions';
 import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
@@ -99,7 +100,7 @@ function MessageItem({
         <div className="md-body max-w-none">
           <MdFenceScope text={msg.text} streaming={msg.streaming === true}>
             <ReactMarkdown
-              remarkPlugins={defaultRemarkPlugins}
+              remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
               rehypePlugins={defaultRehypePlugins}
               components={{
                 code: (props) => <MdCode {...props} sessionId={sessionId} />,
@@ -258,8 +259,8 @@ function MdCode({
   return <code className={className}>{children}</code>;
 }
 
-/** 最终回复里的可点击文件 chip：类型图标 + 模型原文路径（保留相对路径
- *  上下文），点击在右侧 dock 的 files tab 打开预览（仅 work 会话生效）。 */
+/** 最终回复里的可点击文件 chip：与 MdLink 共用 linkActions 的修饰键分流，
+ *  普通点击预览 / Alt 内置浏览器 / Ctrl 系统浏览器，结果保持一致。 */
 function FileChip({
   path,
   sessionId,
@@ -271,12 +272,36 @@ function FileChip({
 }): JSX.Element {
   const t = useT();
   const base = path.split(/[\\/]/).pop() ?? path;
+  const target = parseLocalFileHref(path);
+  const tip = target ? (
+    <div className="space-y-0.5">
+      <div className="font-mono text-[11px]">{target.rawReference}</div>
+      <div>{t('fileLinkOpenPreview')}</div>
+      <div>{t('fileLinkOpenInternal')}</div>
+      <div>{t('fileLinkOpenExternal')}</div>
+    </div>
+  ) : (`${path} — ${t('openFileInPanel')}`);
   return (
-    <Tip content={`${path} — ${t('openFileInPanel')}`}>
+    <Tip content={tip}>
     <button
       type="button"
-      onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
-      className={`file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink ${className ?? ''}`}
+      onClick={(e) => {
+        if (!target) {
+          void requestFilePreviewWithFeedback(sessionId, path);
+          return;
+        }
+        e.preventDefault();
+        activateLocalFileLink(sessionId, target, {
+          altKey: e.altKey,
+          ctrlKey: e.ctrlKey,
+          metaKey: e.metaKey,
+          shiftKey: e.shiftKey,
+        });
+      }}
+      className={
+        'file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft transition hover:bg-bg-hover hover:text-ink ' +
+        (className ?? '')
+      }
     >
       {/* -translate-y-px 光学校正：items-center 几何居中后，mono 正文质量集中
           在 x 字高带（f/k/b/l 上升部拉高视心）、FileText 图标墨迹偏底部
@@ -1139,7 +1164,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
           <div className="md-body max-w-none">
             <MdFenceScope text={msg.text} streaming={msg.streaming === true}>
               <ReactMarkdown
-                remarkPlugins={defaultRemarkPlugins}
+                remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
                 rehypePlugins={defaultRehypePlugins}
                 components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
               >
@@ -1188,7 +1213,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <MdFenceScope text={msg.text} streaming={msg.streaming === true}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
+                <MdFenceScope text={msg.text} streaming={msg.streaming === true}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
               </div>
             </div>
           </div>
@@ -2236,7 +2261,7 @@ function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kin
             <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">{t('raceResultPlanShortWarning')}</div>
           )}
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{r.finalPlan}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} /> }}>{r.finalPlan}</ReactMarkdown>
           </div>
         </div>
       </Collapsible>

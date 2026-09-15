@@ -42,12 +42,14 @@
 - `diff` 代码块按 `+ / - / @@` 行级着色（新增 / 删除 / hunk），复制仍取 `pre.textContent` 原文。
 - CSS 位于 `src/renderer/src/styles/index.css` 的 `.md-code-block` 区域。
 
-## 七、本地文件链接解析增强（`src/renderer/src/components/MdLink.tsx`）
+## 七、本地文件链接解析与三键分流（2026-08-12 初版 · 2026-09-15 收口；src/renderer/src/components/MdLink.tsx / src/renderer/src/linkActions.ts / src/shared/localLinks.ts）
 
-- 支持 `path:12`、`path:12:8`、`path#L10-L20`、`file:///C:/...`、Windows 盘符 / UNC / POSIX 根。
-- 工作区内命中 → `requestFilePreview(sessionId, path, line)`，右侧面板打开文件并滚动到行号（`FilePreview.initialLine`，只消费一次）；工作区外绝对路径 → 资源管理器定位。
-- 无法识别为文件的非 http 链接一律 preventDefault，杜绝相对 href 误导航。
-- 测试：`src/renderer/src/components/MdLink.test.ts`。
+- 解析口径：支持 path:12、path:12:8、path#L10-L20、file:///C:/...、Windows 盘符 / UNC / POSIX 根；react-markdown v9 默认 urlTransform 会把 file:/盘符等 href 清空，现由 src/shared/localLinks.ts 的 markdownUrlTransform 统一放行，只拦死 javascript:/vbscript:/data:，桌面端全部 ReactMarkdown 接入点已挂载。
+- 行内 FileChip 与 Markdown 链接统一先 parseLocalFileHref、再走 src/renderer/src/linkActions.ts 的 activateLocalFileLink；普通点击 work 会话内打开右侧 FilePreview 并滚到行号，工作区外绝对路径退回 openIn('explorer')；悬停提示写出三个动作。
+- Alt+点击：仅 work 会话且工作区内文件打开右侧内置浏览器（file:// 交 URL 归属分类器判 local）；Ctrl/Meta+点击：openIn('browser') 系统默认浏览器；网页普通点击接入 browser.urlOpenPreference（internal/external/ask），原 Ctrl+Shift 内置放大保留。
+- .html 文件默认在 FilePreview 走 cs-preview:// 沙箱预览（iframe 无 allow-same-origin、脚本/外部资源默认 block，保留源码切换）；.md 渲染预览、代码源码高亮模式不变。
+- 失败反馈：requestFilePreview 返回结构化结果（no-session/not-work/outside-workspace/not-found/resolve-failed），文件、内置浏览器、系统浏览器、资源管理器失败统一回传原因。
+- 测试：src/renderer/src/components/MdLink.test.tsx（12 例）覆盖 URL transform、三键分流、工作区外资源管理器 fallback。
 
 ## 八、主窗显示兜底与前台唤回收口（2026-09-11）
 
@@ -69,13 +71,13 @@
 | MCP 测试 + 工具清单 | `src/main/extension/mcpTest.ts`、`src/main/ipc.ts`、`src/shared/extensionRegistry.ts`、`src/shared/types.ts`、`src/renderer/src/components/SettingsExtensions.tsx` |
 | @ 文件补全 | `src/renderer/src/components/AtFileMenu.tsx`、`src/renderer/src/components/ChipInput.tsx`、`src/renderer/src/components/Composer.tsx` |
 | 代码块折叠 + diff 着色 | `src/renderer/src/components/MdCodeBlock.tsx`、`src/renderer/src/styles/index.css` |
-| 本地文件链接解析 | `src/renderer/src/components/MdLink.tsx`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/workspace/WorkspacePanel.tsx`、`src/renderer/src/components/workspace/FilePreview.tsx` |
+| 本地文件链接解析与三键分流 | src/shared/localLinks.ts、src/renderer/src/linkActions.ts、src/renderer/src/components/MdLink.tsx、src/renderer/src/components/MessageItem.tsx、src/renderer/src/store/chatStore.ts、src/renderer/src/components/workspace/FilePreview.tsx、src/main/fs/fsService.ts、src/shared/ipc.ts |
 
 ## 验证
 
 - `npm run typecheck:node` 零错误；`npm run build` 通过（主窗显示兜底与前台唤回）。
 - `npm run typecheck`：node + web 双配置通过。
 - `npm run build`：electron-vite 生产构建通过。
-- 定向单测：`src/main/extension/mcpTest.test.ts`、`src/main/engine/sessionExport.test.ts`、`src/renderer/src/components/MdLink.test.ts`、`src/renderer/src/chipMarkers.test.ts` 全部通过。
+- 定向单测：`src/main/extension/mcpTest.test.ts`、`src/main/engine/sessionExport.test.ts`、`src/renderer/src/components/MdLink.test.tsx`、`src/renderer/src/chipMarkers.test.ts` 全部通过；本地文件链接三键分流定向单测 MdLink.test.tsx 12 例全绿；npm test 353 文件 / 2938 用例全绿。
 
 > [← 返回总览](../index.md)

@@ -8,7 +8,7 @@ import { ArrowLeft, CircleAlert, Maximize2, OctagonX, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
@@ -474,7 +474,7 @@ function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.E
   if (audit.body) {
     return (
       <div className="md-body pr-1 text-[13px]">
-        <MdFenceScope text={audit.body}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown></MdFenceScope>
+        <MdFenceScope text={audit.body}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown></MdFenceScope>
       </div>
     );
   }

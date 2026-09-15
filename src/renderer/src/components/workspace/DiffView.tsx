@@ -28,6 +28,7 @@ import { buildDiffCommentsPrompt, unsentDiffComments } from '@shared/diffComment
 import { BrandHero } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { useChatStore } from '../../store/chatStore';
+import { requestFilePreviewWithFeedback } from '../../linkActions';
 import { useT } from '../../i18n';
 import { alignRows, buildRows, foldRows, type AlignedRow, type Row } from '@shared/diffRows';
 import { Tip } from '../Tip';
@@ -402,7 +403,7 @@ export default function DiffView({
         {data !== null && data.after !== null && (
           <Tip content={t('diffOpenFullFile')}>
             <button
-              onClick={() => useChatStore.getState().requestFilePreview(sessionId, path)}
+              onClick={() => void requestFilePreviewWithFeedback(sessionId, path)}
               className="rounded-md p-1 text-ink-faint transition hover:bg-bg-active hover:text-ink"
             >
               <FileCode size={13} />

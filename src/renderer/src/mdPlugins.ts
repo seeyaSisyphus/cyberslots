@@ -15,3 +15,7 @@ export const defaultRehypePlugins: PluggableList = [
   rehypeCodeContext,
   [rehypeKatex, { strict: false, throwOnError: false }],
 ];
+
+/** react-markdown v9 的 href 变换：放行 file:/自定义协议与 Windows 盘符，
+ *  清空 javascript:/vbscript:/data:；与 MdLink 共用 shared 单实现。 */
+export { markdownUrlTransform } from '@shared/localLinks';
