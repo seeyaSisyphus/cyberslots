@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { CodexAdapter, resolvePolicies } from './CodexAdapter';
+import { CodexAdapter, collaborationModeParam, resolvePolicies } from './CodexAdapter';
 
 type Json = Record<string, unknown>;
 
@@ -285,6 +285,87 @@ describe('resolvePolicies（权限档 × plan 开关 → approvalPolicy × sandb
     expect(resolvePolicies('default', true)).toEqual({ approvalPolicy: 'on-request', sandbox: 'read-only' });
     expect(resolvePolicies('auto', true)).toEqual({ approvalPolicy: 'never', sandbox: 'read-only' });
     expect(resolvePolicies('yolo', true)).toEqual({ approvalPolicy: 'never', sandbox: 'read-only' });
+  });
+});
+
+
+describe('collaborationModeParam（plan 开关 × 模型/effort → turn/start collaborationMode）', () => {
+  it('plan 开启：mode=plan，model/effort 随 settings 下发，developerInstructions=null 走内置预设', () => {
+    expect(collaborationModeParam('gpt-5', true, 'high')).toEqual({
+      mode: 'plan',
+      settings: { model: 'gpt-5', reasoningEffort: 'high', developerInstructions: null },
+    });
+  });
+
+  it('plan 关闭：mode=default（线程 sticky 显式退出 plan）；effort 缺省回落 null', () => {
+    expect(collaborationModeParam('gpt-5', false)).toEqual({
+      mode: 'default',
+      settings: { model: 'gpt-5', reasoningEffort: null, developerInstructions: null },
+    });
+  });
+
+  it('modelId 为空返回 undefined（settings.model 协议必填，无法构造 → 退回沙盒合成形态）', () => {
+    expect(collaborationModeParam('', true, 'high')).toBeUndefined();
+    expect(collaborationModeParam('', false)).toBeUndefined();
+  });
+});
+
+
+describe('CodexAdapter 原生 Plan item 通道', () => {
+  const planDocs = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'plan.document' }> => e.type === 'plan.document');
+
+  it('item/completed 的 plan item 投 plan.document（权威全文），item/started 空文本不投', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'plan', id: 't1-plan', text: '' },
+    });
+    expect(planDocs(events)).toHaveLength(0);
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'plan', id: 't1-plan', text: '# 最终方案\n- first\n- second\n' },
+    });
+    const docs = planDocs(events);
+    expect(docs).toHaveLength(1);
+    expect(docs[0]!.text).toBe('# 最终方案\n- first\n- second\n');
+    expect(docs[0]!.turnId).toBe(1);
+    expect(docs[0]!.questionRequestId).toBeUndefined();
+    // plan 正文不得混入普通正文流。
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    void adapter.dispose();
+  });
+
+  it('空文本的 completed plan item 不投 plan.document', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'plan', id: 't1-plan', text: '   ' },
+    });
+    expect(planDocs(events)).toHaveLength(0);
+    void adapter.dispose();
+  });
+
+  it('item/plan/delta 不渲染（非权威增量）：无 text.delta / plan.document / 审计事件', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/plan/delta', { threadId: 'thread-parent', turnId: 't1', itemId: 't1-plan', delta: '# 最终方案\n- fi' });
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    expect(planDocs(events)).toHaveLength(0);
+    void adapter.dispose();
+  });
+
+  it('子代理线程的 plan item 进子代理通道忽略路径，不投父回合 plan.document', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/completed', {
+      threadId: 'sub-1',
+      turnId: 'st',
+      item: { type: 'plan', id: 'st-plan', text: '# 子代理方案' },
+    });
+    expect(planDocs(events)).toHaveLength(0);
+    void adapter.dispose();
   });
 });
 

@@ -4767,10 +4767,11 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
         // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。
         // 仅对"像文档"的文本生效：模型偶尔把工具调用 JSON 当正文吐
         // （e2e 实测），那类内容不该包成计划卡。
-        // 引擎限定（planStreamsAsText）：kimi/claude/opencode/omp 的计划走
-        // 专属通道（计划文件 + 评审/审批，或 ExitPlanMode 入参 → plan.update），
+        // 引擎限定（planStreamsAsText）：kimi/claude/opencode/omp/codex 的计划
+        // 走专属通道（计划文件 + 评审/审批，或 codex 原生 Plan item → plan.document），
         // 正文流只是普通回复，提升会把回复摘要误判成计划卡（实测 kimi：
-        // 回复卡 + 评审卡双 Plan 同屏）；仅 codex 等计划即正文流的引擎提升。
+        // 回复卡 + 评审卡双 Plan 同屏；codex：388 字符诊断文本被误提升）；
+        // 仅 antigravity 等计划即正文流的引擎提升。
         if (
           event.type === 'text.delta' &&
           ui.modes.planMode &&

@@ -1255,10 +1255,12 @@ export type EngineEvent =
   /** sessionLevel：会话级待办回填（引擎持久待办的启动同步，如 opencode resume
    *  GET /session/:id/todo）——不属于任何对话回合，渲染层不落内联卡片。 */
   | { type: 'plan.update'; turnId: number; entries: PlanEntry[]; sessionLevel?: boolean }
-  /** plan_exit 拦截后投递的计划文档（opencode 实验计划模式）——渲染层据此
-   *  落 PlanDoc 正文卡；questionRequestId 供「按此计划实施」按钮回答 plan_exit
-   *  question（答 Yes → opencode 内部切 build agent + 注入实施 prompt）。 */
-  | { type: 'plan.document'; turnId: number; text: string; questionRequestId: string }
+  /** 原生计划通道投递的计划文档 —— 渲染层据此落 PlanDoc 正文卡。
+   *  opencode（plan_exit 拦截）：questionRequestId 携带挂起的 plan_exit 提问，
+   *  「按此计划实施」按钮据此答 Yes（opencode 内部切 build agent + 注入实施 prompt）。
+   *  codex（collaborationMode plan 原生 Plan item）：无 plan_exit 提问，
+   *  questionRequestId 缺省 —— 按钮走「退 plan + 发实施指令」通用路径。 */
+  | { type: 'plan.document'; turnId: number; text: string; questionRequestId?: string }
   | {
       type: 'permission.request';
       turnId: number;

@@ -89,7 +89,9 @@ export interface CodexAdapterOptions {
   cwd: string;
   modelId?: string;
   permissionMode?: PermissionMode;
-  /** 计划模式独立开关（与权限档正交）：plan 期间沙盒锁 read-only，不动审批轴。 */
+  /** 计划模式独立开关（与权限档正交）：plan 期间沙盒锁 read-only（不动审批轴），
+   *  并随 turn/start 下发 collaborationMode 开启 codex 原生 Plan 通道（模型经
+   *  <proposed_plan> 产出专属 Plan item，普通正文不再被误判为计划卡）。 */
   planMode?: boolean;
   /** Resume an existing thread instead of starting a new one. */
   resumeThreadId?: string;
@@ -145,6 +147,27 @@ export function resolvePolicies(mode: PermissionMode, plan: boolean): { approval
   return {
     approvalPolicy: mode === 'default' ? 'on-request' : 'never',
     sandbox: plan ? 'read-only' : mode === 'yolo' ? 'danger-full-access' : 'workspace-write',
+  };
+}
+
+/** planMode × 当前模型/effort → turn/start 的 collaborationMode（codex 原生协作模式，
+ *  app-server 协议 ≤0.144 起、Plan item 与 item/plan/delta ≤0.93 起，支持窗口内无需版本门）。
+ *  developerInstructions: null = codex 内置预设（plan.md 指导模型产出 <proposed_plan>；
+ *  default.md 显式宣告 plan 指令失效）。协作模式是线程 sticky 设置：plan→default
+ *  必须显式下发才能退出，故非 plan 也照常发送（default 预设仅 19 行模式说明，
+ *  与 codex TUI 常态一致；config 级 developer_instructions 注入与其叠加不互斥）。
+ *  协作模式的 reasoningEffort 优先于 turn/start 顶层 effort 参数 —— 必须随 settings 下发。
+ *  settings.model 为协议必填：modelId 为空（未选模型且 ~/.codex 无默认）返回 undefined，
+ *  原生 Plan 通道不开，退回 read-only 沙盒合成形态。 */
+export function collaborationModeParam(modelId: string, plan: boolean, effort?: string): Json | undefined {
+  if (!modelId) return undefined;
+  return {
+    mode: plan ? 'plan' : 'default',
+    settings: {
+      model: modelId,
+      reasoningEffort: effort ?? null,
+      developerInstructions: null,
+    },
   };
 }
 
@@ -542,6 +565,10 @@ export class CodexAdapter implements EngineAdapter {
     };
     if (this.modelId) params.model = this.modelId;
     if (effort) params.effort = effort;
+    // codex 原生协作 Plan 模式：plan 开关随回合下发（线程 sticky，plan→default
+    // 必须显式下发退出）；effort 由 settings.reasoningEffort 承载（优先于顶层 effort）。
+    const collaborationMode = collaborationModeParam(this.modelId, this.plan, effort);
+    if (collaborationMode) params.collaborationMode = collaborationMode;
 
     try {
       const done = new Promise<void>((resolve) => {
@@ -642,7 +669,7 @@ export class CodexAdapter implements EngineAdapter {
     this.emit({ type: 'modes.update', current: mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
   }
 
-  /** 计划模式独立开关：只动 sandbox 轴（plan=read-only），审批档不变。 */
+  /** 计划模式独立开关：动 sandbox 轴（plan=read-only）+ 协作模式轴（plan/default），审批档不变。 */
   async setPlanMode(active: boolean): Promise<void> {
     this.plan = active;
     await this.syncThreadPolicies();
@@ -651,7 +678,8 @@ export class CodexAdapter implements EngineAdapter {
 
   /** 热同步线程级策略（setMode/setPlanMode 共用，两轴新值一起下发）：goal
    *  continuation 等引擎自发回合不走 turn/start 传参，只认线程存量设置 — 不同步的话，
-   *  切到 YOLO 后续跑回合仍会按旧策略弹授权（沙箱受限命令）。失败静默：prompt
+   *  切到 YOLO 后续跑回合仍会按旧策略弹授权（沙箱受限命令）。协作模式同为线程
+   *  sticky：plan 开关热切必须即时落线程（plan→default 显式退出）。失败静默：prompt
    *  回合有 turn/start 兜底；旧版 codex 无此实验方法同样吞掉。 */
   private async syncThreadPolicies(): Promise<void> {
     const policies = resolvePolicies(this.mode, this.plan);
@@ -661,11 +689,14 @@ export class CodexAdapter implements EngineAdapter {
     const sandboxPolicy: Json = { type: SANDBOX_POLICY_TAG[policies.sandbox] ?? policies.sandbox };
     const roots = this.opts.extraWritableRoots ?? [];
     if (policies.sandbox === 'workspace-write' && roots.length) sandboxPolicy.writableRoots = roots;
+    // 协作模式随线程策略同步；effort 不随开关改动（reasoningEffort: null = 模型默认档）。
+    const collaborationMode = collaborationModeParam(this.modelId, this.plan);
     try {
       await this.requireRpc().request('thread/settings/update', {
         threadId: this.threadId,
         approvalPolicy: policies.approvalPolicy,
         sandboxPolicy,
+        ...(collaborationMode ? { collaborationMode } : {}),
       });
     } catch {
       /* 旧版 codex 无此实验方法 — 忽略 */
@@ -869,6 +900,11 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'item/agentMessage/delta':
         this.emit({ type: 'text.delta', turnId, text: String(params.delta ?? '') });
+        return;
+      case 'item/plan/delta':
+        // 原生 Plan item 的流式增量：计划正文以 item/completed 的 Plan item 为权威
+        //（协议明示 delta 拼接不一定等于完成态），这里不渲染；显式吞掉防落
+        // unknown-event 兼容审计（小写 delta 后缀不在 *Delta 豁免口径内）。
         return;
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta':
@@ -1467,6 +1503,15 @@ export class CodexAdapter implements EngineAdapter {
           status,
         });
         this.compactReportId = id;
+        return;
+      }
+      case 'plan': {
+        // codex 原生 Plan item（collaborationMode: plan 下模型产出 <proposed_plan>）。
+        // item/started 文本为空、item/completed 才是权威全文 —— 只在非空时投
+        // plan.document，渲染层据此落 Plan 文档卡（无 plan_exit 提问，
+        // questionRequestId 缺省走「退 plan + 发实施指令」通用路径）。
+        const text = String(item.text ?? '');
+        if (text.trim()) this.emit({ type: 'plan.document', turnId, text });
         return;
       }
       default:

@@ -1,4 +1,4 @@
-本章 208 个功能模块（编号至 4.215）已按模块拆分为独立文件：
+本章 209 个功能模块（编号至 4.216）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -208,3 +208,4 @@
 | 4.213 屏幕边缘发光指示（ControlGlow）范围配置化（分控制源控制 · browser/computer use 执行可见性提示分级 · 4 档偏好切换 · 设置持久化与首帧未回流安全兜底） | [04-213-control-glow-scope-configuration.md](04-213-control-glow-scope-configuration.md) |
 | 4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系（Radio-Checkbox 视觉心智 · 项目三态联动全选 · 移动端多选吸底操作栏与返回键拦截 · 左右滑动手势互斥 · 批量还原与删除二次确认） | [04-214-archived-sessions-batch-selection-and-project-select-all.md](04-214-archived-sessions-batch-selection-and-project-select-all.md) |
 | 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 144） | [04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) |
+| 4.216 Codex 原生协作 Plan 模式接入与正文启发式门禁收口（collaborationMode 协议下发 · 原生 Plan item 权威全文提取 · 彻底根除普通长回复误判 PlanDoc · 契约 146） | [04-216-codex-native-collaboration-plan-mode.md](04-216-codex-native-collaboration-plan-mode.md) |

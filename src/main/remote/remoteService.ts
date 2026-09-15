@@ -968,6 +968,10 @@ export class RemoteService {
         break;
       }
       case 'plan.document': {
+        // 仅 opencode plan_exit（携带挂起提问 requestId）需要移动审批卡；
+        // codex 原生 Plan item 无 plan_exit 提问 —— 计划经消息投影的 planDoc
+        // 卡到达手机端（卡内自带实施入口），跳过审批卡防挂出一张永不可答的评审卡。
+        if (!ev.questionRequestId) break;
         const card = this.tracker.addPlanDocument(meta, ev.questionRequestId, ev.text);
         if (card) {
           this.push('approval.new', card);

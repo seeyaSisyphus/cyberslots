@@ -483,3 +483,5 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 144. **系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位契约（强制）**：桌面端无边框窗口原生三键覆盖层（`titleBarOverlay`）背景色必须统一保持全透明（`WCO_OVERLAY_COLOR = 'rgba(0, 0, 0, 0)'`），严禁使用不透明画布底色导致全屏发光提示（`ControlGlow`）在右上角被实心方角截断；所有顶部通栏拖拽条（主窗 40px 标题条与内置浏览器 36px 页签条）右侧必须挂载让位样式（`.titlebar-right-inset`：`calc(100% - env(titlebar-area-width, 100%) + 8px)`），使标题栏右上角按钮（如通知中心铃铛）物理排布在三键左侧并保持安全呼吸间隙，严禁让交互控件被系统三键覆盖层遮挡导致不可见或点击失效。
 
 145. **子代理委派交由模型自主与 Capability 开关三原则契约（强制）**：Swarm 等子代理能力只保留引擎原生协议面（如 kimi KAP `agent_config.swarm_mode`，会话级显式控制），严禁再引入全局提示词前缀或"软引导"开关向发送正文注入委派指令（污染引擎消息历史且与现代模型自主性冗余）；无原生面的引擎不渲染该类控件，子代理派发交由模型按任务自主决策，需要委派偏好时走核心 prompt / 子代理角色配置表达。
+
+146. **Codex 原生协作 Plan 模式与正文启发式门禁契约（强制）**：Codex 计划模式必须通过 turn/start 原生 `collaborationMode`（mode: plan/default，effort 随 settings 下发）开启通道，并由原生 Plan item（`item/completed`）权威全文触发 `plan.document`；严禁依赖文本长度等前端启发式（`looksLikePlanDoc` 对 codex 必须保持关闭）把普通长回复误提升为 PlanDoc 卡片；协作模式属线程 sticky 状态，退出 Plan 模式必须显式下发 `mode: default` 复位线程。

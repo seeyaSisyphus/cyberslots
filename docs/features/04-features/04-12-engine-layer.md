@@ -59,4 +59,9 @@
   - **随之下线**：responses↔chat 转换（用自备第三方号跑 codex）、代理侧 `stripOldImages` 历史图片迟滞剥离、代理侧 tool_search→function 降级与 `mcp__` 命名空间回程拆分、MiniMax Anthropic web_search 侧信道、kimi 额度守护 / effort 注入 —— 这些能力原先只在路由模式可达，随代理层一并消失。
   - **验证**：`npm run typecheck` 双配置 + hooks-guard / check-reuse 通过；`npm test` 342 文件 / 2781 用例全绿；`npm run build` 通过。
 
+
+- **Codex 原生协作 Plan 模式接入与正文启发式门禁收口（2026-09-15 追加，功能设计遗漏与协议通道补齐，详见 §4.216 与 [index.md](../index.md) 同日条目）**：
+  - **背景与根因**：Codex Plan 模式此前仅靠只读沙盒（`sandbox: 'read-only'`）模拟，未向下发原生 `collaborationMode` 协议参数；前端依靠 `looksLikePlanDoc`（字数 > 300）暴力提升 PlanDoc，导致普通长诊断回复（如 388 字符代码分析）被误判为方案卡并强挂实施按钮。属「原生协作协议通道缺失与前端启发式误伤」的功能设计遗漏。
+  - **核心落地**：`CodexAdapter` 增加 `collaborationModeParam`，在 `runTurn` 与 `syncThreadPolicies` 中下发 `mode: plan/default`（携带 model/reasoningEffort 与 null developerInstructions 自动加载官方预设），退出 Plan 时显式下发 default 复位 sticky 状态；处理 `item/completed`（type: 'plan'）原生权威全文并派发 `plan.document`，静默拦截 `item/plan/delta`；`src/shared/types.ts` 将 `questionRequestId` 设为可选以支持无提问的自主计划；`src/renderer/src/planDoc.ts` 中 `planStreamsAsText` 正式排除 codex（彻底关闭启发式猜测）；`RemoteService` 增加无 questionRequestId 时跳过待办审批卡守卫，防止手机端挂出幽灵审批卡。
+  - **验证**：`npm run typecheck` 通过；vitest 全量 352 测试套件 / 2929 用例通过；本机 codex 0.152.1 实测探针 `probes/_codex-plan-collab.cjs` 验证计划生命周期与普通长回复零 plan item。
 > [← 返回总览](../index.md)

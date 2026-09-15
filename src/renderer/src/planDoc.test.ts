@@ -63,15 +63,17 @@ describe('collapsePlanDocsPerTurn', () => {
 });
 
 describe('planStreamsAsText', () => {
-  it('kimi / claude / opencode / omp 有专属计划通道（计划文件+评审或工具入参），正文流不做 planDoc 提升', () => {
+  it('kimi / claude / opencode / omp / codex 有专属计划通道（计划文件+评审或原生 Plan item），正文流不做 planDoc 提升', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
     expect(planStreamsAsText('opencode')).toBe(false);
     expect(planStreamsAsText('omp')).toBe(false);
+    // codex 已接原生协作 Plan 模式（collaborationMode → <proposed_plan> → Plan item → plan.document），
+    // 普通长正文（无 <proposed_plan>）不得再被启发式提升为计划卡。
+    expect(planStreamsAsText('codex')).toBe(false);
   });
 
-  it('codex（read-only 沙盒合成 plan 模式）计划即正文流，仍需提升', () => {
-    expect(planStreamsAsText('codex')).toBe(true);
+  it('antigravity（冻结未核查）与未知引擎保持原行为，仍需提升', () => {
     expect(planStreamsAsText('antigravity')).toBe(true); // 未核查，保持原行为
     expect(planStreamsAsText(undefined)).toBe(true);
   });
