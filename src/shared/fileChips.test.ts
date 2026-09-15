@@ -96,9 +96,9 @@ describe('composeWithFileChips', () => {
     expect(composeWithFileChips('正文', [])).toBe('正文');
   });
 
-  it('有正文时标记以整行追加末尾', () => {
+  it('有正文时标记以整行块前置开头', () => {
     expect(composeWithFileChips('看下这两个', [{ name: 'a.ts', path: '/r/a.ts' }, { name: 'b.ts', path: '/r/b.ts' }])).toBe(
-      '看下这两个\n\na.ts(/r/a.ts)\nb.ts(/r/b.ts)',
+      'a.ts(/r/a.ts)\nb.ts(/r/b.ts)\n\n看下这两个',
     );
   });
 

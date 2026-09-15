@@ -95,15 +95,30 @@ export function extractFileChips(text: string, filePaths: readonly string[]): { 
     out = out.slice(0, idx) + out.slice(idx + marker.length);
     chips.push({ name: fileChipName(p), path: p });
   }
-  // 摘除标记后清理因此产生的首尾空行/空白（标记恒以整行追加在正文末尾）。
+  // 摘除标记后清理因此产生的首尾空行/空白（标记以整行块置于正文开头）。
   return { text: out.replace(/\n{3,}/g, '\n\n').trim(), chips };
 }
 
-/** 发送拼装：把胶囊标记以整行追加在正文末尾（空正文时纯标记）。
- *  引擎语义与「文本通道追加 name(path)」完全一致，attachments 另走附件通道。 */
+/** 发送拼装：把胶囊标记以整行块前置到正文开头（空正文时纯标记）。
+ *  引擎语义 = 先给文件路径再给诉求；attachments 另走附件通道。 */
 export function composeWithFileChips(text: string, chips: readonly DraftFileChip[]): string {
   if (!chips.length) return text;
   const markers = chips.map((c) => fileChipMarker(c.path)).join('\n');
   const t = text.trim();
-  return t ? `${t}\n\n${markers}` : markers;
+  return t ? `${markers}\n\n${t}` : markers;
+}
+
+/** 文件路径扩展名白名单（对齐 FILE_ICONS + 常见文本类）——行内代码 chip
+ *  判定用：宁可漏判也不把 `reasoning: true` 这类配置键误判成文件。 */
+export const FILE_EXT_RE =
+  /\.(tsx?|jsx?|mjs|cjs|mts|cts|json|jsonc|md|markdown|css|scss|less|styl|vue|svelte|html?|xml|py|rs|go|java|kts?|c|h|cc|cpp|hpp|sh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|conf|cfg|svg|png|jpe?g|gif|webp|ico|txt|lock|sql)$/i;
+
+/** 行内代码 chip 的严格文件路径判定（桌面/手机 AI 正文共用单实现；
+ *  允许空格剥行号前的纯路径、拒绝 URL、必须命中扩展名白名单）。 */
+export function looksLikeFilePath(s: string): boolean {
+  const v = s.trim();
+  if (!v || v.length > 260 || /\s/.test(v)) return false;
+  if (/^https?:\/\//i.test(v)) return false;
+  const base = v.split(/[\\/]/).pop() ?? '';
+  return FILE_EXT_RE.test(base);
 }

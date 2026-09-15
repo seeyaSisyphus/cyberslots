@@ -15,6 +15,10 @@ export const MdFenceUnclosedContext = createContext(false);
  *  避免行数越过阈值时整块高度突变，把阅读位置甩出屏幕。 */
 export const MdStreamingContext = createContext(false);
 
+/** true = 当前 code 节点位于围栏块内（MdPre 下发）——行内代码与块级代码
+ *  分流判定（行内代码像文件路径才渲染 FileChip，块级路径不换 chip）。 */
+export const MdInPreContext = createContext(false);
+
 /** MdPre 消费：本次渲染的源文本是否带未闭合围栏。 */
 export function useSourceHasUnclosedFence(): boolean {
   return useContext(MdFenceUnclosedContext);

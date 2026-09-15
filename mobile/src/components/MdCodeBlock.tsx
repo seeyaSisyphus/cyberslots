@@ -8,7 +8,7 @@ import { Children, Fragment, isValidElement, useContext, useMemo, useRef, useSta
 import { Check, ChevronDown, ChevronUp, Copy, Eye } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
-import { MdFenceUnclosedContext, MdStreamingContext } from './mdFence';
+import { MdFenceUnclosedContext, MdStreamingContext, MdInPreContext } from './mdFence';
 import MdMermaid from './MdMermaid';
 import MdHtmlPreview, { type HtmlPreviewSettings } from './MdHtmlPreview';
 import { classifyHtmlFence } from '@shared/htmlPreview';
@@ -161,7 +161,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
         ref={preRef}
         style={canCollapse && !expanded ? { maxHeight: `${threshold * 1.55 * 12 + 10}px`, overflowY: 'hidden' } : undefined}
       >
-        {codeBody}
+        <MdInPreContext.Provider value={true}>{codeBody}</MdInPreContext.Provider>
       </pre>
       {canCollapse && (
         <button

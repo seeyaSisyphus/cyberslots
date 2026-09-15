@@ -2,26 +2,17 @@ import type { MouseEvent, ReactNode } from 'react';
 import { Tip } from './Tip';
 
 import { useChatStore } from '../store/chatStore';
+import { FILE_EXT_RE } from '@shared/fileChips';
 
-/** 文件路径判定 — 必须命中已知扩展名白名单（对齐 FILE_ICONS + 常见文本类），
- *  宁可漏判也不把 `reasoning: true` / `chain_valid` 这类配置键误判成文件。 */
-const FILE_EXT_RE =
-  /\.(tsx?|jsx?|mjs|cjs|mts|cts|json|jsonc|md|markdown|css|scss|less|styl|vue|svelte|html?|xml|py|rs|go|java|kts?|c|h|cc|cpp|hpp|sh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|conf|cfg|svg|png|jpe?g|gif|webp|ico|txt|lock|sql)$/i;
+/** looksLikeFilePath / FILE_EXT_RE 已下沉共享 fileChips（手机端同判定单实现）；
+ *  looksLikeFilePath 此处 re-export 保持既有引用（MessageItem 等）不动。 */
+export { looksLikeFilePath } from '@shared/fileChips';
 
 /** 网页 URL 只认 http(s) —— 分流的第一道判据。 */
 const WEB_URL_RE = /^https?:\/\//i;
 
 /** 绝对路径：Windows 盘符 / UNC / POSIX 根。 */
 const ABS_PATH_RE = /^([a-zA-Z]:[\\/]|\\\\|\/)/;
-
-/** 行内代码 chip 的严格文件路径判定（MdCode 使用；允许空格、剥行号）。 */
-export function looksLikeFilePath(s: string): boolean {
-  const v = s.trim();
-  if (!v || v.length > 260 || /\s/.test(v)) return false;
-  if (/^https?:\/\//i.test(v)) return false;
-  const base = v.split(/[\\/]/).pop() ?? '';
-  return FILE_EXT_RE.test(base);
-}
 
 export interface LocalLinkTarget {
   path: string;

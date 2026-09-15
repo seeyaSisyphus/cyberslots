@@ -227,8 +227,10 @@ describe('SessionPage 回退提问整链路', () => {
       // 1. 找到 user 气泡（后来的提问是列表里第二个 user 气泡文本）
       // 注意：外层 data-item-key 包装的 textContent 也是纯文本，必须取最深的那个
       // 文本 div，mousedown 才能冒泡经过绑定了 useLongPress 的 max-w-[85%] 容器。
+      // 限定在消息流 [data-msg-id] 内查找——吸顶提问胶囊（QuestionPin）是纯只读
+      // 浮动层，其文案与气泡正文相同，不参与长按。
       const bubbles = Array.from(document.querySelectorAll('div')).filter(
-        (d) => d.textContent === '后来的提问',
+        (d) => d.textContent === '后来的提问' && d.closest('[data-msg-id]'),
       );
       const bubble = bubbles[bubbles.length - 1];
       expect(bubble).toBeTruthy();
