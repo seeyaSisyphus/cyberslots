@@ -485,3 +485,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 145. **子代理委派交由模型自主与 Capability 开关三原则契约（强制）**：Swarm 等子代理能力只保留引擎原生协议面（如 kimi KAP `agent_config.swarm_mode`，会话级显式控制），严禁再引入全局提示词前缀或"软引导"开关向发送正文注入委派指令（污染引擎消息历史且与现代模型自主性冗余）；无原生面的引擎不渲染该类控件，子代理派发交由模型按任务自主决策，需要委派偏好时走核心 prompt / 子代理角色配置表达。
 
 146. **Codex 原生协作 Plan 模式与正文启发式门禁契约（强制）**：Codex 计划模式必须通过 turn/start 原生 `collaborationMode`（mode: plan/default，effort 随 settings 下发）开启通道，并由原生 Plan item（`item/completed`）权威全文触发 `plan.document`；严禁依赖文本长度等前端启发式（`looksLikePlanDoc` 对 codex 必须保持关闭）把普通长回复误提升为 PlanDoc 卡片；协作模式属线程 sticky 状态，退出 Plan 模式必须显式下发 `mode: default` 复位线程。
+
+147. **HTML 代码块沙箱预览与双端同策契约（强制）**：聊天 ```` ```html ```` 围栏的实时预览必须走 `src/shared/htmlPreview.ts` 单一真源（三态分类 + CSP 生成 + 片段脚手架），桌面经 `cs-preview://` 自定义协议以**响应头 CSP** 承载、手机经 `iframe srcdoc` + 文档内 meta CSP 承载，两端策略串逐字一致；iframe 恒 `sandbox="allow-scripts"`，永不加 `allow-same-origin`（亦不放 popups/forms/modals/downloads/top-navigation），不向预览帧注入任何主进程桥，量高消息必须双闸校验（`event.source === iframe.contentWindow` + `data.source === 'cs-preview'`）；流式期 `script-src` 恒 `'nonce-…'` 只放行量高 runtime、作者脚本一律不执行，收尾才切 `'unsafe-inline'` 且该分支绝不带 nonce；外部资源默认全禁、放开也只追加 `https:`，`eval` 恒 false 并由主进程强制裁决。
+
+148. **预览放大画布手势与滚动契约（强制）**：放大弹窗的缩放/平移数学必须复用 `src/shared/zoomPan.ts`（内容中心 = 舞台中心，`x/y` 是内容中心相对舞台中心的**向下**平移量）；长文档打开 / 适应宽度 / 重置 / 双击回 1× 一律**顶边对齐**（`topAlignedTransform`，`y = +溢出/2`，取负会落到文档末尾），用户未交互期间任何尺寸或真实高度变化都重算到顶部、交互后只做边界夹紧；「交互模式」必须用舞台尺寸 iframe 保帧内原生滚动（撑成整篇高度即成不可滚动死面板），仅「手势模式」用整页画布做平移/缩放，缩放类按钮在交互模式点击须自动切回手势模式再执行。
