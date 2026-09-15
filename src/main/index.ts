@@ -44,6 +44,7 @@ import {
   attachWindowBoundsPersistence,
   attachZoomShortcuts,
   boundsForBrowserWindow,
+  migrateLoginItem,
   resolveInitialWindowBounds,
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
@@ -432,6 +433,8 @@ function startApp(): void {
     // toast 点击激活靠开始菜单 AUMID 快捷方式路由回本应用；dev 模式历史上
     // 从未创建过快捷方式，点 toast 无反应。启动即幂等确保其在位（失败不阻塞）。
     void ensureToastShortcut();
+    // 登录项改名迁移：历史 AUMID 值名 → 品牌值名（任务管理器「启动」页显示 CyberSlots）。
+    migrateLoginItem();
     const settings = new SettingsStore();
     settingsStore = settings;
     // 日志保留时长注入：initLogger 已按默认 14 天清过一轮，此处按用户配置

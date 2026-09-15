@@ -136,21 +136,69 @@ export interface LoginItemStatus {
   platform: string;
 }
 
-export function loginItemStatus(): LoginItemStatus {
-  const supported = app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin');
-  const settings = app.getLoginItemSettings();
-  return {
-    supported,
-    enabled: supported ? settings.openAtLogin : false,
-    isPackaged: app.isPackaged,
-    platform: process.platform,
-  };
+/**
+ * Windows 登录项在注册表 Run 下的「值名」。Electron 的缺省值是 app 的
+ * AppUserModelId()（com.cyberslots.desktop），任务管理器「启动」页会原样显示
+ * 这串 AUMID —— 显式指定品牌名，启动项才显示为 CyberSlots。
+ */
+const LOGIN_ITEM_NAME = 'CyberSlots';
+/** 历史版本以 AUMID 当值名写入的登录项：迁移时清理，避免开机双重启动。 */
+const LEGACY_LOGIN_ITEM_NAMES = ['com.cyberslots.desktop'];
+
+/**
+ * Windows 上 Electron 的 openAtLogin 只认「AUMID 命名」那个注册表值
+ * （见 browser_win.cc 的 GetLoginItemSettings），改用品牌值名后它会恒为 false，
+ * 因此启用状态统一从 launchItems（按 exe 路径匹配的 Run 条目清单）按值名判定。
+ */
+function windowsLoginItemEnabled(): boolean {
+  const items = app.getLoginItemSettings().launchItems ?? [];
+  const branded = items.find((item) => item.name === LOGIN_ITEM_NAME);
+  if (branded) return branded.enabled !== false;
+  return items.some((item) => LEGACY_LOGIN_ITEM_NAMES.includes(item.name) && item.enabled !== false);
 }
 
+/** 删除历史 AUMID 值名登录项（含其在 StartupApproved 下的启停记录）。 */
+function clearLegacyLoginItems(): void {
+  for (const name of LEGACY_LOGIN_ITEM_NAMES) {
+    app.setLoginItemSettings({ openAtLogin: false, name });
+  }
+}
+
+export function loginItemStatus(): LoginItemStatus {
+  const supported = app.isPackaged && (process.platform === 'win32' || process.platform === 'darwin');
+  const enabled = !supported
+    ? false
+    : process.platform === 'win32'
+      ? windowsLoginItemEnabled()
+      : app.getLoginItemSettings().openAtLogin;
+  return { supported, enabled, isPackaged: app.isPackaged, platform: process.platform };
+}
 
 export function setLoginItemEnabled(enabled: boolean): LoginItemStatus {
   const status = loginItemStatus();
   if (!status.supported) return status;
-  app.setLoginItemSettings({ openAtLogin: enabled });
+  app.setLoginItemSettings({ openAtLogin: enabled, name: LOGIN_ITEM_NAME });
+  // 清掉历史 AUMID 登录项：开启时杜绝登录双重启动，关闭时确保「关就是关」。
+  if (process.platform === 'win32') clearLegacyLoginItems();
   return loginItemStatus();
+}
+
+/**
+ * 登录项改名迁移（幂等）：把历史「AUMID 值名」启动项换成品牌值名并保留启用状态；
+ * 已在任务管理器里停用的（enabled=false）不复活。失败只记日志，不阻塞启动。
+ */
+export function migrateLoginItem(): void {
+  if (process.platform !== 'win32' || !app.isPackaged) return;
+  try {
+    const items = app.getLoginItemSettings().launchItems ?? [];
+    const legacy = items.filter((item) => LEGACY_LOGIN_ITEM_NAMES.includes(item.name));
+    if (legacy.length === 0) return;
+    const branded = items.some((item) => item.name === LOGIN_ITEM_NAME);
+    const wasEnabled = !branded && legacy.some((item) => item.enabled !== false);
+    clearLegacyLoginItems();
+    if (wasEnabled) app.setLoginItemSettings({ openAtLogin: true, name: LOGIN_ITEM_NAME });
+    log.info('app.startup', 'login item renamed to branded value name', { wasEnabled });
+  } catch (err) {
+    log.warn('app.startup', 'login item migration failed', undefined, err);
+  }
 }
