@@ -339,6 +339,16 @@ body {
   vertical-align: 0.04em;
 }
 
+/* 文件引用胶囊（用户气泡魔法贴 + AI 正文行内 FileChip 共用）：相对基线下移 1px 的
+   光学校正移植自桌面 .file-chip（桌面 index.css 注释链：relative 不产合成层保 LCD
+   亚像素抗锯齿，禁用 translateY）。移动端 13.5px 气泡 / 15px 正文环境**尚未真机实测**
+   ——按契约 ⑨ ④「新增行内胶囊必须真实环境实测」，先与桌面同值起步，实测出墨迹
+   质心差后只改这一个数，并在此补实测记录与推导（同上方 code-latin-ctx 注释纪律）。 */
+.file-chip {
+  position: relative;
+  top: 1px;
+}
+
 .md-body a {
   color: var(--accent);
   text-decoration: underline;

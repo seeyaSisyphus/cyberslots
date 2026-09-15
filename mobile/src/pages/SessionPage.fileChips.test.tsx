@@ -3,7 +3,7 @@
  *
  * SessionPage 文件魔法贴发送管线契约测试：
  *  - 输入框持有文件魔法贴胶囊（remoteStore.draftFiles）时，发送按钮在空文本下可用；
- *  - 发送时正文末尾拼装 `name(path)` 标记（引擎语义与旧文本通道一致），
+ *  - 发送时正文开头拼装 `name(path)` 标记块（先文件路径后诉求），
  *    路径经 fileAttachments 附件通道上送；
  *  - 发送成功后输入框与胶囊草稿清空。
  */
@@ -114,7 +114,7 @@ describe('SessionPage 文件魔法贴发送', () => {
     expect(sendCalls.length).toBe(1);
     expect(sendCalls[0][1]).toMatchObject({
       sessionId: SID,
-      text: '帮我看看这个文件\n\nmain.ts(D:/proj/main.ts)',
+      text: 'main.ts(D:/proj/main.ts)\n\n帮我看看这个文件',
       fileAttachments: ['D:/proj/main.ts'],
     });
 

@@ -85,6 +85,7 @@ export function WorkspaceFilesSheet({
   onClose,
   onAddToDraft,
   onAddFileRef,
+  openFile,
 }: {
   initialTab?: 'files' | 'changes';
   open: boolean;
@@ -97,6 +98,8 @@ export function WorkspaceFilesSheet({
   onAddToDraft?: (snippet: string) => void;
   /** 文件引用魔法贴出口（透传 FilePreviewView，输入框胶囊行）。 */
   onAddFileRef?: (ref: { name: string; path: string }) => void;
+  /** 外部点名打开某文件（气泡魔法贴/FileChip 点击，nonce 驱动连点同文件也重定位）。 */
+  openFile?: { path: string; nonce: number } | null;
 }): JSX.Element | null {
   const showToast = useRemoteStore((s) => s.showToast);
   const roots = useMemo<string[]>(() => {
@@ -252,6 +255,16 @@ export function WorkspaceFilesSheet({
       if (initialTab) setTab(initialTab);
     }
   }, [open, initialTab]);
+
+  // 外部点名打开文件（气泡魔法贴点击）：抽屉打开后直接进入该文件详情。
+  // nonce 驱动 —— 连点同一文件也重新定位；在编辑态有脏草稿时走既有 leaveGuard 拦截。
+  const openFileNonceRef = useRef(0);
+  useEffect(() => {
+    if (!open || !openFile || openFile.nonce === openFileNonceRef.current) return;
+    openFileNonceRef.current = openFile.nonce;
+    requestLeave(() => setDetail({ kind: 'file', path: openFile.path }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, openFile]);
 
   const toggleDir = (dir: string): void => {
     setExpanded((prev) => {
