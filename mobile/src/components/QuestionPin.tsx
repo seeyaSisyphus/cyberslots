@@ -121,9 +121,9 @@ export function QuestionPin({
   if (!pinned || hidden) return null;
 
   return (
-    <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-center overflow-hidden pt-2 px-4">
+    <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-end overflow-hidden pt-2 px-4">
       <div
-        className="flex max-w-full justify-center"
+        className="flex max-w-full justify-end"
         style={push ? { transform: `translateY(${Math.round(push)}px)` } : undefined}
       >
         <button
@@ -133,17 +133,16 @@ export function QuestionPin({
           onClick={jump}
           aria-label={t('pinnedQuestionJump')}
           title={t('pinnedQuestionJump')}
-          className={`${push === 0 ? 'question-pin ' : ''}pointer-events-auto flex max-w-[85vw] items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] shadow-sm transition active:scale-95`}
+          className={`${push === 0 ? 'question-pin ' : ''}pointer-events-auto max-w-[80vw] truncate rounded-full px-3.5 py-1.5 text-left text-[12px] shadow-sm transition active:scale-95`}
           style={{
-            background: 'color-mix(in srgb, var(--bg-panel) 85%, transparent)',
+            background: 'color-mix(in srgb, var(--bg-hover) 90%, transparent)',
             backdropFilter: 'blur(16px)',
             WebkitBackdropFilter: 'blur(16px)',
-            border: '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
+            border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
             color: 'var(--ink-soft)',
           }}
         >
-          <span className="shrink-0 font-mono text-[11px] leading-none" style={{ color: 'var(--accent)' }}>↑</span>
-          <span className="truncate">{pinned.text}</span>
+          {pinned.text}
         </button>
       </div>
     </div>

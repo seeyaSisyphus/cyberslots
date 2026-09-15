@@ -3,7 +3,7 @@
  *
  * QuestionPin 移动端吸顶提问胶囊规格单测：
  * 1. 无 user 消息或提问尚未滚出视口时：不渲染（返回 null）；
- * 2. 提问底缘滚出视口顶端时：浮出吸顶胶囊并展示提问文本与 ↑ 箭头；
+ * 2. 提问底缘滚出视口顶端时：浮出右对齐吸顶胶囊并展示纯提问文本（无 ↑ 箭头，呼应用户气泡）；
  * 3. 点击吸顶胶囊：触发 scroller.scrollTo 平滑回跳到该提问、触发 onJump 回调并给节点加 search-flash 脉冲高亮；
  * 4. 多轮对话滚动推进：底缘越过顶部的最新提问成为当前钉住项；
  * 5. hidden 为 true 时（如顶部同步条浮现）：强制隐藏不渲染，防视觉遮挡。
@@ -123,9 +123,12 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
 
     const btn = host.querySelector('button');
     expect(btn).not.toBeNull();
-    expect(btn?.textContent).toContain('如何优化移动端性能？');
-    expect(btn?.textContent).toContain('↑');
+    expect(btn?.textContent).toBe('如何优化移动端性能？');
+    expect(btn?.textContent).not.toContain('↑');
     expect(btn?.getAttribute('aria-label')).toBe('回到这条提问');
+    // 验证外层容器右对齐（呼应右浮动的提问气泡）
+    const wrap = host.querySelector('.justify-end');
+    expect(wrap).not.toBeNull();
   });
 
   it('点击胶囊平滑回跳到对应提问，触发 onJump 并添加脉冲高亮', () => {
