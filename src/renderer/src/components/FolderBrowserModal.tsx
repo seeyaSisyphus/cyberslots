@@ -64,6 +64,7 @@ export function FolderBrowserModal({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [cart, setCart] = useState<Map<string, { name: string; path: string }>>(() => new Map());
+  const [selectedDir, setSelectedDir] = useState<{ name: string; path: string } | null>(null);
   const [cartOpen, setCartOpen] = useState(false);
   const [viewMode, setViewMode] = useState<FolderViewMode>(readSavedView);
   const [sortMode, setSortMode] = useState<FolderSortMode>(readSavedSort);
@@ -113,6 +114,7 @@ export function FolderBrowserModal({
   const load = useCallback((p?: string): void => {
     setLoading(true);
     setError('');
+    setSelectedDir(null);
     window.cyberslots
       .fsBrowse(p)
       .then(setListing)
@@ -126,6 +128,7 @@ export function FolderBrowserModal({
   useEffect(() => {
     if (open) {
       setCart(new Map());
+      setSelectedDir(null);
       setCartOpen(false);
       setViewMode(readSavedView());
       setSortMode(readSavedSort());
@@ -135,7 +138,7 @@ export function FolderBrowserModal({
 
   const atRoots = listing != null && listing.path === '';
   const canPick = listing != null && !atRoots && !loading;
-
+  const canConfirm = multi ? (cart.size > 0 || canPick) : (selectedDir != null || canPick);
   const toggleSelect = (dir: { name: string; path: string }, e?: React.MouseEvent): void => {
     e?.stopPropagation();
     setCart((prev) => {
@@ -147,6 +150,11 @@ export function FolderBrowserModal({
       }
       return next;
     });
+  };
+
+  const toggleRadio = (dir: { name: string; path: string }, e?: React.MouseEvent): void => {
+    e?.stopPropagation();
+    setSelectedDir((prev) => (prev?.path === dir.path ? null : dir));
   };
 
   const removeFromCart = (path: string, e?: React.MouseEvent): void => {
@@ -163,15 +171,29 @@ export function FolderBrowserModal({
     setCartOpen(false);
   };
 
-  const handleConfirm = (): void => {
+  const handleConfirm = useCallback((): void => {
     if (multi && cart.size > 0) {
       const all = Array.from(cart.values()).map((item) => item.path);
       onPick(all);
+    } else if (!multi && selectedDir != null) {
+      onPick([selectedDir.path]);
     } else if (canPick) {
       onPick([listing!.path]);
     }
     onClose();
-  };
+  }, [multi, cart, selectedDir, canPick, listing, onPick, onClose]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Enter' && canConfirm && !sortOpen) {
+        e.preventDefault();
+        handleConfirm();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, canConfirm, sortOpen, handleConfirm]);
 
   if (!mounted) return null;
 
@@ -317,24 +339,32 @@ export function FolderBrowserModal({
               {viewMode === 'grid' ? (
                 <div className="grid grid-cols-4 gap-2.5 p-1">
                   {sortedDirs.map((d) => {
-                    const isSelected = cart.has(d.path);
+                    const isSelected = multi ? cart.has(d.path) : selectedDir?.path === d.path;
                     return (
                       <div
                         key={d.path}
                         className={`group relative flex flex-col items-center justify-between rounded-xl border p-2.5 text-center transition ${
-                          multi && isSelected
+                          isSelected
                             ? 'border-accent/40 bg-accent/10 shadow-sm'
                             : 'border-transparent bg-bg-panel/40 hover:border-line hover:bg-bg-panel/90'
                         }`}
                       >
-                        {/* 圆形 Checkbox（大图标多选模式） */}
-                        {multi && (
-                          <button
-                            type="button"
-                            onClick={(e) => toggleSelect(d, e)}
-                            aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                            className="absolute left-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-md transition-transform active:scale-90"
-                          >
+                        {/* 勾选 / 单选按钮（大图标模式） */}
+                        <button
+                          type="button"
+                          onClick={(e) => (multi ? toggleSelect(d, e) : toggleRadio(d, e))}
+                          aria-label={
+                            multi
+                              ? isSelected
+                                ? `取消勾选 ${d.name}`
+                                : `勾选 ${d.name}`
+                              : isSelected
+                                ? `取消选择 ${d.name}`
+                                : `选择 ${d.name}`
+                          }
+                          className="absolute left-1.5 top-1.5 z-10 flex size-6 items-center justify-center rounded-md transition-transform active:scale-90"
+                        >
+                          {multi ? (
                             <span
                               className={`flex size-[16px] shrink-0 items-center justify-center rounded-full border transition-all ${
                                 isSelected
@@ -344,8 +374,18 @@ export function FolderBrowserModal({
                             >
                               {isSelected && <Check size={10} strokeWidth={3} />}
                             </span>
-                          </button>
-                        )}
+                          ) : (
+                            <span
+                              className={`flex size-[16px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent/20'
+                                  : 'border-line/90 bg-bg/80 opacity-60 group-hover:border-ink-soft/60 group-hover:opacity-100'
+                              }`}
+                            >
+                              {isSelected && <span className="size-1.5 rounded-full bg-accent shadow-sm" />}
+                            </span>
+                          )}
+                        </button>
 
                         {/* 卡片下钻主体 */}
                         <Tip content={d.name + (d.mtime ? `\n修改时间：${formatMtime(d.mtime)}` : '')}>
@@ -359,7 +399,7 @@ export function FolderBrowserModal({
                               size={38}
                               strokeWidth={1.5}
                               className={`transition-colors ${
-                                multi && isSelected ? 'text-accent' : 'text-accent/80 group-hover:text-accent'
+                                isSelected ? 'text-accent' : 'text-accent/80 group-hover:text-accent'
                               }`}
                             />
                             <div className="w-full">
@@ -381,22 +421,30 @@ export function FolderBrowserModal({
               ) : (
                 <div className="space-y-1">
                   {sortedDirs.map((d) => {
-                    const isSelected = cart.has(d.path);
+                    const isSelected = multi ? cart.has(d.path) : selectedDir?.path === d.path;
                     return (
                       <div
                         key={d.path}
                         className={`group flex items-center rounded-xl transition ${
-                          multi && isSelected ? 'bg-accent/10' : 'hover:bg-bg-panel/70'
+                          isSelected ? 'bg-accent/10' : 'hover:bg-bg-panel/70'
                         }`}
                       >
-                        {/* 圆形 Checkbox（详细信息多选模式） */}
-                        {multi && (
-                          <button
-                            type="button"
-                            onClick={(e) => toggleSelect(d, e)}
-                            aria-label={isSelected ? `取消勾选 ${d.name}` : `勾选 ${d.name}`}
-                            className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-transform active:scale-90"
-                          >
+                        {/* 圆形 Checkbox / Radio 按钮（详细信息模式） */}
+                        <button
+                          type="button"
+                          onClick={(e) => (multi ? toggleSelect(d, e) : toggleRadio(d, e))}
+                          aria-label={
+                            multi
+                              ? isSelected
+                                ? `取消勾选 ${d.name}`
+                                : `勾选 ${d.name}`
+                              : isSelected
+                                ? `取消选择 ${d.name}`
+                                : `选择 ${d.name}`
+                          }
+                          className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl transition-transform active:scale-90"
+                        >
+                          {multi ? (
                             <span
                               className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
                                 isSelected
@@ -406,23 +454,31 @@ export function FolderBrowserModal({
                             >
                               {isSelected && <Check size={11} strokeWidth={3} />}
                             </span>
-                          </button>
-                        )}
+                          ) : (
+                            <span
+                              className={`flex size-[18px] shrink-0 items-center justify-center rounded-full border transition-all ${
+                                isSelected
+                                  ? 'border-accent bg-accent/20'
+                                  : 'border-line/90 bg-bg-panel/40 group-hover:border-ink-soft/60'
+                              }`}
+                            >
+                              {isSelected && <span className="size-2 rounded-full bg-accent shadow-sm" />}
+                            </span>
+                          )}
+                        </button>
 
                         {/* 下钻进入主体 */}
                         <Tip content={d.name} onlyOverflow>
                           <button
-                            type="button"
                             disabled={loading}
                             onClick={() => load(d.path)}
-                            className={`flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 py-1.5 pr-3 text-left transition active:scale-[0.99] ${
-                              multi ? '' : 'pl-3'
-                            }`}
+                            onDoubleClick={() => load(d.path)}
+                            className="flex min-h-[40px] min-w-0 flex-1 items-center gap-2.5 py-1.5 pr-3 text-left transition active:scale-[0.99]"
                           >
                             <Folder
                               size={16}
                               className={`shrink-0 transition-colors ${
-                                multi && isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
+                                isSelected ? 'text-accent' : 'text-ink-soft group-hover:text-ink'
                               }`}
                             />
                             <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">
@@ -529,9 +585,15 @@ export function FolderBrowserModal({
             </>
           ) : (
             <>
-              <Tip content={listing?.path} onlyOverflow disabled={!listing?.path}>
+              <Tip content={selectedDir?.path || listing?.path} onlyOverflow disabled={!selectedDir && !listing?.path}>
                 <div className="min-w-0 flex-1 truncate font-mono text-[11px] text-ink-faint">
-                  {canPick ? `当前: ${listing!.path}` : '双击或点右侧进入目标文件夹'}
+                  {selectedDir ? (
+                    <span className="font-medium text-accent">已选: {selectedDir.name}</span>
+                  ) : canPick ? (
+                    `当前: ${listing!.path}`
+                  ) : (
+                    '双击或点右侧进入目标文件夹'
+                  )}
                 </div>
               </Tip>
               <div className="flex items-center gap-2">
@@ -544,11 +606,11 @@ export function FolderBrowserModal({
                 </button>
                 <button
                   type="button"
-                  disabled={!canPick}
+                  disabled={!canConfirm}
                   onClick={handleConfirm}
                   className="rounded-lg bg-ink px-4 py-1.5 text-ui font-medium text-bg transition hover:opacity-85 disabled:opacity-40"
                 >
-                  选择此文件夹
+                  {selectedDir ? `选择 "${selectedDir.name}"` : '选择此文件夹'}
                 </button>
               </div>
             </>

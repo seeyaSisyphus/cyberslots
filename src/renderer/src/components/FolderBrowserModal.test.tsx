@@ -224,6 +224,45 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     expect(onPick).toHaveBeenCalledWith(['C:\\Projects']);
     expect(onClose).toHaveBeenCalled();
   });
+  it('multi=false 模式下支持直接点击 Radio 单选子文件夹并确认，无需进入该文件夹', async () => {
+    vi.mocked(window.cyberslots.fsBrowse).mockResolvedValue(cListing);
+
+    const onPick = vi.fn();
+    const onClose = vi.fn();
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<FolderBrowserModal open={true} multi={false} onClose={onClose} onPick={onPick} />);
+    });
+
+    // 找到 frontend 的单选 Radio 按钮（aria-label="选择 frontend"）
+    const frontendRadio = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => b.getAttribute('aria-label') === '选择 frontend',
+    );
+    expect(frontendRadio).toBeDefined();
+
+    // 点击该 Radio 选中 frontend
+    await act(async () => {
+      frontendRadio?.click();
+    });
+
+    // 底部按钮文案变为「选择 "frontend"」
+    expect(document.body.textContent).toContain('选择 "frontend"');
+    expect(document.body.textContent).toContain('已选: frontend');
+
+    const confirmBtn = Array.from(document.body.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('选择 "frontend"'),
+    );
+    expect(confirmBtn).toBeDefined();
+
+    await act(async () => {
+      confirmBtn?.click();
+    });
+
+    // 确认交付 frontend 路径，且关闭弹窗
+    expect(onPick).toHaveBeenCalledWith(['C:\\Projects\\frontend']);
+    expect(onClose).toHaveBeenCalled();
+  });
 
   it('支持切换大图标视图与排序方式', async () => {
     vi.mocked(window.cyberslots.fsBrowse).mockResolvedValue(cListing);
