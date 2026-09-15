@@ -44,6 +44,8 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.setPlanMode': 60_000,
   'fs.tree': 30_000,
   'fs.read': 30_000,
+  // 选区快照按需拉取：快照本体可能达数万字符，放宽到 30s。
+  'session.selectionSnapshot': 30_000,
   'fs.gitStatus': 30_000,
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,

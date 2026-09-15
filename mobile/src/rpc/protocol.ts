@@ -485,8 +485,50 @@ export interface RemoteRaceResult {
 }
 
 
+/** 选区引用魔法贴投影（桌面 shared/remote.ts RemoteSelectionRef 同构拷贝）：
+ *  marker 由桌面主进程预计算，手机端直接用作气泡切分锚点；快照正文经
+ *  session.selectionSnapshot 按需拉取。 */
+export interface RemoteSelectionRef {
+  id: string;
+  kind: 'code' | 'terminal' | 'annotation';
+  marker: string;
+  name: string;
+  rangeLabel?: string;
+  path: string;
+}
+
+/** session.selectionSnapshot 返回的选区快照（桌面 shared/types.ts ChatSelection 同构拷贝）。 */
+export interface RemoteCodeSelection {
+  id: string;
+  path: string;
+  fileName: string;
+  ext: string;
+  startLine: number;
+  endLine: number;
+  text: string;
+}
+export interface RemoteTerminalSelection {
+  id: string;
+  termId: string;
+  cwd: string;
+  fileName: string;
+  text: string;
+}
+export interface RemoteAnnotationSelection {
+  id: string;
+  kind: 'annotation';
+  instruction: string;
+  selector?: string;
+  componentPath?: string;
+  componentSource?: string;
+  url: string;
+  box?: { x: number; y: number; width: number; height: number };
+  attachmentPath?: string;
+}
+export type RemoteChatSelection = RemoteCodeSelection | RemoteTerminalSelection | RemoteAnnotationSelection;
+
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {

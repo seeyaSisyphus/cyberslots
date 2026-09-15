@@ -16,6 +16,8 @@ import type {
 } from '@shared/types';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
+import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
+import type { RemoteSelectionRef } from '@shared/remote';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import type {
   PublicSettings,
@@ -166,19 +168,37 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   };
 }
 
-/** UnifiedMessage → 手机可渲染投影：剥附件本体/选区/webDebugCard 与工具正文（图片
- *  只给张数；文件引用路径以 fileAttachments 保留，供手机端魔法贴气泡切分渲染）；
- *  raceResult 以精简投影保留（赛马结果卡手机端同构呈现）。 */
-export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
+/** UnifiedMessage → 手机可渲染投影：剥附件本体/选区快照/webDebugCard 与工具正文（图片
+ *  只给张数；文件引用路径以 fileAttachments 保留，选区以 RemoteSelectionRef 精简投影
+ *  （marker 预计算、快照按需拉取）供手机端魔法贴切分渲染）；raceResult 以精简投影保留。 */
+// 选区/批注标记文案（与渲染层 i18n misc.selLineCount / panels.annChipLabel 严格同源；
+// 标记字面量在发送时由桌面 UI 语言烘焙进正文，投影按设置语言复原同一字面量）。
+const SEL_LABEL_TEXTS: Record<'zh' | 'en', { selLineCount: string; annChipLabel: string }> = {
+  zh: { selLineCount: '{n} 行', annChipLabel: '页面批注：{text}' },
+  en: { selLineCount: '{n} lines', annChipLabel: 'Page annotation: {text}' },
+};
+
+function selLabelT(lang: 'zh' | 'en'): SelectionChipLabelT {
+  return (key, params) => {
+    let s = SEL_LABEL_TEXTS[lang][key];
+    for (const [k, v] of Object.entries(params)) s = s.replaceAll(`{${k}}`, String(v));
+    return s;
+  };
+}
+
+export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh'): RemoteMessage[] {
+  const labelT = selLabelT(lang);
   const out: RemoteMessage[] = [];
   for (const raw of msgs) {
     switch (raw.kind) {
       case 'user': {
         // 附件本体不外发（体积大）；图片只给张数渲染 📷 徽标，文件引用路径
-        // （本地路径，手机端 fs.* 同边界可见）保留供魔法贴切分。
+        // （本地路径，手机端 fs.* 同边界可见）保留供魔法贴切分；选区快照不出主机，
+        // 只投影标记/标签/出处（marker 预计算），点击查看时按需拉取快照。
         const atts = raw.attachments ?? [];
         const imgN = atts.filter((p) => FILE_CHIP_IMAGE_RE.test(p)).length;
         const fileAtts = atts.filter((p) => !FILE_CHIP_IMAGE_RE.test(p));
+        const selRefs: RemoteSelectionRef[] = (raw.selections ?? []).map((s) => selectionChipMarker(s, labelT));
         out.push({
           kind: 'user',
           id: raw.id,
@@ -189,6 +209,7 @@ export function toRemoteMessages(msgs: UnifiedMessage[]): RemoteMessage[] {
           sentAsGoal: raw.sentAsGoal,
           imageCount: imgN > 0 ? imgN : undefined,
           fileAttachments: fileAtts.length > 0 ? fileAtts : undefined,
+          selections: selRefs.length > 0 ? selRefs : undefined,
           raceResult: raw.raceResult,
         });
         break;

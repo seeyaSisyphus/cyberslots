@@ -15,8 +15,9 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, CronRun, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { extractFileChips } from '@shared/fileChips';
 import {
   isRemoteVisible,
   pathBaseName,
@@ -677,6 +678,8 @@ export class RpcHandler {
         return this.sessionExportToHost(params);
         case 'session.getUserImages':
           return this.sessionGetUserImages(params);
+      case 'session.selectionSnapshot':
+        return this.sessionSelectionSnapshot(params);
       case 'session.getRuntime':
         return this.sessionGetRuntime(params);
       case 'session.getQueued':
@@ -1009,6 +1012,11 @@ export class RpcHandler {
     return { race: manager, group };
   }
 
+  /** 消息投影语言：选区/批注标记按桌面设置语言复原字面量（发送时即以此语言烘焙）。 */
+  private msgLang(): 'zh' | 'en' {
+    return this.deps.settings.get().language === 'en' ? 'en' : 'zh';
+  }
+
   private raceGet(params: Record<string, unknown>): RemoteRaceGroup {
     const { group } = this.requireRace(params.raceId);
     return toRemoteRaceGroup(group, this.deps.sessions);
@@ -1041,9 +1049,9 @@ export class RpcHandler {
     const all = this.deps.sessions.getMessages(sessionId);
     // tail=true：取末尾 limit 条（手机 lane 直播只关心最新尾巴；长回合从头分页永远拉不到新内容）。
     if (params.tail === true) {
-      return { total: all.length, items: toRemoteMessages(all.slice(-limit)) };
+      return { total: all.length, items: toRemoteMessages(all.slice(-limit), this.msgLang()) };
     }
-    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit)) };
+    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit), this.msgLang()) };
   }
 
   private raceStop(params: Record<string, unknown>): Record<string, never> {
@@ -1333,7 +1341,7 @@ export class RpcHandler {
       limit = params.limit;
     }
     const all = this.deps.sessions.getMessages(meta.id);
-    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit)) };
+    return { total: all.length, items: toRemoteMessages(all.slice(offset, offset + limit), this.msgLang()) };
   }
 
   /** 手机端渐进式首屏专用：一次 RPC 同时返回 total 与尾部窗口。
@@ -1350,7 +1358,21 @@ export class RpcHandler {
     }
     const all = this.deps.sessions.getMessages(meta.id);
     const count = Math.min(limit, all.length);
-    return { total: all.length, items: toRemoteMessages(all.slice(all.length - count)) };
+    return { total: all.length, items: toRemoteMessages(all.slice(all.length - count), this.msgLang()) };
+  }
+
+  /** session.selectionSnapshot：手机端点击选区/批注魔法贴时按需拉取快照正文。
+   *  快照可能达数万字符，不随消息投影下发（投影只带 RemoteSelectionRef 标记视图）。 */
+  private sessionSelectionSnapshot(params: Record<string, unknown>): { selection: ChatSelection } {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    const messageId = str(params.messageId, 'messageId', 64);
+    const selectionId = str(params.selectionId, 'selectionId', 64);
+    const msg = this.deps.sessions
+      .getMessages(meta.id)
+      .find((m): m is Extract<UnifiedMessage, { kind: 'user' }> => m.kind === 'user' && m.id === messageId);
+    const sel = msg?.selections?.find((s) => s.id === selectionId);
+    if (!sel) throw new RemoteError(4000, 'selection_not_found');
+    return { selection: sel };
   }
 
   /** session.exportData — 获取会话导出数据（含完整消息序列化结果与建议文件名）。 */
@@ -1761,16 +1783,17 @@ export class RpcHandler {
 
     // 附件（手机相册图片）：先校验落盘，失败即整个请求报错（不产生半条消息）。
     // 文件引用（魔法贴）：会话工作区边界校验（resolveSessionFs），合并进消息附件。
+    const fileRefPaths = this.ingestFileAttachments(meta, params.fileAttachments);
     const attachmentPaths = [
       ...(await this.ingestAttachments(meta.id, params.attachments)),
-      ...this.ingestFileAttachments(meta, params.fileAttachments),
+      ...fileRefPaths,
     ];
 
     // ⚠ 不能 await prompt()：adapter.prompt 语义 = 等到回合结束才 resolve
     // （实测长回合 871s），await 会把 RPC 拖过手机端超时 → 手机误判失败、
     // 撤气泡回显输入框。与桌面渲染层同构：announce 后台投递、状态走事件推送。
     const messageId = randomUUID();
-    this.autoTitleRemote(meta.id, text);
+    this.autoTitleRemote(meta.id, text, fileRefPaths);
     sessions.announceUser(meta.id, text, attachmentPaths.length ? attachmentPaths : undefined, messageId);
     // 思考深度所见即所得：与桌面 sendPromptTo 同解析口径。会话显式选档优先；
     // 未显选时 codex/kimi/claude/omp 下发 buildRuntimeView 解析出的默认档，
@@ -1813,13 +1836,14 @@ export class RpcHandler {
     const key = `${ctx.deviceId}|${meta.id}|${nonce}`;
     const existing = goalInFlight.get(key);
     if (existing) return existing.promise;
+    const goalFileRefPaths = this.ingestFileAttachments(meta, params.fileAttachments);
     const attachmentPaths = [
       ...(await this.ingestAttachments(meta.id, params.attachments)),
-      ...this.ingestFileAttachments(meta, params.fileAttachments),
+      ...goalFileRefPaths,
     ];
     const promise = (async (): Promise<{ accepted: true; messageId: string }> => {
       const messageId = randomUUID();
-      this.autoTitleRemote(meta.id, objective);
+      this.autoTitleRemote(meta.id, objective, goalFileRefPaths);
       sessions.announceUser(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId, { sentAsGoal: true });
       await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined);
       log.info(SCOPE, 'session goal set via remote', { sessionId: meta.id, chars: objective.length, attachments: attachmentPaths.length });
@@ -1844,22 +1868,25 @@ export class RpcHandler {
    *  闪烁），失败/未配置回退截取式，期间被改名（标题离开哨兵）则放弃，
    *  绝不阻塞发送。rename 走 sessions.rename → touch，标题经 session.updated
    *  / listChanged 推回手机。 */
-  private autoTitleRemote(sessionId: string, text: string): void {
+  private autoTitleRemote(sessionId: string, text: string, stripFileRefPaths?: readonly string[]): void {
     const sessions = this.deps.sessions;
     const meta = sessions.list().find((s) => s.id === sessionId);
     if (!meta || !(meta.title === '新会话' || meta.title === 'New chat')) return;
     const startTitle = meta.title;
-    const fallback = text.trim().slice(0, 24) || startTitle;
+    // 魔法贴标记前置的消息：命名时先剥掉已知文件引用标记，防标题变成
+    // 「main.ts(D:/proj/mai…」；剥空（纯标记消息）回退原文截取。
+    const titleText = stripFileRefPaths?.length ? extractFileChips(text, stripFileRefPaths).text || text : text;
+    const fallback = titleText.trim().slice(0, 24) || startTitle;
     const applyFallback = (): void => {
       const cur = sessions.list().find((s) => s.id === sessionId);
       if (cur && cur.title === startTitle && fallback !== startTitle) sessions.rename(sessionId, fallback);
     };
     const tg = this.deps.settings.get().titleGen;
-    if (!tg || tg.mode !== 'ai' || !text.trim() || !this.deps.directUsage) {
+    if (!tg || tg.mode !== 'ai' || !titleText.trim() || !this.deps.directUsage) {
       applyFallback();
       return;
     }
-    void generateTitle(tg, text, this.deps.directUsage)
+    void generateTitle(tg, titleText, this.deps.directUsage)
       .then((ai) => {
         const cur = sessions.list().find((s) => s.id === sessionId);
         if (!cur || cur.title !== startTitle) return;

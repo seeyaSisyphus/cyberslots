@@ -12,39 +12,25 @@
  * MAX_SELECTION_CHARS 的部分截到最后一个完整行并标注剩余内容的读取方式。
  */
 
-import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelection } from '@shared/types';
+import type { ChatSelection, TerminalSelection } from '@shared/types';
+import {
+  MAX_SELECTION_CHARS,
+  isAnnotationSelection,
+  isTerminalSelection,
+  selectionLineCount,
+  serializeAnnotationSelection,
+} from '@shared/selectionChips';
 
-/** 单个选区注入内容的字符上限（Claude Code maxSelectionLength 同款）。 */
-export const MAX_SELECTION_CHARS = 2000;
-
-/** 终端选区判别：没有文件路径/行号，用 termId 字段区分。 */
-export function isTerminalSelection(sel: ChatSelection): sel is TerminalSelection {
-  return 'termId' in sel;
-}
-/** 文件选区判别：携带 path + 行号范围（终端/批注选区都没有 startLine）。 */
-export function isCodeSelection(sel: ChatSelection): sel is CodeSelection {
-  return 'path' in sel && 'startLine' in sel;
-}
-
-/** 浏览器批注引用判别：kind 字段唯一标识（发送时走附件+定位信息序列化）。 */
-export function isAnnotationSelection(sel: ChatSelection): sel is AnnotationSelection {
-  return 'kind' in sel && sel.kind === 'annotation';
-}
-
-/** 卡片上的行号标签：单行 `#L460`，跨行 `#L460-467`。 */
-export function selectionRangeLabel(sel: Pick<CodeSelection, 'startLine' | 'endLine'>): string {
-  return sel.endLine > sel.startLine ? `#L${sel.startLine}-${sel.endLine}` : `#L${sel.startLine}`;
-}
-
-/** 选区覆盖的行数（终端选区按快照换行数计）。 */
-export function selectionLineCount(sel: ChatSelection): number {
-  if (isTerminalSelection(sel)) {
-    const lines = sel.text.replace(/\r\n/g, '\n').replace(/\n+$/, '').split('\n');
-    return lines.length || 1;
-  }
-  if (isAnnotationSelection(sel)) return 1;
-  return sel.endLine - sel.startLine + 1;
-}
+/** 判定/标签/上限已下沉共享 selectionChips（手机端与主进程同单实现）；
+ *  此处 re-export 保持既有引用（Composer / MessageItem / SelectionViewerModal 等）不动。 */
+export {
+  MAX_SELECTION_CHARS,
+  isAnnotationSelection,
+  isCodeSelection,
+  isTerminalSelection,
+  selectionLineCount,
+  selectionRangeLabel,
+} from '@shared/selectionChips';
 
 /** 超长快照截到最后一个不超上限的完整行（文件/终端选区共用）。 */
 function truncateSelection(text: string, totalLines: number, readHint: string): { code: string; note: string } {
@@ -81,19 +67,8 @@ export function serializeSelections(sels?: ChatSelection[]): string {
   return `${intro}${blocks.join('\n\n')}\n\n`;
 }
 
-/** 浏览器批注序列化：请求/定位/组件上下文结构化注入，截图附件走 attachments 通道。 */
-export function serializeAnnotationSelection(sel: AnnotationSelection): string {
-  const lines = ['<browser-annotation>', `Request: ${sel.instruction}`];
-  if (sel.selector) lines.push(`Target: ${sel.selector}`);
-  if (sel.componentPath) lines.push(`Component: ${sel.componentPath}`);
-  if (sel.componentSource) lines.push(`Source: ${sel.componentSource}`);
-  lines.push(`Page: ${sel.url}`);
-  if (sel.box) {
-    lines.push(`Box: ${Math.round(sel.box.x)},${Math.round(sel.box.y)} ${Math.round(sel.box.width)}×${Math.round(sel.box.height)} (CSS px)`);
-  }
-  lines.push('</browser-annotation>');
-  return lines.join('\n');
-}
+/** 浏览器批注序列化已下沉共享 selectionChips（手机端批注查看同格式），re-export 保持既有引用。 */
+export { serializeAnnotationSelection } from '@shared/selectionChips';
 
 /** 终端选区序列化：cwd 给出处，快照按纯文本 code block 注入。 */
 function serializeTerminalSelection(sel: TerminalSelection): string {

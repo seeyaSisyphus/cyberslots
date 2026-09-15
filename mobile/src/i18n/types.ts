@@ -229,6 +229,9 @@ export interface MobileTranslations {
   addedToDraft: string;
   removeFileRef: string;
   fileRefLimit: string;
+  selWrap: string;
+  selSnapshotTruncated: string;
+  selLineCount: string;
   slashCommands: string;
   stopTurn: string;
   stopped: string;

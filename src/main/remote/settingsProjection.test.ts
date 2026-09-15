@@ -220,4 +220,29 @@ describe('toRemoteMessages 用户消息附件投影', () => {
     expect(out.imageCount).toBe(1);
     expect(out.fileAttachments).toBeUndefined();
   });
+
+  it('选区投影：marker 按设置语言预计算（zh/en 分流），快照正文不下发', () => {
+    const msg: Extract<UnifiedMessage, { kind: 'user' }> = {
+      kind: 'user',
+      id: 'u4',
+      turnId: 1,
+      text: '看这个\nmain.ts#L10-20(D:/p/main.ts)\np 3 行(D:/p)',
+      createdAt: 1,
+      selections: [
+        { id: 's1', path: 'D:/p/main.ts', fileName: 'main.ts', ext: 'ts', startLine: 10, endLine: 20, text: 'const a = 1;' },
+        { id: 's2', termId: 't1', cwd: 'D:/p', fileName: 'p', text: 'l1\nl2\nl3' },
+      ],
+    };
+    const zh = toRemoteMessages([msg])[0];
+    if (!zh || zh.kind !== 'user') throw new Error('kind mismatch');
+    expect(zh.selections?.map((s) => s.marker)).toEqual(['main.ts#L10-20(D:/p/main.ts)', 'p 3 行(D:/p)']);
+    expect(zh.selections?.[0]).toMatchObject({ kind: 'code', name: 'main.ts', rangeLabel: '#L10-20', path: 'D:/p/main.ts' });
+    // 快照正文不随投影下发（点击经 session.selectionSnapshot 按需拉取）
+    expect(JSON.stringify(zh)).not.toContain('const a = 1;');
+    expect(JSON.stringify(zh)).not.toContain('l1');
+
+    const en = toRemoteMessages([msg], 'en')[0];
+    if (!en || en.kind !== 'user') throw new Error('kind mismatch');
+    expect(en.selections?.[1]?.marker).toBe('p 3 lines(D:/p)');
+  });
 });

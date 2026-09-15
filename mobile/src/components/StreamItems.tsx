@@ -30,6 +30,7 @@ import {
   WorkedForRow,
 } from './TurnParts';
 import { buildStream, foldFinishedTurns, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
+import type { RemoteSelectionRef } from '../rpc/protocol';
 
 /** 单项渲染上下文：可选项缺省时组件各自退化为只读/默认态。 */
 export interface StreamRenderContext {
@@ -43,6 +44,10 @@ export interface StreamRenderContext {
   onOpenApproval?: (requestId: string) => void;
   onCopyUserPrompt?: (text: string) => void;
   onRequestUndo?: (msgId: string, text: string) => void;
+  /** 文件引用点击打开预览（用户气泡魔法贴 + AI 正文 FileChip；缺省胶囊纯展示）。 */
+  onOpenFileRef?: (path: string) => void;
+  /** 选区/批注魔法贴点击打开快照查看（缺省胶囊纯展示）。 */
+  onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
   canUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
@@ -97,6 +102,8 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       canUndo={ctx.canUndo ?? true}
       onBusyUndoClick={ctx.onBusyUndoClick}
       onImplementPlan={ctx.onImplementPlan}
+      onOpenFileRef={ctx.onOpenFileRef}
+      onOpenSelection={ctx.onOpenSelection}
       busy={ctx.busy}
     />
   );

@@ -553,11 +553,27 @@ export interface RemoteRaceResult {
   repairRound: number;
 }
 
+/** 选区引用魔法贴的手机端投影（marker 由桌面主进程按共享 selectionChips 预计算，
+ *  手机端直接用作切分锚点——语言/格式零漂移；快照正文不出主机，点击查看时经
+ *  session.selectionSnapshot 按需拉取）。 */
+export interface RemoteSelectionRef {
+  id: string;
+  kind: 'code' | 'terminal' | 'annotation';
+  /** 序列化进正文的完整标记字面量（与桌面 ChipInput 逐字节一致）。 */
+  marker: string;
+  /** 胶囊主标签（文件名 / 终端名 / 批注文案）。 */
+  name: string;
+  /** 胶囊副标签（`#L1-10` / ` N 行`）；批注无。 */
+  rangeLabel?: string;
+  /** 出处：code=文件绝对路径；terminal=cwd；annotation=页面 url。 */
+  path: string;
+}
+
 /** 手机可渲染消息投影：剥附件本体/选区/webDebugCard 与工具正文（图片只给 imageCount，
  *  文件引用路径以 fileAttachments 保留供魔法贴切分）；raceResult 以 RemoteRaceResult
  *  精简投影保留（赛马结果卡在手机端同构呈现）。 */
 export type RemoteMessage =
-  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; raceResult?: RemoteRaceResult }
+  | { kind: 'user'; id: string; turnId: number; text: string; createdAt: number; steer?: boolean; sentAsGoal?: boolean; imageCount?: number; fileAttachments?: string[]; selections?: RemoteSelectionRef[]; raceResult?: RemoteRaceResult }
   | { kind: 'text'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; planDoc?: boolean; planImplemented?: boolean; planExitRequestId?: string }
   | { kind: 'thinking'; id: string; turnId: number; text: string; streaming: boolean; createdAt: number; durationMs?: number }
   | {

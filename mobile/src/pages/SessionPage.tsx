@@ -8,7 +8,7 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
-import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
+import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
@@ -39,6 +39,7 @@ import { haptics } from '../services/haptics';
 import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTimeoutMs, triggerImagePicker } from '../services/images';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
+import { SelectionViewSheet, type SelectionViewTarget } from '../components/SelectionViewSheet';
 import { SessionUsageSheet } from '../components/SessionUsageSheet';
 import { ExportSheet } from '../components/ExportSheet';
 import { VoiceInputOverlay } from '../components/VoiceInputOverlay';
@@ -2575,6 +2576,35 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
   };
 
+  /** 气泡文件魔法贴/FileChip 点击：打开工作区抽屉并直达该文件详情
+   *  （nonce 驱动连点同文件也重定位；wsMeta 未拉取时先拉）。 */
+  const [fileRefOpen, setFileRefOpen] = useState<{ path: string; nonce: number } | null>(null);
+  const openFileRefPreview = useCallback(
+    async (path: string): Promise<void> => {
+      haptics.impact('light');
+      setFileRefOpen({ path, nonce: Date.now() });
+      if (wsMeta) {
+        setShowFiles(true);
+        return;
+      }
+      try {
+        const m = await client.call<SafeSessionMeta>('session.getMeta', { sessionId }, 20_000);
+        setWsMeta(m);
+        setShowFiles(true);
+      } catch {
+        showToast('读取会话信息失败');
+      }
+    },
+    [wsMeta, sessionId, showToast],
+  );
+
+  /** 选区/批注魔法贴点击：打开快照查看抽屉（快照正文经 session.selectionSnapshot 按需拉取）。 */
+  const [selView, setSelView] = useState<SelectionViewTarget | null>(null);
+  const openSelectionView = useCallback((messageId: string, ref: RemoteSelectionRef): void => {
+    haptics.impact('light');
+    setSelView({ messageId, ref });
+  }, []);
+
   /** 拉取历史用户消息图片（懒加载 + 内存缓存）。
    *  桌面 getMessages 投影只给 imageCount，这里按 messageId 批量取 data URL，
    *  成功后写入 userImages 供 MessageBubble 显示缩略图/点击灯箱。 */
@@ -3133,7 +3163,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // 目标必须有文本（goal API 无附件载体，图片/文件引用只是附注材料，不能单独成目标）。
     if (asGoal && !text) return;
     // 文件魔法贴仅随输入框直发拼装（explicitText 为计划实施等旁路发送，不吃胶囊）：
-    // 标记恒以整行追加正文末尾，引擎语义与旧文本通道一致；路径走 fileAttachments 附件通道。
+    // 标记以整行块前置到正文开头（先文件路径后诉求），路径走 fileAttachments 附件通道。
     if (explicitText === undefined && fileChips.length > 0) text = composeWithFileChips(text, fileChips);
     if (asGoal) setGoalMode(false); // 提交即退出模式（桌面 Composer 同语义）
     haptics.impact('light');
@@ -3692,6 +3722,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     canUndo: !effectiveArchivedView && !busy && !undoing,
     onBusyUndoClick: () => showToast(t('undoBusyToast')),
     onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
+    // 文件魔法贴/FileChip 点击预览仅 work 会话有意义（chat 会话底层是 scratch
+    // 临时目录，桌面 FileChip 对非 work 会话同样静默无动作）。
+    onOpenFileRef: session?.chatMode === 'work' && !effectiveArchivedView ? openFileRefPreview : undefined,
+    onOpenSelection: openSelectionView,
     busy,
     userPreviews: (id) => previews[id] ?? userImages[id],
   };
@@ -4238,7 +4272,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           )}
           {fileChips.length > 0 && (
             // 文件引用魔法贴胶囊行：与图片缩略图行同契约（输入卡片内部顶端、横向
-            // 滚动 no-scrollbar、角标内联不负坐标），发送时正文末尾拼装 name(path) 标记。
+            // 滚动 no-scrollbar、角标内联不负坐标），发送时正文开头拼装 name(path) 标记块。
             <div className="view-enter flex gap-1.5 overflow-x-auto px-3.5 pt-1.5 pb-0.5 no-scrollbar">
               {fileChips.map((c, i) => (
                 <span
@@ -5245,8 +5279,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onClose={() => setShowFiles(false)}
           onAddToDraft={appendDraftSnippet}
           onAddFileRef={addDraftFileRef}
+          openFile={fileRefOpen}
         />
       )}
+      {/* 选区/批注魔法贴快照查看抽屉（代码/终端行号快照 + 批注结构化块） */}
+      <SelectionViewSheet open={selView !== null} onClose={() => setSelView(null)} sessionId={sessionId} target={selView} />
       {/* 会话工作区调整（增删目录/切换工作目录；桌面负责引擎热重启）—— open 驱动进离场动画 */}
       {wsMeta && (
         <WorkspaceSheet

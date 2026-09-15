@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target } from 'lucide-react';
+import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
 
@@ -14,8 +14,10 @@ import { MdFenceScope, MdStreamingContext } from './mdFence';
 import MdPre from './MdCodeBlock';
 import { haptics } from '../services/haptics';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
-import { splitFileChipMarkers } from '@shared/fileChips';
+import { fileChipMarker, fileChipName, looksLikeFilePath, splitTextByMarkers } from '@shared/fileChips';
 import FileIcon from './workspace/fileIcons';
+import { MdInPreContext } from './mdFence';
+import type { RemoteSelectionRef } from '../rpc/protocol';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -39,6 +41,8 @@ export function MessageBubble({
   canUndo = true,
   onBusyUndoClick,
   onImplementPlan,
+  onOpenFileRef,
+  onOpenSelection,
   busy = false,
 }: {
   msg: RemoteMessage;
@@ -48,6 +52,10 @@ export function MessageBubble({
   canUndo?: boolean;
   onBusyUndoClick?: () => void;
   onImplementPlan?: (msgId: string) => void;
+  /** 文件引用点击打开预览（用户气泡魔法贴 + AI 正文行内 FileChip 共用通道）。 */
+  onOpenFileRef?: (path: string) => void;
+  /** 选区/批注魔法贴点击打开快照查看。 */
+  onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
   busy?: boolean;
 }): JSX.Element | null {
   // 图片灯箱：本气泡内任意图（附件预览/markdown 图）共用一个全屏查看器。
@@ -65,6 +73,8 @@ export function MessageBubble({
           onUndo={onRequestUndo}
           canUndo={canUndo}
           onBusyClick={onBusyUndoClick}
+          onOpenFileRef={onOpenFileRef}
+          onOpenSelection={onOpenSelection}
         />
       );
     case 'text':
@@ -78,7 +88,7 @@ export function MessageBubble({
       }
       return (
         <>
-          <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} />
+          <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
           <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
         </>
       );
@@ -369,6 +379,74 @@ function RaceResultCard({
 /** 用户气泡折叠阈值：text-[13.5px] 约 10 行。 */
 const USER_TEXT_CLAMP_PX = 220;
 
+/** 文件引用胶囊（用户气泡魔法贴 + AI 正文行内代码 FileChip 共用）：视觉对齐
+ *  桌面 FileChip（border-line 细边框 + mono 0.9em 全路径 + align-baseline，
+ *  1px 光学下移由 .file-chip 承载）；onOpen 缺省时退化为纯展示（无按钮语义）。 */
+function FileRefChip({ path, onOpen }: { path: string; onOpen?: (path: string) => void }): JSX.Element {
+  const base = path.split(/[\\/]/).pop() ?? path;
+  const inner = (
+    <>
+      {/* 图标 -translate-y-px 光学校正与桌面 FileChip 同手法（items-center 几何居中
+          后图标墨迹偏底部，上移 1px 与 mono 文字质量中心重合）。 */}
+      <span className="inline-flex shrink-0 -translate-y-px self-center">
+        <FileIcon name={base} size={12} />
+      </span>
+      <span className="truncate">{path}</span>
+    </>
+  );
+  const cls = 'file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft';
+  if (!onOpen) return <span className={cls}>{inner}</span>;
+  return (
+    <button type="button" onClick={() => onOpen(path)} className={`${cls} transition active:bg-bg-hover active:text-ink`}>
+      {inner}
+    </button>
+  );
+}
+
+/** AI 正文行内代码分流（桌面 MdCode 同契约）：非围栏块内且内容像文件路径
+ *  （共享 looksLikeFilePath 单实现）→ 可点击 FileChip；onOpenFileRef 缺省
+ *  （赛马泳道/分支对话等无文件预览通道场景）退化为普通行内代码。 */
+function MdCodeChip({ className, children, onOpenFileRef }: { className?: string; children?: ReactNode; onOpenFileRef?: (path: string) => void }): JSX.Element {
+  const inPre = useContext(MdInPreContext);
+  const raw = typeof children === 'string' ? children : null;
+  if (!inPre && raw && onOpenFileRef && looksLikeFilePath(raw)) {
+    return <FileRefChip path={raw.trim()} onOpen={onOpenFileRef} />;
+  }
+  return <code className={className}>{children}</code>;
+}
+
+/** 选区/批注魔法贴胶囊（用户气泡）：代码选区 = 文件图标 + 名 + #L 行号副标签；
+ *  终端选区 = Terminal 图标 + 名 + N 行副标签；批注 = 🔖 + 批注文案。
+ *  点击经 onOpen 打开快照查看抽屉（onOpen 缺省 = 纯展示）。 */
+function SelRefChip({ selRef, onOpen }: { selRef: RemoteSelectionRef; onOpen?: (ref: RemoteSelectionRef) => void }): JSX.Element {
+  const icon =
+    selRef.kind === 'terminal' ? (
+      <Terminal size={11} className="shrink-0" />
+    ) : selRef.kind === 'annotation' ? (
+      <span className="shrink-0 text-[10px] leading-none">🔖</span>
+    ) : (
+      <FileIcon name={selRef.name} size={12} className="shrink-0" />
+    );
+  const inner = (
+    <>
+      <span className="inline-flex shrink-0 -translate-y-px self-center">{icon}</span>
+      <span className="truncate">{selRef.name}</span>
+      {selRef.rangeLabel && (
+        <span className="shrink-0 font-mono text-[0.85em]" style={{ color: 'var(--ink-faint)' }}>
+          {selRef.rangeLabel.trim()}
+        </span>
+      )}
+    </>
+  );
+  const cls = 'file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline text-[0.9em] text-ink-soft';
+  if (!onOpen) return <span className={cls}>{inner}</span>;
+  return (
+    <button type="button" onClick={() => onOpen(selRef)} className={`${cls} transition active:bg-bg-hover active:text-ink`}>
+      {inner}
+    </button>
+  );
+}
+
 function UserMessageBubble({
   msg,
   previews,
@@ -376,6 +454,8 @@ function UserMessageBubble({
   onUndo,
   canUndo = true,
   onBusyClick,
+  onOpenFileRef,
+  onOpenSelection,
 }: {
   msg: Extract<RemoteMessage, { kind: 'user' }>;
   previews?: string[];
@@ -383,17 +463,29 @@ function UserMessageBubble({
   onUndo?: (msgId: string, text: string) => void;
   canUndo?: boolean;
   onBusyClick?: () => void;
+  /** 文件魔法贴点击打开预览（缺省 = 无文件预览通道，胶囊纯展示）。 */
+  onOpenFileRef?: (path: string) => void;
+  /** 选区/批注魔法贴点击打开快照查看（缺省 = 胶囊纯展示）。 */
+  onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
 }): JSX.Element {
   const t = useT();
   const [zoomIndex, setZoomIndex] = useState<number | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [targetRect, setTargetRect] = useState<DOMRect | null>(null);
-  // 文件魔法贴切分：按附件路径把正文里的 `name(path)` 标记原位切回胶囊
-  // （共享 fileChips 单实现，与桌面气泡同口径；无命中 → null 原样纯文本渲染）。
-  const chipSegs = useMemo(
-    () => (msg.fileAttachments?.length ? splitFileChipMarkers(msg.text, msg.fileAttachments) : null),
-    [msg.text, msg.fileAttachments],
-  );
+  // 魔法贴切分：文件附件（fileAttachments）与选区/批注（selections，marker 由桌面
+  // 主进程预计算）合成候选标记，把正文里的标记原位切回胶囊（共享 fileChips 单实现，
+  // 与桌面气泡同口径；无命中 → null 原样纯文本渲染）。
+  const chipSegs = useMemo(() => {
+    type Seg = { type: 'file'; name: string; path: string } | { type: 'sel'; ref: RemoteSelectionRef };
+    const markers: { marker: string; seg: Seg }[] = [];
+    for (const p of msg.fileAttachments ?? []) {
+      markers.push({ marker: fileChipMarker(p), seg: { type: 'file', name: fileChipName(p), path: p } });
+    }
+    for (const s of msg.selections ?? []) {
+      markers.push({ marker: s.marker, seg: { type: 'sel', ref: s } });
+    }
+    return splitTextByMarkers(msg.text, markers);
+  }, [msg.text, msg.fileAttachments, msg.selections]);
   // 超长提问折叠（桌面端同款）：默认限高约 10 行，确实溢出才显展开/收起。
   const [textExpanded, setTextExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
@@ -471,15 +563,10 @@ function UserMessageBubble({
               ? chipSegs.map((seg, i) =>
                   seg.type === 'text' ? (
                     <span key={i}>{seg.text}</span>
+                  ) : seg.type === 'file' ? (
+                    <FileRefChip key={`${seg.path}#${i}`} path={seg.path} onOpen={onOpenFileRef} />
                   ) : (
-                    <span
-                      key={i}
-                      className="inline-flex max-w-full items-center gap-1 rounded-md bg-bg-panel px-1.5 py-px align-middle text-[12px] leading-normal"
-                      style={{ color: 'var(--ink)' }}
-                    >
-                      <FileIcon name={seg.name} size={11} className="shrink-0" />
-                      <span className="truncate">{seg.name}</span>
-                    </span>
+                    <SelRefChip key={`${seg.ref.id}#${i}`} selRef={seg.ref} onOpen={onOpenSelection ? (r) => onOpenSelection(msg.id, r) : undefined} />
                   ),
                 )
               : msg.text}
@@ -643,7 +730,7 @@ function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
 }
 
 
-function Md({ text, onImage, streaming = false }: { text: string; onImage: (src: string) => void; streaming?: boolean }): JSX.Element {
+function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: string; onImage: (src: string) => void; streaming?: boolean; onOpenFileRef?: (path: string) => void }): JSX.Element {
   return (
     <MdStreamingContext.Provider value={streaming}>
       <MdFenceScope text={text}>
@@ -653,6 +740,9 @@ function Md({ text, onImage, streaming = false }: { text: string; onImage: (src:
             rehypePlugins={defaultRehypePlugins}
             components={{
               pre: StableMdPre,
+              // 行内代码像文件路径 → 可点击 FileChip（桌面 MessageItem MdCode 同契约）；
+              // 围栏块内由 MdInPreContext 排除，路径代码块保持源码渲染。
+              code: (props) => <MdCodeChip {...props} onOpenFileRef={onOpenFileRef} />,
               a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
               img: (props) => (
                 <img

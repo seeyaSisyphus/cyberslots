@@ -12,9 +12,9 @@
 import type { ChatSelection } from '@shared/types';
 import { escapeHtml } from '@shared/text';
 import { FILE_CHIP_IMAGE_RE, fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
+import { selectionChipMarker } from '@shared/selectionChips';
 
 import type { MsgKey } from './i18n';
-import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from './selections';
 
 /** 图片附件判定白名单（png/jpg/gif/webp）——共享 fileChips 单实现的别名 re-export
  *  （MessageItem/chatStore 等既有引用不动；与主进程内联白名单对齐）。 */
@@ -47,22 +47,15 @@ export function splitChipMarkers(
     if (ATTACHMENT_IMAGE_RE.test(p)) continue;
     markers.push({ marker: fileChipMarker(p), seg: { type: 'file', name: fileChipName(p), path: p } });
   }
-  // 选区引用 markers：复现 Composer insertSelectionChip → serialize 的 `name+rangeLabel(path)` 格式。
+  // 选区引用 markers：共享 selectionChips 单实现（`name+rangeLabel(path)` / 批注文案(url)）。
     for (const s of selections ?? []) {
-      if (isAnnotationSelection(s)) {
-        const name = t('annChipLabel', { text: s.instruction });
-        markers.push({
-          marker: `${name}(${s.url})`,
-          seg: { type: 'ann', id: s.id, name, path: s.url },
-        });
-        continue;
-      }
-      const isTerm = isTerminalSelection(s);
-      const rangeLabel = isTerm ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s);
-      const path = isTerm ? s.cwd : s.path;
+      const ref = selectionChipMarker(s, t);
       markers.push({
-        marker: `${s.fileName}${rangeLabel}(${path})`,
-        seg: { type: 'sel', id: s.id, name: s.fileName, rangeLabel, path },
+        marker: ref.marker,
+        seg:
+          ref.kind === 'annotation'
+            ? { type: 'ann', id: ref.id, name: ref.name, path: ref.path }
+            : { type: 'sel', id: ref.id, name: ref.name, rangeLabel: ref.rangeLabel ?? '', path: ref.path },
       });
     }
   if (!markers.length) return null;
