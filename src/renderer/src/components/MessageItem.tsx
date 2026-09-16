@@ -65,11 +65,13 @@ import ColumnOverlay from './ColumnOverlay';
 import { LIGHTBOX_FAILED, Lightbox } from './attachments';
 import { BrandSpinner } from './brand';
 import MdLink, { looksLikeFilePath, parseLocalFileHref } from './MdLink';
+import { FileLinkTip } from './FileLinkTip';
 import { activateLocalFileLink, requestFilePreviewWithFeedback } from '../linkActions';
 import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
+import { SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
 import { effortLabel, fmtCostNative, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
@@ -273,14 +275,8 @@ function FileChip({
   const t = useT();
   const base = path.split(/[\\/]/).pop() ?? path;
   const target = parseLocalFileHref(path);
-  const tip = target ? (
-    <div className="space-y-0.5">
-      <div className="font-mono text-[11px]">{target.rawReference}</div>
-      <div>{t('fileLinkOpenPreview')}</div>
-      <div>{t('fileLinkOpenInternal')}</div>
-      <div>{t('fileLinkOpenExternal')}</div>
-    </div>
-  ) : (`${path} — ${t('openFileInPanel')}`);
+  // 与聊天链接共用同一份三键说明（浏览器入口按类型裁剪，见 FileLinkTip）。
+  const tip = target ? <FileLinkTip target={target} /> : `${path} — ${t('openFileInPanel')}`;
   return (
     <Tip content={tip}>
     <button
@@ -1584,15 +1580,17 @@ function starPath(cx: number, cy: number, r: number): string {
 function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [zoom, setZoom] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const c = msg.content;
   const tail = c?.progress?.tail;
   const events = c?.progress?.events ?? [];
+  const transcript = c?.progress?.transcript ?? [];
   const summary = c?.text;
   const sub = c?.subagent;
   const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
   const stats = sub?.stats;
-  const hasDetail = !!(tail?.length || events.length || summary || stats);
+  const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length);
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
@@ -1665,6 +1663,29 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           ) : (
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
+        {/* ⤢ 放大：与「展开」解耦（展开是就地内嵌，放大进全屏只读模态）。 */}
+        {transcript.length > 0 && (
+          <Tip content={t('subagentExpand')}>
+            <span
+              role="button"
+              tabIndex={0}
+              aria-label={t('subagentExpand')}
+              onClick={(e) => {
+                e.stopPropagation();
+                setZoom(true);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.stopPropagation();
+                  setZoom(true);
+                }
+              }}
+              className="shrink-0 self-center rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            >
+              <Maximize2 size={12} />
+            </span>
+          </Tip>
+        )}
       </button>
       {active && c?.progress?.line && (
         <div className="truncate border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
@@ -1673,39 +1694,66 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         </div>
       )}
       <Collapsible open={open && hasDetail}>
-        <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
-          {stats && (
-            <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
-              {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
-              {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
-            </div>
-          )}
+        {/* 子代理自己的对话流：与主对话同一条渲染管线（思考/工具组/工具卡/正文）。
+            有转录时以它为主视图 —— 旧的 events 摘要行随之让位（同一份数据的高保真版）。 */}
+        {transcript.length > 0 ? (
+          <>
+            <SubagentTranscript entries={transcript} closed={!active} />
+            {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
+                折叠态保持「只有标题行 + 进度行」的原样。 */}
+            {summary && (
+              <div className="border-t border-line bg-bg-panel px-3 py-2">
+                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                  {c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                </div>
+                <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+            {stats && (
+              <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
+                {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
+                {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+                {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
+              </div>
+            )}
             {events.length > 0 && (
               <div className="mb-2 border-b border-line pb-2">
                 <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentProcess')}</div>
                 <div className="space-y-0.5">
                   {events.map((e, i) => (
                     <div key={i} className={`flex gap-2 font-mono text-[11px] leading-5 ${e.kind === 'tool_call' || e.kind === 'tool_result' ? 'pl-3 text-ink-soft' : 'text-ink-faint'}`}>
-                        <span className="shrink-0 opacity-50">{e.kind === 'text' ? '·' : e.kind === 'think' ? '…' : e.kind === 'tool_call' ? '↳' : '↩'}</span>
-                        <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{e.title}{e.detail ? ' — ' + e.detail : ''}</span>
+                      <span className="shrink-0 opacity-50">{e.kind === 'text' ? '·' : e.kind === 'think' ? '…' : e.kind === 'tool_call' ? '↳' : '↩'}</span>
+                      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">{e.title}{e.detail ? ' — ' + e.detail : ''}</span>
                     </div>
                   ))}
                 </div>
               </div>
             )}
-          {tail?.length ? (
-            <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
-          ) : null}
+            {tail?.length ? (
+              <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
+            ) : null}
             {summary && (
               <>
                 <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}</div>
                 <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
               </>
             )}
-        </div>
+          </div>
+        )}
       </Collapsible>
       <ToolImages images={c?.images} />
+      {transcript.length > 0 && (
+        <SubagentTranscriptModal
+          open={zoom}
+          title={msg.title || t('subagentTask')}
+          entries={transcript}
+          closed={!active}
+          onClose={() => setZoom(false)}
+        />
+      )}
     </div>
   );
 }

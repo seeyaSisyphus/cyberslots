@@ -58,12 +58,14 @@ import type {
   PlanEntry,
   ResolvedSubagentDef,
   SubagentProgressEvent,
+  SubagentTranscriptEntry,
   ToolCallContent,
   UsageInfo,
   WorkflowAgentState,
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { truncateMiddle } from '@shared/subagentTranscript';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { fillEditCounts } from '../editCounts';
@@ -1975,14 +1977,18 @@ export class ClaudeAdapter implements EngineAdapter {
       const text = String(delta.text ?? '');
       if (text) {
         this.turnOutputChars += text.length;
-          if (subagentId) this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
-        else this.emit({ type: 'text.delta', turnId, text });
+          if (subagentId) {
+            this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
+            this.pushSubagentTranscript(subagentId, { kind: 'text', text });
+          } else this.emit({ type: 'text.delta', turnId, text });
       }
     } else if (dtype === 'thinking_delta') {
       const text = String(delta.thinking ?? '');
       if (text) {
-          if (subagentId) this.pushSubagentLine(subagentId, text, false, 'think', { kind: 'think', title: text.slice(0, 200), ts: Date.now() });
-        else this.emit({ type: 'thinking.delta', turnId, text });
+          if (subagentId) {
+            this.pushSubagentLine(subagentId, text, false, 'think', { kind: 'think', title: text.slice(0, 200), ts: Date.now() });
+            this.pushSubagentTranscript(subagentId, { kind: 'think', text });
+          } else this.emit({ type: 'thinking.delta', turnId, text });
       }
     }
     // input_json_delta（工具参数流）不逐字渲染 — 等 assistant 完整块的 tool_use。
@@ -2022,7 +2028,8 @@ export class ClaudeAdapter implements EngineAdapter {
         // 并累积摘要缓冲 —— 否则子代理正文被写死缓冲、永不显示（回归锚点）。
         if (subagentId) {
           const text = String(block.text ?? '');
-          if (subagentId) this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
+          this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
+          this.pushSubagentTranscript(subagentId, { kind: 'text', text });
         }
         // plan 模式的计划不经正文：写计划文件后由 ExitPlanMode 呈现，宿主侧
         // 注入 input.plan → emitToolUse 投 plan.update；最终文本只是普通回复。
@@ -2032,7 +2039,10 @@ export class ClaudeAdapter implements EngineAdapter {
         // 主线程思考已由 stream_event thinking_delta 推送，这里只处理子代理。
         if (subagentId) {
           const thinking = String(block.thinking ?? '');
-            if (thinking) this.pushSubagentLine(subagentId, thinking, false, 'think', { kind: 'think', title: thinking.slice(0, 200), ts: Date.now() });
+          if (thinking) {
+            this.pushSubagentLine(subagentId, thinking, false, 'think', { kind: 'think', title: thinking.slice(0, 200), ts: Date.now() });
+            this.pushSubagentTranscript(subagentId, { kind: 'think', text: thinking });
+          }
         }
         return;
       }
@@ -2086,6 +2096,14 @@ export class ClaudeAdapter implements EngineAdapter {
       if (subagentId) {
         const detail = JSON.stringify(input).slice(0, 300);
         this.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool', { kind: 'tool_call', title: baseTitle, detail, ts: Date.now() });
+        // 过程流：工具名 + 入参原文（旧实现只留 300 字摘要，展开区看不出调了什么）。
+        this.pushSubagentTranscript(subagentId, {
+          kind: 'tool_call',
+          text: name,
+          input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
+          toolCallId: id,
+          toolKind: kind,
+        });
         return;
       }
 
@@ -2199,7 +2217,16 @@ export class ClaudeAdapter implements EngineAdapter {
     // 子代理内部工具的转发结果：其工具调用只投了父卡进度行、主时间线无卡，跳过。
       if (subagentId) {
         // 内部工具结果不再丢弃：作为 tool_result 事件进入父卡时间序，detail 截断 300 字符。
-        if (content) this.pushSubagentLine(subagentId, `↳ ${content.slice(0, 120)}`, true, 'tool', { kind: 'tool_result', title: content.slice(0, 120), detail: content.slice(0, 300), ts: Date.now() });
+        if (content) {
+          this.pushSubagentLine(subagentId, `↳ ${content.slice(0, 120)}`, true, 'tool', { kind: 'tool_result', title: content.slice(0, 120), detail: content.slice(0, 300), ts: Date.now() });
+          // 过程流：完整结果（截断上限远大于摘要的 120/300）—— 展开区才是真正读得到的地方。
+          this.pushSubagentTranscript(subagentId, {
+            kind: 'tool_result',
+            output: truncateMiddle(content, SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+            toolCallId: id,
+            ok: !isError,
+          });
+        }
         return;
       }
       if (isError && this.bgSniffedToolUses.delete(id)) {
@@ -2285,7 +2312,7 @@ export class ClaudeAdapter implements EngineAdapter {
   private subagentCard(taskToolUseId: string): ClaudeSubagentCard {
     let card = this.subagentCards.get(taskToolUseId);
     if (card) return card;
-      card = { textBuf: '', thinkBuf: '', tail: [], events: [], lastEmit: 0 };
+      card = { textBuf: '', thinkBuf: '', tail: [], events: [], transcript: [], seq: 0, lastEmit: 0 };
     this.subagentCards.set(taskToolUseId, card);
     return card;
   }
@@ -2345,6 +2372,46 @@ export class ClaudeAdapter implements EngineAdapter {
     const elapsed = Date.now() - card.lastEmit;
     if (force || elapsed >= SUBAGENT_PROGRESS_THROTTLE_MS) emitNow();
     else if (!card.pending) card.pending = setTimeout(emitNow, SUBAGENT_PROGRESS_THROTTLE_MS - elapsed);
+  }
+
+  /** 子代理过程流追加（text/think 续写同一条目并重发全文；工具调用/结果各开
+   *  一条新 seq）。内容整体替换语义见 SubagentTranscriptEntry 注释。 */
+  private pushSubagentTranscript(
+    taskToolUseId: string,
+    entry: Omit<SubagentTranscriptEntry, 'seq' | 'ts'>,
+  ): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return;
+    const kind = entry.kind;
+    const open = card.openKind === kind && card.openIdx != null ? card.openIdx : undefined;
+    if ((kind === 'text' || kind === 'think') && open != null && card.transcript[open]) {
+      // 正文是累积流（引擎发 delta）：拼接后重发该条目全文。
+      const prev = card.transcript[open]!;
+      const full: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${entry.text ?? ''}` };
+      card.transcript[open] = full;
+      this.emitSubagentTranscript(taskToolUseId, full);
+      return;
+    }
+    card.seq += 1;
+    const full: SubagentTranscriptEntry = { ...entry, seq: card.seq, ts: Date.now() };
+    card.transcript.push(full);
+    if (card.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
+      card.transcript.splice(0, card.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
+    }
+    const isText = full.kind === 'text' || full.kind === 'think';
+    card.openIdx = isText ? card.transcript.length - 1 : undefined;
+    card.openKind = isText ? (full.kind as 'text' | 'think') : undefined;
+    this.emitSubagentTranscript(taskToolUseId, full);
+  }
+
+  /** 单条过程流条目的增量下发（渲染层按 seq 整体替换，幂等抗丢帧）。 */
+  private emitSubagentTranscript(taskToolUseId: string, entry: SubagentTranscriptEntry): void {
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: taskToolUseId,
+      content: { progress: { line: '', transcript: [entry] } },
+    });
   }
 
   /** 卡片已捕获的实际模型/统计（未捕获字段省略，保持 payload 最小）。 */
@@ -3007,6 +3074,11 @@ const SUBAGENT_TAIL_EMIT = 20;
 const SUBAGENT_EVENTS_MAX = 200;
 /** 每次 progress emit 携带的事件尾窗。 */
 const SUBAGENT_EVENTS_EMIT = 80;
+/** 子代理过程流环形上限（展开后按主对话同款管线渲染）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 400;
+/** 子代理工具入参 / 工具结果的截断上限（展开区可读即可，全量会撑爆落盘）。 */
+const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
+const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
 
 /** 子代理（Task 工具）卡状态。 */
 interface ClaudeSubagentCard {
@@ -3018,6 +3090,14 @@ interface ClaudeSubagentCard {
   tail: string[];
   /** 时间序过程事件（text/think/tool_call/tool_result）。 */
   events: SubagentProgressEvent[];
+  /** 子代理自己的过程流（展开后按主对话同款管线渲染）。text/think 按 seq
+   *  就地累积并重发全文；工具调用/结果以 toolCallId 配对。 */
+  transcript: SubagentTranscriptEntry[];
+  /** transcript 序号（text/think 续写复用同一 seq，工具调用/结果各开新 seq）。 */
+  seq: number;
+  /** 进行中的正文条目下标（同 kind 续写目标；工具调用/结果将其清空）。 */
+  openIdx?: number;
+  openKind?: 'text' | 'think';
   /** 异步/同步终态报告里的实际模型与统计。 */
   model?: string;
   modelsUsed?: string[];

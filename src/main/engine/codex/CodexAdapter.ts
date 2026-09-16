@@ -19,12 +19,14 @@ import type {
   PermissionOptionView,
   PlanEntry,
   ResolvedSubagentDef,
+  SubagentTranscriptEntry,
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
+import { truncateMiddle } from '@shared/subagentTranscript';
 import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
@@ -53,6 +55,12 @@ const KNOWN_IGNORED_ITEMS = new Set(['userMessage', 'agentMessage', 'reasoning']
 
 /** 子代理卡片进度行节流窗口（对齐 kimi KAP 子代理卡）。 */
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
+
+/** 子代理过程流环形上限（展开后按主对话同款管线渲染）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 400;
+/** 子代理工具命令/输出的截断上限（展开区可读即可，全量会撑爆落盘）。 */
+const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
+const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
 
 /** v1 专有协作工具：出现任意一个即可判定当前 thread 跑在 v1 工具面。 */
 const V1_ONLY_COLLAB_TOOLS = new Set(['send_input', 'resume_agent', 'close_agent']);
@@ -83,6 +91,14 @@ interface SubagentCard {
   usageAccum?: UsageBreakdown;
   /** 子代理 API 调用计数（tokenUsage 推送逐条累计，同父回合口径）。 */
   apiCalls: number;
+  /** 子代理自己的过程流（展开后按主对话同款管线渲染）。text/think 续写同一
+   *  条目并重发全文；工具调用与结果按 item id 配对。 */
+  transcript: SubagentTranscriptEntry[];
+  seq: number;
+  openIdx?: number;
+  openKind?: 'text' | 'think';
+  /** 已建卡的工具 item id → transcript 下标（结果到达时就地回填终态与输出）。 */
+  toolAt: Map<string, number>;
 }
 
 export interface CodexAdapterOptions {
@@ -797,6 +813,9 @@ export class CodexAdapter implements EngineAdapter {
   // bridging — kimi's ACP surface has no goal API, so the UI only shows
   // goal controls for codex sessions.
 
+  /** thread/goal/clear+set 是线程级元数据 RPC，与在跑回合正交 —— 支持中途替换。 */
+  readonly supportsLiveGoalEdit = true;
+
   async setGoal(objective: string): Promise<void> {
     const rpc = this.requireRpc();
     // 官方 replace 语义（TUI /goal 设新目标 = clear + set）：先清存量 goal
@@ -1092,21 +1111,46 @@ export class CodexAdapter implements EngineAdapter {
         card.textBuf = (card.textBuf + String(params.delta ?? '')).slice(-4000);
         const line = lastLine(card.textBuf);
         if (line) this.pushSubagentLine(card, line, false);
+        this.pushSubagentTranscript(card, { kind: 'text', text: String(params.delta ?? '') });
         return;
       }
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta': {
         const card = this.subagentCard(thread);
-        card.thinkBuf = (card.thinkBuf + String(params.delta ?? '')).slice(-1000);
+        const delta = String(params.delta ?? '');
+        card.thinkBuf = (card.thinkBuf + delta).slice(-1000);
         const line = lastLine(card.thinkBuf);
         if (line) this.pushSubagentLine(card, line, false);
+        this.pushSubagentTranscript(card, { kind: 'think', text: delta });
         return;
       }
       case 'item/started': {
         const item = params.item as Json | undefined;
         if (item?.type === 'commandExecution') {
           const cmd = String(item.command ?? '').split(/\r?\n/, 1)[0]?.trim();
-          if (cmd) this.pushSubagentLine(this.subagentCard(thread), `⚙ ${cmd}`, true);
+          const card = this.subagentCard(thread);
+          if (cmd) this.pushSubagentLine(card, `⚙ ${cmd}`, true);
+          // 过程流：命令原文进条目，输出由 item/completed 回填（旧实现只留
+          // 一行命令、输出全程不可见）。
+          const itemId = String(item.id ?? '');
+          const at = this.pushSubagentTranscript(card, {
+            kind: 'tool_call',
+            text: String(item.command ?? cmd ?? 'command'),
+            input: truncateMiddle(String(item.command ?? ''), SUBAGENT_TRANSCRIPT_ARG_MAX),
+            toolCallId: itemId || undefined,
+            toolKind: 'execute',
+          });
+          if (itemId) card.toolAt.set(itemId, at);
+        }
+        return;
+      }
+      case 'item/completed': {
+        // 子代理工具终态：输出/退出码回填进对应过程流条目（旧实现整条忽略）。
+        const item = params.item as Json | undefined;
+        const itemId = String(item?.id ?? '');
+        if (item?.type === 'commandExecution' && itemId) {
+          const out = String(item.aggregatedOutput ?? '');
+          this.fillSubagentTool(this.subagentCard(thread), itemId, truncateMiddle(out, SUBAGENT_TRANSCRIPT_OUTPUT_MAX), true);
         }
         return;
       }
@@ -1132,7 +1176,7 @@ export class CodexAdapter implements EngineAdapter {
   private subagentCard(thread: string, model?: string): SubagentCard {
     let card = this.subagentCards.get(thread);
     if (card) return card;
-    card = { toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0 };
+    card = { toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0, transcript: [], seq: 0, toolAt: new Map() };
     this.subagentCards.set(thread, card);
     log.debug('engine.codex', 'subagent card opened', { threadId: thread });
     this.emit({
@@ -1146,6 +1190,58 @@ export class CodexAdapter implements EngineAdapter {
       content: { background: true },
     });
     return card;
+  }
+
+  /** 子代理过程流追加（text/think 续写同一条目并重发全文；工具调用/结果各开
+   *  一条新 seq）。返回值 = 该条目在 transcript 中的下标（工具结果回填用）。 */
+  private pushSubagentTranscript(
+    card: SubagentCard,
+    entry: Omit<SubagentTranscriptEntry, 'seq' | 'ts'>,
+  ): number {
+    const kind = entry.kind;
+    const open = card.openKind === kind && card.openIdx != null ? card.openIdx : undefined;
+    if ((kind === 'text' || kind === 'think') && open != null && card.transcript[open]) {
+      const prev = card.transcript[open]!;
+      const full: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${entry.text ?? ''}` };
+      card.transcript[open] = full;
+      this.emitSubagentTranscript(card, full);
+      return open;
+    }
+    card.seq += 1;
+    const full: SubagentTranscriptEntry = { ...entry, seq: card.seq, ts: Date.now() };
+    card.transcript.push(full);
+    if (card.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
+      card.transcript.splice(0, card.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
+      // 下标整体前移 —— toolAt 台账同步平移（否则结果会回填到错的条目）。
+      for (const [key, at] of card.toolAt) {
+        if (at < SUBAGENT_TRANSCRIPT_MAX) card.toolAt.set(key, at - 1);
+      }
+    }
+    const isText = full.kind === 'text' || full.kind === 'think';
+    card.openIdx = isText ? card.transcript.length - 1 : undefined;
+    card.openKind = isText ? (full.kind as 'text' | 'think') : undefined;
+    this.emitSubagentTranscript(card, full);
+    return card.transcript.length - 1;
+  }
+
+  /** 工具结果就地回填：改同一条目的 output/ok（**kind 保持 tool_call** —— 改成
+   *  tool_result 会让重建式消费方失去与工具名的配对，工具卡退化成无名卡）。 */
+  private fillSubagentTool(card: SubagentCard, itemId: string, output: string, ok: boolean): void {
+    const at = card.toolAt.get(itemId);
+    if (at == null || !card.transcript[at]) return;
+    const full: SubagentTranscriptEntry = { ...card.transcript[at]!, output, ok };
+    card.transcript[at] = full;
+    this.emitSubagentTranscript(card, full);
+  }
+
+  /** 单条过程流条目的增量下发（渲染层按 seq 整体替换，幂等抗丢帧）。 */
+  private emitSubagentTranscript(card: SubagentCard, entry: SubagentTranscriptEntry): void {
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: card.toolCallId,
+      content: { progress: { line: '', transcript: [entry] } },
+    });
   }
 
   /** 进度行节流：窗口内只留最新一条，尾条到时必发；force = 立发（对齐 kimi）。 */

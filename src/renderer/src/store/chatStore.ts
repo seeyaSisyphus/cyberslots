@@ -11,6 +11,7 @@ import { useRaceStore } from './raceStore';
 import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
+  AnnotationSelection,
   AppSettings,
   BrowserPanelState,
   ComputerPanelState,
@@ -38,6 +39,7 @@ import type {
   SessionMeta,
   SlashCommandInfo,
   SubagentRole,
+  SubagentTranscriptEntry,
   ToolCallContent,
   ToolCallStatus,
   TurnRetryViewState,
@@ -50,8 +52,9 @@ import { subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
-import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
-import { pathKey, sessionProjectKey } from '../workspaceContext';
+import { buildRecordingSelectionText } from '@shared/selectionChips';
+import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
 import { ATTACHMENT_IMAGE_RE } from '../chipMarkers';
 import {
@@ -73,7 +76,7 @@ import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
 import { useWebAcceptStore } from './webAcceptStore';
 import { useWebPasswordStore } from './webPasswordStore';
-import { useWebExternalStore } from './webExternalStore';
+import { useWebPermissionStore } from './webPermissionStore';
 
 export interface SidebarFilter {
   sort: 'updated' | 'created';
@@ -291,6 +294,17 @@ interface ChatState {
   /** 外部传入的目标项目（如系统右键「通过 CyberSlots 打开」），进入 NewSessionView 预选聚焦态。 */
   externalProjectTarget: { cwd: string; name: string } | null;
   setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
+  /** 导航期覆盖层清理（所有「切主视图」出口共用前置）：关闭设置/用量/归档/
+   *  定时任务/侧栏搜索覆盖层与切号对话框、赛马配置与角色调校模态。
+   *  只看板 dashboardOpen 不在此列 —— 它是主视图而非覆盖层，由调用方自管。 */
+  closeNavigationOverlays: () => void;
+  /** 导航到「新建会话」落地页的唯一出口（托盘新建会话 / Ctrl+N / 侧栏「新建会话」
+   *  / 系统右键「通过 CyberSlots 打开」共用）：退出赛马全屏 + 关闭全部覆盖层，
+   *  可选携带预选项目目标（project 传 null 表示显式清除）。 */
+  openNewSession: (options?: { project?: { cwd: string; name: string } | null }) => void;
+  /** 打开设置页（Ctrl+, 等入口共用）：先清掉其它覆盖层，防被 z-40 的定时任务/
+   *  归档覆盖层盖住导致「快捷键没反应」。 */
+  openSettings: () => void;
   /** 响应系统右键/命令行打开文件夹：清空当前会话、聚焦新建页并预选目标项目。 */
   openExternalFolder: (folderPath: string) => void;
   /** codex model_catalog_json 目录（init 时读取，↻/选择器打开时刷新；模型/思考深度选择器用）。 */
@@ -343,6 +357,22 @@ interface ChatState {
   webViews: Record<string, WebViewState | undefined>;
   /** 内置浏览器：会话 → 待发送批注清单（纯内存 — 重启/切会话不保留）。 */
   webAnnotations: Record<string, WebAnnotation[] | undefined>;
+  /** 内置浏览器：会话 → 录制步骤清单（**主进程 SSOT 的渲染层镜像**；
+   *  增量经 onWebRecordingEvent 追加，切会话/重挂经 webRecordSnapshot 拉齐）。 */
+  webRecordings: Record<string, WebRecordingStep[] | undefined>;
+  /** 追加一条录制步骤（按 id 去重：跨导航重挂可能重放同一事件的竞态窗口）。 */
+  appendWebRecordingStep(sessionId: string, step: WebRecordingStep, index: number): void;
+  /** 用权威快照整体替换（切会话/面板重挂）。 */
+  setWebRecording(sessionId: string, steps: WebRecordingStep[]): void;
+  /** 从清单移除一步（误录的 AI 步骤 / 用户取舍）。仅渲染层视图收敛，
+   *  交付时按 id 提交，主进程裁图只针对这些 id。 */
+  removeWebRecordingStep(sessionId: string, stepId: string): void;
+  /** 上移/下移一步（步骤顺序是语义的一部分：流程先后决定 AI 怎么理解）。 */
+  moveWebRecordingStep(sessionId: string, stepId: string, delta: number): void;
+  /** 交付：把步骤发给 agent 或放进输入框（attach 在途补齐全分辨率裁图）。 */
+  deliverWebRecording(sessionId: string, mode: 'send' | 'tochat'): Promise<void>;
+  /** 丢弃整个录制（清空主进程 + 渲染层）。 */
+  discardWebRecording(sessionId: string): Promise<void>;
   /** view 内白名单快捷键（nonce 驱动 WebBrowserPanel 消费：地址栏聚焦/查找条/Esc）。 */
   webShortcut: (WebShortcutEvent & { nonce: number }) | null;
   /** 弹出窗「调试数据」按钮的待处理请求（nonce 驱动 WebBrowserPanel 回嵌后打开抽屉）。 */
@@ -761,9 +791,10 @@ let browserUnsubscribe: (() => void) | undefined;
 let computerUnsubscribe: (() => void) | undefined;
 let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
+let webRecordingUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
-let webExternalAskUnsubscribe: (() => void) | undefined;
+let webPermissionAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
 let dshCatalogUnsubscribe: (() => void) | undefined;
 let metasUnsubscribe: (() => void) | undefined;
@@ -1076,6 +1107,10 @@ function buildWebAnnotationMessage(items: WebAnnotation[], zh: boolean): string 
   return [header, '', ...blocks].join('\n\n');
 }
 
+/** 录制消息模板已下沉共享 selectionChips（输入框 tochat 交付与手机端同格式）：
+ *  序列化格式唯一，严禁两端各写一份。 */
+export { buildRecordingSelectionText as buildWebRecordingMessage } from '@shared/selectionChips';
+
 /** 一键反馈报错消息模板：header 恒英文（agent 面向），归属标注跟随界面语言。 */
 function buildWebErrorReportMessage(rep: WebErrorReport, zh: boolean): string {
   const tag = rep.ownership === 'local'
@@ -1205,6 +1240,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   computer: { status: 'off', locked: false, actions: [], acting: false },
   webViews: {},
   webAnnotations: {},
+  webRecordings: {},
   webShortcut: null,
   webDebugDrawerRequests: {},
 
@@ -1515,6 +1551,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     webAnnotationUnsubscribe = window.cyberslots.onWebAnnotation((evt) => {
       get().onWebAnnotationEvent(evt);
     });
+    webRecordingUnsubscribe?.();
+    webRecordingUnsubscribe = window.cyberslots.onWebRecordingEvent((evt) => {
+      get().appendWebRecordingStep(evt.sessionId, evt.step, evt.index);
+    });
     webShortcutUnsubscribe?.();
     webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
       // 「发送报错给 Agent」在 store 层直接执行：弹出浏览器时右侧面板已自动收起，
@@ -1527,7 +1567,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 网页不回嵌——登记抽屉请求并展开右侧「网页」面板，面板重挂后消费打开调试抽屉。
       if (e.key === 'debugdrawer' && get().webViews[e.sessionId]?.popped) {
         // 主窗停在别的会话时先切过去（不恢复停驻的赛马页），否则面板开了用户也看不见。
-        if (get().activeSessionId !== e.sessionId) get().selectSession(e.sessionId, { restoreRace: false });
+        if (get().activeSessionId !== e.sessionId) {
+          // 跨窗入口同导航口径：设置页等覆盖层盖着时切过去也看不见。
+          get().closeNavigationOverlays();
+          get().selectSession(e.sessionId, { restoreRace: false });
+        }
         set((s) => ({
           webDebugDrawerRequests: {
             ...s.webDebugDrawerRequests,
@@ -1553,10 +1597,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     webPasswordAskUnsubscribe = window.cyberslots.onWebPasswordSaveAsk((ask) => {
       useWebPasswordStore.getState().setPending(ask);
     });
-    // 「打开外部应用？」：主进程拦截 openExternal 推送 → webExternalStore 自绘确认闸。
-    webExternalAskUnsubscribe?.();
-    webExternalAskUnsubscribe = window.cyberslots.onWebExternalOpenAsk((ask) => {
-      useWebExternalStore.getState().setPending(ask);
+    // 网页权限统一闸：主进程拦截权限请求推送 → webPermissionStore 自绘确认闸。
+    webPermissionAskUnsubscribe?.();
+    webPermissionAskUnsubscribe = window.cyberslots.onWebPermissionAsk((ask) => {
+      useWebPermissionStore.getState().setPending(ask);
     });
     // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
     window.addEventListener('beforeunload', () => {
@@ -1733,12 +1777,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!meta) rlog.warn('chat', 'notification activate: session not found', { sessionId });
       return;
     }
-    // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/看板/
+    // 关掉可能挡在主视图上的覆盖层与模态（设置/用量/归档/定时任务/侧栏搜索/
     // 赛马配置/角色调校/切号）——否则对话切了但模态还盖着，等同没跳。
-    set({ settingsOpen: false, usageOpen: false, archivedOpen: false, cronOpen: false, dashboardOpen: false });
-    get().closeAgySwitch();
-    useRaceStore.getState().closeSetup();
-    useRaceStore.getState().closeTune();
+    get().closeNavigationOverlays();
+    set({ dashboardOpen: false });
     // 赛马角色会话在侧栏隐藏，点击通知应定位到所属赛马页而不是隐藏对话。
     if (meta.raceId) {
       const race = useRaceStore.getState().races[meta.raceId];
@@ -1961,19 +2003,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setExternalProjectTarget(target) {
     set({ externalProjectTarget: target });
   },
-  openExternalFolder(folderPath) {
-    const clean = folderPath.replace(/[\\/]+$/, '');
-    const name = clean.split(/[\\/]/).filter(Boolean).pop() || clean;
+  closeNavigationOverlays() {
+    set({
+      settingsOpen: false,
+      usageOpen: false,
+      archivedOpen: false,
+      cronOpen: false,
+      sidebarSearchOpen: false,
+      // 定时任务面板的会话作用域子状态与面板自身 close 同口径全清 ——
+      // 只关面板不清过滤/草稿，下次打开会带着上一个会话的残留（见 ScheduledView.close）。
+      cronAttachSessionId: null,
+      cronListSessionId: null,
+      cronEditTask: null,
+      cronPrefill: null,
+      // worktree 合流面板自带「切会话即收」语义，但只在 activeSessionId 变化时触发；
+      // 停在落地页/看板（已经 null）时导航不会触发，必须由导航出口显式收起。
+      worktreeMergeSessionId: null,
+    });
+    get().closeAgySwitch();
+    const raceStore = useRaceStore.getState();
+    raceStore.closeSetup();
+    raceStore.closeTune();
+  },
+  openSettings() {
+    // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），
+    // 表现为「快捷键没反应」。先清掉其它覆盖层再开设置。
+    get().closeNavigationOverlays();
+    set({ settingsOpen: true });
+  },
+  openNewSession(options) {
     const raceStore = useRaceStore.getState();
     const prevSessionId = get().activeSessionId;
     if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
     raceStore.closeRace();
+    // 覆盖层必须先关：设置页等全屏覆盖层会盖住新建会话落地页，不关会表现为
+    // 「右键打开目录/托盘新建会话后什么都没发生」，用户得手动退出设置页
+    // （2026-09-15 用户实测反馈）。
+    get().closeNavigationOverlays();
     set({
       activeSessionId: null,
       dashboardOpen: false,
-      sidebarSearchOpen: false,
-      externalProjectTarget: { cwd: folderPath, name },
+      ...(options?.project !== undefined ? { externalProjectTarget: options.project } : null),
     });
+  },
+  openExternalFolder(folderPath) {
+    get().openNewSession({ project: { cwd: folderPath, name: pathBaseName(folderPath) } });
     const matched = get().sessions.find(
       (s) => !s.archived && s.chatMode === 'work' && pathKey(sessionProjectKey(s)) === pathKey(folderPath),
     );
@@ -2122,6 +2196,103 @@ export const useChatStore = create<ChatState>((set, get) => ({
     void get()
       .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
       .catch(() => undefined);
+  },
+
+  appendWebRecordingStep(sessionId, step, index) {
+    set((s) => {
+      const list = s.webRecordings[sessionId] ?? [];
+      // 新录制的首步（index 0）= 主进程已清空清单：镜像必须同步归零，
+      // 否则上一轮的步骤会与新步骤混在同一份清单里。
+      if (index === 0) return { webRecordings: { ...s.webRecordings, [sessionId]: [step] } };
+      // 按 id 去重：跨导航重挂与事件重放存在竞态窗口，同一 id 只应存在一条
+      if (list.some((x) => x.id === step.id)) return {};
+      const next = [...list];
+      next.splice(Math.max(0, Math.min(index, next.length)), 0, step);
+      return { webRecordings: { ...s.webRecordings, [sessionId]: next } };
+    });
+  },
+
+  setWebRecording(sessionId, steps) {
+    set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: steps } }));
+  },
+
+  removeWebRecordingStep(sessionId, stepId) {
+    set((s) => ({
+      webRecordings: {
+        ...s.webRecordings,
+        [sessionId]: (s.webRecordings[sessionId] ?? []).filter((x) => x.id !== stepId),
+      },
+    }));
+  },
+
+  moveWebRecordingStep(sessionId, stepId, delta) {
+    set((s) => {
+      const list = [...(s.webRecordings[sessionId] ?? [])];
+      const i = list.findIndex((x) => x.id === stepId);
+      const j = i + delta;
+      const a = list[i];
+      const b = list[j];
+      if (!a || !b) return {};
+      list[i] = b;
+      list[j] = a;
+      return { webRecordings: { ...s.webRecordings, [sessionId]: list } };
+    });
+  },
+
+  async deliverWebRecording(sessionId, mode) {
+    const steps = get().webRecordings[sessionId] ?? [];
+    if (!steps.length) return;
+    const zh = get().settings?.language !== 'en';
+    // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）
+    let withShots = steps;
+    try {
+      const ids = steps.filter((s) => s.box).map((s) => s.id);
+      if (ids.length) withShots = await window.cyberslots.webRecordAttach(sessionId, ids);
+    } catch {
+      withShots = steps; // 补图失败不阻塞交付（文本步骤本身可用）
+    }
+    const text = buildRecordingSelectionText(withShots, zh);
+    if (mode === 'send') {
+      // 与批注同源：工程环境/外部站点先过脱敏确认闸（录制会采下站点结构信息）
+      const envItem = withShots.find((s) => s.ownership !== 'local');
+      if (envItem) {
+        const ok = await gateWebSend({
+          kind: 'annotations',
+          n: withShots.length,
+          n2: withShots.filter((s) => s.attachmentPath).length,
+          url: envItem.url ?? envItem.title ?? '',
+          ownership: envItem.ownership,
+          confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+        });
+        if (!ok) return;
+      }
+      const attachments = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
+      set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+      void window.cyberslots.webRecordClear(sessionId);
+      void get().sendPromptTo(sessionId, text, attachments.length ? attachments : undefined).catch(() => undefined);
+      return;
+    }
+    // tochat：作为选区引用进输入框（胶囊），用户可先补一句再发 —— 激活既有 tochat 语义。
+    // **必须携带完整步骤**：AnnotationSelection 的既有字段只有 instruction/url，
+    // 发送时由 serializeAnnotationSelection 序列化，缺 recording 就只剩一句标题。
+    const ann: AnnotationSelection = {
+      id: `rec-${Date.now().toString(36)}`,
+      kind: 'annotation',
+      instruction: zh ? `录制: ${withShots.length} 步` : `Recording: ${withShots.length} steps`,
+      url: withShots[0]?.url ?? '',
+      attachmentPath: withShots.find((s) => s.attachmentPath)?.attachmentPath,
+      recording: withShots,
+    };
+    get().addSelection(sessionId, ann);
+    // 与 send 同源：主进程清空并停止录制（页内条随之收起），镜像同帧归零。
+    // 只清镜像会让 next 快照把步骤捞回来，与已进输入框的胶囊重复。
+    set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+    void window.cyberslots.webRecordClear(sessionId);
+  },
+
+  async discardWebRecording(sessionId) {
+    set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
+    await window.cyberslots.webRecordClear(sessionId).catch(() => undefined);
   },
 
   async sendExternalAnnotation(sessionId, payload) {
@@ -2985,7 +3156,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const prevSessionId = get().activeSessionId;
     if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
     raceStore.closeRace();
-    set({ activeSessionId: null, dashboardOpen: true, settingsOpen: false, usageOpen: false, archivedOpen: false });
+    // 与新建会话页同款覆盖层清理：Ctrl+D 是全局快捷键，设置页等覆盖层若还盖着，
+    // 看板切了也看不见。
+    get().closeNavigationOverlays();
+    set({ activeSessionId: null, dashboardOpen: true });
   },
 
   async markSessionRead(id) {
@@ -5080,6 +5254,33 @@ function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
 }
 
+/** 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
+ *  内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
+ *  不会损坏文本，且节流重发幂等。环形上限防 payload 膨胀（与适配层上限同思路）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 400;
+
+export function mergeSubagentTranscript(
+  prev: SubagentTranscriptEntry[] | undefined,
+  next: SubagentTranscriptEntry[] | undefined,
+): SubagentTranscriptEntry[] | undefined {
+  if (!next?.length) return prev;
+  /** seq → 合并结果下标（seq 单调递增，故下标即相对顺序）。 */
+  const at = new Map<number, number>();
+  const out: SubagentTranscriptEntry[] = [...(prev ?? [])];
+  out.forEach((e, i) => at.set(e.seq, i));
+  for (const e of next) {
+    const i = at.get(e.seq);
+    if (i === undefined) {
+      at.set(e.seq, out.length);
+      out.push(e);
+      continue;
+    }
+    out[i] = e;
+  }
+  if (out.length > SUBAGENT_TRANSCRIPT_MAX) out.splice(0, out.length - SUBAGENT_TRANSCRIPT_MAX);
+  return out;
+}
+
 /** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
  *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 40。 */
 function mergeToolContent(
@@ -5101,6 +5302,7 @@ function mergeToolContent(
     ...next.progress,
     tail,
     events: next.progress.events ?? prev?.progress?.events,
+    transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
   };
   return { ...prev, ...next, progress };
 }

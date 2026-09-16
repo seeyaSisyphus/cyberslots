@@ -1,4 +1,4 @@
-本章 210 个功能模块（编号至 4.217）已按模块拆分为独立文件：
+本章 212 个功能模块（编号至 4.219）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -210,3 +210,5 @@
 | 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 144） | [04-215-wco-transparent-overlay-and-titlebar-safe-inset.md](04-215-wco-transparent-overlay-and-titlebar-safe-inset.md) |
 | 4.216 Codex 原生协作 Plan 模式接入与正文启发式门禁收口（collaborationMode 协议下发 · 原生 Plan item 权威全文提取 · 彻底根除普通长回复误判 PlanDoc · 契约 146） | [04-216-codex-native-collaboration-plan-mode.md](04-216-codex-native-collaboration-plan-mode.md) |
 | 4.217 聊天 HTML 代码块沙箱实时预览与全屏放大查看（cs-preview 响应头 CSP / srcdoc + 注入 meta CSP 双载体 · 文档/片段/非 HTML 三态分类 · 流式期作者脚本禁执行 · 手势画布与交互双模 · 长文档顶边对齐与原生滚动收口 · 契约 147/148） | [04-217-html-sandbox-preview-and-zoom.md](04-217-html-sandbox-preview-and-zoom.md) |
+| 4.218 子代理执行过程转录流采集与双端对话视图渲染（TaskCard 全保真转录 · buildStream/foldFinishedTurns 统一管线复用 · 桌面就地展开加全屏模态 · 移动端贴底大抽屉 · 契约 150） | [04-218-subagent-execution-process-transcript-and-zoom.md](04-218-subagent-execution-process-transcript-and-zoom.md) |
+| 4.219 内置浏览器页面操作录制（录制用户演示流程为结构化步骤序列 · 零干扰旁路采集 · 采集期就地脱敏 · 主进程单命令级人机打标 · 跨导航续接与切 tab 暂停不取消 · 缩略图中转与交付后永久保留 · tochat 死接缝激活） | [04-219-page-action-recording.md](04-219-page-action-recording.md) |

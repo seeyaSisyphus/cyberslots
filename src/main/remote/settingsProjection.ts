@@ -17,6 +17,7 @@ import type {
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
+import { truncateMiddle } from '@shared/subagentTranscript';
 import type { RemoteSelectionRef } from '@shared/remote';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import type {
@@ -144,20 +145,44 @@ function capTail(entries: string[]): string[] {
 }
 
 
+/** 子代理转录下发上限：条目数 + 单条正文/入参/输出各自截断。
+ *  手机端走 WS（大仓 + 并行 fanout 时转录可达数百 KB），必须节流下发；
+ *  截断保**头部**（工具入参看头部最有用）与**尾部**（输出结论在末尾）兼顾。 */
+const TRANSCRIPT_REMOTE_MAX = 120;
+const TRANSCRIPT_TEXT_MAX = 4096;
+const TRANSCRIPT_INPUT_MAX = 1024;
+const TRANSCRIPT_OUTPUT_MAX = 4096;
+
 /** UnifiedMessage(tool_call) → 手机子代理任务卡视图（桌面 MessageItem.isTaskTool
  *  同口径判定）：仅 task 类调用携带；结果摘要不在此处 —— 复用既有 detail 字段
- * （桌面 TaskCard 的 summary 与 ToolLine 的展开正文同源 c.text）。 */
+ *  （桌面 TaskCard 的 summary 与 ToolLine 的展开正文同源 c.text）。 */
 function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): RemoteTaskCardView | undefined {
   const c = raw.content;
   const isTask = (raw.toolName ?? '').toLowerCase() === 'task' || raw.toolKind === 'task' || !!c?.progress;
   if (!isTask) return undefined;
   const events = c?.progress?.events?.length ? c.progress.events.slice(-50).map(toRemoteEvent) : undefined;
   const tail = c?.progress?.tail?.length ? capTail(c.progress.tail) : undefined;
+  // 过程流按段裁剪后下发（保留尾窗 —— 最新的执行步骤最有用）。
+  const rawTx = c?.progress?.transcript;
+  const transcript =
+    rawTx?.length
+      ? rawTx.slice(-TRANSCRIPT_REMOTE_MAX).map((e) => ({
+          seq: e.seq,
+          kind: e.kind,
+          text: e.text == null ? undefined : truncateMiddle(e.text, TRANSCRIPT_TEXT_MAX),
+          input: e.input == null ? undefined : truncateMiddle(e.input, TRANSCRIPT_INPUT_MAX),
+          output: e.output == null ? undefined : truncateMiddle(e.output, TRANSCRIPT_OUTPUT_MAX),
+          toolCallId: e.toolCallId,
+          toolKind: e.toolKind,
+          ok: e.ok,
+          ts: e.ts,
+        }))
+      : undefined;
   const sub = c?.subagent;
   return {
     autoApproved: c?.autoApproved || undefined,
     receipt: c?.receipt || undefined,
-    progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events } : undefined,
+    progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events, transcript } : undefined,
     subagent: sub
       ? {
           model: sub.model,

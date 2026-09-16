@@ -42,6 +42,9 @@ export interface SessionCapabilities {
   fork: boolean;
   compact: boolean;
   swarm?: boolean;
+  /** 中途替换 goal（busy 时编辑立即生效、不打断在跑回合）：codex 支持；
+   *  不支持的引擎 busy 时隐藏 goal 编辑入口、goal 提交退回队列。 */
+  goalLiveEdit?: boolean;
 }
 
 /** 桌面排队队列投影（session.queued 推送 / session.getQueued 拉取；桌面
@@ -456,6 +459,19 @@ export interface RemoteSubagentEvent {
   detail?: string;
 }
 
+/** 子代理过程流条目（桌面 SubagentTranscriptEntry 同构投影，字段已按远端上限截断）。 */
+export interface RemoteTranscriptEntry {
+  seq: number;
+  kind: string;
+  text?: string;
+  input?: string;
+  output?: string;
+  toolCallId?: string;
+  toolKind?: string;
+  ok?: boolean;
+  ts: number;
+}
+
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带。
  *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
 export interface RemoteTaskCardView {
@@ -463,8 +479,8 @@ export interface RemoteTaskCardView {
   autoApproved?: boolean;
   /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
   receipt?: boolean;
-  /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）。 */
-  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[] };
+  /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
+  progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
@@ -472,6 +488,7 @@ export interface RemoteTaskCardView {
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
+
 /** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
 export interface RemoteRaceResult {
   raceId: string;

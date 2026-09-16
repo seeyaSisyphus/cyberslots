@@ -30,11 +30,13 @@ import type {
   PermissionMode,
   PermissionOptionView,
   PlanEntry,
+  SubagentTranscriptEntry,
   ToolCallContent,
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
+import { truncateMiddle } from '@shared/subagentTranscript';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime, isTextLikePath } from '../attachments';
@@ -67,6 +69,22 @@ interface OcQuestionFlow {
   answers: string[][];
   uiId: string;
   toolCallId?: string;
+}
+
+/** task 派生子会话（子代理）的卡视图：子会话自己的过程流挂到父 task 卡上。
+ *  part 是**全量快照**（同 partID 反复到达），故按 partID 记录已发长度自算增量
+ *  （与主会话 partSent 同一口径）。 */
+interface ChildSubagentView {
+  /** 父卡 tool.upsert 锚点（父 task 的 callID）。 */
+  toolCallId: string;
+  transcript: SubagentTranscriptEntry[];
+  seq: number;
+  openIdx?: number;
+  openKind?: 'text' | 'think';
+  /** 子会话内 partID → 已下发字符数（text/reasoning 增量自算）。 */
+  partSent: Map<string, number>;
+  /** 子会话内工具 callID → transcript 下标（结果到达时回填输出）。 */
+  toolAt: Map<string, number>;
 }
 
 export interface OpencodeAdapterOptions {
@@ -112,6 +130,11 @@ function permissionOptions(): PermissionOptionView[] {
 /** 已知且刻意不渲染的 SSE 事件/part 类型 — 不进兼容审计。 */
 const KNOWN_IGNORED_SSE = new Set(['session.status', 'session.diff', 'session.updated', 'message.part.removed', 'message.removed', 'message.part.delta']);
 const KNOWN_IGNORED_PARTS = new Set(['step-start', 'snapshot', 'patch', 'file']);
+/** 子代理过程流环形上限（展开后按主对话同款管线渲染）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 400;
+/** 子代理工具入参 / 工具结果的截断上限（展开区可读即可，全量会撑爆落盘）。 */
+const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
+const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
 export class OpencodeAdapter implements EngineAdapter {
   /** opencode parts 只有 PDF 有原生文档 file part（application/pdf）；
    *  Word/Excel 当前会退化成路径附注，仍由客户端本地抽文本兜底。 */
@@ -199,6 +222,16 @@ export class OpencodeAdapter implements EngineAdapter {
    *  接续回合，compact=压缩回合 —— 供 turn.ended 的 backgroundKind。 */
   private spontaneous = false;
   private envelopeKind: 'task' | 'compact' | undefined;
+  /** task 派生的子会话（子代理）订阅台账：child sessionID → 卡视图。
+   *  opencode 的 task 工具真的建子会话（tool/task.ts sessions.create({parentID})），
+   *  子会话 id 写在父 task part 的 state.metadata.sessionId；/event 是 directory
+   *  级全流，子会话的 part 事件同样推给我们，只是 hub 按 sessionID 分发、
+   *  没有订阅者就被丢弃 —— 这里补订阅，把子代理自己的过程流接到父卡上。 */
+  private readonly childSessions = new Map<string, ChildSubagentView>();
+  /** 子会话订阅退订句柄（dispose 时统一释放）。 */
+  private readonly childUnsubs = new Map<string, () => void>();
+  /** 已出卡的父 task callID（防 part.updated 多次快照重复开卡）。 */
+  private readonly openedChildCards = new Set<string>();
 
   constructor(
     private readonly opts: OpencodeAdapterOptions,
@@ -311,6 +344,10 @@ export class OpencodeAdapter implements EngineAdapter {
     this.disposed = true;
     this.hubUnsub?.();
     this.hubUnsub = undefined;
+    for (const unsub of this.childUnsubs.values()) unsub();
+    this.childUnsubs.clear();
+    this.childSessions.clear();
+    this.openedChildCards.clear();
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
     this.pendingPermissions.clear();
@@ -857,6 +894,153 @@ export class OpencodeAdapter implements EngineAdapter {
 
   // -------------------------------------------------------------- events
 
+  /** 子代理父卡开启（幂等）：出 task 卡。opencode 的 task 工具本身就是这张卡，
+   *  子会话过程流挂同一 toolCallId（订阅时按 callId 复用）。 */
+  private openChildCard(callId: string, toolName: string, description: string | undefined, input: Json): void {
+    if (this.openedChildCards.has(callId)) return;
+    this.openedChildCards.add(callId);
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: callId,
+      title: description?.trim() || String(input.subagent_type ?? toolName),
+      toolName,
+      toolKind: 'task',
+      status: 'in_progress',
+    });
+  }
+
+  /** 子会话（子代理）订阅：与主会话同一 hub、同一 directory，按子 sessionID
+   *  单独挂一个 listener（hub 以 sessionID 分发，此前无人订阅即被丢弃）。
+   *  幂等：同一子会话只订阅一次。 */
+  private subscribeChild(childSessionId: string, toolCallId: string): void {
+    if (this.childSessions.has(childSessionId)) return;
+    const view: ChildSubagentView = {
+      toolCallId,
+      transcript: [],
+      seq: 0,
+      partSent: new Map(),
+      toolAt: new Map(),
+    };
+    this.childSessions.set(childSessionId, view);
+    this.childUnsubs.set(
+      childSessionId,
+      this.hub.subscribe(this.opts.cwd, childSessionId, (evt) => this.onChildSse(childSessionId, view, evt)),
+    );
+    log.info('engine.opencode', 'subscribed child session for subagent transcript', { childSessionId, toolCallId });
+  }
+
+  /** 子会话事件 → 父卡过程流（只取 part 事件；子会话的回合状态机不进父回合）。 */
+  private onChildSse(childSessionId: string, view: ChildSubagentView, evt: OpencodeSseEvent): void {
+    if (evt.type !== 'message.part.updated') return;
+    const props = (evt.properties ?? {}) as Json;
+    const part = props.part as Json | undefined;
+    if (!part || String(part.sessionID ?? '') !== childSessionId) return;
+    const role = this.messageRoles.get(String(part.messageID ?? ''));
+    if (role !== 'assistant') return; // 子会话的 user echo 不渲染
+    this.onChildPart(view, part);
+  }
+
+  /** 子会话 part → 过程流条目（text/reasoning 自算增量；tool 开条目、结果回填）。 */
+  private onChildPart(view: ChildSubagentView, part: Json): void {
+    const partID = String(part.id ?? '');
+    switch (String(part.type ?? '')) {
+      case 'text': {
+        const full = String(part.text ?? '');
+        const sent = view.partSent.get(partID) ?? 0;
+        if (full.length <= sent) return;
+        view.partSent.set(partID, full.length);
+        const delta = full.slice(sent);
+        // MiniMax 一类把 <think> 内联在 text 里，与主会话同一分流器口径。
+        for (const seg of this.splitter.push(delta)) {
+          this.pushChildTranscript(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
+        }
+        return;
+      }
+      case 'reasoning': {
+        const full = String(part.text ?? '');
+        const sent = view.partSent.get(partID) ?? 0;
+        if (full.length <= sent) return;
+        view.partSent.set(partID, full.length);
+        this.pushChildTranscript(view, 'think', full.slice(sent));
+        return;
+      }
+      case 'tool': {
+        const state = (part.state ?? {}) as Json;
+        const input = (state.input ?? {}) as Json;
+        const status = String(state.status ?? 'pending');
+        const callId = String(part.callID ?? partID);
+        const at = view.toolAt.get(callId);
+        if (at == null) {
+          const idx = this.pushChildTranscript(view, 'tool_call', String(part.tool ?? 'tool'), {
+            input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
+            toolCallId: callId,
+            toolKind: mapToolKind(String(part.tool ?? '')),
+          });
+          view.toolAt.set(callId, idx);
+          return;
+        }
+        // 终态才回填输出（running 期 output 可能是增量流，只认 completed/error）。
+        if (status !== 'completed' && status !== 'error') return;
+        const out =
+          status === 'error' ? String(state.error ?? '') : String(state.output ?? (state.metadata as Json | undefined)?.output ?? '');
+        const entry = view.transcript[at];
+        if (!entry || (entry.output != null && entry.ok != null)) return; // 已回填，幂等
+        this.fillChildTool(view, at, truncateMiddle(out, SUBAGENT_TRANSCRIPT_OUTPUT_MAX), status !== 'error');
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  /** 追加/续写子代理过程流条目并下发（text/think 续写同条目并重发全文）。 */
+  private pushChildTranscript(
+    view: ChildSubagentView,
+    kind: 'text' | 'think' | 'tool_call',
+    text: string,
+    extra?: { input?: string; toolCallId?: string; toolKind?: string },
+  ): number {
+    const open = view.openKind === kind && view.openIdx != null ? view.openIdx : undefined;
+    if ((kind === 'text' || kind === 'think') && open != null && view.transcript[open]) {
+      const prev = view.transcript[open]!;
+      const full: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${text}` };
+      view.transcript[open] = full;
+      this.emitChildTranscript(view, full);
+      return open;
+    }
+    view.seq += 1;
+    const full: SubagentTranscriptEntry = { ...extra, kind, text, seq: view.seq, ts: Date.now() };
+    view.transcript.push(full);
+    if (view.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
+      view.transcript.splice(0, view.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
+      for (const [key, i] of view.toolAt) {
+        if (i < SUBAGENT_TRANSCRIPT_MAX) view.toolAt.set(key, i - 1);
+      }
+    }
+    const isText = kind === 'text' || kind === 'think';
+    view.openIdx = isText ? view.transcript.length - 1 : undefined;
+    view.openKind = isText ? kind : undefined;
+    this.emitChildTranscript(view, full);
+    return view.transcript.length - 1;
+  }
+
+  /** 工具输出回填（kind 保持 tool_call；改成 tool_result 会丢失与工具名的配对）。 */
+  private fillChildTool(view: ChildSubagentView, at: number, output: string, ok: boolean): void {
+    const full: SubagentTranscriptEntry = { ...view.transcript[at]!, output, ok };
+    view.transcript[at] = full;
+    this.emitChildTranscript(view, full);
+  }
+
+  private emitChildTranscript(view: ChildSubagentView, entry: SubagentTranscriptEntry): void {
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.turnId,
+      toolCallId: view.toolCallId,
+      content: { progress: { line: '', transcript: [entry] } },
+    });
+  }
+
   private subscribe(): void {
     this.hubUnsub?.();
     this.hubUnsub = this.hub.subscribe(this.opts.cwd, this.sessionID, (evt) => this.onSse(evt));
@@ -887,6 +1071,13 @@ export class OpencodeAdapter implements EngineAdapter {
         if (!info) return;
         const mid = String(info.id ?? '');
         const role = String(info.role ?? '');
+        // 子会话（子代理）的消息：只记 role（其 part 由 onChildPart 消费），
+        // 不进父会话的开络/用量状态机 —— 子代理有自己的回合与 token 账。
+        const childOf = String(info.sessionID ?? '');
+        if (childOf && this.childSessions.has(childOf)) {
+          if (mid) this.rememberMsg(this.messageRoles, mid, role);
+          return;
+        }
         // 无 prompt 在途时出现新 assistant 消息 = 引擎自发回合（后台任务结果
         // 注入的接续回合；session.status busy 未达时的兜底开络触发）。已知
         // mid 的尾随更新（idle 后的 token 刷新等）不开络。
@@ -1128,6 +1319,19 @@ export class OpencodeAdapter implements EngineAdapter {
                 ? String(meta.output)
                 : '';
         const loc = firstString(input.filePath, input.path, input.file);
+        // 前台 task 工具派生真实子会话（tool/task.ts sessions.create({parentID})），
+        // 子会话 id 在 state.metadata.sessionId —— 订阅它即可拿到子代理自己的
+        // 过程流（思考/正文/工具入参/结果）。后台派发（metadata.background）同样
+        // 建子会话，一并订阅。
+        if (tool.toLowerCase() === 'task') {
+          const childId = firstString(meta.sessionId, meta.sessionID);
+          const callId = String(part.callID ?? partID);
+          if (childId && callId) {
+            // 父卡先开（子会话的 part 可能先于父 task part 的终态到达）。
+            this.openChildCard(callId, String(part.tool ?? 'task'), firstString(state.title, input.subagent_type, input.description), input);
+            this.subscribeChild(childId, callId);
+          }
+        }
         // 后台 task 工具（实验门后 metadata.background===true，与 sniffBackgroundTask
         // 同条件）立即返回的 <task id=… state=running> XML 是派发回执而非执行结果
         // —— opencode 无后续终态事件写回该卡，「派发即完成」即终态，故只打 receipt
@@ -1140,6 +1344,17 @@ export class OpencodeAdapter implements EngineAdapter {
           content.text = desc
             ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
             : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done');
+        }
+        // 前台 task 终态 = 子会话也跑完了：过程流已收全，此刻释放子会话订阅
+        //（/event 是 directory 级全流，长期挂着的子订阅只会浪费分发）。
+        if (tool.toLowerCase() === 'task' && (status === 'completed' || status === 'error')) {
+          const callId = String(part.callID ?? partID);
+          for (const [childId, view] of this.childSessions) {
+            if (view.toolCallId !== callId) continue;
+            this.childUnsubs.get(childId)?.();
+            this.childUnsubs.delete(childId);
+            this.childSessions.delete(childId);
+          }
         }
         this.emit({
           type: 'tool.upsert',

@@ -31,12 +31,14 @@ import type {
   PermissionMode,
   PermissionOptionView,
   PlanEntry,
+  SubagentTranscriptEntry,
   ToolCallContent,
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
+import { truncateMiddle } from '@shared/subagentTranscript';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
@@ -101,6 +103,12 @@ const KNOWN_IGNORED_EVENTS = new Set([
  *  IPC/渲染；尾条在子代理终态事件时强制冲刷，不丢最后一行。 */
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
 
+/** 子代理过程流环形上限（防消息 payload / 落盘膨胀；与 claude 卡同思路）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 400;
+/** 单条工具入参 / 工具结果的截断上限（展开区可读即可，全量进消息会撑爆落盘）。 */
+const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
+const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
+
 /** 待接续结果的兜底保鲜期：后台任务 terminated 后引擎应自起接续回合认领
  *（pendingCont 随之消费）；超时无人认领（结果注入丢失/引擎本就不会自起）
  *  则清零并广播 timeout —— 防 pending 泄漏让会话永远等不到 drain。 */
@@ -117,6 +125,14 @@ interface SubagentView {
   /** 已并入回合统计的逐步 usage 条数 — >0 时终态 cumulative usage 不重复并入（防双计）。 */
   usageSteps?: number;
   pending?: NodeJS.Timeout;
+  /** 子代理自己的过程流（展开后按主对话同款管线渲染）。seq 单调递增，
+   *  text/think 按增量累加进同一条目；工具调用与结果以 toolCallId 配对。 */
+  transcript: SubagentTranscriptEntry[];
+  /** transcript 的当前段身份（text/think 沿用同 seq 累加，工具调用开新 seq）。 */
+  seq: number;
+  /** 进行中的 text/think 条目号（同一 seq 内续写；切 kind / 遇工具即另开）。 */
+  openIdx?: number;
+  openKind?: 'text' | 'think';
 }
 
 /** 一次 question 下发的全量子问题 + 已收集答案（按子问题 id 记账）。 */
@@ -1564,7 +1580,14 @@ export class KimiKapAdapter implements EngineAdapter {
       if (p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
       const adopt =
         idx == null && p.runInBackground !== true && parentTc !== '' && this.agentToolCalls.has(parentTc);
-      const view: SubagentView = { toolCallId: adopt ? parentTc : `subagent:${id}`, title, buf: '', lastEmit: 0 };
+      const view: SubagentView = {
+        toolCallId: adopt ? parentTc : `subagent:${id}`,
+        title,
+        buf: '',
+        lastEmit: 0,
+        transcript: [],
+        seq: 0,
+      };
       this.subagents.set(id, view);
       // 独立卡（后台 / swarm / 嵌套 / 旧引擎）的真实终态由引擎后续
       // subagent.completed/failed 驱动 —— 标 background，turn.ended 兜底不得
@@ -1615,12 +1638,27 @@ export class KimiKapAdapter implements EngineAdapter {
     });
   }
 
-  /** 子代理自身的事件流（按 agentId 路由到这）→ 卡内进度行。 */
+  /** 子代理自身的事件流（按 agentId 路由到这）→ 卡内进度行 + 完整过程流。
+   *  进度行（节流摘要）保持原样；transcript 是新增的全量过程流，展开后按主对话
+   *  同款管线渲染（思考/正文/工具入参/工具结果全留，旧实现把 tool.result 当噪音丢了）。 */
   private onSubagentStream(type: string, p: Json, view: SubagentView): void {
     if (type === 'assistant.delta' || type === 'thinking.delta') {
-      view.buf = (view.buf + String(p.delta ?? '')).slice(-2000);
+      const delta = String(p.delta ?? '');
+      view.buf = (view.buf + delta).slice(-2000);
       const line = lastLine(view.buf);
       if (line) this.pushSubagentLine(view, line, false);
+      if (!delta) return;
+      const kind = type === 'assistant.delta' ? 'text' : 'think';
+      // 同 kind 且紧邻上一条 → 续写（引擎按 delta 下发，逐条建卡会碎成一地）。
+      const lastIdx = view.transcript.length - 1;
+      if (view.openKind === kind && lastIdx >= 0 && lastIdx === view.openIdx) {
+        const prev = view.transcript[lastIdx]!;
+        const next: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${delta}` };
+        view.transcript[lastIdx] = next;
+        this.emitSubagentTranscript(view, next);
+        return;
+      }
+      this.appendSubagentTranscript(view, { kind, text: delta });
       return;
     }
     if (type === 'tool.call.started') {
@@ -1636,6 +1674,26 @@ export class KimiKapAdapter implements EngineAdapter {
       const summary = displaySummary(p.display) || String(p.name ?? '');
       if (summary) this.pushSubagentLine(view, `⚙ ${summary}`, true);
       view.buf = '';
+      // 工具调用开新条目：入参原文 + 引擎自报的 toolKind（复用 displayView 口径）。
+      const name = String(p.name ?? 'tool');
+      this.appendSubagentTranscript(view, {
+        kind: 'tool_call',
+        text: name,
+        input: truncateMiddle(p.args == null ? '' : JSON.stringify(p.args), SUBAGENT_TRANSCRIPT_ARG_MAX),
+        toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
+        toolKind: displayView(p.display as Json | undefined).toolKind ?? 'other',
+      });
+      return;
+    }
+    if (type === 'tool.result') {
+      // 工具结果原文 —— 旧实现注释为「噪音」整条丢弃，展开视图里它是关键内容。
+      this.appendSubagentTranscript(view, {
+        kind: 'tool_result',
+        text: String(p.name ?? ''),
+        output: truncateMiddle(String(p.output ?? ''), SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+        toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
+        ok: p.isError !== true,
+      });
       return;
     }
     if (type === 'turn.step.completed') {
@@ -1650,7 +1708,35 @@ export class KimiKapAdapter implements EngineAdapter {
         view.usageSteps = (view.usageSteps ?? 0) + 1;
       }
     }
-    // 其余（tool.result / turn.* 等）不进卡 — 噪音。
+    // 其余（turn.* 等）不进卡 — 噪音。
+  }
+
+  /** 追加一条过程流条目并下发（环形上限防 payload 膨胀；只发这一条增量，
+   *  chatStore 按 seq 合并 —— 绝不整段重发，那是 O(n²) 的 IPC 与落盘开销）。 */
+  private appendSubagentTranscript(
+    view: SubagentView,
+    entry: Omit<SubagentTranscriptEntry, 'seq' | 'ts'>,
+  ): void {
+    view.seq += 1;
+    const full: SubagentTranscriptEntry = { ...entry, seq: view.seq, ts: Date.now() };
+    view.transcript.push(full);
+    if (view.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
+      view.transcript.splice(0, view.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
+    }
+    // 工具调用/结果都打断正文续写（其后的 text 要另起一条）。
+    view.openIdx = full.kind === 'text' || full.kind === 'think' ? view.transcript.length - 1 : undefined;
+    view.openKind = full.kind === 'text' || full.kind === 'think' ? full.kind : undefined;
+    this.emitSubagentTranscript(view, full);
+  }
+
+  /** 单条过程流条目的增量下发（与进度行同通道，渲染层按 seq 合并去重）。 */
+  private emitSubagentTranscript(view: SubagentView, entry: SubagentTranscriptEntry): void {
+    this.emit({
+      type: 'tool.upsert',
+      turnId: this.currentTurn(),
+      toolCallId: view.toolCallId,
+      content: { progress: { line: view.line ?? '', transcript: [entry] } },
+    });
   }
 
   /** 「Waiting up to Ns for task <id>」等待卡标题改写：后台任务 id 已登记

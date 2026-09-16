@@ -27,12 +27,22 @@ import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter' | 'bot'; size?: number }): JSX.Element {
+export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     chevL: <path d="m15 18-6-6 6-6" />,
+    // lucide Maximize2 同路径（子代理过程流放大入口）
+    maximize: (
+      <>
+        <path d="M15 3h6v6" />
+        <path d="M9 21H3v-6" />
+        <path d="M21 3l-7 7" />
+        <path d="M3 21l7-7" />
+      </>
+    ),
     bot: (
       <>
         <path d="M12 8V4H8" />
@@ -361,6 +371,7 @@ function starPath(cx: number, cy: number, r: number): string {
 function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  const [sheet, setSheet] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const failed = msg.status === 'failed';
   const taskView = msg.task;
@@ -369,9 +380,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const stats = sub?.stats;
   const progressLine = taskView?.progress?.line;
   const events = taskView?.progress?.events ?? [];
+  const transcript = taskView?.progress?.transcript ?? [];
   const tail = taskView?.progress?.tail;
   const summary = msg.detail;
-  const hasDetail = !!(events.length || tail?.length || summary || stats);
+  const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length);
 
   return (
     <div
@@ -381,9 +393,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           : 'border-line bg-bg-panel/60'
       }`}
     >
+      {/* 头部行：整行按钮（展开）+ 右侧放大按钮并列 —— 放大不能嵌在整行 button 内
+          （嵌套 button 是非法 HTML），故两者同处一个 flex 行。 */}
+      <div className="flex items-stretch">
       <button
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex w-full items-center gap-2 px-3 py-2.5 text-left ${active ? 'card-sweep' : ''} ${
+        className={`flex min-w-0 flex-1 items-center gap-2 px-3 py-2.5 text-left ${active ? 'card-sweep' : ''} ${
           hasDetail ? '' : 'cursor-default'
         }`}
       >
@@ -459,6 +474,30 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           </span>
         )}
       </button>
+      {/* 子代理过程流放大入口：与「展开」解耦（展开是就地内嵌，放大进贴底大抽屉）。
+          span + role 而非 button —— 它嵌在整行 button 内（嵌套 button 是非法 HTML）。 */}
+      {transcript.length > 0 && (
+        <span
+          role="button"
+          tabIndex={0}
+          aria-label={t('subagentExpand')}
+          onClick={(e) => {
+            e.stopPropagation();
+            setSheet(true);
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.stopPropagation();
+              setSheet(true);
+            }
+          }}
+          className="flex shrink-0 items-center justify-center px-2 text-ink-faint active:text-ink"
+          style={{ alignSelf: 'stretch' }}
+        >
+          <Ic name="maximize" size={13} />
+        </span>
+      )}
+      </div>
       {/* 在途实时指令行 */}
       {active && progressLine && (
         <div className="flex items-center gap-2 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[11px]">
@@ -469,65 +508,91 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
       {/* 展开的详情面板 */}
       <Collapsible open={open && hasDetail}>
-        <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
-          {/* 性能指标三维胶囊 */}
-          {stats && (
-            <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
-              {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
-              {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
-            </div>
-          )}
-
-          {/* 过程事件流 */}
-          {events.length > 0 && (
-            <div className="border-b border-line/60 pb-2">
-              <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                {t('subagentProcess')}
+        {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 —— 
+            旧的 events 摘要行随之让位（同一份数据的高保真版）。 */}
+        {transcript.length > 0 ? (
+          <>
+            <SubagentTranscript entries={transcript} closed={!active} />
+            {/* 收卡摘要（结论，不属于过程流）：与旧版一致仅展开时可见。 */}
+            {summary && (
+              <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
+                <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                  {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                </div>
+                <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
+                  {summary}
+                </pre>
               </div>
-              <div className="space-y-1">
-                {events.map((e, i) => (
-                  <div
-                    key={i}
-                    className={`flex gap-1.5 font-mono text-[11px] leading-4 ${
-                      e.kind === 'tool_call' || e.kind === 'tool_result'
-                        ? 'pl-2 text-ink-soft'
-                        : 'text-ink-faint'
-                    }`}
-                  >
-                    <span className="shrink-0 text-accent/70">
-                      {e.kind === 'text' ? '·' : e.kind === 'think' ? '…' : e.kind === 'tool_call' ? '↳' : '↩'}
-                    </span>
-                    <span className="min-w-0 flex-1 break-words">
-                      {e.title}
-                      {e.detail ? ` — ${e.detail}` : ''}
-                    </span>
-                  </div>
-                ))}
+            )}
+          </>
+        ) : (
+          <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
+            {/* 性能指标三维胶囊 */}
+            {stats && (
+              <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
+                {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
+                {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+                {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
               </div>
-            </div>
-          )}
+            )}
 
-          {/* 尾部日志 */}
-          {tail && tail.length > 0 && (
-            <pre className="max-h-48 overflow-auto rounded-lg bg-bg-active/80 p-2 font-mono text-[10.5px] leading-4 text-ink-faint">
-              {tail.join('\n')}
-            </pre>
-          )}
-
-          {/* 结果摘要 */}
-          {summary && (
-            <div>
-              <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+            {/* 过程事件流 */}
+            {events.length > 0 && (
+              <div className="border-b border-line/60 pb-2">
+                <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                  {t('subagentProcess')}
+                </div>
+                <div className="space-y-1">
+                  {events.map((e, i) => (
+                    <div
+                      key={i}
+                      className={`flex gap-1.5 font-mono text-[11px] leading-4 ${
+                        e.kind === 'tool_call' || e.kind === 'tool_result'
+                          ? 'pl-2 text-ink-soft'
+                          : 'text-ink-faint'
+                      }`}
+                    >
+                      <span className="shrink-0 text-accent/70">
+                        {e.kind === 'text' ? '·' : e.kind === 'think' ? '…' : e.kind === 'tool_call' ? '↳' : '↩'}
+                      </span>
+                      <span className="min-w-0 flex-1 break-words">
+                        {e.title}
+                        {e.detail ? ` — ${e.detail}` : ''}
+                      </span>
+                    </div>
+                  ))}
+                </div>
               </div>
-              <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
-                {summary}
+            )}
+
+            {/* 尾部日志 */}
+            {tail && tail.length > 0 && (
+              <pre className="max-h-48 overflow-auto rounded-lg bg-bg-active/80 p-2 font-mono text-[10.5px] leading-4 text-ink-faint">
+                {tail.join('\n')}
               </pre>
-            </div>
-          )}
-        </div>
+            )}
+
+            {/* 结果摘要 */}
+            {summary && (
+              <div>
+                <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                  {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                </div>
+                <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
+                  {summary}
+                </pre>
+              </div>
+            )}
+          </div>
+        )}
       </Collapsible>
+      <SubagentTranscriptSheet
+        open={sheet}
+        title={msg.title || t('subagentTask')}
+        entries={transcript}
+        closed={!active}
+        onClose={() => setSheet(false)}
+      />
     </div>
   );
 }

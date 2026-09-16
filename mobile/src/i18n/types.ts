@@ -210,6 +210,15 @@ export interface MobileTranslations {
   goalPillBlocked: string;
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
+  goalPause: string;
+  goalResume: string;
+  goalEdit: string;
+  goalDelete: string;
+  goalDeleteTitle: string;
+  goalDeleteBody: string;
+  goalDeleteStopAlso: string;
+  goalDeleteConfirm: string;
+  goalOpFailed: string;
   sentAsGoal: string;
   statusRunning: string;
   statusAwaiting: string;
@@ -249,6 +258,9 @@ export interface MobileTranslations {
   subagentResult: string;
   subagentReceipt: string;
   subagentBrief: string;
+  subagentExplored: string;
+  subagentRan: string;
+  subagentExpand: string;
   subagentAutoApproved: string;
   toolCalls: string;
   copyMessage: string;

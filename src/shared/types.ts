@@ -10,7 +10,7 @@
 
 import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
 import type { STTSettings } from './stt';
-import type { WebBrowserSettings } from './webBrowser';
+import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
 
 // ---------------------------------------------------------------- engines
 
@@ -41,6 +41,43 @@ export interface ResolvedSubagentDef {
   prompt?: string;
   tools?: string[];
   model?: string;
+}
+
+/** 子代理配置的「生效进度」投影（主进程 → 渲染层）。
+ *  codex/omp（spawn 级配置）改动后要挂起引擎进程才会生效：空闲即挂起（静默），
+ *  在执行中则排队等收尾。渲染层据此显示一行状态，不做状态机、不给用户选择。
+ *  hotApply 引擎（claude 回合边界下发）与全局作用域引擎不入此通道。 */
+export interface SubagentApplyStatus {
+  engine: EngineId;
+  /** 仍在执行中、挂起后尚未让配置生效的会话数。0 = 已生效。 */
+  pending: number;
+}
+
+/** 子代理过程流的一段（子代理自己的「对话」，展开后按主对话同款管线渲染）。
+ *  与 SubagentProgressEvent 的区别：这条带**内容负载**（思考/正文全文、工具入参、
+ *  工具结果），能还原成 UnifiedMessage 子集喂 buildStream/foldFinishedTurns；
+ *  SubagentProgressEvent 只是卡面进度行摘要（仍是 progress.line 的数据源）。
+ *
+ *  seq 单调递增：适配层每次 emit 带的是**增量**（同 seq 反复出现 = 同一段的
+ *  累加/更新），渲染层 foldMessage 按 seq 合并去重 —— 避免每次全量重发整个
+ *  转录（那是 O(n²) 的 IPC 与落盘开销）。 */
+export interface SubagentTranscriptEntry {
+  /** 单调递增序号，同一段的更新复用同一 seq。 */
+  seq: number;
+  kind: 'text' | 'think' | 'tool_call' | 'tool_result';
+  /** text/think = 正文全文（适配层每次发该条目**当前完整正文**，非 delta ——
+   *  渲染层整体替换，丢帧不会永久损坏文本）；tool_call = 工具名。 */
+  text?: string;
+  /** tool_call 的入参 JSON 原文（截断见各适配层）。 */
+  input?: string;
+  /** tool_result 的结果正文。 */
+  output?: string;
+  /** tool_call/tool_result 的引擎侧调用 id —— 与 tool_result 配对成完整工具卡。 */
+  toolCallId?: string;
+  /** tool_call 的工具类别（映射 ToolCallContent.toolKind 的同一枚举口径）。 */
+  toolKind?: string;
+  ok?: boolean;
+  ts: number;
 }
 
 /** 子代理任务卡的过程事件（主进程环形缓冲，随 progress 下发）。 */
@@ -144,6 +181,10 @@ export interface SessionCapabilities {
   /** 引擎原生 swarm 模式开关（kimi KAP swarm_mode）；无原生面的引擎不渲染
    *  该控件（委派交由模型自主决策）。旧快照缺此字段 = 不支持。 */
   swarm?: boolean;
+  /** 中途替换 goal（busy 时编辑立即生效、不打断在跑回合）：单一真源 = adapter
+   *  supportsLiveGoalEdit（codex）。不支持的引擎 busy 时隐藏 goal 编辑入口，
+   *  goal 提交退回 FIFO 队列。旧快照缺此字段 = 不支持。 */
+  goalLiveEdit?: boolean;
 }
 
 /** 单仓库 worktree 身份条目（会话级隔离检出的最小事实集）。
@@ -309,7 +350,15 @@ export interface ToolCallContent {
   /** shell 退出码（非 0 显示 Exit N）。 */
   exitCode?: number;
   /** 子代理（task）进度流：最新进度行 + 尾部输出 + 过程事件（卡内滚动/时间序）。 */
-  progress?: { line: string; tail?: string[]; events?: SubagentProgressEvent[] };
+  progress?: {
+    line: string;
+    tail?: string[];
+    events?: SubagentProgressEvent[];
+    /** 子代理自己的过程流（展开后按主对话同款渲染管线还原）。适配层只传**发生
+     *  变化的条目**（其内容是这一刻的完整正文，非增量 delta），渲染层 foldMessage
+     *  按 seq 定位并整体替换 —— 只发变化项 + 幂等替换，天然抗丢帧。 */
+    transcript?: SubagentTranscriptEntry[];
+  };
   /** 子代理实际模型与执行统计（claude Task/Agent、kimi KAP、codex）。 */
   subagent?: {
     model?: string;
@@ -428,6 +477,15 @@ export interface AnnotationSelection {
   box?: { x: number; y: number; width: number; height: number };
   /** 元素裁剪图附件路径（有截图时随消息附件发送）。 */
   attachmentPath?: string;
+  /**
+   * 操作录制引用：携带步骤全量结构化载荷。
+   *
+   * **必须有**：录制消息体（`<browser-recording>` 块）只能由步骤序列重新生成——
+   * 若只留 instruction/url（AnnotationSelection 的既有字段），发送时步骤全丢，
+   * 录制的语义就没了（`serializeAnnotationSelection` 只够表达单条批注）。
+   * 类型来自 webBrowser（该模块零依赖，不会形成循环）。
+   */
+  recording?: WebRecordingStep[];
 }
 
 /** 输入框/历史气泡里可挂载的选区引用：文件选区、终端选区或浏览器批注。 */
@@ -912,6 +970,20 @@ export interface FsGuardRule {
   ops: Array<'edit' | 'delete'>;
   /** deny = 直接拒绝；approve = 强制人工审批（无视自动审批模式）。 */
   effect: 'deny' | 'approve';
+}
+
+/** 影子 git 容量闸门（防整盘/超大 cwd 把 userData 所在盘塞满）。 */
+export interface ShadowGitSettings {
+  /** 单 root 工作树文件数上限，超出拒用影子 git（默认 200_000）。 */
+  maxFiles: number;
+  /** 单 root 工作树字节上限，超出拒用影子 git（默认 4GB）。 */
+  maxBytes: number;
+  /** userData 所在盘最小空闲字节，低于则跳过快照（默认 1.5GB）。 */
+  minFreeBytes: number;
+  /** 单影子仓库体积上限，超出转拒绝态（默认 2GB）。 */
+  maxRepoBytes: number;
+  /** 允许盘根 cwd（E:\ 等）启用影子 git（默认 false = 盘根直接拒用）。 */
+  allowDriveRoot: boolean;
 }
 
 export interface UsageInfo {
@@ -2233,6 +2305,9 @@ export interface AppSettings {
    *  approve 强制人工审批）。作用于面板写文件、computer use 文件/Shell 工具
    *  与引擎审批请求中可解析出目标路径的编辑/删除。 */
   fsGuard: FsGuardRule[];
+  /** 影子 git 容量闸门：cwd 为盘根或工作树超阈值时拒用影子 git（变更回退
+   *  底座失效、任务照跑，会话内公告告知），防整盘 cwd 把 userData 所在盘塞满。 */
+  shadowGit: ShadowGitSettings;
   /** 每引擎新会话默认（模型/思考深度）。空字段 = 跟随引擎自身配置默认；
    *  只影响新建会话 —— 历史对话继续使用会话里已选过的配置。 */
   engineDefaults?: Partial<Record<EngineId, EngineDefaults>>;
