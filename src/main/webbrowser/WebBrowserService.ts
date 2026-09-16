@@ -16,23 +16,28 @@ import {
   WebContentsView,
 } from 'electron';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import type {
   WebAnnotation, WebAnnotationEvent, WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
   WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebPermission,
-  WebDomPickResult, WebErrorReport, WebExternalOpenAsk, WebExternalOpenDecision, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
+  WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
   WebShortcutEvent, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
+  WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep,
 } from '../../shared/webBrowser';
 import { WEB_NARROW_VIEWPORT_PX, WEB_VIEW_OFF, WEB_VIEWPORT_PRESETS } from '../../shared/webBrowser';
 import type { ResolvedMode } from '../../shared/types';
+import { SCROLLBAR_INK_PROBE, appScrollbarCss, isLocalFileUrl, sanitizeScrollbarInk } from '@shared/appScrollbar';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
+import {
+  FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
+} from './fileNavGuard';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
@@ -62,6 +67,16 @@ interface WebTab {
   certError?: WebTrustedCert;
   ownership: WebUrlOwnership;
   annotating: boolean;
+  /** 操作录制进行中（与 annotating 互斥，见 setRecord）。 */
+  recording: boolean;
+  /** 录制已暂停（步骤仍归属本 tab，切走/切回不丢）。 */
+  recordPaused: boolean;
+  /** 录制权威清单（**主进程 SSOT**：切 tab / 跨导航重挂均以它为准，渲染层只是镜像）。 */
+  recordSteps: WebRecordingStep[];
+  /** 起录时刻（页内条计时基准；重挂时回灌续接）。 */
+  recordStartedAt: number;
+  /** 录制中 AI 注入步骤的打标时间窗（agentCdpSend 的输入类命令置位，见 markAgentInput）。 */
+  agentInputUntil: number;
   /** 内存态 console error 环形缓冲（最多 20 条） */
   consoleErrors: string[];
   /** 内存态网络错误环形缓冲（最多 20 条；4xx/5xx/连接失败，URL 已剥 query/hash） */
@@ -96,6 +111,8 @@ interface WebTab {
   isoContextId: number | null;
   /** frameId → cyber-annotate isolated world executionContextId（含 iframe）。 */
   layerContexts: Map<string, number>;
+  /** 本地文件页注入的应用滚动条样式 key（重新导航/重建 view 前先摘掉，防重复叠加） */
+  scrollbarCssKey?: string;
 }
 
 /** 会话级视图组：一组 tab + 挂载/弹出/布局状态。一个时刻只挂载活动 tab 的 view。 */
@@ -124,11 +141,28 @@ interface WebGroup {
   /** window.open 放行的真实 popup 客窗集合（区别于上面 dock 弹出态的 popup）。
    *  did-create-window 入组、closed 摘除；destroyGroup 统一销毁防孤儿。 */
   popupGuests: Set<BrowserWindow>;
-  /** 「打开外部应用」记忆决策（scheme → allow/deny）：纯内存，组销毁即失效 = 「本对话内」。 */
-  externalDecisions: Map<string, 'allow' | 'deny'>;
+  /** 网页权限记忆决策（键：`perm:<name>`；openExternal 为 `ext:<scheme>`）：纯内存，组销毁即失效 = 「本对话内」。 */
+  permDecisions: Map<string, 'allow' | 'deny'>;
+  /**
+   * 本组**未交付**的录制裁图目录（`cropRecordingStep` 的 mkdtemp）。交付成功即脱离
+   * 登记永久保留（附件已被消息引用），只有丢弃/清空时才回收。
+   */
+  recordCropDirs: Set<string>;
 }
 
 const OFF = { x: 0, y: 0, width: 0, height: 0 };
+/**
+ * AI 注入步骤打标时间窗（ms）。页面事件经 binding **异步**上报，与主进程置窗时刻
+ * 无法严格对齐：给窗口留出 CDP 命令 → 页面派发 → 事件回传的往返余量。
+ *
+ * 刻意**不追求 100% 精确**：漏判表现为一个 AI 步骤未被标记（用户可在清单里删掉），
+ * 误判表现为一个用户步骤被标红（用户也可删掉）。相比「录制期硬性丢弃 AI 步骤」
+ * 造成的**带洞流程**（3 → 7 之间没有任何痕迹，AI 会照着有洞的流程改代码），
+ * 带标噪声是安全得多的一侧。事后删除即是设计的一部分，不是妥协。
+ */
+const AGENT_INPUT_WINDOW_MS = 1200;
+/** 录制裁图临时根（交付前的中转区；交付成功即脱离登记，丢弃时整体回收）。 */
+const REC_CROPS_ROOT = join(tmpdir(), 'cyberslots-rec');
 /** WebSocket/SSE 单条目正文缓冲上限：完整保存最新数据，超限丢最旧。 */
 const STREAM_BODY_MAX = 2 * 1024 * 1024;
 /** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
@@ -187,15 +221,11 @@ export class WebBrowserService {
     if (!anyS.__csPermBound) {
       anyS.__csPermBound = true;
       // §7.4 权限 API：按 settings.browser.permissions 执行 allow/deny/ask。
-      // ask 走原生确认框（Chrome 同语义）；openExternal 例外——走自绘确认闸（见 gateExternalOpen）。
+      // ask 统一走自绘确认闸（gatePermission，覆盖全部权限类型）；仅组外窗口回退原生确认框。
       const policyOf = (perm: string): WebBrowserSettings['permissions'][WebPermission] =>
         this.cfg().permissions[perm as WebPermission] ?? 'ask';
       ses.setPermissionRequestHandler((wc, perm, cb, details) => {
-        if (perm === 'openExternal') {
-          void this.gateExternalOpen(wc, cb, details);
-          return;
-        }
-        this.confirmPermission(wc, perm as WebPermission, cb);
+        void this.gatePermission(wc, perm, cb, details);
       });
       ses.setPermissionCheckHandler((_wc, perm) => policyOf(perm) !== 'deny');
       ses.setDevicePermissionHandler(() => policyOf('media') !== 'deny');
@@ -253,8 +283,8 @@ export class WebBrowserService {
     return ses;
   }
 
-  /** ask 策略权限的原生确认框（Chrome 同语义）；openExternal 之外的权限走这里，
-   *  SSO 客窗的 openExternal 也回退到这里（客窗无自绘 UI）。 */
+  /** 组外窗口（罕见竞态）的原生确认框兜底：权限请求找不到所属 WebGroup 时只能
+   *  贴着发起窗口弹系统框；组内请求（含 SSO 客窗）一律走自绘闸（gatePermission）。 */
   private confirmPermission(wc: Electron.WebContents, perm: WebPermission, cb: (ok: boolean) => void): void {
     const policy = this.cfg().permissions[perm] ?? 'ask';
     if (policy === 'allow') { cb(true); return; }
@@ -280,13 +310,14 @@ export class WebBrowserService {
       .catch(() => cb(false));
   }
 
-  // ---------- 「打开外部应用」自绘确认闸 ----------
+  // ---------- 网页权限统一自绘确认闸 ----------
 
   /** 挂起槽：全局单 pending（新请求顶替旧的，旧请求按拒了结；组销毁/TTL 同路径收口）。 */
-  private externalPending: {
+  private permPending: {
     requestId: string;
     g: WebGroup;
-    scheme: string;
+    /** 记忆键：openExternal = `ext:<scheme>`，其余 = `perm:<name>`（日志同用此键，绝不带 URL）。 */
+    memKey: string;
     cb: (ok: boolean) => void;
     timer: NodeJS.Timeout;
   } | null = null;
@@ -304,66 +335,80 @@ export class WebBrowserService {
     return null;
   }
 
-  /** openExternal 闸口：全局策略 allow/deny 先行；组记忆（本对话×协议）命中秒回；
-   *  否则推送自绘确认（主窗 React / 弹出窗原生 TS，按 popped 路由）。
-   *  红线：完整 externalURL 可能携带 SSO token，只进界面展示，绝不进日志。 */
-  private async gateExternalOpen(wc: Electron.WebContents, cb: (ok: boolean) => void, details: unknown): Promise<void> {
-    const policy = this.cfg().permissions.openExternal ?? 'ask';
+  /** 统一权限闸口（全权限类型）：全局策略 allow/deny 先行；组记忆（本对话×权限类型，
+   *  openExternal 为本对话×协议）命中秒回；否则推送自绘确认（主窗 React / 弹出窗原生 TS，
+   *  按 popped 路由；SSO 客窗同样路由到所属组的窗口）。组外窗口（罕见竞态）回退原生框。
+   *  红线：openExternal 的完整 externalURL 可能携带 SSO token，只进界面展示，绝不进日志。 */
+  private async gatePermission(wc: Electron.WebContents, perm: string, cb: (ok: boolean) => void, details: unknown): Promise<void> {
+    const policy = this.cfg().permissions[perm as WebPermission] ?? 'ask';
     if (policy === 'allow') { cb(true); return; }
     if (policy === 'deny') { cb(false); return; }
-    const externalURL = (details as { externalURL?: string } | undefined)?.externalURL ?? '';
-    const scheme = schemeOfExternalUrl(externalURL);
     const hit = this.groupForWebContents(wc);
-    // 协议形态漂移 / SSO 客窗（无自绘 UI）：回退系统确认框。
-    if (!scheme || !hit || hit.guest) {
-      this.confirmPermission(wc, 'openExternal', cb);
+    if (!hit) {
+      this.confirmPermission(wc, perm as WebPermission, cb);
       return;
     }
     const { g } = hit;
-    const remembered = g.externalDecisions.get(scheme);
+    // openExternal 附带协议解析（形态漂移时 scheme 缺省，仍走统一弹窗）。
+    const externalURL = perm === 'openExternal'
+      ? ((details as { externalURL?: string } | undefined)?.externalURL ?? '')
+      : '';
+    const scheme = perm === 'openExternal' ? (schemeOfExternalUrl(externalURL) ?? undefined) : undefined;
+    const memKey = perm === 'openExternal' ? `ext:${scheme ?? ''}` : `perm:${perm}`;
+    const remembered = g.permDecisions.get(memKey);
     if (remembered) {
-      log.info('web.perm', 'external open remembered', { sessionId: g.sessionId, scheme, decision: remembered });
+      log.info('web.perm', 'permission remembered', { sessionId: g.sessionId, key: memKey, decision: remembered });
       cb(remembered === 'allow');
       return;
     }
     // 单 pending：新请求顶替旧请求（旧请求按拒了结并收弹窗）。
-    this.settleExternalPending(null, 'deny');
-    const requestId = `ext-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const timer = setTimeout(() => this.settleExternalPending(requestId, 'deny'), 60_000);
-    this.externalPending = { requestId, g, scheme, cb, timer };
-    const appName = await lookupProtocolName(scheme);
+    this.settlePermPending(null, 'deny');
+    const requestId = `perm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const timer = setTimeout(() => this.settlePermPending(requestId, 'deny'), 60_000);
+    this.permPending = { requestId, g, memKey, cb, timer };
+    const appName = scheme ? await lookupProtocolName(scheme) : null;
     // await 期间被顶替 / destroyGroup 了结：pending 已易主，不再推送。
-    if (this.externalPending?.requestId !== requestId) return;
+    if (this.permPending?.requestId !== requestId) return;
     let origin = '';
     try { origin = new URL(wc.getURL()).origin; } catch { /* 保持空串 */ }
-    const ask: WebExternalOpenAsk = { requestId, sessionId: g.sessionId, origin, scheme, appName, url: externalURL };
+    const rawMediaTypes = perm === 'media'
+      ? (details as { mediaTypes?: unknown } | undefined)?.mediaTypes
+      : undefined;
+    const mediaTypes = Array.isArray(rawMediaTypes)
+      ? rawMediaTypes.filter((x): x is string => typeof x === 'string')
+      : undefined;
+    const ask: WebPermissionAsk = {
+      requestId, sessionId: g.sessionId, origin, permission: perm,
+      ...(mediaTypes ? { mediaTypes } : {}),
+      ...(perm === 'openExternal' ? { scheme, appName, url: externalURL } : {}),
+    };
     if (g.popped && g.popup && !g.popup.isDestroyed()) {
-      g.popup.webContents.send(IPC.webExternalOpenAsk, ask);
+      g.popup.webContents.send(IPC.webPermissionAsk, ask);
     } else {
-      this.send(IPC.webExternalOpenAsk, ask);
+      this.send(IPC.webPermissionAsk, ask);
     }
-    log.info('web.perm', 'external open asked', { sessionId: g.sessionId, scheme, origin });
+    log.info('web.perm', 'permission asked', { sessionId: g.sessionId, key: memKey, origin, guest: hit.guest });
   }
 
-  /** 渲染层答复入口（IPC webExternalOpenAnswer）。 */
-  answerExternalOpen(requestId: string, decision: WebExternalOpenDecision): void {
-    this.settleExternalPending(requestId, decision);
+  /** 渲染层答复入口（IPC webPermissionAnswer）。 */
+  answerPermission(requestId: string, decision: WebPermissionDecision): void {
+    this.settlePermPending(requestId, decision);
   }
 
   /** 了结挂起闸：requestId=null = 顶替/销毁兜底（无条件拒当前 pending）；
-   *  always-* 写入组记忆（本对话×协议）；了结后广播 clear 收两端弹窗。 */
-  private settleExternalPending(requestId: string | null, decision: WebExternalOpenDecision): void {
-    const p = this.externalPending;
+   *  always-* 写入组记忆（本对话×权限类型；openExternal 为本对话×协议）；了结后广播 clear 收两端弹窗。 */
+  private settlePermPending(requestId: string | null, decision: WebPermissionDecision): void {
+    const p = this.permPending;
     if (!p) return;
     if (requestId !== null && p.requestId !== requestId) return;
-    this.externalPending = null;
+    this.permPending = null;
     clearTimeout(p.timer);
-    if (decision === 'always-open') p.g.externalDecisions.set(p.scheme, 'allow');
-    if (decision === 'always-deny') p.g.externalDecisions.set(p.scheme, 'deny');
-    const allow = decision === 'open' || decision === 'always-open';
-    log.info('web.perm', 'external open settled', { sessionId: p.g.sessionId, scheme: p.scheme, decision });
-    this.send(IPC.webExternalOpenAsk, null);
-    if (p.g.popup && !p.g.popup.isDestroyed()) p.g.popup.webContents.send(IPC.webExternalOpenAsk, null);
+    if (decision === 'always-allow') p.g.permDecisions.set(p.memKey, 'allow');
+    if (decision === 'always-deny') p.g.permDecisions.set(p.memKey, 'deny');
+    const allow = decision === 'allow' || decision === 'always-allow';
+    log.info('web.perm', 'permission settled', { sessionId: p.g.sessionId, key: p.memKey, decision });
+    this.send(IPC.webPermissionAsk, null);
+    if (p.g.popup && !p.g.popup.isDestroyed()) p.g.popup.webContents.send(IPC.webPermissionAsk, null);
     p.cb(allow);
   }
 
@@ -391,6 +436,7 @@ export class WebBrowserService {
       errorText: tab.errorText,
       certError: tab.certError,
       annotating: tab.annotating,
+      recording: { active: tab.recording, paused: tab.recordPaused, stepCount: tab.recordSteps.length },
       consoleErrorCount: tab.consoleErrors.length,
       netErrorCount: tab.netErrors.length,
       narrowViewport: g.narrowViewport,
@@ -431,7 +477,8 @@ export class WebBrowserService {
       viewportPreset: this.cfg().viewportDefault,
       debugWatchWanted: false, popped: false, popup: null,
       popupGuests: new Set(),
-      externalDecisions: new Map(),
+      permDecisions: new Map(),
+      recordCropDirs: new Set(),
     };
     this.groups.set(sessionId, g);
     this.newTab(g, url);
@@ -460,6 +507,9 @@ export class WebBrowserService {
         preload: join(import.meta.dirname, '../preload/webview.cjs'),
       },
     });
+    // 每次 buildView 都是全新 WebContentsView（全新 webContents）：旧滚动条样式 key
+    // 的宿主已不存在（removeInsertedCSS 只会白失败），先清字段防重建后误用。
+    tab.scrollbarCssKey = undefined;
     // 对齐标准桌面浏览器：默认画布底色恒为纯白 #ffffff（防未显式声明 body 背景色的浅色网页透出窗口深色底变成大花脸）
     view.setBackgroundColor('#ffffff');
     view.setBounds(OFF);
@@ -475,10 +525,34 @@ export class WebBrowserService {
     return view;
   }
 
+  /**
+   * 本地文件导航闸门（loadTabUrl / will-navigate / window.open 三处唯一副作用出口）。
+   * 命中 = 该 file: URL 内置浏览器渲染不了（纯文本/代码/json/pdf/目录/未知扩展名）。
+   * 记日志只记扩展名，绝不落完整路径；有 tab 上下文时把 tab 置错误态并 pushState，
+   * 面板随即进 blocking 占位（标题「页面加载失败」+ errorText 原因）。返回 true 供
+   * 调用方拒绝动作（不导航 / preventDefault / deny window.open）。
+   */
+  private blockFileNavigation(g: WebGroup, url: string, tab?: WebTab): boolean {
+    if (!isBlockedFileNavigation(url)) return false;
+    log.info('web.nav', 'file navigation blocked', {
+      sessionId: g.sessionId, tabId: tab?.id, ext: fileNavExt(url),
+    });
+    if (tab) {
+      tab.status = 'error';
+      tab.errorCode = FILE_NAV_BLOCKED_ERROR_CODE;
+      tab.errorText = fileNavBlockedReason();
+      tab.certError = undefined;
+      this.pushState(g);
+    }
+    return true;
+  }
+
   /** 指定 tab 加载 URL（面板导航 / 新 tab 首载 / 冻结重建 / window.open 回退共用）。 */
   private loadTabUrl(g: WebGroup, tab: WebTab, rawUrl: string): void {
     const target = normalizeNavUrl(rawUrl);
     if (!target || !tab.view || tab.dead) return;
+    // 地址栏主动输入 / tab 首载 / 冻结重建同一条闸门：不可渲染的本地文件不导航。
+    if (this.blockFileNavigation(g, target, tab)) return;
     tab.status = 'loading';
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
     this.pushState(g);
@@ -505,7 +579,9 @@ export class WebBrowserService {
     const tab: WebTab = {
         id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
-      annotating: false, consoleErrors: [], netErrors: [],
+      annotating: false, recording: false, recordPaused: false,
+      recordSteps: [], recordStartedAt: 0, agentInputUntil: 0,
+      consoleErrors: [], netErrors: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
       debugWatch: false, debugPreserve: false,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
@@ -538,6 +614,13 @@ export class WebBrowserService {
         prev.annotating = false;
         void this.evalInLayer(g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setActive(false)').catch(() => undefined);
       }
+      // 录制**刻意偏离**批注的「切走即取消」语义：取消 = 丢数据，不可接受。
+      // 步骤归属各自 tab，切走只卸监听（暂停捕获），切回续录——页内条随新 tab 隐藏。
+      if (prev.recording) {
+        void this.evalInLayer(
+          g, prev, 'window.__cyberAnnotate && window.__cyberAnnotate.setRecord(false)',
+        ).catch(() => undefined);
+      }
       this.resolveDomPick(prev, null); // 挂起中的 DOM 拾取随切 tab 兑现 null
       prev.debugWatch = false;
       prev.debugPending = { console: [], network: [] };
@@ -558,6 +641,8 @@ export class WebBrowserService {
     }
     tab.debugWatch = g.debugWatchWanted;
     this.enforceTabLru(g);
+    // 切回录制的 tab：重新装上录制监听（计数/计时续接，不丢已录步骤）
+    if (tab.recording && tab.id === g.activeTabId) void this.applyRecordState(g, tab, {});
     this.pushState(g);
     log.info('web.tab', 'tab activated', { sessionId, tabId: tab.id });
   }
@@ -712,6 +797,7 @@ export class WebBrowserService {
     const id = g.sessionId;
 
     const syncNav = (): void => {
+      const prevUrl = tab.url;
       tab.url = wc.getURL();
       tab.title = wc.getTitle();
       const prevOwnership = tab.ownership;
@@ -721,8 +807,19 @@ export class WebBrowserService {
       // 不整页重载；跨文档导航的上下文重建由 did-stop-loading 的 rearmAnnotation 兜底。
       if (tab.annotating && tab.ownership !== prevOwnership) this.pushAnnotateMode(g, tab);
       if (tab.url) poolNoteUrl(g.root, tab.url, id);
+      // 录制：导航边沿（含 SPA 路由）即一步 navigate。URL 未变则不记（did-navigate-in-page
+      // 可能因 hash 之外的原地变化重复触发）。
+      if (tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl) {
+        void this.onRecordStep(g, tab, { action: 'navigate', url: tab.url });
+      }
     };
 
+    // 本地文件闸门：页面自身发起的顶层导航（<a href="file://…">、相对链接、window.location、
+    // 以及把文件拖到 view 上）命中不可渲染类型时直接 preventDefault，绝不放行 Chromium。
+    // will-navigate 不覆盖 in-page（#hash）与程序化 loadURL，http(s) 导航同样不受影响。
+    wc.on('will-navigate', (event, url) => {
+      if (this.blockFileNavigation(g, url, tab)) event.preventDefault();
+    });
     wc.on('did-start-loading', () => {
       tab.status = 'loading';
       tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
@@ -734,6 +831,9 @@ export class WebBrowserService {
       // 首载前被 applyViewport 红线守卫跳过的设备模拟，此处补应用（仅活动 tab 有效）
       if (tab.id === g.activeTabId) this.applyViewport(g);
       if (tab.annotating) void this.rearmAnnotation(g, tab);
+      // 录制跨导航续挂：注入层跨文档存活但上下文重建需重激活，且必须回灌
+      // 计数/计时/暂停态——否则断录且页内条归零（用户以为白录了）。
+      if (tab.recording) void this.applyRecordState(g, tab, {});
     });
     wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
       if (!isMainFrame) return;
@@ -762,6 +862,9 @@ export class WebBrowserService {
       this.pushState(g);
     });
     wc.on('did-finish-load', () => log.info('web.nav', 'did-finish-load', { sessionId: id, url: wc.getURL() }));
+    // 本地文件页滚动条视觉：dom-ready = 新文档 DOM 就绪，逐文档重新注入（每 view 只挂一次，
+    // 与 HTML 预览沙箱共用 @shared/appScrollbar 真源；详见 applyLocalFileScrollbar）。
+    wc.on('dom-ready', () => { void this.applyLocalFileScrollbar(g, tab, wc); });
 
     wc.on('render-process-gone', (_e, details) => {
       tab.dead = true;
@@ -818,6 +921,9 @@ export class WebBrowserService {
     // window.open / target=_blank（§8.1 扩展）：纯函数 windowOpenPolicy 出决策
     // （真实 popup 客窗 / 新 tab / 当前 tab 导航 / 交系统），这里只执行副作用。
     wc.setWindowOpenHandler((details) => {
+      // file: 闸门跑在策略之前：blocked 的本地文件既不新开内置 tab / 真实 popup，
+      // 也不落进策略层的 open-external 分支甩给系统浏览器（策略模块语义保持不动）。
+      if (this.blockFileNavigation(g, details.url, tab)) return { action: 'deny' };
       const decision = decideWindowOpen({
         url: details.url, features: details.features, disposition: details.disposition,
         hasPostBody: details.postBody != null,
@@ -841,10 +947,67 @@ export class WebBrowserService {
       };
       if (mod && input.shift && key === 'i') { event.preventDefault(); this.toggleDevtools(id); return; }
       if (mod && input.shift && key === 'a') { event.preventDefault(); void this.annotate(id, !tab.annotating); return; }
+      // Ctrl+Shift+E = 操作录制。刻意**不占用 Ctrl+Shift+R**：那是浏览器「硬刷新」的
+      // 行业肌肉记忆，而应用内 webHardReload（清缓存）正是该键的合法归属（尚未绑键）。
+      // 用户录制时正在浏览器里操作、会真的去按组合键，抢这个键等于制造误操作。
+      if (mod && input.shift && key === 'e') {
+        event.preventDefault();
+        void this.setRecord(id, !tab.recording);
+        return;
+      }
       if (mod && key === 'l') { event.preventDefault(); emit('addressbar'); return; }
       if (mod && !input.shift && key === 'f') { event.preventDefault(); emit('find'); return; }
       if (mod && !input.shift && key === ',') { event.preventDefault(); emit('settings'); return; }
     });
+  }
+
+  /**
+   * 本地文件页（file:）应用滚动条注入：与 HTML 预览沙箱共用 `@shared/appScrollbar`
+   * 视觉真源（4px 纤细胶囊 + 透明轨道 + 无箭头按钮 + thumb 三态墨色），消除 Chromium
+   * 默认粗边滚动条与主程序视觉的割裂。
+   *
+   * 契约：
+   *  - 只覆盖 file: —— http(s)/about:blank 等站点自带设计语言，一律不碰；
+   *  - 注入走 `cssOrigin: 'user'`（user normal 级低于 author normal 级）：页面作者
+   *    自己写的 `::-webkit-scrollbar` 仍然优先，只有没设计滚动条的本地文件才收敛到主程序视觉；
+   *  - 每次导航都是全新文档：旧 key 先摘再注入（防重复叠加）；导航/重建竞态下已插入的
+   *    样式 best-effort 摘除；
+   *  - 全程静默：任何一步失败只 warn 日志，绝不抛出、绝不阻断导航。
+   */
+  private async applyLocalFileScrollbar(g: WebGroup, tab: WebTab, wc: Electron.WebContents): Promise<void> {
+    try {
+      const url = wc.getURL() || tab.url;
+      if (!isLocalFileUrl(url)) return;
+
+      // 先清字段再摘旧样式：旧 key 属于上一份文档，导航后已无意义（摘除失败忽略）。
+      const staleKey = tab.scrollbarCssKey;
+      tab.scrollbarCssKey = undefined;
+      if (staleKey) {
+        try { await wc.removeInsertedCSS(staleKey); } catch { /* noop */ }
+        // await 期间 view 可能已被换掉/销毁：重新校验后才继续。
+        const liveAfterRemove = tab.view?.webContents;
+        if (!liveAfterRemove || liveAfterRemove.isDestroyed() || liveAfterRemove !== wc) return;
+      }
+
+      // 页面画布明度探测：亮底暗墨 / 暗底亮墨；探不到（null）时样式表回落 currentColor。
+      let ink: string | null = null;
+      try { ink = sanitizeScrollbarInk(await wc.executeJavaScript(SCROLLBAR_INK_PROBE, true)); } catch { ink = null; }
+
+      // 注入前再校验一次（探测 await 期间 view 同样可能被换掉/销毁）。
+      const liveBeforeInsert = tab.view?.webContents;
+      if (!liveBeforeInsert || liveBeforeInsert.isDestroyed() || liveBeforeInsert !== wc) return;
+
+      const key = await wc.insertCSS(appScrollbarCss(ink), { cssOrigin: 'user' });
+      const liveAfterInsert = tab.view?.webContents;
+      if (!liveAfterInsert || liveAfterInsert.isDestroyed() || liveAfterInsert !== wc) {
+        // await 期间 view 已被换掉/销毁：刚插入的 key 立即 best-effort 摘除，字段不写。
+        try { await wc.removeInsertedCSS(key); } catch { /* noop */ }
+        return;
+      }
+      tab.scrollbarCssKey = key;
+    } catch (err) {
+      log.warn('web.scrollbar', 'local file scrollbar injection failed', { sessionId: g.sessionId, tabId: tab.id }, err);
+    }
   }
 
   /** popup 客窗窗口参数：同 partition session + 沙箱 preload（密码捕获同 SSO 旧分支），
@@ -896,7 +1059,7 @@ export class WebBrowserService {
       case 'open-external': {
         // 组记忆（本对话×协议）deny：window.open 直交系统的路径同样收口，不再拉起。
         const scheme = schemeOfExternalUrl(d.url);
-        if (scheme && g.externalDecisions.get(scheme) === 'deny') {
+        if (scheme && g.permDecisions.get(`ext:${scheme}`) === 'deny') {
           log.info('web.pop', 'window.open → external suppressed by remembered deny', { sessionId: g.sessionId, scheme });
           return { action: 'deny' };
         }
@@ -917,6 +1080,8 @@ export class WebBrowserService {
     const gwc = win.webContents;
     log.info('web.pop', 'guest popup created', { sessionId: g.sessionId, count: g.popupGuests.size });
     gwc.setWindowOpenHandler((details) => {
+      // 客窗递归开窗同样过闸（客窗无 tab 上下文：只拒绝 + 日志）。
+      if (this.blockFileNavigation(g, details.url)) return { action: 'deny' };
       const decision = decideWindowOpen({
         url: details.url, features: details.features, disposition: details.disposition,
         hasPostBody: details.postBody != null,
@@ -927,6 +1092,11 @@ export class WebBrowserService {
       return this.executeWindowOpen(g, decision, undefined, win);
     });
     // 客窗再开客窗同样入组（did-create-window 挂在 opener 的 webContents 上）。
+    // 客窗顶层导航（含 SSO 之后由页面改 location）同一不变量：不可渲染的本地文件一律
+    // 拒绝；客窗没有错误占位 UI，命中只落日志不导航。
+    gwc.on('will-navigate', (event, url) => {
+      if (this.blockFileNavigation(g, url)) event.preventDefault();
+    });
     gwc.on('did-create-window', (child) => this.trackGuestPopup(g, child));
     win.on('closed', () => {
       g.popupGuests.delete(win);
@@ -995,8 +1165,11 @@ export class WebBrowserService {
   }
 
   private destroyGroup(g: WebGroup): void {
-    // 挂起的「打开外部应用」闸属于本组：按拒了结并收弹窗（须先于 popup 销毁）。
-    if (this.externalPending?.g === g) this.settleExternalPending(null, 'deny');
+    // 挂起的权限闸属于本组：按拒了结并收弹窗（须先于 popup 销毁）。
+    if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
+    // 录制中途销毁（归档/删除会话/切走 LRU）：未交付的裁图中转区必须回收
+    // （已交付的目录早已脱离登记，不影响消息里已引用的附件）。
+    this.sweepRecordCrops(g);
     // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
     // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
@@ -1686,6 +1859,9 @@ export class WebBrowserService {
     const hit = this.findTabByWc(webContentsId);
     if (!hit) throw new Error('目标标签页不存在或已切换（活动 tab 已变更）');
     const dbg = await this.ensureDebugger(hit.g, hit.tab);
+    // 录制期人机区分唯一可靠点：页面侧 isTrusted 恒 true（探针实测），只能在主进程
+    // 按**单条 CDP 命令**置窗（不可用 ActingLedger 的工具级窗口，会把用户手动步骤一并吞掉）。
+    this.markAgentInput(hit.tab, method);
     return dbg.sendCommand(method, params);
   }
 
@@ -1758,7 +1934,9 @@ export class WebBrowserService {
     const tab: WebTab = {
       id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
-      annotating: false, consoleErrors: [], netErrors: [],
+      annotating: false, recording: false, recordPaused: false,
+      recordSteps: [], recordStartedAt: 0, agentInputUntil: 0,
+      consoleErrors: [], netErrors: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
       debugWatch: false, debugPreserve: false,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
@@ -2331,6 +2509,202 @@ export class WebBrowserService {
     }
   }
 
+  /* ------------------------------------------------------------ 操作录制 */
+
+  /**
+   * 录制开关（活动 tab）。三态：`pause` 缺省 = 起/停；显式布尔 = 暂停/继续。
+   *
+   * 与批注的**关键差异**：切 tab 时录制不取消（取消 = 丢数据），改为归属 tab 持有、
+   * 切走暂停捕获、切回续录（见 activateTab）。跨导航由 did-stop-loading 重挂续接。
+   */
+  async setRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void> {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    if (tab.dead || !this.buildState(g).annotateSupported) return;
+    if (typeof pause === 'boolean') {
+      if (!tab.recording) return; // 未录制时暂停无意义
+      if (pause === tab.recordPaused) return;
+      await this.applyRecordState(g, tab, { paused: pause });
+      return;
+    }
+    if (active === tab.recording) return;
+    if (active) {
+      // 与批注互斥：录制的监听集与批注的拦截集不能共存于同一注入层实例
+      if (tab.annotating) await this.annotate(sessionId, false);
+      tab.recordSteps = [];
+      tab.recordPaused = false;
+      tab.recordStartedAt = Date.now();
+    }
+    await this.applyRecordState(g, tab, { recording: active });
+  }
+
+  /** 把录制态推给注入层（装配/卸下监听 + 回灌计数与计时）。 */
+  private async applyRecordState(
+    g: WebGroup, tab: WebTab,
+    next: { recording?: boolean; paused?: boolean },
+  ): Promise<void> {
+    const wasRecording = tab.recording;
+    if (typeof next.recording === 'boolean') tab.recording = next.recording;
+    if (typeof next.paused === 'boolean') tab.recordPaused = next.paused;
+    try {
+      await this.ensureLayerWorld(g, tab);
+      const on = tab.recording;
+      // 起录时全量归零；暂停/继续只改 paused（不重置 startedAt，计时连续）
+      if (on && !wasRecording) tab.recordStartedAt = Date.now();
+      const state = {
+        count: tab.recordSteps.length,
+        elapsed: Math.max(0, Math.floor((Date.now() - tab.recordStartedAt) / 1000)),
+        paused: tab.recordPaused,
+      };
+      const ok = await this.evalInLayer(
+        g, tab,
+        `window.__cyberAnnotate && window.__cyberAnnotate.setRecord(${on}, ${JSON.stringify({
+          lang: this.settings.get().language === 'en' ? 'en' : 'zh',
+          theme: resolveMode(this.settings.get().themeMode),
+        })}, ${JSON.stringify(state)})`,
+      );
+      if (ok !== true && on) {
+        log.warn('web.record', 'record activation rejected', { sessionId: g.sessionId });
+        tab.recording = false;
+      }
+    } catch (err) {
+      log.warn('web.record', 'activate failed', { sessionId: g.sessionId, on: tab.recording }, err);
+      if (next.recording === true) tab.recording = false;
+    }
+    this.pushState(g);
+  }
+
+  /** 录制快照（渲染层切会话/面板重挂时恢复清单）。 */
+  recordSnapshot(sessionId: string): WebRecordingSnapshot {
+    const g = this.groups.get(sessionId);
+    const tab = g ? this.activeTab(g) : null;
+    return {
+      sessionId,
+      active: tab?.recording ?? false,
+      paused: tab?.recordPaused ?? false,
+      startedAt: tab?.recordStartedAt ?? 0,
+      steps: tab ? [...tab.recordSteps] : [],
+    };
+  }
+
+  /** 清空录制清单（丢弃 / 交付后）。停止录制并复位页内条。 */
+  async recordClear(sessionId: string): Promise<void> {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    // 清空前先回收未交付的裁图（已交付的目录已脱离登记，不影响消息里已引用的附件）
+    this.sweepRecordCrops(g);
+    tab.recordSteps = [];
+    tab.recordStartedAt = 0;
+    tab.recordPaused = false;
+    if (tab.recording) await this.applyRecordState(g, tab, { recording: false });
+    else this.pushState(g);
+  }
+
+  /**
+   * 录制中的 AI 注入打标时间窗。
+   *
+   * **为什么必须在此打标**：探针实测 CDP `Input.dispatchMouseEvent` / `insertText` /
+   * `sendInputEvent` 注入的事件 `isTrusted` **恒为 true** —— 页面侧拿不到任何
+   * 「谁点的」信号，人机区分只能在主进程做。`agentCdpSend` 是 browser use 桥的
+   * 唯一命令出口，但**粒度必须是单条 CDP 命令**而非整个工具调用：`ActingLedger`
+   * 的窗口覆盖一次 `snapshot`+点击序列的全过程，用它打标会把用户在该窗口内的
+   * 手动步骤一并吞掉。
+   */
+  private markAgentInput(tab: WebTab, method: string): void {
+    if (!tab.recording || tab.recordPaused) return;
+    // 只有会改页面状态的输入类命令才置窗；snapshot/eval/截图等只读命令绝不置窗
+    if (method === 'Input.dispatchMouseEvent' || method === 'Input.dispatchKeyEvent' || method === 'Input.insertText') {
+      tab.agentInputUntil = Date.now() + AGENT_INPUT_WINDOW_MS;
+    }
+  }
+
+  /** 单步入账：补全页面上下文 → 打 AI 注入标 → 缩略图 → 推渲染层。 */
+  private async onRecordStep(
+    g: WebGroup, tab: WebTab, raw: Record<string, unknown>, executionContextId?: number,
+  ): Promise<void> {
+    if (!tab.recording || tab.recordPaused) return;
+    const action = raw.action as WebRecordingStep['action'];
+    if (action !== 'click' && action !== 'dblclick' && action !== 'fill' && action !== 'select' && action !== 'press' && action !== 'navigate') return;
+    let framePath: string[] | undefined;
+    let box = raw.box as WebRecordingStep['box'];
+    // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移
+    // （与批注 onLayerMessage 同口径，回放时才能在正确的 frame 内重定位）。
+    if (executionContextId !== undefined) {
+      const frameId = [...tab.layerContexts.entries()].find(([, ctx]) => ctx === executionContextId)?.[0];
+      if (frameId && frameId !== tab.mainFrameId) {
+        const loc = await this.layerFrameLocation(tab, frameId).catch(() => ({ path: [] as string[], offset: { x: 0, y: 0 } }));
+        if (loc.path.length) framePath = loc.path;
+        if (box) box = { ...box, x: box.x + loc.offset.x, y: box.y + loc.offset.y };
+      }
+    }
+    const step: WebRecordingStep = {
+      id: `rec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      action,
+      selector: typeof raw.selector === 'string' && raw.selector ? raw.selector : undefined,
+      framePath,
+      shadowPath: Array.isArray(raw.shadowPath)
+        ? (raw.shadowPath as unknown[]).filter((x): x is string => typeof x === 'string')
+        : undefined,
+      componentPath: typeof raw.componentPath === 'string' && raw.componentPath ? raw.componentPath : undefined,
+      componentSource: typeof raw.componentSource === 'string' && raw.componentSource
+        ? this.normalizeSourcePath(raw.componentSource, g.root) : undefined,
+      elementText: typeof raw.elementText === 'string' && raw.elementText ? raw.elementText : undefined,
+      value: typeof raw.value === 'string' ? raw.value : undefined,
+      redacted: raw.redacted === true ? true : undefined,
+      box: box && box.width > 0 && box.height > 0 ? box : undefined,
+      url: typeof raw.url === 'string' ? raw.url : undefined,
+      title: tab.title,
+      byAgent: Date.now() < tab.agentInputUntil ? true : undefined,
+      ownership: tab.ownership,
+      createdAt: Date.now(),
+    };
+    tab.recordSteps.push(step);
+    // 缩略图：小尺寸、**不落盘**（批注的 cropElement 每步 mkdtemp + 全分辨率 PNG 是
+    // 离散场景的量级，录制每步都截会放大 N 倍；全图仅在交付时按需生成）
+    if (step.box) step.thumbDataUrl = await this.recordThumb(tab, step.box).catch(() => undefined);
+    const evt: WebRecordingEvent = {
+      sessionId: g.sessionId, step, index: tab.recordSteps.length - 1, total: tab.recordSteps.length,
+    };
+    this.send(IPC.webRecordingEvent, evt);
+    this.pushState(g);
+  }
+
+  /** 交付用：把选中步骤补齐全分辨率裁图附件（仅在用户真要发送时调用），返回补全后的步骤。 */
+  async recordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]> {
+    const g = this.groups.get(sessionId);
+    if (!g) return [];
+    const tab = this.activeTab(g);
+    const want = new Set(stepIds);
+    const delivered = new Set<string>();
+    for (const step of tab.recordSteps) {
+      if (!want.has(step.id) || step.attachmentPath || !step.box) continue;
+      try {
+        const p = await this.cropRecordingStep(tab, step.box);
+        if (p) { step.attachmentPath = p; delivered.add(p); }
+      } catch { /* 截图失败不阻塞交付 */ }
+    }
+    // 交付成功 = 附件已被消息引用：对应目录脱离登记永久保留，不会被 sweep 回收
+    for (const p of delivered) {
+      const dir = dirname(p);
+      g.recordCropDirs.delete(dir);
+    }
+    return tab.recordSteps.filter((s) => want.has(s.id));
+  }
+
+  /** 步骤缩略图：最长边 ≤200px 的 data URL，不落盘（清单展示用）。 */
+  private async recordThumb(tab: WebTab, box: WebAnnotation['box']): Promise<string | undefined> {
+    const img = await this.captureElementCrop(tab, box, 16);
+    if (!img) return undefined;
+    const size = img.getSize();
+    const scale = 200 / Math.max(size.width, size.height, 1);
+    const small = scale < 1
+      ? img.resize({ width: Math.max(1, Math.round(size.width * scale)), height: Math.max(1, Math.round(size.height * scale)), quality: 'good' })
+      : img;
+    return small.toDataURL();
+  }
+
   /** 注入层激活 opts（语言/主题/主按钮 + regionOnly 收紧标志），annotate/rearm/模式重发共用。 */
   private annotateOpts(tab: WebTab): { lang: string; primary: WebBrowserSettings['annotateDefaultAction']; theme: string; regionOnly: boolean } {
     return {
@@ -2508,6 +2882,23 @@ export class WebBrowserService {
       this.resolveDomPick(tab, null);
       return;
     }
+    if (data.type === 'record-step') {
+      await this.onRecordStep(g, tab, (data.step ?? {}) as Record<string, unknown>, executionContextId);
+      return;
+    }
+    if (data.type === 'record-paused') {
+      if (tab.recording) {
+        tab.recordPaused = data.paused === true;
+        this.pushState(g);
+      }
+      return;
+    }
+    if (data.type === 'record-stop') {
+      // 页内条「完成/丢弃」：完成 = 保留清单（交付由渲染层发起）；丢弃 = 主进程清空
+      if (data.discard === true) void this.recordClear(g.sessionId);
+      else void this.applyRecordState(g, tab, { recording: false });
+      return;
+    }
     if (data.type !== 'submit') return;
     const info = (data.info ?? {}) as Record<string, unknown>;
     const action = data.action === 'collect' ? 'collect' : data.action === 'tochat' ? 'tochat' : 'send';
@@ -2600,9 +2991,40 @@ export class WebBrowserService {
     const out = await this.captureElementCrop(tab, box, pad);
     if (!out) return null;
     const dir = mkdtempSync(join(tmpdir(), 'cyberslots-ann-'));
-    const p = join(dir, `ann-${Date.now()}.png`);
+    const p = join(dir, `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
     writeFileSync(p, out.toPNG());
     return { path: p, dataUrl: out.toDataURL() };
+  }
+
+  /**
+   * 录制交付裁图：与 `cropElement` 同源，但落在**登记过的**临时目录里。
+   *
+   * 清理策略刻意保守——只有「从未交付」的录制裁图会被回收：
+   *  - 交付成功（`recordAttach` 返回）→ 目录**脱离登记**，永久保留。附件已被消息引用，
+   *    回收会让用户回看时图裂（批注现有行为即如此，不为此改动已有语义）；
+   *  - 丢弃/替换（`recordClear`）→ 该批裁图无人引用，立即回收。
+   * 这样 N 步录制不会在系统临时目录留下 N 份无人认领的全分辨率 PNG。
+   */
+  private async cropRecordingStep(tab: WebTab, box: WebAnnotation['box']): Promise<string | undefined> {
+    const out = await this.captureElementCrop(tab, box, 16);
+    if (!out) return undefined;
+    mkdirSync(REC_CROPS_ROOT, { recursive: true });
+    const dir = mkdtempSync(join(REC_CROPS_ROOT, 'step-'));
+    const p = join(dir, `step-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
+    writeFileSync(p, out.toPNG());
+    this.groups.get(tab.sessionId)?.recordCropDirs.add(dir);
+    return p;
+  }
+
+  /** 回收录制临时裁图（丢弃/清空时调用）。交付过的目录已脱离登记，不受影响。 */
+  private sweepRecordCrops(g: WebGroup | undefined): void {
+    if (!g || !g.recordCropDirs.size) return;
+    let removed = 0;
+    for (const dir of g.recordCropDirs) {
+      try { rmSync(dir, { recursive: true, force: true }); removed++; } catch { /* 占用/权限：交给 OS 清理 */ }
+    }
+    g.recordCropDirs.clear();
+    if (removed) log.debug('web.record', 'recording crops swept', { sessionId: g.sessionId, removed });
   }
 
   /** iframe + shadow 深度选择器：逐 frame 进入，最终在叶子文档里穿过 shadowRoot 查询并返回顶层坐标。 */
@@ -2789,6 +3211,12 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webDevtoolsModeMenu, (_e, a: { sessionId: string }) => service.devtoolsModeMenu(a.sessionId));
   ipcMain.handle(IPC.webAnnotate, (_e, a: { sessionId: string; active: boolean }) =>
     service.annotate(a.sessionId, a.active));
+  ipcMain.handle(IPC.webRecord, (_e, a: { sessionId: string; active: boolean; pause?: boolean }) =>
+    service.setRecord(a.sessionId, a.active, a.pause));
+  ipcMain.handle(IPC.webRecordSnapshot, (_e, a: { sessionId: string }) => service.recordSnapshot(a.sessionId));
+  ipcMain.handle(IPC.webRecordClear, (_e, a: { sessionId: string }) => service.recordClear(a.sessionId));
+  ipcMain.handle(IPC.webRecordAttach, (_e, a: { sessionId: string; stepIds: string[] }) =>
+    service.recordAttach(a.sessionId, a.stepIds));
   ipcMain.handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string; framePath?: string[]; shadowPath?: string[] }) =>
     service.annotateProbe(a.sessionId, a.selector, a.framePath, a.shadowPath));
   ipcMain.handle(IPC.webRecapture, (_e, a: WebRecaptureRequest) => service.recapture(a.sessionId, a));
@@ -2838,9 +3266,9 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   // 设置页管理与确认框答复（主窗渲染层；渲染层只见 origin/username，不见密码）。
   ipcMain.handle(IPC.webPasswordSaveAnswer, (_e, a: { requestId: string; decision: WebPasswordSaveDecision }) =>
     service.passwords.answer(a.requestId, a.decision));
-  // 「打开外部应用？」自绘确认框答复（open/deny=仅本次；always-*=记忆 本对话×协议）。
-  ipcMain.handle(IPC.webExternalOpenAnswer, (_e, a: { requestId: string; decision: WebExternalOpenDecision }) =>
-    service.answerExternalOpen(a.requestId, a.decision));
+  // 网页权限自绘确认框答复（allow/deny=仅本次；always-*=记忆 本对话×权限类型，openExternal 为 本对话×协议）。
+  ipcMain.handle(IPC.webPermissionAnswer, (_e, a: { requestId: string; decision: WebPermissionDecision }) =>
+    service.answerPermission(a.requestId, a.decision));
   ipcMain.handle(IPC.webPasswordList, () => service.passwords.snapshot());
   ipcMain.handle(IPC.webPasswordDelete, (_e, a: { id: string }) => service.passwords.remove(a.id));
   ipcMain.handle(IPC.webPasswordClear, () => service.passwords.clearAll());

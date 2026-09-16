@@ -7,8 +7,8 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta } from '@shared/types';
-import type { WebAnnotationEvent, WebConsoleEntry, WebExternalOpenAsk, WebNetworkEntry, WebPasswordSaveAsk, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus } from '@shared/types';
+import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
@@ -192,6 +192,11 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.settingsChanged, wrapped);
     return () => ipcRenderer.removeListener(IPC.settingsChanged, wrapped);
   },
+  onSubagentApplyStatus: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, status: SubagentApplyStatus): void => listener(status);
+    ipcRenderer.on(IPC.subagentApplyStatus, wrapped);
+    return () => ipcRenderer.removeListener(IPC.subagentApplyStatus, wrapped);
+  },
   dialogPickFolder: () => ipcRenderer.invoke(IPC.dialogPickFolder),
   fsBrowse: (path) => ipcRenderer.invoke(IPC.fsBrowse, path),
   fsTree: (root, sub) => ipcRenderer.invoke(IPC.fsTree, root, sub),
@@ -298,6 +303,10 @@ const api: CyberSlotsApi = {
   webSetDevtoolsMode: (sessionId, mode) => ipcRenderer.invoke(IPC.webSetDevtoolsMode, { sessionId, mode }),
   webDevtoolsModeMenu: (sessionId) => ipcRenderer.invoke(IPC.webDevtoolsModeMenu, { sessionId }),
   webAnnotate: (sessionId, active) => ipcRenderer.invoke(IPC.webAnnotate, { sessionId, active }),
+  webRecord: (sessionId, active, pause) => ipcRenderer.invoke(IPC.webRecord, { sessionId, active, pause }),
+  webRecordSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webRecordSnapshot, { sessionId }),
+  webRecordClear: (sessionId) => ipcRenderer.invoke(IPC.webRecordClear, { sessionId }),
+  webRecordAttach: (sessionId, stepIds) => ipcRenderer.invoke(IPC.webRecordAttach, { sessionId, stepIds }),
   webAnnotateProbe: (sessionId, selector, framePath, shadowPath) => ipcRenderer.invoke(IPC.webAnnotateProbe, { sessionId, selector, framePath, shadowPath }),
   webRecapture: (req) => ipcRenderer.invoke(IPC.webRecapture, req),
   webErrorReport: (sessionId) => ipcRenderer.invoke(IPC.webErrorReport, { sessionId }),
@@ -344,11 +353,11 @@ const api: CyberSlotsApi = {
     ipcRenderer.on(IPC.webPasswordSaveAsk, wrapped);
     return () => ipcRenderer.removeListener(IPC.webPasswordSaveAsk, wrapped);
   },
-  webExternalOpenAnswer: (requestId, decision) => ipcRenderer.invoke(IPC.webExternalOpenAnswer, { requestId, decision }),
-  onWebExternalOpenAsk: (listener) => {
-    const wrapped = (_e: Electron.IpcRendererEvent, ask: WebExternalOpenAsk | null): void => listener(ask);
-    ipcRenderer.on(IPC.webExternalOpenAsk, wrapped);
-    return () => ipcRenderer.removeListener(IPC.webExternalOpenAsk, wrapped);
+  webPermissionAnswer: (requestId, decision) => ipcRenderer.invoke(IPC.webPermissionAnswer, { requestId, decision }),
+  onWebPermissionAsk: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, ask: WebPermissionAsk | null): void => listener(ask);
+    ipcRenderer.on(IPC.webPermissionAsk, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webPermissionAsk, wrapped);
   },
   onWebDebugEvent: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[] }): void => listener(evt);
@@ -369,6 +378,11 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebAnnotationEvent): void => listener(evt);
     ipcRenderer.on(IPC.webAnnotation, wrapped);
     return () => ipcRenderer.removeListener(IPC.webAnnotation, wrapped);
+  },
+  onWebRecordingEvent: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: WebRecordingEvent): void => listener(evt);
+    ipcRenderer.on(IPC.webRecordingEvent, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webRecordingEvent, wrapped);
   },
   onWebShortcut: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebShortcutEvent): void => listener(evt);

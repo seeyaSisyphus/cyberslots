@@ -118,6 +118,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const panelOpen = rightPanel?.open ?? false;
   const activeTab = rightPanel?.activeTab ?? 'files';
+  // 录制态：面板折叠时 rail 钮是唯一觉醒信号（红色脉冲角标）
+  const webRecording = useChatStore((s) => s.webViews[sessionId]?.recording.active ?? false);
   const [sidechatOpening, setSidechatOpening] = useState(false);
   // 标题内联重命名（⋯ 菜单触发）：Enter/blur 提交，Esc 取消，空标题不提交。
   const [renaming, setRenaming] = useState(false);
@@ -589,6 +591,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       <RailButton
         title={t('railWeb')}
         active={panelOpen && activeTab === 'web'}
+        badge={webRecording ? 'record' : undefined}
         onClick={() => openTab('web')}
       >
         <Globe size={16} />
@@ -1093,6 +1096,7 @@ function RailButton({
   disabled,
   onClick,
   onHover,
+  badge,
   children,
 }: {
   title: React.ReactNode;
@@ -1101,6 +1105,11 @@ function RailButton({
   onClick: () => void;
   /** 悬停回调（如提前预热引擎）。 */
   onHover?: () => void;
+  /** 角标：折叠态下的觉醒信号（面板收起时唯一可见状态指示）。
+   *  录制是「正在监听」级别的高敏状态，必须在 chrome 上权威可见 ——
+   *  页内条虽由 closed shadow root 保护，但恶意页面仍可移除/伪造该 host，
+   *  故页内条不能作为唯一真相。 */
+  badge?: 'record';
   children: React.ReactNode;
 }): JSX.Element {
   return (
@@ -1109,10 +1118,13 @@ function RailButton({
         disabled={disabled}
         onClick={onClick}
         onPointerEnter={onHover}
-        className={`flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'bg-accent-soft text-accent' : 'text-ink hover:bg-bg-hover hover:text-accent'
+        className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'bg-accent-soft text-accent' : 'text-ink hover:bg-bg-hover hover:text-accent'
           }`}
       >
         {children}
+        {badge === 'record' && (
+          <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-err" />
+        )}
       </button>
     </Tip>
   );

@@ -30,6 +30,13 @@ export const ANNOTATION_LAYER_SRC = `
       emptyHint: '先写一句要改成什么',
       regionShot: '自由截图 {w}×{h}',
       domPickHint: '点击元素拾取 DOM，Esc 取消',
+      recTitle: '录制中',
+      recPausedTitle: '已暂停',
+      recSteps: '{n} 步',
+      recPause: '暂停',
+      recResume: '继续',
+      recDone: '完成',
+      recDiscard: '丢弃',
     },
     en: {
       placeholder: 'What to change… (e.g. make this button brand gold)',
@@ -43,6 +50,13 @@ export const ANNOTATION_LAYER_SRC = `
       emptyHint: 'Describe the change first',
       regionShot: 'Region shot {w}×{h}',
       domPickHint: 'Click an element to capture its DOM, Esc to cancel',
+      recTitle: 'Recording',
+      recPausedTitle: 'Paused',
+      recSteps: '{n} steps',
+      recPause: 'Pause',
+      recResume: 'Resume',
+      recDone: 'Done',
+      recDiscard: 'Discard',
     },
   };
   let lang = 'zh';
@@ -84,6 +98,7 @@ export const ANNOTATION_LAYER_SRC = `
   let picking = false;      // DOM 拾取一次性模式
   let pickHint = null;      // 拾取顶部提示条
   let regionOnly = false;   // 外部站点收紧模式（V1.5 二档）：仅自由框选截图批注，不做元素点选/DOM 采集
+  let mode = 'annotate';    // 注入层当前模式：annotate = 拦截页面交互；record = 零干扰旁路采集
 
   const send = (payload) => {
     try {
@@ -312,6 +327,15 @@ export const ANNOTATION_LAYER_SRC = `
     '.ghost:hover{background:var(--cs-accentSoft)}',
     '.hint{margin-left:auto;font-size:11px;color:var(--cs-faint);background:none;border:none;padding:2px 4px;cursor:pointer;font-family:inherit;border-radius:4px;transition:color .12s,background .12s}',
     '.hint:hover{color:var(--cs-ink);background:var(--cs-accentSoft)}',
+    '.recbar{position:fixed;top:12px;left:50%;transform:translateX(-50%);display:flex;align-items:center;gap:8px;background:var(--cs-panel);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:999px;padding:5px 8px 5px 13px;font:12px/1.6 system-ui;z-index:2147483646;pointer-events:auto;box-shadow:var(--cs-shadow);cursor:default;box-sizing:border-box;animation:cspop .12s ease-out}',
+    '.recdot{width:8px;height:8px;border-radius:50%;background:var(--cs-err);flex:0 0 auto;animation:csrec 1.6s ease-in-out infinite}',
+    '@keyframes csrec{0%,100%{opacity:1}50%{opacity:.25}}',
+    '.recbar.paused .recdot{animation:none;background:var(--cs-faint)}',
+    '.rectext{color:var(--cs-soft);white-space:nowrap;font-variant-numeric:tabular-nums}',
+    '.recbtn{background:transparent;color:var(--cs-soft);border:1px solid var(--cs-line);border-radius:999px;padding:2px 11px;font:12px system-ui;cursor:pointer;transition:background .12s,color .12s}',
+    '.recbtn:hover{background:var(--cs-accentSoft);color:var(--cs-ink)}',
+    '.recbtn.primary{background:var(--cs-accent);color:var(--cs-accentText);border-color:transparent;font-weight:500}',
+    '.recbtn.primary:hover{filter:brightness(1.07);background:var(--cs-accent);color:var(--cs-accentText)}',
   ].join('\\n');
 
   function ensureHost() {
@@ -587,6 +611,52 @@ export const ANNOTATION_LAYER_SRC = `
   const onScroll = () => { if (lastHover && !cardInfo) paintHl(lastHover.getBoundingClientRect()); };
   const block = (e) => { if ((active || picking) && !inOwnUi(e)) { e.preventDefault(); e.stopPropagation(); } };
 
+  /** 批注模式装配（拦截式：crosshair + preventDefault 全家桶）。 */
+  function enableAnnotate() {
+    if (!ensureHost()) return false; // documentElement 未就绪（主进程应在加载后调用）
+    active = true;
+    enableHash = frameHash();
+    // crosshair：注入页面文档（isolated world 共享 DOM）
+    cursorStyle = document.createElement('style');
+    cursorStyle.id = '__cyber-annotate-cursor';
+    cursorStyle.textContent = '*{cursor:crosshair!important}#__cyber-annotate-host,#__cyber-annotate-host *{cursor:auto!important}#__cyber-annotate-host .card{cursor:default!important}#__cyber-annotate-host textarea{cursor:text!important}#__cyber-annotate-host button,#__cyber-annotate-host label,#__cyber-annotate-host input{cursor:pointer!important}';
+    (document.head || document.documentElement).appendChild(cursorStyle);
+    window.addEventListener('mousemove', onMouseMove, true);
+    window.addEventListener('click', onClick, true);
+    window.addEventListener('mousedown', onMouseDown, true);
+    window.addEventListener('mouseup', onMouseUp, true);
+    window.addEventListener('contextmenu', block, true);
+    window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', onScroll, true);
+    return true;
+  }
+
+  function disableAnnotate() {
+    active = false;
+    closeCard();
+    resetDrag();
+    lastHover = null;
+    if (hl) hl.style.display = 'none';
+    const badge = shadow && shadow.getElementById('badge');
+    if (badge) badge.style.display = 'none';
+    if (cursorStyle && cursorStyle.parentNode) cursorStyle.parentNode.removeChild(cursorStyle);
+    cursorStyle = null;
+    window.removeEventListener('mousemove', onMouseMove, true);
+    window.removeEventListener('click', onClick, true);
+    window.removeEventListener('mousedown', onMouseDown, true);
+    window.removeEventListener('mouseup', onMouseUp, true);
+    window.removeEventListener('contextmenu', block, true);
+    window.removeEventListener('keydown', onKeyDown, true);
+    window.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('resize', onScroll, true);
+  }
+
+  /**
+   * 模式感知激活。**关键**：守卫必须同时比对模式——若只判 \`on === active\`，
+   * 在批注已激活时切录制会命中守卫提前返回 true（监听器不换、模式不切），
+   * 且上层 \`tab.annotating = ok === true\` 还会记账成功 —— 静默失效。
+   */
   function setActive(on, opts) {
     on = !!on;
     // opts 每次全量应用（含 regionOnly 切换）：主进程在 URL 归属翻转时重发
@@ -597,43 +667,28 @@ export const ANNOTATION_LAYER_SRC = `
       window.__cyberAnnotatePrimary = opts.primary || 'send';
       regionOnly = !!opts.regionOnly;
     }
-    if (on === active) return true;
-    if (on) {
-      if (!ensureHost()) return false; // documentElement 未就绪（主进程应在加载后调用）
-      active = true;
-      enableHash = frameHash();
-      // crosshair：注入页面文档（isolated world 共享 DOM）
-      cursorStyle = document.createElement('style');
-      cursorStyle.id = '__cyber-annotate-cursor';
-      cursorStyle.textContent = '*{cursor:crosshair!important}#__cyber-annotate-host,#__cyber-annotate-host *{cursor:auto!important}#__cyber-annotate-host .card{cursor:default!important}#__cyber-annotate-host textarea{cursor:text!important}#__cyber-annotate-host button,#__cyber-annotate-host label,#__cyber-annotate-host input{cursor:pointer!important}';
-      (document.head || document.documentElement).appendChild(cursorStyle);
-      window.addEventListener('mousemove', onMouseMove, true);
-      window.addEventListener('click', onClick, true);
-      window.addEventListener('mousedown', onMouseDown, true);
-      window.addEventListener('mouseup', onMouseUp, true);
-      window.addEventListener('contextmenu', block, true);
-      window.addEventListener('keydown', onKeyDown, true);
-      window.addEventListener('scroll', onScroll, true);
-      window.addEventListener('resize', onScroll, true);
-    } else {
-      active = false;
-      closeCard();
-      resetDrag();
-      lastHover = null;
-      if (hl) hl.style.display = 'none';
-      const badge = shadow && shadow.getElementById('badge');
-      if (badge) badge.style.display = 'none';
-      if (cursorStyle && cursorStyle.parentNode) cursorStyle.parentNode.removeChild(cursorStyle);
-      cursorStyle = null;
-      window.removeEventListener('mousemove', onMouseMove, true);
-      window.removeEventListener('click', onClick, true);
-      window.removeEventListener('mousedown', onMouseDown, true);
-      window.removeEventListener('mouseup', onMouseUp, true);
-      window.removeEventListener('contextmenu', block, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', onScroll, true);
+    if (on === active && mode === 'annotate') return true;
+    if (active) disableAnnotate(); // 从录制切回批注（recording 由 setRecord 独立管）
+    mode = 'annotate';
+    return on ? enableAnnotate() : true;
+  }
+
+  /** 录制模式装配（旁路式：零拦截，与批注互斥）。 */
+  function setRecord(on, opts, state) {
+    on = !!on;
+    if (opts) {
+      if (opts.lang) lang = opts.lang;
+      if (opts.theme) setTheme(opts.theme);
     }
+    if (on === recording) { setRecordState(state); return true; } // 同态重入：只续接计数
+    if (on && active) disableAnnotate(); // 录制与批注互斥（annotationLayer 不叠两套监听）
+    mode = on ? 'record' : (active ? 'annotate' : 'idle');
+    if (on) {
+      if (!enableRecord()) { mode = 'idle'; return false; }
+      setRecordState(state);
+      return true;
+    }
+    disableRecord();
     return true;
   }
 
@@ -647,6 +702,293 @@ export const ANNOTATION_LAYER_SRC = `
     badge.style.left = (box.x + box.width - 10) + 'px';
     badge.style.top = (box.y - 10) + 'px';
     setTimeout(() => { badge.style.display = 'none'; }, 1600);
+  }
+
+  // ------------------------------------------------------------ 操作录制
+  // 与批注**行为相反**：批注靠拦截页面交互工作，录制必须零干扰 —— 不
+  // preventDefault / 不 stopPropagation / 不装 crosshair，用户就是在正常用浏览器。
+  //
+  // 只上报「用户可复述的一步」，原始事件流在页面侧即丢弃：
+  //  - 不录 mousemove / mouseover / scroll（鼠标轨迹与滚动是噪声，AI 无法用）；
+  //  - 逐字符 input 不进 binding，聚合为一步 fill（见 flushFill 三个封口条件）；
+  //  - 敏感字段的值**在采集时刻**就不进产物（见 isSensitiveField），不依赖发送闸
+  //    —— 发送闸管「发送」，管不了「落盘/入上下文」。
+  // 这同时意味着原始键盘流永不进入主进程（性能与隐私双收益）。
+  let recording = false;
+  let recPaused = false;
+  let recCount = 0;
+  let recElapsed = 0;       // 秒；暂停期间不累加
+  let recBar = null;
+  let recTimer = null;
+  let clickTimer = null;    // 单击延迟上报（窗口内第二击改判 dblclick）
+  let clickBase = null;
+  let fillEl = null;        // fill 聚合目标（同一输入框连续输入合并为一步）
+  let fillValue = '';
+  let fillSensitive = false;
+  let fillTimer = null;
+
+  const REDACTED = '<redacted>';
+  /** 自动填充令牌前缀（信用卡 / 一次性验证码）：浏览器会往这些字段灌明文。 */
+  const SENSITIVE_AC = /^(cc-|one-time-code)/i;
+  /** 字段语义线索（name/id/aria-label/placeholder）命中即视为敏感。 */
+  const SENSITIVE_HINT = /pass|pwd|secret|token|otp|verif|credit|card|cvv|cvc|ssn|身份证|密码|验证码|银行卡/i;
+
+  /** 敏感输入框判定：命中则**只记动作、不记值**。
+   *  探针实证 AX 树对这些字段返回明文，故录制通道必须独立剥离一遍。 */
+  function isSensitiveField(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.localName || '').toLowerCase();
+    const isField = tag === 'input' || tag === 'textarea' || el.isContentEditable === true;
+    if (!isField) return false;
+    const attr = (a) => ((el.getAttribute && el.getAttribute(a)) || '');
+    if (tag === 'input') {
+      const type = attr('type').toLowerCase();
+      if (type === 'password' || type === 'hidden') return true;
+      if (SENSITIVE_AC.test(attr('autocomplete'))) return true;
+      // inputmode=numeric/tel：手机号、卡号、验证码的高频形态（CN 场景尤甚）
+      const im = attr('inputmode').toLowerCase();
+      if (im === 'numeric' || im === 'tel') return true;
+    }
+    return SENSITIVE_HINT.test(['name', 'id', 'aria-label', 'placeholder'].map(attr).join(' '));
+  }
+
+  /** 可承载 fill 语义的字段（排除按钮/文件/颜色等非文本控件）。 */
+  function isEditableField(el) {
+    const tag = (el.localName || '').toLowerCase();
+    if (tag === 'textarea') return true;
+    if (tag === 'input') {
+      const type = (((el.getAttribute && el.getAttribute('type')) || 'text')).toLowerCase();
+      return ['checkbox', 'radio', 'button', 'submit', 'reset', 'file', 'range', 'color', 'image'].indexOf(type) < 0;
+    }
+    return el.isContentEditable === true;
+  }
+
+  function readFieldValue(el) {
+    const tag = (el.localName || '').toLowerCase();
+    if (tag === 'input' || tag === 'textarea') return String(el.value == null ? '' : el.value).slice(0, 200);
+    return String(el.innerText || el.textContent || '').trim().slice(0, 200);
+  }
+
+  /** 开放 shadow root 路径（外层 → 内层）：与批注同构，回放时才能穿透。 */
+  function shadowPathOf(e) {
+    const path = e.composedPath ? e.composedPath() : [];
+    const hosts = [];
+    for (let i = 1; i < path.length; i++) {
+      const h = path[i];
+      if (h && h.nodeType === 1 && h.shadowRoot && path[i - 1] && h.shadowRoot.contains(path[i - 1])) {
+        const sel = buildSelector(h);
+        if (sel) hosts.push(sel);
+      }
+    }
+    return hosts.reverse();
+  }
+
+  /** 录制步骤的元素描述（比 elementInfo 轻：不算样式摘要，逐步采集用不上）。 */
+  function recordBase(el, e) {
+    const step = {};
+    if (el && el.nodeType === 1) {
+      const r = el.getBoundingClientRect();
+      const fw = vuePath(el) || reactPath(el);
+      step.selector = buildSelector(el);
+      if (fw && fw.path) step.componentPath = fw.path;
+      if (fw && fw.source) step.componentSource = fw.source;
+      const text = ((el.innerText || el.textContent || '').trim() || '').slice(0, 80);
+      if (text) step.elementText = text;
+      step.box = { x: r.x, y: r.y, width: r.width, height: r.height };
+      if (e) {
+        const sp = shadowPathOf(e);
+        if (sp.length) step.shadowPath = sp;
+      }
+      const type = (((el.getAttribute && el.getAttribute('type')) || '')).toLowerCase();
+      if (type === 'checkbox' || type === 'radio') step.value = el.checked ? 'on' : 'off';
+    }
+    return step;
+  }
+
+  function reportStep(base, action, extra) {
+    if (!recording || recPaused) return;
+    recCount++;
+    const step = { action: action };
+    for (const k in base) step[k] = base[k];
+    if (extra) for (const k2 in extra) step[k2] = extra[k2];
+    send({ type: 'record-step', step: step });
+    if (step.box) flashBadge(recCount, step.box); // 序号气泡：用户确认「这步录上了」
+    updateRecBar();
+  }
+
+  /** fill 封口：blur / Enter / 600ms 无输入 三者任一触发，取**最终值**。 */
+  function flushFill() {
+    if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
+    if (!fillEl) return;
+    const el = fillEl;
+    const sens = fillSensitive;
+    const val = fillValue;
+    fillEl = null; fillValue = ''; fillSensitive = false;
+    reportStep(recordBase(el, null), 'fill', sens ? { redacted: true, value: REDACTED } : { value: val });
+  }
+
+  function onRecClick(e) {
+    if (!recording || recPaused || picking || inOwnUi(e)) return;
+    const path = e.composedPath ? e.composedPath() : [];
+    const el = path[0] && path[0].nodeType === 1 ? path[0] : (e.target && e.target.nodeType === 1 ? e.target : null);
+    if (!el) return;
+    if (clickTimer) {
+      // 窗口内第二击：撤销待发的 click，改判 dblclick（页面侧已合并，主进程无需回改）
+      clearTimeout(clickTimer);
+      clickTimer = null;
+      const base = clickBase;
+      clickBase = null;
+      reportStep(base || {}, 'dblclick');
+      return;
+    }
+    clickBase = recordBase(el, e);
+    clickTimer = setTimeout(() => {
+      clickTimer = null;
+      const base = clickBase;
+      clickBase = null;
+      reportStep(base || {}, 'click');
+    }, 240);
+  }
+
+  function onRecInput(e) {
+    if (!recording || recPaused || inOwnUi(e)) return;
+    const el = e.target;
+    if (!el || el.nodeType !== 1 || !isEditableField(el)) return;
+    const sens = isSensitiveField(el);
+    fillEl = el;
+    fillSensitive = sens;
+    fillValue = sens ? '' : readFieldValue(el); // 敏感字段的值根本不进内存
+    clearTimeout(fillTimer);
+    fillTimer = setTimeout(flushFill, 600);
+  }
+
+  function onRecChange(e) {
+    if (!recording || recPaused || inOwnUi(e)) return;
+    const el = e.target;
+    if (!el || el.nodeType !== 1) return;
+    // checkbox/radio 由 click 通道上报（checked 已在激活行为前置位）；这里只管 select
+    if ((el.localName || '').toLowerCase() !== 'select') return;
+    let label = '';
+    try {
+      const opt = el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+      if (opt) label = opt.label || opt.textContent || '';
+    } catch { /* 选项读取失败按空值上报 */ }
+    reportStep(recordBase(el, e), 'select', { value: String(label).trim().slice(0, 80) });
+  }
+
+  function onRecFocusOut(e) {
+    if (!recording || recPaused) return;
+    if (fillEl && e.target === fillEl) flushFill();
+  }
+
+  function onRecKeyDown(e) {
+    if (!recording || recPaused || inOwnUi(e)) return;
+    const k = e.key;
+    if (k !== 'Enter' && k !== 'Tab' && k !== 'Escape') return; // 普通打字已并入 fill
+    if (k === 'Enter') flushFill(); // Enter 即提交：先收口 fill，再记按键
+    const el = e.target && e.target.nodeType === 1 ? e.target : null;
+    reportStep(el ? recordBase(el, null) : {}, 'press', { value: k });
+  }
+
+  // ---- 页内控制条：用户录制时的视线落点在此，不在右侧面板 ----
+  function ensureRecBar() {
+    if (!ensureHost()) return null;
+    if (recBar) return recBar;
+    recBar = document.createElement('div');
+    recBar.className = 'recbar';
+    recBar.innerHTML =
+      '<span class="recdot"></span>' +
+      '<span class="rectext"></span>' +
+      '<button class="recbtn" data-act="pause"></button>' +
+      '<button class="recbtn primary" data-act="done"></button>' +
+      '<button class="recbtn" data-act="discard"></button>';
+    recBar.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      ev.preventDefault();
+      const t2 = ev.target;
+      const act = t2 && t2.getAttribute && t2.getAttribute('data-act');
+      if (act === 'pause') setRecordPaused(!recPaused);
+      // 完成前先收口在途 fill：binding 同通道，fill 步必然先于 stop 抵达主进程
+      else if (act === 'done') { flushFill(); send({ type: 'record-stop', discard: false }); }
+      else if (act === 'discard') send({ type: 'record-stop', discard: true });
+    });
+    recBar.addEventListener('mousedown', (ev) => ev.stopPropagation());
+    recBar.addEventListener('dblclick', (ev) => ev.stopPropagation());
+    shadow.appendChild(recBar);
+    return recBar;
+  }
+
+  function updateRecBar() {
+    if (!recording) {
+      if (recBar) recBar.style.display = 'none';
+      return;
+    }
+    const bar = ensureRecBar();
+    if (!bar) return;
+    bar.style.display = 'flex';
+    bar.className = 'recbar' + (recPaused ? ' paused' : '');
+    const mm = ('0' + Math.floor(recElapsed / 60)).slice(-2);
+    const ss = ('0' + (recElapsed % 60)).slice(-2);
+    bar.querySelector('.rectext').textContent =
+      (recPaused ? t('recPausedTitle') : t('recTitle')) + ' · ' +
+      t('recSteps').replace('{n}', String(recCount)) + ' · ' + mm + ':' + ss;
+    bar.querySelector('[data-act="pause"]').textContent = recPaused ? t('recResume') : t('recPause');
+    bar.querySelector('[data-act="done"]').textContent = t('recDone');
+    bar.querySelector('[data-act="discard"]').textContent = t('recDiscard');
+  }
+
+  function setRecordPaused(p) {
+    recPaused = !!p;
+    if (recPaused) flushFill(); // 暂停即收口，避免暂停期间落下的半截 fill 归错边
+    updateRecBar();
+    send({ type: 'record-paused', paused: recPaused });
+  }
+
+  /** 主进程回灌权威状态（跨导航重挂后计数/计时/暂停态续接，不丢步）。 */
+  function setRecordState(state) {
+    if (!state) return;
+    if (typeof state.count === 'number') recCount = state.count;
+    if (typeof state.elapsed === 'number') recElapsed = state.elapsed;
+    if (typeof state.paused === 'boolean') recPaused = state.paused;
+    updateRecBar();
+  }
+
+  function startRecTimer() {
+    if (recTimer) return;
+    recTimer = setInterval(() => {
+      if (!recording) return;
+      if (!recPaused) { recElapsed++; updateRecBar(); }
+    }, 1000);
+  }
+
+  // 录制**不**装 crosshair / **不**拦 contextmenu —— 用户此刻在正常使用页面
+  function enableRecord() {
+    if (!ensureHost()) return false;
+    recording = true;
+    window.addEventListener('click', onRecClick, true);
+    window.addEventListener('input', onRecInput, true);
+    window.addEventListener('change', onRecChange, true);
+    window.addEventListener('focusout', onRecFocusOut, true);
+    window.addEventListener('keydown', onRecKeyDown, true);
+    updateRecBar();
+    startRecTimer();
+    return true;
+  }
+
+  function disableRecord() {
+    recording = false;
+    if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
+    clickBase = null;
+    if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
+    fillEl = null; fillValue = ''; fillSensitive = false;
+    clearInterval(recTimer);
+    recTimer = null;
+    if (recBar) recBar.style.display = 'none';
+    window.removeEventListener('click', onRecClick, true);
+    window.removeEventListener('input', onRecInput, true);
+    window.removeEventListener('change', onRecChange, true);
+    window.removeEventListener('focusout', onRecFocusOut, true);
+    window.removeEventListener('keydown', onRecKeyDown, true);
   }
 
   // ------------------------------------------------------------ DOM 拾取（一次性模式）
@@ -705,7 +1047,7 @@ export const ANNOTATION_LAYER_SRC = `
 
   function startDomPick(opts) {
     if (picking) return true;
-    if (active) return false; // 批注激活中不进入拾取，避免两套拦截叠加
+    if (active || recording) return false; // 批注/录制激活中不进入拾取，避免监听叠加
     if (opts && opts.lang) lang = opts.lang;
     if (opts && opts.theme) setTheme(opts.theme);
     if (!ensureHost()) return false;
@@ -745,7 +1087,7 @@ export const ANNOTATION_LAYER_SRC = `
     window.removeEventListener('keydown', onPickKeyDown, true);
   }
 
-  window.__cyberAnnotate = { setActive, flashBadge, startDomPick };
+  window.__cyberAnnotate = { setActive, setRecord, flashBadge, startDomPick };
   return true;
 })();
 `;

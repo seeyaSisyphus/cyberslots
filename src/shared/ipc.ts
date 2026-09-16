@@ -36,6 +36,7 @@ import type {
   SessionMeta,
   SessionUsageCost,
   SlashCommandInfo,
+  SubagentApplyStatus,
   TurnUsageCost,
   TurnUsageCostRequest,
   UnifiedMessage,
@@ -55,7 +56,7 @@ import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalOpenAsk, WebExternalOpenDecision, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebRecaptureRequest, WebRecaptureResult, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
+import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
   // renderer → main (invoke/handle)
@@ -199,6 +200,8 @@ export const IPC = {
   /** 设置变更推送（非渲染层来源：手机端 RPC 改公开设置、主进程直写）→ 携带全量 AppSettings。
    *  桌面渲染层据此跟手，避免拿旧快照把手机端刚改的 engineDefaults 整表写回。 */
   settingsChanged: 'settings:changed',
+  /** 子代理配置生效进度推送（codex/omp 挂起引擎后才生效 → 渲染层显示一行状态）。 */
+  subagentApplyStatus: 'subagent:apply-status',
   enginesStatus: 'engines:status',
   compatAuditGet: 'compat:audit-get',
   dialogPickFolder: 'dialog:pick-folder',
@@ -281,6 +284,10 @@ export const IPC = {
   webSetDevtoolsMode: 'web:set-devtools-mode',
   webDevtoolsModeMenu: 'web:devtools-mode-menu',
   webAnnotate: 'web:annotate',
+  webRecord: 'web:record',
+  webRecordSnapshot: 'web:record-snapshot',
+  webRecordClear: 'web:record-clear',
+  webRecordAttach: 'web:record-attach',
   webAnnotateProbe: 'web:annotate-probe',
   webRecapture: 'web:recapture',
   webErrorReport: 'web:error-report',
@@ -326,8 +333,8 @@ export const IPC = {
   webPasswordFill: 'web:password-fill',
   webPasswordSaveAsk: 'web:password-save-ask',
   webPasswordSaveAnswer: 'web:password-save-answer',
-  webExternalOpenAsk: 'web:external-open-ask',
-  webExternalOpenAnswer: 'web:external-open-answer',
+  webPermissionAsk: 'web:permission-ask',
+  webPermissionAnswer: 'web:permission-answer',
   webPasswordList: 'web:password-list',
   webPasswordDelete: 'web:password-delete',
   webPasswordClear: 'web:password-clear',
@@ -335,6 +342,7 @@ export const IPC = {
   webEvent: 'web:event',
   webTheme: 'web:theme',
   webAnnotation: 'web:annotation',
+  webRecordingEvent: 'web:recording-event',
   webShortcut: 'web:shortcut',
   webDebugEvent: 'web:debug-event',
   // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
@@ -1349,6 +1357,9 @@ export interface CyberSlotsApi {
   onCronRunsChanged(listener: (runs: CronRun[]) => void): () => void;
   /** 设置变更推送（手机端改公开设置、主进程直写等非渲染层来源）→ 携带全量设置，返回取消订阅函数。 */
   onSettingsChanged(listener: (settings: AppSettings) => void): () => void;
+  /** 子代理配置生效进度推送：codex/omp 需挂起引擎才生效，pending = 还在跑、
+   *  挂起后会生效的会话数（0 = 已生效）。渲染层据此显示一行状态，返回取消订阅函数。 */
+  onSubagentApplyStatus(listener: (status: SubagentApplyStatus) => void): () => void;
   dialogPickFolder(): Promise<string | null>;
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
@@ -1471,6 +1482,14 @@ export interface CyberSlotsApi {
   webDevtoolsModeMenu(sessionId: string): Promise<void>;
   /** 批注模式开关（CDP 注入层激活/退出）。 */
   webAnnotate(sessionId: string, active: boolean): Promise<void>;
+  /** 操作录制开关（`pause` 三态：undefined = 起/停，true/false = 暂停/继续）。 */
+  webRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void>;
+  /** 录制权威快照（切会话/面板重挂时恢复清单）。 */
+  webRecordSnapshot(sessionId: string): Promise<WebRecordingSnapshot>;
+  /** 清空录制清单（丢弃/交付后）。 */
+  webRecordClear(sessionId: string): Promise<void>;
+  /** 交付前把选中步骤补齐全分辨率裁图（仅在真要发送时调用；返回补全后的步骤）。 */
+  webRecordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]>;
   /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */
   webAnnotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean>;
   /** 验收闭环「复验」（§5.6）：活动 tab 重裁当前元素/区域图（external 禁 JS 退化为原 box 纯截图）。 */
@@ -1546,10 +1565,10 @@ export interface CyberSlotsApi {
   webPasswordSaveAnswer(requestId: string, decision: WebPasswordSaveDecision): Promise<void>;
   /** 订阅保存确认请求（捕获到新密码且需用户决策时主进程推送）。 */
   onWebPasswordSaveAsk(listener: (ask: WebPasswordSaveAsk) => void): () => void;
-  /** 「打开外部应用？」确认框答复（open/deny=仅本次；always-*=记忆 本对话×协议）。 */
-  webExternalOpenAnswer(requestId: string, decision: WebExternalOpenDecision): Promise<void>;
-  /** 订阅外部应用拉起确认请求（null = 主进程已了结，渲染层收弹窗）。 */
-  onWebExternalOpenAsk(listener: (ask: WebExternalOpenAsk | null) => void): () => void;
+  /** 网页权限确认框答复（allow/deny=仅本次；always-*=记忆 本对话×权限类型，openExternal 为 本对话×协议）。 */
+  webPermissionAnswer(requestId: string, decision: WebPermissionDecision): Promise<void>;
+  /** 订阅网页权限确认请求（统一自绘闸；null = 主进程已了结，渲染层收弹窗）。 */
+  onWebPermissionAsk(listener: (ask: WebPermissionAsk | null) => void): () => void;
   /** 订阅调试数据增量推送（debugWatch 开启期间；network 按 id 合并）。 */
   onWebDebugEvent(listener: (e: { sessionId: string; console: WebConsoleEntry[]; network: WebNetworkEntry[]; reset?: boolean }) => void): () => void;
   /** 订阅视图状态推送（main → renderer，按 sessionId 分桶全量）。 */
@@ -1558,6 +1577,8 @@ export interface CyberSlotsApi {
   onWebTheme(listener: (mode: ResolvedMode) => void): () => void;
   /** 订阅批注提交（注入层点选 + 指令输入完成，含裁剪图附件路径）。 */
   onWebAnnotation(listener: (e: WebAnnotationEvent) => void): () => void;
+  /** 订阅操作录制单步增量（注入层页面侧聚合后上报，主进程补全）。 */
+  onWebRecordingEvent(listener: (e: WebRecordingEvent) => void): () => void;
   /** 订阅 view 内白名单快捷键（地址栏聚焦/查找条/Esc 让位）。 */
   onWebShortcut(listener: (e: WebShortcutEvent) => void): () => void;
   /** 引擎事件订阅：主进程 16ms 合批后一次可能送来单条或数组。 */

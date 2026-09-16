@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bot, Check, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
+  ArrowLeft, ArrowRight, Bookmark, Bot, Check, ChevronDown, ChevronUp, Circle, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
   PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
@@ -22,7 +22,7 @@ import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { useEscClose } from '../hooks/useEscClose';
 
 import type { SessionMeta } from '@shared/types';
-import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
+import type { WebBookmark, WebChromeHistoryEntry, WebRecordingStep, WebUrlPoolEntry, WebViewportPreset } from '@shared/webBrowser';
 import WebDebugDrawer from './WebDebugDrawer';
 import WebPasswordSaveDialog from './WebPasswordSaveDialog';
 import { useChatStore } from '../store/chatStore';
@@ -32,6 +32,7 @@ import { useWebSendGateStore } from '../store/webSendGateStore';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
 import { useWebPasswordStore } from '../store/webPasswordStore';
 import { useT } from '../i18n';
+import type { MsgKey } from '../i18n';
 import { rlog } from '../log/logger';
 
 /** 视口档位选择器展示项（id 对齐 shared WEB_VIEWPORT_PRESETS）。 */
@@ -76,6 +77,16 @@ function DevtoolsIcon({ size = 13 }: { size?: number }): JSX.Element {
 }
 
 
+/** 录制动作 → i18n 键（静态字面量表；动作为封闭集合）。 */
+const REC_ACTION_KEY: Record<WebRecordingStep['action'], MsgKey> = {
+  click: 'webRecClick',
+  dblclick: 'webRecDblClick',
+  fill: 'webRecFill',
+  select: 'webRecSelect',
+  press: 'webRecPress',
+  navigate: 'webRecNavigate',
+};
+
 const VIEWPORT_OPTIONS: { id: WebViewportPreset; label: string }[] = [
   { id: 'adaptive', label: 'Adaptive' },
   { id: '1280', label: '1280' },
@@ -91,6 +102,10 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const webShortcut = useChatStore((s) => s.webShortcut);
   const webOpenInPanel = useChatStore((s) => s.webOpenInPanel);
   const removeWebAnnotation = useChatStore((s) => s.removeWebAnnotation);
+  const removeWebRecordingStep = useChatStore((s) => s.removeWebRecordingStep);
+  const moveWebRecordingStep = useChatStore((s) => s.moveWebRecordingStep);
+  const deliverWebRecording = useChatStore((s) => s.deliverWebRecording);
+  const discardWebRecording = useChatStore((s) => s.discardWebRecording);
   const updateWebAnnotation = useChatStore((s) => s.updateWebAnnotation);
   const sendWebAnnotations = useChatStore((s) => s.sendWebAnnotations);
   const sendWebErrorReport = useChatStore((s) => s.sendWebErrorReport);
@@ -176,6 +191,17 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   }, [sessionId, hasView, drawerOpen, activeTabId]);
   // console + 网络错误合计（任一 > 0 即可一键反馈给 agent）。
   const errTotal = (view?.consoleErrorCount ?? 0) + (view?.netErrorCount ?? 0);
+  // 切会话/面板重挂时用主进程权威快照拉齐录制清单：增量事件可能发生在组件未挂载
+  // 期间（面板收起时录制仍在跑——用户的注意力在页面里），只靠增量会漏步。
+  useEffect(() => {
+    if (!hasView) return;
+    let alive = true;
+    void window.cyberslots
+      .webRecordSnapshot(sessionId)
+      .then((snap) => { if (alive && snap?.active) useChatStore.getState().setWebRecording(sessionId, snap.steps); })
+      .catch(() => undefined);
+    return () => { alive = false; };
+  }, [sessionId, hasView]);
   // 崩溃/卡死/加载错误/证书错误 → HTML 占位顶替（此时 view 已归零隐藏）。
   const blocking = !!view && (
     view.status === 'crashed' || view.status === 'unresponsive' ||
@@ -259,7 +285,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     if (webShortcut.nonce === seenShortcut.current) return;
     seenShortcut.current = webShortcut.nonce;
     if (webShortcut.key === 'addressbar') addrRef.current?.focus();
-    else if (webShortcut.key === 'settings') useChatStore.setState({ settingsOpen: true });
+    else if (webShortcut.key === 'settings') useChatStore.getState().openSettings();
     else if (webShortcut.key === 'debugdrawer') {
       // 弹出态由 store 层拦截（登记请求 + 展开本面板，网页不回嵌），到这里必是内嵌态。
       setDrawerOpen((v) => !v);
@@ -359,6 +385,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   }, [view?.url, addrFocused]);
 
   const annotating = view?.annotating ?? false;
+  const recState = view?.recording;
+  const recording = recState?.active ?? false;
+  const recSteps = useChatStore((s) => s.webRecordings[sessionId]) ?? [];
   const canAnnotate = !!view?.annotateSupported && !meta.raceId;
   // §7.5 OAuth 回退：部分登录服务会拒绝 Electron UA。命中已知登录域时给外部打开入口。
   const oauthFallback = !!view && !popped && /accounts\.google\.com|github\.com\/login|login\.microsoftonline\.com|appleid\.apple\.com/i.test(view.url ?? '');
@@ -550,6 +579,21 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
                 onClick={() => void window.cyberslots.webAnnotate(sessionId, !annotating)}
               >
                 <PenLine size={13} />
+              </button>
+            </Tip>
+          )}
+          {/* 操作录制：与批注同属「用户为 AI 采集信息」模式，紧邻放置。
+              录制态是**存在状态**而非 loading —— 用红色实心点 + 描边，不用 BrandSpinner
+              （同 AGENTS.md「纯存在状态」例外：interrupted 琥珀点 / awaiting 黄问号）。
+              刻意不做 1Hz 计时：为持续态数字付整段工具栏重渲染不值，计时在页内条给。 */}
+          {canAnnotate && (
+            <Tip content={recording ? t('webRecordStop') : t('webRecord')}>
+              <button
+                className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${recording ? 'bg-err/15 text-err ring-1 ring-err/30' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
+                disabled={!view?.annotateSupported}
+                onClick={() => void window.cyberslots.webRecord(sessionId, !recording)}
+              >
+                <Circle size={13} fill={recording ? 'currentColor' : 'none'} />
               </button>
             </Tip>
           )}
@@ -965,8 +1009,97 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
         </div>
       )}
 
-      {/* 批注清单底条（§5.5：合并发送走现有发送管线） */}
-      {anns.length > 0 && (
+      {/* 录制步骤底条：录制态**独占**底条（批注清单在录制期间不渲染，避免双底条堆叠）；
+          录制结束后与批注清单共存的场景不存在（录制结束即交付或丢弃）。 */}
+      {recSteps.length > 0 && (
+        <div className="max-h-44 shrink-0 overflow-y-auto border-t border-line">
+          <div className="flex items-center gap-2 border-b border-line/50 px-2.5 py-1">
+            {recording && <Circle size={9} className="shrink-0 text-err" fill="currentColor" />}
+            <span className="text-[11px] font-medium text-ink-soft">
+              {recording ? t('webRecordStepsLive', { n: recSteps.length }) : t('webRecordSteps', { n: recSteps.length })}
+            </span>
+          </div>
+          {recSteps.map((s, i) => (
+            <div key={s.id} className="group/step flex items-start gap-2 border-b border-line/50 px-2.5 py-1.5 last:border-b-0">
+              <span className="mt-0.5 shrink-0 rounded bg-accent/15 px-1 text-[10px] font-medium text-accent">{i + 1}</span>
+              {s.thumbDataUrl && (
+                <img src={s.thumbDataUrl} alt="" className="mt-0.5 h-8 w-12 shrink-0 rounded border border-line object-cover" />
+              )}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1">
+                  <span className="shrink-0 text-[12px] font-medium text-ink">{t(REC_ACTION_KEY[s.action])}</span>
+                  <span className="truncate font-mono text-[11px] text-ink-soft">{s.selector || s.url || ''}</span>
+                  {/* AI 注入步骤标记：页面侧无法区分人机（isTrusted 恒 true），
+                      由主进程时间窗打标；用户可直接删除（事后删除是设计的一部分） */}
+                  {s.byAgent && (
+                    <span className="shrink-0 rounded bg-warn/15 px-1 text-[10px] text-warn">{t('webRecordByAgent')}</span>
+                  )}
+                </div>
+                <div className="truncate text-[10.5px] text-ink-faint">
+                  {s.redacted ? t('webRecordRedacted') : s.value || s.componentPath || ''}
+                </div>
+              </div>
+              <div className="mt-0.5 flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover/step:opacity-100">
+                <button
+                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                  disabled={i === 0}
+                  onClick={() => moveWebRecordingStep(sessionId, s.id, -1)}
+                >
+                  <ChevronUp size={12} />
+                </button>
+                <button
+                  className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-30"
+                  disabled={i === recSteps.length - 1}
+                  onClick={() => moveWebRecordingStep(sessionId, s.id, 1)}
+                >
+                  <ChevronDown size={12} />
+                </button>
+                <Tip content={t('webRecordRemoveStep')}>
+                  <button
+                    className="rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                    onClick={() => removeWebRecordingStep(sessionId, s.id)}
+                  >
+                    <Trash2 size={12} />
+                  </button>
+                </Tip>
+              </div>
+            </div>
+          ))}
+          <div className="sticky bottom-0 flex items-center justify-between gap-2 border-t border-line bg-bg-panel px-2.5 py-1.5">
+            <span className="text-[11px] text-ink-faint">
+              {t('webRecordCount', { n: recSteps.length, m: recSteps.filter((s) => s.thumbDataUrl).length })}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <Tip content={t('webRecordDiscard')}>
+                <button
+                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-err"
+                  onClick={() => void discardWebRecording(sessionId)}
+                >
+                  <Trash2 size={12} />
+                </button>
+              </Tip>
+              <button
+                className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                onClick={() => void deliverWebRecording(sessionId, 'tochat')}
+              >
+                {t('webRecordToChat')}
+              </button>
+              <button
+                className="flex items-center gap-1 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
+                onClick={() => void deliverWebRecording(sessionId, 'send')}
+              >
+                <Send size={11} />
+                {t('send')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* 批注清单底条（§5.5：合并发送走现有发送管线）。录制进行中不渲染：
+          两个底条同时挂会让面板可用高度被吃掉且操作语义冲突（录制时用户
+          的注意力在页面里，批注入口临时让位）。 */}
+      {anns.length > 0 && !recording && recSteps.length === 0 && (
         <div className="max-h-44 shrink-0 overflow-y-auto border-t border-line">
           {anns.map((a, i) => (
             <div key={a.id} className="flex items-start gap-2 border-b border-line/50 px-2.5 py-1.5 last:border-b-0">
