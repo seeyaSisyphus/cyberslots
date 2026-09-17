@@ -107,6 +107,16 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
   - `maxBuffer` 显式扩容至 256MB（`256 * 1024 * 1024`），确保大型项目改动补丁无损载入；
   - `carryOne` 中无论是否有 HEAD 提交（`HEAD` 或 `--cached` diff），统一改用 `gitExact` 生成补丁文件；
   - **回归测试**：`src/main/worktree/WorktreeMerge.test.ts` 新增「diff 尾部空上下文行不被 trim（corrupt patch 回归）」用例，真实模拟末尾空行场景，单测绿灯通过。
+
+### ⑭ 隔离检出自动共享源仓 node_modules 依赖软链（linkSharedDeps，2026-09-14 补齐）
+- **背景与痛点**：在隔离检出（`userData/worktrees/<repoHash>/<branch>/`）中，因 `.gitignore` 忽略了 `node_modules`，新检出天然没有任何依赖。虽然会话在提交前被要求运行 `npm run typecheck` 和 `vitest` 测试，但缺乏依赖导致验证命令根本无法执行；此前部分 AI 会话会自发在检出内通过手动执行 `mklink /j` 建立软链，但由于缺乏版本一致性闸口，且合流清理时 Windows `git worktree remove --force` 会穿透 junction 连环清空主仓依赖（曾引发严重事故，虽已由 §2.⑩ `stripLinks` 防御解链，但建立软链本身仍属于无序的会话野生行为）。
+- **机制与实现**：
+  - **单点共享依赖模块（`src/main/worktree/sharedDeps.ts`）**：实现 `linkSharedDeps(checkoutPath, sourceTop)`，浅扫检出目录（$\le 3$ 层，跳过 `node_modules` 与隐藏目录）自动定位全部 package 根目录（如根目录与 `mobile/`）；
+  - **逐字节一致性安全闸口**：比对检出与源仓对应目录的 `package-lock.json`（任一侧缺失时退比 `package.json`），仅当两侧依赖描述文件**逐字节完全一致**时才创建指向源仓 `node_modules` 的软链；Win32 平台使用无需管理员权限的 `'junction'`，POSIX 平台使用 `'dir'` symlink；
+  - **只增不覆盖与漂移跳过**：若 lockfile 发生漂移、目标路径已存在真实目录或已有链接、或源仓对应目录尚无依赖时，一律跳过并不阻断；漂移情况通过 `create` 与 `fork` 的 `warnings` 点名透出，指引会话若需验证先执行 `npm install`；
+  - **全生命周期接入（`WorktreeService.ts`）**：在 `create`（创建检出及动态追加目录）、`ensureAlive`（重启/唤醒恢复重建检出）以及 `forkFrom`（派生新会话独立检出）三处统一挂载 `linkSharedDeps`，全流程自动静默就绪；
+  - **规范红线约束**：在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范】中沉淀红线禁令：**严禁经此 junction 执行 `npm install/ci/prune`**（透明可写会穿透写源仓依赖造成静默漂移），任务需改依赖时必须先摘链再真实安装。
+- **单测与回归**：`WorktreeService.test.ts` 新增 5 项单测（覆盖 lockfile 一致建链 + cleanup 摘链目标完好、lockfile 漂移跳过建链、嵌套 package 根各自比对、真实 node_modules 不覆盖、ensureAlive 重建后链恢复，18/18 PASS）。
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -174,7 +184,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | 模块 / 路径 | 核心作用 |
 |---|---|
 | `src/main/worktree/WorktreeService.ts` | Worktree 核心服务单例，实现创建、恢复、预检、合流预演、原子推进、中途迁移与迁移修复；实现 `gitExact` 保证迁移补丁逐字节保真无损输出 |
-| `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈与 junction 摘链穿透回归等 13 项系统级单测 |
+| `src/main/worktree/sharedDeps.ts` | 隔离检出共享依赖软链单点模块：浅扫 package 根（≤3 层），两侧 package-lock.json 逐字节一致时 junction 到源仓 node_modules，开箱即跑 typecheck/vitest |
+| `src/main/worktree/WorktreeService.test.ts` | 覆盖单目录、子目录、同仓多目录、非 git 混合、删除预检、恢复自愈、junction 摘链穿透回归以及共享依赖软链安全闸口等 18 项系统级单测 |
 | `src/main/worktree/WorktreeMerge.test.ts` | 覆盖纯 FF、update-ref CAS 防竞态、merge-tree 预演、冲突解决、abort、existing 附着、迁移携带及 diff 尾部空上下文行不被 trim（corrupt patch 回归）等 26 项合流单测 |
 | `src/shared/worktreeMergePrompt.ts` | AI 解决合流冲突与 dirty 提交提示词模版与生成器，注入「只提交不修改任何代码/配置/注释」红线（含单测覆盖） |
 | `src/main/engine/SessionManager.ts` | 接驳 Worktree 创建、fork、delete、resume、migrate 生命周期与错误兜底；通过 `runWorktreeOp` 建立隔离区写操作占用闸与跨会话互斥防护（`worktreeOpsBusy`）；在 `appendSystemNote`（提交/合流/迁移系统公告）直写磁盘后通过 `session.noteAppended` 事件广播同步渲染层内存，消灭旧内存覆盖缺陷；管控工作区动态更新中的源路径反映射（`mapWorktreeToRoot`）与启动期残留脏实体自愈清扫（`sweepWorktreeWorkspaceEntities`） |
@@ -244,6 +255,11 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 运行 `npx vitest run src/main/worktree/WorktreeMerge.test.ts`，新增用例「diff 尾部空上下文行不被 trim（corrupt patch 回归）」及全量 26 项用例全部 PASS；
    - 最小 Git 仓库复现确认：未 trim 补丁 `git apply --check` 顺利通过，经 `.trim()` 后必报 `error: corrupt patch at line 8`；
    - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】沉淀「未提交改动携带（carryChanges）补丁保真契约（强制）」。
+
+9. **隔离检出自动共享源仓 node_modules 依赖软链验证（2026-09-14 收口）**：
+   - 运行 `npx vitest run src/main/worktree/WorktreeService.test.ts`，全量 18 项测试（含新增 5 项共享依赖软链用例）全部通过（18/18 PASS）；
+   - 验证了 lockfile 一致自动建链与 cleanup 摘链目标完好、lockfile 漂移安全跳过、多 package 根独立比对、真实目录防覆盖与 ensureAlive 重建恢复；
+   - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】沉淀「隔离检出共享依赖软链契约与 npm install 穿透写红线（强制）」。
 ---
 
 > [← 返回功能索引](../index.md)
