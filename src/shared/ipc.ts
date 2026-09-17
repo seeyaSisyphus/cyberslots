@@ -295,6 +295,7 @@ export const IPC = {
   webErrorReport: 'web:error-report',
   webPopToggle: 'web:pop-toggle',
   webPopupPin: 'web:popup-pin',
+  webPopupFocus: 'web:popup-focus',
   webTrustCert: 'web:trust-cert',
   webClearData: 'web:clear-data',
   webClearAllData: 'web:clear-all-data',
@@ -1507,6 +1508,8 @@ export interface CyberSlotsApi {
   webPopToggle(sessionId: string, title?: string): Promise<void>;
   /** 弹出窗置顶 pin 切换（V1.5；内存态存 BrowserWindow 实例，默认关、关窗即丢）。返回切换后的置顶态。 */
   webPopupPin(sessionId: string): Promise<boolean>;
+  /** 把弹出的独立窗口唤回前台（最小化的先恢复；未弹出/窗口已销毁静默 no-op）。 */
+  webPopupFocus(sessionId: string): Promise<void>;
   /** 证书错误页「信任此站点」：host+fingerprint 写入白名单并重载。 */
   webTrustCert(sessionId: string): Promise<void>;
   /** 清理本工程 partition 数据（keepCookies=true 保留登录态）。 */

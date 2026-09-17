@@ -156,4 +156,24 @@
 - **本地文件页应用滚动条同源（`applyLocalFileScrollbar`）**：`file:` 本地页在 `dom-ready` 逐文档注入 `@shared/appScrollbar` 真源样式（含页面明度自适应墨色），`cssOrigin:'user'` 保证作者自写滚动条样式优先；http(s) 站点不注入。详见 [04-98-subtle-scrollbars-parity.md](04-98-subtle-scrollbars-parity.md)。
 - **地址栏行为不变**：用户主动输入 `file://` 同样过闸，命中时给同一错误占位文案（不再是静默打开裸文本）。
 
+## 本对话新增 / 完善的内置浏览器能力（弹出窗「激活窗口」唤回前台与落位校验加固 · 顶部自绘手柄可达硬契约，2026-09-17）
+
+用户在实际使用内置浏览器弹出窗口时反馈两项核心体验与可用性阻断：① 弹出的独立窗口在开窗过多被掩盖或最小化后，无法在主界面快速找回；② 点击弹出时偶尔顶边弹到视窗外，导致整条自绘拖拽条与系统控制钮悬空，窗口彻底无法移动或关闭。经复现排查，二者分别属于**交互闭环功能设计遗漏**与**无边框窗口几何落位校验缺陷**。全面实施「**弹出窗双向激活与拖拽手柄可达硬契约**」收口并对齐主窗口：
+
+- **弹出占位态「激活窗口」按钮闭环（`src/renderer/src/components/WebBrowserPanel.tsx` / `src/main/webbrowser/WebBrowserService.ts` / `src/shared/ipc.ts` / `src/preload/index.ts`）**：
+  - **设计遗漏补齐**：弹出模式下主窗网页面板进入占位态；此前仅提供单一线框「回嵌到面板」按钮（强制关闭独立窗口并拉回主窗），缺少保持弹出态同时唤醒窗口的通路。
+  - **三段唤起时序（`bringToFront`）**：主进程 `WebBrowserService.ts` 新增 `popupFocus(sessionId)`：按 `show()`（补隐藏态）→ `restore()`（补最小化态）→ `focus()`（抢焦点）顺序安全执行唤起；顺带将 `focusMainWindow()` 抽取为通用的 `bringToFront(win)` 私有逻辑，主窗与弹出窗同源复用；通过新增 `IPC.webPopupFocus`（`web:popup-focus`）派发，未弹出或窗口已销毁时静默 no-op。
+  - **视觉层级与排版**：占位区重塑为双按钮流，左侧呈现金色实色主按钮「激活窗口」（`rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white`，内置 12px `BringToFront` 语义图标），右侧保留线框次按钮「回嵌到面板」（`border border-line text-ink-soft`），主次分明；中英双语对齐 `webPopFocus`（"激活窗口" / "Activate window"，沿用 computer-use 前台模式既有术语），仅在 `popped` 态呈现。
+- **屏幕外落位校验致命漏洞根治（新增纯几何真源 `src/main/windowPlacement.ts` 与 `src/main/webbrowser/popupPlacement.ts`）**：
+  - **根因分析**：旧实现 `clampRectToScreen` 仅做「窗口矩形与任一显示器 workArea 有 ≥100×100 交集」的松散可见性校验；弹出窗为 `titleBarStyle: 'hidden'` 无边框窗，**唯一拖拽手柄与原生控制三键都在顶部 36px 自绘页签条内**。当保存的 `y` 为负（外接屏拔除、多屏拓扑重排、拖动越过顶边）时，即便 `y = -400`，由于 800 高的窗口底部仍有 400px 与屏幕重叠，旧校验直接放行并原样复用负坐标，导致顶部整条手柄被丢到屏幕上方，用户再也无法用鼠标拖回。
+  - **「顶部条带可抓取」硬契约（`topStripGrabbable`）**：抽离纯几何模块，量**顶部条带（x, y, width, stripHeight）**与工作区的重叠几何：要求横向重叠 ≥ 100px（`TOP_STRIP_GRAB_MIN_WIDTH`）且整条高度完整在工作区内，手柄才算可抓；不满足时通过 `ensureTopStripVisible` 将窗口整体滑回交集最大的工作区（尺寸先封顶到工作区，再将 x/y 夹进可行区间）；
+  - **用户意图尊重**：合法摆放（含跨屏与底部出屏）一律原样保留（不无谓搬动用户既有窗口）；完全出屏时回落主显示器；无保存位置时默认在主屏工作区居中，消除小屏幕上 1120×800 默认尺寸被系统居中到负 y 的边界风险。
+  - **真源常数去漂移**：页签条高度 `POPUP_TABSTRIP_H = 36` 提至 `popupPlacement.ts` 导出，`WebBrowserService.ts` 顶栏主题与 WCO 高度直接复用该常数，杜绝几何判据与自绘顶栏高度脱节。
+- **主窗口同病同治（`src/main/windowState.ts`）**：
+  - 排查确认主窗口同为 `titleBarStyle: 'hidden'` + 40px `.drag` 标题条，原 `resolveInitialWindowBounds` 存在一模一样的「任意交集即放行」缺陷；全面接入 `ensureTopStripVisible(..., TITLEBAR_HEIGHT=40)`，实现主窗与弹出窗一套几何公理守护。
+- **自动化测试与双重探针验证**：
+  - **单测全矩阵（28 项全绿）**：纯几何单测 `src/main/windowPlacement.test.ts`（19 项）覆盖可抓阈值边界、负 y 拉回、下方/侧向出屏、跨屏保留、拔屏回主屏等完整分支；弹出窗适配单测 `src/main/webbrowser/popupPlacement.test.ts`（9 项）锁定 36px 契约与小屏居中封顶；渲染层测试 `src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx`（4 项）断言双按钮交互与 IPC 派发；
+  - **真实窗口探针**：`scripts/probe-window-placement.mjs`（8/8 PASS）实测主窗与弹出窗负 y 真实纠偏；`scripts/probe-popup-focus.mjs`（6/6 PASS）实测最小化与隐藏后真机获得焦点；
+  - **像素探针**：`scripts/probe-popup-focus-ui.mjs`（10/10 PASS）在真实编译产物 CSS 下确认暗亮两套主题图标与文字墨迹中心残差 ≤ 0.60px（满足 ≤1px 契约），按钮无换行无溢出。
+
 [→ 返回总览](../index.md)

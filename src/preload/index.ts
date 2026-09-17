@@ -314,6 +314,7 @@ const api: CyberSlotsApi = {
   webErrorReport: (sessionId) => ipcRenderer.invoke(IPC.webErrorReport, { sessionId }),
   webPopToggle: (sessionId, title) => ipcRenderer.invoke(IPC.webPopToggle, { sessionId, title }),
   webPopupPin: (sessionId) => ipcRenderer.invoke(IPC.webPopupPin, { sessionId }),
+  webPopupFocus: (sessionId) => ipcRenderer.invoke(IPC.webPopupFocus, { sessionId }),
   webTrustCert: (sessionId) => ipcRenderer.invoke(IPC.webTrustCert, { sessionId }),
   webClearData: (sessionId, keepCookies) => ipcRenderer.invoke(IPC.webClearData, { sessionId, keepCookies }),
   webClearAllData: (req) => ipcRenderer.invoke(IPC.webClearAllData, req),

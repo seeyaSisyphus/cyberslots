@@ -13,7 +13,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 
 import {
-  ArrowLeft, ArrowRight, Bookmark, Bot, Check, ChevronDown, ChevronUp, Circle, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
+  ArrowLeft, ArrowRight, Bookmark, Bot, BringToFront, Check, ChevronDown, ChevronUp, Circle, Expand, ExternalLink, Globe, MoreHorizontal, PanelBottom,
   PenLine, Plus, RotateCw, Search, Send, ShieldAlert, Shrink, Snowflake, Star, Trash2, TriangleAlert, X,
 } from 'lucide-react';
 import { Tip } from './Tip';
@@ -937,12 +937,22 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       ) : popped ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2.5 px-6 text-center text-ink-faint">
           <div className="text-[12.5px]">{tabs.length > 1 ? t('webPoppedHintTabs', { n: tabs.length }) : t('webPoppedHint')}</div>
-          <button
-            className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            onClick={onPopToggle}
-          >
-            {t('webPopIn')}
-          </button>
+          <div className="flex items-center gap-2">
+            {/* 激活窗口：开窗太多或已被最小化时一键唤回前台（主进程 show/restore + focus）。 */}
+            <button
+              className="flex items-center gap-1.5 rounded-md bg-accent px-2.5 py-1 text-[12px] font-medium text-white transition hover:opacity-90"
+              onClick={() => void window.cyberslots.webPopupFocus(sessionId).catch(() => undefined)}
+            >
+              <BringToFront size={12} />
+              {t('webPopFocus')}
+            </button>
+            <button
+              className="rounded-md border border-line px-2.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              onClick={onPopToggle}
+            >
+              {t('webPopIn')}
+            </button>
+          </div>
         </div>
       ) : (
         // boxRef 必须挂在真正撑满剩余高度的 flex item 上：若外层是普通 block，

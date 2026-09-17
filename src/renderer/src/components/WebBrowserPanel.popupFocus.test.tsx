@@ -1,0 +1,154 @@
+// @vitest-environment jsdom
+/**
+ * WebBrowserPanel 弹出占位态「激活窗口」契约（V1.5 §3.3）。
+ *
+ * 页面弹出到独立窗口后，面板只显示占位提示；用户常把它最小化 / 埋在几十个窗口后面，
+ * 唯一确定性的找回入口就是这里的「激活窗口」按钮 —— 它必须：
+ *   1. 只在弹出态出现（内嵌态没有任何窗口可激活）；
+ *   2. 点击后调 webPopupFocus（不是回嵌、不是重新弹出）；
+ *   3. 与「回嵌到面板」并存但不互相顶替（激活 ≠ 回嵌）。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { AppSettings, SessionMeta } from '@shared/types';
+import type { WebViewState } from '@shared/webBrowser';
+import { translate } from '../i18n';
+import { useChatStore } from '../store/chatStore';
+import WebBrowserPanel from './WebBrowserPanel';
+
+class FakeResizeObserver {
+  observe(): void {}
+  unobserve(): void {}
+  disconnect(): void {}
+}
+
+const SID = 's-web';
+
+const meta: SessionMeta = {
+  id: SID,
+  engine: 'kimi',
+  title: '网页会话',
+  cwd: 'C:\\proj',
+  chatMode: 'work',
+  modelId: 'default',
+  permissionMode: 'default',
+  planMode: false,
+  status: 'idle',
+  createdAt: 0,
+  updatedAt: 0,
+  pinned: false,
+};
+
+/** 弹出态视图快照（主进程 webEvent 的渲染层投影）。 */
+const POPPED_VIEW: WebViewState = {
+  sessionId: SID,
+  status: 'ready',
+  url: 'http://127.0.0.1:5173/',
+  title: 'dev',
+  canBack: false,
+  canForward: false,
+  annotating: false,
+  recording: { active: false, paused: false, stepCount: 0 },
+  consoleErrorCount: 0,
+  netErrorCount: 0,
+  narrowViewport: false,
+  viewportPreset: 'adaptive',
+  visible: false,
+  popped: true,
+  ownership: 'local',
+  annotateSupported: true,
+  tabs: [{ id: 'tab-1', title: 'dev', url: 'http://127.0.0.1:5173/', frozen: false, owner: 'user', sessionId: SID }],
+  activeTabId: 'tab-1',
+  tabLimit: 8,
+  devtoolsOpen: false,
+  devtoolsMode: 'detach',
+};
+
+const roots: Root[] = [];
+const mockFocus = vi.fn(async () => undefined);
+const mockPopToggle = vi.fn(async () => undefined);
+
+function buttonByText(text: string): HTMLButtonElement | undefined {
+  return [...document.querySelectorAll('button')].find((b) => b.textContent?.trim() === text);
+}
+
+async function mount(popped: boolean): Promise<void> {
+  await act(async () => {
+    useChatStore.setState({
+      settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,
+      webViews: { [SID]: { ...POPPED_VIEW, popped } },
+      rightPanels: { [SID]: { open: false, activeTab: 'web' } },
+    });
+  });
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  roots.push(root);
+  await act(async () => {
+    root.render(<WebBrowserPanel sessionId={SID} meta={meta} width={420} />);
+  });
+}
+
+beforeEach(() => {
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+  window.cyberslots = {
+    ...window.cyberslots,
+    webPopupFocus: mockFocus,
+    webPopToggle: mockPopToggle,
+    webRecordSnapshot: vi.fn(async () => ({ sessionId: SID, tabId: 'tab-1', steps: [], active: false, paused: false, startedAt: 0 })),
+    webChromeHistory: vi.fn(async () => []),
+    webBookmarkList: vi.fn(async () => []),
+    webDebugWatch: vi.fn(async () => undefined),
+    webSetBounds: vi.fn(async () => undefined),
+  } as unknown as typeof window.cyberslots;
+});
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) {
+    await act(async () => {
+      root.unmount();
+    });
+  }
+  document.body.innerHTML = '';
+  mockFocus.mockClear();
+  mockPopToggle.mockClear();
+  vi.unstubAllGlobals();
+  useChatStore.setState({ webViews: {}, rightPanels: {} });
+});
+
+describe('WebBrowserPanel 弹出态「激活窗口」', () => {
+  const focusLabel = translate('webPopFocus');
+  const popInLabel = translate('webPopIn');
+
+  it('弹出态渲染激活窗口 + 回嵌到面板两个按钮', async () => {
+    await mount(true);
+    expect(buttonByText(focusLabel)).toBeTruthy();
+    expect(buttonByText(popInLabel)).toBeTruthy();
+  });
+
+  it('点「激活窗口」调 webPopupFocus，且不触发回嵌', async () => {
+    await mount(true);
+    const btn = buttonByText(focusLabel);
+    await act(async () => {
+      btn?.click();
+    });
+    expect(mockFocus).toHaveBeenCalledWith(SID);
+    expect(mockPopToggle).not.toHaveBeenCalled();
+  });
+
+  it('点「回嵌到面板」仍走 webPopToggle（两个动作互不顶替）', async () => {
+    await mount(true);
+    await act(async () => {
+      buttonByText(popInLabel)?.click();
+    });
+    expect(mockPopToggle).toHaveBeenCalledTimes(1);
+    expect(mockFocus).not.toHaveBeenCalled();
+  });
+
+  it('内嵌态不渲染激活窗口按钮（没有独立窗口可激活）', async () => {
+    await mount(false);
+    expect(buttonByText(focusLabel)).toBeUndefined();
+  });
+});

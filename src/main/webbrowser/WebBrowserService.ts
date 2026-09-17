@@ -39,6 +39,7 @@ import {
   FILE_NAV_BLOCKED_ERROR_CODE, fileNavBlockedReason, fileNavExt, isBlockedFileNavigation,
 } from './fileNavGuard';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
+import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popupPlacement';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
@@ -174,8 +175,6 @@ const REC_FLUSH_DRAIN_MS = 600;
 const STREAM_BODY_MAX = 2 * 1024 * 1024;
 /** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
 const DEBUGGER_BOUND = new WeakSet<Electron.Debugger>();
-/** 弹出窗页签条（tab strip）高度（DIP）：位于最顶层，右侧避让 titleBarOverlay 控制钮区。 */
-const POPUP_TABSTRIP_H = 36;
 /** 弹出窗自绘工具条（chrome toolbar）高度（DIP）：位于页签条下方，包含前进后退刷新与胶囊地址栏。 */
 const POPUP_TOOLBAR_H = 38;
 /** chrome 总高 = 页签条 + 工具条：popup 内 WebContentsView 铺在这条线以下。 */
@@ -1023,6 +1022,12 @@ export class WebBrowserService {
     }
   }
 
+  /** 显示器快照（落位纯函数用；每次现取，热插拔后立即生效）。 */
+  private displaySnapshot(): PopupDisplay[] {
+    const primaryId = screen.getPrimaryDisplay().id;
+    return screen.getAllDisplays().map((d) => ({ workArea: d.workArea, primary: d.id === primaryId }));
+  }
+
   /** popup 客窗窗口参数：同 partition session + 沙箱 preload（密码捕获同 SSO 旧分支），
    *  尺寸按决策并 clamp 到最近显示器工作区。 */
   private popupWindowOptions(g: WebGroup, d: Extract<WindowOpenDecision, { kind: 'allow-popup' }>): Electron.BrowserWindowConstructorOptions {
@@ -1279,13 +1284,27 @@ export class WebBrowserService {
     return next;
   }
 
-  /** 把主窗唤回前台：popup 回嵌 / 发送报错确认框需要用户在主窗操作。 */
-  private focusMainWindow(): void {
-    const win = this.win;
-    if (!win || win.isDestroyed()) return;
+  /** 把窗口唤回前台：隐藏先 show、最小化先 restore，再 focus。 */
+  private bringToFront(win: BrowserWindow): void {
+    if (win.isDestroyed()) return;
     if (!win.isVisible()) win.show();
     if (win.isMinimized()) win.restore();
     win.focus();
+  }
+
+  /** 把主窗唤回前台：popup 回嵌 / 发送报错确认框需要用户在主窗操作。 */
+  private focusMainWindow(): void {
+    if (this.win) this.bringToFront(this.win);
+  }
+
+  /** 弹出窗「激活窗口」（V1.5 §3.3）：把独立窗口唤回前台 —— 开窗太多或已被
+   *  最小化时，主窗面板给一个确定性的找回入口，不必去任务栏翻。
+   *  未弹出 / 窗口已销毁静默 no-op（按钮侧靠 popped 禁用，这里兜底）。 */
+  popupFocus(sessionId: string): void {
+    const popup = this.groups.get(sessionId)?.popup;
+    if (!popup || popup.isDestroyed()) return;
+    this.bringToFront(popup);
+    log.info('web.pop', 'popup brought to front', { sessionId });
   }
 
   /** 激活主窗并定位到指定会话（popup 顶部会话微胶囊点击）。 */
@@ -1321,15 +1340,16 @@ export class WebBrowserService {
     const tab = this.activeTab(g);
     const view = tab.view;
     if (g.popped || !view || !this.win || this.win.isDestroyed()) return;
-    // 位置记忆 + 屏幕外校验（§3.3：外接显示器拔掉后不可见 → 回默认尺寸系统摆放）
-    const saved = this.cfg().popupBounds;
-    const clamped = saved ? clampRectToScreen(saved) : null;
+    // 位置记忆 + 落位（§3.3）：返回矩形恒完整落在某块显示器工作区内 —— 顶部自绘
+    // 页签条是 titleBarStyle:'hidden' 下唯一的拖拽手柄，顶边出屏 = 窗口再也挪不动
+    // （2026-09-17 用户实测：保存位置 y 为负时旧校验判「可见」原样复用，顶部悬空）。
+    const placed = resolvePopupBounds(this.cfg().popupBounds, this.displaySnapshot());
     // chrome 工具条页参数：语言/主题取设置快照（chrome 页内置小字典，不走渲染层 i18n）
     const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
     const mode = resolveMode(this.settings.get().themeMode);
     const chrome = chromeFor({ mode });
     const popup = new BrowserWindow({
-      ...(clamped ?? { width: 1120, height: 800 }),
+      ...placed,
       autoHideMenuBar: true,
       backgroundColor: chrome.bg,
       icon: appIconPath(),
@@ -3317,17 +3337,6 @@ function safeHost(url: string): string {
   try { return new URL(url).hostname; } catch { return ''; }
 }
 
-/** 弹出位置屏幕外校验（§3.3）：与任一显示器 workArea 交集 ≥100×100 才算可见，否则 null（回默认摆放）。 */
-function clampRectToScreen(b: { x: number; y: number; width: number; height: number }): Electron.Rectangle | null {
-  const visible = screen.getAllDisplays().some((d) => {
-    const w = d.workArea;
-    const ox = Math.max(0, Math.min(b.x + b.width, w.x + w.width) - Math.max(b.x, w.x));
-    const oy = Math.max(0, Math.min(b.y + b.height, w.y + w.height) - Math.max(b.y, w.y));
-    return ox >= 100 && oy >= 100;
-  });
-  return visible ? { x: b.x, y: b.y, width: b.width, height: b.height } : null;
-}
-
 /** IPC 注册（main/ipc.ts 在 registerIpc 内调用；cwdOf 来自 SessionManager）。 */
 export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: string) => string): void {
   ipcMain.handle(IPC.webOpen, (_e, a: { sessionId: string; url?: string }) =>
@@ -3371,6 +3380,7 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webErrorReport, (_e, a: { sessionId: string }) => service.errorReport(a.sessionId));
   ipcMain.handle(IPC.webPopToggle, (_e, a: { sessionId: string; title?: string }) => service.popToggle(a.sessionId, a.title));
   ipcMain.handle(IPC.webPopupPin, (_e, a: { sessionId: string }) => service.popupPin(a.sessionId));
+  ipcMain.handle(IPC.webPopupFocus, (_e, a: { sessionId: string }) => service.popupFocus(a.sessionId));
   ipcMain.handle(IPC.webFocusSession, (_e, a: { sessionId: string }) => service.focusSession(a.sessionId));
   ipcMain.handle(IPC.webTrustCert, (_e, a: { sessionId: string }) => service.trustCert(a.sessionId));
   ipcMain.handle(IPC.webClearData, (_e, a: { sessionId: string; keepCookies: boolean }) =>

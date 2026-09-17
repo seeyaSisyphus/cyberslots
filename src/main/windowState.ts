@@ -12,6 +12,8 @@ import { app, BrowserWindow, screen, type Input } from 'electron';
 import type { WindowBounds } from '@shared/types';
 import type { SettingsStore } from './config/settings';
 import { log } from './log/logger';
+import { TITLEBAR_HEIGHT } from './windowTheme';
+import { ensureTopStripVisible } from './windowPlacement';
 
 export const MIN_WINDOW_WIDTH = 400;
 export const MIN_WINDOW_HEIGHT = 300;
@@ -31,13 +33,15 @@ export function resolveInitialWindowBounds(saved: WindowBounds | undefined): Win
   };
   if (!saved || saved.width < MIN_WINDOW_WIDTH || saved.height < MIN_WINDOW_HEIGHT) return fallback;
   if (saved.x === undefined || saved.y === undefined) return saved;
-  const x2 = saved.x + saved.width;
-  const y2 = saved.y + saved.height;
-  const visible = screen.getAllDisplays().some((d) => {
-    const a = d.workArea;
-    return saved.x! < a.x + a.width && x2 > a.x && saved.y! < a.y + a.height && y2 > a.y;
-  });
-  return visible ? saved : fallback;
+  // 判据 = 顶部自绘标题条（`.drag`，TITLEBAR_HEIGHT，titleBarStyle:'hidden' 下唯一手柄）
+  // 可抓，而非「窗口矩形与任一屏有任意交集」—— 后者在 y 为负时仍判「可见」原样复用，
+  // 顶部整条手柄悬空，窗口再也挪不动（2026-09-17 用户实测；弹出窗同病同治）。
+  const fixed = ensureTopStripVisible(
+    { x: saved.x, y: saved.y, width: saved.width, height: saved.height },
+    screen.getAllDisplays().map((d) => ({ workArea: d.workArea, primary: d.id === primary.id })),
+    { stripHeight: TITLEBAR_HEIGHT, minWidth: MIN_WINDOW_WIDTH, minHeight: MIN_WINDOW_HEIGHT },
+  );
+  return { x: Math.round(fixed.x), y: Math.round(fixed.y), width: Math.round(fixed.width), height: Math.round(fixed.height) };
 }
 
 /** 把 bounds 附加到 BrowserWindow 配置（位置由 Electron 自行决定时省略 x/y）。 */
