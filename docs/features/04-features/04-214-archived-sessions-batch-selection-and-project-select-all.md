@@ -49,9 +49,12 @@
 
 ### 3.3 卡片触控优化与手势严格互斥
 
-1. **整卡点击大触控热区**：
+1. **整卡点击大触控热区与列表选择态单一真源（Selection SSOT）**：
    - 开启批量选择模式后，桌面端与移动端卡片左侧平滑滑入复选框；
-   - 点击整张卡片任意非按钮区域均直接触发选中切换（`onToggleSelect`），卡片选中时呈现微金半透明高光底色（`bg-accent/8 border-accent/35`），交互舒展且无需精确瞄准小圆点；
+   - 点击整张卡片任意非按钮区域均直接触发选中切换（`onToggleSelect`）；
+   - 严格遵照 `AGENTS.md` 第 149 条规范，**彻底移除卡片选中态的金色外框（`border-accent/35`）与高亮底色（`bg-accent/10` / `color-mix`）**，卡片本体恒定保持中性底板与 `border-transparent`；
+   - 彻底根除相邻两行同时选中时 1px 边框叠加变成 2px 粗边及圆角拼接凹痕缺陷，彻底杜绝多选或全选时整屏刺眼金黄的视觉过载；
+   - 选中状态完全且唯一由左侧专属的圆形复选框（`SelectionCircle` / `SelectionRadiobox`：未选为纤细圆环、全选为金色实底白色对号）作为单一权威真源（SSOT）清晰表达；
 2. **移动端滑动手势硬拦截（Gesture Guard）**：
    - `ArchivePage.tsx` 的 `ArchivedCard` 在 `onTouchStart` 中前置守卫：
      ```ts
@@ -89,15 +92,15 @@
 
 | 文件路径 | 变更性质 | 变更内容概要 |
 |---|---|---|
-| `src/renderer/src/components/ArchivedView.tsx` | 桌面端视图 | 增加 `batchMode` 批量多选模式、`SelectionCircle` 圆形三态多选框、项目级全选、批量还原与删除二次确认 |
+| `src/renderer/src/components/ArchivedView.tsx` | 桌面端视图 | 增加 `batchMode` 批量多选模式、`SelectionCircle` 圆形三态多选框、项目级全选、批量还原与删除二次确认；收口移除选中行金色外框与金底（契约 149） |
 | `src/renderer/src/components/ArchivedView.test.tsx` | 桌面测试 | 补充桌面端批量多选模式、项目组全选与批量删除二次确认的单元测试 |
 | `src/renderer/src/i18n/domains/shell.ts` | 桌面国际化 | 增加批量选择、全选、批量还原、批量删除等中英文词条 |
-| `mobile/src/pages/ArchivePage.tsx` | 移动端页面 | 增加 `selectionMode` 批量多选模式、`SelectionRadiobox` 组件、项目组头联动勾选、手势拦截、吸底操作栏与返回键拦截 |
+| `mobile/src/pages/ArchivePage.tsx` | 移动端页面 | 增加 `selectionMode` 批量多选模式、`SelectionRadiobox` 组件、项目组头联动勾选、手势拦截、吸底操作栏与返回键拦截；收口移除选中卡片金色外框与金底（契约 149） |
 | `mobile/src/pages/ArchivePage.test.tsx` | 移动端测试 | 补充移动端批量多选模式、项目组全选与批量删除二次确认的单元测试 |
 | `mobile/src/i18n/types.ts` | 移动国际化 | 增加移动端批量管理中英文词条类型定义 |
 | `mobile/src/i18n/zh.ts` | 移动中文 | 补充移动端批量管理中文翻译 |
 | `mobile/src/i18n/en.ts` | 移动英文 | 补充移动端批量管理英文翻译 |
-| `AGENTS.md` | 规范沉淀 | 沉淀第 140 条「双端已归档会话批量多选与按项目全选交互契约（强制）」 |
+| `AGENTS.md` | 规范沉淀 | 沉淀第 142 条「双端已归档会话批量多选与按项目全选交互契约」与第 149 条「列表选择态指示单一真源与去彩色行底契约（强制）」 |
 
 ---
 

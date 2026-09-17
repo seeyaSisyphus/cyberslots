@@ -32,7 +32,7 @@ LLM 输出流速率（t/s）与耗时口径契约：模型生成速率（单回�
 定时任务中断恢复卡与执行中目标集动态对账契约：定时任务程序退出中断自愈（interrupted: true）必须在桌面总控台与移动端定时任务抽屉顶部挂载常驻恢复卡（InterruptedCronCard，展示任务名、已完成进度、点击查看详情与一键继续剩余目标），继续运行严格以未完成项生成全新 run 并自动消费原中断卡，暂缓仅当次运行期有效防遗漏；执行中编辑任务仅动态对账目标集（新目标追加 pending 串并行即时捞起、移除 pending 标记 canceled，去重双重比对当前与源会话 ID），Prompt 与执行策略严格维持起跑快照隔离；执行中严禁重复触发立即运行并升级删除二段武装确认。
 桌面端变更 Diff 两栏视图对齐与滚动同步及批注等高契约（强制）：桌面端 DiffView 支持单栏（inline）、左右（side）与上下（stack）三档布局切换并持久化记忆；两栏模式下两侧必须保持纵向滚动实时同步（互锁防死循环）、横向滚动各自独立；行级排布通过 alignRows 配对保证逐行等高，对侧缺失行必须渲染斜纹占位行（.diff-filler）；行批注仅挂载在改后侧，改前侧必须渲染等高不可见副本占位，杜绝批注块展开导致两栏代码基线错位。
 桌面端代码预览变更概览条短文件尺度映射契约（强制）：桌面端文件预览（FilePreview）右侧 DiffOverview 变更概览条按整文件行数等比映射变更标记时，每行映射步长（step）必须严格以单行编辑器行高（20px）为上限封顶（Math.min(height / total, 20)）；文档不足一屏时退化为 1:1 映射（minimap 语义），严禁在极端短文件（1~2 行）下无界放大导致单行修改占据半屏或全屏。
-Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必须通过 CLAUDE_CODE_ENABLE_TODO_TOOLS=1 环境变量兜底确保 Opus/Sonnet/Fable 等新模型下 Task* 任务清单工具族完整恢复以保障计划面板可用；CLAUDE_CODE_SUBAGENT_MODEL 覆盖警告必须加挂版本门控（>=2.1.251 降级为默认、逐角色配置优先，严禁误报覆盖冲突）；mcp_server_errors 必须与 mcp_servers failed 合并消费向用户透出配置无效被跳过的 MCP 服务；切模型或 spawn 时必须主动复位/同步 appliedEffort 记账，杜绝 CLI 按模型持久化 effort 引发的档位静默漂移。
+Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必须通过 CLAUDE_CODE_ENABLE_TODO_TOOLS=1 环境变量兜底确保 Opus/Sonnet/Fable 等新模型下 Task* 任务清单工具族完整恢复以保障计划面板可用；CLAUDE_CODE_SUBAGENT_MODEL 覆盖警告必须加挂版本门控（>=2.1.251 降级为默认、逐角色配置优先，严禁误报覆盖冲突）；mcp_server_errors 必须与 mcp_servers failed 合并消费向用户透出配置无效被跳过的 MCP 服务；切模型或 spawn 时必须主动复位/同步 appliedEffort 记账，杜绝 CLI 按模型持久化 effort 引发的档位静默漂移；--effort 启动旗标必须钳位至 high 防旧版 CLI 抛错崩溃，由首回合 /effort 热切回执核对可用值域自动降级；spawn 必须携带 --allow-dangerously-skip-permissions 确保运行期 bypassPermissions 免审可达；set_permission_mode 被拒时必须回滚界面档位并公告原因，杜绝静默假生效。
 
 ## 常用命令
 
@@ -40,6 +40,7 @@ Claude Code CLI 协议演进与适配状态机契约（强制）：适配层必�
 - 类型检查（改完代码必跑）：`npm run typecheck`（= node + web 双配置）
 - 构建 / 打包：`npm run build` / `npm run dist`
 - OS 图标重新生成：`node scripts/gen-icon.mjs` → 产出 `resources/icon.png`
+- 移动端 PWA 双端全量部署（LAN + WAN 对齐）：`npm run deploy:all`（自动检测依赖自愈、本地局域网免重启热生效与云端 VPS 原子部署对账）
 
 ## Antigravity 引擎冻结（强制）
 
@@ -484,7 +485,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 145. **子代理委派交由模型自主与 Capability 开关三原则契约（强制）**：Swarm 等子代理能力只保留引擎原生协议面（如 kimi KAP `agent_config.swarm_mode`，会话级显式控制），严禁再引入全局提示词前缀或"软引导"开关向发送正文注入委派指令（污染引擎消息历史且与现代模型自主性冗余）；无原生面的引擎不渲染该类控件，子代理派发交由模型按任务自主决策，需要委派偏好时走核心 prompt / 子代理角色配置表达。
 
-146. **Codex 原生协作 Plan 模式与正文启发式门禁契约（强制）**：Codex 计划模式必须通过 turn/start 原生 `collaborationMode`（mode: plan/default，effort 随 settings 下发）开启通道，并由原生 Plan item（`item/completed`）权威全文触发 `plan.document`；严禁依赖文本长度等前端启发式（`looksLikePlanDoc` 对 codex 必须保持关闭）把普通长回复误提升为 PlanDoc 卡片；协作模式属线程 sticky 状态，退出 Plan 模式必须显式下发 `mode: default` 复位线程。
+146. **Codex 原生协作 Plan 模式与正文启发式门禁契约（强制）**：Codex 计划模式必须通过 turn/start 原生 `collaborationMode`（mode: plan/default，effort 随 settings 下发）开启通道，并由原生 Plan item（`item/completed`）权威全文触发 `plan.document`；严禁依赖文本长度等前端启发式（`looksLikePlanDoc` 对 codex 必须保持关闭）把普通长回复误提升为 PlanDoc 卡片；协作模式属线程 sticky 状态，退出 Plan 模式必须显式下发 mode: default 复位线程；settings 必须采用 snake_case（`reasoning_effort`、`developer_instructions`）对齐 Rust 反序列化结构。
 
 147. **HTML 代码块沙箱预览与双端同策契约（强制）**：聊天 ```` ```html ```` 围栏的实时预览必须走 `src/shared/htmlPreview.ts` 单一真源（三态分类 + CSP 生成 + 片段脚手架），桌面经 `cs-preview://` 自定义协议以**响应头 CSP** 承载、手机经 `iframe srcdoc` + 文档内 meta CSP 承载，两端策略串逐字一致；iframe 恒 `sandbox="allow-scripts"`，永不加 `allow-same-origin`（亦不放 popups/forms/modals/downloads/top-navigation），不向预览帧注入任何主进程桥，量高消息必须双闸校验（`event.source === iframe.contentWindow` + `data.source === 'cs-preview'`）；流式期 `script-src` 恒 `'nonce-…'` 只放行量高 runtime、作者脚本一律不执行，收尾才切 `'unsafe-inline'` 且该分支绝不带 nonce；外部资源默认全禁、放开也只追加 `https:`，`eval` 恒 false 并由主进程强制裁决。
 
@@ -496,8 +497,11 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 151. **页面操作录制采集与人机区分契约（强制）**：录制与批注共用同一注入层但**行为相反**——批注靠拦截页面交互工作（crosshair + `preventDefault`），录制**必须零干扰**（不拦 contextmenu、不 preventDefault）；注入层激活守卫**必须同时比对模式**（仅判 `on === active` 会让「批注激活时切录制」静默失效且假报成功）；**原始事件流严禁外传**，`mousemove`/逐字符 `input`/`scroll` 必须在页面侧丢弃、逐字符输入按 `blur`/`Enter`/600ms 封口合并为一步 `fill` 取最终值；敏感字段（`type=password|hidden`、`autocomplete` 前缀 `cc-*|one-time-code`、`inputmode=numeric|tel`、字段名含密码/验证码/银行卡/身份证语义）的值**必须在采集时刻就地剥离**（值不进内存、产物为 `<redacted>`），严禁依赖发送闸 `gateWebSend` 事后补救（它管不了落盘与入上下文）；人机区分**只能在主进程按单条 CDP 命令打标**（页面侧 `isTrusted` 实测恒为 `true`，且不可用工具级 `ActingLedger` 窗口以免吞掉用户手动步骤），并承认事后删除误录步骤是设计的一部分、不追求精确过滤；录制**不得在切 tab 时取消**（取消 = 丢数据，只卸监听暂停捕获），跨导航必须重挂并回灌计数/计时/暂停态；录制产物消息必须整块包裹为 `<browser-recording>` 不可信数据块（元素文本/标题/URL/表单值均攻击者可控）；全分辨率裁图仅交付时生成，未交付中转区按登记回收、已交付永久保留。录制收口必须**先收口在途聚合再翻转标志**（`fill` 600ms 封口窗、单击 240ms 双击窗、`pagehide` 三条链都要收；主进程权威标志的翻转放在 evaluate 之后并留采信窗；`recordClear` 先停录再清清单，否则最后一步整步静默丢失）；步骤清单以主进程**按 tab 持有**为唯一权威——删除 / 排序 / 交付顺序都必须同调主进程、交付返回**全量**清单（`stepIds` 只决定补图范围）、渲染层按 `tabId` 过滤增量并在切 tab 时由快照整体换源，同组同时只允许一个 tab 在录。裁图登记按 tab 分账、**交付确认才脱离登记**（send 与 tochat 两条交付路径同源且同过 `gateWebSend` 脱敏闸），关 tab / 重新起录 / 丢弃 / 组销毁逐 tab 回收未交付目录。
 
-152. **本地文件「打开到浏览器」类型闸门契约（强制）**：只有浏览器能当文档/资源渲染的类型（`html/htm/xhtml`、`svg`、`xml`、`pdf`、图片）才允许进浏览器，md / txt / 代码 / json 等一律回落文件预览面板（工作区外回落资源管理器定位）；判定真源恒为 `@shared/localLinks` 的 `isBrowserDocumentPath` / `isBuiltinBrowserDocumentPath`，渲染层（`linkActions`）与主进程（`fsService.openIn('browser')`、`webbrowser/fileNavGuard`）必须双闸；PDF 不给内置浏览器（WebContentsView 未启用 Chromium PDF 阅读器，导航只会触发下载）。
+152. **本地文件「打开到浏览器」类型闸门契约（强制）**：只有浏览器能当文档/资源渲染的类型（`html/htm/xhtml`、`svg`、`xml`、`pdf`、图片）才允许进浏览器，md / txt / 代码 / json 等一律回落文件预览面板（工作区外回落资源管理器定位）；判定真源恒为 `@shared/localLinks` 的 `isBrowserDocumentPath` / `isBuiltinBrowserDocumentPath`，渲染层（`linkActions`）与主进程（`fsService.openIn('browser')`、`webbrowser/fileNavGuard`）必须双闸；PDF 不给内置浏览器（WebContentsView 未启用 Chromium PDF 阅读器，导航只会触发下载）；本地链接解析（`parseLocalFileHref`）必须保真 `file:` URL 路径身份：空 authority 只剔除 2 个协议斜杠保留 POSIX 根斜杠与 UNC `//host`，严禁正则贪婪剔除导致根斜杠丢失或 UNC 主机被削。
 
 153. **跨文档滚动条真源与手机端非网页 href 禁导航契约（强制）**：任何新增独立文档载体（HTML 预览沙箱、内置浏览器本地文件页等）的滚动条必须复用 `@shared/appScrollbar`（4px 胶囊 + 透明轨道 + 明度自适应墨色，严禁 `scrollbar-width` / `scrollbar-color`），严禁各写一份；移动端 PWA 的 Markdown 链接必须走 `MobileMdLink` 语义 —— 本地文件引用拦下后进预览面板，**非网页 href（相对路径 / 自定义协议 / 空 href）一律不导航**（相对路径会被解析成站点自身 URL 触发整页刷新）。
 154. **子代理转录与增量过程流下发契约（强制，2026-09-17 收口）**：子会话（子代理）事件按 `properties.sessionID` 分发到**独立 listener**，角色登记、`<think>` 分流器等**有状态解析器必须按会话独立持有**，严禁与主会话共用（会导致转录恒空或文本串台）；part 的角色过滤只丢**确知 `user`** 的（未知角色 fail-open，宁可多画不得丢空），子会话终态以引擎自身 idle 信号为准（先冲刷尾段再释放订阅）。转录/过程流文本条目必须**长度封顶（8KB 头 + … + 尾截断）并走尾沿节流（300ms）**下发（`@shared/subagentTranscript` 的 `SUBAGENT_TRANSCRIPT_TEXT_MAX` + `createTailCoalescer`：结构事件与终态 `flush`、卡销毁 `cancel`、`onFlush` 现场读回当前全文），严禁逐 delta 直发全文造成 O(n²) 放大；结构事件须**先 flush 旧尾条再 push 新条目**。增量事件携带的进度行必须是**卡内当前真值**，严禁以空串占位（渲染层浅合并会把卡面实时行冲空）。
+
 155. **自绘标题栏窗口落位校验与拖拽条可达契约（强制）**：所有 `titleBarStyle: 'hidden'` 无边框自绘标题/页签窗口（主窗 40px `.drag` / 弹出窗 36px 页签条）的位置还原与弹出落位，**严禁仅凭整窗与屏幕的粗粒度交集放行**（防止交集落在窗口底部而顶部拖拽手柄与窗口控制三键越界悬空，导致窗口永久失联无法拖动/关闭）；必须通过 `windowPlacement` 严格校验顶部条带可达性（宽 ≥100px 且整条高在工作区内），未通过或显示器拔掉必须收敛滑回交集最大的工作区并封顶尺寸，合法摆放（含跨屏与底部出屏）原样保留；内置浏览器弹出占位态必须配备实色主按钮「激活窗口」（`popupFocus`：show/restore/focus 三连），确保窗口被最小化或遮挡时可一键唤回前台。
+156. **移动端 PWA 双端全量部署与版本对账契约（强制）**：移动端 PWA 发布必须统一通过 `scripts/deploy-all.mjs`（`npm run deploy:all`）执行双端原子化全量部署，严禁单端手工复制或跳过版本对账；构建脚本必须前置执行依赖自愈检查（`.bin/tsc` 缺失自动补齐 `npm install`），本地局域网必须双重同步至开发态与解包运行态并执行免断连热生效，云端 VPS 必须通过临时目录解压、权限属主校准与原子 `mv` 替换，线上必须通过 curl 严格核验 `/version.json` 的 `buildAt` 时间戳强一致性，杜绝多端版本撕裂。
+157. **桌面端树形导轨线几何与双端祖先穿透防断线契约（强制）**：桌面侧栏会话树层级关系采用 `16px` 步长等比缩进（`paddingLeft: 8 + depth * 16px`，`RAIL_STEP = 16`），干线坐标（`15 + (L - 1) * 16px`）与上一层级折叠小箭头中心绝对同轴贯穿；树线采用 `1px` 纤细线宽与 `color-mix(in srgb, var(--ink) 12%, transparent)` 极淡微墨色（保证低调优雅不喧宾夺主），拐弯处以 `rounded-bl-[5px]` 柔和圆角与当前行中线（$y=16\text{px}$）绝对齐平接入；双端树形列表（桌面 `computeTreeRailLines` 与移动端 `computeMobileRailProps`）必须统一维护祖先穿透状态（`pass` / `hasAncestorSibling`）：当深层分支（`depth >= 2`）后续仍存活有更浅层级的兄弟节点时，浅层干线轴（如移动端 `left: 1px`）必须自顶至底无缝贯穿整行，严禁因当前节点升阶导致上级主干线悬空断裂。

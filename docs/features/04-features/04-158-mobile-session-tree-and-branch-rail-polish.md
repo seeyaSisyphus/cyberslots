@@ -161,6 +161,21 @@ const lineColor = 'color-mix(in srgb, var(--ink) 11%, transparent)';
 - 彻底清理原先的 `isEngineSwitch`「引擎 A ⇄ 引擎 B」胶囊渲染逻辑；
 - 子分支卡片左侧头像统一以 32px（`h-8 w-8`）展示其自身的生效引擎图标，标题行专注展示会话名称与折叠状态，排版清晰纯净。
 
+
+### ⑦ 多级子树祖先穿透与断线根治（2026-09-17，功能设计遗漏收口）
+用户在实机使用移动端时截图标注反馈核心痛点：「手机端这个线断开了」——当会话树出现多级结构（根会话 → 一级子分支 A → 二级孙分支 A1 → 一级子分支 B）时，二级孙分支 A1 此前仅在 `left: 18px` 绘制接入线，但在最左侧（`left: 1px` 一级主轴线）完全空白；导致一级子分支 A 垂到底部的下延线在经过 A1 时被整整截断一张卡片的高度，随后在子分支 B 处又凭空冒出，形成严重断裂与悬空。
+
+**根因分析与收口落地**：
+1. **`hasAncestorSibling` 动态推导算法（`computeMobileRailProps`）**：
+   - 沿当前可见行序列判断：当当前行深度 `depth >= 2` 时，向后探测直到跳出当前根树（遇到 `depth < 1`），若其后仍存在存活的 `depth === 1` 同级兄弟（如上述子分支 B），则标记 `hasAncestorSibling = true`；
+   - 同时动态推导 `isLastChild`，根据当前所属父级范围内后续是否仍有同级可见兄弟决定下延线是否收口。
+2. **`BranchRail` / `BranchRailWrapper` 祖先穿透直垂线**：
+   - 当 `depth >= 2 && hasAncestorSibling` 时，在 `left: 1px` 处自顶至底（`top: 0` 至 `bottom: 0`，配合 `-top-2` 跨越 8px 卡片间隙）无缝贯穿一条 1.5px 极细微墨色直垂线；
+   - 使上级子分支 A 的下延线经 A1 无损传导至子分支 B，彻底消除截断；当后方无一级兄弟时保持干净留白，绝不产生悬空断头线。
+3. **全端接入**：
+   - `HomePage.tsx` 会话列表与 `SessionPickerSheet.tsx` 定时任务会话选择抽屉统一接入 `computeMobileRailProps`，实现多级复杂嵌套下导轨绝对连续闭环。
+4. **测试验证**：
+   - `mobile/src/components/sessionTree.rail.test.tsx` 新增穿透线渲染与算法单测，覆盖实测截图 5 项会话拓扑结构，断言 `hasAncestorSibling = true` 且全量测试 12/12 PASS。
 ---
 
 ## 4. 研发与设计契约沉淀（`AGENTS.md`）

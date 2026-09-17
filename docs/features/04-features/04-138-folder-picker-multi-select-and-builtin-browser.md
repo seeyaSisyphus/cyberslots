@@ -32,7 +32,7 @@
 2. **左侧圆点 Checkbox**：
    - 独立配置 44px（`w-11 h-11`）黄金盲操触控热区，伴随 `active:scale-90` 弹性按压缩放；
    - 未选中为 `size-[18px]` 极淡通透圆环（`border-line/90 bg-bg-panel/40`）；
-   - 选中态呈现香槟金实心圆底（`border-accent bg-accent text-bg`）与加粗白色对勾（`<Check size={11} strokeWidth={3} />`），整行泛出 `bg-accent/10` 底衬；
+   - 选中态呈现香槟金实心圆底（`border-accent bg-accent text-bg`）与加粗白色对勾（`<Check size={11} strokeWidth={3} />`）；列表视图下依循 `AGENTS.md` 第 149 条规范，行容器恒定保持中性底板与 `hover:bg-bg-panel/70`，移除整行 `bg-accent/10` 底衬，由左侧勾选框单一真源表达选中态；
    - 点击触发勾选/反选与原生微触感（`haptics.selection()`），不触发目录跳转；
 3. **右侧行主体下钻**：右侧区域承载 Lucide `<Folder size={16} />` 品牌图标与浅淡 `<ChevronRight />`，点击下钻进入子目录；
 4. **购物车抽屉与无滚动条设计**：
@@ -108,4 +108,4 @@
 2. **移动端单测**：`mobile/src/components/FolderBrowser.test.tsx`（8 项测试覆盖单选严格限制、2 列大卡片网格渲染、排序切换、状态持久化、高抽屉高度 `h-[88vh]` 断言、绝对定位 Popover 及遮罩收起，**8/8 PASS**）；
 3. **跨端联合测试**：双端目录选择器 14 项单测 **100% PASS**；
 4. **全局类型检查**：移动端 `tsc --noEmit` 与主工程 `npm run typecheck`（Node + Web 双配置 + hooks-guard 212 个文件）全量零错误通过；
-5. **研发契约沉淀**：在 `AGENTS.md` 沉淀第 91 条「移动端二级抽屉高抽屉压制与防底层透出契约」与第 92 条「移动端下拉浮层零文档流挤占与绝对定位契约」。
+5. **研发契约沉淀**：在 `AGENTS.md` 沉淀第 91 条「移动端二级抽屉高抽屉压制与防底层透出契约」、第 92 条「移动端下拉浮层零文档流挤占与绝对定位契约」及第 149 条「列表选择态指示单一真源与去彩色行底契约（强制）」。

@@ -96,3 +96,54 @@ get bgAlive(): number {
 全量验证结果：
 - `OmpAdapter.test.ts` 全部 47 项单测 100% 通过；
 - `npm run typecheck`（Node + Web 双配置 + hooks-guard 静态守卫）全绿无报错。
+
+---
+
+## 7. 2026-09-17 深度加固：空闲期注入型完成盲区实证、生命周期上界超时自动收账与 session_busy 有界退避重投
+
+### 7.1 真实事故排查与协议盲区深度实证
+
+2026-09-17 用户在使用 OMP 引擎时连续反馈两起严重阻断体验的线上事故：
+1. **后台任务假阳性无限挂死（会话 `66d0b857`）**：用户执行含长任务的会话，`bg_18` 与 `bg_19` 两条后台 bash 作业在 07:24~07:25 派发，其中 `bg_18` 在 120s 超时后被引擎杀死（实证 `Command timed out after 120 seconds`）、`bg_19` 也随之完成。然而 07:26 之后**没有任何后台任务在跑**，CyberSlots 界面却永久挂载「后台任务运行中」，07:41 用户发送新消息收尾时仍判定 `background pending; completion deferred`，导致会话完成系统通知与 `completedAt` 盖章被推迟了十余分钟；
+2. **用户新提问静默丢失与红字假报错（会话 `a7728558`）**：在作业 `bg_7` 完成后，用户发送接续提问「好了」，但该消息被标为红色错误回合（`stopReason: 'error'`），消息文本丢失且**从未送达引擎**，被迫重复打字。
+
+通过新编写的实机探针 `scripts/probe-omp-async-bg.mjs` 与交通日志 `traffic-run2-continuation.jsonl` 双重比对核实，彻底查清了深层根因：
+- **上游 omp 18.1.18 源码实证**：omp 的 ACP 适配器（`packages/coding-agent/src/modes/acp/acp-agent.ts`）在没有开放 `promptTurn` 时，其 `#handlePromptEvent` 前置直接返回（`if (!promptTurn || promptTurn.settled) return;`）；而后台作业完成时的 `async-result` 注入根本没有 ACP wire 映射通道。因此，作业在空闲期完成后，引擎内部自发发起的「接续回合」对外部客户端**完全不发射任何网络事件**（客户端处于全盲状态）；
+- **现有收账机制全盘失效**：此前实现的同回合 hub 轮询（路径③）和带内送达守卫（路径④）仅能覆盖「模型自主收账」或「结果随工具前台返回」的场景，面对「注入型完成」两路皆空；
+- **`session_busy` 拒绝本质是消息未送达**：在客户端全盲的接续回合执行期间，若用户通过客户端调用 `session/prompt` 发送新消息，omp 会抛出 `AgentBusyError`，映射为 ACP JSON-RPC `-32003 RequestError`（`data.reason = 'session_busy'`）。此前适配器未针对忙状态做重试，直接将其作为普通异常抛出判为回合错误，造成了极其恶劣的「用户消息丢失」故障。
+
+### 7.2 收账路径⑤：声明超时驱动的生命周期硬上界（`details.timeoutSeconds`）
+
+为根除假账永久挂死，在 `OmpAdapter.ts` 引入第 ⑤ 条收账路径 —— **生命周期硬上界定时自动结清**：
+1. **工具超时提取**：在 `sniffBackgroundDispatch` 嗅探派发回执时，提取 `rawOutput.details.timeoutSeconds`（引擎自身对 bash 等命令超时即杀，实证输出 `Command timed out after N seconds`）作为该作业的硬生命周期上限；未声明超时的作业（如 task / eval 等）取 15 分钟绝对上限（`BG_LIFETIME_FALLBACK_MS = 15 * 60_000`）；
+2. **宽限期与定时器重挂（`armBgLifetime`）**：在超时基础上统一增加 15 秒宽限（`BG_LIFETIME_GRACE_MS = 15_000`，吸收进程退出与清理延迟），计算出绝对过期时间戳 `rec.expiresAt`；
+3. **到期自动结清（`sweepBgLifetime`）**：到点自动将已过期的 `jobId` 从 `bgJobs` 剔除（匿名账 `bgAliveAnon` 同样按最早过期点结清），并发射 `change: 'timeout'` 的 `background.status` 广播，触发会话完成收口与 `completedAt` 盖章；
+4. **互不干扰与早退撤销**：若后台作业在硬上界到达前已通过 hub 轮询、带内返回或下回合起点结清，`armBgLifetime` 会重新扫描并自动重排或清除定时器，杜绝重复收账；
+5. **容错方向原则**：生命周期上界严格恪守「只向少计方向容错」的工程原则，最坏情况仅为提前停止后台指示，绝不把假账挂成永久死锁。
+
+### 7.3 `session_busy` 有界指数退避重投（`promptWithBusyRetry`）
+
+针对接续回合导致的 `-32003 session_busy` 冲突，重构 `prompt()` 发送链路：
+1. **忙拒特征判定（`isAcpSessionBusyError`）**：
+   ```ts
+   function isAcpSessionBusyError(err: unknown): boolean {
+     const e = err as { code?: unknown; data?: { reason?: unknown }; message?: unknown } | null;
+     if (e && typeof e === 'object') {
+       if (e.code === -32003) return true;
+       if (e.data && typeof e.data === 'object' && e.data.reason === 'session_busy') return true;
+     }
+     return /already processing|session_busy/i.test(String(e?.message ?? err ?? ''));
+   }
+   ```
+2. **有界指数退避**：遭遇忙拒时不发射 error、不关闭回合，而是按阶梯 `BUSY_RETRY_DELAYS_MS = [1_500, 3_000, 6_000, 12_000, 24_000, 30_000, 30_000, 30_000]`（累计约 136 秒重投窗口）原样重发同一条消息负载，直至引擎接续完毕空闲接单；
+3. **用户中止即时响应**：在重投等待期间，若用户在界面点击了停止按钮（触发 `cancel()`），置位 `this.promptCancelRequested = true`；重投链路立即跳出退避循环，由调用方按 `stopReason: 'cancelled'` 收尾，不再向引擎发送，并允许用户重新编辑草稿；
+4. **窗口耗尽兜底**：若 136 秒耗尽后引擎仍未空闲，方才向上抛出异常按常规错误收口，确保会话不无限期等待。
+
+### 7.4 自动化回归单测（`OmpAdapter.test.ts`）
+
+在 `src/main/engine/omp/OmpAdapter.test.ts` 新增 5 项专用单测（套件测试数增至 80 项全绿）：
+1. `生命周期上界兜底：声明超时者到点收账，未声明者取绝对上限（假账不挂永久）`：验证 90s 超时任务在 90s+15s 宽限到达时精确结清，未声明的 task 在 15 分钟到达时兜底结清；
+2. `生命周期上界与其他收账路径互不干扰（早于上界收账后定时器不再补发）`：验证 hub 轮询提前结清后，后续时间推进不再触发冗余广播；
+3. `忙拒 → 不判错，退避后原样重投同一消息（消息不丢）`：模拟第 1 次 prompt 抛 `-32003`，退避 1.5s 后重投成功，断言零 error 事件且请求参数完全一致；
+4. `重投窗口耗尽才按错误回合收尾`：验证持续忙拒场景下多次退避尝试，超时后最终收口；
+5. `重投等待期间用户停止 → 立即按 cancelled 收尾且不再重投`：模拟退避等待中调用 `adapter.cancel()`，断言立即中断且 stopReason 为 cancelled。

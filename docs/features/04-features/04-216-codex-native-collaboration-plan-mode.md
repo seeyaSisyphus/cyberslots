@@ -51,24 +51,26 @@
 ```ts
 /** planMode × 当前模型/effort → turn/start 的 collaborationMode（codex 原生协作模式，
  *  app-server 协议 ≤0.144 起稳定支持；Plan item/delta 自 ≤0.93 起支持）。
- *  developerInstructions: null = codex 自动填内置预设：
+ *  developer_instructions: null = codex 自动填内置预设：
  *  - plan.md（指导模型只输出 <proposed_plan> 块、update_plan 报报错阻断、只读规则）；
  *  - default.md（19 行，显式声明 Plan 指令失效）。
  *  协作模式是线程 sticky 设置：plan→default 退出必须显式下发 mode: 'default'，
- *  故非 plan 也照常发送以显式复位；reasoningEffort 优先于 turn/start 的 effort 参数，
- *  plan 下必须随 settings 下发。modelId 为空时返回 undefined 回退旧行为。 */
+ *  故非 plan 也照常发送以显式复位；reasoning_effort 优先于 turn/start 的 effort 参数，
+ *  plan 下必须随 settings 下发。modelId 为空时返回 undefined 回退旧行为。
+ *  注意（2026-09-17 修正）：settings 是 codex_protocol::config_types 结构体，
+ *  Rust serde 反序列化严格要求 snake_case（reasoning_effort、developer_instructions），
+ *  此前误传 camelCase 会被 serde 静默忽略置为 null 导致思考档失效。 */
 export function collaborationModeParam(modelId: string, plan: boolean, effort?: string): Json | undefined {
   if (!modelId) return undefined;
   return {
     mode: plan ? 'plan' : 'default',
     settings: {
       model: modelId,
-      reasoningEffort: effort ?? null,
-      developerInstructions: null,
+      reasoning_effort: effort ?? null,
+      developer_instructions: null,
     },
   };
 }
-```
 
 在回合启动 `runTurn` 与模式热同步 `syncThreadPolicies` 中接入下发：
 - `runTurn` 中注入 `params.collaborationMode = collaborationModeParam(this.modelId, this.plan, effort)`；

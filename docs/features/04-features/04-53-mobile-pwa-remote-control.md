@@ -756,4 +756,40 @@
 
 > 完整避让算法、状态机与单测用例详见独立模块文档：[04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md](04-209-mobile-keyboard-inset-blind-fallback-and-layout-bottom.md)。
 
+## 32. 移动端 PWA 双端全量构建部署管线与版本强一致性对账（2026-09-17）
+
+### 1. 业务痛点与诉求
+移动端 PWA 具备局域网直连（LAN）与云端 VPS 中继（WAN）两种远程控制接入方式。此前两端的构建与发布缺乏统一标准自动化管线：
+1. **双端版本脱节与撕裂**：用户在本地构建后容易漏掉云端 VPS 或本地解包目录的静态同步，导致手机访问云端和局域网时看到的构建版本（`version.json` 中的 `buildAt`）不一致；
+2. **PWA 缓存顽固与版本滞后**：用户反馈手机端显示的构建时间仍停留在旧版本、重新安装或刷新无法立即获取最新静态资源；
+3. **构建环境依赖漂移**：在多分支切换或依赖清理后，直接执行构建容易因缺失 `tsc` 或局部 node_modules 导致构建中断；
+4. **网络瞬时抖动缺乏容错**：远程 SCP/SSH 上传过程中偶尔因连接重置（Connection reset）或瞬时超时导致发布中断。
+
+### 2. 核心架构与落地细节
+实施了一键式双端全量自动化构建与原子部署管线（`scripts/deploy-all.mjs` + `package.json` 的 `npm run deploy:all`），形成完整的版本对账与热更闭环：
+
+1. **阶段 0：前置依赖自愈探测（`scripts/deploy-all.mjs`）**：
+   - 自动化检测根目录与 `mobile/` 目录的 `.bin/tsc`（兼顾 POSIX 与 Windows `.cmd` 扩展名）；
+   - 遇到依赖缺失时，脚本自动触发静默 `npm install`（根目录或 `--prefix mobile`）补全编译环境，杜绝因外部环境变动导致的部署中断。
+2. **阶段 1：移动端高保真打包（`mobile/`）**：
+   - 自动化运行 `scripts/gen-icons.mjs` 重新生成全套各分辨率 PWA 图标与 iOS/Android 启动闪屏；
+   - 执行 `tsc --noEmit` 类型硬检查并经 Vite 生产构建产出最新静态资源；
+   - 生成携带精准 UTC 时间戳的 `dist/version.json` 作为唯一版本基准。
+3. **阶段 2：本地局域网（LAN）原子热更新（`scripts/deploy-lan.mjs`）**：
+   - 将打包产物同步至开发态 `resources/relay-server/mobile` 及生产解包态 `dist/win-unpacked/resources/relay-server/`；
+   - 中继采用动态磁盘按需读取机制实现无需重启服务的免断连即时热生效；
+   - 自动化发起本地 HTTPS 根路径探测与版本对账接口校验，确保本地就绪。
+4. **阶段 3：云端 VPS（WAN）原子替换与权限自愈**：
+   - 打包生成 `mobile-dist-hk.tgz`，配置 15 秒连接超时（`ConnectTimeout=15`）通过 SCP 上传；
+   - 在 VPS 远端执行原子切换序列：解压至临时新目录 `mobile_new` → 递归校准属主权限（`caddy-relay:caddy-relay` / `755`）→ 原子 `mv` 替换目标 `mobile` 目录，杜绝并发请求读到残缺半包；
+   - 自动通过 curl 发起线上 HTTP/2 状态与 `/version.json` 的 `buildAt` 对账，打印核验结果。
+5. **阶段 4：移动端 PWA 离线缓存击穿与热更闭环**：
+   - `mobile/public/sw.js` 确保 `version.json` 与 `index.html` 强制走网络优先（Network First），结合 Caddy 细粒度 `no-cache` ETag 响应，杜绝被 Service Worker 离线缓存死锁；
+   - `mobile/src/hooks/useAutoUpdate.ts` 结合设置页构建时间戳检测，支持自动弹出更新气泡并提供手动即时热更刷新入口。
+
+### 3. 验证
+1. **双端版本核验**：执行 `npm run deploy:all`，自动完成构建、本地同步与云端 VPS 部署；本地与云端两路 HTTP 200 探测均准确返回完全相同的最新 `buildAt` 字符串与入口脚本哈希；
+2. **依赖缺失自愈**：人为移除 `mobile/node_modules/.bin/tsc` 后触发 `npm run deploy:all`，脚本在阶段 0 成功自动捕获并执行补全安装后继续无缝完成全流程；
+3. **网络瞬时重试**：验证在遭遇网络重置或连接抖动时支持安全快速重试，无脏文件残留。
+
 > [← 返回总览](../index.md)
