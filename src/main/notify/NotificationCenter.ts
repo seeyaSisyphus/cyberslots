@@ -11,7 +11,7 @@
 
 import { BrowserWindow } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { NotificationCenterItem, NotificationKind } from '@shared/types';
@@ -19,6 +19,7 @@ import { IPC } from '@shared/ipc';
 import { app } from 'electron';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 import { NotifyPopupWindow } from './NotifyPopupWindow';
 
 const SCOPE = 'notification';
@@ -209,7 +210,9 @@ export class NotificationCenter {
             .slice(0, NOTIFY_CAP)
         : [];
     } catch (err) {
-      log.warn(SCOPE, 'notification store load failed, starting empty', { file: this.file() }, err);
+      // 损坏留证（2026-09-15 磁盘写满事故曾把本文件截成半个 JSON）。
+      const kept = retainCorruptCopy(this.file());
+      log.warn(SCOPE, 'notification store load failed, starting empty', { file: this.file(), kept }, err);
       this.items = [];
     }
   }
@@ -220,9 +223,9 @@ export class NotificationCenter {
 
   private persist(): void {
     try {
-      writeFileSync(this.file(), JSON.stringify(this.items), 'utf8');
+      writeJsonAtomicSync(this.file(), this.items);
     } catch (err) {
-      log.warn(SCOPE, 'notification store persist failed', { file: this.file() }, err);
+      reportPersistError(SCOPE, this.file(), err);
     }
   }
 

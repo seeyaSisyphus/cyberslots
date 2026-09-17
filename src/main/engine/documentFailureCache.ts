@@ -11,6 +11,8 @@
 
 import { app } from 'electron';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+
+import { writeFileAtomicSync } from '../util/atomicFile';
 import { extname, join } from 'node:path';
 
 const TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -123,7 +125,7 @@ export class DocumentFailureCache {
     this.entries = {};
     this.dirty = false;
     try {
-      if (existsSync(this.file)) writeFileSync(this.file, '{}', 'utf8');
+      if (existsSync(this.file)) writeFileAtomicSync(this.file, '{}');
     } catch {
       /* ignore */
     }

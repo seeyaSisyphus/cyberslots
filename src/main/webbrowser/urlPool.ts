@@ -6,11 +6,12 @@
  */
 
 import { app } from 'electron';
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { WebUrlPoolEntry } from '@shared/webBrowser';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 
 /** 每个 root 的条目上限（LRU 淘汰最旧）。 */
 const POOL_CAP_PER_ROOT = 50;
@@ -52,9 +53,9 @@ function persist(): void {
     writeTimer = null;
     try {
       mkdirSync(app.getPath('userData'), { recursive: true });
-      writeFileSync(poolFile(), JSON.stringify(cache ?? {}, null, 2), 'utf8');
+      writeJsonAtomicSync(poolFile(), cache ?? {});
     } catch (err) {
-      log.warn('web.urlPool', 'failed to persist web-urls.json', undefined, err);
+      reportPersistError('web.urlPool', poolFile(), err);
     }
   }, 800);
 }

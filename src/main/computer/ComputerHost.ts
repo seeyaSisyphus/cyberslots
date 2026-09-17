@@ -17,7 +17,7 @@
 
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -25,6 +25,7 @@ import { app } from 'electron';
 
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
+import { writeJsonAtomicSync } from '../util/atomicFile';
 
 const execFileAsync = promisify(execFile);
 
@@ -263,7 +264,7 @@ export class ComputerHost {
         const { sha1 } = JSON.parse(readFileSync(distStamp, 'utf8')) as { sha1?: string };
         if (sha1 && sha1 === sha1File(src)) {
           copyFileSync(distExe, exe);
-          writeFileSync(stampFile, JSON.stringify(current), 'utf8');
+          writeJsonAtomicSync(stampFile, current);
           log.info(SCOPE, 'sidecar copied from bundled prebuilt', { exe });
           return exe;
         }
@@ -303,7 +304,7 @@ export class ComputerHost {
       log.error(SCOPE, 'sidecar compile failed', { csc }, err);
       throw new Error(`桌面侧车编译失败：${detail.slice(0, 500)}`);
     }
-    writeFileSync(stampFile, JSON.stringify(current), 'utf8');
+    writeJsonAtomicSync(stampFile, current);
     log.info(SCOPE, 'sidecar compiled', { exe });
     return exe;
   }

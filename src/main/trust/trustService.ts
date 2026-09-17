@@ -25,7 +25,7 @@
 
 import { app } from 'electron';
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -36,6 +36,7 @@ import type { EngineId } from '@shared/types';
 
 import { codexHomeDir } from '../config/engineConfigs';
 import { log } from '../log/logger';
+import { reportPersistError, writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
 
 const execFileAsync = promisify(execFile);
 
@@ -144,9 +145,9 @@ export class TrustService {
   private save(): void {
     try {
       mkdirSync(dirname(this.file()), { recursive: true });
-      writeFileSync(this.file(), JSON.stringify({ dirs: [...this.dirs] } satisfies TrustStoreShape, null, 2), 'utf8');
+      writeJsonAtomicSync(this.file(), { dirs: [...this.dirs] } satisfies TrustStoreShape);
     } catch (err) {
-      log.warn('trust', 'persist trusted-dirs failed', {}, err instanceof Error ? err : undefined);
+      reportPersistError('trust', this.file(), err);
     }
   }
 
@@ -285,7 +286,7 @@ async function codexTrustWrite(cwd: string): Promise<void> {
     const trustIdx = lines.findIndex((l, idx) => idx > i && idx < end && /^\s*trust_level\s*=/.test(l));
     if (trustIdx !== -1) lines[trustIdx] = 'trust_level = "trusted"';
     else lines.splice(i + 1, 0, 'trust_level = "trusted"');
-    writeFileSync(file, lines.join('\n'), 'utf8');
+    writeFileAtomicSync(file, lines.join('\n'));
     return;
   }
 
@@ -293,7 +294,7 @@ async function codexTrustWrite(cwd: string): Promise<void> {
   const block = `[projects."${tomlKey}"]\ntrust_level = "trusted"\n`;
   const next = text && !text.endsWith('\n') ? `${text}\n\n${block}` : `${text}${text ? '\n' : ''}${block}`;
   mkdirSync(codexHomeDir(), { recursive: true });
-  writeFileSync(file, next, 'utf8');
+  writeFileAtomicSync(file, next);
 }
 
 // ------------------------------------------------------------------ claude
@@ -331,5 +332,5 @@ async function claudeTrustWrite(cwd: string): Promise<void> {
   const projects = ((obj.projects ?? {}) ?? {}) as Record<string, Record<string, unknown>>;
   projects[key] = { ...(projects[key] ?? {}), hasTrustDialogAccepted: true };
   obj.projects = projects;
-  writeFileSync(file, JSON.stringify(obj, null, 2), 'utf8');
+  writeJsonAtomicSync(file, obj);
 }

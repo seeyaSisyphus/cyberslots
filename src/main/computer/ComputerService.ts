@@ -57,6 +57,7 @@ import type {
 import type { SettingsStore } from '../config/settings';
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
 import { log } from '../log/logger';
+import { writeJsonAtomicSync } from '../util/atomicFile';
 import { ActingLedger } from '../actingLedger';
 import { ComputerHost } from './ComputerHost';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
@@ -664,7 +665,7 @@ export class ComputerService {
       }
     }
     const file = join(this.mcpDir(), `claude-mcp-${sessionId}.json`);
-    writeFileSync(file, JSON.stringify({ mcpServers: { ...merged, ...ours } }, null, 2), 'utf8');
+    writeJsonAtomicSync(file, { mcpServers: { ...merged, ...ours } });
     return file;
   }
 
@@ -775,7 +776,7 @@ export class ComputerService {
     const address = this.http.address();
     this.httpPort = typeof address === 'object' && address ? address.port : 0;
     // 端点落盘：MCP 脚本每次调用现读（spec 创建早于 HTTP 拉起的竞态解）。
-    writeFileSync(join(this.mcpDir(), 'endpoint.json'), JSON.stringify({ port: this.httpPort }), 'utf8');
+    writeJsonAtomicSync(join(this.mcpDir(), 'endpoint.json'), { port: this.httpPort });
   }
 
   // ------------------------------------------------------------ 工具执行（出口统一钩子）

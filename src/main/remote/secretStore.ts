@@ -1,9 +1,9 @@
 /**
  * secretStore — hostSecret 的 safeStorage 加解密（docs/远程控制实施规格.md §4.7）。
  *
- * 磁盘永不落明文：settings.json 只存 safeStorage 加密后的 base64
- * （hostSecretEncrypted）。safeStorage 不可用时远程功能拒绝启用（fail closed），
- * 绝不回退明文。日志与状态推送永不携带解密值。
+ * 磁盘永不落明文：remote-identity.json（远程身份独立存储）只存 safeStorage
+ * 加密后的 base64（hostSecretEncrypted）。safeStorage 不可用时远程功能拒绝
+ * 启用（fail closed），绝不回退明文。日志与状态推送永不携带解密值。
  */
 
 import { randomFillSync } from 'node:crypto';

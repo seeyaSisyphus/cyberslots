@@ -22,6 +22,8 @@ import { app, nativeImage, screen } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+
+import { writeJsonAtomicSync } from '../util/atomicFile';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -673,7 +675,7 @@ export class VisionService {
         const address = server.address();
         this.httpPort = typeof address === 'object' && address ? address.port : 0;
         this.http = server;
-        writeFileSync(join(this.mcpDir(), 'endpoint.json'), JSON.stringify({ port: this.httpPort }), 'utf8');
+        writeJsonAtomicSync(join(this.mcpDir(), 'endpoint.json'), { port: this.httpPort });
         log.info('vision', 'vision mcp http exit ready', { port: this.httpPort });
         resolve();
       });

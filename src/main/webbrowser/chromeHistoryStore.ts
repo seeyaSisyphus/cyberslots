@@ -8,11 +8,12 @@
  */
 
 import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { WebChromeHistoryEntry } from '@shared/webBrowser';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 
 /** 导入建议上限（Chrome 历史可很大，只取最近访问的 URL）。 */
 const HISTORY_CAP = 300;
@@ -58,9 +59,9 @@ function load(): StoreFile {
 function persist(): void {
   try {
     mkdirSync(app.getPath('userData'), { recursive: true });
-    writeFileSync(file(), JSON.stringify(cache ?? { entries: [] }, null, 2), 'utf8');
+    writeJsonAtomicSync(file(), cache ?? { entries: [] });
   } catch (err) {
-    log.warn('web.chromeImport', 'failed to persist web-chrome-history.json', undefined, err);
+    reportPersistError('web.chromeImport', file(), err);
   }
 }
 

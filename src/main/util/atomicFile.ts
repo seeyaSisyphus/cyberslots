@@ -1,0 +1,119 @@
+/**
+ * atomicFile — 关键状态文件的原子写入与损坏留证。
+ *
+ * 教训来源（2026-09-15 磁盘写满事故）：writeFileSync 直写 = 先截断再写，
+ * ENOSPC 发生在写的中间会留下半个 JSON —— settings.json 被截断后启动静默
+ * 回退默认值，远程控制身份（hostId/secret/已配对设备）被重置，全端失联。
+ *
+ * 这里提供三件配套能力：
+ *  1. writeFileAtomicSync —— 先写临时文件再 rename 覆盖：写中途失败旧文件原样保留；
+ *  2. retainCorruptCopy —— 解析失败的损坏文件留证（.corrupt-<时间戳>，保留最近 5 份），
+ *     被截断的 JSON 往往 99% 内容还在，留证才能事后人工捞回身份/配置；
+ *  3. reportPersistError —— 落盘失败（典型 ENOSPC）一等告警：注入通知器后按 10 分钟
+ *     节流通知用户，避免 45 分钟 304 次错误无人知晓的重演。
+ */
+
+import { copyFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
+
+import { log } from '../log/logger';
+
+/** Windows 下 tmp→目标 的原子 rename 偶发 EPERM/EACCES/EBUSY（杀软/索引器短暂
+ *  占用目标文件），退避重试通常几十到几百毫秒自愈（与 SessionManager 同口径）。 */
+const RENAME_RETRY_DELAYS_MS = [60, 180, 450, 1000];
+
+/** Node 主线程允许 Atomics.wait（浏览器主线程禁止）——同步退避的唯一安全手段。 */
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** 原子写文本：tmp 写入失败（如 ENOSPC）时旧文件不被触碰；rename 失败同样清理 tmp。 */
+export function writeFileAtomicSync(file: string, data: string): void {
+  const tmp = `${file}.tmp`;
+  try {
+    writeFileSync(tmp, data, 'utf8');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(tmp, file);
+        return;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        const retriable = process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
+        if (!retriable || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
+        sleepSync(RENAME_RETRY_DELAYS_MS[attempt]!);
+      }
+    }
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      /* tmp 可能根本没建出来 */
+    }
+    throw err;
+  }
+}
+
+export function writeJsonAtomicSync(file: string, value: unknown): void {
+  writeFileAtomicSync(file, JSON.stringify(value, null, 2));
+}
+
+/** 损坏文件留证：复制为 <file>.corrupt-<yyyyMMdd-HHmmss>，同目录最多保留最近 5 份。 */
+export function retainCorruptCopy(file: string): string | undefined {
+  const stamp = new Date()
+    .toISOString()
+    .replace(/[-:T]/g, '')
+    .replace(/\..+$/, '')
+    .replace(/^(\d{8})(\d{6})$/, '$1-$2');
+  const dest = `${file}.corrupt-${stamp}`;
+  try {
+    copyFileSync(file, dest);
+  } catch (err) {
+    log.warn('persist', 'retain corrupt copy failed', { file }, err instanceof Error ? err : undefined);
+    return undefined;
+  }
+  try {
+    const prefix = `${basename(file)}.corrupt-`;
+    const stale = readdirSync(dirname(file))
+      .filter((n) => n.startsWith(prefix))
+      .sort()
+      .reverse()
+      .slice(5);
+    for (const n of stale) rmSync(join(dirname(file), n), { force: true });
+  } catch {
+    /* 清扫失败无害 */
+  }
+  return dest;
+}
+
+// ---------------------------------------------------------------- 落盘失败告警
+
+type PersistErrorNotifier = (info: { title: string; body: string }) => void;
+let notifier: PersistErrorNotifier | undefined;
+/** 注入用户可见告警出口（通知中心）；必须在最早 persist 之前注入才不漏报。 */
+export function setPersistErrorNotifier(fn: PersistErrorNotifier): void {
+  notifier = fn;
+}
+
+const NOTIFY_THROTTLE_MS = 10 * 60_000;
+const lastNotifyAt = new Map<string, number>();
+
+/** 落盘失败统一入口：先记日志，再按错误码节流告警。ENOSPC 与其他错误分开节流。 */
+export function reportPersistError(scope: string, file: string, err: unknown): void {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code;
+  log.error(scope, 'persist failed', { file, code }, err instanceof Error ? err : undefined);
+  const key = code === 'ENOSPC' ? 'enospc' : 'other';
+  const now = Date.now();
+  if (now - (lastNotifyAt.get(key) ?? 0) < NOTIFY_THROTTLE_MS) return;
+  lastNotifyAt.set(key, now);
+  try {
+    notifier?.({
+      title: code === 'ENOSPC' ? '磁盘已满，数据写入失败' : '数据写入失败',
+      body:
+        code === 'ENOSPC'
+          ? '系统盘空间不足，设置/通知等数据无法保存（更改可能在重启后丢失）。请清理磁盘后重试。'
+          : `状态文件写入失败：${basename(file)}。更改可能在重启后丢失，请检查磁盘与权限。`,
+    });
+  } catch {
+    /* 通知器自身失败不再放大 */
+  }
+}

@@ -19,12 +19,13 @@
  */
 
 import { app, safeStorage } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import type { WebPasswordCapture, WebPasswordEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot } from '@shared/webBrowser';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 
 /** 落盘条目：encPassword = safeStorage.encryptString(明文) 的 base64。 */
 interface StoredEntry {
@@ -115,9 +116,9 @@ export class WebPasswordStore {
       this.writeTimer = null;
       try {
         mkdirSync(app.getPath('userData'), { recursive: true });
-        writeFileSync(this.file(), JSON.stringify(this.cache ?? { entries: [], blacklist: [] }, null, 2), 'utf8');
+        writeJsonAtomicSync(this.file(), this.cache ?? { entries: [], blacklist: [] });
       } catch (err) {
-        log.warn('web.password', 'failed to persist webPasswords.json', undefined, err);
+        reportPersistError('web.password', this.file(), err);
       }
     }, 800);
   }

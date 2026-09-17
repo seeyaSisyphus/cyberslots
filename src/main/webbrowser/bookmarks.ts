@@ -7,12 +7,13 @@
  */
 
 import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import type { WebBookmark } from '@shared/webBrowser';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 
 /** 书签总量上限（本地轻量条；导入截断到 500）。 */
 const BOOKMARK_CAP = 1000;
@@ -59,9 +60,9 @@ function load(): StoreFile {
 function persist(): void {
   try {
     mkdirSync(app.getPath('userData'), { recursive: true });
-    writeFileSync(file(), JSON.stringify(cache ?? { entries: [] }, null, 2), 'utf8');
+    writeJsonAtomicSync(file(), cache ?? { entries: [] });
   } catch (err) {
-    log.warn('web.bookmarks', 'failed to persist web-bookmarks.json', undefined, err);
+    reportPersistError('web.bookmarks', file(), err);
   }
 }
 

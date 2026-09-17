@@ -65,9 +65,10 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
+import type { ShadowGitSettings } from '@shared/types';
 import { log } from '../log/logger';
 import { ShadowGit } from './shadowGit';
-import type { FileStatus } from './shadowGit';
+import type { FileStatus, ShadowRefusal } from './shadowGit';
 
 interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
@@ -173,6 +174,18 @@ export class ChangeTracker {
   /** diffStat 结果缓存（5s TTL）与在飞去重，见 diffStatShared()。 */
   private readonly diffStatCache = new Map<string, { at: number; value: Map<string, DiffEntry> }>();
   private readonly diffStatInflight = new Map<string, Promise<Map<string, DiffEntry>>>();
+
+  /** 影子 git 容量闸门判拒回调（SessionManager 注入做会话公告）。 */
+  onShadowRefused?: (root: string, refusal: ShadowRefusal) => void;
+
+  constructor() {
+    this.shadow.onRefused = (root, refusal) => this.onShadowRefused?.(root, refusal);
+  }
+
+  /** 同步影子 git 容量闸门阈值（settings.shadowGit）。 */
+  setLimits(limits: ShadowGitSettings): void {
+    this.shadow.limits = { ...limits };
+  }
 
   /** 回合开始（AI 未动手）：拍回合前快照（首个回合同时固化为该会话基线）。 */
   async onTurnStart(sessionId: string, root: string): Promise<void> {

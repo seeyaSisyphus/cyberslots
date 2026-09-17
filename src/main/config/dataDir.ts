@@ -22,6 +22,7 @@ import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } fro
 import { dirSize } from '../fs/dirSize';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { writeJsonAtomicSync } from '../util/atomicFile';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
 
@@ -76,7 +77,7 @@ function writeFallbackPointer(value: string): void {
   try {
     if (value) {
       mkdirSync(dirname(f), { recursive: true });
-      writeFileSync(f, JSON.stringify({ dataDir: value }, null, 2), 'utf8');
+      writeJsonAtomicSync(f, { dataDir: value });
     } else if (existsSync(f)) {
       unlinkSync(f);
     }
@@ -143,7 +144,7 @@ export function setDataDir(path: string): DataDirResult {
   try {
     if (pending) {
       mkdirSync(dirname(f), { recursive: true });
-      writeFileSync(f, JSON.stringify({ dataDir: pending }, null, 2), 'utf8');
+      writeJsonAtomicSync(f, { dataDir: pending });
     } else if (existsSync(f)) {
       unlinkSync(f);
     }
@@ -511,7 +512,7 @@ export function scheduleOldDataDirRemoval(path: string): void {
   if (!isKnownDataDir(p)) throw new Error('path is not a known data directory of this app');
   const f = pendingRemoveFile();
   mkdirSync(dirname(f), { recursive: true });
-  writeFileSync(f, JSON.stringify({ removeOld: p }, null, 2), 'utf8');
+  writeJsonAtomicSync(f, { removeOld: p });
   log.info('settings', 'old data dir removal scheduled', { path: p, marker: f });
 }
 

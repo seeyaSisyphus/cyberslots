@@ -1,9 +1,10 @@
 /**
  * deviceRegistry — 已配对设备台账（docs/远程控制实施规格.md §4.7）。
  *
- * 持久化到 settings.remote.devices；磁盘只存 tokenHash = sha256(token)，
- * 明文 deviceToken 仅在签发时返回一次。auth 用 timingSafeEqual 比对 hash；
- * 撤销即时生效（每次请求处理前复验）；lastSeenAt 60s 节流落盘。
+ * 持久化到 settings.remote.devices（磁盘实体已随身份分离落 remote-identity.json）；
+ * 磁盘只存 tokenHash = sha256(token)，明文 deviceToken 仅在签发时返回一次。
+ * auth 用 timingSafeEqual 比对 hash；撤销即时生效（每次请求处理前复验）；
+ * lastSeenAt 1h 节流落盘。
  */
 
 import { createHash, randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -145,11 +146,12 @@ export class DeviceRegistry {
 
   private lastSeenFlush = new Map<string, number>();
 
-  /** lastSeenAt 刷新：60s 节流写 settings.json（避免每次 ping 都落盘）。 */
+  /** lastSeenAt 刷新：1h 节流写盘（默认信任窗口 168h，小时级粒度足够；
+   *  2026-09-15 事故教训——60s 一次的全量设置重写放大了半截写失败的事故窗口）。 */
   touchLastSeen(deviceId: string): void {
     const now = Date.now();
     const last = this.lastSeenFlush.get(deviceId) ?? 0;
-    if (now - last < 60_000) return;
+    if (now - last < 3_600_000) return;
     this.lastSeenFlush.set(deviceId, now);
     const cur = this.raw();
     const idx = cur.devices.findIndex((d) => d.deviceId === deviceId);

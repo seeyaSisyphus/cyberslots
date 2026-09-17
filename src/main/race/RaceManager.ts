@@ -10,7 +10,7 @@
 
 import { app } from 'electron';
 import type { WebContents } from 'electron';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
@@ -22,6 +22,7 @@ import { preSwitchAgyIfLagging } from '../engine/antigravity/agyAccounts';
 import { automatedPromptBlockedError } from '../engine/automatedPromptGuard';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { RaceOrchestrator, type RaceSessionHost, type RaceSpawnSpec } from './RaceOrchestrator';
 import { inlineOmpLocalArtifacts } from './engineArtifacts';
@@ -392,9 +393,9 @@ export class RaceManager implements RaceSessionHost {
 
   persist(groups: RaceGroup[]): void {
     try {
-      writeFileSync(this.storeFile, JSON.stringify(groups, null, 2), 'utf8');
+      writeJsonAtomicSync(this.storeFile, groups);
     } catch (err) {
-      log.error('race', 'persist races.json failed', { count: groups.length }, err);
+      reportPersistError('race', this.storeFile, err);
     }
   }
 

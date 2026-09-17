@@ -30,6 +30,7 @@ import { refreshModelPricing } from './usage/pricing';
 import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
+import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteService, registerRemoteIpc } from './remote';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
@@ -446,6 +447,25 @@ function startApp(): void {
     sweepOldShards();
     setMainLang(settings.get().language);
     initNotificationCenter(settings, () => mainWindow);
+    // 落盘失败（典型 ENOSPC）一等告警出口：通知中心（2026-09-15 磁盘写满事故
+    // 曾 45 分钟 304 次写入失败无人知晓，最终截断 settings.json）。
+    setPersistErrorNotifier(({ title, body }) => notificationCenter().record({ kind: 'error', title, body }));
+    // 启动自检：设置/远程身份文件损坏不再静默回退——落库通知用户并指向留证副本。
+    const corrupt = settings.corruptLoadInfo();
+    if (corrupt.settings) {
+      notificationCenter().record({
+        kind: 'error',
+        title: '设置文件已损坏，已从默认配置启动',
+        body: 'settings.json 无法解析（损坏副本已保留为 settings.json.corrupt-* 供人工恢复）。远程控制身份与已配对设备保存在独立的 remote-identity.json，不受本次损坏影响。',
+      });
+    }
+    if (corrupt.identity) {
+      notificationCenter().record({
+        kind: 'error',
+        title: '远程控制身份数据损坏',
+        body: 'remote-identity.json 无法解析（损坏副本已保留为 remote-identity.json.corrupt-*）。hostId / Host Secret / 已配对设备无法恢复，请在设置页重新配置并重新配对手机。',
+      });
+    }
     opencodeHost = new OpencodeServerHost();
     const opencodeHub = new OpencodeEventHub(opencodeHost);
     kapHost = new KapServerHost();

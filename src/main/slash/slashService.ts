@@ -43,7 +43,7 @@
  * 同名同类去重：项目级优先于全局（覆盖语义）；多级项目目录近 cwd 者优先。
  */
 
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { readdir, readFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
@@ -52,6 +52,7 @@ import { app } from 'electron';
 import type { SlashItem } from '@shared/ipc';
 import type { EngineId, SlashCommandInfo } from '@shared/types';
 import { codexHomeDir, kimiHomeDir } from '../config/engineConfigs';
+import { writeJsonAtomicSync } from '../util/atomicFile';
 
 /** 不再下钻的资源目录名（skill 包内的附属目录，不是子 skill）。 */
 const SKIP_DESCEND = new Set(['references', 'scripts', 'assets', 'node_modules']);
@@ -89,7 +90,7 @@ function saveClaudeBuiltinCache(items: SlashItem[]): void {
   try {
     const p = claudeBuiltinCachePath();
     mkdirSync(dirname(p), { recursive: true });
-    writeFileSync(p, JSON.stringify(items, null, 2), 'utf8');
+    writeJsonAtomicSync(p, items);
   } catch {
     // 缓存失败不阻断斜杠菜单；下次 init 会再尝试。
   }

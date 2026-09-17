@@ -12,7 +12,7 @@
 
 import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, extname, join, resolve } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
@@ -24,6 +24,7 @@ import { readEngineConfigs } from '../config/engineConfigs';
 import { cronMatches, validateCron } from './cronMatch';
 import { L } from '../i18n';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { notifyWithSession } from '../notify';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -1215,9 +1216,9 @@ export class CronService {
 
   private persist(): void {
     try {
-      writeFileSync(this.file, JSON.stringify(this.tasks, null, 2), 'utf8');
+      writeJsonAtomicSync(this.file, this.tasks);
     } catch (err) {
-      log.error('cron', 'persist failed', { file: this.file }, err);
+      reportPersistError('cron', this.file, err);
     }
     for (const listener of this.changeListeners) {
       try {
@@ -1231,9 +1232,9 @@ export class CronService {
   /** 台账落盘（与 cron-tasks.json 同模式全量重写）+ 触发 runsChanged 广播。 */
   private persistRuns(): void {
     try {
-      writeFileSync(this.runsFile, JSON.stringify(this.runs, null, 2), 'utf8');
+      writeJsonAtomicSync(this.runsFile, this.runs);
     } catch (err) {
-      log.error('cron', 'runs persist failed', { file: this.runsFile }, err);
+      reportPersistError('cron', this.runsFile, err);
     }
     for (const listener of this.runsListeners) {
       try {

@@ -15,13 +15,14 @@
  */
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
 import { app } from 'electron';
 
 import { log } from '../log/logger';
+import { writeJsonAtomicSync } from '../util/atomicFile';
 
 const execFileAsync = promisify(execFile);
 
@@ -139,7 +140,7 @@ async function ensureCompiled(): Promise<string> {
     log.error(SCOPE, 'toast sidecar compile failed', { csc }, err);
     throw new Error(`toast 侧车编译失败：${detail.slice(0, 500)}`);
   }
-  writeFileSync(stampFile, JSON.stringify(current), 'utf8');
+  writeJsonAtomicSync(stampFile, current);
   log.info(SCOPE, 'toast sidecar compiled', { exe });
   return exe;
 }

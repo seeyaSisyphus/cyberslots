@@ -12,13 +12,14 @@
  * 日志只记 endpoint 主机与状态码，通知标题/正文/payload 绝不落盘。
  */
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { app } from 'electron';
 import webpush, { WebPushError } from 'web-push';
 
 import type { PairedDevicePublic, RemotePushDeviceView, WebPushConfig, WebPushPayload, WebPushSubscription } from '@shared/remote';
 import { log } from '../log/logger';
+import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
 import { decryptSecret, encryptSecret, isSecretStorageAvailable } from './secretStore';
 
 const SCOPE = 'remote.push';
@@ -252,10 +253,10 @@ export class WebPushService {
     const file = this.filePath();
     try {
       mkdirSync(dirname(file), { recursive: true });
-      writeFileSync(file, JSON.stringify(store, null, 2), 'utf8');
+      writeJsonAtomicSync(file, store);
       this.cache = store;
     } catch (err) {
-      log.warn(SCOPE, 'webpush store persist failed', { file }, err);
+      reportPersistError(SCOPE, file, err);
       this.cache = store; // 进程内仍生效；落盘失败下次重试
     }
   }
