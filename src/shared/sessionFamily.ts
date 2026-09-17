@@ -15,11 +15,25 @@
  * `mobile/vite.config.ts` 的 `@shared` 别名 + tsconfig paths 复用同一份实现
  * （构建期打包进产物，运行时无跨端依赖）—— 严禁再复制副本。 */
 
+import type { SessionStatus } from './types';
+
 export interface SessionFamilyNode {
   id: string;
   parentId?: string;
   updatedAt: number;
 }
+
+/** 会话状态排序权重 SSOT（「进行中优先」等状态排序按会话自身状态取值）：running
+ *  最优先，awaiting（待审批/提问）次之，error 再次；starting 仅引擎生命周期、
+ *  不算对话进行中，与 idle/closed 同级。 */
+export const SESSION_STATUS_RANK: Record<SessionStatus, number> = {
+  running: 0,
+  awaiting: 1,
+  error: 2,
+  starting: 3,
+  idle: 3,
+  closed: 3,
+};
 
 /**
  * 计算每个会话及其所有子孙的最大 updatedAt。

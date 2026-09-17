@@ -3,12 +3,17 @@
  * 数据源 = session.runtime 投影的引擎真实 goal 状态（goal.update 事件喂值，
  * 无客户端伪造）；计时在两次引擎结算推送间本地墙钟外推，台账放模块级——
  * 切会话回来组件重挂载时 ref 归零会把基线重置成旧快照值，长回合计时回跳。
+ * 控制面（暂停/继续、编辑、清除）经 session.goalControl / session.cancel RPC
+ * 直达桌面主进程，与桌面 GoalBar 同语义；编辑经 onEdit 回调回填输入框并进目标模式。
  */
 import { useEffect, useState } from 'react';
-import { Target } from 'lucide-react';
+import { Check, Pause, Pencil, Play, Target, Trash2 } from 'lucide-react';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
-import { useRemoteStore } from '../store/remoteStore';
+import { client, useRemoteStore } from '../store/remoteStore';
+import { haptics } from '../services/haptics';
+import { BrandSpinner } from './BrandSpinner';
+import { ConfirmDialog } from './ConfirmDialog';
 
 /** 计时锚点台账（模块级，按 sessionId）：换目标/快照值变化 → 重置外推基线；
  *  shown 单调不回跳；goal 清掉（complete/clear）后回收条目。 */
@@ -32,11 +37,30 @@ const STATUS_KEY: Record<string, MobileMsgKey> = {
   budgetLimited: 'goalPillBudgetLimited',
 };
 
-export default function GoalStatusPill({ sessionId, separator = false }: { sessionId: string; separator?: boolean }): JSX.Element | null {
+type GoalAction = 'pause' | 'resume' | 'clear';
+
+export default function GoalStatusPill({
+  sessionId,
+  separator = false,
+  onEdit,
+}: {
+  sessionId: string;
+  separator?: boolean;
+  /** 编辑 = 回填目标到输入框并进入目标模式（桌面 GoalBar onEdit 同语义）。 */
+  onEdit?: (objective: string) => void;
+}): JSX.Element | null {
   const t = useT();
   const goal = useRemoteStore((s) => s.runtimeBySession[sessionId]?.goal ?? null);
+  const session = useRemoteStore((s) => s.sessions.find((x) => x.id === sessionId));
+  const dispatching = useRemoteStore((s) => !!s.dispatching[sessionId]);
+  const showToast = useRemoteStore((s) => s.showToast);
+  const liveEditCap = useRemoteStore((s) => s.runtimeBySession[sessionId]?.capabilities?.goalLiveEdit);
   const active = goal?.status === 'active';
   const [, tick] = useState(0);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [alsoStop, setAlsoStop] = useState(true);
+  // 在途控制动作（按钮防重 + 就地位 BrandSpinner）；桌面 controlGoal 同语义。
+  const [pendingAction, setPendingAction] = useState<GoalAction | null>(null);
 
   // 本地走表：引擎只在结算点（回合边界/goal 工具调用）推 timeUsedSeconds，
   // 两次推送间按墙钟外推（桌面 GoalBar 同法）。
@@ -63,6 +87,73 @@ export default function GoalStatusPill({ sessionId, separator = false }: { sessi
   clock.shown = Math.max(clock.shown, extrapolated);
   clockLedger.set(sessionId, clock);
 
+  // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项（桌面同口径）。
+  const busy = session?.status === 'running' || session?.status === 'awaiting' || dispatching;
+  // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
+  // 不会真正重启引擎 —— 只保留编辑/清除（桌面 GoalBar 同规则）。
+  const claudeBlockedTerminal = session?.engine === 'claude' && goal.status === 'blocked';
+  // 中途替换能力（codex）：busy 时 goal 提交直发替换原 goal；不支持的引擎
+  //（kimi busy cancel 连坐 / claude 等待式）busy 时隐藏编辑入口，桌面 GoalBar 同规则。
+  const goalLiveEdit = liveEditCap ?? session?.engine === 'codex';
+
+  const control = async (action: GoalAction): Promise<void> => {
+    if (pendingAction) return;
+    haptics.impact('light');
+    setPendingAction(action);
+    try {
+      await client.call('session.goalControl', { sessionId, action }, 30_000);
+    } catch {
+      // 失败显性化（桌面 announceSystem 同语义）——静默吞掉「点了没反应」无从排查。
+      showToast(t('goalOpFailed'));
+    } finally {
+      setPendingAction(null);
+    }
+  };
+
+  const confirmDelete = (): void => {
+    if (pendingAction) return;
+    haptics.impact('heavy');
+    setPendingAction('clear');
+    void (async () => {
+      try {
+        // 先停回合再清 goal（桌面 GoalDeleteDialog 同顺序）：反过来先清的话
+        // cancel 内部暂停 goal 会扑空。停止只看真实可停状态 —— 勾选时回合
+        // 可能刚好已结束，按最新快照重查。
+        const st = useRemoteStore.getState();
+        const m = st.sessions.find((x) => x.id === sessionId);
+        const stillBusy = m?.status === 'running' || m?.status === 'awaiting' || !!st.dispatching[sessionId];
+        if (alsoStop && stillBusy) {
+          await client.call('session.cancel', { sessionId }, 30_000);
+        }
+        await client.call('session.goalControl', { sessionId, action: 'clear' }, 30_000);
+        setDeleteOpen(false);
+      } catch {
+        showToast(t('goalOpFailed'));
+      } finally {
+        setPendingAction(null);
+      }
+    })();
+  };
+
+  const actionBtn = (
+    action: GoalAction | 'edit',
+    label: string,
+    icon: JSX.Element,
+    onPress: () => void,
+    danger = false,
+  ): JSX.Element => (
+    <button
+      type="button"
+      aria-label={label}
+      disabled={pendingAction !== null}
+      onClick={onPress}
+      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
+      style={{ color: danger ? 'var(--err)' : 'var(--ink-faint)' }}
+    >
+      {pendingAction === action ? <BrandSpinner size={12} /> : icon}
+    </button>
+  );
+
   return (
     <div
       className="bg-bg-panel"
@@ -81,7 +172,52 @@ export default function GoalStatusPill({ sessionId, separator = false }: { sessi
         <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
           {fmtElapsedSec(clock.shown)}
         </span>
+        {!claudeBlockedTerminal &&
+          (goal.status === 'paused'
+            ? actionBtn('resume', t('goalResume'), <Play size={12} />, () => void control('resume'))
+            : actionBtn('pause', t('goalPause'), <Pause size={12} />, () => void control('pause')))}
+        {onEdit && (!busy || goalLiveEdit) &&
+          actionBtn('edit', t('goalEdit'), <Pencil size={12} />, () => {
+            haptics.impact('light');
+            onEdit(goal.objective);
+          })}
+        {actionBtn('clear', t('goalDelete'), <Trash2 size={12} />, () => {
+          haptics.impact('light');
+          setDeleteOpen(true);
+        }, true)}
       </div>
+      <ConfirmDialog
+        open={deleteOpen}
+        title={t('goalDeleteTitle')}
+        message={t('goalDeleteBody')}
+        confirmLabel={t('goalDeleteConfirm')}
+        danger
+        busy={pendingAction === 'clear'}
+        onConfirm={confirmDelete}
+        onClose={() => setDeleteOpen(false)}
+      >
+        {busy && (
+          <button
+            type="button"
+            role="checkbox"
+            aria-checked={alsoStop}
+            onClick={() => setAlsoStop(!alsoStop)}
+            className="mt-3 flex items-center gap-2 text-[12.5px] active:opacity-70"
+            style={{ color: 'var(--ink-soft)' }}
+          >
+            <span
+              className="flex h-4 w-4 shrink-0 items-center justify-center rounded-md text-white"
+              style={{
+                background: alsoStop ? 'var(--accent)' : 'var(--bg-panel)',
+                border: alsoStop ? 'none' : '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+              }}
+            >
+              {alsoStop && <Check size={11} />}
+            </span>
+            {t('goalDeleteStopAlso')}
+          </button>
+        )}
+      </ConfirmDialog>
     </div>
   );
 }

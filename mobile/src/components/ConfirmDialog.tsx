@@ -16,6 +16,8 @@ export interface ConfirmDialogProps {
   cancelLabel?: string;
   danger?: boolean;
   busy?: boolean;
+  /** 附加内容（如勾选项），渲染在说明文案与按钮组之间。 */
+  children?: React.ReactNode;
   onConfirm: () => void;
   onClose: () => void;
 }
@@ -28,6 +30,7 @@ export function ConfirmDialog({
   cancelLabel,
   danger = false,
   busy = false,
+  children,
   onConfirm,
   onClose,
 }: ConfirmDialogProps): JSX.Element | null {
@@ -72,6 +75,7 @@ export function ConfirmDialog({
         <div className="mt-2 text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
           {message}
         </div>
+        {children}
         <div className="mt-4 flex items-center justify-end gap-2">
           <button
             type="button"

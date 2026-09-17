@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeFamilyTimestamps, type SessionFamilyNode } from './sessionFamily';
+import { computeFamilyTimestamps, SESSION_STATUS_RANK, type SessionFamilyNode } from './sessionFamily';
 
 describe('computeFamilyTimestamps', () => {
   it('正确计算父子孙层级中的最大时间戳，父节点不被物理修改', () => {
@@ -44,5 +44,14 @@ describe('computeFamilyTimestamps', () => {
     const c: SessionFamilyNode = { id: 'C', parentId: 'missing', updatedAt: 5000 };
     const map = computeFamilyTimestamps([c]);
     expect(map.get('C')).toBe(5000);
+  });
+});
+
+describe('SESSION_STATUS_RANK', () => {
+  it('状态权重梯队：running > awaiting > error；starting 不算对话进行中', () => {
+    expect(SESSION_STATUS_RANK.running).toBeLessThan(SESSION_STATUS_RANK.awaiting);
+    expect(SESSION_STATUS_RANK.awaiting).toBeLessThan(SESSION_STATUS_RANK.error);
+    expect(SESSION_STATUS_RANK.starting).toBe(SESSION_STATUS_RANK.idle);
+    expect(SESSION_STATUS_RANK.starting).toBe(SESSION_STATUS_RANK.closed);
   });
 });

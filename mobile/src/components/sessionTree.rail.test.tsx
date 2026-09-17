@@ -4,7 +4,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { BranchRailWrapper } from './sessionTree';
+import { BranchRail, BranchRailWrapper, computeMobileRailProps } from './sessionTree';
 
 describe('BranchRailWrapper 导轨平滑淡出测试', () => {
   let host: HTMLDivElement;
@@ -57,5 +57,71 @@ describe('BranchRailWrapper 导轨平滑淡出测试', () => {
       root.render(<BranchRailWrapper depth={0} isLastChild={false} />);
     });
     expect(host.firstElementChild).toBeNull();
+  });
+});
+
+describe('BranchRail 祖先穿透线与连续性测试', () => {
+  let host: HTMLDivElement;
+
+  beforeEach(() => {
+    host = document.createElement('div');
+    document.body.appendChild(host);
+  });
+
+  afterEach(() => {
+    host.remove();
+  });
+
+  it('depth=2 且 hasAncestorSibling=true 时，在 left: 1px 渲染贯穿全高的直垂线', async () => {
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<BranchRail depth={2} isLastChild={true} hasAncestorSibling={true} />);
+    });
+
+    const spans = Array.from(host.querySelectorAll('span'));
+    // 应当有祖先贯穿线 span (top-0 bottom-0 left: 1px)
+    const passThrough = spans.find((s) => s.style.left === '1px' && s.className.includes('top-0') && s.className.includes('bottom-0'));
+    expect(passThrough).toBeTruthy();
+  });
+
+  it('depth=2 且 hasAncestorSibling=false 时，不渲染 left: 1px 的多余贯穿线', async () => {
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(<BranchRail depth={2} isLastChild={true} hasAncestorSibling={false} />);
+    });
+
+    const spans = Array.from(host.querySelectorAll('span'));
+    const passThrough = spans.find((s) => s.style.left === '1px');
+    expect(passThrough).toBeUndefined();
+  });
+});
+
+describe('computeMobileRailProps 算法验证（用户实测截图场景）', () => {
+  it('正确识别用户截图中的多级嵌套并为 depth 2 注入 hasAncestorSibling=true', () => {
+    // 对应用户截图：
+    // Row 0: Subagent未跟随主模型 (depth 0)
+    // Row 1: Subagent未跟随主模型 (depth 1)
+    // Row 2: 手机设置subagent (depth 1, hasChildren)
+    // Row 3: 手机设置subagent (depth 2)
+    // Row 4: 语音不回显 (depth 1)
+    const visibleRows = [
+      { depth: 0 },
+      { depth: 1 },
+      { depth: 1 },
+      { depth: 2 },
+      { depth: 1 },
+    ];
+
+    const props = computeMobileRailProps(visibleRows);
+    expect(props[0]).toEqual({ isLastChild: false, hasAncestorSibling: false });
+    // Row 1: 后续有 depth 1 兄弟 -> isLastChild = false
+    expect(props[1]).toEqual({ isLastChild: false, hasAncestorSibling: false });
+    // Row 2: 后续仍有 Row 4 (depth 1) 兄弟 -> isLastChild = false
+    expect(props[2]).toEqual({ isLastChild: false, hasAncestorSibling: false });
+    // Row 3 (重点)：depth 2，后续仍有一级分支 Row 4 存活，必须 hasAncestorSibling=true 贯穿直下！
+    // 同时在 depth 2 自身范围内没有后续二级兄弟，isLastChild = true 收口
+    expect(props[3]).toEqual({ isLastChild: true, hasAncestorSibling: true });
+    // Row 4: 最后一个一级分支，isLastChild = true
+    expect(props[4]).toEqual({ isLastChild: true, hasAncestorSibling: false });
   });
 });

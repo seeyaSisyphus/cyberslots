@@ -248,6 +248,9 @@ export default function RaceFireSheet({
             sttFinalTextRef.current = nextFinal;
             setSttFinalText(nextFinal);
           }
+          // 服务端空文本中间帧（slice_type=1）绝不擦除已识别文本：保留最后一次非空 interim，
+          // 直到 final 到达或结算落框，杜绝「识别文字凭空消失」
+          if (sliceType !== 0 && !text.trim() && sttInterimRef.current.trim()) return;
           sttInterimRef.current = text;
           setSttInterim(text);
         },
@@ -300,7 +303,7 @@ export default function RaceFireSheet({
       sttInterimRef.current = '';
       sttLastPromotedRef.current = '';
     }
-  }, [completeVoiceFinish, showToast]);
+  }, [sessionId, completeVoiceFinish, showToast]);
 
   const toggleVoiceInput = useCallback((): void => {
     if (sttFinishingRef.current) {

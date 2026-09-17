@@ -165,17 +165,79 @@ export function filterCollapsedBranches(
 
   return result;
 }
+export interface MobileRailProps {
+  isLastChild: boolean;
+  hasAncestorSibling: boolean;
+}
+
+/**
+ * 沿可见行列表动态推导移动端导轨连续性元数据：
+ * 1. hasAncestorSibling：当 depth >= 2 时，判定在跳出根会话家族（depth < 1）之前是否仍有一级分支可见；
+ *    若存在，则在 left: 1px 处自顶至底无缝贯穿，杜绝一级干线被二级子树截断；
+ * 2. isLastChild：在当前深度的所属父级范围中，判定后续是否仍有可见同级兄弟；若无则收口。
+ */
+export function computeMobileRailProps(
+  visibleRows: Array<{ depth: number }>,
+): MobileRailProps[] {
+  const n = visibleRows.length;
+  const result: MobileRailProps[] = [];
+
+  for (let i = 0; i < n; i++) {
+    const depth = visibleRows[i]!.depth;
+    if (depth <= 0) {
+      result.push({ isLastChild: false, hasAncestorSibling: false });
+      continue;
+    }
+
+    // 1. 祖先穿透线：若 depth >= 2，检查在跳出根节点（depth < 1）之前，是否仍有 depth === 1 的同级兄弟
+    let hasAncestorSibling = false;
+    if (depth >= 2) {
+      for (let j = i + 1; j < n; j++) {
+        const d = visibleRows[j]!.depth;
+        if (d < 1) break; // 已经跳出了当前根会话家族
+        if (d === 1) {
+          hasAncestorSibling = true;
+          break;
+        }
+      }
+    }
+
+    // 2. 当前深度是否为最后一个可见同级子节点
+    let isLastChild = true;
+    for (let j = i + 1; j < n; j++) {
+      const d = visibleRows[j]!.depth;
+      if (d < depth) break; // 已经跳出了当前层级的父节点范围
+      if (d === depth) {
+        isLastChild = false;
+        break;
+      }
+    }
+
+    result.push({ isLastChild, hasAncestorSibling });
+  }
+
+  return result;
+}
 
 /**
  * BranchRail — 分支引线导轨。
  *
  * 视觉实现：
  * - 纯 CSS 矢量圆角引线，免去 SVG 百分比拉伸与视图裁切问题；
- * - 1.5px 线宽，柔和低透明墨色（var(--ink) 18% 透明度）；
+ * - 1.5px 线宽，柔和低透明墨色（var(--ink) 11% 透明度）；
  * - 曲线中心精准正对子卡片 32px 头像垂直中线（y = 28px 从卡顶开始算，y = 36px 从 -top-2 开始算）；
- * - 非末尾子分支引线向下贯通，无缝与后续兄弟节点的顶部引线衔接。
+ * - 非末尾子分支引线向下贯通，无缝与后续兄弟节点的顶部引线衔接；
+ * - 祖先层级穿透：当 depth >= 2 且一级兄弟分支在后续仍存活时，在 left: 1px 处自顶至底贯穿，杜绝断线。
  */
-export function BranchRail({ depth, isLastChild }: { depth: number; isLastChild: boolean }): JSX.Element {
+export function BranchRail({
+  depth,
+  isLastChild,
+  hasAncestorSibling = false,
+}: {
+  depth: number;
+  isLastChild: boolean;
+  hasAncestorSibling?: boolean;
+}): JSX.Element {
   const isDepth2 = depth >= 2;
   // depth=1 导轨干线钉在 left: 1px 对齐主对话边框；depth=2 钉在 left: 18px 对齐一级分支边框（最左侧不绘制孤立多余的虚假轴线）
   const trunkLeft = isDepth2 ? 18 : 1;
@@ -189,6 +251,18 @@ export function BranchRail({ depth, isLastChild }: { depth: number; isLastChild:
       style={{ width }}
       aria-hidden="true"
     >
+      {/* 祖先层级穿透线：当 depth >= 2 且一级分支在后续仍有未结束的兄弟时，
+          在 left: 1px 处自顶至底无缝贯穿，防止一级干线被二级子树截断断裂 */}
+      {isDepth2 && hasAncestorSibling && (
+        <span
+          className="absolute top-0 bottom-0 w-[1.5px]"
+          style={{
+            left: 1,
+            background: lineColor,
+          }}
+        />
+      )}
+
       {/* 顶部进线：自上方直接父/兄节点底部（-top-2 = -8px）无缝垂下至拐角顶部 */}
       <span
         className="absolute top-0 w-[1.5px]"
@@ -235,9 +309,11 @@ export function BranchRail({ depth, isLastChild }: { depth: number; isLastChild:
 export function BranchRailWrapper({
   depth,
   isLastChild,
+  hasAncestorSibling = false,
 }: {
   depth: number;
   isLastChild: boolean;
+  hasAncestorSibling?: boolean;
 }): JSX.Element | null {
   const [leavingDepth, setLeavingDepth] = useState<number | null>(null);
   const prevDepthRef = useRef(depth);
@@ -268,7 +344,7 @@ export function BranchRailWrapper({
       }`}
       style={{ willChange: isLeaving ? 'opacity' : undefined }}
     >
-      <BranchRail depth={activeDepth} isLastChild={isLastChild} />
+      <BranchRail depth={activeDepth} isLastChild={isLastChild} hasAncestorSibling={hasAncestorSibling} />
     </div>
   );
 }
