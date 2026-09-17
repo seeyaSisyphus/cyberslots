@@ -3,6 +3,10 @@
  * 收齐 POST /question/{id}/reply（answers 按问对齐 string[][]）；跳过/auto/回声
  * 路径分别走 reject / 不出卡 / 清账收卡。
  * 不经真实 server：stub fetch 捕获出站请求，直调私有 onSse 驱动事件流。
+ *
+ * 另含 task 子会话（子代理）过程流转录采集回归：hub stub 按 sessionID 捕获子会话
+ * listener，驱动 message.updated / message.part.updated 验证转录下发（子会话事件不进
+ * 父回合状态机）。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -653,5 +657,254 @@ describe('OpencodeAdapter 待办回填与 todo.updated（plan.update 口径）',
     expect(plan).toMatchObject({ turnId: 0, entries: [{ content: '任务A', status: 'completed' }] });
     expect(plan).not.toHaveProperty('sessionLevel');
     void adapter.dispose();
+  });
+});
+
+describe('OpencodeAdapter 子代理过程流（子会话转录）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const toolUpserts = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+  /** 带转录增量的 tool.upsert（父 task 卡的过程流通道）。 */
+  const transcriptUpserts = (events: EngineEvent[], callId: string) =>
+    toolUpserts(events).filter((e) => e.toolCallId === callId && !!e.content?.progress?.transcript?.length);
+
+  /**
+   * 建适配器并把父会话推进到「task 工具已派生子会话 child-1」的状态：hub stub 按
+   * sessionID 捕获订阅回调（真实 hub 就是按 properties.sessionID 分发 —— 子会话的
+   * 事件只到子会话 listener，父会话 listener 永远收不到）。
+   */
+  async function setupChild(opts?: { background?: boolean; status?: string }): Promise<{
+    adapter: OpencodeAdapter;
+    as: AdapterInternals;
+    events: EngineEvent[];
+    listeners: Map<string, (evt: OpencodeSseEvent) => void>;
+    /** 子会话退订函数调用次数（断言「恰好释放一次」）。 */
+    unsubCount: Map<string, number>;
+    run: Promise<void>;
+  }> {
+    const events: EngineEvent[] = [];
+    const listeners = new Map<string, (evt: OpencodeSseEvent) => void>();
+    const unsubCount = new Map<string, number>();
+    const hub = {
+      subscribe: (_dir: string, sessionID: string, fn: (evt: OpencodeSseEvent) => void) => {
+        listeners.set(sessionID, fn);
+        return () => {
+          unsubCount.set(sessionID, (unsubCount.get(sessionID) ?? 0) + 1);
+          listeners.delete(sessionID);
+        };
+      },
+    } as never;
+    vi.stubGlobal('fetch', () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(true) }));
+    const adapter = new OpencodeAdapter({ cwd: '.' }, hostStub, hub, (e) => events.push(e));
+    const as = adapter as unknown as AdapterInternals;
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant', sessionID: 's1' } } });
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p1',
+          messageID: 'm1',
+          sessionID: 's1',
+          type: 'tool',
+          tool: 'task',
+          callID: 'c1',
+          state: {
+            status: opts?.status ?? 'running',
+            input: { description: '调研方案' },
+            metadata: opts?.background ? { background: true, sessionId: 'child-1' } : { sessionId: 'child-1' },
+          },
+        },
+      },
+    });
+    return { adapter, as, events, listeners, unsubCount, run };
+  }
+
+  /** 以真实 hub 的分发路径（子会话 listener）投递一条子会话事件。 */
+  const childSse = (listeners: Map<string, (evt: OpencodeSseEvent) => void>, evt: OpencodeSseEvent): void => {
+    const fn = listeners.get('child-1');
+    if (!fn) throw new Error('child-1 listener missing');
+    fn(evt);
+  };
+
+  it('子会话 message.updated 登记角色 → text part 还原成转录条目下发到父卡（P1 回归）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    childSse(listeners, {
+      type: 'message.updated',
+      properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } },
+    });
+    childSse(listeners, {
+      type: 'message.part.updated',
+      properties: {
+        sessionID: 'child-1',
+        part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: 'hello' },
+      },
+    });
+    const ups = transcriptUpserts(events, 'c1');
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.content!.progress!.transcript![0]).toMatchObject({ kind: 'text', text: 'hello' });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('慢订阅：子会话首个工具快照即终态时，同一调用内回填输出', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    childSse(listeners, {
+      type: 'message.updated',
+      properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } },
+    });
+    childSse(listeners, {
+      type: 'message.part.updated',
+      properties: {
+        sessionID: 'child-1',
+        part: {
+          id: 'cp1',
+          messageID: 'cm1',
+          sessionID: 'child-1',
+          type: 'tool',
+          tool: 'bash',
+          callID: 'ct1',
+          state: { status: 'completed', input: { command: 'ls' }, output: 'OUT' },
+        },
+      },
+    });
+    const ups = transcriptUpserts(events, 'c1');
+    expect(ups.length).toBeGreaterThan(0);
+    expect(ups[ups.length - 1]!.content!.progress!.transcript![0]).toMatchObject({
+      kind: 'tool_call',
+      toolCallId: 'ct1',
+      output: 'OUT',
+      ok: true,
+    });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('后台派发回执（metadata.background）：父卡收尾不退订子会话，过程流继续可达', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild({ background: true, status: 'completed' });
+    expect(listeners.has('child-1')).toBe(true);
+    childSse(listeners, {
+      type: 'message.updated',
+      properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } },
+    });
+    childSse(listeners, {
+      type: 'message.part.updated',
+      properties: {
+        sessionID: 'child-1',
+        part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: 'bg' },
+      },
+    });
+    expect(transcriptUpserts(events, 'c1')).toHaveLength(1);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('正文续写走尾沿节流：窗口内多次 delta 合并，冲出的仍是当前累积全文', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    childSse(listeners, {
+      type: 'message.updated',
+      properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } },
+    });
+    const textPart = (text: string) => ({
+      type: 'message.part.updated' as const,
+      properties: {
+        sessionID: 'child-1',
+        part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text },
+      },
+    });
+    // 首帧 = 新条目（结构事件）：立即出卡。
+    childSse(listeners, textPart('hello'));
+    expect(transcriptUpserts(events, 'c1')).toHaveLength(1);
+    // 续写在节流窗口内：只标记脏，不逐条下发。
+    childSse(listeners, textPart('hello world'));
+    expect(transcriptUpserts(events, 'c1')).toHaveLength(1);
+    // 窗口到点冲刷：带的是**当前**累积全文（不是 schedule 时刻的快照）。
+    await vi.advanceTimersByTimeAsync(300);
+    const ups = transcriptUpserts(events, 'c1');
+    expect(ups).toHaveLength(2);
+    expect(ups[1]!.content!.progress!.transcript![0]).toMatchObject({ kind: 'text', text: 'hello world' });
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('子会话 session.idle：退订恰好一次且可重入，释放后不再下发任何事件', async () => {
+    const { adapter, as, events, listeners, unsubCount, run } = await setupChild();
+    const fn = listeners.get('child-1')!;
+    // busy 不是终态：不释放。
+    fn({ type: 'session.status', properties: { sessionID: 'child-1', status: { type: 'busy' } } });
+    expect(unsubCount.get('child-1') ?? 0).toBe(0);
+    expect(listeners.has('child-1')).toBe(true);
+    // 先建立转录基线（角色 + 一段正文）。
+    fn({ type: 'message.updated', properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } } });
+    fn({
+      type: 'message.part.updated',
+      properties: { sessionID: 'child-1', part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: 'hello' } },
+    });
+    const before = transcriptUpserts(events, 'c1').length;
+    expect(before).toBeGreaterThan(0);
+    // 子会话终态：释放订阅。
+    fn({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    expect(unsubCount.get('child-1')).toBe(1);
+    expect(listeners.has('child-1')).toBe(false);
+    // 幂等：释放后同一 listener 再收一条 idle（hub 已派发在手 / 重复投递）不重复退订、不抛。
+    expect(() => fn({ type: 'session.idle', properties: { sessionID: 'child-1' } })).not.toThrow();
+    expect(unsubCount.get('child-1')).toBe(1);
+    // 释放后绝不 emit：迟到的 part 快照不产生新转录条目。
+    fn({
+      type: 'message.part.updated',
+      properties: { sessionID: 'child-1', part: { id: 'cp2', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: 'late' } },
+    });
+    expect(transcriptUpserts(events, 'c1')).toHaveLength(before);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('子会话终态先冲刷挂起的尾段正文再释放：session.idle 与 session.status(idle) 同口径', async () => {
+    const textPart = (text: string) => ({
+      type: 'message.part.updated' as const,
+      properties: { sessionID: 'child-1', part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text } },
+    });
+    // 形态一：session.idle
+    const a = await setupChild();
+    const fnA = a.listeners.get('child-1')!;
+    fnA({ type: 'message.updated', properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } } });
+    fnA(textPart('hello')); // 首帧 = 新条目：立即出卡
+    fnA(textPart('hello world')); // 续写：进节流窗口，尚未下发
+    expect(transcriptUpserts(a.events, 'c1')).toHaveLength(1);
+    fnA({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    const upsA = transcriptUpserts(a.events, 'c1');
+    expect(upsA).toHaveLength(2);
+    expect(upsA[1]!.content!.progress!.transcript![0]).toMatchObject({ kind: 'text', text: 'hello world' });
+    expect(a.unsubCount.get('child-1')).toBe(1);
+    a.as.onSse({ type: 'session.idle', properties: {} });
+    await a.run;
+    await a.adapter.dispose();
+    // 形态二：session.status{status.type=idle} 走同一出口。
+    const b = await setupChild();
+    const fnB = b.listeners.get('child-1')!;
+    fnB({ type: 'message.updated', properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } } });
+    fnB(textPart('a'));
+    fnB(textPart('ab'));
+    expect(transcriptUpserts(b.events, 'c1')).toHaveLength(1);
+    fnB({ type: 'session.status', properties: { sessionID: 'child-1', status: { type: 'idle' } } });
+    const upsB = transcriptUpserts(b.events, 'c1');
+    expect(upsB).toHaveLength(2);
+    expect(upsB[1]!.content!.progress!.transcript![0]).toMatchObject({ kind: 'text', text: 'ab' });
+    expect(b.unsubCount.get('child-1')).toBe(1);
+    b.as.onSse({ type: 'session.idle', properties: {} });
+    await b.run;
+    await b.adapter.dispose();
   });
 });

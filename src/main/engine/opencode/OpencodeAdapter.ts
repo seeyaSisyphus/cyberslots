@@ -36,7 +36,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { truncateMiddle } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime, isTextLikePath } from '../attachments';
@@ -85,6 +85,14 @@ interface ChildSubagentView {
   partSent: Map<string, number>;
   /** 子会话内工具 callID → transcript 下标（结果到达时回填输出）。 */
   toolAt: Map<string, number>;
+  /** 子代理自己的 `<think>` 分流器 —— 与主会话共用会在主/子文本交错时串台。 */
+  splitter: ThinkSplitter;
+  /** 卡面实时进度行（最新一段正文的末个非空行，≤160 字符）。 */
+  line?: string;
+  /** 尾沿节流器：正文续写合并重发（每卡一实例；终态/dispose 必须 cancel）。 */
+  coalescer: TailCoalescer;
+  /** 是否有挂起的尾沿重发（结构事件前据此补一刀，避免无谓的重复下发）。 */
+  tailDirty: boolean;
 }
 
 export interface OpencodeAdapterOptions {
@@ -135,6 +143,8 @@ const SUBAGENT_TRANSCRIPT_MAX = 400;
 /** 子代理工具入参 / 工具结果的截断上限（展开区可读即可，全量会撑爆落盘）。 */
 const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
 const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
+/** 子代理过程流尾沿节流窗口（ms）：正文续写合并成一次重发，结构事件立即出卡。 */
+const SUBAGENT_TRANSCRIPT_FLUSH_MS = 300;
 export class OpencodeAdapter implements EngineAdapter {
   /** opencode parts 只有 PDF 有原生文档 file part（application/pdf）；
    *  Word/Excel 当前会退化成路径附注，仍由客户端本地抽文本兜底。 */
@@ -344,6 +354,9 @@ export class OpencodeAdapter implements EngineAdapter {
     this.disposed = true;
     this.hubUnsub?.();
     this.hubUnsub = undefined;
+    // 子会话批量收摊（与单卡释放同一出口）；销毁期不再冲刷尾段 —— emit 出口随
+    // dispose 关闭。残留退订句柄兜底再扫一遍。
+    for (const childId of [...this.childSessions.keys()]) this.releaseChild(childId, { flushTail: false });
     for (const unsub of this.childUnsubs.values()) unsub();
     this.childUnsubs.clear();
     this.childSessions.clear();
@@ -921,6 +934,13 @@ export class OpencodeAdapter implements EngineAdapter {
       seq: 0,
       partSent: new Map(),
       toolAt: new Map(),
+      splitter: new ThinkSplitter(),
+      // 尾沿回调实时读 view.transcript 的当前尾条（绝不捕获调用点快照）。
+      coalescer: createTailCoalescer(SUBAGENT_TRANSCRIPT_FLUSH_MS, () => {
+        view.tailDirty = false;
+        this.emitChildTail(view);
+      }),
+      tailDirty: false,
     };
     this.childSessions.set(childSessionId, view);
     this.childUnsubs.set(
@@ -930,14 +950,57 @@ export class OpencodeAdapter implements EngineAdapter {
     log.info('engine.opencode', 'subscribed child session for subagent transcript', { childSessionId, toolCallId });
   }
 
-  /** 子会话事件 → 父卡过程流（只取 part 事件；子会话的回合状态机不进父回合）。 */
+  /** 子会话收摊唯一出口：先把挂起的尾段正文冲刷出去（终态收尾），再退订 + 摘账 +
+   *  停掉节流定时器。幂等；释放后不再 emit（陈旧 listener 由 onChildSse 的台账守卫
+   *  拦住）。flushTail:false 供销毁期批量收摊（emit 出口已随 dispose 关闭）。 */
+  private releaseChild(childId: string, opts?: { flushTail?: boolean }): void {
+    const view = this.childSessions.get(childId);
+    if (!view) {
+      // 台账已摘但退订句柄残留（异常路径）—— 兜底释放句柄，保持幂等。
+      this.childUnsubs.get(childId)?.();
+      this.childUnsubs.delete(childId);
+      return;
+    }
+    if (opts?.flushTail !== false && view.tailDirty) view.coalescer.flush();
+    view.coalescer.cancel();
+    this.childUnsubs.get(childId)?.();
+    this.childUnsubs.delete(childId);
+    this.childSessions.delete(childId);
+  }
+
+  /** 子会话事件 → 父卡过程流（只取消息/part/子会话终态事件；子会话的回合状态机不进父回合）。 */
   private onChildSse(childSessionId: string, view: ChildSubagentView, evt: OpencodeSseEvent): void {
-    if (evt.type !== 'message.part.updated') return;
+    // 陈旧 listener（释放后 hub 已派发在手的投递 / 重复投递）一律不再动作：
+    // 释放后绝不再 emit，同时保证释放路径可重入。
+    if (this.childSessions.get(childSessionId) !== view) return;
     const props = (evt.properties ?? {}) as Json;
+    if (evt.type === 'message.updated') {
+      // hub 严格按 properties.sessionID 分发 —— 子会话的 message.updated 只会到达
+      // 这里（父会话的监听器收不到）。不在此登记角色，下面的 part 过滤就会把子代理
+      // 的 part 全部丢掉（角色表恒空 → 转录恒空）。这里只记角色，不跑父回合的开络
+      // /用量状态机（子代理有自己的回合与 token 账）。
+      const info = props.info as Json | undefined;
+      const mid = String(info?.id ?? '');
+      if (mid) this.rememberMsg(this.messageRoles, mid, String(info?.role ?? ''));
+      return;
+    }
+    // 子会话终态 = session.idle（1.18.x 实证语义：该会话无在途回合，与 opencode 自己的
+    // ACP runUntilIdle 同口径）或 session.status{status.type='idle'} 的同一信号：先冲刷
+    // 挂起的尾段正文，再释放订阅。只收摊子会话，不碰父卡（父卡生命周期归父 task part /
+    // 回执逻辑）；idle 后迟到的 part 快照与主会话同一口径不再收（尾段由增量 + 此处冲刷保底）。
+    const status = (props.status ?? {}) as Json;
+    if (evt.type === 'session.idle' || (evt.type === 'session.status' && status.type === 'idle')) {
+      this.releaseChild(childSessionId);
+      return;
+    }
+    if (evt.type !== 'message.part.updated') return;
     const part = props.part as Json | undefined;
     if (!part || String(part.sessionID ?? '') !== childSessionId) return;
     const role = this.messageRoles.get(String(part.messageID ?? ''));
-    if (role !== 'assistant') return; // 子会话的 user echo 不渲染
+    // 只丢**确知**是 user echo 的 part：早于本订阅的 message.updated 不会补发，
+    // 已送达的 part 角色未知时实际上就是 assistant 的 —— 宁可多画也不能让转录
+    // 丢空（漏记一条 message.updated 时同样由此兜住）。
+    if (role === 'user') return;
     this.onChildPart(view, part);
   }
 
@@ -952,7 +1015,7 @@ export class OpencodeAdapter implements EngineAdapter {
         view.partSent.set(partID, full.length);
         const delta = full.slice(sent);
         // MiniMax 一类把 <think> 内联在 text 里，与主会话同一分流器口径。
-        for (const seg of this.splitter.push(delta)) {
+        for (const seg of view.splitter.push(delta)) {
           this.pushChildTranscript(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
         }
         return;
@@ -970,15 +1033,16 @@ export class OpencodeAdapter implements EngineAdapter {
         const input = (state.input ?? {}) as Json;
         const status = String(state.status ?? 'pending');
         const callId = String(part.callID ?? partID);
-        const at = view.toolAt.get(callId);
+        let at = view.toolAt.get(callId);
         if (at == null) {
-          const idx = this.pushChildTranscript(view, 'tool_call', String(part.tool ?? 'tool'), {
+          at = this.pushChildTranscript(view, 'tool_call', String(part.tool ?? 'tool'), {
             input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
             toolCallId: callId,
             toolKind: mapToolKind(String(part.tool ?? '')),
           });
-          view.toolAt.set(callId, idx);
-          return;
+          view.toolAt.set(callId, at);
+          // 刻意不 return：慢订阅时首个快照就可能已是终态（part 早跑完了），
+          // 直接落到下面的终态回填，否则这次工具的输出永远拿不到。
         }
         // 终态才回填输出（running 期 output 可能是增量流，只认 completed/error）。
         if (status !== 'completed' && status !== 'error') return;
@@ -1004,13 +1068,30 @@ export class OpencodeAdapter implements EngineAdapter {
     const open = view.openKind === kind && view.openIdx != null ? view.openIdx : undefined;
     if ((kind === 'text' || kind === 'think') && open != null && view.transcript[open]) {
       const prev = view.transcript[open]!;
-      const full: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${text}` };
+      const full: SubagentTranscriptEntry = {
+        ...prev,
+        // 存储侧头+尾截断（引擎全量长度另记在 partSent，delta 算术不受影响）。
+        text: truncateMiddle(`${prev.text ?? ''}${text}`, SUBAGENT_TRANSCRIPT_TEXT_MAX),
+      };
       view.transcript[open] = full;
-      this.emitChildTranscript(view, full);
+      this.updateChildLine(view, text);
+      // 续写 = 非结构事件：只标脏，交尾沿节流器合并重发（窗口内多次 delta 只出一次）。
+      view.tailDirty = true;
+      view.coalescer.schedule();
       return open;
     }
+    // 新条目 = 结构事件：先把挂起的旧尾条补到最新（此刻它仍是尾条），再立即出卡 ——
+    // 顺序反了（先 push 再 flush）会把旧尾条的尾段文字永远丢在过期版本上。
+    this.flushChildPending(view);
+    const isText = kind === 'text' || kind === 'think';
     view.seq += 1;
-    const full: SubagentTranscriptEntry = { ...extra, kind, text, seq: view.seq, ts: Date.now() };
+    const full: SubagentTranscriptEntry = {
+      ...extra,
+      kind,
+      text: isText ? truncateMiddle(text, SUBAGENT_TRANSCRIPT_TEXT_MAX) : text,
+      seq: view.seq,
+      ts: Date.now(),
+    };
     view.transcript.push(full);
     if (view.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
       view.transcript.splice(0, view.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
@@ -1018,15 +1099,19 @@ export class OpencodeAdapter implements EngineAdapter {
         if (i < SUBAGENT_TRANSCRIPT_MAX) view.toolAt.set(key, i - 1);
       }
     }
-    const isText = kind === 'text' || kind === 'think';
     view.openIdx = isText ? view.transcript.length - 1 : undefined;
     view.openKind = isText ? kind : undefined;
-    this.emitChildTranscript(view, full);
+    if (isText) this.updateChildLine(view, text);
+    // 结构事件走 flush：读当前尾条 = 刚建的这一条（绝不进节流窗口）。
+    view.coalescer.flush();
     return view.transcript.length - 1;
   }
 
   /** 工具输出回填（kind 保持 tool_call；改成 tool_result 会丢失与工具名的配对）。 */
   private fillChildTool(view: ChildSubagentView, at: number, output: string, ok: boolean): void {
+    // 结果回填是结构事件：先把挂起的尾条（正文）补到最新，再立即下发回填后的卡 ——
+    // 这张卡不一定在尾条位置，故不能走 flush 的「读当前尾条」通道。
+    this.flushChildPending(view);
     const full: SubagentTranscriptEntry = { ...view.transcript[at]!, output, ok };
     view.transcript[at] = full;
     this.emitChildTranscript(view, full);
@@ -1037,8 +1122,29 @@ export class OpencodeAdapter implements EngineAdapter {
       type: 'tool.upsert',
       turnId: this.turnId,
       toolCallId: view.toolCallId,
-      content: { progress: { line: '', transcript: [entry] } },
+      // 进度行与转录同通道下发（折叠卡的「在途实时进度行」读 progress.line）：
+      // 每次转录下发都带上视图当前值，否则子代理跑起来后这行大半时间是空的。
+      content: { progress: { line: view.line ?? '', transcript: [entry] } },
     });
+  }
+
+  /** 尾沿重发：读**当前**尾条（绝不捕获调用点快照 —— 定时器触发时正文已继续
+   *  累加，重发旧快照会把尾段文字永远留在过期版本上）。 */
+  private emitChildTail(view: ChildSubagentView): void {
+    const tail = view.transcript[view.transcript.length - 1];
+    if (tail) this.emitChildTranscript(view, tail);
+  }
+
+  /** 结构事件前的兜底：有挂起的尾沿重发就先冲刷一刀（同样是读当前尾条）。 */
+  private flushChildPending(view: ChildSubagentView): void {
+    if (!view.tailDirty) return;
+    view.coalescer.flush();
+  }
+
+  /** 卡面进度行 = 最新一段正文的末个非空行（≤160 字符，对齐 KimiKapAdapter 口径）。 */
+  private updateChildLine(view: ChildSubagentView, text: string): void {
+    const line = text.split(/\r?\n/).filter((l) => l.trim()).pop();
+    if (line) view.line = line.trim().slice(0, 160);
   }
 
   private subscribe(): void {
@@ -1347,13 +1453,13 @@ export class OpencodeAdapter implements EngineAdapter {
         }
         // 前台 task 终态 = 子会话也跑完了：过程流已收全，此刻释放子会话订阅
         //（/event 是 directory 级全流，长期挂着的子订阅只会浪费分发）。
-        if (tool.toLowerCase() === 'task' && (status === 'completed' || status === 'error')) {
+        // 后台派发例外（meta.background）：回执卡「派发即终态」而子代理仍在服务端
+        // 续跑 —— 此刻退订等于把它后续的过程流（转录的唯一来源）整段丢掉。
+        if (tool.toLowerCase() === 'task' && (status === 'completed' || status === 'error') && meta.background !== true) {
           const callId = String(part.callID ?? partID);
           for (const [childId, view] of this.childSessions) {
             if (view.toolCallId !== callId) continue;
-            this.childUnsubs.get(childId)?.();
-            this.childUnsubs.delete(childId);
-            this.childSessions.delete(childId);
+            this.releaseChild(childId); // 收摊唯一出口：冲刷尾段 + 退订 + 摘账
           }
         }
         this.emit({

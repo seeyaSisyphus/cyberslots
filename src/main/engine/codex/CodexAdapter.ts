@@ -26,7 +26,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
-import { truncateMiddle } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
@@ -61,6 +61,8 @@ const SUBAGENT_TRANSCRIPT_MAX = 400;
 /** 子代理工具命令/输出的截断上限（展开区可读即可，全量会撑爆落盘）。 */
 const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
 const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
+/** 转录尾沿节流窗口（正文 delta 合并下发；结构事件 / 终态强制 flush）。 */
+const SUBAGENT_TRANSCRIPT_TAIL_MS = 300;
 
 /** v1 专有协作工具：出现任意一个即可判定当前 thread 跑在 v1 工具面。 */
 const V1_ONLY_COLLAB_TOOLS = new Set(['send_input', 'resume_agent', 'close_agent']);
@@ -97,6 +99,12 @@ interface SubagentCard {
   seq: number;
   openIdx?: number;
   openKind?: 'text' | 'think';
+  /** 最近一条真实进度行 —— 转录事件随行携带（空串会把卡内实时进度行冲空）。 */
+  line?: string;
+  /** 待兑现的转录尾沿条目 seq（节流器回调按它取卡内**当前**条目重发）。 */
+  pendingTailSeq?: number;
+  /** 正文续写尾沿节流器（结构事件 / 终态 flush；卡销毁时 cancel）。 */
+  tailCoalescer: TailCoalescer;
   /** 已建卡的工具 item id → transcript 下标（结果到达时就地回填终态与输出）。 */
   toolAt: Map<string, number>;
 }
@@ -504,6 +512,8 @@ export class CodexAdapter implements EngineAdapter {
     this.pendingSteerIds.clear();
     for (const card of this.subagentCards.values()) {
       if (card.pending) clearTimeout(card.pending);
+      // 会话销毁路径不 emit（对齐「不广播」口径），只停掉转录尾沿定时器。
+      card.tailCoalescer.cancel();
     }
     this.subagentCards.clear();
     for (const [id, pending] of this.pendingApprovals) {
@@ -1176,7 +1186,12 @@ export class CodexAdapter implements EngineAdapter {
   private subagentCard(thread: string, model?: string): SubagentCard {
     let card = this.subagentCards.get(thread);
     if (card) return card;
-    card = { toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0, transcript: [], seq: 0, toolAt: new Map() };
+    card = {
+      toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0,
+      transcript: [], seq: 0, toolAt: new Map(),
+      // 正文 delta 合并 300ms 下发（防每 delta 重发全文的 O(n²) 放大）；结构事件/终态 flush。
+      tailCoalescer: createTailCoalescer(SUBAGENT_TRANSCRIPT_TAIL_MS, () => this.flushSubagentTranscriptTail(thread)),
+    };
     this.subagentCards.set(thread, card);
     log.debug('engine.codex', 'subagent card opened', { threadId: thread });
     this.emit({
@@ -1192,6 +1207,17 @@ export class CodexAdapter implements EngineAdapter {
     return card;
   }
 
+  /** 转录尾沿兑现（节流器回调）：按 seq 取卡内**当前**条目重发 —— 绝不发调度时
+   *  抓的旧快照；卡已收/已清理时静默（尾沿随卡一起丢弃）。 */
+  private flushSubagentTranscriptTail(thread: string): void {
+    const card = this.subagentCards.get(thread);
+    const seq = card?.pendingTailSeq;
+    if (!card || seq == null) return;
+    card.pendingTailSeq = undefined;
+    const entry = card.transcript.find((e) => e.seq === seq);
+    if (entry) this.emitSubagentTranscript(card, entry);
+  }
+
   /** 子代理过程流追加（text/think 续写同一条目并重发全文；工具调用/结果各开
    *  一条新 seq）。返回值 = 该条目在 transcript 中的下标（工具结果回填用）。 */
   private pushSubagentTranscript(
@@ -1201,14 +1227,26 @@ export class CodexAdapter implements EngineAdapter {
     const kind = entry.kind;
     const open = card.openKind === kind && card.openIdx != null ? card.openIdx : undefined;
     if ((kind === 'text' || kind === 'think') && open != null && card.transcript[open]) {
+      // 正文是累积流（引擎发 delta）：拼接后按 seq 就地更新并走**尾沿节流** ——
+      // 每个 delta 直发全文是 O(n²) 的 IPC 与落盘放大（见 createTailCoalescer）；
+      // 条目正文同时按 SUBAGENT_TRANSCRIPT_TEXT_MAX 截断（头 + … + 尾）。
       const prev = card.transcript[open]!;
-      const full: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${entry.text ?? ''}` };
+      const full: SubagentTranscriptEntry = {
+        ...prev,
+        text: truncateMiddle(`${prev.text ?? ''}${entry.text ?? ''}`, SUBAGENT_TRANSCRIPT_TEXT_MAX),
+      };
       card.transcript[open] = full;
-      this.emitSubagentTranscript(card, full);
+      card.pendingTailSeq = full.seq;
+      card.tailCoalescer.schedule();
       return open;
     }
+    // 结构事件（工具开条目 / 结果回填）：先把待发的正文尾沿兑现，再开新条目。
+    card.tailCoalescer.flush();
     card.seq += 1;
     const full: SubagentTranscriptEntry = { ...entry, seq: card.seq, ts: Date.now() };
+    if (full.kind === 'text' || full.kind === 'think') {
+      full.text = truncateMiddle(full.text ?? '', SUBAGENT_TRANSCRIPT_TEXT_MAX);
+    }
     card.transcript.push(full);
     if (card.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
       card.transcript.splice(0, card.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
@@ -1229,6 +1267,8 @@ export class CodexAdapter implements EngineAdapter {
   private fillSubagentTool(card: SubagentCard, itemId: string, output: string, ok: boolean): void {
     const at = card.toolAt.get(itemId);
     if (at == null || !card.transcript[at]) return;
+    // 结构事件：先把待发的正文尾沿兑现，再回填结果。
+    card.tailCoalescer.flush();
     const full: SubagentTranscriptEntry = { ...card.transcript[at]!, output, ok };
     card.transcript[at] = full;
     this.emitSubagentTranscript(card, full);
@@ -1240,13 +1280,13 @@ export class CodexAdapter implements EngineAdapter {
       type: 'tool.upsert',
       turnId: this.turnId,
       toolCallId: card.toolCallId,
-      content: { progress: { line: '', transcript: [entry] } },
+      content: { progress: { line: card.line ?? '', transcript: [entry] } },
     });
   }
 
   /** 进度行节流：窗口内只留最新一条，尾条到时必发；force = 立发（对齐 kimi）。 */
   private pushSubagentLine(card: SubagentCard, line: string, force: boolean): void {
-    const text = line.slice(0, 160);
+    card.line = line.slice(0, 160);
     const emitNow = (): void => {
       card.lastEmit = Date.now();
       if (card.pending) {
@@ -1257,7 +1297,7 @@ export class CodexAdapter implements EngineAdapter {
         type: 'tool.upsert',
         turnId: this.turnId,
         toolCallId: card.toolCallId,
-        content: { progress: { line: text } },
+        content: { progress: { line: card.line ?? '' } },
       });
     };
     const elapsed = Date.now() - card.lastEmit;
@@ -1330,6 +1370,9 @@ export class CodexAdapter implements EngineAdapter {
     const card = this.subagentCards.get(thread);
     if (!card) return;
     if (card.pending) clearTimeout(card.pending);
+    // 终态前兑现转录尾沿（最后一段正文可能还在节流窗口里），再停表。
+    card.tailCoalescer.flush();
+    card.tailCoalescer.cancel();
     // 子代理用量并入待结算池：下一个回合统计行（prompt 或 background）统一加上。
     if (card.usageAccum) {
       const acc = normalizeBreakdown(card.usageAccum);

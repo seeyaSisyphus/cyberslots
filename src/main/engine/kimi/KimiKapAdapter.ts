@@ -38,7 +38,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
-import { truncateMiddle } from '@shared/subagentTranscript';
+import { createTailCoalescer, SUBAGENT_TRANSCRIPT_TEXT_MAX, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
@@ -99,8 +99,8 @@ const KNOWN_IGNORED_EVENTS = new Set([
   'warning',
 ]);
 
-/** 子代理卡进度行节流间隔 — assistant.delta 频率很高，逐条转发会刷爆
- *  IPC/渲染；尾条在子代理终态事件时强制冲刷，不丢最后一行。 */
+/** 子代理卡进度行 / 转录尾沿的节流间隔 — assistant.delta 频率很高，逐条转发
+ *  会刷爆 IPC/渲染；尾条在结构事件与子代理终态时强制冲刷，不丢最后一段。 */
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
 
 /** 子代理过程流环形上限（防消息 payload / 落盘膨胀；与 claude 卡同思路）。 */
@@ -133,6 +133,10 @@ interface SubagentView {
   /** 进行中的 text/think 条目号（同一 seq 内续写；切 kind / 遇工具即另开）。 */
   openIdx?: number;
   openKind?: 'text' | 'think';
+  /** 转录尾沿节流器：正文续写走 schedule（窗口内合并、尾条必发），结构事件
+   *  （另起段落 / 工具卡 / 终态）走 flush 立发；收卡、回合收尾与 dispose 一律
+   *  cancel。onFlush 现场读回 transcript 当前条目，闭包绝不持条目快照。 */
+  coalescer: TailCoalescer;
 }
 
 /** 一次 question 下发的全量子问题 + 已收集答案（按子问题 id 记账）。 */
@@ -374,6 +378,7 @@ export class KimiKapAdapter implements EngineAdapter {
     this.stopGoalPoll();
     for (const view of this.subagents.values()) {
       if (view.pending) clearTimeout(view.pending);
+      view.coalescer.cancel();
     }
     this.subagents.clear();
     this.agentToolCalls.clear();
@@ -490,6 +495,8 @@ export class KimiKapAdapter implements EngineAdapter {
       clearInterval(watchdog);
       this.turnWatchdog.disarm();
       this.active = undefined;
+      // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
+      this.cancelSubagentCoalescers();
       if (!this.disposed && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -734,6 +741,8 @@ export class KimiKapAdapter implements EngineAdapter {
       this.emit({ type: 'turn.ended', turnId: localTurn, stopReason: 'error', backgroundPending: this.hasBackgroundPending() });
     } finally {
       this.active = undefined;
+      // 回合收尾：清在途转录节流定时器（尾条不丢，见 cancelSubagentCoalescers）。
+      this.cancelSubagentCoalescers();
       if (!this.disposed && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -1237,6 +1246,8 @@ export class KimiKapAdapter implements EngineAdapter {
         if (this.bgTurn && engineTid === this.bgTurn.engineTurnId) {
           const local = this.bgTurn.localTurn;
           this.bgTurn = undefined;
+          // 引擎自发回合收尾：同清在途转录节流定时器。
+          this.cancelSubagentCoalescers();
           this.emit({
             type: 'turn.ended',
             turnId: local,
@@ -1457,6 +1468,8 @@ export class KimiKapAdapter implements EngineAdapter {
           });
           this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
+          // 合成回合收尾：同清在途转录节流定时器。
+          this.cancelSubagentCoalescers();
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
         } else if (this.active) {
           // 引擎内部压缩（活跃回合内发生，无合成回合）：完成态工具行提示 ——
@@ -1490,6 +1503,8 @@ export class KimiKapAdapter implements EngineAdapter {
           });
           this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
+          // 合成回合收尾：同清在途转录节流定时器。
+          this.cancelSubagentCoalescers();
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
         } else if (type === 'compaction.blocked') {
           // 无合成回合（多因回合进行中）：手动压缩竞态下原本毫无反馈 —— 显性化。
@@ -1587,6 +1602,8 @@ export class KimiKapAdapter implements EngineAdapter {
         lastEmit: 0,
         transcript: [],
         seq: 0,
+        // 正文续写 300ms 尾沿合并下发（结构事件 / 终态走 flush 立发）。
+        coalescer: createTailCoalescer(SUBAGENT_PROGRESS_THROTTLE_MS, () => this.flushSubagentText(view)),
       };
       this.subagents.set(id, view);
       // 独立卡（后台 / swarm / 嵌套 / 旧引擎）的真实终态由引擎后续
@@ -1614,7 +1631,10 @@ export class KimiKapAdapter implements EngineAdapter {
       this.pushSubagentLine(view, `${L('已挂起：', 'Suspended: ')}${String(p.reason ?? '')}`, true);
       return;
     }
-    // 终态：completed / failed — 清节流器、收卡。
+    // 终态：completed / failed — 先强制冲刷在途正文尾条（绝不丢最后一截），
+    // 再清进度行 / 转录节流定时器、收卡。
+    view.coalescer.flush();
+    view.coalescer.cancel();
     if (view.pending) clearTimeout(view.pending);
     this.subagents.delete(id);
     const ok = type === 'subagent.completed';
@@ -1653,12 +1673,16 @@ export class KimiKapAdapter implements EngineAdapter {
       const lastIdx = view.transcript.length - 1;
       if (view.openKind === kind && lastIdx >= 0 && lastIdx === view.openIdx) {
         const prev = view.transcript[lastIdx]!;
-        const next: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${delta}` };
-        view.transcript[lastIdx] = next;
-        this.emitSubagentTranscript(view, next);
+        // 正文续写只落缓冲 + 预约尾沿节流：逐 delta 直发 = 每次重发全文的
+        // O(n²) IPC / 落盘放大；正文封顶 8KB（头 + … + 尾，防长正文撑爆）。
+        view.transcript[lastIdx] = {
+          ...prev,
+          text: truncateMiddle(`${prev.text ?? ''}${delta}`, SUBAGENT_TRANSCRIPT_TEXT_MAX),
+        };
+        view.coalescer.schedule();
         return;
       }
-      this.appendSubagentTranscript(view, { kind, text: delta });
+      this.appendSubagentTranscript(view, { kind, text: truncateMiddle(delta, SUBAGENT_TRANSCRIPT_TEXT_MAX) });
       return;
     }
     if (type === 'tool.call.started') {
@@ -1717,6 +1741,9 @@ export class KimiKapAdapter implements EngineAdapter {
     view: SubagentView,
     entry: Omit<SubagentTranscriptEntry, 'seq' | 'ts'>,
   ): void {
+    // 结构事件（另起正文段 / 工具卡 / 结果）先行冲刷在途正文尾条，再落新条目：
+    // 渲染层按 seq 顺序拼流，尾条后到会把新条目顶到错误的时序位置。
+    view.coalescer.flush();
     view.seq += 1;
     const full: SubagentTranscriptEntry = { ...entry, seq: view.seq, ts: Date.now() };
     view.transcript.push(full);
@@ -1737,6 +1764,21 @@ export class KimiKapAdapter implements EngineAdapter {
       toolCallId: view.toolCallId,
       content: { progress: { line: view.line ?? '', transcript: [entry] } },
     });
+  }
+
+  /** 尾沿节流到点 / 结构事件 / 终态强制冲刷：现场从 transcript 读回当前 open
+   *  条目再下发 —— 读闭包快照会把节流窗口内的中间态当尾条发出去，丢最新增量。 */
+  private flushSubagentText(view: SubagentView): void {
+    const idx = view.openIdx;
+    const entry = idx == null ? undefined : view.transcript[idx];
+    if (entry) this.emitSubagentTranscript(view, entry);
+  }
+
+  /** 回合收尾：清掉在途的转录节流定时器。定时器只负责补发尾条，条目与其最新
+   *  文本始终在 transcript 里 —— 后续任一事件或子代理终态 flush 都会照常重发，
+   *  此处只防陈旧定时器跨回合再补一枪；卡本身不随回合销毁（后台子代理跨回合）。 */
+  private cancelSubagentCoalescers(): void {
+    for (const view of this.subagents.values()) view.coalescer.cancel();
   }
 
   /** 「Waiting up to Ns for task <id>」等待卡标题改写：后台任务 id 已登记

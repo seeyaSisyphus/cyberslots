@@ -475,7 +475,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         )}
       </button>
       {/* 子代理过程流放大入口：与「展开」解耦（展开是就地内嵌，放大进贴底大抽屉）。
-          span + role 而非 button —— 它嵌在整行 button 内（嵌套 button 是非法 HTML）。 */}
+          与整行展开按钮同处头部 flex 行、互为兄弟节点。 */}
       {transcript.length > 0 && (
         <span
           role="button"

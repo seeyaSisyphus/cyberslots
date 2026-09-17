@@ -27,6 +27,9 @@ import { MdFenceScope } from '../mdFence';
 import { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
 import MdPre from './MdCodeBlock';
 import { useT } from '../i18n';
+import { useEscClose } from '../hooks/useEscClose';
+import { useOverlayTransition } from '../hooks/useOverlayTransition';
+import { MOTION_MODAL } from '../lib/motionTokens';
 
 type TxMessage = TranscriptMessage;
 type TxStreamItem = StreamItemOf<TxMessage>;
@@ -225,20 +228,19 @@ export function SubagentTranscriptModal({
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
-  if (!open) return null;
+  const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
+  useEscClose(open, onClose);
+  if (!mounted) return null;
+  const backdropCls = stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in';
+  const modalCls = stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in';
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8" onClick={onClose}>
+    <div
+      className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-8 ${backdropCls}`}
+      onClick={onClose}
+    >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl"
+        className={`flex h-full w-full max-w-4xl flex-col rounded-2xl border border-line bg-bg shadow-2xl ${modalCls}`}
       >
         <div className="flex shrink-0 items-center gap-2 border-b border-line px-5 py-2.5">
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>

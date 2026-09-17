@@ -47,6 +47,13 @@ export interface TranscriptMessage {
 const TITLE_MAX = 80;
 
 /**
+ * text/think 条目的正文上限（字符）。条目按 delta 累积、**每次变化重发全文**，
+ * 无上限时一条长正文（30KB 级）会把 IPC 与消息落盘一起吹成 O(n²) 放大；8KB
+ * 足够还原阅读，且与工具入参/输出同走 truncateMiddle 口径（头 + … + 尾）。
+ */
+export const SUBAGENT_TRANSCRIPT_TEXT_MAX = 8 * 1024;
+
+/**
  * 超长文本按「头 + … + 尾」截断：工具入参看头部最有用、工具输出结论在尾部，
  * 两头都留比单纯尾截更符合阅读预期（适配层落盘与远端投影共用同一口径）。
  */
@@ -55,6 +62,53 @@ export function truncateMiddle(text: string, max: number): string {
   const head = Math.floor(max * 0.6);
   const tail = max - head;
   return `${text.slice(0, head)}…${text.slice(text.length - tail)}`;
+}
+
+/**
+ * 尾沿节流器：窗口内多次 schedule 合并成一次 onFlush，且**尾条必发**（定时器
+ * 补齐）—— 子代理过程流按 delta 到达，逐条直发等于把「每次变化重发全文」
+ * 的 O(n²) 放大原样搬到 IPC。结构事件（工具开条目 / 结果回填 / 终态）走
+ * flush() 立即出，保证卡片结构实时；纯正文续写走 schedule() 合并。
+ *
+ * 每个子代理卡一个实例；卡片终态或 dispose 时必须 cancel()，否则闭包会把
+ * 已收卡的陈旧状态再发一次。
+ */
+export interface TailCoalescer {
+  schedule(): void;
+  flush(): void;
+  cancel(): void;
+}
+
+export function createTailCoalescer(windowMs: number, onFlush: () => void): TailCoalescer {
+  let last = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const run = (): void => {
+    if (timer) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+    last = Date.now();
+    onFlush();
+  };
+  return {
+    schedule(): void {
+      const elapsed = Date.now() - last;
+      if (elapsed >= windowMs) {
+        run();
+        return;
+      }
+      if (!timer) timer = setTimeout(run, windowMs - elapsed);
+    },
+    flush(): void {
+      run();
+    },
+    cancel(): void {
+      if (timer) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    },
+  };
 }
 
 /** 工具卡标题：取首行截断；无文本时回落工具名。 */

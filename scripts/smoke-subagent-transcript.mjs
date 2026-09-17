@@ -20,7 +20,7 @@ const dir = mkdtempSync(join(tmpdir(), 'tx-smoke-'));
 const entry = join(dir, 'entry.ts');
 writeFileSync(
   entry,
-  `export { buildTranscriptMessages, truncateMiddle } from ${JSON.stringify(
+  `export { buildTranscriptMessages, truncateMiddle, createTailCoalescer, SUBAGENT_TRANSCRIPT_TEXT_MAX } from ${JSON.stringify(
     join(process.cwd(), 'src/shared/subagentTranscript.ts').replace(/\\/g, '/'),
   )};
 export { buildStream, foldFinishedTurns } from ${JSON.stringify(
@@ -107,6 +107,50 @@ const check = (name, cond, extra) => {
   const cut = mod.truncateMiddle(long, 100);
   check('⑥ 截断保留头部', cut.startsWith('H'), cut.slice(0, 10));
   check('⑥ 截断保留尾部', cut.endsWith('TAIL'), cut.slice(-10));
+}
+
+// ⑦ 转录正文上限：text/think 条目按 delta 累积重发全文，必须封顶
+{
+  const MAX = mod.SUBAGENT_TRANSCRIPT_TEXT_MAX;
+  check('⑦ 正文上限常量为 8KB', MAX === 8192, MAX);
+  const huge = 'x'.repeat(30 * 1024);
+  const cut = mod.truncateMiddle(huge, MAX);
+  check('⑦ 30KB 正文被压到上限量级', cut.length <= MAX + 1, cut.length);
+  check('⑦ 截断后仍保头部', cut.startsWith('xxx'), cut.slice(0, 8));
+}
+
+// ⑧ 尾沿节流器：窗口内合并、尾条必发、结构事件立发、cancel 静默
+{
+  let n = 0;
+  const c = mod.createTailCoalescer(20, () => { n += 1; });
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  c.schedule();
+  check('⑧ 首帧立发（窗口外不等）', n === 1, n);
+
+  for (let i = 0; i < 5; i++) c.schedule();
+  check('⑧ 窗口内多次 schedule 合并成一条尾巴', n === 1, n);
+  await sleep(60);
+  check('⑧ 尾条定时补发且只补一次', n === 2, n);
+  await sleep(60);
+  check('⑧ 补发后不再重复', n === 2, n);
+
+  // 强制冲刷：挂起尾巴立发，且不再被定时器重复发送
+  c.schedule(); // 窗口已过 → 立发
+  c.schedule(); // 挂起
+  const before = n;
+  c.flush();
+  check('⑧ flush 立发挂起尾巴', n === before + 1, { n, before });
+  await sleep(60);
+  check('⑧ flush 后定时器不再重复补发', n === before + 1, { n, before });
+
+  // cancel：挂起尾巴被吞掉（卡片已收卡时不得再发陈旧状态）
+  c.schedule(); // 立发
+  c.schedule(); // 挂起
+  const afterFlush = n;
+  c.cancel();
+  await sleep(60);
+  check('⑧ cancel 吞掉挂起尾巴', n === afterFlush, { n, afterFlush });
 }
 
 console.log(failures === 0 ? '\nsmoke: 全部通过' : `\nsmoke: ${failures} 项失败`);

@@ -65,7 +65,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { truncateMiddle } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { fillEditCounts } from '../editCounts';
@@ -586,6 +586,8 @@ export class ClaudeAdapter implements EngineAdapter {
     this.settleGoalCommand(false);
     for (const card of this.subagentCards.values()) {
       if (card.pending) clearTimeout(card.pending);
+      // 会话销毁路径不 emit（对齐「不广播」口径），只停掉转录尾沿定时器。
+      card.tailCoalescer.cancel();
     }
     this.subagentCards.clear();
     this.asyncTaskIds.clear();
@@ -1536,6 +1538,9 @@ export class ClaudeAdapter implements EngineAdapter {
           }
         }
         const meta = this.subagentCardMeta(card);
+        // 终态前兑现转录尾沿（最后一段正文可能还在节流窗口里），再停表。
+        card.tailCoalescer.flush();
+        card.tailCoalescer.cancel();
         this.subagentCards.delete(toolUseId);
         const status = str(ev.status);
         const summary = str(ev.summary) ?? (card.textBuf.trim() || undefined);
@@ -1893,6 +1898,9 @@ export class ClaudeAdapter implements EngineAdapter {
   private cancelOpenSubagentCards(): void {
     for (const [id, card] of this.subagentCards) {
       if (card.pending) clearTimeout(card.pending);
+      // 卡要收 canceled 了：先把待发的转录尾沿兑现，再停表。
+      card.tailCoalescer.flush();
+      card.tailCoalescer.cancel();
       this.emit({ type: 'tool.upsert', turnId: this.turnId, toolCallId: id, status: 'canceled' });
     }
     this.subagentCards.clear();
@@ -1978,6 +1986,7 @@ export class ClaudeAdapter implements EngineAdapter {
       if (text) {
         this.turnOutputChars += text.length;
           if (subagentId) {
+            this.markSubagentDelta(subagentId, 'text');
             this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
             this.pushSubagentTranscript(subagentId, { kind: 'text', text });
           } else this.emit({ type: 'text.delta', turnId, text });
@@ -1986,6 +1995,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const text = String(delta.thinking ?? '');
       if (text) {
           if (subagentId) {
+            this.markSubagentDelta(subagentId, 'think');
             this.pushSubagentLine(subagentId, text, false, 'think', { kind: 'think', title: text.slice(0, 200), ts: Date.now() });
             this.pushSubagentTranscript(subagentId, { kind: 'think', text });
           } else this.emit({ type: 'thinking.delta', turnId, text });
@@ -2027,9 +2037,14 @@ export class ClaudeAdapter implements EngineAdapter {
         // 消息」转发子代理正文（非 stream_event delta），必须在此驱动卡内进度行
         // 并累积摘要缓冲 —— 否则子代理正文被写死缓冲、永不显示（回归锚点）。
         if (subagentId) {
-          const text = String(block.text ?? '');
-          this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
-          this.pushSubagentTranscript(subagentId, { kind: 'text', text });
+          // 双通道并存的 CLI 版本：delta 已逐字送达同一份正文，完整块再推一次会让
+          // 展开区正文翻倍（对齐主线程「完整 text 块不重复 emit」防双显）；未见
+          // delta 时完整块仍是唯一来源（2.1.x --forward-subagent-text 回归锚点）。
+          if (!this.subagentCards.get(subagentId)?.sawTextDelta) {
+            const text = String(block.text ?? '');
+            this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
+            this.pushSubagentTranscript(subagentId, { kind: 'text', text });
+          }
         }
         // plan 模式的计划不经正文：写计划文件后由 ExitPlanMode 呈现，宿主侧
         // 注入 input.plan → emitToolUse 投 plan.update；最终文本只是普通回复。
@@ -2037,7 +2052,8 @@ export class ClaudeAdapter implements EngineAdapter {
       } else if (btype === 'thinking') {
         // 子代理 thinking 块（同一 flag 转发 "text and thinking blocks"）——
         // 主线程思考已由 stream_event thinking_delta 推送，这里只处理子代理。
-        if (subagentId) {
+        // 子代理 thinking 同 text：delta 已送达时完整块跳过（防展开区翻倍）。
+        if (subagentId && !this.subagentCards.get(subagentId)?.sawThinkDelta) {
           const thinking = String(block.thinking ?? '');
           if (thinking) {
             this.pushSubagentLine(subagentId, thinking, false, 'think', { kind: 'think', title: thinking.slice(0, 200), ts: Date.now() });
@@ -2272,6 +2288,9 @@ export class ClaudeAdapter implements EngineAdapter {
       }
       // 同步子代理收卡（旧协议路径）：结果文本优先；引擎不提供结果摘要时回退
       // 子代理正文缓冲（textBuf 尾部），避免正文累积后随卡片删除而永久丢失。
+      // 收卡前兑现转录尾沿（最后一段正文可能还在节流窗口里），再停表。
+      subCard.tailCoalescer.flush();
+      subCard.tailCoalescer.cancel();
       this.subagentCards.delete(id);
       const summary = content || (subCard.textBuf.trim() || undefined);
         const cardMeta = this.subagentCardMeta(subCard);
@@ -2312,7 +2331,11 @@ export class ClaudeAdapter implements EngineAdapter {
   private subagentCard(taskToolUseId: string): ClaudeSubagentCard {
     let card = this.subagentCards.get(taskToolUseId);
     if (card) return card;
-      card = { textBuf: '', thinkBuf: '', tail: [], events: [], transcript: [], seq: 0, lastEmit: 0 };
+      card = {
+        textBuf: '', thinkBuf: '', tail: [], events: [], transcript: [], seq: 0, lastEmit: 0,
+        // 正文 delta 合并 300ms 下发（防每 delta 重发全文的 O(n²) 放大）；结构事件/终态 flush。
+        tailCoalescer: createTailCoalescer(SUBAGENT_TRANSCRIPT_TAIL_MS, () => this.flushSubagentTranscriptTail(taskToolUseId)),
+      };
     this.subagentCards.set(taskToolUseId, card);
     return card;
   }
@@ -2353,7 +2376,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const pc = this.pendingClose.get(taskToolUseId);
       if (pc) this.scheduleSubagentClose(taskToolUseId, pc.isError, pc.summary, pc.turnId, pc.meta);
     }
-    const clipped = line.slice(0, 160);
+    card.line = line.slice(0, 160);
     const tail = card.tail.slice(-SUBAGENT_TAIL_EMIT);
     const events = card.events.slice(-SUBAGENT_EVENTS_EMIT);
     const emitNow = (): void => {
@@ -2366,12 +2389,32 @@ export class ClaudeAdapter implements EngineAdapter {
         type: "tool.upsert",
         turnId: this.turnId,
         toolCallId: taskToolUseId,
-        content: { progress: { line: clipped, tail, events }, subagent: this.subagentCardMeta(card) },
+        content: { progress: { line: card.line ?? '', tail, events }, subagent: this.subagentCardMeta(card) },
       });
     };
     const elapsed = Date.now() - card.lastEmit;
     if (force || elapsed >= SUBAGENT_PROGRESS_THROTTLE_MS) emitNow();
     else if (!card.pending) card.pending = setTimeout(emitNow, SUBAGENT_PROGRESS_THROTTLE_MS - elapsed);
+  }
+
+  /** 转录尾沿兑现（节流器回调）：按 seq 取卡内**当前**条目重发 —— 绝不发调度时
+   *  抓的旧快照；卡已收/已清理时静默（尾沿随卡一起丢弃）。 */
+  private flushSubagentTranscriptTail(taskToolUseId: string): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    const seq = card?.pendingTailSeq;
+    if (!card || seq == null) return;
+    card.pendingTailSeq = undefined;
+    const entry = card.transcript.find((e) => e.seq === seq);
+    if (entry) this.emitSubagentTranscript(taskToolUseId, entry);
+  }
+
+  /** 流式 delta 到达标记（仅 handleStreamEvent 用）：完整块与 delta 双通道并存的
+   *  CLI 版本下跳过重复的完整块 —— 同一份正文绝不下发两次。 */
+  private markSubagentDelta(taskToolUseId: string, kind: 'text' | 'think'): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return;
+    if (kind === 'text') card.sawTextDelta = true;
+    else card.sawThinkDelta = true;
   }
 
   /** 子代理过程流追加（text/think 续写同一条目并重发全文；工具调用/结果各开
@@ -2385,15 +2428,26 @@ export class ClaudeAdapter implements EngineAdapter {
     const kind = entry.kind;
     const open = card.openKind === kind && card.openIdx != null ? card.openIdx : undefined;
     if ((kind === 'text' || kind === 'think') && open != null && card.transcript[open]) {
-      // 正文是累积流（引擎发 delta）：拼接后重发该条目全文。
+      // 正文是累积流（引擎发 delta）：拼接后按 seq 就地更新并走**尾沿节流** ——
+      // 每个 delta 直发全文是 O(n²) 的 IPC 与落盘放大（见 createTailCoalescer）；
+      // 条目正文同时按 SUBAGENT_TRANSCRIPT_TEXT_MAX 截断（头 + … + 尾）。
       const prev = card.transcript[open]!;
-      const full: SubagentTranscriptEntry = { ...prev, text: `${prev.text ?? ''}${entry.text ?? ''}` };
+      const full: SubagentTranscriptEntry = {
+        ...prev,
+        text: truncateMiddle(`${prev.text ?? ''}${entry.text ?? ''}`, SUBAGENT_TRANSCRIPT_TEXT_MAX),
+      };
       card.transcript[open] = full;
-      this.emitSubagentTranscript(taskToolUseId, full);
+      card.pendingTailSeq = full.seq;
+      card.tailCoalescer.schedule();
       return;
     }
+    // 结构事件（工具开条目 / 结果回填）：先把待发的正文尾沿兑现，再开新条目。
+    card.tailCoalescer.flush();
     card.seq += 1;
     const full: SubagentTranscriptEntry = { ...entry, seq: card.seq, ts: Date.now() };
+    if (full.kind === 'text' || full.kind === 'think') {
+      full.text = truncateMiddle(full.text ?? '', SUBAGENT_TRANSCRIPT_TEXT_MAX);
+    }
     card.transcript.push(full);
     if (card.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
       card.transcript.splice(0, card.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
@@ -2404,13 +2458,17 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emitSubagentTranscript(taskToolUseId, full);
   }
 
-  /** 单条过程流条目的增量下发（渲染层按 seq 整体替换，幂等抗丢帧）。 */
+  /** 单条过程流条目的增量下发（渲染层按 seq 整体替换，幂等抗丢帧）。进度行取卡片
+   *  当前真值 —— 转录事件频率远高于进度行节流，空 line 会把卡内实时进度行冲成
+   *  空白（渲染层 progress 是浅合并覆盖语义，对齐 kimi KAP 口径）。 */
   private emitSubagentTranscript(taskToolUseId: string, entry: SubagentTranscriptEntry): void {
+    const card = this.subagentCards.get(taskToolUseId);
+    if (!card) return; // 卡已收/已清理：不再补发（无主 upsert 会在时间线造幽灵卡）
     this.emit({
       type: 'tool.upsert',
       turnId: this.turnId,
       toolCallId: taskToolUseId,
-      content: { progress: { line: '', transcript: [entry] } },
+      content: { progress: { line: card.line ?? '', transcript: [entry] } },
     });
   }
 
@@ -3079,6 +3137,8 @@ const SUBAGENT_TRANSCRIPT_MAX = 400;
 /** 子代理工具入参 / 工具结果的截断上限（展开区可读即可，全量会撑爆落盘）。 */
 const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
 const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
+/** 转录尾沿节流窗口（正文 delta 合并下发；结构事件 / 终态强制 flush）。 */
+const SUBAGENT_TRANSCRIPT_TAIL_MS = 300;
 
 /** 子代理（Task 工具）卡状态。 */
 interface ClaudeSubagentCard {
@@ -3098,6 +3158,15 @@ interface ClaudeSubagentCard {
   /** 进行中的正文条目下标（同 kind 续写目标；工具调用/结果将其清空）。 */
   openIdx?: number;
   openKind?: 'text' | 'think';
+  /** 最近一条真实进度行 —— 转录事件随行携带（空串会把卡内实时进度行冲空）。 */
+  line?: string;
+  /** 流式 delta 已送达标记：完整块与 delta 双通道并存的 CLI 版本防正文翻倍。 */
+  sawTextDelta?: boolean;
+  sawThinkDelta?: boolean;
+  /** 待兑现的转录尾沿条目 seq（节流器回调按它取卡内**当前**条目重发）。 */
+  pendingTailSeq?: number;
+  /** 正文续写尾沿节流器（结构事件 / 终态 flush；卡销毁时 cancel）。 */
+  tailCoalescer: TailCoalescer;
   /** 异步/同步终态报告里的实际模型与统计。 */
   model?: string;
   modelsUsed?: string[];

@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX } from '@shared/subagentTranscript';
 import { KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
 
@@ -614,5 +615,91 @@ describe('KimiKapAdapter 后台任务等待卡标题（task id → 可读名）'
     const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
     expect(wait?.title).toBe('Waiting up to 300s for task bash-unknown9');
     await adapter.dispose();
+  });
+});
+// ---------------------------------------------------------------- 子代理转录（尾沿节流 / 封顶）
+
+/**
+ * 子代理转录下发回归锚点 —— ① 正文续写走 300ms 尾沿节流：N 个 delta 只出
+ * 常数级 upsert（根治「每次变化重发全文」的 O(n²) IPC / 落盘放大）；② text
+ * 条目正文封顶 8KB 且按「头 + … + 尾」截断（两头都留）；③ 结构事件（工具卡）
+ * 先冲刷在途尾条再落新条目，顺序与窗口内最新增量都不丢；④ 终态先冲刷尾条
+ * 再收卡，收卡后 cancel 不得补发陈旧尾条。直调私有 onEvent + fake timers 驱动。
+ */
+const transcripts = (events: EngineEvent[]) =>
+  upserts(events).flatMap((e) => e.content?.progress?.transcript ?? []);
+
+describe('KimiKapAdapter 子代理转录下发（尾沿节流 + 封顶）', () => {
+  it('1500 个 delta 只产生常数级下发，条目正文封顶 8KB 且头尾兼留', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeEventAdapter();
+      as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore', description: '长文' });
+      events.length = 0;
+      for (let i = 0; i < 1500; i++) {
+        as.onEvent('assistant.delta', { agentId: 'sa-1', delta: String(i % 10).repeat(20) });
+        if (i % 50 === 49) await vi.advanceTimersByTimeAsync(300);
+      }
+      const text = transcripts(events).filter((e) => e.kind === 'text');
+      // 逐 delta 直发的话是 1500 次；尾沿节流后是每窗口一条的量级。
+      expect(text.length).toBeGreaterThan(1);
+      expect(text.length).toBeLessThan(100);
+      expect(text.every((e) => e.seq === 1)).toBe(true);
+      const last = text.at(-1)!;
+      expect(last.text!.length).toBeLessThanOrEqual(SUBAGENT_TRANSCRIPT_TEXT_MAX + 1);
+      expect(last.text).toContain('…');
+      expect(last.text!.startsWith('0'.repeat(20))).toBe(true); // 头部保留
+      expect(last.text!.endsWith('9'.repeat(20))).toBe(true); // 尾部保留（末条 delta）
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('结构事件（工具卡）先冲刷在途尾条再落新条目 —— 顺序与窗口内增量都不丢', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeEventAdapter();
+      as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore', description: '任务' });
+      events.length = 0;
+      as.onEvent('assistant.delta', { agentId: 'sa-1', delta: '前半' }); // 窗口空：随建条目立发
+      as.onEvent('assistant.delta', { agentId: 'sa-1', delta: '尾段' }); // 窗口内：挂起待节流
+      as.onEvent('tool.call.started', { agentId: 'sa-1', toolCallId: 't-1', name: 'Read' });
+      expect(transcripts(events).map((e) => [e.kind, e.seq, e.text])).toEqual([
+        ['text', 1, '前半'],
+        ['text', 1, '前半尾段'],
+        ['tool_call', 2, 'Read'],
+      ]);
+      // 冲刷已拆掉悬挂定时器：推进后不得再补发陈旧尾条。
+      await vi.advanceTimersByTimeAsync(600);
+      expect(transcripts(events)).toHaveLength(3);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('终态：先冲刷在途尾条再收卡，收卡后不再补发', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeEventAdapter();
+      as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore', description: '任务' });
+      events.length = 0;
+      as.onEvent('assistant.delta', { agentId: 'sa-1', delta: '前半' }); // 立发
+      as.onEvent('assistant.delta', { agentId: 'sa-1', delta: '尾段' }); // 挂起
+      as.onEvent('subagent.completed', { subagentId: 'sa-1', resultSummary: '摘要' });
+      const idxFlush = events.findIndex(
+        (e) => e.type === 'tool.upsert' && e.content?.progress?.transcript?.[0]?.text === '前半尾段',
+      );
+      const idxDone = events.findIndex((e) => e.type === 'tool.upsert' && e.status === 'completed');
+      expect(idxFlush).toBeGreaterThanOrEqual(0);
+      expect(idxFlush).toBeLessThan(idxDone); // 尾条在终态收卡之前落地
+      const n = transcripts(events).length;
+      await vi.advanceTimersByTimeAsync(600);
+      expect(transcripts(events)).toHaveLength(n);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

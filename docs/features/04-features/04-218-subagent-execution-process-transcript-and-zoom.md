@@ -164,4 +164,51 @@
 
 ---
 
+## 6. 跨引擎采集链路加固与审核收口（2026-09-17）
+
+本节记录上线后一次外部审核的核对结论与修复：确认并收口 2 处实现缺陷（OpenCode 子会话转录恒空、Claude 子代理正文双通道双显风险）与 4 项功能设计遗漏（进度行冲空、转录 O(n²) 放大、子会话订阅无终态释放、双端 UI 与文案错位）。逐条核对均以真实代码 + 引擎二进制内协议 schema 为准，未采信审核结论中不成立的部分（例如「OpenCode 转录事件冲空进度行」——OpenCode 原本根本没有进度行来源，属补齐而非冲空）。
+
+### 6.1 OpenCode 子会话转录恒空根治（实现缺陷）
+
+- **根因**：`OpencodeEventHub.dispatch` 严格按 `properties.sessionID` 分发（随包分发的 opencode 二进制内 zod schema 实证：`message.updated` = `{sessionID, info}`、`message.part.updated` = `{sessionID, part, time}`），子会话事件**只**进子会话 listener；而适配层只在父 listener 登记消息角色 → 角色表恒空 → 子会话 part 被 `role !== 'assistant'` 全量丢弃。父 listener 里那段 `childOf` 分支实为死代码。
+- **改法**（`src/main/engine/opencode/OpencodeAdapter.ts`）：子 listener 内登记 `message.updated` 的角色（只记角色，不跑父回合状态机）；part 过滤改为**只丢确知 `user`** 的（未知角色 fail-open —— 早于订阅的 `message.updated` 不会补发，丢空转录是最坏失败模式）；每个子会话独立持有 `ThinkSplitter`（原与主会话共用同一实例，主/子文本交错会串台）；慢订阅时首个工具快照即终态的情况在同一调用内回填输出（原先建卡即 return，输出永久丢失）。
+
+### 6.2 卡面实时进度行跨引擎保真（设计收口）
+
+- 转录事件原带 `content.progress.line = ''`，而渲染层 `mergeToolContent` 是浅合并 → 卡内实时进度行被冲空（转录事件频率远高于进度行 300ms 节流下发）。
+- 现按 kimi 既有口径：卡内缓存最近一条真实进度行（≤160 字符），转录事件随行携带；OpenCode 原本没有任何进度行来源，一并补齐（取子会话最新正文段的末个非空行）。
+
+### 6.3 转录下发尾沿节流与正文封顶（设计遗漏补齐）
+
+- `@shared/subagentTranscript` 新增两个共享原语：`SUBAGENT_TRANSCRIPT_TEXT_MAX`（8KB，头 + … + 尾截断，与工具入参/输出同口径）与 `createTailCoalescer(windowMs, onFlush)`（窗口内合并、尾条必发、支持 `flush`/`cancel`）。
+- 四引擎统一接入：text/think 条目封顶；正文续写走 `schedule()`，结构事件（新条目 / 工具结果回填 / 终态）走 `flush()`，卡片销毁走 `cancel()`；`onFlush` 必须现场读回条目当前全文（严禁发调度时快照）。
+- **关键顺序陷阱**：结构事件必须**先 flush 旧尾条、再 push 新条目、最后 flush 新条目**；顺序反了会让边界前最后一截正文永久停留在过期版本。
+- 效果：30KB 正文经约 1500 个 delta 的下发量，从「每次重发全文」降为「窗口内一次 + 单条上限 8KB」。
+
+### 6.4 子会话订阅生命周期收口（设计遗漏补齐）
+
+- 前台 task 终态本就退订；真正残留的是「后台派发回执」路径（父卡即刻以派发回执收尾、子会话仍在跑）。
+- 现以引擎真实信号 `session.idle`（语义同 opencode 自身 ACP `runUntilIdle`：该会话无在途回合）作为子会话终态：先冲刷挂起尾段，再经唯一出口 `releaseChild()` 退订 + 摘账 + 停表，幂等且释放后不再下发（陈旧 listener 由台账守卫拦住）。
+
+### 6.5 Claude 子代理正文双通道防双显（实现缺陷防御）
+
+- `text_delta` / `thinking_delta` 与完整 assistant 块两条路径都会推子代理正文，原实现无等价防护。
+- 现按卡记录 `sawTextDelta` / `sawThinkDelta`，见过 delta 即跳过完整块；同时保留「CLI 2.1.x 只发完整块」的兜底（未见 delta 时完整块仍驱动卡内进度行与转录）。
+
+### 6.6 双端 UI 收口
+
+- 桌面 `SubagentTranscriptModal` 接入 `useOverlayTransition(open, MOTION_MODAL)`（遮罩 `overlay-fade-*` + 弹窗 `modal-scale-*`，与同目录兄弟实现同构）与 `useEscClose`，替换原「`if (!open) return null` 硬切 + 裸 `window keydown`」。
+- 移动端 `subagentResult` 与任务卡状态机契约「结果 / Result」对齐；更正放大按钮的过期注释（头部 flex 行、与整行展开按钮互为兄弟节点）。
+
+### 6.7 验证与回归覆盖
+
+- **适配层回归**：`ClaudeAdapter.subagentTranscript.test.ts`（5 项）、`CodexAdapter.subagentTranscript.test.ts`（4 项）、`KimiKapAdapter.test.ts`（+3 项）、`OpencodeAdapter.test.ts`（+5 项）。
+- **真实 hub 端到端**（`src/main/engine/opencode/OpencodeEventHub.test.ts`，3 项）：以真实 `OpencodeEventHub` + 真实 SSE 帧（非桩）验证「分发 → 子会话订阅 → 角色登记 → part 还原 → 父卡转录」，并在 hub 台账层面确认 `session.idle` 后订阅真实释放、父订阅不受影响 —— 补上审核点名的「适配层采集无自动化覆盖」缺口。
+- **变异验证**：逐条把修复回退成缺陷形态确认新测试变红（含把 OpenCode 两处改回旧实现 → 端到端 2/3 失败、路由契约那条仍通过），随后按字节校验还原。
+- **全量**：桌面 `vitest run` 379 套件 / 3153 项；移动端 131 套件 / 632 项；`typecheck:node` 与 `tsconfig.web.json` 双清；`scripts/smoke-subagent-transcript.mjs` 21 项全通过；`hooks-guard` / `check-reuse` OK。
+
+### 6.8 规范沉淀
+
+- 契约 154（根目录 `AGENTS.md`）：子会话事件分发与有状态解析器按会话隔离、转录下发长度封顶 + 尾沿节流、增量事件携带卡内当前进度行真值。
+
 > [← 返回功能索引](../index.md)
