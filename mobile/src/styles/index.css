@@ -409,6 +409,16 @@ body {
   margin: 0.65em 0;
   -webkit-overflow-scrolling: touch;
 }
+/* 表格内文件胶囊封顶 20ch（桌面同款守卫的窄屏口径：桌面 18rem 是按 768px 消息列
+   定的，手机内容宽仅 ~358px，沿用 18rem 仍会占掉八成宽度）。胶囊内层是 nowrap
+   的 truncate 单行，在 auto-layout 表格里会把自己的整段路径算进列的 min-content
+   —— 70+ 字符路径 ⇒ 单列 ~590px，邻列被压到 ~1 字/行、行高数千 px，屏幕观感就是
+   「一颗孤零零的胶囊 + 大段空白」（2026-09-17 手机端截图实证）。按字符数封顶后，
+   胶囊自身省略收起，正文列才拿得到可用宽度。 */
+.md-body table .file-chip {
+  max-width: 20ch;
+}
+
 .md-body th,
 .md-body td {
   border: none;
