@@ -180,7 +180,12 @@ export function resolvePolicies(mode: PermissionMode, plan: boolean): { approval
  *  default.md 显式宣告 plan 指令失效）。协作模式是线程 sticky 设置：plan→default
  *  必须显式下发才能退出，故非 plan 也照常发送（default 预设仅 19 行模式说明，
  *  与 codex TUI 常态一致；config 级 developer_instructions 注入与其叠加不互斥）。
- *  协作模式的 reasoningEffort 优先于 turn/start 顶层 effort 参数 —— 必须随 settings 下发。
+ *  协作模式的 reasoning_effort 优先于 turn/start 顶层 effort 参数 —— 必须随 settings 下发；
+ *  注意 settings 是从 codex_protocol::config_types 直接复用的结构体（**snake_case**，
+ *  serde 无 rename/alias：Rust 结构体、生成物 schema/typescript/Settings.ts 与
+ *  python SDK 的 Settings 类三方同证）。历史上这里写 camelCase 被 serde 静默忽略
+ *  → reasoning_effort=null，而协作模式整体优先于顶层 effort，等于 codex 思考档
+ *  从未生效（2026-09-16 修复）。
  *  settings.model 为协议必填：modelId 为空（未选模型且 ~/.codex 无默认）返回 undefined，
  *  原生 Plan 通道不开，退回 read-only 沙盒合成形态。 */
 export function collaborationModeParam(modelId: string, plan: boolean, effort?: string): Json | undefined {
@@ -189,8 +194,8 @@ export function collaborationModeParam(modelId: string, plan: boolean, effort?: 
     mode: plan ? 'plan' : 'default',
     settings: {
       model: modelId,
-      reasoningEffort: effort ?? null,
-      developerInstructions: null,
+      reasoning_effort: effort ?? null,
+      developer_instructions: null,
     },
   };
 }
@@ -592,7 +597,7 @@ export class CodexAdapter implements EngineAdapter {
     if (this.modelId) params.model = this.modelId;
     if (effort) params.effort = effort;
     // codex 原生协作 Plan 模式：plan 开关随回合下发（线程 sticky，plan→default
-    // 必须显式下发退出）；effort 由 settings.reasoningEffort 承载（优先于顶层 effort）。
+    // 必须显式下发退出）；effort 由 settings.reasoning_effort 承载（优先于顶层 effort）。
     const collaborationMode = collaborationModeParam(this.modelId, this.plan, effort);
     if (collaborationMode) params.collaborationMode = collaborationMode;
 
@@ -715,7 +720,7 @@ export class CodexAdapter implements EngineAdapter {
     const sandboxPolicy: Json = { type: SANDBOX_POLICY_TAG[policies.sandbox] ?? policies.sandbox };
     const roots = this.opts.extraWritableRoots ?? [];
     if (policies.sandbox === 'workspace-write' && roots.length) sandboxPolicy.writableRoots = roots;
-    // 协作模式随线程策略同步；effort 不随开关改动（reasoningEffort: null = 模型默认档）。
+    // 协作模式随线程策略同步；effort 不随开关改动（reasoning_effort: null = 模型默认档）。
     const collaborationMode = collaborationModeParam(this.modelId, this.plan);
     try {
       await this.requireRpc().request('thread/settings/update', {

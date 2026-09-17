@@ -9,13 +9,17 @@
  * available_commands_update / current_mode_update / config_option_update),
  * so this adapter mirrors KimiAdapter, plus omp-specific handling:
  *
- *  - Approval + fine thinking levels are NOT on the ACP runtime surface
- *    (probe-omp-findings §3): they ride spawn flags (--approval-mode /
- *    --auto-approve / --thinking / --model). set_mode only toggles
- *    plan<->default; runtime thinking only off/auto. Switching the
- *    approval bucket (ask/write/yolo) mid-session respawns the process
+ *  - Approval is NOT on the ACP runtime surface (probe-omp-findings §3):
+ *    it rides spawn flags (--approval-mode / --auto-approve) and switching
+ *    the approval bucket (ask/write/yolo) mid-session respawns the process
  *    with the new flags and resumes the same session via session/resume
  *    (session/load replays the full history -- never use it for revive).
+ *    set_mode only toggles plan<->default.
+ *  - Thinking level IS a session-level runtime switch: set_config_option
+ *    {configId:'thinking'} takes effect on the next turn and clamps to the
+ *    model's supported efforts (fine levels included, no respawn). The
+ *    2026-07-29 probe's "fine levels must ride --thinking" was an artifact
+ *    of a wrong wire field name (optionId) -- see applyThinking (fixed 2026-09-16).
  *  - Native fork/resume advertised (sessionCapabilities) — no history
  *    replay fallback needed.
  *  - Background turns (async task/jobs results injected after a turn)
@@ -77,6 +81,15 @@ const BACKGROUND_QUIET_MS = 1_500;
  *  恒为「…Backgrounded as job bg_N; result will be delivered automatically.」）。
  *  收账路径④ 的带内送达判别信号，fail-open 语义见 toolBgReceiptMarked。 */
 const BG_RECEIPT_MARK = 'Backgrounded as job';
+
+/** 忙拒重投退避（见 promptWithBusyRetry）：累计约 136s 重投窗口，覆盖接续回合长尾。 */
+const BUSY_RETRY_DELAYS_MS = [1_500, 3_000, 6_000, 12_000, 24_000, 30_000, 30_000, 30_000];
+/** 生命周期上界宽限：与引擎真实收账落点留出余量（见 bgJobs 注释⑤）。 */
+const BG_LIFETIME_GRACE_MS = 15_000;
+/** 未声明 timeoutSeconds 的后台作业（task/eval 等）的绝对上限（同赛马编排层 15 分钟先例）。 */
+const BG_LIFETIME_FALLBACK_MS = 15 * 60_000;
+/** 声明了超时的作业也把上界封顶（只向「少计」方向容错，绝不让假账挂成永久）。 */
+const BG_LIFETIME_MAX_MS = 15 * 60_000;
 /** 上游「会话已在用」冲突签名（实测 omp/codebuddy 在上游会话被残留占用时，
  *  把这句错误当正常文本流回、prompt 正常 resolve —— 协议层无 error 信号，
  *  只能做文本后置识别；配合 detectUpstreamSessionConflict 的护栏防误伤）。 */
@@ -262,6 +275,12 @@ export class OmpAdapter implements EngineAdapter {
   /** 后台自发回合（异步 task/jobs 结果注入）进行中标记 + 静默收尾计时器。 */
   private backgroundTurnId = 0;
   private backgroundTimer: NodeJS.Timeout | undefined;
+  /** 后台作业生命周期上界兜底定时器（bgJobs/bgAliveAnon 最早到期点，见 armBgLifetime）。 */
+  private bgLifetimeTimer: NodeJS.Timeout | undefined;
+  /** 匿名兜底账（无 jobId 路径）的到期点：无匿名账时为 undefined。 */
+  private bgAnonExpiresAt: number | undefined;
+  /** 重投等待期间用户点停止的标记（promptWithBusyRetry 立即放弃重投）。 */
+  private promptCancelRequested = false;
   /** 后台作业存活台账（降级嗅探）：jobId → 派发回执 details.async
    * （type='bash'|'task'|'eval' + 宿主 toolCallId）。omp 工具入参无
    *  run_in_background 形态（bash={command,timeout}、task={agent,task}/
@@ -280,8 +299,18 @@ export class OmpAdapter implements EngineAdapter {
    *  失效，曾实证台账挂 1 整夜致等待队列死锁（2026-09-13）。④ 只向「少计」
    *  方向容错：omp 将来修复回执语义或改变标记文本，最坏退化为无后台跟踪
    *  旧行为，绝不向「多计卡死」方向错。不开 pendingCont（降级模式同
-   *  KimiAdapter）。 */
-  private readonly bgJobs = new Map<string, { type: string; toolCallId: string }>();
+   *  KimiAdapter）。
+   *  ⑤ 生命周期上界兜底（2026-09-17 实证补）：① 在 omp 18.1.18 实际不可达 ——
+   *  服务端事件映射要求存在开放 promptTurn，引擎自发接续回合的通知被直接丢弃
+   *  （dist/cli.js `#P` 早返回 + 订阅随回合销毁，源码核实）；作业完成时的
+   *  async-result 注入同样无 wire 事件（custom message 不入 ACP mapper），客户端
+   *  唯一可见的接续信号是 session_busy。hub 轮询/带内送达只覆盖「模型主动收账」
+   *  形态，注入型完成曾把台账挂死（2026-09-17 实证：后台早已跑完、界面仍显
+   *  「后台任务运行中」，完成语义延迟到下次发言才兑现）。兜底：记录引擎声明的
+   *  工具超时（details.timeoutSeconds，bash 到点即杀，实证 'Command timed out
+   *  after N seconds'）为作业生命周期硬上界，未声明者取绝对上限；到点自动收账
+   *  （armBgLifetime/sweepBgLifetime），只向「少计」方向容错。 */
+  private readonly bgJobs = new Map<string, { type: string; toolCallId: string; expiresAt: number }>();
   /** 无 jobId 派发回执的匿名兜底计数（omp 回执恒带 jobId，此路径仅防协议漂移）。 */
   private bgAliveAnon = 0;
   /** 匿名兜底的已计数 toolCallId：进度回执重复携带 details.async，去重防一次
@@ -516,6 +545,8 @@ export class OmpAdapter implements EngineAdapter {
     this.disposed = true;
     this.turnWatchdog.disarm();
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
+    if (this.bgLifetimeTimer) clearTimeout(this.bgLifetimeTimer);
+    this.bgLifetimeTimer = undefined;
     for (const [id, pending] of this.pendingPermissions) {
       pending.resolve({ outcome: { outcome: 'cancelled' } });
       this.pendingPermissions.delete(id);
@@ -549,6 +580,7 @@ export class OmpAdapter implements EngineAdapter {
     const turnId = ++this.turnId;
     this.turnToolCallIds.clear();
     this.splitter.reset();
+    this.promptCancelRequested = false;
     this.promptActive = true;
     this.turnWatchdog.arm();
     this.turnOutputChars = 0;
@@ -580,7 +612,18 @@ export class OmpAdapter implements EngineAdapter {
         }
       }
       if (blocks.length === 0) blocks.push({ type: 'text', text });
-      const res = await client.prompt({ sessionId: this.sessionId, prompt: blocks as never });
+      const res = await this.promptWithBusyRetry(client, blocks, turnId, started);
+      if (res === undefined) {
+        // 重投等待期间用户停止：本回合按取消收尾（消息未送达，可重发）。
+        this.emit({
+          type: 'turn.ended',
+          turnId,
+          stopReason: 'cancelled',
+          durationMs: Date.now() - started,
+          backgroundPending: this.bgAlive > 0,
+        });
+        return;
+      }
       for (const part of this.splitter.flush()) {
         this.emit({ type: part.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId, text: part.text });
       }
@@ -721,6 +764,43 @@ export class OmpAdapter implements EngineAdapter {
     }
   }
 
+  /**
+   * 引擎忙拒（-32003 session_busy）下的有界重投 —— omp 18.1.18 源码实证：
+   * 异步后台作业结果注入会自起一个「接续回合」，而服务端事件映射在没有开放
+   * promptTurn 时直接丢弃（`#P` 早返回 + 订阅随回合销毁），客户端收不到任何
+   * 通知；唯一可感知的信号就是此刻 session/prompt 被 session_busy 拒绝
+   * （promptTurn 已 settled 而 agent 仍在 streaming → AgentBusyError →
+   * RequestError(-32003, data.reason='session_busy')）。
+   *
+   * 该拒绝 = 消息尚未送达引擎：判错会让用户白打一遍（2026-09-17 实证「好了」
+   * 丢失并被记成红错回合），因此不抛错、按退避原样重投同一消息，直到引擎
+   * 空闲或重投窗口耗尽。用户中途停止（cancel）→ 立即放弃重投、由调用方按
+   * cancelled 收尾；返回 undefined = 用户已停止。
+   */
+  private async promptWithBusyRetry(
+    client: ClientSideConnection,
+    blocks: Array<Record<string, unknown>>,
+    turnId: number,
+    startedAt: number,
+  ): Promise<Awaited<ReturnType<ClientSideConnection['prompt']>> | undefined> {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await client.prompt({ sessionId: this.sessionId, prompt: blocks as never });
+      } catch (err) {
+        const delay = BUSY_RETRY_DELAYS_MS[attempt];
+        if (!isAcpSessionBusyError(err) || delay === undefined || this.promptCancelRequested || this.disposed) throw err;
+        log.info('engine.omp', 'prompt deferred — engine busy in background continuation', {
+          turnId,
+          attempt: attempt + 1,
+          delayMs: delay,
+          elapsedMs: Date.now() - startedAt,
+        });
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        if (this.promptCancelRequested || this.disposed) return undefined;
+      }
+    }
+  }
+
   /** 上游会话冲突假回合识别：文本命中签名且同时满足「瞬时完成、零工具调用、
    *  极短正文」三重护栏才认定 —— 正常回复几乎不可能同时命中，防误伤。
    *  命中返回签名词元（trim 后全文），否则 undefined。 */
@@ -770,6 +850,9 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   async cancel(): Promise<void> {
+    // 重投等待中的回合没有在途 prompt 可取消：置标记让 promptWithBusyRetry 立即
+    // 放弃重投（引擎自发接续回合本身 ACP 面不可取消，session/cancel 是 no-op）。
+    this.promptCancelRequested = true;
     if (!this.promptActive) return;
     // 同 kimi ACP：挂起权限/elicitation 一并取消，避免引擎停在等待授权上。
     for (const requestId of [...this.pendingPermissions.keys()]) this.answerPermission(requestId);
@@ -875,18 +958,30 @@ export class OmpAdapter implements EngineAdapter {
     return engineMode === 'plan';
   }
 
-  /** effort → ACP thinking config option。档位是动态的（实测：带模型后
-   *  configOptions 扩展出目录 thinking[] 的精细档，如 high/max）：
-   *  先原值直发，被拒（档位不在当前模型值域）时降级 auto。 */
+  /** effort → ACP thinking config option（session/set_config_option，会话级
+   *  运行时热切：立即作用于下一回合，无需 respawn；档位超出当前模型值域时
+   *  引擎按模型 ceiling 静默 clamp，不报错）。
+   *
+   *  wire 字段名必须是 configId —— omp 的 ACP 面自引入（v13.14.2）起就一直读
+   *  `params.configId`，从不认 optionId（oh-my-pi
+   *  packages/coding-agent/src/modes/acp/acp-agent.ts 的 setSessionConfigOption
+   *  分派 + packages/utils/src/acp/protocol.ts 的 SetSessionConfigOptionRequest）。
+   *  旧实现写 optionId → 每次下发都被引擎拒绝，且被 prompt() 的静默 catch 吞掉，
+   *  导致 omp 思考档自接入起从未真正生效（2026-09-16 修复）。optionId 仅作
+   *  旧版二段兜底（与本文件 setModel / KimiAdapter 同款两段式），全失败才留账。 */
   private async applyThinking(effort?: string): Promise<void> {
     if (!effort) return; // 未指定 = 跟随会话当前档，不下发
     const client = this.requireClient();
-    const setThinking = (value: string): Promise<unknown> =>
-      client.setSessionConfigOption({ sessionId: this.sessionId, optionId: 'thinking', value } as never);
+    const setThinking = (idField: 'configId' | 'optionId'): Promise<unknown> =>
+      client.setSessionConfigOption({ sessionId: this.sessionId, [idField]: 'thinking', value: effort } as never);
     try {
-      await setThinking(effort);
+      await setThinking('configId');
     } catch {
-      if (effort !== 'off' && effort !== 'auto') await setThinking('auto');
+      try {
+        await setThinking('optionId');
+      } catch (err) {
+        compatAudit.record('omp', 'rejected-method', 'setSessionConfigOption(thinking)', errorMessage(err));
+      }
     }
   }
 
@@ -1166,7 +1261,10 @@ export class OmpAdapter implements EngineAdapter {
     }
   }
 
-  /** 开启（或续期）一个后台自发回合：首个事件补 turn.started，静默 1.5s 后补 background 收尾。 */
+  /** 开启（或续期）一个后台自发回合：首个事件补 turn.started，静默 1.5s 后补 background 收尾。
+   *  注意（omp 18.1.18 源码实证）：服务端对引擎自发回合不转发任何 session/update
+   *  （事件映射要求存在开放 promptTurn），本路径当前是「引擎将来恢复转发」的防御性
+   *  通道，不再当作后台完成的主信号 —— 兜底以生命周期上界为准（bgJobs 注释⑤）。 */
   private ensureBackgroundTurn(): void {
     if (!this.backgroundTurnId) {
       this.backgroundTurnId = ++this.turnId;
@@ -1202,11 +1300,19 @@ export class OmpAdapter implements EngineAdapter {
    *  反方向（完成）的收账见 bgJobs 注释与 sniffBackgroundSettle。
    *  附带职责：单发 task 的派发回执给该卡打 receipt 标记（见体内注释）。 */
   private sniffBackgroundDispatch(u: Record<string, unknown> & { sessionUpdate: string }, turnId: number): void {
-    const rawOut = u.rawOutput as { details?: { async?: { state?: unknown; jobId?: unknown; type?: unknown } } } | undefined;
+    const rawOut = u.rawOutput as
+      | { details?: { async?: { state?: unknown; jobId?: unknown; type?: unknown }; timeoutSeconds?: unknown } }
+      | undefined;
     if (rawOut?.details?.async?.state !== 'running') return;
     const jobId = rawOut.details?.async?.jobId;
     const toolCallId = String(u.toolCallId ?? '');
     const type = String(rawOut.details?.async?.type ?? '');
+    // 生命周期上界（收账路径⑤）：引擎声明的工具超时即作业硬上界（bash 到点被杀，
+    // 实证 'Command timed out after N seconds'），未声明的 task/eval 取绝对上限。
+    const timeoutSec = Number(rawOut?.details?.timeoutSeconds);
+    const lifetimeMs =
+      Number.isFinite(timeoutSec) && timeoutSec > 0 ? Math.min(timeoutSec * 1_000, BG_LIFETIME_MAX_MS) : BG_LIFETIME_FALLBACK_MS;
+    const expiresAt = Date.now() + lifetimeMs + BG_LIFETIME_GRACE_MS;
     // 带内送达守卫（收账路径④）：宿主卡已终态（或本事件自带终态）且从无后台化
     // 回执标记 = 作业结果已随原调用前台返回，running 回执只是迟到残帧 —— 登记
     // 即留下所有收账路径都收不掉的假账（2026-09-13 实证挂 1 整夜致队列死锁）。
@@ -1227,12 +1333,14 @@ export class OmpAdapter implements EngineAdapter {
     }
     if (typeof jobId === 'string' && jobId) {
       if (this.bgJobs.has(jobId)) return;
-      this.bgJobs.set(jobId, { type, toolCallId });
+      this.bgJobs.set(jobId, { type, toolCallId, expiresAt });
     } else {
       if (this.bgSniffedToolCalls.has(toolCallId)) return;
       this.bgSniffedToolCalls.add(toolCallId);
       this.bgAliveAnon += 1;
+      this.bgAnonExpiresAt = this.bgAnonExpiresAt === undefined ? expiresAt : Math.min(this.bgAnonExpiresAt, expiresAt);
     }
+    this.armBgLifetime();
     // 单发 task 的异步派发回执：卡上 text 是后台派发回执而非执行结果，且单发
     // 卡无后续终态事件（「派发即完成」即终态）—— 只打 receipt 标记让 UI 以
     // 「派发回执」正名，不动 text，刻意不打 background（区别于 fan-out 子卡的
@@ -1299,9 +1407,47 @@ export class OmpAdapter implements EngineAdapter {
         if (this.bgJobs.delete(id)) settled += 1;
       }
     }
+    this.armBgLifetime();
     if (settled === 0) return;
     this.emit({ type: 'background.status', change: 'timeout', alive: this.bgAlive, pending: 0 });
     log.info('engine.omp', 'background job(s) settled in-turn', { settled, alive: this.bgAlive });
+  }
+
+  /** 生命周期上界兜底（见 bgJobs 注释⑤）：把定时器重挂到最早到期点。 */
+  private armBgLifetime(): void {
+    if (this.bgLifetimeTimer) clearTimeout(this.bgLifetimeTimer);
+    this.bgLifetimeTimer = undefined;
+    let earliest = this.bgAnonExpiresAt;
+    for (const rec of this.bgJobs.values()) {
+      if (earliest === undefined || rec.expiresAt < earliest) earliest = rec.expiresAt;
+    }
+    if (earliest === undefined) return;
+    this.bgLifetimeTimer = setTimeout(() => this.sweepBgLifetime(), Math.max(250, earliest - Date.now()));
+  }
+
+  /** 到期收账：引擎声明的超时已到（或未声明超时的作业耗尽绝对上限）→ 结清并广播
+   *  快照。刻意复用 'timeout' 语义（同 settleBackgroundSniff）：到点只说明「不再
+   *  跟踪」，不代表渲染层要公告「结果将自动接续」（接续回合客户端本就看不到）。 */
+  private sweepBgLifetime(): void {
+    this.bgLifetimeTimer = undefined;
+    const now = Date.now();
+    let settled = 0;
+    for (const [jobId, rec] of [...this.bgJobs]) {
+      if (rec.expiresAt > now) continue;
+      this.bgJobs.delete(jobId);
+      settled += 1;
+    }
+    if (this.bgAnonExpiresAt !== undefined && this.bgAnonExpiresAt <= now) {
+      settled += this.bgAliveAnon;
+      this.bgAliveAnon = 0;
+      this.bgAnonExpiresAt = undefined;
+      this.bgSniffedToolCalls.clear();
+    }
+    if (settled > 0) {
+      this.emit({ type: 'background.status', change: 'timeout', alive: this.bgAlive, pending: 0 });
+      log.info('engine.omp', 'background job(s) settled by lifetime bound', { settled, alive: this.bgAlive });
+    }
+    this.armBgLifetime();
   }
 
   /** 带内收账（收账路径④）：结清 toolCallId 名下登记的非 task 后台作业 ——
@@ -1319,6 +1465,7 @@ export class OmpAdapter implements EngineAdapter {
       this.bgJobs.delete(jobId);
       settled += 1;
     }
+    this.armBgLifetime();
     if (!settled) return;
     this.emit({ type: 'background.status', change: 'timeout', alive: this.bgAlive, pending: 0 });
     log.info('engine.omp', 'background job(s) settled via in-band tool result', { settled, alive: this.bgAlive, toolCallId });
@@ -1491,8 +1638,10 @@ export class OmpAdapter implements EngineAdapter {
   private settleBackgroundSniff(reason: 'bg-turn' | 'turn-start'): void {
     if (this.bgAlive === 0) return;
     const cleared = this.bgAlive;
+    this.bgAnonExpiresAt = undefined;
     this.bgJobs.clear();
     this.bgAliveAnon = 0;
+    this.armBgLifetime();
     this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
     log.info('engine.omp', 'background ledger settled', { cleared, reason });
   }
@@ -1503,6 +1652,8 @@ export class OmpAdapter implements EngineAdapter {
     this.bgAliveAnon = 0;
     this.bgSniffedToolCalls.clear();
     this.toolBgReceiptMarked.clear();
+    this.bgAnonExpiresAt = undefined;
+    this.armBgLifetime();
     this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
     log.info('engine.omp', 'background sniff counters reset', { alive: 0, pending: 0 });
   }
@@ -2004,6 +2155,17 @@ function mapPlanEntries(raw: unknown): PlanEntry[] | undefined {
     status: (String(e.status ?? 'pending') as PlanEntry['status']) || 'pending',
     priority: e.priority == null ? undefined : String(e.priority),
   }));
+}
+
+/** ACP session_busy（omp AgentBusyError → RequestError -32003, data.reason='session_busy'）
+ *  判定：SDK 未定义该 code，按 code / data.reason / 文案三重匹配防版本漂移。 */
+function isAcpSessionBusyError(err: unknown): boolean {
+  const e = err as { code?: unknown; data?: { reason?: unknown }; message?: unknown } | null;
+  if (e && typeof e === 'object') {
+    if (e.code === -32003) return true;
+    if (e.data && typeof e.data === 'object' && e.data.reason === 'session_busy') return true;
+  }
+  return /already processing|session_busy/i.test(String(e?.message ?? err ?? ''));
 }
 
 function classifyError(err: unknown): 'client' | 'engine' | 'provider' {

@@ -36,8 +36,18 @@ ACP `session/new` 返回的 configOptions 只有两项：
 
 - `session/set_mode`：仅 `plan` / `default` 成功；`yolo`/`auto`/`write`/`always-ask` → **Internal error**。
 - `session/set_config_option(thinking, "high")` → **Invalid params**（thinking 只吃 off/auto）。
+  > ⚠️ **2026-09-16 勘误（本条为探针自身缺陷造成的误判）**：当年请求体用的是
+  > `optionId`，而 ACP 协议字段名是 `configId`（当时 omp 走外部 SDK 的
+  > `AgentSideConnection`，参数经 zod 校验 → 缺 `configId` 直接返回 "Invalid params"）。
+  > 正确字段名下 thinking 是**会话级运行时热切**：`set_config_option {configId:'thinking'}`
+  > 立即作用于下一回合，超出模型值域的档由引擎按 ceiling 静默 clamp，无需 respawn。
+  > 复核实测（`scripts/probe-omp-thinking.mjs`）：响应 configOptions 的 currentValue 更新 +
+  > `config_option_update` 推送 + 引擎会话 transcript 落 `thinking_level_change{configured}`；
+  > 同探针反面对照确认 `optionId` 至今仍被拒。该错误字段名曾沿用到
+  > `OmpAdapter.applyThinking`（2026-07-29 → 2026-09-16，思考档下发全程未生效，已修复）。
 
-因此，approval 精细控制与思考精细档 **不在 ACP 运行时面，只能 spawn flag 定**（`omp acp` 前缀 CLI flag）：
+因此，approval 精细控制 **不在 ACP 运行时面，只能 spawn flag 定**（`omp acp` 前缀 CLI flag）；
+思考精细档**可以**运行时下发（见上方勘误）：
 - `--approval-mode=always-ask|write|yolo`、`--auto-approve`
 - `--thinking=off|minimal|low|medium|high|xhigh|max|auto`
 - `--model=<slug>`、`--tools=<csv>`、`--no-tools`
@@ -53,6 +63,10 @@ ACP `session/new` 返回的 configOptions 只有两项：
 
 - 中途切换：`plan <-> default` 走 `session/set_mode`（ACP 支持）；切 auto/yolo（审批档 ask/write/yolo 变化）由适配器带新 spawn flag 重启进程、`session/load` 按原 sessionId 续接上下文（已实现，见 OmpAdapter.respawnForApproval）。引擎 mode 回声（current_mode_update / config_option_update）经 uiMode 与审批档解耦，防 UI 回弹。
 - **thinking/effort**：ACP 面只有 off/auto。cyberslots effort 参数映射：非空且非 off → `auto`，off → `off`（通过 set_config_option）。精细档（low/medium/high/xhigh/max）经 spawn `--thinking` flag 定，赛马 per-role effort 若需精细档由 spawn flag 承载；第一版赛马 omp effort 档给 `off`/`auto` 两档即可（auto 本身自动分档，语义合理）。
+  > ⚠️ **2026-09-16 勘误**：现行实现与本段不同 —— 普通会话的 thinking 由适配器按
+  > `set_config_option {configId:'thinking', value:<档位>}` **原值直发**（引擎按模型值域
+  > clamp 到最近档），不再降级 `auto`；`--thinking` spawn flag 仅保留给赛马 per-role
+  > 的 spawn 期默认档承载。
 
 ## 4. 模型目录
 

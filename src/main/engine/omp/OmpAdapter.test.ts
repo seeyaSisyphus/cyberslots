@@ -12,6 +12,7 @@ import path from 'node:path';
 
 import type { CreateElicitationRequest, Client } from '@agentclientprotocol/sdk';
 import type { EngineEvent } from '@shared/types';
+import { compatAudit } from '../compatAudit';
 import { OmpAdapter, approvalBucket } from './OmpAdapter';
 
 type Json = Record<string, unknown>;
@@ -27,6 +28,7 @@ type AdapterInternals = {
   lastUsage: { used: number; size: number } | undefined;
   onSessionUpdate(n: { update: Json }): void;
   applyMode(modeId: 'plan' | 'default'): Promise<void>;
+  applyThinking(effort?: string): Promise<void>;
   respawnForApproval(): Promise<void>;
   closeBackgroundTurn(): void;
   resetBackgroundSniff(): void;
@@ -501,14 +503,20 @@ describe('OmpAdapter system prompt 注入（--append-system-prompt）', () => {
 describe('OmpAdapter 后台作业账本', () => {
   const bgEvents = (events: EngineEvent[]) => events.filter((e) => e.type === 'background.status');
   /** 引擎侧后台化派发回执（bash autoBackground / task 异步 spawn 共用形态）。 */
-  const dispatchUpdate = (toolCallId: string, jobId = 'j1', state = 'running', type = 'bash'): { update: Json } => ({
+  const dispatchUpdate = (
+    toolCallId: string,
+    jobId = 'j1',
+    state = 'running',
+    type = 'bash',
+    timeoutSeconds?: number,
+  ): { update: Json } => ({
     update: {
       sessionUpdate: 'tool_call_update',
       toolCallId,
       status: 'completed',
       rawOutput: {
         content: [{ type: 'text', text: `Backgrounded as job ${jobId}; result will be delivered automatically.` }],
-        details: { async: { state, jobId, type } },
+        details: { async: { state, jobId, type }, ...(typeof timeoutSeconds === 'number' ? { timeoutSeconds } : {}) },
       },
     },
   });
@@ -523,6 +531,47 @@ describe('OmpAdapter 后台作业账本', () => {
         details: { op: 'wait', jobs: jobs.map((j) => ({ type: 'bash', label: j.id, durationMs: 1, ...j })) },
       },
     },
+  });
+
+  it('生命周期上界兜底：声明超时者到点收账，未声明者取绝对上限（假账不挂永久）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.onSessionUpdate(dispatchUpdate('tc-life1', 'bg_life1', 'running', 'bash', 90));
+      as.onSessionUpdate(dispatchUpdate('tc-life2', 'bg_life2', 'running', 'task'));
+      expect(as.bgAlive).toBe(2);
+      // 90s 声明超时 + 15s 宽限之前不动账。
+      await vi.advanceTimersByTimeAsync(90_000);
+      expect(as.bgAlive).toBe(2);
+      await vi.advanceTimersByTimeAsync(16_000);
+      expect(as.bgAlive).toBe(1); // 只剩未声明超时的 task 账
+      expect(bgEvents(events).at(-1)).toMatchObject({ change: 'timeout', alive: 1, pending: 0 });
+      // 未声明 timeoutSeconds 的作业按 15min 绝对上限 + 宽限兜底清零。
+      await vi.advanceTimersByTimeAsync(15 * 60_000);
+      expect(as.bgAlive).toBe(0);
+      expect(bgEvents(events).at(-1)).toMatchObject({ change: 'timeout', alive: 0, pending: 0 });
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('生命周期上界与其他收账路径互不干扰（早于上界收账后定时器不再补发）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.onSessionUpdate(dispatchUpdate('tc-life3', 'bg_life3', 'running', 'bash', 90));
+      // hub 轮询在窗口内收账（路径③）→ 定时器应随之撤销。
+      as.onSessionUpdate(hubJobsUpdate('tc-hub-life', [{ id: 'bg_life3', status: 'completed' }]));
+      expect(as.bgAlive).toBe(0);
+      events.length = 0;
+      await vi.advanceTimersByTimeAsync(20 * 60_000);
+      expect(as.bgAlive).toBe(0);
+      expect(bgEvents(events)).toHaveLength(0);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('details.async.state=running → started 广播；同 jobId 进度回执去重', async () => {
@@ -1430,5 +1479,182 @@ describe('OmpAdapter thinking 值域的模型归属', () => {
     as.onSessionUpdate(configUpdate([thinkingOption]));
     expect(thinkingEvents(events)[0]).toMatchObject({ model: 'p/a' });
     await adapter.dispose();
+  });
+});
+
+/**
+ * 思考档下发字段名回归 —— omp 的 ACP 面（自 v13.14.2 起）只读 `params.configId`，
+ * 从不认 optionId。2026-09-16 前的实现写的是 optionId → 每次下发都被引擎拒绝
+ * （Invalid params / Unknown ACP config option: undefined），又被 prompt() 的
+ * 静默 catch 吞掉，导致 omp 思考档自接入起从未真正生效（引擎一直跑自身默认档）。
+ * 锚点：① 主路径 payload 必须是 configId；② 被拒才二段降级 optionId；
+ * ③ 两段都失败必须留兼容账（不静默）；④ 未指定 effort 不下发。
+ */
+describe('OmpAdapter 思考档下发字段名（setSessionConfigOption）', () => {
+  it('主路径用 configId 下发 effort（不再是 optionId）', async () => {
+    const { adapter, as } = makeAdapter();
+    as.sessionId = 'sess-1';
+    const calls: unknown[] = [];
+    as.client = {
+      setSessionConfigOption: async (params: unknown) => {
+        calls.push(params);
+        return { configOptions: [] };
+      },
+    };
+    await as.applyThinking('max');
+    expect(calls).toEqual([{ sessionId: 'sess-1', configId: 'thinking', value: 'max' }]);
+    await adapter.dispose();
+  });
+
+  it('configId 被拒时二段降级 optionId（旧版兼容）', async () => {
+    const { adapter, as } = makeAdapter();
+    as.sessionId = 'sess-2';
+    const seen: string[] = [];
+    as.client = {
+      setSessionConfigOption: async (params: Record<string, unknown>) => {
+        const field = 'configId' in params ? 'configId' : 'optionId';
+        seen.push(field);
+        if (field === 'configId') throw new Error('Invalid params');
+        return {};
+      },
+    };
+    await as.applyThinking('high');
+    expect(seen).toEqual(['configId', 'optionId']);
+    await adapter.dispose();
+  });
+
+  it('两段都被拒 → 记兼容账（不再静默吞掉）', async () => {
+    const record = vi.spyOn(compatAudit, 'record').mockImplementation(() => {});
+    try {
+      const { adapter, as } = makeAdapter();
+      as.sessionId = 'sess-3';
+      as.client = {
+        setSessionConfigOption: async () => {
+          throw new Error('Unknown ACP config option: undefined');
+        },
+      };
+      await as.applyThinking('low');
+      expect(record).toHaveBeenCalledWith(
+        'omp',
+        'rejected-method',
+        'setSessionConfigOption(thinking)',
+        expect.stringContaining('Unknown ACP config option'),
+      );
+      await adapter.dispose();
+    } finally {
+      record.mockRestore();
+    }
+  });
+
+  it('effort 缺省（未显式选档）不下发', async () => {
+    const { adapter, as } = makeAdapter();
+    let called = 0;
+    as.client = {
+      setSessionConfigOption: async () => {
+        called += 1;
+        return {};
+      },
+    };
+    await as.applyThinking(undefined);
+    expect(called).toBe(0);
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 引擎忙拒（session_busy / -32003）回归 —— omp 18.1.18 源码实证：异步后台作业结果
+ * 注入会自起「接续回合」，而服务端事件映射在没有开放 promptTurn 时直接丢弃（客户端
+ * 收不到任何通知），唯一可感知的信号就是此刻 session/prompt 被 -32003 拒绝。该拒绝
+ * 意味着消息尚未送达引擎：必须退避重投而不是判错（2026-09-17 实证「好了」丢失）。
+ * 锚点：① 忙拒 → 不发射 error 事件、退避后原样重投；② 重投窗口耗尽才按错误收尾；
+ * ③ 等待期间用户停止 → 立即按 cancelled 收尾且不再重投。
+ */
+describe('OmpAdapter 引擎忙拒重投（session_busy）', () => {
+  const busyError = () =>
+    Object.assign(
+      new Error('Agent is already processing. Use steer() or followUp() to queue messages, or wait for completion.'),
+      { code: -32003, data: { reason: 'session_busy', hint: 'steer|followUp|wait' } },
+    );
+
+  it('忙拒 → 不判错，退避后原样重投同一消息（消息不丢）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.sessionId = 'sess-busy';
+      const sent: unknown[] = [];
+      let calls = 0;
+      as.client = {
+        prompt: async (params: unknown) => {
+          sent.push(params);
+          calls += 1;
+          if (calls === 1) throw busyError();
+          return { stopReason: 'end_turn' };
+        },
+      };
+      const turn = adapter.prompt('好了');
+      await vi.advanceTimersByTimeAsync(1_500);
+      await turn;
+      expect(calls).toBe(2);
+      expect(sent[1]).toEqual(sent[0]); // 同一消息原样重投
+      expect(events.some((e) => e.type === 'error')).toBe(false);
+      expect(events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'end_turn' });
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('重投窗口耗尽才按错误回合收尾', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.sessionId = 'sess-busy2';
+      let calls = 0;
+      as.client = {
+        prompt: async () => {
+          calls += 1;
+          throw busyError();
+        },
+      };
+      const turn = adapter.prompt('再来');
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(events.some((e) => e.type === 'error')).toBe(false); // 窗口内不判错
+      await vi.advanceTimersByTimeAsync(200_000);
+      await turn;
+      expect(calls).toBeGreaterThanOrEqual(5); // 多次退避重投
+      const err = events.find((e) => e.type === 'error');
+      expect(err && 'message' in err ? err.message : '').toContain('already processing');
+      expect(events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'error' });
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('重投等待期间用户停止 → 立即按 cancelled 收尾且不再重投', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      as.sessionId = 'sess-busy3';
+      let calls = 0;
+      as.client = {
+        prompt: async () => {
+          calls += 1;
+          throw busyError();
+        },
+        cancel: async () => ({}),
+      };
+      const turn = adapter.prompt('停下');
+      await vi.advanceTimersByTimeAsync(0); // 进入第一次退避等待
+      await adapter.cancel();
+      await vi.advanceTimersByTimeAsync(3_000);
+      await turn;
+      expect(calls).toBe(1);
+      expect(events.some((e) => e.type === 'error')).toBe(false);
+      expect(events.filter((e) => e.type === 'turn.ended').at(-1)).toMatchObject({ stopReason: 'cancelled' });
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

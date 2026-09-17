@@ -215,14 +215,19 @@ for (const modeId of ['plan', 'default', 'yolo', 'auto', 'write', 'always-ask'])
   const r = await send('session/set_mode', { sessionId, modeId }).catch((e) => ({ __err: e?.message ?? e }));
   log(`set_mode(${modeId}) →`, JSON.stringify(r).slice(0, 160));
 }
-for (const [optionId, value] of [
+// ACP 的 wire 字段名是 configId（不是 optionId）—— 见
+// packages/utils/src/acp/protocol.ts 的 SetSessionConfigOptionRequest。
+// 2026-07-29 首版探针误用 optionId，被 SDK zod 校验拒成 "Invalid params"，
+// 由此得出过 "thinking 只吃 off/auto、精细档必须靠 spawn --thinking" 的错误结论；
+// 2026-09-16 勘误：thinking 是会话级运行时热切，configId 正确即可生效
+// （复核脚本 scripts/probe-omp-thinking.mjs）。
+for (const [configId, value] of [
   ['model', MODEL ?? ''],
   ['thinking', 'high'],
-  ['thinkingLevel', 'high'],
 ]) {
-  if (optionId === 'model' && !value) continue;
-  const r = await send('session/set_config_option', { sessionId, optionId, value }).catch((e) => ({ __err: e?.message ?? e }));
-  log(`set_config_option(${optionId}=${value}) →`, JSON.stringify(r).slice(0, 160));
+  if (configId === 'model' && !value) continue;
+  const r = await send('session/set_config_option', { sessionId, configId, value }).catch((e) => ({ __err: e?.message ?? e }));
+  log(`set_config_option(${configId}=${value}) →`, JSON.stringify(r).slice(0, 160));
 }
 
 // --- resume / fork 探测（能力存在性）---

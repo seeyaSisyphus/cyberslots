@@ -9,7 +9,13 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { ClaudeAdapter, effectiveClaudeMode } from './ClaudeAdapter';
+import {
+  ClaudeAdapter,
+  clampEffortToListed,
+  claudeSpawnEffortLevel,
+  effectiveClaudeMode,
+  parseEffortOptions,
+} from './ClaudeAdapter';
 
 type Json = Record<string, unknown>;
 
@@ -1668,5 +1674,92 @@ describe('ClaudeAdapter effort 记账（2.1.251 per-model 持久化防御）', (
     await adapter.setModel('opus');
     expect(internals.appliedEffort).toBeUndefined();
     await adapter.dispose();
+  });
+});
+
+/**
+ * 思考档 xhigh 的版本兼容 + 权限模式热切回执 —— 两条都是"设置了其实没生效"
+ * 的静默失败类缺陷（2026-09-16 审计发现）：
+ *  ① xhigh 是较新档位，旧版 CLI 的 --effort argParser 对未知档直接抛
+ *     InvalidArgumentError（**进程起不来**）→ 启动旗标恒钳到 high，精确档由
+ *     首个回合的 /effort 热切补齐；回执若报"值域只有 low|medium|high|max"，
+ *     按引擎自报值域回落并公告（reconcileEffort）。
+ *  ② 运行期切 yolo（bypassPermissions）要求会话启动时 bypass 可用 → 启动带
+ *     --allow-dangerously-skip-permissions；若仍被拒（组织策略禁用），回执
+ *     回滚档位并公告，杜绝"点了 yolo 其实还在 default"。
+ */
+describe('ClaudeAdapter 思考档 xhigh 兼容与权限热切回执', () => {
+  type ModeInternals = {
+    mode: string;
+    plan: boolean;
+    effort?: string;
+    appliedMode: { mode: string; plan: boolean };
+    pendingModePushes: Map<string, { mode: string; plan: boolean }>;
+    buildSpawnArgs(): string[];
+    handleControlResponse(ev: Record<string, unknown>): void;
+  };
+
+  it('--effort 启动旗标把 xhigh 钳到 high（旧版 CLI 未知档会拒启）', () => {
+    expect(claudeSpawnEffortLevel('xhigh')).toBe('high');
+    expect(claudeSpawnEffortLevel('max')).toBe('max');
+    expect(claudeSpawnEffortLevel(undefined)).toBeUndefined();
+
+    const { adapter } = makeAdapter();
+    const internals = adapter as unknown as ModeInternals;
+    internals.effort = 'xhigh';
+    const args = internals.buildSpawnArgs();
+    expect(args.join(' ')).toContain('--effort high');
+    expect(args.join(' ')).not.toContain('xhigh');
+  });
+
+  it('启动旗标恒带 --allow-dangerously-skip-permissions（运行期切 yolo 的前提）', () => {
+    const { adapter } = makeAdapter();
+    const internals = adapter as unknown as ModeInternals;
+    expect(internals.buildSpawnArgs()).toContain('--allow-dangerously-skip-permissions');
+  });
+
+  it('解析 /effort 回执里的引擎自报值域（不接受时返回空）', () => {
+    expect(parseEffortOptions('Invalid argument: xhigh. Valid options are: low|medium|high|max')).toEqual([
+      'low',
+      'medium',
+      'high',
+      'max',
+    ]);
+    expect(parseEffortOptions('Valid options are: low, medium, high.')).toEqual(['low', 'medium', 'high']);
+    expect(parseEffortOptions('Effort level set to max')).toEqual([]);
+  });
+
+  it('回落档 = 不高于请求档的最近档（值域外取最低）', () => {
+    expect(clampEffortToListed('xhigh', ['low', 'medium', 'high', 'max'])).toBe('high');
+    expect(clampEffortToListed('max', ['low', 'medium', 'high'])).toBe('high');
+    expect(clampEffortToListed('low', ['low', 'medium', 'high'])).toBe('low');
+    expect(clampEffortToListed('low', ['medium', 'high'])).toBe('medium');
+  });
+
+  it('set_permission_mode 被拒 → 档位回滚到上次已接受值 + 公告', () => {
+    const { adapter, events } = makeAdapter();
+    const internals = adapter as unknown as ModeInternals;
+    internals.pendingModePushes.set('mode-abc', { mode: 'yolo', plan: false });
+    internals.mode = 'yolo'; // 乐观切档后引擎回绝
+    internals.handleControlResponse({
+      response: {
+        subtype: 'error',
+        request_id: 'mode-abc',
+        error: 'Cannot set permission mode to bypassPermissions because it is disabled by settings or configuration',
+      },
+    });
+    expect(internals.mode).toBe('default');
+    const modes = events.filter((e) => e.type === 'modes.update');
+    expect(modes[modes.length - 1]).toMatchObject({ current: 'default' });
+    expect(events.some((e) => e.type === 'system.notice' && e.text.includes('回退'))).toBe(true);
+  });
+
+  it('set_permission_mode 成功回执 → 记账推进，不公告不回滚', () => {
+    const { adapter, events } = makeAdapter();
+    const internals = adapter as unknown as ModeInternals;
+    internals.pendingModePushes.set('mode-ok', { mode: 'auto', plan: false });
+    internals.handleControlResponse({ response: { subtype: 'success', request_id: 'mode-ok' } });
+    expect(internals.appliedMode).toEqual({ mode: 'auto', plan: false });
+    expect(events.some((e) => e.type === 'system.notice')).toBe(false);
   });
 });

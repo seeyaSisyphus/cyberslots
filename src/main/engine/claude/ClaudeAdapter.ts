@@ -115,6 +115,40 @@ export const CLAUDE_MODEL_SLUGS = ['default', 'sonnet', 'opus', 'haiku', 'fable'
 /** effort → Claude --effort（low/medium/high/xhigh/max）。 */
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+/** --effort 启动旗标的实际下发值：`xhigh` 是较新档位，旧版 CLI 的 argParser
+ *  对未知档直接抛 InvalidArgumentError（**进程起不来**）—— 旗标恒钳到引擎
+ *  自身的降级目标 `high`（引擎对不支持 xhigh 的模型也这么钳），精确档由首个
+ *  回合的 /effort 热切补齐（applyEffort，两版本都安全）。 */
+export function claudeSpawnEffortLevel(effort: string | undefined): string | undefined {
+  return effort === 'xhigh' ? 'high' : effort;
+}
+
+/** 从 `/effort` 回执文本解析引擎自报值域（`… Valid options are: low|medium|high|max`）。
+ *  没有任何"值域/合法值"信号时返回 []（= 不回填，视为已生效）。 */
+export function parseEffortOptions(text: string): string[] {
+  const m = /valid (?:options|values) are[:\s]+([^\n]+)/i.exec(text);
+  if (!m) return [];
+  const out: string[] = [];
+  for (const raw of m[1]!.split(/[|,\s]+/)) {
+    const value = raw.trim().toLowerCase().replace(/[.。;；]+$/, '');
+    if (CLAUDE_EFFORTS.includes(value) && !out.includes(value)) out.push(value);
+  }
+  return out;
+}
+
+/** 请求档不在引擎自报值域内时的回落：取**不高于请求档**的最近档（全高则取最低）。 */
+export function clampEffortToListed(requested: string, listed: string[]): string | undefined {
+  if (!listed.length) return undefined;
+  const rank = (l: string): number => CLAUDE_EFFORTS.indexOf(l);
+  const asked = rank(requested);
+  const sorted = [...listed].sort((a, b) => rank(a) - rank(b));
+  if (asked < 0) return sorted[sorted.length - 1];
+  for (let i = sorted.length - 1; i >= 0; i -= 1) {
+    if (rank(sorted[i]!) <= asked) return sorted[i];
+  }
+  return sorted[0];
+}
+
 export interface ClaudeAdapterOptions {
   cwd: string;
   modelId?: string;
@@ -203,9 +237,15 @@ export class ClaudeAdapter implements EngineAdapter {
   private effort: string | undefined;
   /** 已通过 /effort 斜杠命令生效的思考档（避免重复下发）。 */
   private appliedEffort: string | undefined;
+  /** 已被引擎接受的最新权限档（set_permission_mode 回执为准）：被拒时回滚用。 */
+  private appliedMode: { mode: PermissionMode; plan: boolean };
+  /** 在途的 set_permission_mode 请求（requestId → 发起时的档位），回执核对用。 */
+  private readonly pendingModePushes = new Map<string, { mode: PermissionMode; plan: boolean }>();
+  /** 已因引擎值域不足而回落的请求档（防每回合重发同一条必被拒的 /effort）。 */
+  private readonly effortFallbacks = new Set<string>();
   /** 内部静默命令（如 /effort）进行中：此时抑制一切 UI 事件，
    *  下一条 result 典现它而不当作真回合收尾。 */
-  private internalCommandDone: (() => void) | undefined;
+  private internalCommandDone: ((resultText?: string) => void) | undefined;
   private stdoutBuf = '';
   private readonly stderrTail: string[] = [];
   /** 本回合结束的 resolve（result 事件到达时兑现）。 */
@@ -355,7 +395,8 @@ export class ClaudeAdapter implements EngineAdapter {
     this.modelId = opts.modelId || 'default';
     this.effort = opts.effort || undefined;
     // opts.effort 随 --effort 启动旗标生效（若有），视为已生效初值。
-    this.appliedEffort = opts.effort || undefined;
+    this.appliedEffort = claudeSpawnEffortLevel(opts.effort || undefined);
+    this.appliedMode = { mode: this.mode, plan: this.plan };
     // 会话 id 优先级：续接（resume）> 父会话（fork）> 新建。
     // 新会话我方预生成确定性 UUID 传 --session-id，使 engineSessionId 即使
     // 首回合未完成也可持久化/续接（scripts/probe-claude-features.mjs 实测采纳）。
@@ -421,9 +462,9 @@ export class ClaudeAdapter implements EngineAdapter {
     }) as ChildProcessWithoutNullStreams;
     this.child = child;
     // spawn 旗标已携带 --effort（buildSpawnArgs，this.effort 非空时）：新进程的
-    // 生效档即 this.effort，记账同步 —— 防（重）spawn 后记账滞留旧值，导致
+    // 生效档 = 旗标钳位后的档（xhigh→high），记账同步 —— 防（重）spawn 后记账滞留旧值，导致
     // prompt() 漏发（respawn 丢运行时 /effort）或多发（setModel 重置后旗标已应用）。
-    this.appliedEffort = this.effort;
+    this.appliedEffort = claudeSpawnEffortLevel(this.effort);
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
@@ -533,7 +574,17 @@ export class ClaudeAdapter implements EngineAdapter {
     const model = this.resolveModelId();
     if (model) args.push('--model', model);
     args.push('--permission-mode', effectiveClaudeMode(this.mode, this.plan));
-    if (this.effort) args.push('--effort', this.effort);
+    // 免审模式的**运行时可达性**：--permission-mode 只定初始档，而运行期
+    // set_permission_mode(bypassPermissions) 要求会话启动时 bypass 可用
+    // （claude-code src/utils/permissions/permissionSetup.ts：
+    //  permissionMode==='bypassPermissions' || allowDangerouslySkipPermissions）。
+    // 不带此旗标时「先 default 跑、再热切 yolo」会被引擎拒绝（print.ts
+    //  handleSetPermissionMode：session was not launched with
+    //  --dangerously-skip-permissions）。该旗标只授予"可切换"，初始档仍由
+    // --permission-mode 决定，不改变默认安全姿态。
+    args.push('--allow-dangerously-skip-permissions');
+    const spawnEffort = claudeSpawnEffortLevel(this.effort);
+    if (spawnEffort) args.push('--effort', spawnEffort);
     // 额外 MCP 服务器（claude 自身的 ~/.claude MCP 无论如何都自动加载）。
     if (this.opts.mcpConfigPath) args.push('--mcp-config', this.opts.mcpConfigPath);
     // 工具使用提示追加进 system prompt（追加语义，不覆盖 claude 默认 system）。
@@ -745,7 +796,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.effort = effort;
     await new Promise<void>((resolve) => {
       let settled = false;
-      const done = (): void => {
+      const done = (resultText?: string): void => {
         if (settled) return;
         settled = true;
         this.internalCommandDone = undefined;
@@ -753,6 +804,7 @@ export class ClaudeAdapter implements EngineAdapter {
         // /effort 也是斜杠 user 消息：完成时唤醒 stdin 互斥等待者（与
         // sendInternalCommand 对齐；否则等 /effort 的人要拖到整个回合结束）。
         this.settleEngineIdleWaiters();
+        if (resultText) this.reconcileEffort(effort, resultText);
       };
       this.internalCommandDone = done;
       this.send({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: `/effort ${effort}` }] } });
@@ -760,6 +812,35 @@ export class ClaudeAdapter implements EngineAdapter {
       const timer = setTimeout(done, 8_000);
       timer.unref?.();
     });
+  }
+
+  /** `/effort <level>` 回执核对（杜绝"切了档其实没生效"的静默失败）：
+   *  旧版 CLI 没有 xhigh 等新档时会把命令判为非法并回
+   *  `Invalid argument: …. Valid options are: low|medium|high|max` —— 此时按引擎
+   *  自报值域取「不高于请求档的最近档」回落一次并公告；回执无值域信号 = 视为
+   *  已生效。回落档记入 effortFallbacks，防每回合重发必被拒的命令。 */
+  private reconcileEffort(requested: string, resultText: string): void {
+    if (this.effortFallbacks.has(requested)) return;
+    const listed = parseEffortOptions(resultText);
+    if (!listed.length || listed.includes(requested)) return;
+    const fallback = clampEffortToListed(requested, listed);
+    this.effortFallbacks.add(requested);
+    compatAudit.record('claude', 'rejected-method', `effort:${requested}`, { requested, listed, fallback });
+    log.warn('engine.claude', 'effort level rejected by engine, clamping', { requested, listed, fallback });
+    this.emit({
+      type: 'system.notice',
+      turnId: -1,
+      text: fallback
+        ? L(
+            `当前 Claude Code 版本/模型不接受思考档 ${requested}，已按 ${fallback} 运行`,
+            `This Claude Code version/model does not accept effort "${requested}"; running at "${fallback}"`,
+          )
+        : L(
+            `当前 Claude Code 版本不支持思考档 ${requested}，已按引擎默认档运行`,
+            `This Claude Code version does not support effort "${requested}"; using the engine default`,
+          ),
+    });
+    if (fallback && fallback !== requested && this.child && !this.disposed) void this.applyEffort(fallback);
   }
 
   private sendInterrupt(): void {
@@ -808,9 +889,11 @@ export class ClaudeAdapter implements EngineAdapter {
    *  保持 'plan'，权限档仅记账；进程未起则下次 spawn 经 buildSpawnArgs 生效。 */
   private pushPermissionMode(): void {
     if (!this.child) return;
+    const requestId = `mode-${randomUUID().slice(0, 8)}`;
+    this.pendingModePushes.set(requestId, { mode: this.mode, plan: this.plan });
     this.send({
       type: 'control_request',
-      request_id: `mode-${randomUUID().slice(0, 8)}`,
+      request_id: requestId,
       request: { subtype: 'set_permission_mode', mode: effectiveClaudeMode(this.mode, this.plan) },
     });
   }
@@ -901,6 +984,10 @@ export class ClaudeAdapter implements EngineAdapter {
   private handleControlResponse(ev: Record<string, unknown>): void {
     const response = ev.response as Record<string, unknown> | undefined;
     const requestId = String(response?.request_id ?? ev.request_id ?? '');
+    if (requestId.startsWith('mode-')) {
+      this.handleModeResponse(requestId, response);
+      return;
+    }
     if (!requestId.startsWith('agents-init-')) return;
     if (!this.agentInitRequests.delete(requestId)) return;
     const ok = response?.subtype === 'success';
@@ -914,6 +1001,34 @@ export class ClaudeAdapter implements EngineAdapter {
         text: L('当前 Claude Code 版本不支持子代理角色配置，已按主线程模型继续运行', 'This Claude Code version does not support subagent role configuration; continuing with main-thread models'),
       });
     }
+  }
+
+  /** set_permission_mode 回执：被拒（组织策略禁用 bypass / 企业设置 disableBypass、
+   *  或旧版无免审旗标）时引擎**不会**切换档位 —— 回滚界面档位到上一次已接受值
+   *  并公告原因，杜绝「点了 yolo 其实还在 default」的静默失败。 */
+  private handleModeResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+    const pending = this.pendingModePushes.get(requestId);
+    if (!pending) return;
+    this.pendingModePushes.delete(requestId);
+    if (response?.subtype === 'success') {
+      this.appliedMode = pending;
+      return;
+    }
+    const reason = String(response?.error ?? response?.subtype ?? 'unknown');
+    compatAudit.record('claude', 'rejected-method', 'set_permission_mode', { reason });
+    log.warn('engine.claude', 'permission mode switch rejected by engine', { requestId, reason });
+    const prev = this.appliedMode;
+    this.mode = prev.mode;
+    this.plan = prev.plan;
+    this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
+    this.emit({
+      type: 'system.notice',
+      turnId: -1,
+      text: L(
+        `引擎拒绝切换权限模式（${reason}），已回退为 ${prev.mode}`,
+        `Engine rejected the permission mode switch (${reason}); reverted to ${prev.mode}`,
+      ),
+    });
   }
 
 
@@ -2746,7 +2861,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.captureSession(ev.session_id);
     // 内部静默命令（/effort 等）的 result：兼现其等待，不当真回合收尾（不发 turn.ended）。
     if (this.internalCommandDone) {
-      this.internalCommandDone();
+      this.internalCommandDone(String(ev.result ?? ''));
       return;
     }
     // /goal 首回合 result 先于 init 认领到达的极端时序：认领防 8s 超时误报失败。

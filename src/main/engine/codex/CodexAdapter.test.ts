@@ -290,17 +290,17 @@ describe('resolvePolicies（权限档 × plan 开关 → approvalPolicy × sandb
 
 
 describe('collaborationModeParam（plan 开关 × 模型/effort → turn/start collaborationMode）', () => {
-  it('plan 开启：mode=plan，model/effort 随 settings 下发，developerInstructions=null 走内置预设', () => {
+  it('plan 开启：mode=plan，model/effort 随 settings 下发（snake_case wire 名），developer_instructions=null 走内置预设', () => {
     expect(collaborationModeParam('gpt-5', true, 'high')).toEqual({
       mode: 'plan',
-      settings: { model: 'gpt-5', reasoningEffort: 'high', developerInstructions: null },
+      settings: { model: 'gpt-5', reasoning_effort: 'high', developer_instructions: null },
     });
   });
 
   it('plan 关闭：mode=default（线程 sticky 显式退出 plan）；effort 缺省回落 null', () => {
     expect(collaborationModeParam('gpt-5', false)).toEqual({
       mode: 'default',
-      settings: { model: 'gpt-5', reasoningEffort: null, developerInstructions: null },
+      settings: { model: 'gpt-5', reasoning_effort: null, developer_instructions: null },
     });
   });
 

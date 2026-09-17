@@ -53,8 +53,10 @@ export interface EngineAdapter {
    * （实现方按自家协议并入或文本注入）。
    */
   /** path/isSkill 仅 opencode 兜底用：服务端清单缺项时客户端读源文件展开
- * （命令模板代入 / 技能全文+base dir 提示），其余适配器忽略。 */
-command?(name: string, args: string, attachments?: string[], path?: string, isSkill?: boolean): Promise<void>;
+ * （命令模板代入 / 技能全文+base dir 提示），其余适配器忽略。
+ * effort = 该会话当前思考档（同 prompt 下发值）：命令回合也是完整回合，
+ * 支持思考档的引擎需在命令载荷里同样携带（opencode → body.variant）。 */
+command?(name: string, args: string, attachments?: string[], path?: string, isSkill?: boolean, effort?: string): Promise<void>;
   /**
    * 原生技能注入回合（codex app-server v2 turn/start 的 {type:'skill'} 输入
    * 项 — core 直读 SKILL.md 全文注入，与 TUI $mention 等效）。仅引擎协议
@@ -93,6 +95,14 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    */
   setGoal?(objective: string): Promise<void>;
   controlGoal?(action: GoalControlAction): Promise<void>;
+  /**
+   * 中途替换 goal（live edit）：busy 时 setGoal 立即生效 —— 不打断在跑回合、
+   * 回合结束后引擎按新目标续跑。codex 的 thread/goal/* 是线程级元数据 RPC、
+   * 与回合正交故支持；kimi replace 需先 cancel 会连坐杀在跑回合、claude
+   * setGoal 等引擎静默、agy 重启式 —— 均缺省（= 不支持，UI 在 busy 时隐藏
+   * 编辑入口，goal 提交退回 FIFO 队列）。
+   */
+  readonly supportsLiveGoalEdit?: boolean;
   /**
    * Engine-native swarm mode toggle (kimi KAP agent_config.swarm_mode)。
    * 无原生面的引擎缺省 — UI 不渲染该控件（委派交由模型自主决策）。
