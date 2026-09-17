@@ -11,7 +11,7 @@
   - 拾取后先弹确认卡：元素截图预览 + 目标 / 组件 / 源码 / 关键样式 + 修改意图输入框；
   - 确认发送时截图落盘为临时附件，HTML + computed styles + 用户意图组装 prompt，走现有 `sendPromptTo` 管线。
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
-- **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md)。
+- **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。**2026-09-17 加固**（收口时序 · 清单 SSOT · 裁图按 tab 分账 · send/tochat 双入口同闸 · 同组单 tab 在录互斥）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md) §8。
 - **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
 
 > [← 返回总览](../index.md)

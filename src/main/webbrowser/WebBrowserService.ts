@@ -75,6 +75,15 @@ interface WebTab {
   recordSteps: WebRecordingStep[];
   /** 起录时刻（页内条计时基准；重挂时回灌续接）。 */
   recordStartedAt: number;
+  /** 暂停计时基准：暂停起点时间戳（0 = 未在暂停）。 */
+  recordPausedAt: number;
+  /** 累计暂停毫秒（elapsed 只计未暂停时长，口径与页内条一致）。 */
+  recordPausedMs: number;
+  /** 暂停/停录收口窗截止时刻：窗口内收口步不套 paused/recording 闸。 */
+  recordDrainUntil: number;
+  /** 本 tab **未交付**的录制裁图目录（交付确认即脱离登记；丢弃/切走销毁回收）。
+   *  登记**按 tab 分账**：组级登记会让一个 tab 的丢弃/交付误伤另一个 tab 的裁图。 */
+  recordCropDirs: Set<string>;
   /** 录制中 AI 注入步骤的打标时间窗（agentCdpSend 的输入类命令置位，见 markAgentInput）。 */
   agentInputUntil: number;
   /** 内存态 console error 环形缓冲（最多 20 条） */
@@ -143,11 +152,6 @@ interface WebGroup {
   popupGuests: Set<BrowserWindow>;
   /** 网页权限记忆决策（键：`perm:<name>`；openExternal 为 `ext:<scheme>`）：纯内存，组销毁即失效 = 「本对话内」。 */
   permDecisions: Map<string, 'allow' | 'deny'>;
-  /**
-   * 本组**未交付**的录制裁图目录（`cropRecordingStep` 的 mkdtemp）。交付成功即脱离
-   * 登记永久保留（附件已被消息引用），只有丢弃/清空时才回收。
-   */
-  recordCropDirs: Set<string>;
 }
 
 const OFF = { x: 0, y: 0, width: 0, height: 0 };
@@ -161,8 +165,11 @@ const OFF = { x: 0, y: 0, width: 0, height: 0 };
  * 带标噪声是安全得多的一侧。事后删除即是设计的一部分，不是妥协。
  */
 const AGENT_INPUT_WINDOW_MS = 1200;
-/** 录制裁图临时根（交付前的中转区；交付成功即脱离登记，丢弃时整体回收）。 */
+/** 录制裁图临时根（交付前的中转区；**交付确认**才脱离登记，丢弃/销毁时整体回收）。 */
 const REC_CROPS_ROOT = join(tmpdir(), 'cyberslots-rec');
+/** 暂停/停录收口采信窗：页面侧收口步先于 evaluate 响应抵达，极端乱序时窗内仍采信
+ *  （窗口内页面侧已无新监听，不可能再产出用户步骤，见 onRecordStep 闸口）。 */
+const REC_FLUSH_DRAIN_MS = 600;
 /** WebSocket/SSE 单条目正文缓冲上限：完整保存最新数据，超限丢最旧。 */
 const STREAM_BODY_MAX = 2 * 1024 * 1024;
 /** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
@@ -478,7 +485,6 @@ export class WebBrowserService {
       debugWatchWanted: false, popped: false, popup: null,
       popupGuests: new Set(),
       permDecisions: new Map(),
-      recordCropDirs: new Set(),
     };
     this.groups.set(sessionId, g);
     this.newTab(g, url);
@@ -580,7 +586,9 @@ export class WebBrowserService {
         id: `tab-${++g.tabSeq}`, owner: 'user', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
-      recordSteps: [], recordStartedAt: 0, agentInputUntil: 0,
+      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0,
+      recordCropDirs: new Set(),
+      agentInputUntil: 0,
       consoleErrors: [], netErrors: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
       debugWatch: false, debugPreserve: false,
@@ -668,6 +676,9 @@ export class WebBrowserService {
     if (!g || !tab) return;
     if (g.tabs.length <= 1) { this.close(sessionId); return; }
     if (tab.id === g.activeTabId) this.activateNeighbor(g, tab);
+    // 关 tab = 该 tab 的录制清单随之消失：未交付的裁图登记一并回收
+    // （登记按 tab 分账后，组销毁之外的这条路必须自己收口，否则永久残留）。
+    this.sweepRecordCrops(tab);
     this.destroyView(g, tab);
     g.tabs = g.tabs.filter((t) => t.id !== tabId);
     this.pushState(g);
@@ -808,8 +819,9 @@ export class WebBrowserService {
       if (tab.annotating && tab.ownership !== prevOwnership) this.pushAnnotateMode(g, tab);
       if (tab.url) poolNoteUrl(g.root, tab.url, id);
       // 录制：导航边沿（含 SPA 路由）即一步 navigate。URL 未变则不记（did-navigate-in-page
-      // 可能因 hash 之外的原地变化重复触发）。
-      if (tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl) {
+      // 可能因 hash 之外的原地变化重复触发）；**仅活动 tab** —— 后台 tab 的自动跳转/
+      // 刷新不是用户演示的步骤，记进去会污染流程（切回由 activateTab 重挂续录）。
+      if (tab.id === g.activeTabId && tab.recording && !tab.recordPaused && tab.url && tab.url !== prevUrl) {
         void this.onRecordStep(g, tab, { action: 'navigate', url: tab.url });
       }
     };
@@ -832,8 +844,9 @@ export class WebBrowserService {
       if (tab.id === g.activeTabId) this.applyViewport(g);
       if (tab.annotating) void this.rearmAnnotation(g, tab);
       // 录制跨导航续挂：注入层跨文档存活但上下文重建需重激活，且必须回灌
-      // 计数/计时/暂停态——否则断录且页内条归零（用户以为白录了）。
-      if (tab.recording) void this.applyRecordState(g, tab, {});
+      // 计数/计时/暂停态——否则断录且页内条归零（用户以为白录了）。仅活动 tab：
+      // 后台页面重挂监听 = 采信其程序化事件（切走已卸监听），切回由 activateTab 回灌。
+      if (tab.recording && tab.id === g.activeTabId) void this.applyRecordState(g, tab, {});
     });
     wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
       if (!isMainFrame) return;
@@ -1168,8 +1181,8 @@ export class WebBrowserService {
     // 挂起的权限闸属于本组：按拒了结并收弹窗（须先于 popup 销毁）。
     if (this.permPending?.g === g) this.settlePermPending(null, 'deny');
     // 录制中途销毁（归档/删除会话/切走 LRU）：未交付的裁图中转区必须回收
-    // （已交付的目录早已脱离登记，不影响消息里已引用的附件）。
-    this.sweepRecordCrops(g);
+    // （已交付确认的目录早已脱离登记，不影响消息里已引用的附件）。
+    for (const tab of g.tabs) this.sweepRecordCrops(tab);
     // 弹出态：destroy 销毁 popup（连带其 child view），不触发 close 回嵌
     try { if (g.popup && !g.popup.isDestroyed()) g.popup.destroy(); g.popup = null; } catch { /* noop */ }
     // window.open 客窗随组销毁（outlivesOpener 解了 opener 连坐，此处统一兜底防孤儿）
@@ -1935,7 +1948,9 @@ export class WebBrowserService {
       id: `tab-${++g.tabSeq}`, owner: 'agent', sessionId: g.sessionId, view: null, frozen: false, zeroMounted: false,
       status: 'ready', url: '', title: '', ownership: 'external',
       annotating: false, recording: false, recordPaused: false,
-      recordSteps: [], recordStartedAt: 0, agentInputUntil: 0,
+      recordSteps: [], recordStartedAt: 0, recordPausedAt: 0, recordPausedMs: 0, recordDrainUntil: 0,
+      recordCropDirs: new Set(),
+      agentInputUntil: 0,
       consoleErrors: [], netErrors: [],
       consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
       debugWatch: false, debugPreserve: false,
@@ -2489,6 +2504,10 @@ export class WebBrowserService {
     const tab = this.activeTab(g);
     if (tab.dead || !this.buildState(g).annotateSupported) return;
     if (active === tab.annotating) return;
+    // 与录制互斥（**对称**于 setRecord 起录时先关批注）：录制中点批注会让注入层把
+    // mode 切成 annotate 却不卸录制监听 —— 用户之后的每次批注点击都被录成步骤。
+    // 先停录（已录步骤保留，可继续交付）再激活批注。
+    if (active && tab.recording) await this.setRecord(sessionId, false);
     try {
       // addScriptToEvaluateOnNewDocument 只对新文档生效——若 debugger 是页面加载后
       // 才挂的，当前文档没有注入层也没有隔离世界，需为当前文档显式建世界并注入，
@@ -2532,47 +2551,96 @@ export class WebBrowserService {
     if (active) {
       // 与批注互斥：录制的监听集与批注的拦截集不能共存于同一注入层实例
       if (tab.annotating) await this.annotate(sessionId, false);
+      // 组内录制互斥：同组只允许一个 tab 在录。否则在 B 起录后切回 A，A 那条挂起
+      // 的录制会被 activateTab 重新挂上监听「静默复活」（页内条再现、清单换成 A 的），
+      // 用户以为早已停录；交付对象也会随活动 tab 漂移。清单按 tab 保留，切回仍可交付。
+      for (const other of g.tabs) {
+        if (other.id !== tab.id && other.recording) await this.applyRecordState(g, other, { recording: false });
+      }
+      // 起录 = 旧清单作废：它的未交付裁图登记一并回收（防永久孤儿）
+      this.sweepRecordCrops(tab);
       tab.recordSteps = [];
       tab.recordPaused = false;
       tab.recordStartedAt = Date.now();
+      tab.recordPausedAt = 0;
+      tab.recordPausedMs = 0;
     }
     await this.applyRecordState(g, tab, { recording: active });
   }
 
-  /** 把录制态推给注入层（装配/卸下监听 + 回灌计数与计时）。 */
+  /** 把录制态推给注入层（装配/卸下监听 + 回灌计数与计时）。
+   *
+   *  **时序契约**：页面侧在暂停/停录前会先 flush 在途 fill（`setRecordState` /
+   *  `disableRecord`），该收口步经 binding 在 evaluate 内同步发出、先于响应抵达 ——
+   *  权威标志的翻转必须放在 evaluate **之后**，否则收口步会被 `recordPaused` /
+   *  `!recording` 闸吞掉（用户最后一段输入整句丢失，不是丢 600ms 窗口）。
+   *  drain 窗为 CDP 事件/回执的极端乱序兜底（见 onRecordStep 闸口）。
+   */
   private async applyRecordState(
     g: WebGroup, tab: WebTab,
     next: { recording?: boolean; paused?: boolean },
   ): Promise<void> {
-    const wasRecording = tab.recording;
-    if (typeof next.recording === 'boolean') tab.recording = next.recording;
-    if (typeof next.paused === 'boolean') tab.recordPaused = next.paused;
+    const targetRecording = typeof next.recording === 'boolean' ? next.recording : tab.recording;
+    const targetPaused = typeof next.paused === 'boolean' ? next.paused : tab.recordPaused;
+    if (targetPaused || !targetRecording) tab.recordDrainUntil = Date.now() + REC_FLUSH_DRAIN_MS;
     try {
       await this.ensureLayerWorld(g, tab);
-      const on = tab.recording;
-      // 起录时全量归零；暂停/继续只改 paused（不重置 startedAt，计时连续）
-      if (on && !wasRecording) tab.recordStartedAt = Date.now();
       const state = {
         count: tab.recordSteps.length,
-        elapsed: Math.max(0, Math.floor((Date.now() - tab.recordStartedAt) / 1000)),
-        paused: tab.recordPaused,
+        elapsed: this.recordElapsedSec(tab),
+        paused: targetPaused,
       };
       const ok = await this.evalInLayer(
         g, tab,
-        `window.__cyberAnnotate && window.__cyberAnnotate.setRecord(${on}, ${JSON.stringify({
+        `window.__cyberAnnotate && window.__cyberAnnotate.setRecord(${targetRecording}, ${JSON.stringify({
           lang: this.settings.get().language === 'en' ? 'en' : 'zh',
           theme: resolveMode(this.settings.get().themeMode),
         })}, ${JSON.stringify(state)})`,
       );
-      if (ok !== true && on) {
+      if (ok !== true && targetRecording) {
         log.warn('web.record', 'record activation rejected', { sessionId: g.sessionId });
         tab.recording = false;
+        tab.recordPaused = false;
+        tab.recordPausedAt = 0;
+      } else {
+        this.commitRecordState(tab, targetRecording, targetPaused);
       }
     } catch (err) {
-      log.warn('web.record', 'activate failed', { sessionId: g.sessionId, on: tab.recording }, err);
+      log.warn('web.record', 'activate failed', { sessionId: g.sessionId, on: targetRecording }, err);
+      // 停录失败同样收敛（否则清单已清而 recording 仍为真：页内条继续灌步骤、
+      // 渲染层清完又冒新步）；起录失败回滚为未录制（旧语义）。
       if (next.recording === true) tab.recording = false;
+      else if (next.recording === false) this.commitRecordState(tab, false, false);
     }
     this.pushState(g);
+  }
+
+  /** 录制权威态提交（标志 + 暂停计时基准；起录时计时归零，暂停/继续不重置）。
+   *  页内条发起的暂停经 record-paused binding 也走这里，口径唯一。 */
+  private commitRecordState(tab: WebTab, recording: boolean, paused: boolean): void {
+    const now = Date.now();
+    if (recording && !tab.recording) {
+      tab.recordStartedAt = now;
+      tab.recordPausedMs = 0;
+      tab.recordPausedAt = 0;
+    }
+    const p = recording && paused;
+    if (p && tab.recordPausedAt === 0) tab.recordPausedAt = now;
+    else if (!p && tab.recordPausedAt !== 0) {
+      tab.recordPausedMs += now - tab.recordPausedAt;
+      tab.recordPausedAt = 0;
+    }
+    tab.recording = recording;
+    tab.recordPaused = p;
+  }
+
+  /** 页内条同口径计时（秒）：扣掉累计暂停与当前暂停段 —— 主进程若按墙钟算，
+   *  每次跨导航/切 tab 回灌都会把暂停时长灌回页内条（实测跳变）。 */
+  private recordElapsedSec(tab: WebTab): number {
+    if (!tab.recordStartedAt) return 0;
+    const now = Date.now();
+    const inPause = tab.recordPausedAt ? now - tab.recordPausedAt : 0;
+    return Math.max(0, Math.floor((now - tab.recordStartedAt - tab.recordPausedMs - inPause) / 1000));
   }
 
   /** 录制快照（渲染层切会话/面板重挂时恢复清单）。 */
@@ -2588,18 +2656,64 @@ export class WebBrowserService {
     };
   }
 
-  /** 清空录制清单（丢弃 / 交付后）。停止录制并复位页内条。 */
-  async recordClear(sessionId: string): Promise<void> {
+  /** 清空录制清单（丢弃 / 交付后）。停止录制并复位页内条。
+   *
+   *  **顺序关键**：先停录再清清单 —— 停录 evaluate 会触发页面侧收口在途 fill，
+   *  收口步在 evaluate 内抵达并入账；反序会让它落在已清空的清单里成为幽灵步骤。
+   *
+   *  `keepCrops` = 交付确认：附件已被消息/输入框引用，目录**脱离登记**永久保留
+   *  （回收会让用户回看时图裂）；否则整批裁图无人引用，立即回收。 */
+  async recordClear(sessionId: string, keepCrops = false): Promise<void> {
     const g = this.groups.get(sessionId);
     if (!g) return;
     const tab = this.activeTab(g);
-    // 清空前先回收未交付的裁图（已交付的目录已脱离登记，不影响消息里已引用的附件）
-    this.sweepRecordCrops(g);
+    if (tab.recording) await this.applyRecordState(g, tab, { recording: false });
     tab.recordSteps = [];
     tab.recordStartedAt = 0;
     tab.recordPaused = false;
-    if (tab.recording) await this.applyRecordState(g, tab, { recording: false });
-    else this.pushState(g);
+    tab.recordPausedAt = 0;
+    tab.recordPausedMs = 0;
+    if (keepCrops) tab.recordCropDirs.clear();
+    else this.sweepRecordCrops(tab);
+    this.pushState(g);
+  }
+
+  /** 摘除单步（主进程权威清单；渲染层镜像同调，防快照拉齐时复活/顺序错位）。
+   *  该步已生成的全分辨率裁图随步骤作废 —— 未交付登记的目录直接回收，不留孤儿。 */
+  recordRemoveStep(sessionId: string, stepId: string): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    const step = tab.recordSteps.find((s) => s.id === stepId);
+    if (!step) return;
+    tab.recordSteps = tab.recordSteps.filter((s) => s.id !== stepId);
+    if (step.attachmentPath) {
+      const dir = dirname(step.attachmentPath);
+      // 只回收**未交付登记**目录：已交付确认的裁图可能被消息引用，不可删
+      if (tab.recordCropDirs.delete(dir)) {
+        try { rmSync(dir, { recursive: true, force: true }); } catch { /* 占用/权限：交给 OS 清理 */ }
+      }
+    }
+    this.pushState(g);
+  }
+
+  /** 重排单步（delta = ±1，与渲染层上/下移同语义；越界不动）。交付顺序以主进程
+   *  清单为准（recordAttach 按它过滤返回），镜像必须同源，否则用户排序在交付时失效。 */
+  recordMoveStep(sessionId: string, stepId: string, delta: number): void {
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const tab = this.activeTab(g);
+    const i = tab.recordSteps.findIndex((s) => s.id === stepId);
+    const j = i + delta;
+    if (i < 0 || j < 0 || j >= tab.recordSteps.length) return;
+    const list = [...tab.recordSteps];
+    const a = list[i];
+    const b = list[j];
+    if (!a || !b) return;
+    list[i] = b;
+    list[j] = a;
+    tab.recordSteps = list;
+    this.pushState(g);
   }
 
   /**
@@ -2624,26 +2738,18 @@ export class WebBrowserService {
   private async onRecordStep(
     g: WebGroup, tab: WebTab, raw: Record<string, unknown>, executionContextId?: number,
   ): Promise<void> {
-    if (!tab.recording || tab.recordPaused) return;
+    // 暂停/停录的**收口步**必须放行：页面侧先 flush 在途 fill 再翻转标志，该步先于
+    // evaluate 响应抵达（正常时序下此处标志尚未提交）；drain 窗兜住极端乱序 ——
+    // 窗口内页面侧监听已卸/已无输入，不可能再产出新的用户步骤。
+    const draining = Date.now() <= tab.recordDrainUntil;
+    if (!draining && (!tab.recording || tab.recordPaused)) return;
     const action = raw.action as WebRecordingStep['action'];
     if (action !== 'click' && action !== 'dblclick' && action !== 'fill' && action !== 'select' && action !== 'press' && action !== 'navigate') return;
-    let framePath: string[] | undefined;
     let box = raw.box as WebRecordingStep['box'];
-    // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移
-    // （与批注 onLayerMessage 同口径，回放时才能在正确的 frame 内重定位）。
-    if (executionContextId !== undefined) {
-      const frameId = [...tab.layerContexts.entries()].find(([, ctx]) => ctx === executionContextId)?.[0];
-      if (frameId && frameId !== tab.mainFrameId) {
-        const loc = await this.layerFrameLocation(tab, frameId).catch(() => ({ path: [] as string[], offset: { x: 0, y: 0 } }));
-        if (loc.path.length) framePath = loc.path;
-        if (box) box = { ...box, x: box.x + loc.offset.x, y: box.y + loc.offset.y };
-      }
-    }
     const step: WebRecordingStep = {
       id: `rec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
       action,
       selector: typeof raw.selector === 'string' && raw.selector ? raw.selector : undefined,
-      framePath,
       shadowPath: Array.isArray(raw.shadowPath)
         ? (raw.shadowPath as unknown[]).filter((x): x is string => typeof x === 'string')
         : undefined,
@@ -2660,37 +2766,70 @@ export class WebBrowserService {
       ownership: tab.ownership,
       createdAt: Date.now(),
     };
+    // **先入账再补细节**：iframe 穿透要多次 CDP 往返（layerFrameLocation），若等它
+    // 回来才 push，期间到达的 pause / stop / clear 会把入账顺序打乱（丢弃后还冒幽灵
+    // 步）；对象按引用在后续原地补 framePath/box，推渲染层的事件仍在补完之后才发。
     tab.recordSteps.push(step);
+    // iframe 深度穿透：binding 的 executionContextId → frameId → root→leaf 路径 + 坐标偏移
+    // （与批注 onLayerMessage 同口径，回放时才能在正确的 frame 内重定位）。
+    if (executionContextId !== undefined) {
+      const frameId = [...tab.layerContexts.entries()].find(([, ctx]) => ctx === executionContextId)?.[0];
+      if (frameId && frameId !== tab.mainFrameId) {
+        const loc = await this.layerFrameLocation(tab, frameId).catch(() => ({ path: [] as string[], offset: { x: 0, y: 0 } }));
+        if (loc.path.length) step.framePath = loc.path;
+        if (box) {
+          box = { ...box, x: box.x + loc.offset.x, y: box.y + loc.offset.y };
+          step.box = box.width > 0 && box.height > 0 ? box : undefined;
+        }
+      }
+    }
     // 缩略图：小尺寸、**不落盘**（批注的 cropElement 每步 mkdtemp + 全分辨率 PNG 是
     // 离散场景的量级，录制每步都截会放大 N 倍；全图仅在交付时按需生成）
     if (step.box) step.thumbDataUrl = await this.recordThumb(tab, step.box).catch(() => undefined);
+    // 入账后又被丢弃/清空/单步删除（都可能发生在上面几个 await 期间）→ 不再推事件，
+    // 杜绝「丢弃后幽灵步」回到渲染层镜像。
+    const index = tab.recordSteps.indexOf(step);
+    if (index < 0) return;
     const evt: WebRecordingEvent = {
-      sessionId: g.sessionId, step, index: tab.recordSteps.length - 1, total: tab.recordSteps.length,
+      sessionId: g.sessionId, tabId: tab.id, step, index, total: tab.recordSteps.length,
     };
     this.send(IPC.webRecordingEvent, evt);
     this.pushState(g);
   }
 
-  /** 交付用：把选中步骤补齐全分辨率裁图附件（仅在用户真要发送时调用），返回补全后的步骤。 */
+  /** 交付用：给选中步骤补齐全分辨率裁图附件（仅在用户真要发送时调用）。
+   *
+   *  **返回全量权威清单**（`stepIds` 只决定给哪些步骤补图）：调用方用返回值生成交付
+   *  文本，若只回子集，无 box 的步骤（navigate / document 级 press）会在交付时整类
+   *  消失（面板看得见、消息里没有）。
+   *
+   *  裁图**保持登记**直到交付确认（`recordClear(keepCrops=true)`）——生成即脱离登记
+   *  会让「脱敏确认闸取消 / 面板收起 / 只带走首图」的路径留下永久孤儿文件；
+   *  未确认的裁图仍可被下次交付复用，或随丢弃 / 组销毁回收。 */
   async recordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]> {
     const g = this.groups.get(sessionId);
     if (!g) return [];
     const tab = this.activeTab(g);
+    // 交付前先让页面侧收口在途聚合（fill 600ms / click 240ms 窗）：否则「刚输入完
+    // 就点交付」的最后一步不在清单里。收口步经 binding 在 evaluate 内同步入账，
+    // 因此本次读取到的清单已含该步（补图按调用方给的 id 集合，缺图不阻塞交付）。
+    await this.evalInLayer(
+      g, tab,
+      'window.__cyberAnnotate && window.__cyberAnnotate.flushPending ? window.__cyberAnnotate.flushPending() : false',
+    ).catch(() => undefined);
     const want = new Set(stepIds);
-    const delivered = new Set<string>();
     for (const step of tab.recordSteps) {
-      if (!want.has(step.id) || step.attachmentPath || !step.box) continue;
+      // 已生成且文件仍在 → 复用；被回收/清空过 → 重裁（否则交付文本带着死路径）。
+      if (!want.has(step.id) || !step.box) continue;
+      if (step.attachmentPath && existsSync(step.attachmentPath)) continue;
       try {
         const p = await this.cropRecordingStep(tab, step.box);
-        if (p) { step.attachmentPath = p; delivered.add(p); }
+        if (p) step.attachmentPath = p;
       } catch { /* 截图失败不阻塞交付 */ }
     }
-    // 交付成功 = 附件已被消息引用：对应目录脱离登记永久保留，不会被 sweep 回收
-    for (const p of delivered) {
-      const dir = dirname(p);
-      g.recordCropDirs.delete(dir);
-    }
-    return tab.recordSteps.filter((s) => want.has(s.id));
+    // **返回全量权威清单**（不是被请求的子集）：调用方用返回值直接生成交付文本，
+    // 只回子集会让无 box 的步骤（navigate / document 级 press）在交付时整类消失。
+    return [...tab.recordSteps];
   }
 
   /** 步骤缩略图：最长边 ≤200px 的 data URL，不落盘（清单展示用）。 */
@@ -2888,7 +3027,8 @@ export class WebBrowserService {
     }
     if (data.type === 'record-paused') {
       if (tab.recording) {
-        tab.recordPaused = data.paused === true;
+        // 页内条发起的暂停/继续：同一提交口维护暂停计时基准（elapsed 口径唯一）
+        this.commitRecordState(tab, true, data.paused === true);
         this.pushState(g);
       }
       return;
@@ -2999,10 +3139,12 @@ export class WebBrowserService {
   /**
    * 录制交付裁图：与 `cropElement` 同源，但落在**登记过的**临时目录里。
    *
-   * 清理策略刻意保守——只有「从未交付」的录制裁图会被回收：
-   *  - 交付成功（`recordAttach` 返回）→ 目录**脱离登记**，永久保留。附件已被消息引用，
-   *    回收会让用户回看时图裂（批注现有行为即如此，不为此改动已有语义）；
-   *  - 丢弃/替换（`recordClear`）→ 该批裁图无人引用，立即回收。
+   * 清理策略刻意保守——只有「从未确认交付」的录制裁图会被回收：
+   *  - 交付确认（`recordClear(keepCrops=true)`）→ 目录**脱离登记**，永久保留。附件已被
+   *    消息/输入框引用，回收会让用户回看时图裂（批注现有行为即如此，不为此改动已有语义）；
+   *  - 交付前取消（脱敏确认闸取消、面板收起、只带走首图）→ 仍在登记，可被下次交付复用，
+   *    或随丢弃回收（生成即脱离登记会留下永久孤儿文件）；
+   *  - 丢弃/替换、组销毁（`recordClear` / `sweepRecordCrops`）→ 该批裁图无人引用，立即回收。
    * 这样 N 步录制不会在系统临时目录留下 N 份无人认领的全分辨率 PNG。
    */
   private async cropRecordingStep(tab: WebTab, box: WebAnnotation['box']): Promise<string | undefined> {
@@ -3012,19 +3154,20 @@ export class WebBrowserService {
     const dir = mkdtempSync(join(REC_CROPS_ROOT, 'step-'));
     const p = join(dir, `step-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.png`);
     writeFileSync(p, out.toPNG());
-    this.groups.get(tab.sessionId)?.recordCropDirs.add(dir);
+    tab.recordCropDirs.add(dir);
     return p;
   }
 
-  /** 回收录制临时裁图（丢弃/清空时调用）。交付过的目录已脱离登记，不受影响。 */
-  private sweepRecordCrops(g: WebGroup | undefined): void {
-    if (!g || !g.recordCropDirs.size) return;
+  /** 回收本 tab 未交付的录制临时裁图（丢弃/清空/组销毁时调用）。交付确认过的目录
+   *  已脱离登记，不受影响；按 tab 分账避免误伤同会话其它 tab 的在途裁图。 */
+  private sweepRecordCrops(tab: WebTab | undefined): void {
+    if (!tab || !tab.recordCropDirs.size) return;
     let removed = 0;
-    for (const dir of g.recordCropDirs) {
+    for (const dir of [...tab.recordCropDirs]) {
       try { rmSync(dir, { recursive: true, force: true }); removed++; } catch { /* 占用/权限：交给 OS 清理 */ }
     }
-    g.recordCropDirs.clear();
-    if (removed) log.debug('web.record', 'recording crops swept', { sessionId: g.sessionId, removed });
+    tab.recordCropDirs.clear();
+    if (removed) log.debug('web.record', 'recording crops swept', { sessionId: tab.sessionId, removed });
   }
 
   /** iframe + shadow 深度选择器：逐 frame 进入，最终在叶子文档里穿过 shadowRoot 查询并返回顶层坐标。 */
@@ -3214,7 +3357,12 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webRecord, (_e, a: { sessionId: string; active: boolean; pause?: boolean }) =>
     service.setRecord(a.sessionId, a.active, a.pause));
   ipcMain.handle(IPC.webRecordSnapshot, (_e, a: { sessionId: string }) => service.recordSnapshot(a.sessionId));
-  ipcMain.handle(IPC.webRecordClear, (_e, a: { sessionId: string }) => service.recordClear(a.sessionId));
+  ipcMain.handle(IPC.webRecordClear, (_e, a: { sessionId: string; keepCrops?: boolean }) =>
+    service.recordClear(a.sessionId, a.keepCrops === true));
+  ipcMain.handle(IPC.webRecordRemoveStep, (_e, a: { sessionId: string; stepId: string }) =>
+    service.recordRemoveStep(a.sessionId, a.stepId));
+  ipcMain.handle(IPC.webRecordMoveStep, (_e, a: { sessionId: string; stepId: string; delta: number }) =>
+    service.recordMoveStep(a.sessionId, a.stepId, a.delta));
   ipcMain.handle(IPC.webRecordAttach, (_e, a: { sessionId: string; stepIds: string[] }) =>
     service.recordAttach(a.sessionId, a.stepIds));
   ipcMain.handle(IPC.webAnnotateProbe, (_e, a: { sessionId: string; selector: string; framePath?: string[]; shadowPath?: string[] }) =>

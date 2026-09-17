@@ -116,7 +116,7 @@ if (on === active && mode === 'annotate') return true;
 
 - **清单缩略图**：最长边 ≤200px 的 data URL，**不落盘**（`recordThumb`）。
 - **全分辨率图仅在交付时刻生成**（`recordAttach`，只对用户真要发送的步骤）。
-- **登记制回收**（`cropRecordingStep` + `recordCropDirs`）：**交付成功即脱离登记永久保留**（附件已被消息引用，回收会让用户回看时图裂）；丢弃 / 清空 / 组销毁时才回收未交付的中转区。
+- **登记制回收**（`cropRecordingStep` + `recordCropDirs`，**按 tab 分账**）：**交付确认**（`recordClear(keepCrops=true)`，send 与 tochat 两条交付路径同源）才脱离登记永久保留（附件已被消息引用，回收会让用户回看时图裂）；交付前取消 / 改单仍在登记（可被下次交付复用），丢弃 / 清空 / 关 tab / 重新起录 / 组销毁时才回收未交付的中转区（见 §8.3）。
 
 ---
 
@@ -166,7 +166,53 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 8. 验证
+## 8. 审查加固与交付链路收口（2026-09-17）
+
+上线后经一轮外部审查（7 项发现）+ 两轮独立复核，逐条在**最新代码**上核实并落地。**判据结论**：主体属「**功能设计遗漏收口**」——同一交互的多条入口只规划了其中一条（互斥只做单向、交付只有 send 挂闸、暂停只有页内条一条路径收口、清单只有追加没有权威改序、裁图登记粒度与清账粒度不一致、同组多 tab 无互斥）；另含若干纯 bug（时序守卫、iframe 步入账顺序、`elapsed` 计算、`elementText` 文本泄漏、关 tab 不回收登记）。
+
+### 8.1 收口时序（两链同口径，防「最后一步静默丢失」）
+
+- **页面侧四条收口路径**：`setRecordPaused` / `setRecordState`（主进程发起的暂停）/ `disableRecord`（停录）/ 新增 `pagehide`（跨文档导航与刷新）——**一概先收口在途聚合再翻转标志**：`fill` 走 600ms 封口窗、单击走 240ms 双击改判窗；先置位再 flush 会被 `reportStep` 的闸直接吞掉（丢的是整句 / 整步，不是窗口）。`pagehide` 收口顺带根治「点击 → 跨文档跳转」只剩 `navigate` 的洞。
+- **主进程侧**：权威标志（`recording` / `recordPaused`）的翻转放在 evaluate **之后**（收口步经 binding 在 evaluate 内同步发出、先于响应抵达 —— 真机实测 Δ≤0.85ms），另留 600ms 采信窗（`recordDrainUntil`）兜 CDP 事件 / 回执的极端乱序；`recordClear` 改「**先停录再清清单**」（反序会让收口步落在已清空的清单里成为幽灵步）。
+- **交付前收口**：`recordAttach` 先调注入层 `flushPending()` 收窄聚合窗，避免「刚输入完就点交付」时最后一步不在产物里。
+
+### 8.2 清单 SSOT 与渲染层镜像
+
+- **权威改序**：新增 `webRecordRemoveStep` / `webRecordMoveStep` IPC（`WebBrowserService` + `ipc.ts` + `preload` + `chatStore` 同调）；删除时同步回收该步未交付裁图。快照拉齐不再让已删步骤复活，用户的上下移在交付消息里真正生效。
+- **交付返回全量清单**：`recordAttach` 的 `stepIds` 只决定**给哪些步骤补图**，返回的是**全量权威清单** —— 此前只回子集会让无 `box` 的步骤（`navigate` / document 级 `press`）在消息里整类消失。
+- **按 tab 换源**：增量事件带 `tabId`，渲染层按活动 tab 过滤（切走瞬间的收口步归后台 tab）；面板快照改为**整体换源**并依赖 `activeTabId`（停止未交付的清单 `active=false` 但步骤仍在，照原样恢复）。
+
+### 8.3 裁图登记按 tab 分账
+
+`recordCropDirs` 由组级下沉到 `WebTab`（组级登记会让一个 tab 的丢弃 / 交付误伤另一个 tab 的在途裁图）；`recordAttach` **不再生成即脱离登记**，只有 `recordClear(keepCrops=true)`（交付确认）才永久保留，交付前取消 / 改单仍可复用；关 tab / 重新起录 / 组销毁逐 tab 收口，`existsSync` 发现死路径自动重裁。
+
+### 8.4 交付链路（闸 · 多图 · 清账 · 载荷）
+
+- **同闸**：脱敏确认闸提到 mode 分支之前，`send` 与 `tochat` 两条交付路径**同闸**（此前「放入输入框」可绕过确认直达引擎）。
+- **多图**：tochat 胶囊新增 `attachmentPaths`，由 Composer `annotationAttachmentPaths()` 统一取值（只留首图会丢 N-1 张并留下孤儿）。
+- **清账**：交付确认在返回前落地并限时 1.2s（页面主线程卡死时不阻塞发送）。
+- **载荷瘦身**：入胶囊前剥掉 `thumbDataUrl`（选区随消息落盘，N 步缩略图会把会话 JSON 撑到 MB 级；展示层一律按附件路径重新读图）。
+
+### 8.5 多 tab 互斥、计时口径、脱敏补漏
+
+- **同组单 tab 在录**：起录前收敛同组其它 tab 的录制（**步骤清单保留**，切回仍可交付 / 丢弃），根除「切回时监听静默复活、交付对象随活动 tab 漂移」。
+- **计时口径**：主进程维护 `recordPausedAt` / `recordPausedMs` 单点提交，`elapsed` 只计未暂停时长，与页内条同口径（此前按墙钟算，每次跨导航 / 切 tab 回灌都会跳变）。
+- **脱敏补漏**：`recordBase` 对敏感字段（含 `contenteditable` OTP 格）不再采 `elementText`。
+- 顺手清掉无生产者 / 消费者的死类型成员 `WebShortcutEvent['key'] = 'record'`。
+
+### 8.6 加固验证
+
+| 断言 | 结果 |
+|:--|:--|
+| 真机 Electron 探针（注入真实 `ANNOTATION_LAYER_SRC`）11 项 | ✅ 11/11 PASS（含收口步先于 evaluate 响应、页内条暂停键透穿 closed shadow、`pause-then-resume-count` 计数不漂移） |
+| 5 个单点回退负对照 | ✅ 每个变体精准炸掉对应断言（证明修复承重、断言不空转） |
+| 第二轮复核抓到的非对称遗漏（`setRecordState` 只收 fill 不收单击） | ✅ 修复后复验 11/11，上轮两条 FAIL 转 PASS |
+| `npm run typecheck`（Node + Web 双配置，含 `hooks-guard` / `check-reuse`） | ✅ 0 错误（510 / 892 文件） |
+| `vitest`（`selectionChips` / `externalCapture` / `fileNavGuard`） | ✅ 30 例全绿 |
+
+---
+
+## 9. 验证
 
 **真机 Electron 探针**（`WebContentsView` + 真实 `ANNOTATION_LAYER_SRC` 注入 isolated world，非复刻实现）：
 
@@ -184,7 +230,7 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 9. 相关模块
+## 10. 相关模块
 
 - [04-40 内置浏览器面板](04-40-builtin-browser-panel.md) —— 宿主面板与批注闭环（录制与其共享注入层）
 - [04-33 快捷键体系](04-33-keyboard-shortcuts.md) —— `Ctrl+Shift+E` 白名单键位

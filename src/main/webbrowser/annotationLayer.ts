@@ -668,6 +668,13 @@ export const ANNOTATION_LAYER_SRC = `
       regionOnly = !!opts.regionOnly;
     }
     if (on === active && mode === 'annotate') return true;
+    // 互斥兜底：主进程起批注前会先 setRecord(false)（正常路径此处 recording 已为假），
+    // 但并发的录制/批注 IPC 存在交错窗口。注入层是唯一能同时看见两套监听的地方 ——
+    // 就地卸下录制监听并上报 record-stop 让主进程状态收敛（否则批注点击会被录成步骤）。
+    if (on && recording) {
+      disableRecord();
+      send({ type: 'record-stop', discard: false });
+    }
     if (active) disableAnnotate(); // 从录制切回批注（recording 由 setRecord 独立管）
     mode = 'annotate';
     return on ? enableAnnotate() : true;
@@ -792,7 +799,11 @@ export const ANNOTATION_LAYER_SRC = `
       step.selector = buildSelector(el);
       if (fw && fw.path) step.componentPath = fw.path;
       if (fw && fw.source) step.componentSource = fw.source;
-      const text = ((el.innerText || el.textContent || '').trim() || '').slice(0, 80);
+      // 敏感字段不采元素文本：input/textarea 的 innerText 恒空本无泄漏，但
+      // contenteditable（自制 OTP/密码格子）会把已输入明文带进产物 —— 与值同等剥离。
+      const text = isSensitiveField(el)
+        ? ''
+        : ((el.innerText || el.textContent || '').trim() || '').slice(0, 80);
       if (text) step.elementText = text;
       step.box = { x: r.x, y: r.y, width: r.width, height: r.height };
       if (e) {
@@ -806,7 +817,7 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   function reportStep(base, action, extra) {
-    if (!recording || recPaused) return;
+    if (!recording || recPaused) return false;
     recCount++;
     const step = { action: action };
     for (const k in base) step[k] = base[k];
@@ -814,17 +825,28 @@ export const ANNOTATION_LAYER_SRC = `
     send({ type: 'record-step', step: step });
     if (step.box) flashBadge(recCount, step.box); // 序号气泡：用户确认「这步录上了」
     updateRecBar();
+    return true;
   }
 
   /** fill 封口：blur / Enter / 600ms 无输入 三者任一触发，取**最终值**。 */
   function flushFill() {
     if (fillTimer) { clearTimeout(fillTimer); fillTimer = null; }
-    if (!fillEl) return;
+    if (!fillEl) return false;
     const el = fillEl;
     const sens = fillSensitive;
     const val = fillValue;
     fillEl = null; fillValue = ''; fillSensitive = false;
-    reportStep(recordBase(el, null), 'fill', sens ? { redacted: true, value: REDACTED } : { value: val });
+    return reportStep(recordBase(el, null), 'fill', sens ? { redacted: true, value: REDACTED } : { value: val });
+  }
+
+  /** 收口在途单击（240ms 双击窗口内被停录/暂停/页面卸载打断时降级为单击上报）。 */
+  function flushPendingClick() {
+    if (!clickTimer) return false;
+    clearTimeout(clickTimer);
+    clickTimer = null;
+    const base = clickBase;
+    clickBase = null;
+    return reportStep(base || {}, 'click');
   }
 
   function onRecClick(e) {
@@ -879,6 +901,14 @@ export const ANNOTATION_LAYER_SRC = `
   function onRecFocusOut(e) {
     if (!recording || recPaused) return;
     if (fillEl && e.target === fillEl) flushFill();
+  }
+
+  /** 页面卸载（跨文档导航/刷新）前收口：否则「点击 → 跳转」的点击步与在途 fill 会
+   *  随旧文档一起消失，流程留下只有 navigate 的洞（本地 dev server 命中率极高）。 */
+  function onRecPageHide() {
+    if (!recording || recPaused) return;
+    flushFill();
+    flushPendingClick();
   }
 
   function onRecKeyDown(e) {
@@ -938,8 +968,14 @@ export const ANNOTATION_LAYER_SRC = `
   }
 
   function setRecordPaused(p) {
-    recPaused = !!p;
-    if (recPaused) flushFill(); // 暂停即收口，避免暂停期间落下的半截 fill 归错边
+    const next = !!p;
+    // **先收口再置位**：flushFill → reportStep 依赖 recPaused 闸，先置位会把
+    // 最后一段输入整句丢掉（不是只丢 600ms 窗口）。
+    if (next && !recPaused) {
+      flushFill();
+      flushPendingClick(); // 240ms 双击窗内的单击同样不能丢
+    }
+    recPaused = next;
     updateRecBar();
     send({ type: 'record-paused', paused: recPaused });
   }
@@ -947,7 +983,15 @@ export const ANNOTATION_LAYER_SRC = `
   /** 主进程回灌权威状态（跨导航重挂后计数/计时/暂停态续接，不丢步）。 */
   function setRecordState(state) {
     if (!state) return;
-    if (typeof state.count === 'number') recCount = state.count;
+    // 主进程发起的暂停（面板/工具栏）同样**先收口再置位**：主进程把权威标志的翻转
+    // 放在本次 evaluate 返回之后，收口步先到、不会被 recordPaused 闸吞掉。
+    // fill 与在途单击（240ms 双击窗）两条聚合链都要收口 —— 只收一条会静默丢整步。
+    const pausing = state.paused === true && !recPaused && recording;
+    const flushedFill = pausing ? flushFill() : false;
+    const flushedClick = pausing ? flushPendingClick() : false;
+    if (typeof state.count === 'number') {
+      recCount = state.count + (flushedFill ? 1 : 0) + (flushedClick ? 1 : 0);
+    }
     if (typeof state.elapsed === 'number') recElapsed = state.elapsed;
     if (typeof state.paused === 'boolean') recPaused = state.paused;
     updateRecBar();
@@ -970,12 +1014,19 @@ export const ANNOTATION_LAYER_SRC = `
     window.addEventListener('change', onRecChange, true);
     window.addEventListener('focusout', onRecFocusOut, true);
     window.addEventListener('keydown', onRecKeyDown, true);
+    window.addEventListener('pagehide', onRecPageHide, true);
     updateRecBar();
     startRecTimer();
     return true;
   }
 
   function disableRecord() {
+    // 停录同样先收口：主进程 recording 翻转在 evaluate 返回之后，收口步先到、
+    // 不被 \`!recording\` 闸吞掉（否则用户最后一段输入整句丢失）。
+    if (recording && !recPaused) {
+      flushFill();
+      flushPendingClick(); // 点击后 240ms 内停录：该次点击不能整步消失
+    }
     recording = false;
     if (clickTimer) { clearTimeout(clickTimer); clickTimer = null; }
     clickBase = null;
@@ -989,6 +1040,7 @@ export const ANNOTATION_LAYER_SRC = `
     window.removeEventListener('change', onRecChange, true);
     window.removeEventListener('focusout', onRecFocusOut, true);
     window.removeEventListener('keydown', onRecKeyDown, true);
+    window.removeEventListener('pagehide', onRecPageHide, true);
   }
 
   // ------------------------------------------------------------ DOM 拾取（一次性模式）
@@ -1087,7 +1139,15 @@ export const ANNOTATION_LAYER_SRC = `
     window.removeEventListener('keydown', onPickKeyDown, true);
   }
 
-  window.__cyberAnnotate = { setActive, setRecord, flashBadge, startDomPick };
+  /** 交付前收口（主进程 recordAttach 调用）：把聚合窗内的 fill/click 立即入账。 */
+  function flushPending() {
+    if (!recording || recPaused) return false;
+    const a = flushFill();
+    const b = flushPendingClick();
+    return a || b;
+  }
+
+  window.__cyberAnnotate = { setActive, setRecord, flashBadge, startDomPick, flushPending };
   return true;
 })();
 `;

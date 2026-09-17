@@ -191,17 +191,20 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   }, [sessionId, hasView, drawerOpen, activeTabId]);
   // console + 网络错误合计（任一 > 0 即可一键反馈给 agent）。
   const errTotal = (view?.consoleErrorCount ?? 0) + (view?.netErrorCount ?? 0);
-  // 切会话/面板重挂时用主进程权威快照拉齐录制清单：增量事件可能发生在组件未挂载
-  // 期间（面板收起时录制仍在跑——用户的注意力在页面里），只靠增量会漏步。
+  // 切会话/面板重挂/切 tab 时用主进程权威快照拉齐录制清单：增量事件可能发生在组件
+  // 未挂载期间（面板收起时录制仍在跑——用户的注意力在页面里），只靠增量会漏步。
+  // 录制步骤**归属各自 tab**（主进程按活动 tab 持有清单），所以切 tab 必须整体换源：
+  // 只按增量追加会让两个 tab 的步骤混进同一份清单，而交付/丢弃操作打的是活动 tab。
+  // 快照恒为权威（含停止未交付的清单：steps 在、active=false，照原样恢复）。
   useEffect(() => {
     if (!hasView) return;
     let alive = true;
     void window.cyberslots
       .webRecordSnapshot(sessionId)
-      .then((snap) => { if (alive && snap?.active) useChatStore.getState().setWebRecording(sessionId, snap.steps); })
+      .then((snap) => { if (alive) useChatStore.getState().setWebRecording(sessionId, snap?.steps ?? []); })
       .catch(() => undefined);
     return () => { alive = false; };
-  }, [sessionId, hasView]);
+  }, [sessionId, hasView, activeTabId]);
   // 崩溃/卡死/加载错误/证书错误 → HTML 占位顶替（此时 view 已归零隐藏）。
   const blocking = !!view && (
     view.status === 'crashed' || view.status === 'unresponsive' ||

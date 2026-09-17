@@ -110,6 +110,8 @@ export interface WebViewState {
   certError?: WebTrustedCert;
   /** 批注模式激活中。 */
   annotating: boolean;
+  /** 页面录制状态（明细经 webRecordingEvent 增量推送 + webRecordSnapshot 拉取）。 */
+  recording: WebRecordingState;
   /** error 级 console 输出计数（明细留主进程内存，批注勾选时附带）。 */
   consoleErrorCount: number;
   /** 网络错误计数（4xx/5xx/连接失败；明细留主进程内存，一键反馈时附带）。 */
@@ -144,6 +146,7 @@ export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
   canBack: false,
   canForward: false,
   annotating: false,
+  recording: { active: false, paused: false, stepCount: 0 },
   consoleErrorCount: 0,
   netErrorCount: 0,
   narrowViewport: false,
@@ -207,6 +210,83 @@ export interface WebAnnotationEvent {
   /** send = 立即进发送队列；collect = 加入批注清单；tochat = 作为批注引用进当前会话输入框。 */
   action: 'send' | 'collect' | 'tochat';
   annotation: WebAnnotation;
+}
+
+/* ------------------------------------------------------------------ 页面操作录制 */
+
+/**
+ * 录制步骤的语义动作。**原始事件流绝不外传**：`mousemove`/逐字符 `input`/`scroll`
+ * 在页面侧即被丢弃，只有「用户可复述的一步」才上报。
+ */
+export type WebRecordAction = 'click' | 'dblclick' | 'fill' | 'select' | 'press' | 'navigate';
+
+/** 单条录制步骤（页面侧聚合 + 主进程补全；敏感字段值在采集时刻即已脱敏）。 */
+export interface WebRecordingStep {
+  id: string;
+  action: WebRecordAction;
+  /** selector 降级链最优解（navigate 无）。 */
+  selector?: string;
+  /** iframe 路径（根文档 → 叶子文档）；与批注同构。 */
+  framePath?: string[];
+  /** 开放 shadow root 路径（外层 → 内层）。 */
+  shadowPath?: string[];
+  /** 框架组件树路径（React/Vue，dev 可得时）。 */
+  componentPath?: string;
+  /** 框架源码定位（主进程已归一化为工程相对路径）。 */
+  componentSource?: string;
+  /** 元素可见文本 / 选中项 label（截断）。 */
+  elementText?: string;
+  /** fill 的最终值 / select 的选项 label / press 的键名。命中敏感字段时不携带（见 redacted）。 */
+  value?: string;
+  /** 值被就地脱敏（password / cc-* / one-time-code / inputmode=numeric / 字段名含密码语义）。
+   *  **产物从生成起就不含明文**——脱敏发生在采集时刻，不依赖发送闸。 */
+  redacted?: boolean;
+  /** 元素盒（CSS px，视口坐标系）；press / navigate 无。 */
+  box?: { x: number; y: number; width: number; height: number };
+  /** navigate 的目标 URL（主进程按导航边沿检测补入）。 */
+  url?: string;
+  /** 采集时刻页面标题。 */
+  title?: string;
+  /** 该步由 AI（browser use 桥命令）注入产生 —— 清单中标记，可由用户剔除。
+   *  由主进程在 `agentCdpSend` 的输入类命令时间窗内打标（页面侧无法区分人机：
+   *  CDP 注入的事件 `isTrusted` 实测恒为 true）。 */
+  byAgent?: boolean;
+  /** 采集时刻页面归属（外部站点与批注平级复用脱敏闸）。 */
+  ownership: WebUrlOwnership;
+  createdAt: number;
+  /** 清单缩略图（data URL，小尺寸**不落盘**；全分辨率图仅交付时按需生成）。 */
+  thumbDataUrl?: string;
+  /** 全分辨率裁图附件路径（交付时生成）。 */
+  attachmentPath?: string;
+}
+
+/** main → renderer：单步增量（注入层 binding → 主进程补全后推送）。 */
+export interface WebRecordingEvent {
+  sessionId: string;
+  /** 步骤归属 tab（录制按 tab 持有清单；渲染层据此丢弃后台 tab 的收口步）。 */
+  tabId: string;
+  step: WebRecordingStep;
+  /** 该步在权威清单中的下标（页内条步数与之一致）。 */
+  index: number;
+  /** 权威清单总步数（随事件带上，渲染层无需另拉）。 */
+  total: number;
+}
+
+/** 录制权威快照（切会话/重挂恢复；主进程持有 SSOT，渲染层镜像）。 */
+export interface WebRecordingSnapshot {
+  sessionId: string;
+  active: boolean;
+  paused: boolean;
+  /** 起录时刻（页内条计时基准）。 */
+  startedAt: number;
+  steps: WebRecordingStep[];
+}
+
+/** 录制态标量投影（进 WebViewState，随状态全量推送）。 */
+export interface WebRecordingState {
+  active: boolean;
+  paused: boolean;
+  stepCount: number;
 }
 
 /** 验收闭环「复验」重裁请求（§5.6：同 selector/区域重截当前元素图，与批注原图并排对比）。 */
