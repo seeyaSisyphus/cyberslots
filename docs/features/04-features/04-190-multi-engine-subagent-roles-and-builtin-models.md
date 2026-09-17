@@ -289,7 +289,7 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 
 ### 8.4 验证（实测）
 
-- `npm run typecheck`（node + web + `hooks-guard` + `check-reuse`）全绿；`npm test` **378 文件 / 3147 用例**全绿；
+- `npm run typecheck`（node + web + `hooks-guard` + `check-reuse`）全绿；`npm test` **379 文件 / 3158 用例**全绿；
 - **真机探针**：`scripts/probe-opencode-agent-config.mjs`（打包真实 `OpencodeServerHost` + 起真实 `opencode serve` + 真实 HTTP 读回 `GET /config`）三断言全过：注入的 agent 条目进引擎 / 清空后换代 / 换代后旧条目消失；用旧实现（`if (next)`）跑同一探针第三条**必红**（真机证伪）。kimi 侧探针验证 `stop()→ensure()` 换代后 `POST /api/v1/config` 落新值、进程确为新生；
 - **单元与证伪**：`SessionManager.subagentApplyEvents.test.ts`（走真实 `onEngineEvent` 接线，非手调私有 flush）、`OpencodeServerHost.test.ts` / `KapServerHost.test.ts`（桩外部世界测真身）、`SettingsSubagents.scope.test.tsx`（实渲染 chip 与状态行）；把修复点逐个改坏（provider 赋值 / kimi 开关 / 赛马过滤 / 后台 drain 补挂起 / 启动窗口算忙 / 归属回调 / degrade 判据）→ 对应用例**各自变红**后还原。
 
