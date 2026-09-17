@@ -101,13 +101,18 @@ export function parseLocalFileHref(href: string): LocalLinkTarget | null {
   const decoded = safeDecode(href.trim());
   if (!decoded || WEB_URL_RE.test(decoded)) return null;
 
-  let path = decoded.replace(/^file:\/+/i, '');
+  let path = decoded;
+  if (/^file:/i.test(path)) {
+    path = path.slice(5);
+    // 空 authority 只去掉两个协议斜杠；UNC 的 //host 必须保留。
+    if (path.startsWith('///') || /^\/\/[A-Za-z]:[\\/]/.test(path)) path = path.slice(2);
+    else path = path.replace(/^\/\/localhost(?=\/)/i, '');
+  }
   // 其它自定义协议（vscode://file/… 之类）不是本地文件引用：尾段带扩展名会让下面的
-  // 白名单误判成「文件」，这里按 scheme 直接否掉（`file:` 已在上一行剥掉）。
+  // 白名单误判成「文件」，这里按 scheme 直接否掉（file: 已在上面剥掉）。
   if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return null;
-  path = path.replace(/^file:/i, '');
   path = normalizeWindowsLeadingSlash(path);
-  const target: LocalLinkTarget = { path: '', rawReference: decoded.replace(/^file:\/+/i, '') };
+  const target: LocalLinkTarget = { path: '', rawReference: path };
 
   path = stripHashLocation(path, target);
   path = stripColonLocation(path, target);

@@ -23,6 +23,17 @@ describe('parseLocalFileHref — 非 file: 自定义协议', () => {
   });
 });
 
+describe('parseLocalFileHref — file URL 路径身份', () => {
+  it.each([
+    ['file:///C:/work/app.ts', 'C:/work/app.ts'],
+    ['file:///home/user/app.ts', '/home/user/app.ts'],
+    ['file://server/share/app.ts', '//server/share/app.ts'],
+    ['file:/home/user/app.ts', '/home/user/app.ts'],
+  ])('保留 %s 的绝对路径', (href, path) => {
+    expect(parseLocalFileHref(href)?.path).toBe(path);
+  });
+});
+
 describe('isBrowserDocumentPath — 系统浏览器入口闸门', () => {
   it('浏览器能当文档/资源渲染的类型放行（网页 / XML / PDF / 图片）', () => {
     const ok = [
