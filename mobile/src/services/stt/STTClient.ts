@@ -63,11 +63,23 @@ function summarizeWsUrl(wsUrl: string): Record<string, unknown> {
   }
 }
 
+/** 安全派发组件回调：上层（触觉/UI/React）异常绝不能破坏协议推进与收尾结算。 */
+function safeDispatch(fn: (() => void) | undefined): void {
+  try {
+    fn?.();
+  } catch (err) {
+    console.warn('[stt] 组件回调异常（已忽略，协议流程继续）', err);
+  }
+}
+
 export class STTClient {
   private capture: AudioCapture = new AudioCapture();
   private ws: WebSocket | null = null;
   private isRunning = false;
   private isConnected = false;
+  /** 代际号：每次 start 递增、cleanup（stop 收尾/异常/中止）再递增。异步续段（等待
+   *  RPC、签名、握手）据此自我作废——旧流程迟到建连绝不能复活会话或重开麦克风。 */
+  private generation = 0;
   private connectTimer: number | null = null;
   /** stop() 收尾冲刷定时器：必须跟踪并在 cleanup/start 时取消——否则旧定时器
    *  会在 600ms 内重开的新会话中段触发 cleanup()，静默杀死新录音（关 WS/停采集）。 */
@@ -83,6 +95,7 @@ export class STTClient {
       this.abort();
     }
 
+    const gen = ++this.generation;
     this.isRunning = true;
     this.isConnected = false;
     this.sessionId = sessionId;
@@ -92,10 +105,10 @@ export class STTClient {
     try {
       await waitRpcReady();
     } catch (err) {
-      this.isRunning = false;
+      if (gen === this.generation) this.isRunning = false;
       throw err;
     }
-    if (!this.isRunning) return; // 等待期间用户中止
+    if (gen !== this.generation) return; // 等待期间用户中止/已被取代
 
     // 2. 申请预签名 URL
     console.info('[stt] 正在向桌面申请腾讯云 ASR 预签名 URL...', { sessionId });
@@ -111,7 +124,7 @@ export class STTClient {
         elapsedMs: Date.now() - signStart,
         error: (err as Error).message,
       });
-      this.isRunning = false;
+      if (gen === this.generation) this.isRunning = false;
       throw new Error(`无法获取腾讯云语音识别签名: ${(err as Error).message}`);
     }
     this.voiceId = signRes.voiceId;
@@ -121,7 +134,7 @@ export class STTClient {
       url: summarizeWsUrl(signRes.wsUrl),
     });
 
-    if (!this.isRunning) return;
+    if (gen !== this.generation) return;
 
     // 3. 手机直连腾讯云 WebSocket
     return new Promise<void>((resolve, reject) => {
@@ -139,10 +152,11 @@ export class STTClient {
       };
 
       const beginCapture = (ws: WebSocket): void => {
+        if (gen !== this.generation) return; // 已被中止/取代：绝不重开麦克风
         // 服务端确认后才开始麦克风直推（二进制 PCM 分片，约 100ms 一帧）
         void this.capture.start({
           onChunk: (base64Pcm) => {
-            if (!this.isRunning || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+            if (gen !== this.generation || !this.isRunning || this.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
             try {
               // base64 → 二进制 ArrayBuffer 直发
               const binaryStr = atob(base64Pcm);
@@ -157,14 +171,14 @@ export class STTClient {
             }
           },
           onVolume: (vol) => {
-            if (this.isRunning) callbacks.onVolume?.(vol);
+            if (gen === this.generation && this.isRunning) safeDispatch(() => callbacks.onVolume?.(vol));
           },
           onError: (err) => {
-            callbacks.onError?.(err);
+            safeDispatch(() => callbacks.onError?.(err));
             this.abort();
           },
         }).catch((err) => {
-          callbacks.onError?.(err as Error);
+          safeDispatch(() => callbacks.onError?.(err as Error));
           this.abort();
         });
       };
@@ -173,12 +187,18 @@ export class STTClient {
         if (settled) return;
         settled = true;
         clearTimer();
+        // 迟到建连（期间已被中止/取代）：丢弃，不得复活会话或重开麦克风
+        if (gen !== this.generation || this.ws !== ws) {
+          console.info('[stt] 连接确认晚于中止，已丢弃该轮连接', { voiceId: this.voiceId });
+          return;
+        }
         this.isConnected = true;
         console.info('[stt] ✓ 腾讯云 ASR 服务端确认（code=0），启动麦克风直推', {
           voiceId: this.voiceId,
           readyElapsedMs: Date.now() - connectStart,
         });
-        callbacks.onReady?.();
+        // onReady 抛异常（触觉/UI）也必须照常 resolve + 开采集，否则整轮识别静默死亡
+        safeDispatch(callbacks.onReady);
         resolve();
         beginCapture(ws);
       };
@@ -194,7 +214,7 @@ export class STTClient {
           });
           reject(err);
         } else {
-          callbacks.onError?.(err);
+          safeDispatch(() => callbacks.onError?.(err));
         }
       };
 
@@ -218,6 +238,8 @@ export class STTClient {
 
         ws.onmessage = (event: MessageEvent) => {
           try {
+            // 已被 cleanup/新会话取代的旧连接：帧一律丢弃（防旧会话结果串场或复活）
+            if (this.ws !== ws) return;
             const rawText = typeof event.data === 'string' ? event.data : new TextDecoder().decode(event.data);
             const payload = JSON.parse(rawText) as {
               code?: number;
@@ -261,12 +283,15 @@ export class STTClient {
 
             const res = payload.result;
             if (res && typeof res.voice_text_str === 'string') {
+              const sliceText = res.voice_text_str;
+              const sliceType = res.slice_type ?? 1;
               if (res.slice_type === 2) {
-                if (res.voice_text_str.length > 0) callbacks.onFinal?.(res.voice_text_str);
+                // 上层回调抛异常（触觉/UI）不得阻断后续 final=1 收尾结算 → safeDispatch
+                if (sliceText.length > 0) safeDispatch(() => callbacks.onFinal?.(sliceText));
               } else {
                 // slice_type=0（新分句开始）即使文本为空也必须派发：上层据此把上一分句
                 // 未收到 final 的 interim 提升结算，防止整句被新分句替换蒸发。
-                callbacks.onInterim?.(res.voice_text_str, res.slice_type ?? 1);
+                safeDispatch(() => callbacks.onInterim?.(sliceText, sliceType));
               }
             }
 
@@ -332,6 +357,15 @@ export class STTClient {
 
     console.info('[stt] 正在结束语音识别（发送 end 帧）...', { voiceId: this.voiceId });
 
+    // 先停采集把末尾残余样本（<100ms）直推出去，再发结束帧：顺序反了尾包会落在 end
+    // 之后，服务端按无效帧丢弃甚至判协议错，句尾字词容易丢。
+    this.stopFlushPending = true;
+    try {
+      this.capture.stop();
+    } catch (err) {
+      console.warn('[stt] 停止采集失败（继续走收尾结束流程）', err);
+    }
+
     // 腾讯云 ASR 规范：发送文本帧 {"type": "end"} 标识音频流结束
     if (this.ws && this.ws.readyState === WebSocket.OPEN && this.isConnected) {
       try {
@@ -341,9 +375,7 @@ export class STTClient {
       }
     }
 
-    // 停止采集，但给 600ms 窗口接收最后的转写文本（服务端会回冲当前分句的稳态结果）
-    this.stopFlushPending = true;
-    this.capture.stop();
+    // 给 600ms 窗口接收最后的转写文本（服务端会回冲当前分句的稳态结果）
     if (this.stopTimer !== null) clearTimeout(this.stopTimer);
     this.stopTimer = window.setTimeout(() => {
       this.stopTimer = null;
@@ -357,6 +389,8 @@ export class STTClient {
   }
 
   private cleanup(): void {
+    // 代际递增：让在途 start() 异步续段（等待 RPC/签名/握手）自我作废，迟到建连不得复活会话
+    this.generation += 1;
     if (this.stopTimer !== null) {
       clearTimeout(this.stopTimer);
       this.stopTimer = null;

@@ -60,7 +60,11 @@ class FakeWebSocket {
 }
 
 // ── AudioCapture 桩：记录回调，不碰真实麦克风 ──
-const captureStartMock = vi.fn(() => Promise.resolve());
+let lastCaptureCallbacks: { onChunk?: (b64: string) => void } | null = null;
+const captureStartMock = vi.fn((callbacks: { onChunk?: (b64: string) => void }) => {
+  lastCaptureCallbacks = callbacks;
+  return Promise.resolve();
+});
 const captureStopMock = vi.fn();
 vi.mock('./AudioCapture', () => ({
   AudioCapture: class {
@@ -211,5 +215,74 @@ describe('STTClient', () => {
     client.stop();
     await vi.advanceTimersByTimeAsync(1000);
     expect(cb.stopped).not.toHaveBeenCalled();
+  });
+
+  it('stop() 必须先冲刷采集尾包再发 end 帧：尾包不得落在 end 之后', async () => {
+    const client = new STTClient();
+    const cb = makeCallbacks();
+    const ws = await startAndHandshake(client, cb, 0);
+    ws.sent.length = 0;
+
+    // 停采集时冲刷末尾残余样本（真实 AudioCapture 同语义：stop() 内回调 onChunk）
+    captureStopMock.mockImplementationOnce(() => {
+      lastCaptureCallbacks?.onChunk?.('QUJD'); // 合法 base64（3 字节 PCM 片段）
+    });
+
+    client.stop();
+
+    expect(ws.sent.length).toBe(2);
+    expect(ws.sent[1]).toBe(JSON.stringify({ type: 'end' }));
+    expect(ws.sent[0]).not.toBe(JSON.stringify({ type: 'end' }));
+  });
+
+  it('连接确认晚于中止：不得派发 onReady、不得重开麦克风', async () => {
+    const client = new STTClient();
+    const cb = makeCallbacks();
+    const started = client.start('sess', cb);
+    await flushMicro();
+    const ws = FakeWebSocket.instances[0]!;
+
+    client.abort(); // 连接期中止（组件 stop/切会话/出错）
+    ws.readyState = FakeWebSocket.OPEN;
+    ws.emit({ code: 0, message: 'success', voice_id: 'v-test' }); // 迟到的服务端确认
+    await flushMicro();
+
+    expect(cb.ready).not.toHaveBeenCalled();
+    expect(captureStartMock).not.toHaveBeenCalled();
+    await started.catch(() => undefined);
+  });
+
+  it('onReady 回调抛异常不得阻断协议推进：resolve 照常、采集照常启动', async () => {
+    const client = new STTClient();
+    const cb = makeCallbacks();
+    cb.onReady = vi.fn(() => {
+      throw new Error('haptics boom');
+    });
+    const started = client.start('sess', cb);
+    await flushMicro();
+    const ws = FakeWebSocket.instances[0]!;
+
+    ws.emit({ code: 0, message: 'success', voice_id: 'v-test' });
+    await expect(started).resolves.toBeUndefined();
+    await flushMicro();
+
+    expect(captureStartMock).toHaveBeenCalledTimes(1);
+    client.abort();
+  });
+
+  it('onFinal 回调抛异常不得吞掉 final=1 收尾（onStopped 照常结算）', async () => {
+    const client = new STTClient();
+    const cb = makeCallbacks();
+    cb.onFinal = vi.fn(() => {
+      throw new Error('ui boom');
+    });
+    const ws = await startAndHandshake(client, cb, 0);
+
+    client.stop();
+    ws.emit({ code: 0, result: { slice_type: 2, voice_text_str: '句尾内容' } }); // 回调抛异常
+    ws.emit({ code: 0, final: 1 }); // 收尾标志仍必须被处理
+    await flushMicro();
+
+    expect(cb.stopped).toHaveBeenCalledTimes(1);
   });
 });

@@ -1283,7 +1283,12 @@ export const useRemoteStore = create<RemoteStore>()(
       },
 
       setDraft: (sessionId, text) => {
-        set({ drafts: { ...get().drafts, [sessionId]: text } });
+        // 重写既有键必须挪到对象末尾：persist partialize 按插入顺序 slice(-10) 裁剪，
+        // 否则「更晚首次写入」的旧键会把刚编辑的草稿挤出持久化集合，重载即丢草稿。
+        const drafts = { ...get().drafts };
+        delete drafts[sessionId];
+        drafts[sessionId] = text;
+        set({ drafts });
       },
 
       setDraftImages: (sessionId, images) => {
@@ -1295,7 +1300,11 @@ export const useRemoteStore = create<RemoteStore>()(
       setDraftFiles: (sessionId, files) => {
         const cur = get().draftFiles[sessionId] ?? [];
         const next = typeof files === 'function' ? files(cur) : files;
-        set({ draftFiles: { ...get().draftFiles, [sessionId]: next } });
+        // 与 drafts 同口径：更新即挪到末尾，保证持久化裁剪按最近写入保留
+        const draftFiles = { ...get().draftFiles };
+        delete draftFiles[sessionId];
+        draftFiles[sessionId] = next;
+        set({ draftFiles });
       },
 
       markLocallyRead: (sessionId, updatedAt) => {

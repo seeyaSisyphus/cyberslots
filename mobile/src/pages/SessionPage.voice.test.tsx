@@ -657,4 +657,61 @@ describe('SessionPage 语音输入交互', () => {
       host.remove();
     }
   });
+
+  it('同一页面内切换会话后，语音结算必须落到当前会话输入框（不得串写到上一会话）', async () => {
+    // 现场：App.tsx 以 key={route.page} 渲染，session→session 不重挂组件实例；
+    // 会话切换后若语音结算仍写旧会话草稿，当前输入框就会空着（用户报「文字没了」）。
+    seedSession('s-switch-A');
+    useRemoteStore.setState({
+      sessions: [
+        { id: 's-switch-A', title: '会话A', engine: 'codex', status: 'idle', cwd: 'D:/proj', updatedAt: now, createdAt: now } as never,
+        { id: 's-switch-B', title: '会话B', engine: 'codex', status: 'idle', cwd: 'D:/proj', updatedAt: now, createdAt: now } as never,
+      ],
+      drafts: {},
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-switch-A" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      // 同页切到会话 B：组件实例复用，仅 sessionId prop 变化
+      await act(async () => {
+        root.render(<SessionPage sessionId="s-switch-B" />);
+      });
+      await act(async () => { await new Promise((r) => setTimeout(r, 40)); });
+
+      const textarea = document.querySelector('textarea')!;
+      const find = (label: string): HTMLButtonElement =>
+        Array.from(document.querySelectorAll('button')).find(
+          (b) => b.getAttribute('aria-label') === label,
+        )! as HTMLButtonElement;
+
+      await act(async () => {
+        find('语音输入').click();
+      });
+      await act(async () => {
+        latestCallbacks?.onInterim?.('切换会话后的识别文本', 1);
+      });
+      await act(async () => {
+        find('点击停止录音').click();
+      });
+      await act(async () => {
+        latestCallbacks?.onStopped?.();
+      });
+
+      // 识别结果必须落在当前会话（B）的草稿与输入框
+      expect(textarea.value).toBe('切换会话后的识别文本');
+      expect(useRemoteStore.getState().drafts['s-switch-B']).toBe('切换会话后的识别文本');
+      // 不得串写到上一会话（A）的草稿
+      expect(useRemoteStore.getState().drafts['s-switch-A'] ?? '').toBe('');
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
 });
