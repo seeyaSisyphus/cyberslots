@@ -185,7 +185,7 @@ body {
 input::placeholder,
 textarea::placeholder,
 .placeholder\:text-ink-soft::placeholder {
-  color: var(--ink-faint);
+  color: var(--ink-faint) !important;
 }
 
 /* 原生控件跟随主题明暗 —— color-scheme 告知 Chromium 按当前模式渲染

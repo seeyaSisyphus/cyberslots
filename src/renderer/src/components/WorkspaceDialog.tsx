@@ -146,7 +146,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t('workspaceName')}
-              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-soft"
+              className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
             />
           </div>
 

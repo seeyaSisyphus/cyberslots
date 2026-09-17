@@ -392,7 +392,7 @@ export class OpencodeAdapter implements EngineAdapter {
     if (slash) {
       const hit = this.serverCommands.get(slash[1]!.toLowerCase());
       if (hit) {
-        await this.command(hit, (slash[2] ?? '').trim(), attachments);
+        await this.command(hit, (slash[2] ?? '').trim(), attachments, undefined, undefined, effort);
         return;
       }
     }
@@ -420,7 +420,14 @@ export class OpencodeAdapter implements EngineAdapter {
    *  此处由 SessionManager 的发送侧斜杠路由调度进来）。
    *  附件：file parts 与 message 通道同一装配（CommandInput 原生 parts
    *  字段）；不可消化类型退化路径文本追加进 arguments（随 $ARGUMENTS 展开）。 */
-  async command(name: string, args: string, attachments?: string[], path?: string, isSkill?: boolean): Promise<void> {
+  async command(
+    name: string,
+    args: string,
+    attachments?: string[],
+    path?: string,
+    isSkill?: boolean,
+    effort?: string,
+  ): Promise<void> {
     await this.ensureLive();
     // 服务端清单缺项（会话启动后新增的文件 / GET /command 曾失败）→ 客户端
     // 展开兜底：命令 = 模板 $ARGUMENTS 代入；技能 = 全文 + base dir 提示
@@ -445,12 +452,19 @@ export class OpencodeAdapter implements EngineAdapter {
       const fallbackBody: Json = { parts, agent: agentFor(this.plan) };
       const sel = this.parseModel();
       if (sel.providerID && sel.modelID) fallbackBody.model = { providerID: sel.providerID, modelID: sel.modelID };
+      if (effort) fallbackBody.variant = effort;
       await this.runTurn(`/session/${this.sessionID}/message`, fallbackBody);
       return;
     }
     const { providerID, modelID } = this.parseModel();
     const body: Json = { command: name, arguments: args, agent: agentFor(this.plan) };
-    if (providerID && modelID) body.model = { providerID, modelID };
+    // CommandInput.model 是**字符串 slug**（`provider/model`；引擎只在 subtask
+    // 分支 Provider.parseModel(它) 解析），与 message 通道的 ModelRef 对象不同 ——
+    // 历史上这里复用了对象形状，与端点 schema 不符（2026-09-16 修复）。
+    if (providerID && modelID) body.model = `${providerID}/${modelID}`;
+    // variant（= 思考档）同样随命令回合下发：命令回合是完整回合，漏发会让
+    // 斜杠/技能回合退回模型默认档（与 prompt 回合的档位不一致）。
+    if (effort) body.variant = effort;
     const { fileParts, pathNotes } = this.buildAttachmentParts(attachments);
     if (fileParts.length) body.parts = fileParts;
     if (pathNotes.length) {

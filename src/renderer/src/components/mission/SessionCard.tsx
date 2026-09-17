@@ -568,7 +568,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
                 if (e.key === 'Escape') setSteerOpen(false);
               }}
               placeholder={t('mcSteerPlaceholder')}
-              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-soft"
+              className="min-w-0 flex-1 bg-transparent text-[12px] text-ink outline-none placeholder:text-ink-faint"
             />
             <CornerDownLeft size={12} className="shrink-0 text-ink-faint" />
           </div>

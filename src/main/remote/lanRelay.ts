@@ -20,7 +20,7 @@
  */
 
 import { spawn, type ChildProcess } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 
@@ -30,6 +30,7 @@ import selfsigned from 'selfsigned';
 import type { LanRelayView } from '@shared/remote';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { writeFileAtomicSync } from '../util/atomicFile';
 import { reclaimOrphanedRelay } from './lanRelayReclaim';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 
@@ -169,9 +170,9 @@ export class LanRelayService {
     log.info(SCOPE, 'generating self-signed cert', { ips: sorted });
     mkdirSync(this.dir, { recursive: true });
     const pems = await generateCert(sorted);
-    writeFileSync(this.certPath, pems.cert, 'utf8');
-    writeFileSync(this.keyPath, pems.private, 'utf8');
-    writeFileSync(this.metaPath, JSON.stringify({ ips: sorted, createdAt: Date.now() }), 'utf8');
+    writeFileAtomicSync(this.certPath, pems.cert);
+    writeFileAtomicSync(this.keyPath, pems.private);
+    writeFileAtomicSync(this.metaPath, JSON.stringify({ ips: sorted, createdAt: Date.now() }));
     this.certIps = sorted;
     this.certPem = pems.cert;
     // 重签后证书内容变了：运行中的子进程必须重启才能加载新证书。

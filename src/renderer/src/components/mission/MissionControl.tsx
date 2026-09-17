@@ -303,7 +303,7 @@ export default function MissionControl(): JSX.Element {
               }
             }}
             placeholder={t('mcSearch')}
-            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-soft"
+            className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-faint"
           />
         </div>
       </div>
@@ -816,7 +816,7 @@ function EmptyHero(): JSX.Element {
       <div className="max-w-sm text-center text-[13px] leading-relaxed text-ink-soft">{t('mcEmptyAll')}</div>
       <div className="mt-2 flex items-center gap-3">
         <button
-          onClick={() => useChatStore.setState({ dashboardOpen: false, activeSessionId: null })}
+          onClick={() => useChatStore.getState().openNewSession()}
           className="rounded-xl bg-accent px-4 py-2 text-[13px] font-medium text-white transition hover:opacity-85"
         >
           {t('newSession')}
