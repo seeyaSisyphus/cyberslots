@@ -4,6 +4,8 @@ scripts/_nm-audit*
 .env
 .env.*
 *.local
+*.local.json
+**/*.local.json
 secrets.json
 **/config.local.toml
 
