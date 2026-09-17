@@ -135,20 +135,67 @@ describe('MdLink component', () => {
     await act(async () => root.unmount());
   });
 
-  it('opens workspace local files in built-in browser on Alt and system browser on Ctrl', async () => {
+  it('opens HTML workspace files in built-in browser on Alt and system browser on Ctrl', async () => {
     const webOpenInPanel = vi.fn();
     useChatStore.setState({ webOpenInPanel } as never);
-    const b = installBridge();
-    const { root, a } = await mountLink('D:/work/a.ts', 's-test');
+    const b = installBridge({ fsResolve: vi.fn().mockResolvedValue('D:/work/index.html') });
+    const { root, a } = await mountLink('D:/work/index.html', 's-test');
     const alt = new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true });
     await act(async () => a.dispatchEvent(alt));
     await act(async () => { await Promise.resolve(); });
-    expect(webOpenInPanel).toHaveBeenCalledWith('s-test', 'file:///D:/work/a.ts');
+    expect(webOpenInPanel).toHaveBeenCalledWith('s-test', 'file:///D:/work/index.html');
     const ctrl = new MouseEvent('click', { bubbles: true, cancelable: true, ctrlKey: true });
     await act(async () => a.dispatchEvent(ctrl));
     await act(async () => { await Promise.resolve(); });
-    expect(b.openIn).toHaveBeenCalledWith('browser', 'D:/work/a.ts');
+    expect(b.openIn).toHaveBeenCalledWith('browser', 'D:/work/index.html');
     await act(async () => root.unmount());
+  });
+
+  it('纯文本类型（md）不再进浏览器：Alt / Ctrl 点击回落预览面板', async () => {
+    const webOpenInPanel = vi.fn();
+    useChatStore.setState({ webOpenInPanel } as never);
+    const b = installBridge({ fsResolve: vi.fn().mockResolvedValue('D:/work/notes.md') });
+    const { root, a } = await mountLink('D:/work/notes.md', 's-test');
+    for (const mods of [{ altKey: true }, { ctrlKey: true }]) {
+      const ev = new MouseEvent('click', { bubbles: true, cancelable: true, ...mods });
+      await act(async () => a.dispatchEvent(ev));
+      await act(async () => { await Promise.resolve(); });
+      expect(ev.defaultPrevented).toBe(true);
+    }
+    expect(webOpenInPanel).not.toHaveBeenCalled();
+    expect(b.openIn).not.toHaveBeenCalledWith('browser', 'D:/work/notes.md');
+    expect(b.fsResolve).toHaveBeenLastCalledWith('D:/work', 'D:/work/notes.md');
+    expect(useChatStore.getState().pendingFilePreview['s-test']?.path).toBe('D:/work/notes.md');
+    await act(async () => root.unmount());
+  });
+
+  it('PDF：Alt 也走系统浏览器（内置 WebContentsView 不渲染 PDF）', async () => {
+    const webOpenInPanel = vi.fn();
+    useChatStore.setState({ webOpenInPanel } as never);
+    const b = installBridge({ fsResolve: vi.fn().mockResolvedValue('D:/work/manual.pdf') });
+    const { root, a } = await mountLink('D:/work/manual.pdf', 's-test');
+    const alt = new MouseEvent('click', { bubbles: true, cancelable: true, altKey: true });
+    await act(async () => a.dispatchEvent(alt));
+    await act(async () => { await Promise.resolve(); });
+    expect(webOpenInPanel).not.toHaveBeenCalled();
+    expect(b.openIn).toHaveBeenCalledWith('browser', 'D:/work/manual.pdf');
+    await act(async () => root.unmount());
+  });
+
+  it('md 链接悬浮提示不再宣传浏览器入口（纯文本只留预览面板一行）', async () => {
+    installBridge();
+    const { root, a } = await mountLink('D:/work/notes.md', 's-test');
+    await act(async () => {
+      a.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: 12, clientY: 12 }));
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    const tip = document.body.querySelector('[role="tooltip"]');
+    expect(tip).not.toBeNull();
+    expect(tip?.textContent).toContain('普通点击');
+    expect(tip?.textContent).not.toContain('内置浏览器');
+    expect(tip?.textContent).not.toContain('系统默认浏览器');
+    await act(async () => root.unmount());
+    tip?.remove();
   });
 
   it('falls back to explorer for plain clicks outside the workspace', async () => {

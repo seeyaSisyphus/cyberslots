@@ -120,3 +120,9 @@
    - **虚拟化超长代码（>400 行）**：按 Ctrl+A，顶部弹出「已复制全部 N 行」绿色提示胶囊，粘贴到外部编辑器验证全文完整；
    - **编辑态焦点外**：失焦后按 Ctrl+A，光标自动跳回 CodeMirror 并全选内部文本；
    - **覆盖层避让**：打开设置页或归档弹窗时，按 Ctrl+A 不触发文件预览逻辑。
+
+### 2.5 预览面板的浏览器入口与类型闸门（2026-09-17，功能设计遗漏补齐）
+
+- 文件预览面板工具条 `OpenInMenu` 此前只有「VS Code / 资源管理器 / Git Bash / 终端」，从文件树打开的 html / svg / pdf 无法直达浏览器（而聊天链路有 Alt/Ctrl 分流）—— 属入口缺失补齐。
+- 现按 `@shared/localLinks` 判定增一项：可渲染类型显示「在内置浏览器打开」（`webOpenInPanel(sessionId, fileUrlFromPath(path))`），PDF 显示「用系统默认浏览器打开」（`openIn('browser', path)`）；md / txt / 代码 / json 等类型菜单里不出现该项，与聊天链接入口共用同一道闸。
+- i18n 新增 `railOpenInBuiltin` / `railOpenInSystem`（`src/renderer/src/i18n/domains/panels.ts`）。

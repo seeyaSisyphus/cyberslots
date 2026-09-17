@@ -298,6 +298,48 @@ describe('buildHtmlExport', () => {
   });
 });
 
+describe('预览文档 — 应用滚动条注入（跨文档不继承）', () => {
+  it('document：注入应用滚动条样式表 + 墨色探针，且位置在作者样式之前', () => {
+    const raw =
+      '<!doctype html><html><head><title>t</title><style>body{color:#111}</style></head><body>x</body></html>';
+    const info = classifyHtmlFence(raw, 'html');
+    const out = buildPreviewDocument({ raw, info, mode: 'final', policy: POLICY_RUN, nonce: 'cs-scroll' });
+    // 与应用主界面同源的形状（4px 纤细胶囊 + 透明轨道 + 无箭头按钮）
+    expect(out.html).toContain('::-webkit-scrollbar{width:4px;height:4px}');
+    expect(out.html).toContain('::-webkit-scrollbar-track{background:transparent}');
+    expect(out.html).toContain('::-webkit-scrollbar-button{display:none;width:0;height:0}');
+    expect(out.html).toContain('border-radius:9999px');
+    // 滑块颜色走页面实测墨色，探不到时 CSS 回落 currentColor
+    expect(out.html).toContain('color-mix(in srgb, var(--cs-scrollbar-ink, currentColor) 14%, transparent)');
+    expect(out.html).toContain('document.documentElement.style.setProperty("--cs-scrollbar-ink",ink)');
+    // 红线：带上标准属性会让 Chromium 在 Windows 退回系统原生粗边滚动条
+    expect(out.html).not.toContain('scrollbar-width');
+    expect(out.html).not.toContain('scrollbar-color');
+    // 注入点在作者 <style> 之前 → 作者自己写的滚动条样式依旧优先（保真）
+    expect(out.html.indexOf('::-webkit-scrollbar')).toBeLessThan(out.html.indexOf('<style>body{color:#111}</style>'));
+  });
+
+  it('fragment：脚手架同样带应用滚动条', () => {
+    const info = classifyHtmlFence('<div>x</div>', 'html');
+    const out = buildPreviewDocument({
+      raw: '<div>x</div>',
+      info,
+      mode: 'final',
+      policy: POLICY_RUN,
+      nonce: 'cs-frag-scroll',
+    });
+    expect(out.html).toContain('::-webkit-scrollbar-thumb{background:color-mix');
+    expect(out.html).toContain('setProperty("--cs-scrollbar-ink"');
+  });
+
+  it('导出文件不带应用滚动条（用户自己的系统浏览器里保持原样）', () => {
+    const info = classifyHtmlFence('<div>x</div>', 'html');
+    const out = buildHtmlExport('<div>x</div>', info);
+    expect(out).not.toContain('::-webkit-scrollbar');
+    expect(out).not.toContain('--cs-scrollbar-ink');
+  });
+});
+
 describe('suggestHtmlFilename', () => {
   it('优先 title，非法字符与路径分隔符被清掉', () => {
     const raw = '<html><head><title>我的/报告:测试?v1</title></head><body></body></html>';

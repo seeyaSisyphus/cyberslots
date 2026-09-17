@@ -30,6 +30,11 @@ import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTran
 import { anyOverlayOpen } from '../../shortcuts';
 import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
 import { escapeHtml } from '@shared/text';
+import {
+  fileUrlFromPath,
+  isBrowserDocumentPath,
+  isBuiltinBrowserDocumentPath,
+} from '@shared/localLinks';
 import MdLink from '../MdLink';
 import { Tip } from '../Tip';
 
@@ -1763,7 +1768,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
               </IconBtn>
             </>
           ))}
-        <OpenInMenu path={path} />
+        <OpenInMenu path={path} sessionId={sessionId} />
         <IconBtn
           title={t('close')}
           onClick={() => {
@@ -2689,9 +2694,19 @@ const OPEN_TARGETS = [
   { id: 'wt' as const, labelKey: null, label: 'Terminal', icon: Monitor },
 ] satisfies Array<{ id: OpenTarget; labelKey: 'fileManager' | null; label: string; icon: typeof Code2 }>;
 
-function OpenInMenu({ path }: { path: string }): JSX.Element {
+function OpenInMenu({ path, sessionId }: { path: string; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
+  // 浏览器入口与聊天链接同一道闸（见 @shared/localLinks）：只有浏览器能渲染的类型才
+  // 出现在菜单里 —— md / txt / 代码等在浏览器里只会显示原始文本，预览面板才是归宿；
+  // PDF 内置浏览器不渲染（WCV 未启用 Chromium PDF 阅读器），只给系统浏览器。
+  const builtinOk = isBuiltinBrowserDocumentPath(path);
+  const browserOk = isBrowserDocumentPath(path);
+  const openBrowser = (): void => {
+    setOpen(false);
+    if (builtinOk) void useChatStore.getState().webOpenInPanel(sessionId, fileUrlFromPath(path));
+    else void window.cyberslots.openIn('browser', path);
+  };
   return (
     <div className="relative">
       <IconBtn title={t('railOpenIn')} onClick={() => setOpen(!open)}>
@@ -2701,6 +2716,15 @@ function OpenInMenu({ path }: { path: string }): JSX.Element {
         <>
           <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
           <div className="absolute right-0 top-7 z-20 min-w-36 rounded-lg border border-line bg-bg-input py-1 shadow-lg">
+            {browserOk && (
+              <button
+                onClick={openBrowser}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
+              >
+                <ExternalLink size={16} className="text-ink-softer" />
+                {builtinOk ? t('railOpenInBuiltin') : t('railOpenInSystem')}
+              </button>
+            )}
             {OPEN_TARGETS.map((tg) => (
               <button
                 key={tg.id}

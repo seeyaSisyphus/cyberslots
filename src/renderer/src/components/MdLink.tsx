@@ -1,10 +1,7 @@
 import type { MouseEvent, ReactNode } from 'react';
 
-import {
-  parseLocalFileHref,
-  WEB_URL_RE,
-  type LocalLinkTarget,
-} from '@shared/localLinks';
+import { parseLocalFileHref, WEB_URL_RE, type LocalLinkTarget } from '@shared/localLinks';
+import { FileLinkTip } from './FileLinkTip';
 import { Tip } from './Tip';
 import { useT } from '../i18n';
 import { activateLocalFileLink, activateWebLink } from '../linkActions';
@@ -13,17 +10,6 @@ export { looksLikeFilePath } from '@shared/fileChips';
 export { markdownUrlTransform, parseLocalFileHref } from '@shared/localLinks';
 
 type T = ReturnType<typeof useT>;
-
-function FileLinkTip({ target, t }: { target: LocalLinkTarget; t: T }): JSX.Element {
-  return (
-    <div className="space-y-0.5">
-      <div className="font-mono text-[11px]">{target.rawReference}</div>
-      <div>{t('fileLinkOpenPreview')}</div>
-      <div>{t('fileLinkOpenInternal')}</div>
-      <div>{t('fileLinkOpenExternal')}</div>
-    </div>
-  );
-}
 
 function WebLinkTip({ href, t }: { href: string; t: T }): JSX.Element {
   return (
@@ -85,7 +71,7 @@ export default function MdLink({ href, children, sessionId }: {
     });
   };
   return (
-    <Tip content={<FileLinkTip target={parsed} t={t} />}>
+    <Tip content={<FileLinkTip target={parsed} />}>
       <a href={href} target="_blank" rel="noreferrer" onClick={onLocalClick}>
         {children}
       </a>

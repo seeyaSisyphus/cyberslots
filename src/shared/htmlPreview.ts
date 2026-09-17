@@ -21,7 +21,7 @@
  *     policy.external === 'allow' 时才追加 \`https:\`（http: / ws: / localhost
  *     永不放行，避免用预览去做内网探测）；
  *   - streaming 期 script-src 恒为 \`'nonce-…'\` —— 只放行我们注入的量高
- *     runtime，作者脚本一律不��行（半截代码永远不会在流式过程中跑副作用）；
+ *     runtime，作者脚本一律不执行（半截代码永远不会在流式过程中跑副作用）；
  *   - final + scripts==='run' 才切到 \`'unsafe-inline'\`，且此分支绝不带
  *     nonce（CSP3 规定：带 nonce 会让同指令里的 'unsafe-inline' 直接失效）；
  *   - theme 颜色走 \`#rgb | #rrggbb | rgb()/rgba()\` 白名单，非法值回落缺省，
@@ -29,9 +29,12 @@
  *
  * 唯一真源：桌面 src/renderer/src/components/MdHtmlPreview.tsx（cs-preview://）
  * 与手机 mobile/src/components/MdHtmlPreview.tsx（srcdoc）都只从这里 import；
- * 本文件零平台依赖（无 react / DOM / node 内置 / 相对 import），注入到预览
- * 文档里的脚本一律以字符串形式拼装（因此源码里不存在真实 DOM 全局引用）。
+ * 本文件零平台依赖（无 react / DOM / node 内置），注入到预览文档里的脚本一律以
+ * 字符串形式拼装（因此源码里不存在真实 DOM 全局引用）；滚动条视觉跨文档不继承，
+ * 样式表与取色探针从同目录纯模块 ./appScrollbar 复用（与内置浏览器本地文件页同源）。
  */
+
+import { SCROLLBAR_INK_PROBE, appScrollbarCss } from './appScrollbar';
 
 /** 代码块三态：完整文档 / 片段 / 不是 HTML。 */
 export type HtmlFenceKind = 'document' | 'fragment' | 'none';
@@ -322,7 +325,10 @@ function runtimeScript(nonce: string, nonceAttr: boolean): string {
     'var b=d.body;var e=d.documentElement;',
     'var h=Math.max(b?b.scrollHeight:0,b?b.offsetHeight:0,e?e.scrollHeight:0,e?e.offsetHeight:0);',
     'if(!h||h<0)h=0;if(h>CAP)h=CAP;return h;}catch(e){return 0;}}',
-    'function report(){try{post({source:SOURCE,type:"height",height:calc()});}catch(e){}}',
+    'function paint(){try{var ink=' + SCROLLBAR_INK_PROBE + ';',
+    'if(ink&&typeof document!=="undefined"&&document.documentElement){',
+    'document.documentElement.style.setProperty("--cs-scrollbar-ink",ink);}}catch(e){}}',
+    'function report(){try{paint();}catch(e){}try{post({source:SOURCE,type:"height",height:calc()});}catch(e){}}',
     'try{addEventListener("load",report);addEventListener("resize",report);}catch(e){}',
     'try{if(typeof ResizeObserver==="function"){',
     'var ro=new ResizeObserver(function(){report();});',
@@ -337,11 +343,14 @@ function runtimeScript(nonce: string, nonceAttr: boolean): string {
   return lines.join('');
 }
 
-/** 注入用的 meta + runtime 片段（document 与 fragment 共用）。 */
+/** 注入用的 meta + 滚动条样式 + runtime 片段（document 与 fragment 共用）。 */
 function buildInjection(csp: string, script: string): string {
   return (
     '<meta http-equiv="Content-Security-Policy" content="' + csp + '">' +
     '<meta charset="utf-8">' +
+    // 应用滚动条（4px 纤细胶囊 + 透明轨道）跨文档不继承，必须显式注入；注入点
+    // 在作者样式之前，作者自己写的 ::-webkit-scrollbar 依旧优先，预览保持保真。
+    '<style>' + appScrollbarCss() + '</style>' +
     script
   );
 }

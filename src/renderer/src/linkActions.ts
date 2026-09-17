@@ -6,8 +6,21 @@
  * - Alt+点击：本地工作区文件 → 右侧内置浏览器；网页 → 内置浏览器。
  * - Ctrl/Meta+点击：显式系统默认浏览器目标 openIn('browser')，不再依赖 shell.openPath。
  * 所有失败都经 announceSystem 回传一句话原因，不再静默 return。
+ *
+ * 浏览器入口闸门（本地文件链接）：只有浏览器真能渲染成文档/资源的类型（网页 / SVG /
+ * XML / PDF / 图片，见 @shared/localLinks）才保留上面两条浏览器语义 —— md / txt /
+ * 代码 / json 在浏览器里只会显示原始文本，而预览面板本来就是渲染态，这类文件一律
+ * 回落普通点击语义（预览面板 / 资源管理器定位）。PDF 不走内置浏览器（WebContentsView
+ * 未启用 Chromium PDF 阅读器，导航过去只会触发下载），Alt 与 Ctrl 都交给系统浏览器。
  */
-import { ABS_PATH_RE, fileUrlFromPath, isPathInside, type LocalLinkTarget } from '@shared/localLinks';
+import {
+  ABS_PATH_RE,
+  fileUrlFromPath,
+  isBrowserDocumentPath,
+  isBuiltinBrowserDocumentPath,
+  isPathInside,
+  type LocalLinkTarget,
+} from '@shared/localLinks';
 import { translate, type MsgKey, type TParams } from './i18n';
 import { announceSystem, resolveSessionFile, useChatStore, type SessionFileResolution } from './store/chatStore';
 
@@ -127,14 +140,19 @@ export function activateLocalFileLink(sessionId: string | undefined, input: Loca
       reportFileResolutionFailure(targetSessionId, result);
       return;
     }
-    if (mode === 'internal') openBuiltIn(targetSessionId, fileUrlFromPath(result.path));
+    // 后缀（`#fragment` / `?query`）原样接回 URL：`index.html#install` 打开后直接落到锚点。
+    if (mode === 'internal') openBuiltIn(targetSessionId, fileUrlFromPath(result.path, target.suffix));
     else openExternal(targetSessionId, result.path);
   };
-  if (mods.altKey && !mods.ctrlKey && !mods.metaKey) {
+  // 浏览器入口闸门：只有浏览器能当文档渲染的类型才消耗修饰键，其余按普通点击分流。
+  const altOnly = mods.altKey && !mods.ctrlKey && !mods.metaKey;
+  const withCtrl = mods.ctrlKey || mods.metaKey;
+  if (altOnly && isBuiltinBrowserDocumentPath(target.path)) {
     void openResolved('internal');
     return;
   }
-  if (mods.ctrlKey || mods.metaKey) {
+  if ((altOnly || withCtrl) && isBrowserDocumentPath(target.path)) {
+    // PDF 等「浏览器能渲染、内置 WebContentsView 不能」的类型：Alt 也走系统浏览器。
     void openResolved('external');
     return;
   }

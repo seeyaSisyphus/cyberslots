@@ -194,4 +194,178 @@ describe('Tip 组件功能规格单测', () => {
     host.remove();
     tooltip?.remove();
   });
+
+  it('折行内联元素按「指针所在行片段」锚定，不再用整段并集矩形', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="文件链接说明" delay={0}>
+          <a id="wrapped-link" href="#">
+            03-architecture.md
+          </a>
+        </Tip>,
+      );
+    });
+
+    const link = host.querySelector('#wrapped-link') as HTMLAnchorElement;
+    expect(link).not.toBeNull();
+    // 折行链接的两片：行尾 900..940（第一行）/ 下一行行首 280..420（第二行）。
+    const frag0 = { left: 900, top: 640, right: 940, bottom: 660, width: 40, height: 20, x: 900, y: 640, toJSON: () => ({}) };
+    const frag1 = { left: 280, top: 670, right: 420, bottom: 690, width: 140, height: 20, x: 280, y: 670, toJSON: () => ({}) };
+    Object.defineProperty(link, 'getClientRects', { configurable: true, value: () => [frag0, frag1] });
+    // 并集矩形：旧实现（getBoundingClientRect）会拿它居中 → left 落在整段中间 560。
+    Object.defineProperty(link, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 280, top: 640, right: 940, bottom: 690, width: 660, height: 50, x: 280, y: 640, toJSON: () => ({}) }),
+    });
+
+    // 指针停在第二片（下一行行首）
+    await act(async () => {
+      link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: 300, clientY: 675 }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+
+    // 固定 tip 尺寸后走「内容变化重定位」路径重算：片宽 140、片中心 350
+    Object.defineProperty(tooltip, 'offsetWidth', { configurable: true, value: 100 });
+    Object.defineProperty(tooltip, 'offsetHeight', { configurable: true, value: 20 });
+    await act(async () => {
+      root.render(
+        <Tip content="文件链接说明（重算）" delay={0}>
+          <a id="wrapped-link" href="#">
+            03-architecture.md
+          </a>
+        </Tip>,
+      );
+    });
+
+    // 锚定第二片：left = 350 − 100/2 = 300；top = 670 − 20 − 9 = 641
+    expect(tooltip.style.left).toBe('300px');
+    expect(tooltip.style.top).toBe('641px');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    tooltip?.remove();
+  });
+
+  it('指针在同一折行元素内换行移动时重锚到新的那一行', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const raf = globalThis.requestAnimationFrame ?? ((cb: FrameRequestCallback) => setTimeout(() => cb(0), 0) as unknown as number);
+    const originalRaf = globalThis.requestAnimationFrame;
+    (globalThis as { requestAnimationFrame?: typeof requestAnimationFrame }).requestAnimationFrame = raf;
+
+    await act(async () => {
+      root.render(
+        <Tip content="重锚" delay={0}>
+          <a id="wrapped-link-2" href="#">
+            03-architecture.md
+          </a>
+        </Tip>,
+      );
+    });
+
+    const link = host.querySelector('#wrapped-link-2') as HTMLAnchorElement;
+    const frag0 = { left: 900, top: 640, right: 940, bottom: 660, width: 40, height: 20, x: 900, y: 640, toJSON: () => ({}) };
+    const frag1 = { left: 280, top: 670, right: 420, bottom: 690, width: 140, height: 20, x: 280, y: 670, toJSON: () => ({}) };
+    Object.defineProperty(link, 'getClientRects', { configurable: true, value: () => [frag1, frag0] });
+    Object.defineProperty(link, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 280, top: 640, right: 940, bottom: 690, width: 660, height: 50, x: 280, y: 640, toJSON: () => ({}) }),
+    });
+
+    await act(async () => {
+      link.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: 300, clientY: 675 }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+    Object.defineProperty(tooltip, 'offsetWidth', { configurable: true, value: 100 });
+    Object.defineProperty(tooltip, 'offsetHeight', { configurable: true, value: 20 });
+    // 先重算到「指针所在片」（下标 0 = 280..420，中心 350 → left 300）
+    await act(async () => {
+      root.render(
+        <Tip content="重锚 A" delay={0}>
+          <a id="wrapped-link-2" href="#">
+            03-architecture.md
+          </a>
+        </Tip>,
+      );
+    });
+    // 触发元素重建后 ref 仍指向新的 <a>，重新挂几何桩
+    const link2 = host.querySelector('#wrapped-link-2') as HTMLAnchorElement;
+    Object.defineProperty(link2, 'getClientRects', { configurable: true, value: () => [frag1, frag0] });
+    Object.defineProperty(link2, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 280, top: 640, right: 940, bottom: 690, width: 660, height: 50, x: 280, y: 640, toJSON: () => ({}) }),
+    });
+    await act(async () => {
+      link2.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, clientX: 910, clientY: 650 }));
+      await sleep(50);
+    });
+    // 指针移到另一行那片（900..940，中心 920 → left 870；top = 640 − 20 − 9 = 611）
+    expect(tooltip.style.left).toBe('870px');
+    expect(tooltip.style.top).toBe('611px');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    tooltip?.remove();
+    if (originalRaf) globalThis.requestAnimationFrame = originalRaf;
+  });
+
+
+  it('滚动重定位时若指针已不在触发元素上（元素被换走）则收起，而非悬在原地', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const originalRaf = globalThis.requestAnimationFrame;
+    (globalThis as { requestAnimationFrame?: typeof requestAnimationFrame }).requestAnimationFrame =
+      globalThis.requestAnimationFrame ?? ((cb: FrameRequestCallback) => setTimeout(() => cb(0), 0) as unknown as number);
+
+    await act(async () => {
+      root.render(
+        <Tip content="会被换走的提示" delay={0}>
+          <button id="btn-vanish">目标</button>
+        </Tip>,
+      );
+    });
+    const btn = host.querySelector('#btn-vanish') as HTMLButtonElement;
+    Object.defineProperty(btn, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 100, top: 200, right: 140, bottom: 220, width: 40, height: 20, x: 100, y: 200, toJSON: () => ({}) }),
+    });
+
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: 120, clientY: 210 }));
+      await sleep(50);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // 模拟 React 把该元素换到别处（或整块重渲染后旧节点失去布局）
+    Object.defineProperty(btn, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 900, top: 800, right: 940, bottom: 820, width: 40, height: 20, x: 900, y: 800, toJSON: () => ({}) }),
+    });
+    await act(async () => {
+      window.dispatchEvent(new Event('scroll'));
+      await sleep(50);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    if (originalRaf) globalThis.requestAnimationFrame = originalRaf;
+  });
+
 });

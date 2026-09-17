@@ -93,3 +93,15 @@
   - 编辑打字期间关闭抽屉再次进入，草稿原位无损恢复；
   - 有未保存改动时点击返回、关闭或按物理返回键，精准弹出三选确认框，放弃后干净退出、取消后留在原地、保存后成功落盘；
   - 外部修改文件时弹出冲突条，点击「保留我的修改」维持用户输入。
+
+## 5. 手机端本地文件链接直入预览面板（2026-09-17，功能设计遗漏补齐 + PWA 整页刷新修复）
+
+- **背景（实拍反馈）**：手机端点击 AI 正文里的文件链接后，浏览器弹出「是否允许打开」询问，随后打开的还是 CyberSlots 自身、PWA 整页刷新。
+- **根因**：手机端此前**没有任何**本地文件链接分流 —— 各 Markdown 渲染面都未传 `urlTransform`，`file:` / 盘符 href 被 react-markdown 默认变换清成空串（点击空 href = 重载当前页），而相对路径（如 `SessionManager.ts:5394`）被放行后按站点相对 URL 解析 → 目标就是 PWA 自己。
+- **落地（新增 `mobile/src/components/MobileMdLink.tsx` 统一 `a` 渲染器）**：
+  - 本地文件引用（`parseLocalFileHref` 命中：`file:` / 盘符 / 相对路径 + 行号）→ `preventDefault()` + `onOpenFile(path, target)` 打开既有文件预览面板；手机端**没有也不加**浏览器入口（无内置浏览器、无系统浏览器 RPC）。
+  - **非网页 href 一律不导航**：白名单外扩展名（`Makefile` / `.rb` / `.ipynb`）、自定义协议（`vscode://…`）、被清空的 `href=""` 全部拦下（宁可不动作，也不让 PWA 被导航走）；仅 `http(s)` / `blob:` / `mailto:` / `tel:` 与页内锚点 `#…` 保持默认锚点行为。
+  - 接入面：聊天正文（`MessageBubble.tsx`）、文件预览（`FilePreviewView.tsx`，同抽屉内切换预览目标并沿用未保存草稿的离开拦截）、计划评审卡（`ApprovalCard.tsx`，由 `SessionPage` 传 `canOpenFileRef`）、赛马产物卡（`RaceArtifactSheet.tsx` 经 `MobileRaceStatusPill` 传宿主会话预览出口）；`RaceDecisionCard.tsx` 所在页面无预览能力，只接渲染器不外跳。
+  - 所有相关 `ReactMarkdown` 一律补 `urlTransform={markdownUrlTransform}`（经 `mobile/src/components/mdPlugins.ts` 转出 `@shared/localLinks` 单实现）。
+  - `@shared/localLinks` 同步收紧：其它自定义协议（`vscode://file/…`）按 scheme 直接判为非本地文件引用。
+- **测试与验证**：`mobile/src/components/MobileMdLink.test.tsx` 8 例（file:/盘符/相对路径命中与回调、白名单外相对路径与空 href / 自定义协议一律不导航、页内锚点与 http(s) 放行）+ `MessageBubble.mdLink.test.tsx` 2 例接线回归（守住「漏补 urlTransform」）；`npx vitest run mobile/src` 127 文件 / 602 用例全绿；`npm run build:mobile` 通过；手机端产物已同步至局域网中继与打包实例目录（`index.html` / `sw.js` / `version.json` 走 no-cache、service worker 不做缓存，刷新即生效）。

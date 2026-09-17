@@ -487,7 +487,16 @@ export function WorkspaceFilesSheet({
           </div>
           <div className="min-h-0 flex-1">
             {detail.kind === 'file' ? (
-              <FilePreviewView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} onAddToDraft={onAddToDraft} onAddFileRef={onAddFileRef} registerLeaveGuard={registerLeaveGuard} />
+              <FilePreviewView
+                sessionId={sessionId}
+                path={detail.path}
+                refreshKey={refreshKey}
+                onAddToDraft={onAddToDraft}
+                onAddFileRef={onAddFileRef}
+                registerLeaveGuard={registerLeaveGuard}
+                // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（沿用离开拦截）。
+                onOpenFile={(p) => requestLeave(() => setDetail({ kind: 'file', path: p }))}
+              />
             ) : (
               <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />
             )}

@@ -30,6 +30,8 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 
+import { isPointInRect, pickAnchorRectIndex, type AnchorPointLike, type AnchorRectLike } from '@shared/tooltipAnchor';
+
 type Side = 'top' | 'bottom' | 'left' | 'right';
 type Align = 'start' | 'center' | 'end';
 
@@ -59,7 +61,7 @@ interface TipProps {
 
 /** 计算 tooltip 位置，返回 { top, left, actualSide, arrowOffset } */
 function calcPosition(
-  triggerRect: DOMRect,
+  triggerRect: AnchorRectLike,
   tipW: number,
   tipH: number,
   side: Side,
@@ -187,6 +189,26 @@ function isElementOverflowing(el: HTMLElement): boolean {
   return false;
 }
 
+/**
+ * 取触发元素的锚定矩形。
+ *
+ * 关键：**可换行的内联元素**（聊天正文里折成两行的链接、行内路径 chip）用
+ * getBoundingClientRect() 得到的是所有行片段的并集矩形（横跨整段文字），拿它居中会
+ * 让 tooltip 飘到段落中部、悬在完全无关的文字上。这里改用 getClientRects() 的逐行
+ * 片段，锚定「指针所在的那一片」（纯决策见 @shared/tooltipAnchor）：
+ *   指针命中片段 → 该片段；否则上一帧选中的片段；再否则离指针最近的一片。
+ * 环境无 getClientRects（jsdom 等）时回落 getBoundingClientRect，行为与旧版一致。
+ */
+function resolveAnchorRect(
+  el: HTMLElement,
+  pointer: AnchorPointLike | null,
+  preferredIndex: number,
+): { rect: AnchorRectLike; index: number } {
+  const list = typeof el.getClientRects === 'function' ? Array.from(el.getClientRects()) : [];
+  const index = pickAnchorRectIndex(list, pointer, preferredIndex);
+  if (index < 0) return { rect: el.getBoundingClientRect(), index: -1 };
+  return { rect: list[index]!, index };
+}
 
 export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, maxWidth, onlyOverflow, children }: TipProps): ReactElement {
   const [visible, setVisible] = useState(false);
@@ -202,6 +224,10 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
    *  正在悬停读内容的 tip「出现一下就消失」。真正离开触发元素由 pointerleave 交付。 */
   const hoveredRef = useRef(false);
   const rafRef = useRef<number>();
+  /** 指针视口坐标（pointerenter/move 刷新）：定位时用来挑「指针所在的那一行片段」。 */
+  const pointerRef = useRef<AnchorPointLike | null>(null);
+  /** 上一帧选中的片段下标：滚动/重排后指针可能落在片段缝隙里，用它保持锚定不跳。 */
+  const anchorIndexRef = useRef(-1);
 
   const show = useCallback(() => {
     clearTimeout(leaveTimer.current);
@@ -228,16 +254,59 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     setLeaving(false);
   }, []);
 
-  /** 按触发元素当前 rect 重算 tip 位置（滚动/窗口变化时保持锚定，避免旧坐标漂移）。 */
+  /** 按触发元素当前锚定矩形重算 tip 位置（滚动/重排/指针换行时保持锚定，避免旧坐标漂移）。 */
   const evaluatePosition = useCallback(() => {
     const el = triggerRef.current;
     const tip = tipRef.current;
     if (!el || !tip) return;
-    const rect = el.getBoundingClientRect();
-    const tipW = tip.offsetWidth;
-    const tipH = tip.offsetHeight;
-    setPos(calcPosition(rect, tipW, tipH, side, align));
+    const anchor = resolveAnchorRect(el, pointerRef.current, anchorIndexRef.current);
+    anchorIndexRef.current = anchor.index;
+    const next = calcPosition(anchor.rect, tip.offsetWidth, tip.offsetHeight, side, align);
+    // 坐标未变化时沿用旧对象：scroll/pointermove 高频重定位不触发无谓重渲染。
+    setPos((prev) =>
+      prev &&
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.actualSide === next.actualSide &&
+      prev.arrowLeft === next.arrowLeft &&
+      prev.arrowTop === next.arrowTop
+        ? prev
+        : next,
+    );
   }, [side, align]);
+
+  /**
+   * 指针是否仍在触发元素上。滚动/重排后触发元素可能已被 React 换走（列表重渲染、
+   * 流式重解析），此时旧坐标会让 tip 悬在原地不消失 —— 判定为「不在」直接收起。
+   * 没有指针信息（键盘路径 / 测试）时不拦，保持旧行为。
+   */
+  const pointerStillInside = useCallback((): boolean => {
+    const pointer = pointerRef.current;
+    if (!pointer) return true;
+    const el = triggerRef.current;
+    if (!el) return false;
+    const list = typeof el.getClientRects === 'function' ? Array.from(el.getClientRects()) : [];
+    if (list.length === 0) {
+      const union = el.getBoundingClientRect();
+      // 元素已卸载：rect 全零，指针不可能在它上面。
+      if (union.width === 0 && union.height === 0) return false;
+      return isPointInRect(pointer, union);
+    }
+    return list.some((rect) => isPointInRect(pointer, rect));
+  }, []);
+
+  /** rAF 节流重定位（滚动 / 视口变化 / 指针在同一元素内跨行移动共用）。 */
+  const scheduleReposition = useCallback(() => {
+    if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => {
+      rafRef.current = undefined;
+      if (!pointerStillInside()) {
+        hideImmediate();
+        return;
+      }
+      evaluatePosition();
+    });
+  }, [evaluatePosition, pointerStillInside, hideImmediate]);
 
   // 定位计算
   useEffect(() => {
@@ -246,11 +315,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     const onDismiss = (): void => {
       if (hoveredRef.current) {
         // 指针仍停在触发元素上：只重定位，不关闭——微滚动/内容收缩钳制不打断悬停阅读。
-        if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
-        rafRef.current = requestAnimationFrame(() => {
-          rafRef.current = undefined;
-          evaluatePosition();
-        });
+        scheduleReposition();
       } else {
         hideImmediate();
       }
@@ -263,7 +328,18 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
       rafRef.current = undefined;
     };
-  }, [visible, evaluatePosition, hideImmediate]);
+  }, [visible, scheduleReposition, hideImmediate]);
+
+  // 触发元素几何变化（面板开合导致链接重排换行、内容撑开等）也重锚：这类重排不一定
+  // 伴随 scroll/resize 事件，只靠上面两个事件会让 tip 悬空在旧行位置上。
+  useEffect(() => {
+    if (!visible) return;
+    const el = triggerRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return;
+    const ro = new ResizeObserver(() => scheduleReposition());
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [visible, scheduleReposition]);
 
   // 内容变化重定位：content 尺寸变化（如二段确认「删除 ⇄ 再点击一次…」文案切换）
   // 后 tip 不卸载直接换内容，旧坐标会让新尺寸的 tip 漂移悬空——绘制前按新宽高
@@ -273,8 +349,9 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     const el = triggerRef.current;
     const tip = tipRef.current;
     if (!el || !tip) return;
-    const rect = el.getBoundingClientRect();
-    const next = calcPosition(rect, tip.offsetWidth, tip.offsetHeight, side, align);
+    const anchor = resolveAnchorRect(el, pointerRef.current, anchorIndexRef.current);
+    anchorIndexRef.current = anchor.index;
+    const next = calcPosition(anchor.rect, tip.offsetWidth, tip.offsetHeight, side, align);
     setPos((prev) =>
       prev &&
       prev.top === next.top &&
@@ -309,6 +386,8 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   const trigger = cloneElement(child as ReactElement<Record<string, unknown>>, {
     ref: mergedRef,
     onPointerEnter: (e: PointerEvent) => {
+      pointerRef.current = { x: e.clientX, y: e.clientY };
+      anchorIndexRef.current = -1;
       if (onlyOverflow) {
         const el = triggerRef.current;
         if (el && !isElementOverflowing(el)) return;
@@ -317,8 +396,16 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       show();
       if (typeof childProps.onPointerEnter === 'function') (childProps.onPointerEnter as (e: PointerEvent) => void)(e);
     },
+    onPointerMove: (e: PointerEvent) => {
+      pointerRef.current = { x: e.clientX, y: e.clientY };
+      // 同一元素内跨行移动（链接折行）：换片段即重锚，避免 tip 停在旧那一行。
+      if (visible) scheduleReposition();
+      if (typeof childProps.onPointerMove === 'function') (childProps.onPointerMove as (e: PointerEvent) => void)(e);
+    },
     onPointerLeave: (e: PointerEvent) => {
       hoveredRef.current = false;
+      pointerRef.current = null;
+      anchorIndexRef.current = -1;
       hide();
       if (typeof childProps.onPointerLeave === 'function') (childProps.onPointerLeave as (e: PointerEvent) => void)(e);
     },

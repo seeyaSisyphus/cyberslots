@@ -10,7 +10,8 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
+import { MobileMdLink } from './MobileMdLink';
 
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
@@ -376,10 +377,12 @@ export default function RaceDecisionCard({
               <div className="md-body text-[12px] leading-relaxed">
                 <ReactMarkdown
                   remarkPlugins={defaultRemarkPlugins}
+                  urlTransform={markdownUrlTransform}
                   rehypePlugins={defaultRehypePlugins}
                   components={{
                     pre: StableMdPre,
-                    a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                    // 本页（RacePage）没有文件预览能力，本地链接不外跳（不接 onOpenFile）。
+                    a: (props) => <MobileMdLink {...props} />,
                   }}
                 >
                   {planText}

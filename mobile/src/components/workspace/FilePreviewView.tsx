@@ -30,7 +30,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from '../mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MessageSquarePlus, Pencil, Save } from 'lucide-react';
 
 import type { RemoteFileContent, RemoteGitBaseContent } from '../../rpc/protocol';
@@ -38,6 +38,7 @@ import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import FileIcon from './fileIcons';
 import { BrandSpinner } from '../BrandSpinner';
+import { MobileMdLink, type OpenLocalFile } from '../MobileMdLink';
 import { CodeViewer } from './CodeViewer';
 import type { CodeViewerSelection } from './CodeViewer';
 import { CodeEditor } from './CodeEditor';
@@ -71,6 +72,7 @@ export function FilePreviewView({
   onAddToDraft,
   onAddFileRef,
   registerLeaveGuard,
+  onOpenFile,
 }: {
   sessionId: string;
   path: string;
@@ -81,6 +83,8 @@ export function FilePreviewView({
   onAddFileRef?: (ref: { name: string; path: string }) => void;
   /** 父层（返回/关闭/系统返回）注册的离开拦截：有未保存草稿时先弹确认再走 proceed。 */
   registerLeaveGuard?: (guard: ((proceed: () => void) => void) | null) => void;
+  /** Markdown 正文里的本地文件链接出口（同抽屉内切换预览文件）；未传则链接不外跳、不动作。 */
+  onOpenFile?: OpenLocalFile;
 }): JSX.Element {
   const showToast = useRemoteStore((s) => s.showToast);
   const [data, setData] = useState<RemoteFileContent | null>(null);
@@ -457,9 +461,10 @@ export function FilePreviewView({
               <div className="md-body">
                 <ReactMarkdown
                   remarkPlugins={defaultRemarkPlugins}
+                  urlTransform={markdownUrlTransform}
                   rehypePlugins={defaultRehypePlugins}
                   components={{
-                    a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                    a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
                   }}
                 >
                   {data.text}

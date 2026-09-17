@@ -15,6 +15,7 @@ import { app, BrowserWindow, dialog, shell } from 'electron';
 
 import type { FileContent, FsCreateKind, FsNode, GitBaseContent, OpenerAvailability, OpenerId, OpenTarget } from '@shared/ipc';
 import type { FsGuardRule } from '@shared/types';
+import { isBrowserDocumentPath } from '@shared/localLinks';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { assertFsEditAllowed, realpathResolved } from './guard';
@@ -428,6 +429,16 @@ export async function openIn(target: OpenTarget, path: string): Promise<void> {
       const isScheme = /^[a-z][a-z0-9+.-]*:/i.test(raw) && !isWindowsDrive;
       if (!isScheme && !existsSync(resolve(raw))) {
         throw new Error(L(`文件不存在，无法在浏览器中打开：${raw}`, `File does not exist: ${raw}`));
+      }
+      const isFileUrl = isScheme && /^file:/i.test(raw);
+      // 中央兜底闸：本地文件只放行浏览器能渲染的类型（渲染层 linkActions 已有同一道
+      // 闸，这里防的是「新增调用点 / 内部复用 / devtools」绕过渲染层的情形）。
+      // 判定真源 @shared/localLinks：md / txt / 代码 / json 在浏览器里只会显示原始
+      // 文本，pdf / 图片 / 网页 / SVG / XML 才放行。
+      if ((!isScheme || isFileUrl) && !isBrowserDocumentPath(raw)) {
+        throw new Error(
+          L(`该文件类型不支持在浏览器中打开：${raw}`, `Unsupported file type for browser: ${raw}`),
+        );
       }
       const target = isScheme ? raw : pathToFileURL(resolve(raw)).href;
       try {

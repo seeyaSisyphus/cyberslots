@@ -14,6 +14,7 @@ import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
 import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
+import type { OpenLocalFile } from './MobileMdLink';
 import { haptics } from '../services/haptics';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
@@ -205,7 +206,11 @@ function RaceHorseOrbitIcon({
   );
 }
 
-export default function MobileRaceStatusPill({ sessionId }: { sessionId: string }): JSX.Element | null {
+export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
+  sessionId: string;
+  /** 最终方案抽屉里的本地文件链接出口（宿主会话文件预览）；未传则链接不外跳、不动作。 */
+  onOpenFile?: OpenLocalFile;
+}): JSX.Element | null {
   const t = useT();
   const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
@@ -415,6 +420,7 @@ export default function MobileRaceStatusPill({ sessionId }: { sessionId: string 
           title={`${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`}
           roleConfig={race.roles.judge}
           onClose={() => setViewPlan(false)}
+          onOpenFile={onOpenFile}
         />
       )}
     </div>

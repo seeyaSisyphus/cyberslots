@@ -187,6 +187,7 @@ loading 按上方决策树选型；状态指示必须按下表，**全应用同�
 - 定位平移必须放外层 `<g transform="translate(…)">`，动画类只挂内层元素——CSS 动画的 transform 会整体覆盖元素自身的 SVG transform 属性，同层会让图形飞回原点。
 
 
+
 ## 页面过渡动画规范（强制）
 
 所有页面级视图切换（全屏覆盖层弹出/收起、模态弹窗开合）必须有优雅的进/出场动画过渡，禁止硬切（瞬间出现/消失）。
@@ -495,5 +496,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 151. **页面操作录制采集与人机区分契约（强制）**：录制与批注共用同一注入层但**行为相反**——批注靠拦截页面交互工作（crosshair + `preventDefault`），录制**必须零干扰**（不拦 contextmenu、不 preventDefault）；注入层激活守卫**必须同时比对模式**（仅判 `on === active` 会让「批注激活时切录制」静默失效且假报成功）；**原始事件流严禁外传**，`mousemove`/逐字符 `input`/`scroll` 必须在页面侧丢弃、逐字符输入按 `blur`/`Enter`/600ms 封口合并为一步 `fill` 取最终值；敏感字段（`type=password|hidden`、`autocomplete` 前缀 `cc-*|one-time-code`、`inputmode=numeric|tel`、字段名含密码/验证码/银行卡/身份证语义）的值**必须在采集时刻就地剥离**（值不进内存、产物为 `<redacted>`），严禁依赖发送闸 `gateWebSend` 事后补救（它管不了落盘与入上下文）；人机区分**只能在主进程按单条 CDP 命令打标**（页面侧 `isTrusted` 实测恒为 `true`，且不可用工具级 `ActingLedger` 窗口以免吞掉用户手动步骤），并承认事后删除误录步骤是设计的一部分、不追求精确过滤；录制**不得在切 tab 时取消**（取消 = 丢数据，只卸监听暂停捕获），跨导航必须重挂并回灌计数/计时/暂停态；录制产物消息必须整块包裹为 `<browser-recording>` 不可信数据块（元素文本/标题/URL/表单值均攻击者可控）；全分辨率裁图仅交付时生成，未交付中转区按登记回收、已交付永久保留。录制收口必须**先收口在途聚合再翻转标志**（`fill` 600ms 封口窗、单击 240ms 双击窗、`pagehide` 三条链都要收；主进程权威标志的翻转放在 evaluate 之后并留采信窗；`recordClear` 先停录再清清单，否则最后一步整步静默丢失）；步骤清单以主进程**按 tab 持有**为唯一权威——删除 / 排序 / 交付顺序都必须同调主进程、交付返回**全量**清单（`stepIds` 只决定补图范围）、渲染层按 `tabId` 过滤增量并在切 tab 时由快照整体换源，同组同时只允许一个 tab 在录。裁图登记按 tab 分账、**交付确认才脱离登记**（send 与 tochat 两条交付路径同源且同过 `gateWebSend` 脱敏闸），关 tab / 重新起录 / 丢弃 / 组销毁逐 tab 回收未交付目录。
 
+152. **本地文件「打开到浏览器」类型闸门契约（强制）**：只有浏览器能当文档/资源渲染的类型（`html/htm/xhtml`、`svg`、`xml`、`pdf`、图片）才允许进浏览器，md / txt / 代码 / json 等一律回落文件预览面板（工作区外回落资源管理器定位）；判定真源恒为 `@shared/localLinks` 的 `isBrowserDocumentPath` / `isBuiltinBrowserDocumentPath`，渲染层（`linkActions`）与主进程（`fsService.openIn('browser')`、`webbrowser/fileNavGuard`）必须双闸；PDF 不给内置浏览器（WebContentsView 未启用 Chromium PDF 阅读器，导航只会触发下载）。
 
+153. **跨文档滚动条真源与手机端非网页 href 禁导航契约（强制）**：任何新增独立文档载体（HTML 预览沙箱、内置浏览器本地文件页等）的滚动条必须复用 `@shared/appScrollbar`（4px 胶囊 + 透明轨道 + 明度自适应墨色，严禁 `scrollbar-width` / `scrollbar-color`），严禁各写一份；移动端 PWA 的 Markdown 链接必须走 `MobileMdLink` 语义 —— 本地文件引用拦下后进预览面板，**非网页 href（相对路径 / 自定义协议 / 空 href）一律不导航**（相对路径会被解析成站点自身 URL 触发整页刷新）。
 154. **子代理转录与增量过程流下发契约（强制，2026-09-17 收口）**：子会话（子代理）事件按 `properties.sessionID` 分发到**独立 listener**，角色登记、`<think>` 分流器等**有状态解析器必须按会话独立持有**，严禁与主会话共用（会导致转录恒空或文本串台）；part 的角色过滤只丢**确知 `user`** 的（未知角色 fail-open，宁可多画不得丢空），子会话终态以引擎自身 idle 信号为准（先冲刷尾段再释放订阅）。转录/过程流文本条目必须**长度封顶（8KB 头 + … + 尾截断）并走尾沿节流（300ms）**下发（`@shared/subagentTranscript` 的 `SUBAGENT_TRANSCRIPT_TEXT_MAX` + `createTailCoalescer`：结构事件与终态 `flush`、卡销毁 `cancel`、`onFlush` 现场读回当前全文），严禁逐 delta 直发全文造成 O(n²) 放大；结构事件须**先 flush 旧尾条再 push 新条目**。增量事件携带的进度行必须是**卡内当前真值**，严禁以空串占位（渲染层浅合并会把卡面实时行冲空）。

@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
+import { MobileMdLink, type OpenLocalFile } from './MobileMdLink';
 import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
@@ -26,12 +27,15 @@ export function ApprovalCard({
   onClose,
   showSession = true,
   dock = false,
+  onOpenFile,
 }: {
   card: PendingApproval;
   onDone: () => void;
   onClose?: () => void;
   showSession?: boolean;
   dock?: boolean;
+  /** 计划正文里的本地文件链接出口（打开会话文件预览）；未传则链接不外跳、不动作。 */
+  onOpenFile?: OpenLocalFile;
 }): JSX.Element {
   const t = useT();
   const [busy, setBusy] = useState(false);
@@ -158,10 +162,11 @@ export function ApprovalCard({
               <div className="md-body text-[12.5px] leading-relaxed select-text">
                 <ReactMarkdown
                   remarkPlugins={defaultRemarkPlugins}
+                  urlTransform={markdownUrlTransform}
                   rehypePlugins={defaultRehypePlugins}
                   components={{
                     pre: StableMdPre,
-                    a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                    a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
                   }}
                 >
                   {card.body}

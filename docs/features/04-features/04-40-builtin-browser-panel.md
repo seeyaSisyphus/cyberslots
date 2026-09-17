@@ -144,4 +144,16 @@
 - **did-create-window 生命周期全纳管与防孤儿**：接入 Electron 33 `did-create-window` 事件，将原生客窗纳入 `WebGroup.popupGuests` 纳管，每组限制上限 4 个防刷屏，监听 `closed` 自动摘除，会话与组销毁（`destroyGroup`）时统一清理防孤儿，客窗内嵌套弹窗递归同一策略；
 - **专项单测全覆盖**：新增 `src/main/webbrowser/windowOpenPolicy.test.ts` 20 项单元测试全绿通过；详见独立模块文档 [04-202-builtin-browser-popup-window-open-policy.md](04-202-builtin-browser-popup-window-open-policy.md)。
 
+## 本对话新增 / 完善的内置浏览器能力（本地文件导航闸门与本地页滚动条同源，2026-09-17）
+
+- **本地文件导航闸门（新增纯函数真源 `src/main/webbrowser/fileNavGuard.ts`）**：内置浏览器（WebContentsView）只能真正渲染网页 / SVG / XML / 图片 —— md / txt / 代码 / json 进去只会显示裸文本，PDF 因未启用 Chromium 阅读器只会触发下载，目录更不是浏览器该干的事。判定复用 `@shared/localLinks.isBuiltinBrowserDocumentPath`（不另抄扩展名表），四路拦截：
+  - `loadTabUrl`：地址栏输入 / 新建 tab / 冻结重建统一在导航前判定，命中直接不导航；
+  - `will-navigate`：页面内 `<a href="file://…">`、`window.location`、把文件拖到 view 上的顶层导航一律 `preventDefault`（不覆盖页内锚点与程序化 `loadURL`）；
+  - `setWindowOpenHandler`：`window.open('file://…')` 在策略判定**之前**拒绝，既不新开内置 tab / 真实 popup，也不会落进 `open-external` 分支甩给系统浏览器（`windowOpenPolicy` 语义保持不变）；
+  - SSO 客窗（`popupGuests`）：递归开窗与客窗顶层导航同款闸门。
+  - 命中时把 tab 置错误态（`status='error'` + 正数哨兵 `errorCode` + 双语可读原因「内置浏览器仅支持网页 / SVG / XML / 图片，该文件请用系统浏览器或文件预览面板打开」）并经 `pushState` 推渲染层，面板进入错误占位；日志只记 `sessionId/tabId/扩展名`，绝不落完整路径。
+  - **测试**：`src/main/webbrowser/fileNavGuard.test.ts` 13 例（放行 html/htm/xhtml/svg/xml/图片；拦 md/txt/代码/json/未知扩展名/无扩展名目录/PDF；带 `?query` / `#fragment` 的 html 放行、带后缀的 md 拦下）。
+- **本地文件页应用滚动条同源（`applyLocalFileScrollbar`）**：`file:` 本地页在 `dom-ready` 逐文档注入 `@shared/appScrollbar` 真源样式（含页面明度自适应墨色），`cssOrigin:'user'` 保证作者自写滚动条样式优先；http(s) 站点不注入。详见 [04-98-subtle-scrollbars-parity.md](04-98-subtle-scrollbars-parity.md)。
+- **地址栏行为不变**：用户主动输入 `file://` 同样过闸，命中时给同一错误占位文案（不再是静默打开裸文本）。
+
 [→ 返回总览](../index.md)

@@ -3709,6 +3709,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     );
   }
 
+  // 文件引用预览仅 work 会话有意义（chat 会话底层是 scratch 临时目录，桌面
+  // FileChip 对非 work 会话同样静默无动作）；文件魔法贴、正文 Markdown 本地链接、
+  // 计划评审与赛马最终方案正文共用这一个闸口。
+  const canOpenFileRef = session?.chatMode === 'work' && !effectiveArchivedView ? openFileRefPreview : undefined;
+
   // 流项渲染口径统一收在 StreamItems（与赛马执行过程抽屉共用同一出口）：
   // 思考卡 / 活动窗 / 工具卡 / 审批提问行 / Markdown 气泡 / 回合统计行。
   const streamCtx: StreamRenderContext = {
@@ -3722,9 +3727,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     canUndo: !effectiveArchivedView && !busy && !undoing,
     onBusyUndoClick: () => showToast(t('undoBusyToast')),
     onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
-    // 文件魔法贴/FileChip 点击预览仅 work 会话有意义（chat 会话底层是 scratch
-    // 临时目录，桌面 FileChip 对非 work 会话同样静默无动作）。
-    onOpenFileRef: session?.chatMode === 'work' && !effectiveArchivedView ? openFileRefPreview : undefined,
+    onOpenFileRef: canOpenFileRef,
     onOpenSelection: openSelectionView,
     busy,
     userPreviews: (id) => previews[id] ?? userImages[id],
@@ -4186,7 +4189,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 separatorBottom={hasRace || showGoalPill || showLivePill || showChangesPill}
               />
             )}
-            {hasRace && <MobileRaceStatusPill sessionId={sessionId} />}
+            {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
             {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && hasRace} />}
@@ -5261,6 +5264,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             key={currentApproval.requestId}
             card={currentApproval}
             dock={Boolean(currentApproval.planReview || currentApproval.planDocument)}
+            onOpenFile={canOpenFileRef}
             onClose={() => setShowApproval(false)}
             onDone={() => {
               /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */

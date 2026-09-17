@@ -22,7 +22,9 @@ export interface LocalLinkTarget {
   line?: number;
   column?: number;
   endLine?: number;
-  /** 展示/复制用的原始引用（去掉协议后的 path + 行号后缀）。 */
+  /** URL 后缀（`#fragment` / `?query`，含分隔符）：浏览器打开时原样接回，锚点不丢。 */
+  suffix?: string;
+  /** 展示/复制用的原始引用（去掉协议后的 path + 行号/URL 后缀）。 */
   rawReference: string;
 }
 
@@ -54,6 +56,35 @@ function stripColonLocation(pathWithSuffix: string, target: LocalLinkTarget): st
   target.line = Number(m[2]);
   return m[1];
 }
+/**
+ * 剥离路径尾部的 URL 后缀：首个 `?` / `#` 起整段（含分隔符）。
+ * 只在「原样路径认不出扩展名」时才尝试（见 parseLocalFileHref），因此真叫
+ * `a#b.md` 的文件不会被误伤；Windows 文件名本就不允许 `?`。
+ */
+function stripUrlSuffix(path: string): { path: string; suffix: string } | null {
+  const at = path.search(/[?#]/);
+  if (at <= 0) return null;
+  const head = path.slice(0, at);
+  const suffix = path.slice(at);
+  return head && suffix ? { path: head, suffix } : null;
+}
+
+/** 取末段文件名（不含目录）。 */
+function pathFileName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? '';
+}
+
+/**
+ * 扩展名判定（浏览器入口用）：**原样基名优先**，认不出才忽略 `#fragment` / `?query`
+ * 再试一次 —— 这样 `index.html#install` 放行，而真叫 `note#1.html` 的文件也不误伤。
+ */
+function matchesDocRe(path: string, re: RegExp): boolean {
+  const file = pathFileName(path);
+  if (re.test(file)) return true;
+  const stripped = file.replace(/[?#].*$/, '');
+  return stripped !== file && re.test(stripped);
+}
+
 function normalizeWindowsLeadingSlash(path: string): string {
   return /^\/[A-Za-z]:[\\/]/.test(path) ? path.slice(1) : path;
 }
@@ -71,6 +102,9 @@ export function parseLocalFileHref(href: string): LocalLinkTarget | null {
   if (!decoded || WEB_URL_RE.test(decoded)) return null;
 
   let path = decoded.replace(/^file:\/+/i, '');
+  // 其它自定义协议（vscode://file/… 之类）不是本地文件引用：尾段带扩展名会让下面的
+  // 白名单误判成「文件」，这里按 scheme 直接否掉（`file:` 已在上一行剥掉）。
+  if (/^[a-z][a-z0-9+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return null;
   path = path.replace(/^file:/i, '');
   path = normalizeWindowsLeadingSlash(path);
   const target: LocalLinkTarget = { path: '', rawReference: decoded.replace(/^file:\/+/i, '') };
@@ -79,11 +113,22 @@ export function parseLocalFileHref(href: string): LocalLinkTarget | null {
   path = stripColonLocation(path, target);
   if (!path) return null;
 
-  const base = path.split(/[\\/]/).pop() ?? '';
+  // URL 后缀回退：`index.html#install` / `manual.pdf?page=3` 这类带锚点/查询的引用原样
+  // 过不了扩展名白名单；**原样基名认不出扩展名时**才剥后缀再试一次，因此真叫
+  // `note#1.md` 的文件不会被误伤（`?` 在 Windows 文件名里本就非法）。
+  if (!FILE_EXT_RE.test(pathFileName(path))) {
+    const stripped = stripUrlSuffix(path);
+    if (stripped && FILE_EXT_RE.test(pathFileName(stripped.path))) {
+      path = stripped.path;
+      target.suffix = stripped.suffix;
+    }
+  }
+
+  const base = pathFileName(path);
   if (base.length === 0 || base.length > 260 || !FILE_EXT_RE.test(base)) return null;
 
   target.path = path;
-  target.rawReference = path + formatLocation(target);
+  target.rawReference = path + (target.suffix ?? '') + formatLocation(target);
   return target;
 }
 /** path 是否落在 root 内（分隔符归一 + Windows 大小写不敏感）。 */
@@ -106,17 +151,48 @@ export function markdownUrlTransform(value: string): string {
   if (/^(?:javascript|vbscript|data):/i.test(compact)) return '';
   return value;
 }
+
+/**
+ * 「浏览器能当文档/资源渲染」的类型白名单 —— 本地文件链接浏览器入口的唯一闸门。
+ *
+ * 背景：浏览器入口（Alt+点击内置浏览器 / Ctrl+点击系统浏览器）过去对所有本地文件
+ * 开放，但 md / txt / 代码 / json 这类**纯文本**在浏览器里只会显示原始文本（md 连
+ * 渲染都没有），而普通点击的预览面板本来就是渲染态 —— 这段分流纯属误导。现在只有
+ * 浏览器真能渲染成文档/资源的类型才给浏览器入口，其余一律回落普通点击语义。
+ * 只看基名（目录里带点号不影响判定）。
+ */
+export const BROWSER_DOCUMENT_RE = /\.(html?|xhtml|svg|xml|pdf|png|jpe?g|gif|webp|bmp|avif|ico)$/i;
+
+/**
+ * 内置浏览器（Electron WebContentsView）能真正渲染的类型：网页 / SVG / XML / 图片。
+ * PDF 刻意不在其列 —— WCV 未启用 plugins，Chromium 的 PDF 阅读器不可用，导航过去
+ * 只会触发下载，交给系统默认浏览器才是对的。
+ */
+export const BUILTIN_BROWSER_DOCUMENT_RE = /\.(html?|xhtml|svg|xml|png|jpe?g|gif|webp|bmp|avif|ico)$/i;
+
+/** 系统默认浏览器能打开的本地文件（网页 / XML / PDF / 图片）。 */
+export function isBrowserDocumentPath(path: string): boolean {
+  return matchesDocRe(path, BROWSER_DOCUMENT_RE);
+}
+
+/** 内置浏览器能真正渲染的本地文件（网页 / SVG / XML / 图片；PDF 排除）。 */
+export function isBuiltinBrowserDocumentPath(path: string): boolean {
+  return matchesDocRe(path, BUILTIN_BROWSER_DOCUMENT_RE);
+}
+
 /**
  * 把本地绝对路径编码成 file:// URL，交给内置浏览器（file:// 归属 classifier
  * 靠它判定「工作区本地」）。Windows 盘符、UNC、POSIX 路径均覆盖。
  */
-export function fileUrlFromPath(path: string): string {
+export function fileUrlFromPath(path: string, suffix?: string): string {
   const s = path.replace(/\\/g, '/');
   let url: string;
   if (/^[A-Za-z]:/.test(s)) url = `file:///${s}`;
   else if (s.startsWith('//')) url = `file:${s}`;
   else if (s.startsWith('/')) url = `file://${s}`;
   else url = `file:///${s}`;
-  return encodeURI(url).replace(/#/g, '%23').replace(/\?/g, '%3F');
+  // 文件名里的 `#` / `?` 必须转义（它们是路径的一部分）；URL 后缀（fragment/query）
+  // 属于 URL 语法，单独原样拼回尾部，锚点才不丢。
+  return encodeURI(url).replace(/#/g, '%23').replace(/\?/g, '%3F') + (suffix ?? '');
 }
 

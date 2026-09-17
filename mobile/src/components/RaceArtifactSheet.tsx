@@ -7,7 +7,8 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { X } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
+import { MobileMdLink, type OpenLocalFile } from './MobileMdLink';
 
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
@@ -31,6 +32,7 @@ export default function RaceArtifactSheet({
   roleConfig,
   fallbackText,
   onClose,
+  onOpenFile,
 }: {
   raceId: string;
   kind: RemoteRaceArtifactKind | null;
@@ -39,6 +41,8 @@ export default function RaceArtifactSheet({
   /** 兜底正文（本地已有摘要时首帧呈现，避免网络在途或失败时空屏） */
   fallbackText?: string;
   onClose: () => void;
+  /** 产物正文里的本地文件链接出口（宿主会话文件预览）；未传则链接不外跳、不动作。 */
+  onOpenFile?: OpenLocalFile;
 }): JSX.Element {
   const t = useT();
   const lastKeyRef = useRef('');
@@ -121,10 +125,11 @@ export default function RaceArtifactSheet({
               <div className="md-body text-[12.5px] leading-relaxed">
                 <ReactMarkdown
                   remarkPlugins={defaultRemarkPlugins}
+                  urlTransform={markdownUrlTransform}
                   rehypePlugins={defaultRehypePlugins}
                   components={{
                     pre: StableMdPre,
-                    a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+                    a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
                   }}
                 >
                   {text}

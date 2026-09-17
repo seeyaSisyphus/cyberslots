@@ -109,9 +109,10 @@ export function composeWithFileChips(text: string, chips: readonly DraftFileChip
 }
 
 /** 文件路径扩展名白名单（对齐 FILE_ICONS + 常见文本类）——行内代码 chip
- *  判定用：宁可漏判也不把 `reasoning: true` 这类配置键误判成文件。 */
+ *  判定与本地文件链接解析共用：宁可漏判也不把 `reasoning: true` 这类配置键误判成
+ *  文件。pdf 随 FILE_ICONS 一并收录 —— 浏览器能直接渲染它，走系统默认浏览器打开。 */
 export const FILE_EXT_RE =
-  /\.(tsx?|jsx?|mjs|cjs|mts|cts|json|jsonc|md|markdown|css|scss|less|styl|vue|svelte|html?|xml|py|rs|go|java|kts?|c|h|cc|cpp|hpp|sh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|conf|cfg|svg|png|jpe?g|gif|webp|ico|txt|lock|sql)$/i;
+  /\.(tsx?|jsx?|mjs|cjs|mts|cts|json|jsonc|md|markdown|css|scss|less|styl|vue|svelte|html?|xml|py|rs|go|java|kts?|c|h|cc|cpp|hpp|sh|bash|ps1|bat|cmd|ya?ml|toml|ini|env|conf|cfg|svg|png|jpe?g|gif|webp|bmp|avif|ico|pdf|xhtml|txt|lock|sql)$/i;
 
 /** 行内代码 chip 的严格文件路径判定（桌面/手机 AI 正文共用单实现；
  *  允许空格剥行号前的纯路径、拒绝 URL、必须命中扩展名白名单）。 */

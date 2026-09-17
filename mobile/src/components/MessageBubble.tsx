@@ -1,7 +1,8 @@
 import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins } from './mdPlugins';
+import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
+import { MobileMdLink } from './MobileMdLink';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
@@ -737,13 +738,16 @@ function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: string;
         <div className="md-body">
           <ReactMarkdown
             remarkPlugins={defaultRemarkPlugins}
+            urlTransform={markdownUrlTransform}
             rehypePlugins={defaultRehypePlugins}
             components={{
               pre: StableMdPre,
               // 行内代码像文件路径 → 可点击 FileChip（桌面 MessageItem MdCode 同契约）；
               // 围栏块内由 MdInPreContext 排除，路径代码块保持源码渲染。
               code: (props) => <MdCodeChip {...props} onOpenFileRef={onOpenFileRef} />,
-              a: (props) => <a {...props} target="_blank" rel="noopener noreferrer" />,
+              // 本地文件链接 → 调用方打开文件预览面板（手机端无浏览器入口）；
+              // http(s) 与不认识的 href 保持默认锚点行为。
+              a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFileRef} />,
               img: (props) => (
                 <img
                   {...props}

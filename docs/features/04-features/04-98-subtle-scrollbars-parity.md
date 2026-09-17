@@ -22,4 +22,9 @@
   - 移动端 `npx tsc --noEmit -p mobile/tsconfig.json` 类型检查零错误；
   - 前端 53 个测试套件（337 个单元测试）全部 PASS。
 
-> [← 返回总览](../index.md)
+- **跨文档边界滚动条同源（2026-09-17，功能设计遗漏补齐）**：
+  - **根因**：主窗的 `::-webkit-scrollbar` 规则只作用于渲染层文档，**不跨文档边界继承** —— HTML 预览沙箱（桌面 `cs-preview://` 响应头 CSP 文档 / 手机 `srcdoc`）与内置浏览器打开的本地 `.html` 各自渲染 Chromium 默认粗边滚动条，与主程序视觉割裂（用户实拍反馈）。
+  - **唯一真源 `src/shared/appScrollbar.ts`**：输出与主程序逐字一致的规则（`width/height: 4px`、track / track-piece / corner 透明、button `display:none`、thumb `color-mix(in srgb, ink 14%|28%|42%, transparent)` + `border-radius: 9999px`），**红线：严禁输出 `scrollbar-width` / `scrollbar-color`**（Windows 上会让 Chromium 退回系统原生粗边滚动条）；滑块墨色由 `SCROLLBAR_INK_PROBE` 按页面画布明度自适应（html 背景 → body 背景 → `color-scheme` 推定三级判定，暗底亮墨 `#cecdc3` / 亮底暗墨 `#37352f`，探不到回落 `currentColor`），避免深色主题里打开白底页面滑块整条隐形。
+  - **预览侧注入（`src/shared/htmlPreview.ts`）**：预览文档注入真源 `<style>`，并由 runtime 探针把墨色写进 `--cs-scrollbar-ink`；注入点位于**作者样式之前**，作者自写的滚动条规则仍然优先（保真预览不被覆盖）；fragment 脚手架与 document 注入共用同一份。
+  - **内置浏览器侧注入（`WebBrowserService.applyLocalFileScrollbar`）**：仅对 `file:` 文档在 `dom-ready` 逐文档 `insertCSS(appScrollbarCss(ink), { cssOrigin: 'user' })`（user normal 级低于 author → 作者样式优先），http(s) 站点一律不注入；注入失败只记 `web.scrollbar` warn，不阻断导航。
+  - **测试**：`src/shared/appScrollbar.test.ts` 14 例（形状 / 三态透明度阶梯 / 禁用标准属性 / 墨色白名单防注入 / 明度探测判定顺序 / file: 闸门），`src/shared/htmlPreview.test.ts` 增加 3 例断言注入存在且作者样式在后。> [← 返回总览](../index.md)
