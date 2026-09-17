@@ -396,7 +396,7 @@
       transform: translateX(-50%) translateY(0);
     }
 
-    /* ---------- 「打开外部应用」确认模态（openExternal 自绘闸；主窗 React 版同款四键） ---------- */
+    /* ---------- 网页权限确认模态（统一自绘闸；主窗 React 版同款四键） ---------- */
     #ext-overlay {
       position: fixed;
       inset: 0;
@@ -656,7 +656,7 @@
     </button>
   </div>
   <div id="hint" role="status"></div>
-  <!-- 「打开外部应用」确认模态（openExternal 自绘闸；showExternalAsk 按 ask 填充后挂 .show） -->
+  <!-- 网页权限确认模态（统一自绘闸；showPermissionAsk 按 ask 类型填充后挂 .show） -->
   <div id="ext-overlay">
     <div id="ext-card">
       <div class="ext-head">
@@ -676,7 +676,7 @@
         </button>
       </div>
       <div class="ext-body">
-        <div class="ext-row">
+        <div class="ext-row" id="ext-row-app">
           <span class="ext-label" id="ext-l-app"></span>
           <span class="ext-value ext-app" id="ext-app"></span>
         </div>
@@ -684,9 +684,13 @@
           <span class="ext-label" id="ext-l-from"></span>
           <span class="ext-value" id="ext-origin"></span>
         </div>
-        <div class="ext-row">
+        <div class="ext-row" id="ext-row-url">
           <span class="ext-label" id="ext-l-link"></span>
           <span class="ext-value ext-url" id="ext-url"></span>
+        </div>
+        <div class="ext-row" id="ext-row-perm" style="display:none">
+          <span class="ext-label" id="ext-l-perm"></span>
+          <span class="ext-value ext-url" id="ext-perm"></span>
         </div>
         <div class="ext-hint" id="ext-hint"></div>
       </div>
@@ -694,8 +698,8 @@
         <button id="ext-always-deny" class="ext-faint" type="button"></button>
         <span class="ext-spacer"></span>
         <button id="ext-deny" class="ext-btn" type="button"></button>
-        <button id="ext-always-open" class="ext-btn" type="button"></button>
-        <button id="ext-open" class="ext-primary" type="button"></button>
+        <button id="ext-always-allow" class="ext-btn" type="button"></button>
+        <button id="ext-allow" class="ext-primary" type="button"></button>
       </div>
     </div>
   </div>

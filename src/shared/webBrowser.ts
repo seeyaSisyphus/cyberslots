@@ -525,19 +525,28 @@ export interface WebPasswordSaveAsk {
 /** 渲染层答复（webPasswordSaveAnswer）：保存 / 永不保存此站（进黑名单）/ 取消。 */
 export type WebPasswordSaveDecision = 'save' | 'never' | 'cancel';
 
-/** 外部应用拉起确认请求（main → renderer 事件；appName 为注册表尽力解析，可空）。 */
-export interface WebExternalOpenAsk {
+/**
+ * 网页权限确认请求（main → renderer 事件，统一自绘闸）。
+ * 覆盖 geolocation/notifications/media/pointerLock/fullscreen/openExternal 及未来未知类型；
+ * openExternal 额外携带协议/应用名/链接（appName 为注册表尽力解析，可空）。
+ */
+export interface WebPermissionAsk {
   requestId: string;
   /** WebGroup 所属会话；弹出窗（popup.html）按此过滤是否归自己展示。 */
   sessionId: string;
   /** 发起页面 origin。 */
   origin: string;
-  /** 协议名（'zoommtg'，不带冒号）。 */
-  scheme: string;
-  appName: string | null;
-  /** 完整 externalURL，仅供界面截断展示——可能携带 SSO token，绝不进日志。 */
-  url: string;
+  /** 权限类型原始名（'geolocation' | 'media' | 'openExternal' | 未来新类型）。 */
+  permission: string;
+  /** media 细分（details.mediaTypes：'audio'/'video'），其余类型缺省。 */
+  mediaTypes?: string[];
+  /** openExternal 专属：协议名（'zoommtg'，不带冒号；解析失败缺省）。 */
+  scheme?: string;
+  /** openExternal 专属：注册表友好名（尽力解析，可空）。 */
+  appName?: string | null;
+  /** openExternal 专属：完整 externalURL，仅供界面截断展示——可能携带 SSO token，绝不进日志。 */
+  url?: string;
 }
 
-/** 渲染层答复（webExternalOpenAnswer）：open/deny = 仅本次；always-* = 记忆（本对话 × 该协议）。 */
-export type WebExternalOpenDecision = 'open' | 'deny' | 'always-open' | 'always-deny';
+/** 渲染层答复（webPermissionAnswer）：allow/deny = 仅本次；always-* = 记忆（本对话 × 权限类型；openExternal 为 本对话 × 协议）。 */
+export type WebPermissionDecision = 'allow' | 'deny' | 'always-allow' | 'always-deny';

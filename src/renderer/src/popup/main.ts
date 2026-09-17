@@ -3,7 +3,7 @@
  * 参数经 query string 下发：sessionId / lang（zh|en）/ theme（dark|light|white）。
  * 通信全部走 preload 暴露的 window.cyberslots.* API（仅置顶 pin 新增 webPopupPin IPC）。
  */
-import type { WebExternalOpenAsk, WebExternalOpenDecision, WebViewState } from '@shared/webBrowser';
+import type { WebPermissionAsk, WebPermissionDecision, WebViewState } from '@shared/webBrowser';
 import { escapeHtml } from '@shared/text';
 
 const query = new URLSearchParams(location.search);
@@ -44,10 +44,21 @@ const I18N = {
     extFrom: '来源页面',
     extLink: '链接',
     extOpen: '打开',
-    extDeny: '拒绝',
-    extAlwaysOpen: '本对话一律打开',
-    extAlwaysDeny: '本对话一律拒绝',
     extRemember: '「一律」按 {scheme} 协议记住，仅本对话内生效',
+    permAllow: '允许',
+    permDeny: '拒绝',
+    permAlwaysAllow: '本对话一律允许',
+    permAlwaysDeny: '本对话一律拒绝',
+    permRememberType: '「一律」按此权限类型记住，仅本对话内生效',
+    permPerm: '权限',
+    permTitleGeolocation: '想要获取你的位置信息',
+    permTitleNotifications: '想要发送通知',
+    permTitleMediaAudio: '想要使用你的麦克风',
+    permTitleMediaVideo: '想要使用你的摄像头',
+    permTitleMediaBoth: '想要使用你的摄像头和麦克风',
+    permTitlePointerLock: '想要锁定你的鼠标指针',
+    permTitleFullscreen: '想要进入全屏',
+    permTitleUnknown: '想要请求权限',
   },
   en: {
     back: 'Back',
@@ -79,10 +90,21 @@ const I18N = {
     extFrom: 'From page',
     extLink: 'Link',
     extOpen: 'Open',
-    extDeny: 'Deny',
-    extAlwaysOpen: 'Always open in this chat',
-    extAlwaysDeny: 'Always deny in this chat',
     extRemember: '"Always" choices are remembered for {scheme} in this chat only',
+    permAllow: 'Allow',
+    permDeny: 'Deny',
+    permAlwaysAllow: 'Always allow in this chat',
+    permAlwaysDeny: 'Always deny in this chat',
+    permRememberType: '"Always" choices are remembered for this permission in this chat only',
+    permPerm: 'Permission',
+    permTitleGeolocation: 'This page wants to know your location',
+    permTitleNotifications: 'This page wants to send notifications',
+    permTitleMediaAudio: 'This page wants to use your microphone',
+    permTitleMediaVideo: 'This page wants to use your camera',
+    permTitleMediaBoth: 'This page wants to use your camera and microphone',
+    permTitlePointerLock: 'This page wants to lock the pointer',
+    permTitleFullscreen: 'This page wants to enter fullscreen',
+    permTitleUnknown: 'This page requests a permission',
   },
 } as const;
 const t = I18N[lang];
@@ -285,63 +307,105 @@ window.cyberslots.onWebTheme((mode) => {
 // 首帧：推送可能先于页面加载完成，主动拉一次当前态
 void window.cyberslots.webGetState(sessionId).then(applyState);
 
-// ---------- 「打开外部应用」确认模态（openExternal 自绘闸；主窗 React 版同款四键） ----------
+// ---------- 网页权限确认模态（统一自绘闸；主窗 React 版同款四键） ----------
 const extOverlay = el<HTMLDivElement>('ext-overlay');
+const extTitle = el<HTMLSpanElement>('ext-title');
 const extApp = el<HTMLSpanElement>('ext-app');
 const extOrigin = el<HTMLSpanElement>('ext-origin');
+const extRowApp = el<HTMLDivElement>('ext-row-app');
 const extRowOrigin = el<HTMLDivElement>('ext-row-origin');
+const extRowUrl = el<HTMLDivElement>('ext-row-url');
+const extRowPerm = el<HTMLDivElement>('ext-row-perm');
+const extPerm = el<HTMLSpanElement>('ext-perm');
 const extUrl = el<HTMLSpanElement>('ext-url');
 const extHint = el<HTMLDivElement>('ext-hint');
+const extAllow = el<HTMLButtonElement>('ext-allow');
 
-el<HTMLSpanElement>('ext-title').textContent = t.extTitle;
 el<HTMLSpanElement>('ext-l-app').textContent = t.extApp;
 el<HTMLSpanElement>('ext-l-from').textContent = t.extFrom;
 el<HTMLSpanElement>('ext-l-link').textContent = t.extLink;
-el<HTMLButtonElement>('ext-open').textContent = t.extOpen;
-el<HTMLButtonElement>('ext-deny').textContent = t.extDeny;
-el<HTMLButtonElement>('ext-always-open').textContent = t.extAlwaysOpen;
-el<HTMLButtonElement>('ext-always-deny').textContent = t.extAlwaysDeny;
+el<HTMLSpanElement>('ext-l-perm').textContent = t.permPerm;
+el<HTMLButtonElement>('ext-deny').textContent = t.permDeny;
+el<HTMLButtonElement>('ext-always-allow').textContent = t.permAlwaysAllow;
+el<HTMLButtonElement>('ext-always-deny').textContent = t.permAlwaysDeny;
+
+const PERM_TITLES: Record<string, string> = {
+  geolocation: t.permTitleGeolocation,
+  notifications: t.permTitleNotifications,
+  pointerLock: t.permTitlePointerLock,
+  fullscreen: t.permTitleFullscreen,
+};
+
+function permTitleOf(ask: WebPermissionAsk): string {
+  if (ask.permission === 'openExternal') return t.extTitle;
+  if (ask.permission === 'media') {
+    const hasVideo = ask.mediaTypes?.includes('video') === true;
+    const hasAudio = ask.mediaTypes?.includes('audio') === true;
+    return hasVideo ? (hasAudio ? t.permTitleMediaBoth : t.permTitleMediaVideo) : t.permTitleMediaAudio;
+  }
+  return PERM_TITLES[ask.permission] ?? t.permTitleUnknown;
+}
 
 let extRequestId: string | null = null;
 
-function showExternalAsk(ask: WebExternalOpenAsk): void {
+function showPermissionAsk(ask: WebPermissionAsk): void {
   extRequestId = ask.requestId;
-  extApp.textContent = ask.appName ? `${ask.appName}（${ask.scheme}://）` : `${ask.scheme}://`;
+  const isExternal = ask.permission === 'openExternal';
+  extTitle.textContent = permTitleOf(ask);
+  extAllow.textContent = isExternal ? t.extOpen : t.permAllow;
+  // 应用/链接行仅 openExternal 展示；未知类型附权限原始名行
+  extRowApp.style.display = isExternal ? '' : 'none';
+  if (isExternal) {
+    extApp.textContent = ask.appName
+      ? `${ask.appName}${ask.scheme ? `（${ask.scheme}://）` : ''}`
+      : (ask.scheme ? `${ask.scheme}://` : (ask.url ?? ''));
+  }
+  extRowUrl.style.display = isExternal && ask.url ? '' : 'none';
+  if (isExternal && ask.url) {
+    extUrl.textContent = ask.url;
+    extUrl.title = ask.url;
+  }
   extRowOrigin.style.display = ask.origin ? '' : 'none';
   extOrigin.textContent = ask.origin;
-  extUrl.textContent = ask.url;
-  extUrl.title = ask.url;
-  extHint.textContent = t.extRemember.replace('{scheme}', `${ask.scheme}://`);
+  const known = ask.permission in PERM_TITLES || isExternal || ask.permission === 'media';
+  extRowPerm.style.display = known ? 'none' : '';
+  if (!known) {
+    extPerm.textContent = ask.permission;
+    extPerm.title = ask.permission;
+  }
+  extHint.textContent = isExternal && ask.scheme
+    ? t.extRemember.replace('{scheme}', `${ask.scheme}://`)
+    : t.permRememberType;
   extOverlay.classList.add('show');
 }
 
-function hideExternalAsk(): void {
+function hidePermissionAsk(): void {
   extRequestId = null;
   extOverlay.classList.remove('show');
 }
 
-function answerExternal(decision: WebExternalOpenDecision): void {
+function answerPermission(decision: WebPermissionDecision): void {
   const id = extRequestId;
   if (!id) return;
-  hideExternalAsk();
-  void window.cyberslots.webExternalOpenAnswer(id, decision).catch(() => undefined);
+  hidePermissionAsk();
+  void window.cyberslots.webPermissionAnswer(id, decision).catch(() => undefined);
 }
 
-el<HTMLButtonElement>('ext-open').addEventListener('click', () => answerExternal('open'));
-el<HTMLButtonElement>('ext-deny').addEventListener('click', () => answerExternal('deny'));
-el<HTMLButtonElement>('ext-always-open').addEventListener('click', () => answerExternal('always-open'));
-el<HTMLButtonElement>('ext-always-deny').addEventListener('click', () => answerExternal('always-deny'));
+extAllow.addEventListener('click', () => answerPermission('allow'));
+el<HTMLButtonElement>('ext-deny').addEventListener('click', () => answerPermission('deny'));
+el<HTMLButtonElement>('ext-always-allow').addEventListener('click', () => answerPermission('always-allow'));
+el<HTMLButtonElement>('ext-always-deny').addEventListener('click', () => answerPermission('always-deny'));
 // 无输入框——X / 遮罩 / Esc 均按「拒绝（仅本次）」安全兑现。
-el<HTMLButtonElement>('ext-x').addEventListener('click', () => answerExternal('deny'));
+el<HTMLButtonElement>('ext-x').addEventListener('click', () => answerPermission('deny'));
 extOverlay.addEventListener('click', (e) => {
-  if (e.target === extOverlay) answerExternal('deny');
+  if (e.target === extOverlay) answerPermission('deny');
 });
 window.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && extRequestId) answerExternal('deny');
+  if (e.key === 'Escape' && extRequestId) answerPermission('deny');
 });
 
-// openExternal 确认推送：null = 主进程已了结收弹窗；按 sessionId 过滤归属。
-window.cyberslots.onWebExternalOpenAsk((ask) => {
-  if (!ask) { hideExternalAsk(); return; }
-  if (ask.sessionId === sessionId) showExternalAsk(ask);
+// 权限确认推送：null = 主进程已了结收弹窗；按 sessionId 过滤归属。
+window.cyberslots.onWebPermissionAsk((ask) => {
+  if (!ask) { hidePermissionAsk(); return; }
+  if (ask.sessionId === sessionId) showPermissionAsk(ask);
 });

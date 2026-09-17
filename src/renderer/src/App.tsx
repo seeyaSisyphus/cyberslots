@@ -22,7 +22,7 @@ import AntigravityAccountDialog from './components/AntigravityAccountDialog';
 import GlobalSearchDialog from './components/GlobalSearchDialog';
 import TrustDialog from './components/TrustDialog';
 import WebPasswordSaveDialog from './components/WebPasswordSaveDialog';
-import WebExternalOpenDialog from './components/WebExternalOpenDialog';
+import WebPermissionDialog from './components/WebPermissionDialog';
 import WebSendConfirmDialog from './components/WebSendConfirmDialog';
 import WebAcceptCompareDialog from './components/WebAcceptCompareDialog';
 import WebExternalAnnotateDialog from './components/WebExternalAnnotateDialog';
@@ -143,14 +143,11 @@ export default function App(): JSX.Element {
   // 数字键审批应答 / 打字即聚焦）统一走 shortcuts.ts；下方是既有 Ctrl 系。
   useEffect(() => installGlobalShortcuts(), []);
 
-  // 托盘「新建会话」与 Ctrl+N 同一行为：关闭赛马视图/总控台并回到新建会话页。
+  // 托盘「新建会话」与 Ctrl+N 同一行为：走统一导航出口 —— 退出赛马视图/总控台、
+  // 关闭设置页等覆盖层，回到新建会话页（openNewSession）。
   useEffect(() => {
     const goNewSession = (): void => {
-      const raceStore = useRaceStore.getState();
-      const prevSessionId = useChatStore.getState().activeSessionId;
-      if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
-      raceStore.closeRace();
-      useChatStore.setState({ activeSessionId: null, dashboardOpen: false, sidebarSearchOpen: false });
+      useChatStore.getState().openNewSession();
     };
     return window.cyberslots.onAppNewChat(goNewSession);
   }, []);
@@ -182,17 +179,13 @@ export default function App(): JSX.Element {
         void useChatStore.getState().openDashboard();
       } else if (key === 'n') {
         e.preventDefault();
-        const raceStore = useRaceStore.getState();
-        const prevSessionId = useChatStore.getState().activeSessionId;
-        if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
-        raceStore.closeRace();
-        useChatStore.setState({ activeSessionId: null, dashboardOpen: false });
+        useChatStore.getState().openNewSession();
       } else if (key === '`') {
         e.preventDefault();
         useChatStore.getState().toggleSidebar();
       } else if (key === ',') {
         e.preventDefault();
-        useChatStore.setState({ settingsOpen: true });
+        useChatStore.getState().openSettings();
       } else if (key === 'f') {
         e.preventDefault();
         useChatStore.setState({ sidebarSearchOpen: !useChatStore.getState().sidebarSearchOpen });
@@ -339,7 +332,7 @@ export default function App(): JSX.Element {
       <AntigravityAccountDialog />
       <TrustDialog />
       {passwordAskPopped && <WebPasswordSaveDialog anchor="global" />}
-      <WebExternalOpenDialog />
+      <WebPermissionDialog />
       <WebSendConfirmDialog />
       <WebAcceptCompareDialog />
       <WebExternalAnnotateDialog />
