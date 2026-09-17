@@ -15,22 +15,26 @@ export interface SubagentCapability {
   scope?: SubagentScope;
   /** 生效边界：process=会话进程重启 / session=新会话 / server=共享 server 重启。 */
   restartScope?: SubagentRestartScope;
-  /** true = 无需重启引擎进程；缺省 = 回合边界重启或新会话生效。 */
+  /** true = 回合边界热下发，无需挂起引擎进程（claude 的 initialize.agents）。
+   *  缺省 = 改动要靠「挂起/重启引擎」生效，必须等该引擎空闲，
+   *  空闲时立即挂起（下次发送懒唤醒并原生续接），忙碌则排队。 */
   hotApply?: boolean;
   /** 存在即压过逐角色配置的全局 env 覆盖（claude: CLAUDE_CODE_SUBAGENT_MODEL）。 */
   globalOverrideEnv?: string;
 }
 
 export const SUBAGENT_CAPABILITIES: Partial<Record<EngineId, SubagentCapability>> = {
-  claude: { level: 'per-role', scope: 'session', restartScope: 'process', globalOverrideEnv: 'CLAUDE_CODE_SUBAGENT_MODEL' },
+  claude: { level: 'per-role', scope: 'session', restartScope: 'process', hotApply: true, globalOverrideEnv: 'CLAUDE_CODE_SUBAGENT_MODEL' },
   opencode: { level: 'per-role', scope: 'global', restartScope: 'server' },
   codex: { level: 'per-role', scope: 'session', restartScope: 'session' },
   omp: { level: 'per-role', scope: 'session', restartScope: 'process' },
   kimi: { level: 'unified', scope: 'global', restartScope: 'server' },
 };
 
-export function subagentCapability(engine: EngineId | undefined): SubagentCapability | undefined {
-  return engine ? SUBAGENT_CAPABILITIES[engine] : undefined;
+/** 引擎子代理能力查表。engine 放宽为 string：移动端 EngineId 是 string 别名
+ *  （跨进程协议值不做类型收窄），未知引擎返回 undefined。 */
+export function subagentCapability(engine: string | undefined): SubagentCapability | undefined {
+  return engine ? (SUBAGENT_CAPABILITIES as Record<string, SubagentCapability | undefined>)[engine] : undefined;
 }
 
 /** Claude 子代理模型合法槽位：主模型选择器的 'default' 不适用于 AgentDefinition。 */

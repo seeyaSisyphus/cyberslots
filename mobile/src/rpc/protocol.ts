@@ -459,6 +459,18 @@ export interface RemoteSubagentEvent {
   detail?: string;
 }
 
+/** 子代理角色（桌面 SubagentRole 同构）：手机端只编辑 model，其余字段原样回传不丢。 */
+export interface SubagentRole {
+  slug: string;
+  displayName: string;
+  icon?: string;
+  description: string;
+  prompt: string;
+  tools?: string[];
+  /** 'inherit' = 不覆盖（引擎自身解析）。 */
+  model: string;
+}
+
 /** 子代理过程流条目（桌面 SubagentTranscriptEntry 同构投影，字段已按远端上限截断）。 */
 export interface RemoteTranscriptEntry {
   seq: number;
@@ -652,8 +664,14 @@ export interface SessionRuntimeView {
   capabilities?: SessionCapabilities;
   kimiChannel?: 'kap' | 'acp';
   usage?: { used: number; size: number };
-  /** 引擎原生 Goal 状态（null/缺省 = 无活跃 goal）。 */
+  /** 引擎原生 Goal 状态投影（null/缺省 = 无活跃 goal）。 */
   goal?: RemoteGoalView | null;
+  /** 本会话子代理模型（会话级覆盖 ⊕ 全局角色表，inherit 已折叠为 model 缺省）。 */
+  subagents?: {
+    rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;
+    overrides?: Record<string, string>;
+    appliesOnSuspend?: boolean;
+  };
 }
 
 export type RemoteRaceStage =
@@ -1114,6 +1132,8 @@ export interface PublicSettings {
   autoCompactRatio: number;
   engineTurnTimeoutMin: number;
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
+  /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
+  subagentRoles?: Partial<Record<EngineId, SubagentRole[]>>;
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
   /** 手机端首选主题（dark | light | system）。 */

@@ -35,6 +35,7 @@ import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
+import { changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
 import { fetchOmpCatalogCached } from './engine/omp/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
@@ -302,9 +303,19 @@ export function registerIpc(
   setPricingExcluded(settings.get().pricingExcluded);
   handle(IPC.visionTest, () => vision.testConnection());
   handle(IPC.settingsSet, (_e, patch: Partial<AppSettings>) => {
+    const before = settings.get();
     const next = settings.set(patch);
     setMainLang(next.language); // 主进程文案（错误/通知/权限选项）随界面语言即时切换
-      if (patch.subagentRoles !== undefined) sessions.refreshSubagentRoles();
+    // 子代理角色表：只对**内容真的变了**的引擎入队待生效（桌面整表回传、手机全量表
+    // 都不该把没改的引擎白挂起一次，共享 server 更不该被无谓重启）。
+    if (patch.subagentRoles !== undefined) {
+      sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
+    }
+    // kimi 统一子代理模型是 host 级（server 换代重启才生效）：这里显式请求落地——
+    // host 内的指纹自动换代已被移除（那会打断在途回合），少了这一步改设置永不生效。
+    if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
+      sessions.requestSubagentApply('kimi');
+    }
 
     if (patch.userPricing !== undefined) setUserPricing(next.userPricing);
     if (patch.pricingExcluded !== undefined) setPricingExcluded(next.pricingExcluded);

@@ -13,6 +13,10 @@ import { Sheet } from './Sheet';
 import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
 import { effortLabel, fmtTokens } from '@shared/format';
+import { builtinRoleInheritAlias } from '@shared/subagentPresets';
+import { isValidSubagentModel } from '@shared/subagentCapabilities';
+// 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
+import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
 
 /** ContextRing — 上下文占用圆环（桌面 Composer 同款视觉）：环色随占比
  *  ink-faint→warn→err；点按弹信息卡（百分比大字 + 分段进度条 + 已用/剩余/窗口），
@@ -525,7 +529,7 @@ export function ModelEffortPicker({
   const t = useT();
   const setRuntime = useRemoteStore((s) => s.setRuntime);
   const [sheetOpen, setSheetOpen] = useState(false);
-  const [view, setView] = useState<'dashboard' | 'models'>('dashboard');
+  const [view, setView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [query, setQuery] = useState('');
 
   useEffect(() => {
@@ -558,8 +562,32 @@ export function ModelEffortPicker({
   const effortIndex = followDefaultEffort ? 0 : effortAvailable.indexOf(currentEffort);
   const effortName = followDefaultEffort ? t('langAuto') : effortLabel(currentEffort);
 
+  // 子代理：行来自 runtime 投影（服务端已折叠 inherit），全局作用域只能读。
+  const subagentRows = runtime.subagents?.rows ?? [];
+  const hasSubagents = subagentRows.length > 0;
+  const subagentsGlobal = subagentRows.length > 0 && runtime.subagents?.overrides === undefined;
+  /** 摘要与桌面同口径（N/M = 已指定模型的角色数 / 角色总数），不另造措辞。 */
+  const subagentSummary = `${subagentRows.filter((r) => r.model).length}/${subagentRows.length}`;
+  /** 引擎显示名（全局作用域文案里点名用）；未知引擎回落协议原值。 */
+  const engineLabel = engine ? (ENGINE_LABELS as Record<string, string | undefined>)[engine] ?? engine : '';
+  /** 角色候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
+   *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝。判定单一真源在
+   *  @shared/subagentCapabilities，与桌面 Composer / SettingsSubagents 同口径。 */
+  const subagentModels = availableModels.filter(
+    (m) => m !== 'default' && isValidSubagentModel(engine as SharedEngineId | undefined, m),
+  );
+
+  /** 「不覆盖」的真实含义：omp 的 scout/sonic 走 @smol、reviewer 走 @slow，与
+   *  task/其余角色按当前主模型解不同 —— 别名语义与桌面同源（@shared），
+   *  这正是「切主模型后子代理仍用旧模型」在 UI 上的解释入口。 */
+  const inheritLabel = (slug: string): string => {
+    const alias = builtinRoleInheritAlias(engine, slug);
+    return alias ? t('subagentInheritUsesRole', { role: alias }) : t('subagentFollowMain');
+  };
+
   const groups = groupModels(availableModels);
   const q = query.trim().toLowerCase();
+
   const filteredGroups = q
     ? groups
         .map((g) => ({
@@ -598,6 +626,16 @@ export function ModelEffortPicker({
     setView('dashboard');
     void client
       .call('session.setModel', { sessionId, modelId: id }, 60_000)
+      .then(() => onToast(t('success')))
+      .catch(() => onToast(t('failed')));
+  };
+
+  /** 会话级子代理覆盖：'inherit' 是显式「不覆盖」真值（服务端按此清除该 slug），
+   *  与不配置区分 —— 后者由行/全局表决定。 */
+  const handlePickSubagent = (slug: string, model: string): void => {
+    haptics.impact('light');
+    void client
+      .call('session.setSubagentModel', { sessionId, slug, model }, 60_000)
       .then(() => onToast(t('success')))
       .catch(() => onToast(t('failed')));
   };
@@ -718,8 +756,27 @@ export function ModelEffortPicker({
                   </div>
                 </div>
               )}
+
+              {/* 3. 子代理模型入口（引擎有逐角色能力时才出现） */}
+              {hasSubagents && (
+                <div
+                  onClick={() => {
+                    haptics.impact('light');
+                    setView('subagents');
+                  }}
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2 transition active:bg-bg-hover"
+                >
+                  <span className="text-[11.5px] font-medium text-ink-faint">{t('subagentModels')}</span>
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <span className="truncate text-[12.5px] font-medium text-ink">
+                      {subagentSummary}
+                    </span>
+                    <ChevronRight size={15} className="shrink-0 text-ink-faint" />
+                  </span>
+                </div>
+              )}
             </div>
-          ) : (
+          ) : view === 'models' ? (
             <div className="flex flex-col -mx-2">
               {/* 返回与搜索行 */}
               <div className="mb-2 flex items-center justify-between gap-2 px-2">
@@ -780,6 +837,78 @@ export function ModelEffortPicker({
                   </div>
                 ))}
               </div>
+            </div>
+          ) : (
+            <div className="flex flex-col -mx-2">
+              {/* 二级导航头（与模型视图同构：返回 + 标题） */}
+              <div className="mb-2 flex items-center gap-2 px-2">
+                <button
+                  onClick={() => setView('dashboard')}
+                  className="flex items-center gap-1 text-[12px] font-medium text-accent active:opacity-75"
+                >
+                  <ChevronLeft size={16} />
+                  <span>{t('back')}</span>
+                </button>
+                <span className="text-[12px] font-semibold text-ink-faint">{t('subagentModels')}</span>
+              </div>
+
+              <div className="px-3 pb-1 text-[11px] leading-relaxed text-ink-faint">
+                {subagentsGlobal
+                  ? t('subagentGlobalScopeHint', { engine: engineLabel })
+                  : t('subagentHint', { follow: t('engineDefaultFollow') })}
+              </div>
+
+              {/* 引擎级作用域（opencode/kimi）：只读展示本会话实际生效值，改动的家
+                  在设置页 —— 与桌面「去引擎设置修改」同一引导，不做本地可编辑假象。 */}
+              {subagentsGlobal ? (
+                <div className="divide-y divide-line/40">
+                  {subagentRows.map((r) => (
+                    <div key={r.slug} className="flex items-center justify-between gap-3 px-2.5 py-2.5">
+                      <span className="min-w-0 truncate text-[12.5px] text-ink">{r.displayName}</span>
+                      <span className="shrink-0 text-[11.5px] text-ink-faint">
+                        {r.model ? modelDisplayLabel(undefined, r.model) : inheritLabel(r.slug)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="divide-y divide-line/40">
+                  {subagentRows.map((r) => (
+                    <div key={r.slug} className="px-2.5 py-2">
+                      <div className="mb-1 text-[12.5px] text-ink">{r.displayName}</div>
+                      <MobileSelect
+                        title={r.displayName}
+                        value={r.model ?? 'inherit'}
+                        options={[
+                          { value: 'inherit', label: inheritLabel(r.slug) },
+                          ...subagentModels.map((m) => ({ value: m, label: modelDisplayLabel(undefined, m) })),
+                        ]}
+                        onChange={(m) => handlePickSubagent(r.slug, m)}
+                        variant="ghost"
+                        className="w-full"
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 生效时机提示（codex/omp 需引擎挂起才换下一回合角色模型） */}
+              {!subagentsGlobal && runtime.subagents?.appliesOnSuspend && (
+                <div className="px-3 pt-2 text-[11px] leading-relaxed text-warn">
+                  {t('subagentSuspendHint')}
+                </div>
+              )}
+              {subagentsGlobal && engine && (
+                <button
+                  onClick={() => {
+                    haptics.impact('light');
+                    location.hash = `#settings?engine=${encodeURIComponent(engine)}`;
+                  }}
+                  className="mx-3 mt-2 self-start rounded-full bg-bg-active px-3 py-1.5 text-[11.5px] font-medium text-accent active:scale-95"
+                >
+                  {t('subagentGoEngineSettings')}
+                </button>
+              )}
             </div>
           )}
         </div>

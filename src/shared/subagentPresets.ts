@@ -57,20 +57,82 @@ export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> =
     { slug: 'general', displayName: 'general', description: 'opencode 内置通用子代理。', prompt: '', model: 'inherit' },
     { slug: 'explore', displayName: 'explore', icon: '🔍', description: 'opencode 内置代码库探索者。', prompt: '', model: 'inherit' },
   ],
+  // omp 18.x 实际内建 5 个角色（EMBEDDED_AGENT_DEFS）。早先的 librarian /
+  // designer 已被上游移除（omp CHANGELOG「Removed the librarian agent」/
+  // 「Removed the bundled designer subagent」），列出只会得到永不生效的死配置。
   omp: [
     { slug: 'scout', displayName: 'Scout', icon: '🔍', description: 'omp 内置快速侦察代理。', prompt: '', model: 'inherit' },
     { slug: 'sonic', displayName: 'Sonic', icon: '⚡', description: 'omp 内置极速代理。', prompt: '', model: 'inherit' },
     { slug: 'task', displayName: 'Task', icon: '🛠', description: 'omp 内置任务执行代理。', prompt: '', model: 'inherit' },
-    { slug: 'librarian', displayName: 'Librarian', icon: '📚', description: 'omp 内置知识库代理。', prompt: '', model: 'inherit' },
     { slug: 'reviewer', displayName: 'Reviewer', icon: '👁', description: 'omp 内置代码审查代理。', prompt: '', model: 'inherit' },
     { slug: 'security-reviewer', displayName: 'Security Reviewer', icon: '🛡', description: 'omp 内置安全审查代理。', prompt: '', model: 'inherit' },
-    { slug: 'designer', displayName: 'Designer', icon: '🎨', description: 'omp 内置设计代理。', prompt: '', model: 'inherit' },
   ],
 };
 
-/** 内置角色 ⊕ 用户已保存的角色（模型覆盖优先取保存值）；自定义角色追加在后。 */
-export function mergedSubagentRoles(engine: EngineId | undefined, stored: SubagentRole[] | undefined): SubagentRole[] {
-  const builtins = engine ? (BUILTIN_SUBAGENT_ROLES[engine] ?? []) : [];
+/** 内置角色「不覆盖」时引擎实际用哪个模型（只记与当前主模型**不一致**的）。
+ *
+ *  omp 的 agent frontmatter 用角色别名而非会话模型：scout/sonic = `@smol`、
+ *  reviewer = `@slow`，二者经 `settings.modelRoles` 展开（未配置 smol/slow 时
+ *  回落 `modelRoles.default`，即**引擎启动时**的主模型），因此运行时切换主模型
+ *  **不会**改变这些子代理的模型 —— 与 task（`@task`，真跟随当前主模型）和
+ *  security-reviewer（无 frontmatter，回落当前主模型）语义不同。
+ *  见 packages/coding-agent/src/config/model-resolver.ts
+ *  `shouldInheritDefaultBeforePriority` 与 prompts/agents/*.md frontmatter。
+ *  读法：`BUILTIN_ROLE_INHERIT_PATTERN[engine]?.[slug]`。 */
+export const BUILTIN_ROLE_INHERIT_PATTERN: Partial<Record<EngineId, Record<string, string>>> = {
+  omp: {
+    scout: '@smol',
+    sonic: '@smol',
+    reviewer: '@slow',
+  },
+};
+
+/** 逐引擎合并子代理角色表补丁（跨端增量写入）。
+ *
+ *  `set()` 是整字段覆盖，而各端只提交自己改的那一个引擎 —— 不合并就会把另外几个
+ *  引擎的角色表连根洗掉。未提供的引擎保留原值；提供空数组 = 清空该引擎（回落内置）。
+ *  与 engineDefaults 同构（合并必须发生在 sanitize 之前：sanitizeSubagentRoles 会
+ *  丢掉空数组键，之后就无法区分「清空」与「未提供」）。 */
+export function mergeSubagentRolesPatch(
+  current: Partial<Record<string, SubagentRole[]>> | undefined,
+  patch: Partial<Record<string, SubagentRole[]>> | undefined,
+): Partial<Record<string, SubagentRole[]>> {
+  const out = { ...(current ?? {}) };
+  for (const [engine, roles] of Object.entries(patch ?? {})) {
+    if (!Array.isArray(roles)) continue;
+    if (roles.length === 0) delete out[engine];
+    else out[engine] = roles;
+  }
+  return out;
+}
+
+/** 逐引擎比对两张角色表，返回**内容真的变了**的引擎（入队待生效只针对它们：
+ *  手机端每次提交都带全量 subagentRoles，无差别入队会把没改的引擎也挂起/重启）。
+ *  engine id 由 settings 侧 sanitize 白名单保证（ENGINE_IDS），此处不再重复校验。 */
+export function changedSubagentRoleEngines(
+  before: Partial<Record<string, SubagentRole[]>> | undefined,
+  after: Partial<Record<string, SubagentRole[]>> | undefined,
+): EngineId[] {
+  const keys = new Set([...Object.keys(before ?? {}), ...Object.keys(after ?? {})]);
+  const out: EngineId[] = [];
+  for (const key of keys) {
+    if (JSON.stringify(before?.[key] ?? []) === JSON.stringify(after?.[key] ?? [])) continue;
+    out.push(key as EngineId);
+  }
+  return out;
+}
+
+/** 内置角色「不覆盖」时它实际指向哪个模型别名（无别名 = 真跟随当前主模型）。
+ *  桌面与移动端展示 inherit 文案的唯一真源；engine 放宽为 string 同 mergedSubagentRoles。 */
+export function builtinRoleInheritAlias(engine: string | undefined, slug: string): string | undefined {
+  return engine ? (BUILTIN_ROLE_INHERIT_PATTERN as Record<string, Record<string, string> | undefined>)[engine]?.[slug] : undefined;
+}
+
+/** 内置角色 ⊕ 用户已保存的角色（模型覆盖优先取保存值）；自定义角色追加在后。
+ *  engine 放宽为 string：移动端的 EngineId 是 string 别名（跨进程协议值不做类型
+ *  收窄），未知引擎返回空表 —— 桌面传 EngineId 同样适用（子类型）。 */
+export function mergedSubagentRoles(engine: string | undefined, stored: SubagentRole[] | undefined): SubagentRole[] {
+  const builtins = engine ? ((BUILTIN_SUBAGENT_ROLES as Record<string, SubagentRole[] | undefined>)[engine] ?? []) : [];
   const bySlug = new Map((stored ?? []).map((r) => [r.slug, r]));
   const out: SubagentRole[] = builtins.map((b) => ({ ...b, model: bySlug.get(b.slug)?.model ?? b.model }));
   for (const role of stored ?? []) if (!builtins.some((b) => b.slug === role.slug)) out.push(role);

@@ -12,11 +12,11 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionUsageCost, SessionWorktree, SlashCommandInfo, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
-import { subagentCapability } from '@shared/subagentCapabilities';
-import { BUILTIN_SUBAGENT_ROLES } from '@shared/subagentPresets';
+import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
+import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
@@ -148,6 +148,9 @@ interface PendingTurnRetry {
   message: string;
   timer?: ReturnType<typeof setTimeout>;
 }
+
+/** 挂起 → 立刻重 spawn 的串行等待上限：超时兜底放行，绝不把发送悬挂住。 */
+const ADAPTER_DISPOSE_WAIT_MS = 10_000;
 
 export class SessionManager {
   private readonly sessions = new Map<string, LiveSession>();
@@ -393,6 +396,12 @@ export class SessionManager {
   /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 挂起（改子代理配置 / 空闲收口）后尚未死透的 dispose：下次 spawn 前串行等，
+   *  防旧进程残留状态锁把新进程打崩（见 awaitAdapterDisposal）。 */
+  private readonly adapterDisposals = new Map<string, Promise<void>>();
+  /** 共享 server 引擎「改不了」不做缓存：归属随时可能翻转（用户先改设置、之后
+   *  才开 kimi 会话触发 adopt；或外部实例被停掉后自有 server 接管），缓存会留下
+   *  永不消散的假「未应用」/ 漏报。判据见 subagentApplyDegradedFor。 */
 
   constructor(
     private readonly settings: SettingsStore,
@@ -420,6 +429,20 @@ export class SessionManager {
       confirm: (cwd) => this.kimiTrustConfirm(cwd),
     });
     this.sweepWorktreeWorkspaceEntities();
+  }
+
+  /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
+   *  host 每次 spawn/PATCH 现取配置，不持有「打开设置页那一刻」的旧快照。
+   *  放在组合根而非构造函数：单测以 `{}` 桩替 host，构造期触达会崩。 */
+  attachHostConfigProviders(): void {
+    this.opencodeHost.setSubagentConfigProvider(() => this.opencodeSubagentConfig());
+    this.kapHost.setSecondaryModelProvider(() => this.kimiSecondaryModelConfig(this.settings.get()));
+    // kimi 复用外部实例 / 自有进程接管时立刻刷新「配置能否写入」的展示：
+    // 「先改设置、后开 kimi 会话触发 adopt」这条时序原先会静默丢提示。
+    // （守卫：单测以 {} 桩替 host，接线不触达即可。）
+    if (typeof this.kapHost.onServerOwnershipChange === 'function') {
+      this.kapHost.onServerOwnershipChange(() => this.notifySubagentApply('kimi'));
+    }
   }
 
   /** 启动清扫：旧版本曾把隔离会话的 worktree 检出路径（userData/worktrees/...）
@@ -1536,7 +1559,7 @@ export class SessionManager {
           const argsText = [historyNote, tx?.text ?? route.args].filter(Boolean).join('\n\n');
           this.guardAutomatedPrompt(s, origin);
           markDispatched();
-          await s.adapter.command(route.name, argsText, tx ? tx.attachments : attachments, route.path, route.skill);
+          await s.adapter.command(route.name, argsText, tx ? tx.attachments : attachments, route.path, route.skill, effort);
           this.touch(s.meta);
           return;
         } finally {
@@ -1772,6 +1795,9 @@ export class SessionManager {
     // 纳入同一 try 做 error 收尾 —— 否则会话永远停在 starting、无日志无错误卡。
     let adapter: EngineAdapter | undefined;
     try {
+      // 上一次挂起（改子代理配置 / 空闲收口）的 dispose 可能还没死透 —— 必须
+      // 串行等待，否则热重启会撞旧进程残留的状态文件锁（codex sqlite state）。
+      await this.awaitAdapterDisposal(s.meta.id);
       adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
       s.adapter = adapter;
       // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
@@ -1784,6 +1810,7 @@ export class SessionManager {
         fork: !!adapter.fork,
         compact: !!adapter.compact,
         swarm: !!adapter.setSwarm,
+        goalLiveEdit: !!adapter.supportsLiveGoalEdit,
       };
       // 预热/唤醒的状态过渡只持久化，不刷 updatedAt — 否则选中即预热
       // 会把会话顶到侧栏顶部，快速连点时列表顺序乱跳。
@@ -1923,18 +1950,221 @@ export class SessionManager {
     const overCap = idle.slice(0, totalToSuspend);
     const selected = new Set([...expired, ...overCap]);
     for (const s of selected) {
-      const adapter = s.adapter;
-      if (!adapter) continue;
-      s.adapter = undefined;
-      log.info('session', 'suspending idle engine adapter', {
-        sessionId: s.meta.id,
-        engine: s.meta.engine,
-        idleMs: now - s.adapterLastUsedAt,
-        engineSessionId: s.meta.engineSessionId,
-      });
-      void adapter.dispose().catch((err) => {
-        log.warn('session', 'idle engine adapter dispose failed', { sessionId: s.meta.id, engine: s.meta.engine }, err);
-      });
+      this.suspendAdapter(s, 'idle-sweep');
+    }
+  }
+
+  /** 挂起单个会话的引擎进程（dispose adapter，保留 engineSessionId 与磁盘历史，
+   *  下次发送懒唤醒并按原会话续接）。调用方必须已确认 canSuspendAdapter。
+   *  摘引用先于 dispose（同 close 规则）：dispose 的迟到事件不得回写状态。 */
+  private suspendAdapter(s: LiveSession, reason: string): void {
+    const adapter = s.adapter;
+    if (!adapter) return;
+    s.adapter = undefined;
+    log.info('session', 'suspending engine adapter', {
+      sessionId: s.meta.id,
+      engine: s.meta.engine,
+      reason,
+      engineSessionId: s.meta.engineSessionId,
+    });
+    // dispose 只是派单（Windows taskkill / POSIX 信号返回时进程通常还没死）。
+    // 旧行为是 10 分钟 TTL 后挂起，几乎不会撞上；新特性把挂起提前到「改设置
+    // 即刻」，用户完全可能改完立刻发消息 —— 登记在案，让下一次 spawn 串行等。
+    const id = s.meta.id;
+    const done = adapter.dispose().catch((err) => {
+      log.warn('session', 'engine adapter dispose failed', { sessionId: id, engine: s.meta.engine }, err);
+    });
+    const tracked = done.then(() => {
+      if (this.adapterDisposals.get(id) === tracked) this.adapterDisposals.delete(id);
+    });
+    this.adapterDisposals.set(id, tracked);
+  }
+
+  /** 下一次 spawn 前等上一次挂起的 dispose 真正落地（超时兜底，绝不悬挂）。 */
+  private async awaitAdapterDisposal(sessionId: string): Promise<void> {
+    const pending = this.adapterDisposals.get(sessionId);
+    if (!pending) return;
+    await Promise.race([pending, new Promise<void>((r) => setTimeout(r, ADAPTER_DISPOSE_WAIT_MS))]);
+  }
+
+  /** 引擎 → 待生效的子代理配置变更（会话级：codex/omp）。
+   *  spawn 级配置（--config / -c agents.*）只在进程启动时读入，所以「让改动
+   *  生效」= 让当前进程结束：空闲时立即挂起（下次发送懒唤醒，原生续接不丢
+   *  上下文），在执行中则留着，等该引擎回到空闲再挂起。 */
+  private readonly subagentApplyPending = new Map<EngineId, Set<string>>();
+
+  /** 共享 server 引擎（opencode/kimi）的待生效标记：全局作用域，改一份影响该
+   *  引擎全部会话，所以要等**该引擎任一会话都不在跑**才允许重启 server。 */
+  private readonly sharedSubagentApplyPending = new Set<EngineId>();
+
+  /** 标记子代理配置「待生效」。两处调用：设置变更（全局角色表）与会话覆盖变更。
+   *  hotApply 引擎（claude）不入队 —— 它回合边界自会下发。 */
+  private markSubagentApplyPending(engine: EngineId, onlySessionId?: string): void {
+    const cap = subagentCapability(engine);
+    if (!cap || cap.hotApply) return; // claude：回合边界下发，无可等待窗口
+    if (cap.scope === 'global') {
+      // 共享 server：不是挂起某个会话，而是等全引擎空闲后重启 server。
+      this.sharedSubagentApplyPending.add(engine);
+      this.flushSharedSubagentApply(engine);
+      return;
+    }
+    let set = this.subagentApplyPending.get(engine);
+    if (!set) {
+      set = new Set();
+      this.subagentApplyPending.set(engine, set);
+    }
+    // 只指定单会话（会话级覆盖）时只盯它；全局角色表变更盯该引擎全部会话。
+    // 赛马角色 / sidechat 分支恒不可挂起（canSuspendAdapter 明拒）：收进待生效集
+    // 只会让 pending 永不归零（设置页永远挂着「N 个对话」、完成反馈永不触发），
+    // 而它们的进程本就不该为配置变更被杀 —— 留给自身生命周期自然读新配置。
+    for (const [id, s] of this.sessions) {
+      if (s.meta.engine !== engine) continue;
+      if (s.meta.raceId || s.meta.sidechat) continue;
+      if (onlySessionId && id !== onlySessionId) continue;
+      set.add(id);
+    }
+    this.flushSubagentApplyPending(engine);
+  }
+
+  /** 该引擎是否所有会话都可安全停 engine（共享 server 重启的前置条件）。 */
+  private engineFullyIdle(engine: EngineId): boolean {
+    return this.engineBusySessions(engine) === 0;
+  }
+
+  /** 该引擎当前「挡着共享 server 换代」的会话数（一条真源：既做换代判据，
+   *  也做 UI 报数）。启动窗口（adapter 尚未赋值，如 kimi 在 buildAdapter 里先
+   *  ensure() KAP server）必须算忙 —— 否则会把正在握手的 server 停掉，把启动
+   *  打成「KAP unavailable」并让该会话永久降级到 ACP。无 adapter 的（未启动/
+   *  已挂起）不阻塞：它们的下次 spawn 天然读新配置。 */
+  private engineBusySessions(engine: EngineId): number {
+    let busy = 0;
+    for (const s of this.sessions.values()) {
+      if (s.meta.engine !== engine) continue;
+      // 进程已退出（closed）：早已不在跑，不挡换代（stop 对已停的 host 是幂等空操作）。
+      if (s.meta.status === 'closed') continue;
+      if (s.starting || s.meta.status === 'starting') {
+        busy++;
+        continue;
+      }
+      if (s.adapter && !this.canSuspendAdapter(s)) busy++;
+    }
+    return busy;
+  }
+
+  /** 共享 server 引擎：全引擎空闲时重启 server 让新配置生效（引擎侧会话
+   *  持久化 + adapter 懒重连，重启无损）。忙则留待 idle 事件再试。 */
+  private flushSharedSubagentApply(engine: EngineId): void {
+    if (!this.sharedSubagentApplyPending.has(engine)) return;
+    if (!this.engineFullyIdle(engine)) {
+      this.notifySubagentApply(engine);
+      return;
+    }
+    // kimi 复用用户自跑的 web 实例时：进程不归我们杀、配置也写不进去
+    //（patchSecondaryModel 对外部实例直接跳过）。此时绝不能报「已生效」——
+    // 清掉排队标记并转 degraded，渲染层改提示「外部实例接管中，未应用」。
+    if (engine === 'kimi' && this.kapHost.adoptedExternal) {
+      this.sharedSubagentApplyPending.delete(engine);
+      log.warn('session', 'kimi subagent config not applied (external kimi web adopted)');
+      this.notifySubagentApply(engine); // degraded 由实时判据给出
+      return;
+    }
+    this.sharedSubagentApplyPending.delete(engine);
+    // 让 host 换代重启（下次 ensure 用新配置起进程）。异常不阻塞设置保存。
+    try {
+      if (engine === 'opencode') this.opencodeHost.stop();
+      else if (engine === 'kimi') this.kapHost.stop();
+    } catch (err) {
+      log.warn('session', 'shared engine restart for subagent config failed', { engine }, err);
+    }
+    // 注：kimi 挂连中的 WS adapter 会在 ~1s 退避后重连到新端口（KimiKapAdapter 的
+    // close→ensure→游标续订路径）；窗口内恰好发 prompt 会打向已死 origin，靠
+    // turnRetry 瞬时重试自愈 —— 已知窗口，不为此把 idle 会话一并挂起。
+    log.info('session', 'shared engine restarted for subagent config', { engine });
+    this.notifySubagentApply(engine);
+  }
+
+  /** 尽力让待生效配置落地：能挂起的立刻挂起，剩下的留到空闲（sweep / 回合收尾
+   *  会再次调用）。挂起是幂等且可重复的 —— 挂起后会话不再计入待生效。 */
+  private flushSubagentApplyPending(engine: EngineId): void {
+    const set = this.subagentApplyPending.get(engine);
+    if (!set) return;
+    for (const id of [...set]) {
+      const s = this.sessions.get(id);
+      if (!s) {
+        set.delete(id);
+        continue;
+      }
+      // 无 adapter（未启动/已挂起）或引擎进程已退出（closed）= 本就不在跑：
+      // 下次启动天然读新配置，直接摘掉，别让它把 pending 永远顶在那儿。
+      if (!s.adapter || s.meta.status === 'closed') {
+        set.delete(id);
+        continue;
+      }
+      // 有进程但此刻不可安全挂起（回合在跑 / 后台子代理在跑 / 等审批）→ 留着。
+      if (!this.canSuspendAdapter(s)) continue;
+      this.suspendAdapter(s, 'subagent-config-change');
+      set.delete(id);
+    }
+    if (set.size === 0) this.subagentApplyPending.delete(engine);
+    this.notifySubagentApply(engine);
+  }
+
+  /** 生效进度推送出口（注册见 index.ts：转发渲染层；远程端不消费）。
+   *  pending=0 表示该引擎已无待生效会话（已挂起 / 已重启 / 本就空闲）。 */
+  onSubagentApplyStatus: ((status: SubagentApplyStatus) => void) | undefined;
+
+  /** 该引擎此刻是否「改得动但写不进对方进程」：仅 kimi 复用外部 web 实例、且
+   *  确实配了统一子代理模型（inherit 时没有要写的东西，不算降级）。 */
+  private subagentApplyDegradedFor(engine: EngineId): boolean {
+    if (engine !== 'kimi') return false;
+    return this.kimiSecondaryModelConfig(this.settings.get()) !== undefined && this.kapHost.adoptedExternal === true;
+  }
+
+  private notifySubagentApply(engine: EngineId): void {
+    let pending: number;
+    if (subagentCapability(engine)?.scope === 'global') {
+      // 共享 server：报「还有几个会话在跑」——它们空闲后才会重启 server。
+      pending = 0;
+      // 与 engineFullyIdle 同源：启动窗口也算「挡着换代」，否则会显示「已生效」
+      // 而实际还在等该会话起来。
+      if (this.sharedSubagentApplyPending.has(engine)) pending = this.engineBusySessions(engine);
+    } else {
+      pending = this.subagentApplyPending.get(engine)?.size ?? 0;
+    }
+    try {
+      this.onSubagentApplyStatus?.({ engine, pending, degraded: this.subagentApplyDegradedFor(engine) });
+    } catch (err) {
+      log.warn('session', 'subagent apply status push failed', { engine }, err);
+    }
+  }
+
+  /** 渲染层重载（窗口重开 / did-finish-load）后回放待生效状态：pending 是主进程
+   *  内存态，不主动推就永远看不到 —— 状态行会凭空消失，而且真正落地时的
+   *  「已生效」反馈也会因渲染层以为 was=0 而丢掉。 */
+  pushSubagentApplyStatus(): void {
+    // 「当前确实未应用」的引擎也要回放（外部实例可能是在改设置之后才接管的）。
+    const degradedNow = (['kimi'] as EngineId[]).filter((e) => this.subagentApplyDegradedFor(e));
+    const engines = new Set<EngineId>([
+      ...this.subagentApplyPending.keys(),
+      ...this.sharedSubagentApplyPending,
+      ...degradedNow,
+    ]);
+    for (const engine of engines) this.notifySubagentApply(engine);
+  }
+
+  /** 引擎回到空闲 / 回合收尾时的统一收口：会话级挂起 + 共享 server 重启。 */
+  private flushEngineSubagentApply(engine: EngineId): void {
+    if (this.sharedSubagentApplyPending.has(engine)) this.flushSharedSubagentApply(engine);
+    else this.flushSubagentApplyPending(engine);
+  }
+
+  /** 会话关闭/删除：从待生效集合摘除（进程都没了，无需再挂起），防 pending 计数虚高
+   *  （设置页「N 个对话执行结束后自动生效」会一直挂着不收敛）。 */
+  private pruneSubagentApplyPending(sessionId: string): void {
+    for (const [engine, set] of this.subagentApplyPending) {
+      if (!set.delete(sessionId)) continue;
+      if (set.size === 0) this.subagentApplyPending.delete(engine);
+      this.notifySubagentApply(engine);
     }
   }
 
@@ -2825,8 +3055,15 @@ export class SessionManager {
     const s = this.require(sessionId);
     if (subagentCapability(engine)?.scope === 'global') throw new Error(L('该引擎的子代理模型为全局作用域，请在设置页修改', 'This engine uses global subagent models  edit them in Settings'));
     if (s.starting) await s.starting;
-    const roles = this.settings.get().subagentRoles?.[engine] ?? [];
+    // 准入必须按**合并后**的角色表（内置 ⊕ 已存）：UI 列的行来自 mergedSubagentRoles，
+    // 内置角色（omp scout/task 等）未存过也应该可点 —— 只比对已存表会让首次覆盖
+    // 恒定抛「角色不存在」，入口给了却永远拒绝。
+    const roles = mergedSubagentRoles(engine, this.settings.get().subagentRoles?.[engine]);
     if (!roles.some((r) => r.slug === slug)) throw new Error(L('子代理角色不存在：' + slug, 'Subagent role not found: ' + slug));
+    // 模型值同样准入：claude 的 'default' 等主模型专有槽位对 AgentDefinition 非法
+    // （桌面选择器已排除，手机端会把 default 端上来）→ 一旦落进 meta，该会话的
+    // initialize.agents 整帧可能被 CLI 拒（所有角色覆盖一起失效），必须挡在入口。
+    if (!isValidSubagentModel(engine, model)) throw new Error(L('子代理模型不合法：' + model, 'Invalid subagent model: ' + model));
     const prev = s.meta.subagentOverrides?.[engine]?.[slug];
     const engineOverrides = { ...(s.meta.subagentOverrides?.[engine] ?? {}) };
     engineOverrides[slug] = model;
@@ -2835,16 +3072,32 @@ export class SessionManager {
     this.persistMetas();
     const defs = this.resolveSubagentDefs(s.meta);
     await s.adapter?.setSubagentModels?.(defs);
+    // codex/omp 无热下发：标记待生效 → 空闲即挂起该会话进程，忙则等收尾。
+    this.markSubagentApplyPending(engine, sessionId);
     log.info('session', 'subagent model set', { sessionId, engine, slug, model, prev });
   }
 
-  /** settings.subagentRoles 变更后刷新所有活跃会话的 adapter（defs 已是合并态）。 */
-  refreshSubagentRoles(): void {
+  /** settings.subagentRoles 变更后刷新活跃会话的 adapter（defs 已是合并态）。
+   *  changed 只含**内容真的变了**的引擎（调用方用 changedSubagentRoleEngines 求差）；
+   *  缺省 = 全部引擎（兼容未传参的调用方）。手机端每次提交都带全量表，无差别入队会把
+   *  没改的引擎也挂起一次（白给冷启动，共享 server 还会被无谓重启）。 */
+  refreshSubagentRoles(changed?: EngineId[]): void {
+    const engines = new Set<EngineId>(changed ?? [...this.sessions.values()].map((s) => s.meta.engine));
     for (const [sessionId, s] of this.sessions) {
+      if (!engines.has(s.meta.engine)) continue;
       if (!s.adapter?.setSubagentModels) continue;
       s.adapter.setSubagentModels(this.resolveSubagentDefs(s.meta));
       log.info('session', 'subagent roles refreshed', { sessionId, engine: s.meta.engine });
     }
+    // spawn 级配置（codex/omp）要挂起进程才生效：逐个引擎入队，空闲即挂起。
+    for (const engine of engines) this.markSubagentApplyPending(engine);
+  }
+
+  /** 外部入口：请求某引擎的子代理配置落地。kimi 统一子代理模型这类 host 级配置
+   *  没有「角色表内容比对」可比（改的是 server PATCH 参数），由设置写入路径显式请求；
+   *  空闲即换代重启，忙则排队等收尾。 */
+  requestSubagentApply(engine: EngineId): void {
+    this.markSubagentApplyPending(engine);
   }
 
   /** kimi KAP 统一子代理模型  host ensure 参数（全局作用域、server 重启生效）。
@@ -2860,25 +3113,33 @@ export class SessionManager {
   }
 
   /** codex 子代理角色 -> 临时 role toml + -c agents.*.config_file 覆盖。
-   *  文件按内容指纹写 userData/codex-agents（绝对路径，永不改写用户 ~/.codex）。 */
-  private codexSubagentOverrideArgs(): string[] {
-    const roles = this.settings.get().subagentRoles?.codex ?? [];
+   *  文件按内容指纹写 userData/codex-agents（绝对路径，永不改写用户 ~/.codex）。
+   *  角色清单走 resolveSubagentDefs（内置 ⊕ 已存 ⊕ 会话覆盖）——codex 是 spawn 级
+   *  配置，只读全局表会让会话级覆盖永远到不了引擎。 */
+  private codexSubagentOverrideArgs(meta: SessionMeta): string[] {
+    const defs = this.resolveSubagentDefs(meta);
     const args: string[] = [];
-    if (!roles.length) return args;
+    if (!defs.length) return args;
     const dir = join(app.getPath('userData'), 'codex-agents');
     mkdirSync(dir, { recursive: true });
-    for (const role of roles) {
-      const isBuiltin = (BUILTIN_SUBAGENT_ROLES.codex ?? []).some((b) => b.slug === role.slug);
-      const slug = isBuiltin ? role.slug : 'cs-' + role.slug;
+    for (const def of defs) {
+      const isBuiltin = (BUILTIN_SUBAGENT_ROLES.codex ?? []).some((b) => b.slug === def.slug);
+      const slug = isBuiltin ? def.slug : 'cs-' + def.slug;
       const lines = [
         'name = ' + tomlScalar(slug),
-        'description = ' + tomlScalar(role.description),
+        // description 是 codex 角色文件的**必填**字段（实测 0.152.1：只有 name 的文件
+        // 会被判 malformed 并整体丢弃 —— "agent role `x` must define a description"）。
+        // 权威描述由 sanitizeSubagentRoles 保证非空，这里再做一道兜底，避免任何旧数据/
+        // 直编 settings.json 造出「静默失效」的角色。
+        'description = ' + tomlScalar(def.description || def.slug),
       ];
-      if (role.model && role.model !== 'inherit') lines.push('model = ' + tomlScalar(role.model));
-      lines.push('developer_instructions = ' + tomlScalar(role.prompt));
-        const key = createHash('sha1').update(lines.join('\n')).digest('hex').slice(0, 12);
+      // defs 已按「确有增量」过滤（见 resolveSubagentDefs）：这里要么带 model、
+      // 要么带 prompt，绝不会拿空壳覆盖 codex 原生角色指令。
+      if (def.model && def.model !== 'inherit') lines.push('model = ' + tomlScalar(def.model));
+      if (def.prompt) lines.push('developer_instructions = ' + tomlScalar(def.prompt));
+      const key = createHash('sha1').update(lines.join('\n')).digest('hex').slice(0, 12);
       const file = join(dir, slug + '-' + key + '.toml');
-        writeFileSync(file, lines.join('\n'), 'utf8');
+      writeFileSync(file, lines.join('\n'), 'utf8');
       args.push('-c', 'agents.' + slug + '.config_file=' + tomlScalar(file));
     }
     return args;
@@ -2925,20 +3186,32 @@ export class SessionManager {
     return { content, key: content };
   }
 
-  /** 全局角色表  会话覆盖  最终下发 defs（model='inherit' 折叠为 undefined）。 */
+  /** 全局角色表 ⊕ 会话覆盖 ⊖ 最终下发 defs（model='inherit' 折叠为 undefined）。
+   *  角色清单取 mergedSubagentRoles（内置 ⊕ 已存）——与 UI 同源：内置角色即便从没
+   *  在设置页存过也会出现在列表里，其会话级覆盖必须能一路走到引擎（否则面板可点、
+   *  defs 里却查无此角色，覆盖静默失效）。
+   *  **未改动的内置角色除外**：它们本来就不在旧 defs 里（旧实现只看已存表），
+   *  纳入会凭空产生非空指纹 —— codex/claude 的 `subagents.update` 会把「零配置」
+   *  误报成「有改动待生效」，codex 还会拿空 description/prompt 写壳覆盖原生角色。
+   *  即：只有「非内置」或「确有 model/prompt 增量」的角色才下发。 */
   private resolveSubagentDefs(meta: SessionMeta): ResolvedSubagentDef[] {
     const engine = meta.engine;
-    const roles = this.settings.get().subagentRoles?.[engine] ?? [];
+    const roles = mergedSubagentRoles(engine, this.settings.get().subagentRoles?.[engine]);
     const overrides = subagentCapability(engine)?.scope === 'global' ? {} : (meta.subagentOverrides?.[engine] ?? {});
-    return roles.map((role) => {
+    const builtins = BUILTIN_SUBAGENT_ROLES[engine] ?? [];
+    return roles.flatMap((role) => {
       const model = overrides[role.slug] ?? role.model;
-      return {
-        slug: role.slug,
-        description: role.description,
-        prompt: role.prompt,
-        ...(role.tools?.length ? { tools: role.tools } : {}),
-        ...(model && model !== 'inherit' ? { model } : {}),
-      };
+      const effective = model && model !== 'inherit' ? model : undefined;
+      if (builtins.some((b) => b.slug === role.slug) && !effective && !role.prompt) return [];
+      return [
+        {
+          slug: role.slug,
+          description: role.description,
+          prompt: role.prompt,
+          ...(role.tools?.length ? { tools: role.tools } : {}),
+          ...(effective ? { model: effective } : {}),
+        },
+      ];
     });
   }
 
@@ -3481,6 +3754,7 @@ export class SessionManager {
       /* 忽略 */
     }
     s.meta.status = 'closed';
+    this.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
     this.persistMetas();
   }
@@ -4950,7 +5224,7 @@ export class SessionManager {
             ...mcpOverrideArgs,
             ...(mcpOverrideArgs.length ? codexDirectCatalogArgs(codexCfg, app.getPath('userData')) : []),
             ...codexDeveloperInstructionsArgs(codexCfg, mergeSystemPrompt(engineSysPrompt, toolHint) ?? ''),
-              ...this.codexSubagentOverrideArgs(),
+              ...this.codexSubagentOverrideArgs(meta),
 
           ],
           // 其余根目录并入 workspace-write 沙盒可写根（codex 是唯一有
@@ -4988,7 +5262,8 @@ export class SessionManager {
           // external_directory 规则预放行，免逐次弹权限卡。
           extraDirs: extraRoots,
             // opencode 为共享 server，角色配置经 OPENCODE_CONFIG_CONTENT 全局注入；
-            // 指纹变化由 OpencodeServerHost.ensure 在下次 start/prompt 前重启生效。
+            // 指纹变化由 SessionManager 在该引擎全部空闲时重启 server 生效
+            //（host 内不再自动硬杀，避免打断在途回合）。
             subagentConfig: this.opencodeSubagentConfig(),
 
         },
@@ -5397,6 +5672,8 @@ export class SessionManager {
         this.persistMetas();
         // 回到 idle 时立即收口一次：常驻引擎进程数不随浏览会话数线性增长。
         if (event.status === 'idle') this.sweepIdleAdapters();
+        // 回合收尾 = 引擎空闲 → 尝试让待生效的子代理配置落地（排队的那批）。
+        if (event.status === 'idle' || event.status === 'closed') this.flushEngineSubagentApply(s.meta.engine);
       } else if (event.type === 'session.meta') {
         // 适配器回填的元数据（如 antigravity 首个 prompt 后的 conversation_id、
         // opencode 服务端会话重建后的新 id）必须合并进 meta 并落盘 —— 否则
@@ -5512,6 +5789,9 @@ export class SessionManager {
           const prefs = this.settings.get().notifications;
           if (prefs.taskComplete && !s.meta.title.startsWith('⏰')) this.notifyTaskComplete(s.meta);
         }
+        // 后台账本刚归零 = 该会话重新可挂起：排队中的子代理配置此刻才真正落地
+        //（只靠 session.status 收尾会让「等后台子代理跑完」的改动一直挂着不生效）。
+        if (event.alive === 0 && event.pending === 0) this.flushEngineSubagentApply(s.meta.engine);
         // 后台账本刚归零且会话 idle：立刻收口，不等 30s 周期扫描。
         if (event.alive === 0 && event.pending === 0 && s.meta.status === 'idle') this.sweepIdleAdapters();
       } else if (event.type === 'goal.update') {

@@ -287,6 +287,8 @@ export const IPC = {
   webRecord: 'web:record',
   webRecordSnapshot: 'web:record-snapshot',
   webRecordClear: 'web:record-clear',
+  webRecordRemoveStep: 'web:record-remove-step',
+  webRecordMoveStep: 'web:record-move-step',
   webRecordAttach: 'web:record-attach',
   webAnnotateProbe: 'web:annotate-probe',
   webRecapture: 'web:recapture',
@@ -1486,9 +1488,14 @@ export interface CyberSlotsApi {
   webRecord(sessionId: string, active: boolean, pause?: boolean): Promise<void>;
   /** 录制权威快照（切会话/面板重挂时恢复清单）。 */
   webRecordSnapshot(sessionId: string): Promise<WebRecordingSnapshot>;
-  /** 清空录制清单（丢弃/交付后）。 */
-  webRecordClear(sessionId: string): Promise<void>;
-  /** 交付前把选中步骤补齐全分辨率裁图（仅在真要发送时调用；返回补全后的步骤）。 */
+  /** 清空录制清单（丢弃 / 交付后）。keepCrops = 交付确认（裁图脱离登记永久保留）。 */
+  webRecordClear(sessionId: string, keepCrops?: boolean): Promise<void>;
+  /** 摘除单步（主进程权威清单；镜像同调，防快照拉齐时复活）。 */
+  webRecordRemoveStep(sessionId: string, stepId: string): Promise<void>;
+  /** 上/下移单步（delta = ±1；交付顺序以主进程清单为准）。 */
+  webRecordMoveStep(sessionId: string, stepId: string, delta: number): Promise<void>;
+  /** 交付前给选中步骤补齐全分辨率裁图（仅在真要发送时调用）；返回**全量**权威清单
+   *  （stepIds 只决定补图范围，未请求的步骤原样带回，避免无 box 步骤在交付时消失）。 */
   webRecordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]>;
   /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */
   webAnnotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean>;

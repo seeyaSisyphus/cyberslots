@@ -1,8 +1,14 @@
 /** SettingsPage — 查看 + 修改桌面公开设置（像素级对齐桌面设置页的分段控件/开关/卡片行）。 */
 
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowDown, ArrowUp, RotateCw, X } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
+
+import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
+import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
+// 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
+// union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
+import type { EngineId as SharedEngineId } from '@shared/types';
 
 import { BrandSpinner } from '../components/BrandSpinner';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -80,6 +86,16 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
       engineDefaults[engine as EngineId] = { ...engineDefaults[engine as EngineId], ...entry };
     }
   }
+  // subagentRoles 与 engineDefaults 同理：**按引擎合并，绝不整表替换** ——
+  // 手机端只提交被改引擎那一条，整表 spread 会把另外几个引擎刚调好的角色覆盖掉
+  //（跨端设置增量合并契约）。
+  const subagentRoles = { ...(prev.subagentRoles ?? {}) };
+  if (patch.subagentRoles) {
+    for (const [engine, roles] of Object.entries(patch.subagentRoles)) {
+      if (!roles) continue;
+      subagentRoles[engine as EngineId] = roles;
+    }
+  }
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
@@ -112,6 +128,7 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
     browserUse: patch.browserUse ? { ...prev.browserUse, ...patch.browserUse } : prev.browserUse,
     stt,
     engineDefaults,
+    subagentRoles,
   };
 }
 
@@ -126,6 +143,74 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
   );
 }
 
+
+/** 子代理角色（引擎级作用域）：只提供模型覆盖，其余字段原样回传不丢。
+ *  与桌面同源 —— 内置角色清单与「不覆盖」真值语义都来自 @shared，不另立一份。 */
+function SubagentRolesSection({
+  engine,
+  models,
+  commit,
+}: {
+  engine: EngineId;
+  models: ReadonlyArray<{ value: string; label: string }>;
+  commit: (patch: PublicSettingsPatch) => void;
+}): JSX.Element | null {
+  const t = useT();
+  const settings = useRemoteStore((s) => s.settings);
+  const rows = useMemo(
+    () => mergedSubagentRoles(engine, settings?.subagentRoles?.[engine]),
+    [engine, settings?.subagentRoles],
+  );
+  if (rows.length === 0) return null;
+  const scope = subagentCapability(engine)?.scope;
+  /** 候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
+   *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝 —— 判定单一真源在
+   *  @shared/subagentCapabilities，与桌面 Composer / SettingsSubagents 同口径。 */
+  const options = [
+    { value: 'inherit', label: t('engineDefaultFollow') },
+    ...models
+      .filter((m) => isValidSubagentModel(engine as SharedEngineId, m.value))
+      .map((m) => ({ value: m.value, label: m.label })),
+  ];
+  /** 只有**内置** slug 才允许在「不覆盖」时被折掉（存储只留真覆盖，其余由
+   *  mergedSubagentRoles 用内置默认补回）；自定义角色任何情况都不折。 */
+  const builtinSlugs = new Set((BUILTIN_SUBAGENT_ROLES[engine as SharedEngineId] ?? []).map((r) => r.slug));
+  /** 只改被点角色的 model，**以已存表为基准**（不是 mergedSubagentRoles 的合并行）：
+   *  命中已存角色 → 只换 model，prompt/tools 等字段原样保留；未命中（内置角色首次
+   *  覆盖）→ 落下那一行（{...row, model}）。拿合并行当基准再按 inherit 过滤，会把
+   *  claude 的自定义角色（默认 inherit 的预设）整条删掉，连 prompt/tools 一起永久丢失。 */
+  const setModel = (slug: string, model: string): void => {
+    const stored = settings?.subagentRoles?.[engine] ?? [];
+    const next = (
+      stored.some((r) => r.slug === slug)
+        ? stored.map((r) => (r.slug === slug ? { ...r, model } : r))
+        : [...stored, ...rows.filter((r) => r.slug === slug).map((r) => ({ ...r, model }))]
+    ).filter((r) => !(r.model === 'inherit' && builtinSlugs.has(r.slug)));
+    commit({ subagentRoles: { [engine]: next } as PublicSettingsPatch['subagentRoles'] });
+  };
+  return (
+    <Section title={t('subagentSection')}>
+      <p className="mb-1 px-1 text-[11.5px] leading-relaxed text-ink-faint">
+        {t('subagentHint', { follow: t('engineDefaultFollow') })}
+        {scope === 'global' ? ` ${t('subagentScopeEngineHint')}` : ''}
+      </p>
+      <SettingGroup>
+        {rows.map((r) => (
+          <SettingRow key={r.slug} label={r.displayName} hint={r.slug}>
+            <MobileSelect
+              title={r.displayName}
+              value={r.model}
+              options={options}
+              onChange={(model) => setModel(r.slug, model)}
+              placeholder={t('engineDefaultFollow')}
+              className="max-w-[190px]"
+            />
+          </SettingRow>
+        ))}
+      </SettingGroup>
+    </Section>
+  );
+}
 
 function Toggle({ checked, onChange, disabled }: { checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }): JSX.Element {
   return (
@@ -267,7 +352,7 @@ function FallbackRuleRow({
   );
 }
 
-export default function SettingsPage(): JSX.Element {
+export default function SettingsPage({ focusEngine }: { focusEngine?: string } = {}): JSX.Element {
   const t = useT();
   const [currentLocale, setLocale] = useLocale();
   const themeMode = useThemeStore((s) => s.themeMode);
@@ -292,6 +377,13 @@ export default function SettingsPage(): JSX.Element {
   const [pushRefreshKey, setPushRefreshKey] = useState(0);
   const [category, setCategory] = useState<Category>('general');
   const [selectedEngine, setSelectedEngine] = useState<string>(settings?.engineOrder[0] ?? 'codex');
+  // 深链（如会话内「去引擎设置修改」）直接落到引擎页并选中目标引擎；仅在带参时生效，
+  // 后续手工切换不被覆盖。
+  useEffect(() => {
+    if (!focusEngine) return;
+    setCategory('engines');
+    setSelectedEngine(focusEngine);
+  }, [focusEngine]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState(false);
@@ -802,6 +894,12 @@ export default function SettingsPage(): JSX.Element {
                 </>
               )}
             </Section>
+
+            {/* 子代理角色（引擎级作用域）：与桌面设置页同源同形 —— 只提供模型覆盖，
+                其余字段（prompt/tools/description）原样回传不丢。 */}
+            {!catalogLoading && catalog && (
+              <SubagentRolesSection engine={selectedEngine} models={engineModels} commit={commit} />
+            )}
           </>
         )}
 

@@ -29,7 +29,7 @@ type Route =
   | { page: 'archive' }
   | { page: 'session'; id: string; archived?: boolean }
   | { page: 'race'; id: string }
-  | { page: 'settings' };
+  | { page: 'settings'; engine?: string };
 
 
 function parseHash(): Route {
@@ -43,7 +43,11 @@ function parseHash(): Route {
   }
   if (h.startsWith('race/')) return { page: 'race', id: h.slice('race/'.length) };
   if (h === 'archive') return { page: 'archive' };
-  if (h === 'settings') return { page: 'settings' };
+  if (h === 'settings' || h.startsWith('settings?')) {
+    const q = h.indexOf('?');
+    const engine = q >= 0 ? new URLSearchParams(h.slice(q + 1)).get('engine') ?? undefined : undefined;
+    return { page: 'settings', engine };
+  }
   if (h === 'home') return { page: 'home' };
   return { page: 'pair' };
 }
@@ -140,7 +144,7 @@ export default function App(): JSX.Element {
       body = <RacePage raceId={route.id} />;
       break;
     case 'settings':
-      body = <SettingsPage />;
+      body = <SettingsPage focusEngine={route.engine} />;
       break;
     case 'home':
       body = <HomePage />;

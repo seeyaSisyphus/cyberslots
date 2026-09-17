@@ -15,7 +15,7 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, SessionMeta, SessionUsageCost, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, SessionMeta, SessionUsageCost, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { extractFileChips } from '@shared/fileChips';
 import {
@@ -71,6 +71,8 @@ import {
 import { sanitizeContextFallbackRules } from '@shared/contextFallback';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
+import { changedSubagentRoleEngines } from '@shared/subagentPresets';
+import { subagentCapability } from '@shared/subagentCapabilities';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
@@ -372,6 +374,14 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
     // 手机端曾用 undefined 表达「跟随引擎默认」，经 JSON 序列化丢键后
     // 被当作「未提供」→ 保留旧值，用户侧表现为「改了又弹回去」。
     patch.engineDefaults = mergeEngineDefaultsPatch(current.engineDefaults, p.engineDefaults);
+  }
+  if (p.subagentRoles !== undefined) {
+    // 只做类型粗筛：逐引擎合并的唯一真源在 SettingsStore.set（mergeSubagentRolesPatch）。
+    // 这里**绝不能**再预合并一次——「清空某引擎」是用删键表达的，预合并的结果再进
+    // set 的第二遍合并会被当成「未提供」，被删的引擎当场复活（手机端把最后一个覆盖
+    // 改回「跟随引擎默认」时下拉弹回旧值的根因）。
+    if (!p.subagentRoles || typeof p.subagentRoles !== 'object' || Array.isArray(p.subagentRoles)) return null;
+    patch.subagentRoles = p.subagentRoles as AppSettings['subagentRoles'];
   }
   if (p.stt !== undefined) {
     if (p.stt && typeof p.stt === 'object' && !Array.isArray(p.stt)) {
@@ -795,6 +805,8 @@ export class RpcHandler {
         return this.sessionSend(params, ctx);
       case 'session.goalSet':
         return this.sessionGoalSet(params, ctx);
+      case 'session.goalControl':
+        return this.sessionGoalControl(params);
       case 'session.enqueue':
         return this.sessionEnqueue(params);
       case 'session.steerQueued':
@@ -827,6 +839,8 @@ export class RpcHandler {
         return this.sessionSetModel(params);
       case 'session.setEffort':
         return this.sessionSetEffort(params);
+      case 'session.setSubagentModel':
+        return this.sessionSetSubagentModel(params);
       case 'session.setMode':
         return this.sessionSetMode(params);
       case 'session.setPlanMode':
@@ -1226,10 +1240,8 @@ export class RpcHandler {
 
 
   private sessionList(): SessionSummary[] {
-    return this.deps.sessions
-      .list()
-      .filter((m) => isRemoteVisible(m))
-      .map(toSessionSummary);
+    const metas = this.deps.sessions.list();
+    return metas.filter(isRemoteVisible).map((m) => toSessionSummary(m));
   }
 
   /** session.listArchived — 手机归档页列表：只投影已归档的普通会话（不含赛马/sidechat）。 */
@@ -1238,7 +1250,7 @@ export class RpcHandler {
       .list()
       .filter((m) => m.archived && !m.sidechat && !m.raceId)
       .sort((a, b) => b.updatedAt - a.updatedAt)
-      .map(toSessionSummary);
+      .map((m) => toSessionSummary(m));
   }
 
   /** session.search  跨会话搜索。默认仍严格经过 isRemoteVisible 过滤；
@@ -1528,10 +1540,20 @@ export class RpcHandler {
   /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，
    *  内部与当前值合并后写回，避免冲掉 vision/browserUse 等未投影的内部字段。 */
   private updateSettings(params: Record<string, unknown>): PublicSettings {
-    const patch = sanitizeRemotePublicPatch(params, this.deps.settings.get());
+    const before = this.deps.settings.get();
+    const patch = sanitizeRemotePublicPatch(params, before);
     if (!patch) throw new RemoteError(-32602, 'invalid_params');
     const next = this.deps.settings.set(patch);
     if (patch.language !== undefined) setMainLang(next.language);
+    // 与桌面 IPC.settingsSet 同一条副作用链：手机改引擎级子代理配置，必须立刻推给
+    // 活跃 adapter（claude 回合边界热下发）并排队落地（codex/omp 空闲即挂起、
+    // opencode/kimi 全空闲换代重启）——少了这一步，桌面上跑着的会话会继续吃旧配置。
+    if (patch.subagentRoles !== undefined) {
+      this.deps.sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
+    }
+    if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
+      this.deps.sessions.requestSubagentApply('kimi');
+    }
     this.broadcastSettings(next);
     return toPublicSettings(next);
   }
@@ -1815,7 +1837,8 @@ export class RpcHandler {
   }
 
   /** session.goalSet：手机端提交引擎原生 Goal（桌面 Composer 目标模式发送同语义）。
-   *  busy 预检同 session.send（4009 → 手机转排队，goal 标记随队列项落桌面 FIFO，
+   *  busy 预检：具备中途替换能力（goalLiveEdit）的引擎放行直发（替换原 goal 继续
+   *  任务）；其余同 session.send（4009 → 手机转排队，goal 标记随队列项落桌面 FIFO，
    *  派发时走 setGoalTo）；nonce 去重同 send（超时重试复用原 nonce 防重复创建）。
    *  objective 先经 user.echo(sentAsGoal) 落账再下发 —— 引擎 goal 通道不产出用户
    *  消息，不落账则目标文本在手机/桌面消息流里都不可见（渲染层无远程撤气泡通道，
@@ -1829,7 +1852,11 @@ export class RpcHandler {
     if (!objective.trim()) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
-    if (meta.status === 'running' || meta.status === 'awaiting') {
+    // 中途替换能力（goalLiveEdit，codex 线程级元数据与回合正交）：busy 也放行
+    // 直发 —— 这是「替换原 goal 继续任务」而非排队等新 goal。不支持的引擎维持
+    // 4009（手机转排队，回合结束后按 goal 补发）。投递在途/回退中仍一律拦截。
+    const liveEdit = meta.capabilities?.goalLiveEdit ?? meta.engine === 'codex';
+    if (!liveEdit && (meta.status === 'running' || meta.status === 'awaiting')) {
       throw new RemoteError(4009, 'busy');
     }
     if (sessions.isDispatching(meta.id) || sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'busy');
@@ -1845,7 +1872,14 @@ export class RpcHandler {
       const messageId = randomUUID();
       this.autoTitleRemote(meta.id, objective, goalFileRefPaths);
       sessions.announceUser(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId, { sentAsGoal: true });
-      await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined);
+      try {
+        await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined);
+      } catch (err) {
+        // 业务错误透传 message（同 sessionUndo 的 4000 模式）：kimi「已有进行中的
+        // Goal，请先停止当前回合再改目标」/「引擎不支持原生 Goal」这类可操作指导
+        // 若被统一 -32603 掩码吞掉，手机端只剩「目标创建失败」无从知道怎么办。
+        throw err instanceof RemoteError ? err : new RemoteError(4000, (err instanceof Error ? err.message : String(err)).slice(0, 160));
+      }
       log.info(SCOPE, 'session goal set via remote', { sessionId: meta.id, chars: objective.length, attachments: attachmentPaths.length });
       return { accepted: true as const, messageId };
     })();
@@ -1859,6 +1893,29 @@ export class RpcHandler {
       if (goalInFlight.get(key) === entry) goalInFlight.delete(key);
     }, SEND_DEDUPE_TTL_MS).unref();
     return promise;
+  }
+
+  /** session.goalControl：手机端暂停/继续/清除引擎原生 Goal（桌面 GoalBar 控制面
+   *  同语义）。clear 与「同时停止当前回合」的组合由手机端自行先调 session.cancel
+   * （同桌面 GoalDeleteDialog 先停后清 —— cancel 内部会先 pause goal 防中断后
+   *  自动续跑）。控制动作不做 busy 校验：桌面 GoalBar 随时可点，pause/clear 本身
+   *  就是给执行中的 goal 用的。 */
+  private async sessionGoalControl(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    const action = str(params.action, 'action', 16) as GoalControlAction;
+    if (action !== 'pause' && action !== 'resume' && action !== 'clear') {
+      throw new RemoteError(-32602, 'invalid_params: action');
+    }
+    try {
+      await sessions.controlGoal(meta.id, action);
+    } catch (err) {
+      // 同 sessionGoalSet：「引擎不支持原生 Goal」等业务错误透传，不吃 -32603 掩码。
+      throw err instanceof RemoteError ? err : new RemoteError(4000, (err instanceof Error ? err.message : String(err)).slice(0, 160));
+    }
+    log.info(SCOPE, 'goal control via remote', { sessionId: meta.id, action });
+    return {};
   }
 
   /** 首条消息自动命名（远端路径补齐）：桌面渲染层在 sendPromptTo 里做这件事，
@@ -2793,6 +2850,23 @@ export class RpcHandler {
     sessions.setEffort(meta.id, effort);
     this.pushRuntime(meta.id);
     return this.deps.service.buildRuntimeView(meta);
+  }
+
+  /** session.setSubagentModel — 手机端改某会话的子代理角色模型（会话级覆盖）。
+   *  与桌面同一条主进程链路（meta.subagentOverrides + 空闲挂起生效），不做第二套。
+   *  引擎级作用域（opencode/kimi）拒绝：那两个只能在设置页改全局角色表。 */
+  private async sessionSetSubagentModel(params: Record<string, unknown>): Promise<Record<string, never>> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    if (subagentCapability(meta.engine)?.scope === 'global') {
+      throw new RemoteError(-32602, `invalid_params: ${meta.engine} subagent models are engine-wide`);
+    }
+    const slug = str(params.slug, 'slug', 64);
+    const model = str(params.model, 'model', 256);
+    await sessions.setSubagentModel(meta.id, meta.engine, slug, model);
+    this.pushRuntime(meta.id);
+    return {};
   }
 
   private async sessionSetMode(params: Record<string, unknown>): Promise<{ mode: string }> {

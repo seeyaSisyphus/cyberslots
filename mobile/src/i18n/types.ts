@@ -411,6 +411,16 @@ export interface MobileTranslations {
   engineCatalogFailed: string;
   engineCatalogStale: string;
   engineSystemPrompt: string;
+  subagentModels: string;
+  subagentScopeEngineHint: string;
+  subagentGlobalScopeHint: string;
+  subagentGoEngineSettings: string;
+  subagentSection: string;
+  subagentHint: string;
+  subagentSuspendHint: string;
+  subagentInheritUsesRole: string;
+  subagentFollowMain: string;
+  back: string;
   notiTaskComplete: string;
   notiQuestion: string;
   notiError: string;

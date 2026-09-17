@@ -51,7 +51,7 @@ import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
-import { useT, type MsgKey, raceStageKey } from '../i18n';
+import { useT, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -83,6 +83,18 @@ import { useChangedFiles } from './workspace/WorkspacePanel';
 
 /** zustand selector 稳定引用（避免 `?? []` 每次新建导致多余重渲染）。 */
 const NO_SELECTIONS: ChatSelection[] = [];
+
+/** 批注/录制引用携带的附件路径：录制引用是**多图**（attachmentPaths，逐步裁图），
+ *  普通批注引用仍是单张 attachmentPath —— 只取单张会丢 N-1 张并留下孤儿文件。 */
+function annotationAttachmentPaths(sels: ChatSelection[]): string[] {
+  const out: string[] = [];
+  for (const s of sels) {
+    if (!isAnnotationSelection(s)) continue;
+    if (s.attachmentPaths?.length) out.push(...s.attachmentPaths);
+    else if (s.attachmentPath) out.push(s.attachmentPath);
+  }
+  return out;
+}
 
 const PERM_LABEL_KEYS: Record<PermissionMode, MsgKey> = {
   default: 'permManual',
@@ -150,7 +162,11 @@ function stripChipRefs(text: string, paths: string[]): string {
   return out;
 }
 
-/** 底栏模式开关的平滑收放包装容器（水平宽度/透明度/缩放协同平滑过渡，右外边距抵消父级 gap）。 */
+/** 底栏模式开关的平滑收放包装容器（水平宽度/透明度/缩放协同平滑过渡，右外边距抵消父级 gap）。
+ *  ⚠ 收放靠 overflow-hidden + scale 实现：容器会裁剪后代浮层，且 transform 会把后代的
+ *  position:fixed 降级为「相对本容器」定位。故子项内的弹层（权限档位菜单 / 赛马菜单 /
+ *  上下文面板）必须 createPortal 出容器、再按触发钮 rect 做 fixed 定位 —— 就地渲染会被
+ *  整块裁掉，表现为「点了没反应、菜单弹不出来」。 */
 function AnimatedBarItem({
   visible,
   children,
@@ -233,6 +249,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   //（主进程侧 adapter 可选方法推送；kimi 只有 KAP 通道有 goal，ACP 降级会话
   //  没有）；未启动过时按 codex 兜底。
   const goalCapable = meta?.capabilities?.goal ?? meta?.engine === 'codex';
+  // 中途替换能力（codex 线程级元数据与回合正交）：busy 时 goal 提交直发替换
+  // 原 goal 继续任务，不入 FIFO 队列；不支持的引擎 busy 提交仍排队、GoalBar
+  //  编辑按钮 busy 时隐藏。未启动过时按 codex 兜底（同 goalCapable）。
+  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? meta?.engine === 'codex';
   const sendKey = useChatStore((s) => s.settings?.sendKey ?? 'enter');
   const sendPrompt = useChatStore((s) => s.sendPrompt);
   const selections = useChatStore((s) => s.selections[sessionId] ?? NO_SELECTIONS);
@@ -356,17 +376,20 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     // （goal API 无附件载体）；此前静默丢弃，图片发不出去。
     if (goalMode) {
       if (!fullText) return;
-      const annPaths = selections.filter(isAnnotationSelection).map((s) => s.attachmentPath).filter((p): p is string => !!p);
+      const annPaths = annotationAttachmentPaths(selections);
       const paths = attachments.length || annPaths.length ? [...attachments.map((a) => a.path), ...annPaths] : undefined;
       setText('');
       for (const a of attachments) if (a.preview) URL.revokeObjectURL(a.preview);
       setAttachments([]);
       setGoalMode(false);
       chipRef.current?.setPlainText('');
-      // busy/投递/回退期间 goal 提交同样入 FIFO 队列 —— 否则主进程虽然会
+      // busy/投递/回退期间 goal 提交入 FIFO 队列 —— 否则主进程虽然会
       // 串行等待空闲，但可能抢在已排队普通消息之前动笔（按钮此时显示的就是
-      // 「加入等待队列」图标，行为必须与图标一致）。
-      if (inFlight) {
+      // 「加入等待队列」图标，行为必须与图标一致）。例外：具备中途替换能力
+      // 的引擎（goalLiveEdit，codex）且非回退事务时直发 —— 「替换原 goal
+      // 继续任务」而非排队等新 goal；回退事务在重置引擎绑定，直发会撞车，
+      // 一律入队。
+      if (inFlight && (undoing || !goalLiveEdit)) {
         useChatStore.getState().enqueueTo(sessionId, fullText, paths, undefined, { goal: true });
       } else {
         void useChatStore.getState().setGoal(fullText, paths);
@@ -381,7 +404,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       setCtxFullOpen(true);
       return;
     }
-    const annPaths = selections.filter(isAnnotationSelection).map((s) => s.attachmentPath).filter((p): p is string => !!p);
+    const annPaths = annotationAttachmentPaths(selections);
     const paths = attachments.length || annPaths.length ? [...attachments.map((a) => a.path), ...annPaths] : undefined;
     const sels = selections.length ? selections : undefined;
     setText('');
@@ -1455,6 +1478,15 @@ function QueuePanel({
                   {item.text}
                 </span>
               </Tip>
+              {item.goal && (
+                // goal 队列项角标（与移动端 `!!q.goal` 同款）：busy 时 goal 提交
+                //（含 GoalBar 编辑）入 FIFO 是既定设计，但无标识会被误认为普通消息。
+                <Tip content={t('queueGoalTip')} side="bottom">
+                  <span className="flex shrink-0 items-center self-center rounded bg-bg-panel px-1 py-0.5 text-[10px] text-accent">
+                    <Target size={10} />
+                  </span>
+                </Tip>
+              )}
               {item.source === 'cron' && (
                 // 定时任务角标：会话忙碌时由主进程插入的排队消息，与用户手打
                 // 排队区分；hover 提示任务名与「本轮结束后自动发送」。
@@ -1680,7 +1712,9 @@ function EngineBadge({
   );
 }
 
-function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** 导出供单测：权限档位菜单的 portal 契约回归（菜单必须 portal 出底栏收放容器，
+ *  否则被 overflow 裁剪链吃掉 → 「点了没反应、菜单弹不出来」）。 */
+export function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const ui = useChatStore((s) => s.ui[sessionId]);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -1692,6 +1726,9 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
   });
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
+  // 触发钮锚点：本组件在底栏 AnimatedBarItem 内，菜单必须走 Dropdown 的 anchor 通道
+  // portal 到 body，就地 absolute 会被收放容器的 overflow 裁剪链裁没（点击无反应）。
+  const btnRef = useRef<HTMLButtonElement>(null);
   const current = ui?.modes.current ?? 'default';
   const options: PermissionMode[] = ['default', 'auto', 'yolo'];
   // antigravity headless 无交互式审批 → 「手动审批(default)」不可用（选了只会软拒工具）。
@@ -1703,6 +1740,7 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
     <div className="relative">
       <Tip content={label(current)}>
         <button
+          ref={btnRef}
           onClick={() => setOpen(!open)}
           className="flex items-center whitespace-nowrap rounded-full px-2.5 py-1 text-ui text-ink-soft transition hover:bg-bg-hover"
         >
@@ -1711,7 +1749,7 @@ function PermissionPicker({ sessionId }: { sessionId: string }): JSX.Element | n
         </button>
       </Tip>
       {menuOpen && (
-        <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
+        <Dropdown onClose={() => setOpen(false)} leaving={leaving} anchor={btnRef.current}>
           {options.map((m) => {
             const disabled = isAgy && m === 'default';
             const Icon = PERM_ICONS[m];
@@ -1793,6 +1831,8 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
   const races = useRaceStore((s) => s.races);
   const [open, setOpen] = useState(false);
   const { menuOpen, leaving } = useMenuAnimation(open);
+  // 同 PermissionPicker：菜单 portal 出 AnimatedBarItem 的 overflow 裁剪链。
+  const btnRef = useRef<HTMLButtonElement>(null);
   // 归属判定：宿主对话本身，或身处该赛马的某个角色会话内。
   // 与 RaceStatusPill 共用 racesForComposer，保证入口与浮层永远同口径。
   const mine = racesForComposer(Object.values(races), sessionId);
@@ -1821,6 +1861,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
           unfinished.length ? unfinishedTip : doneOnes.length ? t('composerRaceReview') : t('composerRaceStart')
         }>
         <button
+          ref={btnRef}
           onClick={() =>
             unfinished.length ? openRace(unfinished[0]!.id) : doneOnes.length ? setOpen(!open) : openSetup()
           }
@@ -1830,7 +1871,7 @@ function RaceToggle({ sessionId }: { sessionId: string }): JSX.Element {
         </button>
       </Tip>
       {menuOpen && (
-        <Dropdown onClose={() => setOpen(false)} leaving={leaving}>
+        <Dropdown onClose={() => setOpen(false)} leaving={leaving} anchor={btnRef.current}>
           <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('composerRaceMenu')}</div>
           {doneOnes.map((r) => (
             <DropdownItem
@@ -2062,7 +2103,6 @@ export function ModelPicker({
   const subagentEntryVisible = subagentCap?.level === 'per-role' && subagentRows.length > 0;
   const kimiUnifiedVisible = subagentCap?.level === 'unified';
   const subagentSpecificCount = subagentRows.filter((r) => r.effective !== 'inherit').length;
-  const subagentPending = subagentUi?.pendingKey !== undefined;
   const subagentConflict = subagentUi?.conflictActive === true && !!subagentUi?.conflictEnv;
 
   // 生效思考深度解析
@@ -2501,13 +2541,58 @@ export function ModelPicker({
                 >
                   <ChevronLeft size={14} className="shrink-0 text-ink-faint transition-colors group-hover:text-ink" />
                   <span className="font-medium text-ink">{t('subagentModels')}</span>
+                  {/* 作用域 chip：一眼区分「改本对话」与「改整个引擎」（后者只读，去设置页改）。 */}
+                  <span className="ml-auto shrink-0 rounded-md bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
+                    {subagentCap?.scope === 'global' ? t('subagentScopeEngine') : t('subagentScopeSession')}
+                  </span>
                 </button>
                 {subagentConflict && (
                   <div className="mx-3 my-1 rounded-md bg-warn/10 px-2 py-1.5 text-[10.5px] leading-4 text-warn">
                     {t('subagentEnvConflict', { env: String(subagentUi?.conflictEnv ?? '') })}
                   </div>
                 )}
-                {kimiUnifiedVisible && (
+                {/* 引擎级作用域（opencode/kimi）：这里只读 —— 该引擎的子代理模型
+                    是全局的，在对话里改会静默影响全部对话，控件位置与作用域不符
+                    会误导。唯一写入口是引擎设置页。 */}
+                {subagentCap?.scope === 'global' && subagentEngine ? (
+                  <div className="px-3 py-2">
+                    <p className="mb-1.5 text-[10.5px] leading-4 text-ink-faint">
+                      {t('subagentReadonlyHint', { engine: ENGINE_LABELS[subagentEngine] })}
+                    </p>
+                    {kimiUnifiedVisible ? (
+                      <div className="flex items-center justify-between gap-2 rounded-lg bg-bg-hover/60 px-2 py-1.5">
+                        <span className="text-[11px] text-ink-soft">{t('kimiSubagentCardTitle')}</span>
+                        <span className="shrink-0 font-mono text-[10.5px] text-ink">
+                          {(kimiUnified?.model ?? 'inherit') === 'inherit' ? t('subagentFollowMain') : kimiUnified?.model}
+                        </span>
+                      </div>
+                    ) : (
+                      subagentRows.map((row) => (
+                        <div key={row.slug} className="flex items-center justify-between gap-2 px-0.5 py-1">
+                          <span className="flex min-w-0 items-center gap-1.5">
+                            <span className="w-4 shrink-0 text-center text-[12px]">{row.icon ?? ''}</span>
+                            <span className="truncate text-[11.5px] text-ink-soft">{row.displayName}</span>
+                          </span>
+                          <span className="min-w-0 shrink-0 truncate font-mono text-[10.5px] text-ink-faint">
+                            {row.effective === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(row.effective)}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                    <button
+                      onClick={() => {
+                        // 先收起本弹层再跳设置页：留着开着会在设置页上继续盖着旧面板
+                        //（同「打开受管浏览器/桌面面板」的 openControl 既有范例）。
+                        setOpen(false);
+                        useChatStore.getState().openSettings({ engine: subagentEngine });
+                      }}
+                      className="mt-1.5 flex items-center gap-1 rounded-lg px-1.5 py-1 text-[11px] text-accent transition hover:bg-bg-hover"
+                    >
+                      {t('subagentGoEngineSettings')} <ChevronRight size={11} />
+                    </button>
+                  </div>
+                ) : null}
+                {kimiUnifiedVisible && subagentCap?.scope !== 'global' && (
                   <div className="px-1 py-1">
                     <div className="px-3 pb-1 pt-0.5">
                       <span className="block text-[10px] text-ink-faint">{t('kimiSubagentCardHint')}</span>
@@ -2526,9 +2611,9 @@ export function ModelPicker({
                     </label>
                   </div>
                 )}
-                {!kimiUnifiedVisible && subagentRows.map((row) => {
+                {!kimiUnifiedVisible && subagentCap?.scope !== 'global' && subagentRows.map((row) => {
                   const expanded = expandedSlug === row.slug;
-                  const value = row.effective === 'inherit' ? t('subagentFollowMain') : labelFor(row.effective);
+                  const value = row.effective === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(row.effective);
                   return (
                     <div key={row.slug}>
                       <button
@@ -2540,7 +2625,7 @@ export function ModelPicker({
                           <span className="w-4 shrink-0 text-center text-[12px]">{row.icon ?? ''}</span>
                           <span className="min-w-0 flex-1 truncate text-ui font-medium text-ink">{row.displayName}</span>
                           <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-soft">
-                            {value}{subagentPending && row.effective !== 'inherit' ? ' ' + t('subagentPending') : ''}
+                            {value}
                           </span>
                           {expanded ? <ChevronDown size={12} className="shrink-0 text-ink-faint" /> : <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
                         </span>
@@ -2550,7 +2635,7 @@ export function ModelPicker({
                         <div className="pb-1">
                           {subagentOptions.map((m) => (
                             <DropdownItem key={m} active={m === row.effective} onClick={() => { if (m !== row.effective) void setSubagentModel(sessionId, row.slug, m); setExpandedSlug(null); }}>
-                              <span className="pl-6">{m === 'inherit' ? t('subagentFollowMain') : labelFor(m)}</span>
+                              <span className="pl-6">{m === 'inherit' ? subagentInheritLabel(t, subagentEngine, row.slug) : labelFor(m)}</span>
                             </DropdownItem>
                           ))}
                         </div>
@@ -2558,6 +2643,14 @@ export function ModelPicker({
                     </div>
                   );
                 })}
+                {/* 生效说明一行：仅在「改动要等引擎重启、且本会话引擎此刻在跑」时
+                    出现 —— 执行中的回合不受影响，下一条消息才用新模型。空闲时
+                    不渲染（主进程已把空闲会话的引擎挂起，下次发送天然读新配置）。 */}
+                {!subagentCap?.hotApply && subagentCap?.scope !== 'global' && effectBusy && (
+                  <p className="border-t border-line/60 px-3 pb-1 pt-1.5 text-[10.5px] leading-4 text-ink-faint">
+                    {t('subagentApplyBusyHint')}
+                  </p>
+                )}
               </div>
             )}
 
@@ -2928,6 +3021,9 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
   });
   const [open, setOpen] = useState(false);
   useEscClose(open, () => setOpen(false));
+  // 触发钮锚点：本组件同样在底栏 AnimatedBarItem 内，面板就地 absolute/fixed 都会被
+  // 收放容器的裁剪链与 transform 吃掉（点击上下文环没反应）→ portal + fixed。
+  const btnRef = useRef<HTMLButtonElement>(null);
   if (!usage || usage.size <= 0) return null;
 
   const pct = Math.min(1, usage.used / usage.size);
@@ -2935,11 +3031,22 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
   const CIRC = 2 * Math.PI * R;
   const color = pct > 0.85 ? 'var(--err)' : pct > 0.65 ? 'var(--warn)' : 'var(--ink-faint)';
   const barColor = pct > 0.85 ? 'bg-err' : pct > 0.65 ? 'bg-warn' : 'bg-accent';
+  // 等宽右对齐触发钮（与旧 absolute right-0 bottom-9 同视觉；fixed 口径同 EffortPicker）。
+  const popupStyle = (): React.CSSProperties => {
+    const r = btnRef.current?.getBoundingClientRect();
+    if (!r) return {};
+    return {
+      position: 'fixed',
+      bottom: window.innerHeight - r.top + 4,
+      right: Math.max(8, window.innerWidth - r.right),
+    };
+  };
 
   return (
     <div className="relative">
       <Tip content={`${t('context')} ${Math.round(pct * 100)}% · ${fmtTokens(usage.used)} / ${fmtTokens(usage.size)} tokens`}>
         <button
+          ref={btnRef}
           onClick={() => setOpen(!open)}
           className="flex h-7 w-7 items-center justify-center rounded-lg transition hover:bg-bg-hover"
         >
@@ -2959,58 +3066,60 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
         </svg>
       </button>
       </Tip>
-      {open && (
-        <>
-          <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
-          <div className="absolute bottom-9 right-0 z-40 w-72 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
-            {/* 标题行：占用百分比大字 + 状态色点 */}
-            <div className="mb-3 flex items-baseline justify-between">
-              <span className="text-ui font-semibold">{t('ctxTitle')}</span>
-              <span className={`text-lg font-semibold tabular-nums ${pct > 0.85 ? 'text-err' : pct > 0.65 ? 'text-warn' : 'text-ink'}`}>
-                {Math.round(pct * 100)}%
-              </span>
+      {open &&
+        createPortal(
+          <>
+            <div className="fixed inset-0 z-30" onClick={() => setOpen(false)} />
+            <div style={popupStyle()} className="z-40 w-72 rounded-2xl border border-line bg-bg-input p-4 shadow-lg">
+              {/* 标题行：占用百分比大字 + 状态色点 */}
+              <div className="mb-3 flex items-baseline justify-between">
+                <span className="text-ui font-semibold">{t('ctxTitle')}</span>
+                <span className={`text-lg font-semibold tabular-nums ${pct > 0.85 ? 'text-err' : pct > 0.65 ? 'text-warn' : 'text-ink'}`}>
+                  {Math.round(pct * 100)}%
+                </span>
+              </div>
+              {/* 分段进度条 */}
+              <div className="mb-3 h-2 overflow-hidden rounded-full bg-bg-active">
+                <div className={`h-full rounded-full ${barColor} transition-all duration-300`} style={{ width: `${pct * 100}%` }} />
+              </div>
+              {/* 明细三行 */}
+              <div className="mb-3 space-y-1.5 text-[11.5px]">
+                <div className="flex justify-between">
+                  <span className="text-ink-faint">{t('ctxUsed')}</span>
+                  <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.used)}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-ink-faint">{t('ctxFree')}</span>
+                  <span className="font-mono tabular-nums text-ink">{fmtTokens(Math.max(0, usage.size - usage.used))}</span>
+                </div>
+                <div className="flex justify-between">
+                  <span className="text-ink-faint">{t('ctxWindow')}</span>
+                  <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.size)}</span>
+                </div>
+              </div>
+              {busy ? (
+                // 任务进行中不能压缩（会与正跑的回合争引擎回合）→ 给提示。
+                <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
+                  {t('compactBusy')}
+                </div>
+              ) : (
+                <>
+                  <div className="mb-3 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactConfirm')}</div>
+                  <button
+                    onClick={() => {
+                      setOpen(false);
+                      void compactSession();
+                    }}
+                    className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                  >
+                    {t('compactStart')}
+                  </button>
+                </>
+              )}
             </div>
-            {/* 分段进度条 */}
-            <div className="mb-3 h-2 overflow-hidden rounded-full bg-bg-active">
-              <div className={`h-full rounded-full ${barColor} transition-all duration-300`} style={{ width: `${pct * 100}%` }} />
-            </div>
-            {/* 明细三行 */}
-            <div className="mb-3 space-y-1.5 text-[11.5px]">
-              <div className="flex justify-between">
-                <span className="text-ink-faint">{t('ctxUsed')}</span>
-                <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.used)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-ink-faint">{t('ctxFree')}</span>
-                <span className="font-mono tabular-nums text-ink">{fmtTokens(Math.max(0, usage.size - usage.used))}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="text-ink-faint">{t('ctxWindow')}</span>
-                <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.size)}</span>
-              </div>
-            </div>
-            {busy ? (
-              // 任务进行中不能压缩（会与正跑的回合争引擎回合）→ 给提示。
-              <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
-                {t('compactBusy')}
-              </div>
-            ) : (
-              <>
-                <div className="mb-3 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactConfirm')}</div>
-                <button
-                  onClick={() => {
-                    setOpen(false);
-                    void compactSession();
-                  }}
-                  className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90"
-                >
-                  {t('compactStart')}
-                </button>
-              </>
-            )}
-          </div>
-        </>
-      )}
+          </>,
+          document.body,
+        )}
     </div>
   );
 }
@@ -3120,6 +3229,8 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
   // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
   // （如 agy 切号/充值后 relaunch），沿用原控制面。
   const claudeBlockedTerminal = meta?.engine === 'claude' && goal.status === 'blocked';
+  // 中途替换能力（与 Composer 底栏同口径：能力快照优先、未启动按 codex 兜底）。
+  const goalLiveEdit = meta?.capabilities?.goalLiveEdit ?? meta?.engine === 'codex';
   const terminalGoal = claudeBlockedTerminal;
   const statusKey =
     goal.status === 'blocked'
@@ -3167,9 +3278,11 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
             <Pause size={11} />
           </IconBtn>
         ))}
-        <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
-          <Pencil size={11} />
-        </IconBtn>
+        {(!busy || goalLiveEdit) && (
+          <IconBtn title={t('goalEdit')} onClick={() => onEdit(cleanGoalObjective(goal.objective))}>
+            <Pencil size={11} />
+          </IconBtn>
+        )}
         <IconBtn title={t('goalDelete')} onClick={() => setDeleteOpen(true)}>
           <Trash2 size={11} />
         </IconBtn>
@@ -3348,7 +3461,7 @@ export function AddMenu({
     }
     const enabled = kind === 'browser' ? browserUse : computerUse;
     if (!enabled) {
-      useChatStore.setState({ settingsOpen: true });
+      useChatStore.getState().openSettings();
       return;
     }
     useChatStore.getState().setRightPanel(sessionId, { activeTab: kind, open: true });

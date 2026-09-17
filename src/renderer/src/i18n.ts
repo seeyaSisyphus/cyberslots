@@ -9,6 +9,7 @@
  */
 
 import type { RaceAdoptStrategy, RaceRole, RaceStage } from '@shared/race';
+import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import type { EngineId } from '@shared/types';
 import { useChatStore } from './store/chatStore';
 
@@ -137,6 +138,18 @@ export function agyWindowLabel(t: (k: MsgKey, p?: TParams) => string, group: str
   if (group === '5小时') return t('quota5h');
   if (group === '7天') return t('quota7d');
   return group;
+}
+
+/** 子代理「不覆盖」档的展示名。omp 的 scout/sonic 落 `@smol`、reviewer 落
+ *  `@slow`（源自引擎启动时的默认模型），并不跟随当前主模型 —— 必须如实点出，
+ *  否则用户会以为留空即跟随主模型（2026-09-16 用户实拍反馈）。 */
+export function subagentInheritLabel(
+  t: (k: MsgKey, p?: TParams) => string,
+  engine: EngineId | undefined,
+  slug: string,
+): string {
+  const role = builtinRoleInheritAlias(engine, slug);
+  return role ? t('subagentInheritUsesRole', { role }) : t('subagentFollowMain');
 }
 
 const RACE_ADOPT_KEYS: Record<RaceAdoptStrategy, MsgKey> = {

@@ -8,7 +8,7 @@
 
 在现代 AI Coding Agent 中，多智能体协同（Subagents / Delegated Tasks）已成为复杂工程研发、代码探索排查与自动化审查的核心工作流。然而，各大主流引擎底层的子代理架构理念与配置机制存在显著分歧：
 
-1. **OMP（Oh My Pi）**：原生内置了 7 个特化 Agent 角色（`scout`、`sonic`、`task`、`librarian`、`reviewer`、`security-reviewer`、`designer`），各角色具备固定的工具集与提示词，其 CLI 协议原生支持通过配置项 `task.agentModelOverrides`（键值对）直接为指定角色覆写生效模型；
+1. **OMP（Oh My Pi）**：原生内置了 5 个特化 Agent 角色（`scout`、`sonic`、`task`、`reviewer`、`security-reviewer`；2026-09-17 校正：librarian / designer 已被上游移除），各角色具备固定的工具集与提示词，其 CLI 协议原生支持通过配置项 `task.agentModelOverrides`（键值对）直接为指定角色覆写生效模型；
 2. **Codex**：内置了 `default`、`explorer`、`worker` 等角色，在多代理机制（multi-agent v2）下支持在配置中根据角色类型声明覆盖模型；
 3. **OpenCode**：内置了 `general`（通用编码）与 `explore`（快速探索）子代理，支持在 `OPENCODE_CONFIG_CONTENT` 配置中按 `agent.<name>.model` 注入特定模型；
 4. **Claude Code**：其 CLI 官方内置的探索与计划角色均硬编码编译在二进制内，无法通过外部配置修改模型；但 CLI 协议支持在会话初始化阶段通过控制协议 `initialize.agents` 动态注册自定义子代理（指定 `model`、`prompt`、`tools`、`description`）；
@@ -40,14 +40,14 @@
 
 ```typescript
 export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> = {
+  // 2026-09-17 校正：omp 18.x 实际内建 5 个角色（EMBEDDED_AGENT_DEFS）。早先的
+  // librarian / designer 已被上游移除，保留只会得到永不生效的死配置。
   omp: [
-    { slug: 'scout', displayName: 'Scout', icon: '🔍', description: '只读代码库探索与快速代码分析，返回高压缩上下文', model: 'inherit' },
-    { slug: 'sonic', displayName: 'Sonic', icon: '⚡', description: '严格机械性更新或数据采集，低推理成本模型', model: 'inherit' },
-    { slug: 'task', displayName: 'Task', icon: '📋', description: '通用多步骤任务子代理，具备完整工具调用能力', model: 'inherit' },
-    { slug: 'librarian', displayName: 'Librarian', icon: '📚', description: '代码库知识、文档与架构规范检索子代理', model: 'inherit' },
-    { slug: 'reviewer', displayName: 'Reviewer', icon: '🧐', description: '代码审查专家，针对修改做质量与规范评审', model: 'inherit' },
-    { slug: 'security-reviewer', displayName: 'Security', icon: '🛡️', description: '代码安全性分析专家，证据驱动的漏洞排查', model: 'inherit' },
-    { slug: 'designer', displayName: 'Designer', icon: '🎨', description: '架构与系统设计专家，负责方案设计与推导', model: 'inherit' },
+    { slug: 'scout', displayName: 'Scout', icon: '🔍', description: 'omp 内置快速侦察代理。', prompt: '', model: 'inherit' },
+    { slug: 'sonic', displayName: 'Sonic', icon: '⚡', description: 'omp 内置极速代理。', prompt: '', model: 'inherit' },
+    { slug: 'task', displayName: 'Task', icon: '🛠', description: 'omp 内置任务执行代理。', prompt: '', model: 'inherit' },
+    { slug: 'reviewer', displayName: 'Reviewer', icon: '👁', description: 'omp 内置代码审查代理。', prompt: '', model: 'inherit' },
+    { slug: 'security-reviewer', displayName: 'Security Reviewer', icon: '🛡', description: 'omp 内置安全审查代理。', prompt: '', model: 'inherit' },
   ],
   codex: [
     { slug: 'default', displayName: 'Default', icon: '🤖', description: '通用多步骤任务子代理', model: 'inherit' },
@@ -66,25 +66,24 @@ export const BUILTIN_SUBAGENT_ROLES: Partial<Record<EngineId, SubagentRole[]>> =
 为了兼顾「内置角色始终可见」与「用户只持久化改动项」的原则，前端渲染与主进程投影统一调用纯函数 `mergedSubagentRoles`：
 
 ```typescript
-export function mergedSubagentRoles(engine: EngineId | undefined, stored: SubagentRole[] | undefined): SubagentRole[] {
-  const builtins = engine ? BUILTIN_SUBAGENT_ROLES[engine] : undefined;
-  if (!builtins?.length) return stored ?? [];
+export function mergedSubagentRoles(engine: string | undefined, stored: SubagentRole[] | undefined): SubagentRole[] {
+  const builtins = engine ? ((BUILTIN_SUBAGENT_ROLES as Record<string, SubagentRole[] | undefined>)[engine] ?? []) : [];
   const bySlug = new Map((stored ?? []).map((r) => [r.slug, r]));
-  const out: SubagentRole[] = builtins.map((b) => {
-    const override = bySlug.get(b.slug);
-    return override ? { ...b, model: override.model } : b;
-  });
+  const out: SubagentRole[] = builtins.map((b) => ({ ...b, model: bySlug.get(b.slug)?.model ?? b.model }));
   // 追加用户在内置角色之外额外新建的高级自定义角色
-  for (const role of stored ?? []) {
-    if (!builtins.some((b) => b.slug === role.slug)) out.push(role);
-  }
+  for (const role of stored ?? []) if (!builtins.some((b) => b.slug === role.slug)) out.push(role);
   return out;
 }
+
+/** 逐引擎比对两张角色表，返回**内容真的变了**的引擎（待生效入队只针对它们）。 */
+export function changedSubagentRoleEngines(before, after): EngineId[] { /* JSON 逐引擎等值比对，见源码 */ }
 ```
 
 - **保证内置角色不可删除**：内置角色的名称、图标与功能定位始终与官方版本保持绝对同步；
 - **配置轻量化存储**：用户只在 `settings.subagentRoles[engine]` 中写入发生变更的角色（`{ slug: 'scout', model: '...' }`）；
-- **回退安全**：当用户在下拉框选回「跟随主模型（`inherit`）」时，无需冗余配置，随时无缝回归引擎原生模型。
+- **回退安全**：当用户在下拉框选回「引擎默认（`inherit`）」时，无需冗余配置，随时无缝回归引擎原生模型；
+
+- **「不覆盖」的真实语义（2026-09-17 补齐）**：内置角色留空**不等于**「跟随当前主模型」——`BUILTIN_ROLE_INHERIT_PATTERN`（同文件）是唯一真源：omp 的 `scout`/`sonic` 走 `@smol`、`reviewer` 走 `@slow`（经 `settings.modelRoles` 展开，未配置时回落 `modelRoles.default`，即**该会话进程启动时**的主模型），`task`（`@task`）与 `security-reviewer`（无 frontmatter）才跟随当前主模型 —— 双端 inherit 文案必须消费该真源，严禁笼统写「跟随主模型」造成认知倒错；
 
 ---
 
@@ -113,14 +112,15 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
     }
   }
   ```
-- 写入会话运行时的 `--config` 覆盖层文件，进程启动时即时生效。
+- 写入会话运行时的 `--config` 覆盖层文件，**进程启动时**生效（2026-09-17 收口：改配置后由 SessionManager 在该引擎空闲时挂起进程实现落地，严禁在此路径上打断在途回合；真机实测 overlay 优先级 = `--config` > `~/.omp/agent/config.yml` > agent frontmatter > 会话当前模型）。
 - **运行时实际解析模型提取（2026-09-13 补齐，详见 §4.203）**：除了配置下发覆盖，OMP 适配器现从 ACP `tool_call_update.rawOutput.details.progress[].resolvedModel` 提取运行时真实解析的模型，单发与批量并行槽位双级回填任务卡 `subagent.model`，实现配置覆盖与回退态的真实可视。
 
 ### 3.2 Codex 角色映射
 - 区分内置角色与自定义角色：
   - **内置角色**：保持原生 slug（如 `explorer`），直接覆写目标角色的 `model` 字段；
   - **自定义角色**：自动追加 `cs-` 前缀命名空间（如 `cs-myrole`），写入完整 role 配置；
-- 输出 TOML 覆盖文件并随 `-c` 命令行注入。
+- 输出 TOML 覆盖文件并随 `-c` 命令行注入；
+- **角色文件语义（2026-09-17 真机实测确立）**：`agents.<slug>.config_file` **只覆盖文件里写了的字段** —— 只写 `name`/`description`/`model` 即可换模型且不清空该角色原有指令（内置 explorer 本身没有独立 developer_instructions）；`description` 是**必填**字段（只有 `name` 的文件会被 `Ignoring malformed agent role definition` 整体丢弃 → 覆盖静默失效，故生成侧对空描述做兜底）；`developer_instructions` 是「写了才注入」，自定义角色必须携带。
 
 ### 3.3 OpenCode 保护性注入
 - OpenCode 通过 `OPENCODE_CONFIG_CONTENT` 环境变量注入配置；
@@ -189,7 +189,7 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 在根目录 `AGENTS.md` 沉淀强制契约：
 
 > **引擎内置子代理角色模型覆盖与自定义角色分流契约（强制）**：
-> 对具备固有内置角色的引擎（omp: scout/sonic/task 等 7 角色；codex: default/explorer/worker 3 角色；opencode: general/explore 2 角色），设置页与选择器统一通过 `mergedSubagentRoles` 直出内置角色列表，以只读卡片形式仅提供模型覆盖选择（「跟随主模型」不写覆盖保持引擎默认），严禁迫使用户重复手工新建内置角色；投影层（SessionManager）对内置角色严格保持原名 slug，且 opencode 等引擎仅注入 `{ model }` 覆盖项，严禁覆写引擎原生 prompt/description/mode/tools 造成内置行为断层；仅对 CLI 原生角色无法按角色绑定模型的引擎（Claude Code）开放完整自定义角色创建，并经 `initialize.agents` 动态下发。
+> 对具备固有内置角色的引擎（omp: scout/sonic/task/reviewer/security-reviewer 5 角色（librarian/designer 已被上游移除）；codex: default/explorer/worker 3 角色；opencode: general/explore 2 角色），设置页与选择器统一通过 `mergedSubagentRoles` 直出内置角色列表，以只读卡片形式仅提供模型覆盖选择（「跟随主模型」不写覆盖保持引擎默认），严禁迫使用户重复手工新建内置角色；投影层（SessionManager）对内置角色严格保持原名 slug，且 opencode 等引擎仅注入 `{ model }` 覆盖项，严禁覆写引擎原生 prompt/description/mode/tools 造成内置行为断层；仅对 CLI 原生角色无法按角色绑定模型的引擎（Claude Code）开放完整自定义角色创建，并经 `initialize.agents` 动态下发。
 
 ---
 
@@ -198,7 +198,11 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 ### 6.1 单元测试矩阵
 - `src/shared/subagentPresets.test.ts`：
   - 内置角色合并逻辑验证（缺省为 inherit、用户存储覆盖生效、非内置自定义角色追加）；
-  - OMP 7 个内置角色全覆盖断言；
+  - OMP 5 个内置角色全覆盖断言（2026-09-17 校正，随上游移除 librarian/designer）；
+- `src/shared/subagentPresets.merge.test.ts`：逐引擎增量合并（空数组 = 清空该引擎、缺键 = 保留）、`changedSubagentRoleEngines` 只报真变了的引擎；
+- `src/main/engine/SessionManager.subagentApply.test.ts`：空闲即挂起 / 忙则排队 / 后台子代理在跑不挂起、kimi host 级配置 `requestSubagentApply` 触发空闲换代重启、`refreshSubagentRoles(changed)` 只挂起变化引擎、会话关闭摘除 pending；
+- `src/main/engine/SessionManager.subagentSlug.test.ts`：内置角色会话级准入（含首次覆盖）、非法模型值（claude `default` 槽位）拒绝且不写脏 meta、codex spawn 参数投影；
+- `mobile/src/components/SessionToolbar.subagents.test.tsx` / `mobile/src/pages/SettingsPage.engineDefaults.test.tsx`：移动端双入口真 DOM 渲染（inherit 别名点名、全局作用域只读、角色候选过滤、改一条不删其余）；
   - 存储非法/空数据时的鲁棒性回退；
 - `src/main/engine/claude/ClaudeAdapter.subagents.test.ts`：
   - `initialize.agents` 控制请求组装与发送测试；
@@ -223,7 +227,71 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
    - `npm run typecheck:web` 100% 零错误通过；
    - `npx tsc -p tsconfig.node.json` 零错误通过；
    - 全量 8 个关键测试文件 121 项单测 100% 通过。
+4. **五引擎真机探针（2026-09-17 收口）**：
+   - `scripts/probe-omp-agent-model-override.mjs`：真机派发 scout 子代理，基线 `resolvedModel` 取自 config.yml、带 overlay 后变为 overlay 指定值（事件流 `progress[].resolvedModel` 与子会话 `model_change` 双证）→ `task.agentModelOverrides` 生效；
+   - `scripts/probe-codex-agent-role.mjs`：启动期校验矩阵（非法 TOML / 缺 description → `Ignoring malformed agent role definition`；缺 `developer_instructions` → 静默通过）+ 真实 spawn explorer（父线程模型 ≠ 子线程模型 → 文件里的 `model` 生效；无 instructions 变体的子代理上下文与内置基线逐条一致 → 无指令被清空）；
+   - `scripts/probe-kimi-secondary-model.mjs`：真实 kimi web（隔离 home）验证统一子代理模型经 `POST /api/v1/config` 落 server 并可回读，`stop() → ensure()` 换代后为新值（证伪「只换内存 key」）；
+   - `scripts/probe-claude-agents-init.mjs` / `scripts/probe-opencode-agents-config.mjs`：Claude `initialize.agents` wire 与 OpenCode `OPENCODE_CONFIG_CONTENT` 注入的真 CLI / 真 serve 验证。
 
 ---
+
+---
+
+## 7. 2026-09-17 收口：会话级覆盖双端落地与「生效链路」闭环
+
+本轮把「角色模型可配」从**桌面设置页单入口**补齐为**双端三入口**，并把「改完什么时候生效」这条链路一次性收口 —— 起因是用户反馈「切了主模型，子代理还跑旧模型」，排查后发现既有实现存在三类**功能设计遗漏**：入口只规划了桌面、生效时机没有权威编排、跨端写入缺少增量语义。
+
+### 7.1 入口补齐（双端三入口）
+- 移动端设置页「子代理角色」卡（`mobile/src/pages/SettingsPage.tsx`）：内置 ⊕ 已存合并直出，只改模型；
+- 移动端会话抽屉「子代理模型」视图（`mobile/src/components/SessionToolbar.tsx`）：per-role 引擎可改（写 `meta.subagentOverrides`），`global` 作用域（opencode/kimi）只读并给出「去引擎设置修改」出口；
+- 桌面 Composer / 设置页保持原入口并同口径收口；移动端经 `#settings?engine=<id>` 深链直达对应引擎页。
+
+### 7.2 生效链路（改完何时生效）
+- `SessionManager` 统一编排：`markSubagentApplyPending(engine[, sessionId])` → 空闲即挂起（codex/omp，下次发送懒唤醒原生续接）/ 全引擎空闲才换代重启（opencode/kimi 共享 server）；**忙时绝不挂起**（`canSuspendAdapter` 覆盖 running/awaiting/派发在途/goal/`bgAlive`/`bgPending`/race/sidechat）；
+- 收口补强：后台账本归零（`background.status` alive/pending 双零）与会话关闭（`close()`）都会重新收敛待生效集合，杜绝「等 N 个对话执行结束自动生效」长期悬挂与 pending 计数虚高；
+- kimi 统一子代理模型是 **host 级**配置：设置写入路径（桌面 `IPC.settingsSet` + 手机 `settings.update`）在值真变时显式 `requestSubagentApply('kimi')` —— host 内指纹自动换代已移除（那会打断在途回合），少这一步改设置永不生效（真机探针实证）；
+- 生效进度经 `IPC.subagentApplyStatus` 推送渲染层（设置页 `SettingEffectToast` 提示「N 个对话执行结束后自动生效」），claude 为 `hotApply`（`initialize.agents` 回合边界下发）不入队。
+
+### 7.3 跨端增量写与准入
+- `mergeSubagentRolesPatch`（`@shared/subagentPresets`）是逐引擎增量语义的唯一真源：缺键 = 保留、`[] `= 清空该引擎（回落内置）；合并在 `sanitize` **之前**执行（sanitize 会丢空数组键，之后无法区分「清空」与「未提供」）；
+- 手机 RPC 层**不再**预合并一次（预合并把清空表达成删键，再进 `SettingsStore.set` 的第二遍合并会被当成「未提供」→ 被删引擎复活）；桌面 `SettingsSubagents` 与手机设置页都改为只提交被改引擎，杜绝跨端并发各自回写整表互相回滚；
+- 模型值准入统一走 `isValidSubagentModel`：claude 的 `default` 只是主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝，桌面/移动端选项与 `setSubagentModel` 入口双双拦截；
+- 移动端角色卡以**已存表**为基准改模型（命中只换 model、未命中才追加），只有内置 slug 允许在 `inherit` 时折回真覆盖 —— 修掉「改一条、其余 inherit 自定义角色连同 prompt/tools 被整表覆盖删除」的数据丢失缺陷。
+
+### 7.4 验证
+- `npm run typecheck`（node + web + `hooks-guard` + `check-reuse`）全绿；`npm run build:mobile` 通过；`npx vitest run` 372 文件 / 3109 项全绿；
+- 真机探针见 §6.2 第 4 条（omp 覆盖生效 / codex 角色文件语义 / kimi 换代落地 / claude 与 opencode 注入链路）。
+---
+
+## 8. 生效链路收口（2026-09-17 第二轮：清空语义 / 挂起时序安全 / 外部实例诚实降级）
+
+> 本节记录第二轮评审收口：修掉「改回跟随主模型却不生效」「挂起时序把在途进程打断」「外部实例谎报已生效」三类缺陷。判据：**功能设计遗漏补齐**（原设计只规划了「改配置 → 挂起」，漏了清空语义、启动窗口与不可写实例的诚实反馈）。
+
+### 8.1 provider 唯一真源与「显式清空」（改得回去，才算改得动）
+
+- **真源唯一**：`OpencodeServerHost.setSubagentConfigProvider()` / `KapServerHost.setSecondaryModelProvider()` 注册后即**唯一真源**，适配器构建期传入的快照（`OpencodeAdapter` 的 `opts.subagentConfig`）一律不参战 —— 否则「打开设置那一刻」的旧值会盖掉后续更新；
+- **空值 = 真清除**（关键回归点）：`ensure()` 对 provider 返回值**无条件赋值**（`this.subagentConfig = next` / `this.secondaryModel = next`）。旧写法 `if (next) …` 会让清空变成「不覆盖」，下次 spawn 仍注入已删除的角色配置（表现为重启了却没生效）；
+- **opencode**：空配置时 spawn env 不带 `OPENCODE_CONFIG_CONTENT`（回归由真机探针锁定：注入 → 换代 → 清空后 `GET /config` 里该 agent 条目必须消失）；
+- **kimi**：spawn env 显式写 `KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = 有配置 ? '1' : '0'`。KAP 的 `POST /api/v1/config` 是 merge 语义，早期版本写进用户 `config.toml` 的 `[secondary_model]` 无法用空对象清除 —— **只有这个 env 开关能压过残留配置**，让子代理真正回到「继承主模型」。
+
+### 8.2 挂起时序安全（谁算忙、什么时候算干净）
+
+- **启动窗口算忙**：判据收敛为单一真源 `engineBusySessions(engine)`（`engineFullyIdle` 与 UI 报数同源）。kimi 在 `buildAdapter` 里先 `ensure()` KAP server 才返回 adapter，此刻若判「空闲」就会把正在握手的 server 停掉 → 启动失败并**永久降级到 ACP**（还会污染兼容审计）；现在 `starting`（或 `status==='starting'`）一律计入阻塞；
+- **`closed` 不算忙**：引擎进程已退出（`closed`）的会话不挡换代（`stop()` 对已停 host 是幂等空操作），并从待生效集合摘除 —— 否则 pending 会永久挂着不收敛；
+- **不可挂起会话不入队**：赛马角色 / sidechat 分支恒不可挂起（`canSuspendAdapter` 明拒），把它们收进待生效集只会让计数永不归零；它们的进程随自身生命周期自然读新配置；
+- **挂起后串行等死透**：`suspendAdapter` 把 dispose promise 登记在案（identity 比对自删），下一次 spawn 前 `awaitAdapterDisposal()` 串行等待（10s 超时兜底）—— 「改设置即刻挂起」把「改完立刻发消息」变成常见时序，不等就会撞旧进程残留的状态文件锁（codex sqlite state）。
+
+### 8.3 外部实例诚实降级（绝不谎报已生效）
+
+- kimi 复用**用户自跑的** `kimi web` 实例时，进程不归应用杀、`patchSecondaryModel` 直接跳过 —— 配置根本写不进去；
+- 判定为**实时判据**（`subagentApplyDegradedFor`：确配了模型 ∧ 当前是外部实例），不做缓存：`KapServerHost.onServerOwnershipChange()` 在「自有进程起好」「adopt 外部实例」时回调 `SessionManager` 重新推送，覆盖「先改设置、之后才开会话触发 adopt」与「外部实例退出、自有 server 接管」两个时序；
+- 渲染层收到 `degraded: true` 时**不弹「已生效」**，改在 kimi 卡显示「外部实例接管中，未应用」；窗口重开由 `pushSubagentApplyStatus()` 回放当前状态（含 degraded 现算）。
+
+### 8.4 验证（实测）
+
+- `npm run typecheck`（node + web + `hooks-guard` + `check-reuse`）全绿；`npm test` **378 文件 / 3147 用例**全绿；
+- **真机探针**：`scripts/probe-opencode-agent-config.mjs`（打包真实 `OpencodeServerHost` + 起真实 `opencode serve` + 真实 HTTP 读回 `GET /config`）三断言全过：注入的 agent 条目进引擎 / 清空后换代 / 换代后旧条目消失；用旧实现（`if (next)`）跑同一探针第三条**必红**（真机证伪）。kimi 侧探针验证 `stop()→ensure()` 换代后 `POST /api/v1/config` 落新值、进程确为新生；
+- **单元与证伪**：`SessionManager.subagentApplyEvents.test.ts`（走真实 `onEngineEvent` 接线，非手调私有 flush）、`OpencodeServerHost.test.ts` / `KapServerHost.test.ts`（桩外部世界测真身）、`SettingsSubagents.scope.test.tsx`（实渲染 chip 与状态行）；把修复点逐个改坏（provider 赋值 / kimi 开关 / 赛马过滤 / 后台 drain 补挂起 / 启动窗口算忙 / 归属回调 / degrade 判据）→ 对应用例**各自变红**后还原。
+
 
 > [← 返回功能索引](../index.md)

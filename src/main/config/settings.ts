@@ -6,10 +6,10 @@
  */
 
 import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
-import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
+import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
 import { defaultSTTSettings, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
@@ -17,9 +17,11 @@ import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/e
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
+import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { log } from '../log/logger';
+import { reportPersistError, retainCorruptCopy, writeJsonAtomicSync } from '../util/atomicFile';
 
 const ENGINE_IDS: EngineId[] = ['codex', 'opencode', 'kimi', 'omp', 'antigravity', 'claude', 'dsh'];
 
@@ -591,6 +593,13 @@ const DEFAULTS: AppSettings = {
     popupBounds: null,
   },
   fsGuard: [],
+  shadowGit: {
+    maxFiles: 200_000,
+    maxBytes: 4 * 1024 ** 3,
+    minFreeBytes: 1.5 * 1024 ** 3,
+    maxRepoBytes: 2 * 1024 ** 3,
+    allowDriveRoot: false,
+  },
   mcpServers: [],
   skills: [],
   userPricing: [],
@@ -669,6 +678,22 @@ function sanitizeErrorRetry(raw: unknown): AppSettings['errorRetry'] {
       typeof r.jitterRatio === 'number' && Number.isFinite(r.jitterRatio)
         ? Math.max(0, Math.min(0.5, r.jitterRatio))
         : d.jitterRatio,
+  };
+}
+
+/** 影子 git 容量闸门消毒：字段级非法回退 DEFAULTS.shadowGit。 */
+function sanitizeShadowGitSettings(raw: unknown): ShadowGitSettings {
+  const d = DEFAULTS.shadowGit;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return d;
+  const r = raw as Record<string, unknown>;
+  const num = (v: unknown, fallback: number): number =>
+    typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.round(v) : fallback;
+  return {
+    maxFiles: num(r.maxFiles, d.maxFiles),
+    maxBytes: num(r.maxBytes, d.maxBytes),
+    minFreeBytes: num(r.minFreeBytes, d.minFreeBytes),
+    maxRepoBytes: num(r.maxRepoBytes, d.maxRepoBytes),
+    allowDriveRoot: typeof r.allowDriveRoot === 'boolean' ? r.allowDriveRoot : d.allowDriveRoot,
   };
 }
 
@@ -837,6 +862,7 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     documentAttachments: sanitizeDocumentAttachments(s.documentAttachments),
     browser: sanitizeBrowserSettings(s.browser),
     fsGuard: sanitizeFsGuardRules(s.fsGuard),
+    shadowGit: sanitizeShadowGitSettings(s.shadowGit),
     mcpServers: sanitizeMcpServers(s.mcpServers),
     skills: sanitizeSkills(s.skills),
     userPricing: sanitizeUserPricing(s.userPricing),
@@ -905,8 +931,38 @@ function migrate(stored: Record<string, unknown>): AppSettings {
   };
 }
 
+/** 远程控制身份（hostId / hostSecret / 设备台账）——独立落盘 remote-identity.json。
+ *  2026-09-15 磁盘写满事故教训：身份与高频重写的偏好设置共用 settings.json，
+ *  文件被 ENOSPC 截断后身份连带丢失（hostId/secret 重置 + 设备台账清空），全端失联。
+ *  分离后偏好文件损坏不再连坐身份；get()/set() 对外接口不变——读取时合并、
+ *  写入时拆分，settings.json 落盘投影恒剥离身份字段。 */
+interface RemoteIdentity {
+  hostId: string;
+  hostSecretEncrypted: string;
+  devices: RemoteDeviceRecord[];
+}
+
+const EMPTY_IDENTITY: RemoteIdentity = { hostId: '', hostSecretEncrypted: '', devices: [] };
+
+function sameDevices(a: RemoteDeviceRecord[], b: RemoteDeviceRecord[]): boolean {
+  if (a.length !== b.length) return false;
+  return a.every((d, i) => {
+    const e = b[i]!;
+    return (
+      d.deviceId === e.deviceId &&
+      d.deviceName === e.deviceName &&
+      d.tokenHash === e.tokenHash &&
+      d.pairedAt === e.pairedAt &&
+      d.lastSeenAt === e.lastSeenAt
+    );
+  });
+}
+
 export class SettingsStore {
   private cached: AppSettings | undefined;
+  private identity: RemoteIdentity | undefined;
+  private settingsCorrupt = false;
+  private identityCorrupt = false;
 
   constructor(private readonly dir = app.getPath('userData')) {}
 
@@ -914,19 +970,83 @@ export class SettingsStore {
     return join(this.dir, 'settings.json');
   }
 
+  private get identityFile(): string {
+    return join(this.dir, 'remote-identity.json');
+  }
+
+  /** 启动自检：设置/身份文件是否因损坏回退（index.ts 据此对用户告警，不再静默）。 */
+  corruptLoadInfo(): { settings: boolean; identity: boolean } {
+    this.get(); // 强制完成惰性加载（含身份文件）
+    return { settings: this.settingsCorrupt, identity: this.identityCorrupt };
+  }
+
+  /** 身份文件惰性加载；解析失败留证后按「无身份」处理（远程需重新配置/配对）。 */
+  private loadIdentity(): RemoteIdentity {
+    if (this.identity) return this.identity;
+    let id = EMPTY_IDENTITY;
+    if (existsSync(this.identityFile)) {
+      try {
+        const raw = readFileSync(this.identityFile, 'utf8').replace(/^\uFEFF/, '');
+        const r = sanitizeRemoteSettings(JSON.parse(raw));
+        if (r) id = { hostId: r.hostId, hostSecretEncrypted: r.hostSecretEncrypted, devices: r.devices };
+      } catch (err) {
+        this.identityCorrupt = true;
+        const kept = retainCorruptCopy(this.identityFile);
+        log.error('settings', 'failed to read remote-identity.json, identity unavailable', { file: this.identityFile, kept }, err);
+      }
+    }
+    this.identity = id;
+    return id;
+  }
+
+  private persistIdentity(): void {
+    if (!this.identity) return;
+    mkdirSync(this.dir, { recursive: true });
+    try {
+      writeJsonAtomicSync(this.identityFile, this.identity);
+    } catch (err) {
+      reportPersistError('settings', this.identityFile, err);
+    }
+  }
+
   get(): AppSettings {
     if (this.cached) return this.cached;
     let settings = { ...DEFAULTS };
+    let diskRemoteHadIdentity = false;
     if (existsSync(this.file)) {
       try {
         // BOM 容忍：外部工具（如 PowerShell）重写过的文件可能带 UTF-8 BOM。
         const raw = readFileSync(this.file, 'utf8').replace(/^\uFEFF/, '');
         settings = migrate(JSON.parse(raw) as Record<string, unknown>);
       } catch (err) {
-        log.error('settings', 'failed to read settings.json, using defaults', { file: this.file }, err);
+        // 损坏留证：被截断的 JSON 往往大部分内容还在，留证才能事后人工捞回配置。
+        this.settingsCorrupt = true;
+        const kept = retainCorruptCopy(this.file);
+        log.error('settings', 'failed to read settings.json, using defaults', { file: this.file, kept }, err);
       }
     }
+    // 身份迁移（一次性）：旧版身份字段在 settings.json 内 → 挪到 remote-identity.json
+    // 权威源；随后的 persist 落盘投影自动把 settings.json 里的身份字段剥离。
+    const diskRemote = settings.remote;
+    if (diskRemote && (diskRemote.hostId || diskRemote.hostSecretEncrypted || diskRemote.devices.length)) {
+      diskRemoteHadIdentity = true;
+      const cur = this.loadIdentity();
+      if (!cur.hostId && !cur.hostSecretEncrypted && cur.devices.length === 0) {
+        this.identity = { hostId: diskRemote.hostId, hostSecretEncrypted: diskRemote.hostSecretEncrypted, devices: diskRemote.devices };
+        this.persistIdentity();
+      }
+    }
+    const identity = this.loadIdentity();
+    const hasIdentity = !!(identity.hostId || identity.hostSecretEncrypted || identity.devices.length);
+    if (settings.remote || hasIdentity) {
+      const base = settings.remote ?? sanitizeRemoteSettings({})!;
+      settings = {
+        ...settings,
+        remote: { ...base, hostId: identity.hostId, hostSecretEncrypted: identity.hostSecretEncrypted, devices: identity.devices },
+      };
+    }
     this.cached = settings;
+    if (diskRemoteHadIdentity) this.persist(settings);
     return settings;
   }
 
@@ -936,7 +1056,14 @@ export class SettingsStore {
     if (patch.mcpServers !== undefined) clean.mcpServers = sanitizeMcpServers(patch.mcpServers);
     if (patch.motionPack !== undefined) clean.motionPack = sanitizeMotionPack(patch.motionPack);
     if (patch.skills !== undefined) clean.skills = sanitizeSkills(patch.skills);
-      if (patch.subagentRoles !== undefined) clean.subagentRoles = sanitizeSubagentRoles(patch.subagentRoles);
+      if (patch.subagentRoles !== undefined) {
+        // 逐引擎合并（先合并再 sanitize：sanitize 会丢空数组键，之后就分不清
+        // 「清空该引擎」与「未提供」）—— 跨端只提交自己改的引擎，整字段覆盖会
+        // 洗掉其它引擎的角色表（同 engineDefaults 的教训）。
+        clean.subagentRoles = sanitizeSubagentRoles(
+          mergeSubagentRolesPatch(this.get().subagentRoles, patch.subagentRoles),
+        );
+      }
       if (patch.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(patch.kimiSubagentModel);
 
     if (patch.userPricing !== undefined) clean.userPricing = sanitizeUserPricing(patch.userPricing);
@@ -949,11 +1076,25 @@ export class SettingsStore {
     if (patch.browserUse !== undefined) clean.browserUse = sanitizeBrowserUseSettings({ ...this.get().browserUse, ...patch.browserUse }, {});
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
+    if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit });
     if (patch.stt !== undefined) clean.stt = sanitizeSTTSettings({ ...(this.get().stt ?? defaultSTTSettings()), ...patch.stt });
     // engineDefaults 是「每引擎一条」映射：按引擎维度合并（未提供的引擎保留原值，
     //  '' / null / 纯空白 = 清除该字段），避免部分表写入洗掉其它引擎的默认值。
     if (patch.engineDefaults !== undefined) {
       clean.engineDefaults = mergeEngineDefaultsPatch(this.get().engineDefaults, patch.engineDefaults);
+    }
+    // 身份字段拆分写 remote-identity.json（settings.json 落盘投影由 persist 剥离）。
+    if (clean.remote) {
+      const { hostId, hostSecretEncrypted, devices } = clean.remote;
+      const prevId = this.loadIdentity();
+      if (!hostId && !hostSecretEncrypted && devices.length === 0) {
+        // 空身份 = 补丁不携带身份（或 sanitize 剥掉了非法身份）：回填当前身份，
+        // 绝不把空身份当「清空身份」落盘——防部分 remote 补丁误抹配对台账。
+        clean.remote = { ...clean.remote, ...prevId };
+      } else if (hostId !== prevId.hostId || hostSecretEncrypted !== prevId.hostSecretEncrypted || !sameDevices(devices, prevId.devices)) {
+        this.identity = { hostId, hostSecretEncrypted, devices };
+        this.persistIdentity();
+      }
     }
     const next = { ...this.get(), ...clean };
     this.persist(next);
@@ -968,6 +1109,16 @@ export class SettingsStore {
 
   private persist(settings: AppSettings): void {
     mkdirSync(this.dir, { recursive: true });
-    writeFileSync(this.file, JSON.stringify(settings, null, 2), 'utf8');
+    // 落盘投影剥离身份字段（权威源在 remote-identity.json）；内存快照不受影响。
+    const disk = settings.remote
+      ? { ...settings, remote: { ...settings.remote, hostId: '', hostSecretEncrypted: '', devices: [] as RemoteDeviceRecord[] } }
+      : settings;
+    try {
+      writeJsonAtomicSync(this.file, disk);
+    } catch (err) {
+      // 不再向上抛：内存态已更新、磁盘保留旧值（原子写不会留半截文件）；
+      // ENOSPC 等失败由 reportPersistError 一等告警，用户可见。
+      reportPersistError('settings', this.file, err);
+    }
   }
 }

@@ -158,6 +158,9 @@ function createWindow(appSettings: AppSettings): void {
     const store = settingsStore;
     applyZoom(win, store);
     win.webContents.on('did-finish-load', () => applyZoom(win, store));
+    // 窗口重开/重载后回放子代理配置的待生效状态：主进程内存态不主动推，
+    // 设置页的状态行会凭空消失，落地时的「已生效」反馈也会丢。
+    win.webContents.on('did-finish-load', () => sessions?.pushSubagentApplyStatus());
     attachWindowBoundsPersistence(win, store);
     attachZoomShortcuts(win, store);
   }
@@ -460,6 +463,13 @@ function startApp(): void {
     // 直连 API 用量台账（视觉转写/标题生成）—— 单一写入者，先于使用方构造。
     const directUsage = new DirectUsageRecorder(join(app.getPath('userData'), 'usage-direct-ledger.json'));
     sessions = new SessionManager(settings, opencodeHost, opencodeHub, kapHost, dshHost, dshCatalog, directUsage);
+    // 共享 server 引擎的全局子代理配置接线（host spawn 期现取，避免旧快照）。
+    sessions.attachHostConfigProviders();
+    // 子代理配置生效进度 → 渲染层（codex/omp 要挂起引擎才生效）：设置页显示
+    // 一行状态；主窗销毁/尚未创建时静默丢弃（重开后会重新入队推送）。
+    sessions.onSubagentApplyStatus = (status) => {
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.subagentApplyStatus, status);
+    };
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);
     // 会话用量面板的赛马归并：按宿主会话解析其全部赛马的角色会话 id

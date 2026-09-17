@@ -109,13 +109,46 @@ export class KapServerHost {
   private readonly stderrTail: string[] = [];
   /** kimi 统一子代理模型配置（全局作用域）。 */
   private secondaryModel: { key: string; payload: Record<string, unknown> } | undefined;
-  private runningSecondaryKey = '';
+
+  /** 配置实时来源（SessionManager 注入）：每次 spawn/PATCH 现取，避免 host
+   *  长期持有旧快照；也让「改设置 → 空闲重启」这条链路无需显式传参。 */
+  private secondaryModelProvider: (() => { key: string; payload: Record<string, unknown> } | undefined) | undefined;
+
+  setSecondaryModelProvider(fn: () => { key: string; payload: Record<string, unknown> } | undefined): void {
+    this.secondaryModelProvider = fn;
+  }
 
   /** 启动检测缓存（app ready 后跑一次；设置页/日志展示）。 */
   private detection: KapDetection | undefined;
 
   get running(): boolean {
     return !!this.info;
+  }
+
+  /** 当前 server 是否为复用用户自跑的实例（外部实例：不归我们杀，
+   *  也写不了它的子代理配置 —— 调用方据此避免谎报「已生效」）。 */
+  get adoptedExternal(): boolean {
+    return this.external;
+  }
+
+  /** server 归属变化（复用外部实例 ↔ 自有进程）时的观察者。
+   *  子代理配置「能不能写进去」随归属翻转（用户可能先改设置、之后才开 kimi
+   *  会话触发 adopt），调用方据此实时刷新展示，而不是只在改设置那一刻判一次。 */
+  private readonly ownershipListeners = new Set<() => void>();
+
+  onServerOwnershipChange(fn: () => void): () => void {
+    this.ownershipListeners.add(fn);
+    return () => this.ownershipListeners.delete(fn);
+  }
+
+  private notifyOwnershipChange(): void {
+    for (const fn of [...this.ownershipListeners]) {
+      try {
+        fn();
+      } catch {
+        /* 观察者异常不得影响 host 生命周期 */
+      }
+    }
   }
 
   /** app 启动时的能力检测：静态探测 + 若有活实例做一次 healthz 确认。
@@ -136,15 +169,18 @@ export class KapServerHost {
     return this.detection;
   }
 
-  /** 确保 server 可用（幂等；并发汇合）。home 变化时换代重启。 */
+  /** 确保 server 可用（幂等；并发汇合）。home 变化时换代重启。
+   *  子代理配置指纹变化**不在此处硬杀**：那会打断正在执行的回合。由
+   *  SessionManager 等到该引擎全部空闲再 stop()，随后按新配置 spawn/PATCH。 */
   ensure(explicitHome?: string, secondaryModel?: { key: string; payload: Record<string, unknown> }): Promise<KapServerInfo> {
     const home = kimiHomeOf(explicitHome);
-    if (secondaryModel) this.secondaryModel = secondaryModel;
+    // provider 注册后即唯一真源；返回 undefined = 显式清除（跟随主模型）。
+    // 清除必须真落到缓存与 spawn env，见下方 KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL。
+    const next = this.secondaryModelProvider ? this.secondaryModelProvider() : secondaryModel;
+    this.secondaryModel = next;
     if (this.info && this.homeKey === home) {
-      // 配置指纹变化且是自有进程：重启换 env 并重新 PATCH；外部实例绝不改写。
-      if (!this.external && this.runningSecondaryKey !== (this.secondaryModel?.key ?? '')) this.stop();
-      else if (this.external && this.secondaryModel && this.runningSecondaryKey !== this.secondaryModel.key) {
-        log.warn('host.kap', 'external kimi web adopted  unified subagent model not applied (restart without external instance)');
+      if (this.external && this.secondaryModel) {
+        log.warn('host.kap', 'external kimi web adopted — unified subagent model config NOT applied');
       }
       // 外来实例可能随时被用户 Ctrl+C — 轻量确认后返回。
       return this.confirmAlive().then((ok) => {
@@ -189,7 +225,12 @@ export class KapServerHost {
       stdio: ['ignore', 'pipe', 'pipe'],
         env: (() => {
           const env = kimiSpawnEnv(explicitOrUndefined(home), spec.command);
-          if (this.secondaryModel) env.KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = '1';
+          // 统一子代理模型开关：有配置 = 开（起完 server 立刻 PATCH 下发）；
+          // 无配置（跟随主模型）= 显式关。关必须显式写 '0'：KAP 的 config 是
+          // merge 语义，本应用早期版本 PATCH 写进用户 config.toml 的
+          // [secondary_model] 无法用空对象清除，只有这个 env 能压过它，
+          // 让子代理真正回到「继承主模型」。
+          env.KIMI_CODE_EXPERIMENTAL_SECONDARY_MODEL = this.secondaryModel ? '1' : '0';
           return env;
         })(),
     });
@@ -259,8 +300,8 @@ export class KapServerHost {
     this.generation++;
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
-      this.runningSecondaryKey = this.secondaryModel?.key ?? '';
-      if (this.secondaryModel) await this.patchSecondaryModel(this.info);
+    if (this.secondaryModel) await this.patchSecondaryModel(this.info);
+    this.notifyOwnershipChange(); // 自有进程（配置可写）
 
     log.info('host.kap', 'kimi web ready', { origin, external: this.external });
     return this.info;
@@ -284,13 +325,13 @@ export class KapServerHost {
     this.info = { origin, token, gen: this.generation };
     this.homeKey = home;
     this.external = true;
-      this.runningSecondaryKey = '';
 
-      if (this.secondaryModel) {
-        log.warn('host.kap', 'adopted external kimi web — secondary model config NOT applied', { origin });
-      }
+    if (this.secondaryModel) {
+      log.warn('host.kap', 'adopted external kimi web — secondary model config NOT applied', { origin });
+    }
 
     this.child = undefined;
+    this.notifyOwnershipChange(); // 外部实例（配置写不进去）
     log.info('host.kap', 'adopted external kimi web', { origin });
     return this.info;
   }
@@ -335,7 +376,6 @@ export class KapServerHost {
     this.info = undefined;
     this.homeKey = '';
     this.external = false;
-      this.runningSecondaryKey = '';
 
     this.generation++;
   }

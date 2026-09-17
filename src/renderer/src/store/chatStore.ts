@@ -38,6 +38,7 @@ import type {
   QueuedMessage,
   SessionMeta,
   SlashCommandInfo,
+  SubagentApplyStatus,
   SubagentRole,
   SubagentTranscriptEntry,
   ToolCallContent,
@@ -125,7 +126,7 @@ export interface SessionUiState {
 }
 
 /** 运行中切换设置时，弹出生效说明浮窗的对象类型。 */
-export type SettingEffectItem = 'model' | 'effort' | 'permission';
+export type SettingEffectItem = 'model' | 'effort' | 'permission' | 'subagents';
 
 export interface SettingEffectNotice {
   /** 每次切换自增，驱动 Toast 重置 5s 计时。 */
@@ -303,8 +304,12 @@ interface ChatState {
    *  可选携带预选项目目标（project 传 null 表示显式清除）。 */
   openNewSession: (options?: { project?: { cwd: string; name: string } | null }) => void;
   /** 打开设置页（Ctrl+, 等入口共用）：先清掉其它覆盖层，防被 z-40 的定时任务/
-   *  归档覆盖层盖住导致「快捷键没反应」。 */
-  openSettings: () => void;
+   *  归档覆盖层盖住导致「快捷键没反应」。engine 传入时直达该引擎子页
+   *  （对话内「去引擎设置修改」跳转用）。 */
+  openSettings: (opts?: { engine?: EngineId }) => void;
+  /** 一次性跳转目标：SettingsView 消费后即清（避免下次手动打开仍被拽走）。 */
+  settingsFocusEngine: EngineId | null;
+  clearSettingsFocusEngine: () => void;
   /** 响应系统右键/命令行打开文件夹：清空当前会话、聚焦新建页并预选目标项目。 */
   openExternalFolder: (folderPath: string) => void;
   /** codex model_catalog_json 目录（init 时读取，↻/选择器打开时刷新；模型/思考深度选择器用）。 */
@@ -510,6 +515,15 @@ interface ChatState {
   skipHistoryVision(sessionId: string): Promise<void>;
   /** 回退到某提问：主进程还原文件+截断持久化 → 本地截断消息 → 提问回填输入框。 */
   undoToMessage(sessionId: string, messageId: string): Promise<void>;
+  /** 子代理配置生效进度（引擎 → 还在跑、挂起后会生效的会话数）。
+   *  仅 codex/omp（spawn 级配置）与 opencode/kimi（共享 server）会推送；
+   *  缺省/0 = 无待生效。设置页据此显示一行状态。 */
+  subagentApply: Partial<Record<EngineId, number>>;
+  /** 共享 server 引擎「写不进对方进程」的降级标记（kimi 复用用户自跑的 web 实例）：
+   *  有值时设置页改提示未应用，且不弹「已生效」。 */
+  subagentApplyDegraded: Partial<Record<EngineId, true>>;
+  setSubagentApply(status: SubagentApplyStatus): void;
+
   /** targetSessionId 缺省 = activeSessionId；sidechat 等非激活会话的面板必须显式传入，
    *  否则会静默改到主会话（同 answerPermission 的 activeSessionId 陷阱）。 */
   setModel(modelId: string, targetSessionId?: string): Promise<void>;
@@ -801,6 +815,7 @@ let metasUnsubscribe: (() => void) | undefined;
 let cronChangedUnsubscribe: (() => void) | undefined;
 let cronRunsChangedUnsubscribe: (() => void) | undefined;
 let settingsChangedUnsubscribe: (() => void) | undefined;
+let subagentApplyUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
 let queuesSyncUnsubscribe: (() => void) | undefined;
@@ -1166,6 +1181,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   engineSwitch: null,
   settings: null,
   settingsOpen: false,
+  settingsFocusEngine: null,
   onboardingOpen: false,
   cronOpen: false,
   cronAttachSessionId: null,
@@ -1187,6 +1203,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   goals: {},
   efforts: {},
   settingEffectNotice: null,
+  subagentApply: {},
+  subagentApplyDegraded: {},
   queues: {},
   selections: {},
   sending: {},
@@ -1449,7 +1467,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           return !!p && p.id === m.id && p.updatedAt === m.updatedAt;
         });
       if (unchanged) return;
-      set({ sessions: list });
+      set((s) => ({ sessions: list, efforts: seedEffortsFromMetas(s.efforts, list) }));
     });
     // 定时任务列表变更推送（主进程侧触发消耗：一次性任务自动停用/删除、
     // lastRunAt/lastResult 回写；手机远程编辑等）→ 直接应用全量列表。
@@ -1479,6 +1497,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!next) return;
       set({ settings: next });
     });
+    // 子代理配置生效进度（主进程：codex/omp 挂起引擎、opencode/kimi 重启 server）。
+    subagentApplyUnsubscribe?.();
+    subagentApplyUnsubscribe =
+      typeof window.cyberslots.onSubagentApplyStatus === 'function'
+        ? window.cyberslots.onSubagentApplyStatus((status) => {
+            if (!status || typeof status.engine !== 'string') return;
+            get().setSubagentApply(status);
+          })
+        : undefined;
     // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息列表
     // 并立即落盘。否则渲染层常驻的回退前完整历史会随下一条消息的流式事件
     // 继续追加、防抖回写，把磁盘上已截断的文件覆盖回旧内容（消息复活）。
@@ -1553,6 +1580,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
     webRecordingUnsubscribe?.();
     webRecordingUnsubscribe = window.cyberslots.onWebRecordingEvent((evt) => {
+      // 录制步骤**归属各自 tab**（主进程按活动 tab 持有清单）：切走瞬间的收口步
+      // 属于后台 tab，不能混进当前展示的清单；切回该 tab 时由快照整体换源恢复。
+      const activeTabId = get().webViews[evt.sessionId]?.activeTabId;
+      if (activeTabId && evt.tabId && evt.tabId !== activeTabId) return;
       get().appendWebRecordingStep(evt.sessionId, evt.step, evt.index);
     });
     webShortcutUnsubscribe?.();
@@ -1764,7 +1795,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 通知可能来自刚创建、渲染层列表尚未同步的会话 — 重拉一次再定位。
       try {
         const list = await window.cyberslots.sessionList();
-        set({ sessions: list });
+        set((s) => ({ sessions: list, efforts: seedEffortsFromMetas(s.efforts, list) }));
         meta = list.find((m) => m.id === sessionId);
       } catch (err) {
         rlog.error('chat', 'notification activate: sessionList failed', { sessionId }, err);
@@ -1830,6 +1861,24 @@ export const useChatStore = create<ChatState>((set, get) => ({
   raiseSettingEffectNotice(engine, item) {
     set((s) => ({ settingEffectNotice: { id: (s.settingEffectNotice?.id ?? 0) + 1, engine, item } }));
   },
+  setSubagentApply(status) {
+    set((s) => {
+      // 0 = 无待生效 → 删键（不残留假状态）；设置页据此渲染「已生效」或不渲染。
+      const next = { ...s.subagentApply };
+      if (status.pending > 0) next[status.engine] = status.pending;
+      else delete next[status.engine];
+      // 降级（外部实例接管、配置根本写不进去）只记标记：绝不弹「已生效」。
+      const degraded = { ...s.subagentApplyDegraded };
+      if (status.degraded) degraded[status.engine] = true;
+      else delete degraded[status.engine];
+      // 排队 → 生效的落地时刻给一次轻反馈（用户此时多半已离开设置页）。
+      const was = s.subagentApply[status.engine] ?? 0;
+      if (was > 0 && status.pending === 0 && !status.degraded) {
+        queueMicrotask(() => get().raiseSettingEffectNotice(status.engine, 'subagents'));
+      }
+      return { subagentApply: next, subagentApplyDegraded: degraded };
+    });
+  },
   dismissSettingEffectNotice() {
     set({ settingEffectNotice: null });
   },
@@ -1881,6 +1930,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
               hydrated: true,
             },
           },
+          efforts: seedEffortsFromMetas(s.efforts, s.sessions),
         };
       });
       touchHistory(id);
@@ -2025,11 +2075,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     raceStore.closeSetup();
     raceStore.closeTune();
   },
-  openSettings() {
+  openSettings(opts) {
     // 反向叠加防护：cron/归档等 z-40 覆盖层盖着时点 Ctrl+, 开设置页（z-30），
     // 表现为「快捷键没反应」。先清掉其它覆盖层再开设置。
     get().closeNavigationOverlays();
-    set({ settingsOpen: true });
+    set({ settingsOpen: true, settingsFocusEngine: opts?.engine ?? null });
+  },
+  clearSettingsFocusEngine() {
+    set({ settingsFocusEngine: null });
   },
   openNewSession(options) {
     const raceStore = useRaceStore.getState();
@@ -2223,6 +2276,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         [sessionId]: (s.webRecordings[sessionId] ?? []).filter((x) => x.id !== stepId),
       },
     }));
+    // 主进程是权威清单（快照拉齐与交付取序都按它）：镜像删了必须同调，
+    // 否则录制中一次 refetch 就把已删步骤捞回来。
+    void window.cyberslots.webRecordRemoveStep(sessionId, stepId).catch(() => undefined);
   },
 
   moveWebRecordingStep(sessionId, stepId, delta) {
@@ -2237,12 +2293,26 @@ export const useChatStore = create<ChatState>((set, get) => ({
       list[j] = a;
       return { webRecordings: { ...s.webRecordings, [sessionId]: list } };
     });
+    // 排序同样落到权威清单：recordAttach 按主进程顺序过滤返回，
+    // 只改镜像会让用户在清单里的上/下移在交付消息里完全失效（越界由主进程自判）。
+    void window.cyberslots.webRecordMoveStep(sessionId, stepId, delta).catch(() => undefined);
   },
 
   async deliverWebRecording(sessionId, mode) {
     const steps = get().webRecordings[sessionId] ?? [];
     if (!steps.length) return;
     const zh = get().settings?.language !== 'en';
+    /**
+     * 交付确认：裁图登记**同步**脱离（必须先于建消息，否则组销毁/丢弃会扫掉消息里
+     * 还在引用的图）。上限 1.2s —— 页面主线程卡死时不能让「发送」被无超时的 CDP
+     * 往返无限期拖住（超时后照常发送，仅保留毫秒级竞态窗口）。
+     */
+    const claimCrops = async (): Promise<void> => {
+      await Promise.race([
+        window.cyberslots.webRecordClear(sessionId, true).catch(() => undefined),
+        new Promise<void>((r) => setTimeout(r, 1200)),
+      ]);
+    };
     // 全分辨率裁图**仅在交付时刻**生成（列表演示用缩略图，避免 N 步 N 份全图落盘）
     let withShots = steps;
     try {
@@ -2252,42 +2322,49 @@ export const useChatStore = create<ChatState>((set, get) => ({
       withShots = steps; // 补图失败不阻塞交付（文本步骤本身可用）
     }
     const text = buildRecordingSelectionText(withShots, zh);
+    // 交付前脱敏确认闸（工程环境/外部站点）：**send 与 tochat 两条交付路径同闸**——
+    // 只给 send 挂闸会让「放入输入框」把站点结构信息绕过确认直接送进引擎。
+    const envItem = withShots.find((s) => s.ownership !== 'local');
+    if (envItem) {
+      const ok = await gateWebSend({
+        kind: 'annotations',
+        n: withShots.length,
+        n2: withShots.filter((s) => s.attachmentPath).length,
+        url: envItem.url ?? envItem.title ?? '',
+        ownership: envItem.ownership,
+        confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
+      });
+      if (!ok) return;
+    }
     if (mode === 'send') {
-      // 与批注同源：工程环境/外部站点先过脱敏确认闸（录制会采下站点结构信息）
-      const envItem = withShots.find((s) => s.ownership !== 'local');
-      if (envItem) {
-        const ok = await gateWebSend({
-          kind: 'annotations',
-          n: withShots.length,
-          n2: withShots.filter((s) => s.attachmentPath).length,
-          url: envItem.url ?? envItem.title ?? '',
-          ownership: envItem.ownership,
-          confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
-        });
-        if (!ok) return;
-      }
       const attachments = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
       set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
-      void window.cyberslots.webRecordClear(sessionId);
+      await claimCrops();
       void get().sendPromptTo(sessionId, text, attachments.length ? attachments : undefined).catch(() => undefined);
       return;
     }
     // tochat：作为选区引用进输入框（胶囊），用户可先补一句再发 —— 激活既有 tochat 语义。
     // **必须携带完整步骤**：AnnotationSelection 的既有字段只有 instruction/url，
     // 发送时由 serializeAnnotationSelection 序列化，缺 recording 就只剩一句标题。
+    // 多图全带上：只留首图会让 N-1 张裁图既丢交付、又脱离登记变孤儿
+    const paths = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
     const ann: AnnotationSelection = {
       id: `rec-${Date.now().toString(36)}`,
       kind: 'annotation',
       instruction: zh ? `录制: ${withShots.length} 步` : `Recording: ${withShots.length} steps`,
       url: withShots[0]?.url ?? '',
-      attachmentPath: withShots.find((s) => s.attachmentPath)?.attachmentPath,
-      recording: withShots,
+      attachmentPath: paths[0],
+      attachmentPaths: paths.length ? paths : undefined,
+      // 缩略图（base64 data URL）剥掉再入胶囊：选区随消息落盘，N 步缩略图会把会话
+      // JSON 撑到数百 KB～MB 级；展示层一律按附件路径重新读图，不依赖这份内联副本。
+      recording: withShots.map((s) => (s.thumbDataUrl ? { ...s, thumbDataUrl: undefined } : s)),
     };
     get().addSelection(sessionId, ann);
     // 与 send 同源：主进程清空并停止录制（页内条随之收起），镜像同帧归零。
     // 只清镜像会让 next 快照把步骤捞回来，与已进输入框的胶囊重复。
     set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
-    void window.cyberslots.webRecordClear(sessionId);
+    // 胶囊已引用这批裁图（随后随消息发出）：同 send 一样在返回前完成交付确认。
+    await claimCrops();
   },
 
   async discardWebRecording(sessionId) {
@@ -2985,15 +3062,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (!meta) return;
       const engine = meta.engine;
       if (subagentCapability(engine)?.scope === 'global') {
-        try {
-          const current = get().settings?.subagentRoles?.[engine] ?? [];
-          const nextRoles = current.map((r) => (r.slug === slug ? { ...r, model } : r));
-          const next = { ...(get().settings?.subagentRoles ?? {}), [engine]: nextRoles };
-          const saved = await window.cyberslots.settingsSet({ subagentRoles: next });
-          set({ settings: saved });
-        } catch (err) {
-          announceSystem(sessionId, ' 设置子代理模型失败（' + slug + '）：' + (err instanceof Error ? err.message : String(err)));
-        }
+        // 引擎级作用域（opencode/kimi）不走会话覆盖：UI 已把入口改成只读 + 引导去
+        // 设置页，主进程同口径也会抛错。这里**不再**替用户写 settings.subagentRoles
+        // ——那把「会话内选一个模型」放大成整引擎角色表写入（跨端并发还会回滚另一端），
+        // 且内置角色未存过时 map 不到任何行、整表原样写回等于静默无操作。
+        announceSystem(sessionId, '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改');
         return;
       }
       const prev = meta.subagentOverrides?.[engine]?.[slug];
@@ -3617,7 +3690,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     await window.cyberslots.cronRunNow(id, onlySessionIds);
     // Refresh sessions shortly after — the run creates a new visible session.
     setTimeout(() => {
-      void window.cyberslots.sessionList().then((sessions) => set({ sessions }));
+      void window.cyberslots
+        .sessionList()
+        .then((sessions) => set((s) => ({ sessions, efforts: seedEffortsFromMetas(s.efforts, sessions) })));
     }, 1200);
   },
 
@@ -4140,6 +4215,31 @@ export function bumpSessionUpdatedAt(sessions: SessionMeta[], sessionId: string)
     return { ...m, updatedAt: now };
   });
   return found ? next : sessions;
+}
+
+/** 会话级思考档 override 的内存水合兜底（导出供单测）。
+ *
+ *  渲染层只在「启动恢复 / 本机新建 / 本机 fork / 切引擎 / setEffort /
+ *  session.meta patch」这几条路径写 `efforts`；手机远控新建或 fork 出来的会话
+ *  不经过它们，内存里没有 override → 思考档控件回落到引擎回推档（与落盘 SSOT
+ *  `meta.effort` 打架；omp 分支 explicit=true，发送时还会把兜底档当"用户选择"
+ *  显式下发给引擎）。这里按 meta.effort 补齐缺失条目，已存在条目一律不覆盖
+ *  （本机用户刚选的档优先）。
+ *
+ *  语义边界：用户显式清档（setSessionEffort(null)）会同时清掉主进程的
+ *  meta.effort，因此「meta.effort 有值而内存无条目」只可能是未水合。
+ *  返回值在无需变更时保持原引用，避免无谓的订阅者重渲染。 */
+export function seedEffortsFromMetas(
+  efforts: Record<string, string>,
+  sessions: readonly SessionMeta[],
+): Record<string, string> {
+  let next = efforts;
+  for (const m of sessions) {
+    if (!m.effort || next[m.id]) continue;
+    if (next === efforts) next = { ...efforts };
+    next[m.id] = m.effort;
+  }
+  return next;
 }
 
 type StreamDeltaEvent = Extract<EngineEvent, { type: 'text.delta' | 'thinking.delta' }>;

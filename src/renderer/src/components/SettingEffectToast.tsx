@@ -24,10 +24,12 @@ const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
   model: 'settingEffectItemModel',
   effort: 'settingEffectItemEffort',
   permission: 'settingEffectItemPermission',
+  subagents: 'settingEffectItemSubagents',
 };
 
 /** ??? + ???????????? i18n key? */
 function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): MsgKey {
+  if (item === 'subagents') return 'settingEffectSubagents';
   if (item === 'effort') return 'settingEffectEffort';
   if (item === 'model') {
     // claude/omp/kimi ??????????codex/opencode/antigravity ?????????

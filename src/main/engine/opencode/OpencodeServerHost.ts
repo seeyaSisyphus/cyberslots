@@ -39,7 +39,14 @@ export class OpencodeServerHost {
   private readonly stderrTail: string[] = [];
   /** 当前/期望的 OPENCODE_CONFIG_CONTENT（全局作用域；key=JSON 指纹）。 */
   private subagentConfig: { content: string; key: string } | undefined;
-  private runningSubagentKey = '';
+
+  /** 全局子代理配置的实时来源（SessionManager 注入）：每次 spawn 现取，
+   *  避免 host 长期持有「打开设置页那一刻」的旧快照。 */
+  private subagentConfigProvider: (() => { content: string; key: string } | undefined) | undefined;
+
+  setSubagentConfigProvider(fn: () => { content: string; key: string } | undefined): void {
+    this.subagentConfigProvider = fn;
+  }
 
   get running(): boolean {
     return !!this.child && !!this.baseUrl;
@@ -69,12 +76,17 @@ export class OpencodeServerHost {
   }
 
   /** 确保 server 在跑，返回 baseUrl（幂等；并发调用汇合到同一次启动）。
-   *  全局子代理配置指纹变化时，先重启共享 server（会话服务端持久化，无损）。 */
+   *  角色配置指纹变化**不在此处硬杀**：那会打断正在执行的回合（本函数在
+   *  每次 prompt 前都会被调）。由 SessionManager 等到该引擎全部空闲再
+   *  stop()，随后本函数按新配置 spawn；忙时的改动排队，见
+   *  SessionManager.flushSharedSubagentApply。 */
   ensure(subagentConfig?: { content: string; key: string }): Promise<string> {
-    if (subagentConfig) this.subagentConfig = subagentConfig;
-    if (this.child && this.baseUrl && this.runningSubagentKey !== (this.subagentConfig?.key ?? '')) {
-      this.stop();
-    }
+    // provider 注册后即唯一真源（调用方传入的是「构建那一刻」的快照，不该压过
+    // 更新后的设置）。返回 undefined = 显式清除 —— 必须真的清缓存：清空角色表后
+    // 若保留旧值，下一次 spawn 仍会把已删除的 agent 配置注入 serve（表现为
+    // 「改回跟随主模型、重启了、却没生效」）。
+    const next = this.subagentConfigProvider ? this.subagentConfigProvider() : subagentConfig;
+    this.subagentConfig = next;
     if (this.child && this.baseUrl) return Promise.resolve(this.baseUrl);
     if (this.starting) return this.starting;
     this.starting = this.start().finally(() => {
@@ -102,7 +114,6 @@ export class OpencodeServerHost {
         },
     });
     this.child = child;
-      this.runningSubagentKey = this.subagentConfig?.key ?? '';
     this.stderrTail.length = 0;
     log.info('host.opencode', 'serve spawned', { command: spec.command, port, pid: child.pid });
 
@@ -208,7 +219,6 @@ export class OpencodeServerHost {
     const child = this.child;
     this.child = undefined;
     this.baseUrl = '';
-      this.runningSubagentKey = '';
 
     this.generation++;
     if (child) {

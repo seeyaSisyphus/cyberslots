@@ -470,6 +470,9 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     autoCompactRatio: s.autoCompactRatio,
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,
     engineDefaults: s.engineDefaults ?? {},
+    // 子代理角色表原样投影：手机端设置页只在引擎级作用域下提供「模型覆盖」编辑，
+    // 其余字段（prompt/tools/description）随 patch 原样回传，不会丢。
+    subagentRoles: s.subagentRoles ?? {},
     displayCurrency: s.displayCurrency,
     cnyRate: s.cnyRate,
     mobileTheme: s.remote?.mobileTheme ?? 'dark',

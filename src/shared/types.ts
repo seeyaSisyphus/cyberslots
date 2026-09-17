@@ -46,11 +46,14 @@ export interface ResolvedSubagentDef {
 /** 子代理配置的「生效进度」投影（主进程 → 渲染层）。
  *  codex/omp（spawn 级配置）改动后要挂起引擎进程才会生效：空闲即挂起（静默），
  *  在执行中则排队等收尾。渲染层据此显示一行状态，不做状态机、不给用户选择。
- *  hotApply 引擎（claude 回合边界下发）与全局作用域引擎不入此通道。 */
+ *  hotApply 引擎（claude 回合边界自会下发）不入此通道；全局作用域引擎（opencode/kimi）等该引擎全部空闲后重启共享 server。 */
 export interface SubagentApplyStatus {
   engine: EngineId;
   /** 仍在执行中、挂起后尚未让配置生效的会话数。0 = 已生效。 */
   pending: number;
+  /** 共享 server 引擎「写不进对方进程」时（kimi 复用了用户自跑的 web 实例）：
+   *  pending 已清零但**并未应用**，渲染层据此改提示、且绝不弹「已生效」。 */
+  degraded?: boolean;
 }
 
 /** 子代理过程流的一段（子代理自己的「对话」，展开后按主对话同款管线渲染）。
@@ -477,6 +480,8 @@ export interface AnnotationSelection {
   box?: { x: number; y: number; width: number; height: number };
   /** 元素裁剪图附件路径（有截图时随消息附件发送）。 */
   attachmentPath?: string;
+  /** 多图附件：操作录制交付的逐步裁图（首图与 attachmentPath 同源，随消息一起发送）。 */
+  attachmentPaths?: string[];
   /**
    * 操作录制引用：携带步骤全量结构化载荷。
    *

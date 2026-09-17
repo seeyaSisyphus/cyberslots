@@ -27,6 +27,7 @@ import type {
   SessionCapabilities,
   SessionMeta,
   SessionStatus,
+  SubagentRole,
   ToolCallStatus,
 } from './types';
 import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
@@ -694,6 +695,15 @@ export interface SessionRuntimeView {
    *  恒携带（null = 无活跃 goal），手机端 GoalStatusPill 数据源；事件未到达前
    *  （远程服务重启/开关重开窗口）退化为 null，与桌面渲染层同口径。 */
   goal?: GoalInfo | null;
+  /** 本会话的子代理模型（会话级覆盖 ⊕ 全局角色表，已折叠 inherit）；
+   *  appliesOnSuspend=true 表示改动要等引擎挂起才生效（codex/omp）。
+   *  引擎无逐角色能力 / 无角色时缺省。 */
+  subagents?: {
+    rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;
+    /** 会话级覆盖（仅该引擎 per-role 且非 global 作用域时有意义）。 */
+    overrides?: Record<string, string>;
+    appliesOnSuspend?: boolean;
+  };
 }
 
 /** 赛马角色配置投影：只给手机端展示字段（引擎/模型/思考档），不泄露权限配置。 */
@@ -939,6 +949,10 @@ export interface PublicSettings {
     engineTurnTimeoutMin: number;
     /** 每引擎新会话默认（模型/思考深度/系统提示词） 设置页引擎分类用。 */
     engineDefaults: Partial<Record<EngineId, { modelId?: string; effort?: string; systemPrompt?: string }>>;
+    /** 子代理角色表（每引擎；引擎级作用域设置，手机端设置页引擎分类用）。
+     *  与桌面 settings.subagentRoles 同源同形 —— 含 prompt/description 等全部字段，
+     *  手机端只呈现「模型覆盖」部分，其余字段原样回传不丢。 */
+    subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
     /** 用量统计展示币种/汇率（旧桌面可能不下发，手机端回退 usd/7.2）。 */
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;

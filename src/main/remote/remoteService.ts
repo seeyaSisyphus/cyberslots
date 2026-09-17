@@ -25,6 +25,8 @@ import type WebSocket from 'ws';
 
 import type { AppSettings, EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
+import { mergedSubagentRoles } from '@shared/subagentPresets';
+import { subagentCapability } from '@shared/subagentCapabilities';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteEventVisible,
@@ -1088,6 +1090,37 @@ export class RemoteService {
       usage: c.usage,
       // 引擎原生 Goal 状态：goal.update 喂的缓存（无快照源）；null = 无活跃 goal。
       goal: c.goal ?? null,
+      // 子代理模型（会话级覆盖 ⊕ 全局角色表）：与桌面 Composer 面板同源解析，
+      // 手机端模型选择器复用同一套真值语义（inherit 折叠为 model 缺省）。
+      subagents: this.buildRemoteSubagents(meta),
+    };
+  }
+
+  /** 会话子代理投影。capability 从 shared 单点取：hotApply（claude 热下发）与
+   *  global 作用域（opencode 只读、去设置页改）都由它派生，手机端不另立规则。
+   *  只投影 per-role：kimi 是 unified（单一全局模型、无逐角色语义），其设置面在
+   *  引擎设置页，凭空铺 7 行逐角色只会误导。 */
+  private buildRemoteSubagents(meta: SessionMeta): SessionRuntimeView['subagents'] {
+    const cap = subagentCapability(meta.engine);
+    if (cap?.level !== 'per-role') return undefined;
+    const isGlobal = cap.scope === 'global';
+    const stored = this.deps.settings.get().subagentRoles?.[meta.engine] ?? [];
+    const rows = mergedSubagentRoles(meta.engine, stored);
+    if (rows.length === 0) return undefined;
+    const overrides = isGlobal ? {} : (meta.subagentOverrides?.[meta.engine] ?? {});
+    return {
+      rows: rows.map((r) => {
+        const model = overrides[r.slug] ?? r.model;
+        return {
+          slug: r.slug,
+          displayName: r.displayName,
+          ...(r.icon ? { icon: r.icon } : {}),
+          ...(r.description ? { description: r.description } : {}),
+          ...(model && model !== 'inherit' ? { model } : {}),
+        };
+      }),
+      ...(isGlobal ? {} : { overrides }),
+      appliesOnSuspend: !cap.hotApply,
     };
   }
 

@@ -207,6 +207,14 @@ export default function SettingsView(): JSX.Element | null {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
     if (justOpened) {
+      // 对话内「去引擎设置修改」跳转：直达该引擎子页（一次性，消费后即清）。
+      const focus = useChatStore.getState().settingsFocusEngine;
+      if (focus && isEngine(focus)) {
+        setCategory(focus);
+        useChatStore.getState().clearSettingsFocusEngine();
+        if (settingsQuery) setSettingsQuery('');
+        return;
+      }
       if (category !== 'general') setCategory('general');
       if (settingsQuery) setSettingsQuery('');
       if (category !== 'general') return;
@@ -885,14 +893,14 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
                 value={r.match}
                 placeholder={t('contextFallbackMatch')}
                 onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, match: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
+                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
               />
               <span className="text-ink-faint">→</span>
               <input
                 value={r.to}
                 placeholder={t('contextFallbackTo')}
                 onChange={(e) => setRules(rules.map((x, j) => (j === i ? { ...x, to: e.target.value } : x)))}
-                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft"
+                className="w-48 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint"
               />
               <Tip content={t('remove')}>
               <button
@@ -1263,20 +1271,20 @@ function TitleGenSection({ settings, commit }: PaneProps): JSX.Element {
               value={titleGen.baseUrl}
               placeholder={t('titleGenBaseUrl')}
               onChange={(e) => patchTitleGen({ baseUrl: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
             <input
               type="password"
               value={titleGen.apiKey}
               placeholder={t('titleGenApiKey')}
               onChange={(e) => patchTitleGen({ apiKey: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
             <input
               value={titleGen.model}
               placeholder={t('titleGenModel')}
               onChange={(e) => patchTitleGen({ model: e.target.value })}
-              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="w-full max-w-md rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
           </div>
         )}
@@ -1295,7 +1303,7 @@ function WorktreePromptsSection({ settings, commit }: PaneProps): JSX.Element {
   const patchPrompts = (p: Partial<NonNullable<AppSettings['worktreePrompts']>>): void =>
     commit({ worktreePrompts: { ...prompts, ...p } });
   const textareaCls =
-    'mt-1.5 w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-soft';
+    'mt-1.5 w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-faint';
   return (
     <div className="space-y-7">
       <Section title={t('settingsToolWorktree')}>
@@ -1639,7 +1647,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
   };
 
   const grid = 'grid grid-cols-[minmax(0,1fr)_5.5rem_5.5rem_6rem_4.5rem_4.5rem_6.5rem] items-center gap-x-2';
-  const inputCls = 'w-20 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-soft focus:border-accent';
+  const inputCls = 'w-20 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent';
   const tzLabel = (tz: OffpeakTimezone): string => (tz === 'beijing' ? t('pricingTimezoneBeijing') : t('pricingTimezoneUtc'));
   const sortHead = (label: string, key: PricingSortKey, align: 'left' | 'center' | 'right' = 'right'): JSX.Element => {
     const active = sort.key === key;
@@ -1711,7 +1719,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
               value={query}
               placeholder={t('pricingSearchPlaceholder')}
               onChange={(e) => setQuery(e.target.value)}
-              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-7 pr-2.5 text-ui outline-none placeholder:text-ink-soft"
+              className="w-full rounded-lg border border-line bg-bg-input py-1.5 pl-7 pr-2.5 text-ui outline-none placeholder:text-ink-faint"
             />
           </div>
           {userPricing.length > 0 && (
@@ -2063,7 +2071,7 @@ function PricingEditRow({
                   }
                   placeholder="∞"
                   title={t('pricingContextMax')}
-                  className="w-24 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-soft focus:border-accent"
+                  className="w-24 rounded-lg border border-line bg-bg-input px-2 py-1 text-right text-ui tabular-nums outline-none placeholder:text-ink-faint focus:border-accent"
                 />
                 <span className="text-[10px] text-ink-faint">tokens</span>
                 <span className="text-[11px] text-ink-faint">{t('pricingColRateInput')}</span>
@@ -2255,7 +2263,7 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
               onChange={(e) => setDraft(patchRow(r.id, { pattern: e.target.value }))}
               onBlur={() => commitPattern(r)}
               onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-soft"
+              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-ui outline-none placeholder:text-ink-faint"
             />
             <label className="flex cursor-pointer items-center gap-1 text-ui text-ink-soft">
               <input type="checkbox" checked={r.ops.includes('edit')} onChange={() => toggleOp(r, 'edit')} />
@@ -3142,7 +3150,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
               onBlur={() => patch({ systemPrompt: sysPromptDraft })}
               placeholder={t('engineSystemPromptPlaceholder')}
               rows={3}
-              className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-soft"
+              className="w-full resize-y rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] leading-5 text-ink-soft outline-none transition focus:border-accent placeholder:text-ink-faint"
             />
             <p className="text-[11px] leading-5 text-ink-faint">{sysPromptHint}</p>
           </div>
@@ -3451,7 +3459,7 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
           onChange={(e) => setCliDraft(e.target.value)}
           onBlur={saveCliPath}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
         />
       </div>
       {!snap.installed ? (
@@ -3479,7 +3487,7 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
               placeholder={t('clMcpPlaceholder')}
               onChange={(e) => setMcpDraft(e.target.value)}
               onBlur={() => mcpDraft !== mcpConfig && void saveSettings({ claudeMcpConfig: mcpDraft.trim() })}
-              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
+              className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
             />
           </div>
         </div>
@@ -3544,7 +3552,7 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
           onChange={(e) => setCliDraft(e.target.value)}
           onBlur={saveCliPath}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
         />
       </div>
       <div className="mb-3 flex items-center gap-2">
@@ -3555,7 +3563,7 @@ function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.E
           onChange={(e) => setSrcDraft(e.target.value)}
           onBlur={saveSourceDir}
           onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-soft"
+          className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1 font-mono text-[11px] outline-none placeholder:text-ink-faint"
         />
       </div>
       {!snap?.installed ? (
@@ -4341,7 +4349,7 @@ function ModelVisibility({
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('ocSearchModel')}
-            className="w-44 bg-transparent text-ui outline-none placeholder:text-ink-soft"
+            className="w-44 bg-transparent text-ui outline-none placeholder:text-ink-faint"
           />
         </div>
       </div>
