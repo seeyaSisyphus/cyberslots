@@ -38,7 +38,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
-import { createTailCoalescer, SUBAGENT_TRANSCRIPT_TEXT_MAX, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
+import { captureTaskPrompt, createTailCoalescer, SUBAGENT_TRANSCRIPT_TEXT_MAX, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
@@ -301,7 +301,15 @@ export class KimiKapAdapter implements EngineAdapter {
     // 会「Model not set」（实测：不选模型发 goal 不跑、暂停续跑报错，手点模型后才好）。
     // opts.modelId 优先（用户显式选择），否则绑 status 回报的当前/默认模型。
     const boundModel = this.opts.modelId || this.curModel;
-    if (boundModel) await this.setModel(boundModel).catch(() => undefined);
+    // 失败必须留痕（同下方 setMode/setPlanMode 模式）：resume 后期望模型靠这行
+    // 断言兑现，静默落空会让引擎旧模型经 status 实报推回 UI，退化为零痕迹漂移。
+    if (boundModel) {
+      await this.setModel(boundModel).catch((err) => {
+        const detail = errorMessage(err);
+        log.warn('engine.kimi', 'startup setModel failed — session keeps engine-side model', { sessionId: this.sessionId, model: boundModel, detail });
+        compatAudit.record('kimi', 'rejected-method', 'kap startup setModel', detail);
+      });
+    }
     // Apply the client-desired mode (opts.permissionMode), not just the engine
     // status read by refreshStatus: old/resumed sessions may be manual, and this
     // is the only startup path that applies the default YOLO to a KAP session.
@@ -2232,12 +2240,23 @@ function displayView(display: Json | undefined): {
       return { title: `search ${String(display.query ?? '')}`, toolKind: 'search' };
     case 'url_fetch':
       return { title: String(display.url ?? ''), toolKind: 'fetch' };
-    case 'agent_call':
+    case 'agent_call': {
+      // 任务书 = agent_call 的 display.prompt —— KAP 面上唯一能看到真实派发
+      // 任务文本的地方（args 里没有 prompt，display 是引擎自己投射的展示块）。
+      // **只在本卡自己的 display 上捕获**：swarm 的 N 个成员共享同一
+      // parentToolCallId（onSubagentLifecycle 的 adopt 对 swarmIndex 非空者恒
+      // false，各开 subagent:<id> 独立卡），若在 spawned 分支按父卡复制，每个
+      // 成员卡都会顶着一份父级「并行调查」任务书 —— 明确禁止，故 spawned 分支
+      // 不碰 taskPrompt。
+      const content: ToolCallContent = { text: String(display.prompt ?? '') };
+      const captured = captureTaskPrompt(display.prompt);
+      if (captured) Object.assign(content, captured);
       return {
         title: `${L('子代理', 'Subagent')} ${String(display.agent_name ?? '')}`,
         toolKind: 'task',
-        content: { text: String(display.prompt ?? '') },
+        content,
       };
+    }
     case 'skill_call':
       return { title: `skill ${String(display.skill_name ?? '')}` };
     case 'plan_review':
