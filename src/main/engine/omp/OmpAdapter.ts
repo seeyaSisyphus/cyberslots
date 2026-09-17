@@ -61,6 +61,7 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
@@ -467,7 +468,14 @@ export class OmpAdapter implements EngineAdapter {
 
     const sess = await this.openSession();
     this.sessionId = sess.sessionId;
+    // resume 回来的引擎会话保留其持久化模型（--model flag 不覆盖 resume 的存储
+    // 配置），与期望模型不符时启动后对齐 —— 典型现场：cron switchEngine 同引擎
+    // 目标在适配器挂起期 setModel 只落了 meta，resume 后引擎仍在跑旧模型（显示
+    // 与真实生效都被引擎实报接管）。先取值再 applyConfigOptions（它会用引擎实报
+    // 覆盖 currentModelId）。
+    const desiredModel = this.currentModelId;
     this.applyConfigOptions(sess.configOptions);
+    await this.reconcileModelAfterStart(desiredModel);
 
     // plan 独立开关：ACP set_mode 支持 plan<->default；auto/yolo 的自动批准
     // 已由 spawn flag 施加，与 plan 轴正交。
@@ -1187,6 +1195,11 @@ export class OmpAdapter implements EngineAdapter {
         // 经 tool_call_update.rawOutput 透传 —— 比 CyberSlots 侧配置映射更准确。
         let outContent = isTask ? taskContent(content) : content;
         if (isTask) {
+          // 单发 task 的真实任务书 = rawInput.task（ACP 仅 tool_call 首帧带
+          // rawInput，后续 update 常缺 —— 缺则不产字段，渲染层 content 浅合并
+          // 保活首帧值）。fanout 不走这里（上方已按槽位拆卡）。
+          const captured = captureTaskPrompt(rawIn?.task);
+          if (captured) outContent = { ...(outContent ?? {}), ...captured };
           const m = taskModelEntries(u)[0]?.model;
           if (m) outContent = { ...(outContent ?? {}), subagent: { model: m } };
         }
@@ -1482,7 +1495,10 @@ export class OmpAdapter implements EngineAdapter {
     });
     this.taskFanouts.set(origToolCallId, slots);
     log.info('engine.omp', 'task fanout split into subagent cards', { toolCallId: origToolCallId, count: slots.length });
-    for (const s of slots) {
+    for (const [i, s] of slots.entries()) {
+      // 逐槽位各自的真实任务书（tasks[i].task）—— 一张成员卡只带自己那一份，
+      // 绝不把整批 tasks 文本或父卡内容复制到每个成员卡上。
+      const captured = captureTaskPrompt((tasks[i] as Record<string, unknown> | undefined)?.task);
       this.emit({
         type: 'tool.upsert',
         turnId,
@@ -1491,7 +1507,7 @@ export class OmpAdapter implements EngineAdapter {
         toolKind: 'task',
         toolName: 'task',
         status: 'in_progress',
-        content: { autoApproved: true, background: true },
+        content: { autoApproved: true, background: true, ...(captured ?? {}) },
       });
     }
   }
@@ -1828,6 +1844,17 @@ export class OmpAdapter implements EngineAdapter {
 
 
   // -------------------------------------------------------------- helpers
+
+  /** 启动/重启后的模型对齐：resume 回来的引擎会话保留其持久化模型，期望模型
+   *  （构造 meta / 生存期 setModel 更新过的 currentModelId）与引擎实报不符时
+   *  下发 setModel 对齐（失败仅留痕，不阻断启动）。 */
+  private async reconcileModelAfterStart(desiredModel: string | undefined): Promise<void> {
+    if (!desiredModel || desiredModel === this.currentModelId) return;
+    const reported = this.currentModelId;
+    await this.setModel(desiredModel).catch((err) => {
+      log.warn('engine.omp', 'startup model reconcile failed', { sessionId: this.sessionId, desired: desiredModel, reported, err });
+    });
+  }
 
   private applyConfigOptions(raw: unknown): void {
     if (!Array.isArray(raw)) return;

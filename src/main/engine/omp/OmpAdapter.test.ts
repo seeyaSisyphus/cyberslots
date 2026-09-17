@@ -29,6 +29,7 @@ type AdapterInternals = {
   onSessionUpdate(n: { update: Json }): void;
   applyMode(modeId: 'plan' | 'default'): Promise<void>;
   applyThinking(effort?: string): Promise<void>;
+  reconcileModelAfterStart(desiredModel?: string): Promise<void>;
   respawnForApproval(): Promise<void>;
   closeBackgroundTurn(): void;
   resetBackgroundSniff(): void;
@@ -64,6 +65,9 @@ describe('OmpAdapter task（子代理）卡识别', () => {
     expect(up?.toolName).toBe('task');
     expect(up?.content?.autoApproved).toBe(true);
     expect(up?.title).toBe('审计模块');
+    // 真实任务书 = rawInput.task（标题只截了 description，任务书才是全文）。
+    expect(up?.content?.taskPrompt).toBe('审计一下模块');
+    expect(up?.content?.taskPromptTruncated).toBe(false);
     await adapter.dispose();
   });
 
@@ -86,6 +90,9 @@ describe('OmpAdapter task（子代理）卡识别', () => {
     expect(a).toMatchObject({ toolName: 'task', toolKind: 'task', title: '子任务A', status: 'in_progress' });
     expect(b).toMatchObject({ toolName: 'task', toolKind: 'task', title: '子任务B', status: 'in_progress' });
     expect(a?.content).toMatchObject({ autoApproved: true, background: true });
+    // 逐槽位任务书：每张成员卡只带自己那一份 tasks[i].task，绝不复制父卡/整批。
+    expect(a?.content?.taskPrompt).toBe('子任务A');
+    expect(b?.content?.taskPrompt).toBe('子任务B');
     await adapter.dispose();
   });
 
@@ -1656,5 +1663,66 @@ describe('OmpAdapter 引擎忙拒重投（session_busy）', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+/**
+ * 启动模型对齐回归 —— resume 回来的引擎会话保留其持久化模型（--model flag 不
+ * 覆盖 resume 的存储配置），cron switchEngine 同引擎目标在适配器挂起期
+ * setModel 只落了 meta，resume 后引擎仍跑旧模型（composer 与真实生效都被引擎
+ * 实报接管）。锚点：① 期望 ≠ 实报时下发 setModel 对齐；② 一致或期望为空不
+ * 下发；③ 下发失败仅留痕不阻断启动。
+ */
+describe('OmpAdapter 启动模型对齐（resume 漂移 reconcile）', () => {
+  it('期望与引擎实报不符：下发 setModel 对齐为期望模型', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.sessionId = 'sess-r1';
+    as.currentModelId = 'engine/glm-5.3'; // applyConfigOptions 后的引擎实报
+    const calls: unknown[] = [];
+    as.client = {
+      unstable_setSessionModel: async (params: unknown) => {
+        calls.push(params);
+        return {};
+      },
+    };
+    await as.reconcileModelAfterStart('cfg/gemini-3.8-flash');
+    expect(calls).toEqual([{ sessionId: 'sess-r1', modelId: 'cfg/gemini-3.8-flash' }]);
+    expect(as.currentModelId).toBe('cfg/gemini-3.8-flash');
+    expect(events.filter((e) => e.type === 'models.update').at(-1)).toMatchObject({ current: 'cfg/gemini-3.8-flash' });
+    await adapter.dispose();
+  });
+
+  it('实报与期望一致 / 期望为空或缺省：不下发', async () => {
+    const { adapter, as } = makeAdapter();
+    as.sessionId = 'sess-r2';
+    as.currentModelId = 'cfg/gemini';
+    let called = 0;
+    as.client = {
+      unstable_setSessionModel: async () => {
+        called += 1;
+        return {};
+      },
+    };
+    await as.reconcileModelAfterStart('cfg/gemini');
+    await as.reconcileModelAfterStart('');
+    await as.reconcileModelAfterStart(undefined);
+    expect(called).toBe(0);
+    await adapter.dispose();
+  });
+
+  it('下发失败仅留痕不抛出（对齐失败不阻断启动）', async () => {
+    const { adapter, as } = makeAdapter();
+    as.sessionId = 'sess-r3';
+    as.currentModelId = 'engine/glm';
+    as.client = {
+      unstable_setSessionModel: async () => {
+        throw new Error('no such method');
+      },
+      setSessionConfigOption: async () => {
+        throw new Error('no such method either');
+      },
+    };
+    await expect(as.reconcileModelAfterStart('cfg/gemini')).resolves.toBeUndefined();
+    await adapter.dispose();
   });
 });
