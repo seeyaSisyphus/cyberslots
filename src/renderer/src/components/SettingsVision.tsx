@@ -35,9 +35,9 @@ interface VisionPaneProps {
 const VISION_ENGINE_OPTIONS: EngineId[] = ['codex', 'claude', 'omp', 'dsh', 'kimi', 'opencode'];
 
 const INPUT_CLS =
-  'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
+  'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
 const MONO_INPUT_CLS =
-  'rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] outline-none placeholder:text-ink-soft';
+  'rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] outline-none placeholder:text-ink-faint';
 const SELECT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none';
 const ICON_BTN_CLS = 'flex h-5 w-5 items-center justify-center self-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink';
 
@@ -454,7 +454,7 @@ function VisionModelPicker({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={t('visionModelsSearch')}
-                  className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-soft"
+                  className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
                 />
               </div>
               <div className="flex items-baseline gap-1 border-b border-line px-2 py-1 text-[12px]">

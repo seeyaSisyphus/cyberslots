@@ -299,7 +299,7 @@ function QuestionCard({
               if (e.key === 'Enter') submitNote();
             }}
             placeholder={t('askNotePlaceholder')}
-            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-soft"
+            className="min-w-0 flex-1 bg-transparent text-ui outline-none placeholder:text-ink-faint"
           />
           {note.trim() ? (
             <button

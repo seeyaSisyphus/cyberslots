@@ -284,7 +284,7 @@ export default function SessionWorkspaceDialog({
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
                   placeholder={t('slotSearchProjects')}
-                  className="h-8 w-full rounded-lg border border-line bg-bg-input px-6 text-[12.5px] text-ink outline-none placeholder:text-ink-soft focus:border-accent"
+                  className="h-8 w-full rounded-lg border border-line bg-bg-input px-6 text-[12.5px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
                 />
                 {query && (
                   <button onClick={() => setQuery('')} className="absolute right-1.5 rounded p-0.5 text-ink-faint hover:text-ink">

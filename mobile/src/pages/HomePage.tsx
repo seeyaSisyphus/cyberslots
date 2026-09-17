@@ -12,9 +12,9 @@ import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps } from '../components/sessionTree';
 import { baseName } from '@shared/format';
-import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, SESSION_STATUS_RANK } from '@shared/sessionFamily';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -121,6 +121,10 @@ let homeSavedScroll = 0;
 
 function sortSessions(list: SessionSummary[], key: SessionSortKey, dispatching: Record<string, boolean> = {}): SessionSummary[] {
   const arr = [...list];
+  // 家族聚合仅用于排序期时间推导（内存实时计算、不落盘）：子孙活动把整块顶起，
+  // 展示时间恒用自身 updatedAt。状态/未读一律用会话自身值，不跨对话集协同。
+  const familyTimes = computeFamilyTimestamps(arr);
+  const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
   switch (key) {
     case 'updatedAtAsc':
       arr.sort((a, b) => a.updatedAt - b.updatedAt);
@@ -129,34 +133,28 @@ function sortSessions(list: SessionSummary[], key: SessionSortKey, dispatching: 
       arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
       break;
     case 'status':
-      arr.sort((a, b) => statusRank(a, dispatching[a.id]) - statusRank(b, dispatching[b.id]) || b.updatedAt - a.updatedAt);
-      break;
-    case 'unread':
-      arr.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || b.updatedAt - a.updatedAt);
-      break;
-    default: {
-      const familyTimes = computeFamilyTimestamps(arr);
+      // 状态按各会话自身状态排（dispatching/running 优先），次级键用家族时间。
       arr.sort(
         (a, b) =>
-          (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt) ||
-          b.updatedAt - a.updatedAt,
+          statusRank(a.status, dispatching[a.id]) - statusRank(b.status, dispatching[b.id]) ||
+          recencyOf(b) - recencyOf(a),
       );
-    }
+      break;
+    case 'unread':
+      // 未读按各会话自身未读排，次级键用家族时间。
+      arr.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || recencyOf(b) - recencyOf(a));
+      break;
+    default:
+      arr.sort((a, b) => recencyOf(b) - recencyOf(a) || b.updatedAt - a.updatedAt);
   }
   return arr;
 }
 
-export function statusRank(s: SessionSummary, dispatching = false): number {
-  // starting 只是引擎启动，与对话是否进行中无关：不进入「进行中优先」的第一梯队。
-  if (dispatching || s.status === 'running') return 0;
-  switch (s.status) {
-    case 'awaiting':
-      return 1;
-    case 'error':
-      return 2;
-    default:
-      return 3;
-  }
+export function statusRank(status: SessionSummary['status'], dispatching = false): number {
+  // dispatching 是本地派发在途，直接进「进行中」梯队；starting 只是引擎启动，
+  // 与对话是否进行中无关：不进入「进行中优先」的第一梯队（SESSION_STATUS_RANK SSOT）。
+  if (dispatching) return 0;
+  return SESSION_STATUS_RANK[status] ?? 3;
 }
 
 /** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
@@ -189,31 +187,36 @@ function SessionListRows({
     () => filterCollapsedBranches(arranged, collapsedBranches),
     [arranged, collapsedBranches],
   );
+  const railProps = useMemo(() => computeMobileRailProps(visibleRows), [visibleRows]);
 
   return (
     <>
-      {visibleRows.map((r) => (
-        <div
-          key={r.session.id}
-          className={`relative ${
-            r.depth > 0 || r.isBranch ? 'transition-[padding-left] duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]' : ''
-          } ${r.depth === 1 ? 'pl-[18px]' : r.depth >= 2 ? 'pl-[34px]' : 'pl-0'}`}
-        >
-          <BranchRailWrapper depth={r.depth} isLastChild={r.isLastChild} />
-          <SessionCard
-            session={r.session}
-            depth={r.depth}
-            isBranch={r.isBranch}
-            isLastChild={r.isLastChild}
-            parentEngine={r.parentEngine}
-            hasChildren={r.hasChildren}
-            childrenCount={r.childrenCount}
-            childrenCollapsed={r.childrenCollapsed}
-            onToggleChildren={() => onToggleBranch(r.session.id)}
-            onOpen={() => (location.hash = `#session/${r.session.id}`)}
-          />
-        </div>
-      ))}
+      {visibleRows.map((r, i) => {
+        const isLast = railProps[i]?.isLastChild ?? r.isLastChild;
+        const hasAncestor = railProps[i]?.hasAncestorSibling ?? false;
+        return (
+          <div
+            key={r.session.id}
+            className={`relative ${
+              r.depth > 0 || r.isBranch ? 'transition-[padding-left] duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]' : ''
+            } ${r.depth === 1 ? 'pl-[18px]' : r.depth >= 2 ? 'pl-[34px]' : 'pl-0'}`}
+          >
+            <BranchRailWrapper depth={r.depth} isLastChild={isLast} hasAncestorSibling={hasAncestor} />
+            <SessionCard
+              session={r.session}
+              depth={r.depth}
+              isBranch={r.isBranch}
+              isLastChild={isLast}
+              parentEngine={r.parentEngine}
+              hasChildren={r.hasChildren}
+              childrenCount={r.childrenCount}
+              childrenCollapsed={r.childrenCollapsed}
+              onToggleChildren={() => onToggleBranch(r.session.id)}
+              onOpen={() => (location.hash = `#session/${r.session.id}`)}
+            />
+          </div>
+        );
+      })}
     </>
   );
 }

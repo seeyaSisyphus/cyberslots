@@ -224,7 +224,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             onPaste={onPaste}
             rows={Math.min(5, Math.max(1, text.split('\n').length))}
             placeholder={t('sidechatPlaceholder')}
-            className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-soft"
+            className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-faint"
           />
           <div className="flex items-center gap-1.5 px-3 pb-2.5">
             <Tip content={t('addImage')}>

@@ -23,7 +23,7 @@ interface DocumentsSectionProps {
 const OVERRIDE_ENGINES: EngineId[] = ['kimi', 'opencode'];
 
 const SELECT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none';
-const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
+const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
 
 function modeLabelKey(mode: DocumentAttachmentSettings['kimiKap']): 'docModeAuto' | 'docModeNative' | 'docModeExtract' {
   return mode === 'native' ? 'docModeNative' : mode === 'extract' ? 'docModeExtract' : 'docModeAuto';

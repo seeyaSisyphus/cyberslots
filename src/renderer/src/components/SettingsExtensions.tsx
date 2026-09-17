@@ -31,8 +31,8 @@ interface ExtPaneProps {
 
 // 行内混排对齐（强制规范）：行容器 items-baseline，图标/chip/spinner/按钮一律 self-center；
 // svg 直子的纯图标按钮 flex items-center justify-center。
-const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
-const KV_INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] outline-none placeholder:text-ink-soft';
+const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
+const KV_INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] outline-none placeholder:text-ink-faint';
 const BTN_CLS = 'flex items-baseline gap-1.5 rounded-lg px-2 py-1 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-40';
 const PRIMARY_BTN_CLS = 'flex items-baseline gap-1.5 rounded-lg bg-accent px-3 py-1 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40';
 /** 小按钮（20px 定高：text-[11.5px]/leading-16px + py-0.5）——与 text-ui(13/20) 文本行对齐。 */
@@ -288,7 +288,7 @@ function JsonImportPanel({ existingNames, onImport, onClose }: {
           setPreview(null);
           setError(null);
         }}
-        className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] outline-none placeholder:text-ink-soft"
+        className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 font-mono text-[12px] outline-none placeholder:text-ink-faint"
       />
       {error && <div className="rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">{error}</div>}
       {preview && (

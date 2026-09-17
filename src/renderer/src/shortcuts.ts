@@ -72,12 +72,17 @@ const cycleSession = (dir: 1 | -1): void => {
   const idx = cur ? ids.indexOf(cur) : -1;
   const next =
     idx === -1 ? ids[dir === 1 ? 0 : ids.length - 1]! : ids[(idx + dir + ids.length) % ids.length]!;
-  if (next !== cur) useChatStore.getState().selectSession(next);
+  if (next === cur) return;
+  // Alt 导航只在可交互视图上生效：设置页等覆盖层盖着时切换会「切了看不见」
+  // （覆盖层不关，用户以为快捷键没反应），与通知定位/新建会话同口径先清覆盖层。
+  useChatStore.getState().closeNavigationOverlays();
+  useChatStore.getState().selectSession(next);
 };
 
 const jumpToSession = (n: number): void => {
   const id = orderedSessionIds()[n - 1];
   if (id && id !== useChatStore.getState().activeSessionId) {
+    useChatStore.getState().closeNavigationOverlays();
     useChatStore.getState().selectSession(id);
   }
 };

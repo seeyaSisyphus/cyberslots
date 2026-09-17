@@ -84,6 +84,12 @@ body {
   overflow-anchor: none;
 }
 
+/* 输入框占位符统一采用 ink-faint，与正文及提示词保持优雅分层 */
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-faint);
+}
+
 /* 极简轻量滚动条：超细宽度 + 半透明低对比度滑块 + 胶囊全圆角，极低存在感，触屏滑动淡雅不抢视线，
    杜绝 scrollbar-width / scrollbar-color 引发的系统原生直角粗滚动条退化 */
 ::-webkit-scrollbar,

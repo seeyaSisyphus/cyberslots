@@ -293,6 +293,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // STT 多个 final 连续到达时，用 ref 拿到最新草稿，避免互相覆盖。
   const sttInputRef = useRef(input);
   sttInputRef.current = input;
+  /** 当前渲染的会话 id（长驻回调里判断归属会话是否就是当前会话，规避闭包过期）。 */
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
   // ── 斜线命令菜单（桌面 Composer.slashOpen 同触发条件）──
   const [slashDismissed, setSlashDismissed] = useState<string | null>(null);
   const slashQuery = /^\/[^\s]*$/.test(input) ? input.slice(1) : null;
@@ -458,6 +461,10 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const sttClientRef = useRef<STTClient | null>(null);
   const sttEpochRef = useRef(0);
   const sttActiveRef = useRef(false);
+  /** 语音书写归属会话：识别文本只属于发起录音的那个会话——切会话后（组件实例复用，
+   *  App.tsx 以 key={route.page} 渲染 session→session 不重挂）结算仍必须写回该会话草稿，
+   *  绝不串写到切换后的新会话，导致当前输入框空等（用户现象「识别文字没了/没回写」）。 */
+  const sttOwnerSessionRef = useRef(sessionId);
   /** 收尾冲刷在途：stop() 已发出、等待服务端回冲最后稳态结果（onStopped/兜底超时结算）。 */
   const sttFinishingRef = useRef(false);
   const sttFlushTimerRef = useRef<number | null>(null);
@@ -536,18 +543,27 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     sttClientRef.current?.stop();
     const voiceParts = [sttFinalTextRef.current.trim(), sttInterimRef.current.trim()].filter(Boolean);
     const voiceText = voiceParts.join(' ');
-    const base = explicitBase !== undefined ? explicitBase : sttInputRef.current;
+    // 结算目标恒为语音归属会话：长驻回调（onStopped/兜底定时器/切会话清理）可能晚于会话
+    // 切换触发，必须写回发起录音的会话草稿；base 取 store 最新草稿而非闭包/ref 快照。
+    const ownerSessionId = sttOwnerSessionRef.current;
+    const base = explicitBase !== undefined
+      ? explicitBase
+      : (useRemoteStore.getState().drafts[ownerSessionId] ?? '');
     let next = base;
 
     if (voiceText) {
       const spliceRes = spliceVoiceText(base, sttSelectionRef.current, voiceText);
       next = spliceRes.text;
-      sttInputRef.current = next;
-      setInput(next);
+      // 归属会话即当前会话时才同步当前输入框 ref 与光标（跨会话时不污染当前会话落点）
+      const ownerIsCurrent = ownerSessionId === sessionIdRef.current;
+      if (ownerIsCurrent) sttInputRef.current = next;
+      setDraft(ownerSessionId, next);
       const nextCursor = spliceRes.cursor;
       sttSelectionRef.current = { start: nextCursor, end: nextCursor };
 
-      const targetEl = showExpandedInput ? expandedInputRef.current : inputRef.current;
+      const targetEl = ownerIsCurrent
+        ? (showExpandedInput ? expandedInputRef.current : inputRef.current)
+        : null;
       if (targetEl) {
         requestAnimationFrame(() => {
           try {
@@ -569,7 +585,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     sttLastPromotedRef.current = '';
 
     return next;
-  }, [showExpandedInput]);
+  }, [showExpandedInput, setDraft]);
 
   const completeVoiceFinishRef = useRef(completeVoiceFinish);
   completeVoiceFinishRef.current = completeVoiceFinish;
@@ -606,8 +622,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (sttFinishingRef.current) {
       // 上一轮收尾冲刷未完成：先同步结算（上轮文本立即落框）再开新录音，杜绝快速重开丢字
       completeVoiceFinish();
+    } else if (sttFinalTextRef.current.trim() || sttInterimRef.current.trim()) {
+      // 兜底：异常路径下仍有未结算文本时先落框，绝不让新一轮录音静默抹掉已识别文字
+      completeVoiceFinish();
     }
     sttActiveRef.current = true;
+    // 语音书写归属锁定为发起会话：中途切会话也不改归属
+    sttOwnerSessionRef.current = sessionId;
     // 开始录音前主动快照一次当前输入框光标位置
     const targetEl = showExpandedInput ? expandedInputRef.current : inputRef.current;
     if (targetEl) {
@@ -652,6 +673,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
               sttFinalTextRef.current = nextFinal;
               setSttFinalText(nextFinal);
             }
+            // 服务端空文本中间帧（slice_type=1）绝不擦除已识别文本：保留最后一次非空 interim，
+            // 直到 final 到达或结算落框，杜绝「识别文字凭空消失」
+            if (sliceType !== 0 && !text.trim() && sttInterimRef.current.trim()) return;
             sttInterimRef.current = text;
             setSttInterim(text);
           },
@@ -1190,6 +1214,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 引擎菜单行整体隐藏（支持则保留，与桌面 Composer 同一口径）。
   const [goalMode, setGoalMode] = useState(false);
   const goalCapable = runtime?.capabilities?.goal ?? session?.engine === 'codex';
+  // 中途替换能力（codex）：busy 时 goal 提交跳过 FIFO 直发 session.goalSet 替换
+  // 原 goal 继续任务（桌面 Composer 同语义）；不支持的引擎 busy 提交仍排队。
+  const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? session?.engine === 'codex';
   useEffect(() => setGoalMode(false), [sessionId]);
   useEffect(() => {
     if (!goalMode) setShowGoalTip(false);
@@ -3095,6 +3122,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         setInput(text); // 失败恢复输入框与图片
         setImages(imgs);
         setDraftFiles(sessionId, files);
+        // 文本是按目标写的（如 kimi 拒绝「先停止当前回合再改目标」）——恢复时
+        // 一并还原目标模式，防用户按提示处理完直接点发送误作普通消息重发。
+        if (goalCapable) setGoalMode(true);
         if (code === 4003) showToast('会话已关闭');
         else showToast(err instanceof RpcError && err.message ? err.message.slice(0, 100) : (isZh ? '目标创建失败，请重试' : 'Failed to set goal'));
       }
@@ -3177,7 +3207,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       showToast('未连接 · 已加入本机队列');
       return;
     }
-    if (queueBusy) {
+    // 中途替换能力引擎的 goal 提交不进队列：直发 sendGoal → session.goalSet 替换
+    // 原 goal 继续任务（桌面 Composer 同语义）；其余消息与不支持的引擎维持 FIFO。
+    if (queueBusy && !(asGoal && goalLiveEdit)) {
       const imgs = images;
       const files = fileChips;
       const atts: RemoteUserAttachment[] | undefined = imgs.length
@@ -4192,7 +4224,25 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
             {/* Goal 状态横条贴输入卡最近（composer 级状态）；上方仅赛马条时补分隔线
                 （队列段自带 borderBottom，不重复）。 */}
-            {showGoalPill && <GoalStatusPill sessionId={sessionId} separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && hasRace} />}
+            {showGoalPill && (
+              <GoalStatusPill
+                sessionId={sessionId}
+                separator={!mergeBar && !cronRail && !queueVis.mounted && !showPlanPill && hasRace}
+                onEdit={(objective) => {
+                  // 编辑 = 回填目标到输入框并进入目标模式，改完点发送即更新 Goal
+                  //（桌面 GoalBar onEdit 同语义）；能力守卫防困在无出口的目标模式。
+                  setInput(objective);
+                  if (goalCapable) setGoalMode(true);
+                  setTimeout(() => {
+                    const textarea = inputRef.current;
+                    if (textarea) {
+                      textarea.focus();
+                      textarea.setSelectionRange(objective.length, objective.length);
+                    }
+                  }, 50);
+                }}
+              />
+            )}
             {/* 画面观测行条：acting 浮现、结束后驻留 30s 定格态，整行点按开观测层。 */}
             {showLivePill && (
               <LiveScreenPill

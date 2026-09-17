@@ -12,7 +12,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
 
 import { baseName, timeAgo } from '@shared/format';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse } from '../sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, computeMobileRailProps } from '../sessionTree';
 
 import type { SessionSummary } from '../../rpc/protocol';
 import { useRemoteStore } from '../../store/remoteStore';
@@ -55,12 +55,27 @@ interface SessionGroup {
 }
 
 /** 移动端会话选择器单行导轨组件（1.5px 极简半透明圆角引线） */
-function PickerBranchRail({ depth, isLastChild }: { depth: number; isLastChild: boolean }): JSX.Element {
+function PickerBranchRail({
+  depth,
+  isLastChild,
+  hasAncestorSibling = false,
+}: {
+  depth: number;
+  isLastChild: boolean;
+  hasAncestorSibling?: boolean;
+}): JSX.Element {
   const isDepth2 = depth >= 2;
   const trunkLeft = isDepth2 ? 22 : 8;
   const lineColor = 'color-mix(in srgb, var(--ink) 12%, transparent)';
   return (
     <div className="pointer-events-none absolute bottom-0 left-0 top-0 overflow-visible" aria-hidden="true">
+      {/* 祖先层级穿透线：当 depth >= 2 且一级兄弟分支在后续仍有存活，在 left: 8px 处整行贯穿 */}
+      {isDepth2 && hasAncestorSibling && (
+        <span
+          className="absolute inset-y-0 w-[1.5px]"
+          style={{ left: 8, background: lineColor }}
+        />
+      )}
       {/* 顶部进线 */}
       <span
         className="absolute top-0 w-[1.5px]"
@@ -318,7 +333,8 @@ export function SessionPickerSheet({
                   {(() => {
                     const arranged = arrangeSessions(g.sessions, treeUniverse);
                     const visibleRows = filterCollapsedBranches(arranged, collapsedBranchIds);
-                    return visibleRows.map((row) => {
+                    const railProps = computeMobileRailProps(visibleRows);
+                    return visibleRows.map((row, idx) => {
                       const m = row.session;
                       const isPre = preselected.has(m.id);
                       const on = checked.has(m.id);
@@ -337,7 +353,13 @@ export function SessionPickerSheet({
                           }}
                         >
                           {/* 分支导轨引线 */}
-                          {row.isBranch && <PickerBranchRail depth={row.depth} isLastChild={row.isLastChild} />}
+                          {row.isBranch && (
+                            <PickerBranchRail
+                              depth={row.depth}
+                              isLastChild={railProps[idx]?.isLastChild ?? row.isLastChild}
+                              hasAncestorSibling={railProps[idx]?.hasAncestorSibling ?? false}
+                            />
+                          )}
 
                           {/* checkbox 独立盲操区（与行点击解耦的自身热区，规则 63） */}
                           <button

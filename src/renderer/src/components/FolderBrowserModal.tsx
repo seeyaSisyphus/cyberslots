@@ -425,9 +425,7 @@ export function FolderBrowserModal({
                     return (
                       <div
                         key={d.path}
-                        className={`group flex items-center rounded-xl transition ${
-                          isSelected ? 'bg-accent/10' : 'hover:bg-bg-panel/70'
-                        }`}
+                        className="group flex items-center rounded-xl transition hover:bg-bg-panel/70"
                       >
                         {/* 圆形 Checkbox / Radio 按钮（详细信息模式） */}
                         <button

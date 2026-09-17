@@ -238,6 +238,9 @@ export default function GlobalSearchDialog({
 
   // 执行直达跳转
   const handleOpenHit = (item: SelectableHitItem): void => {
+    // 搜索面板是全局入口（Ctrl+F 随处可开）：命中即「去看这条」，若设置页等
+    // 覆盖层还盖着会切了看不见，先按导航口径清掉。
+    useChatStore.getState().closeNavigationOverlays();
     useChatStore.getState().selectSession(item.sessionId);
     if (item.messageId) {
       useChatStore.setState({
@@ -319,7 +322,7 @@ export default function GlobalSearchDialog({
           onChange={(e) => handleInputChange(e.target.value)}
           onKeyDown={handleKeyDown}
           placeholder={t('searchPlaceholder')}
-          className="min-w-0 flex-1 bg-transparent text-[15px] font-normal leading-normal text-ink outline-none placeholder:text-ink-soft"
+          className="min-w-0 flex-1 bg-transparent text-[15px] font-normal leading-normal text-ink outline-none placeholder:text-ink-faint"
         />
 
         {searching && (

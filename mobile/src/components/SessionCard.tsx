@@ -116,6 +116,8 @@ export function SessionCard({
   // locked 走独立分支，勿并入。
   const archiveBlocked = busy || engineStarting || raceHint !== null;
   const locallyReadAt = useRemoteStore((s) => s.locallyRead[session.id]);
+  // 未读是会话自身状态：只有本体 unread 且未被本地已读压制才亮黄点；子孙未读
+  // 不冒泡到父行（家族聚合仅用于排序期时间推导）。
   const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;
   // 隔离 worktree 待合流状态（分支图标默认高亮）：冲突中琥珀、待合流提交/
   // 未提交改动金色、干净/无数据中性灰。dirty===true 判等（旧桌面不返回该

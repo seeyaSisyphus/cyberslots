@@ -483,7 +483,7 @@ export default function PlanDocPanel({
                 if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); saveAnnotation(); }
               }}
               placeholder={t('planAnnotatePlaceholder')}
-              className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-soft focus:border-accent"
+              className="min-h-[48px] resize-none rounded-md border border-line bg-bg px-2 py-1.5 text-[12px] text-ink outline-none placeholder:text-ink-faint focus:border-accent"
               rows={2}
             />
             <div className="flex items-center gap-1.5">

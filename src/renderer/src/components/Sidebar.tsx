@@ -6,7 +6,7 @@
  * branches indent under their parent.
  */
 
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Archive,
@@ -270,12 +270,9 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
       <div className="flex items-center gap-[5px] pl-2 pr-[5px] pb-1 pt-[5px]">
         <button
           onClick={() => {
-            // 新建对话落地页也是导航 —— 退出赛马全屏视图（赛马后台继续）。
-            const raceStore = useRaceStore.getState();
-            const prevSessionId = useChatStore.getState().activeSessionId;
-            if (raceStore.activeRaceId && prevSessionId) raceStore.setRaceView(prevSessionId, raceStore.activeRaceId);
-            raceStore.closeRace();
-            useChatStore.setState({ activeSessionId: null, dashboardOpen: false });
+            // 新建对话落地页也是导航 —— 统一出口：退出赛马全屏视图（赛马后台继续）
+            // 并关闭设置页等覆盖层。
+            useChatStore.getState().openNewSession();
           }}
           className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-line bg-bg-panel pl-[7px] pr-3 py-2 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
         >
@@ -587,6 +584,140 @@ export function arrange(sessions: SessionMeta[], allSessions: SessionMeta[]): Ar
   for (const r of roots) walk(r, 0, new Set());
   return out;
 }
+export interface RailLine {
+  /** 干线层级（1 表示 depth 0 延伸到 depth 1，2 表示 depth 1 延伸到 depth 2 ...） */
+  level: number;
+  /** 线的种类：'branch' 表示在当前行有拐弯引线接入；'pass' 表示祖先贯穿直垂线 */
+  kind: 'branch' | 'pass';
+  /** 对于 'branch'，若后续仍有同一父级的兄弟分支，则竖线继续向下延伸至行底 */
+  continueDown?: boolean;
+}
+
+export const RAIL_STEP = 16;
+export const RAIL_BASE_X = 15;
+export const RAIL_LINE_COLOR = 'color-mix(in srgb, var(--ink) 12%, transparent)';
+
+/**
+ * 为可见会话树计算每一行需要绘制的导轨线（祖先贯穿轴线 + 当前级接入拐弯线）。
+ * 深度 D = 0 的根会话无导轨线；深度 D > 0 的分支会话按层级生成连接线与贯穿线。
+ */
+export function computeTreeRailLines(
+  items: Array<{ row: { depth: number } }>,
+  depthOffset = 0,
+): RailLine[][] {
+  const n = items.length;
+  const result: RailLine[][] = [];
+
+  for (let i = 0; i < n; i++) {
+    const depth = items[i]!.row.depth + depthOffset;
+    if (depth <= 0) {
+      result.push([]);
+      continue;
+    }
+
+    const lines: RailLine[] = [];
+
+    // 1. 祖先贯穿线：深度 1 到 depth - 1
+    for (let a = 1; a < depth; a++) {
+      let hasLaterSibling = false;
+      for (let j = i + 1; j < n; j++) {
+        const d = items[j]!.row.depth + depthOffset;
+        if (d < a) break; // 跳出了祖先 a 的分支范围
+        if (d === a) {
+          hasLaterSibling = true;
+          break;
+        }
+      }
+      if (hasLaterSibling) {
+        lines.push({ level: a, kind: 'pass' });
+      }
+    }
+
+    // 2. 当前级的接入线：深度 depth
+    let continueDown = false;
+    for (let j = i + 1; j < n; j++) {
+      const d = items[j]!.row.depth + depthOffset;
+      if (d < depth) break; // 跳出了当前层级的父树范围
+      if (d === depth) {
+        continueDown = true;
+        break;
+      }
+    }
+    lines.push({ level: depth, kind: 'branch', continueDown });
+
+    result.push(lines);
+  }
+
+  return result;
+}
+
+/** 桌面端侧栏分支导轨组件：纯 CSS 极淡微墨色引线，柔和展现父子兄弟层级脉络 */
+function SessionBranchRail({ lines }: { lines: RailLine[] }): JSX.Element | null {
+  if (!lines || lines.length === 0) return null;
+
+  return (
+    <div
+      className="pointer-events-none absolute inset-y-0 left-0 select-none overflow-visible"
+      aria-hidden="true"
+    >
+      {lines.map((line) => {
+        const x = RAIL_BASE_X + (line.level - 1) * RAIL_STEP;
+
+        if (line.kind === 'pass') {
+          // 祖先贯穿直垂线：自行顶至行底无缝纵穿
+          return (
+            <span
+              key={`pass-${line.level}`}
+              className="absolute inset-y-0 w-px"
+              style={{
+                left: x,
+                background: RAIL_LINE_COLOR,
+              }}
+            />
+          );
+        }
+
+        // 分支接入引线（带 5px 柔和圆角与 8px 横向引线接入子节点）
+        return (
+          <Fragment key={`branch-${line.level}`}>
+            {/* 上半段垂直线：自上一行/父行垂下至拐角上端 (y = 11px) */}
+            <span
+              className="absolute top-0 w-px"
+              style={{
+                left: x,
+                height: 11,
+                background: RAIL_LINE_COLOR,
+              }}
+            />
+            {/* 拐弯圆角弧线与横向引线：自 y=10px 至 y=16px（行中心，精准正对折叠箭头与标题中心） */}
+            <span
+              className="absolute rounded-bl-[5px]"
+              style={{
+                left: x,
+                top: 10,
+                width: 8,
+                height: 6,
+                borderLeft: `1px solid ${RAIL_LINE_COLOR}`,
+                borderBottom: `1px solid ${RAIL_LINE_COLOR}`,
+              }}
+            />
+            {/* 下半段垂直线：若后续仍有同级兄弟，自 y=16px 垂直延伸至行底以接力下一行 */}
+            {line.continueDown && (
+              <span
+                className="absolute bottom-0 w-px"
+                style={{
+                  left: x,
+                  top: 16,
+                  background: RAIL_LINE_COLOR,
+                }}
+              />
+            )}
+          </Fragment>
+        );
+      })}
+    </div>
+  );
+}
 
 /** 渲染 arrange() 的扁平行，并支持折叠嵌套子分支。父行左侧出现小箭头，
  *  点击收起/展开其全部后代；折叠态仅存内存，不持久化。 */
@@ -644,24 +775,32 @@ function ArrangedRows({ rows, activeSessionId, onSelect, depthOffset = 0, reveal
     if (!hidden) items.push({ row, hasChildren, childrenCollapsed });
     stack.push({ depth: row.depth, collapsed: childrenCollapsed });
   });
+  const railLinesList = computeTreeRailLines(items, depthOffset);
   return (
     <>
-      {items.map(({ row, hasChildren, childrenCollapsed }) => (
-        <SessionRow
-          key={row.meta.id}
-          meta={row.meta}
-          depth={row.depth + depthOffset}
-          // 分支判定用 arrange 的实时嵌套深度而非 meta.parentId：父归档或被筛选
-          // 器隐藏后挂到最近可见祖先下（仍 depth>0、当分支看待）；整链不可见才兜底
-          // root。字段不变、层级在变。
-          isBranch={row.depth > 0}
-          active={row.meta.id === activeSessionId}
-          onClick={() => onSelect(row.meta.id)}
-          hasChildren={hasChildren}
-          childrenCollapsed={childrenCollapsed}
-          onToggleChildren={() => toggleChildren(row.meta.id)}
-        />
-      ))}
+      {items.map(({ row, hasChildren, childrenCollapsed }, i) => {
+        const hasChildRowBelow =
+          i + 1 < items.length &&
+          items[i + 1]!.row.depth + depthOffset > row.depth + depthOffset;
+        return (
+          <SessionRow
+            key={row.meta.id}
+            meta={row.meta}
+            depth={row.depth + depthOffset}
+            // 分支判定用 arrange 的实时嵌套深度而非 meta.parentId：父归档或被筛选
+            // 器隐藏后挂到最近可见祖先下（仍 depth>0、当分支看待）；整链不可见才兜底
+            // root。字段不变、层级在变。
+            isBranch={row.depth > 0}
+            active={row.meta.id === activeSessionId}
+            onClick={() => onSelect(row.meta.id)}
+            hasChildren={hasChildren}
+            childrenCollapsed={childrenCollapsed}
+            onToggleChildren={() => toggleChildren(row.meta.id)}
+            railLines={railLinesList[i]}
+            hasChildRowBelow={hasChildRowBelow}
+          />
+        );
+      })}
     </>
   );
 }
@@ -1275,6 +1414,8 @@ function SessionRow({
   hasChildren,
   childrenCollapsed,
   onToggleChildren,
+  railLines,
+  hasChildRowBelow,
 }: {
   meta: SessionMeta;
   depth: number;
@@ -1285,6 +1426,8 @@ function SessionRow({
   hasChildren?: boolean;
   childrenCollapsed?: boolean;
   onToggleChildren?: () => void;
+  railLines?: RailLine[];
+  hasChildRowBelow?: boolean;
 }): JSX.Element {
   const t = useT();
   const archiveSession = useChatStore((s) => s.archiveSession);
@@ -1372,10 +1515,27 @@ function SessionRow({
     <div
       onClick={onClick}
       data-session-id={meta.id}
-      style={{ paddingLeft: `${8 + depth * 8}px` }}
-      className={`group flex cursor-pointer items-baseline gap-2 rounded-md py-1.5 pr-2 text-ui text-ink ${active ? 'bg-bg-active' : 'hover:bg-bg-hover'
+      style={{ paddingLeft: `${8 + depth * RAIL_STEP}px` }}
+      className={`group relative flex cursor-pointer items-baseline gap-2 rounded-md py-1.5 pr-2 text-ui text-ink ${active ? 'bg-bg-active' : 'hover:bg-bg-hover'
         }`}
     >
+      {/* 树形分支导轨引线（祖先贯穿轴线 + 拐弯接入引线） */}
+      {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
+
+      {/* 父分支展开且下方紧邻子分支时，从小箭头向下引出微导轨无缝衔接子节点 */}
+      {hasChildren && !childrenCollapsed && hasChildRowBelow && (
+        <span
+          className="pointer-events-none absolute w-px"
+          style={{
+            left: RAIL_BASE_X + depth * RAIL_STEP,
+            top: 22,
+            bottom: 0,
+            background: RAIL_LINE_COLOR,
+          }}
+          aria-hidden="true"
+        />
+      )}
+
       {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
           无子分支的行留同宽占位槽，保证各 depth 标题对齐、缩进层级可见。 */}
       {hasChildren ? (
@@ -1385,7 +1545,11 @@ function SessionRow({
               e.stopPropagation();
               onToggleChildren?.();
             }}
-            className="flex w-[15px] shrink-0 self-center items-center justify-center rounded text-ink-faint transition hover:bg-bg-active hover:text-ink"
+            className={`flex w-[15px] shrink-0 self-center items-center justify-center rounded transition ${
+              childrenCollapsed
+                ? 'text-accent hover:bg-accent-soft/40'
+                : 'text-ink-faint hover:bg-bg-active hover:text-ink'
+            }`}
           >
             <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
           </button>
@@ -1741,7 +1905,7 @@ function GearMenu(): JSX.Element {
             <button
               onClick={() => {
                 setOpen(false);
-                useChatStore.setState({ settingsOpen: true });
+                useChatStore.getState().openSettings();
               }}
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
             >

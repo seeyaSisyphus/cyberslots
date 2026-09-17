@@ -19,10 +19,10 @@ import { OMP_BASE_EFFORTS, type CodexCatalogModel, type DshCatalog, type EngineI
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 /** claude 思考档（/effort 斜杠命令值域，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
-/** omp ACP 面基础两档（精细档由目录 thinking[] 扩展；下发时适配器原值
- *  直发、被拒降级 auto，见 OmpAdapter.applyThinking）—— 定义在 @shared/types
- *  单一真源（主进程目录水合 / 远端兜底 / 渲染层解析同源），此处 re-export
- *  保持既有 import 路径（Composer 等）。 */
+/** omp ACP 面基础两档（精细档由目录 thinking[] 扩展；下发时适配器原值直发，
+ *  超出模型值域的档由引擎按 ceiling 静默 clamp，见 OmpAdapter.applyThinking）
+ *  —— 定义在 @shared/types 单一真源（主进程目录水合 / 远端兜底 / 渲染层解析
+ *  同源），此处 re-export 保持既有 import 路径（Composer 等）。 */
 export { OMP_BASE_EFFORTS };
 
 export interface EffectiveEffort {

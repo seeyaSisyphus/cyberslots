@@ -1121,7 +1121,7 @@ function TaskForm({
             onPaste={onPasteImages}
             rows={4}
             placeholder={t('cronPromptPlaceholder')}
-            className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-ui outline-none placeholder:text-ink-soft"
+            className="w-full resize-y bg-transparent px-3.5 pt-2.5 text-ui outline-none placeholder:text-ink-faint"
           />
           <div className="flex items-center justify-between px-2.5 pb-2 pt-0.5">
             <Tip content={t('addFiles')}>

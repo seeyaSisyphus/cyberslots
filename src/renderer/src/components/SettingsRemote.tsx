@@ -19,15 +19,37 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { Section, Segmented, Toggle } from './SettingsView';
 
-const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-soft';
+const INPUT_CLS = 'rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none placeholder:text-ink-faint';
 const BTN_GHOST_CLS = 'shrink-0 rounded-lg border border-line px-3 py-1.5 text-ui transition hover:bg-bg-hover disabled:cursor-not-allowed disabled:opacity-40';
 
-/** 连接状态点：连接中 BrandSpinner、已连绿点、离线灰点（会话状态图标统一映射）。 */
+/** 各腿连通统计：聚合状态不能掩盖单腿故障（2026-09-15 VPS 腿 4003 拒绝循环、
+ *  顶部却因局域网腿在线显示「已连接」的事故教训）。 */
+function legStats(status: RemoteStatusView): { up: number; total: number; partial: boolean } {
+  const total = status.relays.length;
+  const up = status.relays.filter((l) => l.connected).length;
+  return { up, total, partial: up > 0 && up < total };
+}
+
+/** 连接状态点：连接中 BrandSpinner、部分连接琥珀点、已连绿点、离线灰点（会话状态图标统一映射）。 */
 function StatusDot({ status }: { status: RemoteStatusView }): JSX.Element {
-  if (status.enabled && !status.connected && !status.lastError) {
+  const { up, partial } = legStats(status);
+  if (status.enabled && up === 0 && !status.lastError) {
     return <BrandSpinner size={13} color="var(--accent)" />;
   }
-  return <span className={`h-2 w-2 shrink-0 self-center rounded-full ${status.connected ? 'bg-ok' : 'bg-ink-faint'}`} />;
+  const cls = partial ? 'bg-warn' : status.connected ? 'bg-ok' : 'bg-ink-faint';
+  return <span className={`h-2 w-2 shrink-0 self-center rounded-full ${cls}`} />;
+}
+
+/** 腿的归属标签：主地址 = 主中继；环回 = 内置局域网中继；其余 = 额外中继。 */
+function legLabel(url: string, status: RemoteStatusView, t: ReturnType<typeof useT>): string {
+  if (url === status.relayUrl) return t('remoteLegPrimary');
+  try {
+    const h = new URL(url).hostname;
+    if (h === '127.0.0.1' || h === 'localhost') return t('remoteLegLan');
+  } catch {
+    /* 非法地址按额外中继展示 */
+  }
+  return t('remoteLegExtra');
 }
 
 export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Element {
@@ -326,9 +348,11 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             <span>
               {!status.enabled
                 ? t('remoteStatusOffline')
-                : status.connected
-                  ? t('remoteStatusConnected')
-                  : `${t('remoteStatusConnecting')}${status.reconnectAttempt > 1 ? ` (#${status.reconnectAttempt})` : ''}`}
+                : legStats(status).partial
+                  ? `${t('remoteStatusPartial')} (${legStats(status).up}/${legStats(status).total})`
+                  : status.connected
+                    ? t('remoteStatusConnected')
+                    : `${t('remoteStatusConnecting')}${status.reconnectAttempt > 1 ? ` (#${status.reconnectAttempt})` : ''}`}
             </span>
           </div>
           <input
@@ -344,7 +368,23 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
           />
           <div className="mt-1 text-[11px] text-ink-faint">{t('remoteRelayUrlHint')}</div>
           {(relayInvalid || isWs) && <div className="mt-1 text-[11px] text-warn">{t('remoteRelayUrlHint')}</div>}
-          {status.lastError && <div className="mt-1 truncate text-[11px] text-err">{status.lastError}</div>}
+          {/* 分腿状态清单：每条腿的状态/重连计数/错误归属逐条列出——聚合「已连接」
+              不再掩盖单腿故障（VPS 腿 4003 拒绝时一眼可见是哪条腿、什么原因）。 */}
+          {status.enabled && status.relays.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {status.relays.map((leg) => (
+                <li key={leg.url} className="text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${leg.connected ? 'bg-ok' : leg.lastError ? 'bg-err' : 'bg-ink-faint'}`} />
+                    <span className="shrink-0 text-ink-soft">{legLabel(leg.url, status, t)}</span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-ink-faint">{leg.url}</span>
+                    {!leg.connected && leg.reconnectAttempt > 0 && <span className="shrink-0 text-ink-faint">#{leg.reconnectAttempt}</span>}
+                  </div>
+                  {leg.lastError && <div className="ml-3 mt-0.5 break-all text-err">{leg.lastError}</div>}
+                </li>
+              ))}
+            </ul>
+          )}
 
           {/* 额外中继地址（多归）：每条地址一腿，状态点来自 status.relays */}
           <div className="mt-2.5 border-t border-line/60 pt-2.5">
@@ -673,6 +713,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             )}
           </div>
           {secretError && <div className="mt-1 text-[11px] text-err">{secretError}</div>}
+          <div className="mt-1.5 text-[11px] leading-relaxed text-ink-faint">{t('remoteSecretSyncHint')}</div>
         </div>
 
         {/* 配对二维码 */}

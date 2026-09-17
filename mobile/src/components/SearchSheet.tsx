@@ -196,11 +196,13 @@ export function SearchSheet({
   }, [rawHits, sessionMap, filterMode]);
 
   // 最近活跃对话（空搜索态展示）。家族时间戳：分支活动把整棵树浮上来
-  //（与 HomePage 默认排序同口径），父级自身时间保持真实。
+  //（与 HomePage 默认排序同口径），父级自身时间保持真实。排序期由客户端
+  // 在自有会话子集上实时推导（内存计算、不落盘）。
   const recentSessions = useMemo(() => {
     const arr = [...sessions];
     const familyTimes = computeFamilyTimestamps(arr);
-    return arr.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt)).slice(0, 5);
+    const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
+    return arr.sort((a, b) => recencyOf(b) - recencyOf(a)).slice(0, 5);
   }, [sessions]);
 
   const handlePick = (sessionId: string, messageId?: string): void => {
@@ -226,7 +228,7 @@ export function SearchSheet({
             value={query}
             onChange={(e) => handleInputChange(e.target.value)}
             placeholder={t('searchPlaceholder')}
-            className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-ink-soft/70"
+            className="min-w-0 flex-1 bg-transparent text-[14px] text-ink outline-none placeholder:text-ink-faint"
           />
 
           {searching && (

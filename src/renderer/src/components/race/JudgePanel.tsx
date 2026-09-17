@@ -211,7 +211,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
         value={comment}
         onChange={(e) => setComment(e.target.value)}
         placeholder={t('raceAdoptCommentPlaceholder')}
-        className="mb-3 min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
+        className="mb-3 min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
       />
       <div className="flex items-center justify-between">
         <div className="flex gap-2">
@@ -331,7 +331,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
             value={note}
             onChange={(e) => setNote(e.target.value)}
             placeholder={t('raceReviseCommentPlaceholder')}
-            className="min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-soft focus:border-accent"
+            className="min-h-16 w-full resize-y rounded-xl border border-line bg-bg-input px-3 py-2 text-[12.5px] text-ink outline-none transition placeholder:text-ink-faint focus:border-accent"
           />
           <div className="mt-2 flex items-center gap-2">
             <Tip content={t('raceTuneJudgeTitle')}>

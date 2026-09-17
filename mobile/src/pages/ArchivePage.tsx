@@ -597,12 +597,8 @@ const ArchivedCard = memo(function ArchivedCard({
             }}
             className="flex w-full items-center gap-3 rounded-[20px] p-3 text-left transition active:opacity-75 cursor-pointer"
             style={{
-              background: selected
-                ? 'color-mix(in srgb, var(--accent) 8%, var(--bg-panel))'
-                : 'var(--bg-panel)',
-              border: selected
-                ? '1px solid color-mix(in srgb, var(--accent) 45%, transparent)'
-                : '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
+              background: 'var(--bg-panel)',
+              border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
             }}
           >
             {/* 多选模式下左侧勾选框 */}

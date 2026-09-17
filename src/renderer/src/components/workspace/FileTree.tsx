@@ -721,7 +721,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
             placeholder={t('treeSearch')}
-            className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-soft focus:border-accent focus:outline-none"
+            className="h-7 w-full rounded-md border border-line bg-bg-input pl-7 pr-7 text-[12px] text-ink placeholder:text-ink-faint focus:border-accent focus:outline-none"
           />
           {filter && (
             <Tip content={t('treeSearchClear')}>

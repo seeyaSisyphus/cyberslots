@@ -637,7 +637,7 @@ export default function ArchivedView(): JSX.Element | null {
                       }
                     }}
                     placeholder={preview ? t('archivedCleanupSearch') : t('searchPlaceholder')}
-                    className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-soft"
+                    className="min-w-0 flex-1 bg-transparent text-ui text-ink outline-none placeholder:text-ink-faint"
                   />
                   {searching && (
                     <span className="shrink-0 self-center">
@@ -1491,11 +1491,7 @@ function ArchivedRow({
         <div
           onClick={batchMode ? () => onToggleSelect?.(meta.id) : openSession}
           data-session-id={meta.id}
-          className={`group flex cursor-pointer items-center gap-2.5 rounded-xl px-3 py-2 transition ${
-            selected
-              ? 'border border-accent/35 bg-accent/10 shadow-2xs hover:bg-accent/15'
-              : 'border border-transparent hover:bg-bg-hover'
-          }`}
+          className="group flex cursor-pointer items-center gap-2.5 rounded-xl border border-transparent px-3 py-2 transition hover:bg-bg-hover"
         >
           {batchMode && (
             <SelectionCircle
