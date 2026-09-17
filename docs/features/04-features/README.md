@@ -1,4 +1,4 @@
-本章 212 个功能模块（编号至 4.219）已按模块拆分为独立文件：
+本章 213 个功能模块（编号至 4.220）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -212,3 +212,4 @@
 | 4.217 聊天 HTML 代码块沙箱实时预览与全屏放大查看（cs-preview 响应头 CSP / srcdoc + 注入 meta CSP 双载体 · 文档/片段/非 HTML 三态分类 · 流式期作者脚本禁执行 · 手势画布与交互双模 · 长文档顶边对齐与原生滚动收口 · 契约 147/148） | [04-217-html-sandbox-preview-and-zoom.md](04-217-html-sandbox-preview-and-zoom.md) |
 | 4.218 子代理执行过程转录流采集与双端对话视图渲染（TaskCard 全保真转录 · buildStream/foldFinishedTurns 统一管线复用 · 桌面就地展开加全屏模态 · 移动端贴底大抽屉 · 契约 150） | [04-218-subagent-execution-process-transcript-and-zoom.md](04-218-subagent-execution-process-transcript-and-zoom.md) |
 | 4.219 内置浏览器页面操作录制（录制用户演示流程为结构化步骤序列 · 零干扰旁路采集 · 采集期就地脱敏 · 主进程单命令级人机打标 · 跨导航续接与切 tab 暂停不取消 · 缩略图中转与交付后永久保留 · tochat 死接缝激活） | [04-219-page-action-recording.md](04-219-page-action-recording.md) |
+| 4.220 Codex 原生 Goal 运行时中途替换与双端分流闭环（supportsLiveGoalEdit 能力真源 · inFlight 非阻塞直发 · busy 编辑入口守卫 · 移动端同构与 RPC 穿透 · 契约 158） | [04-220-codex-native-goal-live-edit-and-dispatch-parity.md](04-220-codex-native-goal-live-edit-and-dispatch-parity.md) |

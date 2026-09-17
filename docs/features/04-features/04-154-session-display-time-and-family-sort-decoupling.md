@@ -1,6 +1,6 @@
 # 4.154 会话展示时间与家族排序键解耦 · computeFamilyTimestamps 排序期家族推导 · 彻底消除旧版物理 bumpChain 覆写父级真实更新时间
 
-> 对应源码：`src/shared/sessionFamily.ts`、`src/shared/sessionFamily.test.ts`、`src/shared/types.ts`、`src/main/engine/SessionManager.ts`、`src/main/index.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/Sidebar.tsx`、`src/renderer/src/components/mission/MissionControl.tsx`、`src/renderer/src/components/GlobalSearchDialog.tsx`、`src/renderer/src/components/NewSessionView.tsx`、`mobile/src/pages/HomePage.tsx`、`mobile/src/components/SearchSheet.tsx`、`mobile/vite.config.ts`、`mobile/tsconfig.json`、`src/renderer/src/store/chatStore.sessionUpdatedAt.test.ts`、`src/renderer/src/components/Sidebar.grouping.test.tsx`、`src/renderer/src/components/mission/MissionControl.runningOrder.test.ts`、`AGENTS.md`
+> 对应源码：`src/shared/sessionFamily.ts`、`src/shared/sessionFamily.test.ts`、`src/shared/types.ts`、`src/shared/remote.ts`、`src/main/engine/SessionManager.ts`、`src/main/index.ts`、`src/main/remote/remoteService.ts`、`src/main/remote/rpcHandler.ts`、`src/main/remote/settingsProjection.ts`、`src/main/remote/remoteService.worktreeMerge.test.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/Sidebar.tsx`、`src/renderer/src/components/mission/MissionControl.tsx`、`src/renderer/src/components/GlobalSearchDialog.tsx`、`src/renderer/src/components/NewSessionView.tsx`、`mobile/src/rpc/protocol.ts`、`mobile/src/pages/HomePage.tsx`、`mobile/src/components/SessionCard.tsx`、`mobile/src/components/SearchSheet.tsx`、`mobile/vite.config.ts`、`mobile/tsconfig.json`、`AGENTS.md`
 
 ---
 
@@ -68,14 +68,13 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
 
 ### 四、研发规范沉淀（`AGENTS.md`）
 
-在根目录 `AGENTS.md` 核心架构契约中沉淀如下强制规范：
+在根目录 `AGENTS.md` 核心架构契约中沉淀如下强制规范（并在 2026-09-17 进一步收口家族边界）：
 
-> **会话展示时间与家族排序键解耦契约**：会话 `updatedAt` 恒定表达其自身真实的最后修改时间，严禁为了列表或侧栏排序沿 `parentId` 祖先链物理改写父级或祖先的 `updatedAt`（杜绝旧版 `bumpChain` 导致已完成的父会话在看板/列表中被冲刷为“刚刚”）；分支活动引发的整树上浮必须通过纯函数 `computeFamilyTimestamps`（`@shared/sessionFamily`）在排序期推导家族时间戳作为排序键，展示时间与排序键严格解耦；**家族宇宙必须取全量会话**（含 sidechat / 赛马角色 / 已归档 / 被筛选隐藏者），侧栏与看板会在排序前滤掉这些成员——用展示子集当宇宙会让不可见子孙的活动顶不起父行；归档页保持用户显式排序选择器口径，不套家族冒泡。
+> **会话展示时间与家族排序键解耦契约**：会话 `updatedAt` 恒定表达其自身真实的最后修改时间，严禁为了列表或侧栏排序沿 `parentId` 祖先链物理改写父级或祖先的 `updatedAt`（杜绝旧版 `bumpChain` 导致已完成的父会话在看板/列表中被冲刷为“刚刚”）；分支活动引发的整树上浮必须通过纯函数 `computeFamilyTimestamps`（`@shared/sessionFamily`）在排序期推导家族时间戳作为排序键，展示时间与排序键严格解耦；**家族宇宙必须取全量会话**（含 sidechat / 赛马角色 / 已归档 / 被筛选隐藏者），侧栏与看板会在排序前滤掉这些成员——用展示子集当宇宙会让不可见子孙的活动顶不起父行；归档页保持用户显式排序选择器口径，不套家族冒泡。**家族聚合仅限排序期时间推导（强制）**：对话集唯一的数据协同是排序时的家族时间戳——各端在排序期用 `computeFamilyTimestamps`（`@shared/sessionFamily`）内存实时推导（移动端在自有会话子集上计算），计算的排序键为内存衍生数据、严禁落盘写回 meta；「进行中/未读」排序键与未读黄点一律使用会话自身 `status` / `unread`（`SESSION_STATUS_RANK` 为状态权重 SSOT），严禁跨对话集聚合状态或未读（杜绝子孙未读在父行亮黄点），严禁服务端把任何家族键盖章进 `SessionSummary` 下发（不设 `familyAt` / `familyStatus` / `familyUnread` 投影字段）。
 
 > **跨端共享纯逻辑单实现契约（强制）**：平台无关纯逻辑（如会话家族时间戳推导）单一实现放在桌面 `src/shared/`，移动端 PWA 经 `mobile/vite.config.ts` 的 `@shared` 别名（dev 需 `server.fs.allow` 放行仓库根）+ `mobile/tsconfig.json` 的 `paths` 复用同一份源码（构建期打包进产物、运行时无跨端依赖），严禁在 `mobile/src` 再抄副本；`include` 保持 `["src"]`，共享文件经 import 传递类型检查，不得把整个 `src/shared` 拉进移动端编译。
 
 该条规范即本特性跨端收敛的依据：移动端此前在 `mobile/src/components/sessionTree.tsx` 内维护了一份家族推导副本，现改为直接 import `@shared/sessionFamily`，副本删除后双端仅存一份实现。
-
 ---
 
 ### 五、自动化测试全量验证
@@ -92,5 +91,41 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
    - 断言直接复用 `@shared/sessionFamily` 的实现同样能向上冒泡后代最大 `updatedAt`（父 1000 / 子 5000 / 孙 8000 → 父取 8000）并具备环形引用防护（PASS）。
 
 ---
+---
+
+### 六、家族关系协同边界收口：家族聚合严格限定排序期时间推导（2026-09-17 纠偏）
+
+#### 1. 泛化聚合导致的副作用与架构失范
+在家族时间戳解耦落地后，系统曾一度出现过度设计偏差：试图将「家族聚合」概念从排序时间泛化扩展至**状态聚合（`familyStatus`）**与**未读聚合（`familyUnread`）**：
+- 服务端基于全量宇宙推导家族内的最优状态（running > awaiting > error）与未读标记（任意子孙未读即为 true），盖章进 `SessionSummary` 投影字段（`familyAt`、`familyStatus`、`familyUnread`）下发给移动端；
+- 移动端 `SessionCard.tsx` 将未读圆点绑定为 `selfUnread || session.familyUnread === true`；
+- **导致的严重问题**：只要子会话/子分支产生了未读消息，父会话卡片上就会直接被连带点亮未读黄点，破坏了会话本体未读状态的真实性；同时父卡片在状态排序时被强行代表为子分支的运行态，引发界面认知错乱。
+
+#### 2. 核心架构裁决：家族聚合严格限定排序期时间推导
+经明确裁决，对话集之间**不存在业务数据层面的状态共享与未读联动**：
+1. **唯一协同为排序时间**：对话集唯一的数据协同仅限于排序阶段通过 `computeFamilyTimestamps` 向上冒泡最新更新时间，以此保证整树能随分支活跃平滑上浮；
+2. **内存衍生不落盘**：计算出的排序键仅是内存中的瞬态临时数据，绝不落盘写回 `meta`，更严禁在协议层序列化下发；
+3. **状态与未读恒定归属本体**：状态徽章（如 BrandSpinner、琥珀点、黄问号）与未读小黄点恒定且绝对由会话本体自身的 `status` 与 `unread` 决定（`SESSION_STATUS_RANK` 为状态权重 SSOT），严禁跨会话扩散；
+4. **移动端本地推导**：移动端在列表排序时，直接基于本地持有的可见会话集合通过 `computeFamilyTimestamps` 实时计算时间排序键，服务端不再多此一举全量盖章下发。
+
+#### 3. 全链路彻底拆除与回退细节
+- **共享层（`src/shared/sessionFamily.ts`）**：
+  - 彻底删除 `computeFamilyStatus`、`computeFamilyFlags` 与 `SessionFamilyStatusNode` 接口；
+  - 仅保留核心的 `computeFamilyTimestamps` 纯函数与供单会话自身状态排序权重计算的 `SESSION_STATUS_RANK`。
+- **协议与投影定义（`src/shared/remote.ts` & `mobile/src/rpc/protocol.ts`）**：
+  - `SessionSummary` 接口彻底剔除 `familyAt`、`familyStatus`、`familyUnread` 三个多余字段；
+  - `src/main/remote/settingsProjection.ts` 的 `toSessionSummary` 移除多余的家族入参及字段赋值。
+- **主进程与远程服务（`SessionManager.ts` / `remoteService.ts` / `rpcHandler.ts`）**：
+  - `SessionManager` 移除 `familyTimestamps()`、`familyStatuses()`、`familyUnreadSet()` 冗余方法；
+  - `remoteService.ts` 活动冲刷不再盖章家族字段，移除沿 `parentId` 递归向祖先补推投影的逻辑；
+  - `rpcHandler.ts` 的 `sessionList` 与全量会话创建/更新等 6 处调用点全部回归轻量纯粹的 `toSessionSummary(meta)`。
+- **移动端渲染与排序（`SessionCard.tsx` / `HomePage.tsx` / `SearchSheet.tsx`）**：
+  - `SessionCard.tsx`：未读小黄点恢复为 `const showUnread = !!session.unread && locallyReadAt !== session.updatedAt;`，彻底根除子孙未读在父行亮黄点的缺陷；
+  - `HomePage.tsx`：三种排序模式（最近活跃 / 进行中优先 / 未读优先）统一在客户端排序期推导，时间键由当前会话子集实时计算，状态与未读梯队恒取会话自身字段；
+  - `SearchSheet.tsx`：最近活跃对话列表由客户端通过 `computeFamilyTimestamps(arr)` 实时排序。
+- **单测与契约更新**：
+  - `sessionFamily.test.ts` 移除状态与标志聚合测试，固化时间戳推导与防环断言；
+  - `remoteService.worktreeMerge.test.ts` 清理过时的家族 mock 字段；
+  - 根目录 `AGENTS.md` 契约 22 补充固化「家族聚合仅限排序期时间推导（强制）」禁令。
 
 > [← 返回总览](../index.md)

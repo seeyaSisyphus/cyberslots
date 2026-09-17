@@ -542,6 +542,10 @@
   - 目标完成（complete）或清除（clear）→ 投影置 `null`，横条即时收起，无完成驻留态；
   - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约保持一致；
 - **协议与投影**：`src/shared/remote.ts` 的 `SessionRuntimeView` 恒携带 `goal?: GoalInfo | null`（`null` = 无活跃 goal）；服务端 `remoteService.ts` 的 `goal.update` 事件分支把快照喂进 runtime 缓存（complete/null → 清 `null`），经 `session.runtime` 推送与 `session.getRuntime` 拉取双通道同构下发；`mobile/src/rpc/protocol.ts` 维护 `RemoteGoalView` 同构精简拷贝。
+- **Codex 原生 Goal 运行时中途替换与编辑门禁（2026-09-17 追加，详见 §4.220）**：
+  - **GoalStatusPill 编辑按钮门禁**：编辑铅笔按钮接入 `(!busy || goalLiveEdit)` 守卫，Kimi/Claude 等不支持中途替换的引擎在忙碌态下自动隐藏编辑入口，避免产生中途替换误解；Codex 具备官方原生线程级替换能力，在运行中保持编辑入口开放；
+  - **SessionPage 发送分流**：目标模式发送识别 `session.capabilities?.goalLiveEdit`，对 Codex 会话跳过本地排队与桌面等待预检，直发 `session.goalSet` RPC 立即在线程生效；
+  - **RPC 服务端放行**：`rpcHandler.ts` 的 `sessionGoalSet` 针对 `goalLiveEdit` 会话放行 `running`/`awaiting` 态调用，仅拦截 `dispatching` 与 `undoing`。
 
 ### 2. 移动端已归档会话批量管理与清理抽屉（ArchiveCleanupSheet）
 - **批量清理入口**：在归档管理页（`ArchivePage.tsx`）右上角搜索按钮左侧新增「批量清理」入口；
