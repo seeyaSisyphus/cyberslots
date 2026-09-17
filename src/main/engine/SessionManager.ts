@@ -30,10 +30,12 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
+import type { ShadowRefusal } from './shadowGit';
 import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
 import { log } from '../log/logger';
+import { writeJsonAtomicSync } from '../util/atomicFile';
 import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { UsageLedger, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -429,6 +431,10 @@ export class SessionManager {
       confirm: (cwd) => this.kimiTrustConfirm(cwd),
     });
     this.sweepWorktreeWorkspaceEntities();
+    // 影子 git 容量闸门：阈值同步 + 判拒会话公告（防整盘 cwd 把 userData 所在盘塞满）。
+    // settings 无订阅机制，阈值运行期改动最迟下次启动生效。
+    this.changes.setLimits(this.settings.get().shadowGit);
+    this.changes.onShadowRefused = (root, refusal) => this.announceShadowRefused(root, refusal);
   }
 
   /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
@@ -4150,6 +4156,40 @@ export class SessionManager {
 
   // ------------------------------------------------------- shadow-git 维护
 
+  /** 已公告过的影子 git 判拒（root+会话 粒度去重；ShadowGit 每次命中拒绝态都回调，
+   *  同 root 的新会话首次命中时仍要收到自己的公告）。 */
+  private readonly shadowRefusedAnnounced = new Set<string>();
+
+  /** 影子 git 容量闸门判拒公告：任务照跑但变更回退底座失效，必须让用户知情。 */
+  private announceShadowRefused(root: string, refusal: ShadowRefusal): void {
+    const gb = (n: number | undefined): string => (n === undefined ? '' : `${(n / 1024 ** 3).toFixed(1)} GB`);
+    let text: string;
+    if (refusal.reason === 'drive-root') {
+      text = L(
+        '⚠️ 影子 git（改动回退底座）已对本工作区停用：工作区是整个盘符根目录，快照会把系统盘塞满。任务可正常进行，但本会话的文件改动将无法回退，建议改用具体子目录作为工作区。该目录遗留的影子仓库已清理释放磁盘。',
+        '⚠️ Shadow git (change-revert safety net) is disabled for this workspace: the workspace is an entire drive root and snapshots would fill the system drive. The task runs normally, but file changes in this session cannot be reverted — use a specific subfolder as the workspace instead. The leftover shadow repo has been removed to free disk space.',
+      );
+    } else if (refusal.reason === 'too-large') {
+      text = L(
+        `⚠️ 影子 git（改动回退底座）已对本工作区停用：工作树规模超过上限（${refusal.files ?? 0} 个文件 / ${gb(refusal.bytes)}），快照会把系统盘塞满。任务可正常进行，但本会话的文件改动将无法回退，建议改用具体子目录作为工作区。遗留的影子仓库已清理释放磁盘。`,
+        `⚠️ Shadow git (change-revert safety net) is disabled for this workspace: the working tree exceeds the limit (${refusal.files ?? 0} files / ${gb(refusal.bytes)}) and snapshots would fill the system drive. The task runs normally, but file changes in this session cannot be reverted — use a specific subfolder as the workspace instead. The leftover shadow repo has been removed to free disk space.`,
+      );
+    } else {
+      text = L(
+        `⚠️ 影子 git（改动回退底座）已对本工作区停用：影子仓库体积超过上限（${gb(refusal.bytes)}）。任务可正常进行，但本会话的文件改动将无法继续回退；可在「设置 → 存储」压缩或清理影子仓库，重启后恢复。`,
+        `⚠️ Shadow git (change-revert safety net) is disabled for this workspace: the shadow repo exceeded the size limit (${gb(refusal.bytes)}). The task runs normally, but file changes in this session can no longer be reverted — compact or clean it in Settings → Storage, then restart to re-enable.`,
+      );
+    }
+    for (const s of this.sessions.values()) {
+      if (s.meta.cwd !== root) continue;
+      const key = `${root}\n${s.meta.id}`;
+      if (this.shadowRefusedAnnounced.has(key)) continue;
+      this.shadowRefusedAnnounced.add(key);
+      const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() };
+      void this.appendSystemNote(s.meta.id, note).catch((err) => log.warn('session', 'shadow refusal note failed', { sessionId: s.meta.id }, err));
+    }
+  }
+
   /** 单飞句柄：启动延迟任务与设置页手动按钮共用，防并发重入。 */
   private shadowMaintInFlight: Promise<ShadowMaintResult> | null = null;
 
@@ -4211,7 +4251,7 @@ export class SessionManager {
   private writeShadowGcMarker(): void {
     try {
       mkdirSync(join(app.getPath('userData'), 'shadow-git'), { recursive: true });
-      writeFileSync(this.shadowGcMarkerFile(), JSON.stringify({ lastGc: Date.now() }), 'utf8');
+      writeJsonAtomicSync(this.shadowGcMarkerFile(), { lastGc: Date.now() });
     } catch {
       /* best effort */
     }
@@ -5461,7 +5501,7 @@ export class SessionManager {
     const dir = join(app.getPath('userData'), 'claude-mcp');
     mkdirSync(dir, { recursive: true });
     const file = join(dir, `claude-mcp-${sessionId}.json`);
-    writeFileSync(file, JSON.stringify({ mcpServers: merged }, null, 2), 'utf8');
+    writeJsonAtomicSync(file, { mcpServers: merged });
     return { path: file, serverNames: Object.keys(merged) };
   }
 

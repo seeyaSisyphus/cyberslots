@@ -15,13 +15,14 @@
 
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, statfsSync, writeFileSync } from 'node:fs';
 import { readdir, stat, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join, parse, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { app } from 'electron';
 
+import type { ShadowGitSettings } from '@shared/types';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
 
@@ -31,11 +32,45 @@ type GitResult = { code: number; stdout: string; stderr: string };
 
 export type FileStatus = 'modified' | 'added' | 'deleted';
 
+/** 影子 git 拒用原因：drive-root = cwd 是盘根；too-large = 工作树超阈值
+ *  （或扫描超时保守拒）；repo-too-large = 影子仓库自身超上限。 */
+export interface ShadowRefusal {
+  reason: 'drive-root' | 'too-large' | 'repo-too-large';
+  /** 判拒时观测到的规模（drive-root 无）。 */
+  files?: number;
+  bytes?: number;
+}
+
 /** 影子仓库忽略：用户真实 .git 与常见重目录，避免首次 add 卷入海量文件。 */
 const SHADOW_EXCLUDE = ['.git/', 'node_modules/', '.venv/', 'venv/', 'dist/', 'out/', 'build/', 'target/', '.next/'];
 
 /** 被打断的 pack 进程留下的 tmp_pack_* 残骸，超过该龄期即视为垃圾可删。 */
 const TMP_PACK_STALE_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_LIMITS: ShadowGitSettings = {
+  maxFiles: 200_000,
+  maxBytes: 4 * 1024 ** 3,
+  minFreeBytes: 1.5 * 1024 ** 3,
+  maxRepoBytes: 2 * 1024 ** 3,
+  allowDriveRoot: false,
+};
+
+/** 规模扫描总时限：超时按超限保守拒用（真·整盘扫描必超时）。 */
+const ASSESS_TIMEOUT_MS = 30_000;
+/** 磁盘空闲跳过快照的告警节流（每 root）。 */
+const LOW_DISK_WARN_MS = 60_000;
+/** 影子仓库体积检测节流（每 root，挂在 snapshot 成功路径上）。 */
+const REPO_SIZE_CHECK_MS = 300_000;
+/** statfs 结果缓存：回合起止/mark 密集快照点共享一次系统调用。 */
+const STATFS_CACHE_MS = 10_000;
+
+/** cwd 是否就是盘符根（E:\ / \\server\share\ / /）——整盘工作区直接拒用影子 git。 */
+export function isDriveRoot(root: string): boolean {
+  if (!root.trim()) return false;
+  const strip = (p: string): string => p.replace(/[\\/]+$/, '').toLowerCase();
+  const n = resolve(root);
+  return strip(n) !== '' && strip(n) === strip(parse(n).root);
+}
 
 export class ShadowGit {
   private readonly base = join(app.getPath('userData'), 'shadow-git');
@@ -43,6 +78,19 @@ export class ShadowGit {
   private readonly ready = new Map<string, Promise<string | null>>();
   /** root → 串行锁，避免并发 git 操作抢 index 锁。 */
   private readonly locks = new Map<string, Promise<unknown>>();
+  /** root → 判拒原因（进程生命周期内缓存；判拒后 ensure 直接返 null）。 */
+  private readonly refusals = new Map<string, ShadowRefusal>();
+  /** root → 上次低磁盘告警 ts（节流）。 */
+  private readonly lowDiskWarnAt = new Map<string, number>();
+  /** root → 上次仓库体积检测 ts（节流）。 */
+  private readonly repoSizeCheckedAt = new Map<string, number>();
+  /** statfs 缓存（STATFS_CACHE_MS 内共享）。 */
+  private statfsCache: { at: number; free: number } | null = null;
+
+  /** 容量闸门阈值：SessionManager 运行期同步 settings.shadowGit 覆盖。 */
+  limits: ShadowGitSettings = { ...DEFAULT_LIMITS };
+  /** 判拒回调（每次 ensure 命中拒绝态都触发，公告去重由调用方负责）。 */
+  onRefused?: (root: string, refusal: ShadowRefusal) => void;
 
   /** root → 仓库目录名（sha1）；孤儿清扫按目录名反查活引用。 */
   static repoNameFor(root: string): string {
@@ -75,9 +123,26 @@ export class ShadowGit {
   }
 
   private ensure(root: string): Promise<string | null> {
+    // 拒绝态在 ready 记忆化之外先查：判拒后的每次调用都触发回调
+    // （SessionManager 按 root 去重公告），且不再触碰磁盘。
+    const refused = this.refusals.get(root);
+    if (refused) {
+      this.onRefused?.(root, refused);
+      return Promise.resolve(null);
+    }
     let p = this.ready.get(root);
     if (p) return p;
     p = (async () => {
+      // 容量闸门：盘根（整盘 cwd）瞬时拒；规模扫描超阈值/超时拒。
+      if (!this.limits.allowDriveRoot && isDriveRoot(root)) {
+        await this.refuse(root, { reason: 'drive-root' });
+        return null;
+      }
+      const over = await this.assessRoot(root);
+      if (over) {
+        await this.refuse(root, over);
+        return null;
+      }
       const gitdir = this.gitdirFor(root);
       try {
         if (!existsSync(join(gitdir, 'HEAD'))) {
@@ -120,14 +185,149 @@ export class ShadowGit {
     return p;
   }
 
+  /** 判拒：记入拒绝表（此后 ensure 直接返 null），drive-root/too-large 顺手
+   *  销毁磁盘上遗留的影子仓库释放空间（整盘 cwd 塞盘事故的清场路径）；
+   *  repo-too-large 保库（活会话基线仍可用，用户可经设置-存储页 gc/清理）。 */
+  private async refuse(root: string, refusal: ShadowRefusal): Promise<void> {
+    this.refusals.set(root, refusal);
+    let freedBytes = 0;
+    if (refusal.reason !== 'repo-too-large') {
+      const gitdir = this.gitdirFor(root);
+      try {
+        if (existsSync(join(gitdir, 'HEAD'))) {
+          freedBytes = await dirSize(gitdir);
+          await this.destroy(root);
+        }
+      } catch {
+        /* best effort */
+      }
+    }
+    log.warn('changes', 'shadow git refused for root', {
+      root,
+      reason: refusal.reason,
+      files: refusal.files,
+      bytes: refusal.bytes,
+      freedBytes,
+    });
+    this.onRefused?.(root, refusal);
+  }
+
+  /** 该 root 的判拒原因（null = 未拒用）。 */
+  refusalReason(root: string): ShadowRefusal | null {
+    return this.refusals.get(root) ?? null;
+  }
+
+  /**
+   * 规模扫描：BFS 累计工作树文件数/字节数，超阈值或超时返回判拒原因（null = 放行）。
+   * 跳过影子 exclude 目录、任何 .git 目录（git add 同样不下钻嵌套仓库）、
+   * symlink/junction（防穿透别盘与环）与无权限目录（如 System Volume Information）。
+   * 每 root 每进程只经 ensure 记忆化跑一次；git add -A 本身也要整树遍历，
+   * 这里提前一轮只读探测的代价与首张快照同量级。
+   */
+  private async assessRoot(root: string): Promise<ShadowRefusal | null> {
+    const skip = new Set(SHADOW_EXCLUDE.map((x) => x.replace(/\/+$/, '').toLowerCase()));
+    skip.add('.git');
+    const deadline = Date.now() + ASSESS_TIMEOUT_MS;
+    let files = 0;
+    let bytes = 0;
+    const queue: string[] = [root];
+    let batch: string[] = [];
+    const flush = async (): Promise<boolean> => {
+      if (batch.length === 0) return false;
+      const pending = batch;
+      batch = [];
+      const sizes = await Promise.all(
+        pending.map(async (f) => {
+          try {
+            return (await stat(f)).size;
+          } catch {
+            return 0;
+          }
+        }),
+      );
+      for (const s of sizes) bytes += s;
+      return bytes > this.limits.maxBytes;
+    };
+    while (queue.length > 0) {
+      if (Date.now() > deadline) return { reason: 'too-large', files, bytes }; // 超时按超限保守拒
+      const dir = queue.shift()!;
+      let entries;
+      try {
+        entries = await readdir(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const e of entries) {
+        if (e.isSymbolicLink()) continue;
+        if (e.isDirectory()) {
+          if (!skip.has(e.name.toLowerCase())) queue.push(join(dir, e.name));
+        } else if (e.isFile()) {
+          files++;
+          batch.push(join(dir, e.name));
+          if (files > this.limits.maxFiles) return { reason: 'too-large', files, bytes };
+          if (batch.length >= 64 && (await flush())) return { reason: 'too-large', files, bytes };
+        }
+      }
+    }
+    if (await flush()) return { reason: 'too-large', files, bytes };
+    return null;
+  }
+
+  /** userData 所在盘空闲字节（STATFS_CACHE_MS 缓存；探测失败放行不阻断快照）。 */
+  private freeDiskBytes(): number {
+    const now = Date.now();
+    if (this.statfsCache && now - this.statfsCache.at < STATFS_CACHE_MS) return this.statfsCache.free;
+    try {
+      const s = statfsSync(app.getPath('userData'));
+      const free = s.bfree * s.bsize;
+      this.statfsCache = { at: now, free };
+      return free;
+    } catch {
+      return Number.POSITIVE_INFINITY;
+    }
+  }
+
+  /** 磁盘空闲地板：低于 minFreeBytes 跳过快照（节流 warn），防影子仓库写爆系统盘。 */
+  private lowOnDisk(root: string): boolean {
+    if (this.limits.minFreeBytes <= 0) return false;
+    const free = this.freeDiskBytes();
+    if (free >= this.limits.minFreeBytes) return false;
+    const now = Date.now();
+    if (now - (this.lowDiskWarnAt.get(root) ?? 0) > LOW_DISK_WARN_MS) {
+      this.lowDiskWarnAt.set(root, now);
+      log.warn('changes', 'shadow snapshot skipped: low disk space', {
+        root,
+        freeBytes: free,
+        minFreeBytes: this.limits.minFreeBytes,
+      });
+    }
+    return true;
+  }
+
+  /** 仓库体积上限（节流 + fire-and-forget）：超 maxRepoBytes 转拒绝态，后续快照全拒。 */
+  private checkRepoSize(root: string, gitdir: string): void {
+    if (this.limits.maxRepoBytes <= 0) return;
+    const now = Date.now();
+    if (now - (this.repoSizeCheckedAt.get(root) ?? 0) < REPO_SIZE_CHECK_MS) return;
+    this.repoSizeCheckedAt.set(root, now);
+    void dirSize(gitdir)
+      .then((bytes) => {
+        if (bytes > this.limits.maxRepoBytes) void this.refuse(root, { reason: 'repo-too-large', bytes });
+      })
+      .catch(() => undefined);
+  }
+
   /** 快照当前工作树 → tree hash（尊重工作树 .gitignore + 影子 exclude）。 */
   async snapshot(root: string): Promise<string | null> {
     return this.lock(root, async () => {
       const gitdir = await this.ensure(root);
       if (!gitdir) return null;
+      if (this.lowOnDisk(root)) return null;
       if ((await this.git(gitdir, root, ['add', '-A'])).code !== 0) return null;
       const wt = await this.git(gitdir, root, ['write-tree']);
-      return wt.code === 0 ? wt.stdout.trim() || null : null;
+      const hash = wt.code === 0 ? wt.stdout.trim() || null : null;
+      if (hash) this.checkRepoSize(root, gitdir);
+      return hash;
     });
   }
 

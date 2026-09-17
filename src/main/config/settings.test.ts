@@ -4,7 +4,7 @@
  * 不会误弹）、已存 true 保留、非法值回退、set() 通道写入并落盘。
  */
 
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -228,5 +228,153 @@ describe('controlGlow 屏幕边缘发光范围消毒', () => {
     expect(new SettingsStore(dir).get().controlGlow).toBe('computer');
     store.set({ controlGlow: 'off' });
     expect(new SettingsStore(dir).get().controlGlow).toBe('off');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 远程身份分离 + 损坏留证（2026-09-15 磁盘写满截断 settings.json 事故复盘修复）
+// ---------------------------------------------------------------------------
+
+const REMOTE_HOST_ID = 'b1ee489f-60a4-4670-82ef-2f341d21f032';
+const REMOTE_SECRET = 'x'.repeat(64);
+const REMOTE_DEVICE = {
+  deviceId: 'a1ee489f-60a4-4670-82ef-2f341d21f032',
+  deviceName: 'Phone',
+  tokenHash: 'f'.repeat(64),
+  pairedAt: 1726000000000,
+  lastSeenAt: 1726000000000,
+};
+
+function legacyRemoteSettings(): Record<string, unknown> {
+  return {
+    remote: {
+      enabled: true,
+      relayUrl: 'wss://relay.example.com/ws',
+      hostId: REMOTE_HOST_ID,
+      hostSecretEncrypted: REMOTE_SECRET,
+      devices: [REMOTE_DEVICE],
+      deviceTrustHours: 168,
+    },
+  };
+}
+
+describe('远程身份分离（remote-identity.json）', () => {
+  it('旧版 settings.json 内的身份字段迁移到身份文件，并从 settings.json 剥离', () => {
+    const store = storeWith(legacyRemoteSettings());
+
+    const remote = store.get().remote;
+    // 读取视图不变：身份字段照常合并返回
+    expect(remote?.hostId).toBe(REMOTE_HOST_ID);
+    expect(remote?.hostSecretEncrypted).toBe(REMOTE_SECRET);
+    expect(remote?.devices).toHaveLength(1);
+    expect(remote?.relayUrl).toBe('wss://relay.example.com/ws');
+
+    // 身份权威源已落独立文件
+    const dir = dirs[dirs.length - 1]!;
+    const identity = JSON.parse(readFileSync(join(dir, 'remote-identity.json'), 'utf8')) as {
+      hostId: string;
+      hostSecretEncrypted: string;
+      devices: unknown[];
+    };
+    expect(identity.hostId).toBe(REMOTE_HOST_ID);
+    expect(identity.hostSecretEncrypted).toBe(REMOTE_SECRET);
+    expect(identity.devices).toHaveLength(1);
+
+    // settings.json 落盘投影已剥离身份（事故核心：偏好文件损坏不再连坐身份）
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as {
+      remote: { hostId: string; hostSecretEncrypted: string; devices: unknown[]; relayUrl: string };
+    };
+    expect(disk.remote.hostId).toBe('');
+    expect(disk.remote.hostSecretEncrypted).toBe('');
+    expect(disk.remote.devices).toEqual([]);
+    expect(disk.remote.relayUrl).toBe('wss://relay.example.com/ws');
+  });
+
+  it('set({remote}) 拆分身份写身份文件；重启后从身份文件恢复', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+    store.set({
+      remote: {
+        enabled: true,
+        relayUrl: 'wss://a.com/ws',
+        hostId: REMOTE_HOST_ID,
+        hostSecretEncrypted: REMOTE_SECRET,
+        devices: [REMOTE_DEVICE],
+        deviceTrustHours: 168,
+      },
+    });
+
+    const identity = JSON.parse(readFileSync(join(dir, 'remote-identity.json'), 'utf8')) as { hostId: string };
+    expect(identity.hostId).toBe(REMOTE_HOST_ID);
+    const disk = JSON.parse(readFileSync(join(dir, 'settings.json'), 'utf8')) as { remote: { hostId: string; devices: unknown[] } };
+    expect(disk.remote.hostId).toBe('');
+    expect(disk.remote.devices).toEqual([]);
+
+    // 新实例（模拟重启）从身份文件恢复，不依赖 settings.json
+    const restarted = new SettingsStore(dir);
+    expect(restarted.get().remote?.hostId).toBe(REMOTE_HOST_ID);
+    expect(restarted.get().remote?.devices).toHaveLength(1);
+  });
+
+  it('settings.json 被截断（ENOSPC 半截写复刻）：留证 + 回退默认 + 身份不受连坐', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, 'settings.json'), JSON.stringify(legacyRemoteSettings()).slice(0, 40), 'utf8');
+    writeFileSync(join(dir, 'remote-identity.json'), JSON.stringify({ hostId: REMOTE_HOST_ID, hostSecretEncrypted: REMOTE_SECRET, devices: [REMOTE_DEVICE] }), 'utf8');
+
+    const store = new SettingsStore(dir);
+    const info = store.corruptLoadInfo();
+    expect(info.settings).toBe(true);
+    expect(info.identity).toBe(false);
+    // 本次修复的核心断言：偏好文件损坏，身份仍然完整可读
+    expect(store.get().remote?.hostId).toBe(REMOTE_HOST_ID);
+    expect(store.get().remote?.devices).toHaveLength(1);
+    // 损坏文件已留证
+    expect(readdirSync(dir).filter((n) => n.startsWith('settings.json.corrupt-'))).toHaveLength(1);
+  });
+
+  it('remote-identity.json 损坏：留证 + identity 标记（手机需重新配对）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, 'remote-identity.json'), '{ "hostId": "not-json', 'utf8');
+
+    const store = new SettingsStore(dir);
+    const info = store.corruptLoadInfo();
+    expect(info.identity).toBe(true);
+    expect(info.settings).toBe(false);
+    expect(existsSync(join(dir, 'remote-identity.json'))).toBe(true); // 原件保留（留证是副本）
+    expect(readdirSync(dir).filter((n) => n.startsWith('remote-identity.json.corrupt-'))).toHaveLength(1);
+  });
+
+  it('空身份的 remote 补丁不清空已有身份（防部分补丁误抹配对台账）', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    const store = new SettingsStore(dir);
+    store.set({
+      remote: {
+        enabled: true,
+        relayUrl: 'wss://a.com/ws',
+        hostId: REMOTE_HOST_ID,
+        hostSecretEncrypted: REMOTE_SECRET,
+        devices: [REMOTE_DEVICE],
+        deviceTrustHours: 168,
+      },
+    });
+    // 模拟不携带身份的补丁（sanitize 后身份为空）：只改偏好，身份必须原样保留
+    store.set({ remote: { enabled: true, relayUrl: 'wss://b.com/ws', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 24 } });
+    expect(store.get().remote?.hostId).toBe(REMOTE_HOST_ID);
+    expect(store.get().remote?.devices).toHaveLength(1);
+    expect(store.get().remote?.relayUrl).toBe('wss://b.com/ws');
+    expect(store.get().remote?.deviceTrustHours).toBe(24);
+    // 重启后身份依然完整
+    expect(new SettingsStore(dir).get().remote?.hostId).toBe(REMOTE_HOST_ID);
+  });
+
+  it('原子写：落盘不产生 tmp 残留', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'cyberslots-settings-'));
+    dirs.push(dir);
+    new SettingsStore(dir).set({ language: 'en' });
+    expect(readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
 });
