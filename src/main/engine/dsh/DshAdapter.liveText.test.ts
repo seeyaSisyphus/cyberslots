@@ -147,3 +147,74 @@ describe('DshAdapter 实时文本台账', () => {
     expect(h.adapter.snapshotInFlightUsage()).toMatchObject({ apiCalls: 2, inputTokens: 15, outputTokens: 3 });
   });
 });
+// ------------------------------------------------------- 命令卡标题展示清洗
+
+describe('DshAdapter 命令卡标题（展示清洗）', () => {
+  it('引擎把整条命令行当工具名时，卡标题剥掉 shell 包装', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({
+      kind: 'toolCall',
+      sessionId: 'ses1',
+      callId: 'c1',
+      name: 'powershell -NoProfile -Command "Get-Process -Id 7188 | Select-Object Id,ProcessName"',
+      argumentsText: '{}',
+    });
+    const card = h.events.find((e) => e.type === 'tool.upsert');
+    expect(card?.title).toBe('Get-Process -Id 7188 | Select-Object Id,ProcessName');
+  });
+
+  it('非命令形态的工具名原样保留（如程序名 pwsh / Read）', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c2', name: 'pwsh', argumentsText: '{}' });
+    expect(h.events.find((e) => e.type === 'tool.upsert')?.title).toBe('pwsh');
+  });
+});
+
+describe('DshAdapter 命令卡标题（引擎执行包装解包）', () => {
+  it('工具名只是解释器名 → 从 Invoke-Expression 包装里取真正的命令当标签', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({
+      kind: 'toolCall',
+      sessionId: 'ses1',
+      callId: 'c-pwsh',
+      name: 'pwsh',
+      // 逐字取自本机 store 的真实参数文本（引号带反斜杠转义）。
+      argumentsText: `'; $LASTEXITCODE = $null; $__s = 1; try { Invoke-Expression \\"Get-ChildItem -Force | Select-Object Mode,Name\\"; $__ok = $? } finally {}`,
+    });
+    const card = h.events.find((e) => e.type === 'tool.upsert') as { title?: string; content?: { command?: string } } | undefined;
+    expect(card?.title).toBe('Get-ChildItem -Force | Select-Object Mode,Name');
+    expect(card?.content?.command).toContain('Invoke-Expression'); // 原始参数全文可查
+  });
+
+  it('非命令名带参数 → 走 content.text（command 契约只属 execute 卡）', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-read', name: 'Read', argumentsText: '{"path":"a.ts"}' });
+    const card = h.events.find((e) => e.type === 'tool.upsert') as { content?: { text?: string; command?: string } } | undefined;
+    expect(card?.content?.text).toBe('{"path":"a.ts"}');
+    expect(card?.content?.command).toBeUndefined(); // 非 execute 不产 command
+  });
+
+  it('超长参数按 20KB 剪断（command 与 text 同口径）', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-long', name: 'pwsh', argumentsText: 'x'.repeat(25_000) });
+    const card = h.events.find((e) => e.type === 'tool.upsert') as { content?: { command?: string } } | undefined;
+    expect(card?.content?.command?.length).toBe(20_000);
+  });
+
+  it('工具名已是整条命令行 / 无包装 → 标签照旧（不臆测）', () => {
+    const h = makeAdapter();
+    openTurn(h);
+    h.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-cmd', name: 'git status -s', argumentsText: '' });
+    expect((h.events.find((e) => e.type === 'tool.upsert') as { title?: string }).title).toBe('git status -s');
+
+    const h2 = makeAdapter();
+    openTurn(h2);
+    h2.feed({ kind: 'toolCall', sessionId: 'ses1', callId: 'c-bare', name: 'pwsh', argumentsText: 'echo hi' });
+    expect((h2.events.find((e) => e.type === 'tool.upsert') as { title?: string }).title).toBe('pwsh');
+  });
+});

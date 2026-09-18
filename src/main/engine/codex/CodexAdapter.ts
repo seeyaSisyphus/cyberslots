@@ -20,13 +20,15 @@ import type {
   PlanEntry,
   ResolvedSubagentDef,
   SubagentTranscriptEntry,
+  ToolCallContent,
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
-import { SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX, captureTaskPrompt, createTailCoalescer, truncateMiddle, type CapturedTaskPrompt, type TailCoalescer } from '@shared/subagentTranscript';
+import { shellCommandLabel, shellCommandTitle } from '@shared/shellCommand';
 import { L } from '../../i18n';
 import { killEngineTree, awaitEngineTreeExit } from '../killTree';
 import { mcpServerNamesFromCodexArgs } from '../mcpServerNames';
@@ -93,6 +95,8 @@ interface SubagentCard {
   usageAccum?: UsageBreakdown;
   /** 子代理 API 调用计数（tokenUsage 推送逐条累计，同父回合口径）。 */
   apiCalls: number;
+  /** 派发任务书已下发（spawn item 的 prompt 只挂一次，防重复 upsert）。 */
+  taskPromptSent?: boolean;
   /** 子代理自己的过程流（展开后按主对话同款管线渲染）。text/think 续写同一
    *  条目并重发全文；工具调用与结果按 item id 配对。 */
   transcript: SubagentTranscriptEntry[];
@@ -1142,15 +1146,19 @@ export class CodexAdapter implements EngineAdapter {
       case 'item/started': {
         const item = params.item as Json | undefined;
         if (item?.type === 'commandExecution') {
-          const cmd = String(item.command ?? '').split(/\r?\n/, 1)[0]?.trim();
+          // 进度行与过程流条目都是**单行**展示位：未包装的多行脚本在这里只取首行
+          //（`shellCommandLabel` 对未包装命令按设计原样返回整段，故此处显式切行）；
+          // 原始命令行全文仍完整保留在条目的 input 明细里。
+          const cmd = shellCommandLabel(String(item.command ?? ''), { cwd: this.opts.cwd }).split(/\r?\n/, 1)[0]?.trim() ?? '';
           const card = this.subagentCard(thread);
           if (cmd) this.pushSubagentLine(card, `⚙ ${cmd}`, true);
           // 过程流：命令原文进条目，输出由 item/completed 回填（旧实现只留
-          // 一行命令、输出全程不可见）。
+          // 一行命令、输出全程不可见）。行标签用剥离 shell 包装/引擎 cd 前缀的
+          // 命令体（@shared/shellCommand），原始命令行仍完整保留在 input 明细里。
           const itemId = String(item.id ?? '');
           const at = this.pushSubagentTranscript(card, {
             kind: 'tool_call',
-            text: String(item.command ?? cmd ?? 'command'),
+            text: cmd || String(item.command ?? 'command'),
             input: truncateMiddle(String(item.command ?? ''), SUBAGENT_TRANSCRIPT_ARG_MAX),
             toolCallId: itemId || undefined,
             toolKind: 'execute',
@@ -1188,12 +1196,22 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   /** 开卡（幂等）：子代理线程首次活动 → 一张任务卡。 */
-  private subagentCard(thread: string, model?: string): SubagentCard {
+  private subagentCard(thread: string, model?: string, taskPrompt?: CapturedTaskPrompt): SubagentCard {
     let card = this.subagentCards.get(thread);
-    if (card) return card;
+    if (card) {
+      // 卡已被防御性开过（SubAgentActivity started / turn started 先到）：任务书
+      // 补挂一张增量帧（不带 status —— 元数据帧不二次收敛卡片状态，同 Claude 的
+      // 迟到报告先例）。
+      if (taskPrompt && !card.taskPromptSent) {
+        card.taskPromptSent = true;
+        this.emit({ type: 'tool.upsert', turnId: this.turnId, toolCallId: card.toolCallId, content: { ...taskPrompt } });
+      }
+      return card;
+    }
     card = {
       toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', lastEmit: 0, apiCalls: 0,
       transcript: [], seq: 0, toolAt: new Map(),
+      taskPromptSent: taskPrompt != null,
       // 正文 delta 合并 300ms 下发（防每 delta 重发全文的 O(n²) 放大）；结构事件/终态 flush。
       tailCoalescer: createTailCoalescer(SUBAGENT_TRANSCRIPT_TAIL_MS, () => this.flushSubagentTranscriptTail(thread)),
     };
@@ -1207,7 +1225,7 @@ export class CodexAdapter implements EngineAdapter {
       toolName: 'subagent',
       toolKind: 'task',
       status: 'in_progress',
-      content: { background: true },
+      content: { background: true, ...(taskPrompt ?? {}) },
     });
     return card;
   }
@@ -1528,14 +1546,20 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'commandExecution': {
         const status = mapItemStatus(String(item.status ?? 'inProgress'));
+        // 命令原文与输出分段持有：**只在有值时建键** —— 缺值不带键，否则显式
+        // `undefined` 会在渲染层 `{...prev, ...next}` 合并里把已存的原文擦掉
+        //（同 taskPrompt / subagent 的既有先例）。
+        const cmdContent: ToolCallContent = {};
+        if (item.command != null) cmdContent.command = String(item.command);
+        if (item.aggregatedOutput) cmdContent.text = String(item.aggregatedOutput);
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId: id,
-          title: String(item.command ?? 'command'),
+          title: shellCommandTitle(String(item.command ?? ''), { cwd: this.opts.cwd }) || 'command',
           toolKind: 'execute',
           status,
-          content: item.aggregatedOutput ? { text: String(item.aggregatedOutput) } : undefined,
+          content: Object.keys(cmdContent).length > 0 ? cmdContent : undefined,
         });
         return;
       }
@@ -1581,10 +1605,15 @@ export class CodexAdapter implements EngineAdapter {
         // 标题）—— 卡片即 spawn 的可视化，不再落通用的 "Agent spawn_agent" 行。
         if (tool === 'spawn_agent') {
           const receivers = Array.isArray(item.receiverThreadIds) ? (item.receiverThreadIds as unknown[]) : [];
+          // 派发任务书：codex 的 spawn item 自带 prompt（CollabAgentToolCallItem.prompt
+          // = render_input_preview(子代理输入文本) 逐条原样拼接，首帧 InProgress 就有，
+          // 见 codex-rs/core/src/tools/handlers/multi_agents/spawn.rs:66,85）——卡片即
+          // spawn 的可视化，任务书随首帧挂上；卡已开过则由 subagentCard 补增量帧。
+          const taskPrompt = captureTaskPrompt(item.prompt);
           // 每个接收线程 = 一个异步后台子代理：开卡 + 挂起账本计数（去重
           // 在 countBackgroundAgent 内，item/started 与 completed 双到无害）。
           for (const r of receivers) {
-            this.subagentCard(String(r), item.model == null ? undefined : String(item.model));
+            this.subagentCard(String(r), item.model == null ? undefined : String(item.model), taskPrompt);
             this.countBackgroundAgent(String(r));
           }
           return;

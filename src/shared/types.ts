@@ -352,6 +352,11 @@ export interface ToolCallContent {
   matches?: number;
   /** shell 退出码（非 0 显示 Exit N）。 */
   exitCode?: number;
+  /** 命令卡的**原始命令行**（引擎上报原文，未清洗）：卡面 title 走的是展示标签
+   *  （剥 shell 包装 / 引擎自加的 cd 前缀，见 @shared/shellCommand），展开区显示这
+   *  份原文 —— 包装层被剥掉不等于信息丢失，需要看「到底怎么执行的」时以它为准。
+   *  仅命令类卡（toolKind execute）产出。 */
+  command?: string;
   /** 子代理（task）进度流：最新进度行 + 尾部输出 + 过程事件（卡内滚动/时间序）。 */
   progress?: {
     line: string;
@@ -382,6 +387,24 @@ export interface ToolCallContent {
    *  仅打此标不打 background 的情形 = 引擎无后续终态事件，「派发即完成」
    *  即该卡终态（opencode / omp 单发 task）。 */
   receipt?: boolean;
+  /** 后台任务**等待卡**标记（当前 KAP）：该卡是引擎「等后台任务」工具调用
+   *  （description 形如 `Waiting up to 300s for task <id>`），承载的是等待进度行，
+   *  不是子代理执行 —— 它因带 progress 行而套用子代理 TaskCard 外观（两端
+   *  isTaskTool 的 `|| progress` 支路），UI 据此把卡头图标从子代理星环换成沙漏，
+   *  避免与真正的子代理卡混淆。等待的后台任务本身可能是 shell 命令也可能是
+   *  子代理，此标只描述「这张卡在等」，不描述被等者是谁。 */
+  bgWait?: boolean;
+  /** 子代理**任务书**（引擎线网上的真实派发入参，非卡上回执/结果文案）：
+   *  Claude Task/Agent 的 input.prompt、omp 单发 task 与 fanout 各槽位的 task、
+   *  opencode / Kimi ACP 的 input.prompt、KAP 的 agent_call display.prompt。
+   *  任务卡展开时「任务 / Task」标签下展示的就是这段派发任务书本身。
+   *  经 `@shared/subagentTranscript` 的 `captureTaskPrompt` 统一捕获 ——
+   *  非字面字符串（结构化对象）或空串一律不产出该字段。 */
+  taskPrompt?: string;
+  /** 任务书因超长被 `captureTaskPrompt` 截断（truncateMiddle 头 + … + 尾）。
+   *  显式布尔随任务书一起给出，消费端据此提示「已截断」，绝不靠正文里的
+   *  省略号反推。 */
+  taskPromptTruncated?: boolean;
   /** Claude Code Workflow / 动态工作流聚合视图。 */
   workflow?: WorkflowRunView;
   /** 工具输出图片（generate_image / inspect_image）：data URI 或文件路径。 */
@@ -1377,7 +1400,7 @@ export type EngineEvent =
    *  config_option_update：消费方按 model 比对丢弃旧模型的陈旧值域，避免
    *  界面档位与下发值停留在上一个模型。 */
   | { type: 'thinking.update'; current: string; available: string[]; model?: string }
-  | { type: 'usage.update'; used: number; size: number; costUsd?: number }
+  | { type: 'usage.update'; used: number; size: number; costUsd?: number; origin?: 'model-switch' }
   /** 引擎原生 swarm 模式状态（kimi KAP；开关回声与引擎自发退出同源）。 */
   | { type: 'swarm.update'; active: boolean }
   /** Engine-side goal state changed (null = cleared/none). */
@@ -1420,6 +1443,12 @@ export type EngineEvent =
        *  再撞同一账号），把复活交给切号后的补跑；普通会话的
        *  quotaExhausted error 分支不受影响。 */
       quotaExhausted?: boolean;
+      /** 用户主动中止盖章（主进程 SessionManager.cancel 统一打点，与引擎
+       *  stopReason 分类解耦）：手机端 RPC 中止不进渲染层 stopRequested 账本，
+       *  且引擎未必把中止收尾映射为 cancelled/interrupted（claude 在异步子代理
+       *  挂起窗/注入回合被 interrupt 会按 end_turn/background 收尾）——渲染层
+       *  据此扣留等待队列、把回合工具卡标取消，与桌面停止按钮同语义。 */
+      userStopped?: boolean;
     }
     | {
         type: 'turn.retry.scheduled';

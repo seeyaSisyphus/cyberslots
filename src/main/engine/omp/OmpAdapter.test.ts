@@ -49,6 +49,26 @@ function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: Eng
 const upserts = (events: EngineEvent[]) => events.filter((e) => e.type === 'tool.upsert');
 
 describe('OmpAdapter task（子代理）卡识别', () => {
+  it('引擎给的命令行标题过展示清洗：剥 pwsh 包装与自加的 cd <cwd> 前缀', async () => {
+    // 实测（本机 store 2526 张）：omp 在 Windows 上用 `"…\pwsh.exe" -Command "cd <cwd> && …"`
+    // 执行每一条命令，title 就是这整行 —— 不清洗则卡面被同一段绝对路径吃满截断宽度。
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-sh',
+        title: '"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe" -Command "cd . && dir mobile"',
+        kind: 'execute',
+        status: 'in_progress',
+      },
+    });
+    const up = upserts(events).find((e) => e.toolCallId === 'tc-sh');
+    expect(up?.title).toBe('dir mobile');
+    // 原始命令行另存 content.command（展开区可查原文，标题仅展示清洗）。
+    expect(up?.content?.command).toBe('"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe" -Command "cd . && dir mobile"');
+    await adapter.dispose();
+  });
+
   it('单发 task（rawInput.agent + task）识别为 task 卡并标免审批', async () => {
     const { adapter, as, events } = makeAdapter();
     as.onSessionUpdate({
@@ -68,6 +88,8 @@ describe('OmpAdapter task（子代理）卡识别', () => {
     // 真实任务书 = rawInput.task（标题只截了 description，任务书才是全文）。
     expect(up?.content?.taskPrompt).toBe('审计一下模块');
     expect(up?.content?.taskPromptTruncated).toBe(false);
+    // 类别徽标数据源：rawInput.agent（角色/槽位名）。
+    expect(up?.content?.subagent?.agentType).toBe('task');
     await adapter.dispose();
   });
 
@@ -335,7 +357,8 @@ describe('OmpAdapter 子代理模型徽标（resolvedModel）', () => {
         rawOutput: { details: { progress: [{ index: 0, id: 'BraveFox', agent: 'explore', resolvedModel: 'openai/gpt-5-mini' }] } },
       },
     });
-    expect(lastOf(events, 'tc-m1')?.content?.subagent?.model).toBe('openai/gpt-5-mini');
+    // 同帧并存：类别（rawInput.agent）与实测模型（resolvedModel）互不覆盖。
+    expect(lastOf(events, 'tc-m1')?.content?.subagent).toEqual({ agentType: 'explore', model: 'openai/gpt-5-mini' });
     await adapter.dispose();
   });
 

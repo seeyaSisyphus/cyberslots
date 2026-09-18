@@ -65,7 +65,7 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX, captureTaskPrompt, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { fillEditCounts } from '../editCounts';
@@ -75,7 +75,8 @@ import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
-import { claudeSpawnEnv, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
+import { claudeModelBaseId, claudeSpawnEnv, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
+import { claudeModelWindows } from './modelWindows';
 
 const INIT_TIMEOUT_MS = 30_000;
 
@@ -293,6 +294,15 @@ export class ClaudeAdapter implements EngineAdapter {
    *  （status=completed/failed/stopped + summary 全文），随后 CLI 自起注入回合汇报。 */
   private readonly asyncTaskIds = new Set<string>();
   private readonly taskIdToToolUse = new Map<string, string>();
+  /** 已由 task_notification 收卡删卡、但 AgentOutput 尚未到达的子代理 tool_use_id
+   *  → 收卡那一刻的 subagent 元数据（供迟到报告逐字段合并，缺失维度不被清空）。
+   *  实测 2.1.259（第三方端点）：通知先到、Agent 工具自身的 tool_result 后到，而
+   *  resolvedModel / agentType / stats 只在这份结构化报告里 —— 卡已不在时靠这份
+   *  小台账兜接，否则模型徽标与真实 token 统计会永久缺失（通知自带的 usage 恒 0）。
+   *  迟到报告可能只带部分字段（如仅 resolvedModel），故必须保底旧值再覆盖。
+   *  保留策略：命中即删、上限 64 逐出最旧；**跨回合保留**（迟到报告可能落在通知
+   *  引发的注入回合里，按回合清空会误丢），仅在会话销毁与进程收敛两处生命周期清空。 */
+  private readonly closedSubagentToolUses = new Map<string, ToolCallContent['subagent']>();
   /** 动态工作流（Workflow 工具）卡：tool_use_id → 聚合视图。 */
   private readonly workflowViews = new Map<string, WorkflowRunView>();
   /** 后台工作流任务：task_id → tool_use_id。 */
@@ -328,6 +338,19 @@ export class ClaudeAdapter implements EngineAdapter {
   private pendingTimer: NodeJS.Timeout | undefined;
   /** 已计数的后台启动 tool_use_id（Bash/Agent 的 run_in_background 嗅探去重）。 */
   private readonly bgSniffedToolUses = new Set<string>();
+  /** **真·后台任务**登记（tool_use_id）：只有登记过的 task_notification 才允许动
+   *  挂起账本、才广播 terminated（→「后台任务已完成」公告）。
+   *
+   *  缘由（2.1.259 真机实测）：CLI 的 v2 task 系统给**任何跑得够久的工具调用**都发
+   *  task_started/task_notification —— 前台 Bash 跑满数秒即发一条
+   *  `{task_type:'local_bash', is_backgrounded:false}`，每次前台 Agent 派发必发
+   *  `{task_type:'local_agent', is_backgrounded:false}`。旧实现无条件把这些通知当
+   *  后台终态处理：一条会话实测 144 条假「后台任务已完成」公告，且每次通知都
+   *  bumpPendingCont —— 日志里 171 次兜底超时复位、13 次完成语义被推迟。
+   *  两条来源共同登记（缺一不可）：① tool 入参 run_in_background===true 的嗅探
+   *  （已上线且实测可靠的信号）；② task_started 的 is_backgrounded===true（引擎
+   *  自陈；即便某版本恒 false，也由 ① 兜住，不会漏计真后台任务）。 */
+  private readonly bgTaskToolUses = new Set<string>();
   /** 已计数任务的展示标题（tool_use_id → title）— terminated 快照带 title 用。 */
   private readonly bgTaskTitles = new Map<string, string>();
   /** 同步子代理收卡去抖：tool_result 已到、但 forward 转发的 text 可能仍在异步
@@ -643,6 +666,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.subagentCards.clear();
     this.asyncTaskIds.clear();
     this.taskIdToToolUse.clear();
+    this.closedSubagentToolUses.clear();
     this.cancelOpenWorkflowCards();
     for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
     this.pendingClose.clear();
@@ -665,6 +689,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.pendingCont = 0;
     this.bgSniffedToolUses.clear();
     this.bgTaskTitles.clear();
+    this.bgTaskToolUses.clear();
     this.heldUsage = undefined;
     this.heldDurationMs = 0;
     this.turnHeld = false;
@@ -1477,11 +1502,9 @@ export class ClaudeAdapter implements EngineAdapter {
       }
       return;
     }
-    if (subtype === 'compact_boundary' && this.compactPromptActive) {
-      // 压缩成功边界（transcript 级标记，compactMetadata 带 pre/postTokens）→ X→Y 展示。
-      const meta = (ev.compactMetadata ?? {}) as Record<string, unknown>;
-      const pre = num(meta.preTokens);
-      const post = num(meta.postTokens);
+    if ((subtype === 'compact_boundary' || subtype === 'compact_result') && this.compactPromptActive) {
+      // stream-json 与 transcript 的字段命名不同，统一归一化后展示与回灌。
+      const { pre, post } = readCompactTokens(ev);
       let text = L('已压缩上下文', 'Context compacted');
       if (pre != null && post != null) {
         const t = formatCompactionTitle(pre, post, this.lastContextSize || undefined, false);
@@ -1490,7 +1513,7 @@ export class ClaudeAdapter implements EngineAdapter {
       this.emit({
         type: 'text.delta',
         turnId: this.turnId,
-        text,
+        text: (this.compactStatusSeen ? '\n\n' : '') + text,
       });
       // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
       this.applyCompactTokens(post);
@@ -1501,9 +1524,7 @@ export class ClaudeAdapter implements EngineAdapter {
     // in_progress 会进 trackTurnText 重置分支污染赛马 transcript，text.delta
     // 同理；进行中状态一律静默。
     if (!this.compactPromptActive && (subtype === 'compact_boundary' || subtype === 'compact_result')) {
-      const meta = (ev.compactMetadata ?? {}) as Record<string, unknown>;
-      const pre = num(meta.preTokens);
-      const post = num(meta.postTokens);
+      const { pre, post } = readCompactTokens(ev);
       let title = L('已自动压缩上下文', 'Context auto-compacted');
       if (pre != null && post != null) {
         const t = formatCompactionTitle(pre, post, this.lastContextSize || undefined, true);
@@ -1535,6 +1556,9 @@ export class ClaudeAdapter implements EngineAdapter {
       const taskId = str(ev.task_id);
       if (toolUseId) this.asyncTaskIds.add(toolUseId);
       if (toolUseId && taskId) this.taskIdToToolUse.set(taskId, toolUseId);
+      // 真·后台任务登记：引擎自陈的 is_backgrounded（前台工具调用恒 false —— 见
+      // bgTaskToolUses 字段注释）。只有登记过的 id 的 task_notification 才动账本。
+      if (toolUseId && ev.is_backgrounded === true) this.bgTaskToolUses.add(toolUseId);
       return;
     }
     if (subtype === 'task_progress') {
@@ -1628,8 +1652,11 @@ export class ClaudeAdapter implements EngineAdapter {
     // 先清异步登记（即使卡片已不在）—— 否则挂起的回合会永远等一个不会再来的终态。
     this.asyncTaskIds.delete(toolUseId);
     if (taskId) this.taskIdToToolUse.delete(taskId);
-    // 终态 = terminated 语义入账（bgAlive −1 护 0、pendingCont +1、广播快照）。
-    this.onTaskTerminated(toolUseId);
+    // 终态入账（bgAlive −1 护 0、pendingCont +1、广播 terminated 快照）**只对真·
+    // 后台任务开放**：前台工具调用（跑够久/每次前台 Agent 都会发通知）照旧走下面
+    // 的收卡路径，但绝不动挂起账本、也不发「后台任务已完成」公告。
+    const wasBackground = this.bgTaskToolUses.delete(toolUseId);
+    if (wasBackground) this.onTaskTerminated(toolUseId);
       this.stopOutputPolling(toolUseId);
       const card = this.subagentCards.get(toolUseId);
       if (card) {
@@ -1656,6 +1683,13 @@ export class ClaudeAdapter implements EngineAdapter {
         // 终态前兑现转录尾沿（最后一段正文可能还在节流窗口里），再停表。
         card.tailCoalescer.flush();
         card.tailCoalescer.cancel();
+        // 记下「已收卡、AgentOutput 未到」+ 当前元数据：迟到的 tool_result 据此
+        // 逐字段合并补挂（只带部分字段的报告不会把已有统计清空）。
+        this.closedSubagentToolUses.set(toolUseId, meta);
+        if (this.closedSubagentToolUses.size > 64) {
+          const oldest = this.closedSubagentToolUses.keys().next().value;
+          if (oldest !== undefined) this.closedSubagentToolUses.delete(oldest);
+        }
         this.subagentCards.delete(toolUseId);
         const status = str(ev.status);
         const summary = str(ev.summary) ?? (card.textBuf.trim() || undefined);
@@ -1915,6 +1949,7 @@ export class ClaudeAdapter implements EngineAdapter {
     if (!/^bash$/i.test(name) && !isSubagentTool(name)) return;
     if (this.bgSniffedToolUses.has(id)) return;
     this.bgSniffedToolUses.add(id);
+    this.bgTaskToolUses.add(id);
     this.bgTaskTitles.set(id, title);
     this.bgAlive += 1;
     this.emitBackgroundStatus('started', title);
@@ -1986,6 +2021,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.clearPendingTimer();
     this.bgSniffedToolUses.clear();
     this.bgTaskTitles.clear();
+    this.bgTaskToolUses.clear();
     this.emitBackgroundStatus('reset');
     if (had) log.info('engine.claude', 'background ledger reset', { reason, alive: 0, pending: 0 });
   }
@@ -2023,6 +2059,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.pendingClose.clear();
     this.asyncTaskIds.clear();
     this.taskIdToToolUse.clear();
+    this.closedSubagentToolUses.clear();
   }
 
   /** 进程退出/会话关闭时把未收尾的 WorkflowCard 收为 canceled。 */
@@ -2135,6 +2172,18 @@ export class ClaudeAdapter implements EngineAdapter {
       const output = num(mu.output_tokens) ?? 0;
       if (input + cacheRead + cacheCreate + output > 0) {
         this.lastApiInputTokens = input + cacheRead + cacheCreate;
+      }
+    }
+    // 子代理实时模型：转发消息自带 message.model（真机实测 `stealth/union-alpha`），
+    // 比收卡时 tool_use_result.resolvedModel 早得多 —— 卡还在跑就能点亮模型徽标，
+    // 不必等结束（旧实现运行中只有类别徽标，右侧模型位看着像空的）。
+    // 增量帧不带 status：元数据帧不二次收敛卡片状态（同迟到报告先例）。
+    if (role === 'assistant' && subagentId) {
+      const model = str(message.model);
+      const card = this.subagentCards.get(subagentId);
+      if (model && card && !card.model) {
+        card.model = model;
+        this.emit({ type: 'tool.upsert', turnId: this.turnId, toolCallId: subagentId, content: { subagent: { model } } });
       }
     }
     const turnId = this.turnId;
@@ -2362,6 +2411,7 @@ export class ClaudeAdapter implements EngineAdapter {
       }
       if (isError && this.bgSniffedToolUses.delete(id)) {
         this.bgTaskTitles.delete(id);
+        this.bgTaskToolUses.delete(id);
         if (this.bgAlive > 0) this.bgAlive -= 1;
         this.emitBackgroundStatus('terminated');
         log.info('engine.claude', 'sniffed background launch rejected/failed  start rolled back', { alive: this.bgAlive, toolUseId: id });
@@ -2392,8 +2442,15 @@ export class ClaudeAdapter implements EngineAdapter {
       // successfully」（2.1.220 实测模板前缀）= 派发成功而非完成 —— 卡保持
       // in_progress，真实完成走 system/task_notification。回执文本是引擎内部
       // 元数据（模板明确禁止引用），不作卡片摘要。
-      if (this.asyncTaskIds.has(id) || (content ?? '').startsWith('Async agent launched successfully')) {
+      const explicitAsyncReceipt = (content ?? '').startsWith('Async agent launched successfully');
+      if (this.asyncTaskIds.has(id) || explicitAsyncReceipt) {
         this.asyncTaskIds.add(id);
+        // 显式异步回执 = 「这确实是后台任务」的确证，补登记进后台账本：这条兼容路径
+        // 下（没收到 task_started、入参也没带 run_in_background）若不登记，随后的
+        // task_notification 会被新门控挡在账本外（pending / 完成语义退化）。
+        // 只认这句回执文本：按 asyncTaskIds.has(id) 登记会把前台 Agent 重新算进
+        // 后台账本 —— 本批修的正是它。
+        if (explicitAsyncReceipt) this.bgTaskToolUses.add(id);
           if (meta?.outputFile && meta.canReadOutputFile !== false) this.startOutputPolling(id, meta.outputFile);
         // 跨引擎通用 background 标记：渲染层 turn.ended 兜底凭它不提前收敛卡片
         //（与下方 progress upsert 并存，mergeToolContent 是 spread 合并不互冲）。
@@ -2411,6 +2468,30 @@ export class ClaudeAdapter implements EngineAdapter {
         const cardMeta = this.subagentCardMeta(subCard);
         this.scheduleSubagentClose(id, isError, summary, turnId, cardMeta);
       return;
+    }
+    // 后台子代理的 AgentOutput 迟到补挂：卡已被 task_notification 收走（见
+    // closedSubagentToolUses 注释），但模型/统计只在这份 tool_result 里。用**不带
+    // status** 的增量 upsert 补挂 —— 带 status 会把已收的卡再收敛一次、与 omp 徽标
+    // 契约（04-203 §2.3「严禁携带 status」）相悖。
+    if (this.closedSubagentToolUses.has(id)) {
+      const prior = this.closedSubagentToolUses.get(id);
+      this.closedSubagentToolUses.delete(id);
+      const late = extractAgentOutputMeta(block, structuredToolUseResult);
+      // 逐字段合并：迟到报告只带部分维度时沿用收卡时的值；显式 0 是有效值
+      // （`!== undefined` 判定，不被真假值滤掉），真实统计得以覆盖通知里的 0。
+      const pick = <T>(next: T | undefined, prev: T | undefined): T | undefined => (next !== undefined ? next : prev);
+      const stats = {
+        totalTokens: pick(late?.totalTokens, prior?.stats?.totalTokens),
+        totalDurationMs: pick(late?.totalDurationMs, prior?.stats?.totalDurationMs),
+        totalToolUseCount: pick(late?.totalToolUseCount, prior?.stats?.totalToolUseCount),
+      };
+      const sub = toSubagentMeta({
+        model: pick(late?.model, prior?.model),
+        modelsUsed: pick(late?.modelsUsed?.length ? late.modelsUsed : undefined, prior?.modelsUsed),
+        agentType: pick(late?.agentType, prior?.agentType),
+        stats,
+      });
+      if (sub) this.emit({ type: 'tool.upsert', turnId, toolCallId: id, content: { subagent: sub } });
     }
     // 普通工具收卡：即时标终态。
     this.emit({
@@ -2589,12 +2670,7 @@ export class ClaudeAdapter implements EngineAdapter {
 
   /** 卡片已捕获的实际模型/统计（未捕获字段省略，保持 payload 最小）。 */
   private subagentCardMeta(card: ClaudeSubagentCard): ToolCallContent["subagent"] {
-    const out: NonNullable<ToolCallContent["subagent"]> = {};
-    if (card.model) out.model = card.model;
-    if (card.modelsUsed?.length) out.modelsUsed = card.modelsUsed;
-    if (card.agentType) out.agentType = card.agentType;
-    if (card.stats && (card.stats.totalTokens != null || card.stats.totalDurationMs != null || card.stats.totalToolUseCount != null)) out.stats = card.stats;
-    return Object.keys(out).length ? out : undefined;
+    return toSubagentMeta(card);
   }
 
 
@@ -2893,10 +2969,32 @@ export class ClaudeAdapter implements EngineAdapter {
     // contextWindow 来自 result.modelUsage（2.1.x 实测携带）；缺失时沿用上次的值。
     // 没有它 size=0 会让应用层自动压缩判定（used/size）与 ContextRing 永远失效。
     const modelUsage = (ev.modelUsage ?? {}) as Record<string, Record<string, unknown> | undefined>;
-    for (const mu of Object.values(modelUsage)) {
+    // 按实际模型 id 登记习得窗口表 —— 切模型时主进程用它即时同步 ContextRing
+    // 窗口（含 1M beta 的真实生效值），不必等下个回合。
+    claudeModelWindows().record(modelUsage);
+    // 主模型条目优先：modelUsage 还会携带子代理/次级模型条目（窗口往往更小），
+    // 旧「末位 wins」会把 ContextRing 打成子代理窗口（实测：主模型
+    // deepseek-flash[1M]=1000k 被后置的 union-alpha[262k]=200k 覆盖）。
+    // 键带变体后缀（[1M] 等）按基础 id 比对；匹配候选 = 别名解析值 + init 实报的
+    // 后端模型全名（default 槽位未配置映射时后者兜底）；都不中才回退末位值。
+    const mainBases = new Set(
+      [
+        this.modelId === 'custom' ? resolveClaudeCustomModelId() : resolveClaudeActualModelId(this.modelId),
+        this.resolvedModel,
+      ]
+        .filter((v): v is string => !!v)
+        .map(claudeModelBaseId),
+    );
+    let fallbackCw = 0;
+    let mainCw = 0;
+    for (const [id, mu] of Object.entries(modelUsage)) {
       const cw = num(mu?.contextWindow);
-      if (cw && cw > 0) this.lastContextSize = cw;
+      if (!cw || cw <= 0) continue;
+      fallbackCw = cw;
+      if (!mainCw && mainBases.has(claudeModelBaseId(id))) mainCw = cw;
     }
+    const reportedCw = mainCw || fallbackCw;
+    if (reportedCw > 0) this.lastContextSize = reportedCw;
     // compact 失败（"Not enough messages to compact."）的 result usage 全 0：
     // 发 used=0 会把 ContextRing 瞬显成空窗，跳过这次更新保持旧读数。
     const usageAllZero = totalInput + output === 0;
@@ -3216,7 +3314,7 @@ function toolSubject(name: string, input: Record<string, unknown>): string | und
   return undefined;
 }
 
-/** 工具参数 → 展示内容（edit 类提取 diff，bash 提取命令）。 */
+/** 工具参数 → 展示内容（edit 类提取 diff，bash 提取命令，Task/Agent 提取任务书）。 */
 function toolInputContent(name: string, input: Record<string, unknown>): ToolCallContent | undefined {
   const out: ToolCallContent = {};
   const kind = mapToolKind(name);
@@ -3229,10 +3327,25 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
     }
   } else if (kind === 'execute') {
     const cmd = str(input.command) ?? str(input.cmd);
-    if (cmd) out.text = cmd;
+    // 只存命令原文：展开区由 ShellCard 的 Command 段呈现（可展开性由 command 保证），
+    // 不再预置 text —— 否则进行中的卡展开后命令会重复出现两段。
+    // 结果到达后 text 写输出，与 command 并存。
+    if (cmd) out.command = cmd;
+  }
+  // Task/Agent（子代理）派发入参 prompt = 该卡自己的**真实任务书**（标题只取
+  // 了 description；prompt 才是完整任务书）。只在本卡自己的入参上捕获 ——
+  // 子代理内部转发的调用走上方 subagentId 分支，永不进这里，故不存在把父
+  // 任务书复制到子调用上的路径。
+  if (isSubagentTool(name)) {
+    const captured = captureTaskPrompt(input.prompt);
+    if (captured) Object.assign(out, captured);
+    const subagentType = str(input.subagent_type);
+    if (subagentType) out.subagent = { ...out.subagent, agentType: subagentType };
   }
   fillEditCounts(out);
-  return out.text || out.diff ? out : undefined;
+  // 白名单守卫：只带 command（命令卡原文）的 content 必须放行，否则命令卡的 command
+  // 会被这里丢掉（Bash 卡不再预置 text 预览后就只剩 command）。
+  return out.text || out.diff || out.command || out.taskPrompt || out.subagent?.agentType ? out : undefined;
 }
 
 const SUBAGENT_PROGRESS_THROTTLE_MS = 300;
@@ -3312,6 +3425,24 @@ function extractResultText(content: unknown): string | undefined {
     return parts.length ? parts.join('\n') : undefined;
   }
   return undefined;
+}
+
+/** 卡片/结构化报告 → content.subagent 形状（未捕获字段省略，保持 payload 最小）。
+ *  收卡路径与「AgentOutput 迟到补挂」路径共用，避免两处口径漂移。 */
+function toSubagentMeta(src: {
+  model?: string;
+  modelsUsed?: string[];
+  agentType?: string;
+  stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+}): ToolCallContent["subagent"] {
+  const out: NonNullable<ToolCallContent["subagent"]> = {};
+  if (src.model) out.model = src.model;
+  if (src.modelsUsed?.length) out.modelsUsed = src.modelsUsed;
+  if (src.agentType) out.agentType = src.agentType;
+  if (src.stats && (src.stats.totalTokens != null || src.stats.totalDurationMs != null || src.stats.totalToolUseCount != null)) {
+    out.stats = src.stats;
+  }
+  return Object.keys(out).length ? out : undefined;
 }
 
 /** 从 tool_result block 或顶层 tool_use_result 中提取 Agent/Task 结构化报告。
@@ -3412,6 +3543,21 @@ function estimateTokens(chars: number): number {
 function str(v: unknown): string | undefined {
   return typeof v === 'string' && v ? v : undefined;
 }
+/** CLI stdout 使用 snake_case；历史 transcript/兼容事件使用 camelCase。
+ *  两条压缩路径共用解析，不能拿 transcript 形状假定 wire 形状。 */
+function readCompactTokens(ev: Record<string, unknown>): { pre?: number; post?: number } {
+  const wire = ev.compact_metadata as Record<string, unknown> | undefined;
+  const legacy = ev.compactMetadata as Record<string, unknown> | undefined;
+  const token = (v: unknown): number | undefined => {
+    const n = num(v);
+    return n != null && Number.isFinite(n) && n >= 0 ? n : undefined;
+  };
+  return {
+    pre: token(wire?.pre_tokens) ?? token(legacy?.preTokens),
+    post: token(wire?.post_tokens) ?? token(legacy?.postTokens),
+  };
+}
+
 function num(v: unknown): number | undefined {
   return typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 }

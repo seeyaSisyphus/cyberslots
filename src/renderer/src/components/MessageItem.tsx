@@ -10,6 +10,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
+import { subagentRoleBadge } from '@shared/subagentPresets';
 import { toolLabel } from '@shared/turnFold';
 import {
   Bot,
@@ -34,6 +35,7 @@ import {
   Copy,
   Database,
   Globe,
+  Hourglass,
   Info,
   Download,
   Lightbulb,
@@ -71,7 +73,7 @@ import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
-import { SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
+import { SubagentSection, SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
 import { effortLabel, fmtCostNative, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
@@ -245,7 +247,7 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
  *  v9 没有 inline 参数，className 也不可靠（裸 ``` 围栏没有 language-
  *  前缀，单看 className 会把块级误判成行内、把整块路径换成 chip 后又被
  *  MdPre 吞掉），块级判定改由 MdPre 下发的 MdInPreContext 权威提供。 */
-function MdCode({
+export function MdCode({
   className,
   children,
   sessionId,
@@ -1497,7 +1499,7 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
-  if (isTaskTool(msg)) return <TaskCard msg={msg} />;
+  if (isTaskTool(msg)) return <TaskCard msg={msg} sessionId={sessionId} />;
   if (msg.toolKind === 'edit') return <EditCard msg={msg} sessionId={sessionId} />;
   if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
   return <ToolLine msg={msg} />;
@@ -1577,7 +1579,7 @@ function starPath(cx: number, cy: number, r: number): string {
 
 /** 子代理（task）进度卡 — 运行中左侧金色星环公转绕转，展开看尾部输出/过程流；
  *  完成后显示 yield 摘要，去 Delegating/Done/免审批。 */
-function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
+function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
   const [zoom, setZoom] = useState(false);
@@ -1587,8 +1589,19 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
   const events = c?.progress?.events ?? [];
   const transcript = c?.progress?.transcript ?? [];
   const summary = c?.text;
+  // 任务书与卡内文本的关系（同手机端口径）：有任务书 → 已由过程的「任务」段承载，
+  // 卡内同文本不再当结果摘要重复一遍；没有任务书（旧卡）→ 运行中的 text 就是任务书
+  // 本身，用带标签的「任务」段承载并排在最前。
+  const briefInBubble = !!c?.taskPrompt;
+  const briefOnly = !!summary && !c?.receipt && (briefInBubble ? summary === c.taskPrompt : active);
   const sub = c?.subagent;
+  // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观
+  // （见 isTaskTool 的 `|| progress` 支路），但它不是子代理 —— 卡头换沙漏且
+  // 不显子代理星环（源 content.bgWait）。
+  const wait = c?.bgWait === true;
   const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
+  // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
+  const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
   const stats = sub?.stats;
   const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length);
   return (
@@ -1597,7 +1610,8 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         onClick={() => hasDetail && setOpen(!open)}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${hasDetail ? 'hover:bg-bg-hover' : 'cursor-default'}`}
       >
-        {/* 左侧 Bot 图标：执行态微型金色星环公转绕转 */}
+        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转；
+            等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
         <span
           className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
             active
@@ -1608,8 +1622,12 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           }`}
           aria-hidden
         >
-          <Bot size={12} className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
-          {active && (
+          {wait ? (
+            <Hourglass size={12} className={active ? 'hourglass-flip text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
+          ) : (
+            <Bot size={12} className={active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'} />
+          )}
+          {active && !wait && (
             <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
               <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
                 {/* 金色引力星轨 */}
@@ -1651,6 +1669,8 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           )}
         </span>
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('subagentTask')}</span>
+        {/* 类别徽标：子代理类型（Explore/Reviewer/…），无 agentType 的旧卡零变化。 */}
+        {roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
         {modelBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{modelBadge}</span>}
         {msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
@@ -1694,19 +1714,41 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
         </div>
       )}
       <Collapsible open={open && hasDetail}>
+        {/* 「任务」段（仅没有派发任务书承载的旧卡需要）：排在最前 —— 它是这张卡的输入，
+            不是结果。有任务书时由过程流首段呈现，不出此段。 */}
+        {briefOnly && !briefInBubble && summary && (
+          <SubagentSection label={t('subagentBrief')} text={summary} sessionId={sessionId} />
+        )}
         {/* 子代理自己的对话流：与主对话同一条渲染管线（思考/工具组/工具卡/正文）。
             有转录时以它为主视图 —— 旧的 events 摘要行随之让位（同一份数据的高保真版）。 */}
         {transcript.length > 0 ? (
           <>
-            <SubagentTranscript entries={transcript} closed={!active} />
+            <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} sessionId={sessionId} />
             {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
-                折叠态保持「只有标题行 + 进度行」的原样。 */}
-            {summary && (
+                折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
+                渲染为「任务」段（briefOnly），此处不再重复。 */}
+            {summary && !briefOnly && (
               <div className="border-t border-line bg-bg-panel px-3 py-2">
-                <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
+                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
                   {c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
                 </div>
-                <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
+                {/* 摘要段：markdown 正文（与上面过程流同一条渲染管线）+ 左缘强调条 ——
+                    与过程流做视觉分层（这是「结论」，不是过程），限高滚动由用户自己翻。 */}
+                <div className="md-body max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
+                  <MdFenceScope text={summary}>
+                    <ReactMarkdown
+                      remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
+                      rehypePlugins={defaultRehypePlugins}
+                      components={{
+                        code: (props) => <MdCode {...props} sessionId={sessionId} />,
+                        pre: MdPre,
+                        a: (props) => <MdLink {...props} sessionId={sessionId} />,
+                      }}
+                    >
+                      {summary}
+                    </ReactMarkdown>
+                  </MdFenceScope>
+                </div>
               </div>
             )}
           </>
@@ -1735,10 +1777,27 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
             {tail?.length ? (
               <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
             ) : null}
-            {summary && (
+            {summary && !briefOnly && (
               <>
-                <div className="mb-1 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}</div>
-                <pre className="whitespace-pre-wrap font-mono text-[12px] leading-5 text-ink-soft">{summary}</pre>
+                <div className="mb-1.5 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}</div>
+                {/* 摘要段：与「有转录」分支同款（markdown + 左缘强调条）—— 该分支多为旧数据
+                    （无转录 = 过程流功能之前落盘的卡），样式与语义保持一致不留两套。
+                    是「任务」段内容的卡（briefOnly）已在最前渲染，此处不再重复。 */}
+                <div className="md-body max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
+                  <MdFenceScope text={summary}>
+                    <ReactMarkdown
+                      remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
+                      rehypePlugins={defaultRehypePlugins}
+                      components={{
+                        code: (props) => <MdCode {...props} sessionId={sessionId} />,
+                        pre: MdPre,
+                        a: (props) => <MdLink {...props} sessionId={sessionId} />,
+                      }}
+                    >
+                      {summary}
+                    </ReactMarkdown>
+                  </MdFenceScope>
+                </div>
               </>
             )}
           </div>
@@ -1751,6 +1810,10 @@ function TaskCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>
           title={msg.title || t('subagentTask')}
           entries={transcript}
           closed={!active}
+          taskPrompt={c?.taskPrompt}
+          taskPromptTruncated={c?.taskPromptTruncated}
+          summary={summary}
+          sessionId={sessionId}
           onClose={() => setZoom(false)}
         />
       )}
@@ -2134,6 +2197,10 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const out = msg.content?.text;
   const exit = msg.content?.exitCode;
+  // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出 —— 剥掉包装
+  // 只影响卡面标签，不影响「到底怎么执行的」可查性。
+  const cmd = msg.content?.command;
+  const expandable = !!(cmd || out);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;
@@ -2155,27 +2222,38 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
-        onClick={() => out && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${out ? 'hover:bg-bg-hover' : 'cursor-default'
+        onClick={() => expandable && setOpen(!open)}
+        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${expandable ? 'hover:bg-bg-hover' : 'cursor-default'
           }`}
       >
         <TerminalSquare size={13} className="shrink-0 self-center text-ink-faint" />
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{msg.title}</span>
         {label}
-        {out &&
+        {expandable &&
           (open ? (
             <ChevronDown size={12} className="shrink-0 self-center text-ink-faint" />
           ) : (
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
       </button>
-      <Collapsible open={open && !!out}>
-        <pre
-          ref={outRef}
-          className="max-h-64 overflow-auto whitespace-pre-wrap border-t border-line bg-bg-panel px-3 py-2 font-mono text-[11.5px] leading-5 text-ink-soft"
-        >
-          {out}
-        </pre>
+      <Collapsible open={open && expandable}>
+        {cmd && (
+          <div className="border-t border-line bg-bg-panel px-3 py-2">
+            {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
+            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">Command</div>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft [overflow-wrap:anywhere]">
+              {cmd}
+            </pre>
+          </div>
+        )}
+        {out && (
+          <pre
+            ref={outRef}
+            className={`max-h-64 overflow-auto whitespace-pre-wrap ${cmd ? '' : 'border-t'} border-line bg-bg-panel px-3 py-2 font-mono text-[11.5px] leading-5 text-ink-soft`}
+          >
+            {out}
+          </pre>
+        )}
       </Collapsible>
     </div>
   );

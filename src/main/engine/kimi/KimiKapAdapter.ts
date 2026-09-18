@@ -39,6 +39,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
 import { captureTaskPrompt, createTailCoalescer, SUBAGENT_TRANSCRIPT_TEXT_MAX, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
+import { shellCommandTitle } from '@shared/shellCommand';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
 import { inlineImageMime } from '../attachments';
@@ -113,6 +114,10 @@ const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
  *（pendingCont 随之消费）；超时无人认领（结果注入丢失/引擎本就不会自起）
  *  则清零并广播 timeout —— 防 pending 泄漏让会话永远等不到 drain。 */
 const BG_PENDING_TIMEOUT_MS = 30_000;
+
+/** 引擎「等后台任务」工具调用的 description 形态（线上真实文案）。唯一判定源：
+ *  等待卡标题改名（task id → 可读名）与 bgWait 标记共用，避免两处口径漂移。 */
+const BG_WAIT_TITLE_RE = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/;
 
 interface SubagentView {
   toolCallId: string;
@@ -1319,15 +1324,27 @@ export class KimiKapAdapter implements EngineAdapter {
         if (display?.kind === 'agent_call' && toolCallId) this.agentToolCalls.add(toolCallId);
         const rawTitle = view.title ?? (p.description == null ? String(p.name ?? '') : String(p.description));
         if (toolCallId) this.pendingToolTitles.set(toolCallId, rawTitle);
+        // 后台任务等待卡：这张卡是「等」而非子代理执行（带 progress 行会被两端
+        // 渲染成子代理 TaskCard），打标供渲染层换成沙漏图标；task id 未登记可读名
+        // 时标题保持原样，但仍是等待卡，标记照打。
+        //
+        // 判定附加「这张卡没有 display 标题」：等待工具调用在 KAP 面上不带 display，
+        // 标题只能来自引擎给的 description；带 display 的工具（Bash 命令行、文件操作…）
+        // 其标题是引擎自己投射的展示文本 —— 即便正文里撞上同一句话也不是等待卡，
+        // 打标/改名都会把普通命令卡伪装成等待卡（沙漏 + 「等待后台任务：…」）。
+        const bgWait = view.title == null && BG_WAIT_TITLE_RE.test(rawTitle);
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId,
-          title: this.rewriteBgWaitTitle(rawTitle),
+          // 非等待卡：标题可能是引擎投射的整条命令行（Windows 上带 shell 包装）——
+          // 过展示标签清洗（等待卡标题是「等待后台任务：X」文案，不参与清洗）。
+          title: bgWait ? this.rewriteBgWaitTitle(rawTitle) : shellCommandTitle(rawTitle, { cwd: this.opts.cwd }),
           toolName: p.name == null ? undefined : String(p.name),
           toolKind: view.toolKind,
           status: 'in_progress',
-          content: view.content,
+          // 等待卡不产 command（它的 title 是等待文案，不是命令行）。
+          content: bgWait ? { ...view.content, bgWait: true } : view.content,
           locations: view.locations,
         });
         return;
@@ -1792,7 +1809,7 @@ export class KimiKapAdapter implements EngineAdapter {
   /** 「Waiting up to Ns for task <id>」等待卡标题改写：后台任务 id 已登记
    *  可读名（bgTaskNames）时换成名字，未登记保持原标题。 */
   private rewriteBgWaitTitle(title: string): string {
-    const m = /[Ww]aiting up to [\d.]+\s*s for task (\S+)/.exec(title);
+    const m = BG_WAIT_TITLE_RE.exec(title);
     if (!m) return title;
     const name = this.bgTaskNames.get(m[1]!.replace(/[.,;:]$/, ''));
     if (!name) return title;
@@ -2202,7 +2219,8 @@ function displayView(display: Json | undefined): {
   const kind = String(display.kind ?? '');
   switch (kind) {
     case 'command':
-      return { title: String(display.command ?? ''), toolKind: 'execute' };
+      // title 走展示标签（调用侧再清洗）；command 留引擎上报的原始命令行供展开区查。
+      return { title: String(display.command ?? ''), toolKind: 'execute', content: { command: String(display.command ?? '') } };
     case 'file_io': {
       const path = String(display.path ?? '');
       const op = String(display.operation ?? '');
@@ -2248,9 +2266,15 @@ function displayView(display: Json | undefined): {
       // false，各开 subagent:<id> 独立卡），若在 spawned 分支按父卡复制，每个
       // 成员卡都会顶着一份父级「并行调查」任务书 —— 明确禁止，故 spawned 分支
       // 不碰 taskPrompt。
-      const content: ToolCallContent = { text: String(display.prompt ?? '') };
+      // text 与捕获的任务书**同源同规范化**：渲染层靠 `text === taskPrompt` 判定「这份
+      // 文本就是任务书」（去重，不再当结果摘要重复渲染）—— 若这里写未 trim 的原文，
+      // 首尾空白或超 8KB 截断后二者不等，任务书会被重复显示一遍。
       const captured = captureTaskPrompt(display.prompt);
+      const content: ToolCallContent = { text: captured ? captured.taskPrompt : String(display.prompt ?? '') };
       if (captured) Object.assign(content, captured);
+      // 类别徽标数据源：display.agent_name = KAP 面上的 agent 类别名（explore…）。
+      const agentType = String(display.agent_name ?? '').trim();
+      if (agentType) content.subagent = { ...content.subagent, agentType };
       return {
         title: `${L('子代理', 'Subagent')} ${String(display.agent_name ?? '')}`,
         toolKind: 'task',

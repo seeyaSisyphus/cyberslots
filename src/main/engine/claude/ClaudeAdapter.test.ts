@@ -69,6 +69,21 @@ function driveSubagentLifecycle(as: AdapterInternals): void {
 }
 
 describe('ClaudeAdapter 子代理（Task）聚卡', () => {
+  it('Bash 卡：原始命令行随首帧进 content.command（结果帧只覆盖 text）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-cmd', name: 'Bash', input: { command: 'npm test -- --run' } }] } }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-cmd', content: 'ok' }] } }));
+    const frames = upserts(events).filter((e) => e.toolCallId === 'bash-cmd');
+    expect(frames[0]?.content?.command).toBe('npm test -- --run');
+    // 首帧不再预置 text（Command 段已负责呈现命令，预置会让进行中的卡命令出现两遍）。
+    expect(frames[0]?.content?.text).toBeUndefined();
+    // 结果帧只有输出、不带 command —— 两帧的合并（command 保活）由渲染层 foldMessage
+    // 负责，见 chatStore.subagent.test.ts 的 command 保活用例。
+    expect(frames.at(-1)?.content?.text).toBe('ok');
+    expect(frames.at(-1)?.content?.command).toBeUndefined();
+    await adapter.dispose();
+  });
+
   it('Task 卡标题取 description，不是字面量 "Task"', async () => {
     const { adapter, as, events } = makeAdapter();
     driveSubagentLifecycle(as);
@@ -794,6 +809,59 @@ const usageUpdates = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update');
 
 describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
+  it.each(['compact_boundary', 'compact_result'])('manual %s：真实 SDK snake_case 数值展示、分段与水位回填', (subtype) => {
+    const { as, events } = makeCompactAdapter();
+    as.compactPromptActive = true;
+    as.lastContextSize = 1_000_000;
+    as.lastApiInputTokens = 249896;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(line({
+      type: 'system', subtype,
+      compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 },
+    }));
+    const text = events.filter((e) => e.type === 'text.delta').map((e) => e.text).join('');
+    expect(text).toBe('正在压缩上下文…\n\n已压缩上下文：250k (25.0%) → 14.6k (1.5%) · 释放 235k');
+    expect(usageUpdates(events)).toMatchObject([{ used: 14554, size: 1_000_000 }]);
+    expect(as.lastApiInputTokens).toBe(14554);
+  });
+
+  it.each(['compact_boundary', 'compact_result'])('auto %s：SDK snake_case 更新工具标题与水位，不污染正文', (subtype) => {
+    const { as, events } = makeCompactAdapter();
+    as.lastContextSize = 1_000_000;
+    as.handleLine(line({
+      type: 'system', subtype,
+      compact_metadata: { trigger: 'auto', pre_tokens: 167746, post_tokens: 12797 },
+    }));
+    expect(upserts(events)).toMatchObject([{
+      title: '已自动压缩上下文：168k (16.8%) → 12.8k (1.3%) · 释放 155k', status: 'completed',
+    }]);
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+    expect(usageUpdates(events)).toMatchObject([{ used: 12797 }]);
+  });
+
+  it('SDK post_tokens 为 0 是有效值，不回退陈旧 camelCase 数据', () => {
+    const { as, events } = makeCompactAdapter();
+    as.compactPromptActive = true;
+    as.handleLine(line({
+      type: 'system', subtype: 'compact_boundary',
+      compact_metadata: { pre_tokens: 1000, post_tokens: 0 },
+      compactMetadata: { preTokens: 2000, postTokens: 500 },
+    }));
+    expect(events).toContainEqual(expect.objectContaining({
+      type: 'text.delta', text: '已压缩上下文：1.0k → 0 tokens · 释放 1.0k',
+    }));
+  });
+
+  it.each([undefined, -1, 'invalid'])('SDK 缺失/无效 post_tokens=%s 不捏造压缩后数值', (post) => {
+    const { as, events } = makeCompactAdapter();
+    as.compactPromptActive = true;
+    as.handleLine(line({
+      type: 'system', subtype: 'compact_boundary',
+      compact_metadata: { pre_tokens: 249896, post_tokens: post },
+    }));
+    expect(events).toContainEqual(expect.objectContaining({ type: 'text.delta', text: '已压缩上下文' }));
+  });
+
   it('manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)', () => {
     const { adapter, as, events } = makeCompactAdapter();
     // 模拟压缩前满窗状态：lastContextSize 已知、lastApiInputTokens 接近上限。
@@ -1122,6 +1190,76 @@ const bgStatus = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'background.status' }> => e.type === 'background.status');
 
 describe('ClaudeAdapter 后台任务挂起账本', () => {
+  // 2.1.259 真机实测：CLI 的 v2 task 系统给**任何跑得够久的工具调用**都发
+  // task_started/task_notification —— 前台 Bash 跑满数秒即发
+  // `{task_type:'local_bash', is_backgrounded:false}`，每次前台 Agent 派发必发
+  // `{task_type:'local_agent', is_backgrounded:false}`。这些**不是**后台任务：
+  // 旧实现无条件入账，实测一条会话产出 144 条假「后台任务已完成」公告 + 171 次
+  // pendingCont 兜底超时（完成语义被推迟）。以下三例锁死新口径。
+  it('前台慢命令（is_backgrounded:false）的 task_notification 不动账本、不广播 terminated', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-fg', name: 'Bash', input: { command: 'node -e "setTimeout(()=>{},6000)"' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-fg', tool_use_id: 'bash-fg', task_type: 'local_bash', is_backgrounded: false }));
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-fg', tool_use_id: 'bash-fg', status: 'completed' }));
+    expect(bgStatus(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('前台 Agent（is_backgrounded:false）：账本零事件，但卡片照旧按通知收口', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-fg', name: 'Agent', input: { description: '复核', prompt: '看' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-a', tool_use_id: 'agent-fg', task_type: 'local_agent', is_backgrounded: false }));
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-a', tool_use_id: 'agent-fg', status: 'completed', summary: '报告' }));
+    expect(bgStatus(events)).toHaveLength(0);
+    const close = upserts(events).filter((e) => e.toolCallId === 'agent-fg' && e.status === 'completed');
+    expect(close).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('显式异步回执（无 task_started / 无 run_in_background 入参）也入账：通知照常记 terminated', async () => {
+    // 兼容路径：CLI 未发 task_started、入参也没带 run_in_background，但回执文本明确
+    // 是「Async agent launched successfully」= 后台派发确证 —— 不登记就会让随后的
+    // 终态通知被门控挡在账本外（pending / 完成语义退化）。
+    const first = makeAdapter();
+    first.as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-ack', name: 'Agent', input: { description: '隐式异步', prompt: '看' } }] } }));
+    first.as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-ack', content: 'Async agent launched successfully. Task ID: t-ack' }] } }));
+    first.as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-ack', tool_use_id: 'agent-ack', status: 'completed', summary: '报告' }));
+    expect(bgStatus(first.events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+    await first.adapter.dispose();
+
+    // 同一路径的另一种时序：task_started 到了但引擎自陈 is_backgrounded:false
+    //（回执仍明确异步）—— 结论不变。
+    const second = makeAdapter();
+    second.as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-ack2', name: 'Agent', input: { description: '隐式异步', prompt: '看' } }] } }));
+    second.as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-ack2', tool_use_id: 'agent-ack2', task_type: 'local_agent', is_backgrounded: false }));
+    second.as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-ack2', content: 'Async agent launched successfully. Task ID: t-ack2' }] } }));
+    second.as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-ack2', tool_use_id: 'agent-ack2', status: 'completed', summary: '报告' }));
+    expect(bgStatus(second.events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+    await second.adapter.dispose();
+  });
+
+  it('引擎自陈 is_backgrounded:true（tool 入参无 run_in_background）仍照常入账', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg2', name: 'Agent', input: { description: '隐式后台', prompt: '看' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-b2', tool_use_id: 'agent-bg2', task_type: 'local_agent', is_backgrounded: true }));
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-b2', tool_use_id: 'agent-bg2', status: 'completed', summary: '报告' }));
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 1 });
+    await adapter.dispose();
+  });
+
+  it('后台派发立即失败回滚时登记一并清掉：迟到通知不再重复入账', async () => {
+    // 回滚路径（is_error 的 tool_result）要同时回收 bgTaskToolUses 里的登记 ——
+    // 否则这条 id 会在账本里滞留，后续（不该来的）终态通知照旧入账，凭空多出
+    // 一条「后台任务已完成」。
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'npm run dev', run_in_background: true } }] } }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-bg', content: 'permission denied', is_error: true }] } }));
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'terminated']);
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'failed' }));
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'terminated']);
+    await adapter.dispose();
+  });
+
   it('tool_use 嗅探：Bash/Agent 的 run_in_background===true 记 started（去重 + 标题）', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
@@ -1761,5 +1899,74 @@ describe('ClaudeAdapter 思考档 xhigh 兼容与权限热切回执', () => {
     internals.handleControlResponse({ response: { subtype: 'success', request_id: 'mode-ok' } });
     expect(internals.appliedMode).toEqual({ mode: 'auto', plan: false });
     expect(events.some((e) => e.type === 'system.notice')).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------- modelUsage 主模型窗口优先
+// 回归锚点（2026-09-17 实测）：result.modelUsage 会携带子代理/次级模型条目，旧
+// 「末位 wins」把 ContextRing 打成子代理窗口（主模型 deepseek-flash[1M]=1000k 被
+// 后置的 union-alpha[262k]=200k 覆盖）。必须按当前主模型基础 id 精确择取，
+// 匹配不到才回退末位值。
+vi.mock('./resolveClaude', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('./resolveClaude')>();
+  return {
+    ...mod,
+    // 测试机环境隔离：sonnet 别名恒解析到带 1M 变体后缀的网关模型。
+    resolveClaudeActualModelId: (alias: string) => (alias === 'sonnet' ? 'deepseek-flash[1M]' : alias),
+    resolveClaudeCustomModelId: () => undefined,
+  };
+});
+
+type ModelUsageInternals = AdapterInternals & {
+  modelId: string;
+  resolvedModel?: string;
+  lastContextSize: number;
+};
+
+describe('ClaudeAdapter result.modelUsage 主模型窗口优先', () => {
+  const resultWithModelUsage = (modelUsage: Json) =>
+    line({
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      usage: { input_tokens: 141_000, output_tokens: 800 },
+      modelUsage,
+    });
+
+  it('多模型条目时取主模型窗口，不被后置子代理条目覆盖', () => {
+    const { as, events } = makeAdapter() as unknown as { as: ModelUsageInternals; events: EngineEvent[] };
+    as.modelId = 'sonnet';
+    // 主模型条目在前、子代理条目在后（旧逻辑必取后者 200k）。
+    as.handleLine(resultWithModelUsage({
+      'deepseek-flash[1M]': { contextWindow: 1_000_000 },
+      'union-alpha[262k]': { contextWindow: 200_000 },
+    }));
+    expect(as.lastContextSize).toBe(1_000_000);
+    expect(usageUpdates(events)).toMatchObject([{ used: 141_000, size: 1_000_000 }]);
+  });
+
+  it('别名映射不带变体后缀时按基础 id 匹配（键带 [1M] 也命中）', () => {
+    const { as } = makeAdapter() as unknown as { as: ModelUsageInternals };
+    as.modelId = 'haiku'; // mock 下解析为 'haiku'（无后缀）
+    as.handleLine(resultWithModelUsage({ 'haiku[256k]': { contextWindow: 256_000 } }));
+    expect(as.lastContextSize).toBe(256_000);
+  });
+
+  it('匹配不到主模型条目时回退末位值（未知布局兼容）', () => {
+    const { as } = makeAdapter() as unknown as { as: ModelUsageInternals };
+    as.modelId = 'opus';
+    as.handleLine(resultWithModelUsage({ 'union-alpha[262k]': { contextWindow: 200_000 } }));
+    expect(as.lastContextSize).toBe(200_000);
+  });
+
+  it('default 槽位无映射时按 init 实报的后端模型名兜底匹配', () => {
+    const { as } = makeAdapter() as unknown as { as: ModelUsageInternals };
+    as.modelId = 'default'; // mock 下解析为 'default'，直接匹配必不中
+    as.resolvedModel = 'deepseek-flash[1M]'; // init 实报
+    as.handleLine(resultWithModelUsage({
+      'deepseek-flash[1M]': { contextWindow: 1_000_000 },
+      'union-alpha[262k]': { contextWindow: 200_000 },
+    }));
+    expect(as.lastContextSize).toBe(1_000_000);
   });
 });

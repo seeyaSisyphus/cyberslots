@@ -20,6 +20,7 @@ type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
 import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isFenceOnlyText } from '@shared/mdFence';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
@@ -27,11 +28,12 @@ import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
-import { SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
+import { Md } from './MdBody';
+import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number }): JSX.Element {
+export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number; className?: string }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     chevL: <path d="m15 18-6-6 6-6" />,
     // lucide Maximize2 同路径（子代理过程流放大入口）
@@ -57,6 +59,15 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope'
       <>
         <circle cx="12" cy="12" r="9" />
         <path d="M12 7v5l3 2" />
+      </>
+    ),
+    // lucide Hourglass 同路径（后台任务等待卡：这张卡是「等」不是子代理）
+    hourglass: (
+      <>
+        <path d="M5 22h14" />
+        <path d="M5 2h14" />
+        <path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22" />
+        <path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2" />
       </>
     ),
     search: (
@@ -154,7 +165,7 @@ export function Ic({ name, size = 13 }: { name: 'clock' | 'search' | 'telescope'
     ),
   };
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className="shrink-0">
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" className={`shrink-0 ${className ?? ''}`.trim()} data-ic={name}>
       {paths[name]}
     </svg>
   );
@@ -376,14 +387,30 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const failed = msg.status === 'failed';
   const taskView = msg.task;
   const sub = taskView?.subagent;
+  // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观，
+  // 但它不是子代理 —— 卡头换沙漏且不显子代理星环（见 content.bgWait 契约）。
+  const wait = taskView?.wait === true;
   const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
+  // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
+  const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
   const stats = sub?.stats;
   const progressLine = taskView?.progress?.line;
   const events = taskView?.progress?.events ?? [];
   const transcript = taskView?.progress?.transcript ?? [];
   const tail = taskView?.progress?.tail;
   const summary = msg.detail;
-  const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length);
+  // 任务书与卡内文本的关系（决定「任务」栏要不要、放哪）：
+  //  ① 有派发任务书 → 它已以提问气泡呈现在流首，卡内同文本再渲染一遍纯属重复（KAP 的
+  //     agent_call 就是这样：content.text = display.prompt）→ 不再要「任务」栏；
+  //  ② 没有任务书（旧卡未捕获）→ 运行中的 text 就是任务书本身 → 用带标签的「任务」栏
+  //     承载，且必须排在最前（此前它被当状态摘要排在过程流之后，读起来像任务卡跑到了后面）。
+  const briefInBubble = !!taskView?.taskPrompt;
+  const briefOnly = !!summary && !taskView?.receipt && (briefInBubble ? summary === taskView.taskPrompt : active);
+  const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt);
+  const openSheet = (): void => {
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    setSheet(true);
+  };
 
   return (
     <div
@@ -402,7 +429,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           hasDetail ? '' : 'cursor-default'
         }`}
       >
-        {/* 左侧 Bot 图标：执行态微型金色星环公转绕转 */}
+        {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转；
+            等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
         <span
           className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
             active
@@ -413,8 +441,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           }`}
           aria-hidden
         >
-          <Ic name="bot" size={12} />
-          {active && (
+          <Ic name={wait ? 'hourglass' : 'bot'} size={12} className={wait && active ? 'hourglass-flip' : undefined} />
+          {active && !wait && (
             <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
               <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
                 {/* 金色引力星轨 */}
@@ -458,6 +486,11 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
           {msg.title || t('subagentTask')}
         </span>
+        {roleBadge && (
+          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[9.5px] text-ink-soft">
+            {roleBadge.icon} {roleBadge.label}
+          </span>
+        )}
         {modelBadge && (
           <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[9.5px] text-ink-soft">
             {modelBadge}
@@ -476,19 +509,19 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </button>
       {/* 子代理过程流放大入口：与「展开」解耦（展开是就地内嵌，放大进贴底大抽屉）。
           与整行展开按钮同处头部 flex 行、互为兄弟节点。 */}
-      {transcript.length > 0 && (
+      {(transcript.length > 0 || !!taskView?.taskPrompt) && (
         <span
           role="button"
           tabIndex={0}
           aria-label={t('subagentExpand')}
           onClick={(e) => {
             e.stopPropagation();
-            setSheet(true);
+            openSheet();
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.stopPropagation();
-              setSheet(true);
+              openSheet();
             }
           }}
           className="flex shrink-0 items-center justify-center px-2 text-ink-faint active:text-ink"
@@ -508,34 +541,43 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
       {/* 展开的详情面板 */}
       <Collapsible open={open && hasDetail}>
-        {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 —— 
-            旧的 events 摘要行随之让位（同一份数据的高保真版）。 */}
-        {transcript.length > 0 ? (
+        {/* 性能指标：独立区块，不因任务书/转录存在而被隐藏。 */}
+        {stats && (
+          <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
+              {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
+              {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+              {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
+            </div>
+          </div>
+        )}
+        {/* 「任务」栏（仅没有派发任务书气泡的旧卡需要）：排在最前 —— 它是这张卡的输入，
+            不是结果。有气泡时不出此栏（同一份文本重复渲染）。 */}
+        {briefOnly && !briefInBubble && (
+          <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
+            <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentBrief')}</div>
+            <div className="max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
+              <Md text={summary!} />
+            </div>
+          </div>
+        )}
+        {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 ——
+            只有真实 transcript 存在才让旧 events 摘要行让位（任务书不算）。 */}
+        {transcript.length > 0 || taskView?.taskPrompt ? (
           <>
-            <SubagentTranscript entries={transcript} closed={!active} />
-            {/* 收卡摘要（结论，不属于过程流）：与旧版一致仅展开时可见。 */}
-            {summary && (
-              <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
-                <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                  {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
-                </div>
-                <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
-                  {summary}
-                </pre>
-              </div>
+            <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} />
+            {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
+                由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
+            {transcript.length > 0 && summary && !briefOnly && (
+              <SubagentResultSummary
+                text={summary}
+                label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+              />
             )}
           </>
-        ) : (
+        ) : null}
+        {transcript.length === 0 && (events.length > 0 || !!tail?.length || !!summary) && (
           <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
-            {/* 性能指标三维胶囊 */}
-            {stats && (
-              <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
-                {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
-                {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
-                {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
-              </div>
-            )}
-
             {/* 过程事件流 */}
             {events.length > 0 && (
               <div className="border-b border-line/60 pb-2">
@@ -572,16 +614,14 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               </pre>
             )}
 
-            {/* 结果摘要 */}
-            {summary && (
-              <div>
-                <div className="mb-1 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">
-                  {taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
-                </div>
-                <pre className="max-h-60 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-soft">
-                  {summary}
-                </pre>
-              </div>
+            {/* 结果摘要：与「有转录」分支同款（markdown + 左缘强调条）—— 该分支多为旧数据
+                （无转录 = 过程流功能之前落盘的卡），样式与语义保持一致不留两套。
+                是「任务」栏内容的卡（briefOnly）已在最前渲染，此处不再重复。 */}
+            {summary && !briefOnly && (
+              <SubagentResultSummary
+                text={summary}
+                label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+              />
             )}
           </div>
         )}
@@ -590,6 +630,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         open={sheet}
         title={msg.title || t('subagentTask')}
         entries={transcript}
+        taskId={msg.id}
+        taskPrompt={taskView?.taskPrompt}
+        taskPromptTruncated={taskView?.taskPromptTruncated}
+        summary={summary}
         closed={!active}
         onClose={() => setSheet(false)}
       />
@@ -683,6 +727,9 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   const out = msg.detail;
   const exit = msg.exitCode;
+  // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出。
+  const cmd = msg.command;
+  const expandable = !!(cmd || out);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;
@@ -694,8 +741,8 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       style={{ borderColor: active ? 'color-mix(in srgb, var(--accent) 35%, transparent)' : 'var(--line)' }}
     >
       <button
-        onClick={() => out && setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${out ? '' : 'cursor-default'}`}
+        onClick={() => expandable && setOpen(!open)}
+        className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${expandable ? '' : 'cursor-default'}`}
       >
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
           <Ic name="terminalSquare" size={13} />
@@ -724,20 +771,36 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             Ran
           </span>
         )}
-        {out && (
+        {expandable && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
             <Ic name={open ? 'chevD' : 'chevR'} size={12} />
           </span>
         )}
       </button>
-      <Collapsible open={open && !!out}>
-        <pre
-          ref={outRef}
-          className="max-h-64 overflow-auto whitespace-pre-wrap border-t px-3 py-2 font-mono text-[11.5px] leading-5"
-          style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
-        >
-          {out}
-        </pre>
+      <Collapsible open={open && expandable}>
+        {cmd && (
+          <div className="border-t px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
+            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+              Command
+            </div>
+            <pre
+              className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+              style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+            >
+              {cmd}
+            </pre>
+          </div>
+        )}
+        {out && (
+          <pre
+            ref={outRef}
+            className={`max-h-64 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-[11.5px] leading-5 ${cmd ? '' : 'border-t'}`}
+            style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+          >
+            {out}
+          </pre>
+        )}
       </Collapsible>
     </div>
   );

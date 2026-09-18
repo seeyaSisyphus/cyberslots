@@ -106,6 +106,55 @@ describe('CodexAdapter 子代理事件分流', () => {
     void adapter.dispose();
   });
 
+  it('spawn_agent 的 prompt 作为派发任务书挂上子代理卡（首帧即带）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: {
+        type: 'collabAgentToolCall',
+        id: 'c1',
+        tool: 'spawn_agent',
+        status: 'inProgress',
+        receiverThreadIds: ['sub-p1'],
+        prompt: '审查 compact 展示链：先看 compactMetadata 解析，再核对双端渲染。',
+      },
+    });
+    const card = upserts(events).find((e) => e.toolCallId === 'subagent:sub-p1');
+    expect(card?.content?.taskPrompt).toBe('审查 compact 展示链：先看 compactMetadata 解析，再核对双端渲染。');
+    expect(card?.content?.taskPromptTruncated).toBe(false);
+    expect(card?.content?.background).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('卡已被防御性开过时，任务书以增量帧补挂（不带 status）', () => {
+    const { adapter, as, events } = makeAdapter();
+    // 先由 turn/started 防御性开卡（正常时序里 SubAgentActivity 会先到）。
+    as.onNotification('turn/started', { threadId: 'sub-p2', turn: { id: 'sub-turn' } });
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c2', tool: 'spawn_agent', status: 'completed', receiverThreadIds: ['sub-p2'], prompt: '复核沙漏改动' },
+    });
+    const patch = upserts(events).find((e) => e.toolCallId === 'subagent:sub-p2' && e.content?.taskPrompt != null);
+    expect(patch?.content?.taskPrompt).toBe('复核沙漏改动');
+    // 元数据帧不二次收敛卡片状态（同 Claude 迟到报告的先例）。
+    expect(patch?.status).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('无 prompt 的 spawn 不伪造任务书字段', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c3', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-p3'] },
+    });
+    const card = upserts(events).find((e) => e.toolCallId === 'subagent:sub-p3');
+    expect(card?.content?.taskPrompt).toBeUndefined();
+    void adapter.dispose();
+  });
+
   it('子代理 turn/completed 收卡带摘要，绝不结算父 prompt 回合', () => {
     const { adapter, as, events } = makeAdapter();
     let settled = false;
@@ -610,6 +659,108 @@ describe('CodexAdapter 后台子代理挂起账本（降级收账）', () => {
       ['terminated', 0],
       ['started', 1],
     ]);
+    void adapter.dispose();
+  });
+});
+
+describe('codex 命令卡标题清洗（主时间线与子代理卡内同口径）', () => {
+  it('主时间线 commandExecution：标题为命令体首行', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: {
+        type: 'commandExecution',
+        id: 'cmd-1',
+        status: 'inProgress',
+        command: '"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe" -Command \'rg -n "已压缩上下文" src\'',
+      },
+    });
+    const card = upserts(events).find((e) => e.toolCallId === 'cmd-1');
+    expect(card?.title).toBe('rg -n "已压缩上下文" src');
+    // 原始命令行另存 content.command（标题只做展示清洗，展开区仍能查到原文）。
+    expect(card?.content?.command).toBe('"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe" -Command \'rg -n "已压缩上下文" src\'');
+    void adapter.dispose();
+  });
+
+  it('主时间线多行命令：started/completed 两帧都剥壳且保留全部行（防误用 label 只剩首行）', () => {
+    const { adapter, as, events } = makeAdapter();
+    const pwsh = '"C:\\Program Files\\PowerShell\\7\\pwsh.exe"';
+    const multi = `${pwsh} -Command '$a=1\nWrite-Output $a'`;
+    for (const method of ['item/started', 'item/completed']) {
+      as.onNotification(method, {
+        threadId: 'thread-parent',
+        turnId: 't1',
+        item: { type: 'commandExecution', id: 'cmd-multi', status: method === 'item/started' ? 'inProgress' : 'completed', command: multi, aggregatedOutput: 'ok' },
+      });
+    }
+    const frames = upserts(events).filter((e) => e.toolCallId === 'cmd-multi');
+    expect(frames.length).toBeGreaterThanOrEqual(2);
+    for (const f of frames) {
+      expect(f.title).toContain('Write-Output $a'); // 多行脚本的后续行不丢
+      expect(f.title?.startsWith('$a=1')).toBe(true); // 剥壳后首行即命令体（不再是 pwsh 路径）
+      expect(f.title ?? '').not.toContain('pwsh.exe');
+    }
+    void adapter.dispose();
+  });
+
+  it('command 缺失的完成帧不带该键（不擦除首帧原文，C1 回归）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'commandExecution', id: 'cmd-c1', status: 'inProgress', command: 'echo hi' },
+    });
+    as.onNotification('item/completed', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'commandExecution', id: 'cmd-c1', status: 'completed', aggregatedOutput: 'hi' },
+    });
+    const frames = upserts(events).filter((e) => e.toolCallId === 'cmd-c1');
+    expect(frames[0]?.content?.command).toBe('echo hi');
+    // 完成帧**不带 command 键**（而非显式 undefined）—— 渲染层 {...prev,...next} 合并
+    // 才能保住首帧原文；显式 undefined 会把它擦掉。
+    expect(frames.at(-1)?.content && 'command' in frames.at(-1)!.content!).toBe(false);
+    expect(frames.at(-1)?.content?.text).toBe('hi');
+    void adapter.dispose();
+  });
+
+  it('子代理进度行/过程流条目恒单行（未包装多行脚本只取首行，原文留在 input）', () => {
+    // m3 回归：进度行与行标签是单行展示位，未包装多行脚本不得把换行带进去（原始命令行
+    // 全文仍完整保留在过程流条目的 input 明细里）。
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'sub-1',
+      turnId: 't1',
+      item: { type: 'commandExecution', id: 'cmd-ml', status: 'inProgress', command: 'echo one\necho two' },
+    });
+    const ups = upserts(events).filter((e) => e.toolCallId === 'subagent:sub-1');
+    const entry = ups.flatMap((e) => e.content?.progress?.transcript ?? []).find((t) => t.kind === 'tool_call');
+    expect(entry?.text).toBe('echo one');
+    expect(entry?.input).toContain('echo two'); // 原文不丢
+    expect(ups.some((e) => e.content?.progress?.line?.includes('echo one'))).toBe(true);
+    expect(ups.every((e) => !(e.content?.progress?.line ?? '').includes('\n'))).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('子代理卡内过程流行同口径（行标签与进度行都剥包装）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('item/started', {
+      threadId: 'sub-1',
+      turnId: 't1',
+      item: {
+        type: 'commandExecution',
+        id: 'cmd-2',
+        status: 'inProgress',
+        command: '"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe" -NoProfile -Command \'npx vitest run src/main/x.test.ts\'',
+      },
+    });
+    const ups = upserts(events).filter((e) => e.toolCallId === 'subagent:sub-1');
+    const entry = ups.flatMap((e) => e.content?.progress?.transcript ?? []).find((t) => t.kind === 'tool_call');
+    expect(entry?.text).toBe('npx vitest run src/main/x.test.ts');
+    expect(ups.some((e) => e.content?.progress?.line?.includes('npx vitest run src/main/x.test.ts'))).toBe(true);
+    // 原始命令行仍完整保留在 input 明细里（不丢证据）。
+    expect(entry?.input).toContain('pwsh.exe');
     void adapter.dispose();
   });
 });

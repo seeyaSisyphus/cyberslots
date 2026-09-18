@@ -34,6 +34,8 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { shellCommandTitle } from '@shared/shellCommand';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
@@ -577,15 +579,35 @@ export class KimiAdapter implements EngineAdapter {
         // 额外投射的 'plan' 面板双显（acp-adapter 对 TodoList 两张都发）。
         const rawInput = u.rawInput as Record<string, unknown> | undefined;
         const isTodoList = Array.isArray(rawInput?.todos) || /todo list/i.test(String(u.title ?? ''));
+        // 子代理任务书：ACP wire 上的 rawInput.prompt 就是引擎真实派发入参
+        //（KAP 的 agent_call display.prompt 是另一条通道，取值口径统一走
+        // captureTaskPrompt）。rawInput 有两条到达路径（tool_call 首帧 /
+        // tool_call_update 升级补投）—— 缺字段时不产字段，渲染层浅合并保活。
+        const content = mapToolContent(u.content);
+        // 命中子代理派发入参形态 → 升级为 task 工具卡（toolKind='task'），
+        // 否则手机端投影 isTask 不成立，捕获的任务书到不了 TaskCard。
+        const isSubagentTask = !isTodoList && isSubagentDispatchInput(rawInput);
+        const captured = isSubagentTask ? captureTaskPrompt(rawInput!.prompt) : undefined;
+        // 类别徽标数据源：rawInput.subagent_type 此前只作派发形态判定即弃，
+        // 此处随任务书一起落进卡内容（后续 update 常缺 rawInput，渲染层浅合并保活）。
+        const agentType = isSubagentTask && typeof rawInput!.subagent_type === 'string' ? rawInput!.subagent_type.trim() : '';
+        let outContent = captured ? { ...(content ?? {}), ...captured } : content;
+        if (agentType) outContent = { ...(outContent ?? {}), subagent: { ...(outContent?.subagent ?? {}), agentType } };
         this.emit({
           type: 'tool.upsert',
           turnId,
           toolCallId,
-          title: u.title == null ? undefined : String(u.title),
-          toolKind: u.kind == null ? undefined : String(u.kind),
+          // 引擎 title 就是命令行（Windows 上包着 shell 包装）——过展示标签清洗，
+          // 否则卡面被同一段前缀吃满截断宽度（@shared/shellCommand）。
+          title: u.title == null ? undefined : shellCommandTitle(String(u.title), { cwd: this.opts.cwd }),
+          toolKind: isSubagentTask ? 'task' : u.kind == null ? undefined : String(u.kind),
           toolName: isTodoList ? 'TodoList' : undefined,
           status: u.status == null ? undefined : (String(u.status) as ToolCallStatus),
-          content: mapToolContent(u.content),
+          // 命令卡：原始命令行（= 引擎 title）留给展开区，卡面 title 已清洗成展示标签。
+          content:
+            !isSubagentTask && !isTodoList && String(u.kind ?? '') === 'execute' && u.title != null
+              ? { ...(outContent ?? {}), command: String(u.title) }
+              : outContent,
           locations: mapLocations(u.locations),
         });
         return;
@@ -818,6 +840,23 @@ function mapLocations(raw: unknown): string[] | undefined {
     .map((l) => String(l.path ?? ''))
     .filter(Boolean);
   return paths.length > 0 ? paths : undefined;
+}
+
+/**
+ * 子代理派发入参形态判定（ACP 降级通道）。ACP wire 不带可靠工具名，只能按
+ * 入参形态识别 —— claude-code 系 Task/Agent 工具为
+ * `{ description, prompt, subagent_type? , run_in_background? }`。
+ * 只认「prompt 是字符串」**且**「同时具备派发语义字段」，杜绝把别的工具恰好
+ * 同名的 prompt 参数当成任务书（Bash 的 run_in_background 单独命中不了，
+ * 它没有 prompt）。
+ */
+function isSubagentDispatchInput(rawInput: Record<string, unknown> | undefined): boolean {
+  if (!rawInput || typeof rawInput.prompt !== 'string') return false;
+  return (
+    typeof rawInput.subagent_type === 'string' ||
+    typeof rawInput.description === 'string' ||
+    rawInput.run_in_background === true
+  );
 }
 
 function mapPlanEntries(raw: unknown): PlanEntry[] | undefined {

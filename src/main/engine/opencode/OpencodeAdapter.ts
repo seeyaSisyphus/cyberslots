@@ -36,7 +36,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
+import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { L } from '../../i18n';
 import { inlineImageMime, isTextLikePath } from '../attachments';
@@ -1464,6 +1464,16 @@ export class OpencodeAdapter implements EngineAdapter {
           content.text = desc
             ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
             : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done');
+        }
+        // task 工具的真实任务书 = 派发入参 input.prompt（opencode task 工具入参
+        // 实测形态 {description, prompt, subagent_type}）。回执卡也带 —— 回执
+        // 文案只交代去向，任务书才是「派发了什么」的权威。
+        if (tool.toLowerCase() === 'task') {
+          const captured = captureTaskPrompt(input.prompt);
+          if (captured) content = { ...(content ?? {}), ...captured };
+          // 类别徽标数据源：input.subagent_type（回执卡同样可带，形态同上）。
+          const agentType = typeof input.subagent_type === 'string' ? input.subagent_type.trim() : '';
+          if (agentType) content = { ...(content ?? {}), subagent: { ...(content?.subagent ?? {}), agentType } };
         }
         // 前台 task 终态 = 子会话也跑完了：过程流已收全，此刻释放子会话订阅
         //（/event 是 directory 级全流，长期挂着的子订阅只会浪费分发）。

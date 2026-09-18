@@ -62,6 +62,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { shellCommandTitle } from '@shared/shellCommand';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
 import { fillEditCounts } from '../editCounts';
 import { L } from '../../i18n';
@@ -1154,7 +1155,10 @@ export class OmpAdapter implements EngineAdapter {
           this.fanoutUpdate(turnId, fanout, content, mapStatus(String(u.status ?? 'in_progress')) as ToolCallStatus, taskModelEntries(u));
           return;
         }
-        let title = u.title == null ? undefined : String(u.title);
+        // 引擎给的 title 直接就是命令行（Windows 上包着 `"…\pwsh.exe" -Command …`，
+        // 部分还带引擎自加的 `cd <cwd>;` 前缀）——过一遍展示标签清洗，否则卡面标题
+        // 被同一段前缀吃满截断宽度、行与行无法分辨（@shared/shellCommand）。
+        let title = u.title == null ? undefined : shellCommandTitle(String(u.title), { cwd: this.opts.cwd });
         if (isTask && typeof rawIn?.name === 'string' && rawIn.name && (!title || title === 'task')) {
           title = rawIn.name; // 单发：实例名且标题无信息时用实例名
         }
@@ -1200,8 +1204,12 @@ export class OmpAdapter implements EngineAdapter {
           // 保活首帧值）。fanout 不走这里（上方已按槽位拆卡）。
           const captured = captureTaskPrompt(rawIn?.task);
           if (captured) outContent = { ...(outContent ?? {}), ...captured };
+          // 类别徽标数据源：rawInput.agent = 角色/槽位名（scout/task/…），后续
+          // update 常缺 rawInput，靠渲染层浅合并保活首帧值。
+          const agentType = typeof rawIn?.agent === 'string' ? rawIn.agent.trim() : '';
+          if (agentType) outContent = { ...(outContent ?? {}), subagent: { ...(outContent?.subagent ?? {}), agentType } };
           const m = taskModelEntries(u)[0]?.model;
-          if (m) outContent = { ...(outContent ?? {}), subagent: { model: m } };
+          if (m) outContent = { ...(outContent ?? {}), subagent: { ...(outContent?.subagent ?? {}), model: m } };
         }
         this.emit({
           type: 'tool.upsert',
@@ -1211,7 +1219,11 @@ export class OmpAdapter implements EngineAdapter {
           toolKind: u.kind == null ? undefined : String(u.kind),
           toolName,
           status,
-          content: outContent,
+          // 命令卡：原始命令行（= 引擎 title）留给展开区，卡面 title 已清洗成展示标签。
+          content:
+            !isTask && String(u.kind ?? '') === 'execute' && u.title != null
+              ? { ...(outContent ?? {}), command: String(u.title) }
+              : outContent,
           locations: mapLocations(u.locations),
         });
         return;
