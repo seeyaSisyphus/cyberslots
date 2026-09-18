@@ -206,3 +206,7 @@ const lineColor = 'color-mix(in srgb, var(--ink) 11%, transparent)';
 - **类型检查**：
   - `npx tsc --noEmit -p mobile/tsconfig.json` 零错误通过；
   - 根目录 `npm run typecheck`（Node + Web 双配置 + AST 静态 hooks-guard 扫描）零错误通过。
+
+---
+
+> **后续演进**：关于中间层会话被归档后子会话层级塌陷的根治与全量宇宙装配，详见 [4.235 移动端归档中间层会话树层级塌陷根治 · 会话全量宇宙装配与归档投影乐观对齐](04-235-mobile-session-tree-archive-universe-and-hierarchy-parity.md)。

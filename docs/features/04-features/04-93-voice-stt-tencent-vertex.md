@@ -116,21 +116,55 @@
 - **单手操作区录音按钮双层雷达波纹（Radar Ripple）**：
   - 录音激活态按钮挂载 `.voice-recording-active`，背后向外持续扩散出两层柔和同心半透明雷达波纹（`@keyframes voice-ripple-1/2`），显著提升单手操作区收音状态感知。
 
+### ⑩ 移动端语音输入文字偶发丢失排查与两段式异步冲刷结算状态机（Graceful Flush Window · 客户端 stop 跨会话定时器生命周期看门狗 · 句尾冲刷不丢 · interim 自动提升防吞句 · 迟到 final 去重 · 同步结算落框 · AGENTS.md 契约 167）
+
+- **业务背景与痛点根因**：
+  用户在移动端 PWA 频繁使用语音输入（主会话、分支 Sidechat、定时任务 CronSheet、赛马发令 RaceFireSheet）录入长段提示词时反馈偶发丢字：整段录音说完点击停止后输入框依然为空，或者最后一截长句被腰斩丢失。排查确认三个时序与生命周期机制缺陷，属于**移动端语音识别异步收尾冲刷与两段式结算状态机的功能设计遗漏与架构收口**：
+  1. **跨会话定时器看门狗缺失（主嫌疑）**：`STTClient.stop()` 内部挂载了 600ms 定时器用于接收服务端最终回包，但该定时器未保存引用、也未受生命周期注销管理。若用户在停止录音后 600ms 内再次点击麦克风说话（极高频的连续交互），上一轮遗留的定时器会在**新录音会话中段**静默触发 `cleanup()`，强行掐断新的 WebSocket 并关闭麦克风采集，且不抛出任何错误回调；此时 UI 浮层依然显示倾听中、按钮依然是红色方块，但底层采集和识别已被杀死，用户说完点击停止时 refs 为空，整段文字彻底丢失；
+  2. **收尾时序倒错丢句尾**：旧版 `finishVoiceInput` 在停止录音的第一步就无条件递增 `sttEpochRef` 纪元，随后才向云端发送 end 帧；云端收到 end 帧后回冲的最后一截稳态识别结果（往往是句尾关键短语或结论）到达时全部撞上纪元守卫（`epoch !== sttEpochRef.current`）被当场丢弃；
+  3. **interim 分句覆盖吞句**：云端 ASR 协议的 `onInterim` 是当前分句的「全量替换」语义，未定稿文本只能依赖 `slice_type=2`（final）转入累计；若某分句的 final 帧因网络抖动迟到或丢失，新分句（`slice_type=0`）开始时会直接将旧分句的 interim 覆盖抹除，导致前一句话在浮层与 refs 中凭空消失；
+  4. **两段式收尾架构缺失**：各调用端将「停止录音推流」与「结算落框」强行焊死为一个同步操作，无法在异步冲刷期间继续接纳迟到尾包，且缺少关键动作（发送、提交、切分支、快速重开）时的强一致同步结算通道。
+
+- **核心落地设计**：
+  1. **STTClient 定时器看门狗与收尾信号（`mobile/src/services/stt/STTClient.ts`）**：
+     - 维护 `stopTimer` 与 `stopFlushPending` 状态，在 `cleanup()` 与 `start()` 时主动调用 `clearTimeout(this.stopTimer)`，确保旧会话定时器绝不跨界杀死新录音；
+     - 新增 `onStopped?: () => void` 回调接口：在收到 final=1、连接关闭或 600ms 兜底超时（任一路径先到即触发且只派发一次）时发出收尾冲刷完成信号；
+     - `onInterim` 签名透传 `slice_type` 参数，且在 `slice_type === 0` 即使文本为空时也正常派发，便于上层捕获分句切换边界。
+  2. **四端同构两段式收尾状态机（`SessionPage` / `SideChatOverlay` / `CronSheet` / `RaceFireSheet`）**：
+     - **两段式解耦**：拆分为 `finishVoiceInput` 与 `completeVoiceFinish` 两层；
+     - **冲刷窗口期（Graceful Flush Window）**：点击停止录音时仅触发 `finishVoiceInput`，停止麦克风推流并开启最长 600ms 冲刷窗口，**不递增 epoch**，浮层维持展示并继续吸纳服务端回冲的句尾稳态结果，冲刷结束收到 `onStopped` 自动落框（冲刷期内再点红按钮立即落框）；
+     - **同步安全结算（`completeVoiceFinish`）**：关键操作（点击发送按钮、表单提交保存、切会话、切分支、关抽屉、组件卸载、或快速重新点麦克风开启新一轮录音）时，前置调用 `completeVoiceFinish`，强行注销旧纪元、停止采集、提取全部累积文本经 `spliceVoiceText` 一次性回填光标落框，杜绝任何路径文字丢失。
+  3. **分句 interim 自动提升与迟到 final 归一化去重（`sttInsert.ts` 与各组件）**：
+     - **分句提升防吞句**：新分句开始（`slice_type === 0`）时，若上一分句 interim 未收到 final 结算，自动将其提升转入累计稳态（`sttFinalTextRef`），防止新分句将未决文本直接覆盖；
+     - **迟到 final 归一化去重（`sentenceDedupeKey`）**：去除文本首尾两端的空白符与常见中英文句读标点（`。，！？；：、,.!?;:'"“”‘’…—~·`），服务端迟到的 final 帧若与已提升的稳态内容同义，去重后平滑吸收，避免产生双份重复文字；且结算时不再误清当前分句的 interim。
+  4. **研发契约固化（`AGENTS.md` 契约 167）**：
+     - 严格约束 `STTClient.stop()` 内部定时器清理责任，规范移动端全场景语音输入停止收尾必须遵循「异步冲刷窗口 + 关键动作同步结算」两段式状态机。
 ---
 ## 验证
 
-1. **单元测试验证**：
-   - 运行 STT 专用单测：`npx vitest run src/main/stt/stt.test.ts`（5 个用例全部 PASS，覆盖 HMAC-SHA1 签名算法、参数排序、AppId 必填校验、VoiceId 生成与 URL 组装）；
-   - 运行移动端光标插入与端到端单测：`npx vitest run mobile/src/services/stt/sttInsert.test.ts mobile/src/pages/SessionPage.voice.test.tsx`（14 个用例全部 PASS，覆盖光标位置插入、选区精准替换、中英文防粘连空格、放大框录音及防打扰回显）；
+1. **单元测试与端到端回归验证**：
+   - 运行 STT 核心与生命周期单测：`npx vitest run src/main/stt/stt.test.ts mobile/src/services/stt/STTClient.test.ts`（10 个用例全部 PASS，新增测试覆盖：快速重开不被旧定时器杀死、冲刷期 final 照常接收、final=1 与 600ms 超时两路触发 onStopped、slice_type=0 派发、空操作 stop 防御）；
+   - 运行移动端光标插入与端到端单测：`npx vitest run mobile/src/services/stt/sttInsert.test.ts mobile/src/pages/SessionPage.voice.test.tsx`（18 个用例全部 PASS，新增 4 项时序回归用例：冲刷窗口句尾不丢、分句 interim 自动提升防覆盖、迟到 final 标点去重、冲刷期立即重开互不丢失）；
    - 运行定时任务与赛马发令语音单测：`npx vitest run mobile/src/components/CronSheet.voice.test.tsx mobile/src/components/RaceFireSheet.voice.test.tsx`（4 个用例全部 PASS，覆盖 Prompt 语音录音、直接提交自动收录文本与提交参数对账）；
-   - 运行全量单元测试：全套零失败。
+   - 运行移动端全量单元测试：120 个测试套件 555 项用例 100% 绿灯全绿。
 2. **TypeScript 类型检查与生产构建**：
-   - 桌面端双配置：`npm run typecheck`（node + web + hooks-guard）零错误通过；
-   - 移动端类型检查：`npx tsc --noEmit -p mobile/tsconfig.json` 零错误通过；
+   - 桌面端双配置：`npm run typecheck`（node + web + 162 个 hooks-guard 静态守卫）零错误通过；
+   - 移动端类型检查：`cd mobile && npx tsc --noEmit -p tsconfig.json` 零错误通过；
    - 移动端生产编译打包：`cd mobile && npm run build`（Vite 生产构建成功，所有 PWA 图标与 Splash 资源生成完备）。
 
 ## 改动文件清单
 
+- `mobile/src/services/stt/STTClient.ts`（定时器生命周期看门狗、stopFlushPending 状态、onStopped 回调与 slice_type 透传）
+- `mobile/src/services/stt/sttInsert.ts`（`sentenceDedupeKey` 分句句读与空白归一化判重纯函数）
+- `mobile/src/pages/SessionPage.tsx`（会话主输入框两段式收尾状态机、Graceful Flush Window、快速重开与发送同步结算）
+- `mobile/src/components/SideChatOverlay.tsx`（分支 Sidechat 迷你输入框同构两段式收尾、发送与切分支同步结算）
+- `mobile/src/components/CronSheet.tsx`（定时任务 Prompt 输入框同构两段式收尾、保存与取消安全同步结算）
+- `mobile/src/components/RaceFireSheet.tsx`（赛马发令 Prompt 输入框同构两段式收尾、直接发令与关闭安全同步结算）
+- `mobile/src/services/stt/STTClient.test.ts`（新增 STTClient 生命周期、定时器回收、分片与冲刷测试套件）
+- `mobile/src/pages/SessionPage.voice.test.tsx`（mock onStopped 触发，新增冲刷句尾不丢、interim 提升、迟到去重与连续重开 4 项回归用例）
+- `mobile/src/components/CronSheet.voice.test.tsx`（mock onStopped 同步派发回归测试维护）
+- `mobile/src/components/RaceFireSheet.voice.test.tsx`（mock onStopped 同步派发回归测试维护）
+- `AGENTS.md`（沉淀契约 167 移动端语音识别异步收尾冲刷与两段式结算契约，更新规范 28）
 - `src/main/stt/tencent/TencentAsrAuth.ts`（腾讯云 ASR 鉴权、AppId 必填强校验与预签名生成）
 - `src/main/stt/stt.test.ts`（STT 鉴权与签名单元测试套件）
 - `src/main/remote/rpcHandler.ts`（`stt.getTencentSignedUrl` 远程 RPC 路由与日志记录，中继与 Vertex RPC 清理）
@@ -138,18 +172,13 @@
 - `src/renderer/src/components/SettingsVoice.tsx`（桌面端独立语音设置子页面，AppId 必填标星）
 - `src/renderer/src/components/SettingsView.tsx`（设置页工具分组挂载 `tool-voice`）
 - `mobile/src/services/stt/AudioCapture.ts`（移动端 16kHz PCM 麦克风采集）
-- `mobile/src/services/stt/STTClient.ts`（移动端 STT 直连协调器、code=0 首帧推流时序与错误码透传）
 - `mobile/src/components/ErrorBoundary.tsx`（移动端 React 错误边界组件）
 - `mobile/src/components/VoiceInputOverlay.tsx`（移动端转写灵动微抽屉、高斯拟物声浪、静音微波呼吸与流光跳字）
-- `mobile/src/pages/SessionPage.tsx`（输入框上方附着挂载、随高度自然升降、录音按钮双层雷达波纹）
 - `mobile/src/styles/index.css`（语音抽屉入场、声浪微波、金色光标与雷达波纹关键帧动画）
 - `mobile/src/pages/SettingsPage.tsx`（移动端设置页语音配置收敛）
 - `mobile/src/store/remoteStore.ts`（移除 sttMode 路由持久化残留）
 - `mobile/src/main.tsx`（错误边界挂载与全局错误监听）
-- `mobile/src/services/stt/sttInsert.ts`（移动端语音输入光标定位与选区智能切片算法）
 - `mobile/src/services/stt/sttInsert.test.ts`（光标插入算法 9 项全覆盖单元测试）
-- `mobile/src/components/SideChatOverlay.tsx`（分支侧聊输入框光标追踪与位置插入支持）
-- `mobile/src/pages/SessionPage.voice.test.tsx`（移动端语音交互回归与光标插入/选区替换单测）
 - `docs/features/04-features/04-93-voice-stt-tencent-vertex.md`（本功能详解文档）
 - `docs/features/04-features/README.md`（模块总表 4.93 标题对齐）
 - `docs/features/index.md`（总指引更新）

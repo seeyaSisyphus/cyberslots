@@ -84,6 +84,9 @@ const scheduleBlindProbe = (): void => {
 - **会话流垫高（`KeyboardInsetSpacer`）**：插在 `SessionPage` 输入区下方，按返回值设置高度，并挂载 `keyboard-inset-in` 平滑过渡动效，使输入框与上方消息流整体腾空于键盘之上；
 - **贴底抽屉抬升（`Sheet`）**：全应用各二级抽屉将返回值叠加至 `marginBottom`，保证弹层内部的文本框、表单项与操作大按钮绝不被键盘遮挡。
 
+### 3.5 沉浸式边到边（Edge-to-Edge）扩展与动效同频
+针对现代 Android 边到边沉浸式窗口下视口既不压缩布局也不缩小可视视口的极特殊场景，系统进一步演进引入 `VirtualKeyboard API` 主动接管与 `data-kb-takeover` 逐帧动效同频机制，详见演进文档 [04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md](04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md)。
+
 ---
 
 ## 4. 关键改动文件清单

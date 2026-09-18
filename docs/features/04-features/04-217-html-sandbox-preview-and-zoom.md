@@ -1,8 +1,8 @@
 # 4.217 聊天 HTML 代码块沙箱实时预览与全屏放大查看（双端双载体同策 · 文档/片段/非 HTML 三态分类 · 流式期作者脚本禁执行 · 手势画布与交互双模 · 长文档顶边对齐与原生滚动收口）
 
-> 对应源码：`src/shared/htmlPreview.ts`、`src/shared/zoomPan.ts`、`src/main/preview/PreviewProtocol.ts`、`src/main/index.ts`、`src/main/ipc.ts`、`src/preload/index.ts`、`src/shared/ipc.ts`、`src/renderer/index.html`、`src/renderer/src/components/MdHtmlPreview.tsx`、`src/renderer/src/components/HtmlPreviewZoom.tsx`、`src/renderer/src/components/MdCodeBlock.tsx`、`src/renderer/src/mdFence.tsx`、`src/renderer/src/styles/index.css`、`mobile/src/components/MdHtmlPreview.tsx`、`mobile/src/components/HtmlPreviewZoom.tsx`、`mobile/src/components/htmlPreviewSandbox.ts`、`mobile/src/components/MdCodeBlock.tsx`、`src/main/config/settings.ts`、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/components/SettingsView.tsx`、`mobile/src/pages/SettingsPage.tsx`
+> 对应源码：`src/shared/htmlPreview.ts`、`src/shared/zoomPan.ts`、`src/shared/appScrollbar.ts`、`src/main/preview/PreviewProtocol.ts`、`src/main/index.ts`、`src/main/ipc.ts`、`src/preload/index.ts`、`src/shared/ipc.ts`、`src/renderer/index.html`、`src/renderer/src/components/MdHtmlPreview.tsx`、`src/renderer/src/components/HtmlPreviewZoom.tsx`、`src/renderer/src/components/MdCodeBlock.tsx`、`src/renderer/src/mdFence.tsx`、`src/renderer/src/styles/index.css`、`mobile/src/components/MdHtmlPreview.tsx`、`mobile/src/components/HtmlPreviewZoom.tsx`、`mobile/src/components/htmlPreviewSandbox.ts`、`mobile/src/components/MdCodeBlock.tsx`、`src/main/config/settings.ts`、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`、`src/renderer/src/components/SettingsView.tsx`、`mobile/src/pages/SettingsPage.tsx`
 >
-> 对应测试：`src/shared/htmlPreview.test.ts`（33）、`src/shared/zoomPan.test.ts`（38）、`src/main/preview/PreviewProtocol.test.ts`（21）、`src/renderer/src/components/MdHtmlPreview.test.tsx`（18）、`src/renderer/src/components/HtmlPreviewZoom.test.tsx`（19）、`mobile/src/components/MdHtmlPreview.test.tsx`（16）、`mobile/src/components/HtmlPreviewZoom.test.tsx`（19）、`src/main/remote/settingsProjection.test.ts`（12）、`src/main/remote/rpcHandler.settingsPatch.test.ts`（4）
+> 对应测试：`src/shared/htmlPreview.test.ts`（36，含应用滚动条注入回归）、`src/shared/zoomPan.test.ts`（38）、`src/main/preview/PreviewProtocol.test.ts`（21）、`src/renderer/src/components/MdHtmlPreview.test.tsx`（18）、`src/renderer/src/components/HtmlPreviewZoom.test.tsx`（19）、`mobile/src/components/MdHtmlPreview.test.tsx`（16）、`mobile/src/components/HtmlPreviewZoom.test.tsx`（19）、`src/main/remote/settingsProjection.test.ts`（12）、`src/main/remote/rpcHandler.settingsPatch.test.ts`（4）
 
 ---
 
@@ -52,6 +52,7 @@
 - iframe 恒 `sandbox="allow-scripts"`，**永不加 `allow-same-origin` / popups / forms / modals / downloads / top-navigation**；`referrerPolicy="no-referrer"`、`allow=""`。
 - 帧内**不注入任何主进程桥**（实测：预览帧内 `window.cyberslots` 为 undefined、`parent.document` 抛 SecurityError、`localStorage` 抛 SecurityError）。
 - 量高 runtime 与父层约定：只上报 `{source:'cs-preview', type: ready|height|error}`，父层必须双闸校验（`event.source === iframe.contentWindow` + `data.source === 'cs-preview'`）后才采信，除量高外不接受任何回传语义。
+- **跨文档滚动条同源注入（契约 153）**：沙箱内部通过 `buildPreviewDocument` 在作者样式之前注入 `@shared/appScrollbar` 样式表与取色探针（4px 极细胶囊 + 透明轨道 + 自动拾取 `--cs-scrollbar-ink`），既保证沙箱内部滚动条与应用全局视觉同构，又保留作者自定义 `::-webkit-scrollbar` 的优先覆盖权，且跨文档不继承。
 
 ---
 
@@ -90,4 +91,4 @@
 
 - 设置（双端设置页可见、桌面 SSOT 投影到手机）：`settings.htmlPreviewEnabled`（默认 `true`，总开关）与 `settings.htmlPreviewExternalResources`（默认 `false`，预览默认是否允许外部资源）；链路落点为 `src/shared/types.ts`、`src/main/config/settings.ts`（DEFAULTS + migrate 收敛）、`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts`（PublicSettings 双副本）、`src/main/remote/settingsProjection.ts`、`src/main/remote/rpcHandler.ts`（布尔白名单，非法值静默忽略）。
 - 图标按钮全部无文字（`title` + `aria-label`）：预览 ⇄ 源码（Eye / Code2）、刷新、外部资源、在浏览器打开、保存/分享、放大；文案 27 个 key 双端同集（桌面 `transcript.ts` / `settings.ts`，手机 `zh.ts` / `en.ts` / `types.ts`）。
-- 验证：本功能 **9 个测试文件 / 180 例全绿**（判定器 33 · 手势数学 38 · 协议与台账 21 · 桌面卡 18 + 放大 19 · 手机卡 16 + 放大 19 · 设置投影 12 + RPC 校验 4）；`npm run typecheck`（node + web，含 `hooks-guard` / `check-reuse`）0 错、`mobile tsc` 0 错、全量 `npx vitest run` 通过；Electron 真实主进程 E2E（协议 + 响应头 CSP + 子帧导航闸）与真实 Chromium 探针（srcdoc 沙箱语义、画布符号语义）通过；手机端对「y 取反 / 交互 iframe 撑回整页 / 忽略已拖动标记」做过**变异验证**，三种反向改动均立刻让对应用例变红。
+- 验证：本功能 **9 个测试文件 / 183 例全绿**（判定器 36（含 3 项滚动条注入回归） · 手势数学 38 · 协议与台账 21 · 桌面卡 18 + 放大 19 · 手机卡 16 + 放大 19 · 设置投影 12 + RPC 校验 4）；`npm run typecheck`（node + web，含 `hooks-guard` / `check-reuse`）0 错、`mobile tsc` 0 错、全量 `npx vitest run` 通过；Electron 真实主进程 E2E（协议 + 响应头 CSP + 子帧导航闸）与真实 Chromium 探针（srcdoc 沙箱语义、画布符号语义）通过；手机端对「y 取反 / 交互 iframe 撑回整页 / 忽略已拖动标记」做过**变异验证**，三种反向改动均立刻让对应用例变红。

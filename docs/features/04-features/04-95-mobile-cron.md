@@ -214,5 +214,12 @@
 - **表单单选收口应用内抽屉**：切换引擎（`cronSelectEngine`）、模型选择（`cronFieldModel`）、思考深度（`cronFieldEffort`）、运行位置（`targetMode`）与一次性任务执行后去向（`onceAfter`）全面由原生 `<select>` 升级为应用内 `MobileSelect` / `SelectSheet`；
 - **二次确认接入 ConfirmDialog**：任务列表「立即运行」与「删除任务」（带级联运行中提醒）二次确认彻底废除浏览器原生 `window.confirm()`，统一由应用内居中毛玻璃 `ConfirmDialog` 接管，接入 `useBackIntercept` 物理返回键拦截与 `busy` 防误触。
 ---
+## 移动端自动化任务体系正名「自动任务 / Automations」（2026-09-17 演进追加，详见 [§4.236 独立文档](04-236-automations-module-renaming-and-visibility-parity.md)）
+
+- **全量用户可见文案正名**：移动端全面对齐桌面端正名决策，首页「更多」管理菜单项、贴底抽屉顶栏（`cronTitle`）、新建自动任务入口（`createCron`）、删除确认提示、中断恢复卡（`cronInterruptedTitle`）、去向把关抽屉（`cronRailTitle`/`cronRailSheetTitle`）以及系统推送权限说明全量升级为「自动任务 / Automations」；
+- **底栏 Tab 规范保持**：移动端底栏 Tab 名称维持精炼的 `Crons`，严格恪守四 Tab 黄金等分与字符均衡排版规范；
+- **测试与断言全量对齐**：更新 `mobile/src/components/CronRail.test.tsx`、`CronSheet.multi.test.tsx` 及 `HomeMoreMenu.test.tsx` 断言，移动端全量测试 100% 绿灯通过。
+---
+
 
 > [← 返回总览](../index.md)

@@ -137,6 +137,30 @@
   - 当用户主动向上划动翻看历史（距底 $>40\text{px}$）时，立即解除自动贴底标记（`userScrolledUp = true`），防止用户阅读历史时被新消息强拽回视口底部；
   - 用户重新滑回底部（$\le 40\text{px}$）时，自动恢复贴底跟随，兼顾实时监控与历史阅读。
 
+
+### 5. 移动端赛马产物审阅四态状态机与本地摘要降级重试闭环（`RaceArtifactSheet.tsx` / `RacePage.tsx`，2026-09-17 收口，契约 181）
+
+- **暂无内容误导与痛点根因**：
+  - 用户在移动端赛马完赛或审计阶段点击查看「审计报告」时反馈：页面直接呈现「暂无内容」（Empty State），误以为审计员未生成任何报告；
+  - **根因深度排查**：
+    1. **二态判定逻辑缺陷**：旧版仅依赖 `text ? <正文> : <暂无内容>`，当 `fetchArtifact` 遭遇网络错误返回 `false` 时，`text` 保持 `undefined` 被粗暴判定为「暂无内容」；空正文（`text === ''`）更是导致永久转圈；
+    2. **本地摘要被丢弃**：移动端本地 `race.audit` 快照已具备结构化结论（`passed` 与 `issues` 列表），但拉取正文失败后全部丢失，未向用户展示任何已知信息；
+    3. **重试通道缺失与竞态穿透**：无任何失败重试按钮；且缺少请求序号守卫，快速切角色或多次点击重试时旧请求响应会覆盖新结果。
+- **严谨四态状态机与请求序号守卫（`RaceArtifactSheet.tsx`）**：
+  - 重构状态机，精准分流四态：
+    1. **正文展示态（text 有值）**：正常 Markdown 排版渲染全文；
+    2. **加载失败态（failed && !cachedText）**：
+       - 若持有 `fallbackText`（本地摘要）：立即展示本地摘要 Markdown，并在顶部挂载纤细提示条「正文加载失败，当前显示摘要」及行内「重试」按钮；
+       - 若无摘要：居中展示 `CircleAlert` 错误图标、「加载失败」提示与全宽「重试」主按钮；
+       - 若此前已有 `cachedText`：在后台刷新失败时保留既有正文，不回退白屏；
+    3. **真正空态（loaded && !failed && !text）**：仅在接口明确返回空内容且本地无摘要时展示「暂无内容」；
+    4. **加载中态（!loaded && !failed）**：居中渲染 14px `BrandSpinner` 脉冲动效。
+  - 挂载 `reqSeqRef` 请求序号递增守卫与卸载标记，迟到或已注销的请求一律丢弃，杜绝时序竞态。
+- **本地摘要多语言规范化（`RacePage.tsx` & i18n）**：
+  - 彻底清理原主进程中硬编码合成的中文摘要，改为由前端基于 `race.audit` 与当前语言环境动态组装（`artifactFallbackText`）；
+  - 新增 `raceAuditSummaryTitle`、`raceAuditSummaryVerdict`、`raceAuditSummaryPassed`、`raceAuditSummaryFailed`、`raceAuditSummaryNoIssues` 及 `raceArtifactLoadFailed` 6 个 i18n 词条，完整覆盖通过、未通过、未通过但无具体 issues 等全分支。
+- **服务端权威判空与接口收口（`rpcHandler.ts` / `raceProjection.ts`）**：
+  - 主进程 `race.artifact` RPC 仅回传原始正文全文，判空统一以 `body?.trim()` 为准；`raceProjection.ts` 的 `hasBody` 判定同步对齐，消除前后端口径撕裂。
 ---
 
 ## 三、研发与设计契约（`AGENTS.md` 沉淀）
@@ -144,6 +168,8 @@
 本轮落地沉淀为 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】第 74 条硬性契约：
 
 > 74. **移动端赛马决策闭环、人工放行二段确认与按需快轮询贴底契约（强制）**：移动端赛马全链路操作（采纳/批注/定稿/剔除/重试/放行）必须在 RPC 层与编排器同构状态门槛（不满足回 4009）；审计未通过人工放行（`RaceAuditCard`）与选手剔除（`EliminateLaneButton`）属于破坏性/交付级关键动作，必须采用 3s 武装自动复位的二段确认交互防误触；角色会话消息拉取（`race.messages`）在长回合场景必须支持末尾切片模式（`tail: true`，取末尾 limit 条），严禁仅从头部 offset 分页导致永远看不到最新输出；lane 直播抽屉打开期间对该角色消息执行 2s 按需快轮询并在关闭时立即停止，页面开起期间赛马投影轮询提速至 2.5s；直播抽屉必须挂载触控距离守卫：内容增加自动平滑贴底，用户主动向上翻看历史（距底 $>40\text{px}$）即刻解除跟随防强行拽回，滚动回到底部（$\le 40\text{px}$）自动恢复贴底。
+
+> 181. **移动端赛马产物审阅四态状态机与本地摘要降级重试契约（强制）**：移动端赛马产物抽屉（`RaceArtifactSheet`）查看审计报告等产物全文时，必须严格维护四态状态机（正文 / 失败 / 真正空态 / 加载中），严禁把拉取失败或空正文误判为「暂无内容」空态；网络拉取失败时若持有本地快照摘要（如 `race.audit` 结论与 issues），必须首帧展示本地摘要并保留失败警告横幅与重试入口；正文请求必须挂载请求序号守卫防御时序竞态；主进程严禁下发硬编码合成的中文摘要，判空口径以 `body?.trim()` 为权威真源。
 
 ---
 
@@ -159,7 +185,9 @@
 | **移动端组件** | `mobile/src/components/RaceAuditCard.tsx` | 新建审计卡组件：审计中流光、未通过 issues 列表、3s 武装人工放行二段确认红钮 |
 | **移动端组件** | `mobile/src/components/RaceStatsCard.tsx` | 新建赛马用量与耗时统计卡组件：总计行 + 6 阶段耗时/Tokens/名义费用表格 |
 | **移动端组件** | `mobile/src/components/RaceDecisionCard.tsx` | 决策卡集成初审推荐横幅（⚡）、一行理由、采纳与忽略按钮，初审到达自动预选 |
-| **移动端组件** | `mobile/src/components/RaceArtifactSheet.tsx` | 产物全屏查看抽屉，支持审计报告与初审理由全文渲染 |
+| `mobile/src/components/RaceArtifactSheet.tsx` | 产物全屏查看抽屉：重构为严谨四态状态机（正文/失败/空态/加载中），请求序号守卫防御竞态，支持本地摘要首帧展示、失败横幅降级与就地重试 |
+| `src/main/remote/rpcHandler.raceArtifact.test.ts` | 新增主进程产物 RPC 契约测试：覆盖方案、审计报告正文拉取、空白文本归一化与不存在产物合法错误处理（5/5 PASS） |
+| `mobile/src/components/RaceArtifactSheet.test.tsx` | 产物抽屉组件测试：覆盖四态流转、本地摘要首帧呈现、失败横幅重试、空正文空态判定与时序竞态拦截（8/8 PASS） |
 | **移动端页面** | `mobile/src/pages/RacePage.tsx` | 泳道头部集成 3s 武装剔除与单路重试；直播抽屉 2s 快轮询 + tail 截断 + 贴底跟随守卫；页面轮询提速至 2.5s；人工放行完赛横幅 |
 | **国际化** | `mobile/src/i18n/zh.ts` / `en.ts` / `types.ts` | 补齐审计、放行、剔除、重试、初审采纳与统计卡双语词条 |
 | **测试** | `mobile/src/store/remoteStore.raceFire.test.ts` | 新增 5 大控制 action 与 tail 消息拉取单元测试 |
@@ -180,6 +208,11 @@
    - 移动端静态编译：`cd mobile && npx vite build` 产物构建成功（dist/assets 编译无警告）；
    - 前端代码规范与 Hooks 守卫校验：`scripts/hooks-guard.mjs` 校验 191 个文件通过。
 
+3. **产物审阅四态状态机与本地摘要重试全链路验证（2026-09-17 收口）**：
+   - `npx vitest run mobile/src/components/RaceArtifactSheet.test.tsx mobile/src/pages/RacePage.test.tsx src/main/remote/rpcHandler.raceArtifact.test.ts src/main/remote/raceProjection.test.ts`，31 项测试全部绿标通过（31/31 PASS）；
+   - 全量 23 个赛马测试套件 133 项用例 100% 绿灯；
+   - `npm run typecheck`（Node + Web 双配置 + 486 个 hooks-guard 静态守卫）零错误；
+   - `npm run build:mobile` PWA 生产构建成功，确认编译产物包含新国际化词条与四态逻辑。
 ---
 
 > [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)

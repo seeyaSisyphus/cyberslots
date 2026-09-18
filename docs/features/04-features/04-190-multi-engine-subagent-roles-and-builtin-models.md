@@ -172,7 +172,7 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
   - 右侧仅提供模型下拉选择框（`ModelSelect`），支持快速搜索模型，首项为固定的「跟随主模型（`inherit`）」；
   - 消除冗余的「添加角色」、「编辑」与「删除」按钮，实现零摩擦配置。
 - **`SubagentRolesCard`（自定义角色卡片）**：
-  - 针对 Claude Code 渲染，支持预设模板恢复（`restoreClaudeSubagentPresets`）与全属性编辑；
+  - 针对 Claude Code 渲染，支持预设模板恢复（`restoreClaudeSubagentPresets`）与全属性编辑；移动端设置页（`SettingsPage.tsx` 的 `SubagentRolesSection`）同步补齐空态恢复：当 Claude 尚未配置任何角色时，展示提示 `subagentEmpty`（「尚未配置自定义角色。恢复出厂模板后，可分别选择各角色使用的模型。」）并渲染「恢复默认模板」按钮，调用 `restoreClaudeSubagentPresets` 一键写回出厂模板并持久化，消除移动端初始化盲区；
 - **`KimiSubagentCard`（次级模型卡片）**：
   - 针对 Kimi KAP 渲染全局单一模型选择器。
 

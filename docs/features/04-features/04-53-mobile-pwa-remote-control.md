@@ -796,4 +796,87 @@
 2. **依赖缺失自愈**：人为移除 `mobile/node_modules/.bin/tsc` 后触发 `npm run deploy:all`，脚本在阶段 0 成功自动捕获并执行补全安装后继续无缝完成全流程；
 3. **网络瞬时重试**：验证在遭遇网络重置或连接抖动时支持安全快速重试，无脏文件残留。
 
+
+## 33. 远程控制身份独立存储与多中继链路分腿状态可视化（2026-09-17，详见 §4.222）
+
+### 1. 业务痛点与事故根因
+在 2026-09-15 磁盘写满（ENOSPC）事故中，远程控制模块暴露出两项设计遗漏：
+1. **身份数据被连带抹除**：`hostId`、`hostSecretEncrypted` 与 `devices`（配对设备台账）此前存储于 `settings.json`；该文件被写满截断为 0 字节后，启动静默使用默认配置重写，导致桌面身份全部重置，所有已配对手机端 PWA 凭据作废失联；
+2. **多中继连通状态黑盒**：桌面设置页的中继状态仅有二元指示（已连接/未连接）；当 VPS 中继由于 Host Secret 失配报 4003 拒绝、而局域网中继（LAN Relay）正常时，卡片整体仍显示绿点「已连接」，单腿报错被掩盖，导致用户无法发现手机外网无法连接的真实原因。
+
+### 2. 核心加固与落地细节
+1. **身份独立落盘与防抹守卫（`src/main/config/settings.ts`）**：
+   - 抽离不可变远程身份存储至专属权威文件 `userData/remote-identity.json`，与易变偏好设置彻底物理隔离；
+   - `SettingsStore` 读取自动合并、写入自动拆分，`settings.json` 落盘投影恒定剥离身份字段；
+   - 启动自动检测旧配置执行一次性平滑迁移；
+   - 增设防御闸门：空身份补丁自动回填当前持久化身份，绝不因局部偏好写盘误抹设备台账。
+2. **设备心跳写盘降频（`src/main/remote/deviceRegistry.ts`）**：
+   - 鉴于设备信任窗口长达 168 小时（7 天），将 `touchLastSeen` 持久化节流由 60 秒延长至 1 小时，降低 98% 的无谓磁盘 IO。
+3. **中继多链路分腿状态可视化看板（`SettingsRemote.tsx`）**：
+   - 聚合状态升级为三态指示：全通绿点「已连接」/ 部分通琥珀点「部分连接 (up/total)」/ 全断灰点「未连接」；
+   - 新增分腿清单（Relay Legs List），逐条列出主中继（VPS）、局域网中继与额外多归中继的连接状态点、重连尝试次数与具体的独立报错信息（如 `host secret rejected (4003)`）；
+   - 底部常驻 Secret 变更同步指引：提醒用户变更 Host Secret 后必须同步更新 VPS `/etc/relay.env`（`RELAY_HOST_SECRET`）并重启 relay 服务。
+
+
+## 34. 移动端文件引用与选区批注魔法贴全链路流转与快照查看（2026-09-17，详见 §4.226）
+
+### 1. 业务痛点与设计遗漏
+1. **文件引用退化为纯文本**：移动端工作区文件树此前仅能往输入框追加 `name(path)` 纯文本，缺乏结构化胶囊，发送后气泡也是裸路径文本，桌面发出的文件胶囊同步到手机端亦退化为纯文本；
+2. **选区快照无法查看**：桌面发出的代码选区、终端选区与页面批注在手机端仅显示简单标签，无法查看代码全文、行号与批注元数据；
+3. **回退与编辑状态丢弃**：手机端执行排队编辑或提问级回退时，文件引用无法逆解为胶囊，导致引用丢失。
+
+### 2. 核心架构与落地细节
+1. **共享单一真源（`@shared/fileChips.ts` & `@shared/selectionChips.ts`）**：抽离标记生成、前向分词切分、回退逆解提取及选区序列化纯函数，双端严格复用，严禁端侧各自维护；
+2. **协议扩展与安全边界**：`RemoteMessage` 扩展 `fileAttachments?: string[]` 与轻量 `selections: RemoteSelectionRef[]` 锚点；主进程 `rpcHandler.ts` 的 `ingestFileAttachments` 严格校验路径在会话工作区根目录范围内；
+3. **输入框独立胶囊行（`remoteStore.ts` & `SessionPage.tsx`）**：胶囊独立于 textarea 维护（`draftFiles`），图片行下方横向滚动呈现；发送自动拼装末尾标记；队列入队、steer、队列编辑与提问回退全链路经 `extractFileChips` 原位逆解去标记并恢复胶囊；
+4. **气泡原位渲染与工作区文件直达（`MessageBubble.tsx`）**：气泡原位切分渲染 `file-chip` 胶囊，点击直接唤起 `WorkspaceFilesSheet` 抽屉查看该文件代码预览；
+5. **选区按需拉取与贴底大抽屉查看（`SelectionViewSheet.tsx`）**：选区快照正文不出主机，点击经 `session.selectionSnapshot` 按需拉取并在贴底通栏抽屉（82vh，`useBackIntercept` 独立返回键栈帧）中展示行号对齐、折行切换、一键复制与超长截断警示。
+
+> 完整实现机制与单测见独立模块文档：[04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-226-mobile-magic-chips-flow-and-snapshot-viewer.md)。
+> 完整原子写实现机制与单测见独立模块文档：[04-222-atomic-file-persistence-and-remote-identity-isolation.md](04-222-atomic-file-persistence-and-remote-identity-isolation.md)。
+
+## 35. Claude Code 模型友好显示名与网关别名映射单一真源（2026-09-17，详见 §4.230）
+
+### 1. 业务痛点与设计遗漏
+1. **暴露裸别名，友好名称缺失**：移动端在选择 Claude 模型时直接显示 CLI 别名 `sonnet`、`opus`、`haiku`、`default` 等裸字符串，缺少桌面端 `Claude Sonnet`、`Claude Opus` 等品牌化友好展示名；
+2. **网关别名映射完全不生效**：用户通过本地 `~/.claude/settings.json` 将 `sonnet` 映射至第三方大模型（如 `deepseek-chat` 或 `MiniMax` 并附带自定义 label）时，桌面端正常展示为「`deepseek-chat（Sonnet）`」，但移动端仍仅显示裸别名 `sonnet`，且模型搜索无法检索自定义模型名称；
+3. **Default 槽位缺少国际化友好展示**：桌面端 `default` 显示为「`Default（跟随登录）`」，移动端仅显示 `default`。
+
+### 2. 核心架构与落地细节
+1. **共享单一真源（`@shared/claudeModelLabels.ts`）**：定义 `CLAUDE_MODELS`、`CLAUDE_LABELS` 与 `claudeModelLabel(alias, custom, lang)` 纯函数，格式化为 `自定义名（别名短名）`（如 `deepseek-chat（Sonnet）`），未映射回落内置友好名且不猜测版本，`default` 槽位区分中英文；
+2. **主进程 SessionRuntimeView 统一投影（`remoteService.ts`）**：`buildRuntimeView` 在冷态、事件态与快照态同源补齐 `models.labels`，通过 `readClaudeAliasModelMap` 读取已配置的映射标签，随会话运行态一同下发；
+3. **移动端 ModelEffortPicker 与 SessionToolbar 全面接入**：`modelDisplayLabel` 接入 `claudeModelLabel`，结合 `runtime.models?.labels` 与用户当前语言，实现与桌面端 100% 同构的 Claude 模型名称及网关别名呈现与搜索；
+4. **多层测试保障与主进程重启降级机制**：覆盖共享格式化、主进程投影、移动端组件与子代理候选 4 套单元测试（17/17 PASS）；桌面打包版主进程无 HMR 需重启生效 labels 广播，未重启前移动端依据单一真源安全降级展示友好别名（`Claude Sonnet` / `Default（跟随登录）`），重启后即时展示网关别名映射。
+
+> 完整实现机制与单测见独立模块文档：[04-230-claude-model-labels-shared-source-and-mobile-parity.md](04-230-claude-model-labels-shared-source-and-mobile-parity.md)。
+
+## 36. 移动端底部栏常驻用量图标与桌面端同构对齐（2026-09-17，详见 §4.238）
+
+### 1. 业务痛点与设计遗漏
+1. **高频功能入口深折叠**：移动端首页底栏左侧原仅提供四宫格按钮（`LayoutGrid`），查看用量必须经过弹出卡片二级跳转；
+2. **图标语义割裂**：桌面侧栏左下角统一采用圆形仪表盘图标（`<CircleGauge size={15} />`），而移动端更多菜单内曾使用柱状图（`BarChart2`），图标语言不统一；
+3. **入口冗余**：用量常驻底部栏后，弹出菜单内部继续堆叠用量造成重复与空间浪费。
+
+### 2. 核心架构与落地细节
+1. **底部栏左下角双常驻入口（`App.tsx`）**：采用 `flex items-center gap-2` 容器，在设置按钮左侧常驻布局圆形用量按钮；统一使用 `CircleGauge`（`size={15}`），并赋予 `haptics.impact('light')` 轻震反馈；
+2. **桌面端绝对同构对齐**：底栏左侧 `[CircleGauge (用量)] [Settings (设置)]` 顺序、尺寸与视觉语义与桌面端侧栏左下角（`UsageQuickButton` 与 `GearMenu`）100% 同构；
+3. **双抽屉互斥关闭状态机**：点击用量打开用量抽屉时自动收起更多菜单；点击设置打开更多菜单时自动收起用量抽屉；
+4. **更多菜单去重收口（`HomeMoreMenu.tsx`）**：彻底剔除菜单内部的用量入口与对应属性，菜单精简收敛为系统设置、已归档会话与自动任务三项。
+
+> 完整实现机制与单测见独立模块文档：[04-238-mobile-bottom-bar-usage-icon-and-desktop-parity.md](04-238-mobile-bottom-bar-usage-icon-and-desktop-parity.md)。
+
+## 37. 移动端边到边沉浸式软键盘接管与动效同频体系（2026-09-17，详见 §4.244）
+
+### 1. 业务痛点与设计遗漏
+1. **边到边模式避让致盲**：开启切口沉浸（cutout / edge-to-edge）的 Android 独立 PWA 下，键盘弹出时视口不收缩，既有差值计算与盲区 700ms 探测在此类状态下可能失效，导致输入框被键盘遮盖；
+2. **逐帧动效追赶与掉帧**：初版接入 VirtualKeyboard API 后，高频 `geometrychange` 回调内执行环境变量测量引发强制样式重排（layout thrashing）；自身 160ms 缓动与输入法原生动画互相追赶导致拉扯不丝滑。
+
+### 2. 核心架构与落地细节
+1. **VirtualKeyboard API 主动接管**：引入第三路立体避让信号，声明 `vk.overlaysContent = true` 获得内核级键盘高度推送；
+2. **安全区自适应介入门禁**：仅在 `statusBarOverlayInset() > 0`（检测到系统栏被覆盖）时接管，普通模式交由 Chrome 原生 `resizes-content` 处理，零回归；
+3. **单例引用计数退订**：多组件共用一份接管实例，全部卸载时安全归还控制权；
+4. **热路径防重排优化**：优先读取 `vk.boundingRect.height`，仅在高度 `<= 0` 时兜底探测 `env(keyboard-inset-height)`；
+5. **动效同频机制（`data-kb-takeover`）**：接管模式下向根节点打上 `data-kb-takeover="1"`，CSS 熔断垫高过渡（`transition: none`），垫高与输入法内核逐帧完全同频贴合。
+
+> 完整实现机制与单测见独立模块文档：[04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md](04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md)。
 > [← 返回总览](../index.md)

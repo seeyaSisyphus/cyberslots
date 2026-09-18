@@ -118,7 +118,8 @@
    - **贴底大抽屉 `SubagentTranscriptSheet`**：标题行重构为 Flex 布局，右侧挂载 13px `Ic name="maximize"` 放大入口，点击展开 `h-[82vh]` 贴底抽屉（复刻 `RaceLaneSheet` 规范：`dismissable: false`，通过 `useBackIntercept` 绑定物理返回键安全退出）；
    - 渲染出口映射：消息流通过 `buildMobileTranscriptItems` 映射为 `MobileItem[]`，无缝对接 `StreamItems` 与 `TurnParts` 原生叶子组件。
 4. **多语言词条补齐**：
-   - 桌面 `src/renderer/src/i18n/domains/misc.ts` 与移动端 `mobile/src/i18n/{zh,en,types}.ts` 补齐 `subagentExplored`（探索了 {n} 项）、`subagentRan`（运行了 {n} 条命令）及 `subagentExpand`（放大查看执行过程）双语词条。
+   - 桌面 `src/renderer/src/i18n/domains/misc.ts` 与移动端 `mobile/src/i18n/{zh,en,types}.ts` 补齐 `subagentExpand`（放大查看执行过程）双语词条。
+   - 工具组摘要行（`Ran N commands` / `Explored N files · M searches`）刻意**不进 i18n**：它是与主对话正文 `ToolGroup`（桌 `MessageList.tsx`、手机 `TurnParts.tsx`）逐字同口径的英文行为标注，两端一律英文、不随界面语言变化，与工具名/code 同类处理。原先仅用于子代理转录的 `subagentExplored`（探索了 {n} 项）、`subagentRan`（运行了 {n} 条命令）两条中文词条已删除 —— 摘要改由上述同口径算法生成（只数工具卡、explore 拆 files/searches、复数随数量走）。
 
 ---
 
@@ -210,5 +211,13 @@
 ### 6.8 规范沉淀
 
 - 契约 154（根目录 `AGENTS.md`）：子会话事件分发与有状态解析器按会话隔离、转录下发长度封顶 + 尾沿节流、增量事件携带卡内当前进度行真值。
+## 7. 派发任务书（taskPrompt）首条注入与移动端 StreamPane 架构收口（2026-09-17，详见 §4.242 与契约 189）
+
+1. **全引擎真实派发任务书捕获（`taskPrompt`）**：
+   - 定义 `TASK_PROMPT_MAX = 8192`，适配层（Claude / OMP / OpenCode / Kimi ACP & KAP）从真实派发入参提取任务书，挂入 `ToolCallContent.taskPrompt`；
+2. **移动端转录首条任务注入防终态吞噬**：
+   - `SubagentTranscript.tsx` 的 `buildMobileTranscriptItems` 将 `taskPrompt` 作为首条 `user` 消息（`id: 'st-prompt'`）前置注入，任务终态折叠为 `Worked for Xs` 时，顶层任务书依然完整保真置顶展示；
+3. **移动端只读消息流通用视口 `StreamPane` 抽取**：
+   - 抽取 `mobile/src/components/StreamPane.tsx`，与赛马泳道（`RaceLaneSheet.tsx`）全面共享流式贴底跟随、上划解锁（距底 > 48px）与 `BackToBottom` 悬浮回底能力，净减 200+ 行重复代码。
 
 > [← 返回功能索引](../index.md)

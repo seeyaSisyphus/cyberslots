@@ -147,6 +147,10 @@
   margin: 0.65em 0;
   -webkit-overflow-scrolling: touch;
 }
+/* 表格内文件胶囊封顶 20ch（窄屏口径，防长路径把整段路径算入 min-content 撑爆单列） */
+.md-body table .file-chip {
+  max-width: 20ch;
+}
 .md-body th,
 .md-body td {
   border: none;
@@ -275,14 +279,35 @@
    - `.md-body table .file-chip` 设置 `max-width: 18rem;`（288px）：超长路径优雅截断并保留 hover Tip 完整路径提示与一键在右侧面板打开能力，释放 240px 空间使第二列恢复为 78px 正常双行，第三列舒展至 328px；
    - 表头 `th` 增加 `background: var(--bg-panel); font-weight: 600; white-space: nowrap;`，强化层级并彻底杜绝表头汉字被挤成单字竖排。
 
+
+### 4. 移动端 Markdown 表格长路径胶囊列宽绑架与 20ch 封顶收口及跨端静态守卫（2026-09-17 专项收口）
+
+用户在手机端查看会话消息时，截图标注并反馈排版严重崩溃缺陷：「移动端表格只剩一颗胶囊，其他列全白」。
+
+#### 核心病灶机制
+1. **`.file-chip` 结构特性**：文件引用胶囊内层为 `nowrap` 单行 `truncate`。
+2. **auto-layout 表格列宽计算**：在 HTML/CSS auto-layout 算法下，浏览器会将未设置 `max-width` 的单行长路径整段计入该列的 `min-content`。例如 70+ 字符的 feature 文档路径直接索取 ~590px 的第一列最小宽度。
+3. **窄屏视口极端挤压与屏外大空白**：手机内容区宽度仅约 ~358px。第一列索取 ~590px 后，第二列（正文列）被暴力挤压至仅 47px（每行仅容纳 1~2 个汉字）。150~260 字的单元格折行上千行，单行行高撑至 1462px~2269px，整张表格高膨胀至 5674px；且第二列物理起点落在 x≈591px，完全溢出屏幕可视区外，用户在屏幕上只能看到第一列的文件胶囊，上下伴随数千像素的大面积纯空白。
+4. **双端 Parity 遗漏与窄屏口径分流**：
+   - 桌面端此前虽在契约 65 落地了 `max-width: 18rem`，但移动端样式遗漏了该规则；
+   - 桌面端的 `18rem`（288px）是基于 768px 消息列设计的，若直接照搬到手机端（~358px 可用宽度），单列仍会吃掉 80% 宽度，正文列依然严重逼仄；
+   - 因此移动端必须改按字符数封顶：`.md-body table .file-chip { max-width: 20ch; }`，强迫胶囊自身 `truncate` 省略，第一列宽度收敛至 152px，释放 200px+ 宽度给正文列。
+5. **跨端静态守卫机制**：新增 `src/renderer/src/styles/mdTableFileChipGuard.test.ts`，静态 AST 块级解析桌面与移动端 CSS，强制断言桌面具备 `18rem` 约束、移动端具备 `ch` 字符级封顶约束，杜绝任一端样式丢失。
 ---
 
 ## 四、 验证与结果
 
 1. **类型与 Hook 守卫**：
-   - 桌面端：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 208 个文件 AST 校验）零错误全通过；
-   - 移动端：`npx tsc --noEmit -p mobile/tsconfig.json` 零错误通过。
-2. **实际排版与尺寸像素级实测**：
-   - **修复前实测**：包含块 768px，`table.width = 834.34px`，向右溢出包含块 +92.34px；第一列 549.5px、第二列 34.8px 单字竖排、第三列 249.0px；
-   - **修复后实测**：包含块 768px，`table.width = 716px`，向右溢出 0px（锁定在可用 720px 内）；第一列 309px 路径自然截断、第二列 77.6px 舒展双行、第三列 328.4px 充裕排版；
-   - 超宽大数据表格在达到 100% 容器边界时自适应内部平滑横向滚动，全端彻底消灭内容区破框截断。
+   - 桌面端：`npm run typecheck`（Node + Web 双配置 + `hooks-guard` 静态守卫）零错误全通过；
+   - 移动端：`npx tsc --noEmit -p mobile/tsconfig.json` 与 `npm run typecheck:web` 零错误通过。
+2. **自动化测试与静态 CSS 约束守卫**：
+   - `src/renderer/src/styles/mdTableFileChipGuard.test.ts`：2/2 PASS（断言桌面 18rem 与移动端 ch 封顶）；
+   - 移动端组件与 Markdown 相关测试：`MessageBubble.fileChip.test.tsx`（9/9 PASS）、`MdCodeBlock.test.tsx`（9/9 PASS）、`MobileMdLink.test.tsx`（8/8 PASS）全量绿灯通过。
+3. **实际排版与尺寸像素级实测**：
+   - **桌面端（768px 视口）**：包含块 768px，`table.width` 从 834.34px 收敛至 716px，向右溢出 0px；第一列 309px 路径自然截断、第二列 77.6px 舒展双行、第三列 328.4px 充裕排版；
+   - **移动端（390px 视口实测真实数据对比）**：
+     - 表格总高：从 **5674px** 骤降至 **944px**（高度降低 83.4%）；
+     - 列宽分布（第一列 / 第二列）：从 **591px / 47px** 恢复至 **152px / 200px**；
+     - 最大行高：从 **2269px** 恢复至 **346px**；
+     - 包含该表格的单条回复总高：从 **7386px** 降至 **2656px**；
+     - 消除正文列被挤出屏幕外的严重空白缺陷，全端排版达到像素级工业一致。

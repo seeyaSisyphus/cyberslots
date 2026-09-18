@@ -117,6 +117,17 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
   - **全生命周期接入（`WorktreeService.ts`）**：在 `create`（创建检出及动态追加目录）、`ensureAlive`（重启/唤醒恢复重建检出）以及 `forkFrom`（派生新会话独立检出）三处统一挂载 `linkSharedDeps`，全流程自动静默就绪；
   - **规范红线约束**：在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范】中沉淀红线禁令：**严禁经此 junction 执行 `npm install/ci/prune`**（透明可写会穿透写源仓依赖造成静默漂移），任务需改依赖时必须先摘链再真实安装。
 - **单测与回归**：`WorktreeService.test.ts` 新增 5 项单测（覆盖 lockfile 一致建链 + cleanup 摘链目标完好、lockfile 漂移跳过建链、嵌套 package 根各自比对、真实 node_modules 不覆盖、ensureAlive 重建后链恢复，18/18 PASS）。
+
+### ⑮ 移动端非 Git 目录 Worktree 创建降级确认与 RPC 错误分流收口（2026-09-17 收口）
+- **现象与痛点**：用户在移动端首页为非 Git 目录开启 Worktree 隔离开关并创建会话时反馈（附实操截图）：界面未弹出「未检测到 Git 仓库」确认框，而是直接报错弹出通用 Toast「参数无效（工作区可能已被删除）」，无法引导用户一键降级转为普通模式创建；而桌面端（`NewSessionView.tsx`）能正常弹出确认框，两端交互表现严重不一致；
+- **根因分析**：
+  1. 主进程 RPC 派发层（`rpcHandler.ts`）在捕获底层抛出的 `WorktreeError` 时，统一将其封装为带有 `WORKTREE_` 类型化前缀 message 的 `-32602`（`RpcErrorCode.InvalidParams`）错误；
+  2. 移动端 `HomePage.tsx` 的 `createSession` catch 分支在错误分流判定时，先判断了 `err.code === -32602`，导致所有携带 `WORKTREE_NOT_GIT` 的错误被通用的「参数无效」Toast 抢先拦截截胡，移动端已设计好的 `NonGitConfirm` 确认层永远无法被触发；
+  3. 单元测试 `HomePage.worktree.test.tsx` 历史 mock 错误地使用了 `RpcError(-32603, ...)`，导致单测与服务端真实行为脱节，出现了虚假的「全绿通过」；
+- **机制与实现**：
+  1. **错误判定优先级重构（`mobile/src/pages/HomePage.tsx`）**：将 `opts.worktree && (err.message.includes('NOT_GIT') || err.message.includes('not a git repository'))` 判定移至 `err.code === -32602` 之前，优先按 message 特征识别非 Git 目录并唤起 `NonGitConfirm`，支持一键转普通模式；其他 `WORKTREE_*` 前缀错误提示 `worktreeCreateFailed`；最后才回退至通用参数无效 Toast；
+  2. **单测真实错误码对齐（`mobile/src/pages/HomePage.worktree.test.tsx`）**：纠正 mock 错误码为服务端真实的 `-32602`，彻底闭环端到端回归防守；
+  3. **规范沉淀**：在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范】沉淀「跨端 RPC Worktree 错误分流与非 Git 降级确认契约（强制）」。
 ---
 
 ## 3. 界面交互与双端功能闭环
@@ -178,6 +189,13 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
      2. 实体名称通过 `workspaceDisplayName` 从路径 basename 衍生，直接拼出了 `cs-0909-ryz4 + cs-0909-ryz4` 这类分支名标题，被移动端 `workspace.list` RPC 与桌面新建对话页直接读取并渲染，严重违反「严禁向用户暴露无意义的临时检出分支目录名」的设计规范；
    - **写侧源路径反映射闭环**：`sessionWorkspaceUpdate` 在指纹匹配与创建实体前，通过 `entityMembers = wt ? members.map((m) => mapWorktreeToRoot(wt, m)) : members` 将隔离检出路径全面反映射回用户宿主源目录；指纹比对、实体 `folders` 持久化及自动命名全部基于真实项目路径收敛，会话运行时内部的 `s.meta.workspaceRoots` 与 `s.meta.cwd` 保持检出路径不受影响；
    - **存量污染实体启动期自愈清扫（Auto Sweep）**：`SessionManager` 构造函数挂载 `sweepWorktreeWorkspaceEntities()`，在应用启动时自动检测 `settings.workspaces`，一旦发现条目 `folders` 含有 `userData/worktrees/` 临时路径即判定为历史污染实体并执行过滤剔除与落盘保存；绑定了被清理实体的历史会话继续保留自身 `workspaceRoots` 快照正常工作，实现双端工作区列表静默自愈。
+8. **双端合流改动文件清单全量独立滚动与硬截断消除（双端 `WorktreeMergePanel.tsx` / `WorktreeMergeSheet.tsx`，2026-09-17 收口，契约 180）**：
+   - **硬截断痛点根因**：隔离区处于未提交（dirty）或冲突解决中（conflict）时，合流面板需要展示变更文件列表；此前实现中硬编码了 `FILE_LIST_CAP = 20`，超过 20 个文件时强制截断仅展示前 20 项并尾随 `… +N`，超出部分的文件在任何操作下均不可见，用户无法核验完整的待合流改动；
+   - **全量渲染与容器独立滚动**：彻底废除 `FILE_LIST_CAP = 20` 硬截断，改为全量展示改动文件列表；
+   - **容器限高与交互防抖**：
+     - **移动端 `WorktreeMergeSheet.tsx`**：文件清单容器设置 `max-h-[38vh]` 并开启 `overflow-y-auto overscroll-contain` 内部独立平滑滚动，长清单手势滑动受限于清单内部，滑到边缘不穿透抖动抽屉，且确保下方的提交标题输入框与「立即提交」/「让 AI 提交」等核心行动按钮常驻可见；
+     - **桌面端 `WorktreeMergePanel.tsx`**：文件清单容器设置 `max-h-56` 并开启 `overflow-y-auto overscroll-contain scroll-quiet` 内部平滑滚动，界面整洁不失衡；
+   - **自动化单测守护**：`WorktreeMergeSheet.test.tsx` 与 `WorktreeMergePanel.test.tsx` 各自扩充 34+ 文件的全量渲染与容器滚动断言测试，断言前 20 条与超出 20 条之后的文件（如第 21 条、第 34 条）均真实挂载于 DOM，彻底消除 `… +N` 截断。
 ---
 ## 4. 关键改动文件
 
@@ -195,16 +213,17 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
 | `src/main/remote/rpcHandler.ts` / `src/shared/remote.ts` | 注册 5 项远程合流 RPC（`worktree.mergePrecheck/Apply/Abort/Finalize/Dispatch`），复用 `SessionManager` 忙闸（4009）、末引用卡口与热重启编排；服务端拼装提示词 |
 | `src/main/remote/remoteService.worktreeMerge.test.ts` | 覆盖不可见会话 4004、非 worktree、busy 4009、AI 提交/解冲突提示词装配、finalize 补推等 10 项 RPC 单元测试 |
 | `mobile/src/rpc/protocol.ts` / `mobile/src/rpc/client.ts` | 移动端 Worktree 合流协议类型与 30s 动态超时覆盖 |
-| `mobile/src/components/WorktreeMergeSheet.tsx` | 移动端贴底合流抽屉组件：全量镜像桌面状态机、无硬线视觉规范、弹性包裹去限高、高度防抖、Button Morphing 就地微动效与 600ms 自动关闭 |
-| `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉 14 项单元测试（覆盖 loading / dirty 自定义标题 / conflict 两段放弃 / mergeable / cleanup 置灰 / quickCommit noop / 成功态按钮就地变形 / 600ms 延迟自动收起与 Toast 验证，14/14 PASS） |
+| `mobile/src/components/WorktreeMergeSheet.tsx` | 移动端贴底合流抽屉组件：全量镜像桌面状态机、无硬线视觉规范、弹性包裹去限高、高度防抖、Button Morphing 就地微动效与 600ms 自动关闭；移除 20 项截断，改动文件清单全量渲染 + 38vh 容器内独立滚动 |
+| `mobile/src/components/WorktreeMergeSheet.test.tsx` | 移动端合流抽屉单元测试（覆盖 loading / dirty 自定义标题 / conflict 两段放弃 / mergeable / cleanup 置灰 / quickCommit noop / 成功态按钮就地变形 / 600ms 延迟自动收起 / 34+ 大量文件清单全量渲染与独立滚动断言，15/15 PASS） |
 | `src/renderer/src/components/WorktreeToggle.tsx` | 桌面端 Worktree 隔离开发开关组件 |
 | `src/renderer/src/components/WorktreeBranchPicker.tsx` | 桌面端已有任务分支附着选择器 |
-| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 快速提交（done/noop 反馈）与一键合流交互控制 |
+| `src/renderer/src/components/WorktreeMergePanel.tsx` | 桌面端合流状态机面板、冲突展示、dirty 快速提交（done/noop 反馈）与一键合流交互控制；移除 20 项截断，清单全量展示 + 容器内 56 行独立滚动 |
 | `src/renderer/src/components/WorktreeMergeBar.tsx` | 桌面端会话内合流行条，busy 时 BrandSpinner 与真实合流状态解耦展示（含单测） |
 | `src/renderer/src/components/WorktreeDeleteDialog.tsx` | 桌面端会话删除未合流数据安全阻断与确认弹窗 |
 | `src/renderer/src/components/WorktreeMigrateDialog.tsx` | 桌面端中途迁移至隔离工作区确认弹窗 |
 | `mobile/src/components/WorktreeToggle.tsx` | 移动端新建会话工作区隔离抽屉开关组件 |
-| `mobile/src/pages/HomePage.worktree.test.tsx` | 移动端 Worktree 开关预查与创建会话 8 项单元测试 |
+| `mobile/src/pages/HomePage.tsx` | 移动端首页：创建会话重构 catch 链，优先按 NOT_GIT 归因唤起非 Git 确认弹层并支持转普通模式，根除通用 -32602 截胡 |
+| `mobile/src/pages/HomePage.worktree.test.tsx` | 移动端 Worktree 开关预查与创建会话单元测试（对齐真实服务端 -32602 错误码，覆盖非 Git 目录降级确认） |
 | `mobile/src/pages/SessionPage.worktreeBadge.test.tsx` | 移动端顶栏 Worktree 分支徽标点按唤出抽屉与 rails 行条交互单元测试 |
 | `src/renderer/src/components/WorktreeMergeBar.test.tsx` | 桌面端合流行条可见性与 busy 解耦单元测试（7 项全部通过） |
 | `src/renderer/src/components/WorktreeBranchChip.tsx` | 桌面端顶栏分支胶囊独立组件：三色待处理高亮（冲突琥珀 / 待提交或待合流金色 / 干净中性）+ precheck 懒拉三触发纪律 |
@@ -230,6 +249,8 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】第 83 条固化「移动端合流抽屉极简无感闭环与就地微动效契约（强制）」。
    - **双端 dirty 快速提交 noop 中性提示收口验证（2026-09-12）**：`WorktreeMergePanel.test.tsx`（7/7 PASS）与 `WorktreeMergeSheet.test.tsx`（14/14 PASS）；双端 `npm run typecheck` 与 `npm test` 全量通过；
    - 在 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】第 88 条固化「隔离工作区快速提交零产出（noop）中性反馈契约（强制）」。
+   - **双端合流改动文件清单全量独立滚动收口验证（2026-09-17）**：`WorktreeMergePanel.test.tsx`（8/8 PASS）与 `WorktreeMergeSheet.test.tsx`（15/15 PASS），模拟 34 个脏文件场景，严格断言第 21 与第 34 条改动文件均真实渲染于 DOM、容器挂载 `overflow-y-auto`、不再出现 `… +N` 截断文本，手机端断言底部提交输入框与行动按钮常驻可见；全量 `npx vitest run worktree` 11 套件 121 项测试全绿；`npm run build:mobile` 构建成功。
+   - 在 `AGENTS.md` 固化第 180 条强制契约「双端隔离区合流改动文件清单全量独立滚动契约（强制）」。
 3. **远程 RPC 与跨端编排**：
    - `remoteService.worktreeMerge.test.ts` 10/10 PASS，验证了跨端忙闸保护、主进程统一提示词组装与 finalize 后 `session.updated` 即时广播机制。
 4. **架构规范守卫**：
@@ -260,6 +281,9 @@ Worktree 子系统（主进程 `WorktreeService.ts` 单例，挂载于 `SessionM
    - 运行 `npx vitest run src/main/worktree/WorktreeService.test.ts`，全量 18 项测试（含新增 5 项共享依赖软链用例）全部通过（18/18 PASS）；
    - 验证了 lockfile 一致自动建链与 cleanup 摘链目标完好、lockfile 漂移安全跳过、多 package 根独立比对、真实目录防覆盖与 ensureAlive 重建恢复；
    - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】沉淀「隔离检出共享依赖软链契约与 npm install 穿透写红线（强制）」。
+10. **移动端非 Git 目录 Worktree 创建降级确认与 RPC 错误分流收口验证（2026-09-17 收口）**：
+   - 运行 `npx vitest run mobile/src/pages/HomePage.worktree.test.tsx`，12 项用例全量通过（12/12 PASS，覆盖 mock 服务端真实 `-32602` 错误码下非 Git 目录准确弹出 ConfirmDialog 模态确认层并支持转普通模式创建）；
+   - 运行 `cd mobile && npx tsc --noEmit -p tsconfig.json`，零错误通过；移动端全量 124 个测试套件 578 项测试全绿通过（124/124 PASS）；
+   - 在 `AGENTS.md`【会话级 Git Worktree 隔离开发规范（WorktreeService.ts）】沉淀「跨端 RPC Worktree 错误分流与非 Git 降级确认契约（强制）」。
 ---
-
 > [← 返回功能索引](../index.md)

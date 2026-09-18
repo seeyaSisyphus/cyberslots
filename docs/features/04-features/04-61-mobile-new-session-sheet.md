@@ -92,14 +92,39 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
 2. **Chat 卡互斥门禁**：仅当 `creatingTarget?.kind === 'chat'` 时才展示 20px `BrandSpinner` 与「正在创建…」；创建项目/工作区时，Chat 卡恒定保持气泡图标与「不绑定目录的普通聊天」文案，彻底消除误导；
 3. **项目与工作区就地反馈**：被点击条目激活 `var(--accent)` 金色边框与微光底衬，按钮内就地渲染 `BrandSpinner`（项目 12px / 工作区 14px），其余未选项半透明置灰；
 4. **底部提示动态命名**：底部全局提示动态带入目标名称（如「正在为「cyberslots」准备隔离工作区…」或「正在创建「cyberslots」…」），形成多层明确正反馈。
+## 工作区新建弹窗就地闭环流转与常驻吸底状态栏（2026-09-17，契约 182）
+
+针对用户在手机端新建工作区及在长项目列表中发起会话时反馈的交互断层与 loading 不可见问题收口：
+
+1. **`WorkspaceCreateSheet` 就地两阶段闭环流转**：
+   - 移除点击后立即关闭弹窗（`setShowWsCreate(false)`）的粗暴逻辑，弹窗在全流程未完成前保持打开；
+   - 提交主按钮就地进入两阶段 `busy` 状态机：
+     - **第一阶段（`busyStep === 'workspace'`）**：按钮展示白色 `BrandSpinner`（`size={13} color="#fff"`）与「正在创建工作区…」（`t('workspaceCreating')`）；
+     - **第二阶段（`busyStep === 'session'`）**：工作区实体就绪后，无缝切为「正在准备隔离工作区…」（开 worktree 时 `t('worktreePreparing')`）或「正在准备对话…」（未开 worktree 时 `t('startingSession')`）；
+   - 底层会话通过 `createSession` 真实创建完毕并跳转后，才一次性平滑收起所有弹层直达 `SessionPage`；若会话创建失败（返回 `false`），按钮即刻自愈复位，允许用户留在原处修正重试；
+   - 提交期间输入框与各操作按钮自动锁定禁用，防止弱网连点重复提交。
+
+2. **新建抽屉常驻吸底在途状态栏（Sticky Bottom Bar）**：
+   - 将 `HomePage.tsx` 新建对话抽屉中的全局 `creating` 指示器移出内部 `overflow-y-auto` 滚动流，升格为独立的常驻吸底组件（`shrink-0 border-t` + 微通透背景 `var(--bg)` + `safe-area-inset-bottom` 适配）；
+   - 彻底解决 Projects 与 Workspaces 列表较长时创建提示被推到可视区外（折叠线下方）的问题，无论用户在列表何处点击，屏幕底部恒定常驻展示 `BrandSpinner` 与精准的动态目标命名提示（如「正在为「agents」准备隔离工作区…」或「正在创建「agents」…」），创建结束自然隐去。
+
+3. **新建工作区头部置顶（Highest Visibility）**：
+   - `handleWorkspaceCreated` 回调更新本地 `workspaces` 列表状态时，由原先的末尾追加（`[...prev, workspace]`）改为头部插入置顶（`[workspace, ...prev.filter((w) => w.id !== workspace.id)]`）；
+   - 新创建的工作区恒定排在 WORKSPACES 列表首位，为用户提供最高的近期可见性与即时操作反馈。
+
+4. **国际化与响应类型防御**：
+   - `mobile/src/i18n/` 新增 `startingSession` 词条（中：`正在准备对话…` / 英：`Preparing conversation…`）；
+   - 对 `engine.listAvailable`、`project.list` 与 `workspace.list` 接口响应补齐 `Array.isArray(list)` 防御性校验，防止非标数据导致列表渲染异常。
+
 ## 验证
 
-- `mobile/` 独立 TypeScript 类型检查（`npx tsc --noEmit -p tsconfig.json`）与 Vite 生产打包（`npx vite build`）零错误通过；
-- 桌面端与渲染端 TypeScript 类型检查（`npm run typecheck:node` 与 `npm run typecheck:web`）全零错误通过；
+- **单元测试**：`mobile/src/pages/HomePage.worktree.test.tsx` 12 项用例 100% PASS（覆盖隔离 worktree 开关常驻、吸底状态栏可见性、动态命名与新工作区首位置顶）；
+- **类型检查**：`npm run typecheck`（Node + Web 双配置 + 485 个文件 hooks-guard 校验）零错误；
+- **生产打包**：`npm run build:mobile` 编译构建 100% 成功；
 - 改动文件：
-  - `src/main/remote/rpcHandler.ts`：新增 `workspace.create` 路由与参数校验
-  - `src/shared/remote.ts` / `mobile/src/rpc/protocol.ts`：新增 `RemoteWorkspaceCreateResult` 接口
-  - `mobile/src/components/WorkspaceCreateSheet.tsx`：新增工作区新建贴底抽屉组件
-  - `mobile/src/pages/HomePage.tsx`：整合 Workspace 模式卡、开会话流转与请求代际保护
-  - `mobile/src/i18n/`（`types.ts` / `zh.ts` / `en.ts`）：新增工作区创建全量中英文文案
+  - `mobile/src/components/WorkspaceCreateSheet.tsx`：工作区创建提交后保持抽屉开启，按钮两阶段状态机就地流转直至会话直达
+  - `mobile/src/pages/HomePage.tsx`：创建在途指示升格为常驻吸底状态栏（Sticky Bottom Bar）；新工作区首位置顶；RPC 响应防御校验
+  - `mobile/src/i18n/`（`types.ts` / `zh.ts` / `en.ts`）：新增 `startingSession` 词条及类型定义
+  - `mobile/src/pages/HomePage.worktree.test.tsx`：补充吸底状态栏与首位置顶单元测试
+
 > [← 返回总览](../index.md)

@@ -1,4 +1,4 @@
-本章 213 个功能模块（编号至 4.220）已按模块拆分为独立文件：
+本章 245 个功能模块（编号至 4.252）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -14,7 +14,7 @@
 | 4.10 设置（全页，按类别分栏） | [04-10-settings.md](04-10-settings.md) |
 | 4.11 主题与窗口 | [04-11-theme-window.md](04-11-theme-window.md) |
 | 4.12 引擎层 | [04-12-engine-layer.md](04-12-engine-layer.md) |
-| 4.13 打包 | [04-13-packaging.md](04-13-packaging.md) |
+| 4.13 打包与分发（NSIS 安装包 + 免安装 zip，PE 品牌版本资源注入） | [04-13-packaging.md](04-13-packaging.md) |
 | 4.14 opencode 引擎（第三引擎，HTTP + SSE） | [04-14-opencode.md](04-14-opencode.md) |
 | 4.15 回合导航刻度条（TurnRail） | [04-15-turn-rail.md](04-15-turn-rail.md) |
 | 4.16 用量统计与供应商套餐余量 | [04-16-usage-stats.md](04-16-usage-stats.md) |
@@ -41,8 +41,8 @@
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-37-page-transitions.md) |
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
 | 4.39 自动化输入安全门（用户/自动来源分流，`running/awaiting` 拦截自动发送，防审批弹窗被代答） | [04-39-automated-delivery-guard.md](04-39-automated-delivery-guard.md) |
-| 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode） | [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) |
-| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接三键分流与打开偏好） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
+| 4.40 内置浏览器面板（WebContentsView dock + 页面批注 / 调试抽屉 / DOM 拾取 Design Mode / 侧栏折叠态三态指示） | [04-40-builtin-browser-panel.md](04-40-builtin-browser-panel.md) |
+| 4.41 桌面壳层与聊天 UX（窗口记位/缩放/开机自启品牌注册表值名与自愈迁移/托盘增强/会话导出/MCP 测试 + 工具清单/@ 文件补全/代码块折叠 + diff 着色/本地文件链接三键分流与打开偏好） | [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md) |
 | 4.42 AI 回答代码块自动折叠行数阈值可配置（设置 → 通用，默认 20，0 = 不折叠） | [04-42-code-collapse-threshold.md](04-42-code-collapse-threshold.md) |
 | 4.43 主题化自定义 Tooltip（替代原生 `title=`，Tip 组件 + 主题色板 + portal/避边 + 触发范围收口） | [04-43-custom-tooltip.md](04-43-custom-tooltip.md) |
 | 4.44 AI 回答「只复制最终结论」按钮（回合统计行新增 ClipboardCheck，只复制 Worked for 折叠区之外的最终结论） | [04-44-copy-final-conclusion.md](04-44-copy-final-conclusion.md) |
@@ -56,7 +56,7 @@
 | 4.52 文件品牌 logo（常见框架/语言文件显示官方品牌图形 · Simple Icons 内联 CC0 · 跨工作区文件树 / 对话流文件魔法贴 / 输入框文件&选区胶囊三处一致；仲裁顺序 = 品牌精确名 > 语义精确名 > 品牌扩展名 > lucide；CSS 几何复用文件夹胶囊实测口径 11px + relative top 1px 保 LCD 抗锯齿） | [04-52-file-brand-logos.md](04-52-file-brand-logos.md) |
 | 4.54 手机端会话级工作区调整 + 远程信任闭环（`session.workspaceUpdate` + `trust.confirm` RPC + `WorkspaceSheet` 工作区弹层 + `HomePage` 信任并创建确认卡 + `RpcError.data` 透传 —— fs.browse 选任意文件夹 / 会话中途增删切 cwd 都可独立闭环） | [04-54-mobile-workspace-adjust-remote-trust.md](04-54-mobile-workspace-adjust-remote-trust.md) |
 | 4.60 手机端远程控制 UX 收口（连接态四点四色 + 会话胶囊 启动中/执行中 二分） | [04-60-mobile-remote-ux-polish.md](04-60-mobile-remote-ux-polish.md) |
-| 4.61 手机端新建对话弹窗（桌面 NewSessionView 同构：引擎 + Chat/Project/Workspace + fs.browse + trust.confirm） | [04-61-mobile-new-session-sheet.md](04-61-mobile-new-session-sheet.md) |
+| 4.61 手机端新建对话弹窗（桌面 NewSessionView 同构：引擎 + Chat/Project/Workspace + fs.browse + trust.confirm · 工作区新建就地闭环流转 · 常驻吸底在途状态栏 · 契约 182） | [04-61-mobile-new-session-sheet.md](04-61-mobile-new-session-sheet.md) |
 | 4.62 手机端 Composer 四态按钮（桌面状态机同构：队列 / 停止 / 处理 / 发送，仅图标） | [04-62-mobile-composer-state-button.md](04-62-mobile-composer-state-button.md) |
 | 4.63 手机端 ContextRing（上下文占用圆环 + 信息卡，桌面 Composer 同款视觉） | [04-63-mobile-context-ring.md](04-63-mobile-context-ring.md) |
 | 4.64 手机端队列拖拽排序（触屏手柄 + 桌面 moveQueued 同语义） | [04-64-mobile-queue-drag-sort.md](04-64-mobile-queue-drag-sort.md) |
@@ -213,3 +213,35 @@
 | 4.218 子代理执行过程转录流采集与双端对话视图渲染（TaskCard 全保真转录 · buildStream/foldFinishedTurns 统一管线复用 · 桌面就地展开加全屏模态 · 移动端贴底大抽屉 · 契约 150） | [04-218-subagent-execution-process-transcript-and-zoom.md](04-218-subagent-execution-process-transcript-and-zoom.md) |
 | 4.219 内置浏览器页面操作录制（录制用户演示流程为结构化步骤序列 · 零干扰旁路采集 · 采集期就地脱敏 · 主进程单命令级人机打标 · 跨导航续接与切 tab 暂停不取消 · 缩略图中转与交付后永久保留 · tochat 死接缝激活） | [04-219-page-action-recording.md](04-219-page-action-recording.md) |
 | 4.220 Codex 原生 Goal 运行时中途替换与双端分流闭环（supportsLiveGoalEdit 能力真源 · inFlight 非阻塞直发 · busy 编辑入口守卫 · 移动端同构与 RPC 穿透 · 契约 158） | [04-220-codex-native-goal-live-edit-and-dispatch-parity.md](04-220-codex-native-goal-live-edit-and-dispatch-parity.md) |
+| 4.221 导航期覆盖层清理与新建会话落地页单一真源（openNewSession 统一出口 · closeNavigationOverlays 覆盖层自动退火 · 托盘/Ctrl+N/右键打开/切会话全链路防遮挡 · openSettings 反向盖层清理 · 契约 159） | [04-221-navigation-overlay-cleanup-and-new-session-ssot.md](04-221-navigation-overlay-cleanup-and-new-session-ssot.md) |
+| 4.222 全应用状态落盘原子化与远程身份独立存储（atomicFile.ts · 根除 ENOSPC 磁盘写满 0 字节截断 · settings 与 remote-identity.json 分离 · 损坏留证与启动告警 · 心跳降频 · 多链路分腿状态可视化 · 契约 160） | [04-222-atomic-file-persistence-and-remote-identity-isolation.md](04-222-atomic-file-persistence-and-remote-identity-isolation.md) |
+| 4.223 影子 git 四道容量闸门与磁盘防护（盘根瞬时拒用 · 工作树规模扫描 · 磁盘空闲地板 · 仓库上限 · 判拒销毁遗留库 · 会话内联系统公告与去重 · settings.shadowGit 配置化） | [04-223-shadow-git-capacity-guard-and-disk-protection.md](04-223-shadow-git-capacity-guard-and-disk-protection.md) |
+| 4.224 内置浏览器全量权限自绘确认闸与本对话记忆体系（openExternal / 地理位置 / 通知 / 媒体设备 / 指针锁定 / 全屏 / 未知权限兜底 · 双窗同构覆盖 · SSO 客窗路由 · 本对话×权限记忆 · 彻底淘汰原生 MessageBox · 契约 161） | [04-224-builtin-browser-unified-permission-dialog.md](04-224-builtin-browser-unified-permission-dialog.md) |
+| 4.225 输入框占位符（placeholder）对比度与全端 ink-faint 规范收口（彻底根除暗色下 placeholder:text-ink-soft 伪正文混淆 · Tailwind 构建覆盖防御 · index.css 强制锁定 · 移动端同步基准 · 契约 162） | [04-225-placeholder-contrast-and-ink-faint-standard.md](04-225-placeholder-contrast-and-ink-faint-standard.md) |
+| 4.226 移动端文件引用与选区批注魔法贴全链路流转与快照查看（@shared 纯逻辑唯一真源 · 输入框胶囊行 · 气泡文件点击预览 · 选区按需拉取 SelectionViewSheet · 回退与队列编辑原位重建 · 契约 164） | [04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-226-mobile-magic-chips-flow-and-snapshot-viewer.md) |
+| 4.227 移动端提问气泡实体灰阶重塑与吸顶胶囊右对齐同构（提问气泡中性底阶梯 · 极淡微边框与环境阴影 · 对称大超椭圆 · pt-3 pb-1 呼吸留白节奏 · QuestionPin 右对齐同轴与去箭头 · 契约 165） | [04-227-mobile-user-bubble-contrast-and-question-pin-parity.md](04-227-mobile-user-bubble-contrast-and-question-pin-parity.md) |
+| 4.228 移动端用户提问 sent as goal 底部对齐与桌面同构（Target 图标 · 气泡外层右下对齐 · 国际化词条补齐 · 契约 169） | [04-228-mobile-user-bubble-sent-as-goal-parity.md](04-228-mobile-user-bubble-sent-as-goal-parity.md) |
+| 4.229 桌面端输入框草稿胶囊与正文穿插顺序保真与批量选区事务化对账（ChipDraftSnapshot · draftSegments · setSegments preserveWhitespace · 批量补插事务化防逐颗误剪枝 · 契约 170） | [04-229-composer-ordered-draft-segments-and-batch-sel-reconcile.md](04-229-composer-ordered-draft-segments-and-batch-sel-reconcile.md) |
+| 4.230 Claude Code 模型友好显示名与网关别名映射单一真源（@shared/claudeModelLabels · SessionRuntimeView models.labels 投影 · 移动端同构展示与搜索 · Default 双语 · 契约 171） | [04-230-claude-model-labels-shared-source-and-mobile-parity.md](04-230-claude-model-labels-shared-source-and-mobile-parity.md) |
+| 4.231 双端长文输入框光标落点继承与末尾兜底状态机（caretTextOffset · 用户主动落点解耦 · 挂载阶段 setSelectionRange · 消除 autoFocus 恒落开头 · 契约 172） | [04-231-expand-input-caret-inheritance-and-boundary.md](04-231-expand-input-caret-inheritance-and-boundary.md) |
+| 4.232 外部目标项目事件幂等去重与新建会话路由防回退（sendExternalFolderToRenderer 统一出口 · 10s 幂等时间窗口 · Windows 大小写不敏感规范化 · 根除单实例自愈重试多次派发 second-instance 导致新建会话被二次拉回新建页 · 契约 174） | [04-232-external-folder-dedupe-and-new-session-route.md](04-232-external-folder-dedupe-and-new-session-route.md) |
+| 4.233 移动端会话页＋菜单 CSS 上下文锚定重构与弹层静止态几何防抖（根除 ＋ 菜单弹出左右位移 · 触发钮 active:scale 中间态补偿 anchorPoint · 锚定角 transformOrigin 进场消扫 · 契约 175） | [04-233-mobile-plus-menu-css-anchor-and-popup-jitter.md](04-233-mobile-plus-menu-css-anchor-and-popup-jitter.md) |
+| 4.234 移动端触觉反馈（Haptics）地毯式对齐收口与全交互链路覆盖（三大类冲击与通知规范分级 · TopRails 各行条/等待队列补齐 · 消息流正文思考/摘要/工具/代码折叠全量贯穿 · 首页与会话树折叠对齐 · 工作区抽屉 Tab/目录树对齐 · 底栏与标题菜单全交互链路闭环 · 契约 176） | [04-234-mobile-haptics-carpet-parity-and-coverage.md](04-234-mobile-haptics-carpet-parity-and-coverage.md) |
+| 4.235 移动端归档中间层会话树层级塌陷根治 · 会话全量宇宙装配与归档投影乐观对齐（mergeSessionUniverse 纯函数 · treeUniverse 祖先上溯穿透 · 归档瞬间乐观投影 · HomePage 与 SessionPickerSheet 双端一致性收口 · 契约 183） | [04-235-mobile-session-tree-archive-universe-and-hierarchy-parity.md](04-235-mobile-session-tree-archive-universe-and-hierarchy-parity.md) |
+| 4.236 自动化任务体系正名「定时任务」→「自动任务 / Automations」（模块能力演进超出初始边界 · 双端全量用户可见文案重构 · 主进程通知同源升级 · 代码标识保持零 churn 稳定 · 契约 184） | [04-236-automations-module-renaming-and-visibility-parity.md](04-236-automations-module-renaming-and-visibility-parity.md) |
+| 4.237 跨端工作区与项目路径展示基名单一真源与盘根防空收口（@shared/remote pathBaseName 纯函数 · 根除 Windows 磁盘根 C:\ 与尾部分隔符路径致侧栏等处标题空白 · 桌面侧栏/新建/归档/总控台/全局搜索/文件树/工作区弹窗与移动端搜索/终端/项目分组全链路收拢 · opencode 目录入参卡片标题防空 · 契约 185） | [04-237-cross-platform-path-basename-and-root-title-parity.md](04-237-cross-platform-path-basename-and-root-title-parity.md) |
+| 4.238 移动端底部栏常驻用量图标与桌面端同构对齐（CircleGauge 图标统一 · 设置左侧常驻布局 · 点击直达用量统计抽屉 · 互斥关闭状态机 · 更多菜单冗余用量入口移除 · 契约 186） | [04-238-mobile-bottom-bar-usage-icon-and-desktop-parity.md](04-238-mobile-bottom-bar-usage-icon-and-desktop-parity.md) |
+| 4.239 思考深度全档位中性排版与流光/特异高亮彻底收敛（静态配置去动效 · 消除伪进行态隐喻 · 彻底去除加粗与特异染色 · 最大档与普通档完全同色同字阶 text-ink-soft · 双端输入框底栏视觉纯净克制 · 契约 107 与动效红线收口） | [04-239-thinking-effort-pure-neutral-styling-and-shimmer-removal.md](04-239-thinking-effort-pure-neutral-styling-and-shimmer-removal.md) |
+| 4.240 数据目录迁移增强目标预检与无损复制机制（inspectDataDir 写权限探测与磁盘空间测算 · 空间与权限前置拦截 · 预检 checking 动效与请求序号防抖 · process.noAsar 旁路 · node_modules 任意层级排除 · 符号链接不穿透 · dirSize 迁移专用预扫 · 契约 187） | [04-240-data-dir-migration-preflight-and-lossless-copy.md](04-240-data-dir-migration-preflight-and-lossless-copy.md) |
+| 4.241 双端归档会话批量删除全局互斥闸与实时进度及随时中止体系（单一中枢 runDeleteFlow · 实时对账防误杀 · 全局排他锁 · 随时停止中断与结算汇报 · 清空全部独立模态确认面 · 契约 188） | [04-241-archived-sessions-batch-delete-mutex-progress-and-abort.md](04-241-archived-sessions-batch-delete-mutex-progress-and-abort.md) |
+| 4.242 全引擎子代理真实派发任务书（taskPrompt）捕获与双端任务卡及转录流首条保真体系（抽取 StreamPane 只读消息流阅读容器 · Claude 自定义子代理出厂模板恢复 · 契约 189） | [04-242-subagent-task-prompt-capture-and-stream-pane-parity.md](04-242-subagent-task-prompt-capture-and-stream-pane-parity.md) |
+| 4.243 引擎原生 Goal 模式入口显隐能力门禁与不支持整体隐藏体系（支持保留与不支持隐藏 · 消除底栏置灰与菜单禁用不一致割裂 · 废弃不支持提示与死词条清理 · 活跃目标防御性例外保留 · 契约 190） | [04-243-goal-mode-capability-gating-and-unsupported-entry-hiding.md](04-243-goal-mode-capability-gating-and-unsupported-entry-hiding.md) |
+| 4.244 移动端边到边沉浸式软键盘接管与动效同频体系（VirtualKeyboard API 主动接管 · 边到边安全区自适应介入 · 单例引用计数退订 · 热路径防重排与 env 兜底 · data-kb-takeover 动效同频消除追赶 · 契约 191） | [04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md](04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md) |
+| 4.245 总控台卡片「已完成」徽章配色收口与状态映射解耦（消除同文案异色 · idle/closed 统归绿色 bg-ok · 隔离底层引擎生命周期干扰 · 未读黄点与 TODO 进度条正交独立 · 契约 192） | [04-245-mission-control-completed-status-badge-unification.md](04-245-mission-control-completed-status-badge-unification.md) |
+| 4.246 移动端系统公告左对齐与桌面端同构收口（后台任务完成提示去破折号与去居中 · 引擎切换 ⇄ 分割线分流 · MessageBubble system 分支与桌面 MessageItem 统一 · 契约 193） | [04-246-mobile-system-notice-left-align-and-desktop-parity.md](04-246-mobile-system-notice-left-align-and-desktop-parity.md) |
+| 4.247 总控台任务终止图标与自动任务暂停图标收归 OctagonX 统一体系（以 OctagonX 为权威规范 · 彻底淘汰孤立 Power 电源键 · 消除任务停止与自动任务暂停图标不一致 · 样式对齐 text-ink-faint 与 hover 警示红 · 契约 135 & 9） | [04-247-mission-control-task-stop-and-cron-icon-unification.md](04-247-mission-control-task-stop-and-cron-icon-unification.md) |
+| 4.248 移动端会话选项权限模式命名与桌面端同构收口（消除「普通 / 自动」与桌面「手动审批 / 全自动」命名分歧 · 接入 i18n permAsk / permAuto · 设置页与会话页文案统一 · 契约 194） | [04-248-mobile-permission-mode-naming-and-desktop-parity.md](04-248-mobile-permission-mode-naming-and-desktop-parity.md) |
+| 4.249 桌面萌宠任务态势与总控台同源对齐及伴随气泡动态度量（@shared/boardSessions 共享展示集 · 过滤赛马角色/分支/接管祖先 · 气泡展开真实高度度量与 11px 呼吸留白同构 · 契约 195） | [04-249-desktop-pet-board-sessions-parity-and-bubble-adaptive-sizing.md](04-249-desktop-pet-board-sessions-parity-and-bubble-adaptive-sizing.md) |
+| 4.250 移动端归档搜索结果卡片左滑还原与右滑删除体系（复用 ArchivedCard 滑动内核 · restoreDirection 方向映射 · 搜索结果与分类计数实时对账 · 删除二次确认守卫 · 契约 196） | [04-250-mobile-archive-search-swipe-actions.md](04-250-mobile-archive-search-swipe-actions.md) |
+| 4.251 桌面端 Sidechat 发送按钮与输入框边缘同心圆角贴合度收口（底栏内边距 px-2 pb-2 同构校准 · 消除 12px/10px 不对称偏心脱节 · 8px 全向恒定同心圆环带 · 按钮 shrink-0 弹性保护与 Tip 统一组件收归 · 契约 103） | [04-251-desktop-sidechat-send-button-concentric-corner-alignment.md](04-251-desktop-sidechat-send-button-concentric-corner-alignment.md) |
+| 4.252 桌面端内置浏览器侧栏折叠态三态觉醒指示与感知气泡（动态任务态 PlanetOrbit 星芒公转动效 · 静态存活态 Mac Dock 居中底点 · 高敏录制红色脉冲互斥 · 结构化悬浮感知气泡 webRailTip · 契约 179） | [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md) |

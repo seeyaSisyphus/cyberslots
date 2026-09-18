@@ -146,4 +146,4 @@
 
 ---
 
-> **后续演进**：已归档会话多选管理与按项目一键全选体系，已进一步升级收口并沉淀独立模块，详见 [4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系](04-214-archived-sessions-batch-selection-and-project-select-all.md)。
+> **后续演进**：已归档会话多选管理与按项目一键全选体系，详见 [4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系](04-214-archived-sessions-batch-selection-and-project-select-all.md)；批量删除与清理流程全局互斥闸、实时对账防误杀与随时中止体系，详见 [4.241 双端归档会话批量删除全局互斥闸与实时进度及随时中止体系](04-241-archived-sessions-batch-delete-mutex-progress-and-abort.md)。

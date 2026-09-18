@@ -37,5 +37,53 @@
   - **机器人离场（Dive-out）**：`pet-dive-out`（200ms 潜入收拢钻回桌面）+ 200ms 延迟 hide 状态机，消除失焦/点击时的瞬间蒸发；
   - **气泡双向弹性入场与全场景收束**：`bubble-in-down` / `bubble-in-up` 定向弹出 + 全量收起场景（超时、鼠标离开、窗口失焦、点击切会话）统一接入 160ms `bubble-out` 柔和渐隐收束状态机。
 
+### 4.28.2 悬浮伴随气泡无焦展现修复、静默预载与活跃任务生命周期收口（2026-09-17 追加）
+- **伴随气泡无焦展现（showInactive）恢复与根因排查**：
+  - **根因分析**：伴随气泡小窗（`PetBubbleWindow`）在创建时配置了 `show: false` 初始隐藏属性。此前在重构气泡位置算法（`calculatePosition`）与箭头边缘吸附偏移期间，`showBubble()` 方法中遗漏了对原生窗口显式可见状态的判断与展现调用；
+  - **问题现象**：主进程虽能正确接收到萌宠的 `pet:hover` 事件，也能从 `SessionManager` 中收集到待审批/报错/执行中的任务数据并通过 `IPC.petBubbleShow` 发送给气泡渲染层，但气泡窗口自身在操作系统桌面始终未被拉起展示（处于 hidden 状态），用户鼠标悬停在萌宠上完全看不到任何气泡和多任务抽屉；
+  - **显式无焦展现（showInactive）**：在 `showBubble()` 完成 bounds 设置与 IPC 载荷派发后，恢复显式调用 `if (!this.win.isVisible()) { this.win.showInactive(); }`，确保窗口即时无焦浮现且绝不抢占当前前台应用程序的光标焦点。
+- **静默预载（warmup）与 did-finish-load 补发机制**：
+  - **首次悬浮冷启动消除**：由于气泡窗口为按需加载独立的 `resources/slotbot/bubble.html` 本地页面，初次 hover 时同步执行 `new BrowserWindow` 与 `loadFile` 会存在短暂的页面解析白屏或 IPC 消息滞后；
+  - **启动静默预热**：在 `PetBubbleWindow` 增加 `warmup()` 接口，在萌宠露出头顶（`PetWindow.show()`）时立即触发后台静默预载，提前完成 DOM 解析与静态资源加载；
+  - **加载完成补推守护**：在 `create()` 内部加挂 `webContents.on('did-finish-load')` 监听，若页面异步加载完成时主进程已处于 `currentPayload` 展示窗口期，立即将最新任务数据补发至页面，彻底消除异步加载过程中的 IPC 消息丢失。
+- **多任务抽屉活跃任务采集完备化（getActiveTasks）**：
+  - **排除已归档会话**：遍历 `this.sessions.list()` 时，优先对 `s.archivedAt` 进行守卫过滤，已归档的历史异常或会话绝不作为活跃任务进入萌宠任务抽屉；
+  - **纳并在途派发任务（isDispatching）**：将会话状态不仅匹配 `running` 与 `starting`，同步纳入 `this.sessions.isDispatching(s.id)` 判定（涵盖定时任务、赛马重放与远程派发在途窗口），提取 `getLiveSnippet` 输出摘要作为执行中任务，使萌宠多任务抽屉与全局运行态势完全同源。
+- **自动化测试覆盖与验证**：
+  - 针对 `PetLiveAndBubble.test.ts` 补充专项测试套件，覆盖：
+    1. `showBubble` 触发时气泡窗口必须调用 `showInactive()` 无焦展现；
+    2. 多任务场景下 `tasks` 数组正确派发至 `IPC.petBubbleShow`；
+    3. `warmup()` 静默预载正常创建并加载 `bubble.html`；
+  - 11 项萌宠动效与气泡测试全部通过，全量 342 个测试套件 2788 项用例 100% 绿灯。
 
+
+### 4.28.3 桌面萌宠独立拉杆图层 CSS 作用域闭合与微章样式收口（2026-09-17 追加）
+- **问题现象与排查**：
+  - 桌面萌宠在待机（idle）状态下，角色左侧常驻悬浮一个未受任何样式修饰的纯黑文字问号 `?`；
+  - 切换到运行中（running）或等待操作（awaiting）状态时，面屏 LED 动态表情（如运行态星芒脉冲、扫描线）、头顶光环（`#halo`）等状态动效无法正常呈现。
+- **根因分析**：
+  - `resources/slotbot/pet.html` 在此前引入机械拉杆图层（`#lever`）时，第 148 行样式块结尾遗漏了闭合花括号 `}`；
+  - 由于 Chromium 现代内核原生支持 CSS Nesting（CSS 嵌套语法），样式表中紧随其后的近 400 行样式规则全被解析为 `#lever` 的内部后代选择器；
+  - 位于其后的 `<div id="awaiting-badge">?</div>`（等待操作呼吸微章）完全丢失了 `opacity: 0`、`position: absolute` 及琥珀色底色样式，退化为常规文档流元素，直接以纯黑系统默认字号渲染在 `#stage` 弹性容器内；面屏表情与光环样式亦因选择器无法命中而失效。
+- **闭合作用域与状态对齐**：
+  - 补全 `#lever` 样式规则闭合 `}`，使 CSS 树深度正确复位；
+  - 待机状态下 `#awaiting-badge` 恢复 `opacity: 0` 隐身，仅在会话真正进入 `awaiting`（待审批/待操作）状态时以琥珀色微章正常浮现脉冲；
+  - 面屏表情、雷达脑电波与黑金光环样式全链路恢复正常。
+- **自动化测试与验证**：
+  - 通过无头 Chromium 测量计算样式：待机状态下 `#awaiting-badge` 保持 `opacity: 0`、`display: flex`；`setMood('awaiting')` 后徽标以 `opacity: 1` 正常展现并伴随缩放脉冲，面屏表情切换为大眼期待；`setMood('running')` 后头顶光环 `#halo` 与扫描线正常点亮；
+  - `npm run typecheck`（Node + Web 双配置）与 `hooks-guard` 零错误通过。
+
+
+### 4.28.4 桌面萌宠任务态势与总控台同源对齐及伴随气泡动态度量（2026-09-18 追加）
+- **问题现象与排查**：
+  - 用户反馈伴随气泡多任务抽屉展开时，任务卡下边与弹框下边缘紧贴甚至贴死边框，视觉局促不协调；
+  - 任务列表首位残留了早已在宿主界面清理/结束的历史赛马角色会话报错中断信息，与总控台看板呈现的活跃态势严重脱节。
+- **根因分析**：
+  - **数据源不一致**：`PetWindow.ts` 的 `getActiveTasks()` 仅过滤了 `s.archivedAt`，未接入全应用通用的内部会话过滤与去重规范，遗漏了赛马内部角色（`raceId`）、临时分支（`sidechat`）以及切引擎接管的祖先会话（`chained`），且未排除无投递在途的纯冷启动（`starting`）；
+  - **高度猜测失真**：`PetBubbleWindow.ts` 使用硬编码公式 `30 + visibleCount * 44 + 24` 预估窗口展开高度，无法自适应不同字号与多行换行渲染，且 `#card.card-expanded` 底部内边距仅 8px，导致在 2~3 项时卡片被生硬裁切紧贴。
+- **实现细节与闭环**：
+  - 抽取 `@shared/boardSessions` 纯逻辑模块，统合 `selectBoardSessions`（过滤归档/赛马角色/临时分支并折叠祖先）与 `boardSessionLane`（泳道状态分类），总控台与萌宠 100% 同源对齐；
+  - `#card.card-expanded` 统一设置 `padding: 10px;`（上下左右对称 10px），`.task-row` 设置 `flex-shrink: 0;`；
+  - 前端展开时通过真实测量卡片渲染高度 `card.offsetHeight + 16` 上报主进程动态调整原生窗口 bounds，并在 80px 基础高度与 320px 封顶之间平滑夹紧；收起时原子恢复 80px；
+  - 实测卡片相对列表的左、右、底三侧留白绝对恒定为 11px（残差 0px），卡片底距窗口外边缘恒定 8px，彻底消除贴底和挤压变形。详见 [04-249-desktop-pet-board-sessions-parity-and-bubble-adaptive-sizing.md](04-249-desktop-pet-board-sessions-parity-and-bubble-adaptive-sizing.md)。
 > [← 返回总览](../index.md)

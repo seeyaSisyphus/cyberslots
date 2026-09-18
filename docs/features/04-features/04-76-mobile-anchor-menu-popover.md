@@ -80,6 +80,13 @@ const titleMenuStyle = (): CSSProperties => {
   - `pop-out` 离场动画可见（280ms 平滑收回，无突跳）。
 - 旧底弹 `bg-black/40` 蒙层已撤，会话内容区不再被半透明黑色蒙罩打断阅读。
 
+
+## 架构演进（2026-09-17 ＋ 菜单重构为纯 CSS 锚定与静止态几何防抖）
+
+在后续使用中发现，原 `morePopupStyle` 在按钮处于 `active:scale-90` 按压过渡态时取 `getBoundingClientRect()`，会导致弹层在弹出瞬间与回弹后产生 1~2px 的左右横向跳动，且 `.pop-in` 缺省居中缩放产生横扫感。
+2026-09-17 在 **§4.233**（详见 [04-233-mobile-plus-menu-css-anchor-and-popup-jitter.md](04-233-mobile-plus-menu-css-anchor-and-popup-jitter.md) 与 `AGENTS.md` 契约 175）中：
+1. **＋ 菜单升级纯 CSS 锚定**：彻底废弃 JavaScript 测量函数 `morePopupStyle()` 与 `moreBtnRef`，改用触发按钮外包 `relative -ml-1` + 弹层卡片 `absolute bottom-full left-0 mb-1`，打开期间零布局测量开销且随软键盘抬升天然平移；
+2. **测量浮层接入 `anchorPoint()`**：标题 ⋯ 菜单与切换引擎/Plan/Goal 提示全面接入 `anchorPoint()` 折算消除按压 scale 瞬态形变，并显式绑定 `transformOrigin: 'top left' / 'bottom left'`，消除入场扫动。
 ## 改动文件
 
 `mobile/src/pages/SessionPage.tsx`（`morePopupStyle` / `titleMenuStyle` 两个测量式 helper + `useMenuAnimation` 接入 + 遮罩改透明 + `pop-in/pop-out` 类名挂载；锚点 ref `moreBtnRef` / `titleMenuBtnRef` 接到触发按钮）

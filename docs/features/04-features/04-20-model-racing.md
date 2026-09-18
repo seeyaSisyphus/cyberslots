@@ -100,4 +100,19 @@
   - **④ 赛马页面极简克制苹果风重构与执行过程正名（`RacePage.tsx`）** —— 彻底废除「直播」术语，卡片底端操作与抽屉标题统一正名为「执行过程」；阶段轨道贯穿横线校准为 `top: 15px` 与圆圈垂直几何中心绝对对齐（消除 4px padding 偏差，残差 0.0px）；消灭角色卡片与统计卡贴边粘连（补充 `mb-3` 间距）；去油降噪，坚决贯彻苹果风（移除夸张渐变与发光阴影，采纳方案静默微胶囊，产物去除 Emoji 堆砌）；
   - **⑤ 桌面端侧栏会话行（`SessionRow`）标题右侧赛马徽标（`Sidebar.tsx`）** —— 紧跟标题右侧展示 `RaceHorse` 徽标（活跃金色、完赛浅灰），鼠标悬停 `<Tip>` 提示；
   - **⑥ 数据流与持久化健壮性（`remoteStore.ts` / `RaceOrchestrator.ts`）** —— `refreshRaces` 修复单会话刷新冲刷全局 Store Bug，采用 upsert 增量合并；编排器阶段链崩溃持久化 `interrupted = true` 与 `error` 摘要。
+
+- **★ 赛马环节名称桌面与移动端双端统一 · 三选手自适应（三规划） · 产物区两列等宽对齐与冗余文案清理（2026-09-17，功能设计遗漏与双端一致性收口，契约 177）**：
+  - **① 桌面端 HUD 节点与广播三选手自适应（`RaceCircuit.tsx` / `raceStore.ts` / `race.ts`）** —— 桌面端赛程 HUD（`RaceCircuit`）首个阶段节点此前硬编码 `raceStagePlanning`（双规划），现支持根据 `race.roles.racerC` 动态判定：存在三选手时自适应呈现 `raceStagePlanningThree`（「三规划」/「Triple planning」），两选手时维持 `raceStagePlanning`（「双规划」）；发起赛马广播公告（`raceAnnounceStarted`）同步支持三选手「三方规划中」（英文 `Three racers are planning`）；
+  - **② 移动端环节名称与桌面端 100% 同源对齐（`mobile/src/pages/RacePage.tsx` & 词条同步）** —— 彻底废除移动端此前独立的简写词条体系：节点 1 由「反驳」统一为「交叉反驳」（`raceStageRebuttal`），节点 2 由「融合」统一为「裁判」（`raceRoleJudge`），节点 4 统一为「审计」（`raceRoleAuditor`），节点 5 由「完成」统一为「统计」（`raceStageStats`），与桌面端赛程电路概念模型绝对一致；
+  - **③ 移动端产物区双列等宽网格排版（`RacePage.tsx`）** —— 产物区重构为 `grid grid-cols-2 gap-1.5` 双列等宽网格，每个产物 chip 声明 `w-full min-w-0 flex-1`，方案 A 与反驳 A、方案 B 与反驳 B 左右列等宽且文本 `truncate` 截断，左右边框垂直绝对对齐，消除 flex-wrap 换行导致的参差锯齿；
+  - **④ 参赛选手表头冗余文案清理（`RacePage.tsx`）** —— 移除「参赛选手」区块标题右侧冗余的灰色小字 `已采纳方案`（获胜选手卡片右上角已有点亮金底 `已采纳` 胶囊，顶部定稿横幅亦有明确指示，表头堆叠属视觉噪声）；
+  - **⑤ 研发与设计契约强制固化（`AGENTS.md` 契约 177）** —— 沉淀第 177 条强制契约「赛马环节双端名称统一与三选手自适应及产物双列对齐契约（强制）」。
+  - **⑥ 验证** —— `RaceCircuit.test.tsx`、`RacePage.test.tsx` 等全量 23 个赛马测试套件 135 项用例全部 100% 绿灯 PASS；移动端 PWA 构建 `npm run build:mobile` 成功。
+
+- **★ 移动端赛马产物审阅四态状态机与本地摘要降级重试闭环（2026-09-17，功能设计遗漏收口，详见 §4.151，契约 181）**：
+  - **① 根除审计报告误显暂无内容** —— 修复旧版将网络失败与空正文粗暴归入 `text ? ... : <暂无内容>` 的缺陷；
+  - **② 严谨四态状态机与请求序号守卫（`RaceArtifactSheet.tsx`）** —— 严格分流正文/失败/空态/加载中四态，通过 `reqSeqRef` 请求序号自增拦截时序竞态，卸载与迟到响应安全丢弃；
+  - **③ 本地摘要首帧展示与失败重试** —— 网络拉取失败时若持有本地快照（`race.audit` 结论与 issues），首帧直接渲染本地 Markdown 摘要并挂载轻量失败提示条与行内「重试」按钮；无摘要则居中展示失败卡片与「重试」主按钮；
+  - **④ 多语言规范化与服务端权威判空（`RacePage.tsx` / `rpcHandler.ts` / `raceProjection.ts`）** —— 本地摘要走 i18n 字典（`raceAuditSummary*` 5 键），覆盖通过、未通过与无具体 issues 全分支；主进程清理硬编码中文，判空以 `body?.trim()` 为统一标准；
+  - **⑤ 验证** —— 移动端组件测试 `RaceArtifactSheet.test.tsx`（8/8 PASS）、页面测试 `RacePage.test.tsx`（12/12 PASS）、主进程测试 `rpcHandler.raceArtifact.test.ts`（5/5 PASS）；全量 23 个赛马套件 133 项单测 100% 绿灯。
 > [← 返回总览](../index.md)

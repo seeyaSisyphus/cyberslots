@@ -127,5 +127,41 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
   - `sessionFamily.test.ts` 移除状态与标志聚合测试，固化时间戳推导与防环断言；
   - `remoteService.worktreeMerge.test.ts` 清理过时的家族 mock 字段；
   - 根目录 `AGENTS.md` 契约 22 补充固化「家族聚合仅限排序期时间推导（强制）」禁令。
+---
+---
 
-> [← 返回总览](../index.md)
+### 七、展示态与配置操作解耦：彻底杜绝置顶/锁定/归档等操作刷新 updatedAt 污染真实活动时间（2026-09-17 收口）
+
+#### 1. 问题背景与根因定位
+在家族时间戳排序与展示时间解耦后，用户提出关键问题与诉求：
+> 「置顶等操作不要改变左侧对话列表里显示的对话最近更新时间，只有对话提问等操作应该更新该时间，对吧」
+
+经深度核查主进程代码，该问题完全属于**底层持久化接口职责未分离引发的功能设计遗漏与时间戳污染**：
+1. **`touch()` 方法职责重叠**：此前主进程 `SessionManager` 内部的 `this.touch(meta)` 私有方法同时承担了「刷新 `meta.updatedAt = Date.now()`」与「元数据持久化落盘 `this.persistMetas()`」两项职责；
+2. **展示态与配置操作误调**：大量纯展示态操作（置顶、锁定、归档、标已读、重命名）及运行期配置修改（切模型、思考深度、权限模式、计划模式、定时任务去向 rail、工作区调整、合流回源等）在持久化 meta 时，均沿用了 `this.touch(s.meta)`；
+3. **产生的恶劣后果**：虽然操作当帧通过 `session.meta` 事件推送的增量 patch 中未携带 `updatedAt`，因此操作当刻渲染层可能未察觉时间跳变；但在主进程底层，`sessions.json` 已被盖上全新时间戳。应用重启或全量拉取列表后，一个几天前甚至几个月前已结束的历史会话仅仅因为用户点了一下「置顶」或「标为已读」，其最近活动时间就被篡改为“刚刚”，并在按更新时间排序的列表中被强行提至最前，严重扰乱用户的时间线与使用心智。
+
+#### 2. 架构收口与全链路实现
+确立核心原则：**会话元数据中的 `updatedAt` 仅表达该会话最后一次真实发生对话活动的时间，展示态与配置修改只持久化元数据，绝不刷新时间戳。**
+
+1. **主进程接口严格分流（`src/main/engine/SessionManager.ts`）**：
+   - 全面解耦 `updatedAt` 刷新与元数据落盘，所有展示态与配置操作直接调用 `this.persistMetas()` 执行纯落盘；
+   - **共 17 处调用点彻底改造收口**：
+     - **状态与生命周期展示态（5 处）**：置顶 `setPinned`、锁定 `setLocked`、归档/还原 `setArchived`、标记已读 `markRead`、重命名 `rename`；
+     - **会话模型与参数配置（5 处）**：模型切换 `setModel`、子代理角色模型 `setSubagentModel`、思考深度档位 `setEffort`、权限模式 `setPermissionMode`、计划模式开关 `setPlanMode`；
+     - **定时任务自动化去向（2 处）**：定时任务去向 rail 快照写入 `setCronRail`、去向决策表态 `resolveCronRail`；
+     - **工作区与引擎生命周期（5 处）**：空会话原地切引擎（`forkToEngine` 内 2 处）、工作区多根目录调整 `setSessionWorkspace`、会话关闭清理 `close`、隔离检出合流回源 `rebindFromWorktree`、隔离区数据迁移 `worktreeMigrate`。
+2. **收敛 `touch()` 的唯一合法调用面**：
+   - `this.touch()` 的作用严格收紧为**真实对话活动专用**：仅在用户 prompt 派发（普通 prompt、带图转写 prompt、命令与 skill 执行等 4 处）时调用；
+   - 会话回合开跑（`event.status === 'running'` 时 `s.meta.updatedAt = Date.now()`）与回合结算完成（`turn_end` 时 `s.meta.updatedAt = Date.now()`）继续保持时间戳盖章；
+   - 方法注释同步更新，明确「置顶/锁定/归档/已读/重命名/模型/思考/权限/工作区/切引擎等展示态与配置操作一律直接 persistMetas()，绝不刷最近活动时间」红线。
+3. **双端与配套逻辑对齐**：
+   - 渲染层 `chatStore.ts` 的 `bumpSessionUpdatedAt` 此前已严格限定在回合开跑与回合结束时调用，主进程收口后实现全端同构；
+   - 移动端通过 RPC 调用的操作（如置顶、归档、改名、标已读等）均由主进程 `SessionManager` 承载，双端同步彻底免除时间污染；
+   - 总控台（`MissionControl`）关于 `completedAt` 独立盖章的注释同步纠偏：由旧的「会被已读/改名等展示态操作刷新」修正为「因 updatedAt 在回合开跑时也会刷新，表达不了完成顺序，故完成时刻需独立 completedAt 盖章」。
+
+#### 3. 契约固化与回归验证
+- **契约固化**：根目录 `AGENTS.md` 契约 22「会话展示时间与家族排序键解耦契约（强制）」补充固化该操作分类与红线禁令；
+- **验证结果**：`npm run typecheck`（Node + Web 双配置 + 162 个 hooks-guard 静态守卫 + check-reuse 架构检查）零错误通过。
+
+ > [← 返回总览](../index.md)

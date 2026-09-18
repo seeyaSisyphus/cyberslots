@@ -6,4 +6,11 @@
 - 范围：仅主对话区 ChatView（sidechat 侧栏与赛马泳道空间小暂不启用）
 - 实现：`src/renderer/src/components/QuestionPin.tsx`（挂载于 ChatView 消息滚动区顶部浮层）+ index.css `question-pin-in` 入场动画；i18n 词条 `pinnedQuestionJump`（zh+en）
 
+## 移动端 PWA 同构收口（2026-09-17）
+- **移动端移植与对齐**：移动端实现 `mobile/src/components/QuestionPin.tsx`，与桌面端完全保持一致的交互哲学——**右对齐（`justify-end px-4`）呼应右浮动的用户提问气泡**；
+- **纯文本无箭头**：移除多余的 `↑` 向上箭头，仅展示纯提问文本单行截断（`truncate`），释放窄屏横向空间并消除操作视觉噪音；
+- **材质同源**：采用 `color-mix(in srgb, var(--bg-hover) 90%, transparent)` + `backdrop-filter: blur(16px)` + 细微边框，与新的中性实体用户气泡同色系呼应；
+- **事件监听守卫**：补齐 `addEventListener('scroll', run, { passive: true })`，确保真机滚动时实时精准计算接棒与推出；
+- 详见 [04-features/04-227-mobile-user-bubble-contrast-and-question-pin-parity.md](04-227-mobile-user-bubble-contrast-and-question-pin-parity.md)。
+
 > [← 返回总览](../index.md)

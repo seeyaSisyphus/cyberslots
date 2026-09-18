@@ -53,5 +53,6 @@
   - 静态 AST 检查：`node scripts/hooks-guard.mjs` 214 个文件全部合规；
   - 单元测试：`vitest run src/renderer/src/chipMarkers.test.ts`（14/14 PASS）、`vitest run src/main/engine/SessionManager.undo.test.ts`（5/5 PASS）；
   - 实测覆盖：输入框与气泡内点击代码/终端选区大窗查看、Soft Wrap 折行切换、一键复制全文、超 12,000 字符截断警示、输入框点击文件胶囊右侧打开预览、排队项选区点击查看、提问回退后选区胶囊原位无损恢复。
+- **移动端全链路魔法贴与快照查看支持（2026-09-17）**：移动端全面对齐桌面端魔法贴能力，支持文件引用独立胶囊行（`draftFiles`）、气泡文件胶囊点击直接在 `WorkspaceFilesSheet` 抽屉查看代码预览；支持选区与批注轻量投影及按需拉取（`session.selectionSnapshot`），通过贴底通栏抽屉 `SelectionViewSheet` 查看代码行号、折行与批注元数据；提问回退与队列编辑全链路无损还原文件胶囊（详见独立模块文档 [04-226-mobile-magic-chips-flow-and-snapshot-viewer.md](04-226-mobile-magic-chips-flow-and-snapshot-viewer.md) 与契约 164）。
 
 > [← 返回总览](../index.md)

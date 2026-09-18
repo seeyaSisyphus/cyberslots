@@ -34,16 +34,10 @@
   ```
 - 两个按钮各自保持独立的微型点击反馈（`active:scale-95 active:bg-bg-hover rounded-md`），点击模型名弹出模型选择浮层，点击深度弹出滑轨抽屉，交互直觉且互不干扰。
 
-### 2.3 严格忠实色彩语义与次级参数字阶微差（方案 2 落地）
-- **判定拉满档位**：
-  ```tsx
-  const isMax = !followDefault && index === available.length - 1;
-  ```
-- **普通档位（Off / Low / Medium / High / Auto）**：
-  - 文字颜色保持中性墨色 `text-ink-soft hover:text-ink`，**绝不带金色**，忠实维持中性克制；
-  - 字号微调为小半号 `text-[10.5px] font-medium`，与模型名称（`text-[11.5px] font-medium`）形成优雅柔和的次级参数字阶层次，即使无任何色彩高亮与标点，用户也能一眼区分模型与深度；
-- **最大拉满档位（Max / xhigh）**：
-  - 文字呈现高亮金色 `text-[11px] font-semibold text-accent hover:opacity-85`，并自动挂载既有的 `.effort-max-label` 金色璀璨流光动效；
+### 2.3 严格忠实色彩语义与次级参数字阶微差（全档位中性墨同质收敛）
+- **字阶微差与中性色板**：
+  - 所有思考深度档位（含最大档 Max / xhigh）统一为小半号 `text-[10.5px] font-medium text-ink-soft hover:text-ink`，与模型名称（`text-[11.5px] font-medium`）形成优雅柔和的次级参数字阶层次；
+  - **2026-09-17 演进（去流光 · 去加粗 · 全档位统一中性墨色，详见 §4.239）**：最大思考深度文字彻底去掉流光动效与特异金色高亮，全档位（含最大档 Max）统一保持标准 `text-[10.5px] font-medium text-ink-soft`，不加粗、不带金色、无流光动效，纯白及各主题下保持纯净自然，彻底杜绝静态配置占用进行态动效隐喻与视觉噪点；
 - **单模型无深度状态**：
   - 当当前模型或引擎无多档思考深度时（`!hasEffort`），右侧组件自动隐藏，左侧模型名平滑独立展示。
 

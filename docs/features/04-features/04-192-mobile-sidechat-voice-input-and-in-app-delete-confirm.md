@@ -38,12 +38,13 @@
 2. **附着微抽屉自适应交互（`VoiceInputOverlay`）**：
    - 将 `VoiceInputOverlay` 紧贴在 Sidechat 迷你输入框正上方作为附着抽屉渲染，随输入框单行/多行或带图预览高度自然升降，彻底避免悬空断层；
    - 抽屉内完整支持 5 根拟物高斯声浪柱呼吸（`sttVolume`）、倾听中中性墨双层流光（`.activity-text`）、实时转写跳字预览（`sttLiveText`）与 2px 细圆角金色发光胶囊光标（`.voice-cursor`）；
-3. **光标选区智能回写与发送收敛（`finishVoiceInput`）**：
+3. **光标选区智能回写与两段式收尾发送收敛（`finishVoiceInput` & `completeVoiceFinish`，契约 167）**：
    - 录音期间文本不在输入框实时跳动，仅在微抽屉流式预览以减少视觉抖动；
-   - 点击停止按钮时，通过 `spliceVoiceText` 基于录音开始瞬间的光标快照与选区范围，智能插入或精准替换文本，并自动补齐中英文防粘连空格；
-   - **发送按钮自动收敛闭环**：若用户在录音过程中直接点击发送按钮，系统自动触发 `finishVoiceInput`，将在途识别出的完整语音文本与既有草稿无缝拼接后立即执行 `send()`，确保用户录音不丢失；
+   - 点击停止按钮时仅开启最长 600ms Graceful Flush Window 异步冲刷窗口，不封纪元，继续吸纳云端回冲的句尾稳态结果；冲刷结束或收到 `onStopped` 自动结算落框；
+   - **发送按钮强制同步结算**：若用户在录音过程中直接点击发送按钮，系统自动触发 `completeVoiceFinish` 强制结算落框，将在途识别出的完整语音文本与既有草稿无缝拼接后立即执行 `send()`，确保副分支中录音 100% 零丢失；
+   - **分句提升与去重**：分句切换若上一句 final 缺失自动将 interim 提升累计防覆盖，迟到 final 经 `sentenceDedupeKey` 归一化去重；
 4. **生命周期防护与返回键拦截**：
-   - 切分支或组件卸载时，自动递增 `sttEpochRef` 并调用 `sttClientRef.current?.abort()`，彻底释放麦克风音频流；
+   - 切分支、重新打开录音或组件卸载时，前置触发 `completeVoiceFinish` 同步清算落框，递增 `sttEpochRef` 并调用 `sttClientRef.current?.abort()`，彻底释放麦克风音频流并避免旧定时器杀死新会话；
    - 挂载 `useBackIntercept(sttActive, stopVoiceInput, { modal: 'voice-input' })`，录音期间用户按物理返回键优先停止录音，而非关闭 Sidechat 覆盖层。
 
 ### 3.2 废除 `window.confirm`，引入应用内自定义删除模态窗（`SideChatOverlay.tsx`）

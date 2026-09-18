@@ -36,7 +36,7 @@
 - **泳道头部与卡片引擎位逐像素对齐（2026-08-12 QA 实测补齐）**：泳道标题行图标左缘对齐卡内引擎图标列 —— `BoardColumn` 头部 `pl-[14px]`（= 子区 `px-0.5` 2px + 卡片 `p-3` 12px，泳道图标从 content 边缘 8px 移到 14px 与 EngineIcon 同位）；泳道标题文字左缘对齐卡内标题 —— 头部 `gap-2`（14 + icon13 + 8 = 35px = 卡片 `px-0.5`2 + `p-3`12 + EngineIcon13 + `gap-2`8 = 35px），泳道类别文字（进行中/等你处理/最近完成）与卡内标题同列
 - **头部横向对齐（2026-08-12，顶部横向对齐带）**：总控台头部（标题 + 键盘提示 + 搜索框）容器统一 `h-12`（原 `px-6 pb-3 pt-5` 自撑，中线 y≈75）——与左侧「新对话」按钮、会话头部、右侧 dock tab 栏同一条水平对齐带，标题/键盘提示/搜索框中线同落 y=64；下方「全部」过滤胶囊行 `pt-[5px]` 使胶囊中线（y=107）与左侧 SESSIONS 行（文字+搜索/筛选钮行）同线，见 §4.1 顶部横向对齐带
 - **总控台看板分桶与卡片状态解耦「引擎启动中」（2026-09-11，功能设计遗漏与状态语义收口）**：此前总控台「进行中」看板泳道将 `meta.status === 'starting'` 会话直接归入进行中泳道，卡片状态徽章带有脉冲动效，使尚未处理对话的冷启动会话长期占用进行中看板视线。属「看板泳道未解耦引擎底层启动与对话真实执行」的功能设计遗漏与收口。
-  - **① 独立分桶纯函数 `partitionBoardSessions`（`src/renderer/src/components/mission/MissionControl.tsx`）** —— 明确看板分桶规则：`starting` 是引擎生命周期状态，不是对话回合在途；单独出现时不进 `running` 泳道，落入默认 `done` 泳道；只有处于真实 `running` 或存在发送/主进程投递在途（`sending[s.id] || dispatching[s.id]`）时才进入 `running` 泳道；
+  - **① 独立分桶纯函数 `partitionBoardSessions`（`src/renderer/src/components/mission/MissionControl.tsx`）** —— 明确看板分桶规则：`starting` 是引擎生命周期状态，不是对话回合在途；只有处于真实 `running` 或存在发送/主进程投递在途（`sending[s.id] || dispatching[s.id]`）时才进入 `running` 泳道；其余会话须真正具备完成记录（`completedAt != null`）才进入 `done` 泳道，纯空对话（`starting` / `idle` / `closed` 且无完成记录）不属于任务看板的任何泳道，彻底根除空白无效卡片污染；
   - **② 卡片状态徽章动效降级与分流（`src/renderer/src/components/mission/SessionCard.tsx`）** —— `STATUS_STYLE.starting` 移除 `animate-pulse` 动效，改为静态金色圆点（`dot: 'bg-accent'`）+「正在启动」文字；`busyUi` 与 `live` 判定显式排除单纯的 `starting`（仅当 `starting` 叠加发送在途时才展现 BrandSpinner 动效）；
   - **③ 自动化单测验证** —— 在 `src/renderer/src/components/mission/MissionControl.runningOrder.test.ts` 补充针对性单元测试 `partitionBoardSessions · 引擎启动态与对话进行中解耦`（验证 starting 单独出现进 done 桶不进 running 桶、starting 叠加 sending/dispatching 进 running 桶，2/2 PASS）；`npm run typecheck` 全量通过。
 - **任务卡片代码变更水平对齐修复与防破坏守卫（2026-09-12，排版体验与混排契约收口）**：用户反馈「总控台里 代码变更没有水平对齐，你要检查，不要影响到其他位置。这里总是好了又坏，代码加上注释，改好了之后不要动」。根因分析：此前在做跨端编辑卡对齐重构时，将全局同类场景（`SessionCard.tsx`）顺手改为了 `items-baseline`；但系统设计漏掉了关键场景：当首项（文件数）包含嵌套在 `flex items-center` 的 `<FileDiff size={11} />` SVG 矢量图时，Flexbox 基线规范将其合成基线计算在 SVG 底边；而后方的 `+N` 与 `−N` 是普通文字节点（拥有真实 font baseline）；浏览器将 SVG 底边与文本基线强制对齐，导致后方文字被强行下沉整整 **2.00px**，整行行高亦被虚高撑大至 13px，视觉上图标悬空、数字下沉，单行水平对齐彻底破坏。属「混排基线规则滥用于嵌套 SVG 容器」的排版体验与设计契约收口。
@@ -61,4 +61,20 @@
   - **④ 键盘流新增 `s` 键（`MissionControl.tsx`）** —— 选定会话卡片时按 `s` 派发 `mc:steer` 事件，直接原地唤起目标会话追加输入框并自动聚焦，全键盘盲操无缝交互；
   - **⑤ 状态指示器与侧栏同构** —— 执行中/后台挂起统一使用 12px BrandSpinner，等待操作使用 CircleHelp pulse，被打断优先呈现琥珀点；
   - **⑥ 单元测试保障** —— `SessionCard.steer.test.tsx` 针对空白归零、右上角胶囊渲染、`s` 键事件响应与输入框展开/自动收起编写单测（4/4 PASS）。
+
+- **总控台会话卡片中止按钮语义重塑与视觉收口（2026-09-17，功能设计遗漏与交互体验收口，详见 §4.207）**：此前卡片右上角悬浮操作胶囊中的会话中止按钮使用细单线框小方块（`<Square size={12} />`），视觉隐喻与单选/复选框或纯占位混淆，缺乏终止运行的语义，用户反馈未 hover 见红底与 tip 时完全无法判定其功能。现全面收口：
+  - **① 替换歧义图标（Square → OctagonX）** —— 废除无语义细线方框，统一采用全应用标准的八角停标 `<OctagonX size={13} />`（与总控台顶部的全部停止及赛马中断按钮同构），尺寸提升至 13px 对齐胶囊同级按钮，八边形带 X 轮廓清晰呈现停止语义；
+  - **② 常态中性与悬浮警示红（`SessionCard.tsx`）** —— 保持胶囊常态低调中性灰（`text-ink-faint`），消除常驻红点的视觉噪点；鼠标悬停该按钮时即时触发高亮与红底反馈（`hover:bg-err/15 hover:text-err`），兼顾整体克制感与操作警戒度；
+  - **③ 取消态红色三星动效对齐** —— 取消中（cancelling）的 `BrandSpinner` 动效色由原 `var(--accent)`（金黄）调整为 `var(--err)`（红色），与全部停止在途状态完全同构；
+  - **④ 无障碍与单测补齐** —— 补齐 `aria-label` 属性；在 `SessionCard.steer.test.tsx` 补充中止按钮渲染、类名与调用断言（5/5 PASS）。
+
+- **总控台卡片「已完成」徽章配色收口与状态映射解耦（2026-09-18，消除同文案异色，详见 §4.245）**：此前看板「最近完成」列中，卡片状态徽章映射表（`STATUS_STYLE`）粗暴复用了底层连接状态，导致同为展示「已完成」文案的会话出现分裂异色：活跃空闲（`idle`）呈绿色（`bg-ok / text-ok`），而关闭/未挂载句柄态（`closed`）呈灰白色（`bg-ink-faint / text-ink-faint`），易使用户误判为任务完成度不同。现重构收口：
+  - **① 完成徽章统一绿色（`SessionCard.tsx`）** —— `closed` 状态在 `STATUS_STYLE` 中统一配置为 `{ dot: 'bg-ok', text: 'text-ok' }`，与 `idle` 100% 视觉同构，彻底消除同文案异色；
+  - **② 隔离引擎生命周期管理细节** —— 底层适配器进程是否回收或冷启动历史恢复不再干扰展示层业务语义；
+  - **③ 未读与 TODO 正交独立** —— 保持独立金色小圆点（`meta.unread`）提示未读，TODO 任务计划由卡面 `PlanBar`（4px 横向绿条 + `done/total`）独立忠实表达，三者互不连带；
+  - **④ 专属单测与回归验证** —— 新增 `SessionCard.status.test.tsx` 单元测试（15/15 PASS），覆盖 `idle`/`closed` 绿色同构、未读金点正交、TODO 进度独立以及其他运行/等待/打断状态无回归。
+- **总控台任务终止图标与自动任务暂停图标收归 OctagonX 统一体系（2026-09-18，详见 §4.247 独立模块文档）**：此前总控台「执行中」会话卡片中止按钮使用 `OctagonX`（提示「停止」），而顶部自动任务临近执行行（`CronRow`）孤立使用了电源开关符号 `<Power />`（提示「暂停任务」）且常态常驻绿色，导致同一面板下两处任务终止/暂停操作的视觉隐喻严重割裂。现全面收归统一：
+  - **① 全面收敛至 OctagonX** —— 废除孤立的 `Power` 图标，`CronRow` 暂停按钮统一采用 `<OctagonX size={11} />`，严格恪守 `AGENTS.md` 第 135 条契约；
+  - **② 样式与交互同构** —— 静息态统一为中性弱墨色 `text-ink-faint`（与同行的 Search、Play 一致，消除常驻绿），鼠标悬停点亮警示红 `hover:bg-err/15 hover:text-err`，与 `SessionCard` 停止按钮 100% 同构；
+  - **③ 几何居中与偏心清除** —— `OctagonX` 具备完全轴对称特性，在 `self-center` 下天然居中，彻底清除了旧版 `Power` 图标的 `-translate-y-[1px]` 偏心补偿。
 > [← 返回总览](../index.md)

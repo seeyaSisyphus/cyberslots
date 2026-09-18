@@ -72,6 +72,7 @@
 - **原位置换与空白归零**：彻底从文档流中移除卡片底部的独立操作行容器，静止态卡片高度由内容真实贴合包裹，底部空白彻底归零。单卡平均高度从 ~115px 降至 ~86px，**空间利用率提升 25%~30%**，一屏同屏监控卡片由 3~4 张扩容至 **5~6 张**；卡片平时在右上角展示紧凑的状态指示与相对时间，hover 或 steerOpen 时平滑淡入置换，卡片垂直高度绝对恒定（Zero Height Jitter）；
 - **事件闭环与自动收敛**：`SessionCard` 通过 `useEffect` 监听 `mc:steer` 事件，若 `sessionId === meta.id` 则自动翻转 `setSteerOpen(true)`，展开卡内指令输入卡片并自动聚焦输入框；指令键入按 Enter 提交后，自动调用 `setSteerOpen(false)` 收起输入框并调用 `steerLive` 注入后台任务，随后短暂展示成功提示即刻恢复紧凑，达成「平时零占位、用时展开、发完即走」；
 - **独立单元测试覆盖**：在 `SessionCard.steer.test.tsx` 建立测试用例，覆盖无底衬空白占位、右上角胶囊渲染、点击与键盘流快捷展开、以及 Enter 提交后自动收起全流程（4/4 PASS）。
+- **中止按钮语义与视觉收口（2026-09-17 追加）**：操作胶囊内的单会话中止按钮此前误用细单线框小方块（`<Square size={12} />`），语义模糊易被误读为复选框或占位符；现升级为全应用统一的八角停标 `<OctagonX size={13} />`（与顶部全部停止及赛马中断同构），常态维持胶囊低调中性灰（`text-ink-faint`），鼠标悬停即刻点亮红底警示（`hover:bg-err/15 hover:text-err`），取消在途 BrandSpinner 动效色对齐红色（`var(--err)`），补齐 `aria-label` 属性。
 ### 3.3 状态指示器与侧栏规范完全同构
 对齐 `AGENTS.md` 的「会话状态图标统一映射（SSOT）」规范：
 - 执行中（`running`）或后台挂起（`bgRunning`）统一使用 `BrandSpinner size={12} color="var(--accent)"` 三星脉冲动效；
@@ -83,18 +84,19 @@
 ## 4. 关键改动文件清单
 
 - `src/renderer/src/components/mission/MissionControl.tsx`：键盘流监听中增加 `s` 快捷键，支持派发 `mc:steer` 事件；
-- `src/renderer/src/components/mission/SessionCard.tsx`：接入 `mc:steer` 监听，重构操作栏为右上角悬浮置换胶囊，对齐状态图标规范；
-- `src/renderer/src/components/mission/SessionCard.steer.test.tsx`：针对 `s` 键触发、输入框展开与发送/取消状态机编写完整单测（4/4 PASS）。
+- `src/renderer/src/components/mission/SessionCard.tsx`：接入 `mc:steer` 监听，重构操作栏为右上角悬浮置换胶囊，中止按钮由 Square 方块重塑为 OctagonX 停标与悬浮警示红，对齐状态图标规范；
+- `src/renderer/src/components/mission/SessionCard.steer.test.tsx`：针对 `s` 键触发、输入框展开、发送/取消状态机以及中止按钮样式与调用编写完整单测（5/5 PASS）。
 
 ---
 
 ## 5. 验证结果
 
 1. **自动化单测验证**：
-   - 运行 `npx vitest run src/renderer/src/components/mission/SessionCard.steer.test.tsx`，4 项单元测试全量通过：
+   - 运行 `npx vitest run src/renderer/src/components/mission/SessionCard.steer.test.tsx`，5 项单元测试全量通过：
      - `mc:steer` 事件准确定向唤起指定 `sessionId` 卡片的 Steer 输入框；
      - 派发其他 `sessionId` 的事件不影响当前卡片；
-     - 取消或提交操作后 `steerOpen` 准确回置为 false。
+     - 取消或提交操作后 `steerOpen` 准确回置为 false；
+     - 中止按钮渲染八角停标、常态中性与悬浮高亮类名正常、点击触发 `cancelSession`。
 2. **交互体验实测**：
    - 在总控台使用 `j`/`k` 移动光标，按 `s` 瞬间唤起输入框，键入内容后回车直接向在途会话投递指令；
    - 鼠标滑过总控台卡片时，右上角胶囊丝滑淡入置换，整张卡片与看板列没有任何高度跳动或内容抖动。

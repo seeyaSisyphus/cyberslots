@@ -98,6 +98,13 @@
   - **③ 全行文本 items-baseline 水平绝对贯通（`UsageQuota.tsx`）** —— 移除破坏基线的嵌套 `items-center`，行容器及左右子项统一为 `items-baseline`；左侧时间窗图标挂载 `self-center`（居中而不影响基线），使「5小时」汉字、百分比数字与倒计时小字在全行处于同一水平基线（垂直残差 $\le 0.5\text{px}$）；
   - **④ 研发与设计规范沉淀（`AGENTS.md`）** —— 在根目录 `AGENTS.md`【行内混排对齐规范（强制）】第 19 条沉淀「桌面账号配额卡片数据列定宽成列与全行基线贯通规范（强制）」；
   - **⑤ 自动化测试全量验证** —— 全工程 `npm run typecheck`（Node + Web 双配置 + hooks-guard）零错误通过；全量自动化测试（274 测试文件 / 2067 单测）全数通过。
+
+- **用量统计看板专用大数展示与口径解耦恢复（2026-09-17 追加，功能设计与业务口径解耦收口，契约 178）**：用户明确质问「不是说 token 一律用 M 和 K 吗？怎么用量统计页，用量统计页还是原来的逻辑！」，要求用量统计页面严格保持其原本的展示逻辑，不得与普通对话/赛马等业务场景的 `fmtTokens` 紧凑格式混淆。
+  - **① 业务场景分流与职责解耦（`src/shared/format.ts`）** —— 明确区分 `fmtTokens` 与 `fmtShort` 的定位：普通对话消息流统计行、赛马卡片对决区、执行过程抽屉头部实时用量等高频紧凑展示区，统一采用 `fmtTokens`（无逗号、紧凑 `M` 与 `k`，杜绝中文字符与千分位）；而**用量统计看板（桌面 UsageView、移动端 UsageStatsTab 与 SessionUsageSheet）** 是专业的数据报表与账单页面，其核心诉求是精确数字与本土化大数，必须采用 `fmtShort`（中文 $\ge 1$ 亿走“亿”、$\ge 1$ 万走“万”，低位走 `fmtTokens`；英文走 `k/M/B`）；
+  - **② 总 Token 看板千分位与约算并列呈现（`UsageStatsTab.tsx` / `UsageView.tsx`）** —— 总 Token 大数字看板恢复为完整的千分位整数 `fmtInt(totals?.totalTokens ?? 0)`（如 `813,623,456`），下方并列恢复约算副标题 `≈ fmtShort(totals?.totalTokens ?? 0, lang)`（如 `≈ 8.14 亿`，英文 `≈ 813.62M`），兼顾绝对精确度与大数直观感；
+  - **③ 核心指标卡与按模型明细列表口径恢复（`UsageStatsTab.tsx` / `SessionUsageSheet.tsx`）** —— MiniStat 指标卡（输入、输出、缓存）与 ModelRow / 按模型明细卡中恢复使用 `fmtShort`，杜绝因粗暴全局替换导致用量看板退化；
+  - **④ 研发与设计契约强制固化（`AGENTS.md` 契约 178）** —— 沉淀第 178 条强制契约「用量统计看板专用大数展示与口径解耦契约（强制）」。
+  - **⑤ 自动化测试全量验证** —— `src/shared/format.test.ts`、`UsageStatsTab.test.tsx`、`SessionUsageSheet.test.tsx` 38 项单测全部通过；`npm run typecheck` 双配置零错误通过。
 - 实现：`src/main/usage/providerQuota.ts`、`src/main/usage/dshCredential.ts`、`src/main/usage/ompQuota.ts`、`SessionManager.usageStats`、`src/renderer/src/components/UsageView.tsx`（大窗+趋势图+日历选择器）/ `UsageQuota.tsx`（入口按钮+小窗+QuotaRow+useProviderQuotas + `OmpAccountsGrid`/`OmpQuotaRow`/`useOmpQuota`）、`mobile/src/components/UsageStatsTab.tsx`（`OmpAccountRow`）；i18n `usage*` / `quota*` / `quotaLeft` / `quotaDaily` 词条（zh+en）
 
 > [← 返回总览](../index.md)

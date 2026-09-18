@@ -13,6 +13,8 @@
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
 - **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。**2026-09-17 加固**（收口时序 · 清单 SSOT · 裁图按 tab 分账 · send/tochat 双入口同闸 · 同组单 tab 在录互斥）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md) §8。
 - **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
+- **全量权限自绘确认闸与本对话记忆（2026-09-17 新增）**：网页权限在 ask 模式下彻底废除系统原生 MessageBox；全面收拢至自绘确认闸（主窗口 React WebPermissionDialog + 弹出窗 popup.html TS 模态），支持 openExternal / 地理位置 / 通知 / 麦克风与摄像头 / 指针锁定 / 全屏 / 未知权限兜底；SSO 客窗权限自动路由所属会话窗口；提供「允许 / 本对话一律允许 / 拒绝 / 本对话一律拒绝」四键交互，纯内存按「本对话 × 权限类型」记忆。详见独立模块文档 [04-224-builtin-browser-unified-permission-dialog.md](04-224-builtin-browser-unified-permission-dialog.md)。
+- **侧栏导航三态觉醒指示体系与动态感知气泡（2026-09-17 新增）**：右侧栏 Globe 按钮折叠态三态指示 —— 加载中挂 PlanetOrbit 天体引力公转星轨动效、后台存活闲置展示 Mac Dock 同款 4px 居中圆点底点、录制中红点高敏脉冲互斥；悬浮 Tip 升级为结构化卡片（展示加载状态/独立窗口/标签页数 + 活动页标题/URL）。
 
 > [← 返回总览](../index.md)
 
@@ -176,4 +178,25 @@
   - **真实窗口探针**：`scripts/probe-window-placement.mjs`（8/8 PASS）实测主窗与弹出窗负 y 真实纠偏；`scripts/probe-popup-focus.mjs`（6/6 PASS）实测最小化与隐藏后真机获得焦点；
   - **像素探针**：`scripts/probe-popup-focus-ui.mjs`（10/10 PASS）在真实编译产物 CSS 下确认暗亮两套主题图标与文字墨迹中心残差 ≤ 0.60px（满足 ≤1px 契约），按钮无换行无溢出。
 
+
+## 本对话新增 / 完善的内置浏览器能力（侧栏导航三态觉醒指示体系与动态感知气泡 · 网页加载引力星轨 · Mac Dock 存活底点，2026-09-18，详见独立模块文档 [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md)）
+
+用户在使用内置浏览器协同开发时反馈体验痛点：当右侧面板折叠收起时，除了高敏的录制状态在侧栏图标挂红色角标外，用户对内置浏览器的后台运行状态完全处于黑盒盲区 —— 不知道网页是否仍在加载中、后台是否有存活且打开的页面、更不知道当前驻留在哪个网页上。经研判，该问题属于**折叠态下工具运行感知与背景存活指示的功能设计遗漏收口**。全面实施「**侧栏导航按钮三态觉醒指示体系与结构化感知气泡**」：
+
+- **动态任务态：天体引力公转星轨动效（`PlanetOrbit`）**：
+  - 当内置浏览器处于网页加载态（`webView.status === 'loading'`）时，右侧栏的 Globe 地球导航按钮（`RailButton`）挂载天体引力公转星轨组件 `PlanetOrbit`（公转半径 12.5px，携带三颗错峰脉冲星芒公转绕转），与赛马电路星轨同构，赋予后台在途网页加载极富科技感与品牌辨识度的动态视觉反馈。
+- **静态存活态：Mac Dock 极简存活底点指示（`bg-ink-faint`）**：
+  - 当后台存在已打开的标签页（`webView.tabs.length > 0 || webView.url`）且当前闲置非加载、右侧面板处于折叠未展开状态时（`webAlive && !panelOpen`），`RailButton` 底部正中呈现一颗 4px 直径的居中低对比度圆点（`h-1 w-1 rounded-full bg-ink-faint`），沿袭 Mac Dock 存活底点经典心智，明确告知用户当前会话后台已有浏览器实例在驻留保活，消除“误以为后台没开”的重复点击焦虑；展开面板时底点自然隐退。
+- **录制高敏报警态：红色脉冲角标最高优先级（`badge='record'`）**：
+  - 当页面录制处于活跃状态时（`webRecording === true`），右上角红色脉冲圆点（`bg-err animate-pulse`）拥有最高视觉优先级，互斥压制底点指示，确保敏感审计信号在任何情况下均绝对权威可见。
+- **结构化状态感知悬浮气泡（`webRailTip`）**：
+  - 侧栏按钮悬停 Tip 彻底脱离单一静态名词「内置浏览器」，重塑为结构化信息卡片：
+    - 首行标题栏展示「内置浏览器」，紧随其后依状态动态展示微徽标：加载中展示高亮金色「· 正在加载…」（`railWebLoading`）、独立窗口展示「· 独立窗口运行中」（`railWebPopped`）、多标签页展示小号灰字「({n} 个标签页)」（`railWebTabsCount`）；
+    - 次行展示当前活动页面的真实标题（`webView.title`）或 URL，自适应截断省略（`max-w-[240px] truncate text-ink-soft`），使用户在无需展开面板的前提下，仅凭悬停即可秒级洞悉后台网页的完整上下文。
+- **双语国际化支持（`src/renderer/src/i18n/domains/panels.ts`）**：
+  - 补齐中英文词条字典：`railWebLoading`（中文「正在加载…」/ 英文「Loading…」）、`railWebTabsCount`（中文「{n} 个标签页」/ 英文「{n} tab(s)」）、`railWebPopped`（中文「独立窗口运行中」/ 英文「Running in detached window」）。
+- **自动化测试与全量回归验证**：
+  - 新增 `src/renderer/src/components/PlanetOrbit.test.tsx`（3/3 PASS）与 `RailButton.test.tsx`（6/6 PASS）；
+  - 回归套件 `WebBrowserPanel.popupFocus.test.tsx` 与 `MdLink.test.tsx`（38/38 PASS）全绿；
+  - `npm run typecheck`（Node + Web 双配置 + 516 个 hooks-guard 文件 + 906 个 check-reuse 检查）全部零警告零错误通过。
 [→ 返回总览](../index.md)

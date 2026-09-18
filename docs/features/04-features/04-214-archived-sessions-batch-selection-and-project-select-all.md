@@ -114,3 +114,7 @@
    - `npm run typecheck:node`：通过；
    - `npm run typecheck:web` + `scripts/hooks-guard.mjs`（462+ 文件 React Hook AST 守卫）：100% 零错误通过；
    - `npx tsc --noEmit -p mobile/tsconfig.json`：通过。
+
+---
+
+> **后续演进**：已归档会话批量删除与清理流程，已进一步升级为全局单飞互斥闸、实时对账防误杀、实时进度可视化与随时停止中止体系，详见 [4.241 双端归档会话批量删除全局互斥闸与实时进度及随时中止体系](04-241-archived-sessions-batch-delete-mutex-progress-and-abort.md)。

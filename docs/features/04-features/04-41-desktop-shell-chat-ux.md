@@ -6,7 +6,7 @@
 
 - **窗口记位（`src/main/windowState.ts`）**：主窗口 normal bounds 300ms 防抖写入 `settings.windowBounds`；启动时恢复并做多显示器相交校验（拔掉外接屏后自动回退主显示器 80%×90% workArea）；最大化 / 最小化 / 全屏不覆盖正常尺寸；关闭时同步 flush 最后一次尺寸。
 - **全局缩放（同文件）**：`Ctrl/Cmd + / - / 0` 由主进程 `before-input-event` 拦截，范围 75%–150%（步进 10%），所有 BrowserWindow 统一生效并持久化到 `settings.zoomFactor`；设置 → 通用新增缩放控件（- / 百分比 / + / 恢复 100%）。
-- **开机自启（`settings.openAtLogin`）**：仅打包后的 Windows / macOS 写系统登录项；dev 模式 `supported=false`，设置页开关禁用并提示。IPC：`app:login-item-get / app:login-item-set`。
+- **开机自启（`settings.openAtLogin`）**：仅打包后的 Windows / macOS 写系统登录项；dev 模式 `supported=false`，设置页开关禁用并提示。IPC：`app:login-item-get / app:login-item-set`。Windows 平台显式指定注册表值名为品牌名 `CyberSlots`（消除任务管理器启动页 AUMID 串），并实现基于 `launchItems` 的状态对账与启动自愈迁移（详见本模块第九节）。
 
 ## 二、托盘增强（`src/main/index.ts`）
 
@@ -59,6 +59,20 @@
   - `showMainWindow()` 统一 `show → restore → focus`，Windows 平台追加 `app.focus()` 应对前台锁，提升托盘点击、开机自启与二次启动唤回成功率。
   - `second-instance` 复用 `showMainWindow()`，不再自行拼装裸 `show/focus`。
 - **验证**：`npm run typecheck:node` 零错误；`npm run build` 通过；`git diff --check` 干净。
+## 九、Windows 开机自启品牌注册表键名与自愈迁移（2026-09-17）
+
+- **背景与痛点**：用户在设置中开启「开机自启动」后反馈：在 Windows 任务管理器的「启动」选项卡中，本应用显示为生硬的内部 AUMID 字符串（`com.cyberslots.desktop`），用户提问「自启能就显示成 cyberslots 吗」。
+- **根因分析**：
+  - Electron 官方 `app.setLoginItemSettings()` 在 Windows 平台下将启动项注册至 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`；若未显式指定 `name` 参数，Electron 默认使用 `app.getAppUserModelId()`（即 `com.cyberslots.desktop`）作为值名；
+  - Windows 任务管理器「启动」页直接将该 Run 键下的「值名（Value Name）」作为应用名称展示；
+  - 更为隐蔽的是，Electron 原生 `getLoginItemSettings().openAtLogin` 在底层直接通过 `key.ReadValue(GetAppUserModelID(), ...)` 查询（见 Chromium / Electron 源码 `shell/browser/browser_win.cc`），写死只读取 AUMID 对应的值；如果仅将写入时的 `name` 改为 `CyberSlots`，`openAtLogin` 会永久返回 `false`，导致前端设置页开关状态失真。
+- **设计与实现（`src/main/windowState.ts` & `src/main/index.ts`）**：
+  - **显式品牌值名写入**：定义常量 `LOGIN_ITEM_NAME = 'CyberSlots'`，调用 `app.setLoginItemSettings({ openAtLogin: enabled, name: LOGIN_ITEM_NAME })`。
+  - **基于 launchItems 的状态对账（`windowsLoginItemEnabled`）**：绕过原生 `openAtLogin` 的 AUMID 硬编码限制，改由 `app.getLoginItemSettings().launchItems` 读取按当前可执行程序路径匹配的所有登录项列表，查找 `name === LOGIN_ITEM_NAME` 且 `enabled !== false`，同时向前兼容历史 AUMID 条目。
+  - **启动期平滑自愈迁移（`migrateLoginItem`）**：在主进程启动阶段（`src/main/index.ts`，于 toast 快捷方式校验之后）执行幂等迁移。若检测到注册表中存在历史 `com.cyberslots.desktop` 条目且尚未写入 `CyberSlots` 条目，检查原条目启用状态；若原先处于启用状态则重新注册为 `CyberSlots`，并清扫旧条目；若用户此前在任务管理器中手动禁用了该自启项（`enabled === false`），迁移时尊重禁用语义、绝不强行复活。
+  - **全量注销与防双重启动（`clearLegacyLoginItems`）**：无论开启还是关闭自启动，均同步调用 `{ openAtLogin: false, name: 'com.cyberslots.desktop' }` 清理历史残留键（同时自动移除 `StartupApproved\Run` 记录），确保关闭时「关就是关」，杜绝登录时两个同路径实例并发拉起的异常。
+  - **日志留痕**：迁移完成打印 `app.startup` 审计日志 `{ wasEnabled }`，发生异常时记录警告日志不阻塞应用主启动流。
+- **验证**：通过隔离探针验证写入 `CyberSlots` 值名、`launchItems` 状态读取及删除行为；`npx tsc -p tsconfig.node.json` 零报错；`npm run build` 成功。
 
 ## 实现文件索引
 

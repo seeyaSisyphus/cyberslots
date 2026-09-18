@@ -112,7 +112,7 @@
   - 点击横幅唤起嵌套的 `Sheet`（若为技术方案评审则自适应为 85vh 贴底全宽 `planDock`），内嵌 `ApprovalCard`；
   - 用户可在抽屉内直接批准或拒绝；后端处理完成后通过 `approval.resolved` 推送移除待办，该横幅在手机端即刻自动收起，赛马流程顺畅接续。
 
-### 4. 流式贴底跟随、上划解锁与 BackToBottom 组件（`mobile/src/components/BackToBottom.tsx`）
+### 4. 流式贴底跟随、上划解锁与通用阅读视口 StreamPane 抽取（`mobile/src/components/StreamPane.tsx`，2026-09-17 架构升级，详见 §4.242）
 
 - **流式贴底与智能解锁**：
   - 依赖 `pinRef.current` 跟踪视口位置：初始及切角色时自动钉底（`pinRef.current = true`）；
@@ -121,7 +121,9 @@
 - **公共组件 `BackToBottom` 抽象**：
   - 将会话页与赛马抽屉共用的「回到底部」悬浮圆钮抽象为 `mobile/src/components/BackToBottom.tsx`；
   - 解决 CSS 动画冲突：外层 `span` 负责视口水平居中绝对定位（`-translate-x-1/2`），内层 `button` 承担 `useEnterLeave`（150ms）驱动的 `pop-in` / `pop-out` 缩放进出场动画；避免了在同一 DOM 节点上叠用 transform 导致的按钮横向跳位。
-
+- **通用只读阅读容器 `StreamPane` 抽象（2026-09-17）**：
+  - 随后将上述流式贴底算法、上划解锁监听、回到底部悬浮胶囊与列表节点映射整体收拢至 `mobile/src/components/StreamPane.tsx`；
+  - 赛马泳道（`RaceLaneSheet`）与子代理转录（`SubagentTranscript`）全面共享 `StreamPane`，净除泳道组件 50+ 行内部滚动管理代码，双端只读对话流阅读体验与触控手势达成 100% 同构。
 ### 5. 角色名与状态指示视觉语言收口（`RaceStatusPill.tsx` / `i18n`）
 
 - **导出 `MOBILE_ROLE_KEYS` 与 `mobileMemberDotStyle`**：
