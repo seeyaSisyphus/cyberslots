@@ -3477,6 +3477,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const steerQueuedItem = async (q: QueuedMessage): Promise<void> => {
     if (steeringId || q.steering || !session) return;
     haptics.impact('light');
+    // 引擎明确不支持即时引导（能力快照 steer=false，如 claude/opencode/omp/kimi ACP）
+    // 且回合在跑：与桌面 steerQueued 降级语义对齐 —— 不进「引导中」在途态，直接
+    // 插队队首并如实提示（synced 项转发桌面移动，快照随后对账）。能力未知（会话
+    // 未启动过）或会话空闲（无回合可注入，走直发路径）时不短路。
+    const steerCapable = runtime?.capabilities?.steer ?? true;
+    if (!steerCapable && (turnBusy || session.status === 'starting')) {
+      const list = useRemoteStore.getState().queues[sessionId] ?? [];
+      const from = list.findIndex((x) => x.id === q.id);
+      if (from <= 0) {
+        showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
+        return;
+      }
+      moveQueued(sessionId, from, 0);
+      if (q.synced && connState === 'ready') {
+        try {
+          // 桌面只拥有 synced 段：队首即远端 to=0（快照回包做最终对账）。
+          await client.call('session.moveQueued', { sessionId, id: q.id, to: 0 }, 30_000);
+        } catch {
+          void refreshQueuedSnapshot();
+        }
+      }
+      showToast(connState === 'ready' ? '已插队到队首，本轮结束后自动发送' : '未连接 · 已插队到队首');
+      return;
+    }
     setSteeringId(q.id);
     setQueuedSteering(sessionId, q.id, true);
     try {
@@ -3505,11 +3529,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         dispatchedIdsRef.current.add(q.id);
         removeQueued(sessionId, q.id);
         showToast('已注入当前任务');
+      } else {
+        // 引擎不收（无原生 steer / 当前回合不可注入）：清「引导中」标记，
+        // 降级插队到队首（桌面 steerQueued 的 moved/head 提示同文案）。
         setQueuedSteering(sessionId, q.id, false);
         const list = useRemoteStore.getState().queues[sessionId] ?? [];
         const from = list.findIndex((x) => x.id === q.id);
-        if (from > 0) moveQueued(sessionId, from, 0);
-        showToast('已插队到队首，本轮结束后自动发送');
+        if (from > 0) {
+          moveQueued(sessionId, from, 0);
+          showToast('已插队到队首，本轮结束后自动发送');
+        } else {
+          showToast('当前引擎不支持即时引导；已在队首，本轮结束后自动发送');
+        }
       }
     } catch (err) {
       setQueuedSteering(sessionId, q.id, false);
@@ -4540,7 +4571,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                                     value={mode}
                                     options={(runtime.modes.available?.length ? runtime.modes.available : [mode]).map((m) => ({
                                       value: m,
-                                      label: { default: isZh ? '普通' : 'Manual', auto: isZh ? '自动' : 'Auto', yolo: 'YOLO' }[m] ?? m,
+                                      label: { default: t('permAsk'), auto: t('permAuto'), yolo: 'YOLO' }[m] ?? m,
                                     }))}
                                     onChange={(m) => {
                                       setShowMore(false);

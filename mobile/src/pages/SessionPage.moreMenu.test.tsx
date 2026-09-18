@@ -48,7 +48,7 @@ vi.mock('../rpc/client', async (importOriginal) => {
 
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';
-import { useI18nStore } from '../i18n';
+import { translate, useI18nStore } from '../i18n';
 
 const callMock = vi.spyOn(client, 'call');
 const SID = 's-more-anchor';
@@ -86,7 +86,7 @@ function seedSession(id: string): void {
     if (method === 'session.getRuntime') {
       return Promise.resolve({
         models: { current: 'gpt-5', available: ['gpt-5'] },
-        modes: { current: 'default', available: ['default', 'yolo'], planMode: false },
+        modes: { current: 'default', available: ['default', 'auto', 'yolo'], planMode: false },
         thinking: { current: 'medium', available: ['low', 'medium', 'high'] },
       });
     }
@@ -210,6 +210,25 @@ describe('SessionPage ＋ 菜单锚点冻结（弹出后横向抖动回归）', 
     expect(moreBtn).not.toBeNull();
     return moreBtn;
   }
+
+  it('权限名称与桌面一致，选择仍发送原始权限值', async () => {
+    const manual = '手动审批';
+    const auto = '全自动';
+    expect(translate('permAsk', undefined, 'en')).toBe('Manual approval');
+    expect(translate('permAuto', undefined, 'en')).toBe('Auto');
+    const moreBtn = await mountSession();
+    await act(async () => { moreBtn.click(); });
+    const trigger = Array.from(container.querySelectorAll('button')).find((el) => el.textContent === manual);
+    expect(trigger).toBeDefined();
+    await act(async () => { trigger!.click(); });
+    const buttons = Array.from(document.body.querySelectorAll('button'));
+    expect(buttons.some((el) => el.textContent === manual)).toBe(true);
+    expect(buttons.some((el) => el.textContent === 'YOLO')).toBe(true);
+    const autoOption = buttons.find((el) => el.textContent === auto);
+    expect(autoOption).toBeDefined();
+    await act(async () => { autoOption!.click(); });
+    expect(callMock).toHaveBeenCalledWith('session.setMode', { sessionId: SID, mode: 'auto' }, 60_000);
+  });
 
   it('打开期间输入草稿重渲染：定位声明冻结在打开瞬间，不横向漂移', async () => {
     const moreBtn = await mountSession();

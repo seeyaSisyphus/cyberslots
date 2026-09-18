@@ -94,6 +94,9 @@ export interface MobileTranslations {
   searchMessagesOnly: string;
   searchMatchesCount: string;
   searchTitleMatch: string;
+  searchGroupCollapse: string;
+  searchGroupExpand: string;
+  searchGroupOpen: string;
   searchSenderUser: string;
   searchSenderAssistant: string;
   searchRecent: string;
@@ -253,13 +256,13 @@ export interface MobileTranslations {
   todoDismissToast: string;
   railHide: string;
   railUndo: string;
+  subagentPromptMissing: string;
+  subagentPromptTruncated: string;
   subagentTask: string;
   subagentProcess: string;
   subagentResult: string;
   subagentReceipt: string;
   subagentBrief: string;
-  subagentExplored: string;
-  subagentRan: string;
   subagentExpand: string;
   subagentAutoApproved: string;
   toolCalls: string;
@@ -416,8 +419,21 @@ export interface MobileTranslations {
   subagentGlobalScopeHint: string;
   subagentGoEngineSettings: string;
   subagentSection: string;
+  subagentEmpty: string;
+  subagentRestorePresets: string;
+  kimiSubagentTitle: string;
+  kimiSubagentHint: string;
+  kimiSubagentForce: string;
+  kimiSubagentForceHint: string;
+  kimiSubagentUpgrade: string;
   subagentHint: string;
   subagentSuspendHint: string;
+  /** 生效进度：还在跑的对话挡着引擎挂起/重启，配置要等它们收尾。 */
+  subagentApplyPending: string;
+  /** kimi 统一子代理模型写不进用户自启的 web 实例（写不进、也不会谎报已生效）。 */
+  subagentKimiExternalNotApplied: string;
+  /** 排队 → 归零的轻反馈（引擎已按新配置重启）。 */
+  settingEffectSubagents: string;
   subagentInheritUsesRole: string;
   subagentFollowMain: string;
   back: string;
@@ -597,6 +613,9 @@ export interface MobileTranslations {
   cronPickerSearch: string;
   cronPickerEmpty: string;
   cronPickerConfirm: string;
+  cronPickerConfirmRemove: string;
+  cronPickerConfirmMixed: string;
+  cronPickerConfirmDone: string;
   cronPickerChats: string;
   cronPickerFieldCreated: string;
   cronPickerFieldUpdated: string;
