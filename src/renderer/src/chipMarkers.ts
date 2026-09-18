@@ -22,9 +22,15 @@ export const ATTACHMENT_IMAGE_RE = FILE_CHIP_IMAGE_RE;
 
 export type ChipSegment =
   | { type: 'text'; text: string }
-  | { type: 'file'; name: string; path: string }
+  | { type: 'file'; name: string; path: string; dir?: boolean }
   | { type: 'sel'; id: string; name: string; rangeLabel: string; path: string }
   | { type: 'ann'; id: string; name: string; path: string };
+
+/** 未发送草稿：text 与受控 value 同口径，segments 保留行内位置及原始空白。 */
+export interface ChipDraftSnapshot {
+  text: string;
+  segments: ChipSegment[];
+}
 
 type TFunc = (key: MsgKey, params?: Record<string, string | number>) => string;
 

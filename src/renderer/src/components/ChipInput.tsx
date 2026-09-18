@@ -25,7 +25,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react';
 import type { AnnotationSelection, ChatSelection } from '@shared/types';
 
-import { dataUrlToBlob, type ChipSegment } from '../chipMarkers';
+import { dataUrlToBlob, type ChipSegment, type ChipDraftSnapshot } from '../chipMarkers';
 import { buildBrandLogoNode } from './fileBrandLogos';
 
 export interface ChipInputHandle {
@@ -40,7 +40,8 @@ export interface ChipInputHandle {
   /** 按「魔法贴标记切分」结果整体还原输入框内容（回退/队列编辑回填用）：
    *  文本与胶囊按 segment 顺序重建，文件/选区胶囊位置与发送前一致；
    *  完成后 emit 一次，父组件的 value / attachments / selections 同步为还原态。 */
-  setSegments(segments: ChipSegment[]): void;
+  setSegments(segments: ChipSegment[], preserveWhitespace?: boolean): void;
+  getDraftSnapshot(): ChipDraftSnapshot;
   /** 整体替换为纯文本并把光标移到末尾（斜线命令菜单插入触发词）。 */
   setPlainText(v: string): void;
   /** 在插入点插入纯文本（打字即聚焦路由用）：先聚焦，字符落到当前/最后光标处。 */
@@ -64,6 +65,8 @@ export interface ChipInputHandle {
 interface Props {
   value: string;
   onChange: (v: string) => void;
+  /** 同步缓存有序草稿；仅写父组件 ref，不触发受控 value 回写。 */
+  onDraftSnapshot?: (snapshot: ChipDraftSnapshot) => void;
   onKeyDown?: (e: React.KeyboardEvent<HTMLDivElement>) => void;
   /** 处理粘贴的图片项；返回 true 表示已消费（阻止默认粘贴）。 */
   onImagePaste?: (items: DataTransferItem[]) => boolean;
@@ -91,25 +94,43 @@ interface Props {
 }
 
 /** DOM → 纯文本：chip → `名(路径)`，<br> → 换行，其余取文本。 */
-function serialize(root: Node, includeChipText = true): string {
+function serialize(root: Node, includeChipText = true, segments?: ChipSegment[]): string {
   let out = '';
   for (const child of Array.from(root.childNodes)) {
     if (child.nodeType === Node.TEXT_NODE) {
       // emit 模式下 nbsp 折成单空格（chip 插的空位），保留其它字符原样。
       const t = child.textContent ?? '';
+      if (t) segments?.push({ type: 'text', text: t });
       out += includeChipText ? t : t.replace(/\u00A0/g, ' ');
     } else if (child instanceof HTMLElement) {
       if (child.dataset.chip) {
         // chip 节点序列化为 `name(path)` 文本，UserBubble 据此解析回行内 chip 渲染。
         if (includeChipText) out += `${child.dataset.name}(${child.dataset.path})`;
+        if (segments) {
+          const name = child.dataset.name ?? '';
+          const path = child.dataset.path ?? '';
+          if (child.dataset.annid) {
+            segments.push({ type: 'ann', id: child.dataset.annid, name, path });
+          } else if (child.dataset.selid) {
+            const rangeLabel = child.querySelector('.oc-sel-range')?.textContent ?? '';
+            segments.push({ type: 'sel', id: child.dataset.selid, path, rangeLabel,
+              name: rangeLabel && name.endsWith(rangeLabel) ? name.slice(0, -rangeLabel.length) : name });
+          } else {
+            segments.push({ type: 'file', name, path, dir: child.dataset.dir === '1' });
+          }
+        }
       } else if (child.tagName === 'BR') {
         out += '\n';
+        segments?.push({ type: 'text', text: '\n' });
       } else if (child.tagName === 'DIV') {
         // Chromium 锅倒尔用 <div> 包住换行块。
-        if (out && !out.endsWith('\n')) out += '\n';
-        out += serialize(child, includeChipText);
+        if (out && !out.endsWith('\n')) {
+          out += '\n';
+          segments?.push({ type: 'text', text: '\n' });
+        }
+        out += serialize(child, includeChipText, segments);
       } else {
-        out += serialize(child, includeChipText);
+        out += serialize(child, includeChipText, segments);
       }
     }
   }
@@ -200,10 +221,17 @@ function createAnnotationChipElement(id: string, name: string, path: string): HT
 }
 
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
-  { value, onChange, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, onSelectionClick, onFileClick, placeholder, className, disabled },
+  { value, onChange, onDraftSnapshot, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, onSelectionClick, onFileClick, placeholder, className, disabled },
   ref,
 ) {
   const elRef = useRef<HTMLDivElement>(null);
+
+  const readDraftSnapshot = (): ChipDraftSnapshot => {
+    const segments: ChipSegment[] = [];
+    const text = elRef.current ? serialize(elRef.current, false, segments) : '';
+    return { text, segments };
+  };
+  const captureDraft = (): void => { onDraftSnapshot?.(readDraftSnapshot()); };
 
   const syncEmpty = (): void => {
     const el = elRef.current;
@@ -216,7 +244,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   const emit = (): void => {
     const el = elRef.current;
     if (!el) return;
-    onChange(serialize(el, false));
+    const snapshot = readDraftSnapshot();
+    onDraftSnapshot?.(snapshot);
+    onChange(snapshot.text);
     syncEmpty();
     onSelChipsChange?.(
         Array.from(el.querySelectorAll<HTMLElement>('[data-selid],[data-annid]')).map(
@@ -278,6 +308,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     sel?.addRange(range);
     lastRange.current = range.cloneRange();
     if (!silent) emit();
+    else captureDraft();
   };
 
   // 外部 value 变更（清空 / 回填）→ 纯文本渲染并把光标移到末尾；与当前
@@ -302,6 +333,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
         el.appendChild(document.createTextNode('\u00A0'));
       }
       syncEmpty();
+      captureDraft();
       const sel = window.getSelection();
       const range = document.createRange();
       range.selectNodeContents(el);
@@ -336,7 +368,8 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
      *  这里把它还原为 nbsp —— 既保住 `chip nbsp 正文` 的原始 DOM 结构，
      *  也让 `serialize(el, true)` 与回填文本逐字节一致（末尾 trim 除外的
      *  场景）。末尾胶囊补一个 nbsp，与手动插入后的待输入状态一致。 */
-    setSegments: (segments) => {
+    getDraftSnapshot: readDraftSnapshot,
+    setSegments: (segments, preserveWhitespace = false) => {
       const el = elRef.current;
       if (!el || disabled) return;
       const parts = segments.map((seg) => (seg.type === 'text' ? { ...seg } : seg));
@@ -349,11 +382,12 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
         }
         const chip =
           seg.type === 'file'
-            ? createFileChipElement(seg.name, seg.path)
+            ? createFileChipElement(seg.name, seg.path, seg.dir)
             : seg.type === 'ann'
               ? createAnnotationChipElement(seg.id, seg.name, seg.path)
               : createSelectionChipElement(seg.id, seg.name, seg.rangeLabel, seg.path);
         el.appendChild(chip);
+        if (preserveWhitespace) continue;
         const next = parts[i + 1];
         if (next?.type === 'text' && next.text && (next.text[0] === ' ' || next.text[0] === '\u00A0')) {
           el.appendChild(document.createTextNode('\u00A0'));

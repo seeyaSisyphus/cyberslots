@@ -62,7 +62,7 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import SelectionViewerModal from './SelectionViewerModal';
-import { dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
+import { dataUrlToBlob, escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
 import { RaceHorse } from './RaceHorse';
 import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
@@ -218,6 +218,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const [lightbox, setLightbox] = useState<number | null>(null);
   const [viewingSels, setViewingSels] = useState<ChatSelection[] | null>(null);
   const chipRef = useRef<ChipInputHandle>(null);
+  const draftSnapshotRef = useRef<ChipDraftSnapshot | null>(null);
+  const restoredDraft = useRef(false);
+  const restoringDraft = useRef(false);
+  const knownSelIds = useRef<Set<string>>(new Set());
   // 「放大输入框」打开瞬间从 ChipInput 取到的原光标（排除胶囊文本的纯文本
   // 偏移；null = 无可用落点）。只在 onExpand 写入、由 ExpandDialog 挂载时消费，
   // 不参与渲染，故用 ref 而非 state（不额外触发重渲染）。
@@ -305,6 +309,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
       return;
     }
+    restoredDraft.current = true; // 回退回填优先，普通草稿不得覆盖它。
     restoreMessage(undoDraft.text, undoDraft.attachments, undoDraft.selections);
     // goal 提问回退后仍以 goal 重发（= goal 编辑语义，与队列项编辑路径同口径）。
     // 能力守卫：引擎不支持 goal 时置 goalMode 会让用户困在无出口的目标模式
@@ -324,18 +329,25 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     });
   }, [sessionId, archived]);
 
-  // 会话挂载后：把草稿里的非图片附件重新插成行内胶囊（图片走缩略图区，
-  // 不需要 DOM chip）。silent 插入避免 emit 在正文渲染前回写清掉文本。
-  const restoredFileChips = useRef(false);
+  // 普通草稿只有一个恢复入口：有序快照优先，旧附件清单仅作兼容。
   useEffect(() => {
-    if (restoredFileChips.current) return;
-    // 归档期先不插芯片，也不消耗 restored 标记；还原后该 effect 会随
-    // archived 变化重跑，再把草稿里的文件胶囊原位补回输入框。
-    if (archived) return;
-    restoredFileChips.current = true;
-    const files = useChatStore.getState().draftAttachments?.[sessionId] ?? [];
-    for (const f of files) {
-      if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, f.dir, true);
+    if (restoredDraft.current || archived) return;
+    restoredDraft.current = true;
+    const state = useChatStore.getState();
+    const snapshot = state.draftSegments[sessionId];
+    if (snapshot && snapshot.text === (state.drafts[sessionId] ?? '')) {
+      const ids = new Set((state.selections[sessionId] ?? []).map((s) => s.id));
+      const parts = snapshot.segments.filter((s) => (s.type !== 'sel' && s.type !== 'ann') || ids.has(s.id));
+      knownSelIds.current = new Set(parts.flatMap((s) => s.type === 'sel' || s.type === 'ann' ? [s.id] : []));
+      // 快照之外的新选区由后续选区 effect 补入，恢复期间不得按 DOM 剪掉它们。
+      restoringDraft.current = true;
+      try { chipRef.current?.setSegments(parts, true); }
+      finally { restoringDraft.current = false; }
+    } else {
+      for (const f of state.draftAttachments[sessionId] ?? []) {
+        if (!f.isImage) chipRef.current?.insertFileChip(f.name, f.path, f.dir, true);
+      }
+      draftSnapshotRef.current = chipRef.current?.getDraftSnapshot() ?? null;
     }
   }, [sessionId, archived]);
 
@@ -344,25 +356,23 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   textRef.current = text;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
-  useEffect(() => {
-    return () => {
-      // 会话已删除时不再回写，避免卸载清理把刚清掉的草稿/附件复活。
-      if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
-      useChatStore.setState((s) => ({
-        drafts: { ...s.drafts, [sessionId]: textRef.current },
-        draftAttachments: { ...s.draftAttachments, [sessionId]: attachmentsRef.current },
-      }));
-    };
-  }, [sessionId]);
-
-  /** 切换引擎前把当前输入内容刷入 store — fork 出的新会话按新 id 初始化
-   *  输入框，不先落库的话复制到的是上次卸载时的旧草稿。 */
+  /** DOM 已在卸载 layout 阶段 detach，只能使用输入期间同步缓存的快照。 */
   const flushDraft = (): void => {
+    if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
+    const snapshot = restoredDraft.current ? draftSnapshotRef.current : null;
+    const plain = snapshot?.text ?? textRef.current;
+    const files = snapshot?.segments.flatMap((s) => s.type === 'file'
+      ? [{ name: s.name, path: s.path, dir: s.dir, isImage: false }] : []);
     useChatStore.setState((s) => ({
-      drafts: { ...s.drafts, [sessionId]: textRef.current },
-      draftAttachments: { ...s.draftAttachments, [sessionId]: attachmentsRef.current },
+      drafts: { ...s.drafts, [sessionId]: plain },
+      draftAttachments: { ...s.draftAttachments, [sessionId]: files
+        ? [...attachmentsRef.current.filter((a) => a.isImage), ...files] : attachmentsRef.current },
+      draftSegments: snapshot
+        ? { ...s.draftSegments, [sessionId]: snapshot.segments.length ? snapshot : undefined }
+        : s.draftSegments,
     }));
   };
+  useEffect(() => () => flushDraft(), [sessionId]);
 
   const send = (opts?: { force?: boolean }): void => {
     if (archived) return;
@@ -711,7 +721,6 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 新选区到达 → 行内胶囊插到输入框光标处（而非顶部卡片行），光标落在
   // 胶囊之后可直接提问。切会话只刷新名单不插入；队列编辑回填的选区
   // 文本里已有标记，用 skip 标志跳过插胶囊（只回填 store 快照）。
-  const knownSelIds = useRef<Set<string>>(new Set());
   const selSessionRef = useRef(sessionId);
   const skipSelInsert = useRef(false);
   useEffect(() => {
@@ -726,23 +735,39 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       skipSelInsert.current = false;
       return;
     }
-    for (const s of added) {
-      if (isAnnotationSelection(s)) {
-        chipRef.current?.insertAnnotationChip(s, t('annChipLabel', { text: s.instruction }));
-        continue;
+    // 补插整批事务化：每颗插入都会 emit，若途中按 DOM 存活名单剪枝，
+    // 会把同批尚未插入的选区从 store 误删（快照之外多新选区时复现）。
+    restoringDraft.current = true;
+    try {
+      for (const s of added) {
+        if (isAnnotationSelection(s)) {
+          chipRef.current?.insertAnnotationChip(s, t('annChipLabel', { text: s.instruction }));
+          continue;
+        }
+        chipRef.current?.insertSelectionChip({
+          id: s.id,
+          fileName: s.fileName,
+          rangeLabel: isTerminalSelection(s) ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s),
+          path: isTerminalSelection(s) ? s.cwd : s.path,
+        });
       }
-      chipRef.current?.insertSelectionChip({
-        id: s.id,
-        fileName: s.fileName,
-        rangeLabel: isTerminalSelection(s) ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s),
-        path: isTerminalSelection(s) ? s.cwd : s.path,
-      });
+    } finally {
+      restoringDraft.current = false;
+      // 插入会顺带删掉光标处的旧节点（如新旧替换），事务期被屏蔽的
+      // 对账在这里按最终 DOM 补做一次，保证 store 与胶囊存活一致。
+      const el = chipRef.current;
+      if (el) {
+        const ids = el.getDraftSnapshot().segments.flatMap((s) => (s.type === 'sel' || s.type === 'ann' ? [s.id] : []));
+        const cur = useChatStore.getState().selections[sessionId] ?? [];
+        for (const s of cur) if (!ids.includes(s.id)) removeSelection(sessionId, s.id);
+      }
     }
-  }, [selections, sessionId]);
+  }, [selections, sessionId, t]);
 
   /** 输入框里的选区胶囊被删（退格/剪切/清空）→ 同步移除 store 快照，
    *  避免发送时夹带看不见的选区块。 */
   const syncSelChips = (ids: string[]): void => {
+    if (restoringDraft.current) return;
     const cur = useChatStore.getState().selections[sessionId] ?? [];
     for (const s of cur) if (!ids.includes(s.id)) removeSelection(sessionId, s.id);
   };
@@ -1127,6 +1152,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
 
           <ChipInput
             ref={chipRef}
+          onDraftSnapshot={(snapshot) => { if (restoredDraft.current) draftSnapshotRef.current = snapshot; }}
             value={text}
             onChange={setText}
             disabled={archived}
@@ -2095,8 +2121,8 @@ export function ModelPicker({
   const entryOf = (id: string): CodexCatalogModel | undefined => catalog.find((c) => c.slug === id);
   const ompEntryOf = (id: string): OmpModelEntry | undefined => (isOmp ? ompCatalog?.models.find((c) => c.slug === id) : undefined);
   const ocEntryOf = (id: string): OpencodeModelEntry | undefined => (isOpencode ? ocCatalog?.models.find((c) => c.slug === id) : undefined);
-  const labelFor = (id: string): string =>
-    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, claudeLabels, lang });
+  const labelFor = (id: string, short?: boolean): string =>
+    modelDisplayLabel(meta?.engine, id, { codexCatalog: catalog, ompCatalog, opencodeCatalog: ocCatalog, dshCatalog, claudeLabels, lang, short });
   const activeId = current || available[0]!;
 
   const subagentCap = subagentCapability(meta?.engine);
@@ -2252,7 +2278,7 @@ export function ModelPicker({
         className="group flex h-8 min-w-0 max-w-[min(280px,44vw)] cursor-pointer select-none items-center gap-2 rounded-full px-3 text-ui text-ink-soft transition hover:bg-bg-hover hover:text-ink"
       >
         <span className="min-w-0 truncate font-medium text-ink">
-          {labelFor(activeId)}
+          {labelFor(activeId, true)}
         </span>
         {!hideEffort && resolved && (
           <>

@@ -50,6 +50,7 @@ import type {
 } from '@shared/types';
 import type { CronRailActResult, SessionCreateRequest, SessionWorkspaceUpdateRequest, OpenerAvailability, WorktreeDeletePrecheck, WorktreePendingSummary } from '@shared/ipc';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
@@ -57,7 +58,7 @@ import { buildRecordingSelectionText } from '@shared/selectionChips';
 import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
-import { ATTACHMENT_IMAGE_RE } from '../chipMarkers';
+import { ATTACHMENT_IMAGE_RE, type ChipDraftSnapshot } from '../chipMarkers';
 import {
   agyWindowThreshold,
   blockedEmailsOf,
@@ -247,6 +248,8 @@ interface ChatState {
   drafts: Record<string, string>;
   /** 输入框未发送附件（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
   draftAttachments: Record<string, DraftAttachment[]>;
+  /** 有序草稿快照，独立于排除胶囊的纯正文。 */
+  draftSegments: Record<string, ChipDraftSnapshot | undefined>;
   /** 侧边栏折叠态（localStorage 持久）。 */
   sidebarCollapsed: boolean;
   /** 网页调试模式：收窄对话区、扩大右侧 dock（收起侧栏 + 面板宽度拉满，纯内存）。
@@ -871,6 +874,15 @@ const queueDispatchTimers = new Map<string, ReturnType<typeof setTimeout>>();
 /** 自动压缩冷却：触发后 usage 未见明显下降（压缩后水位回推缺失/解析失败的
  *  通道）时跳过接下来 N 个回合，防连环触发；下降即解除。 */
 const autoCompactGuard = new Map<string, { baselineUsed: number; skipTurns: number }>();
+/** 手动切模型宽限台账（sessionId → 目标模型+时刻）：满窗降切（tryContextFallback）
+ *  在宽限期内不得把用户刚显式选定的模型顶回去——否则手机端/桌面切到小窗口模型
+ *  后下一个 usage.update 就被自动化切回，表象是「切换不生效」。桌面在选择器
+ *  成功路径登记；手机端切换经 models.update 差分登记（引擎确认帧）。
+ *  宽限只挡自动降切，不挡自动压缩之外的任何用户操作；过期自动化恢复。 */
+const manualModelPicks = new Map<string, { modelId: string; at: number }>();
+/** 手动切模型后压制满窗降切的宽限时长（15 分钟；用户可在此期间压缩或继续，
+ *  超时后长任务续跑自动化恢复兜底）。 */
+const MANUAL_PICK_FALLBACK_GRACE_MS = 15 * 60_000;
 const PERSIST_DEBOUNCE = 400;
 // 连续流式（每个 delta 都重置防抖）时最长 2s 强制落盘一次，
 // 把「崩溃/热重启丢失的尾部输出」窗口从「整段回合」压到 ~2s。
@@ -1216,6 +1228,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   composerDrafts: {},
   drafts: {},
   draftAttachments: {},
+  draftSegments: {},
   sidebarCollapsed: localStorage.getItem('cs.sidebarCollapsed') === '1',
   dockFocus: false,
   dockFocusSidebar: null,
@@ -1502,8 +1515,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     subagentApplyUnsubscribe =
       typeof window.cyberslots.onSubagentApplyStatus === 'function'
         ? window.cyberslots.onSubagentApplyStatus((status) => {
-            if (!status || typeof status.engine !== 'string') return;
-            get().setSubagentApply(status);
+            // 载荷消毒走 @shared（与手机端同一份）：字段漂移时不把脏数据写进 store。
+            const clean = normalizeSubagentApplyStatus(status);
+            if (clean) get().setSubagentApply(clean);
           })
         : undefined;
     // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息列表
@@ -1872,8 +1886,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (status.degraded) degraded[status.engine] = true;
       else delete degraded[status.engine];
       // 排队 → 生效的落地时刻给一次轻反馈（用户此时多半已离开设置页）。
-      const was = s.subagentApply[status.engine] ?? 0;
-      if (was > 0 && status.pending === 0 && !status.degraded) {
+      // 判定规则与手机端共用 @shared/subagentApply（两处抄同一段最易漂移）。
+      if (shouldAnnounceSubagentApply(s.subagentApply[status.engine] ?? 0, status)) {
         queueMicrotask(() => get().raiseSettingEffectNotice(status.engine, 'subagents'));
       }
       return { subagentApply: next, subagentApplyDegraded: degraded };
@@ -2561,12 +2575,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 无需迁移；fork 分支则复制一份，切回原分支草稿仍保留。
         const draft = s.drafts[id];
         const draftAttachments = s.draftAttachments[id];
+        const draftSegments = s.draftSegments[id];
         return {
           sessions: [meta, ...s.sessions.filter((x) => x.id !== meta.id)],
           ui: inPlace
             ? { ...s.ui, [id]: emptyUi(meta) }
             : { ...s.ui, [meta.id]: seedMetaMode(s.ui[meta.id], meta) },
           drafts: inPlace || draft === undefined ? s.drafts : { ...s.drafts, [meta.id]: draft },
+          draftSegments: inPlace || !draftSegments ? s.draftSegments : { ...s.draftSegments, [meta.id]: draftSegments },
           draftAttachments:
             inPlace || draftAttachments === undefined
               ? s.draftAttachments
@@ -3036,6 +3052,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 引擎确认后立刻同步上下文窗口大小——乐观更新只改了选择器文字，
       // 圆圈占比不该等到下个回合 usage.update 才刷新。
       syncUsageContextWindow(get, set, sessionId, modelId);
+      // 登记手动选择宽限：满窗降切在宽限期内不得把用户刚选的模型顶回去。
+      manualModelPicks.set(sessionId, { modelId, at: Date.now() });
     } catch (err) {
       // 失败回滚 — 仅当当前仍等于本次目标时回滚，避免快速连点 A→B 时
       // A 的失败把 B 的成功回滚掉。
@@ -3368,6 +3386,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       get().moveQueued(sessionId, cur, 0);
       return 'moved';
     }
+    // 队列零变化（项已在队首）不会触发快照订阅推送——手机端 remote.steer 转发后
+    // 乐观置位的 steering 标记需要一次显式推送收敛，否则镜像行滞留「引导中」。
+    scheduleQueueSync(get);
     return 'head';
   },
 
@@ -3547,6 +3568,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const pt = persistTimers.get(id);
     if (pt) clearTimeout(pt);
     persistTimers.delete(id);
+    manualModelPicks.delete(id);
     await window.cyberslots.sessionDelete(id, opts).catch(async (err) => {
       // worktree 防御兜底：脏工作区未走预检直删被主进程拦下 → 当作 dirty 处理，
       // 重新预检并打开确认框（由确认动作带 force 重试）；原错误照常上抛。
@@ -3583,6 +3605,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         Object.entries(s.sidechats).map(([k, v]) => [k, k === id ? undefined : v?.filter((x) => x !== id)]),
       ),
       draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
+      draftSegments: Object.fromEntries(Object.entries(s.draftSegments).filter(([k]) => k !== id)),
     }));
     persistPlanDismissed(get().planDismissed);
     persistChangesDismissed(get().dismissedChanges);
@@ -4107,24 +4130,18 @@ export function contextWindowForModel(
   }
 }
 
-/** 提示用的紧凑 token 数（≥1000 显示 k，与 Composer 的 fmtTokens 同风格）。 */
-function fmtTokensK(n: number): string {
-  return n >= 1000 ? `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, '')}k` : String(n);
-}
-
 /** 模型切换后立即把 ContextRing/ContextBar 的窗口大小同步到新模型。引擎侧
  *  usage.update 要等下个回合才带新模型的 size（codex/opencode/omp/claude 的
  *  setModel 都不发 usage），期间圆圈占比会停留在旧模型窗口——短→长切换的
  *  体感就是「没更新」。目录已知新窗口且 usage 已存在时更新 size（used 是真实
  *  已用 token，不受切换影响）；目录未知则保持原值，等引擎下个回合回推。
- *  notify=true（默认）时，若切换后 used 超过新窗口，插一条系统提示把风险
- *  显性化——自动降切路径（tryContextFallback）已有自己的公告，传 false 避免重复。 */
+ *  超窗警告由主进程接管（SessionManager.syncContextWindowForModel 落系统公告，
+ *  双端可见），渲染层不再本地插「已超过新模型窗口」提示。 */
 export function syncUsageContextWindow(
   get: GetFn,
   set: SetFn,
   sessionId: string,
   modelId: string,
-  opts?: { notify?: boolean },
 ): void {
   const s = get();
   const usage = s.ui[sessionId]?.usage;
@@ -4134,16 +4151,6 @@ export function syncUsageContextWindow(
   const size = contextWindowForModel(s, meta.engine, modelId);
   if (!size || size <= 0 || size === usage.size) return;
   mutateUi(set, sessionId, (ui) => (ui.usage ? { ...ui, usage: { ...ui.usage, size } } : ui));
-  // 长→短切换且已超出新窗口：切完立即提示，别等用户发送时才在弹窗里发现。
-  if ((opts?.notify ?? true) && usage.used > size) {
-    const lang = get().settings?.language ?? 'zh';
-    announceSystem(
-      sessionId,
-      lang === 'zh'
-        ? `⚠ 当前上下文占用 ${fmtTokensK(usage.used)} 已超过新模型窗口 ${fmtTokensK(size)}，继续使用可能报错，建议先压缩。`
-        : `⚠ Current context (${fmtTokensK(usage.used)}) exceeds the new model window (${fmtTokensK(size)}) — compact before continuing.`,
-    );
-  }
 }
 
 /** 默认标题哨兵：主进程按当前语言建会话（新会话 / New chat），两种都视为未命名。 */
@@ -4466,17 +4473,33 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数
       // 每次变化都推，引擎重启的 reset 快照顺带自愈渲染层残留）。
       mutateUi(set, sessionId, (ui) => ({ ...ui, bgPending: { alive: event.alive, pending: event.pending } }));
+      // 超时兜底收账（接续回合永不自起，claude pendingTimer / omp 绝对上界）=
+      // 队列最后的放行机会：turn.ended 因 backgroundPending 扣留的排队消息，
+      // 此刻之后不再有任何回合收尾来补发（2026-09-17 实证：turn 结束带
+      // backgroundPending，172ms 后 timeout 收账，队列滞留整夜）。
+      // reset 不踢 —— 接续回合认领账本也走 reset（claude 刻意为之），其收尾会
+      // 正常补发；会话正忙时 canDispatchQueuedNow 拦截，在途回合的收尾兜底。
+      if (event.change === 'timeout' && event.alive === 0 && event.pending === 0) {
+        dispatchNextQueued(get, set, sessionId, { noRetry: true });
+      }
       // 后台任务完成且本会话仍有活跃回合 → 公告结果将自动接续（无活跃回合
       // 时接续回合即刻自起，任务完成通知等完成语义由主进程 drain 统一发）。
       if (event.change === 'terminated') {
         const status = get().sessions.find((m) => m.id === sessionId)?.status;
         if (status === 'running' || status === 'starting') {
           const lang = get().settings?.language ?? 'zh';
+          // 引擎给了任务名就带上（后台任务由适配器登记 title，见 background.status）
+          // —— 公告不再是一条无名的「后台任务已完成」。
+          const name = event.title?.trim();
           announceSystem(
             sessionId,
             lang === 'zh'
-              ? '后台任务已完成，结果将在本轮结束后自动接续。'
-              : 'Background task finished; its result will continue in a follow-up turn.',
+              ? name
+                ? `后台任务已完成：${name}，结果将在本轮结束后自动接续。`
+                : '后台任务已完成，结果将在本轮结束后自动接续。'
+              : name
+                ? `Background task finished: ${name}; its result will continue in a follow-up turn.`
+                : 'Background task finished; its result will continue in a follow-up turn.',
           );
         }
       }
@@ -4592,7 +4615,14 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
         }));
         return;
 
-    case 'models.update':
+    case 'models.update': {
+      // 手机端/引擎侧切模型登记宽限：桌面选择器与满窗降切都会先把 ui.current
+      // 乐观改成目标值，它们的引擎回声 current === 旧 ui 值、不会误登记；
+      // 只有「外部把模型改成了另一个值」才记（手机 RPC 切换即此路径）。
+      const prevCurrent = get().ui[sessionId]?.models.current;
+      if (prevCurrent && prevCurrent !== event.current) {
+        manualModelPicks.set(sessionId, { modelId: event.current, at: Date.now() });
+      }
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
         models: { current: event.current, available: event.available.length ? event.available : ui.models.available },
@@ -4603,6 +4633,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       // 引擎回推当前模型（显式切换 / 满窗自动降切 / 恢复会话）→ 同步窗口大小。
       syncUsageContextWindow(get, set, sessionId, event.current);
       return;
+    }
     case 'modes.update':
       // dsh minimal preset 无 plan-mode 插件：即使未来适配器误报 true，
       // 渲染层也按 false 收敛，避免 Plan 状态/开关复活。
@@ -4677,8 +4708,11 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       // ≈68% 窗口、omp ≈85%），等回合结束再判多半被引擎抢先 —— 一达阈值立即
       // 热切；换模型不产生文本、不打断进行中回合（KAP setModel 对后续 prompt
       // 生效）。回合边界的兜底判定见 turn.ended 分支。
+      // origin==='model-switch' 是主进程切模型后的窗口桥接帧：只刷占比，不参与
+      // 降切判定——否则刚切到小窗口模型会被这帧立刻顶回去（目录值未同步前
+      // used/新窗口 极易瞬时越阈）。
       const ratio = get().settings?.autoCompactRatio ?? 0;
-      if (ratio > 0 && event.size > 0 && event.used / event.size >= ratio / 100) {
+      if (event.origin !== 'model-switch' && ratio > 0 && event.size > 0 && event.used / event.size >= ratio / 100) {
         tryContextFallback(get, set, sessionId, { used: event.used, size: event.size });
       }
       return;
@@ -4855,8 +4889,12 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       // 由 wait/read 结果卡取回时，父 task 卡收敛为「完成」而非 Canceled）。
       // 黑名单口径：除 end_turn/background 外一律视为中断 —— 覆盖 antigravity
       // 的 failed/usageLimited/blocked、opencode 的 cancelled/error 等值域。
+      // event.userStopped 兜底：主进程盖章的用户中止回合即使被引擎按
+      // end_turn/background 收尾（claude 挂起窗/注入回合 interrupt），未终态
+      // 工具卡也必须标「取消」。
       const turnAborted =
         stopRequested.has(sessionId) ||
+        event.userStopped === true ||
         (event.stopReason !== 'end_turn' && event.stopReason !== 'background');
       mutateUi(set, sessionId, (ui) => ({
         ...ui,
@@ -4911,8 +4949,14 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       // 用户点过停止 → 本次收尾不自动派发排队/不触自动压缩（否则刚中断就
       // 又自起新回合，看起来就是「停不下来」）。无论哪种 stopReason 都
       // 要消账，避免标记残留误伤后续正常回合。
+      // event.userStopped：主进程对 cancel 的统一盖章 —— 手机端 RPC 中止不进
+      // 本进程 stopRequested 账本，且引擎中止收尾未必是 cancelled/interrupted
+      // （claude 挂起窗/注入回合被 interrupt 会按 end_turn/background 收尾）。
       const userStopped =
-        stopRequested.delete(sessionId) || event.stopReason === 'cancelled' || event.stopReason === 'interrupted';
+        stopRequested.delete(sessionId) ||
+        event.userStopped === true ||
+        event.stopReason === 'cancelled' ||
+        event.stopReason === 'interrupted';
       // 引擎自发回合结束：仍活跃的 goal 续跑不派发队列、不触自动压缩（引擎
       // 紧接着自起下一轮）；backgroundKind 有值（compact / goal-idle）= 引擎
       // 不会再自起 —— 期间排队的消息照常补发，否则滞留到下个回合（且用户再发
@@ -5217,6 +5261,10 @@ function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used
   const models = get().ui[sessionId]?.models;
   const fallback = findContextFallback(models?.current, models?.available, get().settings?.contextFallbackRules);
   if (!fallback) return false;
+  // 手动切模型宽限：用户刚显式选定的模型，自动化不得立刻顶回去（手机端切换
+  // 经 models.update 差分同样登记）。宽限期过后长任务续跑自动化恢复。
+  const pick = manualModelPicks.get(sessionId);
+  if (pick && pick.modelId === models!.current && Date.now() - pick.at < MANUAL_PICK_FALLBACK_GRACE_MS) return false;
   const from = models!.current;
   void window.cyberslots.sessionSetModel(sessionId, fallback);
   mutateUi(set, sessionId, (ui) => ({ ...ui, models: { ...ui.models, current: fallback } }));
@@ -5225,16 +5273,19 @@ function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used
   }));
   // 热切降切同样是换模型 —— 同步窗口大小，让 ContextRing 立即按新窗口显示
   // 占比（不必等引擎 models.update / 下个回合 usage.update）。
-  // 不传 notify：降切公告已说明占用百分比，避免重复提示。
-  syncUsageContextWindow(get, set, sessionId, fallback, { notify: false });
+  // 主进程同帧也会按目录/习得值桥接一帧 origin:'model-switch' 的 usage.update，
+  // 双端口径一致。
+  syncUsageContextWindow(get, set, sessionId, fallback);
   const lang = get().settings?.language ?? 'zh';
   const pct = Math.round((u.used / u.size) * 100);
-  announceSystem(
-    sessionId,
+  const text =
     lang === 'zh'
       ? `🔀 上下文已用 ${pct}%，已自动切换模型：${from} → ${fallback}（能力一致，任务继续）`
-      : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`,
-  );
+      : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`;
+  // 公告走主进程落盘（noteAppended 回声同步桌面内存、手机端 invalidate 重拉），
+  // 不再渲染层本地插条——此前手机端看不到降切原因，只看到模型「自己变回去」。
+  // IPC 失败（老主进程）降级本地公告兜底。
+  void window.cyberslots.sessionAppendNote(sessionId, text).catch(() => announceSystem(sessionId, text));
   return true;
 }
 
@@ -5389,6 +5440,20 @@ function mergeToolContent(
   taskLike: boolean,
 ): ToolCallContent | undefined {
   if (!next) return prev;
+  if (next.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
+    next = { ...next, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
+  } else if (next.taskPrompt !== undefined) {
+    next = { ...next, taskPromptTruncated: next.taskPromptTruncated ?? false };
+  }
+  // 子代理元数据保活：subagent 是整对象浅合并，转录增量帧（只带 progress）
+  // 与 omp 的 { model } 帧都会把派发帧写入的 agentType 顶掉 —— 同 taskPrompt
+  // 先例（显式 undefined 也保留）整组沿用旧值；本帧带 subagent 时只补缺的类别，
+  // 其余字段维持原有覆盖契约，绝不构造只含 agentType 的对象反噬 model/stats。
+  if (next.subagent === undefined) {
+    if (prev?.subagent) next = { ...next, subagent: prev.subagent };
+  } else if (next.subagent.agentType === undefined && prev?.subagent?.agentType !== undefined) {
+    next = { ...next, subagent: { ...next.subagent, agentType: prev.subagent.agentType } };
+  }
   if (!taskLike || !next.progress) {
     return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
   }
