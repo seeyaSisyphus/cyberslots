@@ -31,6 +31,9 @@ export const SUBAGENT_CAPABILITIES: Partial<Record<EngineId, SubagentCapability>
   kimi: { level: 'unified', scope: 'global', restartScope: 'server' },
 };
 
+/** 已注册子代理能力的引擎名单（遍历/快照的单一真源：别再在手写引擎数组里漏引擎）。 */
+export const SUBAGENT_CAPABLE_ENGINES = Object.keys(SUBAGENT_CAPABILITIES) as EngineId[];
+
 /** 引擎子代理能力查表。engine 放宽为 string：移动端 EngineId 是 string 别名
  *  （跨进程协议值不做类型收窄），未知引擎返回 undefined。 */
 export function subagentCapability(engine: string | undefined): SubagentCapability | undefined {

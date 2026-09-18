@@ -128,6 +128,38 @@ export function builtinRoleInheritAlias(engine: string | undefined, slug: string
   return engine ? (BUILTIN_ROLE_INHERIT_PATTERN as Record<string, Record<string, string> | undefined>)[engine]?.[slug] : undefined;
 }
 
+/** 子代理类别徽标（任务卡卡头用）：按类别 slug 匹配出厂/内置角色表取 emoji 与
+ *  显示名；未命中回落 ◇ + 原文，空白值返回 null（调用方不渲染）。专有名词
+ *  不走 i18n，中英一致。
+ *
+ *  `cardTitle` 非空时做**去重**：派发方常常把类别名写进任务描述，卡标题就成了
+ *  「impl-review 沙漏翻转增量」这种以类别名开头的串 —— 再挂一枚同字徽标纯属
+ *  重复（且会挤掉右侧模型徽标的位置，看着像模型名没显示）。标题首词是类别名
+ *  的前缀/全称（≥3 字符）时不渲染徽标；不匹配则照旧渲染。 */
+export function subagentRoleBadge(type: string | undefined, cardTitle?: string): { icon: string; label: string } | null {
+  const raw = type?.trim();
+  if (!raw) return null;
+  const slug = raw.toLowerCase();
+  const pool = [CLAUDE_SUBAGENT_PRESETS, ...Object.values(BUILTIN_SUBAGENT_ROLES)].flat();
+  const hit = pool.find((r) => r.slug.toLowerCase() === slug);
+  const badge = hit ? { icon: hit.icon ?? '◇', label: hit.displayName } : { icon: '◇', label: raw };
+  if (cardTitle && titleLeadsWithRole(cardTitle, [badge.label, raw, slug])) return null;
+  return badge;
+}
+
+/** 标题首词是否即类别名（全称，或是类别名的前缀 —— 派发时常把类别名截短写进描述）。
+ *  只认单向：首词必须是类别名的前缀。反向（类别名是首词的前缀）不成立 —— 那会把
+ *  「Taskbar layout fix」的 `Task` 徽标、「代码审查器崩溃排查」的「代码审查」徽标
+ *  一并吞掉：那些首词是普通词/对象名，不是类别。 */
+function titleLeadsWithRole(cardTitle: string, labels: string[]): boolean {
+  const token = cardTitle.trim().split(/[\s·:：,，|/\\]+/, 1)[0]?.toLowerCase() ?? '';
+  if (token.length < 3) return false;
+  return labels.some((l) => {
+    const label = l.trim().toLowerCase();
+    return label.length >= 3 && (label === token || label.startsWith(token));
+  });
+}
+
 /** 内置角色 ⊕ 用户已保存的角色（模型覆盖优先取保存值）；自定义角色追加在后。
  *  engine 放宽为 string：移动端的 EngineId 是 string 别名（跨进程协议值不做类型
  *  收窄），未知引擎返回空表 —— 桌面传 EngineId 同样适用（子类型）。 */
