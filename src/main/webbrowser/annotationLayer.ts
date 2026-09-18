@@ -37,6 +37,11 @@ export const ANNOTATION_LAYER_SRC = `
       recResume: '继续',
       recDone: '完成',
       recDiscard: '丢弃',
+      pasteCount: '已粘贴 {n} 张图',
+      pasteRemove: '移除这张图',
+      pasteTooLarge: '图片超过 6MB，已跳过',
+    pasteBudget: '粘贴图总量过大，已跳过',
+      pasteTooMany: '最多 4 张，多余的已忽略',
     },
     en: {
       placeholder: 'What to change… (e.g. make this button brand gold)',
@@ -57,6 +62,11 @@ export const ANNOTATION_LAYER_SRC = `
       recResume: 'Resume',
       recDone: 'Done',
       recDiscard: 'Discard',
+      pasteCount: 'Pasted {n} image(s)',
+      pasteRemove: 'Remove this image',
+      pasteTooLarge: 'Image over 6MB, skipped',
+    pasteBudget: 'Total pasted size too large, skipped',
+      pasteTooMany: 'Up to 4 images, extras ignored',
     },
   };
   let lang = 'zh';
@@ -99,6 +109,14 @@ export const ANNOTATION_LAYER_SRC = `
   let pickHint = null;      // 拾取顶部提示条
   let regionOnly = false;   // 外部站点收紧模式（V1.5 二档）：仅自由框选截图批注，不做元素点选/DOM 采集
   let mode = 'annotate';    // 注入层当前模式：annotate = 拦截页面交互；record = 零干扰旁路采集
+  let pasted = [];          // 卡片里粘贴的图片（{ dataUrl, name }），随 submit 载荷交主进程落盘
+  let pastedPending = 0;    // 在途 FileReader 数（防两次粘贴并发把上限顶穿）
+  let pastedNoteTimer = 0;  // 「已粘贴 N 张图」一次性提示的复位定时器
+  const PASTE_MAX = 4;                     // 单卡最多 4 张
+  const PASTE_MAX_BYTES = 6 * 1024 * 1024; // 单张原始文件 6MB 上限
+  // 单卡粘贴图**总预算**（base64 字符）：提交载荷走 CDP binding 字符串通道，
+  // 4×6MB 原图 ≈ 32MB base64 的极端体积不保证送达，这里兜一层总量闸。
+  const PASTE_TOTAL_CHARS = 12 * 1024 * 1024;
 
   const send = (payload) => {
     try {
@@ -138,24 +156,30 @@ export const ANNOTATION_LAYER_SRC = `
       const sel = '[role="' + role + '"][aria-label="' + aria.replace(/"/g, '\\\\"') + '"]';
       if (unique(sel)) return sel;
     }
-    // 4. nth-of-type 路径（向祖先找唯一锚点，限深 6）
+    // 4. nth-of-type 路径：**逐级向祖先扩张、每加一级即测唯一性**，命中即返（上限 8 级）。
+    //    旧的「先无条件拼满 6 级、末尾只测一次」在深页上必然不唯一，只能一路退到兜底
+    //    全链——实测外站录制 2 次点击就产出 23 段 div:nth-of-type(1)（≈140 tokens）。
     const parts = [];
     let cur = el;
-    for (let d = 0; cur && cur.nodeType === 1 && d < 6; d++) {
+    for (let d = 0; cur && cur.nodeType === 1 && d < 8; d++) {
       let part = cur.localName || cur.tagName.toLowerCase();
-      if (cur.id) { part += '#' + cssEsc(cur.id); parts.unshift(part); break; }
-      const parent = cur.parentElement;
-      if (parent) {
-        const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
-        if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
+      const anchored = !!cur.id;
+      if (anchored) part += '#' + cssEsc(cur.id);
+      else {
+        const parent = cur.parentElement;
+        if (parent) {
+          const sameTag = Array.from(parent.children).filter((c) => c.tagName === cur.tagName);
+          if (sameTag.length > 1) part += ':nth-of-type(' + (sameTag.indexOf(cur) + 1) + ')';
+        }
       }
       parts.unshift(part);
+      const sel = parts.join(' > ');
+      try {
+        if (document.querySelectorAll(sel).length === 1 && document.querySelector(sel) === el) return sel;
+      } catch { /* 含怪字符的 id/属性拼出非法选择器：继续向上扩张 */ }
+      if (anchored) break; // id 锚点已最精确，再向上只会更长
       cur = cur.parentElement;
     }
-    let sel = parts.join(' > ');
-    try {
-      if (document.querySelector(sel) === el) return sel;
-    } catch { /* fall through */ }
     // 兜底：完整 nth-of-type 链从 body 起
     const full = [];
     cur = el;
@@ -317,6 +341,13 @@ export const ANNOTATION_LAYER_SRC = `
     'textarea{width:100%;box-sizing:border-box;resize:vertical;min-height:56px;background:var(--cs-input);color:var(--cs-ink);border:1px solid var(--cs-line);border-radius:8px;padding:7px 10px;font:12.5px/1.5 system-ui;outline:none;transition:border-color .12s,box-shadow .12s;cursor:text}',
     'textarea:focus{border-color:var(--cs-accent);box-shadow:0 0 0 2px var(--cs-accentSoft)}',
     'textarea::placeholder{color:var(--cs-soft)}',
+    '.paste{display:none;align-items:flex-start;gap:6px;margin:6px 0 0;flex-wrap:wrap;cursor:default}',
+    '.paste-strip{display:flex;align-items:flex-start;gap:6px;flex-wrap:wrap}',
+    '.paste-th{position:relative;width:40px;height:40px;border-radius:6px;overflow:hidden;border:1px solid var(--cs-line);background:var(--cs-input);flex:0 0 auto}',
+    '.paste-th img{width:100%;height:100%;object-fit:cover;display:block}',
+    '.paste-x{position:absolute;top:0;right:0;width:14px;height:14px;padding:0;border:none;border-radius:0 0 0 6px;background:rgba(0,0,0,.55);color:#fff;font:10px/14px system-ui;display:flex;align-items:center;justify-content:center}',
+    '.paste-x:hover{background:var(--cs-err)}',
+    '.paste-note{font-size:11px;color:var(--cs-faint);line-height:1.4;padding-top:1px}',
     '.ce,.di{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--cs-soft);margin:6px 0;cursor:pointer;user-select:none}',
     '.ce input,.di input{accent-color:var(--cs-accent);margin:0;width:13px;height:13px;cursor:pointer}',
     '.row{display:flex;align-items:center;gap:8px;margin-top:8px}',
@@ -365,6 +396,7 @@ export const ANNOTATION_LAYER_SRC = `
       '<div class="sel"></div>' +
       '<div class="warn"></div>' +
       '<textarea rows="3"></textarea>' +
+      '<div class="paste"><div class="paste-strip"></div><span class="paste-note"></span></div>' +
       '<label class="ce"><input type="checkbox" /><span></span></label>' +
       '<label class="di"><input type="checkbox" /><span></span></label>' +
       '<div class="row"><button class="primary"></button><button class="ghost"></button><button type="button" class="hint"></button></div>';
@@ -372,6 +404,8 @@ export const ANNOTATION_LAYER_SRC = `
     // 卡片内事件不透传页面（卡片是我们的 UI，页面不该看到）
     card.addEventListener('click', (e) => e.stopPropagation());
     card.addEventListener('mousedown', (e) => e.stopPropagation());
+    // Ctrl+V 图片：只在真吃到图片时 preventDefault，纯文本粘贴完全交给浏览器默认行为
+    card.querySelector('textarea').addEventListener('paste', onPasteImage);
     card.addEventListener('keydown', (e) => {
       e.stopPropagation();
       if (e.key === 'Escape') { e.preventDefault(); closeCard(); }
@@ -399,9 +433,116 @@ export const ANNOTATION_LAYER_SRC = `
     card.querySelector('.hint').textContent = t('cancel');
   }
 
+  // ------------------------------------------------------------ 卡片粘贴图片
+  /** 粘贴文件 → 落盘扩展名（jpeg 归一成 jpg，与主进程扩展名白名单同口径）。 */
+  function pastedExt(mime, name) {
+    const m = String(mime || '').toLowerCase();
+    if (m === 'image/jpeg' || m === 'image/jpg') return 'jpg';
+    if (m === 'image/png' || m === 'image/webp' || m === 'image/gif') return m.slice(6);
+    const n = String(name || '').toLowerCase();
+    const dot = n.lastIndexOf('.');
+    const e = dot >= 0 ? n.slice(dot + 1) : '';
+    if (e === 'jpeg' || e === 'jpg') return 'jpg';
+    if (e === 'png' || e === 'webp' || e === 'gif') return e;
+    return 'png';
+  }
+
+  /** 重绘缩略图条与计数提示；flash = 一次性提示（超量/过大），2.6s 后自动回到计数。 */
+  function paintPasted(flash) {
+    if (!card) return;
+    const row = card.querySelector('.paste');
+    const strip = card.querySelector('.paste-strip');
+    const note = card.querySelector('.paste-note');
+    strip.innerHTML = '';
+    pasted.forEach((p, i) => {
+      const th = document.createElement('div');
+      th.className = 'paste-th';
+      const im = document.createElement('img');
+      im.src = p.dataUrl;
+      im.alt = p.name;
+      im.draggable = false;
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'paste-x';
+      x.textContent = '✕';
+      x.title = t('pasteRemove');
+      x.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation(); // 卡片外层有全局 click 拦截，这里只吃自己这一次
+        pasted.splice(i, 1);
+        paintPasted();
+      });
+      th.appendChild(im);
+      th.appendChild(x);
+      strip.appendChild(th);
+    });
+    if (pastedNoteTimer) { clearTimeout(pastedNoteTimer); pastedNoteTimer = 0; }
+    if (flash) {
+      note.textContent = flash;
+      pastedNoteTimer = setTimeout(() => { pastedNoteTimer = 0; paintPasted(); }, 2600);
+      row.style.display = 'flex';
+      return;
+    }
+    note.textContent = pasted.length ? t('pasteCount').replace('{n}', String(pasted.length)) : '';
+    row.style.display = pasted.length ? 'flex' : 'none';
+  }
+
+  /** 清空粘贴列表与缩略图 DOM（开新卡/关卡都调，杜绝上一张卡的图泄漏到下一条批注）。 */
+  function resetPasted() {
+    pasted = []; // 换引用：在途 FileReader 只回填自己捕获的那个数组，旧批结果自然作废
+    if (pastedNoteTimer) { clearTimeout(pastedNoteTimer); pastedNoteTimer = 0; }
+    if (!card) return;
+    const row = card.querySelector('.paste');
+    if (!row) return;
+    row.style.display = 'none';
+    row.querySelector('.paste-strip').innerHTML = '';
+    row.querySelector('.paste-note').textContent = '';
+  }
+
+  /** textarea Ctrl+V：只认 clipboardData 里的图片项（type 以 image/ 开头），纯文本粘贴不干预。 */
+  function onPasteImage(e) {
+    const items = e.clipboardData && e.clipboardData.items ? e.clipboardData.items : [];
+    const picked = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (!it || typeof it.type !== 'string' || it.type.indexOf('image/') !== 0) continue;
+      const f = it.getAsFile ? it.getAsFile() : null;
+      if (f) picked.push({ file: f, mime: it.type });
+    }
+    if (!picked.length) return; // 无图片：走默认粘贴（文本/HTML 原样进 textarea）
+    e.preventDefault();
+    const list = pasted; // 本批读取只回填这一刻的列表；期间关卡/开新卡则整批作废
+    for (const p of picked) {
+      if (list.length + pastedPending >= PASTE_MAX) { paintPasted(t('pasteTooMany')); break; }
+      if (p.file.size > PASTE_MAX_BYTES) { paintPasted(t('pasteTooLarge')); continue; }
+      const name = p.file.name || 'pasted-' + Date.now() + '.' + pastedExt(p.mime, p.file.name);
+      pastedPending++;
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (pastedPending > 0) pastedPending--;
+        if (pasted !== list || pasted.length >= PASTE_MAX) return;
+        let dataUrl = typeof reader.result === 'string' ? reader.result : '';
+        if (!dataUrl) return;
+        // 剪贴板 File 偶发无 MIME → FileReader 给非 image 前缀，按剪贴板项标称 mime 兜正
+        if (dataUrl.indexOf('data:image/') !== 0) {
+          const comma = dataUrl.indexOf(',');
+          if (comma < 0) return;
+          dataUrl = 'data:' + p.mime + ';base64,' + dataUrl.slice(comma + 1);
+        }
+        const used = pasted.reduce((n, x) => n + x.dataUrl.length, 0);
+        if (used + dataUrl.length > PASTE_TOTAL_CHARS) { paintPasted(t('pasteBudget')); return; }
+        pasted.push({ dataUrl, name });
+        paintPasted();
+      };
+      reader.onerror = () => { if (pastedPending > 0) pastedPending--; };
+      reader.readAsDataURL(p.file);
+    }
+  }
+
   function showCard(info) {
     cardInfo = info;
     ensureHost();
+    resetPasted(); // 新卡从空列表开始：上一张卡的粘贴图不泄漏到下一条批注
     applyStrings(window.__cyberAnnotatePrimary || 'send');
     if (info.region) {
       // 自由框选：无 selector/组件信息，标题行显示区域尺寸，隐藏定位信息勾选（.ce 保留）
@@ -440,6 +581,7 @@ export const ANNOTATION_LAYER_SRC = `
   function closeCard() {
     if (card) card.style.display = 'none';
     cardInfo = null;
+    resetPasted();
     if (hl) hl.style.display = 'none';
   }
 
@@ -460,6 +602,8 @@ export const ANNOTATION_LAYER_SRC = `
       info: cardInfo,
       frameHash: frameHash(),
       enableHash,
+      // 粘贴图随批注一起发；无图时不带 images 字段（旧载荷形状保持不变）
+      ...(pasted.length ? { images: pasted.map((x) => ({ dataUrl: x.dataUrl, name: x.name })) } : {}),
     });
     closeCard();
     if (realAction === 'send') setActive(false);
@@ -790,6 +934,23 @@ export const ANNOTATION_LAYER_SRC = `
     return hosts.reverse();
   }
 
+  /** aria-labelledby 引用文本（**仅非敏感字段路径使用**）：只取引用元素的静态文本，
+   *  不读任何输入值；敏感字段一律不走这条回退（见 recordBase）。 */
+  function labelledByText(el) {
+    try {
+      const ids = el.getAttribute && el.getAttribute('aria-labelledby');
+      if (!ids) return '';
+      const out = [];
+      const list = String(ids).split(/\s+/);
+      for (let i = 0; i < list.length; i++) {
+        const ref = document.getElementById(list[i]);
+        const t = ref && (ref.innerText || ref.textContent || '');
+        if (t && t.trim()) out.push(t.trim());
+      }
+      return out.join(' ');
+    } catch { return ''; }
+  }
+
   /** 录制步骤的元素描述（比 elementInfo 轻：不算样式摘要，逐步采集用不上）。 */
   function recordBase(el, e) {
     const step = {};
@@ -799,9 +960,23 @@ export const ANNOTATION_LAYER_SRC = `
       step.selector = buildSelector(el);
       if (fw && fw.path) step.componentPath = fw.path;
       if (fw && fw.source) step.componentSource = fw.source;
+      const sensitive = isSensitiveField(el);
+      // role / 可访问名（模型口径主体：「用户点了什么」比「DOM 在哪」有用）。只采**显式**
+      // role，不做隐式角色推断。可访问名按 aria-label → aria-labelledby → title → alt →
+      // placeholder 取首个非空；**敏感字段只取显式 aria-label / title 属性**，引用解析与
+      // 文本派生一律剥离 —— 与 elementText 同一条采集期脱敏红线（不是事后过滤）。
+      const roleAttr = el.getAttribute && el.getAttribute('role');
+      if (roleAttr) step.role = roleAttr;
+      const aria = (el.getAttribute && el.getAttribute('aria-label')) || '';
+      const name = sensitive
+        ? (aria || (el.getAttribute && el.getAttribute('title')) || '')
+        : (aria || labelledByText(el) || (el.getAttribute && el.getAttribute('title'))
+          || (el.getAttribute && el.getAttribute('alt'))
+          || (el.getAttribute && el.getAttribute('placeholder')) || '');
+      if (name && name.trim()) step.accessibleName = name.trim().slice(0, 120);
       // 敏感字段不采元素文本：input/textarea 的 innerText 恒空本无泄漏，但
       // contenteditable（自制 OTP/密码格子）会把已输入明文带进产物 —— 与值同等剥离。
-      const text = isSensitiveField(el)
+      const text = sensitive
         ? ''
         : ((el.innerText || el.textContent || '').trim() || '').slice(0, 80);
       if (text) step.elementText = text;

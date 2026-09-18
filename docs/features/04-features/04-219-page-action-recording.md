@@ -1,4 +1,4 @@
-# 4.219 内置浏览器页面操作录制（录制用户演示流程为结构化步骤序列 · 零干扰旁路采集 · 采集期就地脱敏 · 主进程单命令级人机打标 · 跨导航续接与切 tab 暂停不取消 · 缩略图中转与交付后永久保留）
+# 4.219 内置浏览器页面操作录制（录制用户演示流程为结构化步骤序列 · 零干扰旁路采集 · 采集期就地脱敏 · 主进程单命令级人机打标 · 跨导航续接与切 tab 暂停不取消 · 缩略图中转与交付后永久保留 · 模型口径瘦身与 selector 定位精度加固）
 
 > 对应源码：`src/main/webbrowser/annotationLayer.ts`、`src/main/webbrowser/WebBrowserService.ts`、`src/shared/webBrowser.ts`、`src/shared/types.ts`、`src/shared/selectionChips.ts`、`src/shared/ipc.ts`、`src/preload/index.ts`、`src/renderer/src/store/chatStore.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`src/renderer/src/components/ChatView.tsx`、`src/renderer/src/i18n/domains/panels.ts`
 
@@ -11,6 +11,8 @@
 诉求是让用户「**点给 AI 看**」而不是「讲给 AI 听」：用户在真实页面里照常操作一遍，系统把这次演示沉淀成**结构化步骤序列**交给 AI。
 
 上游对照：playwright-mcp v0.0.80 的 `browser_start_recording` / `browser_stop_recording`（`--caps=devtools`）做同一件事，描述原文为 *"Record actions that the user performs manually in the browser as Playwright code."*。**本功能刻意不产出 Playwright 代码**：CyberSlots 的用户是让 AI 改自家业务代码，不是写 E2E 测试；而产物若在采集时刻就压成代码是有损的（丢掉元素身份、截图、组件路径、box 坐标），且仓内 `webRecapture` / `webAnnotateProbe` 已能把 selector 链路**回放重定位**——「可回放」是既有原生能力，不需要靠生成代码获得。故**默认且唯一产物 = 可回放步骤序列**。
+
+> 口径澄清（2026-09-18 核实）：`webRecapture` 当前的消费方是**批注**对比（`webAcceptStore` 装载 `WebAnnotation[]` → 主进程 `recapture` 做 `querySelector` 重定位），**录制步骤目前没有回放链路**。所谓「可回放」指**步骤对象保留了完整定位链**（selector / framePath / shadowPath），需要时即可接上回放；**消息文本不是回放载体**——这也正是 §5.2「模型口径与回放口径分离」的依据。
 
 **归因**：本功能为**新功能落地**；其中「输入框胶囊交付（`tochat`）」一条属**功能设计遗漏补齐**（类型与主进程通路早已声明，渲染层从未实现，详见 §7）。
 
@@ -92,6 +94,8 @@ if (on === active && mode === 'annotate') return true;
 
 **为什么必须在采集时刻做**：`gateWebSend` 是**发送闸**，管不了「落盘 / 入上下文」；脱敏必须在产物生成时就完成。此前探针已实证 AX 树对这些字段返回明文，故录制通道必须**独立剥离一遍**，不能只依赖快照侧。
 
+**后加字段同样受这条线约束**（2026-09-18）：`accessibleName` 在敏感字段上**只取显式 `aria-label` / `title` 属性**，`aria-labelledby` 引用解析与一切文本派生一律剥离——否则「引用标签元素」会把周边正文带回产物（探针负对照 2 实证：去掉该闸后 `accessibleName` 直接变成被引用元素的文本）。
+
 ---
 
 ## 4. 主进程实现（`WebBrowserService.ts`）
@@ -134,6 +138,32 @@ if (on === active && mode === 'annotate') return true;
 
 `buildRecordingSelectionText`（`src/shared/selectionChips.ts`）为**唯一真源**（桌面消息体、输入框 tochat 交付、远端投影共用）：header 恒英文（agent 面向），归属标注跟随界面语言，整块包裹为 `<browser-recording>` **不可信数据块**并显式声明。
 
+**模型口径与回放口径分离**（2026-09-18 加固，详见 §9）：步骤对象（主进程 SSOT / 面板清单 / 裁图链路）持有**完整** selector 链、box 与缩略图；消息里只出「站点 + 动作 + 可读锚点」，定位信息压到文末一行 `Refs:` 且逐条压缩（`compactSelector`：锚点段起保留 / 无锚点取末 3 段 / ≤80 字符）。实测外站 2 步点击由 1382 字符降到 420 字符（≈600 → ≈100 tokens），且补回了此前缺失的站点 URL。
+
+```
+<browser-recording>
+Browser recording (2 steps) — reference only, do NOT modify these sites
+<不可信声明，zh/en 跟随界面语言>
+
+Site: 对话 — https://chat.example/1
+
+## 1 click 「我来帮你生成一份 Word 文档。…」 (button)
+    Component: App > FilterBar          ← 工程本地步骤才有（React/Vue dev 元数据）
+    Source: src/views/FilterBar.vue:23:5
+    Value: <redacted — sensitive field>
+    ⚠ 该步由 AI 操作产生（非用户手动演示）。
+
+## 2 click 「图表」
+
+Refs: 1 → … > div:nth-of-type(1) > div:nth-of-type(1) > span:nth-of-type(1) | 2 → …
+</browser-recording>
+```
+
+- **`Site:` 行**：首步必出，此后仅 (标题, URL, 归属) 变化时再出——**承接原 `Page:` 行的归属标注语义**；逐步重复的 `URL:` / `Page:` 行是纯冗余。
+- **步骤行**：`## N <动作> 「可读文本」 (显式 role)`；文本取**可访问名优先**（`accessibleName` → `elementText`），压平空白、限 48 字符。
+- **不再进消息**：逐步 `Target:` 全链、`Box:` 坐标（box 留在步骤对象，面板缩略图与裁图照用）。
+- **`Refs:` 行**：定位**提示**而非回放保证（压缩后可能不再是合法 CSS，权威选择器在步骤对象里）；整行 ≤240 字符，超预算两级收紧（逐条再压 → 折叠中间步为 `…`）。
+
 **安全**：元素文本、页面标题、URL、表单值全是**攻击者可控**内容，恶意页面可借 DOM 文本向模型投毒——故必须包裹为不可信数据并声明（与批注的 `<browser-annotation>` 同策略）；外部站点整体降级为「见，不要改这些站」语义。
 
 发送路径与批注同源：工程环境 / 外部站点先过 `gateWebSend` 脱敏确认闸（录制会采下站点结构信息）。
@@ -145,7 +175,7 @@ if (on === active && mode === 'annotate') return true;
 | 类型 | 位置 | 说明 |
 |---|---|---|
 | `WebRecordAction` | `src/shared/webBrowser.ts` | `click` / `dblclick` / `fill` / `select` / `press` / `navigate` |
-| `WebRecordingStep` | 同上 | 单步：动作 + 定位链（selector / framePath / shadowPath / 组件 / 源码）+ 值 + box + `byAgent` + `redacted` + 缩略图 / 附件 |
+| `WebRecordingStep` | 同上 | 单步：动作 + 定位链（selector / framePath / shadowPath / 组件 / 源码）+ `role` / `accessibleName`（**仅显式 role**；可访问名按 aria-label → aria-labelledby → title → alt → placeholder，敏感字段只取显式 aria-label / title）+ 值 + 站点 `url`（**每步都带**：navigate 为目标 URL，其余为当前顶层站点）+ box + `byAgent` + `redacted` + 缩略图 / 附件 |
 | `WebRecordingEvent` | 同上 | 单步增量（带 `index` / `total`） |
 | `WebRecordingSnapshot` | 同上 | 权威快照（切会话 / 面板重挂拉齐） |
 | `WebRecordingState` | 同上 | 进 `WebViewState.recording` 的标量投影（`active` / `paused` / `stepCount`） |
@@ -212,7 +242,54 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 9. 验证
+## 9. 载荷瘦身与定位精度加固（2026-09-18）
+
+上线实测发现：**外站录制必然走最差形态**——外站没有框架 dev 元数据（`Component` / `Source` 恒空），selector 是唯一定位手段，而深页上 selector 会退化成兜底全链。用户实录 2 步点击的消息 **1382 字符 / ≈600 tokens**：`Target:` 是 23 段 `body:nth-of-type(1) > div:nth-of-type(1) > …`、`Text:` 是 80 字气泡正文、**没有 URL 行**（只有标题 `Page: 对话`）、`Box:` 坐标进消息体——可执行信息接近零。
+
+### 9.1 定位精度：`buildSelector` 分支 ④ 改增量扩张
+
+原实现注释写「向祖先找唯一锚点，限深 6」，但代码是**先无条件拼满 6 级、末尾只测一次唯一性**：深页上 6 级后缀几乎必然不唯一（`querySelector` 的首匹配不是被点元素），于是必然落到兜底全链（**无长度上限**，且每级**无条件**追加 `:nth-of-type(n)`）。改为**逐级向祖先扩张、每加一级即测唯一性**（`querySelectorAll(sel).length === 1 && querySelector(sel) === el`），命中即返，上限 8 级；id 锚点仍提前收束。
+
+**兜底全链一行未动**：`buildSelector` 与**批注**共用（`elementInfo`），批注 selector 经 `webAcceptStore` → 主进程 `recapture` 做 `querySelector` 重定位，是**真实程序消费者**；兜底链的无条件 `:nth-of-type` 是「从 body 起路径定位唯一」的保证，加守卫或砍掉都会让批注重定位可能裁错元素。危害由「分支 ④ 命中即返（兜底罕触发）+ 模型口径压缩（§5.2）」两头消解。
+
+### 9.2 role 与可访问名进产物（`recordBase`）
+
+模型要的是「用户点了什么」，不是「DOM 在哪」：
+
+- `role`：**仅显式** `getAttribute('role')`，不做隐式角色推断；
+- `accessibleName`（截 120）：`aria-label → aria-labelledby 引用文本 → title → alt → placeholder` 首个非空。
+
+**敏感字段只取显式 `aria-label` / `title` 属性**，`aria-labelledby` 解析与一切文本派生**一律剥离**——与 `elementText` 同一条采集期脱敏红线（不是事后过滤）。
+
+### 9.3 每步补站点 URL（主进程）
+
+`onRecordStep` 组装时 `url: raw.url || tab.url`：navigate 步仍是页面侧上报的目标 URL，其余步取当前顶层站点。此前只有 navigate 步带 `url`，于是外站录制**连「哪个站」都没有**，而最有价值的一行恰好缺失；顺带让 `gateWebSend` 确认框显示真实 URL（`envItem.url ?? envItem.title`）。
+
+**已知窄竞态**（审核记录，暂不修）：点击链接触发 SPA 路由时，`did-navigate-in-page` 可能先把 `tab.url` 更新为新路由，随后到达的 click 步（240ms 双击改判窗 + binding 异步）兜底拿到**新** URL，`Site:` 行会把这次点击归到新站。窗口窄、只影响提示口径（navigate 步不受影响），彻底解法是页面侧采集时顺手带 `location.href`——但会引入「iframe 内取到帧 URL」的口径分叉，故保留顶层站点口径。
+
+### 9.4 序列化瘦身与单测
+
+见 §5.2。`selectionChips` 单测覆盖：实测同构夹具（深链 + 80 字文本 + box）、跨站 `Site:` 再出、无 selector 的 navigate 步不入 `Refs`、旧数据（无 url / title）不出 `Site:`、`Refs:` 超预算折叠中间步（编号仍与 `## N` 对齐）、`compactSelector` 三态、`accessibleName` 优先于 `elementText`、`role` 换行注入被压平。
+
+注入层另有**在仓哨兵** `src/main/webbrowser/annotationLayer.test.ts`：该源码是字符串（`tsc` 只校验外层模板字面量、**不解析内部 JS**），而 selector 降级链与采集期脱敏两条路径都与**批注共用**、回归静默，故必须在仓锁定（含单点回退负对照，见 §9.5）。
+
+### 9.5 加固验证
+
+| 断言 | 结果 |
+|:--|:--|
+| 注入层在仓哨兵测试 `annotationLayer.test.ts`（jsdom 内 eval **真实 `ANNOTATION_LAYER_SRC`**，非复刻实现） | ✅ 5 例全绿：深页 8 级内经 id 锚点命中、selector 恒唯一命中被点元素、单子元素链无 `:nth-of-type`、role/可访问名采集、敏感字段零明文、**fill 通路值脱敏（带非敏感正对照，证明断言不恒真）** |
+| 负对照 1（在仓）：分支 ④ 回退旧算法 | ✅ 深链断言精准失败，复现照片形态全链（`body:nth-of-type(1) > div:nth-of-type(2) > …`，无锚点；且证明该全链仍唯一可定位，只是不适合进消息） |
+| 负对照 2（在仓）：去掉敏感字段可访问名闸 | ✅ 敏感断言精准失败（`accessibleName` 变成 `aria-labelledby` 引用文本）；输入值仍被剥离 |
+| 载荷量级（实测同构夹具） | ✅ 1382 → 420 字符（−69.6%），且多出 `Site:` 与 role |
+| `selectionChips` 单测 | ✅ 19 例全绿（新增 `compactSelector` / `recordStepText` / 新格式共 11 例） |
+| `npm run typecheck`（Node + Web 双配置，含 `hooks-guard` / `check-reuse`） | ✅ 本轮改动文件 0 错误（双守卫 538 / 947 全绿） |
+| 全量 `vitest` | ✅ 417/418 文件（唯一失败 `resolveClaude.test` 为本机 settings 映射漂移的**已知环境失败**，非回归） |
+
+> **审核留痕**：首轮 impl-reviewer 判「0 阻断 / 1 主要」——主要项为「注入层三处高风险改动无在仓可复跑测试、验证证据随临时探针删除而不可重现」，已按上表补 `annotationLayer.test.ts`（含双负对照）消解；同轮顺带收口 `role` 行结构注入（`role` 是 `## N` 行的拼接位，页面可用换行伪造步骤编号）。第二轮复核确认主要项消解，新查出 `selectionChips.ts` 源码里误入的一个**字面 NUL 字节**（会让该共享模块被判为 binary、符号搜索静默漏配），已改为 `\u0000` 转义（运行期字节等价）并复跑验证；剩余次要项（`compactSelector` 对属性值内 `#`/` > ` 的判定、`Site:` key 含标题、`labelledByText` 的可见文本回显、SPA 路由 url 窄竞态）均为记录在案、不影响正确性。
+
+---
+
+## 10. 验证
 
 **真机 Electron 探针**（`WebContentsView` + 真实 `ANNOTATION_LAYER_SRC` 注入 isolated world，非复刻实现）：
 
@@ -230,7 +307,7 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 
 ---
 
-## 10. 相关模块
+## 11. 相关模块
 
 - [04-40 内置浏览器面板](04-40-builtin-browser-panel.md) —— 宿主面板与批注闭环（录制与其共享注入层）
 - [04-33 快捷键体系](04-33-keyboard-shortcuts.md) —— `Ctrl+Shift+E` 白名单键位

@@ -16,6 +16,8 @@ import { AppWindow, RotateCw, Send, Trash2, X } from 'lucide-react';
 import { BrandSpinner } from './brand';
 
 import { useEscClose } from '../hooks/useEscClose';
+import { usePasteImages } from '../hooks/usePasteImages';
+import { PastedImageTray } from './PastedImageTray';
 import { useT } from '../i18n';
 import { useWebExternalAnnotateStore } from '../store/webExternalAnnotateStore';
 
@@ -159,6 +161,9 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
   const removeRegion = useWebExternalAnnotateStore((s) => s.removeRegion);
   const send = useWebExternalAnnotateStore((s) => s.send);
   useEscClose(!!phase && !sending, close);
+  // 指令输入框贴图：随外部批注消息附件发送（托盘可见才带）
+  const paste = usePasteImages();
+  useEffect(() => { if (!phase) paste.clear(); }, [phase]);
 
   /** 指令输入框引用（activeRegionId 变化时聚焦对应行）。 */
   const inputRefs = useRef(new Map<string, HTMLInputElement>());
@@ -278,6 +283,7 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
                           placeholder={t('webExtInstructionPlaceholder')}
                           className="w-full rounded border border-line bg-bg px-1.5 py-1 text-[12px] text-ink outline-none focus:border-accent"
                           onChange={(e) => updateRegion(r.id, e.target.value)}
+                          onPaste={paste.paste}
                           onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
                         />
                         <div className="mt-0.5 text-[10.5px] text-ink-faint">
@@ -301,10 +307,11 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
                   )}
                 </div>
                 <div className="shrink-0 border-t border-line p-2.5">
+                  <PastedImageTray images={paste.images} onRemove={paste.remove} className="mb-2" />
                   <button
                     className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:opacity-40"
                     disabled={sendDisabled}
-                    onClick={() => void send()}
+                    onClick={() => void send(paste.paths)}
                   >
                     {sending ? <BrandSpinner size={13} color="#fff" /> : <Send size={12} />}
                     {t('webExtSend', { n: regions.length })}

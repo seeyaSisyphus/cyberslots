@@ -17,6 +17,8 @@ import type { WebDebugCard } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { useT } from '../i18n';
+import { usePasteImages } from '../hooks/usePasteImages';
+import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
@@ -416,6 +418,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   // 发送前提示词：勾选 console/network 后点发送先开这个小输入框，确认后把提示词放报告前。
   const [composeOpen, setComposeOpen] = useState(false);
   const [promptDraft, setPromptDraft] = useState('');
+  // 两个发送输入框（提示词 / DOM 拾取确认）各自独立的粘贴图托盘：图随消息附件发送。
+  const composePaste = usePasteImages();
+  const pickPaste = usePasteImages();
   // F12 风格网络详情：点击请求行后，列表区切换为该请求的 Headers/Payload/Response。
   const [netDetailId, setNetDetailId] = useState<string | null>(null);
   const [netDetailTab, setNetDetailTab] = useState<'headers' | 'payload' | 'response' | 'stream'>('headers');
@@ -558,8 +563,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const onSend = useCallback((): void => {
     if (n === 0 && selectedAnyCount === 0) return;
     setPromptDraft('');
+    composePaste.clear();
     setComposeOpen(true);
-  }, [n, selectedAnyCount]);
+  }, [n, selectedAnyCount, composePaste]);
 
   const doSend = useCallback((prompt: string): void => {
     const page = currentPage(sessionId);
@@ -626,13 +632,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       hits,
     }).then((ok) => {
       if (!ok) return; // 取消：勾选保留，方便用户删改后再发
+      // 粘贴图随报告一起作为附件（托盘可见才发送，不做隐式夹带）
+      const attachments = composePaste.paths.length ? composePaste.paths : undefined;
       void useChatStore.getState()
-        .sendPromptTo(sessionId, finalText, undefined, undefined, undefined, card)
+        .sendPromptTo(sessionId, finalText, attachments, undefined, undefined, card)
         .catch(() => undefined);
+      composePaste.clear();
       setSelected(new Set());
       setComposeOpen(false);
     });
-  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership]);
+  }, [hasCrossSelection, selectedConsole, selectedNetwork, selectedStorage, tab, filteredConsole, filteredNetwork, filteredStorage, sessionId, ownership, composePaste]);
 
   // DOM 拾取：主进程注入层进入点选模式；resolve 出结果后先弹确认卡（截图/DOM/样式），
   // 用户补一句修改意图再发送（Design Mode 同款）。
@@ -644,6 +653,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
       .then((res) => {
         if (!res) return;
         setPickDraft('');
+        pickPaste.clear();
         setPickResult(res);
       })
       .catch(() => undefined)
@@ -671,18 +681,21 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     }
     try {
       const screenshotPath = res.screenshotDataUrl ? await dataUrlToAttachment(res.screenshotDataUrl) : null;
+      // 拾取截图在前，用户粘贴的见图殿后（托盘可见才发送）
+      const attachments = [...(screenshotPath ? [screenshotPath] : []), ...pickPaste.paths];
       await useChatStore.getState()
         .sendPromptTo(
           sessionId,
           buildDomPickMessage(res, page, pickDraft, !!screenshotPath),
-          screenshotPath ? [screenshotPath] : undefined,
+          attachments.length ? attachments : undefined,
         )
         .catch(() => undefined);
     } finally {
       setPickSending(false);
     }
+    pickPaste.clear();
     setPickResult(null);
-  }, [pickResult, pickDraft, pickSending, ownership, sessionId]);
+  }, [pickResult, pickDraft, pickSending, ownership, sessionId, pickPaste]);
 
   return (
     <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: drawerHeight }}>
@@ -860,14 +873,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               value={pickDraft}
               placeholder={t('dbgPickDomPlaceholder')}
               onChange={(e) => setPickDraft(e.target.value)}
+              onPaste={pickPaste.paste}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void onPickSend();
               }}
               className="h-20 shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
             />
+            <PastedImageTray images={pickPaste.images} onRemove={pickPaste.remove} className="shrink-0" />
             <div className="flex shrink-0 justify-end gap-2">
               <button
-                onClick={() => setPickResult(null)}
+                onClick={() => { pickPaste.clear(); setPickResult(null); }}
                 disabled={pickSending}
                 className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover disabled:opacity-40"
               >
@@ -898,14 +913,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               value={promptDraft}
               placeholder={t('dbgPromptPlaceholder')}
               onChange={(e) => setPromptDraft(e.target.value)}
+              onPaste={composePaste.paste}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) doSend(promptDraft);
               }}
               className="h-24 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
             />
+            <PastedImageTray images={composePaste.images} onRemove={composePaste.remove} />
             <div className="flex justify-end gap-2">
               <button
-                onClick={() => setComposeOpen(false)}
+                onClick={() => { composePaste.clear(); setComposeOpen(false); }}
                 className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
               >
                 {t('cancel')}

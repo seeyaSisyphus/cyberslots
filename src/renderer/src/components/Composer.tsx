@@ -879,6 +879,24 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     }
   };
 
+  // 录制复核「放入输入框」的追加交付（store.composerAppends）：文本插到当前光标、
+  // 图片并进附件行 —— 非破坏性，用户已有草稿/胶囊/附件原样保留（与 restoreMessage
+  // 的整段回填相反）。消费即清；归档会话直接丢弃载荷（输入框只读）。
+  const appendDraft = useChatStore((s) => s.composerAppends[sessionId]);
+  useEffect(() => {
+    if (!appendDraft) return;
+    useChatStore.setState((s) => ({ composerAppends: { ...s.composerAppends, [sessionId]: undefined } }));
+    if (archived) return;
+    if (appendDraft.text) {
+      // 分隔判定用**含胶囊**的序列化文本：输入框里可能只有文件/选区胶囊（纯文本
+      // state 为空），只按 state 判会让备注紧贴胶囊写进同一段。
+      const hasContent = (chipRef.current?.getSerializedText() ?? text).trim().length > 0;
+      const prefix = hasContent ? '\n\n' : '';
+      chipRef.current?.insertTextAtCaret(prefix + appendDraft.text);
+    }
+    if (appendDraft.images?.length) restorePaths(appendDraft.images, false);
+  }, [appendDraft, sessionId, archived]);
+
   /** 按消息全文原位回填输入框（回退/队列编辑共用）：
    *  - 有已知附件路径时，用 splitChipMarkers 把 `name(path)` 标记切回
    *    segment，再交给 ChipInput.setSegments 按原顺序重建 DOM；

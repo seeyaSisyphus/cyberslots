@@ -54,7 +54,8 @@ interface WebExternalAnnotateStore {
   /** 设置待聚焦指令输入的框（点图上的框 = 聚焦其输入行）。 */
   setActiveRegion(id: string | null): void;
   /** 裁剪落盘 → 交给 chatStore 过闸发送；成功后关闭浮层。 */
-  send(): Promise<void>;
+  /** extraPaths = 指令输入框里粘贴的图片（已落盘绝对路径），随消息附件发送。 */
+  send(extraPaths?: string[]): Promise<void>;
 }
 
 /** data URL → 已解码图片（canvas 裁剪的图源）。 */
@@ -156,7 +157,7 @@ export const useWebExternalAnnotateStore = create<WebExternalAnnotateStore>((set
     set({ activeRegionId: id });
   },
 
-  async send() {
+  async send(extraPaths) {
     const { capture, regions, sessionId, sending } = get();
     if (!capture || !sessionId || !regions.length || sending) return;
     // 指令为空不允许发送（UI 已禁用按钮，此处双保险）
@@ -178,6 +179,7 @@ export const useWebExternalAnnotateStore = create<WebExternalAnnotateStore>((set
         height: capture.height,
         fullShotPath: capture.attachmentPath,
         items,
+        extraAttachmentPaths: extraPaths?.length ? extraPaths : undefined,
       });
       if (sent) get().close();
       else set({ sending: false });
