@@ -226,11 +226,11 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             placeholder={t('sidechatPlaceholder')}
             className="no-scrollbar block max-h-32 min-h-[3.25rem] w-full resize-none overflow-y-auto bg-transparent px-4 pb-1 pt-3 text-body outline-none placeholder:text-ink-faint"
           />
-          <div className="flex items-center gap-1.5 px-3 pb-2.5">
+          <div className="flex items-center gap-1.5 px-2 pb-2">
             <Tip content={t('addImage')}>
               <button
                 onClick={() => fileInputRef.current?.click()}
-                className="flex h-8 w-8 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
                 <ImageIcon size={15} />
               </button>
@@ -251,23 +251,25 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             <div className="flex-1" />
             <ModelPicker sessionId={sessionId} portal />
             {busy ? (
-              <button
-                onClick={() => void useChatStore.getState().cancelSession(sessionId)}
-                disabled={cancelling}
-                title={cancelling ? t('stopping') : t('stop')}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
-              >
-                {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
-              </button>
+              <Tip content={cancelling ? t('stopping') : t('stop')}>
+                <button
+                  onClick={() => void useChatStore.getState().cancelSession(sessionId)}
+                  disabled={cancelling}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-ink text-bg transition hover:opacity-80 disabled:opacity-80"
+                >
+                  {cancelling ? <BrandSpinner size={14} color="var(--bg)" /> : <Square size={13} fill="currentColor" />}
+                </button>
+              </Tip>
             ) : (
-              <button
-                onClick={send}
-                disabled={!text.trim() && attachments.length === 0}
-                title={t('send')}
-                className="flex h-8 w-8 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
-              >
-                <ArrowUp size={15} />
-              </button>
+              <Tip content={t('send')}>
+                <button
+                  onClick={send}
+                  disabled={!text.trim() && attachments.length === 0}
+                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
+                >
+                  <ArrowUp size={15} />
+                </button>
+              </Tip>
             )}
           </div>
         </div>
