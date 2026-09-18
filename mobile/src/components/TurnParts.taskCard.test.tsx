@@ -359,3 +359,35 @@ describe('手机端子代理卡：展开态渲染过程流', () => {
     expect(text).toContain('SUMMARY_MARKER');
   });
 });
+
+describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
+  it('卡头不渲染折叠箭头（展开箭头已移除，整卡点击即展开）', async () => {
+    const el = await render(RUNNING);
+    // Ic chevR/chevD 对应的 svg path 路径不应出现在卡头
+    expect(el.querySelector('path[d="m9 6 6 6-6 6"]')).toBeNull();
+    expect(el.querySelector('path[d="m6 9 6 6 6-6"]')).toBeNull();
+  });
+
+  it('有角色/模型时渲染自适应第二行徽标容器，无角色模型时不渲染', async () => {
+    // 1. 有角色 + 模型
+    const withMeta = await render({
+      ...BASE,
+      status: 'in_progress',
+      task: { subagent: { agentType: 'impl-reviewer', model: 'k3-256k' } },
+    });
+    expect(withMeta.textContent).toContain('impl-reviewer');
+    expect(withMeta.textContent).toContain('k3-256k');
+    const metaRow = withMeta.querySelector('.font-mono.text-\\[9\\.5px\\]');
+    expect(metaRow).toBeTruthy();
+
+    act(() => root.unmount());
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+
+    // 2. 无角色与模型（如普通任务）
+    const withoutMeta = await render(RUNNING);
+    const emptyRow = withoutMeta.querySelector('.font-mono.text-\\[9\\.5px\\]');
+    expect(emptyRow).toBeNull();
+  });
+});

@@ -420,19 +420,20 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           : 'border-line bg-bg-panel/60'
       }`}
     >
-      {/* 头部行：整行按钮（展开）+ 右侧放大按钮并列 —— 放大不能嵌在整行 button 内
-          （嵌套 button 是非法 HTML），故两者同处一个 flex 行。 */}
+      {/* 头部行：整行按钮（点击展开/收起卡片）+ 右侧放大按钮并列（点击直接进入全屏大抽屉）。
+          移除原冗余展开 chevron 箭头，右侧仅留唯一放大动作入口，标题第一行独占空间。 */}
       <div className="flex items-stretch">
       <button
+        type="button"
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex min-w-0 flex-1 items-center gap-2 px-3 py-2.5 text-left ${active ? 'card-sweep' : ''} ${
+        className={`flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${
           hasDetail ? '' : 'cursor-default'
         }`}
       >
         {/* 左侧图标：子代理卡为 Bot + 执行态微型金色星环公转绕转；
             等待卡为沙漏（等待中翻转、终态静止，都不套子代理星环）。 */}
         <span
-          className={`relative flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+          className={`relative flex h-6 w-6 shrink-0 self-center items-center justify-center rounded-full transition-all duration-300 ${
             active
               ? 'ring-1 ring-accent/35 bg-accent/10'
               : failed
@@ -483,32 +484,35 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             </div>
           )}
         </span>
-        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
-          {msg.title || t('subagentTask')}
-        </span>
-        {roleBadge && (
-          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[9.5px] text-ink-soft">
-            {roleBadge.icon} {roleBadge.label}
-          </span>
-        )}
-        {modelBadge && (
-          <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 font-mono text-[9.5px] text-ink-soft">
-            {modelBadge}
-          </span>
-        )}
-        {failed ? (
-          <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
-        ) : msg.status === 'canceled' ? (
-          <span className="shrink-0 text-[11.5px] text-ink-faint">Canceled</span>
-        ) : null}
-        {hasDetail && (
-          <span className="shrink-0 text-ink-faint">
-            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
-          </span>
-        )}
+        {/* 标题（第一行独占空间）+ 自适应元数据（有角色/模型时出第二行，无则纯净单行） */}
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-1.5">
+            <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">
+              {msg.title || t('subagentTask')}
+            </span>
+            {failed ? (
+              <span className="shrink-0 text-[11px] font-medium text-err">Failed</span>
+            ) : msg.status === 'canceled' ? (
+              <span className="shrink-0 text-[11px] text-ink-faint">Canceled</span>
+            ) : null}
+          </div>
+          {(roleBadge || modelBadge) && (
+            <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
+              {roleBadge && (
+                <span className="inline-flex items-center gap-1 rounded bg-bg-hover px-1.5 py-0.5">
+                  {roleBadge.icon} {roleBadge.label}
+                </span>
+              )}
+              {modelBadge && (
+                <span className="inline-flex items-center rounded bg-bg-hover px-1.5 py-0.5">
+                  {modelBadge}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
       </button>
-      {/* 子代理过程流放大入口：与「展开」解耦（展开是就地内嵌，放大进贴底大抽屉）。
-          与整行展开按钮同处头部 flex 行、互为兄弟节点。 */}
+      {/* 子代理过程流放大入口：右侧唯一动作按钮，与展开解耦，点击打开全屏贴底大抽屉 */}
       {(transcript.length > 0 || !!taskView?.taskPrompt) && (
         <span
           role="button"
@@ -524,7 +528,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               openSheet();
             }
           }}
-          className="flex shrink-0 items-center justify-center px-2 text-ink-faint active:text-ink"
+          className="flex shrink-0 items-center justify-center px-2.5 text-ink-faint active:text-ink"
           style={{ alignSelf: 'stretch' }}
         >
           <Ic name="maximize" size={13} />
@@ -811,7 +815,9 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
  *  - 【对齐守卫 — 严禁非主动要求修改】：行数变更必须采用 inline-grid 双列网格
  *    （gridTemplateColumns: '4ch 4ch' + gap-x-2），严禁倒退为平铺的 min-w-[3ch] 伪对齐，
  *    防止单数字时出现 13.2px 幽灵空格及三位数挤推错位；
- *  - 失败显 Failed，点击折叠展开卡内 patch / diff / detail 内容。 */
+ *  - 失败显 Failed，点击折叠展开卡内 patch / diff / detail 内容。
+ *  - 无独立展开折叠按钮（用户明确裁决）：卡面不渲染折叠箭头 —— 这类卡默认即支持展开折叠，
+ *    整行卡头就是开关（点击卡面任意位置展开/折叠）。 */
 function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
@@ -869,9 +875,6 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
           <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} />
         ) : null}
-        <span className="flex w-4 shrink-0 items-center justify-end self-center text-ink-faint">
-          {hasDetail && <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
-        </span>
       </button>
       <Collapsible open={open && hasDetail}>
         <div className="max-h-72 overflow-auto border-t border-line bg-bg-panel px-3 py-2 text-[12px]">
@@ -1432,7 +1435,8 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
 
 // ------------------------------------------------------------ TurnStats
 
-/** 回合结束统计行（同桌面 TurnStats 口径）：复制结论/回答 + 信息卡 + ↑↓·t/s·用时。 */
+/** 回合结束统计行（同桌面 TurnStats 口径）：复制结论/回答 + 信息卡 + ↑↓·t/s·用时。
+ *  移动端自适应：若单行放得下则整行展示；若放不下换行，则将 token 统计独立换至第二行。 */
 export function TurnStats({
   msg,
   turnTexts,
@@ -1448,29 +1452,73 @@ export function TurnStats({
 }): JSX.Element | null {
   const [copied, setCopied] = useState<'answer' | 'conclusion' | null>(null);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [wrapTokens, setWrapTokens] = useState(false);
+  const containerRef = useRef<HTMLDivElement>(null);
+  const metaRef = useRef<HTMLDivElement>(null);
+  const tokensRef = useRef<HTMLDivElement>(null);
   const u = msg.usage;
 
   // 归一口径同桌面 normalizeTurnUsage：cached > rawInput 时 input = rawInput + cached。
   let input = u?.inputTokens ?? 0;
   const cached = u?.cachedInputTokens ?? 0;
   if (cached > input) input += cached;
-  const parts: string[] = [];
+
+  const metaParts: string[] = [];
+  if (msg.stopReason === 'cancelled') metaParts.push('已停止');
+  if (msg.durationMs) metaParts.push(fmtDurationShort(msg.durationMs));
+
+  const tokenParts: string[] = [];
   const showTokens = !u?.approx;
   if (showTokens && input > 0) {
     const cachePct = cached > 0 ? ` (${((cached / input) * 100).toFixed(1)}%)` : '';
-    parts.push(`↑ ${fmtTokens(input)}${cachePct}`);
+    tokenParts.push(`↑ ${fmtTokens(input)}${cachePct}`);
   } else if (showTokens && (u?.contextUsed ?? 0) > 0) {
-    parts.push(`↑ ${fmtTokens(u!.contextUsed!)}`);
+    tokenParts.push(`↑ ${fmtTokens(u!.contextUsed!)}`);
   }
   if (showTokens && u?.outputTokens != null && u.outputTokens > 0) {
-    parts.push(`↓ ${fmtTokens(u.outputTokens)}`);
+    tokenParts.push(`↓ ${fmtTokens(u.outputTokens)}`);
     // 同桌面：t/s 只按 LLM 实际输出流耗时；旧消息退回 apiDurationMs / 墙钟。
     const rateMs = msg.outputDurationMs ?? msg.apiDurationMs ?? msg.durationMs;
-    if (rateMs != null && rateMs > 500) parts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
+    if (rateMs != null && rateMs > 500) tokenParts.push(`${(u.outputTokens / (rateMs / 1000)).toFixed(1)} t/s`);
   }
-  if (msg.durationMs) parts.push(fmtDurationShort(msg.durationMs));
-  if (msg.stopReason === 'cancelled') parts.unshift('已停止');
-  if (parts.length === 0 && msg.stopReason !== 'cancelled') return null;
+
+  useLayoutEffect(() => {
+    if (tokenParts.length === 0) {
+      setWrapTokens(false);
+      return;
+    }
+    const check = () => {
+      const c = containerRef.current;
+      const m = metaRef.current;
+      const t = tokensRef.current;
+      if (!c || !m || !t) return;
+      const available = c.clientWidth;
+      if (available <= 0) return;
+      let tokensWidth = 0;
+      for (let i = 0; i < t.children.length; i++) {
+        tokensWidth += (t.children[i] as HTMLElement).offsetWidth || 0;
+      }
+      if (t.children.length > 1) {
+        tokensWidth += (t.children.length - 1) * 2;
+      }
+      const gapBetween = metaParts.length > 0 ? 10 : 4;
+      const needed = m.offsetWidth + tokensWidth + gapBetween;
+      const shouldWrap = needed > available;
+      setWrapTokens((prev) => (prev !== shouldWrap ? shouldWrap : prev));
+    };
+
+    check();
+
+    if (typeof ResizeObserver !== 'undefined' && containerRef.current) {
+      const ro = new ResizeObserver(check);
+      ro.observe(containerRef.current);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', check);
+    return () => window.removeEventListener('resize', check);
+  }, [tokenParts.join('|'), metaParts.join('|')]);
+
+  if (metaParts.length === 0 && tokenParts.length === 0) return null;
 
   const copy = async (text: string, tag: 'answer' | 'conclusion'): Promise<void> => {
     try {
@@ -1486,36 +1534,55 @@ export function TurnStats({
   const conclusionText = turnTexts[turnTexts.length - 1] ?? '';
 
   return (
-    <div className="-my-1 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-      {/* 移动端自适应口径：统计按「单项」拆成 nowrap 小块，允许在分隔符处换行，
-          不用 truncate 裁掉右侧用时；间距用紧凑的 gap 控制。信息卡挂在行外层下方。 */}
-      <div className="flex flex-wrap items-center gap-x-[2px] gap-y-0.5">
-        {!!conclusionText && (
-          <button onClick={() => void copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: copied === 'conclusion' ? 'var(--ok)' : undefined }} aria-label="复制结论">
-            <Ic name={copied === 'conclusion' ? 'check' : 'clipCheck'} size={11} />
+    <div ref={containerRef} className="-my-1 font-mono text-[11px] leading-none tabular-nums" style={{ color: 'var(--ink-faint)' }}>
+      {/* 移动端自适应：若单行放得下则整行展示；若放不下换行，则将 token 统计独立换至第二行 */}
+      <div className={`flex ${wrapTokens ? 'flex-col items-start gap-y-1' : 'flex-wrap items-center gap-x-[2px] gap-y-0.5'}`}>
+        <div ref={metaRef} className="flex items-center gap-x-[2px] shrink-0">
+          {!!conclusionText && (
+            <button onClick={() => void copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: copied === 'conclusion' ? 'var(--ok)' : undefined }} aria-label="复制结论">
+              <Ic name={copied === 'conclusion' ? 'check' : 'clipCheck'} size={11} />
+            </button>
+          )}
+          {turnTexts.length > 0 && (
+            <button onClick={() => void copy(turnTexts.join('\n\n'), 'answer')} className="shrink-0 rounded p-1" style={{ color: copied === 'answer' ? 'var(--ok)' : undefined }} aria-label="复制回答">
+              <Ic name={copied === 'answer' ? 'check' : 'copy'} size={11} />
+            </button>
+          )}
+          <button
+            onClick={() => {
+              haptics.impact('light');
+              setInfoOpen((v) => !v);
+            }}
+            className="shrink-0 rounded p-1"
+            aria-label="回答信息"
+          >
+            <Ic name="info" size={11} />
           </button>
+          {metaParts.map((part, i) => (
+            <span key={i} className="flex items-center whitespace-nowrap">
+              <span>{part}</span>
+              {i < metaParts.length - 1 && <span className="mx-px shrink-0 opacity-60">·</span>}
+            </span>
+          ))}
+        </div>
+
+        {!wrapTokens && metaParts.length > 0 && tokenParts.length > 0 && (
+          <span className="mx-px shrink-0 opacity-60">·</span>
         )}
-        {turnTexts.length > 0 && (
-          <button onClick={() => void copy(turnTexts.join('\n\n'), 'answer')} className="shrink-0 rounded p-1" style={{ color: copied === 'answer' ? 'var(--ok)' : undefined }} aria-label="复制回答">
-            <Ic name={copied === 'answer' ? 'check' : 'copy'} size={11} />
-          </button>
+
+        {tokenParts.length > 0 && (
+          <div
+            ref={tokensRef}
+            className={`flex flex-wrap items-center gap-x-[2px] gap-y-0.5 ${wrapTokens ? 'pl-1 leading-4' : 'shrink-0'}`}
+          >
+            {tokenParts.map((part, i) => (
+              <span key={i} className="flex items-center whitespace-nowrap">
+                <span>{part}</span>
+                {i < tokenParts.length - 1 && <span className="mx-px shrink-0 opacity-60">·</span>}
+              </span>
+            ))}
+          </div>
         )}
-        <button
-          onClick={() => {
-            haptics.impact('light');
-            setInfoOpen((v) => !v);
-          }}
-          className="shrink-0 rounded p-1"
-          aria-label="回答信息"
-        >
-          <Ic name="info" size={11} />
-        </button>
-        {parts.map((part, i) => (
-          <span key={i} className="flex items-center whitespace-nowrap">
-            <span>{part}</span>
-            {i < parts.length - 1 && <span className="mx-px shrink-0 opacity-60">·</span>}
-          </span>
-        ))}
       </div>
       {infoOpen && (
         <div className="mt-1 w-full rounded-xl px-3 py-2 font-sans text-[11.5px] leading-5" style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}>

@@ -74,6 +74,51 @@ describe('EditCard 与变更卡水平对齐契约', () => {
     host.remove();
   });
 
+  it('无独立展开折叠按钮：卡面不渲染折叠箭头/按钮，点击卡头任意位置即展开卡内 diff（整卡即开关）', async () => {
+    const sessionId = 'test-session-edit-wholecard-toggle';
+    const editMsg = {
+      kind: 'tool_call',
+      id: 'tc-edit-toggle',
+      title: 'edit MessageStream.vue',
+      toolKind: 'edit',
+      status: 'completed',
+      locations: ['D:\\projects\\demo-web\\src\\components\\chat\\components\\MessageStream.vue'],
+      content: {
+        changeKind: 'modify',
+        patch: '@@ -1,2 +1,2 @@\n-oldLine\n+newLine\n',
+        additions: 1,
+        deletions: 1,
+      },
+    } as unknown as Extract<UnifiedMessage, { kind: 'tool_call' }>;
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolCallItem msg={editMsg} sessionId={sessionId} />);
+    });
+
+    // 1. 折叠态卡面（含整卡卡头按钮）不渲染任何 Chevron 展开折叠箭头/按钮
+    expect(host.querySelector('svg.lucide-chevron-right')).toBeNull();
+    expect(host.querySelector('svg.lucide-chevron-down')).toBeNull();
+    expect(host.querySelector('.rotate-90')).toBeNull();
+
+    // 2. 初始折叠：卡内 patch 内容未挂载
+    expect(host.textContent).not.toContain('+newLine');
+
+    // 3. 整卡即开关：点击卡头任意位置展开卡内 diff
+    const header = host.querySelector('button') as HTMLButtonElement | null;
+    expect(header).not.toBeNull();
+    await act(async () => {
+      header!.click();
+    });
+    expect(host.textContent).toContain('+newLine');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('单边增删时（如只有新增无删除），删除列以 invisible 占位保列位对齐', async () => {
     const sessionId = 'test-session-edit-align-2';
     const editMsg = {

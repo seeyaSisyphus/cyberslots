@@ -2040,7 +2040,8 @@ export function FileTypeIcon({ name, size = 13 }: { name: string; size?: number 
  *  完成后展示 +N −N 行数变更与 A/M/D 徽章，点击展开卡内 diff / patch。
  * 
  *  【排版与交互契约】：
- *  1. 左侧折叠指示器：hasDetail 折叠箭头保持在左侧（与全应用 Collapsible 规范同构）。
+ *  1. 无独立展开折叠按钮（用户明确裁决）：卡面不渲染折叠箭头/按钮 —— 这类卡默认即支持展开折叠，
+ *     整卡（卡头行）就是开关：有明细时点击卡面任意位置展开/折叠卡内 diff。
  *  2. 纯净整卡交互与对称内边距：按用户明确裁决，移除右侧在变更面板中打开的独立冗余按钮与 32px 动作槽位；
  *     整卡采用 px-3 对称内边距，有明细时展开卡内 diff，无明细但可定位时点击直接跳变更面板。
  *  3. 数字网格对齐：数字展示必须使用 DiffStat 网格并共享 sessionStatCh（保底 4ch 4ch），
@@ -2107,12 +2108,6 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           }}
           className={`flex w-full min-w-0 items-center gap-2 px-3 py-1.5 text-left text-[12px] leading-[16px] ${clickable ? 'hover:bg-bg-hover' : 'cursor-default'}`}
         >
-          {hasDetail && (
-            <ChevronRight
-              size={12}
-              className={`shrink-0 text-ink-faint transition-transform ${open ? 'rotate-90' : ''}`}
-            />
-          )}
           <FileTypeIcon name={file} />
           <span className="min-w-0 truncate font-mono text-ink">{file}</span>
           {c?.changeKind && (

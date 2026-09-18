@@ -94,6 +94,44 @@ describe('TurnParts edit 工具渲染与长路径处理', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+  it('EditCard 无独立展开折叠按钮：卡头不渲染折叠箭头，点击卡面即展开卡内 diff（整卡即开关）', async () => {
+    const toggleMsg: ToolCallMsg = {
+      kind: 'tool_call',
+      id: 'tc3-toggle',
+      turnId: 1,
+      title: 'edit D:/projects/demo-web/src/components/chat/components/MessageStream.vue',
+      toolKind: 'edit',
+      toolName: 'edit',
+      status: 'completed',
+      createdAt: 1000,
+      locations: ['D:/projects/demo-web/src/components/chat/components/MessageStream.vue'],
+      patch: '@@ -1,2 +1,2 @@\n-oldLine\n+newLine\n',
+    };
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ToolStandalone msg={toggleMsg} />);
+    });
+
+    // 1. 卡头不渲染折叠箭头（chevR / chevD 的 path）
+    expect(host.querySelector('path[d="m9 6 6 6-6 6"]')).toBeNull();
+    expect(host.querySelector('path[d="m6 9 6 6 6-6"]')).toBeNull();
+    // 2. 初始折叠：卡内 patch 内容未挂载
+    expect(host.textContent).not.toContain('+newLine');
+    // 3. 整卡即开关：点击卡面任意位置展开卡内 diff
+    const header = host.querySelector('button') as HTMLButtonElement | null;
+    expect(header).not.toBeNull();
+    await act(async () => {
+      header!.click();
+    });
+    expect(host.textContent).toContain('+newLine');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
   it('ToolStandalone 在 EditCard 处于 failed 态时边框保持中性 border-line，仅右侧渲染 Failed 红色状态文字', async () => {
     const failedMsg: ToolCallMsg = {
       kind: 'tool_call',
