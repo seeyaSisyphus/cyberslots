@@ -61,6 +61,7 @@ import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
 import { Tip } from './Tip';
+import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 
@@ -118,8 +119,33 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const panelOpen = rightPanel?.open ?? false;
   const activeTab = rightPanel?.activeTab ?? 'files';
-  // 录制态：面板折叠时 rail 钮是唯一觉醒信号（红色脉冲角标）
-  const webRecording = useChatStore((s) => s.webViews[sessionId]?.recording.active ?? false);
+  // 内置浏览器状态：录制高敏报警 / 加载动态任务态 / 后台静态存活态
+  const webView = useChatStore((s) => s.webViews[sessionId]);
+  const webRecording = webView?.recording.active ?? false;
+  const webLoading = webView?.status === 'loading';
+  const webAlive = !!webView && webView.status !== 'off' && ((webView.tabs && webView.tabs.length > 0) || !!webView.url);
+  const webRailTip = useMemo(() => {
+    if (!webAlive) return t('railWeb');
+    const tabsCount = webView.tabs?.length ?? 1;
+    const pageTitle = webView.title || webView.url;
+    return (
+      <div className="flex max-w-[240px] flex-col gap-0.5 text-left">
+        <div className="flex items-center gap-1.5 font-medium">
+          <span>{t('railWeb')}</span>
+          {webLoading && <span className="text-[11px] text-accent">· {t('railWebLoading')}</span>}
+          {webView.popped && <span className="text-[11px] text-ink-faint">· {t('railWebPopped')}</span>}
+          {!webLoading && !webView.popped && tabsCount > 1 && (
+            <span className="text-[11px] text-ink-faint">({t('railWebTabsCount', { n: tabsCount })})</span>
+          )}
+        </div>
+        {pageTitle && (
+          <div className="truncate text-[11px] text-ink-soft">
+            {pageTitle}
+          </div>
+        )}
+      </div>
+    );
+  }, [webAlive, webView, webLoading, t]);
   const [sidechatOpening, setSidechatOpening] = useState(false);
   // 标题内联重命名（⋯ 菜单触发）：Enter/blur 提交，Esc 取消，空标题不提交。
   const [renaming, setRenaming] = useState(false);
@@ -589,9 +615,11 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
       {/* ⑤ AI 工具：内置浏览器（网页）提到组首，随后按开关展示受管浏览器 / 桌面控制 */}
       <RailButton
-        title={t('railWeb')}
+        title={webRailTip}
         active={panelOpen && activeTab === 'web'}
         badge={webRecording ? 'record' : undefined}
+        orbit={webLoading}
+        alive={webAlive && !panelOpen}
         onClick={() => openTab('web')}
       >
         <Globe size={16} />
@@ -1090,13 +1118,15 @@ function RailSeparator(): JSX.Element {
   return <div aria-hidden="true" className="my-1 h-px w-5 bg-line" />;
 }
 
-function RailButton({
+export function RailButton({
   title,
   active,
   disabled,
   onClick,
   onHover,
   badge,
+  orbit,
+  alive,
   children,
 }: {
   title: React.ReactNode;
@@ -1110,6 +1140,10 @@ function RailButton({
    *  页内条虽由 closed shadow root 保护，但恶意页面仍可移除/伪造该 host，
    *  故页内条不能作为唯一真相。 */
   badge?: 'record';
+  /** 天体引力公转动效：动态任务态（如网页加载中） */
+  orbit?: boolean;
+  /** 静态存活底点：Mac Dock 心智（有后台实例存活但当前闲置且未展开面板） */
+  alive?: boolean;
   children: React.ReactNode;
 }): JSX.Element {
   return (
@@ -1122,8 +1156,12 @@ function RailButton({
           }`}
       >
         {children}
+        {orbit && <PlanetOrbit orbitRadius={12.5} starSizes={[2.2, 1.8, 1.5]} />}
         {badge === 'record' && (
           <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-err" />
+        )}
+        {!badge && !orbit && alive && (
+          <span className="absolute bottom-1 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-ink-faint" />
         )}
       </button>
     </Tip>
