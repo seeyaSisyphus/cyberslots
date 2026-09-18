@@ -489,6 +489,9 @@ function startApp(): void {
     // 一行状态；主窗销毁/尚未创建时静默丢弃（重开后会重新入队推送）。
     sessions.onSubagentApplyStatus = (status) => {
       if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.subagentApplyStatus, status);
+      // 同一份状态也推给在线手机端（remote 在本回调触发时必已就绪；未启用/无连接
+      // 时 ingest 内部直接 return）。手机断线期丢的事件由快照 RPC 补齐。
+      remote?.ingestSubagentApplyStatus(status);
     };
     cron = new CronService(sessions, settings, directUsage);
     race = new RaceManager(sessions, settings);

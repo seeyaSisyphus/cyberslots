@@ -15,7 +15,7 @@ import type { WebContents } from 'electron';
 import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
-import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
+import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
@@ -76,6 +76,8 @@ import { documentExtension, enrichTextWithDocuments } from './documents';
 import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
+import { resolveModelContextWindow } from './modelContextWindow';
+import { contextOverflowNotice } from '@shared/contextWindowNotice';
 import { effectiveVisionDeadlineMs } from '@shared/vision';
 import { cleanGoalObjective } from '@shared/goal';
 import { serializeHistory } from './historySeed';
@@ -401,6 +403,9 @@ export class SessionManager {
   /** 挂起（改子代理配置 / 空闲收口）后尚未死透的 dispose：下次 spawn 前串行等，
    *  防旧进程残留状态锁把新进程打崩（见 awaitAdapterDisposal）。 */
   private readonly adapterDisposals = new Map<string, Promise<void>>();
+  /** 最近一次 usage.update 的 {used,size} 快照 —— 切模型即时同步窗口
+   *  （syncContextWindowForModel）的数据源；会话删除时清理。 */
+  private readonly lastUsageSnapshot = new Map<string, { used: number; size: number }>();
   /** 共享 server 引擎「改不了」不做缓存：归属随时可能翻转（用户先改设置、之后
    *  才开 kimi 会话触发 adopt；或外部实例被停掉后自有 server 接管），缓存会留下
    *  永不消散的假「未应用」/ 漏报。判据见 subagentApplyDegradedFor。 */
@@ -999,6 +1004,14 @@ export class SessionManager {
    *  后续 prompt 投递照常继续。 */
   private readonly historyVisionSkips = new Map<string, Set<AbortController>>();
 
+  /** 用户中止待盖章账本（sessionId）：cancel() 真正把中断发给 adapter 时记账，
+   *  该回合的 turn.ended 到达时统一打 userStopped 标记并消账。引擎未必把中止
+   *  收尾映射为 cancelled/interrupted（claude 在异步子代理挂起窗/注入回合被
+   *  interrupt 会按 end_turn/background 收尾），且手机端 RPC 中止不进渲染层
+   *  stopRequested 账本 —— 队列扣留必须以本盖章为准。turn.started 清陈旧账
+   * （空窗停止/回合已自然结束才记账的竞态），防误伤后续正常回合。 */
+  private readonly userStopPending = new Set<string>();
+
   private dispatchingBegin(sessionId: string): void {
     const n = (this.dispatchingCount.get(sessionId) ?? 0) + 1;
     this.dispatchingCount.set(sessionId, n);
@@ -1320,6 +1333,13 @@ export class SessionManager {
   private handleTurnEndedRetry(sessionId: string, event: Extract<EngineEvent, { type: 'turn.ended' }>): void {
     const s = this.sessions.get(sessionId);
     if (!s) return;
+    // 用户中止的回合不进自动重试：cancel() 已清链，这里拦的是中止后引擎仍以
+    // error 收尾（interrupt 与收尾竞态误判）而触发的新链起跑。
+    if (event.userStopped === true) {
+      if (event.stopReason !== 'error') this.turnError.delete(sessionId);
+      this.cancelTurnRetry(sessionId, 'user-cancel');
+      return;
+    }
     if (!this.retryEnabledFor(s)) {
       if (event.stopReason !== 'error') this.turnError.delete(sessionId);
       return;
@@ -2115,7 +2135,7 @@ export class SessionManager {
     this.notifySubagentApply(engine);
   }
 
-  /** 生效进度推送出口（注册见 index.ts：转发渲染层；远程端不消费）。
+  /** 生效进度推送出口（注册见 index.ts：同时转发渲染层与在线手机端）。
    *  pending=0 表示该引擎已无待生效会话（已挂起 / 已重启 / 本就空闲）。 */
   onSubagentApplyStatus: ((status: SubagentApplyStatus) => void) | undefined;
 
@@ -2126,7 +2146,8 @@ export class SessionManager {
     return this.kimiSecondaryModelConfig(this.settings.get()) !== undefined && this.kapHost.adoptedExternal === true;
   }
 
-  private notifySubagentApply(engine: EngineId): void {
+  /** 单引擎生效状态的唯一计算点（推送与快照共用：分两处各算一套必然漂移）。 */
+  private computeSubagentApplyStatus(engine: EngineId): SubagentApplyStatus {
     let pending: number;
     if (subagentCapability(engine)?.scope === 'global') {
       // 共享 server：报「还有几个会话在跑」——它们空闲后才会重启 server。
@@ -2137,11 +2158,24 @@ export class SessionManager {
     } else {
       pending = this.subagentApplyPending.get(engine)?.size ?? 0;
     }
+    return { engine, pending, degraded: this.subagentApplyDegradedFor(engine) };
+  }
+
+  private notifySubagentApply(engine: EngineId): void {
     try {
-      this.onSubagentApplyStatus?.({ engine, pending, degraded: this.subagentApplyDegradedFor(engine) });
+      this.onSubagentApplyStatus?.(this.computeSubagentApplyStatus(engine));
     } catch (err) {
       log.warn('session', 'subagent apply status push failed', { engine }, err);
     }
+  }
+
+  /** 全量快照：**每个有子代理能力的引擎都出条目**（含 pending=0 的）。
+   *  与 pushSubagentApplyStatus 的区别是语义而非范围 —— 那个是给同进程渲染层
+   *  重载用的增量回放（只枚举非零项，天然不会残留），而远程客户端要的是「整表
+   *  替换」：断线期间已归零的引擎必须由快照里的 0 项清掉，否则设置页会一直挂着
+   *  永不收敛的假排队。 */
+  subagentApplyStatusSnapshot(): SubagentApplyStatus[] {
+    return SUBAGENT_CAPABLE_ENGINES.map((engine) => this.computeSubagentApplyStatus(engine));
   }
 
   /** 渲染层重载（窗口重开 / did-finish-load）后回放待生效状态：pending 是主进程
@@ -2213,6 +2247,11 @@ export class SessionManager {
       goalPauseFailed = pauseRejected || settled === 'timeout';
     }
     if (activeTurn || !pendingAborted) {
+      // 中断将真正发往引擎：记账待盖章。该回合的 turn.ended 无论被引擎按什么
+      // stopReason 收尾（claude 挂起窗/注入回合被 interrupt 会按 end_turn/
+      // background 收尾），都统一打 userStopped —— 渲染层队列扣留以此为据，
+      // 手机端 RPC 中止（不进渲染层 stopRequested 账本）由此获得同语义。
+      this.userStopPending.add(sessionId);
       await s.adapter?.cancel();
     } else {
       log.info('session', 'turn cancel consumed by pending dispatch', { sessionId });
@@ -3796,6 +3835,7 @@ export class SessionManager {
     }
     this.localListeners.delete(sessionId);
     this.turnText.delete(sessionId);
+    this.lastUsageSnapshot.delete(sessionId);
     this.liveSnippets.delete(sessionId);
     this.turnOpen.delete(sessionId);
     this.turnOutputDuration.delete(sessionId);
@@ -3806,6 +3846,7 @@ export class SessionManager {
     this.textedImages.delete(sessionId);
     this.retiredPromptMarks.delete(sessionId);
     this.pendingDispatchAborts.delete(sessionId);
+    this.userStopPending.delete(sessionId);
     this.historyVisionSkips.delete(sessionId);
     this.runtimeSnaps.delete(sessionId);
     this.persistMetas();
@@ -4152,6 +4193,49 @@ export class SessionManager {
     const msgs = await this.getMessages(sessionId);
     await this.saveMessages(sessionId, [...msgs, note]);
     this.forward(sessionId, { type: 'session.noteAppended', message: note });
+  }
+
+  /** 渲染层直发系统公告的 IPC 入口（满窗降切公告等）：统一走 appendSystemNote
+   *  落盘 + noteAppended 回声，手机端经 remoteService invalidate 重拉可见。 */
+  async appendSystemText(sessionId: string, text: string): Promise<void> {
+    const s = this.require(sessionId);
+    const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() };
+    await this.appendSystemNote(s.meta.id, note);
+  }
+
+  /** 切模型后把上下文窗口即时同步到双端：目录/习得值已知且与当前缓存不同
+   *  时，合成一帧带 origin:'model-switch' 的 usage.update（渲染层跳过满窗降切
+   *  判定，防「刚切小窗就被自动化立刻切回」）；used 超过新窗口时落系统公告
+   *  （双端可见，此前渲染层本地公告手机端看不到）。窗口真值仍以引擎下个回合
+   *  上报为准，此处只是切换瞬间的桥接。 */
+  private syncContextWindowForModel(sessionId: string, modelId: string): void {
+    const cached = this.lastUsageSnapshot.get(sessionId);
+    if (!cached) return;
+    const s = this.sessions.get(sessionId);
+    if (!s) return;
+    void resolveModelContextWindow(s.meta.engine, modelId, {
+      opencodeHost: this.opencodeHost,
+      dshCatalog: this.dshCatalog,
+    })
+      .then((size) => {
+        if (!size || size <= 0) return;
+        const cur = this.lastUsageSnapshot.get(sessionId);
+        const live = this.sessions.get(sessionId);
+        // 解析期间会话被删 / 又切到别的模型 → 丢弃过期结果，防 A→B→A 竞态
+        // 把 A 的窗口贴到 B。
+        if (!cur || !live || live.meta.modelId !== modelId || cur.size === size) return;
+        this.lastUsageSnapshot.set(sessionId, { ...cur, size });
+        this.forward(sessionId, { type: 'usage.update', used: cur.used, size, origin: 'model-switch' });
+        const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
+        const notice = contextOverflowNotice(cur.used, size, lang);
+        if (notice) {
+          const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text: notice, createdAt: Date.now() };
+          void this.appendSystemNote(sessionId, note).catch((err) =>
+            log.warn('session', 'model-switch overflow note failed', { sessionId }, err instanceof Error ? err : undefined),
+          );
+        }
+      })
+      .catch((err) => log.warn('session', 'context window sync failed', { sessionId, modelId }, err instanceof Error ? err : undefined));
   }
 
   // ------------------------------------------------------- shadow-git 维护
@@ -5737,12 +5821,22 @@ export class SessionManager {
         // 空值域按无更新处理（omp setModel 乐观回发不带模型值域）：保留上一次
         // 已知列表，否则远端 runtime 快照被空数组覆盖，手机端模型列表塌缩。
         const knownModels = this.runtimeSnaps.get(sessionId)?.models;
+        const prevModel = knownModels?.current;
         this.noteRuntimeSnap(sessionId, {
           models: {
             current: event.current,
             available: event.available.length ? event.available : (knownModels?.available ?? []),
           },
         });
+        // 切模型即时同步上下文窗口（桌面 ContextRing 与手机占用卡共用此数据源）：
+        // 各引擎 setModel 都不发 usage，窗口要等下个回合才回推——期间占比停在旧
+        // 模型窗口（短→长切换的体感就是「没更新」）。仅模型真实变化时同步：
+        // init/respawn 的同模型 announceMeta 不重贴，更不拿目录/习得值覆盖引擎
+        // 已实报的窗口。
+        if (event.current && event.current !== prevModel) this.syncContextWindowForModel(sessionId, event.current);
+      } else if (event.type === 'usage.update') {
+        // 最近一次用量快照：切模型窗口同步的 used 基数（syncContextWindowForModel）。
+        this.lastUsageSnapshot.set(sessionId, { used: event.used, size: event.size });
       } else if (event.type === 'thinking.update') {
         this.noteRuntimeSnap(sessionId, {
           thinking: { current: event.current, available: event.available, model: event.model },
@@ -5754,6 +5848,13 @@ export class SessionManager {
       } else if (event.type === 'commands.update') {
         this.noteRuntimeSnap(sessionId, { commands: event.commands });
       } else if (event.type === 'turn.ended') {
+        // 用户中止盖章（cancel() 已把中断发给引擎时记过账）：覆盖引擎 stopReason
+        // 分类不全的场景，渲染层据 userStopped 扣留等待队列/标取消工具卡。
+        if (this.userStopPending.delete(sessionId)) {
+          // 留痕：盖章与引擎 stopReason 的对照是队列扣留类问题的排障锚点。
+          log.info('session', 'turn ended stamped userStopped', { sessionId, turnId: event.turnId, stopReason: event.stopReason });
+          event = { ...event, userStopped: true };
+        }
         this.handleTurnEndedRetry(sessionId, event);
         // 错误回合仍在自动重试链中（waiting/running）不点亮未读；
         // 重试耗尽（turnRetries 已清）或不可重试错误才正常标未读。
@@ -5776,7 +5877,13 @@ export class SessionManager {
             // 此直接补报喜；未置 = goal 活跃续跑（引擎还会自起），安静收敛，
             // goal 有独立的完成通知。
             const prefs = this.settings.get().notifications;
-            if (event.stopReason === 'background' && event.backgroundKind && prefs.taskComplete && !s.meta.title.startsWith('⏰')) {
+            if (
+              event.stopReason === 'background' &&
+              event.backgroundKind &&
+              event.userStopped !== true &&
+              prefs.taskComplete &&
+              !s.meta.title.startsWith('⏰')
+            ) {
               this.notifyTaskComplete(s.meta);
             }
           }
@@ -5802,6 +5909,9 @@ export class SessionManager {
         this.computerTools?.turnEnded?.(s.meta.id);
       } else if (event.type === 'turn.started') {
         this.turnError.delete(sessionId);
+        // 中止盖章账本的陈旧清理：新回合开跑说明被中止的回合已经收尾（或中止
+        // 落在空窗根本没产生回合），残留记账不能误盖这个新回合的收尾。
+        this.userStopPending.delete(sessionId);
         const retry = this.turnRetries.get(sessionId);
         if (retry?.phase === 'running' && retry.activeTurnId === undefined) retry.activeTurnId = event.turnId;
         // AI 尚未动手：首个回合拍基线影子快照（含用户未提交手改）。
@@ -5959,11 +6069,13 @@ export class SessionManager {
       // 只在真正正常完成时提醒 — 出错/手动停止的回合不算「任务完成」，
       // 否则关了报错通知的用户还会收到伪装成完成的弹窗。引擎自发回合
       // （goal continuation / compact）也不算：goal 有自己的完成通知。
+      // userStopped = 主进程对 cancel 的盖章（引擎 stopReason 分类不全时兜底）。
       if (
         event.stopReason === 'error' ||
         event.stopReason === 'cancelled' ||
         event.stopReason === 'interrupted' ||
-        event.stopReason === 'background'
+        event.stopReason === 'background' ||
+        event.userStopped === true
       )
         return;
       // 后台挂起（backgroundPending）的回合未「消停」：报喜延迟到 drain

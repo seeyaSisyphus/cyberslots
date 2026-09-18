@@ -252,6 +252,29 @@ describe('子代理配置生效分流', () => {
     expect(sessions.get('o')?.adapter).toBeDefined(); // omp 没变 → 一行不动
   });
 
+  it('全量快照：每个有子代理能力的引擎都出条目（含 pending=0），与推送同源同值', () => {
+    const sm = makeSM();
+    const live = injectAlive(sm, metaOf('a', 'opencode', 'running'), []);
+    (sm as unknown as { markSubagentApplyPending: (e: EngineId, s?: string) => void })
+      .markSubagentApplyPending('opencode', 'a');
+
+    const snap = sm.subagentApplyStatusSnapshot();
+    // 快照是**整表**语义：手机端靠它清掉断线期间的旧状态，所以零值项也必须在场
+    //（只回放非零项的 pushSubagentApplyStatus 满足不了这个用途）。
+    expect(snap.map((s) => s.engine).sort()).toEqual(['claude', 'codex', 'kimi', 'omp', 'opencode']);
+    expect(snap.find((s) => s.engine === 'opencode')).toEqual({ engine: 'opencode', pending: 1, degraded: false });
+    // 与推送同源：同一时刻两处报的值必须一致，否则手机端与桌面会显示两种状态。
+    const pushed: SubagentApplyStatus[] = [];
+    sm.onSubagentApplyStatus = (s) => pushed.push(s);
+    (sm as unknown as { notifySubagentApply: (e: EngineId) => void }).notifySubagentApply('opencode');
+    expect(pushed.at(-1)).toEqual(snap.find((s) => s.engine === 'opencode'));
+
+    live.meta.status = 'idle';
+    (sm as unknown as { flushEngineSubagentApply: (e: EngineId) => void }).flushEngineSubagentApply('opencode');
+    expect(sm.subagentApplyStatusSnapshot().find((s) => s.engine === 'opencode'))
+      .toEqual({ engine: 'opencode', pending: 0, degraded: false });
+  });
+
   it('会话关闭：待生效集合摘除，pending 不残留虚高', async () => {
     const sm = makeSM();
     const disposed: string[] = [];
