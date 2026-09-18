@@ -162,6 +162,10 @@ export function registerIpc(
   handle(IPC.sessionSetModel, (_e, sessionId: string, modelId: string) =>
     sessions.setModel(sessionId, modelId),
   );
+  handle(IPC.sessionAppendNote, (_e, sessionId: string, text: string) => {
+    if (typeof text !== 'string' || !text.trim()) throw new Error('invalid note text');
+    return sessions.appendSystemText(sessionId, text.slice(0, 600));
+  });
   handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
     sessions.setSubagentModel(sessionId, engine, slug, model),
   );

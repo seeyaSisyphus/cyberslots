@@ -69,6 +69,8 @@ export const IPC = {
   sessionVisionSkipHistory: 'session:vision-skip-history',
   sessionWarmUp: 'session:warm-up',
   sessionSetModel: 'session:set-model',
+  /** 渲染层直发系统公告（满窗降切等）：主进程落盘 + 回声 + 手机 invalidate。 */
+  sessionAppendNote: 'session:append-note',
     sessionSetSubagentModel: 'session:set-subagent-model',
 
   sessionSetEffort: 'session:set-effort',
@@ -1158,6 +1160,8 @@ export interface CyberSlotsApi {
   sessionSetSubagentModel(sessionId: string, engine: EngineId, slug: string, model: string): Promise<void>;
 
   sessionSetModel(sessionId: string, modelId: string): Promise<void>;
+  /** 渲染层向会话追加系统公告（主进程落盘 + 双端同步）；text 上限 600 字符。 */
+  sessionAppendNote(sessionId: string, text: string): Promise<void>;
   /** 持久化会话级思考深度；null = 清除（回落到引擎默认解析链）。 */
   sessionSetEffort(sessionId: string, effort: string | null): Promise<void>;
   sessionSetMode(sessionId: string, mode: PermissionMode): Promise<PermissionMode>;

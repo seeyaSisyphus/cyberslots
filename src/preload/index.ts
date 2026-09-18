@@ -58,6 +58,7 @@ const api: CyberSlotsApi = {
   sessionVisionSkipHistory: (sessionId) => ipcRenderer.invoke(IPC.sessionVisionSkipHistory, sessionId),
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
+  sessionAppendNote: (sessionId, text) => ipcRenderer.invoke(IPC.sessionAppendNote, sessionId, text),
     sessionSetSubagentModel: (sessionId, engine, slug, model) =>
       ipcRenderer.invoke(IPC.sessionSetSubagentModel, sessionId, engine, slug, model),
 

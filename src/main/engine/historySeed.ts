@@ -92,8 +92,9 @@ function seedLine(
       else if (m.status === 'canceled') marks.push('被中断');
       let line = `· [${m.toolName ?? m.toolKind}] ${m.title}${marks.length ? `（${marks.join('，')}）` : ''}`;
       if (full) {
-        // 补丁优于输出预览（编辑类工具的 patch 信息密度更高）。
-        const out = m.content?.patch ?? m.content?.text;
+        // 补丁优于输出预览（编辑类工具的 patch 信息密度更高）；命令卡在结果到达前
+        // 只有 command（如 dsh 的参数文本），补它作兜底，别让种子丢这一段。
+        const out = m.content?.patch ?? m.content?.text ?? m.content?.command;
         if (out?.trim()) line += `\n  ↳ ${clip(out.trim(), SEED_TOOL_OUT_CAP).replace(/\n/g, '\n    ')}`;
       }
       return line;
