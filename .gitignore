@@ -6,6 +6,7 @@ scripts/_nm-audit*
 *.local
 *.local.json
 **/*.local.json
+.claude/
 secrets.json
 **/config.local.toml
 
