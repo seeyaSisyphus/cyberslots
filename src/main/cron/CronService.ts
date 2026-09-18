@@ -168,7 +168,11 @@ export class CronService {
       crons,
       cron: crons[0] ?? '',
       onceAt: isOnce ? Math.round(task.onceAt!) : undefined,
-      onceAfter: isOnce ? (task.onceAfter === 'delete' ? 'delete' : 'disable') : undefined,
+      // onceAfter 由「一次性」与「纯手动」两种任务共用（表单侧「执行后」对
+      // kind !== 'repeat' 一律可见）：显式配置一律保留，否则纯手动任务 +
+      // delete 的收尾分支（见 run 的 else-if）会被这里静默抹成死代码。
+      // 一次性任务缺省补 'disable'（与旧落库形态一致）。
+      onceAfter: task.onceAfter === 'delete' || task.onceAfter === 'disable' ? task.onceAfter : isOnce ? 'disable' : undefined,
       serial: task.serial === true ? true : undefined,
       stopOnError: task.stopOnError === true ? true : undefined,
       switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
@@ -188,6 +192,11 @@ export class CronService {
     normalized.attachments = attachments.length ? attachments : undefined;
     const idx = this.tasks.findIndex((t) => t.id === normalized.id);
     const prev = idx >= 0 ? this.tasks[idx] : undefined;
+    // pausedByArchive 由归档联动（setSessionArchived/reconcileArchivedBindings）唯一
+    // 维护：仅当调用方重建的任务对象**不含此键**（手机 RPC cron.save 白名单）时继承
+    // 旧值，防止手机端编辑归档暂停任务丢标记、还原归档后无法自动恢复调度；显式传
+    // undefined（migrateToSession 迁入活跃会话消除暂停理由）必须尊重为清除。
+    if (!('pausedByArchive' in task) && prev?.pausedByArchive) normalized.pausedByArchive = true;
     if (idx >= 0) this.tasks[idx] = normalized;
     else this.tasks.push({ ...normalized, createdAt: Date.now() });
     // 执行中编辑的目标集实时对账（仅目标增删同步当前 run，其余配置下次生效）。
@@ -460,6 +469,26 @@ export class CronService {
     return task.crons?.length ? task.crons : [task.cron];
   }
 
+  /** 一次性任务触发一次即终结：按 onceAfter 自动删除（连带清托管附件副本与
+   *  运行台账）或自动停用留档。返回 true = 已删除（任务对象已脱离列表，调用
+   *  方不得再写回该对象）。
+   *
+   *  调度触发的一次性任务必须**在入队落点**就调用一次（见 run 的 busy 分支），
+   *  不能只靠在 run 收尾调用：排队项由渲染层 outbox 持久化，消耗若推迟到回合
+   *  结束，等待期进程退出会让任务停在「enabled + onceAt 已过期」——重启后 tick
+   *  补触发与 outbox 恢复各跑一次，同一 prompt 执行两遍。停用形态是幂等的
+   *  （重复落 enabled=false 无害），删除形态重复调用为 no-op。 */
+  private consumeOnce(cur: CronTask): boolean {
+    if (cur.onceAfter === 'delete') {
+      log.info('cron', 'once task consumed, auto-deleted', { taskId: cur.id, name: cur.name });
+      this.delete(cur.id);
+      return true;
+    }
+    cur.enabled = false;
+    log.info('cron', 'once task consumed, auto-disabled', { taskId: cur.id, name: cur.name });
+    return false;
+  }
+
   private async run(task: CronTask, opts: { manual?: boolean; onlySessionIds?: string[] } = {}): Promise<void> {
     if (this.running.has(task.id)) return;
     const boundAll = this.boundSessionIds(task);
@@ -495,6 +524,8 @@ export class CronService {
     let runSessionId: string | undefined;
     /** 一次性任务是否已真正消耗（发起 prompt / 插入排队即算，失败也消耗）。 */
     let fired = false;
+    /** 一次性任务的消耗是否已在入队落点落库（busy 分支）——finally 不再重复消耗。 */
+    let consumedOnEnqueue = false;
     try {
       if (isMulti) {
         // 多目标批量任务：创建运行台账并行/串行扇出；item 终态、run 收尾、
@@ -511,12 +542,46 @@ export class CronService {
           if (this.sessions.isSessionBusy(singleBound)) {
             // 会话忙碌不再跳过/顺延：插入该会话的排队队列（与用户手打排队
             // 同一 FIFO），当前回合结束后自动出队作为新一轮发送。队列经渲染层
-            // outbox 落盘（重启不丢），一次性任务入队即算消耗（fired=true →
-            // finally 里按 onceAfter 停用/删除；手动试跑不消耗）。
+            // outbox 落盘（重启不丢）。排队期间占用 running 槽——同一任务在
+            // 长会话忙碌期内不会按 cron 点重复入队堆叠重复 prompt。
             this.sessions.enqueueCron(singleBound, task.prompt, task.attachments, task.name);
             fired = true;
-            this.current(task).lastRunAt = Date.now();
+            runSessionId = singleBound;
+            this.current(task).lastSessionId = singleBound;
             log.info('cron', 'task queued (session busy)', { taskId: task.id, name: task.name, sessionId: singleBound });
+            // 调度触发的一次性任务：消耗必须在入队落点就落库（理由见 consumeOnce
+            // 注释），不能推迟到回合结束。delete 形态消耗即任务消失、没有可回填的
+            // 对象，直接走 finally 收尾；disable 形态任务还在，继续往下等待只是为了
+            // 把这次排队回合的结果回填到卡片上。
+            if (!opts.manual && this.current(task).onceAt != null) {
+              const gone = this.consumeOnce(this.current(task));
+              consumedOnEnqueue = true;
+              if (gone) return;
+              this.persist();
+            }
+            // 走到这里的形态（手动 run、重复任务、已停用留档的一次性任务）：
+            // 与多目标路径（runItemsParallel 的 busy 分支）同口径，等排队回合
+            // 真正收尾才记终态。入队不是结果——只写 lastRunAt 会把卡片留成
+            // 「上次 14:36:22 ·」这种没有结果的时间戳（桌面端还会误判成失败），
+            // 通知也一并后置。
+            // 已知近似（与多目标同款，见 awaitQueuedTurn 注释）：它认「订阅后
+            // 下一个 started→ended 回合」为本次结果，用户队列前还有别的消息、
+            // 或引擎自起链式回合时可能记账略早。手动 + delete 的删除时点因此
+            // 以「该回合收尾」为准，不保证严格等于本 prompt 跑完。
+            const outcome = await this.awaitQueuedTurn(singleBound, IDLE_WAIT_TIMEOUT_MS);
+            // 排队期间任务可能已被删除：与 finalizeRun 同口径，只收尾不写回
+            // 不发通知（this.current 会回落成已脱离列表的旧对象）。
+            if (!this.tasks.some((t) => t.id === task.id)) {
+              log.info('cron', 'queued task gone before settle', { taskId: task.id, name: task.name, sessionId: singleBound });
+              return;
+            }
+            if (!outcome.ok) throw new Error(outcome.error ?? L('排队回合失败', 'Queued turn failed'));
+            const landed = this.current(task);
+            landed.lastSessionId = singleBound;
+            landed.lastResult = 'ok';
+            log.info('cron', 'queued task completed in session', { taskId: task.id, name: task.name, sessionId: singleBound, ms: Date.now() - startTs });
+            // 用回查后的对象发通知：等待期任务可能被改名（起跑快照已过期）。
+            this.notifySuccess(landed, singleBound);
             return;
           }
           runSessionId = singleBound;
@@ -568,15 +633,10 @@ export class CronService {
       cur.lastRunAt = Date.now();
       // 一次性任务触发一次即终结：按配置自动删除（连带清托管附件副本与运行
       // 台账）或自动停用留档；手动试跑（manual）不消耗。多目标 run 完全结束
-      // 后才走到这里（onceAfter 逻辑在 run 收尾之后执行）。
+      // 后才走到这里；单目标 busy 排队时已在入队落点消耗（consumedOnEnqueue），
+      // 这里只有直发路径与重复任务会真正执行。
       if (fired && !opts.manual && cur.onceAt != null) {
-        if (cur.onceAfter === 'delete') {
-          log.info('cron', 'once task consumed, auto-deleted', { taskId: cur.id, name: cur.name });
-          this.delete(cur.id);
-          return;
-        }
-        cur.enabled = false;
-        log.info('cron', 'once task consumed, auto-disabled', { taskId: cur.id, name: cur.name });
+        if (!consumedOnEnqueue && this.consumeOnce(cur)) return;
       } else if (
         opts.manual &&
         cur.onceAfter === 'delete' &&

@@ -335,8 +335,12 @@ function TaskRow({
   const t = useT();
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const cronRuns = useRemoteStore((s) => (Array.isArray(s.cronRuns) ? s.cronRuns : (EMPTY_ARR as never)));
+  const showToast = useRemoteStore((s) => s.showToast);
   const [detailOpen, setDetailOpen] = useState(false);
   const targets = taskTargetIds(task);
+  // 绑定会话全部已归档 → 调度已被主进程暂停（pausedByArchive 权威标记）：
+  // 卡片呈暂停态、开关与立即运行锁定，还原归档会话后自动恢复（与桌面同口径）。
+  const archivedPaused = task.pausedByArchive === true;
   const boundSession = targets.length === 1 ? sessions.find((s) => s.id === targets[0]) : undefined;
   // 无 crons 且无 onceAt = 纯手动任务（只经「立即运行」触发）。
   const effectiveCrons = task.crons?.length ? task.crons : [task.cron];
@@ -366,9 +370,9 @@ function TaskRow({
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <button
-            onClick={onToggle}
+            onClick={archivedPaused ? () => showToast(t('cronArchivedPaused')) : onToggle}
             aria-label={task.enabled ? '停用' : '启用'}
-            className="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors active:opacity-75"
+            className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${archivedPaused ? 'opacity-50' : 'active:opacity-75'}`}
             style={{ background: task.enabled ? 'var(--accent)' : 'var(--bg-active)' }}
           >
             <span className={`block h-3 w-3 rounded-full bg-white transition-transform ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
@@ -398,7 +402,7 @@ function TaskRow({
         <div className="flex shrink-0 items-center gap-1">
           <button
             onClick={onRun}
-            disabled={!!runningRun}
+            disabled={!!runningRun || archivedPaused}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md transition active:scale-95 active:opacity-60 disabled:opacity-30"
             style={{ color: 'var(--ink-faint)' }}
             aria-label="立即运行"
@@ -489,6 +493,9 @@ function TaskRow({
         )}
       </div>
 
+      {/* 归档暂停提示（移动端无 hover，常驻小字替代桌面 Tip） */}
+      {archivedPaused && <div className="mt-1.5 pl-9 text-[10.5px] text-warn">{t('cronArchivedPaused')}</div>}
+
       {/* 任务 prompt 预览 */}
       <div className="mt-1.5 line-clamp-2 pl-9 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
         {task.prompt || '（无 prompt）'}
@@ -512,7 +519,9 @@ function TaskRow({
       ) : (
         task.lastRunAt && (
           <div className="mt-1 pl-9 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-            上次 {new Date(task.lastRunAt).toLocaleString()} · {task.lastResult === 'ok' ? '✓ 成功' : task.lastResult === 'error' ? '✗ 失败' : ''}
+            {/* 无终态（入库即排队的旧数据）时不留悬空「 · 」，与桌面端 ScheduledView 同口径。 */}
+            上次 {new Date(task.lastRunAt).toLocaleString()}
+            {task.lastResult === 'ok' ? ' · ✓ 成功' : task.lastResult === 'error' ? ' · ✗ 失败' : ''}
           </div>
         )
       )}

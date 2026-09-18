@@ -2567,7 +2567,11 @@ export interface CronTask {
    * 插入其排队队列（入队即消耗，回合结束自动出队发送）；手动「立即运行」不消耗计划。
    */
   onceAt?: number;
-  /** 一次性任务触发后的去向：disable=自动停用保留记录（默认）；delete=自动删除。 */
+  /**
+   * 触发后的去向：disable=自动停用保留记录（默认）；delete=自动删除。
+   * 一次性与「纯手动」（无 crons 无 onceAt）两种任务共用该字段 —— 手动任务
+   * 由「立即运行」跑完一轮后按此处理（表单「执行后」对 kind !== 'repeat' 可见）。
+   */
   onceAfter?: 'disable' | 'delete';
   enabled: boolean;
   /**

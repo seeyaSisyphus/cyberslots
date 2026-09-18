@@ -220,6 +220,19 @@
 - **底栏 Tab 规范保持**：移动端底栏 Tab 名称维持精炼的 `Crons`，严格恪守四 Tab 黄金等分与字符均衡排版规范；
 - **测试与断言全量对齐**：更新 `mobile/src/components/CronRail.test.tsx`、`CronSheet.multi.test.tsx` 及 `HomeMoreMenu.test.tsx` 断言，移动端全量测试 100% 绿灯通过。
 ---
+## 移动端会话选择器 SessionPickerSheet 双向管理与替换语义（2026-09-18 追加，详见 [§4.253 独立文档](04-253-cron-session-picker-bidirectional-management-and-replace-semantics.md)）
+
+- **已绑定会话可自由取消勾选**：`SessionPickerSheet.tsx` 移除 `preselected.has(m.id)` 导致的置灰不可取消限制，会话行保持全等交互心智；
+- **组头三态全选覆盖已绑定行**：组内勾选数与总数以实际可见会话计算（`checkedInGroup / visibleTotal`），一键全选/反选对全量可见会话生效；
+- **底部确认按钮差量感知**：实时比对初始已选集与当前勾选集，自适应呈现「添加 N 个对话 / 移除 N 个对话 / 更新（+N · −M）/ 确定」；
+- **整体替换语义与入口正名**：调用方 `CronSheet.tsx` 将确认集合整体替换目标集，入口按钮图标换用 `<ListChecks size={13} />`，文案正名为「选择对话」，双端达成 100% 同构。
+---
+## 自动任务选择对话二级高抽屉压制与 Segmented 严格同心圆角收口（2026-09-18 追加，详见 [§4.254 独立文档](04-254-mobile-cron-session-picker-high-sheet-and-segmented-concentricity.md)）
+
+- **二级高抽屉规范落地与物理压制（`high` 模式）**：依据契约 91 在 `Sheet.tsx` 扩展 `high` 模式，高度升级为 `h-[88vh] max-h-[88vh]`，遮罩提升至 `z-50`（`bg-black/50 backdrop-blur-sm`），几何上高出底层 `CronSheet` 一级抽屉 40px+ 彻底遮蔽其顶边，软键盘弹起保持 88vh 动态扣减基准，根除露出一级抽屉顶线缺陷；
+- **双重圆角保护与平直角消除**：`Sheet` 卡片在 dock 模式收口 `overflow-hidden rounded-t-[20px]`，`SessionPickerSheet` 与 `RunDetailSheet` 毛玻璃 Header 补齐 `rounded-t-[20px]`，杜绝直角 Header 冲破圆角造成的平顶直角假象；
+- **Segmented 分段选择器严格几何同心圆角收口**：依据契约 43 $R_{\text{inner}} = R_{\text{outer}} - \text{padding}$，`size="sm"` 内层高亮滑块与按钮由 `rounded-lg`（8px）校准为严格同心的 `rounded-[10px]`（12px - 2px = 10px），`size="md"` 容器内边距校准为 `p-1`（16px - 4px = 12px），实现全弧线 2px/4px 恒定等距平行，彻底解决胶囊滑块偏方、拐角留白断层与边缘圆角不匹配问题。
+---
 
 
 > [← 返回总览](../index.md)

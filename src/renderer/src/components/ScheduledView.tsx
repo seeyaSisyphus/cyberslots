@@ -482,8 +482,14 @@ function TaskRow({
       ) : (
         task.lastRunAt && (
           <div className="mt-1 pl-9 text-[10.5px] text-ink-faint">
-            {t('cronLastRun', { time: new Date(task.lastRunAt).toLocaleString() })} ·{' '}
-            <span className={task.lastResult === 'ok' ? 'text-ok' : 'text-err'}>{task.lastResult === 'ok' ? t('cronOk') : t('cronFail')}</span>
+            {t('cronLastRun', { time: new Date(task.lastRunAt).toLocaleString() })}
+            {/* 无终态（入库即排队的旧数据）时不臆断成失败 —— 只有明确的 error 才标红。 */}
+            {task.lastResult && (
+              <>
+                {' · '}
+                <span className={task.lastResult === 'ok' ? 'text-ok' : 'text-err'}>{task.lastResult === 'ok' ? t('cronOk') : t('cronFail')}</span>
+              </>
+            )}
           </div>
         )
       )}

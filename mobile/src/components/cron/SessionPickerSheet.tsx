@@ -207,10 +207,10 @@ export function SessionPickerSheet({
   };
 
   return (
-    <Sheet open={open} onClose={onClose} dock portal dismissable={false} cardClassName="h-[85vh] max-h-[88vh] flex flex-col">
-      {/* 吸顶毛玻璃 Header（无 border-b 硬线） */}
+    <Sheet open={open} onClose={onClose} dock high portal dismissable={false} cardClassName="flex flex-col">
+      {/* 吸顶毛玻璃 Header（无 border-b 硬线，双重圆角保护） */}
       <div
-        className="flex shrink-0 items-center justify-between px-4 py-3 select-none z-10"
+        className="flex shrink-0 items-center justify-between px-4 py-3 select-none z-10 rounded-t-[20px]"
         style={{
           background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
           backdropFilter: 'blur(20px)',
