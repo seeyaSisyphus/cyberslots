@@ -19,7 +19,7 @@ import React from 'react';
 
 import { ModelEffortPicker } from './SessionToolbar';
 import { useI18nStore } from '../i18n';
-import { useRemoteStore } from '../store/remoteStore';
+import { useRemoteStore, client } from '../store/remoteStore';
 import type { SessionRuntimeView } from '../rpc/protocol';
 
 declare global {
@@ -43,6 +43,7 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
 });
 
 const baseRuntime = (over: Partial<SessionRuntimeView> = {}): SessionRuntimeView => ({
@@ -57,14 +58,14 @@ const ompRows = [
   { slug: 'reviewer', displayName: 'Reviewer' },
 ];
 
-function render(runtime: SessionRuntimeView, engine: string): void {
+function render(runtime: SessionRuntimeView, engine: string, onToast: (s: string) => void = () => undefined): void {
   act(() => {
     root.render(
       React.createElement(ModelEffortPicker, {
         sessionId: 's1',
         runtime,
         engine,
-        onToast: () => undefined,
+        onToast,
       }),
     );
   });
@@ -246,6 +247,122 @@ describe('会话子代理模型视图', () => {
     enterSubagents();
     // 改动入口在设置页，但用户在会话里必须看得到「还没轮到生效」这件事。
     expect(bodyText()).toContain('5 个对话执行结束后自动生效');
+  });
+
+  it('生效进度徽标：排队中时仪表盘入口带琥珀点与数量（合上子视图也看得到）', () => {
+    useRemoteStore.setState({ subagentApply: { omp: { engine: 'omp', pending: 2, degraded: false } } });
+    render(
+      baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
+      'omp',
+    );
+    openSheet();
+    const entry = Array.from(document.querySelectorAll('div')).find((el) => el.textContent?.startsWith('子代理模型'));
+    expect(entry).not.toBeNull();
+    expect(entry!.querySelector('.bg-warn')).not.toBeNull();
+    expect(entry!.textContent).toContain('2');
+    expect(entry!.textContent).toContain('0/3');
+  });
+
+  it('保存反馈按生效进度细分：空闲即已生效 / 忙报排队数 / 旧桌面回落中性文案', async () => {
+    const toasts: string[] = [];
+    render(
+      baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
+      'omp',
+      (s) => toasts.push(s),
+    );
+    openSheet();
+    enterSubagents();
+
+    const pick = async (response: unknown): Promise<void> => {
+      const call = vi.spyOn(client, 'call').mockResolvedValue(response as never);
+      // 角色模型抽屉：Sheet 标题 = 角色显示名，选项按钮文本 = 模型名
+      const label = Array.from(document.querySelectorAll('div')).find(
+        (d) => d.children.length === 0 && (d.textContent ?? '').trim() === 'Scout',
+      );
+      const trigger = label?.parentElement?.querySelector('button');
+      act(() => {
+        trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+      });
+      const head = Array.from(document.body.querySelectorAll('h3'))
+        .filter((h) => (h.textContent ?? '').trim() === 'Scout')
+        .pop();
+      const option = Array.from(head?.parentElement?.parentElement?.querySelectorAll('button') ?? [])
+        .find((b) => (b.textContent ?? '').trim() === 'gemini-3.8-flash');
+      expect(option).toBeTruthy();
+      await act(async () => {
+        option!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      call.mockRestore();
+    };
+
+    // 忙：本会话仍在 pending → 明示「等收尾」，不是中性成功
+    await pick({ sessionPending: true, applyStatus: { engine: 'omp', pending: 1, degraded: false } });
+    expect(toasts.at(-1)).toBe('1 个对话执行结束后自动生效');
+
+    // 空闲：本会话已挂起落地 → 明示「已生效」（引擎级计数里是别会话的排队，
+    // 不得把「本会话已生效」说成等待）
+    await pick({ sessionPending: false, applyStatus: { engine: 'omp', pending: 2, degraded: false } });
+    expect(toasts.at(-1)).toBe('已生效：下一条消息起用新的子代理模型');
+
+    // 旧桌面 / sidechat 分支（无 sessionPending 字段）→ 回落中性「操作成功」，不谎报生效
+    await pick({});
+    expect(toasts.at(-1)).toBe('操作成功');
+    await pick({ applyStatus: { engine: 'omp', pending: 0, degraded: false } });
+    expect(toasts.at(-1)).toBe('操作成功');
+
+    // 瞬时竞态护栏：sessionPending=true 但引擎计数恰归零 → 也绝不报「0 个对话」
+    await pick({ sessionPending: true, applyStatus: { engine: 'omp', pending: 0, degraded: false } });
+    expect(toasts.at(-1)).toBe('1 个对话执行结束后自动生效');
+  });
+
+  it('kimi（unified）：对话内有只读入口——统一模型真值 + 去设置页，不给可编辑假象', () => {
+    render(
+      baseRuntime({
+        subagents: { rows: [], unified: { model: 'kimi-alias', force: true }, appliesOnSuspend: false },
+      }),
+      'kimi',
+    );
+    openSheet();
+    // 仪表盘入口：摘要即统一模型（不是 N/M）
+    expect(bodyText()).toContain('子代理模型');
+    expect(bodyText()).toContain('kimi-alias');
+
+    enterSubagents();
+    const text = bodyText();
+    expect(text).toContain('统一子代理模型');
+    expect(text).toContain('kimi-alias');
+    // 引擎级作用域：只读 + 引导去设置页；不出现可编辑下拉、不挂「需挂起」静态提示
+    expect(text).toContain('引擎级设置');
+    expect(text).toContain('去引擎设置修改');
+    expect(text).not.toContain('跟随引擎默认（');
+    expect(text).not.toContain('该引擎需挂起后才换角色模型');
+  });
+
+  it('kimi 未配置统一模型：摘要与行值都落「引擎默认」；外部实例接管时入口带琥珀点', () => {
+    useRemoteStore.setState({ subagentApply: { kimi: { engine: 'kimi', pending: 0, degraded: true } } });
+    render(
+      baseRuntime({
+        subagents: { rows: [], unified: { model: 'inherit', force: false }, appliesOnSuspend: false },
+      }),
+      'kimi',
+    );
+    openSheet();
+    const entry = Array.from(document.querySelectorAll('div')).find((el) => el.textContent?.startsWith('子代理模型'));
+    expect(entry).not.toBeNull();
+    expect(entry!.textContent).toContain('引擎默认');
+    // degraded（未应用）也要有入口级可见性：只点不记数
+    expect(entry!.querySelector('.bg-warn')).not.toBeNull();
+
+    enterSubagents();
+    expect(bodyText()).toContain('由你自启的实例接管');
+  });
+
+  it('claude 角色表为空：入口隐藏（与桌面一致——空表没有可覆盖的角色）', () => {
+    render(baseRuntime({ subagents: undefined }), 'claude');
+    openSheet();
+    expect(bodyText()).not.toContain('子代理模型');
   });
 
   it('无逐角色能力的引擎：完全不出现子代理入口', () => {

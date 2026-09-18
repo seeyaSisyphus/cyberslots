@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 
-import type { PermissionMode, SessionRuntimeView } from '../rpc/protocol';
+import type { PermissionMode, SessionRuntimeView, SubagentApplyStatus } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -17,7 +17,7 @@ import { effortLabel, fmtTokens } from '@shared/format';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
-import { hasSubagentApplyNotice } from '@shared/subagentApply';
+import { hasSubagentApplyNotice, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
 import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
 
@@ -587,10 +587,18 @@ export function ModelEffortPicker({
 
   // 子代理：行来自 runtime 投影（服务端已折叠 inherit），全局作用域只能读。
   const subagentRows = runtime.subagents?.rows ?? [];
-  const hasSubagents = subagentRows.length > 0;
-  const subagentsGlobal = subagentRows.length > 0 && runtime.subagents?.overrides === undefined;
-  /** 摘要与桌面同口径（N/M = 已指定模型的角色数 / 角色总数），不另造措辞。 */
-  const subagentSummary = `${subagentRows.filter((r) => r.model).length}/${subagentRows.length}`;
+  /** unified 引擎（kimi）的统一模型真值：无逐角色语义，对话内只读 + 引导去设置页
+   *  （与桌面 Composer 的 kimi 卡同构）。 */
+  const subagentsUnified = runtime.subagents?.unified;
+  const hasSubagents = subagentRows.length > 0 || !!subagentsUnified;
+  const subagentsGlobal = !subagentsUnified && subagentRows.length > 0 && runtime.subagents?.overrides === undefined;
+  /** 摘要与桌面同口径：per-role 是 N/M（已指定模型的角色数 / 角色总数），
+   *  unified 直接是当前统一模型（inherit 落「引擎默认」）。 */
+  const subagentSummary = subagentsUnified
+    ? subagentsUnified.model === 'inherit'
+      ? t('subagentFollowMain')
+      : subagentsUnified.model
+    : `${subagentRows.filter((r) => r.model).length}/${subagentRows.length}`;
   /** 引擎显示名（全局作用域文案里点名用）；未知引擎回落协议原值。 */
   const engineLabel = engine ? (ENGINE_LABELS as Record<string, string | undefined>)[engine] ?? engine : '';
   /** 角色候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
@@ -654,12 +662,30 @@ export function ModelEffortPicker({
   };
 
   /** 会话级子代理覆盖：'inherit' 是显式「不覆盖」真值（服务端按此清除该 slug），
-   *  与不配置区分 —— 后者由行/全局表决定。 */
+   *  与不配置区分 —— 后者由行/全局表决定。成功反馈按响应里的生效真值细分：
+   *  sessionPending=true → 本对话还在跑、收尾后生效；false → 已生效（明示，不再
+   *  是中性的「操作成功」）；字段缺省 = 旧桌面或 sidechat 分支（sidechat 不挂起、
+   *  生效时机不可承诺）→ 回落中性文案，绝不谎报已生效。 */
   const handlePickSubagent = (slug: string, model: string): void => {
     haptics.impact('light');
     void client
-      .call('session.setSubagentModel', { sessionId, slug, model }, 60_000)
-      .then(() => onToast(t('success')))
+      .call<{ applyStatus?: SubagentApplyStatus; sessionPending?: boolean }>(
+        'session.setSubagentModel',
+        { sessionId, slug, model },
+        60_000,
+      )
+      .then((res) => {
+        if (res?.sessionPending === true) {
+          // 计数下限 1：sessionPending=true 蕴含本会话在跑，瞬时竞态（引擎计数恰
+          // 归零）也不能报「0 个对话」。
+          const n = Math.max(1, normalizeSubagentApplyStatus<string>(res.applyStatus)?.pending ?? 1);
+          onToast(t('subagentApplyPending', { n }));
+        } else if (res?.sessionPending === false) {
+          onToast(t('subagentAppliedNow'));
+        } else {
+          onToast(t('success'));
+        }
+      })
       .catch(() => onToast(t('failed')));
   };
 
@@ -791,6 +817,14 @@ export function ModelEffortPicker({
                 >
                   <span className="text-[11.5px] font-medium text-ink-faint">{t('subagentModels')}</span>
                   <span className="flex min-w-0 items-center gap-1.5">
+                    {/* 有待生效/未应用配置时给琥珀点：合上抽屉也能看到「还没轮到生效」
+                        （或 kimi 外部实例接管未应用）。数量仅排队>0 时报，明细进子视图看。 */}
+                    {applyNotice && (
+                      <span className="flex shrink-0 items-center gap-1 text-[10.5px] text-warn">
+                        <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+                        {applyStatus!.pending > 0 ? applyStatus!.pending : null}
+                      </span>
+                    )}
                     <span className="truncate text-[12.5px] font-medium text-ink">
                       {subagentSummary}
                     </span>
@@ -876,14 +910,23 @@ export function ModelEffortPicker({
               </div>
 
               <div className="px-3 pb-1 text-[11px] leading-relaxed text-ink-faint">
-                {subagentsGlobal
+                {subagentsGlobal || subagentsUnified
                   ? t('subagentGlobalScopeHint', { engine: engineLabel })
                   : t('subagentHint', { follow: t('engineDefaultFollow') })}
               </div>
 
-              {/* 引擎级作用域（opencode/kimi）：只读展示本会话实际生效值，改动的家
-                  在设置页 —— 与桌面「去引擎设置修改」同一引导，不做本地可编辑假象。 */}
-              {subagentsGlobal ? (
+              {/* unified（kimi）：单一统一模型，只读真值一行 —— 与桌面 Composer 的
+                  kimi 卡同构；改动的家在引擎设置页。 */}
+              {subagentsUnified ? (
+                <div className="divide-y divide-line/40">
+                  <div className="flex items-center justify-between gap-3 px-2.5 py-2.5">
+                    <span className="min-w-0 truncate text-[12.5px] text-ink">{t('kimiSubagentTitle')}</span>
+                    <span className="shrink-0 text-[11.5px] text-ink-faint">
+                      {subagentsUnified.model === 'inherit' ? t('subagentFollowMain') : subagentsUnified.model}
+                    </span>
+                  </div>
+                </div>
+              ) : subagentsGlobal ? (
                 <div className="divide-y divide-line/40">
                   {subagentRows.map((r) => (
                     <div key={r.slug} className="flex items-center justify-between gap-3 px-2.5 py-2.5">
@@ -918,12 +961,12 @@ export function ModelEffortPicker({
               {/* 生效进度（主进程真源）：刚在这里改过角色模型时，直接给真实状态而
                   不是静态说教 —— 只有「当前确实没有待生效」时才回落到机制说明。 */}
               <SubagentApplyStatusLine engine={engine ?? ''} className="px-3 pt-2" />
-              {!subagentsGlobal && runtime.subagents?.appliesOnSuspend && !applyNotice && (
+              {!subagentsGlobal && !subagentsUnified && runtime.subagents?.appliesOnSuspend && !applyNotice && (
                 <div className="px-3 pt-2 text-[11px] leading-relaxed text-warn">
                   {t('subagentSuspendHint')}
                 </div>
               )}
-              {subagentsGlobal && engine && (
+              {(subagentsGlobal || subagentsUnified) && engine && (
                 <button
                   onClick={() => {
                     haptics.impact('light');
