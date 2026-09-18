@@ -37,6 +37,7 @@ import type {
   SessionDigest,
   SessionRuntimeView,
   SessionSummary,
+  SubagentApplyStatus,
   CronRailActResult,
   CronRailDecision,
   WorktreePendingSummary,
@@ -47,6 +48,14 @@ import { translate } from '../i18n';
 import { approvalPushTag, dismissPushNotifications, pushTagsForNotification, reconcilePushNotifications } from '../pushDismiss';
 import { sendTimeoutMs } from '../services/images';
 import type { DraftFileChip } from '@shared/fileChips';
+import {
+  SUBAGENT_APPLY_EVENT,
+  SUBAGENT_APPLY_RPC,
+  mergeSubagentApplyStatus,
+  normalizeSubagentApplyStatus,
+  replaceSubagentApplyStatus,
+  shouldAnnounceSubagentApply,
+} from '@shared/subagentApply';
 
 /** 输入框文件引用魔法贴草稿（按会话记忆；类型同共享 fileChips 单实现）。 */
 export type DraftFileRef = DraftFileChip;
@@ -190,6 +199,10 @@ interface RemoteStore extends PersistedState {
   draftImages: Record<string, LocalImage[]>;
   /** 输入框文件引用魔法贴草稿（按会话记忆；纯路径与文件名，随 drafts 持久化）。 */
   draftFiles: Record<string, DraftFileRef[]>;
+  /** 子代理配置「生效进度」（engine → 状态；无待生效的引擎不建条目）。
+   *  真源是主进程：subagent.applyStatus 事件增量 + subagent.getApplyStatus 快照
+   *  整表替换。手机端绝不用会话数 / appliesOnSuspend / 发送队列来推测。 */
+  subagentApply: Record<string, SubagentApplyStatus>;
   toast: ToastItem | null;
   /** 当前展开露出动作区的卡片 ID（全局单卡互斥）。 */
   activeSwipeId: string | null;
@@ -204,6 +217,11 @@ interface RemoteStore extends PersistedState {
   onPaired: (token: string, deviceId: string, deviceName: string, info: { hostName: string; appVersion: string }) => void;
   unpair: () => void;
   refreshAll: () => Promise<boolean>;
+  /** 落一条引擎生效进度（事件推送入口）：排队→归零且非降级时弹一次「已生效」。 */
+  setSubagentApplyStatus: (status: SubagentApplyStatus) => void;
+  /** 拉生效进度全量快照（连接 / 回前台刷新）：补齐断线期丢失的事件并清掉旧状态。
+   *  旧桌面无此方法（-32601）→ 清空本地，免得挂着永不收敛的假排队。 */
+  refreshSubagentApplyStatus: () => Promise<void>;
   /** 拉取赛马组投影（可选按会话过滤）；失败保留上次列表（避免锁屏/断连时把页面刷成「不存在」）。 */
   refreshRaces: (sessionId?: string) => Promise<void>;
   refreshRaceDefaults: () => Promise<void>;
@@ -390,6 +408,16 @@ export function persistChangesDismissed(val: Record<string, string | undefined>)
 
 export const client = new RpcClient();
 
+/** 生效进度快照的乱序防护（模块级，与 store 生命周期同源）。
+ *  快照是「整表替换」，一旦它在途期间有实时事件到达，两者就会打架：
+ *  RPC 是往返（握手/中继/网络），事件是单程推送 —— 完全可能「事件先到、
+ *  旧快照后到」，无条件替换会把刚收到的排队状态抹掉（反方向则凭空恢复出
+ *  一条已经消失的假排队）。处置：请求发出后到达的事件按引擎记账（pinned），
+ *  回包时这些引擎保留事件值（事件必然更新）；再用请求序号丢弃更早那次的
+ *  回包，避免两次刷新并发时旧回包覆盖新回包。 */
+let subagentApplySnapshotSeq = 0;
+let subagentApplySnapshotPinned: Set<string> | null = null;
+
 export const useRemoteStore = create<RemoteStore>()(
   persist(
     (set, get) => ({
@@ -446,6 +474,7 @@ export const useRemoteStore = create<RemoteStore>()(
       draftImages: {},
       draftFiles: {},
       locallyRead: {},
+      subagentApply: {},
       toast: null,
       activeSwipeId: null,
       searchHighlight: null,
@@ -491,7 +520,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
       },
 
       refreshAll: async () => {
@@ -516,7 +545,49 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         void get().refreshRaces(); // 重连/回前台全量刷新时同步赛马投影，避免 RacePage 短暂空态。
         void get().refreshDigests(); // 摘要与列表同轮刷新；旧桌面无此方法时静默降级
+        void get().refreshSubagentApplyStatus(); // 生效进度同理：只靠实时事件会漏掉断线窗口
         return ok;
+      },
+
+      setSubagentApplyStatus: (status) => {
+        const prev = get().subagentApply[status.engine]?.pending ?? 0;
+        // 快照在途时记名：回包必须为这些引擎让位（见模块头部的乱序说明）。
+        subagentApplySnapshotPinned?.add(status.engine);
+        set({ subagentApply: mergeSubagentApplyStatus(get().subagentApply, status) });
+        // 排队 → 归零 = 配置真正落地（引擎已按新配置重启/挂起）。用户此刻多半已离开
+        // 设置页，给一次轻反馈；与桌面 SettingEffectToast 同一判定规则（@shared）。
+        if (shouldAnnounceSubagentApply(prev, status)) get().showToast(t('settingEffectSubagents'), { duration: 4500 });
+      },
+
+      refreshSubagentApplyStatus: async () => {
+        const seq = ++subagentApplySnapshotSeq;
+        subagentApplySnapshotPinned = new Set();
+        try {
+          const res = await client.call<{ statuses?: SubagentApplyStatus[] }>(SUBAGENT_APPLY_RPC, undefined, 30_000);
+          // 已有更晚的一次刷新发出 → 这次回包是旧账，整表替换会把它盖回去。
+          if (seq !== subagentApplySnapshotSeq) return;
+          const list: SubagentApplyStatus[] = [];
+          for (const raw of Array.isArray(res?.statuses) ? res.statuses : []) {
+            const clean = normalizeSubagentApplyStatus(raw);
+            if (clean) list.push(clean);
+          }
+          const snapshot = replaceSubagentApplyStatus(list);
+          // 在途期间到达过事件的引擎以事件值为准（快照是更早算出来的那份）。
+          const cur = get().subagentApply;
+          for (const engine of subagentApplySnapshotPinned) {
+            if (cur[engine]) snapshot[engine] = cur[engine];
+            else delete snapshot[engine];
+          }
+          set({ subagentApply: snapshot });
+        } catch (err) {
+          // 旧桌面没有这个方法：清空而不是留着断线期的旧状态（假排队永远不收敛）。
+          // 其余错误（超时/断连）保留现状——下一次事件或刷新会纠正。
+          if (seq === subagentApplySnapshotSeq && err instanceof RpcError && err.code === -32601) {
+            set({ subagentApply: {} });
+          }
+        } finally {
+          if (seq === subagentApplySnapshotSeq) subagentApplySnapshotPinned = null;
+        }
       },
 
       refreshDigests: async () => {
@@ -1028,6 +1099,12 @@ export const useRemoteStore = create<RemoteStore>()(
             // 否则本机 store 会拿着旧快照继续渲染/回写，跨端互相覆盖。
             // 以 engineOrder 数组做形状校验，异常/空载荷直接忽略，不清空本地设置。
             if (Array.isArray(p.engineOrder)) set({ settings: p as unknown as PublicSettings });
+            break;
+          }
+          case SUBAGENT_APPLY_EVENT: {
+            // 子代理配置生效进度（引擎级）：主进程是唯一真源，这里只落库 + 到点提示。
+            const status = normalizeSubagentApplyStatus(paramsRaw);
+            if (status) get().setSubagentApplyStatus(status);
             break;
           }
           case 'race.updated':

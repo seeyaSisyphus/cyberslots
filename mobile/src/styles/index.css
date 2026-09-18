@@ -244,6 +244,28 @@ body {
   animation: engine-orbit-rotate 3.2s linear infinite;
 }
 
+/* 后台任务等待卡（非子代理）卡头的沙漏 —— 拷贝自桌面 index.css 同名 keyframes。
+   180° 翻转 + 停顿循环：转 = 引擎还在等，停（终态不挂此类）= 等完了。 */
+@keyframes hourglass-flip {
+
+  0% {
+    transform: rotate(0deg);
+  }
+
+  40%,
+  60% {
+    transform: rotate(180deg);
+  }
+
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.hourglass-flip {
+  animation: hourglass-flip 3.6s ease-in-out infinite;
+}
+
 /* 等待操作黄问号呼吸（纯状态指示例外，非 loading） */
 @keyframes breathe {
   0%,

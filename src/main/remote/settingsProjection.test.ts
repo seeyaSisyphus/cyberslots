@@ -54,6 +54,14 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
   } as unknown as AppSettings;
 }
 
+describe('toPublicSettings — Kimi 子代理模型', () => {
+  it('投影配置与默认 inherit，不泄漏额外字段', () => {
+    expect(toPublicSettings(legacySettings()).kimiSubagentModel).toEqual({ model: 'inherit', force: false });
+    expect(toPublicSettings(legacySettings({ kimiSubagentModel: { model: 'kimi-alias', force: true, secret: 'hidden' } })).kimiSubagentModel)
+      .toEqual({ model: 'kimi-alias', force: true });
+  });
+});
+
 describe('toPublicSettings — HTML 预览开关投影', () => {
   it('旧存档缺失字段时默认开启预览、默认阻止外部资源', () => {
     const pub = toPublicSettings(legacySettings());
@@ -76,6 +84,7 @@ describe('toPublicSettings — HTML 预览开关投影', () => {
  */
 import { describe, expect, it } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { toPublicSettings, toRemoteMessages } from './settingsProjection';
 
 function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> & { content?: ToolCallContent }): Extract<UnifiedMessage, { kind: 'tool_call' }> {
@@ -113,6 +122,39 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(out.task?.subagent?.stats).toEqual({ totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 });
   });
 
+  it('captureTaskPrompt → 投影真实链路：正文与旗标两端一致（上限同源、幂等）', () => {
+    // 两端同上限时，投影不会对捕获产物再截一刀（幂等）：短书原样、超长书原样且
+    // 旗标一致 —— 任一侧改了上限而另一侧没跟上，这条会红。
+    for (const len of [5228, 9000]) {
+      const captured = captureTaskPrompt('z'.repeat(len));
+      if (!captured) throw new Error('capture failed');
+      const out = toRemoteMessages([toolMsg({ content: { ...captured } })])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+      expect(out.task?.taskPrompt).toBe(captured.taskPrompt);
+      expect(out.task?.taskPromptTruncated).toBe(captured.taskPromptTruncated);
+    }
+  });
+
+  it('命令原文 command 投影透传（超长按尾截兜底，缺省不带键）', () => {
+    const raw = '"C:\\pwsh.exe" -Command "cd D:\\x; npm test"';
+    const kept = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'npm test', content: { command: raw, text: 'ok' } })])[0];
+    if (!kept || kept.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(kept.command).toBe(raw);
+
+    // 超长命令：truncateMiddle（保头 + 保尾）—— 命令开头（可执行名/前几个参数）识别性最强，
+    // 不能像输出那样只留尾部。
+    const long = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'x', content: { command: `npx vitest run ${'y'.repeat(5000)} --reporter=dot` } })])[0];
+    if (!long || long.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(long.command?.length).toBe(4097); // 4096（头+尾）+ 省略号
+    expect(long.command?.startsWith('npx vitest run ')).toBe(true); // 头部保留
+    expect(long.command?.endsWith('--reporter=dot')).toBe(true); // 尾部保留
+    expect(long.command).toContain('…');
+
+    const none = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'x', content: { text: 'ok' } })])[0];
+    if (!none || none.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(none.command).toBeUndefined();
+  });
+
   it('receipt 派发回执标记原样透传', () => {
     const msg = toolMsg({
       content: { text: '子代理已派发，后台执行中', receipt: true },
@@ -120,6 +162,18 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     const out = toRemoteMessages([msg])[0];
       if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(out.task?.receipt).toBe(true);
+  });
+
+  it('bgWait 等待卡标记投影为 wait（普通进度卡缺省不带键）', () => {
+    const waited = toRemoteMessages([
+      toolMsg({ toolName: 'TaskOutput', title: '等待后台任务：跑测试', content: { bgWait: true, progress: { line: 'Waiting 1m / 7m' } } }),
+    ])[0];
+    if (!waited || waited.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(waited.task?.wait).toBe(true);
+
+    const plain = toRemoteMessages([toolMsg({ content: { progress: { line: '正在读源码…' } } })])[0];
+    if (!plain || plain.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(plain.task?.wait).toBeUndefined();
   });
 
   it('事件只留尾部 50 条，标题/详情逐条截断保行首', () => {
@@ -142,6 +196,51 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     for (const l of tail) expect(l.length).toBeLessThanOrEqual(513);
     // 最新行必须保留在尾部
     expect(tail[tail.length - 1]).toContain('line-99-');
+  });
+
+  it('taskPrompt 投影：透传与截断标志、超长截断、无正文不带键', () => {
+    const kept = toRemoteMessages([toolMsg({ content: { taskPrompt: '审计代码', taskPromptTruncated: false } })])[0];
+      if (!kept || kept.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(kept.task?.taskPrompt).toBe('审计代码');
+    expect(kept.task?.taskPromptTruncated).toBe(false);
+
+    // 上限与捕获层同源（TASK_PROMPT_MAX = 8KB）：源未截断的 5.2KB 任务书**不再**
+    // 被手机下行二次截断（实测回归锚点：派发任务书 5228 字曾被截成 4096 并打出
+    // 「派发任务内容已截断」，而桌面读捕获旗标为 false —— 两端口径不一致）。
+    const mid = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(5228), taskPromptTruncated: false } })])[0];
+      if (!mid || mid.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(mid.task?.taskPrompt?.length).toBe(5228);
+    expect(mid.task?.taskPrompt?.includes('…')).toBe(false);
+    expect(mid.task?.taskPromptTruncated).toBe(false);
+
+    // 源真被截断（>8KB）时才在两端一致地标「已截断」。
+    const long = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(8300), taskPromptTruncated: true } })])[0];
+      if (!long || long.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(long.task?.taskPrompt?.length).toBe(8193); // truncateMiddle：8192 正文 + 省略号
+    expect(long.task?.taskPrompt?.includes('…')).toBe(true);
+    expect(long.task?.taskPromptTruncated).toBe(true);
+
+    // 源旗标缺失 + 正文超限（异常数据，未经捕获层）：投影保留「如实标记截断」的
+    // 兜底防御 —— 旗标由长度判定补齐，不靠源旗标单点。
+    const fallback = toRemoteMessages([toolMsg({ content: { taskPrompt: 'y'.repeat(9000) } })])[0];
+      if (!fallback || fallback.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(fallback.task?.taskPrompt?.length).toBe(8193);
+    expect(fallback.task?.taskPromptTruncated).toBe(true);
+
+    const none = toRemoteMessages([toolMsg({})])[0];
+      if (!none || none.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(none.task?.taskPrompt).toBeUndefined();
+    expect(none.task?.taskPromptTruncated).toBeUndefined();
+  });
+
+  it('agentType 类别投影：透传与缺省', () => {
+    const withType = toRemoteMessages([toolMsg({ content: { subagent: { model: 'haiku', agentType: 'Explore' } } })])[0];
+    if (!withType || withType.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(withType.task?.subagent?.agentType).toBe('Explore');
+
+    const without = toRemoteMessages([toolMsg({ content: { subagent: { model: 'haiku' } } })])[0];
+    if (!without || without.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(without.task?.subagent?.agentType).toBeUndefined();
   });
 
   it('非 task 工具不投影 task 视图；纯 Task 调用（无 content）仍给空卡壳', () => {

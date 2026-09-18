@@ -17,7 +17,7 @@ import type {
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
-import { truncateMiddle } from '@shared/subagentTranscript';
+import { TASK_PROMPT_MAX, truncateMiddle } from '@shared/subagentTranscript';
 import type { RemoteSelectionRef } from '@shared/remote';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
 import type {
@@ -180,13 +180,20 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
       : undefined;
   const sub = c?.subagent;
   return {
+    // 任务书上限与捕获层同源（TASK_PROMPT_MAX，8KB）：手机下行不再自设更小的
+    // 4KB 刀口 —— 否则源未截断的任务书在手机上被再截一刀、打出「已截断」，
+    // 与桌面（读捕获旗标）口径不一致（实测 5228 字的派发任务书就是这样）。
+    taskPrompt: c?.taskPrompt ? truncateMiddle(c.taskPrompt, TASK_PROMPT_MAX) : undefined,
+    taskPromptTruncated: c?.taskPrompt ? !!c.taskPromptTruncated || c.taskPrompt.length > TASK_PROMPT_MAX : undefined,
     autoApproved: c?.autoApproved || undefined,
     receipt: c?.receipt || undefined,
+    wait: c?.bgWait || undefined,
     progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events, transcript } : undefined,
     subagent: sub
       ? {
           model: sub.model,
           modelsUsed: sub.modelsUsed,
+          agentType: sub.agentType,
           stats: sub.stats,
         }
       : undefined,
@@ -275,6 +282,10 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           detail: text == null ? undefined : text.length > 4096 ? `…${text.slice(-4096)}` : text,
           matches: raw.content?.matches,
           exitCode: raw.content?.exitCode,
+          // 命令原文（= 展开区要显示的原始命令行）：超长用 truncateMiddle（头+尾）而非尾截
+          // —— 命令的**开头**（可执行名 + 前几个参数）才是识别性最强的部分，与 detail
+          //（输出，尾部才有价值）的截断取向本就不同。
+          command: raw.content?.command ? truncateMiddle(raw.content.command, 4096) : undefined,
           locations: raw.locations,
           task: toRemoteTaskView(raw),
           changeKind: raw.content?.changeKind,
@@ -473,6 +484,7 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 子代理角色表原样投影：手机端设置页只在引擎级作用域下提供「模型覆盖」编辑，
     // 其余字段（prompt/tools/description）随 patch 原样回传，不会丢。
     subagentRoles: s.subagentRoles ?? {},
+    kimiSubagentModel: { model: s.kimiSubagentModel?.model ?? 'inherit', force: s.kimiSubagentModel?.force ?? false },
     displayCurrency: s.displayCurrency,
     cnyRate: s.cnyRate,
     mobileTheme: s.remote?.mobileTheme ?? 'dark',

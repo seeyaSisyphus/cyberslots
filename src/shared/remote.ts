@@ -540,16 +540,24 @@ export interface RemoteTranscriptEntry {
  *  （toolName='task' / toolKind='task' / 带 progress），普通工具不投影。
  *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
 export interface RemoteTaskCardView {
+  /** 原始派发任务，与回执/结果分开保留。 */
+  taskPrompt?: string;
+  taskPromptTruncated?: boolean;
   /** omp headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
   /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
   receipt?: boolean;
+  /** 后台任务等待卡标记（原样透传，源 UnifiedMessage.content.bgWait）：卡头图标
+   *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
+  wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
   progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
     modelsUsed?: string[];
+    /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
+    agentType?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
@@ -607,6 +615,8 @@ export type RemoteMessage =
       matches?: number;
       /** shell 退出码（非 0 显 Exit N）。 */
       exitCode?: number;
+      /** 命令卡的原始命令行（与展开区输出同源下发；卡面 title 是清洗后的展示标签）。 */
+      command?: string;
       /** read 对象位取首个路径显文件名（同桌面 toolLabel）。 */
       locations?: string[];
       /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
@@ -683,7 +693,8 @@ export type RemoteMessage =
 export type PermissionOptionViewLite = PermissionOptionViewFull;
 
 export interface SessionRuntimeView {
-  models: { current: string; available: string[] };
+  /** labels：Claude 别名的配置展示名；缺省时客户端使用友好别名，不猜版本。 */
+  models: { current: string; available: string[]; labels?: Record<string, string> };
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，见 effort 解析口径）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
@@ -953,6 +964,7 @@ export interface PublicSettings {
      *  与桌面 settings.subagentRoles 同源同形 —— 含 prompt/description 等全部字段，
      *  手机端只呈现「模型覆盖」部分，其余字段原样回传不丢。 */
     subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
+    kimiSubagentModel?: { model: string; force: boolean };
     /** 用量统计展示币种/汇率（旧桌面可能不下发，手机端回退 usd/7.2）。 */
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;

@@ -15,7 +15,7 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, SessionMeta, SessionUsageCost, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { extractFileChips } from '@shared/fileChips';
 import {
@@ -73,8 +73,9 @@ import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
 import { changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
-import type { SettingsStore } from '../config/settings';
+import { sanitizeKimiSubagentModel, type SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { fetchOmpCatalogCached } from '../engine/omp/resolveOmp';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
@@ -374,6 +375,17 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
     // 手机端曾用 undefined 表达「跟随引擎默认」，经 JSON 序列化丢键后
     // 被当作「未提供」→ 保留旧值，用户侧表现为「改了又弹回去」。
     patch.engineDefaults = mergeEngineDefaultsPatch(current.engineDefaults, p.engineDefaults);
+  }
+  if (p.kimiSubagentModel !== undefined) {
+    const raw = p.kimiSubagentModel;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const cfg = raw as Record<string, unknown>;
+    // model 必填；force 缺省按 false（与共享 sanitizeKimiSubagentModel 的归一口径一致，
+    // 未来非手机客户端只发 {model} 时不整包拒绝），但 force 类型非法仍拒绝。
+    if (typeof cfg.model !== 'string' || (cfg.force !== undefined && typeof cfg.force !== 'boolean')) return null;
+    const next = sanitizeKimiSubagentModel(cfg);
+    if (!next) return null;
+    patch.kimiSubagentModel = next;
   }
   if (p.subagentRoles !== undefined) {
     // 只做类型粗筛：逐引擎合并的唯一真源在 SettingsStore.set（mergeSubagentRolesPatch）。
@@ -748,6 +760,8 @@ export class RpcHandler {
         return this.sessionUndo(params);
       case 'settings.getPublic':
         return this.publicSettings();
+      case SUBAGENT_APPLY_RPC:
+        return this.subagentApplyStatus();
         case 'settings.update':
           return this.updateSettings(params);
       case 'usage.stats':
@@ -1535,6 +1549,14 @@ export class RpcHandler {
 
   private publicSettings(): PublicSettings {
     return toPublicSettings(this.deps.settings.get());
+  }
+
+  /** subagent.getApplyStatus — 子代理配置生效进度的**全量快照**（每个有子代理
+   *  能力的引擎都出条目，含 pending=0）。手机端在连接 / 回前台刷新时拉取：
+   *  subagent.applyStatus 实时事件只覆盖在线窗口，断线期间归零或新排队的引擎
+   *  补不回来 —— 没有这个快照，设置页会一直挂着永不收敛的假排队。 */
+  private subagentApplyStatus(): { statuses: SubagentApplyStatus[] } {
+    return { statuses: this.deps.sessions.subagentApplyStatusSnapshot() };
   }
 
   /** settings.update — 手机端修改公开设置。只接受 PublicSettings 白名单字段，

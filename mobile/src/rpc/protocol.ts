@@ -471,6 +471,18 @@ export interface SubagentRole {
   model: string;
 }
 
+/** 子代理配置「生效进度」（桌面 SubagentApplyStatus 同构）：引擎级，主进程算是唯一
+ *  真源（subagent.applyStatus 事件 + subagent.getApplyStatus 快照），手机端只展示、
+ *  不推测 —— 不从会话数 / appliesOnSuspend / 发送队列反推。 */
+export interface SubagentApplyStatus {
+  engine: EngineId;
+  /** 仍在执行中、挂起后尚未让配置生效的会话数。0 = 已生效。 */
+  pending: number;
+  /** 共享 server 引擎「写不进对方进程」（kimi 复用了用户自跑的 web 实例）：pending
+   *  已清零但并未应用 —— 据此改提示，且绝不提示「已生效」。 */
+  degraded?: boolean;
+}
+
 /** 子代理过程流条目（桌面 SubagentTranscriptEntry 同构投影，字段已按远端上限截断）。 */
 export interface RemoteTranscriptEntry {
   seq: number;
@@ -487,16 +499,24 @@ export interface RemoteTranscriptEntry {
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带。
  *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
 export interface RemoteTaskCardView {
+  /** 原始派发任务，与回执/结果分开保留。 */
+  taskPrompt?: string;
+  taskPromptTruncated?: boolean;
   /** omp headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
   /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
   receipt?: boolean;
+  /** 后台任务等待卡标记（原样透传，源 UnifiedMessage.content.bgWait）：卡头图标
+   *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
+  wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
   progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
     modelsUsed?: string[];
+    /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
+    agentType?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
 }
@@ -576,6 +596,8 @@ export type RemoteMessage =
       matches?: number;
       /** shell 退出码（非 0 显 Exit N）。 */
       exitCode?: number;
+      /** 命令卡的原始命令行（与展开区输出同源下发；卡面 title 是清洗后的展示标签）。 */
+      command?: string;
       /** read 对象位取首个路径显文件名（同桌面 toolLabel）。 */
       locations?: string[];
       /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
@@ -657,7 +679,8 @@ export interface RemoteGoalView {
 }
 
 export interface SessionRuntimeView {
-  models: { current: string; available: string[] };
+  /** labels：Claude 别名的配置展示名；缺省时客户端使用友好别名，不猜版本。 */
+  models: { current: string; available: string[]; labels?: Record<string, string> };
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
@@ -1134,6 +1157,7 @@ export interface PublicSettings {
   engineDefaults: Partial<Record<EngineId, PublicEngineDefaults>>;
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
   subagentRoles?: Partial<Record<EngineId, SubagentRole[]>>;
+  kimiSubagentModel?: { model: string; force: boolean };
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
   /** 手机端首选主题（dark | light | system）。 */

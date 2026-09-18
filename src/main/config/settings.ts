@@ -210,7 +210,7 @@ function sanitizeSubagentRoles(raw: unknown): AppSettings['subagentRoles'] {
 
 
 /** kimi KAP 统一子代理模型（全局作用域）：'inherit' 或模型别名 + 可选 force。 */
-function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubagentModel'] {
+export function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubagentModel'] {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
