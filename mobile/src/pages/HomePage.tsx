@@ -12,9 +12,8 @@ import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps } from '../components/sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
 import { baseName } from '@shared/format';
-import { computeFamilyTimestamps, SESSION_STATUS_RANK } from '@shared/sessionFamily';
 import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -33,9 +32,6 @@ import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
 import { haptics } from '../services/haptics';
-
-/** 会话列表排序键。updatedAt 为默认（与桌面侧栏一致）；标题/状态/未读为移动端常用快速整理。 */
-type SessionSortKey = 'updatedAt' | 'updatedAtAsc' | 'title' | 'status' | 'unread';
 
 const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
   { key: 'updatedAt', msgKey: 'sortRecent' },
@@ -118,44 +114,6 @@ function writeStoredCollapsed(value: Record<string, boolean>): void {
 // 让「离开首页前的 tab 与滚动位置」在返回时恢复。手动切 tab 仍保持原有
 // 「滚动位置随分区重置」：restore 只在首页本次挂载的初始 tab 上执行一次。
 let homeSavedScroll = 0;
-
-function sortSessions(list: SessionSummary[], key: SessionSortKey, dispatching: Record<string, boolean> = {}): SessionSummary[] {
-  const arr = [...list];
-  // 家族聚合仅用于排序期时间推导（内存实时计算、不落盘）：子孙活动把整块顶起，
-  // 展示时间恒用自身 updatedAt。状态/未读一律用会话自身值，不跨对话集协同。
-  const familyTimes = computeFamilyTimestamps(arr);
-  const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
-  switch (key) {
-    case 'updatedAtAsc':
-      arr.sort((a, b) => a.updatedAt - b.updatedAt);
-      break;
-    case 'title':
-      arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
-      break;
-    case 'status':
-      // 状态按各会话自身状态排（dispatching/running 优先），次级键用家族时间。
-      arr.sort(
-        (a, b) =>
-          statusRank(a.status, dispatching[a.id]) - statusRank(b.status, dispatching[b.id]) ||
-          recencyOf(b) - recencyOf(a),
-      );
-      break;
-    case 'unread':
-      // 未读按各会话自身未读排，次级键用家族时间。
-      arr.sort((a, b) => Number(!!b.unread) - Number(!!a.unread) || recencyOf(b) - recencyOf(a));
-      break;
-    default:
-      arr.sort((a, b) => recencyOf(b) - recencyOf(a) || b.updatedAt - a.updatedAt);
-  }
-  return arr;
-}
-
-export function statusRank(status: SessionSummary['status'], dispatching = false): number {
-  // dispatching 是本地派发在途，直接进「进行中」梯队；starting 只是引擎启动，
-  // 与对话是否进行中无关：不进入「进行中优先」的第一梯队（SESSION_STATUS_RANK SSOT）。
-  if (dispatching) return 0;
-  return SESSION_STATUS_RANK[status] ?? 3;
-}
 
 /** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
  *  组序由传入的已排序列表自然决定；标题排序时额外按项目名 A-Z 排组。 */
@@ -699,7 +657,9 @@ export default function HomePage(): JSX.Element {
     return () => window.clearInterval(timer);
   }, [refreshRaces]);
 
-  const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching), [sessions, sortKey, dispatching]);
+  // 家族排序键基于全量宇宙（含已归档成员）推导：归档中间层不断链，
+  // 子孙最新活动仍能顶起整族（详见 sessionTree.sortSessions 契约注释）。
+  const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching, treeUniverse), [sessions, sortKey, dispatching, treeUniverse]);
   // 「仅看待合流」：只留有待合流（merging / ahead>0 / dirty 未提交改动）的
   // worktree 会话；快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
   const filtered = useMemo(

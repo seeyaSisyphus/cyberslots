@@ -37,13 +37,14 @@ function renderPin(props: QuestionPinProps): void {
   });
 }
 
-function userMsg(id: string, text: string, turnId = 1): RemoteMessage {
+function userMsg(id: string, text: string, turnId = 1, imageCount?: number): RemoteMessage {
   return {
     id,
     kind: 'user',
     text,
     turnId,
     createdAt: 1000,
+    ...(imageCount ? { imageCount } : {}),
   } as unknown as RemoteMessage;
 }
 
@@ -230,5 +231,39 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     });
 
     expect(host.querySelector('button')).toBeNull();
+  });
+
+  it('纯图片提问（无文字）滚出后钉住该提问并展示 [图片]，不回退到上一条文字提问', () => {
+    const scrollRef = { current: scroller };
+    const msgEl1 = document.createElement('div');
+    msgEl1.setAttribute('data-msg-id', 'u-1');
+    Object.defineProperty(msgEl1, 'offsetTop', { value: 10, configurable: true });
+    Object.defineProperty(msgEl1, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl1);
+
+    const msgEl2 = document.createElement('div');
+    msgEl2.setAttribute('data-msg-id', 'u-2');
+    Object.defineProperty(msgEl2, 'offsetTop', { value: 300, configurable: true });
+    Object.defineProperty(msgEl2, 'offsetHeight', { value: 40, configurable: true });
+    content.appendChild(msgEl2);
+
+    // 两条提问均已滚出视口顶边缘；最新一条是纯图片消息
+    scroller.scrollTop = 500;
+    renderPin({
+      sessionId: 's-1',
+      scrollRef,
+      messages: [userMsg('u-1', '上一条文字提问'), userMsg('u-2', '', 2, 1)],
+    });
+
+    const btn = host.querySelector('button');
+    expect(btn).not.toBeNull();
+    expect(btn?.textContent).toBe('[图片]');
+
+    // 点击回跳应定位到纯图片提问 u-2
+    act(() => {
+      btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 288, behavior: 'smooth' });
+    expect(msgEl2.classList.contains('search-flash')).toBe(true);
   });
 });

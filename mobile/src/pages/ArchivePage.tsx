@@ -111,7 +111,6 @@ const ArchivedCard = memo(function ArchivedCard({
   selected,
   onToggleSelect,
   children,
-  restoreDirection = 'right',
   swipeKey = session.id,
 }: {
   session: SessionSummary;
@@ -123,12 +122,10 @@ const ArchivedCard = memo(function ArchivedCard({
   selected?: boolean;
   onToggleSelect?: () => void;
   children?: ReactNode;
-  restoreDirection?: 'left' | 'right';
   swipeKey?: string;
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
-  const direction = restoreDirection === 'right' ? 1 : -1;
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
   const isOpen = activeSwipeId === swipeKey;
@@ -177,7 +174,7 @@ const ArchivedCard = memo(function ArchivedCard({
     const labelRight = labelRightRef.current;
     if (!track) return;
 
-    track.style.transform = `translateX(${x * direction}px)`;
+    track.style.transform = `translateX(${x}px)`;
     track.style.opacity = String(fade);
 
     // 右滑（x > 0）：露出左侧金色还原区
@@ -294,14 +291,14 @@ const ArchivedCard = memo(function ArchivedCard({
       root.classList.remove('swipe-settle');
       const m = getComputedStyle(track).transform;
       try {
-        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41 * direction;
+        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
       } catch {
         baseX = 0;
       }
     } else if (isOpen) {
       const m = getComputedStyle(track).transform;
       try {
-        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41 * direction;
+        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
       } catch {
         baseX = 0;
       }
@@ -324,7 +321,7 @@ const ArchivedCard = memo(function ArchivedCard({
     const g = gesture.current;
     if (!g.samples.length) return;
     const t0 = e.touches[0];
-    const dxRaw = (t0.clientX - g.x0) * direction;
+    const dxRaw = t0.clientX - g.x0;
     const dyRaw = t0.clientY - g.y0;
 
     if (g.locked === null) {
@@ -479,12 +476,12 @@ const ArchivedCard = memo(function ArchivedCard({
         {/* 左侧背景动作区：右滑露出「还原」 */}
         <div
           ref={hintLeftRef}
-          className={`swipe-hint absolute inset-0 flex items-center ${direction === 1 ? 'justify-start pl-[16px]' : 'justify-end pr-[16px]'} ${
+          className={`swipe-hint absolute inset-0 flex items-center justify-start pl-[16px] ${
             isOpen ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           style={{
             opacity: 0,
-            background: `linear-gradient(${direction === 1 ? 270 : 90}deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)`,
+            background: 'linear-gradient(270deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)',
           }}
         >
           <button
@@ -524,12 +521,12 @@ const ArchivedCard = memo(function ArchivedCard({
         {/* 右侧背景动作区：左滑露出「删除」 */}
         <div
           ref={hintRightRef}
-          className={`swipe-hint absolute inset-0 flex items-center ${direction === 1 ? 'justify-end pr-[16px]' : 'justify-start pl-[16px]'} ${
+          className={`swipe-hint absolute inset-0 flex items-center justify-end pr-[16px] ${
             isOpen ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           style={{
             opacity: 0,
-            background: `linear-gradient(${direction === 1 ? 90 : 270}deg, transparent 20%, color-mix(in srgb, var(--err) 14%, transparent) 100%)`,
+            background: 'linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--err) 14%, transparent) 100%)',
           }}
         >
           <button
@@ -1614,7 +1611,6 @@ export default function ArchivePage(): JSX.Element {
             key={session.id}
             session={session}
             swipeKey={`archive-search:${session.id}`}
-            restoreDirection="left"
             busy={locked || confirmTarget !== null}
             onRestore={() => handleRestore(session.id)}
             onDelete={() => {

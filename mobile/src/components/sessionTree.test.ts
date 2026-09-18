@@ -3,7 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse } from './sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, sortSessions } from './sessionTree';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 
 const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
@@ -130,5 +130,21 @@ describe('sessionTree 移动端树形编排算法', () => {
     ]);
     // 误传展示集（缺归档父级）会断链：子会话被错误提升为一级 root，即本轮回归的层级塌陷
     expect(arrangeSessions([rootA, forkC], [rootA, forkC]).map((r) => r.depth)).toEqual([0, 0]);
+  });
+
+  it('sortSessions 家族排序键穿透归档中间层：三级会话最新活动顶起整族', () => {
+    // 场景回归：从二级会话切引擎出三级会话后归档二级 —— 展示集在归档处断链，
+    // 家族排序键仍必须经全量宇宙把三级会话的最新活动冒泡到根，否则整族按根自身时间掉落。
+    const root = makeSession('R', { updatedAt: 1000 });
+    const mid = makeSession('M', { parentId: 'R', updatedAt: 2000, archivedAt: 3000 });
+    const leaf = makeSession('L', { parentId: 'M', updatedAt: 9000 });
+    const other = makeSession('O', { updatedAt: 5000 });
+    const display = [root, leaf, other]; // mid 已归档，不在展示集
+    const universe = mergeSessionUniverse(display, [mid]);
+
+    // 全量宇宙推导：R 家族时间 = 9000（穿透归档的 M），整族顶到 O(5000) 之前
+    expect(sortSessions(display, 'updatedAt', {}, universe).map((s) => s.id)).toEqual(['L', 'R', 'O']);
+    // 误传展示集会断链：R 家族时间退回自身 1000，整族掉到 O 之后 —— 本轮回归
+    expect(sortSessions(display, 'updatedAt', {}).map((s) => s.id)).toEqual(['L', 'O', 'R']);
   });
 });

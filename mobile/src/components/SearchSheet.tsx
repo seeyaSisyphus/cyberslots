@@ -33,6 +33,7 @@ import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { mergeSessionUniverse } from './sessionTree';
 import { baseName as pathBaseName } from '@shared/format';
 
 const DEBOUNCE_MS = 160;
@@ -207,13 +208,18 @@ export function SearchSheet({
 
   // 最近活跃对话（空搜索态展示）。家族时间戳：分支活动把整棵树浮上来
   //（与 HomePage 默认排序同口径），父级自身时间保持真实。排序期由客户端
-  // 在自有会话子集上实时推导（内存计算、不落盘）。
+  // 基于全量宇宙（展示集 ∪ 归档集）实时推导（内存计算、不落盘）——只传
+  // 展示集会在归档中间层处断链，子孙最新活动顶不起根行。
+  const familyUniverse = useMemo(
+    () => mergeSessionUniverse(visibleSessions, archivedSessions),
+    [visibleSessions, archivedSessions],
+  );
   const recentSessions = useMemo(() => {
     const arr = [...sessions];
-    const familyTimes = computeFamilyTimestamps(arr);
+    const familyTimes = computeFamilyTimestamps(familyUniverse);
     const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
     return arr.sort((a, b) => recencyOf(b) - recencyOf(a)).slice(0, 5);
-  }, [sessions]);
+  }, [sessions, familyUniverse]);
 
   const handlePick = (sessionId: string, messageId?: string): void => {
     haptics.impact('light');

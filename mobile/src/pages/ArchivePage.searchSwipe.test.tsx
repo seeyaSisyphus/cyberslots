@@ -48,16 +48,16 @@ async function swipe(dx: number): Promise<void> {
   }
   await act(async () => vi.advanceTimersByTimeAsync(500));
 }
-it('left deep swipe restores; failed restore leaves search card visible and reusable', async () => {
-  await swipe(-170);
+it('right deep swipe restores; failed restore leaves search card visible and reusable', async () => {
+  await swipe(170);
   expect(restore).toHaveBeenCalledWith(session.id);
   expect(remove).not.toHaveBeenCalled();
   expect(searchCard().closest('.session-collapsible')?.classList.contains('open')).toBe(true);
-  await swipe(-170);
+  await swipe(170);
   expect(restore).toHaveBeenCalledTimes(2);
 });
-it('right deep swipe requires confirmation, cancel retains card and confirmation calls delete', async () => {
-  await swipe(170);
+it('left deep swipe requires confirmation, cancel retains card and confirmation calls delete', async () => {
+  await swipe(-170);
   expect(remove).not.toHaveBeenCalled();
   expect(document.querySelector('[role="dialog"]')?.textContent).toContain('永久删除该归档会话');
   await act(async () => {
@@ -66,7 +66,7 @@ it('right deep swipe requires confirmation, cancel retains card and confirmation
     await vi.advanceTimersByTimeAsync(400);
   });
   expect(searchCard().closest('.session-collapsible')?.classList.contains('open')).toBe(true);
-  await swipe(170);
+  await swipe(-170);
   await act(async () => {
     const confirm = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')).find(b => b.textContent === '删除')!;
     confirm.click();

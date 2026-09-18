@@ -33,11 +33,13 @@ export function QuestionPin({
   const [push, setPush] = useState(0);
   const pinRef = useRef<HTMLButtonElement>(null);
 
+  // 纯图片（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问
   const userMsgs = useMemo(
     () =>
       (messages ?? []).filter(
         (m): m is Extract<RemoteMessage, { kind: 'user' }> =>
-          m.kind === 'user' && !m.raceResult && typeof m.text === 'string' && !!m.text.trim(),
+          m.kind === 'user' && !m.raceResult &&
+          ((typeof m.text === 'string' && !!m.text.trim()) || !!m.imageCount),
       ),
     [messages],
   );
@@ -59,7 +61,8 @@ export function QuestionPin({
       const node = scroller.querySelector(`[data-msg-id="${m.id}"]`);
       if (!(node instanceof HTMLElement)) continue;
       if (node.offsetTop + node.offsetHeight < line) {
-        cur = { id: m.id, text: m.text.replace(/\s+/g, ' ').trim() };
+        const label = (typeof m.text === 'string' ? m.text : '').replace(/\s+/g, ' ').trim();
+        cur = { id: m.id, text: label || t('pinnedQuestionImage') };
       } else {
         nextTop = node.offsetTop - scroller.scrollTop;
         break;
@@ -70,7 +73,7 @@ export function QuestionPin({
     const pinH = pinRef.current?.offsetHeight ?? 30;
     // 胶囊占据顶部 8px(pt-2) + 自身高度；下一条提问顶缘侵入该区域（含 6px 间隙）时按侵入量上推
     setPush(cur && nextTop != null ? Math.min(0, nextTop - (8 + pinH + 6)) : 0);
-  }, [userMsgs, scrollRef, hidden]);
+  }, [userMsgs, scrollRef, hidden, t]);
 
   const updateRef = useRef(update);
   updateRef.current = update;
