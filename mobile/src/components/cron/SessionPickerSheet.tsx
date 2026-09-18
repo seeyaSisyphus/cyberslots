@@ -2,10 +2,10 @@
  * SessionPickerSheet — 定时任务「绑定对话」目标选择器（桌面 SessionPickerModal 的移动端同构）：
  * 搜索 + 时间筛选（创建/更新字段 × 范围预设）+ 按项目/聊天分组的复选会话列表。列表取自
  * remoteStore sessions（服务端 isRemoteVisible 已过滤：已归档 / 赛马角色会话 / sidechat
- * 分支天然不在其中）；已在目标列表里的会话打勾置灰（不可取消），新勾选的经底部
- * 「添加 N 个对话」一次性并入。组头三态全选作用于「搜索 + 时间筛选后的当前可见子集」，
- * preselected 行不参与。含搜索输入 → 禁止点遮罩关闭（防误触丢选择），只允许 ✕ /
- * 系统返回 / 确认按钮关闭。
+ * 分支天然不在其中）；双向管理——已在目标列表里的会话照常打勾且可取消勾选，确认回调
+ * 返回勾选全集由父级整体替换目标集（非并集合并）。组头三态全选作用于「搜索 + 时间
+ * 筛选后的当前可见子集」（含已绑定行）。含搜索输入 → 禁止点遮罩关闭（防误触丢选择），
+ * 只允许 ✕ / 系统返回 / 确认按钮关闭。
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -111,9 +111,9 @@ export function SessionPickerSheet({
   onClose,
 }: {
   open: boolean;
-  /** 已在目标列表中的会话（行内打勾置灰，不可取消）。 */
+  /** 已在目标列表中的会话（初始打勾，可取消勾选）。 */
   selectedIds: string[];
-  /** 确认回调：返回勾选全集（含已置灰项），由父级并表去重。 */
+  /** 确认回调：返回勾选全集，由父级整体替换目标集（非并集合并）。 */
   onConfirm: (ids: string[]) => void;
   onClose: () => void;
 }): JSX.Element | null {
@@ -171,8 +171,9 @@ export function SessionPickerSheet({
 
   const preselected = new Set(selectedIds);
   const added = [...checked].filter((id) => !preselected.has(id));
+  const removed = [...preselected].filter((id) => !checked.has(id));
+  const dirty = added.length > 0 || removed.length > 0;
   const toggle = (id: string): void => {
-    if (preselected.has(id)) return;
     haptics.selection();
     setChecked((prev) => {
       const next = new Set(prev);
@@ -181,7 +182,7 @@ export function SessionPickerSheet({
       return next;
     });
   };
-  /** 组头全选：非全选 → 勾上组内当前可见的非 preselected 行；全选 → 移除这些行。 */
+  /** 组头全选：非全选 → 勾上组内当前可见行；全选 → 移除这些行。 */
   const toggleGroup = (rows: SessionSummary[], allOn: boolean): void => {
     if (rows.length === 0) return;
     haptics.selection();
@@ -297,8 +298,8 @@ export function SessionPickerSheet({
           <div className="py-12 text-center text-[12.5px] text-ink-faint">{t('cronPickerEmpty')}</div>
         ) : (
           groups.map((g) => {
-            // 组头三态只统计当前可见（搜索+时间筛选后）的非 preselected 行。
-            const rows = g.sessions.filter((m) => !preselected.has(m.id));
+            // 组头三态统计当前可见（搜索+时间筛选后）的全部行（含已绑定行）。
+            const rows = g.sessions;
             const onCount = rows.filter((m) => checked.has(m.id)).length;
             const tri: 'all' | 'some' | 'none' = rows.length > 0 && onCount === rows.length ? 'all' : onCount > 0 ? 'some' : 'none';
             return (
@@ -336,7 +337,6 @@ export function SessionPickerSheet({
                     const railProps = computeMobileRailProps(visibleRows);
                     return visibleRows.map((row, idx) => {
                       const m = row.session;
-                      const isPre = preselected.has(m.id);
                       const on = checked.has(m.id);
                       const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
 
@@ -344,10 +344,7 @@ export function SessionPickerSheet({
                         <div
                           key={m.id}
                           onClick={() => toggle(m.id)}
-                          aria-disabled={isPre}
-                          className={`relative flex w-full items-center gap-2 rounded-xl py-2 pr-1.5 text-left transition ${
-                            isPre ? 'cursor-not-allowed opacity-50' : 'active:bg-bg-hover'
-                          }`}
+                          className="relative flex w-full items-center gap-2 rounded-xl py-2 pr-1.5 text-left transition active:bg-bg-hover"
                           style={{
                             paddingLeft: row.depth === 1 ? '22px' : row.depth >= 2 ? '38px' : '6px',
                           }}
@@ -374,7 +371,7 @@ export function SessionPickerSheet({
                           >
                             <span
                               className={`flex h-4 w-4 items-center justify-center rounded border transition ${
-                                on ? (isPre ? 'border-line bg-bg-active text-ink-faint' : 'border-accent bg-accent text-white') : 'border-line bg-bg-input'
+                                on ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
                               }`}
                             >
                               {on && <Check size={11} />}
@@ -394,7 +391,7 @@ export function SessionPickerSheet({
                           </span>
 
                           {/* 标题 */}
-                          <span className={`min-w-0 flex-1 truncate text-[13px] ${isPre ? 'text-ink-faint' : 'text-ink'}`}>{m.title}</span>
+                          <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{m.title}</span>
 
                           {/* 有子分支时折叠手风琴按钮 */}
                           {row.hasChildren && (
@@ -431,7 +428,7 @@ export function SessionPickerSheet({
       <div className="shrink-0 px-4 pb-4 pt-2">
         <button
           type="button"
-          disabled={added.length === 0}
+          disabled={!dirty}
           onClick={() => {
             haptics.impact('light');
             onConfirm([...checked]);
@@ -439,7 +436,13 @@ export function SessionPickerSheet({
           className="w-full rounded-xl py-2.5 text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
           style={{ background: 'var(--accent)' }}
         >
-          {t('cronPickerConfirm', { n: added.length })}
+          {added.length > 0 && removed.length > 0
+            ? t('cronPickerConfirmMixed', { a: added.length, r: removed.length })
+            : removed.length > 0
+              ? t('cronPickerConfirmRemove', { n: removed.length })
+              : added.length > 0
+                ? t('cronPickerConfirm', { n: added.length })
+                : t('cronPickerConfirmDone')}
         </button>
       </div>
     </Sheet>

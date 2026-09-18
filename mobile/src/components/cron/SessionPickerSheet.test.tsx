@@ -4,10 +4,11 @@
  * 定时任务「选择对话」选择器（SessionPickerSheet）回归：
  * 1. 分组与排序：项目/聊天分组 + 基名标签（正反斜杠），组内默认 updatedAt 倒序，
  *    切到「创建时间」后排序跟随 createdAt 倒序，行尾 timeAgo 同字段；
- * 2. 组头三态全选：空→全选勾上组内可见非 preselected 行、部分勾 → Minus 短横、
- *    全选再点 → 全部移除，组头计数 = 已选/可见总数；
+ * 2. 组头三态全选：空→全选勾上组内全部可见行、部分勾 → Minus 短横、
+ *    全选再点 → 全部移除，组头计数 = 已选/可见总数（已绑定行同样计入）；
  * 3. 时间筛选：今天 / 近 N 天作用于分组之前，跟随所选字段（createdAt 缺失回退 updatedAt）；
- * 4. preselected 豁免：置灰行不参与组头状态计算、不可被组头取消，确认回调仍含全集。
+ * 4. 双向管理：已绑定（preselected）行照常打勾、计入组头三态且可取消勾选；
+ *    确认回调返回勾选全集，由父级整体替换目标集（含取消勾选的移除）。
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
@@ -187,13 +188,15 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     });
     await act(async () => {});
     expect(groupHeaders()[0].textContent).toContain('2/2');
-    // 全选态点击 → 全部移除
+    // 全选态点击 → 全部移除（无 diff，确认按钮回落「确定」禁用态）
     await act(async () => {
       groupHeaders()[0].click();
     });
     await act(async () => {});
     expect(groupHeaders()[0].textContent).toContain('0/2');
-    expect(document.body.textContent).toContain('添加 0 个对话');
+    const doneBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.trim() === '确定');
+    expect(doneBtn).toBeDefined();
+    expect(doneBtn!.disabled).toBe(true);
   });
 
   it('时间筛选：今天 / 近 3 天作用于分组之前；跟随所选字段，createdAt 缺失回退 updatedAt', async () => {
@@ -234,7 +237,7 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     expect(document.body.textContent).toContain('无创建时间丁');
   });
 
-  it('preselected 豁免：置灰行不参与组头状态与计数，确认回调含全集', async () => {
+  it('双向管理：已绑定行计入组头三态且可取消勾选，确认回调返回勾选全集', async () => {
     useRemoteStore.setState({
       sessions: [
         mkSession({ id: 's-a1', title: '同组一', chatMode: 'work', cwd: 'D:/ws-x', updatedAt: NOW }),
@@ -242,33 +245,56 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
       ] as never,
     });
     await render(['s-a1']);
-    // 组头计数只统计非 preselected 行：0/1
+    // 组头计数含已绑定行：1/2，部分态 Minus 短横
     const [projHead] = groupHeaders();
-    expect(projHead.textContent).toContain('0/1');
-    // 组头全选 → 勾上 s-a2；preselected 的 s-a1 不受影响
+    expect(projHead.textContent).toContain('1/2');
+    expect(projHead.querySelector('svg.lucide-minus')).toBeTruthy();
+    // 组头全选 → 两行全勾（含已绑定行），确认按钮「添加 1 个对话」
     await act(async () => {
       projHead.click();
     });
     await act(async () => {});
-    expect(groupHeaders()[0].textContent).toContain('1/1');
-    // 再点取消 → s-a1 仍在勾选集（确认回调全集含 preselected）
+    expect(groupHeaders()[0].textContent).toContain('2/2');
+    expect(document.body.textContent).toContain('添加 1 个对话');
+    // 组头再点全选态 → 两行全取消（含已绑定行），diff 变为纯移除 → 「移除 1 个对话」
     await act(async () => {
       groupHeaders()[0].click();
     });
     await act(async () => {});
-    expect(groupHeaders()[0].textContent).toContain('0/1');
-    // 勾选 s-a2 后确认 → 回调全集含 s-a1 + s-a2
+    expect(groupHeaders()[0].textContent).toContain('0/2');
+    const removeBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('移除 1 个对话'));
+    expect(removeBtn).toBeDefined();
+    // 确认 → 回调勾选全集不再含 s-a1（整体替换语义）
     await act(async () => {
-      groupHeaders()[0].click();
+      removeBtn!.click();
     });
     await act(async () => {});
-    const confirmBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('添加 1 个对话'));
-    expect(confirmBtn).toBeDefined();
+    expect(confirmed).toEqual([]);
+  });
+
+  it('双向管理：新增与移除并存时确认按钮展示更新计数，回调为最终勾选集', async () => {
+    useRemoteStore.setState({
+      sessions: [
+        mkSession({ id: 's-a1', title: '同组一', chatMode: 'work', cwd: 'D:/ws-x', updatedAt: NOW }),
+        mkSession({ id: 's-a2', title: '同组二', chatMode: 'work', cwd: 'D:/ws-x', updatedAt: NOW - DAY }),
+      ] as never,
+    });
+    await render(['s-a1']);
+    // 取消已绑定的 s-a1 + 新勾 s-a2 → 「更新（+1 · −1）」
     await act(async () => {
-      confirmBtn!.click();
+      rowCheckbox('同组一')!.click();
+    });
+    await act(async () => {
+      rowCheckbox('同组二')!.click();
     });
     await act(async () => {});
-    expect(confirmed).toEqual(expect.arrayContaining(['s-a1', 's-a2']));
+    const mixedBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.includes('更新（+1 · −1）'));
+    expect(mixedBtn).toBeDefined();
+    await act(async () => {
+      mixedBtn!.click();
+    });
+    await act(async () => {});
+    expect(confirmed).toEqual(['s-a2']);
   });
 
   it('展示树形缩进、分支符号与切引擎符号，并支持折叠子分支', async () => {

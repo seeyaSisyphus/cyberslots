@@ -1,10 +1,10 @@
 /**
  * SessionPickerModal — 定时任务「绑定对话」目标选择器：搜索 + 时间筛选 + 按项目/聊天
  * 分组的复选会话列表（与移动端 SessionPickerSheet 同口径同排序）。列表取自 chatStore
- * sessions，排除已归档 / 赛马角色会话 / sidechat 分支；已在目标列表里的会话打勾置灰
- * （不可取消），新勾选的经底部「添加 N 个对话」一次性并入。组头三态全选作用于
- * 「搜索 + 时间筛选后的当前可见子集」，preselected 行不参与。含搜索输入 → 禁止
- * click-outside 关闭（防误触丢选择），只允许 Esc / 取消 / 确认按钮关闭。
+ * sessions，排除已归档 / 赛马角色会话 / sidechat 分支；双向管理——已在目标列表里的
+ * 会话照常打勾且可取消勾选，确认回调返回勾选全集由父级整体替换目标集（非并集合并）。
+ * 组头三态全选作用于「搜索 + 时间筛选后的当前可见子集」（含已绑定行）。含搜索输入 →
+ * 禁止 click-outside 关闭（防误触丢选择），只允许 Esc / 取消 / 确认按钮关闭。
  */
 
 import { useEffect, useMemo, useState } from 'react';
@@ -227,9 +227,9 @@ export function SessionPickerModal({
   onClose,
 }: {
   open: boolean;
-  /** 已在目标列表中的会话（行内打勾置灰，不可取消）。 */
+  /** 已在目标列表中的会话（初始打勾，可取消勾选）。 */
   selectedIds: string[];
-  /** 确认回调：返回勾选全集（含已置灰项），由父级并表去重。 */
+  /** 确认回调：返回勾选全集，由父级整体替换目标集（非并集合并）。 */
   onConfirm: (ids: string[]) => void;
   onClose: () => void;
 }): JSX.Element | null {
@@ -287,8 +287,9 @@ export function SessionPickerModal({
 
   const preselected = new Set(selectedIds);
   const added = [...checked].filter((id) => !preselected.has(id));
+  const removed = [...preselected].filter((id) => !checked.has(id));
+  const dirty = added.length > 0 || removed.length > 0;
   const toggle = (id: string): void => {
-    if (preselected.has(id)) return;
     setChecked((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -306,7 +307,7 @@ export function SessionPickerModal({
       return next;
     });
   };
-  /** 组头全选：非全选 → 勾上组内当前可见的非 preselected 行；全选 → 移除这些行。 */
+  /** 组头全选：非全选 → 勾上组内当前可见行；全选 → 移除这些行。 */
   const toggleGroup = (rows: SessionMeta[], allOn: boolean): void => {
     setChecked((prev) => {
       const next = new Set(prev);
@@ -373,8 +374,8 @@ export function SessionPickerModal({
             <div className="py-10 text-center text-ui text-ink-faint">{t('cronPickerEmpty')}</div>
           ) : (
             groups.map((g) => {
-              // 组头三态只统计当前可见（搜索+时间筛选后）的非 preselected 行。
-              const rows = g.sessions.filter((m) => !preselected.has(m.id));
+              // 组头三态统计当前可见（搜索+时间筛选后）的全部行（含已绑定行）。
+              const rows = g.sessions;
               const onCount = rows.filter((m) => checked.has(m.id)).length;
               const tri: 'all' | 'some' | 'none' = rows.length > 0 && onCount === rows.length ? 'all' : onCount > 0 ? 'some' : 'none';
               return (
@@ -410,10 +411,9 @@ export function SessionPickerModal({
                       const visibleRows = filterCollapsedRows(arranged, collapsedIds);
                       return visibleRows.map((row) => {
                         const m = row.meta;
-                        const isPre = preselected.has(m.id);
                         const on = checked.has(m.id);
                         const isSwitched = Boolean(row.isBranch && row.parentEngine && row.parentEngine !== m.engine);
-                        const branchFamily = [m.id, ...row.childrenIds].filter((id) => !preselected.has(id));
+                        const branchFamily = [m.id, ...row.childrenIds];
                         const allBranchOn = branchFamily.length > 0 && branchFamily.every((id) => checked.has(id));
 
                         const toggleBranch = (e: React.MouseEvent): void => {
@@ -432,10 +432,7 @@ export function SessionPickerModal({
                           <div
                             key={m.id}
                             onClick={() => toggle(m.id)}
-                            aria-disabled={isPre}
-                            className={`group relative flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left transition ${
-                              isPre ? 'cursor-not-allowed opacity-50' : 'hover:bg-bg-hover'
-                            }`}
+                            className="group relative flex w-full items-center gap-1.5 rounded-lg py-1.5 pr-2 text-left transition hover:bg-bg-hover"
                             style={{ paddingLeft: `${row.depth * 18 + 8}px` }}
                           >
                             {/* 分支拐角导轨引线 */}
@@ -462,7 +459,7 @@ export function SessionPickerModal({
                             {/* Checkbox */}
                             <span
                               className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border transition ${
-                                on ? (isPre ? 'border-line bg-bg-active text-ink-faint' : 'border-accent bg-accent text-white') : 'border-line bg-bg-input'
+                                on ? 'border-accent bg-accent text-white' : 'border-line bg-bg-input'
                               }`}
                             >
                               {on && <Check size={11} />}
@@ -484,11 +481,11 @@ export function SessionPickerModal({
 
                             {/* 标题 */}
                             <Tip content={m.title} onlyOverflow>
-                              <span className={`min-w-0 flex-1 truncate text-[13px] ${isPre ? 'text-ink-faint' : 'text-ink'}`}>{m.title}</span>
+                              <span className="min-w-0 flex-1 truncate text-[13px] text-ink">{m.title}</span>
                             </Tip>
 
                             {/* 父节点有子分支时：全选本分支快捷按钮 */}
-                            {row.hasChildren && branchFamily.length > 1 && !isPre && (
+                            {row.hasChildren && branchFamily.length > 1 && (
                               <Tip content={allBranchOn ? t('cronPickerDeselectBranch') : t('cronPickerSelectBranch')}>
                                 <button
                                   type="button"
@@ -523,11 +520,17 @@ export function SessionPickerModal({
             {t('cancel')}
           </button>
           <button
-            disabled={added.length === 0}
+            disabled={!dirty}
             onClick={() => onConfirm([...checked])}
             className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white hover:opacity-90 disabled:opacity-60"
           >
-            {t('cronPickerConfirm', { n: added.length })}
+            {added.length > 0 && removed.length > 0
+              ? t('cronPickerConfirmMixed', { a: added.length, r: removed.length })
+              : removed.length > 0
+                ? t('cronPickerConfirmRemove', { n: removed.length })
+                : added.length > 0
+                  ? t('cronPickerConfirm', { n: added.length })
+                  : t('cronPickerConfirmDone')}
           </button>
         </div>
       </div>

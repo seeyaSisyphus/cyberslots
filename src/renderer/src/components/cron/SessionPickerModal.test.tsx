@@ -219,4 +219,49 @@ describe('SessionPickerModal · 组件交互与渲染', () => {
 
     expect(confirmedIds.sort()).toEqual(['p2', 'c1', 'c2'].sort());
   });
+
+  it('双向管理：已绑定行可取消勾选，确认回调返回勾选全集（整体替换语义）', async () => {
+    const sBound = meta('b1', { title: '已绑定会话', engine: 'codex', updatedAt: 2000 });
+    const sFree = meta('f1', { title: '未绑定会话', engine: 'kimi', updatedAt: 1000 });
+
+    useChatStore.setState({ sessions: [sBound, sFree] });
+
+    let confirmedIds: string[] | null = null;
+    await act(async () => {
+      root = createRoot(host);
+      root.render(
+        <SessionPickerModal
+          open={true}
+          selectedIds={['b1']}
+          onConfirm={(ids) => {
+            confirmedIds = ids;
+          }}
+          onClose={() => undefined}
+        />,
+      );
+    });
+
+    // 初始无 diff：确认按钮禁用且显示「确定」
+    const confirmBtn = (): HTMLButtonElement | undefined =>
+      [...host.querySelectorAll('button')].find((b) => b.className.includes('bg-accent'));
+    expect(confirmBtn()!.textContent).toBe('确定');
+    expect(confirmBtn()!.disabled).toBe(true);
+
+    // 取消勾选已绑定行 → 纯移除 diff，按钮变为「移除 1 个对话」可用
+    const boundRow = [...host.querySelectorAll('div')].find(
+      (d) => d.className.includes('group relative flex w-full') && d.textContent?.includes('已绑定会话'),
+    );
+    expect(boundRow).toBeTruthy();
+    await act(async () => {
+      (boundRow as HTMLElement).click();
+    });
+    expect(confirmBtn()!.textContent).toBe('移除 1 个对话');
+    expect(confirmBtn()!.disabled).toBe(false);
+
+    // 确认 → 回调勾选全集不再含已取消的 b1
+    await act(async () => {
+      confirmBtn()!.click();
+    });
+    expect(confirmedIds).toEqual([]);
+  });
 });
