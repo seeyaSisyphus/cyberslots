@@ -1,4 +1,4 @@
-本章 245 个功能模块（编号至 4.252）已按模块拆分为独立文件：
+本章 247 个功能模块（编号至 4.254）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -245,3 +245,5 @@
 | 4.250 移动端归档搜索结果卡片左滑还原与右滑删除体系（复用 ArchivedCard 滑动内核 · restoreDirection 方向映射 · 搜索结果与分类计数实时对账 · 删除二次确认守卫 · 契约 196） | [04-250-mobile-archive-search-swipe-actions.md](04-250-mobile-archive-search-swipe-actions.md) |
 | 4.251 桌面端 Sidechat 发送按钮与输入框边缘同心圆角贴合度收口（底栏内边距 px-2 pb-2 同构校准 · 消除 12px/10px 不对称偏心脱节 · 8px 全向恒定同心圆环带 · 按钮 shrink-0 弹性保护与 Tip 统一组件收归 · 契约 103） | [04-251-desktop-sidechat-send-button-concentric-corner-alignment.md](04-251-desktop-sidechat-send-button-concentric-corner-alignment.md) |
 | 4.252 桌面端内置浏览器侧栏折叠态三态觉醒指示与感知气泡（动态任务态 PlanetOrbit 星芒公转动效 · 静态存活态 Mac Dock 居中底点 · 高敏录制红色脉冲互斥 · 结构化悬浮感知气泡 webRailTip · 契约 179） | [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md) |
+| 4.253 定时任务绑定对话选择器双向管理与整体替换语义体系（已绑定会话解禁与可取消勾选 · 组头与分支全选全量覆盖 · 底部按钮差量感知文案 · 表单整体替换契约 · 入口按钮正名「选择对话」· 契约 31） | [04-253-cron-session-picker-bidirectional-management-and-replace-semantics.md](04-253-cron-session-picker-bidirectional-management-and-replace-semantics.md) |
+| 4.254 移动端自动任务选择对话二级高抽屉压制与 Segmented 严格同心圆角收口（契约 91 规范高抽屉 h-[88vh] 与 z-50 顶层遮罩 · 彻底消除背景弹窗露出顶线与平直角 · 卡片与 Header 双重 rounded-t-[20px] 保护 · Segmented 内外圆角严格几何同心） | [04-254-mobile-cron-session-picker-high-sheet-and-segmented-concentricity.md](04-254-mobile-cron-session-picker-high-sheet-and-segmented-concentricity.md) |

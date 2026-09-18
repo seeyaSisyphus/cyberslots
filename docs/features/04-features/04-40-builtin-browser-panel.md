@@ -11,7 +11,7 @@
   - 拾取后先弹确认卡：元素截图预览 + 目标 / 组件 / 源码 / 关键样式 + 修改意图输入框；
   - 确认发送时截图落盘为临时附件，HTML + computed styles + 用户意图组装 prompt，走现有 `sendPromptTo` 管线。
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
-- **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。**2026-09-17 加固**（收口时序 · 清单 SSOT · 裁图按 tab 分账 · send/tochat 双入口同闸 · 同组单 tab 在录互斥）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md) §8。
+- **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。**2026-09-17 加固**（收口时序 · 清单 SSOT · 裁图按 tab 分账 · send/tochat 双入口同闸 · 同组单 tab 在录互斥）。**2026-09-18 加固**（录制载荷瘦身与 selector 定位精度：模型口径 / 回放口径分离 · `Site:` 行折叠 · `Refs:` 压缩 · 深页兜底全链根因修复 · role/可访问名入产物 · 每步补站点 URL，实测外站 2 步消息 1382 → 420 字符）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md) §8 与 §9。
 - **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
 - **全量权限自绘确认闸与本对话记忆（2026-09-17 新增）**：网页权限在 ask 模式下彻底废除系统原生 MessageBox；全面收拢至自绘确认闸（主窗口 React WebPermissionDialog + 弹出窗 popup.html TS 模态），支持 openExternal / 地理位置 / 通知 / 麦克风与摄像头 / 指针锁定 / 全屏 / 未知权限兜底；SSO 客窗权限自动路由所属会话窗口；提供「允许 / 本对话一律允许 / 拒绝 / 本对话一律拒绝」四键交互，纯内存按「本对话 × 权限类型」记忆。详见独立模块文档 [04-224-builtin-browser-unified-permission-dialog.md](04-224-builtin-browser-unified-permission-dialog.md)。
 - **侧栏导航三态觉醒指示体系与动态感知气泡（2026-09-17 新增）**：右侧栏 Globe 按钮折叠态三态指示 —— 加载中挂 PlanetOrbit 天体引力公转星轨动效、后台存活闲置展示 Mac Dock 同款 4px 居中圆点底点、录制中红点高敏脉冲互斥；悬浮 Tip 升级为结构化卡片（展示加载状态/独立窗口/标签页数 + 活动页标题/URL）。
@@ -42,7 +42,7 @@
 - **弹出/回嵌**：弹出时右侧面板自动收起，回嵌后自动展开；弹出窗按钮顺序与内嵌工具栏对齐；弹出窗新增 DevTools 位置菜单（底部/右侧/独立）。
 - **页内查找**：view 聚焦时 `Ctrl+F` 走主进程拦截，显示页内查找条（输入即查、Enter 下一个、Esc 关闭）。
 - **对话区布局**：消息滚动容器禁用横向滚动条，内容列 `min-w-0` 防止被 panel 推挤出横滚。
-- **下载 / 上传 / 权限 API**：下载默认到 `Downloads/CyberSlots` 并防同名覆盖；上传走 Chromium 原生文件选择器；网页权限在设置中可配置 allow/ask/deny（位置、通知、摄像头/麦克风、指针锁定、全屏、打开外部应用）。
+- **下载 / 上传 / 权限 API**：下载默认到 `Downloads/CyberSlots` 并防同名覆盖；上传走 Chromium 原生文件选择器；网页权限在设置中可配置 allow/ask/deny（位置、通知、摄像头/麦克风、指针锁定、全屏、打开外部应用）。**下载 UI（2026-09-18 补齐）**：工具条下载按钮（进行中进度条 / 终态未读徽标）+ 底部下载抽屉（五态行、取消/暂停/重试/打开/在文件夹中显示），主进程 `downloadStore` 为真源、落盘路径不出主进程；详见 [04-255-builtin-browser-download-panel.md](04-255-builtin-browser-download-panel.md)。
 - **批注单个和批量时，加一个按钮「发送到对话」**：批注卡侧新增第三按钮「发送到对话」（与「发送」「加入清单」并列）。点它不直接发 agent，而是把批注作为魔法贴打进输入框：
   - 批注截图自动作为附件进输入框；
   - 输入框插入 `🔖 页面批注：<指令>` 引用胶囊；
@@ -199,4 +199,16 @@
   - 新增 `src/renderer/src/components/PlanetOrbit.test.tsx`（3/3 PASS）与 `RailButton.test.tsx`（6/6 PASS）；
   - 回归套件 `WebBrowserPanel.popupFocus.test.tsx` 与 `MdLink.test.tsx`（38/38 PASS）全绿；
   - `npm run typecheck`（Node + Web 双配置 + 516 个 hooks-guard 文件 + 906 个 check-reuse 检查）全部零警告零错误通过。
+## 本对话新增 / 完善的内置浏览器能力（下载面板：工具条进度徽标 + 底部下载抽屉，2026-09-18，详见独立模块文档 [04-255-builtin-browser-download-panel.md](04-255-builtin-browser-download-panel.md)）
+
+用户提问「内置浏览器支持下载文件吗？怎么做页面设计」暴露的能力形态：**下载能力早已具备、产品界面完全缺失** —— `ses.on('will-download')` 静默落盘 `Downloads/CyberSlots`，`done` 只写一行日志，用户点下载后界面零反馈。本轮补齐：
+
+- **主进程真源（新增 `src/main/webbrowser/downloadStore.ts`）**：状态机（`progressing/paused/completed/cancelled/interrupted`）+ 环形缓冲（封顶 100，**超限只丢最旧终态，在途不丢**）+ `uniqueTargetPath`（重名加 base36 时间戳，不覆盖）；`will-download` 降级为事件接线，进度按 200ms 节流推明细，**计数变化才 `pushState`**；
+- **路径不出主进程（安全红线）**：渲染层投影剔除 `savePath` / `wcId`，`open` / `reveal` 只传 id 由主进程查表执行，`downloadCmd` 校验会话归属拒跨会话越权，在途记录不可移除；
+- **工具条下载按钮**（错误报告与放大之间）：进行中图标下缘 2px 进度条（总长未知给定宽不确定态，不假装百分比）、终态未读数字徽标（失败转红）；**刻意不随 `hasView` 禁用** —— 页面关掉后仍要能找回文件；
+- **底部下载抽屉 `WebDownloadDrawer`**：**布局行而非浮层**（airspace：原生 view 恒在 HTML 之上，浮层要先藏网页）；五态行（进行中=暂停/取消、已完成=打开/文件夹、中断=重试常显 + 整行红字、取消=重试/移除）；动作未生效就地在行内给红字反馈；打开即拉快照换源 + `markRead` 清徽标；拖高记忆 `cs.webDownloadDrawerHeight`；与调试抽屉叠放时下载在上；
+- **弹出窗同款分工**：只做图标 + 进度条 + 徽标 + 去向轻提示（「下载面板已在主窗「浏览器」面板打开」），抽屉本体住主窗「网页」面板（`webDownloadDrawerToggle` → `webShortcut('downloaddrawer')` 转发，不抢焦点）；
+- **刻意不做**：独立下载页（无内部页协议机制 + ROI 低）、浮层气泡（点开即藏网页）、侧栏第四态（与录制红点互斥契约冲突）、保存位置设置（避免连带手机端设置投影改造）、playwright 侧下载观测（`builtinCdpBridge` 仍未实现 `Browser.setDownloadBehavior` / 下载事件）；
+- **验证**：`downloadStore.test.ts` 13 例 + `WebDownloadDrawer.test.tsx` 8 例全绿；全量 `vitest` 除既有的 `resolveClaude.test` 本机 settings 映射漂移外全绿；`npm run typecheck`（含 `hooks-guard` 540 文件 / `check-reuse` 951 文件）零错误。
+
 [→ 返回总览](../index.md)
