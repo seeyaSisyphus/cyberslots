@@ -110,22 +110,28 @@ const ArchivedCard = memo(function ArchivedCard({
   selectionMode,
   selected,
   onToggleSelect,
+  children,
+  restoreDirection = 'right',
+  swipeKey = session.id,
 }: {
   session: SessionSummary;
   busy: boolean;
-  onOpen: () => void;
-  onRestore: () => void;
+  onOpen?: () => void;
+  onRestore: () => Promise<boolean>;
   onDelete: () => void;
   selectionMode?: boolean;
   selected?: boolean;
   onToggleSelect?: () => void;
+  children?: ReactNode;
+  restoreDirection?: 'left' | 'right';
+  swipeKey?: string;
 }): JSX.Element {
   const t = useT();
   const locale = useI18nStore((s) => s.locale);
-  const zh = locale === 'zh';
+  const direction = restoreDirection === 'right' ? 1 : -1;
   const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
   const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
-  const isOpen = activeSwipeId === session.id;
+  const isOpen = activeSwipeId === swipeKey;
 
   const rootRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
@@ -171,7 +177,7 @@ const ArchivedCard = memo(function ArchivedCard({
     const labelRight = labelRightRef.current;
     if (!track) return;
 
-    track.style.transform = `translateX(${x}px)`;
+    track.style.transform = `translateX(${x * direction}px)`;
     track.style.opacity = String(fade);
 
     // 右滑（x > 0）：露出左侧金色还原区
@@ -258,23 +264,22 @@ const ArchivedCard = memo(function ArchivedCard({
     const w = track.offsetWidth || 280;
     paint(w + 36, 0, fromDeepSwipe ? 'restore' : null);
     timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
-    timers.current.push(window.setTimeout(() => onRestore(), 340));
+    timers.current.push(window.setTimeout(async () => {
+      try {
+        await onRestore();
+      } finally {
+        committingRef.current = false;
+        setCollapsed(false);
+        paint(0);
+      }
+    }, 340));
   };
 
-  /** 执行删除操作（深滑直接贯穿滑出并提交） */
-  const executeDelete = (fromDeepSwipe = false): void => {
+  /** 删除只请求确认；取消时卡片必须仍然可用。 */
+  const executeDelete = (): void => {
     if (busy || committingRef.current || collapsed) return;
-    committingRef.current = true;
-    setActiveSwipeId(null);
-    const root = rootRef.current;
-    const track = trackRef.current;
-    if (!root || !track) return;
-
-    root.classList.add('swipe-settle');
-    const w = track.offsetWidth || 280;
-    paint(-(w + 36), 0, fromDeepSwipe ? 'delete' : null);
-    timers.current.push(window.setTimeout(() => setCollapsed(true), 110));
-    timers.current.push(window.setTimeout(() => onDelete(), 340));
+    closeReveal();
+    onDelete();
   };
 
   const onTouchStart = (e: React.TouchEvent): void => {
@@ -289,14 +294,14 @@ const ArchivedCard = memo(function ArchivedCard({
       root.classList.remove('swipe-settle');
       const m = getComputedStyle(track).transform;
       try {
-        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
+        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41 * direction;
       } catch {
         baseX = 0;
       }
     } else if (isOpen) {
       const m = getComputedStyle(track).transform;
       try {
-        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41;
+        baseX = m === 'none' ? 0 : new DOMMatrixReadOnly(m).m41 * direction;
       } catch {
         baseX = 0;
       }
@@ -319,14 +324,14 @@ const ArchivedCard = memo(function ArchivedCard({
     const g = gesture.current;
     if (!g.samples.length) return;
     const t0 = e.touches[0];
-    const dxRaw = t0.clientX - g.x0;
+    const dxRaw = (t0.clientX - g.x0) * direction;
     const dyRaw = t0.clientY - g.y0;
 
     if (g.locked === null) {
       if (Math.abs(dxRaw) < LOCK_AT && Math.abs(dyRaw) < LOCK_AT) return;
       if (Math.abs(dxRaw) >= LOCK_AT && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.5) {
         g.locked = 'h';
-        if (!isOpen) setActiveSwipeId(session.id);
+        if (!isOpen) setActiveSwipeId(swipeKey);
       } else {
         g.locked = 'v';
         return;
@@ -384,7 +389,7 @@ const ArchivedCard = memo(function ArchivedCard({
       return;
     }
     if (-g.x >= COMMIT_DEEP) {
-      executeDelete(true);
+      executeDelete();
       return;
     }
 
@@ -404,7 +409,7 @@ const ArchivedCard = memo(function ArchivedCard({
         return;
       }
       if (g.x >= REVEAL_THRESHOLD || flickRight) {
-        setActiveSwipeId(session.id);
+        setActiveSwipeId(swipeKey);
         const root = rootRef.current;
         if (root) {
           root.classList.add('swipe-settle');
@@ -433,7 +438,7 @@ const ArchivedCard = memo(function ArchivedCard({
         return;
       }
       if (-g.x >= REVEAL_THRESHOLD || flickLeft) {
-        setActiveSwipeId(session.id);
+        setActiveSwipeId(swipeKey);
         const root = rootRef.current;
         if (root) {
           root.classList.add('swipe-settle');
@@ -463,22 +468,23 @@ const ArchivedCard = memo(function ArchivedCard({
           onTouchCancel={() => { if (gesture.current.locked === 'h') closeReveal(); }}
         onClickCapture={(e) => {
           const target = e.target as HTMLElement;
-          if (target?.closest?.('button[aria-label]')) return;
-          if (Date.now() - lastSwipeAt.current < 320) {
+          if (target?.closest?.('.swipe-hint button')) return;
+          if (isOpen || Date.now() - lastSwipeAt.current < 320) {
             e.preventDefault();
             e.stopPropagation();
+            if (isOpen) closeReveal();
           }
         }}
       >
         {/* 左侧背景动作区：右滑露出「还原」 */}
         <div
           ref={hintLeftRef}
-          className={`swipe-hint absolute inset-0 flex items-center justify-start pl-[16px] ${
+          className={`swipe-hint absolute inset-0 flex items-center ${direction === 1 ? 'justify-start pl-[16px]' : 'justify-end pr-[16px]'} ${
             isOpen ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           style={{
             opacity: 0,
-            background: 'linear-gradient(270deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)',
+            background: `linear-gradient(${direction === 1 ? 270 : 90}deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)`,
           }}
         >
           <button
@@ -487,7 +493,7 @@ const ArchivedCard = memo(function ArchivedCard({
             onClick={(e) => {
               e.stopPropagation();
               closeReveal();
-              onRestore();
+              if (!busy) void onRestore();
             }}
             className="flex flex-col items-center gap-1 active:scale-95 transition-transform"
             aria-label={t('archivedRestore')}
@@ -518,12 +524,12 @@ const ArchivedCard = memo(function ArchivedCard({
         {/* 右侧背景动作区：左滑露出「删除」 */}
         <div
           ref={hintRightRef}
-          className={`swipe-hint absolute inset-0 flex items-center justify-end pr-[16px] ${
+          className={`swipe-hint absolute inset-0 flex items-center ${direction === 1 ? 'justify-end pr-[16px]' : 'justify-start pl-[16px]'} ${
             isOpen ? 'pointer-events-auto' : 'pointer-events-none'
           }`}
           style={{
             opacity: 0,
-            background: 'linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--err) 14%, transparent) 100%)',
+            background: `linear-gradient(${direction === 1 ? 90 : 270}deg, transparent 20%, color-mix(in srgb, var(--err) 14%, transparent) 100%)`,
           }}
         >
           <button
@@ -532,7 +538,7 @@ const ArchivedCard = memo(function ArchivedCard({
             onClick={(e) => {
               e.stopPropagation();
               closeReveal();
-              onDelete();
+              if (!busy) onDelete();
             }}
             className="flex flex-col items-center gap-1 active:scale-95 transition-transform"
             aria-label={t('archivedDelete')}
@@ -566,6 +572,7 @@ const ArchivedCard = memo(function ArchivedCard({
           className="swipe-track relative"
           style={{ transform: 'translateX(0px)', opacity: 1 }}
         >
+          {children ?? (
           <div
             role="button"
             tabIndex={0}
@@ -583,7 +590,7 @@ const ArchivedCard = memo(function ArchivedCard({
                 closeReveal();
                 return;
               }
-              onOpen();
+              onOpen?.();
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
@@ -591,7 +598,7 @@ const ArchivedCard = memo(function ArchivedCard({
                 if (selectionMode) {
                   onToggleSelect?.();
                 } else {
-                  onOpen();
+                  onOpen?.();
                 }
               }
             }}
@@ -649,6 +656,7 @@ const ArchivedCard = memo(function ArchivedCard({
               {timeAgo(session.updatedAt, locale)}
             </span>
           </div>
+          )}
         </div>
       </div>
     </div>
@@ -673,7 +681,7 @@ function GroupSessionList({
   /** 全局互斥在途（批量删除/批量还原）：锁死卡片滑动区的还原与删除入口。 */
   locked?: boolean;
   onOpen: (id: string) => void;
-  onRestore: (id: string) => void;
+  onRestore: (id: string) => Promise<boolean>;
   onDelete: (s: SessionSummary) => void;
   selectionMode?: boolean;
   selectedIds?: Set<string>;
@@ -1081,12 +1089,15 @@ export default function ArchivePage(): JSX.Element {
     setRefreshing(false);
   };
 
-  const handleRestore = async (id: string): Promise<void> => {
-    if (busyId || deleteRunningRef.current) return;
-    haptics.impact('light');
+  const handleRestore = async (id: string): Promise<boolean> => {
+    if (locked) return false;
+    haptics.impact('medium');
     setBusyId(id);
-    await restoreArchivedSession(id);
-    setBusyId(null);
+    try {
+      return await restoreArchivedSession(id);
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleDelete = async (): Promise<void> => {
@@ -1549,7 +1560,7 @@ export default function ArchivePage(): JSX.Element {
                         haptics.impact('light');
                         location.hash = `#session/${id}?archive=1`;
                       }}
-                      onRestore={(id) => void handleRestore(id)}
+                      onRestore={handleRestore}
                       onDelete={(s) => {
                         haptics.impact('light');
                         setConfirmTarget(s);
@@ -1574,7 +1585,7 @@ export default function ArchivePage(): JSX.Element {
                   haptics.impact('light');
                   location.hash = `#session/${s.id}?archive=1`;
                 }}
-                onRestore={() => void handleRestore(s.id)}
+                onRestore={() => handleRestore(s.id)}
                 onDelete={() => {
                   haptics.impact('light');
                   setConfirmTarget(s);
@@ -1598,6 +1609,23 @@ export default function ArchivePage(): JSX.Element {
         open={searchOpen}
         onClose={() => setSearchOpen(false)}
         archivedOnly
+        renderSession={(session, children) => (
+          <ArchivedCard
+            key={session.id}
+            session={session}
+            swipeKey={`archive-search:${session.id}`}
+            restoreDirection="left"
+            busy={locked || confirmTarget !== null}
+            onRestore={() => handleRestore(session.id)}
+            onDelete={() => {
+              if (locked) return;
+              haptics.impact('medium');
+              setConfirmTarget(session);
+            }}
+          >
+            {children}
+          </ArchivedCard>
+        )}
         onSelectSession={(id, msgId) => {
           if (msgId) {
             useRemoteStore.getState().setSearchHighlight({

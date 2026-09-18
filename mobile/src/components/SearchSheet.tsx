@@ -9,8 +9,10 @@
  * 5. 全流程无缝键盘与手势支持：软键盘自动避让，返回键（useBackIntercept）安全收起，轻量触觉反馈。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   Clock,
   FileText,
   FolderGit2,
@@ -53,12 +55,14 @@ export function SearchSheet({
   onClose,
   onSelectSession,
   archivedOnly = false,
+  renderSession,
 }: {
   open: boolean;
   onClose: () => void;
   onSelectSession: (sessionId: string, messageId?: string) => void;
   /** 归档页专用：搜索范围与本地降级/最近列表都使用已归档会话投影。 */
   archivedOnly?: boolean;
+  renderSession?: (session: SessionSummary, content: ReactNode) => ReactNode;
 }) {
   const t = useT();
   const visibleSessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
@@ -70,6 +74,8 @@ export function SearchSheet({
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [rawHits, setRawHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
+  // 折叠的会话分组：一个会话命中太多条时点标题收起，命中数角标保持可见
+  const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
 
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceTimer = useRef<number | null>(null);
@@ -87,6 +93,7 @@ export function SearchSheet({
       setRawHits([]);
       setSearching(false);
       setFilterMode('all');
+      setCollapsedGroups(new Set());
     }
   }, [open]);
 
@@ -136,6 +143,8 @@ export function SearchSheet({
   );
 
   const handleInputChange = (val: string): void => {
+    // 搜索词（trim 后）变化即清空折叠态：新结果集不继承旧分组折叠，避免命中行被凭空隐藏
+    if (val.trim() !== query.trim()) setCollapsedGroups(new Set());
     setQuery(val);
     doSearch(val);
   };
@@ -157,6 +166,7 @@ export function SearchSheet({
 
     for (const hit of rawHits) {
       const sess = sessionMap.get(hit.sessionId);
+      if (archivedOnly && !sess) continue;
 
       if (!groupMap.has(hit.sessionId)) {
         groupMap.set(hit.sessionId, {
@@ -188,12 +198,12 @@ export function SearchSheet({
     return {
       groups: filtered,
       counts: {
-        all: rawHits.length,
+        all: titleCount + messageCount,
         titles: titleCount,
         messages: messageCount,
       },
     };
-  }, [rawHits, sessionMap, filterMode]);
+  }, [rawHits, sessionMap, filterMode, archivedOnly]);
 
   // 最近活跃对话（空搜索态展示）。家族时间戳：分支活动把整棵树浮上来
   //（与 HomePage 默认排序同口径），父级自身时间保持真实。排序期由客户端
@@ -209,6 +219,19 @@ export function SearchSheet({
     haptics.impact('light');
     onSelectSession(sessionId, messageId);
     onClose();
+  };
+
+  // 分组头部专用：点击只折叠/展开，不再跳转会话（按用户「点击标题折叠」需求的取舍——
+  // 折叠态下头部已无其它可点区域，保留跳转会产生「点标题到底跳还是折叠」的歧义）；
+  // 展开后点任意命中行仍经 handlePick 直达对应消息，行为不变。
+  const toggleGroupCollapsed = (sessionId: string): void => {
+    haptics.impact('light');
+    setCollapsedGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(sessionId)) next.delete(sessionId);
+      else next.add(sessionId);
+      return next;
+    });
   };
 
   return (
@@ -243,6 +266,7 @@ export function SearchSheet({
               onClick={() => {
                 setQuery('');
                 setRawHits([]);
+                setCollapsedGroups(new Set());
                 inputRef.current?.focus();
               }}
               className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-ink/10 text-ink-soft active:scale-90"
@@ -331,7 +355,12 @@ export function SearchSheet({
       </div>
 
       {/* ── 内容列表区（去嵌套框，纯净呼吸） ── */}
-      <div className="scroll-quiet min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-8 pt-1">
+      <div
+        className="scroll-quiet min-h-0 flex-1 space-y-2.5 overflow-y-auto px-4 pb-8 pt-1"
+        onScroll={() => {
+          if (archivedOnly) useRemoteStore.getState().setActiveSwipeId(null);
+        }}
+      >
         {/* 1. 空输入状态：最近活跃会话 */}
         {!query.trim() && (
           <div className="space-y-2 pt-1">
@@ -407,19 +436,37 @@ export function SearchSheet({
               const title = sess?.title || group.titleHit?.snippet || 'Untitled';
               const engine = sess?.engine || 'codex';
 
-              const firstContentHit = filterMode !== 'titles' ? group.contentHits[0] : undefined;
+              // 只有折叠真能收起正文命中行时才给头部折叠语义；否则（典型是仅标题命中）
+              // 头部回归最自然的「点标题进对话」，与「标题匹配」行同语义。
+              const foldable = filterMode !== 'titles' && group.contentHits.length > 0;
+              const collapsed = foldable && collapsedGroups.has(group.sessionId);
 
-              return (
+              const content = (
                 <div
                   key={group.sessionId}
                   className="rounded-2xl bg-bg-panel/70 p-3.5 space-y-2 transition"
                 >
-                  {/* 会话头：有正文命中时也携带首个命中消息，点击聚合卡头同样能直达对应消息，而不是只打开会话末尾。 */}
-                  <div
-                    onClick={() => handlePick(group.sessionId, firstContentHit?.messageId)}
-                    className="flex cursor-pointer items-center justify-between active:opacity-70"
+                  {/* 会话头：可折叠分组点击折叠/展开命中列表（折叠态仍展示「N 处匹配」角标）；
+                      不可折叠分组（折叠收不起任何正文行）恢复「点标题进对话」的既有语义。
+                      展开后点任意命中行依旧直达对应消息。 */}
+                  <button
+                    type="button"
+                    onClick={() => (foldable ? toggleGroupCollapsed(group.sessionId) : handlePick(group.sessionId))}
+                    aria-expanded={foldable ? !collapsed : undefined}
+                    aria-label={
+                      foldable
+                        ? `${title}：${collapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`
+                        : `${title}：${t('searchGroupOpen')}`
+                    }
+                    className="flex w-full items-center justify-between text-left active:opacity-70"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2">
+                      {foldable &&
+                        (collapsed ? (
+                          <ChevronRight size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
+                        ) : (
+                          <ChevronDown size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
+                        ))}
                       <EngineIcon engine={engine} size={14} className="shrink-0 self-center text-ink-faint" />
                       <span className="min-w-0 flex-1 truncate text-[13px] font-semibold text-ink">
                         <HighlightText text={title} query={query} />
@@ -436,65 +483,72 @@ export function SearchSheet({
                         {group.totalMatches} {t('searchMatchesCount')}
                       </span>
                     </div>
-                  </div>
+                  </button>
 
-                  {/* 命中详情条目 */}
-                  <div className="space-y-1.5 pt-0.5">
-                    {/* 标题匹配 */}
-                    {filterMode !== 'messages' && group.titleHit && (
-                      <button
-                        type="button"
-                        onClick={() => handlePick(group.sessionId)}
-                        className="flex w-full items-center justify-between rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
-                      >
-                        <div className="flex min-w-0 flex-1 items-center gap-2">
-                          <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
-                            {t('searchTitleMatch')}
-                          </span>
-                          <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
-                            <HighlightText text={title} query={query} />
-                          </span>
-                        </div>
-                      </button>
-                    )}
+                  {/* 命中详情条目：折叠时整块不渲染（标题命中行 + 正文命中行） */}
+                  {!collapsed && (
+                    <div className="space-y-1.5 pt-0.5">
+                      {/* 标题匹配 */}
+                      {filterMode !== 'messages' && group.titleHit && (
+                        <button
+                          type="button"
+                          onClick={() => handlePick(group.sessionId)}
+                          className="flex w-full items-center justify-between rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            <span className="shrink-0 rounded-md bg-accent/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                              {t('searchTitleMatch')}
+                            </span>
+                            <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
+                              <HighlightText text={title} query={query} />
+                            </span>
+                          </div>
+                        </button>
+                      )}
 
-                    {/* 正文消息命中 */}
-                    {filterMode !== 'titles' &&
-                      group.contentHits.map((hit, idx) => {
-                        const isUser = hit.msgKind === 'user';
+                      {/* 正文消息命中 */}
+                      {filterMode !== 'titles' &&
+                        group.contentHits.map((hit, idx) => {
+                          const isUser = hit.msgKind === 'user';
 
-                        return (
-                          <button
-                            key={`${group.sessionId}-${hit.messageId || idx}`}
-                            type="button"
-                            onClick={() => handlePick(group.sessionId, hit.messageId)}
-                            className="flex w-full flex-col gap-1 rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
-                          >
-                            <div className="flex items-center justify-between">
-                              <span
-                                className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                                  isUser
-                                    ? 'bg-accent/15 text-accent'
-                                    : 'bg-bg-panel text-ink-soft'
-                                }`}
-                              >
-                                {isUser ? (
-                                  <User size={10} className="self-center" />
-                                ) : (
-                                  <Sparkles size={10} className="self-center" />
-                                )}
-                                <span>{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
-                              </span>
-                            </div>
+                          return (
+                            <button
+                              key={`${group.sessionId}-${hit.messageId || idx}`}
+                              type="button"
+                              onClick={() => handlePick(group.sessionId, hit.messageId)}
+                              className="flex w-full flex-col gap-1 rounded-xl bg-bg/80 px-2.5 py-2 text-left transition active:scale-[0.99]"
+                            >
+                              <div className="flex items-center justify-between">
+                                <span
+                                  className={`flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                                    isUser
+                                      ? 'bg-accent/15 text-accent'
+                                      : 'bg-bg-panel text-ink-soft'
+                                  }`}
+                                >
+                                  {isUser ? (
+                                    <User size={10} className="self-center" />
+                                  ) : (
+                                    <Sparkles size={10} className="self-center" />
+                                  )}
+                                  <span>{isUser ? t('searchSenderUser') : t('searchSenderAssistant')}</span>
+                                </span>
+                              </div>
 
-                            <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
-                              <HighlightText text={hit.snippet} query={query} />
-                            </div>
-                          </button>
-                        );
-                      })}
-                  </div>
+                              <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
+                                <HighlightText text={hit.snippet} query={query} />
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                  )}
                 </div>
+              );
+              return (
+                <Fragment key={group.sessionId}>
+                  {archivedOnly && sess && renderSession ? renderSession(sess, content) : content}
+                </Fragment>
               );
             })}
           </div>
