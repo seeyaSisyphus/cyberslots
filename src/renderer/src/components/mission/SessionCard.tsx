@@ -122,7 +122,8 @@ const STATUS_STYLE: Record<string, { dot: string; text: string }> = {
   interrupted: { dot: 'bg-warn', text: 'text-warn' },
   error: { dot: 'bg-err', text: 'text-err' },
   idle: { dot: 'bg-ok', text: 'text-ok' },
-  closed: { dot: 'bg-ink-faint', text: 'text-ink-faint' },
+  // 已完成徽章不区分空闲与关闭态，避免引擎生命周期造成同文案异色。
+  closed: { dot: 'bg-ok', text: 'text-ok' },
 };
 
 // -------------------------------------------------------------- sub-bits
