@@ -4,7 +4,8 @@
  * 1. 挂载与空查询状态：展示最近活跃会话；
  * 2. 搜索与聚合：多条匹配项正确按会话聚合，消除会话重复刷屏；
  * 3. 键盘交互：ArrowDown 移动光标，Enter 触发跳转到对应会话与消息；
- * 4. 分类筛选：Tab 或点击可在全部/仅标题/仅消息间切换。
+ * 4. 分类筛选：Tab 或点击可在全部/仅标题/仅消息间切换；
+ * 5. 分组折叠：标题头部可折叠该会话命中列表，键盘序列同步收缩（见文末 describe）。
  */
 
 import { act } from 'react';
@@ -89,6 +90,16 @@ beforeEach(() => {
           { sessionId: 's-2', kind: 'content', messageId: 'm-3', snippet: '在侧栏中支持搜索快捷键', msgKind: 'text' },
         ];
       }
+      if (query === '快捷键') {
+        return [
+          { sessionId: 's-2', kind: 'content', messageId: 'm-3', snippet: '在侧栏中支持搜索快捷键', msgKind: 'text' },
+          { sessionId: 's-2', kind: 'content', messageId: 'm-4', snippet: '快捷键可在输入框内触发', msgKind: 'text' },
+          { sessionId: 's-2', kind: 'content', messageId: 'm-5', snippet: '快捷键提示面板悬停可见', msgKind: 'text' },
+        ];
+      }
+      if (query === '标题') {
+        return [{ sessionId: 's-1', kind: 'title', snippet: '优化搜索组件样式' }];
+      }
       return [];
     }),
   } as unknown as typeof window.cyberslots;
@@ -148,8 +159,8 @@ describe('GlobalSearchDialog', () => {
       await vi.advanceTimersByTimeAsync(300);
     });
 
-    // 点击第 1 项（s-1 的第一个消息内容匹配 m-1）
-    const hitBtn = container.querySelector('[data-hit-index="1"]') as HTMLButtonElement;
+    // 分组头部（0）与标题命中（1）之后，s-1 的第一条正文匹配 m-1 落在索引 2
+    const hitBtn = container.querySelector('[data-hit-index="2"]') as HTMLButtonElement;
     expect(hitBtn).not.toBeNull();
     await act(async () => {
       hitBtn.click();
@@ -228,5 +239,294 @@ describe('GlobalSearchDialog', () => {
     expect(input.value).toBe('');
     expect(container.querySelector('button[aria-label="清空"]')).toBeNull();
     expect(container.querySelector('button[aria-label="退出"]')).not.toBeNull();
+  });
+});
+
+/**
+ * 分组折叠契约：
+ * 1. 命中分组默认展开，点击标题头部折叠/展开，角标在折叠态仍可见；
+ * 2. 分组头部恒为该分组首个可导航项，折叠后只保留头部；
+ * 3. Enter 落在分组头部时只切换折叠，不导航、不关弹窗；
+ * 4. 折叠分组内的命中不参与键盘序列，搜索词变化时折叠态清空。
+ */
+describe('GlobalSearchDialog group collapse', () => {
+  async function setupSearch(query = '搜索'): Promise<{
+    container: HTMLDivElement;
+    input: HTMLInputElement;
+    onClose: ReturnType<typeof vi.fn>;
+    pressKey: (key: string) => Promise<void>;
+  }> {
+    const onClose = vi.fn();
+    const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
+    const input = container.querySelector('input')!;
+    await act(async () => {
+      typeInput(input, query);
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    const pressKey = async (key: string): Promise<void> => {
+      await act(async () => {
+        input.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true }));
+      });
+    };
+    return { container, input, onClose, pressKey };
+  }
+
+  function headerAt(container: HTMLElement, index: number): HTMLButtonElement {
+    const el = container.querySelector(`[data-hit-index="${index}"]`);
+    expect(el).not.toBeNull();
+    return el as HTMLButtonElement;
+  }
+
+  /** 当前被游标选中的条目索引（默认落点 / 用户移动后的落点断言） */
+  function selectedIndex(container: HTMLElement): number | null {
+    const els = Array.from(container.querySelectorAll<HTMLElement>('[data-hit-index]'));
+    const hit = els.find((el) => /(^|\s)bg-bg-hover(\s|$)/.test(el.className));
+    return hit ? Number(hit.getAttribute('data-hit-index')) : null;
+  }
+
+  it('expands hits by default and toggles a session group on header click', async () => {
+    const { container } = await setupSearch();
+
+    // 默认展开：s-1 的标题命中标签与正文命中行都可见
+    expect(container.textContent).toContain('标题匹配');
+    expect(container.textContent).toContain('搜索结果需要按会话聚合呈现');
+    const header = headerAt(container, 0);
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+    // 头部 aria-label 保留会话标题上下文，读屏不丢所属会话
+    expect(header.getAttribute('aria-label')).toContain('优化搜索组件样式');
+    expect(header.getAttribute('aria-label')).toContain('折叠此会话的匹配');
+
+    // 折叠：命中行整段隐藏，头部角标仍显示匹配数
+    await act(async () => {
+      header.click();
+    });
+    expect(header.getAttribute('aria-expanded')).toBe('false');
+    expect(header.getAttribute('aria-label')).toContain('展开此会话的匹配');
+    expect(container.textContent).not.toContain('标题匹配');
+    expect(container.textContent).not.toContain('搜索结果需要按会话聚合呈现');
+    expect(container.textContent).not.toContain('AI 回复：已完成搜索框重构');
+    expect(header.textContent).toContain('3 处匹配');
+    // 其它会话分组不受影响
+    expect(container.textContent).toContain('在侧栏中支持搜索快捷键');
+
+    // 再次点击恢复展开
+    await act(async () => {
+      header.click();
+    });
+    expect(header.getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('搜索结果需要按会话聚合呈现');
+  });
+
+  it('lands keyboard cursor on group headers and toggles with Enter without navigating', async () => {
+    const { container, pressKey, onClose } = await setupSearch();
+    const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
+
+    // ↓/↑ 都能落到分组头部：1（标题命中）向上回到 0（group s-1）
+    // 默认落点在首条命中（1）：↑ 回到分组头部 0，说明游标能落到头部项
+    expect(selectedIndex(container)).toBe(1);
+    await pressKey('ArrowUp');
+    expect(selectedIndex(container)).toBe(0);
+    await pressKey('Enter');
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('false');
+    await pressKey('Enter');
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('true');
+
+    // 继续 ↓ 穿过 s-1 的命中行，落到 s-2 分组头部（索引 4）
+    for (let i = 0; i < 4; i++) await pressKey('ArrowDown');
+    const s2Header = headerAt(container, 4);
+    expect(s2Header.getAttribute('aria-expanded')).toBe('true');
+
+    await pressKey('Enter');
+    expect(s2Header.getAttribute('aria-expanded')).toBe('false');
+    expect(container.textContent).not.toContain('在侧栏中支持搜索快捷键');
+    expect(s2Header.textContent).toContain('1 处匹配');
+    // Enter 只切换折叠：不选会话、不关弹窗、不写搜索高亮
+    expect(selectSession).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(useChatStore.getState().searchHighlight).toBeNull();
+    selectSession.mockRestore();
+  });
+
+  it('removes collapsed group hits from the keyboard sequence', async () => {
+    const { container, pressKey } = await setupSearch();
+
+    // 折叠 s-1：可导航序列收缩为 0=group s-1、1=group s-2、2=m-3
+    await act(async () => {
+      headerAt(container, 0).click();
+    });
+    expect(container.textContent).not.toContain('搜索结果需要按会话聚合呈现');
+    expect(container.querySelectorAll('[data-hit-index]')).toHaveLength(3);
+    expect(headerAt(container, 1).getAttribute('aria-expanded')).toBe('true');
+    expect(headerAt(container, 2).textContent).toContain('在侧栏中支持搜索快捷键');
+
+    // ↓ 从 s-1 头部落到 s-2 头部，Enter 直接折叠 s-2：游标完全跳过被隐藏的条目
+    await pressKey('ArrowDown');
+    await pressKey('Enter');
+    expect(headerAt(container, 1).getAttribute('aria-expanded')).toBe('false');
+    expect(container.querySelectorAll('[data-hit-index]')).toHaveLength(2);
+    expect(container.textContent).not.toContain('在侧栏中支持搜索快捷键');
+  });
+
+  it('clears collapse state when the search term changes', async () => {
+    const { container, input } = await setupSearch();
+
+    await act(async () => {
+      headerAt(container, 0).click();
+    });
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('false');
+
+    // 换成无结果搜索词再换回来：折叠态随搜索词变化清空，重新默认展开
+    await act(async () => {
+      typeInput(input, '搜索框');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    await act(async () => {
+      typeInput(input, '搜索');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('true');
+    expect(container.textContent).toContain('搜索结果需要按会话聚合呈现');
+  });
+
+  it('opens the first real hit with Enter by defaulting the cursor there', async () => {
+    const { container, pressKey, onClose } = await setupSearch();
+    const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
+
+    // 输入 → 结果到达：游标默认落在首个非分组项（s-1 标题命中），而非分组头部
+    expect(selectedIndex(container)).toBe(1);
+    expect(headerAt(container, 1).textContent).toContain('标题匹配');
+
+    await pressKey('Enter');
+
+    // 回车直达会话（旧版行为），而不是折叠首个分组
+    expect(selectSession).toHaveBeenCalledWith('s-1');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('true');
+    expect(useChatStore.getState().searchHighlight).toBeNull();
+    selectSession.mockRestore();
+  });
+
+  it('keeps a user-moved cursor across a same-term result refresh', async () => {
+    const { container, input, pressKey, onClose } = await setupSearch();
+    const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
+
+    // 结果到达后游标在 1，用户主动 ↓ 到 2（第二条命中）
+    expect(selectedIndex(container)).toBe(1);
+    await pressKey('ArrowDown');
+    expect(selectedIndex(container)).toBe(2);
+
+    // 同词重搜（尾部空格 trim 后词不变）：结果刷新不得把游标纠回默认落点
+    await act(async () => {
+      typeInput(input, '搜索 ');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(selectedIndex(container)).toBe(2);
+
+    // 回车仍直达用户选中的命中（m-1 正文）
+    await pressKey('Enter');
+    expect(selectSession).toHaveBeenCalledWith('s-1');
+    expect(useChatStore.getState().searchHighlight?.messageId).toBe('m-1');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    selectSession.mockRestore();
+  });
+
+  it('still auto-lands on the first hit when arrows move during searching', async () => {
+    const { container, input, pressKey } = await setupSearch();
+    expect(selectedIndex(container)).toBe(1);
+
+    // 输入新关键词后停在检索窗口内：结果区显示 spinner，DOM 仍是旧列表
+    await act(async () => {
+      typeInput(input, '快捷键');
+    });
+    expect(container.textContent).toContain('正在全量检索');
+    await pressKey('ArrowDown');
+    await pressKey('ArrowDown');
+
+    // 新结果到达（s-2 一个分组头 + 三条命中）：仍应落到首条命中索引 1，
+    // 而不是停在检索窗内移动到的 2；消费掉落点标记会让此处断言失败
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(selectedIndex(container)).toBe(1);
+    expect(container.textContent).toContain('快捷键可在输入框内触发');
+  });
+
+  it('keeps the user-clicked header when the auto-landing flag is still armed', async () => {
+    const { container, pressKey } = await setupSearch();
+
+    // 折叠全部分组：可导航序列只剩两个分组头部
+    await act(async () => {
+      headerAt(container, 0).click();
+    });
+    await act(async () => {
+      headerAt(container, 1).click();
+    });
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('false');
+    expect(headerAt(container, 1).getAttribute('aria-expanded')).toBe('false');
+
+    // Tab 两次切到「仅消息」重新武装落点标记：两个分组仍为折叠态，
+    // findIndex(非分组) < 0 → 落点 effect 早退，标记保持 armed
+    await pressKey('Tab');
+    await pressKey('Tab');
+    expect(container.querySelectorAll('[data-hit-index]')).toHaveLength(2);
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('false');
+
+    // 用户点击头部展开：必须停在用户点的头部上，不能被 armed 的落点抢到正文命中
+    await act(async () => {
+      headerAt(container, 0).click();
+    });
+    expect(headerAt(container, 0).getAttribute('aria-expanded')).toBe('true');
+    expect(headerAt(container, 1).textContent).toContain('搜索结果需要按会话聚合呈现');
+    expect(selectedIndex(container)).toBe(0);
+  });
+
+  it('opens a title-only group from its header instead of collapsing (keyboard)', async () => {
+    const { container, pressKey, onClose } = await setupSearch('标题');
+    const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
+
+    // 只有标题命中的分组不可折叠：头部无展开态属性，文案是打开对话
+    const header = headerAt(container, 0);
+    expect(header.hasAttribute('aria-expanded')).toBe(false);
+    expect(header.getAttribute('aria-label')).toContain('优化搜索组件样式');
+    expect(header.getAttribute('aria-label')).toContain('打开对话');
+
+    // 默认落点仍是标题命中行（1），↑ 走到头部后 Enter 直接打开会话
+    expect(selectedIndex(container)).toBe(1);
+    await pressKey('ArrowUp');
+    expect(selectedIndex(container)).toBe(0);
+    await pressKey('Enter');
+
+    expect(selectSession).toHaveBeenCalledWith('s-1');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    // 恒展开：头部未被折叠，标题命中行仍在
+    expect(header.hasAttribute('aria-expanded')).toBe(false);
+    expect(headerAt(container, 1).textContent).toContain('标题匹配');
+    selectSession.mockRestore();
+  });
+
+  it('opens a title-only group from its header instead of collapsing (click)', async () => {
+    const { container, onClose } = await setupSearch('标题');
+    const selectSession = vi.spyOn(useChatStore.getState(), 'selectSession');
+
+    await act(async () => {
+      headerAt(container, 0).click();
+    });
+
+    expect(selectSession).toHaveBeenCalledWith('s-1');
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(headerAt(container, 0).hasAttribute('aria-expanded')).toBe(false);
+    expect(headerAt(container, 1).textContent).toContain('标题匹配');
+    selectSession.mockRestore();
+  });
+
+  it('marks every group non-foldable under the titles-only filter', async () => {
+    const { container, pressKey } = await setupSearch();
+
+    await pressKey('Tab');
+
+    // 仅标题过滤下没有可收起的正文命中行：唯一分组头部即打开对话，无折叠态
+    expect(container.querySelectorAll('[data-hit-index]')).toHaveLength(2);
+    expect(headerAt(container, 0).hasAttribute('aria-expanded')).toBe(false);
+    expect(headerAt(container, 0).getAttribute('aria-label')).toContain('打开对话');
   });
 });

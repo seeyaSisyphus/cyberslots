@@ -12,6 +12,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ChevronDown,
+  ChevronRight,
   CircleX,
   Clock,
   CornerDownLeft,
@@ -55,10 +57,67 @@ interface SelectableHitItem {
   key: string;
   sessionId: string;
   messageId?: string;
-  kind: 'title' | 'content';
+  kind: 'title' | 'content' | 'group';
   snippet: string;
   msgKind?: string;
   meta: SessionMeta;
+}
+
+/**
+ * 分组是否真的可折叠：只有能收起至少一条正文命中行时，头部才值得做折叠开关；
+ * 仅标题命中（或「仅标题」过滤）的分组头部应保持「打开对话」语义。
+ */
+function isGroupFoldable(group: AggregatedSessionGroup, filterMode: FilterMode): boolean {
+  return filterMode !== 'titles' && group.contentHits.length > 0;
+}
+
+/**
+ * 构建搜索结果的可导航项序列（纯函数）：
+ * 每个分组头部恒为该分组首个可导航项；折叠分组只贡献头部本身，
+ * 标题/正文命中一律不进序列，保证键盘游标永不落到不可见条目上。
+ */
+function buildGroupedSelectableItems(
+  groups: AggregatedSessionGroup[],
+  filterMode: FilterMode,
+  collapsed: ReadonlySet<string>,
+): SelectableHitItem[] {
+  const items: SelectableHitItem[] = [];
+  for (const g of groups) {
+    items.push({
+      key: `group-${g.sessionId}`,
+      sessionId: g.sessionId,
+      kind: 'group',
+      snippet: g.meta.title,
+      meta: g.meta,
+    });
+    // 不可折叠的分组恒展开：陈旧折叠 id 不生效，保证渲染与导航序列一致
+    if (collapsed.has(g.sessionId) && isGroupFoldable(g, filterMode)) continue;
+
+    if (filterMode !== 'messages' && g.titleHit) {
+      items.push({
+        key: `title-${g.sessionId}`,
+        sessionId: g.sessionId,
+        kind: 'title',
+        snippet: g.meta.title,
+        meta: g.meta,
+      });
+    }
+    if (filterMode !== 'titles') {
+      for (let i = 0; i < g.contentHits.length; i++) {
+        const hit = g.contentHits[i]!;
+        items.push({
+          key: `content-${g.sessionId}-${hit.messageId ?? i}`,
+          sessionId: g.sessionId,
+          messageId: hit.messageId,
+          kind: 'content',
+          snippet: hit.snippet,
+          msgKind: hit.msgKind,
+          meta: g.meta,
+        });
+      }
+    }
+  }
+  return items;
 }
 
 export default function GlobalSearchDialog({
@@ -71,14 +130,21 @@ export default function GlobalSearchDialog({
   const t = useT();
   const sessions = useChatStore((s) => s.sessions);
   const [query, setQuery] = useState('');
+  // trim 后的搜索词：折叠态与游标归零都以此为变化边界，避免尾部空格误清状态
+  const normalizedQuery = query.trim();
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [rawHits, setRawHits] = useState<SearchHit[]>([]);
   const [searching, setSearching] = useState(false);
   const [cursor, setCursor] = useState(0);
+  // 折叠态按 sessionId 记录：折叠的分组只保留头部，命中行整段隐藏
+  const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set<string>());
   const inputRef = useRef<HTMLInputElement>(null);
   const debounceTimer = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
+  // 自动落点标记：搜索词/过滤变化后把游标交给首条真实命中（分组头部只保留为可导航项），
+  // 用户一旦主动移动游标（↑/↓ / hover / 点击头部）即清除，绝不和用户抢游标
+  const autoCursorRef = useRef(true);
 
   // 弹窗打开时重置并自动聚焦
   useEffect(() => {
@@ -91,6 +157,7 @@ export default function GlobalSearchDialog({
       setRawHits([]);
       setSearching(false);
       setCursor(0);
+      setCollapsedGroups(new Set<string>());
     }
   }, [open]);
 
@@ -182,9 +249,16 @@ export default function GlobalSearchDialog({
       .slice(0, 5);
   }, [sessions]);
 
+  // 按 sessionId 查「可折叠」：渲染头部与键盘 Enter 共用同一判定（纯函数单一真源）
+  const foldableBySession = useMemo(() => {
+    const map = new Map<string, boolean>();
+    for (const g of groups) map.set(g.sessionId, isGroupFoldable(g, filterMode));
+    return map;
+  }, [groups, filterMode]);
+
   // 构建当前可供键盘导航的项目列表
   const selectableItems = useMemo<SelectableHitItem[]>(() => {
-    if (!query.trim()) {
+    if (!normalizedQuery) {
       // 空搜索态：展示最近活跃会话
       return recentSessions.map((meta) => ({
         key: `recent-${meta.id}`,
@@ -194,40 +268,34 @@ export default function GlobalSearchDialog({
         meta,
       }));
     }
+    return buildGroupedSelectableItems(groups, filterMode, collapsedGroups);
+  }, [normalizedQuery, recentSessions, groups, filterMode, collapsedGroups]);
 
-    const items: SelectableHitItem[] = [];
-    for (const g of groups) {
-      if (filterMode !== 'messages' && g.titleHit) {
-        items.push({
-          key: `title-${g.sessionId}`,
-          sessionId: g.sessionId,
-          kind: 'title',
-          snippet: g.meta.title,
-          meta: g.meta,
-        });
-      }
-      if (filterMode !== 'titles') {
-        for (let i = 0; i < g.contentHits.length; i++) {
-          const hit = g.contentHits[i]!;
-          items.push({
-            key: `content-${g.sessionId}-${hit.messageId ?? i}`,
-            sessionId: g.sessionId,
-            messageId: hit.messageId,
-            kind: 'content',
-            snippet: hit.snippet,
-            msgKind: hit.msgKind,
-            meta: g.meta,
-          });
-        }
-      }
-    }
-    return items;
-  }, [query, recentSessions, groups, filterMode]);
-
-  // 游标跟随结果刷新归零
+  // 搜索词变化时清空折叠态：结果集整体换血，旧分组的折叠不再有意义
   useEffect(() => {
+    setCollapsedGroups(new Set());
+  }, [normalizedQuery]);
+
+  // 搜索词/过滤模式变化：先归零并标记「待自动落点」（折叠只改列表长度，不弹回顶部）
+  useEffect(() => {
+    autoCursorRef.current = true;
     setCursor(0);
-  }, [selectableItems.length, filterMode]);
+  }, [normalizedQuery, filterMode]);
+
+  // 结果稳定（searching 收敛）后自动落到首条真实命中，保证「输入 → 回车」直达；
+  // 分组头部仅作为可导航项留给 ↑/↓；已落点或用户已移动过则不再纠正
+  useEffect(() => {
+    if (!autoCursorRef.current || searching) return;
+    const firstHit = selectableItems.findIndex((it) => it.kind !== 'group');
+    if (firstHit < 0) return;
+    autoCursorRef.current = false;
+    setCursor(firstHit);
+  }, [searching, selectableItems]);
+
+  // 列表收缩（折叠 / 结果刷新）导致游标越界时收敛，杜绝悬空指向不可见条目
+  useEffect(() => {
+    setCursor((c) => (c >= selectableItems.length ? Math.max(0, selectableItems.length - 1) : c));
+  }, [selectableItems.length]);
 
   // 游标移动时平滑滚动到可见区域
   useEffect(() => {
@@ -235,6 +303,12 @@ export default function GlobalSearchDialog({
     const activeEl = listRef.current.querySelector<HTMLElement>(`[data-hit-index="${cursor}"]`);
     activeEl?.scrollIntoView?.({ block: 'nearest' });
   }, [cursor]);
+
+  // 用户主动移动游标（hover / 点击）：取消自动落点，尊重用户当前选择
+  const moveCursorByUser = (index: number): void => {
+    autoCursorRef.current = false;
+    setCursor(index);
+  };
 
   // 执行直达跳转
   const handleOpenHit = (item: SelectableHitItem): void => {
@@ -255,25 +329,49 @@ export default function GlobalSearchDialog({
     onClose();
   };
 
+  // 折叠/展开会话分组：游标锚定到该分组头部，列表收缩/展开时不跳顶
+  const toggleGroupCollapsed = useCallback((sessionId: string): void => {
+    // 用户主动操作：取消自动落点，折叠锚定的游标不被后续结果刷新覆盖
+    autoCursorRef.current = false;
+    const next = new Set(collapsedGroups);
+    if (next.has(sessionId)) next.delete(sessionId);
+    else next.add(sessionId);
+    setCollapsedGroups(next);
+    // 用「新折叠态」预演下一份导航序列，保证游标落在切换后分组头部的真实索引上
+    const idx = buildGroupedSelectableItems(groups, filterMode, next).findIndex(
+      (it) => it.kind === 'group' && it.sessionId === sessionId,
+    );
+    if (idx >= 0) setCursor(idx);
+  }, [collapsedGroups, groups, filterMode]);
+
   // 键盘导航
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
     if (e.nativeEvent.isComposing) return;
 
+    // searching 期间结果区被 spinner 遮蔽：↑/↓ 移动的是即将被替换的旧列表，
+    // 不构成对当前结果集的接管，保留自动落点标记（hover/点击只发生在可见列表上）
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       if (selectableItems.length > 0) {
+        if (!searching) autoCursorRef.current = false;
         setCursor((c) => (c + 1) % selectableItems.length);
       }
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
       if (selectableItems.length > 0) {
+        if (!searching) autoCursorRef.current = false;
         setCursor((c) => (c - 1 + selectableItems.length) % selectableItems.length);
       }
     } else if (e.key === 'Enter') {
       const active = selectableItems[cursor];
       if (active) {
         e.preventDefault();
-        handleOpenHit(active);
+        if (active.kind === 'group' && foldableBySession.get(active.sessionId)) {
+          // 只有真能收起正文命中的分组头部是折叠开关；标题类分组头部即「打开对话」
+          toggleGroupCollapsed(active.sessionId);
+        } else {
+          handleOpenHit(active);
+        }
       }
     } else if (e.key === 'Escape') {
       e.preventDefault();
@@ -446,7 +544,7 @@ export default function GlobalSearchDialog({
                     type="button"
                     data-hit-index={idx}
                     onClick={() => handleOpenHit(selectableItems[idx]!)}
-                    onMouseEnter={() => setCursor(idx)}
+                    onMouseEnter={() => moveCursorByUser(idx)}
                     className={`group relative flex w-full items-center justify-between rounded-xl px-3.5 py-2.5 text-left transition ${
                       isSelected ? 'bg-bg-hover' : 'hover:bg-bg-hover/60'
                     }`}
@@ -507,37 +605,75 @@ export default function GlobalSearchDialog({
           <div className="flex flex-col gap-3">
             {groups.map((group) => {
               const meta = group.meta;
+              const foldable = foldableBySession.get(group.sessionId) ?? false;
+              // 不可折叠的分组恒按展开渲染：陈旧折叠 id 对它不生效
+              const collapsed = foldable && collapsedGroups.has(group.sessionId);
+              const groupItemIndex = selectableItems.findIndex(
+                (it) => it.kind === 'group' && it.sessionId === group.sessionId,
+              );
+              const isGroupSelected = cursor === groupItemIndex;
+              // 头部动作文案：可折叠 → 折叠/展开；不可折叠（如只有标题命中）→ 打开对话
+              const groupAction = foldable
+                ? (collapsed ? t('searchGroupExpand') : t('searchGroupCollapse'))
+                : t('searchGroupOpen');
 
               return (
                 <div
                   key={group.sessionId}
                   className="flex flex-col rounded-2xl border border-line/40 bg-bg-panel/30 p-2.5 transition"
                 >
-                  {/* 会话卡片头部 */}
-                  <div className="mb-1.5 flex items-center justify-between px-1.5 pt-0.5">
-                    <div className="flex min-w-0 flex-1 items-center gap-2">
-                      <EngineIcon engine={meta.engine} size={14} className="shrink-0 self-center text-ink-faint" />
-                      <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">
-                        <HighlightText text={meta.title} query={query} />
-                      </span>
-                      {meta.cwd && (
-                        <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
-                          <FolderGit2 size={10.5} className="self-center text-ink-softer" />
-                          <span className="max-w-[130px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
+                  {/* 会话卡片头部：可折叠分组是折叠/展开开关；只有标题命中的分组即打开对话 */}
+                  <Tip content={foldable ? groupAction : `${meta.title}：${groupAction}`}>
+                    <button
+                      type="button"
+                      data-hit-index={groupItemIndex}
+                      onClick={() => (foldable
+                        ? toggleGroupCollapsed(group.sessionId)
+                        : handleOpenHit(selectableItems[groupItemIndex]!))}
+                      onMouseEnter={() => moveCursorByUser(groupItemIndex)}
+                      aria-expanded={foldable ? !collapsed : undefined}
+                      aria-label={`${meta.title}：${groupAction}`}
+                      className={`mb-1.5 flex w-full items-center justify-between rounded-lg px-1.5 py-1 text-left transition ${
+                        isGroupSelected ? 'bg-bg-hover' : 'hover:bg-bg-hover/60'
+                      }`}
+                    >
+                      <div className="flex min-w-0 flex-1 items-center gap-2">
+                        {foldable && (collapsed ? (
+                          <ChevronRight size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
+                        ) : (
+                          <ChevronDown size={14} className="shrink-0 self-center text-ink-faint transition-transform" />
+                        ))}
+                        <EngineIcon engine={meta.engine} size={14} className="shrink-0 self-center text-ink-faint" />
+                        <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">
+                          <HighlightText text={meta.title} query={query} />
                         </span>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2 pl-2">
-                      <span className="text-[10.5px] tabular-nums text-ink-faint">
-                        {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
-                      </span>
-                      <span className="rounded-full bg-bg px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
-                        {group.totalMatches} 处匹配
-                      </span>
-                    </div>
-                  </div>
+                        {meta.cwd && (
+                          <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
+                            <FolderGit2 size={10.5} className="self-center text-ink-softer" />
+                            <span className="max-w-[130px] truncate">{pathBaseName(worktreeDisplayRoot(meta.worktree, meta.cwd))}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex shrink-0 flex-nowrap items-center gap-2 pl-2">
+                        <span className="whitespace-nowrap text-[10.5px] tabular-nums text-ink-faint">
+                          {timeAgoLong(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
+                        </span>
+                        <span className="whitespace-nowrap rounded-full bg-bg px-2 py-0.5 text-[10.5px] font-medium text-ink-soft">
+                          {t('searchMatchesCount', { n: group.totalMatches })}
+                        </span>
+                        <span
+                          className={`whitespace-nowrap text-[11px] text-accent transition ${
+                            isGroupSelected ? 'opacity-100' : 'opacity-0'
+                          }`}
+                        >
+                          ↵ {groupAction}
+                        </span>
+                      </div>
+                    </button>
+                  </Tip>
 
-                  {/* 会话内部命中的条目列表 */}
+                  {/* 会话内部命中的条目列表：折叠态整段隐藏，只保留头部 */}
+                  {!collapsed && (
                   <div className="flex flex-col gap-1">
                     {/* 标题匹配条目 */}
                     {filterMode !== 'messages' && group.titleHit && (() => {
@@ -552,7 +688,7 @@ export default function GlobalSearchDialog({
                           type="button"
                           data-hit-index={itemIndex}
                           onClick={() => handleOpenHit(selectableItems[itemIndex]!)}
-                          onMouseEnter={() => setCursor(itemIndex)}
+                          onMouseEnter={() => moveCursorByUser(itemIndex)}
                           className={`group relative flex w-full items-center justify-between rounded-xl px-2.5 py-2 text-left transition ${
                             isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
                           }`}
@@ -596,7 +732,7 @@ export default function GlobalSearchDialog({
                             type="button"
                             data-hit-index={itemIndex}
                             onClick={() => handleOpenHit(selectableItems[itemIndex]!)}
-                          onMouseEnter={() => setCursor(itemIndex)}
+                          onMouseEnter={() => moveCursorByUser(itemIndex)}
                           className={`group relative flex w-full flex-col gap-1 rounded-xl px-2.5 py-2 text-left transition ${
                             isSelected ? 'bg-bg-hover' : 'bg-bg/40 hover:bg-bg-hover/60'
                           }`}
@@ -633,6 +769,7 @@ export default function GlobalSearchDialog({
                         );
                       })}
                   </div>
+                  )}
                 </div>
               );
             })}
