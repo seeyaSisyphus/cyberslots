@@ -8,13 +8,16 @@ import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { BrandSpinner } from './BrandSpinner';
+import { SubagentApplyStatusLine } from './SubagentApplyStatusLine';
 import { MobileSelect } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { Cpu, ChevronLeft, ChevronRight, Search, X } from 'lucide-react';
 
 import { effortLabel, fmtTokens } from '@shared/format';
+import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { builtinRoleInheritAlias } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
+import { hasSubagentApplyNotice } from '@shared/subagentApply';
 // 引擎显示名单一真源在 @shared/types；移动端 EngineId 是 string 别名，调用处断言。
 import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
 
@@ -141,10 +144,18 @@ export function ContextRing({
   );
 }
 
-/** 模型显示名 —— 同桌面 modelDisplayLabel 的精简版 */
-export function modelDisplayLabel(engine: string | undefined, id: string): string {
+/** 模型显示名 —— 同桌面 modelDisplayLabel 的精简版；
+ *  `opts.short`（输入框触发胶囊等宽度敏感位）：claude 网关映射只显示自定义名，省略「（别名）」。 */
+export function modelDisplayLabel(
+  engine: string | undefined,
+  id: string,
+  labels?: Record<string, string>,
+  lang: 'zh' | 'en' = 'zh',
+  opts?: { short?: boolean },
+): string {
   if (!id) return '';
-  if (engine === 'kimi' || engine === 'codex' || engine === 'claude') return id;
+  if (engine === 'claude') return claudeModelLabel(id, labels?.[id], lang, opts);
+  if (engine === 'kimi' || engine === 'codex') return id;
   const slash = id.indexOf('/');
   if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
   return id;
@@ -528,6 +539,11 @@ export function ModelEffortPicker({
 }): JSX.Element | null {
   const t = useT();
   const setRuntime = useRemoteStore((s) => s.setRuntime);
+  /** 本引擎当前是否有待生效/未应用的子代理配置（决定静态机制提示是否让位）。
+   *  必须在任何 early return 之前订阅：放到 `if (!runtime) return null` 之后
+   *  会变成条件 hook（React #310 黑屏）。 */
+  const applyStatus = useRemoteStore((s) => (engine ? s.subagentApply[engine] : undefined));
+  const applyNotice = hasSubagentApplyNotice(applyStatus);
   const [sheetOpen, setSheetOpen] = useState(false);
   const [view, setView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [query, setQuery] = useState('');
@@ -553,7 +569,14 @@ export function ModelEffortPicker({
   const currentModel = runtime.models?.current ?? '';
   const cleanModels = runtime.models?.available?.filter(Boolean) ?? [];
   const availableModels = cleanModels.includes(currentModel) || !currentModel ? cleanModels : [currentModel, ...cleanModels];
-  const modelName = currentModel ? modelDisplayLabel(undefined, currentModel) : t('langAuto');
+  const labelModel = (id: string): string =>
+    modelDisplayLabel(engine === 'claude' ? engine : undefined, id, runtime.models?.labels, useI18nStore.getState().locale);
+  const modelName = currentModel ? labelModel(currentModel) : t('langAuto');
+  // 触发胶囊（输入框底栏，宽度敏感）：claude 网关映射只显示自定义名，省略「（别名）」；
+  // 抽屉内主模型行/列表行保持完整形态。
+  const modelNameShort = currentModel
+    ? modelDisplayLabel(engine === 'claude' ? engine : undefined, currentModel, runtime.models?.labels, useI18nStore.getState().locale, { short: true })
+    : t('langAuto');
 
   const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];
   const hasEffort = effortAvailable.length >= 2;
@@ -593,7 +616,7 @@ export function ModelEffortPicker({
         .map((g) => ({
           ...g,
           models: g.models.filter(
-            (m) => m.toLowerCase().includes(q) || modelDisplayLabel(undefined, m).toLowerCase().includes(q)
+            (m) => m.toLowerCase().includes(q) || labelModel(m).toLowerCase().includes(q)
           ),
         }))
         .filter((g) => g.models.length > 0)
@@ -650,10 +673,10 @@ export function ModelEffortPicker({
           haptics.impact('light');
           setSheetOpen(true);
         }}
-        aria-label={`${t('model')}: ${modelName}`}
+        aria-label={`${t('model')}: ${modelNameShort}`}
         className="flex h-7 max-w-[50vw] min-w-0 shrink items-center gap-2 self-center rounded-md px-2 py-0.5 text-[11.5px] font-medium text-ink-soft transition hover:text-ink active:scale-95 active:bg-bg-hover"
       >
-        <span className="min-w-0 truncate font-medium text-ink">{modelName}</span>
+        <span className="min-w-0 truncate font-medium text-ink">{modelNameShort}</span>
         {hasEffort && (
           <>
             <span className="h-2.5 w-px shrink-0 self-center bg-line/90" />
@@ -829,7 +852,7 @@ export function ModelEffortPicker({
                             isCur ? 'font-semibold text-accent' : 'text-ink'
                           }`}
                         >
-                          <span className="min-w-0 flex-1 truncate">{modelDisplayLabel(undefined, m)}</span>
+                          <span className="min-w-0 flex-1 truncate">{labelModel(m)}</span>
                           {isCur && <span className="shrink-0 text-[11px] text-accent">✓</span>}
                         </button>
                       );
@@ -866,7 +889,7 @@ export function ModelEffortPicker({
                     <div key={r.slug} className="flex items-center justify-between gap-3 px-2.5 py-2.5">
                       <span className="min-w-0 truncate text-[12.5px] text-ink">{r.displayName}</span>
                       <span className="shrink-0 text-[11.5px] text-ink-faint">
-                        {r.model ? modelDisplayLabel(undefined, r.model) : inheritLabel(r.slug)}
+                        {r.model ? labelModel(r.model) : inheritLabel(r.slug)}
                       </span>
                     </div>
                   ))}
@@ -881,7 +904,7 @@ export function ModelEffortPicker({
                         value={r.model ?? 'inherit'}
                         options={[
                           { value: 'inherit', label: inheritLabel(r.slug) },
-                          ...subagentModels.map((m) => ({ value: m, label: modelDisplayLabel(undefined, m) })),
+                          ...subagentModels.map((m) => ({ value: m, label: labelModel(m) })),
                         ]}
                         onChange={(m) => handlePickSubagent(r.slug, m)}
                         variant="ghost"
@@ -892,8 +915,10 @@ export function ModelEffortPicker({
                 </div>
               )}
 
-              {/* 生效时机提示（codex/omp 需引擎挂起才换下一回合角色模型） */}
-              {!subagentsGlobal && runtime.subagents?.appliesOnSuspend && (
+              {/* 生效进度（主进程真源）：刚在这里改过角色模型时，直接给真实状态而
+                  不是静态说教 —— 只有「当前确实没有待生效」时才回落到机制说明。 */}
+              <SubagentApplyStatusLine engine={engine ?? ''} className="px-3 pt-2" />
+              {!subagentsGlobal && runtime.subagents?.appliesOnSuspend && !applyNotice && (
                 <div className="px-3 pt-2 text-[11px] leading-relaxed text-warn">
                   {t('subagentSuspendHint')}
                 </div>

@@ -13,6 +13,8 @@ import { useEffect, useState } from 'react';
 
 import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
+import { CLAUDE_MODELS, CLAUDE_LABELS, claudeModelLabel } from '@shared/claudeModelLabels';
+export { CLAUDE_LABELS, claudeModelLabel } from '@shared/claudeModelLabels';
 
 export interface ModelOption {
   value: string;
@@ -37,34 +39,6 @@ const ANTIGRAVITY_CLAUDE_EFFORTS = ['low', 'medium', 'high'];
 /** Claude 思考档（/effort 斜杠命令的档位，与 ClaudeAdapter.CLAUDE_EFFORTS 对齐）。 */
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
-/** Claude Code 模型别名（`claude --model` 接受别名或全名；与
- *  ClaudeAdapter.CLAUDE_MODEL_SLUGS 对齐；custom 槽位由 env 配置后动态追加）。 */
-const CLAUDE_MODELS: ModelOption[] = [
-  { value: 'default', label: 'Default（跟随登录）' },
-  { value: 'sonnet', label: 'Claude Sonnet' },
-  { value: 'opus', label: 'Claude Opus' },
-  { value: 'haiku', label: 'Claude Haiku' },
-  { value: 'fable', label: 'Claude Fable' },
-];
-
-/** Claude 别名短名（自定义模型覆盖时作后缀，标注实际映射的档位）。 */
-const CLAUDE_ALIAS_SHORT: Record<string, string> = {
-  default: 'Default',
-  sonnet: 'Sonnet',
-  opus: 'Opus',
-  haiku: 'Haiku',
-  fable: 'Fable',
-  custom: 'Custom',
-};
-
-/** Claude 模型展示名：第三方网关 env 映射了自定义模型 → 「自定义名（别名）」，
- *  否则回落内置别名友好名（Composer 选择器与赛马配置共用）。 */
-export function claudeModelLabel(alias: string, custom: string | undefined, lang: 'zh' | 'en'): string {
-  if (custom) return `${custom}（${CLAUDE_ALIAS_SHORT[alias] ?? alias}）`;
-  if (alias === 'default') return lang === 'en' ? 'Default (follows login)' : 'Default（跟随登录）';
-  return CLAUDE_MODELS.find((m) => m.value === alias)?.label ?? alias;
-}
-
 /** antigravity slug → 友好显示名（composer 模型选择器 + 设置页默认模型下拉 +
  *  回答信息 tooltip 共用；与 AntigravityAdapter.AGY_MODEL_SLUGS 对齐）。 */
 export const ANTIGRAVITY_LABELS: Record<string, string> = {
@@ -74,16 +48,6 @@ export const ANTIGRAVITY_LABELS: Record<string, string> = {
   'gemini-3.6-flash-high': 'Gemini 3.6 Flash (High)',
   'gemini-3.6-flash-medium': 'Gemini 3.6 Flash (Medium)',
   'gemini-3.5-flash-medium': 'Gemini 3.5 Flash (Medium)',
-};
-
-/** Claude Code 模型别名 → 友好显示名（与 ClaudeAdapter.CLAUDE_MODEL_SLUGS 对齐）。 */
-export const CLAUDE_LABELS: Record<string, string> = {
-  default: 'Default（默认）',
-  sonnet: 'Claude Sonnet',
-  opus: 'Claude Opus',
-  haiku: 'Claude Haiku',
-  fable: 'Claude Fable',
-  custom: 'Custom',
 };
 
 /** omp provider id → 选择器分组标题友好名（normalizeCatalog 的 providerName 在
@@ -137,10 +101,12 @@ export function modelDisplayLabel(
     dshCatalog?: DshCatalog | null;
     claudeLabels?: Record<string, string> | null;
     lang: 'zh' | 'en';
+    /** 紧凑位（输入框触发胶囊）：claude 网关映射只显示自定义名，省略「（别名）」。 */
+    short?: boolean;
   },
 ): string {
 	if (!id) return '';
-	if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang);
+	if (engine === 'claude') return claudeModelLabel(id, ctx.claudeLabels?.[id], ctx.lang, { short: ctx.short });
 	const codexName = ctx.codexCatalog?.find((c) => c.slug === id)?.displayName;
 	if (codexName) return codexName;
 	if (engine === 'omp') {

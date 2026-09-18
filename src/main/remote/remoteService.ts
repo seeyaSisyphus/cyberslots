@@ -27,6 +27,7 @@ import type { AppSettings, EngineEventEnvelope, NotificationCenterItem, SessionM
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
+import { SUBAGENT_APPLY_EVENT, normalizeSubagentApplyStatus } from '@shared/subagentApply';
 import {
   REMOTE_PROTOCOL_VERSION,
   isRemoteEventVisible,
@@ -47,6 +48,7 @@ import { encodeScreencastBinary, screencastHeaderFromFrame } from '@shared/scree
 import { IPC } from '@shared/ipc';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
+import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 import type { OpencodeServerHost } from '../engine/opencode/OpencodeServerHost';
 import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { CronService } from '../cron/CronService';
@@ -838,6 +840,16 @@ export class RemoteService {
 
   // ------------------------------------------------------- engine event tap
 
+  /** 子代理配置生效进度旁路（SessionManager.onSubagentApplyStatus 直呼，不是
+   *  EngineEvent）：手机端设置页与工具栏据此显示「N 个对话执行结束后自动生效」
+   *  /「外部实例未应用」。断线期丢的事件由 subagent.getApplyStatus 快照补齐。 */
+  ingestSubagentApplyStatus(raw: unknown): void {
+    if (this.disposed || !this.enabled() || !this.anyConnected()) return;
+    const status = normalizeSubagentApplyStatus(raw);
+    if (!status) return; // 载荷非法：不把脏数据推给手机端
+    this.push(SUBAGENT_APPLY_EVENT, status);
+  }
+
   /** engine:event 旁路（SessionManager flushBatch / Browser/Computer 直发点）。
    *  disabled 时直接 return（tap 常驻但零副作用）。 */
   ingestEngineEvents(batch: EngineEventEnvelope[]): void {
@@ -1016,6 +1028,11 @@ export class RemoteService {
           this.pushRuntime(meta);
         }
         break;
+      case 'session.noteAppended':
+        // 主进程直写磁盘的系统公告（切模型超窗警告/满窗降切/合流落账等）：
+        // 触发手机端三段式 refetch 拉到新公告，不再只在桌面可见。
+        if (meta && isRemoteEventVisible(meta)) this.push('session.invalidate', { sessionId: env.sessionId });
+        break;
       case 'session.contextLost':
         // 不推给手机；只清审批残留。
         for (const removed of this.tracker.clearSession(env.sessionId)) {
@@ -1064,7 +1081,18 @@ export class RemoteService {
     if (cachedEngine !== undefined && cachedEngine !== meta.engine) c = {};
     const snap = this.deps.sessions.remoteRuntimeSnapshot(meta.id);
     const rawModels = c.models ?? snap?.models ?? { current: meta.modelId, available: [meta.modelId] };
-    const models = { ...rawModels, available: this.filterHiddenModels(meta, rawModels.available) };
+    const models: SessionRuntimeView['models'] = {
+      current: rawModels.current,
+      available: this.filterHiddenModels(meta, rawModels.available),
+    };
+    // 冷态与事件态同源补齐展示名；别名仍是选择/下发真值，映射删除后不沿用旧标签。
+    if (meta.engine === 'claude') {
+      const labels: Record<string, string> = {};
+      for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {
+        if (mapping.label) labels[alias] = mapping.label;
+      }
+      if (Object.keys(labels).length) models.labels = labels;
+    }
     let thinking = c.thinking ?? snap?.thinking;
     // 值域归属比对（omp 的 thinking[] 随模型变化）：快照带 model 标记时与当前
     // 模型不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型

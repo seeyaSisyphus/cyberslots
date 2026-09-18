@@ -33,6 +33,8 @@ let root: Root;
 
 beforeEach(() => {
   useI18nStore.setState({ locale: 'zh' });
+  // 生效进度是全局 store 态：逐例清零，免得上一条用例的状态串味。
+  useRemoteStore.setState({ subagentApply: {} });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
@@ -170,10 +172,12 @@ describe('会话子代理模型视图', () => {
     enterSubagents();
 
     const options = openRoleSheet('Explorer');
-    expect(options).toContain('sonnet');
-    expect(options).toContain('opus');
+    // 角色候选展示名走共享 claudeModelLabel（无映射 → 友好别名），值仍是原始别名
+    expect(options).toContain('Claude Sonnet');
+    expect(options).toContain('Claude Opus');
     // default 写进 AgentDefinition 会被 claude 拒绝 → 不得作为角色候选
     expect(options).not.toContain('default');
+    expect(options).not.toContain('Default（');
   });
 
   it('全局作用域提示点名引擎显示名（不残留 {engine} 字面量）', () => {
@@ -206,6 +210,42 @@ describe('会话子代理模型视图', () => {
     expect(text).toContain('gpt-5');
     // 全局作用域没有会话覆盖 → 不得渲染成可改的入口提示（per-role 文案整段不出现）
     expect(text).not.toContain('这里只设置各角色的模型');
+  });
+
+  it('生效进度：排队中显示等待对话数，静态机制提示让位给真实状态', () => {
+    useRemoteStore.setState({ subagentApply: { omp: { engine: 'omp', pending: 2, degraded: false } } });
+    render(
+      baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
+      'omp',
+    );
+    openSheet();
+    enterSubagents();
+    expect(bodyText()).toContain('2 个对话执行结束后自动生效');
+    // 有真实状态时不再叠一遍「需挂起后才换角色模型」的静态说教
+    expect(bodyText()).not.toContain('该引擎需挂起后才换角色模型');
+  });
+
+  it('生效进度：没有待生效时不占一行，回落静态机制说明', () => {
+    render(
+      baseRuntime({ subagents: { rows: ompRows, overrides: {}, appliesOnSuspend: true } }),
+      'omp',
+    );
+    openSheet();
+    enterSubagents();
+    expect(bodyText()).not.toContain('个对话执行结束后自动生效');
+    expect(bodyText()).toContain('该引擎需挂起后才换角色模型');
+  });
+
+  it('生效进度：全局作用域引擎（opencode）同样显示主进程报的真实排队数', () => {
+    useRemoteStore.setState({ subagentApply: { opencode: { engine: 'opencode', pending: 5, degraded: false } } });
+    render(
+      baseRuntime({ subagents: { rows: [{ slug: 'explore', displayName: 'explore', model: 'gpt-5' }] } }),
+      'opencode',
+    );
+    openSheet();
+    enterSubagents();
+    // 改动入口在设置页，但用户在会话里必须看得到「还没轮到生效」这件事。
+    expect(bodyText()).toContain('5 个对话执行结束后自动生效');
   });
 
   it('无逐角色能力的引擎：完全不出现子代理入口', () => {
