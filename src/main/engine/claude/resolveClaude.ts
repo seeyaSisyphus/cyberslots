@@ -343,6 +343,14 @@ export function resolveClaudeActualModelId(alias: string): string {
   return readClaudeAliasModelMap()[alias]?.actualId ?? alias;
 }
 
+/** Claude 模型 id 的窗口变体后缀剥离：CLI 对 1M beta 等变体会在 id 尾部带
+ *  `[1M]` 类标记（result.modelUsage 的键实测为 `deepseek-flash[1M]` 形态）；
+ *  比对模型身份（主模型窗口选取 / 习得窗口表查询）一律按基础 id。 */
+export function claudeModelBaseId(id: string): string {
+  const i = id.indexOf('[');
+  return i > 0 ? id.slice(0, i) : id;
+}
+
 /** Claude 模型下拉可用槽位：内置别名（含 fable）+ 配置了自定义模型时追加 custom。 */
 export function readClaudeModelSlugs(): string[] {
   return resolveClaudeCustomModelId()

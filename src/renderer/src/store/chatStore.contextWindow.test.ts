@@ -124,7 +124,7 @@ function seedCodex(usage: { used: number; size: number }, current: string) {
 }
 
 describe('syncUsageContextWindow', () => {
-  it('shrinks size on long-to-short switch and warns when used exceeds the new window', () => {
+  it('shrinks size on long-to-short switch (超窗警告已由主进程公告接管，渲染层不再插本地提示)', () => {
     seedCodex({ used: 200_000, size: 1_000_000 }, 'long');
     const set: Parameters<typeof syncUsageContextWindow>[1] = (fn) => useChatStore.setState(fn);
 
@@ -133,12 +133,10 @@ describe('syncUsageContextWindow', () => {
     const ui = useChatStore.getState().ui[SID];
     expect(ui?.usage?.size).toBe(128_000);
     expect(ui?.usage?.used).toBe(200_000);
-    const system = ui?.messages.filter((m) => m.kind === 'system');
-    expect(system).toHaveLength(1);
-    expect(system![0]!.text).toContain('已超过新模型窗口');
+    expect(ui?.messages.filter((m) => m.kind === 'system')).toHaveLength(0);
   });
 
-  it('grows size on short-to-long switch without warning when used fits', () => {
+  it('grows size on short-to-long switch', () => {
     seedCodex({ used: 80_000, size: 128_000 }, 'short');
     const set: Parameters<typeof syncUsageContextWindow>[1] = (fn) => useChatStore.setState(fn);
 
@@ -149,25 +147,14 @@ describe('syncUsageContextWindow', () => {
     expect(ui?.messages.filter((m) => m.kind === 'system')).toHaveLength(0);
   });
 
-  it('does not duplicate the warning when invoked twice (idempotent after size sync)', () => {
+  it('is idempotent when invoked twice (size already synced)', () => {
     seedCodex({ used: 200_000, size: 1_000_000 }, 'long');
     const set: Parameters<typeof syncUsageContextWindow>[1] = (fn) => useChatStore.setState(fn);
 
     syncUsageContextWindow(useChatStore.getState, set, SID, 'short');
     syncUsageContextWindow(useChatStore.getState, set, SID, 'short');
 
-    expect(useChatStore.getState().ui[SID]?.messages.filter((m) => m.kind === 'system')).toHaveLength(1);
-  });
-
-  it('skips the warning when notify is disabled (auto-fallback path)', () => {
-    seedCodex({ used: 200_000, size: 1_000_000 }, 'long');
-    const set: Parameters<typeof syncUsageContextWindow>[1] = (fn) => useChatStore.setState(fn);
-
-    syncUsageContextWindow(useChatStore.getState, set, SID, 'short', { notify: false });
-
-    const ui = useChatStore.getState().ui[SID];
-    expect(ui?.usage?.size).toBe(128_000);
-    expect(ui?.messages.filter((m) => m.kind === 'system')).toHaveLength(0);
+    expect(useChatStore.getState().ui[SID]?.usage?.size).toBe(128_000);
   });
 
   it('keeps the size untouched when the catalog has no window for the target model', () => {
