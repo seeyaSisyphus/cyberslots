@@ -11,7 +11,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { commandsExecuteArgs, followOpenPayload, normalizeFollowItem } from './protocol';
+import { commandsExecuteArgs, followOpenPayload, normalizeEventsItem, normalizeFollowItem } from './protocol';
 
 /** 构造一帧 assistant-stream（默认 chunk 形）。 */
 function chunkFrame(chunk: unknown): Record<string, unknown> {
@@ -19,6 +19,18 @@ function chunkFrame(chunk: unknown): Record<string, unknown> {
 }
 
 describe('dsh protocol（0.1.3+ wire 面）', () => {
+  it('权限目录变更静默：固定权限选项不消费宿主目录', () => {
+    expect(normalizeEventsItem({ type: 'emit', event: 'permission-presets/catalog-changed', args: [] })).toBeNull();
+  });
+
+  it('模型目录信号仍触发刷新，未知权限事件仍记账', () => {
+    for (const event of ['llm/adapters-updated', 'settings/document-updated']) {
+      expect(normalizeEventsItem({ type: 'emit', event, args: [] })).toEqual({ kind: 'catalogSignal', event });
+    }
+    const frame = { type: 'emit', event: 'permission-presets/future-event', args: [] };
+    expect(normalizeEventsItem(frame)).toEqual({ kind: 'unknown', frameType: `emit:${frame.event}`, raw: frame });
+  });
+
   it('follow 开流带 assistantStream:true', () => {
     expect(followOpenPayload('ses1')).toEqual({
       args: { request: { address: { kind: 'session', sessionId: 'ses1' }, assistantStream: true } },

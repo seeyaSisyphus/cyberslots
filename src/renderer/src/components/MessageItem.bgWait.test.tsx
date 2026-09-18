@@ -1,0 +1,100 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 桌面端「后台任务等待卡」卡头图标契约单测：
+ *  ① bgWait 卡（引擎「等后台任务」调用，因带 progress 行而套用子代理卡外观）
+ *     → 卡头是沙漏，且不显子代理星环（它不是在跑的 subagent）；
+ *  ② 等待中沙漏翻转、等待结束静止（转/停 = 运行状态语义）；
+ *  ③ 子代理卡与普通进度卡 → 仍是 Bot + 星环（旧外观零变化）。
+ */
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import MessageItem from './MessageItem';
+import type { ToolCallContent, UnifiedMessage } from '../../../shared/types';
+
+function toolMsg(
+  content: ToolCallContent,
+  extra: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> = {},
+): UnifiedMessage {
+  return {
+    kind: 'tool_call',
+    id: 'm-wait-1',
+    turnId: 1,
+    toolCallId: 'tc-1',
+    title: '等待后台任务：跑测试',
+    toolName: 'TaskOutput',
+    status: 'in_progress',
+    createdAt: 1,
+    content,
+    ...extra,
+  } as UnifiedMessage;
+}
+
+let host: HTMLDivElement;
+let root: Root;
+
+async function render(msg: UnifiedMessage): Promise<HTMLElement> {
+  await act(async () => {
+    root.render(<MessageItem msg={msg} sessionId="test-session" />);
+  });
+  return host;
+}
+
+beforeEach(() => {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+/** 同一 it 内换一个用例渲染：卸载旧根并重挂（避免上一条 DOM 残留串扰断言）。 */
+function remount(): void {
+  act(() => root.unmount());
+  host.remove();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+}
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+});
+
+describe('桌面端后台任务等待卡卡头', () => {
+  it('bgWait 卡 → 沙漏，等待中翻转，不显子代理星环', async () => {
+    const el = await render(toolMsg({ bgWait: true, progress: { line: 'Waiting 1m / 7m' } }));
+    expect(el.querySelector('.lucide-hourglass')).toBeTruthy();
+    expect(el.querySelector('.lucide-hourglass.hourglass-flip')).toBeTruthy(); // in_progress → 转
+    expect(el.querySelector('.lucide-bot')).toBeNull();
+    expect(el.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(el.textContent).toContain('Waiting 1m / 7m');
+  });
+
+  it('等待结束（completed/failed）→ 沙漏静止，图标仍不是 Bot', async () => {
+    for (const status of ['completed', 'failed'] as const) {
+      remount();
+      const el = await render(toolMsg({ bgWait: true, progress: { line: 'Waited 7m' } }, { status }));
+      expect(el.querySelector('.lucide-hourglass')).toBeTruthy();
+      expect(el.querySelector('.hourglass-flip')).toBeNull(); // 停 = 等完了
+      expect(el.querySelector('.lucide-bot')).toBeNull();
+    }
+  });
+
+  it('普通进度卡（非等待、非子代理数据）→ 仍是 Bot + 星环，零变化', async () => {
+    const el = await render(toolMsg({ progress: { line: '正在读源码…' } }));
+    expect(el.querySelector('.lucide-bot')).toBeTruthy();
+    expect(el.querySelector('.lucide-hourglass')).toBeNull();
+    expect(el.querySelector('.engine-orbit-ring')).toBeTruthy();
+  });
+
+  it('真子代理卡不打 bgWait：沙漏不误伤，徽标照旧', async () => {
+    const el = await render(
+      toolMsg({ subagent: { model: 'haiku', agentType: 'explore' } }, { toolKind: 'task', title: '子代理 explore' }),
+    );
+    expect(el.querySelector('.lucide-bot')).toBeTruthy();
+    expect(el.textContent).toContain('haiku');
+    expect(el.textContent).toContain('explore');
+  });
+});

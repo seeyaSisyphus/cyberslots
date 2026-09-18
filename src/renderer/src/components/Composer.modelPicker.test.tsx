@@ -120,3 +120,60 @@ describe('ModelPicker hook order across engine-switch transient', () => {
     container.remove();
   });
 });
+
+describe('ModelPicker claude 网关映射展示', () => {
+  beforeEach(() => {
+    // jsdom 无 matchMedia；展开选择器会渲染 HeightMorph（usePrefersReducedMotion）。
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as never;
+    useChatStore.setState({
+      sessions: [{ ...meta(), engine: 'claude', modelId: 'sonnet' }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'sonnet', available: ['default', 'sonnet', 'opus'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: { sonnet: 'deepseek-chat', default: 'glm-5' },
+      ompCatalog: null,
+      efforts: {},
+    });
+  });
+
+  afterEach(() => {
+    useChatStore.setState({ sessions: [], ui: {}, efforts: {}, activeSessionId: null });
+  });
+
+  it('触发胶囊紧凑显示自定义名，选择器内保留「自定义名（别名）」', async () => {
+    const { container, root } = mountPicker();
+    root.render(<ModelPicker sessionId={SID} />);
+    await act(async () => {});
+
+    // 胶囊（宽度敏感位）：仅自定义名，省略（Sonnet）后缀
+    const trigger = container.querySelector('button')!;
+    expect(trigger.textContent).toContain('deepseek-chat');
+    expect(trigger.textContent).not.toContain('Sonnet');
+
+    // 打开选择器：仪表盘主模型行保持完整形态
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain('deepseek-chat（Sonnet）');
+
+    // 进入模型列表：逐行完整形态
+    const mainRow = Array.from(document.querySelectorAll('button')).find((b) => b.textContent?.includes('deepseek-chat（Sonnet）'))!;
+    await act(async () => {
+      mainRow.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain('glm-5（Default）');
+
+    root.unmount();
+    container.remove();
+  });
+});

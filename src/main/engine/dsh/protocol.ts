@@ -313,6 +313,8 @@ const DSH_CATALOG_SIGNAL_EVENTS = new Set(['llm/adapters-updated', 'settings/doc
  * 本客户端不自建这些镜像）。
  */
 const KNOWN_IGNORED_EMITS = new Set([
+  // 权限选项由客户端固定提供，不消费宿主动态目录。
+  'permission-presets/catalog-changed',
   'agent-preset/selected',
   'api-session/activity', 'api-session/added', 'api-session/removed', 'api-session/status',
   'commands/change', 'credentials/reference-updated',
