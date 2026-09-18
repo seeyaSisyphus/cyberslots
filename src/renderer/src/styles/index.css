@@ -160,6 +160,18 @@ body,
   -webkit-app-region: no-drag;
 }
 
+/* Portal 浮层豁免标题条拖拽区（DotMenu / 对话框 / 选择器 / tooltip 等
+   createPortal 到 body 的层）。Electron 的拖拽命中是布局矩形口径，不看落在
+   其上的 DOM：浮层画进 .drag 的 40px 标题条里时，点击会被当成「拖窗口」吃掉，
+   onClick 永不触发，而 hover 高亮照常 —— 观感就是「最顶部那一项点不动」。
+   2026-09-18 实测：侧栏组头 ⋯ 菜单在窗口下半部向上展开、被 maxHeight 夹到窗口
+   顶端后，最顶项「重命名工作区」点击无反应，同菜单第二项以下正常；Electron
+   最小复现同样只在 no-drag 补齐后可点。这里把 body 直属浮层一律声明 no-drag，
+   从拖拽区矩形里挖掉浮层自身范围：浮层永远可点，标题条其余部分照旧可拖。 */
+body > :not(#root) {
+  -webkit-app-region: no-drag;
+}
+
 /* WCO 三键安全区（主窗 40px 标题条右侧）：titleBarOverlay 由系统绘制在网页之上、
    不参与页面布局 —— 右侧内容必须自己让出三键区宽度，否则会被整块盖住（历史 bug：
    通知中心铃铛在标题条最右，被三键完全遮挡，既不可见也不可点）。三键区宽 = 标题条
@@ -1908,6 +1920,30 @@ input[type='number']::-webkit-inner-spin-button {
 
 .engine-orbit-ring {
   animation: engine-orbit-rotate 3.2s linear infinite;
+}
+
+/* 后台任务等待卡（非子代理）卡头的沙漏：180° 翻转 + 停顿循环，像被翻过来的
+   沙漏 —— 转 = 引擎还在等，停（终态不挂此类）= 等完了。与品牌 loading 同族，
+   属运行状态语义而非装饰，故不随 prefers-reduced-motion 降级（同本文件品牌
+   loading 的既定约定，见 brand-jackpot 段后的注记）。 */
+@keyframes hourglass-flip {
+
+  0% {
+    transform: rotate(0deg);
+  }
+
+  40%,
+  60% {
+    transform: rotate(180deg);
+  }
+
+  100% {
+    transform: rotate(360deg);
+  }
+}
+
+.hourglass-flip {
+  animation: hourglass-flip 3.6s ease-in-out infinite;
 }
 
 @keyframes brand-lever-pull {
