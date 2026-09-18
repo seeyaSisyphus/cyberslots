@@ -5,7 +5,7 @@
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import { CalendarClock, Folder, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { CalendarClock, Folder, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { baseName, effortLabel, timeAgo } from '@shared/format';
 import { useT, useI18nStore } from '../i18n';
 
@@ -1079,7 +1079,7 @@ function TaskForm({
         />
         {bound && (
           <div className="mt-2 space-y-2.5">
-            {/* 目标列表（inset 分组卡）：引擎图标定宽插槽 + 标题 + ✕ 移除；末尾「＋ 添加对话」 */}
+            {/* 目标列表（inset 分组卡）：引擎图标定宽插槽 + 标题 + ✕ 移除；末尾「选择对话」入口（双向管理增删） */}
             <div className="overflow-hidden rounded-2xl bg-bg-panel/75 divide-y divide-[color-mix(in_srgb,var(--line)_40%,transparent)]">
               {targets.map((id) => {
                 const meta = sessions.find((m) => m.id === id);
@@ -1122,7 +1122,7 @@ function TaskForm({
                 className="flex w-full items-center justify-center gap-1.5 px-3 py-2 text-[12px] transition active:bg-bg-hover"
                 style={{ color: 'var(--ink-soft)' }}
               >
-                <Plus size={12} className="self-center" />
+                <ListChecks size={12} className="self-center" />
                 {t('cronAddChat')}
               </button>
             </div>
@@ -1540,7 +1540,8 @@ function TaskForm({
         onClose={() => setPickerOpen(false)}
         onConfirm={(ids) => {
           setPickerOpen(false);
-          setTargets([...new Set([...targets, ...ids])]);
+          // 双向管理：选择器返回勾选全集，整体替换目标集（含取消勾选的移除）
+          setTargets([...new Set(ids)]);
         }}
       />
 

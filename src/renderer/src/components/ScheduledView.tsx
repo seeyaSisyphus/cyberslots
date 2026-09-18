@@ -8,7 +8,7 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarClock, Check, File, FolderOpen, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
+import { CalendarClock, Check, File, FolderOpen, ListChecks, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
@@ -765,7 +765,7 @@ function TaskForm({
         />
         {bound && (
           <div className="mt-1.5 space-y-2">
-            {/* 目标列表：对话标题 + 引擎小图标 + 移除 ✕；下方「+ 添加对话」 */}
+            {/* 目标列表：对话标题 + 引擎小图标 + 移除 ✕；下方「选择对话」入口（双向管理增删） */}
             <div className="space-y-1">
               {targets.map((id) => {
                 const meta = sessions.find((m) => m.id === id);
@@ -789,7 +789,7 @@ function TaskForm({
                 onClick={() => setPickerOpen(true)}
                 className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-dashed border-line py-1.5 text-[12px] text-ink-faint transition hover:border-accent hover:text-accent"
               >
-                <Plus size={12} className="self-center" />
+                <ListChecks size={12} className="self-center" />
                 {t('cronAddChat')}
               </button>
             </div>
@@ -1207,7 +1207,8 @@ function TaskForm({
         onClose={() => setPickerOpen(false)}
         onConfirm={(ids) => {
           setPickerOpen(false);
-          setTargets([...new Set([...targets, ...ids])]);
+          // 双向管理：选择器返回勾选全集，整体替换目标集（含取消勾选的移除）
+          setTargets([...new Set(ids)]);
         }}
       />
       <FolderBrowserModal
