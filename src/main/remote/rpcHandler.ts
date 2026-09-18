@@ -2876,19 +2876,34 @@ export class RpcHandler {
 
   /** session.setSubagentModel — 手机端改某会话的子代理角色模型（会话级覆盖）。
    *  与桌面同一条主进程链路（meta.subagentOverrides + 空闲挂起生效），不做第二套。
-   *  引擎级作用域（opencode/kimi）拒绝：那两个只能在设置页改全局角色表。 */
-  private async sessionSetSubagentModel(params: Record<string, unknown>): Promise<Record<string, never>> {
+   *  引擎级作用域（opencode/kimi）拒绝：那两个只能在设置页改全局角色表。
+   *  响应附带生效真值：setSubagentModel 内部已同步完成「空闲即挂起 / 忙则排队」，
+   *  sessionPending 是「本会话这次改动」是否仍在等收尾；applyStatus 是引擎级计数
+   *  （供报数）。手机端据此把「操作成功」细分成「已生效 / N 个对话结束后生效」——
+   *  只回中性成功，用户无从知道改动有没有落地。
+   *  sidechat 分支恒不挂起（留给自身生命周期读新配置）：spawn 级引擎的进程若在跑，
+   *  下一条消息仍用旧模型，报「已生效」是谎报 → 不附字段，手机端回落中性文案。
+   *  旧桌面整体无这两个字段，手机端同样回落。 */
+  private async sessionSetSubagentModel(
+    params: Record<string, unknown>,
+  ): Promise<{ applyStatus?: SubagentApplyStatus; sessionPending?: boolean }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
-    if (subagentCapability(meta.engine)?.scope === 'global') {
+    const cap = subagentCapability(meta.engine);
+    if (cap?.scope === 'global') {
       throw new RemoteError(-32602, `invalid_params: ${meta.engine} subagent models are engine-wide`);
     }
     const slug = str(params.slug, 'slug', 64);
     const model = str(params.model, 'model', 256);
     await sessions.setSubagentModel(meta.id, meta.engine, slug, model);
     this.pushRuntime(meta.id);
-    return {};
+    if (meta.sidechat && !cap?.hotApply) return {};
+    const applyStatus = sessions.subagentApplyStatusSnapshot().find((s) => s.engine === meta.engine);
+    return {
+      ...(applyStatus ? { applyStatus } : {}),
+      sessionPending: sessions.subagentApplyPendingFor(meta.engine, meta.id),
+    };
   }
 
   private async sessionSetMode(params: Record<string, unknown>): Promise<{ mode: string }> {

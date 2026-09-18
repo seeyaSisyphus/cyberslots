@@ -713,6 +713,9 @@ export interface SessionRuntimeView {
     rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;
     /** 会话级覆盖（仅该引擎 per-role 且非 global 作用域时有意义）。 */
     overrides?: Record<string, string>;
+    /** unified 引擎（kimi）的统一子代理模型：无逐角色语义，对话内只读展示 +
+     *  引导去引擎设置页（与桌面 Composer 的 kimi 卡同构）。 */
+    unified?: { model: string; force: boolean };
     appliesOnSuspend?: boolean;
   };
 }
@@ -1043,6 +1046,8 @@ export interface RemoteCronTask {
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';
   lastSessionId?: string;
+  /** 绑定会话全部已归档导致的调度暂停标记（还原归档时恢复）；手机端据此呈现暂停态。 */
+  pausedByArchive?: boolean;
 }
 
 /** 用量统计查询（远程 RPC `usage.stats`）。与桌面 UsageStatsQuery 同构。 */

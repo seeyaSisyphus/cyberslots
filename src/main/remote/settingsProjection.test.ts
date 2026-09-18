@@ -84,7 +84,7 @@ describe('toPublicSettings — HTML 预览开关投影', () => {
  */
 import { describe, expect, it } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
-import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { captureTaskPrompt, TASK_PROMPT_MAX } from '@shared/subagentTranscript';
 import { toPublicSettings, toRemoteMessages } from './settingsProjection';
 
 function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> & { content?: ToolCallContent }): Extract<UnifiedMessage, { kind: 'tool_call' }> {
@@ -125,7 +125,7 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
   it('captureTaskPrompt → 投影真实链路：正文与旗标两端一致（上限同源、幂等）', () => {
     // 两端同上限时，投影不会对捕获产物再截一刀（幂等）：短书原样、超长书原样且
     // 旗标一致 —— 任一侧改了上限而另一侧没跟上，这条会红。
-    for (const len of [5228, 9000]) {
+    for (const len of [5228, TASK_PROMPT_MAX + 500]) {
       const captured = captureTaskPrompt('z'.repeat(len));
       if (!captured) throw new Error('capture failed');
       const out = toRemoteMessages([toolMsg({ content: { ...captured } })])[0];
@@ -204,7 +204,7 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(kept.task?.taskPrompt).toBe('审计代码');
     expect(kept.task?.taskPromptTruncated).toBe(false);
 
-    // 上限与捕获层同源（TASK_PROMPT_MAX = 8KB）：源未截断的 5.2KB 任务书**不再**
+    // 上限与捕获层同源（TASK_PROMPT_MAX = 64KB）：源未截断的 5.2KB 任务书**不再**
     // 被手机下行二次截断（实测回归锚点：派发任务书 5228 字曾被截成 4096 并打出
     // 「派发任务内容已截断」，而桌面读捕获旗标为 false —— 两端口径不一致）。
     const mid = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(5228), taskPromptTruncated: false } })])[0];
@@ -213,18 +213,18 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(mid.task?.taskPrompt?.includes('…')).toBe(false);
     expect(mid.task?.taskPromptTruncated).toBe(false);
 
-    // 源真被截断（>8KB）时才在两端一致地标「已截断」。
-    const long = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(8300), taskPromptTruncated: true } })])[0];
+    // 源真被截断（> 上限）时才在两端一致地标「已截断」。
+    const long = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(TASK_PROMPT_MAX + 100), taskPromptTruncated: true } })])[0];
       if (!long || long.kind !== 'tool_call') throw new Error('kind mismatch');
-    expect(long.task?.taskPrompt?.length).toBe(8193); // truncateMiddle：8192 正文 + 省略号
+    expect(long.task?.taskPrompt?.length).toBe(TASK_PROMPT_MAX + 1); // truncateMiddle：上限正文 + 省略号
     expect(long.task?.taskPrompt?.includes('…')).toBe(true);
     expect(long.task?.taskPromptTruncated).toBe(true);
 
     // 源旗标缺失 + 正文超限（异常数据，未经捕获层）：投影保留「如实标记截断」的
     // 兜底防御 —— 旗标由长度判定补齐，不靠源旗标单点。
-    const fallback = toRemoteMessages([toolMsg({ content: { taskPrompt: 'y'.repeat(9000) } })])[0];
+    const fallback = toRemoteMessages([toolMsg({ content: { taskPrompt: 'y'.repeat(TASK_PROMPT_MAX + 100) } })])[0];
       if (!fallback || fallback.kind !== 'tool_call') throw new Error('kind mismatch');
-    expect(fallback.task?.taskPrompt?.length).toBe(8193);
+    expect(fallback.task?.taskPrompt?.length).toBe(TASK_PROMPT_MAX + 1); // 兜底截断：上限正文 + 省略号
     expect(fallback.task?.taskPromptTruncated).toBe(true);
 
     const none = toRemoteMessages([toolMsg({})])[0];

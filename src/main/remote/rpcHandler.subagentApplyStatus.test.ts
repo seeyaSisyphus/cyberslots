@@ -57,8 +57,7 @@ function makeHandler(snapshot: () => SubagentApplyStatus[]): { rpc: RpcHandler; 
   return { rpc, calls: () => calls };
 }
 
-describe('subagent.getApplyStatus — 生效进度快照', () => {
-  it('透传 SessionManager 的整表快照（含 pending=0 的引擎）', async () => {
+describe('subagent.getApplyStatus — 生效进度快照', () => {  it('透传 SessionManager 的整表快照（含 pending=0 的引擎）', async () => {
     const snapshot: SubagentApplyStatus[] = [
       { engine: 'claude', pending: 0, degraded: false },
       { engine: 'codex', pending: 2, degraded: false },
@@ -79,5 +78,94 @@ describe('subagent.getApplyStatus — 生效进度快照', () => {
     pending = 0;
     expect(((await h.rpc.handle(SUBAGENT_APPLY_RPC, {}, ctx)) as { statuses: SubagentApplyStatus[] }).statuses[0]!.pending).toBe(0);
     expect(h.calls()).toBe(2);
+  });
+});
+
+describe('session.setSubagentModel — 响应附带生效进度', () => {
+  /** 手机端把「操作成功」细分成「已生效 / N 个对话结束后生效」全靠这个字段；
+   *  它是改完之后的**服务端真值**（挂起/排队在 setSubagentModel 内同步落定），
+   *  不是手机端等事件推测出来的。 */
+  function makeSetModelHarness(opts: {
+    pending: () => number;
+    sessionPending?: () => boolean;
+    meta?: Record<string, unknown>;
+  }): { rpc: RpcHandler; order: string[] } {
+    const meta = opts.meta ?? { id: 's1', engine: 'codex' };
+    const order: string[] = [];
+    const sessions = {
+      list: () => [meta],
+      isUndoing: () => false,
+      setSubagentModel: vi.fn(async () => {
+        order.push('set');
+      }),
+      subagentApplyStatusSnapshot: () => {
+        order.push('snap');
+        return [{ engine: 'codex', pending: opts.pending(), degraded: false }];
+      },
+      subagentApplyPendingFor: opts.sessionPending ?? (() => opts.pending() > 0),
+    };
+    const rpc = new RpcHandler({
+      settings: {
+        get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings,
+        set: (p: Partial<AppSettings>) => p as AppSettings,
+      } as unknown as SettingsStore,
+      sessions: sessions as unknown as SessionManager,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn(), pushRuntimeFor: vi.fn() } as unknown as RemoteService,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    });
+    return { rpc, order };
+  }
+
+  it('忙 → sessionPending=true 且带引擎级计数；空闲 → sessionPending=false（已生效）', async () => {
+    let pending = 1;
+    const h = makeSetModelHarness({ pending: () => pending });
+    const busy = (await h.rpc.handle('session.setSubagentModel', { sessionId: 's1', slug: 'explorer', model: 'gpt-5' }, ctx)) as {
+      applyStatus?: SubagentApplyStatus;
+      sessionPending?: boolean;
+    };
+    expect(busy.applyStatus).toEqual({ engine: 'codex', pending: 1, degraded: false });
+    expect(busy.sessionPending).toBe(true);
+    // 快照必须在改动落定之后取：挪到 await 之前就是旧账（审出回归点，锁顺序）。
+    expect(h.order).toEqual(['set', 'snap']);
+
+    pending = 0;
+    const idle = (await h.rpc.handle('session.setSubagentModel', { sessionId: 's1', slug: 'explorer', model: 'gpt-5-mini' }, ctx)) as {
+      applyStatus?: SubagentApplyStatus;
+      sessionPending?: boolean;
+    };
+    expect(idle.applyStatus?.pending).toBe(0);
+    expect(idle.sessionPending).toBe(false);
+  });
+
+  it('别会话的排队不影响「本会话已生效」的真值（A 空闲落地、B 仍排队）', async () => {
+    // 全局角色表变更把 B 顶成 pending=1；此刻对空闲的 A 做会话级覆盖，A 立即挂起
+    // 落地 —— sessionPending 必须是 false，否则手机端会把「A 已生效」谎报成等待。
+    const h = makeSetModelHarness({ pending: () => 1, sessionPending: () => false });
+    const res = (await h.rpc.handle('session.setSubagentModel', { sessionId: 's1', slug: 'explorer', model: 'gpt-5' }, ctx)) as {
+      applyStatus?: SubagentApplyStatus;
+      sessionPending?: boolean;
+    };
+    expect(res.sessionPending).toBe(false);
+    expect(res.applyStatus?.pending).toBe(1); // 引擎级计数如实保留（设置页状态行用）
+  });
+
+  it('sidechat 分支（spawn 级引擎）不附生效字段：它恒不挂起，报「已生效」是谎报', async () => {
+    const h = makeSetModelHarness({ pending: () => 0, meta: { id: 'sc1', engine: 'codex', sidechat: true } });
+    const res = (await h.rpc.handle('session.setSubagentModel', { sessionId: 'sc1', slug: 'explorer', model: 'gpt-5' }, ctx)) as Record<string, unknown>;
+    expect(res.applyStatus).toBeUndefined();
+    expect(res.sessionPending).toBeUndefined();
+  });
+
+  it('引擎级作用域（opencode/kimi）依旧拒绝：会话级入口不管全局配置', async () => {
+    const h = makeSetModelHarness({ pending: () => 0 });
+    (h.rpc as unknown as { deps: { sessions: { list: () => unknown[] } } }).deps.sessions.list = () => [{ id: 's2', engine: 'opencode' }];
+    await expect(
+      h.rpc.handle('session.setSubagentModel', { sessionId: 's2', slug: 'explore', model: 'gpt-5' }, ctx),
+    ).rejects.toThrow(/engine-wide|invalid_params/);
   });
 });

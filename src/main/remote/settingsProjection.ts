@@ -180,7 +180,7 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
       : undefined;
   const sub = c?.subagent;
   return {
-    // 任务书上限与捕获层同源（TASK_PROMPT_MAX，8KB）：手机下行不再自设更小的
+    // 任务书上限与捕获层同源（TASK_PROMPT_MAX = 64KB）：手机下行不再自设更小的
     // 4KB 刀口 —— 否则源未截断的任务书在手机上被再截一刀、打出「已截断」，
     // 与桌面（读捕获旗标）口径不一致（实测 5228 字的派发任务书就是这样）。
     taskPrompt: c?.taskPrompt ? truncateMiddle(c.taskPrompt, TASK_PROMPT_MAX) : undefined,
@@ -513,16 +513,18 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
 }
 
 /** CronTask → 手机视图：保留 prompt/attachments/cwd/workspaceId 等编辑所需字段；
- *  绑定会话全部不可见（archived/sidechat/race/已删）的任务才过滤掉（多绑任务
- *  任一目标可见即保留，与桌面可见性口径一致）。 */
+ *  仅当绑定会话全部为内部隐藏类（sidechat 分支/赛马角色）时才过滤；绑定已归档
+ *  会话的任务放行（任务已被 pausedByArchive 暂停调度，手机端以暂停态展示并可经
+ *  归档页还原恢复，与桌面 ScheduledView 同口径）；绑定会话已删除也放行（桌面同样
+ *  展示，触发时兜底降级为独立任务）。 */
 export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronTask | undefined {
   const bound = [...new Set([t.sessionId, ...(t.sessionIds ?? [])].filter((x): x is string => !!x))];
   if (bound.length > 0) {
-    const anyVisible = bound.some((id) => {
+    const anyReachable = bound.some((id) => {
       const meta = metas.find((m) => m.id === id);
-      return !!meta && isRemoteVisible(meta);
+      return !meta || (!meta.sidechat && !meta.raceId);
     });
-    if (!anyVisible) return undefined;
+    if (!anyReachable) return undefined;
   }
   return {
     id: t.id,
@@ -547,6 +549,7 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     createdAt: t.createdAt,
     lastRunAt: t.lastRunAt,
     lastResult: t.lastResult,
+    pausedByArchive: t.pausedByArchive,
     lastSessionId: t.lastSessionId && metas.some((m) => m.id === t.lastSessionId && isRemoteVisible(m)) ? t.lastSessionId : undefined,
   };
 }

@@ -32,6 +32,17 @@ describe('captureTaskPrompt 子代理任务书捕获', () => {
     });
   });
 
+  it('上限足够容纳真实长任务书：10KB 级派发任务书不截断（绝对断言，防上限被调回过小）', () => {
+    // 回归锚点：竞赛定稿类任务书（用户原话 + 两份选手方案）实测 8.2KB，曾被 8KB 上限
+    // 拦腰截断、手机端打出「派发任务内容已截断」。这里用**绝对长度**断言（不随常量缩放），
+    // 上限一旦被调回 ≤10KB 这条即红 —— 其余用例都相对 TASK_PROMPT_MAX 取值，锁不住这一点。
+    const REALISTIC_PROMPT = 12 * 1024;
+    const captured = captureTaskPrompt('x'.repeat(REALISTIC_PROMPT));
+    expect(captured?.taskPromptTruncated).toBe(false);
+    expect(captured?.taskPrompt.length).toBe(REALISTIC_PROMPT);
+    expect(TASK_PROMPT_MAX).toBeGreaterThanOrEqual(REALISTIC_PROMPT);
+  });
+
   it('恰为上限不截断；超一字符即截断且显式置 true', () => {
     const exact = 'x'.repeat(TASK_PROMPT_MAX);
     expect(captureTaskPrompt(exact)).toEqual({ taskPrompt: exact, taskPromptTruncated: false });

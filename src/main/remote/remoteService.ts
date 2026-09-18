@@ -1126,10 +1126,20 @@ export class RemoteService {
 
   /** 会话子代理投影。capability 从 shared 单点取：hotApply（claude 热下发）与
    *  global 作用域（opencode 只读、去设置页改）都由它派生，手机端不另立规则。
-   *  只投影 per-role：kimi 是 unified（单一全局模型、无逐角色语义），其设置面在
-   *  引擎设置页，凭空铺 7 行逐角色只会误导。 */
+   *  per-role 引擎投影角色行；unified 引擎（kimi）没有逐角色语义，只投影统一
+   *  模型的只读真值 —— 与桌面 Composer 的 kimi 卡同构（铺 N 行假角色只会误导）。 */
   private buildRemoteSubagents(meta: SessionMeta): SessionRuntimeView['subagents'] {
     const cap = subagentCapability(meta.engine);
+    if (cap?.level === 'unified') {
+      const cfg = this.deps.settings.get().kimiSubagentModel;
+      return {
+        rows: [],
+        unified: { model: cfg?.model ?? 'inherit', force: cfg?.force === true },
+        // kimi 的生效靠共享 server 换代（非会话挂起），且对话内只读 ——
+        // 别让「需挂起后才换角色模型」的静态提示挂到它头上；真实进度走状态行。
+        appliesOnSuspend: false,
+      };
+    }
     if (cap?.level !== 'per-role') return undefined;
     const isGlobal = cap.scope === 'global';
     const stored = this.deps.settings.get().subagentRoles?.[meta.engine] ?? [];

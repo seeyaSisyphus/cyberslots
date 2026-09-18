@@ -121,6 +121,7 @@ export interface MobileTranslations {
   unpin: string;
   pinnedChats: string;
   pinnedQuestionJump: string;
+  pinnedQuestionImage: string;
   lock: string;
   unlock: string;
   locked: string;
@@ -430,6 +431,8 @@ export interface MobileTranslations {
   subagentSuspendHint: string;
   /** 生效进度：还在跑的对话挡着引擎挂起/重启，配置要等它们收尾。 */
   subagentApplyPending: string;
+  /** 会话内改子代理模型且引擎空闲：即刻生效的明确确认（区别于中性的「操作成功」）。 */
+  subagentAppliedNow: string;
   /** kimi 统一子代理模型写不进用户自启的 web 实例（写不进、也不会谎报已生效）。 */
   subagentKimiExternalNotApplied: string;
   /** 排队 → 归零的轻反馈（引擎已按新配置重启）。 */

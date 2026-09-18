@@ -693,6 +693,8 @@ export interface SessionRuntimeView {
   subagents?: {
     rows: Array<{ slug: string; displayName: string; icon?: string; description?: string; model?: string }>;
     overrides?: Record<string, string>;
+    /** unified 引擎（kimi）的统一子代理模型（对话内只读，改动的家在引擎设置页）。 */
+    unified?: { model: string; force: boolean };
     appliesOnSuspend?: boolean;
   };
 }
@@ -1238,6 +1240,8 @@ export interface RemoteCronTask {
   lastRunAt?: number;
   lastResult?: 'ok' | 'error';
   lastSessionId?: string;
+  /** 绑定会话全部已归档导致的调度暂停标记（还原归档时恢复）；手机端据此呈现暂停态。 */
+  pausedByArchive?: boolean;
 }
 
 // ------------------------------------------------------------ cron runs（多目标批量任务运行台账）

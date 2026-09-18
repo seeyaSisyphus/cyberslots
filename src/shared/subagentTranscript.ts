@@ -68,9 +68,13 @@ export function truncateMiddle(text: string, max: number): string {
  * 子代理「任务书」截断上限（字符）。任务书 = 引擎线网上的**真实派发入参**
  * （Claude Task/Agent 的 input.prompt、omp 单发 task 与 fanout 各槽位的 task、
  * opencode / Kimi ACP 的 input.prompt、KAP 的 agent_call display.prompt）。
- * 8KB 足够还原任务全貌，又不会让单条内容把 IPC 与消息落盘吹大。
+ * 上限取 64KB：任务书由**派发方**（模型/技能模板）拼装，长度不受本应用控制 ——
+ * 实测竞赛类流程的定稿任务书把「用户原话 + 两份选手方案」整段带上，单条逼近 10KB，
+ * 旧的 8KB 上限会把它拦腰截断、并在手机上打出「派发任务内容已截断」。放宽到 64KB
+ * 后真实用例不再触发截断（截断仍是防御性兜底：> 64KB 的病态内容不吹爆 IPC 与落盘）。
+ * 展示层不截断（限高滚动由用户自己翻），落盘保留同一上限。
  */
-export const TASK_PROMPT_MAX = 8192;
+export const TASK_PROMPT_MAX = 65536;
 
 /** `captureTaskPrompt` 的产出 —— ToolCallContent 的 taskPrompt 子集。 */
 export interface CapturedTaskPrompt {
