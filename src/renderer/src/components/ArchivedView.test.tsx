@@ -74,6 +74,14 @@ beforeEach(() => {
     sessionMessagesGet: vi.fn().mockResolvedValue([]),
     sessionWarmUp: vi.fn().mockResolvedValue(undefined),
     sessionSearch: vi.fn().mockImplementation(async ({ query }: { query: string }): Promise<SearchHit[]> => {
+      // 'needle2'：换词用例的第二组结果集（验证会话行折叠态随搜索词重置）。
+      if (query === 'needle2') {
+        return [{ sessionId: 's-1', kind: 'content', messageId: 'm-9', snippet: '换词 needle2 命中', msgKind: 'text' }];
+      }
+      // 'titleonly'：只有标题命中的会话（无正文命中 → 折叠开关应退化为静态角标）。
+      if (query === 'titleonly') {
+        return [{ sessionId: 's-1', kind: 'title', snippet: 'A 归档会话 titleonly 标题' }];
+      }
       if (query === 'needle') {
         return [
           { sessionId: 's-1', kind: 'title', snippet: 'A 归档会话 needle 标题' },
@@ -175,6 +183,149 @@ describe('ArchivedView', () => {
     expect(highlight?.sessionId).toBe('s-1');
     expect(highlight?.messageId).toBe('m-1');
     expect(highlight?.query).toBe('needle');
+  });
+
+  it('collapses a session hit list from the match-count toggle without opening the session', async () => {
+    // 折叠开关是独立小按钮：点它不得冒泡成「打开会话 / 切换选中」。
+    const selectSessionSpy = vi.spyOn(useChatStore.getState(), 'selectSession');
+    const markRead = window.cyberslots.sessionMarkRead as unknown as ReturnType<typeof vi.fn>;
+    try {
+      await mount(<ArchivedView />);
+      const input = document.body.querySelector('input')!;
+
+      await act(async () => {
+        typeInput(input, 'needle');
+        await vi.advanceTimersByTimeAsync(300);
+      });
+
+      const row = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+      // 命中条目挂在会话行所在的外层容器里（行内只有会话行本体 + 折叠开关）。
+      const scope = row.parentElement as HTMLElement;
+      const toggle = row.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      expect(toggle).toBeDefined();
+
+      // 默认展开：匹配数可见（开关主体），标题命中 + 正文命中条目都渲染。
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      // 读屏上下文：aria-label 带会话标题（不断言翻译串本体）。
+      const expandLabel = toggle.getAttribute('aria-label')!;
+      expect(expandLabel).toContain(mockSessions[0]!.title);
+      expect(toggle.textContent).toContain('2');
+      expect(scope.textContent).toContain('标题匹配');
+      expect(scope.textContent).toContain('正文命中 needle 的上下文');
+
+      await act(async () => {
+        toggle.click();
+      });
+
+      // 折叠：命中条目整体隐藏，匹配数仍可见（折叠态也知道「N 处匹配」）。
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      const collapseLabel = toggle.getAttribute('aria-label')!;
+      expect(collapseLabel).toContain(mockSessions[0]!.title);
+      expect(collapseLabel).not.toBe(expandLabel);
+      expect(toggle.textContent).toContain('2');
+      expect(scope.textContent).not.toContain('标题匹配');
+      expect(scope.textContent).not.toContain('正文命中 needle 的上下文');
+      // 折叠只作用于本会话：其它会话的命中条目不受影响。
+      expect(document.body.textContent).toContain('另一条 needle');
+      // 未触发行点击副作用（不打开会话：不选中、不标已读）。
+      expect(selectSessionSpy).not.toHaveBeenCalled();
+      expect(markRead).not.toHaveBeenCalled();
+      expect(useChatStore.getState().activeSessionId).toBeNull();
+
+      // 再点一次恢复展开。
+      await act(async () => {
+        toggle.click();
+      });
+      expect(toggle.getAttribute('aria-expanded')).toBe('true');
+      expect(toggle.getAttribute('aria-label')).toBe(expandLabel);
+      expect(scope.textContent).toContain('正文命中 needle 的上下文');
+
+      // 只追加尾随空格：trim 后仍是同一搜索词 → 折叠态保留（与另两端同口径）。
+      await act(async () => {
+        toggle.click();
+      });
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      await act(async () => {
+        typeInput(input, 'needle ');
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(scope.textContent).not.toContain('正文命中 needle 的上下文');
+
+      // 换真·新搜索词 → 折叠态重置为展开，新结果集不会被残留的隐藏态吞掉。
+      await act(async () => {
+        typeInput(input, 'needle2');
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      const rowAfter = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+      const scopeAfter = rowAfter.parentElement as HTMLElement;
+      const toggleAfter = rowAfter.querySelector<HTMLButtonElement>('button[aria-expanded]')!;
+      expect(toggleAfter.getAttribute('aria-expanded')).toBe('true');
+      expect(scopeAfter.textContent).toContain('换词 needle2 命中');
+      expect(selectSessionSpy).not.toHaveBeenCalled();
+    } finally {
+      selectSessionSpy.mockRestore();
+    }
+  });
+
+  it('degrades to a static match badge when only the title matches', async () => {
+    const selectSessionSpy = vi.spyOn(useChatStore.getState(), 'selectSession');
+    try {
+      await mount(<ArchivedView />);
+      const input = document.body.querySelector('input')!;
+
+      await act(async () => {
+        typeInput(input, 'titleonly');
+        await vi.advanceTimersByTimeAsync(300);
+      });
+
+      const row = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+      const scope = row.parentElement as HTMLElement;
+      // 只有标题命中 → 没有可收起的正文行：不渲染折叠开关（无 aria-expanded 按钮）。
+      expect(row.querySelector('button[aria-expanded]')).toBeNull();
+      // 命中数退化为静态角标，仍然可见。
+      const badge = [...row.querySelectorAll<HTMLSpanElement>('span')].find(
+        (el) => el.className.includes('rounded-full') && el.textContent?.trim() === '1',
+      );
+      expect(badge).toBeDefined();
+
+      // 「仅标题」模式下不存在正文命中 → 所有行都退化为静态角标。
+      const modeBtn = (label: string): HTMLButtonElement | undefined =>
+        [...document.body.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+          (b.textContent ?? '').trim().startsWith(label),
+        );
+      await act(async () => {
+        modeBtn('仅标题')!.click();
+      });
+      expect(document.body.querySelector('[data-session-id] button[aria-expanded]')).toBeNull();
+      await act(async () => {
+        modeBtn('全部')!.click();
+      });
+
+      // 「标题匹配」行仍在，点击它照常直达会话（并关闭归档弹窗）。
+      const titleHitRow = [...scope.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('标题匹配'),
+      );
+      expect(titleHitRow).toBeDefined();
+      await act(async () => {
+        titleHitRow!.click();
+      });
+      expect(selectSessionSpy).toHaveBeenCalledWith('s-1');
+      expect(useChatStore.getState().activeSessionId).toBe('s-1');
+      expect(useChatStore.getState().archivedOpen).toBe(false);
+
+      // 会话行本体点击仍是「打开会话」：降级只改角标形态，不动既有交互。
+      await act(async () => {
+        useChatStore.setState({ archivedOpen: true, activeSessionId: null });
+      });
+      const rowAgain = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
+      await act(async () => {
+        rowAgain.click();
+      });
+      expect(useChatStore.getState().activeSessionId).toBe('s-1');
+    } finally {
+      selectSessionSpy.mockRestore();
+    }
   });
 
   it('supports batch selection, project-level select all, and batch deletion', async () => {

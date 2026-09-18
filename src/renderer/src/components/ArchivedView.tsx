@@ -1477,6 +1477,16 @@ function ArchivedRow({
   const selectSession = useChatStore((s) => s.selectSession);
   const archiveSession = useChatStore((s) => s.archiveSession);
 
+  // 本会话命中列表折叠态：默认展开。换搜索词 = 换结果集，残留折叠会让新词
+  // 命中静默隐藏 —— 搜索词一变即回默认展开。边界取 trim 后的词（与桌面
+  // GlobalSearchDialog / 移动端 SearchSheet 同口径：只追加尾随空格不算换词）；
+  // 状态随组件卸载自然清理，不引入跨行共享状态，避免一行折叠带走其他行。
+  const trimmedQuery = searchQuery.trim();
+  const [hitsCollapsed, setHitsCollapsed] = useState(false);
+  useEffect(() => {
+    setHitsCollapsed(false);
+  }, [trimmedQuery]);
+
   const openSession = (): void => {
     // 查看不强制还原 —— 仍是归档态，只是临时打开阅读。
     selectSession(meta.id);
@@ -1484,6 +1494,11 @@ function ArchivedRow({
   };
 
   const searching = searchQuery.trim().length > 0;
+
+  // 折叠只在「真能收起至少一条正文命中行」时有意义：仅标题命中的会话（典型即
+  // 「标题匹配」结果）点了没有任何收益，还多一层状态 —— 退化为静态角标；
+  // 该行命中列表也恒按展开渲染，标题命中行点击直达会话的能力不受影响。
+  const foldable = searchMode !== 'titles' && (result?.contentHits.length ?? 0) > 0;
 
   return (
     <div>
@@ -1511,11 +1526,35 @@ function ArchivedRow({
           <span className="min-w-0 flex-1 truncate text-ui text-ink">
             {searching && result ? <HighlightText text={meta.title} query={searchQuery} /> : meta.title}
           </span>
-          {searching && result && (
+          {/* 折叠开关（仅 foldable 会话渲染）：整行点击面是「打开会话」，故这里必须
+              stopPropagation 独立成钮；搜索态常显可点，不与还原/删除的 group-hover
+              显隐联动。命中数（totalMatches）始终可见 —— 它就是「该会话 N 处匹配」
+              的唯一指示；仅标题命中时退化为静态角标，不提供无收益的折叠。 */}
+          {searching && result && (foldable ? (
+            <Tip content={hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}>
+              <button
+                type="button"
+                aria-expanded={!hitsCollapsed}
+                aria-label={`${meta.title}：${hitsCollapsed ? t('searchGroupExpand') : t('searchGroupCollapse')}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setHitsCollapsed((c) => !c);
+                }}
+                className="flex h-6 shrink-0 items-center gap-0.5 rounded-full bg-bg-panel px-1.5 text-[9.5px] tabular-nums text-ink-faint transition hover:bg-bg-active hover:text-ink"
+              >
+                {hitsCollapsed ? (
+                  <ChevronRight size={12} className="shrink-0 transition-transform" />
+                ) : (
+                  <ChevronDown size={12} className="shrink-0 transition-transform" />
+                )}
+                <span>{result.totalMatches}</span>
+              </button>
+            </Tip>
+          ) : (
             <span className="shrink-0 rounded-full bg-bg-panel px-1.5 py-0.5 text-[9.5px] tabular-nums text-ink-faint">
               {result.totalMatches}
             </span>
-          )}
+          ))}
           {/* 非响应式读语言：本视图随 settings 变更重渲染，相对时间随之刷新。 */}
           <span className="shrink-0 text-[10.5px] tabular-nums text-ink-faint">
             {timeAgo(meta.updatedAt, useChatStore.getState().settings?.language ?? 'zh')}
@@ -1547,7 +1586,7 @@ function ArchivedRow({
         </div>
       </Tip>
 
-      {searching && result && (
+      {searching && result && (!foldable || !hitsCollapsed) && (
         <div className="ml-[94px] mr-2.5 mt-0.5 flex flex-col gap-0.5">
           {searchMode !== 'messages' && result.titleHit && (
             <button
