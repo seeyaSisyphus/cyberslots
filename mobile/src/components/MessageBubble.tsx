@@ -1,8 +1,5 @@
-import { useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
-import { MobileMdLink } from './MobileMdLink';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
@@ -11,13 +8,11 @@ import { PromptActionMenu } from './PromptActionMenu';
 import { RowIconSlot, ThinkingBlock } from './TurnParts';
 import { useLongPress } from '../hooks/useLongPress';
 import { useT } from '../i18n';
-import { MdFenceScope, MdStreamingContext } from './mdFence';
-import MdPre from './MdCodeBlock';
+import { FileRefChip, Md } from './MdBody';
 import { haptics } from '../services/haptics';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
-import { fileChipMarker, fileChipName, looksLikeFilePath, splitTextByMarkers } from '@shared/fileChips';
+import { fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
 import FileIcon from './workspace/fileIcons';
-import { MdInPreContext } from './mdFence';
 import type { RemoteSelectionRef } from '../rpc/protocol';
 
 const STATUS_LABEL: Record<string, string> = {
@@ -132,12 +127,25 @@ export function MessageBubble({
         </div>
       );
     case 'system':
+      // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
+      if (msg.text.startsWith('⇄'))
+        return (
+          <div
+            className="flex items-center gap-3 py-1 text-[11px] text-ink-faint min-w-0 max-w-full px-2"
+            style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+          >
+            <span className="h-px flex-1 bg-line" />
+            <span className="shrink-0">{msg.text}</span>
+            <span className="h-px flex-1 bg-line" />
+          </div>
+        );
+      // 安静的左对齐小字提示行（后台任务完成公告、goal 完成公告等），不加高亮框不居中。
       return (
         <div
-          className="text-center text-[11px] min-w-0 max-w-full whitespace-pre-wrap [overflow-wrap:anywhere] break-words px-2"
+          className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint min-w-0 max-w-full [overflow-wrap:anywhere] break-words"
           style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
         >
-          — {sanitizeGoalSystemMessage(msg.text)} —
+          {sanitizeGoalSystemMessage(msg.text)}
         </div>
       );
     default:
@@ -380,41 +388,8 @@ function RaceResultCard({
 /** 用户气泡折叠阈值：text-[13.5px] 约 10 行。 */
 const USER_TEXT_CLAMP_PX = 220;
 
-/** 文件引用胶囊（用户气泡魔法贴 + AI 正文行内代码 FileChip 共用）：视觉对齐
- *  桌面 FileChip（border-line 细边框 + mono 0.9em 全路径 + align-baseline，
- *  1px 光学下移由 .file-chip 承载）；onOpen 缺省时退化为纯展示（无按钮语义）。 */
-function FileRefChip({ path, onOpen }: { path: string; onOpen?: (path: string) => void }): JSX.Element {
-  const base = path.split(/[\\/]/).pop() ?? path;
-  const inner = (
-    <>
-      {/* 图标 -translate-y-px 光学校正与桌面 FileChip 同手法（items-center 几何居中
-          后图标墨迹偏底部，上移 1px 与 mono 文字质量中心重合）。 */}
-      <span className="inline-flex shrink-0 -translate-y-px self-center">
-        <FileIcon name={base} size={12} />
-      </span>
-      <span className="truncate">{path}</span>
-    </>
-  );
-  const cls = 'file-chip inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-bg-panel px-1.5 py-px align-baseline font-mono text-[0.9em] text-ink-soft';
-  if (!onOpen) return <span className={cls}>{inner}</span>;
-  return (
-    <button type="button" onClick={() => onOpen(path)} className={`${cls} transition active:bg-bg-hover active:text-ink`}>
-      {inner}
-    </button>
-  );
-}
-
-/** AI 正文行内代码分流（桌面 MdCode 同契约）：非围栏块内且内容像文件路径
- *  （共享 looksLikeFilePath 单实现）→ 可点击 FileChip；onOpenFileRef 缺省
- *  （赛马泳道/分支对话等无文件预览通道场景）退化为普通行内代码。 */
-function MdCodeChip({ className, children, onOpenFileRef }: { className?: string; children?: ReactNode; onOpenFileRef?: (path: string) => void }): JSX.Element {
-  const inPre = useContext(MdInPreContext);
-  const raw = typeof children === 'string' ? children : null;
-  if (!inPre && raw && onOpenFileRef && looksLikeFilePath(raw)) {
-    return <FileRefChip path={raw.trim()} onOpen={onOpenFileRef} />;
-  }
-  return <code className={className}>{children}</code>;
-}
+/** 文件引用胶囊 / 行内代码分流 / markdown 正文块统一在 MdBody（唯一实现）——
+ *  子代理卡的结果摘要段也要用同一条管线，就地复用会与 TurnParts 成环。 */
 
 /** 选区/批注魔法贴胶囊（用户气泡）：代码选区 = 文件图标 + 名 + #L 行号副标签；
  *  终端选区 = Terminal 图标 + 名 + N 行副标签；批注 = 🔖 + 批注文案。
@@ -723,45 +698,5 @@ function CircleCheckIcon({ size, style }: { size: number; style?: React.CSSPrope
   );
 }
 
-/** 稳定的 pre 渲染器：流式更新/渐进前插导致父级重渲染时，ReactMarkdown 的
- *  inline components 若每次都是新函数，会被 React 当作不同类型而卸载重建 code
- *  节点，横向滚动位置随之归零。模块级常量保证同一代码块实例在重渲染中存活。 */
-function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
-  return <MdPre>{children}</MdPre>;
-}
+/** markdown 正文块：见 MdBody（StableMdPre / MdCodeChip / FileRefChip 同处一模块）。 */
 
-
-function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: string; onImage: (src: string) => void; streaming?: boolean; onOpenFileRef?: (path: string) => void }): JSX.Element {
-  return (
-    <MdStreamingContext.Provider value={streaming}>
-      <MdFenceScope text={text}>
-        <div className="md-body">
-          <ReactMarkdown
-            remarkPlugins={defaultRemarkPlugins}
-            urlTransform={markdownUrlTransform}
-            rehypePlugins={defaultRehypePlugins}
-            components={{
-              pre: StableMdPre,
-              // 行内代码像文件路径 → 可点击 FileChip（桌面 MessageItem MdCode 同契约）；
-              // 围栏块内由 MdInPreContext 排除，路径代码块保持源码渲染。
-              code: (props) => <MdCodeChip {...props} onOpenFileRef={onOpenFileRef} />,
-              // 本地文件链接 → 调用方打开文件预览面板（手机端无浏览器入口）；
-              // http(s) 与不认识的 href 保持默认锚点行为。
-              a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFileRef} />,
-              img: (props) => (
-                <img
-                  {...props}
-                  onClick={() => typeof props.src === 'string' && onImage(props.src)}
-                  className="max-w-full cursor-zoom-in rounded-xl"
-                  style={{ maxHeight: 320, objectFit: 'contain' }}
-                />
-              ),
-            }}
-          >
-            {text}
-          </ReactMarkdown>
-        </div>
-      </MdFenceScope>
-    </MdStreamingContext.Provider>
-  );
-}

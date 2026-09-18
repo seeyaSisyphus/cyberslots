@@ -60,7 +60,7 @@ describe('MessageBubble 防溢出断行', () => {
     host.remove();
   });
 
-  it('system 消息正确挂载防撑破与断行样式', async () => {
+  it('system 消息正确挂载防撑破与断行样式且普通通知左对齐显示', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -69,7 +69,7 @@ describe('MessageBubble 防溢出断行', () => {
       kind: 'system',
       id: 'sys-1',
       turnId: 1,
-      text: '⇄ 已切换引擎 DeepSeek Harness → Oh My Pi，上下文已接续',
+      text: '后台任务已完成，结果将在本轮结束后自动接续。',
       createdAt: Date.now(),
     };
 
@@ -77,12 +77,46 @@ describe('MessageBubble 防溢出断行', () => {
       root.render(<MessageBubble msg={systemMsg} />);
     });
 
-    const sysEl = host.querySelector('.text-center') as HTMLElement;
+    const sysEl = host.firstElementChild as HTMLElement;
     expect(sysEl).toBeTruthy();
     expect(sysEl.className).toContain('min-w-0');
     expect(sysEl.className).toContain('max-w-full');
     expect(sysEl.className).toContain('[overflow-wrap:anywhere]');
+    expect(sysEl.className).toContain('text-ink-faint');
+    expect(sysEl.className).not.toContain('text-center');
+    expect(sysEl.textContent).toBe('后台任务已完成，结果将在本轮结束后自动接续。');
+    expect(sysEl.textContent).not.toContain('—');
     expect(sysEl.style.overflowWrap).toBe('anywhere');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('引擎切换系统消息渲染为居中横线分割线', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const switchMsg: RemoteMessage = {
+      kind: 'system',
+      id: 'sys-switch',
+      turnId: 1,
+      text: '⇄ 已切换引擎 DeepSeek Harness → Oh My Pi，上下文已接续',
+      createdAt: Date.now(),
+    };
+
+    await act(async () => {
+      root.render(<MessageBubble msg={switchMsg} />);
+    });
+
+    const switchEl = host.firstElementChild as HTMLElement;
+    expect(switchEl).toBeTruthy();
+    expect(switchEl.className).toContain('flex');
+    expect(switchEl.className).toContain('items-center');
+    expect(switchEl.className).toContain('min-w-0');
+    expect(switchEl.className).toContain('max-w-full');
+    expect(switchEl.textContent).toBe('⇄ 已切换引擎 DeepSeek Harness → Oh My Pi，上下文已接续');
+    expect(switchEl.querySelectorAll('.bg-line')).toHaveLength(2);
 
     await act(async () => root.unmount());
     host.remove();
