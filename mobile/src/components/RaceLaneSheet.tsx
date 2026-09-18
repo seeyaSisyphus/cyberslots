@@ -21,9 +21,7 @@ import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from '../rpc/prot
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useBackIntercept } from '../hooks/useBackIntercept';
-import { renderItemHeadId, renderItemKey } from '../pages/messageWindow';
 import { ApprovalCard } from './ApprovalCard';
-import { BackToBottom } from './BackToBottom';
 import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
@@ -31,7 +29,8 @@ import { MOBILE_ROLE_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './Ra
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
 import { Sheet } from './Sheet';
-import { RenderItemNode, buildRenderItems, type StreamRenderContext } from './StreamItems';
+import { buildRenderItems, type StreamRenderContext } from './StreamItems';
+import { StreamPane } from './StreamPane';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
 const EMPTY_ITEMS: ReturnType<typeof buildRenderItems> = [];
@@ -121,33 +120,6 @@ export default function RaceLaneSheet({
 
   useBackIntercept(!!role, onClose, { modal: 'race-lane' });
   useBackIntercept(approvalOpen, () => setApprovalOpen(false), { modal: 'race-lane-approval' });
-
-  // 流式贴底跟随：新消息到达且用户未上划时自动贴底；上划（距底 > 48px）即解锁。
-  const bodyRef = useRef<HTMLDivElement>(null);
-  const pinRef = useRef(true);
-  const [atBottom, setAtBottom] = useState(true);
-  useEffect(() => {
-    pinRef.current = true;
-    setAtBottom(true);
-  }, [laneKey]);
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (el && pinRef.current) el.scrollTop = el.scrollHeight;
-  }, [messages, laneKey]);
-
-  const onBodyScroll = (e: React.UIEvent<HTMLDivElement>): void => {
-    const el = e.currentTarget;
-    const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
-    pinRef.current = bottom;
-    setAtBottom(bottom);
-  };
-  const scrollToBottom = (): void => {
-    const el = bodyRef.current;
-    if (!el) return;
-    el.scrollTop = el.scrollHeight;
-    pinRef.current = true;
-    setAtBottom(true);
-  };
 
   const ctx: StreamRenderContext = {
     sessionEngine: cfg?.engine,
@@ -239,13 +211,8 @@ export default function RaceLaneSheet({
           </div>
         </div>
 
-        <div className="relative min-h-0 flex-1">
-          <div
-            ref={bodyRef}
-            onScroll={onBodyScroll}
-            className="h-full overflow-y-auto overflow-x-hidden px-4 py-3"
-          >
-            {laneApprovals.length > 0 && (
+        <StreamPane items={items} ctx={ctx} scrollKey={laneKey} before={
+            laneApprovals.length > 0 && (
               <button
                 type="button"
                 onClick={() => {
@@ -271,20 +238,8 @@ export default function RaceLaneSheet({
                   {t('reviewApproval')} {'›'} 
                 </span>
               </button>
-            )}
-
-            {messages.length > 0 ? (
-              <div key={laneKey} className="view-enter space-y-2 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
-                {items.map((it) => {
-                  const key = renderItemKey(it);
-                  return (
-                    <div key={key} data-msg-id={renderItemHeadId(it) ?? key}>
-                      <RenderItemNode it={it} ctx={ctx} />
-                    </div>
-                  );
-                })}
-              </div>
-            ) : fetchState === 'failed' ? (
+            )
+        } empty={fetchState === 'failed' ? (
               <div className="flex h-full min-h-40 flex-col items-center justify-center gap-2 text-[12px]" style={{ color: 'var(--ink-faint)' }}>
                 <span>{t('raceLaneLoadFailed')}</span>
                 <button
@@ -308,9 +263,7 @@ export default function RaceLaneSheet({
                 {t('raceNoOutput')}
               </div>
             )}
-          </div>
-          <BackToBottom show={!atBottom && messages.length > 0} onClick={scrollToBottom} />
-        </div>
+        />
       </Sheet>
 
       {/* 等待审批直通应答（嵌套 Sheet 盖在执行过程之上；应答成功后 approval.resolved

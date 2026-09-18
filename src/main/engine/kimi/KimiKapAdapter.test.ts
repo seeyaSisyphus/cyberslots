@@ -242,6 +242,22 @@ const upserts = (events: EngineEvent[]) =>
 const agentCallDisplay = { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' };
 
 describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
+  it('卡片 text 与捕获任务书同源同规范化（去重判定依赖两者全等）', async () => {
+    // 渲染层用 `text === taskPrompt` 判定「这份文本就是任务书」（不再当结果摘要重复渲染）。
+    // 若 text 写未 trim 的原文，首尾空白（或 >8KB 截断）时二者不等 → 任务书会被重复显示。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-ws',
+      name: 'Agent',
+      display: { kind: 'agent_call', agent_name: 'explore', prompt: '  带空白的任务书  ' },
+    });
+    const card = upserts(events).find((e) => e.toolCallId === 'tc-ws');
+    expect(card?.content?.taskPrompt).toBe('带空白的任务书');
+    expect(card?.content?.text).toBe('带空白的任务书'); // 同源同规范化 → 去重判定成立
+    await adapter.dispose();
+  });
+
+
   it('前台 Agent：spawned 升级父卡标题，终态摘要与 tool.result 全文落同一张卡', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', { toolCallId: 'tc-1', name: 'Agent', display: agentCallDisplay });
@@ -266,6 +282,11 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     expect(card.some((e) => e.content?.progress?.line === '正在读源码…')).toBe(true);
     // 终态：先摘要、后 tool.result 全文，同一卡 id。
     expect(card.filter((e) => e.status === 'completed').map((e) => e.content?.text)).toEqual(['摘要', '完整报告']);
+    // 任务书 = agent_call display.prompt（args 无 prompt），一对一落在归并后的
+    // 父工具卡（= 该子代理自己的卡）上。
+    expect(card[0]!.content).toMatchObject({ taskPrompt: '去调查', taskPromptTruncated: false });
+    // 类别徽标数据源 = display.agent_name。
+    expect(card[0]!.content?.subagent?.agentType).toBe('explore');
     await adapter.dispose();
   });
 
@@ -378,6 +399,10 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     expect(ups.some((e) => e.toolCallId === 'subagent:sa-1' && e.title?.startsWith('#02 '))).toBe(true);
     // 父卡不被成员事件改写（聚合结果由 swarm 的 tool.result 承载）。
     expect(ups.filter((e) => e.toolCallId === 'tc-swarm')).toHaveLength(1);
+    // 父任务书绝不复制到成员卡：N 个成员共享同一 parentToolCallId，父 display
+    // 的「并行调查」是整批编排指令，不是任何单个成员的任务书。
+    expect(ups.filter((e) => e.toolCallId.startsWith('subagent:'))).not.toHaveLength(0);
+    expect(ups.filter((e) => e.toolCallId.startsWith('subagent:')).every((e) => e.content?.taskPrompt === undefined)).toBe(true);
     await adapter.dispose();
   });
 
@@ -554,7 +579,7 @@ describe('KimiKapAdapter 后台任务挂起账本（background.task.*）', () =>
 
 // ---------------------------------------------------------------- 等待卡标题换名
 
-describe('KimiKapAdapter 后台任务等待卡标题（task id → 可读名）', () => {
+describe('KimiKapAdapter 后台任务等待卡（标题改名 + bgWait 标记）', () => {
   it('background.task.started 登记的 description → 等待卡标题换成任务名', async () => {
     const { adapter, as, events } = makeBgAdapter();
     as.onEvent('background.task.started', {
@@ -567,6 +592,8 @@ describe('KimiKapAdapter 后台任务等待卡标题（task id → 可读名）'
     });
     const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
     expect(wait?.title).toBe('等待后台任务：跑 WorktreeMergeSheet 测试');
+    // 等待卡标记：这张卡是「等」不是子代理，渲染层据此换沙漏图标。
+    expect(wait?.content?.bgWait).toBe(true);
     await adapter.dispose();
   });
 
@@ -605,7 +632,7 @@ describe('KimiKapAdapter 后台任务等待卡标题（task id → 可读名）'
     await adapter.dispose();
   });
 
-  it('未登记的 task id → 标题保持原样', async () => {
+  it('未登记的 task id → 标题保持原样，但仍打等待卡标记', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', {
       toolCallId: 'tc-wait',
@@ -614,6 +641,52 @@ describe('KimiKapAdapter 后台任务等待卡标题（task id → 可读名）'
     });
     const wait = upserts(events).find((e) => e.toolCallId === 'tc-wait');
     expect(wait?.title).toBe('Waiting up to 300s for task bash-unknown9');
+    // 改名失败只是拿不到可读名，不影响「这是一张等待卡」的判定。
+    expect(wait?.content?.bgWait).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('普通工具卡与子代理卡不打等待标（沙漏只属于等待卡）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-sh', name: 'Bash', display: { kind: 'command', command: 'npm test' } });
+    as.onEvent('tool.call.started', { toolCallId: 'tc-agent', name: 'Agent', display: agentCallDisplay });
+    const sh = upserts(events).find((e) => e.toolCallId === 'tc-sh');
+    const agent = upserts(events).find((e) => e.toolCallId === 'tc-agent');
+    expect(sh).toBeTruthy(); // 先确认卡确实产生了，再断言没打标 —— 否则「没产出」也会假绿
+    expect(agent).toBeTruthy();
+    expect(sh?.content?.bgWait).toBeUndefined();
+    expect(agent?.content?.bgWait).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('命令卡标题（display.command）过展示清洗：剥 shell 包装', async () => {
+    // KAP 的命令标题 = display.command（引擎给的整条命令行，Windows 上可能带 shell 包装）。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-cmd',
+      name: 'Bash',
+      display: { kind: 'command', command: '"C:\\pwsh.exe" -Command \'ls mobile && echo hi\'' },
+    });
+    const card = upserts(events).find((e) => e.toolCallId === 'tc-cmd');
+    expect(card?.title).toBe('ls mobile && echo hi');
+    // 原始命令行另存 content.command（展开区可查原文）。
+    expect(card?.content?.command).toBe('"C:\\pwsh.exe" -Command \'ls mobile && echo hi\'');
+    await adapter.dispose();
+  });
+
+  it('带 display 的工具即便描述撞上等待文案也不打标、不改名（文案碰撞边界）', async () => {
+    // 真等待卡的判定附加「无 display 标题」：Bash 的命令行里出现同一句话，这张卡
+    // 仍是普通命令卡（否则会被伪装成沙漏等待卡 + 标题被改写成「等待后台任务：…」）。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', {
+      toolCallId: 'tc-collide',
+      name: 'Bash',
+      display: { kind: 'command', command: 'rg -n "Waiting up to 300s for task bash-abc" docs' },
+    });
+    const card = upserts(events).find((e) => e.toolCallId === 'tc-collide');
+    expect(card).toBeTruthy();
+    expect(card?.content?.bgWait).toBeUndefined();
+    expect(card?.title).toBe('rg -n "Waiting up to 300s for task bash-abc" docs');
     await adapter.dispose();
   });
 });

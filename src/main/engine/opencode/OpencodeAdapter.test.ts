@@ -318,7 +318,7 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     state: {
       status: over?.status ?? 'completed',
       title: '调研方案',
-      input: { description: '调研方案', prompt: '…', background: true },
+      input: { description: '调研方案', prompt: '…', background: true, subagent_type: 'explore' },
       metadata: { background: true, jobId: `job-${over?.callID ?? 'c1'}` },
       output: '<task id="job-c1" state="running">…</task>',
     },
@@ -354,6 +354,10 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     expect(ups[0]!.toolName).toBe('task');
     expect(ups[0]!.content).toMatchObject({ receipt: true, text: '已在后台运行，完成后自动汇报 — 调研方案' });
     expect(ups[0]!.content?.background).toBeUndefined();
+    // 回执文案只交代去向，任务书取真实派发入参 input.prompt。
+    expect(ups[0]!.content).toMatchObject({ taskPrompt: '…', taskPromptTruncated: false });
+    // 类别徽标数据源 = input.subagent_type。
+    expect(ups[0]!.content?.subagent?.agentType).toBe('explore');
     await adapter.dispose();
   });
 
@@ -378,6 +382,8 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     expect(ups).toHaveLength(1);
     expect(ups[0]!.content?.receipt).toBeUndefined();
     expect(ups[0]!.content?.text).toBe('<task id="job-c1" state="running">…</task>');
+    // 前台 task 同样带任务书（与后台回执卡同口径）。
+    expect(ups[0]!.content?.taskPrompt).toBe('…');
     await adapter.dispose();
   });
 

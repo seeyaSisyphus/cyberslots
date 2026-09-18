@@ -14,7 +14,7 @@
  *  - `SubagentTranscriptModal`：⤢ 全屏只读模态（Esc / 点遮罩 / ✕ 关闭，
  *    复刻 RaceView.LaneZoom 的遮罩壳）。
  */
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { ChevronDown, ChevronRight, Clock, X } from 'lucide-react';
 
@@ -24,7 +24,8 @@ import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, t
 import { fmtElapsed } from '@shared/format';
 import { defaultRehypePlugins, defaultRemarkPlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
-import { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
+import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
+import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
@@ -87,18 +88,30 @@ function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'work
 /** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
 function TranscriptItem({ it }: { it: TxStreamItem }): JSX.Element {
-  const t = useT();
   const [open, setOpen] = useState(false);
   if (it.type === 'tools') {
-    const n = String(it.entries.length);
-    const label = it.gkind === 'explore' ? t('subagentExplored', { n }) : t('subagentRan', { n });
+    // 摘要文案与主对话 ToolGroup 逐字同口径（MessageList.tsx:246-257）：只数
+    // 工具卡（不计思考行）、explore 拆 files/searches、复数随数量走；该行是
+    // 引擎行为的英文标注，不随界面语言变化 —— 与正文保持一致。
+    const tools = (it.entries as TxMessage[]).filter((e) => e.kind === 'tool_call');
+    let summary: string;
+    if (it.gkind === 'shell') {
+      summary = `Ran ${tools.length} ${tools.length === 1 ? 'command' : 'commands'}`;
+    } else {
+      const files = tools.filter((m) => m.toolKind === 'read').length;
+      const searches = tools.length - files;
+      const parts: string[] = [];
+      if (files > 0) parts.push(`${files} ${files === 1 ? 'file' : 'files'}`);
+      if (searches > 0) parts.push(`${searches} ${searches === 1 ? 'search' : 'searches'}`);
+      summary = `Explored ${parts.join(' · ')}`;
+    }
     return (
       <div className="text-ui">
         <button onClick={() => setOpen(!open)} className="group flex items-center gap-2">
           <RowIconSlot>
             <span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />
           </RowIconSlot>
-          <span className="text-[12px] leading-[20px] text-ink-soft">{label}</span>
+          <span className="text-[12px] leading-[20px] text-ink-soft">{summary}</span>
           {open ? (
             <ChevronDown size={12} className="shrink-0 text-ink-faint" />
           ) : (
@@ -153,6 +166,8 @@ export function SubagentTranscriptBody({
   closed,
   className = '',
   style,
+  before,
+  after,
 }: {
   entries: readonly SubagentTranscriptEntry[];
   /** 子代理已终态：整段折成 `Worked for` 一行；进行中保持全程展开。 */
@@ -160,6 +175,9 @@ export function SubagentTranscriptBody({
   className?: string;
   /** 卡内承载时限高（模态传 flex-1 不限高）。 */
   style?: CSSProperties;
+  /** 流首/流末附加段（任务书、结果摘要）：随内容滚动，不占常驻空间。 */
+  before?: ReactNode;
+  after?: ReactNode;
 }): JSX.Element | null {
   const items = useMemo(() => buildTranscriptItems(entries, closed), [entries, closed]);
   const bodyRef = useRef<HTMLDivElement>(null);
@@ -169,7 +187,7 @@ export function SubagentTranscriptBody({
     const el = bodyRef.current;
     if (el && stick.current) el.scrollTop = el.scrollHeight;
   }, [items]);
-  if (!items.length) return null;
+  if (!items.length && !before && !after) return null;
   return (
     <div
       ref={bodyRef}
@@ -180,6 +198,7 @@ export function SubagentTranscriptBody({
       className={`scroll-quiet flex flex-col gap-2 overflow-y-auto overscroll-contain ${className}`}
       style={style}
     >
+      {before}
       {items.map((it) =>
         it.type === 'worked' ? (
           <WorkedRow
@@ -191,6 +210,27 @@ export function SubagentTranscriptBody({
           <TranscriptItem key={it.type === 'tools' ? it.id : it.msg.id} it={it} />
         ),
       )}
+      {after}
+    </div>
+  );
+}
+
+/** 子代理卡的分段块（任务书 / 结果摘要共用）：标签 + markdown 正文 + 左缘强调条 ——
+ *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。与手机端 SubagentResultSummary 同口径。 */
+export function SubagentSection({ label, text, sessionId }: { label: string; text: string; sessionId: string }): JSX.Element {
+  return (
+    <div className="border-t border-line bg-bg-panel px-3 py-2">
+      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{label}</div>
+      <div className="md-body max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
+        <MdFenceScope text={text}>
+          <ReactMarkdown
+            remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins}
+            components={{ code: (props) => <MdCode {...props} sessionId={sessionId} />, pre: MdPre, a: (props) => <MdLink {...props} sessionId={sessionId} /> }}
+          >
+            {text}
+          </ReactMarkdown>
+        </MdFenceScope>
+      </div>
     </div>
   );
 }
@@ -200,15 +240,30 @@ export function SubagentTranscript({
   entries,
   closed,
   maxHeight = 320,
+  taskPrompt,
+  summary,
+  sessionId,
 }: {
   entries: readonly SubagentTranscriptEntry[];
   closed: boolean;
   maxHeight?: number;
+  /** 派发任务书（流首「任务」段；与任务书同文本的 summary 不重复出「结果摘要」段）。 */
+  taskPrompt?: string;
+  summary?: string;
+  /** 行内代码/链接的文件预览通道（与卡内摘要段同口径；必填以免漏传静默退化）。 */
+  sessionId: string;
 }): JSX.Element | null {
-  if (!entries.length) return null;
+  const t = useT();
+  if (!entries.length && !taskPrompt) return null;
   return (
     <div className="border-t border-line bg-bg-panel px-3 py-2">
-      <SubagentTranscriptBody entries={entries} closed={closed} style={{ maxHeight }} />
+      <SubagentTranscriptBody
+        entries={entries}
+        closed={closed}
+        style={{ maxHeight }}
+        before={taskPrompt ? <SubagentSection label={t('subagentBrief')} text={taskPrompt} sessionId={sessionId} /> : undefined}
+        after={summary && summary !== taskPrompt ? <SubagentSection label={t('subagentResult')} text={summary} sessionId={sessionId} /> : undefined}
+      />
     </div>
   );
 }
@@ -219,12 +274,21 @@ export function SubagentTranscriptModal({
   title,
   entries,
   closed,
+  taskPrompt,
+  taskPromptTruncated,
+  summary,
+  sessionId,
   onClose,
 }: {
   open: boolean;
   title: string;
   entries: readonly SubagentTranscriptEntry[];
   closed: boolean;
+  /** 派发任务书 / 收卡摘要：放大视图里与卡片同款分段（任务在最前、结果摘要在最后）。 */
+  taskPrompt?: string;
+  taskPromptTruncated?: boolean;
+  summary?: string;
+  sessionId: string;
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
@@ -253,7 +317,17 @@ export function SubagentTranscriptModal({
           </button>
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
-          <SubagentTranscriptBody entries={entries} closed={closed} className="min-h-0 flex-1" />
+          <SubagentTranscriptBody
+            entries={entries}
+            closed={closed}
+            className="min-h-0 flex-1"
+            before={
+              taskPrompt ? (
+                <SubagentSection label={taskPromptTruncated ? t('subagentPromptTruncated') : t('subagentBrief')} text={taskPrompt} sessionId={sessionId} />
+              ) : undefined
+            }
+            after={summary && summary !== taskPrompt ? <SubagentSection label={t('subagentResult')} text={summary} sessionId={sessionId} /> : undefined}
+          />
         </div>
       </div>
     </div>

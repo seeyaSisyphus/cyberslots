@@ -65,6 +65,44 @@ export function truncateMiddle(text: string, max: number): string {
 }
 
 /**
+ * 子代理「任务书」截断上限（字符）。任务书 = 引擎线网上的**真实派发入参**
+ * （Claude Task/Agent 的 input.prompt、omp 单发 task 与 fanout 各槽位的 task、
+ * opencode / Kimi ACP 的 input.prompt、KAP 的 agent_call display.prompt）。
+ * 8KB 足够还原任务全貌，又不会让单条内容把 IPC 与消息落盘吹大。
+ */
+export const TASK_PROMPT_MAX = 8192;
+
+/** `captureTaskPrompt` 的产出 —— ToolCallContent 的 taskPrompt 子集。 */
+export interface CapturedTaskPrompt {
+  /** 任务书正文（已 trim；超长已按 truncateMiddle 截断）。 */
+  taskPrompt: string;
+  /** 是否发生截断。**显式布尔恒与任务书一起产出** —— 消费端据此提示「已截断」，
+   *  不必靠正文里的省略号反推。 */
+  taskPromptTruncated: boolean;
+}
+
+/**
+ * 子代理派发入参 → 任务书字段（全引擎 + 双端唯一真源）。
+ *
+ * 只认**字面字符串**且 trim 后非空：
+ *  - 非字符串（引擎把 prompt 发成结构化对象 / 数组）一律不产出字段 —— 绝不
+ *    `String(value)` 把 `[object Object]` 当任务书；
+ *  - 空串 / 纯空白同样不产出 —— 卡片展开区宁可缺字段，也不要空一块。
+ * 超长按 `truncateMiddle` 截到 `TASK_PROMPT_MAX`（头 + … + 尾）并显式置
+ * `taskPromptTruncated: true`。
+ *
+ * 调用点只落在**该引擎真的看得到这段派发文本**的地方；绝不从父卡向 swarm
+ * 成员卡复制（见 KimiKapAdapter `onSubagentLifecycle` 的 adopt 注释）。
+ */
+export function captureTaskPrompt(value: unknown): CapturedTaskPrompt | undefined {
+  if (typeof value !== 'string') return undefined;
+  const text = value.trim();
+  if (!text) return undefined;
+  if (text.length <= TASK_PROMPT_MAX) return { taskPrompt: text, taskPromptTruncated: false };
+  return { taskPrompt: truncateMiddle(text, TASK_PROMPT_MAX), taskPromptTruncated: true };
+}
+
+/**
  * 尾沿节流器：窗口内多次 schedule 合并成一次 onFlush，且**尾条必发**（定时器
  * 补齐）—— 子代理过程流按 delta 到达，逐条直发等于把「每次变化重发全文」
  * 的 O(n²) 放大原样搬到 IPC。结构事件（工具开条目 / 结果回填 / 终态）走

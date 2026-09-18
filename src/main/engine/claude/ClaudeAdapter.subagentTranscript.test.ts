@@ -11,7 +11,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
-import { SUBAGENT_TRANSCRIPT_TEXT_MAX } from '@shared/subagentTranscript';
+import { SUBAGENT_TRANSCRIPT_TEXT_MAX, TASK_PROMPT_MAX } from '@shared/subagentTranscript';
 import { ClaudeAdapter } from './ClaudeAdapter';
 
 type Json = Record<string, unknown>;
@@ -104,6 +104,47 @@ describe('ClaudeAdapter 子代理转录：进度行随行 / 防双显 / 尾沿�
     expect(merged).toContain('…');
     // 尾沿发的是卡内最新全文（绝非调度时抓的旧快照）。
     expect(transcriptEmits(events).at(-1)?.content?.progress?.transcript?.[0]?.text).toBe(merged);
+    await adapter.dispose();
+  });
+
+  it('Task/Agent 派发入参 prompt → 卡内容任务书字段（description 之外的完整任务书）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(
+      line({
+        type: 'assistant',
+        message: {
+          content: [
+            { type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计代码', prompt: '  审计 SessionManager 的重试链  ', subagent_type: 'Explore' } },
+          ],
+        },
+      }),
+    );
+    const up = cardUpserts(events).find((e) => e.toolKind === 'task');
+    expect(up?.content?.taskPrompt).toBe('审计 SessionManager 的重试链');
+    expect(up?.content?.taskPromptTruncated).toBe(false);
+    // 类别徽标数据源 = input.subagent_type（派发帧即落，不等收卡）。
+    expect(up?.content?.subagent?.agentType).toBe('Explore');
+    await adapter.dispose();
+  });
+
+  it('空 / 非字符串 prompt 不产任务书字段；超长按 TASK_PROMPT_MAX 截断并显式置标', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 空 prompt：任务书字段缺省（卡片展开区宁可缺字段也不要空一块）。
+    as.handleLine(
+      line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Agent', input: { description: '审计', prompt: '   ' } }] } }),
+    );
+    expect(cardUpserts(events).find((e) => e.toolKind === 'task')?.content).toBeUndefined();
+
+    const long = 'x'.repeat(TASK_PROMPT_MAX) + 'TAIL';
+    as.handleLine(
+      line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-2', name: 'Task', input: { description: '长任务', prompt: long } }] } }),
+    );
+    const capped = events
+      .filter((e): e is Upsert => e.type === 'tool.upsert' && e.toolCallId === 'task-2')
+      .find((e) => e.toolKind === 'task');
+    expect(capped?.content?.taskPromptTruncated).toBe(true);
+    expect(capped?.content?.taskPrompt?.length).toBe(TASK_PROMPT_MAX + 1);
+    expect(capped?.content?.taskPrompt?.endsWith('TAIL')).toBe(true);
     await adapter.dispose();
   });
 

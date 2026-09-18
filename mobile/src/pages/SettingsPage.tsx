@@ -4,7 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { ArrowDown, ArrowUp, RotateCw, X } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
-import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
+import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
@@ -18,6 +18,7 @@ import { InstallCard } from '../components/InstallCard';
 import { PushSettings } from '../components/PushSettings';
 import { MobileSelect } from '../components/SelectSheet';
 import { Segmented } from '../components/Segmented';
+import { SubagentApplyStatusLine } from '../components/SubagentApplyStatusLine';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
@@ -149,19 +150,37 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
 function SubagentRolesSection({
   engine,
   models,
+  modelsAvailable,
   commit,
 }: {
   engine: EngineId;
   models: ReadonlyArray<{ value: string; label: string }>;
+  modelsAvailable: boolean;
   commit: (patch: PublicSettingsPatch) => void;
 }): JSX.Element | null {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
+  const [restoring, setRestoring] = useState(false);
+  const restoringRef = useRef(false);
   const rows = useMemo(
     () => mergedSubagentRoles(engine, settings?.subagentRoles?.[engine]),
     [engine, settings?.subagentRoles],
   );
-  if (rows.length === 0) return null;
+  if (rows.length === 0 && engine !== 'claude') return null;
+  const restorePresets = async (): Promise<void> => {
+    if (engine !== 'claude' || restoringRef.current) return;
+    const current = useRemoteStore.getState();
+    if (!current.settings || current.settings.subagentRoles?.claude?.length) return;
+    restoringRef.current = true;
+    setRestoring(true);
+    try {
+      // 不走乐观 commit：只有服务端确认后的 settings 才展示角色；失败沿用 store 的提示与对账。
+      await current.updateSettings({ subagentRoles: { claude: restoreClaudeSubagentPresets([]) } });
+    } finally {
+      restoringRef.current = false;
+      setRestoring(false);
+    }
+  };
   const scope = subagentCapability(engine)?.scope;
   /** 候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
    *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝 —— 判定单一真源在
@@ -194,12 +213,29 @@ function SubagentRolesSection({
         {t('subagentHint', { follow: t('engineDefaultFollow') })}
         {scope === 'global' ? ` ${t('subagentScopeEngineHint')}` : ''}
       </p>
+      {rows.length === 0 && (
+        <SettingGroup>
+          <div className="space-y-3 px-4 py-3">
+            <p className="text-[12px] leading-relaxed text-ink-faint">{t('subagentEmpty')}</p>
+            <button
+              type="button"
+              disabled={restoring}
+              onClick={() => void restorePresets()}
+              className="flex items-center gap-2 rounded-xl bg-bg-active px-3 py-2 text-[12px] font-medium text-ink transition active:scale-[0.98] disabled:opacity-50"
+            >
+              {restoring && <BrandSpinner size={14} />}
+              {t('subagentRestorePresets')}
+            </button>
+          </div>
+        </SettingGroup>
+      )}
       <SettingGroup>
         {rows.map((r) => (
           <SettingRow key={r.slug} label={r.displayName} hint={r.slug}>
             <MobileSelect
               title={r.displayName}
               value={r.model}
+              disabled={!modelsAvailable || restoring}
               options={options}
               onChange={(model) => setModel(r.slug, model)}
               placeholder={t('engineDefaultFollow')}
@@ -208,6 +244,56 @@ function SubagentRolesSection({
           </SettingRow>
         ))}
       </SettingGroup>
+      {/* 生效进度：codex/omp 改动要等本引擎的对话收尾才挂起换配置（claude 热下发、
+          opencode/kimi 等共享 server 换代，都在主进程算好后推过来）。 */}
+      <SubagentApplyStatusLine engine={engine} />
+    </Section>
+  );
+}
+
+function KimiSubagentSection({ models }: { models: ReadonlyArray<{ value: string; label: string }> }): JSX.Element {
+  const t = useT();
+  const cfg = useRemoteStore((s) => s.settings?.kimiSubagentModel);
+  const [saving, setSaving] = useState(false);
+  const savingRef = useRef(false);
+  const model = cfg?.model ?? 'inherit';
+  const options = [
+    { value: 'inherit', label: t('engineDefaultFollow') },
+    ...(model !== 'inherit' && !models.some((m) => m.value === model) ? [{ value: model, label: model }] : []),
+    ...models.filter((m) => m.value !== 'inherit'),
+  ];
+  const save = async (patch: Partial<NonNullable<PublicSettings['kimiSubagentModel']>>): Promise<void> => {
+    const current = useRemoteStore.getState();
+    const latest = current.settings?.kimiSubagentModel;
+    if (!latest || savingRef.current) return;
+    const next = { ...latest, ...patch };
+    if (next.model === 'inherit') next.force = false;
+    savingRef.current = true;
+    setSaving(true);
+    try {
+      await current.updateSettings({ kimiSubagentModel: next });
+    } finally {
+      savingRef.current = false;
+      setSaving(false);
+    }
+  };
+  return (
+    <Section title={t('kimiSubagentTitle')}>
+      <p className="px-1 text-[11.5px] leading-relaxed text-ink-faint">{t('kimiSubagentHint')}</p>
+      {!cfg && <p className="px-1 text-[11.5px] text-warn">{t('kimiSubagentUpgrade')}</p>}
+      <SettingGroup>
+        <SettingRow label={t('subagentModels')}>
+          <MobileSelect title={t('subagentModels')} value={model} options={options} disabled={!cfg || saving}
+            onChange={(value) => void save({ model: value })} className="max-w-[190px]" />
+        </SettingRow>
+        <SettingRow label={t('kimiSubagentForce')} hint={t('kimiSubagentForceHint')}>
+          <Toggle checked={model !== 'inherit' && cfg?.force === true} disabled={!cfg || saving || model === 'inherit'}
+            onChange={(force) => void save({ force })} />
+        </SettingRow>
+      </SettingGroup>
+      {saving && <BrandSpinner size={14} />}
+      {/* 生效进度：还在跑的 kimi 会话挡着 KAP server 换代；外部实例接管则明确说未应用。 */}
+      <SubagentApplyStatusLine engine="kimi" />
     </Section>
   );
 }
@@ -897,8 +983,15 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
 
             {/* 子代理角色（引擎级作用域）：与桌面设置页同源同形 —— 只提供模型覆盖，
                 其余字段（prompt/tools/description）原样回传不丢。 */}
-            {!catalogLoading && catalog && (
-              <SubagentRolesSection engine={selectedEngine} models={engineModels} commit={commit} />
+            {selectedEngine === 'kimi' && <KimiSubagentSection models={engineModels} />}
+            {selectedEngine !== 'kimi' && (selectedEngine === 'claude' || (!catalogLoading && catalog)) && (
+              <SubagentRolesSection
+                key={selectedEngine}
+                engine={selectedEngine}
+                models={engineModels}
+                modelsAvailable={selectedEngine !== 'claude' || (!catalogLoading && !!catalog?.claude?.models.length)}
+                commit={commit}
+              />
             )}
           </>
         )}

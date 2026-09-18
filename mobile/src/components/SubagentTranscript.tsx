@@ -1,33 +1,17 @@
-/**
- * SubagentTranscript (mobile) — 子代理「自己的对话」视图。
- *
- * 与桌面同源：`@shared/subagentTranscript` 把转录条目还原成消息流，
- * `@shared/turnFold` 做分组与折叠（explore/shell 组、`Worked for`），
- * 渲染落到手机端已有的 TurnParts/StreamItems 组件上 —— 不新造第二套风格。
- *
- * 两种承载：
- *  - `SubagentTranscript`：卡内就地展开（限高内滚，进行中贴底跟随）；
- *  - `SubagentTranscriptSheet`：贴底大抽屉（82vh + 物理返回键拦截），
- *    复刻 RaceLaneSheet 的承载方式。
- */
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
-
+/** 子代理与赛马共用消息渲染与阅读区，仅在此转换转录数据。 */
+import { useMemo, type CSSProperties } from 'react';
 import { buildTranscriptMessages, type TranscriptMessage } from '@shared/subagentTranscript';
-import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
-import { fmtElapsed } from '@shared/format';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
+import { Md } from './MdBody';
 import { useBackIntercept } from '../hooks/useBackIntercept';
+import { useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
-import { Ic, ThinkingBlock, ToolStandalone } from './TurnParts';
-import { MessageBubble } from './MessageBubble';
+import { Ic } from './TurnParts';
+import { BrandSpinner } from './BrandSpinner';
+import { buildRenderItems } from './StreamItems';
+import { StreamPane } from './StreamPane';
 
-type MobileItem = RenderItemOf<RemoteMessage>;
-type MobileStreamItem = StreamItemOf<RemoteMessage>;
-type GroupEntry = GroupEntryOf<RemoteMessage>;
-
-/** 转录消息 → 手机端消息类型：补齐手机端要求的必填字段（status/streaming），
- *  其余字段名与 shared 转换器输出一致，无信息损失。 */
 function toRemote(m: TranscriptMessage): RemoteMessage {
   if (m.kind === 'turn_end') {
     return {
@@ -57,166 +41,70 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
   };
 }
 
-/** 转录 → 渲染项（分组 + 已结束段折叠）。导出供单测直接断言。 */
-export function buildMobileTranscriptItems(entries: readonly RemoteTranscriptEntry[], closed: boolean): MobileItem[] {
+export function buildMobileTranscriptItems(entries: readonly RemoteTranscriptEntry[], closed: boolean, taskPrompt?: string) {
   const messages = buildTranscriptMessages(entries as never, { closed }).map(toRemote);
-  if (!messages.length) return [];
-  return foldFinishedTurns(buildStream(messages), messages);
+  if (taskPrompt?.trim()) messages.unshift({ kind: 'user', id: 'st-prompt', turnId: 0, text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
+  return buildRenderItems(messages, { hideTurnStats: true });
 }
 
-/** 单条流项：工具组折一行摘要，其余落到手机端既有组件。 */
-function TranscriptItem({ it }: { it: MobileStreamItem }): JSX.Element {
-  const t = useT();
-  const [open, setOpen] = useState(false);
-  if (it.type === 'tools') {
-    const n = String(it.entries.length);
-    return (
-      <div className="text-[13px]">
-        <button onClick={() => setOpen(!open)} className="flex items-center gap-2">
-          <span className="h-[12px] w-[3px] shrink-0 rounded-full bg-ink-faint/50" />
-          <span className="text-[12px] leading-[20px] text-ink-soft">
-            {it.gkind === 'explore' ? t('subagentExplored', { n }) : t('subagentRan', { n })}
-          </span>
-          <span className="text-ink-faint">
-            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
-          </span>
-        </button>
-        {open && (
-          <div className="mt-1 flex flex-col gap-0.5 border-l-2 border-line pb-0.5 pl-3.5">
-            {it.entries.map((e) => (
-              <EntryLine key={e.id} entry={e} />
-            ))}
-          </div>
-        )}
+type TranscriptProps = {
+  entries: readonly RemoteTranscriptEntry[];
+  closed: boolean;
+  taskPrompt?: string;
+  taskPromptTruncated?: boolean;
+  /** 收卡摘要（结果摘要段）：卡片与放大弹窗共用同一呈现。 */
+  summary?: string;
+  taskId?: string;
+};
+
+/** 结果摘要段（卡片 / 放大弹窗共用）：标签 + markdown 正文 + 左缘强调条 ——
+ *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。 */
+export function SubagentResultSummary({ text, label }: { text: string; label: string }): JSX.Element {
+  return (
+    <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
+      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{label}</div>
+      <div className="max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
+        <Md text={text} />
       </div>
-    );
-  }
-  const m = it.msg;
-  if (m.kind === 'thinking') return <ThinkingBlock msg={m} />;
-  if (m.kind === 'tool_call') return <ToolStandalone msg={m} />;
-  if (m.kind !== 'text') return <></>;
-  return <MessageBubble msg={m} canUndo={false} />;
-}
-
-/** 组内条目行：思考/工具（移动端 GroupEntry 直接是消息本身）。 */
-function EntryLine({ entry }: { entry: GroupEntry }): JSX.Element {
-  if (entry.kind === 'thinking') return <ThinkingBlock msg={entry} />;
-  return <ToolStandalone msg={entry} />;
-}
-
-/** 过程流本体（卡内与抽屉共用；自身不设外框）。 */
-export function SubagentTranscriptBody({
-  entries,
-  closed,
-  className = '',
-  style,
-}: {
-  entries: readonly RemoteTranscriptEntry[];
-  closed: boolean;
-  className?: string;
-  style?: CSSProperties;
-}): JSX.Element | null {
-  const items = useMemo(() => buildMobileTranscriptItems(entries, closed), [entries, closed]);
-  const bodyRef = useRef<HTMLDivElement>(null);
-  // 贴底跟随：新增内容滚到底；用户上翻查看历史时不再打扰。
-  const stick = useRef(true);
-  useEffect(() => {
-    const el = bodyRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [items]);
-  if (!items.length) return null;
-  return (
-    <div
-      ref={bodyRef}
-      onScroll={(e) => {
-        const el = e.currentTarget;
-        stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-      }}
-      className={`scroll-quiet flex flex-col gap-2 overflow-y-auto overscroll-contain ${className}`}
-      style={style}
-    >
-      {items.map((it) =>
-        it.type === 'worked' ? (
-          <WorkedRow key={`w-${it.key}`} item={it} render={(c) => <TranscriptItem key={c.type === 'tools' ? c.id : c.msg.id} it={c} />} />
-        ) : (
-          <TranscriptItem key={it.type === 'tools' ? it.id : it.msg.id} it={it} />
-        ),
-      )}
     </div>
   );
 }
 
-/** 已结束段的 `Worked for` 折叠行。 */
-function WorkedRow({ item, render }: { item: Extract<MobileItem, { type: 'worked' }>; render: (it: MobileStreamItem) => JSX.Element }): JSX.Element {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="text-[13px]">
-      <button onClick={() => setOpen(!open)} className="flex items-center gap-2">
-        <span className="text-ink-faint">
-          <Ic name="clock" size={13} />
-        </span>
-        <span className="text-ink-faint">
-          Worked{item.durationMs != null && item.durationMs > 0 ? ` for ${fmtElapsed(item.durationMs)}` : ''}
-        </span>
-        <span className="text-ink-faint">
-          <Ic name={open ? 'chevD' : 'chevR'} size={12} />
-        </span>
-      </button>
-      {open && <div className="mt-2 flex flex-col gap-1.5">{item.items.map((c) => render(c))}</div>}
-    </div>
-  );
+export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, taskId = 'subagent', className, style, showMissing = false }:
+  TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean }): JSX.Element {
+  const t = useT();
+  const showToast = useRemoteStore((s) => s.showToast);
+  const items = useMemo(() => buildMobileTranscriptItems(entries, closed, taskPrompt), [entries, closed, taskPrompt]);
+  // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）。
+  const showSummary = !!summary && summary !== taskPrompt;
+  return <StreamPane items={items} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
+    ctx={{ canUndo: false, busy: !closed, onCopyUserPrompt: (text) => {
+      void navigator.clipboard.writeText(text).then(() => showToast(t('copied'))).catch(() => showToast(t('copyFailed')));
+    } }}
+    before={taskPromptTruncated || (showMissing && !taskPrompt) ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div> : undefined}
+    after={showSummary ? <SubagentResultSummary text={summary!} label={t('subagentResult')} /> : undefined}
+    empty={<div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-faint">{!closed && <BrandSpinner size={13} />}{t(closed ? 'raceNoOutput' : 'raceWaitingOutput')}</div>}
+  />;
 }
 
-/** 卡内就地展开：限高内滚。 */
-export function SubagentTranscript({
-  entries,
-  closed,
-  maxHeight = 260,
-}: {
-  entries: readonly RemoteTranscriptEntry[];
-  closed: boolean;
-  maxHeight?: number;
-}): JSX.Element | null {
-  if (!entries.length) return null;
-  return (
-    <div className="border-t border-line/60 bg-bg-canvas/30 px-3 py-2">
-      <SubagentTranscriptBody entries={entries} closed={closed} style={{ maxHeight }} />
-    </div>
-  );
+export function SubagentTranscript({ maxHeight = 260, ...props }: TranscriptProps & { maxHeight?: number }): JSX.Element | null {
+  if (!props.entries.length && !props.taskPrompt) return null;
+  return <div className="border-t border-line/60 bg-bg-canvas/30"><SubagentTranscriptBody {...props} className="min-h-0" style={{ maxHeight }} /></div>;
 }
 
-/** 贴底大抽屉（82vh + 返回键拦截；复刻 RaceLaneSheet 承载）。 */
-export function SubagentTranscriptSheet({
-  open,
-  title,
-  entries,
-  closed,
-  onClose,
-}: {
-  open: boolean;
-  title: string;
-  entries: readonly RemoteTranscriptEntry[];
-  closed: boolean;
-  onClose: () => void;
-}): JSX.Element | null {
+export function SubagentTranscriptSheet({ open, title, onClose, ...props }: TranscriptProps & { open: boolean; title: string; onClose: () => void }): JSX.Element | null {
   const t = useT();
   useBackIntercept(open, onClose, { modal: 'subagent-transcript' });
   return (
-    <Sheet open={open} onClose={onClose} dock cardClassName="h-[82vh] p-0" dismissable={false}>
-      <div className="flex shrink-0 items-center gap-2 px-4 pb-2 pt-3">
-        <span className="min-w-0 flex-1 truncate text-[14px] font-medium text-ink">{title}</span>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={t('close')}
-          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint active:scale-90 active:bg-bg-hover"
-        >
-          <Ic name="x" size={15} />
-        </button>
+    <Sheet open={open} onClose={onClose} dock portal cardClassName="h-[82vh] p-0" dismissable={false}>
+      <div className="flex shrink-0 items-start gap-2 border-b border-line/50 px-4 py-3">
+        <div className="min-w-0 flex-1">
+          <div className="mb-1 text-[10.5px] text-ink-faint">{t('subagentTask')} · {t('subagentProcess')}</div>
+          <div className="text-[14px] font-medium text-ink break-words">{title}</div>
+        </div>
+        <button type="button" onClick={onClose} aria-label={t('close')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint active:scale-90 active:bg-bg-hover"><Ic name="x" size={15} /></button>
       </div>
-      <div className="flex min-h-0 flex-1 flex-col px-4 pb-3">
-        <SubagentTranscriptBody entries={entries} closed={closed} className="min-h-0 flex-1" />
-      </div>
+      <SubagentTranscriptBody {...props} showMissing />
     </Sheet>
   );
 }

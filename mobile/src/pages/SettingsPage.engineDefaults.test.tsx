@@ -39,6 +39,9 @@ vi.mock('../components/PushDeviceManager', () => ({ PushDeviceManager: () => nul
 import SettingsPage from './SettingsPage';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+import { CLAUDE_SUBAGENT_PRESETS } from '@shared/subagentPresets';
+
+const realUpdateSettings = useRemoteStore.getState().updateSettings;
 
 const CATALOG = {
   codex: {
@@ -238,6 +241,196 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     const roles = patch.subagentRoles.codex as Array<{ slug: string; model: string }>;
     expect(roles.map((r) => r.slug)).toEqual(['explorer']);
     expect(roles[0]?.model).toBe('gpt-5');
+  });
+
+  it('kimi 提供统一子代理模型和强制覆盖，保存后回显并支持 inherit', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: { model: 'inherit', force: false } }), updateSettings: realUpdateSettings });
+    callSpy.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'engine.settingsCatalog') return { kimi: { models: [{ value: 'kimi-alias', label: 'Kimi Alias' }], defaultEfforts: [] } };
+      if (method === 'settings.update') return { ...useRemoteStore.getState().settings, ...params };
+      return {};
+    });
+    await openEngines();
+    expect(host.textContent).toContain('统一子代理模型');
+    expect(roleTrigger('强制覆盖')?.disabled).toBe(true);
+    await click(roleTrigger('子代理模型'));
+    await click(sheetButtons('子代理模型', 'Kimi Alias')[0]);
+    expect(callSpy).toHaveBeenCalledWith('settings.update', { kimiSubagentModel: { model: 'kimi-alias', force: false } });
+    await click(roleTrigger('强制覆盖'));
+    expect(callSpy).toHaveBeenLastCalledWith('settings.update', { kimiSubagentModel: { model: 'kimi-alias', force: true } });
+    await click(roleTrigger('子代理模型'));
+    await click(sheetButtons('子代理模型', '跟随引擎默认')[0]);
+    expect(callSpy).toHaveBeenLastCalledWith('settings.update', { kimiSubagentModel: { model: 'inherit', force: false } });
+    expect(roleTrigger('强制覆盖')?.disabled).toBe(true);
+    expect(roleTrigger('强制覆盖')?.getAttribute('aria-pressed')).toBe('false');
+  });
+
+  it('kimi 目录失败仍保留当前配置；保存失败不乐观覆盖且可重试', async () => {
+    const initial = { model: 'offline-alias', force: true };
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: initial }), updateSettings: realUpdateSettings });
+    let rejectSave!: (error: Error) => void;
+    callSpy.mockImplementation((method: string) => {
+      if (method === 'settings.update') return new Promise((_resolve, reject) => { rejectSave = reject; });
+      return Promise.reject(new Error('catalog unavailable'));
+    });
+    await openEngines();
+    expect(host.textContent).toContain('统一子代理模型');
+    expect(roleTrigger('子代理模型')?.textContent).toContain('offline-alias');
+    await click(roleTrigger('强制覆盖'));
+    expect(roleTrigger('强制覆盖')?.disabled).toBe(true);
+    expect(useRemoteStore.getState().settings?.kimiSubagentModel).toEqual(initial);
+    await click(roleTrigger('强制覆盖'));
+    expect(callSpy.mock.calls.filter(([method]) => method === 'settings.update')).toHaveLength(1);
+    await act(async () => { rejectSave(new Error('save failed')); });
+    await flush();
+    expect(useRemoteStore.getState().showToast).toHaveBeenCalled();
+    expect(useRemoteStore.getState().settings?.kimiSubagentModel).toEqual(initial);
+    expect(roleTrigger('强制覆盖')?.disabled).toBe(false);
+  });
+
+  it('旧桌面未投影 Kimi 字段时禁用控件，不产生假保存', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'] }) });
+    callSpy.mockResolvedValue({});
+    await openEngines();
+    expect(host.textContent).toContain('请升级桌面端');
+    expect(roleTrigger('子代理模型')?.disabled).toBe(true);
+    expect(roleTrigger('强制覆盖')?.disabled).toBe(true);
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('claude 空角色仍显示子代理设置与恢复入口，打开页面不自动启用', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    expect(host.textContent).toContain('默认模型');
+    expect(host.textContent).toContain('子代理角色');
+    expect(buttonsIn(host, '恢复出厂模板')).toHaveLength(1);
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('claude 恢复模板等待权威回包，仅提交该引擎且在途防重', async () => {
+    const otherRoles = [{ slug: 'worker', model: 'gpt-5' }];
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { codex: otherRoles } }),
+      updateSettings: realUpdateSettings,
+    });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+    let resolveSave!: (value: unknown) => void;
+    callSpy.mockImplementationOnce(() => new Promise((resolve) => { resolveSave = resolve; }));
+    const restore = buttonsIn(host, '恢复出厂模板')[0];
+    await click(restore);
+    await click(restore);
+
+    expect(restore.disabled).toBe(true);
+    expect(callSpy.mock.calls.filter(([method]) => method === 'settings.update')).toEqual([
+      ['settings.update', { subagentRoles: { claude: CLAUDE_SUBAGENT_PRESETS } }],
+    ]);
+    expect(useRemoteStore.getState().settings?.subagentRoles?.claude).toBeUndefined();
+    expect(roleTrigger('深度探索')).toBeUndefined();
+    await act(async () => resolveSave(baseSettings({
+      engineOrder: ['claude'],
+      subagentRoles: { codex: otherRoles, claude: CLAUDE_SUBAGENT_PRESETS },
+    })));
+    await flush();
+
+    expect(buttonsIn(host, '恢复出厂模板')).toHaveLength(0);
+    for (const role of CLAUDE_SUBAGENT_PRESETS) expect(roleTrigger(role.displayName)).toBeTruthy();
+    expect(useRemoteStore.getState().settings?.subagentRoles?.codex).toEqual(otherRoles);
+    await click(roleTrigger('代码审查'));
+    callSpy.mockResolvedValue(useRemoteStore.getState().settings);
+    await click(sheetButtons('代码审查', 'Claude Sonnet')[0]);
+    expect(callSpy).toHaveBeenLastCalledWith('settings.update', {
+      subagentRoles: { claude: CLAUDE_SUBAGENT_PRESETS.map((r) => r.slug === 'reviewer' ? { ...r, model: 'sonnet' } : r) },
+    });
+  });
+
+  it('claude 目录失败仍能恢复模板；保存失败不假显示且可重试', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['claude'] }),
+      updateSettings: realUpdateSettings,
+    });
+    callSpy.mockRejectedValueOnce(new Error('catalog timeout'));
+    await openEngines();
+    expect(host.textContent).toContain('模型目录加载失败');
+    expect(buttonsIn(host, '恢复出厂模板')).toHaveLength(1);
+
+    callSpy.mockRejectedValueOnce(new Error('save failed'));
+    await click(buttonsIn(host, '恢复出厂模板')[0]);
+    expect(useRemoteStore.getState().showToast).toHaveBeenCalled();
+    expect(useRemoteStore.getState().refreshAll).toHaveBeenCalled();
+    expect(buttonsIn(host, '恢复出厂模板')[0].disabled).toBe(false);
+    expect(roleTrigger('深度探索')).toBeUndefined();
+
+    callSpy.mockResolvedValueOnce(baseSettings({
+      engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_SUBAGENT_PRESETS },
+    }));
+    await click(buttonsIn(host, '恢复出厂模板')[0]);
+    expect(buttonsIn(host, '恢复出厂模板')).toHaveLength(0);
+    for (const role of CLAUDE_SUBAGENT_PRESETS) expect(roleTrigger(role.displayName)?.disabled).toBe(true);
+    callSpy.mockResolvedValueOnce(CLAUDE_CATALOG);
+    await click(buttonsIn(host, '重试')[0]);
+    for (const role of CLAUDE_SUBAGENT_PRESETS) expect(roleTrigger(role.displayName)?.disabled).toBe(false);
+  });
+
+  it('claude 目录请求未完成时入口也可见', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
+    let resolveCatalog!: (value: unknown) => void;
+    callSpy.mockImplementationOnce(() => new Promise((resolve) => { resolveCatalog = resolve; }));
+    await openEngines();
+    expect(buttonsIn(host, '恢复出厂模板')).toHaveLength(1);
+    expect(updateSettings).not.toHaveBeenCalled();
+    await act(async () => resolveCatalog(CLAUDE_CATALOG));
+  });
+
+  it('claude 恢复前检查最新角色表，不能覆盖刚收到的跨端配置', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+    const restore = buttonsIn(host, '恢复出厂模板')[0];
+    act(() => {
+      useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_ROLES } }) });
+      restore.click();
+    });
+    expect(updateSettings).not.toHaveBeenCalled();
+    expect(buttonsIn(host, '恢复出厂模板')).toHaveLength(0);
+  });
+
+  it('生效进度：排队中显示等待对话数，无待生效不占一行', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['codex'] }),
+      subagentApply: { codex: { engine: 'codex', pending: 2, degraded: false } },
+    });
+    callSpy.mockResolvedValue(CATALOG);
+    await openEngines();
+    expect(host.textContent).toContain('2 个对话执行结束后自动生效');
+
+    // 归零（配置已落地）→ 状态行消失，不残留假排队
+    await act(async () => {
+      useRemoteStore.setState({ subagentApply: {} });
+    });
+    await flush();
+    expect(host.textContent).not.toContain('个对话执行结束后自动生效');
+  });
+
+  it('kimi 生效进度：排队报在跑对话数；外部实例接管明示「未应用」而不是等人结束', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: { model: 'kimi-alias', force: true } }),
+      subagentApply: { kimi: { engine: 'kimi', pending: 3, degraded: false } },
+    });
+    callSpy.mockResolvedValue({ kimi: { models: [{ value: 'kimi-alias', label: 'Kimi Alias' }], defaultEfforts: [] } });
+    await openEngines();
+    expect(host.textContent).toContain('3 个对话执行结束后自动生效');
+    expect(host.textContent).not.toContain('由你自启的实例接管');
+
+    // 外部实例接管：pending 已清零但配置根本没写进对方进程 → 必须明说，且不再报排队。
+    await act(async () => {
+      useRemoteStore.setState({ subagentApply: { kimi: { engine: 'kimi', pending: 0, degraded: true } } });
+    });
+    await flush();
+    expect(host.textContent).not.toContain('个对话执行结束后自动生效');
+    expect(host.textContent).toContain('由你自启的实例接管');
   });
 
   it('claude 自定义角色：改一条模型不得删掉仍 inherit 的其它角色（P1 数据丢失回归）', async () => {

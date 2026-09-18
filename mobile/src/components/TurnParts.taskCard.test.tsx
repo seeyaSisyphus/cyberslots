@@ -14,6 +14,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { ToolStandalone } from './TurnParts';
+import { buildMobileTranscriptItems } from './SubagentTranscript';
 import type { RemoteMessage } from '../rpc/protocol';
 
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
@@ -127,6 +128,210 @@ describe('手机端子代理卡：折叠态与旧版一致', () => {
     root = createRoot(host);
     const legacy = await render(LEGACY);
     expect(legacy.querySelector('[aria-label]')).toBeNull();
+  });
+});
+
+describe('子代理类别徽标', () => {
+  it('有 agentType 时卡头出现类别徽标（emoji + 显示名）；缺省不渲染', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { subagent: { agentType: 'explore' } } });
+    expect(el.textContent).toContain('🔍');
+    expect(el.textContent).toContain('explore');
+    act(() => root.unmount());
+
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const plain = await render(RUNNING);
+    expect(plain.textContent).not.toContain('🔍');
+    expect(plain.textContent).not.toContain('◇');
+  });
+
+  it('未命中预设的自定义类别回落 ◇ + 原文', async () => {
+    const el = await render({ ...BASE, status: 'completed', task: { subagent: { agentType: 'my-custom-agent' } } });
+    expect(el.textContent).toContain('◇ my-custom-agent');
+  });
+
+  it('卡标题已以类别名开头 → 不重复渲染徽标', async () => {
+    const el = await render({
+      ...BASE,
+      title: 'explore · 盘点 shared 层',
+      status: 'in_progress',
+      task: { subagent: { agentType: 'explore', model: 'union-alpha[262k]' } },
+    });
+    expect(el.textContent).toContain('explore · 盘点 shared 层');
+    expect(el.textContent).not.toContain('🔍');
+    // 类别去重后，徽标位留给模型（运行中已可点亮，见适配器的转发帧捕获）。
+    expect(el.textContent).toContain('union-alpha[262k]');
+  });
+});
+
+describe('任务书与结果摘要的位置/去重', () => {
+  it('卡内文本 == 派发任务书（KAP）：只在流首气泡呈现一次，末尾不再出「任务/结果摘要」段', async () => {
+    const el = await render({
+      ...DONE,
+      detail: 'PROMPT_MARKER',
+      task: { taskPrompt: 'PROMPT_MARKER', progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: 'TEXT_MARKER', ts: 1 }] } },
+    });
+    await toggleCard(el);
+    expect(el.textContent?.match(/PROMPT_MARKER/g) ?? []).toHaveLength(1); // 不重复
+    expect(el.textContent).not.toContain('Summary'); // 无末尾摘要段
+  });
+
+  it('无任务书（旧卡、运行中）：文本即任务书 → 「任务」段排在最前（过程行之前）', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'in_progress',
+      detail: 'BRIEF_MARKER',
+      task: { progress: { line: '', events: [{ kind: 'tool_call', title: 'EVENT_MARKER' }] } },
+    });
+    await toggleCard(el);
+    const text = el.textContent ?? '';
+    expect(text).toContain('Task'); // 标签 = 任务（运行中）
+    expect(text.indexOf('BRIEF_MARKER')).toBeLessThan(text.indexOf('EVENT_MARKER')); // 任务在前
+  });
+
+  it('放大弹窗里带上结果摘要段（与卡片同款标签 + markdown）', async () => {
+    const el = await render({ ...DONE, detail: '**结论**' });
+    await act(async () => { el.querySelector('[role="button"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    const overlay = document.body.querySelector('.sheet-overlay-in');
+    expect(overlay?.textContent).toContain('Summary');
+    expect(overlay?.querySelector('strong')?.textContent).toBe('结论');
+  });
+});
+
+describe('结果摘要段（标签 + markdown 渲染）', () => {
+  it('终态卡：标签为「结果摘要」/ Summary，正文按 markdown 渲染（不再是带星号的纯文本）', async () => {
+    const el = await render({ ...DONE, detail: '**加粗结论**\n\n- 逐条核查通过' });
+    await toggleCard(el);
+    // 测试环境为英文文案（zh 值同为本次改名后的「结果摘要」；键名不变，types 三处同步）。
+    expect(el.textContent).toContain('Summary');
+    expect(el.querySelector('strong')?.textContent).toBe('加粗结论'); // markdown 生效
+    expect(el.textContent).not.toContain('**加粗结论**'); // 不再原样显示标记
+    expect(el.querySelector('li')?.textContent).toBe('逐条核查通过'); // 列表渲染
+  });
+
+  it('左缘强调条：摘要段与过程流做视觉分层', async () => {
+    const el = await render({ ...DONE, detail: '结论' });
+    await toggleCard(el);
+    const box = [...el.querySelectorAll('div')].find((d) => d.textContent === '结论');
+    expect(box?.className).toContain('border-l-2'); // 强调条（结论 ≠ 过程）
+  });
+
+  it('无转录（旧数据）分支同款：markdown + 强调条，不留两套样式', async () => {
+    const el = await render({ ...LEGACY, detail: '**旧卡结论**' });
+    await toggleCard(el);
+    expect(el.querySelector('strong')?.textContent).toBe('旧卡结论');
+    const box = [...el.querySelectorAll('div')].find((d) => d.textContent === '旧卡结论');
+    expect(box?.className).toContain('border-l-2');
+  });
+});
+
+describe('后台任务等待卡（bgWait → 沙漏）', () => {
+  it('等待卡卡头是沙漏、等待中翻转、不显子代理星环；子代理卡仍是 Bot', async () => {
+    const el = await render({
+      ...BASE,
+      // 真实等待卡：toolKind 不是 'task'（KAP 面上没有 display/toolKind），靠
+      // `msg.task` 支路进 TaskCard —— fixture 必须保留这个前提，否则测不到该分派。
+      toolKind: 'other',
+      toolName: 'TaskOutput',
+      title: '等待后台任务：跑测试',
+      status: 'in_progress',
+      task: { wait: true, progress: { line: 'Waiting 1m / 7m' } },
+    });
+    expect(el.querySelector('[data-ic="hourglass"]')).toBeTruthy();
+    expect(el.querySelector('.hourglass-flip')).toBeTruthy(); // 等待中 → 转
+    expect(el.querySelector('[data-ic="bot"]')).toBeNull();
+    // 星环轨道是子代理的「在跑」隐喻，等待卡不套（等待进度由进度行表达）。
+    expect(el.querySelector('.engine-orbit-ring')).toBeNull();
+    expect(el.textContent).toContain('Waiting 1m / 7m');
+    act(() => root.unmount());
+
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+    const subagent = await render({ ...BASE, status: 'in_progress', task: { progress: { line: 'L' } } });
+    expect(subagent.querySelector('[data-ic="hourglass"]')).toBeNull();
+    expect(subagent.querySelector('[data-ic="bot"]')).toBeTruthy();
+    expect(subagent.querySelector('.engine-orbit-ring')).toBeTruthy();
+  });
+
+  it('等待结束 → 沙漏静止（停 = 等完了）', async () => {
+    const el = await render({
+      ...BASE,
+      toolKind: 'other',
+      toolName: 'TaskOutput',
+      title: '等待后台任务：跑测试',
+      status: 'completed',
+      task: { wait: true, progress: { line: 'Waited 7m' } },
+    });
+    expect(el.querySelector('[data-ic="hourglass"]')).toBeTruthy();
+    expect(el.querySelector('.hourglass-flip')).toBeNull();
+  });
+});
+
+
+describe('派发提问与顶层详情回归', () => {
+  it('派发任务作为首条 user，终态 Worked 不吞提问', () => {
+    const items = buildMobileTranscriptItems(RUNNING.task!.progress!.transcript!, true, 'PROMPT_MARKER');
+    expect(items[0]).toMatchObject({ type: 'msg', msg: { kind: 'user', text: 'PROMPT_MARKER' } });
+    expect(items.some((item) => item.type === 'worked')).toBe(true);
+    expect(buildMobileTranscriptItems([], false, '  ')).toEqual([]);
+  });
+
+  it('只有派发任务也可打开；气泡与详情在消息容器之外', async () => {
+    host.style.maskImage = 'linear-gradient(transparent, black)';
+    const el = await render({ ...BASE, status: 'in_progress', task: { taskPrompt: 'PROMPT_MARKER' } });
+    expect(el.textContent).not.toContain('PROMPT_MARKER');
+    const expand = el.querySelector('[role="button"]');
+    expect(expand).toBeTruthy();
+    await act(async () => { expand!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    const overlay = document.body.querySelector('.sheet-overlay-in');
+    expect(overlay?.parentElement).toBe(document.body);
+    expect(host.contains(overlay)).toBe(false);
+    expect(overlay?.querySelector('[data-msg-id="st-prompt"]')?.textContent).toContain('PROMPT_MARKER');
+    expect(overlay?.querySelector('textarea')).toBeNull();
+  });
+
+  it('只有任务书时仍保留 events、tail、统计与摘要', async () => {
+    const el = await render({
+      ...LEGACY,
+      task: {
+        taskPrompt: 'PROMPT_MARKER',
+        progress: { ...LEGACY.task!.progress!, tail: ['TAIL_MARKER'] },
+        subagent: { stats: { totalTokens: 123, totalDurationMs: 2300, totalToolUseCount: 7 } },
+      },
+    });
+    await toggleCard(el);
+    for (const text of ['PROMPT_MARKER', 'EVENT_MARKER', 'TAIL_MARKER', 'SUMMARY_MARKER', '123 tok', '2.3s', '7 tools']) {
+      expect(el.textContent).toContain(text);
+    }
+    expect(el.textContent?.match(/SUMMARY_MARKER/g)).toHaveLength(1);
+  });
+
+  it('真实转录替代旧事件，但统计仍可见', async () => {
+    const el = await render({
+      ...RUNNING,
+      task: {
+        ...RUNNING.task,
+        taskPrompt: 'PROMPT_MARKER',
+        progress: { ...RUNNING.task!.progress!, events: [{ kind: 'text', title: 'EVENT_MARKER' }], tail: ['TAIL_MARKER'] },
+        subagent: { stats: { totalToolUseCount: 7 } },
+      },
+    });
+    await toggleCard(el);
+    expect(el.textContent).toContain('PROMPT_MARKER');
+    expect(el.textContent).toContain('TEXT_MARKER');
+    expect(el.textContent).toContain('7 tools');
+    expect(el.textContent).not.toContain('EVENT_MARKER');
+    expect(el.textContent).not.toContain('TAIL_MARKER');
+  });
+
+  it('旧记录放大仍有输出，但不伪造提问', async () => {
+    const el = await render(RUNNING);
+    await act(async () => { el.querySelector('[role="button"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
+    const overlay = document.body.querySelector('.sheet-overlay-in');
+    expect(overlay?.textContent).toContain('TEXT_MARKER');
+    expect(overlay?.querySelector('[data-msg-id="st-prompt"]')).toBeNull();
   });
 });
 

@@ -129,3 +129,65 @@ describe('KimiAdapter ACP 后台任务降级嗅探', () => {
     expect(bgEvents(events).map((e) => e.change)).toEqual(['reset', 'started']);
   });
 });
+
+const toolUpserts = (events: EngineEvent[]) =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+
+describe('KimiAdapter ACP 子代理任务书捕获', () => {
+  it('派发形态的 rawInput.prompt → 工具卡任务书字段（trim 后原文 + 显式未截断布尔）', () => {
+    const { as, events } = makeAdapter();
+    as.onSessionUpdate(
+      toolCall({
+        title: 'Agent',
+        rawInput: { description: '审计', prompt: '  审计一下模块  ', subagent_type: 'explore' },
+      }),
+    );
+    const up = toolUpserts(events).find((e) => e.toolCallId === 'tc-1');
+    expect(up?.content).toMatchObject({ taskPrompt: '审计一下模块', taskPromptTruncated: false });
+    // 类别徽标数据源 = rawInput.subagent_type（此前只作派发形态判定即弃）。
+    expect(up?.content?.subagent?.agentType).toBe('explore');
+  });
+
+  it('非派发形态（Bash 的 command / 无 prompt / 非字符串 prompt）不误捕', () => {
+    const { as, events } = makeAdapter();
+    as.onSessionUpdate(toolCall({ rawInput: { command: 'ls', run_in_background: true } }));
+    as.onSessionUpdate(toolCall({ toolCallId: 'tc-2', rawInput: { description: '审计' } }));
+    as.onSessionUpdate(toolCall({ toolCallId: 'tc-3', rawInput: { prompt: { nested: true }, description: '审计' } }));
+    expect(toolUpserts(events).every((e) => e.content?.taskPrompt === undefined)).toBe(true);
+  });
+
+  it('lazy-create 升级补投的 rawInput → 任务书随升级帧下发（首帧无 rawInput 时缺省）', () => {
+    const { as, events } = makeAdapter();
+    as.onSessionUpdate(toolCall({ title: 'Agent' })); // 流式参数先行，无 rawInput
+    expect(toolUpserts(events)[0]!.content?.taskPrompt).toBeUndefined();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-1',
+        rawInput: { description: '审计', prompt: '审计一下模块', subagent_type: 'explore' },
+      },
+    });
+    expect(toolUpserts(events).at(-1)?.content).toMatchObject({ taskPrompt: '审计一下模块' });
+  });
+});
+
+// ------------------------------------------------------- 命令卡标题展示清洗
+
+describe('KimiAdapter ACP 命令卡标题（展示清洗）', () => {
+  it('引擎标题是 shell 包装的命令行 → 剥成命令体', () => {
+    const { as, events } = makeAdapter();
+    as.onSessionUpdate(
+      toolCall({ title: 'powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId"', kind: 'execute' }),
+    );
+    const card = events.find((e) => e.type === 'tool.upsert') as { title?: string; content?: { command?: string } } | undefined;
+    expect(card?.title).toBe('Get-CimInstance Win32_Process | Select-Object ProcessId');
+    // 原始命令行另存 content.command（展开区可查原文）。
+    expect(card?.content?.command).toBe('powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId"');
+  });
+
+  it('非命令标题原样保留（如子代理名 / 说明文案）', () => {
+    const { as, events } = makeAdapter();
+    as.onSessionUpdate(toolCall({ title: '审计模块', kind: 'other' }));
+    expect(events.find((e) => e.type === 'tool.upsert')?.title).toBe('审计模块');
+  });
+});
