@@ -11,8 +11,8 @@ export interface SegmentedOption {
  * Segmented — 移动端统一分段选择器（滑动高亮块 + 严格同心圆角）。
  *
  * 几何同心法则（强制）：
- * - size='sm'（默认）：外层 rounded-xl + p-0.5，内部高亮块/选项锁定 rounded-lg
- * - size='md'（卡片大底槽）：外层 rounded-2xl + p-1.5，内部高亮块/选项锁定 rounded-xl
+ * - size='sm'（默认）：外层 rounded-xl + p-0.5，内部高亮块/选项锁定 rounded-[10px]（12px - 2px = 10px）
+ * - size='md'（卡片大底槽）：外层 rounded-2xl + p-1，内部高亮块/选项锁定 rounded-xl（16px - 4px = 12px）
  * 严禁向外部开放破坏同心圆角关系的任意类名插槽。
  */
 export function Segmented({
@@ -38,8 +38,8 @@ export function Segmented({
   }, [value, options]);
 
   const isMd = size === 'md';
-  const containerRadiusCls = isMd ? 'rounded-2xl p-1.5' : 'rounded-xl p-0.5';
-  const innerRadiusCls = isMd ? 'rounded-xl' : 'rounded-lg';
+  const containerRadiusCls = isMd ? 'rounded-2xl p-1' : 'rounded-xl p-0.5';
+  const innerRadiusCls = isMd ? 'rounded-xl' : 'rounded-[10px]';
   const btnPaddingCls = isMd ? 'px-2.5 py-1.5 text-[12px]' : 'px-3 py-1.5 text-[12px]';
 
   return (

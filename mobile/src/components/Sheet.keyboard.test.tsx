@@ -134,4 +134,32 @@ describe('Sheet 键盘避让', () => {
     expect(card.style.marginBottom).toBe('300px');
     expect(card.style.maxHeight).toBe('calc(82vh - 300px)');
   });
+
+  it('high 二级高抽屉（契约 91）：遮罩 z-50 顶层压制，卡片 overflow-hidden rounded-t-[20px]，键盘弹起按 88vh 扣减', async () => {
+    mockBodyBottom = FULL_HEIGHT;
+    await act(async () => {
+      root.render(
+        <Sheet open onClose={() => {}} dock high>
+          <div>内容</div>
+        </Sheet>,
+      );
+    });
+    const overlay = host.querySelector('.sheet-overlay-in') as HTMLElement;
+    const card = host.querySelector('.sheet-dock-in') as HTMLElement;
+    expect(overlay.className).toContain('z-50');
+    expect(overlay.className).toContain('bg-black/50');
+    expect(card.className).toContain('h-[88vh]');
+    expect(card.className).toContain('overflow-hidden');
+    expect(card.className).toContain('rounded-t-[20px]');
+    expect(card.style.height).toBe('88vh');
+    expect(card.style.maxHeight).toBe('88vh');
+
+    await act(async () => {
+      vv.height = FULL_HEIGHT - 300;
+      vv.emit('resize');
+    });
+    expect(card.style.marginBottom).toBe('300px');
+    expect(card.style.height).toBe('calc(88vh - 300px)');
+    expect(card.style.maxHeight).toBe('calc(88vh - 300px)');
+  });
 });

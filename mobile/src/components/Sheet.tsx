@@ -29,6 +29,8 @@ interface SheetProps {
   cardClassName?: string;
   /** 顶格通栏抽屉（高度占满视口、吸顶 Header、顶沿与状态栏无缝对接）；默认 false（82vh 贴底抽屉）。 */
   fullHeight?: boolean;
+  /** 二级高抽屉（在已有抽屉之上弹出，契约 91 规范：h-[88vh] max-h-[88vh]，z-50 顶层遮罩 bg-black/50 backdrop-blur-sm，物理压制并彻底遮蔽一级抽屉 Header）；默认 false。 */
+  high?: boolean;
   /** 是否挂载到 document.body（防父级 transform/overflow 裁剪）；默认 false。 */
   portal?: boolean;
 }
@@ -41,6 +43,7 @@ export function Sheet({
   dock = false,
   cardClassName = '',
   fullHeight = false,
+  high = false,
   portal = false,
 }: SheetProps): JSX.Element | null {
   const { mounted, leaving } = useEnterLeave(open, 240);
@@ -94,15 +97,20 @@ export function Sheet({
     armedRef.current = false;
   };
 
-  const overlayCls = dock
-    ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
-    : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
+  const overlayCls = high
+    ? 'fixed inset-0 z-50 flex items-end justify-center bg-black/50 backdrop-blur-sm'
+    : dock
+      ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
+      : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
   const hasCustomRounded = cardClassName.includes('rounded-');
+  const roundedCls = hasCustomRounded ? '' : 'rounded-t-[20px]';
   // edge-to-edge（Android 15+ / iOS 刘海）：贴底抽屉给手势条留高、顶格通栏抽屉给状态栏留高
   const cardCls = dock
     ? fullHeight
       ? `flex h-[100dvh] max-h-[100dvh] w-full max-w-md flex-col shadow-2xl safe-top-inset safe-bottom-spacer ${cardClassName}`
-      : `flex max-h-[82vh] w-full max-w-md flex-col ${hasCustomRounded ? '' : 'rounded-t-[20px]'} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
+      : high
+        ? `flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
+        : `flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
     : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-[20px]'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
   const content = (
     <div
@@ -123,13 +131,18 @@ export function Sheet({
           // 屏幕外；必须同时用 maxHeight 扣掉键盘高度，两者配合后卡片恰好铺满可视区。
           // meta interactive-widget=resizes-content 生效时 kbInset 恒 0，此处完全不介入。
           marginBottom: kbInset || undefined,
+          height: high ? (kbInset ? `calc(88vh - ${kbInset}px)` : '88vh') : undefined,
           maxHeight: kbInset
             ? fullHeight
               ? `calc(100dvh - ${kbInset}px)`
-              : dock
-                ? `calc(82vh - ${kbInset}px)`
-                : undefined
-            : undefined,
+              : high
+                ? `calc(88vh - ${kbInset}px)`
+                : dock
+                  ? `calc(82vh - ${kbInset}px)`
+                  : undefined
+            : high
+              ? '88vh'
+              : undefined,
           transform: dragY > 0 ? `translateY(${dragY}px)` : undefined,
           transition: draggingRef.current ? 'none' : 'transform 260ms cubic-bezier(0.32, 0.72, 0, 1)',
         }}

@@ -36,7 +36,7 @@ describe('Segmented 移动端分段选择器', () => {
     { id: 'msg', label: '仅消息' },
   ];
 
-  it('size="sm" 遵守严格同心圆角（外层 rounded-xl，内层 rounded-lg，严禁 rounded-full）', async () => {
+  it('size="sm" 遵守严格同心圆角（外层 rounded-xl，内层 rounded-[10px]，严禁 rounded-full）', async () => {
     const onChange = vi.fn();
     const { container } = await mount(
       <Segmented value="all" options={options} onChange={onChange} size="sm" />,
@@ -49,7 +49,7 @@ describe('Segmented 移动端分段选择器', () => {
     const buttons = Array.from(container.querySelectorAll('button'));
     expect(buttons).toHaveLength(3);
     buttons.forEach((btn: HTMLButtonElement) => {
-      expect(btn.className).toContain('rounded-lg');
+      expect(btn.className).toContain('rounded-[10px]');
       expect(btn.className).not.toContain('rounded-full');
     });
   });
