@@ -95,6 +95,50 @@ export interface WebTabInfo {
   sessionId: string;
 }
 
+/** 下载状态机（对齐 Chromium DownloadItem；paused 是 progressing 的用户暂停态）。 */
+export type WebDownloadState = 'progressing' | 'paused' | 'completed' | 'cancelled' | 'interrupted';
+
+/** 单条下载动作（渲染层 → 主进程统一入口）。 */
+export type WebDownloadCmd = 'open' | 'reveal' | 'cancel' | 'pause' | 'resume' | 'retry' | 'remove';
+
+/**
+ * 单条下载的渲染层投影（主进程 downloadStore 为 SSOT）。
+ *
+ * 隐私红线：**不含落盘路径**（也无 webContents id）—— 路径只在主进程，
+ * 渲染层只能凭 id 请求「打开 / 在文件夹中显示」，杜绝任意路径打开。
+ */
+export interface WebDownloadItem {
+  id: string;
+  /** 文件名（展示用；已剥目录）。 */
+  filename: string;
+  /** 来源 host（展示用；绝不落日志）。 */
+  host: string;
+  url: string;
+  state: WebDownloadState;
+  receivedBytes: number;
+  /** 0 = 服务端未给 Content-Length（进度按不确定态呈现）。 */
+  totalBytes: number;
+  startedAt: number;
+  /** 终态时刻（progressing / paused 为空）。 */
+  endedAt?: number;
+  /** Electron canResume —— 暂停 / 断点重试的可用性。 */
+  resumable: boolean;
+  /** 终态且用户尚未查看过（工具条徽标计数来源；打开抽屉即清零）。 */
+  unread: boolean;
+}
+
+/**
+ * 下载增量事件（主进程 → 渲染层）：新增 / 进度 / 终态统一 upsert，
+ * 移除与清空走 id 列表 —— 明细不塞进 WebViewState（避免逐帧全量推送）。
+ */
+export interface WebDownloadEvent {
+  sessionId: string;
+  /** upsert 的条目（进度事件已按 ~200ms 节流）。 */
+  item?: WebDownloadItem;
+  /** 被移除的条目 id（单条移除 / 清空）。 */
+  removed?: string[];
+}
+
 /** 内置浏览器视图状态（main → renderer 全量推送，按 sessionId 分桶）。 */
 export interface WebViewState {
   sessionId: string;
@@ -116,6 +160,12 @@ export interface WebViewState {
   consoleErrorCount: number;
   /** 网络错误计数（4xx/5xx/连接失败；明细留主进程内存，一键反馈时附带）。 */
   netErrorCount: number;
+  /** 在途下载数（progressing + paused；明细留主进程 —— webDownloadSnapshot 拉取 + webDownloadEvent 增量）。 */
+  downloadActive: number;
+  /** 终态未读下载数（工具条徽标计数；打开下载抽屉即清零）。 */
+  downloadUnread: number;
+  /** 未读里的失败数（> 0 徽标转红）。 */
+  downloadFailed: number;
   /** 容器宽度 < 768px（页面呈移动布局提示）。 */
   narrowViewport: boolean;
   viewportPreset: WebViewportPreset;
@@ -149,6 +199,9 @@ export const WEB_VIEW_OFF: Omit<WebViewState, 'sessionId'> = {
   recording: { active: false, paused: false, stepCount: 0 },
   consoleErrorCount: 0,
   netErrorCount: 0,
+  downloadActive: 0,
+  downloadUnread: 0,
+  downloadFailed: 0,
   narrowViewport: false,
   viewportPreset: 'adaptive',
   visible: false,
@@ -193,6 +246,8 @@ export interface WebAnnotation {
   instruction: string;
   /** 元素裁剪图（1x PNG）落盘后的附件绝对路径。 */
   attachmentPath?: string;
+  /** 用户在批注卡片里粘贴的图片（主进程落 userData/pasted 后的绝对路径，随消息附件发送）。 */
+  pastedPaths?: string[];
   /** 清单缩略图（data URL；元素裁剪图尺寸小，随事件携带省去读盘 IPC）。 */
   thumbDataUrl?: string;
   /** 用户勾选附带的最近 error 级 console 输出。 */
@@ -236,6 +291,12 @@ export interface WebRecordingStep {
   componentSource?: string;
   /** 元素可见文本 / 选中项 label（截断）。 */
   elementText?: string;
+  /** 元素**显式** role 属性（仅 `getAttribute('role')`，不做隐式角色推断）。 */
+  role?: string;
+  /** 可访问名（aria-label → aria-labelledby 引用文本 → title → alt → placeholder，截 120）。
+   *  序列化优先于 elementText —— 「用户点了什么」比「DOM 在哪」更贴模型口径。
+   *  敏感字段只取显式 aria-label / title 属性，文本派生一律剥离（同 elementText 红线）。 */
+  accessibleName?: string;
   /** fill 的最终值 / select 的选项 label / press 的键名。命中敏感字段时不携带（见 redacted）。 */
   value?: string;
   /** 值被就地脱敏（password / cc-* / one-time-code / inputmode=numeric / 字段名含密码语义）。
@@ -243,7 +304,8 @@ export interface WebRecordingStep {
   redacted?: boolean;
   /** 元素盒（CSS px，视口坐标系）；press / navigate 无。 */
   box?: { x: number; y: number; width: number; height: number };
-  /** navigate 的目标 URL（主进程按导航边沿检测补入）。 */
+  /** 采集时刻顶层站点 URL（navigate 步为目标 URL；**每步都带**——序列化的 `Site:` 行由它折叠，
+   *  「哪个站」是外站录制唯一能定位对象的信息）。主进程按导航边沿/当前站点补入。 */
   url?: string;
   /** 采集时刻页面标题。 */
   title?: string;
@@ -361,7 +423,7 @@ export interface WebDomPickResult {
 export interface WebShortcutEvent {
   sessionId: string;
 
-  key: 'addressbar' | 'settings' | 'debugdrawer' | 'weberrorreport' | 'find';
+  key: 'addressbar' | 'settings' | 'debugdrawer' | 'downloaddrawer' | 'weberrorreport' | 'find' | 'record-review';
 }
 
 /** URL 池条目（按工程 root 分组持久化；query/hash 已剥离）。 */
@@ -482,6 +544,8 @@ export interface WebExternalAnnotationPayload {
   height: number;
   /** 整窗截图落盘路径（末位附件）。 */
   fullShotPath: string;
+  /** 用户在指令输入框里粘贴的图片（绝对路径，附在整窗截图之后发送）。 */
+  extraAttachmentPaths?: string[];
   items: WebExternalAnnotationItem[];
 }
 

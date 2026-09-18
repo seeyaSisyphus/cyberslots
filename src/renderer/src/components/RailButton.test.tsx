@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 /**
- * RailButton 状态指示器与觉醒信号契约测试：
+ * RailButton 状态指示器契约测试：
  * 1. 动态任务态（orbit=true）：挂载 PlanetOrbit 星芒公转动效（.engine-orbit-ring + .brand-sparkle）；
- * 2. 静态存活态（alive=true 且无动态任务）：挂载 Mac Dock 底部居中中性微点（.bg-ink-faint）；
- * 3. 高敏录制态（badge='record'）：挂载红色呼吸脉冲圆点（.bg-err），优先级高于存活态；
- * 4. 动态任务中互斥让位：orbit=true 时不重复显示静态底点。
+ * 2. 后台已载页态（glow=true）：只把图标点亮成 accent（.text-accent），绝不给背景色
+ *    —— 背景色是「面板已展开且当前 tab 就是它」（active）的专属信号；
+ * 3. 高敏录制态（badge='record'）：挂载红色呼吸脉冲圆点（.bg-err），且不压制图标高亮；
+ * 4. 动态任务与后台已载页并存：orbit 与 glow 互不压制（加载中 / 出错中同样常亮）。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -12,6 +13,11 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { RailButton } from './ChatView';
 
 const roots: Root[] = [];
+
+/** 取 button 的 class 词元：判定「图标高亮」必须按整词（hover:text-accent 不算 text-accent）。 */
+function tokens(el: Element | null): string[] {
+  return (el?.className ?? '').split(/\s+/).filter(Boolean);
+}
 
 async function mountButton(props: Partial<Parameters<typeof RailButton>[0]> = {}): Promise<HTMLDivElement> {
   const host = document.createElement('div');
@@ -26,7 +32,7 @@ async function mountButton(props: Partial<Parameters<typeof RailButton>[0]> = {}
         disabled={props.disabled}
         badge={props.badge}
         orbit={props.orbit}
-        alive={props.alive}
+        glow={props.glow}
         onClick={props.onClick ?? vi.fn()}
       >
         <span data-testid="icon">ICON</span>
@@ -49,13 +55,15 @@ describe('RailButton 右侧快捷栏按钮状态指示', () => {
     document.body.innerHTML = '';
   });
 
-  it('默认状态：只渲染子图标，无公转、无底点、无红点', async () => {
+  it('默认状态：只渲染子图标，无公转、无红点、无高亮', async () => {
     const host = await mountButton();
     expect(host.querySelector('[data-testid="icon"]')).not.toBeNull();
     expect(host.querySelector('.engine-orbit-ring')).toBeNull();
     expect(host.querySelector('.brand-sparkle')).toBeNull();
-    expect(host.querySelector('.bg-ink-faint')).toBeNull();
     expect(host.querySelector('.bg-err')).toBeNull();
+    const btn = host.querySelector('button');
+    expect(tokens(btn)).not.toContain('text-accent');
+    expect(btn?.className).not.toContain('bg-accent-soft');
   });
 
   it('动态任务态（orbit=true）：挂载星芒公转绕转动效', async () => {
@@ -63,40 +71,47 @@ describe('RailButton 右侧快捷栏按钮状态指示', () => {
     // 包含公转组与三颗错峰脉冲星芒
     expect(host.querySelector('.engine-orbit-ring')).not.toBeNull();
     expect(host.querySelectorAll('.brand-sparkle').length).toBe(3);
-    // 不展示底点与红点
-    expect(host.querySelector('.bg-ink-faint')).toBeNull();
+    // 不展示录制红点
     expect(host.querySelector('.bg-err')).toBeNull();
   });
 
-  it('静态存活态（alive=true）：挂载底部中性微点（Mac Dock 心智）', async () => {
-    const host = await mountButton({ alive: true });
-    const dot = host.querySelector('.bg-ink-faint');
-    expect(dot).not.toBeNull();
-    expect(dot?.className).toContain('bottom-1');
-    expect(dot?.className).toContain('rounded-full');
+  it('后台已载页态（glow=true）：仅图标高亮（accent 色、无背景色）', async () => {
+    const host = await mountButton({ glow: true });
+    const btn = host.querySelector('button');
+    expect(tokens(btn)).toContain('text-accent');
+    // 背景色只在面板展开且当前 tab 命中的 active 态出现
+    expect(btn?.className).not.toContain('bg-accent-soft');
     expect(host.querySelector('.engine-orbit-ring')).toBeNull();
     expect(host.querySelector('.bg-err')).toBeNull();
   });
 
-  it('高敏录制态（badge="record"）：挂载红色呼吸脉冲点，压制静态底点', async () => {
-    const host = await mountButton({ badge: 'record', alive: true });
+  it('高敏录制态（badge="record"）：挂载红色呼吸脉冲点，不压制图标高亮', async () => {
+    const host = await mountButton({ badge: 'record', glow: true });
     const redDot = host.querySelector('.bg-err');
     expect(redDot).not.toBeNull();
     expect(redDot?.className).toContain('animate-pulse');
-    // 录制红点激活时，静态底点互斥让位
-    expect(host.querySelector('.bg-ink-faint')).toBeNull();
+    expect(tokens(host.querySelector('button'))).toContain('text-accent');
+    expect(host.querySelector('button')?.className).not.toContain('bg-accent-soft');
   });
 
-  it('动态任务与静态存活同时为 true 时：公转动效优先，互斥压制底点', async () => {
-    const host = await mountButton({ orbit: true, alive: true });
+  it('动态任务与后台已载页同时为 true：公转动效与图标高亮并存（不管页面进行状态）', async () => {
+    const host = await mountButton({ orbit: true, glow: true });
     expect(host.querySelector('.engine-orbit-ring')).not.toBeNull();
-    expect(host.querySelector('.bg-ink-faint')).toBeNull();
+    expect(tokens(host.querySelector('button'))).toContain('text-accent');
+    expect(host.querySelector('button')?.className).not.toContain('bg-accent-soft');
   });
 
-  it('激活态（active=true）：按钮带有品牌高亮样式', async () => {
+  it('激活态（active=true）：按钮带有品牌高亮样式（背景色 + accent 图标）', async () => {
     const host = await mountButton({ active: true });
     const btn = host.querySelector('button');
     expect(btn?.className).toContain('bg-accent-soft');
-    expect(btn?.className).toContain('text-accent');
+    expect(tokens(btn)).toContain('text-accent');
+  });
+
+  it('面板展开且命中（active）时压过 glow：仍保持背景色高亮', async () => {
+    const host = await mountButton({ active: true, glow: true });
+    const btn = host.querySelector('button');
+    expect(btn?.className).toContain('bg-accent-soft');
+    expect(tokens(btn)).toContain('text-accent');
   });
 });

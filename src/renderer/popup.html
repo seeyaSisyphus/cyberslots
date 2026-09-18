@@ -339,6 +339,88 @@
       color: var(--err);
     }
 
+    /* 下载钮：进行中 = 图标下缘 2px 进度条；终态未查看 = 右上角计数徽标（失败转红）。
+       抽屉住主窗「网页」面板，本处只做入口 + 状态指示（与调试数据同款分工）。 */
+    #btn-download {
+      position: relative;
+    }
+
+    #btn-download .dl-bar {
+      position: absolute;
+      left: 50%;
+      bottom: 2px;
+      width: 14px;
+      height: 2px;
+      transform: translateX(-50%);
+      border-radius: 2px;
+      background: color-mix(in srgb, currentColor 20%, transparent);
+      overflow: hidden;
+    }
+
+    #btn-download .dl-bar i {
+      display: block;
+      height: 100%;
+      border-radius: 2px;
+      background: var(--accent);
+    }
+
+    #btn-download.has-unread {
+      color: var(--accent);
+    }
+
+    #btn-download.has-unread::after {
+      content: attr(data-count);
+      position: absolute;
+      top: -1px;
+      right: -1px;
+      min-width: 14px;
+      height: 14px;
+      padding: 0 2px;
+      border-radius: 7px;
+      background: color-mix(in srgb, var(--accent) 24%, transparent);
+      color: var(--accent);
+      font-size: 9px;
+      line-height: 14px;
+      text-align: center;
+      font-weight: 600;
+    }
+
+    #btn-download.has-unread.is-failed,
+    #btn-download.has-unread.is-failed::after {
+      color: var(--err);
+    }
+
+    #btn-download.has-unread.is-failed::after {
+      background: color-mix(in srgb, var(--err) 24%, transparent);
+    }
+
+    /* 操作录制钮：录制中 = 红色实心点 + 红晕底；停录有未交付步骤 = 右上角计数徽标 */
+    #btn-record.rec-on {
+      color: var(--err);
+      background: color-mix(in srgb, var(--err) 18%, transparent);
+    }
+
+    #btn-record.has-count {
+      position: relative;
+    }
+
+    #btn-record.has-count::after {
+      content: attr(data-count);
+      position: absolute;
+      top: -1px;
+      right: -1px;
+      min-width: 14px;
+      height: 14px;
+      padding: 0 2px;
+      border-radius: 7px;
+      background: var(--accent);
+      color: #fff;
+      font-size: 9px;
+      line-height: 14px;
+      text-align: center;
+      font-family: inherit;
+    }
+
     #bar button svg {
       width: 16px;
       height: 16px;
@@ -608,6 +690,12 @@
         <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
       </svg>
     </button>
+    <button id="btn-record" type="button" title="Record actions">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+        stroke-linejoin="round">
+        <circle cx="12" cy="12" r="9" />
+      </svg>
+    </button>
     <button id="btn-devtools" type="button" title="DevTools">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
         stroke-linejoin="round">
@@ -638,6 +726,16 @@
         <path d="M12 9v4" />
         <path d="M12 17h.01" />
       </svg>
+    </button>
+    <button id="btn-download" type="button" title="Downloads">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"
+        stroke-linejoin="round">
+        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+        <path d="m7 10 5 5 5-5" />
+        <path d="M12 15V3" />
+      </svg>
+      <!-- 进度条：仅进行中时插入（见 popup/main.ts applyState） -->
+      <span class="dl-bar" hidden><i></i></span>
     </button>
     <button id="btn-pin" type="button">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"

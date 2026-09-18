@@ -3,7 +3,7 @@
  * 参数经 query string 下发：sessionId / lang（zh|en）/ theme（dark|light|white）。
  * 通信全部走 preload 暴露的 window.cyberslots.* API（仅置顶 pin 新增 webPopupPin IPC）。
  */
-import type { WebPermissionAsk, WebPermissionDecision, WebViewState } from '@shared/webBrowser';
+import type { WebDownloadItem, WebPermissionAsk, WebPermissionDecision, WebViewState } from '@shared/webBrowser';
 import { escapeHtml } from '@shared/text';
 
 const query = new URLSearchParams(location.search);
@@ -19,6 +19,12 @@ const I18N = {
     forward: '前进',
     reload: '刷新',
     annotate: '页面批注',
+    record: '录制操作',
+    recordStop: '停止录制',
+    recordStopPaused: '停止录制（已暂停）',
+    recordReview: '查看录制结果 · {n} 步',
+    recordPendingHint: '录制已停止 · {n} 步待复核（在主窗查看）',
+    recordReviewOpened: '复核面板已在主窗「浏览器」面板打开',
     dock: '回嵌到面板',
     pin: '窗口置顶',
     unpin: '取消置顶',
@@ -30,6 +36,10 @@ const I18N = {
     modeDetach: '独立窗口',
     debug: '调试数据（Console/Network）',
     debugOpened: '调试数据面板已在主窗「浏览器」面板打开',
+    download: '下载',
+    downloadActive: '下载 · {n} 项进行中',
+    downloadUnread: '下载 · {n} 项未查看',
+    downloadOpened: '下载面板已在主窗「浏览器」面板打开',
     reportError: '发送报错给 Agent',
     tabNew: '新建标签页',
     tabClose: '关闭标签页',
@@ -65,6 +75,12 @@ const I18N = {
     forward: 'Forward',
     reload: 'Reload',
     annotate: 'Annotate page',
+    record: 'Record actions',
+    recordStop: 'Stop recording',
+    recordStopPaused: 'Stop recording (paused)',
+    recordReview: 'Review recording · {n} steps',
+    recordPendingHint: 'Recording stopped · {n} steps to review (open in main window)',
+    recordReviewOpened: "Review opened in the main window's web panel",
     dock: 'Dock back to panel',
     pin: 'Always on top',
     unpin: 'Disable always on top',
@@ -76,6 +92,10 @@ const I18N = {
     modeDetach: 'Detached window',
     debug: 'Debug data (Console/Network)',
     debugOpened: "Debug panel opened in the main window's web panel",
+    download: 'Downloads',
+    downloadActive: 'Downloads · {n} in progress',
+    downloadUnread: 'Downloads · {n} new',
+    downloadOpened: "Downloads opened in the main window's web panel",
     reportError: 'Report errors to Agent',
     tabNew: 'New tab',
     tabClose: 'Close tab',
@@ -122,9 +142,13 @@ const btnBack = el<HTMLButtonElement>('btn-back');
 const btnForward = el<HTMLButtonElement>('btn-forward');
 const btnReload = el<HTMLButtonElement>('btn-reload');
 const btnAnnotate = el<HTMLButtonElement>('btn-annotate');
+const btnRecord = el<HTMLButtonElement>('btn-record');
 const btnDevtools = el<HTMLButtonElement>('btn-devtools');
 const btnDevtoolsMode = el<HTMLButtonElement>('btn-devtools-mode');
 const btnDebug = el<HTMLButtonElement>('btn-debug');
+const btnDownload = el<HTMLButtonElement>('btn-download');
+const dlBar = btnDownload.querySelector<HTMLSpanElement>('.dl-bar');
+const dlBarFill = dlBar?.querySelector<HTMLElement>('i') ?? null;
 const btnError = el<HTMLButtonElement>('btn-error');
 const btnPin = el<HTMLButtonElement>('btn-pin');
 const btnDock = el<HTMLButtonElement>('btn-dock');
@@ -136,9 +160,11 @@ btnBack.title = t.back;
 btnForward.title = t.forward;
 btnReload.title = t.reload;
 btnAnnotate.title = t.annotate;
+btnRecord.title = t.record;
 btnDevtools.title = t.devtools;
 btnDevtoolsMode.title = t.devtoolsMode;
 btnDebug.title = t.debug;
+btnDownload.title = t.download;
 btnError.title = t.reportError;
 btnPin.title = t.pin;
 btnDock.title = t.dock;
@@ -175,6 +201,60 @@ function showHint(text: string, anchor: HTMLElement): void {
 
 // 本地批注态镜像：以主进程推送为准，点击时用镜像取反发指令
 let annotating = false;
+
+// 录制态镜像（同一份 WebViewState 推送）：工具条按「起录 → 停录 → 复核」三态切换。
+// 复核层是主窗 React 面板（弹出态页面不回嵌），此处只做入口 + 去向提示。
+let recActive = false;
+let recPaused = false;
+let recSteps = 0;
+const REC_SVG = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/></svg>';
+const REC_ON_SVG = '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/></svg>';
+
+// 下载态镜像（在途条目；进度条取最大进度）。抽屉本体住主窗「网页」面板 ——
+// 与调试数据同款分工：本处只做入口 + 状态指示，不重复实现列表。
+let lastState: WebViewState | null = null;
+const dlActive = new Map<string, WebDownloadItem>();
+
+function maxDownloadPercent(): number {
+  let best = 0;
+  for (const d of dlActive.values()) {
+    // 总长未知（服务端没给 Content-Length）：给一段定宽，不假装百分比。
+    best = Math.max(best, d.totalBytes > 0 ? Math.round((d.receivedBytes / d.totalBytes) * 100) : 40);
+  }
+  return Math.max(0, Math.min(100, best));
+}
+
+/** 快照在途标记：防「计数在有途、快照恰好为空」时按 IPC 往返速度自激重拉。 */
+let dlSyncInFlight = false;
+
+/** 快照拉齐（推送可能早于本页加载完成）：只在「有在途且镜像为空」时调用。 */
+async function syncDownloads(): Promise<void> {
+  dlSyncInFlight = true;
+  try {
+    const list = await window.cyberslots.webDownloadSnapshot(sessionId);
+    dlActive.clear();
+    for (const d of list) if (d.state === 'progressing' || d.state === 'paused') dlActive.set(d.id, d);
+  } catch { /* noop */ } finally {
+    dlSyncInFlight = false;
+  }
+  if (lastState) applyDownloadState(lastState);
+}
+
+function applyDownloadState(s: WebViewState): void {
+  btnDownload.title = s.downloadActive > 0
+    ? t.downloadActive.replace('{n}', String(s.downloadActive))
+    : s.downloadUnread > 0
+      ? t.downloadUnread.replace('{n}', String(s.downloadUnread))
+      : t.download;
+  if (dlBar && dlBarFill) {
+    dlBar.hidden = s.downloadActive <= 0;
+    dlBarFill.style.width = `${maxDownloadPercent()}%`;
+  }
+  btnDownload.classList.toggle('has-unread', s.downloadUnread > 0);
+  btnDownload.classList.toggle('is-failed', s.downloadFailed > 0);
+  btnDownload.dataset.count = s.downloadUnread > 99 ? '99+' : String(s.downloadUnread);
+  if (s.downloadActive > 0 && dlActive.size === 0 && !dlSyncInFlight) void syncDownloads();
+}
 
 // ---------- 页签条 ----------
 // 数据源 = 主进程 web:event 全量推送的 tabs / activeTabId（与 dock 面板 rail 同源），
@@ -252,6 +332,8 @@ function applyTabs(s: WebViewState): void {
 }
 
 function applyState(s: WebViewState): void {
+  lastState = s;
+  applyDownloadState(s);
   btnBack.disabled = !s.canBack;
   btnForward.disabled = !s.canForward;
   annotating = s.annotating;
@@ -260,6 +342,25 @@ function applyState(s: WebViewState): void {
   btnDebug.classList.toggle('has-dot', s.netErrorCount > 0);
   // 无 console/network 错误时「发送报错给 Agent」无内容可发，与主窗面板按钮同口径禁用。
   btnError.disabled = s.consoleErrorCount === 0 && s.netErrorCount === 0;
+  // 录制三态：录制中（红点）/ 停录待复核（计数徽标）/ 空闲（可起录）
+  const wasRecording = recActive;
+  recActive = s.recording.active;
+  recPaused = s.recording.paused === true;
+  recSteps = s.recording.stepCount ?? 0;
+  btnRecord.disabled = !s.annotateSupported;
+  btnRecord.classList.toggle('rec-on', recActive);
+  btnRecord.classList.toggle('has-count', !recActive && recSteps > 0);
+  btnRecord.dataset.count = String(recSteps);
+  btnRecord.innerHTML = recActive ? REC_ON_SVG : REC_SVG;
+  btnRecord.title = recActive
+    ? (recPaused ? t.recordStopPaused : t.recordStop)
+    : recSteps > 0
+      ? t.recordReview.replace('{n}', String(recSteps))
+      : t.record;
+  // 在弹出窗里刚停录（页内条「完成」/工具条停止）：复核入口在主窗面板，给一次去向提示
+  if (wasRecording && !recActive && recSteps > 0) {
+    showHint(t.recordPendingHint.replace('{n}', String(recSteps)), btnRecord);
+  }
   applyDevtoolsMode(s.devtoolsMode);
   // 地址栏聚焦输入时不回写，避免覆盖用户正在敲的内容
   if (document.activeElement !== addr && addr.value !== s.url) addr.value = s.url;
@@ -270,12 +371,30 @@ btnBack.addEventListener('click', () => void window.cyberslots.webGoBack(session
 btnForward.addEventListener('click', () => void window.cyberslots.webGoForward(sessionId));
 btnReload.addEventListener('click', () => void window.cyberslots.webReload(sessionId, false));
 btnAnnotate.addEventListener('click', () => void window.cyberslots.webAnnotate(sessionId, !annotating));
+btnRecord.addEventListener('click', () => {
+  if (recActive) {
+    void window.cyberslots.webRecord(sessionId, false);
+    return;
+  }
+  if (recSteps > 0) {
+    // 复核层住在主窗「浏览器」面板：登记请求 + 去向提示（与调试数据同一口径）
+    void window.cyberslots.webRecordReview(sessionId);
+    showHint(t.recordReviewOpened, btnRecord);
+    return;
+  }
+  void window.cyberslots.webRecord(sessionId, true);
+});
 btnDevtools.addEventListener('click', () => void window.cyberslots.webOpenDevtools(sessionId));
 btnDevtoolsMode.addEventListener('click', () => void window.cyberslots.webDevtoolsModeMenu(sessionId));
 btnDebug.addEventListener('click', () => {
   void window.cyberslots.webDebugDrawerToggle(sessionId);
   // 抽屉开在主窗右侧「网页」面板（网页保持弹出，不回嵌）——给用户一个去向提示。
   showHint(t.debugOpened, btnDebug);
+});
+btnDownload.addEventListener('click', () => {
+  void window.cyberslots.webDownloadDrawerToggle(sessionId);
+  // 抽屉开在主窗「网页」面板（网页保持弹出，不回嵌）——给用户一个去向提示。
+  showHint(t.downloadOpened, btnDownload);
 });
 btnError.addEventListener('click', () => void window.cyberslots.webErrorReportSend(sessionId));
 // 置顶 pin（V1.5）：状态存主进程 BrowserWindow 实例（isAlwaysOnTop），默认关、关窗即丢；
@@ -299,6 +418,18 @@ addr.addEventListener('keydown', (e) => {
 // 状态同步：主进程全量推送（含本 popup 的 webContents），按 sessionId 过滤
 window.cyberslots.onWebEvent((s) => {
   if (s.sessionId === sessionId) applyState(s);
+});
+// 下载明细增量（弹出态主进程会同时推给本页）：只留「在途」条目喂进度条。
+// **只重绘下载指示**：进度事件 5Hz，走 applyState 会把标签条 DOM 一起重建
+// （applyTabs 是 replaceChildren 全量重排）——下载期间点标签会被摘节点吞掉。
+window.cyberslots.onWebDownloadEvent((evt) => {
+  if (evt.sessionId !== sessionId) return;
+  if (evt.item) {
+    if (evt.item.state === 'progressing' || evt.item.state === 'paused') dlActive.set(evt.item.id, evt.item);
+    else dlActive.delete(evt.item.id);
+  }
+  for (const id of evt.removed ?? []) dlActive.delete(id);
+  if (lastState) applyDownloadState(lastState);
 });
 // 主题同步：主窗切换明暗模式时，已打开的弹出窗 chrome 条实时跟随。
 window.cyberslots.onWebTheme((mode) => {

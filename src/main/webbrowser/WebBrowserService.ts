@@ -22,7 +22,8 @@ import { dirname, join } from 'node:path';
 import { IPC } from '../../shared/ipc';
 import type {
   WebAnnotation, WebAnnotationEvent, WebBookmark, WebBrowserSettings, WebChromeHistoryEntry, WebChromeImportRequest,
-  WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebPermission,
+  WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDownloadCmd, WebDownloadEvent,
+  WebDownloadItem, WebDownloadState, WebPermission,
   WebDomPickResult, WebErrorReport, WebNetworkEntry, WebPasswordCapture, WebPasswordSaveDecision, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebSessionInfo,
   WebShortcutEvent, WebTabOwner, WebTrustedCert, WebUrlOwnership, WebViewState, WebViewportPreset,
   WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep,
@@ -33,6 +34,7 @@ import { SCROLLBAR_INK_PROBE, appScrollbarCss, isLocalFileUrl, sanitizeScrollbar
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
 import { L } from '../i18n';
+import { saveTempAttachment } from '../fs/fsService';
 import { WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from '../windowTheme';
 import { classifyWebUrl, normalizeNavUrl } from './urlClassify';
 import {
@@ -45,6 +47,7 @@ import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
 import { importChromeData, listChromeHistory, listChromeProfiles } from './chromeImport';
 import { removeChromeHistory } from './chromeHistoryStore';
+import { WebDownloadStore, isTerminal, uniqueTargetPath, type DownloadRecord } from './downloadStore';
 import { WebPasswordStore } from './passwordStore';
 import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
 
@@ -177,6 +180,8 @@ const STREAM_BODY_MAX = 2 * 1024 * 1024;
 const DEBUGGER_BOUND = new WeakSet<Electron.Debugger>();
 /** 弹出窗自绘工具条（chrome toolbar）高度（DIP）：位于页签条下方，包含前进后退刷新与胶囊地址栏。 */
 const POPUP_TOOLBAR_H = 38;
+/** 下载进度推送节流（ms）：DownloadItem 'updated' 触发极频，合并到此间隔再推明细事件。 */
+const DOWNLOAD_PUSH_MS = 200;
 /** chrome 总高 = 页签条 + 工具条：popup 内 WebContentsView 铺在这条线以下。 */
 const POPUP_CHROME_TOTAL_H = POPUP_TABSTRIP_H + POPUP_TOOLBAR_H;
 
@@ -197,6 +202,14 @@ export class WebBrowserService {
     send: (channel, payload) => this.send(channel, payload),
     enabled: () => this.cfg().passwordManager,
   });
+  /** 下载记录真源（SSOT：状态机 + 环形缓冲；落盘路径只在这里与 live 表里出现）。 */
+  private readonly downloads = new WebDownloadStore();
+  /** 在途下载的 Electron DownloadItem（pause/resume/cancel 要拿活的句柄；终态即摘）。 */
+  private readonly liveDownloads = new Map<string, Electron.DownloadItem>();
+  /** 进度事件节流时间戳（updated 触发极频，按 DOWNLOAD_PUSH_MS 合并推送）。 */
+  private readonly dlTick = new Map<string, number>();
+  /** 上次推送的计数签名（计数变化才 pushState，防逐帧全量广播）。 */
+  private readonly dlCountsCache = new Map<string, string>();
 
   constructor(private settings: SettingsStore) {}
 
@@ -239,20 +252,8 @@ export class WebBrowserService {
     if (!anyS.__csDownloadBound) {
       anyS.__csDownloadBound = true;
       // 下载：统一落到 Downloads/CyberSlots；同名文件加时间戳，不覆盖已有文件。
-      ses.on('will-download', (_event, item) => {
-        const dir = join(app.getPath('downloads'), 'CyberSlots');
-        try { mkdirSync(dir, { recursive: true }); } catch { /* 目录不可写时让 Electron 走默认路径 */ }
-        const name = item.getFilename() || `download-${Date.now()}`;
-        let target = join(dir, name);
-        if (existsSync(target)) {
-          const dot = name.lastIndexOf('.');
-          const stem = dot > 0 ? name.slice(0, dot) : name;
-          const ext = dot > 0 ? name.slice(dot) : '';
-          target = join(dir, `${stem}-${Date.now().toString(36)}${ext}`);
-        }
-        item.setSavePath(target);
-        item.once('done', (_e, state) => log.info('web.download', 'download finished', { path: target, state }));
-      });
+      // 状态机 / 环形缓冲 / 投影在 downloadStore（纯模块），这里只做 Electron 事件接线。
+      ses.on('will-download', (_event, item, wc) => this.trackDownload(item, wc));
     }
     if (!anyS.__csNetBound) {
       anyS.__csNetBound = true;
@@ -431,6 +432,7 @@ export class WebBrowserService {
   private buildState(g: WebGroup): WebViewState {
     const tab = this.activeTab(g);
     const nav = tab.view?.webContents.navigationHistory;
+    const dc = this.downloads.counts(g.sessionId);
     return {
       sessionId: g.sessionId,
       status: tab.status,
@@ -445,6 +447,9 @@ export class WebBrowserService {
       recording: { active: tab.recording, paused: tab.recordPaused, stepCount: tab.recordSteps.length },
       consoleErrorCount: tab.consoleErrors.length,
       netErrorCount: tab.netErrors.length,
+      downloadActive: dc.active,
+      downloadUnread: dc.unread,
+      downloadFailed: dc.failed,
       narrowViewport: g.narrowViewport,
       viewportPreset: g.viewportPreset,
       visible: g.visible,
@@ -964,6 +969,9 @@ export class WebBrowserService {
       // 用户录制时正在浏览器里操作、会真的去按组合键，抢这个键等于制造误操作。
       if (mod && input.shift && key === 'e') {
         event.preventDefault();
+        // 停录未交付时再按 = 打开复核弹层（绝不静默起录：起录会作废旧清单并回收
+        // 未交付裁图）。起/停语义与工具栏一致，复核层里丢弃后才能开新一轮。
+        if (!tab.recording && tab.recordSteps.length > 0) { emit('record-review'); return; }
         void this.setRecord(id, !tab.recording);
         return;
       }
@@ -1196,6 +1204,7 @@ export class WebBrowserService {
     for (const tab of g.tabs) this.destroyView(g, tab);
     g.tabs = [];
     this.agentViewReadySubs.delete(g.sessionId);
+    this.dlCountsCache.delete(g.sessionId);
     this.groups.delete(g.sessionId);
   }
 
@@ -2378,6 +2387,245 @@ export class WebBrowserService {
     this.send(IPC.webShortcut, { sessionId, key: 'debugdrawer' });
   }
 
+  // ---------- 下载 ----------
+
+  /** will-download 接线：登记记录 → 钉死落盘路径 → 节流推进度 → 终态收口。 */
+  private trackDownload(item: Electron.DownloadItem, wc: Electron.WebContents | undefined): void {
+    const g = this.ownerGroupOfWc(wc);
+    const sessionId = g?.sessionId ?? '';
+    const url = item.getURL();
+    const dir = join(app.getPath('downloads'), 'CyberSlots');
+    try { mkdirSync(dir, { recursive: true }); } catch { /* 目录不可写时让 Electron 走默认路径 */ }
+    const name = item.getFilename() || `download-${Date.now()}`;
+    const target = uniqueTargetPath(dir, name, existsSync);
+    item.setSavePath(target);
+    const rec = this.downloads.add({
+      sessionId,
+      filename: name,
+      host: safeHost(url),
+      url,
+      savePath: target,
+      totalBytes: item.getTotalBytes(),
+      wcId: wc && !wc.isDestroyed() ? wc.id : 0,
+      startedAt: Date.now(),
+    });
+    this.liveDownloads.set(rec.id, item);
+    // 进度：updated 触发极频 → 节流推送；状态流转（暂停 / 可续传能力变化）恒推。
+    item.on('updated', () => {
+      const cur = this.downloads.get(rec.id);
+      // 终态守卫：done 之后迟到的 updated 不得把终态改回在途（否则该行永远不可移除、
+      // downloadActive 永远 +1，且不可自愈）。
+      if (!cur || isTerminal(cur.state)) return;
+      const total = item.getTotalBytes();
+      // 状态取值以 Electron 为准（getState 给 progressing/interrupted），
+      // 暂停态由 isPaused 叠加 —— 不用布尔硬算，否则「暂停中被中断」会闪回 progressing。
+      const state: WebDownloadState = item.getState() === 'interrupted'
+        ? 'interrupted'
+        : item.isPaused() ? 'paused' : 'progressing';
+      const resumable = item.canResume();
+      const changed = state !== cur.state || resumable !== cur.resumable;
+      this.downloads.patch(rec.id, {
+        receivedBytes: item.getReceivedBytes(),
+        totalBytes: total > 0 ? total : cur.totalBytes,
+        state,
+        resumable,
+      });
+      const now = Date.now();
+      if (!changed && now - (this.dlTick.get(rec.id) ?? 0) < DOWNLOAD_PUSH_MS) return;
+      this.dlTick.set(rec.id, now);
+      const next = this.downloads.get(rec.id);
+      if (next) this.emitDownload(sessionId, next);
+      if (changed) this.syncDownloadCounts(sessionId);
+    });
+    item.once('done', (_e, state) => {
+      this.liveDownloads.delete(rec.id);
+      this.dlTick.delete(rec.id);
+      const terminal = state === 'completed' ? 'completed' : state === 'cancelled' ? 'cancelled' : 'interrupted';
+      const done = this.downloads.finish(rec.id, terminal, Date.now());
+      log.info('web.download', 'download finished', { path: target, state });
+      if (!done) return;
+      this.emitDownload(sessionId, done);
+      this.syncDownloadCounts(sessionId);
+    });
+    this.emitDownload(sessionId, rec);
+    this.syncDownloadCounts(sessionId);
+    log.info('web.download', 'download started', { sessionId, host: rec.host, totalBytes: rec.totalBytes });
+  }
+
+  /** 下载发起方 → 所属组：先查组内 tab 的 view，再查原生客窗（都找不到 = 无归属）。 */
+  private ownerGroupOfWc(wc: Electron.WebContents | undefined): WebGroup | null {
+    if (!wc || wc.isDestroyed()) return null;
+    const id = wc.id;
+    for (const g of this.groups.values()) {
+      const tab = g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === id);
+      if (tab) return g;
+      for (const guest of g.popupGuests) {
+        if (!guest.isDestroyed() && guest.webContents.id === id) return g;
+      }
+    }
+    return null;
+  }
+
+  /** 下载明细推送（主窗 + 弹出窗同源，与 pushState 同一扇出口径）。 */
+  private emitDownload(sessionId: string, rec: DownloadRecord): void {
+    if (!sessionId) return;
+    this.emitDownloadEvent(sessionId, { sessionId, item: this.downloads.toView(rec) });
+  }
+
+  private emitDownloadRemoved(sessionId: string, ids: string[]): void {
+    if (!sessionId || ids.length === 0) return;
+    this.emitDownloadEvent(sessionId, { sessionId, removed: ids });
+  }
+
+  private emitDownloadEvent(sessionId: string, evt: WebDownloadEvent): void {
+    this.send(IPC.webDownloadEvent, evt);
+    const g = this.groups.get(sessionId);
+    if (g?.popup && !g.popup.isDestroyed()) g.popup.webContents.send(IPC.webDownloadEvent, evt);
+  }
+
+  /** 计数变化才 pushState：进度事件只走明细通道，避免逐帧全量广播。 */
+  private syncDownloadCounts(sessionId: string): void {
+    if (!sessionId) return;
+    const g = this.groups.get(sessionId);
+    if (!g) return;
+    const c = this.downloads.counts(sessionId);
+    const sig = `${c.active}|${c.unread}|${c.failed}`;
+    if (this.dlCountsCache.get(sessionId) === sig) return;
+    this.dlCountsCache.set(sessionId, sig);
+    this.pushState(g);
+  }
+
+  /** 下载明细快照（新的在前）。 */
+  downloadSnapshot(sessionId: string): WebDownloadItem[] {
+    return this.downloads.list(sessionId).map((r) => this.downloads.toView(r));
+  }
+
+  /** 打开下载抽屉 = 已读（清零工具条徽标未读计数）。 */
+  downloadMarkRead(sessionId: string): void {
+    if (this.downloads.markRead(sessionId)) this.syncDownloadCounts(sessionId);
+  }
+
+  /** 清空该会话的终态下载记录（在途保留）；返回清空后的列表。 */
+  downloadClear(sessionId: string): WebDownloadItem[] {
+    this.emitDownloadRemoved(sessionId, this.downloads.clearTerminal(sessionId));
+    this.syncDownloadCounts(sessionId);
+    return this.downloadSnapshot(sessionId);
+  }
+
+  /**
+   * 单条下载动作（渲染层只给 id）。
+   * 返回是否生效 —— 渲染层据此给「文件已不存在 / 无法重试」等就地反馈，
+   * 不生效时一条记录也不动（避免「点了没反应还丢了行」）。
+   */
+  downloadCmd(sessionId: string, id: string, cmd: WebDownloadCmd): boolean {
+    const rec = this.downloads.get(id);
+    if (!rec || rec.sessionId !== sessionId) return false; // 跨会话越权操作直接拒
+    switch (cmd) {
+      case 'open': return this.openDownloaded(rec);
+      case 'reveal': return this.revealDownloaded(rec);
+      case 'pause': return this.pauseDownload(rec);
+      case 'resume': return this.resumeDownload(rec);
+      case 'cancel': {
+        const live = this.liveDownloads.get(id);
+        if (!live || isTerminal(rec.state)) return false;
+        live.cancel(); // 终态由 done 事件收口（'cancelled'）
+        return true;
+      }
+      case 'retry': return this.retryDownload(rec);
+      case 'remove': {
+        if (!this.downloads.remove(id)) return false;
+        this.emitDownloadRemoved(sessionId, [id]);
+        this.syncDownloadCounts(sessionId);
+        return true;
+      }
+      default: return false;
+    }
+  }
+
+  /** 「打开」：仅已完成的存活文件（路径由主进程查表，渲染层碰不到）。 */
+  private openDownloaded(rec: DownloadRecord): boolean {
+    if (rec.state !== 'completed' || !existsSync(rec.savePath)) return false;
+    void shell.openPath(rec.savePath);
+    return true;
+  }
+
+  /** 「在文件夹中显示」：中断/取消的记录也允许（文件可能已部分落盘）。 */
+  private revealDownloaded(rec: DownloadRecord): boolean {
+    if (!existsSync(rec.savePath)) return false;
+    shell.showItemInFolder(rec.savePath);
+    return true;
+  }
+
+  private pauseDownload(rec: DownloadRecord): boolean {
+    const live = this.liveDownloads.get(rec.id);
+    if (!live || isTerminal(rec.state) || live.isPaused() || !live.canResume()) return false;
+    live.pause();
+    this.applyLiveDownload(rec, 'paused');
+    return true;
+  }
+
+  private resumeDownload(rec: DownloadRecord): boolean {
+    const live = this.liveDownloads.get(rec.id);
+    if (!live || isTerminal(rec.state) || !live.isPaused()) return false;
+    live.resume();
+    this.applyLiveDownload(rec, 'progressing');
+    return true;
+  }
+
+  /** 暂停/继续立刻改状态并推送（updated 事件随后会再确认一次，幂等）。 */
+  private applyLiveDownload(rec: DownloadRecord, state: WebDownloadState): void {
+    const next = this.downloads.patch(rec.id, { state });
+    if (!next) return;
+    this.emitDownload(rec.sessionId, next);
+    this.syncDownloadCounts(rec.sessionId);
+  }
+
+  /**
+   * 断点重试：回到原页面重新发起（原 webContents 已销毁则退到该组活动 tab）。
+   * 发起成功即摘掉旧记录 —— 新的 will-download 会登记一条替换它（Chrome 心智：
+   * 重试 = 那行重来，不是多出一行）。
+   */
+  private retryDownload(rec: DownloadRecord): boolean {
+    if (!isTerminal(rec.state) || !rec.url) return false;
+    const g = this.groups.get(rec.sessionId);
+    const wc = this.retryWebContents(rec, g);
+    if (!wc) return false;
+    // 先发起、后摘行：downloadURL 同步抛错（如 blob: 文档已销毁）时记录原样保留，
+    // 不会出现「点了重试，行消失、新下载也没起来」的静默丢失。
+    try {
+      wc.downloadURL(rec.url);
+    } catch {
+      return false;
+    }
+    this.downloads.remove(rec.id);
+    this.emitDownloadRemoved(rec.sessionId, [rec.id]);
+    this.syncDownloadCounts(rec.sessionId);
+    return true;
+  }
+
+  private retryWebContents(rec: DownloadRecord, g: WebGroup | undefined): Electron.WebContents | null {
+    if (!g) return null;
+    const origin = rec.wcId
+      ? g.tabs.find((t) => t.view && !t.view.webContents.isDestroyed() && t.view.webContents.id === rec.wcId)
+      : undefined;
+    const tab = origin ?? this.activeTab(g);
+    if (tab?.view && !tab.view.webContents.isDestroyed()) return tab.view.webContents;
+    for (const guest of g.popupGuests) if (!guest.isDestroyed()) return guest.webContents;
+    return null;
+  }
+
+  /** 弹出窗工具条「下载」：抽屉只住主窗「网页」面板，经 webShortcut 转发
+   *  （与调试数据同款分工；不抢焦点 —— 主窗该不该前置由用户决定）。 */
+  downloadDrawerToggle(sessionId: string): void {
+    this.send(IPC.webShortcut, { sessionId, key: 'downloaddrawer' });
+  }
+
+  /** 弹出窗工具条「复核录制」：复核层住在主窗面板（弹出态页面不回嵌），经 webShortcut 转发。
+   *  主窗渲染层据此展开「网页」面板并弹出复核层（与 debugdrawer 同一布局口径）。 */
+  recordReviewOpen(sessionId: string): void {
+    this.send(IPC.webShortcut, { sessionId, key: 'record-review' });
+  }
+
   /** 弹出窗工具条：请求主窗渲染层执行「一键反馈报错」。 */
   errorReportSend(sessionId: string): void {
     const g = this.groups.get(sessionId);
@@ -2777,10 +3025,14 @@ export class WebBrowserService {
       componentSource: typeof raw.componentSource === 'string' && raw.componentSource
         ? this.normalizeSourcePath(raw.componentSource, g.root) : undefined,
       elementText: typeof raw.elementText === 'string' && raw.elementText ? raw.elementText : undefined,
+      role: typeof raw.role === 'string' && raw.role ? raw.role : undefined,
+      accessibleName: typeof raw.accessibleName === 'string' && raw.accessibleName ? raw.accessibleName : undefined,
       value: typeof raw.value === 'string' ? raw.value : undefined,
       redacted: raw.redacted === true ? true : undefined,
       box: box && box.width > 0 && box.height > 0 ? box : undefined,
-      url: typeof raw.url === 'string' ? raw.url : undefined,
+      // 每步都带站点 URL：navigate 步是目标 URL（页面侧上报），其余步取当前顶层站点
+      // （外站录制里「哪个站」是唯一能定位对象的信息；序列化的 Site 行由它折叠）。
+      url: typeof raw.url === 'string' && raw.url ? raw.url : (tab.url || undefined),
       title: tab.title,
       byAgent: Date.now() < tab.agentInputUntil ? true : undefined,
       ownership: tab.ownership,
@@ -3109,6 +3361,27 @@ export class WebBrowserService {
       frameStale: typeof data.frameHash === 'string' && data.frameHash !== data.enableHash,
       createdAt: Date.now(),
     };
+    // 批注卡片里粘贴的图片：解码校验后落 userData/pasted，路径挂 ann.pastedPaths 随批注事件
+    // 下发（渲染层当消息附件发送）。整段 try/catch —— 单张非法只跳过该项，任何失败都不阻断
+    // 批注提交，也不影响下面的元素裁剪。
+    try {
+      const rawImages = Array.isArray(data.images) ? (data.images as unknown[]) : [];
+      const pastedPaths: string[] = [];
+      for (const item of rawImages.slice(0, 4)) {
+        const dataUrl = item && typeof item === 'object' && typeof (item as { dataUrl?: unknown }).dataUrl === 'string'
+          ? (item as { dataUrl: string }).dataUrl
+          : '';
+        // 只认注入层 FileReader 产出的四类图片 data URL；载荷体必须整体是合法 base64（不符即跳过）
+        const m = /^data:image[/](png|jpe?g|webp|gif);base64,([A-Za-z0-9+/]+={0,2})$/.exec(dataUrl);
+        if (!m) continue;
+        const bytes = Buffer.from(m[2]!, 'base64');
+        if (!bytes.length || bytes.length > 6 * 1024 * 1024) continue;
+        // jpeg → jpg（与 saveTempAttachment 的白名单扩展名同口径）
+        const ext = m[1] === 'jpeg' ? 'jpg' : m[1]!;
+        pastedPaths.push(saveTempAttachment(bytes, ext));
+      }
+      if (pastedPaths.length) ann.pastedPaths = pastedPaths;
+    } catch { /* 粘贴图落盘失败不阻断批注 */ }
     // 元素裁剪图（§5.4：box ±16px，region 框选批注用 0 = 用户框的就是精确区域；
     // 附录 E/P4 实测 capturePage 输出恒乘 DSF → 重采样回 1x）
     try {
@@ -3400,11 +3673,19 @@ export function registerWebBrowserIpc(service: WebBrowserService, cwdOf: (id: st
   ipcMain.handle(IPC.webBookmarkList, () => service.bookmarks());
   ipcMain.handle(IPC.webBookmarkAdd, (_e, a: { url: string; title: string }) => service.bookmarkAdd(a.url, a.title));
   ipcMain.handle(IPC.webBookmarkRemove, (_e, a: { id: string }) => service.bookmarkRemove(a.id));
+  // 下载（落盘路径不出主进程：open/reveal 由主进程按 id 查表执行）
+  ipcMain.handle(IPC.webDownloadSnapshot, (_e, a: { sessionId: string }) => service.downloadSnapshot(a.sessionId));
+  ipcMain.handle(IPC.webDownloadCmd, (_e, a: { sessionId: string; id: string; cmd: WebDownloadCmd }) =>
+    service.downloadCmd(a.sessionId, a.id, a.cmd));
+  ipcMain.handle(IPC.webDownloadClear, (_e, a: { sessionId: string }) => service.downloadClear(a.sessionId));
+  ipcMain.handle(IPC.webDownloadMarkRead, (_e, a: { sessionId: string }) => service.downloadMarkRead(a.sessionId));
+  ipcMain.handle(IPC.webDownloadDrawerToggle, (_e, a: { sessionId: string }) => service.downloadDrawerToggle(a.sessionId));
   // 主题同步：弹出窗原生 titleBarOverlay + popup chrome 页 data-theme 一起跟随。
   ipcMain.handle(IPC.webThemeSync, (_e, a: { mode: ResolvedMode }) => service.syncTheme(a.mode));
   ipcMain.handle(IPC.webDebugSnapshot, (_e, a: { sessionId: string }) => service.debugSnapshot(a.sessionId));
   ipcMain.handle(IPC.webDebugWatch, (_e, a: { sessionId: string; on: boolean; preserve?: boolean }) => service.debugWatch(a.sessionId, a.on, a.preserve));
   ipcMain.handle(IPC.webDebugDrawerToggle, (_e, a: { sessionId: string }) => service.debugDrawerToggle(a.sessionId));
+  ipcMain.handle(IPC.webRecordReview, (_e, a: { sessionId: string }) => service.recordReviewOpen(a.sessionId));
   ipcMain.handle(IPC.webDebugClear, (_e, a: { sessionId: string }) => service.debugClear(a.sessionId));
   ipcMain.handle(IPC.webFindInPage, (_e, a: { sessionId: string; text: string; findNext?: boolean }) => service.findInPage(a.sessionId, a.text, a.findNext === true));
   ipcMain.handle(IPC.webStopFind, (_e, a: { sessionId: string }) => service.stopFind(a.sessionId));

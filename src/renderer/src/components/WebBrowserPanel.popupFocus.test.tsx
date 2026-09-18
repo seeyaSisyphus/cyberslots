@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { AppSettings, SessionMeta } from '@shared/types';
-import type { WebViewState } from '@shared/webBrowser';
+import type { WebViewState, WebUrlPoolEntry } from '@shared/webBrowser';
 import { translate } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import WebBrowserPanel from './WebBrowserPanel';
@@ -53,6 +53,9 @@ const POPPED_VIEW: WebViewState = {
   recording: { active: false, paused: false, stepCount: 0 },
   consoleErrorCount: 0,
   netErrorCount: 0,
+  downloadActive: 0,
+  downloadUnread: 0,
+  downloadFailed: 0,
   narrowViewport: false,
   viewportPreset: 'adaptive',
   visible: false,
@@ -100,6 +103,7 @@ beforeEach(() => {
     webRecordSnapshot: vi.fn(async () => ({ sessionId: SID, tabId: 'tab-1', steps: [], active: false, paused: false, startedAt: 0 })),
     webChromeHistory: vi.fn(async () => []),
     webBookmarkList: vi.fn(async () => []),
+    webUrlPool: vi.fn(async () => []),
     webDebugWatch: vi.fn(async () => undefined),
     webSetBounds: vi.fn(async () => undefined),
   } as unknown as typeof window.cyberslots;
@@ -150,5 +154,40 @@ describe('WebBrowserPanel 弹出态「激活窗口」', () => {
   it('内嵌态不渲染激活窗口按钮（没有独立窗口可激活）', async () => {
     await mount(false);
     expect(buttonByText(focusLabel)).toBeUndefined();
+  });
+});
+
+describe('WebBrowserPanel 空状态推荐 URL 列表', () => {
+  it('空状态下 URL 容器具备 max-w-[640px] 宽幅与 w-full 按钮', async () => {
+    const sampleUrls: WebUrlPoolEntry[] = [
+      { url: 'https://enlightnew.example.net/subSysPortal/index.html', sessionId: SID, lastSeen: 1 },
+      { url: 'https://jenkins.example.test/job/genai/1807/execution/node/3/log/', sessionId: SID, lastSeen: 2 },
+    ];
+    window.cyberslots.webUrlPool = vi.fn(async () => sampleUrls);
+
+    await act(async () => {
+      useChatStore.setState({
+        settings: { language: 'zh', browser: { tabLimit: 8 } } as unknown as AppSettings,
+        webViews: {},
+        rightPanels: { [SID]: { open: false, activeTab: 'web' } },
+      });
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    roots.push(root);
+    await act(async () => {
+      root.render(<WebBrowserPanel sessionId={SID} meta={meta} width={640} />);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    const urlBtn = buttonByText(sampleUrls[0]!.url);
+    expect(urlBtn).toBeTruthy();
+    expect(urlBtn?.className).toContain('w-full');
+    expect(urlBtn?.className).toContain('truncate');
+    const container = urlBtn?.closest('.max-w-\\[640px\\]');
+    expect(container).toBeTruthy();
+    expect(container?.className).toContain('w-full');
   });
 });

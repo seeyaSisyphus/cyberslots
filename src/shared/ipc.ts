@@ -56,7 +56,7 @@ import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
 export type { RemoteStatusView, RemotePushDeviceView, RemoteScreencastInputView };
-import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
+import type { WebAnnotationEvent, WebBookmark, WebChromeHistoryEntry, WebChromeImportRequest, WebChromeImportResult, WebChromeProfile, WebConsoleEntry, WebDebugSnapshot, WebDomPickResult, WebDownloadCmd, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalCapture, WebExternalWindow, WebNetworkEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot, WebPermissionAsk, WebPermissionDecision, WebRecaptureRequest, WebRecaptureResult, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebSessionInfo, WebUrlPoolEntry, WebViewState, WebViewportPreset } from './webBrowser';
 
 export const IPC = {
   // renderer → main (invoke/handle)
@@ -292,6 +292,7 @@ export const IPC = {
   webRecordRemoveStep: 'web:record-remove-step',
   webRecordMoveStep: 'web:record-move-step',
   webRecordAttach: 'web:record-attach',
+  webRecordReview: 'web:record-review',
   webAnnotateProbe: 'web:annotate-probe',
   webRecapture: 'web:recapture',
   webErrorReport: 'web:error-report',
@@ -315,6 +316,13 @@ export const IPC = {
   webBookmarkList: 'web:bookmark-list',
   webBookmarkAdd: 'web:bookmark-add',
   webBookmarkRemove: 'web:bookmark-remove',
+  // 下载（明细 SSOT 在主进程：快照拉取 + 增量事件；单条动作统一走 webDownloadCmd）
+  webDownloadSnapshot: 'web:download-snapshot',
+  webDownloadCmd: 'web:download-cmd',
+  webDownloadClear: 'web:download-clear',
+  webDownloadMarkRead: 'web:download-mark-read',
+  /** 弹出窗 chrome 工具条：请求主窗渲染层开下载抽屉（经 webShortcut 转发）。 */
+  webDownloadDrawerToggle: 'web:download-drawer-toggle',
   // 调试抽屉（console/network 捕获、localStorage、DOM 拾取）
   webDebugSnapshot: 'web:debug-snapshot',
   webDebugWatch: 'web:debug-watch',
@@ -348,6 +356,7 @@ export const IPC = {
   webTheme: 'web:theme',
   webAnnotation: 'web:annotation',
   webRecordingEvent: 'web:recording-event',
+  webDownloadEvent: 'web:download-event',
   webShortcut: 'web:shortcut',
   webDebugEvent: 'web:debug-event',
   // 受管桌面（computer use 工具服务层；settings.computerUse 开关控制）
@@ -1502,6 +1511,8 @@ export interface CyberSlotsApi {
   /** 交付前给选中步骤补齐全分辨率裁图（仅在真要发送时调用）；返回**全量**权威清单
    *  （stepIds 只决定补图范围，未请求的步骤原样带回，避免无 box 步骤在交付时消失）。 */
   webRecordAttach(sessionId: string, stepIds: string[]): Promise<WebRecordingStep[]>;
+  /** 弹出窗工具条「复核录制」：复核层住在主窗面板（页面不回嵌），经 webShortcut 转发。 */
+  webRecordReview(sessionId: string): Promise<void>;
   /** 合并发送前逐条探活：selector 在 live DOM 是否仍命中。 */
   webAnnotateProbe(sessionId: string, selector: string, framePath?: string[], shadowPath?: string[]): Promise<boolean>;
   /** 验收闭环「复验」（§5.6）：活动 tab 重裁当前元素/区域图（external 禁 JS 退化为原 box 纯截图）。 */
@@ -1542,6 +1553,19 @@ export interface CyberSlotsApi {
   webBookmarkList(): Promise<WebBookmark[]>;
   webBookmarkAdd(url: string, title: string): Promise<WebBookmark[]>;
   webBookmarkRemove(id: string): Promise<WebBookmark[]>;
+  // --- 下载（落盘 Downloads/CyberSlots；明细 SSOT 在主进程） ---
+  /** 下载明细快照（打开抽屉 / 面板重挂时拉齐；新的在前）。 */
+  webDownloadSnapshot(sessionId: string): Promise<WebDownloadItem[]>;
+  /** 单条下载动作：只传 id，落盘绝对路径不出主进程（open/reveal 由主进程查表）。 */
+  webDownloadCmd(sessionId: string, id: string, cmd: WebDownloadCmd): Promise<boolean>;
+  /** 清空该会话的终态下载记录（在途不动）；返回清空后的列表。 */
+  webDownloadClear(sessionId: string): Promise<WebDownloadItem[]>;
+  /** 打开下载抽屉 = 已读（清零工具条徽标未读计数）。 */
+  webDownloadMarkRead(sessionId: string): Promise<void>;
+  /** 弹出窗工具条：请求主窗渲染层开下载抽屉（抽屉只住主窗）。 */
+  webDownloadDrawerToggle(sessionId: string): Promise<void>;
+  /** 订阅下载增量推送（新增 / 进度节流 / 终态 / 移除）。 */
+  onWebDownloadEvent(listener: (e: WebDownloadEvent) => void): () => void;
   /** 主题背景色同步（view 加载前/导航中空白区跟随主题）。 */
   webThemeSync(mode: ResolvedMode): Promise<void>;
   /** 调试抽屉：console/network 全量缓冲快照。 */

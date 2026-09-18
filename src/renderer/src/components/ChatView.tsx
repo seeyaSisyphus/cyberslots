@@ -41,6 +41,7 @@ import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
 import type { WorktreeInspectResult } from '@shared/ipc';
+import type { WebViewState } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { rlog } from '../log/logger';
 import { activeFirstRoots, sessionWorkspaceRoots, worktreeDisplayRoot } from '../workspaceContext';
@@ -67,6 +68,23 @@ import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
+
+/** 「页签加载了网页」判定：空白新页（'' / about:blank）不算，其余（含 error/crashed 态）都算。 */
+function isLoadedPageUrl(url: string | undefined): boolean {
+  const u = (url ?? '').trim();
+  return u !== '' && u !== 'about:blank';
+}
+
+/**
+ * 「有页签已载入网页」判定（内置浏览器 rail 钮的图标高亮源）：组内任一 tab —— 含冻结的
+ * 后台 / agent tab —— 已真正载入页面即为真，**与页面进行状态无关**（loading / ready /
+ * error / crashed 一律算）；空白新页与整组销毁（tabs 清空）天然为假。
+ * 面板折叠时该信号把图标点成 accent 色；面板展开则由 active 的背景色接管。
+ */
+export function hasLoadedWebPage(state: WebViewState | undefined): boolean {
+  if (!state) return false;
+  return (state.tabs ?? []).some((tb) => isLoadedPageUrl(tb.url)) || isLoadedPageUrl(state.url);
+}
 
 // ── 切会话滚动位置记忆 ──────────────────────────────────────
 // 模块级 LRU Map：记住每个会话离开时的滚动位置，切回时恢复。
@@ -119,13 +137,16 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const panelOpen = rightPanel?.open ?? false;
   const activeTab = rightPanel?.activeTab ?? 'files';
-  // 内置浏览器状态：录制高敏报警 / 加载动态任务态 / 后台静态存活态
+  // 内置浏览器状态：录制高敏报警 / 加载动态任务态 / 后台已载页面（rail 图标高亮源）
   const webView = useChatStore((s) => s.webViews[sessionId]);
   const webRecording = webView?.recording.active ?? false;
   const webLoading = webView?.status === 'loading';
-  const webAlive = !!webView && webView.status !== 'off' && ((webView.tabs && webView.tabs.length > 0) || !!webView.url);
+  // rail 图标高亮条件 = 有页签已载入网页（判定见 hasLoadedWebPage，不管页面进行状态）；
+  // 折叠态即高亮（glow），展开态由 active 的背景色接管。
+  const webLoaded = hasLoadedWebPage(webView);
   const webRailTip = useMemo(() => {
-    if (!webAlive) return t('railWeb');
+    // webLoaded 是函数结果（非别名条件），TS 收不到收窄 —— 显式判 webView 拿窄类型。
+    if (!webView || !webLoaded) return t('railWeb');
     const tabsCount = webView.tabs?.length ?? 1;
     const pageTitle = webView.title || webView.url;
     return (
@@ -145,7 +166,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         )}
       </div>
     );
-  }, [webAlive, webView, webLoading, t]);
+  }, [webLoaded, webView, webLoading, t]);
   const [sidechatOpening, setSidechatOpening] = useState(false);
   // 标题内联重命名（⋯ 菜单触发）：Enter/blur 提交，Esc 取消，空标题不提交。
   const [renaming, setRenaming] = useState(false);
@@ -619,7 +640,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         active={panelOpen && activeTab === 'web'}
         badge={webRecording ? 'record' : undefined}
         orbit={webLoading}
-        alive={webAlive && !panelOpen}
+        glow={webLoaded && !panelOpen}
         onClick={() => openTab('web')}
       >
         <Globe size={16} />
@@ -1126,7 +1147,7 @@ export function RailButton({
   onHover,
   badge,
   orbit,
-  alive,
+  glow,
   children,
 }: {
   title: React.ReactNode;
@@ -1142,26 +1163,30 @@ export function RailButton({
   badge?: 'record';
   /** 天体引力公转动效：动态任务态（如网页加载中） */
   orbit?: boolean;
-  /** 静态存活底点：Mac Dock 心智（有后台实例存活但当前闲置且未展开面板） */
-  alive?: boolean;
+  /** 后台已载页态：面板折叠 + 内部有已载页面时的「有货」信号 —— 只把图标点亮成
+   *  accent 色，不给背景色（背景色是「面板已展开且当前 tab 就是它」的 active 专属）；
+   *  与 orbit / badge 互不压制：不管页面进行状态，图标恒亮。 */
+  glow?: boolean;
   children: React.ReactNode;
 }): JSX.Element {
+  // 视觉权重：active（展开且选中）> glow（后台有货）> 默认。
+  const tone = active
+    ? 'bg-accent-soft text-accent'
+    : glow
+      ? 'text-accent hover:bg-bg-hover'
+      : 'text-ink hover:bg-bg-hover hover:text-accent';
   return (
     <Tip content={title} side="left">
       <button
         disabled={disabled}
         onClick={onClick}
         onPointerEnter={onHover}
-        className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${active ? 'bg-accent-soft text-accent' : 'text-ink hover:bg-bg-hover hover:text-accent'
-          }`}
+        className={`relative flex h-8 w-8 items-center justify-center rounded-lg transition disabled:opacity-40 ${tone}`}
       >
         {children}
         {orbit && <PlanetOrbit orbitRadius={12.5} starSizes={[2.2, 1.8, 1.5]} />}
         {badge === 'record' && (
           <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-pulse rounded-full bg-err" />
-        )}
-        {!badge && !orbit && alive && (
-          <span className="absolute bottom-1 left-1/2 h-1 w-1 -translate-x-1/2 rounded-full bg-ink-faint" />
         )}
       </button>
     </Tip>

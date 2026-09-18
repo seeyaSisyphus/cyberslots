@@ -8,7 +8,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus } from '@shared/types';
-import type { WebAnnotationEvent, WebConsoleEntry, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 
 // 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
@@ -310,6 +310,7 @@ const api: CyberSlotsApi = {
   webRecordRemoveStep: (sessionId, stepId) => ipcRenderer.invoke(IPC.webRecordRemoveStep, { sessionId, stepId }),
   webRecordMoveStep: (sessionId, stepId, delta) => ipcRenderer.invoke(IPC.webRecordMoveStep, { sessionId, stepId, delta }),
   webRecordAttach: (sessionId, stepIds) => ipcRenderer.invoke(IPC.webRecordAttach, { sessionId, stepIds }),
+  webRecordReview: (sessionId) => ipcRenderer.invoke(IPC.webRecordReview, { sessionId }),
   webAnnotateProbe: (sessionId, selector, framePath, shadowPath) => ipcRenderer.invoke(IPC.webAnnotateProbe, { sessionId, selector, framePath, shadowPath }),
   webRecapture: (req) => ipcRenderer.invoke(IPC.webRecapture, req),
   webErrorReport: (sessionId) => ipcRenderer.invoke(IPC.webErrorReport, { sessionId }),
@@ -332,6 +333,12 @@ const api: CyberSlotsApi = {
   webBookmarkList: () => ipcRenderer.invoke(IPC.webBookmarkList),
   webBookmarkAdd: (url, title) => ipcRenderer.invoke(IPC.webBookmarkAdd, { url, title }),
   webBookmarkRemove: (id) => ipcRenderer.invoke(IPC.webBookmarkRemove, { id }),
+  // --- 下载（落盘路径不出主进程：渲染层只传 id） ---
+  webDownloadSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webDownloadSnapshot, { sessionId }),
+  webDownloadCmd: (sessionId, id, cmd) => ipcRenderer.invoke(IPC.webDownloadCmd, { sessionId, id, cmd }),
+  webDownloadClear: (sessionId) => ipcRenderer.invoke(IPC.webDownloadClear, { sessionId }),
+  webDownloadMarkRead: (sessionId) => ipcRenderer.invoke(IPC.webDownloadMarkRead, { sessionId }),
+  webDownloadDrawerToggle: (sessionId) => ipcRenderer.invoke(IPC.webDownloadDrawerToggle, { sessionId }),
   webThemeSync: (mode) => ipcRenderer.invoke(IPC.webThemeSync, { mode }),
   webDebugSnapshot: (sessionId) => ipcRenderer.invoke(IPC.webDebugSnapshot, { sessionId }),
   webDebugWatch: (sessionId, on, preserve) => ipcRenderer.invoke(IPC.webDebugWatch, { sessionId, on, preserve }),
@@ -387,6 +394,11 @@ const api: CyberSlotsApi = {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebRecordingEvent): void => listener(evt);
     ipcRenderer.on(IPC.webRecordingEvent, wrapped);
     return () => ipcRenderer.removeListener(IPC.webRecordingEvent, wrapped);
+  },
+  onWebDownloadEvent: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, evt: WebDownloadEvent): void => listener(evt);
+    ipcRenderer.on(IPC.webDownloadEvent, wrapped);
+    return () => ipcRenderer.removeListener(IPC.webDownloadEvent, wrapped);
   },
   onWebShortcut: (listener) => {
     const wrapped = (_e: Electron.IpcRendererEvent, evt: WebShortcutEvent): void => listener(evt);
