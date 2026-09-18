@@ -6,7 +6,7 @@ contextBridge.exposeInMainWorld('bubbleAPI', {
   click: () => ipcRenderer.send('pet:bubble-click'),
   dismiss: () => ipcRenderer.send('pet:bubble-dismiss'),
   hover: (hovering) => ipcRenderer.send('pet:bubble-hover', !!hovering),
-  toggleExpand: (expanded, taskCount) => ipcRenderer.send('pet:bubble-toggle-expand', !!expanded, taskCount),
+  toggleExpand: (expanded, height) => ipcRenderer.send('pet:bubble-toggle-expand', !!expanded, height),
   pickTask: (sessionId) => ipcRenderer.send('pet:bubble-pick-task', sessionId),
   onShow: (callback) => {
     ipcRenderer.on('pet:bubble-show', (_event, payload) => {

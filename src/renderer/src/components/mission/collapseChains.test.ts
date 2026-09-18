@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { SessionMeta } from '@shared/types';
 
-import { collapseChainedAncestors } from './collapseChains';
+import { boardSessionLane, collapseChainedAncestors, selectBoardSessions } from '@shared/boardSessions';
 
 const meta = (id: string, parentId?: string, chained?: boolean): SessionMeta => ({
   id,
@@ -22,6 +22,26 @@ const meta = (id: string, parentId?: string, chained?: boolean): SessionMeta => 
 });
 
 const ids = (sessions: SessionMeta[]): string[] => sessions.map((s) => s.id);
+
+describe('任务面板共享展示集', () => {
+  it('过滤历史赛马角色、临时分支、无时间戳归档与已被接管的旧会话', () => {
+    const sessions: SessionMeta[] = [
+      { ...meta('old-racer'), raceId: 'removed-race', status: 'error' },
+      { ...meta('sidechat'), sidechat: true, status: 'awaiting' },
+      { ...meta('archived'), archived: true, status: 'error' },
+      { ...meta('parent'), status: 'error' },
+      { ...meta('current', 'parent', true), status: 'running' },
+      { ...meta('actionable'), status: 'error' },
+    ];
+    expect(ids(selectBoardSessions(sessions))).toEqual(['current', 'actionable']);
+  });
+
+  it('不将纯冷启动视作任务，投递中才进入进行中', () => {
+    const session = { ...meta('starting'), status: 'starting' as const };
+    expect(boardSessionLane(session)).toBeNull();
+    expect(boardSessionLane(session, true)).toBe('running');
+  });
+});
 
 describe('collapseChainedAncestors', () => {
   it('hides the parent of a chained branch, keeping the leaf', () => {

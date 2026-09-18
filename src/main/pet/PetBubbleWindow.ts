@@ -74,9 +74,9 @@ export class PetBubbleWindow {
       }
     });
 
-    ipcMain.on(IPC.petBubbleToggleExpand, (e, expanded: boolean, taskCount: number) => {
+    ipcMain.on(IPC.petBubbleToggleExpand, (e, expanded: boolean, height: number) => {
       if (e.sender !== this.win?.webContents) return;
-      this.handleToggleExpand(!!expanded, taskCount);
+      this.handleToggleExpand(!!expanded, height);
     });
 
     ipcMain.on(IPC.petBubblePickTask, (e, sessionId: string) => {
@@ -260,13 +260,13 @@ export class PetBubbleWindow {
     return { x, y, arrow, arrowOffset };
   }
 
-  private handleToggleExpand(expanded: boolean, taskCount: number): void {
+  private handleToggleExpand(expanded: boolean, height: number): void {
     this.isExpanded = expanded;
     if (!this.win || this.win.isDestroyed() || !this.lastPetBounds) return;
 
-    // 展开高度：头部 30px + 每行 44px + 容器 padding 与箭头 24px；封顶展示 4 项，超出内滚
-    const visibleCount = Math.max(1, Math.min(taskCount || 2, 4));
-    const targetH = expanded ? 30 + visibleCount * 44 + 24 : BUBBLE_H;
+    // 页面按真实卡片高度加上下阴影留白量高，避免字体行高差异挤掉底部内边距。
+    if (expanded && !Number.isFinite(height)) return;
+    const targetH = expanded ? Math.max(BUBBLE_H, Math.min(Math.ceil(height), 320)) : BUBBLE_H;
 
     const { x, y, arrow, arrowOffset } = this.calculatePosition(this.lastPetBounds, targetH);
     this.win.setBounds({ x, y, width: BUBBLE_W, height: targetH });

@@ -21,6 +21,7 @@ import { app, BrowserWindow, ipcMain, screen } from 'electron';
 import { join } from 'node:path';
 import { IPC } from '@shared/ipc';
 import type { PetBubblePayload, PetMode, PetMood, PetTaskItem } from '@shared/types';
+import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
 import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import { notificationCenter } from '../notify/NotificationCenter';
@@ -138,32 +139,33 @@ export class PetWindow {
   }
 
   private getActiveTasks(): PetTaskItem[] {
-    const list = this.sessions?.list() ?? [];
+    const list = selectBoardSessions(this.sessions?.list() ?? []);
     const tasks: PetTaskItem[] = [];
 
     for (const s of list) {
-      if (s.archivedAt) continue;
-      if (s.status === 'awaiting') {
+      const lane = boardSessionLane(s, this.sessions?.isDispatching(s.id));
+      if (lane === null || lane === 'done') continue;
+      if (lane === 'inbox' && s.status === 'awaiting') {
         tasks.push({
           id: s.id,
           title: s.title ? `待审批：${s.title}` : '等待你的审批 ✦',
           kind: 'awaiting',
           body: '有权限或方案待确认 · 点击快速处理',
         });
-      } else if (s.status === 'error' || s.interrupted) {
+      } else if (lane === 'inbox' || lane === 'interrupted') {
         tasks.push({
           id: s.id,
           title: s.title ? `中断报错：${s.title}` : '任务遇到异常中断',
           kind: 'error',
           body: s.interrupted ? '任务已被手动打断' : '发生执行报错或阻断 · 点击排查问题',
         });
-      } else if (s.status === 'running' || s.status === 'starting' || (this.sessions?.isDispatching(s.id) ?? false)) {
+      } else if (lane === 'running') {
         const live = this.sessions?.getLiveSnippet(s.id);
         tasks.push({
           id: s.id,
           title: s.title ? `运行中：${s.title}` : '正在执行任务中 ✦',
           kind: 'working',
-          body: live || (s.status === 'starting' ? '正在连接引擎启动中…' : '正在思考与处理任务…'),
+          body: live || '正在思考与处理任务…',
         });
       }
     }
@@ -241,16 +243,17 @@ export class PetWindow {
     // 如果处于临时庆祝/报错等心境期，先不打断动画
     if (this.tempMoodTimer) return;
 
-    const list = this.sessions.list();
+    const list = selectBoardSessions(this.sessions.list());
     let nextMood: PetMood = 'idle';
     for (const s of list) {
-      if (s.status === 'awaiting') {
+      const lane = boardSessionLane(s, this.sessions.isDispatching(s.id));
+      if (lane === 'inbox' && s.status === 'awaiting') {
         nextMood = 'awaiting';
         break;
       }
-      if (s.status === 'running' || s.status === 'starting') {
+      if (lane === 'running') {
         nextMood = 'running';
-      } else if (s.status === 'error' && nextMood === 'idle') {
+      } else if ((lane === 'inbox' || lane === 'interrupted') && nextMood === 'idle') {
         nextMood = 'error';
       }
     }

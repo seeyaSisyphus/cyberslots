@@ -89,12 +89,35 @@ describe('stableRunningOrder · 家族时间戳由调用方按全量会话传入
 });
 
 describe('partitionBoardSessions · 引擎启动态与对话进行中解耦', () => {
-  it('starting 单独出现进默认 done 桶，不进 running 桶', () => {
-    const starting = { ...meta('s', 10), status: 'starting' as const };
-    const idle = { ...meta('i', 5), status: 'idle' as const };
-    const p = partitionBoardSessions([starting, idle], {}, {});
-    expect(p.running.map((s) => s.id)).toEqual([]);
-    expect(p.done.map((s) => s.id)).toEqual(['s', 'i']);
+  it.each(['starting', 'idle', 'closed'] as const)('空对话在 %s 状态下不进入任何泳道', (status) => {
+    const empty = { ...meta('empty', 10), status };
+    expect(partitionBoardSessions([empty], {}, {})).toEqual({
+      running: [], inbox: [], interrupted: [], done: [],
+    });
+  });
+
+  it.each(['starting', 'idle', 'closed'] as const)('有完成记录的 %s 会话进入 done 桶', (status) => {
+    const finished = { ...meta('finished', 20, 10), status };
+    expect(partitionBoardSessions([finished], {}, {}).done).toEqual([finished]);
+  });
+
+  it('改名或配置变更刷新过时间也不能代替完成记录', () => {
+    const empty = { ...meta('renamed', 100), status: 'idle' as const, title: '自定义标题' };
+    expect(partitionBoardSessions([empty], {}, {}).done).toEqual([]);
+  });
+
+  it('待处理、错误、被打断和运行态不依赖完成记录，且优先于 done', () => {
+    for (const completedAt of [undefined, 10]) {
+      const awaiting = { ...meta('awaiting', 20, completedAt), status: 'awaiting' as const };
+      const error = { ...meta('error', 20, completedAt), status: 'error' as const };
+      const interrupted = { ...meta('interrupted', 20, completedAt), status: 'closed' as const, interrupted: { at: 20 } };
+      const running = meta('running', 20, completedAt);
+      const p = partitionBoardSessions([awaiting, error, interrupted, running], {}, {});
+      expect(p.inbox).toEqual([awaiting, error]);
+      expect(p.interrupted).toEqual([interrupted]);
+      expect(p.running).toEqual([running]);
+      expect(p.done).toEqual([]);
+    }
   });
 
   it('starting 叠加发送或主进程投递在途仍按对话进行中进 running 桶', () => {

@@ -1,4 +1,4 @@
-import type { SessionMeta } from '@shared/types';
+import type { SessionMeta } from './types';
 
 /**
  * 切引擎分支（`chained`）在数据上仍是独立新会话，但视觉上“接管”父会话：
@@ -28,4 +28,19 @@ export function collapseChainedAncestors(sessions: SessionMeta[]): SessionMeta[]
   }
   if (hidden.size === 0) return sessions;
   return sessions.filter((s) => !hidden.has(s.id));
+}
+
+/** 总控台与萌宠共用的会话展示集；内部角色与已被接管的祖先不单独展示。 */
+export function selectBoardSessions(sessions: SessionMeta[]): SessionMeta[] {
+  return collapseChainedAncestors(sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat));
+}
+
+export function boardSessionLane(
+  session: SessionMeta,
+  dispatching = false,
+): 'inbox' | 'interrupted' | 'running' | 'done' | null {
+  if (session.status === 'awaiting' || session.status === 'error') return 'inbox';
+  if (session.interrupted) return 'interrupted';
+  if (session.status === 'running' || dispatching) return 'running';
+  return session.completedAt != null ? 'done' : null;
 }

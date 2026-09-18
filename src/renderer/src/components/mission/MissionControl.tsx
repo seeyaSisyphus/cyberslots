@@ -15,7 +15,6 @@ import {
   LayoutDashboard,
   OctagonX,
   Play,
-  Power,
   Search,
   X,
   Zap,
@@ -29,7 +28,7 @@ import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { raceStageKey, useT } from '../../i18n';
 import SessionCard, { defaultAllowOption, findPendingRequest } from './SessionCard';
-import { collapseChainedAncestors } from './collapseChains';
+import { boardSessionLane, selectBoardSessions } from '@shared/boardSessions';
 import { RunDetailModal } from '../cron/RunDetailModal';
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
@@ -87,7 +86,8 @@ export function byCompletionDesc(a: SessionMeta, b: SessionMeta): number {
 }
 
 /** 看板原始分桶（排序前）。starting 是引擎生命周期状态，不是对话回合在途：
- *  单独出现进默认 done 桶；只有 running 或发送/主进程投递在途才进 running 桶。 */
+ *  只有 running 或发送/主进程投递在途才进 running 桶；其余会话须有完成记录
+ *  才进 done 桶，空对话不属于任务看板的任何泳道。 */
 export interface BoardPartition {
   running: SessionMeta[];
   inbox: SessionMeta[];
@@ -105,13 +105,11 @@ export function partitionBoardSessions(
   const interrupted: SessionMeta[] = [];
   const done: SessionMeta[] = [];
   for (const s of sessions) {
-    if (s.status === 'awaiting' || s.status === 'error') inbox.push(s);
-    else if (s.interrupted) interrupted.push(s);
-    else if (s.status === 'running' || sending[s.id] || dispatching[s.id]) running.push(s);
-    else {
-      // starting 不进入「执行中」泳道；与 idle/closed 同落默认桶。
-      done.push(s);
-    }
+    const lane = boardSessionLane(s, sending[s.id] || dispatching[s.id]);
+    if (lane === 'inbox') inbox.push(s);
+    else if (lane === 'interrupted') interrupted.push(s);
+    else if (lane === 'running') running.push(s);
+    else if (lane === 'done') done.push(s);
   }
   return { running, inbox, interrupted, done };
 }
@@ -138,10 +136,7 @@ export default function MissionControl(): JSX.Element {
   // 否则父子同标题会在看板平铺两张卡。（updatedAt 冒泡已改为排序期家族推导，
   // 见 computeFamilyTimestamps；折叠保留纯为去重展示。）
   const visible = useMemo(
-    () =>
-      collapseChainedAncestors(
-        sessions.filter((s) => !s.archived && !s.raceId && !s.sidechat),
-      ),
+    () => selectBoardSessions(sessions),
     [sessions],
   );
 
@@ -725,7 +720,7 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
     // chip 挂 relative top-px 下移 1px 补齐 self-center 盒几何中心与 19px 行盒 baseline 文本墨迹低 ~1px 差额；
     // 一次性任务自然语言标签使用 font-sans（避免 monospace 中文字形回退上浮失真，实测残差从 -2.52px 降至 -0.53px）；
     // mono 的 * 字形天然上浮 ~2.7px，inline-block + translate-y-[1.5px] 后与数字质心齐平（残差 0.1px）；
-    // Power 图标弧线底部墨迹偏重、质心偏下 ~1px，svg -translate-y-[1px] 收敛到 0.03px。
+    // OctagonX 图标上下左右严格对称，在 self-center 下天然居中对齐；终止/暂停任务统一为 OctagonX。
     <div className="group flex items-baseline gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
       <span className="min-w-0 flex-1 truncate text-[12px] leading-[19px] text-ink">
         {task.name}
@@ -793,9 +788,9 @@ function CronRow({ task, next, now }: { task: CronTask; next: number; now: numbe
         <Tip content={t('mcCronPause')}>
           <button
             onClick={() => void useChatStore.getState().saveCron({ ...task, enabled: false })}
-            className="rounded-md p-1 transition hover:bg-bg-active text-ok hover:text-warn"
+            className="rounded-md p-1 text-ink-faint transition hover:bg-err/15 hover:text-err"
           >
-            <Power size={11} className="-translate-y-[1px]" />
+            <OctagonX size={11} />
           </button>
         </Tip>
       </span>
