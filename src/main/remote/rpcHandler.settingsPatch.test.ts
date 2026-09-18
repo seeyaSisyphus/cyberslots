@@ -40,6 +40,18 @@ describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
     expect(patch?.codeCollapseThreshold).toBe(42);
   });
 
+  it('Kimi 统一子代理模型可写并可显式恢复 inherit；force 可缺省按 false；非法对象拒绝', () => {
+    for (const cfg of [{ model: 'kimi-alias', force: true }, { model: 'inherit', force: false }]) {
+      expect(sanitizeRemotePublicPatch({ kimiSubagentModel: cfg }, settings())?.kimiSubagentModel).toEqual(cfg);
+    }
+    expect(sanitizeRemotePublicPatch({ kimiSubagentModel: { model: 'kimi-alias' } }, settings())?.kimiSubagentModel)
+      .toEqual({ model: 'kimi-alias', force: false });
+    for (const cfg of [null, [], { model: '', force: false }, { model: 'k', force: 'true' }]) {
+      expect(sanitizeRemotePublicPatch({ kimiSubagentModel: cfg }, settings())).toBeNull();
+    }
+    expect(sanitizeRemotePublicPatch({}, settings({ kimiSubagentModel: { model: 'k', force: true } }))?.kimiSubagentModel).toBeUndefined();
+  });
+
   it('非法枚举不写；数值越界按区间钳位', () => {
     const patch = sanitizeRemotePublicPatch(
       { mobileTheme: 'neon', mobileLanguage: 'fr', displayCurrency: 'eur', cnyRate: 0, codeCollapseThreshold: -5 },

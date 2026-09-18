@@ -136,6 +136,20 @@ function makeHarness(): Harness {
   return { rpc, push, onSettingsChanged, current: () => current };
 }
 
+describe('settings.update 的子代理生效接线', () => {
+  it('kimi 统一子代理模型值真变 → requestSubagentApply("kimi")；同值不请求', async () => {
+    const h = makeHarness();
+    const requestSubagentApply = vi.fn();
+    (h.rpc as unknown as { deps: { sessions: { requestSubagentApply?: unknown } } }).deps.sessions.requestSubagentApply = requestSubagentApply;
+    await h.rpc.handle('settings.update', { kimiSubagentModel: { model: 'kimi-alias', force: true } }, ctx);
+    expect(requestSubagentApply).toHaveBeenCalledTimes(1);
+    expect(requestSubagentApply).toHaveBeenCalledWith('kimi');
+    // 同值重放（含 force）：归一后 JSON 相同 → 不再触发换代请求。
+    await h.rpc.handle('settings.update', { kimiSubagentModel: { model: 'kimi-alias', force: true } }, ctx);
+    expect(requestSubagentApply).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('远程建工作区的 settings 广播', () => {
   it('workspace.create 新建实体 → 桌面渲染层与手机端都收到新快照', async () => {
     const h = makeHarness();
