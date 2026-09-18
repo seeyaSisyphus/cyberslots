@@ -6,8 +6,9 @@
 
 import { app } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
+import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/promises';
+import { rename as renameAsync, mkdir as mkdirAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
@@ -155,6 +156,48 @@ interface PendingTurnRetry {
 
 /** 挂起 → 立刻重 spawn 的串行等待上限：超时兜底放行，绝不把发送悬挂住。 */
 const ADAPTER_DISPOSE_WAIT_MS = 10_000;
+
+/** 会话工作目录缺失（被删除/重命名/盘符离线）时 spawn 前的类型化错误。
+ *  不查直接 spawn 的话 libuv 会把 uv_cwd 的 ENOENT 报成可执行文件缺失
+ *  （`spawn ... ENOENT` + `ACP connection closed`），把「目录没了」误导成
+ *  「CLI 没装」。message 是人话+路径（无技术前缀），渲染层错误卡原文直出。 */
+export class WorkspaceMissingError extends Error {
+  constructor(
+    readonly cwd: string,
+    /** file = 路径存在但不是目录（被文件顶替）。 */
+    readonly reason: 'missing' | 'file',
+  ) {
+    super(
+      reason === 'file'
+        ? L(
+            `工作目录路径被文件占用（不是文件夹）：${cwd}。请移除该文件，或重新指定工作区目录后重试。`,
+            `Working directory path is occupied by a file (not a folder): ${cwd}. Remove that file or reassign the workspace folder and retry.`,
+          )
+        : L(
+            `工作目录不存在（可能已删除或移动）：${cwd}。请在会话菜单中重新指定工作区目录，或恢复该目录后重试。`,
+            `Working directory does not exist (deleted or moved?): ${cwd}. Reassign the workspace folder from the conversation menu, or restore the folder and retry.`,
+          ),
+    );
+    this.name = 'WorkspaceMissingError';
+  }
+}
+
+/** spawn 前的工作目录预检（会话级、全引擎统一闸口）：目录没了必须立刻报
+ *  准确的错，而不是让各引擎的 spawn 各自演出误导性的 ENOENT 变体。
+ *  只拦「目录明确不在 / 被文件顶替」；EACCES、死网络盘超时等无法判定的
+ *  一律放行 —— spawn 自己会失败并报真实原因（异步探测，不用 statSync：
+ *  死网络盘上同步 stat 会冻结整个主进程）。 */
+async function assertSpawnCwd(cwd: string): Promise<void> {
+  let st: Stats;
+  try {
+    st = await statAsync(cwd);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') throw new WorkspaceMissingError(cwd, 'missing');
+    return; // 无法判定：交给 spawn 报真实原因
+  }
+  if (!st.isDirectory()) throw new WorkspaceMissingError(cwd, 'file');
+}
 
 export class SessionManager {
   private readonly sessions = new Map<string, LiveSession>();
@@ -880,7 +923,8 @@ export class SessionManager {
     // 桌面侧栏、手机端会话列表）的字符串来源，表示差异会拆出两个同名分组。
     const cwd = normalizeWorkspacePath(workspace?.folders[0] ?? req.cwd ?? '');
     // workspaceTrust 卡口：引擎进程/会话创建前。未信任抛 UntrustedWorkspaceError，
-    // 渲染层识别前缀弹确认框（chat/scratch 目录与 antigravity 由 trustService 豁免）。
+    // 渲染层识别前缀弹确认框（chat 会话 cwd='' 不进此门；antigravity 由
+    // trustService 豁免）。
     if (cwd && !(await trustService.isTrusted(req.engine, cwd)).trusted) {
       // 设置开启自动信任：静默落信任（含引擎原生传播），不打断流程。
       if (settings.workspaceAutoTrust) await trustService.confirm(req.engine, cwd);
@@ -1786,13 +1830,31 @@ export class SessionManager {
   private lastSpawnAt = 0;
 
   private async startRuntime(s: LiveSession): Promise<void> {
+    const startTs = Date.now();
     this.noteAdapterUse(s);
     // 隔离 worktree 恢复保障（WT-11）：路径丢失按分支同路径重建（cwd 不变，
     // 引擎 resume 不受影响）；源仓库/分支没了抛类型化错误，绝不静默回主仓库。
     if (s.meta.worktree) await worktreeService.ensureAlive(s.meta.worktree);
+    // 工作目录预检（spawn 前，全引擎统一）：目录被删/被改名/盘符离线时，
+    // libuv 会把 uv_cwd 的 ENOENT 报成 CLI 缺失（`spawn ... ENOENT` +
+    // `ACP connection closed`）——把「目录没了」误导成「引擎没装」。这里
+    // 提前给出准确的类型化错误（自管 scratch 目录不报错，按 id 重建自愈）。
+    try {
+      await this.ensureWorkspaceDirReady(s.meta);
+    } catch (err) {
+      s.adapter = undefined;
+      // close()/undo/delete 可与异步探测交错（inner catch 的同款竞态契约）：
+      // 回退事务中静默收尾（error 红卡会污染已回退干净的会话）；已删除的
+      // 会话无宿主直接放行。其余情况给出准确错误（侧栏 error 态 + 错误卡）。
+      if (this.sessions.get(s.meta.id) === s && !this.undoingSessions.has(s.meta.id)) {
+        this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err);
+      }
+      throw err;
+    }
     // workspaceTrust 第二道卡：create 之前存在的历史会话懒唤醒也在这里拦
     //（omp/opencode 项目代码在引擎启动时执行，spawn 前必须过信任门）。
-    if (s.meta.cwd && !(await trustService.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
+    // 自管 scratch 目录（纯聊天会话）不属于用户工作区 —— 不进信任门。
+    if (s.meta.cwd && !this.isScratchChatDir(s.meta) && !(await trustService.isTrusted(s.meta.engine, s.meta.cwd)).trusted) {
       if (this.settings.get().workspaceAutoTrust) await trustService.confirm(s.meta.engine, s.meta.cwd);
       else throw new UntrustedWorkspaceError(s.meta.engine, s.meta.cwd);
     }
@@ -1920,23 +1982,62 @@ export class SessionManager {
         return;
       }
       s.adapter = undefined;
-      s.meta.status = 'error';
-      this.persistMetas();
-      log.error(
-        'session',
-        'engine runtime start failed',
-        { sessionId: s.meta.id, engine: s.meta.engine, ms: Date.now() - startTs },
-        err,
-      );
-      this.forward(s.meta.id, { type: 'session.status', status: 'error' });
-      this.forward(s.meta.id, {
-        type: 'error',
-        source: 'client',
-        message: `${L('会话启动失败', 'Session failed to start')}: ${err instanceof Error ? err.message : String(err)}`,
-      });
+      this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err);
       if (adapter) await adapter.dispose().catch(() => undefined);
       throw err;
     }
+  }
+
+  /** 运行时启动失败的统一收尾（inner catch 与 spawn 前置闸口共用）：
+   *  error 状态 + 日志 + 渲染层双事件。目录缺失错误 message 已是人话直出，
+   *  其余错误保留「会话启动失败：」前缀标注失败阶段。 */
+  private reportRuntimeStartFailure(meta: SessionMeta, ms: number, err: unknown): void {
+    meta.status = 'error';
+    this.persistMetas();
+    log.error(
+      'session',
+      'engine runtime start failed',
+      { sessionId: meta.id, engine: meta.engine, ms },
+      err,
+    );
+    const raw = err instanceof Error ? err.message : String(err);
+    this.forward(meta.id, { type: 'session.status', status: 'error' });
+    this.forward(meta.id, {
+      type: 'error',
+      source: 'client',
+      message: err instanceof WorkspaceMissingError ? raw : `${L('会话启动失败', 'Session failed to start')}: ${raw}`,
+    });
+  }
+
+  /** 会话是否运行在应用自管的 scratch 目录（纯聊天会话；含其 fork 继承父会话
+   *  scratch 目录的情况）。这类目录不属于用户工作区：不进信任门、缺失可原地重建。 */
+  private isScratchChatDir(meta: SessionMeta): boolean {
+    if (meta.chatMode === 'work' || !meta.cwd) return false;
+    return workspacePathKey(meta.cwd).startsWith(`${workspacePathKey(this.scratchRoot())}/`);
+  }
+
+  /** spawn 前工作目录预检（全引擎统一闸口）：
+   *  - 自管 scratch 目录（纯聊天）缺失 → 按原路径重建（cwd 不变，resume 锚点
+   *    不受影响；内容本就是可再生的会话沙箱），信任门随后跳过（非用户工作区）。
+   *  - 用户工作目录缺失/被文件顶替 → 抛 WorkspaceMissingError（人话+路径）。
+   *  探测走异步 stat（死网络盘上不冻结主进程）；无法判定（EACCES/超时）放行。 */
+  private async ensureWorkspaceDirReady(meta: SessionMeta): Promise<void> {
+    if (meta.chatMode !== 'work' && (!meta.cwd || this.isScratchChatDir(meta))) {
+      const dir = meta.cwd || this.scratchDirOf(meta.id);
+      try {
+        await mkdirAsync(dir, { recursive: true });
+        meta.cwd = dir;
+      } catch (err) {
+        // 同名文件占位（recursive mkdir 仅在路径上有非目录时抛 EEXIST）：
+        // 归一为类型化错误（与用户工作目录「被文件顶替」同一心智）。
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') throw new WorkspaceMissingError(dir, 'file');
+        // 其余重建失败（userData 盘不可写等）原样上抛 —— 与目录缺失是两回事。
+        log.warn('session', 'scratch dir recreate failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+        throw err;
+      }
+      return;
+    }
+    if (meta.cwd) await assertSpawnCwd(meta.cwd);
   }
 
   /** 判断一个已存在的 adapter 是否可以安全挂起。只挂起完全空闲的会话：
@@ -2176,6 +2277,13 @@ export class SessionManager {
    *  永不收敛的假排队。 */
   subagentApplyStatusSnapshot(): SubagentApplyStatus[] {
     return SUBAGENT_CAPABLE_ENGINES.map((engine) => this.computeSubagentApplyStatus(engine));
+  }
+
+  /** 某会话此刻是否仍挡着「它自己的改动」生效（会话级引擎：codex/omp）。
+   *  与引擎级 pending 计数分开：A 空闲即挂起落地后，B 仍在跑的排队不该把
+   *  「A 的改动已生效」说成等待。 */
+  subagentApplyPendingFor(engine: EngineId, sessionId: string): boolean {
+    return this.subagentApplyPending.get(engine)?.has(sessionId) === true;
   }
 
   /** 渲染层重载（窗口重开 / did-finish-load）后回放待生效状态：pending 是主进程
@@ -6374,8 +6482,17 @@ export class SessionManager {
     this.persistMetas();
   }
 
+  /** 纯聊天会话的 scratch 目录根（应用自管，非用户工作区）。 */
+  private scratchRoot(): string {
+    return join(app.getPath('userData'), 'scratch');
+  }
+
+  private scratchDirOf(id: string): string {
+    return join(this.scratchRoot(), id);
+  }
+
   private makeScratchDir(id: string): string {
-    const dir = join(app.getPath('userData'), 'scratch', id);
+    const dir = this.scratchDirOf(id);
     mkdirSync(dir, { recursive: true });
     return dir;
   }

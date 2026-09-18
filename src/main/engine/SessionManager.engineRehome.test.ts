@@ -32,7 +32,12 @@ beforeEach(() => {
 
 /** 测试序号种子：各用例独占假 cwd，防 trustService 单例跨用例记忆信任。 */
 let seq = 0;
-const SRC = () => `D:\\rehome-src-${++seq}`;
+/** 真实存在的源目录（spawn 前置预检要求 cwd 存在）+ 不存在的检出锚点。 */
+const SRC = (): string => {
+  const p = join(state.dir, `rehome-src-${++seq}`);
+  mkdirSync(p, { recursive: true });
+  return p;
+};
 const WT = () => `C:\\rehome-wt-${seq}`;
 
 function makeSM(settingsExtra: Record<string, unknown> = {}): SessionManager {

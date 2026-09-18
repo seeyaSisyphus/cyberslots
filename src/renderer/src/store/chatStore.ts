@@ -55,7 +55,7 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
-import type { WebAnnotation, WebAnnotationEvent, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
+import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
 import { ATTACHMENT_IMAGE_RE, type ChipDraftSnapshot } from '../chipMarkers';
@@ -244,6 +244,12 @@ interface ChatState {
   /** 回退后待回填输入框的提问（nonce 驱动 Composer 侧 effect）。
    *  goal = 被回退的提问是 goal 发送的：回填时恢复目标模式，重发仍走 setGoal。 */
   composerDrafts: Record<string, { text: string; attachments?: string[]; selections?: ChatSelection[]; goal?: boolean; nonce: number } | undefined>;
+  /**
+   * 录制复核「放入输入框」的**追加载荷**（非破坏性）：文本插到当前光标、图片并进
+   * 附件行；与 composerDrafts（整体回填，会覆盖现有草稿与胶囊）刻意分开 ——
+   * 交付一段录制不能把用户已写了一半的输入框清掉。Composer 消费即清。
+   */
+  composerAppends: Record<string, { text?: string; images?: string[]; nonce: number } | undefined>;
   /** 输入框未发送草稿（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
   drafts: Record<string, string>;
   /** 输入框未发送附件（按会话；切走时保存、切回恢复）。纯内存 — 重启不保留。 */
@@ -378,15 +384,36 @@ interface ChatState {
   /** 上移/下移一步（步骤顺序是语义的一部分：流程先后决定 AI 怎么理解）。 */
   moveWebRecordingStep(sessionId: string, stepId: string, delta: number): void;
   /** 交付：把步骤发给 agent 或放进输入框（attach 在途补齐全分辨率裁图）。 */
-  deliverWebRecording(sessionId: string, mode: 'send' | 'tochat'): Promise<void>;
+  /**
+   * 交付录制：send 直接发送（忙碌转排队）；tochat 胶囊进输入框、备注/粘贴图走追加通道。
+   * opts 来自停录复核弹层（均可空 —— 空备注等价旧的直接交付）。
+   */
+  deliverWebRecording(
+    sessionId: string,
+    mode: 'send' | 'tochat',
+    opts?: { note?: string; attachments?: string[] },
+  ): Promise<void>;
   /** 丢弃整个录制（清空主进程 + 渲染层）。 */
   discardWebRecording(sessionId: string): Promise<void>;
+  /** 录制复核「放入输入框」：追加文本/图片到输入框（不清空、不覆盖已有草稿）。 */
+  appendComposerDraft(sessionId: string, payload: { text?: string; images?: string[] }): void;
   /** view 内白名单快捷键（nonce 驱动 WebBrowserPanel 消费：地址栏聚焦/查找条/Esc）。 */
   webShortcut: (WebShortcutEvent & { nonce: number }) | null;
   /** 弹出窗「调试数据」按钮的待处理请求（nonce 驱动 WebBrowserPanel 回嵌后打开抽屉）。 */
   webDebugDrawerRequests: Record<string, number | undefined>;
   /** 消费并清除某会话的弹出窗调试抽屉请求。 */
   consumeWebDebugDrawerRequest(sessionId: string): void;
+  /** 弹出窗「下载」按钮的待处理请求（与调试数据同款：抽屉只住主窗面板）。 */
+  webDownloadDrawerRequests: Record<string, number | undefined>;
+  /** 消费并清除某会话的弹出窗下载抽屉请求。 */
+  consumeWebDownloadDrawerRequest(sessionId: string): void;
+  /** 内置浏览器：会话 → 下载清单（**主进程 SSOT 的渲染层镜像**；
+   *  增量经 onWebDownloadEvent 合并，打开抽屉/面板重挂经 webDownloadSnapshot 拉齐）。 */
+  webDownloads: Record<string, WebDownloadItem[] | undefined>;
+  /** 用权威快照整体替换（打开抽屉 / 面板重挂）。 */
+  setWebDownloads(sessionId: string, items: WebDownloadItem[]): void;
+  /** 增量事件合并：item = upsert（新的在前），removed = 按 id 摘除。 */
+  upsertWebDownload(evt: WebDownloadEvent): void;
   /** 打开内置浏览器面板并（可选）导航；视图惰性创建。 */
   /** expand = Ctrl+Shift+点击终端链接：打开内置浏览器并同时进入放大模式。 */
   webOpenInPanel(sessionId: string, url?: string, expand?: boolean): Promise<void>;
@@ -810,6 +837,7 @@ let webEventUnsubscribe: (() => void) | undefined;
 let webAnnotationUnsubscribe: (() => void) | undefined;
 let webRecordingUnsubscribe: (() => void) | undefined;
 let webShortcutUnsubscribe: (() => void) | undefined;
+let webDownloadUnsubscribe: (() => void) | undefined;
 let webPasswordAskUnsubscribe: (() => void) | undefined;
 let webPermissionAskUnsubscribe: (() => void) | undefined;
 let activateUnsubscribe: (() => void) | undefined;
@@ -1226,6 +1254,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   cancelling: {},
   undoing: {},
   composerDrafts: {},
+  composerAppends: {},
   drafts: {},
   draftAttachments: {},
   draftSegments: {},
@@ -1274,6 +1303,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   webRecordings: {},
   webShortcut: null,
   webDebugDrawerRequests: {},
+  webDownloadDrawerRequests: {},
+  webDownloads: {},
 
   /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
   async loadOpencodeCatalog(force) {
@@ -1600,6 +1631,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (activeTabId && evt.tabId && evt.tabId !== activeTabId) return;
       get().appendWebRecordingStep(evt.sessionId, evt.step, evt.index);
     });
+    webDownloadUnsubscribe?.();
+    webDownloadUnsubscribe = window.cyberslots.onWebDownloadEvent((evt) => {
+      get().upsertWebDownload(evt);
+    });
     webShortcutUnsubscribe?.();
     webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
       // 「发送报错给 Agent」在 store 层直接执行：弹出浏览器时右侧面板已自动收起，
@@ -1633,6 +1668,50 @@ export const useChatStore = create<ChatState>((set, get) => ({
             },
           },
         }));
+        return;
+      }
+      // 「下载」：与调试数据同款分工 —— 抽屉只住主窗「网页」面板。弹出态面板已收起，
+      // 登记抽屉请求并展开面板，面板重挂后消费（非弹出态面板已挂载，转发给组件即可）。
+      if (e.key === 'downloaddrawer' && get().webViews[e.sessionId]?.popped) {
+        if (get().activeSessionId !== e.sessionId) {
+          get().closeNavigationOverlays();
+          get().selectSession(e.sessionId, { restoreRace: false });
+        }
+        set((s) => ({
+          webDownloadDrawerRequests: {
+            ...s.webDownloadDrawerRequests,
+            [e.sessionId]: (s.webDownloadDrawerRequests[e.sessionId] ?? 0) + 1,
+          },
+          rightPanels: {
+            ...s.rightPanels,
+            [e.sessionId]: {
+              ...(s.rightPanels[e.sessionId] ?? { open: false, activeTab: 'files' as const }),
+              open: true,
+              activeTab: 'web',
+            },
+          },
+        }));
+        return;
+      }
+      // 「复核录制」：停录未交付时按快捷键 = 打开复核弹层（主进程在起录前分流）。
+      // 面板可能收起：展开右侧「网页」面板并把信号转发给组件；面板已挂载时由
+      // 组件直接消费（挂载瞬间的存量 nonce 会被跳过，靠待交付清单自动弹出兜底）。
+      if (e.key === 'record-review') {
+        if (get().activeSessionId !== e.sessionId) {
+          get().closeNavigationOverlays();
+          get().selectSession(e.sessionId, { restoreRace: false });
+        }
+        set((s) => ({
+          rightPanels: {
+            ...s.rightPanels,
+            [e.sessionId]: {
+              ...(s.rightPanels[e.sessionId] ?? { open: false, activeTab: 'files' as const }),
+              open: true,
+              activeTab: 'web',
+            },
+          },
+        }));
+        set({ webShortcut: { ...e, nonce: Date.now() } });
         return;
       }
       set({ webShortcut: { ...e, nonce: Date.now() } });
@@ -2173,6 +2252,37 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
   },
 
+  consumeWebDownloadDrawerRequest(sessionId) {
+    set((s) => {
+      if (s.webDownloadDrawerRequests[sessionId] === undefined) return s;
+      const webDownloadDrawerRequests = { ...s.webDownloadDrawerRequests };
+      delete webDownloadDrawerRequests[sessionId];
+      return { webDownloadDrawerRequests };
+    });
+  },
+
+  setWebDownloads(sessionId, items) {
+    set((s) => ({ webDownloads: { ...s.webDownloads, [sessionId]: items } }));
+  },
+
+  upsertWebDownload(evt) {
+    set((s) => {
+      const prev = s.webDownloads[evt.sessionId] ?? [];
+      let next = prev;
+      const item = evt.item;
+      if (item) {
+        const i = prev.findIndex((d) => d.id === item.id);
+        // 新条目落在表头（主进程快照同为「新的在前」，增量与快照次序一致）。
+        next = i >= 0 ? prev.map((d, k) => (k === i ? item : d)) : [item, ...prev];
+      }
+      if (evt.removed?.length) {
+        const gone = new Set(evt.removed);
+        next = next.filter((d) => !gone.has(d.id));
+      }
+      return { webDownloads: { ...s.webDownloads, [evt.sessionId]: next } };
+    });
+  },
+
   removeWebAnnotation(sessionId, annotationId) {
     set((s) => ({
       webAnnotations: {
@@ -2218,8 +2328,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 验收闭环（§5.6）：批次快照登记（待锚定），回合结束台账有改动才转待验收。
       useWebAcceptStore.getState().recordAnnotations(sessionId, [annotation]);
       const text = buildWebAnnotationMessage([annotation], get().settings?.language !== 'en');
+      // 元素裁剪图 + 用户粘贴图（批注卡片里 Ctrl+V 的图主进程已落盘）
+      const attachments = [annotation.attachmentPath, ...(annotation.pastedPaths ?? [])]
+        .filter((p): p is string => !!p);
       void get()
-        .sendPromptTo(sessionId, text, annotation.attachmentPath ? [annotation.attachmentPath] : undefined)
+        .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
         .catch(() => undefined);
     });
   },
@@ -2233,7 +2346,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const ok = await gateWebSend({
         kind: 'annotations',
         n: items.length,
-        n2: items.filter((a) => a.attachmentPath).length,
+        n2: items.filter((a) => a.attachmentPath || a.pastedPaths?.length).length,
         url: envItem.url,
         ownership: envItem.ownership,
         confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
@@ -2254,7 +2367,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // STALE 降级只对有 selector 的条目标记（未附带定位信息的条目无 selector，谈不上探活）
     const lines = probed.map(({ a, alive }) => (alive || !a.selector ? a : { ...a, selector: `${a.selector}  ⚠ STALE (element not found on current page)` }));
     const text = buildWebAnnotationMessage(lines, get().settings?.language !== 'en');
-    const attachments = items.map((a) => a.attachmentPath).filter((p): p is string => !!p);
+    const attachments = items
+      .flatMap((a) => [a.attachmentPath, ...(a.pastedPaths ?? [])])
+      .filter((p): p is string => !!p);
     // 立即清空清单：sendPromptTo 的 Promise 要等回合结束才 resolve，await 它再清
     // 会让清单在引擎输出期间一直挂着（实测：直到中止输出才消失）。
     set((s) => ({ webAnnotations: { ...s.webAnnotations, [sessionId]: [] } }));
@@ -2312,10 +2427,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     void window.cyberslots.webRecordMoveStep(sessionId, stepId, delta).catch(() => undefined);
   },
 
-  async deliverWebRecording(sessionId, mode) {
+  async deliverWebRecording(sessionId, mode, opts) {
     const steps = get().webRecordings[sessionId] ?? [];
     if (!steps.length) return;
+    // 归档会话只读：交付入口 UI 已禁用，这里兜底 —— 必须先于裁图脱离登记，
+    // 否则清完清单再发送失败会让一段录制凭空消失。
+    const meta = get().sessions.find((m) => m.id === sessionId);
+    if (meta?.archived) return;
     const zh = get().settings?.language !== 'en';
+    // 复核弹层载荷：意图输入（可空）与粘贴图片（已落临时文件）。
+    const note = opts?.note?.trim() ?? '';
+    const pasted = (opts?.attachments ?? []).filter((p) => !!p);
     /**
      * 交付确认：裁图登记**同步**脱离（必须先于建消息，否则组销毁/丢弃会扫掉消息里
      * 还在引用的图）。上限 1.2s —— 页面主线程卡死时不能让「发送」被无超时的 CDP
@@ -2350,25 +2472,37 @@ export const useChatStore = create<ChatState>((set, get) => ({
       });
       if (!ok) return;
     }
+    const crops = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
+    // 附件序：逐步裁图在前（录制本体），用户粘贴的见图殿后。
+    const attachments = [...crops, ...pasted];
     if (mode === 'send') {
-      const attachments = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
+      // 复核弹层补充的意图在前、录制块在后（块内自带不可信数据声明）。
+      const body = note ? `${note}\n\n${text}` : text;
       set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
       await claimCrops();
-      void get().sendPromptTo(sessionId, text, attachments.length ? attachments : undefined).catch(() => undefined);
+      // 忙碌语义对齐普通输入框：回合进行中/投递在途不裸发（并发 prompt 会被引擎
+      // 拒收且静默丢失），转排队等空闲后自动派发；starting 不拦（主进程会等启动完）。
+      const status = meta?.status;
+      if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
+        get().enqueueTo(sessionId, body, attachments.length ? attachments : undefined);
+        return;
+      }
+      void get().sendPromptTo(sessionId, body, attachments.length ? attachments : undefined).catch(() => undefined);
       return;
     }
     // tochat：作为选区引用进输入框（胶囊），用户可先补一句再发 —— 激活既有 tochat 语义。
     // **必须携带完整步骤**：AnnotationSelection 的既有字段只有 instruction/url，
     // 发送时由 serializeAnnotationSelection 序列化，缺 recording 就只剩一句标题。
-    // 多图全带上：只留首图会让 N-1 张裁图既丢交付、又脱离登记变孤儿
-    const paths = withShots.map((s) => s.attachmentPath).filter((p): p is string => !!p);
+    // 多图全带上：只留首图会让 N-1 张裁图既丢交付、又脱离登记变孤儿。
+    // 粘贴图刻意不进 attachmentPaths：Composer 发送时会把它与自身附件合并，
+    // 双写会重复上送 —— 粘贴图只经 composerDrafts 回填输入框附件通道。
     const ann: AnnotationSelection = {
       id: `rec-${Date.now().toString(36)}`,
       kind: 'annotation',
       instruction: zh ? `录制: ${withShots.length} 步` : `Recording: ${withShots.length} steps`,
       url: withShots[0]?.url ?? '',
-      attachmentPath: paths[0],
-      attachmentPaths: paths.length ? paths : undefined,
+      attachmentPath: crops[0],
+      attachmentPaths: crops.length ? crops : undefined,
       // 缩略图（base64 data URL）剥掉再入胶囊：选区随消息落盘，N 步缩略图会把会话
       // JSON 撑到数百 KB～MB 级；展示层一律按附件路径重新读图，不依赖这份内联副本。
       recording: withShots.map((s) => (s.thumbDataUrl ? { ...s, thumbDataUrl: undefined } : s)),
@@ -2379,11 +2513,28 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
     // 胶囊已引用这批裁图（随后随消息发出）：同 send 一样在返回前完成交付确认。
     await claimCrops();
+    // 复核弹层的意图文字与粘贴图片**追加**回输入框（非破坏性：不动用户已有
+    // 草稿/胶囊/附件）：Composer 消费即清，用户可继续编辑、与其他上下文合并后再发。
+    if (note || pasted.length) {
+      get().appendComposerDraft(sessionId, { text: note, images: pasted });
+    }
   },
 
   async discardWebRecording(sessionId) {
     set((s) => ({ webRecordings: { ...s.webRecordings, [sessionId]: [] } }));
     await window.cyberslots.webRecordClear(sessionId).catch(() => undefined);
+  },
+
+  appendComposerDraft(sessionId, payload) {
+    const text = payload.text?.trim() ?? '';
+    const images = (payload.images ?? []).filter((p) => !!p);
+    if (!text && !images.length) return;
+    set((s) => ({
+      composerAppends: {
+        ...s.composerAppends,
+        [sessionId]: { text: text || undefined, images: images.length ? images : undefined, nonce: Date.now() },
+      },
+    }));
   },
 
   async sendExternalAnnotation(sessionId, payload) {
@@ -2392,7 +2543,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const ok = await gateWebSend({
       kind: 'extShots',
       n: payload.items.length,
-      n2: payload.items.length + 1,
+      n2: payload.items.length + 1 + (payload.extraAttachmentPaths?.length ?? 0),
       url: payload.windowTitle,
       ownership: 'external',
       confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
@@ -2400,8 +2551,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 闸上取消：返回 false 让编辑浮层保留框与指令（对齐清单合并发送「取消则保留」语义）
     if (!ok) return false;
     const text = buildExternalAnnotationMessage(payload, get().settings?.language !== 'en');
-    // 附件序：各框裁剪图在前，整窗截图殿后（agent 先看局部再看全局）。
-    const attachments = [...payload.items.map((i) => i.attachmentPath), payload.fullShotPath];
+    // 附件序：各框裁剪图在前，整窗截图殿后（agent 先看局部再看全局），用户粘贴图收尾。
+    const attachments = [
+      ...payload.items.map((i) => i.attachmentPath),
+      payload.fullShotPath,
+      ...(payload.extraAttachmentPaths ?? []),
+    ];
     // 不进验收闭环：§5.6 复验依赖内置浏览器视图按 selector/box 重裁，
     // 任意外部窗口无法重截，登记了只会得到无法复验的待验收卡（刻意跳过 record）。
     void get()
