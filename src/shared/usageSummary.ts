@@ -29,6 +29,22 @@ export interface TurnUsageNumbers {
   estimatedCalls: boolean;
 }
 
+/**
+ * 上行 token 归一：`cached > rawInput` → 端点把缓存**单列**（input 不含 cacheRead），
+ * 两者相加才是总上行；已含缓存的端点 `cached ≤ input`，不触发。**幂等**。
+ *
+ * 这里是这条规则**在渲染层 / 移动端唯一可用的真源**：进程边界另一侧的
+ * `src/main/engine/turnUsage.ts` 有同一实现（适配器出口用），但渲染层/移动端
+ * 不能 import 主进程模块，`shared` 又是被四者共用的那一层。
+ * 任何地方再手写一遍 `if (cached > input) …` 都是退化 —— 门禁 denylist
+ * （`deny.cached-over-input-sniff`）会拦。
+ */
+export function normalizeInputTokens(rawInput: number | undefined, cached: number | undefined): number {
+  const input = rawInput ?? 0;
+  const hit = cached ?? 0;
+  return hit > input ? input + hit : input;
+}
+
 /** 单回合 usage 归一；仅 approx 行（字符估算）返回 null 不入统计。
  *  toolCallsInTurn = 该回合工具调用消息数：仅当引擎无逐调用信号
  *  （apiCalls 缺省）时用于估算 calls = 1 + 工具调用数（存量行读时回填，
@@ -38,9 +54,8 @@ export function normalizeTurnUsage(
   toolCallsInTurn = 0,
 ): TurnUsageNumbers | null {
   if (u?.approx) return null;
-  const rawInput = u?.inputTokens ?? 0;
   const cached = u?.cachedInputTokens ?? 0;
-  const input = cached > rawInput ? rawInput + cached : rawInput;
+  const input = normalizeInputTokens(u?.inputTokens, cached);
   const explicit = u?.apiCalls;
   const calls = explicit != null ? Math.max(1, explicit) : Math.max(1, 1 + toolCallsInTurn);
   return {
