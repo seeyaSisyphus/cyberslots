@@ -69,7 +69,8 @@ export default function WebPermissionDialog(): JSX.Element | null {
           <button
             onClick={close}
             title={t('close')}
-            className="ml-auto flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            aria-label={t('close')}
+            className="ml-auto flex h-6 w-6 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={14} />
           </button>

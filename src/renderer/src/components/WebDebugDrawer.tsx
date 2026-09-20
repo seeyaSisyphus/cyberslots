@@ -3,23 +3,26 @@
  * DOM 拾取，勾选或全量组装成 agent 面向的英文报告（模板风格对齐
  * chatStore buildWebErrorReportMessage），统一走 sendPromptTo 发送。
  *
- * 数据通道：webDebugSnapshot 全量初始化 + onWebDebugEvent 增量合并（按 id
- * 去重追加，封顶与主进程环形缓冲一致）；打开期间 webDebugWatch(true)
+ * 数据通道：webDebugSnapshot 全量初始化 + onWebDebugEvent 增量合并（console 按 id
+ * 去重追加、network 按 id 覆盖，封顶与主进程环形缓冲一致）；打开期间 webDebugWatch(true)
  * 提升采集级别，关闭还原。隐私红线：条目内容只进 agent 消息，不落日志。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
-import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, RotateCw, Send, Square, X } from 'lucide-react';
+import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Send, Square } from 'lucide-react';
 
 import type { WebConsoleEntry, WebDomPickResult, WebNetworkEntry } from '@shared/webBrowser';
 import type { WebDebugCard } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { useT } from '../i18n';
+import { useEscClose } from '../hooks/useEscClose';
 import { usePasteImages } from '../hooks/usePasteImages';
+import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
+import { NET_BUCKETS, matchesNetBuckets, netBucketCounts, netBucketOf, type NetBucket } from './webDebugNetFilter';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
 const CONSOLE_CAP = 300;
@@ -36,7 +39,6 @@ const readDrawerHeight = (): number => {
 
 type DbgTab = 'console' | 'network' | 'storage';
 type LevelFilter = 'all' | 'error' | 'warn' | 'log';
-type TypeFilter = 'all' | 'xhr' | 'doc' | 'css' | 'js' | 'ws' | 'sse' | 'other';
 
 const TABS: { id: DbgTab; labelKey: 'dbgConsole' | 'dbgNetwork' | 'dbgStorage' }[] = [
   { id: 'console', labelKey: 'dbgConsole' },
@@ -44,12 +46,73 @@ const TABS: { id: DbgTab; labelKey: 'dbgConsole' | 'dbgNetwork' | 'dbgStorage' }
   { id: 'storage', labelKey: 'dbgStorage' },
 ];
 
-/** 增量事件合并：按 id 去重追加，超出封顶丢弃最旧。 */
+/** 类型 chip 的文案 key（顺序即 NET_BUCKETS 的顺序）。 */
+const BUCKET_I18N: Record<NetBucket, 'dbgTypeXhr' | 'dbgTypeDoc' | 'dbgTypeCss' | 'dbgTypeJs' | 'dbgTypeFont' | 'dbgTypeImg' | 'dbgTypeMedia' | 'dbgTypeWs' | 'dbgTypeSse' | 'dbgTypeOther'> = {
+  xhr: 'dbgTypeXhr',
+  doc: 'dbgTypeDoc',
+  css: 'dbgTypeCss',
+  js: 'dbgTypeJs',
+  font: 'dbgTypeFont',
+  img: 'dbgTypeImg',
+  media: 'dbgTypeMedia',
+  ws: 'dbgTypeWs',
+  sse: 'dbgTypeSse',
+  other: 'dbgTypeOther',
+};
+
+/** 网络类型多选记忆（与 cs.webDebugPreserve 同款）。 */
+const TYPES_KEY = 'cs.webDebugTypes';
+/** 头部行窄于该宽度时把发送按钮收成图标+数字，给搜索框让出宽度。 */
+const NARROW_ROW_PX = 460;
+
+/** 读出记忆的类型选择：只认已知桶（旧版本残留值 / 手改值都不炸）。 */
+function readNetTypes(): Set<NetBucket> {
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(TYPES_KEY) ?? '[]');
+    if (!Array.isArray(raw)) return new Set();
+    return new Set(raw.filter((v): v is NetBucket => typeof v === 'string' && (NET_BUCKETS as readonly string[]).includes(v)));
+  } catch {
+    return new Set();
+  }
+}
+
+/** 增量事件合并（Console）：按 id 去重追加，超出封顶丢弃最旧 —— console 一行一个 id，天然只增不改。 */
 function mergeById<T>(prev: T[], inc: T[], cap: number, key: (e: T) => string | number): T[] {
   const seen = new Set(prev.map(key));
   const add = inc.filter((e) => !seen.has(key(e)));
   if (!add.length) return prev;
   const next = [...prev, ...add];
+  return next.length > cap ? next.slice(next.length - cap) : next;
+}
+
+/**
+ * 增量事件合并（Network）：同 id **覆盖**，而不是去重丢弃。
+ *
+ * 主进程对一条请求会多次推送同一个 id：`responseReceived` 补状态码/响应头、
+ * `loadingFinished` 补 postData/响应体、WebSocket 每帧把新帧追加进 `body`、SSE 每个
+ * 事件同理。按 id 去重追加（Console 那种语义）会把这些更新全部丢掉 —— 表现就是抽屉
+ * 打开后新产生的请求行状态永远停在 `…`、明细永远空白，WebSocket 更是只剩一行 `WS …`
+ * （WS 条目的状态码/握手头/全部帧全靠同 id 更新进场）。覆盖时**保持原插入位置**：
+ * 行按起始时间排序，不因后续更新而跳动（Chrome 同款）。封顶口径与主进程环形缓冲一致：
+ * 超限丢最旧。
+ *
+ * 每次有数据的 flush 都会重建数组（条目经 IPC structured clone 进来恒是新引用，不存在
+ * 「内容没变就不用换」的快速路径）；300ms 节流 + 封顶 100 条，这点拷贝可忽略。
+ */
+function upsertById<T>(prev: T[], inc: T[], cap: number, key: (e: T) => string | number): T[] {
+  const pos = new Map<string | number, number>();
+  prev.forEach((e, i) => pos.set(key(e), i));
+  const next = [...prev];
+  for (const e of inc) {
+    const k = key(e);
+    const i = pos.get(k);
+    if (i === undefined) {
+      pos.set(k, next.length);
+      next.push(e);
+    } else {
+      next[i] = e;
+    }
+  }
   return next.length > cap ? next.slice(next.length - cap) : next;
 }
 
@@ -367,23 +430,46 @@ function isNetFail(e: WebNetworkEntry): boolean {
   return !!e.error || (e.status !== undefined && e.status >= 400);
 }
 
-/** Network 类型分桶（过滤下拉与 row 显示共用）。 */
-function netTypeBucket(e: WebNetworkEntry): Exclude<TypeFilter, 'all'> {
-  const t = e.type.toLowerCase();
-  if (t === 'xhr' || t === 'fetch') return 'xhr';
-  if (t === 'document') return 'doc';
-  if (t === 'stylesheet' || /(^|\/)css([?]|$)/i.test(e.url)) return 'css';
-  if (t === 'script' || /\.js([?]|$)/i.test(e.url)) return 'js';
-  if (t === 'websocket') return 'ws';
-  if (t === 'eventsource' || t === 'sse' || /text\/event-stream/i.test(e.url)) return 'sse';
-  return 'other';
-}
-
 /** Network 状态着色：失败 / 4xx+ 红，2xx 绿，其余灰。 */
 function statusClass(e: WebNetworkEntry): string {
   if (isNetFail(e)) return 'text-err';
   if (e.status !== undefined && e.status >= 200 && e.status < 300) return 'text-ok';
   return 'text-ink-soft';
+}
+
+/**
+ * 网络行「接口名」（对标 Chrome Network 列表 Name 列的心智）：剥掉 `scheme://host:port`
+ * 只留 path + query —— 同一页面里绝大多数请求同源，host 每行重复纯噪音，去掉后真正
+ * 有区别的接口路径才排得下；跨域请求（CDN / 第三方接口）额外给一段暗色 host 前缀防混淆。
+ * 请求协议只认 http(s) 与 ws(s)（后者同样进网络列表），其余（about: / data: / blob: /
+ * file: / chrome-extension:）与解析失败原样返回；根路径回落 host，对齐 Chrome 对文档请求
+ * 的命名。完整 URL 不丢：悬停 Tip 仍是它，详情页顶栏与发 agent 的报告也照旧用全量。
+ */
+function netRowLabel(raw: string, pageUrl: string): { host: string; name: string } {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return { host: '', name: raw };
+  }
+  const scheme = u.protocol;
+  const ws = scheme === 'ws:' || scheme === 'wss:';
+  if (scheme !== 'http:' && scheme !== 'https:' && !ws) return { host: '', name: raw };
+  let page: URL | null = null;
+  try {
+    page = new URL(pageUrl);
+  } catch {
+    page = null;
+  }
+  // 页面 origin 未知（刚打开主进程还没推状态、或 opaque origin 的 about:blank / file: 页）
+  // 时按同源处理，免得整列都挂上 host 前缀 —— 此时无法判定同源，宁可少前缀也不误剥。
+  const pageRef = page && page.origin !== 'null' ? { origin: page.origin, host: page.host } : null;
+  // 跨域：http(s) 比 origin（含协议与端口）；ws(s) 的 `URL.origin` 恒为 'null'，只能比 host。
+  const cross = !!pageRef && (ws ? u.host !== pageRef.host : u.origin !== pageRef.origin);
+  return {
+    host: cross ? u.host : '',
+    name: u.pathname === '/' && !u.search ? u.host : `${u.pathname}${u.search}`,
+  };
 }
 
 /** 当前页面归属（title/url）；发送时刻现取，避免拾取期间导航后用到旧值。 */
@@ -400,12 +486,20 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const external = ownership === 'external';
   // 切 tab 时重初始化（debugWatch 主进程已跟随新活动 tab，这里重拉快照换数据源）。
   const activeTabId = useChatStore((s) => s.webViews[sessionId]?.activeTabId);
+  // 页面 URL：网络行拿它比对请求 origin，只给跨域请求挂 host 前缀。
+  const pageUrl = useChatStore((s) => s.webViews[sessionId]?.url ?? '');
 
   const [tab, setTab] = useState<DbgTab>('console');
   const [search, setSearch] = useState('');
   const [level, setLevel] = useState<LevelFilter>('all');
-  const [type, setType] = useState<TypeFilter>('all');
+  // 网络类型多选：空集 = 不筛（等价 Chrome 的 All）；localStorage 记忆。
+  const [types, setTypes] = useState<Set<NetBucket>>(readNetTypes);
   const [onlyFailed, setOnlyFailed] = useState(false);
+  // 低频开关（仅失败 / 保留日志 / 全选）收进「更多」行内面板 —— 把常驻宽度让给搜索框。
+  const [moreOpen, setMoreOpen] = useState(false);
+  // 头部行窄态：发送按钮收成图标 + 数字，避免 400px 级右面板把搜索框挤没。
+  const [narrow, setNarrow] = useState(false);
+  const headRowRef = useRef<HTMLDivElement>(null);
   const [consoleEntries, setConsoleEntries] = useState<WebConsoleEntry[]>([]);
   const [networkEntries, setNetworkEntries] = useState<WebNetworkEntry[]>([]);
   const [storageEntries, setStorageEntries] = useState<[string, string][] | null>(null);
@@ -434,6 +528,38 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     return Math.max(DRAWER_H_MIN, Math.min(max, Math.round(h)));
   }, []);
 
+  // 头部行窄态跟踪（jsdom 无 ResizeObserver 时保持宽态，测试行为确定）。
+  useEffect(() => {
+    const el = headRowRef.current;
+    if (!el || typeof ResizeObserver !== 'function') return;
+    const update = (): void => setNarrow(el.clientWidth < NARROW_ROW_PX);
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  // 「更多」面板 Esc 关闭（面板是抽屉内的布局行，不是浮层：原生网页视图恒在 HTML 之上，
+  // 浮层伸进它的区域会被盖住，见 useAirspaceMenu 的注释）。发送提示词弹窗 / DOM 拾取确认卡
+  // 开着时不接管 Esc —— 否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应。
+  useEscClose(moreOpen && !composeOpen && !pickResult, () => setMoreOpen(false));
+
+  /** 类型 chip 开关：取反写入并落记忆；清空 = 回到「全部」。 */
+  const toggleType = useCallback((b: NetBucket): void => {
+    setTypes((prev) => {
+      const next = new Set(prev);
+      if (next.has(b)) next.delete(b);
+      else next.add(b);
+      if (next.size) localStorage.setItem(TYPES_KEY, JSON.stringify([...next]));
+      else localStorage.removeItem(TYPES_KEY);
+      return next;
+    });
+  }, []);
+  const clearTypes = useCallback((): void => {
+    localStorage.removeItem(TYPES_KEY);
+    setTypes(new Set());
+  }, []);
+
   // 打开：提升采集 + 全量快照初始化 + 订阅增量（按 sessionId 过滤）；关闭：退订并还原采集。
   useEffect(() => {
     let alive = true;
@@ -455,7 +581,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         return;
       }
       if (e.console.length) setConsoleEntries((prev) => mergeById(prev, e.console, CONSOLE_CAP, (x) => x.id));
-      if (e.network.length) setNetworkEntries((prev) => mergeById(prev, e.network, NETWORK_CAP, (x) => x.id));
+      if (e.network.length) setNetworkEntries((prev) => upsertById(prev, e.network, NETWORK_CAP, (x) => x.id));
     });
     return () => {
       alive = false;
@@ -486,16 +612,18 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     return true;
   }), [consoleEntries, q, level]);
 
-  // Network 过滤：搜索（URL）+ 类型档（XHR+Fetch / Document / 其他）+ 仅失败。
+  // Network 过滤：搜索（URL）+ 类型多选（同维度 OR；空集 = 不筛）+ 仅失败。
   const filteredNetwork = useMemo(() => networkEntries.filter((e) => {
     if (q && !e.url.toLowerCase().includes(q)) return false;
-    if (type !== 'all' && netTypeBucket(e) !== type) return false;
+    if (!matchesNetBuckets(e, types)) return false;
     if (onlyFailed && !isNetFail(e)) return false;
     return true;
-  }), [networkEntries, q, type, onlyFailed]);
+  }), [networkEntries, q, types, onlyFailed]);
 
   // 网络失败计数：tab 标签角标（网络 3），不受搜索/过滤器影响。
   const netFailCount = useMemo(() => networkEntries.filter(isNetFail).length, [networkEntries]);
+  // 各类型条数：chip 右侧灰字，同样不受搜索/筛选影响（否则一筛就全变 0，读不出列表构成）。
+  const netBucketCount = useMemo(() => netBucketCounts(networkEntries), [networkEntries]);
   // 点击 network 行后的详情（F12 风格 Headers / Payload / Response）。
   const netDetail = useMemo(
     () => (netDetailId ? networkEntries.find((e) => e.id === netDetailId) ?? null : null),
@@ -718,8 +846,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         onPointerUp={() => { drawerDrag.current = null; }}
         onPointerCancel={() => { drawerDrag.current = null; }}
       />
-      {/* 头部行：tab pill + 搜索 + tab 专属过滤 + DOM 拾取 + 发送 */}
-      <div className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
+      {/* 头部行：tab pill + 搜索 + 更多（低频开关与批量）+ DOM 拾取 + 发送。
+          只留高频控件 —— 仅失败 / 保留日志 / 全选已收进「更多」面板，把常驻宽度让给搜索框。 */}
+      <div ref={headRowRef} className="flex shrink-0 items-center gap-1 border-b border-line px-2 py-1">
         {TABS.map((tb) => (
           <button
             key={tb.id}
@@ -749,20 +878,17 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           className="min-w-0 flex-1 rounded-md border border-line bg-bg px-1.5 py-0.5 text-[11px] text-ink outline-none focus:border-accent"
           onChange={(e) => setSearch(e.target.value)}
         />
-        <Tip content={t('dbgSelectAll')}>
+        <Tip content={t('dbgMore')}>
           <button
-            className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-            onClick={toggleSelectAll}
+            className={`relative flex h-5 w-5 shrink-0 items-center justify-center rounded transition ${moreOpen ? 'bg-bg-hover text-ink' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            aria-expanded={moreOpen}
+            onClick={() => setMoreOpen((v) => !v)}
           >
-            {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
-            {t('dbgSelectAll')}
+            <MoreHorizontal size={13} />
+            {/* 「仅失败」在生效 = 网络列表被静默过滤了，用一点提示告诉用户别去找不存在的行。
+                只在网络 tab 亮：该开关只作用于网络列表，别的 tab 亮着既误导、又无处可关。 */}
+            {tab === 'network' && onlyFailed && <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />}
           </button>
-        </Tip>
-        <Tip content={t('dbgPreserveHint')}>
-          <label className="flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] text-ink-soft">
-            <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
-            {t('dbgPreserve')}
-          </label>
         </Tip>
         {tab === 'console' && (
           <select
@@ -775,28 +901,6 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             <option value="warn">{t('dbgLevelWarn')}</option>
             <option value="log">{t('dbgLevelLog')}</option>
           </select>
-        )}
-        {tab === 'network' && (
-          <>
-            <select
-              className="shrink-0 rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
-              value={type}
-              onChange={(e) => setType(e.target.value as TypeFilter)}
-            >
-              <option value="all">{t('dbgTypeAll')}</option>
-              <option value="xhr">{t('dbgTypeXhr')}</option>
-              <option value="doc">{t('dbgTypeDoc')}</option>
-              <option value="css">{t('dbgTypeCss')}</option>
-              <option value="js">{t('dbgTypeJs')}</option>
-              <option value="ws">{t('dbgTypeWs')}</option>
-              <option value="sse">{t('dbgTypeSse')}</option>
-              <option value="other">{t('dbgTypeOther')}</option>
-            </select>
-            <label className="flex shrink-0 cursor-pointer items-center gap-0.5 text-[11px] text-ink-soft">
-              <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
-              {t('dbgOnlyFailed')}
-            </label>
-          </>
         )}
         {tab === 'storage' && (
           <Tip content={t('dbgRefresh')}>
@@ -823,9 +927,76 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           onClick={onSend}
         >
           <Send size={11} />
-          {selectedAnyCount > 0 ? t('dbgSendSelected', { n: selectedAnyCount }) : t('dbgSendAll', { n })}
+          {/* 窄行只留数字（文案放不下就会把搜索框挤没）；宽行给完整「发送全部（n）」 */}
+          {narrow
+            ? <span className="font-mono text-[10px]">{selectedAnyCount > 0 ? selectedAnyCount : n}</span>
+            : selectedAnyCount > 0 ? t('dbgSendSelected', { n: selectedAnyCount }) : t('dbgSendAll', { n })}
         </button>
       </div>
+
+      {/* 网络类型行（Chrome 同款类型筛选，独占一行：横向是唯一的稀缺轴，纵向不稀缺）：
+          多选 = 同维度 OR，空集 = 全部；右侧灰字是该类型条数（不受筛选影响）。
+          溢出横滚 + 两端渐隐（FadeScroll，非 mask-image —— mask 会丢小字号 ClearType）。 */}
+      {tab === 'network' && (
+        <FadeScroll
+          axis="x"
+          from="panel"
+          className="shrink-0 border-b border-line"
+          scrollClassName="no-scrollbar flex items-center gap-1 whitespace-nowrap px-2 py-1"
+        >
+          <button
+            className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${types.size === 0 ? 'bg-accent/15 text-accent' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'}`}
+            onClick={clearTypes}
+          >
+            {t('dbgTypeAll')}
+          </button>
+          {NET_BUCKETS.map((b) => {
+            const on = types.has(b);
+            const empty = netBucketCount[b] === 0;
+            return (
+              <button
+                key={b}
+                aria-pressed={on}
+                className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] transition ${
+                  on ? 'bg-accent/15 text-accent' : empty ? 'text-ink-faint hover:bg-bg-hover' : 'text-ink-soft hover:bg-bg-hover hover:text-ink'
+                }`}
+                onClick={() => toggleType(b)}
+              >
+                {t(BUCKET_I18N[b])}
+                <span className={`ml-1 font-mono text-[10px] ${on ? 'text-accent/70' : 'text-ink-faint'}`}>{netBucketCount[b]}</span>
+              </button>
+            );
+          })}
+        </FadeScroll>
+      )}
+
+      {/* 「更多」面板：低频开关与批量动作，行内展开（抽屉内的布局行而非浮层 —— 原生网页视图
+          恒在 HTML 之上，浮层伸进它的区域会被盖住，见 useAirspaceMenu 注释）。 */}
+      {moreOpen && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-bg-input/40 px-2 py-1">
+          {tab === 'network' && (
+            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
+              <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
+              {t('dbgOnlyFailed')}
+            </label>
+          )}
+          <Tip content={t('dbgPreserveHint')}>
+            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
+              <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
+              {t('dbgPreserve')}
+            </label>
+          </Tip>
+          <Tip content={t('dbgSelectAll')}>
+            <button
+              className="flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+              onClick={toggleSelectAll}
+            >
+              {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
+              {t('dbgSelectAll')}
+            </button>
+          </Tip>
+        </div>
+      )}
 
       {/* 拾取等待提示（用户在页面上点选元素期间） */}
       {picking && (
@@ -836,10 +1007,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
 
       {/* DOM 拾取确认卡（Design Mode）：截图 + 定位/样式摘要 + 修改意图 */}
       {pickResult && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30 p-2">
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex max-h-[min(560px,calc(100%-24px))] w-[min(560px,calc(100%-24px))] flex-col gap-2 overflow-hidden rounded-xl border border-line bg-bg p-3 shadow-2xl"
+            className="flex max-h-full w-[min(560px,calc(100%-24px))] flex-col gap-2 overflow-hidden rounded-xl border border-line bg-bg p-3 shadow-2xl"
           >
             <div className="shrink-0 text-[12.5px] font-semibold text-ink">{t('dbgPickDomTitle')}</div>
             <div className="flex min-h-0 flex-1 gap-3 overflow-y-auto">
@@ -877,7 +1048,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) void onPickSend();
               }}
-              className="h-20 shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
+              className="h-16 min-h-[44px] shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
             />
             <PastedImageTray images={pickPaste.images} onRemove={pickPaste.remove} className="shrink-0" />
             <div className="flex shrink-0 justify-end gap-2">
@@ -902,25 +1073,27 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
 
       {/* 发送前提示词输入框（勾选 console/network 后点发送触发） */}
       {composeOpen && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/30 p-2">
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex w-[min(520px,calc(100%-24px))] flex-col gap-2 rounded-xl border border-line bg-bg p-3 shadow-2xl"
+            className="flex max-h-full w-[min(520px,calc(100%-24px))] flex-col gap-2 overflow-hidden rounded-xl border border-line bg-bg p-3 shadow-2xl"
           >
-            <div className="text-[12.5px] font-semibold text-ink">{t('dbgPromptTitle')}</div>
-            <textarea
-              autoFocus
-              value={promptDraft}
-              placeholder={t('dbgPromptPlaceholder')}
-              onChange={(e) => setPromptDraft(e.target.value)}
-              onPaste={composePaste.paste}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) doSend(promptDraft);
-              }}
-              className="h-24 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
-            />
-            <PastedImageTray images={composePaste.images} onRemove={composePaste.remove} />
-            <div className="flex justify-end gap-2">
+            <div className="shrink-0 text-[12.5px] font-semibold text-ink">{t('dbgPromptTitle')}</div>
+            <div className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5">
+              <textarea
+                autoFocus
+                value={promptDraft}
+                placeholder={t('dbgPromptPlaceholder')}
+                onChange={(e) => setPromptDraft(e.target.value)}
+                onPaste={composePaste.paste}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) doSend(promptDraft);
+                }}
+                className="h-16 min-h-[48px] shrink-0 resize-none rounded-lg border border-line bg-bg-input px-2.5 py-2 text-ui text-ink outline-none focus:border-accent"
+              />
+              <PastedImageTray images={composePaste.images} onRemove={composePaste.remove} className="shrink-0" />
+            </div>
+            <div className="flex shrink-0 justify-end gap-2 pt-0.5">
               <button
                 onClick={() => { composePaste.clear(); setComposeOpen(false); }}
                 className="rounded-lg border border-line px-3 py-1.5 text-ui text-ink-soft transition hover:bg-bg-hover"
@@ -1040,6 +1213,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         ) : tab === 'network' ? (
           filteredNetwork.map((e) => {
             const key = `n:${e.id}`;
+            const label = netRowLabel(e.url, pageUrl);
             return (
               <div key={key} className="flex items-center gap-1.5 px-2 py-0.5 transition hover:bg-bg-hover">
                 <input
@@ -1052,12 +1226,19 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                   className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
                   onClick={() => {
                     setNetDetailId(e.id);
-                    setNetDetailTab(netTypeBucket(e) === 'ws' || netTypeBucket(e) === 'sse' ? 'stream' : 'headers');
+                    const bucket = netBucketOf(e);
+                    setNetDetailTab(bucket === 'ws' || bucket === 'sse' ? 'stream' : 'headers');
                   }}
                 >
                   <span className="shrink-0 w-14 text-center rounded bg-bg-input px-1 font-mono text-[10px] leading-4 text-ink-soft">{e.method}</span>
                   <span className={`shrink-0 w-7 font-mono text-[11px] leading-4 ${statusClass(e)}`}>{e.error ? 'ERR' : (e.status ?? '…')}</span>
-                  <Tip content={e.url} onlyOverflow><span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-soft">{e.url}</span></Tip>
+                  <Tip content={e.url} onlyOverflow>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-soft">
+                      {/* 跨域才有 host 前缀（暗色弱化），同源直接是接口路径 */}
+                      {label.host && <span className="text-ink-faint">{label.host}</span>}
+                      {label.name}
+                    </span>
+                  </Tip>
                 </button>
               </div>
             );

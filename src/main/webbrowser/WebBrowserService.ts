@@ -50,6 +50,7 @@ import { removeChromeHistory } from './chromeHistoryStore';
 import { WebDownloadStore, isTerminal, uniqueTargetPath, type DownloadRecord } from './downloadStore';
 import { WebPasswordStore } from './passwordStore';
 import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
+import { wsClosedText, wsFrameErrorText, wsFrameText } from './wsFrameFormat';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -1770,6 +1771,8 @@ export class WebBrowserService {
     if (method === 'Network.webSocketHandshakeResponseReceived') { this.onNetWebSocketHandshakeResponse(g, tab, params); return; }
     if (method === 'Network.webSocketFrameSent') { this.onNetWebSocketFrame(g, tab, params, 'sent'); return; }
     if (method === 'Network.webSocketFrameReceived') { this.onNetWebSocketFrame(g, tab, params, 'received'); return; }
+    if (method === 'Network.webSocketFrameError') { this.onNetWebSocketFrameError(g, tab, params); return; }
+    if (method === 'Network.webSocketClosed') { this.onNetWebSocketClosed(g, tab, params); return; }
     // SSE：普通请求条目之外，把流式 event 摘要追加到 body。
     if (method === 'Network.eventSourceMessageReceived') { this.onNetEventSourceMessage(g, tab, params); return; }
   }
@@ -2321,13 +2324,33 @@ export class WebBrowserService {
     e.bodyTruncated = e.bodyTruncated || start > 0;
   }
 
-  /** WS 帧：完整 payload + 方向/opcode/大小标记。 */
+  /** WS 帧：完整 payload 追加进正文（格式规则见 wsFrameFormat：Text/Binary/Ping/Pong/Close 标签、
+   *  二进制按解码后字节数标注 base64、Close 帧解出状态码与原因）。 */
   private onNetWebSocketFrame(g: WebGroup, tab: WebTab, params: Record<string, unknown>, dir: 'sent' | 'received'): void {
     const p = params as { requestId?: string; response?: { opcode?: number; payloadData?: string } };
     const e = tab.netLog.find((x) => x.id === p.requestId);
     if (!e || !p.requestId) return;
-    const data = p.response?.payloadData ?? '';
-    this.appendStreamBody(e, `[${dir}] opcode=${p.response?.opcode ?? '?'} size=${data.length}B\n${data}`);
+    this.appendStreamBody(e, wsFrameText(dir, p.response?.opcode, p.response?.payloadData ?? ''));
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  /** WS 帧错误（协议/分片错误）：补一行错误，**不动 status/error** —— 那是连接级失败的口径，
+   *  帧错误对齐 Chrome：行仍显示 101，错误只在 Frames/流里呈现。 */
+  private onNetWebSocketFrameError(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string; errorMessage?: string };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    this.appendStreamBody(e, wsFrameErrorText(p.errorMessage));
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  /** WS 关闭：CDP 该事件只给 requestId/timestamp（关闭码在 Close 帧里，已由帧行呈现），
+   *  这里补一行存活时长，让"什么时候断的"在流里有落点。 */
+  private onNetWebSocketClosed(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
+    const p = params as { requestId?: string };
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e || !p.requestId) return;
+    this.appendStreamBody(e, wsClosedText(Date.now() - e.ts));
     this.debugPush(g, tab, 'network', { ...e });
   }
 

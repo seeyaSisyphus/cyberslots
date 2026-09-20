@@ -204,8 +204,9 @@ export default function WebExternalAnnotateDialog(): JSX.Element | null {
           )}
           <Tip content={t('cancel')} side="bottom">
           <button
-            className={`shrink-0 rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink ${phase === 'pick' ? '' : 'ml-auto'}`}
+            className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95 ${phase === 'pick' ? '' : 'ml-auto'}`}
             onClick={close}
+            aria-label={t('cancel')}
           >
             <X size={14} />
           </button>

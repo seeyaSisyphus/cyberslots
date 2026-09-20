@@ -50,8 +50,9 @@ export default function WebAcceptCompareDialog(): JSX.Element | null {
             </span>
           )}
           <button
-            className="shrink-0 rounded p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
             title={t('cancel')}
+            aria-label={t('cancel')}
             onClick={close}
           >
             <X size={14} />
