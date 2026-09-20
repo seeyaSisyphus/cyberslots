@@ -19,10 +19,10 @@
  */
 
 import { existsSync, readFileSync, statSync } from 'node:fs';
-import { rename as renameAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 
-import type { EngineId } from '@shared/types';
+import type { EngineId, UsageModelSegment } from '@shared/types';
 import { log } from '../log/logger';
+import { writeFileAtomic } from '../util/atomicFile';
 
 /** 台账 engine 维度：真引擎 + 主进程直连 API 调用源（视觉转写/标题生成）。 */
 export type LedgerEngineId = EngineId | 'vision' | 'titlegen';
@@ -52,6 +52,10 @@ export interface UsageRow {
   /** 是否计 1 次提问：1 = 有用户提问；0 = 引擎自发/自动续跑且无用户提问；
    *  缺省 = 旧台账无此字段，usageStats 读取时按 1 兜底以保持历史口径。 */
   questions?: number;
+  /** **按模型分账**（多模型回合才有：子代理 / 次级模型同回合并发调用）。
+   *  各段之和 ≡ 行总量；`model` 为引擎自报原始名（读时随 `model` 一同归一合桶）。
+   *  缺省 = 单模型回合或旧数据 —— 整行归 `model`（历史口径零变化）。 */
+  byModel?: UsageModelSegment[];
 }
 
 /** 台账条目：一个已删除/已回退会话的用量行（附引擎供筛选）。 */
@@ -102,9 +106,7 @@ export class UsageLedger {
         const existingRows = existing && Array.isArray(existing.rows) ? existing.rows : [];
         const mergedRows = opts.merge ? mergeUsageRows(existingRows, rows) : rows;
         entries.push({ sessionId, engine, rows: mergedRows });
-        const tmp = `${file}.tmp`;
-        await writeFileAsync(tmp, JSON.stringify(entries), 'utf8');
-        await renameAsync(tmp, file);
+        await writeFileAtomic(file, JSON.stringify(entries));
         this.cache = null;
         log.info('session', 'usage ledger appended', {
           file,
@@ -161,9 +163,7 @@ export class UsageLedger {
           rows.length > 0
             ? entries.map((e) => (e.sessionId === sessionId ? { ...e, rows } : e))
             : entries.filter((e) => e.sessionId !== sessionId);
-        const tmp = `${file}.tmp`;
-        await writeFileAsync(tmp, JSON.stringify(next), 'utf8');
-        await renameAsync(tmp, file);
+        await writeFileAtomic(file, JSON.stringify(next));
         this.cache = null;
         log.info('session', 'usage ledger turns removed', {
           file,

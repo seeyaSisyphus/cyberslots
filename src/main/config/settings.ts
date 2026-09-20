@@ -545,7 +545,6 @@ const DEFAULTS: AppSettings = {
   /** 默认不预置角色：保持零配置零行为变化；模板经设置页「恢复出厂模板」写入。 */
   subagentRoles: {},
 
-  kimiPreferKap: true,
   workspaceAutoTrust: false,
   dshEnabled: false,
   dshCliPath: '',
@@ -847,7 +846,6 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     dshSourceDir: typeof s.dshSourceDir === 'string' ? s.dshSourceDir : DEFAULTS.dshSourceDir,
     // 活性看门狗分钟数（全引擎）：0–720 取整；0 = 关闭（超长无人值守任务显式放手）。
     engineTurnTimeoutMin: timeoutMin(s.engineTurnTimeoutMin) ?? timeoutMin(s.claudeTurnTimeoutMin) ?? DEFAULTS.engineTurnTimeoutMin,
-    kimiPreferKap: typeof s.kimiPreferKap === 'boolean' ? s.kimiPreferKap : DEFAULTS.kimiPreferKap,
     workspaceAutoTrust: typeof s.workspaceAutoTrust === 'boolean' ? s.workspaceAutoTrust : DEFAULTS.workspaceAutoTrust,
     browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,

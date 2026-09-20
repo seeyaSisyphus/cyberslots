@@ -21,7 +21,14 @@ import { log } from '../log/logger';
 import { assertFsEditAllowed, realpathResolved } from './guard';
 
 const execFileAsync = promisify(execFile);
-const PREVIEW_CAP = 512 * 1024; // 512 KB
+/**
+ * 预览读盘上限（内存 + 渲染成本的统一闸门）：
+ *  - ≤ 2MB：整篇读 —— 截断会让 HTML/Markdown 只渲染出半截内容；
+ *  - > 2MB：只回前 2MB 并置 truncated=true（UI 展示提示条）；
+ * 2MB 与 HTML 预览管线硬上限（HTML_PREVIEW_LIMITS.maxBytes）同量级，
+ * 保证整篇读进来的文档一定能进沙箱渲染。
+ */
+const PREVIEW_FULL_CAP = 2 * 1024 * 1024; // 2 MB
 const IGNORED = new Set(['.git', 'node_modules', '.DS_Store', '.hg', '.svn']);
 
 /** 粘贴附件目录的数量上限 —— codex localImage 按路径引用、resume/compact
@@ -128,19 +135,24 @@ export async function resolveWorkspaceFile(root: string, rawPath: string): Promi
 export async function readFilePreview(path: string, full = false): Promise<FileContent> {
   const info = await stat(path);
   const ext = extname(path).slice(1).toLowerCase();
-  // full = true：编辑器进入编辑态时读全量（截断草稿保存会半个文件覆盖整个文件）。
-  if (!full && info.size > PREVIEW_CAP) {
-    const buf = Buffer.alloc(PREVIEW_CAP);
-    const { open } = await import('node:fs/promises');
-    const fh = await open(path, 'r');
-    try {
-      await fh.read(buf, 0, PREVIEW_CAP, 0);
-    } finally {
-      await fh.close();
-    }
-    return { path, text: buf.toString('utf8'), truncated: true, ext };
+  // full = true：编辑器进入编辑态时读全量（截断草稿保存会半个文件覆盖整个文件），
+  // 不受预览上限约束。
+  if (full) return { path, text: await readFile(path, 'utf8'), truncated: false, ext };
+  if (info.size <= PREVIEW_FULL_CAP) {
+    return { path, text: await readFile(path, 'utf8'), truncated: false, ext };
   }
-  return { path, text: await readFile(path, 'utf8'), truncated: false, ext };
+  const buf = Buffer.alloc(PREVIEW_FULL_CAP);
+  const { open } = await import('node:fs/promises');
+  const fh = await open(path, 'r');
+  try {
+    await fh.read(buf, 0, PREVIEW_FULL_CAP, 0);
+  } finally {
+    await fh.close();
+  }
+  // 截断点可能劈开多字节字符：末尾的替换字符会让字节数反而超上限（HTML 预览管线
+  // 按字节卡 2MB），按字符边界裁掉它。
+  const text = buf.toString('utf8').replace(/\uFFFD$/, '');
+  return { path, text, truncated: true, ext };
 }
 
 export async function writeFileChecked(path: string, text: string, root: string, guardRules: FsGuardRule[] = []): Promise<void> {

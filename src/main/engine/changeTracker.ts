@@ -66,6 +66,7 @@ import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
 import type { ShadowGitSettings } from '@shared/types';
+import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { ShadowGit } from './shadowGit';
 import type { FileStatus, ShadowRefusal } from './shadowGit';
@@ -244,7 +245,7 @@ export class ChangeTracker {
 
   /** 标记本会话编辑过某文件（fileChange 事件驱动）；重复编辑刷新最后编辑 ts。 */
   noteEdit(sessionId: string, rawPath: string, root: string): void {
-    if (!rawPath || /^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath)) return;
+    if (!rawPath || isVirtualPath(rawPath)) return;
     this.ensureLoaded(sessionId);
     const abs = isAbsolute(rawPath) ? rawPath : join(root, rawPath);
     const s = this.state(sessionId);

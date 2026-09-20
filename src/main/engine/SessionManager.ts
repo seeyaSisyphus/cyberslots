@@ -13,19 +13,20 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
+import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
 import type { EngineAdapter } from './EngineAdapter';
-import { KimiAdapter } from './kimi/KimiAdapter';
 import { KimiKapAdapter } from './kimi/KimiKapAdapter';
 import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
@@ -303,6 +304,15 @@ export class SessionManager {
     return this.runtimeSnaps.get(sessionId);
   }
 
+  /** 远程读取后台任务计数（bgAlive/bgPending）—— 与桌面 chatStore 的 bgPending
+   *  同源（background.status 事件在此镜像，见 handleEngineEvent），手机端徽标/
+   *  输入占位据此投影；会话不存在返回 undefined（随删除清理）。 */
+  remoteBackgroundCounts(sessionId: string): { alive: number; pending: number } | undefined {
+    const rec = this.sessions.get(sessionId);
+    if (!rec) return undefined;
+    return { alive: rec.bgAlive ?? 0, pending: rec.bgPending ?? 0 };
+  }
+
   /** 远程摘要签名（消息文件 mtimeMs:size）：session.digests 的缓存判陈旧用 ——
    *  比整读+JSON.parse 便宜几个量级；文件不存在返回 '0'（空会话），读取异常
    *  返回 undefined（调用方按无签名处理，直接绕过缓存重算）。 */
@@ -435,7 +445,7 @@ export class SessionManager {
     { turnId: number; engine: EngineId; model: string; lastWritten?: { calls: number; input: number; output: number; cached: number } }
   >();
   /** 每会话最近一次 error 事件（turn.ended(error) 时作为重试判定输入）。 */
-  private readonly turnError = new Map<string, { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean }>();
+  private readonly turnError = new Map<string, { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean; code?: string; transient?: boolean }>();
   /** 每会话进行中的回合级自动重试。 */
   private readonly turnRetries = new Map<string, PendingTurnRetry>();
   /** 重试协调器自己发出的 prompt 标记（避免 prompt() 入口把重试当成新消息取消）。 */
@@ -611,7 +621,6 @@ export class SessionManager {
     const nativeExtensions = resolveNativeDocumentExtensions({
       engine: s.meta.engine,
       modelId: s.meta.modelId || '',
-      kimiChannel: s.meta.kimiChannel,
       engineNativeExtensions: engineNative,
       modelDocumentExtensions: s.adapter?.modelDocumentExtensions?.(),
       settings: this.settings.get().documentAttachments,
@@ -1221,7 +1230,7 @@ export class SessionManager {
     return this.settings.get().errorRetry;
   }
 
-  private takeTurnError(sessionId: string): { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean } | undefined {
+  private takeTurnError(sessionId: string): { turnId: number; source: 'client' | 'engine' | 'provider'; message: string; quotaExhausted?: boolean; code?: string; transient?: boolean } | undefined {
     const err = this.turnError.get(sessionId);
     if (err) this.turnError.delete(sessionId);
     return err;
@@ -1362,7 +1371,7 @@ export class SessionManager {
         this.cancelTurnRetry(sessionId, 'superseded');
         return;
       }
-      const decision = classifyTurnError('client', msg, false);
+      const decision = classifyTurnError('client', msg, { quotaExhausted: false });
       this.retryAttemptFailed(
         sessionId,
         { source: 'client', message: msg },
@@ -1401,7 +1410,11 @@ export class SessionManager {
         this.cancelTurnRetry(sessionId, 'superseded', pending !== undefined);
         return;
       }
-      const decision = classifyTurnError(err.source, err.message, quota);
+      const decision = classifyTurnError(err.source, err.message, {
+        code: err.code,
+        transient: err.transient,
+        quotaExhausted: quota,
+      });
       if (pending) {
         // waiting 阶段重试尚未派发，任何错误回合都与本链无关（引擎自发/后台
         // 回合），不推进该链；running 阶段只认本链认领过的回合。
@@ -1907,7 +1920,7 @@ export class SessionManager {
       this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
       this.forward(s.meta.id, {
         type: 'session.meta',
-        patch: { capabilities: s.meta.capabilities, kimiChannel: s.meta.kimiChannel },
+        patch: { capabilities: s.meta.capabilities },
       });
       const { engineSessionId } = await adapter.start();
       // close() detached us mid-start: the session was closed/reset while
@@ -1957,7 +1970,6 @@ export class SessionManager {
       log.info('session', 'engine runtime ready', {
         sessionId: s.meta.id,
         engine: s.meta.engine,
-        channel: s.meta.kimiChannel,
         engineSessionId,
         resumed: wasResume,
         ms: Date.now() - startTs,
@@ -2471,7 +2483,6 @@ export class SessionManager {
       // archived/unread/raceId/capabilities/kimiChannel onto the branch).
       id,
       engine: src.meta.engine,
-      kimiChannel: src.meta.engine === 'kimi' ? src.meta.kimiChannel : undefined,
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -2578,9 +2589,6 @@ export class SessionManager {
       src.meta.engine = engine;
       src.meta.engineSessionId = undefined;
       src.meta.engineSessionCwd = undefined;
-      // channel tag belongs to the kimi engine only -- clear it when switching
-      // away (buildAdapter re-stamps it if the session ever switches back).
-      if (engine !== 'kimi') src.meta.kimiChannel = undefined;
       if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
         src.meta.modelId = targetModel;
         // 旧引擎的思考深度档不再适用（各引擎档位值域/默认链不同）→ 换用目标
@@ -2639,7 +2647,6 @@ export class SessionManager {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
       engine,
-      kimiChannel: engine === 'kimi' ? src.meta.kimiChannel : undefined,
       cwd,
       chatMode: src.meta.chatMode,
       workspaceId: src.meta.workspaceId,
@@ -4327,6 +4334,12 @@ export class SessionManager {
     })
       .then((size) => {
         if (!size || size <= 0) return;
+        // 先把窗口下发给适配器（`EngineAdapter.setContextWindow`，可选成员）：
+        // 引擎自报窗口缺席时（反向代理剥掉 modelUsage / request-context）适配器
+        // 恒不知窗口，于是它自己的 usage.update 只能发 size=0、压缩卡片算不出百分比。
+        // **必须在下面那些快照守卫之前** —— 那几处 `cur.size === size` 早退会让
+        // 重复调用不再下发，而适配器可能是在其后才重建的。
+        this.sessions.get(sessionId)?.adapter?.setContextWindow?.(size);
         const cur = this.lastUsageSnapshot.get(sessionId);
         const live = this.sessions.get(sessionId);
         // 解析期间会话被删 / 又切到别的模型 → 丢弃过期结果，防 A→B→A 竞态
@@ -4852,26 +4865,28 @@ export class SessionManager {
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
     const modelMap = new Map<string, { costUsd: number; input: number; output: number; cached: number }>();
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
+    const pricingTbl = pricingTable();
+    /** 一行 → 合计 + 按模型桶（段级唯一算术来自 `priceRowSegments`：无分段的行
+     *  退化为整行一段，行为与逐行写法逐字段一致）。 */
+    const accumRow = (r: UsageRow): void => {
+      for (const s of SessionManager.priceRowSegments(r, cnyRate, pricingTbl)) {
+        out.costUsd += s.costUsd;
+        if (s.input + s.output + s.cached > 0 && !s.pricing) out.costPartial = true;
+        const key = s.model || '';
+        let m = modelMap.get(key);
+        if (!m) { m = { costUsd: 0, input: 0, output: 0, cached: 0 }; modelMap.set(key, m); }
+        m.costUsd += s.costUsd;
+        m.input += s.input;
+        m.output += s.output;
+        m.cached += s.cached;
+      }
+    };
     for (const r of liveRows) {
       rows.calls += r.calls;
       rows.input += r.input;
       rows.output += r.output;
       rows.cached += r.cached;
-      if (r.input + r.output + r.cached <= 0) continue;
-      const entry = findPricing(r.model, pricingTable());
-      if (entry) {
-        const cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
-        out.costUsd += cost;
-        const key = r.model || '';
-        let m = modelMap.get(key);
-        if (!m) { m = { costUsd: 0, input: 0, output: 0, cached: 0 }; modelMap.set(key, m); }
-        m.costUsd += cost;
-        m.input += r.input;
-        m.output += r.output;
-        m.cached += r.cached;
-      } else {
-        out.costPartial = true;
-      }
+      accumRow(r);
     }
     // 台账兜底行：回退（已截断回合）+ 检查点（中断/在途）。同 turnId 的
     // 消息文件行已正式入账，台账残行让位；跨台账间同号（回退清理窗口）
@@ -4886,31 +4901,16 @@ export class SessionManager {
             seenTurnIds.add(r0.turnId);
           }
           // 台账行是落账时刻冻结的模型名（可能带 provider 前缀/旧别名），
-          // 与 usageStats 同样读时重归一再查费率。
-          const r = { ...r0, model: SessionManager.normalizeModelName(r0.model) };
-          out.ledger.calls += r.calls;
-          out.ledger.input += r.input;
-          out.ledger.output += r.output;
-          out.ledger.cached += r.cached;
-          rows.calls += r.calls;
-          rows.input += r.input;
-          rows.output += r.output;
-          rows.cached += r.cached;
-          if (r.input + r.output + r.cached <= 0) continue;
-          const entry = findPricing(r.model, pricingTable());
-          if (!entry) {
-            out.costPartial = true;
-            continue;
-          }
-          const cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
-          out.costUsd += cost;
-          const key = r.model || '';
-          let m = modelMap.get(key);
-          if (!m) { m = { costUsd: 0, input: 0, output: 0, cached: 0 }; modelMap.set(key, m); }
-          m.costUsd += cost;
-          m.input += r.input;
-          m.output += r.output;
-          m.cached += r.cached;
+          // 与 usageStats 同样读时重归一再查费率（分账段同理，见 rowSegments）。
+          out.ledger.calls += r0.calls;
+          out.ledger.input += r0.input;
+          out.ledger.output += r0.output;
+          out.ledger.cached += r0.cached;
+          rows.calls += r0.calls;
+          rows.input += r0.input;
+          rows.output += r0.output;
+          rows.cached += r0.cached;
+          accumRow(r0);
         }
       }
     }
@@ -4924,22 +4924,57 @@ export class SessionManager {
   /** 单条回答（turn_end 统计行）费用估算：渲染层传当前消息快照批量计算，
    *  因此新回合无需等消息文件落盘，历史行也能按当前费率表即时重算。
    *  返回命中费率条目的原币金额（国际模型 USD / 国内模型 CNY）；
-   *  未匹配费率的行不返回（该条统计行不显示费用）。 */
+   *  未匹配费率的行不返回（该条统计行不显示费用）。
+   *
+   *  按模型分账：`usage.byModel` 存在时**逐段各查各的费率**（子代理模型有它自己的价），
+   *  币种一致按原币求和；同回合混合币种（CNY 模型 + USD 模型）折算成 USD 呈现
+   *  —— 单栏原币金额无法表达两种币，折算比挑一种更诚实。全部段都未命中费率才不返回
+   *  （与旧行为一致：该行不显示费用）。 */
   turnUsageCosts(sessionId: string, turns: TurnUsageCostRequest[]): TurnUsageCost[] {
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta || !Array.isArray(turns) || turns.length === 0) return [];
     const out: TurnUsageCost[] = [];
+    const cnyRate = this.settings.get().cnyRate;
+    const table = pricingTable();
     for (const turn of turns) {
       if (!turn || typeof turn.messageId !== 'string') continue;
       const u = normalizeTurnUsage(turn.usage);
       if (!u || u.input + u.output + u.cached <= 0) continue;
       const model = SessionManager.normalizeModelName(turn.resolvedModel || turn.modelId || meta.modelId || '');
-      const entry = findPricing(model, pricingTable());
-      if (!entry) continue;
+      // 段走**与统计侧同一条** `rowSegments`（含归一与**残差归行模型**）：codex 之类
+      // 只给「具名子代理」段的引擎，Σ段 < 回合总量 —— 主线程那部分若不在气泡里计费，
+      // 单回合费用会漏计（且子代理模型未命中费率时整条气泡都不显示，比改动前更差）。
+      // 合成一条 UsageRow 只为复用那一个实现（`rowSegments` 不读 ts）。
+      const segs = SessionManager.rowSegments({
+        ts: turn.createdAt,
+        calls: u.calls,
+        input: u.input,
+        output: u.output,
+        cached: u.cached,
+        contextUsed: u.contextUsed,
+        model,
+        byModel: turn.usage?.byModel,
+      });
+      let nativeSum = 0;
+      let usdSum = 0;
+      let currency: PricingCurrency | undefined;
+      let mixed = false;
+      let priced = false;
+      for (const s of segs) {
+        const entry = findPricing(s.model, table);
+        if (!entry) continue;
+        priced = true;
+        const cur = entryCurrency(entry);
+        nativeSum += estimateRowCost(entry, turn.createdAt, s.input, s.output, s.cached, s.contextUsed);
+        usdSum += estimateRowCostUsd(entry, turn.createdAt, s.input, s.output, s.cached, cnyRate, s.contextUsed);
+        if (currency === undefined) currency = cur;
+        else if (currency !== cur) mixed = true;
+      }
+      if (!priced) continue;
       out.push({
         messageId: turn.messageId,
-        cost: estimateRowCost(entry, turn.createdAt, u.input, u.output, u.cached, u.contextUsed),
-        currency: entryCurrency(entry),
+        cost: mixed ? usdSum : nativeSum,
+        currency: mixed ? 'usd' : (currency ?? 'usd'),
       });
     }
     return out;
@@ -5037,17 +5072,29 @@ export class SessionManager {
       if (!b) return;
       // 费用估算（官方 pay-as-you-go 名义价，统一折算 USD 汇总；
       // deepseek 含高峰/错峰分段，CNY 原价条目按设置汇率折算）。
-      // 有实际用量但未匹配费率的行 → costPartial 标记（合计为下限）。
+      // 有实际用量但未匹配费率的**段** → costPartial 标记（合计为下限）。
+      //
+      // 按模型分账：费用与 byModel 桶都逐段走（子代理模型各有各的费率）——
+      // 无 `byModel` 的行退化为整行一段（老数据零变化）。总量/时间桶/引擎桶
+      // 仍按行计入（各段之和 ≡ 行总量，两种写法同值）。
       let cost = 0;
-      let pricing: PricingEntry | undefined;
-      if (r.input + r.output + r.cached > 0) {
-        const entry = findPricing(r.model, pricingTbl);
-        if (entry) {
-          cost = estimateRowCostUsd(entry, r.ts, r.input, r.output, r.cached, cnyRate, r.contextUsed);
-          pricing = entry;
-        } else {
-          totals.costPartial = true;
+      const pricedSegs = SessionManager.priceRowSegments(r, cnyRate, pricingTbl);
+      for (const s of pricedSegs) {
+        cost += s.costUsd;
+        if (s.input + s.output + s.cached > 0 && !s.pricing) totals.costPartial = true;
+        const key = s.model || '';
+        let mb = byModelMap.get(key);
+        if (!mb) {
+          mb = { model: key, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
+          byModelMap.set(key, mb);
         }
+        mb.requests += s.calls ?? 0;
+        mb.inputTokens += s.input;
+        mb.outputTokens += s.output;
+        mb.cachedTokens += s.cached;
+        mb.costUsd += s.costUsd;
+        // 同模型聚合行挂实际命中的费率条目，供渲染层悬浮展示费率详情。
+        if (s.pricing && !mb.pricing) mb.pricing = s.pricing;
       }
       b.requests += r.calls;
       b.inputTokens += r.input;
@@ -5059,19 +5106,6 @@ export class SessionManager {
       totals.outputTokens += r.output;
       totals.cachedTokens += r.cached;
       totals.costUsd += cost;
-      const key = r.model || '';
-      let mb = byModelMap.get(key);
-      if (!mb) {
-        mb = { model: key, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
-        byModelMap.set(key, mb);
-      }
-      mb.requests += r.calls;
-      mb.inputTokens += r.input;
-      mb.outputTokens += r.output;
-      mb.cachedTokens += r.cached;
-      mb.costUsd += cost;
-      // 同模型聚合行挂实际命中的费率条目，供渲染层悬浮展示费率详情。
-      if (pricing && !mb.pricing) mb.pricing = pricing;
       if (engine !== 'vision' && engine !== 'titlegen') {
         let eb = byEngineMap.get(engine);
         if (!eb) {
@@ -5179,6 +5213,77 @@ export class SessionManager {
    *  live usageRows 与 undo 回退台账共用，保证回退保留口径与正常统计一致。
    *  fromIndex 仅回退提取用：只收 fromIndex 起被截断移除的 turn_end，
    *  但提问/工具调用映射仍看全量消息，避免 steer 等半回合截断丢提问时刻。 */
+  /**
+   * 行 → **按模型分账的归集段**（唯一实现，usageStats / ownUsageCost / 单回合费用共用）。
+   *
+   *   · 无 `byModel` 的行 = 整行一段（老数据与单模型回合**零变化**：段模型 = 行模型、
+   *     `calls` = 行调用数）；
+   *   · 有分段则逐段取用，段模型名与行模型同口径读时归一（台账是冻结值）；
+   *   · `contextUsed` 只挂在与行模型同名的段上 —— 上下文分档按「该模型这次请求」判，
+   *     子代理段的请求上下文无从得知，不臆造（不挂 = 走费率条目的基准/错峰档）。
+   */
+  private static rowSegments(row: UsageRow): Array<{ model: string; input: number; output: number; cached: number; calls?: number; contextUsed?: number }> {
+    // 读时归一在**这里**（台账行是落账时刻冻结的模型名：可能带 provider 前缀/旧别名/
+    // 变体后缀）—— `normalizeModelName` 幂等，对已归一的活会话行零影响。
+    const mainModel = SessionManager.normalizeModelName(row.model);
+    const segs = row.byModel;
+    if (!segs?.length) {
+      return [{ model: mainModel, input: row.input, output: row.output, cached: row.cached, calls: row.calls, contextUsed: row.contextUsed }];
+    }
+    const out = segs.map((s) => {
+      const model = SessionManager.normalizeModelName(s.model);
+      return {
+        model,
+        input: s.inputTokens,
+        output: s.outputTokens,
+        cached: s.cachedInputTokens ?? 0,
+        ...(s.calls != null ? { calls: s.calls } : {}),
+        ...(model === mainModel ? { contextUsed: row.contextUsed } : {}),
+      };
+    });
+    // **残差归行模型**：引擎可能只对「部分调用」知道模型名（opencode 子会话偶尔不自报、
+    // claude 的 modelUsage 被反向代理剥掉一部分、codex/KAP 的子代理线程不带模型名）。
+    // 未归属的那部分 token 必须仍出现在按模型表里 —— 归到**行模型**（= 该回合的模型
+    // 快照，也就是本次分账之前的归属口径），于是「Σ各模型 ≡ 总量表」恒成立，
+    // 两张表不会互相矛盾。段之和**超过**行总量（引擎口径打架）时一个字段都不补：
+    // 总量表为准，绝不造负数段或凭空加数。
+    const sum = out.reduce((a, s) => ({ i: a.i + s.input, o: a.o + s.output, c: a.c + s.cached, n: a.n + (s.calls ?? 0) }), { i: 0, o: 0, c: 0, n: 0 });
+    const ri = row.input - sum.i;
+    const ro = row.output - sum.o;
+    const rc = row.cached - sum.c;
+    const restCalls = row.calls - sum.n;
+    // 请求数残差**单独成立**：引擎可能只对部分调用报了 token（或纯 calls 条目 —— 有
+    // 调用无 token 时 `modelSegments` 会把该段丢成零值段），只按 token 残差判会把这些
+    // 调用永远漏在按模型请求数之外。
+    if (ri > 0 || ro > 0 || rc > 0 || restCalls > 0) {
+      out.push({
+        model: mainModel,
+        input: Math.max(0, ri),
+        output: Math.max(0, ro),
+        cached: Math.max(0, rc),
+        ...(restCalls > 0 ? { calls: restCalls } : {}),
+        contextUsed: row.contextUsed,
+      });
+    }
+    return out;
+  }
+
+  /** 段级计费（USD 口径）—— `usageStats` 与 `ownUsageCost` 共用的唯一算术：
+   *  各段**各查各的费率**（子代理模型有自己的价），未命中费率的段 costUsd=0 且
+   *  不挂 pricing（调用侧据此标 costPartial / 不显示该段费率详情）。 */
+  private static priceRowSegments(
+    row: UsageRow,
+    cnyRate: number,
+    table: readonly PricingEntry[],
+  ): Array<{ model: string; input: number; output: number; cached: number; calls?: number; costUsd: number; pricing?: PricingEntry }> {
+    return SessionManager.rowSegments(row).map((s) => {
+      if (s.input + s.output + s.cached <= 0) return { ...s, costUsd: 0 };
+      const entry = findPricing(s.model, table);
+      if (!entry) return { ...s, costUsd: 0 };
+      return { ...s, costUsd: estimateRowCostUsd(entry, row.ts, s.input, s.output, s.cached, cnyRate, s.contextUsed), pricing: entry };
+    });
+  }
+
   private static extractUsageRows(messages: readonly UnifiedMessage[], fallbackModel?: string, fromIndex = 0, fallbackEngine?: LedgerEngineId): UsageRow[] {
     // 工具调用消息按 turnId 计数 —— 存量 omp 行无逐调用信号时
     // normalizeTurnUsage 用 1 + 工具调用数回填 calls（与运行时估算同口径）。
@@ -5233,6 +5338,8 @@ export class SessionManager {
           question = { id: cand.id, createdAt: cand.createdAt };
         }
       }
+      // 按模型分账原样带上（模型名读时随 `model` 一同归一 —— 台账是落账时刻的冻结值）。
+      const byModel = m.usage?.byModel?.length ? m.usage.byModel.map((s) => ({ ...s })) : undefined;
       return [
         {
           ts: m.createdAt,
@@ -5247,6 +5354,7 @@ export class SessionManager {
           questionTs: question?.createdAt,
           questionId: question?.id,
           questions: question ? 1 : 0,
+          ...(byModel ? { byModel } : {}),
         },
       ];
     });
@@ -5296,7 +5404,10 @@ export class SessionManager {
     for (const [sessionId, inflight] of this.inFlightTurn) {
       const snap = this.sessions.get(sessionId)?.adapter?.snapshotInFlightUsage?.();
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
-      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine);
+      // 分账必须一并带上（`snap.byModel`）：否则退出冲账这条**同 turnId 覆盖式**写入
+      // 会把周期 sweep 已落盘的带分账行整行冲掉（`mergeUsageRows` 同键取新值），
+      // 在途多模型回合（主线程 + 子代理）在退出路径上退化成「整笔归主模型」。
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel);
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
     }
     this.inFlightTurn.clear();
@@ -5379,36 +5490,18 @@ export class SessionManager {
         turnTimeoutMin: settings.engineTurnTimeoutMin,
       };
       const sink = (event: EngineEvent): void => this.onEngineEvent(meta.id, event);
-      // 通道选路：KAP（kimi web REST+WS，goal/steer/fork/真实 usage 全原生）
-      // 优先，失败降级 ACP。会话粒度粘性：已有引擎历史的 ACP 会话不迁
-      // KAP（两侧引擎代际不同，跨通道 resume 必丢上下文）；降级只发生
-      // 在会话启动时，不做回合中热切。
-      const stickyAcp =
-        meta.kimiChannel === 'acp' && !!resumeSessionId && this.getMessages(meta.id).length > 0;
-      if (settings.kimiPreferKap && !stickyAcp) {
-        try {
-          await this.kapHost.ensure();
-          meta.kimiChannel = 'kap';
-          // KAP 通道暂无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
-          browserTools?.logDegraded('kimi');
-          computerTools?.logDegraded('kimi');
-          visionTools?.logDegraded('kimi');
-          this.logRegistryDegraded('kimi', mcpEntries);
-          return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
-        } catch (err) {
-          // KAP 起不来（未安装/版本不支持 web 子命令/端口被占且探测失败）
-          // → 降级 ACP 兼容兜底；证据入兼容审计，对用户仅提示一次。
-          const msg = err instanceof Error ? err.message : String(err);
-          compatAudit.record('kimi', 'rejected-method', 'kap-server unavailable', msg);
-          log.warn('engine.kimi', 'KAP unavailable, falling back to ACP', { sessionId: meta.id, detail: msg });
-        }
-      }
-      meta.kimiChannel = 'acp';
-      const kimiMcp: McpServer[] = [...acpMcpServers, ...registryAcpServers(mcpEntries, 'kimi')];
-      // ACP 通道真实注入 browser/computer MCP → 新会话追加一次性工具使用提示（contextSeed）。
-      this.seedMcpToolHint(meta, browserTools, computerTools, visionTools);
-      browserTools?.prewarm?.();
-      return new KimiAdapter({ ...kimiOpts, mcpServers: kimiMcp.length ? kimiMcp : undefined }, sink);
+      // kimi 只有一个通道：KAP（kimi web REST+WS，goal/steer/fork/真实 usage 全原生）。
+      // 原 ACP 兜底通道已废弃删除 —— 两条通道背后是两代引擎、会话存储不互通，
+      // 跨通道 resume 必丢上下文，且 ACP 的能力面是 KAP 的真子集。
+      // KAP 起不来 = 会话起不来：**显式抛错**（不再静默降级），由
+      // startRuntimeInner 的 catch 收尾成会话级 error，用户可见可自救。
+      await this.kapHost.ensure();
+      // KAP 通道无 MCP 接线面（REST /sessions schema 未验证）→ 降级记录。
+      browserTools?.logDegraded('kimi');
+      computerTools?.logDegraded('kimi');
+      visionTools?.logDegraded('kimi');
+      this.logRegistryDegraded('kimi', mcpEntries);
+      return new KimiKapAdapter({ ...kimiOpts, host: this.kapHost }, sink);
     }
     if (meta.engine === 'codex') {
       // 不加任何模型侧 `-c` 覆盖，codex 完全按用户 ~/.codex 配置/登录直连。
@@ -5805,8 +5898,10 @@ export class SessionManager {
     contextUsed: number | undefined,
     ts = Date.now(),
     engine?: LedgerEngineId,
+    /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量参数）。 */
+    byModel?: UsageModelSegment[],
   ): UsageRow {
-    return { ts, turnId, calls, input, output, cached, contextUsed, model, engine, questions: 0 };
+    return { ts, turnId, calls, input, output, cached, contextUsed, model, engine, questions: 0, ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}) };
   }
 
   /** 引擎事件中枢的兜底记账钩子（onEngineEvent 在 withSessionTurnId 之后调用 ——
@@ -5846,11 +5941,11 @@ export class SessionManager {
     const usable = u != null && u.approx !== true && (u.inputTokens ?? 0) + (u.outputTokens ?? 0) + (u.cachedInputTokens ?? 0) > 0;
     let row: UsageRow | null = null;
     if (usable && u) {
-      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine);
+      row = this.checkpointRow(inflight.turnId, event.resolvedModel || inflight.model, u.apiCalls || 1, u.inputTokens ?? 0, u.outputTokens ?? 0, u.cachedInputTokens ?? 0, u.contextUsed, Date.now(), inflight.engine, u.byModel);
     } else {
       const snap = s.adapter?.snapshotInFlightUsage?.();
       if (snap && snap.inputTokens + snap.outputTokens + snap.cachedInputTokens > 0) {
-        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine);
+        row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel);
       }
     }
     // row 为 null = 事件与快照皆无真数据 → 保留既有检查点行（它是最好数据），
@@ -5868,7 +5963,7 @@ export class SessionManager {
       if (!snap || snap.inputTokens + snap.outputTokens + snap.cachedInputTokens === 0) continue;
       const last = inflight.lastWritten;
       if (last && last.calls === snap.apiCalls && last.input === snap.inputTokens && last.output === snap.outputTokens && last.cached === snap.cachedInputTokens) continue;
-      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine);
+      const row = this.checkpointRow(inflight.turnId, inflight.model, snap.apiCalls || 1, snap.inputTokens, snap.outputTokens, snap.cachedInputTokens, snap.contextUsed, Date.now(), inflight.engine, snap.byModel);
       void this.usageCheckpointLedger.append(sessionId, inflight.engine, [row], { merge: true });
       inflight.lastWritten = { calls: snap.apiCalls, input: snap.inputTokens, output: snap.outputTokens, cached: snap.cachedInputTokens };
     }
@@ -5943,8 +6038,36 @@ export class SessionManager {
         // 已实报的窗口。
         if (event.current && event.current !== prevModel) this.syncContextWindowForModel(sessionId, event.current);
       } else if (event.type === 'usage.update') {
-        // 最近一次用量快照：切模型窗口同步的 used 基数（syncContextWindowForModel）。
-        this.lastUsageSnapshot.set(sessionId, { used: event.used, size: event.size });
+        // **窗口补齐**：引擎可能报不出窗口（claude 反向代理剥掉 result.modelUsage、
+        // dsh 的 contextMax 未就绪、压缩回灌时适配器只知 used）。size=0 沿下游走会
+        // 污染读数（chatStore 原样存 size，桌面环因此空窗）。本层是唯一知道窗口的
+        // 地方（`resolveModelContextWindow` / 切模型同步的那份），故分两路：
+        //   ① 引擎报了窗口 → 照用；
+        //   ② 没报但本会话已知窗口 → **改写事件**补齐（同上方 models.update 的
+        //      desiredModel 改写；改写后 forward 才带得出去）。
+        // 都拿不到窗口（本会话从未解析过）= 与旧行为一致地**整条不发**，只记下 used
+        // 并异步解析一次窗口 —— 解析到会经 syncContextWindowForModel 用 `cur.used`
+        // 补发一条带窗口的快照（即压缩后的 used 仍能到达 UI，只是晚一个来回）。
+        //
+        // 具体修复（2026-09-20 手机端实测）：claude 的压缩回灌是「压缩后占用的唯一
+        // 可信读数」，此前因 lastContextSize 恒 0 被适配器整条吞掉 → 压缩卡片已显示
+        // 释放、占用指示却停在压缩前的高位。
+        const knownUsage = this.lastUsageSnapshot.get(sessionId);
+        if (event.size <= 0 && knownUsage && knownUsage.size > 0) {
+          event = { ...event, size: knownUsage.size };
+          // 顺手把窗口补给适配器：适配器重建（engine-exited → 热重启）后自己的窗口
+          // 归零，而**这条路径不会再触发 syncContextWindowForModel**（它挂在「模型变化」
+          // 与「窗口完全未知」两处，此时快照已知）→ 不补就永远等不到窗口，
+          // 压缩卡片百分比会一直缺到下次切模型/引擎自报。幂等，代价可忽略。
+          this.sessions.get(sessionId)?.adapter?.setContextWindow?.(knownUsage.size);
+        }
+        if (event.size > 0) {
+          this.lastUsageSnapshot.set(sessionId, { used: event.used, size: event.size });
+        } else {
+          this.lastUsageSnapshot.set(sessionId, { used: event.used, size: 0 });
+          this.syncContextWindowForModel(sessionId, s.meta.modelId);
+          return; // 不把 size=0 的帧放进 renderer / 远端（旧行为即如此）
+        }
       } else if (event.type === 'thinking.update') {
         this.noteRuntimeSnap(sessionId, {
           thinking: { current: event.current, available: event.available, model: event.model },
@@ -6090,7 +6213,7 @@ export class SessionManager {
           for (const p of paths) {
             // omp 等引擎的内部 URL scheme（agent:// / pr:// / conflict:// …）
             // 不是磁盘文件，不进变更台账。
-            if (/^[a-z][a-z0-9+.-]*:\/\//i.test(p)) continue;
+            if (isVirtualPath(p)) continue;
             this.changes.noteEdit(s.meta.id, p, s.meta.cwd);
           }
         }
@@ -6122,6 +6245,10 @@ export class SessionManager {
           source: event.source,
           message: event.message,
           quotaExhausted: event.quotaExhausted,
+          // 语言无关的分类输入原样带下去（message 是本地化后的，正则表却只有
+          // 一套文本 → 不带上就会中英文判定相反，见 turnRetry 的注释）。
+          code: event.code,
+          transient: event.transient,
         });
         // 引擎/供应商侧错误全量留痕（UI 通知可能关闭或被错过）。
         log.warn('session', 'engine error event', {
@@ -6336,7 +6463,8 @@ export class SessionManager {
       // 仅在回合进行中且新工具启动时重置（completed 等尾部状态更新不重置）。
       if (
         this.turnOpen.has(sessionId) &&
-        (event.status === 'pending' || event.status === 'in_progress')
+        (event.status === 'pending' || event.status === 'in_progress') &&
+        event.toolKind !== 'compact'
       ) {
         const toolSnip = formatToolUpsert(event);
         if (toolSnip) {
@@ -6388,12 +6516,19 @@ export class SessionManager {
   transcript(sessionId: string): string {
     const final = (this.turnText.get(sessionId) ?? '').trim();
     const fallback = (this.turnFallback.get(sessionId) ?? '').trim();
-    if (!final) return fallback;
-    if (!fallback) return final;
+    // 引擎内部记账（omp 自动压缩的摘要器信封）与裸围栏碎片都不是本回合产物：
+    // 前者交接给赛马会让选手把「分析这段对话」的记账当方案读（实测 8118 字符），
+    // 后者是流式残片。判据与对话流过滤同源（@shared/mdFence）。
+    const usable = (s: string): string =>
+      s && !isEngineBookkeepingText(s) && !isFenceOnlyText(s) ? s : '';
+    const f = usable(final);
+    const b = usable(fallback);
+    if (!f) return b;
+    if (!b) return f;
     // 暂存段（工具前完整正文）比收尾段长 3 倍以上 → 收尾段只是一句
     // 工具后总结（"已完成。…"），真正产物在工具之前。
-    if (fallback.length > final.length * 3) return fallback;
-    return final;
+    if (b.length > f.length * 3) return b;
+    return f;
   }
 
   /** 会话实时运行摘要（优先内存 liveSnippets，回退到最近 assistant 文本消息）。 */
@@ -6404,7 +6539,9 @@ export class SessionManager {
       const msgs = this.getMessages(sessionId);
       for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i];
-        if (m && m.kind === 'text' && m.text.trim()) {
+        // 记账信封 / 围栏碎片都不是「助手正在说什么」—— 回退取它们会让
+        // 会话列表把引擎内部记账显示成实时活动（同 @shared/mdFence 判据）。
+        if (m && m.kind === 'text' && m.text.trim() && !isEngineBookkeepingText(m.text) && !isFenceOnlyText(m.text)) {
           const snip = formatLiveTextSnippet(m.text);
           if (snip) return snip;
         }

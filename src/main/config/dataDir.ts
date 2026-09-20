@@ -14,7 +14,7 @@
  */
 
 import { app, shell } from 'electron';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path';
 
@@ -22,7 +22,7 @@ import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } fro
 import { dirSize } from '../fs/dirSize';
 import { L } from '../i18n';
 import { log } from '../log/logger';
-import { writeJsonAtomicSync } from '../util/atomicFile';
+import { writeFileAtomicSync, writeJsonAtomicSync } from '../util/atomicFile';
 import { rebaseCronTasks, rebaseMessages, rebaseOutbox, rebaseRaces, rebaseSessionMetas } from './pathRebase';
 import { repairMigratedWorktrees } from '../worktree/WorktreeService';
 
@@ -433,9 +433,7 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
       if (!existsSync(file)) return;
       const r = fn(JSON.parse(readFileSync(file, 'utf8')) as unknown);
       if (!r.changed) return;
-      const tmp = `${file}.rebase-tmp`;
-      writeFileSync(tmp, JSON.stringify(r.value), 'utf8');
-      renameSync(tmp, file);
+      writeFileAtomicSync(file, JSON.stringify(r.value));
       count += 1;
     } catch (err) {
       log.warn('settings', 'path rebase file skipped', { file }, err);

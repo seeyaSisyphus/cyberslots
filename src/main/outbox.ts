@@ -5,12 +5,13 @@
  * 纯数据搬运，不做派发语义（派发仍在渲染层 turn.ended 自动补发）。
  */
 
-import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { app } from 'electron';
 
 import type { QueuedMessage } from '@shared/types';
 import { log } from './log/logger';
+import { writeJsonAtomicSync } from './util/atomicFile';
 
 /** 单会话队列条目上限 — 防异常堆积把 outbox.json 撑爆。 */
 const MAX_ITEMS_PER_SESSION = 200;
@@ -63,9 +64,7 @@ export function saveOutbox(outbox: Record<string, QueuedMessage[]>): void {
       if (Array.isArray(items) && items.length > 0) clean[sessionId] = items.slice(0, MAX_ITEMS_PER_SESSION);
     }
     const file = outboxFile();
-    const tmp = `${file}.tmp`;
-    writeFileSync(tmp, JSON.stringify(clean, null, 2), 'utf8');
-    renameSync(tmp, file);
+    writeJsonAtomicSync(file, clean);
   } catch (err) {
     log.error('outbox', 'save failed', { count: Object.keys(outbox).length }, err);
   }

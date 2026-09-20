@@ -6,21 +6,28 @@
  * 回退默认值，远程控制身份（hostId/secret/已配对设备）被重置，全端失联。
  *
  * 这里提供三件配套能力：
- *  1. writeFileAtomicSync —— 先写临时文件再 rename 覆盖：写中途失败旧文件原样保留；
+ *  1. writeFileAtomicSync / writeFileAtomic —— 先写临时文件再 rename 覆盖：写中途失败旧文件原样保留；
+ *     同步版供启动期与纯同步路径，异步版供 fs/promises 路径（同样带 Windows 占用退避）。
  *  2. retainCorruptCopy —— 解析失败的损坏文件留证（.corrupt-<时间戳>，保留最近 5 份），
  *     被截断的 JSON 往往 99% 内容还在，留证才能事后人工捞回身份/配置；
  *  3. reportPersistError —— 落盘失败（典型 ENOSPC）一等告警：注入通知器后按 10 分钟
  *     节流通知用户，避免 45 分钟 304 次错误无人知晓的重演。
  */
 
-import { copyFileSync, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, promises as fsp, readdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 
 import { log } from '../log/logger';
 
 /** Windows 下 tmp→目标 的原子 rename 偶发 EPERM/EACCES/EBUSY（杀软/索引器短暂
- *  占用目标文件），退避重试通常几十到几百毫秒自愈（与 SessionManager 同口径）。 */
+ *  占用目标文件），退避重试通常几十到几百毫秒自愈。 */
 const RENAME_RETRY_DELAYS_MS = [60, 180, 450, 1000];
+
+/** rename 是否值得退避重试：仅 Windows 的杀软/索引器占用类错误（其余错误立刻上报）。 */
+function isRetriableRenameError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
+}
 
 /** Node 主线程允许 Atomics.wait（浏览器主线程禁止）——同步退避的唯一安全手段。 */
 function sleepSync(ms: number): void {
@@ -37,9 +44,7 @@ export function writeFileAtomicSync(file: string, data: string): void {
         renameSync(tmp, file);
         return;
       } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        const retriable = process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
-        if (!retriable || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
+        if (!isRetriableRenameError(err) || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
         sleepSync(RENAME_RETRY_DELAYS_MS[attempt]!);
       }
     }
@@ -55,6 +60,39 @@ export function writeFileAtomicSync(file: string, data: string): void {
 
 export function writeJsonAtomicSync(file: string, value: unknown): void {
   writeFileAtomicSync(file, JSON.stringify(value, null, 2));
+}
+
+/** tmp → 目标的 rename 退避重试；调用方自持 tmp 生命周期（失败时 tmp 仍在，由调用方清理）。 */
+export async function renameWithRetry(from: string, to: string): Promise<void> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await fsp.rename(from, to);
+      return;
+    } catch (err) {
+      if (!isRetriableRenameError(err) || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
+      await new Promise<void>((resolve) => setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]!));
+    }
+  }
+}
+
+/** 异步原子写：与 sync 同口径（tmp → rename + Windows 占用退避），退避用 await 不阻塞事件循环。 */
+export async function writeFileAtomic(file: string, data: string): Promise<void> {
+  const tmp = `${file}.tmp`;
+  try {
+    await fsp.writeFile(tmp, data, 'utf8');
+    await renameWithRetry(tmp, file);
+  } catch (err) {
+    try {
+      await fsp.rm(tmp, { force: true });
+    } catch {
+      /* tmp 可能根本没建出来 */
+    }
+    throw err;
+  }
+}
+
+export async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
+  await writeFileAtomic(file, JSON.stringify(value, null, 2));
 }
 
 /** 损坏文件留证：复制为 <file>.corrupt-<yyyyMMdd-HHmmss>，同目录最多保留最近 5 份。 */

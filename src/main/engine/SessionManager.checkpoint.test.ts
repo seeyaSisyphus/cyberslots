@@ -17,7 +17,7 @@ import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
 import type { EngineEvent, EngineId, SessionMeta, UsageStatsQuery } from '@shared/types';
-import { estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
+import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { SessionManager } from './SessionManager';
 
 // vi.mock 工厂被提升到变量声明之前 —— 用 hoisted 容器让每个用例切换 tmp 目录。
@@ -483,5 +483,340 @@ describe('SessionManager 在途兜底记账', () => {
     expect(allStats.totals.requests).toBe(2);
     expect(allStats.totals.inputTokens).toBe(300);
     expect(allStats.byModel.map((m) => m.model).sort()).toEqual(['deepseek-v4-pro', 'gemini-3.8-flash'].sort());
+  });
+});
+
+/**
+ * `usage.update` 的**窗口补齐**回归锚点（2026-09-20 手机端实测事故）。
+ *
+ * 事故形态：claude 的压缩回灌是「压缩后占用的**唯一**可信读数」，但适配器可能
+ * **报不出窗口**（反向代理剥掉 `result.modelUsage`）→ 旧实现因 `size=0` 把整条更新
+ * 吞掉 → 压缩卡片已显示「释放 786k」、输入框里的上下文占用却停在压缩前的高位。
+ *
+ * 契约（本用例逐条钉住）：窗口已知 → **改写事件补齐 size 后照常下发**；
+ * 窗口完全未知 → **不下发** size=0 的帧（防污染 chatStore），改异步解析窗口。
+ */
+describe('usage.update 窗口补齐', () => {
+  type Tap = (batch: Array<{ sessionId: string; event: EngineEvent }>) => void;
+  const internals = (sm: SessionManager) =>
+    sm as unknown as {
+      onEngineEvent: (s: string, e: EngineEvent) => void;
+      flushBatch: () => void;
+    };
+
+  function harness(): { sm: SessionManager; seen: EngineEvent[] } {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    const seen: EngineEvent[] = [];
+    (sm as unknown as { setEngineEventTap: (cb: Tap) => void }).setEngineEventTap((batch) => {
+      for (const b of batch) seen.push(b.event);
+    });
+    return { sm, seen };
+  }
+
+  it('★ 引擎未知窗口时用本会话已知窗口补齐并照常下发（压缩后用量必须刷新）', () => {
+    const { sm, seen } = harness();
+    // 方法必须**带 this 调用**（解构会丢绑定）
+    const onEngineEvent = (e: EngineEvent): void => internals(sm).onEngineEvent('s1', e);
+    const flushBatch = (): void => internals(sm).flushBatch();
+    // ① 先来一条带窗口的正常帧 → 本会话窗口已知（1M）
+    onEngineEvent({ type: 'usage.update', used: 794_600, size: 1_000_000 });
+    flushBatch();
+    expect(seen.at(-1)).toMatchObject({ used: 794_600, size: 1_000_000 });
+    // ② 压缩回灌：适配器只知 used（size=0）→ 补齐后下发（旧实现此处整条丢失）
+    onEngineEvent({ type: 'usage.update', used: 11_900, size: 0 });
+    flushBatch();
+    expect(seen.at(-1)).toMatchObject({ type: 'usage.update', used: 11_900, size: 1_000_000 });
+  });
+
+  it('窗口完全未知时不下发 size=0 的帧（防污染 chatStore），只记 used', () => {
+    const { sm, seen } = harness();
+    // 方法必须**带 this 调用**（解构会丢绑定）
+    const onEngineEvent = (e: EngineEvent): void => internals(sm).onEngineEvent('s1', e);
+    const flushBatch = (): void => internals(sm).flushBatch();
+    onEngineEvent({ type: 'usage.update', used: 11_900, size: 0 });
+    flushBatch();
+    expect(seen.filter((e) => e.type === 'usage.update')).toHaveLength(0);
+    // used 仍被记下 —— 窗口解析到之后 syncContextWindowForModel 会用它补发一条
+    const snap = (sm as unknown as { lastUsageSnapshot: Map<string, { used: number; size: number }> }).lastUsageSnapshot.get('s1');
+    expect(snap).toEqual({ used: 11_900, size: 0 });
+  });
+
+  it('引擎报了窗口就照用（不被已知窗口覆盖）', () => {
+    const { sm, seen } = harness();
+    // 方法必须**带 this 调用**（解构会丢绑定）
+    const onEngineEvent = (e: EngineEvent): void => internals(sm).onEngineEvent('s1', e);
+    const flushBatch = (): void => internals(sm).flushBatch();
+    onEngineEvent({ type: 'usage.update', used: 794_600, size: 1_000_000 });
+    flushBatch();
+    onEngineEvent({ type: 'usage.update', used: 5_000, size: 200_000 });
+    flushBatch();
+    expect(seen.at(-1)).toMatchObject({ used: 5_000, size: 200_000 });
+  });
+});
+
+/**
+ * **按模型分账**在统计面的回归（2026-09-20/21 用户报障：子代理用的模型在
+ * 全局「总计」里查无此行）。适配器侧的锚点在
+ * `src/main/engine/claude/ClaudeAdapter.usageSplit.test.ts`（真机帧证据）；
+ * 这里钉的是**统计面**：renderer 侧写进 turn_end 的 `usage.byModel` 如何在
+ * 按模型聚合、按模型计费、回合行费用、检查点台账四条路径上被正确归集。
+ */
+describe('SessionManager 按模型分账归集', () => {
+  /** 写一个带 byModel 的 turn_end 回合（主 deepseek-chat + 子代理 deepseek-v4-pro）。 */
+  function writeTurn(sm: SessionManager, sessionId: string, usage: unknown): void {
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const ts = Date.now();
+    writeFileSync(
+      join(msgDir, `${sessionId}.json`),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 1, text: 'hi', createdAt: ts - 1_000 },
+        { kind: 'turn_end', id: 't1', turnId: 1, stopReason: 'end_turn', createdAt: ts, usage, modelId: 'deepseek-chat' },
+      ]),
+      'utf8',
+    );
+  }
+
+  it('★ 全局统计：子代理模型独立成行（token/请求数/费用各按自己的费率），总量 = 行总量', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    writeTurn(sm, 's1', {
+      inputTokens: 1200,
+      outputTokens: 130,
+      cachedInputTokens: 50,
+      apiCalls: 5,
+      byModel: [
+        { model: 'deepseek-chat', inputTokens: 900, outputTokens: 30, calls: 2 },
+        { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100, cachedInputTokens: 50, calls: 3 },
+      ],
+    });
+    const stats = statsOf(sm);
+    expect(stats.totals.inputTokens).toBe(1200);
+    expect(stats.totals.outputTokens).toBe(130);
+    expect(stats.totals.cachedTokens).toBe(50);
+    expect(stats.totals.requests).toBe(5);
+    const main = stats.byModel.find((m) => m.model === 'deepseek-chat')!;
+    const sub = stats.byModel.find((m) => m.model === 'deepseek-v4-pro')!;
+    expect(main).toMatchObject({ requests: 2, inputTokens: 900, outputTokens: 30, cachedTokens: 0 });
+    expect(sub).toMatchObject({ requests: 3, inputTokens: 300, outputTokens: 100, cachedTokens: 50 });
+    const entryChat = findPricing('deepseek-chat', pricingTable())!;
+    const entryPro = findPricing('deepseek-v4-pro', pricingTable())!;
+    const ts = (sm as unknown as { usageRowCache: Map<string, { rows: Array<{ ts: number }> }> }).usageRowCache.get('s1')!.rows[0]!.ts;
+    expect(main.costUsd).toBeCloseTo(estimateRowCostUsd(entryChat, ts, 900, 30, 0, 7.2), 12);
+    expect(sub.costUsd).toBeCloseTo(estimateRowCostUsd(entryPro, ts, 300, 100, 50, 7.2), 12);
+    expect(main.costUsd + sub.costUsd).toBeCloseTo(stats.totals.costUsd, 12);
+    // 每行挂自己命中的费率条目（悬浮详情）。
+    expect(main.pricing?.model).toBe(entryChat.model);
+    expect(sub.pricing?.model).toBe(entryPro.model);
+  });
+
+  it('★ 同模型的大小写变体（实测 `k3-256k[1m]` / `k3-256k[1M]`）读时归一合成一行，请求数不丢', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    writeTurn(sm, 's1', {
+      inputTokens: 77967,
+      outputTokens: 697,
+      apiCalls: 5,
+      byModel: [
+        { model: 'k3-256k[1m]', inputTokens: 39321, outputTokens: 171, cachedInputTokens: 25856, calls: 2 },
+        { model: 'k3-256k[1M]', inputTokens: 38646, outputTokens: 526, cachedInputTokens: 32512, calls: 3 },
+      ],
+    });
+    const stats = statsOf(sm);
+    const k3 = stats.byModel.filter((m) => m.model.startsWith('k3-256k'));
+    expect(k3).toHaveLength(1);
+    expect(k3[0]).toMatchObject({ model: 'k3-256k', requests: 5, inputTokens: 77967, outputTokens: 697, cachedTokens: 58368 });
+    expect(stats.totals.inputTokens).toBe(77967);
+  });
+
+  it('会话费用面板：byModel 逐模型拆行，合计 = 各段之和（子代理模型按自己的价）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    writeTurn(sm, 's1', {
+      inputTokens: 1200,
+      outputTokens: 130,
+      apiCalls: 5,
+      byModel: [
+        { model: 'deepseek-chat', inputTokens: 900, outputTokens: 30, calls: 2 },
+        { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100, calls: 3 },
+      ],
+    });
+    const cost = sm.sessionUsageCost('s1');
+    const models = cost.byModel.map((m) => m.model).sort();
+    expect(models).toEqual(['deepseek-chat', 'deepseek-v4-pro']);
+    expect(cost.byModel.reduce((a, m) => a + m.costUsd, 0)).toBeCloseTo(cost.costUsd, 12);
+  });
+
+  it('单回合费用：byModel 逐段各查费率后求和（主模型未命中费率也不影响子代理那段的呈现）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    const createdAt = Date.now();
+    const list = sm.turnUsageCosts('s1', [
+      {
+        messageId: 't1',
+        createdAt,
+        resolvedModel: 'deepseek-chat',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 130,
+          byModel: [
+            { model: 'deepseek-chat', inputTokens: 900, outputTokens: 30 },
+            { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100 },
+          ],
+        },
+      },
+      {
+        // 全部段都未命中费率 → 该行不返回（与旧行为一致）
+        messageId: 't2',
+        createdAt,
+        resolvedModel: 'no-such-model-xyz',
+        usage: { inputTokens: 10, outputTokens: 1 },
+      },
+    ]);
+    expect(list.map((x) => x.messageId)).toEqual(['t1']);
+    const entryChat = findPricing('deepseek-chat', pricingTable())!;
+    const entryPro = findPricing('deepseek-v4-pro', pricingTable())!;
+    // deepseek 是 CNY 原价条目 → 两段同币种，按原币求和（不折算）
+    expect(list[0]!.currency).toBe('cny');
+    expect(list[0]!.cost).toBeCloseTo(
+      estimateRowCost(entryChat, createdAt, 900, 30, 0) + estimateRowCost(entryPro, createdAt, 300, 100, 0),
+      12,
+    );
+  });
+
+  it('检查点台账：中断回合的分账随行落账（闪退兜底不丢模型归属）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude', stubAdapter({ value: null }));
+    track(sm, 's1', {
+      type: 'turn.ended',
+      turnId: 7,
+      stopReason: 'error',
+      usage: {
+        inputTokens: 1200,
+        outputTokens: 130,
+        apiCalls: 5,
+        byModel: [
+          { model: 'deepseek-chat', inputTokens: 900, outputTokens: 30, calls: 2 },
+          { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100, calls: 3 },
+        ],
+      },
+    } as never);
+    await flushLedger(sm);
+    const row = checkpointRows(sm, 's1').find((r) => r.turnId === 7)!;
+    expect(row.byModel).toEqual([
+      { model: 'deepseek-chat', inputTokens: 900, outputTokens: 30, calls: 2 },
+      { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100, calls: 3 },
+    ]);
+    // 统计侧照常按段归集（无消息文件，故意只走台账路径）
+    const stats = statsOf(sm);
+    expect(stats.byModel.find((m) => m.model === 'deepseek-v4-pro')).toMatchObject({ requests: 3, inputTokens: 300, outputTokens: 100 });
+    expect(stats.totals.inputTokens).toBe(1200);
+  });
+});
+
+/**
+ * 对抗评审 M1/M2/S1 回归（2026-09-21）。
+ *
+ * M1：`disposeAll` 的退出冲账是三个 `snapshotInFlightUsage` 调用点里唯一漏传
+ * `snap.byModel` 的，而检查点台账**同 turnId 覆盖式**写入 —— 优雅退出会把周期
+ * sweep 已落盘的带分账行整行冲掉，在途多模型回合（主线程 + 子代理）瞬间退化成
+ * 「整笔归主模型」。M2：`turnUsageCosts` 未走残差规则，codex 那种「只给具名子代理段」
+ * 的回合气泡会漏计主线程那部分（子代理模型未命中费率时整条气泡都不显示）。
+ * S1：纯 calls 零 token 的池条目被 `modelSegments` 丢成零值段后，请求数残差没机会补。
+ */
+describe('SessionManager 分账修复回归（评审 M1/M2/S1）', () => {
+  it('★ M1 退出冲账带上分账（否则覆盖掉 sweep 已落盘的带分账行）', async () => {
+    const sm = makeSM();
+    const byModel = [
+      { model: 'deepseek-chat', inputTokens: 900, outputTokens: 30, calls: 2 },
+      { model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100, calls: 3 },
+    ];
+    injectSession(sm, 's1', 'claude', stubAdapter({ value: { inputTokens: 1200, outputTokens: 130, cachedInputTokens: 0, apiCalls: 5, byModel } }));
+    track(sm, 's1', { type: 'turn.started', turnId: 41 });
+    await sm.disposeAll();
+    const row = checkpointRows(sm, 's1').find((r) => r.turnId === 41)!;
+    expect(row.byModel).toEqual(byModel);
+    // 落盘后统计侧照样能按段归集（无消息文件，只走台账路径）
+    const stats = statsOf(sm);
+    expect(stats.byModel.find((m) => m.model === 'deepseek-v4-pro')).toMatchObject({ requests: 3, inputTokens: 300, outputTokens: 100 });
+    expect(stats.totals.inputTokens).toBe(1200);
+  });
+
+  it('★ M2 单回合费用走残差规则：只给具名子代理段时，主线程那部分照样计价', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex');
+    const createdAt = Date.now();
+    // codex 形态：byModel 只有具名子代理那一段，主线程 token 在总量里但不在段里
+    const list = sm.turnUsageCosts('s1', [
+      {
+        messageId: 't1',
+        createdAt,
+        resolvedModel: 'deepseek-chat',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 130,
+          byModel: [{ model: 'deepseek-v4-pro', inputTokens: 300, outputTokens: 100 }],
+        },
+      },
+    ]);
+    expect(list.map((x) => x.messageId)).toEqual(['t1']);
+    const entryChat = findPricing('deepseek-chat', pricingTable())!;
+    const entryPro = findPricing('deepseek-v4-pro', pricingTable())!;
+    // 残差（900/30）归行模型 deepseek-chat，与具名段一起求和
+    expect(list[0]!.cost).toBeCloseTo(
+      estimateRowCost(entryChat, createdAt, 900, 30, 0) + estimateRowCost(entryPro, createdAt, 300, 100, 0),
+      12,
+    );
+  });
+
+  it('★ M2b 子代理段未命中费率时，主线程那段仍让气泡有费用（不整条消失）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'codex');
+    const createdAt = Date.now();
+    const list = sm.turnUsageCosts('s1', [
+      {
+        messageId: 't1',
+        createdAt,
+        resolvedModel: 'deepseek-chat',
+        usage: {
+          inputTokens: 1200,
+          outputTokens: 130,
+          byModel: [{ model: 'no-such-model-xyz', inputTokens: 300, outputTokens: 100 }],
+        },
+      },
+    ]);
+    expect(list).toHaveLength(1);
+    const entryChat = findPricing('deepseek-chat', pricingTable())!;
+    expect(list[0]!.cost).toBeCloseTo(estimateRowCost(entryChat, createdAt, 900, 30, 0), 12);
+  });
+
+  it('★ S1 请求数残差独立成立：有模型名但只报了调用数的段不再漏计', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    // 行级 3 次调用；具名段只有 token（无 calls）→ 残差段承接 3 次调用并归行模型
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const ts = Date.now();
+    writeFileSync(
+      join(msgDir, 's1.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 1, text: 'hi', createdAt: ts - 1000 },
+        {
+          kind: 'turn_end',
+          id: 't1',
+          turnId: 1,
+          stopReason: 'end_turn',
+          createdAt: ts,
+          modelId: 'deepseek-chat',
+          usage: { inputTokens: 100, outputTokens: 10, apiCalls: 3, byModel: [{ model: 'deepseek-v4-pro', inputTokens: 100, outputTokens: 10 }] },
+        },
+      ]),
+      'utf8',
+    );
+    const stats = statsOf(sm);
+    expect(stats.totals.requests).toBe(3);
+    // 按模型请求数之和 ≡ 总请求数（token 残差为 0，此前这段调用会永远漏在按模型表外）
+    expect(stats.byModel.reduce((a, m) => a + m.requests, 0)).toBe(3);
   });
 });
