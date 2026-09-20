@@ -15,6 +15,7 @@
   "scripts": {
     "dev": "chcp 65001>nul&& electron-vite dev --watch",
     "dev:frozen": "chcp 65001>nul&& set HMR_OFF=1&& electron-vite dev",
+    "prebuild": "npm run typecheck",
     "build": "electron-vite build",
     "build:mobile": "npm run build --prefix mobile",
     "deploy:lan": "node scripts/deploy-lan.mjs",
@@ -24,6 +25,7 @@
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false --incremental false && node scripts/hooks-guard.mjs && node scripts/check-reuse.mjs",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
     "test": "vitest run",
+    "scope:check": "node scripts/scope-guard.mjs",
     "phase0": "node scripts/phase0-verify.mjs",
     "pack:dir": "node scripts/dist.mjs --dir",
     "dist": "node scripts/dist.mjs",

@@ -54,6 +54,21 @@ const TITLE_MAX = 80;
 export const SUBAGENT_TRANSCRIPT_TEXT_MAX = 8 * 1024;
 
 /**
+ * 工具**入参** / **输出**的转录条目上限（字符）。
+ *
+ * 2026-09-21 收敛：这两个数此前在 claude / codex / KAP / opencode 四家各写一遍
+ * （`SUBAGENT_TRANSCRIPT_ARG_MAX` / `_OUTPUT_MAX`），而**四家的值完全相同** ——
+ * 也就是说共享件里那句「口径互不相同，故留给各适配器自己定」是**与代码不符**的
+ * （值一样、截断函数同为 `truncateMiddle`，差别只在传进去的正文是什么）。
+ * 同值同口径就该只有一份：改一处漏三处的风险不值得留。
+ *
+ * 与远端投影的下行节流上限（`settingsProjection.ts` 的 4096/1024/4096）**不是一套**：
+ * 那是「手机端 WS 下发」的降级刀口，比源上限更紧，属刻意的第二套口径。
+ */
+export const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
+export const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
+
+/**
  * 超长文本按「头 + … + 尾」截断：工具入参看头部最有用、工具输出结论在尾部，
  * 两头都留比单纯尾截更符合阅读预期（适配层落盘与远端投影共用同一口径）。
  */

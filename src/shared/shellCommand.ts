@@ -6,13 +6,15 @@
  * （子代理过程流条目的 input、工具明细）。适配器里洗一次，两个平台、后台任务
  * 公告（取的是卡 title）、会话导出/搜索一次全覆盖；渲染层不必各自再洗一遍。
  *
- * 只剥两类**包装噪声**（都不携带用户信息）：
+ * 只剥三类**包装噪声**（都不携带用户信息）：
+ *   0. shell 提示符标记：omp 的 ACP 卡标题 = `` `$ ${command}` `` —— 引擎自加的展示
+ *      糖（见 stripPromptMark），且不剥它会挡住下面两项；
  *   1. shell 解释器包装：`"…\pwsh.exe" -NoProfile -Command '<脚本>'`。codex 几乎
  *      每条命令都套（实测 70%）、omp 部分套（16%）—— 行标签被同一段绝对路径前缀
  *      吃满截断宽度，行与行看上去一模一样，无法分辨；
  *   2. 引擎自加的 `cd <会话cwd>; ` 前缀（omp 的 exec 包装）—— 同样占满截断宽度。
  *      **只在路径与会话 cwd 相同时剥**：模型自己写的 `cd /tmp && …` 是有意的换
- *      目录，必须原样保留。
+ *      目录，必须原样保留。路径等价含 MSYS 形态（`/d/foo` ≡ `D:\foo`，见 samePath）。
  *
  * 两个入口共用同一条剥壳流程，差别只在是否切首行：
  *   - `shellCommandLabel`（单行语义，用于子代理过程流行/明细行）：取脚本体首行；
@@ -26,6 +28,20 @@
 function isShellToken(token: string): boolean {
   const bare = token.replace(/^["']|["']$/g, '');
   return /(?:^|[\\/])(?:pwsh|powershell|cmd|bash|sh|zsh)(?:\.exe)?$/i.test(bare);
+}
+
+/**
+ * 剥掉开头的 **shell 提示符标记**：omp 的 ACP 卡标题就是 `` `$ ${command}` ``
+ * （acp-event-mapper.ts `buildToolStartText`），即「`$ ` + 模型实际写的命令」——
+ * 是引擎自加的展示糖，不含命令信息。留着有两个害处：① 每张卡都白占两个字符的
+ * 截断宽度；② 挡住后面的剥壳与 cd 前缀剥离（`$ cd /d/<cwd> && …` 因 `^cd` 锚不上
+ * 而**整条形同未清洗**，实测本机 155 张卡）。
+ *
+ * 只认 `$` + **空白**：`$HOME/bin/x`、`$(…)` 是合法命令，不能误剥；
+ * 纯 `$` 无空白同样原样保留（非空输入恒非空的不变量）。
+ */
+function stripPromptMark(command: string): string {
+  return command.replace(/^\$\s+/, '').trim() || command;
 }
 
 /** 解释器后面的开关 + 命令旗标（`-NoProfile -Command` / `-lc` / `/c` …）。 */
@@ -73,6 +89,25 @@ function samePath(a: string, b: string): boolean {
   const x = norm(a);
   const y = norm(b);
   if (x === y) return true;
+  // MSYS/Git-Bash 盘符形态等价：omp（Windows 上走 MSYS bash）与模型常写
+  // `cd /d/ai-agent/cyberslots`，而会话 cwd 是 `D:\ai-agent\cyberslots` —— 不做这层
+  // 等价，引擎自加的 cd 前缀就整条剥不掉（实测本机 4541 张卡）。**只在至少一侧本来就是
+  // 盘符路径时启用**：POSIX 下 `/d/foo` 是真实存在的「根目录下的 d 目录」，无条件当盘符
+  // 会误剥（同下方 `//srv` 守则的谨慎口径）。两侧都按小写比较 —— 该分支必然涉及
+  // Windows 路径，而 Windows 文件系统不区分大小写（`D:\AI-Agent` ≡ `d:/ai-agent`）。
+  // 已知残留（审核 S1，接受不修）：本函数拿不到平台信息，故 cwd 恰为 `/<字母>/…`
+  // 的 POSIX 会话里，命令写 `X:/…` 且字母与其余路径相同时会被判等价 —— 需要
+  // 「POSIX 主机 + 该形态 cwd + Windows 盘符命令」三者同时成立，不做非对称特判。
+  const asDrive = (s: string): string | undefined => {
+    // 只认「盘符 + 斜杠」两种写法：`D:foo`（盘符相对路径）语义不同，不参与比较。
+    const m = /^(?:([A-Za-z]):|\/([A-Za-z]))(?:\/(.*))?$/.exec(s);
+    return m ? `${(m[1] ?? m[2]!).toLowerCase()}:/${m[3] ?? ''}`.toLowerCase() : undefined;
+  };
+  if (/^[A-Za-z]:/.test(x) || /^[A-Za-z]:/.test(y)) {
+    const dx = asDrive(x);
+    const dy = asDrive(y);
+    if (dx !== undefined && dx === dy) return true;
+  }
   const winish = /[\\:]/.test(a) || /[\\:]/.test(b);
   return winish && x.toLowerCase() === y.toLowerCase();
 }
@@ -106,7 +141,7 @@ function unwrapShell(raw: string): string | undefined {
  * （只剥可能的 cd 前缀，不做首行截断）。
  */
 export function shellCommandLabel(command: string, opts: { cwd?: string } = {}): string {
-  const raw = command.trim();
+  const raw = stripPromptMark(command.trim());
   if (!raw) return raw;
   const body = unwrapShell(raw);
   if (body === undefined) return stripLeadingCd(raw, opts.cwd) || raw;
@@ -124,7 +159,7 @@ export function shellCommandLabel(command: string, opts: { cwd?: string } = {}):
  * 未包装命令原样返回（不剥壳、不切行），只做可能的 cd 前缀剥离。
  */
 export function shellCommandTitle(command: string, opts: { cwd?: string } = {}): string {
-  const raw = command.trim();
+  const raw = stripPromptMark(command.trim());
   if (!raw) return raw;
   const body = unwrapShell(raw);
   return stripLeadingCd(body ?? raw, opts.cwd) || body || raw; // 同 label：非空输入恒非空

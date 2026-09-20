@@ -1,7 +1,7 @@
 /**
  * appScrollbar 单测（共享真源 src/shared/appScrollbar.ts）：
- * 覆盖样式表形状（4px 纤细胶囊 / 透明轨道 / 无标准滚动条属性）、墨色白名单
- * 防注入、明度探测脚本的判定顺序（html → body → color-scheme），以及 file:
+ * 覆盖样式表形状（4px 纤细胶囊 / 画布色轨道 / 无标准滚动条属性）、墨色白名单
+ * 防注入、墨色与画布色两个探测脚本的判定顺序（html → body），以及 file:
  * 协议闸门。
  *
  * 契约要点：样式表只允许出现 ::-webkit-scrollbar 伪元素规则 —— 一旦带上
@@ -15,13 +15,21 @@ import {
   SCROLLBAR_INK_ON_DARK_BACKGROUND,
   SCROLLBAR_INK_ON_LIGHT_BACKGROUND,
   SCROLLBAR_INK_PROBE,
+  SCROLLBAR_TRACK_PROBE,
   appScrollbarCss,
   isLocalFileUrl,
   sanitizeScrollbarInk,
 } from './appScrollbar';
 
-/** 探测脚本是自执行表达式：交给 new Function 求值以便注入 DOM 桩。 */
-function runProbe(opts: { html?: string; body?: string; scheme?: string; prefersDark?: boolean }): string | null {
+interface ProbeEnv {
+  html?: string;
+  body?: string;
+  scheme?: string;
+  prefersDark?: boolean;
+}
+
+/** 探测脚本都是自执行表达式：交给 new Function 求值以便注入 DOM 桩。 */
+function runExpr(expr: string, opts: ProbeEnv): string | null {
   const styles: Record<string, { backgroundColor: string; colorScheme: string }> = {
     html: { backgroundColor: opts.html ?? 'rgba(0, 0, 0, 0)', colorScheme: opts.scheme ?? '' },
     body: { backgroundColor: opts.body ?? 'rgba(0, 0, 0, 0)', colorScheme: '' },
@@ -32,7 +40,7 @@ function runProbe(opts: { html?: string; body?: string; scheme?: string; prefers
   const readStyle = (el: unknown): { backgroundColor: string; colorScheme: string } =>
     el === docStub.documentElement ? styles.html! : styles.body!;
   const matchMedia = (): { matches: boolean } => ({ matches: opts.prefersDark === true });
-  const fn = new Function('document', 'getComputedStyle', 'matchMedia', 'return (' + SCROLLBAR_INK_PROBE + ');') as (
+  const fn = new Function('document', 'getComputedStyle', 'matchMedia', 'return (' + expr + ');') as (
     d: unknown,
     g: unknown,
     m: unknown,
@@ -40,15 +48,25 @@ function runProbe(opts: { html?: string; body?: string; scheme?: string; prefers
   return fn(docStub, readStyle, matchMedia);
 }
 
+/** 墨色探针：返回亮墨 / 暗墨 / null。 */
+function runProbe(opts: ProbeEnv): string | null {
+  return runExpr(SCROLLBAR_INK_PROBE, opts);
+}
+
+/** 画布色探针：返回 #rrggbb / null（滚动条轨道铺色用）。 */
+function runTrackProbe(opts: ProbeEnv): string | null {
+  return runExpr(SCROLLBAR_TRACK_PROBE, opts);
+}
+
 describe('appScrollbarCss — 应用滚动条样式表', () => {
   const css = appScrollbarCss();
 
-  it('形状与主程序一致：4px 纤细胶囊 + 透明轨道 + 无箭头按钮', () => {
+  it('形状与主程序一致：4px 纤细胶囊 + 轨道铺画布色（缺省透明）+ 无箭头按钮', () => {
     expect(css).toContain('::-webkit-scrollbar{width:4px;height:4px}');
-    expect(css).toContain('::-webkit-scrollbar-track{background:transparent}');
-    expect(css).toContain('::-webkit-scrollbar-track-piece{background:transparent}');
+    expect(css).toContain('::-webkit-scrollbar-track{background:var(--cs-scrollbar-track, transparent)}');
+    expect(css).toContain('::-webkit-scrollbar-track-piece{background:var(--cs-scrollbar-track, transparent)}');
     expect(css).toContain('::-webkit-scrollbar-button{display:none;width:0;height:0}');
-    expect(css).toContain('::-webkit-scrollbar-corner{background:transparent}');
+    expect(css).toContain('::-webkit-scrollbar-corner{background:var(--cs-scrollbar-track, transparent)}');
     expect(css).toContain('border-radius:9999px');
   });
 
@@ -121,6 +139,33 @@ describe('SCROLLBAR_INK_PROBE — 页面墨色探测', () => {
 
   it('无 DOM 环境返回 null（调用方回落 currentColor）', () => {
     const fn = new Function('return (' + SCROLLBAR_INK_PROBE + ');') as () => string | null;
+    let out: string | null = 'sentinel';
+    try {
+      out = fn();
+    } catch {
+      out = null;
+    }
+    expect(out).toBeNull();
+  });
+});
+
+describe('SCROLLBAR_TRACK_PROBE — 页面画布色探测（滚动条轨道铺色）', () => {
+  it('返回实测画布色：html 优先，透明时回落 body，alpha 不透明度不参与判定', () => {
+    expect(runTrackProbe({ html: 'rgb(17, 19, 21)' })).toBe('#111315');
+    expect(runTrackProbe({ html: 'rgba(0, 0, 0, 0)', body: 'rgb(255, 255, 255)' })).toBe('#ffffff');
+    expect(runTrackProbe({ body: 'rgba(17, 19, 21, 0.5)' })).toBe('#111315');
+    expect(runTrackProbe({ html: 'rgb(255, 255, 255)', body: 'rgb(0, 0, 0)' })).toBe('#ffffff');
+  });
+
+  it('无显式背景 / 非不透明 / 解析不了 → null（轨道保持透明，不猜色）', () => {
+    expect(runTrackProbe({})).toBeNull();
+    expect(runTrackProbe({ scheme: 'dark' })).toBeNull();
+    expect(runTrackProbe({ body: 'transparent' })).toBeNull();
+    expect(runTrackProbe({ body: 'color(display-p3 0.1 0.1 0.1)' })).toBeNull();
+  });
+
+  it('无 DOM 环境返回 null（调用方保持透明轨道）', () => {
+    const fn = new Function('return (' + SCROLLBAR_TRACK_PROBE + ');') as () => string | null;
     let out: string | null = 'sentinel';
     try {
       out = fn();

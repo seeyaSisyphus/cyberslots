@@ -16,6 +16,14 @@
  * 与主程序逐字一致。ink 取色策略：能实测背景色的通道（预览 runtime / 内置浏览器
  * 本地文件页）先探测页面画布明度 —— 暗底用亮墨、亮底用暗墨；探不到时回落到 CSS
  * 的 `currentColor`（页面正文色），保证滑块在任意页面上都不会整条隐形。
+ *
+ * 轨道 = `var(--cs-scrollbar-track, transparent)`：滚动条槽区是「宿主元素自己的
+ * 底色」唯一露出来的地方 —— 预览 iframe 的元素底色是白（桌面 FilePreview 的
+ * `bg-white`，用于让没写背景的作者文档保持浏览器同款白页），轨道透明时深色文档
+ * 右侧就会挂一条 4px 纯白竖条（用户实证：深色 report.html 预览右侧白滚动条）。
+ * 故 runtime 把实测到的**画布颜色**写进 `--cs-scrollbar-track`，轨道直接铺页面
+ * 底色：深色文档不再露白，浅色文档依旧浑然一体；探不到画布色（无显式背景 /
+ * 非不透明）时保持透明 —— 此时页面观感本就等于宿主底色，露出来也一致。
  */
 
 /** 亮底页面的墨色（同主程序 light 皮肤 `--ink`）。 */
@@ -49,8 +57,9 @@ export function appScrollbarCss(ink?: string | null): string {
   const color = sanitizeScrollbarInk(ink) ?? 'var(--cs-scrollbar-ink, currentColor)';
   const rules = [
     '::-webkit-scrollbar{width:4px;height:4px}',
-    '::-webkit-scrollbar-track{background:transparent}',
-    '::-webkit-scrollbar-track-piece{background:transparent}',
+    // 轨道铺实测画布色（见文件头「轨道」段），探不到时透明。
+    '::-webkit-scrollbar-track{background:var(--cs-scrollbar-track, transparent)}',
+    '::-webkit-scrollbar-track-piece{background:var(--cs-scrollbar-track, transparent)}',
     '::-webkit-scrollbar-button{display:none;width:0;height:0}',
   ];
   for (const [suffix, percent] of THUMB_STATES) {
@@ -61,7 +70,7 @@ export function appScrollbarCss(ink?: string | null): string {
         'border-radius:9999px;' + transition + '}',
     );
   }
-  rules.push('::-webkit-scrollbar-corner{background:transparent}');
+  rules.push('::-webkit-scrollbar-corner{background:var(--cs-scrollbar-track, transparent)}');
   return rules.join('');
 }
 
@@ -100,6 +109,31 @@ export const SCROLLBAR_INK_PROBE =
   'try{prefersDark=typeof matchMedia==="function"&&matchMedia("(prefers-color-scheme: dark)").matches;}catch(e){}' +
   'dark=scheme.indexOf("dark")>=0&&(scheme.indexOf("light")<0||prefersDark);}' +
   'return dark?"#cecdc3":"#37352f";' +
+  '}catch(e){return null;}})()';
+
+/**
+ * 页面画布颜色探测脚本：自执行表达式，返回 `#rrggbb` 或 null。
+ *
+ * 与 SCROLLBAR_INK_PROBE 同判定顺序（html → body；透明 / 解析不了按「没有」算），
+ * 但返回的是**实际颜色**而不是明暗结论 —— 供把滚动条轨道铺成页面底色：宿主元素
+ * 的底色（预览 iframe 的白底）只在槽区露出来，轨道一铺页面色，任何宿主底色都藏
+ * 得住。无显式背景 / 非不透明一律 null（调用方保持透明轨道）。
+ * 只读 DOM / getComputedStyle，不碰网络与宿主能力，任何异常返回 null。
+ */
+export const SCROLLBAR_TRACK_PROBE =
+  '(function(){try{' +
+  'var d=document;if(!d||typeof getComputedStyle!=="function")return null;' +
+  'var root=d.documentElement,body=d.body;' +
+  'function bg(el){try{return el?getComputedStyle(el).backgroundColor:null;}catch(e){return null;}}' +
+  'function parse(raw){' +
+  'var m=/^rgba?\\(([^)]+)\\)$/i.exec(String(raw||"").trim());if(!m)return null;' +
+  'var p=m[1].split(/[\\s,\\/]+/).filter(function(s){return s!=="";});if(p.length<3)return null;' +
+  'var r=parseFloat(p[0]),g=parseFloat(p[1]),b=parseFloat(p[2]),a=p.length>3?parseFloat(p[3]):1;' +
+  'if(isNaN(r)||isNaN(g)||isNaN(b)||isNaN(a))return null;return{r:r,g:g,b:b,a:a};}' +
+  'function hex(n){n=Math.max(0,Math.min(255,Math.round(n)));var s=n.toString(16);return s.length<2?"0"+s:s;}' +
+  'var base=parse(bg(root));if(!base||base.a===0)base=parse(bg(body));' +
+  'if(!base||base.a<=0)return null;' +
+  'return "#"+hex(base.r)+hex(base.g)+hex(base.b);' +
   '}catch(e){return null;}})()';
 
 /**

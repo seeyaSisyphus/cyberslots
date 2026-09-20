@@ -18,7 +18,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { buildStream, foldFinishedTurns, hasVisibleActivity, toolLabel } from './turnFold';
+import { agentMessageDetail, agentMessageView, buildStream, foldFinishedTurns, hasVisibleActivity, toolLabel } from './turnFold';
 
 /** 录制 golden：键 = 语料名，值 = 规范化输出序列（录制自抽取前桌面实现）。 */
 const GOLDEN: Record<string, TurnFoldGolden> = {
@@ -2768,6 +2768,113 @@ describe('turnFold 共享真源（录制 golden 对拍）', () => {
   });
 });
 
+  it('上下文压缩卡片（toolKind: compact 或 title 匹配）不折入 Worked for', () => {
+    const msgs: Array<Record<string, unknown>> = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '/compact', createdAt: 1000 },
+      {
+        kind: 'tool_call',
+        id: 'c1',
+        turnId: 1,
+        toolCallId: 'comp-1',
+        title: '已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k',
+        toolKind: 'compact',
+        status: 'completed',
+        createdAt: 1001,
+      },
+      { kind: 'turn_end', id: 'e1', turnId: 1, stopReason: 'background', durationMs: 100, createdAt: 1100 },
+    ];
+    const stream = buildStream(msgs as never);
+    const folded = foldFinishedTurns(stream, msgs as never);
+    // 压缩卡片保持独立的 msg 项，不包装进 worked
+    expect(folded.some((it) => it.type === 'worked')).toBe(false);
+    const compItem = folded.find((it) => it.type === 'msg' && it.msg.id === 'c1');
+    expect(compItem).toBeDefined();
+  });
 
 
 
+
+
+/**
+ * 代理间消息类工具（claude 的 `SendMessage` / `ListAgents`）的**人话化**回归。
+ *
+ * 事故面：这两条工具的结果是一行 JSON，旧口径下卡面只有工具原名 + 原始 JSON ——
+ * 用户读到「SendMessage {…}」既看不出对谁做了什么（唤醒已在跑的代理？还是派发新代理？），
+ * 也容易误当 Task/Agent 的**子代理派发卡**。
+ *
+ * 语料取自真实会话落盘（`%APPDATA%/CyberSlots/messages/<id>.json`，2026-09-21）：
+ * `{"success":true,"message":"Resuming agent a32c245","resumedAgentId":"a32c245ddeaa58fd4",
+ *   "pin":{"id":"a32c245ddeaa58fd4","name":"a32c245ddeaa58fd4","ref":"737d2d"}}`
+ */
+describe('代理间消息类工具人话化（SendMessage / ListAgents）', () => {
+  const sendMsg = (text: string | undefined) => ({ title: 'SendMessage', toolKind: 'other', toolName: 'SendMessage', content: text == null ? {} : { text } });
+  const REAL = '{"success":true,"message":"Resuming agent a32c245","resumedAgentId":"a32c245ddeaa58fd4","pin":{"id":"a32c245ddeaa58fd4","name":"a32c245ddeaa58fd4","ref":"737d2d"}}';
+
+  it('★ 真实结果：动词 = Resumed（不是 Delegated），对象 = CLI 的 6 位短引用', () => {
+    const label = toolLabel(sendMsg(REAL) as never);
+    expect(label.verb).toBe('Resumed');
+    expect(label.object).toBe('737d2d');
+  });
+
+  it('★ 明细人话化：引擎自报的那句话 + 「→ 全名 (短引用)」，不再吐原始 JSON', () => {
+    const detail = agentMessageDetail(sendMsg(REAL))!;
+    expect(detail).toBe('Resuming agent a32c245\n→ a32c245ddeaa58fd4 (737d2d)');
+    expect(detail).not.toContain('resumedAgentId');
+  });
+
+  it('非唤醒类（没有 resumedAgentId / message 不以 Resuming 开头）→ 动词 Messaged', () => {
+    const queued = '{"success":true,"message":"Message queued for delivery","pin":{"name":"worker-1","ref":"ab12cd"}}';
+    expect(toolLabel(sendMsg(queued) as never)).toEqual({ verb: 'Messaged', object: 'ab12cd' });
+    // 明细带全名 + 短引用（行对象位只有短引用，明细补全名，两者不重复）
+    expect(agentMessageDetail(sendMsg(queued))).toBe('Message queued for delivery\n→ worker-1 (ab12cd)');
+  });
+
+  it('失败结果：明细带引擎自报的 error，动词仍按语义（不因失败改成别的）', () => {
+    const failed = '{"success":false,"error":"agent not found"}';
+    expect(agentMessageDetail(sendMsg(failed))).toBe('agent not found');
+    expect(toolLabel(sendMsg(failed) as never).verb).toBe('Messaged');
+  });
+
+  it('引擎将来加字段：未被消费的顶层键以 k: v 尾巴兜住（不静默吞数据）', () => {
+    const extra = '{"success":true,"message":"ok","pin":{"ref":"zz9999"},"queuedAt":1789881378522}';
+    expect(agentMessageDetail(sendMsg(extra))).toBe('ok\n→ zz9999\nqueuedAt: 1789881378522');
+  });
+
+  it('ListAgents：动词 Listed + 代理数（数组长度）；明细保持原文不动（结果形状无实测样本）', () => {
+    const list = '[{"name":"a","ref":"aa0001"},{"name":"b","ref":"bb0002"}]';
+    const label = toolLabel({ title: 'ListAgents', toolKind: 'other', toolName: 'ListAgents', content: { text: list } } as never);
+    expect(label).toEqual({ verb: 'Listed', object: 'agents (2)' });
+    // 明细不猜格式：返回 undefined，调用方回退原始文本
+    expect(agentMessageDetail({ toolName: 'ListAgents', content: { text: list } })).toBeUndefined();
+  });
+
+  it('解析不出 JSON（空 / 非 JSON / 半截）：只给动词、不带对象与明细（不编数据也不吞原文）', () => {
+    // 在途 / 结果异常时的行标签：读作 Messaged 而不是工具原名，但对象与明细都留空
+    for (const text of [undefined, '', 'plain text result', '{"success":true']) {
+      expect(agentMessageView(sendMsg(text))).toEqual({ verb: 'Messaged' });
+      expect(agentMessageDetail(sendMsg(text))).toBeUndefined(); // 调用方回退原文
+    }
+    expect(toolLabel(sendMsg('plain text result') as never)).toEqual({ verb: 'Messaged', object: undefined });
+  });
+
+  it('手机端承载字段（投影后结果正文在 `detail`）同样认', () => {
+    const mobile = { title: 'SendMessage', toolKind: 'other', toolName: 'SendMessage', detail: REAL };
+    expect(toolLabel(mobile as never)).toEqual({ verb: 'Resumed', object: '737d2d' });
+    expect(agentMessageDetail(mobile)).toContain('Resuming agent a32c245');
+  });
+
+  it('★ 与 Task/Agent 的子代理派发卡刻意区分：派发仍读 Delegated，递消息读 Messaged/Resumed', () => {
+    // 这条是需求原文的落点：SendMessage **不是**派发新代理，行标签不许读成 Delegated。
+    expect(toolLabel({ title: 'Task', toolKind: 'task', toolName: 'Task', content: { progress: {} } } as never).verb).toBe('Delegated');
+    expect(toolLabel({ title: 'Agent', toolKind: 'task', toolName: 'Agent', content: { progress: {} } } as never).verb).toBe('Delegated');
+    expect(toolLabel(sendMsg(REAL) as never).verb).toBe('Resumed');
+    expect(toolLabel(sendMsg('{"success":true,"message":"hi"}') as never).verb).toBe('Messaged');
+  });
+
+  it('其它引擎 / 其它工具完全不受影响（回归护栏）', () => {
+    expect(agentMessageView({ toolName: 'Bash', content: { text: '{"success":true}' } })).toBeUndefined();
+    expect(agentMessageView({ toolName: undefined })).toBeUndefined();
+    // 同名但非代理消息语义（别的引擎自造）→ 解析不出就回落，不会误改动词
+    expect(toolLabel({ title: 'Read', toolKind: 'read', toolName: 'read', locations: ['a/b.ts'] } as never)).toEqual({ verb: 'Read', object: 'b.ts' });
+  });
+});

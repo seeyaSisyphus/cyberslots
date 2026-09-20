@@ -105,6 +105,12 @@ export const zh = {
   pendingMergeOnly: "仅看待合流",
   statusRunning: "运行中",
   statusBgRunning: "后台运行中",
+  // 后台任务完成公告（会话流左对齐小字；同轮多条在 1.2s 窗口内合并成一条）。
+  // 手机端按本地 locale 用同一组键渲染（notice 结构化，见 shared/types.ts）。
+  bgNoticeDone: "后台任务已完成：{name}，结果将在本轮结束后自动接续。",
+  bgNoticeDoneUnnamed: "后台任务已完成，结果将在本轮结束后自动接续。",
+  bgNoticeDoneMany: "后台任务已完成：{names}（共 {count} 个），结果将在本轮结束后自动接续。",
+  bgNoticeDoneManyUnnamed: "{count} 个后台任务已完成，结果将在本轮结束后自动接续。",
   statusDone: "已完成",
   statusAwaiting: "等待操作",
   statusError: "出错",
@@ -312,6 +318,13 @@ export const en: Record<keyof typeof zh, string> = {
   pendingMergeOnly: "Pending merge only",
   statusRunning: "Running",
   statusBgRunning: "In background",
+  // Background-task completion notice (quiet left-aligned line in the transcript;
+  // several in one turn are coalesced into one within a 1.2s window). Mobile renders
+  // the same keys in its own locale from the structured `notice` (shared/types.ts).
+  bgNoticeDone: "Background task finished: {name}; its result will continue in a follow-up turn.",
+  bgNoticeDoneUnnamed: "Background task finished; its result will continue in a follow-up turn.",
+  bgNoticeDoneMany: "Background tasks finished: {names} ({count} total); their results will continue in a follow-up turn.",
+  bgNoticeDoneManyUnnamed: "{count} background tasks finished; their results will continue in a follow-up turn.",
   statusDone: "Done",
   statusAwaiting: "Needs action",
   statusError: "Error",

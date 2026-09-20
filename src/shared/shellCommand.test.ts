@@ -114,6 +114,52 @@ describe('路径比较保留开头 //（s1 回归）', () => {
   });
 });
 
+describe('shell 提示符标记 `$ ` 与 MSYS 盘符形态（omp 实测残留）', () => {
+  it('omp 标题 `$ cd /d/<cwd> && …` → 标记与 cd 前缀都剥掉（用户实测截图的那两条）', () => {
+    expect(shellCommandTitle('$ cd /d/ai-agent/cyberslots && npx vitest run src/shared/compaction.test.ts 2>&1 | tail -25', { cwd: CWD })).toBe(
+      'npx vitest run src/shared/compaction.test.ts 2>&1 | tail -25',
+    );
+    // 单发 node -e（多行脚本）同样只剥前缀、保留脚本全文。
+    const multi = '$ cd /d/ai-agent/cyberslots && node -e "\nconst fs = require(\'fs\');\n"';
+    const title = shellCommandTitle(multi, { cwd: CWD });
+    expect(title.startsWith('node -e "')).toBe(true);
+    expect(title).toContain("require('fs')");
+  });
+
+  it('`$ <命令>`（无 cd）→ 只剥提示符标记，命令本体不动', () => {
+    expect(shellCommandTitle('$ git log -n 5 --oneline', { cwd: CWD })).toBe('git log -n 5 --oneline');
+    expect(shellCommandLabel('$ rg -n "compact" src', { cwd: CWD })).toBe('rg -n "compact" src');
+  });
+
+  it('`$` 后无空白的合法命令不误剥（$HOME 展开 / 子壳）', () => {
+    for (const c of ['$HOME/bin/run --flag', '$(pwd)/script.sh', '$']) {
+      expect(shellCommandTitle(c, { cwd: CWD })).toBe(c);
+      expect(shellCommandLabel(c, { cwd: CWD })).toBe(c);
+    }
+  });
+
+  it('MSYS 形态独立生效：无提示符的 `cd /d/<cwd> && …` 也剥', () => {
+    expect(shellCommandLabel('cd /d/ai-agent/cyberslots && pnpm test', { cwd: CWD })).toBe('pnpm test');
+    expect(shellCommandLabel('cd "/d/ai-agent/cyberslots" && pnpm test', { cwd: CWD })).toBe('pnpm test');
+    // Windows 路径不区分大小写：盘符与路径段大小写都算等价。
+    expect(shellCommandLabel('cd /D/AI-Agent/CyberSlots && pnpm test', { cwd: 'D:\\ai-agent\\cyberslots' })).toBe('pnpm test');
+    expect(shellCommandLabel('cd "d:/ai-agent/cyberslots" && pnpm test', { cwd: 'D:\\ai-agent\\cyberslots' })).toBe('pnpm test');
+  });
+
+  it('不同盘符 / 不同目录不剥（换目录是命令语义）', () => {
+    expect(shellCommandLabel('cd /e/ai-agent/cyberslots && pnpm test', { cwd: CWD })).toBe('cd /e/ai-agent/cyberslots && pnpm test');
+    expect(shellCommandLabel('cd /d/other-project && pnpm test', { cwd: CWD })).toBe('cd /d/other-project && pnpm test');
+    // POSIX 下 `/d/foo` 是真实存在的「根目录下的 d 目录」—— 另一侧不是盘符路径时
+    // 绝不启用盘符等价（同 `//srv` 守则的谨慎口径）。
+    expect(shellCommandLabel('cd /d/ai-agent/cyberslots && pnpm test', { cwd: '/d/ai-agent/cyberslots' })).toBe('pnpm test');
+    expect(shellCommandLabel('cd /d/ai-agent/cyberslots && pnpm test', { cwd: '/srv/share' })).toBe('cd /d/ai-agent/cyberslots && pnpm test');
+  });
+
+  it('提示符标记不挡解释器包装识别：`$ "…\\pwsh.exe" -Command "cd <cwd>; …"` 一并剥', () => {
+    expect(shellCommandTitle(`$ ${PWSh} -Command "cd ${CWD}; findstr /s /n foo src"`, { cwd: CWD })).toBe('findstr /s /n foo src');
+  });
+});
+
 describe('shellCommandTitle：主时间线标题不丢信息', () => {
   it('单行命令 → 清洗后的标签（完整内容，无信息损失）', () => {
     expect(shellCommandTitle(`${PWSh} -Command 'rg -n "compact" src'`, { cwd: CWD })).toBe('rg -n "compact" src');

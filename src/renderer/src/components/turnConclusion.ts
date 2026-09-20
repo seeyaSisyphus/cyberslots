@@ -1,5 +1,5 @@
 import type { UnifiedMessage } from '@shared/types';
-import { isFenceOnlyText } from '@shared/mdFence';
+import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 
 type TextMessage = Extract<UnifiedMessage, { kind: 'text' }>;
 type TurnEndMessage = Extract<UnifiedMessage, { kind: 'turn_end' }>;
@@ -15,9 +15,15 @@ function isRenderedProcessMessage(message: UnifiedMessage): boolean {
   return !(message.toolName ?? '').toLowerCase().includes('todo');
 }
 
-/** 可见结论正文：只收非计划文档、非空、非裸围栏碎片的 text 段。 */
+/** 可见结论正文：只收非计划文档、非空、非裸围栏碎片、非引擎内部记账的 text 段。 */
 function isVisibleConclusionText(message: UnifiedMessage): message is TextMessage {
-  return message.kind === 'text' && !message.planDoc && !!message.text.trim() && !isFenceOnlyText(message.text);
+  return (
+    message.kind === 'text' &&
+    !message.planDoc &&
+    !!message.text.trim() &&
+    !isFenceOnlyText(message.text) &&
+    !isEngineBookkeepingText(message.text)
+  );
 }
 
 /**

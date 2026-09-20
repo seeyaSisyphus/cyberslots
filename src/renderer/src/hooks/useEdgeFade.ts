@@ -42,14 +42,17 @@ export function useEdgeFade<T extends HTMLElement = HTMLElement>(
     };
     update();
     el.addEventListener('scroll', update, { passive: true });
-    const ro = new ResizeObserver(update);
-    ro.observe(el);
+    // ResizeObserver 缺失（jsdom 等）时只保留 scroll/内容变更两条刷新路径 —— 与
+    // Tip / HtmlPreviewZoom 同一守卫口径：缺观察器只丢"容器尺寸变化"这一条触发，
+    // 渐隐本身是纯装饰，不该因此把整个组件打崩。
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(update) : null;
+    ro?.observe(el);
     // 内容动态增减（tab 增删、列表行加载）不触发 scroll/resize 时也要刷新。
     const mo = new MutationObserver(update);
     mo.observe(el, { childList: true, subtree: true });
     return () => {
       el.removeEventListener('scroll', update);
-      ro.disconnect();
+      ro?.disconnect();
       mo.disconnect();
     };
   }, [axis, tolerance]);

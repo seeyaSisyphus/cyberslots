@@ -22,7 +22,8 @@
  * 收尾）为手机端专有，留在 mobile/src/components/turnFold.ts。
  */
 
-import { isFenceOnlyText } from './mdFence';
+import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import { isCompactionTitle } from './compaction';
 
 /** 折叠流构建所需的最小消息结构（UnifiedMessage / RemoteMessage 共有字段子集）。 */
 export interface StreamMsg {
@@ -43,12 +44,13 @@ export interface StreamMsg {
   createdAt?: number;
 }
 
-/** 工具调用所需的最小结构：locations / title / toolKind，diff 路径两形态皆容。 */
+/** 工具调用所需的最小结构：locations / title / toolKind，diff 路径两形态皆容。
+ *  `content.text` = 引擎回的结果正文（代理消息类的行标签要从它里面读字段）。 */
 export interface ToolCallView extends StreamMsg {
   title: string;
   toolKind: string;
   locations?: string[];
-  content?: { diff?: { path: string; oldText?: string; newText?: string } };
+  content?: { text?: string; diff?: { path: string; oldText?: string; newText?: string } };
   diff?: { path: string; oldText?: string; newText?: string };
 }
 
@@ -97,6 +99,9 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
     if (m.kind === 'text' && !m.streaming && !m.planDoc && !(m.text ?? '').trim()) continue;
     // 裸 ``` / ~~~ 围栏碎片：不是真实代码块，也会切断工具分组。
     if (m.kind === 'text' && !m.planDoc && isFenceOnlyText(m.text ?? '')) continue;
+    // 引擎内部记账（omp 自动压缩的 <analysis>/<summary> 摘要器信封）：不是助手
+    // 对用户的回复，落进对话流就是助手在长篇复述内部记账（实测 8118 字符）。
+    if (m.kind === 'text' && !m.planDoc && isEngineBookkeepingText(m.text ?? '')) continue;
     // 已作答的授权/提问不留痕——授权结果不展示（只在进行中给一行知情提示）。
     if (m.kind === 'permission' && m.answeredOptionId !== undefined) continue;
     // todowrite/todoread 工具行不渲染 —— 内容已由内联 To-dos 卡片呈现。
@@ -132,8 +137,12 @@ export function buildStream<T extends StreamMsg>(messages: T[]): Array<StreamIte
   return items;
 }
 
-/** 过程块判定（思考 / 独立工具 / 工具组）— trailing text 分界用。 */
+/** 过程块判定（思考 / 独立工具 / 工具组）— trailing text 分界用。
+ *  压缩上下文卡片是系统级维护卡片，不作过程块处理。 */
 function isProcessItem(it: StreamItemOf<AnyMsg>): boolean {
+  if (it.type === 'msg' && it.msg.kind === 'tool_call' && (it.msg.toolKind === 'compact' || ('title' in it.msg && isCompactionTitle(it.msg.title)))) {
+    return false;
+  }
   return it.type === 'tools' || (it.type === 'msg' && (it.msg.kind === 'thinking' || it.msg.kind === 'tool_call'));
 }
 
@@ -204,6 +213,8 @@ export function foldFinishedTurns<T extends StreamMsg>(
     // 仍在跑的子代理卡（claude 异步 Agent 跨回合执行是常态）不折叠 —— 折进
     // 「Worked for」会把卡内实时进度行藏起来，用户看不到它还在干活。
     if (m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) return false;
+    // 压缩上下文卡片（CompactionCard）是系统级维护卡片，不折入 Worked for，保持常驻可见。
+    if (m.kind === 'tool_call' && (m.toolKind === 'compact' || ('title' in m && isCompactionTitle(m.title)))) return false;
     if (m.kind === 'thinking' || m.kind === 'tool_call') return true;
     // 中间陈述 text（在末个过程块之前）收进折叠；trailing / planDoc 保持可见。
     // 关键修正：仅当存在真正的 trailing text（最后一个 text 段位于最后一个
@@ -291,6 +302,11 @@ const TOOL_VERBS: Array<[RegExp, string]> = [
 
 /** 动词位 + 对象位（文件类提取纯文件名，防止全路径撑爆排版）。 */
 export function toolLabel(msg: ToolCallView): { verb: string; object?: string } {
+  // 代理间消息类（SendMessage / ListAgents）的行标签由它们的**结果字段**决定
+  // （动词区分「唤醒已在跑的代理」与「发消息」，对象取 CLI 自报的短引用）——
+  // 走通用动词表只会得到 'Messaged' + 工具原名当对象，读不出对谁做了什么。
+  const agentMsg = agentMessageView(msg);
+  if (agentMsg) return { verb: agentMsg.verb, object: agentMsg.object };
   const name = (msg.toolName ?? '').toLowerCase();
   const rawTarget = msg.locations?.[0] ?? msg.diff?.path ?? msg.content?.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify|read)\s+/i, '').trim();
   const cleanFile = rawTarget.split(/[\\/]/).pop() || rawTarget;
@@ -315,4 +331,125 @@ export function toolLabel(msg: ToolCallView): { verb: string; object?: string } 
       return { verb: msg.title };
     }
   }
+}
+
+// ------------------------------------------- 代理间消息类工具（claude 专属工具名）
+
+/**
+ * 代理间消息类工具（claude CLI 内建的 `SendMessage` / `ListAgents`）的**人话化** ——
+ * 双端唯一实现：行标签（`toolLabel`）与明细正文（`agentMessageDetail`）都从这里出。
+ *
+ * 为什么需要：这两条工具的结果是**一行 JSON**。实测一条 SendMessage（2026-09-21，
+ * 真实会话落盘 `messages/<id>.json`）：
+ *   `{"success":true,"message":"Resuming agent a32c245",
+ *     "resumedAgentId":"a32c245ddeaa58fd4","pin":{"id":"a32c245ddeaa58fd4",
+ *     "name":"a32c245ddeaa58fd4","ref":"737d2d"}}`
+ * 旧口径下卡面只有工具原名 + 原始 JSON，用户读到的是「SendMessage {…gibberish…}」：
+ * 既看不出**对谁**做了**什么**（唤醒一个已在跑的代理，还是派发新代理？），
+ * 也容易把它误当 Task/Agent 的**子代理派发卡** —— 它其实是给**已存在**的代理递消息。
+ *
+ * 口径（全部取自引擎自报字段，不臆造）：
+ *   · 动词：结果带 `resumedAgentId`（或 message 以 `Resuming` 开头）→ `Resumed`；
+ *     否则 `Messaged`；`ListAgents` → `Listed`。与其余工具动词同为英文过去式；
+ *   · 对象：**短引用优先** —— `pin.ref`（CLI 自己的 6 位别名）→ `pin.name` →
+ *     `resumedAgentId`。完整 uuid 会撑爆细行，故 ref 在场就用 ref；
+ *   · 明细：引擎自报的 `message`（或 `error`）一行 + `→ 名称 (ref)` 一行；其余顶层
+ *     字段按 `k: v` 尾巴兜住（引擎将来加字段也不会被静默吞掉）。
+ *
+ * **结果缺席或解析不出时只给动词**（行读作「Messaged」，明细交调用方回退原始文本）——
+ * 没数据就不编对象与明细，与「有值才建键」同一纪律。`ListAgents` 的结果形状
+ * **尚无实测样本**，故只给行标签（能从数组长度读出代理数时才带数量），明细保持原文不动。
+ *
+ * 引擎归属：这两个工具名只出现在 claude（CLI 内建 agent-team 工具），其它引擎没有
+ * 对应物；匹配按**工具名**，不认识的名字自然落到既有兜底路径，无需逐引擎登记。
+ */
+export interface AgentMessageView {
+  /** 行动词（英文过去式，与 `TOOL_VERBS` 同风格）。 */
+  verb: string;
+  /** 行对象（短引用优先；取不到则不带对象位）。 */
+  object?: string;
+  /** 明细正文（人话化）；`undefined` = 解析不出来，调用方回退原始文本。 */
+  detail?: string;
+}
+
+/** 认成「代理间消息」的工具名（小写；claude 专属）。 */
+const AGENT_MESSAGE_TOOLS = new Set(['sendmessage', 'listagents']);
+/** 已被明细消费的顶层键（不再重复出现在 `k: v` 尾巴里）。 */
+const AGENT_MESSAGE_CONSUMED = new Set(['success', 'message', 'error', 'resumedAgentId', 'pin']);
+
+function asRecord(v: unknown): Record<string, unknown> | undefined {
+  return v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : undefined;
+}
+
+function trimmedString(v: unknown): string | undefined {
+  return typeof v === 'string' && v.trim() ? v.trim() : undefined;
+}
+
+/** 解析结果文本为 JSON（对象 / 数组皆可）；非 JSON 或解析失败 → `undefined`。 */
+function parseResultJson(text: string | undefined): unknown {
+  const s = (text ?? '').trim();
+  if (!s.startsWith('{') && !s.startsWith('[')) return undefined;
+  try {
+    return JSON.parse(s) as unknown;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 短引用：`pin.ref` → `pin.name` → `resumedAgentId` → `pin.id`（取到第一个有值的）。 */
+function agentMessageRef(rec: Record<string, unknown> | undefined): string | undefined {
+  const pin = asRecord(rec?.pin);
+  return trimmedString(pin?.ref) ?? trimmedString(pin?.name) ?? trimmedString(rec?.resumedAgentId) ?? trimmedString(pin?.id);
+}
+
+/** 值 → 明细尾巴里的一行（对象 / 数组压成单行 JSON，长值截断）。 */
+function compactValue(v: unknown): string {
+  const s = typeof v === 'string' ? v : JSON.stringify(v);
+  const one = (s ?? '').replace(/\s+/g, ' ').trim();
+  return one.length > 200 ? `${one.slice(0, 200)}…` : one;
+}
+
+/**
+ * 代理间消息工具 → 行标签 + 人话明细；非该类工具返回 `undefined`。
+ *
+ * 结果正文的**承载字段两端不同**：桌面消息保留 `content.text`，手机端投影时把它
+ * 压平成了 `detail`（见 `remote/protocol.ts` 的 tool_call 视图）。此处两者都认 ——
+ * 双端共用这一份实现，谁也不必在自己的投影里再抄一遍解析。
+ */
+export function agentMessageView(call: { toolName?: string; content?: { text?: string }; detail?: string }): AgentMessageView | undefined {
+  const name = (call.toolName ?? '').toLowerCase();
+  if (!AGENT_MESSAGE_TOOLS.has(name)) return undefined;
+  const parsed = parseResultJson(call.content?.text ?? call.detail);
+  if (name === 'listagents') {
+    const rec = asRecord(parsed);
+    const list = Array.isArray(parsed) ? parsed : rec?.agents;
+    const count = Array.isArray(list) ? list.length : undefined;
+    // 明细保持原文：该结果形状没有实测样本，不猜格式（见上方注释）。
+    return { verb: 'Listed', object: count != null ? `agents (${count})` : 'agents' };
+  }
+  const rec = asRecord(parsed);
+  // 结果还没到（在途）或解析不出：**动词仍按工具名给**（行读作「Messaged」总比
+  // 「SendMessage」好读，且这不是编数据 —— 动词来自工具语义），但不带对象与明细
+  // （明细由调用方回退原文，绝不吞引擎输出）。
+  if (!rec) return { verb: 'Messaged' };
+  const line = trimmedString(rec.message) ?? trimmedString(rec.error);
+  const resumed = !!trimmedString(rec.resumedAgentId) || /^resuming\b/i.test(line ?? '');
+  const ref = agentMessageRef(rec);
+  const lines: string[] = [];
+  if (line) lines.push(line);
+  if (ref) {
+    const pin = asRecord(rec.pin);
+    const full = trimmedString(pin?.name);
+    lines.push(full && full !== ref ? `→ ${full} (${ref})` : `→ ${ref}`);
+  }
+  for (const [k, v] of Object.entries(rec)) {
+    if (AGENT_MESSAGE_CONSUMED.has(k) || v == null) continue;
+    lines.push(`${k}: ${compactValue(v)}`);
+  }
+  return { verb: resumed ? 'Resumed' : 'Messaged', object: ref, detail: lines.length ? lines.join('\n') : undefined };
+}
+
+/** 明细正文（双端 `ToolLine` 的展开区用）：人话化结果，`undefined` = 回退原始文本。 */
+export function agentMessageDetail(call: { toolName?: string; content?: { text?: string }; detail?: string }): string | undefined {
+  return agentMessageView(call)?.detail;
 }

@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { hasUnclosedFence, isFenceOnlyText } from './mdFence';
+import { hasUnclosedFence, isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
 
 describe('hasUnclosedFence', () => {
   it('已平衡文本 → false', () => {
@@ -155,5 +155,56 @@ describe('isFenceOnlyText 边界（迁移补充）', () => {
 
   it('超大输入（2 万行围栏碎片）→ true', () => {
     expect(isFenceOnlyText(Array.from({ length: 20000 }, () => '```').join('\n'))).toBe(true);
+  });
+
+  // 实测事故（2026-09-19 手机端截图）：omp 回合末尾单出一个 `` ` `` 文本段，
+  // 因不足 3 字符逃过旧判据，作为该回合 trailing text 渲染成悬浮小点挂在
+  // 「Worked for」分隔线下。不足围栏长度的纯刻度残片同样没有可读内容。
+  it('单/双刻度残片 → true（不足围栏长度的裸 ` / ~ 行）', () => {
+    expect(isFenceOnlyText('`')).toBe(true);
+    expect(isFenceOnlyText('``')).toBe(true);
+    expect(isFenceOnlyText('~')).toBe(true);
+    expect(isFenceOnlyText('~~')).toBe(true);
+    expect(isFenceOnlyText('`\n~~\n')).toBe(true);
+  });
+
+  it('刻度残片判据不放宽到前缀匹配：非纯刻度的反引号行仍 → false', () => {
+    expect(isFenceOnlyText('`x`')).toBe(false);
+    expect(isFenceOnlyText('``js')).toBe(false);
+    expect(isFenceOnlyText('`code`')).toBe(false);
+  });
+});
+
+describe('isEngineBookkeepingText', () => {
+  // 实测事故（2026-09-19）：omp 自动压缩把摘要器信封当普通 assistant 文本
+  // 吐回会话 —— 8118 字符「Let me chronologically analyze this conversation」
+  // 原样落库渲染。引擎自身 session 文件逐字节一致（role:assistant）。
+  const envelope =
+    '<analysis>\nLet me chronologically analyze this conversation.\n**Message 1 (user):** …\n</analysis>\n\n' +
+    '<summary>\n1. Primary Request and Intent:\n   **Turn 1 (completed):** …\n</summary>';
+
+  it('完整摘要器信封（analysis + summary）→ true', () => {
+    expect(isEngineBookkeepingText(envelope)).toBe(true);
+  });
+
+  it('仅 analysis 信封（无 summary）→ true', () => {
+    expect(isEngineBookkeepingText('<analysis>x</analysis>')).toBe(true);
+  });
+
+  // 实测事故的真实形态是**截断**：该条文本止于 `<summary>` 中途（引擎把余下
+  // 内容分到相邻 thinking 段）。强求 `</summary>` 闭合会让真事故漏修。
+  it('截断信封（<summary> 未闭合）→ true', () => {
+    expect(isEngineBookkeepingText('<analysis>x</analysis>\n\n<summary>\n1. Primary Request:\n   **Turn 1** …')).toBe(true);
+  });
+
+  it('信封外还有助手正文 → false（保守：宁可多显示也不吃掉真回答）', () => {
+    expect(isEngineBookkeepingText(`${envelope}\n\n以上是本次改动的说明。`)).toBe(false);
+    expect(isEngineBookkeepingText('先说明一下：\n<analysis>x</analysis>')).toBe(false);
+  });
+
+  it('正文里顺带提到标签（非信封形态）→ false', () => {
+    expect(isEngineBookkeepingText('引擎会写 `<analysis>` 标签')).toBe(false);
+    expect(isEngineBookkeepingText('<analysis>')).toBe(false);
+    expect(isEngineBookkeepingText('')).toBe(false);
   });
 });

@@ -311,7 +311,7 @@ export function SubagentTranscriptModal({
           <button
             aria-label={t('close')}
             onClick={onClose}
-            className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={16} />
           </button>

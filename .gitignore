@@ -52,6 +52,9 @@ Thumbs.db
 # opencode CLI 运行时产物（serve 在 cwd 生成的会话/计划目录）
 .opencode/
 
+# better-harness 报告宿主目录（本地生成物，不随仓库分发）
+.pi/
+
 # ==== Test / coverage ====
 coverage/
 .nyc_output/

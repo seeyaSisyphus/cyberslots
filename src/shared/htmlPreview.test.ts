@@ -299,19 +299,22 @@ describe('buildHtmlExport', () => {
 });
 
 describe('预览文档 — 应用滚动条注入（跨文档不继承）', () => {
-  it('document：注入应用滚动条样式表 + 墨色探针，且位置在作者样式之前', () => {
+  it('document：注入应用滚动条样式表 + 墨色/画布色探针，且位置在作者样式之前', () => {
     const raw =
       '<!doctype html><html><head><title>t</title><style>body{color:#111}</style></head><body>x</body></html>';
     const info = classifyHtmlFence(raw, 'html');
     const out = buildPreviewDocument({ raw, info, mode: 'final', policy: POLICY_RUN, nonce: 'cs-scroll' });
-    // 与应用主界面同源的形状（4px 纤细胶囊 + 透明轨道 + 无箭头按钮）
+    // 与应用主界面同源的形状（4px 纤细胶囊 + 画布色轨道 + 无箭头按钮）
     expect(out.html).toContain('::-webkit-scrollbar{width:4px;height:4px}');
-    expect(out.html).toContain('::-webkit-scrollbar-track{background:transparent}');
+    expect(out.html).toContain('::-webkit-scrollbar-track{background:var(--cs-scrollbar-track, transparent)}');
     expect(out.html).toContain('::-webkit-scrollbar-button{display:none;width:0;height:0}');
     expect(out.html).toContain('border-radius:9999px');
     // 滑块颜色走页面实测墨色，探不到时 CSS 回落 currentColor
     expect(out.html).toContain('color-mix(in srgb, var(--cs-scrollbar-ink, currentColor) 14%, transparent)');
     expect(out.html).toContain('document.documentElement.style.setProperty("--cs-scrollbar-ink",ink)');
+    // 轨道铺实测画布色：滚动条槽区露的是宿主底色（预览 iframe 白底），
+    // 不铺就会在深色文档右侧留一条白竖条。
+    expect(out.html).toContain('document.documentElement.style.setProperty("--cs-scrollbar-track",track)');
     // 红线：带上标准属性会让 Chromium 在 Windows 退回系统原生粗边滚动条
     expect(out.html).not.toContain('scrollbar-width');
     expect(out.html).not.toContain('scrollbar-color');
@@ -330,6 +333,7 @@ describe('预览文档 — 应用滚动条注入（跨文档不继承）', () =>
     });
     expect(out.html).toContain('::-webkit-scrollbar-thumb{background:color-mix');
     expect(out.html).toContain('setProperty("--cs-scrollbar-ink"');
+    expect(out.html).toContain('setProperty("--cs-scrollbar-track"');
   });
 
   it('导出文件不带应用滚动条（用户自己的系统浏览器里保持原样）', () => {
@@ -337,6 +341,7 @@ describe('预览文档 — 应用滚动条注入（跨文档不继承）', () =>
     const out = buildHtmlExport('<div>x</div>', info);
     expect(out).not.toContain('::-webkit-scrollbar');
     expect(out).not.toContain('--cs-scrollbar-ink');
+    expect(out).not.toContain('--cs-scrollbar-track');
   });
 });
 
