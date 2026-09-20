@@ -15,6 +15,72 @@ const MAX_LEN = 24;
 /** 肯定应答开头（回答式输出特征）— 保守列表，避免误杀正常名词短语标题。 */
 const ANSWER_STYLE_RE = /^(?:可以|是的|对的|当然|没错|好的|没问题|行了|确实|yes|yeah|sure|of course|certainly|absolutely|you can|it(?:'| i)s possible)/i;
 
+/**
+ * 清洗模型返回的标题内容：
+ * 1. 剔除 <think> / <thought> 思考段；
+ * 2. 解包 Markdown 代码块（如 ```json ... ```）；
+ * 3. 提取 JSON 结构中的 title / name / topic 字段（支持格式容错）；
+ * 4. 清理残余代码围栏、Markdown 标题符（#、*、-）与「标题：」「Title:」等前置标签；
+ * 5. 剥离引号、书名号与反引号；
+ * 6. 取首个非空行并按 MAX_LEN 截断；
+ * 7. 拦截残缺代码标识（如单独的 ```json、{}、null）与回答式短语（ANSWER_STYLE_RE）；
+ * 8. 校验失败一律返回 null，交由调用方回退至用户提问截取式标题。
+ */
+export function cleanGeneratedTitle(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  // 1. 剥离 <think>...</think> 或 <thought>...</thought> 思考块
+  let text = raw.replace(/<(?:think|thought)>[\s\S]*?<\/(?:think|thought)>/gi, '').trim();
+
+  // 2. 解包被 Markdown 代码块包裹的内容（如 ```json ... ``` 或 ``` ... ```）
+  const fenceMatch = text.match(/^```(?:json|markdown|text)?\s*([\s\S]*?)\s*```$/i);
+  if (fenceMatch) {
+    text = fenceMatch[1]!.trim();
+  }
+
+  // 3. 尝试从 JSON 结构提取标题字段
+  if (text.startsWith('{') || text.includes('"title"') || text.includes("'title'")) {
+    try {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      const val = obj.title ?? obj.name ?? obj.topic ?? Object.values(obj)[0];
+      if (typeof val === 'string' && val.trim()) {
+        text = val.trim();
+      }
+    } catch {
+      const titleKeyMatch = text.match(/["']?(?:title|name|topic)["']?\s*:\s*["']([^"'\r\n]+)["']/i);
+      if (titleKeyMatch?.[1]?.trim()) {
+        text = titleKeyMatch[1].trim();
+      }
+    }
+  }
+
+  // 4. 去除可能残留的单个代码块标记行（如模型只输出了 ```json\n内容 未闭合）
+  text = text.replace(/^```[a-zA-Z0-9_-]*\s*/, '').replace(/\s*```$/, '').trim();
+
+  // 5. 过滤前置标记（如 "标题：", "会话标题：", "Title:", "# ", "- ", "* "）
+  text = text.replace(/^(?:#+\s*|[-*]\s*|(?:会话)?标题[：:]\s*|Title:\s*)/i, '').trim();
+
+  // 6. 去引号、书名号与反引号
+  text = text.replace(/["'“”‘’「」《》`]/g, '').trim();
+
+  // 7. 只取首个非空行
+  const firstLine = text.split('\n').map((l) => l.trim()).find((l) => l.length > 0) ?? '';
+  const title = firstLine.slice(0, MAX_LEN).trim();
+
+  // 8. 边界守卫：空、残余代码符号（如单纯的 ```, {}, []）或关键字
+  if (!title) return null;
+  if (/^[`{}[\]<>]+$/.test(title) || /^(?:json|markdown|text|null|undefined)$/i.test(title)) {
+    return null;
+  }
+
+  // 9. 启发式拒绝：弱模型可能无视 prompt 把任务理解成「简短回复」，产出肯定应答式开头
+  if (ANSWER_STYLE_RE.test(title)) {
+    log.warn('titlegen', 'answer-style title rejected, renderer falls back', { head: title.slice(0, 12) });
+    return null;
+  }
+
+  return title;
+}
+
 export async function generateTitle(cfg: TitleGenSettings, text: string, directUsage: DirectUsageRecorder): Promise<string | null> {
   const baseUrl = cfg.baseUrl.trim().replace(/\/+$/, '');
   const model = cfg.model.trim();
@@ -63,16 +129,8 @@ export async function generateTitle(cfg: TitleGenSettings, text: string, directU
     };
     // API 调用已发生，内容校验前先入账（失败/清洗结果不影响记账）。
     void directUsage.record('titlegen', model, data.usage).catch((err: unknown) => log.warn('titlegen', 'direct usage record failed', { model }, err instanceof Error ? err : undefined));
-    // 清洗：去 think 段（部分推理模型会带）、引号、换行，只留首行。
-    const title = (data.choices?.[0]?.message?.content ?? '').replace(/<think>[\s\S]*?<\/think>/g, '').replace(/["'“”‘’「」《》]/g, '').trim().split('\n')[0]!.trim().slice(0, MAX_LEN);
-    // 启发式拒绝：弱模型可能无视 prompt 把任务理解成「简短回复」，产出肯定应答
-    // 式开头（如「可以的，通过 theme-color…」）。命中即视为失败返回 null，
-    // 渲染层回退到截取式标题（用户提问前 24 字）。
-    if (title && ANSWER_STYLE_RE.test(title)) {
-      log.warn('titlegen', 'answer-style title rejected, renderer falls back', { head: title.slice(0, 12) });
-      return null;
-    }
-    return title || null;  } catch (err) {
+    return cleanGeneratedTitle(data.choices?.[0]?.message?.content);
+  } catch (err) {
     log.warn('titlegen', 'title generate failed, renderer falls back', undefined, err);
     return null;
   } finally {
