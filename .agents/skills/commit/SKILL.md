@@ -12,7 +12,7 @@ description: 遵循开源 Conventional Commits 规范，按功能点拆分提交
 
 - **执行期严禁修改任何代码文件**：本 skill 的职责**纯粹是盘点工作区既有改动并按功能点拆分提交（commit）**。在此期间，**绝对禁止使用 Edit、Write、脚本、重定向等任何手段修改任何文件**（包括但不限于业务代码 `src/**`、测试代码 `**/*.test.ts`、构建脚本 `scripts/**`、配置文件 `package.json`、`.gitignore` 等）。**允许修改的文件白名单：无！所有工作区文件在此阶段一律绝对只读！**
 - **严禁借口修 bug、补单测、改配置或加注释动代码**：严禁借由“测试挂了顺手修一下”、“补全缺失单测”、“修复类型报错”、“顺手加注释防缺陷复发”、“格式化代码”、“修改 .gitignore 忽略文件”等任何借口动代码！如果在盘点或测试中发现报错，**绝对禁止就地修改代码**，应原样提交已有改动并在 commit 说明或最终回复中如实说明现状！
-- **严禁执行具有修改/格式化副作用的命令**：严禁执行 `npm run lint --fix`、代码生成脚本或任何会改动磁盘文件的工具；只允许执行只读检查与 git 提交流程（`git status`、`git diff`、`git log`、`git add <具体文件>`、`git commit -m "..."`）。
+- **严禁执行具有修改/格式化副作用的命令**：严禁执行 `npm run lint --fix`、代码生成脚本或任何会改动磁盘文件的工具；只允许执行只读检查与 git 提交流程（`git status`、`git diff`、`git log`、`npm run scope:check`、`git add <具体文件>`、`git commit -m "..."`）。
 - **严禁包含任何敏感凭据与 IP 地址（绝对安全红线）**：commit 提交信息（commit message）中**绝对严禁出现任何真实的或形式上的 API Key、password、token、Secret、真实 IP 地址（公网/内网/局域网真实 IP）、密钥、密码等敏感信息**！凡需在提交说明中展示网络配置或测试示例，一律使用标准占位符（如 `<API_KEY>`、`<PASSWORD>`、`<SERVER_IP>`、`your-token`，或保留示例 IP/本地回环如 `127.0.0.1`、`localhost`）严格脱敏，绝不泄漏真实网络资产。
 
 ## 核心规范
@@ -75,6 +75,7 @@ description: 遵循开源 Conventional Commits 规范，按功能点拆分提交
 # 1. 盘点全部改动面
 git status
 git diff --stat
+npm run scope:check   # 改动面边界核对（只读；未声明 .dev/scope.json 会失败并提示声明）
 
 # 2. 按功能点拆分，逐批精确暂存并提交
 git add src/main/browser/BrowserService.ts src/main/browser/policy.ts
@@ -91,6 +92,7 @@ git log --oneline -5
 ## 收尾自检清单
 
 - [ ] 【核心禁令】执行本 skill 期间未修改任何文件（含源码、测试、配置、脚本、.gitignore，未在代码中添加注释或修改逻辑，文件写入权限为 0），严格只进行了 `git status`、`git diff`、`git add`、`git commit`
+- [ ] 改动面边界已核对：`npm run scope:check` 已执行；存在越界或未声明的改动时，已在提交说明/最终回复中如实点名（严禁为消除越界而回退或修改他人改动）
 - [ ] 细分原子功能点：每一个独立的特性/修复拆分为独立 commit，未按“大模块”粗暴打包
 - [ ] 提交信息面向开发者：Conventional Commits 规范，Why + What 结构清晰有信息量
 - [ ] 共编文件已按先后顺序整体提交，未碎拆导致中间态损坏
