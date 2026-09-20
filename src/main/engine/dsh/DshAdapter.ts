@@ -42,11 +42,10 @@ import type {
   EngineEvent,
   PermissionMode,
   PermissionOptionView,
-  ToolCallContent,
-  UsageInfo,
 } from '@shared/types';
-import { shellCommandTitle } from '@shared/shellCommand';
+import { buildToolCard, buildToolContent } from '../toolCard';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { TurnUsageAccumulator } from '../turnUsage';
 import { L } from '../../i18n';
 import { log } from '../../log/logger';
 import { readInlineImage } from '../attachments';
@@ -151,10 +150,11 @@ export class DshAdapter implements EngineAdapter {
   /** 本 step 实时帧是否已报过 usage（settlement 的 usage 只在没报过时兜底）。 */
   private liveUsageSeen = false;
 
-  /** 本回合 token 聚合（usage chunk 每条 = 一次真实 API 调用；reasoning 不单列——
-   *  dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数）。 */
-  private turnTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-  private turnApiCalls = 0;
+  /** 回合用量账（三桶互斥 → 总上行 / 逐调用计数 / 上下文水位的唯一实现，
+   *  见 `../turnUsage`）。usage chunk 每条 = 一次真实 API 调用；reasoning 不单列
+   *  —— dsh TokenUsage 约定 reasoning 已折进 output，再累计会重复计数（见
+   *  applyUsage）。 */
+  private readonly turnUsage = new TurnUsageAccumulator();
   /** 最后一次 API 调用的总量（≈ 当前上下文占用；output 已含 reasoning）。 */
   private lastCallTotal = 0;
   /** request/context 事件的上下文上限（0 = 未知）。 */
@@ -216,7 +216,18 @@ export class DshAdapter implements EngineAdapter {
     this.hostExitUnsub = this.host.onExit(() => {
       if (this.disposed) return;
       if (this.turnDone) {
-        this.emit({ type: 'error', source: 'engine', message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)') });
+        // `transient: true` + `code`：**回合中途 server 死亡是瞬时故障**（下次发送
+        // 自动重启续接，如本条文案所承诺）。不声明就会被文案里的「中断/interrupted」
+        // 命中原生终态黑名单 → 永不自动重试；更关键的是**它必须带标记**，否则会
+        // 覆盖掉看门狗强杀那条已标 transient 的 error（`turnError` 是单槽：
+        // 看门狗 kill → host.stop() → 本处理器再发一条 = 后发者胜）。
+        this.emit({
+          type: 'error',
+          source: 'engine',
+          code: 'server-exited',
+          transient: true,
+          message: L('dsh server 进程退出，当前回合中断（下次发送自动重启续接）', 'dsh server exited — current turn interrupted (auto-restarts on next send)'),
+        });
         this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
         this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
       } else {
@@ -395,7 +406,9 @@ export class DshAdapter implements EngineAdapter {
       .then((r) => {
         if (!r.ok) compatAudit.record('dsh', 'rejected-method', 'respond(approval)', r.reason ?? 'unknown');
       })
-      .catch(() => undefined);
+      // 传输层抛错此前**完全不可见**（协议拒绝已留痕、链路失败没有）——
+      // 厂商断连/进程更替时应答静默丢失，引擎永久停在等授权。
+      .catch((err) => compatAudit.record('dsh', 'rejected-method', 'respond(approval)', err instanceof Error ? err.message : String(err)));
     this.emit({ type: 'permission.resolved', requestId, optionId, note: note?.trim() });
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
   }
@@ -522,37 +535,44 @@ export class DshAdapter implements EngineAdapter {
         //     真正的命令在引擎自己的执行包装里（`try { Invoke-Expression "<cmd>" } …`），
         //     取出来当标签，否则整屏卡面都是同一个词、完全无法分辨。
         const inner = isBareInterpreter(evt.name) ? invokeExpressionPayload(args) : undefined;
-        const title = shellCommandTitle(inner ?? evt.name, { cwd: this.opts.cwd }) || evt.name;
         const kind = mapToolKind(evt.name);
-        this.emit({
-          type: 'tool.upsert',
-          turnId: this.turnId,
-          toolCallId: evt.callId || `call-${this.turnId}-${evt.name}`,
-          title,
-          toolKind: kind,
-          toolName: evt.name,
-          status: 'in_progress',
-          // 命令类卡：原始命令行（引擎给的完整参数文本）进 content.command —— 卡面 title
-          // 只做展示清洗，展开区随时能查「到底怎么执行的」（Command 段）；不再写 text
-          //（结果帧才写 text=输出，避免参数在结果到达前被当输出显示、或与 Command 段重复）。
-          // 非命令类卡仍走 text 承载参数（ToolLine 只读 text）。两者都保留 20KB 上限。
-          content: args
-            ? kind === 'execute'
-              ? { command: args.slice(0, 20_000) }
-              : { text: args.slice(0, 20_000) }
-            : undefined,
-        });
+        // 命令类卡：原始命令行（引擎给的完整参数文本）进 content.command —— 卡面 title
+        // 只做展示清洗，展开区随时能查「到底怎么执行的」（Command 段）；不再写 text
+        //（结果帧才写 text=输出，避免参数在结果到达前被当输出显示、或与 Command 段重复）。
+        // 非命令类卡仍走 text 承载参数（ToolLine 只读 text）。两者都保留 20KB 上限。
+        const opened = buildToolCard(
+          {
+            turnId: this.turnId,
+            toolCallId: evt.callId || `call-${this.turnId}-${evt.name}`,
+            title: inner ?? evt.name,
+            toolKind: kind,
+            toolName: evt.name,
+            status: 'in_progress',
+            content: args
+              ? buildToolContent(
+                  kind === 'execute' ? { command: args.slice(0, 20_000) } : { text: args.slice(0, 20_000) },
+                )
+              : undefined,
+          },
+          { cwd: this.opts.cwd },
+        );
+        if (opened) this.emit(opened);
         return;
       }
       case 'toolResult': {
         if (!this.turnDone || this.cancelRequested) return;
-        this.emit({
-          type: 'tool.upsert',
+        const meta = isObj(evt.meta) ? evt.meta : undefined;
+        const settled = buildToolCard({
           turnId: this.turnId,
           toolCallId: evt.callId || `result-${this.turnId}`,
           status: evt.isError ? 'failed' : 'completed',
-          content: resultContent(evt.text, evt.meta),
+          content: buildToolContent({
+            text: evt.text ? evt.text.slice(0, 20_000) : undefined,
+            exitCode: meta ? (numOr(meta.exitCode) ?? undefined) : undefined,
+            matches: meta ? (numOr(meta.total) ?? undefined) : undefined,
+          }),
         });
+        if (settled) this.emit(settled);
         return;
       }
       case 'usage':
@@ -625,7 +645,20 @@ export class DshAdapter implements EngineAdapter {
         return;
       }
       case 'streamError':
-        this.emit({ type: 'error', turnId: this.turnDone ? this.turnId : undefined, source: 'engine', message: `dsh event stream error: ${evt.message}` });
+        // 逻辑流自身的**终结帧**（protocol.ts：impl 中途崩溃 / session-not-found）——
+        // 事件流已不可信，引擎随后即使报 `turn/end{completed}` 也不该当正常收尾：
+        // `stopReasonOf` 的 completed 分支读 `turnHadError`，不置位则回合被判
+        // `end_turn`、重试链不启动（假正常改判的第二处缺口，对齐 opencode 的
+        // `session.error` 分支）。刻意**不**标 transient：本帧同时覆盖
+        // session-not-found 这类需要用户改配置的终态。
+        if (this.turnDone) this.turnHadError = true;
+        this.emit({
+          type: 'error',
+          turnId: this.turnDone ? this.turnId : undefined,
+          source: 'engine',
+          code: 'event-stream-error',
+          message: `dsh event stream error: ${evt.message}`,
+        });
         return;
       case 'agentError':
         // 无回合位置的活体失败（api-session/error）：公告但不终结当前回合。
@@ -737,7 +770,9 @@ export class DshAdapter implements EngineAdapter {
       .then((r) => {
         if (!r.ok) compatAudit.record('dsh', 'rejected-method', 'respond(question)', r.reason ?? 'unknown');
       })
-      .catch(() => undefined);
+      // 传输层抛错此前**完全不可见**（协议拒绝已留痕、链路失败没有）——
+      // 厂商断连/进程更替时应答静默丢失，引擎永久停在等授权。
+      .catch((err) => compatAudit.record('dsh', 'rejected-method', 'respond(question)', err instanceof Error ? err.message : String(err)));
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
   }
 
@@ -750,8 +785,7 @@ export class DshAdapter implements EngineAdapter {
     const turnId = ++this.turnId;
     this.turnHadError = false;
     this.cancelRequested = false;
-    this.turnTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    this.turnApiCalls = 0;
+    this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
     // 回合起点清实时台账：attemptId 由服务端按会话计数（重启后重号），
@@ -808,6 +842,9 @@ export class DshAdapter implements EngineAdapter {
       turnId: this.turnId,
       source: 'client',
       message: L(`dsh 回合无响应（${min} 分钟无活动），已发送中断信号`, `dsh turn unresponsive (no activity for ${min} min) — interrupt sent`),
+      // 看门狗中止 ≠ 用户主动停止（文案含「中断」会命中 NEVER_RETRY）：显式声明瞬时。
+      code: 'watchdog-idle-timeout',
+      transient: true,
     });
     const conn = this.host.conn();
     if (!conn) return;
@@ -823,6 +860,8 @@ export class DshAdapter implements EngineAdapter {
       turnId: this.turnId,
       source: 'client',
       message: L('dsh 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'dsh interrupt ineffective — engine killed (session auto-resumes on next message)'),
+      code: 'watchdog-kill-escalated',
+      transient: true,
     });
     this.host.stop();
   }
@@ -832,8 +871,7 @@ export class DshAdapter implements EngineAdapter {
     if (this.turnDone || this.disposed) return;
     this.turnHadError = false;
     this.cancelRequested = false;
-    this.turnTokens = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-    this.turnApiCalls = 0;
+    this.turnUsage.reset();
     this.lastCallTotal = 0;
     this.turnStartedAt = Date.now();
     this.liveAttempt = undefined;
@@ -847,19 +885,27 @@ export class DshAdapter implements EngineAdapter {
     this.turnDone = () => this.turnWatchdog.disarm();
   }
 
+  /** 主进程解析到的窗口下发（见 `EngineAdapter.setContextWindow`）：兜底
+   *  `request/context` 帧未到（或该帧的 contextWindow 被剥掉）的空窗期 ——
+   *  引擎自报（`requestContext` 分支）优先级更高，到达即覆盖本值。 */
+  setContextWindow(size: number): void {
+    if (size > 0) this.contextMax = size;
+  }
+
   /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与下方 finishTurn
-   *  的 UsageInfo 构造逐字段同口径：inputTokens = 三桶之和（含缓存），
-   *  cachedInputTokens 为其子集。纯只读；零累计返回 null。 */
+   *  的 UsageInfo **同源构造**（同一份 `TurnUsageAccumulator`，不再是两处手写
+   *  对齐）：inputTokens = 三桶之和（含缓存），cachedInputTokens 为其子集。
+   *  纯只读；零累计返回 null。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
-    const t = this.turnTokens;
-    if (this.turnApiCalls === 0 && t.input + t.output + t.cacheRead + t.cacheWrite === 0) return null;
-    return {
-      inputTokens: t.input + t.cacheRead + t.cacheWrite,
-      outputTokens: t.output,
-      cachedInputTokens: t.cacheRead,
-      apiCalls: this.turnApiCalls,
-      contextUsed: this.lastCallTotal || undefined,
-    };
+    this.syncUsageContext();
+    return this.turnUsage.snapshot();
+  }
+
+  /** 上下文水位同步进回合账。`lastCallTotal` / `contextMax` 在事件流里独立更新，
+   *  故每个出口前同步一次（`contextUsed`/`contextMax` 只存不参与算术，漏同步只
+   *  影响这两栏的时效，不影响 token 账）。 */
+  private syncUsageContext(): void {
+    this.turnUsage.setContext({ used: this.lastCallTotal || undefined, max: this.contextMax });
   }
 
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
@@ -867,25 +913,15 @@ export class DshAdapter implements EngineAdapter {
     if (!done) return;
     this.turnDone = undefined;
     this.spontaneous = false;
-    const t = this.turnTokens;
-    const hadUsage = this.turnApiCalls > 0;
     // DSH TokenUsage：input 三桶互斥（billed input = 三者之和），reasoning 已
     // 折进 output（deepseek completion_tokens ⊇ reasoning_tokens；pi-ai 同样
     // folded —— dsh 自身 token-meter 投影也只加四桶）——归一成 codex 语义：
     // inputTokens = 总输入（含缓存），cachedInputTokens 为其子集，outputTokens
     // 原样透传（含 reasoning，与费用层按 output 价计费的口径一致）。
-    const totalInput = t.input + t.cacheRead + t.cacheWrite;
-    const usage: UsageInfo | undefined = hadUsage
-      ? {
-          inputTokens: totalInput,
-          outputTokens: t.output,
-          totalTokens: totalInput + t.output,
-          cachedInputTokens: t.cacheRead || undefined,
-          apiCalls: this.turnApiCalls || undefined,
-          contextUsed: this.lastCallTotal || undefined,
-          contextMax: this.contextMax || undefined,
-        }
-      : undefined;
+    // 本回合一次 usage 都没进账（零调用 = 零累计，见 applyUsage）时 `finish()`
+    // 返回 undefined —— 与原先的 `hadUsage = turnApiCalls > 0` 逐字节等价。
+    this.syncUsageContext();
+    const usage = this.turnUsage.finish();
     this.emit({
       type: 'turn.ended',
       turnId: this.turnId,
@@ -1057,11 +1093,10 @@ export class DshAdapter implements EngineAdapter {
   /** 一次真实 API 调用的计量入账（三 input 字段互斥计数；reasoning 是
    *  output 的子集明细，不参与累加 —— 累加会重复计数）。 */
   private applyUsage(u: DshTokenUsage): void {
-    this.turnApiCalls += 1;
-    this.turnTokens.input += u.input;
-    this.turnTokens.output += u.output;
-    this.turnTokens.cacheRead += u.cacheRead;
-    this.turnTokens.cacheWrite += u.cacheWrite;
+    this.turnUsage.addRaw(
+      { input: u.input, cacheRead: u.cacheRead, cacheWrite: u.cacheWrite, output: u.output },
+      { calls: 1 },
+    );
     this.lastCallTotal = u.input + u.output + u.cacheRead + u.cacheWrite;
     if (this.lastCallTotal > 0) this.emit({ type: 'usage.update', used: this.lastCallTotal, size: this.contextMax });
   }
@@ -1129,18 +1164,6 @@ function invokeExpressionPayload(args: string): string | undefined {
 
 /** tool/result 卡内容：正文 + 工具自报 meta（presentationMeta，可选面）里的
  *  exitCode/total。 */
-function resultContent(text: string, meta: unknown): ToolCallContent | undefined {
-  const c: ToolCallContent = {};
-  if (text) c.text = text.slice(0, 20_000);
-  if (isObj(meta)) {
-    const exitCode = numOr(meta.exitCode);
-    if (exitCode != null) c.exitCode = exitCode;
-    const matches = numOr(meta.total);
-    if (matches != null) c.matches = matches;
-  }
-  return Object.keys(c).length > 0 ? c : undefined;
-}
-
 function errMsg(err: unknown): string {
   if (!(err instanceof Error)) return String(err);
   // undici 网络层错误只报 "fetch failed"，真实原因藏在 err.cause — 逐层展开。

@@ -243,8 +243,17 @@ const adapter2 = new ClaudeAdapter({ cwd: cwd2, modelId: 'haiku', permissionMode
 const { engineSessionId: sid2 } = await adapter2.start();
 assert(/^[0-9a-f-]{36}$/i.test(sid2) && sid2 !== engineSessionId, `新实例 独立确定性 session-id (${sid2.slice(0, 8)})`);
 await adapter2.prompt('严禁使用 AskUserQuestion。直接调用 ExitPlanMode 工具提交一个只有两步的极简计划（1.读文件 2.加测试）。不要问任何问题。');
-const planUpd = [...events2].reverse().find((e) => e.type === 'plan.update');
-assert(!!planUpd, 'plan 模式产出 plan.update（ExitPlanMode 计划文本）');
+// 待办槽唯一语义 = 引擎原生原子任务清单：ExitPlanMode 的计划文本不得再投
+// plan.update（曾按行正则拆成 entries → 实测刷出「待办 0/36」文档散文卡），
+// 改投 plan.document 计划文档通道（无人值守会话计划唯一的可见通道）。
+// 否定断言收敛到「计划文本本身是否泄漏进待办槽」：plan 模式下模型若另用 Task*
+// 建任务仍会有 plan.update（那是合法真清单），宽泛否定会误报。
+const planLeak = events2.some(
+  (e) => e.type === 'plan.update' && (e.entries ?? []).some((en) => /读文件|加测试/.test(en.content)),
+);
+assert(!planLeak, 'ExitPlanMode 计划文本不投 plan.update（计划文档不进待办槽）');
+const planDocEv = [...events2].reverse().find((e) => e.type === 'plan.document');
+assert(!!planDocEv, 'plan 模式产出 plan.document（ExitPlanMode 计划文本走文档通道）');
 assert(planApproved, 'ExitPlanMode 弹出了「批准计划」审批卡（交互计划审批）');
 await adapter2.dispose();
 try { rmSync(cwd2, { recursive: true, force: true }); } catch { /* ignore */ }

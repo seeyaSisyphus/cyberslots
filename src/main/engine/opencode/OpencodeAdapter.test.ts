@@ -761,6 +761,30 @@ describe('OpencodeAdapter 子代理过程流（子会话转录）', () => {
     await adapter.dispose();
   });
 
+  it('子代理文本以闭栏 ``` 收尾 → 子会话收摊时 splitter 的 hold 尾巴必须吐出', async () => {
+    // 回归：`releaseChild` 原先只冲刷 coalescer、不冲子会话自持的 ThinkSplitter，
+    // 行尾反引号 run 被 hold 后整段丢字（转录缺闭栏 → 渲染层误判未闭合围栏）。
+    const { adapter, as, events, listeners, run } = await setupChild();
+    childSse(listeners, {
+      type: 'message.updated',
+      properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } },
+    });
+    const code = '结论：\n```ts\nconst a = 1;\n```';
+    childSse(listeners, {
+      type: 'message.part.updated',
+      properties: {
+        sessionID: 'child-1',
+        part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: code },
+      },
+    });
+    childSse(listeners, { type: 'session.idle', properties: { sessionID: 'child-1' } });
+    const ups = transcriptUpserts(events, 'c1');
+    expect(ups[ups.length - 1]!.content!.progress!.transcript![0]!.text).toBe(code);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
   it('慢订阅：子会话首个工具快照即终态时，同一调用内回填输出', async () => {
     const { adapter, as, events, listeners, run } = await setupChild();
     childSse(listeners, {
@@ -912,5 +936,139 @@ describe('OpencodeAdapter 子代理过程流（子会话转录）', () => {
     b.as.onSse({ type: 'session.idle', properties: {} });
     await b.run;
     await b.adapter.dispose();
+  });
+
+  /**
+   * ★ 子代理用量并入父回合（2026-09-21 真机实测带出的账目缺口）。
+   *
+   * 事故：opencode 的子代理跑在**独立子会话**里，旧实现的 `onChildPart` 只处理
+   * text/reasoning/tool，子会话的 `step-finish`（唯一带 tokens 的 part）落进
+   * `default: return`；代码注释写「子代理有自己的回合与 token 账」，而那本账
+   * 全仓不存在 —— 子代理烧掉的 token 在会话累计与全局统计里整笔消失。
+   *
+   * 真机证据（scripts/probe-opencode-subagent-usage.mjs，1.18.x + deepseek-flash）：
+   * 一次 task 子代理 3 次调用 = in 1699 / out 94 / reasoning 15 / cacheRead 19072
+   * （共 20880 token），且子会话 assistant info 自报 `providerID/modelID`。
+   */
+  const childMsg = (info: Json) => ({ type: 'message.updated' as const, properties: { sessionID: 'child-1', info } });
+  const childStep = (id: string, tokens: Json) => ({
+    type: 'message.part.updated' as const,
+    properties: { sessionID: 'child-1', part: { id, messageID: 'cm1', sessionID: 'child-1', type: 'step-finish', tokens } },
+  });
+  const endedUsage = (events: EngineEvent[]) => {
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    return ended[0]?.usage;
+  };
+
+  it('★ 子会话 step-finish 并入父回合账，并按子代理自报模型分账', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    const fn = listeners.get('child-1')!;
+    fn(childMsg({ id: 'cm1', role: 'assistant', modelID: 'k3-256k', providerID: 'moonshot' }));
+    // 两笔（真机：input 不含缓存、output 不含 reasoning，两者单列）
+    fn(childStep('cs1', { input: 1363, output: 37, reasoning: 0, cache: { read: 5504, write: 0 } }));
+    fn(childStep('cs2', { input: 134, output: 39, reasoning: 15, cache: { read: 6784, write: 0 } }));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    const u = endedUsage(events)!;
+    // 父回合自身无 step-finish（本用例只喂子会话）→ 回合账就是这两笔
+    expect(u.inputTokens).toBe(1363 + 5504 + 134 + 6784);
+    expect(u.outputTokens).toBe(37 + 39 + 15);
+    expect(u.cachedInputTokens).toBe(5504 + 6784);
+    expect(u.apiCalls).toBe(2);
+    expect(u.byModel).toEqual([
+      { model: 'moonshot/k3-256k', inputTokens: 13785, outputTokens: 91, cachedInputTokens: 12288, calls: 2 },
+    ]);
+    await adapter.dispose();
+  });
+
+  it('★ 父回合收尾后到达的子代理 step-finish 被丢弃（宁可少计，不误记下一回合）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run; // 回合已收尾（turnStartedAt 清零）
+    const endedBefore = endedUsage(events);
+    const fn = listeners.get('child-1')!;
+    fn(childMsg({ id: 'cm1', role: 'assistant', modelID: 'k3-256k', providerID: 'moonshot' }));
+    fn(childStep('cs-late', { input: 999, output: 99, reasoning: 0, cache: { read: 0, write: 0 } }));
+    // 不入账、不残留：既没改写已收尾的回合行，也不会漏进下一回合（账本契约 = 只向少计容错）
+    expect(adapter.snapshotInFlightUsage()).toBeNull();
+    expect(endedUsage(events)).toEqual(endedBefore);
+    await adapter.dispose();
+  });
+
+  it('子会话未自报模型：token 照常并入总量，只是不成段（统计侧残差归行模型，绝不丢账）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    const fn = listeners.get('child-1')!;
+    fn(childMsg({ id: 'cm1', role: 'assistant' }));
+    fn(childStep('cs1', { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } }));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    const u = endedUsage(events)!;
+    expect(u.inputTokens).toBe(120);
+    expect(u.outputTokens).toBe(15);
+    expect(u.apiCalls).toBe(1);
+    expect('byModel' in u).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('子代理与主线程同模型：分成两条同名段，落账后由统计侧按归一模型名合桶', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild();
+    // 主线程一步
+    as.onSse({
+      type: 'message.part.updated',
+      properties: { part: { id: 'p1', messageID: 'm1', sessionID: 's1', type: 'step-finish', tokens: { input: 50, output: 5, reasoning: 0, cache: { read: 0, write: 0 } } } },
+    });
+    const fn = listeners.get('child-1')!;
+    fn(childMsg({ id: 'cm1', role: 'assistant', modelID: 'deepseek-flash', providerID: 'deepseek' }));
+    fn(childStep('cs1', { input: 100, output: 10, reasoning: 0, cache: { read: 0, write: 0 } }));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    const u = endedUsage(events)!;
+    expect(u.inputTokens).toBe(150);
+    expect(u.outputTokens).toBe(15);
+    expect(u.apiCalls).toBe(2);
+    // 子代理段带模型名；主线程那笔无模型名 → 不在段里（由行模型承接，见 rowSegments 残差规则）
+    expect(u.byModel).toEqual([{ model: 'deepseek/deepseek-flash', inputTokens: 100, outputTokens: 10, calls: 1 }]);
+    await adapter.dispose();
+  });
+});
+/**
+ * ★ 周期检查点不得改变回合账（2026-09-20 对抗评审）。
+ *
+ * `snapshotInFlightUsage` 此前经 `prepareUsage` → `feedFallbackUsage` 把消息级快照
+ * **落账**并置 `hasStepUsage`；而 `SessionManager` 每 30s 的 sweep 会在**回合中途**调它。
+ * 协议次序是「消息级 tokens 先于 step-finish」（见上文工具循环用例），sweep 正好落进
+ * 那个间隙时，该步 token 会被算两遍并永久污染该回合用量行（检查点账 + turn_end 行双放大）。
+ */
+describe('OpencodeAdapter 快照只读性', () => {
+  const stepMsg = (tokens: Json, cost: number): OpencodeSseEvent => ({
+    type: 'message.updated',
+    properties: { info: { id: 'm1', sessionID: 's1', role: 'assistant', cost, tokens } },
+  });
+  const stepFinish = (id: string, tokens: Json): OpencodeSseEvent => ({
+    type: 'message.part.updated',
+    properties: { part: { id, messageID: 'm1', type: 'step-finish', tokens } },
+  });
+
+  it('sweep 落在消息快照与 step-finish 之间时该步不双计', async () => {
+    vi.useFakeTimers();
+    const { adapter, as, events } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    const t1 = { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } };
+    as.onSse(stepMsg(t1, 0.01));
+    // 模拟 30s 周期检查点落进间隙：必须是纯只读的
+    const mid = adapter.snapshotInFlightUsage();
+    expect(mid?.inputTokens).toBe(120); // 快照视图里能看到兜底量（120 / 15）
+    expect(mid?.outputTokens).toBe(15);
+    as.onSse(stepFinish('f1', t1));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    await run;
+    const ended = events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
+    // 只算一次（旧实现会得到 240 / 30）
+    expect(ended[0]!.usage).toMatchObject({ inputTokens: 120, outputTokens: 15, apiCalls: 1 });
+    await adapter.dispose();
+    vi.useRealTimers();
   });
 });

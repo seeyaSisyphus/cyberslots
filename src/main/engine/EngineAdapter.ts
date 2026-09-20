@@ -6,7 +6,7 @@
  * app-server JSON-RPC. Both translate into `EngineEvent`s.
  */
 
-import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef } from '@shared/types';
+import type { EngineEvent, GoalControlAction, PermissionMode, ResolvedSubagentDef, UsageModelSegment } from '@shared/types';
 
 /** 在途回合用量快照的返回形状(codex 语义:inputTokens 含 cachedInputTokens 子集)。 */
 export interface InFlightUsageSnapshot {
@@ -15,6 +15,9 @@ export interface InFlightUsageSnapshot {
   cachedInputTokens: number;
   apiCalls: number;
   contextUsed?: number;
+  /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量字段）——检查点台账
+   *  也按真模型计费，否则中断回合的子代理 token 会按主模型费率计价。 */
+  byModel?: UsageModelSegment[];
 }
 
 export interface EngineAdapter {
@@ -116,6 +119,26 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 或不实现（omp / kimi ACP / antigravity 缺席）。
    */
   snapshotInFlightUsage?(): InFlightUsageSnapshot | null;
+  /**
+   * 主进程解析到的**上下文窗口**（tokens）下发。
+   *
+   * **契约**：实现方若自己已从协议学到窗口，自报值优先 —— 但下发的语义是
+   * 「**当前模型**的窗口」，主进程只在两种情形下发，两种都不构成「拿目录值压真值」：
+   *   ① 模型**真的换了**（`models.update` 的 `current !== prevModel`）→ 旧模型的窗口
+   *      本就该被替换；
+   *   ② 该会话**尚无任何已知窗口**（快照 size=0，含适配器重建后的自愈补发）。
+   * 故实现方可以直接赋值（`if (size > 0) this.xxxSize = size`），无需自带守卫。
+   *
+   * 为什么需要这条接缝：部分引擎的窗口只从协议帧里拿（claude 的
+   * `result.modelUsage.contextWindow`、dsh 的 `request/context`），而那条链路上
+   * **反向代理会剥掉**这些字段 → 适配器恒不知窗口，后果有二（2026-09-20 实测）：
+   *   ① 引擎自己的 `usage.update` 只能发 `size=0`（下游当无数据丢弃 → 占用指示不动）；
+   *   ② 压缩卡片算不出百分比，只剩「798k → 11.9k · 释放 786k」的干数字。
+   *
+   * **不参与能力快照**（`SessionManager` 的能力快照是显式键表 `goal/steer/fork/compact/…`，
+   * 不是 `Object.keys(adapter)`）—— 新成员不会凭空造出一个 UI 能力位。
+   */
+  setContextWindow?(size: number): void;
   /** Kill the engine process and release resources. */
   dispose(): Promise<void>;
 }

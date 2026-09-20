@@ -8,8 +8,6 @@
  * by SessionManager to retry the *turn boundary* with `继续`.
  */
 
-import type { EngineEvent } from '@shared/types';
-
 export interface RetryDecision {
   retryable: boolean;
   reason: 'provider-transient' | 'network-transient' | 'engine-transient' | 'not-retryable';
@@ -29,30 +27,68 @@ const NEVER_RETRY_RE =
 const RETRYABLE_RE =
   /429|rate[ _-]?limit|too many requests|\b5\d\d\b|529|overloaded|service[ _-]?unavailable|endpoint is unavailable|upstream request failed|upstream connect|internal (server )?error|server error|try (your request )?again|at capacity|resource[ _-]?exhausted|timeout|timed? out|econnreset|econnrefused|etimedout|socket hang up|fetch failed|failed to fetch|network[ _-]?(error|request)|connection (lost|reset|refused|closed|error)|getaddrinfo|eai_again|engine exited|process exited|rpc closed|disconnected|malformed[ _-]?function[ _-]?call|unexpected[ _-]?tool[ _-]?call|超时|上游|不可用|服务不可用|请求失败|网络错误|进程退出|已断开|连接断开/i;
 
+export interface TurnErrorHints {
+  /** 语言无关的英文原文或引擎错误码（`error` 事件的 `code`）。 */
+  code?: string;
+  /** 产出点显式声明的瞬时性（`error` 事件的 `transient`）。 */
+  transient?: boolean;
+  quotaExhausted?: boolean;
+}
+
+const NOT_RETRYABLE: RetryDecision = { retryable: false, reason: 'not-retryable' };
+
+function retryableFor(source: 'client' | 'engine' | 'provider'): RetryDecision {
+  return {
+    retryable: true,
+    reason:
+      source === 'provider' ? 'provider-transient' : source === 'client' ? 'network-transient' : 'engine-transient',
+  };
+}
+
+/**
+ * 回合级错误的重试判定。
+ *
+ * **判定次序**（越靠前越是真值）：
+ *   1. `transient`（产出点显式声明）—— 见下；
+ *   2. `quotaExhausted`；
+ *   3. 文本表：先看 `code`（语言无关），没命中再用 `message` 兜一次。
+ *
+ * **为什么显式声明必须压过文本表**：`message` 是**本地化之后**的文案
+ * （`L(zh,en)` 只返回界面语言那一种），而两张表都是**纯文本正则**。两个后果：
+ *   · 同族文案缺一个子串就判反 —— `codex 进程意外退出` 既不匹配英文
+ *     `process exited`，也不含中文表里的 `进程退出` 子串 → 中文界面不重试、
+ *     英文界面重试（同一故障）；
+ *   · 看门狗 / server 崩溃的文案**必然**含「中断 / interrupt」，而 NEVER_RETRY
+ *     表就含 `interrupt|中止|中断` → 这类瞬时故障**永远命中终态分支**，
+ *     与多份代码注释明写的意图（「看门狗中止 ≠ 用户主动停止，可自动重试」）相反。
+ * 故：产出点握有原文/错误码时放 `code`，明确是瞬时故障时置 `transient: true`；
+ * 文本嗅探只在两者都缺席时兜底。
+ */
 export function classifyTurnError(
-  source: EngineEvent extends unknown ? 'client' | 'engine' | 'provider' : never,
+  source: 'client' | 'engine' | 'provider',
   message: string,
-  quotaExhausted?: boolean,
+  /** `boolean` 形态是历史的 `quotaExhausted` 第三参（既有判据文件按此调用）。 */
+  hints: TurnErrorHints | boolean = {},
 ): RetryDecision {
+  const h: TurnErrorHints = typeof hints === 'boolean' ? { quotaExhausted: hints } : hints;
+  if (h.transient === true) return retryableFor(source);
+  if (h.transient === false) return NOT_RETRYABLE;
+  if (h.quotaExhausted) return NOT_RETRYABLE;
   const text = String(message ?? '').toLowerCase();
-  if (quotaExhausted) return { retryable: false, reason: 'not-retryable' };
-  if (NEVER_RETRY_RE.test(text)) return { retryable: false, reason: 'not-retryable' };
-  if (RETRYABLE_RE.test(text)) {
-    return {
-      retryable: true,
-      reason: source === 'provider'
-        ? 'provider-transient'
-        : source === 'client'
-          ? 'network-transient'
-          : 'engine-transient',
-    };
+  const probe = h.code ? h.code.toLowerCase() : text;
+  if (NEVER_RETRY_RE.test(probe)) return NOT_RETRYABLE;
+  if (RETRYABLE_RE.test(probe)) return retryableFor(source);
+  // code 与 message 内容不同 → 再用本地化文案兜一次（两表都是文本表）。
+  if (h.code && probe !== text) {
+    if (NEVER_RETRY_RE.test(text)) return NOT_RETRYABLE;
+    if (RETRYABLE_RE.test(text)) return retryableFor(source);
   }
   // Provider errors are normally transport/upstream failures. If the adapter
   // already classified the event as provider-side and the text does not hit
   // the explicit blacklist, err on the side of retrying once the turn has
   // truly ended.
-  if (source === 'provider') return { retryable: true, reason: 'provider-transient' };
-  return { retryable: false, reason: 'not-retryable' };
+  if (source === 'provider') return retryableFor(source);
+  return NOT_RETRYABLE;
 }
 
 /** Symmetric jitter, matching the engine implementations:

@@ -229,6 +229,8 @@ describe('KimiKapAdapter buildContent 配额制（50001 修复）', () => {
  */
 type EventInternals = AdapterInternals & {
   onEvent(type: string, p: Json): void;
+  /** 主 agent id 锚（用量口径锚点里显式设定以验证 fromMain 门控）。 */
+  mainAgentId?: string;
 };
 
 function makeEventAdapter(): { adapter: KimiKapAdapter; as: EventInternals; events: EngineEvent[] } {
@@ -774,5 +776,99 @@ describe('KimiKapAdapter 子代理转录下发（尾沿节流 + 封顶）', () =
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+// ------------------------------------------------------------- 回合用量口径
+
+/**
+ * KAP 用量路径回归锚点 —— **迁移前零覆盖**（`grep usage|apiCalls|inputTokens`
+ * 在本文件此前全无命中），故这里先在**旧实现**上把口径钉死，再让提取物
+ * （`src/main/engine/turnUsage.ts`）接入时对照等价。
+ *
+ * 钉住的四条：
+ *  ① `turn.step.completed` 三桶折叠：`inputTokens = inputOther + inputCacheRead +
+ *     inputCacheCreation`（KAP 的 input 三桶互斥，缓存单列），`cached` 只取 cacheRead，
+ *     逐 step `calls + 1`；
+ *  ② 子代理逐步 usage **并入同一回合账**（真实 API 成本）并记 `usageSteps`；
+ *  ③ 终态 cumulative 兜底**防双计**：`usageSteps > 0` 时跳过；`== 0` 时并入
+ *     （且 calls 不增 —— 终态 usage 不含调用次数）；
+ *  ④ 非主 agent 且未登记子代理视图的 step 不污染主账（`fromMain` 门控）。
+ */
+describe('KimiKapAdapter 回合用量口径', () => {
+  const endedUsage = (events: EngineEvent[]) =>
+    events.find((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended')?.usage;
+
+  it('逐步 usage：三桶折叠进 inputTokens、cached 取 cacheRead、calls 逐 step +1', () => {
+    const { adapter, as } = makeEventAdapter();
+    as.onEvent('turn.step.completed', { usage: { inputOther: 100, inputCacheRead: 30, inputCacheCreation: 10, output: 20 } });
+    as.onEvent('turn.step.completed', { usage: { inputOther: 50, output: 10 } });
+    const snap = adapter.snapshotInFlightUsage()!;
+    expect(snap.inputTokens).toBe(190); // (100+30+10) + 50
+    expect(snap.outputTokens).toBe(30);
+    expect(snap.cachedInputTokens).toBe(30);
+    expect(snap.apiCalls).toBe(2);
+    void adapter.dispose();
+  });
+
+  it('自发回合 turn.ended 的 usage 与在途快照同口径（同一回合账，两条出口）', () => {
+    const { adapter, as, events } = makeEventAdapter();
+    // 自发回合开账即归零（`turn.started` 分支重置回合账）——增量的喂入必须在开账之后。
+    as.onEvent('turn.started', { turnId: 7 });
+    as.onEvent('turn.step.completed', { usage: { inputOther: 100, inputCacheRead: 30, inputCacheCreation: 10, output: 20 } });
+    const snap = adapter.snapshotInFlightUsage()!;
+    expect(snap.inputTokens).toBe(140);
+    as.onEvent('turn.ended', { turnId: 7 });
+    const u = endedUsage(events);
+    expect(u).toMatchObject({ inputTokens: snap.inputTokens, outputTokens: snap.outputTokens, apiCalls: snap.apiCalls });
+    expect(u?.cachedInputTokens).toBe(snap.cachedInputTokens);
+    void adapter.dispose();
+  });
+
+  it('子代理逐步 usage 并入同一回合账并记 usageSteps；终态 cumulative 跳过（防双计）', () => {
+    const { adapter, as } = makeEventAdapter();
+    as.onEvent('turn.step.completed', { usage: { inputOther: 100, output: 10 } });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore' });
+    as.onEvent('turn.step.completed', { agentId: 'sa-1', usage: { inputOther: 40, inputCacheRead: 5, output: 8 } });
+    // 终态再报整段 cumulative —— 已逐步入账，必须跳过，否则总量翻倍。
+    as.onEvent('subagent.completed', { subagentId: 'sa-1', usage: { inputOther: 40, inputCacheRead: 5, output: 8 }, resultSummary: 'ok' });
+    const snap = adapter.snapshotInFlightUsage()!;
+    expect(snap.inputTokens).toBe(145); // 100 + (40+5)
+    expect(snap.outputTokens).toBe(18); // 10 + 8
+    // calls：主 step 1 + 子代理 step 1；终态不补 —— 总计 2。
+    expect(snap.apiCalls).toBe(2);
+    void adapter.dispose();
+  });
+
+  it('★ 子代理用量的模型来自 spawned 帧 → 回合账按模型分账（子代理模型在总计里有名有姓）', () => {
+    const { adapter, as } = makeEventAdapter();
+    as.onEvent('turn.step.completed', { usage: { inputOther: 100, output: 10 } });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore', model: 'k3-256k[1M]' });
+    as.onEvent('turn.step.completed', { agentId: 'sa-1', usage: { inputOther: 40, inputCacheRead: 5, output: 8 } });
+    const snap = adapter.snapshotInFlightUsage()!;
+    expect(snap.inputTokens).toBe(145);
+    // 只有子代理那笔带模型（主 agent 的 step 无模型名 → 由统计侧残差归行模型）
+    expect(snap.byModel).toEqual([{ model: 'k3-256k[1M]', inputTokens: 45, outputTokens: 8, cachedInputTokens: 5, calls: 1 }]);
+    void adapter.dispose();
+  });
+
+  it('子代理无逐步 usage 时终态 cumulative 兜底并入（calls 仍不增）', () => {
+    const { adapter, as } = makeEventAdapter();
+    as.onEvent('subagent.spawned', { subagentId: 'sa-1', subagentName: 'explore' });
+    as.onEvent('subagent.completed', { subagentId: 'sa-1', usage: { inputOther: 40, inputCacheRead: 5, output: 8 }, resultSummary: 'ok' });
+    const snap = adapter.snapshotInFlightUsage()!;
+    expect(snap.inputTokens).toBe(45);
+    expect(snap.outputTokens).toBe(8);
+    expect(snap.cachedInputTokens).toBe(5);
+    expect(snap.apiCalls).toBe(0);
+    void adapter.dispose();
+  });
+
+  it('未登记子代理视图的非主 agent step 不污染主账', () => {
+    const { adapter, as } = makeEventAdapter();
+    as.mainAgentId = 'main-1'; // 主 agent 已锚定，agentId 不同的即非主流
+    as.onEvent('turn.step.completed', { agentId: 'ghost', usage: { inputOther: 999, output: 999 } });
+    expect(adapter.snapshotInFlightUsage()).toBeNull();
+    void adapter.dispose();
   });
 });

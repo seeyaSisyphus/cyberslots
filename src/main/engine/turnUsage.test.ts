@@ -1,0 +1,469 @@
+/**
+ * turnUsage 单测 —— 回合用量口径的**唯一真源**回归锚点。
+ *
+ * 覆盖三类：
+ *  ① 纯算术：三桶归一 / 缓存语义双向容错 / 幂等 / 差分下限 0；
+ *  ② 构造纪律：`totalTokens` 重算、零值不建键、估算必带 `approx`；
+ *  ③ 累积器：`snapshot()` 与 `finish()` **同源**（这是原本只靠注释保证的那条）、
+ *     挂起池并入与清空、调用计数两条来源（累计 vs 显式覆盖）。
+ *
+ * 迁移等价判据来自各适配器既有测试（见 04-257 §七）；本文件把口径固化在提取物内，
+ * 适配器只留「接线断言」。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import {
+  addBreakdown,
+  approxUsage,
+  breakdownOf,
+  bucketsToBreakdown,
+  diffBreakdown,
+  estimateApiCalls,
+  estimateTokens,
+  isZeroBreakdown,
+  normalizeBreakdown,
+  snapshotFromBreakdown,
+  TurnUsageAccumulator,
+  usageFromBreakdown,
+} from './turnUsage';
+
+describe('turnUsage 纯算术', () => {
+  it('三桶相加：billed 总上行 = input + cacheRead + cacheWrite，cached 只等于 cacheRead', () => {
+    // 对齐 DshAdapter.snapshot.test.ts:41-50 的既有判据（100+30+10 = 140）。
+    expect(bucketsToBreakdown({ input: 100, cacheRead: 30, cacheWrite: 10, output: 20 })).toEqual({
+      inputTokens: 140,
+      cachedInputTokens: 30,
+      outputTokens: 20,
+    });
+  });
+
+  it('cacheWrite 计入总上行但不计入 cached 子集', () => {
+    const b = bucketsToBreakdown({ input: 0, cacheRead: 0, cacheWrite: 50 });
+    expect(b.inputTokens).toBe(50);
+    expect(b.cachedInputTokens).toBe(0);
+  });
+
+  it('cached > input → input += cached（端点把缓存单列，codex 第三方老坑）', () => {
+    // 对齐 CodexAdapter.test.ts:277-304 的第三方端点归一判据。
+    expect(normalizeBreakdown(breakdownOf(100, 500, 20))).toEqual(breakdownOf(600, 500, 20));
+  });
+
+  it('cached ≤ input → 原样（已含缓存的正常路径不触发）', () => {
+    expect(normalizeBreakdown(breakdownOf(600, 500, 20))).toEqual(breakdownOf(600, 500, 20));
+  });
+
+  it('归一幂等：重复应用结果不变（适配器出口 + 读时归一叠加不双计）', () => {
+    const once = normalizeBreakdown(breakdownOf(100, 500, 20));
+    expect(normalizeBreakdown(once)).toEqual(once);
+    // 三桶路径亦然：已经是「含缓存」语义的输入再过一次 bucketsToBreakdown 会
+    // 被当成三桶相加 —— 这是 API 边界（已归一值请走 addBreakdown / add）。
+    expect(normalizeBreakdown(normalizeBreakdown(breakdownOf(0, 7, 0)))).toEqual(breakdownOf(7, 7, 0));
+  });
+
+  it('归一对加法不成立：两个已归一的量相加不再触发；掺入未归一的量会多加一份 cache', () => {
+    // 这条是 codex 跨回合子代理池的契约由来（见 CodexAdapter.closeSubagentCard 注释）：
+    // 池里存归一后的量 → 出口那次归一必不触发；存原始量 → 父线程已含的 cache 被再加一遍。
+    const a = breakdownOf(600, 500, 20); // 已归一（cached ≤ input）
+    const b = breakdownOf(600, 500, 20);
+    const sumOfNormalized = addBreakdown(a, b);
+    expect(normalizeBreakdown(sumOfNormalized)).toEqual(sumOfNormalized); // 不触发
+
+    const raw = breakdownOf(100, 500, 20); // 未归一（第三方端点 raw diff）
+    // 先加后归一：700 → cached(1000) > input(700) → 1700（把 a 已含的 500 又加一遍）
+    expect(normalizeBreakdown(addBreakdown(a, raw)).inputTokens).toBe(1700);
+    // 先归一再加：600 + 600 = 1200（正确）
+    expect(addBreakdown(a, normalizeBreakdown(raw)).inputTokens).toBe(1200);
+    expect(normalizeBreakdown(addBreakdown(a, normalizeBreakdown(raw))).inputTokens).toBe(1200); // 出口归一不触发
+  });
+
+  it('差分逐字段下限 0：乱序 / 重放导致的回退不产生负数', () => {
+    expect(diffBreakdown(breakdownOf(100, 50, 10), breakdownOf(300, 20, 40))).toEqual(breakdownOf(0, 30, 0));
+  });
+
+  it('相加与零元组：undefined 视同零元组，且不共享引用', () => {
+    const a = breakdownOf(1, 2, 3);
+    const sum = addBreakdown(a, undefined);
+    expect(sum).toEqual(a);
+    expect(sum).not.toBe(a);
+    expect(addBreakdown(undefined, undefined)).toEqual({ inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
+    expect(isZeroBreakdown(undefined)).toBe(true);
+    expect(isZeroBreakdown(breakdownOf(0, 1, 0))).toBe(false);
+  });
+
+  it('估算：chars/1.7 取整且下限 1；请求次数 = 1 + 去重工具数', () => {
+    // 对齐 ClaudeAdapter.test.ts / OmpAdapter.test.ts:1042-1062 的估算口径。
+    expect(estimateTokens(0)).toBe(1);
+    expect(estimateTokens(170)).toBe(100);
+    expect(estimateTokens(1)).toBe(1);
+    expect(estimateApiCalls(0)).toBe(1);
+    expect(estimateApiCalls(2)).toBe(3);
+  });
+});
+
+describe('turnUsage 构造纪律', () => {
+  it('totalTokens 恒重算为 input+output（不沿用引擎值，KAP 从不设也不再是缺口）', () => {
+    expect(usageFromBreakdown(breakdownOf(100, 30, 20)).totalTokens).toBe(120);
+    // 引擎报的 totalTokens 可能含 cacheWrite 之类的其它桶 —— 一律不采信。
+    expect(usageFromBreakdown(bucketsToBreakdown({ input: 100, cacheWrite: 5, output: 20 })).totalTokens).toBe(125);
+  });
+
+  it('零值不建键：cached / totalTokens / apiCalls / contextMax 为 0 或缺省时键不存在', () => {
+    const u = usageFromBreakdown(breakdownOf(0, 0, 0), { apiCalls: 0, contextMax: 0 });
+    expect('cachedInputTokens' in u).toBe(false);
+    expect('totalTokens' in u).toBe(false);
+    expect('apiCalls' in u).toBe(false);
+    expect('contextMax' in u).toBe(false);
+    expect(u.inputTokens).toBe(0);
+    expect(u.outputTokens).toBe(0);
+  });
+
+  it('input / output 恒为数字，cached 有值才建键', () => {
+    const u = usageFromBreakdown(breakdownOf(50, 0, 0));
+    expect(u.inputTokens).toBe(50);
+    expect(u.outputTokens).toBe(0);
+    expect('cachedInputTokens' in u).toBe(false);
+  });
+
+  it('附加字段：apiCallsEstimated / contextUsed / contextMax 按有值才建键', () => {
+    const u = usageFromBreakdown(breakdownOf(1, 0, 1), {
+      apiCalls: 3,
+      apiCallsEstimated: true,
+      contextUsed: 42,
+      contextMax: 200,
+    });
+    expect(u).toMatchObject({ apiCalls: 3, apiCallsEstimated: true, contextUsed: 42, contextMax: 200 });
+  });
+
+  it('估算兜底必带 approx —— 估算值绝不能当真实数据入账', () => {
+    // 反例锚点：OmpAdapter 的 usage_update 兜底分支曾漏标 approx（:713-720），
+    // 令 chars/1.7 估算被当成真实 token 计进统计。
+    const u = approxUsage(170, { contextUsed: 50, contextMax: 200, apiCalls: 2, apiCallsEstimated: true });
+    expect(u.approx).toBe(true);
+    expect(u.outputTokens).toBe(100);
+    expect(u.contextUsed).toBe(50);
+  });
+});
+
+describe('TurnUsageAccumulator', () => {
+  it('快照与结算行同源：同一累计下逐字段一致（原本只靠注释保证的那条）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addRaw({ input: 100, cacheRead: 30, cacheWrite: 10, output: 20 }, { calls: 1 });
+    acc.setContext({ used: 140, max: 1000 });
+    const snap = acc.snapshot()!;
+    const row = acc.finish()!;
+    expect(row.inputTokens).toBe(snap.inputTokens);
+    expect(row.outputTokens).toBe(snap.outputTokens);
+    expect(row.cachedInputTokens).toBe(snap.cachedInputTokens);
+    expect(row.apiCalls).toBe(snap.apiCalls);
+    expect(row.contextUsed).toBe(snap.contextUsed);
+  });
+
+  it('snapshot 纯只读：调用不消费挂起池，也不清本回合账', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.hold(breakdownOf(10, 0, 5), { calls: 2 });
+    expect(acc.snapshot()!.inputTokens).toBe(10);
+    expect(acc.snapshot()!.apiCalls).toBe(2);
+    expect(acc.peekHeld()).toEqual(breakdownOf(10, 0, 5));
+  });
+
+  it('includeHeld:false 只读本回合账（claude 挂起期快照不得读 result 累计）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 0));
+    acc.hold(breakdownOf(7, 0, 3));
+    expect(acc.snapshot({ includeHeld: false })!.inputTokens).toBe(100);
+    expect(acc.snapshot()!.inputTokens).toBe(107);
+  });
+
+  it('finish 默认并入并清空挂起池；重复 finish 不双计', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10));
+    acc.hold(breakdownOf(5, 0, 1), { calls: 3 });
+    expect(acc.finish()).toMatchObject({ inputTokens: 105, outputTokens: 11, apiCalls: 3 });
+    // 挂起池已清：再取为 undefined。
+    expect(acc.takeHeld()).toBeUndefined();
+  });
+
+  it('finish(takeHeld:false) 保留挂起池（跨回合待结算池场景）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.hold(breakdownOf(5, 0, 1));
+    acc.finish({ takeHeld: false });
+    expect(acc.peekHeld()).toEqual(breakdownOf(5, 0, 1));
+  });
+
+  it('显式 apiCalls 覆盖累计值（claude 用引擎 num_turns，不是逐 step 加）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.bumpCalls(4);
+    acc.add(breakdownOf(100, 0, 10));
+    expect(acc.finish({ apiCalls: 7 })!.apiCalls).toBe(7);
+  });
+
+  it('估算标记随累计保留，也可由 finish 覆盖', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.bumpCalls(3, { estimated: true });
+    acc.add(breakdownOf(1, 0, 1));
+    expect(acc.finish()!.apiCallsEstimated).toBe(true);
+
+    const acc2 = new TurnUsageAccumulator();
+    acc2.reset();
+    acc2.add(breakdownOf(1, 0, 1));
+    expect(acc2.finish({ apiCalls: 2, apiCallsEstimated: false })!.apiCallsEstimated).toBeUndefined();
+  });
+
+  it('零累计：snapshot 返回 null、finish 返回 undefined', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    expect(acc.snapshot()).toBeNull();
+    expect(acc.finish()).toBeUndefined();
+  });
+
+  it('只有调用计数、无 token 的回合仍产出统计行（omp fallback 路径口径）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.bumpCalls(2, { estimated: true });
+    acc.setContext({ used: 50, max: 200 });
+    const u = acc.finish()!;
+    expect(u).toMatchObject({ apiCalls: 2, apiCallsEstimated: true, contextUsed: 50, contextMax: 200 });
+    expect(u.approx).toBeUndefined();
+  });
+
+  it('reset 彻底归零（含挂起池与估算标记）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.add(breakdownOf(9, 0, 9), { calls: 1, callsEstimated: true });
+    acc.hold(breakdownOf(1, 0, 1), { calls: 1 });
+    acc.setContext({ used: 5 });
+    acc.reset();
+    expect(acc.isEmpty()).toBe(true);
+    expect(acc.snapshot()).toBeNull();
+    expect(acc.finish()).toBeUndefined();
+  });
+
+  it('add 对已归一值幂等：cached ⊆ input 不被重复相加', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(600, 500, 20));
+    acc.add(breakdownOf(600, 500, 20));
+    expect(acc.finish()).toMatchObject({ inputTokens: 1200, cachedInputTokens: 1000, outputTokens: 40 });
+  });
+
+  it('addRaw 对 omp 语义（input 不含缓存）补回 cache —— 消息行与检查点行口径就此一致', () => {
+    // 反例锚点：omp 至今未归一，SessionManager.ts:5834 直取 u.inputTokens 建检查点行，
+    // 同回合比消息行少一份 cache read。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addRaw({ input: 1000, cacheRead: 11800, output: 200 });
+    expect(acc.finish()!.inputTokens).toBe(12800);
+  });
+});
+
+/**
+ * `add` / `hold` 的**入口归一**锚点（2026-09-20 对抗评审 M1）。
+ *
+ * 模块卖点是「让双计 cache 在结构上不可表达」，而 `add()` 的 JSDoc 承诺「内部再过一次
+ * 幂等归一」—— 旧实现只有 `addBreakdown`，没有归一。后果：喂进**未归一**的原始差值
+ * （第三方端点 `cached > input`，codex 差分与 opencode 消息级兜底都可能产出这种值）时
+ * 与已归一的历史相加，出口归一会把对方已含的 cache 再加一遍；而 `snapshot()` 不走出口
+ * 归一 → 快照与结算行口径分叉。
+ */
+describe('turnUsage 入口归一（add / hold / snapshotFromBreakdown）', () => {
+  it('★ add 喂半归一值不双计，且 snapshot 与 finish 同口径', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(600, 500, 20)); // 已归一（cached ≤ input）
+    acc.add(breakdownOf(100, 500, 20)); // 未归一（第三方端点 raw diff）
+    const snap = acc.snapshot()!;
+    const row = acc.finish()!;
+    // 正确总量 = 已归一的 600 + 归一后的 600 = 1200（不归一会得到 1700）
+    expect(row.inputTokens).toBe(1200);
+    expect(snap.inputTokens).toBe(1200);
+    expect(snap.inputTokens).toBe(row.inputTokens);
+    expect(snap.cachedInputTokens).toBe(row.cachedInputTokens);
+  });
+
+  it('★ hold 同样入口归一（池里只存已归一的量）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.hold(breakdownOf(600, 500, 20));
+    acc.hold(breakdownOf(100, 500, 20)); // 未归一
+    acc.add(breakdownOf(0, 0, 0));
+    expect(acc.finish()!.inputTokens).toBe(1200);
+  });
+
+  it('★ snapshotFromBreakdown 入口归一：与 usageFromBreakdown 同口径', () => {
+    const raw = breakdownOf(100, 500, 20); // 未归一
+    expect(snapshotFromBreakdown(raw, 1)!.inputTokens).toBe(usageFromBreakdown(raw).inputTokens);
+  });
+});
+
+/**
+ * **按模型分账**（`byModel`）锚点 —— 2026-09-20 真机实测坐实的那条口径。
+ *
+ * 事实来源：`scripts/probe-claude-subagent-usage.mjs` 对 claude CLI 2.1.274 单次
+ * 实测（`.dev/probe-subagent-usage/stream.jsonl`）——
+ *   · 主线程 2 次 API 调用 = `result.usage` = `modelUsage['k3-256k[1m]']`
+ *     = in+cr 39321 / out 171；
+ *   · 子代理（`run_in_background:false` 的 Explore）3 次调用**不在** `result.usage` 里，
+ *     只出现在 `modelUsage['k3-256k[1M]']` = in+cr 38646 / out 526；
+ *   · 两笔合计 77967 / 697 才是这个回合真实烧掉的量。
+ * 故本文件钉两条：①多模型喂法下**各段之和 ≡ 总量**（结构性，不靠调用方自觉）；
+ * ②`takeHeld` 语义扩展后分账挂起槽与总量槽**同步增减**（否则 Σ段 ≠ 总量）。
+ */
+describe('turnUsage 按模型分账', () => {
+  it('★ 多模型回合：段各带模型名，且 Σ段 ≡ 总量（实测两笔：39321/171 + 38646/526）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(39321, 25856, 171), { model: 'k3-256k[1m]', calls: 2 });
+    acc.add(breakdownOf(38646, 32512, 526), { model: 'k3-256k[1M]', calls: 3 });
+    const row = acc.finish()!;
+    expect(row.inputTokens).toBe(77967);
+    expect(row.outputTokens).toBe(697);
+    expect(row.byModel).toEqual([
+      { model: 'k3-256k[1M]', inputTokens: 38646, outputTokens: 526, cachedInputTokens: 32512, calls: 3 },
+      { model: 'k3-256k[1m]', inputTokens: 39321, outputTokens: 171, cachedInputTokens: 25856, calls: 2 },
+    ]);
+    const sum = (row.byModel ?? []).reduce(
+      (a, s) => ({ i: a.i + s.inputTokens, o: a.o + s.outputTokens, c: a.c + (s.cachedInputTokens ?? 0) }),
+      { i: 0, o: 0, c: 0 },
+    );
+    expect(sum).toEqual({ i: row.inputTokens, o: row.outputTokens, c: row.cachedInputTokens ?? 0 });
+  });
+
+  it('单模型回合不建 byModel 键（零值/单段不建键的同一纪律）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 20, 5));
+    const row = acc.finish()!;
+    expect('byModel' in row).toBe(false);
+  });
+
+  it('同名模型多次进账合成一段（大小写变体不在此合并 —— 归一在统计侧读时做）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { model: 'm-a', calls: 1 });
+    acc.add(breakdownOf(50, 0, 5), { model: 'm-a', calls: 2 });
+    acc.add(breakdownOf(7, 0, 1), { model: 'm-b' });
+    const row = acc.finish()!;
+    expect(row.byModel).toEqual([
+      { model: 'm-a', inputTokens: 150, outputTokens: 15, calls: 3 },
+      { model: 'm-b', inputTokens: 7, outputTokens: 1 },
+    ]);
+  });
+
+  it('★ 挂起池分账：finish 默认并入并清空挂起段；takeHeld:false 「并入但保留」——段同样含且池不清', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { model: 'main', calls: 1 });
+    acc.hold(breakdownOf(900, 0, 90), { model: 'sub', calls: 4 });
+    const taken = acc.finish()!;
+    expect(taken.inputTokens).toBe(1000);
+    expect(taken.byModel?.map((s) => s.model)).toEqual(['main', 'sub']);
+
+    const acc2 = new TurnUsageAccumulator();
+    acc2.reset();
+    acc2.add(breakdownOf(100, 0, 10), { model: 'main', calls: 1 });
+    acc2.hold(breakdownOf(900, 0, 90), { model: 'sub', calls: 4 });
+    // takeHeld:false = 「并入总量但保留池」（peekHeld 进总量，既有语义），
+    // 段必须照抄：否则 Σ段 < 总量（口径分叉）。池保留 → 再 finish 仍是同一笔。
+    const kept = acc2.finish({ takeHeld: false })!;
+    expect(kept.inputTokens).toBe(1000);
+    expect(kept.byModel).toEqual([
+      { model: 'main', inputTokens: 100, outputTokens: 10, calls: 1 },
+      { model: 'sub', inputTokens: 900, outputTokens: 90, calls: 4 },
+    ]);
+    expect(acc2.peek()).toEqual(breakdownOf(100, 0, 10));
+    expect(acc2.finish()!.inputTokens).toBe(1000);
+  });
+
+  it('takeHeld 取走后分账挂起槽同步清空（再 finish 不重复带上子代理那笔）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { model: 'main' });
+    acc.hold(breakdownOf(900, 0, 90), { model: 'sub' });
+    acc.takeHeld();
+    const row = acc.finish()!;
+    expect(row.inputTokens).toBe(100);
+    expect(row.byModel).toEqual([{ model: 'main', inputTokens: 100, outputTokens: 10 }]);
+  });
+
+  it('snapshot 与 finish 同口径含分账（检查点行同样按真模型计费）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { model: 'main', calls: 1 });
+    acc.hold(breakdownOf(900, 0, 90), { model: 'sub', calls: 4 });
+    const snap = acc.snapshot()!;
+    const row = acc.finish()!;
+    expect(snap.byModel).toEqual(row.byModel);
+    expect(snap.inputTokens).toBe(row.inputTokens);
+  });
+
+  it('reset 清空分账（跨回合不残留）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { model: 'm-a' });
+    acc.hold(breakdownOf(50, 0, 5), { model: 'm-b' });
+    acc.reset();
+    acc.add(breakdownOf(3, 0, 1), { model: 'm-c' });
+    expect(acc.finish()!.byModel).toEqual([{ model: 'm-c', inputTokens: 3, outputTokens: 1 }]);
+  });
+
+  it('★ 第三方端点逐条目归一：B 段（cached > input）先归一再相加，Σ段 ≡ 总量且不双计', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    // A：已归一（cached ≤ input）；B：端点把缓存单列（raw input=0 / cacheRead=500）
+    acc.add(breakdownOf(1000, 0, 10), { model: 'm-a' });
+    acc.add(breakdownOf(0, 500, 20), { model: 'm-b' });
+    const row = acc.finish()!;
+    // 正确总量 = 1000 + (0+500) = 1500（若先合成总量再归一会得到错误的 1000）
+    expect(row.inputTokens).toBe(1500);
+    expect(row.byModel).toEqual([
+      { model: 'm-a', inputTokens: 1000, outputTokens: 10 },
+      { model: 'm-b', inputTokens: 500, cachedInputTokens: 500, outputTokens: 20 },
+    ]);
+    expect((row.byModel ?? []).reduce((a, s) => a + s.inputTokens, 0)).toBe(row.inputTokens);
+  });
+});
+
+/**
+ * 对抗评审 S4/S5 回归（2026-09-21）：
+ *  · S4 — `hold` 缺 `callsEstimated` 透传，挂起池并入时会静默丢掉「calls 是估算值」，
+ *    估算数字被当真实数据（与「估算必带 approx」同一契约）；
+ *  · S5 — `finish()` 对 `models`/`heldModels` 同名键直接拼接会产出**同名重复段**
+ *    （落盘 JSON 重复键名，看着像两笔不同模型的账）。
+ */
+describe('turnUsage 分账评审修复（S4/S5）', () => {
+  it('★ hold 的 callsEstimated 跟到结算行（估算标记不被挂起池吞掉）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(10, 0, 1), { calls: 1 });
+    acc.hold(breakdownOf(90, 0, 9), { calls: 2, callsEstimated: true, model: 'sub' });
+    const row = acc.finish()!;
+    expect(row.apiCalls).toBe(3);
+    expect(row.apiCallsEstimated).toBe(true);
+  });
+
+  it('★ 同名模型的两槽合并成一段（add 一笔 + hold 一笔 → 一条段）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 10, 10), { calls: 1, model: 'm-a' });
+    acc.hold(breakdownOf(50, 5, 5), { calls: 2, model: 'm-a' });
+    const row = acc.finish()!;
+    expect(row.byModel).toEqual([{ model: 'm-a', inputTokens: 150, outputTokens: 15, cachedInputTokens: 15, calls: 3 }]);
+    expect(row.inputTokens).toBe(150); // Σ段 ≡ 总量
+  });
+
+  it('snapshot 同样合并同名段（检查点行不出现重复键）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 10), { calls: 1, model: 'm-a' });
+    acc.hold(breakdownOf(50, 0, 5), { calls: 2, model: 'm-a' });
+    const snap = acc.snapshot()!;
+    expect(snap.byModel?.filter((s) => s.model === 'm-a')).toHaveLength(1);
+  });
+});

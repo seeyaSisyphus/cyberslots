@@ -14,6 +14,7 @@
 
 import { spawnSync } from 'node:child_process';
 
+import { createCliVersionProbe } from '../cliVersionProbe';
 import { spawnProbe } from '../spawnProbe';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -93,38 +94,29 @@ export function claudeSpawnEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
   return env;
 }
 
-let cachedVersion: string | null | undefined; // undefined=未探测 null=失败
-let failedAt = 0; // 失败缓存 5 分钟（应用先启动、CLI 后安装，5 分钟内重新探测）
-let probedEntry: string | undefined; // 上次探测的入口 — 自定义命令变化时自动重探
-const PROBE_FAIL_TTL = 300_000;
+/** 版本探测（缓存 / 失败 TTL / 入口变化作废 / 同步异步同源）收在共享件
+ *  `../cliVersionProbe`；这里只留 claude 的协议知识：跑哪条命令、超时、env 表、
+ *  版本串解析。 */
+const cliProbe = createCliVersionProbe<string | undefined>({
+  resolve: (explicitEntry) => {
+    const spec = resolveClaudeCli(['--version'], explicitEntry);
+    return {
+      command: spec.command,
+      args: spec.args,
+      shell: spec.shell ?? false,
+      // claude 自己的 env 表（CLI 靠它决定可执行名与 1M 等开关）——须在 spawn 前求值。
+      env: claudeSpawnEnv(spec),
+    };
+  },
+  timeoutMs: 10_000,
+  // 输出形如 `2.1.220 (Claude Code)`。
+  parse: (out) => out.trim().match(/(\d+\.\d+\.\d+)/)?.[1],
+  // 自定义启动命令改变 → 旧缓存作废（否则设置改了也不生效）。
+  cacheKey: (explicitEntry) => explicitEntry?.trim() ?? '',
+});
 
 function probeVersion(explicitEntry?: string): string | undefined {
-  const entryKey = explicitEntry?.trim() || '';
-  // 自定义启动命令改变 → 旧缓存作废，重新探测（否则设置改了也不生效）。
-  if (entryKey !== probedEntry) {
-    cachedVersion = undefined;
-    failedAt = 0;
-    probedEntry = entryKey;
-  }
-  if (typeof cachedVersion === 'string') return cachedVersion;
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return undefined;
-  try {
-    const spec = resolveClaudeCli(['--version'], explicitEntry);
-    const res = spawnSync(spec.command, spec.args, {
-      shell: spec.shell ?? false,
-      windowsHide: true,
-      encoding: 'utf8',
-      timeout: 10_000,
-      env: claudeSpawnEnv(spec),
-    });
-    // 输出形如 `2.1.220 (Claude Code)`。
-    const m = (res.stdout ?? '').trim().match(/(\d+\.\d+\.\d+)/);
-    cachedVersion = m ? m[1] : null;
-  } catch {
-    cachedVersion = null;
-  }
-  if (cachedVersion === null) failedAt = Date.now();
-  return cachedVersion ?? undefined;
+  return cliProbe.version(explicitEntry);
 }
 
 /** /goal 斜杠命令可用性的版本门（goal 对接见 ClaudeAdapter 的 setGoal）。
@@ -164,32 +156,8 @@ export function claudeSubagentModelOverridesAll(explicitEntry?: string): boolean
 }
 
 
-let versionProbe: Promise<string | undefined> | undefined;
 function probeVersionAsync(explicitEntry?: string): Promise<string | undefined> {
-  const entryKey = explicitEntry?.trim() || '';
-  if (entryKey !== probedEntry) {
-    cachedVersion = undefined;
-    failedAt = 0;
-    probedEntry = entryKey;
-  }
-  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
-  versionProbe ??= (async () => {
-    try {
-      const spec = resolveClaudeCli(['--version'], explicitEntry);
-      const res = await spawnProbe(spec, 10_000);
-      // 输出形如 `2.1.220 (Claude Code)`。
-      const m = res.stdout.trim().match(/(\d+\.\d+\.\d+)/);
-      cachedVersion = m ? m[1] : null;
-    } catch {
-      cachedVersion = null;
-    }
-    if (cachedVersion === null) failedAt = Date.now();
-    return cachedVersion ?? undefined;
-  })().finally(() => {
-    versionProbe = undefined;
-  });
-  return versionProbe;
+  return cliProbe.versionAsync(explicitEntry);
 }
 
 type ClaudeAuthStatus = { loggedIn: boolean; authMethod: 'oauth' | 'apikey' | 'none' };
@@ -409,7 +377,7 @@ export async function readClaudeSnapshotAsync(explicitEntry?: string): Promise<C
   return buildClaudeSnapshot(explicitEntry, version, auth);
 }
 
-/** 测试/重探用：清版本缓存。 */
+/** 测试/重探用：清版本缓存（转调共享探测的 reset —— 缓存态不再由本文件持有）。 */
 export function resetClaudeProbeCache(): void {
-  cachedVersion = undefined;
+  cliProbe.reset();
 }

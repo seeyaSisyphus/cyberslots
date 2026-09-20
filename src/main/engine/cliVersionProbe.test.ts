@@ -1,0 +1,177 @@
+/**
+ * cliVersionProbe 单测 —— 版本探测状态机的**唯一真源**回归锚点。
+ *
+ * 五家 `resolve*.ts` 此前各写一份（缓存 / 失败 TTL / 输入变化作废 / 同步异步两版），
+ * 于是差异就长在缝里：omp/opencode 改了 CLI 路径不作废缓存；claude/omp/opencode 的
+ * 异步去重**不带输入键**（并发问不同路径会串结果）；dsh 干脆没去重。本文件把这些
+ * 语义逐条钉住 —— 用真 `node -e` 当被测 CLI（确定、无外部依赖），断言的「有没有
+ * 重复探测」看 `resolve` 被调用几次（每次 spawn 必经它）。
+ */
+import { describe, expect, it } from 'vitest';
+
+import { CLI_VERSION_FAIL_TTL_MS, createCliVersionProbe, type CliVersionSpawnSpec } from './cliVersionProbe';
+
+/** 造一个「打印固定 stdout 的 CLI」：真 spawn node，零外部依赖。 */
+function fakeCli(stdout: string, opts?: { fail?: boolean }) {
+  let resolveCalls = 0;
+  const spec = {
+    resolve: (): CliVersionSpawnSpec => {
+      resolveCalls += 1;
+      return {
+        command: process.execPath,
+        args: ['-e', opts?.fail ? 'process.exit(3)' : `process.stdout.write(${JSON.stringify(stdout)})`],
+      };
+    },
+    timeoutMs: 10_000,
+    parse: (out: string): string | undefined => out.trim().match(/(\d+\.\d+\.\d+)/)?.[1],
+  };
+  return { spec, calls: () => resolveCalls };
+}
+
+describe('cliVersionProbe 状态机', () => {
+  it('成功结果缓存一次：第二次不再 spawn（同步 / 异步共用同一份缓存）', async () => {
+    const { spec, calls } = fakeCli('omp/17.1.8\n');
+    const probe = createCliVersionProbe<void>(spec);
+    expect(probe.version(undefined)).toBe('17.1.8');
+    expect(probe.version(undefined)).toBe('17.1.8');
+    expect(calls()).toBe(1);
+    // 异步路径吃同一份缓存（迁移前同步探测与快照探测各探一次）
+    await expect(probe.versionAsync(undefined)).resolves.toBe('17.1.8');
+    expect(calls()).toBe(1);
+  });
+
+  it('★ 失败 TTL：认不出 / 退出码非 0 → 按失败缓存，TTL 内不再探', () => {
+    const a = fakeCli('garbage');
+    const probeA = createCliVersionProbe<void>(a.spec);
+    expect(probeA.version(undefined)).toBeUndefined();
+    expect(probeA.version(undefined)).toBeUndefined();
+    expect(a.calls()).toBe(1);
+
+    const b = fakeCli('', { fail: true });
+    const probeB = createCliVersionProbe<void>(b.spec);
+    expect(probeB.version(undefined)).toBeUndefined();
+    expect(b.calls()).toBe(1);
+  });
+
+  it('TTL 过后重新探测（应用先启动、CLI 后安装的场景）', () => {
+    const { spec, calls } = fakeCli('garbage');
+    const probe = createCliVersionProbe<void>({ ...spec, failTtlMs: 0 });
+    expect(probe.version(undefined)).toBeUndefined();
+    expect(probe.version(undefined)).toBeUndefined();
+    expect(calls()).toBe(2);
+    expect(CLI_VERSION_FAIL_TTL_MS).toBe(300_000); // 默认窗口仍是 5 分钟
+  });
+
+  it('★ 输入变化作废缓存（含失败态）：omp/opencode 此前漏的就是这条', () => {
+    const { spec, calls } = fakeCli('1.2.3');
+    const probe = createCliVersionProbe<string | undefined>({ ...spec, cacheKey: (p) => p?.trim() ?? '' });
+    expect(probe.version('/a/cli')).toBe('1.2.3');
+    expect(probe.version('/a/cli')).toBe('1.2.3');
+    expect(calls()).toBe(1);
+    // 换路径 → 重探
+    expect(probe.version('/b/cli')).toBe('1.2.3');
+    expect(calls()).toBe(2);
+  });
+
+  it('未声明 cacheKey：单一进程级缓存，输入不参与作废（保持既有语义）', () => {
+    const { spec, calls } = fakeCli('1.2.3');
+    const probe = createCliVersionProbe<string | undefined>(spec);
+    expect(probe.version('/a/cli')).toBe('1.2.3');
+    expect(probe.version('/b/cli')).toBe('1.2.3');
+    expect(calls()).toBe(1);
+  });
+
+  it('readDirect 短路：命中即返回，不 spawn（dsh 源码树读 package.json）', () => {
+    const { spec, calls } = fakeCli('9.9.9');
+    const probe = createCliVersionProbe<void>({ ...spec, readDirect: () => '3.2.1' });
+    expect(probe.version(undefined)).toBe('3.2.1');
+    expect(calls()).toBe(0);
+  });
+
+  it('★ 异步并发同键去重：只 spawn 一次（同一次探测共享在途 Promise）', async () => {
+    const { spec, calls } = fakeCli('5.0.1');
+    const probe = createCliVersionProbe<void>(spec);
+    const [a, b] = await Promise.all([probe.versionAsync(undefined), probe.versionAsync(undefined)]);
+    expect([a, b]).toEqual(['5.0.1', '5.0.1']);
+    expect(calls()).toBe(1);
+  });
+
+  it('★ 异步并发**不同键**各自独立：不把 A 的版本回给问 B 的调用方', async () => {
+    let n = 0;
+    const probe = createCliVersionProbe<string>({
+      resolve: (arg) => {
+        n += 1;
+        // 入参决定打印哪个版本（模拟两个会话配了不同 CLI 路径）
+        return { command: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(`${arg}.0.0`)})`] };
+      },
+      timeoutMs: 10_000,
+      parse: (out) => out.trim(),
+      cacheKey: (p) => p,
+    });
+    const [a, b] = await Promise.all([probe.versionAsync('1'), probe.versionAsync('2')]);
+    expect(a).toBe('1.0.0');
+    expect(b).toBe('2.0.0');
+    expect(n).toBe(2);
+  });
+
+  it('进程 env 透传（claude 的 claudeSpawnEnv 走这条）：有值才建键，缺省继承', async () => {
+    const probe = createCliVersionProbe<void>({
+      resolve: () => ({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(process.env.CY_PROBE_MARK ?? "none")'],
+        env: { ...process.env, CY_PROBE_MARK: '7.7.7' },
+      }),
+      timeoutMs: 10_000,
+      parse: (out) => out.trim(),
+    });
+    expect(probe.version(undefined)).toBe('7.7.7');
+  });
+
+  it('★ 交错键：先发的**慢**探测完成时键已换 → 结果只回调用方，不写进别人的缓存', async () => {
+    const probe = createCliVersionProbe<string>({
+      resolve: (arg) => ({
+        command: process.execPath,
+        args: [
+          '-e',
+          arg === 'slow'
+            ? "setTimeout(() => process.stdout.write('9.9.9'), 150)"
+            : "process.stdout.write('1.1.1')",
+        ],
+      }),
+      timeoutMs: 10_000,
+      parse: (out) => out.trim(),
+      cacheKey: (p) => p,
+    });
+    const slow = probe.versionAsync('slow'); // 先发：慢
+    const fast = probe.versionAsync('fast'); // 后发：快，且换了键
+    expect(await fast).toBe('1.1.1');
+    expect(await slow).toBe('9.9.9'); // 慢的那个照样拿到自己的结果（不串台）
+    // 慢探测落定时当前键是 'fast'：它的 9.9.9 不得污染 fast 的缓存
+    expect(await probe.versionAsync('fast')).toBe('1.1.1');
+  });
+
+  it('★ peek 只读已有结论、绝不 spawn（dsh 的 dshInstalledStatic 走这条语义）', () => {
+    const { spec, calls } = fakeCli('1.4.0');
+    const probe = createCliVersionProbe<void>(spec);
+    expect(probe.peek()).toBeUndefined(); // 未探测 → undefined（不要证否）
+    expect(calls()).toBe(0);
+    expect(probe.version(undefined)).toBe('1.4.0');
+    expect(probe.peek()).toBe('1.4.0');
+
+    // 探测失败不回报（「没装」与「装了」是两回事）
+    const bad = fakeCli('garbage');
+    const probe2 = createCliVersionProbe<void>(bad.spec);
+    probe2.version(undefined);
+    expect(probe2.peek()).toBeUndefined();
+    expect(bad.calls()).toBe(1);
+  });
+
+  it('reset 清缓存（测试 / 诊断口）', () => {
+    const { spec, calls } = fakeCli('1.0.0');
+    const probe = createCliVersionProbe<void>(spec);
+    expect(probe.version(undefined)).toBe('1.0.0');
+    probe.reset();
+    expect(probe.version(undefined)).toBe('1.0.0');
+    expect(calls()).toBe(2);
+  });
+});

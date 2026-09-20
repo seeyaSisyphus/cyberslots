@@ -1,0 +1,178 @@
+/**
+ * cliVersionProbe — CLI 版本探测的**状态机唯一实现**（缓存 / 失败 TTL / 输入变化作废 /
+ * in-flight 去重）+ 同步/异步 spawn 原语。
+ *
+ * 背景：5 个 `resolve*.ts`（claude / omp / opencode / dsh / antigravity）各自手写一份
+ * 「成功缓存一次 + 失败缓存 5 分钟 + 同步/异步两版」的状态机，于是同一类错被独立地
+ * 写对又写错（本次提取的实测差异）：
+ *   · **输入变化不作废缓存**：claude 记 `probedEntry`、dsh 记 `probedKey`，而 omp /
+ *     opencode 没有 —— 用户在设置里改了 CLI 路径，版本读数（以及以版本为闸的能力门）
+ *     仍是旧 CLI 的；
+ *   · **异步探测的 in-flight 去重不带输入键**：claude / omp / opencode 三家用模块级
+ *     `versionProbe ??=` 去重，第二个并发调用（**不同入参**）会拿到第一个的结果；
+ *     dsh 干脆没去重（并发各 spawn 一次）;
+ *   · 同步/异步各写一遍，异步版漏个守卫就与同步版口径分叉。
+ *
+ * 本模块把这些收成一份，**取版本的原语仍由各引擎自持**（属协议知识）：跑哪条 CLI、
+ * 超时多少、stdout 怎么解析、"不 spawn 的捷径"（dsh 源码树直接读 package.json）
+ * 全走注入 —— 本模块只定缓存语义。
+ *
+ * **刻意不做的事**：
+ *   · 版本串解析（`2.1.220 (Claude Code)` / `omp/17.1.8` / `x.y.z-beta` 各不同）→ `parse`；
+ *   · 超时（实测 claude 10s / omp·dsh 8s / opencode 5s）与进程 env（claude 需
+ *     `claudeSpawnEnv`）→ 参数；
+ *   · 版本**比较**与能力门（`>=` 语义、探测失败保守放行/保守保留）→ 留各引擎。
+ */
+
+import { spawnSync } from 'node:child_process';
+
+import { spawnProbe } from './spawnProbe';
+
+/** 探测失败的重试窗口（ms）：应用先启动、CLI 后安装时 5 分钟内重新探测。 */
+export const CLI_VERSION_FAIL_TTL_MS = 300_000;
+
+/** 一次探测要跑的进程（各引擎的 `resolveXxxCli` 产物）。 */
+export interface CliVersionSpawnSpec {
+  command: string;
+  args: string[];
+  shell?: boolean;
+  /** 进程 env（claude 需要它的 env 表）；缺省继承（**不建键**）。 */
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface CliVersionProbeSpec<Arg> {
+  /** 解析本次要跑的启动命令 —— 引擎的协议知识（`resolveClaudeCli` / `resolveDshLaunch` …）。 */
+  resolve: (arg: Arg) => CliVersionSpawnSpec;
+  /** spawn 超时（ms）。 */
+  timeoutMs: number;
+  /** stdout → 版本串；`undefined` = 认不出（按**失败**缓存，5 分钟内不再探）。 */
+  parse: (stdout: string) => string | undefined;
+  /** 不 spawn 的捷径（dsh 源码树形态直接读 package.json：整棵依赖树冷启动太贵）。
+   *  命中即返回，不再 spawn。 */
+  readDirect?: (arg: Arg) => string | undefined;
+  /** 缓存键：键变化即作废旧缓存（**含失败态**）。缺省 = 单一进程级缓存，永不作废。
+   *  同键的异步并发调用共享一次 spawn；不同键各自独立（不会串结果）。 */
+  cacheKey?: (arg: Arg) => string;
+  /** 失败 TTL 覆盖（缺省 `CLI_VERSION_FAIL_TTL_MS`）。 */
+  failTtlMs?: number;
+}
+
+export interface CliVersionProbe<Arg> {
+  /** 同步探测（启动 / 会话路径；会阻塞事件循环 —— UI 侧请用 `versionAsync`）。 */
+  version: (arg: Arg) => string | undefined;
+  /** 异步探测（UI 快照路径）：不阻塞主进程，同键 in-flight 去重。 */
+  versionAsync: (arg: Arg) => Promise<string | undefined>;
+  /** **只读已有结论、绝不 spawn**（「已探测到过版本吗」这类静态判定用 —— dsh 的
+   *  `dshInstalledStatic` 就在这条语义上）。未探测 / 探测失败 → `undefined`。
+   *  刻意**不看入参**：调用方要的是「这台机器上到底探到过版本没有」，
+   *  而不是「这个入参对应的版本」（后者请走 `version`）。 */
+  peek: () => string | undefined;
+  /** 清缓存（测试 / 诊断用）。 */
+  reset: () => void;
+}
+
+/**
+ * 建一个版本探测实例。返回的 `version` / `versionAsync` 共用同一份缓存 ——
+ * 两条路径不会各探一次（历史上同步探测与快照探测分开走，同一进程内会重复 spawn）。
+ */
+export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliVersionProbe<Arg> {
+  const failTtl = spec.failTtlMs ?? CLI_VERSION_FAIL_TTL_MS;
+  /** `undefined` = 未探测；`null` = 探测失败（TTL 内不再探）；字符串 = 成功（永不重探）。 */
+  let cached: string | null | undefined;
+  let failedAt = 0;
+  let probedKey: string | undefined;
+  let inFlight: { key: string; promise: Promise<string | undefined> } | undefined;
+
+  const keyOf = (arg: Arg): string => spec.cacheKey?.(arg) ?? '';
+  /** 输入变化即作废（只对声明了 `cacheKey` 的引擎生效）。 */
+  const invalidateIfKeyChanged = (key: string): void => {
+    if (!spec.cacheKey || key === probedKey) return;
+    cached = undefined;
+    failedAt = 0;
+    probedKey = key;
+  };
+  /** 结果落缓存：`undefined` → 记失败时刻（TTL 起点）。 */
+  const settle = (value: string | undefined): string | undefined => {
+    cached = value ?? null;
+    if (cached === null) failedAt = Date.now();
+    return cached ?? undefined;
+  };
+  /** 落缓存前先确认「这次探测的键仍是当前键」——交错时序下（先发的慢探测 + 后发换了
+   *  入参的快探测）慢的那个完成时当前键已换，它的结果**只能回给它的调用方**，
+   *  不得写进另一个键的缓存（否则后续同键调用会拿到别的 CLI 的版本）。 */
+  const settleByKey = (key: string, value: string | undefined): string | undefined => {
+    if (spec.cacheKey && key !== probedKey) return value;
+    return settle(value);
+  };
+  const usable = (): string | undefined | 'miss' => {
+    if (typeof cached === 'string') return cached;
+    if (cached === null && Date.now() - failedAt < failTtl) return undefined;
+    return 'miss';
+  };
+
+  const spawnSyncOnce = (arg: Arg): string | undefined => {
+    const direct = spec.readDirect?.(arg);
+    if (direct) return direct;
+    const s = spec.resolve(arg);
+    const res = spawnSync(s.command, s.args, {
+      shell: s.shell ?? false,
+      windowsHide: true,
+      encoding: 'utf8',
+      timeout: spec.timeoutMs,
+      // 有 env 才建键：其余引擎继承进程 env（与迁移前逐字一致）。
+      ...(s.env ? { env: s.env } : {}),
+    });
+    return spec.parse(res.stdout ?? '');
+  };
+
+  return {
+    version(arg: Arg): string | undefined {
+      invalidateIfKeyChanged(keyOf(arg));
+      const hit = usable();
+      if (hit !== 'miss') return hit;
+      const key = keyOf(arg);
+      try {
+        return settleByKey(key, spawnSyncOnce(arg));
+      } catch {
+        return settleByKey(key, undefined);
+      }
+    },
+
+    versionAsync(arg: Arg): Promise<string | undefined> {
+      invalidateIfKeyChanged(keyOf(arg));
+      const hit = usable();
+      if (hit !== 'miss') return Promise.resolve(hit);
+      const key = keyOf(arg);
+      // 同键共享在途探测；不同键各自独立（迁移前共享同一 Promise 会把 A 的版本
+      // 回给并发问 B 的调用方 —— 两个会话配了不同 CLI 路径时就会发生）。
+      if (!inFlight || inFlight.key !== key) {
+        const promise = (async (): Promise<string | undefined> => {
+          try {
+            const direct = spec.readDirect?.(arg);
+            if (direct) return settleByKey(key, direct);
+            const s = spec.resolve(arg);
+            const res = await spawnProbe({ command: s.command, args: s.args, shell: s.shell ?? false, env: s.env }, spec.timeoutMs);
+            return settleByKey(key, spec.parse(res.stdout));
+          } catch {
+            return settleByKey(key, undefined);
+          }
+        })().finally(() => {
+          if (inFlight?.promise === promise) inFlight = undefined;
+        });
+        inFlight = { key, promise };
+      }
+      return inFlight.promise;
+    },
+
+    peek(): string | undefined {
+      return typeof cached === 'string' ? cached : undefined;
+    },
+
+    reset(): void {
+      cached = undefined;
+      failedAt = 0;
+      probedKey = undefined;
+      inFlight = undefined;
+    },
+  };
+}

@@ -7,9 +7,8 @@
  * opencode.exe，可直接 spawn，无 .cmd 包装问题。
  */
 
-import { spawnSync } from 'node:child_process';
 
-import { spawnProbe } from '../spawnProbe';
+import { createCliVersionProbe } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -53,51 +52,27 @@ export function opencodeInstalled(): boolean {
   return probeVersion() !== undefined;
 }
 
-// 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟 — 短 TTL 会让选择器
-// 展开时的配置重读反复 spawn 未安装 CLI。同步版保留给启动/会话等现有调用，
-// UI 快照走 probeVersionAsync（spawn 不阻塞主进程事件循环）。
-let cachedVersion: string | null | undefined; // undefined = 未探测；null = 探测失败
-let failedAt = 0; // 失败缓存 5 分钟（应用先启动、CLI 后安装，5 分钟内重新探测）
-const PROBE_FAIL_TTL = 300_000;
+// 版本探测（缓存 / 失败 TTL / 同步异步同源）收在共享件 `../cliVersionProbe`；
+// 这里只留 opencode 的协议知识：跑哪条命令、超时、版本串解析。
+// 无 cacheKey：本引擎的探测不吃入参（`resolveOpencodeCli` 的显式路径目前只用于
+// 会话启动，快照探测按 PATH/托管安装取版本）—— 与迁移前逐字同语义。
+const cliProbe = createCliVersionProbe<void>({
+  resolve: () => resolveOpencodeCli(['--version']),
+  timeoutMs: 5_000,
+  parse: (out) => {
+    const v = out.trim();
+    return /^\d+\.\d+/.test(v) ? v : undefined;
+  },
+});
+
+/** 同步探测（启动 / 会话路径）。 */
 function probeVersion(): string | undefined {
-  if (typeof cachedVersion === 'string') return cachedVersion;
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return undefined;
-  try {
-    const spec = resolveOpencodeCli(['--version']);
-    const res = spawnSync(spec.command, spec.args, {
-      shell: spec.shell ?? false,
-      windowsHide: true,
-      encoding: 'utf8',
-      timeout: 5_000,
-    });
-    const v = (res.stdout ?? '').trim();
-    cachedVersion = /^\d+\.\d+/.test(v) ? v : null;
-  } catch {
-    cachedVersion = null;
-  }
-  if (cachedVersion === null) failedAt = Date.now();
-  return cachedVersion ?? undefined;
+  return cliProbe.version(undefined);
 }
 
-let versionProbe: Promise<string | undefined> | undefined;
+/** 异步探测（UI 快照路径；spawn 不阻塞主进程事件循环）。 */
 function probeVersionAsync(): Promise<string | undefined> {
-  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
-  versionProbe ??= (async () => {
-    try {
-      const spec = resolveOpencodeCli(['--version']);
-      const res = await spawnProbe(spec, 5_000);
-      const v = res.stdout.trim();
-      cachedVersion = /^\d+\.\d+/.test(v) ? v : null;
-    } catch {
-      cachedVersion = null;
-    }
-    if (cachedVersion === null) failedAt = Date.now();
-    return cachedVersion ?? undefined;
-  })().finally(() => {
-    versionProbe = undefined;
-  });
-  return versionProbe;
+  return cliProbe.versionAsync(undefined);
 }
 
 /** 静态只读快照（不启动 server）：CLI 安装状态/版本/全局配置文件存在性。 */

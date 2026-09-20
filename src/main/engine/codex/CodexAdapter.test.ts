@@ -274,6 +274,58 @@ describe('CodexAdapter 子代理用量并入与级联中断', () => {
     void adapter.dispose();
   });
 
+  it('★ 子代理用量带**子代理模型**入池 → 回合账按模型分账（子代理模型不再被记到主模型名下）', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.turnDone = () => {};
+    // spawn 声明子代理跑 k3-256k[1M]（app 支持逐角色配子代理模型）
+    as.onNotification('item/started', {
+      threadId: 'thread-parent',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c1', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-1'], model: 'k3-256k[1M]' },
+    });
+    // 卡片首帧即带模型徽标（子代理卡右侧模型位不再空白）
+    expect(upserts(events).find((e) => e.toolCallId === 'subagent:sub-1')?.content?.subagent?.model).toBe('k3-256k[1M]');
+    // 父回合基线
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100 },
+        last: { inputTokens: 1000, cachedInputTokens: 0, outputTokens: 100, totalTokens: 1100 },
+        modelContextWindow: 100000,
+      },
+    });
+    // 子代理线程用量 → 收卡入池（800/80，1 次调用）
+    as.onNotification('turn/started', { threadId: 'sub-1', turn: { id: 'sub-t' } });
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'sub-1',
+      tokenUsage: {
+        total: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 80 },
+        last: { inputTokens: 800, cachedInputTokens: 0, outputTokens: 80, totalTokens: 880 },
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'sub-1', turn: { id: 'sub-t', status: 'completed' } });
+    // 父回合自身：2000/200 + 1 次调用
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 300 },
+        last: { inputTokens: 2000, cachedInputTokens: 0, outputTokens: 200, totalTokens: 2200 },
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+
+    const ended = events.find((e) => e.type === 'turn.ended') as
+      | { usage?: { inputTokens?: number; outputTokens?: number; apiCalls?: number; byModel?: unknown } }
+      | undefined;
+    // 父线程口径同既有锚点：latestTotal − baseline = 3000/300（快照 `last` 各计 1 次调用）
+    expect(ended?.usage?.inputTokens).toBe(3800);
+    expect(ended?.usage?.outputTokens).toBe(380);
+    expect(ended?.usage?.apiCalls).toBe(3);
+    // 分账段只含**有模型名**的子代理那笔；父线程那笔由统计侧残差归行模型
+    expect(ended?.usage?.byModel).toEqual([{ model: 'k3-256k[1M]', inputTokens: 800, outputTokens: 80, calls: 1 }]);
+    void adapter.dispose();
+  });
+
   it('第三方兼容端点（inputTokens 不含缓存）→ 上行归一为 raw + cached，totalTokens 为回合合计', () => {
     const { adapter, as, events } = makeAdapter();
     as.turnDone = () => {};

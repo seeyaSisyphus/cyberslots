@@ -30,17 +30,20 @@ import type {
   PermissionMode,
   PermissionOptionView,
   PlanEntry,
-  SubagentTranscriptEntry,
   ToolCallContent,
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_TEXT_MAX, createTailCoalescer, truncateMiddle, type TailCoalescer } from '@shared/subagentTranscript';
+import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX, truncateMiddle } from '@shared/subagentTranscript';
+import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
+import { buildToolCard, buildToolContent, type ToolCardContentInput, type ToolCardOpts } from '../toolCard';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
+import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
 import { inlineImageMime, isTextLikePath } from '../attachments';
 import { ThinkSplitter } from '../thinkSplitter';
+import { addBreakdown, breakdownOf, bucketsToBreakdown, snapshotFromBreakdown, TurnUsageAccumulator } from '../turnUsage';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
@@ -73,26 +76,22 @@ interface OcQuestionFlow {
 
 /** task 派生子会话（子代理）的卡视图：子会话自己的过程流挂到父 task 卡上。
  *  part 是**全量快照**（同 partID 反复到达），故按 partID 记录已发长度自算增量
- *  （与主会话 partSent 同一口径）。 */
+ *  （与主会话 partSent 同一口径）。
+ *  **条目组装（seq / 环形窗口 / 尾沿节流 / 结构事件时序 / 进度行 / 工具条目修补）
+ *  全在共享件 `SubagentStream` 里** —— 本视图只留「协议知识」：增量自算、
+ *  splitter 隔离、订阅台账（订阅/退订在适配器侧，见 `subscribeChild` / `releaseChild`）。 */
 interface ChildSubagentView {
   /** 父卡 tool.upsert 锚点（父 task 的 callID）。 */
   toolCallId: string;
-  transcript: SubagentTranscriptEntry[];
-  seq: number;
-  openIdx?: number;
-  openKind?: 'text' | 'think';
   /** 子会话内 partID → 已下发字符数（text/reasoning 增量自算）。 */
   partSent: Map<string, number>;
-  /** 子会话内工具 callID → transcript 下标（结果到达时回填输出）。 */
-  toolAt: Map<string, number>;
   /** 子代理自己的 `<think>` 分流器 —— 与主会话共用会在主/子文本交错时串台。 */
   splitter: ThinkSplitter;
-  /** 卡面实时进度行（最新一段正文的末个非空行，≤160 字符）。 */
-  line?: string;
-  /** 尾沿节流器：正文续写合并重发（每卡一实例；终态/dispose 必须 cancel）。 */
-  coalescer: TailCoalescer;
-  /** 是否有挂起的尾沿重发（结构事件前据此补一刀，避免无谓的重复下发）。 */
-  tailDirty: boolean;
+  /** 过程流（共享件）：条目、seq、环形窗口、进度行、尾沿节流都在它里面。 */
+  stream: SubagentStream;
+  /** 子代理自报的模型（`providerID/modelID`，assistant 消息 info 带）——
+   *  子代理的 token 按它分账；缺席时那部分 token 由统计侧残差规则归行模型。 */
+  model?: string;
 }
 
 export interface OpencodeAdapterOptions {
@@ -138,13 +137,21 @@ function permissionOptions(): PermissionOptionView[] {
 /** 已知且刻意不渲染的 SSE 事件/part 类型 — 不进兼容审计。 */
 const KNOWN_IGNORED_SSE = new Set(['session.status', 'session.diff', 'session.updated', 'message.part.removed', 'message.removed', 'message.part.delta']);
 const KNOWN_IGNORED_PARTS = new Set(['step-start', 'snapshot', 'patch', 'file']);
-/** 子代理过程流环形上限（展开后按主对话同款管线渲染）。 */
-const SUBAGENT_TRANSCRIPT_MAX = 400;
-/** 子代理工具入参 / 工具结果的截断上限（展开区可读即可，全量会撑爆落盘）。 */
-const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
-const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
-/** 子代理过程流尾沿节流窗口（ms）：正文续写合并成一次重发，结构事件立即出卡。 */
-const SUBAGENT_TRANSCRIPT_FLUSH_MS = 300;
+/** 子代理工具入参 / 工具结果的截断上限（展开区可读即可，全量会撑爆落盘）。
+ *  共享件不再截工具文本（各家上限不同），**按本引擎的原口径截好再传入**。
+ *  过程流的环形上限（400）与尾沿节流窗口（300ms）改由共享件定死
+ *  （`SUBAGENT_TRANSCRIPT_MAX` / `SUBAGENT_PROGRESS_THROTTLE_MS`，取值与原一致）。 */
+
+/**
+ * 工具卡构造 opts（走共享件 `buildToolCard`）。
+ *
+ * `cleanTitle: 'never'` 是 **opencode 现状**：标题不做任何 `shellCommandTitle` 清洗，
+ * 直接吃 `state.title` / `input.command` / `input.pattern`（claude/codex 是
+ * `execute-only`、omp/kimi/dsh 是 `always`）。是否补齐清洗留待后续单独决定 ——
+ * 本批迁移只做结构收口，行为逐字等价。同理，本引擎**不产** `content.command`
+ * （命令行被 title 吃掉），也不要顺带补上。
+ */
+const TOOL_CARD_OPTS: ToolCardOpts = { cleanTitle: 'never' };
 export class OpencodeAdapter implements EngineAdapter {
   /** opencode parts 只有 PDF 有原生文档 file part（application/pdf）；
    *  Word/Excel 当前会退化成路径附注，仍由客户端本地抽文本兜底。 */
@@ -200,13 +207,19 @@ export class OpencodeAdapter implements EngineAdapter {
   /** 本回合 assistant 消息的 token/cost 快照（message.updated 持续刷新）——
    *  1.18.x 起消息级 tokens 每 step 覆盖（cost 才跨步累加，处理器
    *  `assistantMessage.tokens = $.tokens` vs `cost += $.cost`），只能当
-   *  「最后一次调用 / 当前上下文占用」用；回合统计走 turnTokensAccum。 */
+   *  「最后一次调用 / 当前上下文占用」用；回合统计走 turnUsage 逐步累计。 */
   private turnTokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
-  /** 本回合 token 逐步累计（step-finish part 每条 = 一次真实 API 调用）。 */
-  private turnTokensAccum: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
+  /** 回合用量账：逐步累计（step-finish 每条 = 一次真实 API 调用）/ 调用计数 /
+   *  上下文水位的唯一实现（口径收口见 `../turnUsage`）。opencode 协议事实在
+   *  入账处折算：input 不含缓存（cache.read/write 单列），output 折进 reasoning
+   *  （`outputTokens = output + reasoning`）。 */
+  private readonly turnUsage = new TurnUsageAccumulator();
+  /** 本回合用量是否已进账 —— step-finish 逐步累计置位，或收尾前把消息级快照
+   *  补入兜底时置位（即任务书里的 hasStepUsage；后者同样置位是因为 `snapshot()`
+   *  与 `finish()` 会先后经过同一个补入点，不置位会把最后一步补两遍）。
+   *  置位后 `turnTokens` 只作 contextUsed 来源，不再并入 token 账。 */
+  private hasStepUsage = false;
   private turnCost = 0;
-  /** 本回合 API 调用计数 — 每个 step-finish = 一次 LLM 请求完成。 */
-  private turnApiCalls = 0;
   private readonly pendingPermissions = new Set<string>();
   /** question.asked 提问流（uiId → flow）。 */
   private readonly questionFlows = new Map<string, OcQuestionFlow>();
@@ -219,14 +232,18 @@ export class OpencodeAdapter implements EngineAdapter {
    *  命中改走原生命令端点。服务端按原始名精确匹配 — 必须回贴清单名，
    *  用户手输大小写不同才不至于假命中后 Command not found。 */
   private serverCommands = new Map<string, string>();
-  /** 后台子代理存活计数（降级收账链路，对齐 KimiAdapter ACP 模式）。
-   *  启动 = task 工具 part 的 state.metadata.background === true 嗅探（实验门
-   *  之后引擎才写该标记，到达即真实启动）；完成 = 接续回合 synthetic part
-   *  收账 + 新回合起跑兜底清零（注入在会话忙时会被丢弃，证据可能永不到达）。
-   *  无 pendingCont：完成与接续是同一信号，拆不出第二本账。 */
-  private bgAlive = 0;
-  /** 已计数的 toolCallId / 已收账的注入 partID（part.updated 多次快照去重）。 */
-  private readonly bgSniffedCalls = new Set<string>();
+  /** 后台子代理挂起账本（共享件 `backgroundLedger` 的唯一实现；降级收账链路，
+   *  对齐 KimiAdapter ACP 模式）。启动 = task 工具 part 的
+   *  state.metadata.background === true 嗅探（实验门之后引擎才写该标记，到达即
+   *  真实启动）；完成 = 接续回合 synthetic part 收账 + 新回合起跑兜底清零
+   *  （注入在会话忙时会被丢弃，证据可能永不到达）。**不开 pending 通道、不设
+   *  TTL**：opencode 完成与接续是同一信号，拆不出第二本账（pending 恒 0）。 */
+  private readonly bg = new BackgroundLedger({
+    emit: (s) => this.emit({ type: 'background.status', ...s }),
+    log: (m, f) => log.info('engine.opencode', m, f),
+  });
+  /** 已收账的注入 partID（part.updated 多次快照去重）—— 协议知识（注入文本
+   *  形态与 <task>/<summary> 解析），留在适配器，不并入共享件。 */
   private readonly bgInjectSniffed = new Set<string>();
   /** 自发回合包络（openSpontaneousTurn 合成）标记 + 细分：task=后台结果
    *  接续回合，compact=压缩回合 —— 供 turn.ended 的 backgroundKind。 */
@@ -292,10 +309,24 @@ export class OpencodeAdapter implements EngineAdapter {
       if (this.disposed) return;
       // server 进程更替 = 后台 job 全灭（job 是 server 进程内 fiber，注入
       // fiber 与之同生死）—— 账本归零自愈，残留挂起随下回合收尾收敛。
-      if (this.bgAlive > 0) this.resetBackgroundLedger();
+      if (this.bg.alive > 0) {
+        this.bg.rollback();
+        this.bgInjectSniffed.clear();
+      }
       if (this.turnDone) {
         // 回合进行中服务器停机 = 真错误：报错 + 结束等待防队列卡死。
-        this.emit({ type: 'error', source: 'engine', message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)') });
+        // **必须带 `code`/`transient`**：① 回合中途 server 死亡是瞬时故障（下次发送
+        // 自动重启续接，如本条文案所承诺），不带则文案里的「中断」命中终态黑名单 →
+        // 永不重试；② `turnError` 是单槽，本处理器会被看门狗强杀路径触发
+        // （kill → host.stop() → 这里再发一条），不带标记就会**覆盖掉**那条已标
+        // transient 的 error，使 12 个看门狗产出点的修复在这台引擎上成为死信。
+        this.emit({
+          type: 'error',
+          source: 'engine',
+          code: 'server-exited',
+          transient: true,
+          message: L('opencode server 进程退出，当前回合中断（下次发送自动重启续接）', 'opencode server exited — current turn interrupted (auto-restarts on next send)'),
+        });
         this.emit({ type: 'session.status', status: 'error', detail: 'server-exited' });
         this.finishTurn(this.cancelRequested ? 'cancelled' : 'error');
       } else {
@@ -539,14 +570,15 @@ export class OpencodeAdapter implements EngineAdapter {
     this.cancelRequested = false;
     this.splitter.reset();
     this.turnTokens = undefined;
-    this.turnTokensAccum = undefined;
+    this.turnUsage.reset();
+    this.hasStepUsage = false;
     this.turnCost = 0;
-    this.turnApiCalls = 0;
     this.turnStartedAt = Date.now();
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
-    // 后台账本兜底收账，刻意排在 turn.started 之后（见方法注释）。
-    this.settleBackgroundOnTurnStart();
+    // 后台账本兜底收账，刻意排在 turn.started 之后发射：drain 路径 B 的
+    // 「无活跃回合」判定不命中，延迟语义留到本回合收尾走路径 A。
+    this.bg.drain();
 
     try {
       const done = new Promise<void>((resolve) => {
@@ -594,6 +626,9 @@ export class OpencodeAdapter implements EngineAdapter {
       turnId: this.turnId,
       source: 'client',
       message: L(`opencode 回合无响应（${min} 分钟无活动），已发送中断信号`, `opencode turn unresponsive (no activity for ${min} min) — interrupt sent`),
+      // 看门狗中止 ≠ 用户主动停止（文案含「中断」会命中 NEVER_RETRY）：显式声明瞬时。
+      code: 'watchdog-idle-timeout',
+      transient: true,
     });
     // 看门狗中止 ≠ 用户主动停止：直接 abort 不设 cancelRequested，
     // 赛马编排器可对此类瞬时错误自动重试。
@@ -610,6 +645,8 @@ export class OpencodeAdapter implements EngineAdapter {
       turnId: this.turnId,
       source: 'client',
       message: L('opencode 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'opencode interrupt ineffective — engine killed (session auto-resumes on next message)'),
+      code: 'watchdog-kill-escalated',
+      transient: true,
     });
     this.host.stop();
   }
@@ -926,15 +963,18 @@ export class OpencodeAdapter implements EngineAdapter {
   private openChildCard(callId: string, toolName: string, description: string | undefined, input: Json): void {
     if (this.openedChildCards.has(callId)) return;
     this.openedChildCards.add(callId);
-    this.emit({
-      type: 'tool.upsert',
-      turnId: this.turnId,
-      toolCallId: callId,
-      title: description?.trim() || String(input.subagent_type ?? toolName),
-      toolName,
-      toolKind: 'task',
-      status: 'in_progress',
-    });
+    const opened = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId: callId,
+        title: description?.trim() || String(input.subagent_type ?? toolName),
+        toolName,
+        toolKind: 'task',
+        status: 'in_progress',
+      },
+      TOOL_CARD_OPTS,
+    );
+    if (opened) this.emit(opened);
   }
 
   /** 子会话（子代理）订阅：与主会话同一 hub、同一 directory，按子 sessionID
@@ -944,17 +984,15 @@ export class OpencodeAdapter implements EngineAdapter {
     if (this.childSessions.has(childSessionId)) return;
     const view: ChildSubagentView = {
       toolCallId,
-      transcript: [],
-      seq: 0,
       partSent: new Map(),
-      toolAt: new Map(),
       splitter: new ThinkSplitter(),
-      // 尾沿回调实时读 view.transcript 的当前尾条（绝不捕获调用点快照）。
-      coalescer: createTailCoalescer(SUBAGENT_TRANSCRIPT_FLUSH_MS, () => {
-        view.tailDirty = false;
-        this.emitChildTail(view);
+      // 过程流组装全在共享件里：尾沿冲刷「现场读当前条目」（不是调用点快照）、
+      // 结构事件前先冲尾条、进度行不被冲空，都是它的内部契约。
+      // **订阅生命周期不归它管**：命中本视图的退订句柄留在 childUnsubs（后台派发
+      // 路径不能退订，见 onSse 的 task 终态分支）。
+      stream: new SubagentStream({
+        emit: (frame) => this.emitChildProgress(toolCallId, frame),
       }),
-      tailDirty: false,
     };
     this.childSessions.set(childSessionId, view);
     this.childUnsubs.set(
@@ -975,8 +1013,18 @@ export class OpencodeAdapter implements EngineAdapter {
       this.childUnsubs.delete(childId);
       return;
     }
-    if (opts?.flushTail !== false && view.tailDirty) view.coalescer.flush();
-    view.coalescer.cancel();
+    if (opts?.flushTail !== false) {
+      // 子会话自己的 think 分流器同样要先吐尾巴（挂起的可能是行首反引号 run 等
+      // 待定 token）—— 漏掉它会让转录尾段（典型：以代码块收尾的闭栏 ```）缺字。
+      for (const seg of view.splitter.flush()) {
+        this.pushChildSeg(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
+      }
+      // 有挂起的尾条才冲（共享件的 `flushIfDirty` 自带脏位；`flush` 是无条件重发，
+      // 没变过就会白发一帧）。
+      view.stream.flushIfDirty();
+    }
+    // 只停表不 flush（dispose 路径 flushTail:false：emit 出口已随 dispose 关闭）。
+    view.stream.cancel();
     this.childUnsubs.get(childId)?.();
     this.childUnsubs.delete(childId);
     this.childSessions.delete(childId);
@@ -991,11 +1039,18 @@ export class OpencodeAdapter implements EngineAdapter {
     if (evt.type === 'message.updated') {
       // hub 严格按 properties.sessionID 分发 —— 子会话的 message.updated 只会到达
       // 这里（父会话的监听器收不到）。不在此登记角色，下面的 part 过滤就会把子代理
-      // 的 part 全部丢掉（角色表恒空 → 转录恒空）。这里只记角色，不跑父回合的开络
-      // /用量状态机（子代理有自己的回合与 token 账）。
+      // 的 part 全部丢掉（角色表恒空 → 转录恒空）。这里只记角色与**子代理模型**
+      // （按模型分账用），不跑父回合的开络/上下文状态机（上下文水位是父会话的）。
       const info = props.info as Json | undefined;
       const mid = String(info?.id ?? '');
       if (mid) this.rememberMsg(this.messageRoles, mid, String(info?.role ?? ''));
+      // 子代理自报模型（真机实测 1.18.x：assistant info 带 providerID/modelID，
+      // 见 scripts/probe-opencode-subagent-usage.mjs）—— 子代理换模型时以最后一次为准。
+      if (String(info?.role ?? '') === 'assistant') {
+        const modelId = String(info?.modelID ?? '');
+        const providerId = String(info?.providerID ?? '');
+        if (modelId) view.model = providerId ? `${providerId}/${modelId}` : modelId;
+      }
       return;
     }
     // 子会话终态 = session.idle（1.18.x 实证语义：该会话无在途回合，与 opencode 自己的
@@ -1030,7 +1085,7 @@ export class OpencodeAdapter implements EngineAdapter {
         const delta = full.slice(sent);
         // MiniMax 一类把 <think> 内联在 text 里，与主会话同一分流器口径。
         for (const seg of view.splitter.push(delta)) {
-          this.pushChildTranscript(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
+          this.pushChildSeg(view, seg.kind === 'thinking' ? 'think' : 'text', seg.text);
         }
         return;
       }
@@ -1039,7 +1094,7 @@ export class OpencodeAdapter implements EngineAdapter {
         const sent = view.partSent.get(partID) ?? 0;
         if (full.length <= sent) return;
         view.partSent.set(partID, full.length);
-        this.pushChildTranscript(view, 'think', full.slice(sent));
+        this.pushChildSeg(view, 'think', full.slice(sent));
         return;
       }
       case 'tool': {
@@ -1047,14 +1102,19 @@ export class OpencodeAdapter implements EngineAdapter {
         const input = (state.input ?? {}) as Json;
         const status = String(state.status ?? 'pending');
         const callId = String(part.callID ?? partID);
-        let at = view.toolAt.get(callId);
-        if (at == null) {
-          at = this.pushChildTranscript(view, 'tool_call', String(part.tool ?? 'tool'), {
-            input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
+        // 「这条调用开过条目没有」按 id 查窗口内条目（**不持下标**：环形窗口 splice
+        // 之后缓存的下标会指错条目，旧实现靠 `toolAt` 平移打补丁，共享件在类型上
+        // 就不给下标，改成 `patchTool(callId)` 定位）。part 是全量快照、同一条调用
+        // 会反复到达，故这一步不能省，否则每次快照都会再落一条重复条目。
+        const known = view.stream.transcript.some((e) => e.toolCallId === callId);
+        if (!known) {
+          view.stream.pushToolCall({
             toolCallId: callId,
+            text: String(part.tool ?? 'tool'),
+            // 入参 / 工具类别是本引擎的口径（共享件不截工具文本，按本引擎上限先截）。
+            input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
             toolKind: mapToolKind(String(part.tool ?? '')),
           });
-          view.toolAt.set(callId, at);
           // 刻意不 return：慢订阅时首个快照就可能已是终态（part 早跑完了），
           // 直接落到下面的终态回填，否则这次工具的输出永远拿不到。
         }
@@ -1062,9 +1122,53 @@ export class OpencodeAdapter implements EngineAdapter {
         if (status !== 'completed' && status !== 'error') return;
         const out =
           status === 'error' ? String(state.error ?? '') : String(state.output ?? (state.metadata as Json | undefined)?.output ?? '');
-        const entry = view.transcript[at];
+        // 幂等守卫（本引擎特有，刻意不并进共享件）：同一条终态快照反复到达时
+        // 不重复回填、不重复下发。**现场读**条目（共享件写时复制，缓存对象会过期）。
+        const entry = view.stream.transcript.find((e) => e.toolCallId === callId);
         if (!entry || (entry.output != null && entry.ok != null)) return; // 已回填，幂等
-        this.fillChildTool(view, at, truncateMiddle(out, SUBAGENT_TRANSCRIPT_OUTPUT_MAX), status !== 'error');
+        // 自足式工具条目：结果补丁回**同一条**（改 kind='tool_result' 会丢掉与工具名的配对）。
+        view.stream.patchTool(callId, {
+          output: truncateMiddle(out, SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+          ok: status !== 'error',
+        });
+        return;
+      }
+      case 'step-finish': {
+        // 子代理每一次 API 调用都是**真实计费、且属于本回合**。旧实现把它连同
+        // 「子代理有自己的回合与 token 账」一起写在了注释里 —— 而那本账在全仓并不
+        // 存在（唯一用量出口是 turn_end 的 usage），于是子代理烧掉的 token 在会话
+        // 累计与全局统计里整笔消失。真机实测（scripts/probe-opencode-subagent-usage.mjs）：
+        // 一次 task 子代理 3 次调用共 20880 token（in 1699 / out 94 / reasoning 15 /
+        // cacheRead 19072），父回合的 step-finish 一行都不含。
+        //
+        // 口径与主会话 step-finish 同一套（input 不含缓存、output 含 reasoning）；
+        // 带子代理自报的模型名（`view.model`）以便按模型分账 —— 未自报时不带模型，
+        // 那部分 token 由统计侧的「残差归行模型」兜住，绝不丢账。
+        //
+        // 只入账、**不发 usage.update**：上下文水位是**父会话**的（子会话的 used
+        // 与父模型的窗口无关），也不置 hasStepUsage —— 那是父消息级兜底的开关。
+        //
+        // 无在途回合（父回合已收尾、后台子代理还在跑）→ **丢弃并记审计**：此刻账已
+        // 被 `finish()` 取空，入账只会被下一回合的 `reset()` 清掉或被错记进下一回合。
+        // 台账契约是「只向**少计**方向容错，绝不向多计方向容错」，故宁可丢弃不清算；
+        // 改动前这些 token 本就不计，这不是回归，只是不给它变坏的机会。
+        if (!this.turnStartedAt) {
+          // 只记日志不进 compatAudit：这是本仓的记账取舍（不是引擎降级指纹），
+          // 审计面板是给「引擎行为变了」用的，别混进去。
+          log.warn('engine.opencode', 'child step-finish after turn ended — usage dropped', { childSessionId: String(part.sessionID ?? '') });
+          return;
+        }
+        const tokens = (part.tokens ?? {}) as Json;
+        const cache = (tokens.cache ?? {}) as Json;
+        this.turnUsage.addRaw(
+          {
+            input: num(tokens.input),
+            cacheRead: num(cache.read),
+            cacheWrite: num(cache.write),
+            output: num(tokens.output) + num(tokens.reasoning),
+          },
+          { calls: 1, model: view.model },
+        );
         return;
       }
       default:
@@ -1072,93 +1176,36 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
-  /** 追加/续写子代理过程流条目并下发（text/think 续写同条目并重发全文）。 */
-  private pushChildTranscript(
-    view: ChildSubagentView,
-    kind: 'text' | 'think' | 'tool_call',
-    text: string,
-    extra?: { input?: string; toolCallId?: string; toolKind?: string },
-  ): number {
-    const open = view.openKind === kind && view.openIdx != null ? view.openIdx : undefined;
-    if ((kind === 'text' || kind === 'think') && open != null && view.transcript[open]) {
-      const prev = view.transcript[open]!;
-      const full: SubagentTranscriptEntry = {
-        ...prev,
-        // 存储侧头+尾截断（引擎全量长度另记在 partSent，delta 算术不受影响）。
-        text: truncateMiddle(`${prev.text ?? ''}${text}`, SUBAGENT_TRANSCRIPT_TEXT_MAX),
-      };
-      view.transcript[open] = full;
-      this.updateChildLine(view, text);
-      // 续写 = 非结构事件：只标脏，交尾沿节流器合并重发（窗口内多次 delta 只出一次）。
-      view.tailDirty = true;
-      view.coalescer.schedule();
-      return open;
-    }
-    // 新条目 = 结构事件：先把挂起的旧尾条补到最新（此刻它仍是尾条），再立即出卡 ——
-    // 顺序反了（先 push 再 flush）会把旧尾条的尾段文字永远丢在过期版本上。
-    this.flushChildPending(view);
-    const isText = kind === 'text' || kind === 'think';
-    view.seq += 1;
-    const full: SubagentTranscriptEntry = {
-      ...extra,
-      kind,
-      text: isText ? truncateMiddle(text, SUBAGENT_TRANSCRIPT_TEXT_MAX) : text,
-      seq: view.seq,
-      ts: Date.now(),
-    };
-    view.transcript.push(full);
-    if (view.transcript.length > SUBAGENT_TRANSCRIPT_MAX) {
-      view.transcript.splice(0, view.transcript.length - SUBAGENT_TRANSCRIPT_MAX);
-      for (const [key, i] of view.toolAt) {
-        if (i < SUBAGENT_TRANSCRIPT_MAX) view.toolAt.set(key, i - 1);
-      }
-    }
-    view.openIdx = isText ? view.transcript.length - 1 : undefined;
-    view.openKind = isText ? kind : undefined;
-    if (isText) this.updateChildLine(view, text);
-    // 结构事件走 flush：读当前尾条 = 刚建的这一条（绝不进节流窗口）。
-    view.coalescer.flush();
-    return view.transcript.length - 1;
-  }
-
-  /** 工具输出回填（kind 保持 tool_call；改成 tool_result 会丢失与工具名的配对）。 */
-  private fillChildTool(view: ChildSubagentView, at: number, output: string, ok: boolean): void {
-    // 结果回填是结构事件：先把挂起的尾条（正文）补到最新，再立即下发回填后的卡 ——
-    // 这张卡不一定在尾条位置，故不能走 flush 的「读当前尾条」通道。
-    this.flushChildPending(view);
-    const full: SubagentTranscriptEntry = { ...view.transcript[at]!, output, ok };
-    view.transcript[at] = full;
-    this.emitChildTranscript(view, full);
-  }
-
-  private emitChildTranscript(view: ChildSubagentView, entry: SubagentTranscriptEntry): void {
-    this.emit({
-      type: 'tool.upsert',
-      turnId: this.turnId,
-      toolCallId: view.toolCallId,
-      // 进度行与转录同通道下发（折叠卡的「在途实时进度行」读 progress.line）：
-      // 每次转录下发都带上视图当前值，否则子代理跑起来后这行大半时间是空的。
-      content: { progress: { line: view.line ?? '', transcript: [entry] } },
-    });
-  }
-
-  /** 尾沿重发：读**当前**尾条（绝不捕获调用点快照 —— 定时器触发时正文已继续
-   *  累加，重发旧快照会把尾段文字永远留在过期版本上）。 */
-  private emitChildTail(view: ChildSubagentView): void {
-    const tail = view.transcript[view.transcript.length - 1];
-    if (tail) this.emitChildTranscript(view, tail);
-  }
-
-  /** 结构事件前的兜底：有挂起的尾沿重发就先冲刷一刀（同样是读当前尾条）。 */
-  private flushChildPending(view: ChildSubagentView): void {
-    if (!view.tailDirty) return;
-    view.coalescer.flush();
-  }
-
-  /** 卡面进度行 = 最新一段正文的末个非空行（≤160 字符，对齐 KimiKapAdapter 口径）。 */
-  private updateChildLine(view: ChildSubagentView, text: string): void {
+  /** 子会话一段正文（text/think）→ 过程流。
+   *
+   *  **行源是本引擎的策略位**：opencode 的 part 文本里没有独立行源（对比 claude/codex/
+   *  KAP 会把行摘进摘要事件），旧实现是从本段文本自算末个非空行。故这里用
+   *  `line: false` 关掉共享件的自动行推导（它会去读正文尾缓冲的末行 —— 那是别家的
+   *  口径），自己算好再 `setLine` 交给它。 */
+  private pushChildSeg(view: ChildSubagentView, kind: 'text' | 'think', text: string): void {
+    // 卡面进度行 = 本段末个非空行（≤160 字符，与旧 updateChildLine 一字不差）。
     const line = text.split(/\r?\n/).filter((l) => l.trim()).pop();
-    if (line) view.line = line.trim().slice(0, 160);
+    // 先设行再落条目：共享件下发条目帧时带的是**当前**行值（旧实现也是先更新
+    // view.line 再出卡），反了会让这帧带着上一段的行。
+    if (line) view.stream.setLine(line.trim().slice(0, 160));
+    // 条目组装（seq / 续写同条目 / 单条 8KB 头尾截断 / 环形窗口 / 结构事件时序）
+    // 全在共享件里；这里只负责「这是哪一种正文」与行源。
+    view.stream.pushText(text, { line: false, kind });
+  }
+
+  /** 一帧卡内进度下发（进度行与转录同通道：折叠卡的「在途实时进度行」读
+   *  progress.line —— 共享件保证行不被冲空，每次下发都带当前值）。
+   *  共享件把「结构事件前先冲刷尾条」的时序定死在内部，此处只建卡。 */
+  private emitChildProgress(toolCallId: string, frame: SubagentProgressFrame): void {
+    const updated = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId,
+        content: buildToolContent({ progress: frame }),
+      },
+      TOOL_CARD_OPTS,
+    );
+    if (updated) this.emit(updated);
   }
 
   private subscribe(): void {
@@ -1245,14 +1292,17 @@ export class OpencodeAdapter implements EngineAdapter {
         // 压缩完成（手动 summarize 或引擎 overflow 自动压缩，实测 1.18.9 均推送）：
         // 合成一条完成的工具行提示 — completed 态不进 trackTurnText 的重置分支，
         // 赛马 transcript 无损。
-        this.emit({
-          type: 'tool.upsert',
-          turnId: this.turnId,
-          toolCallId: 'compacted-' + Date.now(),
-          title: L('已压缩上下文', 'Context compacted'),
-          toolKind: 'other',
-          status: 'completed',
-        });
+        const compacted = buildToolCard(
+          {
+            turnId: this.turnId,
+            toolCallId: 'compacted-' + Date.now(),
+            title: L('已压缩上下文', 'Context compacted'),
+            toolKind: 'compact',
+            status: 'completed',
+          },
+          TOOL_CARD_OPTS,
+        );
+        if (compacted) this.emit(compacted);
         return;
       }
       case 'session.status': {
@@ -1456,7 +1506,7 @@ export class OpencodeAdapter implements EngineAdapter {
         // 同条件）立即返回的 <task id=… state=running> XML 是派发回执而非执行结果
         // —— opencode 无后续终态事件写回该卡，「派发即完成」即终态，故只打 receipt
         // 不打 background，文本改写为本地化短文案（描述取 state.title / input.description）。
-        let content = buildToolContent(tool, output, input, meta);
+        let content = buildToolContentFromPart(tool, output, input, meta);
         if (tool.toLowerCase() === 'task' && meta.background === true) {
           content = content ?? {};
           content.receipt = true;
@@ -1486,35 +1536,38 @@ export class OpencodeAdapter implements EngineAdapter {
             this.releaseChild(childId); // 收摊唯一出口：冲刷尾段 + 退订 + 摘账
           }
         }
-        this.emit({
-          type: 'tool.upsert',
-          turnId,
-          toolCallId: String(part.callID ?? partID),
-          title:
-            firstString(state.title, input.command, input.pattern) ??
-            (loc ? String(loc).split(/[\\/]/).filter(Boolean).pop() || tool : tool),
-          toolKind: mapToolKind(tool),
-          toolName: tool,
-          status: mapToolStatus(status),
-          content,
-          locations: loc ? [loc] : undefined,
-        });
+        const card = buildToolCard(
+          {
+            turnId,
+            toolCallId: String(part.callID ?? partID),
+            title:
+              firstString(state.title, input.command, input.pattern) ??
+              (loc ? String(loc).split(/[\\/]/).filter(Boolean).pop() || tool : tool),
+            toolKind: mapToolKind(tool),
+            toolName: tool,
+            status: mapToolStatus(status),
+            content,
+            locations: loc ? [loc] : undefined,
+          },
+          TOOL_CARD_OPTS,
+        );
+        if (card) this.emit(card);
         return;
       }
       case 'step-finish': {
         // 每个 step-finish = 一次真实 LLM 请求完成：计 API 调用次数并刷上下文占用。
-        this.turnApiCalls += 1;
-        const tokens = (part.tokens ?? {}) as Json;
-        const cache = (tokens.cache ?? {}) as Json;
         // 1.18.x 的消息级 tokens 每 step 覆盖（成本才累加），回合统计必须在
         // 这里逐步累计，否则工具循环多步回合只记到最后一步的用量。
-        const acc = (this.turnTokensAccum ??= { input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0 });
-        acc.input += num(tokens.input);
-        acc.output += num(tokens.output);
-        acc.reasoning += num(tokens.reasoning);
-        acc.cacheRead += num(cache.read);
-        acc.cacheWrite += num(cache.write);
-        const used = num(tokens.input) + num(tokens.output) + num(tokens.reasoning) + num(cache.read) + num(cache.write);
+        const tokens = (part.tokens ?? {}) as Json;
+        const cache = (tokens.cache ?? {}) as Json;
+        const input = num(tokens.input);
+        const output = num(tokens.output);
+        const reasoning = num(tokens.reasoning);
+        const cacheRead = num(cache.read);
+        const cacheWrite = num(cache.write);
+        this.turnUsage.addRaw({ input, cacheRead, cacheWrite, output: output + reasoning }, { calls: 1 });
+        this.hasStepUsage = true;
+        const used = input + output + reasoning + cacheRead + cacheWrite;
         const max = this.entryOf(this.modelId)?.contextWindow ?? 0;
         if (used > 0) this.emit({ type: 'usage.update', used, size: max });
         return;
@@ -1529,21 +1582,58 @@ export class OpencodeAdapter implements EngineAdapter {
   }
 
   /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 与下方 finishTurn
-   *  的 UsageInfo 构造逐字段同口径：优先 step-finish 逐步累计（turnTokensAccum），
-   *  inputTokens = 总输入（含缓存），outputTokens 含 reasoning，contextUsed =
-   *  最后一次调用的全量（消息级快照口径）。纯只读；零累计返回 null。 */
+   *  **同源构造**（同一份回合账 + 同一套字段集）。**纯只读**；零累计且零调用返回 null。
+   *
+   *  ★ 「无 step-finish 的兜底量」只并入**快照视图**，不落账 —— 本方法会被
+   *  `SessionManager` 的周期检查点（30s sweep）在**回合中途**调用，落账就会把随后到达的
+   *  `step-finish` 算两遍：协议次序是「消息级 tokens 先于 step-finish」（本文件
+   *  `:576-582` 的用例钉着），sweep 正好落进那个间隙时该步 token 翻倍。
+   *  兜底的**唯一落账点**是 `finishTurn`（`prepareUsage`）。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    this.syncUsageContext(); // 只 setContext（不参与算术）
+    const base = this.turnUsage.snapshot();
     const t = this.turnTokens;
-    const stat = this.turnTokensAccum ?? t;
-    if (!stat) return null;
-    const totalInput = stat.input + stat.cacheRead + stat.cacheWrite;
-    const output = stat.output + stat.reasoning;
-    const contextUsed = t
+    if (this.hasStepUsage || !t) return base;
+    // 兜底量折成同样口径后**只并入这个视图**。
+    const fallback = bucketsToBreakdown({
+      input: t.input,
+      cacheRead: t.cacheRead,
+      cacheWrite: t.cacheWrite,
+      output: t.output + t.reasoning,
+    });
+    const cur = base ? breakdownOf(base.inputTokens, base.cachedInputTokens, base.outputTokens) : undefined;
+    return snapshotFromBreakdown(addBreakdown(cur, fallback), base?.apiCalls ?? 0, base?.contextUsed);
+  }
+
+  /** 收尾前的账面前置：**唯一的兜底落账点** + 同步上下文水位。 */
+  private prepareUsage(): void {
+    this.feedFallbackUsage();
+    this.syncUsageContext();
+  }
+
+  /** 无 step-finish 的异常回合兜底：把消息级快照（`turnTokens`）补进回合账。
+   *  step-finish 已进账（或本兜底已补过）则不补 —— `snapshot()` 与 `finish()`
+   *  会先后经过这里，重复补入会把最后一次调用算两遍。 */
+  private feedFallbackUsage(): void {
+    const t = this.turnTokens;
+    if (this.hasStepUsage || !t) return;
+    this.turnUsage.addRaw({ input: t.input, cacheRead: t.cacheRead, cacheWrite: t.cacheWrite, output: t.output + t.reasoning });
+    this.hasStepUsage = true;
+  }
+
+  /** 上下文水位同步进回合账：`contextUsed` = **最后一次调用的全量**（消息级快照
+   *  口径，不是逐步累计总和）；无消息级快照的异常回合退回累计全量。
+   *  `contextMax` 取静态目录（`entryOf(modelId)?.contextWindow`）。只存不参与
+   *  算术，故每次出口前同步一次即可。 */
+  private syncUsageContext(): void {
+    const t = this.turnTokens;
+    const acc = t ? undefined : this.turnUsage.peek();
+    const used = t
       ? t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
-      : totalInput + output;
-    const apiCalls = this.turnApiCalls;
-    if (totalInput + output + stat.cacheRead === 0 && apiCalls === 0) return null;
-    return { inputTokens: totalInput, outputTokens: output, cachedInputTokens: stat.cacheRead, apiCalls, contextUsed };
+      : acc
+        ? acc.inputTokens + acc.outputTokens
+        : undefined;
+    this.turnUsage.setContext({ used, max: this.entryOf(this.modelId)?.contextWindow });
   }
 
   private finishTurn(stopReason: string, backgroundKind?: 'compact' | 'goal-idle' | 'task'): void {
@@ -1555,28 +1645,11 @@ export class OpencodeAdapter implements EngineAdapter {
     for (const p of this.splitter.flush()) {
       this.emit({ type: p.kind === 'thinking' ? 'thinking.delta' : 'text.delta', turnId: this.turnId, text: p.text });
     }
-    const t = this.turnTokens;
     // 回合统计优先 step-finish 逐步累计（消息级 tokens 每步覆盖，拿快照只会
-    // 记到最后一步）；无 step-finish 的异常回合退回消息级快照兜底。
-    const stat = this.turnTokensAccum ?? t;
-    // opencode 的 tokens.input 不含缓存部分（cache.read/write 单列），这里归一成
-    // codex 语义：inputTokens = 总输入（含缓存），cachedInputTokens 为其子集。
-    const totalInput = stat ? stat.input + stat.cacheRead + stat.cacheWrite : 0;
-    // 上下文占用 = 最后一次调用的全量（消息级快照口径），不是逐步累计总和。
-    const contextUsed = t
-      ? t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
-      : totalInput + (stat?.output ?? 0) + (stat?.reasoning ?? 0);
-    const usage: UsageInfo | undefined = stat
-      ? {
-          inputTokens: totalInput,
-          outputTokens: stat.output + stat.reasoning,
-          totalTokens: totalInput + stat.output + stat.reasoning,
-          cachedInputTokens: stat.cacheRead || undefined,
-          apiCalls: this.turnApiCalls || undefined,
-          contextUsed,
-          contextMax: this.entryOf(this.modelId)?.contextWindow,
-        }
-      : undefined;
+    // 记到最后一步）；无 step-finish 的异常回合退回消息级快照兜底
+    //（见 feedFallbackUsage）。三桶互斥 → 总上行的归一在入账处收口。
+    this.prepareUsage();
+    const usage: UsageInfo | undefined = this.turnUsage.finish();
     if (this.turnCost > 0) {
       this.emit({
         type: 'usage.update',
@@ -1591,40 +1664,46 @@ export class OpencodeAdapter implements EngineAdapter {
       stopReason,
       backgroundKind,
       // 回合收尾快照：引擎侧仍有未完结的后台工作（存活 / 注入丢失待兜底收账）。
-      backgroundPending: this.bgAlive > 0,
+      backgroundPending: this.bg.hasPending(),
       usage,
       durationMs: this.turnStartedAt ? Date.now() - this.turnStartedAt : undefined,
     });
+    // 回合已收尾：清掉 `turnStartedAt` 兼作「**无在途回合**」信号 —— 用于拦截
+    // 父回合结束后才到达的子代理 step-finish（见 onChildPart 的 step-finish 分支）。
+    this.turnStartedAt = 0;
     done();
   }
 
   // -------------------------------------------------- 后台任务挂起账本
-  // 降级收账链路（对齐 KimiAdapter ACP 模式；实证依据见文件头与 bgAlive
-  // 注释）：启动嗅探 → bgAlive+1；完成靠接续回合收账 / 新回合起跑兜底。
+  // 降级收账链路（对齐 KimiAdapter ACP 模式；实证依据见文件头与 bg 字段
+  // 注释）：启动嗅探 → register；完成靠接续回合收账 / 新回合起跑兜底。
   // 「消停」判定与完成语义延迟的契约见 types.ts background.status /
   // turn.ended.backgroundPending。
+  // 计数算术全部收口在共享件 `../backgroundLedger`（唯一实现）；本适配器只留
+  // 「谁算后台任务 / 谁算终态」的协议知识与 drain 的广播次序编排。
 
   /** 启动嗅探：task 工具 part 的 state.metadata.background === true →
-   *  bgAlive+1 并广播。该标记由引擎在实验门（OPENCODE_EXPERIMENTAL_
+   *  登记进账本并广播。该标记由引擎在实验门（OPENCODE_EXPERIMENTAL_
    *  BACKGROUND_SUBAGENTS）之后写入 —— 未开门时工具报错返回、无此标记，
    *  故到达即真实启动（input.background 只是入参意图，不能凭它计数）。
-   *  callID 去重防 part.updated 多次快照重复计。 */
+   *  callID 去重由账本负责（register 返回 false = 重复帧，早退）；
+   *  标题交账本随快照带出。 */
   private sniffBackgroundTask(part: Json, state: Json, input: Json, meta: Json): void {
     if (meta.background !== true) return;
     const toolCallId = String(part.callID ?? part.id ?? '');
-    if (this.bgSniffedCalls.has(toolCallId)) return;
-    this.bgSniffedCalls.add(toolCallId);
-    this.bgAlive += 1;
     const title = firstString(state.title, input.description);
-    this.emit({ type: 'background.status', change: 'started', alive: this.bgAlive, pending: 0, title });
-    log.info('engine.opencode', 'background subagent start sniffed from task tool metadata', { alive: this.bgAlive, toolCallId });
+    if (!this.bg.register(toolCallId, { title })) return;
+    log.info('engine.opencode', 'background subagent start sniffed from task tool metadata', { alive: this.bg.alive, toolCallId });
   }
 
   /** 完成收账：接续回合的 synthetic user 文本 part（<task id=… state=…> +
    *  <summary>Background task completed/failed: 描述</summary> —— 包源实证
-   *  TaskTool.injectBackgroundResult 的注入格式）→ bgAlive−1（护 0：账本
-   *  已被 reset/兜底清零时照路过）并广播 terminated 快照。part.updated
-   *  多次快照按 partID 去重。 */
+   *  TaskTool.injectBackgroundResult 的注入格式）→ 结算账本（alive−1）并广播
+   *  terminated 快照。part.updated 多次快照按 partID 去重。
+   *  终态无 id 可锚（注入文本里的 job id 与登记 key 不同源）→ `'ignore'` 档：
+   *  alive 已 0 时整体空转（账本负责该早退），不误熄别人的「后台运行中」徽章。
+   *  `envelopeKind` 是**无条件**执行：注入到达即证明这是任务接续回合，与账本
+   *  是否还有存活任务无关（账本已零时不再广播，但回合仍标 background/task）。 */
   private settleBackgroundOnTaskInject(part: Json): void {
     const text = String(part.text ?? '');
     if (!/^<task id="[^"]+" state="[^"]+">/.test(text)) return;
@@ -1633,35 +1712,18 @@ export class OpencodeAdapter implements EngineAdapter {
     if (partID) this.bgInjectSniffed.add(partID);
     // 当前/即将到来的自发回合 = 后台结果接续回合（kind 细分供渲染层补发队列）。
     this.envelopeKind = 'task';
-    if (this.bgAlive <= 0) return;
-    this.bgAlive -= 1;
     const title = /<summary>Background task (?:completed|failed): ([^<]*)<\/summary>/.exec(text)?.[1];
-    this.emit({ type: 'background.status', change: 'terminated', alive: this.bgAlive, pending: 0, title });
-    log.info('engine.opencode', 'background subagent result injected; ledger settled', { alive: this.bgAlive });
-  }
-
-  /** 新回合起跑 = 兜底收账点：结果注入在会话忙时会被 server 丢弃
-   * （injectBackgroundResult 的 prompt 遇 busy 走 s.ignore，包源实证），
-   *  完成证据可能永不到达 —— 无限挂起会把完成语义抑制到死（比提前报喜
-   *  更糟），故归零并广播 timeout 快照（对齐 KimiAdapter ACP 收账）。
-   *  刻意排在 turn.started 之后发射：drain 路径 B 的「无活跃回合」判定
-   *  不命中，延迟语义留到本回合收尾走路径 A。 */
-  private settleBackgroundOnTurnStart(): void {
-    if (this.bgAlive === 0) return;
-    const cleared = this.bgAlive;
-    this.bgAlive = 0;
-    this.emit({ type: 'background.status', change: 'timeout', alive: 0, pending: 0 });
-    log.info('engine.opencode', 'background ledger settled at turn start (completion injection may have been dropped)', { cleared });
+    if (this.bg.settle({ title, onUnderflow: 'ignore' })) {
+      log.info('engine.opencode', 'background subagent result injected; ledger settled', { alive: this.bg.alive });
+    }
   }
 
   /** 引擎（重）启动 / server 进程更替 = 后台 job 全灭（job 是 server 进程内
-   *  fiber，注入 fiber 与之同生死）—— 账本归零并广播 reset 自愈渲染层。 */
+   *  fiber，注入 fiber 与之同生死）—— 账本归零并广播 reset 自愈渲染层。
+   *  注入去重集一并清掉（新事件代级里 partID 可重用）。 */
   private resetBackgroundLedger(): void {
-    this.bgAlive = 0;
-    this.bgSniffedCalls.clear();
+    this.bg.rollback();
     this.bgInjectSniffed.clear();
-    this.emit({ type: 'background.status', change: 'reset', alive: 0, pending: 0 });
-    log.info('engine.opencode', 'background ledger reset', { alive: 0, pending: 0 });
   }
 
   /** 引擎自发回合（无 prompt 在途）：后台任务结果注入的接续回合 / 手动或
@@ -1675,9 +1737,9 @@ export class OpencodeAdapter implements EngineAdapter {
     this.cancelRequested = false;
     this.splitter.reset();
     this.turnTokens = undefined;
-    this.turnTokensAccum = undefined;
+    this.turnUsage.reset();
+    this.hasStepUsage = false;
     this.turnCost = 0;
-    this.turnApiCalls = 0;
     this.turnStartedAt = Date.now();
     this.spontaneous = true;
     const turnId = ++this.turnId;
@@ -1815,9 +1877,19 @@ function mapToolKind(tool: string): string {
 }
 
 /** 从工具 state.metadata / input 提炼 UI 徽章数据：行数变更、A/M 判定、
- *  搜索命中数、shell 退出码（opencode edit 带 filediff，write 带 exists）。 */
-function buildToolContent(tool: string, output: string, input: Json, meta: Json): ToolCallContent | undefined {
-  const c: ToolCallContent = {};
+ *  搜索命中数、shell 退出码（opencode edit 带 filediff，write 带 exists）。
+ *
+ *  本函数只负责**解析**引擎私有词汇（`filediff` / `diff` / `matches` / `count` /
+ *  `exit` / `exists`）；最终 content 的组装（有值才建键、diff 行数补算）交共享件
+ *  `buildToolContent`。opencode 是**引擎自报 additions/deletions** 的家 —— 本函数
+ *  从不传 `diff`，故共享件的 `fillEditCounts` 不会介入，自报值原样保留。 */
+function buildToolContentFromPart(
+  tool: string,
+  output: string,
+  input: Json,
+  meta: Json,
+): ToolCallContent | undefined {
+  const c: ToolCardContentInput = {};
   if (output) c.text = output.slice(0, 20_000);
   const fd = meta.filediff as Json | undefined;
   if (fd && typeof fd === 'object') {
@@ -1840,7 +1912,7 @@ function buildToolContent(tool: string, output: string, input: Json, meta: Json)
   if (meta.matches != null) c.matches = num(meta.matches);
   else if (meta.count != null) c.matches = num(meta.count);
   if (typeof meta.exit === 'number') c.exitCode = meta.exit;
-  return Object.keys(c).length > 0 ? c : undefined;
+  return buildToolContent(c);
 }
 
 function mapToolStatus(s: string): ToolCallStatus {

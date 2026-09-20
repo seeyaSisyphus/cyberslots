@@ -31,6 +31,7 @@ import { resolveSystemNode as sharedResolveSystemNode } from '../systemNode';
 
 import type { DshConfigSnapshot } from '@shared/types';
 import { L } from '../../i18n';
+import { createCliVersionProbe } from '../cliVersionProbe';
 import { spawnProbe } from '../spawnProbe';
 
 /** dsh 启动解析的输入（接线任务把 settings 字段映射进来；全部可选）。 */
@@ -206,49 +207,27 @@ export function dshHome(): string {
   return process.env.DSH_HOME ?? join(homedir(), '.dsh');
 }
 
-// 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟（对齐 resolveOpencode —
-// 应用先启动、CLI 后安装时 5 分钟内重新探测）。探测输入变化（cliPath/sourceDir
-// 改动）自动作废缓存。
-let cachedVersion: string | null | undefined; // undefined = 未探测；null = 探测失败
-let failedAt = 0;
-let probedKey: string | undefined;
-const PROBE_FAIL_TTL = 300_000;
-
-function inputKey(input: DshResolveInput): string {
-  return `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`;
-}
+// 版本探测（缓存 / 失败 TTL / 输入变化作废 / 异步去重）收在共享件 `../cliVersionProbe`；
+// 这里只留 dsh 的协议知识：跑哪条命令、超时、`--version` 串解析，以及**源码树形态直接
+// 读 package.json**（跑 bin.ts --version 要整棵依赖树冷启动，太贵）。
+const cliProbe = createCliVersionProbe<DshResolveInput>({
+  resolve: (input) => {
+    const spec = resolveDshLaunch(input, ['--version']);
+    return { command: spec.command, args: spec.args, shell: spec.shell ?? false, env: spec.env };
+  },
+  timeoutMs: 8_000,
+  parse: (out) => out.trim().match(/(\d+\.\d+\.\d+(?:-[\w.]+)?)/)?.[1],
+  readDirect: (input) => {
+    const src = input.sourceDir?.trim();
+    return src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts')) ? readSourceVersion(src) : undefined;
+  },
+  // 探测输入变化（cliPath / sourceDir 改动）即作废缓存 —— 沿用本文件原本的键口径。
+  cacheKey: (input) => `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`,
+});
 
 /** 版本探测：CLI 形态跑 `dsh --version`；源码树形态读根 package.json。 */
-async function probeVersionAsync(input: DshResolveInput): Promise<string | undefined> {
-  const key = inputKey(input);
-  if (key !== probedKey) {
-    cachedVersion = undefined;
-    failedAt = 0;
-    probedKey = key;
-  }
-  if (typeof cachedVersion === 'string') return cachedVersion;
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return undefined;
-
-  // 源码树形态：直接读 package.json（跑 bin.ts --version 要整棵依赖树冷启动，太贵）。
-  const src = input.sourceDir?.trim();
-  const fromSource = src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))
-    ? readSourceVersion(src)
-    : undefined;
-  if (fromSource) {
-    cachedVersion = fromSource;
-    return cachedVersion;
-  }
-
-  const spec = resolveDshLaunch(input, ['--version']);
-  try {
-    const res = await spawnProbe({ command: spec.command, args: spec.args, shell: spec.shell ?? false, env: spec.env }, 8_000);
-    const m = res.stdout.trim().match(/(\d+\.\d+\.\d+(?:-[\w.]+)?)/);
-    cachedVersion = m ? m[1]! : null;
-  } catch {
-    cachedVersion = null;
-  }
-  if (cachedVersion === null) failedAt = Date.now();
-  return cachedVersion ?? undefined;
+function probeVersionAsync(input: DshResolveInput): Promise<string | undefined> {
+  return cliProbe.versionAsync(input);
 }
 
 function readSourceVersion(src: string): string | undefined {
@@ -266,7 +245,7 @@ export function dshInstalledStatic(input: DshResolveInput): boolean {
   if (cli) return existsSync(cli);
   const src = input.sourceDir?.trim();
   if (src && existsSync(join(src, 'apps', 'cli', 'src', 'bin.ts'))) return true;
-  return cachedVersion != null; // PATH 形态以版本探测结果为准（未探测时不证否）
+  return cliProbe.peek() !== undefined; // PATH 形态以版本探测结果为准（未探测时不证否；peek 只读不 spawn）
 }
 
 /** 静态只读快照（异步版本探测，不阻塞主进程；不启动 server）。 */

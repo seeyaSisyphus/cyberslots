@@ -5,7 +5,7 @@
  *
  * 注：无注入面通道（kimi-KAP / opencode / antigravity）不再往会话消息流推
  *  降级系统提示；可见说明改由渲染层「+」菜单置灰 + 悬浮提示承载
- *  （Composer.AddMenu 与渲染层 i18n 的 mcpToolKimiKapHint / mcpToolUnsupportedHint）。
+ *  （Composer.AddMenu 与渲染层 i18n 的 mcpToolUnsupportedHint）。
  */
 
 import { existsSync, readFileSync } from 'node:fs';

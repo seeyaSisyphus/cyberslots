@@ -41,12 +41,9 @@ function findOverride(
   );
 }
 
-function channelDefaultMode(
-  engine: EngineId,
-  kimiChannel: 'kap' | 'acp' | undefined,
-  settings: DocumentAttachmentSettings,
-): 'native' | 'extract' | 'auto' {
-  if (engine === 'kimi' && kimiChannel === 'kap') return settings.kimiKap;
+function channelDefaultMode(engine: EngineId, settings: DocumentAttachmentSettings): 'native' | 'extract' | 'auto' {
+  // kimi 只有一个通道（KAP），文档默认档直接取该通道的设置（原按通道二选一已废弃）。
+  if (engine === 'kimi') return settings.kimiKap;
   if (engine === 'opencode') return settings.opencodePdf;
   // 其余引擎当前没有原生文档通道；若未来某 adapter 声明了能力，则走 auto：
   // 有模型元数据就按元数据判定，没有就信任 adapter 声明。
@@ -57,7 +54,6 @@ export interface NativeDocumentDecision {
   engine: EngineId;
   /** 会话 modelId；空 = 引擎默认模型。 */
   modelId: string;
-  kimiChannel?: 'kap' | 'acp';
   /** adapter 声明的引擎固定原生文档扩展名。 */
   engineNativeExtensions: ReadonlySet<string>;
   /** adapter 自动识别出的模型文档扩展名；undefined = 无可靠元数据。 */
@@ -82,7 +78,7 @@ export function resolveNativeDocumentExtensions(opts: NativeDocumentDecision): S
       continue;
     }
 
-    const mode = channelDefaultMode(opts.engine, opts.kimiChannel, opts.settings);
+    const mode = channelDefaultMode(opts.engine, opts.settings);
     if (mode === 'native') {
       out.add(ext);
       continue;

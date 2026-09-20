@@ -11,7 +11,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 
-import { spawnProbe } from '../spawnProbe';
+import { createCliVersionProbe } from '../cliVersionProbe';
 import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -86,52 +86,26 @@ export function ompSpawnEnv(): NodeJS.ProcessEnv {
 	return env;
 }
 
-// 版本探测：成功结果进程级缓存一次；失败缓存 5 分钟。同步版保留给会话路径
-// 等现有调用，UI 快照走 probeVersionAsync（spawn 不阻塞主进程事件循环）。
-let cachedVersion: string | null | undefined; // undefined = 未探测；null = 探测失败
-let failedAt = 0; // 失败缓存 5 分钟（应用先启动、CLI 后安装，5 分钟内重新探测）
-const PROBE_FAIL_TTL = 300_000;
+// 版本探测（缓存 / 失败 TTL / 入参变化作废 / 同步异步同源）收在共享件
+// `../cliVersionProbe`；这里只留 omp 的协议知识：跑哪条命令、超时、版本串解析。
+const cliProbe = createCliVersionProbe<string | undefined>({
+  resolve: (explicitPath) => resolveOmpCli(['--version'], explicitPath),
+  timeoutMs: 8_000,
+  // 输出形如 `omp/17.1.8`（probe-omp-findings §1）。
+  parse: (out) => out.trim().match(/omp\/(\S+)/)?.[1],
+  // 入参 = 设置里的自定义 CLI 路径：变化即作废旧缓存（迁移前漏了这条 ——
+  // 改了路径版本读数不动，以版本为闸的能力门跟着错）。
+  cacheKey: (explicitPath) => explicitPath?.trim() ?? '',
+});
+
+/** 同步探测（会话 / 启动路径）。 */
 function probeVersion(explicitPath?: string): string | undefined {
-  if (typeof cachedVersion === 'string') return cachedVersion;
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return undefined;
-  try {
-    const spec = resolveOmpCli(['--version'], explicitPath);
-    const res = spawnSync(spec.command, spec.args, {
-      shell: spec.shell ?? false,
-      windowsHide: true,
-      encoding: 'utf8',
-      timeout: 8_000,
-    });
-    // 输出形如 `omp/17.1.8`（probe-omp-findings §1）。
-    const m = (res.stdout ?? '').trim().match(/omp\/(\S+)/);
-    cachedVersion = m ? m[1] : null;
-  } catch {
-    cachedVersion = null;
-  }
-  if (cachedVersion === null) failedAt = Date.now();
-  return cachedVersion ?? undefined;
+  return cliProbe.version(explicitPath);
 }
 
-let versionProbe: Promise<string | undefined> | undefined;
+/** 异步探测（UI 快照路径；spawn 不阻塞主进程事件循环）。 */
 function probeVersionAsync(explicitPath?: string): Promise<string | undefined> {
-  if (typeof cachedVersion === 'string') return Promise.resolve(cachedVersion);
-  if (cachedVersion === null && Date.now() - failedAt < PROBE_FAIL_TTL) return Promise.resolve(undefined);
-  versionProbe ??= (async () => {
-    try {
-      const spec = resolveOmpCli(['--version'], explicitPath);
-      const res = await spawnProbe(spec, 8_000);
-      // 输出形如 `omp/17.1.8`（probe-omp-findings §1）。
-      const m = res.stdout.trim().match(/omp\/(\S+)/);
-      cachedVersion = m ? m[1] : null;
-    } catch {
-      cachedVersion = null;
-    }
-    if (cachedVersion === null) failedAt = Date.now();
-    return cachedVersion ?? undefined;
-  })().finally(() => {
-    versionProbe = undefined;
-  });
-  return versionProbe;
+  return cliProbe.versionAsync(explicitPath);
 }
 
 /** 静态只读快照（不进会话）：CLI 安装状态/版本/~/.omp 存在性。永不写入。 */

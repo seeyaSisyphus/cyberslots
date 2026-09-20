@@ -64,3 +64,66 @@ describe('retryDelayMs', () => {
     }
   });
 });
+
+/**
+ * 两条**系统性缺陷**的回归锚点（原本全仓 0 例覆盖：既无「语言相关性」用例，
+ * 也无 `classifyError` 的 source 断言）。
+ *
+ * 共同根因：`NEVER_RETRY_RE` / `RETRYABLE_RE` 是**纯文本**正则，而喂进来的
+ * `message` 是 `L(zh,en)` **本地化之后**的文案（只返回界面语言那一种）。
+ */
+describe('turnRetry 语言无关分类（⑤.1）', () => {
+  it('同一故障在中文界面判不重试、英文界面判重试 —— 文本嗅探的真实后果', () => {
+    // 生产原文：CodexAdapter.ts:450 `${L('codex 进程意外退出', 'codex process exited unexpectedly')} …`
+    const zh = 'codex 进程意外退出 (code=1 signal=none)';
+    const en = 'codex process exited unexpectedly (code=1 signal=none)';
+    // 中文文案既不含英文 `process exited`，也不含中文表里的 `进程退出` 子串（中间夹了「意外」）
+    expect(classifyTurnError('engine', zh).retryable).toBe(false);
+    expect(classifyTurnError('engine', en).retryable).toBe(true);
+  });
+
+  it('带 code（语言无关原文/错误码）后中英文判定一致', () => {
+    for (const msg of ['codex 进程意外退出 (code=1)', 'codex process exited unexpectedly (code=1)']) {
+      const d = classifyTurnError('engine', msg, { code: 'process exited unexpectedly' });
+      expect(d.retryable, msg).toBe(true);
+      expect(d.reason).toBe('engine-transient');
+    }
+  });
+
+  it('code 未命中表时，本地化 message 仍兜一次', () => {
+    // code 是引擎错误码（不含特征词），真正的瞬时信号在文案里
+    expect(classifyTurnError('engine', 'engine timed out', { code: 'E_UNKNOWN' }).retryable).toBe(true);
+  });
+
+  it('code 命中 NEVER 表时优先于 message 的重试词', () => {
+    const d = classifyTurnError('engine', 'timeout', { code: 'invalid api key' });
+    expect(d.retryable).toBe(false);
+  });
+});
+
+describe('turnRetry 显式瞬时声明（⑤.2）', () => {
+  it('看门狗中止文案必含「中断」→ 文本嗅探永远判不可重试（与代码注释意图相反）', () => {
+    // 生产原文：各适配器 onTurnWatchdogFire 的 `L(\`X 回合无响应（N 分钟无活动），已发送中断信号\`, …)`
+    const zh = 'claude 回合无响应（30 分钟无活动），已发送中断信号';
+    const en = 'claude turn unresponsive (no activity for 30 min) — interrupt sent';
+    expect(classifyTurnError('client', zh).retryable).toBe(false); // 命中 NEVER 的「中断」
+    expect(classifyTurnError('client', en).retryable).toBe(false); // 英文也不在 RETRYABLE 表里
+  });
+
+  it('transient: true 压过文本表 —— 看门狗/server 崩溃按代码注释的意图可自动重试', () => {
+    for (const msg of ['claude 回合无响应（30 分钟无活动），已发送中断信号', 'codex interrupt ineffective — engine killed']) {
+      const d = classifyTurnError('client', msg, { transient: true });
+      expect(d.retryable, msg).toBe(true);
+      expect(d.reason).toBe('network-transient');
+    }
+  });
+
+  it('transient: false 压过文本表 —— 明确非瞬时的不重试', () => {
+    expect(classifyTurnError('engine', 'connection reset by peer', { transient: false }).retryable).toBe(false);
+  });
+
+  it('transient 缺省时文本嗅探照旧（provider 侧黑名单外仍重试一次）', () => {
+    expect(classifyTurnError('provider', 'unexpected upstream state').retryable).toBe(true);
+    expect(classifyTurnError('client', 'unexpected local state').retryable).toBe(false);
+  });
+});

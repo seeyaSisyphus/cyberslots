@@ -21,7 +21,6 @@ function decision(engine: EngineId, ext: string, opts: Partial<Parameters<typeof
   const set = resolveNativeDocumentExtensions({
     engine,
     modelId: opts.modelId ?? 'kimi-k3',
-    kimiChannel: opts.kimiChannel ?? (engine === 'kimi' ? 'kap' : undefined),
     engineNativeExtensions: engineNativeExtensions ?? (engine === 'kimi' ? KAP_NATIVE : OPENCODE_NATIVE),
     settings: opts.settings ?? settings(),
     ...rest,

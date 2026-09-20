@@ -547,6 +547,59 @@ describe('ClaudeAdapter ExitPlanMode 计划审批门', () => {
 });
 
 
+/**
+ * 待办槽语义收口回归锚点：`plan.update` 唯一语义 = 引擎原生原子任务清单。
+ * ExitPlanMode 的计划文本（方案文档）曾按行正则拆成 entries 投 plan.update，
+ * 事故实测把 36 行计划刷成「待办 0/36」散文卡（全 pending 永不满足
+ * planVisibility 的全完成自隐条件，长期挂在输入框上方）—— 现改投 plan.document。
+ * 成对锚点：既要「不产 plan.update」，也要「原生 todo 通道未被打断」，
+ * 否则单边否定锚点防不住把整条待办通道误删。
+ */
+describe('ClaudeAdapter 计划文本不进待办槽', () => {
+  const exitPlanToolUse = (plan: string): Json => ({
+    type: 'assistant',
+    message: { content: [{ type: 'tool_use', id: 'plan-tu-1', name: 'ExitPlanMode', input: { plan } }] },
+  });
+
+  it('ExitPlanMode 计划文本投 plan.document，不产 plan.update', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const plan = '# 修改 thinkSplitter\n\n1. 会话落库证据核对\n- 围栏代码块感知\n- 行内代码状态机';
+    as.handleLine(line(exitPlanToolUse(plan)));
+    expect(events.some((e) => e.type === 'plan.update')).toBe(false);
+    const docs = events.filter((e) => e.type === 'plan.document');
+    expect(docs).toHaveLength(1);
+    expect(docs[0]).toMatchObject({ type: 'plan.document', text: plan });
+    // 无 questionRequestId：带 id 会在手机端合成一张永不可答的 plan_exit 审批卡。
+    expect(docs[0]?.questionRequestId).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('入参用 planText 键（版本差异形态）时同样投 plan.document', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const plan = '# 兼容键计划\n\n- 步骤一';
+    as.handleLine(line({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'plan-tu-2', name: 'ExitPlanMode', input: { planText: plan } }] },
+    }));
+    expect(events.some((e) => e.type === 'plan.update')).toBe(false);
+    const docs = events.filter((e) => e.type === 'plan.document');
+    expect(docs).toHaveLength(1);
+    expect(docs[0]?.text).toBe(plan);
+    await adapter.dispose();
+  });
+
+  it('Task* 原生任务清单仍照常投 plan.update（通道未被打断）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tc-1', name: 'TaskCreate', input: { subject: '收口待办槽语义', description: '把计划文本移出待办通道' } }] } }));
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'tc-1', content: 'Task #1 created successfully: 收口待办槽语义' }] } }));
+    const plans = events.filter((e) => e.type === 'plan.update');
+    expect(plans.length).toBeGreaterThan(0);
+    expect(plans.at(-1)?.entries).toMatchObject([{ content: '收口待办槽语义', status: 'pending' }]);
+    await adapter.dispose();
+  });
+});
+
+
 // ---------------------------------------------------------------- AskUserQuestion
 
 /**
@@ -819,11 +872,21 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       type: 'system', subtype,
       compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 },
     }));
-    const text = events.filter((e) => e.type === 'text.delta').map((e) => e.text).join('');
-    expect(text).toBe('正在压缩上下文…\n\n已压缩上下文：250k (25.0%) → 14.6k (1.5%) · 释放 235k');
-    expect(usageUpdates(events)).toMatchObject([{ used: 14554, size: 1_000_000 }]);
-    expect(as.lastApiInputTokens).toBe(14554);
-  });
+    const ups = upserts(events);
+    expect(ups).toContainEqual(expect.objectContaining({
+      toolKind: 'compact',
+      status: 'in_progress',
+      title: '正在压缩上下文…',
+    }));
+    expect(ups).toContainEqual(expect.objectContaining({
+      toolKind: 'compact',
+      status: 'completed',
+      title: '已压缩上下文：250k (25.0%) → 14.6k (1.5%) · 释放 235k (23.5%)',
+    }));
+    expect(events.some((e) => e.type === 'text.delta')).toBe(false);
+     expect(usageUpdates(events)).toMatchObject([{ used: 14554, size: 1_000_000 }]);
+     expect(as.lastApiInputTokens).toBe(14554);
+   });
 
   it.each(['compact_boundary', 'compact_result'])('auto %s：SDK snake_case 更新工具标题与水位，不污染正文', (subtype) => {
     const { as, events } = makeCompactAdapter();
@@ -833,7 +896,7 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       compact_metadata: { trigger: 'auto', pre_tokens: 167746, post_tokens: 12797 },
     }));
     expect(upserts(events)).toMatchObject([{
-      title: '已自动压缩上下文：168k (16.8%) → 12.8k (1.3%) · 释放 155k', status: 'completed',
+      title: '已自动压缩上下文：168k (16.8%) → 12.8k (1.3%) · 释放 155k (15.5%)', status: 'completed',
     }]);
     expect(events.some((e) => e.type === 'text.delta')).toBe(false);
     expect(usageUpdates(events)).toMatchObject([{ used: 12797 }]);
@@ -847,11 +910,12 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       compact_metadata: { pre_tokens: 1000, post_tokens: 0 },
       compactMetadata: { preTokens: 2000, postTokens: 500 },
     }));
-    expect(events).toContainEqual(expect.objectContaining({
-      type: 'text.delta', text: '已压缩上下文：1.0k → 0 tokens · 释放 1.0k',
+    expect(upserts(events)).toContainEqual(expect.objectContaining({
+      toolKind: 'compact',
+      status: 'completed',
+      title: '已压缩上下文：1.0k → 0 tokens · 释放 1.0k',
     }));
   });
-
   it.each([undefined, -1, 'invalid'])('SDK 缺失/无效 post_tokens=%s 不捏造压缩后数值', (post) => {
     const { as, events } = makeCompactAdapter();
     as.compactPromptActive = true;
@@ -859,9 +923,12 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       type: 'system', subtype: 'compact_boundary',
       compact_metadata: { pre_tokens: 249896, post_tokens: post },
     }));
-    expect(events).toContainEqual(expect.objectContaining({ type: 'text.delta', text: '已压缩上下文' }));
+    expect(upserts(events)).toContainEqual(expect.objectContaining({
+      toolKind: 'compact',
+      status: 'completed',
+      title: '已压缩上下文',
+    }));
   });
-
   it('manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)', () => {
     const { adapter, as, events } = makeCompactAdapter();
     // 模拟压缩前满窗状态：lastContextSize 已知、lastApiInputTokens 接近上限。
@@ -941,7 +1008,7 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
     void adapter;
   });
 
-  it('postTokens 缺失且 lastContextSize 未知（=0）：只清零内部读数，不发 usage.update', () => {
+  it('postTokens 缺失且 lastContextSize 未知（=0）：只清零内部读数，usage.update 带 used=0', () => {
     const { adapter, as, events } = makeCompactAdapter();
     as.lastContextSize = 0; // 尚未收到 result.modelUsage.contextWindow
     as.lastApiInputTokens = 1_261_000;
@@ -951,12 +1018,20 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       subtype: 'compact_boundary',
       // 反向代理剥掉 compactMetadata，且无 postTokens 可回灌
     }));
-    expect(usageUpdates(events)).toHaveLength(0);
+    // 适配器**无条件发**（size 交 0，由 SessionManager 用本会话已知窗口补齐）；
+    // 「清零内部读数」这条不变 —— 下一条 assistant message.usage 自然覆盖。
+    expect(usageUpdates(events)).toMatchObject([{ used: 0, size: 0 }]);
     expect(as.lastApiInputTokens).toBe(0);
     void adapter;
   });
 
-  it('lastContextSize 未知（=0）：有 postTokens 也不发 usage.update（size=0 会污染 chatStore）', () => {
+  it('lastContextSize 未知（=0）：仍发 usage.update（size 交 SessionManager 补）', () => {
+    // 原断言是「不发」——理由是 size=0 会污染 chatStore（chatStore 原样存 size）。
+    // 2026-09-20 手机端实测证明那条 guard 的代价更大：反向代理剥掉 modelUsage 时
+    // lastContextSize 恒 0 → 压缩回灌被整条吞掉 → 压缩卡片已显示释放、占用指示却停在
+    // **压缩前的高位**（正是 applyCompactTokens 注释里说要避免的那种假红）。
+    // 现改为「适配器无条件发、SessionManager 负责补窗口」（见其 usage.update 分支：
+    // 已知窗口就改写事件补齐，完全未知则整条不发 + 异步解析一次窗口再补发）。
     const { adapter, as, events } = makeCompactAdapter();
     as.lastContextSize = 0; // 尚未收到 result.modelUsage.contextWindow
     as.lastApiInputTokens = 1_261_000;
@@ -966,9 +1041,31 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
       subtype: 'compact_boundary',
       compactMetadata: { preTokens: 1_261_000, postTokens: 4_500 },
     }));
-    expect(usageUpdates(events)).toHaveLength(0);
+    expect(usageUpdates(events)).toMatchObject([{ used: 4_500, size: 0 }]);
     // lastApiInputTokens 仍被回灌 —— 下一回合 result handler 拿到 contextWindow 后会带这个 used 出去。
     expect(as.lastApiInputTokens).toBe(4_500);
+    void adapter;
+  });
+
+  it('★ 主进程下发窗口后：usage.update 带 size、压缩卡片恢复百分比（代理剥 modelUsage 的兜底）', () => {
+    const { adapter, as, events } = makeCompactAdapter();
+    // 协议里学不到窗口（反向代理剥掉 result.modelUsage）→ 恒 0
+    as.lastContextSize = 0;
+    as.compactPromptActive = true;
+    as.lastApiInputTokens = 1_261_000;
+    // 主进程从模型目录/习得表解析到窗口后下发（见 EngineAdapter.setContextWindow）
+    adapter.setContextWindow(1_000_000);
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'compact_boundary',
+      compactMetadata: { preTokens: 1_261_000, postTokens: 4_500 },
+    }));
+    // ① 更新带上了真实窗口（下游 ContextRing / 手机端 runtime 不再是 size=0）
+    expect(usageUpdates(events)).toMatchObject([{ used: 4_500, size: 1_000_000 }]);
+    // ② 卡片恢复百分比形态（无窗口时只有干数字「798k → 11.9k tokens · 释放 …」）
+    const title = upserts(events).at(-1)!.title!;
+    expect(title).toMatch(/\d+(\.\d+)?%/);
+    expect(title).not.toContain('tokens ·');
     void adapter;
   });
 });
@@ -1254,9 +1351,11 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     const { adapter, as, events } = makeAdapter();
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'npm run dev', run_in_background: true } }] } }));
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-bg', content: 'permission denied', is_error: true }] } }));
-    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'terminated']);
+    // 回滚发 reset 而非 terminated：任务根本没起跑，terminated 会在渲染层播报
+    // 「后台任务已完成」（假报喜）。
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'reset']);
     as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'failed' }));
-    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'terminated']);
+    expect(bgStatus(events).map((e) => e.change)).toEqual(['started', 'reset']);
     await adapter.dispose();
   });
 
@@ -1378,8 +1477,10 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
     expect(bgStatus(events)).toHaveLength(1);
     // 用户拒绝 → is_error 即时回执（后台任务从未起跑）：回滚启动计数。
+    // 快照 change=reset（计数自愈语义），不发 terminated —— 否则渲染层会播报
+    // 「后台任务已完成」，而这条命令压根没跑起来。
     as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: 'User rejected', is_error: true }] } }));
-    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'terminated', alive: 0, pending: 0 });
+    expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
     expect(turnEnded(events)[0]!.backgroundPending).toBe(false);
     await adapter.dispose();
@@ -1431,7 +1532,9 @@ type GoalInternals = AdapterInternals & TurnInternals & {
   goalCompletionTimer: unknown;
   goalHookBroken: boolean;
   goalEscalationClear: boolean;
-  pendingCont: number;
+  /** 后台挂起账本（共享件）：`pending` 由 register→settle 的真实路径造就，
+   *  账本刻意不提供裸赋值（每次计数变化必发快照，见 `backgroundLedger` 模块头）。 */
+  bg: { pending: number; register(key?: string): boolean; settle(o: { onUnderflow: 'compensate' | 'ignore' }): boolean };
   engineStdinBusy: boolean;
   setGoal: ((obj: string) => Promise<void>) | undefined;
   controlGoal: ((action: string) => Promise<void>) | undefined;
@@ -1744,12 +1847,15 @@ describe('ClaudeAdapter goal 生命周期', () => {
     g.goal = { objective: '目标G', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 };
     g.goalPauseRequested = true;
     g.goalHookBroken = true;
-    g.pendingCont = 1;
+    // 造出「后台任务已有终态、结果接续回合尚未起」的状态 —— 走账本的公开路径
+    // （登记 → 终态），不再裸写内部计数。
+    g.bg.register('seed');
+    g.bg.settle({ onUnderflow: 'compensate' });
     g.turnId = 1;
     const before = written.length;
     g.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-goal', model: 'm' }));
     expect(g.goalHookBroken).toBe(true);
-    expect(g.pendingCont).toBe(0); // beginInjectedTurn 认领了后台 pending
+    expect(g.bg.pending).toBe(0); // beginInjectedTurn 认领了后台 pending
     expect(written.length).toBe(before); // 未对汇报回合发 interrupt
     expect(g.injectedTurnActive).toBe(true);
     g.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: {} }));
@@ -1968,5 +2074,125 @@ describe('ClaudeAdapter result.modelUsage 主模型窗口优先', () => {
       'union-alpha[262k]': { contextWindow: 200_000 },
     }));
     expect(as.lastContextSize).toBe(1_000_000);
+  });
+});
+
+describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
+  type TitledInternals = AdapterInternals & { bgTaskTitles: Map<string, string> };
+
+  const bashUse = (id: string, input: Json) =>
+    line({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: 'Bash', input }] } });
+  /** 派发回执（真实模板：2.1.220 实测 "Command running in background with ID: …"）。 */
+  const receipt = (id: string) =>
+    line({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: id, content: 'Command running in background with ID: b1. Output is being written to: /tmp/b1.log' }] },
+    });
+  const notification = (toolUseId: string, status: string, summary?: string) =>
+    line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: toolUseId, status, ...(summary ? { summary } : {}) });
+
+  it('派发回执不收敛卡片（保持 in_progress），真终态由 task_notification 收卡', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(bashUse('bg-1', { command: 'npx vitest run', description: '跑全量测试', run_in_background: true }));
+    as.handleLine(receipt('bg-1'));
+    const dispatched = upserts(events).filter((e) => e.toolCallId === 'bg-1').at(-1)!;
+    // 回执帧不带 status = 卡保持 in_progress（否则渲染层会显示「已完成」而命令还在跑）。
+    expect(dispatched.status).toBeUndefined();
+    expect(dispatched.content?.background).toBe(true);
+    expect(dispatched.content?.receipt).toBe(true);
+    expect(String(dispatched.content?.text)).toContain('已在后台运行');
+    as.handleLine(notification('bg-1', 'completed', '测试全绿'));
+    const closed = upserts(events).filter((e) => e.toolCallId === 'bg-1').at(-1)!;
+    expect(closed.status).toBe('completed');
+    expect(closed.content?.text).toBe('测试全绿');
+    // 标记必须显式翻回（渲染层 content 是浅合并）：否则已完成的卡永远挂着
+    // in background / dispatched 徽标。
+    expect(closed.content?.background).toBe(false);
+    expect(closed.content?.receipt).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('引擎进程陪葬（exit/restart）：后台命令卡收 canceled 且标记翻回，不永久转圈', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(bashUse('bg-exit', { command: 'npx vitest run', run_in_background: true }));
+    as.handleLine(receipt('bg-exit'));
+    expect(upserts(events).filter((e) => e.toolCallId === 'bg-exit').at(-1)!.status).toBeUndefined();
+    // 进程退出路径（child exit / restartForPendingAgents 共用入口）。
+    (adapter as unknown as { cancelOpenSubagentCards(): void }).cancelOpenSubagentCards();
+    const last = upserts(events).filter((e) => e.toolCallId === 'bg-exit').at(-1)!;
+    expect(last.status).toBe('canceled');
+    expect(last.content?.background).toBe(false);
+    expect(last.content?.receipt).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('嗅探登记的后台 Agent：通知收卡后迟到 AgentOutput 不改写卡面，exit 扫卡不再碰它', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // Agent 带 run_in_background → 同时进 bgSniffedToolUses 与 subagentCards。
+    as.handleLine(
+      line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bg-agent', name: 'Agent', input: { description: '探索', prompt: '看', run_in_background: true } }] } }),
+    );
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bg-agent', content: 'Async agent launched successfully. Task ID: t-a' }] } }));
+    as.handleLine(notification('bg-agent', 'completed', '真报告'));
+    const closed = upserts(events).filter((e) => e.toolCallId === 'bg-agent').at(-1)!;
+    expect(closed.status).toBe('completed');
+    expect(closed.content?.text).toBe('真报告');
+    // 迟到的 AgentOutput（真实乱序形态）：只补挂 meta，不得回退成派发回执文案。
+    as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bg-agent', content: 'agent finished', tool_use_result: { model: 'm', totalTokens: 7 } }] } }));
+    const after = upserts(events).filter((e) => e.toolCallId === 'bg-agent').at(-1)!;
+    // 收卡后的真 summary 必须还在（既没被回执文案顶掉，也没被重发的派发帧复活徽标）。
+    expect(after.content?.text).toBe('真报告');
+    expect(after.content?.background).not.toBe(true);
+    // exit 扫卡：该 id 已从嗅探集合清掉，不得把 completed 翻成 canceled。
+    (adapter as unknown as { cancelOpenSubagentCards(): void }).cancelOpenSubagentCards();
+    expect(upserts(events).filter((e) => e.toolCallId === 'bg-agent').every((f) => f.status !== 'canceled')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('乱序保护：通知先到时，迟到的派发回执不改写卡面真 summary', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(bashUse('bg-2', { command: 'npx vitest run', run_in_background: true }));
+    as.handleLine(notification('bg-2', 'completed', '真结果'));
+    as.handleLine(receipt('bg-2'));
+    const frames = upserts(events).filter((e) => e.toolCallId === 'bg-2');
+    const last = frames.at(-1)!;
+    expect(last.status).toBe('completed');
+    expect(last.content?.text).toBe('真结果');
+    expect(String(last.content?.text)).not.toContain('Command running in background');
+    await adapter.dispose();
+  });
+
+  it('标题：公告取人写 description，卡面维持命令展示标签', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const cmd = 'npx vitest run > /tmp/x.log 2>&1; sed -e s/x/y/ | grep FAIL | head -12';
+    as.handleLine(bashUse('bg-3', { command: cmd, description: '跑全量测试抓失败', run_in_background: true }));
+    expect(bgStatus(events)[0]).toMatchObject({ change: 'started', title: '跑全量测试抓失败' });
+    const card = upserts(events).find((e) => e.toolCallId === 'bg-3')!;
+    // 卡面仍是命令口径（@shared/shellCommand 展示标签），不是公告的人话标题。
+    expect(String(card.title)).toContain('npx vitest run');
+    await adapter.dispose();
+  });
+
+  it('无 description：公告标题退到命令首行并截断，绝不整条管道/多行原文', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const cmd = 'npx vitest run > /tmp/x.log 2>&1; sed -e s/x/y/ | grep FAIL | head -12';
+    as.handleLine(bashUse('bg-4', { command: cmd, run_in_background: true }));
+    const title = String((bgStatus(events)[0] as { title?: string }).title ?? '');
+    expect(title).not.toContain('\n');
+    expect(title.length).toBeLessThanOrEqual(61);
+    expect(title.endsWith('…')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('标题映射不累积：前台 Bash 不登记；前台 Agent 在通知后即释放', async () => {
+    const { adapter, as } = makeAdapter();
+    const titles = (adapter as unknown as TitledInternals).bgTaskTitles;
+    as.handleLine(bashUse('fg-1', { command: 'ls' }));
+    expect(titles.size).toBe(0);
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'fg-agent', name: 'Agent', input: { description: '探索', prompt: '看' } }] } }));
+    expect(titles.size).toBe(1);
+    as.handleLine(notification('fg-agent', 'completed', '报告'));
+    expect(titles.size).toBe(0);
+    await adapter.dispose();
   });
 });

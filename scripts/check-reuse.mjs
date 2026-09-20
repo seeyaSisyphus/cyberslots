@@ -53,6 +53,7 @@ const REPEAT_DENYLIST = [
   'fmtTokens',
   'fmtCtxWindow',
   'fmtBytes',
+  'formatFileSize',
   // 时长
   'fmtSeconds',
   'fmtElapsed',
@@ -102,6 +103,9 @@ const REPEAT_DENYLIST = [
   'hasVisibleActivity',
   // 回合流构建 / 折叠 / 工具标签（shared 单源化）
   'toolLabel',
+  // 代理间消息（SendMessage / ListAgents）行标签与明细的人话化（shared 单源化）
+  'agentMessageView',
+  'agentMessageDetail',
   // 引擎档位标签
   'effortLabel',
 ];

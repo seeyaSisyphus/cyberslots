@@ -64,7 +64,15 @@ import type {
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandTitle } from '@shared/shellCommand';
 import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
-import { fillEditCounts } from '../editCounts';
+import {
+  SettledTools,
+  buildToolCard,
+  buildToolContent,
+  filterLocations,
+  isVirtualPath,
+  type ToolCardContentInput,
+} from '../toolCard';
+import { TurnUsageAccumulator, approxUsage, estimateTokens } from '../turnUsage';
 import { L } from '../../i18n';
 import { ThinkSplitter } from '../thinkSplitter';
 import { readInlineImageCapped } from '../imageCap';
@@ -126,9 +134,6 @@ const COMMAND_BLACKLIST = new Set([
 
 /** AskUserQuestion bridge namespace (pi ask tool → q<N>_opt_<M>/skip). */
 const QUESTION_OPTION_RE = /^q\d+_(opt_\d+|skip)$/;
-
-/** 非文件系统路径前缀（omp 内部 URL scheme），不喂给 ChangeTracker。 */
-const VIRTUAL_URI_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** 权限轴档位全集 — plan 已拆为独立开关（SessionMeta.planMode），不在此列。 */
 const AVAILABLE_MODES: PermissionMode[] = ['default', 'auto', 'yolo'];
@@ -264,6 +269,10 @@ export class OmpAdapter implements EngineAdapter {
    *  history-replay notifications are dropped (see loadSessionSuppressed). */
   private suppressReplay = false;
   private resumeSessionId: string | undefined;
+  /** 回合用量账（三桶 → 总上行 / calls 估算 / 上下文水位的唯一实现，见 `../turnUsage`）。
+   *  omp 的 prompt.usage 是**回合增量**（引擎侧已基线差分），故只 `addRaw` 进账，
+   *  绝不在此差分/累积。 */
+  private readonly turnUsage = new TurnUsageAccumulator();
   private lastUsage: { used: number; size: number } | undefined;
   private turnOutputChars = 0;
   /** 回合内主文本流缓冲（== text.delta 原文拼接，截顶防超大回复占内存）——
@@ -336,8 +345,24 @@ export class OmpAdapter implements EngineAdapter {
   /** 工具终态登记（防回退）：omp ACP mapper 对一切 tool_execution_update
    *  硬编码 status=in_progress —— 后台作业完成回执也是 update，会把已
    *  completed 的卡打回 in_progress（实测「结束后永远 Delegating」）。
-   *  首个终态后迟到的 update 只更新内容，status 保持已登记终态。 */
-  private readonly settledTools = new Map<string, 'completed' | 'failed' | 'canceled'>();
+   *  首个终态后迟到的 update 只更新内容，status 保持已登记终态。
+   *  用共享件 `SettledTools`（唯一真源）：守卫与登记都由 `buildToolCard` 施加，
+   *  本类只在需要直接查账的两处（派发守卫 / 产物回填）读它。 */
+  private readonly settledTools = new SettledTools();
+  /** 子代理产物回填台账：引擎侧 agentId → 该子代理在时间线上的卡 toolCallId。
+   *  后台 spawn 的**产物不落在 spawn 卡上** —— omp 只在主回合 yield 时注入，
+   *  或被模型 `hub jobs/wait` 快照消费（实测快照文本自带「Delivery: not
+   *  auto-delivered; recovered by this snapshot.」），spawn 卡这边只收到一句
+   *  「Background task X complete.」作业回执。产物正文（`<task-result id=…>`
+   *  信封）于是裹在**别的卡**的输出里 —— 靠本台账按 id 认回原卡
+   *  （见 backfillSubagentResults）。 */
+  private readonly subagentCards = new Map<string, string>();
+  /** 已回填的产物正文长度（key = 子卡 toolCallId）：只许变长 —— 同一信封会在
+   *  快照卡 / `read agent://X` 卡里反复出现，短的预览不得覆盖先前更全的正文。 */
+  private readonly subagentResultLen = new Map<string, number>();
+  /** 已发过卡的是子代理卡 id：后续帧常无 rawInput（isTask 形态判定失效），
+   *  agentId 学习与产物回填只有靠这张表才认得出「这 id 是张子代理卡」。 */
+  private readonly subagentCardIds = new Set<string>();
   /** 最近一次 config_option_update 里的模型值域 — setModel 乐观回发用。 */
   private modelValues: string[] = [];
   /** ACP initialize 声明的图片 prompt 能力（promptCapabilities.image）。
@@ -587,6 +612,7 @@ export class OmpAdapter implements EngineAdapter {
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
     this.compactPromptActive = compactTurn;
     const turnId = ++this.turnId;
+    this.turnUsage.reset();
     this.turnToolCallIds.clear();
     this.splitter.reset();
     this.promptCancelRequested = false;
@@ -595,9 +621,21 @@ export class OmpAdapter implements EngineAdapter {
     this.turnOutputChars = 0;
     this.turnTextBuffer = '';
     this.emit({ type: 'turn.started', turnId });
+    if (compactTurn) {
+      const compactOpen = buildToolCard(
+        {
+          turnId,
+          toolCallId: 'compact-' + String(turnId),
+          title: L('正在压缩上下文…', 'Compacting context…'),
+          toolKind: 'compact',
+          status: 'in_progress',
+        },
+        { cwd: this.opts.cwd },
+      );
+      if (compactOpen) this.emit(compactOpen);
+    }
     // 收账点②：注入若恰落在上一活跃回合内被折进主回合（不开自发回合），
     // bg-turn 路径收不到账 —— 新回合起点兜底清零（同 kimi ACP；刻意排在
-    // turn.started 之后，理由见 settleBackgroundSniff 注释）。
     this.settleBackgroundSniff('turn-start');
     this.emit({ type: 'session.status', status: 'running' });
     const started = Date.now();
@@ -650,9 +688,29 @@ export class OmpAdapter implements EngineAdapter {
         }
         if (Number.isFinite(before) && Number.isFinite(after) && after < before) {
           const t = formatCompactionTitle(before, after, this.lastUsage?.size, false);
-          this.emit({ type: 'text.delta', turnId, text: L(t.zh, t.en) });
+          const done = buildToolCard(
+            {
+              turnId,
+              toolCallId: 'compact-' + String(turnId),
+              title: L(t.zh, t.en),
+              toolKind: 'compact',
+              status: 'completed',
+            },
+            { cwd: this.opts.cwd },
+          );
+          if (done) this.emit(done);
         } else if (this.turnTextBuffer) {
-          this.emit({ type: 'text.delta', turnId, text: this.turnTextBuffer });
+          const done = buildToolCard(
+            {
+              turnId,
+              toolCallId: 'compact-' + String(turnId),
+              title: this.turnTextBuffer.trim(),
+              toolKind: 'compact',
+              status: 'completed',
+            },
+            { cwd: this.opts.cwd },
+          );
+          if (done) this.emit(done);
         }
       }
       // 优先级：prompt 响应的真实 usage（实测 17.1.8 带 inputTokens/
@@ -660,28 +718,41 @@ export class OmpAdapter implements EngineAdapter {
       // 请求次数：ACP 面无逐调用信号，按 1 + 去重工具调用数估算并显式
       // 标 estimated（apiCallsEstimated）——真实调用只会更多（task 子代理
       // 内部循环、纯思考重试不产工具事件），估算保证幅度级正确。
+      //
+      // 口径（唯一实现在 `../turnUsage`）：omp 的 prompt.usage 是**回合增量**
+      //（18.1.18 引擎侧 `usageBaseline` 开账 → 收尾逐字段 `max(0, after-before)`，
+      //  故此处绝不差分/累积），且 inputTokens **不含缓存**（缓存单列
+      //  cachedRead/Write）——三桶交共享件相加 + 无条件归一后，
+      // `inputTokens = input + cacheRead + cacheWrite`（总上行，含缓存），
+      // `cachedInputTokens = cacheRead`（命中子集，写入不算命中），与
+      // dsh/KAP/opencode/claude 同语义；同一回合的「消息行」与「检查点行」
+      //（SessionManager 直取 u.inputTokens）因此不再差一份缓存。
+      // 上下文水位只存不参与算术，两分支同源（usage_update 快照 lastUsage）。
+      this.turnUsage.setContext({ used: this.lastUsage?.used, max: this.lastUsage?.size || undefined });
       const turnApiCalls = Math.max(1, 1 + this.turnToolCallIds.size);
       const resUsage = (res as { usage?: Record<string, unknown> }).usage;
-      const usage: UsageInfo = resUsage
-        ? {
-            inputTokens: numOrU(resUsage.inputTokens),
-            outputTokens: numOrU(resUsage.outputTokens),
-            totalTokens: numOrU(resUsage.totalTokens),
-            cachedInputTokens: numOrU(resUsage.cachedReadTokens),
-            contextUsed: this.lastUsage?.used,
-            contextMax: this.lastUsage?.size || undefined,
-            apiCalls: turnApiCalls,
-            apiCallsEstimated: true,
-          }
-        : this.lastUsage
-          ? {
-              outputTokens: estimateTokens(this.turnOutputChars),
-              contextUsed: this.lastUsage.used,
-              contextMax: this.lastUsage.size || undefined,
-              apiCalls: turnApiCalls,
-              apiCallsEstimated: true,
-            }
-          : { outputTokens: estimateTokens(this.turnOutputChars), approx: true };
+      let usage: UsageInfo | undefined;
+      if (resUsage) {
+        this.turnUsage.addRaw(
+          {
+            input: numOrU(resUsage.inputTokens),
+            cacheRead: numOrU(resUsage.cachedReadTokens),
+            cacheWrite: numOrU(resUsage.cachedWriteTokens),
+            output: numOrU(resUsage.outputTokens),
+          },
+          { calls: turnApiCalls, callsEstimated: true },
+        );
+        usage = this.turnUsage.finish();
+      } else if (this.lastUsage) {
+        // 无真实 token：带上下文水位与调用次数的兜底行 —— **刻意不标 approx**
+        //（它不是纯估算行；越标的估算值越多，统计侧就会把真实水位当估算丢弃）。
+        this.turnUsage.bumpCalls(turnApiCalls, { estimated: true });
+        this.turnUsage.addRaw({ output: estimateTokens(this.turnOutputChars) });
+        usage = this.turnUsage.finish();
+      } else {
+        // 三者皆无：纯估算行，**必须带 approx**（估算绝不当真实数据入账）。
+        usage = approxUsage(this.turnOutputChars);
+      }
       // 上游会话冲突假回合检测（UPSTREAM_SESSION_CONFLICT_RE）：错误以正常
       // 文本流回时协议层无 error 信号，命中签名则按失败回合收尾，并通知上层
       // 重建上下文种子（SessionManager 据此把本地历史序列化进 contextSeed）。
@@ -754,7 +825,20 @@ export class OmpAdapter implements EngineAdapter {
         backgroundPending: this.bgAlive > 0,
       });
     } catch (err) {
-      this.emit({ type: 'error', turnId, source: classifyError(err), message: errorMessage(err) });
+      // 看门狗强杀路径：杀树 → SDK 连接关闭 → 在途 prompt 以 reject 收尾，走到这里。
+      // 这条 error **必须带上瞬时标记** —— `SessionManager.turnError` 是**单槽**，
+      // 它会覆盖掉 `onTurnWatchdogKill` 那条已标 `transient` 的 error；而 SDK 的
+      // reject 文案可能含 `cancel`/`cancelled` → 命中 NEVER_RETRY → 看门狗中止
+      // 从「可自动重试」掉回「永不重试」，12 个产出点的修复在本引擎成为死信
+      //（对抗评审指出：SDK 文案未证伪，故不依赖文案，直接显式声明）。
+      const killedByWatchdog = this.watchdogKilling;
+      this.emit({
+        type: 'error',
+        turnId,
+        source: classifyError(err),
+        ...(killedByWatchdog ? { code: 'watchdog-kill-escalated', transient: true } : {}),
+        message: errorMessage(err),
+      });
       // 上游以 JSON-RPC 抛错形态报会话冲突时，同样通知上层重建上下文种子。
       if (/already in use/i.test(errorMessage(err))) {
         this.emit({
@@ -841,6 +925,9 @@ export class OmpAdapter implements EngineAdapter {
       turnId: this.turnId,
       source: 'client',
       message: L(`omp 回合无响应（${min} 分钟无活动），已发送中断信号`, `omp turn unresponsive (no activity for ${min} min) — interrupt sent`),
+      // 看门狗中止 ≠ 用户主动停止（文案含「中断」会命中 NEVER_RETRY）：显式声明瞬时。
+      code: 'watchdog-idle-timeout',
+      transient: true,
     });
     void this.cancel().catch(() => undefined);
   }
@@ -853,6 +940,8 @@ export class OmpAdapter implements EngineAdapter {
       turnId: this.turnId,
       source: 'client',
       message: L('omp 中断无效，已强制结束引擎进程（下次发消息自动恢复会话）', 'omp interrupt ineffective — engine killed (session auto-resumes on next message)'),
+      code: 'watchdog-kill-escalated',
+      transient: true,
     });
     this.watchdogKilling = true;
     killEngineTree(this.child);
@@ -878,11 +967,20 @@ export class OmpAdapter implements EngineAdapter {
       // 此方法，这里是唯一能看到信号的地方。
       compatAudit.record('omp', 'rejected-method', 'unstable_setSessionModel', errorMessage(err));
       // 新版 pi 系 wire 字段名 configId；旧版 optionId — 两段式降级同 kimi。
-      await client
-        .setSessionConfigOption({ sessionId: this.sessionId, configId: 'model', value: modelId } as never)
-        .catch(() =>
-          client.setSessionConfigOption({ sessionId: this.sessionId, optionId: 'model', value: modelId } as never),
-        );
+      // **二段失败也必须留账**：只记第一段会让「模型轴从未生效」与「方法真被砍」
+      // 在审计面上长得一模一样 —— 同族的思考轴就因为整条链路静默被埋了 5 个月
+      // （见本文件「thinking 档」注释自陈）；模型轴此前留着同一个洞。
+      try {
+        await client.setSessionConfigOption({ sessionId: this.sessionId, configId: 'model', value: modelId } as never);
+      } catch (err2) {
+        compatAudit.record('omp', 'rejected-method', 'setSessionConfigOption(configId)', errorMessage(err2));
+        await client
+          .setSessionConfigOption({ sessionId: this.sessionId, optionId: 'model', value: modelId } as never)
+          .catch((err3) => {
+            compatAudit.record('omp', 'rejected-method', 'setSessionConfigOption(optionId)', errorMessage(err3));
+            throw err3; // 两段全败：与改动前同样向上抛（调用方继续按失败处理）
+          });
+      }
     }
     // 引擎不保证回推 config_option_update（probe-omp-findings §3：运行时面
     // 可能根本没有 model 项）— 成功后乐观回发，否则选择器停留在旧值。
@@ -1094,6 +1192,9 @@ export class OmpAdapter implements EngineAdapter {
       case 'agent_message_chunk': {
         const text = contentText(u);
         if (!text) return;
+        // 引擎自发注入的后台产物：omp 把子代理结果（含 <task-result id=…> 信封）
+        // 作为注入文本回流到会话（本分支承担该通道）—— 顺带回填到对应子卡。
+        this.backfillSubagentResults(turnId, text);
         this.turnOutputChars += text.length;
         if (this.turnTextBuffer.length < TURN_TEXT_BUFFER_CAP) {
           this.turnTextBuffer = (this.turnTextBuffer + text).slice(0, TURN_TEXT_BUFFER_CAP);
@@ -1119,9 +1220,14 @@ export class OmpAdapter implements EngineAdapter {
       case 'tool_call':
       case 'tool_call_update': {
         const toolCallId = String(u.toolCallId ?? '');
+        const updText = toolUpdateText(u);
+        // 子代理产物回填：**任意**卡的输出都可能裹着 <task-result id=…> 信封 ——
+        // 后台 spawn 的产物正是这样回到时间线的（快照卡 / read 卡），而**不是**
+        // 回到 spawn 卡（见 backfillSubagentResults 的成因注释）。
+        this.backfillSubagentResults(turnId, updText);
         // 后台化回执标记台账（必须先于派发嗅探：真后台化的派发回执与标记同帧
         // 到达，收账路径④ 的带内送达守卫据此放行真后台作业）。
-        if (toolCallId && toolUpdateText(u).includes(BG_RECEIPT_MARK)) this.toolBgReceiptMarked.add(toolCallId);
+        if (toolCallId && updText.includes(BG_RECEIPT_MARK)) this.toolBgReceiptMarked.add(toolCallId);
         // 后台作业派发嗅探（rawOutput.details.async 可见引擎侧后台化决策）。
         this.sniffBackgroundDispatch(u, turnId);
         // 回合内收账嗅探（同回合 hub 轮询消费结果后 omp 抑制注入，接续回合不来）。
@@ -1156,12 +1262,21 @@ export class OmpAdapter implements EngineAdapter {
           return;
         }
         // 引擎给的 title 直接就是命令行（Windows 上包着 `"…\pwsh.exe" -Command …`，
-        // 部分还带引擎自加的 `cd <cwd>;` 前缀）——过一遍展示标签清洗，否则卡面标题
-        // 被同一段前缀吃满截断宽度、行与行无法分辨（@shared/shellCommand）。
-        let title = u.title == null ? undefined : shellCommandTitle(String(u.title), { cwd: this.opts.cwd });
-        if (isTask && typeof rawIn?.name === 'string' && rawIn.name && (!title || title === 'task')) {
+        // 部分还带引擎自加的 `cd <cwd>;` 前缀）——卡面标题的展示清洗交给共享件
+        // buildToolCard（缺省策略 'always' + cwd），否则标题被同一段前缀吃满截断
+        // 宽度、行与行无法分辨（@shared/shellCommand）。此处只另算一份清洗值供
+        // 「标题无信息」判定用（判定要看清洗后的结果，见下方实例名回退）。
+        const rawTitle = u.title == null ? undefined : String(u.title);
+        const displayTitle = rawTitle === undefined ? undefined : shellCommandTitle(rawTitle, { cwd: this.opts.cwd });
+        let title = rawTitle;
+        if (isTask && typeof rawIn?.name === 'string' && rawIn.name && (!displayTitle || displayTitle === 'task')) {
           title = rawIn.name; // 单发：实例名且标题无信息时用实例名
         }
+        // 单发 task 卡的 agentId → 卡台账（产物回填用）。已过 fan-out 早返回，
+        // updText 必属本卡；只认**已发过卡的**子代理卡 id —— fan-out 父帧不发卡，
+        // 在它上面学习会把 agentId 挂到一张不存在的卡上（回填时凭空造幻影卡）。
+        if (toolCallId && isTask) this.subagentCardIds.add(toolCallId);
+        if (toolCallId && this.subagentCardIds.has(toolCallId)) this.learnCardAgent(toolCallId, updText);
         let status: ToolCallStatus | undefined =
           u.status == null ? undefined : (mapStatus(String(u.status)) as ToolCallStatus);
         // omp ACP 面无子代理生命周期终态（probe-omp-findings §7）：子代理
@@ -1172,18 +1287,9 @@ export class OmpAdapter implements EngineAdapter {
           status = 'completed';
         }
         // 终态防回退：mapper 对一切 update 硬编码 in_progress，后台作业完成
-        // 回执会把已 completed 的卡打回 Delegating（实测挂死）—— 已登记终态
-        // 的工具，迟到 update 只更新内容，status 保持终态。
-        const settled = toolCallId ? this.settledTools.get(toolCallId) : undefined;
-        if (settled) {
-          if (status === 'completed' || status === 'failed' || status === 'canceled') {
-            this.settledTools.set(toolCallId, status);
-          } else {
-            status = settled;
-          }
-        } else if (toolCallId && (status === 'completed' || status === 'failed' || status === 'canceled')) {
-          this.settledTools.set(toolCallId, status);
-        }
+        // 回执会把已 completed 的卡打回 Delegating（实测挂死）—— 已登记终态的
+        // 工具，迟到 update 只更新内容，status 保持终态。守卫与登记都由共享件
+        // buildToolCard（`{ settled: this.settledTools }`）施加，此处不再手写。
         // 带内收账（收账路径④）：宿主卡终态且从无后台化回执标记 = 名下后台
         // 作业的结果已随原调用前台返回 —— 终态 details 被 onProgress 丢弃、
         // 模型不再轮询 hub、注入被抑制，其余收账路径全部失效，此处立即结清。
@@ -1211,21 +1317,32 @@ export class OmpAdapter implements EngineAdapter {
           const m = taskModelEntries(u)[0]?.model;
           if (m) outContent = { ...(outContent ?? {}), subagent: { ...(outContent?.subagent ?? {}), model: m } };
         }
-        this.emit({
-          type: 'tool.upsert',
-          turnId,
-          toolCallId,
-          title,
-          toolKind: u.kind == null ? undefined : String(u.kind),
-          toolName,
-          status,
+        // 内容先经共享件构造（只建有值的键，不再出现显式 undefined），再按回填
+        // 台账删键 —— 已回填过产物正文的卡：后续引擎帧（迟到的作业回执 / 进度行）
+        // 不得顶掉它，回填按长度去重，被短文本顶掉后同类信封再也写不回来。判据是
+        // 回填台账而非 isTask：后续帧常无 rawInput，形态判定此时已失效。
+        const built: ToolCardContentInput = {
+          ...(outContent ?? {}),
           // 命令卡：原始命令行（= 引擎 title）留给展开区，卡面 title 已清洗成展示标签。
-          content:
-            !isTask && String(u.kind ?? '') === 'execute' && u.title != null
-              ? { ...(outContent ?? {}), command: String(u.title) }
-              : outContent,
-          locations: mapLocations(u.locations),
-        });
+          command:
+            !isTask && String(u.kind ?? '') === 'execute' && u.title != null ? String(u.title) : undefined,
+        };
+        const cardContent = buildToolContent(built);
+        const card = buildToolCard(
+          {
+            turnId,
+            toolCallId,
+            title,
+            toolKind: u.kind == null ? undefined : String(u.kind),
+            toolName,
+            status,
+            content:
+              toolCallId && this.subagentResultLen.has(toolCallId) ? withoutProductText(cardContent) : cardContent,
+            locations: mapLocations(u.locations),
+          },
+          { cwd: this.opts.cwd, settled: this.settledTools },
+        );
+        if (card) this.emit(card);
         return;
       }
       // omp 实际只发 'plan'（全量快照；acp-event-mapper 无 plan_update/
@@ -1366,20 +1483,27 @@ export class OmpAdapter implements EngineAdapter {
       this.bgAnonExpiresAt = this.bgAnonExpiresAt === undefined ? expiresAt : Math.min(this.bgAnonExpiresAt, expiresAt);
     }
     this.armBgLifetime();
-    // 单发 task 的异步派发回执：卡上 text 是后台派发回执而非执行结果，且单发
-    // 卡无后续终态事件（「派发即完成」即终态）—— 只打 receipt 标记让 UI 以
-    // 「派发回执」正名，不动 text，刻意不打 background（区别于 fan-out 子卡的
-    // 跨回合存续语义）。位置在上方幂等去重之后 = 每卡只打一次。
+    // 异步派发回执（单发 task 与 bash job）：卡上 text 是后台派发回执而非执行
+    // 结果，且两者协议面都**无终态事件**（「派发即完成」即终态）—— 只打 receipt
+    // 标记让 UI 以「派发回执」正名，不动 text，刻意不打 background（无终态事件
+    // 驱动会让卡永远转圈；fan-out 子卡的跨回合存续才是 background）。
+    // 位置在上方幂等去重之后 = 每卡只打一次。
     // fan-out 判定：父调用已登记 taskFanouts 台账（拆成 ::i 子卡，各带
     // background）→ 父/子卡均不打 receipt；rawInput.tasks 形态守卫兜「回执与
     // 首发 tool_call 同帧、台账尚未登记」的时序（否则会给本不发卡的父 id 造出
     // 幻影卡）。
-    if (rawOut.details?.async?.type === 'task') {
+    const asyncKind = String(rawOut.details?.async?.type ?? '');
+    if (asyncKind === 'task' || asyncKind === 'bash') {
       const rawIn = u.rawInput as Record<string, unknown> | undefined;
       const isFanout =
-        this.taskFanouts.has(toolCallId) || (Array.isArray(rawIn?.tasks) && (rawIn.tasks as unknown[]).length > 0);
+        asyncKind === 'task' &&
+        (this.taskFanouts.has(toolCallId) || (Array.isArray(rawIn?.tasks) && (rawIn.tasks as unknown[]).length > 0));
       if (toolCallId && !isFanout) {
-        this.emit({ type: 'tool.upsert', turnId, toolCallId, content: { receipt: true } });
+        const receipt = buildToolCard(
+          { turnId, toolCallId, content: buildToolContent({ receipt: true }) },
+          { cwd: this.opts.cwd },
+        );
+        if (receipt) this.emit(receipt);
       }
     }
     const title = u.title == null ? undefined : String(u.title);
@@ -1507,20 +1631,24 @@ export class OmpAdapter implements EngineAdapter {
     });
     this.taskFanouts.set(origToolCallId, slots);
     log.info('engine.omp', 'task fanout split into subagent cards', { toolCallId: origToolCallId, count: slots.length });
+    for (const s of slots) this.subagentCardIds.add(s.toolCallId);
     for (const [i, s] of slots.entries()) {
       // 逐槽位各自的真实任务书（tasks[i].task）—— 一张成员卡只带自己那一份，
       // 绝不把整批 tasks 文本或父卡内容复制到每个成员卡上。
       const captured = captureTaskPrompt((tasks[i] as Record<string, unknown> | undefined)?.task);
-      this.emit({
-        type: 'tool.upsert',
-        turnId,
-        toolCallId: s.toolCallId,
-        title: s.title,
-        toolKind: 'task',
-        toolName: 'task',
-        status: 'in_progress',
-        content: { autoApproved: true, background: true, ...(captured ?? {}) },
-      });
+      const opened = buildToolCard(
+        {
+          turnId,
+          toolCallId: s.toolCallId,
+          title: s.title,
+          toolKind: 'task',
+          toolName: 'task',
+          status: 'in_progress',
+          content: buildToolContent({ autoApproved: true, background: true, ...(captured ?? {}) }),
+        },
+        { cwd: this.opts.cwd },
+      );
+      if (opened) this.emit(opened);
     }
   }
 
@@ -1544,7 +1672,8 @@ export class OmpAdapter implements EngineAdapter {
         if (s.agent !== undefined) continue;
         while (cursor < spawned.length && slots.some((o) => o.agent === spawned[cursor])) cursor++;
         if (cursor >= spawned.length) break;
-        s.agent = spawned[cursor++];
+        s.agent = spawned[cursor++]!;
+        this.subagentCards.set(s.agent, s.toolCallId);
       }
     }
     // ② 后台作业回执："Background task X complete./failed."（无反引号）。
@@ -1555,34 +1684,43 @@ export class OmpAdapter implements EngineAdapter {
       }
     }
     // ③ <task-result …> 收卡回执（同步 fan-out 的 end content / 后台注入文本）。
-    for (const m of text.matchAll(/<task-result[^>]*\bagent="([^"]+)"[^>]*\bstatus="([^"]+)"[^>]*>([\s\S]*?)<\/task-result>/g)) {
-      const slot = this.fanoutSlotForAgent(slots, m[1]!);
+    //    信封身份键是 **id**（= 引擎侧 agentId，与 Spawned 列表、"Background task X"
+    //    回执同一命名 —— omp prompts/tools/task-summary.md）；`agent` 只是**角色名**
+    //    （scout/…），旧实现拿它当匹配键，同批同角色成员（实测三个 scout）的信封
+    //    会全部撞到同一个槽位，第二个起被 slot.settled 静默吞掉、结果丢一半。
+    for (const m of text.matchAll(TASK_RESULT_ENVELOPE_RE)) {
+      const attrs = m[1] ?? '';
+      const key = /\bid="([^"]*)"/.exec(attrs)?.[1] || /\bagent="([^"]*)"/.exec(attrs)?.[1] || '';
+      const body = envelopeBody(m[2] ?? '');
+      if (!key || !body) continue;
+      const slot = slots.find((s) => s.agent === key) ?? this.fanoutSlotForAgent(slots, key);
       if (!slot || slot.settled) continue;
-      const st = m[2] === 'failed' ? 'failed' : m[2] === 'aborted' ? 'canceled' : 'completed';
-      const inner = m[3] ?? '';
-      const out = /<(?:output|preview)[^>]*>([\s\S]*?)<\/(?:output|preview)>/.exec(inner);
-      this.settleFanoutSlot(turnId, slot, st, (out?.[1] ?? inner).trim());
+      slot.settled = true;
+      this.applySubagentResult(turnId, slot.toolCallId, body, envelopeStatus(/\bstatus="([^"]*)"/.exec(attrs)?.[1]));
     }
     // ④ 运行进度："Running background task X..." → 对应子卡进度行。
     const run = /Running background task (\S+)\.\.\./.exec(text);
     if (run) {
       const slot = this.fanoutSlotForAgent(slots, run[1]!);
       if (slot && !slot.settled) {
-        this.emit({
-          type: 'tool.upsert',
-          turnId,
-          toolCallId: slot.toolCallId,
-          title: slot.title,
-          toolKind: 'task',
-          toolName: 'task',
-          status: 'in_progress',
-          content: {
-            autoApproved: true,
-            background: true,
-            progress: { line: text.slice(0, 160) },
-            ...(slot.model ? { subagent: { model: slot.model } } : {}),
+        const running = buildToolCard(
+          {
+            turnId,
+            toolCallId: slot.toolCallId,
+            title: slot.title,
+            toolKind: 'task',
+            toolName: 'task',
+            status: 'in_progress',
+            content: buildToolContent({
+              autoApproved: true,
+              background: true,
+              progress: { line: text.slice(0, 160) },
+              subagent: slot.model ? { model: slot.model } : undefined,
+            }),
           },
-        });
+          { cwd: this.opts.cwd },
+        );
+        if (running) this.emit(running);
       }
     }
     // ⑤ 引擎实测模型徽标（omp ≥15.5 details progress/results[].resolvedModel）：
@@ -1594,15 +1732,18 @@ export class OmpAdapter implements EngineAdapter {
         (m.index != null && m.index >= 0 && m.index < slots.length ? slots[m.index] : undefined);
       if (!slot || slot.model === m.model) continue;
       slot.model = m.model;
-      this.emit({
-        type: 'tool.upsert',
-        turnId,
-        toolCallId: slot.toolCallId,
-        title: slot.title,
-        toolKind: 'task',
-        toolName: 'task',
-        content: { autoApproved: true, background: true, subagent: { model: m.model } },
-      });
+      const badge = buildToolCard(
+        {
+          turnId,
+          toolCallId: slot.toolCallId,
+          title: slot.title,
+          toolKind: 'task',
+          toolName: 'task',
+          content: buildToolContent({ autoApproved: true, background: true, subagent: { model: m.model } }),
+        },
+        { cwd: this.opts.cwd },
+      );
+      if (badge) this.emit(badge);
     }
     // ⑥ 整卡终态：failed → 未收终态的子卡全标失败；completed（同步 fan-out
     // 结果已由 ③ settle）→ 无 agent 关联、无从跟踪的槽位收敛完成防挂死，
@@ -1620,16 +1761,23 @@ export class OmpAdapter implements EngineAdapter {
   }
 
   /** 按 agent 名定位槽位；未见过的 agent 回退占用首个未关联空槽并登记
-   *  （同步 fan-out 的 Spawned 列表不发、agent 名首现于结果回执）。 */
+   *  （同步 fan-out 的 Spawned 列表不发、agent 名首现于结果回执），同时进
+   *  agentId → 卡台账（产物回填按 id 认卡）。 */
   private fanoutSlotForAgent(slots: TaskFanoutSlot[], agent: string): TaskFanoutSlot | undefined {
     const hit = slots.find((s) => s.agent === agent);
     if (hit) return hit;
     const free = slots.find((s) => s.agent === undefined && !s.settled);
-    if (free) free.agent = agent;
+    if (free) {
+      free.agent = agent;
+      this.subagentCards.set(agent, free.toolCallId);
+    }
     return free;
   }
 
-  /** 子代理槽位落终态：登记防回退并发独立子卡 upsert。 */
+  /** 子代理槽位落终态：登记防回退并发独立子卡 upsert。text 是整卡 update 文本 ——
+   *  后台 spawn 的终态帧只有一句作业回执（"Background task X complete."）、**不含
+   *  产物正文**，照收就成了「结果摘要」，故打 receipt 正名（真产物事后由
+   *  backfillSubagentResults 回填，回填会把 receipt 显式翻回 false）。 */
   private settleFanoutSlot(
     turnId: number,
     slot: TaskFanoutSlot,
@@ -1637,22 +1785,111 @@ export class OmpAdapter implements EngineAdapter {
     text: string,
   ): void {
     slot.settled = true;
-    this.settledTools.set(slot.toolCallId, status);
-    this.emit({
-      type: 'tool.upsert',
-      turnId,
-      toolCallId: slot.toolCallId,
-      title: slot.title,
-      toolKind: 'task',
-      toolName: 'task',
-      status,
-      content: {
-        autoApproved: true,
-        background: true,
-        text: text.slice(0, 4000),
-        ...(slot.model ? { subagent: { model: slot.model } } : {}),
+    const settled = buildToolCard(
+      {
+        turnId,
+        toolCallId: slot.toolCallId,
+        title: slot.title,
+        toolKind: 'task',
+        toolName: 'task',
+        status,
+        content: buildToolContent({
+          autoApproved: true,
+          background: true,
+          text: text.slice(0, 4000),
+          receipt: isJobReceipt(text) ? true : undefined,
+          subagent: slot.model ? { model: slot.model } : undefined,
+        }),
       },
-    });
+      { cwd: this.opts.cwd, settled: this.settledTools },
+    );
+    if (settled) this.emit(settled);
+  }
+
+  /** 按子卡 id 反查 fan-out 槽位并置终态（产物回填命中时调用；槽位已结算或无
+   *  对应槽位则无事发生）。扫描点拿不到 `slots`，反查是唯一能同步槽位状态的路。 */
+  private markFanoutSlotSettled(cardId: string): void {
+    for (const slots of this.taskFanouts.values()) {
+      const slot = slots.find((s) => s.toolCallId === cardId);
+      if (slot) {
+        slot.settled = true;
+        return;
+      }
+    }
+  }
+
+  /** 单发 task 卡：从自身回执文本学习引擎侧 agentId → 卡（产物回填台账）。
+   *  后台 spawn 的产物不走本卡，agentId 是唯一能把产物与卡对上的键。 */
+  private learnCardAgent(toolCallId: string, text: string): void {
+    for (const re of [/Background task (\S+) (?:complete|failed)\./g, /Spawned agent `([^`]+)` \(job `/g]) {
+      for (const m of text.matchAll(re)) this.subagentCards.set(m[1]!, toolCallId);
+    }
+  }
+
+  /** 子代理产物回填：从**任意**工具输出 / 注入文本里扫 `<task-result id=…>` 信封，
+   *  按引擎侧 agentId 认回子卡并写回正文（信封形态见 omp
+   *  prompts/tools/task-summary.md；正文取 `<output>`（≤5KB 时是原文）或
+   *  `<preview full-output="agent://id">`（超长时的头部预览）内文）。
+   *
+   *  为什么必须全时间线扫、而不能只认 spawn 卡的 update：后台 spawn 的产物
+   *  **不落在 spawn 卡上** —— omp 只在主回合 yield 时注入，或被模型显式
+   *  `hub jobs/wait` 快照消费（实测快照文本自带 "Delivery: not auto-delivered;
+   *  recovered by this snapshot."），spawn 卡这边只剩「Background task X
+   *  complete.」回执。产物正文于是裹在**别的卡**（快照卡 / `read agent://X`
+   *  卡）的输出里，只盯原 toolCallId 永远等不到它。
+   *
+   *  同一信封会在多张卡里重复出现 → 按正文长度去重（只许变长，短预览不覆盖
+   *  先前更全的正文）。上游 ACP 面本身把工具文本截到 ACP_TEXT_LIMIT=4000
+   *  字符（omp modes/acp/acp-event-mapper.ts），故回填上限与时间线同宽。 */
+  private backfillSubagentResults(turnId: number, text: string): void {
+    if (this.subagentCards.size === 0 || !text.includes('<task-result')) return;
+    for (const m of text.matchAll(TASK_RESULT_ENVELOPE_RE)) {
+      const attrs = m[1] ?? '';
+      const cardId = this.subagentCards.get(/\bid="([^"]*)"/.exec(attrs)?.[1] ?? '');
+      const body = envelopeBody(m[2] ?? '');
+      if (!cardId || !body) continue;
+      this.applySubagentResult(turnId, cardId, body, envelopeStatus(/\bstatus="([^"]*)"/.exec(attrs)?.[1]));
+    }
+  }
+
+  /** 把一段子代理产物正文写回其卡。status 缺省 completed、已登记终态优先
+   *  （同 settledTools 防回退契约）；正文不比已回填的长就丢弃（去重）。
+   *  receipt 显式置 false：真产物到达即把「派发回执」正名翻回「结果摘要」。 */
+  private applySubagentResult(
+    turnId: number,
+    cardId: string,
+    body: string,
+    status?: 'completed' | 'failed' | 'canceled',
+  ): boolean {
+    // ⚠ 已知口径（2026-09-21 审计）：omp 的子代理**没有**独立用量通道 —— 协议里
+    // 只有 `<task-result>` 正文（本函数）与 TaskToolDetails 的 `resolvedModel`
+    //（卡面模型徽标），没有 token 字段；子代理在同会话内跑，其消耗只能靠引擎的
+    // 会话级 `res.usage` 增量**隐含**带上（那也正是别家要按模型分账的那部分）。
+    // 故 omp **无法**做按模型分账，总量是否正确取决于引擎自身口径 —— 这不是本仓
+    // 能修的缺口，记录在此以免后来者重复排查。
+    const text = body.trim().slice(0, 4000);
+    if (!text || text.length <= (this.subagentResultLen.get(cardId) ?? 0)) return false;
+    this.subagentResultLen.set(cardId, text.length);
+    this.subagentCardIds.add(cardId);
+    // 回填命中即把对应 fan-out 槽位一并置终态：否则该槽位在 ②/⑥ 眼里仍是
+    // 「未结算」，随后一帧作业回执会把它重新结算一遍、用回执原文顶掉刚回填的
+    // 产物正文 —— 而回填按长度去重，顶掉后同类信封再也写不回来（不可自愈）。
+    this.markFanoutSlotSettled(cardId);
+    // 终态取「已登记终态优先」（同防回退契约）—— 交给 buildToolCard 的 settled
+    // 守卫，本处不再自行 get/set 台账。
+    const filled = buildToolCard(
+      {
+        turnId,
+        toolCallId: cardId,
+        toolKind: 'task',
+        toolName: 'task',
+        status: status ?? 'completed',
+        content: buildToolContent({ autoApproved: true, receipt: false, text }),
+      },
+      { cwd: this.opts.cwd, settled: this.settledTools },
+    );
+    if (filled) this.emit(filled);
+    return true;
   }
 
   /** 收账：台账清零并广播 timeout 兜底快照。omp 无独立 terminated 事件
@@ -2046,6 +2283,64 @@ function mapStatus(s: string): string {
   }
 }
 
+/** `<task-result …>` 信封（omp prompts/tools/task-summary.md 渲染）：捕获属性串
+ *  与信封内文。属性串里 `id` 是引擎侧 agentId（身份键）、`agent` 是角色名、
+ *  `status` 是终态。只配 matchAll 使用（其内部克隆正则，不污染共享 lastIndex）。 */
+const TASK_RESULT_ENVELOPE_RE = /<task-result\s([^>]*)>([\s\S]*?)<\/task-result>/g;
+
+/** 信封内文 → 产物正文：`<output>`（≤5KB 时是原文）或
+ *  `<preview full-output="agent://id">`（超长时的头部预览，omp
+ *  FULL_OUTPUT_THRESHOLD=5000）优先；只有 merge-summary 的取它；都没有
+ *  （aborted run 只有 abort-reason/meta）剥掉**已知信封标签**留文本 ——
+ *  绝不按 `<[^>]*>` 全剥，产物正文里的 HTML/尖括号原样保留。 */
+function envelopeBody(inner: string): string {
+  const wrapped = /<(?:output|preview)[^>]*>([\s\S]*?)<\/(?:output|preview)>/.exec(inner);
+  if (wrapped) return wrapped[1]!.trim();
+  const merge = /<merge-summary>([\s\S]*?)<\/merge-summary>/.exec(inner);
+  if (merge) return merge[1]!.trim();
+  return inner
+    .replace(/<meta\b[^>]*?\/?>/g, '')
+    .replace(/<abort-reason>([\s\S]*?)<\/abort-reason>/g, '$1')
+    .trim();
+}
+
+/** 信封 `status` 属性 → 工具终态。omp 取值形如 completed / aborted / cancelled /
+ *  failed (exit 1) / merge failed（result-summary.ts formatTaskResultSummary）；
+ *  未知或缺失按 completed —— 信封只描述**已终态**的 run。 */
+function envelopeStatus(raw: string | undefined): 'completed' | 'failed' | 'canceled' {
+  const s = (raw ?? '').toLowerCase();
+  if (s.startsWith('abort') || s.startsWith('cancel')) return 'canceled';
+  if (!s || s.startsWith('complete')) return 'completed';
+  return 'failed';
+}
+
+/** 去掉会顶掉已回填产物正文的字段（`text`/`receipt`）—— 渲染层合并不认 `undefined`
+ *  （显式 undefined 同样覆盖），必须真删键，交渲染层浅合并保活已回填的正文。
+ *  其余字段（command/progress/subagent/…）照常上行。
+ *  作用对象是 `buildToolContent` 的产物（构造点已收敛到共享件），本函数只负责
+ *  「按台账删键」这一步适配器侧语义。 */
+function withoutProductText(content: ToolCallContent | undefined): ToolCallContent | undefined {
+  if (!content) return content;
+  const out: ToolCallContent = { ...content };
+  delete out.text;
+  delete out.receipt;
+  return out;
+}
+
+/** 作业回执判定：omp 后台 spawn 的终态帧只有作业回执、**不含产物正文**
+ *  （task/index.ts reportProgress："Background task X complete./failed."）。
+ *  卡面若照收就成了「结果摘要」，故打 receipt 正解为派发回执。
+ *  只认「整段全是回执行」—— 带产物正文的整段文本（含 <task-result> 信封）
+ *  不算回执，仍按结果摘要展示。 */
+function isJobReceipt(text: string): boolean {
+  const lines = text
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean);
+  return lines.length > 0 && lines.every((l) => JOB_RECEIPT_LINE_RE.test(l));
+}
+const JOB_RECEIPT_LINE_RE = /^Background task \S+ (?:complete|failed)\.$/;
+
 /** task（子代理）卡内容：免审批标注（子代理强制 yolo，executor.ts 源码依据）+
  *  最新回执文本的尾行作进度行（ACP 面无逐行进度，Spawned/Running 回执是唯一进度源）。 */
 function taskContent(content: ToolCallContent | undefined): ToolCallContent {
@@ -2159,7 +2454,7 @@ function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined
   const imgs = collectImages(raw);
   if (imgs.length) out.images = imgs;
   if (texts.length > 0) out.text = texts.join('\n');
-  fillEditCounts(out);
+  // 编辑行数不在此补算：卡内容经 buildToolContent 构造时统一补算（唯一真源）。
   return out.text || out.diff || out.patch || out.progress || out.images ? out : undefined;
 }
 
@@ -2172,19 +2467,19 @@ function collectImages(raw: unknown): string[] {
       const data = item.data ?? item.uri;
       const mime = String(item.mimeType ?? 'image/png');
       if (typeof data === 'string' && data) {
-        out.push(data.startsWith('data:') || VIRTUAL_URI_RE.test(data) ? data : `data:${mime};base64,${data}`);
+        out.push(data.startsWith('data:') || isVirtualPath(data) ? data : `data:${mime};base64,${data}`);
       }
     }
   }
   return out;
 }
 
+/** content 数组里的 locations → 卡上路径列表。
+ *  虚拟路径（agent:// / pr:// / local:// …）的剔除交给共享件 `filterLocations`
+ *  （唯一真源，本文件不再自留一份正则）。 */
 function mapLocations(raw: unknown): string[] | undefined {
   if (!Array.isArray(raw) || raw.length === 0) return undefined;
-  const paths = (raw as Array<Record<string, unknown>>)
-    .map((l) => String(l.path ?? ''))
-    .filter((p) => p && !VIRTUAL_URI_RE.test(p)); // 剔除 agent:// / pr:// 等虚拟 URL
-  return paths.length > 0 ? paths : undefined;
+  return filterLocations((raw as Array<Record<string, unknown>>).map((l) => String(l.path ?? '')));
 }
 
 function mapPlanEntries(raw: unknown): PlanEntry[] | undefined {
@@ -2217,10 +2512,6 @@ function classifyError(err: unknown): 'client' | 'engine' | 'provider' {
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
-}
-
-function estimateTokens(chars: number): number {
-  return Math.max(1, Math.round(chars / 1.7));
 }
 
 function numOrU(v: unknown): number | undefined {
