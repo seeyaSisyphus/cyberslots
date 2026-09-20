@@ -12,6 +12,7 @@ import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSelectionRe
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
+import { ENGINE_LABELS } from '@shared/types';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -111,6 +112,12 @@ const OLDER_CHUNK = 500;
 const BOTTOM_EDGE_PX = 12;
 /** 首屏渲染后再开始后台续载，留出滚动位置恢复/键盘避让的稳定时间。 */
 const AUTO_LOAD_START_DELAY_MS = 900;
+/** 离底视口锚定：备选锚点数量（折叠/合并会把首选锚点项并进 `worked-*` 组）。 */
+const VIEW_ANCHOR_MAX = 4;
+/** 距上次 scroll 事件多久内算「视口在运动中」（惯性/手势/滚轮未停）。 */
+const VIEW_ANCHOR_QUIET_MS = 160;
+/** 运动中只修这个像素以上的位移（小位移里可能混着 compositor 尚未上报的用户位移）。 */
+const VIEW_ANCHOR_MOVING_MIN_PX = 24;
 const AUTO_LOAD_NEXT_DELAY_MS = 260;
 const AUTO_LOAD_ERROR_DELAY_MS = 900;
 
@@ -124,16 +131,11 @@ const LOCAL_QUEUE_RETRY_MAX_MS = 120_000;
 const TOUCH =
   typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
 
-/** 引擎显示名（同桌面 ENGINE_LABELS 的精简拷贝）。 */
-const ENGINE_DISPLAY: Record<string, string> = {
-  kimi: 'Kimi',
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  omp: 'OMP',
-  antigravity: 'Antigravity',
-  claude: 'Claude',
-  dsh: 'DSH',
-};
+/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `ENGINE_LABELS`。
+ *  本文件原持一份「精简拷贝」，与真源在 5 个引擎上不一致（Kimi/Kimi Code、
+ *  OpenCode/opencode、OMP/Oh My Pi、Claude/Claude Code、DSH/DeepSeek Harness）。
+ *  移动端 EngineId 是 string 别名，故断言放宽；未知引擎由调用处 `?? engine` 兜底。 */
+const ENGINE_DISPLAY = ENGINE_LABELS as Record<string, string>;
 
 /** 持久化水合竞态兜底：数组字段若被旧版本 localStorage 覆盖为对象/缺失，
  *  选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
@@ -1375,6 +1377,107 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const [loadingOlder, setLoadingOlder] = useState(false);
 
+  /** 「视口锚点」= 视口顶部附近若干渲染项 + 各自的视口坐标（最多 VIEW_ANCHOR_MAX 个）。
+   *  滚动时 rAF 采样；内容高度的「迟滞变化」（具体见 holdViewAnchor）发生在提交之后，
+   *  显式前插锚点补偿盖不到，这里用视口坐标把视口钉回原位兜底。 */
+  const viewAnchorRef = useRef<{ key: string; top: number }[]>([]);
+  const viewAnchorRafRef = useRef(0);
+  /** 最近一次 scroll 事件时刻：视口「在运动中」时只修大位移，见 holdViewAnchor。 */
+  const lastScrollAtRef = useRef(0);
+
+  /** 采样视口锚点（rAF 节流；滚动/重排后随时可调）。
+   *  渲染项在正常流里顺序堆叠、`bottom` 单调，二分即可定位「最上方仍露出视口顶边」的
+   *  那一项（O(log n) 次 rect 读取，长对话全量加载后也不吃帧），顺带取其后若干项做
+   *  备选锚点。 */
+  const sampleViewAnchor = (): void => {
+    if (viewAnchorRafRef.current) return;
+    viewAnchorRafRef.current = requestAnimationFrame(() => {
+      viewAnchorRafRef.current = 0;
+      const el = listRef.current;
+      const content = contentRef.current;
+      if (!el || !content) return;
+      const line = el.getBoundingClientRect().top + 1;
+      const nodes = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
+      if (nodes.length === 0) {
+        viewAnchorRef.current = [];
+        return;
+      }
+      let lo = 0;
+      let hi = nodes.length - 1;
+      let hit = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (nodes[mid].getBoundingClientRect().bottom > line) {
+          hit = mid;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      // 单调性兜底：二分结果不成立（未来有绝对定位项等打破单调）就退回线性扫描，
+      // 绝不能锚到一个根本不与视口相交的项 —— 那会把视口拽到它身上。
+      if (hit < 0 || nodes[hit].getBoundingClientRect().bottom <= line) {
+        hit = -1;
+        for (let i = 0; i < nodes.length; i++) {
+          if (nodes[i].getBoundingClientRect().bottom > line) {
+            hit = i;
+            break;
+          }
+        }
+      }
+      if (hit < 0) {
+        viewAnchorRef.current = [];
+        return;
+      }
+      const out: { key: string; top: number }[] = [];
+      for (let i = hit; i < nodes.length && out.length < VIEW_ANCHOR_MAX; i++) {
+        const node = nodes[i];
+        const key = node.dataset.itemKey;
+        if (key) out.push({ key, top: node.getBoundingClientRect().top });
+      }
+      viewAnchorRef.current = out;
+    });
+  };
+
+  /** 内容高度变化后把视口钉回锚点项（离底兜底）。
+   *
+   *  为什么需要它：以下高度变化都发生在「提交之后」，显式前插补偿（capturePrependAnchor
+   *  + messages layoutEffect）看不到 ——
+   *    - 用户长提问气泡的限高收口（首帧按全文排版、下一帧回缩上千 px）；
+   *    - 展开钮浮现、图片回包、折叠行/过程块的动画与异步渲染；
+   *    - 尾部刷新把窗口向上撑大（refetch 只钉底、不记锚点）。
+   *  离底时这些变化会把 scrollTop 顶过新的 maxScroll，被浏览器**钳到内容末尾** ——
+   *  用户实拍「点吸顶提问胶囊回跳后数秒，视口自己滑到本轮回答末尾」即此。
+   *
+   *  三条口径：
+   *   1. **视口坐标即幂等**：显式补偿已归位时 delta≈0，不叠加；绝不用 scrollHeight 差
+   *      兜底 —— 那是位移量口径，会与显式补偿叠成双补偿。
+   *   2. **锚点项消失退备选**：折叠/合并把首选项并进 `worked-*` 组时，用备选锚点仍是
+   *      视口坐标测量；全部消失才放弃（此时视口本来就没被甩动的证据）。
+   *   3. **运动中只修大位移**：compositor 滚动可能先于 scroll 事件到达主线程，此时小
+   *      delta 里混着用户尚未上报的位移，写回去会抵消用户滚动并打断惯性（触摸/手势期
+   *      由 RO 分支的守卫直接拦住不写）。 */
+  const holdViewAnchor = (el: HTMLElement): void => {
+    const anchors = viewAnchorRef.current;
+    const content = contentRef.current;
+    if (anchors.length === 0 || !content) return;
+    const items = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
+    let delta: number | null = null;
+    for (const a of anchors) {
+      const node = items.find((n) => n.dataset.itemKey === a.key);
+      if (!node) continue;
+      delta = node.getBoundingClientRect().top - a.top;
+      break;
+    }
+    if (delta == null || Math.abs(delta) < 1) return;
+    const moving = performance.now() - lastScrollAtRef.current < VIEW_ANCHOR_QUIET_MS;
+    if (moving && Math.abs(delta) < VIEW_ANCHOR_MOVING_MIN_PX) return;
+    el.scrollTop += delta;
+    // 与文件的其它程序化写入同口径：立刻回写基线，使紧随的 scroll 事件算得 step=0，
+    // 不会被 onListScroll 当成「用户向历史方向滚动」而误置粘性打断。
+    lastScrollTopRef.current = el.scrollTop;
+  };
+
   /** 历史加载（滚到顶手动触发 / 后台自动续载共用）：优先回填窗口内部缺口，
    *  否则只补窗口紧上方的一页；窗口在 RPC 往返期间被尾部刷新改过则丢弃本批，
    *  由自动调度重取，避免错位。 */
@@ -1836,6 +1939,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     prependAnchorViewportRef.current = false;
     gapAnchorKeyRef.current = null;
     windowCommitPinRef.current = false;
+    // 视口锚点属于旧会话：不清就是跨会话脏锚点（worked/tools 组 key 由 turnId 派生，
+    // 任意两个多回合会话都会撞名），首次 RO 时可能用旧会话的视口坐标拽动新会话视口。
+    viewAnchorRef.current = [];
+    lastScrollAtRef.current = 0;
+    if (viewAnchorRafRef.current) cancelAnimationFrame(viewAnchorRafRef.current);
+    viewAnchorRafRef.current = 0;
     touchActiveRef.current = false;
       touchEpochRef.current += 1;
     touchStartTopRef.current = null;
@@ -2317,6 +2426,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const onListScroll = (): void => {
     const el = listRef.current;
     if (!el) return;
+    lastScrollAtRef.current = performance.now();
+    sampleViewAnchor(); // 离底兜底锚点跟着视口走（rAF 节流）
     const scrolled = el.scrollTop > 2;
     setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
       const prevTop = lastScrollTopRef.current;
@@ -2443,6 +2554,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           stickToBottomRef.current = true;
           if (restoredRef.current) userInterruptRef.current = false;
           setAtBottom(true);
+        } else if (!stickToBottomRef.current && !touchActiveRef.current && !upwardGestureRef.current) {
+          // 离底兜底：内容高度迟滞变化（提交之后才定稿的收口/回包/动画）不得甩动视口。
+          holdViewAnchor(el);
         }
       });
       ro.observe(content);
@@ -2751,6 +2865,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const turnBusy = sending || !!session && (session.status === 'running' || session.status === 'awaiting' || !!dispatching[sessionId]);
   const isStarting = !!session && session.status === 'starting' && !dispatching[sessionId];
   const inFlight = turnBusy || (!!session && !!dispatching[sessionId]);
+  // 回合已收尾但引擎侧后台任务仍在跑/待接续（与桌面 Composer 同门槛）：不拦输入，
+  // 只把占位换成「后台任务运行中（可继续输入）」。数据源 = runtime 投影的 bg
+  // （主进程 SessionManager 镜像，见 SessionRuntimeView.bg）。
+  const bg = runtime?.bg;
+  const bgRunning = !busy && !isStarting && !!bg && bg.alive + bg.pending > 0;
   // 发送入口的排队边界（与桌面 session.send 预检同口径）：starting 必须直发 ——
   // 服务端会等引擎启动完成后投递 prompt；若折进队列，新建会话没有 turn.ended
   // 触发点，首条消息会滞留到引擎 idle 才派发，白白多等一整段启动时间。
@@ -4410,7 +4529,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             }}
             enterKeyHint={TOUCH ? 'enter' : 'send'}
             rows={1}
-            placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
+            placeholder={goalMode ? t('inputPlaceholderGoal') : queueBusy ? (isZh ? '执行中…（发送即排队）' : 'Running… (send to queue)') : busy ? (isZh ? '引擎启动中…（发送后自动投递）' : 'Starting… (auto deliver)') : bgRunning ? t('inputBgRunning') : isPlan ? t('inputPlaceholderPlan') : t('inputPlaceholder')}
             className={`no-scrollbar max-h-[86px] min-h-[52px] w-full resize-none overflow-y-auto bg-transparent pl-[18px] pr-4 ${images.length > 0 || fileChips.length > 0 ? 'pt-1.5' : 'pt-3'} pb-1 text-[13px] leading-[20px] outline-none`}
             style={{ color: 'var(--ink)' }}
           />
@@ -5442,7 +5561,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       />
       {/* 定时任务弹层：查看/配置本对话绑定任务 */}
         {/* 发起赛马弹层 */}
-        <RaceFireSheet open={raceFireOpen} onClose={() => setRaceFireOpen(false)} sessionId={sessionId} />
+        <RaceFireSheet
+          open={raceFireOpen}
+          onClose={() => setRaceFireOpen(false)}
+          sessionId={sessionId}
+          messages={msgWindow.items}
+          historyIncomplete={hasOlderMessages(msgWindow)}
+        />
 
       <CronSheet
         open={showCron}

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
@@ -7,13 +7,16 @@ import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
 import { RowIconSlot, ThinkingBlock } from './TurnParts';
 import { useLongPress } from '../hooks/useLongPress';
-import { useT } from '../i18n';
+import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
+import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
 import { FileRefChip, Md } from './MdBody';
 import { haptics } from '../services/haptics';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { fileChipMarker, fileChipName, splitTextByMarkers } from '@shared/fileChips';
 import FileIcon from './workspace/fileIcons';
 import type { RemoteSelectionRef } from '../rpc/protocol';
+import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
+import { CompactionCard } from './CompactionCard';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -56,6 +59,9 @@ export function MessageBubble({
 }): JSX.Element | null {
   // 图片灯箱：本气泡内任意图（附件预览/markdown 图）共用一个全屏查看器。
   const [zoom, setZoom] = useState<string | null>(null);
+  // 系统公告需要按本机 locale 渲染（见下方 system 分支）。
+  const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   switch (msg.kind) {
     case 'user':
       if (msg.raceResult || isRaceResultText(msg.text)) {
@@ -82,6 +88,9 @@ export function MessageBubble({
           </>
         );
       }
+      if (isCompactionNotice(msg.text)) {
+        return <CompactionCard text={msg.text} />;
+      }
       return (
         <>
           <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
@@ -91,6 +100,9 @@ export function MessageBubble({
     case 'thinking':
       return <ThinkingBlock msg={msg} />;
     case 'tool_call': {
+      if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
+        return <CompactionCard title={msg.title} status={msg.status} />;
+      }
       const color =
         msg.status === 'completed' ? 'var(--ok)' : msg.status === 'failed' || msg.status === 'canceled' ? 'var(--err)' : 'var(--warn)';
       return (
@@ -140,12 +152,19 @@ export function MessageBubble({
           </div>
         );
       // 安静的左对齐小字提示行（后台任务完成公告、goal 完成公告等），不加高亮框不居中。
+      // 结构化公告（notice.type='bgDone'）按**本机 locale** 重渲染：落盘 text 是桌面
+      // 合成那一刻的定型文案，手机语言独立于桌面（见 @shared/bgNotice）。
       return (
         <div
           className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint min-w-0 max-w-full [overflow-wrap:anywhere] break-words"
           style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
         >
-          {sanitizeGoalSystemMessage(msg.text)}
+          {msg.notice?.type === 'bgDone'
+            ? ((): string => {
+                const r = bgNoticeRender(msg.notice, bgNoticeSeparator(locale));
+                return t(r.key as MobileMsgKey, r.params);
+              })()
+            : sanitizeGoalSystemMessage(msg.text)}
         </div>
       );
     default:
@@ -387,6 +406,10 @@ function RaceResultCard({
 
 /** 用户气泡折叠阈值：text-[13.5px] 约 10 行。 */
 const USER_TEXT_CLAMP_PX = 220;
+/** 展开/收起钮行占位（mt-1 4px + 按钮 h-[22px]）：限高态把它算进总高，
+ *  使「未实测 → 实测溢出」的状态切换对列表高度零影响。
+ *  前提：root 字号 16px（Tailwind 默认，本仓库未覆写）→ `mt-1` = 4px。 */
+const USER_TEXT_CLAMP_BTN_PX = 26;
 
 /** 文件引用胶囊 / 行内代码分流 / markdown 正文块统一在 MdBody（唯一实现）——
  *  子代理卡的结果摘要段也要用同一条管线，就地复用会与 TurnParts 成环。 */
@@ -463,13 +486,25 @@ function UserMessageBubble({
     return splitTextByMarkers(msg.text, markers);
   }, [msg.text, msg.fileAttachments, msg.selections]);
   // 超长提问折叠（桌面端同款）：默认限高约 10 行，确实溢出才显展开/收起。
+  // 三态：unknown = 尚未实测（按「会溢出」限高渲染，且不显展开钮）。
+  // 初值必须就是限高态：若先按全文撑开、等 effect 再收口，这条长提问所在的窗口
+  // 被「整段补历史」前插进 DOM 的那一帧会先排成全文高度（动辄上千 px），下一帧才
+  // 回缩 —— 离底时这一缩会把 scrollTop 顶过新的 maxScroll，被浏览器钳到会话末尾
+  // （用户实拍：点吸顶提问胶囊回跳后数秒，视口自己滑到本轮回答末尾）。
   const [textExpanded, setTextExpanded] = useState(false);
-  const [overflowing, setOverflowing] = useState(false);
+  const [textFit, setTextFit] = useState<'unknown' | 'overflow' | 'fit'>('unknown');
   const textRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textRef.current;
-    if (el) setOverflowing(el.scrollHeight > USER_TEXT_CLAMP_PX + 2);
+    // 实测仍在 layout 期完成（paint 前）：长文首帧即终态；短文切到 fit 只是解除
+    // 一个本来就未生效的 maxHeight，零高度变化。
+    if (el) setTextFit(el.scrollHeight > USER_TEXT_CLAMP_PX + 2 ? 'overflow' : 'fit');
   }, [msg.text]);
+  const overflowing = textFit === 'overflow';
+  const clamped = textFit !== 'fit';
+  // 限高总高恒定：已实测溢出时正文让出按钮那一行（正文 194 + 按钮 26 = 未实测时的 220），
+  // 于是状态切换只改气泡内部排版、不改列表高度 —— 提交之后不产生任何高度变化。
+  const clampPx = overflowing ? USER_TEXT_CLAMP_PX - USER_TEXT_CLAMP_BTN_PX : USER_TEXT_CLAMP_PX;
 
   const longPress = useLongPress({
     threshold: 350,
@@ -530,7 +565,7 @@ function UserMessageBubble({
             ref={textRef}
             className="whitespace-pre-wrap overflow-hidden [overflow-wrap:anywhere] break-words"
             style={{
-              maxHeight: textExpanded || !overflowing ? undefined : USER_TEXT_CLAMP_PX,
+              maxHeight: textExpanded || !clamped ? undefined : clampPx,
               overflowWrap: 'anywhere',
               wordBreak: 'break-word',
             }}
@@ -549,7 +584,7 @@ function UserMessageBubble({
           </div>
           {overflowing && !textExpanded && (
             <div
-              className="pointer-events-none absolute inset-x-0 bottom-0 h-12 rounded-b-[22px]"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-12"
               style={{ background: 'linear-gradient(to top, var(--bg-hover), transparent)' }}
             />
           )}
@@ -561,7 +596,7 @@ function UserMessageBubble({
               e.stopPropagation();
               setTextExpanded((v) => !v);
             }}
-            className="mt-1 flex items-center gap-1 rounded-full px-2 py-0.5 text-[11.5px] transition active:opacity-70"
+            className="mt-1 flex h-[22px] items-center gap-1 rounded-full px-2 text-[11.5px] transition active:opacity-70"
             style={{ color: 'var(--ink-faint)' }}
           >
             {textExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
