@@ -560,7 +560,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
           <button
             onClick={close}
             aria-label={t('worktreeMergeClose')}
-            className="flex shrink-0 items-center justify-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={15} />
           </button>

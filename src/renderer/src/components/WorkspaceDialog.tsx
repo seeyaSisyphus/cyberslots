@@ -131,7 +131,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
         <div className="flex items-center justify-between px-5 pb-1 pt-4">
           <span className="text-base font-semibold">{editing ? t('renameWorkspace') : t('newWorkspace')}</span>
           <Tip content={t('close')}>
-            <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+            <button onClick={onClose} aria-label={t('close')} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95">
               <X size={16} />
             </button>
           </Tip>

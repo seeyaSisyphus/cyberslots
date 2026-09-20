@@ -79,7 +79,8 @@ const EMPTY_STICKY: Array<{ ln: number; text: string }> = [];
 
 /** 大文件预览 highlight.js 全量高亮的上限。视口虚拟化已解决 DOM 渲染开销，
  *  唯一成本是 hljs 的一次性解析——512KB JSON 约 2-3s，可接受（useMemo）。
- *  阈值与后端 PREVIEW_CAP（512KB）对齐，确保截断后的文本仍能高亮。 */
+ *  这是纯性能闸门（与后端预览读上限无关）：超过该规模的文件仍整篇可读、可虚拟滚动，
+ *  只是不做整篇高亮，逐行走纯文本行渲染。 */
 const HLJS_PREVIEW_MAX_CHARS = 600_000;
 const HLJS_PREVIEW_MAX_LINES = 20_000;
 const PREVIEW_FOLD_MAX_LINES = 6000;

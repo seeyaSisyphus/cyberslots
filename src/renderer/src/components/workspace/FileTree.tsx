@@ -1103,7 +1103,8 @@ function DeleteConfirmModal({
           <button
             disabled={deleting}
             onClick={handleClose}
-            className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:opacity-40"
+            aria-label={t('close')}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95 disabled:opacity-40"
           >
             <X size={16} />
           </button>

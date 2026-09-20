@@ -234,7 +234,7 @@ export default function SessionWorkspaceDialog({
           <span className="min-w-0 flex-1 truncate text-[14px] font-semibold">
             {ambiguous ? t('slotAmbiguousTitle') : view === 'manage' ? t('slotManageTitle') : t('slotAddTitle')}
           </span>
-          <button onClick={onClose} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+          <button onClick={onClose} aria-label={t('close')} className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95">
             <X size={16} />
           </button>
         </div>
