@@ -14,7 +14,7 @@ export const IMAGE_INLINE_MAX_BYTES = 2 * 1024 * 1024;
 export const GIT_STATUS_MAX_ENTRIES = 50_000;
 /** 单层目录条目上限：与 fs.browse 的 1000 不同，文件树需要文件；5000 足以覆盖常规目录且 RPC 可承受。 */
 export const FS_TREE_MAX_ENTRIES = 5000;
-/** 单文件 diff 单侧内容上限：与文件预览 512KB 对齐，防大文件 diff 撑爆 RPC。 */
+/** 单文件 diff 单侧内容上限：独立于预览读上限（2MB）的 RPC 载荷闸门，防大文件 diff 撑爆。 */
 export const DIFF_REMOTE_MAX_CHARS = 512 * 1024;
 /** 手机端文件编辑的全量读/写上限：2MB。超限拒绝进入编辑——绝不拿截断文本
  *  当草稿（保存会把文件后半段静默删掉），由手机端提示回电脑端编辑。 */

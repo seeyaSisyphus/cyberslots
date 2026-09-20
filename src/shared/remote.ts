@@ -316,7 +316,6 @@ export type SafeSessionMeta = Pick<
   | 'archivedAt'
   | 'interrupted'
   | 'capabilities'
-  | 'kimiChannel'
   | 'parentId'
   | 'workspaceId'
   | 'workspaceRoots'
@@ -426,12 +425,12 @@ export interface RemoteFsTreeResult {
   truncated?: boolean;
 }
 
-/** fs.read 返回 — 手机端文件预览/编辑读取（默认截断 512KB；full=true 全量读，
+/** fs.read 返回 — 手机端文件预览/编辑读取（预览读 ≤2MB 整篇、>2MB 只回前 2MB；full=true 全量读，
  *  超 FS_EDIT_MAX_BYTES 拒回 file_too_large）。imageUrl 命中时优先渲染图片。 */
 export interface RemoteFileContent {
   path: string;
   text: string;
-  /** 超过预览上限（512KB）被截断。 */
+  /** 超过预览读上限（2MB）被截断，只回了文件前 2MB。 */
   truncated: boolean;
   /** 小写扩展名（不含点），供语法高亮/预览路由。 */
   ext: string;
@@ -630,6 +629,12 @@ export type RemoteMessage =
       patch?: string;
       /** 结构化 diff 片段。 */
       diff?: { path: string; oldText?: string; newText?: string };
+      /** 后台命令卡：跨回合在引擎侧后台运行，真终态由引擎后续事件驱动 ——
+       *  手机端卡头显「in background」而非「已结束」。 */
+      background?: boolean;
+      /** 派发回执：卡上 detail 是后台派发的受理回执而不是执行结果，
+       *  手机端卡头显「dispatched receipt」正名（无终态事件的通道「派发即终态」）。 */
+      receipt?: boolean;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {
@@ -695,11 +700,13 @@ export type PermissionOptionViewLite = PermissionOptionViewFull;
 export interface SessionRuntimeView {
   /** labels：Claude 别名的配置展示名；缺省时客户端使用友好别名，不猜版本。 */
   models: { current: string; available: string[]; labels?: Record<string, string> };
+  /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
+   *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
+  bg?: { alive: number; pending: number };
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，见 effort 解析口径）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
-  kimiChannel?: 'kap' | 'acp';
   /** 上下文占用（ContextRing 数据源）：usage.update 事件投影；首个事件前缺省。 */
   usage?: { used: number; size: number };
   /** 引擎原生 Goal 状态投影（goal.update 事件喂值；complete/clear 后为 null）。
@@ -830,6 +837,10 @@ export interface SessionDigest {
   id: string;
   /** 上下文占用（RemoteService runtime 缓存，usage.update 喂入；桌面重启后首轮前缺省）。 */
   usage?: { used: number; size: number };
+  /** 引擎后台任务计数：首页会话行的「后台运行中」徽标数据源。digest 的陈旧判据是
+   *  消息文件签名，而 bg 变化不写消息 —— 服务端必须在 if/else 之后统一 overlay，
+   *  否则「后台任务启动之后才连上手机的会话」永远看不到徽标。 */
+  bg?: { alive: number; pending: number };
   /** 最新计划完成度（todo done/total；无 plan 消息缺省）。 */
   plan?: { done: number; total: number };
   /** 当前执行内容一行文字（按状态语义从消息尾部扫出；换行折空格、截 160 字）。
@@ -957,7 +968,6 @@ export interface PublicSettings {
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
   computerUseMode: string;
-  kimiPreferKap: boolean;
   dshEnabled?: boolean;
   autoCompactRatio: number;
     engineTurnTimeoutMin: number;

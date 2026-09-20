@@ -372,7 +372,7 @@ export const IPC = {
   terminalData: 'terminal:data',
   raceEvent: 'race:event',
   compatAudit: 'compat:audit',
-  // ????????main ? renderer ?????
+  // 主进程 → 渲染层单向推送（渲染层不回调）
   notificationCenterPush: 'notification:center-push',
   browserEvent: 'browser:event',
   computerEvent: 'computer:event',
@@ -1380,7 +1380,8 @@ export interface CyberSlotsApi {
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
-  /** full = true 时忽略 512KB 预览截断读全量（进入编辑态用，防截断草稿覆盖大文件）。 */
+  /** full = true 时忽略 2MB 预览上限读全量（进入编辑态用，防截断草稿覆盖大文件）。
+   *  默认（预览）读由主进程统一定口径：≤2MB 整篇读，>2MB 只回前 2MB 并置 truncated。 */
   fsRead(path: string, full?: boolean): Promise<FileContent>;
   fsWrite(path: string, text: string, root: string): Promise<void>;
   fsGitStatus(root: string): Promise<GitStatusWithIgnored>;
@@ -1677,18 +1678,18 @@ export interface CyberSlotsApi {
   logsDir(): Promise<string>;
   /** 在系统文件管理器中打开日志目录。 */
   logsOpenDir(): Promise<void>;
-  // --- ??????? ---
-  /** ??????????????? */
+  // --- 通知中心（主进程落库；双端共用已读状态） ---
+  /** 列出通知中心条目（按时间倒序）。 */
   notificationList(): Promise<NotificationCenterItem[]>;
-  /** ????????????? */
+  /** 按 id 置已读，返回最新列表。 */
   notificationMarkRead(id: string): Promise<NotificationCenterItem[]>;
-  /** ????????????? */
+  /** 全部置已读，返回最新列表。 */
   notificationMarkAllRead(): Promise<NotificationCenterItem[]>;
-  /** ???????????????????? */
+
   /** 某会话相关通知全部置已读（打开会话/审片完成等源头上已读场景）。 */
   notificationMarkReadForSession(sessionId: string): Promise<NotificationCenterItem[]>;
   notificationClearRead(): Promise<NotificationCenterItem[]>;
-  /** ????????????/??/????????main ? renderer?? */
+  /** 订阅通知中心变更（主进程 → 渲染层单向推送）。 */
   onNotificationCenter(listener: (items: NotificationCenterItem[]) => void): () => void;
   // --- 远程控制（设置页「远程连接」区块） ---
   /** 当前远程状态快照（enabled/connected/devices 脱敏/lastError…）。 */

@@ -283,9 +283,6 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
   if (p.computerUseMode !== undefined) {
     if (p.computerUseMode === 'foreground' || p.computerUseMode === 'background') patch.computerUseMode = p.computerUseMode;
   }
-  if (p.kimiPreferKap !== undefined) {
-    if (typeof p.kimiPreferKap === 'boolean') patch.kimiPreferKap = p.kimiPreferKap;
-  }
   if (p.dshEnabled !== undefined) {
     if (typeof p.dshEnabled === 'boolean') patch.dshEnabled = p.dshEnabled;
   }
@@ -1010,8 +1007,14 @@ export class RpcHandler {
     // 图片附件：复用 session.send 同一条落盘/校验链路（仅图片）。
     const attachmentPaths = await this.ingestAttachments(meta.id, params.images);
 
-    // 上下文摘录默认生成（与桌面 RaceSetup 尾部 8000 字同口径）。
-    const contextSeed = buildRaceContextSeed(this.deps.sessions.getMessages(meta.id));
+    // 上下文摘录：新版客户端自己生成并随请求传入（用户在发令面板逐条勾选/编辑过）。
+    // 参数**存在即为权威**——传空串 = 用户关掉了携带，绝不回落自动生成；
+    // 只有参数缺席（老客户端）才按同口径兜底生成。
+    const rawSeed = params.contextSeed;
+    // 非 string（含 null）视同**缺席**走兜底 —— 双端只会发 string 或 undefined。
+    const contextSeed = (
+      typeof rawSeed === 'string' ? rawSeed.trim().slice(0, 50_000) : buildRaceContextSeed(this.deps.sessions.getMessages(meta.id))
+    ) || undefined;
 
     const group = race.create({
       prompt,
@@ -1311,20 +1314,26 @@ export class RpcHandler {
       if (!isRemoteVisible(meta)) continue;
       const stamp = this.deps.sessions.messageStampForRemote(meta.id) ?? `${meta.updatedAt}`;
       const hit = this.digestCache.get(meta.id);
+      // runtime 投影（usage / bg）与磁盘缓存解耦，两条路径都要用 → 统一现取一次。
+      const runtime = this.deps.service.buildRuntimeView(meta);
       let digest = hit && hit.stamp === stamp ? hit.digest : undefined;
       if (!digest) {
-        digest = toSessionDigest(meta, this.deps.sessions.getMessages(meta.id), this.deps.service.buildRuntimeView(meta).usage);
+        digest = toSessionDigest(meta, this.deps.sessions.getMessages(meta.id), runtime.usage);
         this.digestCache.set(meta.id, { stamp, digest });
         // 缓存上限兜底（会话删除后残留）：超 256 条按插入序淘汰最旧。
         if (this.digestCache.size > 256) {
           const oldest = this.digestCache.keys().next().value;
           if (oldest) this.digestCache.delete(oldest);
         }
-      } else {
-        // 命中缓存也要刷新 usage（runtime 缓存不走磁盘，代价为零且随回合更新）。
-        const usage = this.deps.service.buildRuntimeView(meta).usage;
-        digest = { ...digest, usage: usage && usage.size > 0 ? { used: usage.used, size: usage.size } : undefined };
       }
+      // usage / bg 统一在 if/else **之后**覆盖（runtime 缓存不走磁盘，代价为零）：
+      // 二者都不进消息文件签名，缓存命中路径漏了它们就会滞留在旧值 —— bg 尤其
+      // 致命（「后台任务启动之后才连上手机的会话」将永远看不到徽标）。
+      digest = {
+        ...digest,
+        usage: runtime.usage && runtime.usage.size > 0 ? { used: runtime.usage.used, size: runtime.usage.size } : undefined,
+        bg: runtime.bg,
+      };
       out.push(digest);
     }
     return out;
@@ -2531,7 +2540,8 @@ export class RpcHandler {
       }
     }
 
-    /** fs.read：手机端文件预览/编辑读取。默认文本截断 512KB；full=true 读全量
+    /** fs.read：手机端文件预览/编辑读取。预览读由 readFilePreview 统一定口径（≤2MB 整篇、
+     *  >2MB 只回前 2MB 并置 truncated）；full=true 读全量
      *  （手机端进入编辑态前调用）——超 FS_EDIT_MAX_BYTES 报 file_too_large 拒入编辑，
      *  绝不拿截断文本当草稿（保存会把文件后半段静默删掉）。白名单小图回 data URL；
      *  二进制首 8KB 含 NUL 判不可渲染（图片除外）。 */

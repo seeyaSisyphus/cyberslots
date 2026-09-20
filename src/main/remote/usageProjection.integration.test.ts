@@ -1,0 +1,159 @@
+/**
+ * 上下文占用投影的**端到端闭环**（2026-09-20 手机端报障的复现与回归）。
+ *
+ * 报障：手机端点压缩后，输入框里的「上下文占用」卡仍停在压缩前的高位（卡片已显示释放）。
+ *
+ * 这条链有四个环，本用例把它们**真的连起来**（只有渲染层不在内）：
+ *   ClaudeAdapter 发 `usage.update{used, size=0}`（适配器不知窗口）
+ *     → `SessionManager.onEngineEvent` 用本会话已知窗口**补齐 size**（唯一知道窗口的层）
+ *     → `forward` 合批 → `engineEventTap`
+ *     → `RemoteService.ingestEngineEvents` 写 runtime 缓存并 push `session.runtime`
+ *     → 手机端 `runtimeBySession[sid].usage`（ContextRing 数据源）
+ *
+ * 覆盖三种走向：
+ *   ① 引擎报了窗口 → 原样投影；
+ *   ② 引擎没报但有已知窗口 → **补齐后投影**（旧实现整条丢失 → 就是那次报障）；
+ *   ③ 窗口完全未知 → **不下发**（不把 size=0 送进下游污染 chatStore/ContextRing）。
+ */
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({
+  app: { getName: () => 'CyberSlots', getVersion: () => '0.1.0', getPath: () => state.dir },
+  BrowserWindow: class {},
+  powerMonitor: { on: vi.fn(), off: vi.fn() },
+}));
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+// 窗口解析器整模块替换：本用例关心的是「补齐/下发」的接线，不是解析源。
+vi.mock('../engine/modelContextWindow', () => ({ resolveModelContextWindow: async () => 0 }));
+
+import type { EngineAdapter } from '../engine/EngineAdapter';
+import type { EngineEvent, EngineEventEnvelope, SessionMeta } from '@shared/types';
+import type { SessionRuntimeView } from '@shared/remote';
+import { SessionManager } from '../engine/SessionManager';
+import type { SettingsStore } from '../config/settings';
+import { RemoteService, type RemoteServiceDeps } from './remoteService';
+
+const SID = 's1';
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'usage-proj-'));
+  dirs.push(state.dir);
+});
+
+const META = {
+  id: SID,
+  engine: 'claude',
+  modelId: 'sonnet',
+  permissionMode: 'default',
+  planMode: false,
+  archived: false,
+  sidechat: false,
+} as unknown as SessionMeta;
+
+/** 桩适配器：记录窗口下发（本链其余成员零调用）。 */
+function stubAdapter(sink: number[]): EngineAdapter {
+  return {
+    setContextWindow: (size: number) => sink.push(size),
+    dispose: async () => undefined,
+  } as unknown as EngineAdapter;
+}
+
+function makeSessions(): { sm: SessionManager; windows: number[] } {
+  const sm = new SessionManager(
+    { get: () => ({ cnyRate: 7.2, workspaces: [] }) } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    { entries: () => [], record: () => undefined } as never,
+  );
+  const windows: number[] = [];
+  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(SID, {
+    meta: META,
+    adapter: stubAdapter(windows),
+    adapterLastUsedAt: Date.now(),
+    bgAlive: 0,
+    bgPending: 0,
+  });
+  return { sm, windows };
+}
+
+function makeRemote(): { svc: RemoteService; runtime: SessionRuntimeView[] } {
+  const deps: RemoteServiceDeps = {
+    settings: {
+      get: () => ({ remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 } }),
+      set: () => ({ remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 } }),
+    } as unknown as SettingsStore,
+    sessions: {
+      list: () => [META],
+      remoteRuntimeSnapshot: () => undefined,
+      remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
+    } as unknown as RemoteServiceDeps['sessions'],
+    notifications: {} as RemoteServiceDeps['notifications'],
+    cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
+  };
+  const svc = new RemoteService(deps, () => undefined);
+  (svc as unknown as { enabled: () => boolean }).enabled = () => true;
+  const runtime: SessionRuntimeView[] = [];
+  (svc as unknown as { push: (m: string, p: unknown) => void }).push = (method, params) => {
+    if (method === 'session.runtime') runtime.push((params as { runtime: SessionRuntimeView }).runtime);
+  };
+  return { svc, runtime };
+}
+
+describe('上下文占用：适配器 → SessionManager → 手机端 runtime 投影（端到端）', () => {
+  /** 接好全链：engineEventTap → RemoteService.ingestEngineEvents。 */
+  function wire(): { sm: SessionManager; runtime: SessionRuntimeView[]; windows: number[]; feed: (e: EngineEvent) => void } {
+    const { sm, windows } = makeSessions();
+    const { svc, runtime } = makeRemote();
+    sm.setEngineEventTap((batch: EngineEventEnvelope[]) => svc.ingestEngineEvents(batch));
+    const internals = sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void; flushBatch: () => void };
+    const feed = (e: EngineEvent): void => {
+      internals.onEngineEvent(SID, e);
+      internals.flushBatch();
+    };
+    return { sm, runtime, windows, feed };
+  }
+
+  const usageOf = (runtime: SessionRuntimeView[]) => runtime.at(-1)?.usage;
+
+  it('① 引擎报了窗口 → 原样投影到手机端', () => {
+    const { runtime, feed } = wire();
+    feed({ type: 'usage.update', used: 794_600, size: 1_000_000 });
+    expect(usageOf(runtime)).toEqual({ used: 794_600, size: 1_000_000 });
+  });
+
+  it('★② 压缩回灌（引擎只知 used、size=0）→ 补齐窗口后投影（旧实现在此整条丢失 → 报障）', () => {
+    const { runtime, feed, windows } = wire();
+    feed({ type: 'usage.update', used: 794_600, size: 1_000_000 }); // 窗口已知
+    expect(usageOf(runtime)).toEqual({ used: 794_600, size: 1_000_000 });
+    // 压缩后：适配器发 size=0（它不知窗口），必须被补齐后到达手机端
+    feed({ type: 'usage.update', used: 11_900, size: 0 });
+    expect(usageOf(runtime)).toEqual({ used: 11_900, size: 1_000_000 });
+    // 并顺手把窗口补给了适配器（重建后自愈，见 SessionManager 的 usage.update 分支）
+    expect(windows).toContain(1_000_000);
+  });
+
+  it('③ 窗口完全未知 → 不下发 size=0 的帧（防污染下游），但仍记下 used', () => {
+    const { runtime, feed } = wire();
+    feed({ type: 'usage.update', used: 11_900, size: 0 });
+    expect(runtime.some((r) => r.usage !== undefined)).toBe(false);
+  });
+
+  it('④ 引擎报了窗口就照用（不被已知窗口覆盖）', () => {
+    const { runtime, feed } = wire();
+    feed({ type: 'usage.update', used: 794_600, size: 1_000_000 });
+    feed({ type: 'usage.update', used: 5_000, size: 200_000 });
+    expect(usageOf(runtime)).toEqual({ used: 5_000, size: 200_000 });
+  });
+});

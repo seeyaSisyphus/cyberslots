@@ -131,6 +131,7 @@ function makeService(
     sessions: {
       list: () => metas,
       remoteRuntimeSnapshot: () => undefined,
+      remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
       isDispatching: () => false,
       isUndoing: () => false,
       ...sessions,

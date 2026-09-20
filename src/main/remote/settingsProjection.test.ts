@@ -12,7 +12,6 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
       browserUse: { enabled: false, mode: 'managed' },
       computerUse: false,
       computerUseMode: 'foreground',
-      kimiPreferKap: false,
       autoCompactRatio: 80,
       engineTurnTimeoutMin: 30,
       errorRetry: { enabled: true, maxAttempts: 5, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 },

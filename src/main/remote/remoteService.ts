@@ -901,6 +901,19 @@ export class RemoteService {
           this.pushRuntime(meta);
         }
         break;
+      case 'background.status': {
+        // 引擎后台任务计数快照 → runtime 投影（手机端「后台运行中」徽标 / 输入
+        // 占位）；同时 markUpdated 触发既有 session.updated → 手机端 scheduleDigest
+        // 刷新链路 —— bg 不写消息、不动消息文件签名，少了这一下，首页会话行会
+        // 一直显示旧态直到下一次无关刷新（「回合已挂起、后台跑完」必现）。
+        if (meta) {
+          const c = this.runtimeFor(meta);
+          c.bg = { alive: ev.alive, pending: ev.pending };
+          this.markUpdated(meta.id);
+          this.pushRuntime(meta);
+        }
+        break;
+      }
       case 'goal.update':
         if (meta) {
           // 引擎原生 Goal 状态投影（手机 GoalStatusPill 数据源）：complete / null
@@ -1113,7 +1126,6 @@ export class RemoteService {
       thinking,
       modes: c.modes ?? snap?.modes ?? { current: meta.permissionMode, available: [meta.permissionMode], planMode: meta.planMode },
       capabilities: c.capabilities ?? meta.capabilities,
-      kimiChannel: c.kimiChannel ?? meta.kimiChannel,
       // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存；首个事件前缺省。
       usage: c.usage,
       // 引擎原生 Goal 状态：goal.update 喂的缓存（无快照源）；null = 无活跃 goal。
@@ -1121,6 +1133,10 @@ export class RemoteService {
       // 子代理模型（会话级覆盖 ⊕ 全局角色表）：与桌面 Composer 面板同源解析，
       // 手机端模型选择器复用同一套真值语义（inherit 折叠为 model 缺省）。
       subagents: this.buildRemoteSubagents(meta),
+      // 后台任务计数：事件快照优先（background.status 喂入），缺失时回落到
+      // SessionManager 的实时镜像 —— 冷启动/远程服务重启（事件在连接之前就发生过）
+      // 只能靠这条回填，否则「后台任务启动之后才连上手机的会话」永远看不到徽标。
+      bg: c.bg ?? this.deps.sessions.remoteBackgroundCounts(meta.id) ?? { alive: 0, pending: 0 },
     };
   }
 

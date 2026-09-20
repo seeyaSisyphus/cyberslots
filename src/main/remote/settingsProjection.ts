@@ -86,7 +86,6 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     archivedAt: m.archivedAt,
     interrupted: m.interrupted ? { at: m.interrupted.at } : undefined,
     capabilities: m.capabilities,
-    kimiChannel: m.kimiChannel,
     parentId: m.parentId,
     chained: m.chained,
     cronRail: m.cronRail,
@@ -293,6 +292,10 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           deletions: raw.content?.deletions,
           patch: patch == null ? undefined : patch.length > 8192 ? `…${patch.slice(-8192)}` : patch,
           diff: raw.content?.diff,
+          // 后台/派发回执标记：手机端 ShellCard 卡头据此显示 in background /
+          // dispatched receipt（与桌面同构，见 04-45 §后台任务）。
+          background: raw.content?.background,
+          receipt: raw.content?.receipt,
         });
         break;
       }
@@ -323,7 +326,9 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         out.push({ kind: 'error', id: raw.id, turnId: raw.turnId, message: raw.message, createdAt: raw.createdAt });
         break;
       case 'system':
-        out.push({ kind: 'system', id: raw.id, turnId: raw.turnId, text: raw.text, createdAt: raw.createdAt });
+        // notice 必须透传：白名单重建会剥掉未知字段，而手机端就是靠它按**本机
+        // locale** 重渲染公告（text 是合成时那一刻的定型文案，跟随桌面语言）。
+        out.push({ kind: 'system', id: raw.id, turnId: raw.turnId, text: raw.text, createdAt: raw.createdAt, ...(raw.notice ? { notice: raw.notice } : {}) });
         break;
       case 'turn_end':
         // usage 白名单投影（手机端统计行同桌面 TurnStats 口径；费用计算依赖
@@ -476,7 +481,6 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     browserUse: { enabled: s.browserUse.enabled, mode: s.browserUse.mode },
     computerUse: s.computerUse,
     computerUseMode: s.computerUseMode,
-    kimiPreferKap: s.kimiPreferKap,
     dshEnabled: s.dshEnabled,
     autoCompactRatio: s.autoCompactRatio,
     engineTurnTimeoutMin: s.engineTurnTimeoutMin,

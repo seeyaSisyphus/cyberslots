@@ -41,7 +41,6 @@ function baseSettings(workspaces: WorkspaceInfo[] = []): AppSettings {
     browserUse: { enabled: false, mode: 'managed' },
     computerUse: false,
     computerUseMode: 'input',
-    kimiPreferKap: false,
     dshEnabled: false,
     autoCompactRatio: 0,
     engineTurnTimeoutMin: 60,

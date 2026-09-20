@@ -590,6 +590,10 @@ export type RemoteMessage =
       status: ToolCallStatus;
       durationMs?: number;
       createdAt: number;
+      /** 后台卡片标记（跨引擎通用）：任务在引擎侧后台跑，真终态由引擎后续事件驱动。 */
+      background?: boolean;
+      /** 派发回执标记：卡上 detail 是派发受理回执而非执行结果，卡面以「dispatched」正名。 */
+      receipt?: boolean;
       /** 展开明细（ToolLine/ShellCard 展开瀑布流，桌面同款）：输出正文尾截 4KB，截断加 … 前缀。 */
       detail?: string;
       /** grep/glob 等搜索类命中数（行尾 N results 位）。 */
@@ -645,7 +649,16 @@ export type RemoteMessage =
       createdAt: number;
     }
   | { kind: 'error'; id: string; turnId: number; message: string; createdAt: number }
-  | { kind: 'system'; id: string; turnId: number; text: string; createdAt: number }
+  | {
+      kind: 'system';
+      id: string;
+      turnId: number;
+      text: string;
+      createdAt: number;
+      /** 机器可读的系统提示语义（有则优先于 text，由各端按**自己的 locale** 渲染；
+       *  当前唯一形态 `bgDone` = 后台任务完成的名单播报）。服务端逐字段透传。 */
+      notice?: { type: 'bgDone'; names: string[]; count: number };
+    }
   | {
       kind: 'turn_end';
       id: string;
@@ -681,11 +694,13 @@ export interface RemoteGoalView {
 export interface SessionRuntimeView {
   /** labels：Claude 别名的配置展示名；缺省时客户端使用友好别名，不猜版本。 */
   models: { current: string; available: string[]; labels?: Record<string, string> };
+  /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
+   *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
+  bg?: { alive: number; pending: number };
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
-  kimiChannel?: 'kap' | 'acp';
   usage?: { used: number; size: number };
   /** 引擎原生 Goal 状态投影（null/缺省 = 无活跃 goal）。 */
   goal?: RemoteGoalView | null;
@@ -832,6 +847,10 @@ export type RemoteRaceStats = Partial<
 export interface SessionDigest {
   id: string;
   usage?: { used: number; size: number };
+  /** 引擎后台任务计数：首页会话行的「后台运行中」徽标数据源。digest 的陈旧判据是
+   *  消息文件签名，而 bg 变化不写消息 —— 服务端必须在 if/else 之后统一 overlay，
+   *  否则「后台任务启动之后才连上手机的会话」永远看不到徽标。 */
+  bg?: { alive: number; pending: number };
   plan?: { done: number; total: number };
   activity?: string;
 }
@@ -1152,7 +1171,6 @@ export interface PublicSettings {
   browserUse: { enabled: boolean; mode: string };
   computerUse: boolean;
   computerUseMode: string;
-  kimiPreferKap: boolean;
   dshEnabled?: boolean;
   autoCompactRatio: number;
   engineTurnTimeoutMin: number;

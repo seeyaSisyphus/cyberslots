@@ -113,14 +113,14 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
 };
 
 /** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
- *  SessionManager.buildAdapter 的 logDegraded 分支保持同步：kimi 仅 ACP 通道
- *  有注入面（KAP 无，通道在会话启动时定终身）；opencode/antigravity 无注入面。
+ *  SessionManager.buildAdapter 的 logDegraded 分支保持同步：kimi 走唯一的 KAP
+ *  通道，无注入面；opencode/antigravity/dsh 亦无注入面。
  *  注意：此矩阵只管 cyberslots 自家工具的挂载——引擎自身配置文件
  * （mcp.json / ~/.codex / opencode.json）里的 MCP 由引擎自己加载，不受影响。 */
-export type McpToolSupport = 'supported' | 'kimi-acp-only' | 'unsupported';
+export type McpToolSupport = 'supported' | 'unsupported';
 export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   codex: 'supported',
-  kimi: 'kimi-acp-only',
+  kimi: 'unsupported',
   opencode: 'unsupported',
   omp: 'supported',
   antigravity: 'unsupported',
@@ -325,7 +325,8 @@ export interface SessionMeta {
   /** kimi 会话实际走的通道：kap（kimi web REST+WS，全能力）/
    *  acp（stdio，窄面兜底）。会话粒度一选定终身 — 两侧引擎代际
    *  不同（v1/v2），跨通道 resume 不保证成功。 */
-  kimiChannel?: 'kap' | 'acp';
+  /** @deprecated 已无消费方：kimi 只有 KAP 一个通道，通道选择概念已废弃。
+   *  保留此注释位置以便旧 sessions.json 的残留键被识别为「历史字段」。 */
   /** 上次运行被打断（重启前仍 running/awaiting/starting 的会话）。
    *  由 loadPersistedMetas 打标，prompt() 续跑时清除；
    *  `at` = 打断时刻，UI 用它展示「进行到哪一步」的相对时间。 */
@@ -708,7 +709,19 @@ export type UnifiedMessage =
         cancelled?: boolean;
       };
     }
-  | { kind: 'system'; id: string; turnId: number; text: string; createdAt: number }
+  | {
+      kind: 'system';
+      id: string;
+      turnId: number;
+      text: string;
+      createdAt: number;
+      /** 结构化系统提示（可选）：`text` 是**合成时那一刻**的定型文案，用于旧端/旧
+       *  记录的兼容回退；`notice` 承载机器可读的语义，让每个客户端按**自己的 locale**
+       *  渲染同一件事（桌面/手机语言相互独立，落盘定型文案会让手机看到桌面语言）。
+       *  渲染方：有 notice 用 notice，没有才用 text。当前唯一形态：
+       *  bgDone = 后台任务完成公告（names 为引擎给的任务名，最多 3 个）。 */
+      notice?: { type: 'bgDone'; names: string[]; count: number };
+    }
   | {
       kind: 'turn_end';
       id: string;
@@ -1014,6 +1027,33 @@ export interface ShadowGitSettings {
   allowDriveRoot: boolean;
 }
 
+/**
+ * 单回合用量的**按模型分账**段（一个模型一段）。
+ *
+ * 存在理由（2026-09-20 真机实测坐实）：一个回合可能对**多个模型**发生 API 调用 ——
+ * 子代理（Task/Agent）默认跑子代理模型、引擎内部还有次级模型调用。而回合统计行
+ * 只有**一个** `model` 字段（turn_end 快照的会话模型），于是「谁烧的 token」
+ * 在统计里必定被记到主模型名下（claude：`result.usage` 只含主线程调用，
+ * 子代理用量在 `result.modelUsage` 的**另一模型条目**里 —— 实测 2 次主调用
+ * 39321 tokens 与 3 次子代理调用 38646 tokens 分列两条，`result.usage` 恒等于
+ * 前者）。段就是把这笔账带上模型名，让统计侧按真模型归集与计费。
+ *
+ * 契约：
+ *   · **各段之和 ≡ 所属回合的总量**（不含段的行 = 老数据，按整行归主模型）；
+ *   · `model` 是**引擎自报**的原始模型名（可能带 provider 前缀/变体后缀/大小写
+ *     差异），统计侧读时归一合桶 —— 与 `UsageRow.model` 同一口径，不许在此归一；
+ *   · `calls` 缺省 = 引擎未给逐模型调用信号（不臆造，统计侧该段请求数按缺省处理）。
+ */
+export interface UsageModelSegment {
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  /** 命中 provider 缓存的上行子集（`inputTokens` 的子集）。 */
+  cachedInputTokens?: number;
+  /** 该模型在本回合内的 API 调用次数（引擎逐调用信号；缺省 = 未上报）。 */
+  calls?: number;
+}
+
 export interface UsageInfo {
   inputTokens?: number;
   outputTokens?: number;
@@ -1028,6 +1068,9 @@ export interface UsageInfo {
   apiCallsEstimated?: boolean;
   contextUsed?: number;
   contextMax?: number;
+  /** 按模型分账（多模型回合才有；各段之和 ≡ 本回合总量）。缺省 = 该回合只对
+   *  一个模型发生调用，整行即该模型（老数据同款）。 */
+  byModel?: UsageModelSegment[];
   /** 字符数估算值（kimi ACP 不推 usage 时的兜底），UI 带 ~ 标注。 */
   approx?: boolean;
 }
@@ -1359,7 +1402,9 @@ export type EngineEvent =
    *  opencode（plan_exit 拦截）：questionRequestId 携带挂起的 plan_exit 提问，
    *  「按此计划实施」按钮据此答 Yes（opencode 内部切 build agent + 注入实施 prompt）。
    *  codex（collaborationMode plan 原生 Plan item）：无 plan_exit 提问，
-   *  questionRequestId 缺省 —— 按钮走「退 plan + 发实施指令」通用路径。 */
+   *  questionRequestId 缺省 —— 按钮走「退 plan + 发实施指令」通用路径。
+   *  claude（ExitPlanMode 的 input.plan）：同样无挂起提问、缺省 questionRequestId
+   *  （交互会话另有 permission.request.planReview.body 落同文卡，按文本去重）。 */
   | { type: 'plan.document'; turnId: number; text: string; questionRequestId?: string }
   | {
       type: 'permission.request';
@@ -1465,6 +1510,17 @@ export type EngineEvent =
     | { type: 'turn.retry.exhausted'; turnId: number; retryId: string; attempts: number; message: string }
     | { type: 'turn.retry.cancelled'; turnId: number; retryId: string }
   | { type: 'error'; turnId?: number; message: string; source: 'client' | 'engine' | 'provider'; quotaExhausted?: boolean;
+      /** **语言无关**的英文原文或引擎错误码。自动重试分类只看它，`message` 降级为兜底。
+       *  缘由：`message` 经 `L(zh,en)` 本地化后才喂重试正则，同一故障在中英文界面下
+       *  判定相反 —— 例如 codex 进程退出，中文 `进程意外退出` 不含英文特征词
+       *  `process exited`，也不含中文表里的 `进程退出` 子串 → 中文界面不重试、
+       *  英文界面重试。产出点若握有原文/错误码，一律放这里。 */
+      code?: string;
+      /** 产出点**显式声明**的瞬时性（看门狗中止、共享 server 崩溃等应可自动重试）。
+       *  分类器优先信它：这类文案里必然带「中断/interrupt」，会命中 NEVER_RETRY 表
+       *  （而多份代码注释明写「看门狗中止 ≠ 用户主动停止，应可自动重试」）。
+       *  显式声明即真值 —— 文本嗅探只是没有声明时的兜底。 */
+      transient?: boolean;
       /** 坐实耗尽的账号邮箱与最长重置秒数（probe 坐实耗尽时随事件下发）——
        *  渲染层无需再为拿 resetTime/邮箱补一次真实 Google 查询。仅
        *  quotaExhausted=true 时可能出现；缺省即退回现状（无字段不解读）。 */
@@ -2281,9 +2337,6 @@ export interface AppSettings {
   /** Claude 额外 MCP 服务器配置文件路径（→ claude --mcp-config）。空 = 不传；
    *  无论如何 claude 自身的 ~/.claude MCP 仍自动加载，此项仅叠加额外服务器。 */
   claudeMcpConfig?: string;
-  /** kimi 新会话优先走 KAP 通道（kimi web REST+WS，goal/steer/fork/真实
-   *  usage 全原生）；失败自动降级 ACP。关闭 = 强制走稳定的 ACP 窄面。 */
-  kimiPreferKap: boolean;
   /** 打开未信任项目/工作区时自动信任（默认关 = 弹确认框询问）：开启后
    *  卡口静默写入信任记录并同步各引擎原生状态（kimi/codex/claude），不再打断。 */
   workspaceAutoTrust: boolean;
