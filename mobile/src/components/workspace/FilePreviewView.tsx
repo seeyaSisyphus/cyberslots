@@ -1,15 +1,18 @@
 /**
  * FilePreviewView  手机端文件预览 + 编辑：
  *  - 白名单小图直接渲染；
- *  - Markdown 默认渲染预览、可切源码；
+ *  - Markdown 与 HTML（html/htm）默认渲染预览、可切源码（HTML 预览由
+ *    HtmlFilePreview 承担：与 MdHtmlPreview 同管道、同安全边界，仅壳形态不同）；
  *  - 其他文本走 CodeViewer（语法高亮 + 行号 + git gutter）。
  *
  * 编辑态（与桌面 FilePreview 同口径，继承其踩坑收口）：
  *  - 预览/编辑分离：显式「编辑」按钮进入，绝不直接可编辑（只读视图才能保住
  *    语法高亮/虚拟化/划选「添加到对话」，也避免触控误改）；
- *  - 截断文件（预览只读前 512KB）进入编辑前经 fs.read full 全量读；超 2MB
- *    桌面拒绝（file_too_large）提示回电脑端编辑——绝不拿截断文本当草稿，
- *    防保存时把文件后半段静默删掉；
+ *  - 预览读盘统一由主进程 readFilePreview 定口径：≤2MB 整篇读、>2MB 只回前
+ *    2MB 并置 truncated（提示条展示）；本文件不按扩展名自行决定读全文；
+ *  - 截断文件（>2MB）进入编辑前经 fs.read full 全量读，超 2MB 主进程拒绝
+ *    （file_too_large）提示回电脑端编辑——绝不拿截断文本当草稿，防保存时把文件
+ *    后半段静默删掉；
  *  - 编辑中 refreshKey 触发的重读盘只做冲突检测（磁盘 ≠ 基线 → 冲突条，用户
  *    选保留/放弃），绝不覆盖未保存草稿；干净编辑中（无输入可丢）跟随磁盘；
  *  - 未保存草稿离开（返回/系统返回/关闭/退出编辑）弹三选确认（保存并退出/
@@ -37,6 +40,7 @@ import type { RemoteFileContent, RemoteGitBaseContent } from '../../rpc/protocol
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import FileIcon from './fileIcons';
+import HtmlFilePreview from './HtmlFilePreview';
 import { BrandSpinner } from '../BrandSpinner';
 import { MobileMdLink, type OpenLocalFile } from '../MobileMdLink';
 import { CodeViewer } from './CodeViewer';
@@ -45,7 +49,8 @@ import { CodeEditor } from './CodeEditor';
 import { useEnterLeave } from '../../hooks/useEnterLeave';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
-import { formatFileSize, previewLineDiff } from './sourcePreview';
+import { previewLineDiff } from './sourcePreview';
+import { fmtBytes } from '@shared/format';
 
 const GIT_COLORS: Record<string, string> = {
   M: 'var(--warn)',
@@ -56,6 +61,9 @@ const GIT_COLORS: Record<string, string> = {
 };
 
 const MD_EXTS = new Set(['md', 'markdown', 'mdx']);
+/** HTML 预览口径与桌面端 isHtml 一致：只认 html / htm。 */
+const HTML_EXTS = new Set(['html', 'htm']);
+
 
 /** 未保存草稿快照（模块级）：弹层关闭/系统返回卸载组件后，重开同一文件原位恢复。
  *  只存脏草稿（draft ≠ baseline）；干净态、保存成功、放弃修改都不留痕。 */
@@ -150,7 +158,7 @@ export function FilePreviewView({
     setSaveError('');
     setUnsavedAsk(false);
     const ext = path.split('.').pop()?.toLowerCase() ?? '';
-    setMode(MD_EXTS.has(ext) ? 'preview' : 'source');
+    setMode(MD_EXTS.has(ext) || HTML_EXTS.has(ext) ? 'preview' : 'source');
   }, [sessionId, path, persistSnapshot]);
 
   useEffect(() => {
@@ -355,7 +363,7 @@ export function FilePreviewView({
         ) : null}
         {data?.size !== undefined && (
           <span className="shrink-0 font-mono text-[11px] text-ink-faint">
-            {formatFileSize(data.size)}
+            {fmtBytes(data.size)}
           </span>
         )}
         {editing ? (
@@ -389,7 +397,7 @@ export function FilePreviewView({
                 {enteringEdit ? <BrandSpinner size={12} color="var(--accent)" /> : <Pencil size={13} />}
               </button>
             )}
-            {MD_EXTS.has(data?.ext ?? '') && (
+            {(MD_EXTS.has(data?.ext ?? '') || HTML_EXTS.has(data?.ext ?? '')) && (
               <button
                 onClick={() => setMode((m) => (m === 'preview' ? 'source' : 'preview'))}
                 className="shrink-0 rounded-lg bg-bg-panel px-2.5 py-1 text-[11px] font-medium text-ink transition active:scale-95 active:bg-bg-hover"
@@ -412,7 +420,7 @@ export function FilePreviewView({
 
       {!editing && data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
-          文件超过 512KB，预览仅显示前 512KB；点「编辑」会读取完整文件。
+          文件超过 2MB，预览仅显示前 2MB。
         </div>
       )}
       {editing && conflictText !== null && (
@@ -456,7 +464,9 @@ export function FilePreviewView({
             二进制文件，暂不支持手机预览
           </div>
         ) : data ? (
-          MD_EXTS.has(data.ext) && mode === 'preview' ? (
+          HTML_EXTS.has(data.ext) && mode === 'preview' ? (
+            <HtmlFilePreview text={data.text} path={path} />
+          ) : MD_EXTS.has(data.ext) && mode === 'preview' ? (
             <div className="h-full overflow-auto px-4 py-3">
               <div className="md-body">
                 <ReactMarkdown

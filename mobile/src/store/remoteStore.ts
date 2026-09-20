@@ -80,6 +80,9 @@ export interface RaceFireInput {
   designateStrategy?: string;
   designateComment?: string;
   images?: { mime: string; dataBase64: string; name?: string }[];
+  /** 用户摘录（在发令面板逐条勾选/编辑后序列化）。**存在即为权威**：传空串
+   *  表示用户关掉了携带，服务端不回落自动生成；缺席（老客户端）才兜底生成。 */
+  contextSeed?: string;
 }
 /** 排队消息（手机端 outbox 镜像）。桌面队列是唯一权威：busy 时发送经
  *  session.enqueue RPC 委托给桌面（synced:true = 已委托，仅展示不本地派发）。
@@ -672,6 +675,7 @@ export const useRemoteStore = create<RemoteStore>()(
             designateStrategy: input.designateStrategy,
             designateComment: input.designateComment,
             images: input.images,
+            contextSeed: input.contextSeed,
           },
           timeout,
         );

@@ -18,18 +18,13 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
+import { ENGINE_LABELS } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
 
-const ENGINE_LABELS: Record<string, string> = {
-  kimi: 'Kimi',
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  omp: 'OMP',
-  antigravity: 'Antigravity',
-  claude: 'Claude',
-  dsh: 'DSH',
-};
+/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `ENGINE_LABELS`（本文件原持一份
+ *  与真源不一致的精简拷贝，见 SessionPage 同款注释）。 */
+const ENGINE_LABEL_MAP = ENGINE_LABELS as Record<string, string>;
 
 export type ModelSortKey = 'cost' | 'requests' | 'fresh' | 'input' | 'output' | 'cacheRate' | 'model';
 
@@ -341,7 +336,7 @@ export default function UsageStatsTab(): JSX.Element {
               style={chipCls(engine === e)}
             >
               <EngineIcon engine={e} size={12} className="shrink-0" />
-              <span>{ENGINE_LABELS[e] ?? e}</span>
+              <span>{ENGINE_LABEL_MAP[e] ?? e}</span>
             </button>
           ))}
         </div>

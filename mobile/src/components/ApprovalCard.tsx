@@ -12,6 +12,7 @@ import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { MdFenceScope } from './mdFence';
 import { KIND_MAIN, isRejectOption } from '@shared/approvalOptions';
+import { repairStrayFence } from '@shared/mdFence';
 import MdPre from './MdCodeBlock';
 
 
@@ -169,7 +170,7 @@ export function ApprovalCard({
                     a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
                   }}
                 >
-                  {card.body}
+                  {repairStrayFence(card.body)}
                 </ReactMarkdown>
               </div>
             </MdFenceScope>
@@ -256,50 +257,66 @@ export function ApprovalCard({
         background: 'var(--bg)',
       }}
     >
-      {showSession && (
-        <div className="mb-1 flex items-center gap-1.5">
-          <span className="flex shrink-0 self-center text-accent">
-            <EngineIcon engine={host?.engine ?? ''} size={12} />
+      {/* 顶部 Header：会话信息 / 类型标识（左）+ 状态与关闭（右） */}
+      <div className="mb-2 flex items-center justify-between gap-2">
+        {showSession ? (
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="flex shrink-0 self-center text-accent">
+              <EngineIcon engine={host?.engine ?? ''} size={12} />
+            </span>
+            <span className="min-w-0 truncate text-[11px] font-medium text-ink-soft" title={card.sessionId}>
+              {host?.title ?? `Session ${card.sessionId.slice(0, 8)}`}
+            </span>
+          </div>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px] text-ink-faint">
+            {card.dangerous && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-err" />}
+            <span className="font-medium text-ink-soft">
+              {card.isQuestion ? (isZh ? '模型提问' : 'Question') : (isZh ? '请求授权' : 'Authorization')}
+            </span>
+          </div>
+        )}
+        <div className="flex shrink-0 items-center gap-1.5">
+          {card.isQuestion && card.canBack && (
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void respond('__back__')}
+              className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+              title={isZh ? '上一题' : 'Back'}
+            >
+              <ChevronLeft size={13} />
+              <span>{isZh ? '上一题' : 'Back'}</span>
+            </button>
+          )}
+          <span className="shrink-0 text-[10px] uppercase text-ink-faint">
+            {card.origin ?? 'engine'}
           </span>
-          <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-ink-soft" title={card.sessionId}>
-            {host?.title ?? `Session ${card.sessionId.slice(0, 8)}`}
-          </span>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label={t('close')}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            >
+              <X size={14} />
+            </button>
+          )}
         </div>
-      )}
-      <div className="flex items-center gap-2">
-        {card.dangerous && <span className="h-1.5 w-1.5 shrink-0 self-center rounded-full bg-err" />}
-        <span className="min-w-0 flex-1 text-[13px] font-semibold leading-snug text-ink">{card.title}</span>
-        {card.isQuestion && card.canBack && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={() => void respond('__back__')}
-            className="flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-            title={isZh ? '上一题' : 'Back'}
-          >
-            <ChevronLeft size={13} />
-            <span>{isZh ? '上一题' : 'Back'}</span>
-          </button>
-        )}
-        <span className="shrink-0 text-[10px] uppercase text-ink-faint">
-          {card.origin ?? 'engine'}
+      </div>
+
+      {/* 标题行：独占全宽并支持长 URL / 长单词安全折行，防止溢出或遮挡右上角操作 */}
+      <div className="flex items-start gap-1.5">
+        {card.dangerous && <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-err" />}
+        <span className="min-w-0 flex-1 text-[13.5px] font-semibold leading-snug text-ink break-words [overflow-wrap:anywhere]">
+          {card.title}
         </span>
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t('close')}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
-          >
-            <X size={14} />
-          </button>
-        )}
       </div>
 
       {card.isQuestion ? (
         <div className="mt-1">
           {card.body && (
-            <div className="mt-1 max-h-36 overflow-y-auto whitespace-pre-wrap rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft">
+            <div className="mt-1.5 max-h-36 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft">
               {card.body}
             </div>
           )}
@@ -347,7 +364,7 @@ export function ApprovalCard({
                       {i + 1}
                     </span>
                   )}
-                  <span className="min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink break-words">
+                  <span className="min-w-0 flex-1 text-[13px] font-medium leading-snug text-ink break-words [overflow-wrap:anywhere]">
                     {o.name}
                   </span>
                   {!card.multiSelect && (
@@ -426,7 +443,7 @@ export function ApprovalCard({
           {(card.browserAction || card.computerAction) && <ActionPreview card={card} />}
 
           {card.body && !card.browserAction && !card.computerAction && (
-            <p className="mt-1 line-clamp-4 whitespace-pre-wrap text-[11.5px] text-ink-soft">
+            <p className="mt-1.5 line-clamp-4 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[11.5px] text-ink-soft">
               {card.body}
             </p>
           )}

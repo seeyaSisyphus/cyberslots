@@ -81,7 +81,6 @@ function baseSettings(over: Record<string, unknown> = {}): never {
     vision: { enabled: false },
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
-    kimiPreferKap: false,
     dshEnabled: false,
     autoCompactRatio: 80,
     engineTurnTimeoutMin: 0,

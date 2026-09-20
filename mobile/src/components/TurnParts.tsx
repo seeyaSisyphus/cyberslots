@@ -11,7 +11,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { agentMessageDetail, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import type { RemoteMessage } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
@@ -20,8 +20,9 @@ type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
 import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
-import { isFenceOnlyText } from '@shared/mdFence';
+import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
@@ -30,6 +31,8 @@ import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 import { Md } from './MdBody';
 import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
+import { isCompactionTitle } from '@shared/compaction';
+import { CompactionCard } from './CompactionCard';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
@@ -364,6 +367,9 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
 /** 独立工具分派（桌面 ToolCallItem 手机口径）：task → TaskCard（子代理高科技卡片）；
  *  execute → ShellCard（命令卡带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
 export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
+    return <CompactionCard title={msg.title} status={msg.status} />;
+  }
   if (msg.toolKind === 'task' || msg.task) return <TaskCard msg={msg} />;
   if (msg.toolKind === 'edit') return <EditCard msg={msg} />;
   if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
@@ -421,12 +427,12 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       }`}
     >
       {/* 头部行：整行按钮（点击展开/收起卡片）+ 右侧放大按钮并列（点击直接进入全屏大抽屉）。
-          移除原冗余展开 chevron 箭头，右侧仅留唯一放大动作入口，标题第一行独占空间。 */}
-      <div className="flex items-stretch">
+          card-sweep 底缘流动金线必须挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。 */}
+      <div className={`flex items-stretch ${active ? 'card-sweep' : ''}`}>
       <button
         type="button"
         onClick={() => hasDetail && setOpen(!open)}
-        className={`flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left ${active ? 'card-sweep' : ''} ${
+        className={`flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left ${
           hasDetail ? '' : 'cursor-default'
         }`}
       >
@@ -654,7 +660,10 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
   const hasObject = !!object && object !== verb;
-  const detail = msg.detail;
+  // 代理间消息类（SendMessage / ListAgents）：结果是一行 JSON，展开区给人话化的
+  // 「做了什么 + 对谁做」（同源见 @shared/turnFold；手机端结果正文在 `detail` 里）；
+  // 解析不出时返回 undefined → 回退原文。
+  const detail = agentMessageDetail(msg) ?? msg.detail;
   const matches = msg.matches;
   return (
     <div className="text-[13px]">
@@ -754,6 +763,19 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2]" style={{ color: 'var(--ink-soft)' }}>
           {msg.title}
         </span>
+        {/* 后台/派发回执微标签（与桌面 ShellCard 同构、同内联英文口径）：
+            in background = 命令在引擎侧后台跑、真终态由引擎后续事件驱动；
+            dispatched    = 卡上这段文本是派发受理回执而非执行结果。 */}
+        {msg.background && (
+          <span className="shrink-0 rounded px-1 py-px text-[10px] leading-none" style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}>
+            in background
+          </span>
+        )}
+        {msg.receipt && (
+          <span className="shrink-0 rounded px-1 py-px text-[10px] leading-none" style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}>
+            dispatched
+          </span>
+        )}
         {active ? (
           <span className="activity-text shrink-0 text-[11.5px] font-medium leading-none" data-text="Running…">
             Running…
@@ -1095,7 +1117,7 @@ export function QuestionRecordCard({ msg, onOpen }: { msg: Extract<RemoteMessage
         </span>
       </button>
       <div className="space-y-1.5 px-3 py-2.5">
-        <div className="text-[13px] font-semibold leading-snug">{msg.question}</div>
+        <div className="text-[13px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
         {!answered ? (
           <span className="activity-text block w-full text-left text-[13px]" data-text="等待回答">
             等待回答
@@ -1458,10 +1480,11 @@ export function TurnStats({
   const tokensRef = useRef<HTMLDivElement>(null);
   const u = msg.usage;
 
-  // 归一口径同桌面 normalizeTurnUsage：cached > rawInput 时 input = rawInput + cached。
-  let input = u?.inputTokens ?? 0;
+  // 上行 token 归一（`cached > rawInput` → 相加）走 shared 唯一真源 ——
+  // 此处曾手抄一遍 `if (cached > input) input += cached`，与桌面 normalizeTurnUsage
+  // 分头演化；移动端不能 import 主进程模块，故真源在 @shared/usageSummary。
   const cached = u?.cachedInputTokens ?? 0;
-  if (cached > input) input += cached;
+  const input = normalizeInputTokens(u?.inputTokens, cached);
 
   const metaParts: string[] = [];
   if (msg.stopReason === 'cancelled') metaParts.push('已停止');
@@ -1622,7 +1645,8 @@ export function useTurnTexts(messages: RemoteMessage[]): Map<number, string[]> {
     const map = new Map<number, string[]>();
     for (const m of messages) {
       if (m.kind !== 'text') continue;
-        if (isFenceOnlyText(m.text)) continue;
+      if (isFenceOnlyText(m.text)) continue;
+      if (isEngineBookkeepingText(m.text)) continue;
       const list = map.get(m.turnId) ?? [];
       list.push(m.text);
       map.set(m.turnId, list);

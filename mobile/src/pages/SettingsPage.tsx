@@ -8,7 +8,7 @@ import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPrese
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
-import type { EngineId as SharedEngineId } from '@shared/types';
+import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
 
 import { BrandSpinner } from '../components/BrandSpinner';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -44,15 +44,11 @@ function formatBuildTime(raw: string): string {
 }
 
 
-const ENGINE_LABELS: Record<string, string> = {
-  codex: 'Codex',
-  kimi: 'Kimi Code',
-  opencode: 'opencode',
-  omp: 'Oh My Pi',
-  antigravity: 'Antigravity',
-  claude: 'Claude',
-  dsh: 'DSH',
-};
+/** 引擎显示名 —— 直接用 `@shared/types` 的单一真源。
+ *  本文件原持一份拷贝，与真源在 claude / dsh 上不一致（Claude/Claude Code、
+ *  DSH/DeepSeek Harness），且与移动端另两份拷贝彼此也不一致。
+ *  移动端 EngineId 是 string 别名，故断言放宽；调用处 `?? id` 兜底。 */
+const ENGINE_LABEL_MAP = ENGINE_LABELS as Record<string, string>;
 
 type Category = 'general' | 'permissions' | 'context' | 'engines' | 'notifications' | 'tools' | 'info';
 
@@ -849,7 +845,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                   >
                     <span className="flex min-w-0 items-center gap-2.5 text-[13px] text-ink">
                       <EngineIcon engine={id} size={15} className="shrink-0" />
-                      <span className="truncate font-medium">{ENGINE_LABELS[id] ?? id}</span>
+                      <span className="truncate font-medium">{ENGINE_LABEL_MAP[id] ?? id}</span>
                     </span>
                     <span className="flex shrink-0 items-center gap-1">
                       <button
@@ -895,7 +891,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                       background: selectedEngine === id ? 'var(--bg-active)' : 'var(--bg-panel)',
                     }}
                   >
-                    {ENGINE_LABELS[id] ?? id}
+                    {ENGINE_LABEL_MAP[id] ?? id}
                   </button>
                 ))}
               </div>
@@ -1051,9 +1047,6 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     />
                   </SettingRow>
                 )}
-                <SettingRow label="Kimi KAP">
-                  <Toggle checked={settings.kimiPreferKap} onChange={(v) => commit({ kimiPreferKap: v })} />
-                </SettingRow>
                 {settings.dshEnabled !== undefined && (
                   <SettingRow label="DSH">
                     <Toggle checked={settings.dshEnabled} onChange={(v) => commit({ dshEnabled: v })} />

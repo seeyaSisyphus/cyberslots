@@ -58,7 +58,7 @@ export type HtmlPreviewSettings = PublicSettings & {
   htmlPreviewExternalResources?: boolean;
 };
 
-function byteLength(text: string): number {
+export function byteLength(text: string): number {
   try {
     if (typeof TextEncoder === 'function') return new TextEncoder().encode(text).length;
   } catch {
@@ -68,7 +68,7 @@ function byteLength(text: string): number {
 }
 
 /** 预览主题：读当前主题 CSS 变量（与聊天区同底色，重建时零白闪）。 */
-function readPreviewTheme(mode: 'dark' | 'light'): HtmlPreviewTheme {
+export function readPreviewTheme(mode: 'dark' | 'light'): HtmlPreviewTheme {
   let background = '';
   let foreground = '';
   try {

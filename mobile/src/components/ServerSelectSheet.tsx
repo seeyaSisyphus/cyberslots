@@ -61,7 +61,7 @@ export function ServerSelectSheet({ open, onClose }: ServerSelectSheetProps): JS
             haptics.impact('light');
             onClose();
           }}
-          className="flex h-6 w-6 items-center justify-center rounded-lg text-ink-faint transition-colors hover:text-ink active:scale-90"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label={t('close')}
         >
           <X size={15} />

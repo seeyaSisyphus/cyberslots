@@ -7,6 +7,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import { CalendarClock, Folder, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { baseName, effortLabel, timeAgo } from '@shared/format';
+import { ENGINE_LABELS } from '@shared/types';
 import { useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -33,15 +34,9 @@ import { STTClient } from '../services/stt/STTClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { haptics } from '../services/haptics';
 
-export const ENGINE_DISPLAY: Record<string, string> = {
-  kimi: 'Kimi',
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  omp: 'OMP',
-  antigravity: 'Antigravity',
-  claude: 'Claude',
-  dsh: 'DSH',
-};
+/** 引擎显示名 —— 单一真源是 `@shared/types` 的 `ENGINE_LABELS`（本文件原持一份
+ *  与真源不一致的精简拷贝）。保留 `ENGINE_DISPLAY` 这个名字仅为兼容 CronRail 的引用。 */
+export const ENGINE_DISPLAY = ENGINE_LABELS as Record<string, string>;
 
 const EMPTY_ARR: never[] = [];
 
@@ -215,7 +210,11 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
           {!editing && anyRunning && <BrandSpinner size={13} />}
         </span>
         <div className="flex items-center gap-1">
-          <button onClick={close} className="rounded-lg p-1" style={{ color: 'var(--ink-faint)' }}>
+          <button
+            onClick={close}
+            aria-label={t('close')}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          >
             <X size={15} />
           </button>
         </div>

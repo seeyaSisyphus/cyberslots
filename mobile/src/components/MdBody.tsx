@@ -5,10 +5,11 @@
  * 口径与主对话正文一致：同一套 remark/rehype 插件、围栏作用域与流式上下文、
  * 行内代码分流 FileChip、本地文件链接、图片可在外部接灯箱。
  */
-import { useContext, type ReactNode } from 'react';
+import { useContext, useMemo, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 
 import { looksLikeFilePath } from '@shared/fileChips';
+import { repairStrayFence } from '@shared/mdFence';
 
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
 import { MobileMdLink } from './MobileMdLink';
@@ -59,11 +60,14 @@ function MdCodeChip({ className, children, onOpenFileRef }: { className?: string
   return <code className={className}>{children}</code>;
 }
 
-/** markdown 正文块。`onImage` 缺省 = 图片不可点开（无灯箱通道的调用方）。 */
+/** markdown 正文块。`onImage` 缺省 = 图片不可开（无灯箱通道的调用方）。 */
 export function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: string; onImage?: (src: string) => void; streaming?: boolean; onOpenFileRef?: (path: string) => void }): JSX.Element {
+  // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被当成开栏
+  // 把其后整篇正文吞进代码块（实测事故：ASCII 示意图 + 全篇对比表格整体变灰块）。
+  const source = useMemo(() => repairStrayFence(text), [text]);
   return (
     <MdStreamingContext.Provider value={streaming}>
-      <MdFenceScope text={text}>
+      <MdFenceScope text={source}>
         <div className="md-body">
           <ReactMarkdown
             remarkPlugins={defaultRemarkPlugins}
@@ -87,7 +91,7 @@ export function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: 
               ),
             }}
           >
-            {text}
+            {source}
           </ReactMarkdown>
         </div>
       </MdFenceScope>

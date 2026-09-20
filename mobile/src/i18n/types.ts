@@ -230,7 +230,16 @@ export interface MobileTranslations {
   statusError: string;
   statusIdle: string;
   statusClosed: string;
+  /** 会话行徽标：引擎后台任务存活/待接续（与桌面 Sidebar 同表达，2026-09 对齐）。 */
+  statusBgRunning: string;
   inputPlaceholder: string;
+  /** 输入占位：回合已收尾但后台任务仍在跑（可继续输入）——对齐桌面 Composer。 */
+  inputBgRunning: string;
+  /** 后台任务完成公告（notice.type='bgDone'，按本机 locale 渲染）。 */
+  bgNoticeDone: string;
+  bgNoticeDoneUnnamed: string;
+  bgNoticeDoneMany: string;
+  bgNoticeDoneManyUnnamed: string;
   inputPlaceholderPlan: string;
   send: string;
   queue: string;
@@ -285,6 +294,9 @@ export interface MobileTranslations {
   compactFailed: string;
   compactUnsupported: string;
   compacting: string;
+  contextCompacted: string;
+  contextAutoCompacted: string;
+  tokensSaved: string;
   copyQuestion: string;
   undoToHere: string;
   undoConfirmTitle: string;
@@ -851,7 +863,20 @@ export interface MobileTranslations {
     raceFireNeedPrompt: string;
     raceFireError: string;
     raceFireAlreadyActive: string;
-    raceFireAutoContext: string;
+    raceWithContext: string;
+    raceSeedCount: string;
+    raceSeedChars: string;
+    raceSeedExpand: string;
+    raceSeedSelectAll: string;
+    raceSeedSelectNone: string;
+    raceSeedEditHint: string;
+    raceSeedKindAck: string;
+    raceSeedKindOp: string;
+    raceSeedKindVague: string;
+    raceSeedKindDup: string;
+    raceSeedTipTitle: string;
+    raceSeedTipWhy: string;
+    raceSeedHistoryPartial: string;
     raceFireImageProcessing: string;
     raceAdoptAdoptA: string;
     raceAdoptAdoptB: string;

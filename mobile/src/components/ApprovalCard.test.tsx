@@ -315,4 +315,49 @@ describe('ApprovalCard 计划评审专属大抽屉与主次操作布局', () => 
     root.unmount();
     host.remove();
   });
+
+  it('标题包含长 URL 时：具有折行保护且操作按钮位于独立顶栏，标题独占全宽防溢出', async () => {
+    const card: PendingApproval = {
+      sessionId: 'ses-long-url',
+      requestId: 'req-long-url',
+      isQuestion: true,
+      dangerous: false,
+      title: '接口名怎么显示？(http://localhost:4511/aiApiPrefix/api/v1/sessions/<uuid>)',
+      body: '接口名规则详情说明',
+      createdAt: 1000,
+      options: [
+        { optionId: 'opt-1', name: '方案一', kind: 'allow_once' },
+      ],
+    };
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<ApprovalCard card={card} onDone={() => undefined} onClose={() => undefined} showSession={true} />);
+    });
+
+    // 1. 验证标题元素具有 break-words 和 [overflow-wrap:anywhere]
+    const titleEl = Array.from(host.querySelectorAll('span')).find((el) =>
+      el.textContent?.includes('http://localhost:4511')
+    );
+    expect(titleEl).toBeDefined();
+    expect(titleEl?.className).toContain('break-words');
+    expect(titleEl?.className).toContain('[overflow-wrap:anywhere]');
+
+    // 2. 验证右上角关闭按钮存在且位于顶栏（与标题分处不同容器）
+    const closeBtn = host.querySelector('button[aria-label="关闭"], button[aria-label="Close"]');
+    expect(closeBtn).toBeDefined();
+    expect(titleEl?.parentElement?.contains(closeBtn as Node)).toBe(false);
+
+    // 3. 验证 card.body 也具备 break-words 和 [overflow-wrap:anywhere]
+    const bodyEl = host.querySelector('.max-h-36');
+    expect(bodyEl).toBeDefined();
+    expect(bodyEl?.className).toContain('break-words');
+    expect(bodyEl?.className).toContain('[overflow-wrap:anywhere]');
+
+    root.unmount();
+    host.remove();
+  });
 });

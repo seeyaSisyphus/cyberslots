@@ -136,12 +136,6 @@ export function gutterKind(lineDiff: LineDiff, lineNo: number): PreviewLineKind 
   return undefined;
 }
 
-export function formatFileSize(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  return `${(n / 1024 / 1024).toFixed(1)} MB`;
-}
-
 /** 二进制标记与行数保护共用：避免把超大文本整段塞进 computeLineDiff。 */
 export function isProbablyBinary(text: string): boolean {
   return text.slice(0, 8192).includes('\0');

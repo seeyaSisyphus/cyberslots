@@ -131,7 +131,7 @@ export function TimePickerSheet({
         <button
           type="button"
           onClick={onClose}
-          className="rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+          className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
           aria-label={t('close')}
         >
           <X size={16} />

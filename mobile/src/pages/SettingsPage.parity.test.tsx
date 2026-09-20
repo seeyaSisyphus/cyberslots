@@ -52,7 +52,6 @@ function baseSettings(): never {
     browserUse: { enabled: false, mode: 'auto' },
     computerUse: false,
     computerUseMode: 'foreground',
-    kimiPreferKap: false,
     dshEnabled: false,
     autoCompactRatio: 80,
     engineTurnTimeoutMin: 0,

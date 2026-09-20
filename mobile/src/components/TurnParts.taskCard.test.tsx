@@ -390,4 +390,15 @@ describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
     const emptyRow = withoutMeta.querySelector('.font-mono.text-\\[9\\.5px\\]');
     expect(emptyRow).toBeNull();
   });
+
+  it('进行中底缘金线 card-sweep 挂在满宽父容器上，覆盖全宽（包含右侧放大按钮）', async () => {
+    const el = await render(RUNNING);
+    // card-sweep 必须挂在父级 .flex.items-stretch 容器上，而不是仅限左侧 button
+    const sweepContainer = el.querySelector('.card-sweep');
+    expect(sweepContainer).toBeTruthy();
+    expect(sweepContainer?.className).toContain('flex items-stretch');
+    // 放大按钮作为子元素包含在 card-sweep 内部，确保金线贯穿至最右侧底缘
+    const maxBtn = sweepContainer?.querySelector('[aria-label]');
+    expect(maxBtn).toBeTruthy();
+  });
 });
