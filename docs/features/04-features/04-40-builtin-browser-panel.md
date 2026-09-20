@@ -211,4 +211,57 @@
 - **刻意不做**：独立下载页（无内部页协议机制 + ROI 低）、浮层气泡（点开即藏网页）、侧栏第四态（与录制红点互斥契约冲突）、保存位置设置（避免连带手机端设置投影改造）、playwright 侧下载观测（`builtinCdpBridge` 仍未实现 `Browser.setDownloadBehavior` / 下载事件）；
 - **验证**：`downloadStore.test.ts` 13 例 + `WebDownloadDrawer.test.tsx` 8 例全绿；全量 `vitest` 除既有的 `resolveClaude.test` 本机 settings 映射漂移外全绿；`npm run typecheck`（含 `hooks-guard` 540 文件 / `check-reuse` 951 文件）零错误。
 
+## 调试抽屉网络列表「接口名」去 host（2026-09-18）
+
+用户对着双屏实拍提出：调试抽屉（「数据板」）网络列表每行都渲染完整 URL，`http://localhost:4511` 这段 origin 在整列里逐行重复、把真正有区别的接口路径挤到截断；右侧 Chrome DevTools Network 的 Name 列只显示接口名而不带 host ——「数据板的接口名，无需显示 host 了吧？右侧 chrome 的逻辑？」。收口为「同源去 host、跨域留前缀」：
+
+- **接口名 = 去掉 origin 的 path + query**（`WebDebugDrawer.tsx` 新增纯函数 `netRowLabel`）：同源请求行直接渲染 `/aiApiPrefix/api/v1/sessions/<uuid>/messages?page=1&size=50`。**刻意不照抄 Chrome 的「只留末段」口径** —— 本工程 REST 路径末尾多是 uuid（`.../messages/9ca3cbf5-…`），只留末段会让整列退化成一堆裸 uuid，反而更不可读；Chrome 那套之所以成立是因为它的 Path 列可另开、且多为静态文件名。
+- **跨域请求补暗色 host 前缀**（`text-ink-faint`）：同页混着 CDN / 第三方接口时，去掉 host 会让两个域名下的同名接口（两边都有 `/lib/chunk.js`）在列表里无法分辨；页面 origin 未知（刚打开、主进程还没推状态）时按同源处理，避免整列都挂上前缀。
+- **协议口径**：只认 http(s) 与 ws(s)（WebSocket 同样进网络列表，同样去 host —— 它的 `URL.origin` 恒为 `'null'`，跨域只能比 host）；`about:` / `data:` / `blob:` / `file:` 与解析失败原样显示，不误剥；`/` 根路径回落 host（对齐 Chrome 对文档请求的命名）；页面 origin 未知（还没推状态、或 opaque origin 的 about:blank 页）按同源处理，宁可少前缀也不误剥。
+- **完整 URL 不丢**：行内悬停 Tip 恒为完整 URL（`onlyOverflow` 口径不变），详情页顶栏与发 agent 的 Network 报告照旧用全量 —— agent 需要绝对地址才能复现请求。搜索框也仍按完整 URL 过滤。
+- **验证**：新增 `WebDebugDrawer.test.tsx` 7 例（同源去 host / 跨域挂前缀 / 根路径回落 host / 非 http(s) 原样 / origin 未知按同源 / opaque origin 按同源 / ws 去 host 与跨 host 挂前缀）全绿；`npm run typecheck:web`（含 `hooks-guard` / `check-reuse`）零错误。落地当时工作区有另一会话在并发改 30+ 文件，全量跑会是中途态不具判定力，收尾后复跑：全量 `vitest` 3736 passed，报告失败 6 例均与本改动无关 —— 工作区并发会话的在途改动 5 例（压缩水位线：`ClaudeAdapter` ×4 / `OmpAdapter` ×1）+ 本机 settings 映射漂移 1 例（`resolveClaude`）。
+
+## 调试抽屉网络明细「同 id 增量更新丢失」修复（2026-09-18）
+
+用户提问「network 卡里能正确展示 websocket 和它的明细吗？」引出的实测结论：**采集侧一直是完整的，展示侧把更新丢了**。
+
+- **采集侧（主进程 `WebBrowserService.ts`，无需改动）**：WebSocket 走 `webSocketCreated`（建 `type=WebSocket`、`method=WS` 条目）→ `webSocketWillSendHandshakeRequest`（请求头）→ `webSocketHandshakeResponseReceived`（状态码 101 + 响应头）→ `webSocketFrameSent` / `webSocketFrameReceived`（`[sent|received] opcode=N size=NB` + 完整载荷追加进 `body`，单条目 `STREAM_BODY_MAX` 2MB、超限丢最旧保最新）；SSE 走 `eventSourceMessageReceived`（`SSE <name>` + data）；HTTP 一侧由 `responseReceived` 补状态码/响应头、`loadingFinished` 补 postData/响应体。
+- **缺陷（本次修复）**：渲染层 `mergeById` 是「按 id 去重追加」——那是 Console 的语义（一行一个自增 id，只增不改）；而主进程对**同一条请求会多次推同一个 id**（上面每一步都是一次推送）。于是抽屉打开后新产生的请求：行上状态永远停在 `…`、明细永远空白；**WebSocket 最惨** —— 它的状态码、握手头、全部帧只走这条路进场，最终只剩一行 `WS …`，点进去没有任何帧与握手信息。只有重新打开抽屉 / 切 tab 触发全量快照，才看到那一刻的完整数据（这解释了为何长期无人报：抽屉多用于「事后打开看刚才发生了什么」，而快照恰好是全量的）。
+- **修复**：网络条目改用新增的 `upsertById`（同 id 覆盖）。覆盖时**保持原插入位置**（行按起始时间排序，更新不跳行，与 Chrome 一致）；封顶仍 100、超限丢最旧，与主进程环形缓冲同序同口径。每次有数据的 flush 都会重建数组 —— 条目经 IPC 结构化克隆进来恒是新引用，不存在「内容没变就不用换」的快速路径（对抗评审指出：初版注释把这条不可达路径说成「避免每拍重渲染」，已按事实改口径）；300ms 节流 + 封顶 100 条，这点拷贝可忽略。Console 继续用 `mergeById`（其 id 天然唯一，只增不改）。
+- **验证**：`WebDebugDrawer.test.tsx` 新增 4 例（WS 握手状态 + 帧落到行与详情 / HTTP 同 id 覆盖状态码与响应体 / 覆盖不改变行序 / 封顶 100 时第 101 条顶掉最旧且中间条目覆盖不挪位），与既有 7 例共 11 例全绿；修复前前 3 例的 WS、HTTP 断言实测为红（临时探针复现后再修）。
+- **帧格式细节**：见下节（同日已做）。
+
+## WebSocket 帧可读化与关闭 / 错误行（2026-09-18）
+
+承接上一节「明细终于能显示了」，这一步解决「显示得像不像人话」。修好更新链路后，WS 的「流」tab 里是长这样的：
+
+```
+[sent]     opcode=1 size=23B
+[received] opcode=2 size=1024B
+SGVsbG8gd29ybGQ…
+```
+
+三个问题：`opcode` 是 CDP 的数字（得背 1=文本 / 2=二进制 / 8=关闭 / 9=ping / 10=pong）；二进制载荷是 CDP 交付的 base64，且 **size 按 base64 文本长度算，比真实载荷虚高 4/3**；连接什么时候断的、关闭码是多少、帧有没有出错，全都没有落点。
+
+- **新增纯模块 `src/main/webbrowser/wsFrameFormat.ts`**：采集侧只负责「拼一行塞进 `body`」，格式规则全在纯函数里（便于单测锁行为，也避免格式逻辑散回服务类）。口径对齐 Chrome DevTools 的 Messages/Frames 面板：
+  - 帧类型用 `Text` / `Binary` / `Ping` / `Pong` / `Close` / `Continuation` 标签（未识别回退 `opcode=N`）；二进制载荷（Binary / Ping / Pong）按**解码后**字节数报大小并标注 `(base64)` —— 不假装是原文，也不虚高；空载荷不补空行（Ping 常态）；
+  - **Close 帧**载荷是「2 字节大端状态码 + UTF-8 原因」，解码成 `[received] Close code=1000 normal closure`（载荷不足 2 字节只报 `Close`，对应 1005），不再倾倒 base64；
+  - 大小与时长复用 `shared/format` 的 `fmtBytes` / `fmtSeconds`（关闭行形如 `[closed] connection closed after 12.3s`）。
+- **接上两个此前漏掉的 CDP 事件**：`Network.webSocketFrameError` → `[frame error] <原因>`；`Network.webSocketClosed` → 关闭行。**注意该事件本身只给 requestId/timestamp**，不含关闭码 —— 关闭码在 Close 帧里、已由上一行呈现，两边分工与 Chrome 一致。
+- **刻意不动 status/error**：帧错误不把行标红、不进「仅失败」计数 —— `error` 字段是**连接级失败**（`loadingFailed`）的口径；帧错误对齐 Chrome，行仍显示 101，错误只在「流」里呈现。
+- **验证**：新增 `wsFrameFormat.test.ts` 8 例（文本帧按 UTF-8 字节数与二进制按解码后字节数并标 base64 / Ping-Pong-Continuation 空载荷单行 / Close 解码含无原因与空载荷 / 未识别 opcode / 关闭行时长 / 错误行）；`npm run typecheck:node` 零错误；`src/main/webbrowser` 全量 101 例绿（连同 `WebDebugDrawer.test.tsx` 12 例共 113 例）。
+
+## 调试抽屉网络类型筛选行（Chrome 同款 chip 行 · 空间账驱动的重排，2026-09-18）
+
+用户问：「network 面板怎么设计一个子类别筛选呢？空间有限，怎么设计」——「子类别」指的是 Chrome Network 顶部那排类型筛选（All / Fetch-XHR / Doc / CSS / JS / Font / Img / Media / WS / Other）。**空间账是这次设计的出发点**：
+
+- **横向是唯一稀缺轴，纵向不稀缺**（抽屉高度可拖 180–600px）：头部行原先除搜索框外**全部 `shrink-0`**（3 个 tab 胶囊 + 清除 + 全选 + 保留日志 + 类型下拉 + 仅失败 + DOM 拾取 + 发送 ≈ **590px**），而右侧面板通常只有 380–560px —— 也就是说**搜索框早就被挤到接近 0**。在这一行里再加一级筛选，只会把搜索彻底挤没。
+- **收口**：低频控件（**仅失败 / 保留日志 / 全选**）收进头部行新增的「⋯」**行内面板**；类型筛选升格为**独占第二行的 chip 行**（Chrome 经典形态）。头部常驻宽度减到 ≈330px，搜索框拿回宽度；窄面板（<460px）下发送按钮自动收成「图标 + 数字」，再让出 ≈50px。
+- **类型 chip 行**：`全部` + 10 个类型，与 Chrome 同序（Fetch/XHR、Doc、CSS、JS、Font、Img、Media、WS、Other），外加本工程**自有桶 SSE**；**不做 Wasm**（CDP 的 ResourceType 里没有 Wasm，要靠 mime 嗅探，成本与收益不成比例），Manifest / TextTrack / Ping 等冷门类型统一归 `other`。**多选 = 同维度 OR；空集 = 不筛** —— 选空而非"默认全选"是为了让**新出现的类型自动可见**，不被历史勾选静默挡在门外。每个 chip 右侧灰字是该类型条数，**按未筛选的全量算**（与 tab 上的失败角标同口径，否则一筛数字全变 0，读不出列表构成）。选择落 `cs.webDebugTypes` 记忆。
+- **为什么「更多」是行内布局行而不是浮层**：原生 WebContentsView 恒在 HTML 之上（airspace），浮层伸进网页区域会被盖住（`useAirspaceMenu` 就是给必须伸进去的菜单用的）。抽屉里的浮层都压在网页上 —— 所以「更多」做成抽屉内的布局行，与「底部下载抽屉：布局行而非浮层」同一口径。Esc 关闭，但**发送提示词弹窗 / DOM 拾取确认卡开着时不接管 Esc**（否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应）；「仅失败」生效时在 ⋯ 右上角点一颗黄点，**且只在网络 tab 亮** —— 该开关只作用于网络列表，在别的 tab 亮着既误导又无处可关（对抗评审指出后收口）。
+- **溢出横滚 + 两端渐隐**：复用 `FadeScroll axis="x"`（`useEdgeFade`；非 mask-image —— mask 会丢小字号 ClearType）。顺带把 `useEdgeFade` 的 `ResizeObserver` 缺失守卫补上（`Tip` / `HtmlPreviewZoom` 早有此守卫，这里漏了，jsdom 下会直接崩）。
+- **纯模块 `src/renderer/src/components/webDebugNetFilter.ts`**：`NET_BUCKETS` / `netBucketOf` / `matchesNetBuckets` / `netBucketCounts`。顺带修掉旧兜底的一个漏：`(^|\/)css([?]|$)` 只认 `/css?family=` 这类 CSS API 路径，`.css` 文件反而漏成 `other`，现补 `\.css([?#]|$)`，并把 `.js` 那条也补上 `#`（两条口径对齐，避免后人抄错）。
+- **采集侧一行未动**：CDP 的 `type` 本来就全量推给渲染层，本次是纯渲染层改造。
+- **验证**：`webDebugNetFilter.test.ts` 8 例 + `WebDebugDrawer.test.tsx` 新增 10 例（计数不受筛选影响 / 多选 OR 与「全部」清空 / localStorage 记忆恢复与脏数据回落 / 「更多」面板里仅失败生效 / 黄点随 tab 熄灭 / 清空同时清记忆 / 窄行发送按钮收成图标+数字 / Esc 关闭且弹窗开着时不抢 Esc），连同既有 12 例共 30 例绿；`npm run typecheck:web`（含 `hooks-guard` / `check-reuse`）零错误。
+
 [→ 返回总览](../index.md)
