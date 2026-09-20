@@ -1,0 +1,561 @@
+/**
+ * engineParity.matrix — 「引擎 × 待登记面」的**单一真源矩阵**（新引擎接入门禁）。
+ *
+ * 为什么需要它：全仓有 30+ 个「按引擎登记」的位置，其中只有 6 处是编译期强制
+ * （`Record<EngineId, …>` 全量必需）；其余是 `Partial` / `Set` / 手写数组 / `switch`
+ * 的 `default` 兜底 —— **漏登记不报错**，而是静默落到别的引擎的语义上（实测：
+ * 新引擎的上下文窗口会按 codex 目录算、思考档会按 codex 语义解析、赛马模型目录会
+ * 落到 opencode 列表）。
+ *
+ * 本矩阵把「静默漏配」变成「**必须显式豁免并写理由**」：
+ *   · 每格都必须有值（G0 双向比对：faces 键集与 ENGINE_PARITY 键集必须相等，
+ *     且每行的引擎键集必须等于 EngineId 全集）—— 新增引擎不填这里，门禁直接红；
+ *   · 想留空只能写 `waived` + **机制级理由**（G1 校验理由质量与可证伪证据）；
+ *   · 已知的存量借款写 `legacy` + `fixTask`（对**基线引擎**只警告不失败）；
+ *     **新引擎禁用 legacy** —— 不在 `LEGACY_BASELINE_ENGINES` 里的引擎出现 legacy 格
+ *     即**硬违例** `LEGACY_NOT_FOR_NEW_ENGINE`（此前只有文档声称，无机制）。
+ *
+ * 判定口径与局限（诚实声明）：
+ *   · 探针是**文本/AST 混合抽取**，不是完整类型分析。`binding` 类按「找到绑定名 →
+ *     首个 `{`/`[` → 花括号配对 → 收键」抽取；`switch` 类按「找到判别式 → 配对 →
+ *     收 `case 'x'`」抽取。**作用域化**是为了避免大文件里引擎名的无关出现造成假阳性
+ *     （`chatStore.ts` 提到 `antigravity` 不代表它在 `contextWindowForModel` 里有 case）。
+ *   · `switch` 的 `default` 兜底**无法**与「有意走默认」区分 —— 这正是 fallback 面
+ *     的危险之处，故这些面额外要求：该引擎要么被具名，要么写 `waived` 说明「走默认
+ *     即预期」，要么写 `legacy` 承认借款。
+ */
+
+import type { EngineId } from '../src/shared/types';
+
+/** 面的类别：登记类（表/名单） vs 兜底类（switch/if 链的缺省分支）。 */
+export type FaceKind = 'registry' | 'fallback';
+
+/** 探针：怎么从源码里抽出「这个面提到了哪些引擎」。 */
+export type Probe =
+  /** 对象字面量的键（`{ kimi: …, codex: … }`）。 */
+  | { kind: 'binding-object'; file: string; binding: string }
+  /** `new Set([...])` / 数组字面量里的项。 */
+  | { kind: 'binding-array'; file: string; binding: string }
+  /** anchor 之后**第一个** `switch (…)` 的 `case 'x':` 集合（锚点通常是所在函数名）。 */
+  | { kind: 'switch-cases'; file: string; anchor: string }
+  /** anchor 所在行 ±window 行内出现的引擎 id（用于 if/else 链等非 switch 的分派）。 */
+  | { kind: 'regex-window'; file: string; anchor: string; window: number }
+  /** 文件级存在性 —— **粗探针**：大文件里引擎名可能因无关理由出现（假阳性），
+   *  门禁对它只报告不失败（见 test 的 WEAK_PROBE 语义）。 */
+  | { kind: 'file-presence'; file: string; pattern: string };
+
+export interface Face {
+  id: string;
+  kind: FaceKind;
+  /** 这一面漏了会怎样 —— 直接写**用户可见后果**，门禁失败信息会原样打印。 */
+  consequence: string;
+  probe: Probe;
+  /** 接入阶段（供 skill 的阶段门使用）：P2 注册层 / P3 事件与兜底层。 */
+  stage: 'P2' | 'P3';
+}
+
+export type Cell =
+  /** 已显式登记：该引擎必须被这一面提到。 */
+  | { kind: 'registered' }
+  /** 刻意缺席：必须写**机制级**理由（≥16 字、非占位语）。 */
+  | { kind: 'waived'; reason: string }
+  /** 存量借款：已知走别的引擎语义，另开任务修。门禁只警告；**新引擎禁用**。 */
+  | { kind: 'legacy'; fixTask: string };
+
+export const ENGINE_PARITY_FACES: readonly Face[] = [
+  // ---------------------------------------------------------------- 注册层（P2）
+  {
+    id: 'registry.engineLabels',
+    kind: 'registry',
+    consequence: '引擎在选择器/侧栏/公告里没有显示名（渲染层徽标与主进程公告共用此表）',
+    probe: { kind: 'binding-object', file: 'src/shared/types.ts', binding: 'ENGINE_LABELS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.mcpToolSupport',
+    kind: 'registry',
+    consequence: 'MCP 注入面矩阵缺项 → 内置浏览器/电脑控制/视觉菜单按错误的能力位显隐',
+    probe: { kind: 'binding-object', file: 'src/shared/types.ts', binding: 'MCP_TOOL_SUPPORT' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.planModeSupport',
+    kind: 'registry',
+    consequence: 'Plan 轴支持位缺项 → 引擎不支持 Plan 却渲染切换入口，或反之',
+    probe: { kind: 'binding-object', file: 'src/shared/types.ts', binding: 'PLAN_MODE_SUPPORT' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.mcpEngineId',
+    kind: 'registry',
+    consequence: 'McpEngineId 字面量联合缺项 → MCP 注册表无法投影到该引擎',
+    probe: { kind: 'regex-window', file: 'src/shared/types.ts', anchor: 'export type McpEngineId', window: 4 },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.engineGlyphs',
+    kind: 'registry',
+    consequence: '品牌字形缺项 → 引擎图标渲染空白',
+    probe: { kind: 'binding-object', file: 'src/shared/engineGlyphs.ts', binding: 'ENGINE_GLYPH_PATHS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.engineHintKeys',
+    kind: 'registry',
+    consequence: '新建会话页缺引擎提示文案（并在 i18n 跨域重键检查处抛错）',
+    probe: { kind: 'binding-object', file: 'src/renderer/src/i18n.ts', binding: 'ENGINE_HINT_KEYS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.enginePseudoWsKeys',
+    kind: 'registry',
+    consequence: '「伪工作区」提示文案缺项（有原生多根的引擎才需要）',
+    probe: { kind: 'binding-object', file: 'src/renderer/src/i18n.ts', binding: 'ENGINE_PSEUDO_WS_KEYS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.defaultEngineOrder',
+    kind: 'registry',
+    consequence: '★ 引擎从**整个 UI 消失**：useEngineOrder 会把不在名单里的引擎当脏值剔除，侧栏/新建页/设置页都找不到它',
+    probe: { kind: 'binding-array', file: 'src/renderer/src/components/EngineIcon.tsx', binding: 'DEFAULT_ENGINE_ORDER' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.settingsEngineIds',
+    kind: 'registry',
+    consequence: '设置 sanitize 白名单缺项 → 该引擎的默认配置存不进 settings',
+    probe: { kind: 'binding-array', file: 'src/main/config/settings.ts', binding: 'ENGINE_IDS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.subagentCapabilities',
+    kind: 'registry',
+    consequence: '子代理能力表缺项 → 设置页无「子代理模型」入口，且 setSubagentModels 永不下发',
+    probe: { kind: 'binding-object', file: 'src/shared/subagentCapabilities.ts', binding: 'SUBAGENT_CAPABILITIES' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.builtinSubagentRoles',
+    kind: 'registry',
+    consequence: '出厂子代理角色表缺项 → 该引擎读不到内置角色（只有自定义角色可用）',
+    probe: { kind: 'binding-object', file: 'src/shared/subagentPresets.ts', binding: 'BUILTIN_SUBAGENT_ROLES' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.builtinRoleInherit',
+    kind: 'registry',
+    consequence: 'inherit 别名语义缺项 → 角色模型「跟随主模型」的判定落空或显示不实',
+    probe: { kind: 'binding-object', file: 'src/shared/subagentPresets.ts', binding: 'BUILTIN_ROLE_INHERIT_PATTERN' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.cwdBound',
+    kind: 'registry',
+    consequence: '★ 服务端「会话 id ↔ cwd 焊死」的引擎漏登记 → 换目录（合流回源/迁移）后 resume 必败、会话永久卡死',
+    probe: { kind: 'binding-array', file: 'src/main/engine/sessionCwdBinding.ts', binding: 'CWD_BOUND_SESSION_ENGINES' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.contextSeedSysPrompt',
+    kind: 'registry',
+    consequence: '★ 有真 system 注入面的引擎误入名单 → systemPrompt 双份重复注入（或反之：无注入面的引擎漏入 → 系统提示词静默丢失）',
+    probe: { kind: 'binding-array', file: 'src/main/engine/systemPromptSeed.ts', binding: 'CONTEXT_SEED_SYSTEM_PROMPT_ENGINES' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.nativeSlash',
+    kind: 'registry',
+    consequence: '引擎自解析斜杠却漏登记 → 斜杠命令被客户端当普通文本展开，引擎原生命令失效',
+    probe: { kind: 'binding-array', file: 'src/main/slash/slashService.ts', binding: 'NATIVE_SLASH_ENGINES' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.mcpEngineIds',
+    kind: 'registry',
+    consequence: 'MCP 可投影引擎名单缺项 → 注册表条目不会投影到该引擎',
+    probe: { kind: 'binding-array', file: 'src/shared/extensionRegistry.ts', binding: 'MCP_ENGINE_IDS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.visionEngineOptions',
+    kind: 'registry',
+    consequence: '视觉转写目标引擎列表缺项 → 该引擎无法被选为视觉转写目标',
+    probe: { kind: 'binding-array', file: 'src/renderer/src/components/SettingsVision.tsx', binding: 'VISION_ENGINE_OPTIONS' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.docOverrideEngines',
+    kind: 'registry',
+    consequence: '文档附件「原生/提取」覆盖开关的引擎名单缺项 → 该引擎无法被单独覆盖',
+    probe: { kind: 'binding-array', file: 'src/renderer/src/components/SettingsDocuments.tsx', binding: 'OVERRIDE_ENGINES' },
+    stage: 'P2',
+  },
+  {
+    id: 'registry.buildAdapter',
+    kind: 'registry',
+    consequence: '★ 没有构造分支 → 建会话时抛「未知引擎」，引擎完全不可用（这是全仓唯一强制分发点）',
+    probe: { kind: 'regex-window', file: 'src/main/engine/SessionManager.ts', anchor: 'private async buildAdapter', window: 400 },
+    stage: 'P2',
+  },
+
+  // ------------------------------------------------- 兜底层（P3，静默落到别家语义）
+  {
+    id: 'fallback.contextWindowForModel',
+    kind: 'fallback',
+    consequence: '★ 切模型后按 codex 目录查上下文窗口 → ContextRing 占比全错且无任何报错',
+    probe: { kind: 'switch-cases', file: 'src/renderer/src/store/chatStore.ts', anchor: 'contextWindowForModel' },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.thinkingTier',
+    kind: 'fallback',
+    consequence: '★ 思考档按 codex 语义解析 → 档位名与档数全错，用户点了档位行为不符',
+    probe: { kind: 'regex-window', file: 'src/renderer/src/components/Composer.tsx', anchor: 'const pick = (id: string)', window: 75 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.raceModelCatalogs',
+    kind: 'fallback',
+    consequence: '★ 赛马模型目录 fallthrough 到 opencode → 选单里出现别的引擎的模型',
+    probe: { kind: 'regex-window', file: 'src/renderer/src/components/race/modelCatalogs.ts', anchor: 'const modelOptions', window: 55 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.settingEffectToast',
+    kind: 'fallback',
+    consequence: '设置生效提示显示 codex 的权限文案（误导用户以为改了别的引擎）',
+    probe: { kind: 'regex-window', file: 'src/renderer/src/components/SettingEffectToast.tsx', anchor: 'settingEffectPermCodex', window: 25 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.settingsSubagents',
+    kind: 'fallback',
+    consequence: '子代理设置页的模型源落到 omp 目录 → 列出别的引擎的模型',
+    probe: { kind: 'regex-window', file: 'src/renderer/src/components/SettingsSubagents.tsx', anchor: 'modelOptions=', window: 12 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.settingsViewSysPrompt',
+    kind: 'fallback',
+    consequence: '设置页错误声称该引擎有「真系统提示注入面」（实际只能进 contextSeed）',
+    // 锚点跟着**真源**走：2026-09-20 把内联三元链提成导出的纯函数
+    // `sysPromptHintKey`（为的是能单测「dsh 落哪一支」——门禁只能核「提到了谁」）。
+    // 锚点不改就会被门禁正确判红（实测：4 家 FACE_UNREGISTERED）。
+    probe: { kind: 'regex-window', file: 'src/renderer/src/components/SettingsView.tsx', anchor: 'export function sysPromptHintKey', window: 8 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.raceReadOnlyMode',
+    kind: 'fallback',
+    consequence: '赛马只读角色默认进 plan 沙箱组 → 无 Plan 面的引擎会误配权限',
+    probe: { kind: 'regex-window', file: 'src/shared/race.ts', anchor: 'readOnlyMode', window: 8 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.defaultEffortsFor',
+    kind: 'fallback',
+    consequence: '手机端默认思考档落到空数组 → 档位选择器隐藏',
+    // 窗口收到 4：`defaultEffortsFor` 本身只有 6 行（三分支 + `return []`）。原为 25 ——
+    // 那会罩到**紧邻的 `availabilityFromSnap`**，其返回对象里有一行
+    // `antigravity: snap.antigravity.installed`（按引擎的**可用性**标志表，与本面无关），
+    // 于是 agy 的豁免被判成「源码里提到了它」而红（实测 WAIVER_STALE 假阳性）。
+    probe: { kind: 'regex-window', file: 'src/main/remote/rpcHandler.ts', anchor: 'defaultEffortsFor', window: 4 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.engineEffortsFor',
+    kind: 'fallback',
+    consequence: '手机端思考档水合返回 undefined → 档位值域无法回填',
+    probe: { kind: 'regex-window', file: 'src/main/engine/SessionManager.ts', anchor: 'engineEffortsFor', window: 30 },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.planStreamsAsText',
+    kind: 'fallback',
+    consequence: '★ 计划是否经正文流产出：缺省 true → 普通回复被提升成「计划卡」',
+    probe: { kind: 'binding-object', file: 'src/renderer/src/planDoc.ts', binding: 'PLAN_STREAMS_AS_TEXT' },
+    stage: 'P3',
+  },
+  {
+    id: 'fallback.trustConsequence',
+    kind: 'fallback',
+    consequence: '信任弹窗的引擎后果文案为空（动态拼 key + as MsgKey 断言绕过类型检查）',
+    probe: { kind: 'binding-object', file: 'src/renderer/src/components/TrustDialog.tsx', binding: 'TRUST_CONSEQUENCE_KEY' },
+    stage: 'P3',
+  },
+];
+
+export type FaceId = (typeof ENGINE_PARITY_FACES)[number]['id'];
+
+/** 全部引擎（与 `src/shared/types.ts` 的 `EngineId` 联合保持一致）。 */
+export const PARITY_ENGINES: readonly EngineId[] = [
+  'kimi',
+  'codex',
+  'opencode',
+  'omp',
+  'antigravity',
+  'claude',
+  'dsh',
+];
+
+/**
+ * **存量引擎基线名单（冻结快照，2026-09-20）** —— 只有这些引擎允许登记 `legacy`
+ * （存量借款）格。门禁据此把「新引擎靠 legacy 蒙混过关」判成**硬违例**
+ * （`LEGACY_NOT_FOR_NEW_ENGINE`）：否则新引擎把 30 面全填 `legacy`（fixTask 凑够字数）
+ * 就能零硬违例合入，而文档（本文件头 / SKILL.md / `AGENTS.md` 第 200 条）却写着
+ * 「新引擎禁用」—— 声称与实现脱节（对抗评审 M3 实测的正是这条路）。
+ *
+ * ⚠ **刻意手写而非 `[...PARITY_ENGINES]`**：派生写法会让新引擎自动进入基线，
+ * 机制当场失效。**新引擎不许往这里加**；存量引擎还完借款后应把它从这里删掉。
+ */
+export const LEGACY_BASELINE_ENGINES: readonly EngineId[] = [
+  'kimi',
+  'codex',
+  'opencode',
+  'omp',
+  'antigravity',
+  'claude',
+  'dsh',
+];
+
+const R = { kind: 'registered' } as const;
+const W = (reason: string): Cell => ({ kind: 'waived', reason });
+const L = (fixTask: string): Cell => ({ kind: 'legacy', fixTask });
+
+/**
+ * 全量矩阵。**两侧都是 Record 形状**（faces 键集 + 每行的引擎键集），
+ * 由 G0 断言双向相等 —— 这是「新增引擎必须逐面表态」的强制点。
+ */
+export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
+  'registry.engineLabels': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'registry.mcpToolSupport': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'registry.planModeSupport': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'registry.mcpEngineId': {
+    kimi: R,
+    codex: R,
+    opencode: W('opencode 无 MCP 注入面（共享 server 无 per-session 注入通道），McpEngineId 刻意不含它'),
+    omp: R,
+    antigravity: W('agy 无 MCP 注入面（headless 每回合一进程、无会话级注入通道）'),
+    claude: R,
+    dsh: W('dsh 共享 server 无 per-session 注入面，启动即 logDegraded'),
+  },
+  'registry.engineGlyphs': {
+    kimi: R,
+    codex: R,
+    opencode: R,
+    omp: R,
+    antigravity: W('表按 Exclude<EngineId, "antigravity"> 收窄：agy 走专用 AGY_ARCH_PATH 描边分支，刻意不在本表'),
+    claude: R,
+    dsh: R,
+  },
+  'registry.engineHintKeys': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'registry.enginePseudoWsKeys': {
+    kimi: R,
+    codex: W('codex 有多根硬放行（runtimeWorkspaceRoots），不需要「伪工作区」提示'),
+    opencode: R,
+    omp: W('omp 有原生多根（--add-dir 进路径白名单 + 系统提示区块），不需要「伪工作区」提示'),
+    antigravity: R,
+    claude: W('claude 有多根硬放行（--add-dir），不需要「伪工作区」提示'),
+    dsh: R,
+  },
+  'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'registry.settingsEngineIds': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'registry.subagentCapabilities': {
+    kimi: R,
+    codex: R,
+    opencode: R,
+    omp: R,
+    antigravity: W('agy CLI 不暴露 agent 定义面，只有单层派发回执；注册会造出永不下发/永不出卡的假入口'),
+    claude: R,
+    dsh: W('dsh 协议无子代理事件、连子代理卡都没有（mapToolKind 返回值域无 task）'),
+  },
+  'registry.builtinSubagentRoles': {
+    kimi: W('kimi 无出厂角色表：其子代理走「统一模型」unified 档（引擎级 secondary_model），无逐角色语义'),
+    codex: R,
+    opencode: R,
+    omp: R,
+    antigravity: W('同 subagentCapabilities：无角色定义面'),
+    claude: W('claude 的内置角色由 CLI 自身提供，本端走 restoreClaudeSubagentPresets 恢复模板而不在此表'),
+    dsh: W('同 subagentCapabilities：无子代理'),
+  },
+  'registry.builtinRoleInherit': {
+    kimi: W('无出厂角色表，故无别名语义需要声明（同 builtinSubagentRoles）'),
+    codex: W('codex 的 inherit 由角色 TOML 的 model 缺省表达，不在本别名表内（本表只登记需要「别名 → 真实模型」映射的引擎）'),
+    opencode: W('opencode 的角色模型直接写进 OPENCODE_CONFIG_CONTENT 的 agent.<name>.model，不需要别名映射表'),
+    omp: R,
+    antigravity: W('agy 无 agent 角色定义面（CLI 不暴露），故无 inherit 别名语义可声明'),
+    claude: W('claude 的角色来自 CLI 内置 AgentDefinition，inherit 语义由 CLI 决定，本端不声明别名'),
+    dsh: W('dsh 协议无子代理与角色概念，不存在 inherit 语义'),
+  },
+  'registry.cwdBound': {
+    kimi: W('kimi 的 engineSessionId 全局唯一，resume 与 cwd 无关（会话存储不按目录分项目）'),
+    codex: W('codex thread 全局唯一，resume 与 cwd 无关'),
+    opencode: R,
+    omp: R,
+    antigravity: W('agy 的会话库按 CLI 安装存储、跨账号共享，与 cwd 无关（不按目录分项目）'),
+    claude: W('claude --resume 跨 project 目录全局查找（有零 API 探针实证）'),
+    dsh: R,
+  },
+  'registry.contextSeedSysPrompt': {
+    kimi: R,
+    codex: W('codex 有真注入面（-c developer_instructions），入名单会与真注入双份重复'),
+    opencode: R,
+    omp: W('omp 有真注入面（--append-system-prompt），同上'),
+    antigravity: L('核实 agy 的 engineDefaults.systemPrompt 落地路径：agy 无 system prompt 注入面，疑似应入本名单（当前怀疑其设置项静默失效）'),
+    claude: W('claude 有真注入面（--append-system-prompt），同上'),
+    dsh: R,
+  },
+  'registry.nativeSlash': {
+    kimi: R,
+    codex: W('codex 的原生命中走 command()/promptSkill() 专用端点（turn/start 的 skill 输入项），不属「斜杠原文透传」这条通道'),
+    opencode: W('opencode 走原生 POST /session/{id}/command 端点，同样不属「斜杠原文透传」通道'),
+    omp: R,
+    antigravity: L('核实 agy 是否应入名单：它的 /goal 确实靠 CLI 自展开（≥1.1.9），但 stream-json 输入下斜杠命令被官方明示不可用 —— 两者矛盾，需实测定论'),
+    claude: R,
+    dsh: W('dsh 无斜杠命令面：0.1.2 起 prompt 通道不再拦截斜杠，「/」开头的文本直接发给模型'),
+  },
+  'registry.mcpEngineIds': {
+    kimi: R,
+    codex: R,
+    opencode: W('opencode 共享 server 无 per-session 注入面，扩展注册表条目不会投影到它'),
+    omp: R,
+    antigravity: W('agy 无 MCP 注入面（headless 每回合一进程，无会话级注入通道）'),
+    claude: R,
+    dsh: W('dsh 共享 server 无 per-session 注入面，启动即 logDegraded'),
+  },
+  'registry.visionEngineOptions': {
+    kimi: R,
+    codex: R,
+    opencode: R,
+    omp: R,
+    antigravity: W('agy 已冻结，且视觉转写不覆盖它（无图片内联通道，只能给路径让模型自己 view_file）'),
+    claude: R,
+    dsh: R,
+  },
+  'registry.docOverrideEngines': {
+    kimi: R,
+    opencode: R,
+    // **借款还清**：入选判据已核实并成文（写在 `SettingsDocuments.OVERRIDE_ENGINES` 上方）——
+    // 只有声明了 `adapter.nativeDocumentExtensions` 的引擎才可能出现。依据是主进程决策链
+    // `documentPolicy.resolveNativeDocumentExtensions` **遍历 `engineNativeExtensions`**：
+    // 未声明者集合为空 → 循环体一次不进 → 用户覆盖（决策链第 2 步）永不被查询 → 死配置。
+    // 当前声明者只有 kimi（5 种）与 opencode（仅 .pdf），故名单 = 这两家，**不是缺项**。
+    codex: W('codex 未声明 nativeDocumentExtensions（其源码注释亦明写「原生文档 part 未声明」）→ 覆盖开关对它不可达，不入名单是正确态'),
+    omp: W('omp 未声明 nativeDocumentExtensions → 覆盖不可达（同 codex）'),
+    claude: W('claude 未声明 nativeDocumentExtensions → 覆盖不可达（同 codex）'),
+    dsh: W('dsh 未声明 nativeDocumentExtensions → 覆盖不可达（同 codex）'),
+    antigravity: W('agy 未声明 nativeDocumentExtensions → 覆盖不可达（按同一判据，无需改动其代码；冻结面）'),
+  },
+  'registry.buildAdapter': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+
+  'fallback.contextWindowForModel': {
+    kimi: R,
+    codex: W('codex 即该 switch 的缺省分支（源码注释明示 codex/antigravity/claude 统一以 codex 目录匹配）'),
+    opencode: R,
+    omp: R,
+    antigravity: W('同 codex：源码注释明示它走 codex 目录匹配'),
+    claude: W('同 codex：源码注释明示它走 codex 目录匹配（真实窗口另有 claudeModelWindows 习得表在回合末回填）'),
+    dsh: R,
+  },
+  'fallback.thinkingTier': {
+    kimi: R,
+    codex: W('codex 即该 if 链的 else 分支（默认语义 = codex 的 EFFORTS 兜底，源码如此设计）'),
+    opencode: R,
+    omp: R,
+    antigravity: W('已核实并成文：renderer/src/effort.ts 的 default 分支明写「antigravity 等：无档位面，不下发」—— 控件完全隐藏是该口径的正确结果，与 registry 侧一致'),
+    claude: R,
+    dsh: R,
+  },
+  'fallback.raceModelCatalogs': {
+    kimi: R,
+    codex: R,
+    opencode: W('opencode 是该函数的 **fallthrough 目标**（末尾默认分支就是 opencode 目录），故刻意不具名'),
+    omp: R,
+    antigravity: R,
+    claude: R,
+    dsh: R,
+  },
+  'fallback.settingEffectToast': {
+    kimi: R,
+    codex: R,
+    opencode: R,
+    omp: R,
+    // 撤诉：本卡的分派 switch **已有** `case 'antigravity': return 'settingEffectPermAgy'`
+    // （i18n 的 settingEffectPermAgy 亦在册）→ agy 并未落到 default，原借款描述不实。
+    antigravity: R,
+    claude: R,
+    // 已还清：dsh 显式具名走 settingEffectPermDsh（文案按 DshAdapter.setMode 的真语义写：
+    // 热切权限预设 + auto/yolo 自动放行挂起审批），不再落 default 显示 codex 文案。
+    dsh: R,
+  },
+  'fallback.settingsSubagents': {
+    // **核实后撤诉**（原 fixTask 的前提不成立）：① kimi 走 unified 单卡
+    // `KimiSubagentCard`（`SettingsView.tsx:3043`），根本不经过逐角色编辑器
+    // `SubagentRolesCard`（同文件 `:3039-3042` 只对 claude/opencode/codex/omp 渲染）；
+    // ② 该编辑器 `modelOptions` 的尾支是 `['inherit']`（**不是** omp 目录）——
+    // 原借款描述两处都不实。
+    kimi: W('kimi 无逐角色编辑器这一面：设置页对它渲染 KimiSubagentCard（unified 单卡），SubagentRolesCard 不可达'),
+    codex: R,
+    opencode: R,
+    omp: R,
+    antigravity: W('无子代理能力（见 subagentCapabilities），设置页不渲染该区，不存在落到别家的问题'),
+    claude: R,
+    dsh: W('同 antigravity：无子代理能力，设置页不渲染该区'),
+  },
+  'fallback.settingsViewSysPrompt': {
+    // 窗口收到 8 行 = 只罩住 `sysPromptHintKey` 的函数体（claude/omp/agy 走**尾支**，体里不具名）。
+    // 原窗口 40 行 —— 对抗评审实测：那个宽度必然罩住无关的 `{engine === 'omp' && …}` JSX，
+    // 于是把链里任何具名分支整段删掉，探针照样看得到该引擎名、门禁照样绿（假阴性）。
+    kimi: R,
+    codex: R,
+    opencode: R,
+    // 尾支 = `engineSystemPromptAppend`（「真追加」文案）。对这两家**成立**：与主进程真值
+    // `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`（见 registry.contextSeedSysPrompt 的 W 行）一致 ——
+    // omp 与 claude 都是 `--append-system-prompt`，确是真注入面。
+    omp: W('本引擎刻意不在这条分派链里：尾支「真追加」文案对它成立（omp 有 --append-system-prompt），与 registry.contextSeedSysPrompt 的真值一致'),
+    claude: W('同上：claude 有 --append-system-prompt，尾支文案成立'),
+    // 尾支对 dsh **不成立** —— dsh 是 contextSeed-only（在 CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 名单内），
+    // 而尾支会声称「真系统提示词注入」，即设置页对该引擎撒了谎。
+    // 已还清：dsh 显式具名走 engineSystemPromptContextSeed（与主进程真值
+    // CONTEXT_SEED_SYSTEM_PROMPT_ENGINES 一致），尾支不再对它声称「真注入面」。
+    dsh: R,
+    antigravity: L('核实 agy 在设置页的「系统提示注入」说明文案：agy 无注入面，但该三元链的尾支会声称「有真注入面」'),
+  },
+  'fallback.raceReadOnlyMode': {
+    kimi: R,
+    codex: W('走默认分支即为预期（plan 沙箱组）—— 但本面的缺省分支无法与「漏登记」区分，新引擎必须显式表态'),
+    opencode: W('同 codex：走默认分支（plan 沙箱组）即为预期'),
+    omp: W('同 codex：走默认分支（plan 沙箱组）即为预期'),
+    antigravity: R,
+    claude: W('同 codex：走默认分支（plan 沙箱组）即为预期'),
+    dsh: R,
+  },
+  'fallback.defaultEffortsFor': {
+    // 窗口收窄（25 → 4）后暴露：这三家的 `R` 原本是**假通过** —— 探针只所以看得见它们，
+    // 是因为窗口罩到了紧邻的 `availabilityFromSnap`（按引擎的可用性标志表）。本表
+    // （`defaultEffortsFor`）**只列 codex/claude/omp**，其余一律 `return []`。
+    // 而这三家的档位另有来源（运行时目录，见 fallback.engineEffortsFor 面）→ 落到 [] 正确。
+    kimi: W('kimi 的档位来自 providers 快照（engineEffortsFor 面），本静态表不列它 → 落到 [] 是该路径的正确兜底'),
+    opencode: W('opencode 的档位来自运行时目录（engineEffortsFor 面），本静态表不列它'),
+    dsh: W('dsh 的档位来自运行时目录（engineEffortsFor 面），本静态表不列它'),
+    codex: R,
+    omp: R,
+    claude: R,
+    antigravity: W('已核实并成文：agy 无档位面（renderer/src/effort.ts 的 default 分支注释即为该结论），落到 [] 是正确结果，无需改动其代码'),
+  },
+  'fallback.engineEffortsFor': {
+    // 撤诉（已核实并成文）：本函数是**运行时目录型**水合器 —— omp/opencode/dsh 的档位值域
+    // 在引擎侧目录里、需按模型拉取；codex/kimi/claude 的档位由各自**静态表 / 快照**提供
+    // （rpcHandler 里各自的分支：codex 用 CODEX_EFFORTS + 目录快照、kimi 用 providers、
+    // claude 用静态表 CLAUDE_EFFORTS），**不经过本函数** → 返回 undefined 是正确态，非缺项。
+    kimi: W('kimi 的档位来自 providers 快照（rpcHandler 的 kimi 分支），不走运行时目录水合'),
+    codex: W('codex 的档位来自 CODEX_EFFORTS + 自身目录快照（rpcHandler 的 codex 分支），不走运行时目录水合'),
+    opencode: R,
+    omp: R,
+    antigravity: W('同 kimi/codex/claude：agy 不走运行时目录水合（它无档位面，见 fallback.thinkingTier），落到 undefined 是正确态'),
+    claude: W('claude 的档位来自静态表 CLAUDE_EFFORTS（rpcHandler 的 claude 分支），不走运行时目录水合'),
+    dsh: R,
+  },
+  'fallback.planStreamsAsText': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'fallback.trustConsequence': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+};

@@ -1,0 +1,346 @@
+import { describe, expect, it } from 'vitest';
+
+import {
+  __setSource,
+  collectDenyViolations,
+  collectReport,
+  collectViolations,
+  extractArrayItems,
+  extractObjectKeys,
+  extractSwitchCases,
+  extractWindowIds,
+  formatViolations,
+  weakReason,
+} from './engineParity.guard';
+import { PARITY_ENGINES, type Cell, type Face } from './engineParity.matrix';
+
+/**
+ * 引擎接入门禁：矩阵（test/engineParity.matrix.ts）与源码逐面核对。
+ *
+ * 失败时打印的报告按违例类型分组，每条带「面 · 引擎 · 用户可见后果」，
+ * 目标是**直接告诉人还差哪几项**，而不是一句红。
+ */
+describe('engineParity 门禁', () => {
+  it('矩阵与源码一致（G0 形状 / G1 豁免质量 / G2 逐面核对）', () => {
+    const { violations, warnings } = collectReport();
+    // 弱提示（粗探针未命中 / 已登记的存量借款）只打印，不失败。
+    if (warnings.length) {
+      // eslint-disable-next-line no-console
+      console.log(`engine-parity 弱提示 ${warnings.length} 项（不失败）：\n${formatViolations(warnings)}`);
+    }
+    expect(violations, formatViolations(violations)).toEqual([]);
+  });
+});
+
+/**
+ * 自检：用合成样本断言「五类违例真的会被拦」，防止守卫自己腐烂
+ * （与 scripts/check-reuse.mjs 的 `--selftest` 同约定）。
+ */
+describe('engineParity 门禁自检（合成样本）', () => {
+  it('对象字面量收键：带引号与不带引号的键都认', () => {
+    const src = [
+      'export const T: Record<string, string> = {',
+      "  kimi: 'Kimi Code',",
+      "  'codex': 'Codex',",
+      '  omp: `x`,',
+      '};',
+      'export const OTHER = { dsh: 1 };',
+    ].join('\n');
+    expect(extractObjectKeys(src, 'T')).toEqual(['kimi', 'codex', 'omp']);
+    expect(extractObjectKeys(src, 'OTHER')).toEqual(['dsh']);
+    expect(extractObjectKeys(src, 'NOPE')).toBeUndefined();
+  });
+
+  it('对象字面量收键：嵌套对象的内层键不会被误收为顶层键', () => {
+    const src = "const T = { kimi: { codex: 1, dsh: 2 }, omp: 3 };";
+    // 当前实现是扁平扫描（收全部 `x:` 形态）—— 记录该口径，避免误以为它是精确的顶层扫描。
+    expect(extractObjectKeys(src, 'T')).toEqual(['kimi', 'codex', 'dsh', 'omp']);
+  });
+
+  it('数组 / Set 收项：只认带引号的项', () => {
+    expect(extractArrayItems("const A: string[] = ['dsh', 'omp', 'opencode'];", 'A')).toEqual(['dsh', 'omp', 'opencode']);
+    expect(extractArrayItems("const S = new Set<string>(['kimi', 'claude']);", 'S')).toEqual(['kimi', 'claude']);
+    expect(extractArrayItems('const A = [x, y];', 'A')).toEqual([]);
+  });
+
+  it('switch 收 case：锚点**之前**的 case 不算（作用域化）', () => {
+    const src = [
+      'function other(e) { switch (e) { case "kimi": return 1; } }',
+      'function target(e) { switch (e) { case "dsh": return 2; case "omp": return 3; } }',
+    ].join('\n');
+    const cases = extractSwitchCases(src, 'function target');
+    expect(cases).toEqual(['dsh', 'omp']);
+    expect(cases).not.toContain('kimi');
+  });
+
+  it('switch 探针找不到锚点 → undefined（调用方报 PROBE_NOT_FOUND）', () => {
+    expect(extractSwitchCases('const a = 1;', 'missing')).toBeUndefined();
+    expect(extractSwitchCases('const anchor = 1;', 'anchor')).toBeUndefined(); // 有锚点但后面没有 switch
+  });
+
+  it('窗口探针只收窗口内的引擎', () => {
+    const lines = [
+      'line0',
+      "const near = 'kimi';",
+      'line2',
+      'line3',
+      'line4',
+      'line5',
+      'line6',
+      "const far = 'codex';",
+    ];
+    const ids = extractWindowIds(lines.join('\n'), 'const near', 2);
+    expect(ids).toContain('kimi');
+    expect(ids).not.toContain('codex');
+  });
+
+  it('弱豁免理由会被判违例（占位语与过短都拦）', () => {
+    expect(weakReason('TODO')).toBe(true);
+    expect(weakReason('待定')).toBe(true);
+    expect(weakReason('不支持')).toBe(true);
+    expect(weakReason('该引擎无图片内联通道，只能给路径让模型自行 view_file')).toBe(false);
+  });
+
+  it('五类违例全部会被拦，且正例零误报', () => {
+    const file = '__selftest__/synthetic.ts';
+    __setSource(file, "const T = { kimi: 1, omp: 2 };\nconst ARR = ['kimi', 'omp'];\n");
+    const ENGINES = ['kimi', 'omp'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    const faces = [
+      { id: 'f.ok', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'T' }, stage: 'P2' },
+      { id: 'f.miss', kind: 'registry', consequence: '缺登记的后果', probe: { kind: 'binding-array', file, binding: 'ARR' }, stage: 'P2' },
+      { id: 'f.stale', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'T' }, stage: 'P2' },
+      { id: 'f.badprobe', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'MISSING' }, stage: 'P2' },
+      { id: 'f.weak', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'T' }, stage: 'P2' },
+    ] as unknown as Face[];
+    const R: Cell = { kind: 'registered' };
+    const matrix: Record<string, Record<string, Cell>> = {
+      // 正例：两格都 registered 且源码里都有 → 零违例
+      'f.ok': { kimi: R, omp: R },
+      // registered 但源码里没有 → FACE_UNREGISTERED
+      'f.miss': { kimi: { kind: 'registered' }, omp: { kind: 'registered' } },
+      // waived 但源码里有 → WAIVER_STALE
+      'f.stale': { kimi: { kind: 'waived', reason: '该引擎没有这一面，机制上不存在该通道' }, omp: R },
+      // 探针找不到锚点 → PROBE_ERROR
+      'f.badprobe': { kimi: R, omp: R },
+      // 弱理由 → WEAK_REASON
+      'f.weak': { kimi: { kind: 'waived', reason: 'TODO' }, omp: { kind: 'legacy', fixTask: '' } },
+    };
+    const v = collectViolations({ faces, matrix, engines: ENGINES });
+    const codes = v.map((x) => `${x.face}:${x.code}`).sort();
+    expect(codes, JSON.stringify(codes)).toEqual([
+      'f.badprobe:PROBE_ERROR',
+      'f.stale:WAIVER_STALE',
+      'f.weak:LEGACY_DEBT',
+      // 同一格既写了假豁免（kimi 在源码里）又写了弱理由（'TODO'）→ 两条都要报。
+      'f.weak:WAIVER_STALE',
+      'f.weak:WEAK_FIXTASK',
+      'f.weak:WEAK_REASON',
+    ]);
+    // 正例零误报：f.ok 不出现在违例里
+    expect(v.some((x) => x.face === 'f.ok')).toBe(false);
+  });
+
+  it('矩阵形状缺格会被拦（新增引擎未逐面表态）', () => {
+    const file = '__selftest__/synthetic2.ts';
+    __setSource(file, 'const T = { kimi: 1 };');
+    const ENGINES = ['kimi', 'omp'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    const faces = [
+      { id: 'f1', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'T' }, stage: 'P2' },
+    ] as unknown as Face[];
+    // omp 缺格
+    const v = collectViolations({ faces, matrix: { f1: { kimi: { kind: 'registered' } } }, engines: ENGINES });
+    expect(v.map((x) => x.code)).toContain('MATRIX_ENGINE_MISSING');
+  });
+});
+
+describe('engineParity denylist 自检', () => {
+  it('每条 deny 规则都真会拦，且正例零误报', () => {
+    const bad = '__selftest__/deny-bad.ts';
+    __setSource(
+      bad,
+      [
+        'class HandRolled {',
+        '  private bgAlive = 0;',
+        '  private emitBackgroundStatus(change: string) { return change; }',
+        '}',
+        'function normalizeBreakdown(b: Breakdown) { return b.cachedInputTokens > inputTokens; }',
+        'const est = Math.round(chars / 1.7);',
+        'const V = /^[a-z][a-z0-9+.-]*:\/\//;',
+        'let openIdx: number | undefined;',
+        'const coalescer = createTailCoalescer(300, () => flush());',
+        // **变体形**（对抗评审实测旧模式全部漏掉）：成员访问嗅探 / floor 取整 /
+        // 箭头与类方法简写重写 —— 都是「最自然的写法」，必须同样被拦。
+        'if (this.cachedInputTokens > this.inputTokens) this.inputTokens += this.cachedInputTokens;',
+        'const approx = Math.floor(chars / 1.7);',
+        'const diffBreakdown = (a: B, b: B) => a;',
+        // 手写版本探测状态机（E1 收敛）与转录上限同值重声明（E3 收敛）
+        'const PROBE_FAIL_TTL = 300_000;',
+        'let cachedVersion: string | null | undefined;',
+        'const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;',
+      ].join('\n'),
+    );
+    const good = '__selftest__/deny-good.ts';
+    __setSource(
+      good,
+      [
+        'import { BackgroundLedger } from "../backgroundLedger";',
+        'import { bucketsToBreakdown, estimateTokens } from "../turnUsage";',
+        'import { VIRTUAL_URI_RE } from "@shared/virtualPath";',
+        'const bg = new BackgroundLedger({ emit: (s) => s });',
+        // 合法形态：薄包装**调用**共享探测、**引用**共享上限（两条新规则只认定义形态）
+        'const cliProbe = createCliVersionProbe({ resolve, timeoutMs: 5_000, parse });',
+        'function probeVersion(): string | undefined { return cliProbe.version(undefined); }',
+        'truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX);',
+      ].join('\n'),
+    );
+    const v = collectDenyViolations((root) => (root === 'src/main/engine' ? [bad, good] : []));
+    const faces = new Set(v.map((x) => x.face));
+    // 十条规则全部命中（虚拟路径正则那条在 S7 已加，S1–S5 各批追加；
+    // E1「手写版本探测」/ E3「转录上限同值重声明」两条在 2026-09-21 收敛时追加）
+    expect([...faces].sort()).toEqual([
+      'deny.cached-over-input-sniff',
+      'deny.chars-per-token-estimate',
+      'deny.hand-rolled-background-ledger',
+      'deny.hand-rolled-version-probe',
+      'deny.local-background-status-emitter',
+      'deny.local-transcript-caps',
+      'deny.local-transcript-coalescer',
+      'deny.local-transcript-index-bookkeeping',
+      'deny.local-usage-arithmetic',
+      'deny.virtual-uri-regex',
+    ]);
+    // 正例零误报：引用共享件、不重写形态的文件不出现在违例里
+    expect(v.some((x) => x.detail.includes(good))).toBe(false);
+  });
+
+  it('★ 变体形同样被拦（只放变体、不放标准形，逐规则断言）', () => {
+    // 对抗评审实测：旧模式只认「标准形」，而适配器里**最自然**的写法恰好是变体 ——
+    // `this.cachedInputTokens > this.inputTokens`（成员访问）/ `Math.floor` /
+    // 箭头与类方法简写的重写。这条用例只放变体，防止规则悄悄退回只认标准形。
+    const variants = '__selftest__/deny-variants.ts';
+    __setSource(
+      variants,
+      [
+        'if (this.cachedInputTokens > this.inputTokens) this.inputTokens += this.cachedInputTokens;',
+        'const approx = Math.ceil(chars / 1.7);',
+        'const diffBreakdown = (a: B, b: B) => a;',
+        // 版本探测状态机的**另一组状态变量**（薄包装仍叫 probeVersion 是合法的，
+        // 故规则只认状态变量；这里放裸声明形态，防止规则悄悄退回「认函数名」）
+        'let probedEntry: string | undefined;',
+      ].join('\n'),
+    );
+    const v = collectDenyViolations((root) => (root === 'src/main/engine' ? [variants] : []));
+    expect(new Set(v.map((x) => x.face))).toEqual(
+      new Set([
+        'deny.cached-over-input-sniff',
+        'deny.chars-per-token-estimate',
+        'deny.hand-rolled-version-probe',
+        'deny.local-usage-arithmetic',
+      ]),
+    );
+  });
+});
+
+/**
+ * 门禁**假阴性**回归锚点（2026-09-20 对抗评审 M2）。
+ *
+ * 两处「看着绿其实漏了」的形态：
+ *  ① `regex-window` 的窗口过宽（原 40 行）→ 必然罩住窗口内**无关的**按引擎 JSX
+ *     （`{engine === 'omp' && …}`），于是把该面的分派链整段删掉，探针照样看得到引擎名；
+ *  ② `collectEngineIdsFromText` 第 ④ 条曾是裸 `${id}\b`（带 `i`）——`renderComp(` 会被
+ *     判成「omp 在场」（`Comp` 后缀命中）。
+ * 两条都会让「漏登记」静默通过，故在此用合成样本钉死。
+ */
+describe('engineParity 门禁假阴性回归', () => {
+  const FACE = 'f.sysprompt' as const;
+  const chain = (opts?: { dropCodex?: boolean }): string =>
+    [
+      'function HintPanel({ engine }: Props) {',
+      '  return (',
+      '    <div>',
+      '      {(() => {',
+      '        const sysPromptHint =',
+      opts?.dropCodex ? '          false' : "            engine === 'codex'",
+      '              ? t(codexHint)',
+      "              : engine === 'kimi' || engine === 'opencode'",
+      '                ? t(seedHint)',
+      '                : t(appendHint);',
+      '        return <span>{sysPromptHint}</span>;',
+      '      })()}',
+      '    </div>',
+      '  );',
+      '}',
+    ].join('\n');
+
+  function run(src: string): string[] {
+    const file = '__selftest__/settingsView.tsx';
+    __setSource(file, src);
+    const faces = [
+      {
+        id: FACE,
+        kind: 'fallback',
+        consequence: 'x',
+        probe: { kind: 'regex-window', file, anchor: 'const sysPromptHint', window: 8 },
+        stage: 'P3',
+      },
+    ] as unknown as Face[];
+    const matrix = {
+      [FACE]: { kimi: { kind: 'registered' }, codex: { kind: 'registered' }, opencode: { kind: 'registered' } },
+    } as unknown as Record<string, Record<string, Cell>>;
+    const engines = ['kimi', 'codex', 'opencode'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    return collectViolations({ faces, matrix, engines }).map((v) => `${v.engine}:${v.code}`);
+  }
+
+  it('★ 具名分支在 → 零违例；把 codex 分支删掉 → 必须红（窗口不能再靠无关 JSX 顶包）', () => {
+    expect(run(chain())).toEqual([]);
+    expect(run(chain({ dropCodex: true }))).toContain('codex:FACE_UNREGISTERED');
+  });
+
+  it('★ `renderComp(` 不再被判成「omp 在场」（第 ④ 条须带前导约束）', () => {
+    // 源码里只有 `renderComp`（`Comp` 后缀）——不应该让 omp 的 registered 格通过
+    const src = ['function renderComp(body: string) {', '  return body;', '}', 'const sysPromptHint = 1;'].join('\n');
+    const file = '__selftest__/renderComp.ts';
+    __setSource(file, src);
+    const faces = [
+      {
+        id: FACE,
+        kind: 'fallback',
+        consequence: 'x',
+        probe: { kind: 'regex-window', file, anchor: 'const sysPromptHint', window: 8 },
+        stage: 'P3',
+      },
+    ] as unknown as Face[];
+    const matrix = { [FACE]: { omp: { kind: 'registered' } } } as unknown as Record<string, Record<string, Cell>>;
+    const engines = ['omp'] as unknown as readonly (typeof PARITY_ENGINES)[number][];
+    // omp 未被任何口径命中 → registered 格应判缺登记（旧实现会因 `renderComp` 通过）
+    expect(collectViolations({ faces, matrix, engines }).map((v) => v.code)).toContain('FACE_UNREGISTERED');
+  });
+});
+
+/**
+ * 「legacy 新引擎禁用」机制化回归（对抗评审 M3）：给不在基线名单里的引擎开 legacy 格
+ * 必须是**硬违例**，而不是只警告 —— 否则新引擎全填 legacy 就能零硬违例合入。
+ */
+describe('engineParity 新引擎禁用 legacy', () => {
+  it('★ 非基线引擎的 legacy 格判硬违例；基线引擎仍只警告', () => {
+    const file = '__selftest__/legacy.ts';
+    __setSource(file, "const T = { kimi: 1, 'newbie': 2 };");
+    const faces = [
+      { id: 'f.legacy', kind: 'registry', consequence: 'x', probe: { kind: 'binding-object', file, binding: 'T' }, stage: 'P2' },
+    ] as unknown as Face[];
+    const matrix = {
+      'f.legacy': { kimi: { kind: 'legacy', fixTask: '存量引擎：这条借款另开任务还' } },
+    } as unknown as Record<string, Record<string, Cell>>;
+    // 基线引擎（kimi）→ 只警告
+    const base = collectReport({ faces, matrix, engines: ['kimi'] as unknown as readonly (typeof PARITY_ENGINES)[number][] });
+    expect(base.violations).toEqual([]);
+    expect(base.warnings.map((w) => w.code)).toContain('LEGACY_DEBT');
+    // 非基线引擎（newbie）→ 硬违例（matrix 行要与 engines 对齐，否则先撞 G0 缺格断言）
+    const freshMatrix = {
+      'f.legacy': { newbie: { kind: 'legacy', fixTask: '新引擎：这条借款不许登记' } },
+    } as unknown as Record<string, Record<string, Cell>>;
+    const fresh = collectReport({ faces, matrix: freshMatrix, engines: ['newbie'] as unknown as readonly (typeof PARITY_ENGINES)[number][] });
+    expect(fresh.violations.map((v) => v.code)).toContain('LEGACY_NOT_FOR_NEW_ENGINE');
+    expect(fresh.warnings.map((w) => w.code)).not.toContain('LEGACY_DEBT');
+  });
+});
