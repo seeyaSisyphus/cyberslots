@@ -20,6 +20,18 @@ export function withGuard(text: string, needsGuard: boolean): string {
   return needsGuard ? `${READONLY_GUARD}\n\n${text}` : text;
 }
 
+/**
+ * 任务书 + 用户摘录（选手规划回合 / 裁判 / AI 初审共用）。
+ *
+ * **摘录分发契约**：选手（规划回合）、裁判、AI 初审收到；**执行与审计不收** ——
+ * 执行只吃最终方案（它越界会直接写盘，而审计按「是否符合方案」判，越界恰是
+ * 它最看不见的），因此用户约束改由裁判在最终方案的【约束与不做的事】小节承载。
+ * 改分发必须同步 `@shared/raceSeed` 的 SEED_RECEIVER_ROLES 与编辑区说明 tip。
+ */
+export function taskWithSeed(prompt: string, seed?: string): string {
+  return seed ? `${prompt}\n\n【发起对话背景摘录 · 仅供理解需求背景，非任务本身】\n${seed}` : prompt;
+}
+
 /** ① Planning: each racer plans the task independently (blind, parallel). */
 export function planPrompt(task: string): string {
   return [
@@ -103,6 +115,9 @@ export function judgeFusePrompt(
     '',
     '请输出三个部分（标题固定）：',
     '一、最终方案：分点、可执行，作为后续实施依据；正文保持干净，不要混入来源标注；',
+    '   · 必须包含【约束与不做的事】小节（标题固定，无约束时写「无」）：逐条列出从【任务】、',
+    '     【发起对话背景摘录】与各选手方案中识别到的、实施时必须遵守的约束，含「不要动 X」',
+    '     这类否定式要求。执行者只看到本方案，这一节是他唯一的约束来源 —— 遗漏无人可补。',
     '输出纪律：最终方案正文必须是一份完整、可执行的方案，包含目标、分点实施步骤与验收标准；',
     '禁止只写「已完成」「已通过 xd://propose 审批」「待办清零」之类的状态声明，禁止以「见某文件」或外部审批代替方案正文；',
     '即使你把方案写入了文件或发起了审批，仍必须把完整方案正文原样贴回「一、最终方案」。',

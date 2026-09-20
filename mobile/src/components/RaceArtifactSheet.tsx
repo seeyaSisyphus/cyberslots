@@ -10,6 +10,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
 import { MobileMdLink, type OpenLocalFile } from './MobileMdLink';
 
+import { repairStrayFence } from '@shared/mdFence';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
@@ -132,7 +133,7 @@ export default function RaceArtifactSheet({
                     a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
                   }}
                 >
-                  {text}
+                  {repairStrayFence(text)}
                 </ReactMarkdown>
               </div>
             </MdFenceScope>

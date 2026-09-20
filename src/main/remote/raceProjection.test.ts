@@ -174,16 +174,26 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(r.roleViews.preJudge?.activity).toContain('正在对比方案');
   });
 
-  it('buildRaceContextSeed：用户/助手正文拼接 + 尾部 8000 截断', () => {
+  it('buildRaceContextSeed：仅用户原话按条目序列化（助手正文不进，超限按条目截断）', () => {
     const seed = buildRaceContextSeed([
       msg({ kind: 'user', id: 'u1', turnId: 1, text: '任务是什么', createdAt: 1 }),
       msg({ kind: 'text', id: 'a1', turnId: 1, text: '我来做', streaming: false, createdAt: 2 }),
       msg({ kind: 'thinking', id: 't1', turnId: 1, text: '略过思考', streaming: false, createdAt: 3 }),
+      msg({ kind: 'user', id: 'u2', turnId: 1, text: '不要动 X 模块', createdAt: 4 }),
     ]);
-    expect(seed).toContain('用户: 任务是什么');
-    expect(seed).toContain('助手: 我来做');
+    expect(seed).toContain('【我此前的历次要求（按时间顺序）】');
+    expect(seed).toContain('1. 任务是什么');
+    expect(seed).toContain('2. 不要动 X 模块');
+    expect(seed).not.toContain('我来做');
     expect(seed).not.toContain('略过思考');
-    const long = buildRaceContextSeed([msg({ kind: 'text', id: 'a2', turnId: 1, text: 'x'.repeat(9000), streaming: false, createdAt: 1 })]);
-    expect(long.length).toBeLessThanOrEqual(8000 + '…（更早内容已截断）\n'.length);
+
+    // 超限：按条目边界截断（绝不尾部截断丢掉早期约束）。
+    const long = buildRaceContextSeed([
+      msg({ kind: 'user', id: 'u3', turnId: 1, text: 'y'.repeat(9000), createdAt: 1 }),
+      msg({ kind: 'user', id: 'u4', turnId: 1, text: 'z'.repeat(9000), createdAt: 2 }),
+    ]);
+    expect(long).toContain('y'.repeat(100));
+    expect(long).not.toContain('z'.repeat(100));
+    expect(long).toContain('已省略');
   });
 });

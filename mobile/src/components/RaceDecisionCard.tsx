@@ -13,6 +13,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
 import { MobileMdLink } from './MobileMdLink';
 
+import { repairStrayFence } from '@shared/mdFence';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
@@ -385,7 +386,7 @@ export default function RaceDecisionCard({
                     a: (props) => <MobileMdLink {...props} />,
                   }}
                 >
-                  {planText}
+                  {repairStrayFence(planText)}
                 </ReactMarkdown>
               </div>
             </MdFenceScope>

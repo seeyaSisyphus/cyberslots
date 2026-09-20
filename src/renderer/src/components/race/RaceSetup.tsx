@@ -16,15 +16,24 @@ import { RaceHorse } from '../RaceHorse';
 import { TREE_NODE_MIME } from '../workspace/FileTree';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 
-import type { EngineId, UnifiedMessage } from '@shared/types';
+import type { EngineId } from '@shared/types';
 import type { RaceAdoptStrategy, RacePreJudgeMode, RaceRole, RaceRoleConfigs } from '@shared/race';
 import { RACER_ROLES, RACE_ROLES } from '@shared/race';
+import {
+  buildSeedItems,
+  classifySeedText,
+  defaultSeedChecked,
+  seedReceiverRoles,
+  serializeContextSeed,
+  type RaceSeedItem,
+} from '@shared/raceSeed';
 import { adoptStrategyLabel, raceRoleKey, useT } from '../../i18n';
 import { useChatStore, type DraftAttachment } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS, useEngineOrder } from '../EngineIcon';
 import { Tip } from '../Tip';
 import { effortLabel } from '@shared/format';
+import ContextSeedEditor from './ContextSeedEditor';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -47,18 +56,11 @@ const DEFAULT_ROLES: Record<RaceRole, RoleDraft> = {
   preJudge: { engine: 'codex', modelId: '', effort: '' },
 };
 
-/** 宿主对话的压缩摘录（用户/助手正文，尾部截断），作选手背景资料。 */
-function buildContextSeed(messages: UnifiedMessage[] | undefined): string {
-  if (!messages?.length) return '';
-  const lines: string[] = [];
-  for (const m of messages) {
-    if (m.kind === 'user') lines.push(`用户: ${m.text}`);
-    else if (m.kind === 'text') lines.push(`助手: ${m.text}`);
-  }
-  let t = lines.join('\n\n');
-  if (t.length > 8000) t = `…（更早内容已截断）\n${t.slice(-8000)}`;
-  return t;
-}
+/**
+ * 摘录（contextSeed）不再在此拼装：条目分类/序列化的唯一真源是
+ * `@shared/raceSeed`（双端共用），本组件只负责持状态与交互。
+ * 只收用户原话 —— 助手正文不进（锚定会吃掉赛马的独立竞速价值）。
+ */
 
 export default function RaceSetup(): JSX.Element | null {
   const t = useT();
@@ -75,6 +77,11 @@ export default function RaceSetup(): JSX.Element | null {
   const [roles, setRoles] = useState<Record<RaceRole, RoleDraft>>(DEFAULT_ROLES);
   const [includeC, setIncludeC] = useState(false);
   const [withContext, setWithContext] = useState(true);
+  // 摘录条目（宿主对话里的用户提问）：勾选/编辑后发令时序列化注入。
+  const [seedItems, setSeedItems] = useState<RaceSeedItem[]>([]);
+  // 用户手动碰过的条目（勾选或编辑）：任务书变化时不再自动翻转其勾选态。
+  const seedTouched = useRef<Set<string>>(new Set());
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
   const [preJudgeMode, setPreJudgeMode] = useState<RacePreJudgeMode>('off');
   const [designateStrategy, setDesignateStrategy] = useState<RaceAdoptStrategy | undefined>(undefined);
   const [designateComment, setDesignateComment] = useState('');
@@ -101,10 +108,15 @@ export default function RaceSetup(): JSX.Element | null {
     if (!open) return;
     setIncludeC(raceDefaults?.enableRacerC ?? false);
     setPreJudgeMode(raceDefaults?.defaultPreJudgeMode ?? 'off');
+    // 摘录携带开关与手机端同口径：每场新任务默认携带（不沿用上一场的选择）。
+    setWithContext(true);
     setDesignateStrategy(raceDefaults?.defaultDesignateStrategy);
     setDesignateComment('');
     // 每场赛马任务不同 —— 重开面板时清空上一场的附件草稿。
     setAttachments([]);
+    // 摘录条目每次打开重建（宿主对话可能已推进），手动痕迹一并清空。
+    seedTouched.current = new Set();
+    setSeedItems(buildSeedItems(parentMessages ?? [], prompt));
     const rs = raceDefaults?.roles ?? {};
     setRoles(() => {
       const next = { ...DEFAULT_ROLES };
@@ -134,12 +146,31 @@ export default function RaceSetup(): JSX.Element | null {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, snap, ocCatalog, dshCatalog]);
 
+  // 任务书变化 → 重算条目分类与默认勾选态（用户手动碰过的条目保持不动，
+  // 否则「与任务重复」的标记会停在上一次任务书的旧状态）。
+  useEffect(() => {
+    if (!open) return;
+    setSeedItems((prev) => {
+      let changed = false;
+      const next = prev.map((it) => {
+        const kind = classifySeedText(it.text, prompt);
+        const touched = seedTouched.current.has(it.id);
+        const checked = touched ? it.checked : defaultSeedChecked(kind);
+        if (kind === it.kind && checked === it.checked) return it;
+        changed = true;
+        return { ...it, kind, checked };
+      });
+      return changed ? next : prev;
+    });
+  }, [open, prompt]);
+
   useEscClose(open, closeSetup);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
 
   if (!mounted) return null;
   const cwd = activeMeta?.chatMode === 'work' ? activeMeta.cwd : '';
-  const hasHistory = !!parentMessages?.some((m) => m.kind === 'user' || m.kind === 'text');
+  // 用户此前没有提问 → 不展示摘录选项（没有可带的东西）。
+  const hasUserMessages = !!parentMessages?.some((m) => m.kind === 'user');
   // A/B 必选；C 可选（行内开关控制是否参赛）。
   const visibleRoles = RACE_ROLES.filter((r) => r !== 'racerC' || includeC);
 
@@ -156,6 +187,24 @@ export default function RaceSetup(): JSX.Element | null {
       const effort = cur.effort && opts.includes(cur.effort) ? cur.effort : maxEffort(opts);
       return { ...prev, [role]: { ...cur, modelId, effort } };
     });
+
+  // ---------------------------------------------------- 摘录条目交互
+  const toggleSeedItem = (id: string): void => {
+    seedTouched.current.add(id);
+    setSeedItems((prev) => prev.map((it) => (it.id === id ? { ...it, checked: !it.checked } : it)));
+  };
+
+  /** 编辑只改摘录条目，绝不回写宿主对话的原消息。 */
+  const editSeedItem = (id: string, text: string): void => {
+    seedTouched.current.add(id);
+    setSeedItems((prev) => prev.map((it) => (it.id === id ? { ...it, text } : it)));
+  };
+
+  /** 全选/全不选视为手动决定：标记全部条目，防后续任务书变化翻回默认态。 */
+  const toggleAllSeedItems = (checked: boolean): void => {
+    seedTouched.current = new Set(seedItems.map((it) => it.id));
+    setSeedItems((prev) => prev.map((it) => ({ ...it, checked })));
+  };
 
   const addAttachments = (items: DraftAttachment[]): void =>
     setAttachments((prev) => {
@@ -232,7 +281,8 @@ export default function RaceSetup(): JSX.Element | null {
       if (preJudgeMode === 'suggest' || preJudgeMode === 'auto') {
         cfg.preJudge = { engine: roles.preJudge.engine, modelId: roles.preJudge.modelId.trim(), effort: roles.preJudge.effort || undefined };
       }
-      const seed = withContext && hasHistory ? buildContextSeed(parentMessages) : '';
+      // 摘录 = 用户勾选并编辑后的条目（空 → undefined，后端不会拼出空标题）。
+      const seed = withContext ? serializeContextSeed(seedItems, lang) : '';
       const paths = attachments.map((a) => a.path);
       await startRace(text, cwd, cfg, activeMeta?.id, seed || undefined, preJudgeMode, preJudgeMode === 'designate' ? designateStrategy : undefined, preJudgeMode === 'designate' ? designateComment || undefined : undefined, paths.length ? paths : undefined);
       setPrompt('');
@@ -378,11 +428,20 @@ export default function RaceSetup(): JSX.Element | null {
           {t('raceEnableRacerC')}
         </label>
 
-        {hasHistory && (
-          <label className="mt-2 flex cursor-pointer select-none items-center gap-2 text-[12px] text-ink-soft">
-            <input type="checkbox" checked={withContext} onChange={(e) => setWithContext(e.target.checked)} />
-            {t('raceWithContext')}
-          </label>
+        {hasUserMessages && seedItems.length > 0 && (
+          <ContextSeedEditor
+            items={seedItems}
+            enabled={withContext}
+            recipients={seedReceiverRoles({
+              racerC: includeC,
+              preJudge: preJudgeMode === 'suggest' || preJudgeMode === 'auto',
+            })}
+            lang={lang}
+            onToggleEnabled={setWithContext}
+            onToggle={toggleSeedItem}
+            onEdit={editSeedItem}
+            onToggleAll={toggleAllSeedItems}
+          />
         )}
 
         {/* 工作目录 */}

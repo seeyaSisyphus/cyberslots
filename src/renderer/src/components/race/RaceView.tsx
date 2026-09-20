@@ -4,7 +4,7 @@
  * 收敛后角色会话仍是普通 session，可在侧栏继续使用（毕业机制）。
  */
 
-import { ArrowLeft, CircleAlert, Maximize2, OctagonX, X } from 'lucide-react';
+import { ArrowLeft, CircleAlert, ListChecks, Maximize2, OctagonX, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useEffect, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
@@ -31,6 +31,12 @@ import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
 import { useEscClose } from '../../hooks/useEscClose';
+
+/** 摘录条目数（按 `N. ` 编号行计），用于只读回看按钮的计数。 */
+function seedLineCount(seed: string): number {
+  const numbered = seed.split('\n').filter((line) => /^\d+\.\s/.test(line)).length;
+  return numbered || Math.max(1, seed.split('\n').length - 1);
+}
 
 function roleSubtitle(t: ReturnType<typeof useT>, race: RaceGroup, role: RacerRole | 'builder' | 'auditor'): string {
   const cfg = race.roles[role];
@@ -85,6 +91,8 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
   const resumeRace = useRaceStore((s) => s.resumeRace);
   const openTune = useRaceStore((s) => s.openTune);
   const dismissError = useRaceStore((s) => s.dismissError);
+  // 摘录回看（只读）：本场发令时确认过的用户要求，赛后仍可复现前提。
+  const [seedOpen, setSeedOpen] = useState(false);
 
   // Esc = 顶栏「返回」：回赛马宿主对话（与按钮同一路径）。
   const goBack = (): void => {
@@ -154,6 +162,17 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
         <span className="rounded-full border border-line bg-accent-soft px-3 py-1 text-[11px] text-accent">
           {t(raceStageKey(stage, hasRacerC))}
         </span>
+        {race.contextSeed && (
+          <Tip content={t('raceSeedReadbackHint')} side="bottom">
+            <button
+              onClick={() => setSeedOpen((v) => !v)}
+              className="flex shrink-0 items-center gap-1.5 rounded-full border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+            >
+              <ListChecks size={12} />
+              {t('raceSeedReadback', { n: seedLineCount(race.contextSeed) })}
+            </button>
+          </Tip>
+        )}
         {stage !== 'done' && (
           <Tip content={cancellingRace ? t('stopping') : t('raceCancelTitle')} side="bottom">
             <button
@@ -166,6 +185,16 @@ export default function RaceView({ raceId }: { raceId: string }): JSX.Element {
           </Tip>
         )}
       </div>
+
+      {/* 摘录回看（只读）：发令后不可改，赛后复现"当初带了什么"的唯一入口 */}
+      {seedOpen && race.contextSeed && (
+        <div className="shrink-0 border-b border-line bg-bg-panel/50 px-5 py-2">
+          <div className="mb-1 text-[11px] text-ink-faint">{t('raceSeedReadbackTitle')}</div>
+          <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[11.5px] leading-relaxed text-ink-soft">
+            {race.contextSeed}
+          </pre>
+        </div>
+      )}
 
       <RaceCircuit stage={stage} repairRound={race.repairRound} viewing={shown} hasRacerC={hasRacerC} onPick={setViewStage} />
 
@@ -442,8 +471,9 @@ export function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running
           </div>
           <button
             title={t('raceZoomClose')}
+            aria-label={t('raceZoomClose')}
             onClick={onClose}
-            className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={16} />
           </button>

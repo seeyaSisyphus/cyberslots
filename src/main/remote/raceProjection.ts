@@ -7,6 +7,7 @@
 
 import type { RaceGroup, RaceRole, RaceStage } from '@shared/race';
 import { RACE_ROLES, raceAwaitingDecision } from '@shared/race';
+import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
 import type { UnifiedMessage } from '@shared/types';
 
@@ -113,17 +114,21 @@ function roleView(g: RaceGroup, role: RaceRole, sessions: SessionManager): Remot
   };
 }
 
-/** 手机发令时自动生成宿主上下文摘录（与桌面 RaceSetup.buildContextSeed 同口径）。 */
+/**
+ * 服务端兜底摘录（**仅**老客户端不传 contextSeed 时使用）。
+ *
+ * 新客户端（桌面发令面板 / 手机 RaceFireSheet）一律自己生成：摘录内容用户
+ * 可见可编辑，见 `@shared/raceSeed`。此处按同一口径兜底 —— 只取用户原话
+ * （助手正文不进：它是宿主 agent 的方案，会锚定选手），按条目序列化并带
+ * 长度上限，不再做旧的「尾部 8000 字截断」（那会把早期的用户约束切掉、
+ * 只留最近的助手论述，正好取反）。
+ *
+ * 如实标注两处刻意的不一致：标题恒 zh（引擎侧提示词同为 zh 口径）、
+ * 不做「与任务书重复」分类（此处没有任务书可比，重复条目被多带而非漏带）。
+ */
 export function buildRaceContextSeed(messages: readonly UnifiedMessage[]): string {
   if (!messages.length) return '';
-  const lines: string[] = [];
-  for (const m of messages) {
-    if (m.kind === 'user') lines.push(`用户: ${m.text}`);
-    else if (m.kind === 'text') lines.push(`助手: ${m.text}`);
-  }
-  let t = lines.join('\n\n');
-  if (t.length > 8000) t = `…（更早内容已截断）\n${t.slice(-8000)}`;
-  return t;
+  return serializeContextSeed(buildSeedItems(messages, ''), 'zh');
 }
 export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): RemoteRaceGroup {
   const roles: RemoteRaceGroup['roles'] = {};

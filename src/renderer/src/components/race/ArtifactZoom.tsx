@@ -9,6 +9,7 @@ import { useEffect } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
+import { repairStrayFence } from '@shared/mdFence';
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
 import MdLink from '../MdLink';
@@ -41,22 +42,24 @@ export default function ArtifactZoom({
           <span className="min-w-0 flex-1 truncate text-sm font-semibold text-ink">{title}</span>
           <button
             title={t('raceDownloadMd')}
+            aria-label={t('raceDownloadMd')}
             onClick={() => downloadMarkdown(title, text)}
-            className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <Download size={14} />
           </button>
           <button
             title={t('raceZoomClose')}
+            aria-label={t('raceZoomClose')}
             onClick={onClose}
-            className="rounded-md p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={16} />
           </button>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{text}</ReactMarkdown>
+            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(text)}</ReactMarkdown>
           </div>
         </div>
       </div>

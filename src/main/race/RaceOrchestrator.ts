@@ -48,6 +48,7 @@ import {
   rebuttalPrompt,
   repairPrompt,
   roleSessionTitle,
+  taskWithSeed,
   withGuard,
 } from './racePrompts';
 import { L } from '../i18n';
@@ -197,7 +198,7 @@ export class RaceOrchestrator {
       judgeId,
       withGuard(
         judgeFusePrompt(
-          g.prompt,
+          taskWithSeed(g.prompt, g.contextSeed),
           this.racersOf(g).map((r) => ({
             label: this.racerLetter(r),
             plan: art[this.planKeyOf(r)] ?? '',
@@ -721,11 +722,9 @@ export class RaceOrchestrator {
         .map((o) => ({ label: this.racerLetter(o), plan: art[this.planKeyOf(o)] ?? '' }));
       return withGuard(rebuttalPrompt(own, opponents), this.needsGuard(role, cfg));
     }
-    // 从对话中发起时可携带父对话摘录 —— 仅作背景资料注入规划回合。
-    const task = g.contextSeed
-      ? `${g.prompt}\n\n【发起对话背景摘录 · 仅供理解需求背景，非任务本身】\n${g.contextSeed}`
-      : g.prompt;
-    return withGuard(planPrompt(task), this.needsGuard(role, cfg));
+    // 从对话中发起时可携带用户摘录 —— 仅作背景资料注入规划回合。
+    // 分发面（选手/裁判/初审收，执行与审计不收）见 taskWithSeed 的契约说明。
+    return withGuard(planPrompt(taskWithSeed(g.prompt, g.contextSeed)), this.needsGuard(role, cfg));
   }
 
   /** ✂ 剔除选手（标记式，不删数据）：仅三人及以上在场且裁判选
@@ -897,7 +896,7 @@ export class RaceOrchestrator {
         g,
         sessionId,
         withGuard(
-          preJudgePrompt(g.prompt, racers, (g.eliminated ?? []).map((r) => this.racerLetter(r))),
+          preJudgePrompt(taskWithSeed(g.prompt, g.contextSeed), racers, (g.eliminated ?? []).map((r) => this.racerLetter(r))),
           this.needsGuard('preJudge', cfg),
         ),
         cfg,

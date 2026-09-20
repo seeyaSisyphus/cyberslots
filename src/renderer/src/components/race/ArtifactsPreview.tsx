@@ -10,6 +10,7 @@ import { useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
+import { repairStrayFence } from '@shared/mdFence';
 import type { RaceGroup, RacerRole } from '@shared/race';
 import { raceRoleKey, useT } from '../../i18n';
 import { downloadMarkdown } from '../../planDoc';
@@ -136,7 +137,7 @@ function RacerArtifact({
           <div className={`overflow-y-auto px-3.5 py-2.5 ${fill ? 'min-h-0 flex-1' : 'max-h-[44vh]'}`}>
             {plan ? (
               <div className="md-body text-[12.5px]">
-                <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{plan}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(plan)}</ReactMarkdown>
               </div>
             ) : (
               <div className="py-4 text-center text-[12px] text-ink-faint">{t('raceNotYet')}</div>
@@ -171,7 +172,7 @@ function RacerArtifact({
           <div className={`overflow-y-auto border-t border-line px-3.5 py-2.5 ${fill ? 'min-h-0 flex-1' : 'max-h-[36vh]'}`}>
             {rebuttal ? (
               <div className="md-body text-[12.5px]">
-                <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{rebuttal}</ReactMarkdown>
+                <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(rebuttal)}</ReactMarkdown>
               </div>
             ) : (
               <div className="py-4 text-center text-[12px] text-ink-faint">{t('raceNotYet')}</div>

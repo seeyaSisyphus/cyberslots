@@ -1,10 +1,11 @@
 /**
  * racePrompts 纯函数单测：审计问题解析（必须修复小节提取，防表格/标题
- * 挤掉真实条目）与最终方案完整性门槛（防「状态声明/占位符」交付）。
+ * 挤掉真实条目）、最终方案完整性门槛（防「状态声明/占位符」交付），以及
+ * 摘录分发（taskWithSeed 拼接口径 + 裁判的【约束与不做的事】承载）。
  */
 import { describe, expect, it } from 'vitest';
 
-import { finalPlanProblems, judgePlanFixPrompt, parseAuditVerdict } from './racePrompts';
+import { finalPlanProblems, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithSeed } from './racePrompts';
 
 describe('parseAuditVerdict', () => {
   it('只提取「必须修复的问题」小节内的条目，忽略表格与标题', () => {
@@ -143,5 +144,36 @@ describe('finalPlanProblems', () => {
     const prompt = judgePlanFixPrompt('已完成。', ['最终方案过短（4 字）']);
     expect(prompt).toContain('最终方案过短（4 字）');
     expect(prompt).toContain('禁止只写状态声明');
+  });
+});
+
+describe('taskWithSeed', () => {
+  it('无摘录时原样返回任务书', () => {
+    expect(taskWithSeed('把 X 改成 Y')).toBe('把 X 改成 Y');
+    expect(taskWithSeed('把 X 改成 Y', '')).toBe('把 X 改成 Y');
+  });
+
+  it('有摘录时任务书在前、摘录带「非任务本身」框注在后', () => {
+    const out = taskWithSeed('把 X 改成 Y', '【我此前的历次要求（按时间顺序）】\n1. 不要动 Z');
+    expect(out.startsWith('把 X 改成 Y')).toBe(true);
+    expect(out).toContain('【发起对话背景摘录 · 仅供理解需求背景，非任务本身】');
+    expect(out).toContain('1. 不要动 Z');
+  });
+});
+
+describe('judgeFusePrompt —— 约束承载', () => {
+  const plan = (label: string) => ({ label, plan: `${label} 的方案正文`, rebuttal: `${label} 的反驳` });
+
+  it('要求裁判在最终方案内产出【约束与不做的事】小节（执行者唯一约束来源）', () => {
+    const prompt = judgeFusePrompt('把 X 改成 Y', [plan('A'), plan('B')], 'adoptA');
+    expect(prompt).toContain('【约束与不做的事】');
+    expect(prompt).toContain('执行者只看到本方案');
+    expect(prompt).toContain('无约束时写「无」');
+  });
+
+  it('摘录随任务书进入裁判输入（裁判已吃到用户要求）', () => {
+    const task = taskWithSeed('把 X 改成 Y', '【我此前的历次要求（按时间顺序）】\n1. 不要动 Z');
+    const prompt = judgeFusePrompt(task, [plan('A'), plan('B')], 'preferA');
+    expect(prompt).toContain('1. 不要动 Z');
   });
 });
