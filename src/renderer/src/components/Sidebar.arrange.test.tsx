@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// ?? jsdom?Sidebar ?????chatStore ? logger.ts ??????? window?
+// jsdom 环境：Sidebar 依赖 chatStore 与 logger.ts（两者都需要 window）。
 
 import { describe, expect, it } from 'vitest';
 
@@ -53,7 +53,7 @@ describe('arrange - three-level branch tree', () => {
   });
 
   it('re-anchors a branch under its nearest visible ancestor when its parent is archived', () => {
-    // B ?????????????? allSessions ??? C ?? A ??depth 1?
+    // B 的父级被归档（不可见）→ 重新锚到最近的可见祖先（期望值见下方断言）。
     const all = [A, B, C];
     const rows = arrange([A, C], all);
     expect(rows.map((r) => r.meta.id)).toEqual(['A', 'C']);
@@ -75,7 +75,7 @@ describe('arrange - three-level branch tree', () => {
   });
 
   it('falls back to root when the whole ancestor chain is invisible', () => {
-    const all = [A, B, C]; // A?B ???
+    const all = [A, B, C]; // A→B→C 三代链，全部不可见
     const rows = arrange([C], all);
     expect(ids(rows)).toEqual([['C', 0]]);
   });

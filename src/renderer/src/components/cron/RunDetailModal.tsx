@@ -158,7 +158,11 @@ export function RunDetailModal({
                 </button>
               </span>
             )}
-            <button onClick={onClose} className="shrink-0 rounded-lg p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+            <button
+              onClick={onClose}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+              aria-label={t('close')}
+            >
               <X size={16} />
             </button>
           </div>

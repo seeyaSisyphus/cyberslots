@@ -7,6 +7,24 @@
 import type { EngineId, UnifiedMessage } from '@shared/types';
 
 /**
+ * 逐引擎**显式表态**：该引擎的计划是否只能靠正文流提升才有卡片。
+ *
+ * 为什么是显式全量表而不是排除式黑名单：黑名单的缺省分支是 `true`，新引擎接入时
+ * 会**静默**获得「正文流提升成计划卡」的行为（把普通回复误判成计划卡）。
+ * 改成 `Record<EngineId, boolean>` 后，新引擎必须在此登记，否则编译报错。
+ */
+const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
+  kimi: false,
+  claude: false,
+  opencode: false,
+  omp: false,
+  codex: false,
+  // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
+  antigravity: true,
+  dsh: true,
+};
+
+/**
  * 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
  *
  * 逐引擎核查过上游源码：kimi / claude / opencode / omp / codex 的 plan
@@ -15,17 +33,17 @@ import type { EngineId, UnifiedMessage } from '@shared/types';
  * 「Plan」同屏；实测 codex：回合中间的 388 字符诊断文本被提升成计划卡）。
  *  - kimi：计划写计划文件，ExitPlanMode 经 plan_review 审批呈现（agent-core-v2）；
  *  - claude：计划写 ~/.claude/plans/*.md，ExitPlanMode 模型入参不带计划，
- *    宿主侧注入 input.plan → 本端投 plan.update；
+ *    宿主侧注入 input.plan → 本端投 plan.document；
  *  - opencode：计划写 .opencode/plans/*.md，plan_exit 空参审批只引用文件路径；
  *  - omp：计划写 local://*-plan.md，xd://propose 提交（仅 slug），审批不携计划；
  *  - codex（2026-09 起接入原生协作 Plan 模式）：turn/start 下发
  *    collaborationMode: { mode: "plan" }，模型经 <proposed_plan> 产出专属
  *    Plan item，适配层投 plan.document 落卡 —— 无 <proposed_plan> 的普通
  *    正文一律保持普通回复。
- * antigravity 冻结，未核查，保持原行为。
  */
 export function planStreamsAsText(engine: EngineId | undefined): boolean {
-  return engine !== 'kimi' && engine !== 'claude' && engine !== 'opencode' && engine !== 'omp' && engine !== 'codex';
+  // 未知引擎（类型外的脏值）保守取 true —— 与旧实现的缺省同口径。
+  return engine ? (PLAN_STREAMS_AS_TEXT[engine] ?? true) : true;
 }
 
 export function extractPlanTitle(text: string): string | undefined {

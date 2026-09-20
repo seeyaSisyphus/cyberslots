@@ -106,6 +106,10 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
           isNew={isNew}
           roles={roles}
           engine={engine}
+          // 尾支 `['inherit']` 是**不可达兜底**：本卡只由 SettingsView 对
+          // claude/opencode/codex/omp 渲染（kimi 走 KimiSubagentCard，dsh/agy 无此卡），
+          // 故它不会被别的引擎走到。新引擎若接入本卡，**必须显式具名**加一支 ——
+          // 落尾支等于「只给跟随主模型」（门禁的 fallback.settingsSubagents 面盯这条）。
           modelOptions={engine === 'claude' ? ['inherit', ...CLAUDE_SUBAGENT_MODEL_SLUGS, ...(claudeLabels.custom ? ['custom'] : [])] : engine === 'opencode' ? ['inherit', ...(ocCatalog?.models ?? []).map((m) => m.slug)] : engine === 'codex' ? ['inherit', ...(codexCatalog ?? []).map((m) => m.slug)] : engine === 'omp' ? ['inherit', ...(ompCatalog?.models ?? []).map((m) => m.slug)] : ['inherit']}
           onClose={() => setEditing(null)}
           onSave={(role) => {

@@ -7,6 +7,8 @@
 import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
+import { translate, type MsgKey } from '../i18n';
+import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 
 import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
@@ -889,10 +891,36 @@ const persistLastRun = new Map<string, number>();
  *  update_goal 工具再写收尾总结），公告推迟到 turn.ended 再插，才不会
  *  插队在最终输出之前。 */
 const pendingGoalDone = new Map<string, UnifiedMessage>();
+/** 后台任务完成公告的合并窗口（sessionId → 待播报条目）：一轮里 N 条后台任务
+ *  几乎同时收尾时，逐条插流会把会话流刷成一片小字（实测一轮 4 条各占 2-3 行，
+ *  且标题是命令原文）。窗口内累计、到点合并成一条。
+ *  计时器必须与 persistTimers 同处一份清理清单（deleteSession / beforeunload），
+ *  否则窗口期删会话会经 mutateUi + hydrateSession 复活 ghost 消息文件。 */
+const bgNoticeBuffers = new Map<string, { names: string[]; count: number; timer: ReturnType<typeof setTimeout> }>();
+/** 合并窗口时长：够把同一轮的后台任务收尾归拢到一起，又不至于让公告滞后到
+ *  用户已经看到接续回合的输出。 */
+const BG_NOTICE_WINDOW_MS = 1200;
 /** 用户主动点过停止的会话 — 下一个 turn.ended 不再自动派发排队消息/
  *  自动压缩（引擎的 stopReason 不统一：opencode 中止后仍报 end_turn，
  *  只看 stopReason 挡不住「点了停止任务还在跑」）。 */
 const stopRequested = new Set<string>();
+
+/**
+ * 用户停止闩锁（sessionId）：**持久**记忆「这个会话刚被用户中止过」。
+ *
+ * 与 `stopRequested` 的区别是关键：后者在 turn.ended 里被 `delete` **消费掉**
+ * （一次性），因此 turn.ended 之后的任何自动派发路径都已失忆 —— 实测缺陷：
+ * 用户在「有排队消息」时点中止，排队的那条仍被自动发了出去。`queueDispatch`
+ * 有 9 个调用点（turn.ended / session.dispatching 结束 / background timeout /
+ * 重试链 / 回退补发 …），逐个补判据必漏，故改为在 `dispatchNextQueued` **单点**
+ * 设闸。
+ *
+ * 置位：`cancelSession`（本进程用户停止）与 turn.ended 的 `userStopped` 盖章
+ * （覆盖手机端 RPC 中止 —— 它不进本进程 stopRequested 账本）。
+ * 解除：新回合起跑（turn.started）或用户再次主动发送 —— 与既有语义
+ * 「排队消息保留在队列里，由用户自行删除或**下次回合后再续发**」一致。
+ */
+const userStopLatch = new Set<string>();
 /** 停止后引擎长时间不确认收尾的看门狗（sessionId → timer）：超时恢复按钮并提示，
  *  防止 notify 型 cancel 返回后用户连点，也防止引擎彻底卡死时按钮永久锁死。 */
 const cancelWatchdogs = new Map<string, ReturnType<typeof setTimeout>>();
@@ -1728,6 +1756,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
     // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
     window.addEventListener('beforeunload', () => {
+      // 先兑现挂起的后台任务公告合并窗口 —— 它不在 persistTimers 里，不先插入
+      // 消息并起落盘计时器，flushAllPersist（调用时才快照键集）就覆盖不到，
+      // 整批公告会随窗口关闭静默丢失（相对逐条插流是回归）。
+      flushAllBgNotices();
       flushAllPersist(get);
       flushOutboxPersist(get);
     });
@@ -2792,6 +2824,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 用户主动发新消息 = 解除「停止」态 — 消账，免得回合已结束后
     // 才点的停止残留标记，误伤下个正常回合的队列派发。
     stopRequested.delete(sessionId);
+    // 用户主动发新消息同样解除停止闩锁（与 turn.started 双保险：队列驱动的补发
+    // 不经过本函数，靠 turn.started 解除）。
+    userStopLatch.delete(sessionId);
     // 任何经渲染层的新发送都视为用户/队列接管：清掉重试终态（含 exhausted）。
     set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
     const typedText = text;
@@ -3075,6 +3110,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 先记账再发请求：中断落地时（turn.ended）据此按「用户停止」收尾。
     if (get().cancelling[sessionId]) return;
     stopRequested.add(sessionId);
+    userStopLatch.add(sessionId);
     set((s) => ({ cancelling: { ...s.cancelling, [sessionId]: true } }));
     let failed = false;
     try {
@@ -3723,6 +3759,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     const pt = persistTimers.get(id);
     if (pt) clearTimeout(pt);
     persistTimers.delete(id);
+    // 后台任务公告的合并窗口计时器同样必须先摘：窗口到点会经 mutateUi +
+    // hydrateSession 写回已删除的会话（与上方 persistTimer 同一类 ghost file）。
+    const bn = bgNoticeBuffers.get(id);
+    if (bn) clearTimeout(bn.timer);
+    bgNoticeBuffers.delete(id);
     manualModelPicks.delete(id);
     await window.cyberslots.sessionDelete(id, opts).catch(async (err) => {
       // worktree 防御兜底：脏工作区未走预检直删被主进程拦下 → 当作 dirty 处理，
@@ -3932,16 +3973,50 @@ type GetFn = () => ChatState;
 
 /** 向指定会话插一条系统公告并持久化（赛马发起/收尾等跨模块回流用，
  *  与 Goal 完成公告同模式）。 */
-export function announceSystem(sessionId: string, text: string): void {
+export function announceSystem(sessionId: string, text: string, notice?: BgDoneNotice): void {
   const set: SetFn = (fn) => useChatStore.setState(fn);
   mutateUi(set, sessionId, (ui) => ({
     ...ui,
     messages: [
       ...ui.messages,
-      { kind: 'system', id: crypto.randomUUID(), turnId: -1, text, createdAt: Date.now() },
+      { kind: 'system', id: crypto.randomUUID(), turnId: -1, text, createdAt: Date.now(), ...(notice ? { notice } : {}) },
     ],
   }));
   schedulePersist(useChatStore.getState, sessionId);
+}
+
+/** 把一次后台任务完成收进合并窗口（同轮多条到点合成一条公告）。 */
+function queueBgNotice(sessionId: string, name?: string): void {
+  const prev = bgNoticeBuffers.get(sessionId);
+  if (prev) clearTimeout(prev.timer);
+  const names = [...(prev?.names ?? []), ...(name ? [name] : [])];
+  const count = (prev?.count ?? 0) + 1;
+  const timer = setTimeout(() => flushBgNotice(sessionId), BG_NOTICE_WINDOW_MS);
+  bgNoticeBuffers.set(sessionId, { names, count, timer });
+}
+
+/** 兑现合并窗口：按条数与有无任务名选文案，插一条系统公告（带结构化 notice，
+ *  供各端按自己的 locale 重渲染）。 */
+function flushBgNotice(sessionId: string): void {
+  const buf = bgNoticeBuffers.get(sessionId);
+  if (!buf) return;
+  clearTimeout(buf.timer);
+  bgNoticeBuffers.delete(sessionId);
+  // 会话已被删除 → 整条丢弃：mutateUi 会为未知 id 重建空 ui，schedulePersist
+  // 见未水合还会触发 hydrateSession —— 正是 deleteSession 注释里防的 ghost 文件。
+  if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
+  const lang = useChatStore.getState().settings?.language ?? 'zh';
+  const render = bgNoticeRender(buf, bgNoticeSeparator(lang));
+  announceSystem(sessionId, translate(render.key as MsgKey, render.params), {
+    type: 'bgDone',
+    names: buf.names.slice(0, BG_NOTICE_MAX_NAMES),
+    count: buf.count,
+  });
+}
+
+/** 退出/刷新前兑现所有挂起的合并窗口（否则窗口内的公告会整批丢失）。 */
+function flushAllBgNotices(): void {
+  for (const sessionId of [...bgNoticeBuffers.keys()]) flushBgNotice(sessionId);
 }
 
 /** 清除会话的「正在停止」态并撤掉看门狗（turn.ended / 状态回落 / 超时共用）。 */
@@ -4541,6 +4616,8 @@ function markTurnErrorRecovered(set: SetFn, get: GetFn, sessionId: string, turnI
 export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
+  // 新回合起跑 = 用户停止闩锁的解除点（「排队消息下次回合后再续发」）。
+  if (event.type === 'turn.started') userStopLatch.delete(sessionId);
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
   if (get().ui[sessionId]?.hydrated) touchHistory(sessionId);
   switch (event.type) {
@@ -4642,20 +4719,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       if (event.change === 'terminated') {
         const status = get().sessions.find((m) => m.id === sessionId)?.status;
         if (status === 'running' || status === 'starting') {
-          const lang = get().settings?.language ?? 'zh';
-          // 引擎给了任务名就带上（后台任务由适配器登记 title，见 background.status）
-          // —— 公告不再是一条无名的「后台任务已完成」。
-          const name = event.title?.trim();
-          announceSystem(
-            sessionId,
-            lang === 'zh'
-              ? name
-                ? `后台任务已完成：${name}，结果将在本轮结束后自动接续。`
-                : '后台任务已完成，结果将在本轮结束后自动接续。'
-              : name
-                ? `Background task finished: ${name}; its result will continue in a follow-up turn.`
-                : 'Background task finished; its result will continue in a follow-up turn.',
-          );
+          // 进合并窗口而不是立刻插流：同轮多条后台任务几乎同时收尾，逐条插会把
+          // 会话流刷成一片小字。任务名由适配器登记（见 background.status 的 title：
+          // 引擎人写 description 优先，命令原文只作截断回退）。
+          queueBgNotice(sessionId, event.title?.trim() || undefined);
         }
       }
       return;
@@ -5112,6 +5179,9 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
         event.userStopped === true ||
         event.stopReason === 'cancelled' ||
         event.stopReason === 'interrupted';
+      // 置闩锁（跨 turn.ended 存活）：本回合之后到达的自动派发路径一律扣留，
+      // 直到新回合起跑或用户再次发送。turn.ended 内的早退只覆盖本事件。
+      if (userStopped) userStopLatch.add(sessionId);
       // 引擎自发回合结束：仍活跃的 goal 续跑不派发队列、不触自动压缩（引擎
       // 紧接着自起下一轮）；backgroundKind 有值（compact / goal-idle）= 引擎
       // 不会再自起 —— 期间排队的消息照常补发，否则滞留到下个回合（且用户再发
@@ -5469,6 +5539,12 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
   const queue = [...(get().queues[sessionId] ?? [])];
   const idx = queue.findIndex((q) => !q.steering);
   if (idx < 0) return;
+  // 用户停止闩锁：本会话刚被用户中止过 → 不自动派发排队消息（保留在队列里，
+  // 由用户自行删除、或在下一个回合起跑后再续发）。设在**单点**是刻意的 ——
+  // 队列派发有 9 个调用点（turn.ended / session.dispatching 结束 / background
+  // timeout / 重试链 / 回退补发 / 归档还原 …），逐个补判据必漏；实测缺陷正是
+  // 「点中止后排队消息仍被自动发出」，而其中一个调用点根本不看 userStopped。
+  if (userStopLatch.has(sessionId)) return;
   const nextMeta = get().sessions.find((m) => m.id === sessionId);
   // 已归档会话只读：普通用户排队消息保持原样不派发（不重试），还原归档时
   // archiveSession 会重新触发 dispatchNextQueued；cron/auto 自动化来源仍可运行。
@@ -5951,10 +6027,10 @@ export function foldMessage(
         if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
           const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
           if (stamp?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
-          // 后台子代理豁免（content.background，跨引擎通用标记）：子代理跨
-          // 回合在引擎侧后台运行，真实终态由引擎后续事件驱动（omp 逐 agent
-          // 回执 / kimi KAP / codex 子线程 / claude task_notification 等）——
-          // 此处按「派发即完成」收敛会把仍在跑的子卡误标 Done。
+          // 后台任务豁免（content.background，跨引擎通用标记）：**子代理与后台命令
+          // 卡**都跨回合在引擎侧后台运行，真实终态由引擎后续事件驱动（omp 逐 agent
+          // 回执 / kimi KAP / codex 子线程 / claude task_notification 等）—— 此处按
+          // 「派发即完成」收敛会把仍在跑的卡误标 Done。
           if (m.content?.background) return m;
           // claude 异步子代理卡已由适配器打 background 标记，在上方先行豁免。
           if (isTaskLikeToolCall(m)) {

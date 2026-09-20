@@ -150,6 +150,10 @@ export const zh = {
   slotRemoved: "已从本会话移除 {name}",
   slotActiveChanged: "已切换 active 到 {name}",
   slotAdded: "已添加 {name}",
+  contextCompacted: "已压缩上下文",
+  contextAutoCompacted: "已自动压缩上下文",
+  compacting: "正在压缩上下文…",
+  tokensSaved: "释放",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -299,4 +303,8 @@ export const en: Record<keyof typeof zh, string> = {
   slotRemoved: "Removed {name} from this conversation",
   slotActiveChanged: "Active switched to {name}",
   slotAdded: "Added {name}",
+  contextCompacted: "Context compacted",
+  contextAutoCompacted: "Context auto-compacted",
+  compacting: "Compacting context…",
+  tokensSaved: "Saved",
 };

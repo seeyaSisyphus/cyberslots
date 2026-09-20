@@ -11,19 +11,37 @@
 
 import { ShieldAlert } from 'lucide-react';
 
+import type { EngineId } from '@shared/types';
 import { useT, type MsgKey } from '../i18n';
 import { useTrustStore } from '../store/trustStore';
 import DialogFrame from './DialogFrame';
 import { ENGINE_LABELS } from './EngineIcon';
+
+/**
+ * 引擎 → 「信任后果」文案键的**显式全量表**。
+ *
+ * 原实现是动态拼 `` `trustConsequence${Engine}` `` 再 `as MsgKey` 断言 ——
+ * 断言绕过了类型检查，于是漏键的引擎会静默渲染成空文案（antigravity / dsh
+ * 曾长期如此）。改成 `Record<EngineId, MsgKey>` 后，新增引擎漏登记即编译报错。
+ * 注：antigravity 在 `trustService.isTrusted` 里是 `exempt`（永远不到这里），
+ * 但表仍需给它一条，文案如实说明其豁免。
+ */
+const TRUST_CONSEQUENCE_KEY: Record<EngineId, MsgKey> = {
+  kimi: 'trustConsequenceKimi',
+  codex: 'trustConsequenceCodex',
+  claude: 'trustConsequenceClaude',
+  opencode: 'trustConsequenceOpencode',
+  omp: 'trustConsequenceOmp',
+  dsh: 'trustConsequenceDsh',
+  antigravity: 'trustConsequenceAntigravity',
+};
 
 export default function TrustDialog(): JSX.Element | null {
   const t = useT();
   const pending = useTrustStore((s) => s.pendingTrust);
   const confirmTrust = useTrustStore((s) => s.confirmTrust);
   const cancelTrust = useTrustStore((s) => s.cancelTrust);
-  const consequenceKey = pending
-    ? (`trustConsequence${pending.engine.charAt(0).toUpperCase()}${pending.engine.slice(1)}` as MsgKey)
-    : null;
+  const consequenceKey = pending ? TRUST_CONSEQUENCE_KEY[pending.engine] : null;
 
   return (
     <DialogFrame

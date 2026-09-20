@@ -486,7 +486,13 @@ export default function HtmlPreviewZoom({
               <Download size={13} />
             </button>
           )}
-          <button type="button" className={iconBtn} title={t('close')} aria-label={t('close')} onClick={onClose}>
+          <button
+            type="button"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+            title={t('close')}
+            aria-label={t('close')}
+            onClick={onClose}
+          >
             <X size={14} />
           </button>
         </div>

@@ -1204,9 +1204,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
                     className={`rounded-full border px-2.5 py-0.5 text-[11.5px] transition ${
                       support === 'supported'
                         ? 'cursor-default border-line text-ink-soft'
-                        : support === 'kimi-acp-only'
-                          ? 'border-amber-500/40 text-amber-600 hover:bg-bg-hover dark:text-amber-400'
-                          : 'border-line text-ink-faint opacity-60 hover:bg-bg-hover'
+                        : 'border-line text-ink-faint opacity-60 hover:bg-bg-hover'
                     }`}
                   >
                     {ENGINE_LABELS[id]}
@@ -1216,7 +1214,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             </div>
             {explain && (
               <div className="mt-2 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-                {ENGINE_LABELS[explain]}：{t(MCP_TOOL_SUPPORT[explain] === 'kimi-acp-only' ? 'mcpToolKimiAcp' : 'mcpToolUnsupported')}
+                {ENGINE_LABELS[explain]}：{t('mcpToolUnsupported')}
               </div>
             )}
           </div>
@@ -2552,7 +2550,7 @@ function DataDirCard(): JSX.Element {
                   </span>
                   {/* 迁移进行中不可关闭 —— 关窗不中止主进程复制，半途而废毫无收益 */}
                   {!migrating && (
-                    <button onClick={closeModal} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+                    <button onClick={closeModal} aria-label={t('close')} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95">
                       <X size={16} />
                     </button>
                   )}
@@ -3068,6 +3066,24 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
 /** 每引擎新会话默认（模型 + 思考深度）— 只影响新建会话：
  *  新会话优先用这里设置的配置，未设置的字段回落引擎自身配置默认；
  *  历史对话不经过创建路径，继续使用会话里已选过的配置。 */
+/**
+ * 「系统提示词注入方式」说明的 i18n key —— **与主进程真注入面逐引擎对齐**
+ * （真源 `src/main/engine/systemPromptSeed.ts` 的 `CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`）：
+ *   · codex 走 developer 消息（`-c developer_instructions`）；
+ *   · claude / omp 真追加 `--append-system-prompt`；
+ *   · kimi / opencode / **dsh** 无真注入面 → 随首条用户消息（contextSeed）。
+ *
+ * 尾支（`engineSystemPromptAppend` = 「真追加」）**只对确有此面的引擎成立**：dsh 曾落到
+ * 尾支 → 设置页对它声称「会真注入」，而 dsh 实际走 contextSeed（等于撒谎）。
+ * 导出本函数以便单测钉住逐引擎取值（门禁的 `fallback.settingsViewSysPrompt` 面
+ * 只能核「源码里提到了谁」，核不了「落到哪一支」）。
+ */
+export function sysPromptHintKey(engine: EngineId): MsgKey {
+  if (engine === 'codex') return 'engineSystemPromptCodex';
+  if (engine === 'kimi' || engine === 'opencode' || engine === 'dsh') return 'engineSystemPromptContextSeed';
+  return 'engineSystemPromptAppend';
+}
+
 function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | null {
   const t = useT();
   const settings = useChatStore((s) => s.settings);
@@ -3093,14 +3109,9 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
     const v = def.systemPrompt ?? '';
     setSysPromptDraft((cur) => (cur === v ? cur : v));
   }, [def.systemPrompt]);
-  // 每引擎系统提示词注入方式说明（与主进程注入面保持一致）：
-  // claude/omp 真追加；codex 走 developer 消息；kimi/opencode 无真注入面 → 首条消息降级。
-  const sysPromptHint =
-    engine === 'codex'
-      ? t('engineSystemPromptCodex')
-      : engine === 'kimi' || engine === 'opencode'
-        ? t('engineSystemPromptContextSeed')
-        : t('engineSystemPromptAppend');
+  // 每引擎系统提示词注入方式说明（与主进程注入面保持一致）—— 键的选取见
+  // `sysPromptHintKey`（导出以便单测钉住，见同目录的 .engineCopy 用例）。
+  const sysPromptHint = t(sysPromptHintKey(engine));
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
       <div className="mb-1 flex items-center gap-2">

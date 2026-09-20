@@ -388,8 +388,6 @@ export const zh = {
   visionKeyMissing: "标注 * 的字段必须填写（Base URL 与模型名，不写死任何厂商）；API Key 可留空回退环境变量 VISION_API_KEY。未填全时开启后视觉转写会失败。",
   mcpEnginesLabel: "可挂载的引擎",
   mcpToolUnsupported: "没有会话级 MCP 注入面，browser/computer 挂不上（引擎自身配置里的 MCP 不受影响）",
-  mcpToolKimiAcp: "仅 ACP 通道可挂载；会话默认走 KAP（无注入面），通道启动时定终身",
-  mcpToolKimiKapHint: "本会话 kimi 走 KAP 通道，暂无 MCP 注入面，browser/computer use 工具不可用（已降级）。关闭设置里的 kimiPreferKap 走 ACP 通道可使用。",
   mcpToolUnsupportedHint: "本会话引擎（{engine}）无 MCP 注入面，browser/computer use 工具不可用（已降级）。换 claude / codex / kimi / omp 会话可使用这些工具。",
   extDroppedWarn: "{n} 条非法注册表条目已跳过，详见日志",
   extNewSession: "新会话生效",
@@ -477,6 +475,8 @@ export const zh = {
   trustConsequenceClaude: "本程序的 headless 会话不受信任门控；确认后同步 ~/.claude.json，交互式 claude 也不再询问。",
   trustConsequenceOpencode: "opencode 没有信任机制：项目插件与 MCP server 会自动执行，此门禁由本程序提供。",
   trustConsequenceOmp: "omp 没有信任机制：项目配置（可含免审批开关）、扩展、hooks 与 MCP server 会自动加载，此门禁由本程序提供。",
+  trustConsequenceDsh: "dsh 没有信任机制：会话固定走 minimal preset，宿主动态权限目录与配置变更不被消费；确认后仅写本程序信任记录，无引擎原生传播。",
+  trustConsequenceAntigravity: "antigravity 不经过本门禁（无 cwd 门控：其会话以自动放行模式运行）。",
   workspaceTrustSection: "工作区信任",
   workspaceAutoTrustLabel: "自动信任打开的目录",
   workspaceAutoTrustHint: "开启后不再弹确认框：打开项目/工作区时静默写入信任记录，并同步引擎原生状态（kimi/codex/claude）",
@@ -686,6 +686,10 @@ export const zh = {
   settingEffectPermKimi: "已同步到引擎会话：后续审批按新档处理。",
   settingEffectPermOmp: "审批档切换会取消当前回合并重启引擎续接，随后按新档执行。",
   settingEffectPermAgy: "此引擎无运行时审批，切换将在下次提问生效。",
+  // dsh：`setMode` 是**热切权限预设**（commands/execute 发 `/permission <preset>`），
+  // 不重启、不取消回合；切到 auto/yolo 时挂起的审批卡会被自动放行一次
+  //（`DshAdapter.setMode`）。此前它落到 default 分支，显示的是 **codex** 的文案。
+  settingEffectPermDsh: "已热切权限预设：后续审批按新档处理；切到 auto/yolo 时挂起的审批卡会自动放行一次。",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -1073,8 +1077,6 @@ export const en: Record<keyof typeof zh, string> = {
   visionKeyMissing: "Fields marked with * must be filled in (Base URL and model name; no vendor is hard-coded). API key may stay empty to fall back to env VISION_API_KEY. Transcription will fail if any of these fields is missing.",
   mcpEnginesLabel: "Attachable engines",
   mcpToolUnsupported: "No per-session MCP injection surface — browser/computer tools cannot attach (MCP servers from its own config keep working)",
-  mcpToolKimiAcp: "Attachable on the ACP channel only; sessions default to KAP (no injection surface) and the channel is fixed once started",
-  mcpToolKimiKapHint: "This session runs kimi over the KAP channel, which has no MCP injection surface yet — browser/computer use tools are unavailable (degraded). Turn off kimiPreferKap in Settings to use the ACP channel.",
   mcpToolUnsupportedHint: "This session’s engine ({engine}) has no MCP injection surface — browser/computer use tools are unavailable (degraded). Use a claude / codex / kimi / omp session for these tools.",
   extDroppedWarn: "{n} invalid registry entries skipped; see logs for details",
   extNewSession: "Takes effect in new sessions",
@@ -1162,6 +1164,8 @@ export const en: Record<keyof typeof zh, string> = {
   trustConsequenceClaude: "Headless sessions here are not gated; confirming also updates ~/.claude.json so interactive claude stops asking.",
   trustConsequenceOpencode: "opencode has no trust mechanism: project plugins and MCP servers auto-execute — this gate is provided by CyberSlots.",
   trustConsequenceOmp: "omp has no trust mechanism: project config (may disable approvals), extensions, hooks and MCP servers auto-load — this gate is provided by CyberSlots.",
+  trustConsequenceDsh: "dsh has no trust mechanism: sessions always use the minimal preset and the host's dynamic permission catalog / config changes are ignored; confirming only records trust here, with no engine-native propagation.",
+  trustConsequenceAntigravity: "antigravity is exempt from this gate (no cwd gating: its sessions run in auto-approve mode).",
   workspaceTrustSection: "Workspace trust",
   workspaceAutoTrustLabel: "Auto-trust opened folders",
   workspaceAutoTrustHint: "When enabled, no confirmation dialog: opening a project/workspace silently records trust and syncs engine-native state (kimi/codex/claude)",
@@ -1371,4 +1375,5 @@ export const en: Record<keyof typeof zh, string> = {
   settingEffectPermKimi: "Synced to the engine session - subsequent approvals use the new level.",
   settingEffectPermOmp: "Approval switch cancels the current turn and restarts the engine to resume; the new level applies afterwards.",
   settingEffectPermAgy: "This engine has no runtime approval - the switch takes effect on your next message.",
+  settingEffectPermDsh: "Permission preset hot-switched - later approvals follow the new level; switching to auto/yolo auto-approves pending cards once.",
 };

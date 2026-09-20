@@ -219,7 +219,7 @@ export function FolderBrowserModal({
           <Tip content="关闭">
             <button
               onClick={onClose}
-              className="rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+              className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
               aria-label="关闭"
             >
               <X size={16} />

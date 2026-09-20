@@ -1207,7 +1207,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           {/* 无 MCP 注入面的引擎点击浏览器/电脑控制 → 瞬态提示（2.6s 自动消失）*/}
           {toolBlocked && meta && (
             <div className="mx-3 mb-1 rounded-md bg-warn/10 px-2.5 py-1 text-[11px] text-warn">
-              {ENGINE_LABELS[meta.engine]} · {t(toolBlocked === 'kimi-acp-only' ? 'mcpToolKimiAcp' : 'mcpToolUnsupported')}
+              {ENGINE_LABELS[meta.engine]} · {t('mcpToolUnsupported')}
             </div>
           )}
 
@@ -3476,19 +3476,13 @@ export function AddMenu({
   const computerUse = useChatStore((s) => s.settings?.computerUse ?? false);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   // browser/computer 的引擎支持矩阵（每会话 MCP 注入面，MCP_TOOL_SUPPORT）：
-  // kimi 仅 ACP 通道支持；通道未定按不可用处理（默认 KAP 优先）；meta 瞬态缺失不置灰。
-  const toolSupport: McpToolSupport = !meta
-    ? 'supported'
-    : MCP_TOOL_SUPPORT[meta.engine] === 'kimi-acp-only' && meta.kimiChannel === 'acp'
-      ? 'supported'
-      : MCP_TOOL_SUPPORT[meta.engine];
-  // 无注入面：置灰 + 悬浮完整说明（kimi-KAP 指向 kimiPreferKap/ACP，其余给替代引擎清单）。
+  // kimi 走唯一的 KAP 通道（无注入面）；meta 瞬态缺失不置灰。
+  const toolSupport: McpToolSupport = !meta ? 'supported' : MCP_TOOL_SUPPORT[meta.engine];
+  // 无注入面：置灰 + 悬浮完整说明（给替代引擎清单）。
   const blocked = toolSupport !== 'supported';
   const blockedHint = !blocked
     ? undefined
-    : toolSupport === 'kimi-acp-only'
-      ? t('mcpToolKimiKapHint')
-      : t('mcpToolUnsupportedHint', { engine: ENGINE_LABELS[meta!.engine] });
+    : t('mcpToolUnsupportedHint', { engine: ENGINE_LABELS[meta!.engine] });
   const blockedCls = blocked ? ' opacity-45 cursor-not-allowed' : '';
   const item =
     'flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover';

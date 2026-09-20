@@ -1,0 +1,105 @@
+// @vitest-environment jsdom
+/**
+ * 设置生效提示的**按引擎文案**回归（2026-09-20 门禁借款清理带出）。
+ *
+ * 事故：`effectBodyKey` 的 switch 缺 `dsh` 分支 → 落到 default，显示的是 **codex** 的
+ * 权限文案（「已热同步线程策略…」）—— 用户以为改了别的引擎。门禁的
+ * `fallback.settingEffectToast` 面把它记成借款，本次补了 `settingEffectPermDsh`
+ * （文案按 `DshAdapter.setMode` 的真语义写：热切权限预设 + auto/yolo 自动放行挂起审批）。
+ *
+ * 本用例逐引擎钉住「权限项」的文案键，防再次落到别家分支。
+ */
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineId } from '@shared/types';
+import { useChatStore } from '../store/chatStore';
+import { zh } from '../i18n/domains/settings';
+import SettingEffectToast from './SettingEffectToast';
+import { sysPromptHintKey } from './SettingsView';
+
+let container: HTMLDivElement;
+let root: ReturnType<typeof createRoot>;
+
+beforeEach(() => {
+  container = document.createElement('div');
+  document.body.appendChild(container);
+  root = createRoot(container);
+  useChatStore.setState({ settings: { language: 'zh' } as never });
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  container.remove();
+  vi.restoreAllMocks();
+});
+
+/** 渲染一条「权限项」提示，返回可见文本。 */
+function renderPermissionToast(engine: EngineId): string {
+  useChatStore.setState({
+    settingEffectNotice: { id: Date.now(), engine, item: 'permission' } as never,
+  });
+  act(() => root.render(<SettingEffectToast />));
+  return container.textContent ?? '';
+}
+
+const NO_TERMS = ['停止', '中止', '中断', '解除', '等待', '已热同步线程策略'];
+
+describe('SettingEffectToast 按引擎文案', () => {
+  it('★ dsh 显示自己的文案，不再显示 codex 的（事故回归）', () => {
+    const text = renderPermissionToast('dsh');
+    expect(text).toContain(zh.settingEffectPermDsh);
+    expect(text).not.toContain(zh.settingEffectPermCodex);
+  });
+
+  it('七引擎各显其文案，且互不串台', () => {
+    const expected: Array<[EngineId, string]> = [
+      ['codex', zh.settingEffectPermCodex],
+      ['opencode', zh.settingEffectPermOpencode],
+      ['claude', zh.settingEffectPermClaude],
+      ['kimi', zh.settingEffectPermKimi],
+      ['omp', zh.settingEffectPermOmp],
+      ['antigravity', zh.settingEffectPermAgy],
+      ['dsh', zh.settingEffectPermDsh],
+    ];
+    for (const [engine, copy] of expected) {
+      const text = renderPermissionToast(engine);
+      expect(text, engine).toContain(copy);
+      for (const [other, otherCopy] of expected) {
+        if (other === engine) continue;
+        expect(text, `${engine} 不应显示 ${other} 的文案`).not.toContain(otherCopy);
+      }
+    }
+  });
+
+  it('新引擎接入必须具名：未知引擎落 default（显示 codex 文案）是**已知且被门禁盯着**的兜底', () => {
+    // 这条不是在认可兜底 —— 而是把它的存在显式化：门禁的 fallback.settingEffectToast
+    // 面要求新引擎在该 switch 里显式具名，落 default 会被判「静默套用别家语义」。
+    const text = renderPermissionToast('brand-new-engine' as EngineId);
+    expect(text).toContain(zh.settingEffectPermCodex);
+  });
+});
+
+/**
+ * 「系统提示词注入方式」说明的逐引擎取值（同一次借款清理带出）。
+ *
+ * dsh 曾落到尾支 `engineSystemPromptAppend`（「以追加方式注入引擎 system prompt」）——
+ * 而 dsh 是 **contextSeed-only**（在 `systemPromptSeed.CONTEXT_SEED_SYSTEM_PROMPT_ENGINES`
+ * 名单内），设置页等于对它撒谎。已改为显式具名 contextSeed 分支。
+ */
+describe('SettingsView 系统提示词说明的逐引擎取值', () => {
+  it('★ dsh 走 contextSeed 文案，不走「真追加」尾支', () => {
+    expect(sysPromptHintKey('dsh')).toBe('engineSystemPromptContextSeed');
+  });
+
+  it('与主进程真注入面逐引擎对齐（CONTEXT_SEED 名单内 → contextSeed；codex → developer；其余 → 真追加）', () => {
+    expect(sysPromptHintKey('codex')).toBe('engineSystemPromptCodex');
+    for (const e of ['kimi', 'opencode', 'dsh'] as const) {
+      expect(sysPromptHintKey(e), e).toBe('engineSystemPromptContextSeed');
+    }
+    for (const e of ['claude', 'omp'] as const) {
+      expect(sysPromptHintKey(e), e).toBe('engineSystemPromptAppend');
+    }
+  });
+});

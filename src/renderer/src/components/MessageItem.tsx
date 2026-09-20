@@ -5,13 +5,17 @@
  * and a per-answer stats footer (上行/缓存/下行/tts/用时/费用).
  */
 
-import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
+import { repairStrayFence } from '@shared/mdFence';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
-import { toolLabel } from '@shared/turnFold';
+import { isVirtualPath } from '@shared/virtualPath';
+import { agentMessageDetail, toolLabel } from '@shared/turnFold';
+import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
+import { CompactionCard } from './CompactionCard';
 import {
   Bot,
   Brain,
@@ -53,6 +57,8 @@ import type { PlanEntry, ToolCallContent, TurnUsageCost, UnifiedMessage, WebDebu
 import type { UndoPreview } from '@shared/ipc';
 import { normalizeTurnUsage } from '@shared/usageSummary';
 import { useChatStore } from '../store/chatStore';
+import { translate } from '../i18n';
+import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
 import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
 import { escapeHtml } from '@shared/text';
@@ -80,6 +86,16 @@ import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { changeStatCh, DiffStat } from './changeStats';
 import { changesCache } from './workspace/WorkspacePanel';
 
+/** 系统提示行文案：结构化公告（bgDone）按当前语言重渲染，其余走引擎侧净化。
+ *  非 hook 的 translate：本函数在 MessageItem 的渲染体内调用（与 i18n.ts 里
+ *  「event-time system announcements」同一口径）。 */
+function systemNoticeText(msg: Extract<UnifiedMessage, { kind: 'system' }>): string {
+  if (msg.notice?.type !== 'bgDone') return sanitizeGoalSystemMessage(msg.text);
+  const lang = useChatStore.getState().settings?.language ?? 'zh';
+  const r = bgNoticeRender(msg.notice, bgNoticeSeparator(lang));
+  return translate(r.key as MsgKey, r.params);
+}
+
 function MessageItem({
   msg,
   sessionId,
@@ -98,11 +114,17 @@ function MessageItem({
       if (msg.raceResult) return <RaceResultCard msg={msg} sessionId={sessionId} />;
       return <UserBubble msg={msg} sessionId={sessionId} />;
 
-    case 'text':
+    case 'text': {
       if (msg.planDoc) return <PlanDocCard msg={msg} sessionId={sessionId} />;
+      // 严格判定（isCompactionNotice）：只有**整条消息本身就是**压缩提示才收成卡片；
+      // 正文里提到「压缩上下文」四个字（说明文档、示意图）必须走正文 markdown 渲染。
+      if (isCompactionNotice(msg.text)) return <CompactionCard text={msg.text} />;
+      // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被
+      // 当成开栏把其后整篇正文吞进代码块（实测事故：ASCII 示意图 + 对比表格整体变灰块）。
+      const mdText = repairStrayFence(msg.text);
       return (
         <div className="md-body max-w-none">
-          <MdFenceScope text={msg.text} streaming={msg.streaming === true}>
+          <MdFenceScope text={mdText} streaming={msg.streaming === true}>
             <ReactMarkdown
               remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
               rehypePlugins={defaultRehypePlugins}
@@ -112,11 +134,12 @@ function MessageItem({
                 a: (props) => <MdLink {...props} sessionId={sessionId} />,
               }}
             >
-              {msg.text}
+              {mdText}
             </ReactMarkdown>
           </MdFenceScope>
         </div>
       );
+    }
 
     case 'thinking':
       return <ThinkingBlock text={msg.text} streaming={msg.streaming} createdAt={msg.createdAt} durationMs={msg.durationMs} />;
@@ -152,7 +175,10 @@ function MessageItem({
           </div>
         );
       // 安静的左对齐小字提示行（goal 完成公告等），不加高亮框不居中。
-      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{sanitizeGoalSystemMessage(msg.text)}</div>;
+      // 结构化公告（notice.type='bgDone'）：按**当前语言**重渲染 —— 落盘 text 是
+      // 合成那一刻的定型文案，语言切换后它会过期（手机端更是独立 locale，见
+      // @shared/bgNotice）。无 notice 的老记录回退 text。
+      return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{systemNoticeText(msg)}</div>;
 
     default:
       return null;
@@ -670,14 +696,26 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   }, [archived]);
   const [copied, setCopied] = useState(false);
   // 超长提问折叠（codex 同款）：默认限高约 10 行，确实溢出才显展开/收起。
+  // 三态：unknown = 尚未实测（按「会溢出」限高渲染，且不显展开钮）。初值必须就是
+  // 限高态：若先按全文撑开、等 effect 再收口，这条长提问被前插进 DOM 的那一帧会先
+  // 排成全文高度（动辄上千 px），下一帧才回缩 —— 离底时这一缩会把 scrollTop 顶过
+  // 新的 maxScroll，被钳到会话末尾（手机端实拍复现，见探针 probes/_mobile-scroll）。
   const [viewingSel, setViewingSel] = useState<ChatSelection | null>(null);
   const [textExpanded, setTextExpanded] = useState(false);
-  const [overflowing, setOverflowing] = useState(false);
+  const [textFit, setTextFit] = useState<'unknown' | 'overflow' | 'fit'>('unknown');
   const textRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = textRef.current;
-    if (el) setOverflowing(el.scrollHeight > USER_TEXT_CLAMP_PX + 2);
+    // 实测仍在 layout 期完成（paint 前）：长文首帧即终态；短文切到 fit 只是解除一个
+    // 本来就未生效的 maxHeight，零高度变化。
+    if (el) setTextFit(el.scrollHeight > USER_TEXT_CLAMP_PX + 2 ? 'overflow' : 'fit');
   }, [msg.text]);
+  const overflowing = textFit === 'overflow';
+  const clamped = textFit !== 'fit';
+  // 限高总高恒定：已实测溢出时正文让出按钮那一行（正文 229 + 按钮 26 = 未实测时的 255），
+  // 状态切换只改气泡内部排版、不改列表高度 —— 提交之后不产生高度变化（前插整段历史时
+  // 逐条累积会成为可见位移，手机端探针复现过同一现场）。
+  const clampPx = overflowing ? USER_TEXT_CLAMP_PX - USER_TEXT_CLAMP_BTN_PX : USER_TEXT_CLAMP_PX;
   // undefined = 预览加载中；null = 无快照；{files: []} = 无文件变更。
   const [preview, setPreview] = useState<UndoPreview | null | undefined>(undefined);
   // 赛马角色会话：提问由编排器发出，回退会截断角色历史/还原文件，
@@ -749,7 +787,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
             <div
               ref={textRef}
               className="overflow-hidden"
-              style={textExpanded || !overflowing ? undefined : { maxHeight: USER_TEXT_CLAMP_PX }}
+              style={textExpanded || !clamped ? undefined : { maxHeight: clampPx }}
             >
               {renderUserTextWithChips(msg.text, msg.attachments, msg.selections, sessionId, t, setViewingSel)}
             </div>
@@ -760,7 +798,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
           {overflowing && (
             <button
               onClick={() => setTextExpanded((v) => !v)}
-              className="mt-1 flex items-center gap-1 rounded-md text-[11.5px] text-ink-faint transition hover:text-ink"
+              className="mt-1 flex h-[22px] items-center gap-1 rounded-md text-[11.5px] text-ink-faint transition hover:text-ink"
             >
               {textExpanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
               {textExpanded ? t('collapse') : t('expand')}
@@ -816,6 +854,10 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
 
 /** 用户气泡折叠阈值：text-body 15px × 1.7 行高 × 约 10 行。 */
 const USER_TEXT_CLAMP_PX = 255;
+/** 展开/收起钮行占位（mt-1 4px + 按钮 h-[22px]）：限高态把它算进总高，
+ *  使「未实测 → 实测溢出」的状态切换对消息列表高度零影响。
+ *  前提：root 字号 16px（Tailwind 默认，本仓库未覆写）→ `mt-1` = 4px。 */
+const USER_TEXT_CLAMP_BTN_PX = 26;
 
 /** 回合结束统计行（取代分隔线）：↑上行（缓存比例） · ↓下行 · tts · 用时 · 费用。
  *  复制按钮是纯图标，在统计行行首常驻显示。
@@ -1046,6 +1088,9 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   const [copied, setCopied] = useState(false);
 
   const title = extractPlanTitle(msg.text) ?? t('planCardTitle');
+  // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被当成
+  // 开栏把其后整篇计划正文吞进代码块（同主对话正文口径）。
+  const planText = repairStrayFence(msg.text);
 
   const copy = (): void => {
     void navigator.clipboard.writeText(msg.text).then(() => {
@@ -1160,13 +1205,13 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         {/* md 内容预览 — 限高截断 + 底部渐隐 */}
         <div className="relative max-h-64 overflow-hidden px-4 pb-3 pt-1">
           <div className="md-body max-w-none">
-            <MdFenceScope text={msg.text} streaming={msg.streaming === true}>
+            <MdFenceScope text={planText} streaming={msg.streaming === true}>
               <ReactMarkdown
                 remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
                 rehypePlugins={defaultRehypePlugins}
                 components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
               >
-                {msg.text}
+                {planText}
               </ReactMarkdown>
             </MdFenceScope>
           </div>
@@ -1211,7 +1256,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="md-body max-w-none pr-1 text-[13px]">
-                <MdFenceScope text={msg.text} streaming={msg.streaming === true}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}>{msg.text}</ReactMarkdown></MdFenceScope>
+                <MdFenceScope text={planText} streaming={msg.streaming === true}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}>{planText}</ReactMarkdown></MdFenceScope>
               </div>
             </div>
           </div>
@@ -1429,7 +1474,7 @@ function QuestionRecord({ msg }: { msg: Extract<UnifiedMessage, { kind: 'ask_use
         </span>
       </div>
       <div className="space-y-1.5 px-3 py-2.5">
-        <div className="text-ui font-semibold leading-snug">{msg.question}</div>
+        <div className="text-ui font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
         {!answered ? (
           <div className="activity-text text-ui" data-text={t('awaitingAnswer')}>{t('awaitingAnswer')}</div>
         ) : msg.answeredNote ? (
@@ -1498,7 +1543,9 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
 /** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
-  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
+  if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
+    return <CompactionCard title={msg.title} status={msg.status} />;
+  }
   if (isTaskTool(msg)) return <TaskCard msg={msg} sessionId={sessionId} />;
   if (msg.toolKind === 'edit') return <EditCard msg={msg} sessionId={sessionId} />;
   if (msg.toolKind === 'execute') return <ShellCard msg={msg} />;
@@ -1527,7 +1574,10 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
   const failed = msg.status === 'failed';
   const { verb, object } = toolLabel(msg);
   const hasObject = !!object && object !== verb;
-  const detail = msg.content?.text;
+  // 代理间消息类（SendMessage / ListAgents）：结果是一行 JSON，展开区给人话化的
+  // 「做了什么 + 对谁做」（同源见 @shared/turnFold 的 agentMessageView）；其余工具
+  // 照常展示引擎原文。解析不出时 agentMessageDetail 返回 undefined → 回退原文。
+  const detail = agentMessageDetail(msg) ?? msg.content?.text;
   const matches = msg.content?.matches;
   return (
     <div className="text-ui">
@@ -2062,7 +2112,7 @@ function EditCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 内部 scheme（agent:// 等）不是磁盘文件，同主进程台账口径排除。
   const panelPath = msg.locations?.[0] ?? c?.diff?.path;
   const canOpenPanel =
-    !active && !proposed && msg.status === 'completed' && isWork && !!panelPath && !/^[a-z][a-z0-9+.-]*:\/\//i.test(panelPath);
+    !active && !proposed && msg.status === 'completed' && isWork && !!panelPath && !isVirtualPath(panelPath);
   const [letter, letterTone] =
     c?.changeKind === 'add' ? ['A', 'text-ok'] : c?.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
   const clickable = canOpenPanel || hasDetail;
@@ -2187,6 +2237,13 @@ function countLineDiff(oldText: string, newText: string): { adds: number; dels: 
 
 /** shell 命令条 — 单行框：命令文本 + 右侧 Running…/Ran/Exit N/Failed，
  *  点击展开输出（运行中实时追底）。也作为 Shell 组内明细行复用。 */
+/** 命令卡头部的微标签（Shadcn 风格的极简 chip，尺寸不抢状态标签）。 */
+function ShellChip({ children }: { children: ReactNode }): JSX.Element {
+  return (
+    <span className="shrink-0 rounded border border-line px-1 py-px text-[10px] leading-none text-ink-faint">{children}</span>
+  );
+}
+
 export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }> }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
@@ -2223,6 +2280,11 @@ export function ShellCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_
       >
         <TerminalSquare size={13} className="shrink-0 self-center text-ink-faint" />
         <span className="min-w-0 flex-1 truncate font-mono text-[12px] leading-[1.2] text-ink-soft">{msg.title}</span>
+        {/* 后台/派发回执微标签（与本卡 Ran/Exit N 同族的内联英文口径，不跟随界面语言）：
+            in background = 命令在引擎侧后台跑、真终态由引擎后续事件驱动；
+            dispatched   = 卡上这段文本是派发受理回执而非执行结果。 */}
+        {msg.content?.background && <ShellChip>in background</ShellChip>}
+        {msg.content?.receipt && <ShellChip>dispatched</ShellChip>}
         {label}
         {expandable &&
           (open ? (

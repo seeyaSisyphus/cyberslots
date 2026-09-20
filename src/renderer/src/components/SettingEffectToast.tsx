@@ -1,8 +1,8 @@
 /**
- * SettingEffectToast ? ????? ??/????/?? ???????????
- * ???????????? store.raiseSettingEffectNotice ???????
- * ?? 5s ??????? hover ????????????????????
- * ??? App ???fixed ????????????????????
+ * SettingEffectToast —— 设置生效提示卡（模型/思考档/权限/子代理）。
+ * 数据源是 chatStore.raiseSettingEffectNotice 播下的一条通知，
+ * 展示 10s 后自动收起，指针悬停期间不倒数。
+ * 定位用 fixed，由 App 顶层挂载（不受任何滚动/裁剪容器影响）。
  */
 
 import { useEffect, useRef } from 'react';
@@ -19,7 +19,7 @@ import { BrandMark } from './brand';
 /** 运行中切换设置提示停留 10 秒。 */
 const SETTING_EFFECT_MS = 10000;
 
-/** ?????? i18n ???????????? */
+/** 设置项 → 展示名 i18n key（与 effectBodyKey 的生效说明分开）。 */
 const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
   model: 'settingEffectItemModel',
   effort: 'settingEffectItemEffort',
@@ -27,12 +27,13 @@ const ITEM_NAME_KEYS: Record<SettingEffectItem, MsgKey> = {
   subagents: 'settingEffectItemSubagents',
 };
 
-/** ??? + ???????????? i18n key? */
+/** 设置项 + 引擎 → 生效方式说明的 i18n key（每引擎一套，见 i18n/domains/settings）。 */
 function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): MsgKey {
   if (item === 'subagents') return 'settingEffectSubagents';
   if (item === 'effort') return 'settingEffectEffort';
   if (item === 'model') {
-    // claude/omp/kimi ??????????codex/opencode/antigravity ?????????
+    // claude/omp/kimi 有会话级热切换；codex/opencode/antigravity 等无热切换路径的
+    // 引擎一律「下次提问生效」（宁保守不误报已生效）。
     return engine === 'claude' || engine === 'omp' || engine === 'kimi'
       ? 'settingEffectModelHot'
       : 'settingEffectModelNextTurn';
@@ -50,8 +51,14 @@ function effectBodyKey(engine: EngineId | undefined, item: SettingEffectItem): M
       return 'settingEffectPermOmp';
     case 'antigravity':
       return 'settingEffectPermAgy';
+    case 'dsh':
+      // dsh 的 setMode 是热切权限预设（不重启、不取消回合），与 opencode 同族；
+      // 此前落到 default → 显示 codex 的文案（用户以为改了别的引擎）。
+      return 'settingEffectPermDsh';
     default:
-      // ?????????????????????????????
+      // 兜底：未知引擎按「已热同步」表述（最保守，不承诺重启/不承诺生效时机）。
+      // 注意新引擎接入时必须显式具名 —— 落这里等于套用别家语义（门禁的
+      // fallback.settingEffectToast 面就是盯这条）。
       return 'settingEffectPermCodex';
   }
 }
@@ -60,7 +67,7 @@ export default function SettingEffectToast(): JSX.Element | null {
   const t = useT();
   const notice = useChatStore((s) => s.settingEffectNotice);
   const dismiss = useChatStore((s) => s.dismissSettingEffectNotice);
-  // open=true ??? pop-in?false ?????? pop-out ????
+  // open=true 播 pop-in，false 播 pop-out（离场帧期间仍渲染）。
   const { menuOpen, leaving } = useMenuAnimation(notice != null);
   // 离场动画期 notice 已被清空：把最后一条保留在 ref 里，避免播 pop-out 时被过早写定停止
   const lastNotice = useRef(notice);
@@ -99,7 +106,7 @@ export default function SettingEffectToast(): JSX.Element | null {
         <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
           {t('settingEffectTitle', { item: t(ITEM_NAME_KEYS[shown.item]) })}
         </span>
-        {/* ??????????????????????????????? */}
+        {/* 关闭按钮：图标按钮需 aria-label（无可见文字） */}
         <button
           onClick={dismiss}
           title={t('close')}

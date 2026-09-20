@@ -56,3 +56,48 @@ describe('foldMessage plan.update：会话级回填卡不进对话流', () => {
     expect(backfill[1]).toMatchObject({ sessionLevel: true });
   });
 });
+
+// claude ExitPlanMode 改投 plan.document 后，交互会话会同时存在两条同源通道
+// （assistant tool_use 的 plan.document 与 control_request 的
+// permission.request.planReview.body），二者到达次序由 CLI 事件顺序决定 ——
+// 按文本去重必须两条时序都收得住，否则计划全文会以「正文 + planDoc 卡」双份出现。
+const PLAN_TEXT = '# 修改 thinkSplitter\n\n1. 会话落库证据核对\n- 围栏代码块感知';
+
+const docEvent = (text: string): Extract<EngineEvent, { type: 'plan.document' }> => ({
+  type: 'plan.document',
+  turnId: 3,
+  text,
+});
+
+const planReviewEvent = (body: string): Extract<EngineEvent, { type: 'permission.request' }> => ({
+  type: 'permission.request',
+  turnId: 3,
+  requestId: 'r-plan-review',
+  isQuestion: false,
+  title: '批准计划并开始执行？',
+  body,
+  planReview: true,
+  options: [],
+});
+
+const planDocMsgs = (messages: UnifiedMessage[]) =>
+  messages.filter((m): m is Extract<UnifiedMessage, { kind: 'text' }> => m.kind === 'text' && m.planDoc === true);
+
+describe('foldMessage plan.document：计划文档卡与同文评审正文卡只出一张', () => {
+  it('plan.document 先到 → 同文 permission.request(planReview) 后到：单卡', () => {
+    const after = foldMessage(foldMessage([], docEvent(PLAN_TEXT)), planReviewEvent(PLAN_TEXT));
+    expect(planDocMsgs(after)).toHaveLength(1);
+    expect(planDocMsgs(after)[0]!.text).toBe(PLAN_TEXT);
+    // 只数 planDoc 卡会被 collapsePlanDocsPerTurn 遮蔽：去重若失效，多余卡会被
+    // 降级成 planDoc:false 的普通正文而非丢弃，计数仍是 1（假绿）。故连文本全等的
+    // 全部 text 消息一起数 —— 这才是「计划全文不会双份出现」的真正守卫。
+    expect(after.filter((m) => m.kind === 'text' && m.text === PLAN_TEXT)).toHaveLength(1);
+  });
+
+  it('permission.request(planReview) 先到 → 同文 plan.document 后到：单卡', () => {
+    const after = foldMessage(foldMessage([], planReviewEvent(PLAN_TEXT)), docEvent(PLAN_TEXT));
+    expect(planDocMsgs(after)).toHaveLength(1);
+    expect(planDocMsgs(after)[0]!.text).toBe(PLAN_TEXT);
+    expect(after.filter((m) => m.kind === 'text' && m.text === PLAN_TEXT)).toHaveLength(1);
+  });
+});

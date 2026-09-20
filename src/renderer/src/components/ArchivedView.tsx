@@ -610,13 +610,16 @@ export default function ArchivedView(): JSX.Element | null {
                     </Tip>
                   </>
                 )}
-                <button
-                  onClick={closeModal}
-                  disabled={deletingAny}
-                  className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:opacity-40"
-                >
-                  <X size={16} />
-                </button>
+                <Tip content={t('close')}>
+                  <button
+                    onClick={closeModal}
+                    disabled={deletingAny}
+                    aria-label={t('close')}
+                    className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95 disabled:cursor-default disabled:opacity-40"
+                  >
+                    <X size={16} />
+                  </button>
+                </Tip>
               </span>
             </div>
             <div className="px-5 pb-2 text-[11.5px] leading-5 text-ink-faint">{t('archivedHint')}</div>

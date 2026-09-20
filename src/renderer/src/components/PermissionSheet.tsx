@@ -150,7 +150,7 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
               useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
               const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
               const native =
-                meta?.kimiChannel === 'kap' ||
+                meta?.engine === 'kimi' ||
                 meta?.engine === 'claude' ||
                 meta?.engine === 'codex' ||
                 meta?.engine === 'opencode';
@@ -231,7 +231,7 @@ function QuestionCard({
       <div className="sheet-in rounded-2xl border border-line bg-bg-panel shadow-lg">
         {/* 头部：问题标题 + 回上一题（多问流程）+ 分页器 + 收起 + 关闭（取消提问） */}
         <div className="flex items-start gap-2 px-4 pb-2 pt-3.5">
-          <div className="min-w-0 flex-1 text-[14px] font-semibold leading-snug">{msg.question}</div>
+          <div className="min-w-0 flex-1 text-[14px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
           {msg.canBack === true && (
             <button
               onClick={() => onAnswer(ASK_BACK_OPTION_ID)}
@@ -260,7 +260,7 @@ function QuestionCard({
 
         {/* 问题补充正文（KAP question 的 header/body）— 卡内滚动，不撑爆卡片 */}
         {msg.body && (
-          <pre className="mx-4 mb-1.5 max-h-44 overflow-auto whitespace-pre-wrap rounded-lg bg-bg px-3 py-2 text-[12px] leading-5 text-ink-soft">
+          <pre className="mx-4 mb-1.5 max-h-44 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-bg px-3 py-2 text-[12px] leading-5 text-ink-soft">
             {msg.body}
           </pre>
         )}

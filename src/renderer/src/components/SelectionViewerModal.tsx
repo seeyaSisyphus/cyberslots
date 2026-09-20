@@ -260,7 +260,7 @@ export default function SelectionViewerModal({
               <button
                 type="button"
                 onClick={onClose}
-                className="flex size-7 items-center justify-center rounded-lg text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                className="flex size-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
                 aria-label={t('close')}
               >
                 <X size={15} />

@@ -326,7 +326,11 @@ export function SessionPickerModal({
       >
         <div className="flex items-center justify-between border-b border-line px-5 py-3">
           <span className="text-sm font-semibold">{t('cronPickerTitle')}</span>
-          <button onClick={onClose} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
+          <button
+            onClick={onClose}
+            className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+            aria-label={t('close')}
+          >
             <X size={16} />
           </button>
         </div>

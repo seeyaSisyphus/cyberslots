@@ -201,7 +201,7 @@ export default function ScheduledView(): JSX.Element | null {
         onClick={(e) => e.stopPropagation()}
         className={`flex max-h-[88vh] w-[800px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
-        <div className="flex items-center justify-between border-b border-line px-5 py-3">
+        <div className="flex items-center justify-between px-5 pb-2 pt-4">
           {/* 新建/编辑时标题直接切到「新建定时任务」，不再在右侧放个看着像按钮的图标 */}
           <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">
             <CalendarClock size={15} className="shrink-0" />
@@ -221,13 +221,19 @@ export default function ScheduledView(): JSX.Element | null {
             {!editing && anyRunning && <BrandSpinner size={13} className="shrink-0" />}
           </span>
           <div className="flex items-center gap-1">
-            <button onClick={close} className="rounded-md p-1 text-ink-faint hover:bg-bg-hover hover:text-ink">
-              <X size={16} />
-            </button>
+            <Tip content={t('close')}>
+              <button
+                onClick={close}
+                className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                aria-label={t('close')}
+              >
+                <X size={16} />
+              </button>
+            </Tip>
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-5 py-4">
+        <div className="flex-1 overflow-y-auto px-5 pb-5 pt-2">
           {/* 执行中编辑的目标对账提示（6s 自动消失，可手动关） */}
           {reconcileHint && !editing && (
             <div className="mb-3 flex items-center gap-2 rounded-lg bg-accent-soft px-3 py-2 text-[12px] text-accent">
