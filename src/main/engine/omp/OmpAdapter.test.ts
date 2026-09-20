@@ -333,6 +333,163 @@ describe('OmpAdapter 批量 task 拆卡回执分派', () => {
 });
 
 /**
+ * 子代理产物回填回归锚点（用户实测：「omp 对话 subagent 为何只有任务，没有过程和结果」）
+ * —— ① **过程**：上游 omp 的 ACP 面根本不发子代理过程流（subagent_lifecycle /
+ *    subagent_progress / subagent_event 只由 modes/rpc/rpc-subagents.ts 发出，ACP
+ *    分支连 subagentEventBus 都拿不到），本适配器无转录可发，不是投影丢字段；
+ * ② **结果**：后台 spawn 的产物不落在 spawn 卡上 —— omp 只在主回合 yield 时注入，
+ *    或被模型 `hub jobs/wait` 快照消费（实测快照文本自带 "Delivery: not
+ *    auto-delivered; recovered by this snapshot."），spawn 卡这边只剩一句
+ *    「Background task X complete.」作业回执。故：回执不得冒充「结果摘要」
+ *    （receipt 正名），产物正文须从**别的卡**输出里的 <task-result id=…> 信封
+ *    按 agentId 回填回本卡。
+ */
+describe('OmpAdapter 子代理产物回填（后台 spawn）', () => {
+  const fanoutStart = (toolCallId: string, tasks: string[]): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: 'task',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { tasks: tasks.map((task) => ({ task })) },
+    },
+  });
+  const frame = (toolCallId: string, text: string, status = 'in_progress'): { update: Json } => ({
+    update: { sessionUpdate: 'tool_call_update', toolCallId, status, content: [{ type: 'content', content: { type: 'text', text } }] },
+  });
+  /** 引擎侧 hub jobs/wait 快照卡（非 task 工具）—— 产物正文的真实落点。 */
+  const snapshot = (toolCallId: string, text: string): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: 'Waiting for scouts and bg job',
+      kind: 'other',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text } }],
+    },
+  });
+  const envelope = (id: string, role: string, status: string, body: string): string =>
+    `<task-result id="${id}" agent="${role}" status="${status}" duration="6m5s">\n<meta lines="83" size="14.5KB" />\n<preview full-output="agent://${id}">\n${body}\n</preview>\n</task-result>`;
+  const last = (events: EngineEvent[], id: string) => upserts(events).filter((e) => e.toolCallId === id).at(-1);
+
+  it('三个同角色 scout：产物按 id 各回各卡（角色名不作匹配键）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-b1', ['侦察A', '侦察B', '侦察C']));
+    as.onSessionUpdate(frame('tc-b1', 'Spawned 3 background agents.\n- `Aaa` (job `j1`)\n- `Bbb` (job `j2`)\n- `Ccc` (job `j3`)'));
+    // 三张子卡各收一句作业回执落终态：只有回执、没有产物 → receipt 正名。
+    as.onSessionUpdate(frame('tc-b1', 'Background task Aaa complete.\nBackground task Bbb complete.\nBackground task Ccc failed.'));
+    for (const id of ['tc-b1::0', 'tc-b1::1', 'tc-b1::2']) {
+      expect(last(events, id)?.content?.receipt).toBe(true);
+      expect(last(events, id)?.content?.text).toContain('complete.');
+    }
+    // 产物在**另一张卡**（hub 快照）的输出里回到时间线 → 按 id 回填本卡、receipt 翻 false。
+    as.onSessionUpdate(
+      snapshot(
+        'tc-snap',
+        [
+          '## Completed (3)',
+          '### Aaa [scout] — completed',
+          'Delivery: not auto-delivered; recovered by this snapshot.',
+          envelope('Aaa', 'scout', 'completed', 'A 的产物正文'),
+          envelope('Bbb', 'scout', 'completed', 'B 的产物正文'),
+          envelope('Ccc', 'scout', 'failed', 'C 的产物正文'),
+        ].join('\n'),
+      ),
+    );
+    expect(last(events, 'tc-b1::0')).toMatchObject({ status: 'completed' });
+    expect(last(events, 'tc-b1::0')?.content).toMatchObject({ text: 'A 的产物正文', receipt: false });
+    expect(last(events, 'tc-b1::1')?.content?.text).toBe('B 的产物正文');
+    expect(last(events, 'tc-b1::2')).toMatchObject({ status: 'failed' });
+    expect(last(events, 'tc-b1::2')?.content?.text).toBe('C 的产物正文');
+    await adapter.dispose();
+  });
+
+  it('回填只许变长：后到的短预览不覆盖更全的正文，也不重复 upsert', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-b2', ['侦察A', '侦察B']));
+    as.onSessionUpdate(frame('tc-b2', 'Spawned 2 background agents.\n- `Aaa` (job `j1`)\n- `Bbb` (job `j2`)'));
+    as.onSessionUpdate(frame('tc-b2', 'Background task Aaa complete.'));
+    const full = 'F'.repeat(1200);
+    as.onSessionUpdate(snapshot('tc-snap2', envelope('Aaa', 'scout', 'completed', full)));
+    expect(last(events, 'tc-b2::0')?.content?.text).toBe(full);
+    const before = upserts(events).filter((e) => e.toolCallId === 'tc-b2::0').length;
+    as.onSessionUpdate(snapshot('tc-read2', envelope('Aaa', 'scout', 'completed', 'F'.repeat(200))));
+    expect(upserts(events).filter((e) => e.toolCallId === 'tc-b2::0').length).toBe(before);
+    expect(last(events, 'tc-b2::0')?.content?.text).toBe(full);
+    await adapter.dispose();
+  });
+
+  it('单发 task 卡：产物同样按 agentId 从快照卡回填', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-b3', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'scout', task: '跑侦察' } },
+    });
+    as.onSessionUpdate(frame('tc-b3', 'Spawned agent `Lynx` (job `j9`).', 'completed'));
+    as.onSessionUpdate(frame('tc-b3', 'Background task Lynx complete.'));
+    as.onSessionUpdate(snapshot('tc-snap3', envelope('Lynx', 'scout', 'completed', '单发产物正文')));
+    expect(last(events, 'tc-b3')).toMatchObject({ status: 'completed' });
+    expect(last(events, 'tc-b3')?.content).toMatchObject({ text: '单发产物正文', receipt: false });
+    await adapter.dispose();
+  });
+
+  it('回执晚于产物：产物正文不被回执顶掉（回填即置槽位终态）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-b6', ['侦察A', '侦察B']));
+    as.onSessionUpdate(frame('tc-b6', 'Spawned 2 background agents.\n- `Aaa` (job `j1`)\n- `Bbb` (job `j2`)'));
+    as.onSessionUpdate(snapshot('tc-snap6', envelope('Aaa', 'scout', 'completed', 'A 的产物正文')));
+    as.onSessionUpdate(frame('tc-b6', 'Background task Aaa complete.'));
+    const A = last(events, 'tc-b6::0');
+    expect(A).toMatchObject({ status: 'completed' });
+    expect(A?.content).toMatchObject({ text: 'A 的产物正文', receipt: false });
+    await adapter.dispose();
+  });
+
+  it('单发卡：迟到的作业回执帧不携带 text/receipt（保活已回填的产物正文）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-b7', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'scout', task: '跑侦察' } },
+    });
+    as.onSessionUpdate(frame('tc-b7', 'Spawned agent `Lynx` (job `j9`).', 'completed'));
+    as.onSessionUpdate(snapshot('tc-snap7', envelope('Lynx', 'scout', 'completed', '单发产物正文')));
+    expect(last(events, 'tc-b7')?.content?.text).toBe('单发产物正文');
+    as.onSessionUpdate(frame('tc-b7', 'Background task Lynx complete.'));
+    const after = last(events, 'tc-b7');
+    // 本帧真删 text/receipt 键（不是置 undefined —— 浅合并里 undefined 同样覆盖），
+    // 卡面正文由渲染层 `{...prev, ...next}` 保活，与 taskPrompt 保活同一条契约。
+    expect(after?.content?.text).toBeUndefined();
+    expect(after?.content && 'receipt' in after.content).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('aborted 信封只剩 meta/abort-reason：剥已知标签留文本，不把 XML 当结果', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-b5', ['侦察A', '侦察B']));
+    as.onSessionUpdate(frame('tc-b5', 'Spawned 2 background agents.\n- `Aaa` (job `j1`)\n- `Bbb` (job `j2`)'));
+    as.onSessionUpdate(
+      snapshot(
+        'tc-snap5',
+        '<task-result id="Aaa" agent="scout" status="aborted" duration="2m1s">\n<meta lines="3" size="120B" />\n<abort-reason>soft budget stop — the agent is still live</abort-reason>\n</task-result>',
+      ),
+    );
+    const A = last(events, 'tc-b5::0');
+    expect(A).toMatchObject({ status: 'canceled' });
+    expect(A?.content?.text).toBe('soft budget stop — the agent is still live');
+    await adapter.dispose();
+  });
+
+  it('fanout 父帧的 Spawned 列表不造就幻影卡（父 id 从不发卡）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-b4', ['侦察A', '侦察B']));
+    as.onSessionUpdate(frame('tc-b4', 'Spawned 2 background agents.\n- `Aaa` (job `j1`)\n- `Bbb` (job `j2`)'));
+    as.onSessionUpdate(snapshot('tc-snap4', envelope('Aaa', 'scout', 'completed', 'A 的产物正文')));
+    expect(upserts(events).filter((e) => e.toolCallId === 'tc-b4')).toHaveLength(0);
+    expect(last(events, 'tc-b4::0')?.content?.text).toBe('A 的产物正文');
+    await adapter.dispose();
+  });
+});
+
+/**
  * 子代理模型徽标回归锚点（omp ≥15.5 TaskToolDetails.progress/results[].resolvedModel
  * 经 tool_call_update.rawOutput 透传，<provider>/<id>[:level]）—— ① 单发 task 卡
  * content.subagent.model；② fanout 子卡按 agentId（Spawned 已关联）→ tasks 下标
@@ -1403,8 +1560,19 @@ describe('OmpAdapter /compact 压缩后水位回填', () => {
     expect(end).toMatchObject({ stopReason: 'background', backgroundKind: 'compact' });
     expect(end?.usage).toMatchObject({ contextUsed: 90500, contextMax: 1048576 });
     expect(as.lastUsage).toEqual({ used: 90500, size: 1048576 });
-    const textDelta = events.find((e) => e.type === 'text.delta');
-    expect(textDelta).toMatchObject({ type: 'text.delta', text: '已压缩上下文：201k (19.2%) → 90.5k (8.6%) · 释放 111k' });
+    const ups = events.filter((e) => e.type === 'tool.upsert');
+    expect(ups).toContainEqual(expect.objectContaining({
+      type: 'tool.upsert',
+      toolKind: 'compact',
+      status: 'in_progress',
+      title: '正在压缩上下文…',
+    }));
+    expect(ups).toContainEqual(expect.objectContaining({
+      type: 'tool.upsert',
+      toolKind: 'compact',
+      status: 'completed',
+      title: '已压缩上下文：201k (19.2%) → 90.5k (8.6%) · 释放 111k (10.6%)',
+    }));
     await adapter.dispose();
   });
 

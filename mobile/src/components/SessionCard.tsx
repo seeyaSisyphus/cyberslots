@@ -111,6 +111,15 @@ export function SessionCard({
   const engineStarting = session.status === 'starting' && !conversationBusy;
   const busy = conversationBusy || raceHint === 'running';
   const raceAwaiting = raceHint === 'awaiting' && !busy && session.status !== 'error';
+  // 后台任务运行中（回合已收尾但引擎侧仍有存活/待接续的后台任务）：与桌面
+  // Sidebar/SessionCard 同门槛同优先级（bg 盖过 interrupted，raceAwaiting/error 在前）。
+  const bgRunning =
+    !busy &&
+    !engineStarting &&
+    !raceAwaiting &&
+    session.status !== 'awaiting' &&
+    session.status !== 'error' &&
+    (digest?.bg?.alive ?? 0) + (digest?.bg?.pending ?? 0) > 0;
   // 归档拦截口径与桌面一致（archiveBlockedRace）：赛马在进行即算在档（含等决策/定稿），
   // 与会话自身忙碌同等对待；引擎启动中同样不归档，但它是引擎态、不并入对话 busy；
   // locked 走独立分支，勿并入。
@@ -580,7 +589,16 @@ export function SessionCard({
                   <span className="flex items-baseline gap-1.5">
                     {/* 引擎启动态（starting）不在手机列表出指示图标：移动端没人关注引擎握手
                         进度（用户决策）。归档拦截仍由 archiveBlocked / archiveStartingToast 承担。 */}
-                    <StatusBadge status={raceAwaiting ? 'awaiting' : session.status} interrupted={!!session.interrupted} />
+                    {/* 后台任务徽标门槛照抄桌面（mission/SessionCard.tsx:264-267）：
+                        会话已不在跑/未启动/无需行动/未出错、且非投递在途时，
+                        bg 计数非零即显示「后台运行中」（品牌三星）。
+                        raceAwaiting 优先于 bg（与桌面 default 分支的顺序一致）。 */}
+                    <StatusBadge
+                      status={raceAwaiting ? 'awaiting' : session.status}
+                      interrupted={!!session.interrupted}
+                      bg={bgRunning}
+                      label={t('statusBgRunning')}
+                    />
                     <span className="min-w-0 flex-1 truncate text-[14px] font-medium" style={{ color: 'var(--ink)' }}>
                       {session.title}
                     </span>
