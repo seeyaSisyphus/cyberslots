@@ -1,0 +1,183 @@
+import { describe, expect, it } from 'vitest';
+import {
+  formatCompactionTitle,
+  isCompactionMsg,
+  isCompactionNotice,
+  isCompactionTitle,
+  parseCompaction,
+} from './compaction';
+
+describe('compaction parser and formatter', () => {
+  it('formats symmetric percentage correctly', () => {
+    const res = formatCompactionTitle(194233, 93537, 200000, false);
+    expect(res.zh).toBe('已压缩上下文：194k (97.1%) → 93.5k (46.8%) · 释放 101k (50.3%)');
+    expect(res.en).toBe('Context compacted: 194k (97.1%) → 93.5k (46.8%) · Saved 101k (50.3%)');
+  });
+
+  it('formats token-only fallback when contextMax missing', () => {
+    const res = formatCompactionTitle(194233, 93537, undefined, false);
+    expect(res.zh).toBe('已压缩上下文：194k → 93.5k tokens · 释放 101k');
+    expect(res.en).toBe('Context compacted: 194k → 93.5k tokens · Saved 101k');
+  });
+
+  it('parses symmetric percentage format', () => {
+    const text = '已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k';
+    const parsed = parseCompaction(text);
+    expect(parsed).toEqual({
+      isCompaction: true,
+      isAuto: false,
+      status: 'completed',
+      beforeTokens: '932k',
+      beforePct: '93.2%',
+      afterTokens: '10.4k',
+      afterPct: '1.0%',
+      savedTokens: '922k',
+      savedPct: '92.2%',
+      fallbackTitle: text,
+    });
+  });
+
+  it('parses symmetric percentage format with explicit saved percentage', () => {
+    const text = '已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k (92.2%)';
+    const parsed = parseCompaction(text);
+    expect(parsed).toEqual({
+      isCompaction: true,
+      isAuto: false,
+      status: 'completed',
+      beforeTokens: '932k',
+      beforePct: '93.2%',
+      afterTokens: '10.4k',
+      afterPct: '1.0%',
+      savedTokens: '922k',
+      savedPct: '92.2%',
+      fallbackTitle: text,
+    });
+  });
+
+  it('parses legacy mixed text with in-progress leading line', () => {
+    const text = '正在压缩上下文...\n\n已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k';
+    const parsed = parseCompaction(text);
+    expect(parsed).toMatchObject({
+      isCompaction: true,
+      status: 'completed',
+      beforeTokens: '932k',
+      afterTokens: '10.4k',
+      savedTokens: '922k',
+    });
+  });
+
+  it('parses auto-compaction and english text', () => {
+    const en = 'Context auto-compacted: 194k (97.1%) → 93.5k (46.8%) · Saved 101k';
+    const parsed = parseCompaction(en);
+    expect(parsed).toEqual({
+      isCompaction: true,
+      isAuto: true,
+      status: 'completed',
+      beforeTokens: '194k',
+      beforePct: '97.1%',
+      afterTokens: '93.5k',
+      afterPct: '46.8%',
+      savedTokens: '101k',
+      savedPct: '50.3%',
+      fallbackTitle: en,
+    });
+  });
+
+  it('parses token-only format', () => {
+    const text = '已压缩上下文：194k → 93.5k tokens · 释放 101k';
+    const parsed = parseCompaction(text);
+    expect(parsed).toEqual({
+      isCompaction: true,
+      isAuto: false,
+      status: 'completed',
+      beforeTokens: '194k',
+      afterTokens: '93.5k',
+      savedTokens: '101k',
+      fallbackTitle: text,
+    });
+  });
+
+  it('parses in-progress status', () => {
+    expect(parseCompaction('正在压缩上下文…')).toMatchObject({
+      isCompaction: true,
+      status: 'in_progress',
+    });
+    expect(parseCompaction('Compacting context…')).toMatchObject({
+      isCompaction: true,
+      status: 'in_progress',
+    });
+  });
+
+  it('returns null for normal text', () => {
+    expect(parseCompaction('你好，这是一段普通的回复。')).toBeNull();
+    expect(parseCompaction(undefined)).toBeNull();
+    expect(parseCompaction('')).toBeNull();
+  });
+
+  // ── 正文误判回归（2026-09-19 事故）─────────────────────────────────────────
+  // 旧实现是裸子串包含：正文里出现「压缩上下文」四个字就被判成压缩卡片，
+  // 4k 字符的总结正文被 CompactionCard 吞成一行无排版纯文本（`###`/`**`/围栏
+  // 全裸露、换行被 HTML 空白折叠吃掉）。
+  describe('正文引用压缩字样不得被劫持（isCompactionTitle / isCompactionNotice）', () => {
+    /** 事故原文形状：markdown 总结正文，ASCII 示意图里画着「已压缩上下文」。 */
+    const INCIDENT = [
+      '### 一、释放处增加百分比',
+      '',
+      '已在双端（桌面端与移动端）`CompactionCard` 的释放胶囊及底层文案格式化中，**完整补齐释放百分比（占总窗口比例）**：',
+      '',
+      '```',
+      '┌─────────────────────────────────────────────────┐',
+      '│ ⤢ 已压缩上下文                [-922k (92.2%) 释放] │',
+      '│                                                   │',
+      '│   932k (93.2%)  ──→  10.4k (1.0%)                 │',
+      '└─────────────────────────────────────────────────┘',
+      '```',
+      '',
+      '1. **统一数学口径**：释放百分比 $\\text{savedPct}=...$',
+      '',
+      '---',
+      '',
+      '### 二、桌面端与移动端同步调整',
+    ].join('\n');
+
+    it('说明文档正文里画着压缩示意图 → 仍按正文渲染', () => {
+      expect(isCompactionTitle(INCIDENT)).toBe(false);
+      expect(isCompactionNotice(INCIDENT)).toBe(false);
+      expect(isCompactionMsg({ kind: 'text', text: INCIDENT })).toBe(false);
+    });
+
+    it('以提示字样开头但后面接着大段正文 → 不当卡片（否则尾部正文会被吞）', () => {
+      const trailing = '已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k\n\n补充说明：以上为压缩结果，后续还有三段结论……';
+      expect(isCompactionTitle(trailing)).toBe(true); // 标题口径只看开头
+      expect(isCompactionNotice(trailing)).toBe(false); // text 口径必须整串就是提示
+      expect(isCompactionMsg({ kind: 'text', text: trailing })).toBe(false);
+    });
+
+    it('裸标题词不是压缩提示（避免「搜索结果标题」被吞）', () => {
+      expect(isCompactionTitle('搜索正在压缩上下文')).toBe(false);
+      expect(isCompactionTitle('全局搜索压缩上下文文本')).toBe(false);
+      expect(isCompactionNotice('Searching for contextAutoCompacted or 已自动压缩上下文')).toBe(false);
+    });
+
+    it('真提示仍照常识别（锚定开头 + 指标吃到串尾）', () => {
+      expect(isCompactionNotice('正在压缩上下文…')).toBe(true);
+      expect(isCompactionNotice('Compacting context…')).toBe(true);
+      expect(isCompactionNotice('已压缩上下文')).toBe(true);
+      expect(isCompactionNotice('已自动压缩上下文')).toBe(true);
+      expect(isCompactionNotice('已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k')).toBe(true);
+      expect(isCompactionNotice('Context compacted: 194k (97.1%) → 93.5k (46.8%) · Saved 101k')).toBe(true);
+      // 存量历史形态：进行中行 + 完成行合并（\n\n 与无分隔两种都出现过）
+      expect(isCompactionNotice('正在压缩上下文…\n\n已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k')).toBe(true);
+      expect(isCompactionNotice('正在压缩上下文…已压缩上下文')).toBe(true);
+      expect(isCompactionMsg({ kind: 'text', text: '已压缩上下文：194k → 94k tokens · 释放 101k' })).toBe(true);
+    });
+  });
+
+  it('identifies compaction message correctly via isCompactionMsg', () => {
+    expect(isCompactionMsg({ kind: 'tool_call', toolKind: 'compact' })).toBe(true);
+    expect(isCompactionMsg({ kind: 'tool_call', toolName: 'compact' })).toBe(true);
+    expect(isCompactionMsg({ kind: 'tool_call', title: '已压缩上下文：194k → 94k tokens · 释放 101k' })).toBe(true);
+    expect(isCompactionMsg({ kind: 'text', text: '已压缩上下文：194k → 94k tokens · 释放 101k' })).toBe(true);
+    expect(isCompactionMsg({ kind: 'text', text: '普通文本' })).toBe(false);
+  });
+});
