@@ -448,6 +448,18 @@ describe('turnUsage 分账评审修复（S4/S5）', () => {
     expect(row.apiCallsEstimated).toBe(true);
   });
 
+  it('★ estimated 与 calls 口径对称：takeHeld:false 也让挂起池的估算标记跟到结算行', () => {
+    // calls 两种模式下都含挂起池（`this.calls + (takeHeld ? heldCalls : this.heldCalls)`），
+    // 故 estimated 也必须对称 —— 否则 `takeHeld:false` 会把估算值当真实数据
+    // （Opus 复核指出；当前无生产调用方，属潜伏不一致）。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.hold(breakdownOf(90, 0, 9), { calls: 2, callsEstimated: true });
+    const kept = acc.finish({ takeHeld: false })!;
+    expect(kept.apiCalls).toBe(2); // 挂起池的调用数照记
+    expect(kept.apiCallsEstimated).toBe(true); // 估算标记也要跟着记
+  });
+
   it('★ 同名模型的两槽合并成一段（add 一笔 + hold 一笔 → 一条段）', () => {
     const acc = new TurnUsageAccumulator();
     acc.reset();

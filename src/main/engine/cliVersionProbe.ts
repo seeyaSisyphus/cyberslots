@@ -81,7 +81,10 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
   let cached: string | null | undefined;
   let failedAt = 0;
   let probedKey: string | undefined;
-  let inFlight: { key: string; promise: Promise<string | undefined> } | undefined;
+  /** 在途探测：**按 key** 存（单槽位实现下「A 在途 + B 到达」会把槽位顶掉，
+   *  此后 A 的重复调用会再 spawn 一次 —— Opus 复核指出；结果正确性不受影响，
+   *  属去重失效的性能问题）。 */
+  const inFlight = new Map<string, Promise<string | undefined>>();
 
   const keyOf = (arg: Arg): string => spec.cacheKey?.(arg) ?? '';
   /** 输入变化即作废（只对声明了 `cacheKey` 的引擎生效）。 */
@@ -145,34 +148,38 @@ export function createCliVersionProbe<Arg>(spec: CliVersionProbeSpec<Arg>): CliV
       const key = keyOf(arg);
       // 同键共享在途探测；不同键各自独立（迁移前共享同一 Promise 会把 A 的版本
       // 回给并发问 B 的调用方 —— 两个会话配了不同 CLI 路径时就会发生）。
-      if (!inFlight || inFlight.key !== key) {
-        const promise = (async (): Promise<string | undefined> => {
-          try {
-            const direct = spec.readDirect?.(arg);
-            if (direct) return settleByKey(key, direct);
-            const s = spec.resolve(arg);
-            const res = await spawnProbe({ command: s.command, args: s.args, shell: s.shell ?? false, env: s.env }, spec.timeoutMs);
-            return settleByKey(key, spec.parse(res.stdout));
-          } catch {
-            return settleByKey(key, undefined);
-          }
-        })().finally(() => {
-          if (inFlight?.promise === promise) inFlight = undefined;
-        });
-        inFlight = { key, promise };
-      }
-      return inFlight.promise;
+      const running = inFlight.get(key);
+      if (running) return running;
+      const promise = (async (): Promise<string | undefined> => {
+        try {
+          const direct = spec.readDirect?.(arg);
+          if (direct) return settleByKey(key, direct);
+          const s = spec.resolve(arg);
+          const res = await spawnProbe({ command: s.command, args: s.args, shell: s.shell ?? false, env: s.env }, spec.timeoutMs);
+          return settleByKey(key, spec.parse(res.stdout));
+        } catch {
+          return settleByKey(key, undefined);
+        }
+      })().finally(() => {
+        if (inFlight.get(key) === promise) inFlight.delete(key);
+      });
+      inFlight.set(key, promise);
+      return promise;
     },
 
     peek(): string | undefined {
       return typeof cached === 'string' ? cached : undefined;
     },
 
+    /** 清缓存。**不撤在途探测**：已在途的那个落定后照走 `settleByKey` —— 声明了
+     *  `cacheKey` 的引擎因 `probedKey` 已清而拒绝写回（不污染），未声明 `cacheKey`
+     *  的引擎（opencode）会把旧结果写回刚清空的缓存。本方法唯一出口是
+     *  `resetClaudeProbeCache`（测试/诊断口，全仓无生产调用方），故不额外加代数计数。 */
     reset(): void {
       cached = undefined;
       failedAt = 0;
       probedKey = undefined;
-      inFlight = undefined;
+      inFlight.clear();
     },
   };
 }

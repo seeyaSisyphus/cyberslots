@@ -470,7 +470,10 @@ export class TurnUsageAccumulator {
     const held = takeHeld ? this.takeHeld() : this.peekHeld();
     const total = addBreakdown(this.acc, held);
     const calls = opts?.apiCalls ?? this.calls + (takeHeld ? heldCalls : this.heldCalls);
-    const estimated = opts?.apiCallsEstimated ?? (this.callsEstimated || (takeHeld && heldEstimated));
+    // `calls` 在两种模式下都含挂起池（`this.calls + (takeHeld ? heldCalls : this.heldCalls)`），
+    // 故估算标记也必须**对称**地含挂起池 —— 否则 `takeHeld:false` 会把「估算值」当真实数据
+    // （Opus 复核指出；当前无生产调用方，属潜伏不一致）。
+    const estimated = opts?.apiCallsEstimated ?? (this.callsEstimated || heldEstimated);
     if (isZeroBreakdown(total) && !calls) return undefined;
     return usageFromBreakdown(total, {
       apiCalls: calls,

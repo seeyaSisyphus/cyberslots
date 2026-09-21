@@ -150,6 +150,27 @@ describe('cliVersionProbe 状态机', () => {
     expect(await probe.versionAsync('fast')).toBe('1.1.1');
   });
 
+  it('★ 交替键：两个键各自的在途探测互不顶替（单槽位实现会让同键重复调用再 spawn 一次）', async () => {
+    let n = 0;
+    const probe = createCliVersionProbe<string>({
+      resolve: (arg) => {
+        n += 1;
+        const delay = arg === 'a' ? 150 : 30; // a 慢 b 快，制造「B 顶掉槽位」的时序
+        return { command: process.execPath, args: ['-e', `setTimeout(() => process.stdout.write(${JSON.stringify(arg)}), ${delay})`] };
+      },
+      timeoutMs: 10_000,
+      parse: (out) => out.trim(),
+      cacheKey: (p) => p,
+    });
+    const a1 = probe.versionAsync('a'); // 慢
+    const b1 = probe.versionAsync('b'); // 快，且换了键
+    const a2 = probe.versionAsync('a'); // 同键重复：必须共享 a1 的在途探测
+    expect(await b1).toBe('b');
+    expect(await a1).toBe('a');
+    expect(await a2).toBe('a');
+    expect(n).toBe(2); // 恰好两个键各 spawn 一次（单槽位实现这里会是 3）
+  });
+
   it('★ peek 只读已有结论、绝不 spawn（dsh 的 dshInstalledStatic 走这条语义）', () => {
     const { spec, calls } = fakeCli('1.4.0');
     const probe = createCliVersionProbe<void>(spec);
