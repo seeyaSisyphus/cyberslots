@@ -13,7 +13,7 @@
 import { app } from 'electron';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { basename, extname, join, resolve } from 'node:path';
+import { basename, extname, join, resolve, sep } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
@@ -1206,27 +1206,29 @@ export class CronService {
     return join(this.attachmentRoot, taskId);
   }
 
-  /** 是否已在托管附件目录内（幂等重存时直接复用，不重复复制）。 */
-  private isManagedAttachment(p: string): boolean {
+  /** p 是否落在 root 之内（root 自身或其下）。**必须带分隔符边界**：
+   *  裸 `startsWith` 会让 `…/abcdef/x` 误命中 `…/abc`（taskId 存在前缀关系时，
+   *  邻任务的托管附件会被判成自有 → 本任务删除时被连带清掉）。 */
+  private isUnder(root: string, p: string): boolean {
     try {
-      return resolve(p).toLowerCase().startsWith(resolve(this.attachmentRoot).toLowerCase());
+      const r = resolve(root).toLowerCase();
+      const c = resolve(p).toLowerCase();
+      return c === r || c.startsWith(r.endsWith(sep) ? r : `${r}${sep}`);
     } catch {
       return false;
     }
+  }
+
+  /** 是否已在托管附件目录内（幂等重存时直接复用，不重复复制）。 */
+  private isManagedAttachment(p: string): boolean {
+    return this.isUnder(this.attachmentRoot, p);
   }
 
   /** 幂等重存（同任务 id）时的「自有托管路径」：直接沿用，不重新复制；
    *  其它任务托管目录下的路径只当普通数据源复制到本任务目录 —— 否则
    *  fork「复制迁移」的任务会指向原任务的附件目录，原任务删除后被连带清掉。 */
   private isOwnManagedAttachment(taskId: string, p: string): boolean {
-    if (!this.isManagedAttachment(p)) return false;
-    const taskDir = resolve(this.attachDirFor(taskId));
-    const src = resolve(p);
-    try {
-      return src.toLowerCase().startsWith(taskDir.toLowerCase());
-    } catch {
-      return false;
-    }
+    return this.isManagedAttachment(p) && this.isUnder(this.attachDirFor(taskId), p);
   }
 
   /**

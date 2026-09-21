@@ -449,6 +449,36 @@ function rebaseTargetDir(target: string, oldRoot: string): number {
         return { changed: r.changed, value: r.msgs };
       });
     }
+    // 增量 journal（*.journal.jsonl）：一行一个 op，op.msg 与快照同构 ——
+    // 逐行改写，坏行原样保留（重放侧本就容忍残行）。
+    for (const name of readdirSync(msgsDir)) {
+      if (!name.endsWith('.journal.jsonl')) continue;
+      const file = join(msgsDir, name);
+      try {
+        const lines = readFileSync(file, 'utf8').split('\n');
+        let changed = false;
+        const out = lines.map((line) => {
+          const t = line.trim();
+          if (!t) return line;
+          try {
+            const op = JSON.parse(t) as { op?: string; msg?: unknown };
+            if (op.op !== 'put' || !op.msg) return line;
+            const r = rebaseMessages([op.msg], oldRoot, target);
+            if (!r.changed) return line;
+            changed = true;
+            return JSON.stringify({ ...op, msg: r.msgs[0] });
+          } catch {
+            return line;
+          }
+        });
+        if (changed) {
+          writeFileAtomicSync(file, out.join('\n'));
+          count += 1;
+        }
+      } catch (err) {
+        log.warn('settings', 'path rebase journal skipped', { file }, err);
+      }
+    }
   } catch {
     /* 目录不存在 = 无消息，跳过 */
   }

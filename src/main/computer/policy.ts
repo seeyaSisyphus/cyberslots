@@ -17,7 +17,14 @@
  * - 摘要防泄漏：输入文本只记长度，绝不携带内容（日志/审批卡/历史共用）。
  */
 
-import type { ComputerToolTier, ComputerUseMode, PermissionMode } from '@shared/types';
+import type { ComputerToolTier, ComputerUseMode } from '@shared/types';
+import { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode } from '../infra/approvalGate';
+import { truncate } from '@shared/text';
+
+// 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
+// isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
+// 本文件保留同名 re-export，既有导入点（ComputerService）零改动。
+export { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode, truncate };
 
 // ---------------------------------------------------------- 上下文预算
 
@@ -33,11 +40,6 @@ export const BUDGET = {
   /** 单条工具回执文本的字符上限。 */
   confirmMaxChars: 200,
 } as const;
-
-export function truncate(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, max)}…[已截断 ${text.length - max} 字符]`;
-}
 
 // ---------------------------------------------------------- 工具清单
 
@@ -405,10 +407,7 @@ export function decideOwner(
   };
 }
 
-// ---------------------------------------------------------- 本会话允许（审批记忆）与免审批档
-
-/** 审批记忆容量上限（超出 FIFO 淘汰，防膨胀）。 */
-export const GRANT_MEMORY_MAX = 500;
+// ---------------------------------------------------------- 本会话允许（授权记忆键）
 
 /**
  * 「本会话允许」授权记忆键：write 工具 `${sessionId}|tool:${def.name}`
@@ -418,47 +417,6 @@ export const GRANT_MEMORY_MAX = 500;
 export function grantKey(sessionId: string, def: ComputerToolDef): string | undefined {
   if (def.tier !== 'write') return undefined;
   return `${sessionId}|tool:${def.name}`;
-}
-
-/** 免审批档判定：仅明确的免审批档（auto/yolo，与引擎适配器口径一致）且不在 plan
- *  期间通透；default 及 plan（只读意图）一律照旧审批。plan 已拆为独立开关（2026-08）。 */
-export function isAutoApproveMode(mode: PermissionMode | undefined, planMode?: boolean): boolean {
-  return planMode !== true && (mode === 'auto' || mode === 'yolo');
-}
-
-/** 「本会话允许」授权记忆：内存 Map（不持久化，stop 时清空），cap
- *  GRANT_MEMORY_MAX 条、超出 FIFO 淘汰。 */
-export class GrantMemory {
-  private readonly granted = new Map<string, true>();
-
-  has(key: string): boolean {
-    return this.granted.has(key);
-  }
-
-  add(key: string): void {
-    if (this.granted.has(key)) return;
-    if (this.granted.size >= GRANT_MEMORY_MAX) {
-      const oldest = this.granted.keys().next().value;
-      if (oldest !== undefined) this.granted.delete(oldest);
-    }
-    this.granted.set(key, true);
-  }
-
-  /** 清某会话的全部记忆键（会话关闭回收；键前缀 `${sessionId}|`，见 grantKey）。 */
-  deleteSession(sessionId: string): void {
-    const prefix = `${sessionId}|`;
-    for (const key of [...this.granted.keys()]) {
-      if (key.startsWith(prefix)) this.granted.delete(key);
-    }
-  }
-
-  clear(): void {
-    this.granted.clear();
-  }
-
-  get size(): number {
-    return this.granted.size;
-  }
 }
 
 // ---------------------------------------------------------- 摘要（日志/审批卡共用）

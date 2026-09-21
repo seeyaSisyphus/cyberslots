@@ -23,6 +23,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
 import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 
+import { sleep } from '../util/async';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -148,10 +149,6 @@ const VISION_TOOLS = [
     },
   },
 ];
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
 
 export class VisionService {
   private readonly token = randomBytes(16).toString('hex');

@@ -40,6 +40,7 @@ import type {
   TurnUsageCost,
   TurnUsageCostRequest,
   UnifiedMessage,
+  WebDebugCard,
   ManagedSkillEntry,
   McpServerEntry,
   McpTestResult,
@@ -71,6 +72,7 @@ export const IPC = {
   sessionSetModel: 'session:set-model',
   /** 渲染层直发系统公告（满窗降切等）：主进程落盘 + 回声 + 手机 invalidate。 */
   sessionAppendNote: 'session:append-note',
+  sessionMarkPlanImplemented: 'session:mark-plan-implemented',
     sessionSetSubagentModel: 'session:set-subagent-model',
 
   sessionSetEffort: 'session:set-effort',
@@ -84,7 +86,6 @@ export const IPC = {
   sessionSearch: 'session:search',
   sessionExport: 'session:export',
   sessionExportLogs: 'session:export-logs',
-  sessionMessagesSave: 'session:messages-save',
   sessionFork: 'session:fork',
   sessionForkEngine: 'session:fork-engine',
   sessionCompact: 'session:compact',
@@ -689,6 +690,11 @@ export interface SessionPromptRequest {
   /** user = 用户界面主动发送；auto = 定时/赛马/自动续跑等程序代发。
    *  auto 在会话 running/awaiting 时会被主进程投递安全门拦截。 */
   origin?: PromptOrigin;
+  /** 渲染层组装的用户消息完整字段（选区魔法贴/网页调试卡/赛马结果卡）——
+   *  主进程权威消息库据此把用户消息落库（渲染层只是视图，不再落盘）。 */
+  selections?: ChatSelection[];
+  webDebugCard?: WebDebugCard;
+  raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
 }
 
 /** 渲染进程经 IPC 转发给主进程落盘的单条日志（与主进程 JSONL 行同构）。 */
@@ -1202,7 +1208,8 @@ export interface CyberSlotsApi {
   /** 中途迁移：普通会话 → 隔离会话。 */
   worktreeMigrate(req: WorktreeMigrateRequest): Promise<WorktreeMigrateResult>;
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
-  sessionMessagesSave(sessionId: string, messages: UnifiedMessage[]): Promise<void>;
+  /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
+  sessionMarkPlanImplemented(sessionId: string, messageId: string): Promise<boolean>;
   /** 全局搜索：跨会话搜索标题和消息内容。 */
   sessionSearch(req: SessionSearchRequest): Promise<SearchHit[]>;
   /** 导出单个会话为 Markdown（主进程弹保存对话框）。 */
@@ -1234,7 +1241,7 @@ export interface CyberSlotsApi {
   /** Steer the in-flight turn; resolves false when not steerable. */
   sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
   /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
-  sessionGoalSet(sessionId: string, objective: string, attachments?: string[]): Promise<void>;
+  sessionGoalSet(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void>;
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
   /** 原生 swarm 模式开关（kimi KAP agent_config.swarm_mode）。 */
   sessionSetSwarm(sessionId: string, active: boolean): Promise<void>;

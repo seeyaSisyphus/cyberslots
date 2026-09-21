@@ -9,7 +9,7 @@ import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } fr
 
 import type { AnswerPermissionRequest, FsCreateKind, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UnifiedMessage, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -59,23 +59,9 @@ import { notificationCenter } from './notify/NotificationCenter';
 import { log, logDir, writeRendererLogs, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { loadOutbox, saveOutbox } from './outbox';
 import { listDirs, listRoots } from './remote/fsBrowse';
+import { handleIpc as handle } from './util/ipcHandle';
 
-/**
- * IPC 统一包装：handler 抛错一律记 error 日志（含通道名与参数摘要）后原样
- * 回抛渲染层 —— 任何 UI 操作失败在日志里都能定位到具体通道。
- */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type IpcHandler = (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown;
-function handle(channel: string, fn: IpcHandler): void {
-  ipcMain.handle(channel, async (e, ...args) => {
-    try {
-      return await fn(e, ...args);
-    } catch (err) {
-      log.error('ipc', 'handler failed', { channel, args }, err);
-      throw err;
-    }
-  });
-}
+// 本文件 180+ 个 handler 统一走主进程唯一包装（见 util/ipcHandle.ts）；别名保持既有调用点不变。
 
 /** engineConfigsGet 的短 TTL 结果缓存 — 配置读取 + CLI 版本探测改走异步
  *  spawn（见 readEngineConfigs），主进程事件循环不再被 spawnSync 占住。 */
@@ -153,7 +139,11 @@ export function registerIpc(
   handle(IPC.trustConfirm, (_e, req: TrustConfirmRequest) => trustService.confirm(req.engine, req.cwd));
   handle(IPC.sessionList, () => sessions.list());
   handle(IPC.sessionPrompt, (_e, req: SessionPromptRequest) =>
-    sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin),
+    sessions.prompt(req.sessionId, req.text, req.attachments, req.effort, req.userMessageId, req.origin, {
+      selections: req.selections,
+      webDebugCard: req.webDebugCard,
+      raceResult: req.raceResult,
+    }),
   );
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
   handle(IPC.sessionRetryCancel, (_e, sessionId: string) => sessions.cancelAutoRetry(sessionId));
@@ -166,6 +156,11 @@ export function registerIpc(
     if (typeof text !== 'string' || !text.trim()) throw new Error('invalid note text');
     return sessions.appendSystemText(sessionId, text.slice(0, 600));
   });
+  // 「按此计划实施」落标：主进程直写 + 广播回声（桌面此前靠消息全量回写
+  // 持久化，渲染层落盘通道已拆除）。
+  handle(IPC.sessionMarkPlanImplemented, (_e, sessionId: string, messageId: string) =>
+    sessions.markPlanImplemented(sessionId, messageId),
+  );
   handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
     sessions.setSubagentModel(sessionId, engine, slug, model),
   );
@@ -227,9 +222,6 @@ export function registerIpc(
       settings.get(),
     );
   });
-  handle(IPC.sessionMessagesSave, (_e, sessionId: string, messages: UnifiedMessage[]) =>
-    sessions.saveMessages(sessionId, messages),
-  );
   // 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后落定 RPC 应答。
   handle(IPC.remoteQueueOpAck, (_e, opId: string, ok: boolean) => sessions.ackRemoteQueueOp(opId, ok));
   // fork / 切引擎产出新会话时挂「定时任务去向」rail：源会话有绑定任务才挂，
@@ -264,8 +256,8 @@ export function registerIpc(
   handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string) =>
     sessions.steer(sessionId, text, attachments, messageId),
   );
-  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[]) =>
-    sessions.setGoal(sessionId, objective, attachments),
+  handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string) =>
+    sessions.setGoal(sessionId, objective, attachments, userMessageId),
   );
   handle(IPC.sessionGoalControl, (_e, sessionId: string, action: GoalControlAction) =>
     sessions.controlGoal(sessionId, action),

@@ -18,25 +18,15 @@ import { IPC } from '@shared/ipc';
 import type { RemoteSettings, RemoteScreencastInputSettings } from '@shared/types';
 import type { SettingsStore } from '../config/settings';
 import { log } from '../log/logger';
+import { handleIpc, type IpcHandler } from '../util/ipcHandle';
 import { decryptSecret, encryptSecret, generateHostSecret, isSecretStorageAvailable } from './secretStore';
 import { generatePinSalt } from './inputUnlock';
 import type { RemoteService } from './remoteService';
 
 const SCOPE = 'remote.ipc';
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-type IpcHandler = (e: Electron.IpcMainInvokeEvent, ...args: any[]) => unknown;
-
-function handle(channel: string, fn: IpcHandler): void {
-  ipcMain.handle(channel, async (e, ...args) => {
-    try {
-      return await fn(e, ...args);
-    } catch (err) {
-      log.error(SCOPE, 'handler failed', { channel }, err instanceof Error ? err : undefined);
-      throw err;
-    }
-  });
-}
+/** 本文件 handler 绑定 remote.ipc scope，走主进程唯一包装（见 util/ipcHandle.ts）。 */
+const handle = (channel: string, fn: IpcHandler): void => handleIpc(channel, fn, SCOPE);
 
 /** 校验 relayUrl：仅 ws/wss、hostname 非空（path 建议 /ws 但不强制）。 */
 function sanitizeRelayUrl(raw: unknown): string | undefined {

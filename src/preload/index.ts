@@ -59,6 +59,7 @@ const api: CyberSlotsApi = {
   sessionWarmUp: (sessionId) => ipcRenderer.invoke(IPC.sessionWarmUp, sessionId),
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
   sessionAppendNote: (sessionId, text) => ipcRenderer.invoke(IPC.sessionAppendNote, sessionId, text),
+  sessionMarkPlanImplemented: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMarkPlanImplemented, sessionId, messageId),
     sessionSetSubagentModel: (sessionId, engine, slug, model) =>
       ipcRenderer.invoke(IPC.sessionSetSubagentModel, sessionId, engine, slug, model),
 
@@ -80,8 +81,6 @@ const api: CyberSlotsApi = {
   worktreeQuickCommit: (req) => ipcRenderer.invoke(IPC.worktreeQuickCommit, req),
   worktreeMigrate: (req) => ipcRenderer.invoke(IPC.worktreeMigrate, req),
   sessionMessagesGet: (sessionId) => ipcRenderer.invoke(IPC.sessionMessagesGet, sessionId),
-  sessionMessagesSave: (sessionId, messages) =>
-    ipcRenderer.invoke(IPC.sessionMessagesSave, sessionId, messages),
   sessionSearch: (req) => ipcRenderer.invoke(IPC.sessionSearch, req),
   sessionExport: (sessionId) => ipcRenderer.invoke(IPC.sessionExport, sessionId),
   sessionExportLogs: (sessionId) => ipcRenderer.invoke(IPC.sessionExportLogs, sessionId),
@@ -98,7 +97,7 @@ const api: CyberSlotsApi = {
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
   sessionSteer: (sessionId, text, attachments, messageId) =>
     ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId),
-  sessionGoalSet: (sessionId, objective, attachments) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments),
+  sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
   sessionMarkRead: (sessionId) => ipcRenderer.invoke(IPC.sessionMarkRead, sessionId),
