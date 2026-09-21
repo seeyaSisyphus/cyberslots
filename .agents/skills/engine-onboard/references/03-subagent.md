@@ -81,10 +81,27 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 ## 4. 结果
 
 - 落点：`content.text`（卡内文本）。渲染层标签按 `receipt ? 派发回执 : active ? 任务 : 结果摘要` 切换。
-- 截断：各家不同（claude 4000 / codex 尾部 2000 / KAP 2000 / opencode 父 part 输出），**新引擎要给个明确上限**。
+- 截断：**用共享常量** `SUBAGENT_TRANSCRIPT_ARG_MAX` / `SUBAGENT_TRANSCRIPT_OUTPUT_MAX`
+  （`@shared/subagentTranscript`，入参 2000 / 输出 4000）—— 2026-09-21 收敛前四家各写一份
+  且**值完全相同**，而当时文档与代码注释都写着「各家不同」（错结论，实测值一致、截断函数
+  同为 `truncateMiddle`）。新引擎直接 import，别自定上限。
 - 失败：`status:'failed'` + `content.text = error`；中断：`status:'canceled'`。
 - **不要**把任务书原文当结果（KAP 刻意让 `content.text === taskPrompt` 同源同规范化，靠全等去重；
   写成未经 trim 的原文会让任务书重复显示一遍）。
+
+## 4.5 子代理**用量**必须并入父回合（2026-09-21 立的契约）
+
+- **一条铁律**：子代理烧掉的 token 属于**它所在的那个回合** —— 必须并入 `turn.ended.usage`，
+  并按模型分账（`byModel`，各段之和 ≡ 总量；引擎未自报模型的部分由统计侧按残差归行模型）。
+  实测口径差：claude / opencode 都**只把子代理用量留在卡上或干脆丢掉**（opencode 连卡上都没有
+  —— 子会话 `step-finish` 落进了 `default: return`，代码注释声称的「子代理自己的 token 账」
+  全仓并不存在），codex / KAP 并入了总量但**记在主模型名下**。
+- **卡上的数字不是消费量**：claude 子代理卡的 `stats.totalTokens` 是**上下文大小**
+  （实测 13436 vs 该子代理真实消耗 38646，差 3 倍），**不能**拿它当用量并入统计。
+- **拿一次真机回合自证**：Σ各模型 ≡ 回合总量；子代理模型在 `byModel` 里有名有姓。
+  探针见 `scripts/probe-claude-usage-split.mjs`（真适配器 + 真 CLI，8 条断言）。
+- 统计侧实现：`UsageRow.byModel` → `SessionManager.rowSegments`（含残差）→ `usageStats`
+  按模型桶 / `ownUsageCost` / `turnUsageCosts`（四个出口，见 04-pitfalls 元坑 11）。
 
 ## 5. 八引擎能力矩阵（「完整」长什么样，以及对齐的现状）
 
@@ -99,6 +116,7 @@ kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事�
 | transcript **落盘路径** | ⚠️ 异步子代理 outputFile 轮询（只进进度行） | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ `log_uri` 未读 |
 | 可回放 / 导出 | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 | 状态机完整性 | ✅ | ✅ | ✅ | ✅ | ⚠️ 文本回执嗅探 | ❌ | ❌ | ⚠️ 派发 + 回合末收卡 |
+| 用量并入父回合 + 按模型分账 | ✅ 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 分账 2026-09-21 | ✅ 2026-09-21（此前**全丢**） | ⚠️ 引擎会话级增量隐含（协议无子代理用量字段，无法分账） | — | — | ❌ 冻结 |
 | 角色模型配置 | ✅ hotApply | ✅ spawn 级 | ✅ unified | ✅ 全局 env | ✅ config overlay | ❌ | ❌ | ❌ |
 | 并发 / 嵌套 | 并发✅ 嵌套只留一行 | 并发✅ 孙代理静默丢 | 并发✅ | 并发✅ 孙代不订阅 | fanout 拆 N 卡 | — | — | 多卡 / 嵌套无表达 |
 

@@ -35,14 +35,59 @@ description: 仅斜线命令触发（禁止 AI 自动触发）。把一个新引
 9. **禁把致命失败当正文**：引擎可能把致命错当普通文本吐回并正常 `end_turn`，必须尾部特征改判。
 10. **禁绕过平台层**：树杀、系统 Node 探测、npm 多根择优一律复用 `killTree` / `systemNode` / `npmGlobal`，不得手搓。
 11. **禁重复实现**：`toolCard` / `editCounts` / `shellCommand` / `turnWatchdog` / `compatAudit` /
-    `subagentTranscript` / **`turnUsage` / `backgroundLedger` / `subagentStream`** 等共享件
+    `subagentTranscript` / **`turnUsage` / `backgroundLedger` / `subagentStream` / `cliVersionProbe`** 等共享件
     已覆盖的能力，**适配器里不许再写第二遍**；也不要新增手写引擎数组
     （用 `Record<EngineId, …>` 或 `satisfies` 让编译器兜住）。
-    **门禁会拦**：`test/engineParity.guard.ts` 的 `DENY_RULES` 已覆盖八条
+    **门禁会拦**：`test/engineParity.guard.ts` 的 `DENY_RULES` 已覆盖 **10** 条
     （虚拟路径正则 / `chars÷1.7` 估算 / `cached > input` 嗅探 / 本地用量算术 /
-    裸计数账本 / 本地 `emitBackgroundStatus` / 转录下标记账 / 本地转录节流器）。
+    裸计数账本 / 本地 `emitBackgroundStatus` / 转录下标记账 / 本地转录节流器 /
+    **手写版本探测状态机** / **转录上限同值重声明**）。
     新引擎**不许**把这些形态带回来 —— 命中即门禁红。
 12. **禁假绿**：不许为让门禁过而把矩阵格子改 `waived`、写弱理由、或把锚点堆在文件头充数。
+    **「绿」的三种假象（都实测过，看到就先怀疑）**：
+    ① 根目录 `npx tsc --noEmit` 编译 **0 个文件**（solution 形态 tsconfig）—— 类型检查只认 `npm run typecheck`；
+    ② **夹具/stub 不覆盖新字段** —— 给共享件加了字段，而测试 stub 里没有它，那么「漏接线」
+       在测试里永远不报错（实测：`checkpointRow` 三个调用点漏一个，disposeAll 用例的 stub 快照
+       不带新字段，全绿）；**加字段的第一件事是 grep 所有构造该字段的 stub/夹具并补上**；
+    ③ **探针脚本构建失败但没人跑** —— 适配器新增 `@shared/*` import 后，写死 alias 的老探针
+       直接构建不过（实测 `probe-claude-adapter.mjs` 就这样烂了很久）。探针依赖按前缀解析，
+       且**收尾时复跑一次**。
+13. **禁漏出口**：共享件的一条语义往往有**多个出口**（快照 / 结算 / 退出冲账 / 同步 / 异步 /
+    按段计费…）。改语义或加字段时，先 grep 出**全部构造点与消费点**列成清单逐个勾掉，
+    **只改「主路径」必留出口**。实测两起：`byModel` 的 `checkpointRow` 三个调用点漏一个
+    （退出冲账把 sweep 已落盘的带分账行**整行覆盖**掉）；单回合费用出口没走残差规则
+    （气泡漏计主线程那段，子代理模型未命中费率时整条气泡都不显示）。
+
+## 提取 / 收敛纪律（把「各写一遍」收敛成共享件时用）
+
+**差异三分类**（迁移前逐字段摊平，见 `references/06` 的现状快照）：
+
+| 差异性质 | 处置 | 例（2026-09-21 收敛 CLI 版本探测时） |
+|---|---|---|
+| **协议知识**（跑哪条命令 / 超时 / stdout 格式 / 引擎自己的 env 表 / 源码树捷径） | **参数化注入**，留在适配器 | 超时 claude 10s、omp·dsh 8s、opencode 5s；`claudeSpawnEnv`；dsh 读 package.json |
+| **真缺陷**（同一件事各写对又写错） | **顺手修掉**，写清理由 + 补测试 | omp/opencode 改 CLI 路径不作废缓存；三家异步去重不带输入键（会把 A 的结果回给问 B 的人） |
+| **刻意分叉**（产品/协议上就该不同） | **登记**（矩阵 `waived` + 机制理由，或代码注释） | omp 按设计不并入 `BackgroundLedger`；antigravity 按冻结令保留手写副本 |
+
+**禁止沉默统一**：等价性靠「**既有测试一行不改全绿**」证明；把某家的超时/语义顺手"统一"掉，
+这份证明就没了。
+
+**提取状态机的额外要求**：先把**输入键**显式化（`cacheKey` 这类），并确认
+**缓存写入 / in-flight 去重 / 作废判断三处用的是同一个键** —— 只做两处的那个版本
+会在「先发的慢探测 + 后发换了入参」时把别人的结果写进当前键的缓存（实测踩到过）。
+
+**加/改门禁规则（deny）的 SOP**：① 判据取**绕不开的状态变量**（`PROBE_FAIL_TTL`/`cachedVersion`
+这类），**别取函数名** —— 迁移后的薄包装会保留原名，用函数名当判据会把自己的合法接线判成违例
+（第一次自检就这么炸的）；② 同时写正例（引用共享件 / 调用共享件 / 引用常量）与变体形样本；
+③ **放一个临时违例文件确认门禁真会红**，验完删掉。
+**R1 与 deny 的分工**：`check-reuse.mjs` 的 R1 只认 `function` / 箭头 const / `class`
+（**数值常量与状态变量抓不住**），所以「跨端纯函数与主进程基础设施」进 R1、
+「适配器侧常量与状态机」进 deny；冻结引擎的存量副本登记进规则的 `allowedFiles` 并写明冻结令依据。
+（R1 注释里还记着已知待收敛项 —— 如 engine 侧 `withTimeout` / `findFreePort` 各 2 份，
+收敛到 `util/async`、`util/net` 后再入名单。）
+
+**不提取的理由必须可对账**：凡写「各家口径互不相同，故留给适配器」这类注释，必须配
+grep 证据与日期。实测一句错注释（声称转录上限各家不同，实际四家值完全一致）把一次零风险
+收敛挡了整整一轮 —— **错注释会变成护身符**。
 
 ## 怎么跑（每阶段开始与结束都跑这三条）
 
@@ -58,7 +103,12 @@ npm run scope:check                        # 改动面边界（需先 --init 声
 ```bash
 node .agents/skills/engine-onboard/parity-report.mjs                # 总览 + 硬违例 / 弱提示
 node .agents/skills/engine-onboard/parity-report.mjs --engine dsh   # 单引擎 30 面逐条表态
+node .agents/skills/engine-onboard/reuse-audit.mjs                  # 复用审计：同一符号在 ≥3 家各写一遍
 ```
+
+复用审计把「还有哪些可以提取」从主观变成可枚举（2026-09-21 用它一次列出 5 处：
+版本探测 ×5、错误分类 ×4、转录上限 ×4、工具词表 ×4、`num/str` ×4-5，并据此判定
+两条**值得做**、两条**按设计不做**）。扫出来的差异按上面「差异三分类」处置。
 
 本 skill 不内嵌扫描实现 —— 门禁在 `test/engineParity.matrix.ts`（矩阵，单一真源）与
 `test/engineParity.guard.ts`（抽取器 + 规则）。**开工前先读矩阵**：它是「这个引擎在所有
@@ -68,7 +118,7 @@ node .agents/skills/engine-onboard/parity-report.mjs --engine dsh   # 单引擎 
 
 | 阶段 | 结束时可用 | 必须产出 | 必须过的门 | 可并行子代理 |
 |---|---|---|---|---|
-| **P0 侦察** | 拿到协议事实，不写生产代码 | 协议探针（帧样本 / 能力清单 / **缺席面清单**） | 每条「缺席」都有原始报文或命令行证据，不许凭猜 | ✅ 每通道一个 |
+| **P0 侦察** | 拿到协议事实，不写生产代码 | 协议探针（帧样本 / 能力清单 / **缺席面清单**） | **凡「引擎报了什么 / 含不含谁 / 数字是什么口径」的判断都要原始帧**（不止缺席面）：读代码与看历史落盘都会推错 —— 实测 `result.usage` 被推断为「回合累计（应含子代理）」，真机帧证明**只含主线程**；子代理卡上的 `totalTokens` 是**上下文大小**不是消费量（实测 13436 vs 真实消耗 38646）。探针输出末尾给**判定行**（假设 A / 假设 B / INCONCLUSIVE + 差额），别只堆帧让人自己看 | ✅ 每通道一个 |
 | **P1 协议层** | 能起进程、发一轮、收一轮 | `src/main/engine/<id>/{X}Adapter.ts` + `resolve<X>.ts` + 单测 | 8 个必需方法全实现；`start/prompt/cancel/dispose` 单测绿 | ❌ 独占 |
 | **P2 注册层** | 引擎在选择器/设置页可见、可开会话 | 矩阵 30 面**逐格填值**（`registered` / `waived`+理由）；能 `satisfies Record<EngineId,…>` 的声明点一律改 | `npm run typecheck` 绿 + 门禁无硬违例（零静默漏配） | ⚠️ 仅填格子可并行 |
 | **P3 事件与兜底层** | 事件投影正确，UI 不再显示别家语义 | 39 个 `EngineEvent` 映射；**所有 fallback 面显式表态**（走默认也必须说明） | 门禁 `FACE_UNREGISTERED` / `WAIVER_STALE` 为 0 | ✅ 事件层 / 兜底层可拆 |
@@ -98,8 +148,11 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 - [ ] 矩阵 30 面逐格有值；每个 `waived` 都有**机制级**理由；**本引擎没有 `legacy` 格子**（已机制化：不在 `LEGACY_BASELINE_ENGINES` 基线名单里的引擎出现 legacy 格 = 硬违例 `LEGACY_NOT_FOR_NEW_ENGINE`）
 - [ ] P6 坑位锚点在该引擎测试目录内命中，且紧贴真实用例（未被 skip）
 - [ ] 无新增手写引擎数组；无重复实现共享件已覆盖的能力
+- [ ] **改共享语义/加字段时已做出口清点**：所有构造点（grep 得出）与所有消费点（快照 / 结算 / 退出冲账 / 同步 / 异步 / 按段计费）逐个接过新字段
+- [ ] **新字段的 stub/夹具已补**（否则漏接线在测试里永远绿）
+- [ ] **探针脚本收尾复跑过一次**（不是只写不跑）
 - [ ] 子代理三件套在双端验过（或矩阵 `waived` + 证据）
-- [ ] 12 条核心红线逐条自查，无一条「先欠着」
+- [ ] 13 条核心红线逐条自查，无一条「先欠着」
 - [ ] `npm run scope:check` 绿；文档已补一条
 
 ## 相关分册
@@ -109,7 +162,7 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 | `references/01-registries.md` | 待登记面清单与「有无编译期强制」 |
 | `references/02-contract.md` | `EngineAdapter` 全成员 + `EngineEvent` 全量 + 降级矩阵 |
 | `references/03-subagent.md` | 子代理三件套逐字段要求（任务卡 / 过程流 / 结果） |
-| `references/04-pitfalls.md` | 10 类元坑 + 逐引擎坑索引（含 file:line 证据） |
+| `references/04-pitfalls.md` | 13 类元坑 + 逐引擎坑索引（含 file:line 证据） |
 | `references/05-ui-parity.md` | 双端卡片字段要求 + 静默兜底点 + engineId 硬编码白名单 |
 | `references/06-current-status-semantics.md` | 七引擎逐字段**现状快照**（用量/账本/子代理流/工具卡/错误面的差异矩阵）+ **S1–S5 各批的实施结果与未做项** —— **设计新提取物前必读**；快照非契约，代码变了以代码为准 |
 
@@ -123,5 +176,8 @@ P3 结束即「好用」；P4/P5 是「对齐」；P6 是「不返工」。
 | `src/main/engine/subagentStream.ts` | 子代理过程流组装（续写游标 / 环形窗口 / 尾沿现场读值 / 结构事件先冲刷 / 进度行 / 按 id 修补） | claude / codex / KAP / opencode |
 | `src/shared/virtualPath.ts` | 虚拟命名空间路径判据 | 适配器 / SessionManager / changeTracker / 渲染层 |
 | `src/shared/usageSummary.ts` | 读时归一（存量行安全网）+ **渲染层/移动端可用的** `normalizeInputTokens` | 统计聚合 / 移动端 |
+| `src/main/engine/cliVersionProbe.ts` | CLI 版本探测状态机（缓存 / 失败 TTL / **输入变化作废** / **同键 in-flight 去重** / `peek` 只读）+ 同步异步共用一份缓存；跑哪条命令、超时、stdout 解析、env 表、源码树捷径全部注入 | claude / omp / opencode / dsh（**antigravity 按冻结令保留自持副本**） |
+| `src/shared/subagentTranscript.ts` | 子代理转录文本口径：`truncateMiddle`（头+…+尾）、正文 8KB 上限、**工具入参与输出上限（2000 / 4000）**、任务书捕获与 `TASK_PROMPT_MAX` | 适配器 / 远端投影 / SessionManager |
+| `src/main/engine/turnRetry.ts` | 回合错误分类与可重试判定（**声明位 `error.code` / `error.transient` 优先于文本嗅探**） | SessionManager 唯一入口 |
 
-配套强制：`test/engineParity.guard.ts` 的 `DENY_RULES`（八条，见红线 11）+ `test/engineParity.test.ts` 的自检（注入合成样本断言八条规则真会拦、正例零误报）。
+配套强制：`test/engineParity.guard.ts` 的 `DENY_RULES`（**10** 条，见红线 11）+ `test/engineParity.test.ts` 的自检（注入合成样本断言 10 条规则真会拦、正例零误报）+ `scripts/check-reuse.mjs` 的 R1（跨端/基础设施唯一真源）与 R3（移动端投影 parity）+ `test/skillDocCounts.test.ts`（**本册与 references 的活计数对账**：门禁条数 / 红线数 / 元坑数 / 矩阵面数 / 转录上限 —— 改规则或加面时它会替你发现文档里的旧数字；**只对账「数字与清单长度」**，删条目/改结论不在其覆盖内）。

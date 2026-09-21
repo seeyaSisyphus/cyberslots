@@ -101,3 +101,12 @@ capabilities = { goal: !!adapter.setGoal, steer: !!adapter.steer, fork: !!adapte
   （用于把未终态工具卡标取消）。未知值**必须归一**并记 `compatAudit`，透传会让它静默走「非 error」分支。
 - **压缩回合**必须以 `stopReason:'background' + backgroundKind:'compact'` 收尾，否则渲染层拿旧
   usage 重复触发自动压缩 → 死循环。
+- **回合用量必须含「本回合所有模型」的消耗，并按模型分账**（2026-09-21 立）：一个回合可能对
+  多个模型发生调用（子代理默认跑子代理模型、引擎内部还有次级模型调用），而回合行只有一个
+  `model` 字段 —— 只取其一会把另一部分**记到主模型名下**或**整笔丢掉**。契约：
+  `turn.ended.usage.byModel` 列出本回合每个模型的 token（各段之和 ≡ 总量；引擎未自报模型的
+  部分由统计侧**残差归行模型**）。实测坑：claude 的 `result.usage` **只含主线程调用**
+  （子代理每次调用在 `result.modelUsage` 里另立条目 —— 只用前者会让整个子代理消耗在会话累计
+  与全局统计里消失，用户报的「用了 k3 但总计里查无此模型」就是这个根因）。
+  **新引擎的验收判据**：拿一次真机回合，断言 Σ各模型 ≡ 回合总量，且子代理模型在 `byModel`
+  里有名有姓（`scripts/probe-claude-usage-split.mjs` 是现成样板）。

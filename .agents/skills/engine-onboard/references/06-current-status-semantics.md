@@ -307,8 +307,14 @@ setLine / clearLineSource / flush / flushIfDirty / cancel / close` + `line` / `t
 工具结果幂等守卫（opencode）、工具文本截断上限（**各家不同，共享件不截**：
 claude 4000 / codex 2000 尾截 / KAP 入参 2000 + 输出 4000）。
 
+> **2026-09-21 更正**：上面这句「各家不同」**是错的** —— 复用审计（`reuse-audit.mjs`）扫出
+> 四家 `SUBAGENT_TRANSCRIPT_ARG_MAX = 2000` / `_OUTPUT_MAX = 4000` **值完全相同**，截断函数
+> 同为 `truncateMiddle`，差别只在传进去的正文是什么。上限已收敛进
+> `@shared/subagentTranscript`（见 `## ⑪`）。原文保留以存史，但**不要**再据此判断「不能统一」。
+
 **门禁**：新增两条 denylist 规则（`deny.local-transcript-index-bookkeeping` /
 `deny.local-transcript-coalescer`），denylist 自检扩到**八条规则**全覆盖。
+（2026-09-21 又加两条 → 现为 **10** 条，见 `## ⑪`。）
 
 **验证**：`npm run typecheck` 绿；`npm test` **451/452 文件 / 3997/3998 用例**
 （唯一失败是本机 `resolveClaude.test.ts` 的既有环境性漂移）；`npm run build:mobile` 绿；
@@ -856,6 +862,65 @@ transient?: boolean;  // 产出点显式声明的瞬时性
 （真起 claude 多子代理）等**长时真机探针** —— 它们验的是**引擎线上事实**而非本次代码，
 且会消耗真实额度；需要时说一声我跑。**真机点击级**（桌面点压缩 / 手机端看环）本环境无设备，
 已用上面那条端到端集成用例替代（少了渲染层一环，其余全链真连）。
+
+---
+
+## ⑪ E1–E4 收敛实施结果（2026-09-21）
+
+本轮是 **S1–S5 之后的第二轮收敛**：S1–S5 把「五条提取面」立起来，这一轮用
+**复用审计**（`reuse-audit.mjs`，本次新增）扫出剩余的「同符号 ≥3 处各写一遍」，
+按 SKILL 的「差异三分类」处置。
+
+### E1 CLI 版本探测：5 份 → 1 份（`src/main/engine/cliVersionProbe.ts`）
+
+- **收什么**：缓存 / 失败 TTL(5min) / **输入变化作废** / **同键 in-flight 去重** 的状态机，
+  同步与异步共用一份缓存，`peek()` 只读不 spawn。
+- **注入什么**（协议知识留各家）：`resolve`（跑哪条命令，含 claude 的 env 表）、
+  `timeoutMs`（实测 claude 10s / omp·dsh 8s / opencode 5s）、`parse`（版本串格式）、
+  `readDirect`（dsh 源码树读 package.json 的捷径）、`cacheKey`。
+- **顺手封掉的三个真缺陷**（Opus 复核时又补认了第三条）：
+  ① omp/opencode **入参变化不作废缓存**（改了 CLI 路径，版本读数与「以版本为闸」的能力门还是旧 CLI 的）；
+  ② claude/omp/opencode 的异步去重**不带输入键**（并发问两个不同路径，第二个拿到第一个的结果）；
+  ③ **claude 异步探测的 env 缺失**（旧代码 `spawnProbe(spec, 10_000)` 直接传 `resolveClaudeCli` 的产物，
+     而该 spec **不带 `env`** → npm `cli.js` 形态下（`command === process.execPath`）子进程缺
+     `ELECTRON_RUN_AS_NODE=1`，会把 Electron 二进制当 app 拉起 → 超时 → 异步路径报「未安装」，
+     与**同步**路径（有 `claudeSpawnEnv`）结论分叉）。新实现在 `resolve` 里统一求值 env，两路一致。
+- **自查额外堵的一处**：`settleByKey` —— 先发的慢探测完成时键已换，其结果不得写进当前键的
+  缓存（变异验证：去掉守卫对应测试即红）。
+- **真机验证**：`scripts/probe-cli-version.mjs` —— claude 2.1.274 / omp 18.1.18 /
+  opencode 1.18.31 / dsh 0.1.1-rc.2，四家同步与异步读数一致；入参变化作废语义实测生效。
+- **未迁**：antigravity（`AGENTS.md:61-66` 冻结），其副本登记进新 deny 规则的 `allowedFiles`。
+
+### E2 转录截断上限：4 份 → 1 份（`@shared/subagentTranscript`）
+
+四家值**完全相同**（2000 / 4000）、截断函数同为 `truncateMiddle`；旧注释「口径互不相同」
+是错的（**正是它挡住了这次收敛**，同时该错话还扩散到了 `03-subagent.md` 与本册上文）。
+四个适配器改为 import 共享常量；`subagentStream.ts` 的错注释一并更正。
+
+### E3 门禁看住上述两条（`DENY_RULES` 8 → 10）
+
+- `deny.hand-rolled-version-probe`：判据取**绕不开的状态变量**
+  （`PROBE_FAIL_TTL` / `cachedVersion` / `failedAt` / `probedEntry|probedKey`）——
+  第一版把函数名也算进去，立刻误报迁移后的合法薄包装（4 处），收窄后干净。
+- `deny.local-transcript-caps`：只认**定义形态**（`= 数值`），引用放行。
+- 两条都补了自检样本（正例零误报 + 变体形必拦），并**实测「真会拦」**：临时放一个违例文件
+  → 门禁红并点名两条；删掉 → 绿。
+
+### 本轮同期完成的「按模型分账」（不属 E1–E4，但同一批）
+
+回合用量按模型分账落地：`UsageInfo.byModel`（各段之和 ≡ 总量；未自报模型的部分由统计侧
+**残差归行模型**）→ `UsageRow.byModel` → `usageStats` 按模型桶 / `ownUsageCost` /
+`turnUsageCosts`（**四个出口**）。真机证据：claude 的 `result.usage` **只含主线程调用**
+（子代理在 `result.modelUsage` 另立条目），opencode 的子会话用量此前**完全丢弃**；
+两家已修（codex/KAP 从「并入但记在主模型名下」改为分账），omp 协议无子代理用量字段
+（无法分账，已在上文登记）。
+
+### 验证
+
+`npm run typecheck`（node + web + hooks-guard + check-reuse）绿；全量 `npm test`
+**4093 passed / 1 failed**（唯一失败＝本机 `resolveClaude.test.ts` 既有环境性漂移）；
+`build:mobile` 绿；`test/engineParity.test.ts` 15/15 绿；三个真机探针全绿
+（`probe-cli-version.mjs` / `probe-claude-usage-split.mjs` / `probe-opencode-subagent-usage.mjs`）。
 
 ---
 
