@@ -19,6 +19,9 @@ import { Decoration, EditorView, GutterMarker, ViewPlugin, highlightTrailingWhit
 import { tags } from '@lezer/highlight';
 import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, WrapText, X } from 'lucide-react';
 
+import { LANG_BY_EXT } from '@shared/highlightLangs';
+import { repairStrayFence } from '@shared/mdFence';
+import { MdFenceScope } from '../../mdFence';
 import type { CodeSelection } from '@shared/types';
 import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
@@ -26,6 +29,7 @@ import { BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { translate, useT, type MsgKey, type TParams } from '../../i18n';
 import { useEscClose } from '../../hooks/useEscClose';
+import { copyText } from '../../lib/clipboard';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { anyOverlayOpen } from '../../shortcuts';
 import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
@@ -38,30 +42,10 @@ import {
 import MdLink from '../MdLink';
 import { Tip } from '../Tip';
 
-
 import type { OpenTarget } from '@shared/ipc';
+import { IconButton } from '../IconButton';
 
-/** ext → highlight.js language id（常见别名修正） */
-const LANG_BY_EXT: Record<string, string> = {
-  ts: 'typescript',
-  tsx: 'typescript',
-  js: 'javascript',
-  jsx: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  py: 'python',
-  rs: 'rust',
-  rb: 'ruby',
-  kt: 'kotlin',
-  yml: 'yaml',
-  ps1: 'powershell',
-  sh: 'bash',
-  toml: 'ini',
-  vue: 'xml',
-  html: 'xml',
-  htm: 'xml',
-  svg: 'xml',
-};
+// 扩展名 → highlight.js 语言的表已下沉 @shared/highlightLangs（与手机端同一份）。
 
 /** git 状态徽标配色（与文件树 GIT_COLORS 同语义）：新增绿 / 修改琥珀 / 删除红 / 重命名蓝。 */
 const GIT_BADGE_CLS: Record<string, string> = {
@@ -352,7 +336,6 @@ const CM_BASIC_SETUP = {
   completionKeymap: true,
   foldKeymap: true,
 } as const;
-
 
 /** 行首缩进数（tab 按 1 计）。 */
 const countIndent = (s: string): number => {
@@ -1350,7 +1333,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     if (zone.hasAttribute('data-pv-virtual')) {
       const full = textRef.current ?? '';
       window.getSelection()?.removeAllRanges();
-      void navigator.clipboard.writeText(full).then(() => {
+      // 反馈不是「已复制」而是行数，所以直接用 copyText 的布尔结果驱动本地提示；
+      // 失败时不再假装复制成功（旧写法 .then 只在成功时跑，但成功判定依赖 promise 成立而非写入成功）。
+      void copyText(full).then((ok) => {
+        if (!ok) return;
         setCopiedAllLines(countTextLines(full));
         setTimeout(() => setCopiedAllLines(null), 1600);
       });
@@ -2095,26 +2081,32 @@ function PreviewFindBar({
               spellCheck={false}
               className={`cm-vsf-input${noResults ? ' cm-vsf-no-match' : ''}`}
             />
-            <button type="button" onClick={onToggleCase} title={t('fpFindMatchCase')} className={`cm-vsf-toggle${caseSensitive ? ' active' : ''}`}>
+            <IconButton  onClick={onToggleCase} bare
+            label={t('fpFindMatchCase')} className={`cm-vsf-toggle${caseSensitive ? ' active' : ''}`}>
               Aa
-            </button>
-            <button type="button" onClick={onToggleWord} title={t('fpFindWholeWord')} className={`cm-vsf-toggle${wholeWord ? ' active' : ''}`}>
+            </IconButton>
+            <IconButton  onClick={onToggleWord} bare
+            label={t('fpFindWholeWord')} className={`cm-vsf-toggle${wholeWord ? ' active' : ''}`}>
               ab
-            </button>
-            <button type="button" onClick={onToggleRegex} title={t('fpFindRegexp')} className={`cm-vsf-toggle${regexp ? ' active' : ''}`}>
+            </IconButton>
+            <IconButton  onClick={onToggleRegex} bare
+            label={t('fpFindRegexp')} className={`cm-vsf-toggle${regexp ? ' active' : ''}`}>
               .*
-            </button>
+            </IconButton>
           </div>
           <span className={`cm-vsf-count${noResults ? ' cm-vsf-no-results' : ''}`}>{count}</span>
-          <button type="button" onClick={onPrev} title={t('fpFindPrevious')} className="cm-vsf-icon-btn">
+          <IconButton  onClick={onPrev} bare
+          label={t('fpFindPrevious')} className="cm-vsf-icon-btn">
             <VsFindGlyph path={VS_FIND_ICON_PATHS.arrowUp} />
-          </button>
-          <button type="button" onClick={onNext} title={t('fpFindNext')} className="cm-vsf-icon-btn">
+          </IconButton>
+          <IconButton  onClick={onNext} bare
+          label={t('fpFindNext')} className="cm-vsf-icon-btn">
             <VsFindGlyph path={VS_FIND_ICON_PATHS.arrowDown} />
-          </button>
-          <button type="button" onClick={onClose} title={t('close')} className="cm-vsf-icon-btn cm-vsf-close">
+          </IconButton>
+          <IconButton  onClick={onClose} bare
+          label={t('close')} className="cm-vsf-icon-btn cm-vsf-close">
             <VsFindGlyph path={VS_FIND_ICON_PATHS.close} />
-          </button>
+          </IconButton>
         </div>
       </div>
     </div>
@@ -2203,7 +2195,9 @@ function MdSelectionArea({
       onKeyUp={(e) => { if (e.shiftKey) evalSelection(); }}
     >
       <div className="md-body px-4 py-3">
-        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} /> }}>{text}</ReactMarkdown>
+        {/* repairStrayFence + MdFenceScope：此前本站点两者都缺 —— 游离围栏会吞掉其后
+            整段正文，且未闭合围栏的伪巨型代码块会被折叠成几行预览。 */}
+        <MdFenceScope text={repairStrayFence(text)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} /> }}>{repairStrayFence(text)}</ReactMarkdown></MdFenceScope>
       </div>
       {selBtn && (
         <button
@@ -2234,7 +2228,6 @@ function MdSelectionArea({
     </div>
   );
 }
-
 
 /** 从选区端点向上找最近的预览行元素（data-ln），返回其 1-based 行号；
  *  找不到（选区不在代码行内 / 停在 spacer）返回 null。 */
@@ -2531,7 +2524,6 @@ function NumberedSource({
     e.preventDefault();
     e.clipboardData.setData('text/plain', lines.slice(sLn - 1, eLn).join('\n'));
   };
-
 
   return (
     <div
@@ -2869,7 +2861,7 @@ function UnsavedChangesDialog({
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`w-[320px] rounded-[24px] border border-line bg-bg px-5 pb-4 pt-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`w-[320px] rounded-modal border border-line bg-bg px-5 pb-4 pt-4 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="text-sm font-semibold">{t('fpUnsavedTitle')}</div>
         <div className="mt-2 text-[12px] leading-5 text-ink-soft">
@@ -2934,14 +2926,6 @@ function IconBtn({
     </Tip>
   );
 }
-
-
-
-
-
-
-
-
 
 /** 文件预览 HTML 沙箱：与代码块预览共用 cs-preview:// 管道（响应头 CSP
  *  default-src 'none' / 外部资源默认全禁 / iframe 无 allow-same-origin）。

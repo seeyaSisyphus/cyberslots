@@ -18,6 +18,7 @@
 import { execFile } from 'node:child_process';
 
 import { log } from '../log/logger';
+import { sleep } from '../util/async';
 
 const SCOPE = 'remote.lanrelay';
 /** zombie 判定复探间隔：健康实例 renderer 崩溃重载通常在数秒内完成，避免误杀在途重载。 */
@@ -103,10 +104,6 @@ export async function reclaimOrphanedRelay(port: number): Promise<ReclaimResult>
 }
 
 // ------------------------------------------------------------ internals
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
 
 /** 查端口占位者及其父进程形态（一条 PowerShell 完成，输出单行 JSON）。导出供诊断/探针只读复用。 */
 export function queryPortHolder(port: number): Promise<PortHolder | null> {

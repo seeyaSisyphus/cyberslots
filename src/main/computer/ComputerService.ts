@@ -35,7 +35,6 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
-import { createServer as createNetServer } from 'node:net';
 import { join } from 'node:path';
 
 import { app, desktopCapturer, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
@@ -56,8 +55,11 @@ import type {
 
 import type { SettingsStore } from '../config/settings';
 import { codexMcpOverrideArgs } from '../extension/mcpProjection';
+import { L } from '../i18n';
 import { log } from '../log/logger';
+import { sleep } from '../util/async';
 import { writeJsonAtomicSync } from '../util/atomicFile';
+import { findFreePort } from '../util/net';
 import { ActingLedger } from '../actingLedger';
 import { ComputerHost } from './ComputerHost';
 import { MCP_SERVER_NAME, MCP_SERVER_SCRIPT } from './mcpServerScript';
@@ -101,8 +103,8 @@ const SCREENSHOT_FALLBACK_MAX_DIM = 1024;
  *  目标 —— 只有浏览器才追加独立 --user-data-dir（Electron 应用有自己的 userData
  *  语义，改写其目录会导致应用数据丢失，代价远大于撞单实例锁）。 */
 const BROWSER_LAUNCH_BASENAMES = new Set(['chrome', 'msedge', 'brave', 'vivaldi', 'chromium', 'opera']);
-/** 轮询等待实现（模块级 const，测试可用假定时器接管避免真等）。 */
-const cdpSleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+/** 轮询等待（实现下沉 util/async，全仓唯一；测试仍可用假定时器接管避免真等）。 */
+const cdpSleep = sleep;
 
 /** MCP 工具调用结果（MCP content 数组形状，脚本侧原样透传）。 */
 interface ToolResult {
@@ -191,7 +193,6 @@ export class ComputerService {
   /** 最近一次窗口截图的坐标映射（后台模式 handle 坐标动作换算用）。 */
   private lastWinShot: { handle: number; winW: number; winH: number; imgW: number; imgH: number } | undefined;
 
-
   /** CDP 接管委托（launch cdp:true 时调用，返回注入 browser 工具集的成败；
    *  由 index.ts 启动时接线 BrowserService 侧；未接线则降级提示，不影响启动）。 */
   attachCdpApp?: (req: {
@@ -279,7 +280,6 @@ export class ComputerService {
     this.ownerSessionId = sessionId;
     this.ownerLastActionAt = Date.now();
   }
-
 
   /**
    * 后台模式坐标/目标路由：id 直接透传（侧车 UIA 模式级联）；
@@ -1107,7 +1107,7 @@ export class ComputerService {
     const launchArgs = [...extraArgs];
     let port = 0;
     if (cdp) {
-      port = await freePort();
+      port = await findFreePort();
       launchArgs.push(`--remote-debugging-port=${port}`);
       // Chromium 单实例坑：同 user-data-dir 已有实例时，新进程把命令行转交旧实例
       // 后立即退出，调试端口永不监听（对用户日常开着的 Chrome launch cdp 必撞）。
@@ -1207,12 +1207,12 @@ export class ComputerService {
         turnId: 0,
         requestId,
         isQuestion: false,
-        title: `[桌面] ${summary}`,
+        title: `${L('[桌面]', '[Desktop]')} ${summary}`,
         body: reason,
         options: [
-          { optionId: 'allow', name: '允许', kind: 'allow_once' },
-          { optionId: 'allow_session', name: '本会话允许', kind: 'allow_always' },
-          { optionId: 'reject', name: '拒绝', kind: 'reject_once' },
+          { optionId: 'allow', name: L('允许', 'Allow'), kind: 'allow_once' },
+          { optionId: 'allow_session', name: L('本会话允许', 'Allow for session'), kind: 'allow_always' },
+          { optionId: 'reject', name: L('拒绝', 'Reject'), kind: 'reject_once' },
         ],
         origin: 'computer',
         computerAction: preview,
@@ -1386,7 +1386,6 @@ export class ComputerService {
     return sampleBitmap(bmp, size.width, size.height, channels);
   }
 
-
   /**
    * 写后自动验证：取最新帧采样并与上一帧比对，产出 `[verify] 屏幕像素变化 N%`
    * 摘要（<2% 追加「几乎无变化」提示）。首帧/分辨率变化/取帧失败 → 不产生摘要
@@ -1467,18 +1466,7 @@ function appendText(result: ToolResult, line: string): void {
   else result.content.unshift({ type: 'text', text: line });
 }
 
-/** 取一个 127.0.0.1 空闲 TCP 端口（listen(0) 取号后立刻关闭）。 */
-function freePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createNetServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const address = srv.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      srv.close(() => (port > 0 ? resolve(port) : reject(new Error('未能分配空闲端口'))));
-    });
-  });
-}
+/* 空闲端口探测已下沉 util/net（browser 与 computer 共用唯一实现）。 */
 
 /** launch 目标是否为 Chromium 系浏览器主程序（按 path/name 的 basename 判定，
  *  兼容带/不带 .exe、全路径/裸名形态）。 */

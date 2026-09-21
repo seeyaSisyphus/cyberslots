@@ -21,7 +21,7 @@ import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
 import { ENGINE_LABELS } from './EngineIcon';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { describeCrons, describeOnce } from './cron/cronFmt';
+import { describeCrons, describeOnce } from '@shared/cronFmt';
 
 export interface CronRailView {
   /** 源会话（fork / 切引擎前的父会话）。 */

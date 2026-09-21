@@ -8,6 +8,7 @@
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 
+import { truncateOneLine } from '@shared/text';
 import type { McpServerEntry, McpTestResult, McpToolInfo } from '@shared/types';
 
 const TEST_TIMEOUT_MS = 10_000;
@@ -21,11 +22,6 @@ interface RpcError {
 
 function isRpcError(v: unknown): v is RpcError {
   return !!v && typeof v === 'object' && typeof (v as RpcError).message === 'string';
-}
-
-function truncate(text: string, max = 200): string {
-  const flat = text.replace(/\s+/g, ' ').trim();
-  return flat.length > max ? `${flat.slice(0, max)}…` : flat;
 }
 
 /** 服务端 tools/list 响应可能包在 {tools:...} 或 {result:{tools:...}} 里。 */
@@ -121,7 +117,7 @@ function stdioTest(entry: McpServerEntry): Promise<{ tools: McpToolInfo[]; serve
         pending.delete(msg.id);
         clearTimeout(p.timer);
         if (msg.error !== undefined && msg.error !== null) {
-          p.reject(new Error(isRpcError(msg.error) ? truncate(msg.error.message, 300) : truncate(JSON.stringify(msg.error), 300)));
+          p.reject(new Error(isRpcError(msg.error) ? truncateOneLine(msg.error.message, 300) : truncateOneLine(JSON.stringify(msg.error), 300)));
         } else {
           p.resolve(msg.result);
         }
@@ -170,18 +166,18 @@ function stdioTest(entry: McpServerEntry): Promise<{ tools: McpToolInfo[]; serve
         parseLines();
       });
       proc.stderr.on('data', (chunk: Buffer) => {
-        stderr = truncate(stderr + chunk.toString('utf8'), 500);
+        stderr = truncateOneLine(stderr + chunk.toString('utf8'), 500);
       });
       proc.on('error', (err) => {
         const code = (err as NodeJS.ErrnoException).code;
         const command = transport.command || 'command';
         if (code === 'ENOENT') settleReject(new Error(`Command not found: ${command}`));
         else if (code === 'EACCES' || code === 'EPERM') settleReject(new Error(`Command permission denied: ${command}`));
-        else settleReject(new Error(truncate(err.message, 300)));
+        else settleReject(new Error(truncateOneLine(err.message, 300)));
       });
       proc.on('exit', (code, signal) => {
         if (settled) return;
-        const suffix = stderr ? ` · ${truncate(stderr, 160)}` : '';
+        const suffix = stderr ? ` · ${truncateOneLine(stderr, 160)}` : '';
         settleReject(new Error(`MCP server exited before tools/list${code === null ? '' : ` (exit ${code})`}${signal ? ` signal ${signal}` : ''}${suffix}`));
       });
     };
@@ -212,7 +208,7 @@ function stdioTest(entry: McpServerEntry): Promise<{ tools: McpToolInfo[]; serve
 // ----------------------------------------------------------------- HTTP
 
 function httpResultText(status: number, body: string): string {
-  const clean = truncate(body, 180);
+  const clean = truncateOneLine(body, 180);
   return `HTTP ${status}${clean ? ` · ${clean}` : ''}`;
 }
 
@@ -290,7 +286,7 @@ async function httpTest(entry: McpServerEntry): Promise<{ tools: McpToolInfo[]; 
   if (init.payload !== undefined) {
     const payload = init.payload as { error?: unknown };
     if (payload && typeof payload === 'object' && payload.error !== undefined && payload.error !== null) {
-      throw new Error(isRpcError(payload.error) ? truncate(payload.error.message, 300) : truncate(JSON.stringify(payload.error), 300));
+      throw new Error(isRpcError(payload.error) ? truncateOneLine(payload.error.message, 300) : truncateOneLine(JSON.stringify(payload.error), 300));
     }
   }
   const endpoint = init.endpoint ?? transport.url;
@@ -310,7 +306,7 @@ async function httpTest(entry: McpServerEntry): Promise<{ tools: McpToolInfo[]; 
   if (listed.payload === undefined) throw new Error('MCP server returned no tools/list result');
   const payload = listed.payload as { error?: unknown; result?: unknown };
   if (payload && typeof payload === 'object' && payload.error !== undefined && payload.error !== null) {
-    throw new Error(isRpcError(payload.error) ? truncate(payload.error.message, 300) : truncate(JSON.stringify(payload.error), 300));
+    throw new Error(isRpcError(payload.error) ? truncateOneLine(payload.error.message, 300) : truncateOneLine(JSON.stringify(payload.error), 300));
   }
   return { tools: extractTools(payload && typeof payload === 'object' ? payload.result : payload) };
 }
@@ -325,6 +321,6 @@ export async function testMcpServer(entry: McpServerEntry): Promise<McpTestResul
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     const status: McpTestResult['status'] = /timeout|aborted/i.test(message) ? 'timeout' : 'error';
-    return { ok: false, status, error: truncate(message, 500), tools: [], ms: Date.now() - started };
+    return { ok: false, status, error: truncateOneLine(message, 500), tools: [], ms: Date.now() - started };
   }
 }

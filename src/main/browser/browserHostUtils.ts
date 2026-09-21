@@ -4,7 +4,7 @@
  * 受管/日常两种宿主共用，避免各自复制一份生命周期样板。
  */
 
-import { createServer } from 'node:net';
+import { sleep } from '../util/async';
 
 /** CDP 就绪探测默认超时（受管/日常宿主共用）。 */
 export const READY_TIMEOUT_MS = 30_000;
@@ -50,19 +50,5 @@ export async function waitForDevtools(port: number, timeoutMs = READY_TIMEOUT_MS
   }
 }
 
-/** 自由端口探测（绑定即释放；与既有实现语义一致）。 */
-export function findFreePort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const srv = createServer();
-    srv.once('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const address = srv.address();
-      const port = typeof address === 'object' && address ? address.port : 0;
-      srv.close(() => (port ? resolve(port) : reject(new Error('no free port'))));
-    });
-  });
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
+/** 自由端口探测已下沉 util/net（browser 与 computer 共用唯一实现），此处保留原导出点。 */
+export { findFreePort } from '../util/net';

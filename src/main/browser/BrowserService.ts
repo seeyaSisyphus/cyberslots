@@ -76,6 +76,8 @@ import type { SettingsStore } from "../config/settings";
 import { codexMcpOverrideArgs } from "../extension/mcpProjection";
 import { L } from "../i18n";
 import { log } from "../log/logger";
+import { sleep, withTimeout } from "../util/async";
+import { writeJsonAtomicSync } from "../util/atomicFile";
 import { ActingLedger } from "../actingLedger";
 import type { WebBrowserService } from "../webbrowser/WebBrowserService";
 import { createBrowserHost } from "./hostFactory";
@@ -1550,11 +1552,8 @@ export class BrowserService {
       }
     }
     const file = join(this.mcpDir(), `claude-mcp-${sessionId}.json`);
-    writeFileSync(
-      file,
-      JSON.stringify({ mcpServers: { ...merged, ...ours } }, null, 2),
-      "utf8",
-    );
+    // 该文件会被外部引擎进程直接读取：截断即整个 MCP 配置解析失败 → 走原子写。
+    writeJsonAtomicSync(file, { mcpServers: { ...merged, ...ours } });
     return file;
   }
 
@@ -1713,11 +1712,9 @@ export class BrowserService {
     const address = this.http.address();
     this.httpPort = typeof address === "object" && address ? address.port : 0;
     // 端点落盘：MCP 脚本每次调用现读（spec 创建早于 HTTP 拉起的竞态解）。
-    writeFileSync(
-      join(this.mcpDir(), "endpoint.json"),
-      JSON.stringify({ port: this.httpPort }),
-      "utf8",
-    );
+    // MCP 脚本每次调用现读该文件；裸写被截断会让 JSON.parse 失败，且本函数
+    // 已置 this.http 不会重写 → 本次运行内浏览器工具永久不可用（与 computer 同口径走原子写）。
+    writeJsonAtomicSync(join(this.mcpDir(), "endpoint.json"), { port: this.httpPort });
   }
 
   // ------------------------------------------------------------ 工具执行（出口统一钩子）
@@ -3743,7 +3740,7 @@ export class BrowserService {
         turnId: 0,
         requestId,
         isQuestion: false,
-        title: `[浏览器] ${summary}`,
+        title: `${L('[浏览器]', '[Browser]')} ${summary}`,
         body: reason,
         options: approvalOptions,
         origin: "browser",
@@ -4366,32 +4363,7 @@ function isBlankPage(page: Page): boolean {
   );
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
-
-/** 给 promise 加硬预算。只用于「卡住也不会取消」的探测路径：超时后调用方先
- *  收口（锁/acting/HTTP 响应都能结束），被放弃的原任务由自身 finally/错误路径
- *  兜底，不得再向调用方写入结果。 */
-function withTimeout<T>(
-  promise: Promise<T>,
-  ms: number,
-  message: string,
-): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error(message)), ms);
-    promise.then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (err: unknown) => {
-        clearTimeout(timer);
-        reject(err instanceof Error ? err : new Error(String(err)));
-      },
-    );
-  });
-}
+/* withTimeout / sleep 已下沉 util/async（全仓唯一实现）。 */
 
 /** 坐标参数归一：非有限数回落 0（validateArgs 已拦硬错，这里是防御）。 */
 function numArg(v: unknown, dflt: number): number {

@@ -1,6 +1,9 @@
 /**
  * cronFmt 单测 —— 可视化 cron ⇄ 5 段表达式（可多个时间点）互转、人话
  * 描述、本地校验。纯函数，node 环境即可跑（不依赖 window / react）。
+ *
+ * 被测真源是 `@shared/cronFmt`（双端共用）；本文件留在原目录沿用历史命名，
+ * 断言的 zh/en 双语分支即「手机端此前恒中文」缺陷的回归护栏。
  */
 
 import { describe, expect, it, test } from 'vitest';
@@ -18,7 +21,7 @@ import {
   sortUniqTimes,
   validateCronExpr,
   type ScheduleBuilderState,
-} from './cronFmt';
+} from '@shared/cronFmt';
 
 const state = (p: Partial<ScheduleBuilderState>): ScheduleBuilderState => ({ ...DEFAULT_SCHEDULE, ...p });
 

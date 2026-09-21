@@ -7,9 +7,8 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Clock } from 'lucide-react';
 
+import { two } from '@shared/dates';
 import { useT } from '../../i18n';
-
-const two = (n: number): string => String(n).padStart(2, '0');
 
 function Column({ current, count, onSet }: { current: number; count: number; onSet: (n: number) => void }): JSX.Element {
   const values = Array.from({ length: count }, (_, i) => i);

@@ -1,0 +1,52 @@
+/**
+ * questionPin 单测 —— 吸顶提问胶囊判据的回归护栏。
+ *
+ * 钉住的正是判据分叉过的那两条（见 questionPin.ts 头注）：
+ *  1. 纯图片（无文字）提问也算一问 —— 否则胶囊越过它钉住上一条文字提问；
+ *  2. 赛马结果汇报不是提问 —— 否则桌面端会钉住它并跳错位置。
+ * 另覆盖两端各自的「带图」字段（桌面 attachments / 手机 imageCount）。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { isPinnableQuestion } from './questionPin';
+
+describe('isPinnableQuestion — 提问判据（双端同源）', () => {
+  it('非 user 消息一律不算：text / tool / system', () => {
+    expect(isPinnableQuestion({ kind: 'text', text: '你好' })).toBe(false);
+    expect(isPinnableQuestion({ kind: 'tool', text: 'ls' })).toBe(false);
+    expect(isPinnableQuestion({ kind: 'system', text: '系统公告' })).toBe(false);
+    expect(isPinnableQuestion({})).toBe(false);
+  });
+
+  it('有正文的 user 提问算一问（两端共有形态）', () => {
+    expect(isPinnableQuestion({ kind: 'user', text: '帮我看看这个 bug' })).toBe(true);
+  });
+
+  it('纯空白正文不算：只有空格的 user 消息不得成为钉点', () => {
+    expect(isPinnableQuestion({ kind: 'user', text: '   \n\t ' })).toBe(false);
+    expect(isPinnableQuestion({ kind: 'user', text: '' })).toBe(false);
+    expect(isPinnableQuestion({ kind: 'user' })).toBe(false);
+  });
+
+  it('手机端纯图片提问（imageCount）算一问 —— 判据分叉点 1', () => {
+    expect(isPinnableQuestion({ kind: 'user', text: '', imageCount: 2 })).toBe(true);
+    expect(isPinnableQuestion({ kind: 'user', imageCount: 1 })).toBe(true);
+    expect(isPinnableQuestion({ kind: 'user', text: '   ', imageCount: 1 })).toBe(true);
+  });
+
+  it('桌面端纯图片提问（attachments）算一问 —— 同一分叉点的桌面形态', () => {
+    expect(isPinnableQuestion({ kind: 'user', text: '', attachments: ['data:image/png;base64,x'] })).toBe(true);
+    expect(isPinnableQuestion({ kind: 'user', attachments: ['a.png', 'b.png'] })).toBe(true);
+    // 空 attachments 不算带图
+    expect(isPinnableQuestion({ kind: 'user', text: '', attachments: [] })).toBe(false);
+  });
+
+  it('赛马结果汇报不算提问 —— 判据分叉点 2（桌面端曾钉住它并跳错位置）', () => {
+    expect(
+      isPinnableQuestion({ kind: 'user', text: '# 赛马最终方案', raceResult: { raceId: 'r1' } }),
+    ).toBe(false);
+    // 即使同时带正文/带图也不改变结论：它不是用户提问。
+    expect(isPinnableQuestion({ kind: 'user', text: '汇报', imageCount: 1, raceResult: { raceId: 'r1' } })).toBe(false);
+  });
+});

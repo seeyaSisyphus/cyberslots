@@ -9,29 +9,10 @@
 import hljs from 'highlight.js/lib/common';
 
 import { computeLineDiff, DIFF_MAX_LINES, EMPTY_LINE_DIFF, type LineDiff } from '@shared/diffRows';
+import { LANG_BY_EXT } from '@shared/highlightLangs';
 import { escapeHtml } from '@shared/text';
 
-/** ext → highlight.js language id（与桌面 FilePreview LANG_BY_EXT 同表）。 */
-const LANG_BY_EXT: Record<string, string> = {
-  ts: 'typescript',
-  tsx: 'typescript',
-  js: 'javascript',
-  jsx: 'javascript',
-  mjs: 'javascript',
-  cjs: 'javascript',
-  py: 'python',
-  rs: 'rust',
-  rb: 'ruby',
-  kt: 'kotlin',
-  yml: 'yaml',
-  ps1: 'powershell',
-  sh: 'bash',
-  toml: 'ini',
-  vue: 'xml',
-  html: 'xml',
-  htm: 'xml',
-  svg: 'xml',
-};
+// 扩展名 → highlight.js 语言的表已下沉 @shared/highlightLangs（与桌面同一份）。
 
 /** 手机端比桌面更保守：超过该规模跳过 hljs（避免 512KB JSON 卡住主线程）。 */
 export const MOBILE_HLJS_MAX_CHARS = 240_000;

@@ -16,28 +16,15 @@ import { CalendarClock, CalendarDays, ChevronLeft, ChevronRight, Clock } from 'l
 import { useT } from '../../i18n';
 import { fmtEta } from '../mission/cronNext';
 import { TimePanel } from './TimePicker';
-import { describeOnce } from './cronFmt';
+import { describeOnce } from '@shared/cronFmt';
 import { Tip } from '../Tip';
+import { two, sameDay, defaultOnceAt, WEEKDAY_ZH_SHORT, WEEKDAY_EN_SHORT } from '@shared/dates';
 
-const two = (n: number): string => String(n).padStart(2, '0');
-
-const WD_ZH = ['日', '一', '二', '三', '四', '五', '六'];
-const WD_EN = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+// 日期口径（two / sameDay / defaultOnceAt / 星期短标签）已下沉 @shared/dates（双端唯一）。
+// 保留 defaultOnceAt 的 re-export：ScheduledView 等既有导入点不变。
+export { defaultOnceAt };
 
 const HOUR = 3_600_000;
-
-/** 默认执行时间：当前 +1 小时（秒/毫秒归零对齐整分）。 */
-export function defaultOnceAt(now = Date.now()): number {
-  const d = new Date(now + HOUR);
-  d.setSeconds(0, 0);
-  return d.getTime();
-}
-
-function sameDay(a: number, b: number): boolean {
-  const x = new Date(a);
-  const y = new Date(b);
-  return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
-}
 
 export function OncePicker({
   value,
@@ -174,7 +161,7 @@ function DatePanel({
   // 月历格：当月 1 号的星期偏移（周日=0）+ 当月天数。
   const firstDow = new Date(vy, vm, 1).getDay();
   const daysInMonth = new Date(vy, vm + 1, 0).getDate();
-  const wd = lang === 'zh' ? WD_ZH : WD_EN;
+  const wd = lang === 'zh' ? WEEKDAY_ZH_SHORT : WEEKDAY_EN_SHORT;
 
   return (
     <>

@@ -56,3 +56,13 @@ export function sanitizeGoalSystemMessage(text: string): string {
 
   return text;
 }
+
+/** Goal 用时格式化：「X 秒」（<1 分钟）/「X 分 Y 秒」（en: "Xs" / "Xm Ys"）。
+ *  主进程（SessionManager 的 Goal 完成公告）与渲染层共用的单实现。 */
+export function formatGoalDuration(seconds: number, lang: 'zh' | 'en'): string {
+  const s = Math.max(0, Math.round(seconds));
+  const m = Math.floor(s / 60);
+  const rest = s % 60;
+  if (lang === 'zh') return m > 0 ? (rest > 0 ? `${m} 分 ${rest} 秒` : `${m} 分钟`) : `${s} 秒`;
+  return m > 0 ? (rest > 0 ? `${m}m ${rest}s` : `${m}m`) : `${s}s`;
+}

@@ -1,0 +1,34 @@
+/**
+ * questionPin — 吸顶提问胶囊「哪些 user 消息算一次提问」的唯一判据（纯函数）。
+ *
+ * 双端共用：判据曾分叉过一次 —— 手机端补了「纯图片（无文字）提问也算一问」与
+ * 「赛马结果消息不是提问」，桌面端没跟（commit 6908570 的标题即为「移动端吸顶
+ * 胶囊纯图片提问支持」）。后果是桌面胶囊会钉住空文本提问（摘要空白）或赛马结果
+ * 消息（点击跳错位置）。判据收进本文件后两端同源。
+ *
+ * 类型收窄（`Extract<Msg, { kind: 'user' }>`）刻意留在各端调用点：两端消息类型
+ * 不同（桌面 `UnifiedMessage` / 手机 `RemoteMessage`），本文件只管判定规则本身。
+ */
+
+/** 判据输入的最小形状。两端用户消息都满足：
+ *  `attachments` 只有桌面端有、`imageCount` 只有手机端有，故两者都算「带图」。 */
+export interface PinnableQuestionShape {
+  kind?: string;
+  text?: unknown;
+  /** 手机端：随提问发送的图片数量。 */
+  imageCount?: number;
+  /** 桌面端：随提问发送的附件（图片）路径 / 数据。 */
+  attachments?: readonly unknown[];
+  /** 赛马结果汇报是系统投递的 user 形态消息，不是用户提问。 */
+  raceResult?: unknown;
+}
+
+/** 该消息是否算「一次提问」（吸顶胶囊的钉点）。 */
+export function isPinnableQuestion(m: PinnableQuestionShape): boolean {
+  if (m.kind !== 'user') return false;
+  if (m.raceResult) return false;
+  const text = typeof m.text === 'string' ? m.text : '';
+  if (text.trim().length > 0) return true;
+  // 纯图片（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问。
+  return (m.imageCount ?? 0) > 0 || (m.attachments?.length ?? 0) > 0;
+}

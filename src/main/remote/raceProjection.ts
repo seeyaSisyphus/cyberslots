@@ -9,6 +9,7 @@ import type { RaceGroup, RaceRole, RaceStage } from '@shared/race';
 import { RACE_ROLES, raceAwaitingDecision } from '@shared/race';
 import { buildSeedItems, serializeContextSeed } from '@shared/raceSeed';
 import type { RemoteRaceGroup, RemoteRaceRoleView } from '@shared/remote';
+import { truncateOneLine } from '@shared/text';
 import type { UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
@@ -71,20 +72,15 @@ function roleFinished(g: RaceGroup, role: RaceRole): boolean {
   }
 }
 
-function truncate(text: string, max: number): string {
-  const one = text.trim().replace(/\s+/g, ' ');
-  return one.length > max ? `${one.slice(0, max)}…` : one;
-}
-
 /** 最新活动摘要：与桌面 RacePitWall.latestChipActivity 同口径（截 60 字）。 */
 function latestRaceActivity(messages: readonly UnifiedMessage[]): string | undefined {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i];
     if (!m) continue;
     if (m.kind === 'tool_call') return `⚙ ${m.toolName ?? m.title}`;
-    if (m.kind === 'text' && m.text.trim()) return truncate(m.text, 60);
-    if (m.kind === 'thinking' && m.text.trim()) return `💭 ${truncate(m.text, 48)}`;
-    if (m.kind === 'user' && m.text.trim()) return `↑ ${truncate(m.text, 48)}`;
+    if (m.kind === 'text' && m.text.trim()) return truncateOneLine(m.text, 60);
+    if (m.kind === 'thinking' && m.text.trim()) return `💭 ${truncateOneLine(m.text, 48)}`;
+    if (m.kind === 'user' && m.text.trim()) return `↑ ${truncateOneLine(m.text, 48)}`;
   }
   return undefined;
 }

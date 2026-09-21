@@ -14,6 +14,13 @@
  */
 
 import type { BrowserToolTier, PermissionMode } from "@shared/types";
+import { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode } from "../infra/approvalGate";
+import { truncate } from "@shared/text";
+
+// 审批闸口原语与文本截断的实现已下沉（GrantMemory / GRANT_MEMORY_MAX /
+// isAutoApproveMode → main/infra/approvalGate，truncate → @shared/text），
+// 本文件保留同名 re-export，既有导入点（BrowserService 的 20 处调用）零改动。
+export { GrantMemory, GRANT_MEMORY_MAX, isAutoApproveMode, truncate };
 
 // ---------------------------------------------------------- 上下文预算
 
@@ -51,11 +58,6 @@ export const BUDGET = {
   /** 落盘模式下结果内联的头部摘录字符上限。 */
   payloadHeadMaxChars: 4_000,
 } as const;
-
-export function truncate(text: string, max: number): string {
-  if (text.length <= max) return text;
-  return `${text.slice(0, max)}…[已截断 ${text.length - max} 字符]`;
-}
 
 // ---------------------------------------------------------- 工具清单
 
@@ -819,8 +821,6 @@ export function decideGate(
   if (autoMode) return { decision: "allow" };
   return { decision: "approve", reason: "写动作必须经用户审批" };
 }
-/** 审批记忆容量上限（超出 FIFO 淘汰，防膨胀）。 */
-export const GRANT_MEMORY_MAX = 500;
 
 /**
  * 「本会话允许」授权记忆键（粒度决定放行范围）：
@@ -864,52 +864,6 @@ export function grantKey(
     return host ? `${sessionId}|inspect:${def.name}:${host}` : undefined;
   }
   return undefined;
-}
-/** 免审批档判定：仅明确的免审批档（auto/yolo，与引擎适配器口径一致）且不在 plan
- *  期间通透；default 及 plan（只读意图）一律照旧审批。plan 已拆为独立开关（2026-08）。 */
-export function isAutoApproveMode(
-  mode: PermissionMode | undefined,
-  planMode?: boolean,
-): boolean {
-  return planMode !== true && (mode === "auto" || mode === "yolo");
-}
-
-/** 「本会话允许」授权记忆：内存 Map（不持久化，stop 时清空、releaseSession
- *  按 `${sessionId}|` 前缀清键），cap GRANT_MEMORY_MAX 条、超出 FIFO 淘汰。 */
-export class GrantMemory {
-  private readonly granted = new Map<string, true>();
-
-  has(key: string): boolean {
-    return this.granted.has(key);
-  }
-
-  add(key: string): void {
-    if (this.granted.has(key)) return;
-    if (this.granted.size >= GRANT_MEMORY_MAX) {
-      const oldest = this.granted.keys().next().value;
-      if (oldest !== undefined) this.granted.delete(oldest);
-    }
-    this.granted.set(key, true);
-  }
-
-  clear(): void {
-    this.granted.clear();
-  }
-
-  /** 按键前缀删除（会话回收：`${sessionId}|` 前缀的键全部失效）；返回清理条数。 */
-  deletePrefix(prefix: string): number {
-    let removed = 0;
-    for (const key of this.granted.keys()) {
-      if (!key.startsWith(prefix)) continue;
-      this.granted.delete(key);
-      removed++;
-    }
-    return removed;
-  }
-
-  get size(): number {
-    return this.granted.size;
-  }
 }
 
 // ---------------------------------------------------------- 敏感字段

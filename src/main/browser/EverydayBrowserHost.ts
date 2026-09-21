@@ -17,6 +17,7 @@ import { join } from 'node:path';
 import type { BrowserUseMode } from '@shared/types';
 import { killEngineTree } from '../engine/killTree';
 import { log } from '../log/logger';
+import { sleep } from '../util/async';
 import { findFreePort, isCdpReady, parseDevToolsActivePort } from './browserHostUtils';
 import { everydayBrowserTargets, profileMtimeMs, type BrowserSpec } from './chromePaths';
 import type { BrowserHostLike } from './hostTypes';
@@ -206,6 +207,4 @@ function launchHint(target: BrowserSpec, stderrTail: string): string {
   return tail ? `${base} 浏览器 stderr 尾部：${tail}` : base;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((r) => setTimeout(r, ms));
-}
+/** sleep 已下沉 util/async（browser ×3 / computer / remote / vision 共用唯一实现）。 */
