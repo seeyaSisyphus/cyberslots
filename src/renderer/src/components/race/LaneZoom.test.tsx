@@ -99,7 +99,7 @@ describe('LaneZoom · 泳道放大弹层', () => {
     expect(container.textContent).toContain('answer content');
 
     // 4. 点击关闭
-    const closeBtn = container.querySelector('button[title="关闭（Esc）"]');
+    const closeBtn = container.querySelector('button[aria-label="关闭（Esc）"]');
     await act(async () => {
       if (closeBtn instanceof HTMLButtonElement) closeBtn.click();
     });

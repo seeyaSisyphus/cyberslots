@@ -46,6 +46,7 @@ import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
+import { IconButton } from './IconButton';
 
 /** 圆形复选指示器（未选为清爽细圈，全选为实心带勾，半选为实心带减号）。 */
 function SelectionCircle({
@@ -381,13 +382,11 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-
   // 搜索时只在 query / 归档范围变化后重查；关闭弹窗保留结果，重开时刷新。
   useEffect(() => {
     if (!open) return;
     triggerSearch(query);
   }, [open, query, archiveScopeKey, triggerSearch]);
-
 
   // 关闭时不重置浏览状态：搜索词、按天清理面板、天数、预览模式都保留，
   // 重开归档弹窗应回到离开前的样子。只清理「确认弹窗」这类瞬态，避免
@@ -507,7 +506,6 @@ export default function ArchivedView(): JSX.Element | null {
     }
   };
 
-
   /** 单行删除（worktree 感知的 requestDeleteSession）：同样纳入互斥闸，
    *  在途时其余入口全锁，避免与批量流程并发删除同一条。 */
   const runRowDelete = async (id: string): Promise<void> => {
@@ -556,7 +554,7 @@ export default function ArchivedView(): JSX.Element | null {
               列表区 flex-1 吸收剩余空间自行滚动。
               编辑/输入类弹窗：遮罩不挂 click-outside，只有关闭按钮 / Esc 可关。 */}
           <div
-            className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+            className={`flex h-[80vh] w-[600px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
           >
             <div className="flex items-center justify-between px-5 pb-1 pt-4">
               <span className="flex items-center gap-2 text-sm font-semibold">
@@ -682,16 +680,15 @@ export default function ArchivedView(): JSX.Element | null {
 
                 <div className="mt-2 flex items-center justify-between">
                   {allGroupKeys.length > 1 ? (
-                    <button
-                      type="button"
+                    <IconButton
                       onClick={toggleCollapseAll}
                       className="flex items-center gap-1 rounded-lg px-2 py-1 text-[11.5px] text-ink-faint transition hover:bg-bg-hover hover:text-ink"
-                      title={allCollapsed ? t('expandAll') : t('collapseAll')}
-                      aria-label={allCollapsed ? t('expandAll') : t('collapseAll')}
+                      bare
+                      label={allCollapsed ? t('expandAll') : t('collapseAll')}
                     >
                       <ChevronsUpDown size={13} className="shrink-0" />
                       <span>{allCollapsed ? t('expandAll') : t('collapseAll')}</span>
-                    </button>
+                    </IconButton>
                   ) : (
                     <div />
                   )}
@@ -1021,7 +1018,7 @@ export default function ArchivedView(): JSX.Element | null {
         createPortal(
           <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${clearAllConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
-              className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${clearAllConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+              className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${clearAllConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
               <div className="flex items-start gap-3 px-5 pt-4">
                 <span className="mt-0.5 shrink-0 rounded-xl bg-err/15 p-2 text-err">
@@ -1063,7 +1060,7 @@ export default function ArchivedView(): JSX.Element | null {
         createPortal(
           <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${confirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
-              className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+              className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${confirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
               <div className="flex items-start gap-3 px-5 pt-4">
                 <span className="mt-0.5 shrink-0 rounded-xl bg-err/15 p-2 text-err">
@@ -1129,7 +1126,7 @@ export default function ArchivedView(): JSX.Element | null {
         createPortal(
           <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/40 ${batchConfirmTransition.stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
             <div
-              className={`w-[420px] overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${batchConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+              className={`w-[420px] overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${batchConfirmTransition.stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
             >
               <div className="flex items-start gap-3 px-5 pt-4">
                 <span className="mt-0.5 shrink-0 rounded-xl bg-err/15 p-2 text-err">
@@ -1170,7 +1167,6 @@ export default function ArchivedView(): JSX.Element | null {
     </>
   );
 }
-
 
 // ------------------------------------------------------------- delete widgets
 
@@ -1236,7 +1232,6 @@ function DeleteOutcomeBanner({
     </div>
   );
 }
-
 
 // ------------------------------------------------------------- sorting
 

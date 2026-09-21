@@ -203,7 +203,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
 
       {/* mini composer：与主输入框同规格（圆角/字号/内距/按钮尺寸），pb-5 与底缘对齐 */}
       <div className="shrink-0 px-3 pb-5 pt-1">
-        <div className="relative rounded-[24px] border border-line/70 bg-bg-input shadow-sm">
+        <div className="relative rounded-modal border border-line/70 bg-bg-input shadow-sm">
           {/* 图片附件 — 输入框内顶部缩略图（点击放大，悬停右上角 × 移除，同主 Composer）*/}
           {attachments.length > 0 && (
             <div className="flex flex-wrap gap-2 px-3 pb-1 pt-3">

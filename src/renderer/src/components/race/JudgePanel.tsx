@@ -13,6 +13,7 @@ import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from
 import { BrandHero, BrandSpinner } from '../brand';
 
 import { repairStrayFence } from '@shared/mdFence';
+import { MdFenceScope } from '../../mdFence';
 import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { adoptStrategyLabel, useT } from '../../i18n';
@@ -296,7 +297,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
           <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(race.finalPlan ?? '')}</ReactMarkdown>
+            <MdFenceScope text={repairStrayFence(race.finalPlan ?? '')}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(race.finalPlan ?? '')}</ReactMarkdown></MdFenceScope>
           </div>
         </div>
       </div>

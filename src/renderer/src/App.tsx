@@ -36,6 +36,7 @@ import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
 import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
+import { IconButton } from './components/IconButton';
 
 /** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
 function useResolvedMode(mode: ThemeMode): ResolvedMode {
@@ -251,8 +252,9 @@ export default function App(): JSX.Element {
           <BrandMark size={20} className="-ml-[2px] text-accent" />
           {t('appName')}
         </span>
-        <button
-          title={sidebarCollapsed ? t('expandSidebar') : t('collapseSidebar')}
+        <IconButton
+          bare
+          label={sidebarCollapsed ? t('expandSidebar') : t('collapseSidebar')}
           onClick={toggleSidebar}
           className="relative flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-ink-faint transition-colors hover:bg-bg-hover hover:text-ink"
         >
@@ -266,7 +268,7 @@ export default function App(): JSX.Element {
             className={`absolute transition-all duration-200 ${sidebarCollapsed ? 'rotate-0 scale-100 opacity-100' : '-rotate-90 scale-50 opacity-0'
               }`}
           />
-        </button>
+        </IconButton>
         {/* 通知中心铃铛：靠右（drag 区内 button 自动 no-drag 可点） */}
         <span className="ml-auto flex items-center">
           <NotificationCenterButton />

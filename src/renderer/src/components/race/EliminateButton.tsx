@@ -8,6 +8,7 @@ import { Scissors } from 'lucide-react';
 import { useEffect, useState } from 'react';
 
 import { useT } from '../../i18n';
+import { IconButton } from '../IconButton';
 
 export default function EliminateButton({
   label,
@@ -26,8 +27,9 @@ export default function EliminateButton({
   }, [armed]);
 
   return (
-    <button
-      title={
+    <IconButton
+      bare
+      label={
         armed
           ? t('raceEliminateArmedTitle')
           : t('raceEliminateTitle', { label })
@@ -47,6 +49,6 @@ export default function EliminateButton({
         }`}
     >
       <Scissors size={10} /> {armed ? t('raceEliminateConfirm') : t('raceEliminate')}
-    </button>
+    </IconButton>
   );
 }

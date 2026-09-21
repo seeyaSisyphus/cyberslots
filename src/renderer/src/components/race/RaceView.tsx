@@ -17,6 +17,7 @@ import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { raceRoleKey, raceStageKey, useT } from '../../i18n';
 import { MdFenceScope } from '../../mdFence';
+import { repairStrayFence } from '@shared/mdFence';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
@@ -31,6 +32,7 @@ import RaceStatsCard from './RaceStatsCard';
 import RaceTrajectory from './RaceTrajectory';
 import RoleTuneDialog from './RoleTuneDialog';
 import { useEscClose } from '../../hooks/useEscClose';
+import { IconButton } from '../IconButton';
 
 /** 摘录条目数（按 `N. ` 编号行计），用于只读回看按钮的计数。 */
 function seedLineCount(seed: string): number {
@@ -469,14 +471,14 @@ export function LaneZoom({ title, subtitle, sessionId, tone = 'neutral', running
               {t('raceTrajTimeline')}
             </button>
           </div>
-          <button
-            title={t('raceZoomClose')}
-            aria-label={t('raceZoomClose')}
+          <IconButton
+            bare
+            label={t('raceZoomClose')}
             onClick={onClose}
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={16} />
-          </button>
+          </IconButton>
         </div>
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 py-3">
           {tab === 'live' ? (
@@ -504,7 +506,8 @@ function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.E
   if (audit.body) {
     return (
       <div className="md-body pr-1 text-[13px]">
-        <MdFenceScope text={audit.body}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{audit.body}</ReactMarkdown></MdFenceScope>
+        {/* repairStrayFence：审计正文出现游离围栏时会吞掉其后整段（与计划面板同契约）。 */}
+        <MdFenceScope text={repairStrayFence(audit.body)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{repairStrayFence(audit.body)}</ReactMarkdown></MdFenceScope>
       </div>
     );
   }

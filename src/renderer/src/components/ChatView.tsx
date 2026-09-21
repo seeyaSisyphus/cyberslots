@@ -65,6 +65,7 @@ import { Tip } from './Tip';
 import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
+import { IconButton } from './IconButton';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
@@ -704,14 +705,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             // 数字不做位移：实测 num-title=-0.10 已居中（10.5px mono 数字在 items-center
             // 下天然抵消外层 +1px），动 0.5px 会被 dpr=1 栅格化吸附、1px 直接过头。
             <span className="relative top-px flex items-center">
-              <button
+              <IconButton
                 onClick={() => useChatStore.getState().openCronListForSession(sessionId)}
-                title={`${t('cronTitleBadge', { count: myCrons.length })}${nextCronAt ? ` · ${t('cronTitleNext', { time: new Date(nextCronAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}` : ''}`}
+                bare
+                label={`${t('cronTitleBadge', { count: myCrons.length })}${nextCronAt ? ` · ${t('cronTitleNext', { time: new Date(nextCronAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) })}` : ''}`}
                 className="flex items-center gap-1 rounded-md px-1 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-accent"
               >
                 <CalendarClock size={13} className="self-center -translate-y-px" />
                 <span className="self-center font-mono text-[10.5px] leading-none">{myCrons.length}</span>
-              </button>
+              </IconButton>
             </span>
           )}
           {meta && (
