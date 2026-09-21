@@ -7,13 +7,13 @@
  */
 
 import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 import type { WebBookmark } from '@shared/webBrowser';
-import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
+import { readJsonFile } from '../util/jsonFile';
 
 /** 书签总量上限（本地轻量条；导入截断到 500）。 */
 const BOOKMARK_CAP = 1000;
@@ -43,16 +43,11 @@ function isBookmark(e: unknown): e is WebBookmark {
 
 function load(): StoreFile {
   if (cache) return cache;
-  let data: StoreFile = { entries: [] };
-  try {
-    if (existsSync(file())) {
-      const raw = JSON.parse(readFileSync(file(), 'utf8').replace(/^\uFEFF/, '')) as Partial<StoreFile>;
-      if (Array.isArray(raw.entries)) data.entries = raw.entries.filter(isBookmark).slice(0, BOOKMARK_CAP);
-    }
-  } catch (err) {
-    log.warn('web.bookmarks', 'failed to read web-bookmarks.json, starting empty', undefined, err);
-    data = { entries: [] };
-  }
+  const data: StoreFile = { entries: [] };
+  // 损坏留证由 readJsonFile 统一负责（此前只 log.warn 就空库起步，下一次 persist
+  // 会用空库覆盖原文件 → 书签永久丢失且无副本可捞）。
+  const raw = readJsonFile(file(), 'web.bookmarks') as Partial<StoreFile> | undefined;
+  if (raw && Array.isArray(raw.entries)) data.entries = raw.entries.filter(isBookmark).slice(0, BOOKMARK_CAP);
   cache = data;
   return data;
 }

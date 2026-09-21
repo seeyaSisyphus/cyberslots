@@ -19,13 +19,14 @@
  */
 
 import { app, safeStorage } from 'electron';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { IPC } from '@shared/ipc';
 import type { WebPasswordCapture, WebPasswordEntry, WebPasswordSaveAsk, WebPasswordSaveDecision, WebPasswordSnapshot } from '@shared/webBrowser';
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
+import { readJsonFile } from '../util/jsonFile';
 
 /** 落盘条目：encPassword = safeStorage.encryptString(明文) 的 base64。 */
 interface StoredEntry {
@@ -84,26 +85,20 @@ export class WebPasswordStore {
 
   private load(): StoreFile {
     if (this.cache) return this.cache;
-    let data: StoreFile = { entries: [], blacklist: [] };
-    try {
-      if (existsSync(this.file())) {
-        const raw = JSON.parse(readFileSync(this.file(), 'utf8').replace(/^\uFEFF/, '')) as Partial<StoreFile>;
-        if (Array.isArray(raw.entries)) {
-          data.entries = raw.entries.filter(
-            (e): e is StoredEntry =>
-              !!e && typeof e.id === 'string' && typeof e.origin === 'string' &&
-              typeof e.username === 'string' && typeof e.encPassword === 'string' &&
-              typeof e.lastUsed === 'number' && typeof e.useCount === 'number',
-          );
-        }
-        if (Array.isArray(raw.blacklist)) {
-          data.blacklist = raw.blacklist.filter((o): o is string => typeof o === 'string' && !!o);
-        }
-      }
-    } catch (err) {
-      // 文件损坏不致命：空库起步（原文件留盘不删，用户可手动抢救）
-      log.warn('web.password', 'failed to read webPasswords.json, starting empty', undefined, err);
-      data = { entries: [], blacklist: [] };
+    const data: StoreFile = { entries: [], blacklist: [] };
+    // 文件损坏不致命：空库起步；损坏留证（.corrupt-<时间戳>）由 readJsonFile 负责，
+    // 不再依赖「原文件留盘不删，用户可手动抢救」这种人肉兜底。
+    const raw = readJsonFile(this.file(), 'web.password') as Partial<StoreFile> | undefined;
+    if (raw && Array.isArray(raw.entries)) {
+      data.entries = raw.entries.filter(
+        (e): e is StoredEntry =>
+          !!e && typeof e.id === 'string' && typeof e.origin === 'string' &&
+          typeof e.username === 'string' && typeof e.encPassword === 'string' &&
+          typeof e.lastUsed === 'number' && typeof e.useCount === 'number',
+      );
+    }
+    if (raw && Array.isArray(raw.blacklist)) {
+      data.blacklist = raw.blacklist.filter((o): o is string => typeof o === 'string' && !!o);
     }
     this.cache = data;
     return data;

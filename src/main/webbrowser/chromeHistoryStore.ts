@@ -8,12 +8,12 @@
  */
 
 import { app } from 'electron';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { WebChromeHistoryEntry } from '@shared/webBrowser';
-import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
+import { readJsonFile } from '../util/jsonFile';
 
 /** 导入建议上限（Chrome 历史可很大，只取最近访问的 URL）。 */
 const HISTORY_CAP = 300;
@@ -42,16 +42,10 @@ function isEntry(e: unknown): e is WebChromeHistoryEntry {
 
 function load(): StoreFile {
   if (cache) return cache;
-  let data: StoreFile = { entries: [] };
-  try {
-    if (existsSync(file())) {
-      const raw = JSON.parse(readFileSync(file(), 'utf8').replace(/^\uFEFF/, '')) as Partial<StoreFile>;
-      if (Array.isArray(raw.entries)) data.entries = raw.entries.filter(isEntry).slice(0, HISTORY_CAP);
-    }
-  } catch (err) {
-    log.warn('web.chromeImport', 'failed to read web-chrome-history.json, starting empty', undefined, err);
-    data = { entries: [] };
-  }
+  const data: StoreFile = { entries: [] };
+  // 损坏留证由 readJsonFile 统一负责（此前只 log.warn 就空库起步）。
+  const raw = readJsonFile(file(), 'web.chromeImport') as Partial<StoreFile> | undefined;
+  if (raw && Array.isArray(raw.entries)) data.entries = raw.entries.filter(isEntry).slice(0, HISTORY_CAP);
   cache = data;
   return data;
 }

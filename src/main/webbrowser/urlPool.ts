@@ -6,12 +6,12 @@
  */
 
 import { app } from 'electron';
-import { existsSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { WebUrlPoolEntry } from '@shared/webBrowser';
-import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
+import { readJsonFile } from '../util/jsonFile';
 
 /** 每个 root 的条目上限（LRU 淘汰最旧）。 */
 const POOL_CAP_PER_ROOT = 50;
@@ -26,20 +26,16 @@ function poolFile(): string {
 
 function load(): PoolData {
   if (cache) return cache;
-  let data: PoolData = {};
-  try {
-    if (existsSync(poolFile())) {
-      const raw = JSON.parse(readFileSync(poolFile(), 'utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
-      for (const [root, list] of Object.entries(raw)) {
-        if (!Array.isArray(list)) continue;
-        data[root] = list
-          .filter((e): e is WebUrlPoolEntry => !!e && typeof e.url === 'string' && typeof e.lastSeen === 'number')
-          .slice(0, POOL_CAP_PER_ROOT);
-      }
+  const data: PoolData = {};
+  // 损坏留证由 readJsonFile 统一负责（此前只 log.warn 就空库起步）。
+  const raw = readJsonFile(poolFile(), 'web.urlPool') as Record<string, unknown> | undefined;
+  if (raw && typeof raw === 'object') {
+    for (const [root, list] of Object.entries(raw)) {
+      if (!Array.isArray(list)) continue;
+      data[root] = list
+        .filter((e): e is WebUrlPoolEntry => !!e && typeof e.url === 'string' && typeof e.lastSeen === 'number')
+        .slice(0, POOL_CAP_PER_ROOT);
     }
-  } catch (err) {
-    log.warn('web.urlPool', 'failed to read web-urls.json, starting empty', undefined, err);
-    data = {};
   }
   cache = data;
   return data;
