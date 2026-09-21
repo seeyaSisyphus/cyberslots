@@ -44,6 +44,36 @@ export default {
         ui: ['13px', '20px'],
         body: ['15px', '1.7'],
       },
+      /**
+       * 圆角三级尺度阶梯（AGENTS.md 圆角同心契约）：
+       * 外框 24 → 卡片 16 → 条目 12，内层 = 外层 − padding。类名化后 review 才有
+       * 可指的依据（此前靠 `rounded-[24px]` / `rounded-2xl` 混写，26 处 vs 17 处漂移）。
+       *
+       * ⚠️ 手机端有**独立**配置 `mobile/tailwind.config.ts`：新增/改这里的 token 必须
+       * 同步那边，否则手机端的同名类静默失效（无圆角、无过渡），构建不报错。
+       */
+      borderRadius: {
+        modal: '24px',
+        sheet: '20px',
+        card: '16px',
+        item: '12px',
+      },
+      /**
+       * 缓动曲线：与 styles/index.css 的 `--ease-spring` 同源。
+       * AGENTS.md 缓动红线禁止裸 `ease-out`（末尾无阻尼刹车）做结构性位移，但曲线
+       * 此前只能靠 arbitrary value 或内联 style 表达 —— 类名化后规则才可执行。
+       */
+      transitionTimingFunction: {
+        spring: 'cubic-bezier(0.32, 0.72, 0, 1)',
+        decelerate: 'cubic-bezier(0.22, 1, 0.36, 1)',
+      },
+      /** 时长：直接引用 CSS `--motion-*`（唯一真源在 styles/index.css）。 */
+      transitionDuration: {
+        menu: 'var(--motion-menu)',
+        overlay: 'var(--motion-overlay)',
+        modal: 'var(--motion-modal)',
+        pane: 'var(--motion-pane)',
+      },
     },
   },
   plugins: [],
