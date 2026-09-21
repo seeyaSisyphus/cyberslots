@@ -13,13 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type { STTClientCallbacks } from '../services/stt/STTClient';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
+
 
 let latestCallbacks: STTClientCallbacks | null = null;
 const mockStart = vi.fn((_sessionId: string, cb: STTClientCallbacks) => {
@@ -45,28 +39,22 @@ vi.mock('../services/stt/STTClient', () => {
   return { STTClient: MockSTTClient };
 });
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  const impl = (method: string): Promise<unknown> => {
-    if (method === 'engine.listAvailable') {
-      return Promise.resolve([{ id: 'codex', label: 'Codex', available: true }]);
-    }
-    if (method === 'engine.settingsCatalog') {
-      return Promise.resolve({ codex: { models: [] } });
-    }
-    if (method === 'workspace.list') {
-      return Promise.resolve([]);
-    }
-    return Promise.resolve({});
-  };
-  class RpcClientMock {
-    call = vi.fn(impl);
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
+    call: (method: string): Promise<unknown> => {
+      if (method === 'engine.listAvailable') {
+        return Promise.resolve([{ id: 'codex', label: 'Codex', available: true }]);
+      }
+      if (method === 'engine.settingsCatalog') {
+        return Promise.resolve({ codex: { models: [] } });
+      }
+      if (method === 'workspace.list') {
+        return Promise.resolve([]);
+      }
+      return Promise.resolve({});
+    },
+  }),
+);
 
 function setNativeValue(element: HTMLInputElement | HTMLTextAreaElement, value: string): void {
   const valueSetter = Object.getOwnPropertyDescriptor(element, 'value')?.set;

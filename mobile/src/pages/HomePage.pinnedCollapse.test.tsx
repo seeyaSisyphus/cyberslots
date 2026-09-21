@@ -13,33 +13,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type * as RpcClientModule from '../rpc/client';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 Object.assign(globalThis, {
-  ResizeObserver: ResizeObserverStub,
-  IS_REACT_ACT_ENVIRONMENT: true,
 });
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof RpcClientModule>();
-  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
-  class RpcClientMock {
-    call = vi.fn(impl);
-    onEvent(): () => void {
-      return () => undefined;
-    }
-    onState(): () => void {
-      return () => undefined;
-    }
-    onRefresh(): () => void {
-      return () => undefined;
-    }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import HomePage from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';

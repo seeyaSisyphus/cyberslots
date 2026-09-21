@@ -17,24 +17,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type * as RpcClientModule from '../rpc/client';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof RpcClientModule>();
-  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
-  class RpcClientMock {
-    call = vi.fn(impl);
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import WorktreeMergeSheet from './WorktreeMergeSheet';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -259,7 +246,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(useRemoteStore.getState().toast).toBeTruthy();
     // 视图流转到可合流：提交表单消失（不可重复提交），合并钮出现
     expect(btnByText('立即提交')).toBeNull();
-    expect(btnByText('合并回主分支')).not.toBeNull();
+    expect(btnByText('合并回 main')).not.toBeNull();
   });
 
   it('dirty 立即提交零产出（noop）：中性横幅 + 中性 Toast，不制造「已提交」假象', async () => {
@@ -333,7 +320,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     const checkbox = host.querySelector('button[role="checkbox"]');
     expect(checkbox?.getAttribute('aria-checked')).toBe('true');
 
-    await click(btnByText('合并回主分支'));
+    await click(btnByText('合并回 main'));
     expect(client.call).toHaveBeenCalledWith('worktree.mergeApply', { sessionId: SID });
     expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: true });
     expect(onFinalized).toHaveBeenCalled();
@@ -364,7 +351,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(checkbox!.disabled).toBe(true);
     expect(host.textContent).toContain('其他会话仍在共享该隔离区');
 
-    await click(btnByText('合并回主分支'));
+    await click(btnByText('合并回 main'));
     expect(client.call).toHaveBeenCalledWith('worktree.mergeFinalize', { sessionId: SID, cleanup: false });
   });
 
@@ -412,7 +399,7 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
 
     expect(host.textContent).toContain('请回电脑端在源目录提交或 stash 后再合并');
     expect(host.textContent).toContain('src/shared.ts');
-    expect(btnByText('合并回主分支')).toBeNull();
+    expect(btnByText('合并回 main')).toBeNull();
     expect(btnByText('让 AI 提交')).toBeNull();
     expect(btnByText('清理并回主目录')).toBeNull();
   });

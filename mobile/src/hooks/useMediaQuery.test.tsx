@@ -11,7 +11,6 @@ import React from 'react';
 
 import { useMediaQuery } from './useMediaQuery';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 type Listener = () => void;
 

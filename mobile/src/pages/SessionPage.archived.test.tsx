@@ -13,29 +13,11 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // jsdom 缺失 API stub
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  class RpcClientMock {
-    call = vi.fn();
-    forceReconnect = vi.fn();
-    pingOnce = vi.fn(() => Promise.resolve());
-    probeAlive = vi.fn(() => Promise.resolve(true));
-    waitReady = vi.fn(() => Promise.resolve(true));
-    ensureForegroundConnection = vi.fn();
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';

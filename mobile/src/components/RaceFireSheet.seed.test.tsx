@@ -12,13 +12,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
+
 
 vi.mock('../services/stt/STTClient', () => {
   class MockSTTClient {
@@ -51,16 +45,9 @@ const { defaultImpl } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  class RpcClientMock {
-    call = vi.fn(defaultImpl);
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), { call: defaultImpl }),
+);
 
 import RaceFireSheet from './RaceFireSheet';
 import { useRemoteStore, client } from '../store/remoteStore';

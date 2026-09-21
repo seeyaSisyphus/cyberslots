@@ -13,20 +13,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { RemoteRaceGroup } from '../rpc/protocol';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
-globalTarget.ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  class RpcClientMock {
-    call = vi.fn(async (method: string) => {
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
+    // races 由用例驱动（直接 setState），故按方法转发到 store 快照。
+    call: async (method: string) => {
       if (method === 'race.list') {
         return useRemoteStore.getState().races ?? [];
       }
@@ -37,18 +31,9 @@ vi.mock('../rpc/client', async (importOriginal) => {
         return [];
       }
       return null;
-    });
-    forceReconnect = vi.fn();
-    pingOnce = vi.fn(() => Promise.resolve());
-    probeAlive = vi.fn(() => Promise.resolve(true));
-    waitReady = vi.fn(() => Promise.resolve(true));
-    ensureForegroundConnection = vi.fn();
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+    },
+  }),
+);
 
 import RacePage from './RacePage';
 import { useI18nStore } from '../i18n';

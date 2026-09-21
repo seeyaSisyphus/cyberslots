@@ -13,29 +13,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type * as RpcClientModule from '../rpc/client';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
-Element.prototype.scrollIntoView = vi.fn();
+
 
 const { callSpy } = vi.hoisted(() => ({
   callSpy: vi.fn(),
 }));
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof RpcClientModule>();
-  class RpcClientMock {
-    call = callSpy;
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), { call: callSpy }),
+);
 
 import SessionPage from './SessionPage';
 import { useRemoteStore } from '../store/remoteStore';

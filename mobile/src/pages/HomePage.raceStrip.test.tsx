@@ -11,15 +11,9 @@ import HomePage from './HomePage';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
-globalTarget.ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
 
 function makeRace(overrides: Partial<RemoteRaceGroup> = {}): RemoteRaceGroup {
   return {

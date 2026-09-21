@@ -15,15 +15,9 @@ import RaceDecisionCard from './RaceDecisionCard';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
-globalTarget.ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
 
 describe('RaceDecisionCard · AI初审评审中 Loading 颜色测试', () => {
   let container: HTMLDivElement;

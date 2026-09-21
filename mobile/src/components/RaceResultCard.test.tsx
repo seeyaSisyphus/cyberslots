@@ -15,16 +15,9 @@ import { MessageBubble } from './MessageBubble';
 import { useI18nStore } from '../i18n';
 import type { RemoteMessage } from '../rpc/protocol';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown; IS_REACT_ACT_ENVIRONMENT?: boolean };
-globalTarget.ResizeObserver = ResizeObserverStub;
-globalTarget.IS_REACT_ACT_ENVIRONMENT = true;
-Element.prototype.scrollTo = (): void => undefined;
 
 describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () => {
   let container: HTMLDivElement;

@@ -10,13 +10,7 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
+
 
 vi.mock('../services/stt/STTClient', () => {
   class MockSTTClient {
@@ -27,16 +21,9 @@ vi.mock('../services/stt/STTClient', () => {
   return { STTClient: MockSTTClient };
 });
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  class RpcClientMock {
-    call = vi.fn(async () => ({}));
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import CronSheet from './CronSheet';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -112,15 +99,25 @@ describe('CronSheet 自动任务行「上次」状态', () => {
     expect(line!.textContent!.trim().endsWith('·')).toBe(false);
   });
 
-  it('lastResult=ok → 渲染「· ✓ 成功」', async () => {
+  it('lastResult=ok → 渲染「· 成功」', async () => {
     const host = await render(manualTask({ lastResult: 'ok' }));
     hosts.push(host);
-    expect(host.textContent).toContain('✓ 成功');
+    expect(host.textContent).toContain('· 成功');
   });
 
-  it('lastResult=error → 渲染「· ✗ 失败」', async () => {
+  it('lastResult=error → 渲染「· 失败」', async () => {
     const host = await render(manualTask({ lastResult: 'error' }));
     hosts.push(host);
-    expect(host.textContent).toContain('✗ 失败');
+    expect(host.textContent).toContain('· 失败');
+  });
+
+  it('英文界面：整行走 i18n（此前硬编码中文，英文用户看到「上次 … · ✓ 成功」）', async () => {
+    useI18nStore.setState({ locale: 'en' });
+    const host = await render(manualTask({ lastResult: 'ok' }));
+    hosts.push(host);
+    expect(host.textContent).toContain('Last run');
+    expect(host.textContent).toContain('· Success');
+    expect(host.textContent).not.toContain('上次');
+    expect(host.textContent).not.toContain('成功');
   });
 });

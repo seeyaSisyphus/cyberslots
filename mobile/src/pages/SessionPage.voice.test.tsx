@@ -12,13 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type { STTClientCallbacks } from '../services/stt/STTClient';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
+
 
 let latestCallbacks: STTClientCallbacks | null = null;
 /** true 时 mockStop 不自动结束冲刷窗口，由测试手动驱动迟到的 onFinal/onStopped。 */
@@ -47,17 +41,9 @@ vi.mock('../services/stt/STTClient', () => {
   return { STTClient: MockSTTClient };
 });
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
-  class RpcClientMock {
-    call = vi.fn(impl);
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import SessionPage from './SessionPage';
 import { useRemoteStore, client } from '../store/remoteStore';

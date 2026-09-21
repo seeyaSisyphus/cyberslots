@@ -6,7 +6,6 @@ import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useAutoUpdate, type VersionInfo } from './useAutoUpdate';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 (globalThis as { __BUILD_AT__?: string }).__BUILD_AT__ = '2026-09-01T00:00:00.000Z';
 function Harness({ onInfo }: { onInfo: (info: VersionInfo) => void }): JSX.Element {
   const info = useAutoUpdate();

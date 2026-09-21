@@ -11,7 +11,6 @@ import React from 'react';
 
 import { useLinger } from './useLinger';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;

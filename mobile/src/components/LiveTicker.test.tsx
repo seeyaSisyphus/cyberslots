@@ -14,7 +14,6 @@ import { LiveTicker } from './LiveTicker';
 import { useI18nStore } from '../i18n';
 import type { RemoteMessage } from '../rpc/protocol';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;

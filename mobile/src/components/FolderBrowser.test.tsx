@@ -412,7 +412,7 @@ describe('FolderBrowser 手机端目录多选与购物车', () => {
     });
 
     // 弹窗卡片固定高度 88vh，防止内容少时塌缩露出底层一级弹窗 header
-    const card = document.body.querySelector('.rounded-t-\\[20px\\]') as HTMLElement;
+    const card = document.body.querySelector('.rounded-t-sheet') as HTMLElement;
     expect(card).not.toBeNull();
     expect(card.className).toContain('h-[88vh]');
     expect(card.style.height).toBe('88vh');

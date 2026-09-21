@@ -13,13 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type { STTClientCallbacks } from '../services/stt/STTClient';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
+
 
 let latestCallbacks: STTClientCallbacks | null = null;
 const mockStart = vi.fn((_sessionId: string, cb: STTClientCallbacks) => {
@@ -71,16 +65,9 @@ const { defaultImpl } = vi.hoisted(() => ({
   },
 }));
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof import('../rpc/client')>();
-  class RpcClientMock {
-    call = vi.fn(defaultImpl);
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), { call: defaultImpl }),
+);
 
 import RaceFireSheet from './RaceFireSheet';
 import { useRemoteStore, client } from '../store/remoteStore';

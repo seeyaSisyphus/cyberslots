@@ -17,9 +17,7 @@ import type { SessionRuntimeView } from '../rpc/protocol';
 
 declare global {
   // eslint-disable-next-line no-var
-  var IS_REACT_ACT_ENVIRONMENT: boolean | undefined;
 }
-globalThis.IS_REACT_ACT_ENVIRONMENT = true;
 
 const setModel = vi.fn((..._args: unknown[]) => Promise.resolve());
 vi.mock('../store/remoteStore', async (orig) => {

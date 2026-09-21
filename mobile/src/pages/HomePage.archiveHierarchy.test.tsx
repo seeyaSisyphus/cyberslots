@@ -15,31 +15,19 @@ Object.assign(globalThis, {
     unobserve(): void {}
     disconnect(): void {}
   },
-  IS_REACT_ACT_ENVIRONMENT: true,
 });
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof RpcClientModule>();
-  class RpcClientMock {
-    call = vi.fn(async (method: string): Promise<unknown> => {
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), {
+    call: async (method: string): Promise<unknown> => {
       if (method === 'engine.listAvailable') return [];
       if (method === 'project.list') return [];
       if (method === 'workspace.list') return [];
       if (method === 'worktree.pendingSummary') return {};
       return {};
-    });
-    onEvent(): () => void {
-      return () => undefined;
-    }
-    onState(): () => void {
-      return () => undefined;
-    }
-    onRefresh(): () => void {
-      return () => undefined;
-    }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+    },
+  }),
+);
 
 import HomePage from './HomePage';
 import { useRemoteStore } from '../store/remoteStore';

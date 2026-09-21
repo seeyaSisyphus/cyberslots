@@ -135,7 +135,7 @@ describe('Sheet 键盘避让', () => {
     expect(card.style.maxHeight).toBe('calc(82vh - 300px)');
   });
 
-  it('high 二级高抽屉（契约 91）：遮罩 z-50 顶层压制，卡片 overflow-hidden rounded-t-[20px]，键盘弹起按 88vh 扣减', async () => {
+  it('high 二级高抽屉（契约 91）：遮罩 z-50 顶层压制，卡片 overflow-hidden rounded-t-sheet，键盘弹起按 88vh 扣减', async () => {
     mockBodyBottom = FULL_HEIGHT;
     await act(async () => {
       root.render(
@@ -150,7 +150,7 @@ describe('Sheet 键盘避让', () => {
     expect(overlay.className).toContain('bg-black/50');
     expect(card.className).toContain('h-[88vh]');
     expect(card.className).toContain('overflow-hidden');
-    expect(card.className).toContain('rounded-t-[20px]');
+    expect(card.className).toContain('rounded-t-sheet');
     expect(card.style.height).toBe('88vh');
     expect(card.style.maxHeight).toBe('88vh');
 

@@ -15,7 +15,6 @@ import { LiveScreenPill } from './LiveScreenPill';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
 
-(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;

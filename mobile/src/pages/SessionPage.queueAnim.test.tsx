@@ -13,32 +13,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type * as RpcClientModule from '../rpc/client';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
-Element.prototype.scrollIntoView = vi.fn();
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof RpcClientModule>();
-  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
-  class RpcClientMock {
-    call = vi.fn(impl);
-    onEvent(): () => void { return () => undefined; }
-    onState(): () => void { return () => undefined; }
-    onRefresh(): () => void { return () => undefined; }
-  }
-  class RpcErrorMock extends Error {
-    constructor(public code: number, message: string) {
-      super(message);
-      this.name = 'RpcError';
-    }
-  }
-  return { ...orig, RpcClient: RpcClientMock, RpcError: RpcErrorMock };
-});
+
+// 此前这里还顺手用 RpcErrorMock 顶掉了真实 RpcError，但本文件从不引用它 ——
+// 真实导出由 @test/rpcClientMock 从原模块透传，语义更准。
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import SessionPage from './SessionPage';
 import { useRemoteStore } from '../store/remoteStore';

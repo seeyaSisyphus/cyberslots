@@ -18,32 +18,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 import type * as RpcClientModule from '../rpc/client';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
-(globalThis as unknown as { ResizeObserver: unknown }).ResizeObserver = ResizeObserverStub;
-// 独立 runner（不经根 vitest.config 的 setupFiles）时 act 同样需要该标志，幂等设置无害。
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
-vi.mock('../rpc/client', async (importOriginal) => {
-  const orig = await importOriginal<typeof RpcClientModule>();
-  const impl = (): Promise<Record<string, never>> => Promise.resolve({});
-  class RpcClientMock {
-    call = vi.fn(impl);
-    onEvent(): () => void {
-      return () => undefined;
-    }
-    onState(): () => void {
-      return () => undefined;
-    }
-    onRefresh(): () => void {
-      return () => undefined;
-    }
-  }
-  return { ...orig, RpcClient: RpcClientMock };
-});
+// 独立 runner（不经根 vitest.config 的 setupFiles）时 act 同样需要该标志，幂等设置无害。
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import HomePage from './HomePage';
 import { useRemoteStore, client } from '../store/remoteStore';

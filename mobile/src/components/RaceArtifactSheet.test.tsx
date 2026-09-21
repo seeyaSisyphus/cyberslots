@@ -14,15 +14,9 @@ import RaceArtifactSheet from './RaceArtifactSheet';
 import { useI18nStore } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown };
-globalTarget.ResizeObserver = ResizeObserverStub;
-Element.prototype.scrollTo = (): void => undefined;
 
 describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
   let container: HTMLDivElement;

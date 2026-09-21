@@ -14,26 +14,9 @@
 
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../rpc/client', () => {
-  class RpcError extends Error {
-    constructor(
-      public code: number,
-      message: string,
-    ) {
-      super(message);
-    }
-  }
-  class RpcClient {
-    call = vi.fn(() => Promise.resolve({}));
-    onEvent(): () => void {
-      return () => undefined;
-    }
-    onState(): () => void {
-      return () => undefined;
-    }
-  }
-  return { RpcClient, RpcError };
-});
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
+);
 
 import { client, useRemoteStore } from './remoteStore';
 import type { RemoteRaceCreateResult, RemoteRaceDefaults, RemoteRaceGroup, RemoteMessage } from '../rpc/protocol';

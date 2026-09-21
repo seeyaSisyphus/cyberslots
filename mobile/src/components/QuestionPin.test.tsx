@@ -18,15 +18,9 @@ import { QuestionPin, type QuestionPinProps } from './QuestionPin';
 import { useI18nStore } from '../i18n';
 import type { RemoteMessage } from '../rpc/protocol';
 
-class ResizeObserverStub {
-  observe(): void {}
-  unobserve(): void {}
-  disconnect(): void {}
-}
+
 
 const globalTarget = globalThis as typeof globalThis & { ResizeObserver: unknown; IS_REACT_ACT_ENVIRONMENT?: boolean };
-globalTarget.ResizeObserver = ResizeObserverStub;
-globalTarget.IS_REACT_ACT_ENVIRONMENT = true;
 
 let host: HTMLDivElement;
 let root: Root;
