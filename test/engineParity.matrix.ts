@@ -273,7 +273,7 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     id: 'fallback.planStreamsAsText',
     kind: 'fallback',
     consequence: '★ 计划是否经正文流产出：缺省 true → 普通回复被提升成「计划卡」',
-    probe: { kind: 'binding-object', file: 'src/renderer/src/planDoc.ts', binding: 'PLAN_STREAMS_AS_TEXT' },
+    probe: { kind: 'binding-object', file: 'src/shared/messageFold.ts', binding: 'PLAN_STREAMS_AS_TEXT' },
     stage: 'P3',
   },
   {
