@@ -38,7 +38,29 @@ codex/KAP 走 `toolName='subagent' + toolKind='task'`。
 - **有真终态事件**的通道 → 打 `background: true` 并保持 `in_progress`，由引擎事件收卡（claude / codex）。
 - **无终态事件**的通道 → **只打 `receipt: true`**（「派发即终态」是诚实表达）。
   **严禁给无终态事件的通道打 `background`** —— 卡会永远转圈（omp 有「台账挂一整夜」实证）。
+  若你要把某个「无终态」通道改成 `background`，**必须同时补上收敛点**（引擎完成通知 / 下一回合起跑的兜底），
+  否则就是拿掉那条实证的教训。
 - 终态到达时必须**显式翻回 `background:false, receipt:false`**（浅合并语义，只发 text 会让卡永远挂着徽标）。
+
+**一次派发 = 一张卡（2026-09-21 修订）**：后台派发**同样归并**到发起它的工具卡 —— 派发回执
+（`receipt: true` + 短文案 + `background: true`）挂在这张卡上但**不写终态**，等子代理自己的
+`completed/failed` 收卡。此前 kimi / opencode 把后台派发另开一张「执行卡」，同一次派发在界面上
+裂成两张（回执卡立刻转灰 + 执行卡承载过程流/结果），用户读成「两个 subagent」，且在灰卡上
+**永远看不到过程**（2026-09-21 报障）。例外仍各开独立卡：**找不到 `parentToolCallId`**（旧引擎）、
+**swarm 成员**（N 子代理共享同一父调用）、**嵌套子代理**（父调用在另一子代理内部）、
+**同一父卡已派生过子代理**（引擎内部重试：视图**存活期内**由 `parentTaken` 挡住；视图终态收卡
+被删除后，归并资格随 `agentToolCalls` 条目一并失效 → 重试**另开一张独立卡**。这是有意的 ——
+重试是**新的执行**，另开卡不谎报，且不必为「重新归并」把父条目永久留存（那是无界增长，见
+KAP `agentToolCalls` 注释））。这四类里：**独立卡**仍由
+`subagent.completed/failed` 收（有终态帧就收得掉），只有**父工具卡**是「回执即终态」
+（它没有别的收尾路径）。
+**已知取舍（帧序对调）**：回执先于 `spawned` 到达时，父卡会经历一次 `completed → in_progress`
+翻回（卡面灰→亮闪一下）—— 这是为了不让「两张卡」复发的代价，UI 上属可接受瞬态。
+各引擎的收敛点（**都必须在"有证据"处，不得按回合起跑猜** —— 后台任务跨回合存活是既定用法）：
+claude = 子代理卡按工具 id 归并 + `task_notification` + child-exit/restart 的 `cancelOpenSubagentCards`；
+kimi KAP = `subagent.completed/failed`（id 取 `subagentId ?? agentId`）+ 事件流确证丢失
+（冷订阅重试耗尽）时 `cancelOpenSubagentCards`；opencode = ① 注入回合（按 `<task id>` jobId 精确锚、
+描述兜底）② 子会话 idle（引擎自证「该会话无在途回合」）③ server 进程更替（job 是进程内 fiber）。
 
 ## 3. 过程流（`transcript`）的工程纪律
 

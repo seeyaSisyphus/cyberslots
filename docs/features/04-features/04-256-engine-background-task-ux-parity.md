@@ -39,6 +39,8 @@
 | kimi ACP、omp bash job / 单发 task、opencode task、antigravity 异步委派 | ❌ | 只打 `receipt: true` | `dispatched` | 派发即终态（诚实表达） |
 
 **严禁给无终态事件的通道打 `background`** —— 卡会永远转圈（omp 有"台账挂 1 整夜"实证）。
+> **2026-09-21 演进（见本册第六节）**：判据由**二分扩为三分** —— opencode task 从「无终态事件」档移入新增的**降级终态通道**档
+> （打 `background + in_progress`，但必须给出**有证据的收敛点**），并补「**一次派发只允许一张卡**」；契约 199 已同步改写，KAP / opencode 落地见 6.3 / 6.4。
 
 ### 3. 公告去噪
 - 同轮多条在 **1.2s 窗口**内合并为一条（最多列 3 个任务名 + 计数）；窗口计时器与 `persistTimers` 同处清理清单
@@ -87,3 +89,65 @@
 
 后台任务面板；新增引擎事件类型；改动 `bgAlive`/`pendingCont` 与 `reset`/`timeout` 语义；给降级通道伪造完成事件；
 手机端自造桌面没有的形态（顶部胶囊）；非后台类公告（Goal / 任务完成）的结构化（另案）。
+
+## 六、2026-09-21 追加：判据三分（降级终态通道）与「一次派发 = 一张卡」
+
+### 6.1 报障与判据
+
+用户报障：**一次后台派发在界面上裂成两张卡** —— 一张立刻转灰的「派发回执」卡 + 一张承载过程流与结果的执行卡，
+读起来像"发了两个子代理"，且灰卡上永远看不到过程。判据：**功能设计遗漏（收口）** ——
+
+- 第二节的判据二分只回答了"该打哪个徽标"，**没回答"一次派发允许出现几张卡"**；kimi KAP 把归并（`adopt`）刻意限定在
+  前台派发（`p.runInBackground !== true`），后台派发另开 `subagent:<agentId>` 执行卡 → 同一次派发裂两张。
+- opencode 被划进"无终态事件 ⇒ 派发即终态"，可它的**过程流与结果随后还要落到同一张卡**上 —— 自证语义与后续落卡
+  自相矛盾；而它确实有终态证据（注入文本 / 子会话 idle / server 进程更替），归为"无终态"是分类错误。
+
+### 6.2 契约演进（三点，`AGENTS.md` 契约 199）
+
+| # | 原表述 | 2026-09-21 修订 |
+|---|---|---|
+| 1 | 判据**二分**：有真终态事件 / 无终态事件 | 加第三类**降级终态通道**：终态只存在于可能丢失的旁路（opencode 注入文本），允许打 `background + in_progress`，但**必须同时给出有证据的收敛点**，且收敛点不得靠"回合起跑猜测"（后台任务跨回合存活是既定用法） |
+| 2 | （无此规则） | **一次派发只允许一张卡**：后台派发同样归并到发起它的工具卡，派发回执挂在该卡上但**不写终态** —— 同一次派发裂成两张会被读成两个子代理，且回执卡上永远看不到过程 |
+| 3 | （例外未成文） | 四类例外仍各自一卡：旧引擎缺 `parentToolCallId` / swarm 成员 / 嵌套子代理 / **同一父卡已派生过子代理**（引擎内部重试）。独立卡由 `completed/failed` 收；**只有父工具卡是「回执即终态」**（它没有别的收尾路径） |
+
+### 6.3 KAP 落地（`src/main/engine/kimi/KimiKapAdapter.ts`）
+
+- **生命周期帧的派发顺序**（报障的直接根因）：`subagent.spawned / started / suspended / completed / failed` 必须先于
+  "子代理流路由"分发 —— 终态帧同样携 `agentId`（= 视图键），先经流分支会被静默 fall-through 吞掉，后果是卡永远
+  `in_progress`、交付摘要永不落（实测：子代理其实跑完了，摘要就在转录最后一条）。
+- **归并扩到后台**：`adopt` 不再排除 `runInBackground`；派发侧保持 `in_progress`（回执短文案），终态由引擎帧收卡，
+  并**显式翻回 `receipt:false, background:false`**（`content` 是浅合并语义，漏了会让卡永远挂着回执徽标）。
+- **防互相覆盖**：视图存活期内 `parentTaken` 挡住"同一父卡派生第二个子代理"（引擎内部重试 / 漏标 swarmIndex 的旧引擎）。
+- **无界增长收口**：归并成功即摘 `agentToolCalls`（后台派发的回执是该 id 唯一的 `tool.result`，真实结果支路永远不来清它）；
+  代价是"视图终态删除后重试另开独立卡"（重试是新的执行，另开卡不谎报），已写进契约与 `references/03-subagent.md`。
+- **事件流确证丢失的收敛点**：冷订阅重试耗尽才 `cancelOpenSubagentCards()`（`cancelled` 幂等位），迟到终态仍能翻 `completed`。
+- **id 兼容**：终态帧 id 回退 `subagentId ?? agentId`，防止某版本只带 `agentId` 时终态帧静默丢弃。
+
+### 6.4 opencode 落地（`src/main/engine/opencode/OpencodeAdapter.ts`）
+
+- **台账** `bgTaskCards: toolCallId → { desc, jobId, turnId, settled, settledStatus }`；派发回执改写为
+  `status:'in_progress'` + `receipt:true` + `background:true` 短文案（jobId 取 `state.metadata.jobId`，回退回执 XML 的 `<task id>`）。
+- **三处收敛点（都在有证据处，刻意不按回合起跑收）**：① 注入回合 `settleBackgroundTaskCard`（**jobId 精确锚 → 描述兜底**；
+  多命中 / 零命中只告警不动手，"宁可漏收，绝不误收"）；② 子会话 idle（`releaseChild`，引擎自证"该会话无在途回合"，
+  手里有 `callId` 时直接精确锚，避开同描述任务的歧义）；③ server 进程更替（host exit：job 是 server 进程内 fiber，
+  随进程全灭；**已 `settled` 的卡不翻成 canceled**）。
+- **防回退**：已收终态卡的重复 part 快照**整帧不发** —— `content` 是浅合并，否则终态翻回的 `receipt:false / background:false`
+  与摘要会被派发态盖回去，而渲染层两个徽标与"回执 / 结果摘要"标签**都不看 `status`**；`settled` 条目**保留**作为
+  "这张卡已收终态"的记忆（摘掉即复位）。顺带堵掉"为已释放子会话重复 `subscribeChild`"的 listener 泄漏。
+- **单向降级**：`settledStatus` 允许"迟到的注入报 failed"把已完成改判 failed（idle 只证明停了、不证明成了），反向不允许。
+- **台账上限 32**：超限**优先逐出已收终态条目**（活卡是唯一收卡依据，丢了永远转圈）；全是活卡时丢最旧并留 `warn`。
+
+### 6.5 验证
+
+- 单测：`OpencodeAdapter.test.ts` 10 例、`KimiKapAdapter.test.ts` 11 例 —— 全生命周期一张卡 / 注入迟到一个回合不得收卡 /
+  帧序对调（回执先于 spawned）仍只一张卡 / 例外四类各自成卡 / 重复快照整帧不发 / host exit 不覆盖终态 / 台账逐出策略 /
+  单向降级 / 事件流确证丢失收 canceled。**变异验证**：把早退、降级闸、逐出策略、上限逐个改坏，确认对应用例精确报红后还原。
+- 终态检查：`npx vitest run src/main/engine/kimi/ src/main/engine/opencode/ test/engineParity.test.ts test/skillDocCounts.test.ts`
+  → **9 文件 / 141 用例全绿**；`npx tsc --noEmit -p tsconfig.node.json` 零错误；`hooks-guard` / `check-reuse` 绿。
+- **待用户实测**：后台派发的卡面形态（一张卡、派发态与终态徽标、过程流与结果落同一张卡）需真机确认一次。
+
+### 6.6 记录在案的取舍（未做）
+
+- 台账逐出 `settled` 条目后，该 part 的重复快照仍可能把卡复位回派发态（需同时有 33+ 个后台任务且老 part 重推）；
+- KAP `resync_required`（durable 缓冲溢出）丢帧不收敛子代理卡：epoch 变化不能证明子代理已死，故意只在"订阅重试耗尽"收卡（误收比漏收更糟）；
+- 未 `settled` 的重复快照仍会重订阅子会话（存量行为）。

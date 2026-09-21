@@ -353,7 +353,11 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     expect(ups).toHaveLength(1);
     expect(ups[0]!.toolName).toBe('task');
     expect(ups[0]!.content).toMatchObject({ receipt: true, text: '已在后台运行，完成后自动汇报 — 调研方案' });
-    expect(ups[0]!.content?.background).toBeUndefined();
+    // ⚠ 2026-09-21 行为变更：以前这里是 `background` **undefined**（旧设计「派发即终态」，
+    // 卡立刻 completed，不需要后台徽标）。现在派发侧保持 in_progress、等子代理真跑完才收
+    // （对齐 claude），故必须带 background 徽标与状态：见下条用例。
+    expect(ups[0]!.content?.background).toBe(true);
+    expect(ups[0]!.status).toBe('in_progress');
     // 回执文案只交代去向，任务书取真实派发入参 input.prompt。
     expect(ups[0]!.content).toMatchObject({ taskPrompt: '…', taskPromptTruncated: false });
     // 类别徽标数据源 = input.subagent_type。
@@ -369,6 +373,56 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     part.state.input = { prompt: '…', background: true } as never;
     as.onSse({ type: 'message.part.updated', properties: { part } });
     expect(toolUpserts(events)[0]!.content).toMatchObject({ receipt: true, text: '已在后台运行，完成后自动汇报' });
+    await adapter.dispose();
+  });
+
+  it('★ 后台 task 全生命周期：派发保持 in_progress → 注入结果才收卡（一张卡，且翻回 receipt/background）', async () => {
+    // 2026-09-21 对齐 claude：派发侧不再「回执即终态」（否则卡立刻转灰，而子代理还在服务端
+    // 跑、过程流与结果随后才落到同一张卡上 = 「灰卡却看不到过程」）。收卡点 = 注入回合。
+    const { adapter, as, events } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    const first = toolUpserts(events)[0]!;
+    expect(first.status).toBe('in_progress');
+    // 注入回合：synthetic user part 携 <task id=…> + <summary>Background task completed: 描述</summary>
+    const inject = '<task id="job-1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n</task>';
+    as.onSse({
+      type: 'message.part.updated',
+      properties: { part: { id: 'p-inject', sessionID: 's1', messageID: 'm2', type: 'text', synthetic: true, text: inject } },
+    });
+    const done = toolUpserts(events).at(-1)!;
+    expect(done.toolCallId).toBe(first.toolCallId); // 同一张卡
+    expect(done.status).toBe('completed');
+    expect(done.content?.receipt).toBe(false); // 显式翻回（徽标不滞留）
+    expect(done.content?.background).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('★ 注入迟到一个回合：新回合起跑**不得**收卡（后台任务可跨回合存活），注入到达才收', async () => {
+    // 对抗评审 M1 实测的真缺陷：曾按「turn 起跑」收卡 —— 而后台任务跨回合存活是既定用法
+    //（AGENTS.md:610「后台任务运行中（可继续输入）」），协议层没有「任务还活着」的信号，
+    // 任何按回合起跑猜测的收卡都会误收活卡。现收卡只挂确有证据的三处（注入 / 子会话 idle /
+    // server 更替），本条钉住「起跑误收」不再发生。
+    const { adapter, as, events } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    const first = toolUpserts(events)[0]!;
+    expect(first.status).toBe('in_progress');
+    // 用户继续对话（任务仍在服务端跑）→ 新回合起跑，卡必须**还在跑**
+    const run = as.runTurn('/session/s1/message', { parts: [{ type: 'text', text: 'hi' }] });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(toolUpserts(events).filter((e) => e.toolCallId === first.toolCallId).at(-1)?.status).toBe('in_progress');
+    // 任务完成、注入到达 → 收卡（jobId 精确锚）
+    as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p-inj') } });
+    const done = toolUpserts(events).filter((e) => e.toolCallId === first.toolCallId).at(-1)!;
+    expect(done.status).toBe('completed');
+    expect(done.content?.text).toContain('调研方案');
+    expect(done.content?.background).toBe(false);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await vi.advanceTimersByTimeAsync(0);
+    await run;
     await adapter.dispose();
   });
 
@@ -547,8 +601,86 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     const bg = bgEvents(events);
     expect(bg.map((e) => e.change)).toEqual(['reset', 'started', 'reset']);
     expect(bg[2]).toMatchObject({ alive: 0, pending: 0 });
+    // ★ 开着的后台 task 卡同样随进程全灭：此刻收 `canceled` 是**有证据的**
+    //（job 是 server 进程内 fiber）—— 不谎报 completed，也不留下永远转圈的卡。
+    const card = toolUpserts(events).at(-1)!;
+    expect(card.toolCallId).toBe('c1');
+    expect(card.status).toBe('canceled');
+    expect(card.content?.text).toContain('进程停止');
+    expect(card.content?.background).toBe(false);
     await adapter.dispose();
   });
+
+  it('★ 已完成的卡不得被 host exit 翻成 canceled（settled 条目滞留到这一刻；对抗评审主1）', async () => {
+    const exitRef: { fn?: () => void } = {};
+    const { adapter, as, events } = makeStartable(exitRef);
+    const p = adapter.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await p;
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    // 注入到达 → 卡收 completed（settled=true，条目保留以便补摘要）
+    as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p-inj') } });
+    const done = toolUpserts(events).at(-1)!;
+    expect(done.status).toBe('completed');
+    // server 进程更替：**不得**再对这张已完成的卡发终态帧（谎报"被中断"）
+    exitRef.fn!();
+    const after = toolUpserts(events).filter((e) => e.toolCallId === done.toolCallId);
+    expect(after.at(-1)!.status).toBe('completed');
+    await adapter.dispose();
+  });
+
+  it('★ 已收终态的卡再来重复 part 快照：**整帧不发**，终态文案与徽标不得被盖回派发态（对抗评审次1 + 三轮主-1）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    (adapter as unknown as { sessionID: string }).sessionID = 's1';
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p-inj') } });
+    expect(toolUpserts(events).at(-1)?.status).toBe('completed');
+    // 同一 part 的快照重复到达（引擎会反复推 part 快照 —— 见 openedChildCards 注释）
+    const before = toolUpserts(events).length;
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart() } });
+    // ① 整帧不发。只保护 status 是不够的：content 是**浅合并**，本帧的派发态
+    //    （receipt/background/「已在后台运行」）会把终态显式翻回的 false 与摘要文本盖掉，
+    //    而渲染层两个徽标与「回执/结果摘要」标签都**不看 status**（三轮评审主-1 实测链路）。
+    expect(toolUpserts(events).length).toBe(before);
+    const last = toolUpserts(events).at(-1)!;
+    expect(last.status).toBe('completed');
+    expect(last.content?.receipt).toBe(false);
+    expect(last.content?.background).toBe(false);
+    expect(last.content?.text).toContain('调研方案');
+    expect(toolUpserts(events).filter((e) => e.toolCallId === 'c1' && e.status === 'in_progress').length).toBe(1); // 只有最初那一帧
+    await adapter.dispose();
+  });
+
+  it('★ 台账上限 32：超限**优先逐出已收终态的条目**，在跑的活卡一个不丢', async () => {
+    // 取舍理由见 bgTaskCards 注释：活卡丢了就再没有收敛点（host exit 只扫台账）→ 永远转圈。
+    const { adapter, as } = makeAdapter();
+    const ledger = (as as unknown as { bgTaskCards: Map<string, unknown> }).bgTaskCards;
+    // ⚠ 已收终态的那张**故意放最后**（非最旧）：否则「丢最旧」也能碰巧丢对，用例失去判别力。
+    for (let i = 0; i < 31; i++) ledger.set(`c-live-${i}`, { desc: 'd', jobId: `job-${i}`, turnId: 1, settled: false });
+    ledger.set('c-done', { desc: 'd', jobId: 'job-done', turnId: 1, settled: true, settledStatus: 'completed' });
+    expect(ledger.size).toBe(32);
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart({ callID: 'c-new' }) } });
+    expect(ledger.has('c-done')).toBe(false); // 已收终态的那张先走
+    expect(ledger.has('c-live-0')).toBe(true); // 活卡留下（哪怕它最旧）
+    expect(ledger.size).toBe(32);
+    await adapter.dispose();
+  });
+
+  it('★ 台账上限 32：全是活卡时才丢最旧的（丢活卡 = 再没有收敛点，故必须留告警）', async () => {
+    const { adapter, as } = makeAdapter();
+    const ledger = (as as unknown as { bgTaskCards: Map<string, unknown> }).bgTaskCards;
+    for (let i = 0; i < 32; i++) ledger.set(`c-live-${i}`, { desc: 'd', jobId: `job-${i}`, turnId: 1, settled: false });
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bgTaskPart({ callID: 'c-new' }) } });
+    expect(ledger.has('c-live-0')).toBe(false); // 最旧的活卡被丢
+    expect(ledger.has('c-new')).toBe(true);
+    expect(ledger.size).toBe(32);
+    await adapter.dispose();
+  });
+
 });
 
 
@@ -936,6 +1068,108 @@ describe('OpencodeAdapter 子代理过程流（子会话转录）', () => {
     b.as.onSse({ type: 'session.idle', properties: {} });
     await b.run;
     await b.adapter.dispose();
+  });
+
+  it('★ 两个同描述、双缺 jobId 的后台任务：idle 收卡按 callId 精确锚，不因歧义拒收（对抗评审次3）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild({ background: true });
+    // 台账里塞第二条**同描述**条目（模拟两个同描述任务、且都没有 jobId）
+    (as as unknown as { bgTaskCards: Map<string, unknown> }).bgTaskCards.set('c-other', {
+      desc: '调研方案',
+      jobId: undefined,
+      turnId: 1,
+      settled: false,
+    });
+    const fn = listeners.get('child-1')!;
+    fn({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    const card = toolUpserts(events).filter((e) => e.toolCallId === 'c1' && e.status !== undefined).at(-1)!;
+    // 身份已确知（releaseChild 手里就是 callId）→ 必须收到，不能被 hits=2 拒掉
+    expect(card.status).toBe('completed');
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('★ 后台 task 卡：子会话 idle（引擎自证子代理已停）即收卡；迟到注入只补摘要、不改终态', async () => {
+    // 收卡点之二（对抗评审 M1 定下的三处证据挂点之一）：`session.idle` = 「该会话无在途回合」
+    // 的引擎自证语义 —— 此刻收 completed 是有证据的，不需要靠回合起跑猜。
+    const { adapter, as, events, listeners, run } = await setupChild({ background: true });
+    const fn = listeners.get('child-1')!;
+    fn({ type: 'message.updated', properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } } });
+    fn({ type: 'message.part.updated', properties: { sessionID: 'child-1', part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: '干活中' } } });
+    const ups = () => toolUpserts(events).filter((e) => e.toolCallId === 'c1');
+    // 过程流帧只带 content.progress（无 status），故终态断言只看**带 status 的帧**。
+    const lastWithStatus = () => ups().filter((e) => e.status !== undefined).at(-1);
+    expect(lastWithStatus()?.status).toBe('in_progress');
+    fn({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    const closed = lastWithStatus()!;
+    expect(closed.status).toBe('completed');
+    expect(closed.content?.background).toBe(false);
+    // 迟到的注入回合：只把摘要补上去，**不得**再改终态（settled 分支）
+    as.onSse({
+      type: 'message.part.updated',
+      properties: { part: { id: 'p-inj', sessionID: 's1', messageID: 'm2', type: 'text', synthetic: true, text: '<task id="job-c1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n</task>' } },
+    });
+    const after = ups().at(-1)!;
+    expect(after.status).toBeUndefined(); // 未再写 status（已完成就是已完成）
+    expect(after.content?.text).toContain('调研方案');
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('★ 子会话 idle 收卡后，重复 part 快照同样整帧不发（终态文案/徽标不被盖回派发态）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild({ background: true });
+    const fn = listeners.get('child-1')!;
+    fn({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    const ups = () => toolUpserts(events).filter((e) => e.toolCallId === 'c1');
+    expect(ups().filter((e) => e.status !== undefined).at(-1)?.status).toBe('completed');
+    const before = ups().length;
+    // 同一派发 part 的重复快照（引擎常态）——注入收卡与 idle 收卡两条次序都要挡住
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p1', messageID: 'm1', sessionID: 's1', type: 'tool', tool: 'task', callID: 'c1',
+          state: {
+            status: 'completed',
+            title: '调研方案',
+            input: { description: '调研方案', background: true },
+            metadata: { background: true, jobId: 'job-c1' },
+            output: '<task id="job-c1" state="running">…</task>',
+          },
+        },
+      },
+    });
+    expect(ups().length).toBe(before); // 整帧不发
+    const last = ups().filter((e) => e.status !== undefined).at(-1)!;
+    expect(last.status).toBe('completed');
+    expect(last.content?.receipt).toBe(false); // 未被派发态盖回
+    expect(last.content?.background).toBe(false);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('★ idle 先收 completed，迟到注入报 failed → 单向降级为 failed（不得谎报成功；对抗评审次-2）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild({ background: true });
+    const fn = listeners.get('child-1')!;
+    fn({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    const lastWithStatus = () => toolUpserts(events).filter((e) => e.toolCallId === 'c1' && e.status !== undefined).at(-1);
+    expect(lastWithStatus()?.status).toBe('completed'); // idle 只证明「停了」，不证明「成了」
+    const inject = (id: string, text: string) =>
+      as.onSse({ type: 'message.part.updated', properties: { part: { id, sessionID: 's1', messageID: 'm2', type: 'text', synthetic: true, text } } });
+    // 注入带的是真终态文本 → 允许把乐观的 completed 降级
+    inject('p-inj', '<task id="job-c1" state="error">\n<summary>Background task failed: 调研方案</summary>\n</task>');
+    expect(lastWithStatus()?.status).toBe('failed');
+    // 反向**不允许**：后来的 completed 注入不得把它洗回成功（单向闸）
+    const framesWithStatus = () => toolUpserts(events).filter((e) => e.toolCallId === 'c1' && e.status !== undefined);
+    const before = framesWithStatus().length;
+    inject('p-inj2', '<task id="job-c1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n</task>');
+    expect(framesWithStatus().length).toBe(before); // 未再写 status
+    expect(framesWithStatus().at(-1)?.status).toBe('failed'); // 仍是 failed
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
   });
 
   /**

@@ -259,6 +259,20 @@ export class OpencodeAdapter implements EngineAdapter {
   private readonly childUnsubs = new Map<string, () => void>();
   /** 已出卡的父 task callID（防 part.updated 多次快照重复开卡）。 */
   private readonly openedChildCards = new Set<string>();
+  /** **后台 task 卡台账**（toolCallId → 锚点信息）—— 派发侧保持 in_progress，
+   *  收卡点有三个（都在"确有证据"处，刻意**不在 turn 起跑**：后台任务跨回合存活是
+   *  既定用法，见 AGENTS.md:610「后台任务运行中（可继续输入）」，按回合起跑收会误收活卡）：
+   *    ① 注入回合（引擎的完成通知，按 **jobId** 精确锚，描述兜底）；
+   *    ② 子会话 idle（子代理真的停了 —— 引擎自证语义）；
+   *    ③ server 进程更替（job 是 server 进程内 fiber，随进程全灭）。
+   *  上限 32：条目要留到注入到达为止（注入可能晚一两个回合），超限**优先丢已收终态的**。
+   *  `settled` 之后条目**仍保留** —— 它同时是「这张卡已收终态」的记忆，重复 part 快照与
+   *  迟到的注入都靠它判断（摘掉会让卡被复位回派发态，三轮对抗评审主-1 的次生窗口）。
+   *  `settledStatus` = 已收的终态，供「注入 failed 单向降级」判定（次-2）。 */
+  private readonly bgTaskCards = new Map<
+    string,
+    { desc: string | undefined; jobId: string | undefined; turnId: number; settled: boolean; settledStatus?: 'completed' | 'failed' | 'canceled' }
+  >();
 
   constructor(
     private readonly opts: OpencodeAdapterOptions,
@@ -312,6 +326,28 @@ export class OpencodeAdapter implements EngineAdapter {
       if (this.bg.alive > 0) {
         this.bg.rollback();
         this.bgInjectSniffed.clear();
+      }
+      // 后台 task 卡同样随 server 进程全灭：此刻收 `canceled` 是**有证据的**
+      //（job 是 server 进程内 fiber）—— 不谎报 completed、也不留下永远转圈的卡。
+      for (const [callId, meta] of [...this.bgTaskCards]) {
+        this.bgTaskCards.delete(callId);
+        // 已收过终态的卡**不再翻成「被中断」**：settled 条目会滞留到这一刻（注入可能
+        // 永远不来），不判它就会把真实跑完的卡谎报成中断（对抗评审主1）。
+        if (meta.settled) continue;
+        const card = buildToolCard(
+          {
+            turnId: meta.turnId,
+            toolCallId: callId,
+            status: 'canceled',
+            content: buildToolContent({
+              receipt: false,
+              background: false,
+              text: L('后台任务随引擎进程停止而中断', 'Background task interrupted: the engine process stopped'),
+            }),
+          },
+          TOOL_CARD_OPTS,
+        );
+        if (card) this.emit(card);
       }
       if (this.turnDone) {
         // 回合进行中服务器停机 = 真错误：报错 + 结束等待防队列卡死。
@@ -392,6 +428,7 @@ export class OpencodeAdapter implements EngineAdapter {
     this.childUnsubs.clear();
     this.childSessions.clear();
     this.openedChildCards.clear();
+    this.bgTaskCards.clear();
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
     this.pendingPermissions.clear();
@@ -579,6 +616,13 @@ export class OpencodeAdapter implements EngineAdapter {
     // 后台账本兜底收账，刻意排在 turn.started 之后发射：drain 路径 B 的
     // 「无活跃回合」判定不命中，延迟语义留到本回合收尾走路径 A。
     this.bg.drain();
+    // ⚠ 这里**刻意不**按「回合起跑」收后台 task 卡（曾这么写，被对抗评审 M1 判定为真缺陷）：
+    // 后台任务跨回合存活是**既定用法**（AGENTS.md:610「后台任务运行中（可继续输入）」），
+    // 而协议层没有「任务还活着」的信号 → 任何按回合起跑猜测的收卡都会误收活卡，
+    // 之后注入到达又找不到卡（既谎报终态、又让过程流继续落在 canceled 卡上）。
+    // 收卡改挂**确有证据**的三处：注入回合（引擎的完成通知）、子会话 idle
+    //（releaseChild —— 引擎自证「该会话无在途回合」）、server 进程更替（host exit：
+    // job 是 server 进程内 fiber，随进程全灭）。
 
     try {
       const done = new Promise<void>((resolve) => {
@@ -1028,6 +1072,19 @@ export class OpencodeAdapter implements EngineAdapter {
     this.childUnsubs.get(childId)?.();
     this.childUnsubs.delete(childId);
     this.childSessions.delete(childId);
+    // 子会话 idle = **引擎自证子代理真的停了**（1.18.x 语义：该会话无在途回合）——
+    // 后台 task 卡在这里收（completed；摘要若有会在注入回合补挂，见
+    // settleBackgroundTaskCard 的 settled 分支）。dispose 路径不 emit（出口已关）。
+    if (!this.disposed) {
+      const meta = this.bgTaskCards.get(view.toolCallId);
+      if (meta && !meta.settled) {
+        this.settleBackgroundTaskCard(
+          // 身份已确知：直接给 callId（精确锚定，避开同描述任务的歧义）
+          { callId: view.toolCallId },
+          { status: 'completed', text: L('子代理已结束（结果随后自动汇报）', 'Subagent finished (result follows)') },
+        );
+      }
+    }
   }
 
   /** 子会话事件 → 父卡过程流（只取消息/part/子会话终态事件；子会话的回合状态机不进父回合）。 */
@@ -1489,6 +1546,23 @@ export class OpencodeAdapter implements EngineAdapter {
                 ? String(meta.output)
                 : '';
         const loc = firstString(input.filePath, input.path, input.file);
+        // ★ 已收终态的后台 task 卡：重复快照**整帧不发**（三轮对抗评审主-1）。
+        // 只保护 status 不够 —— 本帧的 content 仍以派发态重写（receipt / background /
+        // 「已在后台运行」），而 content 是**浅合并**（`{...prev, ...next}`）：终态帧里
+        // 显式翻回的 `receipt:false` / `background:false` 与摘要文本会被盖回派发态，
+        // 而渲染层两个徽标与「回执 / 结果摘要」标签都**不看 status** → 一张 completed
+        // 的卡重新挂上 `in background` + `dispatched`。若注入恰是被 server 丢弃的那一路
+        //（契约 199 已声明 opencode 是「降级终态通道」），这回退会永久滞留 —— 正是本批
+        // 要消灭的观感。
+        // 顺带堵掉一处放大：不再为**已释放**的子会话重复 `subscribeChild`（重复快照会
+        // 重订阅一个已 idle 的死会话，泄漏一个 hub listener 直到 dispose）。
+        if (
+          tool.toLowerCase() === 'task' &&
+          meta.background === true &&
+          this.bgTaskCards.get(String(part.callID ?? partID))?.settled === true
+        ) {
+          return;
+        }
         // 前台 task 工具派生真实子会话（tool/task.ts sessions.create({parentID})），
         // 子会话 id 在 state.metadata.sessionId —— 订阅它即可拿到子代理自己的
         // 过程流（思考/正文/工具入参/结果）。后台派发（metadata.background）同样
@@ -1502,17 +1576,36 @@ export class OpencodeAdapter implements EngineAdapter {
             this.subscribeChild(childId, callId);
           }
         }
-        // 后台 task 工具（实验门后 metadata.background===true，与 sniffBackgroundTask
-        // 同条件）立即返回的 <task id=… state=running> XML 是派发回执而非执行结果
-        // —— opencode 无后续终态事件写回该卡，「派发即完成」即终态，故只打 receipt
-        // 不打 background，文本改写为本地化短文案（描述取 state.title / input.description）。
+        // 后台 task（实验门后 `metadata.background===true`，与 sniffBackgroundTask 同条件）：
+        // 引擎立刻返回的 `<task id=… state=running>` XML 是**派发回执**而非执行结果。
+        // 卡的处理对齐 claude 的形态（2026-09-21）：**派发侧保持 in_progress** —— 引擎把
+        // part 报成 completed 是回执语义，照搬会让卡立刻转灰，而子代理还在服务端跑、
+        // 过程流与结果随后还要落到同一张卡上（「灰卡却看不到过程」的观感来源）。
+        // 收卡点有三（都在**有证据**处；刻意不按回合起跑收 —— 见 bgTaskCards 字段注释）：
+        // ① 注入回合（settleBackgroundOnTaskInject，按 jobId/描述锚卡）；② 子会话 idle
+        //（releaseChild：引擎自证子代理已停）；③ server 进程更替（host exit，job 随进程全灭）。
         let content = buildToolContentFromPart(tool, output, input, meta);
+        let bgTask = false;
+        let bgTaskDesc: string | undefined;
+        let bgJobId: string | undefined;
+        // part 快照会**重复到达**（`openedChildCards` 就是为此建的）——已收终态的卡
+        // 走上面那条「整帧不发」的早退（对抗评审次1 + 三轮主-1），此处只会处理在跑的卡。
         if (tool.toLowerCase() === 'task' && meta.background === true) {
+          bgTask = true;
+          bgTaskDesc = firstString(state.title, input.description);
+          // 收卡锚点：**协议内的 jobId**（`state.metadata.jobId`，1.18.9 包源实证；
+          // 回执 XML `<task id="…">` 与注入文本同用它）—— 描述匹配只是兜底，
+          // 同名任务 / 描述被截断时它会失效（对抗评审 M3 实测：本仓夹具里
+          // `metadata.jobId: 'job-c1'` 与注入 `<task id="job-c1">` 是同一个 id）。
+          bgJobId =
+            typeof meta.jobId === 'string' && meta.jobId
+              ? meta.jobId
+              : /<task id="([^"]+)"/.exec(String(output ?? ''))?.[1];
           content = content ?? {};
           content.receipt = true;
-          const desc = firstString(state.title, input.description);
-          content.text = desc
-            ? L(`已在后台运行，完成后自动汇报 — ${desc}`, `Running in background; will report back when done — ${desc}`)
+          content.background = true;
+          content.text = bgTaskDesc
+            ? L(`已在后台运行，完成后自动汇报 — ${bgTaskDesc}`, `Running in background; will report back when done — ${bgTaskDesc}`)
             : L('已在后台运行，完成后自动汇报', 'Running in background; will report back when done');
         }
         // task 工具的真实任务书 = 派发入参 input.prompt（opencode task 工具入参
@@ -1527,8 +1620,9 @@ export class OpencodeAdapter implements EngineAdapter {
         }
         // 前台 task 终态 = 子会话也跑完了：过程流已收全，此刻释放子会话订阅
         //（/event 是 directory 级全流，长期挂着的子订阅只会浪费分发）。
-        // 后台派发例外（meta.background）：回执卡「派发即终态」而子代理仍在服务端
-        // 续跑 —— 此刻退订等于把它后续的过程流（转录的唯一来源）整段丢掉。
+        // 后台派发例外（meta.background）：卡保持 in_progress（等子代理自己的终点），
+        // 子代理仍在服务端续跑 —— 此刻退订等于把它后续的过程流（转录的唯一来源）
+        // 整段丢掉，也会让「子会话 idle 收卡」这条证据链断掉。
         if (tool.toLowerCase() === 'task' && (status === 'completed' || status === 'error') && meta.background !== true) {
           const callId = String(part.callID ?? partID);
           for (const [childId, view] of this.childSessions) {
@@ -1545,13 +1639,34 @@ export class OpencodeAdapter implements EngineAdapter {
               (loc ? String(loc).split(/[\\/]/).filter(Boolean).pop() || tool : tool),
             toolKind: mapToolKind(tool),
             toolName: tool,
-            status: mapToolStatus(status),
+            // 后台 task 卡派发侧**保持 in_progress**（见上方 bgTask 注释）：引擎的
+            // completed 在这里是「派发回执」语义，不是「活儿干完了」。
+            status: bgTask ? 'in_progress' : mapToolStatus(status),
             content,
             locations: loc ? [loc] : undefined,
           },
           TOOL_CARD_OPTS,
         );
         if (card) this.emit(card);
+        // 登记后台 task 卡台账（收卡锚点 = jobId 优先、描述兜底；上限 32）。
+        if (bgTask) {
+          this.bgTaskCards.set(String(part.callID ?? partID), { desc: bgTaskDesc, jobId: bgJobId, turnId, settled: false });
+          // 超限丢最旧，但**优先丢已收终态的条目**：未收终态的是活卡，台账是它唯一的
+          // 收卡依据（host exit 只扫台账），丢了就再没有收敛点 → 永远转圈。
+          // 代价（终审次-N1 记录在案）：条目同时是「这张卡已收终态」的记忆，被逐出后
+          // 同一 part 的重复快照会再次走完整派发路径、把卡复位回派发态（并重新
+          // subscribeChild）。触发条件是**同时**有 33+ 个后台任务且老 part 重推 ——
+          // 真实使用极罕见，且相对「丢活卡」（永远转圈 + 谎报中断）是可接受的取舍。
+          while (this.bgTaskCards.size > 32) {
+            const keys = [...this.bgTaskCards.keys()];
+            const victim = keys.find((k) => this.bgTaskCards.get(k)?.settled === true) ?? keys[0];
+            if (victim === undefined) break;
+            if (this.bgTaskCards.get(victim)?.settled !== true) {
+              log.warn('engine.opencode', 'background task card evicted while still open', { callId: victim, alive: this.bgTaskCards.size });
+            }
+            this.bgTaskCards.delete(victim);
+          }
+        }
         return;
       }
       case 'step-finish': {
@@ -1716,6 +1831,67 @@ export class OpencodeAdapter implements EngineAdapter {
     if (this.bg.settle({ title, onUnderflow: 'ignore' })) {
       log.info('engine.opencode', 'background subagent result injected; ledger settled', { alive: this.bg.alive });
     }
+    // 收掉对应的后台 task 卡（对齐 claude：派发侧保持 in_progress，结果到达才收）。
+    // 锚点 = 注入文本里的 `<task id="…">`（与派发回执的 `<task id>` 同源）+ 描述兜底。
+    const jobId = /<task id="([^"]+)"/.exec(text)?.[1];
+    this.settleBackgroundTaskCard(
+      { jobId, desc: title },
+      { status: /Background task failed/.test(text) ? 'failed' : 'completed', text: title },
+    );
+  }
+
+  /** 后台 task 卡的**收尾出口**：按 **jobId** 精确锚（描述兜底）收卡。
+   *
+   *  · 已 `settled`（子会话先 idle 收过一轮）→ 只**补文本**，status 默认不再动；
+   *    **唯一例外**是注入为 `failed` 而当前不是（单向降级，见下）；
+   *  · 匹配 0 张或多张 → 不动作、只记告警（宁可漏收，绝不误收别人的卡）；
+   *  · 条目**保留**（settled 只改标记）—— 台账同时是「这张卡已收终态」的记忆，
+   *    摘除会让下一次重复 part 快照读不到条目、把卡复位回派发态（三轮主-1 的次生窗口）。
+   *  注意：本方法**只由确有证据的调用点**驱动（注入回合 / 子会话 idle / server 更替），
+   *  刻意不做「按回合起跑猜测」—— 后台任务跨回合存活是既定用法（见字段注释）。 */
+  private settleBackgroundTaskCard(
+    anchor: { callId?: string | undefined; jobId?: string | undefined; desc?: string | undefined },
+    opts: { status: 'completed' | 'failed' | 'canceled'; text?: string },
+  ): void {
+    // 身份已确知（`releaseChild` 手里就有 callId）时不走模糊锚定 —— 否则两个同描述、
+    // 双缺 jobId 的任务会 hits=2 被拒收、漏到 host exit（还触发主1 的误报中断；
+    // 对抗评审次3）。
+    const byCall = anchor.callId ? [...this.bgTaskCards].filter(([id]) => id === anchor.callId) : [];
+    const byJob = byCall.length || !anchor.jobId ? [] : [...this.bgTaskCards].filter(([, v]) => v.jobId === anchor.jobId);
+    const byDesc = byCall.length || byJob.length || !anchor.desc ? [] : [...this.bgTaskCards].filter(([, v]) => v.desc === anchor.desc);
+    const hits = byCall.length ? byCall : byJob.length ? byJob : byDesc;
+    if (hits.length !== 1) {
+      log.warn('engine.opencode', 'background task card not uniquely anchored', {
+        jobId: anchor.jobId,
+        desc: anchor.desc,
+        hits: hits.length,
+      });
+      return;
+    }
+    const [callId, meta] = hits[0]!;
+    // settled 过就不再改终态（迟到的注入只补摘要文本）—— **唯一例外**：注入带来 `failed`
+    // 而当前不是。`releaseChild` 的 idle 只证明「子代理停了」，不证明「成了」；注入文本里的
+    // `Background task failed` 才是真终态。没有这条单向闸，失败任务在「注入晚到 / 被 server
+    // 丢弃」时永远显示 completed = 谎报成功（三轮对抗评审次-2）；反过来把 failed 洗成
+    // completed 的方向**不允许** —— 只有乐观方向需要闸。
+    const canRewriteStatus = !meta.settled || (opts.status === 'failed' && meta.settledStatus !== 'failed');
+    const card = buildToolCard(
+      {
+        turnId: meta.turnId,
+        toolCallId: callId,
+        ...(canRewriteStatus ? { status: opts.status } : {}),
+        content: buildToolContent({
+          // 显式翻回：派发期挂的是「派发回执 / 后台运行中」，终态到了要正名。
+          receipt: false,
+          background: false,
+          ...(opts.text ? { text: opts.text } : {}),
+        }),
+      },
+      TOOL_CARD_OPTS,
+    );
+    if (card) this.emit(card);
+    if (canRewriteStatus) meta.settledStatus = opts.status;
+    meta.settled = true;
   }
 
   /** 引擎（重）启动 / server 进程更替 = 后台 job 全灭（job 是 server 进程内

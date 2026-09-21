@@ -67,6 +67,16 @@ const PAYLOAD_RETENTION_MS = 7 * 24 * 3600 * 1000;
  *  wallClock 不外发，GoalBar 会一直停在创建时的 0；active 期间周期拉取补齐。 */
 const GOAL_POLL_INTERVAL_MS = 30_000;
 
+/** 子代理**生命周期**事件（必须走 `onSubagentLifecycle`，不得被子代理流路由吞掉）。
+ *  见 `onEvent` 里的派发顺序注释：终态帧携 `agentId`（= 视图键），先经流分支会静默丢。 */
+const SUBAGENT_LIFECYCLE_TYPES = new Set([
+  'subagent.spawned',
+  'subagent.started',
+  'subagent.suspended',
+  'subagent.completed',
+  'subagent.failed',
+]);
+
 /** 已知且刻意不渲染的 KAP 事件 — 不进兼容审计（不是协议漂移）。 */
 const KNOWN_IGNORED_EVENTS = new Set([
   'prompt.submitted',
@@ -116,6 +126,8 @@ interface SubagentView {
   title: string;
   /** 子代理自报模型（spawned 帧的 `model`）—— 子代理用量按模型分账用。 */
   model?: string;
+  /** 已因「事件流确证丢失」收过 canceled 帧（`cancelOpenSubagentCards` 的幂等位）。 */
+  cancelled?: boolean;
   /** 已并入回合统计的逐步 usage 条数 — >0 时终态 cumulative usage 不重复并入（防双计）。 */
   usageSteps?: number;
   /** 子代理自己的过程流（展开后按主对话同款管线渲染）：条目、seq 身份、
@@ -1127,10 +1139,40 @@ export class KimiKapAdapter implements EngineAdapter {
    *  (getLiveSessionById); a persisted-but-cold session is acked not_found.
    *  Hydrate via the prompts route (resumeSessionById), then re-subscribe
    *  with the durable cursor so journaled events in the gap replay back. */
+  /** 收掉所有仍开着的子代理卡（事件流确证回不来时的收敛唯一出口，形态照抄 claude 的
+   *  `cancelOpenSubagentCards`）：先 `close()` 兑现尾条，再发 `canceled` 并翻回
+   *  `background:false`。**刻意不删视图** —— 迟到的终态帧若真到了，仍能把它收成
+   *  completed + 摘要（覆盖 canceled 是无害的、且信息更全）。 */
+  private cancelOpenSubagentCards(): void {
+    for (const [, view] of this.subagents) {
+      // 已收过 canceled 的视图不再重发（重试耗尽这条路径可能多次进入 —— 重复帧无意义，
+      // 对抗评审次4）。
+      if (view.cancelled) continue;
+      view.cancelled = true;
+      view.stream.close();
+      const card = buildToolCard({
+        turnId: this.turnId,
+        toolCallId: view.toolCallId,
+        status: 'canceled',
+        content: buildToolContent({
+          background: false,
+          text: L('结果未送达（事件流已断开，不再跟踪）', 'Result not delivered (event stream lost; tracking stopped)'),
+        }),
+      });
+      if (card) this.emit(card);
+    }
+  }
+
   private async recoverColdSubscription(): Promise<void> {
     if (this.disposed || !this.ws) return;
     if (this.subscribeRetries >= 3) {
       log.warn('engine.kimi', 'kap subscribe still rejected after hydration retries', { sessionId: this.sessionId });
+      // **事件流已确证回不来**：在途子代理的终态帧再也不会到达 —— 此刻把开着的子代理卡
+      // 收 `canceled`（对齐 claude 的引擎死亡路径 cancelOpenSubagentCards），否则卡永远
+      // 转圈（对抗评审 M4：本改动把「唯一那张卡」暴露在该风险下）。
+      // 刻意**只挂这一处**：epoch 变化单凭本身不能证明子代理已死（流重连也会 bump），
+      // 在那个信号上收卡会误收还在跑的卡 —— 误收比漏收更糟。
+      this.cancelOpenSubagentCards();
       return;
     }
     this.subscribeRetries++;
@@ -1196,6 +1238,19 @@ export class KimiKapAdapter implements EngineAdapter {
       this.onBackgroundTask(type, p);
       return;
     }
+    // ★ 生命周期事件必须**先于子代理流路由**（2026-09-21 用户报障根因）：终态帧同样
+    // 携 `agentId`（= 子代理自己的 id = `subagents` 视图键），若先走下面的 `sub`
+    // 分支，就会被 `onSubagentStream` 吞掉 —— 它只认 delta/tool/step 五类，其余类型
+    // **静默 fall-through**。后果：卡永远 `in_progress`、「结果摘要」永远不落
+    // （实测：子代理其实跑完了，交付摘要就在转录最后一条，用户却只看到转圈）；
+    // `subagent.suspended`（挂起行）同因被吞。
+    // 前台/归并子代理看不出这个洞：它们的终态文本另由父工具的 `tool.result` 落卡。
+    if (SUBAGENT_LIFECYCLE_TYPES.has(type)) {
+      // 生命周期事件由发起方 agent 发出（携 subagentId 字段），不按 fromMain
+      // 门控 — 嵌套子代理也照常出卡。
+      this.onSubagentLifecycle(type, p);
+      return;
+    }
     // 主 agent id 取首个回合的 agentId；子代理的流（agentId 在 subagents
     // 表里）路由到并行任务卡的进度行，其余非主 agent 事件不混入主流。
     const agentId = p.agentId == null ? undefined : String(p.agentId);
@@ -1209,15 +1264,6 @@ export class KimiKapAdapter implements EngineAdapter {
     const turnId = this.currentTurn();
 
     switch (type) {
-      case 'subagent.spawned':
-      case 'subagent.started':
-      case 'subagent.suspended':
-      case 'subagent.completed':
-      case 'subagent.failed':
-        // 生命周期事件由发起方 agent 发出（携 subagentId 字段），不按
-        // fromMain 门控 — 嵌套子代理也照常出卡。
-        this.onSubagentLifecycle(type, p);
-        return;
       case 'turn.started': {
         if (!fromMain) return;
         // 我方发起的回合（prompt / skill 激活）：补记引擎回合 id。
@@ -1361,7 +1407,6 @@ export class KimiKapAdapter implements EngineAdapter {
         // TodoList 已投射为计划面板 — 结果不出孤儿工具卡。
         if (this.planToolCalls.delete(toolCallId)) return;
         const wasAgentCall = this.agentToolCalls.has(toolCallId);
-        this.agentToolCalls.delete(toolCallId);
         const text = stringifyOutput(p.output);
         // 后台派发回执里的 task_id 配对可读名（回执 description 段优先，
         // 缺省回退发起卡标题/命令行），供后续等待卡把裸 id 换成名字。
@@ -1391,15 +1436,27 @@ export class KimiKapAdapter implements EngineAdapter {
                 `Dispatched a background subagent — it will report back on completion (task_id: ${taskId})`,
               )
             : L('已派发后台子代理，完成后自动汇报', 'Dispatched a background subagent — it will report back on completion');
+          // 已归并（视图就挂在这张父卡上）→ **不写终态**：子代理还在后台跑，卡的生命周期
+          // 跟着「活儿」走（对齐 claude：派发侧刻意保持 in_progress，等子代理自己的终态帧）。
+          // 写 completed 会让卡立刻转灰，而过程流随后还要往同一张卡上落 —— 那正是
+          // 「灰色已完成却看不到过程」的观感来源（2026-09-21 报障）。
+          // 未归并（swarm / 嵌套 / 旧引擎）→ 这张父卡没有别的收尾路径，保持原语义：
+          // 回执即终态。
+          const merged = [...this.subagents.values()].some((v) => v.toolCallId === toolCallId);
           const card = buildToolCard({
             turnId,
             toolCallId,
-            status: 'completed',
-            content: buildToolContent({ receipt: true, text: brief }),
+            status: merged ? 'in_progress' : 'completed',
+            content: buildToolContent({ receipt: true, text: brief, ...(merged ? { background: true } : {}) }),
           });
           if (card) this.emit(card);
+          // ⚠ **刻意不在这里 `agentToolCalls.delete`**：回执先于 spawned 到达的时序真实存在
+          //（下方注释自证「防 spawned/result 时序颠倒」），删掉 id 会让迟到的 spawned
+          // 判不出 adopt → 另开 `subagent:<id>` 卡 → 用户报障的「两张卡」原样复发
+          // （对抗评审 M5）。真实结果到达那一支才删（那才是这场 Agent 调用的终态）。
           return;
         }
+        this.agentToolCalls.delete(toolCallId);
         const card = buildToolCard({
           turnId,
           toolCallId,
@@ -1599,7 +1656,10 @@ export class KimiKapAdapter implements EngineAdapter {
   // 网格的桌面等价物）。归并判定详见 spawned 分支注释。
 
   private onSubagentLifecycle(type: string, p: Json): void {
-    const id = String(p.subagentId ?? '');
+    // id 取 `subagentId`，**缺席时回退 `agentId`**：两者同为视图键（本文件 `onEvent`
+    // 的子代理流路由就用 `agentId` 查同一张表）。若某版本终态帧只带 `agentId`，
+    // 只认 `subagentId` 会让终态帧静默丢弃 → 卡永不收敛（对抗评审 S5）。
+    const id = String(p.subagentId ?? p.agentId ?? '');
     if (!id) return;
     const turnId = this.currentTurn();
     if (type === 'subagent.spawned') {
@@ -1619,8 +1679,19 @@ export class KimiKapAdapter implements EngineAdapter {
       // 后台派发登记（与 adopt 判定无关）：父工具调用的 tool.result 是派发
       // 回执而非执行结果，届时改发 receipt 短文案卡（见 tool.result 分支）。
       if (p.runInBackground === true && parentTc !== '') this.bgReceiptToolCalls.add(parentTc);
-      const adopt =
-        idx == null && p.runInBackground !== true && parentTc !== '' && this.agentToolCalls.has(parentTc);
+      // 归并（adopt）：前台与**后台**派发都归并到发起它的 Agent 工具卡 —— 一个子代理
+      // **一张卡**（派发 → 后台运行中 → 过程流 → 结果），与 claude 的形态对齐（claude 的
+      // 卡 key 就是 Agent 工具调用 id，转发帧的 `parent_tool_use_id` 正是它）。
+      // 此前把后台排除在外，同一次派发裂成两张卡（父卡「派发回执」立刻变灰 +
+      // `subagent:<agentId>` 执行卡），用户读成「两个 subagent」（2026-09-21 报障）。
+      // 仍各自一卡的例外（注释里论证过，保持独立）：swarm 成员（N 子代理共享同一
+      // parentToolCallId）、嵌套子代理（父调用在另一子代理内部，主时间线无此卡）、
+      // 旧引擎（spawned 无 parentToolCallId）。
+      // 同一父卡已有打开视图时不再归并（引擎内部重试 / 漏标 swarmIndex 的旧引擎可能让
+      // 一个 Agent 调用派生两个子代理）—— 否则两个子代理往同一张卡上写，先完成的那个
+      // 就把卡收成终态、后一个的过程流继续往上盖（对抗评审 S1）。
+      const parentTaken = parentTc !== '' && [...this.subagents.values()].some((v) => v.toolCallId === parentTc);
+      const adopt = idx == null && parentTc !== '' && !parentTaken && this.agentToolCalls.has(parentTc);
       const toolCallId = adopt ? parentTc : `subagent:${id}`;
       const view: SubagentView = {
         toolCallId,
@@ -1633,9 +1704,16 @@ export class KimiKapAdapter implements EngineAdapter {
         }),
       };
       this.subagents.set(id, view);
-      // 独立卡（后台 / swarm / 嵌套 / 旧引擎）的真实终态由引擎后续
-      // subagent.completed/failed 驱动 —— 标 background，turn.ended 兜底不得
-      // 提前收敛；归并进父工具卡（adopt）的与父调用同生命周期，不标。
+      // 归并成功即摘掉 agentToolCalls 条目：它的使命（供 adopt 判定）已完成，留着会让
+      // 后台派发的条目在会话生命周期里只增不减（后台派发的回执就是该 toolCallId 唯一的
+      // `tool.result`，"真实结果支路"永远不会替它清；对抗评审次2）。
+      // 代价（有意接受，与 references/03-subagent.md 同步）：视图存活期内同一父卡的第二个
+      // 子代理由 `parentTaken` 挡住；视图**终态收卡删除后**（引擎内部重试）本行已摘掉的条目
+      // 使 `adopt` 为 false → 重试**另开一张独立卡**。重试是新的执行，另开卡不谎报；换来的是
+      // 不必为「重新归并」把条目永久留存（那正是次2 要消灭的无界增长）。
+      if (adopt) this.agentToolCalls.delete(parentTc);
+      // 终态一律由引擎后续 subagent.completed/failed 驱动（见本方法末段）——
+      // turn.ended 兜底不得提前收敛。
       const card = buildToolCard(
         {
           turnId,
@@ -1644,10 +1722,12 @@ export class KimiKapAdapter implements EngineAdapter {
           toolName: 'subagent',
           toolKind: 'task',
           status: 'in_progress',
-          // background 三态：独立卡（非 adopt）显式 true，归并进父卡的**不建键**。
+          // background 三态：**后台派发一律 true**（不论是否归并 —— 它跨回合存活，
+          // turn.ended 兜底据此不收它，等子代理自己的终态帧）；其余独立卡（swarm /
+          // 嵌套 / 旧引擎）也 true；前台归并卡与父调用同生命周期，不建键。
           content: buildToolContent({
             subagent: p.model == null ? undefined : { model: String(p.model) },
-            background: adopt ? undefined : true,
+            background: p.runInBackground === true || !adopt ? true : undefined,
           }),
         },
         { cwd: this.opts.cwd },
@@ -1679,6 +1759,12 @@ export class KimiKapAdapter implements EngineAdapter {
       // 空摘要不建 content 键（buildToolContent 对「无任何有值入参」返回 undefined）。
       content: buildToolContent({
         text: summary ? (summary.length > 2000 ? `${summary.slice(0, 2000)}…` : summary) : undefined,
+        // **显式翻回**：归并卡在派发期挂过 `receipt:true`（渲染层据此显示「派发回执」），
+        // 终态到了必须写 false 才能把标签正名为「结果摘要」—— 三态语义见 toolCard 注释
+        //（漏了会让卡永远挂着回执徽标）。
+        receipt: false,
+        // 后台派发收尾即「不再后台运行」：显式翻回，避免「后台运行中」徽标滞留。
+        background: false,
       }),
     });
     if (card) this.emit(card);

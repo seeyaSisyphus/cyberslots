@@ -292,6 +292,70 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     await adapter.dispose();
   });
 
+  it('★ 后台 Agent：派发 → 后台运行 → 过程流 → 结果**全程一张卡**（2026-09-21 报障：曾裂成两张）', async () => {
+    // 事故：`adopt` 曾显式排除后台派发 → 同一次派发裂成两张卡（父卡打「派发回执」并立刻
+    // 转灰 + `subagent:<agentId>` 执行卡承载过程流/结果），用户读成「两个 subagent」，
+    // 且在灰卡上永远看不到过程。修法＝对齐 claude：后台也收编，且**回执帧不写终态**
+    //（卡的生命周期跟着「活儿」走），终态由子代理自己的 completed/failed 收。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-bg', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-bg',
+      subagentName: 'coder',
+      description: '实现 messageOps',
+      parentToolCallId: 'tc-bg',
+      runInBackground: true,
+      model: 'k3-256k',
+    });
+    // 引擎立刻返回的派发回执（task_id / status: running）
+    as.onEvent('tool.result', { toolCallId: 'tc-bg', output: 'task_id: agent-9\nstatus: running\nnext_step: wait' });
+    // 子代理自身的流帧（携 agentId = 视图键）
+    as.onEvent('assistant.delta', { agentId: 'sa-bg', delta: '正在写文件…' });
+    as.onEvent('subagent.completed', { agentId: 'sa-bg', subagentId: 'sa-bg', resultSummary: '交付完成：新增两个文件' });
+
+    const ups = upserts(events);
+    // ① 只有一张卡（没有任何 `subagent:<id>` 卡）
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-bg')).toBe(false);
+    // 归并成功即摘掉 agentToolCalls 条目（对抗评审次2：后台派发的回执是该 id 唯一的
+    // `tool.result`，"真实结果支路"永远不会替它清 → 不摘就只增不减）。
+    expect((as as unknown as { agentToolCalls: Set<string> }).agentToolCalls.has('tc-bg')).toBe(false);
+    const card = ups.filter((e) => e.toolCallId === 'tc-bg');
+    // ② 回执帧**不写终态**（活儿还没干完 —— 写 completed 就是「灰卡看不到过程」的观感来源）
+    const receiptFrame = card.find((e) => e.content?.receipt === true);
+    expect(receiptFrame?.status).toBe('in_progress');
+    expect(receiptFrame?.content?.text).toContain('已派发后台子代理');
+    // ③ 后台徽标（跨回合存活）+ 模型分账徽标
+    expect(receiptFrame?.content?.background).toBe(true);
+    expect(card.some((e) => e.content?.subagent?.model === 'k3-256k')).toBe(true);
+    // ④ 过程流落在同一张卡
+    expect(card.some((e) => e.content?.progress?.line === '正在写文件…')).toBe(true);
+    // ⑤ 终态：结果摘要 + **显式翻回** receipt/background（徽标不滞留）
+    const done = card[card.length - 1]!;
+    expect(done.status).toBe('completed');
+    expect(done.content?.text).toContain('交付完成');
+    expect(done.content?.receipt).toBe(false);
+    expect(done.content?.background).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('★ 例外仍各自一卡：swarm 成员 / 嵌套 / 旧引擎不被收编，其父卡回执即终态（原语义不动）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-sw', name: 'Agent', display: agentCallDisplay });
+    // swarm 成员（swarmIndex 非空 → 不归并）
+    as.onEvent('subagent.spawned', { subagentId: 'sa-sw', subagentName: 'explore', swarmIndex: 0, parentToolCallId: 'tc-sw', runInBackground: true });
+    // 旧引擎（spawned 无 parentToolCallId → 不归并）
+    as.onEvent('subagent.spawned', { subagentId: 'sa-old', subagentName: 'explore', description: '旧引擎' });
+    as.onEvent('tool.result', { toolCallId: 'tc-sw', output: 'task_id: agent-1\nstatus: running' });
+
+    const ups = upserts(events);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-sw')).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-old')).toBe(true);
+    const receipt = ups.find((e) => e.toolCallId === 'tc-sw' && e.content?.receipt === true);
+    // 未归并的父卡没有别的收尾路径 → 保持「回执即终态」
+    expect(receipt?.status).toBe('completed');
+    await adapter.dispose();
+  });
+
   it('并行两个 Agent（截图场景）：各自归并，恰两张卡各自带描述标题', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', { toolCallId: 'tc-1', name: 'Agent', display: agentCallDisplay });
@@ -321,7 +385,11 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     await adapter.dispose();
   });
 
-  it('后台子代理不归并：派发回执卡（receipt 短文案）与独立进度卡并存', async () => {
+  it('★ 后台子代理**归并**：派发回执与执行过程在**同一张卡**（2026-09-21 行为变更）', async () => {
+    // ⚠ 行为变更（本用例随之改写）：此前钉的是「后台不归并」的旧形态 —— 父卡打回执并
+    // 立刻变灰、执行过程另立 `subagent:<id>` 卡，用户读成「两个 subagent」且灰卡上
+    // 永远看不到过程（2026-09-21 报障）。现对齐 claude：后台也收编，回执帧**不写终态**，
+    // 卡的生命周期跟着「活儿」走，终态由 `subagent.completed/failed` 收。
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', {
       toolCallId: 'tc-bg',
@@ -335,19 +403,24 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
       parentToolCallId: 'tc-bg',
       runInBackground: true,
     });
+    as.onEvent('assistant.delta', { agentId: 'sa-bg', delta: '后台在跑…' });
     as.onEvent('tool.result', { toolCallId: 'tc-bg', output: 'task_id: task-1\nstatus: running\nnext_step: The completion arrives automatically.' });
 
     const ups = upserts(events);
-    expect(ups.some((e) => e.toolCallId === 'subagent:sa-bg' && e.title === 'explore · 后台调查')).toBe(true);
-    // 回执原文不上卡：父卡改发 receipt 短文案（改写细节见下条用例）。
-    expect(ups.some((e) => e.toolCallId === 'tc-bg' && e.content?.receipt === true)).toBe(true);
+    // ① 一张卡：没有 `subagent:<id>` 卡
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-bg')).toBe(false);
+    // ② 回执原文不上卡（仍是 receipt 短文案），但**不再写终态**（活儿还在跑）
+    const receipt = ups.find((e) => e.toolCallId === 'tc-bg' && e.content?.receipt === true);
+    expect(receipt).toBeTruthy();
+    expect(receipt!.status).toBe('in_progress');
     expect(ups.every((e) => e.toolCallId !== 'tc-bg' || !e.content?.text?.includes('next_step'))).toBe(true);
-    // 后台进度不锚进已完结的回执卡。
-    expect(ups.every((e) => e.toolCallId !== 'tc-bg' || e.title !== 'explore · 后台调查')).toBe(true);
+    // ③ 后台进度与标题升级都锚进同一张卡
+    expect(ups.some((e) => e.toolCallId === 'tc-bg' && e.content?.progress?.line === '后台在跑…')).toBe(true);
+    expect(ups.some((e) => e.toolCallId === 'tc-bg' && e.title === 'explore · 后台调查')).toBe(true);
     await adapter.dispose();
   });
 
-  it('后台派发回执改写：父卡 completed + receipt 短文案带 task_id，独立子代理卡标 background', async () => {
+  it('★ 后台派发回执改写：同一张卡上 receipt 短文案带 task_id、状态保持进行中（不再提前 completed）', async () => {
     const { adapter, as, events } = makeEventAdapter();
     as.onEvent('tool.call.started', {
       toolCallId: 'tc-bg',
@@ -368,14 +441,101 @@ describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {
     });
 
     const ups = upserts(events);
-    // 父卡：completed + receipt 标记，短文案含 task_id、不含原始回执的 next_step 等噪音。
-    const done = ups.find((e) => e.toolCallId === 'tc-bg' && e.status === 'completed');
-    expect(done?.content?.receipt).toBe(true);
-    expect(done?.content?.text).toContain('task_id: agent-abc123');
-    expect(done?.content?.text).not.toContain('next_step');
-    // 独立子代理卡：background 标记（真实终态由 subagent.completed/failed 驱动）。
-    const card = ups.find((e) => e.toolCallId === 'subagent:sa-bg');
-    expect(card?.content?.background).toBe(true);
+    // 回执短文案：含 task_id、不含原始回执的 next_step 等噪音（改写语义不变）。
+    const receipt = ups.find((e) => e.toolCallId === 'tc-bg' && e.content?.receipt === true);
+    expect(receipt?.content?.text).toContain('task_id: agent-abc123');
+    expect(receipt?.content?.text).not.toContain('next_step');
+    // ⚠ 2026-09-21 行为变更：以前这里断言「父卡 completed + 独立卡 background:true」——
+    // 现在一张卡、且回执帧保持 in_progress（终态由子代理自己的 completed/failed 收，
+    // 否则卡会提前转灰、过程流却还要往它上面落）。
+    expect(receipt?.status).toBe('in_progress');
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-bg')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('★ 帧序对调（回执先于 spawned）仍只一张卡：回执不清 agentToolCalls（对抗评审 M5）', async () => {
+    // 事故形态：回执支路曾删 `agentToolCalls` 里的 parentTc → 迟到的 spawned 判不出 adopt
+    // → 另开 `subagent:<id>` 卡 → 用户报障的「两张卡」原样复发。注释自证该时序真实存在
+    //（「防 spawned/result 时序颠倒」的文本模式兜底）。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-r', name: 'Agent', display: agentCallDisplay });
+    // ① 回执先到（此时还没有 spawned）
+    as.onEvent('tool.result', { toolCallId: 'tc-r', output: 'task_id: agent-7\nstatus: running' });
+    // ② spawned 后到 → 仍须收编进同一张卡
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-r', subagentName: 'coder', description: '实现 ops',
+      parentToolCallId: 'tc-r', runInBackground: true, model: 'k3-256k',
+    });
+    as.onEvent('assistant.delta', { agentId: 'sa-r', delta: '在跑' });
+    as.onEvent('subagent.completed', { agentId: 'sa-r', subagentId: 'sa-r', resultSummary: '完成' });
+    const ups = upserts(events);
+    expect(ups.some((e) => e.toolCallId === 'subagent:sa-r')).toBe(false); // 没有第二张卡
+    const card = ups.filter((e) => e.toolCallId === 'tc-r');
+    expect(card.some((e) => e.title === 'coder · 实现 ops')).toBe(true);
+    expect(card.some((e) => e.content?.progress?.line === '在跑')).toBe(true);
+    expect(card.at(-1)?.status).toBe('completed');
+    await adapter.dispose();
+  });
+
+  it('★ 同一父卡派生第二个子代理：各自成卡，不往同一张卡上互相覆盖（对抗评审 S1）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-2', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-a', subagentName: 'a', description: '第一', parentToolCallId: 'tc-2', runInBackground: true });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-b', subagentName: 'b', description: '第二', parentToolCallId: 'tc-2', runInBackground: true });
+    expect(upserts(events).some((e) => e.toolCallId === 'subagent:sa-a')).toBe(false); // 第一个占住父卡
+    expect(upserts(events).some((e) => e.toolCallId === 'subagent:sa-b')).toBe(true); // 第二个独立成卡
+    await adapter.dispose();
+  });
+
+  it('★ 终态帧只带 `agentId`（无 subagentId）也要能收卡（对抗评审 S5）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('tool.call.started', { toolCallId: 'tc-i', name: 'Agent', display: agentCallDisplay });
+    as.onEvent('subagent.spawned', { subagentId: 'sa-i', subagentName: 'coder', description: '带 id 回退', parentToolCallId: 'tc-i', runInBackground: true });
+    // 终态帧只带 agentId（视图键的另一拼写）
+    as.onEvent('subagent.completed', { agentId: 'sa-i', resultSummary: '回退收卡成功' });
+    const card = upserts(events).filter((e) => e.toolCallId === 'tc-i');
+    expect(card.at(-1)?.status).toBe('completed');
+    expect(card.at(-1)?.content?.text).toContain('回退收卡成功');
+    await adapter.dispose();
+  });
+
+  it('嵌套子代理：父调用不在主时间线（不归并）→ 独立卡，且终态帧能收它', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    // 父工具调用**没有** tool.call.started（它在另一子代理内部）→ 不归并
+    as.onEvent('subagent.spawned', { subagentId: 'sa-n', subagentName: 'inner', description: '嵌套', parentToolCallId: 'tc-hidden', runInBackground: true });
+    as.onEvent('assistant.delta', { agentId: 'sa-n', delta: '嵌套在跑' });
+    as.onEvent('subagent.completed', { subagentId: 'sa-n', resultSummary: '嵌套完成' });
+    const card = upserts(events).filter((e) => e.toolCallId === 'subagent:sa-n');
+    expect(card.length).toBeGreaterThan(0);
+    expect(card.some((e) => e.content?.progress?.line === '嵌套在跑')).toBe(true);
+    expect(card.at(-1)?.status).toBe('completed');
+    expect(card.at(-1)?.content?.text).toContain('嵌套完成');
+    await adapter.dispose();
+  });
+
+  it('★ 事件流确证丢失（冷订阅重试耗尽）→ 在途子代理卡收 canceled；迟到终态仍能翻 completed（对抗评审主2）', async () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('subagent.spawned', { subagentId: 'sa-x', subagentName: 'coder', description: '慢活', runInBackground: true });
+    as.onEvent('assistant.delta', { agentId: 'sa-x', delta: '在跑' });
+    // 模拟「订阅重试耗尽」（`subscribeRetries >= 3`）：此刻事件流已确证回不来。
+    // `ws` 必须为真值 —— 恢复路径的第一道守卫是 `!this.ws` 早退。
+    const internals = as as unknown as { subscribeRetries: number; ws: unknown; recoverColdSubscription(): Promise<void> };
+    internals.ws = { readyState: 1, OPEN: 1, send: () => undefined };
+    internals.subscribeRetries = 3;
+    await internals.recoverColdSubscription();
+    const cards = () => upserts(events).filter((e) => e.toolCallId === 'subagent:sa-x');
+    const canceled = cards().at(-1)!;
+    expect(canceled.status).toBe('canceled');
+    expect(canceled.content?.text).toContain('事件流已断开');
+    expect(canceled.content?.background).toBe(false);
+    // 迟到终态仍能把它收成 completed（cancelOpenSubagentCards 刻意不删视图）
+    as.onEvent('subagent.completed', { subagentId: 'sa-x', resultSummary: '晚到的结果' });
+    const done = cards().at(-1)!;
+    expect(done.status).toBe('completed');
+    expect(done.content?.text).toContain('晚到的结果');
+    // 幂等：重复进入恢复路径不重发 canceled 帧
+    await internals.recoverColdSubscription();
+    expect(cards().filter((e) => e.status === 'canceled')).toHaveLength(1);
     await adapter.dispose();
   });
 
@@ -849,6 +1009,40 @@ describe('KimiKapAdapter 回合用量口径', () => {
     expect(snap.inputTokens).toBe(145);
     // 只有子代理那笔带模型（主 agent 的 step 无模型名 → 由统计侧残差归行模型）
     expect(snap.byModel).toEqual([{ model: 'k3-256k[1M]', inputTokens: 45, outputTokens: 8, cachedInputTokens: 5, calls: 1 }]);
+    void adapter.dispose();
+  });
+
+  it('★ 终态帧携 agentId 时仍要落卡：子代理流路由不得吞掉生命周期帧（用户报障回归）', () => {
+    // 事故（2026-09-21 用户报障「kimi 收得到派发的任务，但看不到过程和结果」）：
+    // `onEvent` 里子代理**流**路由排在生命周期 switch 之前，而终态帧同样携
+    // `agentId`（= 子代理自己的 id = `subagents` 视图键）→ 被 `onSubagentStream`
+    // 吞掉（它只认 delta/tool/step，其余静默 fall-through）→ 卡永远 in_progress、
+    // 「结果摘要」永远不落。实测：子代理其实跑完了，交付摘要就在转录最后一条。
+    // 前台/归并子代理看不出这个洞（终态文本另由父工具的 tool.result 落卡）。
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('subagent.spawned', {
+      subagentId: 'agent-9', subagentName: 'coder', description: '实现 messageOps', runInBackground: true, parentToolCallId: 'tool-p',
+    });
+    // 子代理自身的流帧（携 agentId = 视图键）——终态帧就是同一形态
+    as.onEvent('assistant.delta', { agentId: 'agent-9', delta: '干活中' });
+    as.onEvent('subagent.completed', { agentId: 'agent-9', subagentId: 'agent-9', resultSummary: '交付完成：新增两个文件' });
+    const cards = upserts(events).filter((e) => e.toolCallId === 'subagent:agent-9');
+    const last = cards[cards.length - 1];
+    expect(last?.status).toBe('completed');
+    expect(last?.content?.text).toContain('交付完成');
+    void adapter.dispose();
+  });
+
+  it('★ 挂起帧同因：`subagent.suspended` 也要落到卡上（此前同样被流分支吞掉）', () => {
+    const { adapter, as, events } = makeEventAdapter();
+    as.onEvent('subagent.spawned', { subagentId: 'agent-8', subagentName: 'explore', runInBackground: true, parentToolCallId: 'tool-q' });
+    as.onEvent('assistant.delta', { agentId: 'agent-8', delta: 'x' });
+    as.onEvent('subagent.suspended', { agentId: 'agent-8', subagentId: 'agent-8', reason: '等待审批' });
+    const line = upserts(events)
+      .filter((e) => e.toolCallId === 'subagent:agent-8')
+      .map((e) => String(e.content?.progress?.line ?? ''))
+      .join('|');
+    expect(line).toContain('已挂起');
     void adapter.dispose();
   });
 
