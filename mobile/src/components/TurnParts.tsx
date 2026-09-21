@@ -12,6 +12,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { agentMessageDetail, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { orbitStarPath } from '@shared/starGlyphs';
 import type { RemoteMessage } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
@@ -29,6 +30,7 @@ import { DiffStat } from './changeStats';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { Md } from './MdBody';
 import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
 import { isCompactionTitle } from '@shared/compaction';
@@ -377,10 +379,7 @@ export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
 }
 
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
+// 轨道小星 path 已下沉 @shared/starGlyphs（与桌面/手机 PlanetOrbit 同一份）。
 
 /** 子代理任务卡（TaskCard 移动端高科技感重塑）：
  *  左侧星环公转 Loading + 纯净宽标题 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
@@ -468,21 +467,21 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   <path
                     className="brand-sparkle"
                     style={{ animationDelay: '0s' }}
-                    d={starPath(16, 2, 2.6)}
+                    d={orbitStarPath(16, 2, 2.6)}
                     fill="var(--brand-star)"
                   />
                   {/* 次星芒 (4点) */}
                   <path
                     className="brand-sparkle"
                     style={{ animationDelay: '-0.8s' }}
-                    d={starPath(28.12, 23, 2.0)}
+                    d={orbitStarPath(28.12, 23, 2.0)}
                     fill="var(--brand-star)"
                   />
                   {/* 伴星芒 (8点) */}
                   <path
                     className="brand-sparkle"
                     style={{ animationDelay: '-0.4s' }}
-                    d={starPath(3.88, 23, 1.6)}
+                    d={orbitStarPath(3.88, 23, 1.6)}
                     fill="var(--brand-star)"
                   />
                 </g>
@@ -1027,7 +1026,6 @@ function countLineDiff(oldText: string, newText: string): { adds: number; dels: 
   return { adds: b.length - lcs, dels: a.length - lcs };
 }
 
-
 // ------------------------------------------------- 审批 / 提问（流内记录）
 
 /** 待审批流内行（桌面 DecisionRecord 同构升级）：品牌 spinner（warn 琥珀）+
@@ -1472,7 +1470,9 @@ export function TurnStats({
   sessionModelId?: string;
   onToast: (s: string) => void;
 }): JSX.Element | null {
-  const [copied, setCopied] = useState<'answer' | 'conclusion' | null>(null);
+  const t = useT();
+  // 复制反馈统一走 useCopyFeedback；两个反馈态（正文 / 结论）用 key 区分。
+  const { isCopied, copy: copyToClipboard } = useCopyFeedback();
   const [infoOpen, setInfoOpen] = useState(false);
   const [wrapTokens, setWrapTokens] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -1543,16 +1543,10 @@ export function TurnStats({
 
   if (metaParts.length === 0 && tokenParts.length === 0) return null;
 
-  const copy = async (text: string, tag: 'answer' | 'conclusion'): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(text);
-      haptics.notification('success');
-      setCopied(tag);
-      setTimeout(() => setCopied(null), 1500);
-    } catch {
-      haptics.notification('error');
-      onToast('复制失败');
-    }
+  const copy = (text: string, tag: 'answer' | 'conclusion'): void => {
+    void copyToClipboard(text, tag).then((ok) => {
+      if (!ok) onToast(t('copyFailed'));
+    });
   };
   const conclusionText = turnTexts[turnTexts.length - 1] ?? '';
 
@@ -1562,13 +1556,13 @@ export function TurnStats({
       <div className={`flex ${wrapTokens ? 'flex-col items-start gap-y-1' : 'flex-wrap items-center gap-x-[2px] gap-y-0.5'}`}>
         <div ref={metaRef} className="flex items-center gap-x-[2px] shrink-0">
           {!!conclusionText && (
-            <button onClick={() => void copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: copied === 'conclusion' ? 'var(--ok)' : undefined }} aria-label="复制结论">
-              <Ic name={copied === 'conclusion' ? 'check' : 'clipCheck'} size={11} />
+            <button onClick={() => copy(conclusionText, 'conclusion')} className="shrink-0 rounded p-1" style={{ color: isCopied('conclusion') ? 'var(--ok)' : undefined }} aria-label={t('copyConclusion')}>
+              <Ic name={isCopied('conclusion') ? 'check' : 'clipCheck'} size={11} />
             </button>
           )}
           {turnTexts.length > 0 && (
-            <button onClick={() => void copy(turnTexts.join('\n\n'), 'answer')} className="shrink-0 rounded p-1" style={{ color: copied === 'answer' ? 'var(--ok)' : undefined }} aria-label="复制回答">
-              <Ic name={copied === 'answer' ? 'check' : 'copy'} size={11} />
+            <button onClick={() => copy(turnTexts.join('\n\n'), 'answer')} className="shrink-0 rounded p-1" style={{ color: isCopied('answer') ? 'var(--ok)' : undefined }} aria-label={t('copyAnswer')}>
+              <Ic name={isCopied('answer') ? 'check' : 'copy'} size={11} />
             </button>
           )}
           <button
@@ -1577,7 +1571,7 @@ export function TurnStats({
               setInfoOpen((v) => !v);
             }}
             className="shrink-0 rounded p-1"
-            aria-label="回答信息"
+            aria-label={t('answerInfo')}
           >
             <Ic name="info" size={11} />
           </button>

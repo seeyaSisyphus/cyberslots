@@ -9,6 +9,7 @@ import type { DeviceTransferCode, PairingOffer } from '../rpc/protocol';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useT } from '../i18n';
+import { readClipboardText } from '../services/clipboard';
 import { BrandMark } from '../components/BrandMark';
 import { BrandSpinner } from '../components/BrandSpinner';
 type PastedCode = { kind: 'pair'; offer: PairingOffer } | { kind: 'transfer'; transfer: DeviceTransferCode };
@@ -139,7 +140,7 @@ export default function PairPage(): JSX.Element {
 
   const pasteFromClipboard = async (): Promise<void> => {
     try {
-      const text = await navigator.clipboard.readText();
+      const text = await readClipboardText();
       if (!text || !text.trim()) {
         setError(t('failed'));
         return;

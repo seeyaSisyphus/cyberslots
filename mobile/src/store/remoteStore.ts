@@ -10,6 +10,7 @@ import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
 
 import { t } from '../i18n';
+import { subscribeForeground } from '../hooks/useForeground';
 import { dualStorage } from './storage';
 import type {
   CronRun,
@@ -1497,11 +1498,8 @@ function ensureClientWiring(): void {
       // 赛马投影，避免 RacePage 停在「不存在或尚未同步」空态。
       void useRemoteStore.getState().refreshRaces();
     };
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') onForeground();
-    });
-    window.addEventListener('pageshow', onForeground);
-    window.addEventListener('online', onForeground);
+    // 三通道回前台对账的唯一实现（与 rpc/client 契约同源，见 hooks/useForeground）。
+    subscribeForeground(onForeground);
   }
   const s = useRemoteStore.getState();
   if (s.relayUrl && s.hostId && s.deviceToken && !client.isConnected()) {

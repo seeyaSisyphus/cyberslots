@@ -12,6 +12,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowUpRight, CircleAlert, MessageSquare, Play, RotateCcw, Scissors, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
 import { useT } from '../i18n';
+import { useForeground } from '../hooks/useForeground';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
@@ -328,27 +329,19 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     return `## ${t('raceAuditSummaryFailedTitle')}\n\n${t('raceAuditSummaryNoIssues')}`;
   }, [artifactKind, race, t]);
   // 页面打开期间投影轮询 2.5s（低延迟链路下近实时；race.updated 推送仍是主通道）。
-  // 锁屏/切后台回前台时立即补拉，避免 iOS 挂起定时器造成短暂「不存在」空态。
   useEffect(() => {
-    const reload = (): void => {
-      void loadRace(raceId);
-      void refreshRaces();
-    };
-    reload();
+    void loadRace(raceId);
+    void refreshRaces();
     const timer = window.setInterval(() => void refreshRaces(), 2500);
-    const onVisible = (): void => {
-      if (document.visibilityState === 'visible') reload();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    window.addEventListener('pageshow', onVisible);
-    window.addEventListener('online', onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-      window.removeEventListener('pageshow', onVisible);
-      window.removeEventListener('online', onVisible);
-    };
+    return () => window.clearInterval(timer);
   }, [raceId, loadRace, refreshRaces]);
+
+  // 锁屏/切后台回前台时立即补拉（三通道，含飞行模式恢复的 online），
+  // 避免 iOS 挂起定时器造成短暂「不存在」空态。
+  useForeground(() => {
+    void loadRace(raceId);
+    void refreshRaces();
+  });
 
   useBackIntercept(!!artifactKind, () => setArtifactKind(null), { modal: 'race-artifact' });
 

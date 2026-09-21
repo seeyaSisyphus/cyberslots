@@ -54,7 +54,6 @@ export function Sheet({
   const draggingRef = useRef(false);
   const armedRef = useRef(false);
 
-
   if (!mounted) return null;
 
   const onTouchStart = (e: TouchEvent<HTMLDivElement>): void => {
@@ -103,7 +102,7 @@ export function Sheet({
       ? 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm'
       : 'fixed inset-0 z-40 flex items-end justify-center bg-black/45 backdrop-blur-sm px-6 pb-10';
   const hasCustomRounded = cardClassName.includes('rounded-');
-  const roundedCls = hasCustomRounded ? '' : 'rounded-t-[20px]';
+  const roundedCls = hasCustomRounded ? '' : 'rounded-t-sheet';
   // edge-to-edge（Android 15+ / iOS 刘海）：贴底抽屉给手势条留高、顶格通栏抽屉给状态栏留高
   const cardCls = dock
     ? fullHeight
@@ -111,7 +110,7 @@ export function Sheet({
       : high
         ? `flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
         : `flex max-h-[82vh] w-full max-w-md flex-col overflow-hidden ${roundedCls} shadow-2xl border-t border-white/10 safe-bottom-spacer ${cardClassName}`
-    : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-[20px]'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
+    : `w-full max-w-md ${hasCustomRounded ? '' : 'rounded-sheet'} p-4 shadow-2xl border border-white/10 ${cardClassName}`;
   const content = (
     <div
       className={`${overlayCls} ${leaving ? 'sheet-overlay-out' : 'sheet-overlay-in'}`}

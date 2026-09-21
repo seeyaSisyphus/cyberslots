@@ -11,6 +11,7 @@ import { Ic } from './TurnParts';
 import { BrandSpinner } from './BrandSpinner';
 import { buildRenderItems } from './StreamItems';
 import { StreamPane } from './StreamPane';
+import { copyText } from '../services/clipboard';
 
 function toRemote(m: TranscriptMessage): RemoteMessage {
   if (m.kind === 'turn_end') {
@@ -79,7 +80,8 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
   const showSummary = !!summary && summary !== taskPrompt;
   return <StreamPane items={items} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
     ctx={{ canUndo: false, busy: !closed, onCopyUserPrompt: (text) => {
-      void navigator.clipboard.writeText(text).then(() => showToast(t('copied'))).catch(() => showToast(t('copyFailed')));
+      // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
+      void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     } }}
     before={taskPromptTruncated || (showMissing && !taskPrompt) ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div> : undefined}
     after={showSummary ? <SubagentResultSummary text={summary!} label={t('subagentResult')} /> : undefined}

@@ -13,6 +13,7 @@ import MdMermaid from './MdMermaid';
 import MdHtmlPreview, { type HtmlPreviewSettings } from './MdHtmlPreview';
 import { classifyHtmlFence } from '@shared/htmlPreview';
 import { haptics } from '../services/haptics';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 
 
 function diffLineClass(line: string): string {
@@ -24,7 +25,8 @@ function diffLineClass(line: string): string {
 
 export default function MdPre({ children }: { children?: ReactNode }): JSX.Element | null {
   const t = useT();
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
+  const { isCopied, copy: copyToClipboard } = useCopyFeedback();
   const [expanded, setExpanded] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
 
@@ -88,13 +90,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
     e.stopPropagation();
     const text = preRef.current?.textContent ?? rawText;
     if (!text) return;
-    void navigator.clipboard?.writeText(text).then(() => {
-      haptics.notification('success');
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {
-      haptics.notification('error');
-    });
+    void copyToClipboard(text);
   };
 
   const codeBody =
@@ -150,11 +146,11 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
         <button
           type="button"
           onClick={copy}
-          title={copied ? t('copied') : t('copyCode')}
+          title={isCopied() ? t('copied') : t('copyCode')}
           className="flex shrink-0 items-center rounded-md p-1 transition active:scale-95"
-          style={{ color: copied ? 'var(--ok)' : 'var(--ink-faint)' }}
+          style={{ color: isCopied() ? 'var(--ok)' : 'var(--ink-faint)' }}
         >
-          {copied ? <Check size={12} style={{ color: 'var(--ok)' }} /> : <Copy size={12} />}
+          {isCopied() ? <Check size={12} style={{ color: 'var(--ok)' }} /> : <Copy size={12} />}
         </button>
       </div>
       <pre

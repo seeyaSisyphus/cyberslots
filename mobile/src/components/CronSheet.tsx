@@ -153,7 +153,6 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   useBackIntercept(open && !!editing, () => setEditing(null), { modal: 'cron-editing' });
   useBackIntercept(open && !editing, close, { modal: 'cron-sheet' });
 
-
   const startNew = (): void => {
     setError('');
     setEditing(blankTask(scoped ? sessionId : undefined, scoped ? session : undefined));
@@ -332,6 +331,9 @@ function TaskRow({
   onOpenSession: (sessionId: string) => void;
 }): JSX.Element {
   const t = useT();
+  // 本行此前无从取语言（父组件 isZh 不在本作用域），只能靠 cronFmt 的 'zh' 默认值
+  // → 英文界面恒显中文排期。改为本组件自持响应式 locale。
+  const isZh = useI18nStore((s) => s.locale === 'zh');
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const cronRuns = useRemoteStore((s) => (Array.isArray(s.cronRuns) ? s.cronRuns : (EMPTY_ARR as never)));
   const showToast = useRemoteStore((s) => s.showToast);
@@ -345,7 +347,11 @@ function TaskRow({
   const effectiveCrons = task.crons?.length ? task.crons : [task.cron];
   const isOnce = task.onceAt != null;
   const isManual = !isOnce && !effectiveCrons.some((c) => c.trim());
-  const schedule = isOnce ? describeOnce(task.onceAt!) : isManual ? t('cronKindManual') : describeCrons(effectiveCrons);
+  const schedule = isOnce
+    ? describeOnce(task.onceAt!, isZh ? 'zh' : 'en')
+    : isManual
+      ? t('cronKindManual')
+      : describeCrons(effectiveCrons, isZh ? 'zh' : 'en');
   // 该任务的运行记录（新 → 旧）：进行中 run 驱动行内进度，最新 run 驱动摘要行。
   const runs = useMemo(() => cronRuns.filter((r) => r.taskId === task.id).sort((a, b) => b.firedAt - a.firedAt), [cronRuns, task.id]);
   const runningRun = runs.find((r) => r.status === 'running');
@@ -518,9 +524,18 @@ function TaskRow({
       ) : (
         task.lastRunAt && (
           <div className="mt-1 pl-9 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-            {/* 无终态（入库即排队的旧数据）时不留悬空「 · 」，与桌面端 ScheduledView 同口径。 */}
-            上次 {new Date(task.lastRunAt).toLocaleString()}
-            {task.lastResult === 'ok' ? ' · ✓ 成功' : task.lastResult === 'error' ? ' · ✗ 失败' : ''}
+            {/* 全文案走 i18n（此前整行硬编码中文，英文界面下也显示「上次 … · ✓ 成功」）；
+                状态文字不用 ✓/✗ 字形 —— 手机字体缺字形，禁用 Unicode 字符当图标。
+                无终态（入库即排队的旧数据）时不留悬空「 · 」，与桌面端 ScheduledView 同口径。 */}
+            {t('cronLastRun', { time: new Date(task.lastRunAt).toLocaleString() })}
+            {task.lastResult && (
+              <>
+                {' · '}
+                <span style={{ color: task.lastResult === 'ok' ? 'var(--ok)' : 'var(--err)' }}>
+                  {task.lastResult === 'ok' ? t('cronOk') : t('cronFail')}
+                </span>
+              </>
+            )}
           </div>
         )
       )}
@@ -595,7 +610,6 @@ function fileToCronAtt(file: File): Promise<CronDraftAttachment> {
     reader.readAsDataURL(file);
   });
 }
-
 
 function TaskForm({
   task,

@@ -19,6 +19,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { isAnnotationSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '@shared/selectionChips';
 
 export interface SelectionViewTarget {
@@ -44,7 +45,8 @@ export function SelectionViewSheet({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [wrap, setWrap] = useState(false);
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
+  const { isCopied, copy: copyToClipboard } = useCopyFeedback();
   const [reloadTick, setReloadTick] = useState(0);
 
   useEffect(() => {
@@ -91,13 +93,7 @@ export function SelectionViewSheet({
 
   const doCopy = (): void => {
     if (!copyText) return;
-    void navigator.clipboard?.writeText(copyText).then(() => {
-      haptics.notification('success');
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {
-      haptics.notification('error');
-    });
+    void copyToClipboard(copyText);
   };
 
   const headName = isAnn ? (sel as { instruction?: string })?.instruction || target?.ref.name || '' : sel && 'fileName' in sel ? sel.fileName : target?.ref.name || '';
@@ -141,11 +137,11 @@ export function SelectionViewSheet({
           type="button"
           onClick={doCopy}
           disabled={!copyText}
-          aria-label={copied ? t('copied') : t('copyCode')}
+          aria-label={isCopied() ? t('copied') : t('copyCode')}
           className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition active:scale-90 active:bg-bg-hover disabled:opacity-40"
-          style={{ color: copied ? 'var(--ok)' : 'var(--ink-faint)' }}
+          style={{ color: isCopied() ? 'var(--ok)' : 'var(--ink-faint)' }}
         >
-          {copied ? <Check size={14} /> : <Copy size={14} />}
+          {isCopied() ? <Check size={14} /> : <Copy size={14} />}
         </button>
         <button
           type="button"

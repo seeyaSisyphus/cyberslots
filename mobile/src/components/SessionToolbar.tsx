@@ -276,7 +276,7 @@ function ModelSheet({ open, current, groups, anchorRef, onPick, onClose }: { ope
       />
       <div
         style={{ ...popupStyle(), pointerEvents: leaving ? 'none' : undefined }}
-        className={`z-40 flex flex-col overflow-hidden rounded-[20px] border border-line/60 bg-bg shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
+        className={`z-40 flex flex-col overflow-hidden rounded-sheet border border-line/60 bg-bg shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-center gap-2 px-4 pb-2 pt-3">
@@ -499,7 +499,7 @@ export function EffortPicker({
           />
           <div
             style={{ ...popupStyle(), pointerEvents: popup.leaving ? 'none' : undefined }}
-            className={`z-40 rounded-[20px] border border-line/60 bg-bg p-4 shadow-2xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`z-40 rounded-sheet border border-line/60 bg-bg p-4 shadow-2xl ${popup.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="mb-3 flex items-center">

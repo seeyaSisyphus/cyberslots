@@ -56,7 +56,7 @@ export function HomeMoreMenu({
       <div
         ref={cardRef}
         onClick={(e) => e.stopPropagation()}
-        className={`fixed bottom-[68px] left-4 w-60 rounded-[20px] p-2 shadow-2xl border ${
+        className={`fixed bottom-[68px] left-4 w-60 rounded-sheet p-2 shadow-2xl border ${
           leaving ? 'pop-out pointer-events-none' : 'pop-in'
         }`}
         style={{

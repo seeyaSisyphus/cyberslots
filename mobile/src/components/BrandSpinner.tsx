@@ -3,15 +3,9 @@
  *  viewBox 恒定 24x24，外层 g 平移坐标，内层 path 中心严格为 (0,0)，
  *  消除移动端 transform-origin 误判导致星芒向中心挤压塌陷的问题。 */
 
-/** 四角星芒 ✦ path（中心 0,0，凹弧四瓣，三次贝塞尔曲线）。 */
-function starPath(r: number): string {
-  const a = 0.105 * r;
-  const b = 0.34 * r;
-  return (
-    `M 0 ${-r} C ${a} ${-b} ${b} ${-a} ${r} 0 C ${b} ${a} ${a} ${b} 0 ${r} ` +
-    `C ${-a} ${b} ${-b} ${a} ${-r} 0 C ${-b} ${-a} ${-a} ${-b} 0 ${-r} Z`
-  );
-}
+import { starPath } from '@shared/starGlyphs';
+
+// 星芒 path 已下沉 @shared/starGlyphs（与 BrandHero / 桌面 brand.tsx 同一份）。
 
 // 全实例相位同步：把所有 brand-sparkle 动画的 startTime 钉到文档时间轴零点，
 // 避免页面上多个 spinner 挂载时间不同造成相位各异甚至重渲染跳变。

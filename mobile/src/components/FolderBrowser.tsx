@@ -147,7 +147,6 @@ export function FolderBrowser({
     return copy;
   }, [listing?.dirs, sortMode]);
 
-
   const toggleSelect = (dir: { name: string; path: string }, e?: React.MouseEvent): void => {
     e?.stopPropagation();
     haptics.selection();
@@ -201,7 +200,7 @@ export function FolderBrowser({
       onClick={onClose}
     >
       <div
-        className={`relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-[20px] shadow-2xl border-t border-white/10 ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
+        className={`relative flex h-[88vh] max-h-[88vh] w-full max-w-md flex-col rounded-t-sheet shadow-2xl border-t border-white/10 ${leaving ? 'sheet-dock-out' : 'sheet-dock-in'}`}
         style={{
           background: 'var(--bg)',
           marginBottom: kbInset || undefined,
@@ -356,7 +355,6 @@ export function FolderBrowser({
             {viewMode === 'grid' ? <List size={14} /> : <LayoutGrid size={14} />}
           </button>
         </div>
-
 
         <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-1">
           {loading && listing == null && (

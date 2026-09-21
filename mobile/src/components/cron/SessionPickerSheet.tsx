@@ -11,6 +11,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, MessageSquare, Minus, Search, X } from 'lucide-react';
 
+import { rangeMinTs, type TimeRange } from '@shared/dates';
 import { baseName, timeAgo } from '@shared/format';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, computeMobileRailProps } from '../sessionTree';
 
@@ -24,23 +25,7 @@ import { EngineIcon } from '../EngineIcon';
 import { Segmented } from '../Segmented';
 
 type TimeField = 'created' | 'updated';
-type TimeRange = 'all' | 'today' | 'd3' | 'd7' | 'd30';
-
-/** 范围预设的起始时间戳：今天 = 自然日 00:00 起；近 N 天 = now - N*86400_000；全部 = 0。 */
-function rangeMinTs(range: TimeRange): number {
-  switch (range) {
-    case 'today':
-      return new Date().setHours(0, 0, 0, 0);
-    case 'd3':
-      return Date.now() - 3 * 86_400_000;
-    case 'd7':
-      return Date.now() - 7 * 86_400_000;
-    case 'd30':
-      return Date.now() - 30 * 86_400_000;
-    default:
-      return 0;
-  }
-}
+// TimeRange 与 rangeMinTs 已下沉 @shared/dates（与桌面端 SessionPickerModal 同一口径）。
 
 /** 所选字段的时间戳：createdAt 为可选投影，旧桌面不下发时回退 updatedAt（规则 75）。 */
 function tsOf(m: SessionSummary, field: TimeField): number {
@@ -210,7 +195,7 @@ export function SessionPickerSheet({
     <Sheet open={open} onClose={onClose} dock high portal dismissable={false} cardClassName="flex flex-col">
       {/* 吸顶毛玻璃 Header（无 border-b 硬线，双重圆角保护） */}
       <div
-        className="flex shrink-0 items-center justify-between px-4 py-3 select-none z-10 rounded-t-[20px]"
+        className="flex shrink-0 items-center justify-between px-4 py-3 select-none z-10 rounded-t-sheet"
         style={{
           background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
           backdropFilter: 'blur(20px)',

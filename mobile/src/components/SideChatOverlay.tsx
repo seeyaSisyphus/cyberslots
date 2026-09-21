@@ -43,6 +43,7 @@ import { useDripText } from '../hooks/useDripText';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
+import { copyText } from '../services/clipboard';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
 import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemKey, type MessageWindow } from '../pages/messageWindow';
 
@@ -817,10 +818,9 @@ export default function SideChatOverlay({
 
   const handleCopy = useCallback(
     (text: string): void => {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => toast(t('copied')))
-        .catch(() => toast(t('copyFailed')));
+      // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
+      // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
+      void copyText(text).then((ok) => toast(t(ok ? 'copied' : 'copyFailed')));
     },
     [toast, t],
   );
@@ -1185,7 +1185,7 @@ export default function SideChatOverlay({
           }}
         />
         <div
-          className="relative rounded-[24px] shadow-sm transition"
+          className="relative rounded-modal shadow-sm transition"
           style={{
             border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
             background: 'var(--bg-input)',

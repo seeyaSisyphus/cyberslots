@@ -8,25 +8,13 @@
 import { useEffect, useMemo, useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight, X } from 'lucide-react';
 
+import { startOfDay, sameDay, WEEKDAY_ZH_SHORT, WEEKDAY_EN_SHORT } from '@shared/dates';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { useI18nStore, useT } from '../../i18n';
 import { haptics } from '../../services/haptics';
 import { Sheet } from '../Sheet';
 
-const WD_ZH = ['日', '一', '二', '三', '四', '五', '六'];
-const WD_EN = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
-
-function startOfDay(ts: number): number {
-  const d = new Date(ts);
-  d.setHours(0, 0, 0, 0);
-  return d.getTime();
-}
-
-function sameDay(a: number, b: number): boolean {
-  const x = new Date(a);
-  const y = new Date(b);
-  return x.getFullYear() === y.getFullYear() && x.getMonth() === y.getMonth() && x.getDate() === y.getDate();
-}
+// 星期短标签与日期口径（startOfDay / sameDay）已下沉 @shared/dates（双端唯一）。
 
 export interface DatePickerSheetProps {
   open: boolean;
@@ -97,7 +85,7 @@ export function DatePickerSheet({
   // 月历网格计算
   const firstDow = new Date(vy, vm, 1).getDay();
   const daysInMonth = new Date(vy, vm + 1, 0).getDate();
-  const wd = isZh ? WD_ZH : WD_EN;
+  const wd = isZh ? WEEKDAY_ZH_SHORT : WEEKDAY_EN_SHORT;
 
   const curSelectedDate = new Date(selectedTs);
   const selectedLabel = isZh

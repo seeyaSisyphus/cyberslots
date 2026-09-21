@@ -12,6 +12,7 @@ import { useT } from '../i18n';
 import { useThemeStore } from '../theme';
 import { findParseableMermaidSource } from '@shared/mermaidRepair';
 import { haptics } from '../services/haptics';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 
 type MermaidApi = (typeof import('mermaid'))['default'];
 type MermaidTheme = 'default' | 'dark';
@@ -85,7 +86,8 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   const mode = useThemeStore((s) => s.effectiveTheme);
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
+  const { isCopied, copy: copyToClipboard } = useCopyFeedback();
 
   useEffect(() => {
     let cancelled = false;
@@ -153,13 +155,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
 
   const copy = (e: React.MouseEvent): void => {
     e.stopPropagation();
-    void navigator.clipboard?.writeText(code).then(() => {
-      haptics.notification('success');
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    }).catch(() => {
-      haptics.notification('error');
-    });
+    void copyToClipboard(code);
   };
 
   const exportSvgFile = (e: React.MouseEvent): void => {
@@ -240,12 +236,12 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
         <button
           type="button"
           onClick={copy}
-          title={copied ? t('copied') : t('copyCode')}
-          aria-label={copied ? t('copied') : t('copyCode')}
+          title={isCopied() ? t('copied') : t('copyCode')}
+          aria-label={isCopied() ? t('copied') : t('copyCode')}
           className={iconBtn}
-          style={{ color: copied ? 'var(--ok)' : 'var(--ink-faint)' }}
+          style={{ color: isCopied() ? 'var(--ok)' : 'var(--ink-faint)' }}
         >
-          {copied ? <Check size={12} style={{ color: 'var(--ok)' }} /> : <Copy size={12} />}
+          {isCopied() ? <Check size={12} style={{ color: 'var(--ok)' }} /> : <Copy size={12} />}
         </button>
       </div>
       {failed ? (

@@ -457,7 +457,7 @@ const ArchivedCard = memo(function ArchivedCard({
         <div
           ref={rootRef}
           data-session-id={session.id}
-          className="relative select-none overflow-hidden rounded-[20px]"
+          className="relative select-none overflow-hidden rounded-sheet"
           style={{ touchAction: 'pan-y', WebkitTouchCallout: 'none' } as React.CSSProperties}
           onTouchStart={onTouchStart}
           onTouchMove={onTouchMove}
@@ -599,7 +599,7 @@ const ArchivedCard = memo(function ArchivedCard({
                 }
               }
             }}
-            className="flex w-full items-center gap-3 rounded-[20px] p-3 text-left transition active:opacity-75 cursor-pointer"
+            className="flex w-full items-center gap-3 rounded-sheet p-3 text-left transition active:opacity-75 cursor-pointer"
             style={{
               background: 'var(--bg-panel)',
               border: '1px solid color-mix(in srgb, var(--line) 55%, transparent)',
@@ -758,8 +758,6 @@ function FolderCollapsibleGroup({
     </div>
   );
 }
-
-
 
 export default function ArchivePage(): JSX.Element {
   const t = useT();

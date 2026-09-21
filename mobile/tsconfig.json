@@ -16,8 +16,13 @@
     "noUnusedParameters": false,
     "noFallthroughCasesInSwitch": true,
     // 桌面 src/shared 平台无关纯逻辑共享（与 vite.config.ts 的 resolve.alias 同源）。
+    // 仓库根 test/ 下的测试共享替身（如 @test/rpcClientMock）：仅供单测使用，
+    // 别名同时登记在根 vitest.config.ts 的 resolve.alias（两处必须一致）。
     "baseUrl": ".",
-    "paths": { "@shared/*": ["../src/shared/*"] }
+    "paths": {
+      "@shared/*": ["../src/shared/*"],
+      "@test/*": ["../test/*"]
+    }
   },
   "include": ["src"]
 }

@@ -9,6 +9,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
 import { Lightbox } from './Lightbox';
 import { useT, useI18nStore } from '../i18n';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { haptics } from '../services/haptics';
 import { MdFenceScope } from './mdFence';
 import { KIND_MAIN, isRejectOption } from '@shared/approvalOptions';
@@ -42,7 +43,8 @@ export function ApprovalCard({
   const [busy, setBusy] = useState(false);
   const [checked, setChecked] = useState<string[]>([]);
   const [note, setNote] = useState('');
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
+  const { isCopied, copy } = useCopyFeedback();
   const [answered, setAnswered] = useState<string | null>(null);
   const host = useRemoteStore((s) => s.sessions.find((x) => x.id === card.sessionId));
   const isZh = useI18nStore.getState().locale === 'zh';
@@ -131,16 +133,11 @@ export function ApprovalCard({
             {card.body && (
               <button
                 type="button"
-                onClick={() => {
-                  void navigator.clipboard.writeText(card.body ?? '').then(() => {
-                    setCopied(true);
-                    setTimeout(() => setCopied(false), 1500);
-                  });
-                }}
+                onClick={() => void copy(card.body ?? '')}
                 className="flex items-center gap-1 rounded-full border border-line bg-bg-panel px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
               >
-                {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
-                <span>{copied ? t('copied') : t('planCopy')}</span>
+                {isCopied() ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                <span>{isCopied() ? t('copied') : t('planCopy')}</span>
               </button>
             )}
             {onClose && (

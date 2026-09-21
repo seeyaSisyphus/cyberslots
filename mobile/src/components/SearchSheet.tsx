@@ -246,7 +246,7 @@ export function SearchSheet({
       onClose={onClose}
       dock
       dismissable={false}
-      cardClassName="h-[88vh] flex flex-col rounded-t-[20px] bg-bg/95 backdrop-blur-2xl overflow-hidden"
+      cardClassName="h-[88vh] flex flex-col rounded-t-sheet bg-bg/95 backdrop-blur-2xl overflow-hidden"
     >
       {/* ── 顶栏搜索框（去硬线，通透同心圆角） ── */}
       <div className="flex shrink-0 items-center gap-2.5 px-4 pb-2 pt-3">

@@ -130,7 +130,7 @@ export function RunDetailSheet({
     <Sheet open={open} onClose={onClose} dock high portal cardClassName="flex flex-col">
       {/* 吸顶毛玻璃 Header：任务名 + 历史 run ‹ i+1/len › 切换 + ✕（双重圆角保护） */}
       <div
-        className="flex shrink-0 items-center justify-between gap-2 px-4 py-3 select-none z-10 rounded-t-[20px]"
+        className="flex shrink-0 items-center justify-between gap-2 px-4 py-3 select-none z-10 rounded-t-sheet"
         style={{
           background: 'color-mix(in srgb, var(--bg) 88%, transparent)',
           backdropFilter: 'blur(20px)',

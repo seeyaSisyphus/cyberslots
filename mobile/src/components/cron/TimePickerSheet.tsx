@@ -8,12 +8,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Check, Clock, X } from 'lucide-react';
 
+import { two } from '@shared/dates';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { useI18nStore, useT } from '../../i18n';
 import { haptics } from '../../services/haptics';
 import { Sheet } from '../Sheet';
-
-const two = (n: number): string => String(n).padStart(2, '0');
 
 export interface TimePickerSheetProps {
   open: boolean;

@@ -8,15 +8,11 @@
  */
 import { useId } from 'react';
 
-/** 四角星芒 ✦ path（中心 0,0，凹弧四瓣）— 与桌面 brand.tsx 同源。 */
-export function starPath(r: number): string {
-  const a = 0.105 * r;
-  const b = 0.34 * r;
-  return (
-    `M 0 ${-r} C ${a} ${-b} ${b} ${-a} ${r} 0 C ${b} ${a} ${a} ${b} 0 ${r} ` +
-    `C ${-a} ${b} ${-b} ${a} ${-r} 0 C ${-b} ${-a} ${-a} ${-b} 0 ${-r} Z`
-  );
-}
+import { starPath } from '@shared/starGlyphs';
+
+// 星芒 path 已下沉 @shared/starGlyphs（与桌面 brand.tsx 同一份）；保留同名
+// re-export 以维持 BrandMark / HomePage 既有导入点。
+export { starPath };
 
 export function BrandHero({ size = 96, className = '' }: { size?: number; className?: string }): JSX.Element {
   // useId 产物含冒号（:r0:），在 url(#…) fragment 中部分环境解析不稳，去掉后仍唯一

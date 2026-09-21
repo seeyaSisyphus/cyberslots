@@ -339,6 +339,9 @@ export default function WorktreeMergeSheet(props: {
   const isBlockedEntry = (e: WorktreeMergePrecheckEntry): boolean =>
     e.baseMissing || e.branchSwitched || e.checkoutMissing || (e.baseDirtyFiles?.length ?? 0) > 0;
   const blockedEntries = entries.filter(isBlockedEntry);
+  // 合流目标基线（与桌面 WorktreeMergePanel 同口径：去重后的 baseBranch 列表）——
+  // 此前按钮文案写死「合并回主分支」，基线是别的分支时会撒谎。
+  const mergeBases = [...new Set(entries.map((e) => e.baseBranch).filter(Boolean))];
   const mergeInProgress = entries.some((e) => e.mergeInProgress);
   const unresolved = entries.filter((e) => e.mergeInProgress).flatMap((e) => e.unresolvedFiles);
   const dirtyEntries = entries.filter((e) => e.dirtyFiles.length > 0);
@@ -741,7 +744,7 @@ export default function WorktreeMergeSheet(props: {
                     {(acting === 'apply' || acting === 'finalize') && (
                       <BrandSpinner size={13} color="rgba(255,255,255,0.95)" />
                     )}
-                    <span>{t('worktreeMergeApply')}</span>
+                    <span>{t('worktreeMergeApply', { base: mergeBases.join(' / ') || '…' })}</span>
                   </>
                 )}
               </button>

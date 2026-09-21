@@ -31,6 +31,7 @@ import { fmtTokens } from '@shared/format';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { StreamPane } from './StreamPane';
+import { copyText } from '../services/clipboard';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
 const EMPTY_ITEMS: ReturnType<typeof buildRenderItems> = [];
@@ -130,10 +131,9 @@ export default function RaceLaneSheet({
       setApprovalOpen(true);
     },
     onCopyUserPrompt: (text) => {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => showToast(t('copied')))
-        .catch(() => showToast(t('copyFailed')));
+      // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
+      // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
+      void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     },
     canUndo: false,
     busy: state === 'running',

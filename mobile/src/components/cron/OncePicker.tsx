@@ -11,20 +11,18 @@
 import { useMemo, useState } from 'react';
 import { CalendarClock, CalendarDays, Clock } from 'lucide-react';
 
+import { two, defaultOnceAt } from '@shared/dates';
 import { useI18nStore } from '../../i18n';
 import { haptics } from '../../services/haptics';
 import { DatePickerSheet } from './DatePickerSheet';
 import { TimePickerSheet } from './TimePickerSheet';
 import { describeOnce, fmtEta } from './cronFmt';
 
-const two = (n: number): string => String(n).padStart(2, '0');
-const HOUR = 3_600_000;
+// 日期口径（two / defaultOnceAt）已下沉 @shared/dates（双端唯一）；保留 re-export 供
+// CronSheet 等既有导入点使用。
+export { defaultOnceAt };
 
-export function defaultOnceAt(now = Date.now()): number {
-  const d = new Date(now + HOUR);
-  d.setSeconds(0, 0);
-  return d.getTime();
-}
+const HOUR = 3_600_000;
 
 export interface OncePickerProps {
   value: number | undefined;

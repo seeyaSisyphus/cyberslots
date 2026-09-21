@@ -8,6 +8,8 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
+
+import { useForeground } from '../hooks/useForeground';
 import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
@@ -67,6 +69,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useLinger } from '../hooks/useLinger';
 import { useT, useI18nStore } from '../i18n';
+import { copyText } from '../services/clipboard';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
 const REFETCH_DELAYS = [300, 1200, 4000];
@@ -160,9 +163,6 @@ function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
     scrollCache.delete(oldest);
   }
 }
-
-
-
 
 /** 触发钮锚点：返回抵掉按钮自身按压回弹（active:scale-*）中间态的静止布局几何。
  *  getBoundingClientRect() 含元素自身 transform，按压过渡（150ms）期间每次采样都不同；
@@ -1266,7 +1266,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     setGoalMode(active);
   };
 
-
   /** 文件/变更抽屉的自动刷新签名：消息失效、回合状态变化都会触发重读。 */
   const workspaceRefreshKey = `${messagesInvalidated}|${session?.status ?? ''}`;
   // ── 会话文件变更（Changes）──
@@ -1628,7 +1627,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
     }
   }, [enqueueWindowUpdate, sessionId]);
-
 
   /** 后台自动续载调度（同一时刻只排一个 timer）。 */
   const queueAutoLoad = (delay: number): void => {
@@ -2779,7 +2777,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     [sessionId, previews, userImages],
   );
 
-
   // runtime 韧性：进页时 getRuntime 可能先于引擎目录就绪返回空壳视图，或推送
   // 在断线窗口丢失 —— ready 且无 runtime 时每 2.5s 补拉（拿到即停）。
   const hasRuntime = !!runtimeBySession[sessionId];
@@ -2813,27 +2810,16 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // 不会补发；stream 累积在隐藏期也被跳过（store 注释约定「回前台由 refetch
     // 收口」）—— 这里用带连接等待/重试的 syncForeground 兑现该约定，锁屏解锁
     // 后不会因为 WebSocket 还在重连而漏掉最新内容。
-    useEffect(() => {
-      const cancel = (): void => {
-      foregroundSyncRunRef.current += 1;
-      foregroundSyncBusyRef.current = false;
-      foregroundAutoRetryAtRef.current = 0;
-      setSyncState('idle');
-      };
-      const onVis = (): void => {
-        if (document.visibilityState === 'visible') void syncForeground();
-        else cancel();
-      };
-      const onShow = (): void => {
-        if (document.visibilityState === 'visible') void syncForeground();
-      };
-      document.addEventListener('visibilitychange', onVis);
-      window.addEventListener('pageshow', onShow);
-      return () => {
-        document.removeEventListener('visibilitychange', onVis);
-        window.removeEventListener('pageshow', onShow);
-      };
-    }, [syncForeground]);
+    // 回前台三通道对账（含飞行模式恢复的 online —— 此前缺这一通道）；
+    // 切后台则就地取消在途对账。
+    useForeground(syncForeground, {
+      onHidden: () => {
+        foregroundSyncRunRef.current += 1;
+        foregroundSyncBusyRef.current = false;
+        foregroundAutoRetryAtRef.current = 0;
+        setSyncState('idle');
+      },
+    });
 
     // 连接是解锁后才慢慢恢复的：若上面那次对账已超时成 error，连接变 ready
     // 后自动再试一次（8s 节流，避免失败时无限热循环）。
@@ -2991,10 +2977,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const handleCopyQuestion = useCallback(
     (text: string) => {
-      void navigator.clipboard
-        .writeText(text)
-        .then(() => showToast(t('copied')))
-        .catch(() => showToast(t('copyFailed')));
+      // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
+      // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
+      void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     },
     [showToast, t],
   );
@@ -3081,7 +3066,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setUndoing(false);
     }
   }, [undoTarget, undoing, sessionId, showToast, t, goalCapable]);
-
 
   /** 实际投递：乐观上屏 → session.send（即时返回）→ 对账阶梯。
    *  返回 {ok, code, nonce}：code 供调用方决定转排队/恢复输入；nonce 供
@@ -3532,7 +3516,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
-
   /** 桌面权威队列补拉：远端操作失败时重新对齐，不靠乐观残留硬撑。 */
   const refreshQueuedSnapshot = useCallback(async (): Promise<void> => {
     if (connState !== 'ready') return;
@@ -3807,7 +3790,6 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (connState !== 'ready' || missingUserImageIds.length === 0) return;
     void loadUserImages(missingUserImageIds);
   }, [connState, missingUserImageIds, loadUserImages]);
-
 
   // ── 回合渲染管线（同桌面）：相邻 thinking/tool_call 归活动组 →
   // 已结束回合的过程块折叠成「Worked for Xm Xs」行 → 结论/trailing text 常驻。
@@ -4437,7 +4419,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           onComplete={stopVoiceInput}
         />
         <div
-          className="relative rounded-[24px] shadow-sm transition"
+          className="relative rounded-modal shadow-sm transition"
           style={{
             border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
             background: 'var(--bg-input)',
@@ -4587,7 +4569,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                            270px 宽卡片左缘先右移约 5px 再弹回，观感同样是「菜单左右挪一下」。 */
                         transformOrigin: 'bottom left',
                       }}
-                      className={`absolute bottom-full left-0 z-40 mb-1 w-[min(270px,calc(100vw-59px))] rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
+                      className={`absolute bottom-full left-0 z-40 mb-1 w-[min(270px,calc(100vw-59px))] rounded-sheet p-2.5 shadow-2xl border border-white/10 ${moreMenu.leaving ? 'pop-out' : 'pop-in'}`}
                       onClick={(e) => e.stopPropagation()}
                     >
                       {/* 标题：pl-[13px] 与下方选项图标左边缘（px-2.5 10px + h-5 内 14px 图标居中缩进 3px = 13px）垂直绝对对齐 */}
@@ -4932,7 +4914,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       {effectiveArchivedView && (
         <div className="shrink-0 px-3.5 pb-2 pt-1">
           <div
-            className="rounded-[20px] px-3 py-2 text-[11.5px] leading-5"
+            className="rounded-sheet px-3 py-2 text-[11.5px] leading-5"
             style={{ background: 'var(--bg-panel)', border: '1px solid var(--line)', color: 'var(--ink-faint)' }}
           >
             {t('archivedReadOnly')}
@@ -5095,7 +5077,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           >
             <div
               style={{ ...titleMenuStyle(), background: 'var(--bg)', transformOrigin: 'top left', pointerEvents: titleMenu.leaving ? 'none' : undefined }}
-              className={`w-64 rounded-[20px] p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
+              className={`w-64 rounded-sheet p-2.5 shadow-2xl border border-white/10 ${titleMenu.leaving ? 'pop-out' : 'pop-in'}`}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="space-y-0.5">
@@ -5407,7 +5389,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         >
           <div
             style={{ ...enginePopupStyle(), background: 'var(--bg)', transformOrigin: 'bottom left', pointerEvents: engineMenu.leaving ? 'none' : undefined }}
-            className={`rounded-[20px] p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
+            className={`rounded-sheet p-4 shadow-2xl border border-white/10 ${engineMenu.leaving ? 'pop-out' : 'pop-in'}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="text-[13px] font-medium text-ink">{isZh ? '切换引擎（将 fork 新会话）' : 'Switch Engine (forks new session)'}</div>

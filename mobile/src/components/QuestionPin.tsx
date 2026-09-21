@@ -9,6 +9,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RemoteMessage } from '../rpc/protocol';
+import { isPinnableQuestion } from '@shared/questionPin';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
 
@@ -33,13 +34,12 @@ export function QuestionPin({
   const [push, setPush] = useState(0);
   const pinRef = useRef<HTMLButtonElement>(null);
 
-  // 纯图片（无文字）提问也算一问：否则气泡会越过它钉住上一条文字提问
+  // 判据唯一真源 @shared/questionPin（含「纯图片提问也算一问」「赛马结果不算提问」）；
+  // 类型收窄留在本端（两端消息类型不同）。
   const userMsgs = useMemo(
     () =>
       (messages ?? []).filter(
-        (m): m is Extract<RemoteMessage, { kind: 'user' }> =>
-          m.kind === 'user' && !m.raceResult &&
-          ((typeof m.text === 'string' && !!m.text.trim()) || !!m.imageCount),
+        (m): m is Extract<RemoteMessage, { kind: 'user' }> => isPinnableQuestion(m),
       ),
     [messages],
   );

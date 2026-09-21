@@ -8,6 +8,7 @@ import { PromptActionMenu } from './PromptActionMenu';
 import { RowIconSlot, ThinkingBlock } from './TurnParts';
 import { useLongPress } from '../hooks/useLongPress';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
 import { FileRefChip, Md } from './MdBody';
 import { haptics } from '../services/haptics';
@@ -186,13 +187,11 @@ function PlanDocCard({
   busy?: boolean;
 }): JSX.Element {
   const t = useT();
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功/失败都有触觉反馈、定时器随卸载清理）。
+  const { isCopied, copy: copyText } = useCopyFeedback();
 
   const copy = (): void => {
-    void navigator.clipboard.writeText(msg.text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    void copyText(msg.text);
   };
 
   return (
@@ -215,8 +214,8 @@ function PlanDocCard({
             onClick={copy}
             className="flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
-            {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
-            <span>{copied ? t('copied') : t('planCopy')}</span>
+            {isCopied() ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
+            <span>{isCopied() ? t('copied') : t('planCopy')}</span>
           </button>
         )}
       </div>

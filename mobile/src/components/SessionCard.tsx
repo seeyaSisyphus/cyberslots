@@ -9,6 +9,7 @@ import { Ic } from './TurnParts';
 import { mobileRaceHintForSession } from './RaceStatusPill';
 import { haptics } from '../services/haptics';
 import { baseName } from '@shared/format';
+import { orbitStarPath } from '@shared/starGlyphs';
 import { useI18nStore, useT } from '../i18n';
 
 /**
@@ -48,12 +49,7 @@ const V_WINDOW_MS = 110;
 const BUSY_CAP = 22;
 
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
-
-
+// 轨道小星 path 已下沉 @shared/starGlyphs（与桌面/手机 PlanetOrbit 同一份）。
 
 interface Sample {
   x: number;
@@ -526,7 +522,7 @@ export function SessionCard({
                   }
                   onOpen();
                 }}
-                className="flex w-full items-center gap-2.5 rounded-[20px] border p-3 text-left active:opacity-70"
+                className="flex w-full items-center gap-2.5 rounded-sheet border p-3 text-left active:opacity-70"
                 style={{
                   borderColor: 'color-mix(in srgb, var(--line) 70%, transparent)',
                   background: 'var(--bg-panel)',
@@ -563,21 +559,21 @@ export function SessionCard({
                           <path
                             className="brand-sparkle"
                             style={{ animationDelay: '0s' }}
-                            d={starPath(24, 2.5, 4.2)}
+                            d={orbitStarPath(24, 2.5, 4.2)}
                             fill="var(--brand-star)"
                           />
                           {/* 次星芒 (4点) */}
                           <path
                             className="brand-sparkle"
                             style={{ animationDelay: '-0.8s' }}
-                            d={starPath(42.62, 34.75, 3.2)}
+                            d={orbitStarPath(42.62, 34.75, 3.2)}
                             fill="var(--brand-star)"
                           />
                           {/* 伴星芒 (8点) */}
                           <path
                             className="brand-sparkle"
                             style={{ animationDelay: '-0.4s' }}
-                            d={starPath(5.38, 34.75, 2.6)}
+                            d={orbitStarPath(5.38, 34.75, 2.6)}
                             fill="var(--brand-star)"
                           />
                         </g>

@@ -7,6 +7,8 @@
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { ArrowUpRight, CircleHelp, GitBranch, MessageSquare, Pin, RefreshCw, X } from 'lucide-react';
+
+import { useForeground } from '../hooks/useForeground';
 import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
@@ -49,7 +51,6 @@ const STAGE_KEYS: Record<string, MobileMsgKey> = {
   repairing: 'raceStageRepairing',
   done: 'raceStageDone',
 };
-
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
@@ -107,7 +108,6 @@ function writeStoredCollapsed(value: Record<string, boolean>): void {
     /* 隐私模式等不可写场景静默忽略 */
   }
 }
-
 
 // ── 首页位置记忆（进入会话/设置等深页再返回时恢复）─────────────────
 // HomePage 在 App 的 key=route.page 下会随路由切换卸载/重挂，模块级缓存
@@ -198,11 +198,11 @@ function PinnedGroup({
   label: string;
 }): JSX.Element {
   return (
-    <div className="overflow-hidden rounded-[20px]">
+    <div className="overflow-hidden rounded-sheet">
       <button
         onClick={onToggle}
         title={label}
-        className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2 text-left"
+        className="flex w-full items-center gap-2 rounded-sheet px-2.5 py-2 text-left"
         style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
       >
         <Pin size={14} className="shrink-0 self-center" style={{ color: 'var(--accent)' }} />
@@ -639,15 +639,14 @@ export default function HomePage(): JSX.Element {
   // refreshAll 身份变化重跑，直接 fetch 会跟着 state 抖动连发）。
   useEffect(() => {
     void refreshAll();
-    const onVisible = (): void => {
-      if (document.visibilityState === 'visible') {
-        void refreshAll();
-        fetchPendingMerge();
-      }
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, [refreshAll, fetchPendingMerge]);
+  }, [refreshAll]);
+
+  // 回前台三通道重拉（含 bfcache 还原与飞行模式恢复的 online）——此前只接了
+  // visibilitychange，恢复场景下列表会停在旧数据。
+  useForeground(() => {
+    void refreshAll();
+    fetchPendingMerge();
+  });
 
   // 赛马状态轮询：race.updated 推送之外的首页兜底（角色回合期间无逐条事件推送，
   // 宿主会话卡片要靠 races 投影表达「赛马进行中/待决策」）。
@@ -678,7 +677,6 @@ export default function HomePage(): JSX.Element {
   const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, groupByProject, sortKey, isZh]);
     // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
     const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
-
 
   const [manualRefreshing, setManualRefreshing] = useState(false);
   /** 手动刷新：loading 持续到对账真实成功/失败才结束 —— 断线时先强制重连并
@@ -933,11 +931,11 @@ export default function HomePage(): JSX.Element {
                 />
               )}
               {groups.map((g) => (
-                <div key={g.key} className="overflow-hidden rounded-[20px]">
+                <div key={g.key} className="overflow-hidden rounded-sheet">
                   <button
                     onClick={() => toggleGroup(g.key)}
                     title={g.key || '聊天'}
-                    className="flex w-full items-center gap-2 rounded-[20px] px-2.5 py-2 text-left"
+                    className="flex w-full items-center gap-2 rounded-sheet px-2.5 py-2 text-left"
                     style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
                   >
                     {g.key ? <Ic name="folder" size={14} /> : <MessageSquare size={14} className="shrink-0 self-center" />}
@@ -1009,7 +1007,6 @@ export default function HomePage(): JSX.Element {
       <Ic name="search" size={15} />
     </button>
 
-
     {/* 🎛️ 筛选/排序按钮 */}
     <button
       onClick={toggleSort}
@@ -1052,10 +1049,6 @@ export default function HomePage(): JSX.Element {
     </button>
   </div>
 )}
-
-
-
-
 
       {/* 排序/筛选弹层：点击右侧筛选图标弹出，复用桌面 FilterMenu 的轻量交互 */}
       <Sheet open={sortOpen} onClose={() => setSortOpen(false)}>
@@ -1422,7 +1415,6 @@ function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNo
     </div>
   );
 }
-
 
 /** 引擎分段选择器（桌面 NewSessionView 同款）：复用 Segmented 通用分段器（size="md"，严格同心圆角）。 */
 function EnginePicker({ engines, engineId, onSelect }: { engines: EngineInfo[]; engineId: string; onSelect: (id: string) => void }): JSX.Element {

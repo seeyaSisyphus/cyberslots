@@ -8,6 +8,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
 
+import { useForeground } from '../../hooks/useForeground';
+
 import type { RemoteFsNode, RemoteFsTreeResult, RemoteGitStatusResult, RemoteSessionChangeEntry, SafeSessionMeta } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
@@ -237,16 +239,8 @@ export function WorkspaceFilesSheet({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, sessionId, rootsKey, refreshKey]);
 
-  // 外部编辑器改动感知：手机回到前台且面板开着时刷新一次。
-  useEffect(() => {
-    if (!open || roots.length === 0) return;
-    const onVis = (): void => {
-      if (document.visibilityState === 'visible') void refreshTree();
-    };
-    document.addEventListener('visibilitychange', onVis);
-    return () => document.removeEventListener('visibilitychange', onVis);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, sessionId, rootsKey]);
+  // 外部编辑器改动感知：手机回到前台且面板开着时刷新一次（三通道，含飞行模式恢复的 online）。
+  useForeground(() => void refreshTree(), { enabled: open && roots.length > 0 });
 
   // 打开时回到列表视图，避免上次关闭前停留在详情页造成割裂。
   useEffect(() => {

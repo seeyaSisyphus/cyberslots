@@ -208,7 +208,11 @@ export default function UsageStatsTab(): JSX.Element {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
   const connState = useRemoteStore((s) => s.connState);
-  const lang = settings?.language ?? 'zh';
+  // 移动端 UI 语言的唯一权威源是 i18n store（`t()` 与设置页 `setLocale` 同源）。
+  // 此前这里读 `settings.language`（= 桌面端语言投影），会让本页数字格式化与
+  // `t()` 文案分叉；而下面 19 处标签又用 `getState().locale` 非响应式读取，
+  // 语言切换时该页不重渲染、标签停旧语言。统一为响应式读取本机 locale。
+  const lang = useI18nStore((s) => s.locale);
   const currency = settings?.displayCurrency ?? 'usd';
   const cnyRate = settings?.cnyRate ?? 7.2;
   const engines = settings?.engineOrder ?? [];
@@ -351,7 +355,7 @@ export default function UsageStatsTab(): JSX.Element {
                 color: range === r ? 'var(--accent)' : 'var(--ink-soft)',
               }}
             >
-              {RANGE_LABELS[r][useI18nStore.getState().locale === 'zh' ? 'zh' : 'en']}
+              {RANGE_LABELS[r][lang === 'zh' ? 'zh' : 'en']}
             </button>
           ))}
         </div>
@@ -360,7 +364,7 @@ export default function UsageStatsTab(): JSX.Element {
       {/* 刷新/错误状态 */}
       <div className="flex items-center justify-between text-[11px]" style={{ color: 'var(--ink-faint)' }}>
         <span>
-          {connState !== 'ready' ? (useI18nStore.getState().locale === 'zh' ? '连接桌面中…' : 'Connecting to desktop…') : error ? (useI18nStore.getState().locale === 'zh' ? '统计加载失败，点刷新重试' : 'Load failed, tap refresh') : data ? `${RANGE_LABELS[range][useI18nStore.getState().locale === 'zh' ? 'zh' : 'en']} ${useI18nStore.getState().locale === 'zh' ? '用量' : 'Usage'}` : ' '}
+          {connState !== 'ready' ? (lang === 'zh' ? '连接桌面中…' : 'Connecting to desktop…') : error ? (lang === 'zh' ? '统计加载失败，点刷新重试' : 'Load failed, tap refresh') : data ? `${RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']} ${lang === 'zh' ? '用量' : 'Usage'}` : ' '}
         </span>
         <button
           onClick={() => void load()}
@@ -369,7 +373,7 @@ export default function UsageStatsTab(): JSX.Element {
           style={{ color: 'var(--ink-soft)' }}
         >
           {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <RefreshCw size={12} />}
-          {useI18nStore.getState().locale === 'zh' ? '刷新' : 'Refresh'}
+          {lang === 'zh' ? '刷新' : 'Refresh'}
         </button>
       </div>
 
@@ -379,7 +383,7 @@ export default function UsageStatsTab(): JSX.Element {
             <BrandHero size={56} />
           </div>
           <span className="hero-in text-[12px]" style={{ color: 'var(--ink-faint)', animationDelay: '120ms' }}>
-            {useI18nStore.getState().locale === 'zh' ? '正在加载用量统计…' : 'Loading usage statistics…'}
+            {lang === 'zh' ? '正在加载用量统计…' : 'Loading usage statistics…'}
           </span>
         </div>
       ) : data ? (
@@ -388,7 +392,7 @@ export default function UsageStatsTab(): JSX.Element {
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="flex items-center gap-1.5 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
               <Zap size={13} style={{ color: 'var(--accent)' }} />
-              {useI18nStore.getState().locale === 'zh' ? '总 Token' : 'Total Tokens'}
+              {lang === 'zh' ? '总 Token' : 'Total Tokens'}
             </div>
             <div className="mt-1 flex items-baseline gap-2">
               <span className="text-[28px] font-semibold leading-none tabular-nums" style={{ color: 'var(--ink)' }}>
@@ -401,17 +405,17 @@ export default function UsageStatsTab(): JSX.Element {
               )}
             </div>
             <div className="mt-3 grid grid-cols-3 gap-2">
-              <MiniStat icon={<MessageCircle size={13} />} label={useI18nStore.getState().locale === 'zh' ? '提问' : 'Questions'} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
-              <MiniStat icon={<Activity size={13} />} label={useI18nStore.getState().locale === 'zh' ? '请求' : 'Requests'} value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
-              <MiniStat icon={<Coins size={13} />} label={useI18nStore.getState().locale === 'zh' ? '费用' : 'Cost'} value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
+              <MiniStat icon={<MessageCircle size={13} />} label={lang === 'zh' ? '提问' : 'Questions'} value={fmtInt(totals?.questions ?? 0)} color="var(--accent)" />
+              <MiniStat icon={<Activity size={13} />} label={lang === 'zh' ? '请求' : 'Requests'} value={fmtInt(totals?.requests ?? 0)} color="var(--info)" />
+              <MiniStat icon={<Coins size={13} />} label={lang === 'zh' ? '费用' : 'Cost'} value={`${totals?.costPartial ? '≥ ' : ''}${fmtCost(totals?.costUsd ?? 0, currency, cnyRate)}`} color="var(--accent)" />
             </div>
             <div className="mt-3 grid grid-cols-2 gap-2">
-              <MiniStat icon={<ArrowUpFromLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
-              <MiniStat icon={<ArrowDownToLine size={12} />} label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
-              <MiniStat icon={<Sparkles size={12} />} label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
+              <MiniStat icon={<ArrowUpFromLine size={12} />} label={lang === 'zh' ? '实际上行' : 'Input'} value={fmtShort(freshInput, lang)} color={COLOR_INPUT} />
+              <MiniStat icon={<ArrowDownToLine size={12} />} label={lang === 'zh' ? '下行' : 'Output'} value={fmtShort(totals?.outputTokens ?? 0, lang)} color={COLOR_OUTPUT} />
+              <MiniStat icon={<Sparkles size={12} />} label={lang === 'zh' ? '缓存读取' : 'Cached'} value={fmtShort(totals?.cachedTokens ?? 0, lang)} color={COLOR_CACHE} />
               <div className="rounded-xl border p-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}>
                 <div className="flex items-center justify-between text-[10.5px]">
-                  <span style={{ color: 'var(--ink-faint)' }}>{useI18nStore.getState().locale === 'zh' ? '缓存命中' : 'Cache Hit'}</span>
+                  <span style={{ color: 'var(--ink-faint)' }}>{lang === 'zh' ? '缓存命中' : 'Cache Hit'}</span>
                   <span className="font-semibold tabular-nums" style={{ color: 'var(--ok)' }}>
                     {hitPercent.toFixed(hitPercent >= 99.95 ? 0 : 1)}%
                   </span>
@@ -459,9 +463,9 @@ export default function UsageStatsTab(): JSX.Element {
           {/* 趋势图 */}
           <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '使用趋势' : 'Trend'}</h2>
+              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{lang === 'zh' ? '使用趋势' : 'Trend'}</h2>
               <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {RANGE_LABELS[range][useI18nStore.getState().locale === 'zh' ? 'zh' : 'en']}
+                {RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']}
               </span>
             </div>
             <TrendChart result={data} lang={lang} />
@@ -470,7 +474,7 @@ export default function UsageStatsTab(): JSX.Element {
           {/* 套餐余量 */}
           {quotas && quotas.length > 0 && (
             <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{useI18nStore.getState().locale === 'zh' ? '套餐余量' : 'Quota'}</h2>
+              <h2 className="mb-2 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{lang === 'zh' ? '套餐余量' : 'Quota'}</h2>
               <div className="space-y-1.5">
                 {quotas.map((q) => (
                   <ProviderQuotaRow key={q.provider} q={q} lang={lang} />
@@ -945,25 +949,25 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
       <div className="mt-2 flex flex-wrap items-center justify-center gap-2 text-[10.5px]">
         <LegendButton
           color={COLOR_INPUT}
-          label={useI18nStore.getState().locale === 'zh' ? '实际上行' : 'Input'}
+          label={lang === 'zh' ? '实际上行' : 'Input'}
           active={visible.input}
           onClick={() => toggle('input')}
         />
         <LegendButton
           color={COLOR_OUTPUT}
-          label={useI18nStore.getState().locale === 'zh' ? '下行' : 'Output'}
+          label={lang === 'zh' ? '下行' : 'Output'}
           active={visible.output}
           onClick={() => toggle('output')}
         />
         <LegendButton
           color={COLOR_CACHE}
-          label={useI18nStore.getState().locale === 'zh' ? '缓存读取' : 'Cached'}
+          label={lang === 'zh' ? '缓存读取' : 'Cached'}
           active={visible.cache}
           onClick={() => toggle('cache')}
         />
         <LegendButton
           color={COLOR_REQ}
-          label={useI18nStore.getState().locale === 'zh' ? '请求' : 'Requests'}
+          label={lang === 'zh' ? '请求' : 'Requests'}
           dashed
           active={visible.req}
           onClick={() => toggle('req')}
