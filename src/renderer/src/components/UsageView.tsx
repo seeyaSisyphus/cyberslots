@@ -33,6 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
+import { hourLabel, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
 import { useEscClose } from '../hooks/useEscClose';
@@ -101,18 +102,17 @@ function resolveRange(sel: RangeSel, now = Date.now()): { start: number; end: nu
 
 // ---------------------------------------------------------------- format
 
-const pad2 = (n: number): string => String(n).padStart(2, '0');
 const fmtDate = (ms: number): string => {
   const d = new Date(ms);
-  return `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())}`;
+  return `${d.getFullYear()}/${two(d.getMonth() + 1)}/${two(d.getDate())}`;
 };
 const fmtTime = (ms: number): string => {
   const d = new Date(ms);
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  return `${two(d.getHours())}:${two(d.getMinutes())}`;
 };
 const fmtDT = (ms: number): string => {
   const d = new Date(ms);
-  return `${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${fmtTime(ms)}`;
+  return `${two(d.getMonth() + 1)}/${two(d.getDate())} ${fmtTime(ms)}`;
 };
 
 // ---------------------------------------------------------------- view
@@ -455,10 +455,6 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
     );
   };
 
-  const fmtTipHour = (h: number): string => {
-    const hh = Math.floor(h) % 24;
-    return `${String(hh).padStart(2, '0')}:${h % 1 ? '30' : '00'}`;
-  };
   const fmtNativeRate = (v: number, p: ModelUsageRow['pricing']): string => {
     if (!p) return '—';
     const cny = p.currency === 'cny';
@@ -576,7 +572,7 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
             ): {p.offpeak.windows
               .map((w) => {
                 const d = windowToDisplay(w, p.offpeak!.timezone === 'beijing' ? 'beijing' : 'utc');
-                return `${fmtTipHour(d.start)}–${fmtTipHour(d.end)}`;
+                return `${hourLabel(d.start)}–${hourLabel(d.end)}`;
               })
               .join('  ')}
           </div>
@@ -754,7 +750,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
   const pReq = smoothPath(points.map((p) => ({ x: p.x, y: p.yReq })));
 
   const bucketLabel = (ts: number): string =>
-    hourly ? `${pad2(new Date(ts).getMonth() + 1)}/${pad2(new Date(ts).getDate())} ${pad2(new Date(ts).getHours())}:00` : `${pad2(new Date(ts).getMonth() + 1)}/${pad2(new Date(ts).getDate())}`;
+    hourly ? `${two(new Date(ts).getMonth() + 1)}/${two(new Date(ts).getDate())} ${two(new Date(ts).getHours())}:00` : `${two(new Date(ts).getMonth() + 1)}/${two(new Date(ts).getDate())}`;
 
   // X 轴稀疏刻度（约 6 个）
   const xTicks = useMemo(() => {

@@ -6,9 +6,13 @@
  * 挂在既有 `npm run typecheck:web` 链路上（不新增 CI、不动构建配置）。
  *
  * 规则 R1（重复定义 denylist）：
- *   名单内的纯函数（时间/用量/路径/文本格式化）**只允许在 src/shared/ 定义一次**，
- *   src/main、src/renderer、mobile/src 里再次 `function X` / `const X = () => {}` 一律拦截。
- *   动机：这些符号历史上在两端各抄一份，改一处漏一处导致行为漂移。
+ *   名单内的纯函数（时间/用量/路径/文本格式化）与主进程基础设施（sleep /
+ *   handleIpc / readJsonFile / GrantMemory …）**只允许在唯一真源目录定义一次**
+ *   （见 SINGLE_SOURCE_ROOTS：src/shared + src/main/util + src/main/infra），
+ *   src/main、src/renderer、mobile/src 其余位置再次 `function X` / `const X = () => {}` /
+ *   `class X` 一律拦截；测试文件（*.test.ts(x)）不参与，用例里的本地桩无害。
+ *   动机：这些符号历史上在两端或两服务各抄一份，改一处漏一处导致行为漂移
+ *   （已实证：cronFmt 的 en 分支、QuestionPin 判据、GrantMemory 的 i18n 漂移）。
  *   契约性分叉（两端刻意不同款）走 DIVERGENCE_ALLOWLIST，并在两端源码注释标记。
  *
  * 规则 R2（shared 纯净性）：
@@ -17,6 +21,13 @@
  *   禁止直接碰 DOM 全局（document/window/localStorage/...）。
  *   动机：shared 是两端共用的非交互层，一旦引入平台依赖就会把双实例 /
  *   Node 专用 API 泄漏给另一端；这条是「只下沉非交互层」的机制兜底。
+ *
+ *   **已知边界（有意为之，勿"顺手补全"）**：FORBIDDEN_GLOBALS 只列 DOM 专属全局。
+ *   定时器（setTimeout/clearTimeout）、Date.now、queueMicrotask 在两端语义一致，
+ *   shared 里**允许**使用 —— subagentTranscript 的尾沿节流器与 format 的时间格式化
+ *   都依赖它们，加进名单会当场把这两处判违规。fetch / crypto 也不加：它们在本仓
+ *   shared 里只作为子串或属性名出现（prefetch、crypto.randomUUID），
+ *   按标识符匹配会产生误报。若将来真要收紧，应先给名单加"仅裸标识符调用"的判定。
  */
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -27,8 +38,17 @@ const PKG_ROOT = join(import.meta.dirname, '..');
 
 /** 扫描根（TS/TSX 全量）：桌面主/渲染 + 手机端。 */
 const SCAN_ROOTS = ['src', 'mobile/src'];
-/** 唯一真源目录（相对仓库根，posix 分隔）。 */
+/** 跨端唯一真源目录（相对仓库根，posix 分隔）。 */
 const SHARED_DIR = 'src/shared';
+/**
+ * R1 允许承载「名单内符号」的唯一实现目录：
+ *  - `src/shared`    —— 跨端共用的纯逻辑；
+ *  - `src/main/util` / `src/main/infra` —— 主进程侧基础设施（如 sleep / handleIpc /
+ *    readJsonFile / GrantMemory）：它们带 node/electron 依赖，进不了 shared，
+ *    但同样必须全仓唯一（否则又是「抄一份、改一处漏一处」）。
+ * 名单内符号出现在这三处之外即违规。
+ */
+const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
 
 /**
  * R1 denylist：这些符号的实现只允许出现在 src/shared/。
@@ -108,6 +128,47 @@ const REPEAT_DENYLIST = [
   'agentMessageDetail',
   // 引擎档位标签
   'effortLabel',
+  // 定时任务「可视化 cron」解析/序列化/摘要/校验（真源 @shared/cronFmt；
+  // 手机端同目录薄壳只保留刻意分叉的 fmtEta，勿把其余符号再抄回端内）
+  'parseCronToState',
+  'parseCronsToState',
+  'cronsFromState',
+  'cronFromState',
+  'describeState',
+  'describeCrons',
+  'describeCron',
+  'describeOnce',
+  'sortUniqTimes',
+  'validateCronExpr',
+  // 吸顶提问胶囊判据（真源 @shared/questionPin；两端调用点只留类型收窄）
+  'isPinnableQuestion',
+  // 文本截断两种口径（真源 @shared/text；truncate = 前缀 + 已截断字数标注，
+  // truncateOneLine = 压空白单行 + 省略号，二者不可互相替代）
+  'truncate',
+  'truncateOneLine',
+  // 主进程基础设施（真源在 src/main/util 或 src/main/infra，见 SINGLE_SOURCE_ROOTS）。
+  // 注：`withTimeout` / `findFreePort` 暂不入名单 —— engine 侧（CodexAdapter /
+  // OmpAdapter / dsh / opencode）各有 2 份同款副本，待引擎模块收敛到 util/async
+  // 与 util/net 后再一并加入。
+  'sleep',
+  'readJsonFile',
+  'handleIpc',
+  'summarizeIpcArgs',
+  'GrantMemory',
+  'isAutoApproveMode',
+  // 跨端小口径（真源 @shared/changeStats / highlightLangs / starGlyphs）
+  'changeStatCh',
+  'starPath',
+  'orbitStarPath',
+  // 日期小口径（真源 @shared/dates；两端 cron 组件此前各持一份）
+  'two',
+  'startOfDay',
+  'sameDay',
+  'defaultOnceAt',
+  'rangeMinTs',
+  // 文件类型表查表（真源 @shared/fileIconTable；此前两端 + fileBrandLogos 各一份 extOf）
+  'extOf',
+  'iconSpecFor',
 ];
 
 /**
@@ -124,6 +185,59 @@ const DIVERGENCE_ALLOWLIST = [
     symbol: 'fmtEta',
     file: 'mobile/src/components/cron/cronFmt.ts',
     reason: '手机端要用「3分钟」人话款（窄屏可读性）',
+  },
+];
+
+/**
+ * R3：协议投影 parity（canonical ↔ 移动端精简投影）。
+ *
+ * 移动端 `rpc/protocol.ts` 是 `shared/remote.ts` 的**自持**同构投影：桌面加字段时
+ * 移端类型不会报错，字段静默丢失（已实证：`SessionSummary` 缺 `lastMessagePreview`、
+ * `SafeSessionMeta` 手写投影不会跟随 `Pick<SessionMeta, N>`）。这条规则把「移端口径
+ * 漂移」从静默变成显式：同名导出声明的规范化文本不一致即违规，除非在下表登记理由。
+ */
+const PARITY_PAIRS = [
+  { canonical: 'src/shared/remote.ts', projection: 'mobile/src/rpc/protocol.ts' },
+  // 第二条链路：移端 `protocol.ts` **零 import**（刻意的自持 wire 文件，见其文件头），
+  // 于是把 `@shared/types` 的公共类型整份手抄了一份通行。实测交集 30 条里 23 条与真源
+  // **逐字相同**（纯重复）—— 只认「两文件都声明了」的第一条链路看不到这 30 条，
+  // 因为 canonical 侧在 remote.ts 里只是 `import`，不是声明。
+  { canonical: 'src/shared/types.ts', projection: 'mobile/src/rpc/protocol.ts' },
+];
+
+/**
+ * R3 allowlist：已登记的分叉（每条都要有理由）。
+ * `debt: true` = 已知债（应当收敛但目前未收敛，属待办而非设计决策）。
+ * 2026-09-20 现状：11 条全部字段集一致，差异集中在「移端放宽联合类型」与书写形式；
+ * 两条真债见下（移端补齐后可删条目）。
+ */
+const PARITY_ALLOWLIST = [
+  { symbol: 'SessionSummary', debt: true, reason: '移端自持平面投影缺 lastMessagePreview（canonical 有）' },
+  { symbol: 'SafeSessionMeta', debt: true, reason: '移端手写投影，canonical 用 Pick<SessionMeta,N> 自动跟随新字段' },
+  { symbol: 'PermissionOptionViewLite', reason: '移端放宽 kind: string（canonical 为别名 PermissionOptionViewFull）' },
+  { symbol: 'PublicSettings', reason: '字段集一致，仅类型放宽（移端为投影视图）' },
+  { symbol: 'RemoteMessage', reason: '字段集一致，仅类型放宽与注释差异' },
+  { symbol: 'RemoteNotificationItem', reason: '移端放宽 kind: string（canonical 为 NotificationKind 联合）' },
+  { symbol: 'RemoteRaceDefaults', reason: '字段集一致，仅类型放宽' },
+  { symbol: 'RemoteRaceGroup', reason: '字段集一致，仅类型放宽' },
+  { symbol: 'RemoteScreencastPauseReason', reason: '仅书写形式差异（移端无前导 |），语义等价' },
+  { symbol: 'RemoteUndoResult', reason: '移端 selections 放宽为 unknown[]（不消费该字段）' },
+  { symbol: 'SessionRuntimeView', reason: '字段集一致，仅类型放宽' },
+
+  // ── 第二条链路（@shared/types ⇄ 移端 protocol.ts）的分叉 ──
+  // 该链路的 30 条交集里 23 条逐字相同（纯重复，无需登记）；下面 7 条是全部差异，
+  // 6 条属「移端把领域类型放宽为 string」的投影视图（与上面若干条同源），1 条是真债。
+  { symbol: 'EngineId', pair: 'src/shared/types.ts', reason: '移端放宽为 string（wire 上引擎 id 不参与判别）' },
+  { symbol: 'SessionStatus', pair: 'src/shared/types.ts', reason: '仅书写形式差异（移端无前导 |），语义等价' },
+  { symbol: 'BrowserActionPreview', pair: 'src/shared/types.ts', reason: '移端把 tier 从 BrowserToolTier 放宽为 string' },
+  { symbol: 'ComputerActionPreview', pair: 'src/shared/types.ts', reason: '移端把 tier 从 ComputerToolTier 放宽为 string' },
+  { symbol: 'UsageStatsQuery', pair: 'src/shared/types.ts', reason: '移端把 engine 从 EngineId 放宽为 string' },
+  { symbol: 'EngineUsageRow', pair: 'src/shared/types.ts', reason: '移端把 engine 从 EngineId 放宽为 string' },
+  {
+    symbol: 'ModelUsageRow',
+    pair: 'src/shared/types.ts',
+    debt: true,
+    reason: '移端手抄版缺 pricing?: PricingEntry（canonical 有）；手机端 UsageStatsTab 消费该型，补齐前看不到单价明细',
   },
 ];
 
@@ -193,13 +307,25 @@ function isFunctionInitializer(init) {
 }
 
 /**
+ * 最近一次 checkSources 的 R3 **覆盖面对账**（供 CLI 摘要与 `--parity` 用）。
+ *
+ * 为什么要有这个数：R3 只比对「配对得上的」声明，配对不上的两侧独有项**既不报也不提**——
+ * 实测 `src/shared/remote.ts` ⇄ `mobile/src/rpc/protocol.ts` 一度是 90 ⇄ 144 个导出、
+ * 只有 70 个在同名交集里，即 65% 的移端导出在视野之外而无人知道。这个数让覆盖面本身可见。
+ */
+let parityStats = { compared: 0, groups: [] };
+
+/**
  * 纯函数式规则引擎：输入 [{ path, text }]（path 为仓库根相对 posix 路径），
  * 返回 `文件:行: 说明` 违规数组。CLI 与 --selftest 共用同一实现。
  */
-export function checkSources(sources) {
+export function checkSources(sources, { requireParityPairs = false } = {}) {
   const violations = [];
   const allowed = (symbol, relPath) =>
     DIVERGENCE_ALLOWLIST.some((e) => e.symbol === symbol && e.file === relPath);
+
+  /** R3 用：成对协议文件的导出声明（relPath → Map<name, { norm, line }>）。 */
+  const parityDecls = new Map();
 
   for (const { path: relPath, text } of sources) {
     const sf = ts.createSourceFile(
@@ -211,14 +337,60 @@ export function checkSources(sources) {
     );
     const at = (node) => sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
     const inShared = relPath === SHARED_DIR || relPath.startsWith(`${SHARED_DIR}/`);
+    const inSingleSource = SINGLE_SOURCE_ROOTS.some((root) => relPath === root || relPath.startsWith(`${root}/`));
+    // 测试文件不参与 R1：用例里写个本地 sleep/stub 不会造成生产侧漂移。
+    const isTest = /\.test\.[cm]?[jt]sx?$/.test(relPath);
+    const rootsHint = SINGLE_SOURCE_ROOTS.join(' / ');
+
+    // 收集 R3 协议 parity 样本（仅成对文件）：导出声明 + 该文件的「已知名字」集合。
+    // 后两者用于前缀配对的安全判定（见 R3 段的 canonKnowsBare）。
+    if (PARITY_PAIRS.some((p) => p.canonical === relPath || p.projection === relPath)) {
+      const decls = new Map();
+      const local = new Set(); // 本文件自己声明的**非导出**名
+      const imported = new Set(); // 本文件 import 进来的名字
+      for (const st of sf.statements) {
+        if (ts.isImportDeclaration(st)) {
+          const cl = st.importClause;
+          if (!cl) continue;
+          if (cl.name) imported.add(cl.name.text);
+          if (cl.namedBindings && ts.isNamedImports(cl.namedBindings)) {
+            for (const el of cl.namedBindings.elements) imported.add((el.name ?? el.propertyName).text);
+          }
+          continue;
+        }
+        const nm = st.name && st.name.text;
+        if (!nm) continue;
+        const mods = ts.canHaveModifiers(st) ? ts.getModifiers(st) : undefined;
+        if (!mods || !mods.some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) {
+          local.add(nm);
+          continue;
+        }
+        decls.set(nm, {
+          norm: st
+            .getText(sf)
+            .replace(/\/\*[\s\S]*?\*\//g, '')
+            .replace(/\/\/[^\n]*/g, '')
+            .replace(/\s+/g, ' ')
+            .trim(),
+          line: sf.getLineAndCharacterOfPosition(st.getStart(sf)).line + 1,
+        });
+      }
+      parityDecls.set(relPath, { decls, local, imported });
+    }
 
     const visit = (node) => {
       // ---- R1 重复定义
-      if (!inShared) {
+      if (!inSingleSource && !isTest) {
         if (ts.isFunctionDeclaration(node) && node.name && REPEAT_DENYLIST.includes(node.name.text)) {
           if (!allowed(node.name.text, relPath)) {
             violations.push(
-              `${relPath}:${at(node)}: R1 重复定义 ${node.name.text}() — 唯一实现必须位于 ${SHARED_DIR}/`,
+              `${relPath}:${at(node)}: R1 重复定义 ${node.name.text}() — 唯一实现必须位于 ${rootsHint}`,
+            );
+          }
+        } else if (ts.isClassDeclaration(node) && node.name && REPEAT_DENYLIST.includes(node.name.text)) {
+          if (!allowed(node.name.text, relPath)) {
+            violations.push(
+              `${relPath}:${at(node)}: R1 重复定义 class ${node.name.text} — 唯一实现必须位于 ${rootsHint}`,
             );
           }
         } else if (ts.isVariableStatement(node)) {
@@ -228,7 +400,7 @@ export function checkSources(sources) {
             if (!isFunctionInitializer(d.initializer)) continue;
             if (allowed(d.name.text, relPath)) continue;
             violations.push(
-              `${relPath}:${at(d)}: R1 重复定义 ${d.name.text}() — 唯一实现必须位于 ${SHARED_DIR}/`,
+              `${relPath}:${at(d)}: R1 重复定义 ${d.name.text}() — 唯一实现必须位于 ${rootsHint}`,
             );
           }
         }
@@ -266,6 +438,95 @@ export function checkSources(sources) {
     };
     visit(sf);
   }
+  // ---- R3 协议投影 parity（canonical 与移端投影的对应声明必须一致）
+  parityStats = { compared: 0, groups: [] };
+  for (const pair of PARITY_PAIRS) {
+    const canonRaw = parityDecls.get(pair.canonical);
+    const projRaw = parityDecls.get(pair.projection);
+    // 成对文件缺一 = R3 整体静默失效：改名/移走任一文件，这条规则就无声消失还全绿。
+    // 只在真实扫描时报（requireParityPairs）—— R1 的合成样本本就不含这两个文件，
+    // 而 R3 的合成样本一定含，故各自的 selftest 都不会被误伤。
+    if (requireParityPairs && (!canonRaw || !projRaw)) {
+      const missing = [!canonRaw && pair.canonical, !projRaw && pair.projection].filter(Boolean);
+      violations.push(
+        `R3 协议 parity 失效：成对文件缺失 ${missing.join(' / ')}（改名或移走了？）—— 请同步 PARITY_PAIRS，否则此规则只剩空转`,
+      );
+      continue;
+    }
+    if (!canonRaw || !projRaw) continue;
+    const canon = canonRaw.decls;
+    const proj = projRaw.decls;
+
+    /** canonical 是否已经认得这个裸名（自己导出 / 本地声明 / import 进来）。 */
+    const canonKnowsBare = (n) => canon.has(n) || canonRaw.local.has(n) || canonRaw.imported.has(n);
+
+    /**
+     * 移端名字 → canonical 侧的键。先同名；再吃 canonical 的 `Remote` 前缀变体 —— 但
+     * **仅当 canonical 根本不认识这个裸名**时才行。
+     *
+     * 为什么要前缀配对：canonical 用 `Remote*` 命名，移端把这一族手抄成去前缀的名字
+     * （`RemoteUsageStatsQuery` ⇄ `UsageStatsQuery` 等 5 对，实测字段级完全一致）。
+     * 只按同名配对的话它们永远进不了比对面 —— canonical 加个字段、手抄副本静静过期，
+     * 正是 R3 要防的那类漂移，却在结构上够不着。
+     *
+     * 为什么必须有"裸名已知"这道闸：canonical 认得的裸名说明 `X` 与 `RemoteX` 是**两个
+     * 不同的东西** —— `X` 多是从别的 shared 模块 import 进来的完整类型，`RemoteX` 是它的
+     * wire 收窄版（`RemoteBrowserActionPreview = Omit<BrowserActionPreview,'previewImage'>`）。
+     * 硬配对会把「移端声明完整版」判成分叉，是假阳性。
+     */
+    const canonKeyOf = (n) => (canon.has(n) ? n : !canonKnowsBare(n) && canon.has(`Remote${n}`) ? `Remote${n}` : null);
+    /** 前缀配对的比较口径：把 `Remote` 前缀当噪音去掉（声明名与嵌套引用都去）。 */
+    const dropRemote = (t) => t.replace(/\bRemote(?=[A-Z])/g, '');
+
+    const group = { canonical: pair.canonical, projection: pair.projection, projOnly: [], canonOnly: [], handCopied: [] };
+    const pairedKeys = new Set();
+
+    for (const [name, p] of proj) {
+      const key = canonKeyOf(name);
+      if (key === null) {
+        group.projOnly.push(name);
+        // 另记一份「canonical 只 import、移端却自己声明」的：这是 R3 够不着的最大一块
+        // （实测 21 个），也是最该有人看一眼「是不是该直接 import 共享真源」的。
+        if (projRaw && canonRaw.imported.has(name)) group.handCopied.push(name);
+        continue;
+      }
+      pairedKeys.add(key);
+      const c = canon.get(key);
+      parityStats.compared += 1;
+      const same = key === name ? c.norm === p.norm : dropRemote(c.norm) === dropRemote(p.norm);
+      if (same) continue;
+      // allowlist 的键历来写移端名，前缀配对再补一次 canonical 名的判断。
+      // 带 `pair` 的条目**只在它声明的那条链路上生效** —— 同一符号在不同链路上结论可能
+      // 相反（`UsageStatsQuery` 相对 remote.ts 一致、相对 @shared/types 是放宽），
+      // 不按链路隔离的话一条登记会顺手豁免另一条链路上的真分叉。
+      if (PARITY_ALLOWLIST.some((e) => (e.symbol === name || e.symbol === key) && (!e.pair || e.pair === pair.canonical))) continue;
+      const via = key === name ? '' : `（canonical 侧叫 ${key}）`;
+      violations.push(
+        `${pair.projection}:${p.line}: R3 协议投影分叉 ${name}${via} — 与 ${pair.canonical} 的对应声明不一致（新增/改名/改类型）；同步两端或在 PARITY_ALLOWLIST 登记理由`,
+      );
+    }
+    for (const key of canon.keys()) if (!pairedKeys.has(key)) group.canonOnly.push(key);
+    group.pairedCount = pairedKeys.size;
+    parityStats.groups.push(group);
+
+    // 反向自清洁：已登记的分叉若两端**现已一致**，条目就成了永久豁免（只能进不能出）。
+    // 与 i18nParity allowlist 同款反垃圾纪律：一致了就必须删条目。
+    for (const entry of PARITY_ALLOWLIST) {
+      if (entry.pair && entry.pair !== pair.canonical) continue;
+      const key = canonKeyOf(entry.symbol);
+      if (key === null) continue;
+      const c = canon.get(key);
+      const p = proj.get(entry.symbol);
+      if (!c || !p) continue;
+      const same = key === entry.symbol ? c.norm === p.norm : dropRemote(c.norm) === dropRemote(p.norm);
+      if (same) {
+        violations.push(
+          `${pair.projection}: R3 allowlist 条目已过期：${entry.symbol} 两端现已一致 —— 请从 PARITY_ALLOWLIST 删除该条目（否则它继续豁免未来的新分叉）`,
+        );
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -285,6 +546,80 @@ function loadSources() {
   }));
 }
 
+/**
+ * --dupes：端内重复巡检（**只报不拦**，永远 exit 0）。
+ *
+ * 动机：R1 是「名单制」守门（先迁移、后入名单），于是「还没入名单的重复」与
+ * 「同一端多文件各写一份」长期无人可见 —— 手机端语音输入状态机（4 处、约 1200 行）、
+ * 手势内核（3 处）就是这样活下来的。本模式列出「单源目录之外、同名函数/类声明
+ * 出现在 ≥2 个文件」的清单，供挑下一批提取目标；不进 typecheck 链路、不阻断编译。
+ */
+function dupesReport() {
+  const declFiles = new Map(); // name → Set<relPath>
+  for (const { path: relPath, text } of loadSources()) {
+    if (SINGLE_SOURCE_ROOTS.some((root) => relPath === root || relPath.startsWith(`${root}/`))) continue;
+    if (/\.test\.[cm]?[jt]sx?$/.test(relPath)) continue;
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, false, scriptKindOf(relPath));
+    const add = (name) => {
+      if (!name) return;
+      if (!declFiles.has(name)) declFiles.set(name, new Set());
+      declFiles.get(name).add(relPath);
+    };
+    for (const st of sf.statements) {
+      if (ts.isFunctionDeclaration(st) && st.name) add(st.name.text);
+      else if (ts.isClassDeclaration(st) && st.name) add(st.name.text);
+      else if (ts.isVariableStatement(st)) {
+        for (const d of st.declarationList.declarations) {
+          if (ts.isIdentifier(d.name) && d.initializer && isFunctionInitializer(d.initializer)) add(d.name.text);
+        }
+      }
+    }
+  }
+  const rows = [...declFiles.entries()]
+    .filter(([, files]) => files.size >= 2)
+    .sort((a, b) => b[1].size - a[1].size || a[0].localeCompare(b[0]));
+  console.log(`check-reuse --dupes：同名函数/类声明出现在 ≥2 个文件（单源目录与测试文件已排除）共 ${rows.length} 个符号。`);
+  for (const [name, files] of rows) {
+    console.log(`  ${String(files.size).padStart(2)}×  ${name}`);
+    for (const f of [...files].sort()) console.log(`        ${f}`);
+  }
+  console.log('（只报不拦：如需收敛，先下沉到唯一真源目录，再把符号补进 REPEAT_DENYLIST。）');
+}
+
+/**
+ * --parity：R3 覆盖面对账（**只报不拦**，永远 exit 0）。
+ *
+ * 动机：R3 只比对「配对得上的」声明，两侧独有项既不报也不提。实测一度是
+ * `src/shared/remote.ts` 90 个导出 ⇄ `mobile/src/rpc/protocol.ts` 144 个，只有 70 个
+ * 落在同名交集里 —— 65% 的移端导出在视野之外，而 OK 行只写「已登记 11 条分叉」，
+ * 读的人会以为 R3 管着全部。本模式把「比对了几条、跳过了哪些」摊开。
+ *
+ * 为什么独有项不做硬拦：它们绝大多数是各端**合法自有**的类型（移端视图、worktree 结果、
+ * 导出请求等），一刀切会一次报近百条假阳性。要的是让人看一眼「有没有本该共享却各写一份的」。
+ */
+function parityReport(violations) {
+  console.log('check-reuse --parity：R3 协议投影覆盖面对账');
+  for (const g of parityStats.groups) {
+    console.log(`\n  成对：${g.canonical}  ⇄  ${g.projection}`);
+    console.log(`    · 已做字段级比对 ${g.pairedCount} 条（同名 + 安全的 Remote 前缀配对）`);
+    console.log(`    · 移端独有（不比对）${g.projOnly.length} 条`);
+    for (const n of g.projOnly) console.log(`        + ${n}`);
+    console.log(`    · canonical 独有（不比对）${g.canonOnly.length} 条`);
+    for (const n of g.canonOnly) console.log(`        - ${n}`);
+    if (g.handCopied.length) {
+      console.log(`    · ⚠ 其中 canonical 只是 import、移端却自行声明了完整类型 ${g.handCopied.length} 条：`);
+      console.log('      （共享真源在别的 @shared 模块里，R3 看不到这条链路 —— 该看的是能不能直接 import 而不是各写一份）');
+      for (const n of g.handCopied) console.log(`        ~ ${n}`);
+    }
+  }
+  console.log(`\n  合计字段级比对 ${parityStats.compared} 条。`);
+  if (violations.length) {
+    console.log(`  ⚠ 当前有 ${violations.length} 条 R3 违例（本模式只报不拦，跑无参模式看是否阻断）：`);
+    for (const v of violations) console.log(`      ${v}`);
+  }
+  console.log('（只报不拦：两侧独有大多是各端合法自有类型 —— 要看的是「本该共享却各写一份」。）');
+}
+
 /** --selftest：合成样本断言两条规则真的会拦（不依赖仓库内容）。 */
 function selftest() {
   const bad = [
@@ -293,6 +628,10 @@ function selftest() {
     { path: 'src/shared/fake.ts', text: "import react from 'react';\nexport const a = 1;\n" },
     { path: 'src/shared/fake2.ts', text: "import { readFileSync } from 'node:fs';\nexport const b = 2;\n" },
     { path: 'src/shared/fake3.ts', text: 'export function dom(): unknown { return document.body; }\n' },
+    // R1 主进程侧：非真源目录里重复定义名单符号（函数 / class 两种形态）
+    { path: 'src/main/computer/FakeSleep.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
+    { path: 'src/main/browser/FakeGrant.ts', text: 'export class GrantMemory { has(k: string): boolean { return !!k; } }\n' },
+    { path: 'mobile/src/components/FakeTruncate.tsx', text: 'export function truncateOneLine(t: string, m: number): string { return t.slice(0, m); }\n' },
   ];
   const good = [
     { path: 'src/shared/format.ts', text: "import type { X } from './types';\nexport function timeAgo(): string { return ''; }\n" },
@@ -300,6 +639,11 @@ function selftest() {
     { path: 'mobile/src/components/Good.tsx', text: "import { timeAgo } from '@shared/format';\nexport const y = timeAgo;\n" },
     { path: 'src/shared/allow.ts', text: 'export const effortLabel = (x: string): string => x;\n' },
     { path: 'src/renderer/src/components/mission/cronNext.ts', text: 'export function fmtEta(ms: number): string { return `${ms}`; }\n' },
+    // 唯一真源目录（主进程侧 util / infra）—— 名单符号在这里定义合法
+    { path: 'src/main/util/fake.ts', text: 'export function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
+    { path: 'src/main/infra/fake.ts', text: 'export class GrantMemory { clear(): void {} }\n' },
+    // 测试文件不参与 R1（用例里的本地桩无害）
+    { path: 'src/main/vision/limiter.test.ts', text: 'function sleep(ms: number): Promise<void> { return new Promise((r) => setTimeout(r, ms)); }\n' },
   ];
 
   const badViolations = checkSources(bad);
@@ -309,26 +653,115 @@ function selftest() {
     failures.push(`合成违例应命中 ${bad.length} 条，实际 ${badViolations.length} 条：\n${badViolations.join('\n')}`);
   }
   if (goodViolations.length) failures.push(`合成正例不应报错：\n${goodViolations.join('\n')}`);
+
+  // R3 协议投影样本（需成对文件，单独一组）。
+  // 第二条链路（@shared/types ⇄ protocol）的文件也得在场，否则 requireParityPairs 的
+  // 「缺文件即失效」会替下面每个用例多报一条，把预期数全带偏。
+  const TYPES_STUB = { path: 'src/shared/types.ts', text: 'export interface TypesProbe { a: string; }\n' };
+  const parityBad = [
+    { path: 'src/shared/remote.ts', text: 'export interface RemoteFoo { a: string; }\n' },
+    { path: 'mobile/src/rpc/protocol.ts', text: 'export interface RemoteFoo { a: string; b?: number; }\n' },
+    TYPES_STUB,
+  ];
+  const parityGood = [
+    { path: 'src/shared/remote.ts', text: 'export interface RemoteFoo { a: string; }\n' },
+    // 仅空白 / 换行 / 注释差异 → 规范化后一致，不算分叉
+    { path: 'mobile/src/rpc/protocol.ts', text: '/* 移端投影 */\nexport interface RemoteFoo {\n  a: string;\n}\n' },
+    TYPES_STUB,
+  ];
+  const parityBadViolations = checkSources(parityBad, { requireParityPairs: true });
+  const parityGoodViolations = checkSources(parityGood, { requireParityPairs: true });
+  if (parityBadViolations.length !== 1) {
+    failures.push(`R3 合成违例应命中 1 条，实际 ${parityBadViolations.length} 条：\n${parityBadViolations.join('\n')}`);
+  }
+  if (parityGoodViolations.length) failures.push(`R3 合成正例不应报错：\n${parityGoodViolations.join('\n')}`);
+
+  // R3 缺成对文件：必须报「规则失效」，不能静默跳过（改名/移走会让 R3 空转还全绿）。
+  // 注意**只缺一个**：`protocol.ts` 被两条链路共用，少了它会同时废掉两条 → 报 2 条，
+  // 那测的就不是「缺一即响」了。这里专缺 remote.ts（只属第一条链路），故预期恰好 1 条。
+  const parityMissing = checkSources(
+    [
+      { path: 'mobile/src/rpc/protocol.ts', text: 'export interface RemoteFoo { a: string; }\n' },
+      TYPES_STUB,
+    ],
+    { requireParityPairs: true },
+  );
+  if (parityMissing.length !== 1) {
+    failures.push(`R3 缺成对文件应命中 1 条（规则失效），实际 ${parityMissing.length} 条：\n${parityMissing.join('\n')}`);
+  }
+  // R3 allowlist 反垃圾：已登记却已一致 → 条目成了永久豁免，必须报出来要求删条目
+  const parityStale = checkSources(
+    [
+      { path: 'src/shared/remote.ts', text: 'export interface PublicSettings { a: string; }\n' },
+      { path: 'mobile/src/rpc/protocol.ts', text: 'export interface PublicSettings { a: string; }\n' },
+      TYPES_STUB,
+    ],
+    { requireParityPairs: true },
+  );
+  if (parityStale.length !== 1) {
+    failures.push(`R3 已一致的在册条目应命中 1 条（反垃圾），实际 ${parityStale.length} 条：\n${parityStale.join('\n')}`);
+  }
+
+  // R3 前缀配对：canonical 叫 `RemoteX`、移端手抄成 `X`。只按同名配对的话这一族永远
+  // 进不了比对面（仓库里实测有 5 对），所以既要有配对、也要真能拦下分叉。
+  const parityPrefixBad = checkSources(
+    [
+      { path: 'src/shared/remote.ts', text: 'export interface RemoteUsageStatsQuery { a: string; }\n' },
+      { path: 'mobile/src/rpc/protocol.ts', text: 'export interface UsageStatsQuery { a: string; b?: number; }\n' },
+      TYPES_STUB,
+    ],
+    { requireParityPairs: true },
+  );
+  if (parityPrefixBad.length !== 1) {
+    failures.push(`R3 前缀配对（RemoteX ⇄ X）分叉应命中 1 条，实际 ${parityPrefixBad.length} 条：\n${parityPrefixBad.join('\n')}`);
+  }
+  const parityPrefixGood = checkSources(
+    [
+      { path: 'src/shared/remote.ts', text: 'export interface RemoteUsageStatsQuery { a: string; }\n' },
+      { path: 'mobile/src/rpc/protocol.ts', text: 'export interface UsageStatsQuery { a: string; }\n' },
+      TYPES_STUB,
+    ],
+    { requireParityPairs: true },
+  );
+  if (parityPrefixGood.length) {
+    failures.push(`R3 前缀配对正例（内容一致）不应报错：\n${parityPrefixGood.join('\n')}`);
+  }
+  // 覆盖面对账必须把前缀配对的那条算进「已比对」，否则统计会谎报跳过数
+  if (parityStats.compared !== 1) {
+    failures.push(`R3 覆盖面对账：前缀配对正例应记「已比对 1 条」，实际 ${parityStats.compared} 条`);
+  }
   if (failures.length) {
     console.error('check-reuse --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
-  console.log(`check-reuse --selftest: OK（${badViolations.length} 条违例全部命中 / ${good.length} 条正例无误报）`);
+  console.log(
+    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / 正例 ${good.length + parityGood.length + 1} 条无误报）`,
+  );
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith('check-reuse.mjs');
 if (isMain) {
   if (process.argv.includes('--selftest')) {
     selftest();
+  } else if (process.argv.includes('--dupes')) {
+    dupesReport();
+  } else if (process.argv.includes('--parity')) {
+    // 只报不拦：即便有违例也 exit 0，用来「看一眼覆盖面」而不是当门禁。
+    parityReport(checkSources(loadSources(), { requireParityPairs: true }));
   } else {
     const sources = loadSources();
-    const violations = checkSources(sources);
+    const violations = checkSources(sources, { requireParityPairs: true });
     if (violations.length) {
       console.error(`check-reuse: 发现 ${violations.length} 处复用违规：`);
       for (const v of violations) console.error(`  ${v}`);
       process.exit(1);
     }
-    console.log(`check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性）`);
+    const parityDebt = PARITY_ALLOWLIST.filter((e) => e.debt).length;
+    // 覆盖面进摘要：只写「已登记 N 条分叉」会讓人以为 R3 管着全部声明。
+    const skipped = parityStats.groups.reduce((n, g) => n + g.projOnly.length + g.canonOnly.length, 0);
+    console.log(
+      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
+    );
   }
 }

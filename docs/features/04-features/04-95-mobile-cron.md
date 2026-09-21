@@ -235,4 +235,13 @@
 ---
 
 
+## 移动端自动任务卡「上次运行」行 i18n 化与状态文案保真（2026-09-21 追加，详见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)）
+
+- **判据（功能设计遗漏补齐）**：`mobile/src/components/CronCard.tsx` 用 `isZh ? '上次' : 'Last'` 内联双语并手拼 ✓/✗ 符号，英文界面文案体系不统一；改 i18n 过程中还差点把「时间 + 状态」写成二选一，导致常态下把成功/失败文案整个吃掉；
+- **落地**：改 `t('cronLastRun', { time })` + `t('cronOk')` / `t('cronFail')`，**时间与状态各判各的**（无 `lastRunAt` 不显示「上次」、无终态不留悬空 `·`）；新增 `cronOk` / `cronFail` 键到 `mobile/src/i18n/{zh.ts,en.ts,types.ts}`，`cronLastRun` 改为带占位符（zh「上次运行 {time}」/ en「Last run {time}」）；
+- **新增用例**：`mobile/src/components/CronCard.test.tsx` 5 例 —— 时间+状态同时渲染 / 无 `lastRunAt` 不显示「上次」/ 无终态不留悬空 `·` / 英文整行走 i18n；
+- **同批 i18n 治理守卫**：`test/i18nParity.test.ts` 断言双端词典交集键的**占位符集合**一致、端内 zh↔en 占位符一致（详见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)）。
+
+---
+
 > [← 返回总览](../index.md)

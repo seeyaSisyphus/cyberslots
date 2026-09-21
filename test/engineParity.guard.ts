@@ -480,7 +480,6 @@ export const DENY_RULES: readonly DenyRule[] = [
     pattern:
       /(?:\bfunction\s+(diffBreakdown|normalizeBreakdown|usageFromBreakdown|snapshotFromBreakdown)\b|\b(?:const|let|var)\s+(diffBreakdown|normalizeBreakdown|usageFromBreakdown|snapshotFromBreakdown)\s*[=(]|\n[ \t]*(diffBreakdown|normalizeBreakdown|usageFromBreakdown|snapshotFromBreakdown)\s*\([^)]*\)\s*\{)/,
     useInstead: 'import { … } from "../turnUsage"（差值 / 归一 / 结算行 / 快照的唯一实现）',
-    useInstead: 'import { … } from "../turnUsage"（差值 / 归一 / 结算行 / 快照的唯一实现）',
   },
   {
     id: 'deny.hand-rolled-background-ledger',
@@ -540,15 +539,22 @@ export const DENY_RULES: readonly DenyRule[] = [
     // 改了路径版本读数不动）；异步去重不带输入键（claude/omp/opencode 会把 A 的版本
     // 回给并发问 B 的调用方，dsh 干脆不去重）。
     // 命中面刻意**只取状态机的状态变量**（`PROBE_FAIL_TTL` / `cachedVersion` /
-    // `failedAt` / `probedEntry|probedKey`）——迁移后的薄包装仍叫 `probeVersion(Async)`，
+    // `probedEntry|probedKey`）——迁移后的薄包装仍叫 `probeVersion(Async)`，
     // 把函数名也算进来会把**合法接线**判成违例（本规则的第一次自检就是这么炸的）。
     // 手写一份探测必然带这组缓存状态，绕不开。
-    pattern: /(?:\bPROBE_FAIL_TTL\b|\b(?:const|let|var)\s+(?:cachedVersion|failedAt|probedEntry|probedKey)\b)/,
+    // **刻意不收 `failedAt`**：它是个通用名（重试计时之类都可能用），留着会误伤
+    // 无关代码（Opus 复核指出的误报方向）；历史五份手写实现都带 `cachedVersion`，
+    // 靠它已足够识别。
+    pattern: /(?:\bPROBE_FAIL_TTL\b|\b(?:const|let|var)\s+(?:cachedVersion|probedEntry|probedKey)\b)/,
     useInstead: 'import { createCliVersionProbe } from "../cliVersionProbe"（缓存 / 失败 TTL / 入参作废 / 同键去重的唯一实现）',
   },
   {
     id: 'deny.local-transcript-caps',
-    roots: ['src/main/engine'],
+    // roots 含 `src/shared` 不是多余：唯一允许的声明地就在那里（`allowedFiles`），
+    // 把 shared 纳入扫描面这条豁免才**不是死配置**（Opus 复核指出：只扫 engine 时
+    // `allowedFiles` 永远匹配不到，成了误导性摆设）。两端渲染层同理纳入 ——
+    // 转录上限只该有 shared 一份，端内再声明一次就是「改一处漏一处」。
+    roots: ['src/main/engine', 'src/shared', 'src/renderer/src', 'mobile/src'],
     allowedFiles: ['src/shared/subagentTranscript.ts'],
     // 转录条目上限的**同值重声明**：claude / codex / KAP / opencode 四家都写过
     // `SUBAGENT_TRANSCRIPT_ARG_MAX = 2000` + `_OUTPUT_MAX = 4000`，值**完全相同**

@@ -21,6 +21,8 @@
  * > lucide 兜底。
  */
 
+import { extOf } from './fileIconTable';
+
 export interface BrandSpec {
   /** Simple Icons 单 path 的 d 属性（viewBox 恒为 0 0 24 24）。 */
   d: string;
@@ -196,12 +198,6 @@ export const BRAND_EXT_MAP: Record<string, BrandLogoKey> = {
   md: 'markdown',
   mdx: 'markdown',
   markdown: 'markdown',
-};
-
-/** 取文件名最后一个点后的部分（小写）。无扩展名返回空串。 */
-const extOf = (name: string): string => {
-  const i = name.lastIndexOf('.');
-  return i > 0 ? name.slice(i + 1).toLowerCase() : '';
 };
 
 /**

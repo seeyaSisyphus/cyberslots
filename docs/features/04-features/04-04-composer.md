@@ -72,4 +72,7 @@
 - **输入框草稿胶囊与正文穿插顺序保真与批量选区事务化对账（2026-09-17 引入，2026-09-18 完善，功能设计遗漏与架构收口，详见 [04-229-composer-ordered-draft-segments-and-batch-sel-reconcile.md](04-229-composer-ordered-draft-segments-and-batch-sel-reconcile.md)）**：引入 `ChipDraftSnapshot`（`{ text, segments }`）模型与 `chatStore.draftSegments` 会话字典；未发送草稿在跨会话切换（A ↔ B）往返时，按拓扑片段 1:1 完整保真正文与目录/文件/选区胶囊的穿插位置与原始空格，彻底告别旧版无序平铺打乱正文的缺陷；新选区批量补插挂载 `restoringDraft` 事务锁，屏蔽单颗插入中间 emit 事件触发的 DOM 剪枝对账，待整批节点挂载后按最终 DOM 结构单次闭环对账，彻底消除并发/连续补插时后续选区被中间态误删与替换后旧选区残留。
 - **Claude 自定义模型输入框触发胶囊紧凑化展示（2026-09-18，体验优化与空间层级收口，详见 §4.230）**：空间敏感位（`Composer` 底栏复合触发胶囊）统一开启 `short: true`，有网关自定义模型映射时仅展示纯自定义名（如 `deepseek-chat`，省略 `（Sonnet）` 别名后缀），释放横向宽度防挤压同一底栏的加号与发送按钮；弹出面板展开后主模型大字（`labelFor(activeId)`）、列表行（`labelFor(m)`）、即时搜索与子代理角色候选保持完整形态「`自定义名（别名短名）`」，达成输入区紧凑视口与选择区详尽信息的清晰层级分流。
 
+- **图片附件剪切改为「剪贴板写入成功后才清空附件」（2026-09-21 追加，功能设计遗漏修复，详见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)）**：`Composer.tsx` 剪切图片附件（cut）此前先清空本地图片附件再异步写入剪贴板，纯图片输入一旦写入失败就「图没了、剪贴板还是空的」；现改为**只在剪贴板写入成功后才清空附件**，顺带把写入失败兜底改为不吞异常、取位图路径 `.catch(() => null)` 不再抛穿。新增用例 `Composer.cutAttachments.test.tsx`（拖拽 FileTree 图片 → 全选剪切；「复制失败时附件留在原处」必须为真）。
+- **桌面端复制反馈统一到新 hook `src/renderer/src/hooks/useCopyFeedback.ts`（2026-09-21 追加，功能设计遗漏修复，护栏/纪律细节见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)，契约 202/203）**：hook 暴露 `copiedKey / isCopied / copy / copyRich / markCopied`；修复「局部 `const copyRich` 遮蔽同名 import 导致体内自调用无限递归 → 桌面『复制提问』点了完全无反应」，并让失败不再谎报成功、卸载时清理定时器、连点不被前一枚定时器掐掉反馈。相关用例：`MessageItem.copyQuestion.test.tsx` 5 例。
+
 > [← 返回总览](../index.md)

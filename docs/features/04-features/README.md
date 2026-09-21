@@ -1,4 +1,4 @@
-本章 247 个功能模块（编号至 4.254）已按模块拆分为独立文件：
+本章 248 个功能模块（编号至 4.259）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -249,3 +249,4 @@
 | 4.254 移动端自动任务选择对话二级高抽屉压制与 Segmented 严格同心圆角收口（契约 91 规范高抽屉 h-[88vh] 与 z-50 顶层遮罩 · 彻底消除背景弹窗露出顶线与平直角 · 卡片与 Header 双重 rounded-t-[20px] 保护 · Segmented 内外圆角严格几何同心） | [04-254-mobile-cron-session-picker-high-sheet-and-segmented-concentricity.md](04-254-mobile-cron-session-picker-high-sheet-and-segmented-concentricity.md) |
 | 4.257 引擎接入对齐体系：公共能力提取 · 逐面门禁 · `engine-onboard` skill（`toolCard.ts` 工具卡构造唯一实现 + 7 适配器迁移 · `@shared/virtualPath` 真源下沉收敛 4 份内联拷贝 · 30 面 × 7 引擎矩阵门禁「静默漏配 → 必须显式豁免」· 重复实现 denylist · 用户中止闩锁修复「中止后排队消息仍被自动派发」· kimi ACP 通道移除） | [04-257-engine-onboarding-parity-gate-and-capability-extraction.md](04-257-engine-onboarding-parity-gate-and-capability-extraction.md) |
 | 4.258 移动端「提交后迟滞布局」视口锚定与超长提问限高首帧定态（真实会话数据 + 触屏仿真逐帧差分定位「提交后高度回缩把视口钳到会话末尾」· 限高三态初值即终态 + 量测移入 layoutEffect · 限高态总高恒定 220=194+26 · `SessionPage` 视口坐标锚点 + RO 离底钉回兜底 · 桌面 `MessageItem` 同构 · 契约 201） | [04-258-mobile-late-layout-anchor-and-question-clamp.md](04-258-mobile-late-layout-anchor-and-question-clamp.md) |
+| 4.259 工程护栏体系化：公共件收口 · 协议 parity 门禁扩展 · i18n/替身/活计数三新门禁 · 测试「能红」纪律（契约 202~208）（`@shared/dates` / `@shared/messageFold` 唯一真源与 `fileBrandLogos`→`fileIconTable` 归并 · `handleIpc` + `summarizeIpcArgs` IPC 统一包装与安全摘要（路径原样/正文只记长度/密钥不落正文/循环引用不栈溢出）· R3 `Remote` 前缀配对 + 第二条链路 `@shared/types.ts ⇄ mobile/src/rpc/protocol.ts` + allowlist `pair` 作用域 + `--parity` 覆盖面自陈，字段级比对 70 → 105 · 新增 `scripts/ui-guard.mjs` 原生 `title=` 棘轮（基线由带日期的历史表推导，只降不升）· 新增 `test/i18nParity.test.ts` 双端 + 端内占位符双向一致 · 共享替身 `test/rpcClientMock.ts` 清掉 38 份手抄 mock 并配公开面 parity · `test/skillDocCounts.test.ts` 活计数对账与并发归因提示 · 复制反馈 hook / Composer 剪切不丢图 / 移动端回前台三通道） | [04-259-reuse-parity-gates-and-test-discipline.md](04-259-reuse-parity-gates-and-test-discipline.md) |

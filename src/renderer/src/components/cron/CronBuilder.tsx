@@ -8,7 +8,7 @@
  *
  * 受控组件：crons 为外部真源（存于 CronTask.crons，旧任务回落 cron），
  * 本组件把用户操作实时转成 5 段 cron 列表经 onChange 回写。
- * 解析/序列化/摘要纯函数见 ./cronFmt。
+ * 解析/序列化/摘要纯函数见 @shared/cronFmt（双端共用真源）。
  */
 
 import { useMemo, useState } from 'react';
@@ -26,7 +26,8 @@ import {
   sortUniqTimes,
   validateCronExpr,
   type ScheduleBuilderState,
-} from './cronFmt';
+} from '@shared/cronFmt';
+import { WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from '@shared/dates';
 
 const PRESET_KEYS: Array<{ id: ScheduleBuilderState['preset']; key: MsgKey }> = [
   { id: 'daily', key: 'cronPresetDaily' },
@@ -36,9 +37,6 @@ const PRESET_KEYS: Array<{ id: ScheduleBuilderState['preset']; key: MsgKey }> = 
   { id: 'hourly', key: 'cronPresetHourly' },
   { id: 'interval', key: 'cronPresetInterval' },
 ];
-
-const WD_ZH = ['日', '一', '二', '三', '四', '五', '六'];
-const WD_EN = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
 function NumberInput({
   value,
@@ -180,7 +178,7 @@ export function CronBuilder({
                       {[0, 1, 2, 3, 4, 5, 6].map((d) => {
                         const on = state.weekdays.includes(d);
                         return (
-                          <Tip content={lang === 'zh' ? '周' + WD_ZH[d] : WD_EN[d]}>
+                          <Tip content={lang === 'zh' ? '周' + WEEKDAY_ZH_SHORT[d] : WEEKDAY_EN_SHORT[d]}>
                             <button
                               key={d}
                               onClick={() => toggleWeekday(d)}
@@ -188,7 +186,7 @@ export function CronBuilder({
                                 on ? 'bg-accent font-medium text-white' : 'bg-bg-hover text-ink-soft hover:text-ink'
                               }`}
                             >
-                              {lang === 'zh' ? WD_ZH[d] : WD_EN[d]}
+                              {lang === 'zh' ? WEEKDAY_ZH_SHORT[d] : WEEKDAY_EN_SHORT[d]}
                             </button>
                           </Tip>
                         );

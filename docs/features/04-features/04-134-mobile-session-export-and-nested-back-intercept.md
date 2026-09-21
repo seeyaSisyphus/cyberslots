@@ -91,3 +91,12 @@
 4. **编译与类型检查**：
    - 移动端 TypeScript 检查：`npx tsc --noEmit -p mobile/tsconfig.json`（零错误零警告）；
    - 双端全量类型检查：`npm run typecheck`（Node + Web 双配置 + 197 个 hooks-guard 文件 100% 通过）。
+
+---
+
+## 六、复制按钮反馈统一（2026-09-21 追加，详见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)）
+
+- **`ExportSheet.tsx` 接入共享 hook**：删掉本地 `setCopied` + 裸 `setTimeout` + 手写 `haptics.impact`，改接共享 hook `mobile/src/hooks/useCopyFeedback.ts`：`const { isCopied, copy: copyText } = useCopyFeedback(2000)`；按钮文案 `copied ? t('copiedShort') : t('exportCopy')`，失败走 `showToast(t('failed'))`；
+- **hook 语义**：`copiedKey / isCopied(key?) / copy(text, key?) / markCopied(key?)`；成功才进反馈态并触发 `haptics.notification('success')`，失败只 `notification('error')`、**不进入反馈态、不谎报成功**；**单槽语义**（换键即接棒，不是多路独立计时）；卸载 `useEffect` 清理定时器（此前裸 `setTimeout` 不清理，且失败也显示「已复制」）；
+- **新增用例**：`mobile/src/hooks/useCopyFeedback.test.tsx` 5 例（成功 / 失败 / 无剪贴板 / 单槽接棒 / 挂起定时器数判卸载清理）；
+- **同批治理**：`mobile/src/pages/SettingsPage.tsx` 的传输码复制也改走同一 hook（失败抛 `new Error('clipboard unavailable')` 走 toast），并删掉本地 `pad` 改 `import { two } from '@shared/dates'`。

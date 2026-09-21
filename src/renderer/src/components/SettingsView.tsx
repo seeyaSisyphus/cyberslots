@@ -22,6 +22,7 @@ import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, transla
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
+import { hourLabel } from '@shared/dates';
 import { effortLabel, fmtBytes, fmtCtxWindow } from '@shared/format';
 import { useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
@@ -37,6 +38,7 @@ import { WebBrowserSection } from './SettingsWebBrowser';
 import { RemoteSection } from './SettingsRemote';
 import { VoiceSection } from './SettingsVoice';
 import FadeScroll from './FadeScroll';
+import { IconButton } from './IconButton';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
@@ -1368,11 +1370,6 @@ const OFFPEAK_WINDOWS_PRESET = [
   { start: '4', end: '6' },
 ];
 
-/** UTC 小时显示：8 → `08:00`、8.5 → `08:30`。 */
-function fmtHour(h: number): string {
-  const hh = Math.floor(h) % 24;
-  return `${String(hh).padStart(2, '0')}:${h % 1 ? '30' : '00'}`;
-}
 
 /** 费率条目原币：缺省 = usd（兼容旧数据）。 */
 function pricingCurrencyOf(e: { currency?: PricingCurrency }): PricingCurrency {
@@ -1393,7 +1390,7 @@ function offpeakTimezoneOf(e: { offpeak?: { timezone?: OffpeakTimezone } }): Off
 function fmtPricingWindows(windows: readonly OffpeakWindow[], timezone: OffpeakTimezone): string {
   return windows.map((w) => {
     const d = windowToDisplay(w, timezone);
-    return `${fmtHour(d.start)}–${fmtHour(d.end)}`;
+    return `${hourLabel(d.start)}–${hourLabel(d.end)}`;
   }).join('  ');
 }
 
@@ -2279,13 +2276,14 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
               <option value="deny">{t('fsGuardEffectDeny')}</option>
               <option value="approve">{t('fsGuardEffectApprove')}</option>
             </select>
-            <button
-              title={t('remove')}
+            <IconButton
+              bare
+              label={t('remove')}
               onClick={() => persist(draft.filter((x) => x.id !== r.id))}
               className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
               <X size={13} />
-            </button>
+            </IconButton>
           </div>
         ))}
         <button
@@ -3028,9 +3026,10 @@ function EnginePane({ engine }: { engine: EngineId }): JSX.Element {
       <div className="flex items-start gap-2 rounded-xl border border-line bg-bg-panel px-4 py-3">
         <FileLock2 size={15} className="mt-0.5 shrink-0 text-ink-faint" />
         <p className="text-[12px] leading-5 text-ink-faint">{t('modelsReadonlyHint')}</p>
-        <button title={t('cfgReload')} onClick={() => reload(true)} disabled={reloadBusy} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:hover:bg-transparent">
+        <IconButton bare
+        label={t('cfgReload')} onClick={() => reload(true)} disabled={reloadBusy} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-default disabled:hover:bg-transparent">
           {reloadBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
-        </button>
+        </IconButton>
       </div>
 
       {/* 本程序侧每引擎新会话默认（模型/思考深度）— antigravity 分支已提前返回，
@@ -3771,13 +3770,14 @@ function AntigravityAccountsCard(): JSX.Element {
         {snap && (
           <span className="rounded-md bg-bg-panel px-1.5 text-[10px] text-ink-faint">{t('agyImportedCount', { n: snap.accounts.length })}</span>
         )}
-        <button
-          title={t('quotaRefresh')}
+        <IconButton
+          bare
+          label={t('quotaRefresh')}
           onClick={() => loadQuota(true)}
           className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           {quotaBusy ? <BrandSpinner size={13} color="var(--accent)" /> : <RefreshCw size={13} />}
-        </button>
+        </IconButton>
       </div>
       <div className="mb-3 text-[11px] leading-5 text-ink-faint">
         {t('agyPoolHint')}
@@ -3841,13 +3841,14 @@ function AntigravityAccountsCard(): JSX.Element {
               >
                 <span className="min-w-0 flex-1 truncate text-[12px]">{label}</span>
                 {isDefault && <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">{t('defaultBadge')}</span>}
-                <button
+                <IconButton
                   onClick={() => toggleAgyHidden(slug)}
-                  title={off ? t('showWord') : t('hideWord')}
+                  bare
+                  label={off ? t('showWord') : t('hideWord')}
                   className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   {off ? <EyeOff size={13} /> : <Eye size={13} />}
-                </button>
+                </IconButton>
               </div>
             );
           })}
@@ -3942,23 +3943,25 @@ function AntigravityAccountsCard(): JSX.Element {
                       {isActive ? (
                         <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">{t('agyCurrent')}</span>
                       ) : (
-                        <button
-                          title={t('agySwitchToTitle')}
+                        <IconButton
+                          bare
+                          label={t('agySwitchToTitle')}
                           onClick={() => switchTo(a.id)}
                           disabled={!!switchingId || busyAgy > 0}
                           className="flex shrink-0 items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[10px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
                         >
                           {switching && <BrandSpinner size={10} />}
                           {t('agySwitchBtn')}
-                        </button>
+                        </IconButton>
                       )}
-                      <button
-                        title={t('agyRemoveTitle')}
+                      <IconButton
+                        bare
+                        label={t('agyRemoveTitle')}
                         onClick={() => remove(a.id)}
                         className="shrink-0 rounded-md p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-err"
                       >
                         <X size={12} />
-                      </button>
+                      </IconButton>
                     </div>
                     <div className="flex-1 rounded-lg bg-bg-panel px-2.5 py-2">
                       {q && q.ok && q.groups.length > 0 ? (
@@ -4015,14 +4018,15 @@ function AntigravityAccountsCard(): JSX.Element {
               >
                 <Plus size={13} /> {t('agyImportBtn')}
               </button>
-              <button
-                title={t('agyImportFileTitle')}
+              <IconButton
+                bare
+                label={t('agyImportFileTitle')}
                 onClick={importFromFile}
                 disabled={fileBusy}
                 className="flex items-center gap-1 rounded-lg border border-line px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover disabled:opacity-50"
               >
                 {fileBusy ? <BrandSpinner size={13} /> : <Upload size={13} />} {t('agyImportFileBtn')}
-              </button>
+              </IconButton>
             </div>
           ) : (
             <div className="rounded-lg border border-line px-3 py-2.5">
@@ -4146,13 +4150,14 @@ function CompatAuditCard({ engine }: { engine?: EngineId }): JSX.Element {
       )}
       {/* 日志文件只在首条记账后才存在 — 无条目时不给定位按钮。 */}
       {audit && hasIssues && (
-        <button
+        <IconButton
           onClick={() => void window.cyberslots.openIn('explorer', audit.logFile)}
           className="rounded-lg border border-line px-2.5 py-1 text-[11px] text-ink-soft transition hover:bg-bg-hover"
-          title={audit.logFile}
+          bare
+          label={audit.logFile}
         >
           {t('auditOpenLog')}
-        </button>
+        </IconButton>
       )}
     </div>
   );

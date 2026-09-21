@@ -10,6 +10,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import { repairStrayFence } from '@shared/mdFence';
+import { orbitStarPath } from '@shared/starGlyphs';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
@@ -60,7 +61,8 @@ import { useChatStore } from '../store/chatStore';
 import { translate } from '../i18n';
 import { bgNoticeRender, bgNoticeSeparator } from '@shared/bgNotice';
 import { MOTION_PANE, resolveMotionMs } from '../lib/motionTokens';
-import { ATTACHMENT_IMAGE_RE, dataUrlToBlob, escapeAttr, splitChipMarkers } from '../chipMarkers';
+import { ATTACHMENT_IMAGE_RE, escapeAttr, splitChipMarkers } from '../chipMarkers';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { escapeHtml } from '@shared/text';
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, selectionLineCount } from '../selections';
 import type { ChatSelection } from '@shared/types';
@@ -584,7 +586,9 @@ export async function buildQuestionCopyHtml(
   const images = (attachments ?? []).filter((p) => ATTACHMENT_IMAGE_RE.test(p));
   const imgTags: string[] = [];
   for (const p of images) {
-    const dataUrl = await window.cyberslots.attachmentDataUrl(p);
+    // 取位图失败（附件在 attach 后被删、IPC 抖动）不该让整条复制流产：
+    // 丢这一张内嵌图即可，胶囊 / 选区快照 / 正文的 HTML 表示照常产出。
+    const dataUrl = await window.cyberslots.attachmentDataUrl(p).catch(() => null);
     if (dataUrl) imgTags.push(`<img data-copy-img="1" src="${dataUrl}" alt="">`);
   }
   const parts = splitChipMarkers(text, attachments, selections, t);
@@ -694,7 +698,8 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
     // 归档后立即收起已打开的回退确认框（双保险；入口本身已隐藏）。
     if (archived) setUndoOpen(false);
   }, [archived]);
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
+  const { isCopied, copyRich } = useCopyFeedback();
   // 超长提问折叠（codex 同款）：默认限高约 10 行，确实溢出才显展开/收起。
   // 三态：unknown = 尚未实测（按「会溢出」限高渲染，且不显展开钮）。初值必须就是
   // 限高态：若先按全文撑开、等 effect 再收口，这条长提问被前插进 DOM 的那一帧会先
@@ -742,27 +747,19 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       // 剪贴板一次写入多表示：text/plain = 序列化正文（外部应用兼容）；
       // text/html = 应用内可还原容器（图片内嵌 + 胶囊 + 选区快照）；
       // 单图时再附原生位图表示，外部应用（微信/Word 等）可直接粘出图片。
+      // 富路径失败由 copyRich 内部退回纯文本。
       const html = await buildQuestionCopyHtml(msg.text, msg.attachments, msg.selections, t);
-      const item: Record<string, Blob> = {
-        'text/plain': new Blob([msg.text], { type: 'text/plain' }),
-        'text/html': new Blob([html], { type: 'text/html' }),
-      };
-      if (images.length === 1) {
-        const dataUrl = await window.cyberslots.attachmentDataUrl(images[0]!);
-        if (dataUrl) {
-          const mime = dataUrl.slice(5, dataUrl.indexOf(';'));
-          item[mime] = dataUrlToBlob(dataUrl);
-        }
-      }
-      await navigator.clipboard.write([new ClipboardItem(item)]);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
+      // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
+      // 兜住它，让 text/plain + text/html 照常写进去。
+      const imageDataUrl =
+        images.length === 1
+          ? ((await window.cyberslots.attachmentDataUrl(images[0]!).catch(() => null)) ?? undefined)
+          : undefined;
+      await copyRich({ text: msg.text, html, imageDataUrl: imageDataUrl || undefined });
     })().catch(() => {
-      // 剪贴板写入失败兜底：退回纯文本复制，不阻塞用户。
-      void navigator.clipboard.writeText(msg.text).then(() => {
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      });
+      // 最后一道网：前置步骤（如上一步的 buildQuestionCopyHtml）抛了也不能静默 ——
+      // 退回纯文本复制并照常给反馈（旧实现的 .catch 覆盖到这里）。
+      void copyRich({ text: msg.text });
     });
   };
 
@@ -771,7 +768,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       <div className="max-w-[80%]">
         {/* bg-hover 而非 bg-active：气泡文字与底色对比高一档；探针证实二者同为
             LCD 渲染路径，用户实拍「气泡提问不清晰」是对比度问题而非文字栅格化模糊。 */}
-        <div className="whitespace-pre-wrap rounded-[20px] bg-bg-hover px-4 py-2.5 text-body [overflow-wrap:anywhere]">
+        <div className="whitespace-pre-wrap rounded-sheet bg-bg-hover px-4 py-2.5 text-body [overflow-wrap:anywhere]">
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
           {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
@@ -817,12 +814,12 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       {/* 操作行常驻占位在气泡下方（hover 才显现，避免悬浮时布局跳动）：
           纯图标 + title 悬浮提示 — 复制提问 / 回退到此处。 */}
       <div className="mt-0.5 flex items-center gap-0.5 opacity-0 transition group-hover/user:opacity-100">
-        <Tip content={copied ? t('copied') : t('copyQuestion')}>
+        <Tip content={isCopied() ? t('copied') : t('copyQuestion')}>
         <button
           onClick={copyQuestion}
           className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
-          {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
+          {isCopied() ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
         </button>
         </Tip>
         {canUndo && (
@@ -888,8 +885,8 @@ function TurnStats({
   const kimiModels = useChatStore((s) => s.kimiModels);
   const claudeLabels = useChatStore((s) => s.claudeModelLabels);
   const lang = useChatStore((s) => s.settings?.language ?? 'zh');
-  const [copied, setCopied] = useState(false);
-  const [conclusionCopied, setConclusionCopied] = useState(false);
+  // 两个独立反馈态（正文 / 结论）用 key 区分，不再各声明一个 useState。
+  const { isCopied, copy: copyText } = useCopyFeedback();
   const [infoOpen, setInfoOpen] = useState(false);
   const u = msg.usage;
   // omp/antigravity 透传 API 原始语义：inputTokens 不含缓存命中，
@@ -963,18 +960,12 @@ function TurnStats({
       .map((m) => (m as Extract<UnifiedMessage, { kind: 'text' }>).text)
       .join('\n\n');
     if (!text) return;
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    void copyText(text, 'answer');
   };
 
   const copyConclusion = (): void => {
     if (!conclusionText) return;
-    void navigator.clipboard.writeText(conclusionText).then(() => {
-      setConclusionCopied(true);
-      setTimeout(() => setConclusionCopied(false), 1500);
-    });
+    void copyText(conclusionText, 'conclusion');
   };
 
   return (
@@ -983,22 +974,22 @@ function TurnStats({
     >
       {/* 只复制最终结论 — 行首常驻图标（有结论时显示），与统计文字同一中线 */}
       {conclusionText && (
-        <Tip content={conclusionCopied ? t('copied') : t('copyConclusion')}>
+        <Tip content={isCopied('conclusion') ? t('copied') : t('copyConclusion')}>
         <button
           onClick={copyConclusion}
           className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
         >
-          {conclusionCopied ? <Check size={10} className="text-ok" /> : <ClipboardCheck size={10} />}
+          {isCopied('conclusion') ? <Check size={10} className="text-ok" /> : <ClipboardCheck size={10} />}
         </button>
         </Tip>
       )}
       {/* 复制本回合完整回答 — 行首常驻图标，与统计文字同一中线 */}
-      <Tip content={copied ? t('copied') : t('copyAnswer')}>
+      <Tip content={isCopied('answer') ? t('copied') : t('copyAnswer')}>
       <button
         onClick={copyAnswer}
         className="flex items-center rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
       >
-        {copied ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
+        {isCopied('answer') ? <Check size={10} className="text-ok" /> : <Copy size={10} />}
       </button>
       </Tip>
       {/* 回答信息 — 复制图标右侧，鼠标悬浮弹出小卡：完成时间 / 引擎 / 模型 / 思考深度 */}
@@ -1085,7 +1076,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
     Object.values(s.races).some((g) => Object.values(g.sessions).includes(sessionId)),
   );
   const [modalOpen, setModalOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const { isCopied, copy: copyText } = useCopyFeedback();
 
   const title = extractPlanTitle(msg.text) ?? t('planCardTitle');
   // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被当成
@@ -1093,10 +1084,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   const planText = repairStrayFence(msg.text);
 
   const copy = (): void => {
-    void navigator.clipboard.writeText(msg.text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    void copyText(msg.text);
   };
 
   const implement = (): void => {
@@ -1183,12 +1171,12 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
                 <Download size={13} />
               </button>
               </Tip>
-              <Tip content={copied ? t('copied') : t('planCopy')}>
+              <Tip content={isCopied() ? t('copied') : t('planCopy')}>
               <button
                 onClick={copy}
                 className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
               >
-                {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
+                {isCopied() ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
               </button>
               </Tip>
               <Tip content={t('planOpen')}>
@@ -1230,7 +1218,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         <ColumnOverlay z="z-50" className="flex items-center justify-center bg-black/40" onClick={() => setModalOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
-            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+            className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl"
           >
             <div className="mb-3 flex items-center justify-between">
               <span className="flex min-w-0 items-center gap-2 text-sm font-semibold">
@@ -1622,10 +1610,7 @@ export function ToolLine({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_c
 }
 
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
-function starPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
+// 轨道小星 path 已下沉 @shared/starGlyphs（与桌面/手机 PlanetOrbit 同一份）。
 
 /** 子代理（task）进度卡 — 运行中左侧金色星环公转绕转，展开看尾部输出/过程流；
  *  完成后显示 yield 摘要，去 Delegating/Done/免审批。 */
@@ -1696,21 +1681,21 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
                   <path
                     className="brand-sparkle"
                     style={{ animationDelay: '0s' }}
-                    d={starPath(16, 2, 2.6)}
+                    d={orbitStarPath(16, 2, 2.6)}
                     fill="var(--brand-star)"
                   />
                   {/* 次星芒 (4点) */}
                   <path
                     className="brand-sparkle"
                     style={{ animationDelay: '-0.8s' }}
-                    d={starPath(28.12, 23, 2.0)}
+                    d={orbitStarPath(28.12, 23, 2.0)}
                     fill="var(--brand-star)"
                   />
                   {/* 伴星芒 (8点) */}
                   <path
                     className="brand-sparkle"
                     style={{ animationDelay: '-0.4s' }}
-                    d={starPath(3.88, 23, 1.6)}
+                    d={orbitStarPath(3.88, 23, 1.6)}
                     fill="var(--brand-star)"
                   />
                 </g>
@@ -1870,7 +1855,6 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
     </div>
   );
 }
-
 
 /** Claude Code Workflow / 动态工作流聚合卡：
  *  一次 Workflow 工具调用下的大量子代理按 phase 分组展示，不再拆成几十张 TaskCard。 */

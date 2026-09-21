@@ -4,6 +4,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode }
 import { ArrowDown, ArrowUp, RotateCw, X } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
+import { two } from '@shared/dates';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
@@ -25,6 +26,7 @@ import { useThemeStore, type MobileThemeMode } from '../theme';
 import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
 import type { ContextFallbackRule, EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
+import { copyText } from '../services/clipboard';
 
 function encodeBase64Url(json: string): string {
   return btoa(unescape(encodeURIComponent(json))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -33,13 +35,12 @@ function formatBuildTime(raw: string): string {
   if (!raw) return '';
   const d = new Date(raw);
   if (isNaN(d.getTime())) return raw;
-  const pad = (n: number): string => String(n).padStart(2, '0');
   const y = d.getFullYear();
-  const m = pad(d.getMonth() + 1);
-  const date = pad(d.getDate());
-  const h = pad(d.getHours());
-  const min = pad(d.getMinutes());
-  const s = pad(d.getSeconds());
+  const m = two(d.getMonth() + 1);
+  const date = two(d.getDate());
+  const h = two(d.getHours());
+  const min = two(d.getMinutes());
+  const s = two(d.getSeconds());
   return `${y}-${m}-${date} ${h}:${min}:${s}`;
 }
 
@@ -495,7 +496,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     try {
       const r = await client.call<{ ticket: string; expiresAt: number }>('device.createTransfer', {}, 20_000);
       const code = `cyberslots-transfer:v1:${encodeBase64Url(JSON.stringify({ v: 1, relay: relayUrl, ...(relayCandidates.length ? { relays: relayCandidates } : {}), hostId, ticket: r.ticket, expiresAt: r.expiresAt }))}`;
-      await navigator.clipboard.writeText(code);
+      if (!(await copyText(code))) throw new Error('clipboard unavailable');
       showToast(t('copied'));
     } catch {
       showToast(t('failed'));

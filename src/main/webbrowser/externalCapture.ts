@@ -287,6 +287,12 @@ export async function captureExternalWindow(id: string): Promise<WebExternalCapt
   return captureViaPrintWindow(id);
 }
 
+/**
+ * 注意：这两个通道**刻意**不用 `handleIpc` 包装。`handleIpc` 的口径是
+ * 「记日志后原样回抛」，而截图/枚举失败是可降级的（返回 [] / null 让 UI 自己
+ * 兜），不该把异常抛进渲染层。两者各自 try/catch 并带精确 scope（web.ext）落日志，
+ * 已满足「失败可定位」的契约，套上 handleIpc 只是多一层永不触发的 catch。
+ */
 export function registerExternalCaptureIpc(): void {
   ipcMain.handle(IPC.webExternalList, async () => {
     try {

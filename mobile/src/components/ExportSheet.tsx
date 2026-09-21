@@ -16,6 +16,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT, useI18nStore, translate } from '../i18n';
 import { haptics } from '../services/haptics';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { Sheet } from './Sheet';
@@ -103,7 +104,10 @@ export function ExportSheet({
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [previewOpen, setPreviewOpen] = useState(false);
-  const [copied, setCopied] = useState(false);
+  // 反馈态与触觉反馈走唯一实现：此前是本地 setCopied + 裸 setTimeout，抽屉在 2s 内
+  // 关闭就是卸载后 setState（React 18 静默，但正是本 hook 要消灭的那类定时器泄漏）。
+  const { isCopied, copy: copyText } = useCopyFeedback(2000);
+  const copied = isCopied();
 
   // 关闭处理：同步收起内部二级浮层
   const handleClose = useCallback(() => {
@@ -174,15 +178,8 @@ export function ExportSheet({
   // 复制全文
   const handleCopy = async (): Promise<void> => {
     if (!exportData?.content) return;
-    haptics.impact('light');
-    try {
-      await navigator.clipboard.writeText(exportData.content);
-      setCopied(true);
-      showToast(t('exportCopySuccess'));
-      setTimeout(() => setCopied(false), 2000);
-    } catch {
-      showToast(t('failed'));
-    }
+    if (await copyText(exportData.content)) showToast(t('exportCopySuccess'));
+    else showToast(t('failed'));
   };
 
   // 保存到手机本地（原生选择器 / Web Share / 下载）
@@ -551,7 +548,7 @@ export function ExportSheet({
                   className="absolute right-2.5 top-2.5 flex items-center gap-1 rounded-lg bg-bg px-2 py-1 text-[10.5px] font-medium text-ink-soft shadow-sm transition active:scale-95 active:text-accent"
                 >
                   {copied ? <Check size={11} className="text-accent" /> : <Copy size={11} />}
-                  <span>{copied ? (isZh ? '已复制' : 'Copied') : t('exportCopy')}</span>
+                  <span>{copied ? t('copiedShort') : t('exportCopy')}</span>
                 </button>
                 <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[10.5px] leading-relaxed text-ink-soft scroll-quiet">
                   {loading ? (

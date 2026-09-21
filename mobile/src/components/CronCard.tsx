@@ -89,7 +89,19 @@ export function CronCard({ task }: { task: RemoteCronTask }): JSX.Element {
       </p>
       {(task.lastRunAt || task.lastResult) && (
         <div className="mt-1 text-[11px]" style={{ color: task.lastResult === 'error' ? 'var(--err)' : 'var(--ink-faint)' }}>
-          {isZh ? '上次' : 'Last'}{task.lastRunAt ? ` ${relative(task.lastRunAt)}` : ''} {task.lastResult === 'ok' ? '✓' : task.lastResult === 'error' ? '✗' : ''}
+          {/* 文案走 i18n 真源（此前是内联 `isZh ? '上次' : 'Last'`）；✓/✗ 字形在部分
+              手机字体里缺字形，禁用 Unicode 字符当图标，状态一律用文字。
+              时间与状态**各判各的**（不是二选一）：跑过的任务两者都在，写成
+              `lastRunAt ? 时间 : 状态` 会把常态下成功/失败的文字整个吃掉，
+              只留一行时间 —— 与 CronSheet / 桌面 ScheduledView 的口径不一致。
+              无终态（入库即排队的旧数据）不留悬空「 · 」。 */}
+          {task.lastRunAt && t('cronLastRun', { time: relative(task.lastRunAt) })}
+          {task.lastResult && (
+            <>
+              {task.lastRunAt && ' · '}
+              {task.lastResult === 'ok' ? t('cronOk') : t('cronFail')}
+            </>
+          )}
         </div>
       )}
     </div>

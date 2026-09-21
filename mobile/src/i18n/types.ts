@@ -277,7 +277,11 @@ export interface MobileTranslations {
   subagentAutoApproved: string;
   toolCalls: string;
   copyMessage: string;
+  copyAnswer: string;
+  copyConclusion: string;
+  answerInfo: string;
   copied: string;
+  copiedShort: string;
   copyFailed: string;
   loadOlderMessages: string;
   loadingOlder: string;
@@ -617,6 +621,8 @@ export interface MobileTranslations {
   cronDeleteRunningMsg: string;
   cronRuns: string;
   cronLastRun: string;
+  cronOk: string;
+  cronFail: string;
   cronNextRun: string;
   // Cron 多目标批量任务（执行目标 / 运行台账）
   cronFieldTargets: string;

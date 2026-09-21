@@ -62,7 +62,8 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import SelectionViewerModal from './SelectionViewerModal';
-import { dataUrlToBlob, escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
+import { escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
+import { copyRich, copyText } from '../lib/clipboard';
 import { RaceHorse } from './RaceHorse';
 import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/RaceStatusPill';
 import ChipInput, { type ChipInputHandle } from './ChipInput';
@@ -1052,34 +1053,37 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     e.preventDefault();
     // 只带当前输入框里活着的选区快照（跨会话粘贴回注册，胶囊可点可发送）。
     const sels = selids.length ? selections.filter((s) => selids.includes(s.id)) : [];
-    if (cut) {
-      for (const img of images) if (img.preview) URL.revokeObjectURL(img.preview);
-      setAttachments((prev) => prev.filter((a) => !a.isImage));
-    }
     void (async () => {
       // text/plain = 序列化正文（外部应用兼容）；text/html = 应用内可还原容器；
       // 单图再附原生位图，外部应用（微信/Word 等）可直接粘出图片。
+      // 富路径失败由 copyRich 内部退回纯文本（剪贴板不可用时也不会同步抛）。
       const imgDataUrls: string[] = [];
       for (const img of images) {
-        const dataUrl = await window.cyberslots.attachmentDataUrl(img.path);
+        // 取位图失败（附件在 attach 后被删、IPC 抖动）不该拖垮整条复制：
+        // 兜住它，让 text/plain + text/html 照常写进去。
+        const dataUrl = await window.cyberslots.attachmentDataUrl(img.path).catch(() => null);
         if (dataUrl) imgDataUrls.push(dataUrl);
       }
       const imgTags = imgDataUrls.map((d) => `<img data-copy-img="1" src="${d}" alt="">`);
       const selsAttr = sels.length ? ` data-sels="${escapeAttr(JSON.stringify(sels))}"` : '';
       const container = `<div data-cyberslots-copy="1"${selsAttr}>${imgTags.join('')}${html}</div>`;
-      const item: Record<string, Blob> = {
-        'text/plain': new Blob([text], { type: 'text/plain' }),
-        'text/html': new Blob([container], { type: 'text/html' }),
-      };
-      if (imgDataUrls.length === 1) {
-        const dataUrl = imgDataUrls[0]!;
-        const mime = dataUrl.slice(5, dataUrl.indexOf(';'));
-        item[mime] = dataUrlToBlob(dataUrl);
+      const ok = await copyRich({
+        text,
+        html: container,
+        imageDataUrl: imgDataUrls.length === 1 ? imgDataUrls[0] : undefined,
+      });
+      if (cut && ok) {
+        // 剪切只在**复制真的落地后**才生效。此前是先清附件再复制，而兜底那句
+        // `copyText('')` 在空串守卫下返回 false —— 纯图片输入（text 为空，见入口
+        // 判据）一旦富路径失败，就真的变成「图没了、剪贴板也空」，注释声称防住的
+        // 正是这一条。失败时保留附件 = 与编辑器里「剪切失败内容不动」一致。
+        for (const img of images) if (img.preview) URL.revokeObjectURL(img.preview);
+        setAttachments((prev) => prev.filter((a) => !a.isImage));
       }
-      await navigator.clipboard.write([new ClipboardItem(item)]);
     })().catch(() => {
-      // 剪贴板写入失败兜底：退回纯文本复制，不阻塞用户。
-      void navigator.clipboard.writeText(text);
+      // 前置步骤抛了也不能静默：退回纯文本复制。cut 尚未生效（附件仍在原处），
+      // 不存在静默丢失。
+      void copyText(text);
     });
   };
 
@@ -1127,7 +1131,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
             e.preventDefault();
             e.dataTransfer.dropEffect = archived ? 'none' : 'copy';
           }}
-          className="relative rounded-[24px] border border-line/70 bg-bg-input shadow-sm"
+          className="relative rounded-modal border border-line/70 bg-bg-input shadow-sm"
         >
           {/* @ 文件补全 — 与斜线菜单同位（仅工作区会话触发）*/}
           {atOpen && (
@@ -2098,7 +2102,6 @@ export function ModelPicker({
     return out;
   }, [isOpencode, ocCatalog, available]);
 
-
   const [open, setOpen] = useState(false);
   const [cardView, setCardView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [expandedSlug, setExpandedSlug] = useState<string | null>(null);
@@ -2562,7 +2565,6 @@ export function ModelPicker({
                       </>
                     );
                   }
-
 
                   const filteredAvailable = available.filter(matches);
                   if (filteredAvailable.length === 0) {
@@ -3184,7 +3186,7 @@ function CtxFullDialog({
   useEscClose(true, onClose);
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-[24px] border border-line bg-bg p-5 shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <CircleAlert size={16} className="text-err" />
           {t('ctxFullTitle')}
@@ -3385,7 +3387,7 @@ function GoalDeleteDialog({
 
   return (
     <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-[24px] border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+      <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Target size={15} className="text-accent" />
           {t('goalDeleteTitle')}
@@ -3765,7 +3767,7 @@ function ExpandDialog({
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
-      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>
           <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">

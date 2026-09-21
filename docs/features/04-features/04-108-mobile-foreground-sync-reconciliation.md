@@ -191,4 +191,13 @@ CSS 动画严格遵循 AGENTS 规范，仅针对 `opacity` 与 `transform` 两�
 
 ---
 
+## 7. 回前台三通道补齐与共享 hook 下沉（2026-09-21 追加，详见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)）
+
+- **判据（功能设计遗漏收口）**：`SessionPage` 只接 `visibilitychange` / `pageshow`，漏了 `online`；`HomePage` / `WorkspaceFilesSheet` 只接 `visibilitychange`，于是**飞行模式 / 网络恢复后列表停在旧数据**，要手动下拉才对齐；
+- **落地**：新增共享 hook `mobile/src/hooks/useForeground.ts` —— `subscribeForeground(cb): () => void` 三通道订阅（`visibilitychange` 仅在 `visible` 时触发 / `pageshow` / `online`），`useForeground(onVisible, { onHidden, enabled })`；`onHidden` **无条件挂监听**（避免首渲染没传 `onHidden` 就永远补不上）；
+- **新增用例**：`mobile/src/hooks/useForeground.test.tsx` 7 例 —— 按通道逐条覆盖 + `enabled: false` 不触发 + `onHidden` 迟到仍生效 + 解绑彻底；
+- **口径说明**：本轮覆盖为单测（含 `vi.getTimerCount()` 判卸载清理等），**真机回前台行为仍待实测**，不声称已真机验证。
+
+---
+
 > [← 返回总览](../index.md)
