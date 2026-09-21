@@ -58,7 +58,16 @@ export function useStickToBottom<T>(items: readonly T[], resetKey: unknown) {
     const content = contentRef.current;
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottom.current) el.scrollTop = el.scrollHeight;
+      if (stickToBottom.current) {
+        el.scrollTop = el.scrollHeight;
+      } else if (el.scrollHeight - el.clientHeight <= 0) {
+        // 内容不满一屏（清空 / 切换范围后历史短于视口 / 折叠收起后收缩）：离底态
+        // 失去意义 —— 置 scrollTop 不产生滚动事件、atBottom 永无机会纠正，一键贴底
+        // 钮会悬在无可滚动的列表上且点了没反应。本分支此前只在 ChatView 私有实现里
+        // 有，BrowserPanel / ComputerPanel 复用本 hook 时复现了该缺陷（2026-09-20 补）。
+        stickToBottom.current = true;
+        setAtBottom(true);
+      }
     });
     ro.observe(content);
     ro.observe(el);
