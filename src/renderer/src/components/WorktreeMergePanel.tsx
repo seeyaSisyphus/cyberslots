@@ -549,7 +549,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         open={!!sessionId}
         onClose={close}
         ariaLabel={t('worktreeMergeTitle')}
-        className="w-[520px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+        className="w-[520px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
       >
         <div className="mb-3 flex items-center gap-2">
           <GitMerge size={16} className="shrink-0 text-accent" />
@@ -690,7 +690,7 @@ export default function WorktreeMergePanel(): JSX.Element | null {
         closeOnBackdrop
         ariaLabel={t('worktreeMergeAbortTitle')}
         onEnter={() => void doAbort()}
-        className="w-[380px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+        className="w-[380px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
       >
         <div className="mb-3 flex items-center gap-2">
           <TriangleAlert size={16} className="shrink-0 text-warn" />

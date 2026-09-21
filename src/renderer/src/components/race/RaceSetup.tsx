@@ -37,6 +37,7 @@ import ContextSeedEditor from './ContextSeedEditor';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
+import { IconButton } from '../IconButton';
 
 interface RoleDraft {
   engine: EngineId;
@@ -300,7 +301,7 @@ export default function RaceSetup(): JSX.Element | null {
     <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[86vh] w-[720px] flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[86vh] w-[720px] flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="mb-3 flex items-center justify-between">
           <span className="flex items-center gap-2 text-sm font-semibold"><RaceHorse size={16} className="shrink-0" />{t('raceSetupTitle')}</span>
@@ -329,13 +330,14 @@ export default function RaceSetup(): JSX.Element | null {
                   >
                     <FileTypeIcon name={a.name} size={12} />
                     <span className="truncate" title={a.path}>{a.name}</span>
-                    <button
-                      title={t('removeAttachment')}
+                    <IconButton
+                      bare
+                      label={t('removeAttachment')}
                       onClick={() => removeAttachment(a.path)}
                       className="flex shrink-0 items-center justify-center rounded-full p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                     >
                       <X size={10} />
-                    </button>
+                    </IconButton>
                   </span>
                 ),
               )}
@@ -576,13 +578,14 @@ export default function RaceSetup(): JSX.Element | null {
         <div className="mt-3 flex items-center justify-between">
           {/* 附件入口：系统选文件（粘贴/拖放进输入区同链路） */}
           <div className="flex items-center gap-1.5">
-            <button
-              title={t('addFiles')}
+            <IconButton
+              bare
+              label={t('addFiles')}
               onClick={() => fileInputRef.current?.click()}
               className="flex items-center justify-center rounded-lg p-1.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
               <Paperclip size={14} />
-            </button>
+            </IconButton>
             <input
               ref={fileInputRef}
               type="file"

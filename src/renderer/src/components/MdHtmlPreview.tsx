@@ -25,6 +25,7 @@ import type { HtmlPreviewActionResult, HtmlPreviewPublishRequest, HtmlPreviewPub
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { BrandSpinner } from './brand';
+import { IconButton } from './IconButton';
 import HtmlPreviewZoom from './HtmlPreviewZoom';
 
 /** 发布节流：流式每帧都在变，600ms 跟手且不打爆主进程重建。 */
@@ -280,15 +281,14 @@ export default function MdHtmlPreview({
     body = (
       <div className="md-html-preview-status">
         <span>{t('htmlPreviewFailed')}</span>
-        <button
-          type="button"
+        <IconButton
           onClick={() => publishNow()}
-          title={t('htmlPreviewRefresh')}
-          aria-label={t('htmlPreviewRefresh')}
+          bare
+          label={t('htmlPreviewRefresh')}
           className="md-html-preview-retry"
         >
           <RotateCw size={12} />
-        </button>
+        </IconButton>
       </div>
     );
   } else if (!visible) {
@@ -332,15 +332,14 @@ export default function MdHtmlPreview({
           </div>
         )}
         {url !== null && (
-          <button
-            type="button"
+          <IconButton
             className="md-html-preview-zoom-fab"
-            title={t('htmlPreviewZoomOpen')}
-            aria-label={t('htmlPreviewZoomOpen')}
+            bare
+            label={t('htmlPreviewZoomOpen')}
             onClick={() => setZoomOpen(true)}
           >
             <Maximize2 size={13} />
-          </button>
+          </IconButton>
         )}
       </div>
     );
@@ -358,67 +357,61 @@ export default function MdHtmlPreview({
           {streaming ? ' · ' + t('htmlPreviewGenerating') : ''}
           {blockedExternal ? ' · ' + t('htmlPreviewBlockedExternal', { n: info.needs.externalRefs }) : ''}
         </span>
-        <button
-          type="button"
+        <IconButton
           onClick={() => {
             setZoomOpen(false);
             onShowSource();
           }}
-          title={t('htmlPreviewShowSource')}
-          aria-label={t('htmlPreviewShowSource')}
+          bare
+          label={t('htmlPreviewShowSource')}
           className={iconBtn}
         >
           <Code2 size={12} />
-        </button>
-        <button
-          type="button"
+        </IconButton>
+        <IconButton
           onClick={() => setZoomOpen(true)}
           disabled={url === null || blocked}
-          title={t('htmlPreviewZoomOpen')}
-          aria-label={t('htmlPreviewZoomOpen')}
+          bare
+          label={t('htmlPreviewZoomOpen')}
           className={iconBtn + ' disabled:cursor-default disabled:opacity-40'}
         >
           <Maximize2 size={12} />
-        </button>
-        <button
-          type="button"
+        </IconButton>
+        <IconButton
           onClick={() => publishNow()}
           disabled={streaming}
-          title={t('htmlPreviewRefresh')}
-          aria-label={t('htmlPreviewRefresh')}
+          bare
+          label={t('htmlPreviewRefresh')}
           className={iconBtn + ' disabled:cursor-default disabled:opacity-40'}
         >
           <RotateCw size={12} />
-        </button>
+        </IconButton>
         {info.needs.externalRefs > 0 && (
-          <button
-            type="button"
+          <IconButton
             onClick={toggleExternal}
-            title={t('htmlPreviewAllowExternal')}
-            aria-label={t('htmlPreviewAllowExternal')}
+            bare
+            label={t('htmlPreviewAllowExternal')}
             className={iconBtn + (allowExternal ? ' text-accent' : '')}
           >
             <Globe size={12} />
-          </button>
+          </IconButton>
         )}
-        <button
-          type="button"
+        <IconButton
           onClick={() => runAction(previewBridge().htmlPreviewOpenExternal)}
-          title={t('htmlPreviewOpenBrowser')}
-          aria-label={t('htmlPreviewOpenBrowser')}
+          bare
+          label={t('htmlPreviewOpenBrowser')}
           className={iconBtn}
         >
           <ExternalLink size={12} />
-        </button>
-        <button
-          type="button"
+        </IconButton>
+        <IconButton
           onClick={() => runAction(previewBridge().htmlPreviewSave)}
-          title={t('htmlPreviewSave')}
-          aria-label={t('htmlPreviewSave')}
+          bare
+          label={t('htmlPreviewSave')}
           className={iconBtn}
         >
           <Download size={12} />
-        </button>
+        </IconButton>
       </div>
       {body}
       {note && <div className="md-html-preview-note">{note}</div>}

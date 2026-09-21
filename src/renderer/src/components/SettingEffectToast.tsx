@@ -15,6 +15,7 @@ import { useChatStore, type SettingEffectItem } from '../store/chatStore';
 import { useDockWebInset } from '../hooks/useDockWebInset';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { BrandMark } from './brand';
+import { IconButton } from './IconButton';
 
 /** 运行中切换设置提示停留 10 秒。 */
 const SETTING_EFFECT_MS = 10000;
@@ -107,13 +108,14 @@ export default function SettingEffectToast(): JSX.Element | null {
           {t('settingEffectTitle', { item: t(ITEM_NAME_KEYS[shown.item]) })}
         </span>
         {/* 关闭按钮：图标按钮需 aria-label（无可见文字） */}
-        <button
+        <IconButton
           onClick={dismiss}
-          title={t('close')}
+          bare
+          label={t('close')}
           className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint opacity-0 transition-opacity duration-150 hover:bg-bg-hover hover:text-ink focus-visible:opacity-100 group-hover:opacity-100"
         >
           <X size={14} />
-        </button>
+        </IconButton>
       </div>
       <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">{t(effectBodyKey(shown.engine, shown.item))}</p>
     </div>

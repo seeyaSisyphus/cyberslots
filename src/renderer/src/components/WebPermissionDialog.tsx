@@ -18,6 +18,7 @@ import { MODAL_DURATION, useOverlayTransition } from '../hooks/useOverlayTransit
 import { useT } from '../i18n';
 import { useWebPermissionStore } from '../store/webPermissionStore';
 import { Tip } from './Tip';
+import { IconButton } from './IconButton';
 
 type PermIcon = ComponentType<{ size?: number | string; className?: string }>;
 
@@ -66,14 +67,14 @@ export default function WebPermissionDialog(): JSX.Element | null {
         <div className="flex items-center gap-2 border-b border-line/50 px-3.5 py-2.5">
           <Icon size={16} className="shrink-0 text-accent" />
           <span className="text-sm font-semibold text-ink">{title}</span>
-          <button
+          <IconButton
             onClick={close}
-            title={t('close')}
-            aria-label={t('close')}
+            bare
+            label={t('close')}
             className="ml-auto flex h-6 w-6 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
 
         {/* 主体：external 展示应用/链接；全类型展示来源页面；未知类型附权限原始名 */}

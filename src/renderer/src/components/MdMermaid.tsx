@@ -11,6 +11,7 @@ import { Check, Copy, FileCode2, ImageDown } from 'lucide-react';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { useT } from '../i18n';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { findParseableMermaidSource } from '@shared/mermaidRepair';
 import { rlog } from '../log/logger';
 
@@ -82,7 +83,8 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   const [mode, setMode] = useState(() => document.documentElement.dataset.mode ?? 'light');
   const [svg, setSvg] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
+  const { isCopied, copy: copyText } = useCopyFeedback();
 
   useEffect(() => {
     const observer = new MutationObserver(() => {
@@ -123,10 +125,7 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
   const exportName = useMemo(() => deriveExportName(code), [code]);
 
   const copy = (): void => {
-    void navigator.clipboard.writeText(code).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    void copyText(code);
   };
 
   const exportSvgFile = (): void => {
@@ -187,9 +186,9 @@ export default function MdMermaid({ code }: { code: string }): JSX.Element {
             </Tip>
           </>
         )}
-        <Tip content={copied ? t('copied') : t('copyCode')}>
+        <Tip content={isCopied() ? t('copied') : t('copyCode')}>
           <button type="button" onClick={copy} className={iconBtn}>
-            {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
+            {isCopied() ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
           </button>
         </Tip>
       </div>

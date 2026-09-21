@@ -24,6 +24,7 @@ import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, t
 import { fmtElapsed } from '@shared/format';
 import { defaultRehypePlugins, defaultRemarkPlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
+import { repairStrayFence } from '@shared/mdFence';
 import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
 import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
@@ -138,9 +139,10 @@ function TranscriptItem({ it }: { it: TxStreamItem }): JSX.Element {
   if (m.kind === 'turn_end') return <></>;
   return (
     <div className="md-body max-w-none text-[13px]">
-      <MdFenceScope text={m.text ?? ''}>
+      {/* repairStrayFence：子代理正文的游离围栏会吞掉其后整段（实测事故形态）。 */}
+      <MdFenceScope text={repairStrayFence(m.text ?? '')}>
         <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ pre: MdPre }}>
-          {m.text ?? ''}
+          {repairStrayFence(m.text ?? '')}
         </ReactMarkdown>
       </MdFenceScope>
     </div>
@@ -222,12 +224,12 @@ export function SubagentSection({ label, text, sessionId }: { label: string; tex
     <div className="border-t border-line bg-bg-panel px-3 py-2">
       <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{label}</div>
       <div className="md-body max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
-        <MdFenceScope text={text}>
+        <MdFenceScope text={repairStrayFence(text)}>
           <ReactMarkdown
             remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins}
             components={{ code: (props) => <MdCode {...props} sessionId={sessionId} />, pre: MdPre, a: (props) => <MdLink {...props} sessionId={sessionId} /> }}
           >
-            {text}
+            {repairStrayFence(text)}
           </ReactMarkdown>
         </MdFenceScope>
       </div>

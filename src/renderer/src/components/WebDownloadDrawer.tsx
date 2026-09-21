@@ -20,6 +20,7 @@ import type { WebDownloadCmd, WebDownloadItem } from '@shared/webBrowser';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { Tip } from './Tip';
+import { IconButton } from './IconButton';
 
 const DRAWER_H_KEY = 'cs.webDownloadDrawerHeight';
 const DRAWER_H_MIN = 180;
@@ -201,21 +202,23 @@ export default function WebDownloadDrawer({ sessionId, onClose }: { sessionId: s
           {items.length > 0 && <span className="text-ink-faint">{items.length}</span>}
         </span>
         <div className="min-w-0 flex-1" />
-        <button
+        <IconButton
           className="flex shrink-0 items-center justify-center h-5 w-5 rounded text-ink-soft transition hover:bg-bg-hover hover:text-err disabled:opacity-40"
           disabled={!hasTerminal}
           onClick={clearDone}
-          title={t('webDownloadClear')}
+          bare
+          label={t('webDownloadClear')}
         >
           <Trash2 size={13} />
-        </button>
-        <button
+        </IconButton>
+        <IconButton
           className="flex shrink-0 items-center justify-center h-5 w-5 rounded text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           onClick={onClose}
-          title={t('webDownloadClose')}
+          bare
+          label={t('webDownloadClose')}
         >
           <X size={13} />
-        </button>
+        </IconButton>
       </div>
       {items.length === 0 ? (
         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">

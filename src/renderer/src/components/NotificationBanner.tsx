@@ -13,6 +13,7 @@ import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { useDockWebInset } from '../hooks/useDockWebInset';
 import { useNotificationStore } from '../store/notificationStore';
+import { IconButton } from './IconButton';
 
 const BANNER_MS = 4_500;
 
@@ -70,13 +71,14 @@ export default function NotificationBanner(): JSX.Element | null {
       </div>
 
       {/* 关闭按钮 */}
-      <button
+      <IconButton
         onClick={dismiss}
-        title={t('close')}
+        bare
+        label={t('close')}
         className="absolute right-2 top-2 flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
       >
         <X size={14} />
-      </button>
+      </IconButton>
     </div>
   );
 }

@@ -14,6 +14,7 @@ import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { useEscClose } from '../hooks/useEscClose';
+import { IconButton } from './IconButton';
 
 type TFunc = ReturnType<typeof useT>;
 
@@ -76,21 +77,23 @@ export default function NotificationCenterButton(): JSX.Element {
               <span className="text-[12px] font-semibold text-ink">{t('notifCenterTitle')}</span>
               <span className="flex items-center gap-1">
                 {unread > 0 && (
-                  <button
+                  <IconButton
                     onClick={() => void markAllRead()}
-                    title={t('notifMarkAllRead')}
+                    bare
+                    label={t('notifMarkAllRead')}
                     className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                   >
                     <CheckCheck size={13} />
-                  </button>
+                  </IconButton>
                 )}
-                <button
+                <IconButton
                   onClick={() => void clearRead()}
-                  title={t('notifClearRead')}
+                  bare
+                  label={t('notifClearRead')}
                   className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <Trash2 size={13} />
-                </button>
+                </IconButton>
               </span>
             </div>
 

@@ -8,9 +8,11 @@
 import { Children, createContext, Fragment, isValidElement, useContext, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react';
 import { Check, ChevronDown, ChevronUp, Copy, Eye } from 'lucide-react';
 import { useT } from '../i18n';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useChatStore } from '../store/chatStore';
 import { classifyHtmlFence } from '@shared/htmlPreview';
 import MdMermaid from './MdMermaid';
+import { IconButton } from './IconButton';
 import MdHtmlPreview from './MdHtmlPreview';
 import { MdFenceUnclosedContext, MdStreamingContext } from '../mdFence';
 
@@ -30,7 +32,8 @@ function diffLineClass(line: string): string {
 
 export default function MdPre({ children }: { children?: ReactNode }): JSX.Element | null {
   const t = useT();
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
+  const { isCopied, copy: copyText } = useCopyFeedback();
   const [expanded, setExpanded] = useState(false);
   const preRef = useRef<HTMLPreElement>(null);
 
@@ -87,10 +90,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   const copy = (): void => {
     const text = preRef.current?.textContent ?? '';
     if (!text) return;
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    void copyText(text);
   };
 
   const codeBody =
@@ -108,34 +108,33 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
       <div className="flex items-center gap-2 rounded-t-lg border border-b-0 border-line bg-bg-panel px-3 py-1">
         <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-faint">{lang || t('codeBlock')}</span>
         {previewable && (
-          <button
-            type="button"
+          <IconButton
+            bare
+            label={t('htmlPreviewShowPreview')}
             onClick={() => setManualView('preview')}
-            title={t('htmlPreviewShowPreview')}
-            aria-label={t('htmlPreviewShowPreview')}
             className="flex shrink-0 items-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <Eye size={12} />
-          </button>
+          </IconButton>
         )}
         {canCollapse && (
-          <button
-            type="button"
+          <IconButton
+            bare
+            label={expanded ? t('codeCollapse') : t('codeExpand')}
             onClick={() => setExpanded((v) => !v)}
-            title={expanded ? t('codeCollapse') : t('codeExpand')}
             className="flex shrink-0 items-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             {expanded ? <ChevronUp size={12} /> : <ChevronDown size={12} />}
-          </button>
+          </IconButton>
         )}
-        <button
-          type="button"
+        <IconButton
+          bare
+          label={isCopied() ? t('copied') : t('copyCode')}
           onClick={copy}
-          title={copied ? t('copied') : t('copyCode')}
           className="flex shrink-0 items-center rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
-          {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
-        </button>
+          {isCopied() ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
+        </IconButton>
       </div>
       <pre
         ref={preRef}

@@ -48,7 +48,7 @@ export default function WorktreeDeleteDialog(): JSX.Element | null {
       closeOnBackdrop
       ariaLabel={t('worktreeDeleteTitle')}
       onEnter={() => void confirm()}
-      className="w-[440px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+      className="w-[440px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
     >
       {data && (
         <>

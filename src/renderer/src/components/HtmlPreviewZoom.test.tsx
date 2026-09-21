@@ -78,7 +78,7 @@ function poseOf(): { x: number; y: number; scale: number } {
 }
 
 function buttonOf(_container: HTMLElement | undefined, label: string): HTMLButtonElement {
-  const button = queryOne('button[title="' + label + '"]');
+  const button = queryOne('button[aria-label="' + label + '"]');
   expect(button).not.toBeNull();
   return button as HTMLButtonElement;
 }
@@ -213,7 +213,7 @@ describe('桌面 HtmlPreviewZoom：沙箱与快照', () => {
     expect(percentOf(container)).toBe(100);
   });
 
-  it('工具栏按钮均为纯图标（title + aria-label，无文字）', async () => {
+  it('工具栏按钮均为纯图标（aria-label + Tooltip，无文字）', async () => {
     const { container } = await mount(<HtmlPreviewZoom {...props()} />);
     for (const label of [
       translate('htmlPreviewZoomIn'),
@@ -390,14 +390,14 @@ describe('桌面 HtmlPreviewZoom：模式与关闭', () => {
 
   it('交互模式可切回手势模式（按钮 aria-pressed 跟随）', async () => {
     const { container } = await mount(<HtmlPreviewZoom {...props({ interactiveDoc: true })} />);
-    const toggle = queryOne('button[title="' + translate('htmlPreviewInteractMode') + '"]');
+    const toggle = queryOne('button[aria-label="' + translate('htmlPreviewInteractMode') + '"]');
     expect(toggle).not.toBeNull();
     expect(toggle?.getAttribute('aria-pressed')).toBe('true');
 
     await act(async () => {
       (toggle as HTMLButtonElement).click();
     });
-    const back = queryOne('button[title="' + translate('htmlPreviewGestureMode') + '"]');
+    const back = queryOne('button[aria-label="' + translate('htmlPreviewGestureMode') + '"]');
     expect(back).not.toBeNull();
     expect(frameOf().className).toContain('is-gesture');
   });
@@ -423,7 +423,7 @@ describe('桌面 HtmlPreviewZoom：模式与关闭', () => {
     expect(second.onClose).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      lastOne('button[title="' + translate('close') + '"]').click();
+      lastOne('button[aria-label="' + translate('close') + '"]').click();
     });
     expect(second.onClose).toHaveBeenCalledTimes(2);
   });
@@ -538,7 +538,7 @@ describe('桌面 HtmlPreviewZoom：顶部对齐与交互模式原生滚动', () 
     expect(poseOf().scale).toBeCloseTo(ZOOM_LIMITS.step, 5);
     expect(percentOf(container)).toBe(125);
     expect(Number.parseFloat(frameOf().style.height)).toBe(3000); // 画布回到整篇高度
-    const toggle = queryOne('button[title="' + translate('htmlPreviewGestureMode') + '"]');
+    const toggle = queryOne('button[aria-label="' + translate('htmlPreviewGestureMode') + '"]');
     expect(toggle?.getAttribute('aria-pressed')).toBe('false'); // 已切回手势模式
   });
 

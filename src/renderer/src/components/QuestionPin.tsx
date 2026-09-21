@@ -9,6 +9,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
+import { isPinnableQuestion } from '@shared/questionPin';
+import type { UnifiedMessage } from '@shared/types';
+
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 
@@ -29,8 +32,13 @@ export default function QuestionPin({
   const [sbw, setSbw] = useState(0);
   const pinRef = useRef<HTMLButtonElement>(null);
 
+  // 判据（含「纯图片提问也算一问」「赛马结果不算提问」）唯一真源是 @shared/questionPin；
+  // 此前本端只按 kind 过滤，会钉住空文本提问（摘要空白）与赛马结果消息（跳错位置）。
   const userMsgs = useMemo(
-    () => (messages ?? []).filter((m) => m.kind === 'user'),
+    () =>
+      (messages ?? []).filter(
+        (m): m is Extract<UnifiedMessage, { kind: 'user' }> => isPinnableQuestion(m),
+      ),
     [messages],
   );
 
@@ -46,7 +54,8 @@ export default function QuestionPin({
       const node = scroller.querySelector(`[data-msg-id="${m.id}"]`);
       if (!(node instanceof HTMLElement)) continue;
       if (node.offsetTop + node.offsetHeight < line) {
-        cur = { id: m.id, text: m.text.replace(/\s+/g, ' ').trim() };
+        const label = m.text.replace(/\s+/g, ' ').trim();
+        cur = { id: m.id, text: label || t('pinnedQuestionImage') };
       } else {
         nextTop = node.offsetTop - scroller.scrollTop;
         break;
@@ -58,7 +67,7 @@ export default function QuestionPin({
     const pinH = pinRef.current?.offsetHeight ?? 32;
     setPush(cur && nextTop != null ? Math.min(0, nextTop - (8 + pinH + 6)) : 0);
     setSbw(scroller.offsetWidth - scroller.clientWidth);
-  }, [userMsgs, scrollRef]);
+  }, [userMsgs, scrollRef, t]);
 
   const updateRef = useRef(update);
   updateRef.current = update;

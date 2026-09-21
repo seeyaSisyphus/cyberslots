@@ -17,6 +17,7 @@ import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { useT } from '../i18n';
 import { useChatStore } from '../store/chatStore';
 import { Section, Segmented, Toggle } from './SettingsView';
+import { IconButton } from './IconButton';
 
 interface WebBrowserPaneProps {
   settings: AppSettings;
@@ -299,14 +300,14 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                       <span className="shrink-0 text-[11px] text-ink-faint">
                         {t('webPwLastUsed', { time: new Date(e.lastUsed).toLocaleString() })}
                       </span>
-                      <button
-                        type="button"
-                        title={t('webPwRemove')}
+                      <IconButton
+                        bare
+                        label={t('webPwRemove')}
                         onClick={() => void window.cyberslots.webPasswordDelete(e.id).then(setPwSnap).catch(() => undefined)}
                         className={ROW_DEL_CLS}
                       >
                         <Trash2 size={13} />
-                      </button>
+                      </IconButton>
                     </div>
                   ))}
                 </div>
@@ -327,14 +328,14 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                       <span className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink-soft" title={origin}>
                         {origin}
                       </span>
-                      <button
-                        type="button"
-                        title={t('webPwBlacklistRemove')}
+                      <IconButton
+                        bare
+                        label={t('webPwBlacklistRemove')}
                         onClick={() => void window.cyberslots.webPasswordBlacklistRemove(origin).then(setPwSnap).catch(() => undefined)}
                         className={ROW_DEL_CLS}
                       >
                         <Trash2 size={13} />
-                      </button>
+                      </IconButton>
                     </div>
                   ))}
                 </div>
@@ -377,14 +378,14 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                       <option value="local">{t('webKindLocal')}</option>
                       <option value="env">{t('webKindEnv')}</option>
                     </select>
-                    <button
-                      type="button"
-                      title={t('webSetRuleRemove')}
+                    <IconButton
+                      bare
+                      label={t('webSetRuleRemove')}
                       onClick={() => patch({ ownershipRules: browser.ownershipRules.filter((_, j) => j !== i) })}
                       className={ROW_DEL_CLS}
                     >
                       <Trash2 size={13} />
-                    </button>
+                    </IconButton>
                   </div>
                 ))}
               </div>
@@ -430,14 +431,14 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                     >
                       {c.host} · {c.fingerprint.slice(0, 24)}…
                     </span>
-                    <button
-                      type="button"
-                      title={t('webSetCertRemove')}
+                    <IconButton
+                      bare
+                      label={t('webSetCertRemove')}
                       onClick={() => patch({ trustedCerts: browser.trustedCerts.filter((_, j) => j !== i) })}
                       className={ROW_DEL_CLS}
                     >
                       <Trash2 size={13} />
-                    </button>
+                    </IconButton>
                   </div>
                 ))}
               </div>

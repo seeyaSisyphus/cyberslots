@@ -124,7 +124,7 @@ export function RunDetailModal({
     <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
         ref={dialogRef}
-        className={`flex max-h-[82vh] w-[560px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[82vh] w-[560px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         {/* 一体化顶栏：标题 + 翻页/关闭，自然衔接汇总与取消操作，全区仅底边单线 */}
         <div className="border-b border-line/60 px-5 pb-2.5 pt-3.5">

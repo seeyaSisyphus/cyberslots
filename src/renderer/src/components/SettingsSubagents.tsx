@@ -44,7 +44,6 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
     return <BuiltinSubagentModelsCard engine={engine} />;
   }
 
-
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-4 py-3">
       <div className="mb-1 flex items-center gap-2">
@@ -123,7 +122,6 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
   );
 }
 
-
 /** kimi KAP 统一子代理模型卡：全局作用域，force 与 models 互斥。 */
 export function KimiSubagentCard(): JSX.Element {
   const t = useT();
@@ -171,7 +169,6 @@ export function KimiSubagentCard(): JSX.Element {
     </div>
   );
 }
-
 
 /** 内置角色卡：引擎已有这些角色，这里只设置每个内置角色的模型。 */
 function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Element {
@@ -291,7 +288,7 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
   if (!mounted) return <></>;
   return (
     <div className={`fixed inset-0 z-40 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
-      <div className={`max-h-[86vh] w-[520px] overflow-y-auto rounded-[24px] bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
+      <div className={`max-h-[86vh] w-[520px] overflow-y-auto rounded-modal bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-3 flex items-center justify-between">
           <span className="text-[14px] font-semibold">{isNew ? t('subagentRoleAdd') : t('subagentRoleEdit')}</span>
           <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"><X size={15} /></button>

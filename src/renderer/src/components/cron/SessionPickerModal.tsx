@@ -10,6 +10,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronRight, Folder, GitBranch, MessageSquare, Minus, Search, X } from 'lucide-react';
 
+import { rangeMinTs, type TimeRange } from '@shared/dates';
 import type { EngineId, SessionMeta } from '@shared/types';
 import { baseName, timeAgo } from '@shared/format';
 import { useChatStore } from '../../store/chatStore';
@@ -28,23 +29,7 @@ function pickable(m: SessionMeta): boolean {
 }
 
 type TimeField = 'created' | 'updated';
-type TimeRange = 'all' | 'today' | 'd3' | 'd7' | 'd30';
-
-/** 范围预设的起始时间戳：今天 = 自然日 00:00 起；近 N 天 = now - N*86400_000；全部 = 0。 */
-function rangeMinTs(range: TimeRange): number {
-  switch (range) {
-    case 'today':
-      return new Date().setHours(0, 0, 0, 0);
-    case 'd3':
-      return Date.now() - 3 * 86_400_000;
-    case 'd7':
-      return Date.now() - 7 * 86_400_000;
-    case 'd30':
-      return Date.now() - 30 * 86_400_000;
-    default:
-      return 0;
-  }
-}
+// TimeRange 与 rangeMinTs 已下沉 @shared/dates（与手机端 SessionPickerSheet 同一口径）。
 
 interface SessionGroup {
   key: string;
@@ -322,7 +307,7 @@ export function SessionPickerModal({
   return (
     <div className={`fixed inset-0 z-50 flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`}>
       <div
-        className={`flex max-h-[80vh] w-[520px] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[80vh] w-[520px] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="flex items-center justify-between border-b border-line px-5 py-3">
           <span className="text-sm font-semibold">{t('cronPickerTitle')}</span>

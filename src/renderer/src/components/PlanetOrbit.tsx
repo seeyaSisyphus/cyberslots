@@ -11,6 +11,8 @@
 
 import { memo } from 'react';
 
+import { orbitStarPath } from '@shared/starGlyphs';
+
 export interface PlanetOrbitProps {
   /** 围绕的目标圆片尺寸（px），如 16 (小图标), 20 (Rail 按钮), 24 (头像/徽章) */
   targetSize?: number;
@@ -28,11 +30,9 @@ export interface PlanetOrbitProps {
   strokeWidth?: number;
 }
 
-/** 烘焙中心坐标 (cx, cy) 的四角凹菱星芒 path */
-export function orbitStarPath(cx: number, cy: number, r: number): string {
-  const q = r * 0.22;
-  return `M ${cx} ${cy - r} Q ${cx + q} ${cy - q} ${cx + r} ${cy} Q ${cx + q} ${cy + q} ${cx} ${cy + r} Q ${cx - q} ${cy + q} ${cx - r} ${cy} Q ${cx - q} ${cy - q} ${cx} ${cy - r} Z`;
-}
+// 轨道小星 path 已下沉 @shared/starGlyphs（与手机端 PlanetOrbit 同一份）；保留同名
+// re-export 以维持既有导入点（含 PlanetOrbit.test.tsx）。
+export { orbitStarPath };
 
 export const PlanetOrbit = memo(function PlanetOrbit({
   targetSize = 24,

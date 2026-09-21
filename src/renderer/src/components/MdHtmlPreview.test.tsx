@@ -214,11 +214,11 @@ describe('桌面 MdHtmlPreview：发布与沙箱契约', () => {
     expect(container.querySelector('.md-html-preview-loading')).toBeNull();
   });
 
-  it('源码切换按钮是纯图标（title + aria-label），点击回调给父层', async () => {
+  it('源码切换按钮是纯图标（aria-label），点击回调给父层', async () => {
     const onShowSource = vi.fn();
     const { container } = await mount(<MdHtmlPreview {...props(DOC, true, onShowSource)} />);
 
-    const button = container.querySelector('button[title="' + translate('htmlPreviewShowSource') + '"]');
+    const button = container.querySelector('button[aria-label="' + translate('htmlPreviewShowSource') + '"]');
     expect(button).not.toBeNull();
     expect(button?.getAttribute('aria-label')).toBe(translate('htmlPreviewShowSource'));
     expect((button?.textContent ?? '').trim()).toBe('');
@@ -238,7 +238,7 @@ describe('桌面 MdHtmlPreview：外部资源与出口', () => {
     expect(lastRequest().policy).toEqual({ scripts: 'run', external: 'block' });
     expect(container.textContent).toContain(translate('htmlPreviewBlockedExternal', { n: 1 }));
 
-    const globe = container.querySelector('button[title="' + translate('htmlPreviewAllowExternal') + '"]');
+    const globe = container.querySelector('button[aria-label="' + translate('htmlPreviewAllowExternal') + '"]');
     expect(globe).not.toBeNull();
     await act(async () => {
       (globe as HTMLButtonElement).click();
@@ -252,7 +252,7 @@ describe('桌面 MdHtmlPreview：外部资源与出口', () => {
 
   it('无外部资源时不出现 Globe 按钮', async () => {
     const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
-    expect(container.querySelector('button[title="' + translate('htmlPreviewAllowExternal') + '"]')).toBeNull();
+    expect(container.querySelector('button[aria-label="' + translate('htmlPreviewAllowExternal') + '"]')).toBeNull();
   });
 
   it('浏览器打开 / 另存为走桥接出口，失败时就地提示', async () => {
@@ -260,14 +260,14 @@ describe('桌面 MdHtmlPreview：外部资源与出口', () => {
     const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
 
     await act(async () => {
-      (container.querySelector('button[title="' + translate('htmlPreviewOpenBrowser') + '"]') as HTMLButtonElement).click();
+      (container.querySelector('button[aria-label="' + translate('htmlPreviewOpenBrowser') + '"]') as HTMLButtonElement).click();
     });
     await flush();
     expect(openMock).toHaveBeenCalledTimes(1);
     expect(container.textContent).not.toContain('disk full');
 
     await act(async () => {
-      (container.querySelector('button[title="' + translate('htmlPreviewSave') + '"]') as HTMLButtonElement).click();
+      (container.querySelector('button[aria-label="' + translate('htmlPreviewSave') + '"]') as HTMLButtonElement).click();
     });
     await flush();
     expect(saveMock).toHaveBeenCalledTimes(1);
@@ -301,7 +301,7 @@ describe('桌面 MdHtmlPreview：闸门、懒挂载与释放', () => {
     expect(container.querySelector('iframe')).toBeNull();
 
     await act(async () => {
-      (container.querySelector('button[title="' + translate('htmlPreviewRefresh') + '"]') as HTMLButtonElement).click();
+      (container.querySelector('button[aria-label="' + translate('htmlPreviewRefresh') + '"]') as HTMLButtonElement).click();
     });
     await flush();
 
@@ -360,7 +360,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
   it('含脚本的收尾文档：不盖「点击放大」层，但头部放大按钮可用', async () => {
     const { container } = await mount(<MdHtmlPreview {...props(SCRIPT_DOC, false)} />);
     expect(container.querySelector('.md-html-preview-tap')).toBeNull();
-    const maximize = container.querySelector('button[title="' + translate('htmlPreviewZoomOpen') + '"]');
+    const maximize = container.querySelector('button[aria-label="' + translate('htmlPreviewZoomOpen') + '"]');
     expect(maximize).not.toBeNull();
     expect((maximize as HTMLButtonElement).disabled).toBe(false);
   });
@@ -387,7 +387,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
 
     await act(async () => {
-      ((document.body.querySelectorAll('button[title="' + translate('close') + '"]') as unknown as HTMLButtonElement[])[0]!).click();
+      ((document.body.querySelectorAll('button[aria-label="' + translate('close') + '"]') as unknown as HTMLButtonElement[])[0]!).click();
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
     expect(container.querySelector('iframe')).not.toBeNull();
@@ -407,7 +407,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     expect(document.body.querySelector('.md-html-preview-zoom')).not.toBeNull();
 
     await act(async () => {
-      (container.querySelector('button[title="' + translate('htmlPreviewShowSource') + '"]') as HTMLButtonElement).click();
+      (container.querySelector('button[aria-label="' + translate('htmlPreviewShowSource') + '"]') as HTMLButtonElement).click();
     });
     expect(document.body.querySelector('.md-html-preview-zoom')).toBeNull();
     expect(onShowSource).toHaveBeenCalledTimes(1);
@@ -417,7 +417,7 @@ describe('桌面 MdHtmlPreview：放大弹窗入口', () => {
     publishMock.mockReset();
     publishMock.mockResolvedValue({ ok: false, error: 'boom' });
     const { container } = await mount(<MdHtmlPreview {...props(DOC, false)} />);
-    const maximize = container.querySelector('button[title="' + translate('htmlPreviewZoomOpen') + '"]') as HTMLButtonElement;
+    const maximize = container.querySelector('button[aria-label="' + translate('htmlPreviewZoomOpen') + '"]') as HTMLButtonElement;
     expect(maximize.disabled).toBe(true);
   });
 });

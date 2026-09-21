@@ -9,25 +9,13 @@
  * 除非用户主动明确提出排版变更要求，否则严禁修改本文件及相关消费组件的对齐结构！
  */
 
-/** 统计列宽（ch 单位）：addsCh = 「+N」整串最大长度，delsCh = 「−N」同理。 */
-export interface ChangeStatCh {
-  addsCh: number;
-  delsCh: number;
-}
+import { changeStatCh, type ChangeStatCh } from '@shared/changeStats';
 
-/**
- * 取 values（表头合计 + 全部 tracked 行）里「+N」「−N」整串的最大长度。
- * 符号位计入宽度；空清单保底「+0」「-0」的 2ch。
- */
-export function changeStatCh(values: Array<{ adds: number; dels: number }>, minCh = 2): ChangeStatCh {
-  let addsCh = minCh;
-  let delsCh = minCh;
-  for (const v of values) {
-    addsCh = Math.max(addsCh, `+${v.adds}`.length);
-    delsCh = Math.max(delsCh, `-${v.dels}`.length);
-  }
-  return { addsCh, delsCh };
-}
+// 列宽算法与类型已下沉 @shared/changeStats（双端唯一口径）；此处 re-export 保持
+// 既有导入点不变（ChangesBar / WorkspacePanel / MessageItem 等）。DiffStat 组件受
+// R2 约束（React）留在各端，两端同构。
+export { changeStatCh };
+export type { ChangeStatCh };
 
 /**
  * +N / −N 统计块：inline-grid 双列（列宽 ch 由 changeStatCh 算出）、每格 text-right、

@@ -15,6 +15,7 @@ import '@xterm/xterm/css/xterm.css';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { copyText, readClipboardText } from '../lib/clipboard';
 import { TerminalLinkProvider } from './terminalLinks';
 
 /** 选区浮动按钮的定位快照（相对根容器）。 */
@@ -216,12 +217,13 @@ export default function TerminalPanel({
     const copySelection = (): void => {
       const text = term.getSelection();
       if (!text) return;
-      void navigator.clipboard.writeText(text).catch(() => undefined);
+      // 终端内的复制/粘贴无菜单反馈位，保持静默；失败不抛即可。
+      void copyText(text);
     };
     const pasteClipboard = (): void => {
-      void navigator.clipboard.readText().then((text) => {
+      void readClipboardText().then((text) => {
         if (text) term.paste(text);
-      }).catch(() => undefined);
+      });
     };
     term.attachCustomKeyEventHandler((e) => {
       if (e.type !== 'keydown') return true;

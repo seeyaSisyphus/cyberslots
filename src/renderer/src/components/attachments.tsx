@@ -13,6 +13,7 @@ import { useT } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
+import { IconButton } from './IconButton';
 
 /**
  * 灯箱槽位特殊值：该图读盘失败（文件已删除/不可读）。区别于 null（=读盘中），
@@ -69,13 +70,14 @@ export function ImageThumb({ att, onOpen, onRemove }: { att: DraftAttachment; on
           </span>
         )}
       </button>
-      <button
-        title={t('removeAttachment')}
+      <IconButton
+        bare
+        label={t('removeAttachment')}
         onClick={onRemove}
         className="absolute right-0.5 top-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition hover:bg-black/80 group-hover:opacity-100"
       >
         <X size={10} />
-      </button>
+      </IconButton>
     </div>
   );
 }
@@ -248,7 +250,7 @@ export function Lightbox({
       onClick={onClose}
     >
       <div
-        className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-[24px] border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex h-[72vh] w-[76vw] max-w-full flex-col overflow-hidden rounded-modal border border-line bg-bg-panel shadow-2xl ${leaving ? 'modal-scale-out' : 'modal-scale-in'}`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 工具条：缩放百分比 / 重置 / 同组计数 / 关闭 */}
@@ -264,13 +266,14 @@ export function Lightbox({
           {dispCount > 1 && (
             <span className="shrink-0 tabular-nums text-ink-soft">{`${dispIdx + 1} / ${dispCount}`}</span>
           )}
-          <button
-            title={t('close')}
+          <IconButton
+            bare
+            label={t('close')}
             onClick={onClose}
             className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <X size={15} />
-          </button>
+          </IconButton>
         </div>
         <div className="relative flex min-h-0 flex-1">
           <div

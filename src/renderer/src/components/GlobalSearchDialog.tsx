@@ -407,7 +407,7 @@ export default function GlobalSearchDialog({
     <DialogFrame
       open={open}
       onClose={onClose}
-      className="flex h-[560px] max-h-[85vh] w-[768px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[24px] border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl"
+      className="flex h-[560px] max-h-[85vh] w-[768px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-modal border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl"
       closeOnBackdrop={true}
       ariaLabel={t('search')}
     >

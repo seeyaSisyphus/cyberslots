@@ -51,7 +51,7 @@ export default function TrustDialog(): JSX.Element | null {
       closeOnBackdrop
       ariaLabel={t('trustDialogTitle')}
       onEnter={() => void confirmTrust()}
-      className="w-[520px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+      className="w-[520px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
     >
       {pending && consequenceKey && (
         <>

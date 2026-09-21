@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { collapsePlanDocsPerTurn, planStreamsAsText } from './planDoc';
+import { collapsePlanDocsPerTurn, planStreamsAsText } from '@shared/messageFold';
 
 let seq = 0;
 function textMsg(turnId: number, text: string, planDoc = false): UnifiedMessage {

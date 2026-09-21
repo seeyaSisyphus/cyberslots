@@ -21,6 +21,7 @@ import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
 import { BrandSpinner } from './brand';
 import { buildTurnConclusions } from './turnConclusion';
+import { IconButton } from './IconButton';
 import {
   buildStream,
   foldFinishedTurns,
@@ -645,14 +646,15 @@ function VisionIndicator({
         <BrandSpinner size={14} className="self-center shrink-0 text-accent" />
         <span className="font-medium activity-text" data-text={label}>{label}</span>
         {showSkipHistory ? (
-          <button
+          <IconButton
             onClick={onSkipHistory}
             disabled={skipping}
-            title={t('visionSkipHistoryTitle')}
+            bare
+            label={t('visionSkipHistoryTitle')}
             className="shrink-0 rounded-md border border-line bg-bg-panel px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-60"
           >
             {skipping ? t('visionSkippingHistory') : t('visionSkipHistory')}
-          </button>
+          </IconButton>
         ) : null}
       </div>
       {text ? (

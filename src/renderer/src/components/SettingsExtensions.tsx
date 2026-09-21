@@ -23,6 +23,7 @@ import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
 import { BrandSpinner } from './brand';
 import { Section, Segmented, Toggle } from './SettingsView';
+import { IconButton } from './IconButton';
 
 interface ExtPaneProps {
   settings: AppSettings;
@@ -146,9 +147,10 @@ function KvEditor({ label, rows, onChange }: { label: string; rows: Array<{ k: s
           <div key={i} className="flex items-baseline gap-1.5">
             <input value={row.k} placeholder={t('mcpKvKey')} onChange={(e) => patchRow(i, { k: e.target.value })} className={`${KV_INPUT_CLS} w-40`} />
             <input type="password" value={row.v} placeholder={t('mcpKvValue')} onChange={(e) => patchRow(i, { v: e.target.value })} className={`${KV_INPUT_CLS} min-w-0 flex-1`} />
-            <button title={t('remove')} onClick={() => onChange(rows.filter((_, j) => j !== i))} className={ICON_BTN_CLS}>
+            <IconButton bare
+            label={t('remove')} onClick={() => onChange(rows.filter((_, j) => j !== i))} className={ICON_BTN_CLS}>
               <X size={12} />
-            </button>
+            </IconButton>
           </div>
         ))}
         <button onClick={() => onChange([...rows, { k: '', v: '' }])} className={SMALL_BTN_CLS}>
@@ -392,13 +394,14 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
           <span title={entry.lastTestError} className={'self-center rounded px-1.5 py-px text-[10px] ' + statusCls}>{statusLabel}</span>
         )}
         {tools.length > 0 && (
-          <button
-            title={t('mcpTools')}
+          <IconButton
+            bare
+            label={t('mcpTools')}
             onClick={() => setToolsOpen((v) => !v)}
             className="flex items-center gap-1 self-center rounded px-1.5 py-px text-[10px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
           >
             <Wrench size={11} /> {tools.length} {t('mcpTools')}
-          </button>
+          </IconButton>
         )}
         <span className="text-[10.5px] text-ink-faint">{t('extNewSession')}</span>
         {builtinFlag !== null ? (
@@ -418,24 +421,27 @@ function McpServerRow({ entry, settings, commit, onEdit, onDelete }: {
           </span>
         ) : (
           <>
-            <button
-              title={testing ? t('mcpTesting') : t('mcpTest')}
+            <IconButton
+              bare
+              label={testing ? t('mcpTesting') : t('mcpTest')}
               disabled={testing || entry.builtin === 'vision'}
               onClick={() => void test()}
               className={ICON_BTN_CLS}
             >
               {testing ? <BrandSpinner size={13} color="var(--accent)" className="self-center" /> : <RefreshCw size={13} className="self-center" />}
-            </button>
-            <button title={t('extEdit')} onClick={onEdit} className={ICON_BTN_CLS}>
+            </IconButton>
+            <IconButton bare
+            label={t('extEdit')} onClick={onEdit} className={ICON_BTN_CLS}>
               <Pencil size={13} />
-            </button>
-            <button
-              title={deleteArmed ? t('confirmDelete') : t('remove')}
+            </IconButton>
+            <IconButton
+              bare
+              label={deleteArmed ? t('confirmDelete') : t('remove')}
               onClick={() => (deleteArmed ? onDelete() : setDeleteArmed(true))}
               className={`${ICON_BTN_CLS} ${deleteArmed ? 'bg-warn/15 text-warn hover:bg-warn/25 hover:text-warn' : ''}`}
             >
               <Trash2 size={13} />
-            </button>
+            </IconButton>
           </>
         )}
       </div>
@@ -654,8 +660,9 @@ function ManagedSkillRow({ entry, overlay, busyKey, onToggleTarget, onReproject,
           </button>
         )}
         <span className="flex-1" />
-        <button
-          title={t('extEdit')}
+        <IconButton
+          bare
+          label={t('extEdit')}
           onClick={() => {
             setEditing((v) => !v);
             setNameDraft(entry.name);
@@ -665,14 +672,15 @@ function ManagedSkillRow({ entry, overlay, busyKey, onToggleTarget, onReproject,
           className={ICON_BTN_CLS}
         >
           <Pencil size={13} />
-        </button>
-        <button
-          title={deleteArmed ? t('confirmDelete') : t('remove')}
+        </IconButton>
+        <IconButton
+          bare
+          label={deleteArmed ? t('confirmDelete') : t('remove')}
           onClick={() => (deleteArmed ? onDelete() : setDeleteArmed(true))}
           className={`${ICON_BTN_CLS} ${deleteArmed ? 'bg-warn/15 text-warn hover:bg-warn/25 hover:text-warn' : ''}`}
         >
           <Trash2 size={13} />
-        </button>
+        </IconButton>
       </div>
       {editing ? (
         <div className="mt-1.5 space-y-1.5">

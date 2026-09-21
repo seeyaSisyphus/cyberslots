@@ -15,6 +15,7 @@ import { BrandSpinner } from './brand';
 import { useEscClose } from '../hooks/useEscClose';
 import { useT } from '../i18n';
 import { useWebAcceptStore } from '../store/webAcceptStore';
+import { IconButton } from './IconButton';
 
 export default function WebAcceptCompareDialog(): JSX.Element | null {
   const t = useT();
@@ -49,14 +50,14 @@ export default function WebAcceptCompareDialog(): JSX.Element | null {
               {item.selector || t('webAcceptRegion')}{item.instruction ? ` · ${item.instruction}` : ''}
             </span>
           )}
-          <button
+          <IconButton
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-            title={t('cancel')}
-            aria-label={t('cancel')}
+            bare
+            label={t('cancel')}
             onClick={close}
           >
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
 
         {compare.phase === 'loading' ? (

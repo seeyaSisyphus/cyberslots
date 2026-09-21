@@ -65,7 +65,7 @@ export default function WorktreeMigrateDialog({
       z="z-50"
       ariaLabel={t('worktreeMigrateTitle')}
       onEnter={() => void run()}
-      className="w-[420px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+      className="w-[420px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
     >
       <div className="mb-3 flex items-center gap-2">
         <GitBranch size={16} className="shrink-0 text-accent" />

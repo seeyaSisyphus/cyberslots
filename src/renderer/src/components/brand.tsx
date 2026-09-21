@@ -10,21 +10,15 @@
  */
 import { useId } from 'react';
 
+import { starPath } from '@shared/starGlyphs';
+
 interface BrandProps {
   size?: number;
   color?: string;
   className?: string;
 }
 
-/** 四角星芒 ✦ path（中心 0,0，凹弧四瓣） */
-function starPath(r: number): string {
-  const a = 0.105 * r;
-  const b = 0.34 * r;
-  return (
-    `M 0 ${-r} C ${a} ${-b} ${b} ${-a} ${r} 0 C ${b} ${a} ${a} ${b} 0 ${r} ` +
-    `C ${-a} ${b} ${-b} ${a} ${-r} 0 C ${-b} ${-a} ${-a} ${-b} 0 ${-r} Z`
-  );
-}
+// 星芒 path 已下沉 @shared/starGlyphs（与手机端 BrandHero / BrandSpinner 同一份）。
 
 /* 24 单位设计稿（与 OS 图标一致）：机身(5.42,6.52,10.36,11.56)、窗(7.4,8.3,6.4,3)、
    星芒 ✦ @(8.6/10.6/12.6, 9.8)、出币槽 y16.1、拉杆球(18.8,6.5) */

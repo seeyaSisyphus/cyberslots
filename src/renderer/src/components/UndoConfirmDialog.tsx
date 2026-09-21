@@ -17,6 +17,7 @@ import { useT } from '../i18n';
 import { BrandSpinner } from './brand';
 import ColumnOverlay from './ColumnOverlay';
 import { useDockWebInset } from '../hooks/useDockWebInset';
+import { IconButton } from './IconButton';
 
 const STATUS_BADGE: Record<SessionChangeEntry['status'], { label: string; cls: string }> = {
   modified: { label: 'M', cls: 'text-warn' },
@@ -82,13 +83,14 @@ export default function UndoConfirmDialog({
           <span className="min-w-0 flex-1 truncate text-[12px] font-semibold leading-[22px] text-ink">
             {error ? t('undoFailed') : t('undoRunning')}
           </span>
-          <button
+          <IconButton
             onClick={close}
-            title={t('close')}
+            bare
+            label={t('close')}
             className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
         <p className="px-4 py-3 text-[12.5px] leading-[18px] text-ink-soft">
           {error ?? t('undoRunningHint')}
@@ -99,7 +101,7 @@ export default function UndoConfirmDialog({
 
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={close}>
-      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-[24px] border border-line bg-bg p-5 shadow-2xl">
+      <div onClick={(e) => e.stopPropagation()} className="flex max-h-[70vh] w-[440px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('undoConfirmTitle')}</span>
           <button

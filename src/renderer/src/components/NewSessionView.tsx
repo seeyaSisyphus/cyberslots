@@ -123,7 +123,6 @@ export default function NewSessionView(): JSX.Element {
     return () => window.removeEventListener('keydown', onKey);
   }, [externalProjectTarget, creating, nonGitConfirm, worktreeOn, engine]);
 
-
   const handleWorktreeToggle = (val: boolean): void => {
     setWorktreeOn(val);
     try {
@@ -477,7 +476,7 @@ export default function NewSessionView(): JSX.Element {
             void start(cwd, workspaceId, false, label);
           }
         }}
-        className="w-[400px] rounded-[24px] border border-line bg-bg p-5 shadow-2xl"
+        className="w-[400px] rounded-modal border border-line bg-bg p-5 shadow-2xl"
         closeOnBackdrop
       >
         <div className="mb-2.5 flex items-center gap-2">

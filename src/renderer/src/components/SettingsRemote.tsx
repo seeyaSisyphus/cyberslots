@@ -14,6 +14,7 @@ import type { AppSettings } from '@shared/types';
 import { DEVICE_TRUST_HOURS_MAX, DEVICE_TRUST_HOURS_MIN, type RemotePushDeviceView, type RemoteStatusView } from '@shared/remote';
 import type { RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { useT } from '../i18n';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
@@ -66,13 +67,14 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   const [secretShown, setSecretShown] = useState(false);
   const [secretValue, setSecretValue] = useState<string | null>(null);
   const [secretError, setSecretError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  // 密钥复制 / 局域网地址复制两个独立反馈态：此前两者各自
+  // `.catch(() => undefined)` 吞掉失败再无条件置位，复制没成功也弹「已复制」。
+  const { isCopied, copy: copyText } = useCopyFeedback();
   const [pushDevices, setPushDevices] = useState<RemotePushDeviceView[] | null>(null);
   const [pushLoading, setPushLoading] = useState(false);
   // 额外中继地址草稿（多归）：输入过程不落盘，Enter/点按「添加」提交。
   const [extraDraft, setExtraDraft] = useState('');
-  // 局域网中继：地址复制反馈 + 证书导出落盘路径回显。
-  const [lanCopied, setLanCopied] = useState(false);
+  // 局域网中继：证书导出落盘路径回显（地址复制反馈见上方 useCopyFeedback）。
   const [lanCertSaved, setLanCertSaved] = useState<string | null>(null);
   // 触控接管口令编辑态：草稿只存内存，两次输入一致才提交；口令永不回显。
   const [pinEditing, setPinEditing] = useState(false);
@@ -166,12 +168,11 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
       .catch((err) => rlog.error('remote', 'lan relay toggle failed', undefined, err));
   };
 
-  const copyLanAddr = async (): Promise<void> => {
+  const copyLanAddr = (): void => {
     const url = status?.lanRelay.url;
     if (!url) return;
-    await navigator.clipboard.writeText(url).catch(() => undefined);
-    setLanCopied(true);
-    setTimeout(() => setLanCopied(false), 1500);
+    // 只在真的写成功时才给「已复制」；失败静默（不弹错）但不再假报。
+    void copyText(url, 'lan');
   };
 
   const exportLanCert = async (): Promise<void> => {
@@ -220,11 +221,10 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
     }
   };
 
-  const copySecret = async (): Promise<void> => {
+  const copySecret = (): void => {
     if (!secretValue) return;
-    await navigator.clipboard.writeText(secretValue).catch(() => undefined);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    // 只在真的写成功时才给「已复制」；失败静默（不弹错）但不再假报。
+    void copyText(secretValue, 'secret');
   };
 
   /** hostSecret 轮换：显式 rotateSecret 生成新值（旧密钥立即失效），二次确认后
@@ -445,8 +445,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
                 )}
                 <span className="min-w-0 flex-1 truncate font-mono text-[11.5px]">{status.lanRelay.url ?? t('remoteLanRelayStarting')}</span>
                 {status.lanRelay.url && (
-                  <button onClick={() => void copyLanAddr()} className={BTN_GHOST_CLS}>
-                    {lanCopied ? t('remoteCopyOk') : t('remoteCopy')}
+                  <button onClick={copyLanAddr} className={BTN_GHOST_CLS}>
+                    {isCopied('lan') ? t('remoteCopyOk') : t('remoteCopy')}
                   </button>
                 )}
                 <button onClick={() => void exportLanCert()} className={BTN_GHOST_CLS}>
@@ -694,8 +694,8 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
             />
             {secretShown ? (
               <>
-                <button onClick={() => void copySecret()} className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
-                  {copied ? t('remoteCopyOk') : t('remoteCopy')}
+                <button onClick={copySecret} className="shrink-0 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
+                  {isCopied('secret') ? t('remoteCopyOk') : t('remoteCopy')}
                 </button>
                 <button onClick={() => void regenerateSecret()} className={BTN_GHOST_CLS}>
                   {t('remoteRegenerateSecret')}

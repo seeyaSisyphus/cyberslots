@@ -15,6 +15,7 @@ import type { UnifiedMessage } from '@shared/types';
 import { useT, type MsgKey } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { fmtClock, fmtElapsed, fmtTokens } from '@shared/format';
+import { truncateOneLine } from '@shared/text';
 import FadeScroll from '../FadeScroll';
 
 export type RaceTrajectoryKind = 'user' | 'text' | 'thinking' | 'tool' | 'system' | 'turn_end';
@@ -34,17 +35,12 @@ export interface RaceTrajectoryEvent {
   toolStatus?: string;
 }
 
-function truncate(text: string, max: number): string {
-  const oneLine = text.trim().replace(/\s+/g, ' ');
-  return oneLine.length > max ? `${oneLine.slice(0, max)}…` : oneLine;
-}
-
 function toolDetail(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string | undefined {
   const parts: string[] = [];
   if (m.toolName) parts.push(m.toolName);
   if (m.locations?.length) parts.push(m.locations.join(', '));
   const content = m.content?.text;
-  if (content) parts.push(truncate(content, 220));
+  if (content) parts.push(truncateOneLine(content, 220));
   if (m.durationMs !== undefined) parts.push(`${m.durationMs}ms`);
   return parts.length ? parts.join(' · ') : undefined;
 }
@@ -62,7 +58,7 @@ export function buildRaceTrajectory(messages: readonly UnifiedMessage[] | undefi
           id: m.id,
           kind: 'user',
           turnId: m.turnId,
-          title: truncate(m.text, 80),
+          title: truncateOneLine(m.text, 80),
           detail: m.text,
           createdAt: m.createdAt,
         });
@@ -72,7 +68,7 @@ export function buildRaceTrajectory(messages: readonly UnifiedMessage[] | undefi
           id: m.id,
           kind: 'text',
           turnId: m.turnId,
-          title: truncate(m.text, 120),
+          title: truncateOneLine(m.text, 120),
           detail: m.text,
           createdAt: m.createdAt,
         });
@@ -82,7 +78,7 @@ export function buildRaceTrajectory(messages: readonly UnifiedMessage[] | undefi
           id: m.id,
           kind: 'thinking',
           turnId: m.turnId,
-          title: truncate(m.text, 100),
+          title: truncateOneLine(m.text, 100),
           detail: m.text,
           createdAt: m.createdAt,
         });
@@ -104,7 +100,7 @@ export function buildRaceTrajectory(messages: readonly UnifiedMessage[] | undefi
           id: m.id,
           kind: 'system',
           turnId: m.turnId,
-          title: truncate(m.text, 120),
+          title: truncateOneLine(m.text, 120),
           detail: m.text,
           createdAt: m.createdAt,
         });

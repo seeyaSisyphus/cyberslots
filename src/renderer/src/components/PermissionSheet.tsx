@@ -35,6 +35,7 @@ import { BrandSpinner } from './brand';
 import { isRejectKind } from '@shared/approvalOptions';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { IconButton } from './IconButton';
 
 type Decision = Extract<UnifiedMessage, { kind: 'permission' | 'ask_user' }>;
 
@@ -109,23 +110,25 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
   const pager =
     pending.length > 1 ? (
       <div className="flex shrink-0 items-center gap-0.5 text-ink-faint">
-        <button
+        <IconButton
           onClick={() => setIndex((i) => (i - 1 + pending.length) % pending.length)}
           className="rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
-          title={t('prevItem')}
+          bare
+          label={t('prevItem')}
         >
           <ChevronLeft size={14} />
-        </button>
+        </IconButton>
         <span className="min-w-[36px] text-center text-[11px] tabular-nums">
           {clamped + 1} / {pending.length}
         </span>
-        <button
+        <IconButton
           onClick={() => setIndex((i) => (i + 1) % pending.length)}
           className="rounded p-0.5 transition hover:bg-bg-hover hover:text-ink"
-          title={t('nextItem')}
+          bare
+          label={t('nextItem')}
         >
           <ChevronRight size={14} />
-        </button>
+        </IconButton>
       </div>
     ) : null;
 
@@ -233,29 +236,32 @@ function QuestionCard({
         <div className="flex items-start gap-2 px-4 pb-2 pt-3.5">
           <div className="min-w-0 flex-1 text-[14px] font-semibold leading-snug break-words [overflow-wrap:anywhere]">{msg.question}</div>
           {msg.canBack === true && (
-            <button
+            <IconButton
               onClick={() => onAnswer(ASK_BACK_OPTION_ID)}
-              title={t('prevQuestion')}
+              bare
+              label={t('prevQuestion')}
               className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
             >
               <ChevronLeft size={15} />
-            </button>
+            </IconButton>
           )}
           {pager}
-          <button
+          <IconButton
             onClick={onSnooze}
-            title={t('decideLaterHint')}
+            bare
+            label={t('decideLaterHint')}
             className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <ChevronDown size={15} />
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             onClick={onDismiss}
-            title={t('dismissQuestion')}
+            bare
+            label={t('dismissQuestion')}
             className="shrink-0 rounded p-0.5 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
           >
             <X size={15} />
-          </button>
+          </IconButton>
         </div>
 
         {/* 问题补充正文（KAP question 的 header/body）— 卡内滚动，不撑爆卡片 */}

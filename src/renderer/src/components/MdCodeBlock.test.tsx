@@ -178,7 +178,7 @@ function htmlPreviewSettings(extra: Partial<AppSettings>): AppSettings {
 }
 
 function previewButton(container: HTMLElement, label: string): HTMLButtonElement | null {
-  return container.querySelector('button[title="' + label + '"]');
+  return container.querySelector('button[aria-label="' + label + '"]');
 }
 
 /** 首个发布请求（calls[0] 带 noUncheckedIndexedAccess，取不到时由用例断言兜底）。 */

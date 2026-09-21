@@ -56,6 +56,7 @@ import {
 
 import { useOverlayHostStore } from '../store/overlayHostStore';
 import { useT } from '../i18n';
+import { IconButton } from './IconButton';
 
 export interface HtmlPreviewZoomProps {
   /** 打开瞬间的快照 URL（后续 revision 不再跟随）。 */
@@ -415,45 +416,41 @@ export default function HtmlPreviewZoom({
       >
         <div className="flex shrink-0 items-center gap-1 border-b border-line/60 bg-bg-panel px-3 py-1.5">
           <span className="min-w-0 flex-1 truncate text-[12px] leading-5 text-ink">{title}</span>
-          <button
-            type="button"
+          <IconButton
             className={iconBtn}
-            title={t('htmlPreviewZoomOut')}
-            aria-label={t('htmlPreviewZoomOut')}
+            bare
+            label={t('htmlPreviewZoomOut')}
             onClick={() => zoomBy(1 / ZOOM_LIMITS.step)}
           >
             <ZoomOut size={13} />
-          </button>
+          </IconButton>
           <span className="md-html-preview-zoom-percent w-11 shrink-0 text-center text-[11px] tabular-nums text-ink-faint">
             {percent}%
           </span>
-          <button
-            type="button"
+          <IconButton
             className={iconBtn}
-            title={t('htmlPreviewZoomIn')}
-            aria-label={t('htmlPreviewZoomIn')}
+            bare
+            label={t('htmlPreviewZoomIn')}
             onClick={() => zoomBy(ZOOM_LIMITS.step)}
           >
             <ZoomIn size={13} />
-          </button>
-          <button
-            type="button"
+          </IconButton>
+          <IconButton
             className={iconBtn}
-            title={t('htmlPreviewZoomFit')}
-            aria-label={t('htmlPreviewZoomFit')}
+            bare
+            label={t('htmlPreviewZoomFit')}
             onClick={fitWidth}
           >
             <Maximize size={13} />
-          </button>
-          <button
-            type="button"
+          </IconButton>
+          <IconButton
             className={iconBtn}
-            title={t('htmlPreviewZoomReset')}
-            aria-label={t('htmlPreviewZoomReset')}
+            bare
+            label={t('htmlPreviewZoomReset')}
             onClick={reset}
           >
             <RotateCcw size={13} />
-          </button>
+          </IconButton>
           <button
             type="button"
             className={iconBtn + (gestureEnabled ? ' text-accent' : '')}
@@ -465,36 +462,33 @@ export default function HtmlPreviewZoom({
             {gestureEnabled ? <Hand size={13} /> : <MousePointerClick size={13} />}
           </button>
           {onOpenExternal && (
-            <button
-              type="button"
+            <IconButton
               className={iconBtn}
-              title={t('htmlPreviewOpenBrowser')}
-              aria-label={t('htmlPreviewOpenBrowser')}
+              bare
+              label={t('htmlPreviewOpenBrowser')}
               onClick={() => runAction(onOpenExternal)}
             >
               <ExternalLink size={13} />
-            </button>
+            </IconButton>
           )}
           {onSave && (
-            <button
-              type="button"
+            <IconButton
               className={iconBtn}
-              title={t('htmlPreviewSave')}
-              aria-label={t('htmlPreviewSave')}
+              bare
+              label={t('htmlPreviewSave')}
               onClick={() => runAction(onSave)}
             >
               <Download size={13} />
-            </button>
+            </IconButton>
           )}
-          <button
-            type="button"
+          <IconButton
             className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-            title={t('close')}
-            aria-label={t('close')}
+            bare
+            label={t('close')}
             onClick={onClose}
           >
             <X size={14} />
-          </button>
+          </IconButton>
         </div>
 
         <div

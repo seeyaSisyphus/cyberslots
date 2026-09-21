@@ -6,6 +6,7 @@ import type { AnnotationSelection, ChatSelection, CodeSelection, TerminalSelecti
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, MAX_SELECTION_CHARS, selectionRangeLabel, serializeAnnotationSelection } from '../selections';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { MODAL_DURATION, useOverlayTransition } from '../hooks/useOverlayTransition';
 import { Tip } from './Tip';
 import { BrandHero } from './brand';
@@ -48,7 +49,8 @@ export default function SelectionViewerModal({
   const sel = list[cur] ?? null;
 
   const [wrap, setWrap] = useState(false);
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
+  const { isCopied, copy } = useCopyFeedback();
 
   const isTerm = sel ? isTerminalSelection(sel) : false;
   const isCode = sel ? isCodeSelection(sel) : false;
@@ -115,15 +117,10 @@ export default function SelectionViewerModal({
   /** 发送时将被截断（快照超注入上限）→ 底栏警示，与 SelectionChip 截断徽标同口径。 */
   const willTruncate = (isTerm || isCode) && selText.length > MAX_SELECTION_CHARS;
 
-  const handleCopy = async (): Promise<void> => {
+  const handleCopy = (): void => {
     if (!copyText) return;
-    try {
-      await navigator.clipboard.writeText(copyText);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // 剪贴板异常兜底静默
-    }
+    // 失败静默（不弹错），但也不会假报「已复制」。
+    void copy(copyText);
   };
 
   const handleOpenExplorer = (): void => {
@@ -239,7 +236,7 @@ export default function SelectionViewerModal({
               </Tip>
             )}
 
-            <Tip content={copied ? t('selCopied') : t('selCopyOriginal')}>
+            <Tip content={isCopied() ? t('selCopied') : t('selCopyOriginal')}>
               <button
                 type="button"
                 onClick={handleCopy}
@@ -247,9 +244,9 @@ export default function SelectionViewerModal({
                 className="flex h-7 items-center gap-1.5 rounded-lg border border-line/80 bg-bg-panel px-2.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95 disabled:cursor-not-allowed disabled:opacity-40"
                 aria-label={t('selCopyOriginal')}
               >
-                {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
-                <span className={copied ? 'font-medium text-ok' : ''}>
-                  {copied ? t('selCopied') : t('selCopyOriginal')}
+                {isCopied() ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
+                <span className={isCopied() ? 'font-medium text-ok' : ''}>
+                  {isCopied() ? t('selCopied') : t('selCopyOriginal')}
                 </span>
               </button>
             </Tip>

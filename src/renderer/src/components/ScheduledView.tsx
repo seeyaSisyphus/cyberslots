@@ -24,7 +24,7 @@ import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachment
 import { Tip } from './Tip';
 import { SlideTabs } from './SlideTabs';
 import { CronBuilder } from './cron/CronBuilder';
-import { describeCrons, describeOnce } from './cron/cronFmt';
+import { describeCrons, describeOnce } from '@shared/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
@@ -199,7 +199,7 @@ export default function ScheduledView(): JSX.Element | null {
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className={`flex max-h-[88vh] w-[800px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-[24px] border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
+        className={`flex max-h-[88vh] w-[800px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-modal border border-line bg-bg shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}
       >
         <div className="flex items-center justify-between px-5 pb-2 pt-4">
           {/* 新建/编辑时标题直接切到「新建定时任务」，不再在右侧放个看着像按钮的图标 */}

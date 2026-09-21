@@ -14,6 +14,7 @@ import type { AppSettings, DocumentAttachmentSettings, DocumentModelOverride, En
 import { ENGINE_LABELS } from '@shared/types';
 import { useT } from '../i18n';
 import { Section } from './SettingsView';
+import { IconButton } from './IconButton';
 
 interface DocumentsSectionProps {
   settings: AppSettings;
@@ -138,14 +139,14 @@ export function DocumentsSection({ settings, commit }: DocumentsSectionProps): J
                     <span className="ml-1.5 font-mono text-[10.5px] text-ink-faint">{o.extensions.join(', ')}</span>
                   ) : null}
                 </span>
-                <button
-                  type="button"
-                  title={t('docOverrideRemove')}
+                <IconButton
+                  bare
+                  label={t('docOverrideRemove')}
                   onClick={() => patch({ overrides: cfg.overrides.filter((_, idx) => idx !== i) })}
                   className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                 >
                   <Trash2 size={12} />
-                </button>
+                </IconButton>
               </div>
             ))}
           </div>

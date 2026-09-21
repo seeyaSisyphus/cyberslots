@@ -16,7 +16,9 @@ import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { MdFenceScope } from '../mdFence';
+import { repairStrayFence } from '@shared/mdFence';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
@@ -167,7 +169,8 @@ export default function PlanDocPanel({
     const m = s.ui[sessionId]?.messages.find((mm) => mm.id === previewMsgId);
     return m?.kind === 'text' ? m.planExitRequestId : undefined;
   });
-  const [copied, setCopied] = useState(false);
+  // 复制反馈统一走 useCopyFeedback（成功才变对勾、定时器随卸载清理）。
+  const { isCopied, copy: copyText } = useCopyFeedback();
   const scrollRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLElement>(null);
   const title = extractPlanTitle(text) ?? t('planDocTitle');
@@ -337,10 +340,7 @@ export default function PlanDocPanel({
 
   // ── Actions ──────────────────────────────────────────────────
   const copy = (): void => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    });
+    void copyText(text);
   };
 
   const implement = (): void => {
@@ -405,7 +405,7 @@ export default function PlanDocPanel({
         )}
         <Tip content={t('planCopy')}>
         <button onClick={copy} className="rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
-          {copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
+          {isCopied() ? <Check size={13} className="text-ok" /> : <Copy size={13} />}
         </button>
         </Tip>
         <Tip content={t('planDownload')}>
@@ -445,7 +445,8 @@ export default function PlanDocPanel({
 
         {/* Markdown 内容（z-[1]：在高亮之上以保持可选中） */}
         <div className={`relative z-[1] md-body py-3 text-[13px] pl-4 ${highlights.length > 0 ? 'pr-8' : 'pr-4'}`}>
-          <MdFenceScope text={text}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{text}</ReactMarkdown></MdFenceScope>
+          {/* repairStrayFence：模型漏写开栏时，游离 ``` 会把其后整篇正文吞进代码块（实测事故）。 */}
+          <MdFenceScope text={repairStrayFence(text)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{repairStrayFence(text)}</ReactMarkdown></MdFenceScope>
         </div>
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}
