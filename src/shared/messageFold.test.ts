@@ -1,0 +1,329 @@
+/**
+ * messageFold parity 锚点 —— 折叠是「事件 → 消息列表」的唯一真源
+ *（主进程 messageStore 据此落盘），这里的每个分支都是行为契约。
+ *
+ * 确定性：ctx 注入 now/uuid，断言不依赖真实时钟与随机数。
+ */
+import { describe, expect, it } from 'vitest';
+
+import type { EngineEvent, PlanEntry, UnifiedMessage } from './types';
+import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText } from './messageFold';
+
+let seq = 0;
+const uuid = () => `id-${++seq}`;
+const NOW = 1_000_000;
+const ctx = { now: () => NOW, uuid };
+
+const text = (id: string, turnId: number, t: string, streaming = false): Extract<UnifiedMessage, { kind: 'text' }> =>
+  ({ kind: 'text', id, turnId, text: t, streaming, createdAt: NOW });
+const user = (id: string, turnId: number, t: string): UnifiedMessage =>
+  ({ kind: 'user', id, turnId, text: t, createdAt: NOW }) as UnifiedMessage;
+const plan = (id: string, turnId: number, entries: PlanEntry[]): UnifiedMessage =>
+  ({ kind: 'plan', id, turnId, entries, createdAt: NOW }) as UnifiedMessage;
+const tool = (id: string, turnId: number, toolCallId: string, status: 'pending' | 'in_progress' | 'completed' | 'failed' | 'canceled', extra?: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>>): UnifiedMessage =>
+  ({ kind: 'tool_call', id, turnId, toolCallId, title: toolCallId, toolKind: 'other', status, createdAt: NOW, ...extra }) as UnifiedMessage;
+const err = (id: string, turnId: number, message: string): UnifiedMessage =>
+  ({ kind: 'error', id, turnId, message, createdAt: NOW }) as UnifiedMessage;
+
+const fold = (msgs: UnifiedMessage[], ev: EngineEvent, c?: Parameters<typeof foldMessages>[2]) => foldMessages(msgs, ev, c);
+
+beforeEach(() => {
+  seq = 0;
+});
+
+import { beforeEach } from 'vitest';
+
+describe('foldMessages · 旧 foldMessage 分支', () => {
+  it('turn.started：仅当末尾是 turnId -1/0 的 user 气泡才回填回合号', () => {
+    const bubble = user('u1', -1, '你好');
+    expect((fold([bubble], { type: 'turn.started', turnId: 7 }, ctx)[0] as { turnId: number }).turnId).toBe(7);
+    const echo = user('u2', 0, '远程');
+    expect((fold([echo], { type: 'turn.started', turnId: 9 }, ctx)[0] as { turnId: number }).turnId).toBe(9);
+    // 气泡后面已有内容 → 不误贴（引擎自发回合）
+    const tail = text('t1', 3, '已有回答');
+    const same = fold([user('u3', -1, '旧'), tail], { type: 'turn.started', turnId: 5 }, ctx);
+    expect((same[0] as { turnId: number }).turnId).toBe(-1);
+    // 末尾不是 user → 原样
+    const keep = fold([tail], { type: 'turn.started', turnId: 5 }, ctx);
+    expect(keep[0]).toBe(tail);
+  });
+
+  it('user.echo：追加用户气泡，messageId 优先于生成 id', () => {
+    const out = fold([], { type: 'user.echo', turnId: 1, text: 'hi', messageId: 'mid-1' }, ctx);
+    expect(out[0]).toMatchObject({ kind: 'user', id: 'mid-1', turnId: 1, text: 'hi' });
+    const out2 = fold([], { type: 'user.echo', turnId: 1, text: 'hi', sentAsGoal: true }, ctx);
+    expect(out2[0]).toMatchObject({ kind: 'user', id: 'id-1', sentAsGoal: true });
+  });
+
+  it('text.delta：同段续写（尾替换，前序引用不变）', () => {
+    const head = text('h', 1, '前文');
+    const s1 = fold([head], { type: 'text.delta', turnId: 1, text: '你' }, ctx);
+    const s2 = fold(s1, { type: 'text.delta', turnId: 1, text: '好' }, ctx);
+    expect(s2).toHaveLength(2);
+    expect(s2[0]).toBe(head);
+    expect((s2[1] as { text: string }).text).toBe('你好');
+    expect((s2[1] as { streaming: boolean }).streaming).toBe(true);
+  });
+
+  it('text.delta：新段前给上一段流式收尾（streaming 归 false）', () => {
+    const s1 = fold([], { type: 'thinking.delta', turnId: 1, text: '想' }, ctx);
+    const s2 = fold(s1, { type: 'text.delta', turnId: 1, text: '答' }, ctx);
+    expect(s2[0]).toMatchObject({ kind: 'thinking', streaming: false, durationMs: 0 });
+    expect(s2[1]).toMatchObject({ kind: 'text', streaming: true, text: '答' });
+  });
+
+  it('thinking.delta：空 delta 纯时长回填到本回合最近思考段', () => {
+    let msgs = fold([], { type: 'thinking.delta', turnId: 1, text: '想' }, ctx);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '答' }, ctx); // 思考段被收尾
+    const out = fold(msgs, { type: 'thinking.delta', turnId: 1, text: '', durationMs: 3210 }, ctx);
+    expect((out[0] as { durationMs?: number }).durationMs).toBe(3210);
+    expect(out).toHaveLength(2); // 不新增段
+  });
+
+  it('text.delta：未应答提问卡前的迟到正文插到卡前（opencode 形态）', () => {
+    let msgs = fold([], { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: '选哪个？', options: [] }, ctx);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '提问前的正文' }, ctx);
+    expect(msgs.map((m) => m.kind)).toEqual(['text', 'ask_user']);
+    // 续写并入卡前同段（不生成碎块）
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '续' }, ctx);
+    expect(msgs.map((m) => m.kind)).toEqual(['text', 'ask_user']);
+    expect((msgs[0] as { text: string }).text).toBe('提问前的正文续');
+  });
+
+  it('tool.upsert：同 id 就地刷新不收尾流式段；新工具才 endStreaming', () => {
+    let msgs = fold([], { type: 'text.delta', turnId: 1, text: '探索中' }, ctx);
+    msgs = fold(msgs, { type: 'tool.upsert', turnId: 1, toolCallId: 'c1', title: 'Read', status: 'in_progress' }, ctx);
+    expect((msgs[0] as { streaming: boolean }).streaming).toBe(false); // 新工具收尾上文
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '继续' }, ctx);
+    const before = msgs[1];
+    msgs = fold(msgs, { type: 'tool.upsert', turnId: 1, toolCallId: 'c1', status: 'completed' }, ctx);
+    expect(msgs).toHaveLength(3);
+    expect((msgs[2] as { streaming: boolean }).streaming).toBe(true); // 就地刷新不动尾部流式段
+    expect(msgs[1]).not.toBe(before);
+    expect(msgs[1]).toMatchObject({ status: 'completed', durationMs: 0 }); // 终态定格耗时
+  });
+
+  it('tool.upsert：taskPrompt 与 subagent.agentType 保活（增量帧不顶掉派发帧）', () => {
+    let msgs = fold([], {
+      type: 'tool.upsert', turnId: 1, toolCallId: 't1', toolName: 'task', status: 'in_progress',
+      content: { taskPrompt: '任务书', subagent: { agentType: 'explore', model: 'm1' } },
+    }, ctx);
+    msgs = fold(msgs, {
+      type: 'tool.upsert', turnId: 1, toolCallId: 't1',
+      content: { progress: { line: 'doing', tail: ['a'], events: undefined, transcript: undefined } as never },
+    }, ctx);
+    const content = (msgs[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>).content!;
+    expect(content.taskPrompt).toBe('任务书');
+    expect(content.subagent).toMatchObject({ agentType: 'explore', model: 'm1' });
+    expect(content.progress?.line).toBe('doing');
+  });
+
+  it('plan.update：sessionLevel 重挂尾部；同回合就地刷新；否则追加', () => {
+    const entries: PlanEntry[] = [{ content: 'x', status: 'pending' }];
+    let msgs = fold([], { type: 'plan.update', turnId: 1, entries, sessionLevel: true }, ctx);
+    expect(msgs[0]).toMatchObject({ kind: 'plan', sessionLevel: true });
+    // 再来一条 sessionLevel 同 turnId → 重挂尾部（id 保持）
+    const id0 = msgs[0]!.id;
+    msgs = [text('x', 9, '间隔'), ...msgs];
+    msgs = fold(msgs, { type: 'plan.update', turnId: 1, entries, sessionLevel: true }, ctx);
+    expect(msgs[msgs.length - 1]).toMatchObject({ kind: 'plan', id: id0 });
+    // 非 sessionLevel：同回合就地刷新
+    let m2 = fold([], { type: 'plan.update', turnId: 2, entries }, ctx);
+    m2 = fold(m2, { type: 'plan.update', turnId: 2, entries: [{ content: 'y', status: 'completed' }] }, ctx);
+    expect(m2).toHaveLength(1);
+    expect((m2[0] as { entries: PlanEntry[] }).entries[0]).toMatchObject({ content: 'y', status: 'completed' });
+  });
+
+  it('plan.document：同文去重 + 同回合单卡', () => {
+    const doc = { type: 'plan.document', turnId: 1, text: '# 计划\n\n正文', questionRequestId: 'q' } as const;
+    let msgs = fold([], doc, ctx);
+    expect(msgs[0]).toMatchObject({ kind: 'text', planDoc: true, planExitRequestId: 'q' });
+    const again = fold(msgs, doc, ctx);
+    expect(again).toHaveLength(1);
+  });
+
+  it('permission.request：同 requestId 提问卡复位（清作答痕迹）', () => {
+    let msgs = fold([], { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: '题1', options: [] }, ctx);
+    msgs = fold(msgs, { type: 'permission.resolved', requestId: 'q1', optionId: 'a' }, ctx);
+    expect((msgs[0] as { answeredOptionId?: string }).answeredOptionId).toBe('a');
+    msgs = fold(msgs, { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: '题1-改', options: [] }, ctx);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ question: '题1-改', answeredOptionId: undefined, resolvedAt: undefined });
+  });
+
+  it('permission.request planReview：计划全文落 planDoc 卡 + 降级同回合旧卡', () => {
+    // 先有一张流式提升的草案卡
+    let msgs: UnifiedMessage[] = [{ ...text('draft', 1, '# 草案', false), planDoc: true }];
+    msgs = fold(msgs, {
+      type: 'permission.request', turnId: 1, requestId: 'r1', isQuestion: false,
+      title: '批准计划', body: '# 正式方案', planReview: true, options: [],
+    }, ctx);
+    const docs = msgs.filter((m) => m.kind === 'text' && m.planDoc);
+    expect(docs).toHaveLength(1);
+    expect((docs[0] as { text: string }).text).toBe('# 正式方案');
+    expect((msgs[0] as { planDoc?: boolean }).planDoc).toBe(false); // 草案被降级
+    expect(msgs[msgs.length - 1]).toMatchObject({ kind: 'permission', planReview: true });
+  });
+
+  it('permission.resolved：单选/多选/自定义 note/哨兵', () => {
+    const mkQ = () => fold([], { type: 'permission.request', turnId: 1, requestId: 'q1', isQuestion: true, title: 't', options: [] }, ctx);
+    // 多选
+    let msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', optionId: ['a', 'b'] }, ctx);
+    expect(msgs[0]).toMatchObject({ answeredOptionIds: ['a', 'b'], answeredOptionId: 'a' });
+    // 自定义回答 → __note__
+    msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1', note: '  自己写  ' }, ctx);
+    expect(msgs[0]).toMatchObject({ answeredOptionId: '__note__', answeredNote: '自己写' });
+    // 无选项无 note → __cancelled__
+    msgs = fold(mkQ(), { type: 'permission.resolved', requestId: 'q1' }, ctx);
+    expect((msgs[0] as { answeredOptionId?: string }).answeredOptionId).toBe('__cancelled__');
+  });
+
+  it('turn.ended：中断回合未终态工具卡标取消；正常收尾 task 卡收敛完成；background 卡豁免', () => {
+    const cards = [
+      tool('a', 1, 'c-normal', 'in_progress'),
+      tool('b', 1, 'c-task', 'in_progress', { toolName: 'task' }),
+      tool('c', 1, 'c-bg', 'in_progress', { content: { background: true } }),
+    ];
+    // 中断
+    let out = fold(cards, { type: 'turn.ended', turnId: 1, stopReason: 'cancelled' }, { ...ctx, aborted: true });
+    expect(out[0]).toMatchObject({ status: 'canceled' });
+    expect(out[1]).toMatchObject({ status: 'canceled' });
+    expect(out[2]).toMatchObject({ status: 'canceled' }); // aborted 优先于 background 豁免
+    // 正常收尾
+    out = fold(cards, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, aborted: false, engine: 'claude', modelId: 'm' });
+    expect(out[0]).toMatchObject({ status: 'in_progress' }); // 普通卡保留等终态
+    expect(out[1]).toMatchObject({ status: 'completed' }); // task 卡收敛完成
+    expect(out[2]).toMatchObject({ status: 'in_progress' }); // background 豁免
+    // turn_end 盖章 engine/modelId
+    expect(out[out.length - 1]).toMatchObject({ kind: 'turn_end', engine: 'claude', modelId: 'm' });
+  });
+
+  it('turn.ended：未答授权/提问卡标取消；error/background 无 showStats 不产统计行', () => {
+    let msgs = fold([], { type: 'permission.request', turnId: 1, requestId: 'p1', isQuestion: false, title: 't', options: [] }, ctx);
+    msgs = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'error' }, ctx);
+    expect((msgs[0] as { answeredOptionId?: string }).answeredOptionId).toBe('__cancelled__');
+    expect(msgs.some((m) => m.kind === 'turn_end')).toBe(false); // error 不产统计行
+    // showStats 例外（goal 续跑）
+    const withStats = fold([], { type: 'turn.ended', turnId: 1, stopReason: 'background', showStats: true }, ctx);
+    expect(withStats.some((m) => m.kind === 'turn_end')).toBe(true);
+  });
+
+  it('error：追加错误卡（无 turnId 落 -1）', () => {
+    const out = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
+    expect(out[0]).toMatchObject({ kind: 'error', turnId: -1, message: 'boom' });
+  });
+});
+
+describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {
+  it('text.delta planDoc 提升：planMode + planStreamsAsText 引擎 + 像文档', () => {
+    // antigravity 是 planStreamsAsText=true 的引擎
+    const long = '# 方案\n\n- 要点一\n- 要点二';
+    const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'antigravity' });
+    expect((out[0] as { planDoc?: boolean }).planDoc).toBe(true);
+    // codex 走原生计划通道，正文流不提升
+    const no = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'codex' });
+    expect((no[0] as { planDoc?: boolean }).planDoc).toBeFalsy();
+    // 裸 JSON 不提升
+    const json = fold([], { type: 'text.delta', turnId: 1, text: '{"tool":1}' }, { ...ctx, planMode: true, engine: 'antigravity' });
+    expect((json[0] as { planDoc?: boolean }).planDoc).toBeFalsy();
+    // 非 planMode 不提升
+    const off = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: false, engine: 'antigravity' });
+    expect((off[0] as { planDoc?: boolean }).planDoc).toBeFalsy();
+  });
+
+  it('usage.update：回填末尾 turn_end 的 contextUsed/contextMax（只补空位）', () => {
+    let msgs = fold([], { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, ctx);
+    msgs = fold(msgs, { type: 'usage.update', used: 100, size: 200 }, ctx);
+    expect((msgs[0] as Extract<UnifiedMessage, { kind: 'turn_end' }>).usage).toMatchObject({ contextUsed: 100, contextMax: 200 });
+    // 末条不是 turn_end → 不动
+    const other = fold([text('t', 1, 'x')], { type: 'usage.update', used: 1, size: 2 }, ctx);
+    expect(other[0]).toMatchObject({ kind: 'text' });
+  });
+
+  it('session.status：idle/error/closed 收敛进行中待办为 pending；running 不动', () => {
+    const msgs = [plan('p', 1, [{ content: 'a', status: 'in_progress' }, { content: 'b', status: 'completed' }])];
+    const out = fold(msgs, { type: 'session.status', status: 'idle' }, ctx);
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'plan' }>).entries.map((e) => e.status)).toEqual(['pending', 'completed']);
+    const same = fold(msgs, { type: 'session.status', status: 'running' }, ctx);
+    expect(same[0]).toBe(msgs[0]);
+  });
+
+  it('system.notice：落 turnId=-1 的系统消息', () => {
+    const out = fold([], { type: 'system.notice', turnId: 3, text: 'MCP 降级' }, ctx);
+    expect(out[0]).toMatchObject({ kind: 'system', turnId: -1, text: 'MCP 降级' });
+  });
+
+  it('modes.update：plan→build 标记 planExitRequestId 卡已实施；build→plan 不动', () => {
+    const docCard = { ...text('d', 1, '# 方案'), planDoc: true, planExitRequestId: 'q1' };
+    const out = fold([docCard], { type: 'modes.update', current: 'auto', available: [], planMode: false }, { ...ctx, planMode: true, engine: 'claude' });
+    expect((out[0] as { planImplemented?: boolean }).planImplemented).toBe(true);
+    // 反向不动
+    const back = fold([docCard], { type: 'modes.update', current: 'default', available: [], planMode: true }, { ...ctx, planMode: false, engine: 'claude' });
+    expect((back[0] as { planImplemented?: boolean }).planImplemented).toBeFalsy();
+    // 引擎不支持 plan 轴（dsh）→ 新值夹 false：plan→build 成立
+    const dsh = fold([docCard], { type: 'modes.update', current: 'default', available: [], planMode: true }, { ...ctx, planMode: true, engine: 'dsh' });
+    expect((dsh[0] as { planImplemented?: boolean }).planImplemented).toBe(true);
+  });
+
+  it('turn.retry.*：脚注定位本回合错误卡并回填；recovered 幂等且按语言', () => {
+    let msgs = [err('e1', 4, '网络错误')];
+    msgs = fold(msgs, { type: 'turn.retry.scheduled', turnId: 4, retryId: 'r', attempt: 1, maxAttempts: 3, delayMs: 1000, nextAt: 123, message: '网络错误' }, ctx);
+    expect((msgs[0] as Extract<UnifiedMessage, { kind: 'error' }>).retry).toMatchObject({ attempt: 1, maxAttempts: 3, nextAt: 123, exhausted: false });
+    msgs = fold(msgs, { type: 'turn.retry.exhausted', turnId: 4, retryId: 'r', attempts: 3, message: '网络错误' }, ctx);
+    expect((msgs[0] as Extract<UnifiedMessage, { kind: 'error' }>).retry).toMatchObject({ attempt: 3, maxAttempts: 3, exhausted: true });
+    // recovered：中文后缀 + 幂等
+    msgs = fold(msgs, { type: 'turn.retry.recovered', turnId: 4, retryId: 'r', attempts: 2 }, { ...ctx, lang: 'zh' });
+    msgs = fold(msgs, { type: 'turn.retry.recovered', turnId: 4, retryId: 'r', attempts: 2 }, { ...ctx, lang: 'zh' });
+    expect((msgs[0] as Extract<UnifiedMessage, { kind: 'error' }>).message).toBe('网络错误（已自动恢复）');
+    expect((msgs[0] as Extract<UnifiedMessage, { kind: 'error' }>).retry?.recovered).toBe(true);
+    // 英文
+    const en = fold([err('e2', 1, 'boom')], { type: 'turn.retry.recovered', turnId: 1, retryId: 'r', attempts: 1 }, { ...ctx, lang: 'en' });
+    expect((en[0] as Extract<UnifiedMessage, { kind: 'error' }>).message).toBe('boom (auto-recovered)');
+    // cancelled
+    const c = fold([err('e3', 1, 'x')], { type: 'turn.retry.cancelled', turnId: 1, retryId: 'r' }, ctx);
+    expect((c[0] as Extract<UnifiedMessage, { kind: 'error' }>).retry?.cancelled).toBe(true);
+    // 无卡可打 → 原样
+    const none = fold([], { type: 'turn.retry.scheduled', turnId: 1, retryId: 'r', attempt: 1, maxAttempts: 3, delayMs: 1, nextAt: 1, message: 'm' }, ctx);
+    expect(none).toHaveLength(0);
+  });
+
+  it('不处理的事件原样返回（同引用）', () => {
+    const msgs = [text('t', 1, 'x')];
+    const out = fold(msgs, { type: 'commands.update', commands: [] }, ctx);
+    expect(out).toBe(msgs);
+    const note = fold(msgs, { type: 'session.noteAppended', message: text('n', -1, '公告') }, ctx);
+    expect(note).toBe(msgs); // 公告同步走渲染层专属通道，不进折叠（防主进程双写）
+  });
+});
+
+describe('planDoc 工具件（从渲染层迁入）', () => {
+  it('planStreamsAsText 逐引擎显式表态', () => {
+    expect(planStreamsAsText('kimi')).toBe(false);
+    expect(planStreamsAsText('claude')).toBe(false);
+    expect(planStreamsAsText('opencode')).toBe(false);
+    expect(planStreamsAsText('omp')).toBe(false);
+    expect(planStreamsAsText('codex')).toBe(false);
+    expect(planStreamsAsText('dsh')).toBe(true);
+    expect(planStreamsAsText('antigravity')).toBe(true); // 冻结，保持原行为
+    expect(planStreamsAsText(undefined)).toBe(true);
+  });
+
+  it('collapsePlanDocsPerTurn：只留同回合最新一张', () => {
+    const draft = { ...text('a', 1, 'x'), planDoc: true };
+    const other = { ...text('b', 2, 'y'), planDoc: true }; // 跨回合不受影响
+    const final = { ...text('c', 1, 'z'), planDoc: true };
+    const { messages, demotedIds } = collapsePlanDocsPerTurn([draft, other, final], 1);
+    expect(demotedIds).toEqual(['a']);
+    expect((messages[0] as { planDoc?: boolean }).planDoc).toBe(false);
+    expect((messages[1] as { planDoc?: boolean }).planDoc).toBe(true);
+    expect((messages[2] as { planDoc?: boolean }).planDoc).toBe(true);
+  });
+
+  it('looksLikePlanDoc：裸 JSON/空文不提升', () => {
+    expect(looksLikePlanDoc('')).toBe(false);
+    expect(looksLikePlanDoc('{"a":1}')).toBe(false);
+    expect(looksLikePlanDoc('# 标题')).toBe(true);
+    expect(looksLikePlanDoc('- 列表')).toBe(true);
+    expect(looksLikePlanDoc('x'.repeat(301))).toBe(true);
+  });
+});

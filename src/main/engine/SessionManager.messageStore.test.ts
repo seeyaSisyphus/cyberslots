@@ -1,0 +1,242 @@
+/**
+ * SessionManager × messageStore 集成测试 —— 权威迁移的核心接线：
+ * 引擎事件在 forward() 折叠进主进程消息库（ops 随信封下发 + turn.ended 快照
+ * 与 digest），渲染层只是视图；磁盘读不再依赖渲染层在不在场。
+ *
+ * 同 SessionManager.checkpoint.test.ts 的夹具（vi.mock('electron') + tmp userData）。
+ */
+import { mkdtempSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { EngineEvent, EngineEventEnvelope, EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+
+import { SessionManager } from './SessionManager';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+
+const dirs: string[] = [];
+/** 本用例集建过的 SessionManager：收尾前必须先等它们各自的写链落地。
+ *  原因（实测 A/B 撞车）：forward() 的 turn.ended 快照是 fire-and-forget，
+ *  消息库的 dir 取值又是**写那一刻**才解析的；用例不等写链就进 afterEach
+ *  换 state.dir / 删目录，迟到的那笔写会落到**下一个用例**的目录里，与它的
+ *  快照抢同一个 messages/<id>.json.tmp —— 先到的 rename 吃掉 tmp，后到的
+ *  ENOENT（「渲染层全程不在场」用例由此随机红）。 */
+const managers: SessionManager[] = [];
+afterEach(async () => {
+  for (const sm of managers.splice(0)) {
+    await sm.flushMessageWrites().catch(() => undefined);
+  }
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'sm-msgstore-'));
+  dirs.push(state.dir);
+});
+
+function makeSM(): SessionManager {
+  const sm = new SessionManager(
+    { get: () => ({ cnyRate: 7.2, errorRetry: { enabled: false }, notifications: {}, workspaces: [] }) } as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    {} as never,
+    { entries: () => [], record: () => undefined } as never,
+  );
+  managers.push(sm);
+  return sm;
+}
+
+function metaOf(id: string, engine: EngineId): SessionMeta {
+  return {
+    id, engine, title: id, cwd: '', chatMode: 'chat',
+    modelId: 'deepseek-chat', permissionMode: 'default', planMode: false,
+    status: 'idle', createdAt: 1, updatedAt: 1, pinned: false,
+  } as SessionMeta;
+}
+
+function injectSession(sm: SessionManager, id: string, engine: EngineId): void {
+  (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
+    meta: metaOf(id, engine),
+    adapter: null,
+    adapterLastUsedAt: Date.now(),
+    bgAlive: 0,
+    bgPending: 0,
+  });
+}
+
+const fire = (sm: SessionManager, sessionId: string, event: EngineEvent): void =>
+  (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent(sessionId, event);
+
+const snapFile = (id: string) => join(state.dir, 'messages', `${id}.json`);
+const jrnlFile = (id: string) => join(state.dir, 'messages', `${id}.journal.jsonl`);
+
+/** 捕获转发批（渲染层 target 桩）。 */
+function attachTarget(sm: SessionManager): EngineEventEnvelope[][] {
+  const batches: EngineEventEnvelope[][] = [];
+  (sm as unknown as { attach: (t: unknown) => void }).attach({
+    isDestroyed: () => false,
+    send: (_ch: string, batch: EngineEventEnvelope[]) => batches.push(batch),
+  });
+  return batches;
+}
+
+/** 立即兑现 16ms 合批（不等定时器）。 */
+function flushBatch(sm: SessionManager): void {
+  (sm as unknown as { flushBatch: () => void }).flushBatch();
+}
+
+describe('SessionManager × messageStore 接线', () => {
+  it('引擎事件折叠进主进程消息库：磁盘真相不依赖渲染层', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    const batches = attachTarget(sm);
+
+    fire(sm, 's1', { type: 'user.echo', turnId: 0, text: '干活', messageId: 'u1' });
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '先看' });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '再说 `code`' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+
+    // 消息库内容：user 回填回合号 + 正文拼接 + turn_end 盖章
+    const msgs = sm.getMessages('s1');
+    expect(msgs.map((m) => m.kind)).toEqual(['user', 'text', 'turn_end']);
+    expect(msgs[0]).toMatchObject({ kind: 'user', turnId: 1, text: '干活' });
+    expect(msgs[1]).toMatchObject({ text: '先看再说 `code`', streaming: false });
+    expect(msgs[2]).toMatchObject({ kind: 'turn_end', engine: 'claude', modelId: 'deepseek-chat' });
+
+    // turn.ended 后：快照落盘、journal 已重置
+    expect(existsSync(snapFile('s1'))).toBe(true);
+    expect(existsSync(jrnlFile('s1'))).toBe(false);
+
+    // ops 随信封下发（渲染层视图靠它增量更新）
+    flushBatch(sm);
+    const allEnvs = batches.flat();
+    const withOps = allEnvs.filter((e) => e.ops?.length);
+    expect(withOps.length).toBeGreaterThan(0);
+    // turn.ended 信封带 digest
+    const endEnv = allEnvs.find((e) => e.event.type === 'turn.ended');
+    expect(endEnv?.digest).toBeTruthy();
+  });
+
+  it('journal 追加在流式期即落盘（不等回合结束），崩溃可恢复', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    attachTarget(sm);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '半截正文' });
+    // 强刷（模拟 250ms 攒批到点）——但不 snapshot、不 turn.ended
+    (sm as unknown as { messageStore: { flush: (s: string) => void } }).messageStore.flush('s1');
+    await sm.flushMessageWrites('s1');
+
+    // 「闪退」：弃置实例 + 同目录新实例重读（journal 重放）
+    const sm2 = makeSM();
+    injectSession(sm2, 's1', 'claude');
+    const msgs = sm2.getMessages('s1');
+    expect(msgs.some((m) => m.kind === 'text' && m.text.includes('半截正文'))).toBe(true);
+  });
+
+  it('乐观用户气泡幂等：announceUser 与 prompt 落库同 id 不重复', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    attachTarget(sm);
+    sm.announceUser('s1', '远程提问', undefined, 'm-1');
+    // prompt 通道同 id 再落一次（含 selections/webDebugCard 全字段）——原位替换不翻倍
+    (sm as unknown as {
+      appendUserMessageFromPrompt: (s: string, o: Record<string, unknown>) => void;
+    }).appendUserMessageFromPrompt('s1', { userMessageId: 'm-1', text: '远程提问' });
+    const msgs = sm.getMessages('s1');
+    expect(msgs.filter((m) => m.id === 'm-1')).toHaveLength(1);
+  });
+
+  it('系统公告：deliverSessionSystemNote 落库 + noteAppended 回声', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    const batches = attachTarget(sm);
+    const note: UnifiedMessage = { kind: 'system', id: 'note-1', turnId: -1, text: '公告', createdAt: 1 };
+    (sm as unknown as { deliverSessionSystemNote: (s: string, n: UnifiedMessage) => void }).deliverSessionSystemNote('s1', note);
+    expect(sm.getMessages('s1').some((m) => m.id === 'note-1')).toBe(true);
+    flushBatch(sm);
+    const echoed = batches.flat().some((e) => e.event.type === 'session.noteAppended' && e.event.message.id === 'note-1');
+    expect(echoed).toBe(true);
+  });
+
+  it('Goal 完成公告：回合在跑暂存，turn.ended 补插在 turn_end 之后', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    const batches = attachTarget(sm);
+    // goal 激活 → 回合开跑 → 进行中收到 complete（暂存）
+    fire(sm, 's1', { type: 'goal.update', goal: { objective: '目标A', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 } });
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+    fire(sm, 's1', { type: 'goal.update', goal: { objective: '目标A', status: 'complete', tokensUsed: 10, timeUsedSeconds: 61 } });
+    expect(sm.getMessages('s1').some((m) => m.kind === 'system' && m.text.includes('目标A'))).toBe(false); // 还在暂存
+    // 回合收尾 → 补插且排在 turn_end 之后
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'idle';
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    const msgs = sm.getMessages('s1');
+    const kinds = msgs.map((m) => m.kind);
+    expect(kinds).toEqual(['turn_end', 'system']);
+    expect((msgs[1] as { text: string }).text).toContain('目标A');
+    expect((msgs[1] as { text: string }).text).toContain('1 分 1 秒');
+    // noteAppended 回声同批下发
+    flushBatch(sm);
+    expect(batches.flat().some((e) => e.event.type === 'session.noteAppended')).toBe(true);
+  });
+
+  it('后台任务完成公告：合并窗收拢 + notice 结构化载荷', async () => {
+    vi.useFakeTimers();
+    try {
+      const sm = makeSM();
+      injectSession(sm, 's1', 'claude');
+      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'running';
+      fire(sm, 's1', { type: 'background.status', change: 'terminated', alive: 1, pending: 0, title: '任务甲' });
+      fire(sm, 's1', { type: 'background.status', change: 'terminated', alive: 0, pending: 0, title: '任务乙' });
+      await vi.advanceTimersByTimeAsync(1300);
+      const msgs = sm.getMessages('s1').filter((m) => m.kind === 'system');
+      expect(msgs).toHaveLength(1);
+      expect((msgs[0] as { notice?: { count: number; names: string[] } }).notice).toMatchObject({ count: 2, names: ['任务甲', '任务乙'] });
+      expect((msgs[0] as { text: string }).text).toContain('任务甲');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('渲染层全程不在场（窗口销毁/冻结）：磁盘仍完整记录整回合', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    // 渲染帧销毁态：批次全部被丢弃（渲染层啥也收不到），但消息库照常折叠落盘。
+    (sm as unknown as { attach: (t: unknown) => void }).attach({ isDestroyed: () => true, send: () => undefined });
+    fire(sm, 's1', { type: 'user.echo', turnId: 0, text: '任务', messageId: 'u1' });
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '前半 `code` ' });
+    fire(sm, 's1', { type: 'text.delta', turnId: 1, text: '后半' });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    // 磁盘快照完整（渲染层在不在场与数据安全从此无关 —— 2026-09-20 事故的根治点）
+    const disk = JSON.parse(readFileSync(snapFile('s1'), 'utf8')) as UnifiedMessage[];
+    expect(disk.map((m) => m.kind)).toEqual(['user', 'text', 'turn_end']);
+    expect(disk[1]).toMatchObject({ text: '前半 `code` 后半' });
+  });
+
+  it('会话删除清理三文件（快照/journal/undo-bak）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    attachTarget(sm);
+    fire(sm, 's1', { type: 'user.echo', turnId: 0, text: 'x' });
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    writeFileSync(join(state.dir, 'messages', 's1.undo-bak.json'), '[]', 'utf8');
+    expect(existsSync(snapFile('s1'))).toBe(true);
+    await (sm as unknown as { messageStore: { delete: (s: string) => Promise<void> } }).messageStore.delete('s1');
+    expect(existsSync(snapFile('s1'))).toBe(false);
+    expect(existsSync(jrnlFile('s1'))).toBe(false);
+    expect(existsSync(join(state.dir, 'messages', 's1.undo-bak.json'))).toBe(false);
+  });
+});

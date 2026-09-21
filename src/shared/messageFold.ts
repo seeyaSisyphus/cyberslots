@@ -1,0 +1,669 @@
+/**
+ * messageFold — 「事件 → 消息列表」折叠的唯一真源。
+ *
+ * 来源：原样抽离自渲染层 `chatStore.foldMessage`（5711-6079），并把 `applyEnvelope`
+ * 包裹层里**会改消息**的分支一并并入（planDoc 提升 / usage.update 回填 / session.status
+ * 待办收敛 / system.notice / modes.update 计划退出标记 / turn.retry.* 错误卡脚注），
+ * 使「改消息」只有一个入口。
+ *
+ * 为什么收进 shared：消息持久化权威在主进程（messageStore 用本函数折叠引擎事件并
+ * 落盘），渲染层只做展示。放 shared 而不是 main 下，是为了让渲染层测试与对拍探针
+ * 能直接复用同一实现，从编译期杜绝「双端两份折叠」的分叉可能。
+ *
+ * 纯度：只依赖入参（messages / event / ctx），不读任何全局状态；唯二副作用源
+ * `Date.now` / `crypto.randomUUID` 可经 ctx 注入（测试用，生产缺省即可）。
+ * 事件序要求：与线上落盘同源——调用方必须按事件到达顺序逐个喂入。
+ */
+
+import type {
+  EngineEvent,
+  EngineId,
+  SubagentTranscriptEntry,
+  ToolCallContent,
+  ToolCallStatus,
+  UnifiedMessage,
+} from './types';
+import { PLAN_MODE_SUPPORT } from './types';
+import { pendingQuestionInsertIndex } from './messageOrder';
+
+/** 折叠上下文：回合/会话级快照，由调用方（主进程 messageStore）按事件时刻构建。 */
+export interface FoldCtx {
+  /** turn_end 盖章：回合发生时的引擎（中途换引擎不串账）。 */
+  engine?: EngineId;
+  /** turn_end 盖章：回合发生时的模型 id。 */
+  modelId?: string;
+  /** 历史死参（旧 foldMessage 的 stamp.effort）：turn_end 从不写它，保留只是
+   *  让旧调用形状（渲染层别名 foldMessage）编译兼容。 */
+  effort?: string;
+  /** turn.ended 的工具卡兜底收敛口径：回合确为中断终止才标 canceled。 */
+  aborted?: boolean;
+  /** 事件生效**之前**的 planMode：text.delta 的 planDoc 提升门禁 + modes.update
+   *  的 plan→build 跳变判定都用它。 */
+  planMode?: boolean;
+  /** turn.retry.recovered 的「已自动恢复」后缀语言（主进程取 settings.language）。 */
+  lang?: 'zh' | 'en';
+  /** 测试注入点：时钟。 */
+  now?: () => number;
+  /** 测试注入点：id 生成。 */
+  uuid?: () => string;
+}
+
+// ------------------------------------------------------------------ 计划文档
+
+/** 逐引擎**显式表态**：该引擎的计划是否只能靠正文流提升才有卡片。
+ *  显式全量表而非排除式黑名单：黑名单的缺省分支是 `true`，新引擎接入时会**静默**
+ *  获得「正文流提升成计划卡」的行为（把普通回复误判成计划卡）。 */
+const PLAN_STREAMS_AS_TEXT: Record<EngineId, boolean> = {
+  kimi: false,
+  claude: false,
+  opencode: false,
+  omp: false,
+  codex: false,
+  // antigravity 冻结：未核查其计划通道，保持原行为（原排除式实现的缺省 = true）。
+  antigravity: true,
+  dsh: true,
+};
+
+/** 计划是否经正文流产出（= 需要靠 planDoc 提升才有计划卡）。
+ *  逐引擎核查过上游：kimi / claude / opencode / omp / codex 的计划模式都有专属
+ *  计划通道，正文流只是普通回复 —— 提升会把回复摘要误判成计划卡。 */
+export function planStreamsAsText(engine: EngineId | undefined): boolean {
+  // 未知引擎（类型外的脏值）保守取 true —— 与旧实现的缺省同口径。
+  return engine ? (PLAN_STREAMS_AS_TEXT[engine] ?? true) : true;
+}
+
+/** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */
+export function looksLikePlanDoc(text: string): boolean {
+  const t = text.trimStart();
+  if (!t) return false;
+  if (t.startsWith('{') || t.startsWith('[')) return false; // 裸 JSON/工具调用回显
+  return /^#{1,4}\s/m.test(t) || /^([-*]|\d+\.)\s/m.test(t) || t.length > 300;
+}
+
+/** 同回合只保留最新一张计划文档卡：Plan 模式下模型常先写草案、经工具调用后再写
+ *  正式方案，两段「像文档」的文本会各生成一张 💡 Plan 卡。新文本段成为 planDoc 时，
+ *  把本回合更早的 planDoc 降级为普通正文；跨回合历史不受影响。 */
+export function collapsePlanDocsPerTurn(
+  messages: UnifiedMessage[],
+  turnId: number,
+): { messages: UnifiedMessage[]; demotedIds: string[] } {
+  const last = messages[messages.length - 1];
+  // 只在「新晋 planDoc 是最后一条」时收敛（由调用方先标记好再调用）。
+  if (!last || last.kind !== 'text' || !last.planDoc) return { messages, demotedIds: [] };
+  const demotedIds: string[] = [];
+  const out = messages.map((m, i) => {
+    if (i === messages.length - 1) return m;
+    if (m.kind === 'text' && m.planDoc && m.turnId === turnId) {
+      demotedIds.push(m.id);
+      return { ...m, planDoc: false };
+    }
+    return m;
+  });
+  return demotedIds.length ? { messages: out, demotedIds } : { messages, demotedIds };
+}
+
+// ------------------------------------------------------------------ 内部辅助
+
+/** 给任意遗留的流式文本/思考段收尾（清 streaming 标志）。
+ *  新内容块（工具/计划/权限/另一段）开始时调用，无需等整个回合结束。 */
+function endStreaming(messages: UnifiedMessage[], now: number): UnifiedMessage[] {
+  if (!messages.some((m) => (m.kind === 'text' || m.kind === 'thinking') && m.streaming)) return messages;
+  return messages.map((m) => {
+    if ((m.kind === 'text' || m.kind === 'thinking') && m.streaming) {
+      // 思考段收尾时定格耗时（首个 delta → 收尾），供折叠头展示。
+      if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
+      return { ...m, streaming: false };
+    }
+    return m;
+  });
+}
+
+/** 任务型工具卡（toolName='task' / toolKind='task' / 卡内携带进度流）：
+ *  异步派发类工具 —— 引擎正常收尾时主循环已拿到 spawn 回执、真实结果
+ *  经 wait/read 结果卡呈现，父卡按「完成」收敛，不误标取消。覆盖 omp
+ *  （toolName='task'）、kimi KAP / codex 子代理（toolName='subagent'
+ *  但 toolKind='task' / content.progress）等（口径与 MessageItem.isTaskTool 一致）。 */
+function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
+  return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
+}
+
+/** 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
+ *  内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
+ *  不会损坏文本，且节流重发幂等。环形上限防 payload 膨胀（与适配层上限同思路）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 400;
+
+export function mergeSubagentTranscript(
+  prev: SubagentTranscriptEntry[] | undefined,
+  next: SubagentTranscriptEntry[] | undefined,
+): SubagentTranscriptEntry[] | undefined {
+  if (!next?.length) return prev;
+  /** seq → 合并结果下标（seq 单调递增，故下标即相对顺序）。 */
+  const at = new Map<number, number>();
+  const out: SubagentTranscriptEntry[] = [...(prev ?? [])];
+  out.forEach((e, i) => at.set(e.seq, i));
+  for (const e of next) {
+    const i = at.get(e.seq);
+    if (i === undefined) {
+      at.set(e.seq, out.length);
+      out.push(e);
+      continue;
+    }
+    out[i] = e;
+  }
+  if (out.length > SUBAGENT_TRANSCRIPT_MAX) out.splice(0, out.length - SUBAGENT_TRANSCRIPT_MAX);
+  return out;
+}
+
+/** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
+ *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 40。 */
+function mergeToolContent(
+  prev: ToolCallContent | undefined,
+  next: ToolCallContent | undefined,
+  taskLike: boolean,
+): ToolCallContent | undefined {
+  if (!next) return prev;
+  if (next.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
+    next = { ...next, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
+  } else if (next.taskPrompt !== undefined) {
+    next = { ...next, taskPromptTruncated: next.taskPromptTruncated ?? false };
+  }
+  // 子代理元数据保活：subagent 是整对象浅合并，转录增量帧（只带 progress）
+  // 与 omp 的 { model } 帧都会把派发帧写入的 agentType 顶掉 —— 同 taskPrompt
+  // 先例（显式 undefined 也保留）整组沿用旧值；本帧带 subagent 时只补缺的类别，
+  // 其余字段维持原有覆盖契约，绝不构造只含 agentType 的对象反噬 model/stats。
+  if (next.subagent === undefined) {
+    if (prev?.subagent) next = { ...next, subagent: prev.subagent };
+  } else if (next.subagent.agentType === undefined && prev?.subagent?.agentType !== undefined) {
+    next = { ...next, subagent: { ...next.subagent, agentType: prev.subagent.agentType } };
+  }
+  if (!taskLike || !next.progress) {
+    return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
+  }
+  const tail = [...(prev?.progress?.tail ?? [])];
+  for (const line of next.progress.tail ?? []) {
+    if (tail[tail.length - 1] !== line) tail.push(line);
+  }
+  if (tail.length > 40) tail.splice(0, tail.length - 40);
+  const progress = {
+    ...(prev?.progress ?? {}),
+    ...next.progress,
+    tail,
+    events: next.progress.events ?? prev?.progress?.events,
+    transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
+  };
+  return { ...prev, ...next, progress };
+}
+
+function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {
+  return status === 'completed' || status === 'failed' || status === 'canceled';
+}
+
+/** turn.retry.* 的错误卡脚注定位：优先本回合错误卡；某些适配器的 error 事件
+ *  不带 turnId（落 -1）→ 退化为最近一张错误卡。返回 -1 = 没有可打的卡。 */
+function lastErrorCardIndex(messages: UnifiedMessage[], turnId: number): number {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i];
+    if (m?.kind === 'error' && m.turnId === turnId) return i;
+  }
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.kind === 'error') return i;
+  }
+  return -1;
+}
+
+// ------------------------------------------------------------------ 折叠本体
+
+/**
+ * 把一条事件折叠进消息列表，返回新数组（不改入参）。
+ * 不处理的事件类型原样返回输入（同一引用）。
+ *
+ * 刻意**不**覆盖的事件（各有专属通道，别在这里加）：
+ *  - `session.noteAppended`：主进程直写公告的回声同步，消息本体已由主进程落库，
+ *    渲染层按 id 去重插入即可——进折叠会让主进程双写；
+ *  - `goal.update` 完成公告 / `background.status` 合并公告：带状态（暂存窗、合并窗）
+ *    的公告组装在主进程 messageStore 侧的胶水层，不在纯折叠里。
+ */
+export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx?: FoldCtx): UnifiedMessage[] {
+  const now = ctx?.now?.() ?? Date.now();
+  const uuid = ctx?.uuid ?? (() => crypto.randomUUID());
+  switch (event.type) {
+    case 'turn.started': {
+      // 回合号回填：乐观写入的 user 气泡（turnId=-1）与主进程 user.echo
+      // （turnId=0，远程直发 / cron / race）此刻才拿到真实回合号，TurnRail
+      // 等按 turnId 配对提问与回答的消费者依赖它。仅在该气泡仍是最后一条
+      // 消息时回填——之后已有事件落地说明它不属于本回合（如引擎自发的
+      // goal/compact 回合），不要误贴。
+      const last = messages[messages.length - 1];
+      if (last && last.kind === 'user' && (last.turnId === -1 || last.turnId === 0)) {
+        return [...messages.slice(0, -1), { ...last, turnId: event.turnId }];
+      }
+      return messages;
+    }
+
+    case 'user.echo':
+      return [
+        ...messages,
+        {
+          kind: 'user',
+          id: event.messageId ?? uuid(),
+          turnId: event.turnId,
+          text: event.text,
+          attachments: event.attachments,
+          // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注。
+          sentAsGoal: event.sentAsGoal || undefined,
+          createdAt: now,
+        },
+      ];
+
+    case 'text.delta':
+    case 'thinking.delta': {
+      const kind = event.type === 'text.delta' ? 'text' : 'thinking';
+      // 引擎报的真实思考时长（opencode reasoning part.time）— 优先于墙钟。
+      const engineDuration = event.type === 'thinking.delta' ? event.durationMs : undefined;
+      const last = messages[messages.length - 1];
+      if (last && last.kind === kind && last.turnId === event.turnId && last.streaming) {
+        const updated =
+          last.kind === 'thinking'
+            ? { ...last, text: last.text + event.text, durationMs: engineDuration ?? last.durationMs }
+            : { ...last, text: last.text + event.text };
+        // 尾替换：复制指针数组后原地换末元素，非尾部消息对象引用不变。
+        const next = messages.slice();
+        next[next.length - 1] = updated;
+        return next;
+      }
+      // 纯时长回填（空 delta）但已没有在流的思考段 → 回填到本回合
+      // 最近一段已收尾的思考（time.end 常晚于工具开始到达）。
+      if (!event.text) {
+        if (kind !== 'thinking' || engineDuration === undefined) return messages;
+        for (let i = messages.length - 1; i >= 0; i--) {
+          const m = messages[i]!;
+          if (m.kind === 'thinking' && m.turnId === event.turnId) {
+            const next = [...messages];
+            next[i] = { ...m, durationMs: engineDuration };
+            return next;
+          }
+        }
+        return messages;
+      }
+      // 开启新的文本/思考段前，先给上一段流式内容收尾。
+      const base = endStreaming(messages, now);
+      const segment: UnifiedMessage =
+        kind === 'thinking'
+          ? { kind, id: uuid(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now, durationMs: engineDuration }
+          : { kind, id: uuid(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now };
+      // 引擎可能先把 question.asked 发出来、稍后才送达提问前的最后一段
+      // 正文快照（opencode 1.18.x 实测）：未应答提问卡之前的同回合文本
+      // 是前导正文而不是答复后的续写，插到卡前保持阅读顺序。
+      const questionAt = pendingQuestionInsertIndex(base, event.turnId);
+      let out: UnifiedMessage[];
+      if (questionAt >= 0) {
+        // 迟到正文通常分多个 delta 连续到达：若卡前已有同段正文/思考，
+        // 续接到既有段上，避免每次 delta 生成一个碎块。
+        const prev = questionAt > 0 ? base[questionAt - 1] : undefined;
+        if (prev?.kind === kind && prev.turnId === event.turnId) {
+          out = base.slice();
+          out[questionAt - 1] = prev.kind === 'thinking'
+            ? { ...prev, text: prev.text + event.text, streaming: true, durationMs: engineDuration ?? prev.durationMs }
+            : { ...prev, text: prev.text + event.text, streaming: true };
+        } else {
+          out = base.slice();
+          out.splice(questionAt, 0, segment);
+        }
+      } else {
+        out = [...base, segment];
+      }
+      // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。仅对「像文档」
+      // 的文本生效：模型偶尔把工具调用 JSON 当正文吐（e2e 实测），那类内容不该
+      // 包成计划卡。引擎限定（planStreamsAsText）：kimi/claude/opencode/omp/codex
+      // 的计划走专属通道，正文流只是普通回复，提升会把回复摘要误判成计划卡。
+      if (kind === 'text' && ctx?.planMode && planStreamsAsText(ctx.engine)) {
+        const tail = out[out.length - 1];
+        if (tail && tail.kind === 'text' && !tail.planDoc && looksLikePlanDoc(tail.text)) {
+          // 同回合只保留最新一张计划文档卡：旧草案降级为普通正文，只留最新一份。
+          return collapsePlanDocsPerTurn([...out.slice(0, -1), { ...tail, planDoc: true }], event.turnId).messages;
+        }
+      }
+      return out;
+    }
+
+    case 'tool.upsert': {
+      // 既有工具卡的就地刷新（状态/进度更新）不插入新块 —— 不得动尾部文本段的
+      // streaming：kimi 在正文流式输出途中会对仍在跑的工具高频推 tool_call_update，
+      // 每次误收尾都会把一条回复切成几十条碎消息（实测正文中字、行内代码被劈开）。
+      const idx = messages.findIndex((m) => m.kind === 'tool_call' && m.toolCallId === event.toolCallId);
+      if (idx >= 0) {
+        const prev = messages[idx]!;
+        if (prev.kind !== 'tool_call') return messages;
+        // 首个终态 status 到达时定格工具执行耗时（会话用量「工具调用」栏）。
+        const durationMs =
+          prev.durationMs ??
+          (isTerminalToolStatus(event.status) ? Math.max(0, now - prev.createdAt) : undefined);
+        const merged: UnifiedMessage = {
+          ...prev,
+          title: event.title ?? prev.title,
+          toolKind: event.toolKind ?? prev.toolKind,
+          toolName: event.toolName ?? prev.toolName,
+          status: event.status ?? prev.status,
+          content: mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev)),
+          locations: event.locations ?? prev.locations,
+          durationMs,
+        };
+        const next = [...messages];
+        next[idx] = merged;
+        return next;
+      }
+      // 新工具调用开始 = 之前的文本流已结束，收尾遗留的流式 caret。
+      const base = endStreaming(messages, now);
+      return [
+        ...base,
+        {
+          kind: 'tool_call',
+          id: uuid(),
+          turnId: event.turnId,
+          toolCallId: event.toolCallId,
+          title: event.title ?? event.toolCallId,
+          toolKind: event.toolKind ?? 'other',
+          toolName: event.toolName,
+          status: event.status ?? 'pending',
+          content: event.content,
+          locations: event.locations,
+          durationMs: isTerminalToolStatus(event.status) ? 0 : undefined,
+          createdAt: now,
+        },
+      ];
+    }
+
+    case 'plan.update': {
+      // 会话级待办回填（引擎持久待办的启动同步，如 opencode resume 拉账）：
+      // 不属于任何对话回合，不落内联卡片，只作输入框上方 PlanWidget 的数据源。
+      // 每次回填把卡片重挂到尾部 —— PlanWidget 取「数组最后一条 plan」，
+      // 不重挂会拿到旧回合的陈旧卡。
+      if (event.sessionLevel) {
+        const hit = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
+        const prev = hit >= 0 ? (messages[hit] as Extract<UnifiedMessage, { kind: 'plan' }>) : undefined;
+        const card: UnifiedMessage = {
+          kind: 'plan',
+          id: prev?.id ?? uuid(),
+          turnId: event.turnId,
+          entries: event.entries,
+          sessionLevel: true,
+          createdAt: prev?.createdAt ?? now,
+        };
+        return [...messages.filter((_, i) => i !== hit), card];
+      }
+      // 既有计划面板（同回合）的就地刷新不插入新块 —— 同 tool.upsert，不得
+      // 误收尾尾部流式文本段。
+      const idx = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
+      if (idx >= 0) {
+        const next = [...messages];
+        next[idx] = { ...(next[idx] as Extract<UnifiedMessage, { kind: 'plan' }>), entries: event.entries };
+        return next;
+      }
+      const base = endStreaming(messages, now);
+      return [
+        ...base,
+        { kind: 'plan', id: uuid(), turnId: event.turnId, entries: event.entries, createdAt: now },
+      ];
+    }
+
+    case 'plan.document': {
+      // opencode plan_exit 拦截产出的计划文档 → 落 planDoc 正文卡。
+      // 同回合去重（模型可能多次 plan_exit）+ collapsePlanDocsPerTurn 保持单卡。
+      const base = endStreaming(messages, now);
+      if (base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.text)) return base;
+      const doc: UnifiedMessage = {
+        kind: 'text',
+        id: uuid(),
+        turnId: event.turnId,
+        text: event.text,
+        streaming: false,
+        planDoc: true,
+        planExitRequestId: event.questionRequestId,
+        createdAt: now,
+      };
+      return collapsePlanDocsPerTurn([...base, doc], event.turnId).messages;
+    }
+
+    case 'permission.request': {
+      const base = endStreaming(messages, now);
+      // 同一 requestId 的提问卡重出（多问流程「回上一题」后改答）：复位旧卡
+      // —— 清作答痕迹、刷新题面，不追加重复卡。
+      if (event.isQuestion) {
+        const hit = base.findIndex((m) => m.kind === 'ask_user' && m.requestId === event.requestId);
+        const prev = hit >= 0 ? base[hit] : undefined;
+        if (prev && prev.kind === 'ask_user') {
+          const next = [...base];
+          next[hit] = {
+            ...prev,
+            question: event.title,
+            multiSelect: event.multiSelect,
+            canBack: event.canBack,
+            body: event.body,
+            options: event.options,
+            answeredOptionId: undefined,
+            answeredOptionIds: undefined,
+            answeredNote: undefined,
+            resolvedAt: undefined,
+            createdAt: now,
+          };
+          return next;
+        }
+      }
+      // plan_review（退出计划模式评审）：计划全文同时落一条 planDoc 正文卡 ——
+      // 审批卡作答后建流即过滤（已作答不留痕），计划从此无处可读；正文卡持久
+      // 在流内，可开右侧预览。同文去重：模型按批注修改后重交同文计划不重复出卡。
+      const planDoc: UnifiedMessage[] =
+        event.planReview && event.body && !base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.body)
+          ? [{ kind: 'text', id: uuid(), turnId: event.turnId, text: event.body, streaming: false, planDoc: true, createdAt: now }]
+          : [];
+      // 评审卡是正式方案，落地即把同回合旧 planDoc 降级为普通正文 —— 否则两条
+      // 出卡通道各留一张 💡 Plan 并存。
+      const withPlan = planDoc.length ? collapsePlanDocsPerTurn([...base, ...planDoc], event.turnId).messages : base;
+      return [
+        ...withPlan,
+        event.isQuestion
+          ? {
+              kind: 'ask_user',
+              id: uuid(),
+              turnId: event.turnId,
+              requestId: event.requestId,
+              question: event.title,
+              multiSelect: event.multiSelect,
+              canBack: event.canBack,
+              body: event.body,
+              options: event.options,
+              createdAt: now,
+            }
+          : {
+              kind: 'permission',
+              id: uuid(),
+              turnId: event.turnId,
+              requestId: event.requestId,
+              title: event.title,
+              body: event.body,
+              toolCallId: event.toolCallId,
+              planReview: event.planReview,
+              options: event.options,
+              origin: event.origin,
+              browserAction: event.browserAction,
+              computerAction: event.computerAction,
+              createdAt: now,
+            },
+      ];
+    }
+
+    case 'permission.resolved':
+      return messages.map((m) => {
+        if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== event.requestId) return m;
+        const effectiveNote = event.note?.trim() || (m.kind === 'ask_user' ? m.answeredNote : undefined);
+        if (m.kind === 'ask_user') {
+          if (Array.isArray(event.optionId)) {
+            return {
+              ...m,
+              answeredOptionIds: event.optionId,
+              answeredOptionId: event.optionId[0] ?? (effectiveNote ? '__note__' : '__cancelled__'),
+              answeredNote: effectiveNote,
+              resolvedAt: now,
+            };
+          }
+          return {
+            ...m,
+            answeredOptionId: event.optionId ?? (effectiveNote ? '__note__' : '__cancelled__'),
+            answeredNote: effectiveNote,
+            resolvedAt: now,
+          };
+        }
+        return {
+          ...m,
+          answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? '__cancelled__' : event.optionId ?? '__cancelled__',
+          resolvedAt: now,
+        };
+      });
+
+    case 'turn.ended': {
+      const closed = messages.map((m) => {
+        if ((m.kind === 'text' || m.kind === 'thinking') && m.turnId === event.turnId && m.streaming) {
+          if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
+          return { ...m, streaming: false };
+        }
+        // 兜底收敛：回合结束仍未收到终态的工具调用 —— 仅当回合确为中断终止
+        // （ctx.aborted：用户停止/引擎取消/报错）才标「取消」，避免永远排进行态；
+        // 正常收尾时的残留进行态 = 引擎异步后台仍在跑/派发已完成。
+        if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
+          const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
+          if (ctx?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
+          // 后台任务豁免（content.background，跨引擎通用标记）：子代理与后台命令卡
+          // 跨回合在引擎侧后台运行，真实终态由引擎后续事件驱动 —— 「派发即完成」
+          // 收敛会把仍在跑的卡误标 Done。
+          if (m.content?.background) return m;
+          if (isTaskLikeToolCall(m)) {
+            return { ...m, status: 'completed' as const, durationMs: elapsed };
+          }
+          return m;
+        }
+        // 回合结束时仍未应答的授权/提问已无意义 — 标记取消，避免停止后弹层残留。
+        if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
+          return { ...m, answeredOptionId: '__cancelled__' };
+        }
+        return m;
+      });
+      // background/error 不产统计行 —— 但引擎自发回合里属用户可见回答的
+      // （showStats，如 goal 续跑）例外：照常生成 turn_end，否则无复制回答/token 行。
+      if ((event.stopReason === 'error' || event.stopReason === 'background') && !event.showStats) return closed;
+      return [
+        ...closed,
+        {
+          kind: 'turn_end',
+          id: uuid(),
+          turnId: event.turnId,
+          stopReason: event.stopReason,
+          usage: event.usage,
+          durationMs: event.durationMs,
+          apiDurationMs: event.apiDurationMs,
+          outputDurationMs: event.outputDurationMs,
+          engine: ctx?.engine,
+          modelId: ctx?.modelId,
+          resolvedModel: event.resolvedModel,
+          createdAt: now,
+        },
+      ];
+    }
+
+    case 'error':
+      return [
+        ...messages,
+        { kind: 'error', id: uuid(), turnId: event.turnId ?? -1, message: event.message, createdAt: now },
+      ];
+
+    // ------------------------------------------------------------ 以下为原 applyEnvelope
+    // 包裹层里「会改消息」的分支，并入折叠保证单一入口。
+
+    case 'usage.update': {
+      // kimi 的 usage_update 可能晚于 turn.ended 到达 — 回填到刚结束回合的统计行，
+      // 避免统计行只剩用时一段（e2e 实测）。
+      const last = messages[messages.length - 1];
+      if (last && last.kind === 'turn_end' && last.usage?.contextUsed == null && last.usage?.inputTokens == null) {
+        return [
+          ...messages.slice(0, -1),
+          { ...last, usage: { ...last.usage, contextUsed: event.used, contextMax: event.size || undefined } },
+        ];
+      }
+      return messages;
+    }
+
+    case 'session.status': {
+      // 引擎回到非运行态 → 收敛仍标「进行中」的待办为 pending：模型常在收尾时忘记
+      // 再推一次 plan 更新，不收敛的话第一项会永远停在 loading（与重启恢复的
+      // 孤儿态收敛同语义；没人在跑 = 不存在进行中）。挂在 status 而非 turn.ended，
+      // 连 background 自发回合收尾也一并覆盖。
+      if (event.status !== 'idle' && event.status !== 'error' && event.status !== 'closed') return messages;
+      let changed = false;
+      const next = messages.map((m) => {
+        if (m.kind !== 'plan' || !m.entries.some((e) => e.status === 'in_progress')) return m;
+        changed = true;
+        return { ...m, entries: m.entries.map((e) => (e.status === 'in_progress' ? { ...e, status: 'pending' as const } : e)) };
+      });
+      return changed ? next : messages;
+    }
+
+    case 'system.notice':
+      // 主进程/适配器会话内系统公告（MCP 注入面降级提示等）—— 落 kind:'system'
+      // 消息（turnId -1 无回合哨兵）。
+      return [
+        ...messages,
+        { kind: 'system', id: uuid(), turnId: -1, text: event.text, createdAt: now },
+      ];
+
+    case 'modes.update': {
+      // plan→build 切换（plan_exit approved / 用户发消息触发）：自动标记有
+      // planExitRequestId 的 planDoc 卡为已实施（按钮消失）。
+      // ctx.planMode 是事件生效前的旧值；引擎不支持 plan 轴时按 false 收敛
+      //（PLAN_MODE_SUPPORT 卡口，dsh minimal preset 无 plan-mode 插件）。
+      const effective = ctx?.engine && !PLAN_MODE_SUPPORT[ctx.engine] ? false : event.planMode;
+      if (effective || !ctx?.planMode) return messages;
+      if (!messages.some((m) => m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented)) {
+        return messages;
+      }
+      return messages.map((m) =>
+        m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented
+          ? { ...m, planImplemented: true }
+          : m,
+      );
+    }
+
+    case 'turn.retry.scheduled':
+    case 'turn.retry.started':
+    case 'turn.retry.exhausted':
+    case 'turn.retry.cancelled':
+    case 'turn.retry.recovered': {
+      const idx = lastErrorCardIndex(messages, event.turnId);
+      if (idx < 0) return messages;
+      const next = [...messages];
+      const m = next[idx]!;
+      if (m.kind !== 'error') return messages;
+      if (event.type === 'turn.retry.scheduled') {
+        next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempt, maxAttempts: event.maxAttempts, nextAt: event.nextAt, exhausted: false } };
+      } else if (event.type === 'turn.retry.started') {
+        next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempt, nextAt: undefined, exhausted: false } };
+      } else if (event.type === 'turn.retry.exhausted') {
+        // maxAttempts 以既有卡上（scheduled 已落）的为准，丢失才回退 attempts ——
+        // 与旧实现读渲染层 turnRetry 状态的口径一致。
+        next[idx] = { ...m, retry: { ...m.retry, attempt: event.attempts, maxAttempts: m.retry?.maxAttempts ?? event.attempts, nextAt: undefined, exhausted: true } };
+      } else if (event.type === 'turn.retry.cancelled') {
+        next[idx] = { ...m, retry: { ...m.retry, cancelled: true, nextAt: undefined } };
+      } else {
+        // recovered：追加「已自动恢复」后缀（幂等）+ retry.recovered 标记。
+        const suffix = (ctx?.lang ?? 'zh') === 'zh' ? '（已自动恢复）' : ' (auto-recovered)';
+        next[idx] = {
+          ...m,
+          message: m.message.includes(suffix) ? m.message : `${m.message}${suffix}`,
+          retry: { ...m.retry, recovered: true },
+        };
+      }
+      return next;
+    }
+
+    default:
+      return messages;
+  }
+}
