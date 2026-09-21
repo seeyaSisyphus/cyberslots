@@ -12,6 +12,9 @@ import FileIcon from './fileIcons';
 import type { FsCreateKind, FsNode } from '@shared/ipc';
 import { BrandSpinner } from '../brand';
 import { useT } from '../../i18n';
+// 菜单在点按后立即关闭，菜单内的反馈无处显示，故这些复制保持静默；
+// 走 copyText 是为了拿到「永不抛」的保证（剪贴板不可用时旧写法会同步抛 TypeError）。
+import { copyText } from '../../lib/clipboard';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useMenuAnimation } from '../../hooks/useMenuAnimation';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
@@ -932,7 +935,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               <button
                 onClick={() => {
                   setClipboard({ node: menu.node, op: 'cut' });
-                  void navigator.clipboard.writeText(menu.node.path);
+                  void copyText(menu.node.path);
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
@@ -944,7 +947,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               <button
                 onClick={() => {
                   setClipboard({ node: menu.node, op: 'copy' });
-                  void navigator.clipboard.writeText(menu.node.path);
+                  void copyText(menu.node.path);
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
@@ -968,7 +971,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               {/* ── 7. 复制路径 ── */}
               <button
                 onClick={() => {
-                  void navigator.clipboard.writeText(menu.node.path);
+                  void copyText(menu.node.path);
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
@@ -979,7 +982,7 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
               {/* ── 8. 复制相对路径 ── */}
               <button
                 onClick={() => {
-                  void navigator.clipboard.writeText(relOf(menu.node.path));
+                  void copyText(relOf(menu.node.path));
                   closeMenu();
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
