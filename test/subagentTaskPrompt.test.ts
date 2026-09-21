@@ -2,7 +2,7 @@
 // 跨主进程 / renderer 的集成用例，放在 test/，避免生产 TS 工程互相引入平台依赖。
 import { expect, it } from 'vitest';
 import type { UnifiedMessage } from '../src/shared/types';
-import { foldMessage } from '../src/renderer/src/store/chatStore';
+import { foldMessages as foldMessage } from '../src/shared/messageFold';
 import { toRemoteMessages } from '../src/main/remote/settingsProjection';
 
 /** 任务书（taskPrompt）从适配层事件 → foldMessage → 远端投影的端到端保真。

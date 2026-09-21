@@ -8,7 +8,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage } from '@shared/types';
-import { foldMessage } from './chatStore';
+import { foldMessages as foldMessage } from '@shared/messageFold';
 
 function taskMsg(content: Extract<UnifiedMessage, { kind: 'tool_call' }>['content']): UnifiedMessage {
   return {

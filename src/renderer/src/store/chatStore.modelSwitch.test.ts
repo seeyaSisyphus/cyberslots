@@ -66,7 +66,6 @@ beforeEach(() => {
   appendNoteCalls = [];
   (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
     sessionMessagesGet: async () => [],
-    sessionMessagesSave: async () => undefined,
     sessionSetModel: async (_sid: string, modelId: string) => {
       setModelCalls.push(modelId);
     },

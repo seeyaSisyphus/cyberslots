@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, UnifiedMessage } from '@shared/types';
 
-import { foldMessage } from './chatStore';
+import { foldMessages as foldMessage } from '@shared/messageFold';
 
 type PlanEvent = Extract<EngineEvent, { type: 'plan.update' }>;
 

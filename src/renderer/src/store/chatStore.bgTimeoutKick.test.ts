@@ -40,7 +40,6 @@ beforeEach(() => {
   sendPromptTo = vi.fn(async () => undefined);
   (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
     sessionMessagesGet: async () => [],
-    sessionMessagesSave: async () => undefined,
     outboxSave: async () => undefined,
   };
 });

@@ -1542,6 +1542,12 @@ export interface EngineEventEnvelope {
   sessionId: string;
   event: EngineEvent;
   ts: number;
+  /** 主进程权威折叠（messageStore）对本事件产出的消息变更 ops —— 渲染层
+   *  据此增量更新消息视图（不再自行折叠/落盘）。缺省 = 消息列表无变化。 */
+  ops?: import('./messageOps').MessageOp[];
+  /** turn.ended 专属：主进程消息库的对账摘要（count:lastId:totalChars）。
+   *  渲染层应用 ops 后比对，不一致即重新水合自愈。 */
+  digest?: string;
 }
 
 // ------------------------------------------------------------ compat audit

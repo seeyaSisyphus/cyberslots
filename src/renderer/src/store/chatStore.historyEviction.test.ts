@@ -6,8 +6,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from './chatStore';
 
-let messagesSave: ReturnType<typeof vi.fn>;
-
 const meta = (id: string, status: SessionMeta['status'] = 'idle'): SessionMeta => ({
   id,
   engine: 'kimi',
@@ -31,13 +29,14 @@ const userMessage = (id: string): UnifiedMessage => ({
   createdAt: 0,
 });
 
+let messagesGet: ReturnType<typeof vi.fn>;
+
 describe('history eviction', () => {
   beforeEach(() => {
-    const messagesGet = vi.fn(async (sessionId: string) => [userMessage(sessionId)]);
-    messagesSave = vi.fn(async () => undefined);
+    messagesGet = vi.fn(async (sessionId: string) => [userMessage(sessionId)]);
+    // 桥里刻意不放消息写通道：淘汰若仍尝试落盘会直接抛错（纯内存语义的金丝雀）。
     (window as unknown as { cyberslots: unknown }).cyberslots = {
       sessionMessagesGet: messagesGet,
-      sessionMessagesSave: messagesSave,
     };
     // 清理上一用例留下的模块级 pin 集合（LRU 不随 setState 重置）。
     const st = useChatStore.getState();
@@ -72,9 +71,14 @@ describe('history eviction', () => {
     const state = useChatStore.getState();
     expect(state.ui[ids[0]!]?.hydrated).toBe(false);
     expect(state.ui[ids[0]!]?.messages).toEqual([]);
-    // 淘汰前最后一次写盘必须是完整历史，绝不能是清空后的 []（截断历史）。
-    const savesForFirst = messagesSave.mock.calls.filter(([id]) => id === ids[0]);
-    expect(savesForFirst.at(-1)?.[1]).toEqual([userMessage(ids[0]!)]);
+    // 淘汰是纯内存卸下（消息权威在主进程 messageStore，不再写盘）；
+    // 重新水合必须能从主进程完整取回。
+    useChatStore.getState().hydrateSession(ids[0]!);
+    await vi.waitFor(() => {
+      expect(useChatStore.getState().ui[ids[0]!]?.hydrated).toBe(true);
+    });
+    expect(useChatStore.getState().ui[ids[0]!]?.messages).toEqual([userMessage(ids[0]!)]);
+    expect(messagesGet.mock.calls.filter(([id]) => id === ids[0]!)).toHaveLength(2);
     // 最近 8 个仍常驻。
     for (const id of ids.slice(1)) {
       expect(state.ui[id]?.hydrated).toBe(true);

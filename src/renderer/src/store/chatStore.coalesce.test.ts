@@ -3,14 +3,21 @@
 
 import { describe, expect, it } from 'vitest';
 
+import type { MessageOp } from '@shared/messageOps';
 import type { EngineEventEnvelope } from '@shared/types';
 
 import { coalesceEngineEventEnvelopes } from './chatStore';
 
-const env = (sessionId: string, event: EngineEventEnvelope['event'], ts = 0): EngineEventEnvelope => ({
+const env = (
+  sessionId: string,
+  event: EngineEventEnvelope['event'],
+  ts = 0,
+  extra?: Pick<EngineEventEnvelope, 'ops' | 'digest'>,
+): EngineEventEnvelope => ({
   sessionId,
   event,
   ts,
+  ...extra,
 });
 
 describe('coalesceEngineEventEnvelopes', () => {
@@ -53,5 +60,26 @@ describe('coalesceEngineEventEnvelopes', () => {
       { type: 'thinking.delta', turnId: 2, text: 'd' },
       { type: 'text.delta', turnId: 2, text: 'e' },
     ]);
+  });
+
+  it('合并的信封拼接 ops、digest 取后到者（否则视图丢增量）', () => {
+    const op1: MessageOp = { op: 'appendText', id: 'm1', text: '你' };
+    const op2: MessageOp = { op: 'appendText', id: 'm1', text: '好' };
+    const out = coalesceEngineEventEnvelopes([
+      env('s1', { type: 'text.delta', turnId: 1, text: '你' }, 0, { ops: [op1], digest: '1:m1:1' }),
+      env('s1', { type: 'text.delta', turnId: 1, text: '好' }, 0, { ops: [op2], digest: '1:m1:2' }),
+    ]);
+    expect(out).toHaveLength(1);
+    expect(out[0]!.ops).toEqual([op1, op2]);
+    expect(out[0]!.digest).toBe('1:m1:2');
+  });
+
+  it('合并两侧都无 ops/digest 时不产多余字段', () => {
+    const out = coalesceEngineEventEnvelopes([
+      env('s1', { type: 'text.delta', turnId: 1, text: 'a' }),
+      env('s1', { type: 'text.delta', turnId: 1, text: 'b' }),
+    ]);
+    expect(out[0]).not.toHaveProperty('ops');
+    expect(out[0]).not.toHaveProperty('digest');
   });
 });

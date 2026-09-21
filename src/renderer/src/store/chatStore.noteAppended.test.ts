@@ -22,14 +22,15 @@ const note: UnifiedMessage = {
   createdAt: 123,
 };
 
-let saves: unknown[][];
+let appendNoteCalls: number;
 
 beforeEach(() => {
-  saves = [];
+  appendNoteCalls = 0;
+  // 桥里刻意不放任何消息写通道：noteAppended 处理器若尝试落盘/回写会直接抛错。
   (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
     sessionMessagesGet: async () => [],
-    sessionMessagesSave: vi.fn(async (sessionId: string, messages: unknown[]) => {
-      saves.push([sessionId, messages]);
+    sessionAppendNote: vi.fn(async () => {
+      appendNoteCalls += 1;
     }),
   };
   useChatStore.setState({ ui: {} });
@@ -57,10 +58,9 @@ describe('session.noteAppended 折叠', () => {
     expect(useChatStore.getState().ui[SID]?.messages).toHaveLength(1);
   });
 
-  it('不触发落盘（磁盘已由主进程写入）', async () => {
+  it('不触发任何写通道（磁盘已由主进程写入，渲染层只同步视图）', async () => {
     feed();
-    // schedulePersist 有防抖窗口，等一拍确认无任何 save 调用。
     await new Promise((r) => setTimeout(r, 50));
-    expect(saves).toHaveLength(0);
+    expect(appendNoteCalls).toBe(0);
   });
 });

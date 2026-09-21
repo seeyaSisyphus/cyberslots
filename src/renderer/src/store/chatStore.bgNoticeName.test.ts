@@ -1,10 +1,11 @@
 // @vitest-environment jsdom
 // 需要 jsdom：chatStore 的依赖链（logger.ts 等）模块级访问 window。
 //
-// 后台任务完成公告（bgDone）：
-//  - 同轮多条在 1.2s 合并窗口内合成一条（1 条带名 / 1 条无名 / N 条带名 / N 条无名）；
-//  - 公告带结构化 notice（各端按本地 locale 重渲染，桌面的定型 text 只作旧端回退）；
-//  - 窗口期会话被删 → 整条丢弃（不复活 ghost 消息文件）。
+// 后台任务完成公告已移交主进程（SessionManager 合并窗口统一投递：
+// 落库 + noteAppended 回声进视图）。渲染层的职责只剩两件：
+//  - background.status 只更新 bgPending 账本快照，绝不本地合成公告
+//    （否则与主进程回声双份）；
+//  - 公告经 session.noteAppended 回声按 id 去重进入视图。
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -32,16 +33,14 @@ const meta = (): SessionMeta =>
 
 beforeEach(() => {
   vi.useFakeTimers();
+  // 桥里刻意不放任何消息写通道：渲染层若尝试本地合成公告/落盘会直接抛错。
   (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
     sessionMessagesGet: async () => [],
-    sessionMessagesSave: async () => undefined,
     outboxSave: async () => undefined,
   };
   useChatStore.setState({
     sessions: [meta()],
     settings: { language: 'zh' },
-    // hydrated: 公告会走 schedulePersist —— 未水合会转 hydrateSession（本测试
-    // 只关心公告文案，显式置真让落盘走 persistNow 的桩）。
     ui: { [SID]: { bgPending: { alive: 1, pending: 0 }, messages: [], hydrated: true } },
   } as never);
 });
@@ -51,89 +50,47 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-function terminate(title?: string): void {
+function feed(change: 'started' | 'terminated' | 'timeout' | 'reset', alive: number, pending: number, title?: string): void {
   applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
     sessionId: SID,
-    event: { type: 'background.status', change: 'terminated', alive: 0, pending: 1, title },
+    event: { type: 'background.status', change, alive, pending, title },
     ts: Date.now(),
   });
 }
 
-/** 兑现合并窗口（1.2s）后取最后一条系统公告。 */
-function settled(): UnifiedMessage | undefined {
-  vi.advanceTimersByTime(1300);
-  return (useChatStore.getState().ui[SID]?.messages ?? []).at(-1);
-}
+describe('background.status：渲染层不再本地合成公告', () => {
+  it('terminated（含任务名）→ 只更新 bgPending，消息流零插入', () => {
+    feed('terminated', 0, 1, '桌面端 vitest 全量回归');
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().ui[SID]?.bgPending).toEqual({ alive: 0, pending: 1 });
+    expect(useChatStore.getState().ui[SID]?.messages).toHaveLength(0);
+  });
 
-const textOf = (m: UnifiedMessage | undefined): string => (m?.kind === 'system' ? m.text : '');
+  it('同轮多条 terminated → 依然零插入（合并窗口在主进程，不在渲染层）', () => {
+    feed('terminated', 0, 1, '跑全量测试');
+    feed('terminated', 0, 1);
+    feed('terminated', 0, 1, 'Review WS frame upgrade');
+    vi.advanceTimersByTime(5_000);
+    expect(useChatStore.getState().ui[SID]?.messages).toHaveLength(0);
+  });
 
-describe('后台任务完成公告：同轮合并 + 任务名', () => {
-  it('单条带 title → 一条公告写明是哪个后台任务', () => {
-    terminate('桌面端 vitest 全量回归');
-    const m = settled();
-    expect(textOf(m)).toBe('后台任务已完成：桌面端 vitest 全量回归，结果将在本轮结束后自动接续。');
-    expect(m?.kind === 'system' ? m.notice : undefined).toEqual({
-      type: 'bgDone',
-      names: ['桌面端 vitest 全量回归'],
-      count: 1,
+  it('公告经 noteAppended 回声进入视图（结构化 notice 保真）', () => {
+    feed('terminated', 0, 1, '跑全量测试');
+    const note: UnifiedMessage = {
+      kind: 'system',
+      id: 'bg-note-1',
+      turnId: -1,
+      text: '后台任务已完成：跑全量测试，结果将在本轮结束后自动接续。',
+      notice: { type: 'bgDone', names: ['跑全量测试'], count: 1 },
+      createdAt: 1,
+    };
+    applyEnvelope((fn) => useChatStore.setState(fn), useChatStore.getState, {
+      sessionId: SID,
+      event: { type: 'session.noteAppended', message: note },
+      ts: Date.now(),
     });
-  });
-
-  it('单条无 title → 无名原文（不出现空冒号/空占位）', () => {
-    terminate(undefined);
-    const text = textOf(settled());
-    expect(text).toBe('后台任务已完成，结果将在本轮结束后自动接续。');
-    expect(text).not.toContain('：，');
-  });
-
-  it('单条空白 title → 同无名原文', () => {
-    terminate('   ');
-    expect(textOf(settled())).toBe('后台任务已完成，结果将在本轮结束后自动接续。');
-  });
-
-  it('窗口内多条 → 合并成一条（带数量与前几个任务名）', () => {
-    terminate('跑全量测试');
-    terminate('Review WS frame upgrade');
-    terminate(undefined);
     const msgs = useChatStore.getState().ui[SID]?.messages ?? [];
-    // 窗口未到点前不插流（合并中）。
-    expect(msgs).toHaveLength(0);
-    const m = settled();
-    expect(textOf(m)).toBe('后台任务已完成：跑全量测试、Review WS frame upgrade（共 3 个），结果将在本轮结束后自动接续。');
-    expect(m?.kind === 'system' ? m.notice : undefined).toEqual({
-      type: 'bgDone',
-      names: ['跑全量测试', 'Review WS frame upgrade'],
-      count: 3,
-    });
-    expect(useChatStore.getState().ui[SID]?.messages).toHaveLength(1);
-  });
-
-  it('多条全部无名 → 只报数量，不出现空名占位', () => {
-    terminate();
-    terminate();
-    expect(textOf(settled())).toBe('2 个后台任务已完成，结果将在本轮结束后自动接续。');
-  });
-
-  it('任务名最多列 3 个，超出只计数', () => {
-    for (const n of ['一', '二', '三', '四', '五']) terminate(n);
-    const m = settled();
-    expect(textOf(m)).toBe('后台任务已完成：一、二、三（共 5 个），结果将在本轮结束后自动接续。');
-    expect(m?.kind === 'system' ? m.notice?.names : undefined).toHaveLength(3);
-  });
-
-  it('窗口期会话被删 → 整条丢弃（不复活 ghost 消息文件）', () => {
-    terminate('跑全量测试');
-    useChatStore.setState((s) => ({ sessions: s.sessions.filter((x) => x.id !== SID) }) as never);
-    vi.advanceTimersByTime(1300);
-    expect(useChatStore.getState().ui[SID]?.messages ?? []).toHaveLength(0);
-  });
-
-  it('英文设置下文案与分隔符跟随语言', () => {
-    useChatStore.setState({ settings: { language: 'en' } } as never);
-    terminate('run full suite');
-    terminate('review frame upgrade');
-    expect(textOf(settled())).toBe(
-      'Background tasks finished: run full suite, review frame upgrade (2 total); their results will continue in a follow-up turn.',
-    );
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ id: 'bg-note-1', notice: { type: 'bgDone', count: 1 } });
   });
 });

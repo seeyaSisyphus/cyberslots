@@ -1,14 +1,12 @@
 /**
- * Chat store — folds the main-process EngineEvent stream into renderable
- * UnifiedMessage lists per session, and fronts every session action.
- * This is the renderer's single source of truth.
+ * Chat store — 消息视图 = 主进程权威消息库（messageStore）的渲染侧投影：
+ * 每条 EngineEvent 信封携带主进程折叠产出的 ops（@shared/messageOps），本 store
+ * 只做 applyOpsTolerant 应用与 UI 副作用（状态/队列/用量），不再折叠、不再落盘。
  */
 
 import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
-import { translate, type MsgKey } from '../i18n';
-import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 
 import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
@@ -74,7 +72,7 @@ import {
 } from '@shared/agyPolicy';
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
-import { collapsePlanDocsPerTurn, planStreamsAsText } from '../planDoc';
+import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
@@ -109,8 +107,8 @@ export interface SessionUiState {
   thinking?: { current: string; available: string[]; model?: string };
   /** 引擎后台任务计数快照（background.status 事件）：alive=存活后台任务数，
    *  pending=已完成但接续回合尚未开始的任务数。alive+pending>0 且无活跃回合
-   *  即「后台运行中」派生态，组件按需读取。易失运行态，不落盘（persistNow
-   *  只落 messages；引擎重启发 change:'reset' 自愈，会话删除随 ui 条目清理）。 */
+   *  即「后台运行中」派生态，组件按需读取。易失运行态，不落盘
+   * （引擎重启发 change:'reset' 自愈，会话删除随 ui 条目清理）。 */
   bgPending?: { alive: number; pending: number };
   /** Timestamp of the latest engine event — drives the heartbeat indicator. */
   /** 子代理配置下发状态：pendingKey 存在 = 有改动待回合边界重启生效。 */
@@ -453,7 +451,7 @@ interface ChatState {
   /** 会话级思考深度：更新内存并持久化到 sessions.json（null = 清除，
    *  回落到引擎默认解析链）。新建默认/用户 picker/快捷键循环均走这里。 */
   setSessionEffort(sessionId: string, effort: string | null): void;
-  hydrateSession(id: string): void;
+  hydrateSession(id: string, opts?: { force?: boolean }): void;
   /** 组件持有历史引用期间置 pin（MissionControl 卡片等只读面板），
    *  LRU 淘汰不得把这些会话卸下 —— 否则已挂载卡片看到 hydrated 回退 false
    *  会再次水合，形成 hydrate→evict 抖动循环。 */
@@ -884,22 +882,6 @@ let engineConfigsRefresh: Promise<EngineConfigsSnapshot> | null = null;
 const ENGINE_CONFIGS_LAZY_TTL = 60_000;
 let engineConfigsLazyAt = 0;
 
-/** Debounced per-session persistence of the folded message list. */
-const persistTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const persistLastRun = new Map<string, number>();
-/** Goal 完成公告暂存 — complete 事件到达时回合往往还在跑（模型先调
- *  update_goal 工具再写收尾总结），公告推迟到 turn.ended 再插，才不会
- *  插队在最终输出之前。 */
-const pendingGoalDone = new Map<string, UnifiedMessage>();
-/** 后台任务完成公告的合并窗口（sessionId → 待播报条目）：一轮里 N 条后台任务
- *  几乎同时收尾时，逐条插流会把会话流刷成一片小字（实测一轮 4 条各占 2-3 行，
- *  且标题是命令原文）。窗口内累计、到点合并成一条。
- *  计时器必须与 persistTimers 同处一份清理清单（deleteSession / beforeunload），
- *  否则窗口期删会话会经 mutateUi + hydrateSession 复活 ghost 消息文件。 */
-const bgNoticeBuffers = new Map<string, { names: string[]; count: number; timer: ReturnType<typeof setTimeout> }>();
-/** 合并窗口时长：够把同一轮的后台任务收尾归拢到一起，又不至于让公告滞后到
- *  用户已经看到接续回合的输出。 */
-const BG_NOTICE_WINDOW_MS = 1200;
 /** 用户主动点过停止的会话 — 下一个 turn.ended 不再自动派发排队消息/
  *  自动压缩（引擎的 stopReason 不统一：opencode 中止后仍报 end_turn，
  *  只看 stopReason 挡不住「点了停止任务还在跑」）。 */
@@ -939,10 +921,6 @@ const manualModelPicks = new Map<string, { modelId: string; at: number }>();
 /** 手动切模型后压制满窗降切的宽限时长（15 分钟；用户可在此期间压缩或继续，
  *  超时后长任务续跑自动化恢复兜底）。 */
 const MANUAL_PICK_FALLBACK_GRACE_MS = 15 * 60_000;
-const PERSIST_DEBOUNCE = 400;
-// 连续流式（每个 delta 都重置防抖）时最长 2s 强制落盘一次，
-// 把「崩溃/热重启丢失的尾部输出」窗口从「整段回合」压到 ~2s。
-const PERSIST_MAX_WAIT = 2000;
 
 /** noteActivity 首行标签缓存（sessionId → label）：连续 text.delta 复用，
  *  避免每个 token 都 O(n) 倒序扫消息数组找首行。turn.ended 时清除。 */
@@ -956,43 +934,6 @@ const ACTIVITY_THROTTLE_MS = 200;
  *  否则每个途经会话都会拉起一个引擎进程（曾致侧栏一排 starting 转圈）。 */
 let warmUpTimer: ReturnType<typeof setTimeout> | undefined;
 const WARM_UP_DELAY = 400;
-
-function persistNow(get: () => ChatState, sessionId: string): void {
-  const prev = persistTimers.get(sessionId);
-  if (prev) clearTimeout(prev);
-  persistTimers.delete(sessionId);
-  persistLastRun.set(sessionId, Date.now());
-  const messages = get().ui[sessionId]?.messages;
-  if (messages) void window.cyberslots.sessionMessagesSave(sessionId, messages);
-}
-
-function schedulePersist(get: () => ChatState, sessionId: string): void {
-  // 未水合前不落盘 — 此时 ui 里只有几条实时消息，写回会覆盖完整
-  // 历史文件（曾永久截断旧会话）。顺手触发水合，合并完成后再持久化。
-  if (!get().ui[sessionId]?.hydrated) {
-    get().hydrateSession(sessionId);
-    return;
-  }
-  const last = persistLastRun.get(sessionId) ?? 0;
-  if (Date.now() - last >= PERSIST_MAX_WAIT) {
-    persistNow(get, sessionId);
-    return;
-  }
-  const prev = persistTimers.get(sessionId);
-  if (prev) clearTimeout(prev);
-  persistTimers.set(sessionId, setTimeout(() => persistNow(get, sessionId), PERSIST_DEBOUNCE));
-}
-
-/** 立即落盘（回合结束等关键节点，不等防抖）。 */
-function flushPersist(get: () => ChatState, sessionId: string): void {
-  if (!get().ui[sessionId]?.hydrated) return;
-  persistNow(get, sessionId);
-}
-
-/** 退出前把所有挂起的落盘立即写完（尽力而为，减少尾部丢失）。 */
-function flushAllPersist(get: () => ChatState): void {
-  for (const id of [...persistTimers.keys()]) persistNow(get, id);
-}
 
 // ------------------------------------------------ renderer history residency
 
@@ -1026,9 +967,8 @@ function canEvictHistory(get: () => ChatState, sessionId: string): boolean {
   return true;
 }
 
-/** 淘汰闲置历史。先 persistNow：既保证最新消息落盘，也清掉该会话的防抖
- *  定时器 —— 否则定时器稍后会把清空后的 [] 写回磁盘，永久截断历史。
- *  纯读水合已经不再 schedulePersist，因此这里只在实际发生 LRU 淘汰时写一次。 */
+/** 淘汰闲置历史（纯内存卸下视图缓存）：消息权威在主进程 messageStore，
+ *  下次打开经 sessionMessagesGet 重新水合即可，淘汰前无需任何落盘。 */
 function evictSessionHistories(set: SetFn, get: GetFn): void {
   const state = get();
   const loaded = Object.keys(state.ui)
@@ -1040,7 +980,6 @@ function evictSessionHistories(set: SetFn, get: GetFn): void {
   if (loaded.length <= MAX_RESIDENT_HISTORIES) return;
   const evictIds = loaded.slice(0, loaded.length - MAX_RESIDENT_HISTORIES);
   for (const id of evictIds) {
-    persistNow(get, id);
     historyTouchedAt.delete(id);
   }
   set((s) => {
@@ -1579,25 +1518,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
             if (clean) get().setSubagentApply(clean);
           })
         : undefined;
-    // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息列表
-    // 并立即落盘。否则渲染层常驻的回退前完整历史会随下一条消息的流式事件
-    // 继续追加、防抖回写，把磁盘上已截断的文件覆盖回旧内容（消息复活）。
-    // 桌面本地回退已自行截断 + persistNow，这里按 messageId 找不到即幂等跳过。
+    // 主进程侧回退完成（手机远程回退等不经渲染层的入口）→ 截断内存消息视图。
+    // 磁盘由主进程权威库承载（回退即主进程截断），渲染层只同步视图、不再落盘；
+    // 桌面本地回退已自行截断，这里按 messageId 找不到即幂等跳过。
     truncatedUnsubscribe?.();
     truncatedUnsubscribe = window.cyberslots.onSessionMessagesTruncated(({ sessionId, messageId }) => {
       const ui = get().ui[sessionId];
-      // 未水合：内存没有完整历史，磁盘已是截断后内容，无需动作
-      //（persistNow 会把仅有的几条实时消息写回，反而截断历史）。
+      // 未水合：内存没有完整历史，无需动作。
       if (!ui?.hydrated) return;
       const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
       if (idx < 0) return;
       mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.slice(0, idx) }));
-      // 立即落盘：顺手清掉防抖窗口内可能把旧列表回写磁盘的挂起定时器。
-      persistNow(get, sessionId);
     });
-    // 手机端标记计划「已实施」（主进程直写磁盘后推送）→ 同步内存标记并立即
-    // 落盘。否则已水合会话的下一次防抖落盘会用旧内存把磁盘标记覆盖回去
-    // （按钮复活）。桌面本地路径（markPlanImplemented action）幂等兼容。
+    // 手机端标记计划「已实施」（主进程直写磁盘后推送）→ 同步内存视图。
+    // 桌面本地路径（markPlanImplemented action 经 IPC 落库后同样收此回声）幂等兼容。
     planImplementedUnsubscribe?.();
     planImplementedUnsubscribe = window.cyberslots.onSessionPlanImplemented(({ sessionId, messageId }) => {
       const ui = get().ui[sessionId];
@@ -1607,7 +1541,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         ...u,
         messages: u.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
       }));
-      persistNow(get, sessionId);
     });
     // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
     // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
@@ -1754,13 +1687,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     webPermissionAskUnsubscribe = window.cyberslots.onWebPermissionAsk((ask) => {
       useWebPermissionStore.getState().setPending(ask);
     });
-    // 退出/刷新前把挂起的消息落盘写完，尽量不丢正在执行任务的尾部。
+    // 退出/刷新前把挂起的队列落盘写完（消息持久化已由主进程 messageStore 承载）。
     window.addEventListener('beforeunload', () => {
-      // 先兑现挂起的后台任务公告合并窗口 —— 它不在 persistTimers 里，不先插入
-      // 消息并起落盘计时器，flushAllPersist（调用时才快照键集）就覆盖不到，
-      // 整批公告会随窗口关闭静默丢失（相对逐条插流是回归）。
-      flushAllBgNotices();
-      flushAllPersist(get);
       flushOutboxPersist(get);
     });
   },
@@ -2008,9 +1936,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ settingEffectNotice: null });
   },
 
-  /** Lazy-hydrate persisted history the first time a session is rendered. */
-  hydrateSession(id) {
-    if (get().ui[id]?.hydrated) return;
+  /** Lazy-hydrate persisted history the first time a session is rendered.
+   *  force = digest 对账不一致时的自愈重水合（视图与主进程库已分叉，强拉对齐）。 */
+  hydrateSession(id, opts) {
+    if (!opts?.force && get().ui[id]?.hydrated) return;
     const meta = get().sessions.find((m) => m.id === id);
     void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
       // 会话当前没在跑（进程已死/应用重启过）→ 持久化的进行态工具卡永远等不到
@@ -2039,8 +1968,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
       }
       // 水合前已到达的实时消息（引擎事件早于磁盘读取返回）需要合并；
-      // 没有 live 消息时这就是一次纯读水合，不写盘 —— 总控台打开时
-      // 前 12 张已完成卡会批量水合，写盘会产生一波无意义 IPC+rename。
+      // 持久化由主进程 messageStore 承载，水合是纯读视图合并、不写盘。
       const live = get().ui[id]?.messages ?? [];
       set((s) => {
         // 合并而非二选一 — 曾经「流非空就丢弃持久化历史」，与早于水合
@@ -2059,8 +1987,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         };
       });
       touchHistory(id);
-      // 只有确实合并了水合前实时消息时才补落盘；纯读水合不写。
-      if (live.length > 0) schedulePersist(get, id);
       // 若本次水合把常驻历史推到上限以上，立即按 LRU 卸下闲置会话。
       evictSessionHistories(set, get);
     });
@@ -2869,8 +2795,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       webDebugCard,
       createdAt: Date.now(),
     };
+    // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
-    schedulePersist(get, sessionId);
     // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
     stampTurnStart(set, get, sessionId);
     // 在途标记：引擎启动中也允许发送（主进程 prompt 会等启动完再投递），
@@ -2923,13 +2849,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
         effort: effectiveEffort && effectiveEffort.explicit ? effectiveEffort.value : undefined,
         userMessageId: userMsg.id,
         origin,
+        // 用户消息完整字段随调用下发：主进程权威消息库据此落库（渲染层只是视图）。
+        selections: userMsg.selections,
+        webDebugCard: userMsg.webDebugCard,
       }).catch((err) => {
         // workspaceTrust 卡口兜底（历史会话懒唤醒触发）：撤回乐观气泡，
         // 弹信任框，确认信任后整体重发本条（避免重复消息）。
         if (String(err?.message ?? err).includes('UNTRUSTED_WORKSPACE')) {
           const m = get().sessions.find((x) => x.id === sessionId);
           mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
-          schedulePersist(get, sessionId);
           if (m?.cwd) {
             useTrustStore.getState().requestTrust({
               engine: m.engine,
@@ -2943,7 +2871,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 转入同一 FIFO 队列，等空闲后自动补发 —— 自动消息不丢也不硬闯。
         if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED) && origin === 'auto') {
           mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
-          schedulePersist(get, sessionId);
           get().enqueueTo(sessionId, typedText, attachments, selections, { source: 'auto' });
           return;
         }
@@ -3010,8 +2937,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: Date.now(),
       raceResult: result,
     };
+    // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
-    schedulePersist(get, sessionId);
     // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
     stampTurnStart(set, get, sessionId);
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
@@ -3021,11 +2948,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
         text: engineText,
         userMessageId: userMsg.id,
         origin: 'auto',
+        // 赛马结果卡随用户消息落库（主进程权威消息库）。
+        raceResult: result,
       }).catch((err) => {
         // 主进程复验仍被安全门拦截：撤回未送达的结果卡，再交给调用方降级公告。
         if (String(err?.message ?? err).includes(AUTOMATED_PROMPT_BLOCKED)) {
           mutateUi(set, sessionId, (ui) => ({ ...ui, messages: ui.messages.filter((x) => x.id !== userMsg.id) }));
-          schedulePersist(get, sessionId);
         }
         rlog.error('chat', 'sendRaceResult prompt failed', { sessionId, raceId: result.raceId }, err);
         throw err;
@@ -3191,8 +3119,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
         return idx < 0 ? ui : { ...ui, messages: ui.messages.slice(0, idx) };
       });
-      // 立即落盘：取消防抖窗口内可能把旧列表回写磁盘的定时器。
-      persistNow(get, sessionId);
       set((s) => ({
         composerDrafts: {
           ...s.composerDrafts,
@@ -3418,19 +3344,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   noteAskUserAnswer(sessionId, requestId, note) {
+    // 视图就地更新；落库由随后的 answerPermission（note 透传）在主进程承载。
     mutateUi(set, sessionId, (ui) => ({
       ...ui,
       messages: ui.messages.map((m) => (m.kind === 'ask_user' && m.requestId === requestId ? { ...m, answeredNote: note } : m)),
     }));
-    schedulePersist(get, sessionId);
   },
 
   markPlanImplemented(sessionId, messageId) {
+    // 乐观更新视图；主进程落库 + plan-implemented 广播回声（幂等，双端对账）。
     mutateUi(set, sessionId, (ui) => ({
       ...ui,
       messages: ui.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
     }));
-    schedulePersist(get, sessionId);
+    void window.cyberslots.sessionMarkPlanImplemented(sessionId, messageId).catch(() => undefined);
   },
 
   openDashboard() {
@@ -3606,8 +3533,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: Date.now(),
       sentAsGoal: true,
     };
+    // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
-    schedulePersist(get, sessionId);
     // 乐观置入状态条 — thread/goal/set 往返（含懒启动引擎）期间 GoalBar
     // 不能空窗；引擎真实快照到达后覆盖，失败则回滚。
     const prevGoal = get().goals[sessionId];
@@ -3637,7 +3564,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     stampTurnStart(set, get, sessionId);
     set((s) => ({ sending: { ...s.sending, [sessionId]: true } }));
     try {
-      await window.cyberslots.sessionGoalSet(sessionId, objective, attachments);
+      await window.cyberslots.sessionGoalSet(sessionId, objective, attachments, userMsg.id);
     } catch (err) {
       // 失败/投递期取消回滚乐观状态、撤回「Sent as goal」气泡（没发出去不能留标注）。
       const raw = err instanceof Error ? err.message : String(err);
@@ -3754,16 +3681,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   async deleteSession(id, opts) {
     rlog.info('chat', 'session delete requested', { sessionId: id, worktreeForce: !!opts?.worktreeForce });
-    // 先摘防抖落盘计时器 —— 主进程删消息文件与下方清 ui 之间的窗口里
-    // 它触发会把刚删除的文件复活（ghost file）。
-    const pt = persistTimers.get(id);
-    if (pt) clearTimeout(pt);
-    persistTimers.delete(id);
-    // 后台任务公告的合并窗口计时器同样必须先摘：窗口到点会经 mutateUi +
-    // hydrateSession 写回已删除的会话（与上方 persistTimer 同一类 ghost file）。
-    const bn = bgNoticeBuffers.get(id);
-    if (bn) clearTimeout(bn.timer);
-    bgNoticeBuffers.delete(id);
     manualModelPicks.delete(id);
     await window.cyberslots.sessionDelete(id, opts).catch(async (err) => {
       // worktree 防御兜底：脏工作区未走预检直删被主进程拦下 → 当作 dirty 处理，
@@ -3808,10 +3725,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
     persistDiffComments(get().diffComments);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
-    persistLastRun.delete(id);
     historyTouchedAt.delete(id);
     pinnedHistories.delete(id);
-    pendingGoalDone.delete(id);
     stopRequested.delete(id);
     const cancelTimer = cancelWatchdogs.get(id);
     if (cancelTimer) clearTimeout(cancelTimer);
@@ -3971,52 +3886,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
 type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
 type GetFn = () => ChatState;
 
-/** 向指定会话插一条系统公告并持久化（赛马发起/收尾等跨模块回流用，
- *  与 Goal 完成公告同模式）。 */
-export function announceSystem(sessionId: string, text: string, notice?: BgDoneNotice): void {
-  const set: SetFn = (fn) => useChatStore.setState(fn);
-  mutateUi(set, sessionId, (ui) => ({
-    ...ui,
-    messages: [
-      ...ui.messages,
-      { kind: 'system', id: crypto.randomUUID(), turnId: -1, text, createdAt: Date.now(), ...(notice ? { notice } : {}) },
-    ],
-  }));
-  schedulePersist(useChatStore.getState, sessionId);
-}
-
-/** 把一次后台任务完成收进合并窗口（同轮多条到点合成一条公告）。 */
-function queueBgNotice(sessionId: string, name?: string): void {
-  const prev = bgNoticeBuffers.get(sessionId);
-  if (prev) clearTimeout(prev.timer);
-  const names = [...(prev?.names ?? []), ...(name ? [name] : [])];
-  const count = (prev?.count ?? 0) + 1;
-  const timer = setTimeout(() => flushBgNotice(sessionId), BG_NOTICE_WINDOW_MS);
-  bgNoticeBuffers.set(sessionId, { names, count, timer });
-}
-
-/** 兑现合并窗口：按条数与有无任务名选文案，插一条系统公告（带结构化 notice，
- *  供各端按自己的 locale 重渲染）。 */
-function flushBgNotice(sessionId: string): void {
-  const buf = bgNoticeBuffers.get(sessionId);
-  if (!buf) return;
-  clearTimeout(buf.timer);
-  bgNoticeBuffers.delete(sessionId);
-  // 会话已被删除 → 整条丢弃：mutateUi 会为未知 id 重建空 ui，schedulePersist
-  // 见未水合还会触发 hydrateSession —— 正是 deleteSession 注释里防的 ghost 文件。
-  if (!useChatStore.getState().sessions.some((m) => m.id === sessionId)) return;
-  const lang = useChatStore.getState().settings?.language ?? 'zh';
-  const render = bgNoticeRender(buf, bgNoticeSeparator(lang));
-  announceSystem(sessionId, translate(render.key as MsgKey, render.params), {
-    type: 'bgDone',
-    names: buf.names.slice(0, BG_NOTICE_MAX_NAMES),
-    count: buf.count,
-  });
-}
-
-/** 退出/刷新前兑现所有挂起的合并窗口（否则窗口内的公告会整批丢失）。 */
-function flushAllBgNotices(): void {
-  for (const sessionId of [...bgNoticeBuffers.keys()]) flushBgNotice(sessionId);
+/** 向指定会话发一条系统公告：主进程 appendSystemText 落库 + noteAppended 回声
+ *  进视图（渲染层不再本地插入、不再落盘）。切换失败/中止异常等提示共用。 */
+export function announceSystem(sessionId: string, text: string): void {
+  // 主进程落库 + noteAppended 回声进视图；会话已删等拒绝静默（公告级，不打断调用方）。
+  void window.cyberslots.sessionAppendNote(sessionId, text).catch(() => undefined);
 }
 
 /** 清除会话的「正在停止」态并撤掉看门狗（turn.ended / 状态回落 / 超时共用）。 */
@@ -4430,15 +4304,6 @@ export function autoTitleIfDefault(sessionId: string, sourceText: string): void 
   );
 }
 
-/** "X 秒" under a minute, otherwise "X 分 Y 秒" (en: "Xs" / "Xm Ys"). */
-function formatGoalDuration(seconds: number, lang: 'zh' | 'en'): string {
-  const s = Math.max(0, Math.round(seconds));
-  const m = Math.floor(s / 60);
-  const rest = s % 60;
-  if (lang === 'zh') return m > 0 ? (rest > 0 ? `${m} 分 ${rest} 秒` : `${m} 分钟`) : `${s} 秒`;
-  return m > 0 ? (rest > 0 ? `${m}m ${rest}s` : `${m}m`) : `${s}s`;
-}
-
 /** 活动时刷新该会话自身的 updatedAt — 与主进程 SessionManager 同规则：
  *  只刷本体，不沿祖先链物理改写父级（父卡片显示自身真实活动时间）。
  *  排序期的家族冒泡（computeFamilyTimestamps，侧栏/总控台）负责让有新进展
@@ -4487,9 +4352,10 @@ function isStreamDelta(event: EngineEvent): event is StreamDeltaEvent {
 
 /**
  * 把同一批 IPC envelope 里相邻的同会话/同回合/同类型 text|thinking delta
- * 合并为一个事件。foldMessage 本来就会把相邻 delta 拼进同一个消息对象，
- * 这里提前合并只是减少中间态渲染，不改变最终消息内容。thinking 的
- * durationMs 取合并段最后一个非空值（与逐条 fold 的最终值一致）。
+ * 合并为一个事件。主进程折叠本就会把相邻 delta 拼成同一消息对象（对应 ops
+ * 是连续 appendText），这里提前合并只是减少中间态渲染，不改变最终消息内容；
+ * 合并时必须拼接两信封的 ops、digest 取后到者（反映最新库态），否则视图丢增量。
+ * thinking 的 durationMs 取合并段最后一个非空值（与逐条折叠的最终值一致）。
  */
 export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): EngineEventEnvelope[] {
   const out: EngineEventEnvelope[] = [];
@@ -4503,6 +4369,10 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
       prev.event.type === envelope.event.type &&
       prev.event.turnId === envelope.event.turnId
     ) {
+      // ops/digest 随合并透传：ops 顺序拼接，digest 取后到信封。
+      const ops = [...(prev.ops ?? []), ...(envelope.ops ?? [])];
+      const digest = envelope.digest ?? prev.digest;
+      const carry = { ...(ops.length ? { ops } : {}), ...(digest ? { digest } : {}) };
       if (prev.event.type === 'thinking.delta' && envelope.event.type === 'thinking.delta') {
         out[out.length - 1] = {
           sessionId: envelope.sessionId,
@@ -4513,6 +4383,7 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
             text: prev.event.text + envelope.event.text,
             durationMs: envelope.event.durationMs ?? prev.event.durationMs,
           },
+          ...carry,
         };
       } else {
         out[out.length - 1] = {
@@ -4523,6 +4394,7 @@ export function coalesceEngineEventEnvelopes(envelopes: EngineEventEnvelope[]): 
             turnId: envelope.event.turnId,
             text: prev.event.text + envelope.event.text,
           },
+          ...carry,
         };
       }
       continue;
@@ -4539,83 +4411,14 @@ export function turnErrorRetryInFlight(stopReason: string, retry: TurnRetryViewS
   return stopReason === 'error' && !!retry && retry.phase !== 'exhausted';
 }
 
-function patchTurnErrorRetry(
-  set: SetFn,
-  get: GetFn,
-  sessionId: string,
-  turnId: number,
-  patch: Partial<NonNullable<Extract<UnifiedMessage, { kind: 'error' }>['retry']>>,
-): void {
-  const msgs = get().ui[sessionId]?.messages;
-  if (!msgs) return;
-  let idx = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.kind === 'error' && m.turnId === turnId) {
-      idx = i;
-      break;
-    }
-  }
-  if (idx < 0) {
-    // 某些适配器的 error 事件不带 turnId（落 -1）：退化为最近一张错误卡。
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i]?.kind === 'error') {
-        idx = i;
-        break;
-      }
-    }
-  }
-  if (idx < 0) return;
-  mutateUi(set, sessionId, (ui) => ({
-    ...ui,
-    messages: ui.messages.map((m, i) =>
-      i === idx && m.kind === 'error' ? { ...m, retry: { ...m.retry, ...patch } } : m,
-    ),
-  }));
-  schedulePersist(get, sessionId);
-}
-
-function markTurnErrorRecovered(set: SetFn, get: GetFn, sessionId: string, turnId: number): void {
-  const lang = get().settings?.language ?? 'zh';
-  const suffix = lang === 'zh' ? '（已自动恢复）' : ' (auto-recovered)';
-  const msgs = get().ui[sessionId]?.messages;
-  if (!msgs) return;
-  let idx = -1;
-  for (let i = msgs.length - 1; i >= 0; i--) {
-    const m = msgs[i];
-    if (m?.kind === 'error' && m.turnId === turnId) {
-      idx = i;
-      break;
-    }
-  }
-  if (idx < 0) {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      if (msgs[i]?.kind === 'error') {
-        idx = i;
-        break;
-      }
-    }
-  }
-  if (idx < 0) return;
-  mutateUi(set, sessionId, (ui) => ({
-    ...ui,
-    messages: ui.messages.map((m, i) =>
-      i === idx && m.kind === 'error'
-        ? {
-            ...m,
-            message: m.message.includes(suffix) ? m.message : `${m.message}${suffix}`,
-            retry: { ...m.retry, recovered: true },
-          }
-        : m,
-    ),
-  }));
-  schedulePersist(get, sessionId);
-}
-
 /** 引擎事件归约入口（onEngineEvent 合批后逐条调用；导出供测试直喂）。 */
-export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: EngineEventEnvelope): void {
+export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, digest }: EngineEventEnvelope): void {
   // Any engine event counts as liveness — feeds the stall detector.
   mutateUi(set, sessionId, (ui) => ({ ...ui, lastActivityAt: Date.now() }));
+  // 消息视图只应用主进程折叠产出的 ops（渲染层不再折叠/落盘）。tolerant 口径：
+  // 视图可能混有主进程不知道的乐观气泡，锚点缺失属常态，残余分叉由 turn.ended
+  // 的 digest 对账或下次水合收敛。
+  if (ops?.length) mutateUi(set, sessionId, (ui) => ({ ...ui, messages: applyOpsTolerant(ui.messages, ops) }));
   // 新回合起跑 = 用户停止闩锁的解除点（「排队消息下次回合后再续发」）。
   if (event.type === 'turn.started') userStopLatch.delete(sessionId);
   // 已水合历史参与 LRU 排序；未水合会话保持轻量（不因此触发加载）。
@@ -4638,24 +4441,12 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       if (!wasTurnBusy && isBusyStatus(event.status)) {
         mutateUi(set, sessionId, (ui) => ({ ...ui, turnStartedAt: Date.now() }));
       }
-      // 引擎回到非运行态 → 收敛仍标「进行中」的待办为 pending：模型常在
-      // 收尾时忘记再推一次 plan 更新，不收敛的话第一项会永远停在 loading
-      // （与重启恢复的 reconcilePersistedMessages 同语义；没人在跑 = 不存在
-      // 进行中）。挂在这里而非 turn.ended，是为了连 background 自发回合收尾
-      // 也一并覆盖。
+      // 引擎回到非运行态 → 主进程折叠把仍标「进行中」的待办收敛为 pending
+      // （ops 已在函数入口应用；没人在跑 = 不存在进行中）。挂在这里而非
+      // turn.ended，是为了连 background 自发回合收尾也一并覆盖。
       if (event.status === 'idle' || event.status === 'error' || event.status === 'closed') {
         // 本轮计时收表（无 turn.ended 的收尾如 closed / background 回合也覆盖）。
         mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
-        let planChanged = false;
-        mutateUi(set, sessionId, (ui) => {
-          const messages = ui.messages.map((m) => {
-            if (m.kind !== 'plan' || !m.entries.some((e) => e.status === 'in_progress')) return m;
-            planChanged = true;
-            return { ...m, entries: m.entries.map((e) => (e.status === 'in_progress' ? { ...e, status: 'pending' as const } : e)) };
-          });
-          return planChanged ? { ...ui, messages } : ui;
-        });
-        if (planChanged) schedulePersist(get, sessionId);
         // 引擎确认回到非运行态 → 停止态一并收掉（即使没有 turn.ended，
         // 如 session closed / background 回合，也不能让按钮永久停在「正在停止」）。
         clearCancelling(set, sessionId);
@@ -4685,13 +4476,8 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       });
       return;
     case 'system.notice':
-      // 主进程会话内系统公告（MCP 注入面降级提示等）—— 与 announceSystem 同形
-      // 插入 kind:'system' 消息并落盘（turnId -1 无回合哨兵）。
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        messages: [...ui.messages, { kind: 'system', id: crypto.randomUUID(), turnId: -1, text: event.text, createdAt: Date.now() }],
-      }));
-      schedulePersist(get, sessionId);
+      // 主进程会话内系统公告（MCP 注入面降级提示等）—— 消息折叠由主进程承载
+      // （ops 已在函数入口应用），渲染层无其它副作用。
       return;
     case 'session.noteAppended':
       // 主进程直写磁盘的系统公告同步（合流提交/回源/迁移落账 note）——磁盘已是
@@ -4714,17 +4500,8 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       if (event.change === 'timeout' && event.alive === 0 && event.pending === 0) {
         dispatchNextQueued(get, set, sessionId, { noRetry: true });
       }
-      // 后台任务完成且本会话仍有活跃回合 → 公告结果将自动接续（无活跃回合
-      // 时接续回合即刻自起，任务完成通知等完成语义由主进程 drain 统一发）。
-      if (event.change === 'terminated') {
-        const status = get().sessions.find((m) => m.id === sessionId)?.status;
-        if (status === 'running' || status === 'starting') {
-          // 进合并窗口而不是立刻插流：同轮多条后台任务几乎同时收尾，逐条插会把
-          // 会话流刷成一片小字。任务名由适配器登记（见 background.status 的 title：
-          // 引擎人写 description 优先，命令原文只作截断回退）。
-          queueBgNotice(sessionId, event.title?.trim() || undefined);
-        }
-      }
+      // 后台任务完成公告由主进程合并窗口统一投递（落库 + noteAppended 回声
+      // 进视图），渲染层不再本地合成，避免与回声双份。
       return;
     }
     case 'vision.progress':
@@ -4861,33 +4638,16 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       // 渲染层也按 false 收敛，避免 Plan 状态/开关复活。
       const engine = get().sessions.find((m) => m.id === sessionId)?.engine;
       const planMode = engine && !PLAN_MODE_SUPPORT[engine] ? false : event.planMode;
-      mutateUi(set, sessionId, (ui) => {
-        let { messages } = ui;
-        // plan→build 切换（plan_exit approved / 用户发消息触发）：
-        // 自动标记有 planExitRequestId 的 planDoc 卡为已实施（按钮消失）。
-        if (!planMode && ui.modes.planMode) {
-          const needMark = messages.some(
-            (m) => m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented,
-          );
-          if (needMark) {
-            messages = messages.map((m) =>
-              m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented
-                ? { ...m, planImplemented: true }
-                : m,
-            );
-            schedulePersist(get, sessionId);
-          }
-        }
-        return {
-          ...ui,
-          messages,
-          modes: {
-            current: event.current,
-            available: event.available.length ? event.available : ui.modes.available,
-            planMode,
-          },
-        };
-      });
+      // plan→build 切换的 planDoc 卡「已实施」标记由主进程折叠承载（ops 已在
+      // 函数入口应用）；本分支只更新 modes/permissionMode 状态。
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        modes: {
+          current: event.current,
+          available: event.available.length ? event.available : ui.modes.available,
+          planMode,
+        },
+      }));
       set((s) => ({
         sessions: s.sessions.map((m) =>
           m.id === sessionId
@@ -4909,23 +4669,12 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       mutateUi(set, sessionId, (ui) => ({ ...ui, swarm: event.active }));
       return;
     case 'usage.update':
-      mutateUi(set, sessionId, (ui) => {
-        let messages = ui.messages;
-        // kimi 的 usage_update 可能晚于 turn.ended 到达 — 回填到刚结束
-        // 回合的统计行，避免统计行只剩用时一段（e2e 实测）。
-        const last = messages[messages.length - 1];
-        if (last && last.kind === 'turn_end' && last.usage?.contextUsed == null && last.usage?.inputTokens == null) {
-          messages = [
-            ...messages.slice(0, -1),
-            { ...last, usage: { ...last.usage, contextUsed: event.used, contextMax: event.size || undefined } },
-          ];
-        }
-        return {
-          ...ui,
-          messages,
-          usage: { used: event.used, size: event.size, costUsd: event.costUsd },
-        };
-      });
+      // turn_end 统计行回填由主进程折叠承载（kimi 的 usage_update 可能晚于
+      // turn.ended 到达；ops 已在函数入口应用）。
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        usage: { used: event.used, size: event.size, costUsd: event.costUsd },
+      }));
       // 满窗降切的事件驱动判定：引擎内部压缩在回合中途触发（kimi KAP 实测
       // ≈68% 窗口、omp ≈85%），等回合结束再判多半被引擎抢先 —— 一达阈值立即
       // 热切；换模型不产生文本、不打断进行中回合（KAP setModel 对后续 prompt
@@ -4941,34 +4690,18 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
     case 'goal.update': {
       const g = event.goal ? { ...event.goal, objective: cleanGoalObjective(event.goal.objective) } : null;
       if (g && g.status === 'complete') {
-        // 完成公告仅发给「本地已知进行中」的 goal —— resume 快照会重放引擎
-        // DB 里的 complete 残留行（codex 完成不删行），那种只清状态条，
-        // 不重复公告（否则每次打开旧会话都弹一次「Goal 执行完成」）。
+        // 完成公告由主进程统一投递（announceGoalDone：回合在跑暂存、turn.ended
+        // 补插，落库 + noteAppended 回声进视图），这里只收敛状态条与队列放行。
+        // resume 快照重放的 complete 残留行主进程同样不公告（wasActive 口径），
+        // 此处仅清状态条即可。
         const hadGoal = !!get().goals[sessionId];
-        // 完成态：清状态条，并向消息流插一条完成公告（目标 + 真实用时）。
         set((s) => ({ goals: { ...s.goals, [sessionId]: undefined } }));
         if (!hadGoal) return;
-        const lang = get().settings?.language ?? 'zh';
-        const doneMsg: UnifiedMessage = {
-          kind: 'system',
-          id: crypto.randomUUID(),
-          turnId: -1,
-          text:
-            lang === 'zh'
-              ? `🎯 Goal「${g.objective}」执行完成 · 用时 ${formatGoalDuration(g.timeUsedSeconds, 'zh')}`
-              : `🎯 Goal "${g.objective}" completed · took ${formatGoalDuration(g.timeUsedSeconds, 'en')}`,
-          createdAt: Date.now(),
-        };
-        // 回合进行中（模型标完成后还会继续流收尾总结）→ 暂存，
-        // turn.ended 时再插，公告排在最终输出之后；空闲则立即插。
+        // 推断完成（claude 无完成事件、静默窗口超时到达）没有回合收尾事件触发
+        // 队列补发 —— goal 已完结、引擎不再自起，空闲时在此放行排队消息防滞留；
+        // 回合在跑则由它的 turn.ended 统一处理（抢先补发会顺序倒置）。
         const status = get().sessions.find((m) => m.id === sessionId)?.status;
-        if (status === 'running' || status === 'awaiting') {
-          pendingGoalDone.set(sessionId, doneMsg);
-        } else {
-          mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, doneMsg] }));
-          schedulePersist(get, sessionId);
-          // 推断完成（claude 无完成事件、静默窗口超时到达）没有回合收尾事件触发
-          // 队列补发 —— goal 已完结、引擎不再自起，期间排队的消息在此放行，防滞留。
+        if (status !== 'running' && status !== 'awaiting') {
           dispatchNextQueued(get, set, sessionId);
         }
       } else {
@@ -5001,12 +4734,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
           },
         },
       }));
-      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
-        attempt: event.attempt,
-        maxAttempts: event.maxAttempts,
-        nextAt: event.nextAt,
-        exhausted: false,
-      });
+      // 错误卡脚注（retry 状态）由主进程折叠承载（ops 已在函数入口应用）。
       return;
     }
     case 'turn.retry.started': {
@@ -5018,16 +4746,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
             : undefined,
         },
       }));
-      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
-        attempt: event.attempt,
-        nextAt: undefined,
-        exhausted: false,
-      });
       return;
     }
     case 'turn.retry.recovered': {
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-      markTurnErrorRecovered(set, get, sessionId, event.turnId);
       return;
     }
     case 'turn.retry.exhausted': {
@@ -5045,20 +4767,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
           },
         },
       }));
-      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
-        attempt: event.attempts,
-        maxAttempts,
-        nextAt: undefined,
-        exhausted: true,
-      });
       return;
     }
     case 'turn.retry.cancelled': {
       set((s) => ({ turnRetry: { ...s.turnRetry, [sessionId]: undefined } }));
-      patchTurnErrorRetry(set, get, sessionId, event.turnId, {
-        cancelled: true,
-        nextAt: undefined,
-      });
       return;
     }
     case 'turn.ended': {
@@ -5089,50 +4801,13 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
           sessionId,
         ),
       }));
-      const turnMeta = get().sessions.find((m) => m.id === sessionId);
-      const turnModels = get().ui[sessionId]?.models;
-      // 思考深度盖章 = 下发值（sendPromptTo 同一解析），tooltip 显示与实跑一致。
-      const turnEffortResolved = resolveEffectiveEffort({
-        engine: turnMeta?.engine,
-        override: get().efforts[sessionId],
-        activeModel: turnModels?.current || turnModels?.available[0] || turnMeta?.modelId || '',
-        kimiModels: get().kimiModels,
-        codexCatalog: get().codexCatalog,
-        codexDefaultEffort: get().codexDefaultEffort,
-        opencodeCatalog: get().opencodeCatalog,
-        ompCatalog: get().ompCatalog,
-        dshCatalog: get().dshCatalog,
-        ompThinking: get().ui[sessionId]?.thinking,
-      });
-      const turnEffort = turnEffortResolved && turnEffortResolved.explicit ? turnEffortResolved.value : undefined;
-      // 回合是否确被中断终止（用户点过停止 / 引擎主动取消 / 报错 / 引擎侧任何
-      // 非正常收尾 stopReason）—— 仅此时把未终态工具卡标「取消」；正常收尾
-      // （end_turn / 引擎自发 background）不误标（omp 异步子代理已完成且结果
-      // 由 wait/read 结果卡取回时，父 task 卡收敛为「完成」而非 Canceled）。
-      // 黑名单口径：除 end_turn/background 外一律视为中断 —— 覆盖 antigravity
-      // 的 failed/usageLimited/blocked、opencode 的 cancelled/error 等值域。
-      // event.userStopped 兜底：主进程盖章的用户中止回合即使被引擎按
-      // end_turn/background 收尾（claude 挂起窗/注入回合 interrupt），未终态
-      // 工具卡也必须标「取消」。
-      const turnAborted =
-        stopRequested.has(sessionId) ||
-        event.userStopped === true ||
-        (event.stopReason !== 'end_turn' && event.stopReason !== 'background');
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        turnStartedAt: undefined,
-        messages: foldMessage(ui.messages, event, {
-          engine: turnMeta?.engine,
-          modelId: turnMeta?.modelId,
-          effort: turnEffort,
-          aborted: turnAborted,
-        }),
-      }));
-      // 暂存的 Goal 完成公告在回合收尾后补插 — 排在最终输出之后。
-      const goalDone = pendingGoalDone.get(sessionId);
-      if (goalDone) {
-        pendingGoalDone.delete(sessionId);
-        mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, goalDone] }));
+      // 本轮计时收表。工具卡中断盖章 / turn_end 统计行 / Goal 完成公告补插
+      // 均由主进程折叠承载（ops 已在函数入口应用进视图）。
+      mutateUi(set, sessionId, (ui) => (ui.turnStartedAt === undefined ? ui : { ...ui, turnStartedAt: undefined }));
+      // digest 对账：主进程消息库摘要与视图不一致（丢帧/重连分叉）→ 强制重新水合自愈。
+      if (digest && get().ui[sessionId]?.hydrated && messagesDigest(get().ui[sessionId]!.messages) !== digest) {
+        rlog.warn('chat', 'message view digest mismatch; rehydrate', { sessionId });
+        get().hydrateSession(sessionId, { force: true });
       }
       // Plan 模式产出的长文本 = 计划文档 → 自动弹右侧 md 预览。
       if (get().ui[sessionId]?.modes.planMode === true && event.stopReason !== 'error') {
@@ -5145,8 +4820,6 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
           }
         }
       }
-      // 回合结束立即落盘（完成的产出必须持久化，不受防抖/崩溃影响）。
-      flushPersist(get, sessionId);
       if (event.stopReason !== 'error') {
         // 正常收尾 → 清零 agy 自动切号熔断计数（仅 agy 引擎收尾才清；
         // 其它引擎的正常回合不清 agy 计数）。错误重试由主进程
@@ -5282,8 +4955,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
         // attempt/exhausted footer；这里只刷新活动摘要与通知链。
         noteActivity(set, get, sessionId, event);
       } else {
-        mutateUi(set, sessionId, (ui) => ({ ...ui, messages: foldMessage(ui.messages, event) }));
-        schedulePersist(get, sessionId);
+        // 错误卡由主进程折叠承载（ops 已在函数入口应用）。
         noteActivity(set, get, sessionId, event);
       }
       // 确认额度耗尽（adapter probe 坐实，事件自带 quotaEmail/resetSec；
@@ -5297,54 +4969,29 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event }: Engi
       return;
     }
     default:
-      // 验收闭环（§5.6）：携带新用户消息的回合开始（乐观气泡待回填，与
-      // foldMessage 的回合号回填同判定）→ 锚定最早一个待锚定批次（FIFO）。
+      // 验收闭环（§5.6）：携带新用户消息的回合开始（乐观气泡待主进程折叠
+      // 回填回合号，同判定）→ 锚定最早一个待锚定批次（FIFO）。
       if (event.type === 'turn.started') {
         const msgs = get().ui[sessionId]?.messages ?? [];
         const last = msgs[msgs.length - 1];
         useWebAcceptStore.getState().anchorTurn(sessionId, event.turnId, !!last && last.kind === 'user' && last.turnId === -1);
       }
-      let demotedPlanIds: string[] = [];
-      mutateUi(set, sessionId, (ui) => {
-        let messages = foldMessage(ui.messages, event);
-        // Plan 模式下的正文流标记为计划文档 — 主流只渲染缩略卡片。
-        // 仅对"像文档"的文本生效：模型偶尔把工具调用 JSON 当正文吐
-        // （e2e 实测），那类内容不该包成计划卡。
-        // 引擎限定（planStreamsAsText）：kimi/claude/opencode/omp/codex 的计划
-        // 走专属通道（计划文件 + 评审/审批，或 codex 原生 Plan item → plan.document），
-        // 正文流只是普通回复，提升会把回复摘要误判成计划卡（实测 kimi：
-        // 回复卡 + 评审卡双 Plan 同屏；codex：388 字符诊断文本被误提升）；
-        // 仅 antigravity 等计划即正文流的引擎提升。
-        if (
-          event.type === 'text.delta' &&
-          ui.modes.planMode &&
-          planStreamsAsText(get().sessions.find((m) => m.id === sessionId)?.engine)
-        ) {
-          const last = messages[messages.length - 1];
-          if (last && last.kind === 'text' && !last.planDoc && looksLikePlanDoc(last.text)) {
-            // 同回合只保留最新一张计划文档卡：模型常先写草案、经工具调用后
-            // 再写正式方案，两段「像文档」文本会各生成一张 💡 Plan 卡
-            // （实测一英一中并存）。旧草案降级为普通正文，只留最新一份。
-            const promoted = [...messages.slice(0, -1), { ...last, planDoc: true }];
-            const collapsed = collapsePlanDocsPerTurn(promoted, event.turnId);
-            messages = collapsed.messages;
-            demotedPlanIds = collapsed.demotedIds;
-          }
-        }
-        return { ...ui, messages };
-      });
-      // 右侧预览正指向被降级的旧草案 → 自动切到本回合最新计划文档卡。
-      if (event.type === 'text.delta' && demotedPlanIds.length && get().planPreview[sessionId] && demotedPlanIds.includes(get().planPreview[sessionId]!)) {
+      // 消息折叠全部由主进程承载（ops 已在函数入口应用进视图；planDoc 提升/
+      // 降级与单卡收敛同）。这里只做 planPreview 重锚 —— 预览指向的卡被降级
+      // （ops 应用后已不再 planDoc）时，自动切到本回合最新计划文档卡。
+      if (event.type === 'text.delta' && get().planPreview[sessionId]) {
         const msgs = get().ui[sessionId]?.messages ?? [];
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i]!;
-          if (m.kind === 'text' && m.planDoc && m.turnId === event.turnId) {
-            get().setPlanPreview(sessionId, m.id);
-            break;
+        const cur = msgs.find((m) => m.id === get().planPreview[sessionId]);
+        if (cur && cur.kind === 'text' && !cur.planDoc) {
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            const m = msgs[i]!;
+            if (m.kind === 'text' && m.planDoc && m.turnId === event.turnId) {
+              get().setPlanPreview(sessionId, m.id);
+              break;
+            }
           }
         }
       }
-      schedulePersist(get, sessionId);
       // 计划评审到达即开右侧 md 预览 — 读计划无需先答复审批卡（配合「稍后决定」）。
       if (event.type === 'permission.request' && event.planReview && event.body) {
         const msgs = get().ui[sessionId]?.messages ?? [];
@@ -5507,10 +5154,10 @@ function tryContextFallback(get: GetFn, set: SetFn, sessionId: string, u: { used
     lang === 'zh'
       ? `🔀 上下文已用 ${pct}%，已自动切换模型：${from} → ${fallback}（能力一致，任务继续）`
       : `🔀 Context ${pct}% used — switched model automatically: ${from} → ${fallback} (same capability, task continues)`;
-  // 公告走主进程落盘（noteAppended 回声同步桌面内存、手机端 invalidate 重拉），
-  // 不再渲染层本地插条——此前手机端看不到降切原因，只看到模型「自己变回去」。
-  // IPC 失败（老主进程）降级本地公告兜底。
-  void window.cyberslots.sessionAppendNote(sessionId, text).catch(() => announceSystem(sessionId, text));
+  // 公告走主进程落库（announceSystem → sessionAppendNote，noteAppended 回声
+  // 同步桌面视图、手机端 invalidate 重拉），不再渲染层本地插条——此前手机端
+  // 看不到降切原因，只看到模型「自己变回去」。
+  announceSystem(sessionId, text);
   return true;
 }
 
@@ -5600,484 +5247,6 @@ function dispatchNextQueued(get: GetFn, set: SetFn, sessionId: string, opts?: { 
     );
   }, 500);
 }
-
-/** 计划文档启发式判定：markdown 标题/列表等结构特征，且不是裸 JSON。 */
-function looksLikePlanDoc(text: string): boolean {
-  const t = text.trimStart();
-  if (!t) return false;
-  if (t.startsWith('{') || t.startsWith('[')) return false; // 裸 JSON/工具调用回显
-  return /^#{1,4}\s/m.test(t) || /^([-*]|\d+\.)\s/m.test(t) || t.length > 300;
-}
-
-/** 给任意遗留的流式文本/思考段收尾（清 streaming 标志 → caret 止闪）。
- *  新内容块（工具/计划/权限/另一段）开始时调用，无需等整个回合结束。 */
-function endStreaming(messages: UnifiedMessage[]): UnifiedMessage[] {
-  if (!messages.some((m) => (m.kind === 'text' || m.kind === 'thinking') && m.streaming)) return messages;
-  const now = Date.now();
-  return messages.map((m) => {
-    if ((m.kind === 'text' || m.kind === 'thinking') && m.streaming) {
-      // 思考段收尾时定格耗时（首个 delta → 收尾），供折叠头展示。
-      if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
-      return { ...m, streaming: false };
-    }
-    return m;
-  });
-}
-
-/** Pure fold of one message-affecting event into the message list. */
-// stamp：回合结束时刻的引擎/模型快照 —— 盖进 turn_end 统计行，
-// 回答信息 tooltip 据此显示该回答真实的产生者（中途换引擎/模型不串）。
-/** 任务型工具卡（toolName='task' / toolKind='task' / 卡内携带进度流）：
- *  异步派发类工具 —— 引擎正常收尾时主循环已拿到 spawn 回执、真实结果
- *  经 wait/read 结果卡呈现，父卡按「完成」收敛，不误标取消。覆盖 omp
- *  （toolName='task'）、kimi KAP / codex 子代理（toolName='subagent'
- *  但 toolKind='task' / content.progress）等（口径与 MessageItem.isTaskTool 一致）。 */
-function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): boolean {
-  return (m.toolName ?? '').toLowerCase() === 'task' || m.toolKind === 'task' || !!m.content?.progress;
-}
-
-/** 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
- *  内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
- *  不会损坏文本，且节流重发幂等。环形上限防 payload 膨胀（与适配层上限同思路）。 */
-const SUBAGENT_TRANSCRIPT_MAX = 400;
-
-export function mergeSubagentTranscript(
-  prev: SubagentTranscriptEntry[] | undefined,
-  next: SubagentTranscriptEntry[] | undefined,
-): SubagentTranscriptEntry[] | undefined {
-  if (!next?.length) return prev;
-  /** seq → 合并结果下标（seq 单调递增，故下标即相对顺序）。 */
-  const at = new Map<number, number>();
-  const out: SubagentTranscriptEntry[] = [...(prev ?? [])];
-  out.forEach((e, i) => at.set(e.seq, i));
-  for (const e of next) {
-    const i = at.get(e.seq);
-    if (i === undefined) {
-      at.set(e.seq, out.length);
-      out.push(e);
-      continue;
-    }
-    out[i] = e;
-  }
-  if (out.length > SUBAGENT_TRANSCRIPT_MAX) out.splice(0, out.length - SUBAGENT_TRANSCRIPT_MAX);
-  return out;
-}
-
-/** task 卡 content 合并：progress 是增量流，event 未带时保留旧 progress；
- *  其余键保持覆盖语义（text 终态摘要等）。tail 拼接去重上限 40。 */
-function mergeToolContent(
-  prev: ToolCallContent | undefined,
-  next: ToolCallContent | undefined,
-  taskLike: boolean,
-): ToolCallContent | undefined {
-  if (!next) return prev;
-  if (next.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
-    next = { ...next, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
-  } else if (next.taskPrompt !== undefined) {
-    next = { ...next, taskPromptTruncated: next.taskPromptTruncated ?? false };
-  }
-  // 子代理元数据保活：subagent 是整对象浅合并，转录增量帧（只带 progress）
-  // 与 omp 的 { model } 帧都会把派发帧写入的 agentType 顶掉 —— 同 taskPrompt
-  // 先例（显式 undefined 也保留）整组沿用旧值；本帧带 subagent 时只补缺的类别，
-  // 其余字段维持原有覆盖契约，绝不构造只含 agentType 的对象反噬 model/stats。
-  if (next.subagent === undefined) {
-    if (prev?.subagent) next = { ...next, subagent: prev.subagent };
-  } else if (next.subagent.agentType === undefined && prev?.subagent?.agentType !== undefined) {
-    next = { ...next, subagent: { ...next.subagent, agentType: prev.subagent.agentType } };
-  }
-  if (!taskLike || !next.progress) {
-    return taskLike && prev?.progress ? { ...prev, ...next, progress: prev.progress } : { ...prev, ...next };
-  }
-  const tail = [...(prev?.progress?.tail ?? [])];
-  for (const line of next.progress.tail ?? []) {
-    if (tail[tail.length - 1] !== line) tail.push(line);
-  }
-  if (tail.length > 40) tail.splice(0, tail.length - 40);
-  const progress = {
-    ...(prev?.progress ?? {}),
-    ...next.progress,
-    tail,
-    events: next.progress.events ?? prev?.progress?.events,
-    transcript: mergeSubagentTranscript(prev?.progress?.transcript, next.progress.transcript),
-  };
-  return { ...prev, ...next, progress };
-}
-
-
-function isTerminalToolStatus(status: ToolCallStatus | undefined): boolean {
-  return status === 'completed' || status === 'failed' || status === 'canceled';
-}
-
-export function foldMessage(
-  messages: UnifiedMessage[],
-  event: EngineEvent,
-  stamp?: { engine?: EngineId; modelId?: string; effort?: string; aborted?: boolean },
-): UnifiedMessage[] {
-  const now = Date.now();
-  switch (event.type) {
-    case 'turn.started': {
-      // 回合号回填：乐观写入的 user 气泡（turnId=-1）与主进程 user.echo
-      // （turnId=0，远程直发 / cron / race）此刻才拿到真实回合号，TurnRail
-      // 等按 turnId 配对提问与回答的消费者依赖它。仅在该气泡仍是最后一条
-      // 消息时回填——之后已有事件落地说明它不属于本回合（如引擎自发的
-      // goal/compact 回合），不要误贴。
-      const last = messages[messages.length - 1];
-      if (last && last.kind === 'user' && (last.turnId === -1 || last.turnId === 0)) {
-        return [...messages.slice(0, -1), { ...last, turnId: event.turnId }];
-      }
-      return messages;
-    }
-
-    case 'user.echo':
-      return [
-        ...messages,
-        {
-          kind: 'user',
-          id: event.messageId ?? crypto.randomUUID(),
-          turnId: event.turnId,
-          text: event.text,
-          attachments: event.attachments,
-          // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注，
-          // 与桌面渲染层 setGoalTo 本地插入的气泡同构。
-          sentAsGoal: event.sentAsGoal || undefined,
-          createdAt: now,
-        },
-      ];
-
-    case 'text.delta':
-    case 'thinking.delta': {
-      const kind = event.type === 'text.delta' ? 'text' : 'thinking';
-      // 引擎报的真实思考时长（opencode reasoning part.time）— 优先于
-      // 渲染端墙钟（SSE 突发送达时墙钟严重偏小）。
-      const engineDuration = event.type === 'thinking.delta' ? event.durationMs : undefined;
-      const last = messages[messages.length - 1];
-      if (last && last.kind === kind && last.turnId === event.turnId && last.streaming) {
-        const updated =
-          last.kind === 'thinking'
-            ? { ...last, text: last.text + event.text, durationMs: engineDuration ?? last.durationMs }
-            : { ...last, text: last.text + event.text };
-        // 尾替换：复制指针数组后原地换末元素，避免每次 delta 重排全量
-        // 元素（非尾部消息对象引用不变 → MessageItem memo 可跳过）。
-        const next = messages.slice();
-        next[next.length - 1] = updated;
-        return next;
-      }
-      // 纯时长回填（空 delta）但已没有在流的思考段 → 回填到本回合
-      // 最近一段已收尾的思考（time.end 常晚于工具开始到达）。
-      if (!event.text) {
-        if (kind !== 'thinking' || engineDuration === undefined) return messages;
-        for (let i = messages.length - 1; i >= 0; i--) {
-          const m = messages[i]!;
-          if (m.kind === 'thinking' && m.turnId === event.turnId) {
-            const next = [...messages];
-            next[i] = { ...m, durationMs: engineDuration };
-            return next;
-          }
-        }
-        return messages;
-      }
-      // 开启新的文本/思考段前，先给上一段流式内容收尾。
-      const base = endStreaming(messages);
-      const segment: UnifiedMessage =
-        kind === 'thinking'
-          ? {
-              kind,
-              id: crypto.randomUUID(),
-              turnId: event.turnId,
-              text: event.text,
-              streaming: true,
-              createdAt: now,
-              durationMs: engineDuration,
-            }
-          : { kind, id: crypto.randomUUID(), turnId: event.turnId, text: event.text, streaming: true, createdAt: now };
-      // 引擎可能先把 question.asked 发出来、稍后才送达提问前的最后一段
-      // 正文快照（opencode 1.18.x 实测）：未应答提问卡之前的同回合文本
-      // 是前导正文而不是答复后的续写，插到卡前保持阅读顺序。
-      const questionAt = pendingQuestionInsertIndex(base, event.turnId);
-      if (questionAt >= 0) {
-        // 迟到正文通常分多个 delta 连续到达：若卡前已有同段正文/思考，
-        // 续接到既有段上，避免每次 delta 生成一个碎块。
-        const prev = questionAt > 0 ? base[questionAt - 1] : undefined;
-        if (prev?.kind === kind && prev.turnId === event.turnId) {
-          const next = base.slice();
-          next[questionAt - 1] = prev.kind === 'thinking'
-            ? { ...prev, text: prev.text + event.text, streaming: true, durationMs: engineDuration ?? prev.durationMs }
-            : { ...prev, text: prev.text + event.text, streaming: true };
-          return next;
-        }
-        const next = base.slice();
-        next.splice(questionAt, 0, segment);
-        return next;
-      }
-      return [...base, segment];
-    }
-
-    case 'tool.upsert': {
-      // 既有工具卡的就地刷新（状态/进度更新）不插入新块 —— 不得动尾部文本段的
-      // streaming：kimi 在正文流式输出途中会对仍在跑的工具（如后台子代理）高频
-      // 推 tool_call_update，每次误收尾都会把一条回复切成几十条碎消息（实测
-      // 正文中字、行内代码被劈开）。
-      const idx = messages.findIndex((m) => m.kind === 'tool_call' && m.toolCallId === event.toolCallId);
-      if (idx >= 0) {
-        const prev = messages[idx]!;
-        if (prev.kind !== 'tool_call') return messages;
-        // 首个终态 status 到达时定格工具执行耗时（会话用量「工具调用」栏）。
-        const durationMs =
-          prev.durationMs ??
-          (isTerminalToolStatus(event.status) ? Math.max(0, now - prev.createdAt) : undefined);
-        const merged: UnifiedMessage = {
-          ...prev,
-          title: event.title ?? prev.title,
-          toolKind: event.toolKind ?? prev.toolKind,
-          toolName: event.toolName ?? prev.toolName,
-          status: event.status ?? prev.status,
-          content: mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev)),
-          locations: event.locations ?? prev.locations,
-          durationMs,
-        };
-        const next = [...messages];
-        next[idx] = merged;
-        return next;
-      }
-      // 新工具调用开始 = 之前的文本流已结束，收尾遗留的流式 caret。
-      const base = endStreaming(messages);
-      return [
-        ...base,
-        {
-          kind: 'tool_call',
-          id: crypto.randomUUID(),
-          turnId: event.turnId,
-          toolCallId: event.toolCallId,
-          title: event.title ?? event.toolCallId,
-          toolKind: event.toolKind ?? 'other',
-          toolName: event.toolName,
-          status: event.status ?? 'pending',
-          content: event.content,
-          locations: event.locations,
-          durationMs: isTerminalToolStatus(event.status) ? 0 : undefined,
-          createdAt: now,
-        },
-      ];
-    }
-
-    case 'plan.update': {
-      // 会话级待办回填（引擎持久待办的启动同步，如 opencode resume 拉账）：
-      // 不属于任何对话回合，不落内联卡片（MessageList.buildStream 跳过），
-      // 只作输入框上方 PlanWidget 的数据源。每次回填把卡片重挂到尾部 ——
-      // 引擎侧待办是 SSOT，回填即最新状态，而 PlanWidget 取「数组最后一条
-      // plan」，不重挂会拿到旧回合的陈旧卡。
-      if (event.sessionLevel) {
-        const hit = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
-        const prev = hit >= 0 ? (messages[hit] as Extract<UnifiedMessage, { kind: 'plan' }>) : undefined;
-        const card: UnifiedMessage = {
-          kind: 'plan',
-          id: prev?.id ?? crypto.randomUUID(),
-          turnId: event.turnId,
-          entries: event.entries,
-          sessionLevel: true,
-          createdAt: prev?.createdAt ?? now,
-        };
-        return [...messages.filter((_, i) => i !== hit), card];
-      }
-      // 既有计划面板（同回合）的就地刷新不插入新块 —— 同 tool.upsert，不得
-      // 误收尾尾部流式文本段。
-      const idx = messages.findIndex((m) => m.kind === 'plan' && m.turnId === event.turnId);
-      if (idx >= 0) {
-        const next = [...messages];
-        next[idx] = { ...(next[idx] as Extract<UnifiedMessage, { kind: 'plan' }>), entries: event.entries };
-        return next;
-      }
-      const base = endStreaming(messages);
-      return [
-        ...base,
-        { kind: 'plan', id: crypto.randomUUID(), turnId: event.turnId, entries: event.entries, createdAt: now },
-      ];
-    }
-
-    case 'plan.document': {
-      // opencode plan_exit 拦截产出的计划文档 → 落 planDoc 正文卡。
-      // 同回合去重（模型可能多次 plan_exit）+ collapsePlanDocsPerTurn 保持单卡。
-      const base = endStreaming(messages);
-      if (base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.text)) return base;
-      const doc: UnifiedMessage = {
-        kind: 'text',
-        id: crypto.randomUUID(),
-        turnId: event.turnId,
-        text: event.text,
-        streaming: false,
-        planDoc: true,
-        planExitRequestId: event.questionRequestId,
-        createdAt: now,
-      };
-      return collapsePlanDocsPerTurn([...base, doc], event.turnId).messages;
-    }
-
-    case 'permission.request': {
-      const base = endStreaming(messages);
-      // 同一 requestId 的提问卡重出（多问流程「回上一题」后改答）：复位旧卡
-      // —— 清作答痕迹、刷新题面，不追加重复卡。
-      if (event.isQuestion) {
-        const hit = base.findIndex((m) => m.kind === 'ask_user' && m.requestId === event.requestId);
-        const prev = hit >= 0 ? base[hit] : undefined;
-        if (prev && prev.kind === 'ask_user') {
-          const next = [...base];
-          next[hit] = {
-            ...prev,
-            question: event.title,
-            multiSelect: event.multiSelect,
-            canBack: event.canBack,
-            body: event.body,
-            options: event.options,
-            answeredOptionId: undefined,
-            answeredOptionIds: undefined,
-            answeredNote: undefined,
-            resolvedAt: undefined,
-            createdAt: now,
-          };
-          return next;
-        }
-      }
-      // plan_review（退出计划模式评审）：计划全文同时落一条 planDoc 正文卡 ——
-      // 审批卡作答后建流即过滤（已作答不留痕），计划从此无处可读（实测：拒绝
-      // ExitPlanMode 后「计划没了」）；正文卡持久在流内，可开右侧预览。
-      // 同文去重：模型按批注修改后重交同文计划不重复出卡。
-      const planDoc: UnifiedMessage[] =
-        event.planReview && event.body && !base.some((m) => m.kind === 'text' && m.planDoc && m.text === event.body)
-          ? [{ kind: 'text', id: crypto.randomUUID(), turnId: event.turnId, text: event.body, streaming: false, planDoc: true, createdAt: now }]
-          : [];
-      // 评审卡是正式方案，落地即把同回合旧 planDoc（流式回复提升的草案卡 /
-      // 上一版评审稿）降级为普通正文 —— 否则两条出卡通道各留一张 💡 Plan
-      // 并存（实测 kimi 计划模式：回复摘要卡 + ExitPlanMode 评审卡双卡同屏）。
-      const withPlan = planDoc.length ? collapsePlanDocsPerTurn([...base, ...planDoc], event.turnId).messages : base;
-      return [
-        ...withPlan,
-        event.isQuestion
-          ? {
-              kind: 'ask_user',
-              id: crypto.randomUUID(),
-              turnId: event.turnId,
-              requestId: event.requestId,
-              question: event.title,
-              // 多选题（模型声明）— 卡片出复选框，确认回 optionId 数组。
-              multiSelect: event.multiSelect,
-              canBack: event.canBack,
-              body: event.body,
-              options: event.options,
-              createdAt: now,
-            }
-          : {
-              kind: 'permission',
-              id: crypto.randomUUID(),
-              turnId: event.turnId,
-              requestId: event.requestId,
-              title: event.title,
-              body: event.body,
-              toolCallId: event.toolCallId,
-              planReview: event.planReview,
-              options: event.options,
-              origin: event.origin,
-              browserAction: event.browserAction,
-              computerAction: event.computerAction,
-              createdAt: now,
-            },
-      ];
-    }
-
-    case 'permission.resolved':
-      return messages.map((m) => {
-        if ((m.kind !== 'permission' && m.kind !== 'ask_user') || m.requestId !== event.requestId) return m;
-        const effectiveNote = event.note?.trim() || (m.kind === 'ask_user' ? m.answeredNote : undefined);
-        if (m.kind === 'ask_user') {
-          if (Array.isArray(event.optionId)) {
-            return {
-              ...m,
-              answeredOptionIds: event.optionId,
-              answeredOptionId: event.optionId[0] ?? (effectiveNote ? '__note__' : '__cancelled__'),
-              answeredNote: effectiveNote,
-              resolvedAt: now,
-            };
-          }
-          return {
-            ...m,
-            answeredOptionId: event.optionId ?? (effectiveNote ? '__note__' : '__cancelled__'),
-            answeredNote: effectiveNote,
-            resolvedAt: now,
-          };
-        }
-        return {
-          ...m,
-          answeredOptionId: Array.isArray(event.optionId) ? event.optionId[0] ?? '__cancelled__' : event.optionId ?? '__cancelled__',
-          resolvedAt: now,
-        };
-      });
-
-    case 'turn.ended': {
-      const closed = messages.map((m) => {
-        if ((m.kind === 'text' || m.kind === 'thinking') && m.turnId === event.turnId && m.streaming) {
-          if (m.kind === 'thinking') return { ...m, streaming: false, durationMs: m.durationMs ?? now - m.createdAt };
-          return { ...m, streaming: false };
-        }
-        // 兜底收敛：回合结束仍未收到终态的工具调用 —— 仅当回合确为中断终止
-        // （stamp.aborted：用户停止/引擎取消/报错）才标「取消」，避免永远排
-        // 进行态；正常收尾时的残留进行态 = 引擎异步后台仍在跑/派发已完成
-        // （omp 分离子代理、kimi 后台工具等）—— 此前无条件翻 canceled 会把
-        // 已完成取回结果的 omp 异步子代理父卡误标「Canceled」。正常收尾：
-        // task 类卡收敛为「完成」（派发即视为 done，真实结果由后续 wait/read
-        // 结果卡呈现），其余保持原状态等引擎终态。
-        if (m.kind === 'tool_call' && m.turnId === event.turnId && (m.status === 'in_progress' || m.status === 'pending')) {
-          const elapsed = m.durationMs ?? Math.max(0, now - m.createdAt);
-          if (stamp?.aborted) return { ...m, status: 'canceled' as const, durationMs: elapsed };
-          // 后台任务豁免（content.background，跨引擎通用标记）：**子代理与后台命令
-          // 卡**都跨回合在引擎侧后台运行，真实终态由引擎后续事件驱动（omp 逐 agent
-          // 回执 / kimi KAP / codex 子线程 / claude task_notification 等）—— 此处按
-          // 「派发即完成」收敛会把仍在跑的卡误标 Done。
-          if (m.content?.background) return m;
-          // claude 异步子代理卡已由适配器打 background 标记，在上方先行豁免。
-          if (isTaskLikeToolCall(m)) {
-            return { ...m, status: 'completed' as const, durationMs: elapsed };
-          }
-          return m;
-        }
-        // 回合结束时仍未应答的授权/提问已无意义 — 标记取消，
-        // 避免停止后弹层残留（e2e 实测）。
-        if ((m.kind === 'permission' || m.kind === 'ask_user') && m.answeredOptionId === undefined) {
-          return { ...m, answeredOptionId: '__cancelled__' };
-        }
-        return m;
-      });
-      // background/error 不产统计行 —— 但引擎自发回合里属用户可见回答的
-      // （showStats，如 goal 续跑）例外：照常生成 turn_end，否则无复制回答/token 行。
-      if ((event.stopReason === 'error' || event.stopReason === 'background') && !event.showStats) return closed;
-      return [
-        ...closed,
-        {
-          kind: 'turn_end',
-          id: crypto.randomUUID(),
-          turnId: event.turnId,
-          stopReason: event.stopReason,
-          usage: event.usage,
-          durationMs: event.durationMs,
-          apiDurationMs: event.apiDurationMs,
-          outputDurationMs: event.outputDurationMs,
-          engine: stamp?.engine,
-          modelId: stamp?.modelId,
-          resolvedModel: event.resolvedModel,
-          createdAt: now,
-        },
-      ];
-    }
-
-    case 'error':
-      return [
-        ...messages,
-        { kind: 'error', id: crypto.randomUUID(), turnId: event.turnId ?? -1, message: event.message, createdAt: now },
-      ];
-
-    default:
-      return messages;
-  }
-}
-
 
 
 /** requestFilePreview / 文件链接动作的结构化结果（失败不 reject，交给 UI 说明原因）。 */

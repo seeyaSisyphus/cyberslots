@@ -82,10 +82,10 @@ describe('contextWindowForModel', () => {
 const SID = 's1';
 
 beforeEach(() => {
-  // announceSystem → schedulePersist 会访问 IPC 桥；stub 掉避免 hydrate/persist 崩测试。
+  // IPC 桥最小桩（announceSystem 走 sessionAppendNote；本文件用例不触达，仅防缺桥崩测试）。
   (window as unknown as { cyberslots?: Record<string, unknown> }).cyberslots = {
     sessionMessagesGet: async () => [],
-    sessionMessagesSave: async () => undefined,
+    sessionAppendNote: async () => undefined,
   };
 });
 
