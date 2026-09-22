@@ -7,8 +7,11 @@ vi.mock('electron', () => ({
   safeStorage: { isEncryptionAvailable: () => false },
 }));
 
-import { sanitizeRemotePublicPatch } from './rpcHandler';
+import type { SettingsStore } from '../config/settings';
+import type { SessionManager } from '../engine/SessionManager';
 import type { AppSettings } from '@shared/types';
+import { RpcHandler, sanitizeRemotePublicPatch, type RpcCtx } from './rpcHandler';
+import type { RemoteService } from './remoteService';
 
 function settings(extra: Record<string, unknown> = {}): AppSettings {
   return {
@@ -94,5 +97,69 @@ describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
     // 次数钳到 10；退避字段不接受远端覆盖
     expect(patch?.errorRetry).toEqual({ enabled: true, maxAttempts: 10, initialDelayMs: 1000, maxDelayMs: 60_000, jitterRatio: 0.2 });
     expect(patch?.contextFallbackRules).toEqual([{ match: 'k3 256k', to: 'k3' }]);
+  });
+});
+
+describe('settings.update — 内置代理开关（手机端写入链）', () => {
+  const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+  /** 最小 RpcHandler 夹具：settings 用可变 current 模拟真落库，sessions 只注册我们
+   *  要观察的副作用（refreshBuiltinAgentSwitches）。 */
+  function harness(before: AppSettings): { rpc: RpcHandler; refresh: ReturnType<typeof vi.fn> } {
+    const refresh = vi.fn();
+    let current = before;
+    const rpc = new RpcHandler({
+      settings: {
+        get: () => current,
+        set: (p: Partial<AppSettings>) => {
+          current = { ...current, ...p } as AppSettings;
+          return current;
+        },
+      } as unknown as SettingsStore,
+      sessions: { refreshBuiltinAgentOverrides: refresh } as unknown as SessionManager,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn() } as unknown as RemoteService,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    });
+    return { rpc, refresh };
+  }
+
+  it('开关可写：白名单放行（值只做选择，逐键合法性仍归 SettingsStore.set）', () => {
+    expect(sanitizeRemotePublicPatch({ builtinAgentSwitches: ['claude:Explore'] }, settings())?.builtinAgentSwitches)
+      .toEqual(['claude:Explore']);
+    expect(sanitizeRemotePublicPatch({ builtinAgentSwitches: [] }, settings())?.builtinAgentSwitches).toEqual([]);
+    // 形状非法（非数组 / 含非字符串项）→ 整 patch 拒绝，不产生半截写入。
+    for (const bad of ['claude:Explore', { 0: 'claude:Explore' }, ['claude:Explore', 42]]) {
+      expect(sanitizeRemotePublicPatch({ builtinAgentSwitches: bad }, settings())).toBeNull();
+    }
+    expect(sanitizeRemotePublicPatch({ builtinAgentTakeovers: ['claude:Explore'] }, settings())?.builtinAgentTakeovers)
+      .toEqual(['claude:Explore']);
+    for (const bad of ['claude:Explore', ['claude:Explore', 42]]) {
+      expect(sanitizeRemotePublicPatch({ builtinAgentTakeovers: bad }, settings())).toBeNull();
+    }
+  });
+
+  it('开启与关闭都刷新涉及引擎（漏了这一步手机改了不生效 —— 桌面 IPC 同一条链）', async () => {
+    const on = harness(settings());
+    await on.rpc.handle('settings.update', { builtinAgentSwitches: ['claude:Explore'] }, ctx);
+    expect(on.refresh).toHaveBeenCalledWith(['claude']);
+
+    const takeover = harness(settings());
+    await takeover.rpc.handle('settings.update', { builtinAgentTakeovers: ['claude:Explore'] }, ctx);
+    expect(takeover.refresh).toHaveBeenCalledWith(['claude']);
+
+    const off = harness(settings({ builtinAgentSwitches: ['claude:Explore'] }));
+    await off.rpc.handle('settings.update', { builtinAgentSwitches: [] }, ctx);
+    expect(off.refresh).toHaveBeenCalledWith(['claude']);
+  });
+
+  it('形状非法 → -32602 且不落库不刷新', async () => {
+    const { rpc, refresh } = harness(settings());
+    await expect(rpc.handle('settings.update', { builtinAgentSwitches: 'claude:Explore' }, ctx)).rejects.toThrow();
+    expect(refresh).not.toHaveBeenCalled();
   });
 });

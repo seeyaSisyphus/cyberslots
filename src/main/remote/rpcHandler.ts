@@ -15,7 +15,7 @@ import { statSync } from 'node:fs';
 import { app } from 'electron';
 
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
-import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { extractFileChips } from '@shared/fileChips';
 import {
@@ -71,7 +71,7 @@ import {
 import { sanitizeContextFallbackRules } from '@shared/contextFallback';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
-import { changedSubagentRoleEngines } from '@shared/subagentPresets';
+import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
 import { SUBAGENT_APPLY_RPC } from '@shared/subagentApply';
 import { SIDECHAT_GUARD, sidechatNeedsGuard } from '@shared/sidechat';
@@ -88,6 +88,7 @@ import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktr
 import type { RaceManager } from '../race/RaceManager';
 import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import type { CronService } from '../cron/CronService';
+import { normalizeCronHandover } from '../cron/cronHandover';
 import { actCronRail, attachCronRail } from '../cron/rail';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import { log } from '../log/logger';
@@ -196,6 +197,31 @@ function str(v: unknown, name: string, max = 4096): string {
   if (typeof v !== 'string') throw new RemoteError(-32602, `invalid_params: ${name}`);
   if (v.length > max) throw new RemoteError(-32602, `invalid_params: ${name} too long`);
   return v;
+}
+
+/** 可选字符串参数（信任边界口径）：非字符串/超长/空串一律当没传，不抛错。 */
+function optStr(v: unknown, max = 256): string | undefined {
+  return typeof v === 'string' && v && v.length <= max ? v : undefined;
+}
+
+/** 切引擎交接口径的入参消毒（信任边界：非法形状忽略为 undefined = 缺省全量档，
+ *  绝不因脏入参抛错；turns 取整并夹到 ≥1）。 */
+function parseHandover(v: unknown): EngineSwitchHandover | undefined {
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
+  const o = v as Record<string, unknown>;
+  if (o.mode === 'full') return { mode: 'full' };
+  if (o.mode === 'recent' && typeof o.turns === 'number' && Number.isFinite(o.turns)) {
+    return { mode: 'recent', turns: Math.max(1, Math.floor(o.turns)) };
+  }
+  return undefined;
+}
+
+/** cron 任务自动换引擎的交接口径（CronTask.handover，与上面切引擎的
+ *  EngineSwitchHandover **值域不同**：这里是 'auto' | 'full-or-fail' | { recent }）。
+ *  归一化实现收在 `cron/cronHandover.normalizeCronHandover` —— 桌面 IPC 直通路径
+ *  也要夹同一份边界，两处各写一份必然漂移；此处只做转发。 */
+function parseCronHandover(v: unknown): CronTask['handover'] {
+  return normalizeCronHandover(v);
 }
 
 /** 终端行列参数：合法（有限整数 1..500）则返回，非法/缺省返回 undefined 由调用方兜底。 */
@@ -383,6 +409,18 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
     const next = sanitizeKimiSubagentModel(cfg);
     if (!next) return null;
     patch.kimiSubagentModel = next;
+  }
+  if (p.builtinAgentTakeovers !== undefined) {
+    // 同名接管键集：形状校验同开关集；逐键合法性（必须是台账登记过 takeover 的键）
+    // 的唯一真源仍是 SettingsStore.set → sanitizeBuiltinAgentTakeovers。
+    if (!Array.isArray(p.builtinAgentTakeovers) || p.builtinAgentTakeovers.some((v) => typeof v !== 'string')) return null;
+    patch.builtinAgentTakeovers = p.builtinAgentTakeovers as string[];
+  }
+  if (p.builtinAgentSwitches !== undefined) {
+    // 引擎内置代理开关（进程级 env 注入集）：这里只做**形状**校验，逐键合法性/去重的
+    // 唯一真源仍是 SettingsStore.set → sanitizeBuiltinAgentSwitches（伪造 env 名在那里被丢）。
+    if (!Array.isArray(p.builtinAgentSwitches) || p.builtinAgentSwitches.some((v) => typeof v !== 'string')) return null;
+    patch.builtinAgentSwitches = p.builtinAgentSwitches as string[];
   }
   if (p.subagentRoles !== undefined) {
     // 只做类型粗筛：逐引擎合并的唯一真源在 SettingsStore.set（mergeSubagentRolesPatch）。
@@ -628,7 +666,13 @@ export class RpcHandler {
         models = (dshCatalog?.models ?? [])
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? []));
       }
-      out[engine] = { models, defaultEfforts: defaultEffortsFor(engine) };
+      out[engine] = {
+        models,
+        defaultEfforts: defaultEffortsFor(engine),
+        // claude 别名槽位 → 展示名：手机端内置代理文案「固定 opus 槽位 → {actual}」
+        // 必须与桌面同源（同一个 readClaudeAliasModelMap），否则两端显示不同模型名。
+        ...(engine === 'claude' && snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
+      };
     }
     return out;
   }
@@ -860,6 +904,8 @@ export class RpcHandler {
         return this.sessionFork(params);
       case 'session.forkToEngine':
         return this.sessionForkToEngine(params);
+      case 'session.engineSwitchPlan':
+        return this.sessionEngineSwitchPlan(params);
       case 'sidechat.open':
         return this.sidechatOpen(params);
       case 'sidechat.close':
@@ -1582,6 +1628,15 @@ export class RpcHandler {
     if (patch.subagentRoles !== undefined) {
       this.deps.sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
     }
+    // 引擎内置代理开关（进程级 env）：与桌面 IPC.settingsSet 同一条副作用链 ——
+    // 少了这一步，手机改了开关，桌面上活跃的 claude 会话会继续按旧 env 跑。
+    if (patch.builtinAgentSwitches !== undefined || patch.builtinAgentTakeovers !== undefined) {
+      const engines = new Set<EngineId>([
+        ...builtinAgentSwitchEngines(before.builtinAgentSwitches, next.builtinAgentSwitches),
+        ...builtinAgentTakeoverEngines(before.builtinAgentTakeovers, next.builtinAgentTakeovers),
+      ]);
+      if (engines.size) this.deps.sessions.refreshBuiltinAgentOverrides([...engines]);
+    }
     if (patch.kimiSubagentModel !== undefined && JSON.stringify(before.kimiSubagentModel) !== JSON.stringify(next.kimiSubagentModel)) {
       this.deps.sessions.requestSubagentApply('kimi');
     }
@@ -1748,6 +1803,7 @@ export class RpcHandler {
       serial: typeof p.serial === 'boolean' ? p.serial : undefined,
       stopOnError: typeof p.stopOnError === 'boolean' ? p.stopOnError : undefined,
       switchEngine,
+      handover: parseCronHandover(p.handover),
       onceAt: typeof p.onceAt === 'number' && Number.isFinite(p.onceAt) ? p.onceAt : undefined,
       onceAfter: p.onceAfter === 'delete' ? 'delete' : p.onceAfter === 'disable' ? 'disable' : undefined,
       enabled: typeof p.enabled === 'boolean' ? p.enabled : true,
@@ -2986,6 +3042,23 @@ export class RpcHandler {
     return { sessionId: created.id, session };
   }
 
+  /** 切引擎预检（纯测量，无副作用）：与桌面同一真源。手机端据 tier 决定
+   *  「直接切 / 切后提示 / 先让用户选有损档」，避免在目标窗口装不下时静默
+   *  裁剪或被拒后无从选择。 */
+  private async sessionEngineSwitchPlan(params: Record<string, unknown>): Promise<EngineSwitchPlan> {
+    const sessions = this.deps.sessions;
+    const meta = requireRemoteSession(sessions, params.sessionId);
+    assertNotUndoing(sessions, meta);
+    const engineId = str(params.engineId, 'engineId', 64) as EngineId;
+    const engines = await this.engineList(false);
+    const info = engines.find((e) => e.id === engineId);
+    if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
+    return sessions.planEngineSwitch(meta.id, engineId, {
+      modelId: optStr(params.modelId, 256),
+      effort: optStr(params.effort, 64),
+    });
+  }
+
   private async sessionForkToEngine(params: Record<string, unknown>): Promise<{ newSessionId: string; session: SessionSummary; inPlace: boolean }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
@@ -2994,7 +3067,15 @@ export class RpcHandler {
     const engines = await this.engineList(false);
     const info = engines.find((e) => e.id === engineId);
     if (!info || !info.available) throw new RemoteError(-32602, 'engine_unavailable');
-    const created = attachCronRail(sessions, this.deps.cron, await sessions.forkToEngine(meta.id, engineId), meta.id);
+    // 交接口径（缺省全量）。远程是信任边界：形状非法一律忽略为缺省档而不是抛错
+    // ——手机端旧版本/半破包不该因此切不了引擎。
+    const handover = parseHandover(params.handover);
+    const created = attachCronRail(
+      sessions,
+      this.deps.cron,
+      await sessions.forkToEngine(meta.id, engineId, handover ? { handover } : undefined),
+      meta.id,
+    );
     const inPlace = created.id === meta.id;
     const engineChanged = engineId !== meta.engine;
     // 原地换引擎（空白会话）会返回同一个 id：旧引擎喂给 RemoteService 的

@@ -26,6 +26,16 @@ describe('normalizeSubagentApplyStatus — 跨进程载荷消毒', () => {
       .toEqual({ engine: 'kimi', pending: 1, degraded: true });
   });
 
+  it('evidence 档透传：只认 ack/assumed，其余（改名/旧客户端多字段）一律丢弃', () => {
+    expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, evidence: 'ack' }))
+      .toEqual({ engine: 'claude', pending: 0, evidence: 'ack' });
+    expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, evidence: 'assumed' }))
+      .toEqual({ engine: 'claude', pending: 0, evidence: 'assumed' });
+    expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, evidence: 'verified' }))
+      .toEqual({ engine: 'claude', pending: 0 });
+    expect(normalizeSubagentApplyStatus({ engine: 'claude', pending: 0, evidence: true }))
+      .toEqual({ engine: 'claude', pending: 0 });
+  });
   it('非整数 pending 向下取整（报数给 UI，不显示 1.5 个对话）', () => {
     expect(normalizeSubagentApplyStatus({ engine: 'omp', pending: 2.7 })?.pending).toBe(2);
   });

@@ -16,7 +16,7 @@ import { RpcError } from '../rpc/client';
 import { t } from '../i18n';
 
 beforeEach(() => {
-  useRemoteStore.setState({ subagentApply: {}, toast: null });
+  useRemoteStore.setState({ subagentApply: {}, subagentApplyEvidence: {}, toast: null });
 });
 
 function push(status: unknown): void {
@@ -32,6 +32,16 @@ describe('手机端 subagent.applyStatus 实时事件', () => {
     expect(useRemoteStore.getState().subagentApply.codex).toBeUndefined();
   });
 
+  it('证据档（ack/assumed）随状态帧落库；无档位帧保持上次（「最近一次下发」语义）', () => {
+    push({ engine: 'claude', pending: 0, evidence: 'ack' });
+    expect(useRemoteStore.getState().subagentApplyEvidence.claude).toBe('ack');
+    // 归零条目会被 merge 删掉（pending=0 且非降级），但证据档单独留库。
+    expect(useRemoteStore.getState().subagentApply.claude).toBeUndefined();
+    push({ engine: 'claude', pending: 2 });
+    expect(useRemoteStore.getState().subagentApplyEvidence.claude).toBe('ack');
+    push({ engine: 'claude', pending: 0, evidence: 'assumed' });
+    expect(useRemoteStore.getState().subagentApplyEvidence.claude).toBe('assumed');
+  });
   it('降级（外部实例接管）即使 pending=0 也留条目：必须继续显示「未应用」', () => {
     push({ engine: 'kimi', pending: 0, degraded: true });
     expect(useRemoteStore.getState().subagentApply.kimi?.degraded).toBe(true);

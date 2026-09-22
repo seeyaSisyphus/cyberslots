@@ -114,9 +114,23 @@ interface SubagentCard {
   usageAccum?: UsageBreakdown;
   /** 子代理 API 调用计数（tokenUsage 推送逐条累计，同父回合口径）。 */
   apiCalls: number;
-  /** 子代理模型（spawn item 自报 `model`）—— 子代理用量按它分账 + 卡面模型徽标；
-   *  缺席 = 引擎未报，用量只进总量不成段（统计侧残差规则兜住）。 */
+  /** 应用为该角色配置的模型（收敛后写回，供「配置 → 实际」对账与漂移审计）。 */
+  configuredModel?: string;
+  /** 漂移已记账（每张卡一次，防重复帧刷审计）。 */
+  driftNoted?: boolean;
+  /** 任务书已冻结（子代理已开工）：开工后到达的 user 消息不再覆盖派发书 ——
+   *  fork 型派发会重放父会话历史，只有「开工前最后一条 user 消息」才是本次派发书。 */
+  taskPromptFrozen?: boolean;
+  /** 子代理模型 —— 子代理用量按它分账 + 卡面模型徽标。
+   *  来源见 modelSource：engine = spawn item 自报（权威）；inherited = 引擎未报，
+   *  按 codex「未指定模型 = 继承父模型」语义推断（卡面以 ≈ + 提示区分，不冒充实测）。 */
   model?: string;
+  /** 模型来源（见 model 注释）；缺席按 engine 处理。 */
+  modelSource?: 'engine' | 'inherited' | 'configured';
+  /** 引擎侧角色（thread/started 的 agentRole）—— 卡面类别徽标数据源。
+   *  codex 的角色不在 collabAgentToolCall 里，只在子线程 thread/started 携带；
+   *  缺席 = 该子代理没有角色分类（不得凭空编造类别）。 */
+  role?: string;
   /** 派发任务书已下发（spawn item 的 prompt 只挂一次，防重复 upsert）。 */
   taskPromptSent?: boolean;
   /** 子代理自己的过程流（展开后按主对话同款管线渲染）：条目与 seq 身份、环形
@@ -155,6 +169,10 @@ export interface CodexAdapterOptions {
   availableModels?: string[];
   /** model_catalog_json 里当前模型的 input_modalities（自动识别文档输入能力）。 */
   modelInputModalities?: string[];
+  /** 应用为该引擎各角色配置的模型（slug → model；来自 settings.subagentRoles 投影）。
+   *  用途：spawn item 没自报模型、而子线程报了角色（thread/started.agentRole）时，
+   *  按角色配置收敛推断值 ——「继承主模型」只是兜底，「角色绑定模型」才是更准的推断。 */
+  subagentRoleModels?: Record<string, string>;
 }
 
 /** request_user_input 提问流：一次 server request 可携 1-3 个子问题，
@@ -317,6 +335,8 @@ export class CodexAdapter implements EngineAdapter {
   private compactReportId: string | undefined;
   /** 活子代理线程（agentThreadId → 卡片视图）— 多代理事件分流目标。 */
   private readonly subagentCards = new Map<string, SubagentCard>();
+  /** 角色 → 应用配置模型（构造期注入；codex 的角色模型随 spawn 参数固化，运行期不改）。 */
+  private readonly roleModels: Record<string, string> = {};
   /** 已收卡子代理的 token 与 API 调用累计 —— 下一个回合结算（prompt 或
    *  background）时并入该行统计后清零（对齐 kimi KAP 子代理 stats 并入口径）。
    *
@@ -379,6 +399,7 @@ export class CodexAdapter implements EngineAdapter {
     private readonly emit: EngineEventSink,
   ) {
     this.modelId = opts.modelId ?? '';
+    Object.assign(this.roleModels, opts.subagentRoleModels ?? {});
     this.mode = opts.permissionMode ?? 'default';
     this.plan = opts.planMode === true;
     this.turnWatchdog = new TurnWatchdog(
@@ -1163,6 +1184,21 @@ export class CodexAdapter implements EngineAdapter {
 
   private onSubagentNotification(thread: string, method: string, params: Json): void {
     switch (method) {
+      case 'thread/started': {
+        // 子线程角色/昵称只在这条通知里（collabAgentToolCall 不带角色）：有角色
+        // 才补类别徽标；无角色保持无徽标（codex 对 tool 级 spawn 本就没有类别）。
+        // 昵称不渲染（随机的引擎侧称呼，与应用任务名无关）。
+        const info = params.thread as Json | undefined;
+        const role = info?.agentRole;
+        this.setSubagentRole(thread, role == null || role === '' ? undefined : String(role));
+        // 任务书兜底①：子线程 preview（引擎按线程首条输入生成的摘要，**必然不完整**）。
+        // 异步 spawn 的 collab item 实测不带 prompt（52/52 空），这条是当前唯一稳定来源；
+        // 标 taskPromptTruncated，真任务书（用户消息兜底②）到达时会被覆盖。
+        if (typeof info?.preview === 'string' && info.preview.trim()) {
+          this.attachSubagentTaskPrompt(thread, info.preview.trim(), true);
+        }
+        return;
+      }
       case 'turn/started':
         // 防御性开卡：正常时 SubAgentActivity 已先开卡并补上路径标题。
         // 顺手捕获子代理回合 id —— cancel 级联中断要靠它（turn/interrupt 是线程级方法）。
@@ -1188,6 +1224,7 @@ export class CodexAdapter implements EngineAdapter {
         return;
       }
       case 'item/agentMessage/delta': {
+        this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
         const delta = String(params.delta ?? '');
         card.textBuf = (card.textBuf + delta).slice(-4000);
@@ -1201,6 +1238,7 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'item/reasoning/summaryTextDelta':
       case 'item/reasoning/textDelta': {
+        this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
         const delta = String(params.delta ?? '');
         card.thinkBuf = (card.thinkBuf + delta).slice(-1000);
@@ -1211,6 +1249,14 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'item/started': {
         const item = params.item as Json | undefined;
+        // 任务书兜底②：子线程的 user 消息 = 派发书原文（开工前最后一条为准）。
+        if (item?.type === 'userMessage') {
+          const text = codexUserMessageText(item);
+          if (text) this.attachSubagentTaskPrompt(thread, text);
+          return;
+        }
+        // 其它 item 即「子代理已开工」→ 冻结任务书捕获（此后不再被 user 消息改写）。
+        this.freezeSubagentTaskPrompt(thread);
         if (item?.type === 'commandExecution') {
           // 进度行与过程流条目都是**单行**展示位：未包装的多行脚本在这里只取首行
           //（`shellCommandLabel` 对未包装命令按设计原样返回整段，故此处显式切行）；
@@ -1266,19 +1312,19 @@ export class CodexAdapter implements EngineAdapter {
   }
 
   /** 开卡（幂等）：子代理线程首次活动 → 一张任务卡。 */
-  private subagentCard(thread: string, model?: string, taskPrompt?: CapturedTaskPrompt): SubagentCard {
+  private subagentCard(
+    thread: string,
+    meta?: { model?: string; modelSource?: 'engine' | 'inherited' | 'configured' },
+    taskPrompt?: CapturedTaskPrompt,
+  ): SubagentCard {
     let card = this.subagentCards.get(thread);
     if (card) {
       // 先到的那条（SubAgentActivity started / 子线程 turn started）可能不带 model：
-      // 后来者补上，并按 claude 的迟到元数据先例补一张**只带模型徽标**的增量帧
-      //（不带 status —— 元数据帧不二次收敛卡片状态）。
-      if (model && !card.model) {
-        card.model = model;
-        const badge = buildToolCard(
-          { turnId: this.turnId, toolCallId: card.toolCallId, content: buildToolContent({ subagent: { model } }) },
-          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
-        );
-        if (badge) this.emit(badge);
+      // 后来者补上，并按 claude 的迟到元数据先例补一张**元数据增量帧**
+      //（不带 status —— 元数据帧不二次收敛卡片状态）。帧内整组下发（模型 + 来源 +
+      // 角色）：渲染层 subagent 是整对象覆盖（只对 agentType 保活），拆开会互相擦键。
+      if (meta?.model && this.takeSubagentModel(card, meta.model, meta.modelSource)) {
+        this.emitSubagentMeta(card);
       }
       // 卡已被防御性开过（SubAgentActivity started / turn started 先到）：任务书
       // 补挂一张增量帧（不带 status —— 元数据帧不二次收敛卡片状态，同 Claude 的
@@ -1303,7 +1349,7 @@ export class CodexAdapter implements EngineAdapter {
     card = {
       toolCallId: `subagent:${thread}`, path: '', textBuf: '', thinkBuf: '', apiCalls: 0,
       taskPromptSent: taskPrompt != null,
-      ...(model ? { model } : {}),
+      ...(meta?.model ? { model: meta.model, modelSource: meta.modelSource ?? 'engine' } : {}),
       // 过程流：正文 delta 合并 300ms 下发（防每 delta 重发全文的 O(n²) 放大）、
       // 结构事件与终态强制冲刷、进度行节流 —— 全在共享件里（见 `../subagentStream`）。
       stream: new SubagentStream({
@@ -1325,13 +1371,108 @@ export class CodexAdapter implements EngineAdapter {
           background: true,
           taskPrompt: taskPrompt?.taskPrompt,
           taskPromptTruncated: taskPrompt?.taskPromptTruncated,
-          ...(model ? { subagent: { model } } : {}),
+          ...(meta?.model ? { subagent: { model: meta.model, modelSource: meta.modelSource ?? 'engine' } } : {}),
         }),
       },
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
     );
     if (opened) this.emit(opened);
     return card;
+  }
+
+  /** 记录子代理模型：引擎自报压过推断值；同源后到者为准（幂等）。
+   *  返回是否变更，调用方据此决定要不要发元数据增量帧。 */
+  private takeSubagentModel(card: SubagentCard, model: string, source?: 'engine' | 'inherited' | 'configured'): boolean {
+    const next = source ?? 'engine';
+    if (card.model === model && (card.modelSource ?? 'engine') === next) return false;
+    if (next === 'inherited' && card.modelSource === 'engine') return false;
+    card.model = model;
+    card.modelSource = next;
+    return true;
+  }
+
+  /** 记录引擎侧角色（子线程 thread/started 携带）并补元数据帧。角色只影响类别
+   *  徽标：模型徽标照旧由 spawn item 自报或继承推断负责（两者可并存）。 */
+  private setSubagentRole(thread: string, role: string | undefined): void {
+    const card = this.subagentCards.get(thread);
+    if (!card || !role || card.role === role) return;
+    card.role = role;
+    // 角色绑定模型收敛：引擎没自报模型时，用应用为该角色配置的模型取代「继承主模型」兜底
+    //（更准的推断）；引擎自报值仍然压过一切推断（takeSubagentModel 内部保证）。
+    const configured = this.roleModels[role];
+    if (configured) {
+      card.configuredModel = configured;
+      if (card.modelSource !== 'engine') this.takeSubagentModel(card, configured, 'configured');
+      this.auditCodexRoleModelDrift(card);
+    }
+    this.emitSubagentMeta(card);
+  }
+
+  /** 角色模型漂移审计：引擎自报了模型、且与本应用为该角色配置的模型不一致时记一条
+   *  （只进兼容性审计，不打断会话；同一张卡只记一次，指纹由 compatAudit 聚合）。 */
+  private auditCodexRoleModelDrift(card: SubagentCard): void {
+    if (card.driftNoted || !card.role || !card.model || !card.configuredModel) return;
+    if (card.modelSource !== 'engine' || card.model === card.configuredModel) return;
+    card.driftNoted = true;
+    compatAudit.record('codex', 'model-drift', card.role + ': 配置 ' + card.configuredModel + '，引擎回报 ' + card.model, {
+      slug: card.role,
+      configured: card.configuredModel,
+      actual: card.model,
+    });
+  }
+
+  /** 挂/更新子代理任务书（spawn item 的 prompt 与两类兜底共用）。
+   *  **冻结前允许覆盖**：fork 型派发会重放父会话历史，只认「开工前最后一条」；
+   *  `truncated` 用于 preview 这类**必然不完整**的来源（如实标「内容已截断」）。 */
+  private attachSubagentTaskPrompt(thread: string, text: string, truncated = false): void {
+    const card = this.subagentCards.get(thread);
+    if (!card || card.taskPromptFrozen) return;
+    const captured = captureTaskPrompt(text);
+    if (!captured) return;
+    const payload = truncated && !captured.taskPromptTruncated
+      ? { ...captured, taskPromptTruncated: true }
+      : captured;
+    card.taskPromptSent = true;
+    const frame = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId: card.toolCallId,
+        content: buildToolContent({
+          taskPrompt: payload.taskPrompt,
+          taskPromptTruncated: payload.taskPromptTruncated,
+        }),
+      },
+      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+    );
+    if (frame) this.emit(frame);
+  }
+
+  /** 子代理「已开工」：冻结任务书捕获 —— 此后到达的 user 消息不再改写派发书。 */
+  private freezeSubagentTaskPrompt(thread: string): void {
+    const card = this.subagentCards.get(thread);
+    if (card) card.taskPromptFrozen = true;
+  }
+
+  /** 子代理元数据增量帧（模型 + 来源 + 角色整组下发）：缺席键不建键 —— 显式
+   *  undefined 会擦掉渲染层已存键，而渲染层对 subagent 是整对象覆盖语义。 */
+  private emitSubagentMeta(card: SubagentCard): void {
+    const frame = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId: card.toolCallId,
+        content: buildToolContent({
+          subagent: {
+            ...(card.model ? { model: card.model, modelSource: card.modelSource ?? 'engine' } : {}),
+            ...(card.role ? { agentType: card.role } : {}),
+            // 对账字段：确实为该角色配过模型时带上「配置值 → 实际值」（漂移时卡面警示）。
+            ...(card.configuredModel && card.model ? { configured: card.configuredModel } : {}),
+            ...(card.driftNoted ? { drift: true } : {}),
+          },
+        }),
+      },
+      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+    );
+    if (frame) this.emit(frame);
   }
 
   /** 过程流帧出口（共享件的 `emit` 回调）：包成本卡的 `tool.upsert`。
@@ -1453,7 +1594,11 @@ export class CodexAdapter implements EngineAdapter {
         turnId: this.turnId,
         toolCallId: card.toolCallId,
         status,
-        content: buildToolContent({ text: summary ? summary.slice(-2000) : undefined }),
+        content: buildToolContent({
+          text: summary ? summary.slice(-2000) : undefined,
+          // 收卡时仍没拿到任务书 → 如实挂中性占位（引擎的异步派发不回传 prompt 的实测形态）。
+          ...(card.taskPromptSent ? {} : { taskPromptMissing: true }),
+        }),
       },
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
     );
@@ -1652,10 +1797,19 @@ export class CodexAdapter implements EngineAdapter {
           // 见 codex-rs/core/src/tools/handlers/multi_agents/spawn.rs:66,85）——卡片即
           // spawn 的可视化，任务书随首帧挂上；卡已开过则由 subagentCard 补增量帧。
           const taskPrompt = captureTaskPrompt(item.prompt);
+          // 模型：spawn item 的 `model` 是引擎自报的权威值；**缺席时不再留空** ——
+          // codex 未指定模型的 fork/新线程按语义继承父模型（子线程 rollout 实测
+          // thread_settings_applied.model === 父模型），标 modelSource='inherited'
+          // 让卡面以 ≈ + 提示区分推断，绝不与自报值同形。
+          const engineModel = item.model == null ? undefined : String(item.model);
+          const fallbackModel = engineModel ?? (this.modelId || undefined);
+          const subagentMeta: { model: string; modelSource: 'engine' | 'inherited' } | undefined = fallbackModel
+            ? { model: fallbackModel, modelSource: engineModel ? 'engine' : 'inherited' }
+            : undefined;
           // 每个接收线程 = 一个异步后台子代理：开卡 + 挂起账本计数（去重
           // 在 countBackgroundAgent 内，item/started 与 completed 双到无害）。
           for (const r of receivers) {
-            this.subagentCard(String(r), item.model == null ? undefined : String(item.model), taskPrompt);
+            this.subagentCard(String(r), subagentMeta, taskPrompt);
             this.countBackgroundAgent(String(r));
           }
           return;
@@ -2052,6 +2206,33 @@ function lastLine(buf: string): string {
 }
 
 /** 代理路径 → 显示名（/root/audit_xxx → audit_xxx；空路径给通用名）。 */
+/** 子线程 user 消息 → 纯文本（app-server v2 的 `userMessage` item 形态多态：
+ *  `content` 数组 / `fragments` / 直接 `text`）。**未知形态返回空串**（宁缺勿造），
+ *  调用方据空串跳过 —— 拿不到任务书时卡片保持无「任务」栏，绝不塞入猜测文本。 */
+function codexUserMessageText(item: Json): string {
+  const parts: string[] = [];
+  const push = (v: unknown): void => {
+    if (typeof v === 'string' && v.trim()) parts.push(v);
+  };
+  push(item.text);
+  if (typeof item.content === 'string') push(item.content);
+  const content = item.content;
+  if (Array.isArray(content)) {
+    for (const block of content as Json[]) {
+      if (!block) continue;
+      push(block.text);
+    }
+  }
+  const fragments = item.fragments;
+  if (Array.isArray(fragments)) {
+    for (const f of fragments as Json[]) {
+      if (!f) continue;
+      push(f.text);
+    }
+  }
+  return parts.join('\n').trim();
+}
+
 function agentDisplayName(path: string): string {
   return path.split('/').filter(Boolean).pop() ?? (path || L('子代理', 'subagent'));
 }

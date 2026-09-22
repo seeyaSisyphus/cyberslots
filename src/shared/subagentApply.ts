@@ -29,6 +29,10 @@ export interface SubagentApplyStatusLike<E extends string = string> {
   /** 共享 server 引擎「写不进对方进程」（kimi 复用了用户自跑的 web 实例）：
    *  pending 已清零但并未应用 —— 据此改提示，且绝不提示「已生效」。 */
   degraded?: boolean;
+  /** **最近一次下发的证据档**（主进程 SSOT）：ack = 引擎回执（确认生效）；
+   *  assumed = 回执超时/被拒，只算已投递 —— 面板据此区分「确认生效」与「按投递处理」。
+   *  与 pending/degraded 正交：pending=0 也可能带 evidence（下发已完成，仅记证据）。 */
+  evidence?: 'ack' | 'assumed';
 }
 
 /** 跨进程载荷消毒：字段漂移（旧桌面缺 degraded / 新桌面多字段）时不崩，
@@ -43,6 +47,7 @@ export function normalizeSubagentApplyStatus<E extends string = EngineId>(
   if (typeof pending !== 'number' || !Number.isFinite(pending) || pending < 0) return null;
   const status: SubagentApplyStatusLike<E> = { engine: r.engine as E, pending: Math.floor(pending) };
   if (r.degraded === true) status.degraded = true;
+  if (r.evidence === 'ack' || r.evidence === 'assumed') status.evidence = r.evidence;
   return status;
 }
 

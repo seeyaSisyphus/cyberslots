@@ -207,6 +207,8 @@ interface RemoteStore extends PersistedState {
    *  真源是主进程：subagent.applyStatus 事件增量 + subagent.getApplyStatus 快照
    *  整表替换。手机端绝不用会话数 / appliesOnSuspend / 发送队列来推测。 */
   subagentApply: Record<string, SubagentApplyStatus>;
+  /** 最近一次下发的证据档（引擎 → ack/assumed）：主进程 SSOT，随状态帧带来。 */
+  subagentApplyEvidence: Record<string, 'ack' | 'assumed'>;
   toast: ToastItem | null;
   /** 当前展开露出动作区的卡片 ID（全局单卡互斥）。 */
   activeSwipeId: string | null;
@@ -479,6 +481,7 @@ export const useRemoteStore = create<RemoteStore>()(
       draftFiles: {},
       locallyRead: {},
       subagentApply: {},
+      subagentApplyEvidence: {},
       toast: null,
       activeSwipeId: null,
       searchHighlight: null,
@@ -557,7 +560,13 @@ export const useRemoteStore = create<RemoteStore>()(
         const prev = get().subagentApply[status.engine]?.pending ?? 0;
         // 快照在途时记名：回包必须为这些引擎让位（见模块头部的乱序说明）。
         subagentApplySnapshotPinned?.add(status.engine);
-        set({ subagentApply: mergeSubagentApplyStatus(get().subagentApply, status) });
+        set({
+          subagentApply: mergeSubagentApplyStatus(get().subagentApply, status),
+          // 证据档缺席 = 保持上次（「最近一次下发」语义）；有值才覆盖。
+          ...(status.evidence
+            ? { subagentApplyEvidence: { ...get().subagentApplyEvidence, [status.engine]: status.evidence } }
+            : {}),
+        });
         // 排队 → 归零 = 配置真正落地（引擎已按新配置重启/挂起）。用户此刻多半已离开
         // 设置页，给一次轻反馈；与桌面 SettingEffectToast 同一判定规则（@shared）。
         if (shouldAnnounceSubagentApply(prev, status)) get().showToast(t('settingEffectSubagents'), { duration: 4500 });

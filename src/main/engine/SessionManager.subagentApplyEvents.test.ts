@@ -345,3 +345,20 @@ describe('子代理配置生效的事件接线', () => {
     expect(seen.at(-1)).toEqual({ engine: 'kimi', pending: 0, degraded: false });
   });
 });
+
+describe('子代理下发证据档（ack / assumed）—— 主进程 SSOT', () => {
+  const evidenceOf = (sm: SessionManager, engine: EngineId): string | undefined =>
+    sm.subagentApplyStatusSnapshot().find((s) => s.engine === engine)?.evidence;
+
+  it('subagents.update(applied) 真实事件路径 → 快照带证据档；degraded → assumed；pending 帧不动档', () => {
+    const { sm } = makeSM();
+    injectAlive(sm, metaOf('a', 'claude', 'idle'), []);
+    expect(evidenceOf(sm, 'claude')).toBeUndefined();
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k1' });
+    expect(evidenceOf(sm, 'claude')).toBe('ack');
+    emit(sm, 'a', { type: 'subagents.update', applied: true, key: 'k2', degraded: true });
+    expect(evidenceOf(sm, 'claude')).toBe('assumed');
+    emit(sm, 'a', { type: 'subagents.update', applied: false, key: 'k3' });
+    expect(evidenceOf(sm, 'claude')).toBe('assumed');
+  });
+});
