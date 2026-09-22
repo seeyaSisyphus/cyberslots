@@ -82,5 +82,26 @@ describe('mobile changeStats 纯函数与组件测试', () => {
       await act(async () => root.unmount());
       host.remove();
     });
+
+    it('加号列挂载 relative top-px，消除移动端 Android 等宽字体因 U+2212 触发 Fallback 带来的 1px 基线裂痕', async () => {
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+
+      await act(async () => {
+        root.render(<DiffStat adds={4} dels={1} />);
+      });
+
+      const spans = host.querySelectorAll('span > span');
+      expect(spans.length).toBe(2);
+      // adds 拥有 relative top-px 下移 1px 补偿，与右列 dels 绝对对齐
+      expect(spans[0].className).toContain('relative');
+      expect(spans[0].className).toContain('top-px');
+      // dels 不挂载多余偏移
+      expect(spans[1].className).not.toContain('top-px');
+
+      await act(async () => root.unmount());
+      host.remove();
+    });
   });
 });

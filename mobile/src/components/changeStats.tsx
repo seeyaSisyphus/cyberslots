@@ -38,7 +38,8 @@ export function DiffStat({
       className={`inline-grid shrink-0 items-baseline gap-x-2 font-mono text-[11px] leading-none tabular-nums ${className ?? ''}`}
       style={{ gridTemplateColumns: `${colCh.addsCh}ch ${colCh.delsCh}ch` }}
     >
-      <span className={`text-right leading-none text-ok ${showAdds ? '' : 'invisible'}`} aria-hidden={showAdds ? undefined : 'true'}>
+      {/* 移动端 Roboto 等宽字体缺 U+2212 导致右列 fallback 产生 1px 下沉；加号列补齐 1px 保持绝对水平平齐 */}
+      <span className={`relative top-px text-right leading-none text-ok ${showAdds ? '' : 'invisible'}`} aria-hidden={showAdds ? undefined : 'true'}>
         +{adds}
       </span>
       {/* 负号用 U+2212 真减号，配合 items-baseline 锁定同一文本基线，0.00px 绝对平齐 */}

@@ -200,6 +200,14 @@ describe('WorkspaceFilesSheet 移动端工作区文件与变更弹层', () => {
     expect(document.body.textContent).toContain('index.ts');
     expect(document.body.textContent).toContain('+5');
     expect(document.body.textContent).toContain('−1');
+
+    // 验证变更状态标记（M/A/D）持有 leading-none，与 DiffStat 行高同构（11px），消除垂直居中错位
+    const statusBadge = Array.from(host.querySelectorAll('span')).find((s) => s.textContent?.trim() === 'M');
+    expect(statusBadge).not.toBeUndefined();
+    expect(statusBadge?.className).toContain('leading-none');
+    expect(statusBadge?.className).toContain('font-mono');
+    expect(statusBadge?.className).toContain('text-[11px]');
+
     await act(async () => root.unmount());
     host.remove();
   });

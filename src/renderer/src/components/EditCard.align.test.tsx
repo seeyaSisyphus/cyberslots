@@ -6,13 +6,16 @@
 
 // @vitest-environment jsdom
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 
+import type { SessionChangeEntry } from '@shared/ipc';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { ToolCallItem } from './MessageItem';
+import ChangesBar from './ChangesBar';
+import { TopRails } from './Composer';
 
 describe('EditCard 与变更卡水平对齐契约', () => {
   it('EditCard 渲染增删统计采用 DiffStat 网格，负号为 U+2212 真减号，且不再渲染右侧变更面板独立按钮', async () => {
@@ -204,5 +207,82 @@ describe('EditCard 与变更卡水平对齐契约', () => {
       await act(async () => root.unmount());
       host.remove();
     }
+  });
+
+  it('ChangesBar 保持 pr-8 槽位守卫，保证与 PlanWidget 等 TopRails 各类行条右侧文字边缘与关闭按钮绝对对齐贯通', async () => {
+    const sessionId = 'test-session-changesbar-align';
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const entries: SessionChangeEntry[] = [
+      { path: 'src/a.ts', name: 'a.ts', adds: 4, dels: 1, status: 'modified', sessions: 1 },
+    ];
+    await act(async () => {
+      root.render(<ChangesBar sessionId={sessionId} entries={entries} />);
+    });
+
+    // 表头容器保持 pr-8，为绝对定位 X 预留槽位，与 PlanWidget 等各 rail 右侧文字边缘绝对贯通
+    const headerDiv = host.querySelector('.relative.flex.items-center');
+    expect(headerDiv).not.toBeNull();
+    expect(headerDiv?.className).toContain('pr-8');
+
+    // 关闭按钮锚定在 absolute right-1，与 PlanWidget 关闭按钮同轴重合
+    const dismissBtn = host.querySelector('button[aria-label]');
+    expect(dismissBtn).not.toBeNull();
+    expect(dismissBtn?.className).toContain('absolute');
+    expect(dismissBtn?.className).toContain('right-1');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('TopRails 外层容器采用 mx-6，与内容区 max-w-3xl px-6（720px）保持绝对同宽同轴对齐', async () => {
+    const sessionId = 'test-session-toprails-width';
+    window.cyberslots = {
+      ...window.cyberslots,
+      sessionChangesList: vi.fn().mockResolvedValue([]),
+      worktreeMergePrecheck: vi.fn().mockResolvedValue({ entries: [] }),
+    };
+    useChatStore.setState({
+      sessions: [
+        {
+          id: sessionId,
+          title: 'test',
+          cwd: 'D:\\test',
+          chatMode: 'work',
+          engine: 'opencode',
+          status: 'idle',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        } as unknown as SessionMeta,
+      ],
+      queues: {
+        [sessionId]: [{ id: 'q1', text: 'queued item' }],
+      },
+    });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <TopRails
+          sessionId={sessionId}
+          onEditGoal={() => {}}
+          onEditItem={() => {}}
+          onViewSelection={() => {}}
+        />,
+      );
+    });
+
+    const railsContainer = host.querySelector('.rounded-t-xl');
+    expect(railsContainer).not.toBeNull();
+    // 必须为 mx-6（左右各内缩 24px），与 768px 容器计算后完美等于内容区 720px，消除 12px 突兀断层
+    expect(railsContainer?.className).toContain('mx-6');
+    expect(railsContainer?.className).not.toContain('mx-[18px]');
+
+    await act(async () => root.unmount());
+    host.remove();
   });
 });

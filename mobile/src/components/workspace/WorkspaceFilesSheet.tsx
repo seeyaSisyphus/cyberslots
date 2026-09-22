@@ -644,7 +644,7 @@ export function WorkspaceFilesSheet({
                           </span>
                         )}
                         <DiffStat adds={c.adds} dels={c.dels} ch={statCh} />
-                        <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold" style={{ color: st.color }}>
+                        <span className="w-4 shrink-0 text-center font-mono text-[11px] font-bold leading-none" style={{ color: st.color }}>
                           {st.label}
                         </span>
                       </button>

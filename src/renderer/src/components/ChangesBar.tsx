@@ -34,8 +34,8 @@ export default function ChangesBar({ sessionId, entries }: { sessionId: string; 
 
   return (
     <div className="group border-b border-line bg-bg-panel">
-      {/* 【槽位与对齐守卫】：pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位，
-          数字列与 MessageItem 的 EditCard 及 WorkspacePanel 统一采用 DiffStat 双列网格。
+      {/* 【各类别 rail 右侧对齐守卫】：pr-8 (32px) 为右侧 X 关闭按钮预留绝对定位槽位，
+          与 PlanWidget 等 TopRails 各类行条右侧文字边缘与 absolute right-1 关闭按钮绝对对齐贯通！
           严禁随意改动此处的 pr-8 或 button 内边距！ */}
       <div className="relative flex items-center py-1.5 pr-8">
         <button
