@@ -1942,18 +1942,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!opts?.force && get().ui[id]?.hydrated) return;
     const meta = get().sessions.find((m) => m.id === id);
     void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
-      // 会话当前没在跑（进程已死/应用重启过）→ 持久化的进行态工具卡永远等不到
-      // 终态事件（claude 异步子代理卡跨回合在跑是常态，进程一死即陪葬），
-      // 水合时归一为 canceled，避免历史里永远转圈。live 消息按 id 合并优先，
-      // 恢复中的真实运行不会被这里误收。
-      const alive = meta?.status === 'running' || meta?.status === 'starting' || meta?.status === 'awaiting';
-      const messages = persisted.map((m) => {
-        if ((m.kind === 'text' || m.kind === 'thinking') && m.streaming) return { ...m, streaming: false };
-        if (!alive && m.kind === 'tool_call' && (m.status === 'in_progress' || m.status === 'pending')) {
-          return { ...m, status: 'canceled' as const };
-        }
-        return m;
-      });
+      // 水合是**纯读视图合并**：一律原样采用主进程消息库送来的状态，绝不在此改判
+      // 终态。曾经这里把「非 running 会话」的进行态工具卡归一为 canceled —— 判据
+      // 只有会话状态，而后台子代理/后台命令跨回合在跑时状态本就是 idle，于是
+      // 「后台还在跑」被当成「进程已死」，点进会话就把仍在运行的卡涂成 Canceled
+      // （omp 2026-09-22 实测：6 张 fan-out 子卡在磁盘上恒为 in_progress，一水合
+      // 全变 canceled）；改判产物还会并入 live 列表、按 id 覆盖持久化真值，此后连
+      // force 重水合也拿不回真态（不可逆）。
+      // 终态收敛的唯一真源在主进程消息库（SessionManager.reconcilePersistedMessages
+      // 的加载期收敛）：只有它知道引擎是否真的死了，且它与磁盘/手机端同口径；引擎
+      // 真死时由适配器自己发终态事件（如 OmpAdapter.cancelOpenSubagentCards）。
+      const messages = persisted;
       // 旧会话迁移：sessions.json 尚无 effort 字段时，用最后一条回合盖章回填
       // 已选档并落盘（此前 per-session effort 只存在内存，重启即丢）。仅限
       // 非分支主会话 —— 分支继承的历史 stamp 属于父会话/旧引擎，不算分支自己选的。

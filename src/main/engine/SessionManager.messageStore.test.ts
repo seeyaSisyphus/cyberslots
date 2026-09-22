@@ -239,4 +239,60 @@ describe('SessionManager × messageStore 接线', () => {
     expect(existsSync(jrnlFile('s1'))).toBe(false);
     expect(existsSync(join(state.dir, 'messages', 's1.undo-bak.json'))).toBe(false);
   });
+
+  it('会话关闭（引擎销毁）：消息库淘汰后重载跑加载期收敛，残留进行态收 canceled', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    attachTarget(sm);
+    fire(sm, 's1', { type: 'turn.started', turnId: 1 });
+    // 后台子卡（跨回合存续，fan-out 形态）：turn.ended 兜底显式豁免 background 卡 ——
+    // 引擎驻留期它就该一直是 in_progress，真实终态由引擎后续事件驱动。
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc::0',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'in_progress',
+      content: { background: true },
+    });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    const card = (msgs: UnifiedMessage[]): { status?: string } | undefined =>
+      msgs.find((m) => m.kind === 'tool_call' && m.toolCallId === 'tc::0') as { status?: string } | undefined;
+    expect(card(sm.getMessages('s1'))?.status).toBe('in_progress');
+    await sm.flushMessageWrites('s1');
+
+    // 引擎销毁（undo/close）：销毁路径刻意不 emit（各适配器 dispose 口径一致）——
+    // 收卡由**加载期收敛**接手，故消息库必须淘汰，否则内存里那份永远不会重跑收敛。
+    await sm.close('s1');
+    const disk = () => JSON.parse(readFileSync(snapFile('s1'), 'utf8')) as UnifiedMessage[];
+    expect(card(disk())?.status).toBe('in_progress');
+
+    // 下次读取按磁盘重载 + 加载期收敛（终态收敛的唯一真源）：进行态收 canceled
+    expect(card(sm.getMessages('s1'))?.status).toBe('canceled');
+
+    // 下次落盘把收敛结果一并带上（读路径不回写磁盘；快照写的是内存里已收敛的列表）
+    await (sm as unknown as { messageStore: { snapshot: (s: string) => Promise<void> } }).messageStore.snapshot('s1');
+    expect(card(disk())?.status).toBe('canceled');
+  });
+
+  it('会话关闭：后台任务计数归零并广播 reset（不踢派发队列）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    const batches = attachTarget(sm);
+    const live = (sm as unknown as { sessions: Map<string, { bgAlive: number; bgPending: number }> }).sessions.get('s1')!;
+    live.bgAlive = 2;
+    live.bgPending = 1;
+    await sm.close('s1');
+    expect([live.bgAlive, live.bgPending]).toEqual([0, 0]);
+    flushBatch(sm);
+    const ev = batches
+      .flat()
+      .map((b) => b.event)
+      .find((e) => e.type === 'background.status');
+    // reset（而非 timeout）：渲染层对 reset 刻意不踢派发队列 —— 回退/关闭后不替
+    // 用户自动发排队消息；但残留的「后台运行中」徽标必须清掉（adapter 已摘引用，
+    // 不会再有任何 background.status）。
+    expect(ev).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+  });
 });

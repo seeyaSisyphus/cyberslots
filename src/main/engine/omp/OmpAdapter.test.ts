@@ -31,6 +31,7 @@ type AdapterInternals = {
   applyThinking(effort?: string): Promise<void>;
   reconcileModelAfterStart(desiredModel?: string): Promise<void>;
   respawnForApproval(): Promise<void>;
+  cancelOpenSubagentCards(): void;
   closeBackgroundTurn(): void;
   resetBackgroundSniff(): void;
   buildClient(): Client;
@@ -344,6 +345,105 @@ describe('OmpAdapter 批量 task 拆卡回执分派', () => {
  *    （receipt 正名），产物正文须从**别的卡**输出里的 <task-result id=…> 信封
  *    按 agentId 回填回本卡。
  */
+describe('OmpAdapter 引擎死亡扫卡（fan-out 子卡的 cancel 时机）', () => {
+  const fanoutStart = (toolCallId: string): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      title: 'task',
+      kind: 'other',
+      status: 'in_progress',
+      rawInput: { tasks: [{ task: '穷举 loadHistory' }, { task: '穷举 saveMessages' }] },
+    },
+  });
+  const receipt = (toolCallId: string, text: string): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'in_progress',
+      content: [{ type: 'content', content: { type: 'text', text } }],
+    },
+  });
+  const last = (events: EngineEvent[], id: string) => upserts(events).filter((e) => e.toolCallId === id).at(-1);
+
+  it('引擎进程陪葬：未结算的 fan-out 子卡收 canceled（background 翻回，不再跨回合转圈）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-d1'));
+    // 后台 spawn 的常态：整卡回执结束了、子代理仍在跑 —— 子卡保持 in_progress。
+    as.onSessionUpdate(receipt('tc-d1', 'Spawned 2 background agents using default.\n- `RefProjects` (job `j1`)\n- `BraveFox` (job `j2`)'));
+    expect(last(events, 'tc-d1::0')?.status).toBe('in_progress');
+    expect(last(events, 'tc-d1::0')?.content?.background).toBe(true);
+    // 进程退出路径（child exit / respawnForApproval 共用入口）。
+    as.cancelOpenSubagentCards();
+    for (const id of ['tc-d1::0', 'tc-d1::1']) {
+      expect(last(events, id)?.status).toBe('canceled');
+      // 标记必须显式翻回：否则卡永远挂着 in background 徽标（渲染层 content 浅合并）。
+      expect(last(events, id)?.content?.background).toBe(false);
+      expect(last(events, id)?.content?.receipt).toBe(false);
+      expect(String(last(events, id)?.content?.text)).toContain('引擎进程停止');
+    }
+    // 幂等：重复扫（respawn 后再 exit）不再重发。
+    const before = upserts(events).length;
+    as.cancelOpenSubagentCards();
+    expect(upserts(events).length).toBe(before);
+    await adapter.dispose();
+  });
+
+  it('已收终态的子卡不翻：产物正文比 canceled 更全（翻掉不可逆）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-d2'));
+    // 逐 agent 收卡：::0 拿到真产物，::1 仍在跑。
+    as.onSessionUpdate(
+      receipt('tc-d2', '<task-result id="a1" agent="RefProjects" status="completed">\n<output>\nA 的结论\n</output>\n</task-result>'),
+    );
+    expect(last(events, 'tc-d2::0')?.status).toBe('completed');
+    as.cancelOpenSubagentCards();
+    expect(last(events, 'tc-d2::0')?.status).toBe('completed');
+    expect(last(events, 'tc-d2::0')?.content?.text).toContain('A 的结论');
+    expect(last(events, 'tc-d2::1')?.status).toBe('canceled');
+    await adapter.dispose();
+  });
+
+  it('迟到的真产物仍能纠正：扫卡后到达的 <task-result> 把 canceled 覆盖成 completed + 正文', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-d3'));
+    as.onSessionUpdate(
+      receipt('tc-d3', 'Spawned 2 background agents using default.\n- `RefProjects` (job `j1`)\n- `BraveFox` (job `j2`)'),
+    );
+    as.cancelOpenSubagentCards();
+    expect(last(events, 'tc-d3::0')?.status).toBe('canceled');
+    // 台账/槽位刻意不删（同 kimi「不删视图」）：进程刚死时管道里在途的帧还能落到原卡上
+    // ——产物回填走 agentId→卡台账，终态→终态允许纠正，于是 canceled 被真产物覆盖。
+    as.onSessionUpdate(
+      receipt('tc-d3', '<task-result id="RefProjects" agent="RefProjects" status="completed">\n<output>\n真产物\n</output>\n</task-result>'),
+    );
+    expect(last(events, 'tc-d3::0')?.status).toBe('completed');
+    expect(last(events, 'tc-d3::0')?.content?.text).toContain('真产物');
+    await adapter.dispose();
+  });
+
+  it('接线：适配器内换进程（respawnForApproval）杀旧进程前先收卡', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-d7'));
+    // 不起真进程：只验接线（旧进程陪葬 → 收卡 → 再 start）。
+    (as as unknown as { start: () => Promise<unknown> }).start = async () => {
+      throw new Error('no spawn in test');
+    };
+    await expect(as.respawnForApproval()).rejects.toThrow();
+    expect(last(events, 'tc-d7::0')?.status).toBe('canceled');
+    expect(last(events, 'tc-d7::1')?.status).toBe('canceled');
+    await adapter.dispose();
+  });
+
+  it('会话销毁路径（dispose）刻意不 emit：残留进行态交给主进程加载期收敛', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(fanoutStart('tc-d4'));
+    const before = upserts(events).length;
+    await adapter.dispose();
+    expect(upserts(events).length).toBe(before);
+  });
+});
+
 describe('OmpAdapter 子代理产物回填（后台 spawn）', () => {
   const fanoutStart = (toolCallId: string, tasks: string[]): { update: Json } => ({
     update: {

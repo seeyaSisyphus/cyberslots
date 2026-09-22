@@ -3999,6 +3999,25 @@ export class SessionManager {
       /* 忽略 */
     }
     s.meta.status = 'closed';
+    // 引擎既已销毁，其后台任务计数也必须归零：adapter 被摘引用后不会再发
+    // background.status，唯一的复位点是下次 spawn 的 reset 快照 —— 不归零则
+    // 侧栏「后台运行中」徽标与队列放行判据（canDispatchQueuedNow 看 bgPending）
+    // 会被一个已不存在的后台任务长期挡住。用 'reset' 而非 'timeout'：渲染层对
+    // reset 刻意不踢派发队列（同引擎重启口径），回退/关闭后不替用户自动发队列。
+    if (s.bgAlive > 0 || s.bgPending > 0) {
+      s.bgAlive = 0;
+      s.bgPending = 0;
+      this.forward(sessionId, { type: 'background.status', change: 'reset', alive: 0, pending: 0 });
+    }
+    // 引擎已死：跨回合在跑的后台子卡/进行态工具卡永远等不到终态事件（会话销毁
+    // 路径刻意不 emit —— 各适配器 dispose 口径一致）。消息库同步淘汰 → 下次读取
+    // 按磁盘重载并跑**加载期收敛**（reconcilePersistedMessages，终态收敛的唯一
+    // 真源），把残留进行态收成 canceled 并随下次快照落盘：桌面/手机/磁盘三方
+    // 同口径，不再由渲染层水合时按会话状态自行编造终态（那会把「后台仍在跑、
+    // 会话恰好 idle」误判成「进程已死」）。
+    // await 是必须的：写链先落地，否则会与随后的 delete() 抢同一个 rename 目标
+    // （已删文件被复活成孤儿，成因同 MessageStore.delete 的注释）。
+    await this.messageStore.evict(sessionId).catch(() => undefined);
     this.pruneSubagentApplyPending(sessionId);
     log.info('session', 'session closed', { sessionId, engine: s.meta.engine, engineWasRunning: hadAdapter });
     this.persistMetas();

@@ -445,6 +445,9 @@ export class OmpAdapter implements EngineAdapter {
     child.on('exit', (code, signal) => {
       // respawn 主动杀掉的旧进程不算意外退出（this.child 已指向新进程/置空）。
       if (this.disposed || this.child !== child) return;
+      // 进程退出 = 其后台子代理全部陪葬（子代理是引擎进程内的执行体）：开着的
+      // fan-out 子卡永远等不到终态帧，此刻统一收 canceled（对齐 claude child exit）。
+      this.cancelOpenSubagentCards();
       // 看门狗强杀的预期退出：火灾时已报错；SDK 连接关闭会 reject 在途
       // prompt 收尾回合，这里只换状态标记（adapter 由 SessionManager 重建续接）。
       if (this.watchdogKilling) {
@@ -1031,6 +1034,9 @@ export class OmpAdapter implements EngineAdapter {
     }
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     this.closeBackgroundTurn();
+    // 旧进程陪葬 = 其后台子代理全部终止：开着的 fan-out 子卡先收 canceled，再换进程
+    // （exit 监听凭 this.child !== child 守卫忽略，这里是唯一收卡点）。
+    this.cancelOpenSubagentCards();
     const old = this.child;
     // 先摘引用再杀：旧进程的 exit/error 监听凭 this.child !== child 守卫忽略。
     this.child = undefined;
@@ -1650,6 +1656,55 @@ export class OmpAdapter implements EngineAdapter {
       );
       if (opened) this.emit(opened);
     }
+  }
+
+  /** 引擎死亡扫卡（child exit / 适配器内重启共用的唯一入口，对齐 claude 的
+   *  `cancelOpenSubagentCards` 与 opencode 的 hostExit 扫卡）：omp 的子代理是引擎
+   *  进程内的执行体，进程一死即全部陪葬。而带 `background: true` 的 fan-out 子卡
+   *  跨回合存续（turn.ended 兜底显式豁免它们，见 @shared/messageFold）——它们的终态
+   *  帧再也不会到达，不收就永远转圈；且此刻不收，唯一能给终态的就只剩「下一次消息库
+   *  重载时的加载期收敛」，时机取决于水合/LRU 淘汰，视图与磁盘还会短暂分歧。
+   *
+   *  **会话销毁路径（dispose）刻意不调用**：与 claude/codex/opencode 的「销毁不广播」
+   *  口径一致（dispose 的迟到事件不得回写已摘引用的会话）。那批残留由主进程消息库的
+   *  加载期收敛收尾 —— SessionManager.close 会同步淘汰消息库，保证收敛一定发生。
+   *
+   *  只收**未结算**的槽位：已收过终态的子卡不得翻成「被中断」（回填的产物正文比
+   *  canceled 信息更全，翻掉不可逆）。台账**刻意不删**（同 kimi「不删视图」口径）：
+   *  进程刚死时管道里可能还有在途帧，父 id 的 update 必须继续路由进 fanoutUpdate
+   *  才不会被当成新工具卡发出一张幻影父卡；而迟到的真产物（<task-result> 回填）还能
+   *  按「终态→终态允许纠正」把 canceled 覆盖成 completed + 正文。 */
+  private cancelOpenSubagentCards(): void {
+    if (this.taskFanouts.size === 0) return;
+    let canceled = 0;
+    for (const slots of this.taskFanouts.values()) {
+      for (const slot of slots) {
+        if (slot.settled) continue;
+        slot.settled = true;
+        const card = buildToolCard(
+          {
+            turnId: this.turnId,
+            toolCallId: slot.toolCallId,
+            title: slot.title,
+            toolKind: 'task',
+            toolName: 'task',
+            status: 'canceled',
+            content: buildToolContent({
+              autoApproved: true,
+              background: false,
+              receipt: false,
+              text: L('子代理随引擎进程停止而中断', 'Subagent interrupted: the engine process stopped'),
+            }),
+          },
+          { cwd: this.opts.cwd, settled: this.settledTools },
+        );
+        if (card) {
+          this.emit(card);
+          canceled += 1;
+        }
+      }
+    }
+    if (canceled > 0) log.info('engine.omp', 'open subagent cards canceled on engine death', { canceled });
   }
 
   /** 批量 task 后续 update 分派：ACP 面只对原 toolCallId 发整卡 update（status
