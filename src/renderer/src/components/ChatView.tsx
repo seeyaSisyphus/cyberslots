@@ -568,22 +568,12 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
         ? t('sidechatPending')
         : t('railBranch');
 
-  // 右侧图标 rail 按钮分区（顺序 = 从上到下）：
-  // ① 面板控制（开合 dock）② 工作区（文件/变更）③ 开发环境（终端/外部打开）
+  // 右侧图标 rail 快捷按钮（顺序 = 从上到下）：
+  // ② 工作区（文件/变更）③ 开发环境（终端/外部打开）
   // ④ 会话分支（sidechat）⑤ AI 工具（内置浏览器 → 受管浏览器 → 桌面控制）。
   // 分区之间用 RailSeparator 细线；条件组缺席时分隔线随组一起消失，不留悬挂线。
   const railButtons = (
     <>
-      {/* ① 面板控制 */}
-      <RailButton
-        title={panelOpen ? t('collapseRail') : t('expandRail')}
-        active={panelOpen}
-        onClick={() => void toggleRightPanel()}
-      >
-        {panelOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
-      </RailButton>
-      <RailSeparator />
-
       {/* ② 工作区：文件 / 变更 */}
       {isWork && (
         <>
@@ -979,9 +969,25 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       {/* 中途迁移确认框（WT-43）：普通 work 会话 → 隔离会话 */}
       {meta && <WorktreeMigrateDialog sessionId={sessionId} open={migrateOpen} onClose={() => setMigrateOpen(false)} />}
 
-      {/* 右侧快捷图标 rail — 常驻不折叠；顶部按钮切换旁边的工作区面板 */}
-      <div className="flex w-11 shrink-0 flex-col items-center gap-1 py-2.5">
-        {railButtons}
+      {/* 右侧快捷图标 rail — 常驻不折叠；宽度统一为 w-12 (48px) 与顶部 h-12 形成 48×48 正方形槽位 */}
+      <div className="flex w-12 shrink-0 flex-col items-center">
+        {/* ① 顶部面板控制区：h-12 (48px) 居中 32×32 展开按钮，上下左右 4 方向均为 8px 恒定间距；
+            底部分割线位于 bottom-0 (y=48px)，与左侧 RightDock tab 栏 border-b 像素级绝对齐平 */}
+        <div className="relative flex h-12 w-full shrink-0 items-center justify-center">
+          <RailButton
+            title={panelOpen ? t('collapseRail') : t('expandRail')}
+            active={panelOpen}
+            onClick={() => void toggleRightPanel()}
+          >
+            {panelOpen ? <PanelRightClose size={16} /> : <PanelRightOpen size={16} />}
+          </RailButton>
+          <div aria-hidden="true" className="absolute bottom-0 inset-x-0 mx-auto h-px w-5 bg-line" />
+        </div>
+
+        {/* ② 下方快捷按钮列表：pt-2 确保首个按钮距分割线同样保持 8px 间距 */}
+        <div className="flex flex-col items-center gap-1 py-2">
+          {railButtons}
+        </div>
       </div>
     </div>
   );

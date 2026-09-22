@@ -83,7 +83,7 @@ import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
 import { SubagentSection, SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
-import { effortLabel, fmtCostNative, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
+import { effortLabel, fmtCostNative, fmtDurationShort, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
 import { changeStatCh, DiffStat } from './changeStats';
@@ -1870,7 +1870,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             {stats && (
               <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
                 {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
-                {stats.totalDurationMs != null && <span>{(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+                {stats.totalDurationMs != null && <span>{fmtDurationShort(stats.totalDurationMs)}</span>}
                 {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
               </div>
             )}

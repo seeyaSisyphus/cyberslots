@@ -7,6 +7,7 @@ import { RenderItemNode, type buildRenderItems, type StreamRenderContext } from 
 export function StreamPane({
   items, ctx, scrollKey, initialPosition = 'bottom', before, after, empty,
   className = 'min-h-0 flex-1', style,
+  showBackToBottom = true,
 }: {
   items: ReturnType<typeof buildRenderItems>;
   ctx: StreamRenderContext;
@@ -18,6 +19,8 @@ export function StreamPane({
   empty?: ReactNode;
   className?: string;
   style?: CSSProperties;
+  /** 是否启用回到底部悬浮圆钮（默认 true；内嵌限高卡片传 false 避免双重悬浮按钮混淆）。 */
+  showBackToBottom?: boolean;
 }): JSX.Element {
   const bodyRef = useRef<HTMLDivElement>(null);
   const pinRef = useRef(initialPosition === 'bottom');
@@ -61,13 +64,15 @@ export function StreamPane({
         ) : empty}
         {after}
       </div>
-      <BackToBottom show={!atBottom && items.length > 0} onClick={() => {
-        const el = bodyRef.current;
-        if (!el) return;
-        pinRef.current = true;
-        el.scrollTop = el.scrollHeight;
-        setAtBottom(true);
-      }} />
+      {showBackToBottom && (
+        <BackToBottom show={!atBottom && items.length > 0} onClick={() => {
+          const el = bodyRef.current;
+          if (!el) return;
+          pinRef.current = true;
+          el.scrollTop = el.scrollHeight;
+          setAtBottom(true);
+        }} />
+      )}
     </div>
   );
 }

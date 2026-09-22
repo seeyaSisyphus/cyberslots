@@ -388,6 +388,19 @@ describe('派发提问与顶层详情回归', () => {
     expect(el.textContent?.match(/SUMMARY_MARKER/g)).toHaveLength(1);
   });
 
+  it('子代理耗时超过60秒转成分秒展示（如 1560.3s -> 26m 0s），小于60秒保持精确秒数', async () => {
+    const el = await render({
+      ...LEGACY,
+      task: {
+        ...LEGACY.task,
+        subagent: { stats: { totalTokens: 1000, totalDurationMs: 1560300, totalToolUseCount: 12 } },
+      },
+    });
+    await toggleCard(el);
+    expect(el.textContent).toContain('26m 0s');
+    expect(el.textContent).not.toContain('1560.3s');
+  });
+
   it('真实转录替代旧事件，但统计仍可见', async () => {
     const el = await render({
       ...RUNNING,
@@ -543,3 +556,4 @@ describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / �
     expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
   });
 });
+

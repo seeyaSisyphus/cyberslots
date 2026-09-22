@@ -71,14 +71,15 @@ export function SubagentResultSummary({ text, label }: { text: string; label: st
   );
 }
 
-export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, taskId = 'subagent', className, style, showMissing = false }:
-  TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean }): JSX.Element {
+export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true }:
+  TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
   const items = useMemo(() => buildMobileTranscriptItems(entries, closed, taskPrompt), [entries, closed, taskPrompt]);
   // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）。
   const showSummary = !!summary && summary !== taskPrompt;
   return <StreamPane items={items} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
+    showBackToBottom={showBackToBottom}
     ctx={{ canUndo: false, busy: !closed, onCopyUserPrompt: (text) => {
       // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
       void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
@@ -91,7 +92,7 @@ export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPrompt
 
 export function SubagentTranscript({ maxHeight = 260, ...props }: TranscriptProps & { maxHeight?: number }): JSX.Element | null {
   if (!props.entries.length && !props.taskPrompt) return null;
-  return <div className="border-t border-line/60 bg-bg-canvas/30"><SubagentTranscriptBody {...props} className="min-h-0" style={{ maxHeight }} /></div>;
+  return <div className="border-t border-line/60 bg-bg-canvas/30"><SubagentTranscriptBody {...props} showBackToBottom={false} className="min-h-0" style={{ maxHeight }} /></div>;
 }
 
 export function SubagentTranscriptSheet({ open, title, onClose, ...props }: TranscriptProps & { open: boolean; title: string; onClose: () => void }): JSX.Element | null {

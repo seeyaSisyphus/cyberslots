@@ -551,6 +551,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   {t(TASK_EXEC_BADGE_KEYS[execBadge].label)}
                 </span>
               )}
+
             </div>
           )}
         </div>
@@ -593,7 +594,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
             <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
               {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
-              {stats.totalDurationMs != null && <span>⏱️ {(stats.totalDurationMs / 1000).toFixed(1)}s</span>}
+              {stats.totalDurationMs != null && <span>⏱️ {fmtDurationShort(stats.totalDurationMs)}</span>}
               {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
             </div>
           </div>

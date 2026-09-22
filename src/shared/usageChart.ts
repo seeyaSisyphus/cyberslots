@@ -18,7 +18,11 @@ export const COLOR_REQ = '#f97316';
 /** 轴刻度上限取整到 1/2/5×10^k，避免顶格贴边。 */
 export function niceCeil(v: number): number {
   if (v <= 0) return 1;
-  const p = 10 ** Math.floor(Math.log10(v));
+  const k = Math.floor(Math.log10(v));
+  // 负指数走 1/10^-k：IEEE 除法正确舍入，与 1e-k 字面量逐位一致。
+  // 直写 10 ** -k 的舍入随 V8 版本漂移（Node 22 上低于字面量 1 ulp，会把恰好
+  // 1/2/5×10^k 的值误判进档；Node 24 已修正），除法形式在两个引擎上都稳定。
+  const p = k >= 0 ? 10 ** k : 1 / 10 ** -k;
   const m = v / p;
   const mm = m <= 1 ? 1 : m <= 2 ? 2 : m <= 5 ? 5 : 10;
   return mm * p;

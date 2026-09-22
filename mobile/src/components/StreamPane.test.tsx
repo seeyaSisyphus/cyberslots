@@ -28,9 +28,9 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function render(scrollKey = 'task-1', initialPosition: 'top' | 'bottom' = 'bottom') {
+async function render(scrollKey = 'task-1', initialPosition: 'top' | 'bottom' = 'bottom', showBackToBottom = true) {
   const items = buildRenderItems([{ kind: 'text', id: 'text-1', turnId: 1, text: `output ${height}`, streaming: true, createdAt: 1 }]);
-  await act(async () => { root.render(<StreamPane items={items} ctx={{ canUndo: false, busy: true }} scrollKey={scrollKey} initialPosition={initialPosition} />); });
+  await act(async () => { root.render(<StreamPane items={items} ctx={{ canUndo: false, busy: true }} scrollKey={scrollKey} initialPosition={initialPosition} showBackToBottom={showBackToBottom} />); });
   return host.querySelector<HTMLElement>('[data-stream-pane]')!;
 }
 
@@ -79,5 +79,12 @@ describe('共享阅读区滚动跟随', () => {
     height = 1200;
     await render('prompt-task', 'top');
     expect(top).toBe(1000);
+  });
+
+  it('showBackToBottom 显式为 false 时即使离底也不渲染回到底部按钮', async () => {
+    await render('prompt-task', 'top', false);
+    expect(top).toBe(0);
+    const button = host.querySelector('button');
+    expect(button).toBeNull();
   });
 });
