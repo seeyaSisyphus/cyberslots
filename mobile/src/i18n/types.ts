@@ -373,6 +373,10 @@ export interface MobileTranslations {
   forkChat: string;
   forkChatCreated: string;
   forkChatFailed: string;
+  engineSwitchOverTitle: string;
+  engineSwitchOverBody: string;
+  engineSwitchOverRecent: string;
+  engineSwitchPrecheckFailed: string;
 
   // Settings Page
   settingsTitle: string;
@@ -681,6 +685,17 @@ export interface MobileTranslations {
   cronEngineFollow: string;
   cronEngineSwitch: string;
   cronSwitchEngineHint: string;
+  /** 切引擎时的上下文交接策略（仅「统一切换到」且已选引擎时露出）。 */
+  cronHandoverLabel: string;
+  cronHandoverAuto: string;
+  cronHandoverAutoHint: string;
+  cronHandoverFail: string;
+  cronHandoverRecent: string;
+  /** recent 档的轮数编辑控件标签（{max} = CRON_HANDOVER_MAX_RECENT）。 */
+  cronHandoverTurnsLabel: string;
+  cronHandoverLedgerFull: string;
+  cronHandoverLedgerRecent: string;
+  cronHandoverLedgerNative: string;
   cronFieldModel: string;
   cronFieldEffort: string;
   cronModelDefault: string;

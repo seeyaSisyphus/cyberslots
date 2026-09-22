@@ -1345,6 +1345,52 @@ export interface GoalInfo {
 
 export type GoalControlAction = 'pause' | 'resume' | 'clear';
 
+// ------------------------------------------------------------ 切引擎上下文交接
+
+/** 切引擎的上下文交接模式（唯一可选的「有损」档由用户在预检弹窗里显式选定）。
+ *  - full：全量重放（缺省，信息无损 —— IR 全量文本化后注入目标引擎）；
+ *  - recent：只带最近 N 轮（显式有损，用户选定；更早轮次不进种子）。 */
+export type EngineSwitchHandover = { mode: 'full' } | { mode: 'recent'; turns: number };
+
+/** 切引擎调用选项（桌面 IPC 与 cron 共用）。handover 缺省 = full。 */
+export interface EngineSwitchOptions {
+  modelId?: string;
+  effort?: string;
+  handover?: EngineSwitchHandover;
+}
+
+/** 切引擎预检结果：纯测量，无任何副作用（不建会话、不建 worktree、不写盘）。
+ *  双端据此决定「直接切 / 切后提示 / 先让用户决策」—— 测量与决策分离，
+ *  保证「不替用户做有损选择」且拒绝永远发生在产生副作用之前。 */
+export interface EngineSwitchPlan {
+  /** ok=全量装得下；tight=装得下但占新窗口偏高（切后提示建议压缩）；
+   *  over=全量装不下（缺省拒绝，需用户显式选 recent 档）；unknown=目标窗口未知。
+   *  判据是**可用窗口**（窗口扣除引擎自身开销预留，见 SEED_RESERVE_RATIO）——
+   *  种子只是一条消息，同一窗口还要装系统提示、工具定义与模型输出。 */
+  tier: 'ok' | 'tight' | 'over' | 'unknown';
+  /** 全量种子的字符数（未截断、未注入目标引擎）。 */
+  seedChars: number;
+  /** 上行 token 上界估算（按 1 token/字符的安全上界，只用于闸门，不低估）。 */
+  estTokens: number;
+  /** 目标模型上下文窗口（token）；解析不到时缺省（契约：不猜值）。 */
+  window?: number;
+  /** 本次要交接的历史轮数（全量口径）。 */
+  turns: number;
+  /** 目标引擎在该会话将采用的模型 id（按引擎默认链解析后；用于文案与换模型建议）。 */
+  targetModelId: string;
+  /** estTokens / window（window 已知时）；供双端文案直接使用。 */
+  ratio?: number;
+}
+
+/** 「只带最近 N 轮」的缺省轮数：预检决策框的选项与 cron auto 档降级共用同一真源。 */
+export const DEFAULT_ENGINE_SWITCH_RECENT_TURNS = 6;
+
+/** cron 交接策略 `{ recent: N }` 的 N 上界：主进程落库归一化（`cronHandover.ts`）
+ *  与双端表单（ScheduledView / CronSheet）共用同一真源 —— 放在 shared 是因为
+ *  渲染层与移动端都要用它做输入夹取，不能让它们去 import 主进程模块。 */
+export const CRON_HANDOVER_MAX_RECENT = 200;
+
+
 // ------------------------------------------------------------ event model
 // Adapters emit these; the renderer store folds them into UnifiedMessages.
 
@@ -2659,6 +2705,11 @@ export interface CronTask {
   serial?: boolean;
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
+  /** 自动换引擎时的上下文交接策略（用户配置时选定，运行时不决策）：
+   *  auto（缺省）= 全量装得下则全量，装不下只带最近 6 轮并留账披露；
+   *  full-or-fail = 全量装不下即判本次 item 失败（完整性优先）；
+   *  recent:N = 始终只带最近 N 轮（显式有损）。 */
+  handover?: 'auto' | 'full-or-fail' | { recent: number };
   /** 串行时出错即停；缺省 = 跳过继续。 */
   stopOnError?: boolean;
   /**
@@ -2699,6 +2750,25 @@ export interface CronRunItem {
   status: CronRunItemStatus;
   /** 失败/跳过原因（摘要，不堆栈）。 */
   error?: string;
+  /** 本次自动交接的实际口径（仅发生过换引擎的 item 写；运行台账披露用）。
+   *  - `truncated` = 轮内尾部硬截断（保底轮次仍超预算），droppedTurns 不反映它；
+   *  - 文本档写 `estTokens`（真实种子字符数按 1 token/字符 估算）；
+   *  - **原生档**（`native: true`，codec 写引擎原生会话文件）**不写 `estTokens`**：
+   *    其种子字符数含 base64 图片（一张 4MB 截图 ≈ 5.6M 字符），换算成 token 会夸大
+   *    数个数量级，改以 `toolCalls`/`images`/`imagesSkipped` 如实披露。
+   *  cron 无人值守，台账是唯一披露面，故与分割线同口径落账。 */
+  handover?: {
+    mode: 'full' | 'recent';
+    turns: number;
+    droppedTurns: number;
+    estTokens?: number;
+    window?: number;
+    truncated?: boolean;
+    native?: boolean;
+    toolCalls?: number;
+    images?: number;
+    imagesSkipped?: number;
+  };
   startedAt?: number;
   endedAt?: number;
 }

@@ -1076,6 +1076,10 @@ export interface RemoteCronTask {
   stopOnError?: boolean;
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
+  /** 自动换引擎时的上下文交接策略（桌面 CronTask.handover 同构）：auto（缺省）=
+   *  全量装得下则全量、装不下只带最近 6 轮并留账；full-or-fail = 装不下即 item
+   *  失败；recent:N = 始终只带最近 N 轮（显式有损）。 */
+  handover?: 'auto' | 'full-or-fail' | { recent: number };
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;

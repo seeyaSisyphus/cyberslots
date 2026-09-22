@@ -35,6 +35,10 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.steerQueued': 120_000,
   'session.fork': 120_000,
   'session.forkToEngine': 120_000,
+  // engineSwitchPlan 是纯测量（读历史估 token、解析目标窗口），无副作用也不 spawn
+  // 引擎：比默认 20s 略宽 —— 长会话全量统计要遍历消息文件，慢链路下别误判超时，
+  // 但也不能给 fork 级的 120s：预检失败即降级全量切，久等没有收益。
+  'session.engineSwitchPlan': 30_000,
   // 压缩可能等完整 /compact 回合收尾（kimi/claude/omp），也可能提交即返回
   // （codex/KAP）；统一放宽到 180s，避免长回合被客户端误判超时。
   'session.compact': 180_000,

@@ -369,6 +369,11 @@ export const en: MobileTranslations = {
   forkChat: 'Fork chat',
   forkChatCreated: 'New branch created',
   forkChatFailed: 'Failed to fork chat',
+  engineSwitchOverTitle: 'Cannot hand over the full history',
+  engineSwitchOverBody:
+    "This chat's history is about {tokens} tokens ({pct} of the {window} window) and a full handover would leave no room for the target engine's system prompt and tool definitions, so the switch was cancelled. Use a model with a larger window, or compact this chat and retry.",
+  engineSwitchOverRecent: 'Recent {n} turns only',
+  engineSwitchPrecheckFailed: 'Precheck failed — continuing with a full handover',
 
   // Settings Page
   settingsTitle: 'Settings',
@@ -668,6 +673,15 @@ export const en: MobileTranslations = {
   cronEngineFollow: 'Follow each chat',
   cronEngineSwitch: 'Switch all to',
   cronSwitchEngineHint: 'Chats with history are forked into new sessions to run; the originals are kept and the task binding follows automatically',
+  cronHandoverLabel: 'Handover',
+  cronHandoverAuto: 'Auto',
+  cronHandoverAutoHint: 'Full handover when it fits; otherwise the latest {n} turns only, noted in the run ledger',
+  cronHandoverFail: 'Fail if it does not fit',
+  cronHandoverRecent: 'Latest {n} turns only',
+  cronHandoverTurnsLabel: 'Turns (1–{max})',
+  cronHandoverLedgerFull: 'Full handover · {turns} turns ≈{tokens} tokens',
+  cronHandoverLedgerRecent: 'Latest {turns} turns only ({dropped} dropped)',
+  cronHandoverLedgerNative: 'Native handover · {turns} turns ({tools} tool calls, {images} images, {skipped} not inlined)',
   cronFieldModel: 'Model',
   cronFieldEffort: 'Thinking effort',
   cronModelDefault: 'Follow default',

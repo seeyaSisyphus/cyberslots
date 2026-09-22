@@ -10,11 +10,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
-import type { ForkChatResult, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
+import type { ForkChatResult, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
-import { ENGINE_LABELS } from '@shared/types';
+import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, ENGINE_LABELS } from '@shared/types';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -139,6 +139,12 @@ const TOUCH =
  *  OpenCode/opencode、OMP/Oh My Pi、Claude/Claude Code、DSH/DeepSeek Harness）。
  *  移动端 EngineId 是 string 别名，故断言放宽；未知引擎由调用处 `?? engine` 兜底。 */
 const ENGINE_DISPLAY = ENGINE_LABELS as Record<string, string>;
+
+/** 千分位分组（仅用于切引擎预检决策框里的 token/窗口数字）：钉死 en-US 格式，
+ *  避免设备 locale 不同导致同一数值在两端显示不一致。 */
+function groupDigits(n: number): string {
+  return Math.round(n).toLocaleString('en-US');
+}
 
 /** 持久化水合竞态兜底：数组字段若被旧版本 localStorage 覆盖为对象/缺失，
  *  选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
@@ -380,6 +386,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [filesInitialTab, setFilesInitialTab] = useState<'files' | 'changes'>('files');
   const [forking, setForking] = useState(false);
   const [forkingEngine, setForkingEngine] = useState<string | null>(null);
+  /** 切引擎**预检**在途目标（engineId）—— 与 forkingEngine 同域的单飞锁。
+   *  预检虽是无副作用的纯测量，但它是决策的输入：放第二次点击进来会出现「A 弹决策框
+   *  + B 直接 fork」的并发，或决策框载荷被后一次覆盖（fork 的目标与看到的数字不符）。
+   *  ref 是**同步真源**（同一 tick 内的重复点击也挡得住，state 要等重渲染才可见）；
+   *  state 只驱动 UI（引擎面板禁用/进行中指示）。两者同置同清，不各自演化。 */
+  const engineSwitchPlanningRef = useRef<string | null>(null);
+  const [engineSwitchPlanning, setEngineSwitchPlanning] = useState<string | null>(null);
+  const setEngineSwitchPlanningBoth = (engineId: string | null): void => {
+    engineSwitchPlanningRef.current = engineId;
+    setEngineSwitchPlanning(engineId);
+  };
+  /** 切引擎预检判 over（全量装不下目标窗口）时的决策框：不静默裁剪，交用户在
+   *  「取消 / 仅带最近 N 轮」里显式选。
+   *  载荷与开关**分开**存：ConfirmDialog 离场期（open=false 后仍挂载约 160ms）
+   *  要用同一份载荷渲染，边关边把数字清成占位符会看见文案跳变。 */
+  const [engineSwitchOver, setEngineSwitchOver] = useState<{ engineId: string; plan: RemoteEngineSwitchPlan } | null>(null);
+  const [engineSwitchOverOpen, setEngineSwitchOverOpen] = useState(false);
   const [showMore, setShowMore] = useState(false);
   // 归档只读页：还原/删除管理动作（删除走 ConfirmDialog 二次确认）。
   const [archivedBusy, setArchivedBusy] = useState(false);
@@ -2562,13 +2585,25 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       return () => ro.disconnect();
     }, [canRenderList, sessionId]);
 
-  const forkToEngine = async (engineId: string): Promise<void> => {
-    if (forkingEngine) return;
+  const forkToEngine = async (
+    engineId: string,
+    handover: RemoteEngineSwitchHandover,
+    progressMsg?: string,
+  ): Promise<void> => {
+    // 预检在途同样挡：预检还没结论就 fork 会绕过超窗闸门（正是 requestEngineSwitch
+    // 要消除的行为）。requestEngineSwitch 交棒时已同步清掉标记，不会自锁。
+    if (forkingEngine || engineSwitchPlanningRef.current) return;
     setForkingEngine(engineId);
     setShowEnginePicker(false);
-    showToast(`正在分叉到 ${ENGINE_DISPLAY[engineId] ?? engineId}…`);
+    // toast 是**单槽**（remoteStore.showToast 直接 set({toast})）：降级路径的说明文案
+    // 必须由这一条 toast 承载，另起一次 showToast 会被同 tick 的进度文案顶掉看不见。
+    showToast(progressMsg ?? `正在分叉到 ${ENGINE_DISPLAY[engineId] ?? engineId}…`);
     try {
-      const r = await client.call<SessionForkResult>('session.forkToEngine', { sessionId, engineId }, 120_000);
+      const r = await client.call<SessionForkResult>(
+        'session.forkToEngine',
+        { sessionId, engineId, handover },
+        120_000,
+      );
       // 新桌面直接回传会话投影：原地换引擎（空白会话）时先更新本机会话头，
       // 再主动拉一次 runtime，避免继续显示旧引擎的模型/思考深度。
       if (r.session) useRemoteStore.getState().upsertSession(r.session);
@@ -2596,11 +2631,59 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         history.replaceState(null, '', `#session/${r.newSessionId}`);
         window.dispatchEvent(new HashChangeEvent('hashchange'));
       }
-    } catch {
-      showToast(isZh ? '分叉失败' : 'Fork failed');
+    } catch (err) {
+      // 失败原因必须透传：预检通过后 fork 期间历史可能又增长，主进程闸门会在
+      // 此刻拒绝（over）——只显示「分叉失败」会把「请改选只带最近 N 轮」这条
+      // 唯一可执行的指导吞掉（桌面同路径有完整公告）。
+      const detail = err instanceof Error ? err.message.trim() : '';
+      showToast(detail || (isZh ? '分叉失败' : 'Fork failed'));
     } finally {
       setForkingEngine(null);
     }
+  };
+
+  /** 切引擎编排（测量与决策分离，不替用户做有损选择）。
+   *
+   *  选中引擎 → 先收起选择器（契约 69：与旧版一致的既有行为）→ 纯测量预检
+   *  `session.engineSwitchPlan`，再按 tier 分流：
+   *   - ok / tight / unknown → 直接全量交接（tight 的「建议压缩」由主进程发系统公告，手机端不管）；
+   *   - over → **不 fork**，弹决策框把实测数字摆给用户，由其在「取消 / 仅带最近 N 轮」里选；
+   *   - 预检本身不可用（断网 / 旧桌面无此方法）→ 不挡路，toast 说明后按全量继续
+   *     （主进程侧仍有硬闸门兜底，绝不会把超载种子静默塞进目标窗口）。
+   *
+   *  预检是纯测量（不建会话、不建 worktree、不写盘），但**整段仍占
+   *  `engineSwitchPlanning` 单飞锁**：预检在途时放第二次点击进来会并发出两个决策
+   *  （A 弹决策框 / B 直接 fork，或决策框载荷被覆盖）。三条出口都按语义释放：
+   *   - over → **必须释放**（用户点取消后入口要立即恢复可用，锁留到决策框期就永久禁用）；
+   *   - 继续 fork / 预检抛错 → 先同步清预检标记再**紧接**调用 forkToEngine（后者首行
+   *     同步置 forkingEngine），两把锁首尾相接，不留「谁都没锁」的窗口期。 */
+  const requestEngineSwitch = async (engineId: string): Promise<void> => {
+    if (forkingEngine || engineSwitchPlanningRef.current) return;
+    setShowEnginePicker(false);
+    setEngineSwitchPlanningBoth(engineId);
+    let plan: RemoteEngineSwitchPlan | null = null;
+    try {
+      try {
+        plan = await client.call<RemoteEngineSwitchPlan>('session.engineSwitchPlan', { sessionId, engineId });
+      } catch {
+        // 预检不可用（断网 / 旧桌面无此方法）：不挡路，说明后按全量继续（plan 留 null）。
+        plan = null;
+      }
+      if (plan && plan.tier === 'over') {
+        // 决策框期不持锁：它是等待人输入的静止态，不是在途动作 —— 用户可能取消或改选
+        // 别的引擎，占锁会把入口永久锁死。真相干的互斥由真正 fork 时的 forkingEngine 承担。
+        setEngineSwitchOver({ engineId, plan });
+        setEngineSwitchOverOpen(true);
+        return;
+      }
+    } finally {
+      // 三条出口（over / 继续 fork / 预检抛错）都经这里放锁，含「toast 本身抛错」这类
+      // 意外路径 —— 漏放一次入口就永久禁用，故不放逐分支手写释放。
+      setEngineSwitchPlanningBoth(null);
+    }
+    // 交棒给 forkToEngine 的单飞锁：finally 刚同步清掉预检标记，紧接着调用（无 await
+    // 间隔），后者首行同步置 forkingEngine —— 两把锁首尾相接，不留「谁都没锁」的窗口。
+    await forkToEngine(engineId, { mode: 'full' }, plan ? undefined : t('engineSwitchPrecheckFailed'));
   };
 
   /** 创建普通永久分支：与 Sidechat 不同，新会话会进入手机首页会话列表。 */
@@ -5402,8 +5485,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 return (
                   <button
                     key={e.id}
-                    disabled={forkingEngine !== null}
-                    onClick={() => void forkToEngine(e.id)}
+                    disabled={forkingEngine !== null || engineSwitchPlanning !== null}
+                    onClick={() => void requestEngineSwitch(e.id)}
                     className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-ink transition active:scale-[0.98] active:bg-bg-hover"
                     style={{
                       border: isCurrent
@@ -5418,12 +5501,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       <EngineIcon engine={e.id} size={14} />
                     </span>
                     <span className="min-w-0 flex-1 truncate">{e.label}</span>
-                    {forkingEngine === e.id && <BrandSpinner size={12} color="var(--accent)" />}
+                    {(forkingEngine === e.id || engineSwitchPlanning === e.id) && <BrandSpinner size={12} color="var(--accent)" />}
                   </button>
                 );
               })}
             </div>
-            {forkingEngine && (
+            {(forkingEngine || engineSwitchPlanning) && (
               <p className="mt-2 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
                 {isZh ? '正在复制上下文并启动新引擎，可能需要几十秒…' : 'Copying context and launching new engine, may take tens of seconds…'}
               </p>
@@ -5580,6 +5663,27 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onClose={() => {
           if (!archivedBusy) setConfirmArchivedDelete(false);
         }}
+      />
+      {/* 切引擎预检判超载（tier='over'）：全量种子装不下目标窗口，**不静默裁剪** ——
+          摆出实测 tokens / 目标窗口 / 占比，由用户在「取消 / 仅带最近 N 轮」里显式选。
+          确认即按 recent 档发起 forkToEngine（有损但用户知情且亲选）。 */}
+      <ConfirmDialog
+        open={engineSwitchOverOpen}
+        title={t('engineSwitchOverTitle')}
+        message={t('engineSwitchOverBody', {
+          tokens: engineSwitchOver ? groupDigits(engineSwitchOver.plan.estTokens) : '',
+          window: engineSwitchOver?.plan.window ? groupDigits(engineSwitchOver.plan.window) : '—',
+          pct: engineSwitchOver?.plan.ratio != null ? `${Math.round(engineSwitchOver.plan.ratio * 100)}%` : '—',
+        })}
+        confirmLabel={t('engineSwitchOverRecent', { n: DEFAULT_ENGINE_SWITCH_RECENT_TURNS })}
+        onConfirm={() => {
+          const target = engineSwitchOver?.engineId;
+          setEngineSwitchOverOpen(false);
+          if (target) {
+            void forkToEngine(target, { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS });
+          }
+        }}
+        onClose={() => setEngineSwitchOverOpen(false)}
       />
     </div>
   );

@@ -421,6 +421,22 @@ export interface SessionForkResult {
   inPlace?: boolean;
 }
 
+/** 切引擎上下文交接模式（桌面 @shared/types 同构镜像）：full = 全量重放（缺省）；
+ *  recent = 只带最近 N 轮（显式有损，用户在预检弹窗里选定）。 */
+export type RemoteEngineSwitchHandover = { mode: 'full' } | { mode: 'recent'; turns: number };
+
+/** session.engineSwitchPlan 响应（桌面 EngineSwitchPlan 同构镜像）：纯测量结果，
+ *  tier = over 时缺省不切，须由用户显式选 recent 档再发起 forkToEngine。 */
+export interface RemoteEngineSwitchPlan {
+  tier: 'ok' | 'tight' | 'over' | 'unknown';
+  seedChars: number;
+  estTokens: number;
+  window?: number;
+  turns: number;
+  targetModelId: string;
+  ratio?: number;
+}
+
 
 export type SafeSessionMeta = SessionSummary & {
   createdAt: number;
@@ -1283,6 +1299,10 @@ export interface RemoteCronTask {
   stopOnError?: boolean;
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
+  /** 自动换引擎时的上下文交接策略（桌面 CronTask.handover 同构）：auto（缺省）=
+   *  全量装得下则全量、装不下只带最近 6 轮并留账；full-or-fail = 装不下即 item
+   *  失败；recent:N = 始终只带最近 N 轮（显式有损）。 */
+  handover?: 'auto' | 'full-or-fail' | { recent: number };
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
@@ -1305,6 +1325,24 @@ export interface CronRunItem {
   status: CronRunItemStatus;
   /** 失败/跳过原因（摘要，不堆栈）。 */
   error?: string;
+  /** 本次自动交接的实际口径（仅发生过换引擎的 item 写；运行台账披露用）。
+   *  - `truncated` = 轮内尾部硬截断（保底轮次仍超预算），droppedTurns 不反映它；
+   *  - 文本档写 `estTokens`（真实种子字符数按 1 token/字符 估算）；
+   *  - **原生档**（`native: true`，codec 写引擎原生会话文件）**不写 `estTokens`**：
+   *    其种子字符数含 base64 图片（一张 4MB 截图 ≈ 5.6M 字符），换算成 token 会夸大
+   *    数个数量级，改以 `toolCalls`/`images`/`imagesSkipped` 如实披露（与桌面同口径）。 */
+  handover?: {
+    mode: 'full' | 'recent';
+    turns: number;
+    droppedTurns: number;
+    estTokens?: number;
+    window?: number;
+    truncated?: boolean;
+    native?: boolean;
+    toolCalls?: number;
+    images?: number;
+    imagesSkipped?: number;
+  };
   startedAt?: number;
   endedAt?: number;
 }

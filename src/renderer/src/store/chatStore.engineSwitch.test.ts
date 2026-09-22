@@ -1,0 +1,240 @@
+// @vitest-environment jsdom
+// 需要 jsdom：chatStore 的依赖链（logger.ts 等）模块级访问 window。
+
+/**
+ * 切引擎预检编排测试（桌面渲染层）。
+ *
+ * 钉住的契约：
+ * 1. tier 'ok' / 'tight' / 'unknown' → 直接全量切（handover:{mode:'full'}），
+ *    不弹决策框。tight 由主进程发建议压缩公告，桌面不复述、不拦。
+ * 2. tier 'over' → **绝不调 fork**（不建会话、不写盘），置 engineSwitchOver
+ *    交对话框；用户未决策前原会话分毫未动。
+ * 3. 预检自身失败（IPC 抛错）→ 不挡路：公告说明后仍按 ok 全量切（主进程侧
+ *    还有硬闸门兜底，不能因为一次测量失败把用户锁死在原引擎）。
+ * 4. confirmEngineSwitchRecent → 以「最近 N 轮」显式有损档 fork 并清决策态。
+ */
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, type EngineSwitchPlan, type SessionMeta } from '@shared/types';
+
+import { useChatStore } from './chatStore';
+
+const SID = 's-switch';
+const TARGET = 'codex';
+
+type Bridge = {
+  sessionEngineSwitchPlan: ReturnType<typeof vi.fn>;
+  sessionForkEngine: ReturnType<typeof vi.fn>;
+  sessionAppendNote: ReturnType<typeof vi.fn>;
+  sessionMessagesGet: ReturnType<typeof vi.fn>;
+  cronList: ReturnType<typeof vi.fn>;
+};
+let bridge: Bridge;
+
+function plan(tier: EngineSwitchPlan['tier']): EngineSwitchPlan {
+  return {
+    tier,
+    seedChars: 480_000,
+    estTokens: 200_000,
+    window: 128_000,
+    turns: 42,
+    targetModelId: 'gpt-5-codex',
+    ratio: tier === 'over' ? 1.5625 : 0.4,
+  };
+}
+
+const meta = (sid: string): SessionMeta => ({
+  id: sid,
+  engine: 'kimi',
+  title: 't',
+  cwd: '',
+  chatMode: 'chat',
+  modelId: 'default',
+  permissionMode: 'default',
+  planMode: false,
+  status: 'idle',
+  createdAt: 0,
+  updatedAt: 0,
+  pinned: false,
+});
+
+function seed(): void {
+  useChatStore.setState({
+    sessions: [meta(SID)],
+    activeSessionId: SID,
+    // workspaceAutoTrust 置真：本用例集测的是预检编排，不牵扯信任确认流。
+    settings: { language: 'zh', workspaceAutoTrust: true } as never,
+    engineSwitch: null,
+    engineSwitchPlanning: null,
+    engineSwitchOver: null,
+    creating: false,
+    creatingEngine: null,
+  });
+}
+
+/** 可手动结算的 promise：用于把预检停在「在途」观察单飞行为。 */
+function deferred<T>(): { promise: Promise<T>; resolve: (v: T) => void } {
+  let resolve!: (v: T) => void;
+  const promise = new Promise<T>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+beforeEach(() => {
+  bridge = {
+    sessionEngineSwitchPlan: vi.fn(async () => plan('ok')),
+    sessionForkEngine: vi.fn(async (id: string) => ({ ...meta(id), engine: TARGET })),
+    sessionAppendNote: vi.fn(async () => undefined),
+    // fork 成功后 store 会 selectSession → hydrateSession / loadCron：这两个必须
+    // 返回**数组**而非 undefined（代理默认值会让 for(let i=persisted.length…) 炸，
+    // 表现为测试「通过但报 Unhandled Rejection」）。
+    sessionMessagesGet: vi.fn(async () => []),
+    cronList: vi.fn(async () => []),
+  };
+  (window as unknown as { cyberslots: unknown }).cyberslots = new Proxy(bridge, {
+    get: (target, key) =>
+      key in target ? (target as Record<PropertyKey, unknown>)[key] : () => Promise.resolve(undefined),
+  });
+  seed();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+});
+
+describe('beginEngineSwitch — 预检编排', () => {
+  for (const tier of ['ok', 'tight', 'unknown'] as const) {
+    it(`tier=${tier}：直接全量切，不弹决策框`, async () => {
+      // 代理读的是 bridge 上的实时属性，直接换实现即可（无需重建代理）。
+      bridge.sessionEngineSwitchPlan = vi.fn(async () => plan(tier));
+
+      await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+      expect(bridge.sessionEngineSwitchPlan).toHaveBeenCalledWith(SID, TARGET, undefined);
+      expect(bridge.sessionForkEngine).toHaveBeenCalledTimes(1);
+      expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
+      expect(useChatStore.getState().engineSwitchOver).toBeNull();
+      // 全量切是默认档，不该有「已取消/超出窗口」这类公告。
+      expect(bridge.sessionAppendNote).not.toHaveBeenCalled();
+    });
+  }
+
+  it('tier=over：不 fork、不建会话，置 engineSwitchOver 交对话框', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => plan('over'));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+    const over = useChatStore.getState().engineSwitchOver;
+    expect(over).toMatchObject({ sessionId: SID, engine: TARGET, plan: { tier: 'over', estTokens: 200_000 } });
+    // 决策未做出前不占在途锁（用户可能取消或改点别的引擎）。
+    expect(useChatStore.getState().engineSwitch).toBeNull();
+  });
+
+  it('预检 IPC 抛错：不挡路，公告后仍按全量切', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => {
+      throw new Error("Error invoking remote method 'session:engine-switch-plan': Error: 引擎未就绪");
+    });
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    const announced = String(bridge.sessionAppendNote.mock.calls[0]?.[1] ?? '');
+    expect(announced).toContain('预检失败');
+    expect(announced).toContain('引擎未就绪');
+  });
+
+  it('在途单飞：engineSwitch 已置位时预检也不发起', async () => {
+    useChatStore.setState({ engineSwitch: { sessionId: SID, engine: TARGET } });
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(bridge.sessionEngineSwitchPlan).not.toHaveBeenCalled();
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+
+  it('预检在途重复点击：只发一次预检，也只 fork 一次（含改点别的引擎）', async () => {
+    const gate = deferred<EngineSwitchPlan>();
+    bridge.sessionEngineSwitchPlan = vi.fn(() => gate.promise);
+
+    const first = useChatStore.getState().beginEngineSwitch(SID, TARGET);
+    // 预检在途：锁已置位（EngineBadge 据此显示进行中，点击不会静默丢失）
+    expect(useChatStore.getState().engineSwitchPlanning).toMatchObject({ sessionId: SID, engine: TARGET });
+    const same = useChatStore.getState().beginEngineSwitch(SID, TARGET);
+    const other = useChatStore.getState().beginEngineSwitch(SID, 'claude');
+
+    expect(bridge.sessionEngineSwitchPlan).toHaveBeenCalledTimes(1);
+
+    gate.resolve(plan('ok'));
+    await Promise.all([first, same, other]);
+
+    // 只 fork 一次，且目标仍是第一次点的那个
+    expect(bridge.sessionForkEngine).toHaveBeenCalledTimes(1);
+    expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'full' } });
+    expect(useChatStore.getState().engineSwitchPlanning).toBeNull();
+  });
+
+  it("tier=over：预检锁释放（决策框期不持锁），改点别的引擎可再次预检", async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => plan('over'));
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(useChatStore.getState().engineSwitchPlanning).toBeNull();
+    expect(useChatStore.getState().engineSwitchOver).toMatchObject({ sessionId: SID, engine: TARGET, plan: { tier: 'over' } });
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+
+    // 决策框挂着时用户改点另一个引擎：允许（否则取消后入口永久禁用）
+    await useChatStore.getState().beginEngineSwitch(SID, 'claude');
+    expect(bridge.sessionEngineSwitchPlan).toHaveBeenCalledTimes(2);
+    expect(bridge.sessionEngineSwitchPlan).toHaveBeenLastCalledWith(SID, 'claude', undefined);
+    // 第二次也是 over → 只换决策载荷，仍不 fork
+    expect(useChatStore.getState().engineSwitchOver).toMatchObject({ engine: 'claude' });
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+
+  it('预检抛错：在途锁释放且仍按全量继续切（交棒 forkToEngine）', async () => {
+    bridge.sessionEngineSwitchPlan = vi.fn(async () => {
+      throw new Error('boom');
+    });
+
+    await useChatStore.getState().beginEngineSwitch(SID, TARGET);
+
+    expect(useChatStore.getState().engineSwitchPlanning).toBeNull();
+    expect(bridge.sessionForkEngine).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('confirmEngineSwitchRecent — 显式有损档', () => {
+  it('以最近 N 轮 fork 并清决策态', async () => {
+    useChatStore.setState({ engineSwitchOver: { sessionId: SID, engine: TARGET, plan: plan('over') } });
+
+    await useChatStore.getState().confirmEngineSwitchRecent();
+
+    expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, {
+      handover: { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS },
+    });
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+  });
+
+  it('无待决策项时是 no-op（不误触 fork）', async () => {
+    useChatStore.setState({ engineSwitchOver: null });
+
+    await useChatStore.getState().confirmEngineSwitchRecent();
+
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+});
+
+describe('closeEngineSwitchOver — 取消', () => {
+  it('只清决策态，不 fork（原会话分毫未动）', () => {
+    useChatStore.setState({ engineSwitchOver: { sessionId: SID, engine: TARGET, plan: plan('over') } });
+
+    useChatStore.getState().closeEngineSwitchOver();
+
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+});

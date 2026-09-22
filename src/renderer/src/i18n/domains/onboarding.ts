@@ -77,6 +77,11 @@ export const zh = {
   engine: "引擎",
   continueWith: "切换引擎继续本对话",
   switchingEngine: "正在切换引擎…",
+  engineSwitchOverTitle: "无法整体交接历史",
+  engineSwitchOverBody:
+    "全量交接约 {tokens} tokens（目标窗口 {window} 的 {pct}），会撑满目标引擎的可用上下文（须为系统提示与工具定义留出空间），本次切换已取消。可改用窗口更大的模型，或先压缩本会话再重试。",
+  engineSwitchOverRecent: "仅带最近 {n} 轮",
+  engineSwitchPrecheckFailed: "⚠ 切换引擎预检失败，按全量交接继续",
   branchExpand: "展开分支",
   branchCollapse: "收起分支",
   model: "模型",
@@ -213,6 +218,11 @@ export const en: Record<keyof typeof zh, string> = {
   engine: "Engine",
   continueWith: "Switch engine, continue this chat",
   switchingEngine: "Switching engine…",
+  engineSwitchOverTitle: "Cannot hand over the full history",
+  engineSwitchOverBody:
+    "A full handover is about {tokens} tokens ({pct} of the {window} window) and would leave no room for the target engine's system prompt and tool definitions. The switch was cancelled. Use a model with a larger window, or compact this session and retry.",
+  engineSwitchOverRecent: "Bring only the last {n} turns",
+  engineSwitchPrecheckFailed: "⚠ Engine-switch precheck failed — continuing with a full handover",
   branchExpand: "Show branches",
   branchCollapse: "Hide branches",
   model: "Model",

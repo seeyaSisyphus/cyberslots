@@ -5,7 +5,9 @@
  *  - forkChat（创建分支）：调用 session.fork 后使用 replaceState 原位替换当前主会话历史，
  *    而非 pushState 压栈，确保按系统返回键直接退回首页，杜绝回溯至原主会话；
  *  - forkToEngine（切换引擎）：选择目标引擎后抽屉立即收起（清理虚拟历史），
- *    调用 session.forkToEngine 成功后同样以 replaceState 覆盖当前历史。
+ *    调用 session.forkToEngine 成功后同样以 replaceState 覆盖当前历史；
+ *  - 切引擎预检：选中引擎后先 session.engineSwitchPlan 纯测量，over 档不静默
+ *    fork 而是弹决策框（取消 / 仅带最近 N 轮），预检本身失败则不挡路退回全量。
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
@@ -27,7 +29,15 @@ import { useI18nStore } from '../i18n';
 let callMock: MockInstance;
 const now = 1_700_000_000_000;
 
-function seedSession(id: string): void {
+function seedSession(
+  id: string,
+  opts: {
+    plan?: 'ok' | 'tight' | 'over' | 'unknown';
+    planFails?: boolean;
+    /** fork 挂起不返回：用于在 fork 收尾前检查瞬态（如 toast 单槽内容）。 */
+    forkHangs?: boolean;
+  } = {},
+): void {
   useRemoteStore.setState({
     sessionsLoaded: true,
     sessions: [
@@ -86,7 +96,22 @@ function seedSession(id: string): void {
         },
       });
     }
+    if (method === 'session.engineSwitchPlan') {
+      // 切引擎预检（纯测量）：缺省 ok = 全量装得下 → 直接全量切。
+      if (opts.planFails) return Promise.reject(new Error('method not found'));
+      const tier = opts.plan ?? 'ok';
+      return Promise.resolve({
+        tier,
+        seedChars: 900_000,
+        estTokens: 900_000,
+        window: tier === 'over' ? 200_000 : 1_000_000,
+        turns: 42,
+        targetModelId: 'kimi-k2',
+        ratio: tier === 'over' ? 4.5 : 0.9,
+      });
+    }
     if (method === 'session.forkToEngine') {
+      if (opts.forkHangs) return new Promise(() => undefined);
       const targetEngine = typeof params === 'object' && params !== null && 'engineId' in params ? String(params.engineId) : 'kimi';
       return Promise.resolve({
         newSessionId: 'engine-sess-888',
@@ -122,7 +147,7 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     document.body.innerHTML = '';
     vi.restoreAllMocks();
     // 草稿按会话残留会串到后续用例，测试结束清空。
-    useRemoteStore.setState({ drafts: {}, draftImages: {} });
+    useRemoteStore.setState({ drafts: {}, draftImages: {}, toast: null });
   });
 
   it('点击「创建分支」时，成功后调用 replaceState 原位覆盖主会话，不压栈', async () => {
@@ -217,10 +242,10 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       await new Promise((r) => setTimeout(r, 20));
     });
 
-    // 验证 session.forkToEngine 调用
+    // 验证 session.forkToEngine 调用（预检 ok → 显式带全量交接档）
     expect(callMock).toHaveBeenCalledWith(
       'session.forkToEngine',
-      { sessionId: 'main-sess-1', engineId: 'kimi' },
+      { sessionId: 'main-sess-1', engineId: 'kimi', handover: { mode: 'full' } },
       120_000,
     );
 
@@ -279,4 +304,308 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     });
   });
 
+  // ── 切引擎预检（contract：先测量再决策，over 档不静默裁剪）───────────────
+
+  /** 打开引擎选择器并点选目标引擎（含预检 await 的 act 冲刷）。 */
+  async function pickEngine(host: HTMLElement, label: string): Promise<void> {
+    const engineMenuBtn = host.querySelector('button[aria-label^="引擎："]');
+    expect(engineMenuBtn).not.toBeNull();
+    await act(async () => {
+      (engineMenuBtn as HTMLButtonElement).click();
+      await Promise.resolve();
+    });
+    const btn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes(label),
+    );
+    expect(btn).toBeDefined();
+    await act(async () => {
+      btn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+  }
+
+  /** 决策框（role=dialog）内按文案找按钮 —— 避免误命中页面内同文案的其它按钮。 */
+  function dialogButton(host: HTMLElement, label: string): HTMLButtonElement | undefined {
+    const dlg = host.querySelector('[role="dialog"]');
+    if (!dlg) return undefined;
+    return Array.from(dlg.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes(label),
+    ) as HTMLButtonElement | undefined;
+  }
+
+  it("预检 tier='over'：不 fork，弹决策框并摆出实测数字（≈tokens / 窗口 / 占比）", async () => {
+    seedSession('main-sess-1', { plan: 'over' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    // 核心断言：over 档绝不静默 fork（主进程会把历史压成有损种子）
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
+    const dlg = host.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    expect(dlg!.textContent).toContain('无法整体交接历史');
+    expect(dlg!.textContent).toContain('900,000');
+    expect(dlg!.textContent).toContain('200,000');
+    expect(dlg!.textContent).toContain('450%');
+    expect(dialogButton(host, '仅带最近 6 轮')).toBeDefined();
+    // 未产生任何会话切换
+    expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("预检 tier='over' 点「仅带最近 N 轮」：以 handover recent/turns=6 发起 forkToEngine", async () => {
+    seedSession('main-sess-1', { plan: 'over' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    const recentBtn = dialogButton(host, '仅带最近 6 轮');
+    expect(recentBtn).toBeDefined();
+    replaceStateSpy.mockClear();
+
+    await act(async () => {
+      recentBtn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(callMock).toHaveBeenCalledWith(
+      'session.forkToEngine',
+      { sessionId: 'main-sess-1', engineId: 'kimi', handover: { mode: 'recent', turns: 6 } },
+      120_000,
+    );
+    expect(replaceStateSpy).toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("预检 tier='over' 点「取消」：既不 fork 也不换会话", async () => {
+    seedSession('main-sess-1', { plan: 'over' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    const cancelBtn = dialogButton(host, '取消');
+    expect(cancelBtn).toBeDefined();
+
+    await act(async () => {
+      cancelBtn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
+    expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
+    // 离场动画结束后应真正卸载（轮询而非钉死时长：act 内计时器落点随环境浮动）
+    await act(async () => {
+      for (let i = 0; i < 40 && host.querySelector('[role="dialog"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    });
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('预检 RPC 失败（方法不存在/断网）：不挡路，仍按全量交接直切', async () => {
+    // fork 挂起：在 fork 收尾前断言瞬态 toast（fork 成功文案会盖掉它）
+    seedSession('main-sess-1', { planFails: true, forkHangs: true });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    expect(callMock).toHaveBeenCalledWith(
+      'session.forkToEngine',
+      { sessionId: 'main-sess-1', engineId: 'kimi', handover: { mode: 'full' } },
+      120_000,
+    );
+    // 失败降级不弹决策框（预检没结论，主进程闸门兜底）
+    expect(host.querySelector('[role="dialog"]')).toBeNull();
+    // 说明文案必须真的可见：toast 是单槽，若另起一次 showToast 会被「正在分叉到…」
+    // 顶掉看不见 —— 故这里断言当前槽位就是降级说明，而不是进度文案。
+    expect(useRemoteStore.getState().toast?.message).toBe('预检失败，按全量交接继续');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  // ── 预检单飞锁（预检在途不得被第二次触发插队）─────────────────────────────
+
+  /** 重开引擎选择器（预检在途/决策框后都要重新点开工具栏引擎钮）。 */
+  async function reopenPicker(host: HTMLElement): Promise<void> {
+    const btn = host.querySelector('button[aria-label^="引擎："]') as HTMLButtonElement | null;
+    expect(btn).not.toBeNull();
+    await act(async () => {
+      btn!.click();
+      await Promise.resolve();
+    });
+  }
+
+  function engineButton(host: HTMLElement, label: string): HTMLButtonElement {
+    const btn = [...host.querySelectorAll('button')].find((b) => b.textContent?.includes(label));
+    expect(btn).toBeDefined();
+    return btn as HTMLButtonElement;
+  }
+
+  it('预检在途：重复点击不发起第二次预检，引擎面板禁用（点击不静默丢失）', async () => {
+    seedSession('main-sess-1');
+    // 预检挂起：把第一次预检停在「在途」观察后续点击
+    const base = callMock.getMockImplementation()!;
+    let resolvePlan: ((v: unknown) => void) | null = null;
+    callMock.mockImplementation((method: string, params?: unknown) => {
+      if (method === 'session.engineSwitchPlan') {
+        return new Promise((resolve) => {
+          resolvePlan = resolve;
+        });
+      }
+      return base(method, params);
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    // 同 tick 连点两个引擎：此时 React 还没来得及把 disabled 落到 DOM 上，
+    // 全靠预检锁（ref 同步真源）挡住第二次 —— 这是用户双击/快速改点的真实形态。
+    await act(async () => {
+      const engineMenuBtn = host.querySelector('button[aria-label^="引擎："]') as HTMLButtonElement;
+      engineMenuBtn.click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      engineButton(host, 'Kimi').click();
+      engineButton(host, 'OpenCode').click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(callMock.mock.calls.filter((c) => c[0] === 'session.engineSwitchPlan')).toHaveLength(1);
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
+
+    // 预检在途重开面板：目标引擎钮全部禁用（锁的界面投影，点击不静默丢失）
+    await reopenPicker(host);
+    expect(engineButton(host, 'OpenCode').disabled).toBe(true);
+
+    // 结算第一次预检（全量装得下）→ 只 fork 一次，目标仍是第一次点的 Kimi
+    await act(async () => {
+      resolvePlan!({ tier: 'ok', seedChars: 1000, estTokens: 1000, window: 100_000, turns: 3, targetModelId: 'kimi-k2', ratio: 0.01 });
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    const forks = callMock.mock.calls.filter((c) => c[0] === 'session.forkToEngine');
+    expect(forks).toHaveLength(1);
+    expect(forks[0]![1]).toMatchObject({ engineId: 'kimi' });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("预检 over 弹决策框后锁已释放：取消后入口恢复可用，能再次预检", async () => {
+    seedSession('main-sess-1', { plan: 'over' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+    expect(host.querySelector('[role="dialog"]')).not.toBeNull();
+
+    const cancelBtn = dialogButton(host, '取消');
+    expect(cancelBtn).toBeDefined();
+    await act(async () => {
+      cancelBtn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    await act(async () => {
+      for (let i = 0; i < 40 && host.querySelector('[role="dialog"]'); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    });
+
+    // 取消后必须能再切（锁若留到决策框期，这里就永久禁用了）
+    await reopenPicker(host);
+    const opencode = engineButton(host, 'OpenCode');
+    expect(opencode.disabled).toBe(false);
+    await act(async () => {
+      opencode.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const plans = callMock.mock.calls.filter((c) => c[0] === 'session.engineSwitchPlan');
+    expect(plans).toHaveLength(2);
+    expect(plans[1]![1]).toMatchObject({ engineId: 'opencode' });
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('预检抛错后不卡死入口：仍按全量切，切完还能再次预检', async () => {
+    seedSession('main-sess-1', { planFails: true });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+    // 预检不可用不挡路：仍以全量档 fork
+    expect(callMock).toHaveBeenCalledWith(
+      'session.forkToEngine',
+      { sessionId: 'main-sess-1', engineId: 'kimi', handover: { mode: 'full' } },
+      120_000,
+    );
+
+    // 降级路径同样要放锁：入口恢复可用，第二次选引擎仍会重新预检
+    await reopenPicker(host);
+    const opencode = engineButton(host, 'OpenCode');
+    expect(opencode.disabled).toBe(false);
+    await act(async () => {
+      opencode.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(callMock.mock.calls.filter((c) => c[0] === 'session.engineSwitchPlan')).toHaveLength(2);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });

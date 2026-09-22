@@ -62,6 +62,7 @@ import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
 import SelectionViewerModal from './SelectionViewerModal';
+import EngineSwitchOverDialog from './EngineSwitchOverDialog';
 import { escapeAttr, splitChipMarkers, type ChipDraftSnapshot } from '../chipMarkers';
 import { copyRich, copyText } from '../lib/clipboard';
 import { RaceHorse } from './RaceHorse';
@@ -1394,6 +1395,10 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
         onClose={() => setViewingSels(null)}
         selections={viewingSels}
       />
+
+      {/* 切引擎预检判「全量装不下」时的决策框。常挂载（DialogFrame 契约：
+          open 驱动 + 离场动画），自身读 store，不占 Composer 的本地 state。 */}
+      <EngineSwitchOverDialog />
     </div>
   );
 }
@@ -1434,7 +1439,7 @@ export function TopRails({
   const cronRail = useCronRailState(sessionId);
   if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail) return null;
   return (
-    <div className="mx-[18px] -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
+    <div className="mx-6 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
       {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
       {cronRail && <CronRail sessionId={sessionId} />}
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
@@ -1671,7 +1676,9 @@ export function PlanToggle({
   );
 }
 
-function EngineBadge({
+/** 导出供单测：切引擎入口的契约回归（必须走 beginEngineSwitch 预检，不得
+ *  直接 forkToEngine —— 直接 fork 会绕过超窗闸门让主进程静默压历史）。 */
+export function EngineBadge({
   sessionId,
   onSwitchEngine,
 }: {
@@ -1680,12 +1687,13 @@ function EngineBadge({
 }): JSX.Element | null {
   const t = useT();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
-  const forkToEngine = useChatStore((s) => s.forkToEngine);
+  const beginEngineSwitch = useChatStore((s) => s.beginEngineSwitch);
   const openAgySwitch = useChatStore((s) => s.openAgySwitch);
   const availability = useChatStore((s) => s.engineAvailability);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
   const engineOrder = useEngineOrder();
   const engineSwitch = useChatStore((s) => s.engineSwitch);
+  const engineSwitchPlanning = useChatStore((s) => s.engineSwitchPlanning);
   const [open, setOpen] = useState(false);
   if (!meta) return null;
   // 五引擎：按设置 engineOrder 列出除当前引擎外的全部选项。
@@ -1694,8 +1702,10 @@ function EngineBadge({
   const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
   const multiRoot = activeFirstRoots(meta, ws).length > 1;
   // 切换引擎在途：图标位变 BrandSpinner，按钮禁用；此时再点多少次都只会有
-  // 一次 fork（store 内另有 engineSwitch 单飞锁兜底）。
-  const switching = engineSwitch?.sessionId === sessionId;
+  // 一次 fork（store 内另有 engineSwitch / engineSwitchPlanning 单飞锁兜底）。
+  // 预检在途同样算在途：预检也要等 IPC（数秒），期间徽章若看着空闲，用户会以为
+  // 点击没生效而反复点 —— store 虽会吞掉重复点击，但界面就成了假话。
+  const switching = engineSwitch?.sessionId === sessionId || engineSwitchPlanning?.sessionId === sessionId;
 
   return (
     <div className="relative">
@@ -1739,7 +1749,9 @@ function EngineBadge({
                   if (unavailable) return;
                   setOpen(false);
                   onSwitchEngine();
-                  void forkToEngine(sessionId, other);
+                  // 走预检入口而非直接 fork：全量装不下时会先弹决策框，
+                  // 不再让主进程静默把历史压成有损种子。
+                  void beginEngineSwitch(sessionId, other);
                 }}
               >
                 <Tip content={unavailable ? t('engineNotDetectedTitle') : undefined} disabled={!unavailable}>

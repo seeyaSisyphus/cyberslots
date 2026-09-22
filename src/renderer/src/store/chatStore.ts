@@ -7,8 +7,12 @@
 import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
+// 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
+// useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
+// 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
+import { translate } from '../i18n';
 
-import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, DEFAULT_ENGINE_SWITCH_RECENT_TURNS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
@@ -29,6 +33,8 @@ import type {
   EngineEvent,
   EngineEventEnvelope,
   EngineId,
+  EngineSwitchOptions,
+  EngineSwitchPlan,
   GoalControlAction,
   GoalInfo,
   OpencodeCatalog,
@@ -151,6 +157,15 @@ interface ChatState {
    *  可能耗时数秒；EngineBadge 据此显示进行中并挡住重复点击，避免每次点击都
    *  创建一个新引擎分支。与 creating 区分：侧栏建会话等操作也会置 creating。 */
   engineSwitch: { sessionId: string; engine: EngineId } | null;
+  /** 切引擎**预检**在途目标（beginEngineSwitch 的单飞锁，与 engineSwitch 同域）。
+   *  预检虽是无副作用的纯测量，但它在决策完成前必须挡重复触发：两次预检并发会
+   *  出现「A 弹决策框 + B 直接 fork」的并发，或决策框载荷被后一次覆盖。
+   *  非空期间 beginEngineSwitch / forkToEngine 一律直接返回。 */
+  engineSwitchPlanning: { sessionId: string; engine: EngineId } | null;
+  /** 切引擎预检判为「全量装不下」（tier==='over'）时的待决策项（非空即显示
+   *  决策框）。此刻**尚未创建任何会话**：用户选「仅带最近 N 轮」才真正 fork，
+   *  取消则原会话分毫未动（拒绝发生在副作用之前）。 */
+  engineSwitchOver: { sessionId: string; engine: EngineId; plan: EngineSwitchPlan } | null;
   settings: AppSettings | null;
   settingsOpen: boolean;
   /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
@@ -500,7 +515,13 @@ interface ChatState {
   requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string): void;
-  forkToEngine(id: string, engine: SessionMeta['engine']): Promise<void>;
+  forkToEngine(id: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<void>;
+  /** 切引擎统一入口：先纯测量预检，再决定直接切 / 弹决策框。UI 只应调这个。 */
+  beginEngineSwitch(id: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<void>;
+  /** 关闭「历史超出目标窗口」决策框（用户取消：不 fork、不建会话）。 */
+  closeEngineSwitchOver(): void;
+  /** 决策框选「仅带最近 N 轮」：有损交接（用户显式选定）并清决策态。 */
+  confirmEngineSwitchRecent(): Promise<void>;
   compactSession(): Promise<void>;
   /** Antigravity 切号弹窗目标会话 id（null = 关闭）。低额/无额时自动置位。 */
   agySwitchFor: string | null;
@@ -549,6 +570,10 @@ interface ChatState {
    *  仅 codex/omp（spawn 级配置）与 opencode/kimi（共享 server）会推送；
    *  缺省/0 = 无待生效。设置页据此显示一行状态。 */
   subagentApply: Partial<Record<EngineId, number>>;
+  /** 引擎内置/角色配置**最近一次下发的证据档**：ack = 引擎真回执（claude 的
+   *  initialize 成功回执）；assumed = 引擎未回执/被拒，只算「已投递」。
+   *  面板据此区分「确认生效」与「按投递处理」，不再把投递当生效。 */
+  subagentApplyEvidence: Partial<Record<EngineId, 'ack' | 'assumed'>>;
   /** 共享 server 引擎「写不进对方进程」的降级标记（kimi 复用用户自跑的 web 实例）：
    *  有值时设置页改提示未应用，且不弹「已生效」。 */
   subagentApplyDegraded: Partial<Record<EngineId, true>>;
@@ -1186,6 +1211,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   creatingEngine: null,
   creatingWorktree: false,
   engineSwitch: null,
+  engineSwitchPlanning: null,
+  engineSwitchOver: null,
   settings: null,
   settingsOpen: false,
   settingsFocusEngine: null,
@@ -1211,6 +1238,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   efforts: {},
   settingEffectNotice: null,
   subagentApply: {},
+  subagentApplyEvidence: {},
   subagentApplyDegraded: {},
   queues: {},
   selections: {},
@@ -1924,12 +1952,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const degraded = { ...s.subagentApplyDegraded };
       if (status.degraded) degraded[status.engine] = true;
       else delete degraded[status.engine];
+      // 证据档（ack/assumed）：主进程 SSOT，随状态帧带来；缺席 = 保持上次（「最近一次下发」语义）。
+      const evidence = { ...s.subagentApplyEvidence };
+      if (status.evidence) evidence[status.engine] = status.evidence;
       // 排队 → 生效的落地时刻给一次轻反馈（用户此时多半已离开设置页）。
       // 判定规则与手机端共用 @shared/subagentApply（两处抄同一段最易漂移）。
       if (shouldAnnounceSubagentApply(s.subagentApply[status.engine] ?? 0, status)) {
         queueMicrotask(() => get().raiseSettingEffectNotice(status.engine, 'subagents'));
       }
-      return { subagentApply: next, subagentApplyDegraded: degraded };
+      return { subagentApply: next, subagentApplyDegraded: degraded, subagentApplyEvidence: evidence };
     });
   },
   dismissSettingEffectNotice() {
@@ -2658,11 +2689,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  空白会话主进程原地换引擎（返回同 id，不产生分支）— 此时重置该会话
    *  的 per-session ui：旧引擎推过的模型/模式/命令残留会在新引擎首次推送前
    *  误显示；消息本为空（主进程以 messages.length===0 判定），无历史可丢。 */
-  async forkToEngine(id, engine) {
+  async forkToEngine(id, engine, opts) {
     // 单飞防重复：切换引擎要回放/转写历史，可能耗时数秒。在途期间后续点击
     // 直接忽略（EngineBadge 同步禁用并显示进行中），否则每次点击都会在主进程
     // fork 出一个新引擎分支——主进程虽有同键汇合兜底，渲染层必须先挡住。
-    if (get().engineSwitch) return;
+    // 预检在途同样挡：预检还没结论就 fork 会绕过超窗闸门（正是 beginEngineSwitch
+    // 要消除的行为）——beginEngineSwitch 交棒时已同步清掉该标记，不会自锁。
+    if (get().engineSwitch || get().engineSwitchPlanning) return;
     set({ engineSwitch: { sessionId: id, engine } });
     // 切换引擎同样过 workspaceTrust：目标引擎在该目录未信任 → 先弹确认框，
     // 确认后 resume 重试本动作（主进程 startRuntime 仍有硬卡口兜底）。
@@ -2674,13 +2707,17 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (forkCwd && engine !== 'antigravity' && !get().settings?.workspaceAutoTrust) {
       const chk = await window.cyberslots.trustCheck({ engine, cwd: forkCwd }).catch(() => undefined);
       if (chk && !chk.trusted) {
-        useTrustStore.getState().requestTrust({ engine, cwd: forkCwd, resume: () => get().forkToEngine(id, engine) });
+        // 释放在途锁：本动作尚未真正开始（只是先问信任）。不释放的话，resume
+        // 回调重入 forkToEngine 会被上面那把锁吞掉 —— 用户确认信任后切换静默
+        // 不发生、引擎徽章永久转圈且禁用（此前只能重载窗口）。
+        set({ engineSwitch: null });
+        useTrustStore.getState().requestTrust({ engine, cwd: forkCwd, resume: () => get().forkToEngine(id, engine, opts) });
         return;
       }
     }
     set({ creating: true, creatingEngine: engine });
     try {
-      const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine), '切换引擎');
+      const meta = await withIpcTimeout(window.cyberslots.sessionForkEngine(id, engine, opts), '切换引擎');
       const inPlace = meta.id === id;
       set((s) => {
         // 输入框草稿（正文/附件/图片）随切换带到新会话：原地换引擎同 id
@@ -2722,6 +2759,76 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } finally {
       set({ creating: false, creatingEngine: null, engineSwitch: null });
     }
+  },
+
+  /** 切引擎统一入口：先预检（纯测量），再决定「直接切」还是「让用户决策」。
+   *  桌面所有切引擎入口都应走这里，不要直接调 forkToEngine —— 直接调会绕过
+   *  超窗闸门，让主进程静默压成有损种子（这正是本次要消除的行为）。
+   *
+   *  预检必须在**任何副作用之前**：tier==='over' 时用户取消，原会话分毫未动
+   *  （不 fork、不建 worktree、不写盘）。tier 语义：
+   *   - 'ok' / 'tight'：全量装得下 → 直接全量切（tight 由主进程发「建议压缩」
+   *     公告，桌面不复述，避免双份噪音）；
+   *   - 'unknown'：目标窗口解析不到（契约要求不猜值）→ 按 ok 处理；
+   *   - 'over'：全量装不下 → 置 engineSwitchOver 交对话框渲染。
+   *  预检自身失败（IPC 报错/超时）不挡路：公告说明后按 ok 继续全量切 —— 主
+   *  进程侧仍有硬闸门兜底，不能因为一次测量失败就把用户锁死在原引擎。
+   *
+   *  单飞：整段（含预检 await）占 `engineSwitchPlanning`。预检本身无副作用，但它
+   *  是**决策的输入** —— 预检在途时放第二次点击进来，会出现「A 弹决策框 + B 直接
+   *  fork」的并发，或决策框载荷被后一次覆盖（fork 出的分支与用户看到的数字不符）。 */
+  async beginEngineSwitch(id, engine, opts) {
+    // 单飞闸口：engineSwitch（fork 在途）与 engineSwitchPlanning（预检在途）任一
+    // 非空即拒绝。在途期间重复点击直接忽略（EngineBadge 同步禁用）。
+    if (get().engineSwitch || get().engineSwitchPlanning) return;
+    set({ engineSwitchPlanning: { sessionId: id, engine } });
+    let plan: EngineSwitchPlan | null = null;
+    try {
+      try {
+        plan = await withIpcTimeout(window.cyberslots.sessionEngineSwitchPlan(id, engine, opts), '切换引擎预检');
+      } catch (err) {
+        rlog.error('chat', 'sessionEngineSwitchPlan ipc failed', { sessionId: id, engine }, err);
+        const raw = err instanceof Error ? err.message : String(err);
+        const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
+        // 走 i18n（契约 206）：与移动端同键同占位符（无占位符），细节换行附在第二行。
+        announceSystem(id, `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`);
+      }
+      if (plan?.tier === 'over') {
+        // 不创建任何会话：把「有损裁剪」这个决定交还用户。**预检锁由 finally 释放** ——
+        // 用户可能点取消，也可能转去点别的引擎；锁留到决策框期，取消后入口就永久
+        // 禁用了（EngineBadge 一直转圈）。决策框期不持锁是有意为之：它不是「在途
+        // 动作」而是一个等待人输入的静止态，占锁只会把用户锁死。真正的互斥在
+        // fork 真正发起时由 forkToEngine 的 engineSwitch 接管。
+        set({ engineSwitchOver: { sessionId: id, engine, plan } });
+        return;
+      }
+    } finally {
+      // 三条出口（over / 继续 fork / 预检抛错）都经这里放锁，含「公告本身抛错」这类
+      // 意外路径 —— 漏放一次入口就永久禁用，故不放逐分支手写释放。
+      set({ engineSwitchPlanning: null });
+    }
+    // tier≠over（含预检抛错）：交棒给 forkToEngine 的单飞锁。finally 刚同步清掉预检
+    // 标记，紧接着调用 forkToEngine —— 后者首行同步置 engineSwitch，两把锁首尾相接，
+    // 不存在「谁都没锁」的窗口期。中途释放（先 await 再 fork）才会留下窗口：那正是
+    // 这次要堵的洞。
+    await get().forkToEngine(id, engine, { ...opts, handover: { mode: 'full' } });
+  },
+
+  /** 关闭「历史超出目标窗口」决策框（取消）：不 fork、不建会话，原会话不变。 */
+  closeEngineSwitchOver() {
+    if (get().engineSwitchOver) set({ engineSwitchOver: null });
+  },
+
+  /** 决策框选「仅带最近 N 轮」：显式有损交接（用户自己选的档位，不是我们替他
+   *  选的）→ 真正 fork 并清决策态。清态放在 fork 之前：fork 失败时公告走
+   *  announceSystem，弹窗不该继续挂着（否则用户会以为还没执行）。 */
+  async confirmEngineSwitchRecent() {
+    const pending = get().engineSwitchOver;
+    if (!pending) return;
+    set({ engineSwitchOver: null });
+    await get().forkToEngine(pending.sessionId, pending.engine, {
+      handover: { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS },
+    });
   },
 
   async compactSession() {
@@ -4595,7 +4702,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // userStopped 扣留语义由 turn.ended 分支独占决定。
       if (!event.active) dispatchNextQueued(get, set, sessionId, { noRetry: true });
       return;
-      case 'subagents.update':
+      case 'subagents.update': {
         mutateUi(set, sessionId, (ui) => ({
           ...ui,
           subagents: {
@@ -4605,7 +4712,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
             degraded: event.degraded || ui.subagents?.degraded,
           },
         }));
+        // 证据档（ack/assumed）**不在这里推导**：它是主进程算出的 SSOT，随
+        // subagent:apply-status 一起下发（见 setSubagentApply）—— 两端各推一份必然分叉。
         return;
+      }
       case 'subagents.conflict':
         mutateUi(set, sessionId, (ui) => ({
           ...ui,

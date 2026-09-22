@@ -23,6 +23,8 @@ import type {
   EngineConfigsSnapshot,
   EngineEventEnvelope,
   EngineId,
+  EngineSwitchOptions,
+  EngineSwitchPlan,
   GoalControlAction,
   OpencodeCatalog,
   OmpCatalog,
@@ -88,6 +90,7 @@ export const IPC = {
   sessionExportLogs: 'session:export-logs',
   sessionFork: 'session:fork',
   sessionForkEngine: 'session:fork-engine',
+  sessionEngineSwitchPlan: 'session:engine-switch-plan',
   sessionCompact: 'session:compact',
   sessionChangesList: 'session:changes-list',
   sessionChangesDiff: 'session:changes-diff',
@@ -1217,7 +1220,11 @@ export interface CyberSlotsApi {
   /** 导出单会话诊断日志包（消息 + 相关程序日志 + 环境/脱敏设置，问题反馈用）。 */
   sessionExportLogs(sessionId: string): Promise<SessionExportResult>;
   sessionFork(sessionId: string, opts?: { sidechat?: boolean }): Promise<SessionMeta>;
-  sessionForkEngine(sessionId: string, engine: EngineId): Promise<SessionMeta>;
+  /** 切引擎预检（纯测量，无副作用）：先问一次，再决定是否弹决策框 / 换模型。 */
+  sessionEngineSwitchPlan(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<EngineSwitchPlan>;
+  /** 切引擎。opts.handover 缺省 = 全量交接；全量超出目标窗口时拒绝
+   *（调用方须显式传 recent 档 —— 有损只能由用户选定）。 */
+  sessionForkEngine(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<SessionMeta>;
   sessionCompact(sessionId: string): Promise<void>;
   /** 本会话 AI 编辑过的文件清单（含 +/- 行数与变更类型）。 */
   sessionChangesList(sessionId: string): Promise<SessionChangeEntry[]>;
