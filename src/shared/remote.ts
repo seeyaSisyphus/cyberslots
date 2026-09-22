@@ -50,6 +50,10 @@ export type RemoteEngineSettingsCatalog = Partial<
       /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
        *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
       defaultEfforts?: string[];
+      /** 别名槽位 → 展示名（claude：ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME 或实际模型 id）。
+       *  用途：内置代理文案「固定 opus 槽位 → {actual}」两端同口径显示真实模型名，
+       *  与桌面 claudeModelLabels 同源同值（同一个 readClaudeAliasModelMap）。 */
+      modelLabels?: Record<string, string>;
     }
   >
 >;
@@ -542,10 +546,21 @@ export interface RemoteTaskCardView {
   /** 原始派发任务，与回执/结果分开保留。 */
   taskPrompt?: string;
   taskPromptTruncated?: boolean;
+  /** 引擎未下发任务书（中性占位；与 taskPrompt 互斥）。 */
+  taskPromptMissing?: boolean;
   /** omp headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
   /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
   receipt?: boolean;
+  /** 后台子代理标记（与 ToolCallContent.background 同源）：
+   *  跨回合在引擎侧后台运行，真终态由引擎后续事件驱动。 */
+  background?: boolean;
+  /** 跟踪能力（源 ToolCallContent.bgTracking）：detached = 引擎无逐任务终态事件，
+   *  手机端据此渲染中性「已派发 · 不再跟踪」微标（与桌面同判据，见 @shared/taskExecBadge）。 */
+  bgTracking?: 'live' | 'detached';
+  /** 兜底收尾标记（源 ToolCallContent.bgFallbackSettled）：回合结束兜底收敛，
+   *  手机端据此渲染「可能仍在引擎侧继续」的中性说明（后续引擎帧到达即由折叠层擦除）。 */
+  bgFallbackSettled?: boolean;
   /** 后台任务等待卡标记（原样透传，源 UnifiedMessage.content.bgWait）：卡头图标
    *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
   wait?: boolean;
@@ -554,7 +569,13 @@ export interface RemoteTaskCardView {
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
+    /** 模型来源（与 ToolCallContent.subagent.modelSource 同源）：engine = 引擎自报权威值；
+     *  inherited = 引擎未回报、按继承主模型推断 —— 手机端据此渲染 ≈ 前缀，杜绝与实测同形。 */
+    modelSource?: 'engine' | 'inherited' | 'configured';
     modelsUsed?: string[];
+    /** 本应用为该角色配置的模型 + 是否发生漂移（与桌面 ToolCallContent.subagent 同源）。 */
+    configured?: string;
+    drift?: boolean;
     /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
     agentType?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
@@ -978,6 +999,11 @@ export interface PublicSettings {
      *  手机端只呈现「模型覆盖」部分，其余字段原样回传不丢。 */
     subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
     kimiSubagentModel?: { model: string; force: boolean };
+    /** 引擎内置代理的引擎侧开关集（键形如 `claude:Explore`）：手机端设置页据此渲染
+     *  勾选态并原样回传；空/缺省 = 不注入任何变量（与桌面 settings 同源同形）。 */
+    builtinAgentSwitches?: string[];
+    /** 引擎内置代理的同名接管启用集（键形如 `claude:Explore`；空/缺省 = 不接管）。 */
+    builtinAgentTakeovers?: string[];
     /** 用量统计展示币种/汇率（旧桌面可能不下发，手机端回退 usd/7.2）。 */
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;

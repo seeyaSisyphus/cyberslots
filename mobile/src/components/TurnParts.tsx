@@ -23,6 +23,7 @@ type StreamItem = StreamItemOf<RemoteMessage>;
 import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
 import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
+import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
@@ -395,10 +396,24 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观，
   // 但它不是子代理 —— 卡头换沙漏且不显子代理星环（见 content.bgWait 契约）。
   const wait = taskView?.wait === true;
+  // 执行态微标（唯一判据在 @shared/taskExecBadge，与桌面共用同一份源码）：运行中才有标；
+  // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。
+  const execBadge = taskExecBadge({ background: taskView?.background, tracking: taskView?.bgTracking, wait }, active ? 'running' : 'settled');
   const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
+  // 推断模型（引擎未回报实际值，如 codex 未指定模型的 fork）：以 ≈ 前缀 + 弱化色与权威值
+  // 区分渲染，title 挂解释（手机端无 Tooltip 基件，原生 title 属移动端独立口径）——
+  // 绝不与引擎自报值同形（防「看着像实测」的静默误导，与桌面 TaskCard 同口径）。
+  // 推断值两种依据：inherited（跟随主模型）/ configured（按本应用为该角色配的模型）。
+  const inferredSource = !sub?.modelsUsed?.length && modelBadge ? sub?.modelSource : undefined;
+  const modelInferred = inferredSource === 'inherited' || inferredSource === 'configured';
+
+  // 「我配的 → 实际跑的」对账（与桌面同口径，紧凑单行）：配置被改写时同屏两个取值。
+  const modelDrift = !!modelBadge && !sub?.modelsUsed?.length && sub?.drift === true && !!sub?.configured;
   // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
   const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
   const stats = sub?.stats;
+  // 引擎没给用量：终态卡展开区如实说明（与桌面同键同文案）；派发回执卡不挂。
+  const statsMissing = !!sub && !taskView?.receipt && !active && !stats;
   const progressLine = taskView?.progress?.line;
   const events = taskView?.progress?.events ?? [];
   const transcript = taskView?.progress?.transcript ?? [];
@@ -411,7 +426,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   //     承载，且必须排在最前（此前它被当状态摘要排在过程流之后，读起来像任务卡跑到了后面）。
   const briefInBubble = !!taskView?.taskPrompt;
   const briefOnly = !!summary && !taskView?.receipt && (briefInBubble ? summary === taskView.taskPrompt : active);
-  const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt);
+  const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt
+    || taskView?.taskPromptMissing || taskView?.bgTracking === 'detached' || taskView?.bgFallbackSettled || statsMissing);
   const openSheet = (): void => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     setSheet(true);
@@ -501,7 +517,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
               <span className="shrink-0 text-[11px] text-ink-faint">Canceled</span>
             ) : null}
           </div>
-          {(roleBadge || modelBadge) && (
+          {(roleBadge || modelBadge || execBadge !== 'none') && (
             <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
               {roleBadge && (
                 <span className="inline-flex items-center gap-1 rounded bg-bg-hover px-1.5 py-0.5">
@@ -509,8 +525,30 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 </span>
               )}
               {modelBadge && (
-                <span className="inline-flex items-center rounded bg-bg-hover px-1.5 py-0.5">
-                  {modelBadge}
+                <span
+                  className={'inline-flex items-center whitespace-nowrap rounded bg-bg-hover px-1.5 py-0.5'
+                    + (modelDrift ? ' text-warn' : modelInferred ? ' text-ink-faint' : '')}
+                  title={modelDrift
+                    ? t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })
+                    : modelInferred
+                      ? t(inferredSource === 'configured' ? 'subagentModelConfiguredTip' : 'subagentModelInheritedTip')
+                      : undefined}
+                >
+                  {modelDrift ? `⚠ ${sub?.configured} → ${modelBadge}` : modelInferred ? `≈ ${modelBadge}` : modelBadge}
+                </span>
+              )}
+              {execBadge !== 'none' && (
+                <span
+                  data-badge="subagent-bg"
+                  data-badge-kind={execBadge}
+                  className={`inline-flex items-center whitespace-nowrap rounded px-1.5 py-0.5 transition-colors ${
+                    execBadge === 'bg-running'
+                      ? 'bg-accent/10 text-accent ring-1 ring-accent/25'
+                      : 'bg-bg-hover text-ink-soft'
+                  }`}
+                  title={t(TASK_EXEC_BADGE_KEYS[execBadge].tip)}
+                >
+                  {t(TASK_EXEC_BADGE_KEYS[execBadge].label)}
                 </span>
               )}
             </div>
@@ -572,6 +610,21 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         )}
         {/* 子代理自己的对话流：与主对话同一条渲染管线。有转录时以它为主视图 ——
             只有真实 transcript 存在才让旧 events 摘要行让位（任务书不算）。 */}
+        {/* 无终态通道的卡：终态后微标已清，只有这句常驻说明留下"本应用并不知道它何时结束"的事实（与桌面同键）。 */}
+        {taskView?.bgTracking === 'detached' && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
+        )}
+        {/* 兜底收尾（引擎自始至终没给终态）：与桌面同键同文案。 */}
+        {taskView?.bgFallbackSettled && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+        )}
+        {statsMissing && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
+        )}
+        {/* 引擎未下发任务书：中性占位（与桌面同键同文案）。 */}
+        {taskView?.taskPromptMissing && !taskView?.taskPrompt && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
+        )}
         {transcript.length > 0 || taskView?.taskPrompt ? (
           <>
             <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} />

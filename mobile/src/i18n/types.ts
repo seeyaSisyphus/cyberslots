@@ -268,6 +268,14 @@ export interface MobileTranslations {
   railUndo: string;
   subagentPromptMissing: string;
   subagentPromptTruncated: string;
+  subagentTaskPromptMissing: string;
+  subagentBackground: string;
+  subagentBackgroundTip: string;
+  subagentDetached: string;
+  subagentDetachedTip: string;
+  subagentDetachedNote: string;
+  subagentFallbackSettled: string;
+  subagentStatsUnavailable: string;
   subagentTask: string;
   subagentProcess: string;
   subagentResult: string;
@@ -455,6 +463,26 @@ export interface MobileTranslations {
   settingEffectSubagents: string;
   subagentInheritUsesRole: string;
   subagentFollowMain: string;
+  engineBuiltinAgentsTitle: string;
+  engineBuiltinAgentsReadonly: string;
+  engineBuiltinAgentInherit: string;
+  engineBuiltinAgentAliasCap: string;
+  engineBuiltinAgentsHint: string;
+  /** 引擎内置代理的引擎侧开关行（{env} = 台账里的环境变量名，值只做选择）。 */
+  engineBuiltinAgentEscapeToggle: string;
+  /** 同名接管勾选行（{agent} = 引擎原生 agent 名，{role} = 来源角色显示名）。 */
+  engineBuiltinAgentTakeoverToggle: string;
+  subagentEvidenceAck: string;
+  subagentEvidenceAssumed: string;
+  /** 接管代价常驻提示（引擎只读护栏 / CLAUDE.md 隔离不再生效）。 */
+  engineBuiltinAgentTakeoverHint: string;
+  /** 来源角色不存在时（{role}）—— 勾选行禁用 + 引导去下方恢复出厂模板。 */
+  engineBuiltinAgentTakeoverNeedsRole: string;
+  /** 角色行上的「已被某条启用的接管消费」标记（{agent} = 引擎原生 agent 名）。 */
+  subagentRoleTakenOver: string;
+  subagentModelDriftTip: string;
+  subagentModelConfiguredTip: string;
+  subagentModelInheritedTip: string;
   back: string;
   notiTaskComplete: string;
   notiQuestion: string;

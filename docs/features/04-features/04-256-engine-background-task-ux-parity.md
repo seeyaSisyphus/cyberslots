@@ -61,7 +61,7 @@
 | 3 | `Composer` 占位「后台任务运行中（可继续输入）」 | `SessionPage` 占位链（`runtime.bg`） |
 | 4 | — | 后连可见：`session.digests` 随行返回 `bg`（缓存命中/未命中**两条路径统一 overlay**）+ `background.status` 到达时 `markUpdated` |
 | 5 | 公告跟随桌面语言 | 公告按**手机本地 locale** 渲染（notice 结构化） |
-| 6 | 卡级 `content.background` 无视觉（仅生命周期门控） | **卡头微标签**（本轮新增，两端同构） |
+| 6 | 卡级 `content.background` 无视觉（仅生命周期门控）→ **2026-09-22 起桌面同样补上执行态微标（见第七节）** | **卡头微标签**（两端同构） |
 
 > 已知结构差异：桌面侧栏状态位是"同槽互斥"（bg 盖过未读），手机端未读点是**独立槽位** →
 > 裁定**并存不压制**（两者可同时为真），写入契约避免日后被当成不一致。
@@ -151,3 +151,33 @@
 - 台账逐出 `settled` 条目后，该 part 的重复快照仍可能把卡复位回派发态（需同时有 33+ 个后台任务且老 part 重推）；
 - KAP `resync_required`（durable 缓冲溢出）丢帧不收敛子代理卡：epoch 变化不能证明子代理已死，故意只在"订阅重试耗尽"收卡（误收比漏收更糟）；
 - 未 `settled` 的重复快照仍会重订阅子会话（存量行为）。
+## 七、2026-09-22 追加：卡面执行态三态（运行中 / 已派发不跟踪 / 结束无标）
+
+### 7.1 用户裁定与判据
+
+用户裁定三态并明确边界：**跑着才有标**（金色「后台 · 运行中」）、**引擎不提供终态事件时换中性词面**（「已派发 · 不再跟踪」）、**结束一律清标不留痕**，且**不给卡加「停止后台任务」按钮**；同时要求「拿不到的就直说」。判据为**功能设计遗漏（收口）**：第五节 D1.6 把桌面那侧记成「卡级 `content.background` 无视觉（仅生命周期门控）」，但各引擎终态翻回口径并不一致（claude / KAP / opencode 终态显式 `background:false`；codex 收卡帧不带该键、omp fan-out 终态帧仍带 `true`）—— 桌面一旦补上微标，「完成后是否留标」就随引擎分叉，且同一词面只换颜色会被读成「还在跑」。
+
+### 7.2 落地
+
+| 层 | 文件 | 要点 |
+|---|---|---|
+| 判据（唯一实现） | `src/shared/taskExecBadge.ts` | `taskExecBadge(view, phase)` → `bg-running` / `bg-detached` / `none`；`phase !== 'running'` 直接 none（**结束清标是硬条件**），等待卡（`bgWait` / 远端 `wait`）优先排除；桌面与手机经 `@shared` 别名共用同一份源码 |
+| 字段与投影 | `src/shared/types.ts`、`src/main/remote/settingsProjection.ts`、`src/shared/remote.ts`、`mobile/src/rpc/protocol.ts` | 新增 `bgTracking: 'live' \| 'detached'`（缺省 live）与 `bgFallbackSettled`（兜底收尾标），两者都同帧透传到手机端 |
+| 生产者 | `src/main/engine/antigravity/AntigravityAdapter.ts` | headless `invoke_subagent` 派发帧打 `bgTracking:'detached'`（协议面无逐子任务终态事件、结果由主代理转述），**刻意不打 `background`**（打了会被 `turn.ended` 豁免、永远转圈） |
+| 生产者 | `src/main/engine/claude/ClaudeAdapter.ts` | 「CLI 自动后台化」的命令卡（入参无 `run_in_background`、引擎自陈 `task_started.is_backgrounded`）补挂 `background:true`；通用收卡**显式翻回 `false`** |
+| 折叠层 | `src/shared/messageFold.ts` | `turn.ended` 兜底收敛 task 卡时写 `bgFallbackSettled`（**本应用推的结论、不是引擎事实**）；`mergeToolContent` 在任何后续引擎帧到达时擦除该标（**含只有 status、没有 content 的终态帧**） |
+| 词条 | 桌面 `src/renderer/src/i18n/domains/misc.ts` + 手机 `mobile/src/i18n/{types,zh,en}.ts` | `subagentBackground`（后台 · 运行中）、`subagentDetached`（已派发 · 不再跟踪）、`subagentDetachedNote`、`subagentFallbackSettled`、`subagentStatsUnavailable` |
+| 卡面 | `src/renderer/src/components/MessageItem.tsx` + `mobile/src/components/TurnParts.tsx` | 展开区常驻三类说明：无终态通道（不跟踪终态与内部过程）、回合结束兜底收尾（可能仍在引擎侧继续）、引擎未回报用量；三者都纳入 `hasDetail`（否则「只有说明」的卡展不开） |
+
+### 7.3 验证
+
+- 定点：`src/shared/taskExecBadge.test.ts` 8 例（运行 / 结束 / detached / 等待优先 / 取值顺序 / 文案键齐备）；双端任务卡用例（运行中亮标、结束清标、detached 中性标 + 常驻说明、兜底收尾说明、用量缺口说明及「已有用量」「派发回执」两条负例）；`src/shared/messageFold.test.ts`（写标 / background 卡不写 / 后续帧与非 content 终态帧都擦标）；`settingsProjection.test.ts`（两字段透传）；`AntigravityAdapter.subagentStep.test.ts`（detached 且不带 background）；`ClaudeAdapter.test.ts` 自动后台化 2 例（挂标 + 翻回；入参自带 `run_in_background` 的卡不重复挂）。
+- 门禁：`npm run typecheck`（node / web 含 hooks-guard·check-reuse·ui-guard / mobile）零错误；`npm run scope:check` 改动全在声明允许面内；`npx vitest run` **499 文件 / 4473 用例全绿**。
+
+### 7.4 记录在案的取舍（未做）
+
+- 不在卡上加「停止后台任务」：需要 `EngineAdapter` 具备 per-job cancel 能力（当前只有会话级 `cancel()`），属另一批。
+- 结束不留痕：**严禁同一词面只换颜色**；若要留痕须换词面（如「曾后台」）并做成设置项。
+- omp 单发 task / bash job 与 antigravity 的「派发即完成」形态**不打后台标**：协议面上这些卡的派发帧即终态（`receipt` 正名），硬打会得到永不消失的假标。
+- 未给「无终态通道」的引擎伪造任何完成事件；`bgFallbackSettled` 只描述「本应用不再跟踪」，不冒充引擎终态。
+

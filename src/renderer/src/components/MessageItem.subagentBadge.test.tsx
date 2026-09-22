@@ -13,7 +13,7 @@ import { describe, expect, it } from 'vitest';
 import MessageItem from './MessageItem';
 import type { UnifiedMessage } from '../../../shared/types';
 
-function taskMsg(agentType?: string, title = '审计代码'): UnifiedMessage {
+function taskMsg(agentType?: string, title = '审计代码', sub?: Record<string, unknown>, extra?: Record<string, unknown>, overrides?: Partial<UnifiedMessage>): UnifiedMessage {
   return {
     kind: 'tool_call',
     id: 'm-task-1',
@@ -24,7 +24,8 @@ function taskMsg(agentType?: string, title = '审计代码'): UnifiedMessage {
     toolKind: 'task',
     status: 'completed',
     createdAt: 1,
-    content: agentType === undefined ? { subagent: { model: 'haiku' } } : { subagent: { model: 'haiku', agentType } },
+    content: { subagent: { model: 'haiku', ...(agentType === undefined ? {} : { agentType }), ...(sub ?? {}) }, ...(extra ?? {}) },
+    ...(overrides ?? {}),
   } as UnifiedMessage;
 }
 
@@ -42,7 +43,7 @@ describe('桌面端任务卡类别徽标', () => {
   it('命中内置角色 → 🔍 + 显示名，与模型徽标并存', async () => {
     const host = await render(taskMsg('explore'));
     expect(host.textContent).toContain('🔍');
-    expect(host.textContent).toContain('explore');
+    expect(host.textContent).toContain('Explore'); // 引擎内置台账优先于别家同 slug 角色
     expect(host.textContent).toContain('haiku');
   });
 
@@ -64,5 +65,115 @@ describe('桌面端任务卡类别徽标', () => {
     const host = await render(taskMsg('explore', 'explore · 盘点 shared 层'));
     expect(host.textContent).toContain('explore · 盘点 shared 层');
     expect(host.textContent).not.toContain('🔍');
+  });
+});
+
+describe('桌面端任务卡模型徽标：来源诚实标记', () => {
+  it('引擎未下发任务书 → 展开区显示中性占位（不留白、不猜内容）', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', undefined, { taskPromptMissing: true }));
+    // 占位在展开区：卡片本身可展开（hasDetail 纳入该标记），先点头部再断言。
+    await act(async () => { host.querySelector('button')?.click(); });
+    expect(host.textContent).toContain('引擎未下发任务书'); // 桌面测试环境为 zh 词典
+  });
+
+  it('角色绑定推断（configured）→ 同样 ≈ 前缀（与继承推断同形不同因）', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'gpt-5.2-codex', modelSource: 'configured' }));
+    expect(host.textContent).toContain('≈ gpt-5.2-codex');
+    expect(host.textContent).not.toContain('⚠');
+  });
+
+
+  it('推断模型（引擎未回报实际值）→ ≈ 前缀 + 弱化色', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'deepseek-flash', modelSource: 'inherited' }));
+    expect(host.textContent).toContain('≈ deepseek-flash');
+  });
+
+  it('引擎自报模型 → 原样展示，绝不加推断标记', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'k3-256k[1M]', modelSource: 'engine' }));
+    expect(host.textContent).toContain('k3-256k[1M]');
+    expect(host.textContent).not.toContain('≈');
+  });
+
+  it('漂移对账（配置值被改写）→ ⚠ 配置 → 实际 + 提示，绝不与正常值同形', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'other-model', configured: 'haiku', drift: true }));
+    expect(host.textContent).toContain('⚠ haiku → other-model');
+    expect(host.textContent).not.toContain('≈');
+  });
+
+  it('有 configured 但未漂移 → 不加警示（对账字段本身不制造噪声）', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'mapped-haiku', configured: 'haiku', drift: false }));
+    expect(host.textContent).toContain('mapped-haiku');
+    expect(host.textContent).not.toContain('⚠');
+  });
+
+  it('多模型链（modelsUsed）优先，且不套推断标记（引擎已给出实测链路）', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'deepseek-flash', modelsUsed: ['a', 'b'], modelSource: 'inherited' }));
+    expect(host.textContent).toContain('a→b');
+    expect(host.textContent).not.toContain('≈');
+  });
+});
+describe('桌面端任务卡执行态微标（运行中 / 已派发不跟踪 / 结束无标）', () => {
+  it('后台子代理运行中 → 金色「后台 · 运行中」微标', async () => {
+    const host = await render(taskMsg(undefined, '扫描任务', undefined, { background: true }, { status: 'in_progress' }));
+    const badge = host.querySelector('[data-badge="subagent-bg"]');
+    expect(badge?.getAttribute('data-badge-kind')).toBe('bg-running');
+    expect(badge?.textContent).toContain('后台');
+    expect(badge?.className).toContain('bg-accent/10');
+  });
+
+  it('后台子代理结束后 → 清标不留痕（同一张卡不留灰标）', async () => {
+    const host = await render(taskMsg(undefined, '扫描任务', undefined, { background: true }, { status: 'completed' }));
+    expect(host.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    expect(host.textContent).not.toContain('后台');
+  });
+
+  it('无终态通道（bgTracking=detached）运行中 → 中性「已派发 · 不再跟踪」微标', async () => {
+    const host = await render(taskMsg(undefined, '调研方案', undefined, { bgTracking: 'detached', receipt: true }, { status: 'in_progress' }));
+    const badge = host.querySelector('[data-badge="subagent-bg"]');
+    expect(badge?.getAttribute('data-badge-kind')).toBe('bg-detached');
+    expect(badge?.textContent).toContain('不再跟踪');
+    expect(badge?.className).toContain('bg-bg-hover');
+  });
+
+  it('无终态通道的卡结束后 → 同样清标（终态与运行态绝不共用词面）', async () => {
+    const host = await render(taskMsg(undefined, '调研方案', undefined, { bgTracking: 'detached', receipt: true }, { status: 'completed' }));
+    expect(host.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+  });
+
+  it('无终态通道的卡终态 → 徽标清掉，展开区仍留常驻说明（不停在"已完成"的假象上）', async () => {
+    const host = await render(taskMsg(undefined, '调研方案', undefined, { bgTracking: 'detached', receipt: true }, { status: 'completed' }));
+    expect(host.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    await act(async () => { host.querySelector('button')?.click(); });
+    expect(host.textContent).toContain('引擎不提供该子代理的终态与内部过程');
+  });
+
+  it('回合结束兜底收敛的卡 → 展开区留一行"可能仍在跑"的说明（"已完成"不得被读成引擎确认）', async () => {
+    const host = await render(taskMsg(undefined, '调研方案', undefined, { bgFallbackSettled: true }, { status: 'completed' }));
+    await act(async () => { host.querySelector('button')?.click(); });
+    expect(host.textContent).toContain('已按回合结束兜底收尾');
+  });
+
+  it('引擎未回报用量的终态子代理卡 → 展开区一行中性说明（不留空白）', async () => {
+    const host = await render(taskMsg(undefined, '审计代码', { model: 'haiku' }, undefined, { status: 'completed' }));
+    await act(async () => { host.querySelector('button')?.click(); });
+    expect(host.textContent).toContain('引擎未回报该子代理的用量');
+  });
+
+  it('已回报用量 / 派发回执卡 → 不挂该说明（不制造噪声）', async () => {
+    const withStats = await render(taskMsg(undefined, '审计代码', { model: 'haiku', stats: { totalTokens: 100 } }, undefined, { status: 'completed' }));
+    await act(async () => { withStats.querySelector('button')?.click(); });
+    expect(withStats.textContent).not.toContain('引擎未回报该子代理的用量');
+    const receipt = await render(taskMsg(undefined, '调研方案', { model: 'haiku' }, { receipt: true }, { status: 'completed' }));
+    expect(receipt.textContent).not.toContain('引擎未回报该子代理的用量');
+  });
+
+  it('前台同步子代理（无 background / 无 detached）→ 不渲染微标', async () => {
+    const host = await render(taskMsg(undefined, '同步任务', undefined, undefined, { status: 'in_progress' }));
+    expect(host.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+  });
+
+  it('等待卡（bgWait）即便带 background 也不渲染子代理微标（仅沙漏）', async () => {
+    const host = await render(taskMsg(undefined, '等待长任务', undefined, { background: true, bgWait: true }, { status: 'in_progress' }));
+    expect(host.querySelector('[data-badge="subagent-bg"]')).toBeNull();
   });
 });

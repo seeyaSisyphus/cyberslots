@@ -481,6 +481,9 @@ export interface SubagentApplyStatus {
   /** 共享 server 引擎「写不进对方进程」（kimi 复用了用户自跑的 web 实例）：pending
    *  已清零但并未应用 —— 据此改提示，且绝不提示「已生效」。 */
   degraded?: boolean;
+  /** 最近一次下发的证据档（主进程 SSOT）：ack = 引擎回执 / assumed = 未回执或被拒。
+   *  与 pending/degraded 正交 —— pending=0 也可能带 evidence（只记「最近一次」）。 */
+  evidence?: 'ack' | 'assumed';
 }
 
 /** 子代理过程流条目（桌面 SubagentTranscriptEntry 同构投影，字段已按远端上限截断）。 */
@@ -502,10 +505,21 @@ export interface RemoteTaskCardView {
   /** 原始派发任务，与回执/结果分开保留。 */
   taskPrompt?: string;
   taskPromptTruncated?: boolean;
+  /** 引擎未下发任务书（中性占位；与 taskPrompt 互斥）。 */
+  taskPromptMissing?: boolean;
   /** omp headless 子代理强制免审批标（原样透传）。 */
   autoApproved?: boolean;
   /** 派发回执标记（原样透传）：detail 为派发 ack 而非执行结果，标签正名。 */
   receipt?: boolean;
+  /** 后台子代理标记（与 ToolCallContent.background 同源）：
+   *  跨回合在引擎侧后台运行，真终态由引擎后续事件驱动。 */
+  background?: boolean;
+  /** 跟踪能力（源 ToolCallContent.bgTracking）：detached = 引擎无逐任务终态事件，
+   *  手机端据此渲染中性「已派发 · 不再跟踪」微标（与桌面同判据，见 @shared/taskExecBadge）。 */
+  bgTracking?: 'live' | 'detached';
+  /** 兜底收尾标记（源 ToolCallContent.bgFallbackSettled）：回合结束兜底收敛，
+   *  手机端据此渲染「可能仍在引擎侧继续」的中性说明（后续引擎帧到达即由折叠层擦除）。 */
+  bgFallbackSettled?: boolean;
   /** 后台任务等待卡标记（原样透传，源 UnifiedMessage.content.bgWait）：卡头图标
    *  用沙漏而非子代理星环 —— 这张卡是引擎「等后台任务」工具调用，不是子代理。 */
   wait?: boolean;
@@ -514,7 +528,14 @@ export interface RemoteTaskCardView {
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
+    /** 模型来源：engine = 引擎自报（权威，claude 的 resolvedModel / codex spawn item 的 model）；
+     *  inherited = 引擎未报，按引擎语义（子代理继承主模型）推断 —— 卡面必须以 ≈ 与权威值区分
+     *  渲染，不得伪装成实测值（与桌面 ToolCallContent.subagent.modelSource 同形同口径）。 */
+    modelSource?: 'engine' | 'inherited' | 'configured';
     modelsUsed?: string[];
+    /** 本应用为该角色配置的模型 + 是否发生漂移（与桌面 ToolCallContent.subagent 同源）。 */
+    configured?: string;
+    drift?: boolean;
     /** 子代理类别（各引擎派发入参的类别名，卡头徽标数据源）。 */
     agentType?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
@@ -1120,8 +1141,12 @@ export type RemoteEngineSettingsCatalog = Partial<
     {
       models: RemoteEngineModelOption[];
       /** 未选具体模型时的引擎级兜底思考档位（codex/omp/claude 有；
-       *  空数组 = 必须先选模型，与桌面同口径）。旧版桌面可能不下发该字段。 */
+       *  空数组 = 必须先选模型，kimi/opencode/dsh 同桌面口径）。 */
       defaultEfforts?: string[];
+      /** 别名槽位 → 展示名（claude：ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME 或实际模型 id）。
+       *  用途：内置代理文案「固定 opus 槽位 → {actual}」两端同口径显示真实模型名，
+       *  与桌面 claudeModelLabels 同源同值（同一个 readClaudeAliasModelMap）。 */
+      modelLabels?: Record<string, string>;
     }
   >
 >;
@@ -1178,6 +1203,12 @@ export interface PublicSettings {
   /** 子代理角色表（每引擎；与桌面 settings.subagentRoles 同源同形）。 */
   subagentRoles?: Partial<Record<EngineId, SubagentRole[]>>;
   kimiSubagentModel?: { model: string; force: boolean };
+  /** 引擎内置代理的引擎侧开关集（键形如 `claude:Explore`）：手机端设置页据此渲染
+   *  勾选态并原样回传；空/缺省 = 不注入任何变量（与桌面 settings 同源同形）。 */
+  builtinAgentSwitches?: string[];
+  /** 引擎内置代理的同名接管启用集（键形如 `claude:Explore`）：把来源角色的定义与模型顶到
+   *  引擎原生 agent 名上注册；空/缺省 = 不接管（与桌面 settings 同源同形）。 */
+  builtinAgentTakeovers?: string[];
   displayCurrency?: 'usd' | 'cny';
   cnyRate?: number;
   /** 手机端首选主题（dark | light | system）。 */

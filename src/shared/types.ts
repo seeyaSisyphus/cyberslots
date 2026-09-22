@@ -54,6 +54,9 @@ export interface SubagentApplyStatus {
   /** 共享 server 引擎「写不进对方进程」时（kimi 复用了用户自跑的 web 实例）：
    *  pending 已清零但**并未应用**，渲染层据此改提示、且绝不弹「已生效」。 */
   degraded?: boolean;
+  /** 最近一次下发的证据档（ack = 引擎回执 / assumed = 未回执或被拒，只算已投递）：
+   *  两端据此区分「确认生效」与「按投递处理」，绝不把投递当生效。 */
+  evidence?: 'ack' | 'assumed';
 }
 
 /** 子代理过程流的一段（子代理自己的「对话」，展开后按主对话同款管线渲染）。
@@ -371,7 +374,18 @@ export interface ToolCallContent {
   /** 子代理实际模型与执行统计（claude Task/Agent、kimi KAP、codex）。 */
   subagent?: {
     model?: string;
+    /** 模型来源：engine = 引擎自报（权威，claude 的 resolvedModel / codex spawn item 的 model）；
+     *  inherited = 引擎未报，按引擎语义（子代理继承主模型）推断；
+     *  configured = 引擎未报，但该子代理**绑定了角色**且本应用为该角色配过模型 → 按角色配置推断
+     *  （codex 的 agents.<role> 角色模型；比「继承主模型」更准，但仍非实测）。
+     *  三者都必须与权威值区分渲染，不得伪装成实测值。 */
+    modelSource?: 'engine' | 'inherited' | 'configured';
     modelsUsed?: string[];
+    /** 本应用为该角色配置的模型（仅在本应用确实钉过模型时带）：与 model 同屏即为
+     *  「我配的 → 实际跑的」对账，配了却被改写时由 drift 标记。 */
+    configured?: string;
+    /** 配置值被引擎/网关改写（实际模型 ≠ 配置模型）：卡面以警示样式呈现并提示双方取值。 */
+    drift?: boolean;
     agentType?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
@@ -383,6 +397,17 @@ export interface ToolCallContent {
    *  驱动（omp 逐 agent 回执、claude task_notification、kimi KAP
    *  subagent.completed、codex 子线程 turn/completed）。 */
   background?: boolean;
+  /** 跟踪能力（跨引擎通用）：本应用**会不会**收到该子代理的终态事件。
+   *  缺省 = 'live'（凡打 background 的生产者都保证有后续终态事件，见上）；
+   *  'detached' = 引擎协议面没有逐任务终态事件（如 antigravity headless 的
+   *  invoke_subagent），本应用只能确认「已派发」—— 卡面据此渲染中性微标，
+   *  绝不让它看起来「会等到结果」。与 receipt 正交：receipt 说这段文字是什么，
+   *  本字段说这个任务能不能被跟踪。 */
+  bgTracking?: 'live' | 'detached';
+  /** 兜底收尾标记（跨引擎通用，**不是引擎事实**）：回合结束时本应用按「回合结束」把
+   *  这张卡收敛成完成（引擎自始至终没给终态），卡面据此如实说明「可能仍在引擎侧继续」。
+   *  仅由 @shared/messageFold 的 turn.ended 兜底支路写入；任何后续引擎帧到达即擦除。 */
+  bgFallbackSettled?: boolean;
   /** 派发回执标记（跨引擎通用）：卡上 text 是后台派发的回执而非执行结果
    *  （后台 Agent/task 调用立即返回的 ack），UI 以「派发回执」标签正名。
    *  仅打此标不打 background 的情形 = 引擎无后续终态事件，「派发即完成」
@@ -402,6 +427,9 @@ export interface ToolCallContent {
    *  经 `@shared/subagentTranscript` 的 `captureTaskPrompt` 统一捕获 ——
    *  非字面字符串（结构化对象）或空串一律不产出该字段。 */
   taskPrompt?: string;
+  /** 引擎**未下发**任务书时的显式中性占位（只在收卡时仍为空才置位，与 taskPrompt 互斥）：
+   *  卡面渲染「引擎未下发任务书」，避免空白被误读成界面丢了内容。 */
+  taskPromptMissing?: boolean;
   /** 任务书因超长被 `captureTaskPrompt` 截断（truncateMiddle 头 + … + 尾）。
    *  显式布尔随任务书一起给出，消费端据此提示「已截断」，绝不靠正文里的
    *  省略号反推。 */
@@ -1556,7 +1584,13 @@ export interface EngineEventEnvelope {
  *  unknown-event = 引擎发来不认识的事件/通知（可能是新增能力）；
  *  rejected-method = 我方调用被引擎拒绝（Method not found 等，可能被砍）；
  *  parse-error = 协议流里解析失败的报文（格式漂移信号）。 */
-export type CompatAuditKind = 'unknown-event' | 'rejected-method' | 'parse-error';
+export type CompatAuditKind =
+  | 'unknown-event'
+  | 'rejected-method'
+  | 'parse-error'
+  /** 子代理实际模型 ≠ 本应用配置的模型（配置值被引擎/网关改写）。
+   *  只对**本应用钉过模型的角色**判（引擎内置代理的固定槽位属引擎语义，不算漂移）。 */
+  | 'model-drift';
 
 /** 同一指纹（kind + detail）的聚合条目 — 原始报文样本落磘 JSONL，
  *  内存只留计数，防高频未知事件刷爆。 */
@@ -2408,6 +2442,14 @@ export interface AppSettings {
   subagentRoles: Partial<Record<EngineId, SubagentRole[]>>;
   /** kimi KAP 统一子代理模型（全局作用域；model='inherit' = 未启用）。 */
   kimiSubagentModel?: { model: string; force: boolean };
+  /** 引擎内置代理的「引擎侧开关」启用集（键形如 `claude:Explore`，见
+   *  `ENGINE_BUILTIN_AGENTS[*].escapeEnv`）：进程级 env 注入，只影响本应用启动的
+   *  引擎进程，永不改写用户配置；空/缺省 = 一切照引擎原样。 */
+  builtinAgentSwitches?: string[];
+  /** 引擎内置代理的「同名接管」启用集（键形如 `claude:Explore`）：把来源角色的
+   *  定义与模型顶到引擎原生 agent 名上注册（见 `ENGINE_BUILTIN_AGENTS[*].takeover`）。
+   *  默认关闭；接管后引擎原护栏/隔离不再生效，代价在设置页逐条明示。 */
+  builtinAgentTakeovers?: string[];
 
   /** MCP 服务器注册表（统一扩展管理 SSOT）：buildAdapter 每会话投影注入，
    *  注册表变更对进行中会话不生效（UI 明示「新会话生效」，不做热重载）；

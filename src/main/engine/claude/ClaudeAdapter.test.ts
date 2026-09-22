@@ -2091,6 +2091,53 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
   const notification = (toolUseId: string, status: string, summary?: string) =>
     line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: toolUseId, status, ...(summary ? { summary } : {}) });
 
+  it('CLI 自动后台化（入参无 run_in_background）：task_started 即挂 in background 标，通用收卡显式翻回', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 入参没有 run_in_background —— 是引擎自己决定把命令放进后台。
+    as.handleLine(bashUse('bg-auto', { command: 'sleep 600' }));
+    as.handleLine(
+      line({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 't-auto',
+        tool_use_id: 'bg-auto',
+        task_type: 'local_bash',
+        is_backgrounded: true,
+      }),
+    );
+    const marked = upserts(events).filter((e) => e.toolCallId === 'bg-auto').at(-1)!;
+    expect(marked.content?.background).toBe(true);
+
+    // 完成时才回来的真 tool_result 走通用收卡 → 标必须翻回（否则徽标永远滞留）。
+    as.handleLine(
+      line({
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'bg-auto', content: 'done' }] },
+      }),
+    );
+    const closed = upserts(events).filter((e) => e.toolCallId === 'bg-auto').at(-1)!;
+    expect(closed.status).toBe('completed');
+    expect(closed.content?.background).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('入参带 run_in_background 的卡不走自动后台化支路（标记归派发回执支路，不重复挂）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(bashUse('bg-sniffed', { command: 'sleep 600', run_in_background: true }));
+    as.handleLine(
+      line({
+        type: 'system',
+        subtype: 'task_started',
+        task_id: 't-1',
+        tool_use_id: 'bg-sniffed',
+        task_type: 'local_bash',
+        is_backgrounded: true,
+      }),
+    );
+    expect(upserts(events).some((e) => e.toolCallId === 'bg-sniffed' && e.content?.background === true)).toBe(false);
+    await adapter.dispose();
+  });
+
   it('派发回执不收敛卡片（保持 in_progress），真终态由 task_notification 收卡', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleLine(bashUse('bg-1', { command: 'npx vitest run', description: '跑全量测试', run_in_background: true }));

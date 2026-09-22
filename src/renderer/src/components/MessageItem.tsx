@@ -14,6 +14,7 @@ import { orbitStarPath } from '@shared/starGlyphs';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
+import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
@@ -429,7 +430,7 @@ function AttachmentFileChip({ path }: { path: string }): JSX.Element {
 
 /** 用户消息附件区：仅图片缩略图（点击灯箱预览）。文件引用已由
  *  UserBubble 内的 renderUserTextWithChips 行内渲染，不再独立显示。 */
-function UserAttachments({ attachments }: { attachments: string[] }): JSX.Element | null {
+function UserAttachments({ attachments, hasBottomMargin = false }: { attachments: string[]; hasBottomMargin?: boolean }): JSX.Element | null {
   // 受控画廊索引（null = 关闭）+ 已就绪 data URL 表（缩略图异步读盘回填，未就绪槽位在灯箱内显占位）。
   const [zoom, setZoom] = useState<number | null>(null);
   const [srcs, setSrcs] = useState<Record<string, string>>({});
@@ -446,7 +447,7 @@ function UserAttachments({ attachments }: { attachments: string[] }): JSX.Elemen
   const images = attachments.filter((p) => ATTACHMENT_IMAGE_RE.test(p));
   if (!images.length) return null;
   return (
-    <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+    <div className={`flex flex-wrap items-center gap-1.5${hasBottomMargin ? ' mb-2' : ''}`}>
       {images.map((path, i) => (
         <AttachmentThumb
           key={path}
@@ -633,7 +634,7 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
         ? t('dbgMixed')
         : t('dbgStorage');
   return (
-    <div className="mb-2 rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm">
+    <div className="rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm">
       <div className="flex items-center gap-2 text-[12.5px] font-semibold text-ink">
         <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-line bg-bg-input text-ink-soft">{icon}</span>
         <span>{t('dbgMagicTitle', { kind: kindLabel, n: card.n })}</span>
@@ -643,7 +644,7 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
       {card.summary && card.summary.length > 0 && (
         <div className="mt-1.5 space-y-0.5 border-t border-line pt-1.5">
           {card.summary.map((line, i) => (
-            <Tip content={line} side="bottom"><div key={i} className="truncate font-mono text-[11px] text-ink-soft">{line}</div></Tip>
+            <Tip key={i} content={line} side="bottom"><div className="truncate font-mono text-[11px] text-ink-soft">{line}</div></Tip>
           ))}
         </div>
       )}
@@ -661,7 +662,7 @@ function WebDebugMagicCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'user
 
 /** 浏览器批注魔法贴：从「发送到对话」进入输入框的批注引用，在对话区显示为摘要卡。
  *  整卡可点 → 打开 SelectionViewerModal 查看指令全文、元素截图与定位信息。 */
-function AnnotationSelectionCard({ sel, onOpen }: { sel: Extract<ChatSelection, { kind: 'annotation' }>; onOpen?: (sel: ChatSelection) => void }): JSX.Element {
+function AnnotationSelectionCard({ sel, hasBottomMargin = false, onOpen }: { sel: Extract<ChatSelection, { kind: 'annotation' }>; hasBottomMargin?: boolean; onOpen?: (sel: ChatSelection) => void }): JSX.Element {
   const t = useT();
   return (
     <div
@@ -669,7 +670,7 @@ function AnnotationSelectionCard({ sel, onOpen }: { sel: Extract<ChatSelection, 
       tabIndex={onOpen ? 0 : undefined}
       onClick={onOpen ? () => onOpen(sel) : undefined}
       onKeyDown={onOpen ? (e) => { if (e.key === 'Enter') onOpen(sel); } : undefined}
-      className={`mb-2 flex items-start gap-2 rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm${onOpen ? ' cursor-pointer transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.99]' : ''}`}
+      className={`${hasBottomMargin ? 'mb-2 ' : ''}flex items-start gap-2 rounded-2xl border border-line bg-bg-panel px-3 py-2.5 text-left shadow-sm${onOpen ? ' cursor-pointer transition hover:border-accent/40 hover:bg-bg-hover active:scale-[0.99]' : ''}`}
     >
       <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-line bg-bg-input text-[13px] leading-none">🔖</span>
       <div className="min-w-0 flex-1">
@@ -762,18 +763,34 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       void copyRich({ text: msg.text });
     });
   };
+  // 提问气泡内各卡片及附件与后方内容的间距判定，保证末位卡片上下边缘距气泡边缘 padding 严格对称。
+  const annSelections = (msg.selections ?? []).filter(isAnnotationSelection);
+  const hasFollowingContent = !!msg.webDebugCard || (!msg.webDebugCard && !!msg.text.trim());
+  const hasContentAfterAttachments = annSelections.length > 0 || hasFollowingContent;
+  // 纯实体卡片（控制台/网络/存储调试卡，或无后置正文与附件的纯批注卡）：
+  // 四周统一采用 p-2.5（10px 等宽环带），消除普通文字气泡 px-4 py-2.5 带来的左右 16px / 上下 10px 间距失衡，
+  // 确保卡片四周（上、下、左、右）距气泡外壳 padding 绝对四向等距对称。
+  const isPureCardBubble = !!msg.webDebugCard || (annSelections.length > 0 && !msg.text.trim() && !msg.attachments?.length);
+  const bubblePaddingClass = isPureCardBubble ? 'p-2.5' : 'px-4 py-2.5';
 
   return (
     <div className="group/user flex flex-col items-end">
       <div className="max-w-[80%]">
         {/* bg-hover 而非 bg-active：气泡文字与底色对比高一档；探针证实二者同为
             LCD 渲染路径，用户实拍「气泡提问不清晰」是对比度问题而非文字栅格化模糊。 */}
-        <div className="whitespace-pre-wrap rounded-sheet bg-bg-hover px-4 py-2.5 text-body [overflow-wrap:anywhere]">
+        <div className={`whitespace-pre-wrap rounded-sheet bg-bg-hover ${bubblePaddingClass} text-body [overflow-wrap:anywhere]`}>
           {/* 图片附件 — 与输入框保持一致：图片在文本上方 */}
-          {msg.attachments && msg.attachments.length > 0 && <UserAttachments attachments={msg.attachments} />}
+          {msg.attachments && msg.attachments.length > 0 && (
+            <UserAttachments attachments={msg.attachments} hasBottomMargin={hasContentAfterAttachments} />
+          )}
           {/* 浏览器批注魔法贴：从批注卡「发送到对话」进入输入框的引用 */}
-          {msg.selections?.filter(isAnnotationSelection).map((sel) => (
-            <AnnotationSelectionCard key={sel.id} sel={sel as Extract<ChatSelection, { kind: 'annotation' }>} onOpen={setViewingSel} />
+          {annSelections.map((sel, idx) => (
+            <AnnotationSelectionCard
+              key={sel.id}
+              sel={sel as Extract<ChatSelection, { kind: 'annotation' }>}
+              hasBottomMargin={idx < annSelections.length - 1 || hasFollowingContent}
+              onOpen={setViewingSel}
+            />
           ))}
           {/* 调试数据魔法贴：摘要卡 + 折叠原文；普通提问仍走原正文渲染 */}
           {msg.webDebugCard && <WebDebugMagicCard msg={msg} />}
@@ -1634,11 +1651,26 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // （见 isTaskTool 的 `|| progress` 支路），但它不是子代理 —— 卡头换沙漏且
   // 不显子代理星环（源 content.bgWait）。
   const wait = c?.bgWait === true;
+  // 执行态微标（唯一判据在 @shared/taskExecBadge，与手机端共用同一份源码）：运行中才有标；
+  // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。
+  const execBadge = taskExecBadge({ background: c?.background, tracking: c?.bgTracking, wait }, active ? 'running' : 'settled');
   const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
+  // 推断模型（引擎未回报实际值，如 codex 未指定模型的 fork）：以 ≈ 前缀 + 提示
+  // 与权威值区分渲染 —— 绝不与引擎自报值同形（防「看着像实测」的静默误导）。
+  // 推断值有两种依据：inherited（按引擎语义跟随主模型）/ configured（按本应用为该角色配的模型）。
+  const inferredSource = !sub?.modelsUsed?.length && modelBadge ? sub?.modelSource : undefined;
+  const modelInferred = inferredSource === 'inherited' || inferredSource === 'configured';
+  // 「我配的 → 实际跑的」对账：配置值被引擎/网关改写时以警示样式同屏两个取值
+  //（诊断明细落兼容性审计；这里给的是用户在卡上第一眼要看到的结论）。
+  const modelDrift = !!modelBadge && !sub?.modelsUsed?.length && sub?.drift === true && !!sub?.configured;
   // 卡标题已带类别名（派发描述常以类别开头）时不再重复渲染类别徽标。
   const roleBadge = subagentRoleBadge(sub?.agentType, msg.title);
   const stats = sub?.stats;
-  const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length);
+  // 引擎没给用量（codex 走汇总池、omp 无子代理用量通道…）：终态卡展开区如实说明，不留空白
+  // 让人误以为界面丢了数据；派发回执卡不挂（它的用量本就不会有，回执标已正名）。
+  const statsMissing = !!sub && !c?.receipt && !active && !stats;
+  const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPromptMissing
+    || c?.bgTracking === 'detached' || c?.bgFallbackSettled || statsMissing);
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
       <button
@@ -1706,7 +1738,37 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         <span className="min-w-0 flex-1 truncate text-ui text-ink">{msg.title || t('subagentTask')}</span>
         {/* 类别徽标：子代理类型（Explore/Reviewer/…），无 agentType 的旧卡零变化。 */}
         {roleBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{roleBadge.icon} {roleBadge.label}</span>}
-        {modelBadge && <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{modelBadge}</span>}
+        {modelBadge &&
+          (modelDrift ? (
+            <Tip content={t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })}>
+              <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-warn">
+                ⚠ {sub?.configured} → {modelBadge}
+              </span>
+            </Tip>
+          ) : modelInferred ? (
+            <Tip content={t(inferredSource === 'configured' ? 'subagentModelConfiguredTip' : 'subagentModelInheritedTip')}>
+              <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-faint">≈ {modelBadge}</span>
+            </Tip>
+          ) : (
+            <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{modelBadge}</span>
+          ))}
+        {/* 执行态微标：运行中金色「后台 · 运行中」；无终态通道的卡灰色「已派发 · 不再跟踪」。
+            结束后两者都不渲染（清标不留痕），执行态与终态绝不共用同一词面只换颜色。 */}
+        {execBadge !== 'none' && (
+          <Tip content={t(TASK_EXEC_BADGE_KEYS[execBadge].tip)}>
+            <span
+              data-badge="subagent-bg"
+              data-badge-kind={execBadge}
+              className={`shrink-0 rounded px-1 font-mono text-[10px] transition ${
+                execBadge === 'bg-running'
+                  ? 'bg-accent/10 text-accent ring-1 ring-accent/25'
+                  : 'bg-bg-hover text-ink-soft'
+              }`}
+            >
+              {t(TASK_EXEC_BADGE_KEYS[execBadge].label)}
+            </span>
+          </Tip>
+        )}
         {msg.status === 'failed' ? (
           <span className="shrink-0 text-[11.5px] font-medium text-err">Failed</span>
         ) : msg.status === 'canceled' ? (
@@ -1749,6 +1811,22 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         </div>
       )}
       <Collapsible open={open && hasDetail}>
+        {/* 无终态通道的卡：终态后微标已清，只有这句常驻说明留下「本应用并不知道它何时结束」的事实。 */}
+        {c?.bgTracking === 'detached' && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
+        )}
+        {/* 兜底收尾（引擎自始至终没给终态，本应用按回合结束收敛）：如实说明，
+            「已完成」不能被读成引擎确认（真终态到达时该标已由折叠层擦除）。 */}
+        {c?.bgFallbackSettled && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+        )}
+        {statsMissing && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
+        )}
+        {/* 引擎未下发任务书：中性占位（不给内容、不猜）—— 避免展开后一片空白被误读成界面丢内容。 */}
+        {c?.taskPromptMissing && !c?.taskPrompt && (
+          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
+        )}
         {/* 「任务」段（仅没有派发任务书承载的旧卡需要）：排在最前 —— 它是这张卡的输入，
             不是结果。有任务书时由过程流首段呈现，不出此段。 */}
         {briefOnly && !briefInBubble && summary && (

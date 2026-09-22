@@ -184,14 +184,31 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
     // 与桌面（读捕获旗标）口径不一致（实测 5228 字的派发任务书就是这样）。
     taskPrompt: c?.taskPrompt ? truncateMiddle(c.taskPrompt, TASK_PROMPT_MAX) : undefined,
     taskPromptTruncated: c?.taskPrompt ? !!c.taskPromptTruncated || c.taskPrompt.length > TASK_PROMPT_MAX : undefined,
+    // 中性占位同帧透传（引擎确实没下发任务书时手机端也要如实说明，而不是留白）。
+    taskPromptMissing: c?.taskPrompt ? undefined : c?.taskPromptMissing || undefined,
+    // 本视图内三态标记一律 **truthy 透传**：显式 false 折成 undefined（消费端一律
+    // truthy / `=== true` 判定，两者等价）—— 没有必要区分「显式清除」与「从未设置」
+    // 的消费点；与下方消息级 `background`（原样保 false）口径不同但等价。
     autoApproved: c?.autoApproved || undefined,
     receipt: c?.receipt || undefined,
+    // 后台子代理同帧透传（手机端任务卡第二行据此渲染「后台」微胶囊）。
+    background: c?.background || undefined,
+    // 跟踪能力同帧透传（detached = 无终态通道；手机端渲染中性「已派发 · 不再跟踪」）。
+    bgTracking: c?.bgTracking,
+    // 兜底收尾标同帧透传（手机端据此渲染「可能仍在引擎侧继续」的中性说明）。
+    bgFallbackSettled: c?.bgFallbackSettled || undefined,
     wait: c?.bgWait || undefined,
     progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events, transcript } : undefined,
     subagent: sub
       ? {
           model: sub.model,
+          // 来源标必须与模型同帧透传：手机端靠它决定要不要加 ≈ 推断前缀
+          //（漏传 = 手机上把推断值当实测值渲染，正是本次要修的静默误导）。
+          modelSource: sub.modelSource,
           modelsUsed: sub.modelsUsed,
+          // 对账字段同帧透传：手机端据此渲染「配置值 → 实际值」的漂移警示。
+          configured: sub.configured,
+          drift: sub.drift,
           agentType: sub.agentType,
           stats: sub.stats,
         }
@@ -489,6 +506,11 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     // 其余字段（prompt/tools/description）随 patch 原样回传，不会丢。
     subagentRoles: s.subagentRoles ?? {},
     kimiSubagentModel: { model: s.kimiSubagentModel?.model ?? 'inherit', force: s.kimiSubagentModel?.force ?? false },
+    // 引擎内置代理开关（受控 env 注入集）原样投影：空/缺省不带键 = 手机端不显示勾选，
+    // 回传空集合即清空（sanitize 收敛为 undefined = 不注入）。
+    ...(s.builtinAgentSwitches?.length ? { builtinAgentSwitches: [...s.builtinAgentSwitches] } : {}),
+    // 同名接管集同样原样投影（空/缺省不带键 = 手机端不显示接管勾选）。
+    ...(s.builtinAgentTakeovers?.length ? { builtinAgentTakeovers: [...s.builtinAgentTakeovers] } : {}),
     displayCurrency: s.displayCurrency,
     cnyRate: s.cnyRate,
     mobileTheme: s.remote?.mobileTheme ?? 'dark',

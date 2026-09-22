@@ -543,7 +543,7 @@ export class AntigravityAdapter implements EngineAdapter {
         // 活动流，结果由主代理文本转述），该卡的「派发即终态」就是诚实表达 ——
         // UI 以「派发回执」正名，避免把卡上的任务书文本当「结果」读（也刻意不打
         // background：无终态事件驱动会让卡永远转圈）。
-        const content: ToolCallContent = { progress: { line: card.line }, receipt: true };
+        const content: ToolCallContent = { progress: { line: card.line }, receipt: true, bgTracking: 'detached' };
         if (card.task) content.text = card.task;
         this.emit({
           type: 'tool.upsert',

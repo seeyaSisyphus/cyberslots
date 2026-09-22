@@ -160,8 +160,15 @@ function mergeToolContent(
   prev: ToolCallContent | undefined,
   next: ToolCallContent | undefined,
   taskLike: boolean,
+  engineTerminal = false,
 ): ToolCallContent | undefined {
-  if (!next) return prev;
+  // 只有状态、没有 content 的终态帧同样是**引擎证据**：兜底收尾标（本应用推的结论）
+  // 必须作废，否则「未收到终态」会一直挂在已被引擎收卡的卡上。
+  if (!next) return engineTerminal && prev?.bgFallbackSettled ? { ...prev, bgFallbackSettled: undefined } : prev;
+  // 兜底收尾标是本应用推的结论，不是引擎事实：一旦有新的引擎帧到达（迟到的真终态、
+  // 产物回填、模型徽标…）即作废 —— 浅合并里只有显式 undefined 能擦掉 prev 的同名键，
+  // 否则「可能仍在跑」的说明会挂在已有真结果的卡上。
+  if (prev?.bgFallbackSettled) next = { ...next, bgFallbackSettled: undefined };
   if (next.taskPrompt === undefined && prev?.taskPrompt !== undefined) {
     next = { ...next, taskPrompt: prev.taskPrompt, taskPromptTruncated: prev.taskPromptTruncated };
   } else if (next.taskPrompt !== undefined) {
@@ -344,7 +351,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           toolKind: event.toolKind ?? prev.toolKind,
           toolName: event.toolName ?? prev.toolName,
           status: event.status ?? prev.status,
-          content: mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev)),
+          content: mergeToolContent(prev.content, event.content, isTaskLikeToolCall(prev), isTerminalToolStatus(event.status)),
           locations: event.locations ?? prev.locations,
           durationMs,
         };
@@ -537,7 +544,14 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           // 收敛会把仍在跑的卡误标 Done。
           if (m.content?.background) return m;
           if (isTaskLikeToolCall(m)) {
-            return { ...m, status: 'completed' as const, durationMs: elapsed };
+            // 兜底收尾必须**留痕**：这不是引擎给的终态。卡面据此渲染一行中性说明
+            //（"可能仍在引擎侧继续"）；真终态/迟到产物到达时由 mergeToolContent 擦掉。
+            return {
+              ...m,
+              status: 'completed' as const,
+              durationMs: elapsed,
+              content: { ...(m.content ?? {}), bgFallbackSettled: true },
+            };
           }
           return m;
         }

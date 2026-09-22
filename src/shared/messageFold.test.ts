@@ -198,6 +198,27 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(out[out.length - 1]).toMatchObject({ kind: 'turn_end', engine: 'claude', modelId: 'm' });
   });
 
+  it('turn.ended 兜底收敛留痕：task 卡带兜底标；background 卡不带；后续引擎帧擦掉该标', () => {
+    const content = (m: UnifiedMessage) => (m as Extract<UnifiedMessage, { kind: 'tool_call' }>).content;
+    const cards = [
+      tool('b', 1, 'c-task', 'in_progress', { toolName: 'task' }),
+      tool('c', 1, 'c-bg', 'in_progress', { content: { background: true } }),
+    ];
+    const out = fold(cards, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, aborted: false });
+    expect(out[0]).toMatchObject({ status: 'completed' });
+    // 兜底收尾不是引擎事实 → 留痕（卡面据此如实说明"可能仍在引擎侧继续"）
+    expect(content(out[0]!)?.bgFallbackSettled).toBe(true);
+    // background 卡被豁免收敛，没有"本应用推的结论"需要留痕
+    expect(content(out[1]!)?.bgFallbackSettled).toBeUndefined();
+    // 迟到的真产物/真终态到达 → 兜底标作废（浅合并里必须显式擦键）
+    const after = fold(out, { type: 'tool.upsert', turnId: 1, toolCallId: 'c-task', content: { text: '真产物', receipt: false } }, ctx);
+    expect(content(after[0]!)?.bgFallbackSettled).toBeUndefined();
+    expect(content(after[0]!)?.text).toBe('真产物');
+    // 只有 status、没有 content 的终态帧同样是引擎证据（同样是擦键路径）
+    const stamped = fold(out, { type: 'tool.upsert', turnId: 1, toolCallId: 'c-task', status: 'completed' }, ctx);
+    expect(content(stamped[0]!)?.bgFallbackSettled).toBeUndefined();
+  });
+
   it('turn.ended：未答授权/提问卡标取消；error/background 无 showStats 不产统计行', () => {
     let msgs = fold([], { type: 'permission.request', turnId: 1, requestId: 'p1', isQuestion: false, title: 't', options: [] }, ctx);
     msgs = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'error' }, ctx);

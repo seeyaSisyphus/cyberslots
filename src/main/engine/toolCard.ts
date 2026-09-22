@@ -61,10 +61,12 @@ export interface ToolCardContentInput {
   subagent?: ToolCallContent['subagent'];
   taskPrompt?: string;
   taskPromptTruncated?: boolean;
+  taskPromptMissing?: boolean;
   autoApproved?: boolean;
   background?: boolean;
   receipt?: boolean;
   bgWait?: boolean;
+  bgTracking?: 'live' | 'detached';
   images?: string[];
   workflow?: ToolCallContent['workflow'];
 }
@@ -95,10 +97,12 @@ export function buildToolContent(input: ToolCardContentInput): ToolCallContent |
   put('subagent', input.subagent);
   put('taskPrompt', input.taskPrompt);
   put('taskPromptTruncated', input.taskPromptTruncated);
+  put('taskPromptMissing', input.taskPromptMissing);
   put('autoApproved', input.autoApproved);
   put('background', input.background);
   put('receipt', input.receipt);
   put('bgWait', input.bgWait);
+  put('bgTracking', input.bgTracking);
   put('images', input.images);
   put('workflow', input.workflow);
 

@@ -66,6 +66,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX, truncateMiddle } from '@shared/subagentTranscript';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
+import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents } from '@shared/subagentPresets';
 import { shellCommandTitle } from '@shared/shellCommand';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { buildToolCard, buildToolContent } from '../toolCard';
@@ -78,7 +79,7 @@ import { killEngineTree } from '../killTree';
 import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
-import { claudeModelBaseId, claudeSpawnEnv, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
+import { claudeModelBaseId, claudeSpawnEnv, claudeSpawnEnvWithBuiltinSwitches, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 import { claudeModelWindows } from './modelWindows';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -166,6 +167,13 @@ export interface ClaudeAdapterOptions {
   /** Optional explicit path to claude CLI / cli.js (settings override). */
   /** 自定义子代理角色（合并会话覆盖后的最终态）。空 = 完全不下发 initialize。 */
   subagentRoles?: ResolvedSubagentDef[];
+  /** 引擎内置代理的引擎侧开关（settings.builtinAgentSwitches，形如 `claude:Explore`）：
+   *  spawn 时经受控 env 注入（见 builtinAgentEnvOverrides）；变更走与子代理角色同一套
+   *  「回合边界换进程」生效路径 —— 未启动的会话在 spawn 时读最新值。 */
+  builtinAgentSwitches?: string[];
+  /** 引擎内置代理的同名接管启用集（settings.builtinAgentTakeovers）：把来源角色的
+   *  定义与模型顶到引擎原生 agent 名上注册（见 ENGINE_BUILTIN_AGENTS[*].takeover）。 */
+  builtinAgentTakeovers?: string[];
 
   cliEntry?: string;
   /** 多根工作区的其余根目录 → --add-dir 放行（首个根是进程 cwd）。 */
@@ -219,6 +227,10 @@ interface PendingQuestionFlow {
 export class ClaudeAdapter implements EngineAdapter {
   private child: ChildProcessWithoutNullStreams | undefined;
   private subagentDefs: ResolvedSubagentDef[] = [];
+  /** 引擎内置代理开关（spawn 时注入受控 env；与子代理角色同指纹参与换进程判定）。 */
+  private builtinSwitches: string[] = [];
+  /** 引擎内置代理的同名接管启用集（initialize.agents 里改用原生 agent 名注册）。 */
+  private takeovers: string[] = [];
   private pendingAgentsKey: string | undefined;
   private appliedAgentsKey: string | undefined;
   /** 待确认的 agents initialize 请求 id；超时按 fire-and-forget 收敛。 */
@@ -458,7 +470,9 @@ export class ClaudeAdapter implements EngineAdapter {
     // 新会话我方预生成确定性 UUID 传 --session-id，使 engineSessionId 即使
     // 首回合未完成也可持久化/续接（scripts/probe-claude-features.mjs 实测采纳）。
       this.subagentDefs = opts.subagentRoles ?? [];
-      this.appliedAgentsKey = this.subagentDefs.length ? undefined : '';
+      this.builtinSwitches = [...(opts.builtinAgentSwitches ?? [])].sort();
+      this.takeovers = [...(opts.builtinAgentTakeovers ?? [])].sort();
+      this.appliedAgentsKey = this.subagentDefs.length || this.builtinSwitches.length ? undefined : '';
       // 全局 env 覆盖逐角色配置的冲突检测：settings.env 优先级高于进程 env，
       // 与 CLI 实际解析顺序一致。truthy 即生效，不在此处假设 'inherit' 例外。
       // 版本门：2.1.251 起该变量降级为「仅默认」（角色 model: 优先），不再构成
@@ -513,7 +527,9 @@ export class ClaudeAdapter implements EngineAdapter {
     const child = spawn(spec.command, spec.args, {
       cwd: this.opts.cwd,
       shell: spec.shell ?? false,
-      env: claudeSpawnEnv(spec),
+      // 内置代理开关最后合入（见 claudeSpawnEnvWithBuiltinSwitches）：只覆盖台账登记的
+      // 受控变量（用户自己配的同名变量在 settings.json 里仍由 CLI 后读、优先级更高）。
+      env: claudeSpawnEnvWithBuiltinSwitches(spec, this.builtinSwitches),
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true, // 防止 Windows 下闪出 cmd 控制台窗口
     }) as ChildProcessWithoutNullStreams;
@@ -962,7 +978,7 @@ export class ClaudeAdapter implements EngineAdapter {
   /** SessionManager 在设置/会话覆盖变更后调用：只记账，真正下发发生在
    *  下一个回合边界（或下一次 spawn）。defs 已是合并后的最终态。 */
   setSubagentModels(defs: ResolvedSubagentDef[]): void {
-    const next = subagentDefsKey(defs);
+    const next = this.agentsKey(defs);
     this.subagentDefs = defs;
     this.pendingAgentsKey = next;
     if (next === this.appliedAgentsKey) return;
@@ -978,23 +994,146 @@ export class ClaudeAdapter implements EngineAdapter {
     log.info('engine.claude', 'subagent models staged', { roles: defs.length, pending: next !== this.appliedAgentsKey });
   }
 
-  /** 当前 defs 指纹。 */
-  private agentsKey(defs: ResolvedSubagentDef[]): string {
-    return subagentDefsKey(defs);
+  /** 引擎内置代理开关的 env 指纹（只含台账登记的受控变量；空 = 不注入）。 */
+  private builtinEnvKey(): string {
+    const env = builtinAgentEnvOverrides('claude', this.builtinSwitches);
+    return Object.keys(env)
+      .sort()
+      .map((k) => k + '=' + env[k])
+      .join(',');
   }
 
-  /** 把最终 defs 转成 Claude initialize.agents 帧。model 'inherit' 省略。 */
+  /** 同名接管指纹（启用的原生 agent 名，排序后拼串；空 = 不接管）。 */
+  private builtinTakeoverKey(): string {
+    if (!this.takeovers.length) return '';
+    const native = engineBuiltinAgents('claude')
+      .filter((a) => a.takeover && this.takeovers.includes(builtinAgentSwitchKey('claude', a.id)))
+      .map((a) => a.id)
+      .sort();
+    return native.join(',');
+  }
+
+  /** 换进程指纹 = 子代理角色表 ⊕ 内置代理 env 开关 ⊕ 同名接管：任一变化都要重 spawn
+   *  （角色表经 initialize 帧、env 经进程环境、接管经 initialize 的原生名注册，
+   *  三者都只在 spawn 时生效）。
+   *  **零配置必须仍是空串**（ctor 的 appliedAgentsKey='' 与「无待生效」同义）——
+   *  给空表拼上后缀会让每个零配置会话在首条 prompt 上白换一次进程（实测回归）。 */
+  private agentsKey(defs: ResolvedSubagentDef[]): string {
+    const env = this.builtinEnvKey();
+    const takeover = this.builtinTakeoverKey();
+    const base = subagentDefsKey(defs);
+    const extra = [env ? 'env:' + env : '', takeover ? 'takeover:' + takeover : ''].filter(Boolean).join('|');
+    return extra ? base + '|' + extra : base;
+  }
+
+  /** 同名接管变更（把「深度探索」顶到原生 Explore 槽位）：只记账 + 广播待生效，
+   *  换进程与重新下发 initialize.agents 发生在下一条 prompt 的回合边界。 */
+  setBuiltinAgentTakeovers(keys: string[] | undefined): void {
+    const next = [...(keys ?? [])].sort();
+    if (next.join(',') === this.takeovers.join(',')) return;
+    this.takeovers = next;
+    const key = this.agentsKey(this.subagentDefs);
+    this.pendingAgentsKey = key;
+    this.emit({ type: 'subagents.update', applied: false, key });
+    log.info('engine.claude', 'builtin agent takeovers staged', { takeovers: this.builtinTakeoverKey() || '(none)' });
+  }
+
+  /** 引擎内置代理开关变更（如「让内置 Explore 跟随主模型」）：只记账 + 广播待生效，
+   *  真正换进程发生在下一条 prompt 的回合边界（同 setSubagentModels 语义）。 */
+  setBuiltinAgentSwitches(switches: string[] | undefined): void {
+    const next = [...(switches ?? [])].sort();
+    if (next.join(',') === this.builtinSwitches.join(',')) return;
+    this.builtinSwitches = next;
+    const key = this.agentsKey(this.subagentDefs);
+    this.pendingAgentsKey = key;
+    this.emit({ type: 'subagents.update', applied: false, key });
+    log.info('engine.claude', 'builtin agent switches staged', {
+      switches: next.join(',') || '(none)',
+      env: this.builtinEnvKey() || '(none)',
+    });
+  }
+
+  /** 子代理**实际模型**与「本应用配置的意图」对账（不一致只进兼容性审计，不打断会话）。
+   *  只对**本应用为该角色钉过模型**的卡判：引擎内置代理（Explore/Plan 等）不受本应用
+   *  管辖，其固定槽位（如 Explore 的 opus 槽）是引擎语义而不是漂移；`inherit` 同样不判
+   *  —— 跟随主模型本就随会话变化。指纹含角色与两侧模型，compatAudit 自带按指纹聚合。 */
+  private auditSubagentModelDrift(toolUseId: string, card: ClaudeSubagentCard): void {
+    if (!card.model || !card.agentType || card.driftCheckedFor === card.model) return;
+    const intent = this.subagentIntentModel(card.agentType);
+    if (!intent || intent === 'inherit') return;
+    card.driftCheckedFor = card.model;
+    card.configured = intent;
+    const expected = claudeModelBaseId(resolveClaudeActualModelId(intent));
+    const actual = claudeModelBaseId(card.model);
+    if (!expected || !actual || expected === actual) return;
+    card.drift = true;
+    const detail = `${card.agentType}: 配置 ${intent} → ${expected}，引擎回报 ${card.model}`;
+    log.warn('engine.claude', 'subagent model drift', { slug: card.agentType, intent, expected, actual: card.model });
+    compatAudit.record('claude', 'model-drift', detail, { slug: card.agentType, intent, expected, actual: card.model });
+    // 卡面同屏对账：不等收卡，立即补一张元数据帧（不带 status，不二次收敛卡片状态）。
+    const meta = this.subagentCardMeta(card);
+    if (!meta) return;
+    const frame = buildToolCard({ turnId: this.turnId, toolCallId: toolUseId, content: buildToolContent({ subagent: meta }) });
+    if (frame) this.emit(frame);
+  }
+
+  /** 单条角色定义 → initialize.agents 的 agent 对象（model 'inherit' 省略）。 */
+  private agentDefinition(def: ResolvedSubagentDef): Record<string, unknown> {
+    const agent: Record<string, unknown> = { description: def.description, prompt: def.prompt ?? '' };
+    const model = def.model && def.model !== 'inherit'
+      ? (def.model === 'custom' ? resolveClaudeCustomModelId() : def.model)
+      : undefined;
+    if (model) agent.model = model;
+    if (def.tools?.length) agent.tools = def.tools;
+    return agent;
+  }
+
+  /** 启用的同名接管 → 原生 agent 名 ↦ 来源角色定义。
+   *  来源角色缺失时**不接管**（宁可不生效，也不凭空造定义）；这一情形在设置页有明确
+   *  提示（接管开关依赖「深度探索」角色存在），并在日志留痕便于排查。 */
+  private takeoverBindings(): Map<string, ResolvedSubagentDef> {
+    const out = new Map<string, ResolvedSubagentDef>();
+    if (!this.takeovers.length) return out;
+    for (const agent of engineBuiltinAgents('claude')) {
+      const src = agent.takeover?.appRoleSlug;
+      if (!src || !this.takeovers.includes(builtinAgentSwitchKey('claude', agent.id))) continue;
+      const def = this.subagentDefs.find((d) => d.slug === src);
+      if (!def) {
+        log.warn('engine.claude', 'builtin agent takeover skipped: source role missing', { agent: agent.id, role: src });
+        continue;
+      }
+      out.set(agent.id, def);
+    }
+    return out;
+  }
+
+  /** 该 agentType 对应的「本应用配置的模型」：先按角色 slug 直查；同名接管下任务卡的
+   *  agentType 是**引擎原生名**（Explore），此时意图来自被接管的来源角色 —— 这条映射
+   *  让接管具备自证能力：接管没生效（被策略压过等）时照样会被对账标出。 */
+  private subagentIntentModel(agentType: string): string | undefined {
+    const direct = this.subagentDefs.find((d) => d.slug === agentType)?.model;
+    if (direct) return direct;
+    const agent = engineBuiltinAgent('claude', agentType);
+    const takeover = agent?.takeover;
+    if (!agent || !takeover || !this.takeovers.includes(builtinAgentSwitchKey('claude', agent.id))) return undefined;
+    return this.subagentDefs.find((d) => d.slug === takeover.appRoleSlug)?.model;
+  }
+
+  /** 把最终 defs 转成 Claude initialize.agents 帧（model 'inherit' 省略）。
+   *
+   *  **同名接管**：CLI 的 agent 注册表按名覆盖，且内置解析分支只对 source==='built-in'
+   *  生效 —— 同名注册后内置 Explore 的 opus cap 失效、实际跑我们给的 model
+   *  （真机实测 2.1.274）。被接管的来源角色**不再另注册近名 slug**，避免
+   *  Explore/explorer 两套并存让模型随机二选一。 */
   private buildAgentsPayload(): Record<string, Record<string, unknown>> {
     const agents: Record<string, Record<string, unknown>> = {};
+    const takenOver = this.takeoverBindings();
+    const superseded = new Set([...takenOver.values()].map((d) => d.slug));
     for (const def of this.subagentDefs) {
-      const agent: Record<string, unknown> = { description: def.description, prompt: def.prompt ?? '' };
-      const model = def.model && def.model !== 'inherit'
-        ? (def.model === 'custom' ? resolveClaudeCustomModelId() : def.model)
-        : undefined;
-      if (model) agent.model = model;
-      if (def.tools?.length) agent.tools = def.tools;
-      agents[def.slug] = agent;
+      if (superseded.has(def.slug)) continue;
+      agents[def.slug] = this.agentDefinition(def);
     }
+    for (const [nativeId, def] of takenOver) agents[nativeId] = this.agentDefinition(def);
     return agents;
   }
 
@@ -1614,6 +1753,24 @@ export class ClaudeAdapter implements EngineAdapter {
       // 真·后台任务登记：引擎自陈的 is_backgrounded（前台工具调用恒 false —— 见
       // bgTaskToolUses 字段注释）。只有登记过的 id 的 task_notification 才动账本。
       if (toolUseId && ev.is_backgrounded === true) this.bgTaskToolUses.add(toolUseId);
+      // CLI **自动后台化**的命令卡（入参没写 run_in_background，是引擎自己决定后台跑）：
+      // 此前这张卡在运行期没有任何后台标记，用户看不出命令已在后台执行。引擎自陈
+      // is_backgrounded=true 即知真相 —— 此刻如实挂标；收卡走下面的通用收卡
+      //（完成时才回来的真 tool_result），由它显式翻回 false，绝不留下滞留徽标。
+      // 已嗅探（入参 run_in_background）的卡不走这里：它们的派发回执支路自带标。
+      if (
+        toolUseId &&
+        ev.is_backgrounded === true &&
+        str(ev.task_type) === 'local_bash' &&
+        !this.bgSniffedToolUses.has(toolUseId)
+      ) {
+        const mark = buildToolCard({
+          turnId: this.turnId,
+          toolCallId: toolUseId,
+          content: buildToolContent({ background: true }),
+        });
+        if (mark) this.emit(mark);
+      }
       return;
     }
     if (subtype === 'task_progress') {
@@ -2284,10 +2441,11 @@ export class ClaudeAdapter implements EngineAdapter {
       const card = this.subagentCards.get(subagentId);
       if (model && card && !card.model) {
         card.model = model;
+        this.auditSubagentModelDrift(subagentId, card);
         const metaFrame = buildToolCard({
           turnId: this.turnId,
           toolCallId: subagentId,
-          content: buildToolContent({ subagent: { model } }),
+          content: buildToolContent({ subagent: this.subagentCardMeta(card) }),
         });
         if (metaFrame) this.emit(metaFrame);
       }
@@ -2427,7 +2585,14 @@ export class ClaudeAdapter implements EngineAdapter {
     // 事件聚到这张卡）。注意 2.1.220 线网上工具名可能是 Agent 或 Task（取决于
     // 模型/代理翻译；init 工具表里的 canonical 名是 Task）——两者都认。
     const subagent = isSubagentTool(name);
-    if (subagent) this.subagentCard(id);
+    if (subagent) {
+      const subCard = this.subagentCard(id);
+      // 角色名在 tool_use 入参里就有（subagent_type = 引擎侧 agent 名）：开卡即登记，
+      // 卡面类别与「配置值 vs 实际值」对账都不必等终态报告里的 agentType（迟到报告
+      // 可能只带 resolvedModel 不带 agentType，那条路会漏判）。
+      const type = str(input.subagent_type);
+      if (type && !subCard.agentType) subCard.agentType = type;
+    }
     // 标题传**原始**主体（未清洗）：展示清洗由 buildToolCard 按 `execute-only`
     // 策略就地执行一次 —— 传已清洗过的 baseTitle 会被二次清洗（嵌套 shell 包装
     // 会被剥第二层，与迁移前不等价）。
@@ -2567,6 +2732,7 @@ export class ClaudeAdapter implements EngineAdapter {
           if (meta.model) subCard.model = meta.model;
           if (meta.modelsUsed?.length) subCard.modelsUsed = meta.modelsUsed;
           if (meta.agentType) subCard.agentType = meta.agentType;
+          // 元数据齐了就对账（模型可能先到、角色后到，故两处都调，方法内部按模型值幂等）。
           if (meta.totalTokens != null || meta.totalDurationMs != null || meta.totalToolUseCount != null) {
             subCard.stats = {
               totalTokens: meta.totalTokens,
@@ -2575,6 +2741,7 @@ export class ClaudeAdapter implements EngineAdapter {
             };
           }
         }
+      this.auditSubagentModelDrift(id, subCard);
       // 后台异步 Agent：task_started 登记过、或回执文本为「Async agent launched
       // successfully」（2.1.220 实测模板前缀）= 派发成功而非完成 —— 卡保持
       // in_progress，真实完成走 system/task_notification。回执文本是引擎内部
@@ -2663,7 +2830,12 @@ export class ClaudeAdapter implements EngineAdapter {
       turnId,
       toolCallId: id,
       status: isError ? 'failed' : 'completed',
-      content: buildToolContent({ text: content ? content.slice(0, 4000) : undefined }),
+      content: buildToolContent({
+        // 显式翻回 background：CLI 自动后台化的命令卡在 task_started 挂过该标，
+        // 完成时不翻回就会永远挂着 in background（同本文件其余收卡路径的纪律）。
+        background: false,
+        text: content ? content.slice(0, 4000) : undefined,
+      }),
     });
     if (done) this.emit(done);
   }
@@ -3603,6 +3775,13 @@ interface ClaudeSubagentCard {
   sawThinkDelta?: boolean;
   /** 异步/同步终态报告里的实际模型与统计。 */
   model?: string;
+  /** 已对账过的模型值（同一模型只判一次；迟到的终态报告给出不同模型时会再判一次，
+   *  防「先到的增量帧恰好一致就永久放行」漏掉终态的真漂移）。 */
+  driftCheckedFor?: string;
+  /** 本应用为该角色配置的模型（对账命中/未命中都记，供卡面「配置 → 实际」同屏）。 */
+  configured?: string;
+  /** 配置值被改写（实际模型 ≠ 配置模型）：卡面警示。 */
+  drift?: boolean;
   modelsUsed?: string[];
   agentType?: string;
   stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
@@ -3637,11 +3816,16 @@ function toSubagentMeta(src: {
   model?: string;
   modelsUsed?: string[];
   agentType?: string;
+  configured?: string;
+  drift?: boolean;
   stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
 }): ToolCallContent["subagent"] {
   const out: NonNullable<ToolCallContent["subagent"]> = {};
   if (src.model) out.model = src.model;
   if (src.modelsUsed?.length) out.modelsUsed = src.modelsUsed;
+  // 对账字段只在**确实配过模型**时下发（无配置可对账的引擎内置代理不带噪声）。
+  if (src.configured && src.model) out.configured = src.configured;
+  if (src.drift) out.drift = true;
   if (src.agentType) out.agentType = src.agentType;
   if (src.stats && (src.stats.totalTokens != null || src.stats.totalDurationMs != null || src.stats.totalToolUseCount != null)) {
     out.stats = src.stats;

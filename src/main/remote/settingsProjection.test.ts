@@ -53,6 +53,14 @@ function legacySettings(extra: Record<string, unknown> = {}): AppSettings {
   } as unknown as AppSettings;
 }
 
+describe('toPublicSettings — 引擎内置代理开关', () => {
+  it('开关集原样投影；空/缺省不带键（手机端据此不渲染任何勾选）', () => {
+    expect(toPublicSettings(legacySettings({ builtinAgentSwitches: ['claude:Explore'] })).builtinAgentSwitches).toEqual(['claude:Explore']);
+    expect(toPublicSettings(legacySettings()).builtinAgentSwitches).toBeUndefined();
+    expect(toPublicSettings(legacySettings({ builtinAgentSwitches: [] })).builtinAgentSwitches).toBeUndefined();
+  });
+});
+
 describe('toPublicSettings — Kimi 子代理模型', () => {
   it('投影配置与默认 inherit，不泄漏额外字段', () => {
     expect(toPublicSettings(legacySettings()).kimiSubagentModel).toEqual({ model: 'inherit', force: false });
@@ -107,7 +115,7 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
         text: '审计结论：无重大问题',
         autoApproved: true,
         progress: { line: '正在读源码…', tail: ['a', 'b'], events: [{ kind: 'text', title: '开始', ts: 1 }, { kind: 'tool_call', title: 'Read', detail: 'src/a.ts', ts: 2 }] },
-        subagent: { model: 'haiku', modelsUsed: ['sonnet', 'haiku'], stats: { totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 } },
+        subagent: { model: 'haiku', modelSource: 'inherited', modelsUsed: ['sonnet', 'haiku'], stats: { totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 } },
       },
     });
     const out = toRemoteMessages([msg])[0];
@@ -118,6 +126,8 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(out.task?.progress?.tail).toEqual(['a', 'b']);
     expect(out.task?.subagent?.model).toBe('haiku');
     expect(out.task?.subagent?.modelsUsed).toEqual(['sonnet', 'haiku']);
+    // 来源标与模型同帧透传（手机端据此渲染 ≈ 推断前缀；漏传即把推断值当实测值）。
+    expect(out.task?.subagent?.modelSource).toBe('inherited');
     expect(out.task?.subagent?.stats).toEqual({ totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 });
   });
 
@@ -197,6 +207,44 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(tail[tail.length - 1]).toContain('line-99-');
   });
 
+  it('taskPromptMissing 投影：无任务书时如实透传；有任务书时不带该键', () => {
+    const missing = toRemoteMessages([toolMsg({ content: { taskPromptMissing: true } })])[0];
+    if (!missing || missing.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(missing.task?.taskPromptMissing).toBe(true);
+    const withPrompt = toRemoteMessages([toolMsg({ content: { taskPrompt: '派发书', taskPromptMissing: true } })])[0];
+    if (!withPrompt || withPrompt.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(withPrompt.task?.taskPromptMissing).toBeUndefined();
+  });
+  it('background 后台标记投影：后台子代理带 background，同步子代理不带', () => {
+    const bg = toRemoteMessages([toolMsg({ content: { background: true, progress: { line: 'Running' } } })])[0];
+    if (!bg || bg.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(bg.task?.background).toBe(true);
+    expect(bg.background).toBe(true);
+
+    const sync = toRemoteMessages([toolMsg({ content: { progress: { line: 'Running' } } })])[0];
+    if (!sync || sync.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(sync.task?.background).toBeUndefined();
+    expect(sync.background).toBeUndefined();
+    // 跟踪能力同帧透传（detached = 引擎无逐任务终态事件 → 手机端渲染中性
+    // 「已派发 · 不再跟踪」微标；漏传会让手机回落成"没有标"，用户误以为会等到结果）。
+    const detached = toRemoteMessages([toolMsg({ content: { receipt: true, bgTracking: 'detached' } })])[0];
+    if (!detached || detached.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(detached.task?.bgTracking).toBe('detached');
+    expect(detached.task?.background).toBeUndefined();
+
+    // 兜底收尾标同帧透传（手机端渲染「可能仍在引擎侧继续」的中性说明）。
+    const fallback = toRemoteMessages([toolMsg({ content: { progress: { line: 'x' }, bgFallbackSettled: true } })])[0];
+    if (!fallback || fallback.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(fallback.task?.bgFallbackSettled).toBe(true);
+
+    // 显式 false 的回归锚点：两条投影口径**不同**（历史沿革，对消费端等价 —— 消费点一律
+    // truthy / `=== true` 判定）：任务视图按 truthy 折成 undefined，消息级原样保 false。
+    // 改动任一侧前先看这里，别把 `=== false` 判定当成可用契约。
+    const cleared = toRemoteMessages([toolMsg({ content: { background: false, receipt: false } })])[0];
+    if (!cleared || cleared.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(cleared.task?.background).toBeUndefined();
+    expect(cleared.background).toBe(false);
+  });
   it('taskPrompt 投影：透传与截断标志、超长截断、无正文不带键', () => {
     const kept = toRemoteMessages([toolMsg({ content: { taskPrompt: '审计代码', taskPromptTruncated: false } })])[0];
       if (!kept || kept.kind !== 'tool_call') throw new Error('kind mismatch');

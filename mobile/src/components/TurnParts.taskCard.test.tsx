@@ -11,11 +11,12 @@
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { ToolStandalone } from './TurnParts';
 import { buildMobileTranscriptItems } from './SubagentTranscript';
 import type { RemoteMessage } from '../rpc/protocol';
+import { useI18nStore } from '../i18n';
 
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 
@@ -135,7 +136,7 @@ describe('子代理类别徽标', () => {
   it('有 agentType 时卡头出现类别徽标（emoji + 显示名）；缺省不渲染', async () => {
     const el = await render({ ...BASE, status: 'in_progress', task: { subagent: { agentType: 'explore' } } });
     expect(el.textContent).toContain('🔍');
-    expect(el.textContent).toContain('explore');
+    expect(el.textContent).toContain('Explore'); // 引擎内置台账优先于别家同 slug 角色（与桌面同口径）
     act(() => root.unmount());
 
     host = document.createElement('div');
@@ -162,6 +163,85 @@ describe('子代理类别徽标', () => {
     expect(el.textContent).not.toContain('🔍');
     // 类别去重后，徽标位留给模型（运行中已可点亮，见适配器的转发帧捕获）。
     expect(el.textContent).toContain('union-alpha[262k]');
+  });
+});
+
+describe('子代理模型徽标：来源诚实标记', () => {
+  it('引擎未下发任务书 → 展开区显示中性占位（与桌面同键同文案）', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { taskPromptMissing: true },
+    });
+    // 占位在展开区：先点头部展开（hasDetail 纳入该标记，保证可达）。
+    const header = el.querySelector('button');
+    await act(async () => { header!.click(); });
+    expect(el.textContent).toContain('task brief'); // 测试环境为 en 词典
+  });
+
+  it('角色绑定推断（configured）→ ≈ 前缀 + title 解释', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { subagent: { model: 'gpt-5.2-codex', modelSource: 'configured' } },
+    });
+    expect(el.textContent).toContain('≈ gpt-5.2-codex');
+    const badge = Array.from(el.querySelectorAll('span')).find((x) => (x.textContent ?? '').includes('≈'));
+    expect(badge?.getAttribute('title')).toBeTruthy();
+  });
+
+
+  it('推断模型（引擎未回报实际值）→ ≈ 前缀 + 弱化色 + title 解释', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { subagent: { model: 'deepseek-flash', modelSource: 'inherited' } },
+    });
+    expect(el.textContent).toContain('≈ deepseek-flash');
+    const badge = Array.from(el.querySelectorAll('span')).find((s) => (s.textContent ?? '').includes('≈'));
+    expect(badge).toBeTruthy();
+    // 与权威值（继承容器色 ink-soft）视觉区分：推断值降一档到 ink-faint。
+    expect(badge?.className).toContain('text-ink-faint');
+    // 手机端无 Tooltip 基件：解释挂在原生 title 上（移动端独立口径，非桌面 Tip）。
+    expect(badge?.getAttribute('title')).toBeTruthy();
+  });
+
+  it('引擎自报模型 → 原样展示，绝不加推断标记', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { subagent: { model: 'k3-256k[1M]', modelSource: 'engine' } },
+    });
+    expect(el.textContent).toContain('k3-256k[1M]');
+    expect(el.textContent).not.toContain('≈');
+  });
+
+  it('多模型链（modelsUsed）优先，且不套推断标记（引擎已给出实测链路）', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { subagent: { model: 'deepseek-flash', modelsUsed: ['a', 'b'], modelSource: 'inherited' } },
+    });
+    expect(el.textContent).toContain('a→b');
+    expect(el.textContent).not.toContain('≈');
+  });
+
+  it('漂移对账（配置值被改写）→ ⚠ 配置 → 实际 + title 解释', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { subagent: { model: 'other-model', configured: 'haiku', drift: true } },
+    });
+    expect(el.textContent).toContain('⚠ haiku → other-model');
+    const badge = Array.from(el.querySelectorAll('span')).find((x) => (x.textContent ?? '').includes('⚠'));
+    expect(badge?.getAttribute('title')).toBeTruthy();
+    expect(el.textContent).not.toContain('≈');
+  });
+
+  it('无 modelSource（旧数据 / 服务端未投影）→ 零回归：原样展示不加标记', async () => {
+    const el = await render({ ...BASE, status: 'completed', task: { subagent: { model: 'haiku' } } });
+    expect(el.textContent).toContain('haiku');
+    expect(el.textContent).not.toContain('≈');
   });
 });
 
@@ -400,5 +480,66 @@ describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
     // 放大按钮作为子元素包含在 card-sweep 内部，确保金线贯穿至最右侧底缘
     const maxBtn = sweepContainer?.querySelector('[aria-label]');
     expect(maxBtn).toBeTruthy();
+  });
+});
+
+describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / 结束无标）', () => {
+  // 词面断言固定英文词典：手机上 locale 取自 localStorage → navigator.language（jsdom 默认
+  // en-US），显式钉死可避免换 runner / 换语言环境时断言随词典漂移（评审 F6）。
+  beforeAll(() => useI18nStore.setState({ locale: 'en' }));
+  it('后台子代理运行中 → 第二行金色「后台 · 运行中」微标', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { background: true } });
+    const badge = el.querySelector('[data-badge="subagent-bg"]');
+    expect(badge?.getAttribute('data-badge-kind')).toBe('bg-running');
+    expect(badge?.textContent?.toLowerCase()).toContain('background');
+    expect(badge?.className).toContain('bg-accent/10');
+  });
+
+  it('后台子代理结束后 → 清标不留痕', async () => {
+    const el = await render({ ...BASE, status: 'completed', task: { background: true } });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    expect(el.textContent?.toLowerCase()).not.toContain('background');
+  });
+
+  it('无终态通道（bgTracking=detached）运行中 → 中性「已派发 · 不再跟踪」微标', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { bgTracking: 'detached', receipt: true } });
+    const badge = el.querySelector('[data-badge="subagent-bg"]');
+    expect(badge?.getAttribute('data-badge-kind')).toBe('bg-detached');
+    expect(badge?.textContent).toContain('not tracked');
+    expect(badge?.className).toContain('bg-bg-hover');
+  });
+
+  it('无终态通道的卡结束后 → 同样清标', async () => {
+    const el = await render({ ...BASE, status: 'completed', task: { bgTracking: 'detached', receipt: true } });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+  });
+
+  it('无终态通道的卡终态 → 徽标清掉，展开区仍留常驻说明', async () => {
+    const el = await render({ ...BASE, status: 'completed', task: { bgTracking: 'detached', receipt: true, progress: { line: 'Dispatched' } } });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+    await act(async () => { el.querySelector('button')?.click(); });
+    expect(el.textContent).toContain('No terminal event or inner stream');
+  });
+
+  it('回合结束兜底收敛的卡 → 展开区留一行"可能仍在跑"的说明（与桌面同键）', async () => {
+    const el = await render({ ...BASE, status: 'completed', detail: '收尾', task: { bgFallbackSettled: true } });
+    await act(async () => { el.querySelector('button')?.click(); });
+    expect(el.textContent).toContain('closed when the turn ended');
+  });
+
+  it('引擎未回报用量的终态子代理卡 → 展开区一行中性说明（与桌面同键）', async () => {
+    const el = await render({ ...BASE, status: 'completed', detail: '收尾', task: { subagent: { model: 'haiku' } } });
+    await act(async () => { el.querySelector('button')?.click(); });
+    expect(el.textContent).toContain('did not report usage for this subagent');
+  });
+
+  it('前台同步子代理（无 background / 无 detached）→ 不渲染微标', async () => {
+    const el = await render({ ...BASE, status: 'in_progress' });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+  });
+
+  it('等待卡（wait）即便带 background 也不渲染子代理微标（仅沙漏）', async () => {
+    const el = await render({ ...BASE, status: 'in_progress', task: { wait: true, background: true } });
+    expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
   });
 });
