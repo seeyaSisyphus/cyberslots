@@ -360,6 +360,187 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     for (const role of CLAUDE_SUBAGENT_PRESETS) expect(roleTrigger(role.displayName)?.disabled).toBe(false);
   });
 
+  it('claude 引擎内置代理台账：Explore 固定 opus 槽位、Plan 跟随主模型，模型策略不可编辑', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    // 标题与只读标记（区别于下方可改的角色行），且角色尚未配置（空表）时也在 ——
+    // 这正是修掉「设置页显示跟随主模型、引擎实际钉 opus 槽位」静默谎言的那一行。
+    const title = Array.from(host.querySelectorAll('span')).find((s) => (s.textContent ?? '').trim() === '引擎内置代理（模型由引擎决定）');
+    expect(title).toBeTruthy();
+    expect(host.textContent).toContain('只读');
+    expect(host.textContent).toContain('Explore');
+    expect(host.textContent).toContain('固定 opus 槽位');
+    expect(host.textContent).toContain('跟随主模型');
+    // escapeEnv（引擎侧开关）名如实展示：模型策略只读，但开关受控可改 ——
+    // 提示文案不再带 {env}，该变量名只出现在勾选行标签里（插值渲染）。
+    expect(host.textContent).toContain('改为跟随主模型（注入 CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP）');
+
+    // 模型策略只读：块内没有模型下拉/按钮；唯一可交互控件是引擎侧 env 勾选行。
+    const block = title?.closest('div[class*="overflow-hidden"]');
+    expect(block).toBeTruthy();
+    expect(block?.querySelectorAll('button, select, [role="button"]')).toHaveLength(0);
+    // 两行勾选：引擎侧 env 开关（可用）+ 同名接管（本用例无来源角色 → 禁用）。
+    const boxes = Array.from(block?.querySelectorAll('input[type="checkbox"]') ?? []) as HTMLInputElement[];
+    expect(boxes).toHaveLength(2);
+    expect(boxes.every((b) => !b.checked)).toBe(true);
+  });
+
+  /** 引擎内置代理的引擎侧 env 勾选行（按标签文案定位，不依赖顺序）。 */
+  const escapeBox = (): HTMLInputElement => {
+    const found = Array.from(host.querySelectorAll('input[type="checkbox"]')).find((el) =>
+      (el.closest('label')?.textContent ?? '').includes('改为跟随主模型'),
+    );
+    expect(found).toBeTruthy();
+    return found as HTMLInputElement;
+  };
+
+  it('claude 内置代理开关：勾选写入 builtinAgentSwitches，取消回落空集（进程级 env 唯一入口）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    await click(escapeBox());
+    // 键 = claude:Explore（env 名永远取自代码台账，用户值只做选择 —— 防任意 env 注入）
+    expect(updateSettings).toHaveBeenLastCalledWith({ builtinAgentSwitches: ['claude:Explore'] });
+    expect(useRemoteStore.getState().settings?.builtinAgentSwitches).toEqual(['claude:Explore']);
+    expect(escapeBox().checked).toBe(true);
+
+    // 取消 = 空集（桌面 sanitize 收敛回 undefined = 不注入任何变量）
+    await click(escapeBox());
+    expect(updateSettings).toHaveBeenLastCalledWith({ builtinAgentSwitches: [] });
+    expect(escapeBox().checked).toBe(false);
+  });
+
+  it('claude 内置代理开关：settings 已含该键时勾选态回显，且打开页面不写回', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['claude'], builtinAgentSwitches: ['claude:Explore'] }),
+    });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    expect(escapeBox().checked).toBe(true);
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  /** 同名接管勾选行（按标签文案定位；角色缺失时该行禁用，块内仍有 env 开关行）。 */
+  const takeoverBox = (): HTMLInputElement => {
+    const found = Array.from(host.querySelectorAll('input[type="checkbox"]')).find((el) =>
+      (el.closest('label')?.textContent ?? '').includes('接管为原生'),
+    );
+    expect(found).toBeTruthy();
+    return found as HTMLInputElement;
+  };
+
+  it('claude 同名接管：勾选写入 builtinAgentTakeovers，取消回落空集（键用台账 switch key）', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_ROLES } }),
+    });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    // 来源角色在 → 行可点；{agent}/{role} 与桌面同口径（原生名 Explore + 来源角色 slug explorer）
+    expect(takeoverBox().disabled).toBe(false);
+    expect(takeoverBox().closest('label')?.textContent).toContain('接管为原生 Explore');
+    expect(takeoverBox().closest('label')?.textContent).toContain('深度探索');
+    // 代价提示常驻（手机端没有悬停，不藏进 tooltip）
+    expect(host.textContent).toContain('引擎原只读护栏与 CLAUDE.md 隔离不再生效');
+
+    await click(takeoverBox());
+    expect(updateSettings).toHaveBeenLastCalledWith({ builtinAgentTakeovers: ['claude:Explore'] });
+    expect(useRemoteStore.getState().settings?.builtinAgentTakeovers).toEqual(['claude:Explore']);
+    expect(takeoverBox().checked).toBe(true);
+
+    // 取消 = 空集（桌面 sanitize 收敛回 undefined = 不接管）
+    await click(takeoverBox());
+    expect(updateSettings).toHaveBeenLastCalledWith({ builtinAgentTakeovers: [] });
+    expect(takeoverBox().checked).toBe(false);
+  });
+
+  it('claude 同名接管：settings 已含该键时勾选态回显 + 角色行挂「已接管」徽标，且打开页面不写回', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({
+        engineOrder: ['claude'],
+        subagentRoles: { claude: CLAUDE_ROLES },
+        builtinAgentTakeovers: ['claude:Explore'],
+      }),
+    });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    expect(takeoverBox().checked).toBe(true);
+    expect(takeoverBox().disabled).toBe(false);
+    expect(host.textContent).toContain('已接管为原生 Explore');
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('claude 同名接管：接管关闭时角色行不挂徽标（不虚报）', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_ROLES } }),
+    });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    expect(host.textContent).not.toContain('已接管为原生');
+  });
+
+  it('claude 同名接管：来源角色不存在时禁用并点名缺谁（点也不写入）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    expect(takeoverBox().disabled).toBe(true);
+    expect(takeoverBox().checked).toBe(false);
+    expect(host.textContent).toContain('需要先存在「explorer」角色');
+
+    await click(takeoverBox());
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it('claude 同名接管：角色被删但接管仍开着时，开态照实回显且仍可关掉（关掉不需要来源角色）', async () => {
+    useRemoteStore.setState({
+      settings: baseSettings({ engineOrder: ['claude'], builtinAgentTakeovers: ['claude:Explore'] }),
+    });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+
+    // 不静默收敛成关态：开态照实回显 + 点名缺角色；但**关得掉**（关不需要角色）。
+    expect(takeoverBox().checked).toBe(true);
+    expect(takeoverBox().disabled).toBe(false);
+    expect(host.textContent).toContain('需要先存在「explorer」角色');
+    await click(takeoverBox());
+    expect(updateSettings).toHaveBeenCalled();
+  });
+  it('非 claude 引擎不渲染引擎内置代理块（台账为空即整块不出现）', async () => {
+    callSpy.mockResolvedValue(CATALOG);
+    await openEngines();
+    expect(host.textContent).toContain('子代理角色');
+    expect(host.textContent).not.toContain('引擎内置代理');
+  });
+
+  it('内置代理文案用别名映射显示真实模型名（与桌面同源：固定 opus 槽位 → k3-256k）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_ROLES } }) });
+    callSpy.mockResolvedValue({
+      claude: { models: CLAUDE_CATALOG.claude.models, defaultEfforts: ['low', 'medium'], modelLabels: { opus: 'k3-256k' } },
+    });
+    await openEngines();
+    expect(host.textContent).toContain('固定 opus 槽位 → k3-256k');
+  });
+  it('下发证据档：有档位才渲染，ack → 「引擎已回执」/ assumed → 「未回执」（主进程 SSOT）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_ROLES } }), subagentApplyEvidence: {} });
+    callSpy.mockResolvedValue(CLAUDE_CATALOG);
+    await openEngines();
+    expect(host.textContent).not.toContain('最近一次下发');
+    await act(async () => {
+      useRemoteStore.setState({ subagentApplyEvidence: { claude: 'ack' } });
+    });
+    expect(host.textContent).toContain('引擎已回执');
+    await act(async () => {
+      useRemoteStore.setState({ subagentApplyEvidence: { claude: 'assumed' } });
+    });
+    expect(host.textContent).toContain('引擎未回执');
+  });
   it('claude 目录请求未完成时入口也可见', async () => {
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'] }) });
     let resolveCatalog!: (value: unknown) => void;
@@ -445,3 +626,4 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     });
   });
 });
+

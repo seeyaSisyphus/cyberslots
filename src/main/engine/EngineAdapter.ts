@@ -35,6 +35,13 @@ export interface EngineAdapter {
   setPlanMode(active: boolean): Promise<void>;
   /** 更新子代理角色下发（合并后的最终态）；缺省 = 引擎不支持逐角色配置。 */
   setSubagentModels?(defs: ResolvedSubagentDef[]): void;
+  /** 更新「引擎内置代理的引擎侧开关」（进程级注入，如 claude 让内置 Explore 跟随
+   *  主模型）；缺省 = 该引擎没有可改写的内置代理策略。只记账 + 标记待生效，
+   *  真正的换进程发生在回合边界（与 setSubagentModels 同一套路径）。 */
+  setBuiltinAgentSwitches?(switches: string[] | undefined): void;
+  /** 更新「引擎内置代理的同名接管」（把本应用角色的定义与模型顶到原生 agent 名上
+   *  注册，如 claude 的 Explore）；缺省 = 该引擎不支持按名覆盖内置定义。 */
+  setBuiltinAgentTakeovers?(keys: string[] | undefined): void;
 
   /** Answer a pending permission / ask-user request. note = ask_user 的自定义
    *  文本回答（仅支持自由文本答案的通道消费，如 kimi KAP kind:'other'）。

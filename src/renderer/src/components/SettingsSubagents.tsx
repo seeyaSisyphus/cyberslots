@@ -3,9 +3,10 @@ import { Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
 import { ENGINE_LABELS, type EngineId, type SubagentRole } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
-import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
+import { BUILTIN_SUBAGENT_ROLES, builtinAgentSwitchKey, engineBuiltinAgents, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
 import { useChatStore } from '../store/chatStore';
 import { useEscClose } from '../hooks/useEscClose';
+import { Tip } from './Tip';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
@@ -26,6 +27,15 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
     if (engine === 'omp') void loadOmpCatalog();
   }, [engine, loadOpencodeCatalog, loadOmpCatalog]);
   const roles = settings?.subagentRoles?.[engine] ?? [];
+  const evidence = useChatStore((s) => s.subagentApplyEvidence?.[engine]);
+  /** 该角色是否是某条已启用接管的来源（是则它不再单独注册，卡面改用原生名）。 */
+  const takeoverNativeFor = (roleSlug: string): string | undefined => {
+    const enabled = settings?.builtinAgentTakeovers ?? [];
+    return engineBuiltinAgents(engine).find(
+      (a) => a.takeover?.appRoleSlug === roleSlug && enabled.includes(builtinAgentSwitchKey(engine, a.id)),
+    )?.id;
+  };
+
   const [editing, setEditing] = useState<SubagentRole | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -55,6 +65,15 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
       </div>
       <p className="mb-3 text-[11px] leading-5 text-ink-faint">{t('subagentRoleSettingsHint')}</p>
       {engine === 'omp' && <p className="mb-3 text-[10.5px] leading-4 text-warn">{t('ompSubagentRoleHint')}</p>}
+      <EngineBuiltinAgentsBlock engine={engine} />
+      {/* 下发证据档：ack = 引擎回执（确认生效），assumed = 未回执/被拒（按投递处理）。
+          没有档位就不渲染（未下发过 vs 引擎不支持回执，不编造）。 */}
+      {evidence && (
+        <p className="mb-3 flex items-center gap-1.5 text-[11px] leading-5 text-ink-faint">
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${evidence === 'ack' ? 'bg-accent' : 'bg-warn'}`} />
+          {t(evidence === 'ack' ? 'subagentEvidenceAck' : 'subagentEvidenceAssumed')}
+        </p>
+      )}
       {roles.length === 0 ? (
         <div className="rounded-lg border border-dashed border-line px-3 py-4 text-center text-[12px] text-ink-faint">
           {t('subagentRoleEmpty')}
@@ -76,6 +95,11 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
                 <div className="flex items-baseline gap-2">
                   <span className="truncate text-ui font-medium text-ink">{r.displayName}</span>
                   <span className="font-mono text-[10px] text-ink-faint">{r.slug}</span>
+                  {takeoverNativeFor(r.slug) && (
+                    <span className="shrink-0 rounded bg-accent/10 px-1 text-[10px] text-accent">
+                      {t('subagentRoleTakenOver', { agent: takeoverNativeFor(r.slug) ?? '' })}
+                    </span>
+                  )}
                 </div>
                 <div className="truncate text-[10px] text-ink-faint">{r.description}</div>
               </div>
@@ -166,6 +190,105 @@ export function KimiSubagentCard(): JSX.Element {
         )}
         {applyDegraded && <p className="text-[10.5px] leading-4 text-warn">{t('subagentKimiExternalNotApplied')}</p>}
       </div>
+    </div>
+  );
+}
+
+/** 引擎编译期内置代理（��读展示）：模型解析被 CLI 硬编码（claude 内置 Explore
+ *  实测固定落 opus 别名槽位，Plan 真跟随主模型），本应用既不注册也不覆盖 ——
+ *  但必须如实说出来，否则设置页的「跟随主模型」与引擎实际行为相反即是静默谎言。
+ *  可改写的引擎开关（escapeEnv）只提示不代写：那是引擎自己的配置面。 */
+function EngineBuiltinAgentsBlock({ engine }: { engine: EngineId }): JSX.Element | null {
+  const t = useT();
+  const settings = useChatStore((s) => s.settings);
+  const saveSettings = useChatStore((s) => s.saveSettings);
+  const claudeLabels = useChatStore((s) => s.claudeModelLabels) ?? {};
+  const agents = engineBuiltinAgents(engine);
+  if (agents.length === 0) return null;
+  const switches = settings?.builtinAgentSwitches ?? [];
+  const takeovers = settings?.builtinAgentTakeovers ?? [];
+  const storedRoles = settings?.subagentRoles?.[engine] ?? [];
+
+  const escapeEnvs = agents.map((a) => a.escapeEnv?.name).filter((v): v is string => !!v);
+  /** 开关写入（整体覆盖集合）：空集合会被 sanitize 收敛回 undefined = 不注入任何变量。 */
+  /** 同名接管写入：只对台账登记了 takeover 的条目开放；来源角色缺失时 UI 禁用。 */
+  const toggleTakeover = (key: string, on: boolean): void => {
+    const next = on ? [...new Set([...takeovers, key])] : takeovers.filter((v) => v !== key);
+    void saveSettings({ builtinAgentTakeovers: next });
+  };
+  const hasTakeover = agents.some((a) => !!a.takeover);
+  const toggleSwitch = (key: string, on: boolean): void => {
+    const next = on ? [...new Set([...switches, key])] : switches.filter((v) => v !== key);
+    void saveSettings({ builtinAgentSwitches: next });
+  };
+  return (
+    <div className="mb-3 rounded-lg border border-line/70 bg-bg-input/40 px-3 py-2.5">
+      <div className="mb-1.5 flex items-center gap-2">
+        <span className="text-[11.5px] font-medium text-ink-soft">{t('engineBuiltinAgentsTitle')}</span>
+        <span className="ml-auto shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">{t('engineBuiltinAgentsReadonly')}</span>
+      </div>
+      <div className="space-y-1">
+        {agents.map((a) => (
+          <div key={a.id}>
+            <div className="flex items-baseline gap-2 text-[11px] leading-5">
+              <span className="shrink-0">{a.icon}</span>
+              <span className="shrink-0 font-mono text-ink-soft">{a.id}</span>
+              <Tip content={a.description}>
+                <span className="min-w-0 flex-1 truncate text-ink-faint">{a.description}</span>
+              </Tip>
+              <span className="shrink-0 text-ink-soft">
+                {a.modelPolicy.kind === 'inherit'
+                  ? t('engineBuiltinAgentInherit')
+                  : t('engineBuiltinAgentAliasCap', {
+                      alias: a.modelPolicy.alias,
+                      actual: claudeLabels[a.modelPolicy.alias] ?? a.modelPolicy.alias,
+                    })}
+              </span>
+            </div>
+            {/* 引擎侧开关（受控 env 注入）：本应用唯一能改写内置策略的口子 —— 值只做
+                选择，环境变量名取自台账，用户值不可能携带任意 env 名（防注入）。 */}
+            {a.escapeEnv && (
+              <label className="mt-0.5 flex items-start gap-1.5 pl-5 text-[10.5px] leading-4 text-ink-faint">
+                <input
+                  type="checkbox"
+                  className="mt-0.5"
+                  checked={switches.includes(builtinAgentSwitchKey(engine, a.id))}
+                  onChange={(e) => toggleSwitch(builtinAgentSwitchKey(engine, a.id), e.target.checked)}
+                />
+                <span className="min-w-0">{t('engineBuiltinAgentEscapeToggle', { env: a.escapeEnv.name })}</span>
+              </label>
+            )}
+            {/* 同名接管：把来源角色的定义与模型顶到原生 agent 名上注册（默认关闭）。
+                来源角色缺失时禁用并点名缺谁 —— 不猜、不造定义。 */}
+            {a.takeover && (() => {
+              const roleSlug = a.takeover.appRoleSlug;
+              const roleReady = storedRoles.some((r) => r.slug === roleSlug);
+              // 文案用角色显示名（用户看到的是「深度探索」）；角色缺失时回落 slug 并点名缺谁。
+              const roleName = storedRoles.find((r) => r.slug === roleSlug)?.displayName ?? roleSlug;
+              const on = takeovers.includes(builtinAgentSwitchKey(engine, a.id));
+              return (
+                <div className="mt-0.5 pl-5 text-[10.5px] leading-4 text-ink-faint">
+                  <label className="flex items-start gap-1.5">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5"
+                      disabled={!roleReady && !on}
+                      checked={on}
+                      onChange={(e) => toggleTakeover(builtinAgentSwitchKey(engine, a.id), e.target.checked)}
+                    />
+                    <span className="min-w-0">{t('engineBuiltinAgentTakeoverToggle', { agent: a.id, role: roleName })}</span>
+                  </label>
+                  {!roleReady && <p className="pl-5 text-warn">{t('engineBuiltinAgentTakeoverNeedsRole', { role: roleName })}</p>}
+                </div>
+              );
+            })()}
+          </div>
+        ))}
+      </div>
+      {hasTakeover && <p className="mt-1 text-[10.5px] leading-4 text-ink-faint">{t('engineBuiltinAgentTakeoverHint')}</p>}
+      {escapeEnvs.length > 0 && (
+        <p className="mt-1.5 text-[10.5px] leading-4 text-ink-faint">{t('engineBuiltinAgentsHint', { env: escapeEnvs.join(' / ') })}</p>
+      )}
     </div>
   );
 }

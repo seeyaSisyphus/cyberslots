@@ -22,6 +22,7 @@ import { join } from 'node:path';
 
 import type { ClaudeConfigSnapshot } from '@shared/types';
 import type { SpawnSpec } from '../kimi/resolveKimi';
+import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
 import { newestNpmPackage } from '../npmGlobal';
 
 /** 判定入口是否为 JS 脚本（需用 Node 直跑）。 */
@@ -92,6 +93,17 @@ export function claudeSpawnEnv(spec: SpawnSpec): NodeJS.ProcessEnv {
   // 由 CLI 自身后读、天然压过进程 env，用户仍可在那里关掉。
   env.CLAUDE_CODE_ENABLE_TODO_TOOLS ??= '1';
   return env;
+}
+
+/** spawn env = CLI 基础 env ⊕ 引擎内置代理开关（受控变量，见 ENGINE_BUILTIN_AGENTS.escapeEnv）。
+ *  单独导出理由：合并语义是必须钉死的契约 —— **开关关闭 = 一个变量都不碰**（用户自己
+ *  在进程 env / ~/.claude/settings.json 里配的同名变量保持原样），开启才写入受控变量；
+ *  spawnProcess 只是调用它。 */
+export function claudeSpawnEnvWithBuiltinSwitches(
+  spec: SpawnSpec,
+  switches: readonly string[] | undefined,
+): NodeJS.ProcessEnv {
+  return { ...claudeSpawnEnv(spec), ...builtinAgentEnvOverrides('claude', switches) };
 }
 
 /** 版本探测（缓存 / 失败 TTL / 入口变化作废 / 同步异步同源）收在共享件

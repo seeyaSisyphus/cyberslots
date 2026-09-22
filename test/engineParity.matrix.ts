@@ -149,6 +149,13 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     stage: 'P2',
   },
   {
+    id: 'registry.engineBuiltinAgents',
+    kind: 'registry',
+    consequence: '★ 引擎编译期内置代理台账缺项 → 设置页/任务卡无从如实标注其模型解析（claude 内置 Explore 实测固定落 opus 槽位），面板显示的「跟随主模型」与引擎实际行为相反（静默谎言）',
+    probe: { kind: 'binding-object', file: 'src/shared/subagentPresets.ts', binding: 'ENGINE_BUILTIN_AGENTS' },
+    stage: 'P2',
+  },
+  {
     id: 'registry.cwdBound',
     kind: 'registry',
     consequence: '★ 服务端「会话 id ↔ cwd 焊死」的引擎漏登记 → 换目录（合流回源/迁移）后 resume 必败、会话永久卡死',
@@ -358,6 +365,15 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     claude: W('claude 有多根硬放行（--add-dir），不需要「伪工作区」提示'),
     dsh: R,
   },
+  'registry.engineBuiltinAgents': {
+    kimi: W('kimi 无编译期内置角色：子代理走统一 secondary_model 档，不存在「引擎硬编码、本端改不动」的具名代理'),
+    codex: W('codex 的内置角色模型可由本端逐角色覆盖（task.agentModelOverrides 之外的 agents.* 配置面），无不可改的内置代理'),
+    opencode: W('同 codex：opencode 内置角色经 OPENCODE_CONFIG_CONTENT 的 agent.<name>.model 逐角色可覆盖，无硬编码不可改项'),
+    omp: W('同 codex：omp 内置角色经 task.agentModelOverrides 逐角色覆盖，inherit 语义已由 registry.builtinRoleInherit 登记'),
+    antigravity: W('agy CLI 不暴露 agent 定义面（同 subagentCapabilities 的豁免），无内置代理台账可登记'),
+    claude: R,
+    dsh: W('dsh 协议无子代理事件与角色概念（同 subagentCapabilities 豁免），无内置代理可登记'),
+  },
   'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
   'registry.settingsEngineIds': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
   'registry.subagentCapabilities': {
@@ -384,7 +400,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     opencode: W('opencode 的角色模型直接写进 OPENCODE_CONFIG_CONTENT 的 agent.<name>.model，不需要别名映射表'),
     omp: R,
     antigravity: W('agy 无 agent 角色定义面（CLI 不暴露），故无 inherit 别名语义可声明'),
-    claude: W('claude 的角色来自 CLI 内置 AgentDefinition，inherit 语义由 CLI 决定，本端不声明别名'),
+    claude: W('claude 的角色来自 CLI 内置 AgentDefinition，inherit 语义由 CLI 决定，本端不声明别名（内置代理的硬编码策略另见 registry.engineBuiltinAgents）'),
     dsh: W('dsh 协议无子代理与角色概念，不存在 inherit 语义'),
   },
   'registry.cwdBound': {

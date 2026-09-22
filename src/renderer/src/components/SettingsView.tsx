@@ -4101,6 +4101,7 @@ const AUDIT_KIND_KEYS: Record<CompatAuditKind, MsgKey> = {
   'unknown-event': 'auditUnknownEvent',
   'rejected-method': 'auditRejectedMethod',
   'parse-error': 'auditParseError',
+  'model-drift': 'auditModelDrift',
 };
 
 /** 引擎兼容性诊断 — 各 adapter 降级点的审计计数（未知事件/被拒方法/

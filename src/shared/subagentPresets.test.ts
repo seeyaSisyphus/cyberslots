@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineId } from './types';
-import { BUILTIN_ROLE_INHERIT_PATTERN, BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, subagentRoleBadge } from './subagentPresets';
+import { BUILTIN_ROLE_INHERIT_PATTERN, BUILTIN_SUBAGENT_ROLES, builtinAgentEnvOverrides, builtinAgentSwitchEngines, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents, engineHasBuiltinAgentSwitches, mergedSubagentRoles, subagentRoleBadge } from './subagentPresets';
 
 describe('subagentRoleBadge — 任务卡类别徽标', () => {
   it('命中内置角色表取 emoji 与显示名（大小写不敏感）', () => {
-    expect(subagentRoleBadge('explore')).toEqual({ icon: '🔍', label: 'explore' });
+    // `Explore` 是引擎编译期内置代理（claude 真实 agent 名）：必须命中引擎内置台账，
+    // 而不是别家同 slug 的 `explore` —— 旧池序把它显示成了 opencode 的角色名。
+    expect(subagentRoleBadge('explore')).toEqual({ icon: '🔍', label: 'Explore' });
     expect(subagentRoleBadge('Task')).toEqual({ icon: '🛠', label: 'Task' });
     expect(subagentRoleBadge('REVIEWER')).toEqual({ icon: '👁', label: '代码审查' }); // claude 预设优先
   });
@@ -28,10 +30,10 @@ describe('subagentRoleBadge — 任务卡类别徽标', () => {
   });
 
   it('标题不以类别名开头时照常渲染；过短首词不参与去重', () => {
-    expect(subagentRoleBadge('explore', '审计代码')).toEqual({ icon: '🔍', label: 'explore' });
-    expect(subagentRoleBadge('explore', '子代理 explore · 盘点')).toEqual({ icon: '🔍', label: 'explore' });
+    expect(subagentRoleBadge('explore', '审计代码')).toEqual({ icon: '🔍', label: 'Explore' });
+    expect(subagentRoleBadge('explore', '子代理 explore · 盘点')).toEqual({ icon: '🔍', label: 'Explore' });
     // 首词 <3 字符不做前缀匹配（「ex 复核」不该吞掉 explore 徽标）。
-    expect(subagentRoleBadge('explore', 'ex 复核')).toEqual({ icon: '🔍', label: 'explore' });
+    expect(subagentRoleBadge('explore', 'ex 复核')).toEqual({ icon: '🔍', label: 'Explore' });
   });
 
   it('去重只认单向前缀：首词是普通词/更长对象名时徽标照常显示', () => {
@@ -71,5 +73,55 @@ describe('mergedSubagentRoles', () => {
 
   it('claude 无内置清单（只走自定义模板）', () => {
     expect(BUILTIN_SUBAGENT_ROLES.claude ?? []).toHaveLength(0);
+  });
+});
+
+describe('ENGINE_BUILTIN_AGENTS — 引擎编译期内置代理台账', () => {
+  it('claude 内置 Explore 固定落 opus 槽位（带引擎侧逃生开关）、Plan 跟随主模型', () => {
+    expect(engineBuiltinAgents('claude').map((a) => a.id)).toEqual(['Explore', 'Plan']);
+    const explore = engineBuiltinAgent('claude', 'explore'); // 大小写不敏感（引擎侧大小写与应用 slug 混用）
+    expect(explore?.modelPolicy).toEqual({ kind: 'alias', alias: 'opus' });
+    expect(explore?.escapeEnv?.name).toBe('CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP');
+    expect(engineBuiltinAgent('claude', 'Plan')?.modelPolicy).toEqual({ kind: 'inherit' });
+  });
+
+  it('未登记引擎 / 未登记 agent 一律返回空：台账不虚构（宁可没有，也不给错的解析结论）', () => {
+    expect(engineBuiltinAgents('codex')).toEqual([]);
+    expect(engineBuiltinAgents(undefined)).toEqual([]);
+    expect(engineBuiltinAgent('claude', 'general-purpose')).toBeUndefined();
+    expect(engineBuiltinAgent(undefined, 'Explore')).toBeUndefined();
+  });
+
+  it('内置代理徽标取引擎侧真实名（Plan 命中、大小写不敏感）', () => {
+    expect(subagentRoleBadge('Plan')).toEqual({ icon: '📐', label: 'Plan' });
+    expect(subagentRoleBadge('EXPLORE')).toEqual({ icon: '🔍', label: 'Explore' });
+  });
+});
+
+describe('引擎内置代理开关（受控 env 注入）', () => {
+  it('开关键 → 受控环境变量：只认台账登记且带 escapeEnv 的条目', () => {
+    expect(builtinAgentEnvOverrides('claude', ['claude:Explore'])).toEqual({ CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP: '1' });
+    // Plan 无 escapeEnv、codex 未登记开关、伪造键（把 env 名当 agent id）一律不产出变量。
+    expect(builtinAgentEnvOverrides('claude', ['claude:Plan', 'codex:explorer', 'claude:CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP'])).toEqual({});
+    expect(builtinAgentEnvOverrides(undefined, ['claude:Explore'])).toEqual({});
+  });
+
+  it('空集合 / 缺省 = 不注入任何变量（零配置零行为变化）', () => {
+    expect(builtinAgentEnvOverrides('claude', [])).toEqual({});
+    expect(builtinAgentEnvOverrides('claude', undefined)).toEqual({});
+    expect(engineHasBuiltinAgentSwitches('claude')).toBe(true);
+    expect(engineHasBuiltinAgentSwitches('codex')).toBe(false);
+    expect(builtinAgentSwitchKey('claude', 'Explore')).toBe('claude:Explore');
+  });
+});
+
+describe('内置代理开关 → 涉及引擎（两条写入路径共用判定）', () => {
+  it('取变更前后两态的并集；只收台账登记过开关的引擎', () => {
+    expect(builtinAgentSwitchEngines(['claude:Explore'], undefined)).toEqual(['claude']);
+    expect(builtinAgentSwitchEngines(undefined, ['claude:Explore'])).toEqual(['claude']);
+    expect(builtinAgentSwitchEngines(['claude:Explore'], ['claude:Explore'])).toEqual(['claude']);
+    // 未登记开关的引擎 / 伪造键 / 非法项都不算（否则会白刷一遍无关引擎）。
+    expect(builtinAgentSwitchEngines(['codex:explorer', 'nope', 42 as unknown as string])).toEqual([]);
+    expect(builtinAgentSwitchEngines(undefined, undefined)).toEqual([]);
   });
 });

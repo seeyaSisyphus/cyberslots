@@ -5,7 +5,13 @@ import { ArrowDown, ArrowUp, RotateCw, X } from 'lucide-react';
 import { useAutoUpdate } from '../hooks/useAutoUpdate';
 
 import { two } from '@shared/dates';
-import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles, restoreClaudeSubagentPresets } from '@shared/subagentPresets';
+import {
+  BUILTIN_SUBAGENT_ROLES,
+  builtinAgentSwitchKey,
+  engineBuiltinAgents,
+  mergedSubagentRoles,
+  restoreClaudeSubagentPresets,
+} from '@shared/subagentPresets';
 import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
@@ -94,6 +100,9 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
       subagentRoles[engine as EngineId] = roles;
     }
   }
+  // builtinAgentSwitches（引擎内置代理的进程级 env 开关）与上面两者相反：**整体覆盖是
+  // 刻意语义** —— 勾选集即全集，取消勾选必须从集合里移除；桌面 sanitize 只收台账登记键、
+  // 空集收敛回 undefined，故这里不合并，交给顶层 spread 原样投影。
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
@@ -141,6 +150,143 @@ function Section({ title, children }: { title: string; children: ReactNode }): J
   );
 }
 
+/** 引擎编译期内置代理（与桌面 SettingsSubagents.EngineBuiltinAgentsBlock 同源同口径）：
+ *  claude 内置 Explore 的模型解析被 CLI 硬编码落 opus 别名槽位、Plan 真跟随主模型 —— 本应用
+ *  既不注册也不覆盖，但必须如实说出来，否则设置页的「跟随主模型」与引擎实际行为相反即是静默谎言。
+ *  引擎侧开关（escapeEnv）不走引擎配置面写入，而是**进程级 env 注入**：勾选集存
+ *  settings.builtinAgentSwitches，主进程 spawn 时按台账取变量名注册（值只做选择，用户值
+ *  不可能携带任意 env 名 —— 防注入）。
+ *  同名接管（takeover）是**第二个**受控口子：把来源角色的 prompt/工具/模型顶到引擎原生
+ *  agent 名上注册 —— 代价（引擎只读护栏与 CLAUDE.md 隔离失效）在块内常驻明示，
+ *  来源角色不存在时勾选行禁用并点名去恢复模板。 */
+function EngineBuiltinAgentsBlock({
+  engine,
+  commit,
+  modelLabels,
+}: {
+  engine: EngineId;
+  commit: (patch: PublicSettingsPatch) => void;
+  /** 别名槽位 → 展示名（claude；与桌面 claudeModelLabels 同源）：
+   *  内置代理文案「固定 opus 槽位 → {actual}」两端必须显示同一个真实模型名。 */
+  modelLabels?: Record<string, string>;
+}): JSX.Element | null {
+  const t = useT();
+  const settings = useRemoteStore((s) => s.settings);
+  // 下发证据档（主进程 SSOT；hook 必须在早退之前）：无档位不渲染（不编造）。
+  const evidence = useRemoteStore((s) => s.subagentApplyEvidence?.[engine]);
+  const agents = engineBuiltinAgents(engine);
+  if (agents.length === 0) return null;
+  const switches = settings?.builtinAgentSwitches ?? [];
+  const escapeEnvs = agents.map((a) => a.escapeEnv?.name).filter((v): v is string => !!v);
+  /** 开关写入（整体覆盖集合）：空集合会被桌面 sanitize 收敛回 undefined = 不注入任何变量。 */
+  const toggleSwitch = (key: string, on: boolean): void => {
+    const next = on ? [...new Set([...switches, key])] : switches.filter((v) => v !== key);
+    commit({ builtinAgentSwitches: next });
+  };
+  const storedRoles = settings?.subagentRoles?.[engine] ?? [];
+  const takeovers = settings?.builtinAgentTakeovers ?? [];
+  /** 接管写入（整体覆盖集合，与开关集同款纪律）：键 = `<engine>:<AgentId>`；
+   *  只对台账登记了 takeover 的条目开放，来源角色缺失时勾选行禁用（桌面同款语义）。 */
+  const toggleTakeover = (key: string, on: boolean): void => {
+    const next = on ? [...new Set([...takeovers, key])] : takeovers.filter((v) => v !== key);
+    commit({ builtinAgentTakeovers: next });
+  };
+  const hasTakeover = agents.some((a) => !!a.takeover);
+  return (
+    <SettingGroup>
+      <div className="px-4 py-3">
+        <div className="flex items-center gap-2">
+          <span className="text-[12px] font-medium text-ink-soft">{t('engineBuiltinAgentsTitle')}</span>
+          <span className="ml-auto shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10px] text-ink-faint">
+            {t('engineBuiltinAgentsReadonly')}
+          </span>
+        </div>
+        {agents.map((a) => {
+          const takeover = a.takeover;
+          const switchKey = builtinAgentSwitchKey(engine, a.id);
+          // {role} 与桌面同口径：优先角色显示名（用户看到的是「深度探索」），角色缺失时回落 slug。
+          const roleSlug = takeover?.appRoleSlug ?? '';
+          const roleReady = !!roleSlug && storedRoles.some((r) => r.slug === roleSlug);
+          const roleName = storedRoles.find((r) => r.slug === roleSlug)?.displayName ?? roleSlug;
+          const takeoverOn = takeovers.includes(switchKey);
+          return (
+            <div key={a.id} className="mt-2 flex items-start gap-2">
+              <span className="shrink-0 text-[12px] leading-5">{a.icon}</span>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="shrink-0 font-mono text-[11.5px] leading-5 text-ink-soft">{a.id}</span>
+                  {/* {actual}：移动端设置层没有「别名 → 实际模型 id」映射（该映射只随会话
+                      runtime 投影下发），故回落别名自身 —— 与桌面 claudeLabels[alias] ?? alias
+                      的兜底同口径；有网关重映射时桌面多显示实际模型，手机端不猜。 */}
+                  <span className="ml-auto shrink-0 whitespace-nowrap text-[10.5px] leading-5 text-ink-soft">
+                    {a.modelPolicy.kind === 'inherit'
+                      ? t('engineBuiltinAgentInherit')
+                      : t('engineBuiltinAgentAliasCap', {
+                          alias: a.modelPolicy.alias,
+                          actual: modelLabels?.[a.modelPolicy.alias] ?? a.modelPolicy.alias,
+                        })}
+                  </span>
+                </div>
+                <div className="truncate text-[10.5px] leading-4 text-ink-faint" title={a.description}>
+                  {a.description}
+                </div>
+                {/* 引擎侧开关（受控 env 注入）：本应用唯一能改写内置模型策略的口子。
+                    标签用引擎侧真实变量名，值只做选择 —— 用户值不带 env 名，杜绝任意注入。 */}
+                {a.escapeEnv && (
+                  <label className="mt-1 flex items-start gap-2 py-0.5 text-[10.5px] leading-4 text-ink-faint">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 h-4 w-4 shrink-0"
+                      style={{ accentColor: 'var(--accent)' }}
+                      checked={switches.includes(switchKey)}
+                      onChange={(e) => toggleSwitch(switchKey, e.target.checked)}
+                    />
+                    <span className="min-w-0">{t('engineBuiltinAgentEscapeToggle', { env: a.escapeEnv.name })}</span>
+                  </label>
+                )}
+                {/* 同名接管（默认关闭）：把来源角色的 prompt/工具/模型顶到引擎原生 agent 名上；
+                    来源角色缺失时禁用并点名缺谁（与桌面同款语义，不猜不造定义）。代价提示
+                    在块尾常驻一条（手机端没有悬停，不藏进 tooltip）。 */}
+                {takeover && (
+                  <label className="mt-1 flex items-start gap-2 py-0.5 text-[10.5px] leading-4 text-ink-faint">
+                    <input
+                      type="checkbox"
+                      className="mt-0.5 h-4 w-4 shrink-0 disabled:opacity-50"
+                      style={{ accentColor: 'var(--accent)' }}
+                      disabled={!roleReady && !takeoverOn}
+                      checked={takeoverOn}
+                      onChange={(e) => toggleTakeover(switchKey, e.target.checked)}
+                    />
+                    <span className="min-w-0">{t('engineBuiltinAgentTakeoverToggle', { agent: a.id, role: roleName })}</span>
+                  </label>
+                )}
+                {takeover && !roleReady && (
+                  <p className="mt-0.5 text-[10.5px] leading-4 text-warn">
+                    {t('engineBuiltinAgentTakeoverNeedsRole', { role: roleName })}
+                  </p>
+                )}
+              </div>
+            </div>
+          );
+        })}
+        {hasTakeover && (
+          <p className="mt-2 text-[10.5px] leading-4 text-ink-faint">{t('engineBuiltinAgentTakeoverHint')}</p>
+        )}
+        {evidence && (
+          <p className="mt-2 flex items-center gap-1.5 text-[10.5px] leading-4 text-ink-faint">
+            <span className={'h-1.5 w-1.5 shrink-0 rounded-full ' + (evidence === 'ack' ? 'bg-accent' : 'bg-warn')} />
+            {t(evidence === 'ack' ? 'subagentEvidenceAck' : 'subagentEvidenceAssumed')}
+          </p>
+        )}
+        {escapeEnvs.length > 0 && (
+          <p className="mt-2 text-[10.5px] leading-4 text-ink-faint">
+            {t('engineBuiltinAgentsHint', { env: escapeEnvs.join(' / ') })}
+          </p>
+        )}
+      </div>
+    </SettingGroup>
+  );
+}
 
 /** 子代理角色（引擎级作用域）：只提供模型覆盖，其余字段原样回传不丢。
  *  与桌面同源 —— 内置角色清单与「不覆盖」真值语义都来自 @shared，不另立一份。 */
@@ -149,11 +295,13 @@ function SubagentRolesSection({
   models,
   modelsAvailable,
   commit,
+  modelLabels,
 }: {
   engine: EngineId;
   models: ReadonlyArray<{ value: string; label: string }>;
   modelsAvailable: boolean;
   commit: (patch: PublicSettingsPatch) => void;
+  modelLabels?: Record<string, string>;
 }): JSX.Element | null {
   const t = useT();
   const settings = useRemoteStore((s) => s.settings);
@@ -178,6 +326,12 @@ function SubagentRolesSection({
       setRestoring(false);
     }
   };
+  /** 该角色是否是某条已启用接管的来源（是则它不再单独注册，卡面改用原生名）——与桌面
+   *  SettingsSubagents.takeoverNativeFor 同款判定，不另立一份。 */
+  const takeoverNativeFor = (roleSlug: string): string | undefined =>
+    engineBuiltinAgents(engine).find(
+      (a) => a.takeover?.appRoleSlug === roleSlug && (settings?.builtinAgentTakeovers ?? []).includes(builtinAgentSwitchKey(engine, a.id)),
+    )?.id;
   const scope = subagentCapability(engine)?.scope;
   /** 候选 = 主模型目录 ∩ 角色模型合法槽位：claude 的 'default'（跟随登录）只是
    *  主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝 —— 判定单一真源在
@@ -210,6 +364,9 @@ function SubagentRolesSection({
         {t('subagentHint', { follow: t('engineDefaultFollow') })}
         {scope === 'global' ? ` ${t('subagentScopeEngineHint')}` : ''}
       </p>
+      {/* 引擎内置代理：模型策略只读台账（claude 才有），块内唯一可改项是引擎侧 env 开关；
+         写入复用本页设置保存通道（与角色模型覆盖同一条 commit → settings.update）。 */}
+      <EngineBuiltinAgentsBlock engine={engine} commit={commit} modelLabels={modelLabels} />
       {rows.length === 0 && (
         <SettingGroup>
           <div className="space-y-3 px-4 py-3">
@@ -228,7 +385,23 @@ function SubagentRolesSection({
       )}
       <SettingGroup>
         {rows.map((r) => (
-          <SettingRow key={r.slug} label={r.displayName} hint={r.slug}>
+          <SettingRow
+            key={r.slug}
+            label={r.displayName}
+            hint={(() => {
+              const native = takeoverNativeFor(r.slug);
+              return (
+                <>
+                  {r.slug}
+                  {native && (
+                    <span className="ml-1.5 inline-block rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
+                      {t('subagentRoleTakenOver', { agent: native })}
+                    </span>
+                  )}
+                </>
+              );
+            })()}
+          >
             <MobileSelect
               title={r.displayName}
               value={r.model}
@@ -324,7 +497,7 @@ function SettingGroup({ children, className = '' }: { children: ReactNode; class
   );
 }
 
-function SettingRow({ label, hint, children }: { label: string; hint?: string; children: ReactNode }): JSX.Element {
+function SettingRow({ label, hint, children }: { label: string; hint?: ReactNode; children: ReactNode }): JSX.Element {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 transition">
       <div className="min-w-0 flex-1">
@@ -987,6 +1160,8 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 engine={selectedEngine}
                 models={engineModels}
                 modelsAvailable={selectedEngine !== 'claude' || (!catalogLoading && !!catalog?.claude?.models.length)}
+                // 别名 → 展示名（claude；两端同源）：内置代理文案用它显示真实模型名。
+                modelLabels={catalog?.claude?.modelLabels}
                 commit={commit}
               />
             )}

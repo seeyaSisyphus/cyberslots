@@ -378,3 +378,47 @@ describe('远程身份分离（remote-identity.json）', () => {
     expect(readdirSync(dir).filter((n) => n.endsWith('.tmp'))).toEqual([]);
   });
 });
+
+describe('builtinAgentSwitches 消毒（引擎内置代理的进程级开关集）', () => {
+  it('只留台账登记且带 escapeEnv 的键；伪造 env 名 / 未登记 agent / 非法项一律丢弃', () => {
+    const s = storeWith({
+      builtinAgentSwitches: [
+        'claude:Explore',
+        'claude:Plan', // 台账里 Plan 没有 escapeEnv（真跟随主模型，无需开关）
+        'claude:Explore=OTHER', // 伪造：不是台账 agent id
+        'claude:CLAUDE_CODE_DISABLE_EXPLORE_INHERIT_CAP', // 想直接塞 env 名 → 必须被丢弃
+        'codex:explorer', // 别家引擎没有登记开关
+        'claude:Explore', // 重复 → 收敛一条
+        42,
+      ],
+    }).get();
+    expect(s.builtinAgentSwitches).toEqual(['claude:Explore']);
+  });
+
+  it('空表 / 全非法 / 缺省 → undefined（不注入任何变量，回到引擎原生行为）', () => {
+    expect(storeWith({ builtinAgentSwitches: [] }).get().builtinAgentSwitches).toBeUndefined();
+    expect(storeWith({ builtinAgentSwitches: ['nope'] }).get().builtinAgentSwitches).toBeUndefined();
+    expect(storeWith(undefined).get().builtinAgentSwitches).toBeUndefined();
+  });
+
+  it('set() 通道：写入经同一套消毒（空数组 = 清空 → undefined）', () => {
+    const store = storeWith(undefined);
+    expect(store.set({ builtinAgentSwitches: ['claude:Explore', 'claude:Nope'] }).builtinAgentSwitches).toEqual(['claude:Explore']);
+    expect(store.set({ builtinAgentSwitches: [] }).builtinAgentSwitches).toBeUndefined();
+  });
+});
+
+describe('builtinAgentTakeovers 消毒（同名接管键集）', () => {
+  it('只留台账登记过 takeover 的键；其余（开关键/伪造/别家）一律丢弃', () => {
+    const s = storeWith({
+      builtinAgentTakeovers: ['claude:Explore', 'claude:Plan', 'claude:explorer', 'codex:explorer', 'claude:Explore'],
+    }).get();
+    expect(s.builtinAgentTakeovers).toEqual(['claude:Explore']);
+  });
+
+  it('空表 / 全非法 / 缺省 → undefined（不接管，回到引擎原生动作）', () => {
+    expect(storeWith({ builtinAgentTakeovers: [] }).get().builtinAgentTakeovers).toBeUndefined();
+    expect(storeWith({ builtinAgentTakeovers: ['nope'] }).get().builtinAgentTakeovers).toBeUndefined();
+    expect(storeWith(undefined).get().builtinAgentTakeovers).toBeUndefined();
+  });
+});

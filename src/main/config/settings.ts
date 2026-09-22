@@ -17,7 +17,7 @@ import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/e
 import { defaultVisionSettings } from '@shared/vision';
 import { sanitizeFsGuardRules } from '@shared/fsGuard';
 import { mergeEngineDefaultsPatch } from '@shared/engineDefaults';
-import { mergeSubagentRolesPatch } from '@shared/subagentPresets';
+import { builtinAgentSwitchKey, engineBuiltinAgent, mergeSubagentRolesPatch } from '@shared/subagentPresets';
 import { isValidSubagentModel } from '@shared/subagentCapabilities';
 import { sanitizeDeviceTrustHours, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { log } from '../log/logger';
@@ -210,6 +210,43 @@ function sanitizeSubagentRoles(raw: unknown): AppSettings['subagentRoles'] {
 
 
 /** kimi KAP 统一子代理模型（全局作用域）：'inherit' 或模型别名 + 可选 force。 */
+/** 引擎内置代理开关集：只收**台账登记过、且带 escapeEnv** 的 `<engine>:<AgentId>`
+ *  （其余一律丢弃）。用户值只做选择 —— 环境变量名永远取自代码台账，防任意 env 注入。
+ *  空/非法 → undefined = 不注入任何变量（回到引擎原生行为）。 */
+export function sanitizeBuiltinAgentSwitches(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const sep = item.indexOf(':');
+    if (sep <= 0) continue;
+    const engine = item.slice(0, sep);
+    const agent = engineBuiltinAgent(engine, item.slice(sep + 1));
+    if (!agent?.escapeEnv) continue;
+    const key = builtinAgentSwitchKey(engine, agent.id);
+    if (!out.includes(key)) out.push(key);
+  }
+  return out.length ? out : undefined;
+}
+
+/** 同名接管键集：只收**台账登记过 takeover** 的 `<engine>:<AgentId>`（其余丢弃）。
+ *  与开关集同款纪律：用户值只做选择，注册形态（原生名/来源角色）永远取自代码台账。 */
+export function sanitizeBuiltinAgentTakeovers(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const sep = item.indexOf(':');
+    if (sep <= 0) continue;
+    const engine = item.slice(0, sep);
+    const agent = engineBuiltinAgent(engine, item.slice(sep + 1));
+    if (!agent?.takeover) continue;
+    const key = builtinAgentSwitchKey(engine, agent.id);
+    if (!out.includes(key)) out.push(key);
+  }
+  return out.length ? out : undefined;
+}
+
 export function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubagentModel'] {
   if (raw === undefined) return undefined;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
@@ -838,6 +875,14 @@ function migrate(stored: Record<string, unknown>): AppSettings {
       pct(s.antigravityQuotaThreshold7d) ?? pct(s.antigravityQuotaThreshold) ?? DEFAULTS.antigravityQuotaThreshold7d,
     engineOrder: sanitizeEngineOrder(s.engineOrder),
       subagentRoles: sanitizeSubagentRoles(s.subagentRoles),
+      // 引擎内置代理开关（进程级 env 注入集）：非法条目丢弃，空表 = 不注入。
+      ...(sanitizeBuiltinAgentSwitches(s.builtinAgentSwitches)
+        ? { builtinAgentSwitches: sanitizeBuiltinAgentSwitches(s.builtinAgentSwitches) }
+        : {}),
+      // 同名接管（默认关闭）：非法键丢弃，空表 = 不接管。
+      ...(sanitizeBuiltinAgentTakeovers(s.builtinAgentTakeovers)
+        ? { builtinAgentTakeovers: sanitizeBuiltinAgentTakeovers(s.builtinAgentTakeovers) }
+        : {}),
 
     claudeMcpConfig: typeof s.claudeMcpConfig === 'string' ? s.claudeMcpConfig : DEFAULTS.claudeMcpConfig,
     claudeCliPath: typeof s.claudeCliPath === 'string' ? s.claudeCliPath : DEFAULTS.claudeCliPath,
@@ -1063,6 +1108,13 @@ export class SettingsStore {
         );
       }
       if (patch.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(patch.kimiSubagentModel);
+      // 引擎内置代理开关：整体覆盖（用户取消勾选即从集合里移除；空数组 = 清空 → undefined）。
+      if (patch.builtinAgentSwitches !== undefined) {
+        clean.builtinAgentSwitches = sanitizeBuiltinAgentSwitches(patch.builtinAgentSwitches);
+      }
+      if (patch.builtinAgentTakeovers !== undefined) {
+        clean.builtinAgentTakeovers = sanitizeBuiltinAgentTakeovers(patch.builtinAgentTakeovers);
+      }
 
     if (patch.userPricing !== undefined) clean.userPricing = sanitizeUserPricing(patch.userPricing);
     if (patch.pricingExcluded !== undefined) clean.pricingExcluded = sanitizePricingExcluded(patch.pricingExcluded);
