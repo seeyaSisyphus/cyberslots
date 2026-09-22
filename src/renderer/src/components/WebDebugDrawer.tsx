@@ -8,7 +8,7 @@
  * 提升采集级别，关闭还原。隐私红线：条目内容只进 agent 消息，不落日志。
  */
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Send, Square } from 'lucide-react';
 
@@ -22,11 +22,11 @@ import { usePasteImages } from '../hooks/usePasteImages';
 import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
-import { NET_BUCKETS, matchesNetBuckets, netBucketCounts, netBucketOf, type NetBucket } from './webDebugNetFilter';
+import { NET_BUCKETS, isCorsPreflight, matchesNetBuckets, netBucketCounts, netBucketOf, netTypeLabel, type NetBucket } from './webDebugNetFilter';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
 const CONSOLE_CAP = 300;
-const NETWORK_CAP = 100;
+const NETWORK_CAP = 1000; // 与主进程 NET_LOG_CAP 同口径（正文另有字节预算兜底）
 /** 调试抽屉高度（localStorage 记忆；顶部边条可拖动调整）。 */
 const DRAWER_H_KEY = 'cs.webDebugDrawerHeight';
 const DRAWER_H_MIN = 180;
@@ -62,6 +62,8 @@ const BUCKET_I18N: Record<NetBucket, 'dbgTypeXhr' | 'dbgTypeDoc' | 'dbgTypeCss' 
 
 /** 网络类型多选记忆（与 cs.webDebugPreserve 同款）。 */
 const TYPES_KEY = 'cs.webDebugTypes';
+/** 「隐藏 CORS 预检」记忆（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
+const HIDE_PREFLIGHT_KEY = 'cs.webDebugHidePreflight';
 /** 头部行窄于该宽度时把发送按钮收成图标+数字，给搜索框让出宽度。 */
 const NARROW_ROW_PX = 460;
 
@@ -131,7 +133,7 @@ function buildConsoleMessage(rows: WebConsoleEntry[], page: { title: string; url
   return [`Browser console logs (${rows.length}) — investigate`, '', pageLine(page), ...consoleSection(rows)].join('\n');
 }
 
-/** 请求头脱敏：剥掉 sec-* 与 cookie，authorization 值替换为 •••。 */
+/** 外发脱敏（**只用于发给 Agent 的报告**）：剥掉 sec-* 与 cookie，authorization 值替换为 •••。 */
 function sanitizeHeaders(headers: Record<string, string> | undefined): [string, string][] {
   const out: [string, string][] = [];
   for (const [k, v] of Object.entries(headers ?? {})) {
@@ -140,6 +142,14 @@ function sanitizeHeaders(headers: Record<string, string> | undefined): [string, 
     out.push([k, lk === 'authorization' ? '•••' : v]);
   }
   return out;
+}
+
+/** 面板内展示用的头：**不剥 Cookie / sec-*** —— 它们正是排查跨域、登录态问题的关键，
+ *  剥掉等于让用户对着「没有 Cookie」发呆（缺陷：ExtraInfo 没订阅时结构性看不到）。
+ *  只有 authorization（明文凭据，唯一值即致命）仍然打码。外发路径不受影响：报告走
+ *  sanitizeHeaders，见 buildNetworkMessage / networkSection。 */
+function displayHeaders(headers: Record<string, string> | undefined): [string, string][] {
+  return Object.entries(headers ?? {}).map(([k, v]) => [k, k.toLowerCase() === 'authorization' ? '•••' : v]);
 }
 
 /** 一组 header → 报告行（带标签；空则无）。 */
@@ -495,6 +505,8 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   // 网络类型多选：空集 = 不筛（等价 Chrome 的 All）；localStorage 记忆。
   const [types, setTypes] = useState<Set<NetBucket>>(readNetTypes);
   const [onlyFailed, setOnlyFailed] = useState(false);
+  /** 隐藏 CORS 预检（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
+  const [hidePreflight, setHidePreflight] = useState<boolean>(() => localStorage.getItem(HIDE_PREFLIGHT_KEY) === '1');
   // 低频开关（仅失败 / 保留日志 / 全选）收进「更多」行内面板 —— 把常驻宽度让给搜索框。
   const [moreOpen, setMoreOpen] = useState(false);
   // 头部行窄态：发送按钮收成图标 + 数字，避免 400px 级右面板把搜索框挤没。
@@ -616,9 +628,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const filteredNetwork = useMemo(() => networkEntries.filter((e) => {
     if (q && !e.url.toLowerCase().includes(q)) return false;
     if (!matchesNetBuckets(e, types)) return false;
+    if (hidePreflight && isCorsPreflight(e)) return false;
     if (onlyFailed && !isNetFail(e)) return false;
     return true;
-  }), [networkEntries, q, types, onlyFailed]);
+  }), [networkEntries, q, types, onlyFailed, hidePreflight]);
 
   // 网络失败计数：tab 标签角标（网络 3），不受搜索/过滤器影响。
   const netFailCount = useMemo(() => networkEntries.filter(isNetFail).length, [networkEntries]);
@@ -980,6 +993,19 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               {t('dbgOnlyFailed')}
             </label>
           )}
+          {tab === 'network' && (
+            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
+              <input
+                type="checkbox"
+                checked={hidePreflight}
+                onChange={(e) => {
+                  localStorage.setItem(HIDE_PREFLIGHT_KEY, e.target.checked ? '1' : '0');
+                  setHidePreflight(e.target.checked);
+                }}
+              />
+              {t('dbgHidePreflight')}
+            </label>
+          )}
           <Tip content={t('dbgPreserveHint')}>
             <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
               <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
@@ -1150,10 +1176,21 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
               {netDetailTab === 'headers' && (
                 <>
                   <div className="mb-1 font-semibold text-ink">{t('dbgReqHeaders')}</div>
-                  {sanitizeHeaders(netDetail.reqHeaders).length === 0 ? (
-                    <div className="text-ink-faint">{t('dbgNoData')}</div>
+                  {displayHeaders(netDetail.reqHeaders).length === 0 ? (
+                    // partial（只采到响应、没采到请求）：明写原因 + **可用/缺失/范围三行清单** ——
+                    // 用户真正想知道的是「这一行还剩下什么能用、影响面有多大」，而不是笼统的「无数据」。
+                    netDetail.partial ? (
+                      <div className="space-y-0.5">
+                        <div className="text-warn">{t('dbgReqHeadersMissing')}</div>
+                        <div className="text-ink-faint">{t('dbgPartialAvailable')}</div>
+                        <div className="text-ink-faint">{t('dbgPartialMissing')}</div>
+                        <div className="text-ink-faint">{t('dbgPartialScope')}</div>
+                      </div>
+                    ) : (
+                      <div className="text-ink-faint">{t('dbgNoData')}</div>
+                    )
                   ) : (
-                    sanitizeHeaders(netDetail.reqHeaders).map(([k, v]) => (
+                    displayHeaders(netDetail.reqHeaders).map(([k, v]) => (
                       <Tip content={`${k}: ${v}`} key={`req:${k}`} onlyOverflow>
                         <div className="truncate">
                           <span className="text-accent">{k}:</span> {v}
@@ -1162,10 +1199,10 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     ))
                   )}
                   <div className="mb-1 mt-3 font-semibold text-ink">{t('dbgResHeaders')}</div>
-                  {sanitizeHeaders(netDetail.resHeaders).length === 0 ? (
+                  {displayHeaders(netDetail.resHeaders).length === 0 ? (
                     <div className="text-ink-faint">{t('dbgNoData')}</div>
                   ) : (
-                    sanitizeHeaders(netDetail.resHeaders).map(([k, v]) => (
+                    displayHeaders(netDetail.resHeaders).map(([k, v]) => (
                       <Tip content={`${k}: ${v}`} key={`res:${k}`} onlyOverflow>
                         <div className="truncate">
                           <span className="text-accent">{k}:</span> {v}
@@ -1173,6 +1210,8 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                       </Tip>
                     ))
                   )}
+                  {/* 明写脱敏口径：面板里看得见 Cookie 是排查需要，外发报告里不会有 */}
+                  <div className="mt-3 text-[10.5px] leading-4 text-ink-faint">{t('dbgHeadersSendNote')}</div>
                 </>
               )}
               {netDetailTab === 'payload' && (
@@ -1188,6 +1227,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                     {netDetail.bodyTruncated && <div className="mb-1 text-warn">{t('dbgTruncated')}</div>}
                     <JsonBody text={netDetail.body} />
                   </>
+                ) : netDetail.bodyTruncated ? (
+                  // 正文被缓冲预算丢掉了（条目还在）——明写原因，别显示成「没有响应体」
+                  <div className="text-warn">{t('dbgBodyDropped')}</div>
                 ) : (
                   <div className="text-ink-faint">{t('dbgNoData')}</div>
                 )
@@ -1215,7 +1257,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             const key = `n:${e.id}`;
             const label = netRowLabel(e.url, pageUrl);
             return (
-              <div key={key} className="flex items-center gap-1.5 px-2 py-0.5 transition hover:bg-bg-hover">
+              <Fragment key={key}>
+              {/* 导航分隔（preserve 开时不清缓冲，没有它两页的请求读不出边界） */}
+              {e.navStart && (
+                <div className="flex items-center gap-2 px-2 pt-1.5 pb-0.5 text-[10px] leading-3 text-ink-faint">
+                  <span className="h-px min-w-2 flex-1 bg-line" />
+                  {t('dbgNavDivider')}
+                  <span className="h-px min-w-2 flex-1 bg-line" />
+                </div>
+              )}
+              <div className="flex items-center gap-1.5 px-2 py-0.5 transition hover:bg-bg-hover">
                 <input
                   type="checkbox"
                   checked={selected.has(key)}
@@ -1232,6 +1283,11 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                 >
                   <span className="shrink-0 w-14 text-center rounded bg-bg-input px-1 font-mono text-[10px] leading-4 text-ink-soft">{e.method}</span>
                   <span className={`shrink-0 w-7 font-mono text-[11px] leading-4 ${statusClass(e)}`}>{e.error ? 'ERR' : (e.status ?? '…')}</span>
+                  {/* type 列（Chrome 同款）：预检显式标 preflight，子 target 附 ·worker/·iframe ——
+                      同一 OPTIONS 出现在两个分类里，靠这一列自解释 */}
+                  <span className={`shrink-0 w-[58px] truncate font-mono text-[10px] leading-4 ${isCorsPreflight(e) ? 'text-warn' : 'text-ink-faint'}`}>
+                    {netTypeLabel(e)}
+                  </span>
                   <Tip content={e.url} onlyOverflow>
                     <span className="min-w-0 flex-1 truncate font-mono text-[11px] leading-4 text-ink-soft">
                       {/* 跨域才有 host 前缀（暗色弱化），同源直接是接口路径 */}
@@ -1241,6 +1297,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
                   </Tip>
                 </button>
               </div>
+              </Fragment>
             );
           })
         ) : (

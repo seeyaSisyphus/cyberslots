@@ -41,6 +41,25 @@ export function matchesNetBuckets(e: Pick<WebNetworkEntry, 'type' | 'url'>, sele
   return selected.size === 0 || selected.has(netBucketOf(e));
 }
 
+/**
+ * CORS 预检判定（跨域 OPTIONS 的预检那一跳：CDP 给 `type=Other`，响应阶段变 `Preflight`）。
+ *
+ * **它不是重复条目**：预检与本体在网络上就是两个独立的 HTTP 事务（不同 requestId、不同
+ * type、方法不同），Chrome 同样显示两行，靠 Type 列区分。**禁止做去重** —— 去重会把
+ * 「预检失败导致本体没发出去」这类最需要诊断的情形抹掉。同源 OPTIONS 不触发预检，
+ * 只落一条且 type 是 XHR/Fetch，因此不会被这里命中。
+ */
+export function isCorsPreflight(e: Pick<WebNetworkEntry, 'type' | 'method'>): boolean {
+  return e.method === 'OPTIONS' && /^(other|preflight)$/i.test(e.type);
+}
+
+/** 行内 type 列显示值（Chrome 有独立 Type 列；本面板靠它解释「同一个 OPTIONS 为何出现两次」）：
+ *  预检显式标 `preflight`，其余用桶名；子 target 的请求附 `·worker` / `·iframe` 归属。 */
+export function netTypeLabel(e: Pick<WebNetworkEntry, 'type' | 'url' | 'method' | 'targetKind'>): string {
+  const base = isCorsPreflight(e) ? 'preflight' : netBucketOf(e);
+  return e.targetKind ? `${base}·${e.targetKind}` : base;
+}
+
 /** 各桶条数（chip 右侧灰字用）。调用方传的是**未筛选**的全量条目 —— 计数不随筛选变化，
  *  与 tab 上的失败角标同一口径，避免"一筛计数就变 0"的迷惑。 */
 export function netBucketCounts(entries: readonly Pick<WebNetworkEntry, 'type' | 'url'>[]): Record<NetBucket, number> {

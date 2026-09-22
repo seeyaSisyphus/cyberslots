@@ -238,28 +238,26 @@ describe('WebDebugDrawer 网络同 id 增量更新', () => {
     expect(text.indexOf('/first')).toBeLessThan(text.indexOf('/second'));
   });
 
-  it('封顶 100：第 101 条新 id 顶掉最旧，同批中间条目的覆盖仍保留在原位置', async () => {
-    const many = Array.from({ length: 100 }, (_, i) =>
+  it('封顶提升到 1000：150 并发不再被裁到 100 条；覆盖中间条目仍保留原位置', async () => {
+    const many = Array.from({ length: 150 }, (_, i) =>
       net({ id: `e${i + 1}`, url: `http://localhost:4511/item-${String(i + 1).padStart(3, '0')}` }),
     );
     const { host } = await mountNetwork(many);
     expect(host.textContent).toContain('/item-001');
-    expect(host.textContent).toContain('/item-100');
+    expect(host.textContent).toContain('/item-150');
 
-    // 同一次 flush 里：中间一条被覆盖（状态码补进来）+ 顶入第 101 条
+    // 覆盖中间一条（状态码补进来）+ 顶入第 151 条：都远未触顶，最旧的一条必须还在
     await emitNetwork([
       net({ id: 'e50', url: 'http://localhost:4511/item-050', status: 500 }),
-      net({ id: 'e101', url: 'http://localhost:4511/item-101' }),
+      net({ id: 'e151', url: 'http://localhost:4511/item-151' }),
     ]);
-
     const text = host.textContent ?? '';
-    expect(text).not.toContain('/item-001'); // 最旧被丢弃，与主进程 netLog.shift() 同口径
-    expect(text).toContain('/item-100');
-    expect(text).toContain('/item-101');
+    expect(text).toContain('/item-001'); // 旧口径 100 条封顶时这里早就没了
+    expect(text).toContain('/item-151');
     expect(text).toContain('500');
-    // 覆盖不挪位：被更新的中间条目仍在它原来的相邻位置之间
-    expect(text.indexOf('/item-050')).toBeLessThan(text.indexOf('/item-051'));
+    expect(text.indexOf('/item-050')).toBeLessThan(text.indexOf('/item-051')); // 覆盖不挪位
   });
+
 });
 
 describe('WebDebugDrawer 发送前提示词弹窗布局防溢出', () => {
@@ -481,5 +479,78 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
     expect(host.textContent).toContain(translate('dbgPreserve')); // 面板仍在
+  });
+});
+
+describe('WebDebugDrawer 类型列 / 预检 / 导航分隔 / 正文丢弃', () => {
+  const pre = net({ id: 'p1', method: 'OPTIONS', url: 'https://api.other.test/cors', type: 'Preflight', status: 204 });
+  const post = net({ id: 'b1', method: 'POST', url: 'https://api.other.test/cors', type: 'Fetch', status: 200 });
+  const sameOpt = net({ id: 's1', method: 'OPTIONS', url: 'http://localhost:4511/opt-same', type: 'XHR', status: 200 });
+  const workerReq = net({ id: 'w1', url: 'http://localhost:4511/api/w', type: 'Fetch', status: 200, targetKind: 'worker' });
+
+  it('type 列：预检标 preflight、同源 OPTIONS 归 xhr、子 target 附归属后缀', async () => {
+    const { host } = await mountNetwork([pre, post, sameOpt, workerReq]);
+    const cells = [...host.querySelectorAll('span')].map((s) => s.textContent ?? '');
+    expect(cells).toContain('preflight');
+    expect(cells).toContain('xhr·worker');
+    // 只有跨域那条 OPTIONS 标 preflight；同源 OPTIONS 与本体都归 xhr（两行）
+    expect(cells.filter((c) => c === 'preflight')).toHaveLength(1);
+    expect(cells.filter((c) => c === 'xhr')).toHaveLength(2);
+  });
+
+  it('「隐藏 CORS 预检」只藏预检那一跳（本体与同源 OPTIONS 不动）', async () => {
+    const { host } = await mountNetwork([pre, post, sameOpt]);
+    expect((host.textContent?.match(/OPTIONS/g) ?? [])).toHaveLength(2);
+    await act(async () => {
+      moreButton()?.click();
+    });
+    await act(async () => {
+      checkboxByLabel(translate('dbgHidePreflight'))?.click();
+    });
+    expect((host.textContent?.match(/OPTIONS/g) ?? [])).toHaveLength(1); // 只剩同源那条
+    expect(host.textContent).toContain('/opt-same');
+  });
+
+  it('1000 条封顶：第 1001 条顶掉最旧（渲染端与主进程 NET_LOG_CAP 同口径）', async () => {
+    const many = Array.from({ length: 1001 }, (_, i) =>
+      net({ id: `e${i + 1}`, url: `http://localhost:4511/item-${String(i + 1).padStart(4, '0')}` }),
+    );
+    const { host } = await mountNetwork(many);
+    const text = host.textContent ?? '';
+    expect(text).not.toContain('/item-0001'); // 最旧被顶出
+    expect(text).toContain('/item-0002');
+    expect(text).toContain('/item-1001');
+  });
+
+  it('导航分隔：带 navStart 的条目上方渲染分隔标记', async () => {
+    const { host } = await mountNetwork([
+      net({ id: 'n1', url: 'http://localhost:4511/first' }),
+      net({ id: 'n2', url: 'http://localhost:4511/second', navStart: true }),
+    ]);
+    expect(host.textContent).toContain(translate('dbgNavDivider'));
+  });
+
+  it('partial 行不是笼统「无数据」：列清可用 / 缺失 / 影响范围', async () => {
+    const { host } = await mountNetwork([
+      net({ id: 'p1', method: '?', url: 'https://cdn.other.test/frame.js', type: 'Script', status: 200, partial: true, targetKind: 'iframe' }),
+    ]);
+    await clickRow('/frame.js');
+    const text = host.textContent ?? '';
+    expect(text).toContain(translate('dbgReqHeadersMissing'));
+    expect(text).toContain(translate('dbgPartialAvailable')); // 还剩下什么能用
+    expect(text).toContain(translate('dbgPartialMissing'));   // 到底缺了什么
+    expect(text).toContain(translate('dbgPartialScope'));     // 影响面边界
+    // 请求头区块里不应再出现笼统的「（无数据）」（响应头区块没有头时仍会显示，故按区块断言）
+    const reqHeaderBlock = [...host.querySelectorAll('div')].find((d) => d.textContent === translate('dbgReqHeaders'));
+    const titleRow = reqHeaderBlock?.nextElementSibling;
+    expect(titleRow?.textContent).not.toContain(translate('dbgNoData'));
+    expect(titleRow?.textContent).toContain(translate('dbgReqHeadersMissing'));
+  });
+
+  it('正文被缓冲预算丢弃时明写原因（不显示成「没有响应体」）', async () => {
+    const { host } = await mountNetwork([net({ id: 'n1', url: 'http://localhost:4511/api/x', status: 200, bodyTruncated: true })]);
+    await clickRow('/api/x');
+    await clickDetailTab(translate('dbgResponse'));
+    expect(host.textContent).toContain(translate('dbgBodyDropped'));
   });
 });

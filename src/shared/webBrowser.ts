@@ -396,7 +396,17 @@ export interface WebErrorReport {
 export interface WebConsoleEntry { id: number; level: 'log' | 'info' | 'warn' | 'error' | 'debug'; text: string; source?: string; ts: number }
 
 /** 单条网络请求（CDP Network 域；postData 截 8KB、body 截 64KB）。 */
-export interface WebNetworkEntry { id: string; method: string; url: string; type: string; status?: number; error?: string; reqHeaders: Record<string, string>; postData?: string; resHeaders?: Record<string, string>; body?: string; bodyTruncated?: boolean; ts: number }
+export interface WebNetworkEntry { id: string; method: string; url: string; type: string; status?: number; error?: string; reqHeaders: Record<string, string>; postData?: string; resHeaders?: Record<string, string>; body?: string; bodyTruncated?: boolean; ts: number;
+  /** 请求侧事件漏采（只拿到响应，故 method='?' 且 reqHeaders 为空）——面板据此明写原因，
+   *  而不是笼统显示「无数据」（见 onNetResponse 的 stub 分支）。 */
+  partial?: boolean;
+  /** 子 target（OOPIF / Worker）归属：非空表示该请求发生在这个 session 里，
+   *  面板据此把跨域 iframe / worker 的请求与页面自身的请求区分开。 */
+  sessionId?: string;
+  targetKind?: string;
+  /** 该条目是「一次主帧导航之后的第一条」——面板在其上方画一条导航分隔线
+   *  （preserve 开时不清空缓冲，没有这条线两页的请求读不出边界）。 */
+  navStart?: boolean }
 
 /** 调试数据全量快照（webDebugSnapshot 返回）。 */
 export interface WebDebugSnapshot { console: WebConsoleEntry[]; network: WebNetworkEntry[] }

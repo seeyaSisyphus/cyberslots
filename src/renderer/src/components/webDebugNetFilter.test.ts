@@ -8,7 +8,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { matchesNetBuckets, NET_BUCKETS, netBucketCounts, netBucketOf, type NetBucket } from './webDebugNetFilter';
+import { isCorsPreflight, matchesNetBuckets, NET_BUCKETS, netBucketCounts, netBucketOf, netTypeLabel, type NetBucket } from './webDebugNetFilter';
 
 const at = (type: string, url = 'http://localhost:4511/x'): { type: string; url: string } => ({ type, url });
 const sel = (...b: NetBucket[]): Set<NetBucket> => new Set(b);
@@ -43,6 +43,31 @@ describe('netBucketOf', () => {
     expect(netBucketOf(at('', 'http://localhost:4511/assets/app.js?v=2'))).toBe('js');
     expect(netBucketOf(at('', 'http://localhost:4511/assets/app.js#v2'))).toBe('js'); // 与 .css 那条口径对齐（含 #）
     expect(netBucketOf(at('', 'http://localhost:4511/stream'))).toBe('other');
+  });
+});
+
+describe('isCorsPreflight / netTypeLabel（缺陷：「同一个 OPTIONS 出现在两个分类」）', () => {
+  it('跨域 OPTIONS 的预检跳被认出（type=Other 或 Preflight 都算）', () => {
+    expect(isCorsPreflight({ type: 'Other', method: 'OPTIONS' })).toBe(true);
+    expect(isCorsPreflight({ type: 'Preflight', method: 'OPTIONS' })).toBe(true);
+  });
+
+  it('同源 OPTIONS 与「应用自己发的跨域 OPTIONS 本体」都不算预检', () => {
+    expect(isCorsPreflight({ type: 'XHR', method: 'OPTIONS' })).toBe(false);   // 同源：不触发预检
+    expect(isCorsPreflight({ type: 'Fetch', method: 'OPTIONS' })).toBe(false); // 本体那一跳
+    expect(isCorsPreflight({ type: 'Fetch', method: 'POST' })).toBe(false);
+  });
+
+  it('type 列：预检显式标 preflight（否则会被读成「重复的 OPTIONS」）', () => {
+    expect(netTypeLabel({ type: 'Preflight', method: 'OPTIONS', url: 'https://x.test/cors' })).toBe('preflight');
+    expect(netTypeLabel({ type: 'Other', method: 'OPTIONS', url: 'https://x.test/cors' })).toBe('preflight');
+    expect(netTypeLabel({ type: 'Fetch', method: 'POST', url: 'https://x.test/cors' })).toBe('xhr');
+    expect(netTypeLabel({ type: 'XHR', method: 'OPTIONS', url: 'http://x.test/opt' })).toBe('xhr');
+  });
+
+  it('type 列：子 target（OOPIF / Worker）的请求附归属后缀', () => {
+    expect(netTypeLabel({ type: 'Fetch', method: 'GET', url: 'http://x.test/api/w', targetKind: 'worker' })).toBe('xhr·worker');
+    expect(netTypeLabel({ type: 'Document', method: 'GET', url: 'http://x.test/f', targetKind: 'iframe' })).toBe('doc·iframe');
   });
 });
 
