@@ -28,7 +28,8 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 const dirs: string[] = [];
 afterEach(() => {
   vi.useRealTimers();
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  // 同 undo 测试：Windows 句柄未释放会 EPERM，用 Node 原生重试吸收抖动。
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-us-'));

@@ -28,7 +28,8 @@ vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
 
 const dirs: string[] = [];
 afterEach(() => {
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  // 在途落盘/句柄未释放时 Windows 会 EPERM：Node 原生重试（并行跑全量时实测抖动）
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-undo-'));
@@ -215,15 +216,17 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     await sm.undoToMessage('s1', 'u2');
 
     expect(goalStatus.has('s1')).toBe(false);
-    // goal.update 经 16ms 合批窗口后随 IPC.engineEvent 批量下发。
-    await new Promise((r) => setTimeout(r, 100));
-    const goalPush = send.mock.calls.find(
-      (call) =>
-        call[0] === IPC.engineEvent &&
-        Array.isArray(call[1]) &&
-        (call[1] as unknown[]).some((e) => (e as { event?: { type?: string } }).event?.type === 'goal.update'),
-    );
-    expect(goalPush).toBeTruthy();
+    // goal.update 经 ~16ms 合批窗口后随 IPC.engineEvent 批量下发。**轮询而非死等**：
+    // 固定 sleep(100ms) 在全量并行跑（Windows 定时器 flush 被拖慢）时会偶发假红，
+    // 与业务无关；vi.waitFor 只在真没下发时才超时。
+    const goalPushed = (): boolean =>
+      send.mock.calls.some(
+        (call) =>
+          call[0] === IPC.engineEvent &&
+          Array.isArray(call[1]) &&
+          (call[1] as unknown[]).some((e) => (e as { event?: { type?: string } }).event?.type === 'goal.update'),
+      );
+    await vi.waitFor(() => expect(goalPushed()).toBe(true));
   });
 
   it('回退前无 goal 状态：不广播 goal.update（避免无意义投影刷新）', async () => {

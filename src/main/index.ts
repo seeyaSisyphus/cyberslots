@@ -622,8 +622,12 @@ function startApp(): void {
     // 会话台账变更（远程新建/归档、cron 无头会话等）→ 直接推全量列表给渲染层，
     // 桌面侧栏与主进程台账保持同步（此前远程新建的对话要重启才出现在桌面侧栏；
     // 改为携带 payload 后渲染层无需再防抖+IPC 回拉，窗口隐藏/后台节流时也不延迟）。
+    // 走 listForBroadcast：**广播**剥掉 contextSeed（切引擎全量交接的种子可达
+    // 1.2M 字符，而渲染层从不消费它）；**落盘不剥** —— sessions.json 是种子的
+    // 持久化真源，剥了重启后新会话首条 prompt 的上下文就丢了。见
+    // SessionManager.projectMetasForBroadcast 的注释。
     sessions.onMetasChanged(() => {
-      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.sessionMetasChanged, sessions!.list());
+      if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.sessionMetasChanged, sessions!.listForBroadcast());
     });
     // 定时任务列表变更（任务触发消耗：一次性任务自动停用/删除、lastRunAt/lastResult
     // 回写；远程编辑等）→ 直接推全量列表给渲染层，总控台 cron 条与定时任务面板

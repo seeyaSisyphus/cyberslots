@@ -13,7 +13,7 @@ import { basename, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchHandover, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
@@ -83,11 +83,12 @@ import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { resolveModelContextWindow } from './modelContextWindow';
 import { contextOverflowNotice } from '@shared/contextWindowNotice';
-import { effectiveVisionDeadlineMs } from '@shared/vision';
+import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
-import { serializeHistory } from './historySeed';
+import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, replaySeedBudget, serializeHistory, serializeHistoryWithStats } from './historySeed';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
+import { claudeProjectSlug, claudeTranscriptSupported, encodeClaudeTranscript, writeClaudeTranscript, type ClaudeCodecStats } from './codec/claudeCodec';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -107,6 +108,53 @@ interface LiveSession {
    *  待接续的后台任务，破坏完成语义。 */
   bgAlive: number;
   bgPending: number;
+}
+
+/** 切引擎交接的**瞬时回执**：forkToEngineInner 写入，首条 prompt **投递成功即清**
+ *（与 contextSeed 同一时刻，但不共用条件 —— 原生档没有种子），会话删除 /
+ *  disposeAll 时清。刻意**不放** SessionMeta（它会
+ *  整表落 sessions.json —— 真实种子统计没有必要持久化），也**不改** forkToEngine
+ *  的返回形状（SessionMeta 被 IPC/RPC 契约锁定）。只有 cron 运行台账需要它：
+ *  无人值守场景里台账是唯一披露面，而轮内硬截断（truncated）无法从 plan 推算。 */
+export interface EngineHandoverReceipt {
+  /** 本次交接实际使用的档位。 */
+  mode: 'full' | 'recent';
+  /** **实带**轮数（= SeedStats.turns − SeedStats.droppedTurns；后者是历史口径的
+   *  总轮数，别混用）。实测值，非按 plan 推算。 */
+  turns: number;
+  /** 整轮省略数（**不**反映轮内尾部截断）。 */
+  droppedTurns: number;
+  /** 轮内尾部硬截断：单轮超长时 droppedTurns 可为 0 而本值为真。 */
+  truncated: boolean;
+  /** 真实种子字符数（含视觉转写）；estTokens 由调用方按此换算。
+   *  **原生档例外**：该值是落盘 JSONL 的字符数，含 base64 图片（一张 4MB 截图 ≈ 5.6M
+   *  字符），按 1 token/字符 换算成 token 会离谱夸大（真实图片 token 按尺寸计，约 1–2k）。
+   *  消费方见 `native` 为真时**不得**把它当 token 估算，改用 nativeStats 的件数披露。 */
+  seedChars: number;
+  /** 是否走原生 transcript 交接（codec）：为真时 seedChars 不可用于 token 换算。 */
+  native: boolean;
+  /** 原生档的结构件数（文本档缺省）：台账/公告据此如实披露交接了什么。 */
+  nativeStats?: { toolCalls: number; images: number; imagesSkipped: number };
+}
+
+/**
+ * 会话 meta 的**广播**投影：剥掉 contextSeed。
+ *
+ * 为什么只剥广播、不剥落盘：contextSeed 是一次性的上下文种子，重启后新会话的
+ * 首条 prompt 仍要靠它重播（投递成功才清），`sessions.json` 是它的持久化真源 ——
+ * 剥了落盘等于重启后丢上下文。而广播只是渲染层刷新侧栏/运行态的视图，渲染层与
+ * 手机端**从不消费**该字段（grep 复核：src/renderer/** 与 mobile/** 无读取；
+ * 远程旁路早已走 settingsProjection 的 toSessionSummary 剥离口径），单条种子却
+ * 可达 1.2M 字符（SEED_ABSOLUTE_MAX_CHARS）—— 每次会话元数据变更整表搬运纯属
+ * 白烧 IPC。
+ */
+export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
+  return metas.map((m) => {
+    if (m.contextSeed === undefined) return m; // 绝大多数会话无种子：原引用直出
+    const copy: SessionMeta = { ...m };
+    delete copy.contextSeed;
+    return copy;
+  });
 }
 
 
@@ -209,6 +257,10 @@ export class SessionManager {
   /** forkToEngine 同键在途 promise —— 双击/超时重试只汇合到同一次切换，
    *  不会为每个重复请求各自创建一个新引擎分支。 */
   private readonly forkEngineInflight = new Map<string, Promise<SessionMeta>>();
+  /** 切引擎交接的瞬时回执（键 = fork 产物会话 id；见 EngineHandoverReceipt）。
+   *  生命周期与 meta.contextSeed 一致：forkToEngineInner 写入 → 首条 prompt 投递
+   *  成功随种子一起清 / 会话删除清 / disposeAll 清。 */
+  private readonly handoverReceipts = new Map<string, EngineHandoverReceipt>();
   /** 各会话活跃 goal 状态（goal.update 事件维护）— 见 onEngineEvent。
    *  存状态而非布尔：cancel 联动暂停只对未终结的活跃态生效（blocked/complete
    *  已终结，再 pause 会把终态改回 paused）；挂起闸门沿用「非 complete 即占用」。 */
@@ -938,6 +990,19 @@ export class SessionManager {
     const metas = [...this.sessions.values()].map((s) => s.meta);
     const familyTimes = computeFamilyTimestamps(metas);
     return metas.sort((a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt));
+  }
+
+  /** 广播口径的会话列表（剥掉 contextSeed；落盘不受影响 —— 见
+   *  projectMetasForBroadcast 里「为什么只剥广播不剥落盘」）。 */
+  listForBroadcast(): SessionMeta[] {
+    return projectMetasForBroadcast(this.list());
+  }
+
+  /** 切引擎交接的瞬时回执（只读；缺席 = undefined，调用方回落自身推算）。
+   *  返回浅拷贝，防调用方改到内部台账。 */
+  handoverReceipt(sessionId: string): EngineHandoverReceipt | undefined {
+    const r = this.handoverReceipts.get(sessionId);
+    return r ? { ...r } : undefined;
   }
 
   async create(req: SessionCreateRequest): Promise<SessionMeta> {
@@ -1825,6 +1890,10 @@ export class SessionManager {
         s.meta.contextSeed = undefined;
         this.persistMetas();
       }
+      // 交接回执与种子同生命周期：**投递成功即清**。刻意放在 seedAttached 之外 ——
+      // 原生 transcript 交接没有 contextSeed（seedAttached 恒 false），挂在种子上
+      // 会让回执滞留到会话删除；投递失败时两者都要留着等重试（上面 if 同理）。
+      this.handoverReceipts.delete(s.meta.id);
       log.info('session', 'prompt turn completed', { sessionId, ms: Date.now() - promptStart });
     } catch (err) {
       // 原生文档发送失败的自动纠偏：错误明确指向「不支持该文档类型」时记负缓存，
@@ -1978,15 +2047,25 @@ export class SessionManager {
       // 已有种子本就是这次的全量历史（startsWith 命中，重复重启/重入）不重复灌；
       // 只是合流/迁移一句话注记（或旧版 note-only 残留）则前置全量历史、注记
       // 保留在尾部。
+      // 分支会话（parentId/chained）此前一律不补种 —— 它们 fork 时已带 contextSeed，
+      // 再灌会双份。但**原生 transcript 交接**的分支（codec：种子不在 meta 里，直接
+      // 写引擎原生会话文件）与「种子已被首条 prompt 清空」的后续降级都**没有待注入
+      // 种子**：此刻引擎侧白纸、本地却有完整历史，不补就是无声失忆（分割线还宣称
+      // 「原生交接 N 轮」）。故放开为「无待注入种子时，分支会话同样补」。
+      const pendingSeed = s.meta.contextSeed;
       if (
         wasResume &&
         priorEngineSessionId &&
         priorEngineSessionId !== engineSessionId &&
-        !s.meta.parentId &&
-        !s.meta.chained &&
+        (!pendingSeed || (!s.meta.parentId && !s.meta.chained)) &&
         this.getMessages(s.meta.id).length > 0
       ) {
-        const seed = serializeHistory(this.getMessages(s.meta.id));
+        // 预算 = 本会话已知窗口的一半（可投递性优先）：种子是作为**一条消息**
+        // 塞给引擎的，超出窗口就根本发不出去（实测大会话全量种子 7,000 万字符）。
+        // 比旧行为（恒 40k）更完整，又不会因「全量」把引擎打爆。
+        const seed = serializeHistoryWithStats(this.getMessages(s.meta.id), undefined, {
+          budget: replaySeedBudget(this.lastUsageSnapshot.get(s.meta.id)?.size),
+        }).text;
         const existing = s.meta.contextSeed;
         if (!existing?.startsWith(seed)) {
           s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
@@ -2172,6 +2251,9 @@ export class SessionManager {
   /** 共享 server 引擎（opencode/kimi）的待生效标记：全局作用域，改一份影响该
    *  引擎全部会话，所以要等**该引擎任一会话都不在跑**才允许重启 server。 */
   private readonly sharedSubagentApplyPending = new Set<EngineId>();
+  /** 各引擎最近一次下发的证据档（ack = 引擎回执 / assumed = 只算已投递）。
+   *  由适配器的 subagents.update 事件写入（SSOT 在主进程），随 apply 状态一起推送。 */
+  private readonly subagentEvidence = new Map<EngineId, 'ack' | 'assumed'>();
 
   /** 标记子代理配置「待生效」。两处调用：设置变更（全局角色表）与会话覆盖变更。
    *  hotApply 引擎（claude）不入队 —— 它回合边界自会下发。 */
@@ -2308,7 +2390,13 @@ export class SessionManager {
     } else {
       pending = this.subagentApplyPending.get(engine)?.size ?? 0;
     }
-    return { engine, pending, degraded: this.subagentApplyDegradedFor(engine) };
+    const evidence = this.subagentEvidence.get(engine);
+    return {
+      engine,
+      pending,
+      degraded: this.subagentApplyDegradedFor(engine),
+      ...(evidence ? { evidence } : {}),
+    };
   }
 
   private notifySubagentApply(engine: EngineId): void {
@@ -2345,6 +2433,7 @@ export class SessionManager {
       ...this.subagentApplyPending.keys(),
       ...this.sharedSubagentApplyPending,
       ...degradedNow,
+      ...this.subagentEvidence.keys(),
     ]);
     for (const engine of engines) this.notifySubagentApply(engine);
   }
@@ -2581,9 +2670,13 @@ export class SessionManager {
   async forkToEngine(
     sessionId: string,
     engine: SessionMeta['engine'],
-    opts?: { modelId?: string; effort?: string },
+    opts?: EngineSwitchOptions,
   ): Promise<SessionMeta> {
-    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}`;
+    // 单飞键必须把交接档位算进去：同一次点击的重复请求汇合，但「全量」与
+    // 「只带最近 N 轮」是两次不同的用户决策，绝不能互相吞掉对方的结果。
+    const ho = opts?.handover;
+    const hoKey = ho?.mode === 'recent' ? `recent:${Math.max(1, Math.floor(ho.turns))}` : 'full';
+    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${hoKey}`;
     const inflight = this.forkEngineInflight.get(key);
     if (inflight) return inflight;
     const task = this.forkToEngineInner(sessionId, engine, opts);
@@ -2596,6 +2689,128 @@ export class SessionManager {
   }
 
   /**
+   * 切引擎的目标模型/思考档解析 —— **唯一真源**：`planEngineSwitch`（预检）
+   * 与 `forkToEngineInner`（真切）必须完全同链，否则预检量的是 A 模型的窗口、
+   * 实际切到 B 模型，闸门形同虚设。链同 create 的默认链（settings.engineDefaults）：
+   * opts 显式值 > 目标引擎配置默认（仅真正换引擎时）> 当前会话值（同引擎续聊）。
+   */
+  private resolveSwitchTarget(
+    src: { meta: SessionMeta },
+    engine: SessionMeta['engine'],
+    opts?: EngineSwitchOptions,
+  ): { engineChanged: boolean; targetModel: string; targetEffort: string | undefined } {
+    const engineChanged = engine !== src.meta.engine;
+    const defaults = this.settings.get().engineDefaults?.[engine];
+    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
+    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
+    return {
+      engineChanged,
+      targetModel: opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId),
+      targetEffort: opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort),
+    };
+  }
+
+  /**
+   * 切引擎预检（纯测量）：**不建会话、不建 worktree、不写盘、不改 meta** ——
+   * 「拒绝/让用户决策」必须发生在任何副作用之前，所以双端先问这里再动手。
+   *
+   * seedChars 是**下界估算**：这里刻意不跑视觉转写（昂贵、且转写描述会再加
+   * 字符），真切的种子只会 ≥ 这个值；tight 阈值（SEED_TIGHT_RATIO）因此留了
+   * 余量。窗口解析不到一律 tier 'unknown'（契约：不猜值）——unknown 不拦切换。
+   */
+  async planEngineSwitch(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    opts?: EngineSwitchOptions,
+  ): Promise<EngineSwitchPlan> {
+    const src = this.require(sessionId);
+    const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
+    const { targetModel } = this.resolveSwitchTarget(src, engine, opts);
+    // 全量口径测量（不注入图片转写）：与 forkToEngineInner 的 full 档同函数、
+    // 只差 imageDescs，故是实际种子的下界。
+    const measured = serializeHistoryWithStats(history, undefined, { budget: 'full' });
+    const seedChars = history.length ? measured.text.length : 0;
+    const estTokens = estimateSeedTokens(seedChars);
+    const window = targetModel
+      ? await resolveModelContextWindow(engine, targetModel, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog })
+      : undefined;
+    const base = { seedChars, estTokens, turns: measured.turns, targetModelId: targetModel };
+    // 空历史：forkToEngine 走原地换引擎（无上下文可迁），恒 ok。
+    if (!history.length) return { tier: 'ok', ...base, ...(window ? { window, ratio: 0 } : {}) };
+    // 与窗口无关的**绝对可投递闸门**：窗口未知（antigravity 恒不报窗口、claude
+    // 习得表未命中）时没有分母可判，此前一律放行 —— 实测 7,754 万字符的种子会
+    // 原样落 sessions.json、随 meta 广播、并作为一条消息塞给引擎（必然失败，且
+    // 仅在投递成功后才清种子 → 永久残留）。超过任何现实窗口可容量的种子，
+    // 无论窗口是否已知一律按 over 拒绝。
+    if (seedChars > SEED_ABSOLUTE_MAX_CHARS) {
+      return { tier: 'over', ...base, ...(window && window > 0 ? { window, ratio: estTokens / window } : {}) };
+    }
+    if (!window || window <= 0) return { tier: 'unknown', ...base };
+    // 判「装得下」必须对着**可用窗口**（窗口扣掉引擎自身开销的预留），否则会在
+    // 边界上撒谎：说装得下、真实首条请求却 400。ratio 仍按原始窗口算（双端文案
+    // 展示的是「占窗口多少」，用户面语义）。
+    const usable = window * (1 - SEED_RESERVE_RATIO);
+    const ratio = estTokens / window;
+    const tier = estTokens <= usable * SEED_TIGHT_RATIO ? 'ok' : estTokens <= usable ? 'tight' : 'over';
+    return { tier, ...base, window, ratio };
+  }
+
+  /**
+   * claude 原生 transcript 交接（最高保真档）：把统一消息日志（IR）合成为
+   * **claude 自己的**会话文件 `~/.claude/projects/<slug(cwd)>/<engineSessionId>.jsonl`，
+   * 让新会话首条 prompt 的 `--resume <engineSessionId>` 把历史当**自己的真回合**
+   * 读（真 tool_use/tool_result 配对、真图片块），取代「压成一段纯文本种子」。
+   * 格式可行性由探针 scripts/probe-claude-transcript-synth.mjs 实测（全 PASS）。
+   *
+   * 返回 undefined = **没有**走原生档（能力闸门不放行 / 编码抛错 / 写盘失败），
+   * 调用方一律回落文本种子。失败必须留痕：compatAudit（降级记账）+ log.warn ——
+   * 「禁静默吞错」是硬契约，用户可见披露另由分割线承担（文案随 native 统计变化）。
+   *
+   * 项目目录与同引擎 fork（forkClaudeTranscript）同源：`homedir()/.claude/projects`
+   * 下按同一个 slug 规则定位 —— 两处若分叉，resume 会找不到文件而**静默开新会话**
+   *（ClaudeAdapter 对 resume 目标缺失只 log.warn），历史看着像凭空丢了。
+   */
+  private nativeClaudeHandover(
+    cwd: string,
+    model: string,
+    history: UnifiedMessage[],
+  ): { engineSessionId: string; chars: number; stats: ClaudeCodecStats } | undefined {
+    if (!claudeTranscriptSupported()) {
+      // 能力闸门关（未来按 CLI 版本收口时才会走到）：不留静默 —— 记账 + 告警。
+      compatAudit.record('claude', 'rejected-method', 'native transcript handover not supported by this CLI/build');
+      log.warn('session', 'native transcript handover unsupported, falling back to text seed', { cwd });
+      return undefined;
+    }
+    // 新会话的引擎侧 id 由**我们**预生成：它既是 `--resume <id>` 的目标，也是
+    // 文件名 —— 两者不同源就 resume 不到（claude 不接受「指定 id 但文件叫别的」）。
+    const engineSessionId = randomUUID();
+    try {
+      const { jsonl, stats } = encodeClaudeTranscript(history, { sessionId: engineSessionId, cwd, model });
+      const path = writeClaudeTranscript(join(homedir(), '.claude', 'projects', claudeProjectSlug(cwd)), engineSessionId, jsonl);
+      // 披露口径与文本种子**同单位**（字符数）：回执的 seedChars 被 cron 台账按
+      // 1 token/字符换算，两档换单位会让台账数字悄悄变味。
+      const chars = jsonl.length;
+      log.info('session', 'native claude transcript synthesized', {
+        engineSessionId,
+        path,
+        chars,
+        turns: stats.turns,
+        toolCalls: stats.toolCalls,
+        images: stats.images,
+        imagesSkipped: stats.imagesSkipped,
+        skipped: stats.skipped,
+      });
+      return { engineSessionId, chars, stats };
+    } catch (err) {
+      // CompatAuditKind 只有四档（unknown-event/rejected-method/parse-error/model-drift）：
+      // 本地「合成/落盘失败」最贴近 parse-error（我方解析/编码链路出错），不新增枚举。
+      compatAudit.record('claude', 'parse-error', `native handover failed: ${err instanceof Error ? err.message : String(err)}`);
+      log.warn('session', 'native claude transcript handover failed, falling back to text seed', { cwd, engineSessionId }, err);
+      return undefined;
+    }
+  }
+
+  /**
    * “换引擎继续聊”：历史重放式分支到另一个引擎（引擎侧无法跨引擎
    * 迁移会话，所以始终走 contextSeed 前缀注入）。数据上是新会话（干净的
    * 分支模型，父会话原生上下文完整保留可无损回切），视觉上接管父会话：
@@ -2604,18 +2819,35 @@ export class SessionManager {
   private async forkToEngineInner(
     sessionId: string,
     engine: SessionMeta['engine'],
-    opts?: { modelId?: string; effort?: string },
+    opts?: EngineSwitchOptions,
   ): Promise<SessionMeta> {
     const src = this.require(sessionId);
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
-    const engineChanged = engine !== src.meta.engine;
-    // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults）：
-    // 切引擎时换用目标引擎配置的默认模型/思考深度，显式传入 opts 时优先。
-    const defaults = this.settings.get().engineDefaults?.[engine];
-    const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
-    const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
-    const targetModel = opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId);
-    const targetEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort);
+    // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults，与
+    // planEngineSwitch 共用 resolveSwitchTarget 单一真源）。
+    const { engineChanged, targetModel, targetEffort } = this.resolveSwitchTarget(src, engine, opts);
+    // 交接档位（缺省 = 全量，信息无损）与预检结果。预检必须在**任何副作用之前**
+    // （worktreeService.forkFrom / sessions.set / 引擎侧建会话）算出来，否则
+    // 「装不下就拒绝」会留下半个切换。
+    const handover: EngineSwitchHandover = opts?.handover ?? { mode: 'full' };
+    const plan = await this.planEngineSwitch(sessionId, engine, opts);
+    if (handover.mode === 'full' && plan.tier === 'over') {
+      // 全量装不下（窗口已知超可用窗口 / 窗口未知但种子超绝对可投递上限）：
+      // 不静默裁剪、不替用户做有损选择 —— 抛错让调用方（桌面/手机预检框）请
+      // 用户自己决策。此刻零副作用。
+      const target = `${ENGINE_LABELS[engine]}·${plan.targetModelId}`;
+      throw new Error(
+        plan.window
+          ? L(
+              `上下文全量交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，${target} 的窗口 ≈${plan.window} tokens。请改选「只带最近 N 轮」，或先在原会话里压缩上下文再切换。`,
+              `Full-context handover does not fit the target window: ${plan.turns} turns ≈${plan.estTokens} tokens vs ${target} window ≈${plan.window} tokens. Choose "recent N turns only", or compact the original session first.`,
+            )
+          : L(
+              `历史过大，无法整体交接：${plan.turns} 轮 ≈${plan.estTokens} tokens，且 ${target} 的窗口未知（引擎未上报）——已超过任何现实窗口的可投递上限。请改选「只带最近 N 轮」，或先在原会话里压缩上下文再切换。`,
+              `History too large to hand over in full: ${plan.turns} turns ≈${plan.estTokens} tokens, and the ${target} window is unknown (never reported) — beyond what any realistic window can accept. Choose "recent N turns only", or compact the original session first.`,
+            ),
+      );
+    }
     // 空白会话（一条消息都没有）：原地换引擎 — 无历史可保、无上下文可迁，
     // fork 只会留下一个毫无意义的空祖先（侧栏 ⎇ 噪音）；等价于新会话页
     // 重选引擎：不产生分支链、不写切换分割线；contextSeed（多根工作区提示）
@@ -2675,11 +2907,42 @@ export class SessionManager {
     // 判定是否命中视觉配置 —— 命中则把历史图片转写为文字描述注入种子，
     // 让纯文本目标模型能看到历史里的图；转写成功的登记 textedImages。
     const targetModelId = targetModel;
-    const seedImages = await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
-    if (seedImages.size) {
+    // 交接口径：全量（缺省，信息无损）或用户显式选定的「只带最近 N 轮」。
+    // recent 档的 N 夹到 ≥1（0 轮交接等于什么都不带，只可能是入参脏）。
+    const recentTurns = handover.mode === 'recent' ? Math.max(1, Math.floor(handover.turns) || 1) : 0;
+    // ★ 原生 transcript 交接（claude 目标 + 全量档 + 装得下）：历史不再压成一段
+    // 纯文本种子，而是合成为 claude 自己的会话文件 —— 两个前提缺一不可：
+    //   · 目标必须是 claude（本 codec 只管 claude 的原生格式）；
+    //   · 全量档（recent 档是有损口径，用户已明确选择「只带 N 轮」，没有「保留
+    //     真结构」的诉求，且 recent 档按轮裁剪需要逐轮重排 transcript，v1 不做）。
+    // 原生档**不注入 contextSeed**（否则历史进两遍：transcript 一遍 + 种子一遍），
+    // 也**不跑历史图片转写**（图片原样内联，转写纯属浪费一次视觉调用）。
+    // 视觉桥名单（settings.vision.targets，单一真源 @shared/vision 的 isVisionTarget）：
+    // 用户在名单里声明「这个引擎+模型看不了图，请把图转写成文字」。原生档内联的是
+    // **真图片块** —— 与这条声明直接冲突（且文本档正好是走转写的那档），故命中即
+    // 不用原生档，回落文本种子（转写描述）。
+    const visionBridged = isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, targetModelId));
+    const native =
+      engine === 'claude' && !visionBridged && handover.mode === 'full' && plan.tier !== 'over' && history.length > 0
+        ? this.nativeClaudeHandover(cwd, targetModelId, history)
+        : undefined;
+    const seedImages = native
+      ? undefined
+      : await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
+    if (seedImages?.size) {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
       if (ok.length) this.textedImages.set(id, new Set(ok));
     }
+    const seed = native
+      ? undefined
+      : handover.mode === 'recent'
+        ? serializeHistoryWithStats(history, seedImages, { budget: SEED_MAX_CHARS, recentTurns })
+        : serializeHistoryWithStats(history, seedImages, { budget: 'full' });
+    // 披露口径（分割线/回执/日志共用的数）：原生档取编码统计与 JSONL 字符数，
+    // 文本档取种子统计与种子字符数 —— 两档都必须如实（说错数字比不说更糟），
+    // 且**同单位**（字符数；回执的 seedChars 会被 cron 台账按 1 token/字符换算）。
+    const seedText = seed?.text ?? '';
+    const carriedChars = native ? native.chars : seedText.length;
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
@@ -2690,11 +2953,15 @@ export class SessionManager {
       workspaceRoots,
       // 隔离身份：换引擎同样新建独立检出（forkFrom，携带全部代码）。
       worktree: forkedWorktree ?? src.meta.worktree,
-      engineSessionId: undefined,
+      // 原生档：**预置**引擎侧 id = 合成 transcript 的文件名 —— 首条 prompt 的
+      // `--resume` 直接命中它（文本档保持 undefined，由引擎自己回填）。
+      engineSessionId: native?.engineSessionId,
       title: src.meta.title.replace(/^[⑂⇄] /, ''), // 视觉连续：沿用原标题，不加分支前缀
       parentId: src.meta.id,
       chained: true, // 侧栏把父会话折叠进本分支（同一条对话只显示最新叶子）
-      contextSeed: serializeHistory(history, seedImages),
+      // 原生档不建 contextSeed 键（历史已由 transcript 原生承载，再注入即双重）：
+      // 与其余「无种子会话」形状一致（projectMetasForBroadcast 按 undefined 判等）。
+      ...(seedText ? { contextSeed: seedText } : {}),
       // 切到不同引擎时重置模型（否则沿用上一个引擎的模型名）；空串 = 目标引擎用其默认。
       modelId: targetModel,
         subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
@@ -2712,25 +2979,127 @@ export class SessionManager {
       locked: false,
     };
     this.sessions.set(id, { meta, adapter: undefined, adapterLastUsedAt: Date.now(), bgAlive: 0, bgPending: 0 });
+    // 交接瞬时回执：把**真实**种子统计（含轮内截断）留给 cron 台账 —— 见
+    // EngineHandoverReceipt（不进 SessionMeta、不改 IPC/RPC 返回形状）。键是新
+    // 会话 id；首条 prompt **投递成功即清**（见 promptInner，与种子同一时刻，
+    // 但独立于 seedAttached —— 原生档没有种子），会话删除 / disposeAll 也清。
+    this.handoverReceipts.set(id, {
+      mode: handover.mode,
+      // SeedStats.turns 是**历史口径**总轮数（含被省略的），台账/公告要的是实带
+      // 轮数 → 减掉整轮省略数（轮内截断不改轮数，另由 truncated 披露）。
+      // 原生档：轮数取编码统计（真写进行里的用户回合数），无省略/无截断概念
+      //（整份历史都编码进了文件），seedChars 报落盘 JSONL 的字符数（与文本档
+      // 同单位：cron 台账按 1 token/字符 换算，换单位会让台账数字悄悄变味）。
+      turns: native ? native.stats.turns : Math.max(0, (seed?.turns ?? 0) - (seed?.droppedTurns ?? 0)),
+      droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
+      truncated: native ? false : (seed?.truncated ?? false),
+      seedChars: carriedChars,
+      // 原生档必须标记：seedChars 在此是含 base64 的 JSONL 字符数，消费方不得当 token 用。
+      native: !!native,
+      ...(native
+        ? {
+            nativeStats: {
+              toolCalls: native.stats.toolCalls,
+              images: native.stats.images,
+              imagesSkipped: native.stats.imagesSkipped,
+            },
+          }
+        : {}),
+    });
     this.persistMetas();
-    // 聊天区呈现为原地换引擎：历史原样带入 + 一条切换分割线。
+    // 聊天区呈现为原地换引擎：历史原样带入 + 一条切换分割线。分割线是**诚实
+    // 回执**（契约）：必须说清这次到底带了多少轮、约多少 token，有损档必须披露
+    // 省略了多少轮 —— 静默的有损交接是这次改造要根除的问题。
+    // 原生档同口径：报轮数 + 工具调用数 + 内联图片数（**与文本档文案可区分**，
+    // 用户一眼能看出这次走的是原生交接还是文本种子）。原生档不报 token 估算：
+    // 真值是文件字节，换算成 token 只是估算，不如直接报结构件数有意义。
+    // 原生档没有文本种子：token 估算取**预检测量值**（取 0 会让 tight 公告写出
+    // 「本次交接 ≈0 tokens」这种自相矛盾的句子）。注意该值来自纯文本测量（预检
+    // 不跑图片转写、也不含 codec 内联的 base64 图片）→ 图片多的会话会**低估**真实
+    // 占用；文案用「≈」表述，且此时用户已在切后的上下文环里看到真实占用。
+    const actualTokens = native ? plan.estTokens : estimateSeedTokens(seedText.length);
+    // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
+    // 只报轮数会让「仅带最近 N 轮」看起来一字未少。
+    const truncZh = seed?.truncated ? '，尾部另有截断' : '';
+    const truncEn = seed?.truncated ? ', tail truncated' : '';
+    const skippedImagesZh = native && native.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张未内联` : '';
+    const skippedImagesEn = native && native.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} not inlined` : '';
     const divider: UnifiedMessage = {
       kind: 'system',
       id: randomUUID(),
       turnId: -1,
-      text: L(
-        `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]}，上下文已接续`,
-        `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]}, context carried over`,
-      ),
+      text: native
+        ? L(
+            `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · 原生交接 ${native.stats.turns} 轮（${native.stats.toolCalls} 次工具调用、${native.stats.images} 张图片${skippedImagesZh}）`,
+            `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · native transcript handover, ${native.stats.turns} turns (${native.stats.toolCalls} tool calls, ${native.stats.images} images${skippedImagesEn})`,
+          )
+        : L(
+            handover.mode === 'recent'
+              ? `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · 仅带最近 ${recentTurns} 轮（省略 ${seed?.droppedTurns ?? 0} 轮${truncZh}）`
+              : `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · 全量交接 ${seed?.turns ?? 0} 轮 ≈${actualTokens} tokens${truncZh}`,
+            handover.mode === 'recent'
+              ? `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · last ${recentTurns} turns only (${seed?.droppedTurns ?? 0} omitted${truncEn})`
+              : `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · full handover, ${seed?.turns ?? 0} turns ≈${actualTokens} tokens`,
+          ),
       createdAt: Date.now(),
     };
     await this.saveMessages(id, [...history, divider]);
+    // tight：装得下但占新窗口偏高 —— 提示用户在目标引擎里压缩上下文；原会话
+    // 完整保留（干净分支模型），随时可回切。
+    if (plan.tier === 'tight' && plan.window) {
+      const pct = Math.round((plan.ratio ?? 0) * 100);
+      await this.appendSystemNote(id, {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          `⚠ 上下文已接近目标引擎窗口上限：本次交接 ≈${actualTokens} tokens / ${ENGINE_LABELS[engine]}·${plan.targetModelId} 窗口 ≈${plan.window} tokens（≈${pct}%），建议在目标引擎里压缩上下文后再继续；原会话完整保留，可随时回切。`,
+          `⚠ Context is close to the target window limit: this handover ≈${actualTokens} tokens vs ${ENGINE_LABELS[engine]}·${plan.targetModelId} window ≈${plan.window} tokens (≈${pct}%). Consider compacting in the target engine; the original conversation is kept intact and you can switch back anytime.`,
+        ),
+        createdAt: Date.now(),
+      });
+    }
+    // recent 档：有损必须披露（省了几轮 / 尾部是否截断 + 原会话仍在，可重切）。
+    // 单轮超长时 droppedTurns 可能为 0 而 truncated 为真，故两个条件都要看。
+    // 原生档恒无省略/截断（整份历史都编码进文件）→ 不产生此公告。
+    if (!native && ((seed?.droppedTurns ?? 0) > 0 || seed?.truncated)) {
+      const dropped = seed?.droppedTurns ?? 0;
+      const detailZh = seed?.truncated
+        ? `带过来的部分还有尾部截断（最近 ${recentTurns} 轮中较早内容被砍）`
+        : `更早 ${dropped} 轮未随行`;
+      const detailEn = seed?.truncated
+        ? `the carried part was also tail-truncated (earlier content within the last ${recentTurns} turns was cut)`
+        : `${dropped} earlier turns were omitted`;
+      await this.appendSystemNote(id, {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          `本次仅带最近 ${recentTurns} 轮，${detailZh}（原会话完整保留，可切回或用更多轮数重切）。`,
+          `Only the most recent ${recentTurns} turns were carried; ${detailEn} (the original conversation is kept intact — switch back or retry with more turns).`,
+        ),
+        createdAt: Date.now(),
+      });
+    }
     log.info('session', 'session forked to engine', {
       sessionId: id,
       parentId: src.meta.id,
       fromEngine: src.meta.engine,
       toEngine: engine,
       historyMessages: history.length,
+      handoverMode: handover.mode,
+      // 交接实现类别：排障时先看这个 —— native-transcript = 合成 claude 原生会话；
+      // text-seed = 回落/不适用时的文本种子。
+      handoverKind: native ? 'native-transcript' : 'text-seed',
+      handoverTurns: native ? native.stats.turns : handover.mode === 'recent' ? recentTurns : (seed?.turns ?? 0),
+      engineSessionId: native?.engineSessionId,
+      toolCalls: native?.stats.toolCalls,
+      images: native?.stats.images,
+      imagesSkipped: native?.stats.imagesSkipped,
+      droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
+      truncated: native ? false : (seed?.truncated ?? false),
+      carriedChars,
+      tier: plan.tier,
     });
     return meta;
   }
@@ -2914,7 +3283,12 @@ export class SessionManager {
       // 进度提示和「跳过历史转写」按钮；这里若逐张转写，视觉端点慢/挂起时
       // 会把「回退一个提问」拖成数分钟到十几分钟（用户实测）。
       // 种子因此按路径文本渲染历史图片（旧有零网络降级行为），下条消息会补注。
-      s.meta.contextSeed = truncated.length > 0 ? serializeHistory(truncated) : undefined;
+      // 预算 = 本会话已知窗口的一半：回退后重播的是「用户显式保留的那部分历史」，
+      // 不该再被静默裁到 40k（比旧行为完整），但也不能超过引擎一次能吞下的量。
+      s.meta.contextSeed =
+        truncated.length > 0
+          ? serializeHistoryWithStats(truncated, undefined, { budget: replaySeedBudget(this.lastUsageSnapshot.get(sessionId)?.size) }).text
+          : undefined;
       this.persistMetas();
       log.info('session', 'undo to message completed', {
         sessionId,
@@ -3299,6 +3673,24 @@ export class SessionManager {
       log.info('session', 'subagent roles refreshed', { sessionId, engine: s.meta.engine });
     }
     // spawn 级配置（codex/omp）要挂起进程才生效：逐个引擎入队，空闲即挂起。
+    for (const engine of engines) this.markSubagentApplyPending(engine);
+  }
+
+  /** 引擎内置代理覆盖变更（进程级 env 开关 + 同名接管，如 claude「Explore 跟随主模型」）：与
+   *  refreshSubagentRoles 同一套生效路径 —— 活跃会话只记账待生效，换进程发生在
+   *  下一条 prompt 的回合边界；未启动的会话在 spawn 时读取最新设置。
+   *  只对**涉及开关的引擎**刷新（本应用目前只有 claude 登记了可改写的内置策略）。 */
+  refreshBuiltinAgentOverrides(changed?: EngineId[]): void {
+    const settings = this.settings.get();
+    const engines = new Set<EngineId>(changed ?? [...this.sessions.values()].map((s) => s.meta.engine));
+    for (const [sessionId, s] of this.sessions) {
+      if (!engines.has(s.meta.engine)) continue;
+      s.adapter?.setBuiltinAgentSwitches?.(settings.builtinAgentSwitches);
+      s.adapter?.setBuiltinAgentTakeovers?.(settings.builtinAgentTakeovers);
+      if (s.adapter?.setBuiltinAgentSwitches || s.adapter?.setBuiltinAgentTakeovers) {
+        log.info('session', 'builtin agent overrides refreshed', { sessionId, engine: s.meta.engine });
+      }
+    }
     for (const engine of engines) this.markSubagentApplyPending(engine);
   }
 
@@ -4045,6 +4437,7 @@ export class SessionManager {
     this.sessions.delete(sessionId);
     this.goalStatus.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
+    this.handoverReceipts.delete(sessionId);
     this.changes.clear(sessionId);
     // 最后一个使用该 cwd 的会话被删 → 影子仓库整体销毁（其快照对象已无任何
     // 台账引用，留着只是垃圾）。归档会话仍占引用（可还原、可回退）。
@@ -5524,6 +5917,7 @@ export class SessionManager {
     this.turnRetries.clear();
     this.retryPromptMarkers.clear();
     this.turnError.clear();
+    this.handoverReceipts.clear(); // 交接瞬时回执：进程级出口一并清（不落盘）
     // 优雅退出冲账：适配器树杀之前抓所有在途回合快照入兜底台账（append 进
     // writeChain，由下方 flush 落盘 —— prod 路径 before-quit 会 await 本方法）。
     for (const [sessionId, inflight] of this.inFlightTurn) {
@@ -5682,6 +6076,10 @@ export class SessionManager {
           // OS 沙盒会硬拦写的引擎）。
           extraWritableRoots: extraRoots,
           availableModels,
+          // 角色 → 配置模型（供卡面在引擎未自报模型时按角色收敛推断 + 漂移对账）。
+          subagentRoleModels: Object.fromEntries(
+            this.resolveSubagentDefs(meta).filter((d) => d.model).map((d) => [d.slug, d.model as string]),
+          ),
           modelInputModalities: codexModelInputModalities,
           // 回合活性看门狗分钟数（0 = 关，全引擎统一设置）。
           turnTimeoutMin: settings.engineTurnTimeoutMin,
@@ -5842,6 +6240,9 @@ export class SessionManager {
           unattended: !!meta.raceId,
             // 子代理角色（全局会话覆盖后的最终态）；空数组/undefined = 完全不下发。
             subagentRoles: this.resolveSubagentDefs(meta),
+            // 引擎内置代理的引擎侧开关（进程级 env；空 = 照引擎原样，不注入任何变量）。
+            builtinAgentSwitches: this.settings.get().builtinAgentSwitches,
+            builtinAgentTakeovers: this.settings.get().builtinAgentTakeovers,
           // claude 原生分叉：首个 prompt 以 --fork-session 从此父 id 分支。
           forkFromSessionId: meta.forkPendingFromId,
           // 额外 MCP 服务器配置（可选；~/.claude MCP 仍自动加载）。browser/computer
@@ -6106,6 +6507,16 @@ export class SessionManager {
       // 引擎有事件产出即视为近期使用；后台任务状态等周期性事件也会因此
       // 让会话保持常驻，避免账本非零窗口内被 sweep 误杀。
       if (s.adapter) this.noteAdapterUse(s);
+      // 下发证据档（**主进程 SSOT**）：applied 且非 degraded = 引擎回执（ack）；
+      // 回执超时/被拒（degraded）= assumed，只算已投递。变更即推送，桌面与手机读同一份，
+      // 避免各端自行推导「是否真生效」而分叉（投递 ≠ 生效）。
+      if (event.type === 'subagents.update' && event.applied) {
+        const evidence = event.degraded === true ? 'assumed' : 'ack';
+        if (this.subagentEvidence.get(s.meta.engine) !== evidence) {
+          this.subagentEvidence.set(s.meta.engine, evidence);
+          this.notifySubagentApply(s.meta.engine);
+        }
+      }
       if (event.type === 'session.status') {
         s.meta.status = event.status;
         // Engine process died unexpectedly (kimi/codex/omp ACP adapters emit
@@ -6362,7 +6773,11 @@ export class SessionManager {
         // （promptInner 前缀注入，成功后清空、失败保留 —— 复用既有种子机制）。
         // 不转发渲染层：用户可见提示由伴随的 error 事件承载。
         if (!s.meta.contextSeed && this.getMessages(s.meta.id).length > 0) {
-          const seed = serializeHistory(this.getMessages(s.meta.id));
+          // 预算同 resume 降级补种：引擎侧上下文已不可信，本地历史是唯一真源，
+          // 但要先保证这条种子**发得出去**（≤ 已知窗口的一半）。
+          const seed = serializeHistoryWithStats(this.getMessages(s.meta.id), undefined, {
+            budget: replaySeedBudget(this.lastUsageSnapshot.get(s.meta.id)?.size),
+          }).text;
           s.meta.contextSeed = seed;
           this.persistMetas();
           log.warn('session', 'engine context lost — history serialized into contextSeed', {

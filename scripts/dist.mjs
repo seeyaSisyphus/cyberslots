@@ -116,7 +116,7 @@ function builderArgs() {
   }
   // 指定了单/双目标就按指定目标打；不带目标参数时走 electron-builder.yml
   // 的 win.target（固定为 nsis + zip 两种）。
-  return targets.length > 0 ? ['--win', ...targets] : ['--win'];
+  return targets.length > 0 ? ['--win', '--publish', 'never', ...targets] : ['--win', '--publish', 'never'];
 }
 
 /**

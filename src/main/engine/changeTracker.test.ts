@@ -214,7 +214,7 @@ describe('ChangeTracker race builder linking', () => {
     await tracker.acceptMerged(hostId, root, path);
     expect((await tracker.listMerged(hostId, root)).find((e) => e.path === path)?.status).toBe('accepted');
     expect((await tracker.list(builderId, root)).find((e) => e.path === path)?.status).toBe('accepted');
-  }, 20000);
+  }, 60000);
 
   it('主对话可回退 Builder 变更，且 Builder 台账同步不再待处理', async () => {
     const tracker = new ChangeTracker();

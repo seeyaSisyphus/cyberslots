@@ -191,6 +191,48 @@ describe('startRuntimeInner：cwd 绑死引擎降级重播与锚点刷新', () =
     expect(meta.engineSessionCwd).toBe(src);
   });
 
+  it('chained 分支且无待注入种子（原生 transcript 交接后被静默降级）→ 补种，不再无声失忆', async () => {
+    // 原生 codec 交接：历史写进引擎原生会话文件，meta 里**没有** contextSeed。
+    // 若引擎侧 resume 静默降级成新会话，旧判定（!parentId && !chained）会挡掉补种
+    // ——引擎白纸、本地却有全量历史，用户看到分割线宣称「原生交接 N 轮」却失忆。
+    const sm = makeSM();
+    const msgs = [userMsg('u1', 1), textMsg('a1', 1)];
+    const meta = metaOf('s4', 'claude', {
+      cwd: SRC(),
+      engineSessionId: 'old-claude-id',
+      engineSessionCwd: SRC(),
+      parentId: 'p1',
+      chained: true,
+    });
+    writeMessages('s4', msgs);
+    const live = injectSession(sm, meta);
+    stubBuildAdapter(sm, 'fresh-claude-id');
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(meta.engineSessionId).toBe('fresh-claude-id');
+    expect(meta.contextSeed).toBe(serializeHistory(msgs)); // 补种生效
+  });
+
+  it('chained 分支但已有待注入种子 → 保持既有语义（不双份灌）', async () => {
+    const sm = makeSM();
+    const msgs = [userMsg('u1', 1)];
+    const meta = metaOf('s5', 'claude', {
+      cwd: SRC(),
+      engineSessionId: 'old-claude-id2',
+      parentId: 'p1',
+      chained: true,
+      contextSeed: '分支自带的注记',
+    });
+    writeMessages('s5', msgs);
+    const live = injectSession(sm, meta);
+    stubBuildAdapter(sm, 'fresh-claude-id2');
+
+    await (sm as unknown as { startRuntime: (s: Live) => Promise<void> }).startRuntime(live);
+
+    expect(meta.contextSeed).toBe('分支自带的注记'); // 不被覆盖
+  });
+
   it('非 cwd 绑死引擎（kimi）：经典降级重播不变，且不写 cwd 锚点', async () => {
     const sm = makeSM();
     const msgs = [userMsg('u1', 1)];

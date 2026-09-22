@@ -9,7 +9,7 @@ import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } fr
 
 import type { AnswerPermissionRequest, FsCreateKind, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -35,7 +35,7 @@ import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
 import { readEngineConfigs } from './config/engineConfigs';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
-import { changedSubagentRoleEngines } from '@shared/subagentPresets';
+import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
 import { invalidateStorageUsage, scanStorageUsage } from './storage/storageUsage';
 import { fetchOmpCatalogCached } from './engine/omp/resolveOmp';
 import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity';
@@ -230,8 +230,12 @@ export function registerIpc(
     const meta = await sessions.fork(sessionId, opts);
     return attachCronRail(sessions, cron, meta, sessionId);
   });
-  handle(IPC.sessionForkEngine, async (_e, sessionId: string, engine: EngineId) => {
-    const meta = await sessions.forkToEngine(sessionId, engine);
+  // 切引擎预检：纯测量（不建会话/不建 worktree），双端据此决定是否弹决策框。
+  handle(IPC.sessionEngineSwitchPlan, (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) =>
+    sessions.planEngineSwitch(sessionId, engine, opts),
+  );
+  handle(IPC.sessionForkEngine, async (_e, sessionId: string, engine: EngineId, opts?: EngineSwitchOptions) => {
+    const meta = await sessions.forkToEngine(sessionId, engine, opts);
     return attachCronRail(sessions, cron, meta, sessionId);
   });
   handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
@@ -306,6 +310,18 @@ export function registerIpc(
     // 都不该把没改的引擎白挂起一次，共享 server 更不该被无谓重启）。
     if (patch.subagentRoles !== undefined) {
       sessions.refreshSubagentRoles(changedSubagentRoleEngines(before.subagentRoles, next.subagentRoles));
+    }
+    // 引擎内置代理开关（进程级 env，如 claude「Explore 跟随主模型」）：对 before/after
+    // 涉及的引擎刷新 —— 活跃会话记账待生效（下一条 prompt 换进程），未启动会话
+    // spawn 时读新值；空表 = 回到引擎原生（不注入任何变量）。
+    if (patch.builtinAgentSwitches !== undefined || patch.builtinAgentTakeovers !== undefined) {
+      // 判定与手机 RPC 同源（builtinAgentSwitchEngines / builtinAgentTakeoverEngines）：
+      // 两条写入路径少一处刷新就会出现「一端改了生效、另一端改了静默失效」。
+      const engines = new Set<EngineId>([
+        ...builtinAgentSwitchEngines(before.builtinAgentSwitches, next.builtinAgentSwitches),
+        ...builtinAgentTakeoverEngines(before.builtinAgentTakeovers, next.builtinAgentTakeovers),
+      ]);
+      if (engines.size) sessions.refreshBuiltinAgentOverrides([...engines]);
     }
     // kimi 统一子代理模型是 host 级（server 换代重启才生效）：这里显式请求落地——
     // host 内的指纹自动换代已被移除（那会打断在途回合），少了这一步改设置永不生效。
