@@ -570,6 +570,7 @@ export function toRemoteCronTask(t: CronTask, metas: SessionMeta[]): RemoteCronT
     serial: t.serial,
     stopOnError: t.stopOnError,
     switchEngine: t.switchEngine,
+    handover: t.handover,
     onceAt: t.onceAt,
     onceAfter: t.onceAfter,
     createdAt: t.createdAt,

@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import type { CronTask, EngineEvent, SessionMeta } from '@shared/types';
+import type { CronTask, EngineEvent, EngineSwitchPlan, SessionMeta } from '@shared/types';
+import type { EngineHandoverReceipt } from '../engine/SessionManager';
 
 const state = vi.hoisted(() => ({ dir: '' }));
 
@@ -23,6 +24,7 @@ vi.mock('../config/engineConfigs', () => ({
 }));
 
 import { CronService } from './CronService';
+import { CRON_HANDOVER_MAX_RECENT } from './cronHandover';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { notifyWithSession } from '../notify';
 
@@ -81,6 +83,10 @@ function makeService(opts?: {
   promptImpl?: (id: string) => Promise<void>;
   notificationsError?: boolean;
   parallelConcurrency?: number;
+  /** 切引擎预检的桩（缺省 undefined = 引擎窗口未知，计划按全量档走）。 */
+  plan?: EngineSwitchPlan;
+  /** 主进程交接瞬时回执的桩（缺省 undefined = 回执缺席 → 回落 plan 推算路径）。 */
+  receipt?: EngineHandoverReceipt;
 }) {
   const metas = opts?.metas ?? [meta('s1'), meta('s2')];
   const listeners = new Map<string, Set<(e: EngineEvent) => void>>();
@@ -106,6 +112,8 @@ function makeService(opts?: {
       };
     }),
     forkToEngine: vi.fn(async (id: string) => metas.find((m) => m.id === id)),
+    planEngineSwitch: vi.fn(async () => opts?.plan),
+    handoverReceipt: vi.fn(() => opts?.receipt),
     setModel: vi.fn(async () => undefined),
   };
   const settings = {
@@ -267,6 +275,305 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     expect(sessions.forkToEngine).toHaveBeenCalledWith('s1', 'kimi', { modelId: 'kimi-k2', effort: 'high' });
     expect(sessions.setModel).toHaveBeenCalledWith('s2', 'kimi-k2');
+  });
+
+  it('save 归一化 handover：桌面直通路径的脏值在落库前被夹住', () => {
+    const { svc } = makeService();
+    // 桌面 IPC 无白名单：无上限的 recent 必须在 upsert 归一化处被夹住，
+    // 否则会落库并流转到手机端（与 RPC 信任边界形成不对称）。
+    svc.save(task({ switchEngine: 'kimi', handover: { recent: 1e9 } }));
+    expect(svc.list()[0]!.handover).toEqual({ recent: CRON_HANDOVER_MAX_RECENT });
+    // 非法字面量 → 缺省 auto（undefined），任务本身不丢。
+    svc.save(task({ switchEngine: 'kimi', handover: 'bogus' as never }));
+    expect(svc.list()[0]!.handover).toBeUndefined();
+    expect(svc.list()).toHaveLength(1);
+  });
+
+  /** 交接记账的公共桩：假分支带 120 字种子（estTokens 用真实种子长度算）。 */
+  function handoverService(plan?: EngineSwitchPlan, receipt?: EngineHandoverReceipt) {
+    const metas = [meta('s1'), meta('s2')];
+    const svcBundle = makeService({ metas, plan, receipt });
+    const branch = { ...meta('s1-fork'), engine: 'kimi' as const, contextSeed: '种'.repeat(120) };
+    svcBundle.sessions.forkToEngine = vi.fn(
+      async (id: string, _engine?: string, _opts?: { handover?: unknown }) =>
+        id === 's1' ? branch : metas.find((m) => m.id === id),
+    );
+    // calls 元组按**声明**签名推断（桩对象里只声明 1 参），故显式放宽到 unknown[] 再取第 3 参。
+    const handoverArgOf = (): unknown =>
+      (vi.mocked(svcBundle.sessions.forkToEngine).mock.calls[0] as unknown[] | undefined)?.[2];
+    const itemOf = (): NonNullable<ReturnType<typeof svcBundle.svc.listRuns>[0]>['items'][number] => {
+      const items = svcBundle.svc.listRuns('t1')[0]!.items;
+      // fork 成功 = 换了新 id；被闸门拦下 = 仍是 s1。
+      return (items.find((i) => i.sessionId === 's1-fork') ?? items.find((i) => i.sessionId === 's1'))!;
+    };
+    return { ...svcBundle, branch, handoverArgOf, itemOf };
+  }
+
+  it('switchEngine auto 档（缺省）：全量装得下 → 全量档 + item.handover 记全量账', async () => {
+    const { svc, sessions, handoverArgOf, itemOf } = handoverService({
+      tier: 'ok',
+      seedChars: 1_000,
+      estTokens: 1_000,
+      window: 200_000,
+      turns: 4,
+      targetModelId: 'kimi-k2',
+    });
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    // 全量档不传 handover（缺省即全量）：入参形状与改造前一致。
+    expect(handoverArgOf()).not.toHaveProperty('handover');
+    expect(sessions.planEngineSwitch).toHaveBeenCalledWith('s1', 'kimi', { modelId: undefined, effort: undefined });
+    expect(itemOf().handover).toEqual({ mode: 'full', turns: 4, droppedTurns: 0, estTokens: 120, window: 200_000 });
+  });
+
+  it('switchEngine auto 档：全量 over → 降级「最近 6 轮」，条目如实记账（含丢轮数）', async () => {
+    const { svc, handoverArgOf, itemOf } = handoverService({
+      tier: 'over',
+      seedChars: 900_000,
+      estTokens: 900_000,
+      window: 200_000,
+      turns: 9,
+      targetModelId: 'kimi-k2',
+      ratio: 4.5,
+    });
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    // auto 的运行时不决策：降级到配置时已声明的缺省有损档。
+    expect(handoverArgOf()).toMatchObject({ handover: { mode: 'recent', turns: 6 } });
+    expect(itemOf().handover).toEqual({ mode: 'recent', turns: 6, droppedTurns: 3, estTokens: 120, window: 200_000 });
+  });
+
+  it('switchEngine full-or-fail 档：全量 over → item 记 error 且不降级重试', async () => {
+    const { svc, sessions, itemOf } = handoverService({
+      tier: 'over',
+      seedChars: 900_000,
+      estTokens: 900_000,
+      window: 200_000,
+      turns: 9,
+      targetModelId: 'kimi-k2',
+      ratio: 4.5,
+    });
+    svc.save(task({ switchEngine: 'kimi', handover: 'full-or-fail' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('error'));
+    expect(sessions.forkToEngine).not.toHaveBeenCalled(); // 完整性优先：不降级、不重试
+    const item = itemOf();
+    expect(item.status).toBe('error');
+    expect(item.error).toContain('装不下目标窗口');
+    expect(item.error).toContain('历史 9 轮');
+    expect(item.error).toContain('≈900000 tokens');
+    expect(item.error).toContain('≈200000 tokens');
+    expect(item.handover).toBeUndefined();
+  });
+
+  it('switchEngine full-or-fail 档：窗口未知 + 超可投递上限 → 文案不含 undefined', async () => {
+    // over 的第二支来源：窗口解析不到（antigravity 恒此态）但种子超绝对上限。
+    // 此时 plan.window 为 undefined，旧文案会写出「窗口 ≈undefined tokens」。
+    const { svc, sessions, itemOf } = handoverService({
+      tier: 'over',
+      seedChars: 1_500_000,
+      estTokens: 1_500_000,
+      window: undefined,
+      turns: 12,
+      targetModelId: 'agy-default',
+    });
+    svc.save(task({ switchEngine: 'kimi', handover: 'full-or-fail' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('error'));
+    expect(sessions.forkToEngine).not.toHaveBeenCalled();
+    const item = itemOf();
+    expect(item.status).toBe('error');
+    expect(item.error).toContain('无法投递');
+    expect(item.error).toContain('窗口未知');
+    expect(item.error).not.toContain('undefined');
+    expect(item.handover).toBeUndefined();
+  });
+
+  it('switchEngine { recent: N } 档：始终按 N 走（即使全量装得下），N 透传并记账', async () => {
+    const { svc, handoverArgOf, itemOf } = handoverService({
+      tier: 'ok',
+      seedChars: 100,
+      estTokens: 100,
+      window: 200_000,
+      turns: 9,
+      targetModelId: 'kimi-k2',
+    });
+    svc.save(task({ switchEngine: 'kimi', handover: { recent: 3 } }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(handoverArgOf()).toMatchObject({ handover: { mode: 'recent', turns: 3 } });
+    expect(itemOf().handover).toEqual({ mode: 'recent', turns: 3, droppedTurns: 6, estTokens: 120, window: 200_000 });
+  });
+
+  it('switchEngine 预检缺席（窗口未知）→ 按全量档走，不误判 over，且不留半真交接账', async () => {
+    const { svc, handoverArgOf, itemOf } = handoverService(undefined);
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(handoverArgOf()).not.toHaveProperty('handover');
+    // 没有预检就没有「交接了几轮」可言：不记 handover —— 否则台账会出现
+    // 「全量交接 0 轮 ≈X tokens」这种半真账（turns 是编的、estTokens 是真的）。
+    expect(itemOf().handover).toBeUndefined();
+  });
+
+  it('switchEngine 原地换引擎（空白会话无历史可迁）→ 不记交接账', async () => {
+    const metas = [meta('s1'), meta('s2')];
+    const svcBundle = makeService({
+      metas,
+      plan: { tier: 'ok', seedChars: 0, estTokens: 0, window: 200_000, turns: 5, targetModelId: 'kimi-k2' },
+    });
+    // 原地换引擎：forkToEngine 返回同 id（空白会话路径），没有新会话可挂交接账。
+    svcBundle.sessions.forkToEngine = vi.fn(async (id: string) => metas.find((m) => m.id === id));
+    svcBundle.svc.save(task({ switchEngine: 'kimi' }));
+    svcBundle.svc.runNow('t1');
+    await vi.waitFor(() => expect(svcBundle.svc.listRuns('t1')[0]?.status).toBe('done'));
+    const items = svcBundle.svc.listRuns('t1')[0]!.items;
+    expect(items.length).toBeGreaterThan(0);
+    expect(items.every((i) => i.handover === undefined)).toBe(true);
+  });
+
+  it('★ 优先用主进程交接回执记账：truncated 如实落账（plan 推算不出这一项）', async () => {
+    // 配置 recent:3、历史 9 轮：回执说实带 3 轮 / 整轮省略 4 轮 / **轮内另有硬截断**
+    //（plan 推算只会给 droppedTurns = 6，且永远不知道 truncated）。
+    const { svc, sessions, itemOf } = handoverService(
+      { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
+      { mode: 'recent', turns: 3, droppedTurns: 4, truncated: true, seedChars: 900, native: false },
+    );
+    svc.save(task({ switchEngine: 'kimi', handover: { recent: 3 } }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(sessions.handoverReceipt).toHaveBeenCalledWith('s1-fork');
+    expect(itemOf().handover).toEqual({
+      mode: 'recent',
+      turns: 3,
+      droppedTurns: 4,
+      estTokens: 900, // 回执的真实种子长度，不是假分支 contextSeed 的 120
+      truncated: true,
+      window: 200_000, // 窗口仍取预检值（回执不含窗口）
+    });
+  });
+
+  it('回执未截断 → truncated 显式落 false（台账自证「查过，没截断」）', async () => {
+    const { svc, itemOf } = handoverService(
+      { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
+      { mode: 'full', turns: 9, droppedTurns: 0, truncated: false, seedChars: 321, native: false },
+    );
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(itemOf().handover).toEqual({
+      mode: 'full',
+      turns: 9,
+      droppedTurns: 0,
+      estTokens: 321,
+      truncated: false,
+      window: 200_000,
+    });
+  });
+
+  it('★ 原生档回执（native=true）→ 台账**不写 estTokens**，改写真值件数', async () => {
+    // 原生档 seedChars 是落盘 JSONL 字符数（含 base64 图片，一张 4MB 截图 ≈ 5.6M 字符），
+    // 按 1 token/字符 换算会得到「≈17,000,000 tokens vs 窗口 ≈200,000」这种自相矛盾的台账，
+    // 故原生档一律不写 estTokens，改以件数如实披露。
+    const { svc, itemOf } = handoverService(
+      { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
+      {
+        mode: 'full',
+        turns: 9,
+        droppedTurns: 0,
+        truncated: false,
+        seedChars: 17_000_000,
+        native: true,
+        nativeStats: { toolCalls: 42, images: 3, imagesSkipped: 1 },
+      },
+    );
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    const h = itemOf().handover!;
+    expect(h).toEqual({
+      mode: 'full',
+      turns: 9,
+      droppedTurns: 0,
+      truncated: false,
+      native: true,
+      toolCalls: 42,
+      images: 3,
+      imagesSkipped: 1,
+      window: 200_000,
+    });
+    // 纪要：夸大数个数量级的 estTokens 一个字节都不许落账。
+    expect('estTokens' in h).toBe(false);
+  });
+
+  it('原生档回执缺 nativeStats → 件数按 0 落账（消费端不必再兜 undefined）', async () => {
+    const { svc, itemOf } = handoverService(
+      { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
+      { mode: 'recent', turns: 2, droppedTurns: 7, truncated: true, seedChars: 6_000_000, native: true },
+    );
+    svc.save(task({ switchEngine: 'kimi', handover: { recent: 2 } }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(itemOf().handover).toEqual({
+      mode: 'recent',
+      turns: 2,
+      droppedTurns: 7,
+      truncated: true,
+      native: true,
+      toolCalls: 0,
+      images: 0,
+      imagesSkipped: 0,
+      window: 200_000,
+    });
+  });
+
+  it('文本档回执（native=false）仍写 estTokens —— 本次改动未波及', async () => {
+    const { svc, itemOf } = handoverService(
+      { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
+      { mode: 'full', turns: 5, droppedTurns: 4, truncated: false, seedChars: 4_321, native: false },
+    );
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    const h = itemOf().handover!;
+    expect(h.estTokens).toBe(4_321);
+    expect('native' in h).toBe(false);
+  });
+
+  it('回执缺席（旧路径）→ 回落 plan 推算，且不带 truncated 字段', async () => {
+    const { svc, sessions, itemOf } = handoverService({
+      tier: 'ok',
+      seedChars: 1_000,
+      estTokens: 1_000,
+      window: 200_000,
+      turns: 4,
+      targetModelId: 'kimi-k2',
+    });
+    svc.save(task({ switchEngine: 'kimi' }));
+    svc.runNow('t1');
+    await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(sessions.handoverReceipt).toHaveBeenCalledWith('s1-fork');
+    const h = itemOf().handover!;
+    expect(h).toEqual({ mode: 'full', turns: 4, droppedTurns: 0, estTokens: 120, window: 200_000 });
+    // 兜底路径算不出轮内截断 → 不写该字段（写 false 会谎称「查过」）。
+    expect('truncated' in h).toBe(false);
+  });
+
+  it('回执只认新会话 id：原地换引擎（id 未变）不查回执、不记账', async () => {
+    const metas = [meta('s1'), meta('s2')];
+    const svcBundle = makeService({
+      metas,
+      plan: { tier: 'ok', seedChars: 0, estTokens: 0, window: 200_000, turns: 5, targetModelId: 'kimi-k2' },
+      receipt: { mode: 'full', turns: 5, droppedTurns: 0, truncated: false, seedChars: 0, native: false },
+    });
+    svcBundle.sessions.forkToEngine = vi.fn(async (id: string) => metas.find((m) => m.id === id));
+    svcBundle.svc.save(task({ switchEngine: 'kimi' }));
+    svcBundle.svc.runNow('t1');
+    await vi.waitFor(() => expect(svcBundle.svc.listRuns('t1')[0]?.status).toBe('done'));
+    expect(svcBundle.sessions.handoverReceipt).not.toHaveBeenCalled();
+    expect(svcBundle.svc.listRuns('t1')[0]!.items.every((i) => i.handover === undefined)).toBe(true);
   });
 
   it('switchEngine 引擎不可用 → item 记 error（原因注明），run 不崩', async () => {

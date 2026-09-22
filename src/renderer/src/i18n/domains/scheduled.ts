@@ -132,6 +132,20 @@ export const zh = {
   cronEngineFollow: "跟随各对话",
   cronEngineSwitch: "统一切换到",
   cronSwitchEngineHint: "有历史的对话将分叉为新会话执行，原对话保留，任务绑定自动跟随",
+  cronHandoverLabel: "交接策略",
+  cronHandoverAuto: "自动",
+  // 降级轮数是**可配置**的常量（DEFAULT_ENGINE_SWITCH_RECENT_TURNS）——文案由调用点
+  // 渲染 {n}，不写死数字（写死会在缺省值改动后撒谎）。双端同键同占位符。
+  cronHandoverAutoHint: "优先全量交接；全量装不下时只带最近 {n} 轮，并在运行台账如实留账",
+  cronHandoverFail: "装不下即失败",
+  cronHandoverRecent: "仅带最近 {n} 轮",
+  // recent 档的就地轮数编辑控件标签（{max} = CRON_HANDOVER_MAX_RECENT 真源）
+  cronHandoverTurnsLabel: "轮数（1–{max}）",
+  cronHandoverLedgerFull: "全量交接 {turns} 轮 ≈ {tokens} tokens",
+  cronHandoverLedgerRecent: "仅带最近 {turns} 轮（省略 {dropped} 轮）",
+  // 原生档（codec 写引擎原生会话文件）：不报 token（种子字符数含 base64 图片，
+  // 换算会夸大数个数量级），改披露**交接了什么**。占位符双端必须齐备且一致。
+  cronHandoverLedgerNative: "原生交接 {turns} 轮（{tools} 次工具调用、{images} 张图片，{skipped} 张未内联）",
   cronExecMode: "执行方式",
   cronExecParallel: "并行同时跑",
   cronExecSerial: "串行依次跑",
@@ -297,6 +311,15 @@ export const en: Record<keyof typeof zh, string> = {
   cronEngineFollow: "Follow each chat",
   cronEngineSwitch: "Switch all to",
   cronSwitchEngineHint: "Chats with history are forked into new sessions to run; the originals are kept and the task binding follows automatically",
+  cronHandoverLabel: "Handover",
+  cronHandoverAuto: "Automatic",
+  cronHandoverAutoHint: "Prefers a full handover; when it does not fit, only the latest {n} turns are carried and the run ledger says so",
+  cronHandoverFail: "Fail if it does not fit",
+  cronHandoverRecent: "Latest {n} turns only",
+  cronHandoverTurnsLabel: "Turns (1–{max})",
+  cronHandoverLedgerFull: "Full handover of {turns} turns ≈ {tokens} tokens",
+  cronHandoverLedgerRecent: "Latest {turns} turns only ({dropped} dropped)",
+  cronHandoverLedgerNative: "Native handover · {turns} turns ({tools} tool calls, {images} images, {skipped} not inlined)",
   cronExecMode: "Execution",
   cronExecParallel: "Run in parallel",
   cronExecSerial: "Run sequentially",

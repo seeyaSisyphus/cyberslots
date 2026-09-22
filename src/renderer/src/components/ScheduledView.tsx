@@ -11,6 +11,11 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarClock, Check, File, FolderOpen, ListChecks, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
+import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS } from '@shared/types';
+// `{ recent: N }` 的 N 上界真源（契约 24：不抄 200 副本）。常量定义在主进程的
+// 归一化模块里（`normalizeCronHandover` 与它同文件），该模块只依赖一个 type import
+// —— 无 node/electron 依赖，渲染层直接引用不会把主进程代码拖进产物。
+import { CRON_HANDOVER_MAX_RECENT } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { rlog } from '../log/logger';
@@ -557,6 +562,42 @@ function TaskForm({
   // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦 ——
   // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
   const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
+  // 交接策略（仅「统一切换到」有意义）：由 task.handover 反推三档 —— 缺省/字面
+  // 'auto' 都归「自动」档；{ recent: N } 归「仅带最近 N 轮」。本地不做独立状态，
+  // 直接读写 task.handover（提交时按是否切换引擎统一收敛），避免双真源漂移。
+  const handoverMode: 'auto' | 'fail' | 'recent' =
+    task.handover === 'full-or-fail' ? 'fail' : task.handover && typeof task.handover === 'object' ? 'recent' : 'auto';
+  // recent 档的 N：沿用既有配置（可能是更早版本写入的值），否则取契约缺省 6。
+  const recentTurns =
+    typeof task.handover === 'object' && (task.handover?.recent ?? 0) > 0 ? task.handover.recent : DEFAULT_ENGINE_SWITCH_RECENT_TURNS;
+  // N 的就地编辑：草稿态（同下方 cronParallelConcurrency 的 idiom）——输入过程中
+  // 允许空串/中间态，落定时（blur / Enter）才夹取 1..CRON_HANDOVER_MAX_RECENT 并写回。
+  const [recentDraft, setRecentDraft] = useState(String(recentTurns));
+  useEffect(() => setRecentDraft(String(recentTurns)), [recentTurns]);
+  /** 夹取到合法域（主进程 normalizeCronHandover 还会再夹一次，这里是体验层——
+   *  用户不该保存出一个自己都看不懂的 N）。空串/非数回落 fallback。 */
+  const clampTurns = (raw: string, fallback: number): number => {
+    const n = Math.round(Number(raw.trim()));
+    return raw.trim() !== '' && Number.isFinite(n) ? Math.max(1, Math.min(CRON_HANDOVER_MAX_RECENT, n)) : fallback;
+  };
+  /** 界面上当前可见的 N（草稿优先）——提交载荷取它，保证「看到几轮就存几轮」。 */
+  const draftTurns = (): number => clampTurns(recentDraft, recentTurns);
+  const commitRecent = (): void => {
+    const next = clampTurns(recentDraft, DEFAULT_ENGINE_SWITCH_RECENT_TURNS);
+    setRecentDraft(String(next));
+    if (next !== recentTurns) onChange({ ...task, handover: { recent: next } });
+  };
+  // 自动档写 undefined（= 契约缺省，payload 不落冗余字段）；失败档写字面量。
+  const setHandover = (m: string): void =>
+    onChange({
+      ...task,
+      handover: m === 'fail' ? 'full-or-fail' : m === 'recent' ? { recent: draftTurns() } : undefined,
+    });
+  /** 提交用的交接档：以**界面上当前可见的档位与轮数**为准（含未落定的草稿）。
+   *  点保存本身会先 blur，但「保存到几轮」不该取决于 blur 与 click 的先后 ——
+   *  否则用户看到的 12 有可能被存成 6。 */
+  const submitHandover = (): CronTask['handover'] =>
+    handoverMode === 'fail' ? 'full-or-fail' : handoverMode === 'recent' ? { recent: draftTurns() } : undefined;
   const anyTargetArchived = targets.some((id) => sessions.find((m) => m.id === id)?.archived);
 
   // 任务类型：重复（cron 计划）/ 一次性（到点跑一回）/ 手动（仅「立即运行」
@@ -593,11 +634,21 @@ function TaskForm({
         switchEngine: engineMode === 'switch' ? task.switchEngine : undefined,
         modelId: engineMode === 'switch' ? task.modelId || undefined : undefined,
         effort: engineMode === 'switch' ? task.effort || undefined : undefined,
+        // 交接策略只在真发生换引擎时才有意义：未选引擎（或跟随各对话）一律清除。
+        handover: engineMode === 'switch' && task.switchEngine ? submitHandover() : undefined,
         serial: task.serial ? true : undefined,
         stopOnError: task.serial && task.stopOnError ? true : undefined,
       };
     }
-    return { ...scheduled, sessionId: undefined, sessionIds: undefined, switchEngine: undefined, serial: undefined, stopOnError: undefined };
+    return {
+      ...scheduled,
+      sessionId: undefined,
+      sessionIds: undefined,
+      switchEngine: undefined,
+      handover: undefined,
+      serial: undefined,
+      stopOnError: undefined,
+    };
   };
   // 启用态一次性任务时间已过期 → 表单侧禁止保存（防误配；主进程不拒过期时间，
   // 「启用 + 已到期 = 立即补触发」是列表重新启用的合法语义）。
@@ -839,6 +890,45 @@ function TaskForm({
                   onChange={(id) => onChange({ ...task, switchEngine: id as EngineId, modelId: '', effort: undefined })}
                 />
                 <div className="text-[11px] leading-relaxed text-ink-faint">{t('cronSwitchEngineHint')}</div>
+                {/* 交接策略：仅在已选定目标引擎后露出（没选引擎时它没有对象）。
+                    三档沿用本文件既有胶囊分段范式；自动档就地给一句行为说明。 */}
+                {task.switchEngine && (
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                    <span className="shrink-0 text-[12px] text-ink-faint">{t('cronHandoverLabel')}</span>
+                    <SlideTabs
+                      small
+                      value={handoverMode}
+                      options={[
+                        { id: 'auto', label: t('cronHandoverAuto') },
+                        { id: 'fail', label: t('cronHandoverFail') },
+                        { id: 'recent', label: t('cronHandoverRecent', { n: recentTurns }) },
+                      ]}
+                      onChange={setHandover}
+                    />
+                    {/* recent 档的 N 就地可编辑（此前恒为缺省 6 / 存值，用户改不了）。
+                        落定才写回：夹到 1..CRON_HANDOVER_MAX_RECENT（真源同上）。 */}
+                    {handoverMode === 'recent' && (
+                      <div className="flex items-center gap-2">
+                        <span className="shrink-0 text-[12px] text-ink-faint">{t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}</span>
+                        <input
+                          value={recentDraft}
+                          inputMode="numeric"
+                          aria-label={t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}
+                          onChange={(e) => setRecentDraft(e.target.value)}
+                          onBlur={commitRecent}
+                          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                          className="w-16 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink outline-none focus:border-accent"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+                {task.switchEngine && handoverMode === 'auto' && (
+                  /* {n} 由调用点渲染 —— 降级轮数缺失省常量，写死数字会在缺省值改动后撒谎 */
+                  <div className="text-[11px] leading-relaxed text-ink-faint">
+                    {t('cronHandoverAutoHint', { n: DEFAULT_ENGINE_SWITCH_RECENT_TURNS })}
+                  </div>
+                )}
                 {task.switchEngine && (
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1">
                     <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">

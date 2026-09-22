@@ -18,7 +18,7 @@ import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition } from '../../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../../lib/motionTokens';
 import { Tip } from '../Tip';
-import { fmtDurationCron } from '@shared/format';
+import { fmtDurationCron, fmtInt, fmtTokens } from '@shared/format';
 
 const STATUS_KEY: Record<CronRunItemStatus, MsgKey> = {
   pending: 'cronRunStatusPending',
@@ -238,6 +238,30 @@ export function RunDetailModal({
                       {hasErr && isOpen && (
                         <div className="ml-[22px] mt-1.5 whitespace-pre-wrap break-words rounded-xl border border-err/15 bg-err/5 px-3 py-2 text-[11.5px] leading-relaxed text-err">
                           {item.error}
+                        </div>
+                      )}
+                      {/* 交接台账（有值才渲染）：换引擎的 item 由主进程写实际口径 ——
+                          全量档报「N 轮 ≈ tokens」，recent 档连省略轮数一并如实披露。
+                          原生档（native）**不报 token**（其种子字符数含 base64 图片，
+                          换算会夸大数个数量级），改披露交接了什么（件数缺省按 0）。 */}
+                      {item.handover && (
+                        <div className="ml-[22px] mt-0.5 text-[11px] leading-relaxed tabular-nums text-ink-faint">
+                          {item.handover.native === true
+                            ? t('cronHandoverLedgerNative', {
+                                turns: fmtInt(item.handover.turns),
+                                tools: fmtInt(item.handover.toolCalls ?? 0),
+                                images: fmtInt(item.handover.images ?? 0),
+                                skipped: fmtInt(item.handover.imagesSkipped ?? 0),
+                              })
+                            : item.handover.mode === 'full'
+                              ? t('cronHandoverLedgerFull', {
+                                  turns: fmtInt(item.handover.turns),
+                                  tokens: fmtTokens(item.handover.estTokens),
+                                })
+                              : t('cronHandoverLedgerRecent', {
+                                  turns: fmtInt(item.handover.turns),
+                                  dropped: fmtInt(item.handover.droppedTurns),
+                                })}
                         </div>
                       )}
                     </div>

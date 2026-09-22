@@ -15,13 +15,15 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { basename, extname, join, resolve, sep } from 'node:path';
 
-import type { CronRun, CronRunItem, CronTask, EngineId, NotificationKind } from '@shared/types';
+import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { SEED_AUTO_RECENT_TURNS, estimateSeedTokens } from '../engine/historySeed';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { cronMatches, validateCron } from './cronMatch';
+import { normalizeCronHandover } from './cronHandover';
 import { L } from '../i18n';
 import { log } from '../log/logger';
 import { reportPersistError, writeJsonAtomicSync } from '../util/atomicFile';
@@ -176,6 +178,10 @@ export class CronService {
       serial: task.serial === true ? true : undefined,
       stopOnError: task.stopOnError === true ? true : undefined,
       switchEngine: task.switchEngine && task.switchEngine in ENGINE_LABELS ? task.switchEngine : undefined,
+      // 交接口径归一化走唯一真源（rpcHandler 信任边界共用同一份）：桌面 IPC
+      // 是直通路径、没有白名单，脏值（如手改 json 的 recent:1e9）必须在这里
+      // 夹住，否则会落库再流转到手机端。
+      handover: normalizeCronHandover(task.handover),
     };
     // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。绑定总数
     // 不设限（串行/并行均不限）——机器负载由并行派发并发窗口保护。
@@ -887,7 +893,12 @@ export class CronService {
 
   /** switchEngine 时把目标切到指定引擎。引擎不可用/fork 失败记 error 返回
    *  false；fork 产出新会话（非原地）时 item 记录 originSessionId 并把任务
-   *  绑定里的旧 id 原子替换为新 id（persist，自动迁移不走 rail 表态）。 */
+   *  绑定里的旧 id 原子替换为新 id（persist，自动迁移不走 rail 表态）。
+   *
+   *  上下文交接口径由 task.handover（**配置时**由用户选定）决定，运行时不
+   *  再替用户决策：auto = 全量装得下就全量、装不下才降级「最近 N 轮」并在
+   *  item.handover 留账披露；full-or-fail = 装不下即判本次失败（完整性优先）；
+   *  { recent: N } = 始终只带最近 N 轮。 */
   private async switchTargetEngine(
     task: CronTask,
     runRec: CronRun,
@@ -914,11 +925,98 @@ export class CronService {
       this.setItem(runRec, item, 'error', { error: L(`引擎不可用：${ENGINE_LABELS[target]}`, `Engine unavailable: ${ENGINE_LABELS[target]}`) });
       return false;
     }
+    // 预检（纯测量）：拿历史轮数与目标窗口，供 auto 档决策与台账记账。
+    // 测量失败（未知窗口等）不拦切换 —— plan 缺席时按全量档走，
+    // 「装不下就拒绝」的兜底判定仍在 SessionManager 里（单一真源）。
+    const plan = await this.sessions
+      .planEngineSwitch(item.sessionId, target, { modelId: task.modelId || undefined, effort: task.effort || undefined })
+      .catch(() => undefined);
+    const cfg = task.handover;
+    let handover: EngineSwitchHandover | undefined;
+    if (cfg && typeof cfg === 'object') {
+      handover = { mode: 'recent', turns: Math.max(1, Math.floor(cfg.recent) || 1) };
+    } else if (plan?.tier === 'over') {
+      if (cfg === 'full-or-fail') {
+        // 完整性优先：不降级重试、不静默裁剪，直接判本次 item 失败（原因含数字）。
+        // over 有两支来源（窗口已知超可用窗口 / 窗口未知但超绝对可投递上限），
+        // 窗口未知时不能把 undefined 拼进文案。
+        this.setItem(runRec, item, 'error', {
+          error: plan.window
+            ? L(
+                `全量上下文交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，${ENGINE_LABELS[target]} 窗口 ≈${plan.window} tokens（该任务配置为「装不下即失败」）`,
+                `Full-context handover does not fit: ${plan.turns} turns ≈${plan.estTokens} tokens vs ${ENGINE_LABELS[target]} window ≈${plan.window} tokens (task configured as "fail if it does not fit")`,
+              )
+            : L(
+                `全量上下文交接无法投递：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，且 ${ENGINE_LABELS[target]} 的窗口未知（引擎未上报）——已超过可投递上限（该任务配置为「装不下即失败」）`,
+                `Full-context handover cannot be delivered: ${plan.turns} turns ≈${plan.estTokens} tokens and the ${ENGINE_LABELS[target]} window is unknown (never reported) — beyond the deliverable limit (task configured as "fail if it does not fit")`,
+              ),
+        });
+        return false;
+      }
+      // auto（缺省）：降级「最近 N 轮」—— 有损，但在配置时已声明，运行时不决策。
+      handover = { mode: 'recent', turns: SEED_AUTO_RECENT_TURNS };
+    }
     try {
       const created = await this.sessions.forkToEngine(item.sessionId, target, {
         modelId: task.modelId || undefined,
         effort: task.effort || undefined,
+        // 全量档不传 handover（缺省即全量）：保持与既有调用完全一致的入参形状。
+        ...(handover ? { handover } : {}),
       });
+      // 台账记账**优先取主进程的瞬时交接回执**（SessionManager.handoverReceipt）：
+      // 它带 serializeHistoryWithStats 的实测统计（turns / droppedTurns /
+      // seedChars，以及 plan 推算不出的**轮内尾部硬截断** truncated）。cron 是无
+      // 人值守场景，台账是唯一披露面，所以要按真账写。
+      // 回执缺席（不可达的旧路径 / 空白会话原地换引擎）才回落到下面的 plan 推算。
+      const receipt = created.id !== item.sessionId ? this.sessions.handoverReceipt(created.id) : undefined;
+      // 兜底记账（plan 推算）：丢轮数按「全量轮数 − 实带轮数」；estTokens 用真实
+      // 种子长度（含视觉转写，≥ 预检的上界估算），窗口取预检值。
+      // 只在**真的做了有历史的交接**时记：预检缺席（测量失败 → plan 未得）与
+      // 空白会话原地换引擎都没有「交接了几轮」可言，硬记会写出「全量交接 0 轮
+      // ≈X tokens」这种半真账。
+      const fullTurns = plan?.turns ?? 0;
+      const keptTurns = handover?.mode === 'recent' ? Math.min(fullTurns, handover.turns) : fullTurns;
+      if (created.id !== item.sessionId && receipt) {
+        // 原生档（codec 写引擎原生会话文件）：receipt.seedChars 是**落盘 JSONL 的
+        // 字符数，含 base64 图片**（一张 4MB 截图 ≈ 5.6M 字符），按 1 token/字符
+        // 换算会夸大数个数量级，写成 estTokens 会得到「≈17,000,000 tokens vs 窗口
+        // ≈200,000」这种自相矛盾的台账。故原生档**不写 estTokens**，改以件数如实
+        // 披露交接了什么（件数缺省按 0，消费端不必再兜）。
+        const nativeStats = receipt.native ? receipt.nativeStats : undefined;
+        this.setItem(runRec, item, item.status, {
+          handover: receipt.native
+            ? {
+                mode: receipt.mode,
+                turns: receipt.turns,
+                droppedTurns: receipt.droppedTurns,
+                // 回执路径一定知道真相 → 显式落布尔（false = 查过，没有截断）。
+                truncated: receipt.truncated,
+                native: true,
+                toolCalls: nativeStats?.toolCalls ?? 0,
+                images: nativeStats?.images ?? 0,
+                imagesSkipped: nativeStats?.imagesSkipped ?? 0,
+                ...(plan?.window !== undefined ? { window: plan.window } : {}),
+              }
+            : {
+                mode: receipt.mode,
+                turns: receipt.turns,
+                droppedTurns: receipt.droppedTurns,
+                estTokens: estimateSeedTokens(receipt.seedChars),
+                truncated: receipt.truncated,
+                ...(plan?.window !== undefined ? { window: plan.window } : {}),
+              },
+        });
+      } else if (created.id !== item.sessionId && plan != null && fullTurns > 0) {
+        this.setItem(runRec, item, item.status, {
+          handover: {
+            mode: handover?.mode ?? 'full',
+            turns: keptTurns,
+            droppedTurns: Math.max(0, fullTurns - keptTurns),
+            estTokens: estimateSeedTokens(created.contextSeed?.length ?? 0),
+            ...(plan?.window !== undefined ? { window: plan.window } : {}),
+          },
+        });
+      }
       if (created.id !== item.sessionId) {
         const from = item.sessionId;
         item.originSessionId = from;
@@ -927,7 +1025,7 @@ export class CronService {
         this.setBoundSessions(cur, this.boundSessionIds(cur).map((x) => (x === from ? created.id : x)));
         this.persist();
         this.persistRuns();
-        log.info('cron', 'run item forked to engine', { taskId: task.id, runId: runRec.id, from, to: created.id, engine: target });
+        log.info('cron', 'run item forked to engine', { taskId: task.id, runId: runRec.id, from, to: created.id, engine: target, handover: handover ?? { mode: 'full' } });
       }
       return true;
     } catch (err) {
@@ -1025,10 +1123,16 @@ export class CronService {
   }
 
   /** item 状态迁移：每次迁移即 persist + 触发 runsChanged 广播（IPC + 远程）。 */
-  private setItem(runRec: CronRun, item: CronRunItem, status: CronRunItem['status'], extra?: { error?: string; startedAt?: number }): void {
+  private setItem(
+    runRec: CronRun,
+    item: CronRunItem,
+    status: CronRunItem['status'],
+    extra?: { error?: string; startedAt?: number; handover?: CronRunItem['handover'] },
+  ): void {
     item.status = status;
     if (extra?.error !== undefined) item.error = extra.error;
     if (extra?.startedAt !== undefined) item.startedAt = extra.startedAt;
+    if (extra?.handover !== undefined) item.handover = extra.handover;
     if (status === 'done' || status === 'error' || status === 'skipped' || status === 'canceled') item.endedAt = Date.now();
     this.persistRuns();
   }

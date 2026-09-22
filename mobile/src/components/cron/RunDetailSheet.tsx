@@ -15,7 +15,7 @@ import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { haptics } from '../../services/haptics';
 import { Sheet } from '../Sheet';
 import { BrandSpinner } from '../BrandSpinner';
-import { fmtDurationCron } from '@shared/format';
+import { fmtDurationCron, fmtInt, fmtTokens } from '@shared/format';
 
 const STATUS_KEY: Record<CronRunItemStatus, MobileMsgKey> = {
   pending: 'cronRunStatusPending',
@@ -244,6 +244,26 @@ export function RunDetailSheet({
                         {t('cronRunOpen')} ›
                       </button>
                     </div>
+                    {/* 换引擎交接台账（仅真发生过交接的 item 有值）：全量档披露轮数/估算 tokens，
+                        recent 档披露省略轮数 —— 有损交接必须在运行台账里看得见。
+                        原生档（native）**不报 token**（种子字符数含 base64 图片，换算会夸大
+                        数个数量级），改披露交接了什么（件数缺省按 0，不渲染 undefined）。 */}
+                    {item.handover && (
+                      <div className="ml-[22px] mt-1 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                        {item.handover.native === true
+                          ? t('cronHandoverLedgerNative', {
+                              // 千分位与桌面同源（@shared/format）：四位数以上轮次/张数
+                              // 两端显示必须一致，别手写 toLocaleString。
+                              turns: fmtInt(item.handover.turns),
+                              tools: fmtInt(item.handover.toolCalls ?? 0),
+                              images: fmtInt(item.handover.images ?? 0),
+                              skipped: fmtInt(item.handover.imagesSkipped ?? 0),
+                            })
+                          : item.handover.mode === 'recent'
+                            ? t('cronHandoverLedgerRecent', { turns: item.handover.turns, dropped: item.handover.droppedTurns })
+                            : t('cronHandoverLedgerFull', { turns: item.handover.turns, tokens: fmtTokens(item.handover.estTokens) })}
+                      </div>
+                    )}
                     {hasErr && isOpen && (
                       <div className="ml-[22px] mt-1 whitespace-pre-wrap break-words rounded-xl bg-err/5 px-2.5 py-1.5 text-[11.5px] leading-relaxed text-err">
                         {item.error}

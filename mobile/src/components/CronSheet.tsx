@@ -7,7 +7,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
 import { CalendarClock, Folder, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { baseName, effortLabel, timeAgo } from '@shared/format';
-import { ENGINE_LABELS } from '@shared/types';
+import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, ENGINE_LABELS } from '@shared/types';
+// `{ recent: N }` 的 N 上界真源（契约 24：不抄 200 副本）。常量与主进程的
+// normalizeCronHandover 同文件；该模块只 import 一个 type，无 node/electron 依赖，
+// 由 Vite 打包进产物（不引入任何跨端运行时依赖）。
+import { CRON_HANDOVER_MAX_RECENT } from '@shared/types';
 import { useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -1006,6 +1010,40 @@ function TaskForm({
     else onChange({ ...task, workspaceId: val || undefined, cwd: '' });
   };
 
+  // 切引擎的上下文交接策略（仅「统一切换到」且已选引擎时有意义）：
+  // auto（缺省，值不落库）/ full-or-fail / recent:N —— 三档与桌面 CronTask.handover 同构。
+  const handoverMode: 'auto' | 'fail' | 'recent' =
+    task.handover === 'full-or-fail' ? 'fail' : typeof task.handover === 'object' ? 'recent' : 'auto';
+  // recent 档生效轮数：沿用任务里已存的 N，缺省回落共享真源（标签与保存写回同源，不撒谎）。
+  const handoverRecentTurns =
+    typeof task.handover === 'object' && task.handover.recent > 0 ? task.handover.recent : DEFAULT_ENGINE_SWITCH_RECENT_TURNS;
+  // N 的就地编辑：草稿态（同下方 cronParallelConcurrency 的 idiom）——输入过程中的
+  // 空串/中间值不写回，落定（blur / Enter）才夹到 1..CRON_HANDOVER_MAX_RECENT。
+  const [recentDraft, setRecentDraft] = useState(String(handoverRecentTurns));
+  useEffect(() => setRecentDraft(String(handoverRecentTurns)), [handoverRecentTurns]);
+  /** 夹取到合法域（主进程 normalizeCronHandover 还会再夹一次）；空串/非数回落 fallback。 */
+  const clampTurns = (raw: string, fallback: number): number => {
+    const n = Math.round(Number(raw.trim()));
+    return raw.trim() !== '' && Number.isFinite(n) ? Math.max(1, Math.min(CRON_HANDOVER_MAX_RECENT, n)) : fallback;
+  };
+  /** 界面上当前可见的 N（草稿优先）——提交载荷取它，保证「看到几轮就存几轮」。 */
+  const draftTurns = (): number => clampTurns(recentDraft, handoverRecentTurns);
+  const commitRecent = (): void => {
+    const next = clampTurns(recentDraft, DEFAULT_ENGINE_SWITCH_RECENT_TURNS);
+    setRecentDraft(String(next));
+    if (next !== handoverRecentTurns) onChange({ ...taskRef.current, handover: { recent: next } });
+  };
+  const pickHandover = (mode: 'auto' | 'fail' | 'recent'): void => {
+    if (mode === 'fail') onChange({ ...task, handover: 'full-or-fail' });
+    else if (mode === 'recent') onChange({ ...task, handover: { recent: draftTurns() } });
+    else onChange({ ...task, handover: undefined });
+  };
+  /** 提交用的交接档：以**界面上当前可见的档位与轮数**为准（含未落定的草稿）。
+   *  点保存本身会先 blur，但「保存到几轮」不该取决于 blur 与 click 的先后 ——
+   *  否则用户看到的 12 有可能被存成 6。 */
+  const submitHandover = (): RemoteCronTask['handover'] =>
+    handoverMode === 'fail' ? 'full-or-fail' : handoverMode === 'recent' ? { recent: draftTurns() } : undefined;
+
   const switchKind = (k: 'repeat' | 'once' | 'manual'): void => {
     setKind(k);
     if (k === 'once' && task.onceAt == null) onChange({ ...task, onceAt: defaultOnceAt(), onceAfter: task.onceAfter ?? 'disable' });
@@ -1049,13 +1087,16 @@ function TaskForm({
         sessionId: undefined,
         sessionIds: targets,
         switchEngine: engineMode === 'switch' ? currentTask.switchEngine : undefined,
+        // 交接策略只在真的切引擎时才有意义：未选引擎/跟随各对话一律清除（auto 档即缺省，不落库）。
+        // 取界面可见值（含未落定的 N 草稿）——见 submitHandover 注释。
+        handover: engineMode === 'switch' && currentTask.switchEngine ? submitHandover() : undefined,
         modelId: engineMode === 'switch' ? currentTask.modelId || undefined : undefined,
         effort: engineMode === 'switch' ? currentTask.effort || undefined : undefined,
         serial: currentTask.serial ? true : undefined,
         stopOnError: currentTask.serial && currentTask.stopOnError ? true : undefined,
       };
     }
-    return { ...scheduled, sessionId: undefined, sessionIds: undefined, switchEngine: undefined, serial: undefined, stopOnError: undefined };
+    return { ...scheduled, sessionId: undefined, sessionIds: undefined, switchEngine: undefined, handover: undefined, serial: undefined, stopOnError: undefined };
   };
 
   const handleSubmit = (): void => {
@@ -1183,6 +1224,48 @@ function TaskForm({
                   className="w-full"
                 />
                 <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>{t('cronSwitchEngineHint')}</div>
+                {/* 交接策略（选定目标引擎后才露出）：auto = 装得下全量/装不下只带最近 N 轮并留账 */}
+                {task.switchEngine && (
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                      <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>{t('cronHandoverLabel')}</span>
+                      <Segmented
+                        value={handoverMode}
+                        options={[
+                          { id: 'auto', label: t('cronHandoverAuto') },
+                          { id: 'fail', label: t('cronHandoverFail') },
+                          { id: 'recent', label: t('cronHandoverRecent', { n: handoverRecentTurns }) },
+                        ]}
+                        onChange={(m) => pickHandover(m === 'fail' ? 'fail' : m === 'recent' ? 'recent' : 'auto')}
+                      />
+                      {/* recent 档的 N 就地可编辑（此前恒为缺省 6 / 存值，用户改不了）。
+                          落定才写回：夹到 1..CRON_HANDOVER_MAX_RECENT（真源同上）。 */}
+                      {handoverMode === 'recent' && (
+                        <div className="flex items-center gap-2">
+                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                            {t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}
+                          </span>
+                          <input
+                            value={recentDraft}
+                            inputMode="numeric"
+                            aria-label={t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}
+                            onChange={(e) => setRecentDraft(e.target.value)}
+                            onBlur={commitRecent}
+                            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                            className="w-16 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] outline-none focus:border-accent"
+                            style={{ color: 'var(--ink)' }}
+                          />
+                        </div>
+                      )}
+                    </div>
+                    {handoverMode === 'auto' && (
+                      /* {n} 由调用点渲染 —— 降级轮数取共享常量，写死数字会在缺省值改动后撒谎 */
+                      <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+                        {t('cronHandoverAutoHint', { n: DEFAULT_ENGINE_SWITCH_RECENT_TURNS })}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {task.switchEngine && (
                   <div className="mt-2 space-y-2 rounded-xl bg-bg-panel/50 p-2.5">
                     <div>
