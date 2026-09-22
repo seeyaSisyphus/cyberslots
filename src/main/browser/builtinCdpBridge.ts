@@ -68,6 +68,11 @@ export interface BuiltinBridgeBackend {
   onCdpEvent(webContentsId: number, cb: (method: string, params: unknown) => void): () => void;
   /** 整视口 JPEG 截图（base64；视图隐藏/已销毁时抛错）。 */
   captureJpeg(webContentsId: number, quality: number): Promise<string>;
+  /** 浏览器对外 UA（= 页面实际收到的身份）。唯一策略源在内置浏览器侧
+   *  （webbrowser/userAgent.ts）；桥只转发，不自己拼 —— Browser.getVersion 应答
+   *  必须与页面实收 UA 逐字一致，否则 playwright 按一个身份做特性分档、
+   *  页面按另一个身份运行。 */
+  userAgent(): string;
 }
 
 /** CDP 错误回包（code 沿用 Chromium 惯例：-32601 方法不存在 / -32000 通用服务错误）。 */
@@ -168,7 +173,7 @@ class BridgeConn {
   private async handleBrowser(selfId: string | undefined, id: number, method: string, params: Record<string, unknown>): Promise<void> {
     switch (method) {
       case 'Browser.getVersion':
-        this.respond(id, versionPayload(), undefined, selfId);
+        this.respond(id, versionPayload(this.bridge.userAgent()), undefined, selfId);
         return;
       case 'Browser.setDownloadBehavior':
       case 'Browser.close':
@@ -356,6 +361,11 @@ export class BuiltinCdpBridge {
 
   constructor(private readonly backend: BuiltinBridgeBackend) {}
 
+  /** 浏览器对外 UA（转发 backend）—— 供 Browser.getVersion 应答与页面侧同一身份。 */
+  userAgent(): string {
+    return this.backend.userAgent();
+  }
+
   get listeningPort(): number {
     return this.port;
   }
@@ -481,16 +491,17 @@ function targetInfoOf(t: BuiltinBridgeTarget): Record<string, unknown> {
 }
 
 /** Browser.getVersion 应答：product 主版本取自 Electron 内嵌 Chromium ——
- *  playwright 按主版本号做特性分档，虚报新版本会踩不存在的协议面。 */
-function versionPayload(): Record<string, unknown> {
+ *  playwright 按主版本号做特性分档，虚报新版本会踩不存在的协议面。
+ *  `userAgent` 原样用页面实收的那一串（backend 注入，真源 webbrowser/userAgent.ts）：
+ *  若在此手写拼接就会与页面侧各自为政 —— 一旦漂移，playwright 按一个身份做特性分档、
+ *  页面按另一个身份运行。 */
+function versionPayload(userAgent: string): Record<string, unknown> {
   const chrome = process.versions.chrome ?? '130.0.0.0';
-  const osPart =
-    process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64' : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
   return {
     protocolVersion: '1.3',
     product: `Chrome/${chrome}`,
     revision: '',
-    userAgent: `Mozilla/5.0 (${osPart}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36`,
+    userAgent,
     jsVersion: process.versions.v8 ?? '',
   };
 }

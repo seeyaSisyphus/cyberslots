@@ -48,6 +48,8 @@ function fakeBackend(initial: BuiltinBridgeTarget[] = []) {
       state.captures.push({ wc, quality });
       return 'anBlZ2J5dGVz'; // base64 假图
     }),
+    // Browser.getVersion 应答里的 UA 必须原样来自 backend（页面实收身份），桥不得自己拼。
+    userAgent: () => 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.6723.137 Safari/537.36',
     emit(wc: number, method: string, params: unknown): void {
       for (const cb of state.eventSubs.get(wc) ?? []) cb(method, params);
     },
@@ -147,10 +149,12 @@ async function withBridge(
 
 describe('BuiltinCdpBridge 协议面', () => {
   it('握手：Browser.getVersion 报内嵌 Chromium 版本；setAutoAttach 重放既有目标（targetInfo 带 browserContextId）', async () => {
-    await withBridge([target(42)], async ({ client }) => {
-      const version = (await client.send('Browser.getVersion')) as { product: string; protocolVersion: string };
+    await withBridge([target(42)], async ({ client, fb }) => {
+      const version = (await client.send('Browser.getVersion')) as { product: string; protocolVersion: string; userAgent: string };
       expect(version.product).toMatch(/^Chrome\/\d+\./);
       expect(version.protocolVersion).toBe('1.3');
+      // UA 恒等于页面实收身份（backend 注入）：桥自己拼会与页面侧漂移。
+      expect(version.userAgent).toBe(fb.backend.userAgent());
 
       await client.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
       await client.waitEvent((e) => e.method === 'Target.attachedToTarget');

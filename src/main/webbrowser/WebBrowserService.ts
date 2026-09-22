@@ -52,6 +52,8 @@ import { WebDownloadStore, isTerminal, uniqueTargetPath, type DownloadRecord } f
 import { WebPasswordStore } from './passwordStore';
 import { lookupProtocolName, schemeOfExternalUrl } from './protocolName';
 import { wsClosedText, wsFrameErrorText, wsFrameText } from './wsFrameFormat';
+import { appendBodyLine, applyResponseBody, trimNetBuffer } from './netBuffer';
+import { stripWrapperTokens } from './userAgent';
 
 /** 单 tab（§4 多 tab 数据模型落地）：一个 WebContentsView 实例 + 全部 per-view 状态。
  *  frozen=true 时 view 已销毁（null）只留 url/title，激活时惰性重建并加载 url。 */
@@ -104,6 +106,19 @@ interface WebTab {
   netLog: WebNetworkEntry[];
   /** requestId → mimeType（responseReceived 暂存，loadingFinished 判文本类后删除） */
   netMime: Map<string, string>;
+  /** requestId → ExtraInfo 头（**可能在 requestWillBeSent 之前到达**，故先暂存、建条目时合并）。
+   *  Cookie / Sec-Fetch-* / Accept-* / Host / Connection 这些由网络栈后加的头只在这里下发。 */
+  netExtra: Map<string, { req?: Record<string, string>; res?: Record<string, string> }>;
+  /** 已挂载的子 target：sessionId → target 类型（worker / iframe …，用于条目归属标注）。 */
+  netSessions: Map<string, string>;
+  /** 正文总量（字节）：与 NET_BODY_BUDGET 对账，超预算丢最旧条目的正文。 */
+  netBodyBytes: number;
+  /** 下一次建条目时打「导航开始」分隔标记（preserve 开时不再无痕断档，见 did-start-navigation）。 */
+  netNavPending: boolean;
+  /** 预热那一步 about:blank 的历史项下标**列表**（只认自己造的；按 URL 找「第一个 about:blank」
+   *  会误删用户页面自己停在白页的历史项）。用列表是因为「预热中途 detach → 下次闸门再预热」
+   *  会在同一 view 上留下两条白页，只记一个下标会让前一条永久留在历史栈里。 */
+  blankNavIndexes: number[];
   /** 调试抽屉增量推送开关（渲染层打开抽屉时置真；切 tab 跟随到新的活动 tab） */
   debugWatch: boolean;
   /** F12 preserve log：true = 导航不清 console/network 缓冲；false = 主帧导航时清空。 */
@@ -111,6 +126,14 @@ interface WebTab {
   /** 调试事件增量待发缓冲（300ms 节流 flush 成 webDebugEvent） */
   debugPending: { console: WebConsoleEntry[]; network: WebNetworkEntry[] };
   debugFlushTimer: ReturnType<typeof setTimeout> | null;
+  /** 采集就绪：`ensureDebugger` 跑完（Network 域已 enable）置真。**首次导航前的闸门判据**——
+   *  未就绪就导航 = 首个页面的请求进不可回收窗口（CDP 不回放已起飞的请求）。 */
+  captureReady: boolean;
+  /** 进行中的 renderer 预热（about:blank → enable）；同 tab 的多次导航共享同一条，
+   *  避免地址栏连续输入时并发开两次预热。 */
+  captureWarmup: Promise<void> | null;
+  /** 导航序号：预热期间又来新导航时，旧的一次作废（只让最新一次落地）。 */
+  navSeq: number;
   /** DOM 拾取挂起中的 promise（webDomPick；注入层回包/取消/超时/销毁时兑现） */
   domPickPending: { resolve: (r: WebDomPickResult | null) => void } | null;
   domPickTimer: ReturnType<typeof setTimeout> | null;
@@ -176,6 +199,29 @@ const REC_CROPS_ROOT = join(tmpdir(), 'cyberslots-rec');
 /** 暂停/停录收口采信窗：页面侧收口步先于 evaluate 响应抵达，极端乱序时窗内仍采信
  *  （窗口内页面侧已无新监听，不可能再产出用户步骤，见 onRecordStep 闸口）。 */
 const REC_FLUSH_DRAIN_MS = 600;
+/** 采集预热上限：超过即放行导航（预热本身继续跑，成功照样把 captureReady 置真）。 */
+const CAPTURE_WARMUP_MAX_MS = 5000;
+
+/** 条目 id：页面会话用裸 requestId；子 target（OOPIF/Worker）加 sessionId 前缀防跨 session 撞号
+ *  （sessionId 是 CDP 侧的不透明串，不含 ':'，故 split(':') 反解安全）。 */
+const netEntryId = (sessionId: string | undefined, requestId: string): string =>
+  sessionId ? `${sessionId}:${requestId}` : requestId;
+
+/** 复合 id 反解（CDP 调用要回原始 requestId + sessionId）。netSessions 里没有的前缀视为
+ *  请求 id 自身（防陈旧条目/异常形状被切错）。 */
+function splitNetEntryId(id: string, sessions: Map<string, string>): { requestId: string; sessionId?: string } {
+  const i = id.indexOf(':');
+  if (i < 0) return { requestId: id };
+  const sid = id.slice(0, i);
+  return sessions.has(sid) ? { requestId: id.slice(i + 1), sessionId: sid } : { requestId: id };
+}
+
+/** 子 target 条目的归属标注（面板据此把 OOPIF/Worker 的请求与页面请求区分开）。 */
+function entryScope(tab: WebTab, id: string): { sessionId?: string; targetKind?: string } {
+  const { sessionId } = splitNetEntryId(id, tab.netSessions);
+  return sessionId ? { sessionId, targetKind: tab.netSessions.get(sessionId) } : {};
+}
+
 /** WebSocket/SSE 单条目正文缓冲上限：完整保存最新数据，超限丢最旧。 */
 const STREAM_BODY_MAX = 2 * 1024 * 1024;
 /** 已绑定 message/detach 监听器的 debugger（WeakSet 防重复绑定）。 */
@@ -236,8 +282,30 @@ export class WebBrowserService {
     return this.projectPartition(root);
   }
 
+  /**
+   * 内置浏览器对外的网络身份（UA）—— 本服务的唯一真源，页面侧（sessionFor）与
+   * agent 桥侧（BuiltinBridgeBackend.userAgent）共用同一串。
+   * 策略「为什么只剥封装标记、不伪造能力」见 userAgent.ts 文件头。
+   */
+  browserUserAgent(): string {
+    return stripWrapperTokens(app.userAgentFallback, app.getName());
+  }
+
   private sessionFor(partition: string): Electron.Session {
     const ses = session.fromPartition(partition);
+    // 网络身份：唯一 UA 策略源（「为什么只剥封装标记、不伪造能力」见 userAgent.ts）。
+    // **必须在本 session 供任何 WebContents 使用之前设好** —— Electron 33 文档原文：
+    // session 级 UA「doesn't affect existing WebContents」，只对之后创建的 wc 生效
+    // （真机探针 scripts/_ua-probe.cjs 实测复现：覆写前建的 wc 保持 Electron UA 不变）。
+    // 建内容出口的两处调用（buildView 的 tab view、popupWindowOptions 的 SSO 客窗）都是
+    // 先求值 session 再 new，顺序天然满足；新增加载外站内容的出口必须同样走 sessionFor
+    // （不要另建 session），否则 UA 从这里漏给外站。
+    // 注意 popOut 弹出窗不在此列：它只载本地 popup.html chrome 页（webPreferences 不设
+    // session，走默认 session），外部内容在被迁移的那个 tab view 里，UA 随 view 走。
+    // 只设一次（getUserAgent 回读比对）：避免每个新 tab 都重设，也把「省略
+    // acceptLanguages 是否清空 navigator.languages」的不确定性收敛到单次调用。
+    const ua = this.browserUserAgent();
+    if (ses.getUserAgent() !== ua) ses.setUserAgent(ua);
     const anyS = ses as unknown as { __csPermBound?: boolean; __csNetBound?: boolean; __csDownloadBound?: boolean };
     if (!anyS.__csPermBound) {
       anyS.__csPermBound = true;
@@ -526,11 +594,12 @@ export class WebBrowserService {
     view.setBackgroundColor('#ffffff');
     view.setBounds(OFF);
     this.wireWebContents(g, tab, view);
-    // Network 捕获 best-effort：不阻塞 loadURL，先挂 debugger/Network.enable；
-    // 打开调试抽屉时 debugWatch 还会兜底补发 Network.enable。空白 tab 延后
-    // （见签名注释）：此刻无 renderer，提前初始化反而会留下永不回包的 CDP 命令。
+    // 采集预热（不 await：建 tab 不能被它阻塞）。**必须是预热而不是裸 ensureDebugger** ——
+    // 首屏请求的完整性取决于它，见 warmUpCapture；首次导航会在 loadTabUrl 的闸门处
+    // await 同一条 promise，所以这里 fire-and-forget 是安全的。
+    // 空白 tab（无 url）延后：不做预热，等它真的要导航时由闸门统一处理。
     if (initDebugger) {
-      void this.ensureDebugger(g, tab).catch(() => undefined);
+      void this.warmUpCapture(g, tab).catch(() => undefined);
     } else {
       tab.debuggerDeferred = true;
     }
@@ -559,6 +628,76 @@ export class WebBrowserService {
     return true;
   }
 
+  /**
+   * 采集预热（**首次导航前的硬闸门**）：页面 target 的 Network 域只能在渲染进程存在之后
+   * 才 enable，而渲染进程正是由导航创建的 —— 所以「不预热就导航」等于把首个页面的全部
+   * 请求交给一个不可回收的窗口（CDP 不回放已起飞的请求；真机探针实测：网络域 ack 落在
+   * +380ms，整页 6 条请求 6/6 全丢，含 document 本身）。
+   *
+   * 做法：先 `loadURL('about:blank')` 把 renderer 起起来（空 view 上 CDP 命令会永久挂起，
+   * 实测 3s 超时 —— 所以「先 enable 再导航」这条路根本不通，必须先有 renderer），再
+   * `await ensureDebugger`（Page/Runtime/DOM/Network 四条 enable 落地），之后导航目标页。
+   * 预热成本实测 ~100ms，且 about:blank 不产生 HTTP 请求、也不建 Network 条目。
+   * 预热失败不阻塞导航（退化成旧的 fire-and-forget 行为，总比用户点不动强）。
+   */
+  private warmUpCapture(g: WebGroup, tab: WebTab): Promise<void> {
+    if (tab.captureWarmup) return tab.captureWarmup; // 同 tab 多次导航共享一条预热
+    const warm = (async () => {
+      const view = tab.view;
+      if (!view || tab.dead) return;
+      try {
+        // 只有**空 view**（尚无已提交页面）才需要 about:blank 把 renderer 起起来：
+        // CDP 命令挂起只发生在空 view（探针实测 3s 超时）。已有页面的活 view 上再预热
+        // 会把正在展示的页面刷成白页（可见白闪 + 多一次导航），而 renderer 本来就在。
+        if (!view.webContents.getURL()) {
+          await view.webContents.loadURL('about:blank');
+          // 记下白页这一条的下标（此刻它是活跃项）：稍后只摘这一条，不按 URL 猜
+          try { tab.blankNavIndexes.push(view.webContents.navigationHistory.getActiveIndex()); } catch { /* 历史 API 不可用 */ }
+        }
+        await this.ensureDebugger(g, tab);
+      } catch (err) {
+        log.warn('web.debug', 'capture warmup failed', { sessionId: g.sessionId, tabId: tab.id }, err);
+      }
+    })();
+    // 上限兜底：CDP 命令病态挂起时，闸门不能把首次导航永久拦住 —— 宁可少采一段也要能打开页面
+    // （竞速用的 promise 不取消底层动作：预热若最终成功，captureReady 仍会置真）。
+    tab.captureWarmup = Promise.race([
+      warm,
+      new Promise<void>((resolve) => setTimeout(resolve, CAPTURE_WARMUP_MAX_MS)),
+    ]);
+    return tab.captureWarmup;
+  }
+
+  /** 确保采集域就绪（抽屉/增量的按需补挂）：已导航的 tab 直接补挂 debugger；
+   *  还没导航过的空白 tab 不能直接补挂 —— 此刻没有 renderer，CDP 命令会永久挂起，
+   *  必须先走预热把 renderer 起起来。 */
+  private async ensureCapture(g: WebGroup, tab: WebTab): Promise<void> {
+    if (tab.captureReady) return;
+    if (!tab.url) {
+      await this.warmUpCapture(g, tab);
+      return;
+    }
+    await this.ensureDebugger(g, tab);
+  }
+
+  /** 摘掉预热那一步留下的 about:blank 历史项：后退键不该退到一张白页。
+   *  只能在真实导航 commit 之后调用（`removeEntryAtIndex` 不能删当前活跃项）。
+   *  **只删自己记录的那一条**：下标取自预热那一刻的活跃项，删前再核对 URL 仍是 about:blank ——
+   *  按「找第一个 about:blank」会误删用户页面自己停在白页的历史项（popup / SSO 回跳常见）。 */
+  private dropBlankHistoryEntry(tab: WebTab): void {
+    const idxs = tab.blankNavIndexes.splice(0).sort((a, b) => b - a); // 倒序：删高位不挪低位
+    if (!idxs.length) return;
+    const nav = tab.view?.webContents.navigationHistory;
+    if (!nav) return;
+    try {
+      const entries = nav.getAllEntries();
+      for (const i of idxs) {
+        if (entries[i]?.url !== 'about:blank') continue; // 索引漂移/已被顶替：宁可不删
+        nav.removeEntryAtIndex(i);
+      }
+    } catch { /* 历史 API 不可用：白页项留在栈里，不影响采集 */ }
+  }
+
   /** 指定 tab 加载 URL（面板导航 / 新 tab 首载 / 冻结重建 / window.open 回退共用）。 */
   private loadTabUrl(g: WebGroup, tab: WebTab, rawUrl: string): void {
     const target = normalizeNavUrl(rawUrl);
@@ -569,17 +708,31 @@ export class WebBrowserService {
     tab.errorCode = undefined; tab.errorText = undefined; tab.certError = undefined;
     this.pushState(g);
     log.info('web.nav', 'loadURL', { sessionId: g.sessionId, tabId: tab.id, target });
-    void tab.view.webContents.loadURL(target)
-      .then(() => {
-        // 空白 tab 的 debugger 是延后初始化：等首个真实页面加载成功再补挂，
-        // 既不会在空 renderer 上留悬死命令，也能接住后续 console/network 采集。
-        if (!tab.debuggerDeferred) return;
-        tab.debuggerDeferred = false;
-        void this.ensureDebugger(g, tab).catch(() => undefined);
-      })
-      .catch((err: unknown) => {
-        log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target }, err);
-      });
+    const seq = ++tab.navSeq;
+    void (async () => {
+      // 采集闸门：view 刚建 / 冻结重建后 Network 域尚未 enable，先预热再导航。
+      if (!tab.captureReady) {
+        await this.warmUpCapture(g, tab);
+        // 预热期间可能又来了一次导航（地址栏连续输入 / window.open 竞速）：让最新那次落地。
+        if (seq !== tab.navSeq || tab.dead) return;
+      }
+      const wc = tab.view?.webContents;
+      if (!wc || tab.dead || seq !== tab.navSeq) return;
+      await wc.loadURL(target)
+        .then(() => {
+          this.dropBlankHistoryEntry(tab);
+          // 兜底：预热真失败过时（captureReady 仍假），此刻页面已提交、renderer 已在，
+          // 直接补挂即可 —— 判据必须是 captureReady 而不是 debuggerDeferred：普通新 tab
+          // 的 debuggerDeferred 恒为 false，用它当判据等于兜底从未生效（该 tab 采集静默死亡，
+          // 直到用户打开抽屉才自愈，此前整段浏览的请求全丢）。
+          if (tab.captureReady) return;
+          tab.debuggerDeferred = false;
+          void this.ensureDebugger(g, tab).catch(() => undefined);
+        })
+        .catch((err: unknown) => {
+          log.warn('web.nav', 'loadURL rejected', { sessionId: g.sessionId, tabId: tab.id, target }, err);
+        });
+    })();
   }
 
   /** 新建 tab 并激活（「+」/ window.open 同源 / 建组首个 tab）。超限（tabLimit）返回 null。 */
@@ -596,9 +749,10 @@ export class WebBrowserService {
       recordCropDirs: new Set(),
       agentInputUntil: 0,
       consoleErrors: [], netErrors: [],
-      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
+      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
       debugWatch: false, debugPreserve: false,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
+      captureReady: false, captureWarmup: null, navSeq: 0,
       domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, debuggerDeferred: false, mainFrameId: null, isoContextId: null,
@@ -775,9 +929,13 @@ export class WebBrowserService {
     const wcId = tab.view?.webContents.id;
     try { if (tab.dbg?.isAttached()) tab.dbg.detach(); } catch { /* noop */ }
     tab.dbg = null; tab.mainFrameId = null; tab.isoContextId = null;
+    // 采集就绪随 view 一起作废：冻结重建后首次导航要重新预热（否则首个页面请求全丢）。
+    tab.captureReady = false; tab.captureWarmup = null;
     if (wcId !== undefined) this.agentCdpSubs.delete(wcId); // 桥的页面会话订阅随 view 销毁
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
     tab.debugPending = { console: [], network: [] };
+    this.clearNetBuffers(tab);
+    tab.netSessions.clear(); tab.blankNavIndexes.length = 0; // 子 target 登记与白页下标随 view 一起丢（重建后是全新 target）
     this.resolveDomPick(tab, null); // 挂起中的 DOM 拾取随视图销毁兑现 null
     const view = tab.view;
     tab.view = null;
@@ -856,12 +1014,17 @@ export class WebBrowserService {
     });
     wc.on('did-start-navigation', (_e, _url, _isInPlace, isMainFrame) => {
       if (!isMainFrame) return;
-      if (!tab.debugPreserve) {
+      if (tab.debugPreserve) {
+        // preserve 开：不清空 —— 但要给新页面画一条分隔（F12 的 document 分隔线口径），
+        // 否则两页的请求混在一起读不出边界。标记挂在导航后的第一条条目上，由面板渲染。
+        tab.netNavPending = true;
+        return;
+      }
+      {
         // F12 preserve log 未开：新导航开始即清空旧页数据；之后到达的 document/子资源
         // 都属于新页面，避免在 did-navigate 清空把新页首个 document 请求一起抹掉。
         tab.consoleLog = [];
-        tab.netLog = [];
-        tab.netMime.clear();
+        this.clearNetBuffers(tab);
         tab.debugPending = { console: [], network: [] };
         if (tab.debugWatch) {
           // 抽屉开着时主动推 reset，渲染层立即清空，不必等下次快照。
@@ -1684,18 +1847,37 @@ export class WebBrowserService {
   // ---------- 批注（§5） ----------
 
   private async ensureDebugger(g: WebGroup, tab: WebTab): Promise<Electron.Debugger> {
-    if (tab.dbg?.isAttached()) return tab.dbg;
+    // 已就绪：直接复用。**注意必须带 captureReady 判断** —— 若上次 init 在 attach 成功后
+    // 于 Page.enable 等处抛错，`tab.dbg` 已置且 attached，若无条件 early return，后续所有调用
+    // （闸门预热 / 抽屉兜底 / ensureCapture）都不会再补跑 init 序列，该 tab 采集永久残废。
+    if (tab.dbg?.isAttached() && tab.captureReady) return tab.dbg;
     const view = tab.view;
     if (!view) throw new Error('tab view destroyed');
     const dbg = view.webContents.debugger;
-    if (!dbg.isAttached()) dbg.attach('1.3');
+    if (dbg.isAttached()) {
+      // 半初始化残留：摘掉重来（detach 回调会一并清 captureReady/子 target 登记）
+      try { dbg.detach(); } catch { /* noop */ }
+      tab.dbg = null;
+    }
+    dbg.attach('1.3');
     tab.dbg = dbg;
     // 先绑 message 监听器再发 Network.enable：否则并发 loadURL 时，
     // responseReceived 等事件会早于监听器注册而丢失（表现为只有请求没有状态码）。
     if (!DEBUGGER_BOUND.has(dbg)) {
       DEBUGGER_BOUND.add(dbg);
-      dbg.on('message', (_e, method, params) => this.onDebuggerMessage(g, tab, method, params as Record<string, unknown>));
-      dbg.on('detach', () => { tab.dbg = null; tab.isoContextId = null; tab.layerContexts.clear(); });
+      // 第 4 参 sessionId：子 target（OOPIF / Worker）的事件靠它区分归属（页面会话为空）。
+      dbg.on('message', (_e, method, params, sessionId) =>
+        this.onDebuggerMessage(g, tab, method, params as Record<string, unknown>, sessionId));
+      // detach（renderer 崩、view 重建、DevTools 抢占后退让）：采集就绪随之作废 ——
+      // 重建后的首次导航必须重新过预热闸门，否则又是「首个页面请求全丢」。
+      dbg.on('detach', () => {
+        tab.dbg = null;
+        tab.captureReady = false;
+        tab.captureWarmup = null;
+        tab.netSessions.clear(); // 会话随 detach 作废：留着会让后续事件回解出失效 sessionId
+        tab.isoContextId = null;
+        tab.layerContexts.clear();
+      });
     }
     await dbg.sendCommand('Page.enable');
     await dbg.sendCommand('Runtime.enable');
@@ -1703,6 +1885,17 @@ export class WebBrowserService {
     await dbg.sendCommand('DOM.enable');
     // Network 捕获（调试抽屉）：与批注共用同一 debugger；失败静默，不影响批注链路。
     try { await dbg.sendCommand('Network.enable'); } catch { /* noop */ }
+    // 子 target 自动挂载（OOPIF / Worker）：它们各自是独立 target，不挂进来就采不到其内部请求。
+    // `waitForDebuggerOnStart: true` 让子 target **在跑第一个脚本前暂停**，我们先把它的
+    // Network 域 enable 再放行 —— 与页面侧的「预热」同一个道理：不暂停就必然丢首个请求。
+    // 放行是硬要求（onAttachedToTarget 的 finally 无条件 runIfWaitingForDebugger），
+    // 漏放行会让 worker / iframe 永久卡死，所以那里不用 try 吞掉就算完。
+    try {
+      await dbg.sendCommand('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: true, flatten: true });
+    } catch { /* 不支持该域（旧版）：子 target 采集降级为不采，不影响页面侧 */ }
+    // 走到这里 Network 域已生效：标记采集就绪，首次导航的闸门此后不再拦（见 warmUpCapture）。
+    tab.captureReady = true;
+    tab.debuggerDeferred = false;
     const tree = await dbg.sendCommand('Page.getFrameTree') as { frameTree: { frame: { id: string } } };
     tab.mainFrameId = tree.frameTree.frame.id;
     // mainFrameId null→值 的唯一落点（已加载页面补挂 debugger 时不会再有
@@ -1719,11 +1912,20 @@ export class WebBrowserService {
     return dbg;
   }
 
-  private onDebuggerMessage(g: WebGroup, tab: WebTab, method: string, params: Record<string, unknown>): void {
-    // agent CDP 桥扇出先行：桥的页面会话订阅按 webContentsId 路由，全量事件透传
+  private onDebuggerMessage(g: WebGroup, tab: WebTab, method: string, params: Record<string, unknown>, sessionId?: string): void {
+    // agent CDP 桥扇出先行：桥的页面会话订阅按 webContentsId 路由，事件透传
     // （agent 通道的闸口在 BrowserService policy 层，与下方调试抽屉采集互不干扰）。
+    //
+    // **收窄口径（子 target 采集引入）**：只透传「页面会话」的非 Target.* 事件。
+    // 理由：桥的 attachTarget 会把收到的每个方法原样 send 给 playwright 会话
+    // （builtinCdpBridge.attachTarget），而桥自己的目标集是**自建自播**的
+    // （Target.setAutoAttach 应答后重放自造 attachedToTarget）。于是：
+    //   · 抽屉为采子 target 打开的 auto-attach 会送来真 Target.attachedToTarget
+    //     —— 透传下去会让 playwright 收到它没申请过的会话（且带的是 Electron 侧 sessionId）；
+    //   · 子 target 的 Network 事件透传后会被标成「页面会话」的事件 —— 归属错乱。
+    // 这两类事件在本改动之前根本不存在，收窄即「桥的输入与改动前完全一致」。
     const wcId = tab.view?.webContents.id;
-    if (wcId !== undefined) {
+    if (wcId !== undefined && !sessionId && !method.startsWith('Target.')) {
       const subs = this.agentCdpSubs.get(wcId);
       if (subs) for (const cb of subs) cb(method, params);
     }
@@ -1761,7 +1963,23 @@ export class WebBrowserService {
       }
       return;
     }
+    // 子 target（OOPIF / Worker）：页面会话上开 auto-attach 后它们作为独立 target 挂进来，
+    // 内部子资源不再进页面的 Network 流（真机探针实测：iframe 内 2 条、worker 内 1 条静默丢失）。
+    if (method === 'Target.attachedToTarget') { void this.onAttachedToTarget(tab, params); return; }
+    if (method === 'Target.detachedFromTarget') {
+      tab.netSessions.delete((params as { sessionId?: string }).sessionId ?? '');
+      return;
+    }
+    // 子 target 的事件带 sessionId：其 requestId 只在各自 session 内唯一，跨 session 必须加前缀
+    // （页面上两个 target 的 requestId 都是 "1234.5" 这种短号，混用会撞条目）。
+    if (sessionId && method.startsWith('Network.')) {
+      params = { ...params, requestId: netEntryId(sessionId, String((params as { requestId?: unknown }).requestId ?? '')) };
+    }
     // 调试抽屉 Network 捕获（条目只进内存缓冲，不落日志），不按 ownership 区分。
+    // ExtraInfo：Cookie / Sec-Fetch-* / Accept-* / Host / Connection / Set-Cookie 只在这里下发
+    // （requestWillBeSent 只带 UA 等少数头）——不订阅就永远看不到这些头。
+    if (method === 'Network.requestWillBeSentExtraInfo') { this.onNetExtraInfo(g, tab, params, 'req'); return; }
+    if (method === 'Network.responseReceivedExtraInfo') { this.onNetExtraInfo(g, tab, params, 'res'); return; }
     if (method === 'Network.requestWillBeSent') { this.onNetRequest(g, tab, params); return; }
     if (method === 'Network.responseReceived') { this.onNetResponse(g, tab, params); return; }
     if (method === 'Network.loadingFinished') { void this.onNetFinished(g, tab, params); return; }
@@ -1984,9 +2202,10 @@ export class WebBrowserService {
       recordCropDirs: new Set(),
       agentInputUntil: 0,
       consoleErrors: [], netErrors: [],
-      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(),
+      consoleLog: [], consoleSeq: 0, netLog: [], netMime: new Map(), netExtra: new Map(), netSessions: new Map(), netBodyBytes: 0, netNavPending: false, blankNavIndexes: [],
       debugWatch: false, debugPreserve: false,
       debugPending: { console: [], network: [] }, debugFlushTimer: null,
+      captureReady: false, captureWarmup: null, navSeq: 0,
       domPickPending: null, domPickTimer: null,
       dead: false, devtoolsOpen: false, lastActiveAt: Date.now(),
       dbg: null, debuggerDeferred: true, mainFrameId: null, isoContextId: null,
@@ -2170,6 +2389,10 @@ export class WebBrowserService {
       existing.url = p.request.url;
       if (p.type) existing.type = p.type;
       existing.reqHeaders = p.request.headers ?? {};
+      // 续跳整幅覆盖后要把**本跳**早到的 ExtraInfo 重放回来，否则重定向链第二跳起
+      // Cookie / Sec-Fetch-* 会概率性丢失（ExtraInfo 先于本跳 requestWillBeSent 到达时）。
+      this.takePendingExtra(tab, existing);
+      delete existing.partial; // 续跳带来了真方法/真头，stub 的「未采集」标记不再成立
       if (typeof p.request.postData === 'string') existing.postData = p.request.postData.slice(0, 8192);
       if (redirect?.status !== undefined && existing.status === undefined) existing.status = redirect.status;
       if (redirect?.headers) existing.resHeaders = { ...(existing.resHeaders ?? {}), ...redirect.headers };
@@ -2185,13 +2408,103 @@ export class WebBrowserService {
       reqHeaders: p.request.headers ?? {},
       postData: typeof p.request.postData === 'string' ? p.request.postData.slice(0, 8192) : undefined,
       ts: Date.now(),
+      navStart: this.takeNavMark(tab),
+      ...entryScope(tab, p.requestId),
     };
+    // ExtraInfo 可能早于本次事件到达：建条目时把暂存的头并进来（Cookie/Sec-Fetch-* 在那边）。
+    this.takePendingExtra(tab, entry);
     tab.netLog.push(entry);
-    if (tab.netLog.length > 100) {
-      const evicted = tab.netLog.shift();
-      if (evicted) tab.netMime.delete(evicted.id);
-    }
+    this.trimNetLog(tab);
     this.debugPush(g, tab, 'network', { ...entry });
+  }
+
+  /**
+   * ExtraInfo 头合并（缺陷：「请求头里永远没有 Cookie」的根因）。
+   *
+   * CDP 的 `requestWillBeSent.request.headers` 只带 UA 等少数头，**Cookie、Sec-Fetch-*、
+   * Accept-*、Host、Connection、Priority 这些由网络栈后加的头只在 ExtraInfo 里**，
+   * 响应侧的 Set-Cookie 同理只在 `responseReceivedExtraInfo`。而且 ExtraInfo **可能早于**
+   * requestWillBeSent 到达（真机实测：先来的那一条 requestId 还没建条目），所以两侧都要兜：
+   * 条目不在就暂存进 `tab.netExtra`，建条目时由 `takePendingExtra` 合并；条目在就直接并。
+   * 合并不做去重丢弃：ExtraInfo 是网络栈真发的头，同名覆盖 requestWillBeSent 的近似值。
+   */
+  private onNetExtraInfo(g: WebGroup, tab: WebTab, params: Record<string, unknown>, side: 'req' | 'res'): void {
+    const p = params as { requestId?: string; headers?: Record<string, string> };
+    if (!p.requestId || !p.headers) return;
+    const e = tab.netLog.find((x) => x.id === p.requestId);
+    if (!e) {
+      // 暂存定界：ExtraInfo 到了但 requestWillBeSent 永不来（条目已被淘汰 / 请求被取消）时
+      // 这些键没有任何后续清理，preserve 长挂会单调涨。超上限丢最旧（Map 保持插入序）。
+      if (tab.netExtra.size >= 256 && !tab.netExtra.has(p.requestId)) {
+        const oldest = tab.netExtra.keys().next();
+        if (!oldest.done) tab.netExtra.delete(oldest.value);
+      }
+      const pend = tab.netExtra.get(p.requestId) ?? {};
+      pend[side] = { ...(pend[side] ?? {}), ...p.headers };
+      tab.netExtra.set(p.requestId, pend);
+      return;
+    }
+    if (side === 'req') e.reqHeaders = { ...e.reqHeaders, ...p.headers };
+    else e.resHeaders = { ...(e.resHeaders ?? {}), ...p.headers };
+    this.debugPush(g, tab, 'network', { ...e });
+  }
+
+  /**
+   * 子 target 挂载（OOPIF / Worker）：给它 enable Network 域，然后**无条件放行**。
+   * 因为 `Target.setAutoAttach` 带了 `waitForDebuggerOnStart`，此刻子 target 正暂停在
+   * 第一个脚本之前；只 enable 不放行 = worker/iframe 永久卡死（页面直接坏掉），
+   * 所以放行放在 finally，且失败也要继续尝试放行。
+   * `Runtime.runIfWaitingForDebugger` 对未暂停的 target 是 no-op，重复调用安全。
+   */
+  private async onAttachedToTarget(tab: WebTab, params: Record<string, unknown>): Promise<void> {
+    const p = params as { sessionId?: string; targetInfo?: { type?: string } };
+    if (!p.sessionId) return;
+    tab.netSessions.set(p.sessionId, p.targetInfo?.type ?? 'unknown');
+    const dbg = tab.dbg;
+    if (!dbg) return;
+    try {
+      await dbg.sendCommand('Network.enable', {}, p.sessionId);
+    } catch { /* 该 target 无 Network 域（如 pure worker 的某些类型）：仍然要放行 */ }
+    finally {
+      try { await dbg.sendCommand('Runtime.runIfWaitingForDebugger', {}, p.sessionId); } catch { /* 未暂停：no-op */ }
+    }
+  }
+
+  /** 网络缓冲淘汰（策略见 netBuffer 纯模块）：条目数超上限丢最旧 + 正文超预算只丢正文。 */
+  private trimNetLog(tab: WebTab): void {
+    const r = trimNetBuffer(tab.netLog, tab.netBodyBytes);
+    for (const id of r.evicted) {
+      tab.netMime.delete(id);
+      tab.netExtra.delete(id);
+    }
+    tab.netBodyBytes = r.bodyBytes;
+  }
+
+  /** 清网络缓冲：条目、mime 暂存、ExtraInfo 暂存、**正文字节记账**一起清。
+   *  三处调用点（导航清空 / 抽屉清空 / 视图销毁）都必须走这里 —— 漏清 netBodyBytes 会让
+   *  正文预算永久误判（陈旧字节没有对应条目可扣），之后每条响应都被当成超预算丢掉。
+   *  `netSessions`（子 target 登记）**不在此列**：清的是条目缓冲，不是存活 target 的登记。 */
+  private clearNetBuffers(tab: WebTab): void {
+    tab.netLog = [];
+    tab.netBodyBytes = 0;
+    tab.netMime.clear();
+    tab.netExtra.clear();
+  }
+
+  /** 消费「导航开始」标记：只挂在导航后的第一条条目上（页面自己的 document 请求）。 */
+  private takeNavMark(tab: WebTab): boolean | undefined {
+    if (!tab.netNavPending) return undefined;
+    tab.netNavPending = false;
+    return true;
+  }
+
+  /** 建条目时收编暂存的 ExtraInfo（并清掉暂存键，避免 Map 随导航无限长）。 */
+  private takePendingExtra(tab: WebTab, entry: WebNetworkEntry): void {
+    const pend = tab.netExtra.get(entry.id);
+    if (!pend) return;
+    tab.netExtra.delete(entry.id);
+    if (pend.req) entry.reqHeaders = { ...entry.reqHeaders, ...pend.req };
+    if (pend.res) entry.resHeaders = { ...(entry.resHeaders ?? {}), ...pend.res };
   }
 
   private onNetResponse(g: WebGroup, tab: WebTab, params: Record<string, unknown>): void {
@@ -2205,6 +2518,7 @@ export class WebBrowserService {
     if (!e && p.response.url) {
       // 兜底：极端时序下 responseReceived 先于 requestWillBeSent 被收到
       // （或 request 事件漏采）——用响应侧信息建一条 stub，避免状态码/响应头永久缺失。
+      // partial 标记让面板能如实说明「请求头未采集」，而不是让用户以为抓包失效。
       e = {
         id: p.requestId,
         method: '?',
@@ -2213,13 +2527,14 @@ export class WebBrowserService {
         status: p.response.status,
         resHeaders: p.response.headers,
         reqHeaders: {},
+        partial: true,
         ts: Date.now(),
+        navStart: this.takeNavMark(tab),
+        ...entryScope(tab, p.requestId),
       };
+      this.takePendingExtra(tab, e);
       tab.netLog.push(e);
-      if (tab.netLog.length > 100) {
-        const evicted = tab.netLog.shift();
-        if (evicted) tab.netMime.delete(evicted.id);
-      }
+      this.trimNetLog(tab);
     }
     if (!e) return;
     if (p.response.status !== undefined) e.status = p.response.status;
@@ -2236,7 +2551,8 @@ export class WebBrowserService {
     // CDP 的 requestWillBeSent 未必带 postData：非 GET 请求在此兜底补拉一次。
     if (!e.postData && e.method !== 'GET') {
       try {
-        const pd = await tab.dbg?.sendCommand('Network.getRequestPostData', { requestId: p.requestId }) as
+        const rq = splitNetEntryId(p.requestId, tab.netSessions);
+        const pd = await tab.dbg?.sendCommand('Network.getRequestPostData', { requestId: rq.requestId }, rq.sessionId) as
           { postData?: string } | undefined;
         if (typeof pd?.postData === 'string') {
           e.postData = pd.postData.slice(0, 8192);
@@ -2252,12 +2568,20 @@ export class WebBrowserService {
     // 其余类型仅文本类 mime 才拉，避免把图片/字体当文本存。
     if (e.type !== 'XHR' && e.type !== 'Fetch' && !/(json|text|html|xml|javascript|css)/i.test(mime)) return;
     try {
-      const res = await tab.dbg?.sendCommand('Network.getResponseBody', { requestId: p.requestId }) as
+      const rb = splitNetEntryId(p.requestId, tab.netSessions);
+      const res = await tab.dbg?.sendCommand('Network.getResponseBody', { requestId: rb.requestId }, rb.sessionId) as
         { body?: string; base64Encoded?: boolean } | undefined;
       if (typeof res?.body !== 'string') return;
+      // **取体是异步的**：await 期间条目可能已被淘汰（>1000 条 churn）或被清空
+      // （主帧导航 / 抽屉清空 / view 销毁 —— 「页面还在加载时用户点链接」是日常动作）。
+      // 此时再写 netBodyBytes 就是对着一份不存在的正文加减：清空场景净虚增（最多 64KB/次）、
+      // 淘汰场景双向漂移，且陈旧字节没有条目可扣 → 永久虚高 → 累计越过预算后该 tab
+      // 所有后续正文都被误判超预算丢掉。所以触摸字节计数前必须先确认条目还在缓冲里。
       const text = res.base64Encoded ? Buffer.from(res.body, 'base64').toString('utf8') : res.body;
-      e.body = text.slice(0, 65536);
-      e.bodyTruncated = text.length > 65536;
+      // 守卫内建在 applyResponseBody 里（stillBuffered=false 时一个字节都不动）。
+      tab.netBodyBytes = applyResponseBody(e, text, tab.netBodyBytes, 65536, tab.netLog.includes(e));
+      if (!tab.netLog.includes(e)) return; // 条目已消失：不推事件（快照口径里它已经不该存在）
+      this.trimNetLog(tab);
       this.debugPush(g, tab, 'network', { ...e });
     } catch { /* body 已不可取（缓存淘汰/导航）静默 */ }
   }
@@ -2276,10 +2600,7 @@ export class WebBrowserService {
 
   private pushNetEntry(g: WebGroup, tab: WebTab, entry: WebNetworkEntry): void {
     tab.netLog.push(entry);
-    if (tab.netLog.length > 100) {
-      const evicted = tab.netLog.shift();
-      if (evicted) tab.netMime.delete(evicted.id);
-    }
+    this.trimNetLog(tab);
     this.debugPush(g, tab, 'network', { ...entry });
   }
 
@@ -2294,6 +2615,8 @@ export class WebBrowserService {
       type: 'WebSocket',
       reqHeaders: {},
       ts: Date.now(),
+      navStart: this.takeNavMark(tab),
+      ...entryScope(tab, p.requestId),
     };
     this.pushNetEntry(g, tab, entry);
   }
@@ -2315,13 +2638,11 @@ export class WebBrowserService {
     this.debugPush(g, tab, 'network', { ...e });
   }
 
-  /** WS/SSE 完整正文追加：单帧/单事件不截断；总缓冲 2MB，超限丢最旧、保留最新。
-   *  Chrome 同样保留完整帧，只是有总量上限。 */
-  private appendStreamBody(e: WebNetworkEntry, line: string): void {
-    const full = `${e.body ?? ''}${line}\n`;
-    const start = Math.max(0, full.length - STREAM_BODY_MAX);
-    e.body = full.slice(start);
-    e.bodyTruncated = e.bodyTruncated || start > 0;
+  /** WS/SSE 完整正文追加：单帧/单事件不截断；单条缓冲 2MB 上限，超限丢最旧、保留最新
+   *  （Chrome 同样保留完整帧，只是有总量上限）。**tab 必填**：漏传会让字节记账与真实正文脱钩。 */
+  private appendStreamBody(e: WebNetworkEntry, line: string, tab: WebTab): void {
+    tab.netBodyBytes = appendBodyLine(e, line, tab.netBodyBytes, STREAM_BODY_MAX);
+    this.trimNetLog(tab);
   }
 
   /** WS 帧：完整 payload 追加进正文（格式规则见 wsFrameFormat：Text/Binary/Ping/Pong/Close 标签、
@@ -2330,7 +2651,7 @@ export class WebBrowserService {
     const p = params as { requestId?: string; response?: { opcode?: number; payloadData?: string } };
     const e = tab.netLog.find((x) => x.id === p.requestId);
     if (!e || !p.requestId) return;
-    this.appendStreamBody(e, wsFrameText(dir, p.response?.opcode, p.response?.payloadData ?? ''));
+    this.appendStreamBody(e, wsFrameText(dir, p.response?.opcode, p.response?.payloadData ?? ''), tab);
     this.debugPush(g, tab, 'network', { ...e });
   }
 
@@ -2340,7 +2661,7 @@ export class WebBrowserService {
     const p = params as { requestId?: string; errorMessage?: string };
     const e = tab.netLog.find((x) => x.id === p.requestId);
     if (!e || !p.requestId) return;
-    this.appendStreamBody(e, wsFrameErrorText(p.errorMessage));
+    this.appendStreamBody(e, wsFrameErrorText(p.errorMessage), tab);
     this.debugPush(g, tab, 'network', { ...e });
   }
 
@@ -2350,7 +2671,7 @@ export class WebBrowserService {
     const p = params as { requestId?: string };
     const e = tab.netLog.find((x) => x.id === p.requestId);
     if (!e || !p.requestId) return;
-    this.appendStreamBody(e, wsClosedText(Date.now() - e.ts));
+    this.appendStreamBody(e, wsClosedText(Date.now() - e.ts), tab);
     this.debugPush(g, tab, 'network', { ...e });
   }
 
@@ -2360,7 +2681,7 @@ export class WebBrowserService {
     const e = tab.netLog.find((x) => x.id === p.requestId);
     if (!e || !p.requestId) return;
     const name = p.eventName || 'message';
-    this.appendStreamBody(e, `SSE ${name}\n${String(p.data ?? '')}`);
+    this.appendStreamBody(e, `SSE ${name}\n${String(p.data ?? '')}`, tab);
     this.debugPush(g, tab, 'network', { ...e });
   }
 
@@ -2397,8 +2718,7 @@ export class WebBrowserService {
     if (!g) return;
     const tab = this.activeTab(g);
     tab.consoleLog = [];
-    tab.netLog = [];
-    tab.netMime.clear();
+    this.clearNetBuffers(tab);
     tab.debugPending = { console: [], network: [] };
     if (tab.debugFlushTimer) { clearTimeout(tab.debugFlushTimer); tab.debugFlushTimer = null; }
     // 抽屉开着时主动推 reset，渲染层同步清空。
@@ -2666,7 +2986,7 @@ export class WebBrowserService {
     if (!g) return { console: [], network: [] };
     const tab = this.activeTab(g);
     try {
-      if (tab.view && !tab.dead) await this.ensureDebugger(g, tab);
+      if (tab.view && !tab.dead) await this.ensureCapture(g, tab);
     } catch {
       /* debugger 不可用：返回已捕获缓冲（可能为空） */
     }
@@ -2686,7 +3006,7 @@ export class WebBrowserService {
       // 打开抽屉时兜底重挂/补发 Network.enable（初次创建 view 时可能尚在异步竞态中）。
       try {
         if (tab.view && !tab.dead) {
-          await this.ensureDebugger(g, tab);
+          await this.ensureCapture(g, tab);
           await tab.dbg?.sendCommand('Network.enable');
         }
       } catch { /* 采集保持 best-effort，失败不阻塞 UI */ }

@@ -144,5 +144,9 @@ class WebBridgeBackend implements BuiltinBridgeBackend {
   captureJpeg(webContentsId: number, quality: number): Promise<string> {
     return this.webBrowser.agentCaptureJpeg(webContentsId, quality);
   }
+
+  userAgent(): string {
+    return this.webBrowser.browserUserAgent();
+  }
 }
 

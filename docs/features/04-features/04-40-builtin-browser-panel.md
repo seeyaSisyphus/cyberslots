@@ -4,6 +4,8 @@
 
 - **多 tab 页面视图**：每个会话一组 `WebContentsView`（WebGroup），多 tab、活动 tab 挂载、后台/冻结 tab 保活或惰性重建；支持地址栏、前进/后退/刷新、标签页冻结/恢复、弹出独立窗口（popup）、视口档位（自适应 / 1280 / 1440 / iPhone / iPad）、URL 池与证书信任、密码管理器（V2）。
 - **调试抽屉（WebDebugDrawer）**：Console / Network / Storage 三 tab 全量快照 + 增量合并，F12 风格网络详情（Headers / Payload / Response / Stream），勾选 / 全选 / 过滤 / 仅失败，保留日志，DOM 拾取；所有外发报告过脱敏确认闸（`gateWebSend`）。
+- **网络采集与 F12 对齐（2026-09-21）**：首次导航预热闸门、ExtraInfo（Cookie/Sec-Fetch-*）、OOPIF/Worker 子 target 归并、缓冲与预检可读性 —— 详见 [04-260-builtin-browser-network-capture-parity.md](04-260-builtin-browser-network-capture-parity.md)。
+- **网络身份 UA 包装标记剥离与内外单一真源对齐（2026-09-22）**：剥离 `<AppName>/<ver>` 与 `Electron/<ver>` 封装标记，页面侧（`sessionFor`）与 agent 桥（`BuiltinBridgeBackend`）单一真源对齐，消除 DeepSeek 等外站反自动化/内嵌壳拦截风险，遵循「只剥不伪造」原则。详见下文 §网络身份 UA 包装标记剥离与内外单一真源对齐。
 - **页面批注闭环**：批注模式点选 / 框选页面元素 → 提取 selector、Vue/React 组件路径、样式摘要、元素盒、裁剪截图 → 输入「改成什么」→ 发送或加入清单；支持 iframe / shadow DOM 深度定位、micro-app 上下文、复验重裁、清单逐条发送前探活。
 - **DOM 拾取 / Design Mode（2026-08-16 增强）**：调试抽屉的「拾取元素」从原来只取 outerHTML 升级为完整设计反馈：
   - 注入层复用 `elementInfo`：selector + 组件路径/源码 + 元素文本 + 关键 computed styles + 元素盒；
@@ -263,5 +265,22 @@ SGVsbG8gd29ybGQ…
 - **纯模块 `src/renderer/src/components/webDebugNetFilter.ts`**：`NET_BUCKETS` / `netBucketOf` / `matchesNetBuckets` / `netBucketCounts`。顺带修掉旧兜底的一个漏：`(^|\/)css([?]|$)` 只认 `/css?family=` 这类 CSS API 路径，`.css` 文件反而漏成 `other`，现补 `\.css([?#]|$)`，并把 `.js` 那条也补上 `#`（两条口径对齐，避免后人抄错）。
 - **采集侧一行未动**：CDP 的 `type` 本来就全量推给渲染层，本次是纯渲染层改造。
 - **验证**：`webDebugNetFilter.test.ts` 8 例 + `WebDebugDrawer.test.tsx` 新增 10 例（计数不受筛选影响 / 多选 OR 与「全部」清空 / localStorage 记忆恢复与脏数据回落 / 「更多」面板里仅失败生效 / 黄点随 tab 熄灭 / 清空同时清记忆 / 窄行发送按钮收成图标+数字 / Esc 关闭且弹窗开着时不抢 Esc），连同既有 12 例共 30 例绿；`npm run typecheck:web`（含 `hooks-guard` / `check-reuse`）零错误。
+
+## 网络身份 UA 包装标记剥离与内外单一真源对齐（2026-09-22）
+
+用户使用内置浏览器访问 DeepSeek、大模型站点或部分安全要求较高的 Web 应用时，页面直接弹出安全警告或拦截横幅（提示“当前浏览器不受支持”或判定为自动化环境）。
+
+- **业务背景与拦截痛点**：
+  经网络抓包分析与真机探针确认，Electron 默认生成的 User-Agent 字符串会随 Chromium 版本暴露 `<AppName>/<ver>`（`CyberSlots/0.1.0`）及 `Electron/<ver>`（`Electron/33.2.1`）等封装标记（Wrapper Tokens）。许多现代 Web 站点内置严格的客户端检测或安全反自动化策略，一旦在 UA 中匹配到 `Electron` 标识便直接实施拦截阻断。
+- **设计决策：只剥离封装标记，绝不伪造能力（`stripWrapperTokens`）**：
+  - **核心原则**：纯函数模块 `src/main/webbrowser/userAgent.ts` 实现 `stripWrapperTokens(base, appName)`，严格通过正则过滤只移除 `<AppName>/<ver>` 与 `Electron/<ver>`，完整保留底层的 Chromium 内核版本、系统架构（Windows/macOS/Linux）、AppleWebKit、Safari 等真实浏览器身份标识；
+  - **红线与防御性设计**：严格坚持“只剥不伪造”底线，绝不伪造不存在的客户端特性（例如不强行伪造 `Google Chrome` 的 Client Hints brands 或伪造 Widevine DRM 支持）。一旦站点依赖这些能力，强行伪造只会引发不可预期的深层白屏或脚本崩溃，更优雅的方案是保持真实特征并在必要时引导系统浏览器。
+- **页面出口与 Agent 桥单一真源对齐（消除身份分裂）**：
+  - **页面出口统一拦截**：`WebBrowserService.ts` 新增公开方法 `browserUserAgent()`，在 `sessionFor(partition)` 处对 Session 实施全局拦截设置：`ses.setUserAgent(this.browserUserAgent())`。由于所有 WebContentsView 及 SSO 客窗均由该 `sessionFor` 获取 Session，且执行时序严格遵循“先设置 Session UA 再实例化 WebContents”，保证所有新开页面、弹窗客窗 100% 生效；
+  - **Agent 桥（CDP Bridge）同源透传**：`BuiltinBridgeBackend` 接口补充 `userAgent(): string` 契约，`WebBridgeBackend` 转发 `webBrowser.browserUserAgent()`；`BuiltinCdpBridge` 彻底废弃原本手写硬编码拼接 Chromium UA 的旧逻辑，其 `versionPayload(ua)` 在响应 `Browser.getVersion` CDP 调用时直接使用与页面一致的同一 UA 字符串，杜绝 Playwright 客户端与页面运行环境因 UA 漂移产生分档不一致。
+- **实测与无回归验证（探针 `scripts/_ua-probe.cjs`）**：
+  - 实测验证 `session.setUserAgent(ua)`（省略第二参 `acceptLanguages`）**不会清空** `navigator.languages`，中文/英文多语言首选配置（如 `['zh-CN', 'en-US', 'zh-Hans-CN']`）完好无损，零多语言回归；
+  - 探针验证新 WebContents 初始化后 UA 即为纯净的 Chromium 身份（无 `Electron`、无 `CyberSlots`）；
+  - `userAgent.test.ts` 9 例纯函数单元测试全通；`builtinCdpBridge.test.ts` 握手测试断言验证 `Browser.getVersion` 身份与 backend 完全同构。
 
 [→ 返回总览](../index.md)
