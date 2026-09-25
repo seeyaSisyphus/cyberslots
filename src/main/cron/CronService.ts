@@ -109,14 +109,45 @@ export class CronService {
     return bound.length > 0 && bound.every((id) => this.sessions.isArchived(id));
   }
 
-  /** 启动自愈：绑定会话已归档但任务仍 enabled 的存量脏数据（历史上远程归档
-   *  漏调 setSessionArchived 所致）按归档暂停口径一次性修正 —— enabled=false
-   *  + pausedByArchive 标记，还原会话时随既有逻辑恢复调度。 */
+  /** 归档暂停标记的单任务复检（返回是否改动）：暂停理由 =「绑定集全部已归档」，
+   *  理由消失即清标记并恢复调度。
+   *
+   *  标记虽由归档联动唯一维护，但**绑定集本身可变** —— 会话选择器整体替换目标、
+   *  rail 迁移换绑、绑定会话被删，都会让「当初因归档而暂停」的理由消失，而
+   *  setSessionArchived 只在**被还原的那个会话仍在绑定集里**时才清标记。缺了这步
+   *  复检，任务会被永久钉在暂停态：桌面按实时绑定集算（可跑）、手机信标记（锁死），
+   *  双端口径分裂。恢复语义与 setSessionArchived 同源：pausedByArchive 为真只可能是
+   *  「归档前 enabled 且由归档停用」（setSessionArchived 只暂停 enabled 的任务，暂停后
+   *  UI 又锁死开关），故恢复 enabled 不会误开用户自己关掉的任务。
+   *
+   *  加固：绑定会话若已全部不在册（外部删除 / sessions.json 损坏），**不**自动恢复 ——
+   *  否则会以无头会话开跑，产生真实 API 消耗。合法恢复场景（选择器换绑、摘绑后剩余、
+   *  还原归档）绑定的都是在册会话，不会被误拦。 */
+  private reconcileArchivePause(task: CronTask): boolean {
+    if (!task.pausedByArchive) return false;
+    if (this.allBoundArchived(task)) return false;
+    const bound = this.boundSessionIds(task);
+    if (!bound.some((id) => this.sessions.hasSession(id))) return false;
+    task.enabled = true;
+    task.pausedByArchive = false;
+    return true;
+  }
+
+  /** 启动自愈：按归档暂停口径双向对账存量脏数据（历史上远程归档漏调
+   *  setSessionArchived、或绑定集替换后未复检所致）——
+   *  ① 绑定会话已归档但任务仍 enabled → enabled=false + pausedByArchive 标记；
+   *  ② 标记仍在但绑定集已无归档会话（暂停理由消失）→ 清标记 + 恢复调度。 */
   private reconcileArchivedBindings(): void {
     let changed = false;
     for (const task of this.tasks) {
-      if (!task.enabled || task.pausedByArchive) continue;
-      if (!this.allBoundArchived(task)) continue;
+      if (task.pausedByArchive) {
+        if (this.reconcileArchivePause(task)) {
+          changed = true;
+          log.info('cron', 'resumed task whose archived bindings are gone (startup reconcile)', { taskId: task.id, name: task.name, sessions: this.boundSessionIds(task).length });
+        }
+        continue;
+      }
+      if (!task.enabled || !this.allBoundArchived(task)) continue;
       task.enabled = false;
       task.pausedByArchive = true;
       changed = true;
@@ -203,8 +234,15 @@ export class CronService {
     // 旧值，防止手机端编辑归档暂停任务丢标记、还原归档后无法自动恢复调度；显式传
     // undefined（migrateToSession 迁入活跃会话消除暂停理由）必须尊重为清除。
     if (!('pausedByArchive' in task) && prev?.pausedByArchive) normalized.pausedByArchive = true;
+    // 标记继承后立即复检暂停理由：本次保存可能整体替换了目标集（会话选择器把归档
+    // 会话摘出绑定），理由消失即清标记并恢复调度 —— 否则任务永久钉在暂停态、手机端
+    // 开关与「立即运行」被锁死（见 reconcileArchivePause）。
+    const pauseResolved = this.reconcileArchivePause(normalized);
     if (idx >= 0) this.tasks[idx] = normalized;
     else this.tasks.push({ ...normalized, createdAt: Date.now() });
+    if (pauseResolved) {
+      log.info('cron', 'resumed task whose archived bindings are gone', { taskId: normalized.id, name: normalized.name, sessions: this.boundSessionIds(normalized).length });
+    }
     // 执行中编辑的目标集实时对账（仅目标增删同步当前 run，其余配置下次生效）。
     this.reconcileRunningRunTargets(prev, normalized);
     return normalized;
@@ -1266,6 +1304,7 @@ export class CronService {
   deleteBySession(sessionId: string): void {
     const removed: string[] = [];
     let rebound = 0;
+    let resumed = 0;
     const kept: CronTask[] = [];
     for (const task of this.tasks) {
       const bound = this.boundSessionIds(task);
@@ -1279,6 +1318,9 @@ export class CronService {
         continue;
       }
       this.setBoundSessions(task, rest);
+      // 被删的若是最后一个归档目标，暂停理由随绑定集一同消失（归档页删除会话
+      // 是常见路径：删掉归档会话后，任务不该继续钉在「已归档暂停」态）。
+      if (this.reconcileArchivePause(task)) resumed++;
       rebound++;
       kept.push(task);
     }
@@ -1289,7 +1331,7 @@ export class CronService {
       this.runs = this.runs.filter((r) => !removed.includes(r.taskId));
       this.persistRuns();
     }
-    log.info('cron', 'removed tasks of deleted session', { sessionId, removed: removed.length, rebound });
+    log.info('cron', 'removed tasks of deleted session', { sessionId, removed: removed.length, rebound, resumed });
   }
 
   private notifySuccess(task: CronTask, sessionId: string): void {
