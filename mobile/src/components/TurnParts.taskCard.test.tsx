@@ -15,6 +15,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { ToolStandalone } from './TurnParts';
 import { buildMobileTranscriptItems } from './SubagentTranscript';
+import { SUBAGENT_LONG_BODY_CHARS } from '@shared/subagentTranscript';
 import type { RemoteMessage } from '../rpc/protocol';
 import { useI18nStore } from '../i18n';
 
@@ -494,18 +495,37 @@ describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
     const maxBtn = sweepContainer?.querySelector('[aria-label]');
     expect(maxBtn).toBeTruthy();
   });
+
+  it('在途进度行不再自带 border-t：紧贴卡头的 card-sweep 金线，叠线即同位双线（用户 2026-09-26 裁决）', async () => {
+    const el = await render(RUNNING); // RUNNING 带 progress.line
+    const sweep = el.querySelector('.card-sweep');
+    expect(sweep).toBeTruthy();
+    // 卡头之后的第一层就是进度行（它与金线物理相邻）。
+    const progressRow = sweep!.nextElementSibling as HTMLElement | null;
+    expect(progressRow).toBeTruthy();
+    expect(progressRow!.textContent).toContain(RUNNING.task!.progress!.line);
+    // 双线判据：金线之下再挂 border-t，两条 1px 线会叠在同一个像素行上。
+    expect(progressRow!.className).not.toContain('border-t');
+    // 与卡头的区分改由底衬承担（不再靠那条线）。
+    expect(progressRow!.className).toContain('bg-bg-canvas/30');
+  });
 });
 
 describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / 结束无标）', () => {
   // 词面断言固定英文词典：手机上 locale 取自 localStorage → navigator.language（jsdom 默认
   // en-US），显式钉死可避免换 runner / 换语言环境时断言随词典漂移（评审 F6）。
   beforeAll(() => useI18nStore.setState({ locale: 'en' }));
-  it('后台子代理运行中 → 第二行金色「后台 · 运行中」微标', async () => {
+  it('后台子代理运行中 → 第二行金色「后台」微标（词面不含「运行中」，运行态由星轨动效承载）', async () => {
     const el = await render({ ...BASE, status: 'in_progress', task: { background: true } });
     const badge = el.querySelector('[data-badge="subagent-bg"]');
     expect(badge?.getAttribute('data-badge-kind')).toBe('bg-running');
     expect(badge?.textContent?.toLowerCase()).toContain('background');
+    // 反例自检：把词面改回 'Background · running' 即红 —— 运行态已由卡头星轨公转 +
+    // 底缘 card-sweep 表达（badge 可见 ⟹ active && !wait ⟹ 动效必然在跑），文案不重复。
+    expect(badge?.textContent?.toLowerCase()).not.toContain('running');
     expect(badge?.className).toContain('bg-accent/10');
+    // 与微标同时在场：星轨公转动效必须在运行期存在（「运行中」从词面移除的前提）。
+    expect(el.querySelector('.engine-orbit-ring')).toBeTruthy();
   });
 
   it('后台子代理结束后 → 清标不留痕', async () => {
@@ -554,6 +574,75 @@ describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / �
   it('等待卡（wait）即便带 background 也不渲染子代理微标（仅沙漏）', async () => {
     const el = await render({ ...BASE, status: 'in_progress', task: { wait: true, background: true } });
     expect(el.querySelector('[data-badge="subagent-bg"]')).toBeNull();
+  });
+});
+
+describe('手机端任务卡元数据行：模型与执行态微标恒同处一行', () => {
+  // 用户裁定（2026-09-24）：后台任务绝大多数没有类别徽标（实测全库 codex 217 / omp 150 /
+  // kimi 34 张后台卡 agentType 全空），这条窄行只剩「模型 + 微标」；一旦允许折行，
+  // 微标会被挤到下一行单独占位（手机截图实证），白吃一行高度。
+  // 反例自检：把容器改回 `flex flex-wrap` 即红（见下方 shrink-0 / min-w-0 两条断言）。
+  const metaRow = (el: HTMLElement): Element | null => el.querySelector('.font-mono.text-\\[9\\.5px\\]');
+  beforeAll(() => useI18nStore.setState({ locale: 'en' }));
+
+  it('无角色徽标 + 超长模型名 → 行容器不折行，微标独占 shrink-0、模型名让位截断', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'in_progress',
+      task: { background: true, subagent: { model: 'workbuddy/deepseek-v4.1-flash:max' } },
+    });
+    const row = metaRow(el);
+    expect(row, '找不到元数据行').toBeTruthy();
+    expect(row!.className).not.toContain('flex-wrap');
+    const badge = el.querySelector('[data-badge="subagent-bg"]');
+    // 状态指示绝不截断：微标不参与收缩。
+    expect(badge?.className).toContain('shrink-0');
+    // 可牺牲的是模型名：chip 可收缩、内部文本 truncate。
+    const chip = [...row!.querySelectorAll('span')].find((s) => (s.textContent ?? '').includes('workbuddy/'));
+    expect(chip?.className).toContain('min-w-0');
+    expect(chip?.querySelector('.truncate'), '模型名需可截断').toBeTruthy();
+  });
+
+  it('有角色徽标（claude 后台子代理）→ 同一行容纳三者，仍不折行', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'in_progress',
+      task: { background: true, subagent: { agentType: 'impl-reviewer', model: 'claude-haiku-4-5' } },
+    });
+    const row = metaRow(el);
+    expect(row!.className).not.toContain('flex-wrap');
+    expect(row!.textContent).toContain('impl-reviewer');
+    expect(row!.textContent?.toLowerCase()).toContain('background');
+  });
+});
+
+describe('手机端子代理卡「任务」段：超大任务书默认收起', () => {
+  it('任务书（无派发气泡的卡）超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
+    // 任务书自身没有尺寸上限（数据层已整体去截断，一条可到 MB 级）——「任务」段同样
+    // 要有长正文折叠（与桌面 SubagentSection 同阈值同交互）。
+    const big = `BRIEF_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_BRIEF_TAIL`;
+    const el = await render({ ...RUNNING, detail: big });
+    await toggleCard(el);
+    expect(el.textContent).toContain(String(big.length)); // 按钮上给出体量
+    expect(el.textContent).not.toContain('BRIEF_HEAD_'); // 收起：正文一个字都没进 DOM
+
+    const btn = [...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(big.length)));
+    expect(btn, '找不到展开钮').toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const shown = el.textContent ?? '';
+    expect(shown).toContain('BRIEF_HEAD_');
+    expect(shown).toContain('_BRIEF_TAIL');
+    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
+  });
+
+  it('阈值以内的任务书照旧直接渲染（不引入无谓的一次点击）', async () => {
+    const brief = 'x'.repeat(SUBAGENT_LONG_BODY_CHARS);
+    const el = await render({ ...RUNNING, detail: brief });
+    await toggleCard(el);
+    expect(el.textContent).toContain(brief);
+    expect(el.textContent).not.toContain(String(SUBAGENT_LONG_BODY_CHARS));
   });
 });
 

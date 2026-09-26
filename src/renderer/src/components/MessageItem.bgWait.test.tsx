@@ -97,4 +97,18 @@ describe('桌面端后台任务等待卡卡头', () => {
     expect(el.textContent).toContain('haiku');
     expect(el.textContent).toContain('explore');
   });
+
+  it('在途进度行不再自带 border-t：紧贴卡头 card-sweep 金线，叠线即同位双线（用户 2026-09-26 裁决）', async () => {
+    const el = await render(toolMsg({ progress: { line: 'PROGRESS_MARKER' } }));
+    // 卡头按钮（金线挂在它底缘）之后的第一层就是进度行 —— 两者物理相邻。
+    const sweep = el.querySelector('.card-sweep');
+    expect(sweep).toBeTruthy();
+    const progressRow = sweep!.nextElementSibling as HTMLElement | null;
+    expect(progressRow).toBeTruthy();
+    expect(progressRow!.textContent).toContain('PROGRESS_MARKER');
+    // 双线判据：金线之下再挂 border-t，两条 1px 线会叠在同一个像素行上（截图实证）。
+    expect(progressRow!.className).not.toContain('border-t');
+    // 与卡头的区分改由底衬承担（不再靠那条线）。
+    expect(progressRow!.className).toContain('bg-bg-panel');
+  });
 });

@@ -25,6 +25,7 @@ import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
+import { isLongSubagentBody } from '@shared/subagentTranscript';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
@@ -34,12 +35,13 @@ import { haptics } from '../services/haptics';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { Md } from './MdBody';
 import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
+import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number; className?: string }): JSX.Element {
+export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'layers' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number; className?: string }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     chevL: <path d="m15 18-6-6 6-6" />,
     // lucide Maximize2 同路径（子代理过程流放大入口）
@@ -136,6 +138,15 @@ export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass'
     sort: <path d="m3 16 4 4 4-4M7 20V4M21 8l-4-4-4 4M17 4v16" />,
     // lucide Filter 同路径（漏斗）
     filter: <path d="M22 3H2l8 9.46V19l4 2v-8.54Z" />,
+    // lucide Layers 同路径（命名多目录工作区：与新建抽屉 Workspace 卡同款图形，
+    // 与项目组的 folder 一眼可分）
+    layers: (
+      <>
+        <path d="m12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83Z" />
+        <path d="m22 17.65-9.17 4.16a2 2 0 0 1-1.66 0L2 17.65" />
+        <path d="m22 12.65-9.17 4.16a2 2 0 0 1-1.66 0L2 12.65" />
+      </>
+    ),
 
     // lucide Copy / ClipboardCheck / Check / Info / ArrowUp / Square 同路径
     //（手机字体缺字形，禁用 Unicode 字符当图标）
@@ -211,6 +222,77 @@ function Collapsible({ open, children }: { open: boolean; children: React.ReactN
   return (
     <div className={`collapsible ${open && mounted ? 'open' : ''}`}>
       <div>{mounted ? children : null}</div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------- 长正文折叠
+
+/**
+ * 长正文折叠状态 —— **手机端唯一实现**（过程流正文 / 任务书 / 结果摘要共用）。
+ * 「算不算超大」由 `@shared/subagentTranscript` 的 `isLongSubagentBody` 判定，阈值与
+ * 桌面端**同一常量**（双端同阈值、同交互）。
+ *
+ * 「一旦展开过就不再自动回落」：正文随流式 delta 长大，跨过阈值那一帧若按「超阈值即
+ * 收起」重算，正在读的正文会从眼前被折叠掉。故「已平铺在屏上」是一个**钉住态**
+ * （`pinned`）：钉住时保持展开，只有用户显式点「折叠」才解除；首帧即超阈值（打开一张
+ * 历史卡）的默认收起。
+ */
+function useLongBodyFold(text: string): { long: boolean; expanded: boolean; toggle: () => void } {
+  // `pinned` 的**初值**就是「挂载那一刻是不是短正文」：正文只增不减、实例又按消息 id
+  // 复用，故这一个初值就是「曾平铺在屏上」的全部事实 —— 短起手的实例跨过阈值时不会被
+  // 收起，长起手的默认收起。**必须是 state 而不是 ref**：用户点「折叠」要真的收起，
+  // 收起 = 把这个钉住态翻回 false，只改 ref 不触发重渲染，点了没反应（桌面端同款实现的
+  // 第一版正是 ref，自检当场抓出来）。
+  const [pinned, setPinned] = useState<boolean>(() => !isLongSubagentBody(text));
+  const [open, setOpen] = useState(false);
+  const long = isLongSubagentBody(text);
+  // 兜底：同一实例被复用到更短的正文（长起手 → 变短）时同样保持展开。
+  if (!long && !pinned) setPinned(true);
+  const expanded = open || pinned;
+  const toggle = (): void => {
+    if (expanded) {
+      setPinned(false);
+      setOpen(false);
+    } else {
+      setOpen(true);
+    }
+  };
+  return { long, expanded, toggle };
+}
+
+/** 长正文 markdown：超阈值默认收起（一行「展开长正文（N 字）」），点开才把 markdown
+ *  挂进 DOM —— 展开是逐字全文，**不是截断**；阈值以内的正文与既有渲染逐字一致。
+ *  过程流正文 / 任务书 / 结果摘要三处共用本组件（勿各自再写一份折叠）。 */
+export function LongBodyMd({ text, streaming, onImage, onOpenFileRef }: {
+  text: string;
+  streaming?: boolean;
+  onImage?: (src: string) => void;
+  onOpenFileRef?: (path: string) => void;
+}): JSX.Element {
+  const t = useT();
+  const { long, expanded, toggle } = useLongBodyFold(text);
+  const body = <Md text={text} streaming={streaming} onImage={onImage} onOpenFileRef={onOpenFileRef} />;
+  if (!long) return body;
+  return (
+    <div>
+      <button
+        type="button"
+        onClick={() => {
+          haptics.impact('light');
+          toggle();
+        }}
+        className="flex items-center gap-2 py-0.5 text-left text-[13px]"
+        style={{ color: 'var(--ink-faint)' }}
+      >
+        <RowIconSlot>
+          <Ic name={expanded ? 'chevD' : 'chevR'} size={12} />
+        </RowIconSlot>
+        <span>{expanded ? t('subagentLongBodyCollapse') : t('subagentLongBody', { n: text.length })}</span>
+      </button>
+      <Collapsible open={expanded}>
+        <div className="mt-1.5">{body}</div>
+      </Collapsible>
     </div>
   );
 }
@@ -398,6 +480,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const wait = taskView?.wait === true;
   // 执行态微标（唯一判据在 @shared/taskExecBadge，与桌面共用同一份源码）：运行中才有标；
   // 结束一律清标、不留痕（用户裁定 2026-09-22）；detached = 引擎无逐任务终态事件。
+  // 词面刻意不写「运行中」—— 本标只在运行期出现，运行态已由卡头星轨公转 + 底缘
+  // card-sweep 承载（badge 可见 ⟹ active && !wait ⟹ 动效必然在跑），文案重复是冗余。
   const execBadge = taskExecBadge({ background: taskView?.background, tracking: taskView?.bgTracking, wait }, active ? 'running' : 'settled');
   const modelBadge = sub?.modelsUsed?.length ? sub.modelsUsed.join('→') : sub?.model;
   // 推断模型（引擎未回报实际值，如 codex 未指定模型的 fork）：以 ≈ 前缀 + 弱化色与权威值
@@ -518,15 +602,20 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             ) : null}
           </div>
           {(roleBadge || modelBadge || execBadge !== 'none') && (
-            <div className="mt-1 flex flex-wrap items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
+            /* 元数据行**恒为单行**（用户裁定 2026-09-24）：后台任务绝大多数没有类别徽标
+               （实测全库 codex 217 / omp 150 / kimi 34 张后台卡的 agentType 全空），
+               这条窄行只剩「模型 + 执行态微标」—— 一旦允许折行，微标就会被挤到第三行
+               单独占一行（手机截图实证），白吃一行高度。改为模型名截断、微标与类别徽标
+               恒完整可见（shrink-0）：状态指示绝不截断，长模型名才是可牺牲的那个。 */
+            <div className="mt-1 flex items-center gap-1.5 font-mono text-[9.5px] text-ink-soft">
               {roleBadge && (
-                <span className="inline-flex items-center gap-1 rounded bg-bg-hover px-1.5 py-0.5">
+                <span className="inline-flex shrink-0 items-center gap-1 rounded bg-bg-hover px-1.5 py-0.5">
                   {roleBadge.icon} {roleBadge.label}
                 </span>
               )}
               {modelBadge && (
                 <span
-                  className={'inline-flex items-center whitespace-nowrap rounded bg-bg-hover px-1.5 py-0.5'
+                  className={'inline-flex min-w-0 shrink items-center rounded bg-bg-hover px-1.5 py-0.5'
                     + (modelDrift ? ' text-warn' : modelInferred ? ' text-ink-faint' : '')}
                   title={modelDrift
                     ? t('subagentModelDriftTip', { configured: sub?.configured ?? '', actual: modelBadge })
@@ -534,14 +623,16 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                       ? t(inferredSource === 'configured' ? 'subagentModelConfiguredTip' : 'subagentModelInheritedTip')
                       : undefined}
                 >
-                  {modelDrift ? `⚠ ${sub?.configured} → ${modelBadge}` : modelInferred ? `≈ ${modelBadge}` : modelBadge}
+                  <span className="min-w-0 truncate">
+                    {modelDrift ? `⚠ ${sub?.configured} → ${modelBadge}` : modelInferred ? `≈ ${modelBadge}` : modelBadge}
+                  </span>
                 </span>
               )}
               {execBadge !== 'none' && (
                 <span
                   data-badge="subagent-bg"
                   data-badge-kind={execBadge}
-                  className={`inline-flex items-center whitespace-nowrap rounded px-1.5 py-0.5 transition-colors ${
+                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 transition-colors ${
                     execBadge === 'bg-running'
                       ? 'bg-accent/10 text-accent ring-1 ring-accent/25'
                       : 'bg-bg-hover text-ink-soft'
@@ -551,7 +642,6 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   {t(TASK_EXEC_BADGE_KEYS[execBadge].label)}
                 </span>
               )}
-
             </div>
           )}
         </div>
@@ -579,9 +669,11 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         </span>
       )}
       </div>
-      {/* 在途实时指令行 */}
+      {/* 在途实时指令行。上缘紧贴卡头 `card-sweep`（1px 金线）——再挂 `border-t` 就是
+          「扫描线 + 分隔线」同位双线（与桌面同款缺陷，用户 2026-09-26 截图裁决）。
+          行本身靠 `bg-bg-canvas/30` 底衬与卡头区分，不靠那条线。 */}
       {active && progressLine && (
-        <div className="flex items-center gap-2 border-t border-line/60 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[11px]">
+        <div className="flex items-center gap-2 bg-bg-canvas/30 px-3 py-1.5 font-mono text-[11px]">
           <span className="shrink-0 text-[10px] text-accent">✦</span>
           <span className="truncate text-ink-soft">{progressLine}</span>
         </div>
@@ -602,10 +694,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {/* 「任务」栏（仅没有派发任务书气泡的旧卡需要）：排在最前 —— 它是这张卡的输入，
             不是结果。有气泡时不出此栏（同一份文本重复渲染）。 */}
         {briefOnly && !briefInBubble && (
+          /* 任务书段：任务书自身**没有尺寸上限**（数据层 2026-09-23 已整体去截断，一条可到
+             MB 级），就地平铺 = 全量 markdown 解析 + 挂载；超阈值默认收起（与桌面
+             SubagentSection 同阈值同交互），展开仍是全文。 */
           <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
             <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentBrief')}</div>
             <div className="max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
-              <Md text={summary!} />
+              <LongBodyMd text={summary!} />
             </div>
           </div>
         )}
@@ -1430,6 +1525,9 @@ function ToolSummary({
   thinkOverrides: Record<string, boolean>;
   onThinkOverride: (id: string, open: boolean) => void;
 }): JSX.Element {
+  // 组内条目同样可能上百上千（去截断后一组连续 read/search 会全并进一组）——
+  // 展开组摘要时按同粒度窗口化（与 WorkedForRow 内层、转录顶层同一封装）。
+  const { start, showEarlier } = useTailWindow(entries.length);
   return (
     <div className="text-[13px]">
       <button
@@ -1455,7 +1553,8 @@ function ToolSummary({
       </button>
       <Collapsible open={open}>
           <div className="ml-[6px] mt-1.5 flex flex-col gap-1.5 border-l-2 pl-3.5" style={{ borderColor: 'var(--line)' }}>
-          {entries.map((e) =>
+          <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-tools" />
+          {entries.slice(start).map((e) =>
             e.kind === 'thinking' ? (
               <ThinkingBlock
                 key={e.id}
@@ -1479,6 +1578,11 @@ function ToolSummary({
  *  与回合结论正文分开），点开还原分组明细 —— 同桌面 WorkedFor。 */
 export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: number; items: StreamItem[]; renderItem: (it: StreamItem) => JSX.Element }): JSX.Element {
   const [open, setOpen] = useState(false);
+  // 内层窗口：已结束子代理的整段过程被折成**一条** Worked for，顶层窗口只切渲染项
+  // （1 项不触发窗口）—— 不在这儿再包一层，展开那一下就是一次性挂载上千条过程行
+  // （桌面 WorkedRow 内层已包，手机端此前漏了这一步）。开合态提在函数顶，窗口起点
+  // 提到组件顶（Collapsible 收起时会卸载子树，放里面会让已放出的历史被重置）。
+  const { start, showEarlier } = useTailWindow(items.length);
   return (
     <div>
       <button
@@ -1500,7 +1604,8 @@ export function WorkedForRow({ durationMs, items, renderItem }: { durationMs?: n
       <div className="mt-2 border-t" style={{ borderColor: 'var(--line)' }} />
       <Collapsible open={open}>
         <div className="mt-2 flex flex-col gap-3">
-          {items.map((it) => renderItem(it))}
+          <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier-worked" />
+          {items.slice(start).map((it) => renderItem(it))}
         </div>
       </Collapsible>
     </div>

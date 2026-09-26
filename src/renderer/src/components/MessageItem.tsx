@@ -1752,7 +1752,9 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           ) : (
             <span className="shrink-0 rounded bg-bg-hover px-1 font-mono text-[10px] text-ink-soft">{modelBadge}</span>
           ))}
-        {/* 执行态微标：运行中金色「后台 · 运行中」；无终态通道的卡灰色「已派发 · 不再跟踪」。
+        {/* 执行态微标：运行中金色「后台」；无终态通道的卡灰色「已派发 · 不再跟踪」。
+            词面刻意不写「运行中」—— 本标只在运行期出现，运行态已由卡头星轨公转 +
+            底缘 card-sweep 承载，文案重复一遍是冗余（用户 2026-09-24）。
             结束后两者都不渲染（清标不留痕），执行态与终态绝不共用同一词面只换颜色。 */}
         {execBadge !== 'none' && (
           <Tip content={t(TASK_EXEC_BADGE_KEYS[execBadge].tip)}>
@@ -1805,7 +1807,10 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         )}
       </button>
       {active && c?.progress?.line && (
-        <div className="truncate border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
+        /* 进行态此行的上缘紧贴卡头的 `card-sweep`（1px 金线）——再挂 `border-t` 就是
+           「扫描线 + 分隔线」同位双线（用户 2026-09-26 截图裁决：多余、去掉）。行本身
+           靠 `bg-bg-panel` 底衬与卡头区分，不靠那条线。 */
+        <div className="truncate bg-bg-panel px-3 py-1.5 font-mono text-[11.5px] text-ink-faint">
           <span className="mr-2 text-accent/60"></span>
           {c.progress.line}
         </div>
@@ -1828,9 +1833,13 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
         )}
         {/* 「任务」段（仅没有派发任务书承载的旧卡需要）：排在最前 —— 它是这张卡的输入，
-            不是结果。有任务书时由过程流首段呈现，不出此段。 */}
+            不是结果。有任务书时由过程流首段呈现，不出此段。
+            本分支没有过程流容器代挂分隔线：上缘紧贴卡头（进行态是 `card-sweep` 金线，
+            同位叠线即双线）故只给上距、不挂 `border-t`，靠 `pt-2` 与卡头分段。 */}
         {briefOnly && !briefInBubble && summary && (
-          <SubagentSection label={t('subagentBrief')} text={summary} sessionId={sessionId} />
+          <div className="px-3 pt-2">
+            <SubagentSection bare label={t('subagentBrief')} text={summary} sessionId={sessionId} />
+          </div>
         )}
         {/* 子代理自己的对话流：与主对话同一条渲染管线（思考/工具组/工具卡/正文）。
             有转录时以它为主视图 —— 旧的 events 摘要行随之让位（同一份数据的高保真版）。 */}
@@ -1841,28 +1850,14 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
                 折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                 渲染为「任务」段（briefOnly），此处不再重复。 */}
             {summary && !briefOnly && (
-              <div className="border-t border-line bg-bg-panel px-3 py-2">
-                <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">
-                  {c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
-                </div>
-                {/* 摘要段：markdown 正文（与上面过程流同一条渲染管线）+ 左缘强调条 ——
-                    与过程流做视觉分层（这是「结论」，不是过程），限高滚动由用户自己翻。 */}
-                <div className="md-body max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
-                  <MdFenceScope text={summary}>
-                    <ReactMarkdown
-                      remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
-                      rehypePlugins={defaultRehypePlugins}
-                      components={{
-                        code: (props) => <MdCode {...props} sessionId={sessionId} />,
-                        pre: MdPre,
-                        a: (props) => <MdLink {...props} sessionId={sessionId} />,
-                      }}
-                    >
-                      {summary}
-                    </ReactMarkdown>
-                  </MdFenceScope>
-                </div>
-              </div>
+              /* 摘要段：走与「任务」段**同一个** SubagentSection（markdown + 左缘强调条 +
+                超阈值默认收起），不再就地手写第二份 —— 结果正文同样没有尺寸上限（数据层
+                已整体去截断，一条可到 MB 级），就地平铺会全量解析挂载。 */
+              <SubagentSection
+                label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                text={summary}
+                sessionId={sessionId}
+              />
             )}
           </>
         ) : (
@@ -1891,27 +1886,16 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
               <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
             ) : null}
             {summary && !briefOnly && (
-              <>
-                <div className="mb-1.5 mt-2 border-t border-line pt-2 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}</div>
-                {/* 摘要段：与「有转录」分支同款（markdown + 左缘强调条）—— 该分支多为旧数据
-                    （无转录 = 过程流功能之前落盘的卡），样式与语义保持一致不留两套。
-                    是「任务」段内容的卡（briefOnly）已在最前渲染，此处不再重复。 */}
-                <div className="md-body max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
-                  <MdFenceScope text={summary}>
-                    <ReactMarkdown
-                      remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
-                      rehypePlugins={defaultRehypePlugins}
-                      components={{
-                        code: (props) => <MdCode {...props} sessionId={sessionId} />,
-                        pre: MdPre,
-                        a: (props) => <MdLink {...props} sessionId={sessionId} />,
-                      }}
-                    >
-                      {summary}
-                    </ReactMarkdown>
-                  </MdFenceScope>
-                </div>
-              </>
+              /* 摘要段：与「有转录」分支**同一件**（`SubagentSection` 的 `bare` 档 —— 本分支
+                 外面已有面板容器，跳过它的 chrome 以免双层 padding/border）。此前这里是就地
+                 手写的第二份 markdown 块：结果正文没有尺寸上限（数据层已整体去截断），平铺即
+                 全量解析挂载（对抗复核点名的漏网）。`bare` 档同样带「超阈值默认收起」。 */
+              <SubagentSection
+                bare
+                label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
+                text={summary}
+                sessionId={sessionId}
+              />
             )}
           </div>
         )}

@@ -107,7 +107,7 @@
 ### 3.4 双端视图重塑与大窗阅读体验
 
 1. **折叠态绝对同构契约**：
-   - 未展开状态下，卡片维持完全一致的紧凑结构：左侧 Bot 图标（执行态配合微型星轨公转动效）、标题、模型徽标、**执行态微标**（运行中金色「后台 · 运行中」；引擎无逐子任务终态事件时灰色「已派发 · 不再跟踪」，**结束即清标、不留痕**；判据单一实现见 `@shared/taskExecBadge`，契约 212）、Failed/Canceled 标签、右侧展开箭头，以及进行态单行进度条；
+   - 未展开状态下，卡片维持完全一致的紧凑结构：左侧 Bot 图标（执行态配合微型星轨公转动效）、标题、模型徽标、**执行态微标**（运行中金色「后台」（词面不含「运行中」，运行态由星轨公转承载）；引擎无逐子任务终态事件时灰色「已派发 · 不再跟踪」，**结束即清标、不留痕**；判据单一实现见 `@shared/taskExecBadge`，契约 212）、Failed/Canceled 标签、右侧展开箭头，以及进行态单行进度条；
    - 过程流与收卡结果摘要**严格封闭在折叠区内部**，未展开时卡外绝对不泄漏任何正文或摘要内容。
    - **子代理任务书捕获与兜底（2026-09-22 追加）**：Codex 异步 `spawn_agent` 的 `collabAgentToolCall` **实测不带 prompt**
 （最近 120 个会话里 52 张异步子代理卡 0 张有任务书；同步 `Agent` 调用 63/75 有，因为走普通工具调用入参），
@@ -228,5 +228,14 @@
    - `SubagentTranscript.tsx` 的 `buildMobileTranscriptItems` 将 `taskPrompt` 作为首条 `user` 消息（`id: 'st-prompt'`）前置注入，任务终态折叠为 `Worked for Xs` 时，顶层任务书依然完整保真置顶展示；
 3. **移动端只读消息流通用视口 `StreamPane` 抽取**：
    - 抽取 `mobile/src/components/StreamPane.tsx`，与赛马泳道（`RaceLaneSheet.tsx`）全面共享流式贴底跟随、上划解锁（距底 > 48px）与 `BackToBottom` 悬浮回底能力，净减 200+ 行重复代码。
+
+## 8. 任务卡分隔线去重与卡内三轴对齐收口（2026-09-26）
+
+用户截图裁决两处：「红色横线处的分隔线多余，去掉」+「任务卡和展开后的竖线，还有下面的思考图标应该对齐」。**判据：分隔线去重属实现缺陷（重叠叠线）、左缘对齐属交互设计遗漏（口径未收口）**，二者合并为一次卡内版式收口。
+
+1. **分隔线同位叠线（双端同缺陷）**：卡头按钮挂 `card-sweep`（底缘 1px 金线，进行态扫描线），其正下方紧邻的在途进度行又挂 `border-t border-line` —— 两条 1px 线落在**相邻像素行**上，观感即「扫描线下面多一条多余的分隔线」。像素实证（用户截图 1316×777）：`y=358` 为 `card-sweep` 金线（`(69,56,26)`→`(92,73,27)` 右向渐亮）、`y=359` 紧贴一条 `border-line` 灰线（`(52,49,46)`）。**改法**：进度行去掉 `border-t`，改由底衬色与卡头分段（桌面 `MessageItem.tsx`、移动端 `TurnParts.tsx` 同步）。
+2. **段级 chrome 与容器重复**：`SubagentTranscript` 容器自带 `border-t border-line bg-bg-panel px-3 py-2`，其 `before` 段（任务书）此前走非 `bare` 档，段再叠一层 `border-t` + `px-3` —— 即「双分隔线 + 比过程流多缩进 12px」。**改法**：卡内与全屏模态的 `before` / `after` 两段统一走 `bare` 档；流末结果摘要需要的分隔线由段级 wrapper（`border-t border-line pt-2`）承担，容器那层不重复用于流末。
+3. **左缘三轴贯通**：段的 markdown 左缘强调条此前为裸 `border-l-2 border-accent/40 pl-2.5`，与上方 14px 行图标插槽中心差 6px、与过程流行文本差 10px。**改法**：统一为手风琴同款 `ml-[6px] border-l-2 pl-3.5`（2px 边框中心 = 插槽中心 x=7px），同卡展开工具组的手风琴补上漏掉的 `ml-[6px]`（AGENTS.md 第 11 条）。
+4. **验证**：Electron 离屏探针（真实编译产物 CSS + 逐类名复刻 DOM，dpr=1）实测三轴残差 —— 强调条中心 vs 行插槽中心 **Δ=0px**、段正文 vs 过程流行文本 **Δ=0px**、进度行 `border-top-width: 0px`；把标记回退成修复前形态，探针即报「仍带 border-t」+ 中心差 **−6px** + 文本差 **−10px**（可失败性自检通过）。回归锚点 6 条（`SubagentTranscript.window.test.tsx` 4 条 + `MessageItem.bgWait.test.tsx` 1 条 + `TurnParts.taskCard.test.tsx` 1 条），逐条回退实现均能变红；绑定 7 文件 **117 例** 全绿、`src/renderer/src` 全量 **137 文件 / 916 例** 全绿，`typecheck:web`（含 hooks-guard / check-reuse / ui-guard）零错误。
 
 > [← 返回功能索引](../index.md)
