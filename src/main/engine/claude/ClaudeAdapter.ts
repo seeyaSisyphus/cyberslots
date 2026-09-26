@@ -1761,10 +1761,29 @@ export class ClaudeAdapter implements EngineAdapter {
       // 「Async agent launched」派发回执（不是完成），真实完成走 task_notification。
       const toolUseId = str(ev.tool_use_id);
       const taskId = str(ev.task_id);
-      if (toolUseId) this.asyncTaskIds.add(toolUseId);
+      // ⚠ 判据：只有引擎**显式自陈前台**（`is_backgrounded === false`）才不收
+      //（2026-09-26 真机实证收窄）。为什么必须收窄：CLI 的 v2 task 系统给**任何跑得
+      // 够久的工具调用**都发 task_started —— 前台调用照发。本机实测帧
+      //（`.dev/probe-subagent-usage/stream.jsonl`，2.1.274）：
+      //   tool_use Agent{run_in_background:false} → task_started{is_backgrounded:false}
+      // 旧实现**无条件**把 tool_use_id 收进本集合，于是前台 Agent 也命中
+      // emitToolResult 的异步派发支路（打 `background:true`、卡保持 in_progress 不
+      // 收敛、播「已在后台运行…」），且 handleResult 会**误挂起主回合**
+      //（`asyncTaskIds.size > 0` 就是挂起判据）—— 「后台」微标与回合滞留同时出现，
+      // 而两者都不是引擎事实。生产实证：结果先于通知到达时命中（同一 tool_use_id
+      // 的同步结果被当派发回执处理），卡随即挂上永不自清的「后台」标。
+      //
+      // 为什么是「仅排除显式 false」而不是「只收 true」：`is_backgrounded` 是**较新
+      // 才有的字段** —— 旧 CLI（本项目基线 2.1.220）的 task_started 不带它，只收
+      // `=== true` 会让那些版本的**真后台** Agent 既不挂起回合也不挂标（静默退化）。
+      // 缺字段 = 无从判断 → 沿用旧行为（收）；只有引擎明确说「前台」才不收。
+      const isForeground = ev.is_backgrounded === false;
+      if (toolUseId && !isForeground) this.asyncTaskIds.add(toolUseId);
       if (toolUseId && taskId) this.taskIdToToolUse.set(taskId, toolUseId);
-      // 真·后台任务登记：引擎自陈的 is_backgrounded（前台工具调用恒 false —— 见
-      // bgTaskToolUses 字段注释）。只有登记过的 id 的 task_notification 才动账本。
+      // 真·后台任务登记（动挂起账本 + 播「后台任务已完成」公告）：只认引擎**自陈**
+      // 的 true。刻意比上面更严 —— 该集合驱动用户可见的公告，缺字段时按「少计」
+      // 方向容错（本文件字段注释记载的 144 条假公告事故就是这么来的）；而
+      // asyncTaskIds 只影响回合挂起时机，宽一点不会产生错误文案。
       if (toolUseId && ev.is_backgrounded === true) this.bgTaskToolUses.add(toolUseId);
       // CLI **自动后台化**的命令卡（入参没写 run_in_background，是引擎自己决定后台跑）：
       // 此前这张卡在运行期没有任何后台标记，用户看不出命令已在后台执行。引擎自陈
@@ -2787,11 +2806,32 @@ export class ClaudeAdapter implements EngineAdapter {
           }
         }
       this.auditSubagentModelDrift(id, subCard);
-      // 后台异步 Agent：task_started 登记过、或回执文本为「Async agent launched
-      // successfully」（2.1.220 实测模板前缀）= 派发成功而非完成 —— 卡保持
-      // in_progress，真实完成走 system/task_notification。回执文本是引擎内部
-      // 元数据（模板明确禁止引用），不作卡片摘要。
-      const explicitAsyncReceipt = (content ?? '').startsWith('Async agent launched successfully');
+      // 后台异步 Agent：task_started 登记过（**未显式自陈前台**，见该分支的收窄判据
+      // —— 注意这与 bgTaskToolUses 的「只认 === true」不同源：缺字段的旧 CLI 进本集合
+      // 但不进账本）、或回执文本为「Async agent launched successfully」（2.1.220 实测
+      // 模板前缀）= 派发成功而非完成 —— 卡保持 in_progress，真实完成走
+      // system/task_notification。回执文本是引擎内部元数据（模板明确禁止引用），不作卡片摘要。
+      //
+      // 文本前缀那条兜底必须留着（它是「某版本对真后台 Agent 漏发 is_backgrounded」
+      // 这一协议退化的唯一通道），但**不得压过结构化证据**：`toolUseResult` 是引擎对
+      // 本次结果的直接分类（本机全库实测两种互斥形态，无一例外）——
+      //   后台派发回执：`{isAsync:true, status:'async_launched', agentId, outputFile}`（256 例）
+      //   前台同步结果：`{status:'completed', agentId, resolvedModel, totalTokens, …}`（148 例，恒无 isAsync）
+      // 故「结构化非 async + 终态 status + 带子代理结果字段」= 前台同步结果的确证，
+      // 此时即便文本恰好命中前缀也走同步收卡（否则卡会永远停在 in_progress + 挂「后台」标）。
+      // `agentId` 单飞子句刻意留宽（语料里 149/149 同步结果都带 status，该子句零样本）：
+      // 它是「结果字段在场即非回执」的兜底，误判还需 task_started 同时漏登记（双重退化）。
+      // `status:'async_launched'` 单列排除：它是异步派发的**自身**标记，出现即不当同步结果。
+      const structured = (structuredToolUseResult ?? {}) as Record<string, unknown>;
+      const structuredStatus = typeof structured.status === 'string' ? structured.status : '';
+      const structuredSyncResult =
+        structured.isAsync !== true &&
+        structuredStatus !== 'async_launched' &&
+        (structuredStatus === 'completed' ||
+          structuredStatus === 'failed' ||
+          Object.prototype.hasOwnProperty.call(structured, 'agentId'));
+      const explicitAsyncReceipt =
+        !structuredSyncResult && (content ?? '').startsWith('Async agent launched successfully');
       if (this.asyncTaskIds.has(id) || explicitAsyncReceipt) {
         this.asyncTaskIds.add(id);
         // 显式异步回执 = 「这确实是后台任务」的确证，补登记进后台账本：这条兼容路径

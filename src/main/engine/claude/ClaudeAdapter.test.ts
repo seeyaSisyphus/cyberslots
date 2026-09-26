@@ -2138,6 +2138,115 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
     await adapter.dispose();
   });
 
+  // ── 前台 task_started 误标回归（2026-09-26）────────────────────────────
+  // CLI 的 v2 task 系统给**任何跑得够久的工具调用**都发 task_started —— 前台调用照发
+  //（本机实测：`tool_use Agent{run_in_background:false}` → `task_started{is_backgrounded:false}`）。
+  // 旧实现无条件把 tool_use_id 收进 asyncTaskIds，于是前台 Agent 也命中异步派发支路：
+  // 打 `background:true`、卡不收敛、播「已在后台运行…」，并**误挂起主回合**。以下三例锁死。
+  it('前台 Agent（is_backgrounded:false）：不进 asyncTaskIds、不挂后台标、不挂起回合', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals & { asyncTaskIds: Set<string> };
+    armTurn(t);
+    // 前台 Agent：入参无 run_in_background，引擎自陈 is_backgrounded:false。
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-fg', name: 'Agent', input: { description: '复核', prompt: '看', subagent_type: 'reviewer' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-fg', tool_use_id: 'agent-fg', task_type: 'local_agent', is_backgrounded: false }));
+    // 前台也发 task_started，但**不得**进挂起集合（该集合同时是「后台」微标与回合挂起的判据）。
+    expect(t.asyncTaskIds.has('agent-fg')).toBe(false);
+    expect(t.asyncTaskIds.size).toBe(0);
+    // 同步结果先于通知到达（生产实证的误标触发序）：结构化明示非 async → 走同步收卡。
+    as.handleLine(line({
+      type: 'user',
+      tool_use_result: { status: 'completed', agentId: 'a1', resolvedModel: 'union-alpha[262k]', content: [{ type: 'text', text: '报告' }] },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'agent-fg', content: '报告' }] },
+    }));
+    await flushClose();
+    const frames = upserts(events).filter((e) => e.toolCallId === 'agent-fg');
+    // 全程无 background 标记、无「已在后台运行」回执文案。
+    expect(frames.some((e) => e.content?.background === true)).toBe(false);
+    expect(frames.some((e) => /已在后台运行/.test(String(e.content?.progress?.line ?? '')))).toBe(false);
+    // 卡正常收敛为 completed（不是永远 in_progress）。
+    expect(frames.at(-1)?.status).toBe('completed');
+    // 收卡**之后**迟到的前台通知必须是纯 no-op（本 bug 生产触发序的尾巴）：卡已删、
+    // 通知不得复活它、不得改判、更不得因误登记而播「后台任务已完成」公告。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-fg', tool_use_id: 'agent-fg', status: 'completed', summary: '报告' }));
+    expect(upserts(events).filter((e) => e.toolCallId === 'agent-fg')).toHaveLength(frames.length);
+    expect(bgStatus(events).some((e) => e.change === 'terminated')).toBe(false);
+    // 主回合 result 不被误挂起：正常收尾。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('前台 Bash（is_backgrounded:false）同样不进 asyncTaskIds（判据与 bgTaskToolUses 同一）', async () => {
+    const { adapter, as } = makeAdapter();
+    const t = adapter as unknown as TurnInternals & { asyncTaskIds: Set<string> };
+    armTurn(t);
+    as.handleLine(bashUse('bash-fg', { command: 'node -e "setTimeout(()=>{},6000)"' }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-fg2', tool_use_id: 'bash-fg', task_type: 'local_bash', is_backgrounded: false }));
+    expect(t.asyncTaskIds.has('bash-fg')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('真·后台 Agent（is_backgrounded:true）不受收窄影响：照常挂标并保持不收敛', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: '后台盘点', prompt: '看', subagent_type: 'explorer' } }] } }));
+    as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg9', tool_use_id: 'agent-bg', task_type: 'local_agent', is_backgrounded: true }));
+    // 后台派发回执（结构化明示 isAsync:true）→ 挂标 + 不收敛。
+    as.handleLine(line({
+      type: 'user',
+      tool_use_result: { isAsync: true, status: 'async_launched', agentId: 'a9', outputFile: 'x.output', canReadOutputFile: true },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully. Task ID: t-bg9' }] },
+    }));
+    const frames = upserts(events).filter((e) => e.toolCallId === 'agent-bg');
+    // 派发帧挂标（其后还会跟一条进度行帧，故按内容找而不是取末帧）。
+    const dispatch = frames.find((e) => e.content?.background === true)!;
+    expect(dispatch).toBeTruthy();
+    expect(dispatch.status).toBeUndefined();
+    expect(frames.some((e) => /已在后台运行/.test(String(e.content?.progress?.line ?? '')))).toBe(true);
+    // 未收卡：不存在终态帧。
+    expect(frames.some((e) => e.status === 'completed')).toBe(false);
+    // 真终态仍由 task_notification 收卡（且标记翻回）。
+    as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg9', tool_use_id: 'agent-bg', status: 'completed', summary: '盘点完成' }));
+    const closed = upserts(events).filter((e) => e.toolCallId === 'agent-bg' && e.status === 'completed').at(-1)!;
+    expect(closed.content?.background).toBe(false);
+    expect(closed.content?.text).toBe('盘点完成');
+    await adapter.dispose();
+  });
+
+  it('协议退化兜底：无 task_started 但回执确证异步 → 仍按后台派发处理', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-ack', name: 'Agent', input: { description: '隐式异步', prompt: '看' } }] } }));
+    // 没收到 task_started；回执文本 + 结构化 isAsync:true 双确证。
+    as.handleLine(line({
+      type: 'user',
+      tool_use_result: { isAsync: true, status: 'async_launched', agentId: 'a8' },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'agent-ack', content: 'Async agent launched successfully. Task ID: t-ack' }] },
+    }));
+    const frames = upserts(events).filter((e) => e.toolCallId === 'agent-ack');
+    const dispatch = frames.find((e) => e.content?.background === true)!;
+    expect(dispatch).toBeTruthy();
+    expect(dispatch.status).toBeUndefined();
+    // 卡未被同步收卡（后台卡要等 task_notification）。
+    expect(frames.some((e) => e.status === 'completed')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('前台同步结果即使文本命中异步回执前缀，也不得被当后台派发（结构化证据优先）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-edge', name: 'Agent', input: { description: '边界', prompt: '看' } }] } }));
+    // 病态输入：结果正文以异步回执前缀开头，但结构化明示是同步结果（带 agentId、无 isAsync）。
+    as.handleLine(line({
+      type: 'user',
+      tool_use_result: { status: 'completed', agentId: 'a7', content: [{ type: 'text', text: '报告' }] },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'agent-edge', content: 'Async agent launched successfully. (这是子代理自己的报告正文)' }] },
+    }));
+    await flushClose();
+    const frames = upserts(events).filter((e) => e.toolCallId === 'agent-edge');
+    expect(frames.some((e) => e.content?.background === true)).toBe(false);
+    expect(frames.at(-1)?.status).toBe('completed');
+    await adapter.dispose();
+  });
+
   it('派发回执不收敛卡片（保持 in_progress），真终态由 task_notification 收卡', async () => {
     const { adapter, as, events } = makeAdapter();
     as.handleLine(bashUse('bg-1', { command: 'npx vitest run', description: '跑全量测试', run_in_background: true }));

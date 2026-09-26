@@ -181,3 +181,43 @@
 - omp 单发 task / bash job 与 antigravity 的「派发即完成」形态**不打后台标**：协议面上这些卡的派发帧即终态（`receipt` 正名），硬打会得到永不消失的假标。
 - 未给「无终态通道」的引擎伪造任何完成事件；`bgFallbackSettled` 只描述「本应用不再跟踪」，不冒充引擎终态。
 
+## 八、2026-09-26 追加：claude 前台 `task_started` 误标收口（判据收窄 + 结构化证据优先）
+
+### 8.1 报障与判据
+
+用户报「所有 subagent 都挂着后台标签」。核实结论**一半是真相**：CLI 新版**缺省就把子代理放后台**（入参不写 `run_in_background` 即后台），本机扫描 CyberSlots 的 claude 会话（`Agent`/`Task` 首帧去重口径）= 真后台 **≈192** 次 / 前台同步 **≈91** 次（2026-09-26 快照）—— 多数标是引擎事实；**但前台那批被误标了**。
+
+判据为**功能设计遗漏（收口）**：2.1.259 那轮「144 条假公告」修复（§二 派发态识别）已确证「CLI 的 v2 task 系统给**任何跑得够久的工具调用**都发 `task_started`（前台照发）」，却只收窄了 `bgTaskToolUses`（公告 + 账本）—— **没问「`task_started` 还有谁在消费」**。`asyncTaskIds` 仍无条件登记，而它是三处的**共同判据**：
+
+| 消费点 | 位置 | 误标后果 |
+|---|---|---|
+| 「后台」微标 | `emitToolResult` 的异步派发支路（`asyncTaskIds.has(id)` 命中即打 `background:true`） | 前台卡挂上永不自清的「后台」标 |
+| 异步收卡 | 同支路 `return`（不进同步收卡） | 卡保持 `in_progress` 不收敛 |
+| 回合挂起 | `handleResult` 的 `asyncTaskIds.size > 0` 判据（`turnHeld`） | **误挂起主回合**（统计行与会话置闲被推迟） |
+
+生产触发序：同一 `tool_use_id` 的**同步结果先于通知到达**时命中（结果被当派发回执处理）。
+
+### 8.2 落地
+
+| # | 改动 | 要点 |
+|---|---|---|
+| ① | 登记收窄（`src/main/engine/claude/ClaudeAdapter.ts`） | 只有引擎**显式自陈前台**（`is_backgrounded === false`）才不进 `asyncTaskIds`。刻意**不是**「只收 `=== true`」：`is_backgrounded` 是较新字段，旧 CLI（本项目基线 2.1.220）的 `task_started` 不带它，只收 true 会让那些版本的**真后台** Agent 静默退化（既不挂起也不挂标）；缺字段 = 无从判断 → 沿用旧行为（收） |
+| ② | 集合刻意不合并 | `bgTaskToolUses` 保持只认 `=== true`（它驱动用户可见公告 + 账本，缺字段按「少计」方向容错）—— 与 `asyncTaskIds` 的容错方向**相反**，故两处判据必须分别写明，严禁统一成一个口径（审核点名的次要问题即此处注释曾写错） |
+| ③ | 收卡判据结构化优先 | 文本前缀兜底（`Async agent launched successfully`，2.1.220 实测模板）是「某版本漏发 `is_backgrounded`」这一协议退化的**唯一通道**，必须留着；但**不得压过结构化证据**：`toolUseResult` 是引擎对本次结果的直接分类，本机全库（2.4 万条 `tool_use_result`）实测两形态**严格互斥** —— 后台派发回执恒 `{isAsync:true, status:'async_launched', agentId, outputFile}`（≈260 例），前台同步结果恒 `{status:'completed', agentId, resolvedModel, totalTokens, …}` 且**无** `isAsync`（≈151 例）。故「结构化非 async + 终态 status（或带子代理结果字段）」= 前台同步结果的确证，此时即便文本命中前缀也走同步收卡 |
+
+`agentId` 单飞子句刻意留宽（语料里同步结果 100% 带 `status`，该子句零样本）：它是「结果字段在场即非回执」的兜底，误判还需 `task_started` 同时漏登记（双重退化）；`status:'async_launched'` 单列排除 —— 它是异步派发的**自身**标记，出现即不当同步结果。
+
+### 8.3 验证
+
+- 新增 5 条回归锚点（`ClaudeAdapter.test.ts`）：前台 Agent 不进集合 / 不挂标 / 不挂起回合 + **收卡后迟到通知是纯 no-op**（不复活卡、不改判、不播公告）、前台 Bash 同判据、真·后台（`is_backgrounded:true`）不受收窄影响、无 `task_started` 但回执确证异步仍按后台处理、边界（文本命中前缀但结构化明示同步 → 走同步收卡）。
+- **变异验证**：把判据改回旧的无条件登记 → 2 例精确报红（非假绿），还原即绿。
+- **竞态**：两种时序（结果先到 / 通知先到）实测均为 no-op —— 无滞留标、无幻影公告。
+- 定点：`npx vitest run src/main/engine/claude/` **11 文件 / 224 例全绿**；`npm run typecheck` 三配置零错误（含 hooks-guard / check-reuse / ui-guard）。
+- 一轮独立对抗审核：**0 阻断 / 0 主要**；1 条次要（注释把两个集合的判据写成一个口径）已修，2 条建议（补「迟到通知是 no-op」锚点、注释补 `agentId` 子句的经验依据）已采纳。
+
+### 8.4 记录在案的取舍（未做）
+
+- **真后台卡的后台标不去掉**：CLI 缺省后台化是引擎行为，那 190 次的后台标是引擎事实；本次只修「前台被误标」这一半。
+- 「后台」词面在多数卡上出现是否算吵（改词面 / 只在跨回合时显示）—— 属另一个取舍，未做。
+- 未改 `bgTaskToolUses` 的「只认 `=== true`」口径：它已按「少计」方向容错，与本次收窄无关。
+
