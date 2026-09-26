@@ -427,4 +427,58 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('页面卡片排版顺序与桌面一致：按模型 -> 套餐余量 -> Oh My Pi -> 使用趋势位于最底部', async () => {
+    const mockUsageStats: UsageStatsResult = {
+      bucketMs: 86400000,
+      buckets: [
+        { ts: Date.now(), inputTokens: 100, outputTokens: 50, cachedTokens: 0, requests: 1, questions: 1, costUsd: 0.01 },
+      ],
+      totals: { totalTokens: 150, inputTokens: 100, outputTokens: 50, cachedTokens: 0, questions: 1, requests: 1, costUsd: 0.01, costPartial: false },
+      byModel: [
+        { model: 'claude-3-5-sonnet', inputTokens: 100, outputTokens: 50, cachedTokens: 0, requests: 1, costUsd: 0.01 },
+      ],
+      byEngine: [],
+    };
+
+    vi.spyOn(client, 'call').mockImplementation(async (method) => {
+      if (method === 'usage.stats') return mockUsageStats;
+      if (method === 'usage.ompQuota') {
+        return {
+          ok: true,
+          accounts: [
+            {
+              email: 'test@example.com',
+              windows: [],
+            },
+          ],
+        };
+      }
+      if (method === 'usage.providerQuota') {
+        return [
+          {
+            provider: 'kimi',
+            ok: true,
+            tiers: [{ name: 'five_hour', utilization: 10, resetsAt: Date.now() + 10000 }],
+          },
+        ];
+      }
+      return null;
+    });
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<UsageStatsTab />);
+    });
+
+    const headings = Array.from(host.querySelectorAll('h2')).map((h) => h.textContent?.trim());
+    // 验证标题顺序：模型聚合 -> 套餐余量 -> Oh My Pi -> 使用趋势
+    expect(headings).toEqual(['按模型', '套餐余量', 'Oh My Pi', '使用趋势']);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
 });

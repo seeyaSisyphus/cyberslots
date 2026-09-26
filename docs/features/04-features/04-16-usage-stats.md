@@ -117,4 +117,9 @@
   - **⑤ 无费率照常出行（`ownUsageCost` / `usageStats`）** —— 删除 `costUsd > 0` 过滤；未命中费率的行照常列出，金额显示 `—` 而非 `¥0`（后者读成「免费」，事实是价目未知），面板以 `costPartial` + `≥` 前缀说明「显示值为下限」；`SessionModelCost` 新增 `unpriced` 标记（`mobile/src/rpc/protocol.ts` 投影同步 —— R3 parity 门禁会自动拦截漏同步）。
   - **验证** —— 去重对账：真实转录 1641 assistant 帧 / 673 唯一 id，本口径与「按 id keep-last」独立基线**逐字段一致**（`input 3,581,647 / cacheRead 228,508,800 / output 256,038`）；在途槽 7 例 + 适配器层 16 例（kill 路径 / 清槽守卫 / 内部命令隔离 / 分账 Σ段≡总量），**四个守卫用例各自反向改坏均能变红**；`npx vitest run` 绑定 5 文件 **164 例全绿**，`npm run typecheck` 三配置零错误。三轮独立审核（task 模型 1h23m / Trae·Kimi K3 168K 16m / 全路径重审）结论一致 correct。
 
+- **手机端用量统计卡片排版对齐桌面（2026-09-26 追加，使用趋势图沉至最底部，功能设计遗漏收口）**：用户附手机端用量页截图提请「手机端这个图表放最底下和桌面一致」。桌面 `UsageView` 的卡片序列为「汇总卡片 → 按模型明细 → 套餐余量 → Oh My Pi 账号额度 → 使用趋势（最底）」，而手机端 `UsageStatsTab` 把「使用趋势」排在「按模型」之后 —— 同一批数据双端层级不同，属「移动端移植只对齐了卡片集合、未对齐卡片序列」的功能设计遗漏。
+  - **① 序列同构（`mobile/src/components/UsageStatsTab.tsx`）** —— 「使用趋势」卡片（标题 + `RANGE_LABELS` 范围标签 + `TrendChart`）整体下沉到「套餐余量」与「Oh My Pi 账号额度」之后，成为页面最后一张卡片；图表实现零改动。
+  - **② 回归锚点（`mobile/src/components/UsageStatsTab.test.tsx`）** —— 新增用例断言页面 `h2` 序列恒为 `按模型 → 套餐余量 → Oh My Pi → 使用趋势`；**可失败性自检** —— 断言改为旧顺序即精确报红（`expected [ '按模型', '套餐余量', 'Oh My Pi', '使用趋势' ] to deeply equal …`），还原即绿。
+  - **③ 验证** —— 专属用例 8/8 PASS；`npm run typecheck` 三配置零错误。
+
 > [← 返回总览](../index.md)
