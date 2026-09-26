@@ -46,6 +46,7 @@ import { EngineIcon, ENGINE_LABELS, useEngineOrder } from './EngineIcon';
 import { fmtCost, fmtInt, fmtShort } from '@shared/format';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { OmpAccountsGrid, QuotaRow, useOmpQuota, useProviderQuotas } from './UsageQuota';
+import { TimePanel } from './cron/TimePicker';
 
 // 字符数估算（approx）回合不参与统计；kimi KAP 通道有 turn.step.completed
 // 真实 usage 照常计入（omp 走 pi-ai 的真实 usage 上报，antigravity 走 agy
@@ -611,7 +612,8 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
             </span>
             <Tip content={pricingTooltip(mb)}>
               <span className="text-right text-ui font-medium tabular-nums text-accent">
-                {fmtCost(mb.costUsd, currency, cnyRate)}
+                {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）；tooltip 已说明是缺费率。 */}
+                {mb.pricing ? fmtCost(mb.costUsd, currency, cnyRate) : '—'}
               </span>
             </Tip>
           </div>
@@ -1143,31 +1145,56 @@ function TimeField({
   onFocus: () => void;
   onTime: (h: number, m: number) => void;
 }): JSX.Element {
+  // 时分选择复用定时任务的主题化 TimePanel：原生 <input type="time"> 弹的是
+  // OS 绘制的时间轮（方角 + 系统底色），CSS 够不到，与主题割裂。
+  const [picking, setPicking] = useState(false);
   return (
     <div
       onClick={onFocus}
-      className={`cursor-pointer rounded-xl border px-3 py-2 transition ${active ? 'border-accent bg-accent-soft/30' : 'border-line bg-bg'
+      className={`relative cursor-pointer rounded-xl border px-3 py-2 transition ${active ? 'border-accent bg-accent-soft/30' : 'border-line bg-bg'
         } ${disabled ? 'opacity-60' : ''}`}
     >
       <div className="text-[11px] text-ink-faint">{label}</div>
       <div className="mt-0.5 flex items-center gap-2">
         <span className="text-ui tabular-nums text-ink">{fmtDate(ts)}</span>
-        <input
-          type="time"
+        <button
+          type="button"
           disabled={disabled}
-          value={fmtTime(ts)}
-          onChange={(e) => {
-            const [h, m] = e.target.value.split(':').map(Number);
-            if (Number.isFinite(h) && Number.isFinite(m)) onTime(h ?? 0, m ?? 0);
+          onClick={(e) => {
+            e.stopPropagation();
+            setPicking(true);
           }}
-          className="rounded-md border border-line bg-bg-input px-1 py-0.5 text-[11.5px] tabular-nums text-ink outline-none"
-        />
+          className="rounded-md border border-line bg-bg-input px-1 py-0.5 font-mono text-[11.5px] tabular-nums text-ink outline-none transition hover:border-accent disabled:cursor-default"
+        >
+          {fmtTime(ts)}
+        </button>
       </div>
+      {picking && (
+        <TimePanel
+          initial={fmtTime(ts)}
+          // 本字段在日期范围弹窗左列顶部：向上弹会越出弹窗，改为向下展开。
+          panelClassName={USAGE_TIMEPANEL_PLACEMENT}
+          onConfirm={(time) => {
+            const [h, m] = time.split(':').map(Number);
+            if (Number.isFinite(h) && Number.isFinite(m)) onTime(h ?? 0, m ?? 0);
+            setPicking(false);
+          }}
+          onClose={() => setPicking(false)}
+        />
+      )}
     </div>
   );
 }
 
 // ---------------------------------------------------------- date helpers
+
+/**
+ * 用量页 TimePanel 的定位类（导出供探针 `scripts/_timepanel-probe-entry.tsx` 消费）：
+ * 本字段在日期范围弹窗左列顶部，TimePanel 默认向上弹（`bottom-10`）会越出容器，
+ * 故显式向下展开。**改这个值必须重跑探针** —— 探针直接 import 它，而不是抄字面量，
+ * 否则改回默认向上弹时探针不会变红（实测踩到：抄字面量的探针是假测试）。
+ */
+export const USAGE_TIMEPANEL_PLACEMENT = 'absolute left-0 top-full z-30 mt-1';
 
 /** 6 行 × 7 列日历网格（从所在周的周日起排 42 天）。 */
 function calendarDays(month: Date): Date[] {

@@ -176,7 +176,7 @@ describe('messageStore', () => {
     expect(fresh.digestOf('s1')).toBe(store.digestOf('s1'));
   });
 
-  it('reconcile 钩子在加载期生效（孤儿 streaming 收敛），读路径不回写磁盘', async () => {
+  it('reconcile 钩子在加载期生效（孤儿 streaming 收敛），并标脏随下次快照落地', async () => {
     const reconcile = (msgs: UnifiedMessage[]): UnifiedMessage[] =>
       msgs.map((m) => ((m.kind === 'text' || m.kind === 'thinking') && m.streaming ? { ...m, streaming: false } : m));
     const { store, dir } = mkStore();
@@ -184,8 +184,25 @@ describe('messageStore', () => {
     await store.snapshot('s1');
     const fresh = new MessageStore(() => dir, reconcile);
     expect(fresh.get('s1')[0]).toMatchObject({ streaming: false });
-    // 读路径不回写：磁盘快照里仍是 streaming:true（等下次快照落地）
+    // 读路径不回写：加载本身不落盘（磁盘快照仍是 streaming:true）。
     const snap = JSON.parse(readFileSync(snapFile(dir, 's1'), 'utf8')) as UnifiedMessage[];
     expect(snap[0]).toMatchObject({ streaming: true });
+    // 但必须**标脏**：随后的淘汰/收尾快照要把整理结果落到磁盘 —— 恒不标脏会让
+    // 整理每次加载重跑（对「依赖原始形态」的修复会连乘削值，见 cumulativeUsageRepair）。
+    await fresh.evict('s1');
+    const snap2 = JSON.parse(readFileSync(snapFile(dir, 's1'), 'utf8')) as UnifiedMessage[];
+    expect(snap2[0]).toMatchObject({ streaming: false });
+  });
+
+  it('无改动的 reconcile 不标脏（避免无谓快照）', async () => {
+    const { store, dir } = mkStore();
+    store.append('s1', textMsg('m1', '已收敛', 1, false));
+    await store.snapshot('s1');
+    const before = readFileSync(snapFile(dir, 's1'), 'utf8');
+    const fresh = new MessageStore(() => dir, (msgs) => msgs);
+    fresh.get('s1');
+    await fresh.evict('s1');
+    // 内容未变：快照内容与先前逐字节相同（未因标脏而重写语义）。
+    expect(readFileSync(snapFile(dir, 's1'), 'utf8')).toBe(before);
   });
 });
