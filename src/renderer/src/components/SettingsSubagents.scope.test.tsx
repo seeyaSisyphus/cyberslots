@@ -121,6 +121,55 @@ describe('设置页子代理卡片：作用域与生效状态', () => {
     const degraded = renderCard(<KimiSubagentCard />);
     expect(degraded).toContain('写不进去');
   });
+
+  // 模型下拉已从原生 <select> 换成主题化 <Select>（弹层是自绘 DOM，value 不再挂在
+  // 元素属性上）。下面两个用例锁的不变量不变：**已存值恒在候选项里、绝不静默回落到
+  // 第一项**（原生 select 的该行为会画出「引擎默认」而磁盘存着具体模型）。
+  /** 触发钮当前显示的文本 = 受控 value 对应的 label。 */
+  const shownModel = (): string =>
+    container.querySelector('button[role="combobox"] span')?.textContent ?? '';
+
+  /** 点开弹层并返回全部选项的 value（保持声明顺序）。 */
+  const openModelOptions = async (): Promise<string[]> => {
+    const trigger = container.querySelector<HTMLButtonElement>('button[role="combobox"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const opts = [...document.body.querySelectorAll('[role="option"]')];
+    return opts.map((o) => o.getAttribute('data-value') ?? '');
+  };
+
+  it('kimi 卡：已存模型恒在候选项里，目录为空也不画出「引擎默认」（显示≠实际回归）', async () => {
+    // 目录未加载/读失败 → kimiModels 为空。此时若把 value 静默回落到第一项，
+    // 界面就会画出「引擎默认」而磁盘上存着具体模型 —— 用户读成「点了没反应」。
+    useChatStore.setState({
+      settings: { language: 'zh', subagentRoles: {}, kimiSubagentModel: { model: 'm3', force: false } } as never,
+      kimiModels: [],
+    });
+    renderCard(<KimiSubagentCard />);
+    // 显示的是已存模型本身，而不是第一项「引擎默认」。
+    expect(shownModel()).toBe('m3');
+    expect(shownModel()).not.toBe('引擎默认');
+    expect(await openModelOptions()).toEqual(['inherit', 'm3']);
+
+    // 目录就绪后仍是同一选中项，且不出现重复项。
+    useChatStore.setState({ kimiModels: [{ alias: 'k3', model: 'k3' }, { alias: 'm3', model: 'm3' }] as never });
+    renderCard(<KimiSubagentCard />);
+    expect(shownModel()).toBe('m3');
+    const values = await openModelOptions();
+    expect(values.filter((v) => v === 'm3')).toHaveLength(1);
+  });
+
+  it('kimi 卡：follow（inherit）时不额外补项，候选项就是引擎默认 + 目录', async () => {
+    useChatStore.setState({
+      settings: { language: 'zh', subagentRoles: {}, kimiSubagentModel: { model: 'inherit', force: false } } as never,
+      kimiModels: [{ alias: 'k3', model: 'k3' }] as never,
+    });
+    renderCard(<KimiSubagentCard />);
+    expect(shownModel()).toBe('引擎默认');
+    expect(await openModelOptions()).toEqual(['inherit', 'k3']);
+  });
 });
 
   it('同名接管：无「深度探索」角色时禁用并点名缺谁', () => {

@@ -15,9 +15,11 @@ import type { AppSettings } from '@shared/types';
 import type { WebBrowserSettings, WebChromeProfile, WebOwnershipRule, WebPasswordSnapshot, WebPermission, WebPermissionPolicy, WebViewportPreset } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { useT } from '../i18n';
+import { confirmAction } from '../store/confirmStore';
 import { useChatStore } from '../store/chatStore';
 import { Section, Segmented, Toggle } from './SettingsView';
 import { IconButton } from './IconButton';
+import { Select } from './Select';
 
 interface WebBrowserPaneProps {
   settings: AppSettings;
@@ -95,19 +97,27 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
   const [clearState, setClearState] = useState<'idle' | 'busy' | 'done'>('idle');
   const runClear = (keepCookies: boolean): void => {
     if (clearState === 'busy') return;
-    if (!keepCookies && !window.confirm(t('webClearAllConfirm'))) return;
-    setClearState('busy');
-    // 全量会话的 root/sessionId 上送主进程，按 partition 命名规则复原存量分区
-    // （含没有存活视图的分区；两种 scope 命名都覆盖）。
-    const sessions = useChatStore.getState().sessions;
-    const roots = [...new Set(sessions.map((s) => s.cwd))];
-    void window.cyberslots
-      .webClearAllData({ roots, sessionIds: sessions.map((s) => s.id), keepCookies })
-      .catch(() => undefined)
-      .finally(() => {
-        setClearState('done');
-        setTimeout(() => setClearState('idle'), 1500);
-      });
+    const doClear = (): void => {
+      setClearState('busy');
+      // 全量会话的 root/sessionId 上送主进程，按 partition 命名规则复原存量分区
+      // （含没有存活视图的分区；两种 scope 命名都覆盖）。
+      const sessions = useChatStore.getState().sessions;
+      const roots = [...new Set(sessions.map((s) => s.cwd))];
+      void window.cyberslots
+        .webClearAllData({ roots, sessionIds: sessions.map((s) => s.id), keepCookies })
+        .catch(() => undefined)
+        .finally(() => {
+          setClearState('done');
+          setTimeout(() => setClearState('idle'), 1500);
+        });
+    };
+    if (keepCookies) {
+      doClear();
+      return;
+    }
+    void confirmAction({ message: t('webClearAllConfirm'), danger: true }).then((ok) => {
+      if (ok) doClear();
+    });
   };
 
   // Chrome 数据导入：枚举本机 Chrome/Edge profiles；历史与书签可分别勾选。
@@ -154,8 +164,10 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
     void window.cyberslots.webPasswordList().then(setPwSnap).catch(() => undefined);
   }, []);
   const pwClearAll = (): void => {
-    if (!window.confirm(t('webPwClearConfirm'))) return;
-    void window.cyberslots.webPasswordClear().then(setPwSnap).catch(() => undefined);
+    void confirmAction({ message: t('webPwClearConfirm'), danger: true }).then((ok) => {
+      if (!ok) return;
+      void window.cyberslots.webPasswordClear().then(setPwSnap).catch(() => undefined);
+    });
   };
 
   return (
@@ -205,9 +217,9 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
         <div className="rounded-xl border border-line px-4 py-3">
           <div className="text-ui font-medium">{t('webChromeImportSource')}</div>
           <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('webChromeImportHint')}</div>
-          <select
+          <Select
             value={chromeProfileId}
-            onChange={(e) => setChromeProfileId(e.target.value)}
+            onChange={(v) => setChromeProfileId(v)}
             className={`${SELECT_CLS} mt-2 w-full`}
           >
             {chromeProfiles.length === 0 && <option value="">{t('webChromeImportNoProfile')}</option>}
@@ -216,7 +228,7 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                 {p.browserLabel} — {p.profileName}
               </option>
             ))}
-          </select>
+          </Select>
 
           <div className="mt-3 space-y-1.5">
             <label className={`flex items-center gap-2 text-[12px] ${selectedProfile?.hasHistory ? 'text-ink' : 'opacity-40'}`}>
@@ -364,12 +376,12 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                       }
                       className={`${MONO_INPUT_CLS} min-w-0 flex-1`}
                     />
-                    <select
+                    <Select
                       value={rule.kind}
-                      onChange={(e) =>
+                      onChange={(v) =>
                         patch({
                           ownershipRules: browser.ownershipRules.map((r, j) =>
-                            j === i ? { ...r, kind: e.target.value as WebOwnershipRule['kind'] } : r,
+                            j === i ? { ...r, kind: v as WebOwnershipRule['kind'] } : r,
                           ),
                         })
                       }
@@ -377,7 +389,7 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                     >
                       <option value="local">{t('webKindLocal')}</option>
                       <option value="env">{t('webKindEnv')}</option>
-                    </select>
+                    </Select>
                     <IconButton
                       bare
                       label={t('webSetRuleRemove')}
@@ -400,10 +412,10 @@ export function WebBrowserSection({ settings, commit }: WebBrowserPaneProps): JS
                 onKeyDown={(e) => e.key === 'Enter' && addRule()}
                 className={`${MONO_INPUT_CLS} min-w-0 flex-1`}
               />
-              <select value={ruleKind} onChange={(e) => setRuleKind(e.target.value as WebOwnershipRule['kind'])} className={SELECT_CLS}>
+              <Select value={ruleKind} onChange={(v) => setRuleKind(v as WebOwnershipRule['kind'])} className={SELECT_CLS}>
                 <option value="local">{t('webKindLocal')}</option>
                 <option value="env">{t('webKindEnv')}</option>
-              </select>
+              </Select>
               <button
                 type="button"
                 disabled={!ruleDraft.trim()}
