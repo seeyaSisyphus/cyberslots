@@ -72,7 +72,9 @@ export function normalizeTurnUsage(
 }
 
 /** 单个会话的累计用量（由该会话消息文件里的 turn_end 行求和）。
- *  fork / 切引擎会把完整历史复制进新会话文件，故本和天然含切换前历史。 */
+ *  fork / 切引擎会把完整历史复制进新会话文件，故本和天然含切换前历史 ——
+ *  全局统计必须用 `isInheritedTurnEnd` 把它剔掉（否则同一批 API 调用被计两次，
+ *  见该函数注释）；会话自身的面板仍显示完整历史（用户在该分支里看到的就是这些）。 */
 export interface SessionUsageSummary {
   /** 全部已结束回合数（含无 token 数据的回合）。 */
   turns: number;
@@ -217,4 +219,35 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
   if (firstTokenTurns > 0) s.firstTokenAvgMs = firstTokenSum / firstTokenTurns;
   if (rateMs > 0 && s.output > 0) s.tokensPerSec = s.output / (rateMs / 1000);
   return s;
+}
+
+/**
+ * fork / 换引擎产生的会话会把父会话的历史消息**原样复制**进自己的消息文件
+ * （`SessionManager.fork` 的 `saveMessages(id, history)`、`forkToEngineInner` 的
+ * `saveMessages(id, [...history, divider])`）。那些 `turn_end` 行连 `id` 一起复制，
+ * 于是同一批 API 调用在两条会话里各存一份 —— **全局统计按 sessionId 去重，识别
+ * 不出这个重复**（实测 2026-09-23：86 条行里 42 条是重复行，全局总量虚高 43%）。
+ *
+ * 用户裁决（2026-09-24）：「fork 会话，原会话的 token 消耗不计入新对话，不然会重复」。
+ * 故全局统计必须把继承行剔除，只在**原始会话**里计一次。
+ *
+ * 判据 = 该 `turn_end` 的落盘时刻早于**本会话的创建时刻**：本会话自己产生的回合
+ * 必然晚于创建；复制来的历史必然早于（原会话产生它们时本会话还不存在）。
+ * 实测 300+ 会话零重叠：继承行的 createdAt 均 ≤ 创建时刻 − 1ms，自有行均 ≥ 创建
+ * 时刻 + 数秒。
+ *
+ * 边界（如实声明）：① `sessionCreatedAt` 缺省（老数据 / 会话已删）→ 不剔除，
+ * 退回旧口径；② 父会话自身若是 fork 产物，它的继承行同样被本判据剔除，故跨代
+ * fork 只计一次（判据是「本会话创建」而非「父会话创建」，天然递归成立）。
+ */
+export function isInheritedTurnEnd(
+  // 结构最小面：桌面传 `UnifiedMessage`、手机端传 `RemoteMessage`（两端的消息
+  // 联合体在 `selections` 等字段上不同构），二者都满足 `kind` + `createdAt`。
+  // 收窄到这里，双端共用同一实现而无需强转 —— 强转（`as unknown as`）会让
+  // 「判据漂移」换个地方复发。
+  m: { kind: string; createdAt: number },
+  sessionCreatedAt: number | undefined,
+): boolean {
+  if (sessionCreatedAt === undefined || !Number.isFinite(sessionCreatedAt)) return false;
+  return m.kind === 'turn_end' && m.createdAt < sessionCreatedAt;
 }

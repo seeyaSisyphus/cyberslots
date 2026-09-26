@@ -460,16 +460,6 @@ export default function UsageStatsTab(): JSX.Element {
             onSelect={handleSortSelect}
             onClose={() => setSortMenuOpen(false)}
           />
-          {/* 趋势图 */}
-          <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-            <div className="mb-2 flex items-center justify-between">
-              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{lang === 'zh' ? '使用趋势' : 'Trend'}</h2>
-              <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
-                {RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']}
-              </span>
-            </div>
-            <TrendChart result={data} lang={lang} />
-          </div>
 
           {/* 套餐余量 */}
           {quotas && quotas.length > 0 && (
@@ -494,6 +484,16 @@ export default function UsageStatsTab(): JSX.Element {
               </div>
             </div>
           )}
+          {/* 趋势图 */}
+          <div className="rounded-2xl border p-4" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <div className="mb-2 flex items-center justify-between">
+              <h2 className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{lang === 'zh' ? '使用趋势' : 'Trend'}</h2>
+              <span className="text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>
+                {RANGE_LABELS[range][lang === 'zh' ? 'zh' : 'en']}
+              </span>
+            </div>
+            <TrendChart result={data} lang={lang} />
+          </div>
         </>
       ) : null}
     </div>
@@ -693,7 +693,7 @@ function OmpAccountRow({ account, lang }: { account: OmpAccountQuota; lang: stri
   );
 }
 
-function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requests: number; inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number }; lang: string; currency: 'usd' | 'cny'; cnyRate: number }): JSX.Element {
+function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requests: number; inputTokens: number; outputTokens: number; cachedTokens: number; costUsd: number; pricing?: { model: string } }; lang: string; currency: 'usd' | 'cny'; cnyRate: number }): JSX.Element {
   const fresh = Math.max(0, row.inputTokens - row.cachedTokens);
   const rate = row.inputTokens > 0 ? row.cachedTokens / row.inputTokens : 0;
   const pct = Math.max(0, Math.min(100, rate * 100));
@@ -705,7 +705,8 @@ function ModelRow({ row, lang, currency, cnyRate }: { row: { model: string; requ
           {row.model || (lang === 'zh' ? '默认模型' : 'Default Model')}
         </span>
         <span className="shrink-0 text-[11.5px] font-semibold tabular-nums" style={{ color: 'var(--accent)' }}>
-          {fmtCost(row.costUsd, currency, cnyRate)}
+          {/* 未匹配费率 → 「—」而非 `¥0`（后者读成免费）。 */}
+          {row.pricing ? fmtCost(row.costUsd, currency, cnyRate) : '—'}
         </span>
       </div>
       <div className="mt-1.5 flex items-center justify-between gap-2 text-[10px]">

@@ -9,11 +9,12 @@
 - **判拒动作与遗留影子仓库即时清理释放（`ShadowGit.refuse`）**：
   - 触发拒用时，将该 `root` 及其判定原因（`drive-root` / `too-large` / `repo-too-large`）持久记录在进程内 `refusals` 缓存 Map 中，后续所有操作毫秒级 fast-fail。
   - **即时销毁遗留库**：对 `drive-root` 与 `too-large` 判拒时，若磁盘上此前已存在对应的历史影子仓库（存在 `gitdir/HEAD`），立即执行 `destroy(root)` 物理删除整仓并记录释放字节数，第一时间为用户挽回被吞噬的系统盘空间；针对 `repo-too-large` 则特意保留（不毁库），维持活会话已有快照的查阅与回退能力，用户可通过「设置 → 存储」页的存储占用卡手动触发安全 gc 压缩或一键清理。
-- **会话内联系统公告与去重告警（`src/main/engine/SessionManager.ts` & `changeTracker.ts`）**：
+- **判拒状态面：工作区级行条（2026-09-26 改造，原「会话内联系统公告」形态已废弃，交互设计遗漏收口，契约 216，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
   - **任务照跑，无痛降级**：影子 git 被拒用并不阻断 AI 任务执行，用户仍可正常发送 Prompt 并让引擎编码，仅该工作区失去「改动回退」保险。
-  - **内联安静提示行**：通过 `ShadowGit.onRefused` → `ChangeTracker.onShadowRefused` 透传至 `SessionManager.announceShadowRefused`，遍历所有 `meta.cwd === root` 的会话，调用 `appendSystemNote` 写入一条 `kind: 'system'` 的内联提示卡片（渲染层呈现为 11.5px 左对齐中性浅灰小字 `text-ink-faint`，无高亮边框、不居中、不弹模态弹窗、不推 OS 通知、不标未读红点，零打扰）。
-  - **双语说明与建议**：系统消息清晰告知影子 git 停用原因（盘根/工作树超限/仓库超限），明确提示改动无法回退，说明遗留影子仓库已清理释放磁盘，并建议用户改用更具体的子目录作为工作区。
-  - **复合键去重**：内存维护 `shadowRefusedAnnounced = new Set<string>()`，以 `root + '::' + sessionId` 为唯一标识去重；同会话多回合绝不重复刷屏，后续同 root 新建的会话首次命中拒绝态时同样能获取到一条知情公告。
+  - **① 改走工作区级状态面（不再落对话流）** —— 判拒是**工作区级事实**（同一 `cwd` 的多会话共享同一影子仓库），旧实现把它写成会话流系统公告，导致同一事实在每个会话里各贴一条、且去重集是**进程内的**（每次启动重刷，本机实测单会话最多堆 4 条）。现改为 `SessionManager` 维护 `shadowRefusalByRoot`（root → refusal 单点），经 `session.shadowRefusal` 事件下发给该 root 下各会话；渲染层存 `chatStore.ui[sessionId].shadowRefusal`，桌面 `ShadowGitRail` / 手机 `ShadowGitPill` 以**输入框上方行条**呈现（与定时任务去向、待办清单同族），可关闭（`@shared/dismissedRails` 持久化，按 root+kind 记忆）。
+  - **② 文案与建议单一真源（`@shared/shadowGitNotice`）** —— `shadowRefusalRender`（判据 → i18n key + 参数）与 `shadowRefusalSignature`（稳定签名，供去重与记忆键）双端共用同一份源码；双语说明影子 git 停用原因（盘根 / 工作树超限 / 仓库超限），明确提示改动无法回退、遗留影子仓库已清理释放磁盘，并建议改用更具体的子目录作为工作区。
+  - **③ 历史公告剥离（兼容）** —— `isLegacyShadowRefusalNote` 在 `reconcilePersistedMessages` 加载期识别并剥离旧实现写进消息流的判拒公告行（否则老会话永久残留），**只清历史、不新增**。
+  - **④ 去重语义升级** —— 旧「`root + '::' + sessionId` 复合键防刷屏」随公告通道一并废弃；现由「root 单点持有 + 行条可关闭 + 加载期剥离」共同保证不刷屏，且跨启动不再重刷。
 - **配置化与双通道消毒验证（`src/shared/types.ts` & `src/main/config/settings.ts`）**：
   - `AppSettings` 新增 `shadowGit?: ShadowGitSettings` 配置项：
     - `maxFiles`: 工作树文件数上限（默认 200,000，下限 1,000）

@@ -65,11 +65,11 @@ import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { app } from 'electron';
 
 import type { SessionChangeDiff, SessionChangeEntry, SessionRevertResult, UndoPreview } from '@shared/ipc';
-import type { ShadowGitSettings } from '@shared/types';
+import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { isVirtualPath } from '@shared/virtualPath';
 import { log } from '../log/logger';
 import { ShadowGit } from './shadowGit';
-import type { FileStatus, ShadowRefusal } from './shadowGit';
+import type { FileStatus } from './shadowGit';
 
 interface SessionState {
   /** 基线快照 tree hash（首个回合开始时拍；null = 尚未拍到）。 */
@@ -83,6 +83,11 @@ interface SessionState {
   marks: PromptMark[];
   /** 逐回合快照对 + 归属文件清单 —— 会话级精准回退的归因依据。 */
   turns: TurnRecord[];
+  /** 审计口径候选（见 AuditTurnRecord）：本回合窗口内有变更、但归属被别
+   *  会话台账否决的文件。**独立于 turns**，回退轨（undo/revert/accept）一律
+   *  不读它；只供 auditList 出赛马审计摘要，避免「审计要全、回退要准」两个
+   *  口径互相污染。 */
+  auditTurns: AuditTurnRecord[];
   /** 反悔快照（undoRevert/revert 动手前的全 tree hash + 本次实际还原文档清单，
    *  单槽覆盖）——误确认恢复用；files 供变更面板「撤销回退」入口（undoLastRevert）。 */
   lastUndoSafety?: { hash: string; ts: number; files?: string[] };
@@ -116,6 +121,24 @@ interface TurnRecord {
    *  旧台账无此字段 = 全部按兜底归因对待（保守：回退守卫会拒动别会话持有的文件）。 */
   eventFiles?: string[];
   /** 回合结束 ts（undo 修剪/归属仲裁的时间窗口径）。 */
+  ts: number;
+}
+
+/** 审计口径候选（**只供 auditList / 赛马审计摘要消费**）：本回合工具窗口内
+ *  确有变更、但归属被别会话台账否决（ledgeredByOther）的文件。
+ *
+ *  为什么不并入 TurnRecord.files：`files` 是**回退轨**的归属依据，口径必须
+ *  宁缺毋滥（共享 cwd 下错挂会让 revert 误伤别会话的文件）。审计轨相反 ——
+ *  漏掉 Builder 真实产出 = 审计对着残缺摘要判 FAIL（2026-08-19 实证：一场
+ *  赛马四轮审计的摘要恒为 2 个文件，而 Builder 实际写了 +791 行，耗尽修复
+ *  配额后终止未交付）。两条轨因此分账：本记录**不进 turns 索引**，不参与
+ *  undo/revert 的任何计算，也不需要保活快照 hash（auditList 以 baselineHash
+ *  为基准做 diffStat，基线由 keepHashes 保活）；淘汰按自己的 MAX_TURNS 上限
+ *  独立进行（不挤占 turns 的配额）。 */
+interface AuditTurnRecord {
+  /** 本回合窗口内确有变更、但被别会话台账持有的文件（相对 posix 路径）。 */
+  files: string[];
+  /** 回合结束 ts（与 TurnRecord.ts 同口径，供审计摘要按时间取舍）。 */
   ts: number;
 }
 
@@ -154,6 +177,32 @@ const FILE_TOOL_WINDOW_PAD_MS = 1000;
 /** diffStat 的单条变更（相对 posix 路径 → 增删/类型）。 */
 type DiffEntry = { adds: number; dels: number; status: FileStatus };
 
+/** 台账路径索引（按 root 分账，见 `pathIndexFor`）：把「文件 → 持有它的会话/
+ *  回合」从「每个文件全表扫一遍」降到「每次结构变化建一次表」。
+ *
+ *  为什么必须有（2026-09-24 实证）：`sessionCount` 原实现对**每个**清单文件遍历
+ *  **全部**会话的全部 touched 并逐条 normRel —— 5,896 文件的台账在加载 5 个会话后
+ *  单次 `list()` 外推 ≈ 96 s（20 会话 ≈ 340 s），全程**同步**跑在主进程事件循环上。
+ *  手机端两条 `session.changesList` 轮询撞进来即 76.5 s 完全停摆（`device.ping`
+ *  一并断供、r0/r1 两条中继腿同时心跳超时），用户侧看到的就是「局域网和 VPS 都
+ *  一直重连、延迟高」。 */
+interface PathIndex {
+  /** rel → 持有该文件的会话 id 集（touched / accepted 分账，语义同旧实现）。 */
+  touched: Map<string, Set<string>>;
+  accepted: Map<string, Set<string>>;
+  /** rel → 归因到该文件的回合（按 this.sessions / turns 的既有遍历次序）。 */
+  turns: Map<string, IndexedTurn[]>;
+}
+
+interface IndexedTurn {
+  sid: string;
+  ts: number;
+  /** 该回合是否由事件直报（铁证）归属此文件（= 旧实现的 `eventFiles.includes`）。 */
+  eventful: boolean;
+  /** 原回合记录引用：改它即改台账本身（dropTurnFiles 依赖这一点）。 */
+  turn: TurnRecord;
+}
+
 /** 精准回退的单文件结果：noop=无净变化 / write=写回合并内容 / delete=撤销新建 / conflict=放弃。 */
 type ScopedMerge = { kind: 'noop' } | { kind: 'write'; content: string } | { kind: 'delete' } | { kind: 'conflict' };
 
@@ -161,6 +210,11 @@ type ScopedMerge = { kind: 'noop' } | { kind: 'write'; content: string } | { kin
 const MAX_MARKS = 100;
 /** turns 滚动上限 — 同上。 */
 const MAX_TURNS = 200;
+/** normRel 记忆化上限（超出整表清空 —— 粗粒度但零淘汰开销，命中率重建即恢复）。 */
+const REL_MEMO_MAX = 50_000;
+/** list() 的 diffStat 路径限定阈值：touched 不超过它就走逐路径口径（整树口径在
+ *  大根上要十几秒，见 shadowGit.diffStat）；超过则回退整树（命令行长度上限）。 */
+const DIFFSTAT_SCOPE_MAX_PATHS = 200;
 
 export class ChangeTracker {
   private readonly shadow = new ShadowGit();
@@ -175,6 +229,16 @@ export class ChangeTracker {
   /** diffStat 结果缓存（5s TTL）与在飞去重，见 diffStatShared()。 */
   private readonly diffStatCache = new Map<string, { at: number; value: Map<string, DiffEntry> }>();
   private readonly diffStatInflight = new Map<string, Promise<Map<string, DiffEntry>>>();
+
+  /** 台账路径索引（按 root 分账，脏了整表重建；见 pathIndexFor）。只缓存**当前
+   *  一轮查询**需要的投影：一次 O(台账规模) 建表，替代「每个清单文件都全表扫一遍」
+   *  的 O(清单文件数 × 台账规模)。 */
+  private pathIndex = new Map<string, PathIndex>();
+  /** 索引脏标记：任一台账结构变化置位（见 markLedgerDirty），下次取用时整表重建。 */
+  private pathIndexDirty = true;
+  /** normRel 的记忆化（绝对路径 → 相对 posix）。台账路径形态固定、重复率极高，
+   *  纯函数按入参缓存安全；上限封顶防长跑无界增长。 */
+  private readonly relMemo = new Map<string, string>();
 
   /** 影子 git 容量闸门判拒回调（SessionManager 注入做会话公告）。 */
   onShadowRefused?: (root: string, refusal: ShadowRefusal) => void;
@@ -279,15 +343,30 @@ export class ChangeTracker {
         attributed = new Set();
         if (after !== pending.hash) {
           const changed = await this.shadow.diffNames(root, pending.hash, after);
-          const mine = changed.filter((rel) => {
+          // 单遍候选集（C5：changedInFileToolWindow 的 statSync 每文件只跑一次）：
+          // 事件直报 / 非版本库元数据 / 有写文件资格 / 落在工具窗口内 / 本回合窗口内
+          // 无并发认领。这是**两条轨共同的候选面**。
+          const candidate = changed.filter((rel) => {
             if (pending.files.has(rel)) return true; // 事件直报：铁证归自己
             if (this.isRepoBookkeepingFile(rel)) return false; // 外部 git/编辑器常写的版本库元数据不猜归因
             if (!allowUnattributed) return false; // 纯只读回合：并发 diff 不归本会话
             if (!this.changedInFileToolWindow(root, rel, fileToolWindows)) return false; // 外部并发写入不认领
-            if (this.ledgeredByOther(sessionId, root, rel)) return false; // 别会话台账已持有（不问时间窗）：不抢
-            return !this.claimedByOther(sessionId, rel, pending.ts); // 本回合窗口内无人认领才归自己
+            return !this.claimedByOther(sessionId, root, rel, pending.ts); // 本回合窗口内无人认领才归自己
           });
+          // 审计轨：候选里**仅被跨会话持有否决**（ledgeredByOther）的那部分。
+          // 事件直报的（pending.files）不进审计轨 —— 它们已在 mine 里，审计轨
+          // 只补「回退轨不敢认、但确有本会话工具窗口证据」的文件。
+          const auditOnly = candidate.filter(
+            (rel) => !pending.files.has(rel) && this.ledgeredByOther(sessionId, root, rel),
+          );
+          // 回退轨：口径与原实现逐项一致（candidate 减 auditOnly）。
+          const mine = auditOnly.length === 0 ? candidate : candidate.filter((rel) => !auditOnly.includes(rel));
           for (const rel of mine) attributed.add(rel);
+          if (auditOnly.length > 0) {
+            s.auditTurns.push({ files: auditOnly, ts: Date.now() });
+            if (s.auditTurns.length > MAX_TURNS) s.auditTurns.splice(0, s.auditTurns.length - MAX_TURNS);
+            dirty = true;
+          }
           if (mine.length > 0) {
             const eventFiles = mine.filter((rel) => pending.files.has(rel));
             s.turns.push({ before: pending.hash, after, files: mine, eventFiles, ts: Date.now() });
@@ -324,19 +403,38 @@ export class ChangeTracker {
     if (dirty) this.persist(sessionId);
   }
 
-  /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。 */
-  private diffStatShared(root: string, hash: string): Promise<Map<string, DiffEntry>> {
-    const key = root + '|' + hash;
+  /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。
+   *  paths 给定时按路径限定（缓存键含路径集合，与整树口径分开）—— 见 shadowGit.diffStat。 */
+  private diffStatShared(root: string, hash: string, paths?: readonly string[]): Promise<Map<string, DiffEntry>> {
+    const scoped = !!paths && paths.length > 0;
+    const key = scoped ? root + '|' + hash + '|' + paths!.join('\u0000') : root + '|' + hash;
     const hit = this.diffStatCache.get(key);
     if (hit && Date.now() - hit.at < 5_000) return Promise.resolve(hit.value);
     const run = this.diffStatInflight.get(key);
     if (run) return run;
-    const p = this.shadow.diffStat(root, hash).then((value) => {
+    const p = this.shadow.diffStat(root, hash, scoped ? paths : undefined).then((value) => {
       this.diffStatCache.set(key, { at: Date.now(), value });
       return value;
     }).finally(() => this.diffStatInflight.delete(key));
     this.diffStatInflight.set(key, p);
     return p;
+  }
+
+  /** list() 的 diffStat 路径域：只要本会话碰过的文件。
+   *  整树口径的代价随根规模线性上涨（实测 C:/Users/user/.omp 影子 index 1.39 万
+   *  文件 → 单次冷调用 ≈15s），而 touched 的常见规模是个位数；路径数超过上限时
+   *  退回整树口径（命令行长度上限 ~32k 字符，且这类会话 touched 以千计，逐路径列
+   *  出来并不比整树扫更省事）。touched 为空（仅 accepted）时 stat 本就不被使用 ——
+   *  由调用方直接跳过，不在这里表达。 */
+  private diffScopeFor(root: string, paths: Iterable<string>): string[] | undefined {
+    const rels: string[] = [];
+    for (const abs of paths) {
+      const rel = this.relOf(root, abs);
+      // 根之外（relOf 会给出 ../ 前缀）不可能出现在本根的任何 diff 口径里，剔除。
+      if (rel && !rel.startsWith('..')) rels.push(rel);
+      if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS) return undefined;
+    }
+    return rels.length > 0 ? rels : undefined;
   }
 
   /** 本会话 AI 编辑过、且与基线有差异的文件清单（已接受文件也保留展示）。
@@ -347,21 +445,27 @@ export class ChangeTracker {
     const s = this.state(sessionId);
     if (s.touched.size === 0 && s.accepted.size === 0) return [];
     // 基线缺失（影子 git 整体失败/尚未拍到）= diffStat 恒为空，git 不可见条目照常输出。
-    const stat = s.baselineHash ? await this.diffStatShared(root, s.baselineHash) : new Map<string, DiffEntry>();
+    // 只有 touched 路径会查 stat（accepted 用落盘时的存储值）→ 无 touched 时连 diff 都不必跑。
+    const scope = s.touched.size > 0 ? this.diffScopeFor(root, s.touched.keys()) : undefined;
+    const stat =
+      s.baselineHash && s.touched.size > 0
+        ? await this.diffStatShared(root, s.baselineHash, scope)
+        : new Map<string, DiffEntry>();
+    const index = this.pathIndexFor(root); // 建表一次，替代逐文件全表扫描
     const out: SessionChangeEntry[] = [];
     for (const abs of s.touched.keys()) {
-      const rel = normRel(root, abs);
+      const rel = this.relOf(root, abs);
       const st = stat.get(rel);
       if (!st) {
         // 无差异（已回退 / 与基线一致）—— 但引擎直报且影子 git 不可见的文件
         // 永远落在这个分支，仍要进清单（否则面板对本对话的改动完全失明）。
         if (this.isGitInvisible(root, abs)) {
-          out.push({ path: abs, name: basename(abs), adds: 0, dels: 0, status: 'modified', tracked: false, sessions: this.sessionCount(root, abs) });
+          out.push({ path: abs, name: basename(abs), adds: 0, dels: 0, status: 'modified', tracked: false, sessions: index.touched.get(rel)?.size ?? 0 });
         }
         continue;
       }
-      if (this.isForeign(s, sessionId, rel)) continue; // 历史错挂的别会话文件
-      out.push({ path: abs, name: basename(abs), adds: st.adds, dels: st.dels, status: st.status, sessions: this.sessionCount(root, abs) });
+      if (this.isForeign(sessionId, root, rel)) continue; // 历史错挂的别会话文件
+      out.push({ path: abs, name: basename(abs), adds: st.adds, dels: st.dels, status: st.status, sessions: index.touched.get(rel)?.size ?? 0 });
     }
     for (const acc of s.accepted.values()) {
       if (s.touched.has(acc.path)) continue; // 再次被编辑后以待接受状态优先
@@ -371,11 +475,71 @@ export class ChangeTracker {
         adds: acc.adds,
         dels: acc.dels,
         status: 'accepted',
-        sessions: this.sessionCount(root, acc.path),
+        sessions: index.touched.get(this.relOf(root, acc.path))?.size ?? 0,
         ...(this.isGitInvisible(root, acc.path) ? { tracked: false } : {}),
       });
     }
     return out;
+  }
+
+  /** **赛马审计口径**的变更摘要（list() 的宽召回超集）：在保守口径之上，补上
+   *  「本会话各回合工具窗口内确有变更、但归属被别会话台账否决」的文件。
+   *
+   *  为什么需要它：审计员要判「Builder 有没有按方案实施」。共享 cwd 下 Builder
+   *  常是后来者，其写入的文件被并发会话的台账先持有（ledgeredByOther），保守
+   *  口径恒不认领 → 摘要残缺 → 审计对着缺失主体的证据判 FAIL，修复回环空转
+   *  直至配额耗尽（2026-08-19 事故：四轮审计摘要恒为 2 个文件，实际写了 +791
+   *  行）。审计轨与回退轨因此分账：本方法**只读** auditTurns，绝不写回
+   *  touched/turns/accepted，回退轨（undo/revert/accept/list）行为零变化。
+   *
+   *  实现取「list() 原样打底 + 仅对未覆盖的 audit-only 文件补条目」：打底保证
+   *  与保守口径零分歧（已接受行的冻结统计与 ✓ 渲染、isForeign 过滤时机、顺序
+   *  全部保真），补条目只碰保守口径根本没有的 rel。`widened` = 本次补进条目的
+   *  数量（0 = 未宽召回，调用方据此决定是否标注「归属存疑」）。 */
+  async auditList(sessionId: string, root: string): Promise<{ entries: SessionChangeEntry[]; widened: number }> {
+    this.ensureLoaded(sessionId);
+    const s = this.state(sessionId);
+    const entries = await this.list(sessionId, root);
+    if (s.auditTurns.length === 0) return { entries, widened: 0 };
+    // 已被保守口径覆盖的 rel：touched ∪ accepted。不变式 `turns[].files ⊆
+    // touched ∪ accepted` 恒成立（scanTurnEnd 把归属全量回填 touched；accept/
+    // revert 经 dropTurnFiles 同步摘 turns），故无需再遍历 turns。
+    const covered = new Set<string>();
+    for (const abs of s.touched.keys()) covered.add(this.relOf(root, abs));
+    for (const abs of s.accepted.keys()) covered.add(this.relOf(root, abs));
+    const extra: string[] = [];
+    const seen = new Set<string>();
+    for (const t of s.auditTurns) {
+      for (const rel of t.files) {
+        if (covered.has(rel) || seen.has(rel)) continue;
+        seen.add(rel);
+        extra.push(rel);
+      }
+    }
+    if (extra.length === 0) return { entries, widened: 0 };
+    const absPaths = extra.map((rel) => join(root, rel));
+    // 基准取 baselineHash（由 keepHashes 保活）：auditTurns 不存快照对，故这里
+    // 看到的是「相对本会话基线」的现态净变化 —— 已被后续回合还原到基线的文件
+    // 自然落空跳过（无净变化 = 无可审计内容），正是想要的口径。
+    const stat = s.baselineHash
+      ? await this.diffStatShared(root, s.baselineHash, this.diffScopeFor(root, absPaths))
+      : new Map<string, DiffEntry>();
+    let widened = 0;
+    for (const rel of extra) {
+      const abs = join(root, rel);
+      const st = stat.get(rel);
+      if (st) {
+        // sessions 填 0：本字段只被变更面板消费，审计摘要（changesDigest）不渲染
+        // 它 —— 为它单独建索引不值当。
+        entries.push({ path: abs, name: basename(rel), adds: st.adds, dels: st.dels, status: st.status, sessions: 0 });
+        widened += 1;
+      } else if (this.isGitInvisible(root, abs)) {
+        // 引擎直报但影子 git 不可见（嵌套仓库/目录外）：与 list() 同口径输出。
+        entries.push({ path: abs, name: basename(rel), adds: 0, dels: 0, status: 'modified', tracked: false, sessions: 0 });
+        widened += 1;
+      }
+    }
+    return { entries, widened };
   }
 
   /**
@@ -489,6 +653,16 @@ export class ChangeTracker {
     // 连同还原文档清单落台账（空回退不覆盖旧槽，见方法尾）。
     const safety = await this.shadow.snapshot(root);
     const safetyTs = Date.now();
+    // 循环内会就地改台账（dropTurnFiles 摘回合文件），索引随之作废 —— 但重建
+    // 是 O(台账规模)，放进循环就是新的 O(N²)。故开头取一份快照视图，循环里只
+    // 读它；本函数结束时的 persist 会把索引置脏，下一次查询自然重建。
+    const revertIndex = this.pathIndexFor(root);
+    const touchedIndex = revertIndex.touched;
+    const ownerTurns = new Map<string, TurnRecord[]>();
+    for (const [rel, list] of revertIndex.turns) {
+      const mine = list.filter((t) => t.sid === sessionId).map((t) => t.turn);
+      if (mine.length) ownerTurns.set(rel, mine);
+    }
     for (const abs of targets) {
       // 影子 git 不可见（嵌套仓库/会话目录之外）的文件硬跳过：revertFile 会把它
       // 当「快照里没有的新建文件」误删 —— 不进 reverted 也不进 conflicts。
@@ -496,9 +670,9 @@ export class ChangeTracker {
         log.info('changes', 'revert skipped: git-invisible path', { sessionId, path: abs });
         continue;
       }
-      const rel = normRel(root, abs);
-      const shared = this.sessionCount(root, abs) > 1;
-      const turns = s.turns.filter((t) => t.files.includes(rel));
+      const rel = this.relOf(root, abs);
+      const shared = (touchedIndex.get(rel)?.size ?? 0) > 1;
+      const turns = ownerTurns.get(rel) ?? [];
       let done = false;
       if (!force && turns.length > 0) {
         // 回退守卫：全部回合均为兜底归因（无事件直报铁证）且别会话台账已持有
@@ -506,7 +680,7 @@ export class ChangeTracker {
         // 外）。合并只能撤销本会话回合窗口内的 changeset，而误挂文件的窗口
         // changeset 恰是别人的工作，不能合并了事。
         const eventful = turns.some((t) => t.eventFiles?.includes(rel));
-        if (!eventful && this.ledgeredByOther(sessionId, root, rel)) {
+        if (!eventful && this.ledgeredByOther(sessionId, root, rel, revertIndex)) {
           log.info('changes', 'revert refused: fallback-only attribution held by other session', { sessionId, path: abs });
           result.conflicts.push(abs);
           continue;
@@ -594,10 +768,11 @@ export class ChangeTracker {
     const mark = s.marks.find((m) => m.messageId === messageId);
     if (!mark) return null;
     const { targets, unattributed } = await this.undoSet(s, sessionId, root, mark);
+    const index = this.pathIndexFor(root);
     const files: SessionChangeEntry[] = [];
     for (const [rel, st] of targets) {
       const abs = join(root, rel);
-      files.push({ path: abs, name: basename(abs), adds: st.adds, dels: st.dels, status: st.status, sessions: this.sessionCount(root, abs) });
+      files.push({ path: abs, name: basename(abs), adds: st.adds, dels: st.dels, status: st.status, sessions: index.touched.get(rel)?.size ?? 0 });
     }
     return { files, unattributed };
   }
@@ -737,6 +912,7 @@ export class ChangeTracker {
     this.sessions.delete(sessionId);
     this.loaded.delete(sessionId);
     this.pendingTurns.delete(sessionId);
+    this.markLedgerDirty();
     try {
       rmSync(this.file(sessionId), { force: true });
     } catch {
@@ -800,7 +976,7 @@ export class ChangeTracker {
   private state(sessionId: string): SessionState {
     let s = this.sessions.get(sessionId);
     if (!s) {
-      s = { baselineHash: null, touched: new Map(), accepted: new Map(), marks: [], turns: [], linked: new Map() };
+      s = { baselineHash: null, touched: new Map(), accepted: new Map(), marks: [], turns: [], auditTurns: [], linked: new Map() };
       this.sessions.set(sessionId, s);
     }
     return s;
@@ -861,9 +1037,9 @@ export class ChangeTracker {
   /** 错挂判定：本会话回合台账从未归属过、且已被其他会话回合认领的文件。
    *  旧版基线扫描不问归属全盘挂账，共享 cwd 下会把别会话的文件挂进本对话
    *  （变更清单/回退预览里冒出本对话没动过的文件）—— 展示与回退时剔除。 */
-  private isForeign(s: SessionState, sessionId: string, rel: string): boolean {
-    if (s.turns.some((t) => t.files.includes(rel))) return false;
-    return this.claimedByOther(sessionId, rel, 0);
+  private isForeign(sessionId: string, root: string, rel: string): boolean {
+    if (this.turnsFor(root, rel).some((t) => t.sid === sessionId)) return false;
+    return this.claimedByOther(sessionId, root, rel, 0);
   }
 
   /** 引擎直报但影子 git 不可见判定：路径位于嵌套 git 仓库内（`git add -A` 只记
@@ -931,33 +1107,21 @@ export class ChangeTracker {
    *  shell 工具窗口，被 A 的回合末扫描错挂）。宁可不归因，也不错挂。
    *  touched/accepted 混有正/反斜杠绝对路径，统一按 root 规范化再比（同
    *  sessionCount 的既有口径）。 */
-  private ledgeredByOther(sessionId: string, root: string, rel: string): boolean {
-    for (const [id, st] of this.sessions) {
-      if (id === sessionId) continue;
-      for (const t of st.turns) {
-        if (t.files.includes(rel)) return true;
-      }
-      for (const p of st.touched.keys()) {
-        if (normRel(root, p) === rel) return true;
-      }
-      for (const p of st.accepted.keys()) {
-        if (normRel(root, p) === rel) return true;
-      }
-    }
+  private ledgeredByOther(sessionId: string, root: string, rel: string, index = this.pathIndexFor(root)): boolean {
+    for (const id of index.touched.get(rel) ?? []) if (id !== sessionId) return true;
+    for (const id of index.accepted.get(rel) ?? []) if (id !== sessionId) return true;
+    for (const t of index.turns.get(rel) ?? []) if (t.sid !== sessionId) return true;
     return false;
   }
 
   /** 该文件是否已被其他会话认领（进行中回合的事件直报 / 时间窗内已落账的
    *  回合记录）—— 并行会话无事件 shell 改动的归属仲裁：宁可不归因也不错抢。 */
-  private claimedByOther(sessionId: string, rel: string, sinceTs: number): boolean {
+  private claimedByOther(sessionId: string, root: string, rel: string, sinceTs: number): boolean {
     for (const [id, p] of this.pendingTurns) {
       if (id !== sessionId && p.files.has(rel)) return true;
     }
-    for (const [id, st] of this.sessions) {
-      if (id === sessionId) continue;
-      for (const t of st.turns) {
-        if (t.ts >= sinceTs && t.files.includes(rel)) return true;
-      }
+    for (const t of this.turnsFor(root, rel)) {
+      if (t.sid !== sessionId && t.ts >= sinceTs) return true;
     }
     return false;
   }
@@ -969,6 +1133,10 @@ export class ChangeTracker {
       const i = t.files.indexOf(rel);
       if (i >= 0) t.files.splice(i, 1);
     }
+    // 就地改 `t.files`：索引里按 rel 缓存的回合列表随之失真，必须作废。
+    // （调用方 accept/revert 末尾也会 persist 置位；这里显式补一次，因为
+    //  revert 的循环会在同一个 root 上继续查索引。）
+    this.markLedgerDirty();
   }
 
   /**
@@ -994,20 +1162,22 @@ export class ChangeTracker {
     const eligible = new Set<string>();
     for (const [abs, ts] of s.touched) {
       if (ts !== 0 && ts < mark.ts) continue;
-      const rel = normRel(root, abs);
-      if (this.isForeign(s, sessionId, rel)) continue; // 历史错挂的别会话文件不参与回退
+      const rel = this.relOf(root, abs);
+      if (this.isForeign(sessionId, root, rel)) continue; // 历史错挂的别会话文件不参与回退
       eligible.add(rel);
     }
-    for (const abs of s.accepted.keys()) eligible.add(normRel(root, abs));
+    for (const abs of s.accepted.keys()) eligible.add(this.relOf(root, abs));
     const stat = await this.shadow.diffStat(root, mark.hash);
     const targets = new Map<string, DiffEntry>();
     const merges = new Map<string, TurnRecord[]>();
     for (const [rel, st] of stat) {
       if (!eligible.has(rel)) continue;
-      const turns = s.turns.filter((t) => t.ts >= mark.ts && t.files.includes(rel));
+      const turns = this.turnsFor(root, rel)
+        .filter((t) => t.sid === sessionId && t.ts >= mark.ts)
+        .map((t) => t.turn);
       if (turns.length > 0) {
         // 与 revert() 同款守卫：纯兜底归因且别会话持有 → 不动。
-        const eventful = turns.some((t) => t.eventFiles?.includes(rel));
+        const eventful = this.turnsFor(root, rel).some((t) => t.sid === sessionId && t.ts >= mark.ts && t.eventful);
         if (!eventful && this.ledgeredByOther(sessionId, root, rel)) continue;
         merges.set(rel, turns);
       } else if (this.ledgeredByOther(sessionId, root, rel)) {
@@ -1018,20 +1188,62 @@ export class ChangeTracker {
     return { targets, merges, unattributed: stat.size - targets.size };
   }
 
-  /** 当前内存中有多少个会话编辑过该文件（>1 = 多会话共编）。路径按相对 posix
-   *  归一后比较（touched 路径形态不一，见 normRel；不规范化跨会话计数会静默 miss）。 */
-  private sessionCount(root: string, abs: string): number {
+  /** rel → 归因回合列表（只含调用方要看的会话/时间窗之外的口径裁剪由调用方做）。 */
+  private turnsFor(root: string, rel: string): IndexedTurn[] {
+    return this.pathIndexFor(root).turns.get(rel) ?? [];
+  }
+
+  /** 相对 posix 路径（记忆化）。台账路径形态固定、重复率极高，而 relative() 是
+   *  逐次字符串解析 —— 5,896 文件的清单里同一批路径会被反复归一。 */
+  private relOf(root: string, abs: string): string {
+    const key = `${root}\u0000${abs}`;
+    const hit = this.relMemo.get(key);
+    if (hit !== undefined) return hit;
     const rel = normRel(root, abs);
-    let n = 0;
-    for (const s of this.sessions.values()) {
-      for (const p of s.touched.keys()) {
-        if (normRel(root, p) === rel) {
-          n++;
-          break;
+    if (this.relMemo.size >= REL_MEMO_MAX) this.relMemo.clear(); // 粗粒度封顶：够用且无淘汰开销
+    this.relMemo.set(key, rel);
+    return rel;
+  }
+
+  /** 台账结构已变（touched/accepted/turns 增删改）→ 索引下次取用时整表重建。
+   *  调用点覆盖全部结构写入路径；漏调不致命（下次写入仍会置位），只是可能多跑
+   *  一轮旧表 —— 故宁可多调，不可漏调。 */
+  private markLedgerDirty(): void {
+    this.pathIndexDirty = true;
+  }
+
+  /** 取（必要时重建）该 root 的路径索引。 */
+  private pathIndexFor(root: string): PathIndex {
+    if (!this.pathIndexDirty) {
+      const hit = this.pathIndex.get(root);
+      if (hit) return hit;
+    } else {
+      this.pathIndex.clear();
+      this.pathIndexDirty = false;
+    }
+    const touched = new Map<string, Set<string>>();
+    const accepted = new Map<string, Set<string>>();
+    const turns = new Map<string, IndexedTurn[]>();
+    const addTo = (m: Map<string, Set<string>>, rel: string, sid: string): void => {
+      let set = m.get(rel);
+      if (!set) m.set(rel, (set = new Set()));
+      set.add(sid);
+    };
+    for (const [id, s] of this.sessions) {
+      for (const p of s.touched.keys()) addTo(touched, this.relOf(root, p), id);
+      for (const p of s.accepted.keys()) addTo(accepted, this.relOf(root, p), id);
+      for (const t of s.turns) {
+        const eventFiles = t.eventFiles;
+        for (const rel of t.files) {
+          let arr = turns.get(rel);
+          if (!arr) turns.set(rel, (arr = []));
+          arr.push({ sid: id, ts: t.ts, eventful: eventFiles ? eventFiles.includes(rel) : false, turn: t });
         }
       }
     }
-    return n;
+    const index: PathIndex = { touched, accepted, turns };
+    this.pathIndex.set(root, index);
+    return index;
   }
 
   private file(sessionId: string): string {
@@ -1050,6 +1262,7 @@ export class ChangeTracker {
         accepted?: unknown;
         marks?: unknown;
         turns?: unknown;
+        auditTurns?: unknown;
         lastUndoSafety?: unknown;
         fallbackEligible?: unknown;
         linked?: unknown;
@@ -1074,6 +1287,17 @@ export class ChangeTracker {
               if (typeof r.before !== 'string' || typeof r.after !== 'string' || typeof r.ts !== 'number') return false;
               if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
               if (r.eventFiles !== undefined && (!Array.isArray(r.eventFiles) || !r.eventFiles.every((x) => typeof x === 'string'))) return false;
+              return true;
+            })
+          : [];
+        // 审计轨候选：旧台账无此字段（= 该特性上线前的历史数据）按空数组兜底
+        // —— 审计摘要退化为旧口径（只列回退轨归属），不会误报也不会报错。
+        const auditTurns = Array.isArray(raw.auditTurns)
+          ? raw.auditTurns.filter((t): t is AuditTurnRecord => {
+              if (!t || typeof t !== 'object') return false;
+              const r = t as AuditTurnRecord;
+              if (typeof r.ts !== 'number') return false;
+              if (!Array.isArray(r.files) || !r.files.every((x) => typeof x === 'string')) return false;
               return true;
             })
           : [];
@@ -1126,10 +1350,14 @@ export class ChangeTracker {
           accepted,
           marks,
           turns,
+          auditTurns,
           lastUndoSafety,
           fallbackEligible: typeof raw.fallbackEligible === 'boolean' ? raw.fallbackEligible : undefined,
           linked,
         });
+        // 从磁盘装入的台账同样是「结构变化」——索引必须重建（否则首次查询会
+        // 拿到装入前的空表）。
+        this.markLedgerDirty();
       }
     } catch (err) {
       // 台账损坏 = 视作无记录，不阻断；但留痕（变更面板莫名变空时可溯源）。
@@ -1138,6 +1366,10 @@ export class ChangeTracker {
   }
 
   private persist(sessionId: string): void {
+    // 台账结构写盘 = 索引必然过期（touched/accepted/turns 都可能刚变过）。
+    // 这里是全部「结构已变」路径的公共出口（accept/revert/undo/scanTurnEnd/
+    // noteEdit 新增键…），比逐个调用点补标记更不容易漏。
+    this.markLedgerDirty();
     try {
       const s = this.sessions.get(sessionId);
       if (
@@ -1162,6 +1394,7 @@ export class ChangeTracker {
           accepted: Object.fromEntries(s.accepted),
           marks: s.marks,
           turns: s.turns,
+          auditTurns: s.auditTurns,
           lastUndoSafety: s.lastUndoSafety,
           fallbackEligible: s.fallbackEligible,
           linked: Object.fromEntries(s.linked),

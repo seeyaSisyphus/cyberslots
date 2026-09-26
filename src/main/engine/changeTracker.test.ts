@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -531,4 +531,275 @@ describe('ShadowGit diffStat 行尾内容口径', () => {
       spy.mockRestore();
     }
   }, 20000);
+});
+
+/**
+ * 台账路径索引（回归：2026-09-24 手机端「一直重连/延迟高」的真因）。
+ *
+ * 旧实现里 `sessionCount` / `ledgeredByOther` 对**每个**清单文件遍历**全部**
+ * 会话的全部 touched/accepted/turns 并逐条 normRel。真机台账 5,896 文件 × 若干
+ * 会话时，单次 `list()` 外推 ≈ 96 s（20 会话 ≈ 340 s），全程同步跑在主进程事件
+ * 循环上 —— 两条 `session.changesList` 轮询撞进来即 76.5 s 完全停摆（`device.ping`
+ * 一并断供、r0/r1 两条中继腿同时心跳超时）。用户侧看到的就是「局域网和 VPS 都
+ * 一直重连、延迟高」。
+ *
+ * 这组用例钉两件事：① 索引口径与旧的全表扫描**逐条等价**；② 查询代价不再随
+ * 「文件数 × 台账规模」爆炸（用真实规模量级断言耗时上界）。
+ */
+describe('ChangeTracker 台账路径索引', () => {
+  const root = join(userData, 'index-work');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  /** 起一个会话、改一批文件、直报并收尾 —— 让该会话真正持有这些文件。 */
+  const hold = async (tracker: ChangeTracker, sid: string, paths: string[]): Promise<void> => {
+    await tracker.onTurnStart(sid, root);
+    for (const p of paths) {
+      writeFileSync(p, `${sid}\n`);
+      tracker.noteEdit(sid, p, root);
+    }
+    await tracker.scanTurnEnd(sid, root);
+  };
+
+  it('多会话共编时 sessions 计数与「别会话持有」判定保持旧口径', async () => {
+    const tracker = new ChangeTracker();
+    const shared = join(root, 'index-shared.txt');
+    const solo = join(root, 'index-solo.txt');
+    writeFileSync(shared, 'v0\n');
+    writeFileSync(solo, 'v0\n');
+
+    await hold(tracker, 'idx-a', [shared, solo]);
+    await hold(tracker, 'idx-b', [shared]);
+
+    const byPath = new Map((await tracker.list('idx-a', root)).map((e) => [e.path, e]));
+    expect(byPath.get(shared)?.sessions).toBe(2); // 两会话共编
+    expect(byPath.get(solo)?.sessions).toBe(1);
+
+    expect(new Map((await tracker.list('idx-b', root)).map((e) => [e.path, e])).get(shared)?.sessions).toBe(2);
+  }, 20000);
+
+  it('索引在台账结构变化后即时失效（不会返回陈旧计数）', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'index-stale.txt');
+    writeFileSync(path, 'v0\n');
+
+    await hold(tracker, 'stale-a', [path]);
+    // 先查一次把索引建出来（此时只有 A 持有）。
+    expect(new Map((await tracker.list('stale-a', root)).map((e) => [e.path, e])).get(path)?.sessions).toBe(1);
+
+    // 之后 B 才持有同一文件 —— 索引必须重建，不能沿用刚才的 1。
+    await hold(tracker, 'stale-b', [path]);
+    expect(new Map((await tracker.list('stale-a', root)).map((e) => [e.path, e])).get(path)?.sessions).toBe(2);
+  }, 20000);
+
+  it('跨实例持久化后索引照常可用（装入即失效重建）', async () => {
+    const path = join(root, 'index-persist.txt');
+    writeFileSync(path, 'v0\n');
+    const writer = new ChangeTracker();
+    await hold(writer, 'persist-a', [path]);
+
+    const reader = new ChangeTracker();
+    const hit = (await reader.list('persist-a', root)).find((e) => e.path === path);
+    expect(hit).toBeDefined();
+    expect(hit?.sessions).toBe(1);
+  }, 20000);
+
+  it('revert 循环内不逐文件重建索引（就地摘回合文件后仍只建一次）', async () => {
+    // revert 的循环里会调 dropTurnFiles 就地改回合归因 → 索引作废。若让循环内的
+    // 查询各自触发重建，就是「每文件一次 O(台账规模)」的新 O(N²)。这条用例直接
+    // 数 pathIndexFor 的调用次数，把该退化钉死在门内。
+    const tracker = new ChangeTracker();
+    const files: string[] = [];
+    for (let i = 0; i < 60; i++) {
+      const p = join(root, `revert-loop-${i}.txt`);
+      writeFileSync(p, 'base\n');
+      files.push(p);
+    }
+    await hold(tracker, 'revert-loop', files);
+
+    const inner = tracker as unknown as { pathIndexFor: (r: string) => unknown };
+    const spy = vi.spyOn(inner, 'pathIndexFor');
+    try {
+      await tracker.revert('revert-loop', root); // 全部回退：走 dropTurnFiles 路径
+      // 允许常数级的建表次数（开头快照 + 收尾 persist 后的首次查询），
+      // 但绝不能随文件数线性增长（60 个文件时旧写法会是 60+ 次）。
+      expect(spy.mock.calls.length).toBeLessThan(10);
+    } finally {
+      spy.mockRestore();
+    }
+  }, 60000);
+
+  it('大规模台账下 list() 不退化为 O(文件数 × 台账规模)', async () => {
+    // 真机实测规模量级：单台账 5,896 文件 / 全部台账 touched 合计 ~14k。
+    // 造数据的 I/O 与被测逻辑无关（那 36M 次比较才是），故只落盘 owner 的文件、
+    // 其余会话仅 noteEdit 挂账（计数只看 touched），把用例耗时压回逻辑本身。
+    const big = new ChangeTracker();
+    await big.onTurnStart('bulk-owner', root); // 先拍基线，之后新建的文件都会进 diffStat
+    for (let i = 0; i < 3000; i++) {
+      const p = join(root, `bulk-${i}.txt`);
+      writeFileSync(p, 'v\n');
+      big.noteEdit('bulk-owner', p, root);
+    }
+    // 另 8 个会话各持 1,500 个**不重叠**文件：旧实现让每个文件的计数都要过一遍
+    // 这 8 × 1,500 条路径（= 3,000 × 12,000 ≈ 3,600 万次 normRel+比较）。
+    for (let k = 0; k < 8; k++) {
+      for (let i = 0; i < 1500; i++) big.noteEdit(`bulk-other-${k}`, join(root, `other-${k}-${i}.txt`), root);
+    }
+
+    const t0 = Date.now();
+    const entries = await big.list('bulk-owner', root);
+    const ms = Date.now() - t0;
+    expect(entries.length).toBe(3000);
+    // 旧实现在这个规模下实测 179,950ms（反例自检）；给足 CI 抖动余量仍必须远低于此。
+    expect(ms).toBeLessThan(5000);
+  }, 180000);
+});
+
+/**
+ * 赛马审计口径（auditList）—— 2026-08-19 事故回归。
+ *
+ * 事故：一场赛马四轮审计拿到的【改动摘要】逐字节相同、恒为 2 个文件，而
+ * Builder 实际写了 +791 行（含一个 700 行新测试）。机制是共享 cwd 下 Builder
+ * 的写入被并发会话台账先持有（ledgeredByOther），保守口径恒不认领 → 摘要
+ * 残缺 → 审计对缺失主体的证据判 FAIL → 修复回环空转至配额耗尽、终止未交付。
+ *
+ * 本组锁住「审计要全、回退要准」的分账：auditList 补召回，list/revert 不变。
+ */
+describe('ChangeTracker 赛马审计口径（auditList）', () => {
+  const root = join(userData, 'work');
+
+  beforeAll(() => {
+    mkdirSync(root, { recursive: true });
+  });
+
+  it('T1 被别会话台账持有的文件：进审计口径，但不进保守口径、revert 也不动它', async () => {
+    const tracker = new ChangeTracker();
+    const shared = join(root, 'audit-shared.txt');
+    const own = join(root, 'audit-own.txt');
+    writeFileSync(shared, 'v1\n');
+
+    // A 会话先经编辑事件认领 shared（真正的归属方）。
+    await tracker.onTurnStart('audit-owner', root);
+    writeFileSync(shared, 'v2-by-a\n');
+    tracker.noteEdit('audit-owner', shared, root);
+    await tracker.scanTurnEnd('audit-owner', root);
+
+    // B 会话（Builder 角色）在其 shell 工具窗口内写 shared，另写自己的 own。
+    await tracker.onTurnStart('audit-builder', root);
+    tracker.noteFileCapable('audit-builder', 'cmd-1', 'in_progress');
+    writeFileSync(shared, 'v3-by-b\n');
+    writeFileSync(own, 'b-own\n');
+    tracker.noteFileCapable('audit-builder', 'cmd-1', 'completed');
+    await tracker.scanTurnEnd('audit-builder', root);
+
+    // 保守口径（变更面板/回退）不变：只认自己的文件，不抢 A 的。
+    const conservative = (await tracker.list('audit-builder', root)).map((e) => e.path);
+    expect(conservative).toContain(own);
+    expect(conservative).not.toContain(shared);
+
+    // 审计口径：补上被 A 持有的 shared。
+    const audited = await tracker.auditList('audit-builder', root);
+    const auditedPaths = audited.entries.map((e) => e.path);
+    expect(auditedPaths).toContain(own);
+    expect(auditedPaths).toContain(shared);
+    expect(audited.widened).toBe(1);
+
+    // 回退轨零变化：审计口径的补召回**没有**渗进归属（shared 未进 B 的回合
+    // 记录），故 B 的整仓回退只动自己的文件、不碰 A 的。这正是本次改动的
+    // 核心不变式：auditTurns 与 turns 物理隔离。
+    const reverted = await tracker.revert('audit-builder', root);
+    expect(reverted.reverted).toContain(own);
+    expect(reverted.reverted).not.toContain(shared);
+    expect(readFileSync(shared, 'utf8')).toBe('v3-by-b\n');
+    expect(existsSync(own)).toBe(false); // own 是 B 本回合新建 → 回退即删除
+  }, 30000);
+
+  it('T2 回合进行中已被别会话认领的文件：审计口径也不认（窗口否决保留）', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'audit-inflight.txt');
+    writeFileSync(path, 'v1\n');
+
+    // C 会话回合**进行中**（已 noteEdit 但未 scanTurnEnd）→ claimedByOther 命中。
+    await tracker.onTurnStart('audit-inflight-c', root);
+    writeFileSync(path, 'v2-by-c\n');
+    tracker.noteEdit('audit-inflight-c', path, root);
+
+    await tracker.onTurnStart('audit-inflight-b', root);
+    tracker.noteFileCapable('audit-inflight-b', 'cmd-1', 'in_progress');
+    writeFileSync(path, 'v3-by-b\n');
+    tracker.noteFileCapable('audit-inflight-b', 'cmd-1', 'completed');
+    await tracker.scanTurnEnd('audit-inflight-b', root);
+
+    // 两条轨都不认领：本回合窗口内的并发认领否决在候选链里就生效了。
+    expect((await tracker.list('audit-inflight-b', root)).map((e) => e.path)).not.toContain(path);
+    expect((await tracker.auditList('audit-inflight-b', root)).entries.map((e) => e.path)).not.toContain(path);
+  }, 30000);
+
+  it('T3 审计口径候选跨实例持久化恢复（persist/ensureLoaded 双侧闭环）', async () => {
+    const writer = new ChangeTracker();
+    const path = join(root, 'audit-persist.txt');
+    writeFileSync(path, 'v1\n');
+
+    await writer.onTurnStart('audit-persist-owner', root);
+    writeFileSync(path, 'v2-owner\n');
+    writer.noteEdit('audit-persist-owner', path, root);
+    await writer.scanTurnEnd('audit-persist-owner', root);
+
+    await writer.onTurnStart('audit-persist-builder', root);
+    writer.noteFileCapable('audit-persist-builder', 'cmd-1', 'in_progress');
+    writeFileSync(path, 'v3-builder\n');
+    writer.noteFileCapable('audit-persist-builder', 'cmd-1', 'completed');
+    await writer.scanTurnEnd('audit-persist-builder', root);
+
+    // 换实例（模拟应用重启：内存态全丢，只能从台账文件恢复）。
+    const reader = new ChangeTracker();
+    const audited = await reader.auditList('audit-persist-builder', root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+    expect(audited.widened).toBe(1);
+  }, 30000);
+
+  it('T4 归属被全盘否决的回合仍落审计记录（否则摘要只剩兜底空表）', async () => {
+    const tracker = new ChangeTracker();
+    const path = join(root, 'audit-only-turn.txt');
+    writeFileSync(path, 'v1\n');
+
+    await tracker.onTurnStart('audit-only-owner', root);
+    writeFileSync(path, 'v2-owner\n');
+    tracker.noteEdit('audit-only-owner', path, root);
+    await tracker.scanTurnEnd('audit-only-owner', root);
+
+    // Builder 本回合**只**写了被别会话持有的文件 → 保守口径 mine 为空，
+    // 旧实现的 `if (mine.length > 0)` 会让整个回合记录丢失，事后无从补。
+    await tracker.onTurnStart('audit-only-builder', root);
+    tracker.noteFileCapable('audit-only-builder', 'cmd-1', 'in_progress');
+    writeFileSync(path, 'v3-builder\n');
+    tracker.noteFileCapable('audit-only-builder', 'cmd-1', 'completed');
+    await tracker.scanTurnEnd('audit-only-builder', root);
+
+    // 审计口径仍有证据（跨重启也在，见 T3）；保守口径仍为空。
+    const audited = await tracker.auditList('audit-only-builder', root);
+    expect(audited.entries.map((e) => e.path)).toContain(path);
+    await expect(tracker.list('audit-only-builder', root)).resolves.toEqual([]);
+  }, 30000);
+
+  it('T5 auditList 打底行格式与 list 一致（含已接受的 ✓ 冻结统计）', async () => {
+    const tracker = new ChangeTracker();
+    const accepted = join(root, 'audit-accepted.txt');
+    writeFileSync(accepted, 'v1\n');
+
+    await tracker.onTurnStart('audit-fmt', root);
+    writeFileSync(accepted, 'v2\n');
+    tracker.noteEdit('audit-fmt', accepted, root);
+    await tracker.scanTurnEnd('audit-fmt', root);
+    await tracker.accept('audit-fmt', root, accepted);
+
+    const listed = await tracker.list('audit-fmt', root);
+    const audited = await tracker.auditList('audit-fmt', root);
+    // 打底保证逐项一致：accepted 的冻结统计与状态不被现态重算改写。
+    expect(audited.entries).toEqual(listed);
+    expect(audited.entries.find((e) => e.path === accepted)?.status).toBe('accepted');
+    expect(audited.widened).toBe(0);
+  }, 30000);
 });

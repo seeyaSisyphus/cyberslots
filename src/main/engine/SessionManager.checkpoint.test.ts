@@ -72,9 +72,15 @@ function stubAdapter(holder: { value: InFlightUsageSnapshot | null }): EngineAda
   return { snapshotInFlightUsage: () => holder.value, dispose: async () => {} } as unknown as EngineAdapter;
 }
 
-function injectSession(sm: SessionManager, id: string, engine: EngineId, adapter?: EngineAdapter): void {
+function injectSession(
+  sm: SessionManager,
+  id: string,
+  engine: EngineId,
+  adapter?: EngineAdapter,
+  metaPatch?: Partial<SessionMeta>,
+): void {
   (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, {
-    meta: metaOf(id, engine),
+    meta: { ...metaOf(id, engine), ...metaPatch },
     adapter: adapter ?? null,
     // 直灌钩子不经 noteAdapterUse，取当前时刻防 fake timers 下被误判闲置挂起。
     adapterLastUsedAt: Date.now(),
@@ -147,6 +153,52 @@ describe('SessionManager 在途兜底记账', () => {
     const rows = checkpointRows(sm, 's1');
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ turnId: 3, input: 55, output: 66, calls: 2 });
+  });
+
+  it('★ claude 台账行带 usageRepaired 标（写路径闭合，P0 同病）', async () => {
+    // 修复后 claude 的 `turn.ended.usage` 已是**逐回合增量**（ClaudeAdapter 逐帧
+    // diffCumulative）→ 台账行必须自证，否则读侧 `repairLedgerRows` 会当累计快照
+    // 再差一遍并固化（合成序列实测 −42.9%）。非 claude 不打标（误标会掩盖真问题）。
+    const sm = makeSM();
+    const holder: { value: InFlightUsageSnapshot | null } = { value: null };
+    injectSession(sm, 's1', 'claude', stubAdapter(holder));
+    track(sm, 's1', { type: 'turn.started', turnId: 4 });
+    track(sm, 's1', {
+      type: 'turn.ended',
+      turnId: 4,
+      stopReason: 'error',
+      usage: { inputTokens: 120_000, outputTokens: 3_000, apiCalls: 5, byModel: [{ model: 'a', inputTokens: 120_000, outputTokens: 3_000, calls: 5 }] },
+    });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')[0]).toMatchObject({ turnId: 4, usageRepaired: true });
+
+    // 非 claude：不打标
+    injectSession(sm, 's2', 'codex', stubAdapter(holder));
+    track(sm, 's2', { type: 'turn.started', turnId: 5 });
+    track(sm, 's2', {
+      type: 'turn.ended',
+      turnId: 5,
+      stopReason: 'error',
+      usage: { inputTokens: 120_000, outputTokens: 3_000, apiCalls: 5, byModel: [{ model: 'a', inputTokens: 120_000, outputTokens: 3_000, calls: 5 }] },
+    });
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's2')[0]!.usageRepaired).toBeUndefined();
+  });
+
+  it('★ 内容身份闸：同一批调用的副本跨来源只计一次（del→del 类双计）', async () => {
+    // 实测归属：fork 把父会话 turn_end 连 createdAt 一起复制 → 同一行的副本散落
+    // 在「存活会话自有行 / 已删会话沉淀 / 回退台账 / 检查点台账」之间，而全局
+    // 去重键是 `${sessionId}:turn:${turnId}`（副本换会话 id 就认不出）。修复前
+    // 实测 14.4e9 token 双计（`del → del` 一类）。
+    const sm = makeSM();
+    const now = Date.now();
+    const row = { ts: now, turnId: 7, input: 1_000_000, output: 20_000, cached: 0, model: 'deepseek-chat', engine: 'codex' as const, questions: 0 };
+    // 两条**已删会话**台账条目持有同一行的副本
+    const led = sm as unknown as { usageLedger: { append: (s: string, e: string, r: unknown[], o?: { merge?: boolean }) => Promise<void> } };
+    await led.usageLedger.append('gone-a', 'codex', [row]);
+    await led.usageLedger.append('gone-b', 'codex', [row]);
+    const st = await sm.usageStats({ startTs: now - 3_600_000, endTs: now + 3_600_000 });
+    expect(st.totals.inputTokens).toBe(1_000_000); // 只计一次
   });
 
   it('approx 估算视同无数据：不入账且不覆盖既有检查点行', async () => {
@@ -365,7 +417,8 @@ describe('SessionManager 在途兜底记账', () => {
     // 费用 = 消息行 + 检查点行（模型名归一后命中 deepseek-v4-pro）+ 回退行；
     // 同号残行（calls 99）不双计。
     expect(cost.costUsd).toBeCloseTo(cpCost + rbCost + liveCost, 12);
-    expect(cost.byModel.find((m) => m.model === 'deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
+    // 明细行名忠实于引擎上报（`gateway/` 供应商前缀保留）—— 归一裸名只用于查费率。
+    expect(cost.byModel.find((m) => m.model === 'gateway/deepseek-v4-pro')?.costUsd).toBeCloseTo(cpCost, 12);
     // ledger 合计只含台账行（检查点 4 次 + 回退 2 次），不含消息文件行与残行。
     expect(cost.ledger).toEqual({ calls: 6, input: 1500, output: 440, cached: 850 });
     expect(cost.costPartial).toBe(false);
@@ -611,7 +664,7 @@ describe('SessionManager 按模型分账归集', () => {
     expect(sub.pricing?.model).toBe(entryPro.model);
   });
 
-  it('★ 同模型的大小写变体（实测 `k3-256k[1m]` / `k3-256k[1M]`）读时归一合成一行，请求数不丢', () => {
+  it('★ 同模型的大小写变体（实测 `k3-256k[1m]` / `k3-256k[1M]`）合成一行，展示名取首见原样名', () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'claude');
     writeTurn(sm, 's1', {
@@ -624,10 +677,89 @@ describe('SessionManager 按模型分账归集', () => {
       ],
     });
     const stats = statsOf(sm);
-    const k3 = stats.byModel.filter((m) => m.model.startsWith('k3-256k'));
+    const k3 = stats.byModel.filter((m) => m.model.toLowerCase().startsWith('k3-256k'));
+    // 仅大小写不同 = 同一模型 → 合一行；**展示名保持引擎上报原样**（用户裁决：
+    // 不剥离供应商/变体标记，首见者的大小写即该行展示名）。
     expect(k3).toHaveLength(1);
-    expect(k3[0]).toMatchObject({ model: 'k3-256k', requests: 5, inputTokens: 77967, outputTokens: 697, cachedTokens: 58368 });
+    expect(k3[0]).toMatchObject({ model: 'k3-256k[1m]', requests: 5, inputTokens: 77967, outputTokens: 697, cachedTokens: 58368 });
     expect(stats.totals.inputTokens).toBe(77967);
+  });
+
+  it('★ 供应商前缀**不剥离**：`wb:global:deepseek-v4.1-flash[1M]` 与裸名各占一行，且都显示出来', () => {
+    // 2026-09-25 用户报障 + 裁决：面板里 2.66 亿 token 中有 2.17 亿的
+    // `wb:global:deepseek-v4.1-flash` 整段不见。**两条**要求：
+    //   ① 未命中费率的模型也必须出行（旧 `costUsd > 0` 过滤让它连行都没有）；
+    //   ② 显示名忠实于引擎上报（不剥离 `wb:global:` 供应商分段）—— 只有查费率
+    //      时才用归一裸名。
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    writeTurn(sm, 's1', {
+      inputTokens: 1200,
+      outputTokens: 130,
+      apiCalls: 5,
+      byModel: [
+        { model: 'wb:global:deepseek-v4.1-flash[1M]', inputTokens: 900, outputTokens: 30, calls: 2 },
+        { model: 'deepseek-v4.1-flash', inputTokens: 300, outputTokens: 100, calls: 3 },
+      ],
+    });
+    const stats = statsOf(sm);
+    const rows = stats.byModel.filter((m) => m.model.includes('deepseek-v4.1-flash'));
+    // 两种写法是**不同展示名**（供应商分段保留）→ 两行；各自按归一裸名命中费率。
+    expect(rows).toHaveLength(2);
+    expect(rows.map((m) => m.model).sort()).toEqual(['deepseek-v4.1-flash', 'wb:global:deepseek-v4.1-flash[1M]']);
+    expect(rows.every((m) => m.costUsd > 0)).toBe(true); // 两者都命中费率（修复前整行消失）
+    expect(rows.reduce((a, m) => a + m.inputTokens, 0)).toBe(1200);
+
+    // 用户可见面：会话费用面板两行都在，名字忠实。
+    const cost = sm.sessionUsageCost('s1');
+    expect(cost.byModel.map((m) => m.model).sort()).toEqual(['deepseek-v4.1-flash', 'wb:global:deepseek-v4.1-flash[1M]']);
+    expect(cost.byModel.reduce((a, m) => a + m.input, 0)).toBe(1200);
+    expect(cost.byModel.every((m) => m.costUsd > 0)).toBe(true);
+  });
+
+  it('★ 无费率的模型照常出行（费用 0），不再被 `costUsd > 0` 滤掉', () => {
+    // 用户裁决：「就算没有费率，只要使用了该模型就显示出来」。费用是否为下限
+    // 由面板 costPartial 提示承担，不靠隐藏行。
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    writeTurn(sm, 's1', {
+      inputTokens: 500,
+      outputTokens: 50,
+      apiCalls: 2,
+      byModel: [
+        { model: 'some-unpriced-stealth-model', inputTokens: 400, outputTokens: 40, calls: 1 },
+        { model: 'deepseek-chat', inputTokens: 100, outputTokens: 10, calls: 1 },
+      ],
+    });
+    const cost = sm.sessionUsageCost('s1');
+    // 无费率的那行必须出现，费用为 0，token 照计。
+    const unpriced = cost.byModel.find((m) => m.model === 'some-unpriced-stealth-model');
+    expect(unpriced).toBeDefined();
+    expect(unpriced!.costUsd).toBe(0);
+    expect(unpriced!.input).toBe(400);
+    // 费用为下限 → 面板须标 costPartial（提示用户，而不是静默吞掉这行）。
+    expect(cost.costPartial).toBe(true);
+    // 全局统计同口径：也在列表里。
+    const stats = statsOf(sm);
+    expect(stats.byModel.map((m) => m.model)).toContain('some-unpriced-stealth-model');
+    expect(stats.totals.costPartial).toBe(true);
+  });
+
+  it('冒号供应商分段**不参与展示剥离**：`deepseek:deepseek-flash` 原样显示，费率按裸名命中', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'opencode');
+    writeTurn(sm, 's1', {
+      inputTokens: 100,
+      outputTokens: 10,
+      apiCalls: 2,
+      byModel: [
+        { model: 'qwen3.8-27b:free', inputTokens: 60, outputTokens: 6, calls: 1 },
+        { model: 'deepseek:deepseek-flash', inputTokens: 40, outputTokens: 4, calls: 1 },
+      ],
+    });
+    const names = statsOf(sm).byModel.map((m) => m.model).sort();
+    // 展示名原样（含供应商分段与 `:free` 变体后缀）—— 归一仅用于查费率。
+    expect(names).toEqual(['deepseek:deepseek-flash', 'qwen3.8-27b:free']);
   });
 
   it('会话费用面板：byModel 逐模型拆行，合计 = 各段之和（子代理模型按自己的价）', () => {
@@ -818,5 +950,170 @@ describe('SessionManager 分账修复回归（评审 M1/M2/S1）', () => {
     expect(stats.totals.requests).toBe(3);
     // 按模型请求数之和 ≡ 总请求数（token 残差为 0，此前这段调用会永远漏在按模型表外）
     expect(stats.byModel.reduce((a, m) => a + m.requests, 0)).toBe(3);
+  });
+});
+
+describe('fork/换引擎继承行不计入统计（用户裁决 2026-09-24）', () => {
+  /** 造一个 fork 场景：父会话的 3 个回合被原样复制进子会话消息文件，
+   *  子会话另有 1 个自有回合（新进程计数，值独立）。 */
+  function setupFork(sm: SessionManager): void {
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    // 用「当前时刻附近」的时间戳：usageStats 带 [now−1h, now+1h] 窗口，
+    // 且会话 mtime 时间短路也会把过老的会话整个跳过。
+    const now = Date.now();
+    const parentCreated = now - 600_000;
+    const childCreated = now - 300_000; // 父跑完 5 分钟后 fork
+    // 模型名必须是**字面量且命中费率表**的：`ownUsageCost` 的 byModel 只保留
+    // costUsd > 0 的桶，而未命中费率的段 costUsd = 0 → 整桶被滤掉、sumIn 恒 0。
+    // 刻意不写 claude 别名（sonnet/opus/…）：`normalizeModelName` 会把别名解析成
+    // 本机 `~/.claude/settings.json` 里配置的实际模型（网关映射），费率表里多半
+    // 没有那一项 —— 用例就会随开发机的映射漂移而红（实测如此）。
+    const model = 'claude-sonnet-4.5';
+    const inherited = [
+      { kind: 'user', id: 'pq1', turnId: 1, text: 'a', createdAt: parentCreated + 1_000 },
+      { kind: 'turn_end', id: 'pt1', turnId: 1, stopReason: 'end_turn', createdAt: parentCreated + 60_000, usage: { inputTokens: 5_000_000, outputTokens: 50_000, apiCalls: 70 }, engine: 'claude', modelId: model },
+      { kind: 'turn_end', id: 'pt2', turnId: 2, stopReason: 'end_turn', createdAt: parentCreated + 120_000, usage: { inputTokens: 6_000_000, outputTokens: 60_000, apiCalls: 40 }, engine: 'claude', modelId: model },
+    ];
+    writeFileSync(join(msgDir, 'parent.json'), JSON.stringify(inherited), 'utf8');
+    writeFileSync(
+      join(msgDir, 'child.json'),
+      JSON.stringify([
+        ...inherited, // fork 原样复制的历史（连 id 一起）
+        { kind: 'user', id: 'cq1', turnId: 3, text: 'b', createdAt: childCreated + 1_000 },
+        { kind: 'turn_end', id: 'ct1', turnId: 3, stopReason: 'end_turn', createdAt: childCreated + 30_000, usage: { inputTokens: 300_388, outputTokens: 9_505, apiCalls: 1 }, engine: 'claude', modelId: model },
+      ]),
+      'utf8',
+    );
+    // meta.createdAt 是判据来源：父=parentCreated，子=childCreated。
+    injectSession(sm, 'parent', 'claude');
+    injectSession(sm, 'child', 'claude');
+    const sessions = (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions;
+    sessions.get('parent')!.meta.createdAt = parentCreated;
+    sessions.get('child')!.meta.createdAt = childCreated;
+  }
+
+  it('★ 全局统计：同一批 API 调用只计一次（子会话的继承行被剔除）', () => {
+    const sm = makeSM();
+    setupFork(sm);
+    const stats = statsOf(sm);
+    // 父 5M+6M + 子自有 0.3M = 11.3M（若继承行被计两次会是 17.3M）
+    expect(stats.totals.inputTokens).toBe(5_000_000 + 6_000_000 + 300_388);
+    expect(stats.totals.requests).toBe(70 + 40 + 1);
+    // 按模型表同口径（防「总量对了、分账虚高」）
+    const byModelTotal = stats.byModel.reduce((a, r) => a + r.inputTokens, 0);
+    expect(byModelTotal).toBe(stats.totals.inputTokens);
+  });
+
+  it('★ 子会话自身面板同口径：只显示自己的消耗，不含继承历史', () => {
+    const sm = makeSM();
+    setupFork(sm);
+    // 消息行经 byModel 投影（ledger 字段只含台账兜底行，此处无台账）。
+    const sumIn = (c: { byModel: Array<{ input: number }> }): number => c.byModel.reduce((a, m) => a + m.input, 0);
+    const cost = sm.sessionUsageCost('child');
+    expect(sumIn(cost)).toBe(300_388); // 只算子会话自己的回合
+    expect(cost.ledger).toEqual({ calls: 0, input: 0, output: 0, cached: 0 });
+    // 父会话不受影响：仍是它自己的两个回合
+    const parent = sm.sessionUsageCost('parent');
+    expect(sumIn(parent)).toBe(11_000_000);
+  });
+
+  it('缺省 createdAt（老数据）退回旧口径：不剔除任何行', () => {
+    const sm = makeSM();
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const ts = Date.now();
+    writeFileSync(
+      join(msgDir, 'old.json'),
+      JSON.stringify([
+        { kind: 'turn_end', id: 'o1', turnId: 1, stopReason: 'end_turn', createdAt: ts, usage: { inputTokens: 1_234, outputTokens: 5 }, engine: 'claude', modelId: 'sonnet' },
+      ]),
+      'utf8',
+    );
+    injectSession(sm, 'old', 'claude');
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('old')!.meta.createdAt = undefined as unknown as number;
+    expect(statsOf(sm).totals.inputTokens).toBe(1_234);
+  });
+});
+
+describe('★ 删除路径的继承行过滤（审核发现：静默失效）', () => {
+  it('★ 删除沉淀不带入继承行（会话已从 sessions 摘除，判据须走显式传参）', async () => {
+    // 缺陷形态：delete() 先 `this.sessions.delete(sessionId)`，随后 usageRows 回读
+    // `sessions.get(...)?.meta.createdAt` 恒 undefined → isInheritedTurnEnd 对每行
+    // 都 false → fork 子的继承行沉淀进全局台账，而 usageStats 按
+    // `${sessionId}:turn:${turnId}` 去重，识别不出同一批调用已在原会话计过。
+    // 实测真实 userData：46 条目 / 770 行 / 5.37e9 token 与存活会话逐指纹重复。
+    const sm = makeSM();
+    const holder: { value: InFlightUsageSnapshot | null } = { value: null };
+    const createdAt = Date.now();
+    injectSession(sm, 'fork1', 'codex', stubAdapter(holder), { createdAt });
+    const legacyRow = (turnId: number, input: number, ts: number) => ({
+      kind: 'turn_end' as const,
+      id: `m${turnId}`,
+      turnId,
+      stopReason: 'end_turn',
+      engine: 'codex' as const,
+      usage: { inputTokens: input, outputTokens: 10, apiCalls: 1 },
+      createdAt: ts,
+    });
+    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork1', [
+      legacyRow(1, 500_000, createdAt - 60_000), // 继承行（早于本会话创建）
+      legacyRow(2, 700_000, createdAt + 60_000), // 自有行
+    ]);
+    const rows = (
+      sm as unknown as {
+        usageRows: (id: string, model?: string, engine?: string, createdAt?: number) => Array<{ turnId: number; input: number }>;
+      }
+    ).usageRows('fork1', 'deepseek-chat', 'codex', createdAt);
+    expect(rows.map((r) => r.turnId)).toEqual([2]); // 继承行被剔除
+  });
+
+  it('会话存活时缺省走 meta 回读（判据同样生效）', () => {
+    const sm = makeSM();
+    const holder: { value: InFlightUsageSnapshot | null } = { value: null };
+    const createdAt = Date.now();
+    injectSession(sm, 'fork2', 'codex', stubAdapter(holder), { createdAt });
+    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork2', [
+      { kind: 'turn_end', id: 'm1', turnId: 1, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 500_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt - 60_000 },
+      { kind: 'turn_end', id: 'm2', turnId: 2, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 700_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt + 60_000 },
+    ]);
+    const rows = (
+      sm as unknown as { usageRows: (id: string, model?: string, engine?: string) => Array<{ turnId: number }> }
+    ).usageRows('fork2', 'deepseek-chat', 'codex');
+    expect(rows.map((r) => r.turnId)).toEqual([2]);
+  });
+
+  it('★ 真实 delete() 沉淀不带继承行（判据走显式传参，非回读 sessions）', async () => {
+    // 端到端：走真实 delete() → usageLedger 沉淀。修复前该路径回读 sessions
+    // （已摘除）→ createdAt 恒 undefined → 继承行原样沉淀进全局台账。
+    const sm = makeSM();
+    const holder: { value: InFlightUsageSnapshot | null } = { value: null };
+    const createdAt = Date.now();
+    injectSession(sm, 'fork4', 'codex', stubAdapter(holder), { createdAt });
+    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork4', [
+      { kind: 'turn_end', id: 'm1', turnId: 1, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 500_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt - 60_000 },
+      { kind: 'turn_end', id: 'm2', turnId: 2, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 700_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt + 60_000 },
+    ]);
+    await sm.delete('fork4');
+    const led = (sm as unknown as { usageLedger: { entries(): Array<{ sessionId: string; rows: Array<{ turnId: number }> }> } }).usageLedger;
+    const rows = led.entries().find((e) => e.sessionId === 'fork4')?.rows ?? [];
+    expect(rows.map((r) => r.turnId)).toEqual([2]); // 只沉淀自有回合
+  });
+
+  it('会话已从 sessions 摘除且未显式传参 → 判据失效（删除路径必须显式传，否则静默不剔除）', () => {
+    const sm = makeSM();
+    const holder: { value: InFlightUsageSnapshot | null } = { value: null };
+    const createdAt = Date.now();
+    injectSession(sm, 'fork3', 'codex', stubAdapter(holder), { createdAt });
+    (sm as unknown as { messageStore: { replaceAll: (id: string, m: unknown[]) => void } }).messageStore.replaceAll('fork3', [
+      { kind: 'turn_end', id: 'm1', turnId: 1, stopReason: 'end_turn', engine: 'codex', usage: { inputTokens: 500_000, outputTokens: 10, apiCalls: 1 }, createdAt: createdAt - 60_000 },
+    ]);
+    // 复刻 delete() 的时序：先从 sessions 摘除
+    (sm as unknown as { sessions: Map<string, unknown> }).sessions.delete('fork3');
+    const rows = (
+      sm as unknown as { usageRows: (id: string, model?: string, engine?: string) => Array<{ turnId: number }> }
+    ).usageRows('fork3', 'deepseek-chat', 'codex');
+    // 继承行**未**被剔除 —— 这正是删除路径必须显式传 createdAt 的原因
+    expect(rows.map((r) => r.turnId)).toEqual([1]);
   });
 });

@@ -19,6 +19,7 @@ import {
   breakdownOf,
   bucketsToBreakdown,
   diffBreakdown,
+  diffCumulative,
   estimateApiCalls,
   estimateTokens,
   isZeroBreakdown,
@@ -477,5 +478,130 @@ describe('turnUsage 分账评审修复（S4/S5）', () => {
     acc.hold(breakdownOf(50, 0, 5), { calls: 2, model: 'm-a' });
     const snap = acc.snapshot()!;
     expect(snap.byModel?.filter((s) => s.model === 'm-a')).toHaveLength(1);
+  });
+});
+
+/**
+ * `diffCumulative` —— 会话累计型口径 → 逐回合增量（claude `result.modelUsage` 实测
+ * 为进程累计：同一进程内帧2 = 帧1 + 自身，见 `ClaudeAdapter.handleResult` 注释）。
+ */
+describe('diffCumulative（累计口径差分）', () => {
+  it('首帧（无上一帧）整份计入 —— 该模型累计从进程起跑归零', () => {
+    expect(diffCumulative(undefined, breakdownOf(19_136, 0, 92))).toEqual({ inputTokens: 19_136, cachedInputTokens: 0, outputTokens: 92 });
+  });
+
+  it('★ 逐帧差分：帧2 只留自身增量（累计值相减）', () => {
+    // 实测：帧1 in:19136 out:92 → 帧2 in:19332 out:95（帧2 自身 196/3）
+    expect(diffCumulative(breakdownOf(19_136, 0, 92), breakdownOf(19_332, 0, 95))).toEqual({
+      inputTokens: 196,
+      cachedInputTokens: 0,
+      outputTokens: 3,
+    });
+  });
+
+  it('缓存桶同样差分，且不参与「重置」判定（它是 input 的子集，会自然波动）', () => {
+    // 缓存从 19_072 涨到 19_300、input/output 都在涨 ⇒ 正常增量，不判重置
+    const d = diffCumulative(breakdownOf(19_000, 18_000, 50), breakdownOf(19_500, 19_300, 60));
+    expect(d).toEqual({ inputTokens: 500, cachedInputTokens: 1_300, outputTokens: 10 });
+  });
+
+  it('★ 计数器回退（input 与 output 同时变小）= 进程内重置 → 整份计入，不夹成 0', () => {
+    // 若按普通差分会被夹成 0（少计整段）；重置语义下必须整份入账
+    expect(diffCumulative(breakdownOf(500_000, 0, 2_000), breakdownOf(1_200, 0, 30))).toEqual({
+      inputTokens: 1_200,
+      cachedInputTokens: 0,
+      outputTokens: 30,
+    });
+  });
+
+  it('单桶回退（乱序/重放）仍走普通差分 —— 不误判成重置', () => {
+    // output 回退但 input 前进：属噪声，按下限 0 收敛
+    const d = diffCumulative(breakdownOf(19_000, 0, 92), breakdownOf(19_500, 0, 40));
+    expect(d).toEqual({ inputTokens: 500, cachedInputTokens: 0, outputTokens: 0 });
+  });
+});
+
+describe('turnUsage 在途槽（回合中途被杀的账源）', () => {
+  it('★ acc 与在途槽相加：累计帧汇报过的部分 + 之后新到的帧（不重不漏）', () => {
+    // 场景：回合跑了一半（acc 已有 result 汇报的 100/20），之后又发生一次调用
+    // （帧流在途槽 50/5）。中途被杀时快照必须给出 150/25 —— 修复前只有 acc 的
+    // 100/20（若 acc 尚未有值则整笔 0），该回合消耗丢失。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 20), { calls: 1, model: 'm1' });
+    acc.addInFlight(breakdownOf(50, 0, 5), { calls: 1, model: 'm2' });
+    const snap = acc.snapshot()!;
+    expect(snap.inputTokens).toBe(150);
+    expect(snap.outputTokens).toBe(25);
+    expect(snap.apiCalls).toBe(2);
+    expect(snap.byModel?.map((s) => s.model).sort()).toEqual(['m1', 'm2']);
+  });
+
+  it('★ 累计帧到达 → clearInFlight：同一批调用不被算两遍', () => {
+    // 帧流先到（在途 150/25），随后 result 累计帧汇报同量（acc 150/25）并清在途槽。
+    // 快照必须仍是 150/25 —— 不清就是 300/50 的双计。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addInFlight(breakdownOf(150, 0, 25), { calls: 2 });
+    acc.add(breakdownOf(150, 0, 25), { calls: 2 });
+    acc.clearInFlight();
+    const snap = acc.snapshot()!;
+    expect(snap.inputTokens).toBe(150);
+    expect(snap.outputTokens).toBe(25);
+    expect(snap.apiCalls).toBe(2);
+  });
+
+  it('★ 结算行不含在途槽：finish() 的口径恒为引擎汇报值', () => {
+    // 在途槽是帧流视角，结算行是引擎汇报口径 —— 掺进去就是双计（契约见 addInFlight）。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.add(breakdownOf(100, 0, 20), { calls: 1 });
+    acc.addInFlight(breakdownOf(999, 0, 999), { calls: 9 });
+    const row = acc.finish()!;
+    expect(row.inputTokens).toBe(100);
+    expect(row.outputTokens).toBe(20);
+    expect(row.apiCalls).toBe(1);
+  });
+
+  it('★ 在途槽是快照的独立账源：acc 为空时快照不再返回 null', () => {
+    // 这正是修复的靶心 —— 修复前 result 未到 → acc 空 → snapshot() === null →
+    // SessionManager 检查点扫描 `if (!snap …) continue` 直接跳过，整笔丢失。
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addInFlight(breakdownOf(70, 10, 15), { calls: 3, model: 'm1' });
+    const snap = acc.snapshot();
+    expect(snap).not.toBeNull();
+    expect(snap!.inputTokens).toBe(70);
+    expect(snap!.cachedInputTokens).toBe(10);
+    expect(snap!.outputTokens).toBe(15);
+    expect(snap!.apiCalls).toBe(3);
+  });
+
+  it('在途槽分账：段之和 ≡ 总量（Σ段 恒等式不因新槽破坏）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addInFlight(breakdownOf(40, 0, 4), { calls: 1, model: 'a' });
+    acc.addInFlight(breakdownOf(60, 0, 6), { calls: 1, model: 'b' });
+    const snap = acc.snapshot()!;
+    const segSum = (snap.byModel ?? []).reduce((a, s) => a + s.inputTokens, 0);
+    expect(segSum).toBe(snap.inputTokens);
+    expect(segSum).toBe(100);
+  });
+
+  it('reset 清空在途槽（跨回合不残留）', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addInFlight(breakdownOf(500, 0, 50), { calls: 1 });
+    acc.reset();
+    expect(acc.snapshot()).toBeNull();
+  });
+
+  it('clearInFlight 幂等：重复调用无副作用', () => {
+    const acc = new TurnUsageAccumulator();
+    acc.reset();
+    acc.addInFlight(breakdownOf(10, 0, 1), { calls: 1 });
+    acc.clearInFlight();
+    acc.clearInFlight();
+    expect(acc.snapshot()).toBeNull();
   });
 });

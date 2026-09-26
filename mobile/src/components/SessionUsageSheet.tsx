@@ -16,6 +16,7 @@ import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
 import { fmtCost, fmtDurationUsage, fmtShort } from '@shared/format';
+import { isInheritedTurnEnd } from '@shared/usageSummary';
 import { useT, useI18nStore } from '../i18n';
 
 // -------------------------------------------------------------- 消息汇总计算
@@ -119,11 +120,18 @@ export function SessionUsageSheet({
   onClose,
   sessionId,
   messages,
+  sessionCreatedAt,
 }: {
   open: boolean;
   onClose: () => void;
   sessionId: string;
   messages: RemoteMessage[];
+  /** 本会话创建时刻（继承行判据）。**必须由调用方传入**：归档会话只存在于
+   *  `archivedSessions`（`session.list` 经 `isRemoteVisible` 滤掉了归档），
+   *  在抽屉内只查 `sessions` 会拿到 undefined → 判据静默失效、继承行被重复计入
+   *  （实测归档 fork `c4795b8a` 673,948,340 vs 自有 25,610,803，26×）。
+   *  调用方（SessionPage）已按 archivedView 解析出正确的会话对象。 */
+  sessionCreatedAt?: number;
 }): JSX.Element | null {
   const t = useT();
   const lang = useI18nStore((s) => s.locale);
@@ -151,7 +159,14 @@ export function SessionUsageSheet({
       });
   }, [open, sessionId]);
 
-  const summary = useMemo(() => summarizeMessages(messages), [messages]);
+  // 继承行（fork/换引擎复制来的历史 turn_end）不计入：消耗归属原会话，
+  // 本会话再计一次即重复（用户裁决 2026-09-24）。判据走**共享真源**
+  // `isInheritedTurnEnd`（桌面顶栏 SessionUsageChip 与主进程 SessionManager
+  // 同源）—— 手写判据一旦演进必然漂移。
+  const summary = useMemo(
+    () => summarizeMessages(messages.filter((m) => !isInheritedTurnEnd(m, sessionCreatedAt))),
+    [messages, sessionCreatedAt],
+  );
 
   // 并入主进程返回的台账兜底（如果有中断/回退回合）与赛马归并（本对话作为
   // 宿主的全部角色会话消耗，与桌面顶栏 chip 同口径）
@@ -375,7 +390,9 @@ export function SessionUsageSheet({
                             {bm.model}
                           </span>
                           <span className="font-mono text-[12px] font-semibold text-accent tabular-nums">
-                            {fmtCost(bm.costUsd, currency, cnyRate)}
+                            {/* 未匹配费率的模型显示「—」而非 `¥0`：后者会被读成免费，
+                                而事实是价目未知（卡片下方有 costPartial 汇总说明）。 */}
+                            {bm.unpriced ? '—' : fmtCost(bm.costUsd, currency, cnyRate)}
                           </span>
                         </div>
                         <div className="mt-1.5 flex items-center justify-between text-[10.5px] font-mono text-ink-faint tabular-nums">

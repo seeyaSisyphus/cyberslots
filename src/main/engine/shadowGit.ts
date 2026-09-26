@@ -22,7 +22,7 @@ import { join, parse, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { app } from 'electron';
 
-import type { ShadowGitSettings } from '@shared/types';
+import type { ShadowGitSettings, ShadowRefusal } from '@shared/types';
 import { log } from '../log/logger';
 import { dirSize } from '../fs/dirSize';
 
@@ -31,15 +31,6 @@ const execFileAsync = promisify(execFile);
 type GitResult = { code: number; stdout: string; stderr: string };
 
 export type FileStatus = 'modified' | 'added' | 'deleted';
-
-/** 影子 git 拒用原因：drive-root = cwd 是盘根；too-large = 工作树超阈值
- *  （或扫描超时保守拒）；repo-too-large = 影子仓库自身超上限。 */
-export interface ShadowRefusal {
-  reason: 'drive-root' | 'too-large' | 'repo-too-large';
-  /** 判拒时观测到的规模（drive-root 无）。 */
-  files?: number;
-  bytes?: number;
-}
 
 /** 影子仓库忽略：用户真实 .git 与常见重目录，避免首次 add 卷入海量文件。 */
 const SHADOW_EXCLUDE = ['.git/', 'node_modules/', '.venv/', 'venv/', 'dist/', 'out/', 'build/', 'target/', '.next/'];
@@ -342,14 +333,30 @@ export class ShadowGit {
     });
   }
 
-  /** 自快照以来的全部变更（相对路径 → 增删/类型）。 */
-  async diffStat(root: string, hash: string): Promise<Map<string, { adds: number; dels: number; status: FileStatus }>> {
+  /** 自快照以来的全部变更（相对路径 → 增删/类型）。
+   *  paths 给定时只刷新/比对这些路径（posix、相对 root）—— 调用方 ChangeTracker.list
+   *  只关心本会话碰过的那几个文件，而整树口径的代价随根规模线性上涨：实测
+   *  C:/Users/user/.omp（影子 index 1.39 万文件、影子库 674MB）单次冷缓存
+   *  `add -A` + 两次全树 diff ≈ 15s，而该会话 touched 的常见规模是个位数文件。
+   *  paths 省略/为空 = 整树口径（原语义；供需要「发现变更」的 undoPreview 等调用方）。 */
+  async diffStat(
+    root: string,
+    hash: string,
+    paths?: readonly string[],
+  ): Promise<Map<string, { adds: number; dels: number; status: FileStatus }>> {
     return this.lock(root, async () => {
       const out = new Map<string, { adds: number; dels: number; status: FileStatus }>();
       const gitdir = await this.ensure(root);
       if (!gitdir) return out;
-      await this.git(gitdir, root, ['add', '-A']); // 刷新 index=工作树，纳入新建/删除
-      const nam = await this.git(gitdir, root, ['diff', '--cached', '--name-status', '--no-renames', hash, '--', '.']);
+      // 路径限定时 add 也带同一 pathspec：`-A` 语义下未跟踪的新建文件照常入 index，
+      // 但不必为与本次查询无关的文件做整树 stat/哈希（那正是慢的来源）。索引因此
+      // 只在这几个路径上保持新鲜 —— 需要全量的调用方各自跑一次整树 add（snapshot/
+      // 不带 paths 的 diffStat），口径不变。
+      const scoped = !!paths && paths.length > 0;
+      const spec = scoped ? [...paths] : ['.'];
+      if (scoped) await this.git(gitdir, root, ['add', '-A', '--', ...spec]);
+      else await this.git(gitdir, root, ['add', '-A']); // 刷新 index=工作树，纳入新建/删除
+      const nam = await this.git(gitdir, root, ['diff', '--cached', '--name-status', '--no-renames', hash, '--', ...spec]);
       const status = new Map<string, FileStatus>();
       if (nam.code === 0) {
         for (const line of nam.stdout.split('\n')) {
@@ -374,10 +381,10 @@ export class ShadowGit {
         '--ignore-cr-at-eol',
         hash,
         '--',
-        '.',
+        ...spec,
       ]);
       if (num.code !== 0 && /unknown option|unrecogni[sz]ed option|usage:/i.test(num.stderr)) {
-        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', '.']);
+        num = await this.git(gitdir, root, ['diff', '--cached', '--numstat', '--no-renames', hash, '--', ...spec]);
       }
       for (const line of num.stdout.split('\n')) {
         const t = line.trim();

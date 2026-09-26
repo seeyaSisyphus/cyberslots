@@ -40,8 +40,17 @@ export interface UsageRow {
   cached: number;
   /** 请求上下文长度（tokens；用于按上下文分档计费）。缺省 = 引擎未上报。 */
   contextUsed?: number;
-  /** 模型名（turn_end 快照 modelId，回退会话 meta.modelId；空 = 引擎默认）。 */
+  /** 模型名（turn_end 快照 modelId，回退会话 meta.modelId；空 = 引擎默认）。
+   *  **计费键**：读时经 `normalizeModelName` 归一（去 provider 前缀/剥变体后缀/
+   *  解析 claude 别名）后查费率表 —— 展示请用 `display`，勿用本字段。 */
   model: string;
+  /** 忠实显示名（引擎上报的原样模型名：`wb:global:deepseek-v4.1-flash[1M]` 这类
+   *  带供应商分段与窗口标记的形态，与模型选择器所见一致）。**仅用于展示**：
+   *  按模型聚合行以它为桶键（用户裁决「用了哪个模型就显示哪个名字」），费率
+   *  一律按 `model` 查。缺省 = 旧数据/台账未记，展示时回落 `model`。
+   *  刻意不参与 `usageRowKey` 与内容指纹 —— 二者是身份/去重键，加展示字段会让
+   *  同一行的历史副本认不出来（双计）。 */
+  display?: string;
   /** 回合真实发生的引擎快照（turn_end 快照 engine，回退会话 meta.engine）。
    *  支持会话切引擎/分叉后跨引擎用量精准归属；旧数据缺省由条目级 engine 兜底。 */
   engine?: LedgerEngineId;
@@ -52,6 +61,11 @@ export interface UsageRow {
   /** 是否计 1 次提问：1 = 有用户提问；0 = 引擎自发/自动续跑且无用户提问；
    *  缺省 = 旧台账无此字段，usageStats 读取时按 1 兜底以保持历史口径。 */
   questions?: number;
+  /** 该行的 token 值已过**累计口径修复**（claude 的 `turn_end.usage.byModel`
+   *  曾按进程累计快照落盘，见 `main/engine/claude/cumulativeUsageRepair`）。
+   *  读侧据此跳过二次差分：修复后的值是逐回合增量，与其它增量行无法从数值上
+   *  区分，重放会把它当累计再差一次。缺省 = 旧数据（累计口径，需差分）。 */
+  usageRepaired?: true;
   /** **按模型分账**（多模型回合才有：子代理 / 次级模型同回合并发调用）。
    *  各段之和 ≡ 行总量；`model` 为引擎自报原始名（读时随 `model` 一同归一合桶）。
    *  缺省 = 单模型回合或旧数据 —— 整行归 `model`（历史口径零变化）。 */
@@ -70,6 +84,32 @@ function usageRowKey(r: UsageRow): string {
   if (r.turnId !== undefined) return `turn:${r.turnId}`;
   if (r.questionId) return `question:${r.questionId}`;
   return `legacy:${r.ts}|${r.model}|${r.calls}|${r.input}|${r.output}|${r.cached}|${r.contextUsed ?? ''}`;
+}
+
+/** 副本对账用的**内容身份**（跨来源去重：消息行 vs 已删/回退/检查点台账副本）。
+ *
+ *  指纹含 `ts`（毫秒级落盘时刻）—— 两次独立回合撞同一毫秒的概率可忽略，
+ *  故指纹相同即同一次调用。`turnId` 参与是为了让「同 ts 不同回合」不误并。
+ *
+ *  **为什么是「变体集」而不是单键**：`input` 在历史上存在两种表示 ——
+ *  「不含缓存」（旧 omp 出口原样透传引擎值）与「含缓存」（规范形，两者相差
+ *  恰好 `cached`，见 `main/engine/usageInputNormalization`）。副本对账是
+ *  **内容身份**判定，不能因表示差异而失配：被修复过的活行必须仍能认出
+ *  未修复表示的历史副本，否则同一批 API 调用会被计两次（实测 6 行 / 50 万 token）。
+ *  故两种表示都登记/查找；`cached === 0` 时退化为单键（历史行为零变化）。 */
+export function usageRowFpVariants(r: {
+  ts: number;
+  turnId?: number;
+  input: number;
+  output: number;
+  cached: number;
+}): string[] {
+  const head = `${r.ts}|${r.turnId ?? ''}|`;
+  const tail = `|${r.output}|${r.cached}`;
+  const raw = `${head}${r.input}${tail}`;
+  if (!(r.cached > 0)) return [raw];
+  const normalized = `${head}${r.input + r.cached}${tail}`;
+  return normalized === raw ? [raw] : [raw, normalized];
 }
 
 /** merge 模式合并：同标识行取新值（重试/重复回退幂等），按时间排序。 */

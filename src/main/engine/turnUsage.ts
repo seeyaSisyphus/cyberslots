@@ -102,6 +102,23 @@ export function diffBreakdown(a: UsageBreakdown, b: UsageBreakdown): UsageBreakd
 }
 
 /**
+ * 会话累计型口径 → 逐回合增量（claude 的 `result.modelUsage` 实测为**进程累计**，
+ * 见 `ClaudeAdapter.handleResult` 的差分注释）。
+ *
+ * `prev` 缺席（本进程首次见到该模型）→ 整份计入：该模型的累计从进程起跑归零，
+ * 首帧值就是它自己的量。
+ *
+ * 计数器**回退**（输入与输出同时小于上一帧 = 进程内重置 / 端点换号，而非真实
+ * 负增量）→ 视为重新开账、整份计入；否则会被夹成 0 而**少计**。只比 input/output
+ * 两个恒有值的桶：`cachedInputTokens` 是 input 的子集，波动不构成重置信号。
+ */
+export function diffCumulative(prev: UsageBreakdown | undefined, cur: UsageBreakdown): UsageBreakdown {
+  if (!prev) return cur;
+  const reset = cur.inputTokens < prev.inputTokens && cur.outputTokens < prev.outputTokens;
+  return reset ? cur : diffBreakdown(cur, prev);
+}
+
+/**
  * `cached > rawInput → input += cached`：端点把缓存**单列**（input 不含 cacheRead）时
  * 两者相加才是总上行；已含缓存的端点 `cached ≤ input`，**不触发**。
  *
@@ -310,6 +327,23 @@ export class TurnUsageAccumulator {
    *  `takeHeld` 取走挂起池时分账同步取走 —— 「各段之和 ≡ 总量」由结构保证。 */
   private models = new Map<string, { b: UsageBreakdown; calls: number }>();
   private heldModels = new Map<string, { b: UsageBreakdown; calls: number }>();
+  /** **在途槽**（第 4 槽）：帧流里已看到、但引擎还没用累计帧正式汇报的量。
+   *
+   *  与 `acc` 的语义区别是**互斥不叠加**：`acc` 装的是「引擎已汇报过的量」，
+   *  在途槽装的是「还没等到汇报的那一段」—— 累计帧（claude `result`）一到，
+   *  适配器必须 `clearInFlight()`，否则同一批调用会被两处各记一次。
+   *
+   *  存在的理由（2026-09-26 实证）：claude 的 `result` 只在**回合正常收尾**时到达，
+   *  而检查点扫描（`snapshotInFlightUsage`）每 30s 就要取一次在途量。此前
+   *  `turnUsage` 只由 `result` 喂（`holdResultUsage` 的唯一调用点），于是回合中途
+   *  快照恒为 `null` → 进程被杀时该回合消耗**整笔丢失**（实测三回合 1.35 亿上行
+   *  token 无账）。逐帧喂在途槽后，中途快照即有真实数据。
+   *
+   *  只被 `snapshot()` 读取，**永不进 `finish()` 的结算行** —— 结算行的口径是
+   *  「引擎汇报值」，在途帧是同一批调用的另一个视角，掺进去就是双计。 */
+  private inFlight: UsageBreakdown | undefined;
+  private inFlightCalls = 0;
+  private inFlightModels = new Map<string, { b: UsageBreakdown; calls: number }>();
 
   /** 开账（归零）：回合起跑时调用。 */
   reset(): void {
@@ -322,6 +356,7 @@ export class TurnUsageAccumulator {
     this.callsEstimated = false;
     this.models.clear();
     this.heldModels.clear();
+    this.clearInFlight();
   }
 
   /** 分账记账（**同一次调用喂同一个已归一三元组**给总量与分账，别处不许各加一遍）。 */
@@ -377,6 +412,30 @@ export class TurnUsageAccumulator {
   /** 三桶互斥原始事实进账（唯一入口：内部相加 + 无条件归一）。 */
   addRaw(raw: RawTokenBuckets, opts?: { calls?: number; callsEstimated?: boolean; model?: string }): void {
     this.add(bucketsToBreakdown(raw), opts);
+  }
+
+  /** **在途**记账：帧流里已确认发生、但引擎尚未用累计帧汇报的量。
+   *
+   *  调用方**必须自行去重**（同一批调用的多个帧只能喂一次）—— 累计器的契约是
+   *  「喂进来的就是增量」，它无从分辨重复帧。claude 侧按 `message.id` 去重
+   *  （同一次 API 调用的 thinking/text/tool_use 多块共用同一份 usage）。
+   *
+   *  只影响 `snapshot()`；`finish()` 不看这一槽（见 `inFlight` 字段注释）。 */
+  addInFlight(b: UsageBreakdown | undefined, opts?: { calls?: number; model?: string }): void {
+    if (b && !isZeroBreakdown(b)) {
+      const nb = normalizeBreakdown(b);
+      this.inFlight = addBreakdown(this.inFlight, nb);
+      if (opts?.model) TurnUsageAccumulator.credit(this.inFlightModels, opts.model, nb, opts.calls ?? 0);
+    }
+    if (opts?.calls) this.inFlightCalls += opts.calls;
+  }
+
+  /** 累计帧到达：清空在途槽（该批调用已由累计帧正式汇报，再留在途槽就是双计）。
+   *  幂等 —— 重复调用无副作用。 */
+  clearInFlight(): void {
+    this.inFlight = undefined;
+    this.inFlightCalls = 0;
+    this.inFlightModels.clear();
   }
 
   /** 会话累计型引擎：一次真实调用的**增量**（适配器已自行差分）进账。 */
@@ -440,15 +499,23 @@ export class TurnUsageAccumulator {
   /**
    * 在途快照 —— 与 `finish()` **同源构造**。纯只读，永不消费挂起池。
    * 零累计且零调用返回 `null`（`SessionManager` 把全零快照当无数据丢弃）。
+   *
+   *  **`acc` 与在途槽相加**（两者结构上互斥，不重复）：`acc` 是引擎累计帧已汇报
+   *  的部分，在途槽是**最后一个累计帧之后**新到的帧 —— 适配器在每次累计帧到达时
+   *  调 `clearInFlight()`，故在途槽恒只含「尚未汇报」的那段。相加即得
+   *  「本回合到此刻为止的真实消耗」，这是回合中途被杀的**唯一**账源。
+   *  结算行（`finish`）**不看在途槽** —— 它的口径是引擎汇报值，掺入帧流视角就是双计。
    */
   snapshot(opts?: { includeHeld?: boolean }): InFlightUsageSnapshot | null {
     const withHeld = opts?.includeHeld !== false;
-    const total = addBreakdown(this.acc, withHeld ? this.held : undefined);
-    const calls = this.calls + (withHeld ? this.heldCalls : 0);
+    const total = addBreakdown(addBreakdown(this.acc, withHeld ? this.held : undefined), this.inFlight);
+    const calls = this.calls + (withHeld ? this.heldCalls : 0) + this.inFlightCalls;
     const segs = modelSegments(
-      TurnUsageAccumulator.mergeEntries(
-        withHeld ? [TurnUsageAccumulator.entriesOf(this.models), TurnUsageAccumulator.entriesOf(this.heldModels)] : [TurnUsageAccumulator.entriesOf(this.models)],
-      ),
+      TurnUsageAccumulator.mergeEntries([
+        TurnUsageAccumulator.entriesOf(this.models),
+        ...(withHeld ? [TurnUsageAccumulator.entriesOf(this.heldModels)] : []),
+        TurnUsageAccumulator.entriesOf(this.inFlightModels),
+      ]),
     );
     return snapshotFromBreakdown(total, calls, this.ctx?.used, segs);
   }
