@@ -1,97 +1,457 @@
 import { useEffect, useRef, useState } from 'react';
 
 /**
- * 列表流自动贴底（对话区 ChatView 同款逻辑，抽共享供右侧面板复用）：
- * - 距底部 < 80px 视为贴底；用户上滚离底即停止跟随，新内容不再拽走视口；
- * - items 变化 / 内容高度变化（ResizeObserver）时若处于贴底态则自动滚到底；
- * - resetKey 变化（切会话 / 切显示范围）时复位为贴底态重新跟随 —— 复位窗口
- *   期内 switchGuard 屏蔽 onScroll 对离底的误判（列表重渲染期间 scrollHeight
- *   分帧变化，程序化设 scrollTop 触发的滚动事件可能在中间帧误判离底）。
+ * 列表流自动贴底 —— **桌面端唯一实现**（对话区 ChatView / 侧分支 SideChatPanel /
+ * 赛马泳道 RaceLane / 子代理过程流 SubagentTranscript / 右侧动作面板
+ * BrowserPanel · ComputerPanel 全部复用本件）。
  *
- * 用法：
- * ```tsx
- * const stick = useStickToBottom(actions, `${showAll}|${sessionId}`);
- * <div ref={stick.scrollRef} onScroll={stick.onScroll} className="h-full overflow-y-auto">
- *   <div ref={stick.contentRef}>{rows}</div>
- * </div>
- * {!stick.atBottom && <button onClick={stick.scrollToBottom}>…</button>}
- * ```
+ * ## 为什么不能只靠「距底 < 80px」判定
+ *
+ * 贴底跟随的老实现是：items 变化或内容高度变化（ResizeObserver）时，只要
+ * stickToBottom 为真就 scrollTop = scrollHeight；而 stickToBottom 只由 onScroll
+ * 的「距底 < 80px」读数维护。这在流式输出期有一个**必现的竞争**：
+ *
+ * 1. 用户滚轮上滑 → 输入事件交给合成器，滚动**先**在合成器线程生效；
+ * 2. 同一帧里内容又长高了 → ResizeObserver 回调先到主线程，此刻主线程读到的
+ *    scrollTop 还没跟上用户这次滚动 → 读数仍「距底 0px」；
+ * 3. 于是 scrollTop = scrollHeight 把用户刚滚出来的位置**抹掉**（钉回底部）；
+ * 4. 用户这次滚动的 scroll 事件随后才投递，读到的又是被抹平后的贴底位置 →
+ *    near=true → 跟随状态被「确认」保留。
+ *
+ * 表现就是「上滑之后 AI 一继续输出又被拽回底部」，且越流越粘。移动端在 4.182
+ * （AGENTS.md 契约 118）已用「两级打断信号 + 回滚复挂门禁」解决同一类问题；
+ * 本件把该契约落到桌面端，并补上桌面特有的**位置归属校验**。
+ *
+ * ## 三道闸（缺一即复发）
+ *
+ * 1. **输入层立即打断**（wheel / 触摸拖动；拖滚动条与键盘翻页不经此处，由第 2 道
+ *    与 onScroll 的真实位移兜住）：滚轮上滚在**滚动生效之前**就把粘性打断
+ *    （interrupt）置位，不给 ResizeObserver 抢在中间帧钉底的机会。方向判定只看
+ *    输入设备自身的位移，不看 scrollTop —— 后者会被钉底篡改（移动端探针实测结论）。
+ * 2. **位置归属校验**（writeBottom 前的最后一道）：只有「视口仍在**我们**上次
+ *    留下的位置」时才允许写。用户挪过（哪怕只是一帧前的合成器滚动）就一律不写。
+ *    这是纯位置事实，与事件投递时序无关 —— 事件早到晚到都不会误钉。
+ * 3. **粘性打断 + 复挂门禁**：打断一旦置位，near=true 的读数**不得**单凭自己
+ *    恢复跟随（惯性残帧 / 程序化补偿都会伪装成贴底）；必须满足「用户明确向下
+ *    回滚且真实到底缘」或点击「回到底部」才复位。
+ *
+ * ## 用法
+ *
+ *     const stick = useStickToBottom(messages, sessionId, {
+ *       restoreRatio: () => cachedRatio,        // 可选：切范围恢复比例位置（null = 贴底）
+ *       onPersist: (el, atBottom) => save(el),  // 可选：滚动位置记忆
+ *     });
+ *     <div ref={stick.scrollRef} onScroll={stick.onScroll}>
+ *       <div ref={stick.contentRef}>{rows}</div>
+ *     </div>
+ *     {!stick.atBottom && <button onClick={stick.scrollToBottom}>…</button>}
  */
-export function useStickToBottom<T>(items: readonly T[], resetKey: unknown) {
+
+/** 距底 < 80px 视为「贴底」—— 跟随态判定口径。 */
+export const STICK_NEAR_BOTTOM_PX = 80;
+/** 距底 < 12px 视为「真正到底缘」—— 清除粘性打断、恢复跟随的严格口径（同移动端）。 */
+export const STICK_AT_EDGE_PX = 12;
+/** 向下累计位移达到该值才算「用户明确向下回滚」（慢拖单帧只有 0~1px，逐帧取阈值过不了）。 */
+const DOWNWARD_INTENT_PX = 4;
+/** 输入层打断的单次累计位移阈值（移动端同款 8px）。 */
+const GESTURE_PX = 8;
+/** resetKey 变化后的守卫窗口：列表重渲染期间 scrollHeight 分帧变化，程序化设
+ *  scrollTop 触发的滚动事件可能在中间帧误判离底。 */
+const SWITCH_GUARD_MS = 500;
+
+export interface StickToBottomOptions {
+  /**
+   * resetKey（切会话 / 切显示范围）变化时的恢复策略：
+   * 返回一个 0~1 的比例 → 恢复到该比例位置并保持离底态；返回 null/undefined → 贴底。
+   * 桌面 ChatView 用它恢复「离开该会话时的滚动位置」；其余面板不用（恒贴底）。
+   */
+  restoreRatio?: () => number | null;
+  /** 每次滚动/贴底后回调，供调用方持久化位置（LRU 缓存等）。 */
+  onPersist?: (el: HTMLDivElement, atBottom: boolean) => void;
+  /** 是否启用滚轮/触摸输入层打断（默认 true）。 */
+  inputInterrupt?: boolean;
+}
+
+export interface StickToBottomApi {
+  scrollRef: React.RefObject<HTMLDivElement>;
+  contentRef: React.RefObject<HTMLDivElement>;
+  /** 是否处于贴底跟随态（驱动「回到底部」按钮显隐）。 */
+  atBottom: boolean;
+  onScroll: () => void;
+  /** 一键回到底部：先恢复跟随再平滑滚动（途中新内容由 ResizeObserver 接管）。 */
+  scrollToBottom: () => void;
+  /**
+   * 外部程序化跳转（点刻度条 / 吸顶提问胶囊跳某条消息）前调用：置粘性打断并解除
+   * 跟随，防止跳转落点被在途推流（drip + ResizeObserver）立刻拽回底部。
+   */
+  interrupt: () => void;
+}
+
+export function useStickToBottom<T>(
+  items: readonly T[],
+  resetKey: unknown,
+  options: StickToBottomOptions = {},
+): StickToBottomApi {
   const scrollRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
+  /** 贴底跟随意图（唯一真源）。 */
   const stickToBottom = useRef(true);
-  // 与 stickToBottom 同源的 state 镜像 — 仅用于「回到底部」按钮显隐（ref 不触发重渲染）。
+  /** 粘性打断：手势/滚轮结束、touchcancel 后仍有效（移动端同款两级信号之一）。 */
+  const interrupted = useRef(false);
+  /** 本手势/本段滚轮进行中的向上打断（两级信号之二）。 */
+  const upwardGesture = useRef(false);
+  /** 打断后是否出现过「用户明确向下回滚」—— 复挂门禁的一半。 */
+  const downwardIntent = useRef(false);
+  /** 向下累计位移（慢拖单帧太小，按累计判方向）。 */
+  const downwardAccum = useRef(0);
+  /** switchGuard：程序化恢复滚动期间屏蔽 onScroll 对离底的误判。 */
+  const switchGuard = useRef(false);
+  /** 我们最后一次写入的 scrollTop（位置归属校验基准，见文件头第 2 道闸）。 */
+  const lastWritten = useRef<number | null>(null);
+  const prevScrollTop = useRef<number | null>(null);
+  const prevScrollHeight = useRef<number | null>(null);
+  /** 手指是否正按在滚动区上：按下期间禁止自动写 scrollTop。 */
+  const touchActive = useRef(false);
+  const nearSettleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const switchGuardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 与 stickToBottom 同源的 state 镜像 — 仅用于「回到底部」按钮显隐（ref 不触发重渲染）。 */
   const [atBottom, setAtBottom] = useState(true);
 
-  // resetKey 变化时复位贴底状态：组件实例跨 key 复用（面板不随 key 重挂载），
-  // 避免上个范围的离底状态泄漏到新范围。switchGuard + 500ms 兜底同 ChatView 切会话。
-  const switchGuard = useRef(false);
-  useEffect(() => {
+  // options 每次渲染都可能是新对象/新闭包：放进 ref，effect 依赖保持稳定。
+  const opts = useRef(options);
+  opts.current = options;
+
+  /** 写底部 —— **所有**自动贴底的唯一出口（第 2 道闸在此收口）。 */
+  const writeBottom = (el: HTMLDivElement, force = false): void => {
+    if (!force) {
+      // 位置归属：视口已被挪走（用户滚动 / 别的程序化滚动）就不写，绝不抹掉用户位置。
+      const w = lastWritten.current;
+      if (w != null && Math.abs(el.scrollTop - w) > 1) return;
+      if (touchActive.current) return;
+    }
+    el.scrollTop = el.scrollHeight;
+    lastWritten.current = el.scrollTop;
+    prevScrollTop.current = el.scrollTop;
+  };
+
+  /** 是否可以自动跟随（三道闸的总判定）。 */
+  const canFollow = (): boolean =>
+    stickToBottom.current && !interrupted.current && !upwardGesture.current && !touchActive.current;
+
+  /** 打断跟随（输入层立即调用）：置两级信号 + 立即解除贴底态。 */
+  const applyInterrupt = (el: HTMLDivElement | null): void => {
+    interrupted.current = true;
+    upwardGesture.current = true;
+    downwardIntent.current = false;
+    downwardAccum.current = 0;
+    switchGuard.current = false;
+    if (stickToBottom.current) {
+      stickToBottom.current = false;
+      setAtBottom(false);
+    }
+    if (el) opts.current.onPersist?.(el, false);
+  };
+
+  /** 用户真实回到底缘：清除粘性打断、恢复跟随，并把位置基准交还给用户当前所在。 */
+  const markAtBottom = (el: HTMLDivElement): void => {
+    if (el.scrollHeight - el.scrollTop - el.clientHeight >= STICK_AT_EDGE_PX) return;
+    interrupted.current = false;
+    downwardIntent.current = false;
+    upwardGesture.current = false;
     stickToBottom.current = true;
+    downwardAccum.current = 0;
+    lastWritten.current = el.scrollTop;
     setAtBottom(true);
-    switchGuard.current = true;
+    opts.current.onPersist?.(el, true);
+  };
+
+  // ── 闸 1：输入层立即打断（wheel / 触摸拖动）────────────────────────────
+  // 滚轮上滚必须在滚动生效前就打断，否则 ResizeObserver 会抢在中间帧钉底。
+  // 方向只看输入设备自身位移，不看 scrollTop（后者会被钉底篡改）。
+  const hasItems = items.length > 0;
+  useEffect(() => {
+    if (options.inputInterrupt === false) return;
     const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-    const timer = setTimeout(() => {
-      switchGuard.current = false;
-      // 窗口结束时再贴一次底，兜住渲染延迟。
-      if (scrollRef.current && stickToBottom.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    if (!el) return;
+    let lastTouchY: number | null = null;
+    let touchAccum = 0;
+    const onWheel = (e: WheelEvent): void => {
+      if (e.deltaY < 0) {
+        applyInterrupt(el);
+        upwardGesture.current = false; // 滚轮是一次性事件，无「手势结束」可等
+      } else if (e.deltaY > 0) {
+        downwardIntent.current = true;
+        upwardGesture.current = false;
+        downwardAccum.current = DOWNWARD_INTENT_PX;
       }
-    }, 500);
-    return () => clearTimeout(timer);
+    };
+    const onTouchStart = (e: TouchEvent): void => {
+      const t = e.touches[0];
+      if (!t || !el.contains(e.target as Node)) return;
+      lastTouchY = t.clientY;
+      touchAccum = 0;
+      touchActive.current = true;
+      switchGuard.current = false;
+      upwardGesture.current = false;
+      downwardIntent.current = false; // 新手势重新判定方向
+    };
+    const onTouchMove = (e: TouchEvent): void => {
+      if (lastTouchY == null) return;
+      const t = e.touches[0];
+      if (!t) return;
+      const frameDy = t.clientY - lastTouchY;
+      lastTouchY = t.clientY;
+      if (frameDy > 0) {
+        // 手指下滑 = 内容上翻 = 向历史方向（判定用相对手势起点的累计位移：
+        // 慢速拖动单帧只有 1~3px，逐帧取阈值永远过不了）。
+        if (touchAccum < 0) touchAccum = 0;
+        touchAccum += frameDy;
+        if (touchAccum > GESTURE_PX) {
+          applyInterrupt(el);
+          touchAccum = 0;
+        }
+      } else if (frameDy < 0) {
+        if (touchAccum > 0) touchAccum = 0;
+        touchAccum += frameDy;
+        if (touchAccum < -GESTURE_PX) {
+          downwardIntent.current = true;
+          upwardGesture.current = false;
+          touchAccum = 0;
+          markAtBottom(el);
+        }
+      }
+    };
+    const onTouchEnd = (): void => {
+      lastTouchY = null;
+      touchAccum = 0;
+      touchActive.current = false;
+      upwardGesture.current = false; // 手势结束；粘性打断保留
+    };
+    el.addEventListener('wheel', onWheel, { passive: true });
+    el.addEventListener('touchstart', onTouchStart, { passive: true });
+    el.addEventListener('touchmove', onTouchMove, { passive: true });
+    el.addEventListener('touchend', onTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+      el.removeEventListener('touchstart', onTouchStart);
+      el.removeEventListener('touchmove', onTouchMove);
+      el.removeEventListener('touchend', onTouchEnd);
+      el.removeEventListener('touchcancel', onTouchEnd);
+    };
+    // hasItems：滚动容器在空列表时可能不渲染（ref 为 null），从空变非空后需重挂。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [options.inputInterrupt, resetKey, hasItems]);
+
+  // ── resetKey 变化：复位跟随态（或按 restoreRatio 恢复离底位置）──────────
+  useEffect(() => {
+    const el = scrollRef.current;
+    interrupted.current = false;
+    upwardGesture.current = false;
+    downwardIntent.current = false;
+    downwardAccum.current = 0;
+    if (nearSettleTimer.current) {
+      clearTimeout(nearSettleTimer.current);
+      nearSettleTimer.current = null;
+    }
+    switchGuard.current = true;
+    const ratio = opts.current.restoreRatio?.() ?? null;
+    if (el && ratio != null) {
+      stickToBottom.current = false;
+      setAtBottom(false);
+      el.scrollTop = ratio * (el.scrollHeight - el.clientHeight);
+      lastWritten.current = el.scrollTop;
+      prevScrollTop.current = el.scrollTop;
+    } else {
+      stickToBottom.current = true;
+      setAtBottom(true);
+      if (el) writeBottom(el, true);
+    }
+    if (switchGuardTimer.current) clearTimeout(switchGuardTimer.current);
+    switchGuardTimer.current = setTimeout(() => {
+      switchGuardTimer.current = null;
+      switchGuard.current = false;
+      const el2 = scrollRef.current;
+      if (!el2 || interrupted.current) return;
+      if (ratio != null && !stickToBottom.current) {
+        // 水合期间 scrollHeight 分帧变化：首帧恢复的绝对值在内容渲染后可能偏移。
+        el2.scrollTop = ratio * (el2.scrollHeight - el2.clientHeight);
+        lastWritten.current = el2.scrollTop;
+        prevScrollTop.current = el2.scrollTop;
+      } else if (stickToBottom.current) {
+        writeBottom(el2, true);
+      }
+    }, SWITCH_GUARD_MS);
+    return () => {
+      if (switchGuardTimer.current) {
+        clearTimeout(switchGuardTimer.current);
+        switchGuardTimer.current = null;
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [resetKey]);
 
-  // 数据变化时贴底跟随（items 为 store 推送的稳定引用，仅在真有新记录时变化）。
+  // ── 数据变化时贴底跟随（items 为 store 推送的稳定引用，仅在真有新记录时变化）──
   useEffect(() => {
     const el = scrollRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
+    if (el && canFollow()) writeBottom(el);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [items]);
 
-  // 内容高度变化逐帧贴底（行高变化 / 行内次要行显隐等）；同时监听滚动容器
-  // 自身 —— 截图区等上方兄弟元素显隐会缩放视口，仅监听内容不够。
-  // 空列表时滚动容器不渲染（ref 为 null），列表从空变非空后重挂 observer。
-  const hasItems = items.length > 0;
+  // ── 内容高度变化逐帧贴底（行高变化 / 折叠动画 / 流式增长）────────────────
+  // 同时监听滚动容器自身：上方兄弟元素显隐、Composer 高度变化会缩放视口，
+  // 仅监听内容不够。空列表时滚动容器不渲染（ref 为 null），从空变非空后重挂。
   useEffect(() => {
     const el = scrollRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
     const ro = new ResizeObserver(() => {
-      if (stickToBottom.current) {
-        el.scrollTop = el.scrollHeight;
+      if (canFollow()) {
+        writeBottom(el);
       } else if (el.scrollHeight - el.clientHeight <= 0) {
         // 内容不满一屏（清空 / 切换范围后历史短于视口 / 折叠收起后收缩）：离底态
         // 失去意义 —— 置 scrollTop 不产生滚动事件、atBottom 永无机会纠正，一键贴底
-        // 钮会悬在无可滚动的列表上且点了没反应。本分支此前只在 ChatView 私有实现里
-        // 有，BrowserPanel / ComputerPanel 复用本 hook 时复现了该缺陷（2026-09-20 补）。
+        // 钮会悬在无可滚动的列表上且点了没反应。
         stickToBottom.current = true;
+        interrupted.current = false;
         setAtBottom(true);
       }
     });
     ro.observe(content);
     ro.observe(el);
     return () => ro.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasItems]);
 
   const onScroll = (): void => {
     const el = scrollRef.current;
     if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    // switchGuard 期间只允许 near → true（贴底成功），不允许误判 false。
+    const prev = prevScrollTop.current;
+    const step = prev == null ? 0 : el.scrollTop - prev;
+    prevScrollTop.current = el.scrollTop;
+    const prevHeight = prevScrollHeight.current;
+    const heightNow = el.scrollHeight;
+    prevScrollHeight.current = heightNow;
+    // 高度收缩会把 scrollTop 钳下来（折叠动画 / 图片回包收口）—— 那不是用户上滑。
+    const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
+    const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = dist < STICK_NEAR_BOTTOM_PX;
+    const atEdge = dist < STICK_AT_EDGE_PX;
+
+    // 真实向历史方向位移（且非高度收缩钳制）→ 视为打断：兜住「事件监听没赶上」的
+    // 通道（拖滚动条 / 键盘翻页 / 代码滚动），与闸 1 互补。
+    if (!switchGuard.current && step < -2 && !contentShrunk && !near) {
+      interrupted.current = true;
+      upwardGesture.current = false;
+      downwardIntent.current = false;
+      if (stickToBottom.current) {
+        stickToBottom.current = false;
+        setAtBottom(false);
+      }
+    }
+    if (step < -1) downwardAccum.current = 0;
+    else if (step > 0) downwardAccum.current += step;
+
+    if (!near) {
+      if (nearSettleTimer.current) {
+        clearTimeout(nearSettleTimer.current);
+        nearSettleTimer.current = null;
+      }
+    }
     if (!near && switchGuard.current) return;
+
+    // 闸 3：near=true 的两种不可信情形 —— 向上手势进行中（钉底落位伪装成回滚到底）、
+    // 打断后未明确向下回滚（惯性残帧 / 程序化补偿把 scrollTop 推近底部）。保持离底。
+    if (near && (upwardGesture.current || (interrupted.current && !downwardIntent.current))) {
+      if (atEdge && downwardAccum.current >= DOWNWARD_INTENT_PX) {
+        // 按住不放滑回底 / 滚轮连续下滚到底：明确向下意图 + 真实到缘 → 复挂。
+        markAtBottom(el);
+      } else {
+        stickToBottom.current = false;
+        setAtBottom(false);
+        opts.current.onPersist?.(el, false);
+        // 慢拖贴底可能既不产生方向信号，scroll 步进也太小：给一个 120ms 静止
+        // 确认窗口，确实停在底缘且没有重新上滑就补判回底。
+        if (!upwardGesture.current) {
+          if (nearSettleTimer.current) clearTimeout(nearSettleTimer.current);
+          const settleTop = el.scrollTop;
+          nearSettleTimer.current = setTimeout(() => {
+            nearSettleTimer.current = null;
+            const el2 = scrollRef.current;
+            if (!el2 || upwardGesture.current) return;
+            const edge = el2.scrollHeight - el2.scrollTop - el2.clientHeight < STICK_AT_EDGE_PX;
+            if (edge && el2.scrollTop >= settleTop - 2) markAtBottom(el2);
+          }, 120);
+        }
+        return;
+      }
+    }
+    if (nearSettleTimer.current) {
+      clearTimeout(nearSettleTimer.current);
+      nearSettleTimer.current = null;
+    }
     stickToBottom.current = near;
+    if (near) {
+      // 用户已真实回到跟随态（闸 3 已把「不可信的 near」过滤掉了，走到这里就是可信的）：
+      //  - 位置基准交还给当前视口位置，否则第 2 道闸会一直拿「上滑前我们写的旧位置」
+      //    比对，复挂后的贴底被永久拒写；
+      //  - 粘性打断一并清除。**口径必须是 near 而非 atEdge**：滚轮一格约 100px，
+      //    下滚后停在距底 12~80px 是常态；若只在 12px 内清除，用户会卡在
+      //    「canFollow() 恒假（静默不跟随）但 atBottom=true（按钮也不显示）」的死区，
+      //    而内容在视口下方增高不产生 scroll 事件，该状态无法自愈。
+      //    （移动端 StreamPane 就是 near 口径清除。）
+      lastWritten.current = el.scrollTop;
+      interrupted.current = false;
+      downwardIntent.current = false;
+      downwardAccum.current = 0;
+    }
+    // 按钮态 = **是否仍在跟随**（near 口径，非 12px 的严格到缘口径）：一键贴底钮的
+    // 语义是「恢复跟随」，跟随中就不该出现 —— 用 atEdge 会让视口距底 40px（仍在
+    // 跟随）时冒出按钮，比修复前还退步。位置记忆同口径（wasAtBottom 决定切回时
+    // 是恢复比例位置还是贴底）。
     setAtBottom(near);
+    opts.current.onPersist?.(el, near);
   };
 
   const scrollToBottom = (): void => {
     const el = scrollRef.current;
     if (!el) return;
-    // 先恢复贴底跟随（平滑滚动途中新记录到达时由 ResizeObserver 接管直接贴底）。
+    // 恢复贴底跟随意图（平滑滚动途中新记录到达时由 ResizeObserver 接管）。
+    // 已知边界（与修复前的各端实现同形，非本次引入）：平滑滚动是异步的，途中
+    // scrollTop ≠ 目标值 → 位置归属校验会拒绝途中的自动写入；若滚动期间内容增高
+    // 超过跟随阈值，落点会停在旧底部、跟随掉线（用户再滚一下即恢复）。要彻底消除
+    // 需要引入「平滑滚动进行中」状态位，属独立改进，本次不动。
     stickToBottom.current = true;
+    interrupted.current = false;
+    upwardGesture.current = false;
+    downwardIntent.current = false;
+    downwardAccum.current = 0;
     setAtBottom(true);
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    lastWritten.current = el.scrollHeight - el.clientHeight;
+    prevScrollTop.current = el.scrollTop;
   };
 
-  return { scrollRef, contentRef, atBottom, onScroll, scrollToBottom };
+  /**
+   * 外部程序化跳转（刻度条 / 吸顶提问胶囊 / 搜索定位）前调用。
+   *
+   * 刻意**只置粘性打断，不置 upwardGesture**：后者的语义是「手指/滚轮手势正在
+   * 进行中」，而程序化跳转根本没有手势来收尾 —— 置上就再没有事件把它复位，
+   * 会让 canFollow() 永久为假、并顺带废掉 onScroll 里那条 120ms 静止复挂窗口。
+   * 移动端 SessionPage.handleJumpToQuestion 是同款口径（只置 userInterrupt）。
+   */
+  const interruptFn = (): void => {
+    const el = scrollRef.current;
+    interrupted.current = true;
+    upwardGesture.current = false;
+    downwardIntent.current = false;
+    downwardAccum.current = 0;
+    if (stickToBottom.current) {
+      stickToBottom.current = false;
+      setAtBottom(false);
+    }
+    if (el) opts.current.onPersist?.(el, false);
+  };
+
+  return { scrollRef, contentRef, atBottom, onScroll, scrollToBottom, interrupt: interruptFn };
 }

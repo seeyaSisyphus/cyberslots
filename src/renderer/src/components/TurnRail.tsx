@@ -30,9 +30,12 @@ interface Turn {
 export default function TurnRail({
   sessionId,
   scrollRef,
+  onBeforeJump,
 }: {
   sessionId: string;
   scrollRef: React.RefObject<HTMLDivElement>;
+  /** 跳转前回调：置粘性打断，防止落点被在途推流（drip + ResizeObserver）拽回底部。 */
+  onBeforeJump?: () => void;
 }): JSX.Element | null {
   const t = useT();
   const messages = useChatStore((s) => s.ui[sessionId]?.messages);
@@ -154,6 +157,8 @@ export default function TurnRail({
     const scroller = scrollRef.current;
     const node = scroller?.querySelector(`[data-msg-id="${id}"]`);
     if (scroller && node instanceof HTMLElement) {
+      // 先打断跟随再跳：跳转是「用户明确要看历史」的意图，落点不得被在途推流拽回。
+      onBeforeJump?.();
       scroller.scrollTo({ top: Math.max(0, node.offsetTop - 14), behavior: 'smooth' });
     }
     setHoverTick(undefined);

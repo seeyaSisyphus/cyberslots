@@ -18,6 +18,7 @@ import { Tip } from './Tip';
 import MessageList from './MessageList';
 import PermissionSheet from './PermissionSheet';
 import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachments';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 import { ModelPicker } from './Composer';
 
 export default function SideChatPanel({ sessionId, width }: { sessionId: string; width: number }): JSX.Element {
@@ -72,10 +73,6 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
         });
     }
   }, []);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-
   const messages = ui?.messages ?? [];
   // 分支起始继承的历史仅作上下文（引擎侧仍完整可见），面板不重复渲染主对话——
   // 只显示分支内新产生的问答；forkSeedCount 为 fork 时的历史条数。
@@ -88,24 +85,12 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending || dispatching;
 
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages]);
-
-  // 同 ChatView：折叠块 200ms 高度动画期间用 ResizeObserver 逐帧贴底。
-  // 同时监听滚动容器：输入框高度变化时视口缩放，仅监听内容不够。
-  useEffect(() => {
-    const el = scrollRef.current;
-    const content = contentRef.current;
-    if (!el || !content) return;
-    const ro = new ResizeObserver(() => {
-      if (stick.current) el.scrollTop = el.scrollHeight;
-    });
-    ro.observe(content);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  // 贴底跟随下沉到共享件（桌面唯一真源，含「输入层立即打断 + 位置归属校验 +
+  // 粘性打断复挂门禁」三道闸）：本面板此前那份私有实现正是「流式输出时上滑又被
+  // 自动贴底」的复发点（ResizeObserver 抢在滚轮 scroll 事件之前钉底）。
+  // resetKey 用分支会话 id：分支面板实例跨分支复用，切分支时复位跟随态。
+  const stick = useStickToBottom(visible, sessionId);
+  const { scrollRef, contentRef } = stick;
 
   const send = (): void => {
     const value = text.trim();
@@ -182,10 +167,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
     <aside className="panel-in flex min-h-0 shrink-0 flex-col bg-bg-panel" style={{ width }}>
       <div
         ref={scrollRef}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-        }}
+        onScroll={stick.onScroll}
         className="min-h-0 flex-1 overflow-y-auto"
       >
         <div ref={contentRef} className="flex flex-col gap-3 px-3 py-3 text-[13px]">

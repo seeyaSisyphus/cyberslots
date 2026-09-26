@@ -18,9 +18,12 @@ import { useT } from '../i18n';
 export default function QuestionPin({
   sessionId,
   scrollRef,
+  onBeforeJump,
 }: {
   sessionId: string;
   scrollRef: React.RefObject<HTMLDivElement>;
+  /** 跳转前回调：置粘性打断，防止落点被在途推流（drip + ResizeObserver）拽回底部。 */
+  onBeforeJump?: () => void;
 }): JSX.Element | null {
   const t = useT();
   const messages = useChatStore((s) => s.ui[sessionId]?.messages);
@@ -104,6 +107,8 @@ export default function QuestionPin({
     const scroller = scrollRef.current;
     const node = scroller?.querySelector(`[data-msg-id="${pinned.id}"]`);
     if (scroller && node instanceof HTMLElement) {
+      // 先打断跟随再跳：回看本轮提问是「用户明确要看历史」的意图，落点不得被拽回。
+      onBeforeJump?.();
       scroller.scrollTo({ top: Math.max(0, node.offsetTop - 14), behavior: 'smooth' });
     }
   };

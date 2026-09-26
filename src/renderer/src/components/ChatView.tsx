@@ -40,6 +40,7 @@ import { announceSystem, useChatStore, type TerminalTab } from '../store/chatSto
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
+import type { UnifiedMessage } from '@shared/types';
 import type { WorktreeInspectResult } from '@shared/ipc';
 import type { WebViewState } from '@shared/webBrowser';
 import { useT } from '../i18n';
@@ -65,10 +66,14 @@ import { Tip } from './Tip';
 import PlanetOrbit from './PlanetOrbit';
 import { useOverlayHostStore } from '../store/overlayHostStore';
 import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
+import { useStickToBottom } from '../hooks/useStickToBottom';
 import { IconButton } from './IconButton';
 
 const EMPTY_IDS: string[] = [];
 const EMPTY_TERMS: TerminalTab[] = [];
+/** 无消息时的稳定空数组：选择器/可选链每次返回新 [] 会让共享贴底 hook 的
+ *  items 依赖每渲染都变（hook 文档要求 items 为稳定引用）。 */
+const EMPTY_MESSAGES: UnifiedMessage[] = [];
 
 /** 「页签加载了网页」判定：空白新页（'' / about:blank）不算，其余（含 error/crashed 态）都算。 */
 function isLoadedPageUrl(url: string | undefined): boolean {
@@ -103,6 +108,11 @@ function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
     const oldest = scrollCache.keys().next().value!;
     scrollCache.delete(oldest);
   }
+}
+/** 恢复快照：离开时在底部（或无快照）→ null（走贴底）；否则给比例位置。 */
+function restoreScrollRatio(id: string): number | null {
+  const cached = scrollCache.get(id);
+  return cached && !cached.wasAtBottom ? cached.ratio : null;
 }
 
 export default function ChatView({ sessionId }: { sessionId: string }): JSX.Element {
@@ -184,13 +194,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // （非 git 目录禁用菜单项并 Tip 点名；null = 尚未查）。
   const [migrateOpen, setMigrateOpen] = useState(false);
   const [migrateInspect, setMigrateInspect] = useState<WorktreeInspectResult | null>(null);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const contentRef = useRef<HTMLDivElement>(null);
-  const stickToBottom = useRef(true);
-  // 与 stickToBottom 同源的 state 镜像 — 仅用于「回到底部」按钮显隐（ref 不触发重渲染）。
-  const [atBottom, setAtBottom] = useState(true);
 
-  const messages = ui?.messages ?? [];
+  const messages = ui?.messages ?? EMPTY_MESSAGES;
   const isWork = meta?.chatMode === 'work';
   // 定时任务徽标：只统计绑定到本会话的任务；hover 显示数量与最近一次触发时刻。
   const cronTasks = useChatStore((s) => s.cronTasks);
@@ -253,89 +258,17 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     setMigrateInspect(null);
   }, [sessionId]);
 
-  // ── 切会话时恢复滚动位置 ──
-  // 位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
+  // ── 贴底跟随 + 切会话恢复 ──
+  // 实现下沉到共享件 useStickToBottom（桌面唯一真源，含「输入层立即打断 + 位置归属
+  // 校验 + 粘性打断复挂门禁」三道闸）—— 本组件此前那份私有实现正是「流式输出时上滑
+  // 又被自动贴底」的复发点（ResizeObserver 抢在滚轮 scroll 事件之前钉底）。
+  // 滚动位置保存在 onScroll 里实时进行（不在 effect 里保存——effect 在 DOM 已换成
   // 新会话内容后才执行，读到的 scrollTop/scrollHeight 是新会话的垃圾值）。
-  // 切会话时复位贴底状态 — 组件实例跨会话复用，避免上个会话的离底状态泄漏到新会话。
-  // switchGuard 短暂屏蔽 onScroll 对 stickToBottom 的置 false：切会话后消息列表
-  // 重渲染期间 scrollHeight 分帧变化，程序化设 scrollTop 触发的 onScroll 可能在
-  // 中间帧误判 near=false，之后 ResizeObserver 不再贴底 → 最终停在中间位置。
-  const switchGuard = useRef(false);
-  useEffect(() => {
-    // 恢复新会话的滚动位置
-    const cached = scrollCache.get(sessionId);
-    if (cached && !cached.wasAtBottom) {
-      // 之前不在底部 → 恢复比例位置
-      stickToBottom.current = false;
-      setAtBottom(false);
-      switchGuard.current = true;
-      const el = scrollRef.current;
-      if (el) {
-        const maxScroll = el.scrollHeight - el.clientHeight;
-        el.scrollTop = cached.ratio * maxScroll;
-      }
-      // 500ms 后二次校准：水合期间 scrollHeight 可能分帧变化，
-      // 首帧恢复的绝对值在内容完全渲染后可能偏移。
-      const ratio = cached.ratio;
-      const timer = setTimeout(() => {
-        switchGuard.current = false;
-        const el2 = scrollRef.current;
-        if (el2 && !stickToBottom.current) {
-          const maxScroll2 = el2.scrollHeight - el2.clientHeight;
-          el2.scrollTop = ratio * maxScroll2;
-        }
-      }, 500);
-      return () => clearTimeout(timer);
-    }
-
-    // 无缓存 / 之前贴底 → 走原有贴底逻辑
-    stickToBottom.current = true;
-    setAtBottom(true);
-    switchGuard.current = true;
-    const el = scrollRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
-    const timer = setTimeout(() => {
-      switchGuard.current = false;
-      // 窗口结束时再贴一次底，兜住渲染延迟。
-      if (scrollRef.current && stickToBottom.current) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-      }
-    }, 500);
-    return () => clearTimeout(timer);
-  }, [sessionId]);
-
-  // Auto-follow the stream unless the user scrolled up.
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && stickToBottom.current) el.scrollTop = el.scrollHeight;
-  }, [messages]);
-
-  // 折叠收起/展开是 200ms 高度动画（Collapsible），只在 messages 变化时
-  // 贴底会在动画期间失去锚点导致跳变 — 用 ResizeObserver 追着内容高度
-  // 逐帧贴底，收起/增高都平滑跟随。同时监听滚动容器自身：Composer 高度
-  // 变化（TopRails 显隐、textarea 自适应）会缩放滚动视口，仅监听内容不够
-  // —— 视口缩小后 scrollTop 不自动跟进，末尾内容（如 Working… 指示器）
-  // 被裁剪到底缘以下。
-  useEffect(() => {
-    const el = scrollRef.current;
-    const content = contentRef.current;
-    if (!el || !content) return;
-    const ro = new ResizeObserver(() => {
-      if (stickToBottom.current) {
-        el.scrollTop = el.scrollHeight;
-      } else if (el.scrollHeight - el.clientHeight <= 0) {
-        // 内容不满一屏（切会话后历史短于视口 / 折叠收起后收缩）：离底态失去
-        // 意义 —— 置 scrollTop 不产生滚动事件、atBottom 永无机会纠正，一键
-        // 贴底钮会悬在无可滚动的页面上。就地复位贴底（观察器挂载即触发一次，
-        // 水合后仍短于视口的会话在此收口；水合后变长则走上方比例恢复路径）。
-        stickToBottom.current = true;
-        setAtBottom(true);
-      }
-    });
-    ro.observe(content);
-    ro.observe(el);
-    return () => ro.disconnect();
-  }, []);
+  const stick = useStickToBottom(messages, sessionId, {
+    restoreRatio: () => restoreScrollRatio(sessionId),
+    onPersist: (el, atBottom) => saveScrollPos(sessionId, el, atBottom),
+  });
+  const { scrollRef, contentRef, atBottom } = stick;
 
   // 搜索高亮定位 — searchHighlight 是一次性信号：滚动到目标消息并闪烁后
   // 必须清掉。否则信号残留 → 用户切到别的会话再切回时旧锚点重放「跳闪」，
@@ -370,13 +303,16 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
       el.scrollIntoView({ block: 'center', behavior: 'smooth' });
       el.classList.add('search-flash');
       setTimeout(() => el.classList.remove('search-flash'), 2000);
-      // 刻意离开底部：阻止会话切换 guard（500ms 强制贴底）把视图拽回底部。
-      stickToBottom.current = false;
-      setAtBottom(false);
+      // 刻意离开底部并置粘性打断：阻止会话切换 guard（500ms 强制贴底）与在途推流
+      // （drip + ResizeObserver）把视图拽回底部。
+      stick.interrupt();
       useChatStore.setState({ searchHighlight: null }); // 消费即清
     };
     timer = setTimeout(tryScroll, delays[0]!);
     return () => clearTimeout(timer);
+    // stick.interrupt 每次渲染都是新闭包，但它只读 ref、无捕获状态，不入依赖安全
+    // （入依赖会让 effect 每次渲染重跑、把退避重试链打断）。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchHighlight, sessionId]);
 
   const planMsg = planPreviewId
@@ -430,28 +366,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [panelOpen, activeTab, tabsKey, sessionId, setRightPanel]);
 
-  const onScroll = (): void => {
-    const el = scrollRef.current;
-    if (!el) return;
-    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
-    // switchGuard 期间只允许 near → true（贴底成功），不允许误判 false
-    // （切会话重渲染期间 scrollHeight 分帧膨胀，中间帧 near 可能 false）。
-    if (!near && switchGuard.current) return;
-    stickToBottom.current = near;
-    setAtBottom(near);
-    // 实时保存当前会话的滚动位置到 LRU 缓存，供切回时恢复。
-    // 不在 sessionId effect 里保存——effect 执行时 DOM 已是新会话内容，读到的是垃圾值。
-    saveScrollPos(sessionId, el, near);
-  };
+  const onScroll = stick.onScroll;
 
-  const scrollToBottom = (): void => {
-    const el = scrollRef.current;
-    if (!el) return;
-    // 先恢复贴底跟随（平滑滚动途中新消息到达时由 ResizeObserver 接管直接贴底）。
-    stickToBottom.current = true;
-    setAtBottom(true);
-    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
-  };
+  const scrollToBottom = stick.scrollToBottom;
 
   const openTab = (tab: string): void => {
     setRightPanel(sessionId, { activeTab: tab, open: true });
@@ -913,9 +830,9 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
               <MessageList sessionId={sessionId} messages={messages} />
             </div>
           </div>
-          <TurnRail sessionId={sessionId} scrollRef={scrollRef} />
+          <TurnRail sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
           {/* 当前提问滚出上缘后钉在顶部的提问胶囊（点击回跳） */}
-          <QuestionPin sessionId={sessionId} scrollRef={scrollRef} />
+          <QuestionPin sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
           {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方，与 QuestionPin 同款胶囊样式） */}
           {!atBottom && (
             <Tip content={t('scrollToBottom')}>

@@ -41,6 +41,13 @@ async function scroll(el: HTMLElement, position: number) {
   });
 }
 
+/** 滚轮：在滚动生效前把用户意图交给组件（真实实现里这是 compositor 之前的输入事件）。 */
+async function wheel(el: HTMLElement, deltaY: number): Promise<void> {
+  await act(async () => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true }));
+  });
+}
+
 describe('共享阅读区滚动跟随', () => {
   it.each(['wheel', 'touchmove'])('%s 上翻解除跟随，回底后追加继续贴底', async (channel) => {
     const el = await render();
@@ -52,6 +59,53 @@ describe('共享阅读区滚动跟随', () => {
     expect(top).toBe(400);
     el.dispatchEvent(new Event(channel, { bubbles: true }));
     await scroll(el, 1000);
+    height = 1400;
+    await render();
+    expect(top).toBe(1200);
+  });
+
+  // ── 竞争回归：流式期上翻后重渲染不得钉底（同 SessionPage 4.182 契约）──────
+  it('上翻打断后，内容增高触发的重渲染不得把视口拽回底部（位置归属校验）', async () => {
+    const el = await render();
+    expect(top).toBe(800);
+
+    // 输入层立即打断（滚动尚未生效、scrollTop 读数仍是旧的贴底值）。
+    await wheel(el, -120);
+
+    // 流式 drip 撑高内容 → React 重渲染（旧实现在这里无条件钉底）。
+    height = 1400;
+    await render();
+
+    expect(top).toBe(800);
+  });
+
+  it('打断后 scroll 读到 near=true（惯性残帧伪装）不得复挂跟随', async () => {
+    const el = await render();
+    await wheel(el, -120);
+
+    // 构造「near 但未到缘」的读数：scrollHeight 1200 - top 960 - clientHeight 200 = 40
+    // → < 48（near，会被误判成「用户回滚到底」），但 > 12（未真正到底缘）。
+    height = 1200;
+    await scroll(el, 960);
+
+    // 未真实到缘 → 保持离底，且后续增高不得钉底。
+    expect(host.querySelector('button')).toBeTruthy();
+    height = 1500;
+    await render();
+    expect(top).toBe(960);
+  });
+
+  it('滚轮下滚真实到底缘后恢复跟随，新内容继续贴底（不得修成永久离底）', async () => {
+    const el = await render();
+    await wheel(el, -120);
+    await scroll(el, 400);
+    height = 1200;
+    await render();
+    expect(top).toBe(400);
+
+    // 明确向下回滚 + 真实到底缘 → 复挂。
+    await wheel(el, 120);
+    await scroll(el, 1000); // 1200 - 1000 - 200 = 0 → 到底缘
     height = 1400;
     await render();
     expect(top).toBe(1200);
