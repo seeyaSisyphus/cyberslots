@@ -472,6 +472,17 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     ? {
         enabled: s.stt.enabled,
         provider: s.stt.provider,
+        languageCodes: s.stt.languageCodes ?? [],
+        customVocabulary: s.stt.customVocabulary ?? [],
+        // Vertex：只给配置状态，私钥绝不下发（hasPrivateKey 布尔供手机端判断是否已配好）。
+        vertex: s.stt.vertex
+          ? {
+              projectId: s.stt.vertex.projectId,
+              location: s.stt.vertex.location || 'global',
+              clientEmail: s.stt.vertex.clientEmail,
+              hasPrivateKey: !!s.stt.vertex.privateKey && s.stt.vertex.privateKey.trim().length > 0,
+            }
+          : undefined,
         tencentAsr: s.stt.tencentAsr
           ? {
               secretId: s.stt.tencentAsr.secretId,

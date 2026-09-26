@@ -31,7 +31,7 @@ import { Lightbox } from './Lightbox';
 import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
-import { STTClient } from '../services/stt/STTClient';
+import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
@@ -157,7 +157,7 @@ export default function SideChatOverlay({
   const [sttFinalText, setSttFinalText] = useState('');
   const [sttInterim, setSttInterim] = useState('');
   const [sttVolume, setSttVolume] = useState(0);
-  const sttClientRef = useRef<STTClient | null>(null);
+  const sttClientRef = useRef<VoiceClientHolder | null>(null);
   const sttEpochRef = useRef(0);
   const sttActiveRef = useRef(false);
   /** 收尾冲刷在途：stop() 已发出、等待服务端回冲最后稳态结果（onStopped/兜底超时结算）。 */
@@ -309,11 +309,11 @@ export default function SideChatOverlay({
         end: targetEl.selectionEnd,
       };
     }
-    if (!sttClientRef.current) {
-      sttClientRef.current = new STTClient();
-    }
+    // 读 store 最新 settings（闭包捕获值可能因异步 hydrate 或设置变更而过期）
+    const liveStt = useRemoteStore.getState().settings?.stt;
+    if (!sttClientRef.current) sttClientRef.current = new VoiceClientHolder();
+    const clientInstance = sttClientRef.current.acquire(liveStt?.provider);
     const epoch = ++sttEpochRef.current;
-    const clientInstance = sttClientRef.current;
     setSttActive(true);
     setSttReady(false);
     setSttFinalText('');
@@ -386,6 +386,8 @@ export default function SideChatOverlay({
             completeVoiceFinish();
           },
         },
+        // 仅 Vertex provider 消费（腾讯云忽略该参数）
+        resolveLiveOptions(liveStt),
       );
     } catch (err) {
       if (epoch !== sttEpochRef.current) return;

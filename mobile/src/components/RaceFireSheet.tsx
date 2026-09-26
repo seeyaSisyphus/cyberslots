@@ -28,7 +28,7 @@ import { EngineIcon } from './EngineIcon';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
-import { STTClient } from '../services/stt/STTClient';
+import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { haptics } from '../services/haptics';
 import type {
@@ -128,7 +128,7 @@ export default function RaceFireSheet({
   const [sttFinalText, setSttFinalText] = useState('');
   const [sttInterim, setSttInterim] = useState('');
   const [sttVolume, setSttVolume] = useState(0);
-  const sttClientRef = useRef<STTClient | null>(null);
+  const sttClientRef = useRef<VoiceClientHolder | null>(null);
   const sttEpochRef = useRef(0);
   const sttActiveRef = useRef(false);
   /** 收尾冲刷在途：stop() 已发出、等待服务端回冲最后稳态结果（onStopped/兜底超时结算）。 */
@@ -290,11 +290,12 @@ export default function RaceFireSheet({
         end: targetEl.selectionEnd,
       };
     }
-    if (!sttClientRef.current) {
-      sttClientRef.current = new STTClient();
-    }
+    // 本组件常驻挂载（只靠 open 属性控显隐，不随开合卸载），没有重挂载自愈的机会：
+    // 必须读 store 最新 settings 并按 provider 键控实例，否则切换识别服务后静默沿用旧服务商。
+    const liveStt = useRemoteStore.getState().settings?.stt;
+    if (!sttClientRef.current) sttClientRef.current = new VoiceClientHolder();
+    const clientInstance = sttClientRef.current.acquire(liveStt?.provider);
     const epoch = ++sttEpochRef.current;
-    const clientInstance = sttClientRef.current;
     setSttActive(true);
     setSttReady(false);
     setSttFinalText('');
@@ -364,7 +365,10 @@ export default function RaceFireSheet({
           // 收尾冲刷窗口结束（final=1/连接关闭/600ms 到点）：结算全部识别结果落框
           completeVoiceFinish();
         },
-      });
+      },
+      // 仅 Vertex provider 消费（腾讯云忽略该参数）
+      resolveLiveOptions(liveStt),
+      );
     } catch (err) {
       if (epoch !== sttEpochRef.current) return;
       showToast(err instanceof Error ? err.message : '语音识别出错');

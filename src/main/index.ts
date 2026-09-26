@@ -32,6 +32,7 @@ import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteService, registerRemoteIpc } from './remote';
+import { toPublicSettings } from './remote/settingsProjection';
 import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
@@ -642,7 +643,16 @@ function startApp(): void {
     });
     registerRemoteIpc(remote, settings);
     cron.start();
-    registerIpc(sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race, browser, computer, vision, skillService, pet, webBrowser);
+    registerIpc(
+      sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
+      browser, computer, vision, skillService, pet, webBrowser,
+      // 桌面改设置 → 与手机 RPC 路径同口径广播（渲染层经 onSettingsChanged 重载，
+      // 在线手机端经 settings.updated 覆盖权威投影）。两条写入路径共用同一真源。
+      (next) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+        remote?.push('settings.updated', toPublicSettings(next));
+      },
+    );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
     createWindow(settings.get());

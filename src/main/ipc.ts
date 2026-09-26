@@ -120,6 +120,16 @@ export function registerIpc(
   skillService: SkillService,
   pet?: PetWindow,
   webBrowser?: WebBrowserService,
+  /**
+   * 桌面设置变更的跨端广播出口（推 `settings.updated` 给在线手机端）。
+   *
+   * 为什么必须有：桌面 `IPC.settingsSet` 与手机 RPC `settings.update` 是两条独立写入
+   * 路径，但**共享同一个 settings.json 真源**。若桌面写入不广播，手机端会一直拿着旧
+   * 快照渲染与回写——典型后果是用户在桌面改了识别服务（STT provider），手机端仍按
+   * 旧值发起识别，甚至下一次手机改设置时把桌面改动整表覆盖回去。
+   * 由 index.ts 注入（remote 服务在 registerIpc 之后创建，无法直接依赖）。
+   */
+  broadcastSettings?: (next: AppSettings) => void,
 ): void {
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
   if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
@@ -340,6 +350,9 @@ export function registerIpc(
       const swept = sweepOldShards();
       if (swept > 0) log.info('settings', 'log retention changed, swept expired shards', { days: next.logRetentionDays, swept });
     }
+    // 跨端下发：与手机 RPC `settings.update` 同口径（那条走 rpcHandler.broadcastSettings）。
+    // 两条写入路径共用同一 settings.json 真源，只写不推会让手机端持旧快照渲染与回写。
+    broadcastSettings?.(next);
     return next;
   });
   // 数据目录：get 返回本次启动生效目录；set 写指针文件（'' = 恢复默认），

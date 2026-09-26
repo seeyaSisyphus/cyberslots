@@ -38,8 +38,8 @@ describe('TencentAsrAuth', () => {
   it('buildTencentAsrWsUrl 应当生成合法的腾讯云 ASR WebSocket 握手 URL', () => {
     const url = buildTencentAsrWsUrl(
       {
-        secretId: 'AKIDtest-redacted',
-        secretKey: 'test-secret-key-redacted',
+        secretId: 'AKIDtest-signed-url',
+        secretKey: 'test-secret-key',
         appId: '1250000000',
         engineModelType: '16k_zh',
       },
@@ -47,7 +47,7 @@ describe('TencentAsrAuth', () => {
     );
 
     expect(url.startsWith(`wss://${TENCENT_ASR_HOST}/asr/v2/1250000000?`)).toBe(true);
-    expect(url).toContain('secretid=AKIDtest-redacted');
+    expect(url).toContain('secretid=AKIDtest-signed-url');
     expect(url).toContain('voice_id=test_voice_123');
     expect(url).toContain('engine_model_type=16k_zh');
     expect(url).toContain('signature=');

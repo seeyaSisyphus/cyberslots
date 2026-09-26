@@ -1,6 +1,6 @@
-# 4.93 实时语音识别（STT）服务 · 腾讯云 ASR 独占 WebSocket 预签名直连 · 协议时序/握手契约修正 · 移动端 16kHz PCM 实时流式转写与浮层声浪交互重构
+# 4.93 实时语音识别（STT）服务 · 双 provider（腾讯云 ASR 预签名直连 / Vertex Gemini Live 短令牌直连）· 协议时序/握手契约修正 · 移动端 16kHz PCM 实时流式转写与浮层声浪交互重构
 
-> 2026-08-29 落地 · 极简轻量、零中继转发的跨端实时语音转文字（STT）体系：桌面主进程收敛为纯内存 HMAC-SHA1 预签名 URL 签发（`stt.getTencentSignedUrl` RPC），彻底移除冗余的 Vertex AI / OpenAI 兼容 / 原生驱动以及桌面音频中继代理；设置页提供独立「语音输入」配置子页与麦克风实时调试器；移动端 PWA 基于 Web Audio API 采集 16kHz 16-bit Mono PCM 音频按 200ms 分块，直接通过 WebSocket 与腾讯云 ASR v2 建立双向流式识别（零桌面带宽/CPU 转发瓶颈）；严格遵循腾讯云官方 WebSocket 协议规范，收口 AppId 必填强校验、服务端 `code=0` 握手确认首帧推流时序与错误码无损透传，配合全局 React ErrorBoundary 错误兜底卡片，提供毫秒级低延迟与高精度的中英文语音输入体验；移动端转写浮层经历纯净化与单手人体工学交互重构，左侧由音量驱动的音频波浪脉冲实时律动，录音按钮右移至发送按钮左邻大拇指黄金操作区。
+> 2026-08-29 落地 · 2026-09-26 回归双 provider · 极简轻量、零中继转发的跨端实时语音转文字（STT）体系：桌面主进程为两条链路**分别**签发凭据 —— 腾讯云走纯内存 HMAC-SHA1 预签名 URL（`stt.getTencentSignedUrl`），Vertex 走 Service Account 换取的 1 小时短期 `access_token`（`stt.getVertexToken`）；两条链路的**音频都不过桌面**。2026-08-29 曾整体移除 Vertex AI / OpenAI 兼容 / 原生驱动以及桌面音频中继代理，2026-09-26 按用户要求以**零中转直连**形态回归 Vertex（非恢复当年那套音频中转），并把配置入口归位桌面；设置页提供独立「语音输入」配置子页与麦克风实时调试器；移动端 PWA 基于 Web Audio API 采集 16kHz 16-bit Mono PCM 音频按约 100ms 分块，经统一工厂按 provider 分派到腾讯云 ASR v2 或 Vertex Live 的 WebSocket 双向流式识别；严格遵循各服务官方协议规范，收口 AppId 必填强校验、服务端 `code=0` 握手确认首帧推流时序与错误码无损透传，配合全局 React ErrorBoundary 错误兜底卡片，提供毫秒级低延迟与高精度的中英文语音输入体验；移动端转写浮层经历纯净化与单手人体工学交互重构，左侧由音量驱动的音频波浪脉冲实时律动，录音按钮右移至发送按钮左邻大拇指黄金操作区。
 
 ---
 
@@ -11,7 +11,8 @@
 ### 1. 架构演进与极简预签名直连（彻底移除中继与冗余引擎）
 - **传统桌面中继瓶颈**：若移动端录音先发给桌面 Electron 主进程、再由桌面转发给云端 ASR，会造成「移动端录音 → 桌面转发 → 云端识别 → 桌面回包 → 移动端上屏」的双重网络往返与桌面 CPU/带宽额外消耗；
 - **腾讯云 ASR 预签名直连（WebSocket API v2）**：桌面端仅负责存储密钥并纯内存计算 HMAC-SHA1 预签名 WebSocket URL，移动端直接连接腾讯云 `wss://asr.cloud.tencent.com/asr/v2/{appId}`，实现零中继转发、毫秒级临时结果（`interim`）流式上屏与确定结果（`final`）上屏；
-- **架构极简收敛**：移除 Vertex AI（Gemini 驱动、VertexAuth、代理探测）、OpenAI 兼容与系统原生驱动抽象（`types.ts`、`STTService.ts`、`TencentAsrLiveDriver.ts`、中继 RPC 端点 `stt.liveStart/liveChunk/liveEnd/liveAbort/getToken/importVertexCredentials` 全部删除），全链路收敛为高可用、低延迟的腾讯云 ASR 独占预签名直连架构。
+- **架构极简收敛（2026-08-29）**：移除 Vertex AI（Gemini 驱动、VertexAuth、代理探测）、OpenAI 兼容与系统原生驱动抽象（`types.ts`、`STTService.ts`、`TencentAsrLiveDriver.ts`、中继 RPC 端点 `stt.liveStart/liveChunk/liveEnd/liveAbort/getToken/importVertexCredentials` 全部删除），全链路收敛为高可用、低延迟的腾讯云 ASR 独占预签名直连架构。
+  **2026-09-26 修订**：按用户要求**以零中转直连形态回归 Vertex**（见本篇 §⑪）—— 恢复的**不是**被删掉的那套「手机 → 中继 → 桌面 → 云端」音频中转（该删除理由今天依然成立：双重往返 + 桌面 CPU/带宽消耗，且 relay 禁止 client→host 二进制帧、音频只能 base64 膨胀 4/3），而是「桌面持 SA JSON 签短期令牌、手机凭 token 直连、音频不过桌面」的新形态；同时把配置入口从手机归位到桌面（认证与存储本就在桌面）。
 
 ### 2. 根因分析（黄金判据：功能设计遗漏与协议契约收口）
 1. **腾讯云 ASR 握手协议契约遗漏与 1006 异常断开（功能设计遗漏与协议契约收口）**：
@@ -139,6 +140,40 @@
      - **迟到 final 归一化去重（`sentenceDedupeKey`）**：去除文本首尾两端的空白符与常见中英文句读标点（`。，！？；：、,.!?;:'"“”‘’…—~·`），服务端迟到的 final 帧若与已提升的稳态内容同义，去重后平滑吸收，避免产生双份重复文字；且结算时不再误清当前分句的 interim。
   4. **研发契约固化（`AGENTS.md` 契约 167）**：
      - 严格约束 `STTClient.stop()` 内部定时器清理责任，规范移动端全场景语音输入停止收尾必须遵循「异步冲刷窗口 + 关键动作同步结算」两段式状态机。
+
+### ⑪ STT 双 provider 回归（腾讯云 / Vertex Gemini Live 并存 · 零中转短令牌直连 · 配置入口归位桌面）
+
+- **业务背景与判据**：
+  2026-08-29 曾把 STT 收敛为腾讯云独占并整体移除 Vertex 链路（见本篇开篇）。本轮用户重新引入 Vertex —— 但**不是**恢复当年那套「手机→中继→桌面→云端」的音频中转，而是要求「手机端零中转直连」；用户同时明确「认证与存储都在桌面，手机只消费签发的令牌」，故配置入口也必须落在桌面。
+  判据为**功能设计遗漏（补齐第二 provider 与配置入口归位）**：单 provider 时代的假设（实例可缓存、provider 不会被改、配置入口在哪都行）在双 provider 下逐条失效。
+  真机探针先证实了可行性边界（`scripts/probe-vertex-live.mjs`，真实 SA 凭据 + 真实端点，3×1 矩阵）：**`?access_token=` 查询参数可用**（612ms）、`Authorization` 头可用但**浏览器设不了**（`new WebSocket()` 只接受 url + protocols）、`Sec-WebSocket-Protocol` 被服务端拒绝（`Server sent no subprotocol`）。故浏览器侧唯一可行通道是查询参数 —— 这也决定了 token 必须是短期的。
+
+- **① 共享协议（`src/shared/stt.ts`）** —— `STTProviderType` 扩为 `'tencent-asr' | 'gemini-vertex'`（`DEFAULT_STT_PROVIDER` 保持腾讯云）；新增 `VertexCredentials` / `PublicVertexCredentials` / `STTLiveSessionOptions`，以及端点与报文组装的**纯函数单一真源**：`buildVertexLiveHost`（`global → aiplatform.googleapis.com`；`us`/`eu → aiplatform.{loc}.rep.googleapis.com`；其余 `{loc}-aiplatform.googleapis.com`）、`buildVertexLiveUrl`、`buildVertexModelPath`、`GEMINI_TRANSCRIBE_LIVE_MODEL`（`gemini-3.5-transcribe-live-preview`，**Vertex 侧模型 ID 与 AI Studio 侧不同名**）。另有 `normalizePrivateKeyPem` / `parseVertexServiceAccountJson` / `resolveVertexCredentialsPatch` 三个纯函数 —— 桌面渲染层、桌面 sanitize、手机 RPC **三处共用同一口径**，杜绝双端解析漂移。
+
+- **② 桌面持凭据并签发短期令牌（`src/main/stt/vertex/VertexAuth.ts` + `rpcHandler.ts`）** —— 私钥**只存桌面** `settings.json`；`createVertexJwtAssertion` 用 node `crypto` 纯 RS256 签 JWT（不引 Google SDK），`getVertexAccessToken` 换 OAuth2 token 并缓存（提前 5 分钟视为过期）；新增 RPC `stt.getVertexToken` **只回 token / project / location / model**，私钥绝不出现于任何返回值、事件或公开投影（`toPublicSettings` 只给 `hasPrivateKey` 布尔）。
+  **`?access_token=` 的权衡已写入注释**：token 会进 URL、可能落中间设备日志，故必须短期（1 小时）且由桌面按需签发，绝不用长期凭据。
+
+- **③ 手机端直连客户端（`mobile/src/services/stt/VertexLiveClient.ts`）** —— 复用既有 `AudioCapture`（16kHz/16-bit/mono/约 100ms 分块，与 Gemini 要求**完全一致，采集层零改动**），协议层换为 Vertex Live：setup 帧用 `generationConfig.responseModalities: ['TEXT']` + `inputAudioTranscription`（**转写模型的配法与对话 agent 不同**），音频帧为 `realtime_input.audio.{mime_type,data}`，收 `interimInputTranscription`（投机性部分结果）/ `inputTranscription`（定稿）。
+  **逐字搬用 `STTClient` 已验证的状态机**（这是上一版最值钱的部分）：`generation` 代际作废、`stopTimer` 跨会话看门狗、`stopFlushPending` 两段式收尾冲刷、迟到建连丢弃（gen + ws 双条件）、`safeDispatch` 组件回调异常隔离。
+
+- **④ 统一工厂与 provider 键控（`mobile/src/services/stt/voiceClient.ts`）** —— `createVoiceClient(provider)` 按 provider 造实例；`resolveLiveOptions` 归一化两 provider 的回调形状（Vertex 无腾讯云的 `slice_type` 分句链，故 interim 归一为 `sliceType=1` —— 已核实**不丢句**：结算时 `completeVoiceFinish` 会把残留 interim 一并 join 落框）。
+  `VoiceClientHolder` 按 **provider 键控**：provider 变化时 `abort()` 旧实例并重建。**这是必须的** —— 四个 composer 里 `CronSheet` / `RaceFireSheet` 是**常驻挂载**（只靠 `open` 属性控显隐、组件不卸载），旧实例缓存会跨 provider 切换存活，导致「切到 Vertex 后仍走腾讯云签名」或反之。
+
+- **⑤ 配置入口归位桌面（`SettingsVoice.tsx` / `mobile/src/pages/SettingsPage.tsx`）** —— 桌面设置页补齐 provider 选择 + **整段 SA JSON 粘贴导入**（主路径）+ 逐字段兜底（projectId / location / clientEmail / privateKey，私钥留空 = 保留原有）；手机端**只保留 provider 切换 + 配置状态提示**（已配置则显示项目名，未配置则引导去桌面），删除全部凭据输入框 —— 与「认证与存储在桌面」的架构事实对齐。
+  桌面粘贴框做**就地校验**：`parseVertexServiceAccountJson` 失败时显示错误行且不提交，避免畸形 JSON 静默无反应。
+
+- **⑥ 桌面写入路径的凭据保全（`settings.ts`）** —— `sanitizeSTTSettings` 新增可选第二参 `currentVertex`：写入路径（`set()`）传入当前凭据，**加载期（migrate）不传**（维持「不完整即丢弃」的消毒语义）。修的是「用户在桌面全选删除 projectId 准备重输 → patch 带空字段 → 判为三字段不齐 → 整套凭据连同私钥被静默删除且重输也救不回」—— 该缺陷根因是**两条写入路径调用同一共享函数时兜底参数不一致**（手机 RPC 路径传了 `curVertex`，桌面路径漏传）。
+
+- **⑦ 跨端设置广播补齐（`ipc.ts` + `index.ts`）** —— 桌面 `IPC.settingsSet` 此前**只写不广播**（手机 RPC `settings.update` 那条是广播的），而两条路径**共享同一 `settings.json` 真源** → 桌面改了识别服务，手机端一直拿旧快照渲染，甚至下次手机改设置时把桌面改动整表覆盖回去。`registerIpc` 新增 `broadcastSettings` 注入参数（`remote` 在它之后创建、拿不到），`index.ts` 接线为 `webContents.send(IPC.settingsChanged)` + `remote.push('settings.updated', toPublicSettings(next))`，与手机 RPC 路径**完全同口径**。
+
+- **⑧ 敏感凭据清理** —— `scripts/probe-tencent-asr.mjs` 与 `src/main/stt/stt.test.ts` 中**硬编码的真实腾讯云密钥**改为环境变量 / 假凭据（该密钥仍存于历史提交，需用户自行轮换）；手机端 `SettingsPage` 里以泄露密钥前缀充当示例的 placeholder 一并清除。
+
+- **⑨ 验证** —— **真机探针（真实凭据 + 真实端点）**：`scripts/probe-vertex-live.mjs` 判定三种认证通道可用性；真实中文语音（Windows SAPI 合成，7.2 秒 16kHz PCM）经仓库真实实现（`buildVertexLiveUrl` / `buildVertexModelPath`）直连 Vertex，**6/6 关键词命中**（`你好世界，这是一次语音识别测试，请把这句话转成文字。`，自动加标点），interim 增量 8 帧正常；从含**字面 `\n`** 的整段 SA JSON 走 parse → 归一化 → 真签 JWT → **真换 OAuth2 token 成功**（验证用户主路径可用）。
+  回归锚点 **111 例**（`src/main/stt/` 6 + `VertexAuth.test.ts` 18 + `settings.sttVertex.test.ts` 14 + `rpcHandler.sttPatch.test.ts` 18 + `VertexLiveClient.test.ts` 11 + `voiceClient.test.ts` 12 + `sttInsert.test.ts` 9 + `STTClient.test.ts` 9 + `SessionPage.voice.test.tsx` 10 + `CronSheet/RaceFireSheet.voice.test.tsx` 各 2），`npm run typecheck` 三配置（node / web / mobile，含 hooks-guard / check-reuse / ui-guard）零错误。
+  **可失败性自检（契约 203）**：① 去掉签名前归一化 → 4 条从三层同时报红；② `VoiceClientHolder` 忽略 provider 变化 → 2 条报红；③ blob 导入分支失效 → 2 条报红；④ 桌面 sanitize 去掉 current 兜底 → 3 条报红；⑤ 归一化失效 → 8 条报红。均还原后复绿。
+  三轮独立对抗审核（含 opus 两轮）：第一轮 0 阻断 / 2 主要（字面 `\n` 私钥必炸、provider 切换不生效）已复现并修复；第二轮 0 阻断 / 0 主要，1 条主要（桌面清空字段删整套凭据）+ 3 条次要已修；第三轮 0 阻断 / 1 主要（同桌面凭据保全）已修并补锚点。
+  **待用户实测**：手机 + VPN 真机端到端（本机只能验证到协议层与 Node 层，麦克风采集与手机跨境链路需实机确认）。
+  **已知边界（协议事实，非缺陷）**：Vertex 流式不支持说话人分离、仅话语级时间戳；单会话上限约 10 分钟（未接 session resumption）；模型仅 `global` 区域可用，境内需代理。
 ---
 ## 验证
 
@@ -179,6 +214,16 @@
 - `mobile/src/store/remoteStore.ts`（移除 sttMode 路由持久化残留）
 - `mobile/src/main.tsx`（错误边界挂载与全局错误监听）
 - `mobile/src/services/stt/sttInsert.test.ts`（光标插入算法 9 项全覆盖单元测试）
+- `src/shared/stt.ts`（双 provider 类型与数据模型；Vertex 端点/报文组装、SA JSON 解析与私钥归一化的**纯函数单一真源**）
+- `src/main/stt/vertex/VertexAuth.ts`（RS256 JWT 签发、OAuth2 token 交换与缓存、`issueVertexClientToken`；re-export 共享解析函数）
+- `src/main/stt/vertex/VertexAuth.test.ts`（18 例：JWT 断言、token 缓存、错误路径、字面 `\n` 私钥归一化端到端）
+- `src/main/config/settings.sttVertex.test.ts`（14 例：桌面 sanitize 的双 provider 消毒、字面 `\n` 归一化、**写入路径凭据保全**、provider 不被强制收敛）
+- `src/main/remote/rpcHandler.sttPatch.test.ts`（18 例：远程补丁消毒的凭据保全、整段 SA JSON 导入优先级与降级、投影形态补丁不抹凭据）
+- `mobile/src/services/stt/VertexLiveClient.ts`（Vertex Live 直连客户端：复用 `AudioCapture`，沿用 `STTClient` 的代际作废/收尾冲刷/异常隔离状态机）
+- `mobile/src/services/stt/VertexLiveClient.test.ts`（11 例：端点组装、setup 报文、transcript 提取）
+- `mobile/src/services/stt/voiceClient.ts`（provider 中立工厂 `createVoiceClient` / `resolveLiveOptions` + **按 provider 键控**的 `VoiceClientHolder`）
+- `mobile/src/services/stt/voiceClient.test.ts`（12 例：provider 分派、回调归一化、holder 切换作废重建）
+- `scripts/probe-vertex-live.mjs`（Vertex Live 认证通道真机探针：`Authorization` 头 / `?access_token=` / `Sec-WebSocket-Protocol` 三模式矩阵；凭据只从参数或环境变量读，不落库不硬编码）
 - `docs/features/04-features/04-93-voice-stt-tencent-vertex.md`（本功能详解文档）
 - `docs/features/04-features/README.md`（模块总表 4.93 标题对齐）
 - `docs/features/index.md`（总指引更新）

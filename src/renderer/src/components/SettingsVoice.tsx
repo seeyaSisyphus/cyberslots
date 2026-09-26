@@ -8,7 +8,7 @@ import { useState } from 'react';
 import { Eye, EyeOff, Mic, ShieldCheck } from 'lucide-react';
 import type { AppSettings } from '@shared/types';
 import type { STTSettings } from '@shared/stt';
-import { defaultSTTSettings } from '@shared/stt';
+import { defaultSTTSettings, parseVertexServiceAccountJson } from '@shared/stt';
 import { useT } from '../i18n';
 import { Section, Toggle } from './SettingsView';
 import { Select } from './Select';
@@ -52,6 +52,31 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
     });
   };
 
+  /**
+   * Vertex 凭据补丁。
+   *
+   * 私钥传空串表示「保留原有」（与手机端 RPC 同口径）——桌面表单不回显已存私钥，
+   * 故空串必须视为「未改动」而非「清空」，否则用户改任何其他字段都会抹掉凭据。
+   * serviceAccountJson 为整段导入通道，由主进程 sanitize 拆解（共享 resolveVertexCredentialsPatch）。
+   */
+  const patchVertex = (
+    patch: Partial<NonNullable<STTSettings['vertex']>> & { serviceAccountJson?: string },
+  ): void => {
+    const next = {
+      ...vertex,
+      ...(patch.projectId !== undefined ? { projectId: patch.projectId } : {}),
+      ...(patch.location !== undefined ? { location: patch.location } : {}),
+      ...(patch.clientEmail !== undefined ? { clientEmail: patch.clientEmail } : {}),
+      // 私钥只在用户实际输入非空内容时才覆盖
+      ...(patch.privateKey !== undefined && patch.privateKey.length > 0
+        ? { privateKey: patch.privateKey }
+        : {}),
+      // 整段导入通道透传给主进程拆解
+      ...(patch.serviceAccountJson ? { serviceAccountJson: patch.serviceAccountJson } : {}),
+    };
+    patchStt({ vertex: next as NonNullable<STTSettings['vertex']> });
+  };
+
   return (
     <Section title={t('sttSection')}>
       <div className="space-y-4">
@@ -65,6 +90,131 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
         </div>
 
         {stt.enabled && (
+          <div className="space-y-3.5 rounded-xl border border-line p-4">
+            {/* 识别服务选择：认证与存储在桌面完成（桌面签短期 token 给手机直连） */}
+            <div className="flex items-center justify-between gap-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-ui font-medium">{t('sttProviderLabel')}</div>
+                <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('sttProviderHint')}</div>
+              </div>
+              <Select
+                className={`${SELECT_CLS} max-w-[220px]`}
+                value={stt.provider}
+                onChange={(v) => patchStt({ provider: v as STTSettings['provider'] })}
+              >
+                <option value="tencent-asr">{t('sttProviderTencent')}</option>
+                <option value="gemini-vertex">{t('sttProviderVertex')}</option>
+              </Select>
+            </div>
+          </div>
+        )}
+
+        {stt.enabled && stt.provider === 'gemini-vertex' && (
+          <div className="space-y-3.5 rounded-xl border border-line p-4">
+            <div className="flex items-center gap-2 text-ui font-medium">
+              <Mic size={15} className="text-accent" />
+              <span>{t('sttVertexTitle')}</span>
+            </div>
+
+            {/* 整段 SA JSON 一键导入（主路径） */}
+            <div>
+              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
+                {t('sttVertexPasteJson')}
+              </label>
+              <textarea
+                rows={3}
+                className={`${MONO_INPUT_CLS} resize-y ${saJsonError ? 'border-err' : ''}`}
+                placeholder='{"type":"service_account","project_id":"...","private_key":"..."}'
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  if (!raw.startsWith('{')) {
+                    setSaJsonError('');
+                    return;
+                  }
+                  // 就地校验并给出反馈：否则粘贴截断/损坏的 JSON 时界面毫无反应，
+                  // 用户只能自己猜为什么没生效（凭据本身不会丢，但无从排查）。
+                  try {
+                    parseVertexServiceAccountJson(raw);
+                    setSaJsonError('');
+                  } catch (err) {
+                    setSaJsonError((err as Error).message);
+                    return; // 校验不通过不提交，保留原凭据
+                  }
+                  // 交给 sanitize 拆解（与手机端同一条链路）；非受控输入不吞用户编辑
+                  patchVertex({ serviceAccountJson: raw });
+                }}
+              />
+              {saJsonError ? (
+                <div className="mt-1 text-[11px] text-err">
+                  {t('sttVertexJsonInvalid')}：{saJsonError}
+                </div>
+              ) : (
+                <div className="mt-1 text-[11px] text-ink-faint">{t('sttVertexPasteJsonHint')}</div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
+                  {t('sttVertexProjectId')}
+                </label>
+                <input
+                  type="text"
+                  className={MONO_INPUT_CLS}
+                  placeholder="my-gcp-project"
+                  value={vertex.projectId}
+                  onChange={(e) => patchVertex({ projectId: e.target.value.trim() })}
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
+                  {t('sttVertexLocation')}
+                </label>
+                <input
+                  type="text"
+                  className={MONO_INPUT_CLS}
+                  placeholder="global"
+                  value={vertex.location}
+                  onChange={(e) => patchVertex({ location: e.target.value.trim().toLowerCase() })}
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
+                {t('sttVertexClientEmail')}
+              </label>
+              <input
+                type="text"
+                className={MONO_INPUT_CLS}
+                placeholder="svc@project.iam.gserviceaccount.com"
+                value={vertex.clientEmail}
+                onChange={(e) => patchVertex({ clientEmail: e.target.value.trim() })}
+              />
+            </div>
+
+            <div>
+              <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
+                {t('sttVertexPrivateKey')}
+              </label>
+              <div className="relative">
+                <textarea
+                  rows={3}
+                  className={`${MONO_INPUT_CLS} resize-y pr-8`}
+                  placeholder={hasVertexKey ? t('sttVertexKeyConfigured') : '-----BEGIN PRIVATE KEY-----'}
+                  onChange={(e) => patchVertex({ privateKey: e.target.value })}
+                />
+                <span className="absolute right-2 top-2 text-ink-faint">
+                  <ShieldCheck size={14} />
+                </span>
+              </div>
+              <div className="mt-1 text-[11px] text-ink-faint">{t('sttVertexPrivateKeyHint')}</div>
+            </div>
+          </div>
+        )}
+
+        {stt.enabled && stt.provider === 'tencent-asr' && (
           <div className="space-y-3.5 rounded-xl border border-line p-4">
             <div className="flex items-center gap-2 text-ui font-medium">
               <Mic size={15} className="text-accent" />

@@ -10,7 +10,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 import type { AppSettings, BrowserUseSettings, ContextFallbackRule, DocumentAttachmentSettings, EngineDefaults, EngineId, MotionPack, PricingCurrency, PricingEntry, PricingTier, RemoteDeviceRecord, RemoteSettings, ShadowGitSettings, SubagentRole, VisionTarget, WindowBounds } from '@shared/types';
-import { defaultSTTSettings, type STTSettings } from '@shared/stt';
+import { defaultSTTSettings, resolveVertexCredentialsPatch, type STTProviderType, type STTSettings } from '@shared/stt';
 import type { WebBrowserSettings } from '@shared/webBrowser';
 import { WEB_VIEWPORT_PRESETS } from '@shared/webBrowser';
 import { sanitizeManagedSkillEntries, sanitizeMcpServerEntries } from '@shared/extensionRegistry';
@@ -522,11 +522,45 @@ function sanitizeBrowserUseSettings(
     devtoolsReadPolicy: s.devtoolsReadPolicy === 'session' || s.devtoolsReadPolicy === 'off' ? s.devtoolsReadPolicy : d.devtoolsReadPolicy,
   };
 }
-/** 语音转文字（STT）设置消毒：字段级非法回退默认值；provider 强制收敛为 tencent-asr。 */
-function sanitizeSTTSettings(raw: unknown): STTSettings {
+/**
+ * 语音转文字（STT）设置消毒：字段级非法回退默认值。
+ *
+ * provider 允许 'tencent-asr' 与 'gemini-vertex' 两值（双 provider 可切换）；
+ * 非法值回退默认 provider。Vertex 私钥只存桌面，消毒时保留原值不做任何下发。
+ *
+ * @param currentVertex 已存凭据。**写入路径必须传**：用户清空某个字段（典型：全选删除
+ *   projectId 准备重输）时，patch 会带上「该字段为空、其余字段完整」的对象；不传 current
+ *   则三字段不齐 → 返回 null → 整套凭据连同私钥被静默删除，用户重输也救不回来。
+ *   加载期（migrate）不传，维持「不完整即丢弃」的消毒语义。
+ */
+function sanitizeSTTSettings(
+  raw: unknown,
+  currentVertex?: STTSettings['vertex'],
+): STTSettings {
   const d = defaultSTTSettings();
   if (!raw || typeof raw !== 'object') return d;
   const s = raw as Record<string, unknown>;
+
+  const provider: STTProviderType =
+    s.provider === 'tencent-asr' || s.provider === 'gemini-vertex' ? s.provider : d.provider;
+
+  const languageCodes = Array.isArray(s.languageCodes)
+    ? s.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
+    : d.languageCodes;
+  const customVocabulary = Array.isArray(s.customVocabulary)
+    ? s.customVocabulary
+        .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+        .map((c) => c.trim())
+        .slice(0, 1000) // 官方上限 1000 词
+    : d.customVocabulary;
+
+  let vertex: STTSettings['vertex'] = undefined;
+  if (s.vertex && typeof s.vertex === 'object') {
+    // 拆解与归一化的单一实现放在 @shared/stt（桌面渲染层与手机 RPC 共用同一口径）：
+    // 整段 SA JSON 优先、逐字段兜底、字面 \n 还原、三字段不齐则回落 current（保留原凭据）。
+    const resolved = resolveVertexCredentialsPatch(s.vertex as Record<string, unknown>, currentVertex);
+    if (resolved) vertex = resolved;
+  }
 
   let tencentAsr: STTSettings['tencentAsr'] = undefined;
   if (s.tencentAsr && typeof s.tencentAsr === 'object') {
@@ -548,7 +582,10 @@ function sanitizeSTTSettings(raw: unknown): STTSettings {
 
   return {
     enabled: typeof s.enabled === 'boolean' ? s.enabled : d.enabled,
-    provider: 'tencent-asr',
+    provider,
+    languageCodes,
+    customVocabulary,
+    ...(vertex ? { vertex } : {}),
     ...(tencentAsr ? { tencentAsr } : {}),
   };
 }
@@ -1127,7 +1164,12 @@ export class SettingsStore {
     if (patch.remote !== undefined) clean.remote = sanitizeRemoteSettings(patch.remote);
     if (patch.errorRetry !== undefined) clean.errorRetry = sanitizeErrorRetry({ ...this.get().errorRetry, ...patch.errorRetry });
     if (patch.shadowGit !== undefined) clean.shadowGit = sanitizeShadowGitSettings({ ...this.get().shadowGit, ...patch.shadowGit });
-    if (patch.stt !== undefined) clean.stt = sanitizeSTTSettings({ ...(this.get().stt ?? defaultSTTSettings()), ...patch.stt });
+    // 写入路径必须传 current：用户清空某字段（如全选删除 projectId 准备重输）时
+    // patch 带空字段，无兜底会把整套 Vertex 凭据连同私钥静默删掉。
+    if (patch.stt !== undefined) clean.stt = sanitizeSTTSettings(
+      { ...(this.get().stt ?? defaultSTTSettings()), ...patch.stt },
+      this.get().stt?.vertex,
+    );
     // engineDefaults 是「每引擎一条」映射：按引擎维度合并（未提供的引擎保留原值，
     //  '' / null / 纯空白 = 清除该字段），避免部分表写入洗掉其它引擎的默认值。
     if (patch.engineDefaults !== undefined) {

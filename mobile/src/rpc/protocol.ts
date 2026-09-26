@@ -1167,7 +1167,7 @@ export type RemoteEngineSettingsCatalog = Partial<
   >
 >;
 
-export type STTProviderType = 'tencent-asr';
+export type STTProviderType = 'tencent-asr' | 'gemini-vertex';
 
 export interface PublicTencentASRCredentials {
   secretId: string;
@@ -1177,16 +1177,39 @@ export interface PublicTencentASRCredentials {
   hotwordId?: string;
 }
 
+/** Vertex 脱敏公开凭据：只给配置状态，私钥永不下发（hasPrivateKey 供手机端判断是否已配好）。 */
+export interface PublicVertexCredentials {
+  projectId: string;
+  location: string;
+  clientEmail: string;
+  hasPrivateKey: boolean;
+}
+
 export interface PublicSTTSettings {
   enabled: boolean;
-  /** 固定 'tencent-asr'；保留该字段仅为兼容旧配置。 */
   provider: STTProviderType;
+  /** Vertex 专用：识别语言偏置（BCP-47，空数组 = 自动检测并允许代码混合）。 */
+  languageCodes: string[];
+  /** Vertex 专用：自定义词汇偏置。 */
+  customVocabulary: string[];
+  vertex?: PublicVertexCredentials;
   tencentAsr?: PublicTencentASRCredentials;
 }
 
 export interface PublicSTTSettingsPatch {
   enabled?: boolean;
   provider?: STTProviderType;
+  languageCodes?: string[];
+  customVocabulary?: string[];
+  vertex?: {
+    projectId?: string;
+    location?: string;
+    clientEmail?: string;
+    /** 仅在更新私钥时传入；传空串或省略表示保留原有私钥。 */
+    privateKey?: string;
+    /** 便捷导入：整段 Service Account JSON（桌面会拆解出三个字段）。 */
+    serviceAccountJson?: string;
+  };
   tencentAsr?: {
     secretId?: string;
     secretKey?: string;

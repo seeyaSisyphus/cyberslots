@@ -111,6 +111,8 @@ import { getProviderQuotas } from '../usage/providerQuota';
 import { queryOmpQuota } from '../usage/ompQuota';
 import { listSlashItems } from '../slash/slashService';
 import { buildTencentAsrWsUrl, generateTencentVoiceId } from '../stt/tencent/TencentAsrAuth';
+import { issueVertexClientToken } from '../stt/vertex/VertexAuth';
+import { GEMINI_TRANSCRIBE_LIVE_MODEL, resolveVertexCredentialsPatch, type STTProviderType } from '@shared/stt';
 import type { TerminalService } from '../terminal/TerminalService';
 import { SCREENCAST_ERR } from './inputUnlock';
 import type { ScreencastHub } from './screencastHub';
@@ -435,6 +437,7 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
       const rawStt = p.stt as Record<string, unknown>;
       const curStt = current.stt;
       const curTencent = curStt?.tencentAsr;
+      const curVertex = curStt?.vertex;
 
       let nextTencent = curTencent;
       if (rawStt.tencentAsr && typeof rawStt.tencentAsr === 'object' && !Array.isArray(rawStt.tencentAsr)) {
@@ -454,9 +457,34 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
         };
       }
 
+      // Vertex 凭据：与腾讯云同口径——私钥传空串表示「保留原有」，绝不因手机端
+      // 未回传私钥（它本来就看不到）而把已配置的凭据清空。
+      // 拆解/归一化的单一实现在 @shared/stt（与桌面 sanitize 同口径）。
+      let nextVertex = curVertex;
+      if (rawStt.vertex && typeof rawStt.vertex === 'object' && !Array.isArray(rawStt.vertex)) {
+        const resolved = resolveVertexCredentialsPatch(rawStt.vertex as Record<string, unknown>, curVertex);
+        if (resolved) nextVertex = resolved;
+      }
+
+      const rawProvider = rawStt.provider;
+      const provider: STTProviderType =
+        rawProvider === 'tencent-asr' || rawProvider === 'gemini-vertex'
+          ? rawProvider
+          : (curStt?.provider ?? 'tencent-asr');
+
       patch.stt = {
         enabled: typeof rawStt.enabled === 'boolean' ? rawStt.enabled : (curStt?.enabled ?? false),
-        provider: 'tencent-asr',
+        provider,
+        languageCodes: Array.isArray(rawStt.languageCodes)
+          ? rawStt.languageCodes.filter((c): c is string => typeof c === 'string' && c.trim().length > 0).map((c) => c.trim())
+          : (curStt?.languageCodes ?? []),
+        customVocabulary: Array.isArray(rawStt.customVocabulary)
+          ? rawStt.customVocabulary
+              .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+              .map((c) => c.trim())
+              .slice(0, 1000)
+          : (curStt?.customVocabulary ?? []),
+        ...(nextVertex ? { vertex: nextVertex } : {}),
         ...(nextTencent ? { tencentAsr: nextTencent } : {}),
       };
     }
@@ -849,6 +877,8 @@ export class RpcHandler {
       // ---------------------------------------------------------- STT 语音输入
       case 'stt.getTencentSignedUrl':
         return this.sttGetTencentSignedUrl();
+      case 'stt.getVertexToken':
+        return await this.sttGetVertexToken();
       case 'device.ping': {
         this.deps.registry.touchLastSeen(ctx.deviceId);
         return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
@@ -3202,6 +3232,50 @@ export class RpcHandler {
   }
 
   // ---------------------------------------------------------- STT 语音识别 RPC
+  /**
+   * stt.getVertexToken — 桌面持 Service Account JSON 签发短期 access_token；
+   * 手机拿到后凭 `?access_token=` 直连 Vertex AI Live WebSocket，音频不经过桌面。
+   *
+   * 真机实测（scripts/probe-vertex-live.mjs，2026-09-25）：Vertex Live 端点接受查询参数
+   * 认证（Authorization 头浏览器无法设置，Sec-WebSocket-Protocol 被服务端拒绝），
+   * 故这是手机端零中转直连的唯一可行路径。
+   *
+   * 安全：只回 token 与 project/location，**永不回私钥**；token 不落盘、不复用过期值。
+   */
+  private async sttGetVertexToken(): Promise<{
+    accessToken: string;
+    expiresInSec: number;
+    projectId: string;
+    location: string;
+    model: string;
+  }> {
+    const creds = this.deps.settings.get().stt?.vertex;
+    if (!creds?.projectId || !creds?.clientEmail || !creds?.privateKey) {
+      log.warn(SCOPE, 'STT Vertex token 被拒：配置不完整', {
+        hasProjectId: !!creds?.projectId,
+        hasClientEmail: !!creds?.clientEmail,
+        hasPrivateKey: !!creds?.privateKey,
+      });
+      throw new RemoteError(
+        -32603,
+        'stt_vertex_token_failed: 未完整配置 Vertex AI 服务账号（需 projectId / clientEmail / privateKey，可从 GCP 控制台导出的 Service Account JSON 导入）',
+      );
+    }
+    try {
+      const issued = await issueVertexClientToken(creds);
+      log.info(SCOPE, 'STT Vertex access_token 已签发', {
+        projectId: issued.projectId,
+        location: issued.location,
+        clientEmail: creds.clientEmail,
+        tokenLength: issued.accessToken.length,
+      });
+      return { ...issued, model: GEMINI_TRANSCRIBE_LIVE_MODEL };
+    } catch (err) {
+      log.error(SCOPE, 'STT getVertexToken failed', {}, err);
+      throw new RemoteError(-32603, `stt_vertex_token_failed: ${(err as Error).message}`);
+    }
+  }
+
   /** stt.getTencentSignedUrl — 桌面只签名（HMAC-SHA1 纯计算，不访问网络）；
    *  手机拿到预签名 URL 后直连腾讯云 ASR WebSocket，音频不经过桌面中转。 */
   private sttGetTencentSignedUrl(): unknown {

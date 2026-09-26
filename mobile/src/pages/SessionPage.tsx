@@ -62,7 +62,7 @@ import { lazy, Suspense } from 'react';
 // 远程终端为低频功能：xterm（~300KB）拆成独立 chunk，首次打开终端时才加载。
 const TerminalOverlay = lazy(() => import('../components/TerminalOverlay'));
 import SideChatOverlay from '../components/SideChatOverlay';
-import { STTClient } from '../services/stt/STTClient';
+import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -483,7 +483,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [sttFinalText, setSttFinalText] = useState('');
   const [sttInterim, setSttInterim] = useState('');
   const [sttVolume, setSttVolume] = useState(0);
-  const sttClientRef = useRef<STTClient | null>(null);
+  const sttClientRef = useRef<VoiceClientHolder | null>(null);
   const sttEpochRef = useRef(0);
   const sttActiveRef = useRef(false);
   /** 语音书写归属会话：识别文本只属于发起录音的那个会话——切会话后（组件实例复用，
@@ -662,11 +662,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         end: targetEl.selectionEnd,
       };
     }
-    if (!sttClientRef.current) {
-      sttClientRef.current = new STTClient();
-    }
+    // 读 store 最新 settings，而非闭包捕获值：settings 经 RPC 异步 hydrate，
+    // 冷启动直进会话页时闭包里的值可能仍是 null（会静默走错 provider）；
+    // 且用户在设置页切换 provider 后本回调不会重建。同 completeVoiceFinish 的既有口径。
+    const liveStt = useRemoteStore.getState().settings?.stt;
+    if (!sttClientRef.current) sttClientRef.current = new VoiceClientHolder();
+    const clientInstance = sttClientRef.current.acquire(liveStt?.provider);
     const epoch = ++sttEpochRef.current;
-    const clientInstance = sttClientRef.current;
     setSttActive(true);
     setSttReady(false);
     setSttFinalText('');
@@ -740,6 +742,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             completeVoiceFinish();
           },
         },
+        // 仅 Vertex provider 消费（腾讯云忽略该参数，其配置由桌面签发 URL 时读取）
+        resolveLiveOptions(liveStt),
       );
     } catch (err) {
       if (epoch !== sttEpochRef.current) return;

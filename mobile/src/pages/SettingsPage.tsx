@@ -124,7 +124,20 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
   const stt: PublicSTTSettings | undefined = patch.stt
     ? {
         enabled: patch.stt.enabled ?? prev.stt?.enabled ?? false,
-        provider: 'tencent-asr',
+        provider: patch.stt.provider ?? prev.stt?.provider ?? 'tencent-asr',
+        languageCodes: patch.stt.languageCodes ?? prev.stt?.languageCodes ?? [],
+        customVocabulary: patch.stt.customVocabulary ?? prev.stt?.customVocabulary ?? [],
+        ...(patch.stt.vertex || prev.stt?.vertex
+          ? {
+              vertex: {
+                projectId: patch.stt.vertex?.projectId ?? prev.stt?.vertex?.projectId ?? '',
+                location: patch.stt.vertex?.location ?? prev.stt?.vertex?.location ?? 'global',
+                clientEmail: patch.stt.vertex?.clientEmail ?? prev.stt?.vertex?.clientEmail ?? '',
+                // 私钥不下发：只回传「是否已配置」布尔，与腾讯云 hasSecretKey 同口径
+                hasPrivateKey: patch.stt.vertex?.privateKey ? true : (prev.stt?.vertex?.hasPrivateKey ?? false),
+              },
+            }
+          : {}),
         ...(patch.stt.tencentAsr || prev.stt?.tencentAsr
           ? {
               tencentAsr: {
@@ -1338,7 +1351,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     onChange={(v) =>
                       commit({
                         stt: {
-                          provider: 'tencent-asr',
+                          provider: settings.stt?.provider ?? 'tencent-asr',
                           enabled: v,
                         },
                       })
@@ -1348,25 +1361,60 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 {settings.stt?.enabled && (
                   <>
                     <div className="flex items-center justify-between gap-3 px-4 py-3">
-                      <span className="text-[12.5px] font-medium text-ink">{t('sttTencentSecretId')}</span>
-                      <input
-                        type="text"
-                        value={settings.stt.tencentAsr?.secretId ?? ''}
-                        onChange={(e) =>
+                      <span className="text-[12.5px] font-medium text-ink">{t('sttProviderLabel')}</span>
+                      <MobileSelect
+                        value={settings.stt.provider ?? 'tencent-asr'}
+                        options={[
+                          { value: 'tencent-asr', label: t('sttProviderTencent') },
+                          { value: 'gemini-vertex', label: t('sttProviderVertex') },
+                        ]}
+                        onChange={(v) =>
                           commit({
                             stt: {
                               ...settings.stt,
-                              tencentAsr: {
-                                ...settings.stt?.tencentAsr,
-                                secretId: e.target.value.trim(),
-                              },
+                              provider: v as 'tencent-asr' | 'gemini-vertex',
                             },
                           })
                         }
-                        placeholder="AKID..."
-                        className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
+                        className="w-48"
                       />
                     </div>
+
+                    {/* Vertex 凭据只在桌面配置（认证与存储都在桌面，手机只消费签发的令牌）。
+                        手机端仅展示配置状态，避免同一份凭据在两端各存一份、互相覆盖。 */}
+                    {(settings.stt.provider ?? 'tencent-asr') === 'gemini-vertex' && (
+                      <div className="px-4 py-3">
+                        <div className="rounded-xl bg-bg-hover/60 px-3 py-2.5 text-[11.5px] leading-relaxed text-ink-soft">
+                          {settings.stt.vertex?.hasPrivateKey
+                            ? t('sttVertexConfiguredOnDesktop', {
+                                project: settings.stt.vertex?.projectId ?? '',
+                              })
+                            : t('sttVertexNotConfigured')}                        </div>
+                      </div>
+                    )}
+
+                    {(settings.stt.provider ?? 'tencent-asr') === 'tencent-asr' && (
+                      <>
+                        <div className="flex items-center justify-between gap-3 px-4 py-3">
+                          <span className="text-[12.5px] font-medium text-ink">{t('sttTencentSecretId')}</span>
+                          <input
+                            type="text"
+                            value={settings.stt.tencentAsr?.secretId ?? ''}
+                            onChange={(e) =>
+                              commit({
+                                stt: {
+                                  ...settings.stt,
+                                  tencentAsr: {
+                                    ...settings.stt?.tencentAsr,
+                                    secretId: e.target.value.trim(),
+                                  },
+                                },
+                              })
+                            }
+                            placeholder="AKID..."
+                            className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
+                          />
+                        </div>
 
                     <div className="flex items-center justify-between gap-3 px-4 py-3">
                       <span className="text-[12.5px] font-medium text-ink">{t('sttTencentSecretKey')}</span>
@@ -1429,6 +1477,8 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         className="w-48 rounded-xl bg-bg-hover/80 px-2.5 py-1.5 text-[12px] font-mono text-ink outline-none transition focus:ring-1 focus:ring-accent"
                       />
                     </div>
+                      </>
+                    )}
                   </>
                 )}
               </SettingGroup>
