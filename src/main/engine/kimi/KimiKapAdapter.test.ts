@@ -17,19 +17,28 @@ import type { KapServerHost } from './KapServerHost';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：api 桩 / 会话 id / 回声入口。 */
+/** 私有面访问（仅测试）：api 桩 / 会话 id / 回声入口 / 审批出卡。 */
 type AdapterInternals = {
   sessionId: string;
   api(method: string, path: string, body?: Json): Promise<unknown>;
   syncModeFromEngine(reported: { perm?: PermissionMode; plan?: boolean }): boolean;
+  surfaceApproval(item: Json): void;
 };
 
 type ApiCall = { method: string; path: string; body?: Json };
 
-function makeAdapter(): { adapter: KimiKapAdapter; as: AdapterInternals; events: EngineEvent[]; calls: ApiCall[] } {
+function makeAdapter(opts?: { unattended?: boolean }): {
+  adapter: KimiKapAdapter;
+  as: AdapterInternals;
+  events: EngineEvent[];
+  calls: ApiCall[];
+} {
   const events: EngineEvent[] = [];
   const calls: ApiCall[] = [];
-  const adapter = new KimiKapAdapter({ host: {} as KapServerHost, cwd: '.' }, (e) => events.push(e));
+  const adapter = new KimiKapAdapter(
+    { host: {} as KapServerHost, cwd: '.', unattended: opts?.unattended },
+    (e) => events.push(e),
+  );
   const internals = adapter as unknown as AdapterInternals;
   internals.sessionId = 'sess-1';
   internals.api = async (method, path, body) => {
@@ -1064,5 +1073,85 @@ describe('KimiKapAdapter 回合用量口径', () => {
     as.onEvent('turn.step.completed', { agentId: 'ghost', usage: { inputOther: 999, output: 999 } });
     expect(adapter.snapshotInFlightUsage()).toBeNull();
     void adapter.dispose();
+  });
+});
+
+/**
+ * plan_review 在无人值守（赛马）下的计划全文去向 —— 批准即撤卡，而计划全文
+ * **只存在于这张卡上**（displayBody 的 d.plan）：交互会话靠卡片持久在流内可读，
+ * 无人值守不出卡，不投 plan.document 就等于把整份方案丢掉。而 plan.document
+ * 是 SessionManager.transcript 取赛马产物的通道 —— 丢了会重演 2026-09-25
+ * 「方案交卷了、赛马报未产出内容」（codex/opencode 同型事故）。
+ */
+describe('KimiKapAdapter plan_review 计划全文（无人值守）', () => {
+  const PLAN = '# 移动端定位修复方案\n\n## 结论\n引入定位事务。';
+  const planItem = {
+    approval_id: 'ap-1',
+    tool_name: 'ExitPlanMode',
+    action: 'plan_review',
+    tool_input_display: { kind: 'plan_review', plan: PLAN },
+  };
+
+  it('无人值守：投 plan.document（全文、无 questionRequestId）且自动批准照发', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ unattended: true });
+    as.surfaceApproval(planItem);
+    const docs = events.filter((e): e is Extract<EngineEvent, { type: 'plan.document' }> => e.type === 'plan.document');
+    expect(docs).toHaveLength(1);
+    expect(docs[0]!.text).toBe(PLAN);
+    // 无 plan_exit 挂起提问 → 带 id 会让手机端合成一张永不可答的评审卡。
+    expect(docs[0]!.questionRequestId).toBeUndefined();
+    // 自动批准照旧（防角色会话死锁），且不出审批卡。
+    expect(calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-1' && c.body?.decision === 'approved')).toBe(true);
+    expect(events.some((e) => e.type === 'permission.request')).toBe(false);
+    await adapter.dispose();
+  });
+
+  /**
+   * 顺序锚点：计划全文必须先于批准落地。批准一旦发出，引擎侧可能立刻推进/丢弃
+   * 该 display 上下文；先批准后投递会让计划全文时有时无（race 的时序敏感面）。
+   */
+  it('顺序：plan.document 先于 approvals 批准落地', async () => {
+    const seq: string[] = [];
+    const { adapter, as, events } = makeAdapter({ unattended: true });
+    // 在 api 桩上按调用时刻打点（makeAdapter 的 calls 只记内容不记序）。
+    const internals = as as unknown as { api: (m: string, p: string, b?: Json) => Promise<unknown> };
+    const origApi = internals.api;
+    internals.api = async (m, p, b) => {
+      if (p.includes('/approvals/')) seq.push('approve');
+      return origApi(m, p, b);
+    };
+    const origPush = events.push.bind(events);
+    events.push = (...args: EngineEvent[]) => {
+      for (const e of args) if (e.type === 'plan.document') seq.push('plan');
+      return origPush(...args);
+    };
+    as.surfaceApproval(planItem);
+    expect(seq).toEqual(['plan', 'approve']);
+    await adapter.dispose();
+  });
+
+  it('非 plan_review 的无人值守审批不投 plan.document（不误当计划）', async () => {
+    const { adapter, as, events, calls } = makeAdapter({ unattended: true });
+    as.surfaceApproval({
+      approval_id: 'ap-2',
+      tool_name: 'Shell',
+      action: 'execute',
+      tool_input_display: { kind: 'command', command: 'rg -n scroll mobile/src' },
+    });
+    expect(events.some((e) => e.type === 'plan.document')).toBe(false);
+    expect(calls.some((c) => c.path === '/sessions/sess-1/approvals/ap-2')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('交互会话：plan_review 照旧出卡且 plan 全文进 body（既有行为不回退）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.surfaceApproval(planItem);
+    // 交互路径不出 plan.document（计划全文随审批卡承载，渲染层落 planDoc 卡）。
+    expect(events.some((e) => e.type === 'plan.document')).toBe(false);
+    const reqs = events.filter((e): e is Extract<EngineEvent, { type: 'permission.request' }> => e.type === 'permission.request');
+    expect(reqs).toHaveLength(1);
+    expect(reqs[0]!.planReview).toBe(true);
+    expect(reqs[0]!.body).toBe(PLAN);
+    await adapter.dispose();
   });
 });

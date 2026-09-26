@@ -296,6 +296,14 @@ export class SessionManager {
    *  本回合无产出 —— transcript 回落此段，避免慢热/截断收尾的回合被
    *  赛马误判「未产出内容」。 */
   private readonly turnFallback = new Map<string, string>();
+  /** 本回合计划文档全文（plan.document 通道，**权威**）：codex 原生 Plan item
+   *  在协议层就声明 item/plan/delta 拼接 ≠ 完成态、以 item/completed 为权威，
+   *  claude ExitPlanMode / opencode plan_exit 同属「一次性提交全文」。
+   *  故它与流式正文**不可拼接**（拼接会把计划尾部与正文残片粘成一份不存在的
+   *  文档 —— 2026-09-25 实测：plan 后一个 '已完成。' 的 text.delta 被追加进
+   *  计划末尾）。transcript 对它是**整体替换**语义：有它就以它为准（正文只是
+   *  提交计划后的一句寒暄），无它才走原有的正文/暂存回落链。 */
+  private readonly turnPlanDoc = new Map<string, string>();
   /** 会话实时运行摘要（最新输出/当前工具/深度思考片段，供桌面萌宠等实时看板消费）。 */
   private readonly liveSnippets = new Map<string, string>();
   private readonly liveActivityListeners = new Set<(sessionId: string, snippet: string) => void>();
@@ -4447,6 +4455,11 @@ export class SessionManager {
     }
     this.localListeners.delete(sessionId);
     this.turnText.delete(sessionId);
+    // 同族回合缓冲一并清（漏删会让残留产物在本会话 id 下阴魂不散）：
+    // turnFallback / turnPlanDoc 是 transcript 的两个回落源，turnFresh 是懒重置标记。
+    this.turnFallback.delete(sessionId);
+    this.turnPlanDoc.delete(sessionId);
+    this.turnFresh.delete(sessionId);
     this.lastUsageSnapshot.delete(sessionId);
     this.liveSnippets.delete(sessionId);
     this.turnOpen.delete(sessionId);
@@ -7034,6 +7047,21 @@ export class SessionManager {
     }
   }
 
+  /** 本回合正文重置点（turnText/fallback/计划文档一并清）。懒重置与工具重置
+   *  共用：三处缓冲必须同口径，否则会留下半清的缓冲（正文清了、暂存还在 →
+   *  transcript 把上回合产物当本回合回落交出）。
+   *
+   *  `keepPlanDoc`：迟到正文帧的模糊窗口（回合**已收尾**后又收到慢热引擎的收尾
+   *  flush，见 RaceOrchestrator 的空产物宽限复读）—— 此时不适用「新回合作废旧
+   *  产物」的口径：迟到帧是**片段**，而已收尾回合的计划文档是**完整权威产物**，
+   *  清掉会让赛马把刚交卷的方案读成空/残片（即本字段要修的那类事故）。
+   *  真·新回合（见过 turn.started）走全清。 */
+  private resetTurnText(sessionId: string, opts?: { keepPlanDoc?: boolean }): void {
+    this.turnText.set(sessionId, '');
+    this.turnFallback.delete(sessionId);
+    if (!opts?.keepPlanDoc) this.turnPlanDoc.delete(sessionId);
+  }
+
   private trackTurnText(sessionId: string, event: EngineEvent): void {
     if (event.type === 'turn.started') {
       // 懒重置：先只打标记，等本回合真产出内容时才清空上回合正文，
@@ -7044,12 +7072,22 @@ export class SessionManager {
     } else if (event.type === 'text.delta') {
       // 本回合真产出 → 上回合产物与暂存一并作废（懒重置点）。
       if (this.turnFresh.delete(sessionId)) {
-        this.turnText.set(sessionId, '');
-        this.turnFallback.delete(sessionId);
+        this.resetTurnText(sessionId);
       }
+      // 走到这里而 turnOpen 不在 = 本帧没见 turn.started，两种来源不可区分：
+      // ①引擎漏发回合头（幽灵新回合）；②回合**已收尾**后的迟到 flush（慢热引擎的
+      // 收尾 flush 可能晚于交卷判定，见 RaceOrchestrator 的空产物宽限复读）。
+      // 后果不对称，故一律保留计划文档：保留至多让上回合方案多活一拍（幽灵回合，
+      // 三家引擎实测都在回合开启点同步发 turn.started，触发需引擎自身 bug）；
+      // 清掉则会把刚交卷的方案变成空/残片 —— 正是本字段要修的那类事故。
+      // 不变式：turnFresh ⊆ turnOpen（同增于 turn.started；turnOpen 只在
+      // turn.ended 与 turnFresh 同删）→ 此处 turnFresh 必已不在，恒为「保留」。
+      // 留一条 debug 便于事后从「交接了旧方案」反查幽灵回合。
       if (!this.turnOpen.has(sessionId)) {
-        this.turnText.set(sessionId, '');
-        this.turnFallback.delete(sessionId);
+        if (this.turnPlanDoc.has(sessionId)) {
+          log.debug('session', 'text.delta without turn.started; keeping prior turn plan document', { sessionId });
+        }
+        this.resetTurnText(sessionId, { keepPlanDoc: true });
         this.turnOpen.add(sessionId);
       }
       const full = (this.turnText.get(sessionId) ?? '') + event.text;
@@ -7077,8 +7115,7 @@ export class SessionManager {
         // 本回合尚无正文（工具先行）→ turnText 是上回合遗留：直接清掉，
         // 不得入暂存（否则上回合产物会伪装成本回合产出被回落采用）。
         if (this.turnFresh.delete(sessionId)) {
-          this.turnText.set(sessionId, '');
-          this.turnFallback.delete(sessionId);
+          this.resetTurnText(sessionId);
         } else {
           // 清空前暂存非空正文：回合若止于工具、无收尾总结，transcript 仍有
           // 本回合真实产出可回落（慢热选手被误判「未产出」的主要源头）。
@@ -7086,6 +7123,33 @@ export class SessionManager {
           if (prev) this.turnFallback.set(sessionId, prev);
           this.turnText.set(sessionId, '');
         }
+      }
+    } else if (event.type === 'plan.document') {
+      // 计划文档（codex 原生 Plan item / claude ExitPlanMode / opencode plan_exit /
+      // kimi plan_review）**是**本回合的助手正文，只是不经 text.delta 流送达 ——
+      // 它是这些引擎计划模式下「方案」的**唯一**通道（正文流只剩过程叙述），
+      // 故必须进 transcript，否则交付出空串、赛马把已交卷的选手误判成
+      // 「未产出内容」（2026-09-25 实测：codex 选手交出 3895 字方案、
+      // turn_end=end_turn、usage 正常，赛马仍报「选手 A 未产出内容」）。
+      //
+      // **存独立字段 turnPlanDoc，不并入 turnText、不与正文流拼接**：计划全文是
+      // 引擎声明的**权威**全文（codex 协议明示 item/plan/delta 拼接 ≠ 完成态、
+      // 以 item/completed 为准，见 CodexAdapter 的 item/plan/delta 吞掉注释），
+      // 而正文流在计划提交后通常只剩一句寒暄/过程叙述 —— 拼接会产出一份**不存在
+      // 的文档**（实测：plan 之后一个 '已完成。' 的 text.delta 被追加进计划末尾）。
+      // transcript() 见 turnPlanDoc 即整体采用（优先级高于 turnText/turnFallback）。
+      // 同回合重出计划取最新全文，与消息折叠 collapsePlanDocsPerTurn 的单卡口径一致。
+      // 不做 text.delta 那种 `!turnOpen` 补重置：本分支是**覆盖**语义，即便漏接
+      // turn.started 也只会把上回合计划换成新计划，不会把上回合正文粘进来。
+      if (this.turnFresh.delete(sessionId)) {
+        this.resetTurnText(sessionId);
+      }
+      if (!this.turnOpen.has(sessionId)) this.turnOpen.add(sessionId);
+      this.turnPlanDoc.set(sessionId, event.text);
+      const snip = formatLiveTextSnippet(event.text);
+      if (snip) {
+        this.liveSnippets.set(sessionId, snip);
+        this.emitLiveSnippet(sessionId, snip);
       }
     } else if (event.type === 'thinking.delta') {
       if (!this.turnText.get(sessionId)?.trim()) {
@@ -7115,15 +7179,22 @@ export class SessionManager {
   /** 最新一个回合的助手正文（赛马角色间产物交接用）。优先「最后一段
    *  连续正文」；但当工具前暂存段显著更长时说明真正的产物在工具之前、
    *  收尾只是一句总结（裁判调 xd://propose 提交方案的典型模式），此时
-   *  取暂存段。回合止于工具而无收尾正文时同样回落暂存段。 */
+   *  取暂存段。回合止于工具而无收尾正文时同样回落暂存段。
+   *
+   *  本回合若有计划文档（plan.document）则**以它为准**，整体采用、不与正文
+   *  拼接 —— 那是引擎声明的权威全文（见 turnPlanDoc），计划提交后的正文流
+   *  通常只剩一句寒暄/过程叙述，拼进来只会得到一份不存在的文档。 */
   transcript(sessionId: string): string {
     const final = (this.turnText.get(sessionId) ?? '').trim();
     const fallback = (this.turnFallback.get(sessionId) ?? '').trim();
+    const planDoc = (this.turnPlanDoc.get(sessionId) ?? '').trim();
     // 引擎内部记账（omp 自动压缩的摘要器信封）与裸围栏碎片都不是本回合产物：
     // 前者交接给赛马会让选手把「分析这段对话」的记账当方案读（实测 8118 字符），
     // 后者是流式残片。判据与对话流过滤同源（@shared/mdFence）。
     const usable = (s: string): string =>
       s && !isEngineBookkeepingText(s) && !isFenceOnlyText(s) ? s : '';
+    const p = usable(planDoc);
+    if (p) return p;
     const f = usable(final);
     const b = usable(fallback);
     if (!f) return b;

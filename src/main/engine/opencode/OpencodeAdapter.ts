@@ -772,13 +772,11 @@ export class OpencodeAdapter implements EngineAdapter {
 
   // ------------------------------------------------------ question.asked
 
-  /** question.asked → 逐问出提问卡。结构不符时 reject + 留账（不卡死服务端等待）。
-   *  plan_exit question（header="Build Agent"）特殊处理：不出卡，读计划文件后
-   *  emit plan.document 事件，question 挂起等「按此计划实施」触发 answer。 */
-  private surfaceQuestionFlow(serverId: string, props: Json): void {
-    const raw = Array.isArray(props.questions) ? props.questions : [];
+  /** 把原始 question.asked 的 questions 数组解析成 OcQuestion[]（结构不符即丢项）。 */
+  private parseQuestions(raw: unknown): OcQuestion[] {
+    const list = Array.isArray(raw) ? raw : [];
     const questions: OcQuestion[] = [];
-    for (const item of raw.slice(0, 4)) {
+    for (const item of list.slice(0, 4)) {
       const q = item as Json;
       const question = String(q.question ?? '');
       if (!question) continue;
@@ -791,6 +789,29 @@ export class OpencodeAdapter implements EngineAdapter {
         .filter((o) => !!o.label);
       questions.push({ question, header: q.header == null ? undefined : String(q.header), multiple: q.multiple === true, options });
     }
+    return questions;
+  }
+
+  /** plan_exit 提问形态判据（单问、header="Build Agent"、Yes/No 选项）。
+   *  **交互与无人值守两条路径共用**：无人值守下 question 会被整体 reject，
+   *  若只在 surfaceQuestionFlow 里拦截，计划全文（plan.document）在赛马
+   *  场景永不发射 —— 而赛马只读角色默认 planMode:true，opencode 选手的
+   *  方案就只剩正文残片，会重演「未产出内容（回合异常）」（2026-09-25）。 */
+  private isPlanExitQuestion(questions: OcQuestion[]): boolean {
+    return (
+      this.plan &&
+      questions.length === 1 &&
+      questions[0]!.header === 'Build Agent' &&
+      questions[0]!.options.some((o) => o.label === 'Yes') &&
+      questions[0]!.options.some((o) => o.label === 'No')
+    );
+  }
+
+  /** question.asked → 逐问出提问卡。结构不符时 reject + 留账（不卡死服务端等待）。
+   *  plan_exit question（header="Build Agent"）特殊处理：不出卡，读计划文件后
+   *  emit plan.document 事件，question 挂起等「按此计划实施」触发 answer。 */
+  private surfaceQuestionFlow(serverId: string, props: Json): void {
+    const questions = this.parseQuestions(props.questions);
     if (questions.length === 0) {
       compatAudit.record('opencode', 'parse-error', 'question.asked:no-questions', props);
       void this.api(`/question/${serverId}/reject`, { method: 'POST', body: '{}' }).catch(() => undefined);
@@ -804,13 +825,7 @@ export class OpencodeAdapter implements EngineAdapter {
     // plan_exit question: 单问、header="Build Agent"、Yes/No 选项。
     // 不出 permission.request 卡——读计划文件 → emit plan.document → question 挂起。
     // 用户「按此计划实施」→ answerPermission 路由到 pendingPlanExit → answer Yes。
-    if (
-      this.plan &&
-      questions.length === 1 &&
-      questions[0]!.header === 'Build Agent' &&
-      questions[0]!.options.some((o) => o.label === 'Yes') &&
-      questions[0]!.options.some((o) => o.label === 'No')
-    ) {
+    if (this.isPlanExitQuestion(questions)) {
       const requestId = `${flow.uiId}#0`;
       this.pendingPlanExit = { flow, requestId };
       // 挂起 awaiting 态（与普通 question 一致）。
@@ -856,8 +871,9 @@ export class OpencodeAdapter implements EngineAdapter {
 
   /** plan_exit 拦截后异步读计划文件 → emit plan.document。
    *  计划路径从 question text 提取（`Plan at {relativePath} is complete`）+ cwd 拼接；
-   *  提取失败或读失败降级：补回普通 question 卡（不吞消息）。 */
-  private async emitPlanDocument(questionText: string, requestId: string): Promise<void> {
+   *  提取失败或读失败降级：补回普通 question 卡（不吞消息）。
+   *  requestId 缺省 = 无人值守调用方（提问已被 reject，无卡可补、无审批可挂）。 */
+  private async emitPlanDocument(questionText: string, requestId?: string): Promise<void> {
     try {
       // plan_exit question: "Plan at plans/1718000000-abc.md is complete. Would you like to..."
       const m = /^Plan at (.+?) is complete\b/.exec(questionText);
@@ -868,12 +884,21 @@ export class OpencodeAdapter implements EngineAdapter {
       this.emit({ type: 'plan.document', turnId: this.turnId, text, questionRequestId: requestId });
     } catch (err) {
       // 降级：清 pendingPlanExit，按普通 question 出卡。
-      log.warn('session', 'plan_exit document read failed, falling back to question card', {
-        cwd: this.opts.cwd,
-        err: err instanceof Error ? err.message : String(err),
-      });
+      // 无人值守无挂起流（pendingPlanExit 恒空）→ 无卡可补（提问已 reject），
+      // 计划全文就此丢失：赛马会以空 transcript 判「未产出」并给重试入口 ——
+      // 故日志必须如实区分两态，否则事后排查会去找一张不存在的卡。
       const pe = this.pendingPlanExit;
       this.pendingPlanExit = undefined;
+      log.warn(
+        'session',
+        pe
+          ? 'plan_exit document read failed, falling back to question card'
+          : 'plan_exit document read failed (unattended): plan document lost, question already rejected',
+        {
+          cwd: this.opts.cwd,
+          err: err instanceof Error ? err.message : String(err),
+        },
+      );
       if (pe) {
         this.questionSteps.set(pe.requestId, { flow: pe.flow, idx: 0 });
         this.surfaceQuestionStep(pe.flow, 0);
@@ -1430,6 +1455,18 @@ export class OpencodeAdapter implements EngineAdapter {
         const id = String(props.id ?? '');
         if (!id) return;
         if (this.opts.unattended) {
+          // 无人值守（赛马）下 plan_exit 提问同样要先把计划全文投出去：赛马只读
+          // 角色默认 planMode:true，plan.document 是该场景下方案**唯一**的通道
+          //（提问卡被整体 reject、审批区又不接受无人值守会话的操作）。缺这一步
+          // 会让 opencode 选手的方案只剩正文残片 → 赛马误判「未产出内容」
+          //（2026-09-25 codex 同型事故，opencode 是同一缺口的另一入口）。
+          // 不建 flow、不挂 pendingPlanExit：本端不会应答，reject 让模型继续。
+          // questionRequestId 不带 —— 手机端据此合成审批卡，无人值守场景下那张
+          // 卡永远无人能答（见 remoteService plan.document 分支守卫）。
+          const questions = this.parseQuestions(props.questions);
+          if (this.isPlanExitQuestion(questions)) {
+            void this.emitPlanDocument(questions[0]!.question);
+          }
           void this.api(`/question/${id}/reject`, { method: 'POST', body: '{}' }).catch(() => undefined);
           return;
         }

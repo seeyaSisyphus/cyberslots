@@ -8,6 +8,9 @@
  * listener，驱动 message.updated / message.part.updated 验证转录下发（子会话事件不进
  * 父回合状态机）。
  */
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
@@ -16,16 +19,28 @@ import type { OpencodeSseEvent } from './OpencodeEventHub';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：SSE 入口 + 回合通道。 */
+/** 私有面访问（仅测试）：SSE 入口 + 回合通道 + 计划文档投递。 */
 type AdapterInternals = {
   onSse(evt: OpencodeSseEvent): void;
   runTurn(path: string, body: unknown): Promise<void>;
+  emitPlanDocument(questionText: string, requestId?: string): Promise<void>;
 };
 
 const hostStub = { url: 'http://127.0.0.1:9', headers: () => ({}) } as never;
 const hubStub = {} as never;
 
-function makeAdapter(opts?: { unattended?: boolean; permissionMode?: 'default' | 'auto' | 'yolo' }): {
+/** plan_exit 测试的临时 cwd（计划文件要真读盘）。 */
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+function makeAdapter(opts?: {
+  unattended?: boolean;
+  permissionMode?: 'default' | 'auto' | 'yolo';
+  planMode?: boolean;
+  cwd?: string;
+}): {
   adapter: OpencodeAdapter;
   as: AdapterInternals;
   events: EngineEvent[];
@@ -38,7 +53,12 @@ function makeAdapter(opts?: { unattended?: boolean; permissionMode?: 'default' |
     return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(true) });
   });
   const adapter = new OpencodeAdapter(
-    { cwd: '.', unattended: opts?.unattended, permissionMode: opts?.permissionMode },
+    {
+      cwd: opts?.cwd ?? '.',
+      unattended: opts?.unattended,
+      permissionMode: opts?.permissionMode,
+      planMode: opts?.planMode,
+    },
     hostStub,
     hubStub,
     (e) => events.push(e),
@@ -151,6 +171,118 @@ describe('OpencodeAdapter question.asked 提问流', () => {
     as.onSse({ type: 'question.asked', properties: ASK_PROPS });
     expect(permRequests(events)).toHaveLength(0);
     expect(calls.some((c) => c.path === '/question/q1/reject')).toBe(true);
+    await adapter.dispose();
+  });
+
+  /**
+   * 赛马（无人值守）下 plan_exit 的计划全文必须照常投出 —— 交互路径的拦截在
+   * `surfaceQuestionFlow` 内，而无人值守在更早的分支就整体 reject 掉了提问，
+   * 计划永远读不到。2026-09-25 codex 同型事故（方案交卷了、赛马却报「未产出
+   * 内容」）暴露的就是「plan.document 是计划模式下方案唯一通道」这条链路，
+   * opencode 是同一缺口的另一入口：赛马只读角色默认 planMode:true。
+   */
+  it('无人值守 plan_exit：仍投 plan.document（计划全文不因 reject 丢失），且不带审批 requestId', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oc-plan-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'plans'), { recursive: true });
+    const planText = '# 移动端定位修复方案\n\n## 结论\n引入定位事务。';
+    writeFileSync(join(dir, 'plans', '1718000000-abc.md'), planText, 'utf8');
+    const { adapter, as, events, calls } = makeAdapter({ unattended: true, planMode: true, cwd: dir });
+    as.onSse({
+      type: 'question.asked',
+      properties: {
+        id: 'q9',
+        sessionID: 's1',
+        questions: [
+          {
+            question: 'Plan at plans/1718000000-abc.md is complete. Would you like to switch to build agent?',
+            header: 'Build Agent',
+            options: [{ label: 'Yes' }, { label: 'No' }],
+          },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'plan.document')).toBe(true));
+    const doc = events.find((e): e is Extract<EngineEvent, { type: 'plan.document' }> => e.type === 'plan.document')!;
+    expect(doc.text).toBe(planText);
+    // 无人值守无审批可挂：带 requestId 会让手机端合成一张永不可答的评审卡。
+    expect(doc.questionRequestId).toBeUndefined();
+    // 提问仍被 reject（不造假答案、防死锁），且不出提问卡。
+    expect(calls.some((c) => c.path === '/question/q9/reject')).toBe(true);
+    expect(permRequests(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('交互 plan_exit：照常投 plan.document 且带 requestId（既有行为不回退）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oc-plan2-'));
+    dirs.push(dir);
+    mkdirSync(join(dir, 'plans'), { recursive: true });
+    const planText = '# 交互计划\n\n- 步骤一';
+    writeFileSync(join(dir, 'plans', 'x.md'), planText, 'utf8');
+    const { adapter, as, events } = makeAdapter({ planMode: true, cwd: dir });
+    as.onSse({
+      type: 'question.asked',
+      properties: {
+        id: 'q10',
+        sessionID: 's1',
+        questions: [
+          {
+            question: 'Plan at plans/x.md is complete. Switch to build agent?',
+            header: 'Build Agent',
+            options: [{ label: 'Yes' }, { label: 'No' }],
+          },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(events.some((e) => e.type === 'plan.document')).toBe(true));
+    const doc = events.find((e): e is Extract<EngineEvent, { type: 'plan.document' }> => e.type === 'plan.document')!;
+    expect(doc.text).toBe(planText);
+    expect(doc.questionRequestId).toBeTruthy();
+    expect(permRequests(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  /**
+   * 降级契约（无人值守新增的静默分支）：计划文件读不到时不得投半份 plan.document、
+   * 不得出卡（无人值守本就无卡可补），但**提问必须照常 reject** —— 漏掉 reject 会
+   * 让服务端一直等这单提问，赛马回合永久挂死（比丢计划更严重）。
+   * 断言拆两条：SSE 路径只钉「reject 照发 + 不出卡」（二者同步可观测），
+   * 「不投 plan.document」由下面直接 await 异步方法钉死（避免负断言先于 catch 落地）。
+   */
+  it('无人值守 plan_exit 但计划文件缺失：reject 照发、不出卡', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oc-plan3-'));
+    dirs.push(dir);
+    const { adapter, as, events, calls } = makeAdapter({ unattended: true, planMode: true, cwd: dir });
+    as.onSse({
+      type: 'question.asked',
+      properties: {
+        id: 'q11',
+        sessionID: 's1',
+        questions: [
+          {
+            // 路径形态合法、文件不存在 → 走 catch 降级（而非"path not found"分支）。
+            question: 'Plan at plans/missing.md is complete. Switch to build agent?',
+            header: 'Build Agent',
+            options: [{ label: 'Yes' }, { label: 'No' }],
+          },
+        ],
+      },
+    });
+    await vi.waitFor(() => expect(calls.some((c) => c.path === '/question/q11/reject')).toBe(true));
+    expect(permRequests(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('降级路径不投 plan.document（await 异步方法，确定性地钉住 catch 已落地）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'oc-plan4-'));
+    dirs.push(dir);
+    const { adapter, as, events } = makeAdapter({ unattended: true, planMode: true, cwd: dir });
+    // 直接 await：readFile 失败 → catch → 无 emit。负断言在异步方法结算之后，
+    // 不存在「catch 还没跑完就先通过」的假绿窗口。
+    await as.emitPlanDocument('Plan at plans/missing.md is complete. Switch to build agent?');
+    expect(events.some((e) => e.type === 'plan.document')).toBe(false);
+    // 无 requestId 的无人值守调用不得留下挂起流（否则后续无人应答 → 死锁）。
+    expect((adapter as unknown as { pendingPlanExit?: unknown }).pendingPlanExit).toBeUndefined();
     await adapter.dispose();
   });
 

@@ -962,6 +962,17 @@ export class KimiKapAdapter implements EngineAdapter {
     // 无人值守（赛马角色会话）：自动批准，防角色会话死锁（对齐 claude
     // unattended）；引擎侧 permission_mode 尚未生效期间的最后一道保险。
     if (this.opts.unattended) {
+      // plan_review 的计划全文必须先投 plan.document 再自动批准：批准后审批卡
+      // 即撤，计划全文（displayBody 的 d.plan）**只存在于这张卡上** —— 交互
+      // 会话靠卡片持久在流内可读，无人值守没有卡，不投就等于把方案整份丢掉。
+      // 而 plan.document 正是 SessionManager.transcript 取赛马产物的通道
+      //（2026-09-25 codex/opencode 同型事故：方案交卷了、赛马报「未产出内容」）。
+      // 无 questionRequestId：kimi 计划无 plan_exit 挂起提问，带 id 会让手机端
+      // 合成一张永不可答的评审卡（见 remoteService plan.document 分支守卫）。
+      if (displayKind === 'plan_review') {
+        const plan = displayBody(item.tool_input_display);
+        if (plan) this.emit({ type: 'plan.document', turnId: this.currentTurn(), text: plan });
+      }
       const title = [toolName, action, display && display.slice(0, 120)].filter(Boolean).join(' · ');
       log.debug('engine.kimi', 'unattended auto-approve (kap)', { requestId, title: title.slice(0, 80) });
       void this.api('POST', `/sessions/${this.sessionId}/approvals/${requestId}`, { decision: 'approved' }).catch((err) =>
