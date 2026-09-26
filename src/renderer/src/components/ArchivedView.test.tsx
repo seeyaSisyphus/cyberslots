@@ -114,6 +114,21 @@ afterEach(async () => {
 describe('ArchivedView', () => {
   it('supports folder collapse and sorting', async () => {
     await mount(<ArchivedView />);
+  /** 排序下拉已从原生 <select> 换成主题化 <Select>（弹层是自绘 DOM）：
+   *  驱动方式随之改为「点开 → 点选项」，断言口径（排序结果）完全不变。 */
+  async function pickSort(value: string): Promise<void> {
+    const trigger = document.body.querySelector<HTMLButtonElement>('button[role="combobox"]');
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const option = document.body.querySelector(`[role="option"][data-value="${value}"]`);
+    expect(option, `排序选项 ${value} 应存在于弹层`).not.toBeNull();
+    await act(async () => {
+      option!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+  }
+
 
     const rows = () => [...document.body.querySelectorAll<HTMLElement>('[data-session-id]')];
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);

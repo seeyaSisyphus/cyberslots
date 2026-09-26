@@ -1,5 +1,17 @@
 # ==== Secrets & local dev (NEVER commit) ====
 scripts/_nm-audit*
+# 探针构建产物（scripts/_select-probe.cjs 等就地生成，可随时重建；探针脚本与
+# 其 HTML/入口源随源码入库，产物不入库）
+scripts/_select-probe.bundle.js
+scripts/_select-probe.css
+scripts/_select-probe-run.html
+scripts/_select-probe*.png
+scripts/_confirm-probe.bundle.js
+scripts/_confirm-probe.css
+scripts/_confirm-probe-run.html
+scripts/_confirm-probe*.png
+scripts/_timepanel-probe.html
+scripts/_timepanel-probe.bundle.js
 .dev/
 .env
 .env.*

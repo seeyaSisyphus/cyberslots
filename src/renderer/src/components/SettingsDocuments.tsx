@@ -15,6 +15,7 @@ import { ENGINE_LABELS } from '@shared/types';
 import { useT } from '../i18n';
 import { Section } from './SettingsView';
 import { IconButton } from './IconButton';
+import { Select } from './Select';
 
 interface DocumentsSectionProps {
   settings: AppSettings;
@@ -87,29 +88,29 @@ export function DocumentsSection({ settings, commit }: DocumentsSectionProps): J
         <div className="grid gap-3 sm:grid-cols-2">
           <label className="block rounded-xl border border-line px-4 py-3">
             <span className="text-ui font-medium">{t('docKimiKapLabel')}</span>
-            <select
+            <Select
               value={cfg.kimiKap}
-              onChange={(e) => patch({ kimiKap: e.target.value as DocumentAttachmentSettings['kimiKap'] })}
+              onChange={(v) => patch({ kimiKap: v as DocumentAttachmentSettings['kimiKap'] })}
               className={`${SELECT_CLS} mt-2 w-full`}
             >
               <option value="auto">{t('docModeAuto')}</option>
               <option value="native">{t('docModeNative')}</option>
               <option value="extract">{t('docModeExtract')}</option>
-            </select>
+            </Select>
             <span className="mt-1.5 block text-[11px] leading-5 text-ink-faint">{t('docKimiKapHint')}</span>
           </label>
 
           <label className="block rounded-xl border border-line px-4 py-3">
             <span className="text-ui font-medium">{t('docOpencodePdfLabel')}</span>
-            <select
+            <Select
               value={cfg.opencodePdf}
-              onChange={(e) => patch({ opencodePdf: e.target.value as DocumentAttachmentSettings['opencodePdf'] })}
+              onChange={(v) => patch({ opencodePdf: v as DocumentAttachmentSettings['opencodePdf'] })}
               className={`${SELECT_CLS} mt-2 w-full`}
             >
               <option value="auto">{t('docModeAuto')}</option>
               <option value="native">{t('docModeNative')}</option>
               <option value="extract">{t('docModeExtract')}</option>
-            </select>
+            </Select>
             <span className="mt-1.5 block text-[11px] leading-5 text-ink-faint">{t('docOpencodePdfHint')}</span>
           </label>
         </div>
@@ -152,25 +153,25 @@ export function DocumentsSection({ settings, commit }: DocumentsSectionProps): J
           </div>
 
           <div className="mt-3 grid gap-2 sm:grid-cols-[110px_1fr_120px]">
-            <select value={engine} onChange={(e) => setEngine(e.target.value as EngineId)} className={`${SELECT_CLS} w-full`}>
+            <Select value={engine} onChange={(v) => setEngine(v as EngineId)} className={`${SELECT_CLS} w-full`}>
               {OVERRIDE_ENGINES.map((id) => (
                 <option key={id} value={id}>{ENGINE_LABELS[id]}</option>
               ))}
-            </select>
+            </Select>
             <input
               value={pattern}
               onChange={(e) => setPattern(e.target.value)}
               placeholder={t('docOverrideModelPattern')}
               className={`${INPUT_CLS} w-full font-mono text-[12px]`}
             />
-            <select
+            <Select
               value={mode}
-              onChange={(e) => setMode(e.target.value as DocumentModelOverride['mode'])}
+              onChange={(v) => setMode(v as DocumentModelOverride['mode'])}
               className={`${SELECT_CLS} w-full`}
             >
               <option value="native">{t('docModeNative')}</option>
               <option value="extract">{t('docModeExtract')}</option>
-            </select>
+            </Select>
             <input
               value={extensions}
               onChange={(e) => setExtensions(e.target.value)}

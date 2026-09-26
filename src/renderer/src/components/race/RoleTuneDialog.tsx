@@ -22,6 +22,7 @@ import { Tip } from '../Tip';
 import { effortLabel } from '@shared/format';
 import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
+import { Select } from '../Select';
 
 type TuneRole = RacerRole | 'judge';
 
@@ -128,9 +129,9 @@ export default function RoleTuneDialog(): JSX.Element | null {
               {/* dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）；本弹窗
                   可调角色 = 选手 + 裁判，全是只读角色，dsh 一律禁选。 */}
               <Tip content={t('raceDshBuilderOnlyTip')}>
-                <select
+                <Select
                   value={d.engine}
-                  onChange={(e) => onEngine(role, e.target.value as EngineId)}
+                  onChange={(v) => onEngine(role, v as EngineId)}
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                 >
                   {engineOrder.map((eng) => (
@@ -139,11 +140,11 @@ export default function RoleTuneDialog(): JSX.Element | null {
                       {eng === 'dsh' ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
                     </option>
                   ))}
-                </select>
+                </Select>
               </Tip>
-              <select
+              <Select
                 value={d.modelId}
-                onChange={(e) => onModel(role, e.target.value)}
+                onChange={(v) => onModel(role, v)}
                 className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
               >
                 {mOpts.length === 0 && <option value="">{t('raceEngineDefault')}</option>}
@@ -153,19 +154,19 @@ export default function RoleTuneDialog(): JSX.Element | null {
                     {o.label}
                   </option>
                 ))}
-              </select>
+              </Select>
               {effOpts.length === 0 ? (
-                <select
+                <Select
                   disabled
                   value=""
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none"
                 >
                   <option value="">{t('raceEffortDefault')}</option>
-                </select>
+                </Select>
               ) : (
-                <select
+                <Select
                   value={d.effort}
-                  onChange={(e) => patch(role, { effort: e.target.value })}
+                  onChange={(v) => patch(role, { effort: v })}
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                 >
                   {effOpts.map((ef) => (
@@ -173,7 +174,7 @@ export default function RoleTuneDialog(): JSX.Element | null {
                       {effortLabel(ef)}
                     </option>
                   ))}
-                </select>
+                </Select>
               )}
             </div>
           );

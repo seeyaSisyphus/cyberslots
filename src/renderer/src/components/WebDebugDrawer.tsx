@@ -25,6 +25,7 @@ import { Tip } from './Tip';
 import { NET_BUCKETS, isCorsPreflight, matchesNetBuckets, netBucketCounts, netBucketOf, netTypeLabel, type NetBucket } from './webDebugNetFilter';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
+import { Select } from './Select';
 const CONSOLE_CAP = 300;
 const NETWORK_CAP = 1000; // 与主进程 NET_LOG_CAP 同口径（正文另有字节预算兜底）
 /** 调试抽屉高度（localStorage 记忆；顶部边条可拖动调整）。 */
@@ -904,16 +905,16 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
           </button>
         </Tip>
         {tab === 'console' && (
-          <select
+          <Select
             className="shrink-0 rounded-md border border-line bg-bg px-1 py-0.5 text-[11px] text-ink-soft outline-none"
             value={level}
-            onChange={(e) => setLevel(e.target.value as LevelFilter)}
+            onChange={(v) => setLevel(v as LevelFilter)}
           >
             <option value="all">{t('dbgLevelAll')}</option>
             <option value="error">{t('dbgLevelError')}</option>
             <option value="warn">{t('dbgLevelWarn')}</option>
             <option value="log">{t('dbgLevelLog')}</option>
-          </select>
+          </Select>
         )}
         {tab === 'storage' && (
           <Tip content={t('dbgRefresh')}>

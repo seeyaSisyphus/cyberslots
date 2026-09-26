@@ -38,6 +38,7 @@ import { maxEffort, useRoleCatalogs } from './modelCatalogs';
 import { useEscClose } from '../../hooks/useEscClose';
 import { useOverlayTransition, MODAL_DURATION } from '../../hooks/useOverlayTransition';
 import { IconButton } from '../IconButton';
+import { Select } from '../Select';
 
 interface RoleDraft {
   engine: EngineId;
@@ -370,9 +371,9 @@ export default function RaceSetup(): JSX.Element | null {
               <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
                 <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
-                  <select
+                  <Select
                     value={d.engine}
-                    onChange={(e) => onEngine(role, e.target.value as EngineId)}
+                    onChange={(v) => onEngine(role, v as EngineId)}
                     className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                   >
                     {engineOrder.map((eng) => (
@@ -381,11 +382,11 @@ export default function RaceSetup(): JSX.Element | null {
                         {eng === 'dsh' && dshBlocked ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </Tip>
-                <select
+                <Select
                   value={d.modelId}
-                  onChange={(e) => onModel(role, e.target.value)}
+                  onChange={(v) => onModel(role, v)}
                   className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
                 >
                   {/* 目录为空时兜底「引擎默认」；当前值不在目录里时补一项避免丢选 */}
@@ -398,19 +399,19 @@ export default function RaceSetup(): JSX.Element | null {
                       {o.label}
                     </option>
                   ))}
-                </select>
+                </Select>
                 {effOpts.length === 0 ? (
-                  <select
+                  <Select
                     disabled
                     value=""
                     className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none"
                   >
                     <option value="">{t('raceEffortDefault')}</option>
-                  </select>
+                  </Select>
                 ) : (
-                  <select
+                  <Select
                     value={d.effort}
-                    onChange={(e) => setRoles((prev) => ({ ...prev, [role]: { ...prev[role], effort: e.target.value } }))}
+                    onChange={(v) => setRoles((prev) => ({ ...prev, [role]: { ...prev[role], effort: v } }))}
                     className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                   >
                     {effOpts.map((ef) => (
@@ -418,7 +419,7 @@ export default function RaceSetup(): JSX.Element | null {
                         {effortLabel(ef)}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 )}
               </div>
             );
@@ -488,9 +489,9 @@ export default function RaceSetup(): JSX.Element | null {
               <span className="text-[12.5px] font-medium text-ink">{t('raceRolePreJudge')}</span>
               {/* dsh 仅 Builder 角色可选 — preJudge 是只读角色，一律禁选。 */}
               <Tip content={t('raceDshBuilderOnlyTip')}>
-                <select
+                <Select
                   value={roles.preJudge.engine}
-                  onChange={(e) => onEngine('preJudge', e.target.value as EngineId)}
+                  onChange={(v) => onEngine('preJudge', v as EngineId)}
                   className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                 >
                   {engineOrder.map((eng) => (
@@ -499,11 +500,11 @@ export default function RaceSetup(): JSX.Element | null {
                       {eng === 'dsh' ? t('raceDshBuilderOnly') : availability && !availability[eng] ? t('raceNotInstalled') : ''}
                     </option>
                   ))}
-                </select>
+                </Select>
               </Tip>
-              <select
+              <Select
                 value={roles.preJudge.modelId}
-                onChange={(e) => onModel('preJudge', e.target.value)}
+                onChange={(v) => onModel('preJudge', v)}
                 className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
               >
                 {(() => {
@@ -520,18 +521,18 @@ export default function RaceSetup(): JSX.Element | null {
                     </>
                   );
                 })()}
-              </select>
+              </Select>
               {(() => {
                 const effOpts = effortOptions(roles.preJudge.engine, roles.preJudge.modelId);
                 if (effOpts.length === 0) return (
-                  <select disabled value="" className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none">
+                  <Select disabled value="" className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-faint opacity-60 outline-none">
                     <option value="">{t('raceEffortDefault')}</option>
-                  </select>
+                  </Select>
                 );
                 return (
-                  <select
+                  <Select
                     value={roles.preJudge.effort}
-                    onChange={(e) => setRoles((prev) => ({ ...prev, preJudge: { ...prev.preJudge, effort: e.target.value } }))}
+                    onChange={(v) => setRoles((prev) => ({ ...prev, preJudge: { ...prev.preJudge, effort: v } }))}
                     className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                   >
                     {effOpts.map((ef) => (
@@ -539,7 +540,7 @@ export default function RaceSetup(): JSX.Element | null {
                         {effortLabel(ef)}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 );
               })()}
             </div>

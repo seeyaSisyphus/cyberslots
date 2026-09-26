@@ -39,6 +39,7 @@ import { RemoteSection } from './SettingsRemote';
 import { VoiceSection } from './SettingsVoice';
 import FadeScroll from './FadeScroll';
 import { IconButton } from './IconButton';
+import { Select } from './Select';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
@@ -1077,15 +1078,15 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('browserUseModeLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseModeHint')}</div>
-            <select
+            <Select
                 value={settings.browserUse.mode === 'everyday' ? 'everyday' : settings.browserUse.mode === 'builtin' ? 'builtin' : 'managed'}
-                onChange={(e) => commit({ browserUse: { ...settings.browserUse, mode: e.target.value === 'everyday' ? 'everyday' : e.target.value === 'builtin' ? 'builtin' : 'managed' } })}
+                onChange={(v) => commit({ browserUse: { ...settings.browserUse, mode: v === 'everyday' ? 'everyday' : v === 'builtin' ? 'builtin' : 'managed' } })}
               className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="managed">{t('browserUseModeManaged')}</option>
               <option value="everyday">{t('browserUseModeEveryday')}</option>
               <option value="builtin">{t('browserUseModeBuiltin')}</option>
-            </select>
+            </Select>
               {settings.browserUse.mode === 'builtin' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('browserUseModeBuiltinHint')}</p>
             )}
@@ -1105,15 +1106,15 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
                 <div className="rounded-xl border border-line px-4 py-3">
                   <div className="text-ui font-medium">{t('browserUseDevtoolsReadPolicyLabel')}</div>
                   <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('browserUseDevtoolsReadPolicyHint')}</div>
-                  <select
+                  <Select
                     value={bu.devtoolsReadPolicy}
-                    onChange={(e) => commit({ browserUse: { ...bu, devtoolsReadPolicy: e.target.value === 'session' ? 'session' : e.target.value === 'off' ? 'off' : 'ask' } })}
+                    onChange={(v) => commit({ browserUse: { ...bu, devtoolsReadPolicy: v === 'session' ? 'session' : v === 'off' ? 'off' : 'ask' } })}
                     className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
                   >
                     <option value="ask">{t('browserUseDevtoolsReadAsk')}</option>
                     <option value="session">{t('browserUseDevtoolsReadSession')}</option>
                     <option value="off">{t('browserUseDevtoolsReadOff')}</option>
-                  </select>
+                  </Select>
                 </div>
               </>
             )}
@@ -1156,14 +1157,14 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('computerUseModeLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('computerUseModeHint')}</div>
-            <select
+            <Select
               value={settings.computerUseMode === 'background' ? 'background' : 'foreground'}
-              onChange={(e) => commit({ computerUseMode: e.target.value === 'background' ? 'background' : 'foreground' })}
+              onChange={(v) => commit({ computerUseMode: v === 'background' ? 'background' : 'foreground' })}
               className="mt-2 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="foreground">{t('computerUseModeForeground')}</option>
               <option value="background">{t('computerUseModeBackground')}</option>
-            </select>
+            </Select>
             {settings.computerUseMode === 'background' && (
               <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('computerUseModeBgHint')}</p>
             )}
@@ -1171,16 +1172,16 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('controlGlowLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('controlGlowHint')}</div>
-            <select
+            <Select
               value={settings.controlGlow === 'off' || settings.controlGlow === 'browser' || settings.controlGlow === 'computer' ? settings.controlGlow : 'both'}
-              onChange={(e) =>
+              onChange={(v) =>
                 commit({
                   controlGlow:
-                    e.target.value === 'off'
+                    v === 'off'
                       ? 'off'
-                      : e.target.value === 'browser'
+                      : v === 'browser'
                         ? 'browser'
-                        : e.target.value === 'computer'
+                        : v === 'computer'
                           ? 'computer'
                           : 'both',
                 })
@@ -1191,7 +1192,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
               <option value="browser">{t('controlGlowBrowser')}</option>
               <option value="computer">{t('controlGlowComputer')}</option>
               <option value="off">{t('controlGlowOff')}</option>
-            </select>
+            </Select>
           </div>
           <div className="rounded-xl border border-line px-4 py-3">
             <div className="text-ui font-medium">{t('mcpEnginesLabel')}</div>
@@ -2008,14 +2009,14 @@ function PricingEditRow({
         />
         <label className="flex items-center gap-1.5 text-[11px] text-ink-faint">
           <span>{t('pricingEntryCurrency')}</span>
-          <select
+          <Select
             value={draft.currency}
-            onChange={(e) => patch({ currency: e.target.value as PricingCurrency })}
+            onChange={(v) => patch({ currency: v as PricingCurrency })}
             className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none focus:border-accent"
           >
             <option value="usd">$ USD</option>
             <option value="cny">¥ CNY</option>
-          </select>
+          </Select>
         </label>
       </div>
       <div className="flex items-center gap-2">
@@ -2140,14 +2141,14 @@ function PricingEditRow({
         <div className="rounded-lg border border-line bg-bg-panel px-2.5 py-2">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-ink-faint">
             <span className="font-medium text-ink-soft">{t('pricingWindows')}</span>
-            <select
+            <Select
               value={draft.windowsTimezone}
-              onChange={(e) => changeTimezone(e.target.value as OffpeakTimezone)}
+              onChange={(v) => changeTimezone(v as OffpeakTimezone)}
               className="rounded-md border border-line bg-bg-input px-1.5 py-0.5 text-ui outline-none focus:border-accent"
             >
               <option value="utc">{t('pricingTimezoneUtc')}</option>
               <option value="beijing">{t('pricingTimezoneBeijing')}</option>
-            </select>
+            </Select>
             <span className="rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft">{t('pricingWindowsFill')}</span>
             <button
               onClick={() => patch({ windows: [...draft.windows, { start: '0', end: '1' }] })}
@@ -2268,14 +2269,14 @@ function FsGuardSection({ settings, commit }: PaneProps): JSX.Element {
               <input type="checkbox" checked={r.ops.includes('delete')} onChange={() => toggleOp(r, 'delete')} />
               {t('fsGuardOpDelete')}
             </label>
-            <select
+            <Select
               value={r.effect}
-              onChange={(e) => persist(patchRow(r.id, { effect: e.target.value as FsGuardRule['effect'] }))}
+              onChange={(v) => persist(patchRow(r.id, { effect: v as FsGuardRule['effect'] }))}
               className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-ui outline-none"
             >
               <option value="deny">{t('fsGuardEffectDeny')}</option>
               <option value="approve">{t('fsGuardEffectApprove')}</option>
-            </select>
+            </Select>
             <IconButton
               bare
               label={t('remove')}
@@ -3121,9 +3122,9 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
       <div className="space-y-2.5">
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('model')}</span>
-          <select
+          <Select
             value={def.modelId ?? ''}
-            onChange={(e) => patch({ modelId: e.target.value, effort: '' })}
+            onChange={(v) => patch({ modelId: v, effort: '' })}
             disabled={dshPending}
             className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
           >
@@ -3133,13 +3134,13 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
                 {m.label}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
         <label className="flex items-center gap-2">
           <span className="w-24 shrink-0 text-[12px] text-ink-soft">{t('effort')}</span>
-          <select
+          <Select
             value={def.effort ?? ''}
-            onChange={(e) => patch({ effort: e.target.value })}
+            onChange={(v) => patch({ effort: v })}
             disabled={!efforts.length}
             className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:cursor-default disabled:opacity-40"
           >
@@ -3149,7 +3150,7 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
                 {effortLabel(e)}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
         <label className="flex items-start gap-2">
           <span className="w-24 shrink-0 pt-2 text-[12px] text-ink-soft">{t('engineSystemPrompt')}</span>
@@ -3785,9 +3786,9 @@ function AntigravityAccountsCard(): JSX.Element {
       {/* agy 默认模型—未在 composer 显式选模型时生效（已隐藏的模型不列，当前默认除外） */}
       <div className="mb-3 flex items-center gap-2">
         <span className="shrink-0 text-[12px] text-ink-soft">{t('cfgActiveModel')}</span>
-        <select
+        <Select
           value={agyDefaultModel}
-          onChange={(e) => void saveSettings({ antigravityDefaultModel: e.target.value })}
+          onChange={(v) => void saveSettings({ antigravityDefaultModel: v })}
           className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
         >
           <option value="">{t('agyFollowDefault', { model: ANTIGRAVITY_LABELS['claude-sonnet-4-6']! })}</option>
@@ -3798,18 +3799,18 @@ function AntigravityAccountsCard(): JSX.Element {
                 {label}
               </option>
           ))}
-        </select>
+        </Select>
       </div>
       {/* agy 新会话默认思考深度（仅 claude 系模型有档位）— 与默认模型一起存 engineDefaults */}
       <div className="mb-3 flex items-center gap-2">
         <span className="shrink-0 text-[12px] text-ink-soft">{t('effort')}</span>
-        <select
+        <Select
           value={agyEffortDef}
-          onChange={(e) =>
+          onChange={(v) =>
             void saveSettings({
               engineDefaults: {
                 ...(settings?.engineDefaults ?? {}),
-                antigravity: { modelId: agyDefaultModel, effort: e.target.value },
+                antigravity: { modelId: agyDefaultModel, effort: v },
               },
             })
           }
@@ -3822,7 +3823,7 @@ function AntigravityAccountsCard(): JSX.Element {
               {effortLabel(e)}
             </option>
           ))}
-        </select>
+        </Select>
       </div>
       {/* 隐藏模型—只影响本程序内的模型选择器/赛马配置，不限制 agy 实际可用模型 */}
       <div className="mb-3">
@@ -4527,9 +4528,9 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey('preJudge'))}</span>
                 {/* dsh 仅 Builder 角色可选 — preJudge 是只读角色，一律禁选。 */}
                 <Tip content={t('raceDshBuilderOnlyTip')}>
-                  <select
+                  <Select
                     value={d.engine}
-                    onChange={(e) => patchRole('preJudge', { engine: e.target.value as EngineId, modelId: '', effort: '' })}
+                    onChange={(v) => patchRole('preJudge', { engine: v as EngineId, modelId: '', effort: '' })}
                     className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                   >
                     {engineOrder.map((eng) => (
@@ -4538,11 +4539,11 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                         {eng === 'dsh' ? t('raceDshBuilderOnly') : raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
                       </option>
                     ))}
-                  </select>
+                  </Select>
                 </Tip>
-                <select
+                <Select
                   value={d.modelId}
-                  onChange={(e) => patchRole('preJudge', { modelId: e.target.value, effort: '' })}
+                  onChange={(v) => patchRole('preJudge', { modelId: v, effort: '' })}
                   className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
                 >
                   <option value="">{t('raceFollowEngineDefault')}</option>
@@ -4552,10 +4553,10 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                       {o.label}
                     </option>
                   ))}
-                </select>
-                <select
+                </Select>
+                <Select
                   value={d.effort ?? ''}
-                  onChange={(e) => patchRole('preJudge', { effort: e.target.value })}
+                  onChange={(v) => patchRole('preJudge', { effort: v })}
                   disabled={effOpts.length === 0}
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
                 >
@@ -4565,7 +4566,7 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                       {effortLabel(ef)}
                     </option>
                   ))}
-                </select>
+                </Select>
               </div>
             );
           })()}
@@ -4614,9 +4615,9 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
             <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
               <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
-                <select
+                <Select
                   value={d.engine}
-                  onChange={(e) => patchRole(role, { engine: e.target.value as EngineId, modelId: '', effort: '' })}
+                  onChange={(v) => patchRole(role, { engine: v as EngineId, modelId: '', effort: '' })}
                   className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
                 >
                   {engineOrder.map((eng) => (
@@ -4625,11 +4626,11 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                       {eng === 'dsh' && dshBlocked ? t('raceDshBuilderOnly') : raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
                     </option>
                   ))}
-                </select>
+                </Select>
               </Tip>
-              <select
+              <Select
                 value={d.modelId}
-                onChange={(e) => patchRole(role, { modelId: e.target.value, effort: '' })}
+                onChange={(v) => patchRole(role, { modelId: v, effort: '' })}
                 className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 font-mono text-[12px] text-ink-soft outline-none transition focus:border-accent"
               >
                 <option value="">{t('raceFollowEngineDefault')}</option>
@@ -4639,10 +4640,10 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                     {o.label}
                   </option>
                 ))}
-              </select>
-              <select
+              </Select>
+              <Select
                 value={d.effort ?? ''}
-                onChange={(e) => patchRole(role, { effort: e.target.value })}
+                onChange={(v) => patchRole(role, { effort: v })}
                 disabled={effOpts.length === 0}
                 className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent disabled:opacity-60"
               >
@@ -4652,7 +4653,7 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
                     {effortLabel(ef)}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
           );
         })}

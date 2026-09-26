@@ -37,6 +37,7 @@ import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
 import { MOTION_OVERLAY, resolveMotionMs } from './lib/motionTokens';
 import { IconButton } from './components/IconButton';
+import ConfirmActionDialog from './components/ConfirmActionDialog';
 
 /** system 模式按 OS 明暗实时解析（监听 prefers-color-scheme 变化）。 */
 function useResolvedMode(mode: ThemeMode): ResolvedMode {
@@ -340,6 +341,7 @@ export default function App(): JSX.Element {
       <WebExternalAnnotateDialog />
       <ControlGlow />
       <NotificationBanner />
+      <ConfirmActionDialog />
       <SettingEffectToast />
       <WelcomeOverlay />
 

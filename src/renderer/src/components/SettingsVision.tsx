@@ -23,6 +23,7 @@ import { Tip } from './Tip';
 import { Section, Toggle } from './SettingsView';
 import { useRoleCatalogs } from './race/modelCatalogs';
 import type { ModelOption } from './race/modelCatalogs';
+import { Select } from './Select';
 
 interface VisionPaneProps {
   settings: AppSettings;
@@ -330,9 +331,9 @@ function VisionTargetRow({
   }, [catalogReady, optionValues, target.models, onChange]);
   return (
     <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line px-3 py-2">
-      <select
+      <Select
         value={target.engine}
-        onChange={(e) => onChange({ engine: e.target.value as EngineId })}
+        onChange={(v) => onChange({ engine: v as EngineId })}
         className={SELECT_CLS}
       >
         {VISION_ENGINE_OPTIONS.map((id) => (
@@ -340,7 +341,7 @@ function VisionTargetRow({
             {ENGINE_LABELS[id]}
           </option>
         ))}
-      </select>
+      </Select>
       <VisionModelPicker
         options={options}
         catalogReady={catalogReady}
@@ -348,14 +349,14 @@ function VisionTargetRow({
         onChange={(models) => onChange({ models })}
       />
       <Tip content={t('visionOnError')}>
-      <select
+      <Select
         value={target.onError}
-        onChange={(e) => onChange({ onError: e.target.value === 'block' ? 'block' : 'note' })}
+        onChange={(v) => onChange({ onError: v === 'block' ? 'block' : 'note' })}
         className={SELECT_CLS}
       >
         <option value="note">{t('visionOnErrorNote')}</option>
         <option value="block">{t('visionOnErrorBlock')}</option>
-      </select>
+      </Select>
       </Tip>
       <Tip content={t('visionRemoveTarget')}><button type="button" onClick={onRemove} className={ICON_BTN_CLS}>
         <Trash2 size={13} />

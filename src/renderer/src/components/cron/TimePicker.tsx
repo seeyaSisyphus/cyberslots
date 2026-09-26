@@ -39,15 +39,21 @@ function Column({ current, count, onSet }: { current: number; count: number; onS
   );
 }
 
-/** 时/分双列面板（固定定位遮罩 + 绝对定位面板，样式与 Composer Dropdown 族同源）。 */
+/** 时/分面板（固定定位遮罩 + 绝对定位面板，样式与 Composer Dropdown 族同源）。
+ *
+ *  `panelClassName` 覆盖面板的定位类：默认向上展开（`bottom-10`，CronBuilder 的
+ *  行内触发钮在表单中部，向上弹不越界）；调用方触发钮位于容器顶部时（如用量页
+ *  日期范围弹窗的左列）向上弹会越出容器，需传向下展开的定位类。 */
 export function TimePanel({
   initial,
   onConfirm,
   onClose,
+  panelClassName = 'absolute bottom-10 left-0 z-20',
 }: {
   initial: string;
   onConfirm: (time: string) => void;
   onClose: () => void;
+  panelClassName?: string;
 }): JSX.Element {
   const t = useT();
   const [h, setH] = useState<number>(() => {
@@ -74,7 +80,7 @@ export function TimePanel({
   return (
     <>
       <div className="fixed inset-0 z-10" onClick={onClose} />
-      <div className="absolute bottom-10 left-0 z-20 rounded-xl border border-line bg-bg-panel shadow-lg">
+      <div className={`${panelClassName} rounded-xl border border-line bg-bg-panel shadow-lg`}>
         <div className="flex items-center gap-1 p-2">
           <Column current={h} count={24} onSet={setH} />
           <span className="self-center px-0.5 pb-9 font-mono text-[13px] text-ink-soft">:</span>

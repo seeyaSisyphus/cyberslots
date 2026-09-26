@@ -90,6 +90,137 @@ export function findNativeTitles(sources) {
   return hits;
 }
 
+/**
+ * 规则 U2：禁止原生 <select> 与原生日期/时间选择控件（渲染层 + 手机端）。
+ *
+ * 为什么是硬零容忍（不是棘轮）：这些控件的**弹层由 Chromium/OS 自绘**，不在渲染树里 ——
+ * 圆角、底色、高亮、选中态 CSS 一律够不到（`appearance:none` 只管收起态控件本体，
+ * `::part()` 伸不进弹层，能定制的 `appearance: base-select` 需 Chromium 135+，本仓库
+ * Electron 33 = Chromium 130）。实测（Windows 10）：原生 select 弹层是系统方角窗口 +
+ * 系统蓝高亮条，暗色主题下照样白底；原生 time 输入弹的是 OS 时间轮。两者都与黑金主题
+ * 割裂，且**用户已就同一问题报障三次**，故立硬规则而非棘轮。
+ *
+ * 替代品（都已存在，直接复用）：
+ *   · 下拉      → `src/renderer/src/components/Select.tsx`（桌面）/ `mobile/src/components/SelectSheet.tsx` 的 MobileSelect
+ *   · 日期/时间 → `src/renderer/src/components/cron/OncePicker.tsx`、`cron/TimePicker.tsx`（桌面）
+ *                 `mobile/src/components/cron/DatePickerSheet.tsx`、`TimePickerSheet.tsx`（手机）
+ *
+ * 例外（不计入）：`<input type="file">` —— 文件选择器没有主题化替代，且 OS 对话框
+ * 本就是用户预期的系统交互。
+ */
+const NATIVE_PICKER_TYPES = new Set(['date', 'time', 'datetime-local', 'month', 'week', 'color']);
+
+/**
+ * 规则 U3：禁止 `window.confirm` / `window.alert` / `window.prompt`（渲染层 + 手机端）。
+ *
+ * 为什么是硬零容忍（与 U2 同理）：这三个是 **Chromium 自绘的系统对话框** —— 方角、
+ * 系统底色、系统蓝按钮，暗色主题下照样白底；且 `confirm`/`prompt` **同步阻塞渲染
+ * 进程**，弹窗期间界面完全冻结（连 loading 动效都停）。用户已就同一问题报障（语音
+ * 设置页下拉无圆角那次同批发现）。
+ *
+ * 替代品（都已存在，直接复用）：
+ *   · 桌面 → `src/renderer/src/store/confirmStore.ts` 的 `confirmAction` / `chooseAction`
+ *            / `notifyAction` + 根部挂载的 `ConfirmActionDialog`
+ *   · 手机 → `mobile/src/components/ConfirmDialog.tsx`（组件式）+ `mobile/src/components/
+ *            DialogProvider.tsx` 的命令式入口
+ *
+ * 例外（不计入）：主进程（`src/main/**`）的 `dialog.showMessageBox` —— Electron 原生
+ * 对话框在主进程没有 React 渲染树可用，且非同步阻塞；那是独立议题，不在本规则内
+ * （U3 扫描面只含两个渲染层根）。
+ */
+const NATIVE_DIALOG_MEMBERS = new Set(['confirm', 'alert', 'prompt']);
+
+/** U3 扫描面：与 U2 同（渲染层 + 手机端）。 */
+const U3_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];
+
+/**
+ * 扫 `window.confirm/alert/prompt` 调用（含裸 `confirm(...)` 简写 —— 渲染层里裸调
+ * 只会解析到 window 上的那个；模块内自己定义的 `confirm` 同名函数极少见，
+ * 且真出现时也应改名以免与全局混淆）。
+ */
+export function findNativeDialogs(sources) {
+  const hits = [];
+  for (const { path: relPath, text } of sources) {
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node) => {
+      if (ts.isCallExpression(node)) {
+        const callee = node.expression;
+        // window.confirm(...) / globalThis.alert(...) / self.prompt(...)
+        if (
+          ts.isPropertyAccessExpression(callee) &&
+          ts.isIdentifier(callee.expression) &&
+          ['window', 'globalThis', 'self'].includes(callee.expression.text) &&
+          NATIVE_DIALOG_MEMBERS.has(callee.name.text)
+        ) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          hits.push({ file: relPath, line, kind: `${callee.expression.text}.${callee.name.text}()` });
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
+}
+
+function loadU3Sources() {
+  const out = [];
+  for (const root of U3_SCAN_ROOTS) {
+    for (const full of walk(join(PKG_ROOT, root))) {
+      if (/\.test\.tsx?$/.test(full)) continue;
+      out.push({ path: relative(PKG_ROOT, full).split('\\').join('/'), text: readFileSync(full, 'utf8') });
+    }
+  }
+  return out;
+}
+
+/** U2 扫描面：渲染层 + 手机端（U1 的 title 规则刻意不含手机端，故单独一份）。 */
+const U2_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];
+
+export function findNativeControls(sources) {
+  const hits = [];
+  for (const { path: relPath, text } of sources) {
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        const tag = node.tagName.getText(sf);
+        if (tag === 'select') {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart(sf)).line + 1;
+          hits.push({ file: relPath, line, kind: '<select>' });
+        }
+        if (tag === 'input') {
+          for (const attr of node.attributes.properties) {
+            if (!ts.isJsxAttribute(attr) || attr.name.getText(sf) !== 'type') continue;
+            const init = attr.initializer;
+            // 只认字面量 type="date"；{expr} 形式交给类型检查（无法静态判定就不误报）。
+            if (!init || !ts.isStringLiteral(init)) continue;
+            if (NATIVE_PICKER_TYPES.has(init.text)) {
+              const line = sf.getLineAndCharacterOfPosition(attr.getStart(sf)).line + 1;
+              hits.push({ file: relPath, line, kind: `<input type="${init.text}">` });
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
+}
+
+function loadU2Sources() {
+  const out = [];
+  for (const root of U2_SCAN_ROOTS) {
+    for (const full of walk(join(PKG_ROOT, root))) {
+      if (/\.test\.tsx?$/.test(full)) continue;
+      // 组件自身的文档注释会提到 <select>，但 AST 不含注释，无需特判。
+      out.push({ path: relative(PKG_ROOT, full).split('\\').join('/'), text: readFileSync(full, 'utf8') });
+    }
+  }
+  return out;
+}
+
+
 function loadSources() {
   const out = [];
   for (const root of SCAN_ROOTS) {
@@ -117,12 +248,50 @@ function selftest() {
   const goodHits = findNativeTitles(good);
   if (badHits.length !== 2) failures.push(`合成违例应命中 2 处，实际 ${badHits.length}`);
   if (goodHits.length !== 0) failures.push(`合成正例不应命中，实际 ${goodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
+  // U2 反例自检：原生 select / 原生日期时间控件必须命中；主题化替代品与 file 输入不得误报。
+  const u2Bad = [
+    { path: 'src/renderer/src/components/E.tsx', text: 'export const E = () => <select value="a"><option value="a">A</option></select>;\n' },
+    { path: 'mobile/src/components/F.tsx', text: 'export const F = () => <input type="time" value="09:00" />;\n' },
+    { path: 'src/renderer/src/components/G.tsx', text: 'export const G = () => <input type="datetime-local" />;\n' },
+  ];
+  const u2Good = [
+    { path: 'src/renderer/src/components/H.tsx', text: "import { Select } from './Select';\nexport const H = () => <Select value=\"a\" onChange={() => {}}><option value=\"a\">A</option></Select>;\n" },
+    // file 输入无主题化替代，OS 对话框属预期交互 → 放行
+    { path: 'src/renderer/src/components/I.tsx', text: 'export const I = () => <input type="file" accept="image/*" />;\n' },
+    // 动态 type 无法静态判定 → 不误报（交给类型检查）
+    { path: 'src/renderer/src/components/J.tsx', text: 'export const J = ({ k }: { k: string }) => <input type={k} />;\n' },
+  ];
+  const u2BadHits = findNativeControls(u2Bad);
+  const u2GoodHits = findNativeControls(u2Good);
+  if (u2BadHits.length !== 3) failures.push(`U2 合成违例应命中 3 处，实际 ${u2BadHits.length}`);
+  if (u2GoodHits.length !== 0) failures.push(`U2 合成正例不应命中，实际 ${u2GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
+  // U3 反例自检：window.confirm/alert/prompt 必须命中；应用内替代品与注释不得误报。
+  const u3Bad = [
+    { path: 'src/renderer/src/components/K.tsx', text: "export const K = () => { if (!window.confirm('x')) return; };\n" },
+    { path: 'mobile/src/components/L.tsx', text: "export const L = () => { window.alert('x'); };\n" },
+    { path: 'src/renderer/src/components/M.tsx', text: "export const M = () => { globalThis.prompt('x'); };\n" },
+  ];
+  const u3Good = [
+    // 应用内替代品：confirmAction（store 入口）
+    { path: 'src/renderer/src/components/N.tsx', text: "import { confirmAction } from '../store/confirmStore';\nexport const N = () => { void confirmAction({ message: 'x' }); };\n" },
+    // 文档注释里提到 window.confirm 不算（AST 不含注释）
+    { path: 'src/renderer/src/components/O.tsx', text: "/** 替代 window.confirm 的自绘确认框。 */\nexport const O = () => <div />;\n" },
+    // 组件内自定义同名函数（非 window 属性访问）不误报
+    { path: 'src/renderer/src/components/P.tsx', text: "export const P = () => { const confirm = () => true; return confirm(); };\n" },
+  ];
+  const u3BadHits = findNativeDialogs(u3Bad);
+  const u3GoodHits = findNativeDialogs(u3Good);
+  if (u3BadHits.length !== 3) failures.push(`U3 合成违例应命中 3 处，实际 ${u3BadHits.length}`);
+  if (u3GoodHits.length !== 0) failures.push(`U3 合成正例不应命中，实际 ${u3GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+
   if (failures.length) {
     console.error('ui-guard --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
-  console.log(`ui-guard --selftest: OK（${badHits.length} 处违例命中 / ${good.length} 条正例无误报）`);
+  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} 处违例命中 / U2 ${u2BadHits.length} 处违例命中 / U3 ${u3BadHits.length} 处违例命中 / ${good.length + u2Good.length + u3Good.length} 条正例无误报）`);
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith('ui-guard.mjs');
@@ -150,5 +319,27 @@ if (isMain) {
       process.exit(1);
     }
     console.log(`ui-guard: OK（原生 title ${hits.length} 处 ≤ 棘轮基线 ${BASELINE}；分布 ${summary}）`);
+
+    // U2：原生控件硬零容忍（弹层由 OS/Chromium 自绘，主题化 CSS 够不到）。
+    const u2Hits = findNativeControls(loadU2Sources());
+    if (u2Hits.length > 0) {
+      console.error('ui-guard: 出现原生下拉/日期时间控件（U2：弹层由系统自绘，与主题割裂）：');
+      for (const h of u2Hits) console.error(`  ${h.file}:${h.line}: ${h.kind}`);
+      console.error('\n替代品：下拉用 <Select>（桌面）/ MobileSelect（手机）；日期时间用 cron/OncePicker、cron/TimePicker（桌面）/ DatePickerSheet、TimePickerSheet（手机）。');
+      console.error('例外：<input type="file"> 无主题化替代，属预期系统交互，放行。');
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U2 原生下拉/日期时间控件 0 处）');
+
+    // U3：原生确认/提示框硬零容忍（系统自绘 + 同步阻塞渲染进程）。
+    const u3Hits = findNativeDialogs(loadU3Sources());
+    if (u3Hits.length > 0) {
+      console.error('ui-guard: 出现原生 window.confirm/alert/prompt（U3：系统自绘对话框 + 同步阻塞渲染进程）：');
+      for (const h of u3Hits) console.error(`  ${h.file}:${h.line}: ${h.kind}`);
+      console.error('\n替代品：桌面用 store/confirmStore 的 confirmAction / chooseAction / notifyAction（配根部 ConfirmActionDialog）；手机用 components/ConfirmDialog。');
+      console.error('例外：主进程 dialog.showMessageBox 不在本规则内（无渲染树可用）。');
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U3 原生 confirm/alert/prompt 0 处）');
   }
 }

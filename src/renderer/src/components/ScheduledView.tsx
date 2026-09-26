@@ -36,6 +36,7 @@ import { RunDetailModal } from './cron/RunDetailModal';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
 import { modelDisplayLabel, useRoleCatalogs } from './race/modelCatalogs';
 import { FolderBrowserModal } from './FolderBrowserModal';
+import { Select } from './Select';
 
 /** 任务目标会话集合：旧单绑定字段 sessionId + 多目标 sessionIds 合并去重（读侧兼容）。 */
 function taskTargetIds(task: CronTask): string[] {
@@ -933,9 +934,9 @@ function TaskForm({
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-2 pt-1">
                     <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
                       <span className="shrink-0">{t('cronFieldModel')}</span>
-                      <select
+                      <Select
                         value={task.modelId ?? ''}
-                        onChange={(e) => pickModel(e.target.value)}
+                        onChange={(v) => pickModel(v)}
                         className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
                       >
                         <option value="">{t('cronModelDefault')}</option>
@@ -944,7 +945,7 @@ function TaskForm({
                             {o.label}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                     </label>
                     <div className="flex min-w-64 flex-1 items-center gap-3">
                       <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
@@ -1050,9 +1051,9 @@ function TaskForm({
       <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
         <label className="flex min-w-64 flex-1 items-center gap-2 text-[12px] text-ink-faint">
           <span className="shrink-0">{t('cronFieldModel')}</span>
-          <select
+          <Select
             value={task.modelId ?? ''}
-            onChange={(e) => pickModel(e.target.value)}
+            onChange={(v) => pickModel(v)}
             className="w-full min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui text-ink outline-none focus:border-accent"
           >
             <option value="">{t('cronModelDefault')}</option>
@@ -1061,7 +1062,7 @@ function TaskForm({
                 {o.label}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
         <div className="flex min-w-64 flex-1 items-center gap-3">
           <span className="shrink-0 text-[12px] text-ink-faint">{t('cronFieldEffort')}</span>
@@ -1139,9 +1140,9 @@ function TaskForm({
       {/* 运行位置（工作区 / 目录） */}
       <Field label={t('cronRunTarget')}>
         <div className="space-y-1.5">
-          <select
-            value={targetMode === 'workspace' ? task.workspaceId : targetMode === 'custom' ? '__custom__' : ''}
-            onChange={(e) => selectTarget(e.target.value)}
+          <Select
+            value={targetMode === 'workspace' ? (task.workspaceId ?? '') : targetMode === 'custom' ? '__custom__' : ''}
+            onChange={(v) => selectTarget(v)}
             className="w-full max-w-80 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none focus:border-accent"
           >
             <option value="">{t('cronWsNone')}</option>
@@ -1151,7 +1152,7 @@ function TaskForm({
               </option>
             ))}
             <option value="__custom__">{t('cronWsCustom')}</option>
-          </select>
+          </Select>
           {targetMode === 'custom' && (
             <div className="flex items-center gap-2">
               <input

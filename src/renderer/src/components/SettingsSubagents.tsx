@@ -10,6 +10,7 @@ import { Tip } from './Tip';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useT, subagentInheritLabel } from '../i18n';
+import { Select } from './Select';
 
 /** 设置页「子代理角色」管理卡。当前仅 claude 实现逐角色下发。 */
 export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element | null {
@@ -171,10 +172,10 @@ export function KimiSubagentCard(): JSX.Element {
       <div className="space-y-2.5">
         <label className="flex items-center gap-2">
           <span className="w-28 shrink-0 text-[12px] text-ink-soft">{t('subagentRoleModel')}</span>
-          <select value={cfg.model} onChange={(e) => patch({ model: e.target.value })} className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
+          <Select value={cfg.model} onChange={(v) => patch({ model: v })} className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
             <option value="inherit">{t('subagentFollowMain')}</option>
             {kimiModels.map((m) => <option key={m.alias} value={m.alias}>{m.alias}</option>)}
-          </select>
+          </Select>
         </label>
         <label className="flex items-center gap-2">
           <input type="checkbox" disabled={cfg.model === 'inherit'} checked={cfg.model !== 'inherit' && cfg.force} onChange={(e) => patch({ force: e.target.checked })} />
@@ -352,13 +353,13 @@ function BuiltinSubagentModelsCard({ engine }: { engine: EngineId }): JSX.Elemen
               </div>
               <div className="truncate text-[10px] text-ink-faint">{r.description}</div>
             </div>
-            <select
+            <Select
               value={r.model}
-              onChange={(e) => setModel(r.slug, e.target.value)}
+              onChange={(v) => setModel(r.slug, v)}
               className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-1 text-ui outline-none"
             >
               {modelOptions.map((m) => <option key={m} value={m}>{m === 'inherit' ? subagentInheritLabel(t, engine, r.slug) : m}</option>)}
-            </select>
+            </Select>
           </div>
         ))}
       </div>
@@ -444,9 +445,9 @@ function SubagentRoleEditor({ role, isNew, roles, engine, modelOptions, onClose,
           </label>
           <label className="block">
             <span className="mb-1 block text-[11px] text-ink-soft">{t('subagentRoleModel')}</span>
-            <select value={draft.model} onChange={(e) => set({ model: e.target.value })} className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
+            <Select value={draft.model} onChange={(v) => set({ model: v })} className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
               {models.map((m) => <option key={m} value={m}>{m === 'inherit' ? subagentInheritLabel(t, engine, draft.slug) : m}</option>)}
-            </select>
+            </Select>
           </label>
           {error && <p className="text-[11px] text-err">{error}</p>}
         </div>

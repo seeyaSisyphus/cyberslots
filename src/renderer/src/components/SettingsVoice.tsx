@@ -11,6 +11,7 @@ import type { STTSettings } from '@shared/stt';
 import { defaultSTTSettings } from '@shared/stt';
 import { useT } from '../i18n';
 import { Section, Toggle } from './SettingsView';
+import { Select } from './Select';
 
 interface VoiceSectionProps {
   settings: AppSettings;
@@ -134,10 +135,10 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                 <label className="mb-1 block text-[11.5px] font-medium text-ink-soft">
                   {t('sttTencentEngine')}
                 </label>
-                <select
+                <Select
                   className={SELECT_CLS}
                   value={tencent.engineModelType ?? '16k_zh_large'}
-                  onChange={(e) => patchTencent({ engineModelType: e.target.value })}
+                  onChange={(v) => patchTencent({ engineModelType: v })}
                 >
                   <option value="16k_zh_large">{t('sttTencentEngine16kZhLarge')}</option>
                   <option value="16k_zh">{t('sttTencentEngine16kZh')}</option>
@@ -145,7 +146,7 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
                   <option value="16k_yue">{t('sttTencentEngine16kYue')}</option>
                   <option value="16k_ja">{t('sttTencentEngine16kJa')}</option>
                   <option value="16k_ko">{t('sttTencentEngine16kKo')}</option>
-                </select>
+                </Select>
               </div>
             </div>
 

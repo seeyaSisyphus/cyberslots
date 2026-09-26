@@ -47,6 +47,7 @@ import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
+import { Select } from './Select';
 
 /** 圆形复选指示器（未选为清爽细圈，全选为实心带勾，半选为实心带减号）。 */
 function SelectionCircle({
@@ -693,9 +694,9 @@ export default function ArchivedView(): JSX.Element | null {
                     <div />
                   )}
                   <div className="relative flex items-center">
-                    <select
+                    <Select
                       value={sortMode}
-                      onChange={(e) => setSortMode(e.target.value as ArchiveSortMode)}
+                      onChange={(v) => setSortMode(v as ArchiveSortMode)}
                       className="h-[26px] shrink-0 appearance-none cursor-pointer rounded-lg border border-line bg-bg-input pl-2 pr-6 text-[11.5px] text-ink-soft outline-none transition hover:border-line/80 hover:text-ink focus:border-accent"
                       aria-label={t('archivedSort')}
                     >
@@ -707,7 +708,7 @@ export default function ArchivedView(): JSX.Element | null {
                       <option value="created-asc">{t('archivedSortCreatedAsc')}</option>
                       <option value="title-asc">{t('archivedSortTitleAsc')}</option>
                       <option value="title-desc">{t('archivedSortTitleDesc')}</option>
-                    </select>
+                    </Select>
                     <ChevronDown size={11} className="pointer-events-none absolute right-1.5 text-ink-faint" />
                   </div>
                 </div>

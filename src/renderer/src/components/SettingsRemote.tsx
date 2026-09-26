@@ -16,6 +16,7 @@ import type { RemoteScreencastInputConfigureRequest } from '@shared/ipc';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { rlog } from '../log/logger';
+import { confirmAction } from '../store/confirmStore';
 import { BrandSpinner } from './brand';
 import { Tip } from './Tip';
 import { Section, Segmented, Toggle } from './SettingsView';
@@ -230,7 +231,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   /** hostSecret 轮换：显式 rotateSecret 生成新值（旧密钥立即失效），二次确认后
    *  执行；桌面自动断开重连，用户必须同步 VPS env。 */
   const regenerateSecret = async (): Promise<void> => {
-    if (!window.confirm(t('remoteRegenerateConfirm'))) return;
+    if (!(await confirmAction({ message: t('remoteRegenerateConfirm'), danger: true }))) return;
     setSecretError(null);
     try {
       const next = await window.cyberslots.remoteConfigure({ enabled: true, rotateSecret: true });
@@ -245,7 +246,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   };
 
   const revokeDevice = async (deviceId: string, name: string): Promise<void> => {
-    if (!window.confirm(t('remoteRevokeConfirm').replace('{name}', name))) return;
+    if (!(await confirmAction({ message: t('remoteRevokeConfirm').replace('{name}', name), danger: true }))) return;
     try {
       setStatus(await window.cyberslots.remoteRevokeDevice(deviceId));
       rlog.info('remote', 'device revoked');
@@ -266,7 +267,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   };
 
   const removePushDevice = async (deviceId: string, name: string): Promise<void> => {
-    if (!window.confirm(t('remotePushRemoveConfirm').replace('{name}', name))) return;
+    if (!(await confirmAction({ message: t('remotePushRemoveConfirm').replace('{name}', name) }))) return;
     try {
       setPushDevices(await window.cyberslots.remotePushRemove(deviceId));
       rlog.info('remote', 'push subscription removed');
@@ -307,7 +308,7 @@ export function RemoteSection({ settings }: { settings: AppSettings }): JSX.Elem
   };
 
   const revokeCastGrants = async (): Promise<void> => {
-    if (!window.confirm(t('remoteCastRevokeConfirm'))) return;
+    if (!(await confirmAction({ message: t('remoteCastRevokeConfirm'), danger: true }))) return;
     try {
       setStatus(await window.cyberslots.remoteScreencastInputRevoke());
       rlog.info('remote', 'screencast input grants revoked');

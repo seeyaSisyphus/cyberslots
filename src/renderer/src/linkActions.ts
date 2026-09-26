@@ -22,6 +22,7 @@ import {
   type LocalLinkTarget,
 } from '@shared/localLinks';
 import { translate, type MsgKey, type TParams } from './i18n';
+import { chooseAction, notifyAction } from './store/confirmStore';
 import { announceSystem, resolveSessionFile, useChatStore, type SessionFileResolution } from './store/chatStore';
 
 export interface LinkModifiers {
@@ -41,7 +42,8 @@ function report(sessionId: string | undefined, key: MsgKey, params?: TParams): v
     return;
   }
   if (typeof console !== 'undefined') console.warn('[file-link]', text);
-  if (typeof window !== 'undefined' && typeof window.alert === 'function') window.alert(text);
+  // 无会话可挂系统公告时，用应用内通知框替代 window.alert（系统白底方框，主题割裂）。
+  notifyAction({ message: text });
 }
 export function reportFileResolutionFailure(sessionId: string | undefined, result: SessionFileResolution): void {
   if (result.ok) return;
@@ -94,14 +96,17 @@ export function activateWebLink(sessionId: string | undefined, href: string, mod
     openInternal();
     return;
   }
-  let useInternal = true;
-  try {
-    useInternal = typeof window.confirm === 'function' ? window.confirm(translate('webLinkOpenAskPrompt')) : true;
-  } catch {
-    useInternal = true;
-  }
-  if (useInternal) openInternal();
-  else openExternal(targetSessionId, href);
+  // 打开方式 = 「两条正当出路」而非确认/取消：用三态选择框（内置 / 系统 / 放弃），
+  // 不再借 window.confirm 的布尔语义把系统浏览器伪装成「取消」。
+  void chooseAction({
+    title: translate('webLinkOpenAskTitle'),
+    message: translate('webLinkOpenAskPrompt'),
+    confirmLabel: translate('webSetUrlInternal'),
+    secondaryLabel: translate('webSetUrlExternal'),
+  }).then((choice) => {
+    if (choice === 'confirm') openInternal();
+    else if (choice === 'secondary') openExternal(targetSessionId, href);
+  });
 }
 export async function requestFilePreviewWithFeedback(sessionId: string | undefined, rawPath: string, line?: number): Promise<SessionFileResolution> {
   const result = await useChatStore.getState().requestFilePreview(sessionId ?? '', rawPath, line);
