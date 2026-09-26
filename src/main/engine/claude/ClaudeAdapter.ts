@@ -72,7 +72,7 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import { buildToolCard, buildToolContent } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
-import { addBreakdown, approxUsage, breakdownOf, bucketsToBreakdown, feedUsage, isZeroBreakdown, modelSegments, TurnUsageAccumulator, usageFromBreakdown, ZERO_BREAKDOWN, type UsageBreakdown } from '../turnUsage';
+import { addBreakdown, approxUsage, breakdownOf, bucketsToBreakdown, diffCumulative, feedUsage, isZeroBreakdown, modelSegments, TurnUsageAccumulator, usageFromBreakdown, ZERO_BREAKDOWN, type UsageBreakdown } from '../turnUsage';
 import { readInlineImage } from '../attachments';
 import { L } from '../../i18n';
 import { killEngineTree } from '../killTree';
@@ -303,6 +303,15 @@ export class ClaudeAdapter implements EngineAdapter {
    *  **多条 result**，逐模型计数必须报**增量**：`apiCallIdsByModel` 是本回合累计集，
    *  每条 result 都报累计值的话，挂起池相加会把调用次数重复计（`apiCalls` 虚高）。 */
   private readonly apiCallsReportedByModel = new Map<string, number>();
+  /** 上一帧 result 的 `modelUsage` 快照（模型名 → 已归一三元组）—— 该字段是**进程累计**
+   *  口径，见 `handleResult` 的差分注释；按帧差分即得逐回合增量。
+   *  随进程重建清空（`spawnProcess` 起跑置空）。 */
+  private lastModelUsage = new Map<string, UsageBreakdown>();
+  /** 已喂进 `turnUsage` 在途槽的帧身份（`message.id`；无 id 时用「模型+四元组」指纹）。
+   *  一次 API 调用产出**多条帧**（thinking/text/tool_use 共用同一份 usage），不去重
+   *  会把同一次调用累加数倍（实测 587 个 id 里 488 个出现多次）。清账与 `turnUsage`
+   *  同点（回合收尾 / dispose）。 */
+  private readonly inFlightFrameIds = new Set<string>();
   /** 待应答的 can_use_tool 权限请求（requestId → pending）。 */
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   /** AskUserQuestion 提问流（uiId → flow）。 */
@@ -538,6 +547,9 @@ export class ClaudeAdapter implements EngineAdapter {
     // 生效档 = 旗标钳位后的档（xhigh→high），记账同步 —— 防（重）spawn 后记账滞留旧值，导致
     // prompt() 漏发（respawn 丢运行时 /effort）或多发（setModel 重置后旗标已应用）。
     this.appliedEffort = claudeSpawnEffortLevel(this.effort);
+    // 新进程 = 新事件代际：`result.modelUsage` 的进程累计计数器随之从零起跑，
+    // 上一代留下的快照会让首帧差分误判成「重置」或凭空扣减 —— 就地清空。
+    this.lastModelUsage.clear();
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
@@ -743,6 +755,7 @@ export class ClaudeAdapter implements EngineAdapter {
     this.turnUsage.reset();
     this.apiCallIdsByModel.clear();
     this.apiCallsReportedByModel.clear();
+    this.inFlightFrameIds.clear();
     this.heldDurationMs = 0;
     this.turnHeld = false;
     this.injectedTurnActive = false;
@@ -2432,6 +2445,38 @@ export class ClaudeAdapter implements EngineAdapter {
         this.lastApiInputTokens = input + cacheRead + cacheCreate;
       }
     }
+    // **在途记账**（回合中途被杀的账源，见 `turnUsage` 的 `addInFlight` 注释）：
+    // claude 的 `result` 帧只在回合正常收尾时到达，而检查点扫描每 30s 取一次快照 ——
+    // 此前 `turnUsage` 只由 `result` 喂，中途快照恒 null，进程被杀则该回合消耗整笔丢失
+    // （2026-09-26 实测三回合 1.35 亿上行 token 无账）。
+    //
+    // 去重是**必须**的：同一次 API 调用的 thinking/text/tool_use 多块共用同一份
+    // usage，实测 587 个 message.id 里 488 个出现多次 —— 按帧直接累加会翻数倍。
+    // 用 `message.id` 作幂等键；无 id 的帧（罕见）按「模型+四元组」指纹兜底。
+    // 主线程与子代理转发帧**都喂**：子代理那几次调用同样是本回合真实发生的计费请求
+    // （与 `apiCallIdsByModel` 的收集范围一致）。
+    if (role === 'assistant') {
+      const mu = (message.usage ?? {}) as Record<string, unknown>;
+      const input = num(mu.input_tokens) ?? 0;
+      const cacheRead = num(mu.cache_read_input_tokens) ?? 0;
+      const cacheCreate = num(mu.cache_creation_input_tokens) ?? 0;
+      const output = num(mu.output_tokens) ?? 0;
+      if (input + cacheRead + cacheCreate + output > 0) {
+        // 指纹**只用帧自带字段**（模型名取 `message.model` 的**原值**，不回落
+        // `this.resolvedModel`）—— 后者是随 init 变化的可变状态：同一批 id-less 帧
+        // 若跨一次模型切换，前后两次算出的指纹会不同 → 同一次调用被计两遍。
+        // 实测 1641 帧里 id 缺失为 0（该兜底目前是死路），此处按「不引入双计」写。
+        const model = str(message.model) || '';
+        const dedupeKey = str(message.id) || `${model}|${input}|${cacheRead}|${cacheCreate}|${output}`;
+        if (!this.inFlightFrameIds.has(dedupeKey)) {
+          this.inFlightFrameIds.add(dedupeKey);
+          this.turnUsage.addInFlight(bucketsToBreakdown({ input, cacheRead, cacheWrite: cacheCreate, output }), {
+            calls: 1,
+            ...(model ? { model } : {}),
+          });
+        }
+      }
+    }
     // 子代理实时模型：转发消息自带 message.model（真机实测 `stealth/union-alpha`），
     // 比收卡时 tool_use_result.resolvedModel 早得多 —— 卡还在跑就能点亮模型徽标，
     // 不必等结束（旧实现运行中只有类别徽标，右侧模型位看着像空的）。
@@ -3242,6 +3287,21 @@ export class ClaudeAdapter implements EngineAdapter {
       }
     }
     const u = (ev.usage ?? {}) as Record<string, unknown>;
+    // 累计帧（本 result）已汇报本回合到此刻的账 → **清在途槽**，否则 `snapshot()`
+    // 会把同一批调用算两遍（在途槽存的是「尚未汇报」的帧，见 `turnUsage` 的
+    // `addInFlight`）。放在这里而非更晚：本帧之后新到的帧才是新的「在途」。
+    //
+    // **仅当本 result 真带 usage 时才清**：清槽的语义是「这批调用已由累计帧汇报」，
+    // 而 usage 缺失/全零的终态 result（error/interrupt 类）**什么都没汇报** ——
+    // 此时清槽会毁掉帧流这份**唯一**的真实消耗记录，随后 `finishTurn` 回落到
+    // `lastUsage`（**上一个回合**的值）并顶掉检查点行（2026-09-26 Kimi K3 审阅点名）。
+    // 判据与下游「usable」同口径：四元组有任一分量 > 0 才算真汇报。
+    const resultHasUsage =
+      (num(u.input_tokens) ?? 0) + (num(u.cache_read_input_tokens) ?? 0) + (num(u.cache_creation_input_tokens) ?? 0) + (num(u.output_tokens) ?? 0) > 0;
+    if (resultHasUsage) {
+      this.turnUsage.clearInFlight();
+      this.inFlightFrameIds.clear();
+    }
     // Anthropic 的 input_tokens 不含缓存（cache_read / cache_creation 单列）：
     // 三桶相加才是总上行，`cachedInputTokens` 子集只含 cache_read（creation 是写入
     // 不是命中）—— 归一与 `totalTokens` 重算都收敛在共享件里。
@@ -3284,12 +3344,14 @@ export class ClaudeAdapter implements EngineAdapter {
     const numTurns = num(ev.num_turns) || 0;
     const entries: Array<{ model: string; breakdown: UsageBreakdown }> = [];
     for (const [id, mu] of Object.entries(modelUsage)) {
-      const eb = bucketsToBreakdown({
+      const cur = bucketsToBreakdown({
         input: num(mu?.inputTokens) ?? 0,
         cacheRead: num(mu?.cacheReadInputTokens) ?? 0,
         cacheWrite: num(mu?.cacheCreationInputTokens) ?? 0,
         output: num(mu?.outputTokens) ?? 0,
       });
+      const eb = diffCumulative(this.lastModelUsage.get(id), cur);
+      this.lastModelUsage.set(id, cur);
       if (!isZeroBreakdown(eb)) entries.push({ model: id, breakdown: eb });
     }
     // 主模型条目排前 + 同名按字面序：同 base 多条（主/子模型名只差变体后缀，实测
@@ -3467,10 +3529,14 @@ export class ClaudeAdapter implements EngineAdapter {
     this.watchdogKillTimer.unref?.();
   }
 
-  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— 仅挂起期
-   *  （异步任务窗口）的池累计可信（`accumulateHeldResult` 逐笔进池，
-   *  与 `mergeHeldUsage` 的合并**同源**：同一份 `TurnUsageAccumulator`）；
-   *  普通回合中途池为空，返回 null。严禁改读 `lastUsage` —— 它是跨回合残留值，
+  /** 在途用量快照（error 收尾兜底 / 退出冲账 / 周期检查点）—— `acc + 挂起池
+   *  + 在途帧流槽` 三槽之和（`turnUsage.snapshot()` 的口径）。普通回合中途
+   *  帧流槽非空（逐 assistant 帧喂入、`message.id` 去重，见 handleResult 的
+   *  `addInFlight`）→ 快照有真实数据，是进程被杀时该回合的**唯一**账源
+   *  （2026-09-26 修复；此前仅 result 喂账、中途快照恒 null）；挂起期（异步
+   *  任务窗口）另含池累计（`accumulateHeldResult` 逐笔进池，与
+   *  `mergeHeldUsage` 的合并**同源**：同一份 `TurnUsageAccumulator`）。
+   *  三槽皆空才返回 null。严禁改读 `lastUsage` —— 它是跨回合残留值，
    *  会把上一回合用量记到本回合。纯只读。 */
   snapshotInFlightUsage(): InFlightUsageSnapshot | null {
     return this.turnUsage.snapshot();
@@ -3500,9 +3566,13 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // 收尾即清挂起账本（用户中止 / 看门狗 / compact 等非 result 收尾路径靠这里兜底；
     // result 路径已由 mergeHeldUsage 的 finish() 并入并清空）。
+    // **在途槽必须先读后清**：`reset()` 会归零帧流在途量，而下面要用它作终态兜底
+    // （非 result 收尾路径上 `usage` 参数为空，帧流是**唯一**的本回合账源）。
+    const inFlightAtFinish = this.turnUsage.snapshot() ?? undefined;
     this.turnUsage.reset();
     this.apiCallIdsByModel.clear();
     this.apiCallsReportedByModel.clear();
+    this.inFlightFrameIds.clear();
     this.heldDurationMs = 0;
     this.turnHeld = false;
     // 无进行中回合（含注入回合）—— 已被 dispose/cancel 兑现过，勿重复收尾。
@@ -3510,7 +3580,26 @@ export class ClaudeAdapter implements EngineAdapter {
     const injected = this.injectedTurnActive;
     const compacting = this.compactPromptActive;
     this.injectedTurnActive = false;
-    const finalUsage = usage ?? this.lastUsage ?? (this.turnOutputChars ? approxUsage(this.turnOutputChars) : undefined);
+    // 终态用量：**在途槽优先于 `lastUsage` 兜底**。
+    //
+    // `lastUsage` 是上一个已汇报回合的值（`result` 帧里赋值），在「回合中途被杀」
+    // 这类路径上它属于**别的回合** —— 用它兜底会把上一回合的用量再写一遍，且
+    // `usageCheckpointLedger` 按 `turn:<id>` 去重，这条错值会**顶掉** 30s 扫描刚
+    // 记下的正确检查点行（2026-09-26 审阅实证：`stopReason: 'error'` 的
+    // `finishTurn('error')` 正是本修复要救的路径，却把新数据丢掉并毁掉旧行）。
+    // 帧流在途槽是**本回合**的真实消耗，权威性高于跨回合的 `lastUsage`。
+    //
+    // **零值 usage 视同缺席**：`mergeHeldUsage` 在空账时返回的是 `{inputTokens:0,
+    // outputTokens:0}`（`usageFromBreakdown` 的零值编码，对象非空但无数据）——
+    // 它非 null，会在 `??` 链里**赢过**在途槽，把本回合真实消耗挡掉
+    // （2026-09-26 Kimi K3 审阅点名；实测 error 收尾写成 0/0）。
+    const usageHasData = (x: UsageInfo | undefined): x is UsageInfo =>
+      x != null && (x.inputTokens ?? 0) + (x.outputTokens ?? 0) + (x.cachedInputTokens ?? 0) > 0;
+    const finalUsage =
+      (usageHasData(usage) ? usage : undefined) ??
+      inFlightAtFinish ??
+      (usageHasData(this.lastUsage) ? this.lastUsage : undefined) ??
+      (this.turnOutputChars ? approxUsage(this.turnOutputChars) : undefined);
     this.emit({
       type: 'turn.ended',
       turnId: this.turnId,
