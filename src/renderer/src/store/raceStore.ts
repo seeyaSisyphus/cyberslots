@@ -159,6 +159,9 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
         next.audit = { passed: event.passed, issues: event.issues, body: event.body };
         next.repairRound = event.repairRound;
         break;
+      case 'race.repair':
+        next.repairHistory = event.repairHistory;
+        break;
       case 'race.stats':
         next.stats = event.stats;
         break;

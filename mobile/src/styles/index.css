@@ -292,6 +292,17 @@ body {
   color: color-mix(in srgb, var(--ink) 93%, transparent);
 }
 
+/* 行内片段容器（MdBody.MdInline：审计问题条目、单行摘要等）：
+   复用 .md-body 的全部**子元素**样式（行内代码胶囊 / 链接 / 列表），只把整段正文的
+   排版让位给调用方父级 —— 字号、行高与文字颜色一律继承，否则单行摘要会被
+   14.5px/1.78 的正文口径撑成一段，且丢掉父级的 ink-soft 分层。
+   必须排在上方 .md-body 规则之后：同权重单类选择器，后者胜。 */
+.md-inline {
+  font-size: inherit;
+  line-height: inherit;
+  color: inherit;
+}
+
 /* 消除首尾元素的冗余外边距，与上方折叠工具条/下方操作区紧密贴合 */
 .md-body > :first-child {
   margin-top: 0 !important;
@@ -1887,4 +1898,28 @@ html[data-kb-takeover='1'] .keyboard-inset-out {
   display: block;
   flex: 0 0 auto;
   height: env(safe-area-inset-bottom, 0px);
+}
+
+/* ============ 赛马修复回环支线（RacePage 阶段轨道：审计→执行的折返弧） ============
+   虚线弧呼吸 = 「执行者正在返工」。属装饰 —— 回环语义由 err 配色 +
+   「⟲ 修复第 n 轮」文案承担，故随 prefers-reduced-motion 降级为静态。 */
+.race-repair-loop--live {
+  animation: race-repair-loop-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes race-repair-loop-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .race-repair-loop--live {
+    animation: none;
+  }
 }

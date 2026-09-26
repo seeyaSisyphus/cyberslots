@@ -282,6 +282,9 @@ export interface MobileTranslations {
   subagentReceipt: string;
   subagentBrief: string;
   subagentExpand: string;
+  subagentShowEarlier: string;
+  subagentLongBody: string;
+  subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
   toolCalls: string;
   copyMessage: string;
@@ -299,7 +302,6 @@ export interface MobileTranslations {
   backToHome: string;
   contextUsage: string;
   contextTokens: string;
-  compactConfirm: string;
   compactBusy: string;
   compactStart: string;
   compactStarted: string;
@@ -375,6 +377,16 @@ export interface MobileTranslations {
   forkChatFailed: string;
   engineSwitchOverTitle: string;
   engineSwitchOverBody: string;
+  engineSwitchOverKeepProse: string;
+  engineSwitchOverKeepProseNone: string;
+  engineSwitchOverKeepProseDesc: string;
+  engineSwitchOverKeepProseDescAll: string;
+  engineSwitchOverKeepProseSub: string;
+  engineSwitchOverKeepProseOverflow: string;
+  engineSwitchOverKeepProseTruncated: string;
+  engineSwitchOverKeepProseTokens: string;
+  engineSwitchOverKeepProseUpperBound: string;
+  engineSwitchOverKeepProseNoWindow: string;
   engineSwitchOverRecent: string;
   engineSwitchPrecheckFailed: string;
 
@@ -504,6 +516,11 @@ export interface MobileTranslations {
   toolMcp: string;
   toolSkills: string;
   sttTitle: string;
+  sttProviderLabel: string;
+  sttProviderTencent: string;
+  sttProviderVertex: string;
+  sttVertexConfiguredOnDesktop: string;
+  sttVertexNotConfigured: string;
   sttTencentSecretId: string;
   sttTencentSecretKey: string;
   sttTencentAppId: string;
@@ -618,11 +635,29 @@ export interface MobileTranslations {
   workspaceRemoveFolder: string;
   workspaceNestedFolder: string;
   workspaceOldDesktop: string;
+  workspaceSettings: string;
+  workspaceFoldersHint: string;
+  wsReleaseToSettings: string;
+  workspaceRemoveTitle: string;
+  workspaceRenameTitle: string;
+  workspaceRenameSync: string;
+  workspaceRenamed: string;
+  workspaceRemoveConfirm: string;
+  workspaceRemoved: string;
+  workspaceGone: string;
+  workspaceFolderCount: string;
   filesTab: string;
   changesTab: string;
   changesPillCount: string;
   changesDismissHint: string;
   changesDismissToast: string;
+  shadowRefusalDriveRoot: string;
+  shadowRefusalDriveRootHint: string;
+  shadowRefusalTooLarge: string;
+  shadowRefusalTooLargeHint: string;
+  shadowRefusalRepoTooLarge: string;
+  shadowRefusalRepoTooLargeHint: string;
+  shadowRefusalDismissToast: string;
   browseDir: string;
   noChanges: string;
   noFiles: string;
@@ -647,6 +682,9 @@ export interface MobileTranslations {
   cronRunNow: string;
   cronEnabled: string;
   cronDisabled: string;
+  cronToggleOff: string;
+  cronToggleOn: string;
+  cronNoScheduleHint: string;
   cronSave: string;
   cronDelete: string;
   cronDeleteConfirm: string;
@@ -696,6 +734,7 @@ export interface MobileTranslations {
   cronHandoverLedgerFull: string;
   cronHandoverLedgerRecent: string;
   cronHandoverLedgerNative: string;
+  cronHandoverLedgerKeepProse: string;
   cronFieldModel: string;
   cronFieldEffort: string;
   cronModelDefault: string;
@@ -709,7 +748,6 @@ export interface MobileTranslations {
   cronFailSkip: string;
   cronFailStop: string;
   cronKindManual: string;
-  cronManualHint: string;
   cronOnceAfter: string;
   cronAfterKeep: string;
   cronAfterDelete: string;
@@ -852,6 +890,7 @@ export interface MobileTranslations {
     raceHomeStripAttention: string;
     raceHomeStripInterrupted: string;
     raceHomeStripError: string;
+    raceNoticeDismissToast: string;
     raceHomeStripEnter: string;
     raceMenuReviewLast: string;
     raceMenuFireNew: string;
@@ -896,6 +935,9 @@ export interface MobileTranslations {
     raceFireEffortUnsupported: string;
     raceFireModelEmpty: string;
     raceDshBuilderOnly: string;
+    agentPreset: string;
+    agentPresetStandard: string;
+    agentPresetMinimal: string;
     raceFireRacerC: string;
     raceFirePreJudgeLabel: string;
     raceFirePreJudgeOff: string;
@@ -938,7 +980,6 @@ export interface MobileTranslations {
     racePageBack: string;
     racePageStop: string;
     racePageResume: string;
-    racePageReview: string;
     racePageEmpty: string;
     racePageLoading: string;
     racePageLaneMessages: string;
@@ -981,6 +1022,7 @@ export interface MobileTranslations {
     raceAuditViewReport: string;
     raceAuditReport: string;
     raceAuditRepairing: string;
+    raceRepairLoopShort: string;
     raceAuditOverride: string;
     raceAuditOverrideArmed: string;
     raceAuditOverriddenRow: string;

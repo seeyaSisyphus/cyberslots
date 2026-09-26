@@ -1493,6 +1493,31 @@ input[type='number']::-webkit-inner-spin-button {
   animation: race-stage-toast 2.6s ease forwards;
 }
 
+/* 赛马修复回环支线（RaceCircuit 审计→执行的折返弧）：
+   虚线弧呼吸 = 「执行者正在返工」。属**装饰**——回环语义由 err 配色 +
+   「⟲ 修复第 n 轮」文案承担，故按本文件既定约定随 prefers-reduced-motion
+   降级为静态，不影响「是否在回环中」的判读。 */
+.race-repair-loop--live {
+  animation: race-repair-loop-pulse 1.6s ease-in-out infinite;
+}
+
+@keyframes race-repair-loop-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .race-repair-loop--live {
+    animation: none;
+  }
+}
+
 @keyframes race-stage-toast {
   0% {
     opacity: 0;

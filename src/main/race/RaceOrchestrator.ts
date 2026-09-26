@@ -20,9 +20,12 @@ import type { EngineId, PermissionMode, UsageInfo } from '@shared/types';
 import type {
   RaceAdoptStrategy,
   RaceArtifacts,
+  RaceAuditResult,
   RaceCreateRequest,
   RaceEvent,
   RaceGroup,
+  RaceRepairDecision,
+  RaceRepairRound,
   RaceRole,
   RaceRoleConfig,
   RaceStage,
@@ -61,9 +64,17 @@ export interface RaceSpawnSpec {
   permissionMode: PermissionMode;
   /** 计划模式独立开关（与 permissionMode 正交；只读角色 = plan:true+default）。 */
   planMode: boolean;
+  /** dsh agent preset（由 resolveRoleMode 解析：选手/裁判/审计恒 'standard'，
+   *  builder 由用户选）。非 dsh 引擎为 undefined。 */
+  agentPreset?: string;
   title: string;
   /** 所属赛马 id —— 角色会话的侧栏隐藏标记（寄生于宿主对话）。 */
   raceId: string;
+  /** 宿主对话会话 id（总控台直发无宿主 = undefined）。角色会话数据上仍是
+   *  独立会话，但它是宿主对话的**家族成员**：宿主行靠家族时间戳冒泡被
+   *  顶到「最近更新」前列（@shared/sessionFamily）。缺这一环，赛马跑得再
+   *  热闹也顶不起宿主行 —— 用户按更新时间排序时找不到自己的对话。 */
+  parentSessionId?: string;
 }
 
 /**
@@ -74,8 +85,11 @@ export interface RaceSessionHost {
   /** Create a role session; resolves to its app-level session id. */
   spawn(spec: RaceSpawnSpec): Promise<string>;
   /** Dispatch a prompt to a session (awaits engine readiness internally).
-   *  attachments 为绝对路径附件（图片为主），仅规划回合首发携带。 */
-  prompt(sessionId: string, text: string, effort?: string, attachments?: string[]): Promise<void>;
+   *  attachments 为绝对路径附件（图片为主），仅规划回合首发携带。
+   *  `echoMessageId` = 回显气泡的消息 id（调用方预生成）：修复回环据此把
+   *  每轮修复钉在 builder 会话的具体区间上（回看逐轮切分），拿不到就退化为
+   *  整条泳道。 */
+  prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void>;
   /** 开局首个 prompt 发出前的统一准备钩子（可选；如 agy 账号起跑预检 ——
    *  对全部 agy 席位统一查一次，不逐席位查）。每次 runPlanning 入口调用，
    *  实现方自行保证每场仅生效一次、失败不阻塞起跑。 */
@@ -103,11 +117,19 @@ export interface RaceSessionHost {
 
 const DEFAULT_MAX_REPAIR = 3;
 
+/** 单轮审计的尝试上限（含首次）：审计员未产出可执行裁决时整体重审一次，
+ *  仍不可执行才停等人工。重审不消耗 repairRound —— 空转的应该是审计员
+ *  而不是修复配额。 */
+const MAX_AUDIT_ATTEMPTS = 2;
+
 /** runTurn 拒绝错误里的额度耗尽哨兵：嵌在 message 里传给 runTurnWithRetry
  *  （Error 无自定义字段，避免靠英文文案匹配）。 */
 const QUOTA_FLAG = ' [quotaExhausted]';
 /** 执行者拒绝全部审计意见的哨兵：safe 据此按"待人工介入"处理而不是普通错误。 */
 const REJECT_ALL_FLAG = ' [builderRejectedAll]';
+/** 审计员连续未产出可执行裁决（无 VERDICT 行，或有裁决行但零可修条目）：
+ *  safe 据此按"待人工介入"处理而不是普通错误。 */
+const AUDIT_STALL_FLAG = ' [auditStalled]';
 
 export class RaceOrchestrator {
   private readonly groups = new Map<string, RaceGroup>();
@@ -634,9 +656,11 @@ export class RaceOrchestrator {
         case 'repairing': {
           // 修复中断 → 先续/重跑当前修复回合，不跳过执行者；执行者若拒绝
           // 全部审计意见则停下交人工，不再自动进入审计。
-          const issues = g.audit?.issues ?? [];
-          if (issues.length) {
-            const decision = await this.runRepairTurn(g, issues);
+          // 台账里已有表态 = 修复回合其实已收笔（中断发生在「修完 → 重审」之间），
+          // 此时重跑执行者会白烧一轮：直接进重审。
+          const entry = this.openRepairRound(g);
+          if (entry) {
+            const decision = await this.runRepairTurn(g, entry);
             if (decision.rejectedAll) this.stopForHuman(g);
           }
           return this.runAuditing(g);
@@ -945,6 +969,9 @@ export class RaceOrchestrator {
       ...resolveRoleMode('preJudge', cfg),
       title: roleSessionTitle('preJudge', g.prompt),
       raceId: g.id,
+      // 家族挂接：角色会话是宿主对话的后代 —— 家族时间戳冒泡据此把
+      // 赛马进行中的宿主行顶到「最近更新」前列。
+      parentSessionId: g.parentSessionId,
     });
     g.sessions.preJudge = id;
     this.touch(g);
@@ -979,7 +1006,13 @@ export class RaceOrchestrator {
     await this.runAuditing(g);
   }
 
-  private async runAuditing(g: RaceGroup): Promise<void> {
+  /** 跑一轮审计。`auditAttempt` 是本轮审计的尝试序号（含首次）：审计员未产出
+   *  可执行裁决时**整体重审**（复用同一审计会话）而不是拿空条目去修复。
+   *
+   *  取舍：重审保留该会话已有的核查上下文（它可能已读完 diff、只差收尾），
+   *  比重开白纸会话省一整轮「重新读代码」的成本；代价是上下文更满，二次收笔
+   *  概率略高 —— 故上限只给 2 次，之后交人工并明示「可更换审计角色」。 */
+  private async runAuditing(g: RaceGroup, auditAttempt = 1): Promise<void> {
     this.setStage(g, 'auditing');
     const builderId = g.sessions.builder!;
     let digest = await this.host.changesDigest(builderId);
@@ -1001,7 +1034,35 @@ export class RaceOrchestrator {
       continuePrompt(),
     );
     const verdict = parseAuditVerdict(out);
-    g.audit = verdict;
+    // 可执行性闸：passed，或 FAIL 且带编号条目。二者皆无 = 审计员没交卷
+    // （正文中途收笔，无 VERDICT 行且无可修条目）——此时 passed=false 与
+    // issues=[] 都是解析缺省值而非结论。旧实现直接把它当 FAIL 落盘并
+    // runRepair([])，生成零条目修复指令烧掉一个修复配额（2026-08-19 事故：
+    // 最后一轮配额被空转消耗，审计发现的真问题再无轮次可修）。
+    const actionable = verdict.passed || verdict.issues.length > 0;
+    if (!actionable) {
+      const reason = verdict.hasVerdict
+        ? L('审计员给出了 FAIL 但未列出任何必须修复的问题', 'Auditor returned FAIL without listing any must-fix issue')
+        : L('审计员未输出裁决行（疑似中途收笔）', 'Auditor produced no VERDICT line (likely stopped mid-check)');
+      log.warn('race', 'audit verdict not actionable', {
+        raceId: g.id,
+        attempt: auditAttempt,
+        hasVerdict: verdict.hasVerdict,
+        bodyChars: verdict.body.length,
+      });
+      if (auditAttempt < MAX_AUDIT_ATTEMPTS) {
+        // 重审：不落 g.audit、不发 race.audit、不推进阶段、不消耗 repairRound。
+        return this.runAuditing(g, auditAttempt + 1);
+      }
+      throw new Error(L(
+        `${reason}，连续 ${auditAttempt} 次未产出可执行裁决，已停下等你处理（可调整/更换审计角色后点「重试当前阶段」）${AUDIT_STALL_FLAG}`,
+        `${reason}; no actionable verdict after ${auditAttempt} attempts — stopped for manual review (adjust or replace the auditor role, then retry the current stage)${AUDIT_STALL_FLAG}`,
+      ));
+    }
+    // 显式挑字段：hasVerdict 是解析期元信息，不进持久化的审计结论。
+    g.audit = { passed: verdict.passed, issues: verdict.issues, body: verdict.body };
+    // 本轮审计若是「某轮修复的重审」，把结论回填进该轮台账（回看逐轮用）。
+    this.recordRepairOutcome(g, g.audit);
     this.touch(g);
     this.host.emit(g.id, {
       type: 'race.audit',
@@ -1012,24 +1073,83 @@ export class RaceOrchestrator {
     });
     if (verdict.passed) return this.finish(g, true);
     if (g.repairRound >= g.maxRepairRounds) return this.finish(g, false);
-    await this.runRepair(g, verdict.issues);
+    await this.runRepair(g, g.audit);
   }
 
-  private async runRepair(g: RaceGroup, issues: string[]): Promise<void> {
+  /** 一轮修复回环：开台账 → 执行者表态修复 → 重审。
+   *  `trigger` 是打回本轮的审计结论（存进台账，回看时作为「本轮为什么被退回」）。 */
+  private async runRepair(g: RaceGroup, trigger: RaceAuditResult): Promise<void> {
     g.repairRound += 1;
+    const entry: RaceRepairRound = { round: g.repairRound, trigger, startedAt: Date.now() };
+    g.repairHistory = [...(g.repairHistory ?? []), entry];
+    // setStage 内部会 touch 持久化（含刚落的台账）并广播 race.stage。
     this.setStage(g, 'repairing');
-    const decision = await this.runRepairTurn(g, issues);
+    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory });
+    const decision = await this.runRepairTurn(g, entry);
     if (decision.rejectedAll) this.stopForHuman(g);
     await this.runAuditing(g);
   }
 
   /** 单独跑一轮 Builder 修复（不重复 +1 repairRound）：resume/换配置重试
-   *  同一轮修复时使用；执行者必须表态，全部拒绝时由调用方停止回合。 */
-  private async runRepairTurn(g: RaceGroup, issues: string[]): Promise<{ rejectedAll: boolean }> {
+   *  同一轮修复时使用；执行者必须表态，全部拒绝时由调用方停止回合。
+   *  台账 entry 就地更新（表态 / 消息锚点 / 收笔时刻）并即时外发。 */
+  private async runRepairTurn(
+    g: RaceGroup,
+    entry: RaceRepairRound,
+  ): Promise<{ rejectedAll: boolean; decision?: RaceRepairDecision }> {
     const builderId = await this.ensureRole(g, 'builder');
     const cfg = g.roles.builder;
-    const out = await this.runTurnWithRetry(g, builderId, repairPrompt(issues), cfg, continueBuildPrompt());
-    return parseRepairDecision(out);
+    // 回显气泡 id 预生成并交给 host：回看据此把本轮修复切出来（只传首试，
+    // 重试改发「↻ 已按相同指令重试」标记，不该复用同一 id —— 消息 id 在
+    // 主进程按 put 折叠，同 id 二次到达会落成两条同 id 消息）。
+    const echoId = randomUUID();
+    entry.builderMessageId = echoId;
+    entry.decision = undefined;
+    entry.endedAt = undefined;
+    this.touch(g);
+    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory! });
+    const out = await this.runTurnWithRetry(
+      g,
+      builderId,
+      repairPrompt(entry.trigger.issues),
+      cfg,
+      continueBuildPrompt(),
+      undefined,
+      echoId,
+    );
+    const parsed = parseRepairDecision(out);
+    entry.decision = parsed.decision;
+    entry.endedAt = Date.now();
+    this.touch(g);
+    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory! });
+    return parsed;
+  }
+
+  /** 把一次审计结论回填为「未收笔修复轮次的重审结果」。初始审计（尚无任何
+   *  修复轮次）与已回填过的轮次都是 no-op。 */
+  private recordRepairOutcome(g: RaceGroup, audit: RaceAuditResult): void {
+    const hist = g.repairHistory;
+    const last = hist?.[hist.length - 1];
+    if (!last || last.outcome) return;
+    last.outcome = audit;
+    this.host.emit(g.id, { type: 'race.repair', repairHistory: hist! });
+  }
+
+  /** 当前尚未收笔的修复轮次（恢复用）：有台账取末项，无台账按旧持久化数据
+   *  现场补一条。返回 undefined = 修复回合已收笔，只差重审，不该重跑执行者。 */
+  private openRepairRound(g: RaceGroup): RaceRepairRound | undefined {
+    const hist = g.repairHistory;
+    const last = hist?.[hist.length - 1];
+    if (last) return last.decision ? undefined : last;
+    // 台账缺失（升级前的持久化数据停在 repairing 被打断）：用 g.audit 现补
+    // 一条，使恢复与回看都拿得到触发报告。issues 为空说明不是真 FAIL。
+    const audit = g.audit;
+    if (!audit || audit.passed || audit.issues.length === 0) return undefined;
+    const entry: RaceRepairRound = { round: g.repairRound, trigger: audit, startedAt: Date.now() };
+    g.repairHistory = [entry];
+    this.touch(g);
+    this.host.emit(g.id, { type: 'race.repair', repairHistory: g.repairHistory });
+    return entry;
   }
 
   /** 执行者拒绝全部审计意见：作为"待人工介入"停下，不自动进入下一轮。 */
@@ -1071,6 +1191,8 @@ export class RaceOrchestrator {
       ...resolveRoleMode(role, cfg),
       title: roleSessionTitle(role, g.prompt),
       raceId: g.id,
+      // 家族挂接（同 preJudge）：角色会话是宿主对话的后代。
+      parentSessionId: g.parentSessionId,
     });
     g.sessions[role] = id;
     this.touch(g);
@@ -1087,11 +1209,11 @@ export class RaceOrchestrator {
    *  （共 3 次尝试，递增退避）；无 retryText 保持旧行为（重发原文 1 次）。
    *  attachments（任务图片等）只随 attempt 1 的完整指令首发 —— 续跑/重试
    *  回合的会话里已有原图，重复夹带只会白烧 token。 */
-  private async runTurnWithRetry(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, retryText?: string, attachments?: string[]): Promise<string> {
+  private async runTurnWithRetry(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, retryText?: string, attachments?: string[], echoMessageId?: string): Promise<string> {
     const maxAttempts = retryText ? 3 : 2;
     for (let attempt = 1; ; attempt++) {
       try {
-        return await this.runTurn(g, sessionId, attempt === 1 ? text : (retryText ?? text), cfg, attempt === 1 ? attachments : undefined);
+        return await this.runTurn(g, sessionId, attempt === 1 ? text : (retryText ?? text), cfg, attempt === 1 ? attachments : undefined, attempt === 1 ? echoMessageId : undefined);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         // 用户主动中止/打断/被主动唤醒（剔除或重跑规划）不自动重试。
@@ -1116,7 +1238,7 @@ export class RaceOrchestrator {
   /** Prompt a session and resolve with its transcript once the turn ends.
    *  等待登记到 pendingTurns：剔除僵死选手时可主动唤醒（reject），
    *  否则阶段链会永远挂在一个不再产生任何事件的会话上。 */
-  private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, attachments?: string[]): Promise<string> {
+  private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, attachments?: string[], echoMessageId?: string): Promise<string> {
     return new Promise<string>((resolve, reject) => {
       const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd) => {
         this.pendingTurns.delete(sessionId);
@@ -1141,7 +1263,7 @@ export class RaceOrchestrator {
         // 消费方（runRacerTurn）一律静默，不弹横幅。
         reject(new Error(L('角色回合等待被打断（superseded：剔除或重跑）', 'Role turn wait superseded (eliminated or re-run)')));
       });
-      this.host.prompt(sessionId, text, cfg.effort, attachments).catch((err) => {
+      this.host.prompt(sessionId, text, cfg.effort, attachments, echoMessageId).catch((err) => {
         this.pendingTurns.delete(sessionId);
         off();
         reject(err instanceof Error ? err : new Error(String(err)));
@@ -1245,6 +1367,22 @@ export class RaceOrchestrator {
           type: 'race.error',
           message: message.replace(REJECT_ALL_FLAG, '').trim(),
         });
+        return;
+      }
+      // 审计员连续未交卷 → 同样是"待人工介入"。**必须落 g.error**（不能只 emit
+      // 事件）：手机端错误横幅与「调整选手 / 重试当前阶段」按钮全部由投影字段
+      // g.error 驱动（raceProjection → RacePage），只发瞬态事件会让移动端停在
+      // 永远转圈的「审计中」且无任何入口。stage 保持 auditing（重试当前阶段
+      // 才会重跑审计），resume → setStage 自动清 error（契约：重试时清除）。
+      if (message.includes(AUDIT_STALL_FLAG)) {
+        const text = message.replace(AUDIT_STALL_FLAG, '').trim();
+        log.warn('race', 'audit stalled for manual review', { raceId }, err);
+        const g = this.groups.get(raceId);
+        if (g) {
+          g.error = text;
+          this.touch(g);
+        }
+        this.host.emit(raceId, { type: 'race.error', message: text });
         return;
       }
       log.error('race', 'stage chain failed', { raceId }, err);

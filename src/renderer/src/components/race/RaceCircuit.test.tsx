@@ -19,13 +19,29 @@ import RaceCircuit from './RaceCircuit';
 
 const roots: Root[] = [];
 
-async function mount(props: { stage: RaceStage; repairRound?: number; hasRacerC?: boolean; onPick?: (s: RaceStage) => void }): Promise<{ container: HTMLDivElement }> {
+async function mount(props: {
+  stage: RaceStage;
+  repairRound?: number;
+  repairEnd?: 'passed' | 'failed';
+  hasRacerC?: boolean;
+  onPick?: (s: RaceStage) => void;
+  onPickRepair?: () => void;
+}): Promise<{ container: HTMLDivElement }> {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
   roots.push(root);
   await act(async () => {
-    root.render(<RaceCircuit stage={props.stage} repairRound={props.repairRound ?? 0} hasRacerC={props.hasRacerC} onPick={props.onPick} />);
+    root.render(
+      <RaceCircuit
+        stage={props.stage}
+        repairRound={props.repairRound ?? 0}
+        repairEnd={props.repairEnd}
+        hasRacerC={props.hasRacerC}
+        onPick={props.onPick}
+        onPickRepair={props.onPickRepair}
+      />,
+    );
   });
   return { container };
 }
@@ -42,6 +58,17 @@ afterEach(async () => {
 /** 六个节点 = 六个 w-16 可点击簇（label 在其内）。 */
 function nodes(container: HTMLDivElement): HTMLElement[] {
   return Array.from(container.querySelectorAll<HTMLElement>('div.w-16'));
+}
+
+/** 回环支线（无回环时不存在）。 */
+function queryLoop(container: HTMLDivElement): HTMLElement | null {
+  return container.querySelector<HTMLElement>('div.absolute.flex.flex-col.items-center');
+}
+
+function loop(container: HTMLDivElement): HTMLElement {
+  const el = queryLoop(container);
+  if (!el) throw new Error('repair loop branch not rendered');
+  return el;
 }
 
 describe('RaceCircuit · 「统计」终点节点', () => {
@@ -98,17 +125,118 @@ describe('RaceCircuit · 「统计」终点节点', () => {
     const list = nodes(container);
     await act(async () => {
       list[5]!.click();
-      list[0]!.click();
+      // 第 0 个节点是**当前进行中**的节点 → 按新契约不可点（点了会立刻被判成
+      // 回看，横幅说只读而内容是现场）。改点第 1 个（未到达）验证同样无效果。
+      list[1]!.click();
     });
-    // 只有已到达的双规划节点触发；统计不可点。
-    expect(onPick).toHaveBeenCalledTimes(1);
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it('进行中的节点不可点（回看入口只对已完成节点开放）', async () => {
+    const onPick = vi.fn();
+    const { container } = await mount({ stage: 'building', onPick });
+    await act(async () => {
+      nodes(container)[3]!.click(); // 执行 = 当前节点
+    });
+    expect(onPick).not.toHaveBeenCalled();
+    await act(async () => {
+      nodes(container)[0]!.click(); // 双规划 = 已完成 → 可回看
+    });
     expect(onPick).toHaveBeenCalledWith('planning');
   });
 
-  it('修复回环：轮次标注出现在审计节点下方', async () => {
+  it('修复回环：轮次标注挂在回环支线上（审计节点下方），不再挤在审计节点内', async () => {
     const { container } = await mount({ stage: 'repairing', repairRound: 2 });
-    expect(container.textContent).toContain('2');
+    // 审计节点自身只承载标签，不承载轮次（归属修正：轮次属于回环支线）。
     const auditNode = nodes(container)[4]!;
-    expect(auditNode.textContent).toContain('2');
+    expect(auditNode.textContent).not.toContain('⟲');
+    expect(loop(container).textContent).toContain('修复第 2 轮');
+  });
+
+  it('修复回环：未发生过回环时整条支线不渲染（电路与无回环时逐像素一致）', async () => {
+    const { container } = await mount({ stage: 'building', repairRound: 0 });
+    expect(queryLoop(container)).toBeNull();
+  });
+
+  it('修复回环：回环进行中审计节点呈回环态（err 配色 + 🛡，不打勾、不脉冲）', async () => {
+    const { container } = await mount({ stage: 'repairing', repairRound: 1 });
+    const orb = nodes(container)[4]!.firstElementChild as HTMLElement;
+    expect(orb.className).toContain('border-err');
+    expect(orb.className).not.toContain('animate-pulse');
+    expect(orb.textContent).toContain('🛡');
+    expect(orb.querySelector('svg.lucide-check')).toBeNull();
+  });
+
+  it('修复回环：已收场时标注结局，且仍可点进逐轮回看', async () => {
+    const onPickRepair = vi.fn();
+    const { container } = await mount({
+      stage: 'done',
+      repairRound: 1,
+      repairEnd: 'passed',
+      onPickRepair,
+    });
+    expect(loop(container).textContent).toContain('修复 1 轮');
+    expect(loop(container).textContent).toContain('后通过');
+    // 收官后回看回环是主要用途之一 —— 必须仍可点。
+    await act(async () => {
+      loop(container).click();
+    });
+    expect(onPickRepair).toHaveBeenCalledTimes(1);
+  });
+
+  it('修复回环：未通过结局如实标注', async () => {
+    const { container } = await mount({ stage: 'done', repairRound: 3, repairEnd: 'failed' });
+    expect(loop(container).textContent).toContain('修复 3 轮');
+    expect(loop(container).textContent).toContain('未通过');
+  });
+
+  it('修复回环：支线可点进逐轮回看（含键盘 Enter）', async () => {
+    const onPickRepair = vi.fn();
+    const { container } = await mount({ stage: 'auditing', repairRound: 2, onPickRepair });
+    const arc = loop(container);
+    expect(arc.getAttribute('role')).toBe('button');
+    await act(async () => {
+      arc.click();
+    });
+    expect(onPickRepair).toHaveBeenCalledTimes(1);
+    await act(async () => {
+      arc.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    });
+    expect(onPickRepair).toHaveBeenCalledTimes(2);
+  });
+
+  it('修复回环：无可回看轮次时不传 onPickRepair → 弧线只展示、不可点（第 1 轮正在跑）', async () => {
+    // 父层在「无已收笔轮次」时根本不传 onPickRepair（见 RaceView 的
+    // repairReviewTarget）—— 弧线仍展示以表达「正在返工」，但不可交互。
+    const { container } = await mount({ stage: 'repairing', repairRound: 1 });
+    const arc = loop(container);
+    expect(arc.getAttribute('role')).toBeNull();
+    expect(arc.className).not.toContain('cursor-pointer');
+    // 轮次文案仍在（弧线的存在本身是信息）。
+    expect(arc.textContent).toContain('修复第 1 轮');
+  });
+
+  it('修复回环：回环期间「执行」节点不可点（它是当前位置，回看入口在支线）', async () => {
+    const onPick = vi.fn();
+    const { container } = await mount({ stage: 'repairing', repairRound: 1, onPick });
+    const buildNode = nodes(container)[3]!;
+    await act(async () => {
+      buildNode.click();
+    });
+    expect(onPick).not.toHaveBeenCalled();
+    // 审计节点同样不可点：它正处回环态（本轮的触发报告已由支线承载）。
+    await act(async () => {
+      nodes(container)[4]!.click();
+    });
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
+  it('修复回环：已收场时「执行」节点可点回看', async () => {
+    const onPick = vi.fn();
+    const { container } = await mount({ stage: 'done', repairRound: 1, onPick });
+    await act(async () => {
+      nodes(container)[3]!.click();
+    });
+    expect(onPick).toHaveBeenCalledWith('building');
   });
 });

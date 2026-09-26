@@ -11,7 +11,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ArrowLeft, ArrowUpRight, CircleAlert, MessageSquare, Play, RotateCcw, Scissors, SlidersHorizontal, Square, Undo2, X } from 'lucide-react';
 
-import { useT } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
+import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { useForeground } from '../hooks/useForeground';
 import type { MobileMsgKey } from '../i18n/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
@@ -180,6 +181,7 @@ function RacerEngineBadge({
 
 export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const races = useRemoteStore((s) => s.races ?? []);
   const racesLoaded = useRemoteStore((s) => s.racesLoaded);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
@@ -277,7 +279,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
 
     const totalCount = racerRows.reduce((sum, r) => sum + r.chips.length, 0) + deliveryChips.length;
     return { racerRows, deliveryChips, totalCount };
-  }, [race, t]);
+  }, [race, t, locale]);
 
   const openArtifact = (kind: RemoteRaceArtifactKind, title: string): void => {
     setArtifactTitle(title);
@@ -306,7 +308,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         <span className="shrink-0">{c.title}</span>
         {c.modelId && (
           <span className="min-w-0 flex-1 truncate font-mono text-[9.5px] opacity-60">
-            {c.modelId}
+            {engineRoleModelLabel(c.engine, c.modelId, race?.modelLabels, locale, { short: true })}
           </span>
         )}
       </button>
@@ -521,6 +523,9 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 const rank = stageRank(stage);
                 const isPassed = rank < currentIdx;
                 const isCurrent = race.stage === stage || (race.stage === 'repairing' && stage === 'building');
+                // 回环进行中：审计节点已跑过且判了 FAIL —— 既不是「未达」（灰），
+                // 也不是「已完成」（✓），用回环色如实表达（与桌面 RaceCircuit 同口径）。
+                const isLooping = race.stage === 'repairing' && stage === 'auditing';
                 const isReached = rank <= currentIdx;
                 const isRunning = isCurrent && !isTerminalStage(race.stage) && !race.interrupted;
 
@@ -529,22 +534,28 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     {/* 节点微徽标 */}
                     <div
                       className={`relative z-10 flex h-[22px] w-[22px] items-center justify-center rounded-full text-[10px] font-semibold transition-all ${
-                        isCurrent ? 'scale-110' : ''
+                        isCurrent || isLooping ? 'scale-110' : ''
                       }`}
                       style={{
-                        background: isCurrent
-                          ? 'var(--accent)'
-                          : isPassed
-                            ? 'var(--accent-soft)'
-                            : 'var(--bg-input)',
-                        color: isCurrent
-                          ? '#fff'
-                          : isPassed
+                        background: isLooping
+                          ? 'color-mix(in srgb, var(--err) 12%, transparent)'
+                          : isCurrent
                             ? 'var(--accent)'
-                            : 'var(--ink-faint)',
-                        border: isCurrent
-                          ? '2px solid color-mix(in srgb, var(--accent) 35%, transparent)'
-                          : '1px solid var(--line)',
+                            : isPassed
+                              ? 'var(--accent-soft)'
+                              : 'var(--bg-input)',
+                        color: isLooping
+                          ? 'var(--err)'
+                          : isCurrent
+                            ? '#fff'
+                            : isPassed
+                              ? 'var(--accent)'
+                              : 'var(--ink-faint)',
+                        border: isLooping
+                          ? '1px solid var(--err)'
+                          : isCurrent
+                            ? '2px solid color-mix(in srgb, var(--accent) 35%, transparent)'
+                            : '1px solid var(--line)',
                         boxShadow: isCurrent ? '0 0 10px color-mix(in srgb, var(--accent) 45%, transparent)' : 'none',
                       }}
                     >
@@ -555,13 +566,15 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                     {/* 节点文案：mt-2.5 预留充足垂直呼吸空间，彻底杜绝星芒与文字重叠 */}
                     <span
                       className={`mt-2.5 truncate text-[10.5px] leading-tight ${
-                        isCurrent
-                          ? 'font-bold text-accent'
-                          : isReached
-                            ? 'font-medium text-ink'
-                            : 'text-ink-faint'
+                        isLooping
+                          ? 'font-bold'
+                          : isCurrent
+                            ? 'font-bold text-accent'
+                            : isReached
+                              ? 'font-medium text-ink'
+                              : 'text-ink-faint'
                       }`}
-                      style={{ maxWidth: '100%' }}
+                      style={{ maxWidth: '100%', color: isLooping ? 'var(--err)' : undefined }}
                     >
                       {stageShortLabel(stage)}
                     </span>
@@ -569,6 +582,32 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                 );
               })}
             </div>
+            {/* 修复回环支线（审计 → 执行 的折返）：与桌面 RaceCircuit 同构、
+                同几何（执行=第 4 格中心 58.33%、审计=第 5 格中心 75%）。
+                手机端无回看，故仅作展示：虚线弧 + 轮次标注。 */}
+            {(race.repairRound > 0 || race.stage === 'repairing') && (
+              <div className="relative mt-0.5 h-8">
+                <div
+                  className={`absolute flex flex-col items-center ${race.stage === 'repairing' ? 'race-repair-loop--live' : ''}`}
+                  style={{ left: 'calc(100% / 12 * 7)', width: 'calc(100% / 6)' }}
+                >
+                  <div
+                    className="h-2.5 w-full rounded-b-[10px]"
+                    style={{
+                      borderLeft: `1px dashed ${race.stage === 'repairing' ? 'var(--err)' : 'var(--line)'}`,
+                      borderRight: `1px dashed ${race.stage === 'repairing' ? 'var(--err)' : 'var(--line)'}`,
+                      borderBottom: `1px dashed ${race.stage === 'repairing' ? 'var(--err)' : 'var(--line)'}`,
+                    }}
+                  />
+                  <span
+                    className="mt-0.5 whitespace-nowrap text-[9.5px]"
+                    style={{ color: race.stage === 'repairing' ? 'var(--err)' : 'var(--ink-faint)' }}
+                  >
+                    {t('raceRepairLoopShort', { n: race.repairRound })}
+                  </span>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -728,16 +767,19 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       <span className="self-center shrink-0">
                         <RacerEngineBadge engine={cfg?.engine} status={status} />
                       </span>
-                      <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+                      <span className="shrink-0 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
                         {t(ROLE_KEYS[role])}
                       </span>
+                      {/* 型号名吸收全部剩余宽度、只在真正放不下时才省略：
+                          同排其余项一律 shrink-0（旧版硬封顶 120px，右侧还有
+                          余量也照样打省略号）。 */}
                       {cfg?.modelId && (
-                        <span className="truncate text-[10.5px] font-mono text-ink-faint max-w-[120px]">
-                          {cfg.modelId}
+                        <span className="min-w-0 truncate text-[10.5px] font-mono text-ink-faint">
+                          {engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, locale, { short: true })}
                         </span>
                       )}
                       {isWinner && (
-                        <span className="self-center rounded px-1.5 py-0.5 text-[9.5px] font-medium text-accent" style={{ background: 'var(--accent-soft)' }}>
+                        <span className="shrink-0 self-center rounded px-1.5 py-0.5 text-[9.5px] font-medium text-accent" style={{ background: 'var(--accent-soft)' }}>
                           {t('raceWinnerBadge')}
                         </span>
                       )}
@@ -759,7 +801,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                           }
                         />
                       )}
-                      <span className="ml-auto self-center text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                      <span className="ml-auto shrink-0 self-center whitespace-nowrap text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
                         {statusText}
                       </span>
                     </div>
@@ -818,15 +860,18 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
                       <span className="self-center shrink-0">
                         <RacerEngineBadge engine={cfg?.engine} status={status} />
                       </span>
-                      <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
+                      <span className="shrink-0 text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>
                         {t(ROLE_KEYS[role])}
                       </span>
+                      {/* 型号名吸收全部剩余宽度、只在真正放不下时才省略：
+                          同排其余项一律 shrink-0（旧版硬封顶 120px，右侧还有
+                          余量也照样打省略号）。 */}
                       {cfg?.modelId && (
-                        <span className="truncate text-[10.5px] font-mono text-ink-faint max-w-[120px]">
-                          {cfg.modelId}
+                        <span className="min-w-0 truncate text-[10.5px] font-mono text-ink-faint">
+                          {engineRoleModelLabel(cfg.engine, cfg.modelId, race.modelLabels, locale, { short: true })}
                         </span>
                       )}
-                      <span className="ml-auto self-center text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
+                      <span className="ml-auto shrink-0 self-center whitespace-nowrap text-[10.5px]" style={{ color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)' }}>
                         {statusText}
                       </span>
                     </div>
@@ -874,6 +919,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         kind={artifactKind}
         title={artifactTitle}
         roleConfig={artifactKind && race ? race.roles[artifactRoleOf(artifactKind)] : undefined}
+        modelLabels={race?.modelLabels}
         fallbackText={artifactFallbackText}
         onClose={() => setArtifactKind(null)}
       />

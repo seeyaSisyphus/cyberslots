@@ -41,6 +41,11 @@ export interface RaceRoleConfig {
   permissionMode?: PermissionMode;
   /** 计划模式覆盖（与 permissionMode 正交）；缺省按角色解析。 */
   planMode?: boolean;
+  /** dsh agent preset 覆盖。**选手/裁判/审计恒 'standard'**（硬编码在
+   *  `resolveRoleMode`，UI 不给控件 —— 只读角色需要 standard 的完整工具面）；
+   *  **builder 由用户在赛马配置里选**（minimal/standard）。非 dsh 引擎忽略。
+   *  发令后不可改（dsh 侧 preset 会话级锁定）。 */
+  agentPreset?: string;
 }
 
 export interface RaceRoleConfigs {
@@ -139,10 +144,14 @@ export function raceAwaitingDecision(g: RaceGroup): boolean {
   return !preJudging;
 }
 
-/** 角色档位的两轴表达：审批轴（PermissionMode）× 计划开关（planMode）。 */
+/** 角色档位的三轴表达：审批轴（PermissionMode）× 计划开关（planMode）×
+ *  dsh agent preset（agentPreset；非 dsh 恒 undefined）。 */
 export interface RaceRoleMode {
   permissionMode: PermissionMode;
   planMode: boolean;
+  /** dsh agent preset（仅 dsh 有值）：选手/裁判/审计恒 'standard'，builder 由
+   *  cfg 决定（缺省 'standard'）。非 dsh 恒 undefined。 */
+  agentPreset?: string;
 }
 
 /**
@@ -155,12 +164,18 @@ export interface RaceRoleMode {
  * 两者都强制 `auto` 自动批准，只读约束由 READONLY_GUARD 提示词护栏兑底。
  * claude 的 plan 是引擎级真只读沙箱（且适配器在 plan 下自动放行 can_use_tool
  * 的只读项，不会死锁），故与 codex 同走 planMode:true。
- * dsh 当前仅对接 minimal preset：唯一工具是持久 shell（win32 = pwsh，POSIX =
- * bash，0.1.3 起已移除绕过沙箱的 str_replace_editor）—— 赛马无人值守跑长链路、
- * 泳道又没有审批操作区，故与 kimi 同组强制 `auto`；且 UI 层只放行 Builder 角色
- * 选 dsh（只读角色置灰），此处是误配兜底。宿主 preset 表虽带 `read-only`
- * 档，但 minimal preset 的持久 shell 在只读沙箱下到不了就绪态（shell 调用挂到
- * 300s 超时），故只读角色仍不可选；实测见 04-47「赛马只读角色评估」。
+ * dsh 与 kimi 同组强制 `auto`：赛马无人值守跑长链路、泳道又没有审批操作区。
+ * **注意 dsh 的只读约束性质与 claude 不同**：dsh 无 planMode 通道（本程序未接，
+ * 见 PLAN_MODE_SUPPORT 表注释），且 dsh 会话的沙箱是 workspace-write（default/auto
+ * 映射同一 preset，见 DshAdapter.assertPermissionPreset）—— 即**只读仅靠
+ * READONLY_GUARD 提示词护栏，无引擎强制**（与 kimi 同口径）。故 UI 层仍只放行
+ * Builder 角色选 dsh（只读角色置灰），此处是误配兜底。
+ *
+ * 2026-09-25 修订：原注释的理由「minimal preset 的持久 shell 在只读沙箱下到不了
+ * 就绪态（挂 300s）」已**不再适用**—— 选手/裁判/审计现固定走 standard preset
+ *（非持久 tool-bash，见 resolveRoleMode）。是否可放开只读角色需实测 standard 下
+ * 的实际行为（见 .dsh-analysis/plan-agent-preset-interaction.md 步骤 10.6），
+ * 实测通过前保持禁选。
  */
 export function readOnlyMode(engine: EngineId): RaceRoleMode {
   return engine === 'kimi' || engine === 'antigravity' || engine === 'dsh'
@@ -168,8 +183,34 @@ export function readOnlyMode(engine: EngineId): RaceRoleMode {
     : { permissionMode: 'default', planMode: true };
 }
 
-/** Resolve the effective mode (both axes) for a role at spawn time. */
+/**
+ * Resolve the effective mode (all three axes) for a role at spawn time.
+ *
+ * 三轴：审批（permissionMode）× 计划（planMode）× dsh preset（agentPreset）。
+ * preset 轴与另两轴正交，故在**同一处合并**而非各 return 分支内重复
+ *（原实现是 4 个独立 return，加第三轴时若逐个改易漏）。
+ */
 export function resolveRoleMode(role: RaceRole, cfg: RaceRoleConfig): RaceRoleMode {
+  const base = resolveRoleBaseMode(role, cfg);
+  return { ...base, agentPreset: resolveRoleAgentPreset(role, cfg) };
+}
+
+/** preset 轴解析（仅 dsh 有值）。
+ *
+ *  **选手/裁判/审计硬编码 'standard'** —— 只读角色需要 standard 的完整工具面
+ *  （minimal 只有持久 shell，读文件都吃力）；**builder 由用户选**。
+ *
+ *  **白名单归一**：非 'minimal' 一律落 'standard'。理由：非法 preset id 会直达
+ *  dsh `session/create` 报错，而赛马无人值守、spawn 失败即阶段错误（无人工介入
+ *  路径）—— 宁可用错档也不能建不出会话。UI 只提供这两档。 */
+function resolveRoleAgentPreset(role: RaceRole, cfg: RaceRoleConfig): string | undefined {
+  if (cfg.engine !== 'dsh') return undefined;
+  if (role !== 'builder') return 'standard';
+  return cfg.agentPreset === 'minimal' ? 'minimal' : 'standard';
+}
+
+/** 审批 × 计划两轴（preset 轴见 {@link resolveRoleAgentPreset}）。 */
+function resolveRoleBaseMode(role: RaceRole, cfg: RaceRoleConfig): Omit<RaceRoleMode, 'agentPreset'> {
   // 兼容旧配置：单枚举时代的 'plan' 字符串 = default 权限 + plan 开关。
   if ((cfg.permissionMode as string | undefined) === 'plan') {
     return { permissionMode: 'default', planMode: cfg.planMode ?? true };
@@ -235,6 +276,41 @@ export interface RaceAuditResult {
   issues: string[];
   /** Full markdown body from the auditor (for rich preview). */
   body?: string;
+}
+
+/** 执行者对一轮审计意见的表态（`REPAIR_DECISION` 裁决行解析结果）。
+ *  undefined = 未输出裁决行（旧执行者）——按「接受并继续修复」处理，
+ *  但 UI 要如实显示「未表态」而不是假装它同意了。 */
+export type RaceRepairDecision = 'accept_all' | 'accept_partial' | 'reject_all';
+
+/**
+ * 一轮修复回环的完整台账（触发 → 执行者动作 → 结果），**逐轮持久化**。
+ *
+ * 为什么单列一张表而不是靠 `race.audit` + `repairRound` 推：修复回环是
+ * **审计→执行的往复**，同一个 builder 会话里叠了 build 与 N 轮修复，事后
+ * 只留最后一份 `audit` 时，用户既看不到「第 1 轮修了什么」，也不知道
+ * 「本轮是被哪份报告打回来的」。台账把每轮的触发报告、执行者表态、该轮
+ * 修复回合的消息锚点、以及重审结果钉在一起，回看才能逐轮切换。
+ *
+ * 轮次口径与 `RaceGroup.repairRound` 一致（1 基）：round n 的 trigger =
+ * 第 n 次打回的那份 FAIL（n=1 时即初次审计），outcome = 该轮修完后的重审。
+ */
+export interface RaceRepairRound {
+  /** 轮次序号（1 基，与 `RaceGroup.repairRound` 同口径）。 */
+  round: number;
+  /** 触发本轮修复的审计结论（该轮的 FAIL 报告：issues + 正文）。 */
+  trigger: RaceAuditResult;
+  /** 执行者在本轮修复回合的表态；undefined = 尚未收笔（live 或中断）。 */
+  decision?: RaceRepairDecision;
+  /** 本轮修复回合在 builder 会话里的**用户消息 id**（回看时切分该轮泳道
+   *  区间用：从本条到下一轮的锚点之间即本轮修复的全部输出）。
+   *  undefined = 未取得（旧数据 / 重试回显被替换）——回看退化为整条泳道。 */
+  builderMessageId?: string;
+  /** 本轮修复后重审的结论；undefined = 尚未产出（live 或中断）。 */
+  outcome?: RaceAuditResult;
+  /** 本轮修复回合的起止时刻（ms epoch；endedAt 缺省 = 仍在跑或被打断）。 */
+  startedAt: number;
+  endedAt?: number;
 }
 
 // -------------------------------------------------------------- run stats
@@ -331,6 +407,11 @@ export interface RaceGroup {
   /** Repair loop counter and its bound (prevents infinite audit↔repair). */
   repairRound: number;
   maxRepairRounds: number;
+  /** 逐轮修复台账（见 {@link RaceRepairRound}）：第 n 项的 round === n。
+   *  只增不减；`repairRound` 仍是「已消耗几轮」的计数真源，本表是每轮的
+   *  明细（触发报告 / 表态 / 消息锚点 / 重审结论），供回看逐轮切换。
+   *  旧持久化数据缺省 = 无台账（回看退化为只看最终审计）。 */
+  repairHistory?: RaceRepairRound[];
   /** 引擎回合被应用重启打断；由用户点「继续赛马」重跑当前阶段。
    *  judging 的纯等待态（等选策略/等批注定稿）不算打断，原样恢复。 */
   interrupted?: boolean;
@@ -422,6 +503,9 @@ export type RaceEvent =
   | { type: 'race.finalPlan'; version: number; text: string }
   /** Auditor returned a verdict. */
   | { type: 'race.audit'; passed: boolean; issues: string[]; body?: string; repairRound: number }
+  /** 修复回环台账更新（整表替换 —— 每轮修复起止/表态/重审都会改表，
+   *  逐字段增量事件会让渲染层重复实现一遍合并规则，得不偿失）。 */
+  | { type: 'race.repair'; repairHistory: RaceRepairRound[] }
   /** 阶段用时/token 统计更新（阶段收尾或角色回合记账时推送）。 */
   | { type: 'race.stats'; stats: RaceStats }
   /** Recoverable orchestration error (a role failed, etc.). */

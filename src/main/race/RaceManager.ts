@@ -54,6 +54,9 @@ export class RaceManager implements RaceSessionHost {
     const persisted = this.loadPersisted();
     this.orchestrator = new RaceOrchestrator(this, persisted);
     this.backfillBuilderLinks(persisted);
+    // 历史赛马角色会话的宿主家族挂接补齐（2026-09-25 前的数据没有 parentId，
+    // 角色会话活动顶不起宿主行的「最近更新」排序）。幂等：只补尚无挂接者。
+    this.sessions.linkRaceRoleFamilies((raceId) => this.orchestrator.get(raceId)?.parentSessionId);
   }
 
   /** Renderer webContents that receives race events. */
@@ -175,13 +178,18 @@ export class RaceManager implements RaceSessionHost {
       modelId: spec.modelId,
       permissionMode: spec.permissionMode,
       planMode: spec.planMode,
+      // 逐字段白名单：漏登记则 dsh 选手/执行者的模式静默丢失（跑成 dsh 侧默认）。
+      agentPreset: spec.agentPreset,
       title: spec.title,
       raceId: spec.raceId,
+      // 宿主对话挂接（赛马寄生于宿主对话）：角色会话落成宿主的后代，
+      // 宿主行的「最近更新」排序由家族时间戳冒泡带动（@shared/sessionFamily）。
+      parentSessionId: spec.parentSessionId,
     });
     return meta.id;
   }
 
-  prompt(sessionId: string, text: string, effort?: string, attachments?: string[]): Promise<void> {
+  prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void> {
     // 安全门预检：角色会话停在审批/提问或仍在跑时，禁止再注入下一阶段
     // prompt —— 先回显后拒绝会把未送达指令留成气泡。
     const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
@@ -199,6 +207,9 @@ export class RaceManager implements RaceSessionHost {
       isRetry ? L('↻ 已按相同指令重试本回合（指令原文见上一条，不再重复展示）', '↻ Retried this turn with the same instruction (original above, not repeated)') : echo,
       // 重试标记不重复展示附件缩略图（上一条气泡里已有）。
       isRetry ? undefined : attachments,
+      // 修复回环的轮次锚点只在首试（未走重试分支）时带上：重试改发的是
+      // 上面那行标记，复用同一 id 会落成两条同 id 消息。
+      isRetry ? undefined : echoMessageId,
     );
     return this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
   }

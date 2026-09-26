@@ -12,10 +12,15 @@ import { BrandHero, BrandSpinner } from '../brand';
 
 import { useChatStore } from '../../store/chatStore';
 import { useT } from '../../i18n';
+import { useStickToBottom } from '../../hooks/useStickToBottom';
 import EliminateButton from './EliminateButton';
 import MessageList from '../MessageList';
+import { sliceRepairRound } from '@shared/raceTranscript';
 import { fmtElapsed } from '@shared/format';
 import { findPendingRequest } from '../mission/SessionCard';
+
+/** 无消息时的稳定空数组：选择器每次返回新 [] 会让 hook 的 items 依赖抖动。 */
+const EMPTY_MESSAGES: never[] = [];
 
 export default function RaceLane({
   title,
@@ -30,6 +35,7 @@ export default function RaceLane({
   onEliminate,
   finished,
   onZoom,
+  anchorMessageId,
 }: {
   title: string;
   subtitle: string;
@@ -53,6 +59,8 @@ export default function RaceLane({
   finished?: boolean;
   /** 提供则在头部显示 ⤢ 放大按钮（父层挂 LaneZoom 弹层）；不传零影响。 */
   onZoom?: () => void;
+  /** 只显示该用户消息起、下一条用户消息前的区间（回看单轮修复）。 */
+  anchorMessageId?: string;
 }): JSX.Element {
   const t = useT();
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
@@ -74,7 +82,12 @@ export default function RaceLane({
   // 赛马泳道不显示回合 token 统计行（竞速时只看产出；codex 内部多回合
   // 会让统计行夹在提问/输出之间造成误读）。消耗数据不丢：角色会话
   // 从主视图打开时照常显示，用量统计页也照常累计。
-  const visible = useMemo(() => messages?.filter((m) => m.kind !== 'turn_end'), [messages]);
+  // 回看单轮修复：先按锚点切区间，再滤掉回合统计行（顺序无关，但先切后滤
+  // 让 anchorMessageId 命中用户气泡本身 —— 它不会被 turn_end 过滤掉）。
+  const visible = useMemo(
+    () => sliceRepairRound(messages ?? EMPTY_MESSAGES, anchorMessageId).filter((m) => m.kind !== 'turn_end'),
+    [messages, anchorMessageId],
+  );
   // 待审批/待答直通卡：泳道没有底部 PermissionSheet，引擎弹审批时泳道只
   // 显示一行 "Waiting for approval" 却无处可点，阶段链干等到死（2026-08-03
   // kimi 选手 ls 审批卡死 25 分钟事故）。复用总控台同款直批卡按会话应答。
@@ -135,12 +148,12 @@ export default function RaceLane({
   const toneBorder = tone === 'neutral' ? 'border-line' : 'border-accent';
 
   // 流式期间贴底自动滚动；用户上翻离底后不打扰（与 SideChatPanel 同策略）。
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const stick = useRef(true);
-  useEffect(() => {
-    const el = scrollRef.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
-  }, [messages]);
+  // 实现下沉到共享件 useStickToBottom（桌面唯一真源，含「输入层立即打断 + 位置归属
+  // 校验 + 粘性打断复挂门禁」三道闸）—— 泳道窄、流式又密，此前那份私有实现只按
+  // `messages` 变化无条件钉底、跟随态只由 scroll 读数维护，用户上翻后一推流就被拽回。
+  // resetKey 用会话 id：泳道实例跨赛马复用，换会话时复位跟随态。
+  const stick = useStickToBottom(visible ?? EMPTY_MESSAGES, sessionId ?? '');
+  const { scrollRef } = stick;
 
   return (
     <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''}`}>
@@ -238,10 +251,7 @@ export default function RaceLane({
       )}
       <div
         ref={scrollRef}
-        onScroll={() => {
-          const el = scrollRef.current;
-          if (el) stick.current = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
-        }}
+        onScroll={stick.onScroll}
         className={`overflow-y-auto overflow-x-hidden rounded-xl border border-line bg-bg-panel ${fill ? 'min-h-0 flex-1' : 'max-h-[60vh] min-h-40'
           }`}
       >

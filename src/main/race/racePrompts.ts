@@ -4,7 +4,7 @@
  * wording is testable and tweakable in isolation. No engine/Electron deps.
  */
 
-import type { RaceAdoptStrategy, RacePreJudgeRecommendation, RaceRole } from '@shared/race';
+import type { RaceAdoptStrategy, RacePreJudgeRecommendation, RaceRepairDecision, RaceRole } from '@shared/race';
 import { L } from '../i18n';
 
 /**
@@ -191,6 +191,7 @@ export function auditPrompt(finalPlan: string, diffDigest: string): string {
     '在回复的**最后一行**，必须输出且只输出以下两种裁决之一（供程序解析）：',
     '`VERDICT: PASS` 或 `VERDICT: FAIL`',
     '若为 FAIL，请在裁决行之前用条目列出必须修复的问题。',
+    '即使无法完成全部核查（时间/上下文不足、只查到一半），也必须在收尾时输出裁决行 —— 拿不准就判 FAIL，并在「必须修复的问题」小节逐条写出你已确认的问题与未查完的部分。**不含裁决行的回复会被系统判为「未交卷」并整体重审，不会进入修复流程**，等于白跑一回合。',
     '',
     `【最终方案】\n${finalPlan}`,
     '',
@@ -214,17 +215,34 @@ export function repairPrompt(issues: string[]): string {
   ].join('\n');
 }
 
+/** REPAIR_DECISION 裁决行正则：冒号接受半角与全角 —— 与 {@link VERDICT_LINE}
+ *  同口径。中文标点习惯的执行者会写 `REPAIR_DECISION：ACCEPT_ALL`，只认半角
+ *  会把它误判成「未表态」（进而显示成「没给理由就继续修」）。 */
+const REPAIR_DECISION_LINE = /REPAIR_DECISION[:：]\s*(ACCEPT_ALL|ACCEPT_PARTIAL|REJECT_ALL)/i;
+
 /** 解析执行者对审计意见的总体态度。旧执行者没输出裁决行时按“接受并继续
- *  修复”处理，保证既有流程不回退；只有明确“全部不同意”才停下等人工。 */
-export function parseRepairDecision(transcript: string): { rejectedAll: boolean } {
+ *  修复”处理，保证既有流程不回退；只有明确“全部不同意”才停下等人工。
+ *
+ *  返回值带 `decision` 原档（accept_all / accept_partial / reject_all /
+ *  undefined=未表态）：控制流仍只看 `rejectedAll`，但台账与回看要如实
+ *  区分「执行者说全同意」和「执行者压根没表态」—— 后者是旧模型/中途收笔，
+ *  显示成「已同意」会误导用户以为它逐条认了。 */
+export function parseRepairDecision(transcript: string): {
+  rejectedAll: boolean;
+  decision?: RaceRepairDecision;
+} {
   const text = transcript.trim();
-  const m = /REPAIR_DECISION:\s*(ACCEPT_ALL|ACCEPT_PARTIAL|REJECT_ALL)/i.exec(text);
-  const decision = m?.[1]?.toUpperCase();
-  if (decision === 'REJECT_ALL') return { rejectedAll: true };
-  if (decision === 'ACCEPT_ALL' || decision === 'ACCEPT_PARTIAL') return { rejectedAll: false };
-  return {
-    rejectedAll: /全部不同意|拒绝执行|不同意全部|拒绝全部|reject\s*all|disagree\s*with\s*all/i.test(text),
-  };
+  const m = REPAIR_DECISION_LINE.exec(text);
+  const raw = m?.[1]?.toUpperCase();
+  if (raw === 'REJECT_ALL') return { rejectedAll: true, decision: 'reject_all' };
+  if (raw === 'ACCEPT_ALL') return { rejectedAll: false, decision: 'accept_all' };
+  if (raw === 'ACCEPT_PARTIAL') return { rejectedAll: false, decision: 'accept_partial' };
+  // 无裁决行：中文关键词兜底只在「全部不同意」一侧（与旧实现同口径），
+  // 其余一律按接受继续，但 decision 留空以标明「未表态」。
+  if (/全部不同意|拒绝执行|不同意全部|拒绝全部|reject\s*all|disagree\s*with\s*all/i.test(text)) {
+    return { rejectedAll: true, decision: 'reject_all' };
+  }
+  return { rejectedAll: false, decision: undefined };
 }
 
 /** 中断后的断点续接（agy 会话保留 conversation_id，模型带着原上下文接着
@@ -246,6 +264,10 @@ export function continueBuildPrompt(): string {
   );
 }
 
+/** 裁决行正则：冒号接受半角与全角（中文标点习惯的审计员会写 `VERDICT：FAIL`，
+ *  只认半角会把它误判成「未交卷」而白烧一次重审）。三处消费点共用同一口径。 */
+const VERDICT_LINE = /VERDICT[:：]\s*(PASS|FAIL)/i;
+
 /** 「必须修复的问题」小节标题（中英兼容，含任务卡/待办式标题）。 */
 const MUST_FIX_HEADER =
   /^\s*(?:#{1,6}\s*)?(?:必须修复的问题|需要修复的问题|待修复问题|必改项|必须修复|需修复|Must[- ]fix(?:ed)?\s+(?:issues?|problems?|items?)|Issues? to fix|Required fixes?|Blocking issues?)\s*[:：]?\s*$/i;
@@ -263,7 +285,7 @@ function extractAuditIssues(text: string, afterHeaderOnly: boolean): string[] {
   let seenHeader = false;
   for (const raw of text.split('\n')) {
     const line = raw.trim();
-    if (/VERDICT:\s*(PASS|FAIL)/i.test(line)) break;
+    if (VERDICT_LINE.test(line)) break;
     if (afterHeaderOnly) {
       if (!seenHeader) {
         if (MUST_FIX_HEADER.test(line)) {
@@ -296,17 +318,29 @@ function extractAuditIssues(text: string, afterHeaderOnly: boolean): string[] {
  * `VERDICT: PASS/FAIL` line; falls back to keyword heuristics.
  * 问题条目只从「必须修复的问题」小节提取（缺失时兜底取全文列表行），
  * 不再把 markdown 表格/标题当成审计问题，避免挤掉真正可执行的条目。
+ *
+ * `hasVerdict` = 审计员是否真的交卷（有裁决行，或关键词兜底命中 PASS）。
+ * 为 false 时说明它中途收笔（如正文只剩「让我再确认一下」就 end_turn），
+ * 此时 passed=false 与 issues=[] 都是**缺省值而非审计结论** —— 调用方据此
+ * 走「未交卷重审」而不是把它当成「FAIL 且无可修条目」去空转修复回合
+ * （2026-08-19 事故：空条目修复指令烧掉了最后一个修复配额）。
  */
-export function parseAuditVerdict(transcript: string): { passed: boolean; issues: string[]; body: string } {
+export function parseAuditVerdict(transcript: string): {
+  passed: boolean;
+  issues: string[];
+  body: string;
+  hasVerdict: boolean;
+} {
   const text = transcript.trim();
-  const m = /VERDICT:\s*(PASS|FAIL)/i.exec(text);
-  const passed = m ? m[1]!.toUpperCase() === 'PASS' : /审计通过|通过审计|no issues/i.test(text);
+  const m = VERDICT_LINE.exec(text);
+  const keywordPass = /审计通过|通过审计|no issues/i.test(text);
+  const passed = m ? m[1]!.toUpperCase() === 'PASS' : keywordPass;
   // Strip the machine-readable VERDICT line from the display body.
-  const body = text.replace(/^.*VERDICT:\s*(PASS|FAIL).*$/im, '').trim();
+  const body = text.replace(/^.*VERDICT[:：]\s*(PASS|FAIL).*$/im, '').trim();
   let issues = passed ? [] : extractAuditIssues(text, true);
   // 有「必须修复的问题」标题但小节为空/未命中 → 兜底提取全文列表行。
   if (!passed && issues.length === 0) issues = extractAuditIssues(text, false);
-  return { passed, issues: issues.slice(0, 20), body };
+  return { passed, issues: issues.slice(0, 20), body, hasVerdict: !!m || keywordPass };
 }
 
 /** 引擎私有虚拟路径引用（omp 的 local:// 工件、xd:// 审批等）。出现在方案
