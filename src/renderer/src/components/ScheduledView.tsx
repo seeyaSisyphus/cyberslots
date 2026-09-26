@@ -1115,9 +1115,7 @@ function TaskForm({
             lang={lang}
             warnPast={task.enabled !== false}
           />
-        ) : (
-          <div className="rounded-xl border border-line bg-bg-panel p-3 text-[12px] text-ink-faint">{t('cronManualHint')}</div>
-        )}
+        ) : null}
         {/* 跑完后去向（手动 / 一次性共用 onceAfter 字段：保留留档 ｜ 删除） */}
         {kind !== 'repeat' && (
           <div className="mt-1.5 flex items-center gap-2">

@@ -1481,9 +1481,7 @@ function TaskForm({
             onChange={(ts) => onChange({ ...task, onceAt: ts })}
             warnPast={task.id ? false : true}
           />
-        ) : (
-          <div className="rounded-2xl bg-bg-panel/75 px-3 py-2.5 text-[11.5px]" style={{ color: 'var(--ink-soft)' }}>{t('cronManualHint')}</div>
-        )}
+        ) : null}
         {/* 执行后去向（手动 / 一次性共用 onceAfter 字段：自动停用保留记录 ｜ 自动删除，与桌面同文案） */}
         {kind !== 'repeat' && (
           <div className="mt-1.5 flex items-center gap-2">
