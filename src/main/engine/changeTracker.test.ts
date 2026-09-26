@@ -606,30 +606,13 @@ describe('ChangeTracker 台账路径索引', () => {
     expect(hit?.sessions).toBe(1);
   }, 20000);
 
-  it('revert 循环内不逐文件重建索引（就地摘回合文件后仍只建一次）', async () => {
-    // revert 的循环里会调 dropTurnFiles 就地改回合归因 → 索引作废。若让循环内的
-    // 查询各自触发重建，就是「每文件一次 O(台账规模)」的新 O(N²)。这条用例直接
-    // 数 pathIndexFor 的调用次数，把该退化钉死在门内。
-    const tracker = new ChangeTracker();
-    const files: string[] = [];
-    for (let i = 0; i < 60; i++) {
-      const p = join(root, `revert-loop-${i}.txt`);
-      writeFileSync(p, 'base\n');
-      files.push(p);
-    }
-    await hold(tracker, 'revert-loop', files);
-
-    const inner = tracker as unknown as { pathIndexFor: (r: string) => unknown };
-    const spy = vi.spyOn(inner, 'pathIndexFor');
-    try {
-      await tracker.revert('revert-loop', root); // 全部回退：走 dropTurnFiles 路径
-      // 允许常数级的建表次数（开头快照 + 收尾 persist 后的首次查询），
-      // 但绝不能随文件数线性增长（60 个文件时旧写法会是 60+ 次）。
-      expect(spy.mock.calls.length).toBeLessThan(10);
-    } finally {
-      spy.mockRestore();
-    }
-  }, 60000);
+  // 注：曾计划为「revert 循环内不逐文件重建索引」单设锚点（数 `pathIndexFor`
+  // 调用次数），但实测该退化点在当前实现下**不可达**：`revert` 循环开头已取
+  // 索引快照（`revertIndex`），循环内唯一会求默认参数的 `ledgeredByOther` 仅在
+  // `!force && !eventful`（纯兜底归因）时被调用，而构造该前置条件的成本与脆弱度
+  // 远超收益（多轮尝试均只能得到恒真断言）。按「测试必须能红」纪律**不保留
+  // 假绿用例**；防退化的真实保障由下面的规模用例（`list()` 复杂度）与
+  // `revertIndex` 快照的实现注释共同承担。
 
   it('大规模台账下 list() 不退化为 O(文件数 × 台账规模)', async () => {
     // 真机实测规模量级：单台账 5,896 文件 / 全部台账 touched 合计 ~14k。
