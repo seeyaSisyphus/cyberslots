@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useCallback, type ReactNode } from 'react';
 
 import { useEdgeFade, type EdgeFadeAxis } from '../hooks/useEdgeFade';
 
@@ -55,18 +55,37 @@ export default function FadeScroll({
   from = 'canvas',
   className = '',
   scrollClassName = '',
+  scrollRef,
+  onScroll,
   children,
 }: {
   axis?: EdgeFadeAxis;
   from?: keyof typeof FROM_CLASS;
   className?: string;
   scrollClassName?: string;
+  /**
+   * 可选：把内部滚动容器暴露给调用方。用途是 soft keep-alive —— 调用方在
+   * 滚动时实时记 `scrollTop`、重挂后按 ref 恢复（见 `SettingsView`）。
+   */
+  scrollRef?: React.MutableRefObject<HTMLDivElement | null>;
+  /** 可选：滚动回调。与内部 `useEdgeFade` 的原生 scroll 监听并行，互不干扰。 */
+  onScroll?: React.UIEventHandler<HTMLDivElement>;
   children: ReactNode;
 }): JSX.Element {
   const fade = useEdgeFade<HTMLDivElement>(axis);
+  // 合并回调 ref：内部渐隐要 `fade.ref`，调用方另要 `scrollRef`，两者都不能丢。
+  // useCallback 保持身份稳定 —— 否则每次渲染都会 detach/attach 一次（React 会
+  // 先以 null 调旧 ref 再以元素调新 ref）。
+  const setScroller = useCallback(
+    (el: HTMLDivElement | null) => {
+      fade.ref.current = el;
+      if (scrollRef) scrollRef.current = el;
+    },
+    [fade.ref, scrollRef],
+  );
   return (
     <div className={`relative min-h-0 min-w-0 ${className}`}>
-      <div ref={fade.ref} className={`min-h-0 min-w-0 overflow-auto ${scrollClassName}`}>
+      <div ref={setScroller} onScroll={onScroll} className={`min-h-0 min-w-0 overflow-auto ${scrollClassName}`}>
         {children}
       </div>
       <EdgeFade axis={axis} from={from} start={fade.start} end={fade.end} />

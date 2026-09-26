@@ -178,6 +178,10 @@ export default function SettingsView(): JSX.Element | null {
   const t = useT();
   const open = useChatStore((s) => s.settingsOpen);
   const settings = useChatStore((s) => s.settings);
+  // `settings` 首帧可能为 null（IPC 未回）→ 内容区整棵不渲染（见下方 early return），
+  // 回贴 effect 那一次会落空。故用一个**稳定布尔**做依赖，等它就绪后补跑一次回贴；
+  // 不直接把 `settings` 对象放进 deps —— 它每次保存都换身份，会让每次编辑都重贴滚动。
+  const settingsReady = settings !== null;
   const saveSettings = useChatStore((s) => s.saveSettings);
   const refreshEngineConfigs = useChatStore((s) => s.refreshEngineConfigs);
   // 导航置灰/小黄点数据源：引擎可用性（null = 尚未探测 → 不置灰）与兼容性审计。
@@ -189,13 +193,26 @@ export default function SettingsView(): JSX.Element | null {
   // 用绝对定位的胶囊平移过渡代替逐按钮背景瞬移。
   const navRefs = useRef<Partial<Record<Category, HTMLButtonElement | null>>>({});
   const [navPill, setNavPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
-  // 跟踪打开/关闭沿 — 只在「刚打开」那一拍复位到通用页（用户页内导航不改分类）。
+  // 跟踪打开/关闭沿 — 重开时保留上次停留的分类（soft keep-alive），
+  // 仅「去引擎设置修改」深链会改写分类。
   const prevOpenRef = useRef(false);
   // 设置项搜索：过滤左侧导航 + 在内容区命中具体配置行。
   const [settingsQuery, setSettingsQuery] = useState('');
   const settingsPaneRef = useRef<HTMLDivElement | null>(null);
   const searchFlashTimerRef = useRef<number | null>(null);
   const lastSearchFirstHitRef = useRef<HTMLElement | null>(null);
+  // 滚动位置记忆（soft keep-alive）：关设置只是 `return null`、整棵 DOM 卸载，
+  // scrollTop 随之丢失 —— 按分类各记一份，切分类与重开设置都按它回贴。
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const scrollByCategoryRef = useRef(new Map<Category, number>());
+  // 回贴待定目标：非 null = 正在等异步内容把可滚高度撑起来，期间持续重贴。
+  const restoreTargetRef = useRef<number | null>(null);
+  // 最近一次程序化写入后的**实际**落点（内容尚矮时会被浏览器钳小）。onScroll
+  // 靠它区分「我们的回贴」与「用户真的滚了」—— 比时间窗守卫可靠（钳小值不等于目标值）。
+  const lastWrittenRef = useRef<number | null>(null);
+  // 重开时抑制搜索 effect 抢滚动：搜索词保留后 DOM 节点身份全变，原逻辑会
+  // scrollIntoView 到首个命中，既与回贴打架又肉眼可见地滑一下。
+  const suppressSearchScrollRef = useRef(false);
 
   useEffect(() => {
     if (open) {
@@ -205,22 +222,25 @@ export default function SettingsView(): JSX.Element | null {
   }, [open, refreshEngineConfigs]);
 
   useLayoutEffect(() => {
-    // 打开设置回到通用页并清空搜索（仅刚打开那一拍）→ 先复位再测量：
-    // 重开时高亮胶囊直接落在「通用」上，不会先亮上次的分类再滑回。
+    // 打开设置**保留**上次停留的分类与搜索词（soft keep-alive）——关闭只是
+    // `return null` 卸载 DOM，二者在 state 里没丢，唯一例外是对话内
+    // 「去引擎设置修改」深链（一次性）。滚动位置由下面两个 effect 单独回贴。
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
     if (justOpened) {
-      // 对话内「去引擎设置修改」跳转：直达该引擎子页（一次性，消费后即清）。
       const focus = useChatStore.getState().settingsFocusEngine;
       if (focus && isEngine(focus)) {
+        // 直达该引擎子页：清搜索、从头看（该页旧记忆位置作废，否则落在半截）。
+        // setCategory 触发重渲染 → 本拍不量胶囊也不回贴（下一拍按新分类走）。
         setCategory(focus);
         useChatStore.getState().clearSettingsFocusEngine();
         if (settingsQuery) setSettingsQuery('');
+        scrollByCategoryRef.current.delete(focus);
         return;
       }
-      if (category !== 'general') setCategory('general');
-      if (settingsQuery) setSettingsQuery('');
-      if (category !== 'general') return;
+      // 搜索词保留 → 搜索 effect 会因 DOM 节点身份全变而 scrollIntoView 抢滚动，
+      // 与回贴打架且肉眼可见地滑一下；本次只恢复高亮、不滚动（见搜索 effect）。
+      suppressSearchScrollRef.current = true;
     }
     const el = navRefs.current[category];
     if (!el) {
@@ -236,12 +256,71 @@ export default function SettingsView(): JSX.Element | null {
     });
   }, [open, category, engineOrder, settingsQuery]);
 
+  // 滚动回贴（一）：按分类记忆把 scrollTop 写回去，必须与 DOM 重挂同拍完成
+  // （layout effect），否则会先闪一帧顶部再跳。deps 刻意**不含 settingsQuery** ——
+  // 输入搜索词时不得回贴，否则与搜索 effect 的「滚到首个命中」互相拉扯。
+  // 含 `settingsReady`：首帧 settings 未就绪时内容区不渲染、这里会落空，就绪后补跑。
+  useLayoutEffect(() => {
+    if (!settingsReady) return;
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    // 关闭沿不重新武装待定窗口：离场动画期（mounted 仍 true、DOM 还在）不该再被
+    // 拽动；记忆值由 onScroll 实时维护，这里无需再写。
+    if (!open) return;
+    const target = scrollByCategoryRef.current.get(category) ?? 0;
+    restoreTargetRef.current = target;
+    scroller.scrollTop = target;
+    // 记**实际**落点：异步内容尚矮时会被浏览器钳小。onScroll 靠它区分
+    // 「我们的回贴」与「用户真的滚了」（钳小值不等于目标值，时间窗守卫挡不住）。
+    lastWrittenRef.current = scroller.scrollTop;
+  }, [open, category, settingsReady]);
+
+  // 滚动回贴（二）：引擎/费率页首帧是占位（异步快照到了才长起来），此时上面
+  // 写的 scrollTop 会被钳在半截。观察**内容盒**（容器自身高度不变，变的是内容）
+  // 在待定窗口内持续重贴，直到写进去的目标被完整接受或用户主动滚动为止。
+  useEffect(() => {
+    if (!settingsReady) return;
+    const pane = settingsPaneRef.current;
+    const scroller = scrollerRef.current;
+    if (!pane || !scroller) return;
+    const reapply = (): void => {
+      const target = restoreTargetRef.current;
+      if (target === null) return;
+      // 值对账（**先于**任何写入）：当前值已偏离我们上次写入的落点 → 用户动过了，
+      // 立即放弃待定。不能只靠 onScroll 事件判定「用户是否动过」—— scroll 事件是
+      // 异步任务，可能晚于本次回调（MutationObserver 是微任务、ResizeObserver 在
+      // 渲染步前），那样会把用户拽回旧位置，且随后的 scroll 事件读到的正是被拽回
+      // 的值、恰等于 lastWritten 而被误当作程序化回贴 → 这次滚动连账都不记。
+      if (scroller.scrollTop !== lastWrittenRef.current) {
+        restoreTargetRef.current = null;
+        return;
+      }
+      // 直接写目标、**不自行钳制**：钳是浏览器的事（内容不够高时它自己会截断），
+      // 手写 `Math.min(target, scrollHeight - clientHeight)` 反而引入「高度不可测」
+      // 这一额外依赖（jsdom 恒 0、真实浏览器布局前也可能为 0）→ 会把位置钳成 0。
+      if (scroller.scrollTop !== target) scroller.scrollTop = target;
+      lastWrittenRef.current = scroller.scrollTop;
+      // 目标被完整接受 → 回贴完成，撤下待定（此后由 onScroll 正常记账）。
+      // 被钳小（内容还不够高）→ 保持待定，等内容长高后再来。
+      if (scroller.scrollTop >= target) restoreTargetRef.current = null;
+    };
+    // ResizeObserver 缺失（jsdom 等）时至少本拍重贴一次 —— 同 useEdgeFade 守卫口径。
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(reapply) : null;
+    ro?.observe(pane);
+    reapply();
+    return () => ro?.disconnect();
+  }, [open, category, settingsReady]);
+
   useEscClose(open, () => useChatStore.setState({ settingsOpen: false }));
 
   // 设置搜索命中高亮 + 首项滚动。内容 pane 在分类切换后重新渲染，
   // 这里用 rAF 等 React 提交完成后再扫描真实 DOM，避免量到旧树。
   useEffect(() => {
     const pane = settingsPaneRef.current;
+    // 内容区还没挂上（settings 未就绪 / 关闭态）：**保留**抑制标志不动。
+    // 清掉它会让「settings 迟到 → 内容挂上 → 搜索 effect 因 settings dep 重跑」
+    // 那条路径丢掉抑制、首命中被当成新节点而 scrollIntoView 抢滚动 —— 正是本标志
+    // 要防的场景。抑制标志由下面各条真实扫描路径负责清零。
     if (!pane) return;
     clearSettingsSearchHighlights(pane);
     if (searchFlashTimerRef.current !== null) {
@@ -251,6 +330,7 @@ export default function SettingsView(): JSX.Element | null {
     const q = settingsQuery.trim();
     if (!q) {
       lastSearchFirstHitRef.current = null;
+      suppressSearchScrollRef.current = false;
       return;
     }
     const frame = window.requestAnimationFrame(() => {
@@ -258,11 +338,19 @@ export default function SettingsView(): JSX.Element | null {
       const first = hits[0];
       if (!first) {
         lastSearchFirstHitRef.current = null;
+        suppressSearchScrollRef.current = false;
         return;
       }
       // 仅首个命中元素变化时滚动/脉冲，避免任意设置改动重渲染后
       // 又抢一次滚动（此时只是恢复被 React 重写的高亮类）。
       if (first !== lastSearchFirstHitRef.current) {
+        // 重开设置那一拍：搜索词是保留来的，节点身份全变会误判成「新命中」。
+        // 此时只登记、不滚动不脉冲 —— 否则与滚动回贴打架，还会肉眼可见地滑一下。
+        if (suppressSearchScrollRef.current) {
+          lastSearchFirstHitRef.current = first;
+          suppressSearchScrollRef.current = false;
+          return;
+        }
         first.scrollIntoView({ block: 'center', behavior: 'smooth' });
         first.classList.add('search-flash');
         searchFlashTimerRef.current = window.setTimeout(() => {
@@ -271,6 +359,7 @@ export default function SettingsView(): JSX.Element | null {
         }, 2100);
         lastSearchFirstHitRef.current = first;
       }
+      suppressSearchScrollRef.current = false;
     });
     return () => window.cancelAnimationFrame(frame);
   }, [open, category, settingsQuery, settings]);
@@ -282,6 +371,20 @@ export default function SettingsView(): JSX.Element | null {
   // 全页实时保存：单一数据源（store settings）+ 按字段 patch 写回，
   // 无草稿快照（旧快照整体回写会冲掉其他面板的即时改动）。
   const commit = (patch: Partial<AppSettings>): void => void saveSettings(patch);
+
+  /** 滚动实时记账（soft keep-alive）：必须在 onScroll 里存，不能在 effect 里存
+   *  —— effect 执行时 DOM 可能已卸载/换成别的分类，读到的是垃圾值（同 ChatView）。
+   *  与 `lastWrittenRef` 相等 = 这一拍是我们自己的程序化回贴，不记账也不撤销
+   *  待定窗口；不等 = 用户真的滚了，撤销待定以免后续把用户拽回旧位置。
+   *  记账后清掉基准：否则用户「滚走再滚回原值」会被误判成回贴而漏记（下次
+   *  重开会落在中间那个值上）。 */
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
+    const top = e.currentTarget.scrollTop;
+    if (top === lastWrittenRef.current) return;
+    lastWrittenRef.current = null;
+    restoreTargetRef.current = null;
+    scrollByCategoryRef.current.set(category, top);
+  };
 
   const isEngine = (c: Category): c is EngineId => (engineOrder as string[]).includes(c);
   const isTool = (c: Category): c is ToolId => TOOL_CATEGORIES.some((x) => x.id === c);
@@ -484,7 +587,13 @@ export default function SettingsView(): JSX.Element | null {
             锚定可能选中展开区下方的元素做补偿（scrollTop 上调），把鼠标点击的
             provider 组头往上推（opencode 卡实测、omp 卡因锚点落点不同无此现象）。
             关掉锚定后展开只向下生长，点击行位置稳定。 */}
-        <FadeScroll from="main" className="flex-1" scrollClassName="h-full [overflow-anchor:none]">
+        <FadeScroll
+          from="main"
+          className="flex-1"
+          scrollClassName="h-full [overflow-anchor:none]"
+          scrollRef={scrollerRef}
+          onScroll={handleScroll}
+        >
           <div className="mx-auto max-w-4xl px-8 py-8">
             <h1 className="mb-6 text-xl font-semibold">{categoryLabel(category)}</h1>
             <div ref={settingsPaneRef}>

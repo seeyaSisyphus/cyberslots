@@ -68,6 +68,24 @@ interface CategoryItem {
   key: MobileMsgKey;
 }
 
+/**
+ * 浏览状态 soft keep-alive（模块级）：本页挂在 `App.tsx` 的 `<div key={route.page}>`
+ * 下，路由离开时**整组件卸载**（与桌面端常驻 App 树不同），useState 全丢 —— 故
+ * 「上次停在哪个分类、滚到哪」必须存在组件外，返回设置页才能回到离开前的位置。
+ * 与首页 `HomePage.homeSavedScroll` 同款做法（同样的重挂载场景）。
+ */
+let savedCategory: Category = 'general';
+/** 各分类各自的滚动位置 —— 切分类再切回来也不丢（按分类分桶）。 */
+const savedScrollByCategory = new Map<Category, number>();
+
+/** 测试用：清空模块级浏览状态（对齐 `clearCreateCacheForTest` 口径）。
+ *  刻意提供 —— 首页那个 `homeSavedScroll` 没有 reset 导出，已让同进程内的
+ *  多个测试文件互相污染；本处不留同样的坑。 */
+export function resetSettingsBrowseStateForTest(): void {
+  savedCategory = 'general';
+  savedScrollByCategory.clear();
+}
+
 const CATEGORIES: CategoryItem[] = [
   { id: 'general', key: 'catGeneral' },
   { id: 'permissions', key: 'catPermissions' },
@@ -631,15 +649,90 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const [confirmUnpair, setConfirmUnpair] = useState(false);
   const { checking, checkNow } = useAutoUpdate();
   const [pushRefreshKey, setPushRefreshKey] = useState(0);
-  const [category, setCategory] = useState<Category>('general');
-  const [selectedEngine, setSelectedEngine] = useState<string>(settings?.engineOrder[0] ?? 'codex');
-  // 深链（如会话内「去引擎设置修改」）直接落到引擎页并选中目标引擎；仅在带参时生效，
-  // 后续手工切换不被覆盖。
+  // 初值吃模块级记忆：返回设置页回到离开前停留的分类（soft keep-alive，见模块顶部注释）。
+  // 深链（如会话内「去引擎设置修改」）在**初值**就落到引擎页 —— 若等 effect 再改，
+  // 首帧会先画出旧分类页与旧滚动位置、下一帧才切走（可见地闪一下）。
+  const [category, setCategory] = useState<Category>(focusEngine ? 'engines' : savedCategory);
+  const [selectedEngine, setSelectedEngine] = useState<string>(focusEngine ?? settings?.engineOrder[0] ?? 'codex');
+  // 滚动容器 ref + 待定回贴目标（同桌面 SettingsView 的两段式：先同拍写、再等异步内容长高重贴）。
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const restoreTargetRef = useRef<number | null>(null);
+  // 最近一次程序化写入后的实际落点 —— onScroll 靠它区分「我们的回贴」与「用户真滚了」。
+  const lastWrittenRef = useRef<number | null>(null);
+  // 深链是「带着目的进来」→ 引擎页旧记忆位置作废、从头看（否则落在半截）。
+  // 初值分支已在 useState 里落到 engines，这里处理**挂载后 prop 变化**（同一实例内
+  // 再次深链）；首帧那次不必重复写。
   useEffect(() => {
     if (!focusEngine) return;
-    setCategory('engines');
+    savedScrollByCategory.delete('engines');
+    restoreTargetRef.current = 0;
+    lastWrittenRef.current = 0;
+    if (scrollerRef.current) scrollerRef.current.scrollTop = 0;
     setSelectedEngine(focusEngine);
+    setCategory('engines');
   }, [focusEngine]);
+  // 分类变化即记账（含用户点分类、深链改分类）；重挂载时初值来自 savedCategory，故此处
+  // 只在真实切换时写，首帧渲染不会把初值又写一遍（写了也是同值，无副作用）。
+  useEffect(() => {
+    savedCategory = category;
+  }, [category]);
+  // 滚动回贴：与 DOM 提交同拍写回该分类的记忆位置（layout effect，避免先闪一帧顶部）。
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const target = savedScrollByCategory.get(category) ?? 0;
+    restoreTargetRef.current = target;
+    scroller.scrollTop = target;
+    lastWrittenRef.current = scroller.scrollTop;
+  }, [category]);
+
+  // 滚动回贴（二）：引擎页目录是异步 RPC（实测 4–46s），首帧内容矮 → 上面写的
+  // scrollTop 被钳在半截。等内容长高期间持续重贴，直到能承载目标或用户主动滚动。
+  // 内容变化以 MutationObserver 捕获（目录到达 = React 插入新行）；容器自身尺寸
+  // 变化（转屏/软键盘）用 ResizeObserver 兜底 —— 与 useEdgeFade 同款守卫口径。
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const reapply = (): void => {
+      const target = restoreTargetRef.current;
+      if (target === null) return;
+      // 值对账（**先于**任何写入）：当前值已偏离我们上次写入的落点 → 用户动过了，
+      // 立即放弃待定。不能只靠 onScroll 事件判定 —— scroll 事件是异步任务，可能
+      // 晚于本次回调（MutationObserver 是微任务、ResizeObserver 在渲染步前），
+      // 那样会把用户拽回旧位置，且随后的 scroll 事件读到的正是被拽回的值、
+      // 恰等于 lastWritten 而被误当作程序化回贴 → 这次滚动连账都不记。
+      if (scroller.scrollTop !== lastWrittenRef.current) {
+        restoreTargetRef.current = null;
+        return;
+      }
+      // 直接写目标、**不自行钳制**：钳是浏览器的事（内容不够高时它自己会截断），
+      // 手写 `Math.min(target, scrollHeight - clientHeight)` 反而引入「高度不可测」
+      // 这一额外依赖（jsdom 恒 0、真实浏览器布局前也可能为 0）→ 会把位置钳成 0。
+      if (scroller.scrollTop !== target) scroller.scrollTop = target;
+      lastWrittenRef.current = scroller.scrollTop;
+      // 目标被完整接受 → 回贴完成，撤下待定（此后由 onScroll 正常记账）。
+      if (scroller.scrollTop >= target) restoreTargetRef.current = null;
+    };
+    const mo = new MutationObserver(reapply);
+    mo.observe(scroller, { childList: true, subtree: true });
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(reapply) : null;
+    ro?.observe(scroller);
+    reapply();
+    return () => {
+      mo.disconnect();
+      ro?.disconnect();
+    };
+  }, [category]);
+
+  /** 滚动实时记账：与 `lastWrittenRef` 相等 = 我们自己的程序化回贴，跳过；
+   *  不等 = 用户真的滚了 → 撤销待定窗口，免得后续把用户拽回旧位置。 */
+  const handleScroll = (e: React.UIEvent<HTMLDivElement>): void => {
+    const top = e.currentTarget.scrollTop;
+    if (top === lastWrittenRef.current) return;
+    lastWrittenRef.current = null;
+    restoreTargetRef.current = null;
+    savedScrollByCategory.set(category, top);
+  };
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState(false);
@@ -777,7 +870,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
         </div>
       </div>
 
-      <div className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-16 pt-1">
+      <div ref={scrollerRef} onScroll={handleScroll} className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto px-5 pb-16 pt-1">
         {category === 'general' && (
           <>
             <Section title={t('catGeneral')}>

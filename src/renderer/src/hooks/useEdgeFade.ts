@@ -3,7 +3,13 @@ import { useEffect, useRef, useState } from 'react';
 export type EdgeFadeAxis = 'x' | 'y';
 
 export interface EdgeFadeState<T extends HTMLElement = HTMLElement> {
-  ref: React.RefObject<T>;
+  /**
+   * 滚动容器 ref —— 类型是**可写**的 MutableRefObject（而非 `RefObject<T>`）。
+   * 刻意放宽：调用方常要把它与外部 ref 合成一个回调 ref（如 `FadeScroll` 的
+   * `scrollRef`），回调体内需执行 `ref.current = el` 赋值，而 `RefObject<T>`
+   * 的 `current` 是 readonly、赋值会被 TS 拒。直接当 JSX ref 挂载照旧可用。
+   */
+  ref: React.MutableRefObject<T | null>;
   /** y 轴为顶部，x 轴为左侧。 */
   start: boolean;
   /** y 轴为底部，x 轴为右侧。 */
@@ -22,7 +28,10 @@ export function useEdgeFade<T extends HTMLElement = HTMLElement>(
   axis: EdgeFadeAxis = 'y',
   tolerance = 4,
 ): EdgeFadeState<T> {
-  const ref = useRef<T>(null);
+  // `useRef<T | null>(null)` 命中 `useRef<T>(initialValue: T)` 重载 → 拿到
+  // MutableRefObject（可写）；写成 `useRef<T>(null)` 会命中 readonly 的
+  // `RefObject<T>` 重载，无法在回调 ref 里赋值。见 EdgeFadeState.ref 注释。
+  const ref = useRef<T | null>(null);
   const [edges, setEdges] = useState({ start: false, end: false, overflowing: false });
   useEffect(() => {
     const el = ref.current;
