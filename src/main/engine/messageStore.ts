@@ -58,7 +58,7 @@ interface SessionState {
 
 /** 加载期整理钩子（孤儿 streaming 收敛、碎段合并等），由 SessionManager 注入；
  *  读路径不再回写磁盘——整理结果标 dirty，随下次快照落地。 */
-export type MessageLoadReconcile = (messages: UnifiedMessage[]) => UnifiedMessage[];
+export type MessageLoadReconcile = (messages: UnifiedMessage[], sessionId: string) => UnifiedMessage[];
 
 export class MessageStore {
   constructor(
@@ -345,10 +345,14 @@ export class MessageStore {
         retainCorruptCopy(jrnFile);
       }
     }
+    let reconciled = false;
     if (this.reconcile) {
       try {
-        const reconciled = this.reconcile(messages);
-        if (reconciled !== messages) messages = reconciled;
+        const next = this.reconcile(messages, sessionId);
+        if (next !== messages) {
+          messages = next;
+          reconciled = true;
+        }
       } catch (err) {
         log.error('messageStore', 'load reconcile failed', { sessionId }, err);
       }
@@ -357,8 +361,15 @@ export class MessageStore {
       messages,
       rev: 0,
       lastMutatedAt: Date.now(),
-      // 整理若有改动 → 标 dirty 随下次快照落地（读路径不回写磁盘）。
-      dirty: false,
+      // 整理若有改动 → 标 dirty 随下次快照落地（读路径不回写磁盘：此处只标脏，
+      // 真正落盘交给随后的 turn.ended / 淘汰 / 阈值快照）。
+      // ⚠ 必须如实标脏：恒 false 会让整理结果**永不落盘**（`evict` 只在 dirty
+      // 时快照），于是每次加载都重跑同一份整理 —— 对幂等格无碍，对
+      // 「累计口径 → 逐回合增量」这类**依赖原始形态**的修复则是灾难：
+      // 内存已是增量、磁盘仍是累计，修复按磁盘原始形态重跑一次，磁盘值被
+      // 当成「本次的累计快照」再差分一遍（值被连乘削掉）。见
+      // `claude/cumulativeUsageRepair`。
+      dirty: reconciled,
       pendingOps: [],
       journalOps: 0,
       journalBytes: 0,

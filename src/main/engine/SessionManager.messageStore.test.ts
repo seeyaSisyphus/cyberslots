@@ -90,6 +90,19 @@ function flushBatch(sm: SessionManager): void {
   (sm as unknown as { flushBatch: () => void }).flushBatch();
 }
 
+/** 取指定 toolCallId 的工具卡（消息库直读；窄化判别在 find 的谓词里完成，
+ *  返回的联合收窄到 tool_call 一支）。 */
+function cardOf(
+  sm: SessionManager,
+  sessionId: string,
+  toolCallId: string,
+): Extract<UnifiedMessage, { kind: 'tool_call' }> | undefined {
+  return sm.getMessages(sessionId).find(
+    (m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> =>
+      m.kind === 'tool_call' && m.toolCallId === toolCallId,
+  );
+}
+
 describe('SessionManager × messageStore 接线', () => {
   it('引擎事件折叠进主进程消息库：磁盘真相不依赖渲染层', async () => {
     const sm = makeSM();
@@ -294,5 +307,81 @@ describe('SessionManager × messageStore 接线', () => {
     // 用户自动发排队消息；但残留的「后台运行中」徽标必须清掉（adapter 已摘引用，
     // 不会再有任何 background.status）。
     expect(ev).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+  });
+
+  it('老命令卡的历史回显走加载期收敛剥掉（新数据由适配器剥，已落盘行只有这条路）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    attachTarget(sm);
+    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp my-gateway.exe gateway.exe.bak-20260916-1218';
+    const out = '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168';
+    // 老形态（omp ACP 回显段 + 真实结果两段都进 text）：卡面 title / COMMAND 段 /
+    // 输出头部同一命令行连排三次 —— 用户实测截图的那张卡。
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-echo',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      title: cmd,
+      content: { command: cmd, text: `${cmd}\n${out}` },
+    });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    const card = cardOf(sm, 's1', 'tc-echo');
+    expect(card?.content?.text).toBe(`${cmd}\n${out}`); // 内存里是引擎原样（未收敛前的当次写入）
+
+    // 引擎销毁 → 淘汰 → 重载：加载期收敛剥回显，且原文仍可查（COMMAND 段）。
+    await sm.close('s1');
+    expect(cardOf(sm, 's1', 'tc-echo')?.content?.text).toBe(out);
+    expect(cardOf(sm, 's1', 'tc-echo')?.content?.command).toBe(cmd);
+
+    // 幂等：收敛结果再落盘/再加载不二次剥（真实输出里的重复命令行不被误删）。
+    await (sm as unknown as { messageStore: { snapshot: (s: string) => Promise<void> } }).messageStore.snapshot('s1');
+    await (sm as unknown as { messageStore: { evict: (s: string) => Promise<void> } }).messageStore.evict('s1');
+    expect(cardOf(sm, 's1', 'tc-echo')?.content?.text).toBe(out);
+  });
+
+  it('老命令卡无 command 键时按 title 剥（老数据首帧未落该字段）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    attachTarget(sm);
+    const cmd = '$ git log -n 3 -S "pl-[9px]" --oneline';
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-title',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      title: cmd,
+      content: { text: `${cmd}\n48d20a5 docs(features): 全量同步` },
+    });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    await sm.close('s1');
+    expect(cardOf(sm, 's1', 'tc-title')?.content?.text).toBe('48d20a5 docs(features): 全量同步');
+  });
+
+  it('回显剥离不误伤：输出首行恰等于命令（无换行边界）时原样保留', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'omp');
+    attachTarget(sm);
+    const cmd = '$ opencode debug';
+    fire(sm, 's1', {
+      type: 'tool.upsert',
+      turnId: 1,
+      toolCallId: 'tc-self',
+      toolName: 'bash',
+      toolKind: 'execute',
+      status: 'completed',
+      title: cmd,
+      content: { command: cmd, text: cmd }, // CLI 回打自己的命令行：无从判定，保留
+    });
+    fire(sm, 's1', { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' });
+    await sm.flushMessageWrites('s1');
+    await sm.close('s1');
+    expect(cardOf(sm, 's1', 'tc-self')?.content?.text).toBe(cmd);
   });
 });

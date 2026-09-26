@@ -16,6 +16,7 @@ import { createPortal } from 'react-dom';
 
 import {
   EMPTY_SESSION_USAGE,
+  isInheritedTurnEnd,
   summarizeMessages,
   type SessionUsageSummary,
 } from '@shared/usageSummary';
@@ -73,9 +74,15 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
   const cnyRate = useChatStore((s) => s.settings?.cnyRate ?? 7.2);
   const messages = useChatStore((s) => s.ui[sessionId]?.messages);
   const hydrated = useChatStore((s) => s.ui[sessionId]?.hydrated);
+  // 继承行（fork/换引擎复制来的历史 turn_end）不计入：它们的消耗归属原会话，
+  // 本会话再计一次即重复（用户裁决 2026-09-24）。
+  const sessionCreatedAt = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.createdAt);
   const summary = useMemo(
-    () => (messages ? summarizeMessages(messages) : EMPTY_SESSION_USAGE),
-    [messages],
+    () =>
+      messages
+        ? summarizeMessages(messages.filter((m) => !isInheritedTurnEnd(m, sessionCreatedAt)))
+        : EMPTY_SESSION_USAGE,
+    [messages, sessionCreatedAt],
   );
 
   const [open, setOpen] = useState(false);
@@ -399,7 +406,7 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                         </span>
                       </div>
                     )}
-                    {cost.byModel.length > 1 &&
+                    {(cost.byModel.length > 1 || cost.byModel.some((m) => m.unpriced)) &&
                       cost.byModel.map((mb) => (
                         <div
                           key={mb.model}
@@ -407,7 +414,9 @@ export function SessionUsageChip({ sessionId }: { sessionId: string }): JSX.Elem
                         >
                           <span className="truncate pr-2 font-mono">{mb.model || '(default)'}</span>
                           <span className="shrink-0 tabular-nums">
-                            {fmtCost(mb.costUsd, currency, cnyRate)}
+                            {/* 未匹配费率的模型显示「—」而非 `¥0`：后者会被读成免费，
+                                而事实是价目未知（面板下方有 costPartial 汇总说明）。 */}
+                            {mb.unpriced ? '—' : fmtCost(mb.costUsd, currency, cnyRate)}
                           </span>
                         </div>
                       ))}
