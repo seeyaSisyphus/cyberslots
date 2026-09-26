@@ -3161,18 +3161,15 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
                   {t('compactBusy')}
                 </div>
               ) : (
-                <>
-                  <div className="mb-3 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactConfirm')}</div>
-                  <button
-                    onClick={() => {
-                      setOpen(false);
-                      void compactSession();
-                    }}
-                    className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90"
-                  >
-                    {t('compactStart')}
-                  </button>
-                </>
+                <button
+                  onClick={() => {
+                    setOpen(false);
+                    void compactSession();
+                  }}
+                  className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                >
+                  {t('compactStart')}
+                </button>
               )}
             </div>
           </>,

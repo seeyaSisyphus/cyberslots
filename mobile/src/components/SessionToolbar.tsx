@@ -127,15 +127,12 @@ export function ContextRing({
             ) : !supportsCompact ? (
               <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactUnsupported')}</div>
             ) : (
-              <>
-                <div className="mb-3 rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-soft">{t('compactConfirm')}</div>
-                <button
-                  onClick={startCompact}
-                  className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 active:scale-[0.98]"
-                >
-                  {t('compactStart')}
-                </button>
-              </>
+              <button
+                onClick={startCompact}
+                className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 active:scale-[0.98]"
+              >
+                {t('compactStart')}
+              </button>
             )}
           </div>
         </>

@@ -50,8 +50,8 @@
    - 基于 `runtime?.capabilities?.compact !== false` 自动识别引擎能力；
    - 若引擎明确不支持上下文压缩，展示浅底中性提示卡 `{t('compactUnsupported')}`（「当前引擎不支持上下文压缩」），消除无效操作。
 4. **就绪态与触感交互（正常可压缩）**：
-   - 展示操作提示说明 `{t('compactConfirm')}`（「压缩当前会话历史上下文」）；
    - 呈现金色实色通栏大按钮 `{t('compactStart')}`（「开始压缩」），配置 `hover:opacity-90` 与 `active:scale-[0.98]` 按压反馈；
+   - **卡片内不再有任何说明文案（2026-09-26 用户裁决）**：此前按钮上方还有一行「压缩会话上下文？将把较早历史归纳为摘要以释放窗口空间。」，与卡面的百分比 / 进度条 / 明细三行语义重复；桌面 `Composer.tsx` 与手机 `SessionToolbar.tsx` 同构删除，双端词典的 `compactConfirm` 键一并清除（手机端该键在 `def9833` 已先行移除，本次消除 `SessionToolbar` 里的悬空引用）。承载可执行性信息的两条分支（`compactBusy` / `compactUnsupported`）保留；
    - 点击时触发 `haptics.impact('light')` 轻微马达触感，调用 `compactSession(sessionId)`；
    - 压缩成功后自动收起上下文卡片（`setOpen(false)`）；若发生异常则保留卡片展示便于用户重试。
 
@@ -92,7 +92,6 @@
 | `compactFailed` | 压缩上下文失败 | Failed to compact context |
 | `compactBusy` | 任务进行中，暂时无法压缩… | Turn in progress, cannot compact… |
 | `compactUnsupported` | 当前引擎不支持上下文压缩 | Compaction not supported by engine |
-| `compactConfirm` | 压缩当前会话历史上下文 | Compact session context history |
 | `compactStart` | 开始压缩 | Start Compacting |
 
 ---
