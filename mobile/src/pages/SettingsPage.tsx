@@ -1360,6 +1360,7 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 </SettingRow>
                 {settings.stt?.enabled && (
                   <>
+                    {/* 识别服务选择：双 provider（腾讯云直连 / Vertex 零中转直连） */}
                     <div className="flex items-center justify-between gap-3 px-4 py-3">
                       <span className="text-[12.5px] font-medium text-ink">{t('sttProviderLabel')}</span>
                       <MobileSelect
