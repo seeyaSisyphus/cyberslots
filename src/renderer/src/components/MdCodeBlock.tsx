@@ -88,7 +88,10 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   // 不做 mermaid/html 预览 —— 已被判定为正文的块不该再走图表或预览通道。
   if (proseFallback) {
     return (
-      <div className="my-2 border-l-2 border-line pl-3 text-[13px] leading-relaxed text-ink-soft">
+      <div
+        data-md-prose-fallback=""
+        className="my-2 border-l-2 border-line pl-3 text-[13px] leading-relaxed text-ink-soft"
+      >
         {rawText.split('\n').map((line, index) => (
           <p key={index} className="whitespace-pre-wrap">
             {line || '\u00a0'}

@@ -90,6 +90,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
   if (proseFallback) {
     return (
       <div
+        data-md-prose-fallback=""
         className="my-2 pl-3 text-[13px] leading-relaxed"
         style={{ borderLeft: '2px solid var(--line)', color: 'var(--ink-soft)' }}
       >

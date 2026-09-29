@@ -354,3 +354,79 @@ describe('MdCodeBlock HTML 预览集成（手机端）', () => {
     host.remove();
   });
 });
+
+/**
+ * 兜底自检（prose 降级）—— 与桌面端 `MdCodeBlock.test.tsx` 的
+ * 「MdCodeBlock 兜底自检（桌面端 · 与手机端同构）」分组**断言同一组语义**
+ * （用例名与断言口径刻意写成同构，便于逐条对照）；判据唯一真源是
+ * `@shared/mdFence` 的 `shouldRenderCodeBlockAsProse`（双端共用）。
+ */
+describe('MdCodeBlock 兜底自检（手机端 · 与桌面端同构）', () => {
+  beforeEach(() => {
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({ settings: { codeCollapseThreshold: 20 } as unknown as PublicSettings });
+  });
+
+  /** 与桌面端同构的渲染助手。 */
+  async function renderBlock(lang: string, body: string): Promise<{ host: HTMLDivElement; root: ReturnType<typeof createRoot> }> {
+    const h = document.createElement('div');
+    document.body.appendChild(h);
+    const r = createRoot(h);
+    await act(async () => {
+      r.render(
+        <MdFenceScope text={lang ? `\`\`\`${lang}\n${body}\n\`\`\`` : `\`\`\`\n${body}\n\`\`\``}>
+          <MdPre>
+            <code className={lang ? `language-${lang}` : undefined}>{body}</code>
+          </MdPre>
+        </MdFenceScope>,
+      );
+    });
+    return { host: h, root: r };
+  }
+
+  it('非豁免语言 + 正文结构 → 降级为文本段落（无 pre、内容逐字保留）', async () => {
+    const body = ['## 一、现状分析', '', '1. 第一条说明', '2. 第二条说明'].join('\n');
+    const { host, root } = await renderBlock('ts', body);
+
+    expect(host.querySelector('[data-md-prose-fallback]')).toBeTruthy();
+    expect(host.querySelector('pre')).toBeNull();
+    expect(host.querySelector('.md-code-block')).toBeNull();
+    // 只改外观、不改内容：正文逐字保留
+    expect(host.textContent).toContain('一、现状分析');
+    expect(host.textContent).toContain('第一条说明');
+    expect(host.textContent).toContain('第二条说明');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  for (const lang of ['markdown', 'md', 'text', 'diff', 'mermaid', 'html']) {
+    it(`豁免语言 ${lang} → 保持代码卡/图表，不降级`, async () => {
+      const body = ['## 标题', '', '1. 第一条', '2. 第二条'].join('\n');
+      const { host, root } = await renderBlock(lang, body);
+      expect(host.querySelector('[data-md-prose-fallback]')).toBeNull();
+      await act(async () => root.unmount());
+      host.remove();
+    });
+  }
+
+  it('裸围栏（lang 为空）→ 保持代码卡，不降级（ASCII 示意图的合法展示形态）', async () => {
+    const body = ['┌────────────┐', '│ 🐋 选手 A  │', '└────────────┘'].join('\n');
+    const { host, root } = await renderBlock('', body);
+    expect(host.querySelector('[data-md-prose-fallback]')).toBeNull();
+    expect(host.querySelector('.md-code-block')).toBeTruthy();
+    expect(host.querySelector('pre')?.textContent).toContain('选手 A');
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('真代码块（含代码味内容，无正文结构）→ 保持代码卡，不降级', async () => {
+    const body = ['function f(): void {', '  const a = 1;', '  return;', '}'].join('\n');
+    const { host, root } = await renderBlock('ts', body);
+    expect(host.querySelector('[data-md-prose-fallback]')).toBeNull();
+    expect(host.querySelector('.md-code-block')).toBeTruthy();
+    expect(host.querySelector('pre')?.textContent).toContain('function f');
+    await act(async () => root.unmount());
+    host.remove();
+  });
+});
