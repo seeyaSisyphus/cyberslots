@@ -28,6 +28,14 @@
  *   都依赖它们，加进名单会当场把这两处判违规。fetch / crypto 也不加：它们在本仓
  *   shared 里只作为子串或属性名出现（prefetch、crypto.randomUUID），
  *   按标识符匹配会产生误报。若将来真要收紧，应先给名单加"仅裸标识符调用"的判定。
+ *
+ * 规则 R4（markdown 渲染唯一壳）：
+ *   渲染**模型产出 markdown** 的站点一律走唯一壳（桌面 `components/MdRender.tsx`、
+ *   手机 `components/MdBody.tsx`），禁止裸 `<ReactMarkdown` 或自写 `pre:` 覆写。
+ *   动机（2026-09-30 根治）：此前「正文被误渲染成代码块」的修复靠各站点自觉接线，
+ *   实测 19 个非测试站点里 `MessageItem.tsx` 赛马结果卡完全裸渲染、6 处缺 `pre`、
+ *   手机 3 张卡把**未归一**原文喂给 MdFenceScope —— 漏一处破一处且无人拦得住。
+ *   豁免只认「显式注释 + 一句话理由」（磁盘文件预览等），防门禁被加豁免架空。
  */
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -281,6 +289,41 @@ const FORBIDDEN_GLOBALS = new Set([
 /** R2：shared 内被豁免的模块说明符（单测依赖）。 */
 const SHARED_IMPORT_ALLOWLIST = new Set(['vitest']);
 
+/**
+ * R4：模型 markdown 正文的**唯一渲染壳**。
+ *
+ * 壳文件自身当然要出现 `<ReactMarkdown`（它就是壳），故按路径豁免自己 ——
+ * 这不是「站点豁免」，是「壳定义处」，与下方的理由式豁免性质不同。
+ */
+const MD_SHELL_FILES = new Set([
+  'src/renderer/src/components/MdRender.tsx',
+  'mobile/src/components/MdBody.tsx',
+]);
+
+/** R4 扫描根（两端渲染层）。 */
+const MD_RENDER_ROOTS = ['src/renderer/src/', 'mobile/src/'];
+
+/**
+ * R4 理由式豁免：**只认「显式注释 + 一句话理由」**，且以**数据**形式在册。
+ *
+ * 为什么是数据而非「检测注释就放行」：后者等于给门禁装了个后门 —— 随手加一行标记
+ * 就能静默绕过，正是「豁免被架空」的形态。这里反过来：豁免必须在表里登记理由，
+ * 且脚本会**验证源码里确有**该标记 + 同一条理由的注释；对不上就报「豁免注释缺失」
+ * 并照样失败。于是豁免既可评审、又会随源码漂移自动失效。
+ *
+ * 当前唯一在册者：手机端磁盘文件预览（渲染用户磁盘上的 .md 原文、非模型产出，
+ * 必须逐字节忠实呈现，不得过归一）。
+ */
+const R4_EXEMPT_MARKER = 'check-reuse R4 豁免';
+const R4_EXEMPTIONS = [
+  {
+    file: 'mobile/src/components/workspace/FilePreviewView.tsx',
+    reason: '磁盘文件预览、非模型产出',
+  },
+];
+
+
+
 const FILE_RE = /\.(ts|tsx|js|jsx|mjs|cjs)$/;
 
 function walk(dir, acc) {
@@ -346,6 +389,56 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
     // 测试文件不参与 R1：用例里写个本地 sleep/stub 不会造成生产侧漂移。
     const isTest = /\.test\.[cm]?[jt]sx?$/.test(relPath);
     const rootsHint = SINGLE_SOURCE_ROOTS.join(' / ');
+
+    // ---- R4 markdown 渲染唯一壳（两端渲染层，排除测试与壳定义处）
+    // 走 AST 而非正则：`pre:` 在 TS 里还可能是参数类型标注（`function f(pre: HTMLElement)`，
+    // 本仓实有 2 处），正则版会把它们误报成「自写 pre 覆写」。
+    const inMdRenderRoot = MD_RENDER_ROOTS.some((root) => relPath.startsWith(root));
+    if (inMdRenderRoot && !isTest && !MD_SHELL_FILES.has(relPath)) {
+      const exempt = R4_EXEMPTIONS.find((e) => e.file === relPath);
+      // 豁免在册的文件：只放行「<ReactMarkdown」这一项，且必须能在源码里找到
+      // 标记 + 同一条理由的注释（对不上就报，防止豁免变成无声后门）。
+      const exemptOk =
+        !!exempt &&
+        new RegExp(`${R4_EXEMPT_MARKER}[:：][^\\n]*${exempt.reason.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')}`, 'u').test(text);
+
+      const r4visit = (node) => {
+        // ① 裸 <ReactMarkdown …> JSX
+        if (
+          (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) &&
+          ts.isIdentifier(node.tagName) &&
+          node.tagName.text === 'ReactMarkdown'
+        ) {
+          const line = at(node);
+          if (exempt) {
+            if (exemptOk) return;
+            violations.push(
+              `${relPath}:${line}: R4 豁免注释缺失或理由不符 — ${relPath} 在 R4_EXEMPTIONS 登记为「${exempt.reason}」，` +
+                `但源码里找不到「${R4_EXEMPT_MARKER}：${exempt.reason}」注释（豁免必须显式且可评审）`,
+            );
+            return;
+          }
+          violations.push(
+            `${relPath}:${line}: R4 裸 <ReactMarkdown — 模型正文必须走唯一渲染壳（桌面 MdRender / 手机 MdBody）；` +
+              `确需豁免请在 R4_EXEMPTIONS 登记并在源码加「${R4_EXEMPT_MARKER}：<理由>」注释`,
+          );
+          return;
+        }
+        // ② 自写 `pre:` 属性（对象字面量键名为 pre 的赋值）
+        if (ts.isPropertyAssignment(node)) {
+          const nm = node.name;
+          const isPreKey =
+            (ts.isIdentifier(nm) && nm.text === 'pre') || (ts.isStringLiteral(nm) && nm.text === 'pre');
+          if (isPreKey) {
+            violations.push(
+              `${relPath}:${at(node)}: R4 自写 \`pre:\` 覆写 — 代码块渲染器由壳固定为 MdPre，站点不得覆写`,
+            );
+          }
+        }
+        ts.forEachChild(node, r4visit);
+      };
+      r4visit(sf);
+    }
 
     // 收集 R3 协议 parity 样本（仅成对文件）：导出声明 + 该文件的「已知名字」集合。
     // 后两者用于前缀配对的安全判定（见 R3 段的 canonKnowsBare）。
@@ -659,6 +752,60 @@ function selftest() {
   }
   if (goodViolations.length) failures.push(`合成正例不应报错：\n${goodViolations.join('\n')}`);
 
+  // ---- R4 markdown 渲染唯一壳（反例自检：裸 <ReactMarkdown 与自写 pre: 必须报红）
+  const r4Bad = [
+    // ① 站点裸渲染（正是本次事故里 MessageItem 赛马结果卡的历史形态）
+    {
+      path: 'src/renderer/src/components/FakeSite.tsx',
+      text: 'export const A = () => <ReactMarkdown components={{ a: MdLink }}>{t}</ReactMarkdown>;\n',
+    },
+    // ② 手机端站点裸渲染
+    {
+      path: 'mobile/src/components/FakeSite.tsx',
+      text: 'export const B = () => <ReactMarkdown>{t}</ReactMarkdown>;\n',
+    },
+    // ③ 站点自写 pre: 覆写（壳固定 pre，站点不得覆写）
+    {
+      path: 'src/renderer/src/components/FakePre.tsx',
+      text: "export const C = () => <Shell components={{ pre: MdPre }} />;\n",
+    },
+  ];
+  const r4Good = [
+    // 壳定义处自身当然要有 <ReactMarkdown 与 pre:（按路径豁免，非站点豁免）
+    { path: 'src/renderer/src/components/MdRender.tsx', text: 'export const D = () => <ReactMarkdown components={{ pre: MdPre }}>{s}</ReactMarkdown>;\n' },
+    { path: 'mobile/src/components/MdBody.tsx', text: 'export const E = () => <ReactMarkdown components={{ pre: StableMdPre }}>{s}</ReactMarkdown>;\n' },
+    // 走壳的站点：只出现 <MdRender / <MdShell，不触发 R4
+    { path: 'src/renderer/src/components/GoodSite.tsx', text: 'export const F = () => <MdRender text={t} a={MdLink} />;\n' },
+    { path: 'mobile/src/components/GoodSite.tsx', text: 'export const G = () => <MdShell text={t} onOpenFile={f} />;\n' },
+    // 测试文件不参与 R4（用例里要直接渲染 ReactMarkdown 校验契约）
+    { path: 'src/renderer/src/components/Site.test.tsx', text: 'export const H = () => <ReactMarkdown>{t}</ReactMarkdown>;\n' },
+    // TS 参数类型标注里的 `pre:` 不是 R4 目标（本仓实有 2 处，正则版会误报）
+    { path: 'src/renderer/src/components/GoodParam.tsx', text: 'function previewLineOf(pre: HTMLElement, node: Node | null): number | null { return null; }\n' },
+    // 在册豁免 + 源码里确有标记与同一条理由 → 放行
+    {
+      path: 'mobile/src/components/workspace/FilePreviewView.tsx',
+      text: `// check-reuse R4 豁免：${R4_EXEMPTIONS[0].reason} —— 详见理由\nexport const I = () => <ReactMarkdown>{t}</ReactMarkdown>;\n`,
+    },
+  ];
+  const r4BadViolations = checkSources(r4Bad);
+  const r4GoodViolations = checkSources(r4Good);
+  if (r4BadViolations.length !== r4Bad.length) {
+    failures.push(`R4 合成违例应命中 ${r4Bad.length} 条，实际 ${r4BadViolations.length} 条：\n${r4BadViolations.join('\n')}`);
+  }
+  if (r4GoodViolations.length) failures.push(`R4 合成正例不应报错：\n${r4GoodViolations.join('\n')}`);
+
+  // R4 豁免的**自我验证**：在册豁免若源码里找不到「标记 + 同一条理由」的注释，
+  // 必须报「豁免注释缺失」而不是静默放行 —— 否则豁免表本身成了无声后门。
+  const r4ExemptUnmarked = checkSources([
+    {
+      path: 'mobile/src/components/workspace/FilePreviewView.tsx',
+      text: 'export const J = () => <ReactMarkdown>{t}</ReactMarkdown>;\n',
+    },
+  ]);
+  if (r4ExemptUnmarked.length !== 1) {
+    failures.push(`R4 在册豁免缺注释应命中 1 条（豁免不可成无声后门），实际 ${r4ExemptUnmarked.length} 条：\n${r4ExemptUnmarked.join('\n')}`);
+  }
+
   // R3 协议投影样本（需成对文件，单独一组）。
   // 第二条链路（@shared/types ⇄ protocol）的文件也得在场，否则 requireParityPairs 的
   // 「缺文件即失效」会替下面每个用例多报一条，把预期数全带偏。
@@ -741,7 +888,7 @@ function selftest() {
     process.exit(1);
   }
   console.log(
-    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / 正例 ${good.length + parityGood.length + 1} 条无误报）`,
+    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / 正例 ${good.length + parityGood.length + 1 + r4Good.length} 条无误报）`,
   );
 }
 
@@ -766,7 +913,7 @@ if (isMain) {
     // 覆盖面进摘要：只写「已登记 N 条分叉」会讓人以为 R3 管着全部声明。
     const skipped = parityStats.groups.reduce((n, g) => n + g.projOnly.length + g.canonOnly.length, 0);
     console.log(
-      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
+      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
     );
   }
 }
