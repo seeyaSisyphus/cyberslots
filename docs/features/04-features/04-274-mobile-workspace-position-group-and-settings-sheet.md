@@ -138,3 +138,38 @@
 - 新增 `mobile/src/pages/HomePage.positionGroup.test.tsx` 6 项测试全绿（覆盖空闲折叠、running 折叠、dispatching 折叠、赛马在跑折叠、展开收敛与任务结束退场；通过契约 203 可失败性反例自检）；
 - 更新 `mobile/src/pages/HomePage.workspaceGroup.test.tsx` 18 项测试全绿；
 - `npm run typecheck` 全量通过；`npm run scope:check` 0 越界。
+
+---
+
+## 7. 组头左滑入口可达性根治（2026-09-29 收口 · 契约 269）
+
+### ① 用户反馈与问题场景
+
+用户真机使用手机端首页时反馈：**「这个工作区设置，不像归档按钮一样一滑动就有，反复滑动好几次才能出现，好难操作」**（附实拍截图：首页多工作区组 / 项目组交错长列表）。
+
+即同为「左滑露出动作钮」的两段式手势，会话卡的归档钮**一滑即出**，工作区组头的设置钮却要反复试 —— 这是**同一手势心智在两条实现上分叉**，判为**功能设计遗漏**（组头手势只规划了「能滑出来」，漏规划了「拖拽过程可见」与「状态与 DOM 同源」两个维度）。
+
+### ② 根因剖析（三条实现层缺陷，真机链路确定性复现）
+
+以真实构建产物（`mobile/dist`）+ 真实 Chromium 合成触摸事件探针复现（见下「验证」）：
+
+1. **拖拽全程零可见反馈** —— 会话卡 `SessionCard.paint()` 每帧按拖拽进度驱动 hint 层透明度（`hint.style.opacity = p * 0.96`），手指一动归档圆钮就跟着长出来；而组头的 hint 透明度**只由 ref 回调按 `swipeOpen` 置 0/1**，`paint()` 根本没碰它，`swipeOpen` 又只在**松手后**才为真 ⇒ 拖动全程恒为 `opacity: 0`。实测拖到 −104px 全程 hint 透明度 = **0.000**（会话卡同期 0.25 → 0.96）。用户拖到一半「什么都看不见」，没够到 32px 阈值就完全无感，只能反复试。
+2. **错位卡死：行歪在 −104px 却不可见不可点** —— `gesture.current.locked` 在 `touchend` 后**不复位**（只在下次 `touchstart` 重置），而互斥 effect 写成 `if (!swipeOpen && gesture.current.locked !== 'h') settle(0, false)` ⇒ 本行 locked 残留 `'h'` 时整段跳过，永远停在 `translateX(-104)`；露出层由 `swipeOpen`（false）驱动 ⇒ `opacity: 0` + `pointer-events: none`。界面「歪着 104px 却什么都没有、还点不动」，下一次起手基准又从 0 起算 ⇒ 怎么滑都够不到阈值。两条现实触发路径（均无需刁钻手势，修复前各 3/3 确定性复现）：**连续滑两个工作区组头**（滑开 A → 滑 B 抢走 `activeSwipeId` → A 永久错位）；**列表一滚动**（`handleHomeScroll` 无条件清 `activeSwipeId`，露出态行随即掉进同一错位态）。
+3. **长按在拖动途中抢走手势** —— 真人慢滑起手常先按住几十毫秒，500ms 长按计时器会在拖动途中点火，直接弹出设置框并清掉 `activeSwipeId`，手指还按着的那一行停在半途偏移上（实测 1/6 轮命中，表现为关掉设置框后看到一行「歪着」）。
+
+### ③ 关键改动与实现细节（`mobile/src/pages/HomePage.tsx` 的 `PositionGroupHeader`）
+
+1. **拖拽期渐显（与会话卡同款）** —— `paint()` 内新增 `hintRef.current.style.opacity = (p * 0.96).toFixed(3)`，并**移除**原来按 `swipeOpen` 覆写透明度的 ref 回调（那会让拖动全程恒为 0）；露出层可点性仍由 `swipeOpen` 驱动，两者职责分离。
+2. **互斥 effect 改为「按真实位移自愈」** —— 判据从 `gesture.current.locked` 换成读取 track 的**真实** `translateX`（`readTrackX()`）：`if (swipeOpen || draggingRef.current) return; if (Math.abs(readTrackX()) > 1) settle(0, false);`。唯一不弹回的窗口是**手指正按在本行横向拖动**（新增 `draggingRef`），此时弹回等于把行从手指下抽走。
+3. **手势基准恒取真实位移** —— `onTouchStart` 与**横向锁定那一刻**都调 `readTrackX()` 取基准（不再用「`swipeOpen` 为真就当 −104」的推断）；锁定瞬间同时重置速度采样（防把弹回位移算进甩动速度）并清掉在途 transition（拖拽期必须零 transition，否则位移被 280ms 缓动吃掉）。
+4. **`touchend` 状态回写** —— 「原本已展开」分支补 `onSwipeOpenChange?.(true)`：露出层完全由 `swipeOpen` 驱动，而「原本已展开」不等于「状态仍为真」（拖动期间滚动会清位），只写位移不回写状态就会留下不可见不可点的错位态。
+5. **长按让位横滑** —— 位移越过死区（>4px）即取消长按（长按语义是「按住不动」），横向锁定那一刻再补一次 `clearLongPress()` 双保险；`touchend` 在长按已触发时显式 `settle(0, false)` 归零，杜绝半途偏移残留。
+6. **`readTrackX` 兜底** —— `DOMMatrixReadOnly` 缺失的环境（老 WebView / jsdom）退回 `matrix(...)` / `translateX(...)` 文本解析；缺这条兜底时位移恒读成 0，自愈与基准重读会双双静默失效（回归测试也就覆盖不到真路径）。
+7. **`onTouchCancel` 具名化** —— 补 `draggingRef.current = false`，与 `touchend` 同一收尾口径。
+
+### ④ 验证与回归
+
+- **新增回归 4 例**（`mobile/src/pages/HomePage.workspaceGroup.test.tsx` 的「左滑入口可达性」describe）：拖拽中途露出层随位移渐显（一次连续拖拽逐点采样 `-40 → -70 → -100px`，全程不松手）、滑开一行再滑另一行前一行自愈回位、错位态下起手基准取真实位移、停留态可点性与回位后不可点；另补「慢滑不误触长按且不留半途偏移」1 例。**可失败性自检**：把 `HomePage.tsx` 回退到修复前，该 describe 立刻 2 例转红（`拖拽即应有可见反馈（实测 0 → 0 → 0 → 0）`、`A 应自愈回位，实测 translateX(-104px)`），还原即绿 —— 非空转测试。
+- **真机链路探针**（`probes/_mobile-ws-header/`，真实 Chromium + CDP `Input.dispatchTouchEvent` 合成触摸 + 伺服真实构建产物 `mobile/dist`）：缺陷不变量（稳定后「位移未归零但露出层不可见/不可点」）违反数 **9 → 0**；干净复位后**一次滑开 10/10**；阈值口径与归档卡**逐距离一致**（−20/−30px 都不开、−40px 起都开，同为 32px）；拖拽中途 −100px 时 hint 透明度 **0.923**（修复前 0）。
+- `npm run typecheck`（Node + Web + Mobile）全绿；mobile 全量 **173 文件 / 1067 用例**通过；`npm run scope:check` 0 越界。
+- **待用户实测**：手机端刷新首页后，在工作区组头（金色 layers 图标那行）左滑 —— 应当**手指一动就看到「工作区设置」渐显**，滑过约 1/4 屏宽松手即停留可点；滑开一行再滑别的行，前一行应干净弹回而不是「歪着」。
