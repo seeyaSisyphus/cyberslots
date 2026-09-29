@@ -24,15 +24,17 @@
 
 - **工具栏录制钮**：右侧功能组紧邻「页面批注」（`PenLine` 之后）——两者同属「用户为 AI 采集信息」模式，语义同类。
 - **快捷键 `Ctrl+Shift+E`**：写入主进程 `before-input-event` 白名单（view 获焦时渲染层快捷键全失效，主进程白名单是唯一能生效处，成本一行）。
+- **弹出窗工具条录制钮**：独立弹出窗口的 `#btn-record` 与主窗工具栏同构三态（空闲 / 录制中红点 / 停录待复核计数徽标）。录制中点按 = 停录；待复核点按 = 经 `webRecordReview` 回主窗「网页」面板打开复核层（网页保持弹出，不回嵌）。
 - **刻意不占用 `Ctrl+Shift+R`**：仓内实测该键零占用，但它是浏览器「硬刷新」的行业肌肉记忆，且应用内 `webHardReload`（清缓存）正是该键的合法归属（尚未绑键）。用户录制时正在浏览器里操作、会真的去按组合键，抢这个键等于制造误操作。
 
-### 2.2 三态生命周期
+### 2.2 生命周期（录制 + 待复核）
 
 | 态 | 页内控制条 | 说明 |
 |---|---|---|
 | 录制中 | 红点脉冲 + 步数 + `mm:ss` + 暂停/完成/丢弃 | 每步在元素旁闪序号气泡（复用 `flashBadge`） |
 | 已暂停 | 红点转静态灰 | 暂停 ≠ 停止；中途查资料不想被录 |
 | 收尾 | 控制条收起 | 完成 = 保留清单待交付；丢弃 = 清空并回收 |
+| 已停录待交付 | 复核弹层（停录即弹） | 面板不再渲染底部步骤条——录制与复核都不占用 WebContentsView 高度；弹层含清单、意图、粘贴图与交付决策。点「稍后处理」只收起，数据不动；按钮徽标 / `Ctrl+Shift+E` 可重开。 |
 
 **不设 Esc 停止**：用户浏览页面时 Esc 是高频键（关弹窗、退搜索），误停代价高；停止必须是一次明确点击。
 
@@ -42,6 +44,7 @@
 - **录制中**：**红色实心点** + `bg-err/15` 描边。这是**状态**不是 loading，故**不用 `BrandSpinner`**（符合 `AGENTS.md`「纯存在状态」例外：同 `interrupted` 琥珀点、`awaiting` 黄问号）。
 - **刻意不做 1Hz 计时**：为显示一个持续态数字付整段工具栏子树重渲染不值，且挤压 Omnibox；计时放页内条（用户录制时视线落点，加 `mm:ss` 零额外成本），面板钮只做**态变**（零尺寸跳动）。
 - **面板折叠时 rail「网页」钮挂红色脉冲角标** —— 折叠态下这是唯一可见状态指示。**权威指示必须在 chrome 上**：页内条虽由 `closed` shadow root 保护（页面 JS 摸不到内部），但页面仍可 `remove()` 抹掉或伪造该 host 外观，故页内条不可作为唯一真相。
+- **停录待复核态**：工具栏录制钮右上角挂计数徽标；点按 = 重开复核（不是继续录制；需先丢弃才能新录一轮）。
 
 ---
 
@@ -126,13 +129,14 @@ if (on === active && mode === 'annotate') return true;
 
 ## 5. 交付与产物形态
 
-### 5.1 步骤清单（面板底部）
+### 5.1 步骤复核弹层（停录即弹）
 
-照搬批注清单底条形制（`max-h-44` 滚动 + `sticky bottom-0` 页脚）：序号金色方角、缩略图、动作 + 目标（`.text-[12px]`）+ 组件路径/选择器（`text-[10.5px] text-ink-faint`）、AI 步骤标 `AI` 徽标、脱敏步骤显「已脱敏（敏感字段）」。
+**不再使用面板底部常驻步骤条**：底条会永久占用 WebContentsView 的可视高度，而录制期间用户注意力在页面里（页内控制条已给步数 / 计时 / 暂停 / 完成）。复核改由 `WebRecordingReview.tsx` 弹层承载（`absolute inset-0` 覆盖面板，打开时按 airspace 规则隐藏原生 view），只在停录后出现。
 
-- **可删**（行尾 `Trash2`）、**可调序**（上/下移，hover 浮现）。
-- **录制态独占底条**：录制期间不渲染批注清单，避免双底条堆叠与操作语义冲突。
-- 页脚三操作：**丢弃** / **放入输入框** / **发送**。
+- **清单**：序号、缩略图、动作 + 目标、组件路径 / 选择器、AI 步骤标识、脱敏标识；支持删除与上 / 下移（同调主进程权威清单）。
+- **意图与贴图**：textarea 支持 Ctrl+V 图片（走 `attachmentSaveTemp` 落 `userData/pasted`）、缩略图托盘可移除、Ctrl+Enter 发送。
+- **交付决策**：**发送给 Agent** / **放入输入框**（非破坏性追加，不动已有草稿）/ **丢弃** / **稍后处理**（× / Esc 仅收起，不丢数据）；归档会话禁用发送。
+- **重开**：面板录制钮在待复核态显示步骤计数徽标，点按可重开；弹出窗按钮经 `webRecordReview` 回主窗面板打开。
 
 ### 5.2 消息体（单一真源）
 
@@ -167,6 +171,16 @@ Refs: 1 → … > div:nth-of-type(1) > div:nth-of-type(1) > span:nth-of-type(1) 
 **安全**：元素文本、页面标题、URL、表单值全是**攻击者可控**内容，恶意页面可借 DOM 文本向模型投毒——故必须包裹为不可信数据并声明（与批注的 `<browser-annotation>` 同策略）；外部站点整体降级为「见，不要改这些站」语义。
 
 发送路径与批注同源：工程环境 / 外部站点先过 `gateWebSend` 脱敏确认闸（录制会采下站点结构信息）。
+
+### 5.3 发送入口统一贴图（2026-09-27）
+
+内置浏览器所有「发给 Agent」输入面统一走同一套粘贴管线，避免每个入口各写一份落盘 / 预览 / 上限逻辑：
+
+- **渲染层共享件**：`usePasteImages`（图片项识别 → `attachmentSaveTemp` 落盘 → objectURL 预览与卸载回收 → `paths` 只含已落盘可见图）+ `PastedImageTray`（缩略图 + ✕ 移除）。
+- **入口覆盖**：页面批注卡片（注入层 `onPasteImage`，单卡 ≤4 张、单张 ≤6MB、base64 总量 ≤12M 字符；主进程二次校验后落盘并挂 `WebAnnotation.pastedPaths`）、外部窗口批注（`extraAttachmentPaths`，附件序 = 各框裁剪图 → 整窗截图 → 粘贴图）、调试抽屉提示词与 DOM 拾取确认卡（`composePaste` / `pickPaste`）、报错复核层与录制复核层（见 §5.1）。
+- **可见才发送**：粘贴图只有渲染出托盘缩略图后才进 `attachments`，删除缩略图即撤销附件；不做隐式夹带。
+- **报错复核层**：`WebErrorReportReview(sessionId)` 进入时经 `webErrorReport` 取 console / network 错误快照，textarea 支持贴图；确认后调用 `sendWebErrorReport(sessionId, { note, attachments })`，脱敏闸取消返回 false 并保留弹层与草稿，忙碌时备注与附件一起入队。弹出窗错误按钮经 `webErrorReportRequests` 回主窗「网页」面板消费，不在弹出窗内直发。
+- **tochat 去重**：录制复核「放入输入框」的粘贴图只走 `composerAppends` 回填 Composer 附件通道，不写入录制选区的 `attachmentPaths`，避免发送时双写上送。
 
 ---
 
@@ -304,6 +318,8 @@ IPC：`webRecord`（`pause` 三态）/ `webRecordSnapshot` / `webRecordClear` / 
 | **跨导航续接** | ✅ 新文档重挂并回灌后 `count: 8` / `elapsed: 42`（从 7/42 续接，不归零） |
 
 **工程闸门**：`npm run typecheck`（Node + Web 双配置，含 `hooks-guard` 505 文件 / `check-reuse` 879 文件）0 错误；`selectionChips` 既有单测 8 例全绿；新增录制序列化分支的旁证断言（步骤全量注入、脱敏哨兵、AI 标记与外部站点语义、不退回 `<browser-annotation>` 形态）经临时脚本验证通过后移除。
+
+**复核层与贴图回归（2026-09-27）**：定向 5 套件 43 例全绿（`WebErrorReportReview.test.tsx` 2 / `WebDebugDrawer.test.tsx` 31 / `WebBrowserPanel.popupFocus.test.tsx` 5 / `usePasteImages.test.tsx` 3 / `chatStore.webRecordingDelivery.test.ts` 2）；`hooks-guard` 642 文件 / `ui-guard`（原生 title 62 ≤ 基线 62；U2 / U3 均 0）/ `check-reuse` 1211 文件通过。`WebErrorReportReview.test.tsx` 锁定两条：贴图后 note + attachment 同发、脱敏闸取消不关层。
 
 ---
 

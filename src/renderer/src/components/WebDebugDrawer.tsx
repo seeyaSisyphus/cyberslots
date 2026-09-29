@@ -8,7 +8,7 @@
  * 提升采集级别，关闭还原。隐私红线：条目内容只进 agent 消息，不落日志。
  */
 
-import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { Ban, CheckSquare, ChevronDown, ChevronLeft, ChevronRight, Crosshair, MoreHorizontal, RotateCw, Send, Square } from 'lucide-react';
 
@@ -17,15 +17,17 @@ import type { WebDebugCard } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
 import { gateWebSend, scanNetworkSensitive, scanStorageSensitive, scanTextSensitive } from '../store/webSendGateStore';
 import { useT } from '../i18n';
+import { useDrawerMaxHeight } from '../hooks/useDrawerMaxHeight';
 import { useEscClose } from '../hooks/useEscClose';
+import { useMenuAnimation } from '../hooks/useMenuAnimation';
 import { usePasteImages } from '../hooks/usePasteImages';
 import FadeScroll from './FadeScroll';
 import { PastedImageTray } from './PastedImageTray';
 import { Tip } from './Tip';
 import { NET_BUCKETS, isCorsPreflight, matchesNetBuckets, netBucketCounts, netBucketOf, netTypeLabel, type NetBucket } from './webDebugNetFilter';
+import { Select } from './Select';
 
 /** 本地缓冲封顶（与主进程环形缓冲一致）。 */
-import { Select } from './Select';
 const CONSOLE_CAP = 300;
 const NETWORK_CAP = 1000; // 与主进程 NET_LOG_CAP 同口径（正文另有字节预算兜底）
 /** 调试抽屉高度（localStorage 记忆；顶部边条可拖动调整）。 */
@@ -508,11 +510,15 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   const [onlyFailed, setOnlyFailed] = useState(false);
   /** 隐藏 CORS 预检（默认关：预检是真事务，默认藏起来会丢诊断信息）。 */
   const [hidePreflight, setHidePreflight] = useState<boolean>(() => localStorage.getItem(HIDE_PREFLIGHT_KEY) === '1');
-  // 低频开关（仅失败 / 保留日志 / 全选）收进「更多」行内面板 —— 把常驻宽度让给搜索框。
+  // 低频开关（仅失败 / 隐藏 CORS 预检 / 保留日志 / 全选）收进「更多」**浮层**菜单：常驻宽度
+  // 让给搜索框，且不占列表高度（行内布局行会直接从固定高的抽屉里挖走列表可视区）。
   const [moreOpen, setMoreOpen] = useState(false);
+  /** 浮层尺寸：开菜单时按抽屉实时矩形量一次（宽度夹到抽屉内，高度按剩余空间封顶）。 */
+  const [menuBox, setMenuBox] = useState({ width: 224, maxHeight: 200 });
   // 头部行窄态：发送按钮收成图标 + 数字，避免 400px 级右面板把搜索框挤没。
   const [narrow, setNarrow] = useState(false);
   const headRowRef = useRef<HTMLDivElement>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
   const [consoleEntries, setConsoleEntries] = useState<WebConsoleEntry[]>([]);
   const [networkEntries, setNetworkEntries] = useState<WebNetworkEntry[]>([]);
   const [storageEntries, setStorageEntries] = useState<[string, string][] | null>(null);
@@ -552,10 +558,31 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
     return () => ro.disconnect();
   }, []);
 
-  // 「更多」面板 Esc 关闭（面板是抽屉内的布局行，不是浮层：原生网页视图恒在 HTML 之上，
-  // 浮层伸进它的区域会被盖住，见 useAirspaceMenu 的注释）。发送提示词弹窗 / DOM 拾取确认卡
-  // 开着时不接管 Esc —— 否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应。
+  /**
+   * 抽屉高度防溢出：可用高上界 = 面板高 − 固定兄弟行 − 网页区保底（详见 hook 注释，
+   * 含真实 Chromium 探针实测的裁剪量）。上界只由**不随抽屉高度变化的量**推导，
+   * 否则会与 flex-1 网页面形成自我引用的收缩死循环。
+   */
+  const maxAvailH = useDrawerMaxHeight(rootRef);
+  const renderHeight = maxAvailH === null ? drawerHeight : Math.max(0, Math.min(drawerHeight, maxAvailH));
+
+  // 浮层菜单尺寸：开菜单那一刻按抽屉实时矩形量一次（宽度不超出抽屉，高度按剩余空间封顶）。
+  useLayoutEffect(() => {
+    if (!moreOpen) return;
+    const el = rootRef.current;
+    const r = el?.getBoundingClientRect();
+    if (!r) return;
+    setMenuBox({
+      width: Math.max(180, Math.min(240, Math.round(r.width) - 16)),
+      maxHeight: Math.max(120, Math.round(r.height) - 44),
+    });
+  }, [moreOpen]);
+
+  // 「更多」菜单 Esc 关闭。菜单是抽屉内的浮层（不占列表高度）：发送提示词弹窗 / DOM 拾取
+  // 确认卡开着时不接管 Esc —— 否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应。
   useEscClose(moreOpen && !composeOpen && !pickResult, () => setMoreOpen(false));
+  // 浮层进出场（pop-in / pop-out + overlay 淡入淡出），与全应用浮层同一动效口径。
+  const { menuOpen, leaving } = useMenuAnimation(moreOpen);
 
   /** 类型 chip 开关：取反写入并落记忆；清空 = 回到「全部」。 */
   const toggleType = useCallback((b: NetBucket): void => {
@@ -840,7 +867,7 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
   }, [pickResult, pickDraft, pickSending, ownership, sessionId, pickPaste]);
 
   return (
-    <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: drawerHeight }}>
+    <div ref={rootRef} className="relative flex shrink-0 flex-col border-t border-line" style={{ height: renderHeight }}>
       {/* 顶部拖动条：调整抽屉高度（Chrome DevTools drawer 同款交互） */}
       <div
         className="absolute -top-1 left-0 right-0 z-20 h-2 cursor-ns-resize"
@@ -848,7 +875,9 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         onPointerDown={(e) => {
           e.preventDefault();
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
-          drawerDrag.current = { startY: e.clientY, startH: drawerHeight };
+          // 以**渲染高**为基准：被可用高夹紧时抽屉实际就这么高，若拿偏好值当基准，
+          // 手柄拖动会整体偏一段（同「所见即所拖」原则）。
+          drawerDrag.current = { startY: e.clientY, startH: renderHeight };
         }}
         onPointerMove={(e) => {
           const d = drawerDrag.current;
@@ -899,9 +928,12 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
             onClick={() => setMoreOpen((v) => !v)}
           >
             <MoreHorizontal size={13} />
-            {/* 「仅失败」在生效 = 网络列表被静默过滤了，用一点提示告诉用户别去找不存在的行。
-                只在网络 tab 亮：该开关只作用于网络列表，别的 tab 亮着既误导、又无处可关。 */}
-            {tab === 'network' && onlyFailed && <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />}
+            {/* 菜单内有过滤生效（网络列表被静默筛掉）时亮一点提示，免得用户去找不存在的行。
+                只标**藏在菜单里**的开关（仅失败 / 隐藏预检）—— 类型 chip 行常驻可见、自带高亮，
+                不必再用点复述；且这些开关不作用于 console/storage，别的 tab 亮着既误导又无处可关。 */}
+            {tab === 'network' && (onlyFailed || hidePreflight) && (
+              <span className="absolute right-0 top-0 h-1 w-1 rounded-full bg-warn" />
+            )}
           </button>
         </Tip>
         {tab === 'console' && (
@@ -984,45 +1016,64 @@ export default function WebDebugDrawer({ sessionId }: { sessionId: string }): JS
         </FadeScroll>
       )}
 
-      {/* 「更多」面板：低频开关与批量动作，行内展开（抽屉内的布局行而非浮层 —— 原生网页视图
-          恒在 HTML 之上，浮层伸进它的区域会被盖住，见 useAirspaceMenu 注释）。 */}
-      {moreOpen && (
-        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line bg-bg-input/40 px-2 py-1">
-          {tab === 'network' && (
-            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
-              <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
-              {t('dbgOnlyFailed')}
-            </label>
-          )}
-          {tab === 'network' && (
-            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
-              <input
-                type="checkbox"
-                checked={hidePreflight}
-                onChange={(e) => {
-                  localStorage.setItem(HIDE_PREFLIGHT_KEY, e.target.checked ? '1' : '0');
-                  setHidePreflight(e.target.checked);
+      {/* 「更多」浮层菜单：低频开关与批量动作。
+          行内布局行的代价是**直接吃掉列表高度**（抽屉总高固定，多一行 = 少一行数据），
+          而这几个开关一开就长期常驻；改成浮层后列表高度恒定、开菜单不引起任何布局位移。
+          菜单恒定留在抽屉矩形内部，既不越过原生 WebContentsView（airspace 覆盖问题），
+          也不需要盖住网页区的全屏遮罩。 */}
+      {menuOpen && (
+        <>
+          {/* 抽屉内点击关闭（不覆盖网页区：那里的点击归原生 view，菜单在那里本就点不到） */}
+          <div
+            className={`absolute inset-0 z-20 ${leaving ? 'overlay-out' : 'overlay-in'}`}
+            onClick={() => setMoreOpen(false)}
+          />
+          <div
+            className={`absolute right-2 top-8 z-30 flex flex-col overflow-hidden rounded-lg border border-line bg-bg-panel py-1 shadow-xl ${
+              leaving ? 'pop-out pointer-events-none' : 'pop-in'
+            }`}
+            style={{ width: menuBox.width, maxHeight: menuBox.maxHeight }}
+          >
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              {tab === 'network' && (
+                <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+                  <input type="checkbox" checked={onlyFailed} onChange={(e) => setOnlyFailed(e.target.checked)} />
+                  <span className="min-w-0 flex-1 truncate">{t('dbgOnlyFailed')}</span>
+                </label>
+              )}
+              {tab === 'network' && (
+                <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+                  <input
+                    type="checkbox"
+                    checked={hidePreflight}
+                    onChange={(e) => {
+                      localStorage.setItem(HIDE_PREFLIGHT_KEY, e.target.checked ? '1' : '0');
+                      setHidePreflight(e.target.checked);
+                    }}
+                  />
+                  <span className="min-w-0 flex-1 truncate">{t('dbgHidePreflight')}</span>
+                </label>
+              )}
+              <Tip content={t('dbgPreserveHint')} side="left">
+                <label className="flex cursor-pointer items-center gap-2 px-2.5 py-1.5 text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink">
+                  <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
+                  <span className="min-w-0 flex-1 truncate">{t('dbgPreserve')}</span>
+                </label>
+              </Tip>
+              <div className="my-1 border-t border-line/50" />
+              <button
+                className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                onClick={() => {
+                  toggleSelectAll();
+                  setMoreOpen(false);
                 }}
-              />
-              {t('dbgHidePreflight')}
-            </label>
-          )}
-          <Tip content={t('dbgPreserveHint')}>
-            <label className="flex cursor-pointer items-center gap-1 text-[11px] text-ink-soft">
-              <input type="checkbox" checked={preserve} onChange={(e) => togglePreserve(e.target.checked)} />
-              {t('dbgPreserve')}
-            </label>
-          </Tip>
-          <Tip content={t('dbgSelectAll')}>
-            <button
-              className="flex items-center gap-1 rounded-md border border-line px-1.5 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              onClick={toggleSelectAll}
-            >
-              {allFilteredSelected ? <CheckSquare size={11} /> : <Square size={11} />}
-              {t('dbgSelectAll')}
-            </button>
-          </Tip>
-        </div>
+              >
+                {allFilteredSelected ? <CheckSquare size={12} className="shrink-0" /> : <Square size={12} className="shrink-0" />}
+                <span className="min-w-0 flex-1 truncate">{t('dbgSelectAll')}</span>
+              </button>
+            </div>
+          </div>
+        </>
       )}
 
       {/* 拾取等待提示（用户在页面上点选元素期间） */}

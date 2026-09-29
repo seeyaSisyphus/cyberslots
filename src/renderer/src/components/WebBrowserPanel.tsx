@@ -26,6 +26,7 @@ import type { WebBookmark, WebChromeHistoryEntry, WebUrlPoolEntry, WebViewportPr
 import WebDebugDrawer from './WebDebugDrawer';
 import WebDownloadDrawer from './WebDownloadDrawer';
 import WebPasswordSaveDialog from './WebPasswordSaveDialog';
+import WebErrorReportReview from './WebErrorReportReview';
 import WebRecordingReview from './WebRecordingReview';
 import { useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
@@ -96,7 +97,6 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const removeWebAnnotation = useChatStore((s) => s.removeWebAnnotation);
   const updateWebAnnotation = useChatStore((s) => s.updateWebAnnotation);
   const sendWebAnnotations = useChatStore((s) => s.sendWebAnnotations);
-  const sendWebErrorReport = useChatStore((s) => s.sendWebErrorReport);
   const dockFocus = useChatStore((s) => s.dockFocus);
   const toggleDockFocus = useChatStore((s) => s.toggleDockFocus);
   // 布局同步通道的唤起源之一：侧栏收展是 300ms 纯位移动画（ResizeObserver 接不住），
@@ -111,6 +111,9 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const consumeWebDebugDrawerRequest = useChatStore((s) => s.consumeWebDebugDrawerRequest);
   const downloadDrawerRequest = useChatStore((s) => s.webDownloadDrawerRequests[sessionId]);
   const consumeWebDownloadDrawerRequest = useChatStore((s) => s.consumeWebDownloadDrawerRequest);
+  // 弹出窗「一键反馈报错」：主窗面板未挂载时由 store 先登记，挂载后消费并弹复核层。
+  const errorReportRequest = useChatStore((s) => s.webErrorReportRequests[sessionId]);
+  const consumeWebErrorReportRequest = useChatStore((s) => s.consumeWebErrorReportRequest);
   // airspace：任何 HTML overlay 打开时 view 必须隐藏（附录 E/P1：WCV 恒在 HTML 之上）。
   // 注意：dashboardOpen 不算 overlay——它是主视图兜底标记（selectSession 不清，
   // 有 activeSessionId 时仪表盘根本不渲染），计入会导致 view 永远隐藏。
@@ -137,6 +140,8 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
   const [chromeHistory, setChromeHistory] = useState<WebChromeHistoryEntry[]>([]);
   const [bookmarks, setBookmarks] = useState<WebBookmark[]>([]);
   const [menuOpen, setMenuOpen] = useState(false);
+  // 一键反馈报错：复核层内补说明 + 粘贴图，确认后才发送。
+  const [errorReviewOpen, setErrorReviewOpen] = useState(false);
   const { menuOpen: menuShown, leaving: menuLeaving } = useMenuAnimation(menuOpen);
   useEscClose(menuOpen, () => setMenuOpen(false));
   const moreBtnRef = useRef<HTMLButtonElement>(null);
@@ -251,7 +256,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     };
   }, [pool, chromeHistory, sessionId]);
 
-  const hidden = overlayOpen || reviewVisible || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuShown || dockMenusOpen;
+  const hidden = overlayOpen || reviewVisible || errorReviewOpen || sendGateOpen || extAnnotateOpen || passwordAskOpen || acceptCompareOpen || raceOverlay || blocking || (addrFocused && groupedPool.total.length > 0) || menuShown || dockMenusOpen;
 
   // ---------- 布局同步通道 ----------
   useEffect(() => {
@@ -324,6 +329,8 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
       setTimeout(() => findRef.current?.focus(), 0);
     } else if (webShortcut.key === 'record-review') {
       setReviewOpen(true);
+    } else if (webShortcut.key === 'weberrorreport') {
+      setErrorReviewOpen(true);
     }
   }, [webShortcut, sessionId]);
 
@@ -340,6 +347,13 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
     consumeWebDownloadDrawerRequest(sessionId);
     setDownloadOpen(true);
   }, [downloadDrawerRequest, sessionId, consumeWebDownloadDrawerRequest]);
+
+  // 弹出窗「一键反馈报错」：消费请求后弹复核层（不直接发送，留给用户补说明/贴图）。
+  useEffect(() => {
+    if (errorReportRequest === undefined) return;
+    consumeWebErrorReportRequest(sessionId);
+    setErrorReviewOpen(true);
+  }, [errorReportRequest, sessionId, consumeWebErrorReportRequest]);
 
   // 在途下载但本地清单为空（面板挂载晚于 started 事件）→ 拉一次快照，工具条进度条才有数据源。
   const downloadActive = view?.downloadActive ?? 0;
@@ -724,7 +738,7 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             <button
               className={`rounded-lg p-1.5 transition-all active:scale-95 disabled:opacity-30 ${errTotal > 0 ? 'text-err hover:bg-bg/60' : 'text-ink-soft hover:bg-bg/60 hover:text-ink'}`}
               disabled={!hasView || errTotal === 0}
-              onClick={() => void sendWebErrorReport(sessionId)}
+              onClick={() => setErrorReviewOpen(true)}
             >
               <TriangleAlert size={13} />
             </button>
@@ -1217,6 +1231,11 @@ export default function WebBrowserPanel({ sessionId, meta, width }: { sessionId:
             </button>
           </div>
         </div>
+      )}
+
+      {/* 一键反馈报错复核层：补说明 + 粘贴图片 + 确认发送 */}
+      {errorReviewOpen && (
+        <WebErrorReportReview sessionId={sessionId} onClose={() => setErrorReviewOpen(false)} />
       )}
 
       {/* 录制复核弹层：步骤清单 + 意图输入 + 粘贴图片 + 交付决策（停录即弹） */}

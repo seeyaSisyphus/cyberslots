@@ -104,7 +104,9 @@ async function emitNetwork(entries: WebNetworkEntry[]): Promise<void> {
 
 beforeEach(() => {
   emitEvent = null;
-  localStorage.removeItem('cs.webDebugTypes'); // 类型多选记忆：用例之间必须清零
+  // 落 localStorage 的记忆键（类型多选 / 隐藏预检）：用例之间必须清零，否则互相污染
+  localStorage.removeItem('cs.webDebugTypes');
+  localStorage.removeItem('cs.webDebugHidePreflight');
   mockSnapshot.mockClear();
   mockWatch.mockClear();
   mockClear.mockClear();
@@ -335,6 +337,24 @@ function dotOnMoreButton(): boolean {
   return !!moreButton()?.querySelector('span.bg-warn');
 }
 
+/**
+ * 抽屉根内**正常流**里的直接子元素（= 真正占列表高度的行）。
+ * 浮层 / 覆盖层（absolute）不计入 —— 「更多」菜单必须一个都不占，
+ * 否则抽屉总高固定、等于从列表可视区里挖掉若干行。
+ */
+function inFlowRows(host: HTMLElement): Element[] {
+  const root = host.querySelector('div.relative.flex.shrink-0.flex-col');
+  if (!root) return [];
+  return Array.from(root.children).filter((c) => !c.className.includes('absolute'));
+}
+
+/** 等「更多」菜单播完离场动画（pop-out 160ms 后才卸载）。 */
+async function waitMenuGone(): Promise<void> {
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 300));
+  });
+}
+
 describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => {
   const entries = (): WebNetworkEntry[] => [
     net({ id: 'n1', url: 'http://localhost:4511/api/orders', type: 'XHR' }),
@@ -455,7 +475,7 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     }
   });
 
-  it('Esc 关闭「更多」面板；弹窗开着时不抢 Esc', async () => {
+  it('Esc 关闭「更多」菜单；弹窗开着时不抢 Esc', async () => {
     const { host } = await mountNetwork(entries());
     await act(async () => {
       moreButton()?.click();
@@ -464,9 +484,10 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
+    await waitMenuGone(); // 菜单走 pop-out 离场动画，播完才卸载
     expect(host.textContent).not.toContain(translate('dbgPreserve'));
 
-    // 弹窗（发送提示词）开着时 Esc 不该关掉底下那层面板
+    // 弹窗（发送提示词）开着时 Esc 不该关掉底下那层菜单
     await act(async () => {
       moreButton()?.click();
     });
@@ -478,7 +499,61 @@ describe('WebDebugDrawer 网络类型筛选（Chrome 同款 chip 行）', () => 
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
     });
-    expect(host.textContent).toContain(translate('dbgPreserve')); // 面板仍在
+    expect(host.textContent).toContain(translate('dbgPreserve')); // 菜单仍在
+  });
+
+  it('「更多」菜单不占任何列表高度（浮层而非布局行 —— 列表滚不到底的根因）', async () => {
+    const { host } = await mountNetwork(entries());
+    const before = inFlowRows(host);
+    const listBefore = before.at(-1); // 内容区（抽屉内唯一滚动容器）是最后一个正常流子元素
+    expect(listBefore?.className).toContain('overflow-y-auto');
+
+    await act(async () => {
+      moreButton()?.click();
+    });
+    // 菜单开着：菜单项可见，但正常流子元素数量与顺序完全不变（列表高度零损失）
+    expect(host.textContent).toContain(translate('dbgHidePreflight'));
+    const during = inFlowRows(host);
+    expect(during).toHaveLength(before.length);
+    expect(during.at(-1)).toBe(listBefore);
+    // 菜单本体必须是 absolute（覆盖在列表之上，不参与布局）
+    const menu = [...host.querySelectorAll('div')].find((d) => d.className.includes('absolute') && d.className.includes('z-30'));
+    expect(menu).toBeDefined();
+    expect(menu?.className).toContain('absolute');
+  });
+
+  it('点抽屉空白处关闭菜单（菜单留在抽屉矩形内，不伸进网页区）', async () => {
+    const { host } = await mountNetwork(entries());
+    await act(async () => {
+      moreButton()?.click();
+    });
+    const backdrop = [...host.querySelectorAll('div')].find((d) => d.className.includes('absolute') && d.className.includes('inset-0') && d.className.includes('z-20'));
+    expect(backdrop).toBeDefined();
+    await act(async () => {
+      backdrop?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    await waitMenuGone();
+    expect(host.textContent).not.toContain(translate('dbgPreserve'));
+  });
+
+  it('黄点覆盖菜单内全部生效过滤（仅失败 / 隐藏预检 / 类型多选），非网络 tab 熄灭', async () => {
+    const { host } = await mountNetwork([
+      ...entries(),
+      net({ id: 'nf', url: 'http://localhost:4511/api/boom', type: 'XHR', status: 500 }),
+      net({ id: 'p1', method: 'OPTIONS', url: 'https://api.other.test/cors', type: 'Preflight', status: 204 }),
+    ]);
+    await act(async () => {
+      moreButton()?.click();
+    });
+    await act(async () => {
+      checkboxByLabel(translate('dbgHidePreflight'))?.click();
+    });
+    expect(dotOnMoreButton()).toBe(true); // 仅隐藏预检也亮（旧实现只看 仅失败）
+    const consoleTab = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === translate('dbgConsole'));
+    await act(async () => {
+      consoleTab?.click();
+    });
+    expect(dotOnMoreButton()).toBe(false);
   });
 });
 

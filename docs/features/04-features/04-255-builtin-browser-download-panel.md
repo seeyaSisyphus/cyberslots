@@ -65,7 +65,11 @@
 
 ### 5. 底部下载抽屉（`src/renderer/src/components/WebDownloadDrawer.tsx`）
 
-**布局行，不是浮层**：页面是原生 `WebContentsView`，恒压 HTML 之上（airspace）—— 浮层气泡要先把网页藏起来（`webSetBounds(null)`）才看得见，而下载恰恰要求「边下边看」。抽屉插在占位 div 之下（同 `WebDebugDrawer`），靠占位收缩 + ResizeObserver 重报 bounds 让位；与调试抽屉叠放时**下载在上**（更轻更常用）。高度默认 240 / 最小 180 / 最大 600，可拖顶边调整，`localStorage: cs.webDownloadDrawerHeight`。
+**布局行，不是浮层**：页面是原生 `WebContentsView`，恒压 HTML 之上（airspace）—— 浮层气泡要先把网页藏起来（`webSetBounds(null)`）才看得见，而下载恰恰要求「边下边看」。抽屉插在占位 div 之下（同 `WebDebugDrawer`），靠占位收缩 + ResizeObserver 重报 bounds 让位；与调试抽屉叠放时**下载在上**（更轻更常用）。
+
+高度：偏好值默认 240 / 最小 180 / 最大 600（可拖顶边调整，`localStorage: cs.webDownloadDrawerHeight`），**渲染高再经 `useDrawerMaxHeight` 夹紧**为「面板高 − 固定兄弟行 − 网页区保底 `DRAWER_MIN_PAGE_H = 120`」的上界，且拖动基准取渲染高（被夹紧时 = 实际高度，手柄不偏）。头部两个图标按钮（清空 / 收起）走 `IconButton`（`bare` 档，与全应用控件收口一致）。
+
+> **2026-09-23 后续演进（本对话范围）**：抽屉高度上界夹紧与 `IconButton` 迁移由后续对话补入。根因是抽屉高是 localStorage 偏好而面板外层有 `overflow-clip`：flex 先压 flex-1 的网页区（可压到 0），仍放不下的部分被**裁掉** —— 抽屉根被切、内部 `overflow-y-auto` 却仍按自身高度滚动，落在可视区外的列表永远滚不出来（真实 Chromium 探针：面板 420 高时被裁 312px、688 高时被裁 44px）。收敛为 `src/renderer/src/hooks/useDrawerMaxHeight.ts`，**与调试抽屉共用同一份数学**（禁止各写一份）。
 
 行状态五态：
 
@@ -97,7 +101,7 @@
 
 1. **不做独立下载页**（`chrome://downloads` 等价物）：内置浏览器没有内部页协议机制，且项目对「浏览器自身资产」已定调 ROI 极低（书签管理器砍过一轮）；
 2. **不做浮层气泡**：任何 HTML 浮层都要先隐藏网页 —— 点开网页就消失，边下边看直接废掉；
-3. **不加侧栏第四态**：`RailButton` 已有 loading 星轨 / 存活底点 / 录制红点且契约写明互斥压制，下载态只在工具条徽标 + 抽屉里表达；
+3. **不加侧栏第四态**：`RailButton` 已有 loading 星轨 / 折叠态图标高亮（2026-09-27 改版，替代原 Mac Dock 存活底点）/ 录制红点，且星轨与红点现与高亮并存叠加，下载态只在工具条徽标 + 抽屉里表达；
 4. **不加保存位置设置**（目录固定 `Downloads/CyberSlots`）：本期不做 `downloadBehavior: auto|ask` 与 `downloadDir`，避免 `WebBrowserSettings` 变更连带手机端设置投影（`settingsProjection` / `rpcHandler`）的对称改造 —— 留作后续；
 5. **不做 playwright 侧下载观测**：`builtinCdpBridge` 仍把 `Browser.setDownloadBehavior` 当空 ack，也不发 `Browser.downloadWillBegin / downloadProgress`，因此 agent 用 `expect_download()` 观测内置浏览器下载仍会超时（文件照常经 `will-download` 落盘）。属独立一条，留作后续。
 

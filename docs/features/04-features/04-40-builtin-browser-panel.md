@@ -14,9 +14,10 @@
   - 确认发送时截图落盘为临时附件，HTML + computed styles + 用户意图组装 prompt，走现有 `sendPromptTo` 管线。
 - **实现**：`src/main/webbrowser/WebBrowserService.ts`、`annotationLayer.ts`、`src/renderer/src/components/WebBrowserPanel.tsx`、`WebDebugDrawer.tsx`、`src/shared/webBrowser.ts`。
 - **页面操作录制（2026-09-16 新增）**：在批注之外补齐「时序流程」表达通道——用户在真实页面里照常操作一遍，系统把演示沉淀为**结构化步骤序列**（动作 + 可重定位选择器 + 组件/源码路径 + 元素截图）交给 AI，解决批注「一条批注 = 一个元素 + 一句指令」表达不了「先点 A、填 B、切到 C 页才复现」的问题。与批注**复用同一注入层**（isolated world + binding + 跨导航存活）但**行为相反**：批注靠拦截页面交互工作，录制必须零干扰；人机区分只能在主进程按**单条 CDP 命令**打标（页面侧 `isTrusted` 实测恒为 `true`）；敏感字段值在**采集时刻**即脱敏（密码/卡号/验证码明文不入产物）。**2026-09-17 加固**（收口时序 · 清单 SSOT · 裁图按 tab 分账 · send/tochat 双入口同闸 · 同组单 tab 在录互斥）。**2026-09-18 加固**（录制载荷瘦身与 selector 定位精度：模型口径 / 回放口径分离 · `Site:` 行折叠 · `Refs:` 压缩 · 深页兜底全链根因修复 · role/可访问名入产物 · 每步补站点 URL，实测外站 2 步消息 1382 → 420 字符）。详见独立模块文档 [04-219-page-action-recording.md](04-219-page-action-recording.md) §8 与 §9。
-- **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
+- **发送入口统一贴图与报错复核层（2026-09-27）**：页面批注卡片 / 外部窗口批注 / 调试抽屉提示词 / DOM 拾取确认卡 / 报错复核层全部支持 Ctrl+V 贴图（渲染层统一 `usePasteImages` + `PastedImageTray`；注入层批注卡片走同口径 `onPasteImage`；可见缩略图才发送）；「反馈报错给 Agent」由一键直发升级为复核层（报错摘要 + 补充说明 + 贴图 + 确认发送），弹出窗错误按钮经 `webErrorReportRequests` 回主窗面板复核；录制停录后的步骤清单/意图/贴图统一由 `WebRecordingReview` 复核弹层承载，不再占面板底部高度。详见下文同名小节与 [04-219-page-action-recording.md](04-219-page-action-recording.md) §5.1 / §5.3。
+- **聊天正文链接接入与本地文件打开（2026-09-15）**：聊天正文的本地文件 Alt+点击仅工作区内开本面板（2026-09-17 起仅内置浏览器可渲染类型 —— html/htm/xhtml/svg/xml/图片 —— 消耗该修饰键，md 等纯文本回落预览、PDF 交系统浏览器）；网页 Alt+点击开本面板、Ctrl 交系统浏览器、普通点击按 browser.urlOpenPreference（internal/external/ask）。详见 [04-03-conversation.md](04-03-conversation.md) / [04-41-desktop-shell-chat-ux.md](04-41-desktop-shell-chat-ux.md)。
 - **全量权限自绘确认闸与本对话记忆（2026-09-17 新增）**：网页权限在 ask 模式下彻底废除系统原生 MessageBox；全面收拢至自绘确认闸（主窗口 React WebPermissionDialog + 弹出窗 popup.html TS 模态），支持 openExternal / 地理位置 / 通知 / 麦克风与摄像头 / 指针锁定 / 全屏 / 未知权限兜底；SSO 客窗权限自动路由所属会话窗口；提供「允许 / 本对话一律允许 / 拒绝 / 本对话一律拒绝」四键交互，纯内存按「本对话 × 权限类型」记忆。详见独立模块文档 [04-224-builtin-browser-unified-permission-dialog.md](04-224-builtin-browser-unified-permission-dialog.md)。
-- **侧栏导航三态觉醒指示体系与动态感知气泡（2026-09-17 新增）**：右侧栏 Globe 按钮折叠态三态指示 —— 加载中挂 PlanetOrbit 天体引力公转星轨动效、后台存活闲置展示 Mac Dock 同款 4px 居中圆点底点、录制中红点高敏脉冲互斥；悬浮 Tip 升级为结构化卡片（展示加载状态/独立窗口/标签页数 + 活动页标题/URL）。
+- **侧栏导航折叠态图标高亮与动态感知气泡（2026-09-17 新增，2026-09-27 改版）**：右侧栏 Globe 按钮折叠态指示 —— 加载中挂 PlanetOrbit 天体引力公转星轨动效；**只要组内有任一页签已真正载入网页（`hasLoadedWebPage`，空白新页 `''` / `about:blank` 不算）且面板折叠，图标即高亮为 accent 色（`glow`，无背景色 —— 背景色专属「面板展开且当前 tab 就是它」的 `active`）**；录制中红点高敏脉冲；三者**并存叠加、不再互斥压制**。悬浮 Tip 升级为结构化卡片（展示加载状态/独立窗口/标签页数 + 活动页标题/URL，无已载页面时回退纯名称）。详见 [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md)。
 
 > [← 返回总览](../index.md)
 
@@ -181,16 +182,20 @@
   - **像素探针**：`scripts/probe-popup-focus-ui.mjs`（10/10 PASS）在真实编译产物 CSS 下确认暗亮两套主题图标与文字墨迹中心残差 ≤ 0.60px（满足 ≤1px 契约），按钮无换行无溢出。
 
 
-## 本对话新增 / 完善的内置浏览器能力（侧栏导航三态觉醒指示体系与动态感知气泡 · 网页加载引力星轨 · Mac Dock 存活底点，2026-09-18，详见独立模块文档 [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md)）
+## 本对话新增 / 完善的内置浏览器能力（侧栏导航折叠态图标高亮与感知气泡 · 网页加载引力星轨 · 折叠态图标高亮（2026-09-27 改版，替代原 Mac Dock 存活底点），2026-09-18 立 / 2026-09-27 改版，详见独立模块文档 [04-252-builtin-browser-rail-state-orbit-and-dock-dot.md](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md)）
 
-用户在使用内置浏览器协同开发时反馈体验痛点：当右侧面板折叠收起时，除了高敏的录制状态在侧栏图标挂红色角标外，用户对内置浏览器的后台运行状态完全处于黑盒盲区 —— 不知道网页是否仍在加载中、后台是否有存活且打开的页面、更不知道当前驻留在哪个网页上。经研判，该问题属于**折叠态下工具运行感知与背景存活指示的功能设计遗漏收口**。全面实施「**侧栏导航按钮三态觉醒指示体系与结构化感知气泡**」：
+用户在使用内置浏览器协同开发时反馈体验痛点：当右侧面板折叠收起时，除了高敏的录制状态在侧栏图标挂红色角标外，用户对内置浏览器的后台运行状态完全处于黑盒盲区 —— 不知道网页是否仍在加载中、后台是否有存活且打开的页面、更不知道当前驻留在哪个网页上。经研判，该问题属于**折叠态下工具运行感知与背景存活指示的功能设计遗漏收口**。全面实施「**侧栏导航按钮折叠态觉醒指示与结构化感知气泡**」：
+
+> **2026-09-27 改版（本对话）**：初版折叠态主信号是 4px 中性「Mac Dock 存活底点」（`bg-ink-faint`），真机使用反馈**太不明显**，且被加载 / 录制信号互斥压制；现已**废除底点**，折叠态改为**图标高亮（无背景色）**并与星轨 / 录制红点**并存叠加**。判定源收口为导出纯函数 `hasLoadedWebPage`（组内任一页签已真正载入网页即为真，含冻结的后台 / agent tab；空白新页不算；与页面进行状态无关）。详见 [04-252](04-252-builtin-browser-rail-state-orbit-and-dock-dot.md)。
 
 - **动态任务态：天体引力公转星轨动效（`PlanetOrbit`）**：
   - 当内置浏览器处于网页加载态（`webView.status === 'loading'`）时，右侧栏的 Globe 地球导航按钮（`RailButton`）挂载天体引力公转星轨组件 `PlanetOrbit`（公转半径 12.5px，携带三颗错峰脉冲星芒公转绕转），与赛马电路星轨同构，赋予后台在途网页加载极富科技感与品牌辨识度的动态视觉反馈。
-- **静态存活态：Mac Dock 极简存活底点指示（`bg-ink-faint`）**：
-  - 当后台存在已打开的标签页（`webView.tabs.length > 0 || webView.url`）且当前闲置非加载、右侧面板处于折叠未展开状态时（`webAlive && !panelOpen`），`RailButton` 底部正中呈现一颗 4px 直径的居中低对比度圆点（`h-1 w-1 rounded-full bg-ink-faint`），沿袭 Mac Dock 存活底点经典心智，明确告知用户当前会话后台已有浏览器实例在驻留保活，消除“误以为后台没开”的重复点击焦虑；展开面板时底点自然隐退。
+- **折叠态图标高亮（`glow`，2026-09-27 改版，替代原 Mac Dock 存活底点）**：
+  - **判定**：`hasLoadedWebPage(webView)`（`ChatView.tsx` 导出纯函数）为真 —— 组内**任一页签**（含冻结的后台 / agent tab）的 url 是真实页面（空白新页 `''` / `about:blank` 不算），`state.url` 兜底；**不管页面进行状态**（`loading` / `ready` / `error` / `crashed` / `unresponsive` 一律算）。
+  - **外观**：面板折叠时（`glow={webLoaded && !panelOpen}`）`RailButton` 只把图标点亮为 accent 色（`text-accent`），**绝不加背景色** —— 背景色（`bg-accent-soft`）保留给「面板已展开且当前 tab 就是内置浏览器」的 `active` 态，点开面板视觉连续（同一颗金色图标只多一块底）。
+  - **原底点处置**：Mac Dock 4px 底点（`h-1 w-1 rounded-full bg-ink-faint`）与 `alive` 属性**已整体废除**（对比度太低、且被 orbit / badge 互斥压制），改由图标高亮承担折叠态主信号。
 - **录制高敏报警态：红色脉冲角标最高优先级（`badge='record'`）**：
-  - 当页面录制处于活跃状态时（`webRecording === true`），右上角红色脉冲圆点（`bg-err animate-pulse`）拥有最高视觉优先级，互斥压制底点指示，确保敏感审计信号在任何情况下均绝对权威可见。
+  - 当页面录制处于活跃状态时（`webRecording === true`），右上角红色脉冲圆点（`bg-err animate-pulse`）在 chrome 上权威可见；**2026-09-27 改版后与折叠态图标高亮并存叠加**（不再互斥压制底点），确保敏感审计信号在任何情况下均绝对权威可见。
 - **结构化状态感知悬浮气泡（`webRailTip`）**：
   - 侧栏按钮悬停 Tip 彻底脱离单一静态名词「内置浏览器」，重塑为结构化信息卡片：
     - 首行标题栏展示「内置浏览器」，紧随其后依状态动态展示微徽标：加载中展示高亮金色「· 正在加载…」（`railWebLoading`）、独立窗口展示「· 独立窗口运行中」（`railWebPopped`）、多标签页展示小号灰字「({n} 个标签页)」（`railWebTabsCount`）；
@@ -257,14 +262,14 @@ SGVsbG8gd29ybGQ…
 
 用户问：「network 面板怎么设计一个子类别筛选呢？空间有限，怎么设计」——「子类别」指的是 Chrome Network 顶部那排类型筛选（All / Fetch-XHR / Doc / CSS / JS / Font / Img / Media / WS / Other）。**空间账是这次设计的出发点**：
 
-- **横向是唯一稀缺轴，纵向不稀缺**（抽屉高度可拖 180–600px）：头部行原先除搜索框外**全部 `shrink-0`**（3 个 tab 胶囊 + 清除 + 全选 + 保留日志 + 类型下拉 + 仅失败 + DOM 拾取 + 发送 ≈ **590px**），而右侧面板通常只有 380–560px —— 也就是说**搜索框早就被挤到接近 0**。在这一行里再加一级筛选，只会把搜索彻底挤没。
-- **收口**：低频控件（**仅失败 / 保留日志 / 全选**）收进头部行新增的「⋯」**行内面板**；类型筛选升格为**独占第二行的 chip 行**（Chrome 经典形态）。头部常驻宽度减到 ≈330px，搜索框拿回宽度；窄面板（<460px）下发送按钮自动收成「图标 + 数字」，再让出 ≈50px。
+- **横向是唯一的「宽度」稀缺轴**（抽屉高度可拖 180–600px）：头部行原先除搜索框外**全部 `shrink-0`**（3 个 tab 胶囊 + 清除 + 全选 + 保留日志 + 类型下拉 + 仅失败 + DOM 拾取 + 发送 ≈ **590px**），而右侧面板通常只有 380–560px —— 也就是说**搜索框早就被挤到接近 0**。在这一行里再加一级筛选，只会把搜索彻底挤没。**注：当时的「纵向不稀缺」判断后来被证伪** —— 抽屉高度是固定偏好，见下方「抽屉高度防溢出」条。
+- **收口**：低频控件（**仅失败 / 保留日志 / 全选**，后又加入**隐藏 CORS 预检**）收进头部行新增的「⋯」菜单（当时是行内面板，2026-09-23 改为**抽屉内浮层菜单**，见下条）；类型筛选升格为**独占第二行的 chip 行**（Chrome 经典形态）。头部常驻宽度减到 ≈330px，搜索框拿回宽度；窄面板（<460px）下发送按钮自动收成「图标 + 数字」，再让出 ≈50px。
 - **类型 chip 行**：`全部` + 10 个类型，与 Chrome 同序（Fetch/XHR、Doc、CSS、JS、Font、Img、Media、WS、Other），外加本工程**自有桶 SSE**；**不做 Wasm**（CDP 的 ResourceType 里没有 Wasm，要靠 mime 嗅探，成本与收益不成比例），Manifest / TextTrack / Ping 等冷门类型统一归 `other`。**多选 = 同维度 OR；空集 = 不筛** —— 选空而非"默认全选"是为了让**新出现的类型自动可见**，不被历史勾选静默挡在门外。每个 chip 右侧灰字是该类型条数，**按未筛选的全量算**（与 tab 上的失败角标同口径，否则一筛数字全变 0，读不出列表构成）。选择落 `cs.webDebugTypes` 记忆。
-- **为什么「更多」是行内布局行而不是浮层**：原生 WebContentsView 恒在 HTML 之上（airspace），浮层伸进网页区域会被盖住（`useAirspaceMenu` 就是给必须伸进去的菜单用的）。抽屉里的浮层都压在网页上 —— 所以「更多」做成抽屉内的布局行，与「底部下载抽屉：布局行而非浮层」同一口径。Esc 关闭，但**发送提示词弹窗 / DOM 拾取确认卡开着时不接管 Esc**（否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应）；「仅失败」生效时在 ⋯ 右上角点一颗黄点，**且只在网络 tab 亮** —— 该开关只作用于网络列表，在别的 tab 亮着既误导又无处可关（对抗评审指出后收口）。
+- **「更多」是抽屉内浮层菜单（2026-09-23 定型，取代此前的行内布局行）**：抽屉总高由偏好固定（180–600px），**行内面板多一行就是从列表可视区里挖走一行**，而这几个开关一开就长期常驻，等于长期占着列表高度。改为浮层后开菜单不引起任何布局位移。**浮层不越抽屉矩形**（菜单紧贴头部行下方、右缘对齐）—— 既不伸进原生 WebContentsView 区（airspace），也就不需要 `useAirspaceMenu` 那套「打开时藏网页」；关掉时间时**不覆盖网页区**（那里的点击归原生 view，菜单在那里本就点不到）。点击抽屉内空白处 / Esc / 再点 ⋯ 关闭。Esc 在**发送提示词弹窗 / DOM 拾取确认卡开着时不接管**（否则 Esc 会关掉弹窗底下那一层、而弹窗本身毫无反应）。菜单内「仅失败 / 隐藏 CORS 预检」生效时在 ⋯ 右上角点一颗黄点，**且只在网络 tab 亮** —— 这些开关只作用于网络列表，在别的 tab 亮着既误导又无处可关（对抗评审指出后收口）；类型 chip 行常驻可见、自带高亮，不用黄点复述。
 - **溢出横滚 + 两端渐隐**：复用 `FadeScroll axis="x"`（`useEdgeFade`；非 mask-image —— mask 会丢小字号 ClearType）。顺带把 `useEdgeFade` 的 `ResizeObserver` 缺失守卫补上（`Tip` / `HtmlPreviewZoom` 早有此守卫，这里漏了，jsdom 下会直接崩）。
 - **纯模块 `src/renderer/src/components/webDebugNetFilter.ts`**：`NET_BUCKETS` / `netBucketOf` / `matchesNetBuckets` / `netBucketCounts`。顺带修掉旧兜底的一个漏：`(^|\/)css([?]|$)` 只认 `/css?family=` 这类 CSS API 路径，`.css` 文件反而漏成 `other`，现补 `\.css([?#]|$)`，并把 `.js` 那条也补上 `#`（两条口径对齐，避免后人抄错）。
-- **采集侧一行未动**：CDP 的 `type` 本来就全量推给渲染层，本次是纯渲染层改造。
-- **验证**：`webDebugNetFilter.test.ts` 8 例 + `WebDebugDrawer.test.tsx` 新增 10 例（计数不受筛选影响 / 多选 OR 与「全部」清空 / localStorage 记忆恢复与脏数据回落 / 「更多」面板里仅失败生效 / 黄点随 tab 熄灭 / 清空同时清记忆 / 窄行发送按钮收成图标+数字 / Esc 关闭且弹窗开着时不抢 Esc），连同既有 12 例共 30 例绿；`npm run typecheck:web`（含 `hooks-guard` / `check-reuse`）零错误。
+- **抽屉高度防溢出（`useDrawerMaxHeight.ts`，2026-09-23 实测定位「网络数据超出屏幕、滚动也滚不到最底」的根因）**：抽屉高度是 localStorage 偏好（上限 600），而它插在网页面板底部、又在 `DockReveal` 的 `overflow-clip` 内。flex 先压 flex-1 的网页区（**可压到 0**），仍放不下的部分被外层**裁掉** —— 抽屉根被切，内部 `overflow-y-auto` 却仍按抽屉自身高度滚动，落在可视区之外的那段列表**永远滚不出来**（缺陷量 = 面板头部 + 抽屉高 − 面板高，与面板高强相关）。收敛：按「面板高 − 固定兄弟行 − 网页区保底 `DRAWER_MIN_PAGE_H = 120`」夹紧渲染高度。**上界只由不随抽屉高度变化的量推导** —— 若把 flex-1 网页的实际高度当输入，会与抽屉形成自我引用的收缩死循环。与底部下载抽屉**共用同一份数学**（`src/renderer/src/hooks/useDrawerMaxHeight.ts`，禁止各写一份）；拖动基准取渲染高（被夹紧时 = 实际高度，手柄不偏）。
+- **验证**：`webDebugNetFilter.test.ts` 12 例 + `WebDebugDrawer.test.tsx` 31 例（含「菜单不占任何列表高度（浮层而非布局行）」「点抽屉空白处关闭」「黄点覆盖菜单内全部生效过滤」等新增用例，并显式清理 `cs.webDebugTypes` / `cs.webDebugHidePreflight` 两个 localStorage 记忆键防用例间污染）+ `useDrawerMaxHeight.test.ts` 5 例；真实 Chromium 探针 `scripts/_dbgdrawer-probe.cjs`（esbuild 打包真实组件 + 真实编译产物 CSS + 400 条真实数据，覆盖最大化 dock / 弹出窗 / 窄到面板下限三档）**42 项断言全通**，且**改坏实现即精准转红**（不夹紧 → 抽屉被裁、最后一行不可达；菜单塞回正常流 → 行数断言失败）；`npm run typecheck:web`（含 `hooks-guard` / `check-reuse` / `ui-guard`）零错误。
 
 ## 网络身份 UA 包装标记剥离与内外单一真源对齐（2026-09-22）
 
@@ -283,4 +288,49 @@ SGVsbG8gd29ybGQ…
   - 探针验证新 WebContents 初始化后 UA 即为纯净的 Chromium 身份（无 `Electron`、无 `CyberSlots`）；
   - `userAgent.test.ts` 9 例纯函数单元测试全通；`builtinCdpBridge.test.ts` 握手测试断言验证 `Browser.getVersion` 身份与 backend 完全同构。
 
+## 内置浏览器发送入口统一贴图与报错复核层（2026-09-27）
+
+- **统一粘贴管线**：渲染层共享 `usePasteImages` + `PastedImageTray`（图片识别 → `attachmentSaveTemp` 落 `userData/pasted` → objectURL 预览 → 托盘可见才进附件，卸载/移除回收预览）；各入口不再各写一份粘贴落盘逻辑。
+- **入口覆盖**：
+  - **页面批注卡片**：注入层 `onPasteImage`（单卡 ≤4 张 / 单张 ≤6MB / base64 总量 ≤12M 字符），提交时图片随批注载荷回主进程二次校验并落盘，挂到 `WebAnnotation.pastedPaths`；
+  - **外部窗口批注**：编辑浮层底部托盘，发送时经 `extraAttachmentPaths` 进入附件序（各框裁剪图 → 整窗截图 → 粘贴图）；
+  - **调试抽屉**：提示词输入框（console / network / storage）与 DOM 拾取确认卡各挂独立托盘，随 `sendPromptTo` 附件发送；
+  - **报错复核层**：见下条；
+  - **录制复核层**：见 [04-219](04-219-page-action-recording.md) §5.1，粘贴图与意图文字一起交付或非破坏性追加进 Composer。
+- **报错复核层（`WebErrorReportReview.tsx`）**：一键报错不再直发，先经 `webErrorReport` 拉取 console / network 错误快照，展示计数与 URL；textarea 支持补充说明与 Ctrl+V 贴图，确认后调用 `sendWebErrorReport(sessionId, { note, attachments })` 过脱敏闸，闸上取消返回 false 保留弹层与草稿，忙碌时连同附件入队。弹出窗错误按钮经 `webErrorReportRequests` 请求通道回主窗「网页」面板消费（网页保持弹出，不回嵌）；主进程只保留弹出窗到主窗的转发，发送链路唯一收口在渲染层复核层。
+- **非破坏性追加去重**：录制复核「放入输入框」的文字与粘贴图经 `composerAppends` 追加到 Composer 现有草稿；粘贴图不写入录制选区的 `attachmentPaths`，避免发送时重复上送。
+- **验证**：定向 5 套件 43 例全绿（`WebErrorReportReview.test.tsx` 2 / `WebDebugDrawer.test.tsx` 31 / `WebBrowserPanel.popupFocus.test.tsx` 5 / `usePasteImages.test.tsx` 3 / `chatStore.webRecordingDelivery.test.ts` 2）；`hooks-guard` 642 文件 / `ui-guard`（原生 title 62 ≤ 基线 62；U2 / U3 均 0）/ `check-reuse` 1211 文件通过。
+
+## 空状态快捷 URL 列表宽度放宽与截断 Tooltip 契约加固（2026-09-28）
+
+用户附实拍截图反馈「这url放宽点，都显示不全」（空状态下多级子路径、OAuth 认证域、内网端口服务等长 URL 均在路径部分被截断成省略号）。
+
+- **根因分析与设计判据（功能设计遗漏收口）**：原空状态快捷 URL 容器生硬写死 `max-w-[280px]`（约仅可容纳 35 个半角字符），而上方的提示文案在宽屏下展开至 560px 以上；同时未按全应用悬浮提示规范（契约 Tooltip 规范）配置文本截断 Tooltip，导致用户在宽面板下无法完整识别各 URL，且发生截断时无法通过悬停获悉完整目标。
+- **宽度上限放宽至 640px（`max-w-[640px]`）**：
+  - 容器上限从 280px 提升至 640px（原先 2.3 倍），在 12px 字体下可舒展容纳约 90 个半角字符，企业内网系统常见的多级子路径与参数 URL（如 CI/CD 任务节点、OAuth 认证域、端口集成服务等）均能直接完整展示；
+  - 保持 `w-full` 与外层 `px-6` 弹性响应式结构：在窄侧栏或小窗口下自适应贴合视口（不溢出贴边），在宽屏及放大面板下舒展居中，与上方提示文案视觉对称。
+- **截断 Tooltip 契约加固（`onlyOverflow`）**：
+  - 每个 URL 按钮外层包裹 `<Tip content={p.url} onlyOverflow maxWidth={640} side="bottom">`，按钮配置 `w-full truncate`；
+  - 严格恪守 Tooltip 规范：文本未截断时静默不弹窗，仅在极端长 URL 或面板被极度收窄发生截断时，悬停自动浮现完整 URL 且支持多行宽幅展示。
+- **自动化测试验证**：
+  - 单元测试 `src/renderer/src/components/WebBrowserPanel.popupFocus.test.tsx` 补齐空状态 URL 列表渲染与样式断言（验证 `max-w-[640px]` 容器与 `w-full truncate` 类名）；
+  - `WebBrowserPanel.popupFocus.test.tsx` 5/5 全绿，`npm run typecheck`（Node + Web 双配置）零警告零错误通过。
+
+
+## 调试抽屉提示词弹窗布局防溢出与弹性内滚（2026-09-28）
+
+用户附实拍照片反馈「内置浏览器network数据发送时的输入框，粘贴图片后发送按钮超出下边缘了」（勾选条目点发送打开提示词弹窗，粘贴图片后底部的取消与发送按钮被推出抽屉下边缘截断一半）。
+
+- **根因分析与设计判据（功能设计遗漏收口）**：
+  1. 调试抽屉 `WebDebugDrawer` 属于网页面板底部固定高度布局行（高度由 `drawerHeight` 决定，默认 260px，最小 180px）；其内部的发送提示词弹窗 `composeOpen` 遮罩层使用 `absolute inset-0 flex items-center justify-center` 锚定在抽屉内部；
+  2. 弹窗卡片未声明 `max-h-full` 与 `overflow-hidden`，输入框写死固定高 `h-24`（96px）；一旦用户粘贴图片，下方插入 40px+ 缩略图托盘，导致弹窗总高膨胀超过 236px；在 `items-center`（垂直居中）作用下两头外挤，底部的「取消」与「发送给 Agent」按钮直接掉出了抽屉下边缘被截断。
+- **收口方案**：
+  1. **遮罩内缩与卡片最大高度锁定**：遮罩层增加 `p-2` 内边距，弹窗卡片增加 `max-h-full overflow-hidden`，将卡片最大高度严格限制在抽屉可用空间内（最高不超过 `calc(100% - 16px)`），物理阻断上下溢出；
+  2. **标题与底栏 `shrink-0` 锁定常驻**：顶部标题与底栏操作区声明 `shrink-0`，确保无论内容或图片多少，取消与发送按钮恒定留在视口内 100% 可见；
+  3. **中间编辑区弹性内滚与输入框紧凑自适应**：输入框由写死的 `h-24`（96px）优化为紧凑自适应 `h-16 min-h-[48px] shrink-0`（64px，足够容纳 2~3 行提示词，高度释放 32px）；将 `textarea` 与 `PastedImageTray` 包裹在 `min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-0.5` 容器中，多图或长文时在内部平滑滚动，绝不撑大卡片；
+  4. **DOM 拾取确认卡（`pickResult`）同构优化**：遮罩层同步补齐 `p-2`，卡片补齐 `max-h-full`，输入框优化为 `h-16 min-h-[44px]`，避免在极矮抽屉下同样发生截断。
+- **契约与自动化测试验证**：
+  - 在 `AGENTS.md` 沉淀第 233 条契约「内置浏览器调试抽屉模态弹窗视口防溢出契约（强制）」；
+  - 单元测试 `src/renderer/src/components/WebDebugDrawer.test.tsx` 新增提示词弹窗 `p-2`、`max-h-full`、`shrink-0` 及内容弹性内滚保护用例，12 项测试全部通过；
+  - `npm run typecheck`（Node + Web 双配置）与 hooks-guard / check-reuse 守卫零错误通过。
 [→ 返回总览](../index.md)
