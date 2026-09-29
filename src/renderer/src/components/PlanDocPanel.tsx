@@ -10,18 +10,14 @@
  */
 
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { Check, Copy, Download, NotebookText, Play, RefreshCw, Trash2, X } from 'lucide-react';
 
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
-import { MdFenceScope } from '../mdFence';
-import { repairStrayFence } from '@shared/mdFence';
 import { downloadMarkdown, extractPlanTitle } from '../planDoc';
 import MdLink from './MdLink';
-import MdPre from './MdCodeBlock';
+import { MdRender } from './MdRender';
 import { Tip } from './Tip';
 
 // ── Types ──────────────────────────────────────────────────────
@@ -445,8 +441,8 @@ export default function PlanDocPanel({
 
         {/* Markdown 内容（z-[1]：在高亮之上以保持可选中） */}
         <div className={`relative z-[1] md-body py-3 text-[13px] pl-4 ${highlights.length > 0 ? 'pr-8' : 'pr-4'}`}>
-          {/* repairStrayFence：模型漏写开栏时，游离 ``` 会把其后整篇正文吞进代码块（实测事故）。 */}
-          <MdFenceScope text={repairStrayFence(text)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{repairStrayFence(text)}</ReactMarkdown></MdFenceScope>
+          {/* 计划正文走唯一渲染壳 MdRender（归一同源 @shared/mdFence）。 */}
+          <MdRender text={text} className="md-body" a={MdLink} />
         </div>
 
         {/* 批注序号徽章（z-10：在内容之上，可点击） */}

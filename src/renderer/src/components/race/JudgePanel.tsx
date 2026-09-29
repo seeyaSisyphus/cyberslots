@@ -7,13 +7,9 @@
 
 import { Check, Maximize2, PenLine, Square, X } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
 import { BrandHero, BrandSpinner } from '../brand';
 
-import { repairStrayFence } from '@shared/mdFence';
-import { MdFenceScope } from '../../mdFence';
 import type { RaceAdoptStrategy, RaceGroup, RacerRole } from '@shared/race';
 import { RACER_ROLES } from '@shared/race';
 import { adoptStrategyLabel, useT } from '../../i18n';
@@ -24,6 +20,7 @@ import { useRoleModelLabel } from './modelCatalogs';
 import ArtifactZoom from './ArtifactZoom';
 import RaceLane from './RaceLane';
 import MdLink from '../MdLink';
+import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
 
 const LETTER: Record<RacerRole, 'A' | 'B' | 'C'> = { racerA: 'A', racerB: 'B', racerC: 'C' };
@@ -298,9 +295,7 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
         </div>
         {/* 与选手方案预览同款 markdown 渲染（md-body），不展示原文 */}
         <div className="min-h-0 flex-1 overflow-y-auto">
-          <div className="md-body text-[13px]">
-            <MdFenceScope text={repairStrayFence(race.finalPlan ?? '')}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(race.finalPlan ?? '')}</ReactMarkdown></MdFenceScope>
-          </div>
+          <MdRender text={race.finalPlan ?? ''} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
       )}

@@ -6,14 +6,11 @@
 
 import { Download, X } from 'lucide-react';
 import { useEffect } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
-import { repairStrayFence } from '@shared/mdFence';
-import { MdFenceScope } from '../../mdFence';
 import { downloadMarkdown } from '../../planDoc';
 import { useT } from '../../i18n';
 import MdLink from '../MdLink';
+import { MdRender } from '../MdRender';
 import { IconButton } from '../IconButton';
 
 export default function ArtifactZoom({
@@ -60,9 +57,7 @@ export default function ArtifactZoom({
           </IconButton>
         </div>
         <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-          <div className="md-body text-[13px]">
-            <MdFenceScope text={repairStrayFence(text)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(text)}</ReactMarkdown></MdFenceScope>
-          </div>
+          <MdRender text={text} className="md-body text-[13px]" a={MdLink} />
         </div>
       </div>
     </div>

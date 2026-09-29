@@ -6,10 +6,6 @@
  */
 
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
-import { MdFenceScope } from '../mdFence';
-import { repairStrayFence } from '@shared/mdFence';
 import { orbitStarPath } from '@shared/starGlyphs';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
@@ -81,6 +77,7 @@ import MdLink, { looksLikeFilePath, parseLocalFileHref } from './MdLink';
 import { FileLinkTip } from './FileLinkTip';
 import { activateLocalFileLink, requestFilePreviewWithFeedback } from '../linkActions';
 import MdPre, { MdInPreContext } from './MdCodeBlock';
+import { MdRender } from './MdRender';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
@@ -124,25 +121,19 @@ function MessageItem({
       // 严格判定（isCompactionNotice）：只有**整条消息本身就是**压缩提示才收成卡片；
       // 正文里提到「压缩上下文」四个字（说明文档、示意图）必须走正文 markdown 渲染。
       if (isCompactionNotice(msg.text)) return <CompactionCard text={msg.text} />;
-      // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被
-      // 当成开栏把其后整篇正文吞进代码块（实测事故：ASCII 示意图 + 对比表格整体变灰块）。
-      const mdText = repairStrayFence(msg.text);
+      // 正文 markdown 一律走唯一渲染壳 MdRender：归一走 @shared/mdFence 真源
+      // （模型漏写开栏 / 开栏粘正文导致「正文被误渲染成代码块」的根治），
+      // 折叠闸门与 `pre` 覆写由壳固定。调用方**不要**再自行 repairStrayFence。
       return (
-        <div className="md-body max-w-none">
-          <MdFenceScope text={mdText} streaming={msg.streaming === true}>
-            <ReactMarkdown
-              remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
-              rehypePlugins={defaultRehypePlugins}
-              components={{
-                code: (props) => <MdCode {...props} sessionId={sessionId} />,
-                pre: MdPre,
-                a: (props) => <MdLink {...props} sessionId={sessionId} />,
-              }}
-            >
-              {mdText}
-            </ReactMarkdown>
-          </MdFenceScope>
-        </div>
+        <MdRender
+          text={msg.text}
+          streaming={msg.streaming === true}
+          className="md-body max-w-none"
+          sessionId={sessionId}
+          messageId={msg.id}
+          code={(props) => <MdCode {...props} sessionId={sessionId} />}
+          a={(props) => <MdLink {...props} sessionId={sessionId} />}
+        />
       );
     }
 
@@ -1125,11 +1116,11 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
   const { isCopied, copy: copyText } = useCopyFeedback();
 
   const title = extractPlanTitle(msg.text) ?? t('planCardTitle');
-  // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被当成
-  // 开栏把其后整篇计划正文吞进代码块（同主对话正文口径）。
-  const planText = repairStrayFence(msg.text);
+  // 计划正文的游离围栏归一已收敛进唯一渲染壳 MdRender（见下方两个站点），
+  // 调用方不再自行 repair —— 判据唯一真源是 @shared/mdFence。
 
   const copy = (): void => {
+    // 复制**必须是模型原话**：归一只作用于渲染输入，绝不进复制通道。
     void copyText(msg.text);
   };
 
@@ -1238,17 +1229,14 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
         </div>
         {/* md 内容预览 — 限高截断 + 底部渐隐 */}
         <div className="relative max-h-64 overflow-hidden px-4 pb-3 pt-1">
-          <div className="md-body max-w-none">
-            <MdFenceScope text={planText} streaming={msg.streaming === true}>
-              <ReactMarkdown
-                remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform}
-                rehypePlugins={defaultRehypePlugins}
-                components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}
-              >
-                {planText}
-              </ReactMarkdown>
-            </MdFenceScope>
-          </div>
+          <MdRender
+            text={msg.text}
+            streaming={msg.streaming === true}
+            className="md-body max-w-none"
+            sessionId={sessionId}
+            messageId={msg.id}
+            a={(props) => <MdLink {...props} sessionId={sessionId} />}
+          />
           <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12 bg-gradient-to-t from-bg-panel to-transparent" />
         </div>
         {/* 卡片内底部：按此计划实施（点击不触发卡片展开预览） */}
@@ -1289,9 +1277,14 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
               </div>
             </div>
             <div className="min-h-0 flex-1 overflow-y-auto">
-              <div className="md-body max-w-none pr-1 text-[13px]">
-                <MdFenceScope text={planText} streaming={msg.streaming === true}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} />, pre: MdPre }}>{planText}</ReactMarkdown></MdFenceScope>
-              </div>
+              <MdRender
+                text={msg.text}
+                streaming={msg.streaming === true}
+                className="md-body max-w-none pr-1 text-[13px]"
+                sessionId={sessionId}
+                messageId={msg.id}
+                a={(props) => <MdLink {...props} sessionId={sessionId} />}
+              />
             </div>
           </div>
         </ColumnOverlay>
@@ -2527,9 +2520,16 @@ function RaceResultCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kin
           {r.finalPlan.trim().length < 100 && (
             <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11.5px] text-warn">{t('raceResultPlanShortWarning')}</div>
           )}
-          <div className="md-body text-[13px]">
-            <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} /> }}>{r.finalPlan}</ReactMarkdown>
-          </div>
+          {/* 此前本站点**完全裸渲染**（无 repairStrayFence / 无 MdFenceScope / 无 pre）：
+              模型产出的最终方案里一旦有游离围栏，整段会被吞进代码块且无法折叠救回。
+              收敛进唯一渲染壳后与其余正文同口径。 */}
+          <MdRender
+            text={r.finalPlan}
+            className="md-body text-[13px]"
+            sessionId={sessionId}
+            messageId={msg.id}
+            a={(props) => <MdLink {...props} sessionId={sessionId} />}
+          />
         </div>
       </Collapsible>
       {/* 底部操作行 */}

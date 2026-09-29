@@ -7,11 +7,7 @@
 
 import { ChevronRight, Download, Maximize2 } from 'lucide-react';
 import { useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
-import { repairStrayFence } from '@shared/mdFence';
-import { MdFenceScope } from '../../mdFence';
 import type { RaceGroup, RacerRole } from '@shared/race';
 import { raceRoleKey, useT } from '../../i18n';
 import { downloadMarkdown } from '../../planDoc';
@@ -19,6 +15,7 @@ import { useRaceStore } from '../../store/raceStore';
 import ArtifactZoom from './ArtifactZoom';
 import EliminateButton from './EliminateButton';
 import MdLink from '../MdLink';
+import { MdRender } from '../MdRender';
 import { useRoleModelLabel } from './modelCatalogs';
 import { IconButton } from '../IconButton';
 
@@ -142,10 +139,7 @@ function RacerArtifact({
         {planOpen && (
           <div className={`overflow-y-auto px-3.5 py-2.5 ${fill ? 'min-h-0 flex-1' : 'max-h-[44vh]'}`}>
             {plan ? (
-              <div className="md-body text-[12.5px]">
-                {/* MdFenceScope：未闭合围栏的伪巨型代码块此前会被 codeCollapseThreshold 折叠成几行。 */}
-                <MdFenceScope text={repairStrayFence(plan)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(plan)}</ReactMarkdown></MdFenceScope>
-              </div>
+              <MdRender text={plan} className="md-body text-[12.5px]" a={MdLink} />
             ) : (
               <div className="py-4 text-center text-[12px] text-ink-faint">{t('raceNotYet')}</div>
             )}
@@ -179,9 +173,7 @@ function RacerArtifact({
         {rebutOpen && (
           <div className={`overflow-y-auto border-t border-line px-3.5 py-2.5 ${fill ? 'min-h-0 flex-1' : 'max-h-[36vh]'}`}>
             {rebuttal ? (
-              <div className="md-body text-[12.5px]">
-                <MdFenceScope text={repairStrayFence(rebuttal)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink }}>{repairStrayFence(rebuttal)}</ReactMarkdown></MdFenceScope>
-              </div>
+              <MdRender text={rebuttal} className="md-body text-[12.5px]" a={MdLink} />
             ) : (
               <div className="py-4 text-center text-[12px] text-ink-faint">{t('raceNotYet')}</div>
             )}

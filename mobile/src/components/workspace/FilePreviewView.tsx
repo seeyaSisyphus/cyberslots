@@ -590,6 +590,10 @@ export function FilePreviewView({
           ) : MD_EXTS.has(data.ext) && mode === 'preview' ? (
             <div className="h-full overflow-auto px-4 py-3">
               <div className="md-body">
+                {/* check-reuse R4 豁免：磁盘文件预览、非模型产出 ——
+                    这里渲染的是用户磁盘上 .md 文件的原文，必须逐字节忠实呈现
+                    （归一/判据都不该介入用户自己的文件），故不经统一渲染壳。
+                    豁免已在 scripts/check-reuse.mjs 的 R4_EXEMPTIONS 在册，勿删本注释。 */}
                 <ReactMarkdown
                   remarkPlugins={defaultRemarkPlugins}
                   urlTransform={markdownUrlTransform}

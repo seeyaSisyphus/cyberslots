@@ -4,28 +4,18 @@
  * 关闭离场动画期间保留最后一份正文/标题（ref 兜底），避免内容闪成加载态。
  */
 
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { X } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
-import { MobileMdLink, type OpenLocalFile } from './MobileMdLink';
 
-import { repairStrayFence } from '@shared/mdFence';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
-import MdPre from './MdCodeBlock';
-import { MdFenceScope } from './mdFence';
+import { MdShell } from './MdBody';
+import type { OpenLocalFile } from './MobileMdLink';
 import { EngineIcon } from './EngineIcon';
 import { Sheet } from './Sheet';
 import type { RemoteRaceArtifactKind, RemoteRaceRoleConfig } from '../rpc/protocol';
-
-/** 稳定 pre 渲染器：轮询刷新时避免 ReactMarkdown 因 inline 组件函数身份变化
- *  而重建 <pre>，导致代码块横向滚动位置归零（同 ApprovalCard）。 */
-function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
-  return <MdPre>{children}</MdPre>;
-}
 
 export default function RaceArtifactSheet({
   raceId,
@@ -97,11 +87,11 @@ export default function RaceArtifactSheet({
           <span className="shrink-0 text-[14px] font-semibold text-ink">{lastTitleRef.current}</span>
           {currentCfg && (
             <span
-              className="inline-flex min-w-0 max-w-[220px] items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] leading-none text-ink-soft"
+              className="inline-flex min-w-0 max-w-[220px] items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10.5px] leading-[1.2] text-ink-soft"
               style={{ background: 'var(--bg-hover)', border: '1px solid var(--line)' }}
             >
               <EngineIcon engine={currentCfg.engine} size={12} className="shrink-0 self-center" />
-              <span className="truncate leading-none">
+              <span className="truncate leading-[1.2]">
                 {engineRoleModelLabel(currentCfg.engine, currentCfg.modelId, modelLabels, locale, { short: true }) || currentCfg.engine}
               </span>
             </span>
@@ -132,21 +122,7 @@ export default function RaceArtifactSheet({
                 </button>
               </div>
             )}
-            <MdFenceScope text={text}>
-              <div className="md-body text-[12.5px] leading-relaxed">
-                <ReactMarkdown
-                  remarkPlugins={defaultRemarkPlugins}
-                  urlTransform={markdownUrlTransform}
-                  rehypePlugins={defaultRehypePlugins}
-                  components={{
-                    pre: StableMdPre,
-                    a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
-                  }}
-                >
-                  {repairStrayFence(text)}
-                </ReactMarkdown>
-              </div>
-            </MdFenceScope>
+            <MdShell text={text} className="md-body text-[12.5px] leading-relaxed" onOpenFile={onOpenFile} />
           </>
         ) : failed ? (
           <div className="flex flex-col items-center justify-center gap-2 py-10 text-center text-[12px]" style={{ color: 'var(--ink-faint)' }}>

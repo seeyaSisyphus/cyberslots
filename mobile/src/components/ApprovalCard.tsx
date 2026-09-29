@@ -1,7 +1,4 @@
-import { useState, type ReactNode } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
-import { MobileMdLink, type OpenLocalFile } from './MobileMdLink';
+import { useState } from 'react';
 import { Copy, Check, Lightbulb, Play, ChevronRight, ChevronLeft, SendHorizonal, X } from 'lucide-react';
 
 import type { PendingApproval } from '../rpc/protocol';
@@ -11,17 +8,9 @@ import { Lightbox } from './Lightbox';
 import { useT, useI18nStore } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { haptics } from '../services/haptics';
-import { MdFenceScope } from './mdFence';
 import { KIND_MAIN, isRejectOption } from '@shared/approvalOptions';
-import { repairStrayFence } from '@shared/mdFence';
-import MdPre from './MdCodeBlock';
-
-
-/** 稳定 pre 渲染器：审批卡刷新时避免 ReactMarkdown 因 inline 组件函数身份变化
- *  而重建 <pre>，导致代码块横向滚动位置归零。 */
-function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
-  return <MdPre>{children}</MdPre>;
-}
+import { MdShell } from './MdBody';
+import type { OpenLocalFile } from './MobileMdLink';
 /** ApprovalCard — 审批/提问卡（规格 §5.4） */
 export function ApprovalCard({
   card,
@@ -153,24 +142,15 @@ export function ApprovalCard({
           </div>
         </div>
 
-        {/* 方案正文区：撑满剩余高度，去嵌套框、无硬线，流畅自然滚动 */}
+        {/* 方案正文区：撑满剩余高度、去嵌套框、无硬线，流畅自然滚动。
+            走唯一渲染壳 MdShell（归一在壳内，喂给 MdFenceScope 的必须是归一后文本）。 */}
         {card.body ? (
           <div className="relative flex-1 min-h-0 overflow-y-auto px-4 py-2 overscroll-contain">
-            <MdFenceScope text={card.body}>
-              <div className="md-body text-[12.5px] leading-relaxed select-text">
-                <ReactMarkdown
-                  remarkPlugins={defaultRemarkPlugins}
-                  urlTransform={markdownUrlTransform}
-                  rehypePlugins={defaultRehypePlugins}
-                  components={{
-                    pre: StableMdPre,
-                    a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFile} />,
-                  }}
-                >
-                  {repairStrayFence(card.body)}
-                </ReactMarkdown>
-              </div>
-            </MdFenceScope>
+            <MdShell
+              text={card.body}
+              className="md-body text-[12.5px] leading-relaxed select-text"
+              onOpenFile={onOpenFile}
+            />
           </div>
         ) : (
           <div className="flex flex-1 min-h-0 items-center justify-center px-4 py-6 text-center text-[12px] text-ink-faint">

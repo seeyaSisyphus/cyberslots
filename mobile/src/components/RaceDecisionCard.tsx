@@ -7,26 +7,16 @@
  * 产物正文的全屏查看统一交给 RacePage 的 RaceArtifactSheet（onViewArtifact）。
  */
 
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from './mdPlugins';
-import { MobileMdLink } from './MobileMdLink';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Maximize2, PenLine, RefreshCw, RotateCcw, SlidersHorizontal, X } from 'lucide-react';
 
-import { repairStrayFence } from '@shared/mdFence';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import { ConfirmDialog } from './ConfirmDialog';
-import MdPre from './MdCodeBlock';
-import { MdFenceScope } from './mdFence';
+import { MdShell } from './MdBody';
 import type { RemoteMessage, RemoteRaceAdoptStrategy, RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
-
-/** 稳定 pre 渲染器：轮询刷新时避免 <pre> 重建丢代码块滚动位置（同 ApprovalCard）。 */
-function StableMdPre({ children }: { children?: ReactNode }): JSX.Element {
-  return <MdPre>{children}</MdPre>;
-}
 
 const STRATEGY_KEY: Record<RemoteRaceAdoptStrategy, MobileMsgKey> = {
   adoptA: 'raceAdoptAdoptA',
@@ -374,22 +364,9 @@ export default function RaceDecisionCard({
 
         <div className="mt-2 max-h-56 overflow-y-auto rounded-xl px-2.5 py-2" style={{ background: 'var(--bg-input)' }}>
           {planText ? (
-            <MdFenceScope text={planText}>
-              <div className="md-body text-[12px] leading-relaxed">
-                <ReactMarkdown
-                  remarkPlugins={defaultRemarkPlugins}
-                  urlTransform={markdownUrlTransform}
-                  rehypePlugins={defaultRehypePlugins}
-                  components={{
-                    pre: StableMdPre,
-                    // 本页（RacePage）没有文件预览能力，本地链接不外跳（不接 onOpenFile）。
-                    a: (props) => <MobileMdLink {...props} />,
-                  }}
-                >
-                  {repairStrayFence(planText)}
-                </ReactMarkdown>
-              </div>
-            </MdFenceScope>
+            // 走唯一渲染壳（归一在壳内）。本页（RacePage）没有文件预览能力，
+            // 本地链接不外跳（不接 onOpenFile）。
+            <MdShell text={planText} className="md-body text-[12px] leading-relaxed" />
           ) : (
             <div className="flex justify-center py-4">
               <BrandSpinner size={16} color="var(--accent)" />

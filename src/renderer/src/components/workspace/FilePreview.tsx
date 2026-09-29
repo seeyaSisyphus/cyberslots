@@ -6,8 +6,6 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 import hljs from 'highlight.js';
 import CodeMirror from '@uiw/react-codemirror';
 import { languages } from '@codemirror/language-data';
@@ -20,8 +18,6 @@ import { tags } from '@lezer/highlight';
 import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, MessageSquarePlus, Pencil, Save, WrapText, X } from 'lucide-react';
 
 import { LANG_BY_EXT } from '@shared/highlightLangs';
-import { repairStrayFence } from '@shared/mdFence';
-import { MdFenceScope } from '../../mdFence';
 import type { CodeSelection } from '@shared/types';
 import type { GitBaseContent } from '@shared/ipc';
 import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
@@ -40,6 +36,7 @@ import {
   isBuiltinBrowserDocumentPath,
 } from '@shared/localLinks';
 import MdLink from '../MdLink';
+import { MdRender } from '../MdRender';
 import { Tip } from '../Tip';
 // 「用外部程序打开」图标与目标清单真源（与 rail / 侧栏菜单共用同一份，
 // 此前这里用 lucide 单色线稿、Git Bash 用通用 Git 红标，与另一处菜单两副样子）。
@@ -2348,11 +2345,12 @@ function MdSelectionArea({
       onMouseUp={evalSelection}
       onKeyUp={(e) => { if (e.shiftKey) evalSelection(); }}
     >
-      <div className="md-body px-4 py-3">
-        {/* repairStrayFence + MdFenceScope：此前本站点两者都缺 —— 游离围栏会吞掉其后
-            整段正文，且未闭合围栏的伪巨型代码块会被折叠成几行预览。 */}
-        <MdFenceScope text={repairStrayFence(text)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: (props) => <MdLink {...props} sessionId={sessionId} /> }}>{repairStrayFence(text)}</ReactMarkdown></MdFenceScope>
-      </div>
+      <MdRender
+        text={text}
+        className="md-body px-4 py-3"
+        sessionId={sessionId}
+        a={(props) => <MdLink {...props} sessionId={sessionId} />}
+      />
       {selBtn && (
         <button
           style={{ top: selBtn.top, left: selBtn.left }}

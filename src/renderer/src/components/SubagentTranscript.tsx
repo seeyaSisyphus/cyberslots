@@ -16,7 +16,6 @@
  */
 import { useMemo, useState, type CSSProperties, type ReactNode } from 'react';
 
-import ReactMarkdown from 'react-markdown';
 import { ChevronDown, ChevronRight, Clock, X } from 'lucide-react';
 
 import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
@@ -31,12 +30,9 @@ import {
 } from '@shared/subagentTranscript';
 import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { fmtDurationShort, fmtTokens, fmtElapsed } from '@shared/format';
-import { defaultRehypePlugins, defaultRemarkPlugins, markdownUrlTransform } from '../mdPlugins';
-import { MdFenceScope } from '../mdFence';
-import { repairStrayFence } from '@shared/mdFence';
 import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import MdLink from './MdLink';
-import MdPre from './MdCodeBlock';
+import { MdRender } from './MdRender';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
@@ -193,15 +189,7 @@ function TailWindowed<T>({
  *  此处为过程流正文添加 `pl-[22px]`，使正文左边缘与工具调用/思考文本列绝对对齐，
  *  左侧与工具图标槽形成对齐留白，为卡内正文留出充裕呼吸空间。 */
 function MarkdownBody({ text }: { text: string }): JSX.Element {
-  return (
-    <div className="md-body max-w-none text-[13px] pl-[22px]">
-      <MdFenceScope text={repairStrayFence(text)}>
-        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ pre: MdPre }}>
-          {repairStrayFence(text)}
-        </ReactMarkdown>
-      </MdFenceScope>
-    </div>
-  );
+  return <MdRender text={text} className="md-body max-w-none text-[13px] pl-[22px]" />;
 }
 
 /** 正文段：超过 `TRANSCRIPT_LONG_BODY_CHARS` 的正文**默认收起** —— markdown 解析与
@@ -413,21 +401,23 @@ export function SubagentTranscriptBody({
       className={`scroll-quiet flex flex-col gap-2 overflow-y-auto overscroll-contain ${className}`}
       style={style}
     >
-      {before}
-      {promptHead && (
-        <div data-msg-id={SUBAGENT_PROMPT_ID}>
-          {taskPromptTruncated && <div className="text-[11px] text-ink-faint">{t('subagentPromptTruncated')}</div>}
-          <TranscriptItem it={promptHead} sessionId={sessionId} />
-        </div>
-      )}
-      {/* 条目层尾部窗口：默认只把最后 TRANSCRIPT_ITEM_WINDOW 条挂进 DOM，顶部按钮
-          逐次往前放出（折叠段语义不变 —— 窗口只切条目序列，不动 Worked for 等分段）。 */}
-      <TailWindowed
-        items={rest}
-        keyOf={renderItemKey}
-        render={(it) => (it.type === 'worked' ? <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} />} /> : <TranscriptItem it={it} sessionId={sessionId} />)}
-      />
-      {after}
+      <div ref={stick.contentRef} className="flex min-w-0 flex-col gap-2">
+        {before}
+        {promptHead && (
+          <div data-msg-id={SUBAGENT_PROMPT_ID}>
+            {taskPromptTruncated && <div className="text-[11px] text-ink-faint">{t('subagentPromptTruncated')}</div>}
+            <TranscriptItem it={promptHead} sessionId={sessionId} />
+          </div>
+        )}
+        {/* 条目层尾部窗口：默认只把最后 TRANSCRIPT_ITEM_WINDOW 条挂进 DOM，顶部按钮
+            逐次往前放出（折叠段语义不变 —— 窗口只切条目序列，不动 Worked for 等分段）。 */}
+        <TailWindowed
+          items={rest}
+          keyOf={renderItemKey}
+          render={(it) => (it.type === 'worked' ? <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} />} /> : <TranscriptItem it={it} sessionId={sessionId} />)}
+        />
+        {after}
+      </div>
     </div>
   );
 }
@@ -466,16 +456,13 @@ export function SubagentSection({
            故边框取 `ml-[6px]`（2px 边框中心 = 7px，与主对话/手机端手风琴同款口径），
            正文再 `pl-3.5` 与行文本左缘贯通。此前裸 `border-l-2` 让强调条与行图标
            差 6px，且正文比过程流缩进一格（用户 2026-09-26 截图裁决：应对齐）。 */
-        <div className="md-body max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
-          <MdFenceScope text={repairStrayFence(text)}>
-            <ReactMarkdown
-              remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins}
-              components={{ code: (props) => <MdCode {...props} sessionId={sessionId} />, pre: MdPre, a: (props) => <MdLink {...props} sessionId={sessionId} /> }}
-            >
-              {repairStrayFence(text)}
-            </ReactMarkdown>
-          </MdFenceScope>
-        </div>
+        <MdRender
+          text={text}
+          className="md-body max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5"
+          sessionId={sessionId}
+          code={(props) => <MdCode {...props} sessionId={sessionId} />}
+          a={(props) => <MdLink {...props} sessionId={sessionId} />}
+        />
       )}
     </>
   );

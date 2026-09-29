@@ -7,8 +7,6 @@
 import { ArrowLeft, CircleAlert, ListChecks, Maximize2, OctagonX, X } from 'lucide-react';
 import { Tip } from '../Tip';
 import { useCallback, useEffect, useState } from 'react';
-import ReactMarkdown from 'react-markdown';
-import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../../mdPlugins';
 
 import { BrandHero, BrandSpinner } from '../brand';
 import { RaceHorse } from '../RaceHorse';
@@ -17,15 +15,13 @@ import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
 import { RACER_ROLES, raceOutcome } from '@shared/race';
 import { raceRoleKey, raceStageKey, useT, type MsgKey } from '../../i18n';
-import { MdFenceScope } from '../../mdFence';
-import { repairStrayFence } from '@shared/mdFence';
 import { repairReviewRound } from '@shared/raceTranscript';
 import { useChatStore } from '../../store/chatStore';
 import { useRoleModelLabel } from './modelCatalogs';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
 import MdLink from '../MdLink';
-import MdPre from '../MdCodeBlock';
+import { MdRender } from '../MdRender';
 import ArtifactZoom from './ArtifactZoom';
 import ArtifactsPreview from './ArtifactsPreview';
 import JudgePanel from './JudgePanel';
@@ -578,7 +574,8 @@ export function RepairRoundView({
 }
 
 /** 审计进行中用时：每秒跳动的 mm:ss（超 1h 进位 h:mm:ss）。
- *  数据源 race.stageAt（编排器 setStage 维护，随组持久化，重启续跑可续算）。 */
+ *  数据源 race.stageAt = **AI 运行窗起点**（编排器按角色回合起停维护）：
+ *  审计员在跑才有值，停下等你处理时为空 → 本组件随之卸载（停表，不计人工时间）。 */
 function AuditElapsed({ since }: { since: number }): JSX.Element {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -676,10 +673,7 @@ async function openBuilderSession(sessionId: string): Promise<void> {
 function AuditBody({ audit }: { audit: NonNullable<RaceGroup['audit']> }): JSX.Element {
   if (audit.body) {
     return (
-      <div className="md-body pr-1 text-[13px]">
-        {/* repairStrayFence：审计正文出现游离围栏时会吞掉其后整段（与计划面板同契约）。 */}
-        <MdFenceScope text={repairStrayFence(audit.body)}><ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ a: MdLink, pre: MdPre }}>{repairStrayFence(audit.body)}</ReactMarkdown></MdFenceScope>
-      </div>
+      <MdRender text={audit.body} className="md-body pr-1 text-[13px]" a={MdLink} />
     );
   }
   return (
