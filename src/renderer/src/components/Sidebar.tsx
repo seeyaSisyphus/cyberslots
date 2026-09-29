@@ -883,6 +883,13 @@ interface EnginePickOpts {
   agentPreset?: string;
 }
 
+/** dsh 模式子菜单的悬浮宽限：进入 120ms 才弹出（防划过误触），离开 200ms 才收起
+ *  （够指针跨过行与浮层之间那 4px 间隙）。 */
+const DSH_SUBMENU_OPEN_DELAY = 120;
+const DSH_SUBMENU_CLOSE_DELAY = 200;
+/** 模式子菜单宽度（px）：定位时的右侧夹紧与浮层本体共用同一常量（w-48 = 192px）。 */
+const DSH_SUBMENU_WIDTH = 192;
+
 /** 快捷创建的引擎选择 — 建会话时定引擎，避免进会话后切引擎走 forkToEngine 产生分支。
  *  列表顺序跟随设置 engineOrder。multiRootBadge = 目标是多目录工作区，
  *  无原生多根的引擎（opencode/kimi/antigravity）行尾挂「非原生工作区」徽标。
@@ -914,16 +921,58 @@ function EnginePick({
   const btnRef = useRef<HTMLButtonElement>(null);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
-  // dsh 模式清单：dsh 行展开为「模式子项」的数据源（其余引擎不读）。
+  // dsh 模式清单：悬浮子菜单的数据源（其余引擎不读）。
   const dshCatalog = useChatStore((s) => s.dshCatalog);
   const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
-  // 只有 dsh 真在可选引擎表里时才把它当模式段（否则菜单宽度/行数会白涨）。
+  // 「默认模式」真源 = settings.engineDefaults.dsh.agentPreset（空 = 由 dsh 侧 roster
+  // 默认兜底）。它与主进程的回退链同源，故子菜单徽标就标在它上面。
+  const dshConfiguredDefault = useChatStore((s) => s.settings?.engineDefaults?.dsh?.agentPreset ?? '');
+  // 只有 dsh 真在可选引擎表里时才起子菜单（否则每次渲染都白算一遍）。
   const dshPresets = engineOrder.includes('dsh') ? (dshCatalog?.presets ?? []) : [];
+  const dshDefaultPresetId = dshPresets.some((p) => p.id === dshConfiguredDefault)
+    ? dshConfiguredDefault
+    // 配置值已失效/不在清单：主进程按 agent-preset/not-found 降级重建（= 引擎默认），
+    // 故此刻真正生效的是 roster 默认项 —— 徽标跟实际一致，不跟着配置撒谎。
+    : (dshPresets.find((p) => p.isDefault)?.id ?? '');
+  // 模式子菜单：一级行只负责「用默认模式建会话」，悬浮 120ms 才浮出模式清单
+  // （离开留 200ms 宽限，够指针跨过行与浮层之间那 4px 间隙）。
+  const [dshSubmenu, setDshSubmenu] = useState<{ top: number; left: number } | null>(null);
+  const [dshHover, setDshHover] = useState(false);
+  const dshRowRef = useRef<HTMLButtonElement>(null);
   // 清单此前只有落地页/设置页会拉（本菜单原先不展示模式）——首次打开且清单未就绪
-  // 时补拉一次，否则侧栏这条新建入口永远只剩光秃秃的引擎行、选不了模式。
+  // 时补拉一次，否则侧栏这条新建入口永远选不了模式。
   useEffect(() => {
     if (open && !dshCatalog && availability?.dsh) void loadDshCatalog();
   }, [open, dshCatalog, availability?.dsh, loadDshCatalog]);
+  // 悬浮 → 延时弹出。`dshPresets.length` 在依赖里是有意的：补拉在途时清单迟到
+  // （悬浮期间到达）也要能弹出，靠指针再动一次才出浮层会显得「第一次悬浮没反应」。
+  useEffect(() => {
+    if (!open || !dshHover || dshSubmenu || dshPresets.length === 0) return;
+    const timer = setTimeout(() => {
+      const r = dshRowRef.current?.getBoundingClientRect();
+      if (!r) return;
+      // 浮层右开：本菜单浮在侧栏之上，右侧即正文区。底部空间不足时上移夹紧，
+      // 超高交给 max-h-[60vh] 内部滚动。
+      const est = Math.min(34 + dshPresets.length * 30, Math.round(window.innerHeight * 0.6));
+      setDshSubmenu({
+        top: Math.max(8, Math.min(r.top, window.innerHeight - 8 - est)),
+        left: Math.min(r.right + 4, Math.max(8, window.innerWidth - 8 - DSH_SUBMENU_WIDTH)),
+      });
+    }, DSH_SUBMENU_OPEN_DELAY);
+    return () => clearTimeout(timer);
+  }, [open, dshHover, dshSubmenu, dshPresets.length]);
+  // 指针既不在行上也不在浮层上 → 宽限后收起（宽限内回到任一侧，上面的 cleanup 撤销它）。
+  useEffect(() => {
+    if (dshHover || !dshSubmenu) return;
+    const timer = setTimeout(() => setDshSubmenu(null), DSH_SUBMENU_CLOSE_DELAY);
+    return () => clearTimeout(timer);
+  }, [dshHover, dshSubmenu]);
+  // 菜单一关，子菜单同帧消失（否则浮层留在屏上，还能点着建会话）。
+  useEffect(() => {
+    if (open) return;
+    setDshHover(false);
+    setDshSubmenu(null);
+  }, [open]);
   useEscClose(open, () => setOpen(false));
   // worktree 开关无状态：每次打开菜单重置为关；inspect 结果按 nonce 防陈旧回包。
   const [worktreeOn, setWorktreeOn] = useState(false);
@@ -987,48 +1036,29 @@ function EnginePick({
             <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
             <div
               style={dropStyle()}
-              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : dshPresets.length > 0 ? 'w-48' : multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
+              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
             >
             <MenuSection label={t('pickEngine')} />
             {engineOrder.map((id) => {
               // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
               const unavailable = availability ? !availability[id] : false;
-              // dsh 是唯一有「模式」的引擎，且模式是**会话身份**（跑过首回合即锁死）
-              // —— 展开为模式子项，每个子项 = 一次「以该模式建 dsh 会话」。
-              if (id === 'dsh' && dshPresets.length > 0) {
-                return (
-                  <div key={id}>
-                    <MenuSection label={`${ENGINE_LABELS.dsh} · ${t('agentPreset')}`} />
-                    {dshPresets.map((p) => (
-                      <Tip key={`dsh:${p.id}`} content={unavailable ? t('engineNotDetectedTitle') : t('agentPresetLocked')}>
-                        <button
-                          disabled={unavailable}
-                          onClick={(ev) => {
-                            ev.stopPropagation();
-                            setOpen(false);
-                            onPick('dsh', {
-                              worktree: worktreeOn && wtInspect?.available === true,
-                              agentPreset: p.id,
-                            });
-                          }}
-                          className={`flex w-full items-center gap-2 py-1.5 pl-7 pr-3 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
-                            }`}
-                        >
-                          <EngineIcon engine="dsh" size={13} />
-                          <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
-                        </button>
-                      </Tip>
-                    ))}
-                  </div>
-                );
-              }
+              // dsh 是唯一有「模式」的引擎：一级行与其它引擎同形（点它 = 用**默认模式**
+              // 一步直达），悬浮才浮出模式子菜单 —— 常驻展开会把菜单撑长、把别家引擎挤下去。
+              const hasDshSubmenu = id === 'dsh' && dshPresets.length > 0 && !unavailable;
               return (
                 <Tip key={id} content={unavailable ? t('engineNotDetectedTitle') : undefined}>
                   <button
+                    ref={id === 'dsh' ? dshRowRef : undefined}
                     disabled={unavailable}
+                    onMouseEnter={hasDshSubmenu ? () => setDshHover(true) : undefined}
+                    onMouseLeave={hasDshSubmenu ? () => setDshHover(false) : undefined}
                     onClick={(ev) => {
                       ev.stopPropagation();
+                      setDshHover(false);
+                      setDshSubmenu(null);
                       setOpen(false);
+                      // dsh 不带 agentPreset：主进程按 settings.engineDefaults.dsh.agentPreset
+                      // → dsh 侧 roster 默认 回退（即子菜单里带「默认」徽标的那一项）。
                       onPick(id, {
                         worktree: worktreeOn && wtInspect?.available === true,
                       });
@@ -1038,6 +1068,8 @@ function EnginePick({
                   >
                     <EngineIcon engine={id} size={13} />
                     <span className="min-w-0 flex-1 truncate">{ENGINE_LABELS[id]}</span>
+                    {/* 有模式可选的行挂 Chevron：否则「悬浮还有下一级」纯靠碰运气。 */}
+                    {hasDshSubmenu && <ChevronRight size={12} className="shrink-0 text-ink-faint" />}
                     {multiRootBadge && <PseudoWorkspaceBadge engine={id} />}
                   </button>
                 </Tip>
@@ -1059,6 +1091,43 @@ function EnginePick({
               </>
             )}
             </div>
+            {/* dsh 模式子菜单（悬浮浮层）：与菜单同 portal、z-30 高于菜单本体与
+                全屏关闭遮罩（z-10）；指针进浮层 = 仍在悬浮，离开走同一套 200ms 宽限。
+                点模式 = 以该模式建 dsh 会话（模式是会话身份，只能在这里/其它入口创建时定）。 */}
+            {dshSubmenu && (
+              <div
+                style={{ position: 'fixed', top: dshSubmenu.top, left: dshSubmenu.left, width: DSH_SUBMENU_WIDTH }}
+                onMouseEnter={() => setDshHover(true)}
+                onMouseLeave={() => setDshHover(false)}
+                className="z-30 max-h-[60vh] overflow-y-auto rounded-xl border border-line bg-bg-input py-1 shadow-lg"
+              >
+                <MenuSection label={t('agentPreset')} />
+                {dshPresets.map((p) => (
+                  <button
+                    key={p.id}
+                    onClick={(ev) => {
+                      ev.stopPropagation();
+                      setDshHover(false);
+                      setDshSubmenu(null);
+                      setOpen(false);
+                      onPick('dsh', {
+                        worktree: worktreeOn && wtInspect?.available === true,
+                        agentPreset: p.id,
+                      });
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
+                  >
+                    <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                    {/* 徽标 = 一级行那一步会走的模式（与主进程回退链同源）。 */}
+                    {p.id === dshDefaultPresetId && (
+                      <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">
+                        {t('defaultBadge')}
+                      </span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            )}
           </>,
           document.body,
         )}

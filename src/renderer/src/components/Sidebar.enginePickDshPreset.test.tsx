@@ -6,8 +6,10 @@
  * **会话身份**（引擎在会话跑过首个回合后即锁死 `agent-preset/locked`），落地页 /
  * 手机端新建页 / 会话内切引擎下拉都有模式入口，唯独侧栏快捷创建原先只有光秃秃的
  * 引擎行 —— 从这条入口建出来的 dsh 会话被静默钉死在设置默认模式上。
- * 本文件锁死「菜单展开模式子项 → 创建请求带 agentPreset」这条链路，含两步式
- * （先选模式再浏览目录）路径：中间态丢模式即为本缺陷的复发形态。
+ *
+ * 交互口径（用户决策）：一级行与其它引擎同形、**点它 = 用默认模式一步直达**；
+ * 悬浮 120ms 才浮出模式子菜单，子菜单里点哪个模式就以哪个模式建会话。
+ * 本文件锁死这两条路径，以及两步式（先选模式再浏览目录）的中间态保真。
  */
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import { act } from 'react';
@@ -25,6 +27,8 @@ class FakeResizeObserver {
 globalThis.ResizeObserver = FakeResizeObserver as unknown as typeof ResizeObserver;
 
 const PROJECT_CWD = 'D:\\ai-agent\\ws-x';
+/** 悬浮弹出延时 120ms —— 等到 220ms 确保 effect 里的定时器已兑现。 */
+const HOVER_WAIT_MS = 220;
 
 const baseSession = (overrides: Partial<SessionMeta>): SessionMeta => ({
   id: 's-1',
@@ -42,6 +46,19 @@ const baseSession = (overrides: Partial<SessionMeta>): SessionMeta => ({
   archived: false,
   ...overrides,
 });
+
+/** 悬浮：React 的 onMouseEnter 由 mouseout→mouseover 成对合成（实测只发 mouseover
+ *  不会进 enter 路径），relatedTarget 落在元素外即算「从外面进来」。 */
+function hover(el: Element): void {
+  el.dispatchEvent(new MouseEvent('mouseout', { bubbles: true, relatedTarget: document.body }));
+  el.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, relatedTarget: document.body }));
+}
+
+function engineRow(scope: ParentNode, label: string): HTMLButtonElement {
+  const row = [...scope.querySelectorAll('button')].find((b) => b.textContent?.includes(label));
+  expect(row).toBeTruthy();
+  return row as HTMLButtonElement;
+}
 
 /** 项目分组行上的「+」快捷新建按钮（EnginePick）。 */
 function rowPickButton(host: HTMLElement, projectName: string): HTMLButtonElement {
@@ -111,29 +128,51 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
     });
   }
 
-  function menu(): HTMLElement {
+  /** 打开项目行「+」菜单（EnginePick）。 */
+  async function openProjectMenu(): Promise<HTMLElement> {
+    await mount();
+    await act(async () => {
+      rowPickButton(container, 'ws-x').click();
+    });
     const el = document.body.querySelector('div.z-20');
     expect(el).not.toBeNull();
     return el as HTMLElement;
   }
 
-  it('项目行「+」菜单把 dsh 展开为模式子项，点模式即以该模式创建（不再静默吃设置默认值）', async () => {
-    await mount();
+  /** 悬浮 dsh 行，等悬浮延时兑现后取模式子菜单（取不到即断言失败）。
+   *  悬浮与等待必须分成两个 act：同一个 act 里状态更新要等回调结束才 flush，
+   *  弹出定时器会晚于等待开始，220ms 白等（实测踩坑）。 */
+  async function hoverDsh(menu: HTMLElement): Promise<HTMLElement> {
     await act(async () => {
-      rowPickButton(container, 'ws-x').click();
+      hover(engineRow(menu, 'DeepSeek Harness'));
     });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, HOVER_WAIT_MS));
+    });
+    const fly = document.body.querySelector('div.z-30');
+    expect(fly).not.toBeNull();
+    return fly as HTMLElement;
+  }
 
-    const el = menu();
-    // 段头显式点名「模式」——用户是奔着「选模式」来的，别让人靠猜。
-    expect(el.textContent).toContain('DeepSeek Harness · 模式');
-    // 模式行替代了原先那条「无模式」的 dsh 引擎行。
-    const presetRows = [...el.querySelectorAll('button')].filter((b) =>
-      /标准模式|极简模式/.test(b.textContent ?? ''),
-    );
-    expect(presetRows.map((b) => b.textContent)).toEqual(['标准模式', '极简模式']);
+  it('一级菜单不常驻模式行；悬浮 dsh 才浮出模式子菜单，点模式即以该模式创建', async () => {
+    const el = await openProjectMenu();
+    // 一级菜单里 dsh 与其它引擎同形（不再展开成一段模式行）。
+    expect(el.textContent).toContain('DeepSeek Harness');
+    expect(el.textContent).not.toContain('标准模式');
+    expect(document.body.querySelector('div.z-30')).toBeNull();
+
+    const fly = await hoverDsh(el);
+    expect(fly.textContent).toContain('模式');
+    const rows = [...fly.querySelectorAll('button')];
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain('标准模式');
+    expect(rows[1]!.textContent).toContain('极简模式');
+    // 未配置默认模式 → 徽标落在 roster 的 isDefault 项上（= 一级行那一步会走的模式）。
+    expect(rows[0]!.textContent).toContain('默认');
+    expect(rows[1]!.textContent).not.toContain('默认');
 
     await act(async () => {
-      presetRows.find((b) => b.textContent?.includes('极简模式'))!.click();
+      rows[1]!.click();
     });
 
     expect(createSession).toHaveBeenCalledTimes(1);
@@ -144,37 +183,61 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
     });
   });
 
-  it('非 dsh 引擎行不带 agentPreset（请求里不许凭空生出模式字段）', async () => {
-    await mount();
+  it('直接点一级 dsh 行 = 用默认模式一步直达（请求不带 agentPreset，由主进程回退链决定）', async () => {
+    const el = await openProjectMenu();
     await act(async () => {
-      rowPickButton(container, 'ws-x').click();
+      engineRow(el, 'DeepSeek Harness').click();
     });
 
-    const codexRow = [...menu().querySelectorAll('button')].find((b) => b.textContent?.includes('Codex'));
-    expect(codexRow).toBeTruthy();
+    expect(createSession).toHaveBeenCalledTimes(1);
+    expect(createSession).toHaveBeenCalledWith({ engine: 'dsh', cwd: PROJECT_CWD });
+  });
+
+  it('「默认」徽标跟随设置里的 dsh 默认模式（不是写死的 roster 默认项）', async () => {
+    useChatStore.setState({
+      settings: {
+        ...(useChatStore.getState().settings as AppSettings),
+        engineDefaults: { dsh: { agentPreset: 'minimal' } },
+      },
+    });
+    const el = await openProjectMenu();
+    const rows = [...(await hoverDsh(el)).querySelectorAll('button')];
+
+    expect(rows[0]!.textContent).not.toContain('默认');
+    expect(rows[1]!.textContent).toContain('默认');
+  });
+
+  it('非 dsh 引擎行不带 agentPreset（请求里不许凭空生出模式字段）', async () => {
+    const el = await openProjectMenu();
     await act(async () => {
-      codexRow!.click();
+      engineRow(el, 'Codex').click();
     });
 
     expect(createSession).toHaveBeenCalledWith({ engine: 'codex', cwd: PROJECT_CWD });
   });
 
-  it('模式清单未就绪时打开菜单补拉一次，且回退为普通引擎行（不阻塞建会话）', async () => {
+  it('模式清单未就绪时打开菜单补拉一次；悬浮无子菜单，一级行仍可建会话', async () => {
     const loadDshCatalog = vi.fn().mockResolvedValue(undefined);
     useChatStore.setState({ dshCatalog: null, loadDshCatalog });
 
-    await mount();
-    await act(async () => {
-      rowPickButton(container, 'ws-x').click();
-    });
-
+    const el = await openProjectMenu();
     expect(loadDshCatalog).toHaveBeenCalledTimes(1);
-    const el = menu();
-    expect(el.textContent).toContain('DeepSeek Harness');
-    expect(el.textContent).not.toContain('标准模式');
+
+    await act(async () => {
+      hover(engineRow(el, 'DeepSeek Harness'));
+    });
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, HOVER_WAIT_MS));
+    });
+    expect(document.body.querySelector('div.z-30')).toBeNull();
+
+    await act(async () => {
+      engineRow(el, 'DeepSeek Harness').click();
+    });
+    expect(createSession).toHaveBeenCalledWith({ engine: 'dsh', cwd: PROJECT_CWD });
   });
 
-  it('Projects 组头两步式（先选模式、再浏览目录）创建时模式必须一并带上', async () => {
+  it('Projects 组头两步式（先悬浮选模式、再浏览目录）创建时模式必须一并带上', async () => {
     await mount();
     const projHead = [...container.querySelectorAll('div[class*="group/head"]')].find((h) =>
       h.textContent?.includes('Projects'),
@@ -186,7 +249,10 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
       (pickBtn as HTMLButtonElement).click();
     });
 
-    const stdRow = [...menu().querySelectorAll('button')].find((b) => b.textContent?.includes('标准模式'));
+    const el = document.body.querySelector('div.z-20') as HTMLElement;
+    expect(el).not.toBeNull();
+    const rows = [...(await hoverDsh(el)).querySelectorAll('button')];
+    const stdRow = rows.find((b) => b.textContent?.includes('标准模式'));
     expect(stdRow).toBeTruthy();
     await act(async () => {
       stdRow!.click();
