@@ -138,6 +138,11 @@
 - 全部动作走 **`session.workspaceUpdate` 唯一入口**（桌面侧含信任门、指纹绑定工作区实体、引擎热重启续接）。
 - 错误分流：`ambiguous` = 同集合命中多个工作区实体，选一个重试；`untrusted` = 新根未过信任门，确认后 `trust.confirm` 再重试原动作。
 
+> **与 §4.274 的分工（勿混淆）**：本节是**会话级**工作区调整（改某个会话的目录集合 / active 目录）。
+> §4.274（2026-09-28）新增的是**实体级**命名工作区在首页的一级位置组展示与设置框（重命名），
+> 且按用户裁决**实体级移除（`workspace.remove`）不在手机端提供** —— 本节 `WorkspaceSheet` 内的
+> 「移除」指的是从**当前会话的目录集合**里摘掉某个目录，两者语义与入口完全不同，不要一并下架。
+
 ## 10. 连接稳定性 / 错误识别
 
 详见 §13 规格偏差表 — 本期桌面侧三件配套修：
@@ -879,4 +884,237 @@
 5. **动效同频机制（`data-kb-takeover`）**：接管模式下向根节点打上 `data-kb-takeover="1"`，CSS 熔断垫高过渡（`transition: none`），垫高与输入法内核逐帧完全同频贴合。
 
 > 完整实现机制与单测见独立模块文档：[04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md](04-244-mobile-keyboard-virtualkeyboard-api-takeover-and-easing-sync.md)。
+
+## 38. 中继链路与代理软件共存：域名解析绕行与直连规则兜底（2026-09-25，详见 §4.262）
+
+用户报障「开着 FlClash 时中继随机掉线，有时像断联」。排查结论：**不是网络差，是代理软件的 fake-ip DNS 把中继的域名解析掐死了** —— 中继域名在客户端就被换成 `198.18.x.x` 假地址，真实解析被推给代理内核，而内核对这些非 CN 地址要等 fallback DoH 返回（实测 **5.3 秒/个**），正好越过 `relayLeg.ts:116` 的 `handshakeTimeout: 10_000`。日志形态是固定不变的 `livedMs ≈ 10005` + `code 1006` + TLS 措辞 —— 错误信息与真因相隔三层，这次排查花了几小时。
+
+**修复两处齐备，缺一不可**（判据：让中继链路全程不需要 DNS，且连接必落 DIRECT）：
+
+1. **域名静态解析** → **Windows hosts**（`C:\Windows\System32\drivers\etc\hosts`）。实测 `dns.lookup` 优先读 hosts（正是 Node `ws` 的解析路径），且不受 TUN、订阅更新、覆写开关影响。修复后解析 **0~9ms** 且返回真实 IP。
+2. **直连规则兜底** → 代理软件里加 `GEOIP,lan` + `DOMAIN-SUFFIX,sslip.io` + 两条 `IP-CIDR,<中继IP>/32`，且必须排在 `MATCH` **之前**。**`IP-CIDR` 那条是关键** —— 实测 `sniffer.enable: false`，连接走真实 IP 时 `DOMAIN` 规则不命中，只能靠它。
+
+**FlClash 特定结论**（0.8.98 实测）：机场订阅**不能改文件**（每次订阅更新整份重写），要写它的持久层 —— `database.sqlite` 的全局规则（`profile_id=NULL`，源码 `queryAddedRules` 的 WHERE 含 `profileId.isNull()` → 对每个配置生效）+ Windows hosts。写入两个坑：规则动作要用 drift 枚举名（`DOMAIN_SUFFIX` 而非 `DOMAIN-SUFFIX`），`rules.id` 是 18 位雪花号必须 `CAST AS TEXT` 读写。**不需要重启 FlClash** —— `_setupConfig` 每次都重新查库，切配置即生效。**不要走「退出 FlClash → 改文件」**：本机 `claude` 进程连着 `127.0.0.1:7890` 且 `NO_PROXY` 未设置（退出即自断），且 `minimizeOnExit: true` 下 `savePreferences` 会用内存值覆盖文件。
+
+## 39. 移动端首页赛马提示条左滑隐藏与「有新通知再出现」（2026-09-26，详见 §4.128 同族手势契约）
+
+### 1. 业务痛点与设计遗漏
+
+1. **失败通知永久驻留**：用户在手机端跑了一场未交付的赛马后，首页顶部的金色提示条（「赛马需要处理」）此后**每次打开首页都挂在最上方**。该赛马已终结、已看过、也已决定不再处理，但提示条没有任何退出通道 —— 既不能点掉，也不能左滑，用户只能长期忍受一条对自己已无信息量的横幅；
+2. **同族行条早有统一心智，唯独首页提示条缺席**：输入框上方的待办（`PlanWidget`）、代码变更（`ChangesStatusPill`）、影子 git 判拒（`ShadowGitPill`）早已落地「左滑隐藏 → 内容真更新自动重现」的 Snooze 契约（§4.128 / 契约 216），首页赛马提示条是**唯一没接进这套心智的常驻提示**，属功能设计遗漏；
+3. **「隐藏」与「永不打扰」的边界未定义**：若只做「永久关闭」，用户会漏掉**同一场赛马重试后再次失败**这类必须知道的新进展；若只做「本次会话内隐藏」，冷启动/换设备又会被同一条旧通知反复打扰。需要一个明确的签名口径来区分「同一条通知」与「新的通知」。
+
+### 2. 核心架构与落地细节
+
+1. **共享单一真源（`@shared/raceNotice.ts`）**：新增纯函数模块，导出 `raceNoticeSignature(race)` 与 `resolveVisibleRaceNotice(race, dismissed)`。签名 = `id | stage | 打断位 | 未交付位 | error 正文 | updatedAt`：
+   - **id** —— 换一场赛马就是另一条通知；
+   - **stage / 打断位 / 未交付位 / error** —— 同一场赛马的**状态真变化**（流转、被重启打断、异常终结、错误内容改变）必须换签名；
+   - **updatedAt** —— 赛马的 `updatedAt` 只由 `RaceOrchestrator.touch()` 在**真实状态写入**时推进（阶段切换 / 产物落定 / 采纳决策 / 重试 / 失败落账 / 角色 spawn），与「有新进展」同义。**这一项是「重试后再次失败仍能通知到」的关键**：不带上它，`stage=done + delivered=false + error` 完全相同的第二次失败会被旧关闭记忆一起吞掉；
+   - 该模块只声明两端协议类型的**共有字段子集**（`RaceNoticeLike`），不把任一端协议类型带进 `shared`（与 `changesVisibility` 同口径，`check-reuse` 的 R2 shared 纯净性门禁通过）。
+2. **关闭记忆按赛马键控持久化（`remoteStore`）**：新增 `raceNoticeDismissed: Record<raceId, signature>` + `dismissRaceNotice(raceId, signature)`，localStorage 键 `cs.raceNoticeDismissed`，读写走既有 `@shared/dismissedRails` 的解析/序列化真源（脏值丢弃、不抛）。与 `changesDismissed` / `shadowRefusalDismissed` / `planDismissed` 同构：**关掉一次即跨启动记住**，不必每次进首页重新滑。
+3. **手势容器复用（`SwipeRail`）**：`SwipeRail` 增加可选 `className` / `style` 透传（外框外观由调用方接管），首页提示条以 `<SwipeRail className="rounded-[18px]" style={金卡背景+描边}>` 包裹，**复用同一套手势动力学**（轻滑 24px 吸附露出「隐藏」胶囊 / 贯穿 110px 直滑隐藏 / 露出态点内容收回 / Toast 撤销），不为首页另写一套滑动手势。外观保持原有圆角金卡，行条内部的按压反馈由 `active:scale-[0.98]` 改为 `active:opacity-90`（缩放会让包裹层与卡片圆角错位）。
+   - **顺带修掉一处既有隐患**：分隔线原先写成 `borderTop: separator ? … : undefined`。React 对「长属性 + 分属性同时出现」有明确规则 —— 分属性优先，且 `undefined` 分属性会被视为**清空该长属性**，于是调用方 `style` 里传入的整体 `border` 会被一并抹掉（首页金卡正是这样丢描边的，由新增单测当场抓出）。现改为**按需追加**（`...(separator ? { borderTop: … } : null)`），既有调用方（`separator` 只追加上边线、无自定义 `style`）行为不变。
+4. **离场窗口内的竞态守卫（`HomePage`）**：关闭记忆**不在滑动那一刻写**，而是在 `rail-row-out` 动画末尾（210ms）才落库，且以**届时最新**的赛马快照为准 —— 动画窗口内赛马若已换代 / 已推进（签名变化），则放弃落库，让新通知原地留在屏幕上；离场态本身也派生自「正在关闭的签名」（`dismissingRaceSig === 当前签名`），签名一变离场动画自动失效、行条带新内容弹出（与 `ChangesStatusPill` / `ShadowGitPill` 同手法）。
+5. **提示条隐藏后空态语义同步**：首页空态判定由 `!activeHomeRace` 改为 `!homeRaceNotice` —— 提示条被用户隐藏后，若列表也为空，应正常显示「暂无会话」，而不是被一条已隐藏的提示条顶住。
+
+### 3. 用户可见行为
+
+| 操作 | 结果 |
+| :--- | :--- |
+| 首页赛马提示条左滑贯穿 / 轻滑后点「隐藏」 | 提示条平滑离场消失，弹出带「撤销」的 Toast（文案：赛马提醒已隐藏，有新进展时会自动出现） |
+| 同一状态再次打开首页 / 重启 PWA | **保持隐藏**（关闭记忆落 localStorage，按赛马 id + 签名键控） |
+| 同一场赛马重试后再次失败 | **自动重新浮现**（`updatedAt` 推进 → 签名变化） |
+| 赛马进入下一阶段 / 被重启打断 / 换了另一场赛马 | **自动重新浮现** |
+| 点 Toast「撤销」 | 立即恢复显示（清空该赛马的关闭签名） |
+
+> 隐藏只作用于**首页提示条**，不影响赛马本体：赛马页入口、会话内输入框上方的 `RaceStatusPill`、侧栏角色状态标记全部照常。
+
+### 4. 验证
+
+1. **共享纯函数单测**（`src/shared/raceNotice.test.ts`，10 例）：签名恒等 / 换代 / 流转 / `updatedAt` 推进 / 打断位 / 未交付位 / 错误内容变化各自换签名，`resolveVisibleRaceNotice` 三分支（无赛马 → null、签名一致 → 隐藏、签名不同 → 展示）；
+2. **UI 接线单测**（`mobile/src/pages/HomePage.raceNoticeDismiss.test.tsx`，10 例）：提示条渲染、包裹层圆角金卡外观（圆角/背景/描边在 `SwipeRail` 外框、内层按钮不再裁切）、左滑贯穿后离场并写入关闭签名、同状态保持隐藏、`updatedAt` 推进后重现、换赛马后重现、Toast 撤销恢复、运行中赛马同样可隐藏并在进展后重现、离场动画窗口内赛马已推进时放弃落库（新通知不被旧关闭记忆吞掉）、放弃落库后不留陈旧离场签名（赛马回到同一签名时行条正常可见）；
+3. **回归**：`mobile/src/pages` 全量 **225 例 / 42 文件**、既有行条套件（`SwipeRail` 6 / `ShadowGitPill` 6 / `ChangesStatusPill` 11 / `PlanWidget` 7 = **30 例**）、`HomePage.raceStrip` 既有赛马条套件 **3 例** 全绿；`typecheck:mobile` / `check-reuse`（含 shared 纯净性 R2）/ `hooks-guard` 门禁零错误；
+4. **防假绿验证**：把 `SwipeRail` 的 `border` 修复改回 `undefined` 写法 → 新增单测**立刻变红**（`expected '' to contain 'rgba(0, 0, 0, 0.1)'`），证明该断言真正守着这条行为而非同义反复。
+
+### 5. 改动文件清单
+
+| 文件路径 | 改动说明 |
+| :--- | :--- |
+| `src/shared/raceNotice.ts` | 新增：提示签名与可见性判定纯函数（跨端唯一真源） |
+| `src/shared/raceNotice.test.ts` | 新增：签名与可见性契约单测（10 例） |
+| `mobile/src/components/SwipeRail.tsx` | `className` / `style` 透传，供调用方接管外框外观（首页金卡） |
+| `mobile/src/pages/HomePage.tsx` | 提示条接入 `SwipeRail` + 关闭记忆 + 离场竞态守卫 + 空态判定改用可见性结果 |
+| `mobile/src/store/remoteStore.ts` | `raceNoticeDismissed` 状态与 `dismissRaceNotice`，localStorage 键 `cs.raceNoticeDismissed` |
+| `mobile/src/i18n/{zh,en,types}.ts` | 新增 `raceNoticeDismissToast` 词条 |
+| `mobile/src/components/SwipeRail.test.tsx` | 新增 2 例：调用方 `style` 的四边描边不被 `separator` 抹掉、未传 `style` 时保持原 rails 外观 |
+| `mobile/src/pages/HomePage.raceNoticeDismiss.test.tsx` | 新增：左滑隐藏与新通知重现的 UI 契约单测（10 例） |
+
+> 完整因果链、其它代理软件的等价配置、验证方法与明确不做的边界见独立模块文档：[04-262-relay-proxy-coexistence-dns-bypass.md](04-262-relay-proxy-coexistence-dns-bypass.md)。
+## 40. 工具卡大正文按需下发（`*Deferred` + `messageBody`，2026-09-26，详见 §4.218 与契约 225）
+
+手机端此前收到的是**被投影砍过的**工具卡正文（输出尾截 4KB、命令中截 4KB、过程流截最近 120 条 + 各字段截断），长会话里点开一张卡只能读到半句。去截断（§4.218 §9）后正文全量随帧下发，另一个问题随之暴露：**首屏字节**。本机实测一条子代理密集会话（2986 条 / 28.83MB）的 `progress.transcript` 单项就 **18.49MB**，局域网整段加载直接被拖垮。
+
+**为什么偏偏是局域网变慢**（用户报障「最近局域网打开对话不如之前快了」的真因）：局域网 RTT 恒低于 `fullLoadRttThreshold`（默认 200ms，§24），因而恒走**整段加载**分支 —— 该分支要**全部历史到齐才提交首屏**（这是刻意的零抖动设计），于是首屏时间 ∝ 会话**总投影字节**。高延迟链路走渐进式尾窗，反而先出画面。会话越大越慢（本机 442 个会话中位 0.84MB / p90 5.57MB / 最大 81MB），故只有长活跃会话可感 —— 与「最近才变慢、短会话无感」的主观描述吻合。桌面端走 IPC 拉原始消息、不经该投影，故桌面无此退化。
+
+**收口口径 = 内容一律全文，只把「传输时机」挪到用户展开时。**
+
+### 1. 投影侧（`src/main/remote/settingsProjection.ts`）
+
+- 阈值 `REMOTE_BODY_INLINE_MAX = 4096`；判据 `shouldDeferBody(text, status)`：**仅终态**且超阈值才 defer（`pending` / `in_progress` 一律内联 —— 流式中的卡靠随帧正文直播，defer 会让「正在跑」的卡展开时看不到已产出的输出）。
+- 标记字段：工具卡 `detailDeferred` / `commandDeferred`；子代理过程流 `eventsDeferred` / `tailDeferred` / `transcriptDeferred`（三个大数组各自独立判定 —— 实测它们不是同一个量级，只修 `detail` 会让子代理密集会话依旧慢）。
+- **阈值判据只存在于主进程**：线上只传布尔标记，消费端永不感知该常量，故不存在「两端口径边界」。
+- 条数不再二次收窄（旧 `TRANSCRIPT_REMOTE_MAX = 120` 已删）：上限由上游环形窗口单点承担。
+
+### 2. 取回通道（`src/main/remote/rpcHandler.ts`）
+
+- `session.messageBody { sessionId, messageId }` 与会话面守卫一致（含 sidechat 允许归档）。
+- `race.messageBody { raceId, role, messageId }` **必须单独一条** —— 赛马角色会话带 `raceId`，被会话面守卫按 4004 拒（赛马会话不进 session 面是既有防线），而 `race.messages` 的投影同样带 `*Deferred` 标记；不提供这条通道就等于把泳道里的大正文变成不可达。信任边界与 `race.messages` 完全一致。
+- 两者共用 `messageBodyOf`：按 id 找该条 `tool_call`，**恒回全文、永不截断**；handler 内不做 defer 判断（幂等 —— 客户端重复取回无副作用）。
+
+### 3. 手机端消费（`mobile/src/`）
+
+- `store/remoteStore.ts`：`messageBodies` 按 `sessionId:messageId` 缓存 + 在途去重；`loadMessageBody` / `loadRaceMessageBody` 失败返回 `false`（调用方一律容忍，卡保持折叠且可重试）。
+- `components/sessionScope.ts`：`SessionIdContext`（卡组件拿不到 sessionId，用 context 比五层 prop drilling 聚焦；独立成文件避免 `TurnParts ⇄ SessionPage` 循环引用）+ `MessageBodyFetcherContext`（缺省走会话面通道，赛马泳道用 Provider 覆盖成 `race.messageBody`）。
+- `components/TurnParts.tsx` 的 `useMessageBody`：**不预取** —— 任何无手势回填都会改变已渲染卡的高度，可能顶动正在阅读的视口；展开与放大走 **fetch-then-open**（未随帧时先取回、到位再开，抽屉内容一次性就位、无二次布局）。
+- 展开性判据 `hasDetail` 必须把 `*Deferred` 标记算进去（否则带标记的卡展不开、正文不可达）；判据**不能只看「卡里有没有内容」** —— task 卡的 summary（`detail`）恒内联，若把它算作「已就位」，只 defer 了 transcript 的卡会直接展开成空的。
+- **判据一律只看「未随帧的字段是否仍未到手」（`deferredMissing`），不看卡里有没有别的内联内容**：ShellCard 的**主导形态**恰是「命令短（内联）+ 输出超阈值（deferred）」—— 若 `onToggle` 写成 `open || cmd || out` 短路，这类卡会直接展开、只显示 `COMMAND` 段，**输出永远取不回**（无 spinner、无重试入口），是内容可见性回归。四处卡（ToolLine / ShellCard / EditCard / TaskCard）同此口径。
+- **代理间消息卡（`SendMessage` / `ListAgents`）必须「先取回再人话化」**：`agentMessageDetail` 只读 `msg.detail`，defer 后恒 `undefined`；若直接取原始 JSON 当展开正文，展开区会从「动词 + 对象 + 明细」退化成人话化前的 JSON。修法是先合成 `rawDetail = msg.detail ?? body?.detail`，再喂给 `agentMessageDetail`，**末位仍保留 `?? rawDetail`** —— 既有契约「解析不出时原文照常进展开区（不吞原文）」不可丢（首版漏了这一位，被既有用例 `TurnParts.agentMessage.test.tsx` 当场抓住）。
+- **取回中的加载反馈只替换既有固定尺寸槽位的内容**（ShellCard/ToolLine 的 12px chevron、TaskCard 卡头 24px 图标圈、放大按钮 13px 图标），不新增行或容器 —— 中继高 RTT 下否则表现为「点了没反应 → 突然展开」。
+
+### 4. 验证
+
+- `src/main/remote/rpcHandler.messageBody.test.ts`（7 例）：会话面取回、赛马面取回（含「角色会话被会话面 4004 拒、race 面可取回」的真守卫链路）、跨会话 / 跨角色越权拒绝、`message_not_found`。
+- `mobile/src/components/TurnParts.deferredBody.test.tsx`（7 例）：标记驱动可展开、fetch-then-open、失败保持折叠可重试、**ShellCard 混合态（命令内联 + 输出 deferred）必须取回输出**、全部内联时不触发取回。
+- 字节收益探针 `src/main/remote/_probeDeferBytes.test.ts`（真实会话数据、未设环境变量时跳过）：`b540fad4`（5900 条 / 80.19MB）源 → 新投影 **6.24MB（−92.2%）**、旧截断口径 9.15MB；`6a59f208`（2986 条 / 28.83MB）源 → **7.78MB（−73.0%）**、旧截断口径 16.53MB —— 即与去截断前的旧截断口径同量级，而不是把问题从「内联」搬到「标记」。
+- **如实说明（往返次数未达规划值）**：规划时预测整段加载往返 ≤2 次，**实测 15 次**（`6a59f208` 为 10 次）。次数受既有「冷启动首拉 50 条 + 未超目标才翻倍」的自适应分页算法约束，即便每页远低于 4MiB 目标也要 15 次才覆盖 5900 条。真正被消除的是**每页字节**（80.19MB → 6.24MB），首屏时间随之回落；往返次数不是本次瓶颈，故探针判据钉「不劣化（≤20）」而非追求极小值。
+- **可失败性自检**（契约 203）：把 ShellCard 判据改回 `cmd || out` 短路 → 恰为该混合态用例转红；把 `sessionMessageBody` 的 `raceId` 检查删掉 → 恰为赛马守卫用例转红；两处还原后全绿。
+- 取回中的加载反馈只替换**既有固定尺寸槽位**的内容（chevron 12px / 卡头图标圈 24px / maximize 13px），不新增行或容器 —— 卡头几何零变化（用例以「卡头子元素数量不变」作结构性代理断言）。
+- **待用户实测**：手机端真机展开长卡的首屏体感与取回延迟（本机只验证到投影字节与单测层面）。
+
+## 41. 手机端日志系统与启动闪退取证（2026-09-27，详见契约 224 与 docs/logging.md §9）
+
+用户反馈「手机端有时候打开 PWA 立刻闪退，要点很多次才能进来」。此前手机端**零留痕**（`main.tsx` 只 `console.error`，全仓无 bootCount/lastError），这类问题只能靠反推。
+
+### 1. 真机证据（解析 15 天 `main-*.jsonl` 归因）
+
+| 指标 | 数值 |
+|---|---|
+| 冷启动连接（距上次断开 >60s） | 827 |
+| **冷启动即闪退**（socket <1500ms 内断开且**从未完成 auth**） | **102 次 = 12.3%** |
+| 正常连接 connect→auth 延迟 | p50 61ms / p90 334ms / p99 1451ms |
+| 闪退 socket 存活时长 | 0–1391ms，**全部 < 正常 p99** |
+
+- 已排除：中继主动关闭（`relay.js` 只在收到 close 后才发 peerGone）、桌面腿抖动（±3s 窗口核对无抖动）。
+- 桌面**确实会**主动关未认证连接（15 天 8 次：`unauth conn timeout` 6 + `too many auth failures` 2），占未认证断连 5.9%，归因时不可排除。
+- 最可能形态：**新页面启动后在建连/认证窗口内被销毁** —— 20 例实测「新连接先建立并认证成功、旧连接在 2–704ms 后才消失」。
+- **分析纪律（踩过的坑）**：`gone == null` 的连接不能当作「存活」（跨天分片 / peerGone 未落盘，实测占 4.3%）。曾据此误得「80 例双页面并存」，严格口径（伙伴有明确关闭时间且真重叠）复核后为 0 例。
+
+### 2. 机制：本地同步面包屑 + 下次启动回传
+
+闪退发生在 auth 之前，**实时上报来不及发出**，故：
+
+- `mobile/index.html` 内联 `boot0` 探针（早于页面 JS）：记 `navType` / `activationStart` / sessionStorage 残留 / standalone 模式 —— 唯一能覆盖「死在模块加载前」的窗口。
+- `mobile/src/log/bootTrace.ts`：每次 `mark()` **同步写 localStorage**，记里程碑与 `lastMarkAt`（相对启动的毫秒偏移）。renderer 被强杀不给回调机会，只有已落盘的偏移才是可信存活证据。
+- 下次启动读回 → `classifyPrevBoot`（**纯逻辑放 `src/shared/bootTrace.ts`**，契约 24 双端共享）→ 真异常压入待上报缓冲 → 连接 ready 后经 `device.logs` 回传。
+- 里程碑埋点：`boot`/`script`/`render`/`mount`/`hydrated`/`ws_open`/`auth_ok`/`ready`/`hidden`。
+
+### 3. 分类判据（改判据前必读）
+
+五档 + 置信度，**宁可标 `unknown` 也不误判**：`first` / `clean` / `crash` / `crash-suspect` / `reload-crash` / `backgrounded` / `unknown`。
+
+- **主证据是 `lastMarkAt`，不是 sessionStorage**：Android WebAPK 是单实例 Activity，Activity 重建时 Chromium 保留同一 browsing context 的 sessionStorage，用它判「窗口被销毁」会**静默漏报**真闪退（最危险的失败模式）。
+- 未配对（无 `ws_open` 里程碑）判 `clean`：配对页永远到不了 auth_ok，否则每次打开都被误报。
+- `hiddenAt` 即最后一次写盘 → `backgrounded` 不报；但 `lastMarkAt` **远早于** `hiddenAt` 说明隐藏前就死了，是真闪退。
+
+### 4. 桌面侧落盘（独立第三流）
+
+- `src/main/log/logger.ts`：抽 `writeEntries(stream, entries)` 共享实现（遵守 `check-reuse.mjs` R1），新增 `writeMobileLogs` → `mobile-YYYY-MM-DD.jsonl`；**同步扩 `sweepOldShards` 白名单正则为 `^(main|renderer|mobile)-`**（漏改则手机日志永不清理且无任何报错）；文件头流清单注释同步。
+- `src/main/remote/rpcHandler.ts`：新增 `device.logs`，形状校验后落盘；**设备/连接信息以桌面 `ctx` 为权威，不采信手机自报**；启动结论以 **warn 级** `mobile boot verdict` 记录（便于按 `outcome` 聚合统计闪退率）。
+- 手机端 `mlog`（`mobile/src/log/logger.ts`）三条流量自保：仅 `warn`/`error` 上网络、`error` 冲刷带 500ms 门控（连发会撞桌面 `RATE_BURST=90` / `RATE_OVER_LIMIT_CLOSE=50` 把连接打死）、sink 未注册时 `flush()` 保留缓冲不清空（否则首屏日志被静默丢弃）。
+- 上报去重：**仅在收到 `{ok:true}` 后**才 ack 清除；失败（含旧桌面 `-32601`）不重试、不外抛、不弹 toast，留到下次启动再试。
+
+### 5. 有界性
+
+单条记录 ≤4096 字符（与桌面 `DATA_MAX_CHARS` 同口径）；超长时**渐进降级**（丢 errors → 丢 marks → 瘦身版），**`lastMarkAt` 在任何降级档位都存活**。异常记录环形缓冲 8 条；marks ≤24；errors ≤5（message 200 / stack 300 字符）；单次上报 ≤50 条。
+
+> 实测发现并修正：记录上限 2048 与「5 条错误明细（message 200 + 完整 stack 500）」在数值上不相容 —— 5 条满额错误 ≈2800 字符必然触发降级，**errors 永远留不下一条**。故上限提到 4096、stack 收到 300（完整调用链走 `mlog` 实时通道）。
+
+### 6. 验证
+
+- `src/shared/bootTrace.test.ts`（18 例）：分类矩阵穷举，含 `crash-suspect`（WebAPK 复用 context，核心锚点）、未配对判 `clean`、`backgrounded` 不报、`hiddenAt` 早于死亡判闪退、记录损坏降级。
+- `mobile/src/log/bootTrace.test.ts`（12 例）+ `logger.test.ts`（6 例）：同步写盘、降级链保 `lastMarkAt`、去重 ack、三条流量自保锚点。
+- `src/main/log/logger.test.ts`（6 例）：mobile 流落盘、**sweep 白名单含 mobile-（漏改回归锚点）**、脱敏与截断复用生效。
+- `src/main/remote/rpcHandler.deviceLogs.test.ts`（8 例）：形状校验、超长截断、**手机伪造 deviceId 被桌面覆盖**、坏帧跳过不整批失败。
+- **待用户真机实测**：等自然闪退一次后核对 verdict 与里程碑序列（本机只验证到单测与落盘链路层面）。
+
+## 42. 缺失构建产物回落根治：hash 产物必须真 404 且不可缓存（2026-09-26）
+
+用户报障「怎么 PWA 打开就闪退啊，网页端可以的」，追问「现在又好了。。。」。
+
+### 1. 根因（功能设计遗漏 / 静态托管行为收口）
+
+两处静态托管（VPS 的 Caddy、局域网中继 `relay.js` 的 `serveStatic`）都按「找不到文件就回落 `index.html`」规划 —— 这对 **SPA 虚拟路由**是对的，但**漏掉了「带内容 hash 的构建产物」这一类路径**，两类路径被同一套规则吞掉：
+
+```
+GET /assets/index-<hash>.js   →  200 OK
+  Content-Type: text/html; charset=utf-8              ← 入口 HTML 顶替 JS 的位置
+  Cache-Control: public, max-age=31536000, immutable   ← 且被缓存一年
+```
+
+三重放大：① ES module 被 MIME 校验直接拦下（`Failed to load module script`），**应用根本不启动**（白屏/闪退）；② `immutable` 让这份 HTML 被浏览器存一年，**此后无法自愈**（即便产物补齐、即便重启手机）；③ 命中条件极窄，表现为「偶发、过一会儿又好了」。
+
+**触发窗口**：发版期旧 hash 已删、新 hash 未落盘 —— `deploy-lan.mjs` 是 `rm -rf` 后 `cpSync` 重建，Vite 打包也会先清空 `dist`；手机端恰好在这几秒内冷启动（WebAPK 冷启动会重新拉取全部资源）即中招。用户看到的「过一会儿又好了」正是产物补齐后新会话不再命中那条被缓存的 HTML。
+
+### 2. 改法（两条腿 + 部署核验）
+
+- **`relay.js`（局域网腿）**：缺失的**带扩展名**路径直接 `404` + `Cache-Control: no-store`，绝不回落入口页；只有**无扩展名**的路径才当作 SPA 虚拟路由回落。判定用 `path.extname(safePath) !== ''`，并把目标存在性抽成 `targetExists` 复用于后续 `isFallback` 分支。
+- **Caddyfile 模板（`install.sh` / `deploy-standalone.sh`，VPS 腿）**：`/assets/*` 独立 `handle` 块内 `try_files {path} =404` 短路；错误响应经站点级 `handle_errors` 打 `no-store`（否则发版窗口期落下的 404 会被存住，产物补齐后仍拿旧 404 顶替）。
+  - **指令序陷阱（实测踩坑）**：`try_files` 在 Caddy 指令序中**先于** `handle`。若把 `/assets/*` 块**嵌套**进含 `try_files` 的 `handle` 内，外层 SPA 回落会先命中，`=404` 永不生效（本机以真实 Caddy 二进制 `caddy adapt` 逐层核对路由树后确认）。两块必须**同级并列**。
+  - `handle_errors` 必须置于**站点级**（Caddy 不允许嵌套在 `handle` 内）。
+- **`deploy-all.mjs`**：补 Caddyfile **自动对账部署**（模板唯一真源 = `install.sh` 的 heredoc，解析后与线上 md5 比对，有差异才 `validate` → `install` → `systemctl reload`）。此前模板改了线上不部署 = 修复永远不生效（与 2026-09-24 中继本体「改了没部署」事故同型）。
+- **双端部署核验**：`deploy-all.mjs`（VPS）与 `deploy-lan.mjs`（局域网）在收尾各加一条「入口 HTML 引用的 hash 产物可取且 MIME 正确」核验，把发版撕裂窗口暴露在部署日志里（拿到 `text/html` 即显式失败）。
+
+### 3. 用户可见行为
+
+- 发版窗口期内手机冷启动：拿到 **404**（浏览器按正常失败重试/报错），而不是**被缓存一年的白屏**；产物补齐后刷新即恢复，无需清缓存。
+- 正常运行期完全无感：真实产物仍是 `200` + `immutable` + 预压缩（brotli），SPA 虚拟路由仍回落入口页。
+
+### 4. 验证
+
+- 新增 `src/main/remote/relayStaticFallback.test.ts`（6 例，**真起 relay 子进程发 HTTP**，非字符串匹配）：缺失 `.js` / `.css` 必须 404 且 `content-type` 非 HTML、缓存头含 `no-store`；真实产物仍 `200` + `immutable`；无扩展名 SPA 路由仍回落入口页；根路径/入口文件仍 `no-cache`；JSON 产物不误判为缺失。
+- **契约 203 可失败性自检**：临时把 `relay.js` 还原为「无条件回落」旧行为 → 该 2 例（缺失 `.js` / `.css`）精确转红，还原即绿。
+- **真实 Caddy 二进制端到端**：以 `caddy validate` + `caddy adapt` 校验两份渲染模板，并用真实实例做 A/B —— 修复前 `/assets/*-MISSING.js` 返回 `200 text/html + immutable`，修复后返回 `404 text/plain + no-store`；真实产物与 SPA 路由行为不变。
+- **线上生效实测**：VPS 已 `reload`、局域网中继已重启；两腿缺失产物均 `404 text/plain`、真实产物均 `200` + 正确 MIME。
+- 既有 `relayPayloadLimit.test.ts`（2 例）与 `lanRelayReclaim.test.ts`（7 例）保持全绿。
+
+### 5. 诚实边界（记录在案）
+
+- `deploy-lan.mjs` 的 `cpSync` 重建窗口本身**未消除**（改临时目录 + 原子替换会扩大改动面），本次只做「把它暴露出来」——核验会在撕裂时显式报错。
+- 静态托管对**无扩展名**路径仍回落入口页，故形如 `/assets/foo`（无扩展名）的缺失路径仍会拿到 HTML；真实产物恒带 `.js` / `.css` 扩展名，不构成实际风险。
+
 > [← 返回总览](../index.md)
+
+### 7. 真机实测：首个判据 bug 与修正（2026-09-28）
+
+日志系统部署后用户即反馈「刚刚 PWA 闪退点了好几次才进来」。查当日日志，**闪退确实被记录到了，但一条 verdict 都没上报**（`boots: 0`）—— 判据有真 bug。
+
+**证据链**：
+- 当日 `mobile nav trace` 14 条（SW 侧导航取证工作正常），`client connected` 127 条。
+- 逐条比对发现 **3 条孤儿导航**：SW 记录到页面导航，但之后**从未出现任何 WebSocket 连接**（如 10:37:34 / 10:39:13 / 10:41:07）。
+- 21:08 那次：旧连接断开 → 21:08:23 SW 记录导航 → **直到 21:10:24 才出现下一个 client connected**，中间近 2 分钟零连接 —— 正是用户描述的「点好几次才进来」。
+
+**根因**：分类判据第 4 条写的是「无 `ws_open` 里程碑 → `clean`」，本意是挡配对页假阳性，但它把**最常见的闪退形态（死在 `ws_open` 之前）一起吞了** —— 页面起来了、准备连、但连接根本没建起来，此时只有 `boot:mark`、没有 `ws_open`，于是被判成「从未打算连接」的正常态。
+
+**修正**：新增 `connect_intent` 里程碑（由 `RpcClient.connect()` 在**建连前**打点），判据改为「无 `connect_intent` → `clean`」。这样能区分：
+- 从未打算连（配对页，正常）→ `clean`
+- 打算连但连接没建起来（**真闪退**）→ `crash` ✓
+- 连上了但没到 auth（真闪退）→ `crash` ✓
+
+`slimBootRecord`（配额降级形态）同步改为保住 `connect_intent` —— 否则降级后会把真闪退重新判成 clean，又变回静默漏报。
+
+**新增回归锚点**（3 例）：
+- `classifyPrevBoot`：有 `connect_intent` 无 `ws_open` → `crash`（核心锚点）
+- 采集层：只 mark 到 `connect_intent` 就"死掉" → 进待上报缓冲且 `outcome === 'crash'`
+- 默认测试夹具补 `connect_intent`（否则所有 crash 用例会静默变成 clean）
+
+**同时观察到的第二个缺口**：SW 导航取证的 `aliveClients` 至今全为 0。这**不能**作为「没有新旧页面并存」的结论 —— 该字段是 SW 内 `clients.matchAll()` 在**导航请求到达时**的计数，而按定义此时新 client 尚未注册、旧 client 若已销毁也为 0，故 0 是预期值而非证据。要证实「新页面顶旧页面」需要改在**导航之后**（如 SW 的 `activate` 或页面侧启动时）再取一次计数，本次未做。

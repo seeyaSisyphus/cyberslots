@@ -13,6 +13,31 @@
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-status-bar-style" content="default" />
     <script>
+      // boot0 — 页面 JS 执行前的**最早探针**。覆盖「白屏/闪退发生在模块加载之前」的
+      // 窗口：那时 main.tsx 根本不会跑，任何模块内的埋点都拿不到现场。
+      // 只做一次同步 localStorage 写（约 700B，不占 bundle、不阻塞首屏）。
+      (function() {
+        try {
+          var nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
+          var prevId = null;
+          try { prevId = sessionStorage.getItem('cs_mobile_boot_id'); } catch (e) {}
+          localStorage.setItem('cs_mobile_boot0', JSON.stringify({
+            at: Date.now(),
+            t0: Math.round(performance.now()),
+            navType: nav ? nav.type : 'unknown',
+            activationStart: nav && typeof nav.activationStart === 'number' ? Math.round(nav.activationStart) : -1,
+            sessionBootId: prevId,          // 同 browsing context 复用的证据
+            winName: window.name || '',      // 同 tab 保留 / 新 tab 为空
+            href: location.href.slice(0, 200),
+            mode: (window.matchMedia && matchMedia('(display-mode: standalone)').matches) ? 'standalone' : 'browser',
+            dpr: window.devicePixelRatio || 0,
+            mem: navigator.deviceMemory || 0,
+            cpu: navigator.hardwareConcurrency || 0
+          }));
+        } catch (e) {}
+      })();
+    </script>
+    <script>
       (function() {
         try {
           // 首帧铺底与 theme/index.ts 默认主题一致，避免页面首帧与启动屏之间闪色

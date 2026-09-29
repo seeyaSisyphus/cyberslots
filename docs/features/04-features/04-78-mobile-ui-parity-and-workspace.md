@@ -68,6 +68,11 @@
   - **when**：相对时间（`relative()`）推至行尾右对齐。
   - 行内对齐：行容器 `items-baseline` + 图标与徽标 `self-center`。
 
+> **演进（2026-09-28，§4.274）**：本节确立的「行内显示**当前 active 目录** + `+N`」分工保持不变，
+> 但**组头**从此承担「工作区身份」：首页按位置分组新增命名工作区一级组（`workspaceId` 聚合、
+> Layers 图标 + 实体名 + 「N 目录」胶囊 + 左滑设置），桌面自定义的工作区名不再在手机端不可见。
+> 数据链路相应补齐 `SessionSummary.workspaceId` 与 `PublicSettings.workspaces`。
+
 ### ⑤ 本机已读账（功能设计遗漏收口）
 
 - **问题根因**：
