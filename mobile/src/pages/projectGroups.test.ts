@@ -15,10 +15,15 @@ import { pathKey } from '@shared/remote';
 import { baseName } from '@shared/format';
 import { groupSessionsByProject, projectRawKey } from './projectGroups';
 
-type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource'>;
+type Mini = Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'>;
 
 const work = (cwd: string, worktreeSource?: string): Mini => ({ chatMode: 'work', cwd, worktreeSource });
 const chat = (): Mini => ({ chatMode: 'chat', cwd: '' });
+/** 工作区会话：cwd 是 active 目录（可随 slot 切换），workspaceId 才是身份。 */
+const inWs = (workspaceId: string, cwd: string, worktreeSource?: string): Mini => ({ chatMode: 'work', cwd, worktreeSource, workspaceId });
+const WS: ReadonlyArray<{ id: string; name: string; folderCount: number }> = [
+  { id: 'ws-agents', name: 'agents', folderCount: 2 },
+];
 
 describe('pathKey（@shared/remote 真源）', () => {
   it('反斜杠 / 正斜杠 / 大小写 / 尾斜杠归一为同一键', () => {
@@ -47,24 +52,57 @@ describe('baseName（@shared/format 真源）', () => {
 
 describe('groupSessionsByProject', () => {
   it('同一目录的正反斜杠写法合并为一组，标题取首个原始写法的末段', () => {
-    const groups = groupSessionsByProject([work('D:/ai-agent/cyberslots'), work('D:\\ai-agent\\cyberslots')]);
+    const groups = groupSessionsByProject([work('D:/ai-agent/cyberslots'), work('D:\\ai-agent\\cyberslots')], []);
     expect(groups).toHaveLength(1);
     expect(groups[0]!.label).toBe('cyberslots');
     expect(groups[0]!.sessions).toHaveLength(2);
   });
 
   it('worktree 会话与源目录普通会话同组（不单列隔离检出目录）', () => {
-    const groups = groupSessionsByProject([
-      work('D:/ai-agent/cyberslots'),
-      work('C:\\wt\\cs-0906-ab12', 'D:\\ai-agent\\Cyberslots'),
-    ]);
+    const groups = groupSessionsByProject(
+      [work('D:/ai-agent/cyberslots'), work('C:\\wt\\cs-0906-ab12', 'D:\\ai-agent\\Cyberslots')],
+      [],
+    );
     expect(groups).toHaveLength(1);
     expect(groups[0]!.key).toBe('d:/ai-agent/cyberslots');
   });
 
   it('纯聊天归聊天组，组序保持传入（已排序）列表的首见顺序', () => {
-    const groups = groupSessionsByProject([work('D:\\repo\\a'), chat(), work('D:\\repo\\b')], 'Chats');
+    const groups = groupSessionsByProject([work('D:\\repo\\a'), chat(), work('D:\\repo\\b')], [], 'Chats');
     expect(groups.map((g) => g.label)).toEqual(['a', 'Chats', 'b']);
     expect(groups[1]!.key).toBe('');
+  });
+
+  it('工作区会话按实体聚组：active 目录切到第二个成员也不分裂，组名取实体名', () => {
+    const groups = groupSessionsByProject(
+      [
+        inWs('ws-agents', 'D:\\repo\\alpha'),
+        // 同一工作区、active 目录已切到另一个成员：只按 cwd 分组的旧口径会裂成两组
+        inWs('ws-agents', 'D:\\repo\\beta'),
+        work('D:\\repo\\alpha'),
+      ],
+      WS,
+    );
+    expect(groups.map((g) => g.kind)).toEqual(['workspace', 'project']);
+    expect(groups[0]!.label).toBe('agents');
+    expect(groups[0]!.folderCount).toBe(2);
+    expect(groups[0]!.sessions).toHaveLength(2);
+    // 组键带 ws: 前缀，与项目组路径键天然隔离（不会与名为 ws 的目录撞键）
+    expect(groups[0]!.key).toBe('ws:ws-agents');
+    expect(groups[1]!.sessions).toHaveLength(1);
+  });
+
+  it('workspaceId 指向已删实体（孤儿）时回落 cwd 项目组 —— 与桌面判据同源', () => {
+    const groups = groupSessionsByProject([inWs('ws-gone', 'D:\\repo\\alpha')], WS);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.kind).toBe('project');
+    expect(groups[0]!.key).toBe('d:/repo/alpha');
+  });
+
+  it('工作区会话同时带 worktreeSource 时工作区优先（隔离检出也不另立组）', () => {
+    const groups = groupSessionsByProject([inWs('ws-agents', 'C:\\wt\\cs-x', 'D:\\repo\\alpha')], WS);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.kind).toBe('workspace');
+    expect(groups[0]!.label).toBe('agents');
   });
 });

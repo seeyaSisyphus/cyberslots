@@ -1,0 +1,106 @@
+# 4.274 手机端首页命名工作区一级位置组与工作区设置框（workspaceId 跨端投影 · PublicSettings.workspaces 下发 · 组头 Layers 图标/N 目录胶囊/左滑设置 · 删除能力仅桌面保留）
+
+## 1. 用户诉求与设计根因
+
+用户在手机端（`mobile/` PWA）首页看到工作区会话散落，先问「手机端首页这里怎么设计 workspace 的展示形式呢？」，随后连续三轮收口反馈：①「点击 x 目录要显示有几个目录。不要设置三个点常驻，可以改成右滑出现再滑就弹出设置框？」；②「要左滑出现设置按钮，再继续滑则弹出设置窗。设置窗口里最好也说明这个 workspace 里包含哪些个项。」；③「手机端不要这个」「手机端不需要删除 workspace」。
+
+### 根因：手机端根本没有「工作区」概念，只有「项目组 + 聊天组」两档
+
+- 分组键 = `worktreeSource ?? cwd`（`mobile/src/pages/projectGroups.ts` 的 `projectRawKey`），纯聊天归 `''`；
+- 组头只有两种图标：`Ic name="folder"` / `MessageSquare`，右侧仅会话数；
+- 手机端拿不到 `workspaceId` —— `SessionSummary` 投影里没有该字段（`src/shared/remote.ts` / `mobile/src/rpc/protocol.ts` / `src/main/remote/settingsProjection.ts` 的 `toSessionSummary` 均无）。
+
+由此产生两个**功能性缺陷**（不是审美问题）：
+
+1. **同一工作区在首页分裂成多个组** —— 工作区会话的 `cwd` 会随 active 目录切换（`SessionManager.sessionWorkspaceUpdate` 可把 `cwd` 指到任一成员目录），只按 cwd 分组时，active 落在 `folders[1]` 的会话会被拆进另一个项目组；
+2. **桌面自定义的工作区名在手机端永久不可见** —— 用户在工作区里开会话，回到手机端看到的是某个成员目录的目录名，与他在桌面建的名字对不上。
+
+**判据：功能设计遗漏** —— 桌面侧栏早已是四档（置顶 / 工作区（命名实体）/ 项目 / 聊天），手机端只规划了两档。
+
+---
+
+## 2. 核心设计与收口方案
+
+### ① 工作区升格为「一级位置组」，与项目组同序混排（`mobile/src/pages/projectGroups.ts`）
+
+不做固定分区，而是把「按项目分组」抽象成**按位置分组**，工作区组与项目组同级竞争排序（组序仍由组内最新活跃决定，沿用手机端既有心智）：
+
+- `PositionGroupKind = 'workspace' | 'project' | 'chat'`；
+- 工作区分组键 `ws:<id>`（命名空间化，与项目组路径键天然不撞 —— 路径键不会以 `ws:` 开头），折叠状态沿用既有 `collapsedProjects` 持久化；
+- `ProjectGroup` 新增 `workspaceId`（消费侧据此定位实体，不必反解 key 字符串格式）与 `folderCount`；
+- **孤儿降级**：`workspaceId` 指向已删实体时回落 cwd 项目分组 —— 与桌面 `groupSessions` 的 `wsIds.has()` 判据同源，两端必须给出同一个答案。
+
+### ② 组头（`mobile/src/pages/HomePage.tsx` 的 `PositionGroupHeader`）
+
+- 图标：工作区用 **Layers** 图形（金色，与新建抽屉 Workspace 卡同款），与项目组的 `folder`、聊天气泡一眼可分；
+- 文案：工作区名 + **「N 目录」胶囊**（独立热区，带 `›` 暗示可点）+ 会话数 + 折叠箭头；
+- **不设常驻 ⋯ 菜单**：操作入口改为**左滑**（与会话卡左滑归档同款两段式手势心智，复用 `activeSwipeId` 全局单行互斥）——
+  - 短滑（≥32px）停留：露出「⚙ 工作区设置」，点它打开设置框；
+  - 继续深滑（≥140px，触觉中档震动）：松手直接打开设置框，标签动态切「松手打开设置」；
+  - 反向右滑强阻尼阻断；松手后 320ms 吞掉浏览器合成 click 防误触折叠。
+
+组行仅 35px 高，故露出区必须用**横向**「圆钮 + 右侧单行标签」（竖向「圆钮 + 下方标签」会被行高裁切，实测标签被削一半）。
+
+### ③ 工作区设置框（信息与操作同框）
+
+- **工作区目录**卡片：成员清单（首个标金色「主目录」）+ 目录数徽标 + 说明文案；
+- **包含对话**卡片：该工作区下**全部**会话（含置顶 —— 置顶成员被抽出到置顶组，不能只数渲染出的非置顶组）的标题 / 当前 active 目录 / 相对时间，可点直达，超 4 条折叠为「以及其他 N 个对话」；
+- **操作**：仅「重命名」。
+
+**目录清单三源兜底**（用户实测报障「点开没显示具体包含哪个项目」后补）：
+
+1. 新桌面下发的实体 `folders`（权威，含未开会话的空目录）；
+2. 会话 `workspaceRoots` 反推（旧桌面唯一可用来源 —— 旧投影只发 `workspaceId` + `workspaceRoots`，实体不带 `folders`）；
+3. 会话 `cwd` 反推（连 `workspaceRoots` 都没有的极旧形态）。
+
+### ④ 数据通路（此前手机端拿不到 workspaceId）
+
+- `SessionSummary.workspaceId` 加入 `src/shared/remote.ts` + `mobile/src/rpc/protocol.ts`（契约 206 的 R3 parity 门禁强制成对），`toSessionSummary` 投影；
+- `PublicSettings.workspaces` 下发实体，首页零额外往返（`refreshAll` 已拉 `settings.getPublic`）；
+- **`PublicSettingsPatch` 必须 `Omit<'workspaces'>`** —— 防手机端 `settings.update` 回写整表覆盖实体真源；
+- 桌面 IPC 三条写入路径（`workspaceCreate` / `workspaceRename` / `workspaceRemove` + `sessionWorkspaceUpdate`）补 `broadcastSettings` —— 此前只写不推，桌面改名手机端永远看不到。
+
+### ⑤ 远端重命名 RPC（`src/main/remote/rpcHandler.ts`）
+
+新增 `workspace.rename`（实体不存在 → 4004，前端提示已被移除并全量对账），`RemoteWorkspaceEntry` 由 `toRemoteWorkspaceEntry`（`settingsProjection.ts` 单一真源，rpcHandler 与 `toPublicSettings` 共用）投影 —— 成员**只给显示名**（路径末段），完整绝对路径属桌面磁盘结构、永不下发（与既有「路径不外发」同一隐私边界）。
+
+### ⑥ 手机端不提供工作区移除入口（用户决策）
+
+「删除 workspace」实测语义只是**摘掉 `settings.workspaces` 里的命名分组实体**，不删对话、不删文件、不碰磁盘。用户裁决手机端不需要该能力，故整条路径下架：UI（菜单项 / 二次确认弹窗）、状态（`wsRemoving` / 确认处理器 / 返回键栈帧）、store 动作（`remoteStore.removeWorkspace`）、i18n 四键、**手机端专用 RPC `workspace.remove`** 全部删除。
+
+**桌面端完全保留**：`IPC.workspaceRemove` → `SessionManager.workspaceRemove()` → 侧栏「从侧栏移除」入口与 `chatStore.removeWorkspace` 原样不动。`SessionManager.workspaceRemove` 的语义测试（只摘实体、会话快照原样保留）继续覆盖桌面入口。
+
+---
+
+## 3. 关键改动文件清单
+
+| 文件 | 改动 |
+| --- | --- |
+| `mobile/src/pages/projectGroups.ts` | `PositionGroupKind` / `ProjectGroup.workspaceId`+`folderCount` / `WorkspaceRef`（含 `folders`）/ 工作区优先分组与孤儿降级 |
+| `mobile/src/pages/HomePage.tsx` | `PositionGroupHeader`（Layers 图标 + N 目录胶囊 + 左滑两段式）/ 工作区设置框（目录 + 包含对话 + 重命名）/ `wsSessions` 与目录三源兜底 |
+| `mobile/src/store/remoteStore.ts` | `renameWorkspace` 动作（`workspace.rename` + 本地设置快照改写 + 4004 自愈） |
+| `mobile/src/rpc/protocol.ts` | `SessionSummary.workspaceId` / `PublicSettings.workspaces` / `PublicSettingsPatch` 排除 `workspaces` / `RemoteWorkspaceEntry.folders` |
+| `mobile/src/components/TurnParts.tsx` | `Ic` 注册表补 `layers` 图标 |
+| `mobile/src/i18n/{zh,en,types}.ts` | 工作区设置框文案键（工作区设置 / 目录清单 / 主目录 / 包含对话 / 松手打开设置 等） |
+| `mobile/src/pages/ArchivePage.tsx` | 归档页分组同步接入工作区（组头图标 kind-aware） |
+| `src/shared/remote.ts` | `SessionSummary.workspaceId` / `PublicSettings.workspaces` / `RemoteWorkspaceEntry.folders` |
+| `src/main/remote/settingsProjection.ts` | `toSessionSummary` 投影 `workspaceId` / `toRemoteWorkspaceEntry` 单一真源 / `toPublicSettings.workspaces` |
+| `src/main/remote/rpcHandler.ts` | `workspace.rename` RPC；`workspace.remove` 已随手机端下架删除 |
+| `src/main/ipc.ts` | 工作区三条写入路径 + `sessionWorkspaceUpdate` 补 `broadcastSettings` |
+
+---
+
+## 4. 自动化测试与全量验证
+
+- **新增回归**：`mobile/src/pages/HomePage.workspaceGroup.test.tsx`（11 例：聚组不分裂 / 孤儿回落 / 目录胶囊列成员 / 无常驻 ⋯ / 反向右滑阻断 / 左滑停留露出 / 深滑贯穿开设置框 / 设置框完整说明包含项 / 重命名走 RPC / **旧桌面形态目录清单仍完整** / **置顶会话计入包含对话** / **不提供移除入口**）；
+- `mobile/src/pages/projectGroups.test.ts` 补工作区用例；`src/main/remote/settingsProjection.test.ts` 补实体投影（含「绝对路径绝不下发」断言）；`src/main/remote/rpcHandler.workspaceBroadcast.test.ts` 补 `workspace.rename` 回包与 4004；`src/main/engine/SessionManager.workspaceRemove.test.ts` 钉住移除语义（只摘实体、会话快照逐字段保留、未知 id 幂等）；
+- **契约 203 可失败性自检**逐项执行：改坏分组实现 → 5 例转红；改坏投影 → 1 例转红；改坏广播/4004 → 2 例转红；改坏深滑分支与目录胶囊 → 4 例转红；去掉目录兜底 → 1 例转红；去掉置顶会话来源 → 1 例转红；把移除入口放回设置框 → 1 例转红；全部还原复绿；
+- **真实浏览器端到端**（真实 `mobile/dist` 构建产物 + 同信封协议探针 host）：聚组渲染（两个 active 目录不同不分裂）、目录胶囊列出成员（主目录标注）、短滑停留露出、深滑贯穿开设置框、重命名往返、**移除入口不存在**（`button[aria-label="移除工作区"]` 为 false）逐项截图确认；
+- 门禁：`typecheck:mobile` / `typecheck:node` 零错误，`check-reuse` / `ui-guard` / `hooks-guard` OK，`scope:check` 零越界。
+
+---
+
+## 5. 关联模块与规范沉淀
+
+- 关联模块：[04-01 会话与侧栏](04-01-session-sidebar.md)、[04-78 手机端 UI 品牌化 · 工作区卡片](04-78-mobile-ui-parity-and-workspace.md)、[04-126 移动端会话元信息分流与项目分组](04-126-mobile-chat-mode-session-card-and-scratch-dir-isolation.md)、[04-155 跨端项目路径键规范化与会话分组收敛](04-155-project-grouping-path-key-normalization-and-cwd-guard.md)、[04-206 侧栏成员谓词与展示集同源](04-206-sidebar-member-predicate-and-parity.md)、[04-53 手机 PWA 远程控制主模块](04-53-mobile-pwa-remote-control.md)
+- 研发规范沉淀：根目录 `AGENTS.md` 契约 248（跨端命名工作区位置组与手机端不提供移除入口）。
