@@ -645,7 +645,7 @@ function PositionGroupHeader({
           <span
             className="relative flex h-5 w-5 shrink-0 items-center justify-center self-center"
             style={{
-              color: orbitActive || (collapsed && isWorkspace) ? 'var(--accent)' : 'inherit',
+              color: orbitActive ? 'var(--accent)' : 'inherit',
             }}
           >
             {isWorkspace ? (

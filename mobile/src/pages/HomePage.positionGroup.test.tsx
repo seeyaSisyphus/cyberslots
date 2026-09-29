@@ -134,9 +134,26 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
     await click(header);
     expect(header!.getAttribute('aria-label')).toBe('展开');
 
-    // 折叠且空闲时，左侧图标内不应有 .engine-orbit-ring
+    // 折叠且空闲时，左侧图标内不应有 .engine-orbit-ring，且颜色保持 inherit（不亮金色）
     const orbit = header!.querySelector('.engine-orbit-ring');
     expect(orbit).toBeNull();
+    const iconSlot = header!.querySelector('span.relative');
+    expect(iconSlot?.getAttribute('style')).toContain('color: inherit');
+  });
+
+  it('工作区在空闲状态下折叠：左侧图标同样保持中性色（不亮黄色）', async () => {
+    useRemoteStore.setState({
+      sessions: [makeSession('s1', '任务一', 'D:\\projects\\alpha', { workspaceId: WS.id })],
+    });
+    await render();
+
+    const header = headerByLabel('workspace');
+    expect(header).toBeTruthy();
+    await click(header);
+    expect(header!.getAttribute('aria-label')).toBe('展开');
+
+    const iconSlot = header!.querySelector('span.relative');
+    expect(iconSlot?.getAttribute('style')).toContain('color: inherit');
   });
 
   it('折叠态下组内有会话处于 running：左侧图标挂载 PlanetOrbit 星轨并点亮金色', async () => {
