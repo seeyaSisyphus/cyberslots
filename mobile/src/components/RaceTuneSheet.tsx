@@ -11,7 +11,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Check, ChevronDown, ChevronRight, X } from 'lucide-react';
 
-import { useT } from '../i18n';
+import { useLocale, useT } from '../i18n';
+import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { haptics } from '../services/haptics';
@@ -49,6 +50,7 @@ export default function RaceTuneSheet({
   onClose: () => void;
 }): JSX.Element | null {
   const t = useT();
+  const [locale] = useLocale();
   const updateRaceRole = useRemoteStore((s) => s.updateRaceRole);
   const showToast = useRemoteStore((s) => s.showToast);
 
@@ -148,9 +150,14 @@ export default function RaceTuneSheet({
     const d = drafts[role];
     if (!d) return [];
     const models = catalog[d.engine]?.models ?? [];
-    const opts: SelectOption[] = models.map((m) => ({ value: m.value, label: m.label }));
+    // claude 别名槽位的行标签按网关映射改写（与桌面 useRoleCatalogs 同源同形）：
+    // 配了 ANTHROPIC_DEFAULT_*_MODEL 转接时显示「真实模型名（槽位）」。
+    const claudeLabels = catalog.claude?.modelLabels;
+    const labelOf = (value: string, fallback: string): string =>
+      d.engine === 'claude' ? claudeModelLabel(value, claudeLabels?.[value], locale) : fallback;
+    const opts: SelectOption[] = models.map((m) => ({ value: m.value, label: labelOf(m.value, m.label) }));
     if (d.modelId && !opts.some((o) => o.value === d.modelId)) {
-      opts.push({ value: d.modelId, label: d.modelId });
+      opts.push({ value: d.modelId, label: labelOf(d.modelId, d.modelId) });
     }
     return opts;
   };
@@ -171,6 +178,8 @@ export default function RaceTuneSheet({
     (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
   const modelLabel = (d: RoleDraft): string => {
     if (!d.modelId) return '';
+    // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
+    if (d.engine === 'claude') return claudeModelLabel(d.modelId, catalog.claude?.modelLabels?.[d.modelId], locale);
     return catalog[d.engine]?.models?.find((m) => m.value === d.modelId)?.label ?? d.modelId;
   };
 

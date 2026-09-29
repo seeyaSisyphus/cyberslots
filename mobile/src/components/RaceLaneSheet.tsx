@@ -18,7 +18,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { CircleAlert, X } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceGroup, RemoteRaceRole } from '../rpc/protocol';
-import { useT } from '../i18n';
+import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { ApprovalCard } from './ApprovalCard';
@@ -28,9 +28,11 @@ import { EngineIcon } from './EngineIcon';
 import { MOBILE_ROLE_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
+import { engineRoleModelLabel } from '@shared/claudeModelLabels';
 import { Sheet } from './Sheet';
 import { buildRenderItems, type StreamRenderContext } from './StreamItems';
 import { StreamPane } from './StreamPane';
+import { SessionIdContext, MessageBodyFetcherContext } from './sessionScope';
 import { copyText } from '../services/clipboard';
 
 const EMPTY_MESSAGES: RemoteMessage[] = [];
@@ -51,9 +53,11 @@ export default function RaceLaneSheet({
   onClose: () => void;
 }): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const showToast = useRemoteStore((s) => s.showToast);
   const raceMessages = useRemoteStore((s) => s.raceMessages);
   const loadRaceMessages = useRemoteStore((s) => s.loadRaceMessages);
+  const loadRaceMessageBody = useRemoteStore((s) => s.loadRaceMessageBody);
   const approvals = useRemoteStore((s) => s.approvals);
 
   // 离场动画期间 role 已置 null：沿用最后一份角色 + 缓存消息，避免标题/正文闪空。
@@ -148,7 +152,10 @@ export default function RaceLaneSheet({
           ? t('racePillStopped')
           : t('racePillWaiting');
   const stateColor = state === 'running' ? 'var(--accent)' : state === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)';
-  const meta = [cfg?.engine, cfg?.modelId, cfg?.effort].filter(Boolean).join(' · ');
+  // 模型位走 engineRoleModelLabel：claude 别名槽位被网关转接时显示真实模型名
+  // （裸 sonnet 会被误读成「跑的就是 Sonnet」）。
+  const modelText = cfg ? engineRoleModelLabel(cfg.engine, cfg.modelId, race?.modelLabels, locale, { short: true }) : '';
+  const meta = [cfg?.engine, modelText, cfg?.effort].filter(Boolean).join(' · ');
   const roleLabel = shownRole ? t(MOBILE_ROLE_KEYS[shownRole]) : '';
   const firstLoad = fetchState === 'loading';
   const planDock = Boolean(approvalCard?.planReview || approvalCard?.planDocument);
@@ -211,6 +218,17 @@ export default function RaceLaneSheet({
           </div>
         </div>
 
+        {/* 泳道也渲染工具卡（StreamPane → RenderItemNode）：注入本角色会话 id 与
+            **race 面的取回通道** —— 角色会话带 raceId，`session.messageBody` 的守卫会
+            按 4004 拒，必须走 `race.messageBody {raceId, role}`（信任边界与 race.messages 一致）。 */}
+        <SessionIdContext.Provider value={sessionId ?? ''}>
+        <MessageBodyFetcherContext.Provider
+          value={
+            shownRole && sessionId
+              ? (messageId) => loadRaceMessageBody(raceId, shownRole, sessionId, messageId)
+              : null
+          }
+        >
         <StreamPane items={items} ctx={ctx} scrollKey={laneKey} before={
             laneApprovals.length > 0 && (
               <button
@@ -264,6 +282,8 @@ export default function RaceLaneSheet({
               </div>
             )}
         />
+        </MessageBodyFetcherContext.Provider>
+        </SessionIdContext.Provider>
       </Sheet>
 
       {/* 等待审批直通应答（嵌套 Sheet 盖在执行过程之上；应答成功后 approval.resolved

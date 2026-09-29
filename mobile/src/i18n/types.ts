@@ -278,6 +278,7 @@ export interface MobileTranslations {
   subagentStatsUnavailable: string;
   subagentTask: string;
   subagentProcess: string;
+  subagentUsage: string;
   subagentResult: string;
   subagentReceipt: string;
   subagentBrief: string;
@@ -387,7 +388,6 @@ export interface MobileTranslations {
   engineSwitchOverKeepProseTokens: string;
   engineSwitchOverKeepProseUpperBound: string;
   engineSwitchOverKeepProseNoWindow: string;
-  engineSwitchOverRecent: string;
   engineSwitchPrecheckFailed: string;
 
   // Settings Page
@@ -637,13 +637,13 @@ export interface MobileTranslations {
   workspaceOldDesktop: string;
   workspaceSettings: string;
   workspaceFoldersHint: string;
+  workspaceSessionsTitle: string;
+  workspaceMoreSessions: string;
+  workspaceNoSessions: string;
   wsReleaseToSettings: string;
-  workspaceRemoveTitle: string;
   workspaceRenameTitle: string;
   workspaceRenameSync: string;
   workspaceRenamed: string;
-  workspaceRemoveConfirm: string;
-  workspaceRemoved: string;
   workspaceGone: string;
   workspaceFolderCount: string;
   filesTab: string;
@@ -728,13 +728,12 @@ export interface MobileTranslations {
   cronHandoverAuto: string;
   cronHandoverAutoHint: string;
   cronHandoverFail: string;
-  cronHandoverRecent: string;
-  /** recent 档的轮数编辑控件标签（{max} = CRON_HANDOVER_MAX_RECENT）。 */
-  cronHandoverTurnsLabel: string;
   cronHandoverLedgerFull: string;
-  cronHandoverLedgerRecent: string;
   cronHandoverLedgerNative: string;
   cronHandoverLedgerKeepProse: string;
+  /** 历史记录的**旧档**（`mode:'recent'` 已于 2026-09-27 下线）：旧 cron-runs.json 里仍有，
+   *  台账须如实标注为已下线的旧档 —— 落进 else 被报成 keep-prose 就是账目撒谎。 */
+  cronHandoverLedgerLegacy: string;
   cronFieldModel: string;
   cronFieldEffort: string;
   cronModelDefault: string;
@@ -890,6 +889,7 @@ export interface MobileTranslations {
     raceHomeStripAttention: string;
     raceHomeStripInterrupted: string;
     raceHomeStripError: string;
+    raceHomeStripUndelivered: string;
     raceNoticeDismissToast: string;
     raceHomeStripEnter: string;
     raceMenuReviewLast: string;
@@ -936,6 +936,7 @@ export interface MobileTranslations {
     raceFireModelEmpty: string;
     raceDshBuilderOnly: string;
     agentPreset: string;
+    agentPresetFollowNamed: string;
     agentPresetStandard: string;
     agentPresetMinimal: string;
     raceFireRacerC: string;
@@ -1098,6 +1099,7 @@ export interface MobileTranslations {
   cancel: string;
   save: string;
   close: string;
+  engineSwitchDetail: string;
   imagePrev: string;
   imageNext: string;
   imageCounter: string;
@@ -1146,6 +1148,13 @@ export interface MobileTranslations {
   liveTickCollapse: string;
   liveRotate: string;
   liveRotateExit: string;
+
+  // 文件预览 —— 磁盘文件已被删除（orphan 态；键名与桌面 fpDeleted* 同名，
+  // 占位符由 test/i18nParity.test.ts 自动比对）
+  fpDeletedDirty: string;
+  fpDeletedClean: string;
+  fpDeletedSave: string;
+  fpDeletedDiscard: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

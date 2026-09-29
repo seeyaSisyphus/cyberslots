@@ -484,12 +484,16 @@ export function WorkspaceFilesSheet({
               <FilePreviewView
                 sessionId={sessionId}
                 path={detail.path}
+                // 归属根：失效探针的「root 也没了 = 网络盘掉线」判据用（桌面 FilePreview 同源）。
+                root={ownerRoot(detail.path, roots)}
                 refreshKey={refreshKey}
                 onAddToDraft={onAddToDraft}
                 onAddFileRef={onAddFileRef}
                 registerLeaveGuard={registerLeaveGuard}
                 // Markdown 正文里的本地文件链接：同抽屉内切换预览目标（沿用离开拦截）。
                 onOpenFile={(p) => requestLeave(() => setDetail({ kind: 'file', path: p }))}
+                // 磁盘文件已确认被删除（无未保存改动）→ 退回文件列表（桌面 onClose 同款）。
+                onRequestClose={() => setDetail(null)}
               />
             ) : (
               <ChangeDiffView sessionId={sessionId} path={detail.path} refreshKey={refreshKey} />

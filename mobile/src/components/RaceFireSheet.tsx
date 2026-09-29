@@ -20,6 +20,7 @@ import {
   type RaceSeedItemKind,
 } from '@shared/raceSeed';
 import { useLocale, useT, type MobileMsgKey } from '../i18n';
+import { claudeModelLabel } from '@shared/claudeModelLabels';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
@@ -52,7 +53,7 @@ const SEED_KIND_KEY: Record<SeedKind, MobileMsgKey> = {
   dup: 'raceSeedKindDup',
 };
 
-type RoleField = 'engine' | 'model' | 'effort';
+type RoleField = 'engine' | 'model' | 'effort' | 'preset';
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
   enableRacerC: false,
@@ -507,9 +508,19 @@ export default function RaceFireSheet({
   const modelOptionsFor = (role: RemoteRaceRole): SelectOption[] => {
     const cfg = roles[role];
     const models = catalog[cfg.engine]?.models ?? [];
-    const opts: SelectOption[] = models.map((m) => ({ value: m.value, label: m.label }));
+    // claude 别名槽位的行标签按网关映射改写（与桌面 useRoleCatalogs 同源同形）：
+    // 服务端目录里的 label 只是槽位友好名（Claude Sonnet），配了 ANTHROPIC_DEFAULT_*
+    // 转接时要显示「真实模型名（槽位）」——否则选完仍不知跑的是哪个模型。
+    const claudeLabels = catalog.claude?.modelLabels;
+    const opts: SelectOption[] = models.map((m) => ({
+      value: m.value,
+      label: cfg.engine === 'claude' ? claudeModelLabel(m.value, claudeLabels?.[m.value], locale) : m.label,
+    }));
     if (cfg.modelId && !opts.some((o) => o.value === cfg.modelId)) {
-      opts.push({ value: cfg.modelId, label: cfg.modelId });
+      opts.push({
+        value: cfg.modelId,
+        label: cfg.engine === 'claude' ? claudeModelLabel(cfg.modelId, claudeLabels?.[cfg.modelId], locale) : cfg.modelId,
+      });
     }
     return opts;
   };
@@ -528,6 +539,8 @@ export default function RaceFireSheet({
   const engineLabel = (engine: string): string => (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
   const modelLabel = (cfg: RemoteRaceRoleConfig): string => {
     if (!cfg.modelId) return '' ;
+    // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
+    if (cfg.engine === 'claude') return claudeModelLabel(cfg.modelId, catalog.claude?.modelLabels?.[cfg.modelId], locale);
     return catalog[cfg.engine]?.models?.find((m) => m.value === cfg.modelId)?.label ?? cfg.modelId;
   };
   // 取角色配置里的原始档位 id（与 @shared/format 的展示标签 effortLabel 不同语义，故另名）。
@@ -551,6 +564,12 @@ export default function RaceFireSheet({
   const pickEffort = (value: string): void => {
     if (!picker) return;
     setRole(picker.role, { effort: value });
+  };
+  // dsh 模式（仅 builder 行可点；选手/裁判/审计由主进程硬编码 standard）。
+  // 并入既有 picker 体系而非新增行内控件 —— 窄屏角色行 5 元素已满，没有第 6 位。
+  const pickPreset = (value: string): void => {
+    if (!picker) return;
+    setRole(picker.role, { agentPreset: value });
   };
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
@@ -915,6 +934,20 @@ export default function RaceFireSheet({
                       >
                         {curModelLabel || t('raceFireModelEmpty')}
                       </button>
+                      {/* dsh 的 builder 行：effort 位复用为「模式」入口 —— 角色行
+                          flex 5 元素已满，没有第 6 位；且 dsh 的思考档随模型下发、
+                          赛马下无独立调整需求，牺牲它换模式选择是净收益。
+                          其余角色/引擎保持 effort 原行为。 */}
+                      {role === 'builder' && cfg.engine === 'dsh' ? (
+                        <button
+                          type="button"
+                          onClick={() => setPicker({ role, field: 'preset' })}
+                          className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
+                          style={{ color: 'var(--ink-soft)' }}
+                        >
+                          {cfg.agentPreset === 'minimal' ? t('agentPresetMinimal') : t('agentPresetStandard')}
+                        </button>
+                      ) : (
                       <button
                         type="button"
                         onClick={() => hasEffort && setPicker({ role, field: 'effort' })}
@@ -926,6 +959,7 @@ export default function RaceFireSheet({
                       >
                         {hasEffort ? (roleEffort(cfg) || t('raceFireEffortDefault')) : '—'}
                       </button>
+                      )}
                     </>
                     <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
                   </div>
@@ -1024,6 +1058,19 @@ export default function RaceFireSheet({
             options={effortOptionsFor(pickerRole)}
             emptyText={t('raceFireEffortUnsupported')}
             onChange={(v) => pickEffort(v)}
+          />
+          {/* dsh 模式：仅 builder 行、仅 dsh 引擎可开（触发点在角色行的模式按钮）。 */}
+          <SelectSheet
+            open={pickerField === 'preset'}
+            onClose={() => setPicker(null)}
+            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('agentPreset')}`}
+            value={roles[pickerRole].agentPreset ?? 'standard'}
+            options={[
+              { value: 'standard', label: t('agentPresetStandard') },
+              { value: 'minimal', label: t('agentPresetMinimal') },
+            ]}
+            searchable={false}
+            onChange={(v) => pickPreset(v)}
           />
         </>
       )}

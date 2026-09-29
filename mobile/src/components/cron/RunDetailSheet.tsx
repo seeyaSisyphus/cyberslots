@@ -245,11 +245,15 @@ export function RunDetailSheet({
                       </button>
                     </div>
                     {/* 换引擎交接台账（仅真发生过交接的 item 有值）：全量档披露轮数/估算 tokens，
-                        recent 档披露省略轮数 —— 有损交接必须在运行台账里看得见。
+                        正文全留档披露留/裁条数；历史台账里的 recent 旧档单独标注 ——
+                        有损交接必须在运行台账里看得见。
                         原生档（native）**不报 token**（种子字符数含 base64 图片，换算会夸大
                         数个数量级），改披露交接了什么（件数缺省按 0，不渲染 undefined）。 */}
                     {item.handover && (
                       <div className="ml-[22px] mt-1 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+                        {/* 与桌面同口径：逐档枚举（`EngineSwitchHandoverMode` 全值域）。
+                            **else 是「旧档」** —— 历史台账里仍有已下线的 `mode:'recent'` 记录，
+                            落进 else 被报成 keep-prose 就是账目撒谎。 */}
                         {item.handover.native === true
                           ? t('cronHandoverLedgerNative', {
                               // 千分位与桌面同源（@shared/format）：四位数以上轮次/张数
@@ -259,9 +263,19 @@ export function RunDetailSheet({
                               images: fmtInt(item.handover.images ?? 0),
                               skipped: fmtInt(item.handover.imagesSkipped ?? 0),
                             })
-                          : item.handover.mode === 'recent'
-                            ? t('cronHandoverLedgerRecent', { turns: item.handover.turns, dropped: item.handover.droppedTurns })
-                            : t('cronHandoverLedgerFull', { turns: item.handover.turns, tokens: fmtTokens(item.handover.estTokens) })}
+                          : item.handover.mode === 'full'
+                            ? t('cronHandoverLedgerFull', { turns: fmtInt(item.handover.turns), tokens: fmtTokens(item.handover.estTokens) })
+                            : item.handover.mode === 'keep-prose'
+                              ? t('cronHandoverLedgerKeepProse', {
+                                  turns: fmtInt(item.handover.turns),
+                                  tokens: fmtTokens(item.handover.estTokens),
+                                  kept: fmtInt(item.handover.keptToolOutputs ?? 0),
+                                  dropped: fmtInt(item.handover.droppedToolOutputs ?? 0),
+                                })
+                              : t('cronHandoverLedgerLegacy', {
+                                  turns: fmtInt(item.handover.turns),
+                                  dropped: fmtInt(item.handover.droppedTurns),
+                                })}
                       </div>
                     )}
                     {hasErr && isOpen && (

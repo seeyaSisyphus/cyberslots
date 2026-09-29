@@ -1,16 +1,24 @@
-/** 子代理与赛马共用消息渲染与阅读区，仅在此转换转录数据。 */
+/** 子代理与赛马共用消息渲染与阅读区，仅在此转换转录数据。
+ *
+ *  转录懒渲染窗口（渲染层，不动数据）：默认只挂载最后 N 条，顶部按钮每次再展开
+ *  N 条，可反复展开回到最早一条 —— 条目环上限已提到 2000（@shared/messageFold 与
+ *  subagentStream 同值），单条正文又无尺寸上限，一次性挂载全部条目（每条背后是
+ *  markdown / 工具卡子树）在卡内联视图与全屏抽屉都会卡。窗口化绝不丢数据，只决定
+ *  「现在挂载哪些」；展开进度是本地 state，收展不重置。步长与封装见 ./TailWindow
+ *  （内层折叠段 WorkedForRow / ToolSummary 复用同一份，勿在此另立魔数）。 */
 import { useMemo, type CSSProperties } from 'react';
-import { buildTranscriptMessages, type TranscriptMessage } from '@shared/subagentTranscript';
+import { SUBAGENT_PROMPT_ID, buildTranscriptMessages, isSummaryRedundantByTranscript, type TranscriptMessage } from '@shared/subagentTranscript';
 import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 import { useT } from '../i18n';
 import { Md } from './MdBody';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
-import { Ic } from './TurnParts';
+import { Ic, LongBodyMd } from './TurnParts';
 import { BrandSpinner } from './BrandSpinner';
 import { buildRenderItems } from './StreamItems';
 import { StreamPane } from './StreamPane';
+import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { copyText } from '../services/clipboard';
 
 function toRemote(m: TranscriptMessage): RemoteMessage {
@@ -44,7 +52,7 @@ function toRemote(m: TranscriptMessage): RemoteMessage {
 
 export function buildMobileTranscriptItems(entries: readonly RemoteTranscriptEntry[], closed: boolean, taskPrompt?: string) {
   const messages = buildTranscriptMessages(entries as never, { closed }).map(toRemote);
-  if (taskPrompt?.trim()) messages.unshift({ kind: 'user', id: 'st-prompt', turnId: 0, text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
+  if (taskPrompt?.trim()) messages.unshift({ kind: 'user', id: SUBAGENT_PROMPT_ID, turnId: 0, text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
   return buildRenderItems(messages, { hideTurnStats: true });
 }
 
@@ -55,44 +63,88 @@ type TranscriptProps = {
   taskPromptTruncated?: boolean;
   /** 收卡摘要（结果摘要段）：卡片与放大弹窗共用同一呈现。 */
   summary?: string;
+  /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
+  receipt?: boolean;
   taskId?: string;
 };
 
 /** 结果摘要段（卡片 / 放大弹窗共用）：标签 + markdown 正文 + 左缘强调条 ——
- *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。 */
+ *  「结论 ≠ 过程」的视觉分层；限高滚动由用户自己翻。
+ *
+ *  **本段唯一的水平分隔线在此**（`border-t`）：它把「过程区」与「结论」分开，是卡内
+ *  语义上唯一必要的分隔线（2026-09-27 分隔线收敛：过程区内的 stats/转录一律不画线）。
+ *
+ *  左缘强调条口径与桌面 SubagentSection 同轴：`ml-[6px] border-l-2 pl-3.5`
+ *  （2px 边框中心落在左缘 +7px，与手风琴/思考/工具行同列）。旧实现是裸
+ *  `border-l-2 pl-2.5` 无 `ml`，比同卡过程流缩进差 4px（桌面 2026-09-26 已统一，
+ *  手机端此次跟上）。
+ *
+ *  超 `SUBAGENT_LONG_BODY_CHARS` 的摘要**默认收起**（与桌面同阈值同交互）：结果正文
+ *  没有尺寸上限（数据层已整体去截断），`max-h-60` 只裁视觉 —— DOM 与 markdown 解析
+ *  照样全量，展开那一刻就是一次卡顿；折叠把解析与挂载推迟到点开那一刻，展开后仍是
+ *  逐字全文。 */
 export function SubagentResultSummary({ text, label }: { text: string; label: string }): JSX.Element {
   return (
     <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
       <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{label}</div>
-      <div className="max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
-        <Md text={text} />
+      <div className="max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
+        <LongBodyMd text={text} />
       </div>
     </div>
   );
 }
 
-export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true }:
+export function SubagentTranscriptBody({ entries, closed, taskPrompt, taskPromptTruncated, summary, receipt, taskId = 'subagent', className, style, showMissing = false, showBackToBottom = true }:
   TranscriptProps & { className?: string; style?: CSSProperties; showMissing?: boolean; showBackToBottom?: boolean }): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
   const items = useMemo(() => buildMobileTranscriptItems(entries, closed, taskPrompt), [entries, closed, taskPrompt]);
-  // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）。
-  const showSummary = !!summary && summary !== taskPrompt;
-  return <StreamPane items={items} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
+  // 懒渲染窗口：只挂载「窗口起点之后」的条目（卡内联视图与全屏抽屉共用本组件，
+  // 两处同时生效）。起点语义与「子代理还在跑时窗口不右移」的取法见 ./TailWindow。
+  //
+  // 任务书**不参与窗口**（恒定置顶）：它是 items[0]，条目超过一窗时若跟着窗口一起
+  // 被切掉，首屏就只剩「最后 120 条过程」—— 抽屉 initialPosition='top' 的本意
+  // 「落在任务书首屏」当场落空，用户要连点「显示更早」才看得到派发任务书；而任务书
+  // 完整置顶、绝不被吞噬是既有承诺（AGENTS.md 同条），桌面端也是把它放在窗口之外的
+  // before 段。故窗口只覆盖它之后的转录项，头部恒定渲染。
+  const headItem = items[0];
+  const promptHead = headItem?.type === 'msg' && headItem.msg.id === SUBAGENT_PROMPT_ID ? 1 : 0;
+  const { start, showEarlier } = useTailWindow(items.length - promptHead);
+  // 无隐藏条目时沿用原数组引用（避免每次渲染都换引用、白白触发 StreamPane 的贴底 effect）。
+  const visibleItems = start > 0 ? items.slice(0, promptHead).concat(items.slice(promptHead + start)) : items;
+  // 结果摘要段：与任务书同文本时不重复（KAP 的卡 text 就是派发任务书）；
+  // 已被转录正文覆盖时同样不重复（双端同源判据）—— 回执卡除外（回执文案不是结论）。
+  const showSummary = !!summary && summary !== taskPrompt && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries));
+  const beforeNotice = taskPromptTruncated || (showMissing && !taskPrompt)
+    ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div>
+    : null;
+  return <StreamPane items={visibleItems} scrollKey={taskId} initialPosition={taskPrompt ? 'top' : 'bottom'} className={className} style={style}
     showBackToBottom={showBackToBottom}
-    ctx={{ canUndo: false, busy: !closed, onCopyUserPrompt: (text) => {
+    ctx={{ canUndo: false, busy: !closed, foldLongBody: true, onCopyUserPrompt: (text) => {
       // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined）。
       void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
     } }}
-    before={taskPromptTruncated || (showMissing && !taskPrompt) ? <div className="mb-2 text-[11px] text-ink-faint">{t(taskPromptTruncated ? 'subagentPromptTruncated' : 'subagentPromptMissing')}</div> : undefined}
+    before={
+      <>
+        <ShowEarlierButton start={start} onClick={showEarlier} testId="subagent-show-earlier" />
+        {beforeNotice}
+      </>
+    }
     after={showSummary ? <SubagentResultSummary text={summary!} label={t('subagentResult')} /> : undefined}
     empty={<div className="flex items-center justify-center gap-2 py-8 text-[12px] text-ink-faint">{!closed && <BrandSpinner size={13} />}{t(closed ? 'raceNoOutput' : 'raceWaitingOutput')}</div>}
   />;
 }
 
 export function SubagentTranscript({ maxHeight = 260, ...props }: TranscriptProps & { maxHeight?: number }): JSX.Element | null {
+  /* `stats` 不在本件 props 里（由 TaskCard 的过程区容器单独渲染），故此处仍按
+     「转录或任务书」判定是否成件；只有 stats 的卡由容器的 `stats` 条件放行，
+     本件返回 null 不会丢掉用量。 */
   if (!props.entries.length && !props.taskPrompt) return null;
-  return <div className="border-t border-line/60 bg-bg-canvas/30"><SubagentTranscriptBody {...props} showBackToBottom={false} className="min-h-0" style={{ maxHeight }} /></div>;
+  /* **不自带上边框、也不自带底色**：本件与 stats 同属「过程区」，两者共用过程区
+     容器那一层底色（`bg-bg-canvas/30`）才读成一片；入口线同样由该容器唯一承担
+     （2026-09-27 分隔线收敛）。此处旧值 `border-t border-line/60 bg-bg-canvas/30`
+     会与 stats 顶边叠成两根连排横线。 */
+  return <div><SubagentTranscriptBody {...props} showBackToBottom={false} className="min-h-0" style={{ maxHeight }} /></div>;
 }
 
 export function SubagentTranscriptSheet({ open, title, onClose, ...props }: TranscriptProps & { open: boolean; title: string; onClose: () => void }): JSX.Element | null {

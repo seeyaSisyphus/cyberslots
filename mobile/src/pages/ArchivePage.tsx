@@ -11,7 +11,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { Archive, ArchiveRestore, ArrowUpDown, CalendarX2, Check, CheckSquare, ChevronsUpDown, MessageSquare, Minus, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { baseName, timeAgo } from '@shared/format';
 import type { SessionSummary } from '../rpc/protocol';
-import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
+import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -68,6 +68,8 @@ const GROUP_PAGE_SIZE = 50;
 
 const GROUP_STORAGE_KEY = 'cs.mobile.archive.groupByProject';
 const COLLAPSED_STORAGE_KEY = 'cs.mobile.archive.collapsed';
+/** 稳定的空数组引用：store 选择器里回落用，避免每次渲染换引用触发重算。 */
+const EMPTY_WORKSPACES: WorkspaceRef[] = [];
 
 function readStoredGroup(): boolean {
   try {
@@ -86,8 +88,8 @@ function readStoredCollapsed(): Record<string, boolean> {
   }
 }
 
-function groupSessions(sorted: SessionSummary[], sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
-  const result = groupSessionsByProject(sorted, '聊天');
+function groupSessions(sorted: SessionSummary[], workspaces: ReadonlyArray<WorkspaceRef>, sortKey: ArchiveSortKey): ProjectGroup<SessionSummary>[] {
+  const result = groupSessionsByProject(sorted, workspaces, '聊天');
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   } else if (sortKey === 'titleDesc') {
@@ -764,6 +766,9 @@ export default function ArchivePage(): JSX.Element {
   const locale = useI18nStore((s) => s.locale);
   const zh = locale === 'zh';
   const archivedLoaded = useRemoteStore((s) => s.archivedLoaded ?? false);
+  // 归档页分组与首页同口径：命名工作区优先于 cwd 项目（归档的工作区会话仍显示
+  // 自定义组名，而不是被拆进各自目录的项目组）。
+  const archiveWorkspaces = useRemoteStore((s) => (Array.isArray(s.settings?.workspaces) ? s.settings!.workspaces : EMPTY_WORKSPACES));
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : []));
   const refreshArchivedSessions = useRemoteStore((s) => s.refreshArchivedSessions);
   const restoreArchivedSession = useRemoteStore((s) => s.restoreArchivedSession);
@@ -858,8 +863,8 @@ export default function ArchivePage(): JSX.Element {
   );
 
   const groups = useMemo(() => {
-    return groupByProject ? groupSessions(activeSessions, sortKey) : [];
-  }, [activeSessions, sortKey, groupByProject]);
+    return groupByProject ? groupSessions(activeSessions, archiveWorkspaces, sortKey) : [];
+  }, [activeSessions, archiveWorkspaces, sortKey, groupByProject]);
 
   const displayedFlat = useMemo(() => {
     return activeSessions.slice(0, flatLimit);
@@ -1525,7 +1530,13 @@ export default function ArchivePage(): JSX.Element {
                       />
                     )}
                     <span className={`flex shrink-0 self-center transition-colors duration-200 ${!collapsedGroups[g.key] ? 'text-accent' : 'text-ink-faint'}`}>
-                      <Ic name="folder" size={13} />
+                      {g.kind === 'workspace' ? (
+                        <Ic name="layers" size={13} />
+                      ) : g.kind === 'project' ? (
+                        <Ic name="folder" size={13} />
+                      ) : (
+                        <MessageSquare size={13} />
+                      )}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
                       {g.label}

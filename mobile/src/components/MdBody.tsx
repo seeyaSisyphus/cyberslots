@@ -5,7 +5,7 @@
  * 口径与主对话正文一致：同一套 remark/rehype 插件、围栏作用域与流式上下文、
  * 行内代码分流 FileChip、本地文件链接、图片可在外部接灯箱。
  */
-import { useContext, useMemo, type ReactNode } from 'react';
+import { memo, useContext, useMemo, type ReactNode } from 'react';
 import ReactMarkdown from 'react-markdown';
 
 import { looksLikeFilePath } from '@shared/fileChips';
@@ -60,8 +60,17 @@ function MdCodeChip({ className, children, onOpenFileRef }: { className?: string
   return <code className={className}>{children}</code>;
 }
 
-/** markdown 正文块。`onImage` 缺省 = 图片不可开（无灯箱通道的调用方）。 */
-export function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: string; onImage?: (src: string) => void; streaming?: boolean; onOpenFileRef?: (path: string) => void }): JSX.Element {
+/** markdown 正文块。`onImage` 缺省 = 图片不可开（无灯箱通道的调用方）。
+ *
+ *  **memo 的浅比较是「refetch 不再全屏重解析」的承重墙**：尾窗 refetch 会用服务端新
+ *  投影整体替换消息对象（`mergeTailWindow` 零结构共享），于是所有按消息身份的比较器
+ *  都会 miss、气泡重渲染一轮；但 `text` 是**原始字符串**，`Object.is` 按值相等 ——
+ *  正文没变时这里照常命中，ReactMarkdown 不重跑。改动本组件前先读这段：
+ *  · 新增 prop 若是每次渲染新建的引用（内联箭头 / 字面量对象），memo 会**静默失效**，
+ *    调用方必须传稳定引用（`useCallback` / 模块级常量）；
+ *  · 不要把 `text` 改成 `string[]` 之类按引用比较的形状。
+ *  性能回归的验收口径见 `probes/_mobile-scroll/`（流式 FPS 与长任务）。 */
+export const Md = memo(function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: string; onImage?: (src: string) => void; streaming?: boolean; onOpenFileRef?: (path: string) => void }): JSX.Element {
   // 游离围栏修复（@shared/mdFence）：模型漏写开栏只留闭栏时，那个 ``` 会被当成开栏
   // 把其后整篇正文吞进代码块（实测事故：ASCII 示意图 + 全篇对比表格整体变灰块）。
   const source = useMemo(() => repairStrayFence(text), [text]);
@@ -96,5 +105,39 @@ export function Md({ text, onImage, streaming = false, onOpenFileRef }: { text: 
         </div>
       </MdFenceScope>
     </MdStreamingContext.Provider>
+  );
+});
+
+/** 单行 markdown 行内渲染（正文片段场景：审计问题条目、一行摘要等）。
+ *
+ *  与 Md 共用同一套插件 / 围栏作用域 / 代码分流 / 本地链接管线：
+ *  - 仍挂 .md-body —— 行内代码胶囊、链接、列表等**子元素**样式全量复用，不再抄第二份；
+ *  - 另挂 .md-inline —— 由 CSS 把整段正文的排版（14.5px / 1.78 行高 / ink 着色）让位给
+ *    调用方父级，避免单行摘要被撑成一段（见 index.css .md-inline）；
+ *  - 段落映射为 Fragment —— `p` 的 0.7em 上下边距会给每条问题额外撑出空行。
+ *
+ *  为什么必须走这条管线：审计问题条目是从审计正文列表项提取的 markdown 片段
+ *  （`文件.tsx`、**加粗** 等），按纯文本直出会让用户看到裸反引号/星号。 */
+export function MdInline({ text, onOpenFileRef }: { text: string; onOpenFileRef?: (path: string) => void }): JSX.Element {
+  const source = useMemo(() => repairStrayFence(text), [text]);
+  return (
+    <MdFenceScope text={source}>
+      <div className="md-body md-inline">
+        <ReactMarkdown
+          remarkPlugins={defaultRemarkPlugins}
+          urlTransform={markdownUrlTransform}
+          rehypePlugins={defaultRehypePlugins}
+          components={{
+            pre: StableMdPre,
+            code: (props) => <MdCodeChip {...props} onOpenFileRef={onOpenFileRef} />,
+            a: (props) => <MobileMdLink {...props} onOpenFile={onOpenFileRef} />,
+            // 段落降级为透明容器：行内片段不该继承块级段落的上下边距。
+            p: ({ children }) => <>{children}</>,
+          }}
+        >
+          {source}
+        </ReactMarkdown>
+      </div>
+    </MdFenceScope>
   );
 }

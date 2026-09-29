@@ -5,13 +5,9 @@
  * - sessionId + initialCreate=true  → 直接新建并预绑定该对话。
  */
 import { useCallback, useEffect, useMemo, useRef, useState, type ClipboardEvent, type ReactNode } from 'react';
-import { CalendarClock, Folder, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
+import { CalendarClock, CalendarOff, Folder, ListChecks, MessageSquare, Mic, Paperclip, Pencil, Play, Plus, Square, Trash2, X } from 'lucide-react';
 import { baseName, effortLabel, timeAgo } from '@shared/format';
-import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, ENGINE_LABELS } from '@shared/types';
-// `{ recent: N }` 的 N 上界真源（契约 24：不抄 200 副本）。常量与主进程的
-// normalizeCronHandover 同文件；该模块只 import 一个 type，无 node/electron 依赖，
-// 由 Vite 打包进产物（不引入任何跨端运行时依赖）。
-import { CRON_HANDOVER_MAX_RECENT } from '@shared/types';
+import { ENGINE_LABELS } from '@shared/types';
 import { useT, useI18nStore } from '../i18n';
 
 import type { CronRun, EngineId, EngineInfo, RemoteCronAttachment, RemoteCronTask, RemoteEngineSettingsCatalog, RemoteUserAttachment, RemoteWorkspaceEntry, SessionSummary } from '../rpc/protocol';
@@ -31,7 +27,7 @@ import { OncePicker, defaultOnceAt } from './cron/OncePicker';
 import { SessionPickerSheet } from './cron/SessionPickerSheet';
 import { RunDetailSheet } from './cron/RunDetailSheet';
 import { InterruptedCronCard } from './cron/InterruptedCronCard';
-import { describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
+import { cronTaskHasNoSchedule, describeCrons, describeOnce, validateCronExpr } from './cron/cronFmt';
 import { triggerImagePicker } from '../services/images';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
 import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClient';
@@ -113,6 +109,19 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
   const [error, setError] = useState('');
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog>({});
+  // 目录三态（对齐 SettingsPage 的既有范式）：在途 / 失败 / 重试计数。
+  // 缺这层时目录拿不到只会表现为「模型下拉只剩跟随默认 + 思考深度说该模型不支持」，
+  // 用户只看到「改了没反应」——失败必须可见且可重试（契约 173）。
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogFailed, setCatalogFailed] = useState(false);
+  // 「下一次目录请求是否由重试触发」的一次性意图 —— 用 ref 携带而不是 state：
+  // 若把它做成 effect 的依赖再在 effect 内复位，复位本身又会改变依赖 → effect 重跑
+  // → 白发一次请求。用非空计数驱动 effect、ref 只承载意图，两者正交。
+  // 缺这层时（例如用 `retry > 0` 恒真）本组件在 open=false 仍挂载、state 跨开关存活，
+  // 用户点过一次重试后**本会话内每次重开面板都绕开聚合缓存**，反而让 dsh 挂掉的机器
+  // 反复重付段预算 —— 正是本轮要消灭的那类延迟。
+  const catalogRefreshRef = useRef(false);
+  const [catalogNonce, setCatalogNonce] = useState(0);
   const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>([]);
   const [confirm, setConfirm] = useState<{ kind: 'run' | 'delete'; task: RemoteCronTask } | null>(null);
 
@@ -131,10 +140,6 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
       .then((list) => setEngines(Array.isArray(list) ? list : []))
       .catch(() => undefined);
     void client
-      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
-      .then((cat) => setCatalog(cat ?? {}))
-      .catch(() => undefined);
-    void client
       .call<RemoteWorkspaceEntry[]>('workspace.list', {}, 30_000)
       .then((list) => setWorkspaces(Array.isArray(list) ? list : []))
       .catch(() => undefined);
@@ -144,6 +149,36 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
     // open 跳变时初始化一次；sessions/crons 后续变化由 store 驱动。
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, sessionId, initialCreate]);
+
+  // 引擎目录：独立 effect（重试触发重拉）。**首次不带 refresh、仅重试带** ——
+  // refresh 会绕开桌面聚合缓存；首次也带就等于永不命中该缓存（重写照走，纯浪费）。
+  // 意图经 ref 读后即清，保证「重试」只影响它那一次请求。
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    const wantRefresh = catalogRefreshRef.current;
+    catalogRefreshRef.current = false;
+    setCatalogLoading(true);
+    setCatalogFailed(false);
+    client
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', wantRefresh ? { refresh: true } : { force: false })
+      .then((cat) => {
+        if (!cancelled) setCatalog(cat ?? {});
+      })
+      .catch(() => {
+        // 静默降级会让模型下拉只剩「跟随默认」、思考深度整行说「该模型不支持」，
+        // 用户只会看到「改了没反应」→ 失败必须可见且可重试。
+        if (!cancelled) setCatalogFailed(true);
+      })
+      .finally(() => {
+        if (!cancelled) setCatalogLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+    // open 跳变时初始化一次；nonce 变化（重试）时重拉。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, catalogNonce]);
 
   const session = sessionId ? sessions.find((s) => s.id === sessionId) : undefined;
   const scoped = !!sessionId;
@@ -230,6 +265,12 @@ export default function CronSheet({ open, onClose, sessionId, initialCreate = fa
             task={editing}
             engines={engines}
             catalog={catalog}
+            catalogLoading={catalogLoading}
+            catalogFailed={catalogFailed}
+            onCatalogRetry={() => {
+              catalogRefreshRef.current = true;
+              setCatalogNonce((n) => n + 1);
+            }}
             workspaces={workspaces}
             boundSession={sessions.find((s) => s.id === taskTargetIds(editing)[0])}
             onChange={setEditing}
@@ -347,10 +388,11 @@ function TaskRow({
   // 卡片呈暂停态、开关与立即运行锁定，还原归档会话后自动恢复（与桌面同口径）。
   const archivedPaused = task.pausedByArchive === true;
   const boundSession = targets.length === 1 ? sessions.find((s) => s.id === targets[0]) : undefined;
-  // 无 crons 且无 onceAt = 纯手动任务（只经「立即运行」触发）。
+  // 无 crons 且无 onceAt = 纯手动任务（只经「立即运行」触发）：主进程 tick 对它
+  // 永不命中，故启停开关对它无任何作用，改以静态「手动」标记代替（判据双端同源）。
   const effectiveCrons = task.crons?.length ? task.crons : [task.cron];
   const isOnce = task.onceAt != null;
-  const isManual = !isOnce && !effectiveCrons.some((c) => c.trim());
+  const isManual = cronTaskHasNoSchedule(task);
   const schedule = isOnce
     ? describeOnce(task.onceAt!, isZh ? 'zh' : 'en')
     : isManual
@@ -371,21 +413,32 @@ function TaskRow({
       className="rounded-xl border p-3 transition-opacity"
       style={{
         borderColor: 'var(--line)',
-        background: task.enabled ? 'var(--bg-panel)' : 'var(--bg-active)',
-        opacity: task.enabled ? 1 : 0.65,
+        background: task.enabled || isManual ? 'var(--bg-panel)' : 'var(--bg-active)',
+        opacity: task.enabled || isManual ? 1 : 0.65,
       }}
     >
       {/* 首行：开关 + 任务名称 + 进行中进度 + 右侧操作按钮组 */}
       <div className="flex items-center justify-between gap-2">
         <div className="flex min-w-0 flex-1 items-center gap-2">
-          <button
-            onClick={archivedPaused ? () => showToast(t('cronArchivedPaused')) : onToggle}
-            aria-label={task.enabled ? '停用' : '启用'}
-            className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${archivedPaused ? 'opacity-50' : 'active:opacity-75'}`}
-            style={{ background: task.enabled ? 'var(--accent)' : 'var(--bg-active)' }}
-          >
-            <span className={`block h-3 w-3 rounded-full bg-white transition-transform ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
-          </button>
+          {isManual ? (
+            /* 纯手动任务：没有触发计划，启停开关没有任何作用 —— 手机端无 hover，用
+               静态停表图标占位（说明文字见次行常驻小字），不摆一个点了也不改变行为的开关。 */
+            <span
+              className="inline-flex h-4 w-7 shrink-0 items-center justify-center rounded-full"
+              style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}
+            >
+              <CalendarOff size={11} />
+            </span>
+          ) : (
+            <button
+              onClick={archivedPaused ? () => showToast(t('cronArchivedPaused')) : onToggle}
+              aria-label={task.enabled ? t('cronToggleOff') : t('cronToggleOn')}
+              className={`relative inline-flex h-4 w-7 shrink-0 items-center rounded-full transition-colors ${archivedPaused ? 'opacity-50' : 'active:opacity-75'}`}
+              style={{ background: task.enabled ? 'var(--accent)' : 'var(--bg-active)' }}
+            >
+              <span className={`block h-3 w-3 rounded-full bg-white transition-transform ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+            </button>
+          )}
           <span className="min-w-0 flex-1 truncate text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
             {task.name}
           </span>
@@ -505,6 +558,9 @@ function TaskRow({
       {/* 归档暂停提示（移动端无 hover，常驻小字替代桌面 Tip） */}
       {archivedPaused && <div className="mt-1.5 pl-9 text-[10.5px] text-warn">{t('cronArchivedPaused')}</div>}
 
+      {/* 无触发计划提示（同款常驻小字）：开关已隐藏，说清它只经「立即运行」触发 */}
+      {isManual && <div className="mt-1.5 pl-9 text-[10.5px]" style={{ color: 'var(--ink-faint)' }}>{t('cronNoScheduleHint')}</div>}
+
       {/* 任务 prompt 预览 */}
       <div className="mt-1.5 line-clamp-2 pl-9 text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
         {task.prompt || '（无 prompt）'}
@@ -619,6 +675,9 @@ function TaskForm({
   task,
   engines,
   catalog,
+  catalogLoading,
+  catalogFailed,
+  onCatalogRetry,
   workspaces,
   boundSession,
   onChange,
@@ -630,6 +689,9 @@ function TaskForm({
   task: RemoteCronTask;
   engines: EngineInfo[];
   catalog: RemoteEngineSettingsCatalog;
+  catalogLoading: boolean;
+  catalogFailed: boolean;
+  onCatalogRetry: () => void;
   workspaces: RemoteWorkspaceEntry[];
   boundSession?: SessionSummary;
   onChange: (t: RemoteCronTask) => void;
@@ -984,7 +1046,11 @@ function TaskForm({
   // 模型/思考深度目录：绑定模式选「统一切换到」时跟随 switchEngine，无头任务跟随 engine。
   // （绑定模式「跟随各对话」不配置引擎/模型/思考深度，沿用各会话自身状态）。
   const effectiveEngine: EngineId | undefined = bound ? (engineMode === 'switch' ? task.switchEngine : undefined) : task.engine;
-  const engineModels = (effectiveEngine ? catalog[effectiveEngine]?.models : undefined) ?? [];
+  const seg = effectiveEngine ? catalog[effectiveEngine] : undefined;
+  // 段是否可用：桌面按「段不可得 → 不下发该键」的载荷契约投影，故 undefined 即
+  // 「这次没拿到」（在途/失败/该引擎段被预算放弃），与「目录确实为空」是两回事。
+  const segReady = !!seg;
+  const engineModels = seg?.models ?? [];
   const modelOptions = useMemo(() => {
     const opts = engineModels.map((m) => ({ value: m.value, label: m.label }));
     if (task.modelId && !opts.some((o) => o.value === task.modelId)) {
@@ -995,8 +1061,44 @@ function TaskForm({
   const activeModel = task.modelId || engineModels[0]?.value || '';
   const effortOptions = useMemo(() => {
     const entry = engineModels.find((m) => m.value === activeModel);
-    return entry?.efforts ?? [];
-  }, [engineModels, activeModel]);
+    if (entry) return entry.efforts;
+    // 未选模型（跟随引擎默认）或所选模型不在目录里 → 用引擎级兜底档位。
+    // 服务端 defaultEfforts 就是为这一档准备的（codex/omp/claude 有；kimi/opencode/dsh
+    // 无声明则为空 = 控件禁用），与 SettingsPage 的取法逐字同构；缺这层兜底时
+    // 「默认模型保持跟随」就永远改不了思考深度。
+    return seg?.defaultEfforts ?? [];
+  }, [engineModels, activeModel, seg]);
+
+  // 目录态通知（在途 / 失败 / 段缺失三态）—— 只在「段不可用」时出现，占位替代
+  // 「该模型不支持自定义思考深度」：那句在没拿到目录时是**对用户撒谎**。
+  const catalogNotice = useMemo(() => {
+    if (segReady || !effectiveEngine) return null;
+    if (catalogLoading) {
+      return (
+        <div className="flex items-center gap-2 rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
+          <BrandSpinner size={12} color="var(--accent)" />
+          <span>{t('loading')}</span>
+        </div>
+      );
+    }
+    // 失败与「RPC 成功但该段未下发」同款处置：都值得重试，都不该伪装成「不支持」。
+    // 文案统一用 engineCatalogFailed（「模型目录加载失败」）而不是 engineCatalogStale
+    // （「目录刷新失败，**以下为上次结果**」）：后者是给设置页那种「有旧目录兜底」的
+    // 场景写的，本面板段缺失时 catalog 仍是空对象、**没有**上次结果可展示 —— 用它就
+    // 又是一句撒谎式 UI。
+    return (
+      <div className="flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
+        <span>{t('engineCatalogFailed')}</span>
+        <button type="button" onClick={onCatalogRetry} className="shrink-0 font-medium text-accent transition active:scale-95">
+          {t('retry')}
+        </button>
+      </div>
+    );
+  }, [segReady, effectiveEngine, catalogLoading, onCatalogRetry, t]);
+  // 契约 173：异步启动期尚无可用目录且在途加载中，下拉首项必须展示「加载中…」
+  // 并置灰禁用 —— 严禁静默暴露单选项误导用户（用户会以为「这引擎只有一个模型」）。
+  const segPending = !segReady && catalogLoading;
+  const loadingOption = { value: '', label: t('loading'), disabled: true };
 
   const pickModel = (id: string): void => {
     const opts = engineModels.find((m) => m.value === id)?.efforts ?? [];
@@ -1015,38 +1117,15 @@ function TaskForm({
   };
 
   // 切引擎的上下文交接策略（仅「统一切换到」且已选引擎时有意义）：
-  // auto（缺省，值不落库）/ full-or-fail / recent:N —— 三档与桌面 CronTask.handover 同构。
-  const handoverMode: 'auto' | 'fail' | 'recent' =
-    task.handover === 'full-or-fail' ? 'fail' : typeof task.handover === 'object' ? 'recent' : 'auto';
-  // recent 档生效轮数：沿用任务里已存的 N，缺省回落共享真源（标签与保存写回同源，不撒谎）。
-  const handoverRecentTurns =
-    typeof task.handover === 'object' && task.handover.recent > 0 ? task.handover.recent : DEFAULT_ENGINE_SWITCH_RECENT_TURNS;
-  // N 的就地编辑：草稿态（同下方 cronParallelConcurrency 的 idiom）——输入过程中的
-  // 空串/中间值不写回，落定（blur / Enter）才夹到 1..CRON_HANDOVER_MAX_RECENT。
-  const [recentDraft, setRecentDraft] = useState(String(handoverRecentTurns));
-  useEffect(() => setRecentDraft(String(handoverRecentTurns)), [handoverRecentTurns]);
-  /** 夹取到合法域（主进程 normalizeCronHandover 还会再夹一次）；空串/非数回落 fallback。 */
-  const clampTurns = (raw: string, fallback: number): number => {
-    const n = Math.round(Number(raw.trim()));
-    return raw.trim() !== '' && Number.isFinite(n) ? Math.max(1, Math.min(CRON_HANDOVER_MAX_RECENT, n)) : fallback;
+  // auto（缺省，值不落库）/ full-or-fail —— 与桌面 CronTask.handover 同构。
+  // 2026-09-27 用户口径「能无损则无损、不够则最大可能保留信息」：原先的
+  // `{ recent: N }`（整轮丢弃正文）已从值域删除，auto 档装不下时改为「正文全留」。
+  const handoverMode: 'auto' | 'fail' = task.handover === 'full-or-fail' ? 'fail' : 'auto';
+  const pickHandover = (mode: 'auto' | 'fail'): void => {
+    onChange({ ...task, handover: mode === 'fail' ? 'full-or-fail' : undefined });
   };
-  /** 界面上当前可见的 N（草稿优先）——提交载荷取它，保证「看到几轮就存几轮」。 */
-  const draftTurns = (): number => clampTurns(recentDraft, handoverRecentTurns);
-  const commitRecent = (): void => {
-    const next = clampTurns(recentDraft, DEFAULT_ENGINE_SWITCH_RECENT_TURNS);
-    setRecentDraft(String(next));
-    if (next !== handoverRecentTurns) onChange({ ...taskRef.current, handover: { recent: next } });
-  };
-  const pickHandover = (mode: 'auto' | 'fail' | 'recent'): void => {
-    if (mode === 'fail') onChange({ ...task, handover: 'full-or-fail' });
-    else if (mode === 'recent') onChange({ ...task, handover: { recent: draftTurns() } });
-    else onChange({ ...task, handover: undefined });
-  };
-  /** 提交用的交接档：以**界面上当前可见的档位与轮数**为准（含未落定的草稿）。
-   *  点保存本身会先 blur，但「保存到几轮」不该取决于 blur 与 click 的先后 ——
-   *  否则用户看到的 12 有可能被存成 6。 */
-  const submitHandover = (): RemoteCronTask['handover'] =>
-    handoverMode === 'fail' ? 'full-or-fail' : handoverMode === 'recent' ? { recent: draftTurns() } : undefined;
+  /** 提交用的交接档：以**界面上当前可见的档位**为准（auto 档即缺省，不落库）。 */
+  const submitHandover = (): RemoteCronTask['handover'] => (handoverMode === 'fail' ? 'full-or-fail' : undefined);
 
   const switchKind = (k: 'repeat' | 'once' | 'manual'): void => {
     setKind(k);
@@ -1228,7 +1307,8 @@ function TaskForm({
                   className="w-full"
                 />
                 <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>{t('cronSwitchEngineHint')}</div>
-                {/* 交接策略（选定目标引擎后才露出）：auto = 装得下全量/装不下只带最近 N 轮并留账 */}
+                {/* 交接策略（选定目标引擎后才露出）：auto = 装得下全量 / 装不下改为
+                    「正文全留」（保住全部正文与子代理结论，只裁早期工具输出的原文）并留账 */}
                 {task.switchEngine && (
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
@@ -1238,34 +1318,14 @@ function TaskForm({
                         options={[
                           { id: 'auto', label: t('cronHandoverAuto') },
                           { id: 'fail', label: t('cronHandoverFail') },
-                          { id: 'recent', label: t('cronHandoverRecent', { n: handoverRecentTurns }) },
                         ]}
-                        onChange={(m) => pickHandover(m === 'fail' ? 'fail' : m === 'recent' ? 'recent' : 'auto')}
+                        onChange={(m) => pickHandover(m === 'fail' ? 'fail' : 'auto')}
                       />
-                      {/* recent 档的 N 就地可编辑（此前恒为缺省 6 / 存值，用户改不了）。
-                          落定才写回：夹到 1..CRON_HANDOVER_MAX_RECENT（真源同上）。 */}
-                      {handoverMode === 'recent' && (
-                        <div className="flex items-center gap-2">
-                          <span className="shrink-0 text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                            {t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}
-                          </span>
-                          <input
-                            value={recentDraft}
-                            inputMode="numeric"
-                            aria-label={t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}
-                            onChange={(e) => setRecentDraft(e.target.value)}
-                            onBlur={commitRecent}
-                            onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                            className="w-16 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] outline-none focus:border-accent"
-                            style={{ color: 'var(--ink)' }}
-                          />
-                        </div>
-                      )}
                     </div>
                     {handoverMode === 'auto' && (
-                      /* {n} 由调用点渲染 —— 降级轮数取共享常量，写死数字会在缺省值改动后撒谎 */
+                      /* 不再有 {n} 占位符：auto 档的降级出路是「正文全留」，不是轮数 */
                       <div className="text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-                        {t('cronHandoverAutoHint', { n: DEFAULT_ENGINE_SWITCH_RECENT_TURNS })}
+                        {t('cronHandoverAutoHint')}
                       </div>
                     )}
                   </div>
@@ -1276,8 +1336,10 @@ function TaskForm({
                       <div className="mb-1 text-[11px]" style={{ color: 'var(--ink-faint)' }}>{t('cronFieldModel')}</div>
                       <MobileSelect
                         title={t('cronFieldModel')}
-                        value={task.modelId ?? ''}
+                        value={segPending ? '' : task.modelId ?? ''}
+                        disabled={segPending}
                         options={[
+                          ...(segPending ? [loadingOption] : []),
                           { value: '', label: t('cronModelDefault') },
                           ...modelOptions,
                         ]}
@@ -1291,8 +1353,10 @@ function TaskForm({
                       {effortOptions.length ? (
                         <MobileSelect
                           title={t('cronFieldEffort')}
-                          value={task.effort ?? ''}
+                          value={segPending ? '' : task.effort ?? ''}
+                          disabled={segPending}
                           options={[
+                            ...(segPending ? [loadingOption] : []),
                             { value: '', label: t('cronModelDefault') },
                             ...(task.effort && !effortOptions.includes(task.effort)
                               ? [{ value: task.effort, label: effortLabel(task.effort) }]
@@ -1303,10 +1367,14 @@ function TaskForm({
                           placeholder={t('cronModelDefault')}
                           className="w-full"
                         />
-                      ) : (
+                      ) : segReady && !catalogLoading && !catalogFailed ? (
+                        /* 只有「目录已就绪、段也在、且确实没有档位」才敢说「不支持」——
+                           目录在途/失败/段缺失时那句话是对用户撒谎。 */
                         <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
                           {t('cronEffortNotSupported')}
                         </div>
+                      ) : (
+                        catalogNotice
                       )}
                     </div>
                   </div>
@@ -1391,8 +1459,10 @@ function TaskForm({
           <Field label={t('cronFieldModel')}>
             <MobileSelect
               title={t('cronFieldModel')}
-              value={task.modelId ?? ''}
+              value={segPending ? '' : task.modelId ?? ''}
+              disabled={segPending}
               options={[
+                ...(segPending ? [loadingOption] : []),
                 { value: '', label: t('cronModelDefault') },
                 ...modelOptions,
               ]}
@@ -1406,8 +1476,10 @@ function TaskForm({
             {effortOptions.length ? (
               <MobileSelect
                 title={t('cronFieldEffort')}
-                value={task.effort ?? ''}
+                value={segPending ? '' : task.effort ?? ''}
+                disabled={segPending}
                 options={[
+                  ...(segPending ? [loadingOption] : []),
                   { value: '', label: t('cronModelDefault') },
                   ...(task.effort && !effortOptions.includes(task.effort)
                     ? [{ value: task.effort, label: effortLabel(task.effort) }]
@@ -1418,10 +1490,13 @@ function TaskForm({
                 placeholder={t('cronModelDefault')}
                 className="w-full"
               />
-            ) : (
+            ) : segReady && !catalogLoading && !catalogFailed ? (
+              /* 只有「目录已就绪、段也在、且确实没有档位」才敢说「不支持」 */
               <div className="rounded-lg border px-3 py-2 text-[11.5px]" style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)' }}>
                 {t('cronEffortNotSupported')}
               </div>
+            ) : (
+              catalogNotice
             )}
           </Field>
 

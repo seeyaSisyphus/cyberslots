@@ -83,7 +83,7 @@ describe('mobile changeStats 纯函数与组件测试', () => {
       host.remove();
     });
 
-    it('加号列挂载 relative top-px，消除移动端 Android 等宽字体因 U+2212 触发 Fallback 带来的 1px 基线裂痕', async () => {
+    it('加号列与减号列均不挂载多余偏移，保持 items-baseline leading-none 自然基线对齐', async () => {
       const host = document.createElement('div');
       document.body.appendChild(host);
       const root = createRoot(host);
@@ -94,11 +94,13 @@ describe('mobile changeStats 纯函数与组件测试', () => {
 
       const spans = host.querySelectorAll('span > span');
       expect(spans.length).toBe(2);
-      // adds 拥有 relative top-px 下移 1px 补偿，与右列 dels 绝对对齐
-      expect(spans[0].className).toContain('relative');
-      expect(spans[0].className).toContain('top-px');
-      // dels 不挂载多余偏移
+      // adds 与 dels 均不挂载 top-px，由 items-baseline 锁定真实自然基线
+      expect(spans[0].className).not.toContain('top-px');
       expect(spans[1].className).not.toContain('top-px');
+      expect(spans[0].className).toContain('leading-none');
+      expect(spans[1].className).toContain('leading-none');
+      expect(spans[0].textContent?.trim()).toBe('+4');
+      expect(spans[1].textContent?.trim()).toBe('−1');
 
       await act(async () => root.unmount());
       host.remove();

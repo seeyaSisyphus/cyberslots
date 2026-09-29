@@ -13,7 +13,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
 import { agentMessageDetail, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import { orbitStarPath } from '@shared/starGlyphs';
-import type { RemoteMessage } from '../rpc/protocol';
+import type { RemoteMessage, RemoteMessageBody } from '../rpc/protocol';
 
 // 共享真源泛型落地为手机端消息类型（组件壳沿用的本地别名）。
 type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
@@ -25,7 +25,7 @@ import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
-import { isLongSubagentBody } from '@shared/subagentTranscript';
+import { isLongSubagentBody, isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { BrandSpinner } from './BrandSpinner';
 import { FileTypeIcon } from './fileBrandLogos';
 import { DiffStat } from './changeStats';
@@ -38,6 +38,52 @@ import { SubagentResultSummary, SubagentTranscript, SubagentTranscriptSheet } fr
 import { ShowEarlierButton, useTailWindow } from './TailWindow';
 import { isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
+import { useRemoteStore } from '../store/remoteStore';
+import { useSessionId, useMessageBodyFetcher } from './sessionScope';
+
+// ------------------------------------------------- 工具卡大正文按需拉取
+
+/** 工具卡「大正文」的按需取回：投影对终态超阈值的 detail/command/子代理过程流只带
+ *  `*Deferred` 标记（见主进程 settingsProjection 的 REMOTE_BODY_INLINE_MAX），
+ *  展开时经 `session.messageBody` 取回全文并缓存。
+ *
+ *  **fetch-then-open**：点按后先取数、到位再展开 —— 展开区内不做「先占位再填」，
+ *  否则占位高度不可能等于真实内容高，到达时必然二次长高（正是用户点名的抖动类）。
+ *  loading 期间只把**既有固定尺寸槽位**（chevron 12px / 卡头图标圈 24px）的内容
+ *  换成 spinner，DOM 结构与几何零变化。
+ *
+ *  不预取：任何无手势回填都会改变已渲染卡的高度，可能顶动正在阅读的视口。 */
+function useMessageBody(msg: ToolCallMsg): { body: RemoteMessageBody | undefined; loading: boolean; ensure: () => Promise<boolean> } {
+  const sessionId = useSessionId();
+  // 泳道（赛马）覆盖成 race.messageBody：角色会话带 raceId，会话面守卫会拒。
+  const laneFetch = useMessageBodyFetcher();
+  const [loading, setLoading] = useState(false);
+  // 只订阅本条消息的缓存槽位：别的卡取回正文不会让本卡重渲染。
+  const body = useRemoteStore((s) => (sessionId ? s.messageBodies[`${sessionId}:${msg.id}`] : undefined));
+  const ensure = async (): Promise<boolean> => {
+    if (body) return true;
+    if (laneFetch) {
+      setLoading(true);
+      try {
+        return await laneFetch(msg.id);
+      } finally {
+        setLoading(false);
+      }
+    }
+    if (!sessionId) return false;
+    setLoading(true);
+    try {
+      return await useRemoteStore.getState().loadMessageBody(sessionId, msg.id);
+    } finally {
+      setLoading(false);
+    }
+  };
+  return { body, loading, ensure };
+}
+
+/** 展开性判据的统一口径：值已内联 → 有；未内联但带 deferred 标记 → 有（需取回）。
+ *  消费端永不感知阈值，只看 `!!值 || !!标记`。 */
+const hasBody = (value: unknown, deferred: true | undefined): boolean => !!value || !!deferred;
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
@@ -464,6 +510,39 @@ export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
 /** 四角星芒路径：中心点 + 四个尖角（凹菱形）。 */
 // 轨道小星 path 已下沉 @shared/starGlyphs（与桌面/手机 PlanetOrbit 同一份）。
 
+/**
+ * 子代理三维性能指标（tok / 耗时 / 工具数）—— **双端唯一实现**（桌面 SubagentSection
+ * 同款口径的镜像件；桌面在 `src/renderer/src/components/SubagentTranscript.tsx`）。
+ *
+ * 视觉契约（2026-09-27 分隔线收敛 + 模块身份）：
+ *  - **只出内容，不出 chrome**（无边框、无底色、无 padding）—— 面板外框由调用方给，
+ *    这样它才能与紧随其后的转录**共用同一条入口线**：stats 在场时由 stats 承担
+ *    「卡头 → 过程」那条线，转录容器就不再画线（否则两面板各画一条 = 两根连排横线，
+ *    这是「线太多」的主因）。
+ *  - **模块身份靠标签而非分隔线**：`用量` 小标与转录的 `执行过程` 同款（uppercase
+ *    tracking 弱色），线少了但「这是另一块」照样一眼可辨 —— 卡内既有设计语言本就
+ *    如此（任务 / 结果摘要 / 执行过程都靠标签立身份）。
+ *  - 数值行**不再挂 `border-b`** —— 它下面没有需要分隔的东西，纯冗余（旧实现有）。
+ *  - 图标（⚡/⏱️/🔧）是手机端口径；桌面同位置只给纯文本，双端语义一致、字面各随其端。
+ */
+export function SubagentStats({
+  stats,
+}: {
+  stats: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+}): JSX.Element {
+  const t = useT();
+  return (
+    <>
+      <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentUsage')}</div>
+      <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-faint">
+        {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
+        {stats.totalDurationMs != null && <span>⏱️ {fmtDurationShort(stats.totalDurationMs)}</span>}
+        {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
+      </div>
+    </>
+  );
+}
+
 /** 子代理任务卡（TaskCard 移动端高科技感重塑）：
  *  左侧星环公转 Loading + 纯净宽标题 + 模型 Badge + 在途进度行 + 过程流（Process Events）+
  *  性能指标（Stats）+ 结果摘要（Summary）。执行中去 Delegating/免审批，完成态收敛无 Done。 */
@@ -499,9 +578,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 引擎没给用量：终态卡展开区如实说明（与桌面同键同文案）；派发回执卡不挂。
   const statsMissing = !!sub && !taskView?.receipt && !active && !stats;
   const progressLine = taskView?.progress?.line;
-  const events = taskView?.progress?.events ?? [];
-  const transcript = taskView?.progress?.transcript ?? [];
-  const tail = taskView?.progress?.tail;
+  // 子代理过程流三数组终态超阈值时未随帧（*Deferred）→ 展开时经 session.messageBody 取回。
+  // summary 取 msg.detail：task 卡的 detail 是卡面结果摘要，主进程**恒内联**（不 defer）——
+  // 否则下面 briefOnly 的 `summary === taskView.taskPrompt` 等值比较会被击穿。
+  const { body, loading: bodyLoading, ensure: ensureBody } = useMessageBody(msg);
+  const events = taskView?.progress?.events ?? body?.progress?.events ?? [];
+  const transcript = taskView?.progress?.transcript ?? body?.progress?.transcript ?? [];
+  const tail = taskView?.progress?.tail ?? body?.progress?.tail;
   const summary = msg.detail;
   // 任务书与卡内文本的关系（决定「任务」栏要不要、放哪）：
   //  ① 有派发任务书 → 它已以提问气泡呈现在流首，卡内同文本再渲染一遍纯属重复（KAP 的
@@ -510,10 +593,39 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   //     承载，且必须排在最前（此前它被当状态摘要排在过程流之后，读起来像任务卡跑到了后面）。
   const briefInBubble = !!taskView?.taskPrompt;
   const briefOnly = !!summary && !taskView?.receipt && (briefInBubble ? summary === taskView.taskPrompt : active);
+  // 摘要已被上方转录正文覆盖 → 卡尾不再重复渲染（双端同源判据，见 @shared/subagentTranscript）。
+  // `!receipt`：派发回执卡不回退本判据 —— 回执文案是派发 ack，不是结论。
+  // 用已合并 `body` 的 `transcript`：卡内与抽屉同源，不会「抽屉抑制、卡内没抑制」。
+  const summaryRedundant = !taskView?.receipt && isSummaryRedundantByTranscript(summary, transcript);
   const hasDetail = !!(events.length || tail?.length || summary || stats || transcript.length || taskView?.taskPrompt
-    || taskView?.taskPromptMissing || taskView?.bgTracking === 'detached' || taskView?.bgFallbackSettled || statsMissing);
+    || taskView?.taskPromptMissing || taskView?.bgTracking === 'detached' || taskView?.bgFallbackSettled || statsMissing
+    // 过程流未随帧时同样要可展开（点按取回后才有内容）。
+    || taskView?.eventsDeferred || taskView?.tailDeferred || taskView?.transcriptDeferred);
+  // fetch-then-open：**未随帧的字段**还没到手时才先取回、再打开（避免展开区二次长高）。
+  // 注意不能只看「卡里有没有内容」—— task 卡的 summary（detail）恒内联，若把它算作
+  // 「已就位」，一张只 defer 了 transcript 的卡会直接展开成空的（正文永远不取回）。
+  const deferredMissing =
+    (!!taskView?.eventsDeferred && events.length === 0) ||
+    (!!taskView?.tailDeferred && !tail?.length) ||
+    (!!taskView?.transcriptDeferred && transcript.length === 0);
+  const openWithBody = (): void => {
+    if (open || !deferredMissing) {
+      setOpen(!open);
+      return;
+    }
+    void ensureBody().then((ok) => {
+      if (ok) setOpen(true);
+    });
+  };
   const openSheet = (): void => {
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    // 放大抽屉要展示过程流：未随帧时先取回，到位再开（抽屉内容一次性就位，无二次布局）。
+    if (deferredMissing) {
+      void ensureBody().then((ok) => {
+        if (ok) setSheet(true);
+      });
+      return;
+    }
     setSheet(true);
   };
 
@@ -530,7 +642,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       <div className={`flex items-stretch ${active ? 'card-sweep' : ''}`}>
       <button
         type="button"
-        onClick={() => hasDetail && setOpen(!open)}
+        onClick={() => hasDetail && openWithBody()}
         className={`flex min-w-0 flex-1 items-center gap-2.5 px-3 py-2 text-left ${
           hasDetail ? '' : 'cursor-default'
         }`}
@@ -547,7 +659,13 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           }`}
           aria-hidden
         >
-          <Ic name={wait ? 'hourglass' : 'bot'} size={12} className={wait && active ? 'hourglass-flip' : undefined} />
+          {/* 取回中把既有 24px 图标圈的内容换成 spinner（几何零变化）——
+              卡头点按也会触发取数，中继链路下没有它就表现为「点了没反应→突然展开」。 */}
+          {bodyLoading ? (
+            <BrandSpinner size={12} color="var(--accent)" />
+          ) : (
+            <Ic name={wait ? 'hourglass' : 'bot'} size={12} className={wait && active ? 'hourglass-flip' : undefined} />
+          )}
           {active && !wait && (
             <div className="pointer-events-none absolute -inset-1 flex items-center justify-center">
               <svg width="32" height="32" viewBox="0 0 32 32" fill="none" className="overflow-visible">
@@ -634,7 +752,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                   data-badge-kind={execBadge}
                   className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 transition-colors ${
                     execBadge === 'bg-running'
-                      ? 'bg-accent/10 text-accent ring-1 ring-accent/25'
+                      ? 'bg-accent/10 text-accent ring-1 ring-inset ring-accent/25'
                       : 'bg-bg-hover text-ink-soft'
                   }`}
                   title={t(TASK_EXEC_BADGE_KEYS[execBadge].tip)}
@@ -647,7 +765,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         </div>
       </button>
       {/* 子代理过程流放大入口：右侧唯一动作按钮，与展开解耦，点击打开全屏贴底大抽屉 */}
-      {(transcript.length > 0 || !!taskView?.taskPrompt) && (
+      {(transcript.length > 0 || !!taskView?.taskPrompt || taskView?.transcriptDeferred || taskView?.eventsDeferred || taskView?.tailDeferred) && (
         <span
           role="button"
           tabIndex={0}
@@ -665,7 +783,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           className="flex shrink-0 items-center justify-center px-2.5 text-ink-faint active:text-ink"
           style={{ alignSelf: 'stretch' }}
         >
-          <Ic name="maximize" size={13} />
+          {/* 取回中只替换既有 13px 图标的内容：不新增行/容器，几何零变化。 */}
+          {bodyLoading ? <BrandSpinner size={13} color="var(--accent)" /> : <Ic name="maximize" size={13} />}
         </span>
       )}
       </div>
@@ -681,16 +800,6 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
 
       {/* 展开的详情面板 */}
       <Collapsible open={open && hasDetail}>
-        {/* 性能指标：独立区块，不因任务书/转录存在而被隐藏。 */}
-        {stats && (
-          <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
-            <div className="flex flex-wrap items-center gap-2 border-b border-line/60 pb-2 font-mono text-[10.5px] text-ink-faint">
-              {stats.totalTokens != null && <span>⚡ {fmtTokens(stats.totalTokens)} tok</span>}
-              {stats.totalDurationMs != null && <span>⏱️ {fmtDurationShort(stats.totalDurationMs)}</span>}
-              {stats.totalToolUseCount != null && <span>🔧 {stats.totalToolUseCount} tools</span>}
-            </div>
-          </div>
-        )}
         {/* 「任务」栏（仅没有派发任务书气泡的旧卡需要）：排在最前 —— 它是这张卡的输入，
             不是结果。有气泡时不出此栏（同一份文本重复渲染）。 */}
         {briefOnly && !briefInBubble && (
@@ -699,7 +808,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
              SubagentSection 同阈值同交互），展开仍是全文。 */
           <div className="border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5">
             <div className="mb-1.5 text-[9.5px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentBrief')}</div>
-            <div className="max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5">
+            {/* 左缘口径与结果摘要段/手风琴/思考行同轴：`ml-[6px] border-l-2 pl-3.5`
+                （旧实现裸 `border-l-2 pl-2.5` 无 `ml`，比同卡过程流缩进差 4px；
+                2026-09-27 随结果摘要段一并统一）。 */}
+            <div className="max-h-60 overflow-auto ml-[6px] border-l-2 border-accent/40 pl-3.5">
               <LongBodyMd text={summary!} />
             </div>
           </div>
@@ -721,21 +833,34 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         {taskView?.taskPromptMissing && !taskView?.taskPrompt && (
           <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
         )}
+        {/* 过程区（stats + 转录）：**本区唯一入口线在此**，底色也在此 —— stats 与转录
+            共用这一份 `bg-bg-canvas/30` 才读成一片（2026-09-27 分隔线收敛：旧实现
+            stats 顶边 / 转录容器顶边各一条，加结果摘要顶边就是三根连排横线）。
+            与下方旧卡分支**互斥**（那里是 `transcript.length === 0`）：只有 stats 而无
+            转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。 */}
         {transcript.length > 0 || taskView?.taskPrompt ? (
-          <>
+          <div className="border-t border-line/60 bg-bg-canvas/30">
+            {stats && (
+              <div className="px-3 pt-2.5">
+                <SubagentStats stats={stats} />
+              </div>
+            )}
             <SubagentTranscript entries={transcript} closed={!active} taskId={msg.id} taskPrompt={taskView?.taskPrompt} taskPromptTruncated={taskView?.taskPromptTruncated} />
             {/* 无转录时摘要由下方旧进度区展示，避免重复；任务书同文本的卡（isBriefOnly）
                 由流首的任务书气泡呈现，不再在末尾重复一遍。 */}
-            {transcript.length > 0 && summary && !briefOnly && (
+            {transcript.length > 0 && summary && !briefOnly && !summaryRedundant && (
               <SubagentResultSummary
                 text={summary}
                 label={taskView?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
               />
             )}
-          </>
+          </div>
         ) : null}
-        {transcript.length === 0 && (events.length > 0 || !!tail?.length || !!summary) && (
+        {transcript.length === 0 && (events.length > 0 || !!tail?.length || !!summary || !!stats) && (
           <div className="space-y-2.5 border-t border-line/60 bg-bg-canvas/40 px-3 py-2.5 text-[11.5px]">
+            {/* 性能指标（旧卡）：与有转录分支同款呈现，排在面板首位（AGENTS.md 契约 29）。
+                条件里含 `stats` —— 只有 stats、没有 events/tail/summary 的卡也要出本面板。 */}
+            {stats && <SubagentStats stats={stats} />}
             {/* 过程事件流 */}
             {events.length > 0 && (
               <div className="border-b border-line/60 pb-2">
@@ -792,6 +917,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         taskPrompt={taskView?.taskPrompt}
         taskPromptTruncated={taskView?.taskPromptTruncated}
         summary={summary}
+        receipt={taskView?.receipt}
         closed={!active}
         onClose={() => setSheet(false)}
       />
@@ -811,17 +937,32 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
   // 代理间消息类（SendMessage / ListAgents）：结果是一行 JSON，展开区给人话化的
   // 「做了什么 + 对谁做」（同源见 @shared/turnFold；手机端结果正文在 `detail` 里）；
   // 解析不出时返回 undefined → 回退原文。
-  const detail = agentMessageDetail(msg) ?? msg.detail;
+  // 大正文未随帧时（detailDeferred）先按「有正文」渲染 chevron，点按取回后再展开。
+  const { body, loading, ensure } = useMessageBody(msg);
+  // 代理间消息类的正文可能未随帧（detailDeferred）：**先取回再解析**，否则
+  // agentMessageDetail 只看 msg.detail（defer 后恒 undefined）会落到原始 JSON 回退，
+  // 展开区从「做了什么 + 对谁做」退化成人话化前的 JSON 原文。
+  // 末位 `?? raw` 保留既有「解析不出时原文照常进展开区（不吞原文）」语义。
+  const rawDetail = msg.detail ?? body?.detail;
+  const effDetail = agentMessageDetail({ ...msg, detail: rawDetail }) ?? rawDetail;
+  const canExpand = hasBody(effDetail, msg.detailDeferred);
   const matches = msg.matches;
   return (
     <div className="text-[13px]">
       <button
         onClick={() => {
-          if (!detail) return;
+          if (!canExpand) return;
           haptics.impact('light');
-          setOpen(!open);
+          // 已内联（或已取回）→ 直接开合；未取回 → 先取数、到位再开（避免展开区二次长高）。
+          if (open || effDetail) {
+            setOpen(!open);
+            return;
+          }
+          void ensure().then((ok) => {
+            if (ok) setOpen(true);
+          });
         }}
-        className={`flex w-full items-baseline gap-2 text-left ${detail ? '' : 'cursor-default'}`}
+        className={`flex w-full items-baseline gap-2 text-left ${canExpand ? '' : 'cursor-default'}`}
         style={{ minHeight: 20 }}
       >
         <RowIconSlot>
@@ -861,18 +1002,19 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
             canceled
           </span>
         )}
-        {detail && (
+        {canExpand && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
-            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+            {/* loading 只替换既有 12px chevron 槽位的内容：DOM 结构与几何零变化。 */}
+            {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
           </span>
         )}
       </button>
-      <Collapsible open={open && !!detail}>
+      <Collapsible open={open && !!effDetail}>
         <pre
           className="ml-[6px] mt-1 max-h-56 overflow-auto whitespace-pre-wrap border-l-2 pl-3.5 font-mono text-[11.5px] leading-5"
           style={{ borderColor: 'var(--line)', color: 'var(--ink-faint)', overflowWrap: 'anywhere' }}
         >
-          {detail}
+          {effDetail}
         </pre>
       </Collapsible>
     </div>
@@ -886,23 +1028,41 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
 function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
-  const out = msg.detail;
+  // 大正文未随帧时（detailDeferred / commandDeferred）先按「有内容」渲染 chevron，
+  // 点按取回全文后再展开（fetch-then-open，避免展开区二次长高）。
+  const { body, loading, ensure } = useMessageBody(msg);
+  const out = msg.detail ?? body?.detail;
   const exit = msg.exitCode;
   // 原始命令行（标题是清洗后的展示标签）：展开区先给命令原文、再给输出。
-  const cmd = msg.command;
-  const expandable = !!(cmd || out);
+  const cmd = msg.command ?? body?.command;
+  const expandable = hasBody(cmd, msg.commandDeferred) || hasBody(out, msg.detailDeferred);
+  // 未随帧的字段是否仍未到手（取回成功后缓存命中，判据自然转假）。
+  const deferredMissing = (!!msg.commandDeferred && cmd === undefined) || (!!msg.detailDeferred && out === undefined);
   const outRef = useRef<HTMLPreElement>(null);
   useEffect(() => {
     const el = outRef.current;
     if (open && active && el) el.scrollTop = el.scrollHeight;
   }, [out, open, active]);
+  const onToggle = (): void => {
+    if (!expandable) return;
+    // 只看**未随帧的字段**是否还没到手，不看「卡里有没有内容」——
+    // shell 卡的主导形态恰恰是「command 短（内联）+ 输出超阈值（deferred）」：
+    // 若以 `cmd || out` 短路，这类卡会直接展开、只显示 Command 段，输出永远取不回。
+    if (open || !deferredMissing) {
+      setOpen(!open);
+      return;
+    }
+    void ensure().then((ok) => {
+      if (ok) setOpen(true);
+    });
+  };
   return (
     <div
       className="overflow-hidden rounded-xl border transition"
       style={{ borderColor: active ? 'color-mix(in srgb, var(--accent) 35%, transparent)' : 'var(--line)' }}
     >
       <button
-        onClick={() => expandable && setOpen(!open)}
+        onClick={onToggle}
         className={`flex w-full items-baseline gap-2 px-3 py-1.5 text-left ${active ? 'card-sweep' : ''} ${expandable ? '' : 'cursor-default'}`}
       >
         <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
@@ -947,7 +1107,8 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         )}
         {expandable && (
           <span className="shrink-0 self-center" style={{ color: 'var(--ink-faint)' }}>
-            <Ic name={open ? 'chevD' : 'chevR'} size={12} />
+            {/* loading 只替换既有 12px chevron 槽位的内容：几何零变化。 */}
+            {loading ? <BrandSpinner size={12} color="var(--accent)" /> : <Ic name={open ? 'chevD' : 'chevR'} size={12} />}
           </span>
         )}
       </button>
@@ -994,7 +1155,10 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
   const proposed = msg.status === 'proposed';
   const rawTarget = (msg.locations?.[0] ?? msg.diff?.path ?? msg.title.replace(/^(?:edit|write|patch|modify)\s+/i, '')).trim();
   const file = rawTarget.split(/[\\/]/).pop()?.trim() || rawTarget;
-  const hasDetail = !active && !!(msg.patch || msg.diff || msg.detail);
+  const hasDetail = !active && !!(msg.patch || msg.diff || msg.detail || msg.detailDeferred);
+  // 大正文未随帧时（detailDeferred）点按先取回全文，再展开。
+  const { body, loading, ensure } = useMessageBody(msg);
+  const effDetail = msg.detail ?? body?.detail;
   const counts = useMemo(() => (active ? null : changeCounts(msg)), [active, msg]);
   const [letter, letterTone] =
     msg.changeKind === 'add' ? ['A', 'text-ok'] : msg.changeKind === 'delete' ? ['D', 'text-err'] : ['M', 'text-warn'];
@@ -1013,7 +1177,14 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
         onClick={() => {
           if (!hasDetail) return;
           haptics.impact('light');
-          setOpen(!open);
+          // 有 patch/diff 或正文已内联/已取回 → 直接开合；否则先取数再展开。
+          if (open || msg.patch || msg.diff || effDetail) {
+            setOpen(!open);
+            return;
+          }
+          void ensure().then((ok) => {
+            if (ok) setOpen(true);
+          });
         }}
         className={`flex w-full items-center gap-2 px-3 py-2 text-left text-[12px] leading-[16px] ${
           hasDetail ? '' : 'cursor-default'
@@ -1044,6 +1215,11 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           <span className="shrink-0 text-[12px] text-ink-faint">Canceled</span>
         ) : counts && (counts.adds > 0 || counts.dels > 0) ? (
           <DiffStat adds={counts.adds} dels={counts.dels} hideZero={true} />
+        ) : loading ? (
+          // 取回中的反馈只替换既有尾部槽位内容（原本此处为空）：不新增行/容器。
+          <span className="shrink-0 self-center">
+            <BrandSpinner size={12} color="var(--accent)" />
+          </span>
         ) : null}
       </button>
       <Collapsible open={open && hasDetail}>
@@ -1053,7 +1229,7 @@ function EditCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
           ) : msg.diff ? (
             <DiffView oldText={msg.diff.oldText} newText={msg.diff.newText} path={msg.diff.path} />
           ) : (
-            <pre className="inline-block min-w-full whitespace-pre font-mono text-[11.5px] leading-5 text-ink-soft">{msg.detail}</pre>
+            <pre className="inline-block min-w-full whitespace-pre font-mono text-[11.5px] leading-5 text-ink-soft">{effDetail}</pre>
           )}
         </div>
       </Collapsible>

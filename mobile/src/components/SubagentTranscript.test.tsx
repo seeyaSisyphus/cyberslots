@@ -3,7 +3,10 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SubagentTranscript, SubagentTranscriptSheet } from './SubagentTranscript';
-import type { RemoteTranscriptEntry } from '../rpc/protocol';
+import { MessageBubble } from './MessageBubble';
+import { TAIL_WINDOW_STEP } from './TailWindow';
+import { isLongSubagentBody, SUBAGENT_LONG_BODY_CHARS, SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
+import type { RemoteMessage, RemoteTranscriptEntry } from '../rpc/protocol';
 
 let host: HTMLDivElement;
 let root: Root;
@@ -32,6 +35,302 @@ afterEach(() => {
   act(() => root.unmount());
   host.remove();
   vi.restoreAllMocks();
+});
+
+/** 相邻同类 text/think 会被 @shared/subagentTranscript 合并成同一条气泡，故交错
+ *  生成；并一律 closed=false —— closed 会合成 turn_end，进而把过程项折进
+ *  `Worked for` 行，渲染项数就不再等于条目数（本组断言按渲染项数计窗口）。
+ *  「已折叠成一条 Worked for」的形状另有 manyToolEntries（见下）。 */
+function manyEntries(n: number): RemoteTranscriptEntry[] {
+  return Array.from({ length: n }, (_, i) => ({
+    seq: i + 1,
+    kind: i % 2 === 0 ? 'text' : 'think',
+    text: i % 2 === 0 ? `entry-${i}` : `think-${i}`,
+    ts: i + 1,
+  })) as RemoteTranscriptEntry[];
+}
+
+/** 已结束（closed）子代理的过程条目：**全是独立工具调用**。
+ *  刻意不用 text/think —— 相邻同类会被 @shared/subagentTranscript 合并成一条，
+ *  而 text 段在无 trailing 时是 pinned（不折叠）：那样折出来的 Worked for 只装
+ *  think、text 全留在顶层，顶层窗口照样触发，恰好绕开本波要锁的路径
+ *  （「1 条渲染项里装着上千条过程」）。这里的形状让整段过程折成**一条** Worked for。 */
+function manyToolEntries(n: number): RemoteTranscriptEntry[] {
+  return Array.from({ length: n }, (_, i) => ({
+    seq: i + 1,
+    kind: 'tool_call',
+    text: `tool-${i}`,
+    toolKind: 'other',
+    output: 'ok',
+    ts: i + 1,
+  })) as RemoteTranscriptEntry[];
+}
+
+/** 连续 read 工具会被 buildStream 并成**一个** explore 组：1 条流项承载 N 条条目，
+ *  组摘要（ToolSummary）展开是「折叠段里的第二处一次性全挂」。 */
+function manyReadEntries(n: number): RemoteTranscriptEntry[] {
+  return Array.from({ length: n }, (_, i) => ({
+    seq: i + 1,
+    kind: 'tool_call',
+    text: `read-${i}`,
+    toolKind: 'read',
+    output: 'ok',
+    ts: i + 1,
+  })) as RemoteTranscriptEntry[];
+}
+
+/** 已挂载的渲染项数（StreamPane 每个 item 一个 [data-msg-id] 容器）。 */
+const renderedItems = (scope: ParentNode): number => scope.querySelectorAll('[data-msg-id]').length;
+const showEarlierButton = (scope: ParentNode): HTMLButtonElement | null =>
+  scope.querySelector('button[data-testid="subagent-show-earlier"]');
+const innerShowEarlier = (scope: ParentNode, id: string): HTMLButtonElement | null =>
+  scope.querySelector(`button[data-testid="${id}"]`);
+/** 已挂载的过程行数：ToolLine 的动词 span 带 data-text（与窗口实现方式无关 ——
+ *  旧实现「一次性全挂」时这里同样是全量，故它是「旧行为必红」的独立证据）。 */
+const renderedProcessRows = (scope: ParentNode): number => scope.querySelectorAll('[data-text]').length;
+/** `Worked for` 行按钮（过程总折叠行的展开入口）。 */
+const workedRowButton = (scope: ParentNode): HTMLButtonElement => {
+  const btn = Array.from(scope.querySelectorAll('button')).find((b) => b.textContent?.startsWith('Worked'));
+  if (!btn) throw new Error('Worked for 行未找到');
+  return btn as HTMLButtonElement;
+};
+const clickEl = async (el: Element): Promise<void> => {
+  await act(async () => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+};
+
+describe('子代理转录懒渲染窗口', () => {
+  it('默认只挂载最后 120 条，顶部「显示更早」每次再放 120 条，反复展开可回到最早一条', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyEntries(300)} closed={false} taskId="win-embed" />);
+    });
+    expect(renderedItems(host)).toBe(120);
+    const first = showEarlierButton(host);
+    expect(first).not.toBeNull();
+    expect(first!.textContent).toContain('120'); // 本次能再放出多少条
+
+    await act(async () => {
+      first!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(renderedItems(host)).toBe(240);
+    const second = showEarlierButton(host);
+    expect(second).not.toBeNull();
+    expect(second!.textContent).toContain('60');
+
+    await act(async () => {
+      second!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 全部可达：最早一条也上了屏，按钮随之消失
+    expect(renderedItems(host)).toBe(300);
+    expect(host.textContent).toContain('entry-0');
+    expect(showEarlierButton(host)).toBeNull();
+  });
+
+  it('条目数不足一窗时不挂按钮、条目全渲染', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyEntries(40)} closed={false} taskId="win-small" />);
+    });
+    expect(renderedItems(host)).toBe(40);
+    expect(showEarlierButton(host)).toBeNull();
+  });
+
+  it('展开进度是本地 state：无关重渲染（条目引用变化之外的 props）不重置', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyEntries(300)} closed={false} taskId="win-keep" />);
+    });
+    await act(async () => {
+      showEarlierButton(host)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(renderedItems(host)).toBe(240);
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyEntries(300)} closed={false} taskId="win-keep" />);
+    });
+    expect(renderedItems(host)).toBe(240);
+  });
+
+  it('子代理仍在跑（新条目不断追加）时窗口不右移：放出来的历史原地不动', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyEntries(300)} closed={false} taskId="win-live" />);
+    });
+    await act(async () => {
+      showEarlierButton(host)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(renderedItems(host)).toBe(240);
+    expect(host.textContent).toContain('entry-60'); // 刚放出来的最早一条
+    // 流式追加 50 条：窗口起点若按「条数」记，会整体右移 50 → entry-60 又被挤出不可见
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyEntries(350)} closed={false} taskId="win-live" />);
+    });
+    expect(host.textContent).toContain('entry-60');
+    expect(renderedItems(host)).toBe(290);
+  });
+
+  it('全屏抽屉（SubagentTranscriptSheet）同样窗口化 —— 内联与抽屉两处都生效', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscriptSheet
+          open={true}
+          title="审计子代理"
+          onClose={() => {}}
+          entries={manyEntries(300)}
+          closed={false}
+          taskId="win-sheet"
+        />,
+      );
+    });
+    // 抽屉是 portal 到 document.body
+    expect(renderedItems(document.body)).toBe(120);
+    await act(async () => {
+      showEarlierButton(document.body)!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(renderedItems(document.body)).toBe(240);
+  });
+
+  it('任务书恒定置顶、不参与窗口：条目远超一窗时首屏即见任务书原文，窗口仍只挂最后 120 条', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscript entries={manyEntries(300)} closed={false} taskId="win-prompt" taskPrompt="请分析代码风险" />,
+      );
+    });
+    // 首屏（未点任何「显示更早」）就能读到任务书原文 —— 这正是抽屉 initialPosition='top'
+    // 的落点；任务书若跟着窗口一起被切掉，用户得连点「显示更早」才看得到派发任务书。
+    expect(host.textContent).toContain('请分析代码风险');
+    expect(host.querySelector('[data-msg-id="st-prompt"]')).not.toBeNull();
+    // 窗口只覆盖转录条目：任务书不占窗口名额（300 - 120 = 180 条被收起 → 1 + 120）
+    expect(renderedItems(host)).toBe(121);
+    expect(showEarlierButton(host)!.textContent).toContain('120');
+    // 任务书恒在窗口序列之前（DOM 顺序 = 视觉顺序）
+    expect(Array.from(host.querySelectorAll('[data-msg-id]'))[0]!.getAttribute('data-msg-id')).toBe('st-prompt');
+
+    await clickEl(showEarlierButton(host)!);
+    expect(renderedItems(host)).toBe(241);
+    // 展开历史也不把任务书挤走
+    expect(host.textContent).toContain('请分析代码风险');
+  });
+
+  it('已结束子代理：整段过程折成一条 Worked for，展开后内层同样窗口化（只挂最后 120 条）', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyToolEntries(2000)} closed={true} taskId="win-closed" />);
+    });
+    // 折叠后顶层只有 1 条渲染项 —— 顶层窗口对它完全无效，这正是内层必须自己窗口化的原因
+    expect(renderedItems(host)).toBe(1);
+    expect(showEarlierButton(host)).toBeNull();
+    expect(renderedProcessRows(host)).toBe(0); // 折叠态不挂任何过程行
+
+    await clickEl(workedRowButton(host));
+    expect(renderedProcessRows(host)).toBe(120);
+
+    await clickEl(innerShowEarlier(host, 'subagent-show-earlier-worked')!);
+    expect(renderedProcessRows(host)).toBe(240);
+    expect(innerShowEarlier(host, 'subagent-show-earlier-worked')!.textContent).toContain('120');
+  });
+
+  it('已结束子代理：内层窗口逐次放到底（最早一条可达、按钮随之消失）', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyToolEntries(300)} closed={true} taskId="win-closed-all" />);
+    });
+    await clickEl(workedRowButton(host));
+    expect(renderedProcessRows(host)).toBe(120);
+    for (let i = 0; i < 5 && innerShowEarlier(host, 'subagent-show-earlier-worked'); i++) {
+      await clickEl(innerShowEarlier(host, 'subagent-show-earlier-worked')!);
+    }
+    expect(renderedProcessRows(host)).toBe(300);
+    expect(host.textContent).toContain('tool-0');
+    expect(innerShowEarlier(host, 'subagent-show-earlier-worked')).toBeNull();
+  });
+
+  it('已结束子代理：Worked for 里的工具组摘要展开时同样窗口化（组内 300 条只挂 120）', async () => {
+    await act(async () => {
+      root.render(<SubagentTranscript entries={manyReadEntries(300)} closed={true} taskId="win-group" />);
+    });
+    expect(renderedItems(host)).toBe(1); // 300 条 read 并成一个 explore 组，整体折进 Worked for
+    await clickEl(workedRowButton(host));
+    expect(renderedProcessRows(host)).toBe(0); // 组摘要是折叠态
+    const summary = Array.from(host.querySelectorAll('button')).find((b) => /Explored/.test(b.textContent ?? ''));
+    expect(summary).toBeTruthy();
+
+    await clickEl(summary!);
+    expect(renderedProcessRows(host)).toBe(120);
+    expect(innerShowEarlier(host, 'subagent-show-earlier-tools')).not.toBeNull();
+    await clickEl(innerShowEarlier(host, 'subagent-show-earlier-tools')!);
+    expect(renderedProcessRows(host)).toBe(240);
+  });
+
+  it('已结束子代理 + 任务书：折成一条 Worked for 后任务书仍首屏置顶，内层同样窗口化', async () => {
+    await act(async () => {
+      root.render(
+        <SubagentTranscript entries={manyToolEntries(400)} closed={true} taskId="win-closed-prompt" taskPrompt="PROMPT_MARKER" />,
+      );
+    });
+    // 终态折叠（Worked for）绝不吞噬任务书：首屏即见原文，且恒定排在窗口序列之前
+    expect(host.textContent).toContain('PROMPT_MARKER');
+    expect(Array.from(host.querySelectorAll('[data-msg-id]'))[0]!.getAttribute('data-msg-id')).toBe('st-prompt');
+    expect(renderedItems(host)).toBe(2); // 任务书 + 一条 Worked for（顶层窗口对 1 项无效）
+    expect(renderedProcessRows(host)).toBe(0);
+
+    await clickEl(workedRowButton(host));
+    expect(renderedProcessRows(host)).toBe(120);
+    expect(host.textContent).toContain('PROMPT_MARKER'); // 展开过程流也不把任务书挤走
+  });
+});
+
+describe('手机端子代理长正文折叠（阈值与桌面同源）', () => {
+  /** 折叠行的展开钮：按**体量数字**定位（不依赖语言 —— 测试环境 locale 随 navigator）。 */
+  const longToggle = (scope: ParentNode, chars: number): HTMLButtonElement | undefined =>
+    [...scope.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes(String(chars)));
+
+  it('窗口步长与长正文阈值就是 @shared/subagentTranscript 的常量（端内不留同值第二份）', () => {
+    expect(TAIL_WINDOW_STEP).toBe(SUBAGENT_TRANSCRIPT_WINDOW);
+    // 判定口径同源：恰好等于阈值不算长。
+    expect(isLongSubagentBody('x'.repeat(SUBAGENT_LONG_BODY_CHARS))).toBe(false);
+    expect(isLongSubagentBody('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 1))).toBe(true);
+  });
+
+  it('过程流正文超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
+    const big = `BODY_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_BODY_TAIL`;
+    await act(async () => {
+      root.render(<SubagentTranscript entries={[{ seq: 1, kind: 'text', text: big, ts: 1 } as RemoteTranscriptEntry]} closed={false} taskId="long-body" />);
+    });
+    expect(host.textContent).not.toContain('BODY_HEAD_'); // 收起：正文一个字都没进 DOM
+    const btn = longToggle(host, big.length);
+    expect(btn, '找不到展开钮').toBeTruthy();
+
+    await clickEl(btn!);
+    const shown = host.textContent ?? '';
+    expect(shown).toContain('BODY_HEAD_');
+    expect(shown).toContain('_BODY_TAIL');
+    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
+  });
+
+  it('结果摘要超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
+    const big = `SUM_HEAD_${'y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_SUM_TAIL`;
+    await act(async () => {
+      root.render(
+        <SubagentTranscript entries={[{ seq: 1, kind: 'text', text: '过程正文', ts: 1 } as RemoteTranscriptEntry]} closed={false} taskId="sum" summary={big} />,
+      );
+    });
+    expect(host.textContent).not.toContain('SUM_HEAD_');
+    const btn = longToggle(host, big.length);
+    expect(btn, '找不到展开钮').toBeTruthy();
+
+    await clickEl(btn!);
+    const shown = host.textContent ?? '';
+    expect(shown).toContain('SUM_HEAD_');
+    expect(shown).toContain('_SUM_TAIL');
+    expect(shown).toContain('y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
+  });
+
+  it('主对话气泡不受影响：foldLongBody 缺省关闭，长回答照旧全文平铺', async () => {
+    // 子代理转录才传 foldLongBody；主对话正文是用户要连读的回答，不因为长就加一次点击。
+    const big = `ANSWER_HEAD_${'z'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_ANSWER_TAIL`;
+    const msg = { kind: 'text', id: 'a1', turnId: 1, text: big, streaming: false, createdAt: 1 } as RemoteMessage;
+    await act(async () => {
+      root.render(<MessageBubble msg={msg} />);
+    });
+    expect(host.textContent).toContain('ANSWER_HEAD_');
+    expect(host.textContent).toContain('z'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
+  });
 });
 
 describe('子代理转录回到底部按钮分层', () => {

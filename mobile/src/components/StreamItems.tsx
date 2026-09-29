@@ -19,6 +19,7 @@ import type { RemoteMessage } from '../rpc/protocol';
 // 共享真源泛型落地为手机端消息类型（本地别名）。
 type RenderItem = RenderItemOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
+import { memo } from 'react';
 import { MessageBubble } from './MessageBubble';
 import {
   ActivityGroup,
@@ -54,6 +55,10 @@ export interface StreamRenderContext {
   busy?: boolean;
   /** user 消息本机预览图/缓存图（同 MessageBubble.previews 口径）。 */
   userPreviews?: (msgId: string) => string[] | undefined;
+  /** AI 正文超阈值默认收起（子代理转录专用：那边单条正文无尺寸上限）。**主对话缺省
+   *  false** —— 提问/回答是用户要连读的正文，不能因为长就加一次点击；阈值与折叠件见
+   *  TurnParts 的 LongBodyMd（双端同阈值同口径）。 */
+  foldLongBody?: boolean;
 }
 
 /** 消息 -> 渲染项（含回合折叠）。hideTurnStats 只影响最终列表，折叠边界照旧。 */
@@ -105,12 +110,53 @@ export function StreamItemNode({ it, ctx }: { it: StreamItem; ctx: StreamRenderC
       onOpenFileRef={ctx.onOpenFileRef}
       onOpenSelection={ctx.onOpenSelection}
       busy={ctx.busy}
+      foldLongBody={ctx.foldLongBody}
     />
   );
 }
 
-/** 渲染项渲染：worked 折叠行走 WorkedForRow，其余透传流项。 */
-export function RenderItemNode({ it, ctx }: { it: RenderItem; ctx: StreamRenderContext }): JSX.Element {
+/** 两个流项是否可视为同一渲染结果（**按身份比较**，不按内容比较）。
+ *
+ *  身份语义的真源是 @shared/turnFold：`buildStream` 直接复用原消息对象、
+ *  工具组逐条 push 原条目，`foldFinishedTurns` 对未折叠项直接复用流项 ——
+ *  所以「消息对象没换」⇔「这一项的内容没变」。渲染项包装对象（`{type:'msg'}` /
+ *  `{type:'tools'}`）每次 build 都是新的，故只比 msg / entries 的身份。
+ *
+ *  比较器一律**有疑就判不等**（宁可多渲染一次，也不留过期 UI）。
+ *  改本函数前先读 `mobile/src/components/StreamItems.memo.test.tsx`：它锁死了
+ *  「同批消息重建 items → 子项不重渲染」「只有尾部流式项换新对象 → 只它重渲染」。 */
+export function streamItemEqual(a: StreamItem, b: StreamItem): boolean {
+  if (a.type !== b.type) return false;
+  if (a.type === 'msg') return b.type === 'msg' && a.msg === b.msg;
+  if (b.type !== 'tools') return false;
+  if (a.id !== b.id || a.gkind !== b.gkind || a.entries.length !== b.entries.length) return false;
+  for (let i = 0; i < a.entries.length; i++) {
+    if (a.entries[i] !== b.entries[i]) return false;
+  }
+  return true;
+}
+
+/** 渲染项是否可跳过重渲染：worked 折叠行额外比 key / 耗时 / 内层逐项身份。 */
+export function renderItemEqual(a: RenderItem, b: RenderItem): boolean {
+  if (a.type !== b.type) return false;
+  if (a.type === 'worked') {
+    if (b.type !== 'worked') return false;
+    if (a.key !== b.key || a.durationMs !== b.durationMs || a.items.length !== b.items.length) return false;
+    for (let i = 0; i < a.items.length; i++) {
+      if (!streamItemEqual(a.items[i], b.items[i])) return false;
+    }
+    return true;
+  }
+  return streamItemEqual(a, b as StreamItem);
+}
+
+/** 渲染项渲染：worked 折叠行走 WorkedForRow，其余透传流项。
+ *
+ *  **memo 是流式性能的主承重结构**：drip 每 40ms 让 SessionPage 整页重渲染一次，
+ *  但只有正在增长的那一条 live 气泡的身份会变（`mergeStreamEcho` 保其余引用），
+ *  故这里 400+ 项只有 1 项真正重渲染。`ctx` 必须由调用方用 useMemo 稳定住
+ *  （见 SessionPage 的 `streamCtx`）—— 传内联字面量会让本 memo **静默失效**。 */
+export const RenderItemNode = memo(function RenderItemNode({ it, ctx }: { it: RenderItem; ctx: StreamRenderContext }): JSX.Element {
   if (it.type === 'worked') {
     return (
       <WorkedForRow
@@ -121,4 +167,4 @@ export function RenderItemNode({ it, ctx }: { it: RenderItem; ctx: StreamRenderC
     );
   }
   return <StreamItemNode it={it} ctx={ctx} />;
-}
+}, (p, n) => renderItemEqual(p.it, n.it) && p.ctx === n.ctx);

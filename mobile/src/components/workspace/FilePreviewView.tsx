@@ -36,7 +36,7 @@ import ReactMarkdown from 'react-markdown';
 import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from '../mdPlugins';
 import { MessageSquarePlus, Pencil, Save } from 'lucide-react';
 
-import type { RemoteFileContent, RemoteGitBaseContent } from '../../rpc/protocol';
+import type { RemoteFileContent, RemoteFsExistsResult, RemoteGitBaseContent } from '../../rpc/protocol';
 import { client, useRemoteStore } from '../../store/remoteStore';
 import { rpcErrorMessage } from '../../rpc/errors';
 import FileIcon from './fileIcons';
@@ -47,6 +47,8 @@ import { CodeViewer } from './CodeViewer';
 import type { CodeViewerSelection } from './CodeViewer';
 import { CodeEditor } from './CodeEditor';
 import { useEnterLeave } from '../../hooks/useEnterLeave';
+import { useForeground } from '../../hooks/useForeground';
+import { useT } from '../../i18n';
 import { useBackIntercept } from '../../hooks/useBackIntercept';
 import { fileRefSnippet, selectionSnippet } from './draftQuote';
 import { previewLineDiff } from './sourcePreview';
@@ -76,14 +78,19 @@ const draftSnapshots = new Map<string, DraftSnapshot>();
 export function FilePreviewView({
   sessionId,
   path,
+  root,
   refreshKey,
   onAddToDraft,
   onAddFileRef,
   registerLeaveGuard,
   onOpenFile,
+  onRequestClose,
 }: {
   sessionId: string;
   path: string;
+  /** 文件归属的工作区根：《失效探针》用它区分「文件被删」与「整盘掉线」——
+   *  root 也探不到即视为网络盘瞬断，保守不动（桌面 FilePreview 同源判据）。 */
+  root: string;
   refreshKey: number | string;
   /** 片段引用出口（选区引用 / 文件引用缺省回退），未传则引用按钮与选区气泡关闭。 */
   onAddToDraft?: (snippet: string) => void;
@@ -93,7 +100,10 @@ export function FilePreviewView({
   registerLeaveGuard?: (guard: ((proceed: () => void) => void) | null) => void;
   /** Markdown 正文里的本地文件链接出口（同抽屉内切换预览文件）；未传则链接不外跳、不动作。 */
   onOpenFile?: OpenLocalFile;
+  /** 磁盘文件已确认被删除且无未保存改动 → 请求父层关闭预览（桌面 onClose 同款）。 */
+  onRequestClose?: () => void;
 }): JSX.Element {
+  const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
   const [data, setData] = useState<RemoteFileContent | null>(null);
   const [gitBase, setGitBase] = useState<RemoteGitBaseContent | null>(null);
@@ -112,6 +122,9 @@ export function FilePreviewView({
   const [saveError, setSaveError] = useState('');
   /** 编辑期间磁盘被外部改动时的磁盘文本（冲突条；null = 无冲突）。 */
   const [conflictText, setConflictText] = useState<string | null>(null);
+  /** 磁盘上的文件已不存在（orphan 态）。与 dirty 正交（删除是外部事件而非本地
+   *  编辑）；内容一律保留。桌面 FilePreview.deleted 同款语义。 */
+  const [deleted, setDeleted] = useState(false);
   const [unsavedAsk, setUnsavedAsk] = useState(false);
   const pendingProceedRef = useRef<(() => void) | null>(null);
 
@@ -145,6 +158,58 @@ export function FilePreviewView({
   // 组件卸载（弹层关闭/切页面）时落快照，重开恢复。
   useEffect(() => persistSnapshot, [persistSnapshot]);
 
+  /** 读盘失败后的失效判定：**只认「确定不存在」**，不匹配错误字符串（RPC 包装 +
+   *  本地化后不可靠，且权限/网络抖动与真删除同形）。RPC 走网络，二次确认的间隔
+   *  取 300ms 抵抖动（桌面 150ms 的本地 stat 口径不适用）。返回 true = 确认已删除。 */
+  const confirmGone = useCallback(async (): Promise<boolean> => {
+    const startKey = fileKeyRef.current;
+    const probe = async (p: string): Promise<boolean | null> => {
+      try {
+        const r = await client.call<RemoteFsExistsResult>('fs.exists', { sessionId, path: p }, 15_000);
+        return r.exists === false;
+      } catch {
+        return null; // 探测本身失败 → 无法确认，不当作已删除。
+      }
+    };
+    if ((await probe(path)) !== true) return false;
+    await new Promise((r) => setTimeout(r, 300));
+    if ((await probe(path)) !== true) return false;
+    // 在途期间用户可能已切到别的文件：本结果属于旧文件，绝不能作用到新文件上。
+    if (fileKeyRef.current !== startKey) return false;
+    // root 也探不到 → 大概率网络盘掉线而非单文件被删；保守起见不动（桌面同源判据）。
+    return (await probe(root)) !== true;
+  }, [sessionId, path, root]);
+
+  /** onRequestClose 的稳定引用：探针回调是异步的，可能晚于一次渲染。 */
+  const onRequestCloseRef = useRef(onRequestClose);
+  onRequestCloseRef.current = onRequestClose;
+
+  /** 确认已删除后的统一收尾：有未保存改动 → 进 orphan 态保留内容；
+   *  干净 → 清快照并请求父层关闭（桌面 handleConfirmedGone 同款）。 */
+  const handleConfirmedGone = useCallback((): void => {
+    if (editingRef.current && draftRef.current !== null && draftRef.current !== baselineRef.current) {
+      setDeleted(true);
+      setError('');
+      return;
+    }
+    draftSnapshots.delete(fileKeyRef.current);
+    onRequestCloseRef.current?.();
+  }, []);
+
+  // 外部删除感知：回前台时探针一次（复用仓内三通道 useForeground —— 手机端
+  // 切后台再切回 / bfcache 还原 / 飞行模式恢复三条路径都覆盖）。refreshKey
+  // 重读是另一路兜底，两者都只幂等地设置 deleted。
+  useForeground(() => {
+    void confirmGone().then((gone) => {
+      if (gone) handleConfirmedGone();
+      else if (deleted) {
+        // 文件回来了（外部重建/撤销删除）→ 解除 orphan 并重读内容。
+        setDeleted(false);
+        setReloadTick((n) => n + 1);
+      }
+    });
+  }, { enabled: !loading });
+
   // 切文件/切会话才复位模式与编辑态；refreshKey 触发的是同一文件重读，保留当前选择。
   useEffect(() => {
     const key = `${sessionId}|${path}`;
@@ -157,6 +222,7 @@ export function FilePreviewView({
     setConflictText(null);
     setSaveError('');
     setUnsavedAsk(false);
+    setDeleted(false); // 切文件：orphan 态归属旧文件，随新文件读盘重新判定。
     const ext = path.split('.').pop()?.toLowerCase() ?? '';
     setMode(MD_EXTS.has(ext) || HTML_EXTS.has(ext) ? 'preview' : 'source');
   }, [sessionId, path, persistSnapshot]);
@@ -174,6 +240,9 @@ export function FilePreviewView({
     ])
       .then(([content, base]) => {
         if (!alive) return;
+        // 读盘成功 = 文件确实还在 → 无条件解除 orphan（含下面提前 return 的脏编辑
+        // 分支：否则 orphan 期间被外部重建时会留下「已删除」横幅 + 文件名划线）。
+        setDeleted(false);
         // 编辑中：磁盘内容绝不覆盖草稿——脏草稿只读盘做冲突检测；
         // 干净编辑中（无用户输入可丢）跟随磁盘并同步草稿。
         if (editingRef.current && draftRef.current !== null) {
@@ -196,7 +265,13 @@ export function FilePreviewView({
       })
       .catch((err) => {
         if (!alive) return;
-        setError(rpcErrorMessage(err, '读取文件失败'));
+        // 读盘失败：先探针确认是否已被删除（干净 → 请求父层关闭；有未保存
+        // 改动 → 进 orphan 态保留内容）；未确认（权限/网络抖动）→ 维持错误条。
+        void confirmGone().then((gone) => {
+          if (!alive) return;
+          if (gone) handleConfirmedGone();
+          else setError(rpcErrorMessage(err, '读取文件失败'));
+        });
       })
       .finally(() => {
         if (alive) setLoading(false);
@@ -271,6 +346,9 @@ export function FilePreviewView({
       const size = new TextEncoder().encode(draft).length;
       setData((d) => (d ? { ...d, text: draft, truncated: false, size } : d));
       setBaseline(draft);
+      // 保存到已删除路径 = 重新创建文件（主进程 writeFileChecked 无 ENOENT 分支，
+      // 静默重建）→ 退出 orphan 态。桌面 doSave 同款。
+      setDeleted(false);
       draftSnapshots.delete(fileKeyRef.current);
       // 先同步 ref 再走 proceed：proceed 可能同帧卸载本组件，卸载快照读的是 ref。
       editingRef.current = false;
@@ -332,6 +410,18 @@ export function FilePreviewView({
     proceed?.();
   };
 
+  /** orphan 横幅的「放弃并关闭」：与 discardAndProceed 同款顺序 —— 必须先把
+   *  editing/draft 的 ref 同步置空再关，否则父层同帧卸载时卸载 cleanup 跑
+   *  persistSnapshot，会把刚丢弃的脏草稿**重新写回**快照（幽灵草稿复活）。 */
+  const discardDeletedAndClose = (): void => {
+    draftSnapshots.delete(fileKeyRef.current);
+    editingRef.current = false;
+    draftRef.current = null;
+    setEditing(false);
+    setDraft(null);
+    onRequestCloseRef.current?.();
+  };
+
   /** 冲突条「放弃我的修改并重载」：磁盘内容成为新基线与新草稿（留在编辑态）。 */
   const takeDiskVersion = (): void => {
     if (conflictText === null) return;
@@ -352,7 +442,8 @@ export function FilePreviewView({
       {/* 文件信息栏（无生硬底线，纯净排版） */}
       <div className="flex shrink-0 items-center gap-2 px-4 py-2.5">
         <FileIcon name={fileName} size={14} className="shrink-0" />
-        <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink">{fileName}</span>
+        {/* orphan（磁盘已删）→ 划线 + 降透明（桌面 FilePreview 同款语义）。 */}
+        <span className={`min-w-0 flex-1 truncate font-mono text-[12.5px] font-medium text-ink${deleted ? ' line-through opacity-60' : ''}`}>{fileName}</span>
         {gitBase?.status ? (
           <span
             className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-bold"
@@ -421,6 +512,36 @@ export function FilePreviewView({
       {!editing && data?.truncated && (
         <div className="shrink-0 bg-warn/10 px-4 py-1.5 text-[11px] text-warn">
           文件超过 2MB，预览仅显示前 2MB。
+        </div>
+      )}
+      {deleted && (
+        <div className="flex shrink-0 items-center gap-2 bg-err/10 px-4 py-1.5">
+          <span className="min-w-0 flex-1 text-[11px] text-err">{dirty ? t('fpDeletedDirty') : t('fpDeletedClean')}</span>
+          {dirty ? (
+            <>
+              {/* 保存 = 重建文件（主进程 writeFileChecked 无 ENOENT 分支）。 */}
+              <button
+                onClick={() => void doSave()}
+                disabled={saving}
+                className="shrink-0 rounded-lg bg-bg-panel px-2 py-0.5 text-[11px] font-medium text-ink transition active:scale-95 disabled:opacity-40"
+              >
+                {t('fpDeletedSave')}
+              </button>
+              <button
+                onClick={discardDeletedAndClose}
+                className="shrink-0 rounded-lg bg-bg-panel px-2 py-0.5 text-[11px] font-medium text-ink transition active:scale-95"
+              >
+                {t('fpDeletedDiscard')}
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={discardDeletedAndClose}
+              className="shrink-0 rounded-lg bg-bg-panel px-2 py-0.5 text-[11px] font-medium text-ink transition active:scale-95"
+            >
+              {t('close')}
+            </button>
+          )}
         </div>
       )}
       {editing && conflictText !== null && (

@@ -6,6 +6,9 @@
  */
 import { Component, type ReactNode } from 'react';
 
+import { recordError } from '../log/bootTrace';
+import { mlog } from '../log/logger';
+
 interface Props {
   children: ReactNode;
 }
@@ -22,12 +25,12 @@ export default class ErrorBoundary extends Component<Props, State> {
   }
 
   override componentDidCatch(error: Error, info: { componentStack?: string | null }): void {
-    // PWA 没有桌面 rlog，先至少留到浏览器 console / 远程调试。
-    console.error('[mobile:ui.error] component crash boundary hit', {
+    // 同时进两处：bootTrace 面包屑（供下次启动分类带出上下文）+ mlog（连上后回传桌面）。
+    recordError('boundary', error);
+    mlog.error('ui.error', 'component crash boundary hit', {
       message: error.message,
-      stack: error.stack,
       componentStack: info.componentStack ?? undefined,
-    });
+    }, error);
   }
 
   override render(): ReactNode {

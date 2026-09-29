@@ -227,6 +227,9 @@ export interface SessionSummary {
   engine: EngineId;
   title: string;
   cwd: string;
+  /** 命名多目录工作区实体 id（普通项目/聊天会话缺省）——首页按工作区聚合分组，
+   *  不随 active 目录切换而分裂；实体已删（孤儿）时消费侧按 cwd 回落项目分组。 */
+  workspaceId?: string;
   /** 会话级多根工作区（普通项目会话缺省）；列表卡显示「cwd 基名 +N」。 */
   workspaceRoots?: string[];
   status: SessionStatus;
@@ -235,6 +238,9 @@ export interface SessionSummary {
   effort?: string;
   permissionMode: PermissionMode;
   planMode: boolean;
+  /** dsh 会话的 agent preset（仅 dsh 有值）—— 与桌面 shared/remote.ts 的
+   *  SessionSummary 同构。当前无 UI 消费者，先补类型防日后取用时报缺字段。 */
+  agentPreset?: string;
   unread?: boolean;
   pinned: boolean;
   /** 锁定对话：锁定时禁止归档，手机端归档入口需禁用/提示。 */
@@ -422,11 +428,31 @@ export interface SessionForkResult {
 }
 
 /** 切引擎上下文交接模式（桌面 @shared/types 同构镜像）：full = 全量重放（缺省）；
- *  recent = 只带最近 N 轮（显式有损，用户在预检弹窗里选定）。 */
-export type RemoteEngineSwitchHandover = { mode: 'full' } | { mode: 'recent'; turns: number };
+ *  recent = 只带最近 N 轮（显式有损，用户在预检弹窗里选定）；keep-prose = 正文全留、
+ *  工具输出按目标可用窗口从新往旧回填（切点由主进程按同一个 serializeHistoryFitted
+ *  算 —— 手机端只管选档，不传切点，免得「框里说的」与「真正带的」劈成两个数）。
+ *  **`recent`（只带最近 N 轮）已于 2026-09-27 按用户口径删除**（它会整轮丢弃正文，
+ *  与「最大可能保留信息」冲突）；旧客户端发该形状时主进程回落 keep-prose。 */
+export type RemoteEngineSwitchHandover = { mode: 'full' } | { mode: 'keep-prose' };
+
+/** keep-prose 档的预检测算（桌面 EngineSwitchFit 同构镜像）：框里显示的数字即切完
+ *  真正带过去的量（与主进程种子同源）。 */
+export interface RemoteEngineSwitchFit {
+  seedChars: number;
+  keptToolOutputs: number;
+  droppedToolOutputs: number;
+  droppedTurns: number;
+  truncated: boolean;
+  /** keptToolOutputs 的子集：子代理/任务卡的输出（豁免切点、永远保留）张数。 */
+  keptSubagentOutputs: number;
+  /** 本会话历史含图片且会走视觉桥转写 —— 此时上面的数字是**上界**（预检刻意不跑
+   *  转写、fork 侧会转写并占用同一预算）：真实保留条数只会 ≤ keptToolOutputs，
+   *  分割线/回执报的是真值。true 时决策框必须加一句披露。 */
+  historyImagesBridged: boolean;
+}
 
 /** session.engineSwitchPlan 响应（桌面 EngineSwitchPlan 同构镜像）：纯测量结果，
- *  tier = over 时缺省不切，须由用户显式选 recent 档再发起 forkToEngine。 */
+ *  tier = over 时缺省不切，须由用户显式选 keep-prose / recent 档再发起 forkToEngine。 */
 export interface RemoteEngineSwitchPlan {
   tier: 'ok' | 'tight' | 'over' | 'unknown';
   seedChars: number;
@@ -435,6 +461,8 @@ export interface RemoteEngineSwitchPlan {
   turns: number;
   targetModelId: string;
   ratio?: number;
+  /** over 档且目标窗口已知时的出路测算；缺省 = 该档不可用（窗口未知时只能选 recent）。 */
+  keepProseFit?: RemoteEngineSwitchFit;
 }
 
 
@@ -541,6 +569,12 @@ export interface RemoteTaskCardView {
   wait?: boolean;
   /** 进度流：最新进度行 + 尾部输出（尾截）+ 过程事件（只留尾部）+ 过程流。 */
   progress?: { line?: string; tail?: string[]; events?: RemoteSubagentEvent[]; transcript?: RemoteTranscriptEntry[] };
+  /** 大正文「未随帧下发」标记（truthy-only，只发 true；缺省即已内联）：
+   *  终态且超阈值的字段不随投影下发，手机端展开时经 `session.messageBody` 取回全文。
+   *  标记 ≠ 截断：数据层仍是全文，只是把传输时机从「进会话」挪到「展开」。 */
+  eventsDeferred?: true;
+  tailDeferred?: true;
+  transcriptDeferred?: true;
   /** 子代理实际模型与执行统计。 */
   subagent?: {
     model?: string;
@@ -556,6 +590,15 @@ export interface RemoteTaskCardView {
     agentType?: string;
     stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   };
+}
+
+/** session.messageBody 返回 —— 单条工具调用的**全文正文**（按需拉取，替代随帧下发）。
+ *  投影只带「未下发」标记时，展开卡片前用本方法取回；**恒回全文、永不截断**。
+ *  与 src/shared/remote.ts 同步维护（R3 协议 parity 门禁配对）。 */
+export interface RemoteMessageBody {
+  detail?: string;
+  command?: string;
+  progress?: { events?: RemoteSubagentEvent[]; tail?: string[]; transcript?: RemoteTranscriptEntry[] };
 }
 
 /** 赛马结果汇报投影（与 src/shared/remote.ts 同步维护）。 */
@@ -633,6 +676,11 @@ export type RemoteMessage =
       receipt?: boolean;
       /** 展开明细（ToolLine/ShellCard 展开瀑布流，桌面同款）：输出正文尾截 4KB，截断加 … 前缀。 */
       detail?: string;
+      /** 明细未随帧下发（终态且超阈值）：展开时经 `session.messageBody` 取回全文。
+       *  task 卡例外 —— 其 detail 是卡面结果摘要（briefOnly 等值比较依赖），恒内联。 */
+      detailDeferred?: true;
+      /** 命令原文未随帧下发（同上）。 */
+      commandDeferred?: true;
       /** grep/glob 等搜索类命中数（行尾 N results 位）。 */
       matches?: number;
       /** shell 退出码（非 0 显 Exit N）。 */
@@ -695,6 +743,8 @@ export type RemoteMessage =
       /** 机器可读的系统提示语义（有则优先于 text，由各端按**自己的 locale** 渲染；
        *  当前唯一形态 `bgDone` = 后台任务完成的名单播报）。服务端逐字段透传。 */
       notice?: { type: 'bgDone'; names: string[]; count: number };
+      /** 切换引擎等系统分割线的明细说明（点击 ⓘ 弹出查看）。 */
+      detail?: string;
     }
   | {
       kind: 'turn_end';
@@ -728,12 +778,27 @@ export interface RemoteGoalView {
   tokenBudget?: number;
 }
 
+/** 影子 git 判拒（桌面 ShadowRefusal 同构精简拷贝）：工作区级能力状态 ——
+ *  该工作区的改动回退底座失效（盘根 / 工作树超限 / 影子仓库超限）。 */
+export interface RemoteShadowRefusal {
+  reason: 'drive-root' | 'too-large' | 'repo-too-large';
+  /** 判拒时观测到的规模（drive-root 无）。 */
+  files?: number;
+  bytes?: number;
+}
+
 export interface SessionRuntimeView {
-  /** labels：Claude 别名的配置展示名；缺省时客户端使用友好别名，不猜版本。 */
+  /** labels：`模型 id/slug → 展示名`。claude 为别名槽位映射（缺省时客户端使用
+   *  友好别名，不猜版本）；目录型引擎（codex/omp/opencode/dsh）为引擎目录的
+   *  displayName —— 展示名只在目录里，不投影则客户端只能显示原始 slug。
+   *  选择/下发真值恒为 current/available，labels 只影响显示。 */
   models: { current: string; available: string[]; labels?: Record<string, string> };
   /** 引擎后台任务计数（bgAlive/bgPending）：手机端「后台运行中」徽标与输入占位
    *  的数据源，与桌面 chatStore.bgPending 同源投影。缺省 = 无后台任务。 */
   bg?: { alive: number; pending: number };
+  /** 影子 git 判拒（工作区级能力状态：该工作区改动无法回退）。手机端
+   *  ShadowGitPill 数据源；缺省 = 未拒用。 */
+  shadowRefusal?: RemoteShadowRefusal;
   /** 思考档位值域；model = 值域所属模型（omp 随模型变化，服务端已按此作废旧模型值域）。 */
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
@@ -775,6 +840,8 @@ export interface RemoteRaceRoleConfig {
   engine: EngineId;
   modelId?: string;
   effort?: string;
+  /** dsh agent preset（仅 builder 行可选；选手/裁判/审计由主进程硬编码 standard）。 */
+  agentPreset?: string;
 }
 
 /** 赛马角色实时视图投影（race.list 聚合）。 */
@@ -813,6 +880,10 @@ export interface RemoteRaceGroup {
   audit?: { passed: boolean; issues: string[]; hasBody: boolean };
   /** 审计未通过但用户已人工放行交付。 */
   auditOverridden?: boolean;
+  /** claude 别名槽位 → 展示名（与桌面 `claudeModelLabels` 同源同值：同一个
+   *  `readClaudeAliasModelMap`）。角色行/产物芯片必须据此把 sonnet 等槽位别名
+   *  显示为转接后的真实模型名；无映射时回落内置友好名。仅角色里有 claude 时下发。 */
+  modelLabels?: Record<string, string>;
   /** 各阶段累计用时/token/费用（纯数字摘要）。 */
   stats?: RemoteRaceStats;
   /** AI 初审推荐一行结论（detail 经 race.artifact kind='preJudgeDetail' 拉取）。 */
@@ -820,6 +891,10 @@ export interface RemoteRaceGroup {
   /** 审计↔修复回环上限（配合 repairRound）。 */
   maxRepairRounds: number;
   delivered?: boolean;
+  /** 终局性质（与桌面 @shared/race 的 RaceOutcome 同值域）：'undelivered' =
+   *  修复预算耗尽未交付（需要人决策），'aborted' = 用户中止/宿主收敛。
+   *  判定一律走 @shared/race 的 raceOutcome()，勿自行拼 delivered/stage。 */
+  outcome?: 'delivered' | 'overridden' | 'undelivered' | 'aborted';
   createdAt: number;
   updatedAt: number;
 }
@@ -904,11 +979,14 @@ export interface RemoteProjectEntry {
   name: string;
 }
 
-/** workspace.list 条目 — 多目录工作区（路径不外发，只给数量）。 */
+/** workspace.list 条目 — 多目录工作区。`folders` 是工作区成员的**显示名**（路径末段，
+ *  如 `alpha`）：首页「N 目录」胶囊点开要能看到成员清单，而完整绝对路径属桌面磁盘
+ *  结构，永不下发（与既有「路径不外发」同一隐私边界）。 */
 export interface RemoteWorkspaceEntry {
   id: string;
   name: string;
   folderCount: number;
+  folders?: string[];
 }
 
 /** workspace.create 返回 — reused=true 表示该目录集合命中已有工作区实体，
@@ -957,6 +1035,13 @@ export interface RemoteFileContent {
   size: number;
   binary?: boolean;
   imageUrl?: string;
+}
+
+/** fs.exists 返回 — 已打开文件的失效探针（删除/重命名后预览与编辑态据此失效）。
+ *  ENOENT → false；权限/网络盘等其它错误走 RPC error 抛出，调用方须把
+ *  「reject」当「无法确认」而非「已删除」。 */
+export interface RemoteFsExistsResult {
+  exists: boolean;
 }
 
 /** fs.gitStatus 返回 — 各根合并后的叶文件状态（path → A/M/D/U/R）+ 被忽略
@@ -1142,6 +1227,10 @@ export interface PublicEngineDefaults {
   modelId?: string;
   effort?: string;
   systemPrompt?: string;
+  /** dsh agent preset（仅 dsh 消费）。空 = 跟随 dsh 侧 roster 默认。
+   *  与桌面 shared/remote.ts 的 engineDefaults 内联类型同构（两处独立声明，
+   *  加字段时必须同时改 —— 漏一处则手机端设置写入在类型层被拒）。 */
+  agentPreset?: string;
 }
 
 export interface RemoteEngineModelOption {
@@ -1163,6 +1252,11 @@ export type RemoteEngineSettingsCatalog = Partial<
        *  用途：内置代理文案「固定 opus 槽位 → {actual}」两端同口径显示真实模型名，
        *  与桌面 claudeModelLabels 同源同值（同一个 readClaudeAliasModelMap）。 */
       modelLabels?: Record<string, string>;
+      /** agent preset 清单（仅 dsh 有；与模型目录各自降级）。与桌面
+       *  shared/remote.ts 的 RemoteEngineSettingsCatalog 同构。 */
+      presets?: Array<{ id: string; label?: string; isDefault?: true }>;
+      /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
+      presetsDegraded?: string;
     }
   >
 >;
@@ -1228,6 +1322,9 @@ export interface PublicSettings {
   defaultPermissionMode: PermissionMode;
   defaultPlanMode: boolean;
   engineOrder: EngineId[];
+  /** 命名多目录工作区实体（id/名称/目录数；目录路径不外发）——首页工作区分组与
+   *  创建抽屉共用，桌面改名/移除经 settings.updated 实时同步。 */
+  workspaces: RemoteWorkspaceEntry[];
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
   /** 视觉转写（Vision Bridge）：桌面独占配置，手机端不提供入口；
    *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.vision.enabled）。 */
@@ -1286,9 +1383,11 @@ export interface ContextFallbackRule {
   to: string;
 }
 
-/** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。 */
+/** settings.update 可修改字段：与 PublicSettings 同构，但嵌套对象允许部分更新。
+ *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
+ *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1323,9 +1422,9 @@ export interface RemoteCronTask {
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
   /** 自动换引擎时的上下文交接策略（桌面 CronTask.handover 同构）：auto（缺省）=
-   *  全量装得下则全量、装不下只带最近 6 轮并留账；full-or-fail = 装不下即 item
-   *  失败；recent:N = 始终只带最近 N 轮（显式有损）。 */
-  handover?: 'auto' | 'full-or-fail' | { recent: number };
+   *  全量装得下则全量、装不下走「正文全留」（keep-prose）并留账；full-or-fail = 装不下即
+   *  item 失败。**历史值 `{recent:N}` 已于 2026-09-27 删除**（归一化为 auto）。 */
+  handover?: 'auto' | 'full-or-fail';
   onceAt?: number;
   onceAfter?: 'disable' | 'delete';
   createdAt: number;
@@ -1337,6 +1436,13 @@ export interface RemoteCronTask {
 }
 
 // ------------------------------------------------------------ cron runs（多目标批量任务运行台账）
+
+/** 交接口径的值域（桌面 `@shared/types` 的 `EngineSwitchHandoverMode` **同形镜像**；
+ *  check-reuse 的 R3 按**文本**比对声明，故这里必须同名同形，不能写成字面量联合）。
+ *  keep-prose = 正文全留、工具输出按目标可用窗口回填；cron 自动交接装不下时走它。
+ *  **`recent` 已删除**（2026-09-27）；但**旧持久化台账里可能仍有**，展示侧须有「旧档」
+ *  兜底文案，不得让它落进 else 被报成 keep-prose。 */
+export type EngineSwitchHandoverMode = 'full' | 'keep-prose';
 
 export type CronRunItemStatus = 'pending' | 'dispatching' | 'running' | 'done' | 'error' | 'skipped' | 'canceled';
 
@@ -1355,7 +1461,7 @@ export interface CronRunItem {
    *    其种子字符数含 base64 图片（一张 4MB 截图 ≈ 5.6M 字符），换算成 token 会夸大
    *    数个数量级，改以 `toolCalls`/`images`/`imagesSkipped` 如实披露（与桌面同口径）。 */
   handover?: {
-    mode: 'full' | 'recent';
+    mode: EngineSwitchHandoverMode;
     turns: number;
     droppedTurns: number;
     estTokens?: number;
@@ -1365,6 +1471,10 @@ export interface CronRunItem {
     toolCalls?: number;
     images?: number;
     imagesSkipped?: number;
+    /** keep-prose 的真实取舍（桌面同构）：保留完整输出 / 只剩标题行 / 其中子代理结论条数。 */
+    keptToolOutputs?: number;
+    droppedToolOutputs?: number;
+    keptSubagentOutputs?: number;
   };
   startedAt?: number;
   endedAt?: number;
@@ -1440,6 +1550,8 @@ export interface SessionModelCost {
   input: number;
   output: number;
   cached: number;
+  /** true = 该模型未匹配到费率（有实际用量但算不出价）→ 渲染层显示「—」而非 `¥0`。 */
+  unpriced?: boolean;
 }
 
 export interface SessionUsageCost {
@@ -1556,4 +1668,35 @@ export interface SessionExportToHostResult {
   ok: boolean;
   path?: string;
   bytes?: number;
+}
+
+// ---------------------------------------------------------------- 手机端日志回传
+
+/** 手机端运行期日志单条（device.logs 的 entries 元素）。
+ *  与桌面 `RendererLogEntry` 同形 —— 桌面复用同一条落盘通道（脱敏 + 截断）。 */
+export interface RemoteLogEntry {
+  ts: number;
+  level: 'debug' | 'info' | 'warn' | 'error';
+  scope: string;
+  msg: string;
+  data?: Record<string, unknown>;
+  err?: { name?: string; message: string; stack?: string };
+}
+
+/** 上次异常启动的面包屑结论（device.logs 的 boots 元素）。
+ *  字段为摘要，正文/路径不进（与日志系统 data 口径一致）。 */
+export interface RemoteBootVerdict {
+  bootId: string;
+  outcome: 'crash' | 'crash-suspect' | 'reload-crash';
+  confidence: 'high' | 'mid' | 'low';
+  lastMark?: string;
+  lastMarkAt?: number;
+  navType?: string;
+  mode?: string;
+  buildAt?: string;
+  hash?: string;
+  startedAt?: number;
+  endedAt?: number;
+  reachedAuthOk?: boolean;
+  errors?: { scope: string; name?: string; message: string }[];
 }

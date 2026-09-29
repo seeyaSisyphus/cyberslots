@@ -43,6 +43,29 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     vi.restoreAllMocks();
   });
 
+  it('正文滚动区带顶部内边距：首元素是标题时不会贴住顶栏分隔线', async () => {
+    // 回归锁：.md-body > :first-child 会把首元素（如 "## 审计结论"）的 margin-top
+    // 清零，若滚动容器自身没有上内边距，标题就会紧贴分隔线（实测事故）。
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          fallbackText={'## 审计结论\n\n正文'}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const scroll = container.querySelector('[data-testid="race-artifact-scroll"]');
+    expect(scroll).not.toBeNull();
+    expect(scroll!.className).toContain('pt-3');
+    // 标题确实是滚动区的首元素（证明上边距只能由容器提供，而非标题自身）
+    const first = scroll!.firstElementChild;
+    expect(first).not.toBeNull();
+  });
+
   it('产物抽屉顶部正确标识产出该产物的引擎与模型', async () => {
     const roleConfig = {
       engine: 'codex' as const,
@@ -71,6 +94,41 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     // 3. 包含了对应的引擎图标 (svg)
     const engineSvg = container.querySelector('svg');
     expect(engineSvg).not.toBeNull();
+  });
+
+  it('claude 角色被网关转接时顶栏显示真实模型名，而不是裸槽位名', async () => {
+    // 用户配了 ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-v4-pro：审计报告芯片必须
+    // 显示 deepseek-v4-pro（race.modelLabels 投影）。显示裸 sonnet 会被读成
+    // 「跑的就是 Sonnet」——与真实下发的网关模型不符（本用例锁的就是这条）。
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          roleConfig={{ engine: 'claude', modelId: 'sonnet' }}
+          modelLabels={{ sonnet: 'deepseek-v4-pro' }}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('deepseek-v4-pro');
+    expect(container.textContent).not.toContain('sonnet');
+  });
+
+  it('claude 角色未配映射时回落内置友好名', async () => {
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          roleConfig={{ engine: 'claude', modelId: 'sonnet' }}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+    expect(container.textContent).toContain('Claude Sonnet');
   });
 
   it('从 kind=null 打开 kind=audit 时，异步拉取正文并正确呈现，而不是显示暂无内容', async () => {

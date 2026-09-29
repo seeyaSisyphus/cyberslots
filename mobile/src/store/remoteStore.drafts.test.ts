@@ -42,4 +42,24 @@ describe('remoteStore 草稿持久化裁剪', () => {
     expect(Object.keys(persisted.drafts)).toHaveLength(10);
     expect(persisted.drafts['s-0']).toBe('更新后的内容');
   });
+
+  it('★ 超长草稿整条不持久化，但绝不裁剪内容（内存里始终是全量）', () => {
+    const { setDraft } = useRemoteStore.getState();
+    // 刚好在上限内：必须原样持久化（证明上限本身不裁剪）
+    const withinLimit = 'a'.repeat(200_000);
+    setDraft('s-ok', withinLimit);
+    // 超限：整条跳过持久化，而不是存一份被砍掉尾巴的残稿
+    const tooLong = 'b'.repeat(200_001);
+    setDraft('s-huge', tooLong);
+
+    const partialize = useRemoteStore.persist.getOptions().partialize;
+    const persisted = partialize!(useRemoteStore.getState()) as { drafts: Record<string, string> };
+
+    expect(persisted.drafts['s-ok']).toBe(withinLimit);
+    expect(persisted.drafts['s-ok']).toHaveLength(200_000);
+    // 关键回归：超限草稿要么完整、要么不在持久化集合里 —— 绝不能是「半截」
+    expect(persisted.drafts['s-huge']).toBeUndefined();
+    // 内存草稿不受影响：本次会话内仍可正常编辑/发送
+    expect(useRemoteStore.getState().drafts['s-huge']).toBe(tooLong);
+  });
 });

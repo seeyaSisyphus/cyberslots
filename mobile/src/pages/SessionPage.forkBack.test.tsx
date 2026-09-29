@@ -7,7 +7,8 @@
  *  - forkToEngine（切换引擎）：选择目标引擎后抽屉立即收起（清理虚拟历史），
  *    调用 session.forkToEngine 成功后同样以 replaceState 覆盖当前历史；
  *  - 切引擎预检：选中引擎后先 session.engineSwitchPlan 纯测量，over 档不静默
- *    fork 而是弹决策框（取消 / 仅带最近 N 轮），预检本身失败则不挡路退回全量。
+ *    fork 而是弹决策框（预检给了 Fit 才有「正文全留」档，否则只剩「取消」——
+ *    2026-09-27 下线的「仅带最近 N 轮」不再出现），预检本身失败则不挡路退回全量。
  */
 import { createRoot } from 'react-dom/client';
 import { act } from 'react';
@@ -34,6 +35,9 @@ function seedSession(
   opts: {
     plan?: 'ok' | 'tight' | 'over' | 'unknown';
     planFails?: boolean;
+    /** over 档时随预检一并给出「正文全留」档的取舍（keepProseFit）：
+     *  true = 窗口已知，可提供该档；缺省/false = 不给该档（决策框只剩「取消」）。 */
+    fit?: boolean;
     /** fork 挂起不返回：用于在 fork 收尾前检查瞬态（如 toast 单槽内容）。 */
     forkHangs?: boolean;
   } = {},
@@ -108,6 +112,21 @@ function seedSession(
         turns: 42,
         targetModelId: 'kimi-k2',
         ratio: tier === 'over' ? 4.5 : 0.9,
+        // 「正文全留」档的真实取舍（与主进程 keepProseFitFor 同形）。
+        ...(opts.fit && tier === 'over'
+          ? {
+              keepProseFit: {
+                seedChars: 151_000,
+                keptToolOutputs: 24,
+                droppedToolOutputs: 7,
+                droppedTurns: 0,
+                truncated: false,
+                keptSubagentOutputs: 3,
+                // 含图会话：预检不跑转写 → 上面的条数只是上界（决策框据此加一句披露）。
+                historyImagesBridged: true,
+              },
+            }
+          : {}),
       });
     }
     if (method === 'session.forkToEngine') {
@@ -353,7 +372,10 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     expect(dlg!.textContent).toContain('900,000');
     expect(dlg!.textContent).toContain('200,000');
     expect(dlg!.textContent).toContain('450%');
-    expect(dialogButton(host, '仅带最近 6 轮')).toBeDefined();
+    // 本 fixture 无 keepProseFit → 决策框里既没有「正文全留」也没有已下线的
+    // 「仅带最近 N 轮」，确认键不渲染：只剩「取消」一条出路（不会静默替用户选）。
+    expect(dlg!.textContent).not.toContain('仅带最近');
+    expect([...dlg!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['取消']);
     // 未产生任何会话切换
     expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
 
@@ -362,7 +384,10 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     });
   });
 
-  it("预检 tier='over' 点「仅带最近 N 轮」：以 handover recent/turns=6 发起 forkToEngine", async () => {
+  it("预检 tier='over' 无 keepProseFit：确认键不渲染，绝不发起 fork", async () => {
+    // 2026-09-27 前这里点的是「仅带最近 N 轮」。该档已下线，而「正文全留」需要预检
+    // 给出 Fit（预算分母是窗口）—— 两条路都不通时**不能**留一个「确定」：全量种子已
+    // 超窗，切过去第一条请求必被拒，摆一个注定失败的键只会让人以为还有无损出路。
     seedSession('main-sess-1', { plan: 'over' });
     const host = document.createElement('div');
     document.body.appendChild(host);
@@ -374,21 +399,14 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
     });
     await pickEngine(host, 'Kimi');
 
-    const recentBtn = dialogButton(host, '仅带最近 6 轮');
-    expect(recentBtn).toBeDefined();
-    replaceStateSpy.mockClear();
-
-    await act(async () => {
-      recentBtn!.click();
-      await new Promise((r) => setTimeout(r, 20));
-    });
-
-    expect(callMock).toHaveBeenCalledWith(
-      'session.forkToEngine',
-      { sessionId: 'main-sess-1', engineId: 'kimi', handover: { mode: 'recent', turns: 6 } },
-      120_000,
-    );
-    expect(replaceStateSpy).toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
+    const dlg = host.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    expect(dialogButton(host, '正文全留')).toBeUndefined();
+    expect(dialogButton(host, '仅带最近')).toBeUndefined();
+    expect(dialogButton(host, '确定')).toBeUndefined();
+    expect([...dlg!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['取消']);
+    expect(callMock.mock.calls.some((c) => c[0] === 'session.forkToEngine')).toBe(false);
+    expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
 
     await act(async () => {
       root.unmount();
@@ -603,6 +621,81 @@ describe('SessionPage fork 与切换引擎返回键历史栈覆盖测试', () =>
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(callMock.mock.calls.filter((c) => c[0] === 'session.engineSwitchPlan')).toHaveLength(2);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("预检 over 给出 keepProseFit：框里摆出该档真实取舍，点「正文全留」以 keep-prose 档 fork", async () => {
+    seedSession('main-sess-1', { plan: 'over', fit: true });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    const dlg = host.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    const text = dlg!.textContent ?? '';
+    // 该档按钮带真实条数；说明里摆出留几条、丢几条、子代理全留、本档实际 tokens。
+    expect(text).toContain('正文全留（保留 24 条完整输出）');
+    expect(text).toContain('全部 42 轮的提问与回答、每条工具调用的标题都会带过去');
+    expect(text).toContain('较早的 7 条工具输出只保留标题行与改动标记');
+    expect(text).toContain('子代理/任务卡结论 3 条不受裁剪');
+    expect(text).toContain('151,000');
+    // 含图会话：条数是上界，必须当面说清（否则框里那个数会被当成承诺）。
+    expect(text).toContain('预检不做图片转写');
+    // 不再出现「先压缩再试」那条无效建议（种子由 IR 历史全量重建，压缩不改交接量）。
+    expect(text).not.toContain('压缩');
+    // 有该档时确认键同样不渲染：除「取消」外**不存在第二条出路**（不存在「仍然全量切」）。
+    expect(dialogButton(host, '确定')).toBeUndefined();
+    expect(dialogButton(host, '仅带最近')).toBeUndefined();
+    replaceStateSpy.mockClear();
+
+    const keepBtn = dialogButton(host, '正文全留');
+    expect(keepBtn).toBeDefined();
+    await act(async () => {
+      keepBtn!.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    expect(callMock).toHaveBeenCalledWith(
+      'session.forkToEngine',
+      { sessionId: 'main-sess-1', engineId: 'kimi', handover: { mode: 'keep-prose' } },
+      120_000,
+    );
+    expect(replaceStateSpy).toHaveBeenCalledWith(null, '', '#session/engine-sess-888');
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it('预检 over 但无 keepProseFit → 不提供该档，也不再有确认键（只剩「取消」）', async () => {
+    seedSession('main-sess-1', { plan: 'over' });
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<SessionPage sessionId="main-sess-1" />);
+      await Promise.resolve();
+    });
+    await pickEngine(host, 'Kimi');
+
+    const dlg = host.querySelector('[role="dialog"]');
+    expect(dlg).not.toBeNull();
+    expect(dlg!.textContent ?? '').not.toContain('正文全留');
+    expect(dialogButton(host, '正文全留')).toBeUndefined();
+    // 「仅带最近 N 轮」已下线，确认键随之整颗消失（见上一个用例的取舍说明）
+    expect(dialogButton(host, '仅带最近')).toBeUndefined();
+    expect(dialogButton(host, '确定')).toBeUndefined();
+    expect([...dlg!.querySelectorAll('button')].map((b) => b.textContent?.trim())).toEqual(['取消']);
 
     await act(async () => {
       root.unmount();

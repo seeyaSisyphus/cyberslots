@@ -121,3 +121,32 @@ describe('CronSheet 自动任务行「上次」状态', () => {
     expect(host.textContent).not.toContain('成功');
   });
 });
+
+describe('CronSheet 任务行启停开关的适用面', () => {
+  let hosts: HTMLDivElement[] = [];
+
+  beforeEach(() => {
+    // 上一个 describe 的英文用例会把 locale 留在 en，这里显式钉回中文。
+    useI18nStore.setState({ locale: 'zh' });
+  });
+
+  afterEach(() => {
+    for (const h of hosts) h.remove();
+    hosts = [];
+  });
+
+  it('纯手动任务：不渲染无作用的启停开关，改常驻小字说明「无触发计划」', async () => {
+    const host = await render(manualTask({}));
+    hosts.push(host);
+    expect(host.querySelector('button.h-4.w-7')).toBeNull();
+    expect(host.textContent).toContain('无触发计划');
+  });
+
+  it('有计划的任务：启停开关照常渲染（语义 = 自动调度）', async () => {
+    const host = await render(manualTask({ cron: '0 9 * * *', crons: ['0 9 * * *'] }));
+    hosts.push(host);
+    const toggle = host.querySelector('button.h-4.w-7');
+    expect(toggle).not.toBeNull();
+    expect(toggle!.getAttribute('aria-label')).toBe('关闭自动调度（仍可手动立即运行）');
+  });
+});

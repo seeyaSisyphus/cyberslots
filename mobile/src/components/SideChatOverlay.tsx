@@ -25,7 +25,7 @@ import type { RemoteMessage, RemoteUserAttachment, SidechatOpenResult } from '..
 type RenderItem = RenderItemOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
 import { RpcError } from '../rpc/client';
-import { client, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } from '../store/remoteStore';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, client, fetchOlderPage, loadRuntime, loadTailWindow, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { MessageBubble } from './MessageBubble';
 import { Lightbox } from './Lightbox';
 import { BrandSpinner } from './BrandSpinner';
@@ -35,6 +35,7 @@ import { resolveLiveOptions, VoiceClientHolder } from '../services/stt/voiceClie
 import { spliceVoiceText, sentenceDedupeKey, type TextSelection } from '../services/stt/sttInsert';
 import { ContextRing, ModelEffortPicker } from './SessionToolbar';
 import { ActivityGroup, Ic, ThinkingBlock, ToolStandalone, TurnStats, WorkedForRow, useTurnTexts } from './TurnParts';
+import { SessionIdContext } from './sessionScope';
 import { buildStream, foldFinishedTurns, hasVisibleActivity, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
 import { mergeStreamEcho } from './turnFold';
 import { useEnterLeave } from '../hooks/useEnterLeave';
@@ -45,7 +46,7 @@ import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 import { copyText } from '../services/clipboard';
 import { addImageFiles, cacheUserImages, getCachedUserImages, sendTimeoutMs, triggerImagePicker } from '../services/images';
-import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemKey, type MessageWindow } from '../pages/messageWindow';
+import { emptyWindow, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemKey, type MessageWindow } from '../pages/messageWindow';
 
 /** turnEnded/invalidate 后的三段式 refetch 节奏（同 SessionPage）。 */
 const REFETCH_DELAYS = [300, 1200, 4000];
@@ -561,22 +562,25 @@ export default function SideChatOverlay({
     const snap = windowRef.current;
     if (loadingOlderRef.current || snap.sessionId !== sessionId || !hasOlderBeyondSeed(snap, seed)) return;
     const gap = snap.gap != null && snap.gap.end > seed ? snap.gap : undefined;
-    const fetchStart = gap ? Math.max(gap.start, gap.end - OLDER_CHUNK) : Math.max(seed, snap.start - OLDER_CHUNK);
+    // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见
+    // OLDER_PAGE_MAX_WITH_ANCHOR）。
+    const chunk = Math.min(OLDER_CHUNK, OLDER_PAGE_MAX_WITH_ANCHOR);
+    const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(seed, snap.start - chunk);
     const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
     if (limit <= 0) return;
     loadingOlderRef.current = true;
     setLoadingOlder(true);
     try {
-      const r = await client.call<{ total: number; items: RemoteMessage[] }>(
-        'session.getMessages',
-        { sessionId, offset: fetchStart, limit },
-        30_000,
-      );
-      // 总数变了（流式新增）/ 窗口形状被尾部刷新改过：丢弃本批，等 invalidate 收口。
+      // 锚点 = 紧随本页之后那条已知消息（无缺口=窗口首条；有缺口=缺口之后那段的首条）：
+      // 校验本批没被前插顶偏（见 fetchOlderPage）。下标口径集中在 olderPageAnchorId，
+      // 别在这里手算 —— 手算成 gap.end - start 会指向 tail 段里错位的一条。
+      const anchorId = olderPageAnchorId(snap);
+      const page = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
+      // 锚点对不上 / 短页 / 无锚点时的 total 不符，或窗口形状被尾部刷新改过：
+      // 丢弃本批，等 invalidate 收口。
       const cur = windowRef.current;
       if (
-        r.items.length === 0 ||
-        r.total !== snap.total ||
+        !page ||
         cur.sessionId !== sessionId ||
         cur.start !== snap.start ||
         cur.total !== snap.total ||
@@ -587,7 +591,7 @@ export default function SideChatOverlay({
       }
       const el = listRef.current;
       if (el && !stickToBottomRef.current) prependCompRef.current = { height: el.scrollHeight, top: el.scrollTop };
-      setMsgWindow((w) => (gap ? mergeGapWindow(w, fetchStart, r.items, r.total) : mergeOlderWindow(w, fetchStart, r.items, r.total)));
+      setMsgWindow((w) => (gap ? mergeGapWindow(w, fetchStart, page.items, page.total) : mergeOlderWindow(w, fetchStart, page.items, page.total)));
     } catch {
       /* 静默：滚到顶/点击可再触发 */
     } finally {
@@ -730,7 +734,7 @@ export default function SideChatOverlay({
       const r = await client.call<{ accepted: true; messageId?: string }>(
         'session.send',
         { sessionId, text, nonce, ...(attachments ? { attachments } : {}) },
-        sendTimeoutMs(attachments),
+        sendTimeoutMs(attachments, 15_000, text),
       );
       const expectId = r.messageId ?? localId;
       if (expectId !== localId) {
@@ -1135,7 +1139,11 @@ export default function SideChatOverlay({
                   const key = renderItemKey(it);
                   return (
                     <div key={key} data-item-key={key}>
-                      {renderItemNode(it)}
+                      {/* 侧分支同样渲染工具卡：注入本分支会话 id，否则大正文
+                          （*Deferred）在此不可达 —— 与 SessionPage 同一条容忍路径。 */}
+                      <SessionIdContext.Provider value={sessionId}>
+                        {renderItemNode(it)}
+                      </SessionIdContext.Provider>
                     </div>
                   );
                 })}

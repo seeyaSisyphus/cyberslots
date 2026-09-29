@@ -87,12 +87,14 @@ describe('RunDetailSheet 交接台账披露', () => {
     document.body.textContent = '';
   });
 
-  it('full 档与 recent 档各渲染对应台账行，无 handover 的 item 不渲染', async () => {
+  it('full 档与已下线的 recent 旧档各渲染对应台账行，无 handover 的 item 不渲染', async () => {
     useRemoteStore.setState({
       cronRuns: [
         mkRun([
           { sessionId: 's1', status: 'done', handover: { mode: 'full', turns: 12, droppedTurns: 0, estTokens: 4500 } },
-          { sessionId: 's2', status: 'done', handover: { mode: 'recent', turns: 6, droppedTurns: 9, estTokens: 820 } },
+          // `mode:'recent'` 已下线（2026-09-27），但旧 cron-runs.json 里仍有 —— cast 模拟
+          // 的是**从磁盘读回的旧数据**，台账必须如实标注「旧档」而非冒充 keep-prose。
+          { sessionId: 's2', status: 'done', handover: { mode: 'recent', turns: 6, droppedTurns: 9, estTokens: 820 } as never },
           { sessionId: 's3', status: 'done' },
         ]),
       ] as never,
@@ -106,10 +108,55 @@ describe('RunDetailSheet 交接台账披露', () => {
     const text = document.body.textContent ?? '';
     // full：tokens 走共享 fmtTokens（4500 → 4.5k），不出现千分位逗号
     expect(text).toContain('全量交接 12 轮 ≈4.5k tokens');
-    expect(text).toContain('仅带最近 6 轮（省略 9 轮）');
+    // 历史台账里的 {mode:'recent'} 是**已下线的旧档**，必须如实标注：它与 keep-prose
+    // 的取舍完全不同（一个整轮丢正文、一个只裁工具输出原文），混报就是账目撒谎。
+    expect(text).toContain('旧档（已下线）：仅带最近 6 轮（省略 9 轮）');
+    expect(text).not.toContain('正文全留');
     expect(text).not.toContain('4,500');
     // 三个目标：只有两个台账行
     expect(text.match(/tokens/g)?.length).toBe(1);
+  });
+
+  it('★ keep-prose 档 → 按该档口径报，不冒充「全量」（手机端原三目会落进 full）', async () => {
+    useRemoteStore.setState({
+      cronRuns: [
+        mkRun([{ sessionId: 's1', status: 'done', handover: { mode: 'keep-prose', turns: 31, droppedTurns: 0, estTokens: 719_000 } }]),
+      ] as never,
+    });
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RunDetailSheet open={true} task={task} onClose={() => undefined} />);
+    });
+    await act(async () => {});
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('正文全留 31 轮 ≈719k tokens');
+    expect(text).not.toContain('全量交接');
+    expect(text).not.toContain('仅带最近');
+  });
+
+  it('★ keep-prose 的「留几条 / 裁几条」真账必须落在台账上（cron 无人值守的唯一披露面）', async () => {
+    // 该档 droppedTurns 正常为 0，**光看轮数会读成「零损失」** —— 回执的
+    // keptToolOutputs/droppedToolOutputs 是这层损失的唯一对外通道，断了就无人知晓。
+    useRemoteStore.setState({
+      cronRuns: [
+        mkRun([
+          {
+            sessionId: 's1',
+            status: 'done',
+            handover: { mode: 'keep-prose', turns: 31, droppedTurns: 0, estTokens: 719_000, keptToolOutputs: 24, droppedToolOutputs: 7 },
+          },
+        ]),
+      ] as never,
+    });
+    root = createRoot(host);
+    await act(async () => {
+      root!.render(<RunDetailSheet open={true} task={task} onClose={() => undefined} />);
+    });
+    await act(async () => {});
+    const text = document.body.textContent ?? '';
+    expect(text).toContain('工具输出保留 24 条、裁掉 7 条');
+    expect(text).not.toContain('undefined');
+    expect(text).not.toContain('NaN');
   });
 
   it('全量档 tokens 为 0 / 缺省时不渲染 NaN，按 fmtTokens 口径给 0', async () => {
@@ -138,7 +185,7 @@ describe('RunDetailSheet 交接台账披露', () => {
             handover: { mode: 'full', turns: 12, droppedTurns: 0, truncated: false, native: true, toolCalls: 42, images: 3, imagesSkipped: 1 },
           },
           // 件数缺省：不得渲染 undefined / NaN
-          { sessionId: 's2', status: 'done', handover: { mode: 'recent', turns: 6, droppedTurns: 3, native: true } },
+          { sessionId: 's2', status: 'done', handover: { mode: 'recent', turns: 6, droppedTurns: 3, native: true } as never },
         ]),
       ] as never,
     });

@@ -11,7 +11,8 @@ import { defaultRemarkPlugins, defaultRehypePlugins, markdownUrlTransform } from
 import { MobileMdLink, type OpenLocalFile } from './MobileMdLink';
 
 import { repairStrayFence } from '@shared/mdFence';
-import { useT } from '../i18n';
+import { engineRoleModelLabel } from '@shared/claudeModelLabels';
+import { useI18nStore, useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
 import MdPre from './MdCodeBlock';
@@ -31,6 +32,7 @@ export default function RaceArtifactSheet({
   kind,
   title,
   roleConfig,
+  modelLabels,
   fallbackText,
   onClose,
   onOpenFile,
@@ -39,6 +41,9 @@ export default function RaceArtifactSheet({
   kind: RemoteRaceArtifactKind | null;
   title: string;
   roleConfig?: RemoteRaceRoleConfig | null;
+  /** claude 别名槽位 → 展示名（race.modelLabels 投影）：把 sonnet 等槽位别名
+   *  显示为网关转接后的真实模型名，无映射回落内置友好名。 */
+  modelLabels?: Record<string, string>;
   /** 兜底正文（本地已有摘要时首帧呈现，避免网络在途或失败时空屏） */
   fallbackText?: string;
   onClose: () => void;
@@ -46,6 +51,7 @@ export default function RaceArtifactSheet({
   onOpenFile?: OpenLocalFile;
 }): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const lastKeyRef = useRef('');
   const lastTitleRef = useRef('');
   const lastRoleConfigRef = useRef<RemoteRaceRoleConfig | null>(null);
@@ -95,7 +101,9 @@ export default function RaceArtifactSheet({
               style={{ background: 'var(--bg-hover)', border: '1px solid var(--line)' }}
             >
               <EngineIcon engine={currentCfg.engine} size={12} className="shrink-0 self-center" />
-              <span className="truncate leading-none">{currentCfg.modelId || currentCfg.engine}</span>
+              <span className="truncate leading-none">
+                {engineRoleModelLabel(currentCfg.engine, currentCfg.modelId, modelLabels, locale, { short: true }) || currentCfg.engine}
+              </span>
             </span>
           )}
         </div>
@@ -103,7 +111,9 @@ export default function RaceArtifactSheet({
           <X size={15} />
         </button>
       </div>
-      <div className="max-h-[70vh] overflow-y-auto px-4 pb-4">
+      {/* pt-3：正文首元素若是标题，.md-body > :first-child 会把它的 margin-top 清零，
+      没有容器上边距就会贴住顶栏分隔线（实测事故）。 */}
+      <div data-testid="race-artifact-scroll" className="max-h-[70vh] overflow-y-auto px-4 pt-3 pb-4">
         {text ? (
           <>
             {failed && (

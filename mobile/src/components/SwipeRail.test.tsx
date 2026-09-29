@@ -103,6 +103,30 @@ describe('SwipeRail 移动端行条横滑隐藏手势容器', () => {
     expect(onUndoDismiss).toHaveBeenCalledTimes(1);
   });
 
+  it('调用方 style 的外观不被分隔线抹掉：separator 只追加 border-top', () => {
+    renderSwipeRail({
+      style: { background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))', border: '1px solid rgba(0,0,0,0.1)' },
+      separator: true,
+    });
+    const rail = host.querySelector('.rail-row-in') as HTMLElement;
+    expect(rail).not.toBeNull();
+    // 调用方的四边描边必须活着（历史上写成 `borderTop: undefined` 会被 React 当作
+    // 清空该长属性，把整体 border 一并抹掉 —— 首页赛马金卡就是这样丢描边的）。
+    expect(rail.style.borderLeft).toContain('rgba(0, 0, 0, 0.1)');
+    expect(rail.style.borderRight).toContain('rgba(0, 0, 0, 0.1)');
+    expect(rail.style.borderBottom).toContain('rgba(0, 0, 0, 0.1)');
+    // separator 只**追加**上边线，不覆盖调用方外观
+    expect(rail.style.borderTop).toContain('1px solid');
+    expect(rail.style.background).toContain('color-mix');
+  });
+
+  it('未传 style 时保持原 rails 行条外观（背景走类名，不注入内联背景）', () => {
+    renderSwipeRail();
+    const rail = host.querySelector('.rail-row-in') as HTMLElement;
+    expect(rail.className).toContain('bg-bg-panel');
+    expect(rail.style.background).toBe('');
+  });
+
   it('贯穿长滑（dx <= -110px）松手直接触发隐藏', async () => {
     const onDismiss = vi.fn();
     renderSwipeRail({ onDismiss });

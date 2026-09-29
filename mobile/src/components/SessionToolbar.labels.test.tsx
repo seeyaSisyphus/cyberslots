@@ -103,17 +103,55 @@ describe('Claude 模型展示名（labels 投影消费）', () => {
     expect(bodyText()).not.toContain('deepseek-chat');
   });
 
-  it('其他引擎不带 labels：显示逐字不变（raw id 口径）', () => {
+  it('其他引擎无 labels：回落原始 slug 去 provider 前缀（raw id 口径）', () => {
     act(() => {
       root.render(
         React.createElement(ModelEffortPicker, {
           sessionId: 's1',
-          runtime: baseRuntime({ models: { current: 'deepseek-v4.1', available: ['deepseek-v4.1'] } }),
+          runtime: baseRuntime({ models: { current: 'workbuddy/deepseek-v4.1-flash', available: ['workbuddy/deepseek-v4.1-flash'] } }),
           engine: 'omp',
           onToast: () => undefined,
         }),
       );
     });
-    expect(bodyText()).toContain('deepseek-v4.1');
+    expect(bodyText()).toContain('deepseek-v4.1-flash');
+  });
+
+  it('omp 带 labels：胶囊与抽屉显示目录展示名，点选仍下发原始 slug', () => {
+    const slug = 'workbuddy/global:deepseek-v4.1-flash';
+    act(() => {
+      root.render(
+        React.createElement(ModelEffortPicker, {
+          sessionId: 's1',
+          runtime: baseRuntime({
+            models: { current: slug, available: [slug, 'workbuddy/deepseek-v4.1-flash'], labels: { [slug]: 'Global DeepSeek Flash', 'workbuddy/deepseek-v4.1-flash': 'WorkBuddy DeepSeek V4.1 Flash' } },
+          }),
+          engine: 'omp',
+          onToast: () => undefined,
+        }),
+      );
+    });
+    // 回归本体：用户在 omp 目录里改的 name 就是手机端选择器读到的名字。
+    const trigger = host.querySelector('button')!;
+    expect(trigger.getAttribute('aria-label')).toBe('模型: Global DeepSeek Flash');
+    expect(trigger.textContent).toBe('Global DeepSeek Flash');
+    expect(bodyText()).not.toContain('global:deepseek-v4.1-flash');
+
+    // 进入模型列表：另一条也按目录展示名列出（不是裸 slug）
+    act(() => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const mainRow = Array.from(document.querySelectorAll('div')).find((d) => d.className?.includes?.('cursor-pointer') && d.textContent?.includes('Global DeepSeek Flash'));
+    act(() => {
+      mainRow!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(bodyText()).toContain('WorkBuddy DeepSeek V4.1 Flash');
+
+    const rows = Array.from(document.querySelectorAll('button')).filter((b) => (b.textContent ?? '').includes('WorkBuddy DeepSeek V4.1 Flash'));
+    expect(rows).toHaveLength(1);
+    act(() => {
+      rows[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(setModel).toHaveBeenCalledWith('session.setModel', { sessionId: 's1', modelId: 'workbuddy/deepseek-v4.1-flash' }, 60_000);
   });
 });

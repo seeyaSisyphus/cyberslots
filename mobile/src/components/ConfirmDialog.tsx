@@ -18,7 +18,15 @@ export interface ConfirmDialogProps {
   busy?: boolean;
   /** 附加内容（如勾选项），渲染在说明文案与按钮组之间。 */
   children?: React.ReactNode;
-  onConfirm: () => void;
+  /** 次级动作（可选）：与确认**并列的第二条出路**（如切引擎超窗时的「正文全留」档）。
+   *  渲染为说明文案下方的整宽按钮（推荐项在上、其余动作在下），语义与 onConfirm
+   *  完全对等 —— 同款触觉、同款 busy 禁用；缺省不渲染，存量调用方零影响。 */
+  secondaryLabel?: string;
+  onSecondary?: () => void;
+  /** 确认动作。**缺省 = 本框没有确认出路**（如切引擎超窗决策框：除「取消」外唯一
+   *  出路是次级键「正文全留」，2026-09-27 起「仅带最近 N 轮」已下线）→ 确认键
+   *  整颗不渲染。摆一个点了没反应、或语义与取消重复的键比没有键更糟。 */
+  onConfirm?: () => void;
   onClose: () => void;
 }
 
@@ -31,6 +39,8 @@ export function ConfirmDialog({
   danger = false,
   busy = false,
   children,
+  secondaryLabel,
+  onSecondary,
   onConfirm,
   onClose,
 }: ConfirmDialogProps): JSX.Element | null {
@@ -42,7 +52,7 @@ export function ConfirmDialog({
   if (!mounted) return null;
 
   const handleConfirm = (): void => {
-    if (busy) return;
+    if (busy || !onConfirm) return;
     haptics.impact('heavy');
     onConfirm();
   };
@@ -51,6 +61,12 @@ export function ConfirmDialog({
     if (busy) return;
     haptics.impact('light');
     onClose();
+  };
+
+  const handleSecondary = (): void => {
+    if (busy || !onSecondary) return;
+    haptics.impact('heavy');
+    onSecondary();
   };
 
   return (
@@ -72,10 +88,23 @@ export function ConfirmDialog({
             {title}
           </div>
         )}
-        <div className="mt-2 text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+        {/* whitespace-pre-line：多段说明（如切引擎超窗决策框的「该档真实取舍」）按 \n 分段，
+            单段文案的渲染不受影响。 */}
+        <div className="mt-2 whitespace-pre-line text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
           {message}
         </div>
         {children}
+        {secondaryLabel && onSecondary && (
+          <button
+            type="button"
+            onClick={handleSecondary}
+            disabled={busy}
+            className="mt-3 w-full rounded-xl px-4 py-2.5 text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
+            style={{ background: 'var(--accent)' }}
+          >
+            {secondaryLabel}
+          </button>
+        )}
         <div className="mt-4 flex items-center justify-end gap-2">
           <button
             type="button"
@@ -86,15 +115,27 @@ export function ConfirmDialog({
           >
             {cancelLabel || t('cancel')}
           </button>
-          <button
-            type="button"
-            onClick={handleConfirm}
-            disabled={busy}
-            className="rounded-full px-4 py-2 text-[13px] font-medium text-white transition active:scale-[0.98] disabled:opacity-40"
-            style={{ background: danger ? 'var(--err)' : 'var(--accent)' }}
-          >
-            {confirmLabel || t('confirm')}
-          </button>
+          {/* 没给确认动作就没有确认键（见 props 注释）：此时本框只剩「取消」一条出路，
+              与桌面端超窗决策框（窗口未知时仅「取消」）逐字对齐。 */}
+          {onConfirm && (
+            <button
+              type="button"
+              onClick={handleConfirm}
+              disabled={busy}
+              className="rounded-full px-4 py-2 text-[13px] font-medium transition active:scale-[0.98] disabled:opacity-40"
+              // 有次级动作时确认键**降级为普通键**：推荐项（正文全留）占强调色，
+              // 两个同色实心键并列会让人分不清哪个是推荐出路。判据与次级键的渲染条件
+              // 逐字一致（label + 回调缺一不可），否则「只传 label」会得到「没有次级键、
+              // 确认键却失了强调色」的半截状态。
+              style={
+                secondaryLabel && onSecondary
+                  ? { background: 'var(--bg-panel)', color: 'var(--ink)' }
+                  : { background: danger ? 'var(--err)' : 'var(--accent)', color: '#fff' }
+              }
+            >
+              {confirmLabel || t('confirm')}
+            </button>
+          )}
         </div>
       </div>
     </div>

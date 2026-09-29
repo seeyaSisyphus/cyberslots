@@ -527,6 +527,49 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     await openEngines();
     expect(host.textContent).toContain('固定 opus 槽位 → k3-256k');
   });
+
+  // dsh 模式（agent preset）：手机端设置页的「默认模式」行。
+  const DSH_CATALOG = {
+    dsh: {
+      models: [{ value: 'deepseek-official/deepseek-flash', label: 'deepseek-official / deepseek-flash', efforts: ['off', 'high', 'max'] }],
+      presets: [
+        { id: 'standard', isDefault: true },
+        { id: 'minimal', label: '极简模式' },
+      ],
+    },
+  };
+
+  it('dsh：渲染「默认模式」行，「跟随引擎默认」带上实际生效的模式名（不写含糊文案）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'], dshEnabled: true }) });
+    callSpy.mockResolvedValue(DSH_CATALOG);
+    await openEngines();
+    // 未配置时实际跑 isDefault（standard）→ 空值档必须显示它的名字，
+    // 否则用户看不出「跟随默认」到底跟随到什么。
+    expect(host.textContent).toContain('模式');
+    expect(buttonsIn(host, '跟随引擎默认（standard）').length).toBeGreaterThan(0);
+  });
+
+  it('dsh：选中具体模式提交该引擎条目（空串 = 显式清空，不是 undefined）', async () => {
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['dsh'], dshEnabled: true }) });
+    callSpy.mockResolvedValue(DSH_CATALOG);
+    await openEngines();
+
+    await click(buttonsIn(host, '跟随引擎默认（standard）')[0]);
+    await click(sheetButtons('模式', '极简模式')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { dsh: { agentPreset: 'minimal' } } });
+
+    // 改回「跟随引擎默认」：空串（undefined 会 JSON 丢键 → 服务端保留旧值 = 回弹）
+    await click(buttonsIn(host, '极简模式')[0]);
+    await click(sheetButtons('模式', '跟随引擎默认（standard）')[0]);
+    expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { dsh: { agentPreset: '' } } });
+  });
+
+  it('非 dsh 引擎不渲染「默认模式」行（preset 是 dsh 独有概念）', async () => {
+    callSpy.mockResolvedValue(CATALOG);
+    await openEngines();
+    expect(buttonsIn(host, '跟随引擎默认').length).toBeGreaterThan(0); // 模型/思考档仍在
+    expect(host.textContent).not.toContain('模式');
+  });
   it('下发证据档：有档位才渲染，ack → 「引擎已回执」/ assumed → 「未回执」（主进程 SSOT）', async () => {
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['claude'], subagentRoles: { claude: CLAUDE_ROLES } }), subagentApplyEvidence: {} });
     callSpy.mockResolvedValue(CLAUDE_CATALOG);

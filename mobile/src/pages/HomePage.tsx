@@ -6,17 +6,20 @@
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, CircleHelp, GitBranch, MessageSquare, Pin, RefreshCw, X } from 'lucide-react';
+import { ArrowUpRight, CircleHelp, GitBranch, MessageSquare, Pencil, Pin, RefreshCw, Settings2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
-import type { EngineInfo, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
+import type { EngineInfo, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { SessionCard } from '../components/SessionCard';
 import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchRailWrapper, computeMobileRailProps, sortSessions, type SessionSortKey } from '../components/sessionTree';
-import { baseName } from '@shared/format';
-import { groupSessionsByProject, type ProjectGroup } from './projectGroups';
+import { baseName, timeAgo } from '@shared/format';
+import { raceTerminalNeedsAttention } from '@shared/race';
+import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
+import { SwipeRail } from '../components/SwipeRail';
+import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
 import { PlanetOrbit } from '../components/PlanetOrbit';
@@ -115,10 +118,15 @@ function writeStoredCollapsed(value: Record<string, boolean>): void {
 // 「滚动位置随分区重置」：restore 只在首页本次挂载的初始 tab 上执行一次。
 let homeSavedScroll = 0;
 
-/** 按项目分组；worktree 会话归源项目组（worktreeSource），纯聊天归入「聊天」组。
- *  组序由传入的已排序列表自然决定；标题排序时额外按项目名 A-Z 排组。 */
-function groupSessions(sorted: SessionSummary[], sortKey: SessionSortKey, chatLabel = '聊天'): ProjectGroup<SessionSummary>[] {
-  const result = groupSessionsByProject(sorted, chatLabel);
+/** 按位置分组；命名工作区优先于 cwd 项目（worktree 会话归源项目组），纯聊天归「聊天」组。
+ *  组序由传入的已排序列表自然决定；标题排序时额外按组名 A-Z 排组。 */
+function groupSessions(
+  sorted: SessionSummary[],
+  workspaces: ReadonlyArray<WorkspaceRef>,
+  sortKey: SessionSortKey,
+  chatLabel = '聊天',
+): ProjectGroup<SessionSummary>[] {
+  const result = groupSessionsByProject(sorted, workspaces, chatLabel);
   if (sortKey === 'title') {
     result.sort((a, b) => a.label.localeCompare(b.label, 'zh') || b.sessions[0].updatedAt - a.sessions[0].updatedAt);
   }
@@ -233,6 +241,336 @@ function PinnedGroup({
   );
 }
 
+/**
+ * 工作区组行左滑露出的操作区宽度（px）：28px 圆钮 + 8px 距 + 文本标签。
+ */
+const WS_REVEAL_W = 104;
+/** 判定进入停留展开态的最小左滑距离（px）。 */
+const WS_REVEAL_THRESHOLD = 32;
+/** 贯穿深滑阈值（px）：蓄意长距离向左深拉松手才直接弹设置框。 */
+const WS_COMMIT_DEEP = 140;
+/** 方向锁死前的死区（px）。 */
+const WS_LOCK_AT = 8;
+
+/**
+ * 位置分组组头（工作区 / 项目 / 聊天三档同构）：
+ *  - 左侧类别图标（工作区 layers 金色 / 项目 folder / 聊天气泡），与项目组一眼可分；
+ *  - 中间组名，工作区组附「N 目录」胶囊 —— **点它**直接查看包含的各项与设置；
+ *  - 右侧会话数 + 折叠箭头。
+ *
+ * 工作区组的重命名/移除**不占常驻位**：整行**左滑**露出「设置」圆钮，停留态点钮、
+ * 或继续深滑贯穿松手，都打开工作区设置框（与会话卡左滑归档同款两段式手势心智）。
+ * 项目组/聊天组不可滑 —— 手势只在工作区组挂载。
+ */
+function PositionGroupHeader({
+  group,
+  collapsed,
+  onToggle,
+  onOpenSettings,
+  swipeOpen,
+  onSwipeOpenChange,
+}: {
+  group: ProjectGroup<SessionSummary>;
+  collapsed: boolean;
+  onToggle: () => void;
+  /** 打开工作区设置框：组头「N 目录」胶囊与左滑露出的圆钮共用同一出口。 */
+  onOpenSettings?: () => void;
+  /** 展开停留态（全局单行互斥，由父级 activeSwipeId 持有）。 */
+  swipeOpen?: boolean;
+  onSwipeOpenChange?: (open: boolean) => void;
+}): JSX.Element {
+  const t = useT();
+  const isWorkspace = group.kind === 'workspace';
+  const swipable = isWorkspace && !!onOpenSettings;
+  const trackRef = useRef<HTMLDivElement>(null);
+  const discRef = useRef<HTMLDivElement>(null);
+  const labelRef = useRef<HTMLSpanElement>(null);
+  const gesture = useRef<{ x0: number; y0: number; locked: 'h' | 'v' | null; baseX: number; x: number; samples: Array<{ x: number; t: number }> }>({
+    x0: 0,
+    y0: 0,
+    locked: null,
+    baseX: 0,
+    x: 0,
+    samples: [],
+  });
+   const lastSwipeAt = useRef(0);
+   const timers = useRef<number[]>([]);
+   const [deepArmed, setDeepArmed] = useState(false);
+  const longPressTimer = useRef<number | null>(null);
+  const longPressed = useRef(false);
+  const lastLongPressAt = useRef(0);
+  const clearLongPress = (): void => {
+    if (longPressTimer.current !== null) {
+      window.clearTimeout(longPressTimer.current);
+      longPressTimer.current = null;
+    }
+  };
+   useEffect(() => {
+     const pending = timers.current;
+     return () => {
+      clearLongPress();
+       for (const id of pending) clearTimeout(id);
+       pending.length = 0;
+     };
+   }, []);
+
+  /** 直写 transform（左滑位移为负；拖拽期无 transition，松手时加 settle 类触发过渡）。 */
+  const paint = (x: number, fade: number, deep: boolean): void => {
+    const track = trackRef.current;
+    if (track) {
+      track.style.transform = `translateX(${x}px)`;
+      track.style.opacity = String(fade);
+    }
+    const dist = Math.max(0, -x);
+    const p = Math.min(1, dist / WS_REVEAL_W);
+    if (discRef.current) {
+      discRef.current.style.opacity = (0.35 + 0.65 * p).toFixed(3);
+      discRef.current.style.transform = deep ? 'scale(1.08)' : `scale(${(0.7 + 0.3 * p).toFixed(3)})`;
+    }
+    if (labelRef.current) {
+      labelRef.current.style.opacity = (p * p).toFixed(3);
+      labelRef.current.textContent = deep ? t('wsReleaseToSettings') : t('workspaceSettings');
+    }
+  };
+  const settle = (x: number, deep: boolean): void => {
+    const track = trackRef.current;
+    if (track) {
+      track.style.transition = 'transform 280ms cubic-bezier(0.32, 0.72, 0, 1), opacity 240ms ease-out';
+      timers.current.push(
+        window.setTimeout(() => {
+          if (trackRef.current) trackRef.current.style.transition = '';
+        }, 340),
+      );
+    }
+    paint(x, 1, deep);
+  };
+  const closeReveal = (): void => {
+    settle(0, false);
+    onSwipeOpenChange?.(false);
+  };
+
+  // 互斥：别的行展开时本行弹回（与 SessionCard 同款全局单卡协调）。
+  useEffect(() => {
+    if (!swipeOpen && gesture.current.locked !== 'h') settle(0, false);
+  }, [swipeOpen]);
+
+   const onTouchStart = (e: React.TouchEvent): void => {
+    clearLongPress();
+    longPressed.current = false;
+    const t0 = e.touches[0];
+    if (t0 && swipable) {
+      longPressTimer.current = window.setTimeout(() => {
+        longPressTimer.current = null;
+        longPressed.current = true;
+        lastLongPressAt.current = Date.now();
+        haptics.impact('medium');
+        onOpenSettings?.();
+      }, 500);
+    }
+     if (!swipable) return;
+     if (!t0) return;
+     let baseX = 0;
+     if (swipeOpen && trackRef.current) {
+       const m = getComputedStyle(trackRef.current).transform;
+       try {
+         baseX = m === 'none' ? -WS_REVEAL_W : new DOMMatrixReadOnly(m).m41;
+       } catch {
+         baseX = -WS_REVEAL_W;
+       }
+     }
+     gesture.current = { x0: t0.clientX, y0: t0.clientY, locked: null, baseX, x: baseX, samples: [{ x: baseX, t: performance.now() }] };
+   };
+   const onTouchMove = (e: React.TouchEvent): void => {
+    const t0 = e.touches[0];
+    if (t0 && gesture.current.x0) {
+      const dxRaw = t0.clientX - gesture.current.x0;
+      const dyRaw = t0.clientY - gesture.current.y0;
+      if (Math.abs(dxRaw) > 8 || Math.abs(dyRaw) > 8) {
+        clearLongPress();
+      }
+    }
+    if (!swipable) return;
+    const g = gesture.current;
+    if (!g.samples.length || !t0) return;
+    const dxRaw = t0.clientX - g.x0;
+    const dyRaw = t0.clientY - g.y0;
+    if (g.locked === null) {
+      if (Math.abs(dxRaw) < WS_LOCK_AT && Math.abs(dyRaw) < WS_LOCK_AT) return;
+      // 方向锁：横向且明显压过纵向才接管（否则让给列表纵向滚动）。
+      if (Math.abs(dxRaw) >= WS_LOCK_AT && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.5) g.locked = 'h';
+      else {
+        g.locked = 'v';
+        return;
+      }
+    }
+    if (g.locked !== 'h') return;
+    lastSwipeAt.current = Date.now();
+    let x = g.baseX + dxRaw;
+    // 反向（右滑，x > 0）强阻尼：本行只做左滑，反向拖动只给微弱粘手感。
+    if (x > 0) x = 12 * (1 - 1 / (1 + x / 20));
+    else if (-x > WS_COMMIT_DEEP) {
+      const over = -x - WS_COMMIT_DEEP;
+      x = -(WS_COMMIT_DEEP + 24 * (1 - 1 / (1 + over / 48)));
+    }
+    g.x = x;
+    const now = performance.now();
+    g.samples.push({ x: g.x, t: now });
+    while (g.samples.length > 2 && now - g.samples[0]!.t > 140) g.samples.shift();
+    const deep = -x >= WS_COMMIT_DEEP;
+    if (deep !== deepArmed) {
+      setDeepArmed(deep);
+      if (deep) haptics.impact('medium');
+    }
+    paint(g.x, 1, deep);
+  };
+   const onTouchEnd = (): void => {
+    clearLongPress();
+    if (longPressed.current) return;
+     if (!swipable) return;
+     const g = gesture.current;
+     if (g.locked !== 'h') return;
+    const first = g.samples[0];
+    const last = g.samples[g.samples.length - 1];
+    const stale = !last || performance.now() - last.t > 140;
+    const span = first && last ? last.t - first.t : 0;
+    const v = !stale && span > 1 ? (last!.x - first!.x) / span : 0;
+    const flickLeft = v < -0.35;
+    const flickRight = v > 0.35;
+
+    // 1. 深滑贯穿：向左拉超过深滑阈值，松手直接弹出设置框
+    if (-g.x >= WS_COMMIT_DEEP) {
+      setDeepArmed(false);
+      haptics.impact('medium');
+      closeReveal();
+      onOpenSettings?.();
+      return;
+    }
+    // 2. 原本处于展开态（baseX < -10）时
+    if (g.baseX < -10) {
+      // 若往右推（-x 小于阈值）或向右快划，收起
+      if (-g.x < WS_REVEAL_W - 16 || flickRight) {
+        closeReveal();
+      } else {
+        settle(-WS_REVEAL_W, false);
+      }
+      return;
+    }
+    // 3. 原本关闭态：向左滑动达到阈值或向左快划，展开停留露出设置按钮
+    if (-g.x >= WS_REVEAL_THRESHOLD || flickLeft) {
+      onSwipeOpenChange?.(true);
+      settle(-WS_REVEAL_W, false);
+    } else {
+      closeReveal();
+    }
+  };
+
+   return (
+     <div
+       className="relative select-none overflow-hidden rounded-sheet"
+       style={{ touchAction: 'pan-y', WebkitTouchCallout: 'none' } as React.CSSProperties}
+       onTouchStart={onTouchStart}
+       onTouchMove={onTouchMove}
+       onTouchEnd={onTouchEnd}
+      onTouchCancel={() => {
+        clearLongPress();
+        if (swipable) closeReveal();
+      }}
+     >
+      {/* 背景动作区：左滑露出右侧「设置」圆钮（停留态点它 = 深滑贯穿 = 打开设置框） */}
+      {swipable && (
+        <div
+          className={`swipe-hint absolute inset-0 flex items-center justify-end pr-2.5 ${swipeOpen ? 'pointer-events-auto' : 'pointer-events-none'}`}
+          style={{
+            opacity: 0,
+            background: 'linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)',
+          }}
+          ref={(el) => {
+            if (el) el.style.opacity = swipeOpen ? '1' : '0';
+          }}
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              closeReveal();
+              onOpenSettings?.();
+            }}
+            className="flex items-center gap-2 transition-transform active:scale-95"
+            aria-label={t('workspaceSettings')}
+          >
+            <span
+              ref={labelRef}
+              className="swipe-label shrink-0 whitespace-nowrap text-[10.5px] font-medium leading-none"
+              style={{ color: 'var(--ink-soft)', opacity: 0 }}
+            >
+              {t('workspaceSettings')}
+            </span>
+            <div
+              ref={discRef}
+              className={`swipe-disc flex h-7 w-7 shrink-0 items-center justify-center rounded-full ${deepArmed ? 'disc-deep-armed' : swipeOpen ? 'disc-open' : ''}`}
+              style={{
+                background: deepArmed ? 'var(--accent)' : 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                border: `1.5px solid ${deepArmed ? 'var(--accent)' : 'color-mix(in srgb, var(--accent) 40%, transparent)'}`,
+                color: deepArmed ? '#fff' : 'var(--accent)',
+              }}
+            >
+              <Settings2 size={14} />
+            </div>
+          </button>
+        </div>
+      )}
+
+      {/* 卡片正面：整行点击折叠/展开；「N 目录」胶囊独立热区（点开成员清单） */}
+      <div
+        ref={trackRef}
+        className="swipe-track relative"
+        style={{ transform: 'translateX(0px)', opacity: 1 }}
+         onClickCapture={(e) => {
+          // 长按刚触发，或者刚完成横向拖动的松手会被浏览器合成 click —— 吞掉，防误触折叠/开设置
+          if (Date.now() - lastLongPressAt.current < 450 || Date.now() - lastSwipeAt.current < 320) {
+             e.preventDefault();
+             e.stopPropagation();
+             return;
+           }
+           if (swipeOpen) {
+             e.preventDefault();
+             e.stopPropagation();
+             closeReveal();
+           }
+         }}
+      >
+        <button
+          type="button"
+          onClick={onToggle}
+          title={group.label}
+          className="flex w-full items-center gap-2 rounded-sheet px-2.5 py-2 text-left transition active:bg-bg-active/40"
+          style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
+          aria-label={collapsed ? t('expand') : t('collapse')}
+        >
+          {isWorkspace ? (
+            <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+              <Ic name="layers" size={14} />
+            </span>
+          ) : group.kind === 'project' ? (
+            <Ic name="folder" size={14} />
+          ) : (
+            <MessageSquare size={14} className="shrink-0 self-center" />
+          )}
+          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+            {group.label}
+          </span>
+          <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
+            {group.sessions.length}
+          </span>
+          <span className="shrink-0 transition-transform duration-200" style={{ transform: collapsed ? 'rotate(0deg)' : 'rotate(90deg)' }}>
+            <Ic name="chevR" size={13} />
+          </span>
+        </button>
+      </div>
+    </div>
+  );
+}
+
 // ── 新建对话弹层数据缓存（模块级：HomePage 重挂载不丢）──
 // 引擎可用性在桌面侧是 spawn CLI 的秒级重探测，不能每次开弹层/重挂首页都
 // 现拉。TTL 内直接同步采用缓存（零 RPC）；过期由下次打开时静默刷新兜底
@@ -292,18 +630,63 @@ export default function HomePage(): JSX.Element {
         }
         if (r.stage === 'config') return false;
         if (r.stage !== 'done') return true;
-        return r.delivered === false || !!r.error || !!r.interrupted;
+        // 终态：只留「需要人工决策」的（修复预算耗尽未交付）与错误/中断。
+        // 用 raceTerminalNeedsAttention 而不是裸 `delivered === false`：后者会把
+        // 「用户主动中止」也当成待处理（自己停的，不需要动作），且与桌面端
+        // 判据不同源（曾出现桌面静默、手机提示的相反结论）。
+        return raceTerminalNeedsAttention(r) || !!r.error || !!r.interrupted;
       })
       .sort((a, b) => b.updatedAt - a.updatedAt)[0];
   }, [races, sessions]);
+  // 赛马提示条的「关闭记忆」：左滑隐藏后记住关闭那一刻的签名，签名不变就一直隐藏；
+  // 赛马换代（换 id）、阶段流转、或又有新进展（updatedAt 推进，含重试后再次失败）
+  // 即换签名，行条带新内容原地浮现；判定唯一真源见 @shared/raceNotice。
+  const raceNoticeDismissed = useRemoteStore((s) => s.raceNoticeDismissed);
+  const dismissRaceNotice = useRemoteStore((s) => s.dismissRaceNotice);
+  const homeRaceNotice = useMemo(
+    () => resolveVisibleRaceNotice(activeHomeRace, activeHomeRace ? raceNoticeDismissed[activeHomeRace.id] : undefined),
+    [activeHomeRace, raceNoticeDismissed],
+  );
+  // 正在关闭的签名（离场动画窗口）：仅当它与当前赛马签名一致时才走离场态 ——
+  // 动画窗口内赛马换代/推进（签名变化）会让离场自动失效，新通知原地留在屏幕上。
+  const [dismissingRaceNoticeSig, setDismissingRaceNoticeSig] = useState<string | null>(null);
+  const homeRaceSig = activeHomeRace ? raceNoticeSignature(activeHomeRace) : '';
+  const dismissingRaceNotice = dismissingRaceNoticeSig !== null && dismissingRaceNoticeSig === homeRaceSig;
+  // 关闭记忆不在滑动那一刻写，而在离场动画末尾（210ms）以**届时最新**赛马快照为准
+  // 落库；届时签名已变（赛马在动画窗口内推进/换代）则放弃落库，让新通知原地留在屏幕上。
+  const handleDismissRaceNotice = useCallback((): void => {
+    if (!activeHomeRace) return;
+    const sig = raceNoticeSignature(activeHomeRace);
+    setDismissingRaceNoticeSig(sig);
+    window.setTimeout(() => {
+      // 离场态无论如何都要清：落库分支与放弃分支共用，否则「放弃落库」会留下
+      // 陈旧签名，赛马日后回到同一签名时会被误判成仍在离场（行条静止不动）。
+      setDismissingRaceNoticeSig((cur) => (cur === sig ? null : cur));
+      const latest = (useRemoteStore.getState().races ?? []).find((r) => r.id === activeHomeRace.id);
+      if (!latest || raceNoticeSignature(latest) !== sig) return;
+      dismissRaceNotice(activeHomeRace.id, sig);
+    }, 210);
+  }, [activeHomeRace, dismissRaceNotice]);
+  const handleUndoRaceNoticeDismiss = useCallback((): void => {
+    setDismissingRaceNoticeSig(null);
+    if (activeHomeRace) dismissRaceNotice(activeHomeRace.id, '');
+  }, [activeHomeRace, dismissRaceNotice]);
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
   // 初值直接吃模块缓存：进页即有列表，不等 RPC。
   const [engines, setEngines] = useState<EngineInfo[]>(() => createCache.engines ?? []);
   const [enginesLoading, setEnginesLoading] = useState(false);
+  // dsh 模式清单（仅选中 dsh 时拉；见下方 effect）。空数组 = 未拉到/该引擎无此概念。
+  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; isDefault?: true }>>([]);
+  const [agentPreset, setAgentPreset] = useState<string>('');
   const [projects, setProjects] = useState<RemoteProjectEntry[]>(() => createCache.projects ?? []);
-  const [workspaces, setWorkspaces] = useState<RemoteWorkspaceEntry[]>(() => createCache.workspaces ?? []);
+  const [workspacesRpc, setWorkspaces] = useState<RemoteWorkspaceEntry[]>(() => createCache.workspaces ?? []);
+  // 工作区实体列表的权威源是 settings 投影（桌面增删改都广播 settings.updated）；
+  // workspace.list 只服务旧桌面兜底（不投影 workspaces 字段时仍能列出实体）。
+  // 两者共用同一形状，优先吃 settings —— 桌面改名后手机端无需任何请求即同步。
+  const settingsWorkspaces = useRemoteStore((s) => s.settings?.workspaces);
+  const workspaces = Array.isArray(settingsWorkspaces) ? settingsWorkspaces : workspacesRpc;
   const [engineId, setEngineId] = useState<string>('');
   const [creatingTarget, setCreatingTarget] = useState<{
     kind: 'chat' | 'project' | 'workspace';
@@ -358,6 +741,17 @@ export default function HomePage(): JSX.Element {
   /** pendingSummary 在途去重（开关翻转/抽屉重开连发时防重入）。 */
   const pendingInflightRef = useRef(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>(readStoredCollapsed);
+  // 工作区组左滑菜单：renaming/removing 是两级浮层（重命名输入、移除确认），
+  // 各自压独立返回栈帧（契约 59：父子弹层不得共用单 entry）。
+  const [wsMenu, setWsMenu] = useState<WorkspaceRef | null>(null);
+  const [wsRenaming, setWsRenaming] = useState<{ id: string; name: string } | null>(null);
+  const [wsRenameDraft, setWsRenameDraft] = useState('');
+  const [wsBusy, setWsBusy] = useState(false);
+  // 组行左滑展开停留态：与会话卡共用 activeSwipeId 全局单行互斥
+  const activeSwipeId = useRemoteStore((s) => s.activeSwipeId);
+  const setActiveSwipeId = useRemoteStore((s) => s.setActiveSwipeId);
+  const renameWorkspace = useRemoteStore((s) => s.renameWorkspace);
+  const renameInputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
     writeStoredSort(sortKey);
   }, [sortKey]);
@@ -419,7 +813,36 @@ export default function HomePage(): JSX.Element {
   useBackIntercept(sortOpen, () => setSortOpen(false), { modal: 'home-sort' });
   useBackIntercept(showCreate, closeCreate, { modal: 'home-create' });
   useBackIntercept(!!trustAsk, () => setTrustAsk(null), { modal: 'home-trust' });
+  // 工作区两级浮层各自独立栈帧：返回键先进后出（关子级不消费父级 entry）。
+  useBackIntercept(!!wsMenu, () => setWsMenu(null), { modal: 'home-ws-menu' });
+  useBackIntercept(!!wsRenaming, () => setWsRenaming(null), { modal: 'home-ws-rename' });
 
+  /** 打开重命名浮层：预填当前名并选中全文（与会话重命名同款交互）。 */
+  const openWsRename = (ws: WorkspaceRef): void => {
+    setWsMenu(null);
+    setWsRenameDraft(ws.name);
+    setWsRenaming({ id: ws.id, name: ws.name });
+    setTimeout(() => renameInputRef.current?.select(), 80);
+  };
+
+  /** 提交重命名：空名不让交；成功关闭，失败保持弹层供修改。 */
+  const confirmWsRename = async (): Promise<void> => {
+    if (!wsRenaming) return;
+    const name = wsRenameDraft.trim();
+    if (!name) return;
+    setWsBusy(true);
+    try {
+      const ok = await renameWorkspace(wsRenaming.id, name);
+      if (ok) {
+        showToast(t('workspaceRenamed'));
+        setWsRenaming(null);
+        // 会话卡当前工作目录基名要跟上新工作区名，主动触发会话轻拉对账。
+        void refreshSessions();
+      }
+    } finally {
+      setWsBusy(false);
+    }
+  };
   const fab = useEnterLeave(true, 200);
   // Tab 切换拉霸动效：每次切 tab 触发一次拉霸动效（拉杆下压→三星点亮），
   // 播完一轮完整仪式后自动恢复静态 Mark（连接中则恒常 Hero 循环）。
@@ -549,8 +972,32 @@ export default function HomePage(): JSX.Element {
     setSortOpen(opening);
     if (opening) setSearchOpen(false);
   };
+  // 选中 dsh 时按需拉模式清单（engine.settingsCatalog 的 dsh 分支带 presets）。
+  // 拉到后默认选中引擎默认项（isDefault），用户手动选过则不再被覆盖。
+  const presetTouchedRef = useRef(false);
+  useEffect(() => {
+    if (engineId !== 'dsh') {
+      setDshPresets([]);
+      setAgentPreset('');
+      presetTouchedRef.current = false;
+      return;
+    }
+    if (dshPresets.length > 0) return;
+    void client
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false })
+      .then((cat) => {
+        const list = cat?.dsh?.presets ?? [];
+        if (!Array.isArray(list)) return;
+        setDshPresets(list);
+        if (!presetTouchedRef.current) {
+          const def = list.find((p) => p.isDefault) ?? list[0];
+          if (def) setAgentPreset(def.id);
+        }
+      })
+      .catch(() => undefined);
+  }, [engineId, dshPresets.length]);
   const createSession = async (
-    opts: { cwd?: string; workspaceId?: string; worktree?: boolean },
+    opts: { cwd?: string; workspaceId?: string; worktree?: boolean; agentPreset?: string },
     targetLabel?: string,
   ): Promise<boolean> => {
     if (!engineId || creating) return false;
@@ -559,7 +1006,16 @@ export default function HomePage(): JSX.Element {
     const name = targetLabel || (opts.cwd ? opts.cwd.split(/[\\/]/).filter(Boolean).pop() : undefined);
     setCreatingTarget({ kind, id, name });
     try {
-      const r = await client.call<SessionCreateResult>('session.create', { engineId, ...opts }, 60_000);
+      // dsh agent preset：调用点未显式传时用新建页当前选择（页面级状态）；
+      // 仅 dsh 且非空才带 → 否则主进程按 engineDefaults.dsh.agentPreset
+      // → dsh 侧 roster 默认 回退。
+      const preset = opts.agentPreset ?? (engineId === 'dsh' ? agentPreset : '');
+      const { agentPreset: _ignored, ...rest } = opts;
+      const r = await client.call<SessionCreateResult>(
+        'session.create',
+        { engineId, ...rest, ...(engineId === 'dsh' && preset ? { agentPreset: preset } : {}) },
+        60_000,
+      );
       // 新桌面直接回传 SessionSummary：先插入本地列表再跳转，SessionPage 首帧即可
       // 渲染并发送消息，不等 session.list 的第二个往返。旧桌面缺 session 字段时，
       // 后台 refreshSessions 仍会尽快补齐（短暂显示「正在同步会话」属兼容降级）。
@@ -674,10 +1130,33 @@ export default function HomePage(): JSX.Element {
   // 置顶对话独立成首页顶部区块，不参与项目/聊天分组。
   const pinnedSessions = useMemo(() => filtered.filter((s) => s.pinned), [filtered]);
   const regularSessions = useMemo(() => filtered.filter((s) => !s.pinned), [filtered]);
-  const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, groupByProject, sortKey, isZh]);
-    // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
-    const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
-
+  const groups = useMemo(() => (groupByProject ? groupSessions(regularSessions, workspaces, sortKey, isZh ? '聊天' : 'Chats') : []), [regularSessions, workspaces, groupByProject, sortKey, isZh]);
+  // 工作区设置框的数据源：该工作区下的**全部**会话（含置顶）——不能只看渲染出的
+  // 组（`groups` 由非置顶会话构成，置顶成员会被漏掉）。
+  const wsSessions = useMemo(() => {
+    if (!wsMenu) return [];
+    return visible.filter((s) => s.workspaceId === wsMenu.id);
+  }, [wsMenu, visible]);
+  // 目录清单三源兜底（用户实测踩坑：旧桌面只发 workspaceId + workspaceRoots，
+  // 实体不带 folders，只认 folders 会让清单整块空白）：
+  //   ① 新桌面下发的实体 folders（权威，含未开会话的空目录）；
+  //   ② 会话 workspaceRoots 反推（旧桌面唯一可用来源）；
+  //   ③ 会话 cwd 反推（连 workspaceRoots 都没有的极旧形态）。
+  const wsDisplayFolders = useMemo(() => {
+    if (!wsMenu) return [];
+    if (wsMenu.folders && wsMenu.folders.length > 0) return wsMenu.folders;
+    const seen = new Set<string>();
+    for (const s of wsSessions) {
+      if (s.workspaceRoots && s.workspaceRoots.length > 0) {
+        for (const r of s.workspaceRoots) seen.add(baseName(r) || r);
+      } else if (s.cwd) {
+        seen.add(baseName(s.cwd) || s.cwd);
+      }
+    }
+    return Array.from(seen);
+  }, [wsMenu, wsSessions]);
+  // 非默认排序、切到平铺或开启「仅看待合流」视为“筛选已生效”，筛选图标高亮。
+  const filterActive = sortKey !== 'updatedAt' || !groupByProject || pendingOnly;
   const [manualRefreshing, setManualRefreshing] = useState(false);
   /** 手动刷新：loading 持续到对账真实成功/失败才结束 —— 断线时先强制重连并
    *  等连接就绪（上限 15s）再拉数据，杜绝「只转一下就停」的假刷新。 */
@@ -785,45 +1264,54 @@ export default function HomePage(): JSX.Element {
                 {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
               </span>
             </div>
-          ) : filtered.length === 0 && approvals.length === 0 && !activeHomeRace ? (
+          ) : filtered.length === 0 && approvals.length === 0 && !homeRaceNotice ? (
             <Empty text={t('noSessions')} />
           ) : (
             <>
-              {/* 活跃/待处理赛马专属条：仅在有活跃/中断赛马时浮现，点击直达赛马大厅 */}
-              {activeHomeRace && (() => {
+              {/* 活跃/待处理赛马专属条：仅在有活跃/中断赛马时浮现，点击直达赛马大厅。
+                  左滑隐藏 → 记住关闭签名 → 赛马换代/流转/有新进展才再出现
+                  （手势容器复用 SwipeRail，与输入框上方各 rails 行条同一套心智）。 */}
+              {homeRaceNotice && (() => {
                 const raceBusy =
-                  activeHomeRace.stage !== 'done' &&
-                  !activeHomeRace.interrupted &&
-                  !activeHomeRace.error &&
-                  !activeHomeRace.awaitingDecision &&
-                  !activeHomeRace.awaitingFinalize;
+                  homeRaceNotice.stage !== 'done' &&
+                  !homeRaceNotice.interrupted &&
+                  !homeRaceNotice.error &&
+                  !homeRaceNotice.awaitingDecision &&
+                  !homeRaceNotice.awaitingFinalize;
                 const stageLabel =
-                  activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered)
+                  homeRaceNotice.error || (homeRaceNotice.stage === 'done' && !homeRaceNotice.delivered)
                     ? t('raceHomeStripError')
-                    : activeHomeRace.interrupted
+                    : homeRaceNotice.interrupted
                       ? t('racePillStopped')
-                      : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize
+                      : homeRaceNotice.awaitingDecision || homeRaceNotice.awaitingFinalize
                         ? t('raceStageJudging')
-                        : activeHomeRace.stage === 'planning'
-                          ? activeHomeRace.roles?.racerC
+                        : homeRaceNotice.stage === 'planning'
+                          ? homeRaceNotice.roles?.racerC
                             ? t('raceStagePlanningThree')
                             : t('raceStagePlanning')
-                          : activeHomeRace.stage === 'building' && activeHomeRace.repairRound
+                          : homeRaceNotice.stage === 'building' && homeRaceNotice.repairRound
                             ? t('raceStageRepairing')
-                            : t(STAGE_KEYS[activeHomeRace.stage] ?? 'raceStagePlanning');
+                            : t(STAGE_KEYS[homeRaceNotice.stage] ?? 'raceStagePlanning');
 
                 return (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      haptics.impact('light');
-                      location.hash = `#race/${activeHomeRace.id}`;
-                    }}
-                    className="flex w-full items-center justify-between gap-2.5 overflow-hidden rounded-[18px] p-2.5 text-left transition active:scale-[0.98] active:bg-bg-hover"
+                  <SwipeRail
+                    onDismiss={handleDismissRaceNotice}
+                    onUndoDismiss={handleUndoRaceNoticeDismiss}
+                    dismissToastText={t('raceNoticeDismissToast')}
+                    dismissing={dismissingRaceNotice}
+                    className="rounded-[18px]"
                     style={{
                       background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
                       border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
                     }}
+                  >
+                  <button
+                    type="button"
+                    onClick={() => {
+                      haptics.impact('light');
+                      location.hash = `#race/${homeRaceNotice.id}`;
+                    }}
+                    className="flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-2">
                       {/* 赛马图标圆片：执行态外圈行星引力星轨公转绕转 */}
@@ -837,18 +1325,18 @@ export default function HomePage(): JSX.Element {
                         <span className="text-[14px] leading-none select-none">🏇</span>
                         {raceBusy ? (
                           <PlanetOrbit targetSize={28} />
-                        ) : activeHomeRace.error || (activeHomeRace.stage === 'done' && !activeHomeRace.delivered) ? (
+                        ) : homeRaceNotice.error || raceTerminalNeedsAttention(homeRaceNotice) ? (
                           <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
-                        ) : activeHomeRace.interrupted ? (
+                        ) : homeRaceNotice.interrupted ? (
                           <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
-                        ) : activeHomeRace.awaitingDecision || activeHomeRace.awaitingFinalize ? (
+                        ) : homeRaceNotice.awaitingDecision || homeRaceNotice.awaitingFinalize ? (
                           <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
                         ) : null}
                       </span>
 
                       {/* 赛马任务标题：居中独占主要横向视口 */}
                       <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-ink">
-                        {activeHomeRace.prompt}
+                        {homeRaceNotice.prompt}
                       </span>
                     </div>
 
@@ -858,6 +1346,7 @@ export default function HomePage(): JSX.Element {
                       <ArrowUpRight size={12} className="opacity-75" />
                     </span>
                   </button>
+                  </SwipeRail>
                 );
               })()}
               {/* 待审批动态提醒卡片：有待审批或待提问时在会话列表最顶部自然浮现 */}
@@ -932,28 +1421,107 @@ export default function HomePage(): JSX.Element {
               )}
               {groups.map((g) => (
                 <div key={g.key} className="overflow-hidden rounded-sheet">
-                  <button
-                    onClick={() => toggleGroup(g.key)}
-                    title={g.key || '聊天'}
-                    className="flex w-full items-center gap-2 rounded-sheet px-2.5 py-2 text-left"
-                    style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
-                  >
-                    {g.key ? <Ic name="folder" size={14} /> : <MessageSquare size={14} className="shrink-0 self-center" />}
-                    <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-                      {g.label}
-                    </span>
-                    <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
-                      {g.sessions.length}
-                    </span>
-                    <span
-                      className="shrink-0 transition-transform duration-200"
-                      style={{ transform: collapsedGroups[g.key] ? 'rotate(0deg)' : 'rotate(90deg)' }}
-                    >
-                      <Ic name="chevR" size={13} />
-                    </span>
-                  </button>
+                  {(() => {
+                    const ws = g.workspaceId
+                      ? (workspaces.find((w) => w.id === g.workspaceId) ?? {
+                          id: g.workspaceId,
+                          name: g.label,
+                          folderCount: g.folderCount ?? 0,
+                          folders: g.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : [])).map((r) => baseName(r) || r),
+                        })
+                      : undefined;
+                    const swipeKey = `ws-head:${g.key}`;
+                    return (
+                      <PositionGroupHeader
+                        group={g}
+                        collapsed={Boolean(collapsedGroups[g.key])}
+                        onToggle={() => toggleGroup(g.key)}
+                        onOpenSettings={
+                          ws
+                            ? () => {
+                                setActiveSwipeId(null);
+                                setWsMenu(ws);
+                              }
+                            : undefined
+                        }
+                        swipeOpen={activeSwipeId === swipeKey}
+                        onSwipeOpenChange={(open) => setActiveSwipeId(open ? swipeKey : null)}
+                      />
+                    );
+                  })()}
                   <CollapsibleGroup open={!collapsedGroups[g.key]}>
                     <div className="mt-1.5 space-y-2 pl-1">
+                      {g.kind === 'workspace' && (() => {
+                        const ws = g.workspaceId
+                          ? (workspaces.find((w) => w.id === g.workspaceId) ?? {
+                              id: g.workspaceId,
+                              name: g.label,
+                              folderCount: g.folderCount ?? 0,
+                              folders: g.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : [])).map((r) => baseName(r) || r),
+                            })
+                          : undefined;
+                        if (!ws) return null;
+                        const folders = (ws.folders && ws.folders.length > 0 ? ws.folders : []).map((f) => baseName(f) || f);
+                        const count = folders.length || ws.folderCount || g.folderCount || 0;
+                        return (
+                          <div
+                            className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 transition"
+                            style={{
+                              background: 'color-mix(in srgb, var(--accent) 7%, var(--bg-panel))',
+                              color: 'var(--ink-soft)',
+                            }}
+                          >
+                            <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px]">
+                              <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+                                <Ic name="folder" size={12} />
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  haptics.impact('light');
+                                  setActiveSwipeId(null);
+                                  setWsMenu(ws);
+                                }}
+                                aria-label={t('workspaceFoldersTitle')}
+                                className="shrink-0 font-medium transition active:opacity-70"
+                                style={{ color: 'var(--accent)' }}
+                              >
+                                {t('workspaceFolderCount', { n: count })}
+                              </button>
+                              {folders.length > 0 && (
+                                <>
+                                  <span className="shrink-0 text-ink-faint">·</span>
+                                  <span
+                                    onClick={() => {
+                                      haptics.impact('light');
+                                      setActiveSwipeId(null);
+                                      setWsMenu(ws);
+                                    }}
+                                    className="min-w-0 flex-1 cursor-pointer truncate font-mono text-[10.5px]"
+                                    style={{ color: 'var(--ink-faint)' }}
+                                  >
+                                    {folders.join(' · ')}
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                haptics.impact('light');
+                                setActiveSwipeId(null);
+                                setWsMenu(ws);
+                              }}
+                              aria-label={t('workspaceSettings')}
+                              className="flex shrink-0 items-center gap-1 text-[10.5px] transition active:opacity-70"
+                              style={{ color: 'var(--accent)' }}
+                            >
+                              <Settings2 size={12} className="opacity-80" />
+                              <Ic name="chevR" size={10} />
+                            </button>
+                          </div>
+                        );
+                      })()}
                       <SessionListRows
                         sessions={g.sessions}
                         allSessions={treeUniverse}
@@ -1049,6 +1617,179 @@ export default function HomePage(): JSX.Element {
     </button>
   </div>
 )}
+
+      {/* 工作区设置框（组行左滑露出 / 深滑贯穿打开）：说明包含项 + 重命名 + 移除 */}
+      <Sheet open={!!wsMenu} onClose={() => setWsMenu(null)}>
+        <div className="mb-2.5 flex items-center justify-between text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+          <div className="flex min-w-0 items-center gap-2">
+            <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+              <Ic name="layers" size={15} />
+            </span>
+            <span className="min-w-0 truncate text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
+              {wsMenu?.name ?? t('workspaceSettings')}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setWsMenu(null)}
+            aria-label={t('close')}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          >
+            <X size={15} />
+          </button>
+        </div>
+
+        {/* 包含项说明：包含的项目目录 + 包含的对话项 */}
+        <div className="mb-2.5 space-y-2">
+          {/* 1. 包含的项目目录列表 */}
+          <div className="rounded-2xl px-3 py-2.5" style={{ background: 'var(--bg-panel)' }}>
+            <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
+              <span>{t('workspaceFoldersTitle')}</span>
+              {wsDisplayFolders.length > 0 && (
+                <span className="rounded-full px-1.5 py-0.2 text-[9.5px] font-mono" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
+                  {wsDisplayFolders.length}
+                </span>
+              )}
+            </div>
+            {wsDisplayFolders.length > 0 ? (
+              <div className="space-y-1">
+                {wsDisplayFolders.map((f, i) => (
+                  <div key={`${f}-${i}`} className="flex items-center gap-2 py-0.5 text-[12.5px]" style={{ color: 'var(--ink)' }}>
+                    <span className="flex shrink-0 self-center text-ink-faint">
+                      <Ic name="folder" size={13} />
+                    </span>
+                    <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{f}</span>
+                    {i === 0 && (
+                      <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px]" style={{ background: 'color-mix(in srgb, var(--accent) 15%, transparent)', color: 'var(--accent)' }}>
+                        {t('workspacePrimaryFolder')}
+                      </span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="py-1 text-[11.5px] text-ink-faint">
+                {t('workspaceNoFolders')}
+              </div>
+            )}
+            <p className="mt-2 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+              {t('workspaceFoldersHint')}
+            </p>
+          </div>
+
+          {/* 2. 包含的对话列表 */}
+          {wsMenu && (
+            <div className="rounded-2xl px-3 py-2.5" style={{ background: 'var(--bg-panel)' }}>
+              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
+                <span>{t('workspaceSessionsTitle')}</span>
+                <span className="rounded-full px-1.5 py-0.2 text-[9.5px] font-mono" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
+                  {wsSessions.length}
+                </span>
+              </div>
+              {wsSessions.length > 0 ? (
+                <div className="space-y-1">
+                  {wsSessions.slice(0, 4).map((s) => (
+                    <button
+                      key={s.id}
+                      type="button"
+                      onClick={() => {
+                        haptics.impact('light');
+                        setWsMenu(null);
+                        location.hash = `#session/${s.id}`;
+                      }}
+                      className="flex w-full items-center gap-2 rounded-xl py-1 text-left transition active:scale-[0.99] active:opacity-75"
+                    >
+                      <span className="flex shrink-0 self-center text-ink-faint">
+                        <MessageSquare size={12} />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--ink)' }}>
+                        {s.title || t('newChat')}
+                      </span>
+                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
+                        {baseName(s.worktreeSource ?? s.cwd)} · {timeAgo(s.updatedAt, isZh ? 'zh' : 'en')}
+                      </span>
+                    </button>
+                  ))}
+                  {wsSessions.length > 4 && (
+                    <div className="pt-0.5 text-[10.5px] text-ink-faint">
+                      {t('workspaceMoreSessions', { n: wsSessions.length - 4 })}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div className="py-1 text-[11.5px] text-ink-faint">
+                  {t('workspaceNoSessions')}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* 3. 操作按钮：重命名 / 移除 */}
+        <div className="space-y-0.5">
+          <button
+            type="button"
+            onClick={() => wsMenu && openWsRename(wsMenu)}
+            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium transition active:scale-[0.98] active:bg-bg-hover"
+            style={{ color: 'var(--ink)' }}
+          >
+            <span className="flex w-5 shrink-0 items-center justify-center text-ink-faint">
+              <Pencil size={14} />
+            </span>
+            <span>{t('rename')}</span>
+          </button>
+        </div>
+      </Sheet>
+
+      {/* 重命名工作区：编辑类弹层不做点击外部关闭（防误触丢输入） */}
+      <Sheet open={!!wsRenaming} onClose={() => setWsRenaming(null)} dismissable={false}>
+        <div className="mb-2 flex items-center justify-between text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+          <span>{t('workspaceRenameTitle')}</span>
+          <button
+            type="button"
+            onClick={() => setWsRenaming(null)}
+            aria-label={t('close')}
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+          >
+            <X size={15} />
+          </button>
+        </div>
+        <input
+          ref={renameInputRef}
+          type="text"
+          value={wsRenameDraft}
+          maxLength={80}
+          onChange={(e) => setWsRenameDraft(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') void confirmWsRename();
+          }}
+          placeholder={t('workspaceNamePlaceholder')}
+          className="w-full rounded-xl px-3 py-2 text-[13px] outline-none transition"
+          style={{ background: 'var(--bg-input)', border: '1px solid var(--line)', color: 'var(--ink)' }}
+        />
+        <p className="mt-1.5 text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
+          {t('workspaceRenameSync')}
+        </p>
+        <div className="mt-3 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={() => setWsRenaming(null)}
+            className="rounded-full px-3.5 py-1.5 text-[12.5px] font-medium transition active:scale-95"
+            style={{ background: 'var(--bg-panel)', color: 'var(--ink-soft)' }}
+          >
+            {t('cancel')}
+          </button>
+          <button
+            type="button"
+            disabled={!wsRenameDraft.trim() || wsBusy}
+            onClick={() => void confirmWsRename()}
+            className="flex items-center gap-1 rounded-full px-4 py-1.5 text-[12.5px] font-medium text-white transition active:scale-95 disabled:opacity-40"
+            style={{ background: 'var(--accent)' }}
+          >
+            {wsBusy ? <BrandSpinner size={12} color="#fff" /> : t('confirm')}
+          </button>
+        </div>
+      </Sheet>
 
       {/* 排序/筛选弹层：点击右侧筛选图标弹出，复用桌面 FilterMenu 的轻量交互 */}
       <Sheet open={sortOpen} onClose={() => setSortOpen(false)}>
@@ -1149,6 +1890,22 @@ export default function HomePage(): JSX.Element {
             <EnginePicker engines={engines} engineId={engineId} onSelect={setEngineId} />
           )}
         </div>
+        {/* dsh 模式段（仅选中 dsh 时）：紧贴引擎选择器下方，同 Segmented 滑动胶囊。
+            默认选中引擎默认项（isDefault），用户手动选过则不再被清单回流覆盖。 */}
+        {engineId === 'dsh' && dshPresets.length > 0 && (
+          <div className="px-4 pb-2">
+            <Segmented
+              size="md"
+              value={agentPreset}
+              options={dshPresets.map((p) => ({ id: p.id, label: p.label ?? p.id }))}
+              onChange={(id) => {
+                presetTouchedRef.current = true;
+                setAgentPreset(id);
+              }}
+              className="w-full"
+            />
+          </div>
+        )}
         {/* 隔离 worktree 常驻开关 */}
         <div className="px-4 pb-2">
           <WorktreeToggle

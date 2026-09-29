@@ -8,6 +8,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import MdPre from './MdCodeBlock';
 import { MdFenceScope } from './mdFence';
 import { useI18nStore } from '../i18n';
+import { setJumpLockActive } from '../services/jumpLockSignal';
 
 const mermaidMock = vi.hoisted(() => ({
   initialize: vi.fn(),
@@ -211,5 +212,129 @@ describe('MdMermaid 移动端图表渲染', () => {
 
     await act(async () => root.unmount());
     host.remove();
+  });
+
+  /**
+   * 定位事务（jump lock）独占滚动容器写入权：图表异步渲染完成后的 scrollTop 补偿
+   * 必须让位 —— 它会腰斩在途 smooth scroll（「只滑一半」的根因）。
+   *
+   * 几何替身：`.session-scroll` 高 400、内容高 4000（maxScroll=3600），图表块在内容
+   * 坐标 1000 处、视口上方长高 300px。补偿本应写 scrollTop += 300（真实行为，见
+   * 第二个用例）；锁生效期间必须一次都不写。
+   */
+  function mountChartInScroller(): { host: HTMLDivElement; root: ReturnType<typeof createRoot>; scroller: HTMLElement; writes: number[] } {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const scroller = document.createElement('div');
+    scroller.className = 'session-scroll';
+    host.appendChild(scroller);
+    let top = 1200; // 视口已在离底位置：wasAtBottom=false，补偿路径成立
+    const writes: number[] = [];
+    Object.defineProperty(scroller, 'scrollTop', {
+      configurable: true,
+      get: () => top,
+      set: (v: number) => {
+        writes.push(v);
+        top = v;
+      },
+    });
+    Object.defineProperty(scroller, 'scrollHeight', { configurable: true, get: () => 4000 });
+    Object.defineProperty(scroller, 'clientHeight', { configurable: true, get: () => 400 });
+    scroller.getBoundingClientRect = (): DOMRect => ({ top: 0, bottom: 400, height: 400, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+
+    const root = createRoot(scroller);
+    return { host, root, scroller, writes };
+  }
+
+  /**
+   * 图表块的几何替身。**必须在 render 之前装**：捕获快照（captureShift）与补偿
+   * （useLayoutEffect）都发生在渲染期，装晚了那次 effect 已经跑完、writes 永远是 0。
+   *
+   * 用 MutationObserver 在 `.md-code-block`（MdMermaid 自己的根，mermaid 分支下
+   * MdPre 直接返回 MdMermaid、不再套自己的外壳，故全树只有这一个）一出现时就地
+   * 定义几何：它在 captureShift（异步 IIFE 的微任务）之前生效。
+   */
+  function installChartGeometry(host: HTMLElement): void {
+    const patch = (el: HTMLElement): void => {
+      let reads = 0;
+      // 首次读取 = 渲染前快照高度 200；其后 = 渲染后 500（异步长高 300）
+      const heightNow = (): number => (++reads === 1 ? 200 : 500);
+      Object.defineProperty(el, 'offsetHeight', { configurable: true, get: heightNow });
+      el.getBoundingClientRect = (): DOMRect => {
+        const h = heightNow();
+        return { top: -200, bottom: -200 + h, height: h, left: 0, right: 0, width: 0, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+      };
+    };
+    const existing = host.querySelector<HTMLElement>('.md-code-block');
+    if (existing) {
+      patch(existing);
+      return;
+    }
+    const mo = new MutationObserver(() => {
+      const el = host.querySelector<HTMLElement>('.md-code-block');
+      if (!el) return;
+      patch(el);
+      mo.disconnect();
+    });
+    mo.observe(host, { childList: true, subtree: true });
+  }
+
+  it('定位事务进行中：图表渲染完成后的滚动补偿让位，不写 scrollTop', async () => {
+    mermaidMock.parse.mockResolvedValue(undefined);
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">ok</text></svg>',
+    });
+    const code = 'flowchart LR\n  A --> B';
+    const { host, root, writes } = mountChartInScroller();
+
+    setJumpLockActive(true); // 定位飞行中
+    try {
+      installChartGeometry(host); // 必须在 render 前装：快照与补偿都发生在渲染期
+      await act(async () => {
+        root.render(
+          <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+            <MdPre>
+              <code className="language-mermaid">{code}</code>
+            </MdPre>
+          </MdFenceScope>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      // 锁生效：图表撑高引起的补偿一次都不能写（写了就是腰斩在途 smooth scroll）
+      expect(writes).toEqual([]);
+    } finally {
+      setJumpLockActive(false);
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  });
+
+  it('无定位事务时：图表渲染完成后的滚动补偿照常执行（让位不吞掉正常补偿）', async () => {
+    mermaidMock.parse.mockResolvedValue(undefined);
+    mermaidMock.render.mockResolvedValue({
+      svg: '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100"><text x="10" y="30">ok</text></svg>',
+    });
+    const code = 'flowchart LR\n  A --> B';
+    const { host, root, writes } = mountChartInScroller();
+    setJumpLockActive(false);
+    try {
+      installChartGeometry(host); // 必须在 render 前装（同上）
+      await act(async () => {
+        root.render(
+          <MdFenceScope text={`\`\`\`mermaid\n${code}\n\`\`\``}>
+            <MdPre>
+              <code className="language-mermaid">{code}</code>
+            </MdPre>
+          </MdFenceScope>,
+        );
+      });
+      await act(async () => { await Promise.resolve(); });
+      // 反向守卫：补偿本体必须仍然生效（否则「让位」就变成了功能删除）
+      expect(writes.length).toBeGreaterThan(0);
+      expect(writes[writes.length - 1]).toBeGreaterThan(1200);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
   });
 });

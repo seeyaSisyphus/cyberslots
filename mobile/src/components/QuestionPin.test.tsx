@@ -4,7 +4,7 @@
  * QuestionPin 移动端吸顶提问胶囊规格单测：
  * 1. 无 user 消息或提问尚未滚出视口时：不渲染（返回 null）；
  * 2. 提问底缘滚出视口顶端时：浮出右对齐吸顶胶囊并展示纯提问文本（无 ↑ 箭头，呼应用户气泡）；
- * 3. 点击吸顶胶囊：触发 scroller.scrollTo 平滑回跳到该提问、触发 onJump 回调并给节点加 search-flash 脉冲高亮；
+ * 3. 点击吸顶胶囊：只上报目标 id（触发 onJump 回调），绝不自行滚动、绝不写 scrollTop 或加脉冲高亮（定位事务归 SessionPage）；
  * 4. 多轮对话滚动推进：底缘越过顶部的最新提问成为当前钉住项；
  * 5. hidden 为 true 时（如顶部同步条浮现）：强制隐藏不渲染，防视觉遮挡。
  */
@@ -81,6 +81,7 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
       sessionId: 's-1',
       scrollRef,
       messages: [],
+      onJump: vi.fn(),
     });
     expect(host.querySelector('button')).toBeNull();
 
@@ -95,6 +96,7 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
       sessionId: 's-1',
       scrollRef,
       messages: [userMsg('u-1', '你好，请帮我分析代码')],
+      onJump: vi.fn(),
     });
     expect(host.querySelector('button')).toBeNull();
   });
@@ -114,6 +116,7 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
       sessionId: 's-1',
       scrollRef,
       messages: [userMsg('u-1', '如何优化移动端性能？')],
+      onJump: vi.fn(),
     });
 
     const btn = host.querySelector('button');
@@ -126,7 +129,7 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     expect(wrap).not.toBeNull();
   });
 
-  it('点击胶囊平滑回跳到对应提问，触发 onJump 并添加脉冲高亮', () => {
+  it('点击胶囊只上报目标 id：不写 scrollTop、不加脉冲高亮', () => {
     const scrollRef = { current: scroller };
     const msgEl = document.createElement('div');
     msgEl.setAttribute('data-msg-id', 'u-1');
@@ -152,11 +155,11 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
     });
 
     expect(onJump).toHaveBeenCalledWith('u-1');
-    // scrollTo 目标为 Math.max(0, 30 - 12) = 18
-    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 18, behavior: 'smooth' });
-    expect(msgEl.classList.contains('search-flash')).toBe(true);
-
-    // 2 秒后脉冲高亮自动移除
+    // 定位事务已上交 SessionPage：组件不得自行滚动，也不得改写 scrollTop
+    expect(scroller.scrollTo).not.toHaveBeenCalled();
+    expect(scroller.scrollTop).toBe(200);
+    // 脉冲高亮职责同样已上交：点击当场不加、2s 后也未被组件改动
+    expect(msgEl.classList.contains('search-flash')).toBe(false);
     act(() => {
       vi.advanceTimersByTime(2000);
     });
@@ -183,6 +186,7 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
       sessionId: 's-1',
       scrollRef,
       messages: [userMsg('u-1', '第一问：关于缓存'), userMsg('u-2', '第二问：关于通信')],
+      onJump: vi.fn(),
     });
 
     let btn = host.querySelector('button');
@@ -222,6 +226,7 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
       scrollRef,
       messages: [userMsg('u-1', '测试同步条避让')],
       hidden: true,
+      onJump: vi.fn(),
     });
 
     expect(host.querySelector('button')).toBeNull();
@@ -243,21 +248,25 @@ describe('QuestionPin 移动端吸顶提问胶囊', () => {
 
     // 两条提问均已滚出视口顶边缘；最新一条是纯图片消息
     scroller.scrollTop = 500;
+    const onJump = vi.fn();
     renderPin({
       sessionId: 's-1',
       scrollRef,
       messages: [userMsg('u-1', '上一条文字提问'), userMsg('u-2', '', 2, 1)],
+      onJump,
     });
 
     const btn = host.querySelector('button');
     expect(btn).not.toBeNull();
     expect(btn?.textContent).toBe('[图片]');
 
-    // 点击回跳应定位到纯图片提问 u-2
+    // 点击只上报纯图片提问 u-2 的 id：不自行滚动、不改 scrollTop、不加脉冲高亮
     act(() => {
       btn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
     });
-    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 288, behavior: 'smooth' });
-    expect(msgEl2.classList.contains('search-flash')).toBe(true);
+    expect(onJump).toHaveBeenCalledWith('u-2');
+    expect(scroller.scrollTo).not.toHaveBeenCalled();
+    expect(scroller.scrollTop).toBe(500);
+    expect(msgEl2.classList.contains('search-flash')).toBe(false);
   });
 });

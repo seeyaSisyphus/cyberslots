@@ -21,7 +21,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { BrandSpinner } from './BrandSpinner';
 import { Sheet } from './Sheet';
 import { ENGINE_DISPLAY } from './CronSheet';
-import { describeCrons, describeOnce } from './cron/cronFmt';
+import { cronTaskHasNoSchedule, describeCrons, describeOnce } from './cron/cronFmt';
 
 export interface CronRailView {
   /** rail 状态本体（源会话 + 成员快照）。 */
@@ -263,39 +263,51 @@ function CronRailSheet({
         <div className="max-h-[38vh] min-h-0 overflow-y-auto px-2.5 py-0.5">
           {/* 行左内边距 0.5：任务行图标槽(20px)+gap 与标题行图标槽(28px)+gap 同轴，
               任务名与「定时任务去向」标题严格左对齐 */}
-          {view.tasks.map((task, idx) => (
-            <div
-              key={task.id}
-              className="flex items-center gap-2.5 py-2 pl-0.5 pr-1"
-              style={{ borderTop: idx > 0 ? '1px solid color-mix(in srgb, var(--line) 45%, transparent)' : undefined }}
-            >
-              <span className="flex h-5 w-5 shrink-0 items-center justify-center">
-                <span className="h-1.5 w-1.5 rounded-full" style={{ background: task.enabled ? 'var(--accent)' : 'var(--ink-faint)' }} />
-              </span>
-              <div className="min-w-0 flex-1">
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="min-w-0 truncate text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-                    {task.name}
-                  </span>
-                  {task.onceAt != null && (
-                    <span className="shrink-0 rounded-full px-1.5 text-[10px] leading-[16px]" style={{ background: 'color-mix(in srgb, var(--accent) 12%, transparent)', color: 'var(--accent)' }}>
-                      {t('cronRailOnce')}
+          {view.tasks.map((task, idx) => {
+            // 无触发计划的任务：enabled 启停对它无作用（主进程 tick 永不命中），
+            // 状态点与徽标按「手动」呈现，不谎报「已停用」（与列表页口径一致）。
+            const noSchedule = cronTaskHasNoSchedule(task);
+            return (
+              <div
+                key={task.id}
+                className="flex items-center gap-2.5 py-2 pl-0.5 pr-1"
+                style={{ borderTop: idx > 0 ? '1px solid color-mix(in srgb, var(--line) 45%, transparent)' : undefined }}
+              >
+                <span className="flex h-5 w-5 shrink-0 items-center justify-center">
+                  <span className="h-1.5 w-1.5 rounded-full" style={{ background: task.enabled || noSchedule ? 'var(--accent)' : 'var(--ink-faint)' }} />
+                </span>
+                <div className="min-w-0 flex-1">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span className="min-w-0 truncate text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
+                      {task.name}
                     </span>
-                  )}
-                  {!task.enabled && (
-                    <span className="shrink-0 rounded-full px-1.5 text-[10px] leading-[16px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
-                      {task.onceAt != null && task.lastRunAt ? t('cronRailDone') : t('cronRailDisabled')}
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--ink-faint)' }}>
-                  {task.onceAt != null
-                    ? describeOnce(task.onceAt, lang)
-                    : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
+                    {task.onceAt != null && (
+                      <span className="shrink-0 rounded-full px-1.5 text-[10px] leading-[16px]" style={{ background: 'color-mix(in srgb, var(--accent) 12%, transparent)', color: 'var(--accent)' }}>
+                        {t('cronRailOnce')}
+                      </span>
+                    )}
+                    {noSchedule && (
+                      <span className="shrink-0 rounded-full px-1.5 text-[10px] leading-[16px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
+                        {t('cronKindManual')}
+                      </span>
+                    )}
+                    {!task.enabled && !noSchedule && (
+                      <span className="shrink-0 rounded-full px-1.5 text-[10px] leading-[16px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
+                        {task.onceAt != null && task.lastRunAt ? t('cronRailDone') : t('cronRailDisabled')}
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 truncate text-[11px]" style={{ color: 'var(--ink-faint)' }}>
+                    {task.onceAt != null
+                      ? describeOnce(task.onceAt, lang)
+                      : noSchedule
+                        ? t('cronKindManual')
+                        : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
+                  </div>
                 </div>
               </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </div>
 

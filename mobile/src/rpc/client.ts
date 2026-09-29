@@ -10,13 +10,30 @@
 import type { AuthResult, Envelope, RemoteScreencastFrame } from './protocol';
 import { REMOTE_PROTOCOL_VERSION } from './protocol';
 import { parseScreencastBinary } from './screencastBinary';
+import { BOOT_MARKS } from '@shared/bootTrace';
+import { mark } from '../log/bootTrace';
 
 export type ClientState = 'disconnected' | 'connecting' | 'authenticating' | 'ready' | 'reconnecting';
+
+/** 重连触发原因（观测用）：关闭码只能说明「怎么断的」，这个字段说明「谁先动的手」。 */
+export type ReconnectCause =
+  | 'ping-fail' // 前台连续 3 次 ping 失败 → 客户端判死重连
+  | 'high-rtt' // 前台连续 3 次 RTT 超阈 → 客户端判死重连
+  | 'probe-dead' // 回前台短超时探活判死（僵尸 socket）→ 客户端判死重连
+  | 'host-gone' // relay 通知 host 已下线 → 客户端主动断开重连
+  | null; // 对端/网络断开（未标记：onclose 直接到达）
 
 const DEFAULT_TIMEOUT_MS = 20_000;
 /** device.ping 间隔：keepalive 兼作首页延迟显示的数据源 —— 20s 足够新鲜，
  *  流量相对 relay 限速可忽略（比 60s 更频繁也降低 NAT 超时概率）。 */
 const PING_INTERVAL_MS = 20_000;
+/** 手机侧观测上报（device.report）：
+ *  手机才知道自己的 RTT 序列与重连原因，而这些正是「局域网延迟高/不稳」排查时
+ *  唯一缺失的一环 —— 桌面侧只能看到连接断开，看不到断开前的抖动曲线。
+ *  上报节流：至少间隔 5 分钟**且**窗口内有异常（高 RTT / 断连 / 超时）才发，
+ *  全绿则只在满 10 分钟时补一条心跳 —— 观测本身绝不能变成新的流量源。 */
+const REPORT_MIN_INTERVAL_MS = 5 * 60_000;
+const REPORT_HEARTBEAT_MS = 10 * 60_000;
 /** 高延迟自愈：前台连续 HIGH_RTT_STRIKES 次 ping RTT 超此值 → 主动断开重连换路径。
  *  阈值与 ConnIndicator 黄线（1500ms）同口径。烂连接（relay 侧发送积压 / 路由劣化 /
  *  射频省电降级）只靠 keepalive 永远不死、RTT 持续挂在秒级不自愈；重连成本仅一次
@@ -24,11 +41,29 @@ const PING_INTERVAL_MS = 20_000;
  *  的瞬时拥塞不误伤。 */
 const HIGH_RTT_MS = 1_500;
 const HIGH_RTT_STRIKES = 3;
+/** 「严重超阈」线：命中一次即可按 HIGH_RTT_STRIKES 连击断连（见 checkHighRtt）。
+ *  取 HIGH_RTT_MS 的两倍 —— 远链路底噪 100–300ms 时，单次 1.5s 更像毛刺，
+ *  单次 3s 才像真的劣化。 */
+const SEVERE_RTT_MS = 3_000;
+/** 非严重（1.5–3s）持续劣化的连击上限：**必须有出口**。
+ *  若只认「严重超阈」，稳定在 1.8s 的链路会永远不断连 —— 对 100ms 底噪的远链路
+ *  那是 18× 劣化，属于「该换路径」，把该修的问题变成不修。但 3 连击就掐也确实过激
+ *  （每次重连带走一整轮全量刷新），故给非严重路径一个更高的上限（≈120s）。
+ *  两个出口取先到者：3 连击且命中过严重线，或 6 连击（不论是否严重）。 */
+const HIGH_RTT_STRIKES_SLOW = 6;
+/** 回前台僵尸 socket 探活的超时。3s 对 100ms 底噪的远链路偏紧（一次 GC 或
+ *  大响应解析就能顶穿），误判会走 forceReconnect → 全量刷新 → 更多负载。
+ *  放宽到 6s：僵尸 socket 的判死最多晚 3s，但误杀率显著下降。
+ *  **两处调用点共用这个常量**（client 内部的回前台探活 + SessionPage 的 syncForeground），
+ *  否则同一语义两套阈值。注意 SessionPage 另有一处 `probeAlive(1500)` 是**首屏
+ *  低延迟采样**，语义不同（决定走不走整段加载），不要跟着改。 */
+const PROBE_ALIVE_TIMEOUT_MS = 6_000;
+export { PROBE_ALIVE_TIMEOUT_MS };
 const TIMEOUT_OVERRIDES: Record<string, number> = {
   // session.send 桌面已即时应答（prompt 后台投递、状态走事件推送）：只覆盖
   // 附件落盘 + 网络往返。缩短到 15s，响应丢失时手机端更快降级本机队列，
-  // 同 nonce 去重保证不会重复投递。带附件的调用由 SessionPage 按 payload
-  // 体积显式传入缩放后的超时（sendTimeoutMs），本值只兜底无附件调用。
+  // 同 nonce 去重保证不会重复投递。调用方按 payload 体积显式传入缩放后的
+  // 超时（sendTimeoutMs：附件 + **文本**，长文同样计入），本值只兜底无载荷调用。
   'session.send': 15_000,
   // 删除会话会级联清理定时任务/赛马/消息文件，给足磁盘与引擎清理时间。
   'session.delete': 120_000,
@@ -48,8 +83,14 @@ const TIMEOUT_OVERRIDES: Record<string, number> = {
   'session.setPlanMode': 60_000,
   'fs.tree': 30_000,
   'fs.read': 30_000,
+  // 失效探针：单次 stat，给足网络抖动余量即可（同 read 档的一半）。
+  'fs.exists': 15_000,
   // 选区快照按需拉取：快照本体可能达数万字符，放宽到 30s。
   'session.selectionSnapshot': 30_000,
+  // 工具卡大正文按需拉取（展开时）：单条 shell 输出可达 MB 级，与快照同档。
+  'session.messageBody': 30_000,
+  // 赛马泳道同款（角色会话带 raceId，会话面守卫会拒 → 单独一条）。
+  'race.messageBody': 30_000,
   'fs.gitStatus': 30_000,
   'fs.gitBase': 30_000,
   'session.changesList': 30_000,
@@ -91,6 +132,28 @@ export class RpcClient {
   private pingTimer: ReturnType<typeof setInterval> | undefined;
   private pingFailures = 0;
   private highRttStrikes = 0;
+  /** 本轮连续超阈里是否出现过「严重超阈」（见 checkHighRtt 的判据）。 */
+  private highRttSevere = false;
+  /** 观测窗口（上报用）：RTT 序列与断开原因，窗口清空后重新累计。 */
+  private obsRtts: number[] = [];
+  private obsDisconnects: {
+    code: number | undefined;
+    livedMs: number;
+    at: number;
+    cause: ReconnectCause;
+    /** 该连接存活期间 RTT 窗口的摘要（见 noteDisconnect 的说明）。 */
+    rttMax?: number;
+    rttP50?: number;
+  }[] = [];
+  private obsPingTimeouts = 0;
+  private obsSince = Date.now();
+  private obsLastSentAt = 0;
+  /** 待归因的重连原因：客户端**主动**断开前设置，由随后的 onclose 消费。
+   *  只有关闭码分不清「是我们自己判死重连，还是对端/网络断的」—— 而这两者的
+   *  处置完全不同（前者说明判死阈值可能过敏，后者说明链路真有问题）。 */
+  private pendingCause: ReconnectCause = null;
+  /** 当前 socket 建立时刻（观测：断线时算存活时长；0 = 尚未 open）。 */
+  private connectedAt = 0;
   private authGeneration = 0;
 
   state: ClientState = 'disconnected';
@@ -135,7 +198,6 @@ export class RpcClient {
     this.listeners.relays.add(cb);
     return () => this.listeners.relays.delete(cb);
   }
-
   private emitRelays(relays: string[] | undefined): void {
     if (!relays || relays.length === 0) return;
     const clean = [...new Set(relays.filter((u) => typeof u === 'string' && !!u.trim()))];
@@ -152,7 +214,13 @@ export class RpcClient {
   // ------------------------------------------------------------ lifecycle
 
   configure(relayUrl: string, hostId: string, token: string, deviceId?: string): void {
-    this.relayUrl = relayUrl.replace(/^http/, 'ws');
+    const next = relayUrl.replace(/^http/, 'ws');
+    // 换址即清观测窗口：换腿走的是 configure→disconnect→connect，**不经过 onclose**，
+    // 所以 noteDisconnect 的清空覆盖不到这条路径。不清的话，下一份上报会用新腿的
+    // relayHost 去标注旧腿的样本（实测到的「VPS 腿上出现 10ms」正是这么来的）。
+    // 同址水合（重连/配对页重进）不清，避免把同一连接的样本误丢。
+    if (next !== this.relayUrl) this.obsRtts = [];
+    this.relayUrl = next;
     this.hostId = hostId;
     this.token = token;
     this.deviceId = deviceId ?? this.deviceId;
@@ -162,6 +230,9 @@ export class RpcClient {
     if (!this.relayUrl || !this.hostId || this.ws) return;
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = undefined;
+    // 记「打算连接」：这是区分「配对页从未打算连（正常）」与「打算连但连接没建起来
+    // （真闪退）」的唯一依据。必须早于 ws_open —— 后者只在连接真的建起来时才有。
+    mark(BOOT_MARKS.connectIntent);
     this.setState(this.token ? 'authenticating' : 'connecting');
     const sep = this.relayUrl.includes('?') ? '&' : '?';
     const ws = new WebSocket(`${this.relayUrl}${sep}role=client&id=${encodeURIComponent(this.hostId)}`);
@@ -172,6 +243,9 @@ export class RpcClient {
       this.backoffMs = 1000;
       this.pingFailures = 0;
       this.highRttStrikes = 0;
+      this.highRttSevere = false;
+      this.connectedAt = Date.now();
+      mark(BOOT_MARKS.wsOpen);
       if (this.token) void this.authenticate();
       else this.setState('connecting'); // 配对页等用户提交 invite
     };
@@ -184,6 +258,8 @@ export class RpcClient {
       this.stopPing();
       this.rejectAllPending('connection closed');
       this.setLatency(null);
+      // 观测：记这次断开的关闭码与存活时长（上报窗口用，见 maybeReportObs）。
+      this.noteDisconnect(ev.code, this.connectedAt ? Date.now() - this.connectedAt : 0);
       // 关闭码语义（规格 §3.8）：只触发重连，绝不清 token。
       this.setState('reconnecting');
       this.scheduleReconnect();
@@ -241,9 +317,9 @@ export class RpcClient {
       // 未派发 onclose（state 仍停在 ready）。直接广播刷新会让全部 RPC 在
       // 黑洞里各耗 20s 超时，ping 要 3 次失败（约 60s）才判死重连。先短超时
       // 探活：活着才广播全量刷新；死了立即重建连接。
-      void this.probeAlive(3000).then((alive) => {
+      void this.probeAlive(PROBE_ALIVE_TIMEOUT_MS).then((alive) => {
         if (!alive) {
-          this.forceReconnect();
+          this.forceReconnect('probe-dead');
           return;
         }
         this.emitRefresh();
@@ -277,8 +353,12 @@ export class RpcClient {
   }
 
   /** 立即重建连接：清重连退避、丢弃当前（疑似僵尸/退避中的）socket、
-   *  踢掉全部在途请求后重新建连。手动强刷与探活失败共用。 */
-  forceReconnect(): void {
+   *  踢掉全部在途请求后重新建连。手动强刷与探活失败共用。
+   *  `cause` 仅用于观测归因（探活判死传 'probe-dead'）：这条路径**摘掉 handlers
+   *  后 close，onclose 不会到达**，不显式记账就等于整条判死链在观测里不可见
+   *  （锁屏僵尸 socket 正是它最常见的形态）。手动强刷不传 —— 那是用户主动行为，
+   *  不是链路信号，记进去只会污染判读。 */
+  forceReconnect(cause?: ReconnectCause): void {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = undefined;
@@ -287,6 +367,7 @@ export class RpcClient {
     const ws = this.ws;
     this.ws = null;
     if (ws) {
+      if (cause) this.noteDisconnect(undefined, this.connectedAt ? Date.now() - this.connectedAt : 0, cause);
       // 先摘 handlers 再 close：旧 socket 的 onclose 会异步派发，不摘会把
       // 新连接的 this.ws 置空、reject 全部新在途请求并打回 reconnecting。
       ws.onopen = null;
@@ -345,7 +426,9 @@ export class RpcClient {
       this.deviceId = res.deviceId;
       this.emitRelays(res.relays);
       this.setState('ready');
+      mark(BOOT_MARKS.authOk);
       this.startPing();
+      mark(BOOT_MARKS.ready);
       this.emitRefresh();
     } catch (err) {
       const code = err instanceof RpcError ? err.code : 0;
@@ -401,6 +484,7 @@ export class RpcClient {
         this.setState('authenticating');
         if (this.token) void this.authenticate();
       } else if (method === 'relay.peerGone' && params.role === 'host') {
+        this.pendingCause = 'host-gone';
         this.setState('reconnecting');
         try {
           this.ws?.close();
@@ -458,8 +542,105 @@ export class RpcClient {
     for (const cb of this.listeners.latency) cb(ms);
   }
 
+  /** 记一次成功 RTT 并（按节流）上报观测窗口。 */
+  private noteRtt(rtt: number): void {
+    this.obsRtts.push(rtt);
+    if (this.obsRtts.length > 500) this.obsRtts.shift(); // 兜底封顶（正常远达不到）
+    this.maybeReportObs();
+  }
+
+  /** 记一次断开（含原因与寿命）并（按节流）上报。
+   *  `cause` 显式给出时优先（主动重建路径没有 onclose 可消费标记）。
+   *  同时复位 `connectedAt`：不复位会让连续两次主动重建后的「寿命」从第一次
+   *  建连算起（虚高），上报里的 `livedMs` 就失去判读价值。
+   *
+   *  **先取 RTT 摘要、再清空窗口**：断线那一刻 `maybeReportObs` 会被
+   *  `isConnected()` 挡回（onclose 已把 ws 置空），紧接着窗口被清 —— 于是
+   *  「断开前那段 RTT」（恰恰是最有诊断价值的一段：抖动到多少才断的）会静默丢失，
+   *  链路恢复后的上报只剩 `samples:0` + 一条 cause。把摘要随断开行带出去，
+   *  既保住了证据，也让「哪次断开的抖动最凶」在日志里可聚合。
+   *
+   *  **清空窗口的理由**：不清会让一份上报横跨多个连接、甚至两条腿
+   *  （实测见过 VPS 腿的上报里 `rttMin=10ms` —— 那是局域网腿的样本混进来了，
+   *  以及 `windowMs` 达 7 小时而 `samples=2`）。跨连接的 RTT 不可比：链路、
+   *  代理路径、甚至中继地址都可能换过，混在一起算出的分位与 min 会系统性失真，
+   *  而排查恰恰依赖这些分位。样本在节流窗口内可能因此不被上报 —— 这是有意的
+   *  取舍：**宁可少几个样本，也不要脏样本**（摘要已随断开行保留）。 */
+  private noteDisconnect(code: number | undefined, livedMs: number, cause?: ReconnectCause): void {
+    const rtts = this.obsRtts;
+    const sorted = [...rtts].sort((a, b) => a - b);
+    this.obsDisconnects.push({
+      code,
+      livedMs,
+      at: Date.now(),
+      cause: cause !== undefined ? cause : this.pendingCause,
+      ...(rtts.length
+        ? {
+            rttMax: sorted[sorted.length - 1]!,
+            rttP50: sorted[Math.floor(sorted.length * 0.5)]!,
+          }
+        : {}),
+    });
+    this.pendingCause = null; // 一次性：下一条 close 未标记即视为对端/网络断开
+    this.connectedAt = 0;
+    this.obsRtts = []; // 见上：跨连接的样本不可比
+    if (this.obsDisconnects.length > 50) this.obsDisconnects.shift();
+    this.maybeReportObs();
+  }
+
+  /** 上报节流：有异常 → 5 分钟一条；全绿 → 10 分钟一条心跳。
+   *  上报失败静默（观测链路绝不能影响主链路）。 */
+  private maybeReportObs(): void {
+    const now = Date.now();
+    const sinceLast = now - this.obsLastSentAt;
+    if (sinceLast < REPORT_MIN_INTERVAL_MS) return;
+    const hasAnomaly = this.obsDisconnects.length > 0 || this.obsPingTimeouts > 0 || this.highRttStrikes > 0;
+    if (!hasAnomaly && sinceLast < REPORT_HEARTBEAT_MS) return;
+    if (!this.isConnected()) return;
+    const rtts = [...this.obsRtts];
+    const sorted = [...rtts].sort((a, b) => a - b);
+    const pick = (f: number): number | null => (sorted.length ? sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * f))]! : null);
+    const payload = {
+      windowMs: now - this.obsSince,
+      samples: rtts.length,
+      // 样本所属腿（host 部分）：断线会清空窗口，所以一个窗口内的样本必然同腿。
+      // 没有这个字段时，日志里 r0/r1 的样本无法区分，排查会把两条腿的分位混算。
+      relayHost: (() => {
+        try {
+          return new URL(this.relayUrl).host;
+        } catch {
+          return '';
+        }
+      })(),
+      rttMin: sorted.length ? sorted[0] : null,
+      rttP50: pick(0.5),
+      rttP90: pick(0.9),
+      rttMax: sorted.length ? sorted[sorted.length - 1]! : null,
+      over1500: rtts.filter((x) => x > 1_500).length,
+      pingTimeouts: this.obsPingTimeouts,
+      disconnects: this.obsDisconnects.length,
+      // 断开原因只留最近 8 条（低基数：关闭码 + 寿命 + 触发方），便于聚合出「谁在关」
+      reasons: this.obsDisconnects.slice(-8).map((d) => ({
+        code: d.code ?? 0,
+        livedMs: d.livedMs,
+        cause: d.cause ?? 'remote',
+        // 该连接存活期间的 RTT 摘要：断线那一刻窗口会被清空，这里是它唯一的出口
+        ...(d.rttMax !== undefined ? { rttMax: d.rttMax, rttP50: d.rttP50 } : {}),
+      })),
+    };
+    // 清窗口（无论发送成败）：否则失败会无限累积，下一次上报变成超大帧。
+    this.obsRtts = [];
+    this.obsDisconnects = [];
+    this.obsPingTimeouts = 0;
+    this.obsSince = now;
+    this.obsLastSentAt = now;
+    void this.call('device.report', payload).catch(() => undefined);
+  }
+
   /** 短超时探活（僵尸 socket 检测）：成功顺带清 ping 失败计数并刷新延迟
-   *  显示；失败只返回 false、不累计 pingFailures（是否重建由调用方决定）。 */
+   *  显示；失败只返回 false、不累计 pingFailures（是否重建由调用方决定）。
+   *  失败仍计入观测窗口：探活是「客户端自己判死」的另一条入口，漏记会让上报
+   *  里的 ping 超时数与实际不符（回前台判死是锁屏场景的典型形态）。 */
   probeAlive(timeoutMs: number): Promise<boolean> {
     const t0 = performance.now();
     return this.call('device.ping', undefined, timeoutMs)
@@ -467,10 +648,19 @@ export class RpcClient {
         this.pingFailures = 0;
         const rtt = Math.round(performance.now() - t0);
         this.setLatency(rtt);
+        this.noteRtt(rtt);
         this.checkHighRtt(rtt);
+        // 成功也过一遍上报闸门：断开时 socket 已不可用，异常只能攒到「链路恢复后」
+        // 才送得出去（探活判死那条尤其如此 —— 它发生在断开之前、送不出去）。
+        // 心跳同理：只在失败路径调用会让「全绿 10 分钟一条」永远不可达。
+        this.maybeReportObs();
         return true;
       })
-      .catch(() => false);
+      .catch(() => {
+        this.obsPingTimeouts += 1;
+        this.maybeReportObs();
+        return false;
+      });
   }
 
   /** 单次探测兼延迟测量：RTT 记入 latencyMs（首页「已连接 · Nms」数据源）。 */
@@ -481,12 +671,24 @@ export class RpcClient {
         this.pingFailures = 0;
         const rtt = Math.round(performance.now() - t0);
         this.setLatency(rtt);
+        this.noteRtt(rtt);
         this.checkHighRtt(rtt);
+        // 成功路径也过上报闸门：异常窗口只能靠「链路活着」的时刻送出，而心跳
+        // （全绿 10 分钟一条）更是只有在这里才可能触发 —— 只在失败路径调用等于
+        // 让它永远不可达。闸门自带节流，不会变成新的流量源。
+        this.maybeReportObs();
       })
       .catch(() => {
         this.pingFailures += 1;
+        this.obsPingTimeouts += 1;
+        this.maybeReportObs();
         if (this.pingFailures >= 3) {
+          // 后台不因此重连：射频休眠/系统挂起期的 ping 失败是常态（与高延迟自愈同一条
+          // 判断），而每次重连都会带走一整轮刷新。回前台由 ensureForegroundConnection 的
+          // 短超时探活统一收口 —— 那里才分得清「僵尸 socket」与「真断了」。
+          if (document.visibilityState !== 'visible') return;
           // host 不可达：进入重连（不发业务请求由 ready 态判定兜底）。
+          this.pendingCause = 'ping-fail';
           this.setState('reconnecting');
           try {
             this.ws?.close();
@@ -498,21 +700,36 @@ export class RpcClient {
   }
 
   /** 高延迟自愈：仅前台计数（后台射频休眠天然高 RTT，不值得为此换连接）；
-   *  连续超限主动断开，走 onclose 统一重连路径 —— 与 ping 连续失败同策略。 */
+   *  连续超限主动断开，走 onclose 统一重连路径 —— 与 ping 连续失败同策略。
+   *
+   *  **单次毛刺必须被"连续"挡住**：一次卡顿（GC、大响应解析、屏幕点亮）就能把
+   *  单次 RTT 顶到秒级，而 `ConnIndicator` 显示的正是这个单次值。若按单次判死，
+   *  会把「本来只有几十毫秒底噪的链路」反复掐断 —— 每次重连都带走一整轮全量
+   *  刷新，反而制造出更多超阈样本（自激回路）。
+   *
+   *  两个出口取先到者（见 HIGH_RTT_STRIKES / HIGH_RTT_STRIKES_SLOW）：
+   *  - 3 连击 **且** 其中至少一次严重超阈（≥3s）→ 断连（明显劣化）；
+   *  - 6 连击（不论严重与否）→ 断连（1.5–3s 的**持续**劣化同样要换路径，
+   *    否则这条链路永远不自愈）。 */
   private checkHighRtt(rtt: number): void {
-    if (document.visibilityState === 'visible' && rtt > HIGH_RTT_MS) {
-      this.highRttStrikes += 1;
-      if (this.highRttStrikes >= HIGH_RTT_STRIKES) {
-        this.highRttStrikes = 0;
-        this.setState('reconnecting');
-        try {
-          this.ws?.close();
-        } catch {
-          /* ignore */
-        }
-      }
-    } else {
+    if (document.visibilityState !== 'visible' || rtt <= HIGH_RTT_MS) {
       this.highRttStrikes = 0;
+      this.highRttSevere = false;
+      return;
+    }
+    this.highRttStrikes += 1;
+    if (rtt >= SEVERE_RTT_MS) this.highRttSevere = true;
+    const fire = this.highRttStrikes >= HIGH_RTT_STRIKES_SLOW || (this.highRttStrikes >= HIGH_RTT_STRIKES && this.highRttSevere);
+    if (fire) {
+      this.highRttStrikes = 0;
+      this.highRttSevere = false;
+      this.pendingCause = 'high-rtt';
+      this.setState('reconnecting');
+      try {
+        this.ws?.close();
+      } catch {
+        /* ignore */
+      }
     }
   }
 

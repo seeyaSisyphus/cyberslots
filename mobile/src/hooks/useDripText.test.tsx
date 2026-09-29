@@ -11,7 +11,7 @@
 import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { useDripText } from './useDripText';
+import { tickForLength, useDripText } from './useDripText';
 
 let host: HTMLDivElement;
 let root: ReturnType<typeof createRoot>;
@@ -117,5 +117,31 @@ describe('useDripText', () => {
       }
     }
     expect(text()).toBe('好👍🏽耶');
+  });
+
+  it('长正文降拍：正文超阈值后释放变慢，但仍在有限拍内收齐', async () => {
+    await render('');
+    // 12k 字落在第二档（80ms）—— 每 2 个基拍释放一次。
+    const big = 'y'.repeat(12_000);
+    await render(big);
+    await tick(40);
+    const after1 = text().length;
+    await tick(40); // 第二个基拍：应释放
+    const after2 = text().length;
+    expect(after2).toBeGreaterThan(after1);
+    // 排空时间常数与档位无关：给足时间必须收齐（不是无限拖）。
+    await tick(30_000);
+    expect(text()).toBe(big);
+  });
+
+  it('tickForLength 档位边界', () => {
+    expect(tickForLength(0)).toBe(40);
+    expect(tickForLength(8_000)).toBe(40);
+    expect(tickForLength(8_001)).toBe(80);
+    expect(tickForLength(20_000)).toBe(80);
+    expect(tickForLength(20_001)).toBe(120);
+    expect(tickForLength(40_000)).toBe(120);
+    expect(tickForLength(40_001)).toBe(160);
+    expect(tickForLength(10_000_000)).toBe(160);
   });
 });

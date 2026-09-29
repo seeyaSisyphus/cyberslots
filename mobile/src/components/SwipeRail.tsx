@@ -8,7 +8,7 @@
  * 4. 处于露出态时，点按内容区任意位置自动收回原位，防误触展开；
  * 5. 点击「隐藏」或贯穿长滑隐藏后，播放 rail-row-out 平滑离场动画，同时弹出带 [撤销] 的 Toast。
  */
-import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { EyeOff } from 'lucide-react';
 
 import { useRemoteStore } from '../store/remoteStore';
@@ -23,6 +23,10 @@ export interface SwipeRailProps {
   dismissing: boolean;
   separator?: boolean;
   separatorBottom?: boolean;
+  /** 外框附加类（调用方接管外观：如首页赛马卡的圆角卡片）。缺省 = 原 rails 行条外观。 */
+  className?: string;
+  /** 外框附加内联样式（背景/描边等）；separator 边框仍由本组件按需叠加。 */
+  style?: CSSProperties;
 }
 
 const REVEAL_W = 68; // 右侧露出按钮的目标宽度
@@ -37,6 +41,8 @@ export function SwipeRail({
   dismissing,
   separator = false,
   separatorBottom = false,
+  className,
+  style,
 }: SwipeRailProps): JSX.Element {
   const t = useT();
   const showToast = useRemoteStore((s) => s.showToast);
@@ -203,10 +209,14 @@ export function SwipeRail({
   return (
     <div
       ref={rootRef}
-      className={`relative overflow-hidden bg-bg-panel ${dismissing ? 'rail-row-out' : 'rail-row-in'}`}
+      className={`relative overflow-hidden bg-bg-panel ${dismissing ? 'rail-row-out' : 'rail-row-in'}${className ? ` ${className}` : ''}`}
       style={{
-        borderTop: separator ? '1px solid color-mix(in srgb, var(--line) 40%, transparent)' : undefined,
-        borderBottom: separatorBottom && !dismissing ? '1px solid var(--line)' : undefined,
+        ...style,
+        // 分隔线只在需要时**追加**：写成 `borderTop: undefined` 会被 React 当作
+        // 「清空该长属性」，把调用方 style 里传入的整体 border 一并抹掉
+        //（首页赛马金卡就是这样丢描边的）。
+        ...(separator ? { borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)' } : null),
+        ...(separatorBottom && !dismissing ? { borderBottom: '1px solid var(--line)' } : null),
       }}
     >
       {/* 底层动作区：右侧吸附展示的「隐藏」按钮 */}

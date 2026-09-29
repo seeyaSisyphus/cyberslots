@@ -274,6 +274,7 @@ export const zh: MobileTranslations = {
   subagentPromptTruncated: '派发任务内容已截断',
   subagentTask: '子代理任务',
   subagentProcess: '执行过程',
+  subagentUsage: '用量',
   subagentResult: '结果摘要',
   subagentReceipt: '派发回执',
   subagentBrief: '任务',
@@ -389,8 +390,7 @@ export const zh: MobileTranslations = {
     '（本对话含历史图片：预检不做图片转写，切过去时会补上转写描述并占用同一预算 —— 实际保留的工具输出只会比上面这个数少，切完的分割线报的是真值。）',
   // 窗口未知 ⇒ 该档按契约不给（预算分母是窗口）。必须说明原因，别静默消失。
   engineSwitchOverKeepProseNoWindow:
-    '「正文全留（只裁早期工具输出）」这一档本次不可用：目标引擎未上报上下文窗口，而该档要按窗口算切点（不猜值）。可在目标引擎里先跑一回合让它上报窗口，或直接选「仅带最近 N 轮」。',
-  engineSwitchOverRecent: '仅带最近 {n} 轮',
+    '「正文全留（只裁早期工具输出）」这一档本次不可用：目标引擎未上报上下文窗口，而该档要按窗口算切点（不猜值）。可在目标引擎里先跑一回合让它上报窗口，或改选一个已上报窗口的引擎/模型后重试。',
   engineSwitchPrecheckFailed: '预检失败，按全量交接继续',
 
   // Settings Page
@@ -630,14 +630,14 @@ export const zh: MobileTranslations = {
   workspaceNestedFolder: '不能把互相嵌套的目录加入同一工作区',
   workspaceOldDesktop: '桌面端版本较旧，请升级后再创建工作区',
   workspaceSettings: '工作区设置',
-  workspaceFoldersHint: '首个目录是新会话的默认工作目录；目录集合由桌面端或会话页调整。',
+  workspaceFoldersHint: '首个目录是新会话的默认工作目录；多目录协同开发。',
+  workspaceSessionsTitle: '包含对话',
+  workspaceMoreSessions: '以及其他 {n} 个对话',
+  workspaceNoSessions: '暂无对话',
   wsReleaseToSettings: '松手打开设置',
-  workspaceRemoveTitle: '移除工作区',
   workspaceRenameTitle: '重命名工作区',
   workspaceRenameSync: '新名称同步到桌面端侧栏。',
   workspaceRenamed: '工作区已重命名',
-  workspaceRemoveConfirm: '从列表移除该工作区？绑定对话保留各自的目录快照继续工作，之后会按目录归入项目分组。',
-  workspaceRemoved: '工作区已移除',
   workspaceGone: '该工作区已被移除',
   workspaceFolderCount: '{n} 目录',
   filesTab: '文件树',
@@ -719,15 +719,14 @@ export const zh: MobileTranslations = {
   cronSwitchEngineHint: '有历史的对话将分叉为新会话执行，原对话保留，任务绑定自动跟随',
   cronHandoverLabel: '交接策略',
   cronHandoverAuto: '自动',
-  cronHandoverAutoHint: '装得下就全量交接；装不下只带最近 {n} 轮，并在运行台账里记一笔',
+  cronHandoverAutoHint: '装得下就全量交接；装不下改为「正文全留」（保住全部正文与子代理结论，只裁早期工具输出的原文），并在运行台账里记一笔',
   cronHandoverFail: '装不下即失败',
-  cronHandoverRecent: '仅带最近 {n} 轮',
-  cronHandoverTurnsLabel: '轮数（1–{max}）',
   cronHandoverLedgerFull: '全量交接 {turns} 轮 ≈{tokens} tokens',
-  cronHandoverLedgerRecent: '仅带最近 {turns} 轮（省略 {dropped} 轮）',
+  // 历史记录的旧档（mode:'recent' 已下线）—— 台账如实标注，不得冒充别档。
+  cronHandoverLedgerLegacy: '旧档（已下线）：仅带最近 {turns} 轮（省略 {dropped} 轮）',
   // 「正文全留」档与桌面逐字同口径：不能报成「全量」或「最近 N 轮」；也**不写「有裁剪」**
   //（回执里没有「裁了几条」这个数，无条件断言会在一单未裁的交接上撒谎）。
-  cronHandoverLedgerKeepProse: '正文全留 {turns} 轮 ≈{tokens} tokens',
+  cronHandoverLedgerKeepProse: '正文全留 {turns} 轮 ≈{tokens} tokens（工具输出保留 {kept} 条、裁掉 {dropped} 条）',
   // 原生档：不报 token（种子字符数含 base64 图片，换算会夸大数个数量级），改披露件数。
   cronHandoverLedgerNative: '原生交接 {turns} 轮（{tools} 次工具调用、{images} 张图片，{skipped} 张未内联）',
   cronFieldModel: '模型',
@@ -886,6 +885,7 @@ export const zh: MobileTranslations = {
     raceHomeStripAttention: '赛马待处理 · {stage}',
     raceHomeStripInterrupted: '赛马已中断 · {stage}',
     raceHomeStripError: '赛马需要处理',
+    raceHomeStripUndelivered: '赛马未交付（修复轮次已用尽）',
     raceNoticeDismissToast: '赛马提醒已隐藏，有新进展时会自动出现',
     raceHomeStripEnter: '进入赛场',
     raceMenuReviewLast: '查看上一场赛马',
@@ -931,6 +931,7 @@ export const zh: MobileTranslations = {
     raceFireModelEmpty: '暂无可选模型',
     raceDshBuilderOnly: '（仅执行者）',
     agentPreset: '模式',
+    agentPresetFollowNamed: '跟随引擎默认（{name}）',
     agentPresetStandard: '标准模式',
     agentPresetMinimal: '极简模式',
     raceFireRacerC: '启用第三选手',
@@ -1092,6 +1093,7 @@ export const zh: MobileTranslations = {
   cancel: '取消',
   save: '保存',
   close: '关闭',
+  engineSwitchDetail: '交接详情',
   imagePrev: '上一张',
   imageNext: '下一张',
   imageCounter: '{n} / {m}',
@@ -1140,4 +1142,9 @@ export const zh: MobileTranslations = {
   liveTickCollapse: '收起执行动态',
   liveRotate: '横屏观看',
   liveRotateExit: '退出横屏',
+
+  fpDeletedDirty: '此文件已从磁盘删除。未保存修改仅存在于内存中，保存将重建该文件。',
+  fpDeletedClean: '此文件已从磁盘删除。',
+  fpDeletedSave: '保存并重建',
+  fpDeletedDiscard: '放弃并关闭',
 };

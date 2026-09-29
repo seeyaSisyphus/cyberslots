@@ -3,7 +3,7 @@ import { useRef, useState } from 'react';
 import type { RemoteCronTask } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { relative } from './SessionCard';
-import { describeCrons, describeOnce } from './cron/cronFmt';
+import { cronTaskHasNoSchedule, describeCrons, describeOnce } from './cron/cronFmt';
 import { useT, useI18nStore } from '../i18n';
 import { haptics } from '../services/haptics';
 
@@ -44,7 +44,8 @@ export function CronCard({ task }: { task: RemoteCronTask }): JSX.Element {
   };
 
   return (
-    <div className="rounded-xl border border-line bg-bg p-3.5 shadow-sm transition" style={{ opacity: task.enabled ? 1 : 0.6 }}>
+    /* 无触发计划的任务：enabled 启停对它无作用，不做「已停用」式灰化（与列表页口径一致）。 */
+    <div className="rounded-xl border border-line bg-bg p-3.5 shadow-sm transition" style={{ opacity: task.enabled || cronTaskHasNoSchedule(task) ? 1 : 0.6 }}>
       <div className="flex items-baseline gap-2">
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{task.name}</span>
         {task.sessionId && (

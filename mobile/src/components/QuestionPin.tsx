@@ -1,7 +1,7 @@
 /**
  * QuestionPin — 移动端吸顶提问胶囊：
  * 当某条提问气泡完全滚出视口顶边缘后，顶部浮出一颗居中提问胶囊
- * （高通透毛玻璃、单行截断），点击平滑回跳到该提问并闪烁高亮；
+ * （高通透毛玻璃、单行截断），点击胶囊只上报目标 id，滚动定位由 SessionPage 的定位事务统一负责；
  * 下一条提问滚近顶边缘时按 sticky 分组头手感把胶囊向上顶出，越过
  * 顶边缘后接棒换字，两者无缝衔接。
  * 纯只读浮动层 —— 不改消息流布局与数据。
@@ -18,7 +18,7 @@ export interface QuestionPinProps {
   scrollRef: React.RefObject<HTMLDivElement>;
   messages: RemoteMessage[];
   hidden?: boolean;
-  onJump?: (msgId: string) => void;
+  onJump: (msgId: string) => void;
 }
 
 export function QuestionPin({
@@ -110,16 +110,9 @@ export function QuestionPin({
 
   const jump = useCallback((): void => {
     if (!pinned) return;
-    const scroller = scrollRef.current;
-    const node = scroller?.querySelector(`[data-msg-id="${pinned.id}"]`);
-    if (scroller && node instanceof HTMLElement) {
-      haptics.impact('light');
-      onJump?.(pinned.id);
-      scroller.scrollTo({ top: Math.max(0, node.offsetTop - 12), behavior: 'smooth' });
-      node.classList.add('search-flash');
-      window.setTimeout(() => node.classList.remove('search-flash'), 2000);
-    }
-  }, [pinned, scrollRef, onJump]);
+    haptics.impact('light');
+    onJump(pinned.id);
+  }, [pinned, onJump]);
 
   if (!pinned || hidden) return null;
 

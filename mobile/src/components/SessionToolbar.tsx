@@ -141,7 +141,10 @@ export function ContextRing({
   );
 }
 
-/** 模型显示名 —— 同桌面 modelDisplayLabel 的精简版；
+/** 模型显示名 —— 同桌面 modelDisplayLabel 的精简版。
+ *  `labels` = 服务端 `runtime.models.labels`（引擎目录 displayName；claude 为别名
+ *  映射）。目录型引擎（omp/opencode/dsh/codex）的展示名只在引擎目录里、手机端不
+ *  持有目录 —— 不消费这份投影就只能显示原始 slug，用户在目录里改的名字两端不一致。
  *  `opts.short`（输入框触发胶囊等宽度敏感位）：claude 网关映射只显示自定义名，省略「（别名）」。 */
 export function modelDisplayLabel(
   engine: string | undefined,
@@ -151,7 +154,10 @@ export function modelDisplayLabel(
   opts?: { short?: boolean },
 ): string {
   if (!id) return '';
+  // claude 优先：它的 label 要拼「（别名）」后缀，不能直接原样返回。
   if (engine === 'claude') return claudeModelLabel(id, labels?.[id], lang, opts);
+  const named = labels?.[id];
+  if (named) return named;
   if (engine === 'kimi' || engine === 'codex') return id;
   const slash = id.indexOf('/');
   if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
@@ -567,12 +573,12 @@ export function ModelEffortPicker({
   const cleanModels = runtime.models?.available?.filter(Boolean) ?? [];
   const availableModels = cleanModels.includes(currentModel) || !currentModel ? cleanModels : [currentModel, ...cleanModels];
   const labelModel = (id: string): string =>
-    modelDisplayLabel(engine === 'claude' ? engine : undefined, id, runtime.models?.labels, useI18nStore.getState().locale);
+    modelDisplayLabel(engine, id, runtime.models?.labels, useI18nStore.getState().locale);
   const modelName = currentModel ? labelModel(currentModel) : t('langAuto');
   // 触发胶囊（输入框底栏，宽度敏感）：claude 网关映射只显示自定义名，省略「（别名）」；
   // 抽屉内主模型行/列表行保持完整形态。
   const modelNameShort = currentModel
-    ? modelDisplayLabel(engine === 'claude' ? engine : undefined, currentModel, runtime.models?.labels, useI18nStore.getState().locale, { short: true })
+    ? modelDisplayLabel(engine, currentModel, runtime.models?.labels, useI18nStore.getState().locale, { short: true })
     : t('langAuto');
 
   const effortAvailable = runtime.thinking?.available.filter(Boolean) ?? [];

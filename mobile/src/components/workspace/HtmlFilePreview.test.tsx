@@ -144,7 +144,7 @@ describe('FilePreviewView 的 .html 预览入口', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => {
-      root.render(<FilePreviewView sessionId="s-html" path="x/report.html" refreshKey={1} />);
+      root.render(<FilePreviewView sessionId="s-html" path="x/report.html" root="x" refreshKey={1} />);
     });
     // 读盘 promise + 沙箱探测 promise 各冲一轮微任务
     await act(async () => {});
@@ -182,7 +182,7 @@ describe('FilePreviewView 的 .html 预览入口', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => {
-      root.render(<FilePreviewView sessionId="s-html" path="x/report.html" refreshKey={1} />);
+      root.render(<FilePreviewView sessionId="s-html" path="x/report.html" root="x" refreshKey={1} />);
     });
     await act(async () => {});
     await act(async () => {});
@@ -217,7 +217,7 @@ describe('FilePreviewView 的 .html 预览入口', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => {
-      root.render(<FilePreviewView sessionId="s-html" path="x/report.html" refreshKey={1} />);
+      root.render(<FilePreviewView sessionId="s-html" path="x/report.html" root="x" refreshKey={1} />);
     });
     await act(async () => {});
     await act(async () => {});
@@ -252,7 +252,7 @@ describe('FilePreviewView 的 .html 预览入口', () => {
     document.body.appendChild(host);
     const root = createRoot(host);
     await act(async () => {
-      root.render(<FilePreviewView sessionId="s-md" path="x/notes.md" refreshKey={1} />);
+      root.render(<FilePreviewView sessionId="s-md" path="x/notes.md" root="x" refreshKey={1} />);
     });
     await act(async () => {});
 

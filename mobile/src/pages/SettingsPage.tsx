@@ -749,6 +749,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const [catalog, setCatalog] = useState<RemoteEngineSettingsCatalog | null>(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState(false);
+  // 「下一次目录请求是否由重试触发」的一次性意图（ref）+ 非空计数（驱动 effect）：
+  // 不能用 `retry > 0` 恒真 —— 置位后无复位路径，用户点过一次重试后本页每次进入
+  // 「引擎」分类都会绕开桌面聚合缓存，反而让某引擎挂掉的机器反复重付段预算。
+  const catalogRefreshRef = useRef(false);
   const [catalogRetry, setCatalogRetry] = useState(0);
   const [addingFallback, setAddingFallback] = useState(false);
   const commit = (patch: PublicSettingsPatch): void => {
@@ -790,8 +794,12 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
     setCatalogLoading(true);
     setCatalogError(false);
     // 一次响应已含全部引擎 + 档位，切换引擎 chip 不必重拉（目录探测是秒级重操作）。
+    // 重试带 refresh 绕开桌面聚合缓存：段级失败（如某引擎启动失败）时若仍走缓存，
+    // 60s 内重试永远得到同一份缺段目录。**首次不带** —— 首次也带就等于永不命中该缓存。
+    const wantRefresh = catalogRefreshRef.current;
+    catalogRefreshRef.current = false;
     client
-      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', {}, CATALOG_TIMEOUT_MS)
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', wantRefresh ? { refresh: true } : {}, CATALOG_TIMEOUT_MS)
       .then((c) => {
         if (!cancelled) setCatalog(c);
       })
@@ -835,6 +843,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
   const engineEfforts = selectedModel
     ? selectedModel.efforts
     : catalog?.[selectedEngine]?.defaultEfforts ?? [];
+  // dsh 模式清单（仅 dsh 有）。isDefault 项 = 本程序未配时实际生效的那个，
+  // 故「跟随引擎默认」这一档要如实带上它的名字（用户要求看到实际值）。
+  const enginePresets = catalog?.[selectedEngine]?.presets ?? [];
+  const defaultPreset = enginePresets.find((p) => p.isDefault) ?? enginePresets[0];
 
   return (
     <div className="mx-auto flex h-full w-full max-w-md flex-col text-ink">
@@ -1186,7 +1198,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                   <span className="text-[12.5px] text-ink-faint">{t('engineCatalogFailed')}</span>
                   <button
                     type="button"
-                    onClick={() => setCatalogRetry((n) => n + 1)}
+                    onClick={() => {
+                      catalogRefreshRef.current = true;
+                      setCatalogRetry((n) => n + 1);
+                    }}
                     className="shrink-0 rounded-lg px-2.5 py-1 text-[12px] font-medium text-accent transition active:scale-95"
                     style={{ background: 'var(--bg-active)' }}
                   >
@@ -1195,15 +1210,23 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                 </div>
               ) : (
                 <>
-                  {catalogError && (
+                  {(catalogError || !catalog?.[selectedEngine]) && (
+                    /* 两种情形共用同一通知位：
+                       - catalogError：本次刷新失败，下面展示的是上次结果；
+                       - 本引擎段缺失：桌面按「段不可得 → 不下发该键」的载荷契约投影，
+                         说明这一段的目录这次没拿到（该引擎在途/被预算放弃）。
+                       后者此前会表现为「模型下拉静默变空」，看似有效但错误 —— 必须可见。 */
                     <div
                       className="mb-1 flex items-center justify-between gap-3 rounded-xl px-3.5 py-2 text-[11.5px] text-ink-faint"
                       style={{ background: 'var(--bg-panel)' }}
                     >
-                      <span>{t('engineCatalogStale')}</span>
+                      <span>{t(catalogError ? 'engineCatalogStale' : 'engineCatalogFailed')}</span>
                       <button
                         type="button"
-                        onClick={() => setCatalogRetry((n) => n + 1)}
+                        onClick={() => {
+                          catalogRefreshRef.current = true;
+                          setCatalogRetry((n) => n + 1);
+                        }}
                         className="shrink-0 font-medium text-accent transition active:scale-95"
                       >
                         {t('retry')}
@@ -1252,6 +1275,34 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         className="max-w-[140px]"
                       />
                     </SettingRow>
+                    {/* dsh 专属：默认模式（agent preset）。仅 dsh 渲染 —— 其余引擎无此概念。
+                        「跟随引擎默认」档的文案带上实际会用的那个（isDefault），
+                        否则用户看不出未配置时到底跑哪种模式。 */}
+                    {selectedEngine === 'dsh' && enginePresets.length > 0 && (
+                      <SettingRow label={t('agentPreset')}>
+                        <MobileSelect
+                          title={t('agentPreset')}
+                          value={engineDef.agentPreset ?? ''}
+                          options={[
+                            {
+                              value: '',
+                              label: defaultPreset
+                                ? t('agentPresetFollowNamed', { name: defaultPreset.label ?? defaultPreset.id })
+                                : t('engineDefaultFollow'),
+                            },
+                            ...enginePresets.map((p) => ({ value: p.id, label: p.label ?? p.id })),
+                          ]}
+                          onChange={(agentPreset) => {
+                            // 空串 = 显式清空（回落 dsh 侧 roster 默认）：与服务端
+                            // mergeEngineDefaultsPatch 的「空串删除字段」语义一致，
+                            // 不可写 undefined（JSON 丢键 → 服务端当「未提供」保留旧值）。
+                            commit({ engineDefaults: { [selectedEngine]: { agentPreset } } });
+                          }}
+                          placeholder={t('engineDefaultFollow')}
+                          className="max-w-[200px]"
+                        />
+                      </SettingRow>
+                    )}
                   </SettingGroup>
                 </>
               )}

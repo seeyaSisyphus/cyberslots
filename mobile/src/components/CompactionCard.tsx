@@ -31,12 +31,14 @@ export const CompactionCard = memo(function CompactionCard({
   if (inProgress) {
     return (
       <div
-        className={`flex items-center gap-2 rounded-xl border border-[color-mix(in_srgb,var(--line)_35%,transparent)] bg-bg-panel/60 px-3 py-2 my-2 text-[12px] w-full select-none ${className}`}
+        className={`flex w-full items-center justify-between gap-2 rounded-2xl border border-accent/25 bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none shadow-[0_2px_12px_rgba(212,168,83,0.06)] ${className}`}
       >
-        <BrandSpinner size={13} color="var(--accent)" />
-        <span className="activity-text font-medium leading-none" data-text={t('compacting')}>
-          {t('compacting')}
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <BrandSpinner size={13} color="var(--accent)" />
+          <span className="activity-text font-medium leading-none" data-text={t('compacting')}>
+            {t('compacting')}
+          </span>
+        </div>
       </div>
     );
   }
@@ -66,7 +68,7 @@ export const CompactionCard = memo(function CompactionCard({
 
       {/* 次行：占用变化细节（前后对比），纯文本无嵌套小方盒，pl-[21px] 与首行文字贯通 */}
       {hasMetrics ? (
-        <div className="flex items-baseline gap-1.5 font-mono tabular-nums text-[11.5px] text-ink-faint pl-[21px]">
+        <div className="flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 font-mono tabular-nums text-[11.5px] text-ink-faint pl-[21px]">
           <span>{parsed.beforeTokens}</span>
           {parsed.beforePct && <span className="text-[10px] text-ink-faint/80 font-sans">({parsed.beforePct})</span>}
           <span className="text-ink-faint/60">→</span>

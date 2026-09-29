@@ -19,12 +19,38 @@ export const PASSTHROUGH_MIME = /^image\/(gif|webp)$/;
 
 export type SetImages = (update: LocalImage[] | ((prev: LocalImage[]) => LocalImage[])) => void;
 
-/** 发送类 RPC（session.send / session.enqueue）超时随附件体积缩放：保守按有效上行
- *  1Mbps（1MB base64 ≈ 8s）估算传输，基线覆盖桌面处理与回程，上限对齐服务端
- *  nonce 去重 TTL（120s）——固定 15s 会让多图消息在慢上行下确定性超时。 */
-export function sendTimeoutMs(attachments: { dataBase64: string }[] | undefined, baseMs = 15_000): number {
-  const bytes = attachments?.reduce((n, a) => n + a.dataBase64.length, 0) ?? 0;
-  return Math.min(120_000, baseMs + Math.ceil(bytes / 1_000_000) * 8_000);
+/** 发送类 RPC（session.send / session.goalSet / session.enqueue）超时随**载荷体积**缩放：
+ *  保守按有效上行 1Mbps（1MB ≈ 8s）估算传输，基线覆盖桌面处理与回程，上限对齐服务端
+ *  nonce 去重 TTL（120s）——固定 15s 会让多图消息在慢上行下确定性超时。
+ *
+ *  **文本必须一起算**（2026-09-28 补）：发送类文本已无产品级字数上限，一条 100 万字符
+ *  的中文正文 ≈3MB UTF-8（按 3 字节/码元保守估），在 1Mbps 上需 ≈24s > 15s 基线 ——
+ *  只按附件缩放会让「放开限制」在慢链路上退化成**确定性超时**：气泡被撤 → 本机队列
+ *  兜底 → 对账补发时又整帧重传一遍，无限循环。文本与附件同口径计入体积即可根治。
+ *  单帧硬上限由 relay ⇄ host 的 32MiB 守着（见 rpcHandler 的 MAX_SEND_TEXT_CHARS），
+ *  故这里的 120s 顶只兜住极端体量，正常长文一轮即达。
+ *
+ *  **已知残留带（次要，未修）**：上行耗时本身 >120s 的文本（≈437 万字符中文，
+ *  链路更差时阈值同比下降）撞顶后仍会确定性超时 → 进本机队列补发；而补发周期
+ *  （退避 ≤120s + 重传 >105s）会越过服务端 nonce 去重 TTL（`SEND_DEDUPE_TTL_MS`
+ *  = 120s），且同链路下 `getMessages` 对账（固定 30s）也超时 → 对账恒失败 →
+ *  「仍按原 nonce 补发」每轮执行 → 每 3~5 分钟重复落账一条。该带在放开字数上限
+ *  之前不可达。止损靠用户手动删队列项；若要收口，在 `SessionPage` 的补发分支对
+ *  「文本估算撞顶且对账从未成功」的项不 sendHead、留待对账成功。 */
+export function sendTimeoutMs(
+  attachments: { dataBase64: string }[] | undefined,
+  baseMs = 15_000,
+  text?: string,
+): number {
+  // 附件沿用既有步进口径（1MB ≈ 8s，整档上取），**不改动既有语义**。
+  const attBytes = attachments?.reduce((n, a) => n + a.dataBase64.length, 0) ?? 0;
+  const attTerm = Math.ceil(attBytes / 1_000_000) * 8_000;
+  // 文本按 1Mbps 线性计入（≈125KB/s）：短消息取整为 0，**不额外加时**（保住
+  // 「响应丢失时快速降级本机队列」的既有意图）；长文则按真实体量线性增长。
+  // UTF-8 最坏按 3 字节/码元估（BMP 中文；代理对/转义只会更多，宁可多等不误判超时）。
+  const textBytes = text ? text.length * 3 : 0;
+  const textTerm = Math.floor(textBytes / 125_000) * 1_000;
+  return Math.min(120_000, baseMs + attTerm + textTerm);
 }
 
 /**

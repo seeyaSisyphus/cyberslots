@@ -8,6 +8,8 @@ import { useThemeStore, setStatusBarThemeColor, statusBarColorFor } from './them
 import { useT } from './i18n';
 import { useEnterLeave } from './hooks/useEnterLeave';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
+import { BOOT_MARKS } from '@shared/bootTrace';
+import { mark } from './log/bootTrace';
 import { BrandHero } from './components/BrandHero';
 import { ConnIndicator } from './components/ConnIndicator';
 import HomePage from './pages/HomePage';
@@ -99,6 +101,7 @@ export default function App(): JSX.Element {
   }, [settings?.mobileTheme, syncThemeFromDesktop]);
 
   useEffect(() => {
+    mark(BOOT_MARKS.mount);
     init();
     const onHash = (): void => setRoute(parseHash());
     window.addEventListener('hashchange', onHash);

@@ -10,11 +10,11 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { ArchiveRestore, ArrowUp, ArrowUpRight, CalendarClock, ChevronRight, ClipboardList, FileDown, Flame, GitBranch, GitFork, GitMerge, GripVertical, Hand, Image as ImageIcon, Lock, LockOpen, Maximize2, Mic, MonitorSmartphone, Paperclip, Pencil, Pin, PinOff, RefreshCw, ShieldCheck, Square, Target, Trash2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
-import type { ForkChatResult, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
-import { RpcError } from '../rpc/client';
-import { client, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
+import type { ForkChatResult, RemoteEngineSettingsCatalog, RemoteEngineSwitchHandover, RemoteEngineSwitchPlan, RemoteMessage, RemoteQueuedItem, RemoteSelectionRef, RemoteSessionChangeEntry, RemoteUndoPreview, RemoteUndoResult, RemoteUserAttachment, SafeSessionMeta, SessionForkResult, SessionLocateResult, SessionRuntimeView, SidechatOpenResult, WorktreeMergePrecheckRpcResult } from '../rpc/protocol';
+import { PROBE_ALIVE_TIMEOUT_MS, RpcError } from '../rpc/client';
+import { OLDER_PAGE_MAX_WITH_ANCHOR, adaptivePageLimit, client, fetchOlderPage, fetchOlderRange, learnPageBytes, loadRuntime, loadTailWindow, useRemoteStore, type DraftFileRef, type QueuedMessage } from '../store/remoteStore';
 import { composeWithFileChips, extractFileChips, FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
-import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, ENGINE_LABELS } from '@shared/types';
+import { ENGINE_LABELS, PLAN_MODE_SUPPORT } from '@shared/types';
 import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
@@ -29,6 +29,7 @@ import { Ic, useTurnTexts } from '../components/TurnParts';
 import { BackToBottom } from '../components/BackToBottom';
 import { QuestionPin } from '../components/QuestionPin';
 import { RenderItemNode, buildRenderItems, type StreamRenderContext } from '../components/StreamItems';
+import { SessionIdContext } from '../components/sessionScope';
 import { ApprovalCard } from '../components/ApprovalCard';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import CronSheet from '../components/CronSheet';
@@ -39,6 +40,7 @@ import { EngineIcon } from '../components/EngineIcon';
 import { WorkspaceSheet } from '../components/WorkspaceSheet';
 import { WorkspaceFilesSheet } from '../components/workspace/WorkspaceFilesSheet';
 import { haptics } from '../services/haptics';
+import { isJumpLockActive, setJumpLockActive } from '../services/jumpLockSignal';
 import { addImageFiles, cacheUserImages, getCachedUserImages, MAX_IMAGES, sendTimeoutMs, triggerImagePicker } from '../services/images';
 import { SlashSheet } from '../components/SlashSheet';
 import { UndoSheet } from '../components/UndoSheet';
@@ -52,10 +54,12 @@ import MobileRaceStatusPill from '../components/RaceStatusPill';
 import { activeMobileRace } from '../components/RaceStatusPill';
 import GoalStatusPill from '../components/GoalStatusPill';
 import { ChangesStatusPill } from '../components/ChangesStatusPill';
+import { ShadowGitPill } from '../components/ShadowGitPill';
 import PlanWidget from '../components/PlanWidget';
 import CronRail, { useCronRailView } from '../components/CronRail';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
+import { shadowRefusalSignature } from '@shared/shadowGitNotice';
 import { RaceHorse } from '../components/RaceHorse';
 import RaceFireSheet from '../components/RaceFireSheet';
 import { lazy, Suspense } from 'react';
@@ -68,9 +72,9 @@ import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useLinger } from '../hooks/useLinger';
-import { useT, useI18nStore } from '../i18n';
+import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
 import { copyText } from '../services/clipboard';
-import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
+import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
 const REFETCH_DELAYS = [300, 1200, 4000];
 /** 输入框文件魔法贴软上限（对齐桌面 RPC MAX_FILE_ATTACHMENTS）。 */
@@ -83,11 +87,19 @@ const LIVE_PILL_LINGER_MS = 30_000;
 type CaretHint = { start: number; end: number };
 
 /** 渐进式消息加载：首屏只取尾部一小窗，确认「最后一轮问答」完整后立即渲染；
- *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。 */
+ *  更早历史由后台静默分页前插；用户滚到顶时同一条加载管线给出可见反馈。
+ *  **口径：首屏小窗刻意不参与「按体量自适应」**（loadTailWindow 的 adaptive 默认关），
+ *  首屏是用户唯一在等的窗口，求快；实测本机 341 个真实会话最坏「尾部 80 条窗口」
+ *  ≈ 3.09MiB 估算（< 4MiB 目标，零个会话超目标），这个量级不必再拆页。 */
 const FIRST_PAINT_TAIL = 80;
 /** 尾窗里找不到 user 消息（最后一轮被截断）时，向前补页直到把提问补出来
  *  （或已经补到最早一条）。已结束/静止回合的首屏必须落在完整回合上，宁可
- *  loading 多等一会，也不能先把半截正文上屏、随后工具调用前插造成内容突变。 */
+ *  loading 多等一会，也不能先把半截正文上屏、随后工具调用前插造成内容突变。
+ *  **同样不参与自适应**（与首屏 80 条同口径：首屏窗口求快，每页都多一次 RTT 的代价
+ *  直接落在 loading 上）。取舍与实测风险：这些补页窗口紧贴尾部，实测最坏「尾部附近
+ *  120 条窗口」≈ 11.7MiB 估算、连补 3 页（FIRST_PAINT_BACKFILL_MAX）≈ 23.6MiB，
+ *  只出现在极密的尾部会话上；真要收口就在此处改用 adaptivePageLimit（一行），
+ *  代价是补页次数变多、首屏更慢。 */
 const FIRST_PAINT_BACKFILL_CHUNK = 120;
 /** 进行中回合的首屏向前补页上限：流式落盘会让 total 不断变化，不能无限等；
  *  已结束/静止回合不设上限，必须补到本回合 user 才允许结束 loading。 */
@@ -109,7 +121,9 @@ const FULL_LOAD_RTT_THRESHOLD_MS = 200;
 /** 单次 getMessages 最多 500 条（服务端 clamp）；整段加载按此分页，全部到齐才上屏。 */
 const FULL_LOAD_PAGE = 500;
 const TIMEOUT_FALLBACK_MATCH_AFTER_MS = 120_000;
-/** 历史前插分页大小。 */
+/** 历史前插分页大小（自适应上限：本会话实测体量超目标时按比例缩小，地板按**单条体量**
+ *  推导、可低到 1 条；账本为空（冷启动首访）时首拉按 COLD_START_PAGE_LIMIT 保守起步 ——
+ *  一条不少，只是多几次往返）。 */
 const OLDER_CHUNK = 500;
 /** 只有贴到这个像素内才隐藏「回到底部」按钮；80px 阈值只用于自动跟随判定。 */
 const BOTTOM_EDGE_PX = 12;
@@ -121,8 +135,78 @@ const VIEW_ANCHOR_MAX = 4;
 const VIEW_ANCHOR_QUIET_MS = 160;
 /** 运动中只修这个像素以上的位移（小位移里可能混着 compositor 尚未上报的用户位移）。 */
 const VIEW_ANCHOR_MOVING_MIN_PX = 24;
+
+// ── 定位事务（jump lock）常量：点击吸顶提问胶囊 / searchHighlight 自动定位共用 ──
+/** 顶部留白（与 QuestionPin 旧口径的 12px 一致）。 */
+const JUMP_TOP_PAD = 12;
+/** 落位容差（验收口径 12±8px）。 */
+const JUMP_TOLERANCE_PX = 8;
+/** 连续在容差内多少帧判定「落定」。 */
+const JUMP_STABLE_FRAMES = 3;
+/** 飞行硬上限：到点强制一次瞬时校正（系统级打断平滑动画的确定性收口）。 */
+const JUMP_FLIGHT_MS = 900;
+/** 落定后的抗漂移 hold：期间内容变化只瞬时对齐、不再起新动画。 */
+const JUMP_HOLD_MS = 1500;
+/** 重定向上限：内容连续变化时重新起动画的预算，防抖动循环。 */
+const JUMP_MAX_RETARGETS = 6;
+/** 内容坐标漂移多少像素才算「目标被内容高度变化挪动」→ 重新定向。 */
+const JUMP_DRIFT_MIN_PX = 4;
+/** 短距（<该值）直接瞬移而不起平滑动画。 */
+const JUMP_INSTANT_PX = 48;
+/** 动画停住多少帧（≈100ms）仍偏离容差 → 判定动画被腰斩并重新定向。 */
+const JUMP_STALL_FRAMES = 6;
+/** 目标节点持续缺失多久后补一次 loadOlder 续命（与 searchHighlight 重试同量级）。 */
+const JUMP_MISSING_LOAD_OLDER_MS = 300;
+/** search-flash 闪烁时长（观感与旧实现一致）。 */
+const JUMP_HIGHLIGHT_MS = 2000;
+
+/** 定位事务状态：begin 后由看门狗推进 flight → settle → hold → release。 */
+type JumpAlign = 'start' | 'center';
+type JumpPhase = 'idle' | 'flight' | 'settle' | 'hold';
+interface JumpLock {
+  active: boolean;
+  messageId: string;
+  align: JumpAlign;
+  /** 当前动画瞄准的目标内容坐标（itemTopInContent 口径，**禁用 offsetTop**）。 */
+  aimTop: number | null;
+  /** 目标节点高度（center 对齐用）。 */
+  aimHeight: number;
+  startedAt: number;
+  phase: JumpPhase;
+  retargets: number;
+  stableFrames: number;
+  stallFrames: number;
+  lastTop: number;
+  /** 目标节点首次缺失的时刻（约 300ms 仍缺失 → 一次有界 loadOlder 续命）。 */
+  missingSince: number;
+  askedOlder: boolean;
+  /** 当前挂着高亮的节点（同一节点不重挂；换目标/释放前先摘干净，见 flashJumpNode）。 */
+  flashNode: HTMLElement | null;
+}
+
+/** 事务释放原因：决定收尾时是否落盘落点、是否保留离底态。 */
+type JumpReason =
+  /** 事务自然结束（已落位）：保持离底 + 把最终落点写进 scrollCache。 */
+  | 'done'
+  /** 用户真实手势（pointerdown/touchmove/wheel）：滚动权交还用户，不碰贴底标志。 */
+  | 'user-intent'
+  /** 用户点「回到底部」：交给 scrollToBottom 的贴底语义，不写离底落点。 */
+  | 'scroll-bottom'
+  /** 切会话：位置缓存属于旧会话，只归零不落盘。 */
+  | 'session-switch'
+  /** 组件卸载 / 切后台：收尾不触发渲染副作用。 */
+  | 'unmount'
+  | 'hidden'
+  /** 新一次定位打断旧事务。 */
+  | 'restart';
 const AUTO_LOAD_NEXT_DELAY_MS = 260;
 const AUTO_LOAD_ERROR_DELAY_MS = 900;
+
+/** 首屏韧性补拉的节拍：2.5s 快档打满 N 次后转慢档继续补（**不停手**），
+ *  入口见「消息韧性」effect。 */
+const FIRST_PAINT_RETRY_FAST_MS = 2_500;
+const FIRST_PAINT_RETRY_FAST_TRIES = 12;
+const FIRST_PAINT_RETRY_SLOW_MS = 15_000;
 
 /** 本机队列自动重派：5s tick 扫描队首；失败按 5s→10s→…→120s 指数退避，
  *  慢链路下不再卡死也不再死循环刷屏。 */
@@ -146,6 +230,35 @@ function groupDigits(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
+/** 「正文全留」档的取舍文案（预检 keepProseFit 的**唯一**消费点，与桌面同键同口径）。
+ *  返回 '' = 该档不可用（窗口未知没有预算分母，主进程不给 keepProseFit）或预检缺席。
+ *  句子按**真实取舍**拼：一条不裁 / 裁了几条 / 正文自身超窗 / 尾部截断 / 子代理保底
+ *  —— 不含图片转写时，框里说保留多少条、主进程切完就是多少条（同一个
+ *  serializeHistoryFitted）；含图会话（historyImagesBridged）另有转写描述占用同一预算，
+ *  故上面的条数是**上界**，此时多拼一句披露（切后分割线报真值）。 */
+function keepProseFitDetail(
+  t: (key: MobileMsgKey, params?: Record<string, string | number>) => string,
+  plan: RemoteEngineSwitchPlan | null,
+): string {
+  const fit = plan?.keepProseFit;
+  if (!plan || !fit) return '';
+  const turns = Math.max(0, plan.turns - fit.droppedTurns);
+  const pct = plan.window ? `${Math.round((fit.seedChars / plan.window) * 100)}%` : '—';
+  return [
+    fit.droppedToolOutputs > 0
+      ? t('engineSwitchOverKeepProseDesc', { turns, dropped: fit.droppedToolOutputs })
+      : t('engineSwitchOverKeepProseDescAll', { turns }),
+    fit.keptSubagentOutputs > 0 ? t('engineSwitchOverKeepProseSub', { sub: fit.keptSubagentOutputs }) : '',
+    fit.droppedTurns > 0 ? t('engineSwitchOverKeepProseOverflow', { dropped: fit.droppedTurns }) : '',
+    fit.truncated ? t('engineSwitchOverKeepProseTruncated') : '',
+    t('engineSwitchOverKeepProseTokens', { tokens: groupDigits(fit.seedChars), pct }),
+    // 含图会话：上面的保留条数只是上界（预检不跑转写，fork 会跑并占用同一预算）。
+    fit.historyImagesBridged ? t('engineSwitchOverKeepProseUpperBound') : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 /** 持久化水合竞态兜底：数组字段若被旧版本 localStorage 覆盖为对象/缺失，
  *  选择器必须返回稳定引用，否则 useSyncExternalStore 会无限重渲染。 */
 const EMPTY_ARR: never[] = [];
@@ -160,6 +273,10 @@ interface ScrollSnapshot {
 }
 const scrollCache = new Map<string, ScrollSnapshot>();
 function saveScrollPos(id: string, el: HTMLElement, atBottom: boolean): void {
+  // 定位事务进行中（视口处于「飞往落点」的中间态）不落盘离底位置：此时 ratio 是半程值，
+  // 切会话往返还回半程 —— 由事务统一闸掉，释放时再补一次最终落点（见 cancelJump）。
+  // 标志与读取方（消息流子组件）共用 services/jumpLockSignal，见该模块注释。
+  if (isJumpLockActive() && !atBottom) return;
   const maxScroll = el.scrollHeight - el.clientHeight;
   const ratio = maxScroll > 0 ? el.scrollTop / maxScroll : 1;
   scrollCache.delete(id); // 重新插入以刷新 insertion order（LRU）
@@ -379,6 +496,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   /** busy 路径 session.enqueue 的 RPC 在途锁：防快速连点产生重复排队项。 */
   const [enqueuing, setEnqueuing] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
+  // dsh 模式清单（切引擎菜单把 dsh 展开为模式子项时用；懒拉，见下方 effect）。
+  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; isDefault?: true }>>([]);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
   const [showWs, setShowWs] = useState(false);
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
@@ -401,7 +520,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *  「取消 / 仅带最近 N 轮」里显式选。
    *  载荷与开关**分开**存：ConfirmDialog 离场期（open=false 后仍挂载约 160ms）
    *  要用同一份载荷渲染，边关边把数字清成占位符会看见文案跳变。 */
-  const [engineSwitchOver, setEngineSwitchOver] = useState<{ engineId: string; plan: RemoteEngineSwitchPlan } | null>(null);
+  const [engineSwitchOver, setEngineSwitchOver] = useState<{ engineId: string; plan: RemoteEngineSwitchPlan; agentPreset?: string } | null>(null);
   const [engineSwitchOverOpen, setEngineSwitchOverOpen] = useState(false);
   const [showMore, setShowMore] = useState(false);
   // 归档只读页：还原/删除管理动作（删除走 ConfirmDialog 二次确认）。
@@ -818,6 +937,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useBackIntercept(showTerm, () => setShowTerm(false), { modal: 'terminal' });
   useBackIntercept(showLive, () => setShowLive(false), { modal: 'live-screen' });
   useBackIntercept(showEnginePicker, () => setShowEnginePicker(false), { modal: 'engine-picker' });
+  // 引擎菜单打开时懒拉 dsh 模式清单（用于把 dsh 展开为模式子项）。只在需要时拉
+  // 一次：目录 RPC 冷启动可达数十秒，不该在进会话时就付这个成本。
+  useEffect(() => {
+    if (!showEnginePicker || dshPresets.length > 0) return;
+    void client
+      .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 60_000)
+      .then((cat) => {
+        const list = cat?.dsh?.presets ?? [];
+        if (Array.isArray(list) && list.length) setDshPresets(list);
+      })
+      .catch(() => undefined);
+  }, [showEnginePicker, dshPresets.length]);
   useBackIntercept(showRename, () => setShowRename(false), { modal: 'rename' });
   useBackIntercept(showFiles, () => setShowFiles(false), { modal: 'workspace-files' });
   useBackIntercept(showWs, () => setShowWs(false), { modal: 'workspace' });
@@ -881,11 +1012,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     void client
       .call('session.setPlanMode', { sessionId, active: false }, 60_000)
       .then(() => {
-        showToast(t('planModeToastOff'));
+        showToast(translate('planModeToastOff'));
         return client.call('session.send', { sessionId, text: isZh ? '按此计划实施' : 'Please implement this plan' }, 60_000);
       })
-      .catch(() => showToast(t('failed')));
-  }, [sessionId, sessionApprovals, openApprovalFor, isZh, t, showToast]);
+      .catch(() => showToast(translate('failed')));
+    // 用模块级 translate 而非 useT() 的 t（理由同 handleCopyQuestion：t 身份每渲染
+    // 都变，会把下游 streamCtx 打穿）。**isZh 必须留在 deps** —— 它决定发送文案语种。
+  }, [sessionId, sessionApprovals, openApprovalFor, isZh, showToast]);
   /** 队列明细展开态：默认全量展开（不截断），header 点击整体折叠/展开。 */
   const [queueExpanded, setQueueExpanded] = useState(true);
   /** 正在请求引导的队列项（行内 spinner/禁用操作，桌面 QueuePanel 同口径）。 */
@@ -1198,6 +1331,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const lastScrollHeightRef = useRef<number | null>(null);
   const nearSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nearSettleTopRef = useRef<number | null>(null);
+  // 近底落定窗口调度时的内容高度：开火前若内容收缩过，说明这次「停在底缘」是
+  // 高度回缩把 scrollTop 顶过 maxScroll、被浏览器钳到底造成的伪到底，不得复挂。
+  const nearSettleHeightRef = useRef<number | null>(null);
   const downwardAccumRef = useRef(0);
   // 向上打断（手指下滑 / 滚轮上滚）：userInterrupt 为粘性信号（手势结束/
   // touchcancel 后仍有效），upwardGesture 为「本手势进行中」信号。
@@ -1209,6 +1345,36 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 恢复一次性标记：等本会话首批消息渲染后再应用缓存位置（手机消息是异步拉的，
   // 不能像桌面那样挂载即恢复——那时列表还是空的）。
   const restoredRef = useRef(false);
+  // ── 定位事务（jump lock）──
+  // 一切程序化定位（吸顶提问胶囊 / searchHighlight）唯一入口：事务独占滚动容器写入权，
+  // 期间 onListScroll / RO 贴底分支 / 前插补偿 / 各窗口提交钉底一律让位（只加前置早退，
+  // 不改既有数学）。任何 scrollTop 写入都会腰斩在途平滑滚动 —— 这正是「只滑一半」根因。
+  const jumpLockRef = useRef<JumpLock>({
+    active: false,
+    messageId: '',
+    align: 'start',
+    aimTop: null,
+    aimHeight: 0,
+    startedAt: 0,
+    phase: 'idle',
+    retargets: 0,
+    stableFrames: 0,
+    stallFrames: 0,
+    lastTop: Number.NaN,
+    missingSince: 0,
+    askedOlder: false,
+    flashNode: null,
+  });
+  /** 事务看门狗句柄（rAF 与 setTimeout 二选一，无 rAF 环境退化为 16ms 定时器）。 */
+  const jumpRafRef = useRef(0);
+  const jumpLoopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** hold 结束定时器。 */
+  const jumpHoldTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** search-flash 摘除定时器：**按节点记账**。单句柄会在换目标时顶掉旧节点的摘除，
+   *  使旧 class 永久残留（见 flashJumpNode）。 */
+  const jumpFlashTimersRef = useRef(new Map<HTMLElement, ReturnType<typeof setTimeout>>());
+  /** 释放句柄：供滚动/触摸/会话切换/卸载等既有监听统一收尾（定义见 beginJump 所在区块）。 */
+  const cancelJumpRef = useRef<(reason: JumpReason) => void>(() => undefined);
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
   const runtime = runtimeBySession[sessionId];
@@ -1246,6 +1412,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 中途替换能力（codex）：busy 时 goal 提交跳过 FIFO 直发 session.goalSet 替换
   // 原 goal 继续任务（桌面 Composer 同语义）；不支持的引擎 busy 提交仍排队。
   const goalLiveEdit = runtime?.capabilities?.goalLiveEdit ?? session?.engine === 'codex';
+  // Plan 轴门控（与桌面 Composer 的 planSupported 同源同表）：dsh 恒 false ——
+  // 本程序未接其 plan 通道（standard 的 plan-mode 走 exit_plan_mode 工具 +
+  // user-questions 审批，与 planMode 这一独立开关不是同一机制）。缺这道门时
+  // 手机端会渲染一个永远无效的开关（点了走完 60s 往返只弹「不支持」toast）。
+  const planCapable = session ? PLAN_MODE_SUPPORT[session.engine as keyof typeof PLAN_MODE_SUPPORT] !== false : false;
   useEffect(() => setGoalMode(false), [sessionId]);
   useEffect(() => {
     if (!goalMode) setShowGoalTip(false);
@@ -1320,6 +1491,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const changesDismissed = useRemoteStore((s) => s.changesDismissed[sessionId]);
   // 关闭后清单真更新（增删文件/行数变化）时签名变化 → 行条自动重新出现。
   const showChangesPill = resolveVisibleChanges(changes, changesDismissed) !== null && !effectiveArchivedView;
+  // ── 影子 git 判拒（工作区级能力状态：本工作区改动无法回退）──
+  // 与桌面 ShadowGitRail 同源同语义（runtime.shadowRefusal ← 桌面事件 + 冷启动
+  // 回落主进程记忆）；判拒不落消息流，故这里只看 runtime 快照。
+  const shadowRefusalDismissed = useRemoteStore((s) => s.shadowRefusalDismissed[sessionId]);
+  const shadowRefusal =
+    runtime?.shadowRefusal && shadowRefusalSignature(runtime.shadowRefusal) !== shadowRefusalDismissed
+      ? runtime.shadowRefusal
+      : null;
+  const showShadowRefusalPill = !!shadowRefusal && !effectiveArchivedView;
   // ── 会话待办清单（Plan/TodoList，桌面 PlanWidget 同构）──
   const planDismissed = useRemoteStore((s) => s.planDismissed[sessionId]);
   const sessionRunning = session?.status === 'running' || session?.status === 'awaiting';
@@ -1530,19 +1710,31 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     let failed = false;
     try {
       // 有内部缺口（一轮新增超过尾部刷新窗）先回填缺口；否则向窗口上方翻页。
+      // 本页大小按本会话自适应：超大体量会话每页更小，翻到底的内容一条不少。
+      // 页长上限按「有锚点」压：锚点那条要与页数据同请求取回，占一个位置（见
+      // OLDER_PAGE_MAX_WITH_ANCHOR）。
+      const chunk = Math.min(adaptivePageLimit(sessionId, OLDER_CHUNK), OLDER_PAGE_MAX_WITH_ANCHOR);
       const gap = snap.gap;
-      const fetchStart = gap ? Math.max(gap.start, gap.end - OLDER_CHUNK) : Math.max(0, snap.start - OLDER_CHUNK);
+      const fetchStart = gap ? Math.max(gap.start, gap.end - chunk) : Math.max(0, snap.start - chunk);
       const limit = gap ? gap.end - fetchStart : snap.start - fetchStart;
-      const r = await client.call<{ total: number; items: RemoteMessage[] }>(
-        'session.getMessages',
-        { sessionId, offset: fetchStart, limit },
-        30_000,
-      );
+      // 锚点 = 紧随本页之后那条已知消息（无缺口=窗口首条；有缺口=缺口之后那段的首条）：
+      // 校验本批没被前插顶偏 —— 活跃回合里 messageFold 会把迟到正文 splice 到未应答
+      // 提问卡之前，更早的下标整体右移而 total 同时变大，「只看 total」拦不住
+      //（见 fetchOlderPage）。下标口径集中在 olderPageAnchorId 里，别在这里手算。
+      const anchorId = olderPageAnchorId(snap);
+      const page = await fetchOlderPage(sessionId, fetchStart, limit, anchorId, snap.total);
       if (opGen !== sessionGenRef.current) return;
-      if (r.items.length === 0 || r.total !== snap.total) {
-        failed = true; // 总数变了（流式新增 / undo）：等尾部刷新收口后再继续前插
+      if (!page) {
+        // 短页 / 锚点对不上（被前插顶偏）/ 无锚点时的 total 不符：丢弃本批，finally
+        // 会按最新窗口重新调度。注意这**不是**「total 一变就失败」—— 纯尾部追加
+        // （total 变大但锚点吻合）照常接受；旧判据把追加也算失败，而活跃回合里 total
+        // 每条消息都变，于是每 900ms（AUTO_LOAD_ERROR_DELAY_MS）白重试一次（实测
+        // getMessages 相邻间隔 47% 精确落在 900ms、且 100% 位于活跃回合窗口内）。
+        failed = true;
         return;
       }
+      // 按实际返回条数记账（缺口被服务端收窄时，请求数不等于本页真实密度）。
+      learnPageBytes(sessionId, page.items.length, page.items);
       const before = windowRef.current;
       if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) {
         // 尾部刷新（turnEnded / invalidate）在取数期间先落地：丢弃本批旧数据，
@@ -1559,18 +1751,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         capturePrependAnchor(gap ? gapAnchorKeyRef.current : null, !!gap);
         // 是否钉底必须同时满足：跟随意图 + 提交前真实贴底。只信
         // stickToBottomRef 一个标志，就是「用户已滑上去仍被拉回底部」的根因。
+        // 定位事务期间强制不钉底：目标常在历史深处，钉底会把落点直接抹掉。
         const el = listRef.current;
         windowCommitPinRef.current =
+          !jumpLockRef.current.active &&
           !!el &&
           stickToBottomRef.current &&
           !userInterruptRef.current &&
           !upwardGestureRef.current &&
           isNearBottom(el);
         return gap
-          ? mergeGapWindow(cur, fetchStart, r.items, r.total)
-          : mergeOlderWindow(cur, fetchStart, r.items, r.total);
+          ? mergeGapWindow(cur, fetchStart, page.items, page.total)
+          : mergeOlderWindow(cur, fetchStart, page.items, page.total);
       });
-      if (applied) setPrependFreshIds(new Set(r.items.map((m) => m.id)));
+      if (applied) setPrependFreshIds(new Set(page.items.map((m) => m.id)));
     } catch {
       failed = true; // 静默：自动调度会退避重试；滚到顶也能手动再触发
     } finally {
@@ -1608,37 +1802,33 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     prependAnchorViewportRef.current = false;
     let failed = false;
     try {
-      const prefix: RemoteMessage[] = [];
-      let missingStart = snap.start;
-      while (missingStart > 0) {
-        const offset = Math.max(0, missingStart - FULL_LOAD_PAGE);
-        const count = missingStart - offset;
-        const r = await client.call<{ total: number; items: RemoteMessage[] }>(
-          'session.getMessages',
-          { sessionId, offset, limit: count },
-          30_000,
-        );
-        if (opGen !== sessionGenRef.current) return;
-        if (r.items.length === 0 || r.total !== snap.total) {
-          failed = true;
-          break;
-        }
-        prefix.splice(0, 0, ...r.items);
-        missingStart = offset;
+      // 页大小自适应（超大体量会话每页更小）：往返更多，但整段仍「全部到齐才上屏」。
+      const range = await fetchOlderRange(
+        sessionId,
+        snap.start,
+        snap.total,
+        FULL_LOAD_PAGE,
+        () => opGen !== sessionGenRef.current,
+        snap.items[0]?.id, // 锚点：前缀末条必须紧邻窗口首条（校验没被前插顶偏）
+      );
+      if (!range) {
+        failed = true;
+        return;
       }
       const before = windowRef.current;
-      if (failed || before.sessionId !== sessionId || !sameWindowShape(before, snap)) return;
+      if (before.sessionId !== sessionId || !sameWindowShape(before, snap)) return;
       const applied = await enqueueWindowUpdate((cur) => {
         if (cur.sessionId !== sessionId || !sameWindowShape(cur, snap)) return null;
         capturePrependAnchor(null, false);
         const el = listRef.current;
         windowCommitPinRef.current =
+          !jumpLockRef.current.active &&
           !!el &&
           stickToBottomRef.current &&
           !userInterruptRef.current &&
           !upwardGestureRef.current &&
           isNearBottom(el);
-        return mergeOlderWindow(cur, 0, prefix, snap.total);
+        return mergeOlderWindow(cur, 0, range.items, snap.total);
       });
       if (applied) setPrependFreshIds(new Set()); // 后台整段补全不做整列入场动画
     } catch {
@@ -1654,6 +1844,387 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       }
     }
   }, [enqueueWindowUpdate, sessionId]);
+
+  // ── 定位事务（jump lock）──────────────────────────────────────────────
+  // 为什么需要事务：① Chromium 下任何 scrollTop 赋值都会取消在途 smooth scroll ——
+  // 定位飞行中 RO 贴底 / 前插补偿 / 图片回包任一写入都会让动画停在半途且无人复核；
+  // ② 定位从贴底态起步时 onListScroll 的 120ms nearSettle 窗口仍测得近底 →
+  // markAtBottom 复位贴底 → 下一次内容增长被 RO 拽回底部。事务用一个显式状态机
+  // 独占滚动写入权：让位闸门全量前置、内容漂移由重定向吸收、900ms 硬上限强制瞬时
+  // 收口、落定后 1.5s 抗漂移 hold，落定后释放并补写落点；任何真实用户意图立即释放。
+  /** 目标节点查询：先 data-msg-id（提问/正文头），回退 data-message-ids（折叠项内消息）。 */
+  const findJumpNode = (messageId: string): HTMLElement | null => {
+    const el = listRef.current;
+    if (!el) return null;
+    return el.querySelector<HTMLElement>(
+      `[data-msg-id="${messageId}"], [data-message-ids~="${messageId}"]`,
+    );
+  };
+
+  /** 落点钳制：目标靠内容末尾时接受钳制值判成功，绝不进入校正循环。 */
+  const clampJumpTop = (el: HTMLElement, contentTop: number): number =>
+    Math.max(0, Math.min(contentTop, Math.max(0, el.scrollHeight - el.clientHeight)));
+
+  /** 目标内容坐标 → scrollTop：坐标统一走 itemTopInContent()（rect 口径，禁用 offsetTop）。 */
+  const jumpTargetFor = (el: HTMLElement, node: HTMLElement, align: JumpAlign): number | null => {
+    const top = itemTopInContent(node);
+    if (top == null) return null;
+    const base = align === 'center' ? top - (el.clientHeight - node.offsetHeight) / 2 : top - JUMP_TOP_PAD;
+    return clampJumpTop(el, base);
+  };
+
+  /** 停止事务看门狗（rAF / 退化定时器 / hold 定时器）。 */
+  const stopJumpLoop = (): void => {
+    if (jumpRafRef.current) {
+      cancelAnimationFrame(jumpRafRef.current);
+      jumpRafRef.current = 0;
+    }
+    if (jumpLoopTimerRef.current) {
+      clearTimeout(jumpLoopTimerRef.current);
+      jumpLoopTimerRef.current = null;
+    }
+    if (jumpHoldTimerRef.current) {
+      clearTimeout(jumpHoldTimerRef.current);
+      jumpHoldTimerRef.current = null;
+    }
+  };
+
+  /** 清扫全部闪烁高亮：卸载 / 切会话时兜底（节点即将被丢弃，定时器必须结账，
+   *  否则 `vi.getTimerCount()` 泄漏且会在已卸载组件上写 DOM）。 */
+  const clearAllJumpFlash = (): void => {
+    for (const [node, timer] of jumpFlashTimersRef.current) {
+      clearTimeout(timer);
+      node.classList.remove('search-flash');
+    }
+    jumpFlashTimersRef.current.clear();
+    jumpLockRef.current.flashNode = null;
+  };
+
+  /** 给目标节点挂 2s 闪烁高亮（与落定同源；节点缺失时等它上屏再挂）。
+   *  同一节点不重挂（class 已在时 `add` 不重启动画，高亮只该闪一次）。
+   *  定时器**按节点记账**、不共享单句柄：共享句柄会在换目标时把旧节点的摘除定时器顶掉，
+   *  旧 class 就再无人清理（`.search-flash` 是 2s ease-out，动画播完后视觉不可见，但 class
+   *  仍在 → 连点不同提问时上一颗永久残留、按 class 取目标的下游判据取到多颗）。旧节点的
+   *  脉冲**不截断**：各闪各的 2s（与 QuestionPin 旧实现同观感），由它自己的定时器收尾。 */
+  const flashJumpNode = (lock: JumpLock, node: HTMLElement): void => {
+    if (lock.flashNode === node) return;
+    lock.flashNode = node;
+    node.classList.add('search-flash');
+    const prev = jumpFlashTimersRef.current.get(node);
+    if (prev) clearTimeout(prev); // 同一节点二次定位：换掉旧定时器，保证一节点一计时
+    jumpFlashTimersRef.current.set(
+      node,
+      setTimeout(() => {
+        jumpFlashTimersRef.current.delete(node);
+        node.classList.remove('search-flash');
+        if (jumpLockRef.current.flashNode === node) jumpLockRef.current.flashNode = null;
+      }, JUMP_HIGHLIGHT_MS),
+    );
+  };
+
+  /** 事务收尾：归零状态并交还滚动状态机（第 5 步）。 */
+  const cancelJump = (reason: JumpReason): void => {
+    const lock = jumpLockRef.current;
+    if (!lock.active) return;
+    stopJumpLoop();
+    // 收尾要用的目标身份必须先缓存：下面的归零会清空 messageId，之后按它查节点必然落空
+    //（选择器退化成 [data-msg-id=""]，永不匹配）——「释放前最后一次对位」就成了死代码。
+    const targetId = lock.messageId;
+    const align = lock.align;
+    lock.active = false;
+    setJumpLockActive(false);
+    lock.phase = 'idle';
+    lock.messageId = '';
+    lock.aimTop = null;
+    lock.aimHeight = 0;
+    lock.stableFrames = 0;
+    lock.stallFrames = 0;
+    lock.missingSince = 0;
+    lock.askedOlder = false;
+    // 高亮**不在这里摘**：旧节点的脉冲由它自己的定时器收尾（各闪各的 2s，与旧观感一致），
+    // 只归零句柄即可 —— 节点级定时器已按节点记账，不存在「句柄丢了没人摘」的泄漏。
+    // 真正要清扫的是卸载/切会话（节点即将丢弃，见 clearAllJumpFlash）。
+    lock.flashNode = null;
+    lock.lastTop = Number.NaN;
+    // 方向判定的基准一律作废：锁内 onListScroll 全面早退，lastScrollTop 停在起步值上，
+    // 交还后第一帧会把「起步 → 落点」的巨大差值误判成用户向上滚。
+    lastScrollTopRef.current = null;
+    lastScrollHeightRef.current = null;
+    downwardAccumRef.current = 0;
+    if (
+      reason === 'user-intent' ||
+      reason === 'scroll-bottom' ||
+      reason === 'session-switch' ||
+      reason === 'unmount' ||
+      reason === 'hidden' ||
+      reason === 'restart'
+    ) {
+      // 滚动权交还既有状态机（手势 handler / scrollToBottom 各自负责贴底语义）；
+      // 切会话按旧会话位置缓存处理，卸载/切后台不触发渲染副作用。
+      // **'hidden' 必须在早退清单内**：否则会走下面的 done 收尾，把「切后台那一刻飞行
+      // 半程的 ratio」写进 scrollCache（位置保真回归），并与 JumpReason 注释的
+      //「切后台不触发渲染副作用」自相矛盾。落点落盘只 sanction 自然结束（'done'）。
+      return;
+    }
+    const el = listRef.current;
+    if (!el) return;
+    // 交还前最后一次对位：续命（loadOlder）期间内容会持续前插，落点可能是按当时的
+    // maxScroll 钳制出来的（目标靠窗口上沿时必然如此）；此刻目标已可解析就再瞬时对一次，
+    // 保证「放权那一刻视口就在目标上」，而不是留给用户一个偏掉的落点。
+    if (reason === 'done') {
+      const node = findJumpNode(targetId);
+      if (node) snapJumpTo(el, node, align);
+    }
+    // 保持离底（绝不回退贴底），并把最终落点写进 scrollCache —— 锁内 onListScroll 早退
+    // 使周期落盘停摆，缺这一笔切会话往返就回不到落点。
+    stickToBottomRef.current = false;
+    setAtBottom(false);
+    saveScrollPos(sessionId, el, false);
+  };
+  cancelJumpRef.current = cancelJump;
+
+  /** 立即把视口瞬时对齐到目标（settle/hold 与超限收口共用；不起新动画）。 */
+  const snapJumpTo = (el: HTMLElement, node: HTMLElement, align: JumpAlign): void => {
+    const target = jumpTargetFor(el, node, align);
+    if (target == null) return;
+    if (Math.abs(el.scrollTop - target) > 0.5) {
+      el.scrollTop = target;
+      lastScrollTopRef.current = el.scrollTop;
+    }
+    sampleViewAnchor();
+  };
+
+  const jumpTick = (): void => {
+    jumpRafRef.current = 0;
+    jumpLoopTimerRef.current = null;
+    const lock = jumpLockRef.current;
+    if (!lock.active) return;
+    const el = listRef.current;
+    if (!el) {
+      cancelJump('unmount');
+      return;
+    }
+    const now = performance.now();
+    const node = findJumpNode(lock.messageId);
+    if (!node) {
+      // 目标缺失（窗口被 refetch 换源 / 还没前插到）：下一帧重试；持续约 300ms 仍缺失
+      // 才补一页历史续命（与既有 searchHighlight 重试模式一致），此后继续重试到 hold 结束。
+      if (!lock.missingSince) lock.missingSince = now;
+      else if (
+        !lock.askedOlder &&
+        now - lock.missingSince >= JUMP_MISSING_LOAD_OLDER_MS &&
+        hasOlderMessages(windowRef.current) &&
+        !loadingOlderRef.current
+      ) {
+        lock.askedOlder = true;
+        void loadOlder();
+      }
+      // 抑制窗口上限：目标始终不出现（窗口被换源 / 历史还没补到）时也必须交还滚动权，
+      // 总抑制窗口 ≤ JUMP_FLIGHT_MS + JUMP_HOLD_MS，绝不把锁永久挂住压制跟流。
+      if (now - lock.startedAt >= JUMP_FLIGHT_MS + JUMP_HOLD_MS) cancelJump('done');
+      else scheduleJumpTick();
+      return; // 任何失败路径绝不回退贴底
+    }
+    lock.missingSince = 0;
+    flashJumpNode(lock, node);
+    const prevAim = lock.aimTop;
+    const base = itemTopInContent(node);
+    if (base != null) {
+      lock.aimTop = base;
+      lock.aimHeight = node.offsetHeight;
+    }
+    const target = jumpTargetFor(el, node, lock.align);
+    if (target == null) {
+      scheduleJumpTick();
+      return;
+    }
+    const drift = base != null && prevAim != null ? Math.abs(base - prevAim) : 0;
+    const distance = Math.abs(el.scrollTop - target);
+    const elapsed = now - lock.startedAt;
+    if (lock.phase === 'flight' && elapsed >= JUMP_FLIGHT_MS) {
+      // 飞行硬上限到点：一次瞬时校正强制收口（系统级打断平滑动画的确定性兜底）。
+      el.scrollTop = target;
+      lastScrollTopRef.current = el.scrollTop;
+      sampleViewAnchor();
+      lock.stableFrames += 1;
+      if (lock.stableFrames >= JUMP_STABLE_FRAMES) {
+        lock.phase = 'hold';
+        lock.stableFrames = 0;
+        lock.stallFrames = 0;
+        jumpHoldTimerRef.current = setTimeout(() => cancelJumpRef.current('done'), JUMP_HOLD_MS);
+      }
+      lock.lastTop = el.scrollTop;
+      scheduleJumpTick();
+      return;
+    }
+    if (lock.phase === 'flight') {
+      if (distance <= JUMP_TOLERANCE_PX) {
+        lock.stableFrames += 1;
+        if (lock.stableFrames >= JUMP_STABLE_FRAMES) {
+          // 稳定 3 帧 = 落定：进入 1.5s 抗漂移 hold，到点释放并落盘。
+          lock.phase = 'hold';
+          lock.stableFrames = 0;
+          lock.stallFrames = 0;
+          jumpHoldTimerRef.current = setTimeout(() => cancelJumpRef.current('done'), JUMP_HOLD_MS);
+        }
+      } else {
+        lock.stableFrames = 0;
+        const stalled = el.scrollTop === lock.lastTop;
+        lock.stallFrames = stalled ? lock.stallFrames + 1 : 0;
+        // 重定向只在飞行前 2/3 预算内使用：预算将尽时继续重定向就是抖动循环。
+        const retargetWindowOpen = elapsed < (JUMP_FLIGHT_MS * 2) / 3;
+        if (drift >= JUMP_DRIFT_MIN_PX || lock.stallFrames >= JUMP_STALL_FRAMES) {
+          if (!retargetWindowOpen || lock.retargets >= JUMP_MAX_RETARGETS || distance < JUMP_INSTANT_PX) {
+            // 平滑动画被系统级打断（滚动手势/合成器）或重定向预算耗尽：一次瞬时校正收口。
+            el.scrollTop = target;
+            lastScrollTopRef.current = el.scrollTop;
+            sampleViewAnchor();
+          } else {
+            // 内容把目标整体挪走（前插/图片回包/折叠）：结构性重定向吸收漂移。
+            retargetJump();
+          }
+          lock.stallFrames = 0;
+        }
+      }
+      lock.lastTop = el.scrollTop;
+    } else if (distance > 0.5) {
+      // settle/hold：只瞬时对齐，不再起新动画。
+      el.scrollTop = target;
+      lastScrollTopRef.current = el.scrollTop;
+      if (drift >= JUMP_DRIFT_MIN_PX) sampleViewAnchor();
+    }
+    scheduleJumpTick();
+  };
+
+  /** 排下一帧看门狗：优先 rAF；无 rAF 环境退化为 16ms 定时器防挂死。 */
+  const scheduleJumpTick = (): void => {
+    if (!jumpLockRef.current.active) return;
+    if (typeof requestAnimationFrame === 'function') {
+      if (!jumpRafRef.current) jumpRafRef.current = requestAnimationFrame(jumpTick);
+    } else if (!jumpLoopTimerRef.current) {
+      jumpLoopTimerRef.current = setTimeout(jumpTick, 16);
+    }
+  };
+
+  /** 内容把目标挪走 / 动画被腰斩：重新起一次平滑动画（重定向有上限）。 */
+  const retargetJump = (): void => {
+    const lock = jumpLockRef.current;
+    const el = listRef.current;
+    if (!lock.active || lock.phase !== 'flight' || !el) return;
+    const node = findJumpNode(lock.messageId);
+    if (!node) return;
+    const target = jumpTargetFor(el, node, lock.align);
+    if (target == null) return;
+    const distance = Math.abs(el.scrollTop - target);
+    if (distance <= JUMP_TOLERANCE_PX) {
+      lock.stableFrames += 1;
+      return;
+    }
+    const withinWindow = performance.now() - lock.startedAt < (JUMP_FLIGHT_MS * 2) / 3;
+    if (!withinWindow || distance < JUMP_INSTANT_PX || lock.retargets >= JUMP_MAX_RETARGETS) {
+      el.scrollTop = target;
+      lastScrollTopRef.current = el.scrollTop;
+      sampleViewAnchor();
+      return;
+    }
+    lock.retargets += 1;
+    lock.stableFrames = 0;
+    lock.stallFrames = 0;
+    el.scrollTo({ top: target, behavior: 'smooth' });
+    lastScrollTopRef.current = el.scrollTop;
+  };
+
+  /** 内容高度变化时的对齐入口（RO / 前插补偿调用）：飞行中重定向、hold 中瞬时对齐。 */
+  const assertJumpPosition = (): void => {
+    const lock = jumpLockRef.current;
+    if (!lock.active) return;
+    const el = listRef.current;
+    if (!el) return;
+    const node = findJumpNode(lock.messageId);
+    if (!node) {
+      if (!lock.missingSince) lock.missingSince = performance.now();
+      return;
+    }
+    lock.missingSince = 0;
+    flashJumpNode(lock, node);
+    const base = itemTopInContent(node);
+    if (base != null) {
+      lock.aimTop = base;
+      lock.aimHeight = node.offsetHeight;
+    }
+    if (lock.phase === 'flight') retargetJump();
+    else snapJumpTo(el, node, lock.align);
+  };
+
+  /** 建立定位事务：清近底落定链 + 标志四连 + 高亮 + 首帧滚动。 */
+  const beginJumpToMessage = (messageId: string, opts: { align?: JumpAlign } = {}): boolean => {
+    if (!messageId) return false;
+    const el = listRef.current;
+    if (!el) return false; // 列表未挂载：调用方按既有重试链等它就绪，此处不篡改滚动状态
+    if (jumpLockRef.current.active) cancelJump('restart');
+    // 近底落定链必须清：120ms 的 nearSettle 回调会在动画起步窗口内仍测得近底，把
+    // stickToBottom/userInterrupt 复位成贴底态，下一次内容增长就由 RO 拽回底部。
+    if (nearSettleTimerRef.current) {
+      clearTimeout(nearSettleTimerRef.current);
+      nearSettleTimerRef.current = null;
+    }
+    nearSettleTopRef.current = null;
+    nearSettleHeightRef.current = null;
+    windowCommitPinRef.current = false;
+    // 标志四连：解除跟随 + 粘性打断 + 清方向意图 + 关切换守卫；restoredRef 同时天然
+    // 短路首屏恢复 layoutEffect 与它的 500ms 二次校准（无需为此暴露定时器句柄）。
+    stickToBottomRef.current = false;
+    userInterruptRef.current = true;
+    downwardIntentRef.current = false;
+    switchGuardRef.current = false;
+    restoredRef.current = true;
+    setAtBottom(false);
+    saveScrollPos(sessionId, el, false);
+    const lock = jumpLockRef.current;
+    lock.active = true;
+    setJumpLockActive(true);
+    lock.messageId = messageId;
+    lock.align = opts.align ?? 'start';
+    lock.aimTop = null;
+    lock.aimHeight = 0;
+    lock.startedAt = performance.now();
+    lock.phase = 'flight';
+    lock.retargets = 0;
+    lock.stableFrames = 0;
+    lock.stallFrames = 0;
+    lock.lastTop = el.scrollTop;
+    lock.missingSince = 0;
+    lock.askedOlder = false;
+    // 高亮句柄与 class 都不在这里预清：begin 前若已 active，上面的 cancelJump('restart')
+    // 已摘干净；旧节点的 2s 脉冲也由 flashJumpNode 的 no-op 分支保证不被重复触发。
+    const node = findJumpNode(messageId);
+    if (node) flashJumpNode(lock, node); // 落点 + 高亮原子完成（节点缺失则由看门狗补挂）
+    const target = node ? jumpTargetFor(el, node, lock.align) : null;
+    if (target != null && Math.abs(el.scrollTop - target) < JUMP_INSTANT_PX) {
+      el.scrollTop = target; // 距离过近：直接瞬移，不起无意义的平滑动画
+      lastScrollTopRef.current = el.scrollTop;
+    } else if (target != null) {
+      el.scrollTo({ top: target, behavior: 'smooth' });
+      lastScrollTopRef.current = el.scrollTop;
+    }
+    sampleViewAnchor();
+    scheduleJumpTick();
+    return true;
+  };
+
+  /** 定位事务的兜底收尾：卸载（切页面）与切后台都立即释放，避免锁残留压制跟流。 */
+  useEffect(() => {
+    const onVisibility = (): void => {
+      if (document.visibilityState === 'hidden') cancelJumpRef.current('hidden');
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      cancelJumpRef.current('unmount');
+      clearAllJumpFlash(); // 节点即将丢弃：结账全部高亮定时器（不泄漏、不写已卸载 DOM）
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   /** 后台自动续载调度（同一时刻只排一个 timer）。 */
   const queueAutoLoad = (delay: number): void => {
@@ -1677,37 +2248,27 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
         const lowLatency = client.latencyMs != null && client.latencyMs <= fullLoadRttThreshold;
 
-      let r = await loadTailWindow(sessionId, lowLatency ? FULL_LOAD_PAGE : FIRST_PAINT_TAIL);
+      let r = await loadTailWindow(sessionId, lowLatency ? FULL_LOAD_PAGE : FIRST_PAINT_TAIL, { adaptive: lowLatency });
       if (gen !== sessionGenRef.current) return;
       let items = Array.isArray(r?.items) ? r.items : [];
       let totalNow = typeof r?.total === 'number' ? r.total : items.length;
 
       if (lowLatency && items.length < totalNow) {
-        // 总条数超过一页：按 500 条继续向前取，所有分页到齐后才提交首屏，
-        // 避免「先渲染尾部、再前插历史」造成的视口偏移。
-        const prefix: RemoteMessage[] = [];
-        let missingStart = Math.max(0, totalNow - items.length);
-        let fullLoadOk = true;
-        while (missingStart > 0) {
-          const offset = Math.max(0, missingStart - FULL_LOAD_PAGE);
-          const count = missingStart - offset;
-          const older = await client.call<{ total: number; items: RemoteMessage[] }>(
-            'session.getMessages',
-            { sessionId, offset, limit: count },
-            30_000,
-          );
-          if (gen !== sessionGenRef.current) return;
-          if (older.total !== totalNow) {
-            // 加载期间又有新消息落盘：放弃整段快照，回退到渐进式尾部加载。
-            fullLoadOk = false;
-            break;
-          }
-          prefix.unshift(...older.items);
-          missingStart = offset;
-        }
-        if (fullLoadOk) {
-          items = [...prefix, ...items];
+        // 总条数超过一页：继续向前取（页大小自适应 —— 超大体量会话每页更小、往返
+        // 更多），所有分页到齐后才提交首屏，避免「先渲染尾部、再前插历史」造成的
+        // 视口偏移。
+        const range = await fetchOlderRange(
+          sessionId,
+          Math.max(0, totalNow - items.length),
+          totalNow,
+          FULL_LOAD_PAGE,
+          () => gen !== sessionGenRef.current,
+        );
+        if (gen !== sessionGenRef.current) return;
+        if (range) {
+          items = [...range.items, ...items];
         } else {
+          // 加载期间又有新消息落盘 / 空页：放弃整段快照，回退到渐进式尾部加载。
           r = await loadTailWindow(sessionId, FIRST_PAINT_TAIL);
           if (gen !== sessionGenRef.current) return;
           items = r.items;
@@ -1731,17 +2292,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         (firstPaintSettled || backfills < FIRST_PAINT_BACKFILL_MAX)
       ) {
         const end = totalNow - items.length;
-        const count = Math.min(FIRST_PAINT_BACKFILL_CHUNK, end);
-        const older = await client.call<{ total: number; items: RemoteMessage[] }>(
-          'session.getMessages',
-          { sessionId, offset: end - count, limit: count },
-          30_000,
-        );
+        // 补页同样**按体量自适应**（对抗复核点名：固定 120 条在极密会话上最坏 ≈11.7MiB
+        // ≈3× 目标，是这条路径上的真洞）。与 `loadOlder` 同口径：页长可变、内容一条不少。
+        const count = Math.min(adaptivePageLimit(sessionId, FIRST_PAINT_BACKFILL_CHUNK), end, OLDER_PAGE_MAX_WITH_ANCHOR);
+        // 锚点 = 现有 items 的首条（它的全局面下标正是 end）：本页必须紧贴它上方。
+        const page = await fetchOlderPage(sessionId, end - count, count, items[0]!.id, totalNow);
         if (gen !== sessionGenRef.current) return;
-        if (older.total !== totalNow) return; // 总数在补页期间变了：放弃本批，韧性补拉会重来
-        if (older.items.length === 0) return; // 服务端异常空页：放弃本批，避免空转
-        items = [...older.items, ...items];
-        totalNow = older.total;
+        if (!page) return; // 短页 / 锚点对不上（被前插顶偏）：放弃本批，韧性补拉会重来
+        learnPageBytes(sessionId, page.items.length, page.items);
+        items = [...page.items, ...items];
+        // 刻意**不**把 totalNow 更新成 older.total：本循环的 end = totalNow - items.length
+        // 假定 items 恰为 [totalNow - len, totalNow)，即「items 是 totalNow 的尾部」。
+        // 总数变大时 items 仍结束在旧 totalNow，若跟着改 totalNow，end 会随增量上移，
+        // 下一页就取到与 items 不相邻的窗口 → 静默的下标错位。保持快照口径，
+        // 尾部新增的几条由紧随其后的尾部刷新收口。
         backfills += 1;
       }
       if (gen !== sessionGenRef.current) return;
@@ -1756,6 +2320,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         const cachedScroll = scrollCache.get(sessionId);
         const hasSavedScroll = !!cachedScroll && !cachedScroll.wasAtBottom;
         windowCommitPinRef.current =
+          !jumpLockRef.current.active &&
           !hasSavedScroll && !userInterruptRef.current && !upwardGestureRef.current;
         return mergeTailWindow(cur, totalNow, items);
       });
@@ -1778,7 +2343,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     async (expectId?: string): Promise<boolean> => {
       const gen = sessionGenRef.current;
       try {
-        const r = await loadTailWindow(sessionId, REFRESH_TAIL);
+        const r = await loadTailWindow(sessionId, REFRESH_TAIL, { adaptive: true });
         if (gen !== sessionGenRef.current) return false;
         await enqueueWindowUpdate((cur) => {
           if (cur.sessionId !== sessionId) return null;
@@ -1786,6 +2351,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           // 因事件丢失被误留在 true 时，不得把视口拉回底部。
           const el = listRef.current;
           windowCommitPinRef.current =
+            !jumpLockRef.current.active &&
             !!el &&
             stickToBottomRef.current &&
             !userInterruptRef.current &&
@@ -1863,7 +2429,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
         // ready 也可能是僵尸 socket（锁屏挂起后常见）：先短探活再拉尾窗，
         // 避免请求在黑洞里耗满 20s；探死立即重建，下一轮等 ready 重试。
-        const alive = await client.probeAlive(2500);
+        const alive = await client.probeAlive(PROBE_ALIVE_TIMEOUT_MS);
         if (runId !== foregroundSyncRunRef.current || gen !== sessionGenRef.current || document.visibilityState !== 'visible') return false;
         if (!alive) {
           client.forceReconnect();
@@ -1909,6 +2475,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     prependFallbackHeightRef.current = null;
     prependAnchorViewportRef.current = false;
     windowCommitPinRef.current = false;
+    if (jumpLockRef.current.active) {
+      // 定位事务独占滚动写入权：前插补偿与事务重定向叠加会把视口来回甩，改由事务对齐落点。
+      assertJumpPosition();
+      return;
+    }
     const el = listRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
@@ -1964,6 +2535,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     prependAnchorViewportRef.current = false;
     gapAnchorKeyRef.current = null;
     windowCommitPinRef.current = false;
+    // 定位事务属于旧会话：位置缓存不跨会话，只归零不落盘（'session-switch'）。
+    cancelJumpRef.current('session-switch');
+    clearAllJumpFlash(); // 旧会话节点即将被替换：结账全部高亮定时器
     // 视口锚点属于旧会话：不清就是跨会话脏锚点（worked/tools 组 key 由 turnId 派生，
     // 任意两个多回合会话都会撞名），首次 RO 时可能用旧会话的视口坐标拽动新会话视口。
     viewAnchorRef.current = [];
@@ -1979,6 +2553,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
       nearSettleTimerRef.current = null;
       nearSettleTopRef.current = null;
+      nearSettleHeightRef.current = null;
       downwardAccumRef.current = 0;
     foregroundSyncRunRef.current += 1;
     foregroundSyncBusyRef.current = false;
@@ -2182,54 +2757,42 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hasMessages, sessionId, listLoaded, sessionReady]);
 
-  // 搜索定位与高亮：点击搜索结果进入会话后，平滑居中滚动到目标消息并高亮闪烁
+  // 搜索定位与高亮：点击搜索结果进入会话后，平滑居中滚动到目标消息并高亮闪烁。
+  // 与吸顶胶囊共用同一条定位事务（align: center 保留旧 scrollIntoView({block:'center'})
+  // 的观感），目标缺失的重试 + 一次有界 loadOlder 续命都交由事务看门狗 —— 同会话不再有
+  // 第二套定位循环。此处只保留「等列表挂载」的等待窗口。
   useEffect(() => {
     if (!searchHighlight || searchHighlight.sessionId !== sessionId) return;
-    if (!searchHighlight.messageId) return;
-
     const targetId = searchHighlight.messageId;
+    if (!targetId) {
+      useRemoteStore.getState().setSearchHighlight(null);
+      return;
+    }
+
     let attempts = 0;
     const maxAttempts = 15;
     let timer: number | undefined;
 
     const tryLocate = (): void => {
-      const el = listRef.current;
-      if (!el) return;
-
-      const node = el.querySelector<HTMLElement>(
-        `[data-msg-id="${targetId}"], [data-item-key="${targetId}"], [data-message-ids~="${targetId}"]`,
-      );
-
-      if (node) {
-        stickToBottomRef.current = false;
-        userInterruptRef.current = true;
-        switchGuardRef.current = false;
-        setAtBottom(false);
-
-        node.scrollIntoView({ block: 'center', behavior: 'smooth' });
-        node.classList.add('search-flash');
-        window.setTimeout(() => node.classList.remove('search-flash'), 2000);
-
-        useRemoteStore.getState().setSearchHighlight(null);
+      if (!listRef.current) {
+        if (attempts < maxAttempts) {
+          attempts += 1;
+          timer = window.setTimeout(tryLocate, 250);
+        } else {
+          useRemoteStore.getState().setSearchHighlight(null);
+        }
         return;
       }
-
-      if (attempts < maxAttempts) {
-        attempts += 1;
-        if (hasOlderMessages(windowRef.current) && !loadingOlderRef.current) {
-          void loadOlder();
-        }
-        timer = window.setTimeout(tryLocate, 250);
-      } else {
-        useRemoteStore.getState().setSearchHighlight(null);
-      }
+      beginJumpToMessage(targetId, { align: 'center' });
+      useRemoteStore.getState().setSearchHighlight(null);
     };
 
     timer = window.setTimeout(tryLocate, 120);
     return () => {
       if (timer) window.clearTimeout(timer);
     };
-  }, [searchHighlight, sessionId, loadOlder]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchHighlight, sessionId]);
 
   // 用户手指落屏/滚轮 = 后续滚动是真实用户意图：立即解除 switchGuard，让
   // onScroll 正常判定离底。否则进长对话立刻上划会被守卫吞掉（stickToBottom
@@ -2237,6 +2800,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 程序化恢复滚动（scrollTop 赋值）不会触发 pointer/wheel，解除是安全的。
   const onListUserIntent = (): void => {
     switchGuardRef.current = false;
+    if (jumpLockRef.current.active) cancelJumpRef.current('user-intent');
   };
 
   // 流式输出期的「上滑打断跟随」必须在手势层立即解除贴底，不能等 onScroll 判离底：
@@ -2396,6 +2960,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     };
     const onTouchMove = (e: TouchEvent): void => {
       if (!start || lastX == null || lastY == null) return;
+      // 真实拖动（起点在列表内）立即交还滚动权：胶囊点按不产生 touchmove，
+      // 命中即用户意图，继续让位会把手指下方的内容持续拉回落点。
+      if (jumpLockRef.current.active) cancelJumpRef.current('user-intent');
       const t = e.touches[0];
       if (!t) return;
       const frameDx = t.clientX - lastX;
@@ -2437,6 +3004,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [sessionId]);
 
   const onListWheel = (e: React.WheelEvent<HTMLDivElement>): void => {
+    if (jumpLockRef.current.active) cancelJumpRef.current('user-intent');
     if (e.deltaY < 0) applyUpwardInterrupt();
     else {
       downwardIntentRef.current = true;
@@ -2452,17 +3020,32 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const el = listRef.current;
     if (!el) return;
     lastScrollAtRef.current = performance.now();
-    sampleViewAnchor(); // 离底兜底锚点跟着视口走（rAF 节流）
+    // 先算只读读数再采样：下面「收缩钳位」事件必须跳过视口锚点采样，否则
+    // rAF 重采样会把锚点污染成底部锚点，holdViewAnchor 就再也拉不回跳转落点。
+    const prevTop = lastScrollTopRef.current;
+    const step = prevTop == null ? 0 : el.scrollTop - prevTop;
+    const prevHeight = lastScrollHeightRef.current;
+    const heightNow = el.scrollHeight;
+    const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
+    const near = isNearBottom(el);
+    // 「收缩钳位」签名：内容变矮 → scrollTop 顶过新的 maxScroll → 浏览器把 scrollTop
+    // 钳到内容末尾并派发本次 scroll。这不是用户滚动，**任何复挂贴底的判据都不得采信**：
+    // 落点在内容尾部附近时（点胶囊跳最后一轮提问即此形态）必现。
+    const clampedByShrink = contentShrunk && step < -1 && near;
+    if (!clampedByShrink) sampleViewAnchor(); // 离底兜底锚点跟着视口走（rAF 节流）
+    if (jumpLockRef.current.active) {
+      // 定位事务独占滚动写入权：只保鲜基线（交还后方向判定不吃陈旧基准）并继续采样
+      // 视口锚点（回交契约 201 时锚点新鲜无空窗），绝不碰
+      // stickToBottom / userInterrupt / atBottom / nearSettle / saveScrollPos ——
+      // 这里每碰一个都会把定位重新武装成贴底态，随后被 RO 拽回底部。
+      lastScrollTopRef.current = el.scrollTop;
+      lastScrollHeightRef.current = el.scrollHeight;
+      return;
+    }
     const scrolled = el.scrollTop > 2;
     setHasScrolledTop((prev) => (prev !== scrolled ? scrolled : prev));
-      const prevTop = lastScrollTopRef.current;
-      const step = prevTop == null ? 0 : el.scrollTop - prevTop;
       lastScrollTopRef.current = el.scrollTop;
-      const prevHeight = lastScrollHeightRef.current;
-      const heightNow = el.scrollHeight;
       lastScrollHeightRef.current = heightNow;
-      const contentShrunk = prevHeight != null && heightNow < prevHeight - 1;
-      const near = isNearBottom(el);
       if (!switchGuardRef.current && step < -2 && !contentShrunk && !near) {
         // scrollTop 真实向历史方向移动，且不是折叠动画等高度收缩造成的钳制：
         // 即使 touchstart 在应用挂载前/被吞掉，也按实际滚动方向解除贴底。
@@ -2483,6 +3066,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
       nearSettleTimerRef.current = null;
       nearSettleTopRef.current = null;
+      nearSettleHeightRef.current = null;
     }
     if (!near && switchGuardRef.current) return;
     // near=true 两种不可信情形，禁止复挂贴底： 向上手势进行中（钉底落位伪装成
@@ -2502,17 +3086,29 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         if (el.scrollTop < 80) void loadOlder();
         // 慢拖贴底可能既不产生 touchmove 方向信号，scroll 步进也太小。
         // 给一个 120ms 静止确认窗口：如果确实停在底部边缘且没有重新上滑，就补判回底。
-        if (!upwardGestureRef.current) {
+        // **闸门**：该窗口只服务「用户手指把视口送到近底」这一情形（慢拖贴底可能既不产生
+        // touchmove 方向信号、scroll 步进也太小，才需要这 120ms 静止补判）。此处用户证据
+        // 只有「手指在屏」一种 —— 本臂入口要求 `!downwardIntent`，故 downwardIntentRef 在此
+        // 恒为 false，写进析取式只会误导（曾如此），故只留 touchActive。
+        // 收缩钳位事件是浏览器把 scrollTop 钳到底的伪到底，一律不得挂这个定时器 ——
+        // 挂上就等于把定位/打断态重新武装成贴底，下一次内容增长即被 RO 拽回底部（用户报障形态）。
+        if (!upwardGestureRef.current && !clampedByShrink && touchActiveRef.current) {
           nearSettleTopRef.current = el.scrollTop;
+          nearSettleHeightRef.current = el.scrollHeight;
           if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
           nearSettleTimerRef.current = setTimeout(() => {
             nearSettleTimerRef.current = null;
             const el2 = listRef.current;
             if (!el2 || upwardGestureRef.current) return;
-            if (isAtBottomEdge(el2) && (nearSettleTopRef.current == null || el2.scrollTop >= nearSettleTopRef.current - 2)) {
+            // 高度判据：调度与开火之间内容收缩过 ⇒ 这次「仍在底缘」是回缩把 scrollTop
+            // 钳到底的结果，不是用户停在了底部。
+            const heightHeld =
+              nearSettleHeightRef.current == null || el2.scrollHeight >= nearSettleHeightRef.current - 1;
+            if (heightHeld && isAtBottomEdge(el2) && (nearSettleTopRef.current == null || el2.scrollTop >= nearSettleTopRef.current - 2)) {
               markAtBottom(el2);
             }
             nearSettleTopRef.current = null;
+            nearSettleHeightRef.current = null;
           }, 120);
         }
         return;
@@ -2521,6 +3117,25 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     if (nearSettleTimerRef.current) clearTimeout(nearSettleTimerRef.current);
     nearSettleTimerRef.current = null;
     nearSettleTopRef.current = null;
+    nearSettleHeightRef.current = null;
+    // 收缩钳位事件：到底缘是浏览器钳制的产物，不是用户回底。**仅在非跟随态**（跳转/打断后）
+    // 拒收，绝不收养为贴底跟随、也不清粘性打断（否则定位落点被钳到底后立即被重新武装，
+    // 随后被 RO 拽走）。**跟随态必须放行**（落到下面的 `stickToBottomRef = near`）：入场
+    // 默认贴底与流式跟随期间，一次「提交后迟滞收缩」同样会产生本签名，若在此无条件解除
+    // 跟随，跟随会一直掉线（契约 201 明文要求贴底跟随态不进迟滞布局的兜底分支）。
+    if (clampedByShrink && !stickToBottomRef.current) {
+      // 顺带取消**已排队**的视口锚点采样：只跳过本次采样挡不住在途 rAF，它仍会在钳位态
+      // 采样、把锚点污染成底部锚点，随后 holdViewAnchor 算出 delta≈0 而放弃把落点拉回。
+      if (viewAnchorRafRef.current) {
+        cancelAnimationFrame(viewAnchorRafRef.current);
+        viewAnchorRafRef.current = 0;
+      }
+      stickToBottomRef.current = false;
+      setAtBottom(false);
+      saveScrollPos(sessionId, el, false);
+      if (el.scrollTop < 80) void loadOlder();
+      return;
+    }
     stickToBottomRef.current = near;
     if (atEdge) {
       userInterruptRef.current = false; // 真实回到底部边缘 = 恢复跟随，清除粘性打断
@@ -2533,6 +3148,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   /** 「回到底部」：先恢复贴底跟随再平滑滚动（途中新内容由 ResizeObserver 接管）。 */
   const scrollToBottom = (): void => {
+    // 回到底部是显式回程：先释放定位事务（'scroll-bottom' 不写离底落点），再恢复跟随。
+    if (jumpLockRef.current.active) cancelJumpRef.current('scroll-bottom');
     const el = listRef.current;
     if (!el) return;
     stickToBottomRef.current = true;
@@ -2543,12 +3160,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
   };
 
-  /** 点击吸顶提问胶囊回跳：解除贴底跟随、标记打断，防止在途推流把视口拽回底部。 */
-  const handleJumpToQuestion = useCallback((_msgId: string): void => {
-    stickToBottomRef.current = false;
-    userInterruptRef.current = true;
-    switchGuardRef.current = false;
-    setAtBottom(false);
+  /** 点击吸顶提问胶囊回跳：滚动权收归定位事务（唯一写入方），此处只上报 id。
+   *  经 ref 取值：beginJumpToMessage 每次渲染重建，直接进依赖会让回调身份抖动。 */
+  const jumpBeginRef = useRef<(id: string, opts?: { align?: JumpAlign }) => boolean>(() => false);
+  jumpBeginRef.current = beginJumpToMessage;
+  const handleJumpToQuestion = useCallback((msgId: string): void => {
+    jumpBeginRef.current(msgId, { align: 'start' });
   }, []);
 
   // ResizeObserver 追高（同桌面）：贴底期间内容/视口任何高度变化（新消息、
@@ -2562,6 +3179,12 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const content = contentRef.current;
     if (!el || !content) return;
       const ro = new ResizeObserver(() => {
+        if (jumpLockRef.current.active) {
+          // 定位事务独占滚动写入权：贴底分支与视口锚定全部让位，改为把落点拉回目标
+          //（内容高度变化正是「动画被腰斩 / 落点被挪走」的来源）。
+          assertJumpPosition();
+          return;
+        }
         if (
           stickToBottomRef.current &&
           !userInterruptRef.current &&
@@ -2574,10 +3197,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           setAtBottom(true);
         } else if (el.scrollHeight - el.clientHeight <= 0) {
           // 内容不满一屏：离底态失去意义，就地复位贴底（同桌面 ChatView）。
-          // 首屏恢复完成前（restoredRef=false 的加载窗口）不清粘性打断  加载中的
-          // 「不满屏」是假象，用户在长对话加载窗口内的上滑意图必须存活到首屏决策。
+          // **不清 userInterrupt**：折叠动画/内容收缩期「不满屏」可能只是瞬态，抹掉粘性
+          // 打断等于替用户/定位事务表态 —— 随后内容一增长就被贴底分支拽回底部（短会话
+          // 与折叠收缩期高发）。视觉与按钮语义（setAtBottom(true)）保持不变；用户向下
+          // 手势仍由 onListScroll / markAtBottom 恢复跟随。
           stickToBottomRef.current = true;
-          if (restoredRef.current) userInterruptRef.current = false;
           setAtBottom(true);
         } else if (!stickToBottomRef.current && !touchActiveRef.current && !upwardGestureRef.current) {
           // 离底兜底：内容高度迟滞变化（提交之后才定稿的收口/回包/动画）不得甩动视口。
@@ -2593,6 +3217,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     engineId: string,
     handover: RemoteEngineSwitchHandover,
     progressMsg?: string,
+    agentPreset?: string,
   ): Promise<void> => {
     // 预检在途同样挡：预检还没结论就 fork 会绕过超窗闸门（正是 requestEngineSwitch
     // 要消除的行为）。requestEngineSwitch 交棒时已同步清掉标记，不会自锁。
@@ -2605,7 +3230,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     try {
       const r = await client.call<SessionForkResult>(
         'session.forkToEngine',
-        { sessionId, engineId, handover },
+        { sessionId, engineId, handover, ...(agentPreset ? { agentPreset } : {}) },
         120_000,
       );
       // 新桌面直接回传会话投影：原地换引擎（空白会话）时先更新本机会话头，
@@ -2661,14 +3286,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
    *   - over → **必须释放**（用户点取消后入口要立即恢复可用，锁留到决策框期就永久禁用）；
    *   - 继续 fork / 预检抛错 → 先同步清预检标记再**紧接**调用 forkToEngine（后者首行
    *     同步置 forkingEngine），两把锁首尾相接，不留「谁都没锁」的窗口期。 */
-  const requestEngineSwitch = async (engineId: string): Promise<void> => {
+  const requestEngineSwitch = async (engineId: string, agentPreset?: string): Promise<void> => {
     if (forkingEngine || engineSwitchPlanningRef.current) return;
     setShowEnginePicker(false);
     setEngineSwitchPlanningBoth(engineId);
     let plan: RemoteEngineSwitchPlan | null = null;
     try {
       try {
-        plan = await client.call<RemoteEngineSwitchPlan>('session.engineSwitchPlan', { sessionId, engineId });
+        plan = await client.call<RemoteEngineSwitchPlan>('session.engineSwitchPlan', {
+          sessionId,
+          engineId,
+          ...(agentPreset ? { agentPreset } : {}),
+        });
       } catch {
         // 预检不可用（断网 / 旧桌面无此方法）：不挡路，说明后按全量继续（plan 留 null）。
         plan = null;
@@ -2676,7 +3305,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       if (plan && plan.tier === 'over') {
         // 决策框期不持锁：它是等待人输入的静止态，不是在途动作 —— 用户可能取消或改选
         // 别的引擎，占锁会把入口永久锁死。真相干的互斥由真正 fork 时的 forkingEngine 承担。
-        setEngineSwitchOver({ engineId, plan });
+        setEngineSwitchOver({ engineId, plan, agentPreset });
         setEngineSwitchOverOpen(true);
         return;
       }
@@ -2687,7 +3316,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     }
     // 交棒给 forkToEngine 的单飞锁：finally 刚同步清掉预检标记，紧接着调用（无 await
     // 间隔），后者首行同步置 forkingEngine —— 两把锁首尾相接，不留「谁都没锁」的窗口。
-    await forkToEngine(engineId, { mode: 'full' }, plan ? undefined : t('engineSwitchPrecheckFailed'));
+    await forkToEngine(engineId, { mode: 'full' }, plan ? undefined : t('engineSwitchPrecheckFailed'), agentPreset);
   };
 
   /** 创建普通永久分支：与 Sidechat 不同，新会话会进入手机首页会话列表。 */
@@ -2880,17 +3509,30 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return () => clearInterval(t);
   }, [effectiveArchivedView, connState, sessionsLoaded, hasRuntime, sessionId, setRuntime]);
 
-  // 消息韧性：首次拉取失败（断连窗口 / 超时 / 限速被静默吞）时每 2.5s 补拉
-  //（拿到即停）—— 否则空列表会一直停在「正在加载」，直到切会话/刷新才有出口。
+  // 消息韧性：首次拉取失败（断连窗口 / 超时 / 限速被静默吞）时补拉（拿到即停）——
+  // 否则空列表会一直停在「正在加载」，直到切会话/刷新才有出口。
+  // 快档 2.5s 打满 FIRST_PAINT_RETRY_FAST_TRIES 次后转慢档**继续补**，而不是彻底
+  // 停手：正常重连会经 reconnecting/authenticating 回到 ready，connState 变化让本
+  // effect 重挂、预算随之重置；但「僵尸 socket（浏览器不派发 onclose）+ 静止会话
+  // （没有任何 invalidate/turnEnded 去驱动 refetch）」这条路上 connState 恒为 ready
+  // 且无事件，旧实现（12 次即 clearInterval）会把页面永久钉在「加载中…」。
+  // 慢档只在 tailLoaded=false 期间存在（成功即因依赖变化卸载），不是常驻轮询。
   useEffect(() => {
     if (connState !== 'ready' || !listLoaded || tailLoaded) return;
+    let alive = true;
     let tries = 0;
-    const t = setInterval(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = (): void => {
+      if (!alive) return;
       tries += 1;
       void startInitialLoad();
-      if (tries >= 12) clearInterval(t);
-    }, 2500);
-    return () => clearInterval(t);
+      timer = setTimeout(tick, tries < FIRST_PAINT_RETRY_FAST_TRIES ? FIRST_PAINT_RETRY_FAST_MS : FIRST_PAINT_RETRY_SLOW_MS);
+    };
+    timer = setTimeout(tick, FIRST_PAINT_RETRY_FAST_MS);
+    return () => {
+      alive = false;
+      if (timer) clearTimeout(timer);
+    };
   }, [connState, listLoaded, tailLoaded, startInitialLoad]);
 
     // 回前台对账补拉：推送只达在线 conn，后台期间错过的 turnEnded/invalidate
@@ -3025,7 +3667,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     hasRace ||
     showGoalPill ||
     showLivePill ||
-    showChangesPill;
+    showChangesPill ||
+    showShadowRefusalPill;
   const railsVis = useEnterLeave(railsActive, 200);
   // rails 行条只承载待合流提交/冲突的强提醒，未提交改动仅以徽标金色轻提示。
   // 徽标色调唯一数据源 = remoteStore.pendingMerge 共享快照（同桌面 Sidebar
@@ -3066,15 +3709,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     (text: string) => {
       // copyText 永不抛（非安全上下文下 navigator.clipboard 是 undefined），
       // 用返回值决定提示：旧写法的 .catch 接不住属性访问的同步抛。
-      void copyText(text).then((ok) => showToast(t(ok ? 'copied' : 'copyFailed')));
+      // 用模块级 translate 而非 useT() 的 t：后者每次渲染返回新闭包，进 deps
+      // 会让本回调身份每渲染都变，进而把下游 streamCtx 的 useMemo 打穿
+      // （渲染项 memo 全线失效）。translate 在调用时读当前语言，语义等价。
+      void copyText(text).then((ok) => showToast(translate(ok ? 'copied' : 'copyFailed')));
     },
-    [showToast, t],
+    [showToast],
   );
 
   const handleRequestUndo = useCallback(
     (msgId: string, text: string) => {
       if (busy || undoing) {
-        showToast(t('undoBusyToast'));
+        showToast(translate('undoBusyToast'));
         return;
       }
       setUndoTarget({ msgId, text });
@@ -3084,7 +3730,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         .then((res) => setUndoPreview(res))
         .catch(() => setUndoPreview(null));
     },
-    [busy, undoing, sessionId, showToast, t],
+    [busy, undoing, sessionId, showToast],
   );
 
   const handleConfirmUndo = useCallback(async (): Promise<void> => {
@@ -3138,7 +3784,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setUndoPreview(undefined);
 
       // 3. 异步对账刷新尾部
-      void loadTailWindow(sessionId, REFRESH_TAIL)
+      void loadTailWindow(sessionId, REFRESH_TAIL, { adaptive: true })
         .then((r) => {
           if (r && activeSessionIdRef.current === sessionId) {
             const merged = mergeTailWindow(windowRef.current, r.total, r.items);
@@ -3194,7 +3840,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         nonce,
         ...(attachments ? { attachments } : {}),
         ...(files ? { fileAttachments: files } : {}),
-      }, sendTimeoutMs(attachments));
+      }, sendTimeoutMs(attachments, 15_000, text));
       expectId = r.messageId ?? localId;
       if (optimistic) {
         setPending((p) => p.map((x) => (x.id === localId ? { ...x, id: expectId } : x)));
@@ -3226,6 +3872,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         // 队列自动补发走 silentError：失败反馈由 sendHead 按退避节流，防刷屏。
         if (code === 4003) showToast('会话已关闭');
         else if (code === -32602 && err instanceof RpcError && err.message.includes('attachment')) showToast('图片过大或格式不支持');
+        // 发送类文本已无产品级字数上限（2026-09-28）；撞到传输层护栏（8M 字符）
+        // 属异常，必须如实报出原因而不是笼统的「发送失败」。
+        else if (code === -32602 && err instanceof RpcError && err.message.includes('text too long')) showToast(isZh ? '内容过长，超出单条消息上限' : 'Message too long');
         else if (code !== 4009) showToast('发送失败，请重试'); // 4009 由调用方转排队
       }
       return { ok: false, code, nonce };
@@ -3286,7 +3935,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         nonce,
         ...(attachments ? { attachments } : {}),
         ...(fileAtts ? { fileAttachments: fileAtts } : {}),
-      }, sendTimeoutMs(attachments));
+      }, sendTimeoutMs(attachments, 15_000, text));
       const expectId = r.messageId ?? localId;
       setPending((p) => p.map((x) => (x.id === localId ? { ...x, id: expectId } : x)));
       void refetchLadder(expectId);
@@ -3429,7 +4078,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
       setDraftFiles(sessionId, []);
       setEnqueuing(true);
       try {
-        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}), ...(fileAtts ? { fileAttachments: fileAtts } : {}), ...(asGoal ? { goal: true } : {}) }, sendTimeoutMs(atts, 20_000));
+        await client.call('session.enqueue', { sessionId, text, clientId, ...(atts ? { attachments: atts } : {}), ...(fileAtts ? { fileAttachments: fileAtts } : {}), ...(asGoal ? { goal: true } : {}) }, sendTimeoutMs(atts, 20_000, text));
         showToast('已加入队列 · 桌面同步可见');
       } catch (err) {
         removeQueued(sessionId, clientId); // 委托失败：撤下乐观 synced 镜像
@@ -3494,7 +4143,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           nonce: head.retryNonce ?? crypto.randomUUID(),
           ...(head.imageDatas?.length ? { attachments: head.imageDatas } : {}),
           ...(head.fileAttachments?.length ? { fileAttachments: head.fileAttachments } : {}),
-        }, sendTimeoutMs(head.imageDatas));
+        }, sendTimeoutMs(head.imageDatas, 15_000, head.text));
         return { ok: true };
       } catch (err) {
         return { ok: false, code: err instanceof RpcError ? err.code : undefined };
@@ -3833,13 +4482,19 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   // 经 useDripText 按 40ms 节拍匀速释放成打字机（纯客户端平滑，零流量成本）。
   // ended（回合收尾）：立即定格全量，live 气泡留到落盘 refetch 前缀覆盖后自然让位。
   const streamText = useDripText(stream?.text ?? '', !!stream && !stream.ended);
-  let streamForMerge: { turnId: number; text: string } | null = null;
-  if (stream && streamText.trim()) {
+  // 流式回显入参**必须 useMemo 稳定身份**：字面量每渲染新建会让下游 echo / shown /
+  // items 的 useMemo 全部失效重算 —— 而 drip 每 40ms 就重渲染一次，等于每拍把
+  // 400+ 项重新折叠一遍（真机实测：FPS 1.9、输入回显 30s 超时）。
+  // `streamStartRef` 的回合起点重置是**有意的渲染期派生态**（React 官方模式）：
+  // StrictMode 双调用下由 turnId 守卫保证幂等。**勿改成 useEffect** —— 那会让
+  // live 气泡的 createdAt 晚一个提交，ThinkingBlock 走表等端到端时序随之漂移。
+  const streamForMerge = useMemo<{ turnId: number; text: string } | null>(() => {
+    if (!stream || !streamText.trim()) return null;
     if (streamStartRef.current.turnId !== stream.turnId) {
       streamStartRef.current = { turnId: stream.turnId, at: Date.now() };
     }
-    streamForMerge = { turnId: stream.turnId, text: streamText };
-  }
+    return { turnId: stream.turnId, text: streamText };
+  }, [stream, streamText]);
   const echo = useMemo(
     () => mergeStreamEcho(messages, streamForMerge, streamStartRef.current.at),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -3858,6 +4513,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useLayoutEffect(() => {
     const el = listRef.current;
     if (!el) return;
+    if (jumpLockRef.current.active) return; // 定位事务独占滚动写入权（写 scrollTop 会腰斩平滑滚动）
     if (stickToBottomRef.current && !touchActiveRef.current && !userInterruptRef.current && !upwardGestureRef.current) {
       el.scrollTop = el.scrollHeight;
       setAtBottom(true);
@@ -3922,6 +4578,49 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     return () => clearTimeout(t);
   }, [session, listLoaded, sessionId]);
 
+  // 文件引用预览仅 work 会话有意义（chat 会话底层是 scratch 临时目录，桌面
+  // FileChip 对非 work 会话同样静默无动作）；文件魔法贴、正文 Markdown 本地链接、
+  // 计划评审与赛马最终方案正文共用这一个闸口。
+  // **必须定义在早退分支（!listLoaded / !session）之前**：streamCtx 的 useMemo 引用它，
+  // 若仍留在下方，useMemo 会成为条件 hook（React #310），且闭包内的
+  // used-before-declaration 连 TS 与 hooks-guard 都拦不住 —— 首渲染即 ReferenceError 白屏。
+  const canOpenFileRef = session?.chatMode === 'work' && !effectiveArchivedView ? openFileRefPreview : undefined;
+
+  // 渲染项上下文：**身份必须稳定**，否则 RenderItemNode 的 memo 全部失效 ——
+  // 每次渲染新建字面量 = 400+ 项每 40ms 全量重渲染（真机实测 FPS 1.9 / 回显 30s 超时）。
+  // 依赖全部经 useCallback/useMemo 收敛；其中 onBusyUndoClick 与 userPreviews 在此
+  // 就地 useCallback，且回调体一律走模块级 translate —— useT() 的 t 每次渲染返回
+  // 新闭包，进了 deps 就会把本 useMemo 打穿（这是本改动最隐蔽的失效点）。
+  const onBusyUndoClick = useCallback(() => showToast(translate('undoBusyToast')), [showToast]);
+  const userPreviews = useCallback((id: string) => previews[id] ?? userImages[id], [previews, userImages]);
+  const canUndo = !effectiveArchivedView && !busy && !undoing;
+  // 流项渲染口径统一收在 StreamItems（与赛马执行过程抽屉共用同一出口）：
+  // 思考卡 / 活动窗 / 工具卡 / 审批提问行 / Markdown 气泡 / 回合统计行。
+  const streamCtx = useMemo<StreamRenderContext>(
+    () => ({
+      sessionEngine: session?.engine,
+      sessionModelId: session?.modelId,
+      turnTexts,
+      onToast: showToast,
+      onOpenApproval: openApprovalFor,
+      onCopyUserPrompt: handleCopyQuestion,
+      onRequestUndo: handleRequestUndo,
+      canUndo,
+      onBusyUndoClick,
+      onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
+      onOpenFileRef: canOpenFileRef,
+      onOpenSelection: openSelectionView,
+      busy,
+      userPreviews,
+    }),
+    [
+      session?.engine, session?.modelId, turnTexts, showToast, openApprovalFor,
+      handleCopyQuestion, handleRequestUndo, canUndo, onBusyUndoClick,
+      effectiveArchivedView, handleImplementPlan, canOpenFileRef, openSelectionView,
+      busy, userPreviews,
+    ],
+  );
+
   // 列表尚未加载（F5 直达 / 重连中）：不能据此判定「已删除」。
   if (!listLoaded) {
     return (
@@ -3960,29 +4659,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     );
   }
 
-  // 文件引用预览仅 work 会话有意义（chat 会话底层是 scratch 临时目录，桌面
-  // FileChip 对非 work 会话同样静默无动作）；文件魔法贴、正文 Markdown 本地链接、
-  // 计划评审与赛马最终方案正文共用这一个闸口。
-  const canOpenFileRef = session?.chatMode === 'work' && !effectiveArchivedView ? openFileRefPreview : undefined;
-
-  // 流项渲染口径统一收在 StreamItems（与赛马执行过程抽屉共用同一出口）：
-  // 思考卡 / 活动窗 / 工具卡 / 审批提问行 / Markdown 气泡 / 回合统计行。
-  const streamCtx: StreamRenderContext = {
-    sessionEngine: session?.engine,
-    sessionModelId: session?.modelId,
-    turnTexts,
-    onToast: showToast,
-    onOpenApproval: openApprovalFor,
-    onCopyUserPrompt: handleCopyQuestion,
-    onRequestUndo: handleRequestUndo,
-    canUndo: !effectiveArchivedView && !busy && !undoing,
-    onBusyUndoClick: () => showToast(t('undoBusyToast')),
-    onImplementPlan: effectiveArchivedView ? undefined : handleImplementPlan,
-    onOpenFileRef: canOpenFileRef,
-    onOpenSelection: openSelectionView,
-    busy,
-    userPreviews: (id) => previews[id] ?? userImages[id],
-  };
+  // canOpenFileRef / streamCtx 已上移到早退分支之前（稳定身份 + 避免条件 hook）。
 
   return (
     <div className="flex h-full flex-col">
@@ -4212,7 +4889,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                       data-message-ids={renderItemMessageIds(it).join(' ')}
                       className={`min-w-0 max-w-full ${fresh ? 'history-row-in' : ''}`}
                     >
-                      <RenderItemNode it={it} ctx={streamCtx} />
+                      {/* 工具卡按需拉大正文要用 sessionId（缓存键 + RPC 入参）：
+                          在此注入一次，避免穿过 StreamItems → MessageBubble 多层透传。 */}
+                      <SessionIdContext.Provider value={sessionId}>
+                        <RenderItemNode it={it} ctx={streamCtx} />
+                      </SessionIdContext.Provider>
                     </div>
                   );
                 })}
@@ -4275,7 +4956,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 永远在最顶上；下方还有行条时补分隔线（桌面 TopRails 同款）。
                 图标槽与队列行统一定宽 20px 居中（h-5 w-5）+ gap-1.5，防中心轴错位。 */}
             {mergeBar && (
-              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill) ? '1px solid var(--line)' : undefined }}>
+              <div style={{ borderBottom: (cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill || showShadowRefusalPill) ? '1px solid var(--line)' : undefined }}>
                 <button
                   onClick={() => {
                     haptics.impact('light');
@@ -4313,7 +4994,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             {cronRail && (
               <CronRail
                 sessionId={sessionId}
-                separator={queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill}
+                separator={queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill}
               />
             )}
             {queueVis.mounted && (
@@ -4321,7 +5002,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 className={queueVis.leaving ? 'rail-row-out' : ''}
                 style={{
                   borderTop: (mergeBar || cronRail) ? '1px solid var(--line)' : undefined,
-                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showChangesPill ? '1px solid var(--line)' : undefined,
+                  borderBottom: showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill ? '1px solid var(--line)' : undefined,
                   pointerEvents: queueVis.leaving ? 'none' : undefined,
                 }}
               >
@@ -4437,7 +5118,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 sessionId={sessionId}
                 messages={messages}
                 running={sessionRunning}
-                separatorBottom={hasRace || showGoalPill || showLivePill || showChangesPill}
+                separatorBottom={hasRace || showGoalPill || showLivePill || showShadowRefusalPill || showChangesPill}
               />
             )}
             {hasRace && <MobileRaceStatusPill sessionId={sessionId} onOpenFile={canOpenFileRef} />}
@@ -4470,12 +5151,21 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 onOpen={() => setShowLive(true)}
               />
             )}
+            {/* 影子 git 判拒行条（桌面 ShadowGitRail 同构）：工作区级能力状态，排变更条之前
+                （「能力缺失」先于「有改动」）；整行点按展开说明，左滑隐藏。 */}
+            {showShadowRefusalPill && shadowRefusal && (
+              <ShadowGitPill
+                sessionId={sessionId}
+                refusal={shadowRefusal}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
+              />
+            )}
             {/* 变更行条：存在代码变更时浮现，整行点按直达变更抽屉；X 关闭后有新变更自动重现。 */}
             {showChangesPill && (
               <ChangesStatusPill
                 sessionId={sessionId}
                 entries={changes}
-                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill}
+                separator={!!mergeBar || !!cronRail || queueVis.mounted || showPlanPill || hasRace || showGoalPill || showLivePill || showShadowRefusalPill}
                 onOpen={() => void openChangesSheet()}
               />
             )}
@@ -4784,6 +5474,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                               );
                             })()}
 
+                            {/* 计划模式：引擎无 Plan 轴时整行隐藏（与桌面 Composer
+                                的 planSupported 同表门控；dsh 恒 false）。 */}
+                            {planCapable && (
                             <div className="flex items-center gap-2.5 rounded-xl px-2.5 py-2 text-[13px]">
                               <span className="flex h-5 w-5 shrink-0 items-center justify-center">
                                 <ClipboardList size={14} className={isPlan ? 'text-accent' : 'text-ink-soft'} />
@@ -4805,6 +5498,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                                 {isPlan ? (isZh ? '已开启' : 'ON') : (isZh ? '已关闭' : 'OFF')}
                               </button>
                             </div>
+                            )}
 
                             {/* 目标模式：引擎不支持原生 Goal 时整行隐藏（支持则保留，同桌面 Composer）。 */}
                             {goalCapable && (
@@ -5486,6 +6180,39 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             <div className="mt-3 grid grid-cols-2 gap-2">
               {engines.filter((e) => e.available).map((e) => {
                 const isCurrent = e.id === session.engine;
+                // dsh 是唯一有「模式」的引擎：切过去时必须一并定下 agent preset
+                // （引擎侧会话跑过首回合即锁死，事后改不了）。故它不渲染成单个按钮，
+                // 而是展开为「标题 + 每个模式一个按钮」—— 与桌面 EngineBadge 的
+                // dsh 模式子项同构。
+                if (e.id === 'dsh' && dshPresets.length > 0) {
+                  return (
+                    <div key={e.id} className="col-span-2 mt-1">
+                      <div className="mb-1.5 flex items-center gap-2 px-1 text-[11px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+                        <EngineIcon engine="dsh" size={12} />
+                        {e.label}
+                      </div>
+                      <div className="grid grid-cols-2 gap-2">
+                        {dshPresets.map((p) => (
+                          <button
+                            key={p.id}
+                            disabled={forkingEngine !== null || engineSwitchPlanning !== null}
+                            onClick={() => void requestEngineSwitch('dsh', p.id)}
+                            className="flex items-center gap-2 rounded-xl px-3 py-2 text-left text-[13px] text-ink transition active:scale-[0.98] active:bg-bg-hover"
+                            style={{
+                              border: isCurrent && p.isDefault
+                                ? '1px solid color-mix(in srgb, var(--accent) 55%, transparent)'
+                                : '1px solid color-mix(in srgb, var(--line) 60%, transparent)',
+                              background: isCurrent && p.isDefault ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : undefined,
+                            }}
+                          >
+                            <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                            {(forkingEngine === 'dsh' || engineSwitchPlanning === 'dsh') && <BrandSpinner size={12} color="var(--accent)" />}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                }
                 return (
                   <button
                     key={e.id}
@@ -5575,6 +6302,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         onClose={() => setShowUsageSheet(false)}
         sessionId={sessionId}
         messages={messages}
+        // 归档会话不在 `sessions` 里（只存在于 `archivedSessions`）——
+        // 判据来源必须用本页已按 archivedView 解析好的 `session`。
+        sessionCreatedAt={session?.createdAt}
       />
       {/* 对话导出抽屉 */}
       <ExportSheet
@@ -5669,24 +6399,50 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }}
       />
       {/* 切引擎预检判超载（tier='over'）：全量种子装不下目标窗口，**不静默裁剪** ——
-          摆出实测 tokens / 目标窗口 / 占比，由用户在「取消 / 仅带最近 N 轮」里显式选。
-          确认即按 recent 档发起 forkToEngine（有损但用户知情且亲选）。 */}
+          摆出实测 tokens / 目标窗口 / 占比，由用户在「取消 / 正文全留」里显式选。
+          「正文全留」是**唯一**的有损档 —— 2026-09-27 用户口径（各位置一律能无损则
+          无损、不够则最大可能保留信息）下，「仅带最近 N 轮」已删除；窗口未知时
+          （该档预算的分母就是窗口）连它也不给，只剩「取消」并说明真实出路。
+          本框刻意**不给确认键**（不传 confirmLabel/onConfirm）：不存在「仍然全量切」
+          这条路 —— 全量种子已超窗，切过去的第一条请求必被拒；摆一个注定失败的按钮
+          只会让人以为还有无损出路。
+          文案里**不写**「先压缩再试」：种子由 IR 历史全量重建，压缩不改交接量。 */}
       <ConfirmDialog
         open={engineSwitchOverOpen}
         title={t('engineSwitchOverTitle')}
-        message={t('engineSwitchOverBody', {
-          tokens: engineSwitchOver ? groupDigits(engineSwitchOver.plan.estTokens) : '',
-          window: engineSwitchOver?.plan.window ? groupDigits(engineSwitchOver.plan.window) : '—',
-          pct: engineSwitchOver?.plan.ratio != null ? `${Math.round(engineSwitchOver.plan.ratio * 100)}%` : '—',
-        })}
-        confirmLabel={t('engineSwitchOverRecent', { n: DEFAULT_ENGINE_SWITCH_RECENT_TURNS })}
-        onConfirm={() => {
-          const target = engineSwitchOver?.engineId;
-          setEngineSwitchOverOpen(false);
-          if (target) {
-            void forkToEngine(target, { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS });
-          }
-        }}
+        message={[
+          t('engineSwitchOverBody', {
+            tokens: engineSwitchOver ? groupDigits(engineSwitchOver.plan.estTokens) : '',
+            window: engineSwitchOver?.plan.window ? groupDigits(engineSwitchOver.plan.window) : '—',
+            pct: engineSwitchOver?.plan.ratio != null ? `${Math.round(engineSwitchOver.plan.ratio * 100)}%` : '—',
+          }),
+          keepProseFitDetail(t, engineSwitchOver?.plan ?? null),
+          // 窗口未知 ⇒ 「正文全留」档按契约不给（预算分母是窗口）。**必须说明原因**：
+          // 此前它是静默消失的，用户看到的是「说好的那一档呢」（本轮报障之一）。
+          engineSwitchOver?.plan.keepProseFit
+            ? ''
+            : engineSwitchOver?.plan.window == null
+              ? t('engineSwitchOverKeepProseNoWindow')
+              : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n')}
+        {...(engineSwitchOver?.plan.keepProseFit
+          ? {
+              // kept=0 是会真实出现的（地板本身超预算）→ 换一句读得通的文案（与桌面同键）。
+              secondaryLabel:
+                engineSwitchOver.plan.keepProseFit.keptToolOutputs > 0
+                  ? t('engineSwitchOverKeepProse', { kept: String(engineSwitchOver.plan.keepProseFit.keptToolOutputs) })
+                  : t('engineSwitchOverKeepProseNone'),
+              onSecondary: () => {
+                const target = engineSwitchOver?.engineId;
+                const preset = engineSwitchOver?.agentPreset;
+                setEngineSwitchOverOpen(false);
+                // 切点不传：由主进程按预检同一个函数算（传了就是第二份口径）。
+                if (target) void forkToEngine(target, { mode: 'keep-prose' }, undefined, preset);
+              },
+            }
+          : {})}
         onClose={() => setEngineSwitchOverOpen(false)}
       />
     </div>

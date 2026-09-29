@@ -74,6 +74,26 @@ const LEGACY: ToolCallMsg = {
   task: { progress: { line: '', events: [{ kind: 'tool_call', title: 'EVENT_MARKER' }] } },
 };
 
+/** 结果摘要已被转录正文覆盖的卡（真机主路径：摘要 == 末条正文，6111 字那张即此形）。 */
+const DUP_SUMMARY = 'DUP_BODY_MARKER'.repeat(6); // 72 字 > 短摘要阈值
+const REDUNDANT: ToolCallMsg = {
+  ...BASE,
+  id: 'm-dup',
+  status: 'completed',
+  detail: DUP_SUMMARY,
+  task: {
+    progress: {
+      line: '',
+      transcript: [
+        { seq: 1, kind: 'text', text: 'EARLIER_MARKER', ts: 1 },
+        { seq: 2, kind: 'tool_call', text: 'Read', toolCallId: 'c9', ts: 2 },
+        { seq: 3, kind: 'tool_result', output: 'OUT', toolCallId: 'c9', ok: true, ts: 3 },
+        { seq: 4, kind: 'text', text: DUP_SUMMARY, ts: 4 }, // 末条正文 == 摘要
+      ],
+    },
+  },
+};
+
 let host: HTMLDivElement;
 let root: Root;
 
@@ -420,6 +440,90 @@ describe('派发提问与顶层详情回归', () => {
     expect(el.textContent).not.toContain('TAIL_MARKER');
   });
 
+  it('过程区只有一条入口分隔线：stats 与转录不再各画一条（旧实现三根连排横线 → 红）', async () => {
+    const el = await render({
+      ...DONE,
+      task: {
+        ...DONE.task,
+        taskPrompt: 'PROMPT_MARKER',
+        subagent: { stats: { totalTokens: 123, totalDurationMs: 2300, totalToolUseCount: 7 } },
+      },
+    });
+    await toggleCard(el);
+    // stats 数值行本身不再挂 border-b（旧实现有，纯冗余）。
+    const statsRow = [...el.querySelectorAll<HTMLElement>('div')].find((d) => d.textContent === '⚡ 123 tok⏱️ 2.3s🔧 7 tools');
+    expect(statsRow, '找不到 stats 数值行').toBeTruthy();
+    expect(statsRow!.className).not.toContain('border-b');
+    // 卡内（展开面板内）水平线总数：过程区入口 1 条 + 结果摘要段 1 条。
+    const panel = statsRow!.closest('.collapsible') ?? el;
+    const lines = [...panel.querySelectorAll<HTMLElement>('div')].filter((d) => {
+      const c = d.className;
+      return /(^|\s)border-t(\s|$)/.test(c) || /(^|\s)border-b(\s|$)/.test(c);
+    });
+    expect(lines.length, '展开面板内水平线数量（旧实现 4 条 → 新实现 2 条）').toBe(2);
+  });
+
+  it('减线不丢模块身份：用量与结论各有自己的段标签（不靠分隔线也能辨出是两块）', async () => {
+    // 用户要求：线可以少，但「该要的类别之间还是需要能体现属于不同模块」。
+    // 卡内既有设计语言本就靠标签立身份（任务 / 结果摘要 / 执行过程），故 stats 并入
+    // 过程区后补「用量」标签，与结果摘要的「结果摘要」标签各自成立。
+    const el = await render({
+      ...DONE,
+      task: {
+        ...DONE.task,
+        taskPrompt: 'PROMPT_MARKER',
+        subagent: { stats: { totalTokens: 123, totalDurationMs: 2300, totalToolUseCount: 7 } },
+      },
+    });
+    await toggleCard(el);
+    const text = el.textContent ?? '';
+    expect(text).toContain('Usage'); // 用量段标签（测试环境为英文文案）
+    expect(text).toContain('Summary'); // 结果摘要段标签
+    // 两个标签是两个不同元素，各自独立存在（不是同一份文本）。
+    const labels = [...el.querySelectorAll<HTMLElement>('div')].filter(
+      (d) => d.textContent === 'Usage' || d.textContent === 'Summary',
+    );
+    expect(labels.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('摘要已被转录正文覆盖 → 卡尾不再重复渲染（旧实现两个 6111 字 → 红）', async () => {
+    const el = await render(REDUNDANT);
+    await toggleCard(el);
+    const text = el.textContent ?? '';
+    // 正文仍在（末条气泡可见、未被抑制），且**只出现一次**。
+    expect(text).toContain('DUP_BODY_MARKER');
+    expect(text.match(/DUP_BODY_MARKER/g)).toHaveLength(6); // 6 次 = 一条 72 字文本，不是两条
+    // 结果摘要段标签不出现（被抑制）；正文没被吞。
+    expect(text).not.toContain('Summary');
+    // 前面的中间陈述正文被折进 `Worked for`（折叠区默认收起，故不在此断言其可见性）——
+    // 它仍在 DOM 之外的折叠内容里，展开 Worked 行才可见，这不是抑制造成的。
+    expect(text).toContain('Worked for');
+  });
+
+  it('摘要未被覆盖（真正不同）→ 摘要段照旧渲染', async () => {
+    const el = await render({ ...REDUNDANT, detail: 'DIFFERENT_CONCLUSION_MARKER' });
+    await toggleCard(el);
+    const text = el.textContent ?? '';
+    expect(text).toContain('Summary'); // 摘要段在
+    expect(text).toContain('DIFFERENT_CONCLUSION_MARKER');
+  });
+
+  it('无转录（旧卡）→ 摘要段照旧渲染（判据恒 false）', async () => {
+    const el = await render(LEGACY);
+    await toggleCard(el);
+    expect(el.textContent).toContain('SUMMARY_MARKER');
+  });
+
+  it('派发回执卡（receipt）→ 回执文案不被等价去重抑制', async () => {
+    // 回执文案是派发 ack 不是结论；即使它恰好出现在转录里也必须照常展示。
+    const el = await render({
+      ...REDUNDANT,
+      task: { ...REDUNDANT.task, receipt: true, taskPrompt: 'PROMPT_MARKER' },
+    });
+    await toggleCard(el);
+    expect(el.textContent).toContain('DUP_BODY_MARKER');
+  });
+
   it('旧记录放大仍有输出，但不伪造提问', async () => {
     const el = await render(RUNNING);
     await act(async () => { el.querySelector('[role="button"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true })); });
@@ -524,6 +628,12 @@ describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / �
     // 底缘 card-sweep 表达（badge 可见 ⟹ active && !wait ⟹ 动效必然在跑），文案不重复。
     expect(badge?.textContent?.toLowerCase()).not.toContain('running');
     expect(badge?.className).toContain('bg-accent/10');
+    // 描边必须画在盒内（`ring-inset`）：`ring-1` 是 box-shadow，绘制在 border-box 之外
+    // （每边 +1px），而同一行的角色/模型 chip 没有 ring —— 微标会比邻居大 2px
+    // （用户实拍「这个后台标签没必要比旁边标签大吧？」）。像素实测：去掉 ring-inset
+    // 绘制盒 20 device px vs 邻居 18；加上后三者同为 18。
+    // 反例自检：删掉 `ring-inset` 即红（实测见 scripts/subagent-badge-probe.cjs --revert-ring）。
+    expect(badge?.className).toContain('ring-inset');
     // 与微标同时在场：星轨公转动效必须在运行期存在（「运行中」从词面移除的前提）。
     expect(el.querySelector('.engine-orbit-ring')).toBeTruthy();
   });

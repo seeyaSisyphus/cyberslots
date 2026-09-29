@@ -1,11 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, ChevronRight, ChevronUp, Image, Info, Lightbulb, Play, Copy, Check, Target, Terminal } from 'lucide-react';
 
 import type { RemoteMessage, RemoteRaceResult } from '../rpc/protocol';
 import { BrandSpinner } from './BrandSpinner';
 import { Lightbox } from './Lightbox';
 import { PromptActionMenu } from './PromptActionMenu';
-import { RowIconSlot, ThinkingBlock } from './TurnParts';
+import { LongBodyMd, RowIconSlot, ThinkingBlock } from './TurnParts';
 import { useLongPress } from '../hooks/useLongPress';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
@@ -18,6 +18,8 @@ import FileIcon from './workspace/fileIcons';
 import type { RemoteSelectionRef } from '../rpc/protocol';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
+import { ConfirmDialog } from './ConfirmDialog';
+import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -44,6 +46,7 @@ export function MessageBubble({
   onOpenFileRef,
   onOpenSelection,
   busy = false,
+  foldLongBody = false,
 }: {
   msg: RemoteMessage;
   previews?: string[];
@@ -56,6 +59,9 @@ export function MessageBubble({
   onOpenFileRef?: (path: string) => void;
   /** 选区/批注魔法贴点击打开快照查看。 */
   onOpenSelection?: (messageId: string, ref: RemoteSelectionRef) => void;
+  /** AI 正文超阈值默认收起（opt-in；只有子代理转录传 true —— 主对话正文是用户要连读
+   *  的回答，不因为长就加一次点击）。折叠件见 TurnParts.LongBodyMd。 */
+  foldLongBody?: boolean;
   busy?: boolean;
 }): JSX.Element | null {
   // 图片灯箱：本气泡内任意图（附件预览/markdown 图）共用一个全屏查看器。
@@ -94,7 +100,11 @@ export function MessageBubble({
       }
       return (
         <>
-          <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
+          {foldLongBody ? (
+            <LongBodyMd text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
+          ) : (
+            <Md text={msg.text} onImage={setZoom} streaming={msg.streaming} onOpenFileRef={onOpenFileRef} />
+          )}
           <Lightbox srcs={zoom ? [zoom] : []} index={zoom ? 0 : null} onIndexChange={() => {}} onClose={() => setZoom(null)} />
         </>
       );
@@ -141,17 +151,9 @@ export function MessageBubble({
       );
     case 'system':
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
-      if (msg.text.startsWith('⇄'))
-        return (
-          <div
-            className="flex items-center gap-3 py-1 text-[11px] text-ink-faint min-w-0 max-w-full px-2"
-            style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
-          >
-            <span className="h-px flex-1 bg-line" />
-            <span className="shrink-0">{msg.text}</span>
-            <span className="h-px flex-1 bg-line" />
-          </div>
-        );
+      if (msg.text.startsWith('⇄')) {
+        return <EngineSwitchDivider msg={msg} />;
+      }
       // 安静的左对齐小字提示行（后台任务完成公告、goal 完成公告等），不加高亮框不居中。
       // 结构化公告（notice.type='bgDone'）按**本机 locale** 重渲染：落盘 text 是桌面
       // 合成那一刻的定型文案，手机语言独立于桌面（见 @shared/bgNotice）。
@@ -168,10 +170,52 @@ export function MessageBubble({
             : sanitizeGoalSystemMessage(msg.text)}
         </div>
       );
+
     default:
       // turn_end 由 TurnStats 渲染（SessionPage 管线分流），不经过本组件。
       return null;
   }
+}
+/** 引擎切换分割线 — 单行居中防溢出，带 ⓘ 弹层展示交接明细。 */
+function EngineSwitchDivider({ msg }: { msg: RemoteMessage & { kind: 'system' } }): JSX.Element {
+  const [detailOpen, setDetailOpen] = useState(false);
+  const t = useT();
+  const switchView = parseEngineSwitchDivider(msg);
+
+  return (
+    <>
+      <div
+        className="flex items-center gap-2.5 py-1 text-[11px] text-ink-faint min-w-0 max-w-full px-2"
+        style={{ color: 'var(--ink-faint)', overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+      >
+        <span className="h-px flex-1 min-w-[8px] bg-line" />
+        <div className="inline-flex items-center gap-1 shrink-0 max-w-[calc(100%-24px)] min-w-0">
+          <span className="truncate">{switchView.title}</span>
+          {switchView.detail && (
+            <button
+              type="button"
+              data-action="handover-detail"
+              onClick={() => setDetailOpen(true)}
+              className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-ink-faint active:bg-bg-hover active:text-ink transition"
+              aria-label={t('engineSwitchDetail')}
+            >
+              <Info size={12} />
+            </button>
+          )}
+        </div>
+        <span className="h-px flex-1 min-w-[8px] bg-line" />
+      </div>
+      {switchView.detail && detailOpen && (
+        <ConfirmDialog
+          open={detailOpen}
+          title={t('engineSwitchDetail')}
+          message={switchView.detail}
+          cancelLabel={t('close')}
+          onClose={() => setDetailOpen(false)}
+        />
+      )}
+    </>
+  );
 }
 
 /** 计划卡片 — 桌面 PlanDocCard 移动端同构：包含 💡 头部、复制、Markdown 正文及底部「按此计划实施」执行入口。 */

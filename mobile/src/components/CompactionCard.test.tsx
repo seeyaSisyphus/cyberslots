@@ -111,4 +111,27 @@ describe('CompactionCard (移动端)', () => {
     expect(container.textContent).toContain('−101k');
     expect(container.textContent).toContain('Saved');
   });
+
+  it('★ 移动端进行态与完成态统一声明 w-full 与 rounded-2xl（满宽整行对齐与零尺寸跳变）', () => {
+    act(() => {
+      root.render(<CompactionCard title="正在压缩上下文…" status="in_progress" />);
+    });
+    const inProgressEl = container.firstElementChild as HTMLElement;
+    expect(inProgressEl.className).toContain('w-full');
+    expect(inProgressEl.className).toContain('rounded-2xl');
+    expect(inProgressEl.className).toContain('px-3.5');
+
+    act(() => {
+      root.render(
+        <CompactionCard
+          title="已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k"
+          status="completed"
+        />,
+      );
+    });
+    const completedEl = container.firstElementChild as HTMLElement;
+    expect(completedEl.className).toContain('w-full');
+    expect(completedEl.className).toContain('rounded-2xl');
+    expect(completedEl.className).toContain('px-3.5');
+  });
 });

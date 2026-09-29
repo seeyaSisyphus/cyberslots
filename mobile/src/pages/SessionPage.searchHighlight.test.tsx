@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
 
 
-Element.prototype.scrollIntoView = vi.fn();
+const scrollIntoViewSpy = vi.fn();
+Element.prototype.scrollIntoView = scrollIntoViewSpy;
 
 vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
@@ -92,7 +93,7 @@ describe('SessionPage search highlight & scroll positioning', () => {
     vi.clearAllMocks();
   });
 
-  it('点击搜索结果携带 messageId 进入会话，自动平滑居中滚动并闪烁高亮', async () => {
+  it('点击搜索结果携带 messageId 进入会话：由定位事务接管落位并闪烁高亮', async () => {
     // 设置搜索高亮信号
     useRemoteStore.getState().setSearchHighlight({
       sessionId: 'sess-highlight-1',
@@ -110,16 +111,25 @@ describe('SessionPage search highlight & scroll positioning', () => {
       await vi.advanceTimersByTimeAsync(400);
     });
 
-    // 验证目标节点存在且被调用了 scrollIntoView
+    // 目标节点存在，且由定位事务挂上 search-flash 脉冲高亮（落点 + 高亮原子完成）
     const targetEl = host.querySelector('[data-msg-id="m-target-1"]');
     expect(targetEl).not.toBeNull();
-    expect(Element.prototype.scrollIntoView).toHaveBeenCalledWith({
-      block: 'center',
-      behavior: 'smooth',
-    });
+    expect(targetEl?.classList.contains('search-flash')).toBe(true);
+
+    // 定位事务不再走 scrollIntoView 老路径（同会话第二套定位循环已消灭）：
+    // 本用例的 jsdom 无布局引擎，目标坐标与视口重合（距离 < 48px）→ 事务直接瞬移收口。
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    const scroller = host.querySelector('.session-scroll') as HTMLElement | null;
+    expect(scroller).not.toBeNull();
 
     // 验证高亮信号已被成功消费清空
     expect(useRemoteStore.getState().searchHighlight).toBeNull();
+
+    // 2 秒后事务自己的定时器摘掉高亮（观感与旧实现一致）
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(2000);
+    });
+    expect(targetEl?.classList.contains('search-flash')).toBe(false);
 
     await act(async () => {
       root.unmount();

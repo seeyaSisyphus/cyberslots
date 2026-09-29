@@ -4,7 +4,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { useRemoteStore } from '../store/remoteStore';
 import type { LocalImage } from '../store/remoteStore';
-import { addImageFiles } from './images';
+import { addImageFiles, sendTimeoutMs } from './images';
 
 describe('addImageFiles - 草稿图片与自包含 DataURL 保留', () => {
   const origCreate = URL.createObjectURL;
@@ -110,5 +110,45 @@ describe('addImageFiles - 草稿图片与自包含 DataURL 保留', () => {
     expect(s1DraftImages).toHaveLength(1);
     expect(s1DraftImages[0].mime).toBe('image/gif');
     expect(s1DraftImages[0].previewUrl).toMatch(/^data:image\/gif;base64,/);
+  });
+});
+
+/**
+ * 发送超时必须随**文本体积**一起缩放（2026-09-28 回归守卫）。
+ *
+ * 发送类文本已无产品级字数上限（见 rpcHandler 的 MAX_SEND_TEXT_CHARS）——
+ * 若超时仍只按附件缩放，一条 100 万字符的中文正文（≈3MB UTF-8）在 1Mbps 慢链路
+ * 上需 ≈24s > 15s 基线，会**确定性超时**：气泡被撤 → 本机队列兜底 → 补发时又
+ * 整帧重传，无限循环。本用例锁住「文本计入体积」这一口径。
+ */
+describe('sendTimeoutMs - 文本体积计入超时缩放', () => {
+  it('★ 无附件但正文极长时，超时随文本增长（不再是固定 15s）', () => {
+    const short = sendTimeoutMs(undefined, 15_000, '你好');
+    expect(short).toBe(15_000); // 短文本不放大，保持基线
+
+    // 100 万字符中文 ≈3MB UTF-8 → 按线性 125KB/s 计 24s → 15s + 24s = 39s
+    // （远高于旧口径的 15s；此处数值恰与附件整档公式 3×8s 相同，但口径是线性 floor）
+    const long = sendTimeoutMs(undefined, 15_000, '中'.repeat(1_000_000));
+    expect(long).toBe(39_000);
+    expect(long).toBeGreaterThan(15_000);
+  });
+
+  it('文本与附件同口径叠加，且仍受 120s 顶封顶', () => {
+    const atts = [{ dataBase64: 'a'.repeat(1_000_000) }];
+    // 附件 8s（既有步进） + 文本 24s（3MB ÷ 125KB/s） = 15 + 8 + 24 = 47s
+    expect(sendTimeoutMs(atts, 15_000, '中'.repeat(1_000_000))).toBe(47_000);
+    // 极端体量撞顶：不得越过服务端 nonce 去重 TTL（120s）
+    expect(sendTimeoutMs(atts, 15_000, '中'.repeat(50_000_000))).toBe(120_000);
+  });
+
+  it('短文本不额外加时（保住「响应丢失时快速降级本机队列」的既有意图）', () => {
+    // 取整为 0：几千字符的日常消息超时与改动前逐字一致
+    expect(sendTimeoutMs(undefined, 15_000, '你好')).toBe(15_000);
+    expect(sendTimeoutMs(undefined, 15_000, '中'.repeat(40_000))).toBe(15_000);
+  });
+
+  it('不传文本时行为与旧口径逐字一致（向后兼容）', () => {
+    expect(sendTimeoutMs(undefined)).toBe(15_000);
+    expect(sendTimeoutMs([{ dataBase64: 'a'.repeat(1_000_000) }])).toBe(23_000);
   });
 });
