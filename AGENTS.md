@@ -724,7 +724,7 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 
 260. **目录型引擎模型展示名跨端投影与移动端同构契约（强制）**：桌面端模型选择器（`Composer` / `modelDisplayLabel`）直读本地模型目录（`OmpCatalog`/`OpencodeCatalog`/`DshCatalog`/`CodexCatalog`）的 `displayName`；移动端不持有目录，必须由主进程（`RemoteService.buildRuntimeView`）通过 `models.labels` 同源下发（值域恒为当前会话可见集合，控帧体积）；手机端 `modelDisplayLabel` 优先消费 `labels[id]`，缺条目才回落原始 slug / 去 provider 前缀，严禁无目录数据时将裸技术 ID 暴露为展示名，确保两端改 `models.yml` 等本地配置后模型名同步展示。
 
-261. **赛马发令角色卡主行核心维度同构与引擎特有模式附属行契约（强制）**：桌面端（`RaceSetup`）与移动端（`RaceFireSheet`）赛马角色配置卡片主行必须保持全引擎 100% 绝对同构的核心 4 维度排布（`[角色名] + [引擎] + [模型] + [思考深度]`），严禁因某个引擎存在特有配置项（如 DSH 独有的 `agentPreset` 模式）借用或剥夺思考深度等模型核心维度槽位；DSH 模式选择仅对执行者（`Builder`）开放，双端必须统一下沉为卡片独立附属行呈现（桌面端另起一行、移动端以轻柔微细线 `border-t border-line/40` 下挂附属行并以内嵌 `SlidersHorizontal` 图标与右侧胶囊按钮交互），且在切换为非 DSH 引擎时附属行即刻收起、切回 DSH 重新恢复，发令提交时 `effort` 与 `agentPreset` 两项必须同时保真上送。
+261. **赛马发令角色卡主行核心维度同构与引擎特有模式附属行契约（强制）**：桌面端（`RaceSetup`）与移动端（`RaceFireSheet`）赛马角色配置卡片主行必须保持全引擎 100% 绝对同构的核心 4 维度排布（`[角色名] + [引擎] + [模型] + [思考深度]`），严禁因某个引擎存在特有配置项（如 DSH 独有的 `agentPreset` 模式）借用或剥夺思考深度等模型核心维度槽位；DSH 模式选择仅对执行者（`Builder`）开放，双端必须统一下沉为卡片独立附属行呈现（桌面端另起一行、移动端以轻柔微细线 `border-t border-line/40` 下挂附翼，左侧金色 `EngineIcon` 鲸鱼微标与模式标签，右侧直接内嵌 `Segmented size="sm"` 紧凑分段滑动胶囊原地直接点选，彻底消除二级弹窗与下钻），且在切换为非 DSH 引擎时附属行即刻收起、切回 DSH 重新恢复，发令提交时 `effort` 与 `agentPreset` 两项必须同时保真上送。
 
 262. **移动端工作区与项目分组折叠态天体星轨与去展开横条及名片化设置契约（强制）**：
    - **折叠态在跑天体星轨（PlanetOrbit）**：移动端首页折叠态下只要组内存在正在执行的会话（running / 投递在途 dispatching / 赛马进行中），左侧图标必须挂载微缩 `PlanetOrbit` 天体引力星轨动效（半径 10.5px 虚线圈 + 3 颗错峰脉冲四角星芒顺时针公转）并将图标点亮金色 `var(--accent)`，状态与右侧会话总数物理隔离彻底根除数字歧义；空闲态（无论折叠还是展开）左侧图标均保持中性软墨色（`var(--ink-soft)`），绝不常驻高亮反客为主抢夺正文视线；任务完成自动退场。

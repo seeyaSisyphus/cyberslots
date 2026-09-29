@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Mic, SlidersHorizontal, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Mic, Square, X } from 'lucide-react';
 
 import {
   SEED_EXCLUDED_ROLES,
@@ -26,6 +26,7 @@ import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
+import { Segmented } from './Segmented';
 import { SelectSheet, type SelectOption } from './SelectSheet';
 import { Sheet } from './Sheet';
 import { VoiceInputOverlay } from './VoiceInputOverlay';
@@ -53,7 +54,7 @@ const SEED_KIND_KEY: Record<SeedKind, MobileMsgKey> = {
   dup: 'raceSeedKindDup',
 };
 
-type RoleField = 'engine' | 'model' | 'effort' | 'preset';
+type RoleField = 'engine' | 'model' | 'effort';
 
 const FALLBACK_DEFAULTS: RemoteRaceDefaults = {
   enableRacerC: false,
@@ -577,10 +578,9 @@ export default function RaceFireSheet({
     if (!picker) return;
     setRole(picker.role, { effort: value });
   };
-  // dsh 模式（仅 builder 行且仅 dsh 引擎渲染附属行触发；选手/裁判/审计由主进程硬编码 standard）。
+  // dsh 模式附翼原地分段切换（仅 builder 行且仅 dsh 引擎渲染，免次级抽屉）。
   const pickPreset = (value: string): void => {
-    if (!picker) return;
-    setRole(picker.role, { agentPreset: value });
+    setRole('builder', { agentPreset: value });
   };
 
   const imagesReady = images.every((im) => im.dataBase64.length > 0);
@@ -964,28 +964,30 @@ export default function RaceFireSheet({
                       <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
                     </div>
 
-                    {/* dsh 模式（仅 Builder 行、仅 dsh 引擎）：作为附属行独立展示，
-                        不挤占主行的思考深度位，保持双端 4 字段心智对齐。 */}
+                    {/* DSH 模式附翼（仅 Builder 行、仅 dsh 引擎）：对齐新建对话采用同构附翼形态，
+                        金色小鲸鱼图标 + Segmented 紧凑滑动分段胶囊，原地直接切换，免次级抽屉。 */}
                     {showPreset && (
-                      <button
-                        type="button"
-                        onClick={() => setPicker({ role, field: 'preset' })}
-                        className="flex w-full items-center justify-between gap-2 px-2.5 py-1 text-left text-[11px] transition active:bg-bg-hover"
+                      <div
+                        className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5"
                         style={{
                           borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
                         }}
                       >
-                        <div className="flex items-center gap-1.5 shrink-0" style={{ color: 'var(--ink-faint)' }}>
-                          <SlidersHorizontal size={11} />
+                        <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+                          <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
                           <span>{t('agentPreset')}</span>
                         </div>
-                        <div className="flex min-w-0 items-center gap-1 truncate" style={{ color: 'var(--ink-soft)' }}>
-                          <span className="truncate font-medium">
-                            {cfg.agentPreset === 'minimal' ? t('agentPresetMinimal') : t('agentPresetStandard')}
-                          </span>
-                          <ChevronRight size={11} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
-                        </div>
-                      </button>
+                        <Segmented
+                          size="sm"
+                          value={cfg.agentPreset ?? 'standard'}
+                          options={[
+                            { id: 'standard', label: t('agentPresetStandard') },
+                            { id: 'minimal', label: t('agentPresetMinimal') },
+                          ]}
+                          onChange={(v) => pickPreset(v)}
+                          className="shrink-0"
+                        />
+                      </div>
                     )}
                   </div>
                 );
@@ -1083,19 +1085,6 @@ export default function RaceFireSheet({
             options={effortOptionsFor(pickerRole)}
             emptyText={t('raceFireEffortUnsupported')}
             onChange={(v) => pickEffort(v)}
-          />
-          {/* dsh 模式：仅 builder 行、仅 dsh 引擎可开（触发点在角色行的模式按钮）。 */}
-          <SelectSheet
-            open={pickerField === 'preset'}
-            onClose={() => setPicker(null)}
-            title={`${t(`raceRole${pickerRole[0].toUpperCase()}${pickerRole.slice(1)}` as never)} · ${t('agentPreset')}`}
-            value={roles[pickerRole].agentPreset ?? 'standard'}
-            options={[
-              { value: 'standard', label: t('agentPresetStandard') },
-              { value: 'minimal', label: t('agentPresetMinimal') },
-            ]}
-            searchable={false}
-            onChange={(v) => pickPreset(v)}
           />
         </>
       )}

@@ -159,30 +159,24 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     // 主行思考深度更新为 high
     expect(host.textContent).toContain('high');
 
-    // 2. 点击模式附属行，验证能弹出模式并切换为极简模式
-    const presetRow = Array.from(getBuilderCard().querySelectorAll('button')).find(
-      (b) => b.textContent?.includes('模式') && b.textContent?.includes('标准模式'),
+    // 2. 验证内联 Segmented 分段滑动胶囊：无需二级弹层，直接在卡内点击「极简模式」切换
+    const minimalBtn = Array.from(getBuilderCard().querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === '极简模式',
     );
-    expect(presetRow).toBeDefined();
-    click(presetRow!);
+    expect(minimalBtn).toBeDefined();
+    click(minimalBtn!);
 
     await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 20);
+      await promise;
     });
 
-    // 弹出模式选项：标准模式 / 极简模式（排除 host 内部）
-    const minimalOption = Array.from(document.body.querySelectorAll('button')).find(
-      (b) => !host.contains(b) && b.textContent?.trim() === '极简模式',
+    // 确认没有弹出 SelectSheet 二级抽屉
+    const extraSheets = Array.from(document.body.querySelectorAll('[role="dialog"], .bg-bg')).filter(
+      (el) => !host.contains(el),
     );
-    expect(minimalOption).toBeDefined();
-    click(minimalOption!);
-
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-
-    // 附属行更新为极简模式
-    expect(host.textContent).toContain('极简模式');
+    expect(extraSheets.length).toBe(0);
 
     // 3. 输入 prompt 并发令提交，校验 payloadRoles.builder 既含 effort 又含 agentPreset
     const promptArea = host.querySelector('textarea');
