@@ -7,7 +7,7 @@
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Mic, Square, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, CircleHelp, ImagePlus, Mic, SlidersHorizontal, Square, X } from 'lucide-react';
 
 import {
   SEED_EXCLUDED_ROLES,
@@ -73,7 +73,12 @@ const ALL_ROLES: RemoteRaceRole[] = [...ROLE_ORDER, 'preJudge'];
 
 function roleDefaults(defaults: RemoteRaceDefaults, role: RemoteRaceRole): RemoteRaceRoleConfig {
   const d = role === 'preJudge' ? defaults.roles.preJudge ?? defaults.roles.judge : defaults.roles[role];
-  return { engine: d?.engine ?? 'codex', modelId: d?.modelId ?? '', effort: d?.effort || '' };
+  return {
+    engine: d?.engine ?? 'codex',
+    modelId: d?.modelId ?? '',
+    effort: d?.effort || '',
+    ...(role === 'builder' && d?.engine === 'dsh' ? { agentPreset: 'standard' } : {}),
+  };
 }
 
 export default function RaceFireSheet({
@@ -552,9 +557,16 @@ export default function RaceFireSheet({
   const pickEngine = (value: string): void => {
     if (!picker) return;
     const models = catalog[value]?.models ?? [];
-    const modelId = models[0]?.value ?? '' ;
-    const effort = models[0]?.efforts?.[0] ?? '' ;
-    setRole(picker.role, { engine: value, modelId, effort });
+    const modelId = models[0]?.value ?? '';
+    const effort = models[0]?.efforts?.[0] ?? '';
+    setRole(picker.role, {
+      engine: value,
+      modelId,
+      effort,
+      ...(picker.role === 'builder' && value === 'dsh'
+        ? { agentPreset: roles.builder.agentPreset ?? 'standard' }
+        : {}),
+    });
   };
   const pickModel = (value: string): void => {
     if (!picker) return;
@@ -565,8 +577,7 @@ export default function RaceFireSheet({
     if (!picker) return;
     setRole(picker.role, { effort: value });
   };
-  // dsh 模式（仅 builder 行可点；选手/裁判/审计由主进程硬编码 standard）。
-  // 并入既有 picker 体系而非新增行内控件 —— 窄屏角色行 5 元素已满，没有第 6 位。
+  // dsh 模式（仅 builder 行且仅 dsh 引擎渲染附属行触发；选手/裁判/审计由主进程硬编码 standard）。
   const pickPreset = (value: string): void => {
     if (!picker) return;
     setRole(picker.role, { agentPreset: value });
@@ -913,19 +924,24 @@ export default function RaceFireSheet({
                 const hasEffort = effortOpts.length > 0;
                 const roleName = t(`raceRole${role[0].toUpperCase()}${role.slice(1)}` as never);
                 const curModelLabel = modelLabel(cfg);
+                const showPreset = role === 'builder' && cfg.engine === 'dsh';
                 return (
-                  <div key={role} className="flex items-center gap-1.5 rounded-xl border px-2 py-1.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
-                    <EngineIcon engine={cfg.engine} size={14} />
-                    <span className="w-14 shrink-0 text-[11.5px] font-semibold" style={{ color: 'var(--ink)' }}>{roleName}</span>
-                    <button
-                      type="button"
-                      onClick={() => setPicker({ role, field: 'engine' })}
-                      className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                      style={{ color: 'var(--ink-soft)' }}
-                    >
-                      {engineLabel(cfg.engine)}
-                    </button>
-                    <>
+                  <div
+                    key={role}
+                    className="overflow-hidden rounded-xl border"
+                    style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}
+                  >
+                    <div className="flex items-center gap-1.5 px-2 py-1.5">
+                      <EngineIcon engine={cfg.engine} size={14} />
+                      <span className="w-14 shrink-0 text-[11.5px] font-semibold" style={{ color: 'var(--ink)' }}>{roleName}</span>
+                      <button
+                        type="button"
+                        onClick={() => setPicker({ role, field: 'engine' })}
+                        className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
+                        style={{ color: 'var(--ink-soft)' }}
+                      >
+                        {engineLabel(cfg.engine)}
+                      </button>
                       <button
                         type="button"
                         onClick={() => setPicker({ role, field: 'model' })}
@@ -934,20 +950,6 @@ export default function RaceFireSheet({
                       >
                         {curModelLabel || t('raceFireModelEmpty')}
                       </button>
-                      {/* dsh 的 builder 行：effort 位复用为「模式」入口 —— 角色行
-                          flex 5 元素已满，没有第 6 位；且 dsh 的思考档随模型下发、
-                          赛马下无独立调整需求，牺牲它换模式选择是净收益。
-                          其余角色/引擎保持 effort 原行为。 */}
-                      {role === 'builder' && cfg.engine === 'dsh' ? (
-                        <button
-                          type="button"
-                          onClick={() => setPicker({ role, field: 'preset' })}
-                          className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
-                          style={{ color: 'var(--ink-soft)' }}
-                        >
-                          {cfg.agentPreset === 'minimal' ? t('agentPresetMinimal') : t('agentPresetStandard')}
-                        </button>
-                      ) : (
                       <button
                         type="button"
                         onClick={() => hasEffort && setPicker({ role, field: 'effort' })}
@@ -959,9 +961,32 @@ export default function RaceFireSheet({
                       >
                         {hasEffort ? (roleEffort(cfg) || t('raceFireEffortDefault')) : '—'}
                       </button>
-                      )}
-                    </>
-                    <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
+                      <ChevronRight size={12} style={{ color: 'var(--ink-faint)' }} />
+                    </div>
+
+                    {/* dsh 模式（仅 Builder 行、仅 dsh 引擎）：作为附属行独立展示，
+                        不挤占主行的思考深度位，保持双端 4 字段心智对齐。 */}
+                    {showPreset && (
+                      <button
+                        type="button"
+                        onClick={() => setPicker({ role, field: 'preset' })}
+                        className="flex w-full items-center justify-between gap-2 px-2.5 py-1 text-left text-[11px] transition active:bg-bg-hover"
+                        style={{
+                          borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
+                        }}
+                      >
+                        <div className="flex items-center gap-1.5 shrink-0" style={{ color: 'var(--ink-faint)' }}>
+                          <SlidersHorizontal size={11} />
+                          <span>{t('agentPreset')}</span>
+                        </div>
+                        <div className="flex min-w-0 items-center gap-1 truncate" style={{ color: 'var(--ink-soft)' }}>
+                          <span className="truncate font-medium">
+                            {cfg.agentPreset === 'minimal' ? t('agentPresetMinimal') : t('agentPresetStandard')}
+                          </span>
+                          <ChevronRight size={11} className="shrink-0" style={{ color: 'var(--ink-faint)' }} />
+                        </div>
+                      </button>
+                    )}
                   </div>
                 );
               })}

@@ -156,4 +156,10 @@
   - **③ 本地摘要首帧展示与失败重试** —— 网络拉取失败时若持有本地快照（`race.audit` 结论与 issues），首帧直接渲染本地 Markdown 摘要并挂载轻量失败提示条与行内「重试」按钮；无摘要则居中展示失败卡片与「重试」主按钮；
   - **④ 多语言规范化与服务端权威判空（`RacePage.tsx` / `rpcHandler.ts` / `raceProjection.ts`）** —— 本地摘要走 i18n 字典（`raceAuditSummary*` 5 键），覆盖通过、未通过与无具体 issues 全分支；主进程清理硬编码中文，判空以 `body?.trim()` 为统一标准；
   - **⑤ 验证** —— 移动端组件测试 `RaceArtifactSheet.test.tsx`（8/8 PASS）、页面测试 `RacePage.test.tsx`（12/12 PASS）、主进程测试 `rpcHandler.raceArtifact.test.ts`（5/5 PASS）；全量 23 个赛马套件 133 项单测 100% 绿灯。
+- **★ 移动端赛马发令抽屉 DSH 引擎思考深度解耦归位与模式附属行（2026-09-29，契约 261，功能设计遗漏收口）**：
+  - **① 痛点与根因** —— 移动端赛马发令抽屉（`RaceFireSheet.tsx`）此前在接入 DSH standard 模式时，因单行卡片宽度有限且误判「DSH 思考档随模型下发、赛马下无独立调整需求」，将执行者（Builder）主行第三槽位强占为模式选择器（显示「标准模式」），导致使用 DSH 接入 DeepSeek-R1 等推理模型时完全无法选择思考深度（`effort`）。
+  - **② 主行核心属性同构归位** —— 移除在 `builder + dsh` 下强占思考深度的临时逻辑；所有角色、所有引擎主行 100% 保持完全相同的 `[图标] + [角色名] + [引擎] + [模型] + [思考深度]` 4 维度排布，思考深度正常消费 `DshModelEntry.efforts`。
+  - **③ 模式下沉为卡片独立附属行** —— 仅当 `role === 'builder' && cfg.engine === 'dsh'` 时，在卡片内下方通过 `border-t border-line/40` 微细线挂载附属行（展示 `<SlidersHorizontal size={11} /> 模式` 与 `标准模式 / 极简模式 ›`），点击整行弹出 `SelectSheet` 切换模式；切为其他引擎附属行自动收起，切回 DSH 重新恢复，与桌面端 `RaceSetup` 独立行设计心智保持同构。
+  - **④ 提交载荷保真** —— 发令提交时，`payloadRoles.builder` 既包含用户选定的 `effort`，又包含选定的 `agentPreset`，两项独立且并存上送。
+  - **⑤ 验证** —— 新增移动端组件测试 `RaceFireSheet.dsh.test.tsx` 2 项测试全绿（覆盖思考深度切换、模式附属行切换、发令 payload 双字段保真以及引擎切换动态显隐），通过契约 203 能红自检；`RaceFireSheet` 既有单测全绿；`npm run typecheck`（Node + Web + Mobile）双端全量通过。
 > [← 返回总览](../index.md)

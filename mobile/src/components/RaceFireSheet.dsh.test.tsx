@@ -1,0 +1,268 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 手机端赛马发令抽屉 DSH 引擎思考深度与模式附属行交互测试：
+ * 1. 当 Builder 是 DSH 引擎时，卡片主行独立保留思考深度位（点击可调 effort，如 low/high/max）；
+ * 2. 同时下方渲染模式附属行（展示「模式」及「标准模式 / 极简模式」，点击可切 preset）；
+ * 3. 发令时，payloadRoles.builder 同时带上选中的 effort 与 agentPreset；
+ * 4. 切换为非 DSH 引擎时，模式附属行消失；切回 DSH 引擎时模式附属行恢复。
+ */
+import { createRoot, type Root } from 'react-dom/client';
+import { act } from 'react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import React from 'react';
+
+vi.mock('../services/stt/STTClient', () => {
+  class MockSTTClient {
+    start = vi.fn();
+    stop = vi.fn();
+    abort = vi.fn();
+  }
+  return { STTClient: MockSTTClient };
+});
+
+let createPayload: Record<string, unknown> | null = null;
+
+const { defaultImpl } = vi.hoisted(() => ({
+  defaultImpl: (method: string, params?: unknown): Promise<unknown> => {
+    if (method === 'engine.listAvailable') {
+      return Promise.resolve([
+        { id: 'codex', label: 'Codex', available: true },
+        { id: 'dsh', label: 'DeepSeek Harness', available: true },
+      ]);
+    }
+    if (method === 'engine.settingsCatalog') {
+      return Promise.resolve({
+        codex: {
+          models: [{ value: 'gpt-5', label: 'GPT-5', efforts: ['low', 'high'] }],
+        },
+        dsh: {
+          models: [{ value: 'deepseek-r1', label: 'DeepSeek R1', efforts: ['low', 'high', 'max'] }],
+        },
+      });
+    }
+    if (method === 'race.defaults') {
+      return Promise.resolve({
+        enableRacerC: false,
+        defaultPreJudgeMode: 'off',
+        roles: {
+          racerA: { engine: 'codex', modelId: 'gpt-5' },
+          racerB: { engine: 'codex', modelId: 'gpt-5' },
+          judge: { engine: 'codex', modelId: 'gpt-5' },
+          builder: { engine: 'dsh', modelId: 'deepseek-r1', effort: 'max' },
+          auditor: { engine: 'codex', modelId: 'gpt-5' },
+        },
+      });
+    }
+    if (method === 'race.create') {
+      createPayload = params as Record<string, unknown>;
+      return Promise.resolve({ raceId: 'r1', race: { id: 'r1' } });
+    }
+    return Promise.resolve({});
+  },
+}));
+
+vi.mock('../rpc/client', async (importOriginal) =>
+  (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal(), { call: defaultImpl }),
+);
+
+import RaceFireSheet from './RaceFireSheet';
+import { useRemoteStore } from '../store/remoteStore';
+import { useI18nStore } from '../i18n';
+
+const click = (el: Element): void => {
+  act(() => {
+    el.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+  });
+};
+
+const type = (el: HTMLTextAreaElement, value: string): void => {
+  const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!;
+  act(() => {
+    setter.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+};
+
+describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  const getBuilderCard = (): HTMLElement => {
+    const cards = Array.from(host.querySelectorAll('.overflow-hidden'));
+    const found = cards.find((el) => el.querySelector('span')?.textContent?.includes('执行者'));
+    expect(found).toBeDefined();
+    return found as HTMLElement;
+  };
+
+  beforeEach(() => {
+    createPayload = null;
+    useI18nStore.setState({ locale: 'zh' });
+    useRemoteStore.setState({
+      raceDefaults: null,
+      settings: null,
+    });
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    root = createRoot(host);
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    document.body.innerHTML = '';
+  });
+
+  it('DSH 引擎时主行保留思考深度按钮，并在卡片下方独立渲染模式附属行', async () => {
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    // 确认卡片中有执行者
+    const text = host.textContent || '';
+    expect(text).toContain('执行者');
+    expect(text).toContain('DeepSeek Harness');
+    expect(text).toContain('DeepSeek R1');
+    // 主行依然保留思考深度 max，且不被模式冲掉
+    expect(text).toContain('max');
+    // 附属行展示模式和标准模式
+    expect(text).toContain('模式');
+    expect(text).toContain('标准模式');
+
+    // 1. 点击思考深度按钮，验证能弹出思考深度并切换
+    const builderCard = getBuilderCard();
+    const mainButtons = Array.from(builderCard.querySelectorAll('button'));
+    const maxBtn = mainButtons.find((b) => b.textContent?.trim() === 'max');
+    expect(maxBtn).toBeDefined();
+    click(maxBtn!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 弹出了思考深度选项（排除 host 内部的按钮）
+    const effortOptions = Array.from(document.body.querySelectorAll('button')).filter((b) =>
+      !host.contains(b) && (b.textContent?.trim() === 'high' || b.textContent?.trim() === 'low'),
+    );
+    expect(effortOptions.length).toBeGreaterThan(0);
+    const highOption = effortOptions.find((b) => b.textContent?.trim() === 'high');
+    expect(highOption).toBeDefined();
+    click(highOption!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 主行思考深度更新为 high
+    expect(host.textContent).toContain('high');
+
+    // 2. 点击模式附属行，验证能弹出模式并切换为极简模式
+    const presetRow = Array.from(getBuilderCard().querySelectorAll('button')).find(
+      (b) => b.textContent?.includes('模式') && b.textContent?.includes('标准模式'),
+    );
+    expect(presetRow).toBeDefined();
+    click(presetRow!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 弹出模式选项：标准模式 / 极简模式（排除 host 内部）
+    const minimalOption = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && b.textContent?.trim() === '极简模式',
+    );
+    expect(minimalOption).toBeDefined();
+    click(minimalOption!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 附属行更新为极简模式
+    expect(host.textContent).toContain('极简模式');
+
+    // 3. 输入 prompt 并发令提交，校验 payloadRoles.builder 既含 effort 又含 agentPreset
+    const promptArea = host.querySelector('textarea');
+    expect(promptArea).toBeDefined();
+    type(promptArea!, '测试发令任务');
+
+    const submitBtn = Array.from(host.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('发令') || b.textContent?.includes('发布'),
+    );
+    expect(submitBtn).toBeDefined();
+    click(submitBtn!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 50));
+    });
+
+    expect(createPayload).toBeDefined();
+    const rolesPayload = (createPayload?.roles ?? {}) as Record<string, { engine?: string; effort?: string; agentPreset?: string }>;
+    expect(rolesPayload.builder).toBeDefined();
+    expect(rolesPayload.builder.engine).toBe('dsh');
+    // effort 是独立选择的 high
+    expect(rolesPayload.builder.effort).toBe('high');
+    // agentPreset 是独立选择的 minimal
+    expect(rolesPayload.builder.agentPreset).toBe('minimal');
+  });
+
+  it('切换到非 DSH 引擎后模式附属行收起，切回 DSH 重新展示', async () => {
+    await act(async () => {
+      root.render(<RaceFireSheet open onClose={() => undefined} sessionId="sess-1" />);
+    });
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 80));
+    });
+
+    expect(getBuilderCard().textContent).toContain('模式');
+
+    // 找到执行者的引擎选择按钮（执行者卡片内第一个按钮）
+    const builderCard = getBuilderCard();
+    const engineBtn = Array.from(builderCard.querySelectorAll('button'))[0];
+    expect(engineBtn?.textContent?.trim()).toBe('DeepSeek Harness');
+    click(engineBtn!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 选择 Codex（在弹出层中选择，排除 host 内部）
+    const codexOption = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && b.textContent?.trim() === 'Codex',
+    );
+    expect(codexOption).toBeDefined();
+    click(codexOption!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 模式附属行应该消失
+    expect(getBuilderCard().textContent).not.toContain('模式');
+
+    // 再切回 DeepSeek Harness
+    const newEngineBtn = Array.from(getBuilderCard().querySelectorAll('button'))[0];
+    expect(newEngineBtn?.textContent?.trim()).toBe('Codex');
+    click(newEngineBtn!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const dshOption = Array.from(document.body.querySelectorAll('button')).find(
+      (b) => !host.contains(b) && b.textContent?.trim() === 'DeepSeek Harness',
+    );
+    expect(dshOption).toBeDefined();
+    click(dshOption!);
+
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    // 模式附属行重新出现
+    expect(getBuilderCard().textContent).toContain('模式');
+  });
+});
