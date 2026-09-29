@@ -1,0 +1,67 @@
+import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+
+import { describe, expect, it } from 'vitest';
+
+import { applyCiPolicy } from '../scripts/ci-guard.mjs';
+
+/**
+ * ci-guard 契约：只剥「开发壳注入的假 CI」，真 CI 必须原样保留。
+ *
+ * 为什么值得一测：判据的两种失败模式都不报错，只静默改语义 ——
+ * 真 CI 被判成假的 → 构建工具切回本机分支（electron-builder 不再认发布态、
+ * vitest 放开快照写入）；假 CI 被判成真的 → 本机打包走发布分支并跳过写
+ * dist/builder-effective-config.yaml，且 vitest 把快照更新锁成只读。
+ *
+ * 决策部分（applyCiPolicy）是纯函数，直接覆盖两个分支；真探针依赖 `is-ci` 对**当下
+ * 进程环境**的一次性求值并缓存，同进程内改 process.env 测不出第二种结论，故单独起
+ * 子进程验一次接线（默认环境必然无 vendor 变量 → harness 注入的 CI 应被判假）。
+ */
+
+const GUARD_URL = new URL('../scripts/ci-guard.mjs', import.meta.url).href;
+const PROBE = `const m = await import(${JSON.stringify(GUARD_URL)}); process.stdout.write(String(m.stillCiWithoutCi()))`;
+
+describe('ci-guard：假 CI 识别与剥离', () => {
+  it('只有 CI、无 vendor 变量（开发壳注入）→ 剥掉，其余字段原样保留', () => {
+    const input = { CI: 'true', ELECTRON_MIRROR: 'https://example.invalid/electron/' };
+    const { env, stripped } = applyCiPolicy(input, false);
+    expect(stripped).toBe('true');
+    expect(env.CI).toBeUndefined();
+    expect(env.ELECTRON_MIRROR).toBe('https://example.invalid/electron/');
+    // 剥离只作用于交给子进程的副本：入参本身不能被改写。
+    expect(input.CI).toBe('true');
+  });
+
+  it('摘掉 CI 后仍判 CI（自带 vendor 变量的真 CI）→ 原样保留', () => {
+    const { env, stripped } = applyCiPolicy({ CI: 'true', GITHUB_ACTIONS: 'true' }, true);
+    expect(stripped).toBeNull();
+    expect(env.CI).toBe('true');
+  });
+
+  it('环境里本就没有 CI（用户自己的终端）→ 不新增也不删除字段', () => {
+    const { env, stripped } = applyCiPolicy({ PATH: '/usr/bin' }, false);
+    expect(stripped).toBeNull();
+    expect(env.PATH).toBe('/usr/bin');
+    expect(env.CI).toBeUndefined();
+  });
+
+  it('探针不可用时保守不剥（判据缺失不得误伤真 CI）', () => {
+    // stillCiWithoutCi 在依赖缺失/导出形态变化时返回 true（保守 = 无法排除真 CI），
+    // 此处锁定该语义契约：这种输入必须原样保留，绝不剥。
+    expect(applyCiPolicy({ CI: 'true' }, true).stripped).toBeNull();
+  });
+
+  it('脚本入口（dist.mjs）真的接上了该策略', () => {
+    // 提取物必须被接入才生效：实现正确但没接线的公共件等于没做。
+    const source = readFileSync(new URL('../scripts/dist.mjs', import.meta.url), 'utf8');
+    expect(source).toContain("from './ci-guard.mjs'");
+    expect(source).toContain('applyCiPolicyForProcess');
+  });
+
+  it('真探针在当前环境（开发壳注入 CI=true）判为假 CI', () => {
+    // 子进程默认环境：harness 会把 CI=true 注入进来，但不带任何 vendor 变量。
+    // 若这里为真，说明探针把「注入的 CI」当成了真 CI 信号 —— 剥离会整体失效。
+    const out = execFileSync(process.execPath, ['--input-type=module', '-e', PROBE], { encoding: 'utf8' });
+    expect(out).toBe('false');
+  });
+});

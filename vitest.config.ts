@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
 
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
 
 // 仅供 vitest 使用：service 级单测（BrowserService/ComputerService）运行时需要
 // 解析 '@shared' 别名（electron.vite.config.ts 的 alias 对 vitest 不生效）。
@@ -13,6 +13,28 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   resolve: { alias: { '@shared': resolve('src/shared'), '@test': resolve('test') } },
   test: {
+    // .dev/ 是脚手架目录（探针脚本、克隆的引擎 home、全量日志）。默认 include 会把
+    // 克隆进来的**外来** *.test.mjs 一并扫到：`.dev/codex-synth/` 是探针克隆的 codex
+    // home，里面带了一整包第三方插件测试，一次全量就多出几十个假失败，既污染统计也
+    // 掩盖真失败。故**只有这些克隆产物**被排除。
+    //
+    // 为什么不像原先那样粗排 `.dev/**`：那会把**将来加在 `.dev/` 下的正式仓库测试**
+    // 静默漏跑 —— 漏跑无声无息，正是最危险的失败模式。窄排的代价是「新增克隆目录忘了
+    // 登记 → 外来失败当场可见」，那是可见噪音，当场就会有人处理。
+    // 规则：`.dev/` 下只放脚手架与克隆产物；要在那里加正式测试，先确认下面的排除表
+    // 没有覆盖到它。
+    exclude: [
+      ...configDefaults.exclude,
+      // 探针克隆的 codex home（内含 vendored 的插件测试包，31 个外来 *.test.*：
+      // 放开这条会一次多出 31 个假失败 —— 已实测）
+      '.dev/codex-synth/**',
+      // question-jump 重构期的工作备份目录（调试脚本 + 源文件 .bak/.FINAL* 快照）。
+      // 里面两份 *.test.tsx 是**孤立旧拷贝**：它们 import 的 ./QuestionPin、./SessionPage
+      // 在本目录内不存在（只留了 .bak 变体），必然「Failed to resolve import」而整包
+      // 加载失败，每次全量多出 2 个假失败并**阻断 pack:dir**。正式位置的对应测试
+      // （src/renderer/src/components/QuestionPin.test.tsx 等）仍在跑，覆盖不受影响。
+      '.dev/backup-question-jump/**',
+    ],
     // setup.ts：React act 标志（全局，node 环境无害）；
     // setup-dom.ts：jsdom 缺失 API 补丁（仅在 DOM 环境生效，node 环境自动跳过）。
     setupFiles: ['test/setup.ts', 'test/setup-dom.ts'],
