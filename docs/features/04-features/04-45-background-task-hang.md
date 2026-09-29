@@ -113,6 +113,36 @@
 - 现状：静默满窗判定前插入守卫 —— `pendingPermissions.size>0 || questionFlows.size>0` 时**重排**定时器再 `return`（只 `return` 不重排会让清账后再无触发源、回合永久悬挂）；用户应答/取消清账后下一轮静默期自然恢复兜底判定。
 - 落地 = `ClaudeAdapter.armAgentSettleFallback` 单文件；新增单测「兜底让位提问卡：清账后恢复兜底判定正常收尾」（fake timers 两窗连续让位再自然收尾）。
 
+### 兜底收回合的活性判据扩维：在途前台工具 + 在途 LLM 请求（`ClaudeAdapter.armAgentSettleFallback`，2026-09-27 补）
+
+> **用户报障（附实拍截图）**：「这个为何 输入框状态对应着空闲但是实际还在执行」—— 截图里占位符是「输入消息，Enter 发送」、发送键已从停止方块变回 ↑，但正文仍在增长、工具卡仍在新增。
+
+- **判据：功能设计遗漏** —— 上一节（2026-08-25）已把兜底守卫与**交互卡**（`pendingPermissions` / `questionFlows`）协作补上，但活性判据仍只有 `lastActivityAt`（任意 stdout 帧刷新）**一维**：它无法区分「引擎真消停」与「引擎仍在跑但零协议帧」。后者的两种真实形态在事件流上与前者**完全同形**：
+  - **前台工具长执行** —— 工具调用已发出、`tool_result` 未回，期间零 stdout 帧；
+  - **LLM 请求在途** —— 请求已发出、响应未开始（慢 TTFT / `api_error` 重试退避），同样零帧。
+  15s 满窗即 `finishTurn('end_turn')` 强收回合 → `meta.status='idle'` → 渲染层 `Composer` 的 `busy` 判据（`running`/`awaiting`/`sending`）全部为假 → 占位符回落「输入消息，Enter 发送」、发送键变 ↑。**但引擎事件仍在到达、照旧折叠进视图** —— 于是「正文继续长 + 状态条说空闲」。
+- **真机分账（4 次有 `engine_kept_going` 的误收尾，逐一核对火灾那一刻的在途 `tool_use`）**：
+
+  | 会话（本地时间） | 在途前台工具 | 火灾前最后帧 | 静默源 |
+  |---|---|---|---|
+  | 2026-09-26 21:54 | 1（Bash） | `tool_use:Bash` | 前台长工具 22s（**本次报障**） |
+  | 2026-09-26 13:40 | 0 | attachment | 模型思考 TTFT 15s |
+  | 2026-09-25 18:03 | 0 | tool_result | 模型长思考 32s |
+  | 2026-09-26 16:40 | 0 | system | `system/api_error` 重试退避 |
+
+  **后 3 次无在途工具** —— 只修「在途工具」仅覆盖 25%，故必须补第二条正交判据。本次报障会话的 CLI 转录证明：收尾后引擎仍继续 **25 分钟**、127 条消息全挂错 `turnId`、约 4.56M token 未入账（`promptActive=false` + `turnUsage.reset()` 后无新 `turn.started`，帧流不再进账；真 `result` 到达时被 `finishTurn` 的早退守卫挡掉）。
+- **落地 ①：在途前台工具账（`toolCallSeen`）** —— 该集合本已存在（`emitToolUse` 入账、`emitToolResult` 出账、`prompt()` 回合起点清空）但**只写不读**，本次接成活性判据：守卫 `toolCallSeen.size > 0` 即让位重排。两条硬约束：
+  - `delete` **必须钉在 `emitToolResult` 一切早退分支之前、且无条件** —— 该函数在通用收卡之前有 Task\*/Workflow/子代理转发/异步派发回执/tombstone 五个 `return` 支路，delete 放任何一支之后都会让该 id 永久滞留 → 守卫永久让位 → **回合收尾悬挂**（实测：delete 后移会让 6 个用例变红，含两个既有兜底测试）；
+  - 出账**不带** `if (id)` 守卫，与入账点严格配对 —— 入账点对畸形空 id 也会 `add('')`（那里无 `!id` 守卫），加了条件就会漏删 `''` 而永久泄漏。
+  - 子代理转发的内部工具在 `emitToolUse` 的 `subagentId` 早退处返回（不到入账点），故本账**只含主线程工具**，无需按 `subagentId` 收窄。
+- **落地 ②：在途 LLM 请求（`requestInFlight`）** —— `handleSystem` 里 `subtype === 'status' && ev.status === 'requesting'` 置位；`handleLine` 里 `type ∈ {stream_event, assistant, user, result}` 清零（排在 switch 分发**之前**，被 handler 吞掉的响应帧也先清账）；**`system` 帧一律不清**。
+  - **为什么 `system` 帧不清**：`system/api_error` 是非 status 帧，重试循环里每条 `api_error` 若清零标志位，随后退避静默 >15s 照样火灾（1dc760a8 真机实证：火灾发生在最后一条 `api_error` 后 16.8s，说明适配器确实消费了每条 api_error 并刷新 `lastActivityAt` —— 只靠它撑不过退避长静默）。
+  - **为什么用 `requesting` 而非 `message_start`**：探针实测（`.dev/probe-subagent-usage/stream.jsonl`，CLI 2.1.274）`status:requesting` → `message_start` 间隔 **3.3–5.1s** —— `message_start` 是 **TTFT 的终点**（Anthropic SSE 响应流的第一个事件），TTFT 静默窗内它恒未到达，故覆盖不到那两例思考静默；`requesting` 才是「请求周期已开始」的单发信号（该帧无配对结束帧，结束靠响应进度帧清零）。
+- **代价与契约方向**：最坏情形（某 id / 标志因引擎协议违约永久泄漏）退化为「等 30 分钟看门狗」，而非悬挂 —— `armTurnWatchdog`（`TURN_WATCHDOG_DEFAULT_MIN = 30`）的 interrupt → 宽限 → 杀进程树 → `handleProcessExit` → `finishTurn('error')` 链路仍在，且兜底的 15s 自重排**不会**给看门狗续命（无自激回路）。即把「误收尾（静默数据损毁）」换成「多等（用户可见、可停止）」，同向于 `backgroundLedger` 的「只向少计方向容错，绝不向多计卡死」。
+- **跨引擎**：`turnHeld` / `armAgentSettleFallback` **仅 claude 有** —— omp 的 1.5s 后台回合静默窗（`OmpAdapter` `BACKGROUND_QUIET_MS`）带 `!this.promptActive` 前置，不误伤进行中的回合；codex / kimi / dsh / opencode 无等价路径。属 claude 单点缺陷，无需跨引擎对齐。
+- **落地**：`ClaudeAdapter.ts` 十处 —— `toolCallSeen` 声明注释改写、新增 `requestInFlight` 字段、`dispose()` 双清、`prompt()` 起点双清、`handleLine` 清零、`handleSystem` 置位、兜底守卫加两条让位、`emitToolResult` 顶部出账。
+- **验证**：`npx vitest run src/main/engine/claude/` 11 文件 **229/229** 通过；新增 4 锚点 —— ① 前台工具在途 60s 不火灾（返回后 31s 窗口内正常收尾，31s = 轮询相位 15s + 静默窗 15s 上界）② LLM 请求在途不火灾（响应帧到达后恢复）③ `api_error` 重试退避不清在途标（3×api_error + 60s 长静默不火灾）④ 子代理转发不入在途账（白盒断言 `toolCallSeen.size === 0` + 行为断言双保险）；**契约 203 可失败性双向验证**：revert 守卫 → 前 3 锚点全红、恢复 → 全绿；**注入回归**：`add` 前移到 `subagentId` 早退之前 → 锚点 ④ 红；`delete` 后移到回执分支之后 → 6 用例红。既有「pending 30s 无人认领」夹具补派发回执帧（异步 Agent 的真协议形态：`tool_result` 恒为立即返回的 `Async agent launched successfully`），非放宽断言。
+
 ## 渲染层
 
 ### `chatStore`（`src/renderer/src/store/chatStore.ts`）
