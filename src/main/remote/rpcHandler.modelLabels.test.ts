@@ -1,0 +1,126 @@
+/**
+ * 模型展示名水合：`session.warmUp` 必须把**引擎目录的 displayName** 经
+ * `service.setModelLabels` 落到 runtime 投影 —— 手机端不持有引擎目录（`omp
+ * models --json` 是主进程侧 spawn），没有这份投影它只能显示原始 slug：用户在
+ * `~/.omp/agent/models.yml` 里把 name 改成「Global DeepSeek Flash」，桌面选择器
+ * 跟着变、手机端仍显示 `global:deepseek-v4.1-flash`（两端不一致，本用例要锁的回归）。
+ *
+ * 本用例锁三件事：
+ *   · 目录条目按 slug → displayName 投影（与 slug 逐字相同的展示名不投影）；
+ *   · 目录**确为空**时清表（回落原始 slug），而不是留着上一份陈旧名字；
+ *   · 目录拉取**失败**时不动表（保留旧名字防瞬态抖动）。
+ */
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('electron', () => ({
+  app: { getPath: () => 'C:/tmp/cyberslots-test', on: () => undefined, whenReady: () => Promise.resolve() },
+  BrowserWindow: class {},
+  powerMonitor: { on: () => undefined },
+  safeStorage: { isEncryptionAvailable: () => false },
+}));
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+vi.mock('../config/engineConfigs', () => ({
+  readEngineConfigs: async () => ({
+    kimi: { providers: [] },
+    codex: { catalogModels: [] },
+    opencode: {},
+    omp: {},
+    antigravity: {},
+    claude: { installed: true },
+    dsh: {},
+  }),
+}));
+
+/** 可控的 omp 目录（每次 warmUp 都会经 fetchOmpCatalogCached 读它）。 */
+let ompCatalog: { models: Array<{ slug: string; provider: string; modelID: string; displayName?: string }>; error?: string } = { models: [] };
+vi.mock('../engine/omp/resolveOmp', () => ({
+  fetchOmpCatalogCached: async () => ompCatalog,
+}));
+
+import type { AppSettings, SessionMeta } from '@shared/types';
+import { RpcHandler, type RpcCtx } from './rpcHandler';
+
+const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+const OMP_META = {
+  id: 's1',
+  engine: 'omp',
+  modelId: 'workbuddy/global:deepseek-v4.1-flash',
+  permissionMode: 'default',
+  planMode: false,
+  archived: false,
+  sidechat: false,
+} as unknown as SessionMeta;
+
+function makeHandler(): { rpc: RpcHandler; labelCalls: Array<{ engine: string; labels: Record<string, string> }> } {
+  const labelCalls: Array<{ engine: string; labels: Record<string, string> }> = [];
+  const rpc = new RpcHandler({
+    settings: {
+      get: () => ({ language: 'zh', remote: { enabled: false } }) as unknown as AppSettings,
+      set: (p: Partial<AppSettings>) => p as AppSettings,
+    } as never,
+    sessions: {
+      list: () => [OMP_META],
+      warmUp: async () => undefined,
+      engineEffortsFor: async () => ({ efforts: ['off', 'auto'], defaultEffort: 'auto' }),
+      isUndoing: () => false,
+    } as never,
+    notifications: {} as never,
+    cron: {} as never,
+    registry: {} as never,
+    tracker: {} as never,
+    service: {
+      push: vi.fn(),
+      buildRuntimeView: () => ({ models: { current: OMP_META.modelId, available: [OMP_META.modelId] }, modes: { current: 'default', available: ['default'], planMode: false } }),
+      pushRuntimeFor: vi.fn(),
+      setThinkingFallback: vi.fn(),
+      setModelLabels: (engine: string, labels: Record<string, string>) => {
+        labelCalls.push({ engine, labels });
+      },
+    } as never,
+    webPush: {} as never,
+    onSettingsChanged: vi.fn(),
+  } as never);
+  return { rpc, labelCalls };
+}
+
+describe('session.warmUp — 目录模型展示名水合', () => {
+  it('omp 目录的 displayName 按 slug 投影（与 slug 逐字相同的不投影）', async () => {
+    ompCatalog = {
+      models: [
+        { slug: 'workbuddy/global:deepseek-v4.1-flash', provider: 'workbuddy', modelID: 'global:deepseek-v4.1-flash', displayName: 'Global DeepSeek Flash' },
+        // 展示名与 slug 逐字相同 → 手机端回落本就是它，多传一份纯冗余。
+        { slug: 'trae/kimi-k3', provider: 'trae', modelID: 'kimi-k3', displayName: 'trae/kimi-k3' },
+        { slug: 'trae/glm-5.3', provider: 'trae', modelID: 'glm-5.3', displayName: 'GLM 5.3' },
+      ],
+    };
+    const h = makeHandler();
+    await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
+    expect(h.labelCalls).toEqual([
+      {
+        engine: 'omp',
+        labels: {
+          'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
+          'trae/glm-5.3': 'GLM 5.3',
+        },
+      },
+    ]);
+  });
+
+  it('目录确为空 → 清表（回落原始 slug，不沿用陈旧名字）', async () => {
+    ompCatalog = { models: [] };
+    const h = makeHandler();
+    await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
+    // 空对象 = 显式清表信号（服务端据此 delete 该引擎的旧表）。
+    expect(h.labelCalls).toEqual([{ engine: 'omp', labels: {} }]);
+  });
+
+  it('目录拉取失败 → 不动表（保留旧名字防瞬态抖动）', async () => {
+    ompCatalog = { models: [], error: 'not logged in' };
+    const h = makeHandler();
+    await h.rpc.handle('session.warmUp', { sessionId: 's1' }, ctx);
+    expect(h.labelCalls).toEqual([]);
+  });
+});
