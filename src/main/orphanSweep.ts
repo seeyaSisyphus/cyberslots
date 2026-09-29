@@ -13,41 +13,107 @@ import { spawnSync } from 'node:child_process';
 
 import { log } from './log/logger';
 
-const PS_SCRIPT = `
+/**
+ * 清扫脚本。**导出仅为单测断言关键片段**（如 `2>$null` 这类「删掉就静默回归」
+ * 的写法必须能被锚住），生产代码只用 `sweepOrphanEngines()`。
+ *
+ * 输出协议：首行 = 实际击杀成功数；其后每行 = `PID:命令行摘要`（含尝试击杀但
+ * 失败的，带 `!` 前缀标记，便于排障时区分「杀不掉」与「杀成功」）。
+ */
+export const PS_SCRIPT = `
 $patterns = @('*kimi-code*main.mjs* acp*', '*codex*app-server*', '*ai-server*-server.js*', '*opencode*serve --hostname 127.0.0.1*', '*claude-code*cli.js*--input-format stream-json*', '*chrome.exe*--remote-debugging-port=*--user-data-dir=*CyberSlots*browser-profile*', '*browser-mcp*server.mjs*', '*computer-mcp*server.mjs*', '*computer-sidecar*sidecar.exe*');
 $alive = @{}; Get-Process | ForEach-Object { $alive[$_.Id] = $true };
 $killed = @();
+$failed = @();
 Get-CimInstance Win32_Process | ForEach-Object {
   $cmd = $_.CommandLine;
   if (-not $cmd) { return }
   $hit = $false;
   foreach ($p in $patterns) { if ($cmd -like $p) { $hit = $true; break } }
   if ($hit -and -not $alive.ContainsKey([int]$_.ParentProcessId)) {
-    $killed += "$($_.ProcessId):$($cmd.Substring(0, [Math]::Min(80, $cmd.Length)))";
-    taskkill /pid $_.ProcessId /T /F | Out-Null;
+    $desc = "$($_.ProcessId):$($cmd.Substring(0, [Math]::Min(80, $cmd.Length)))";
+    # 2>$null：taskkill 在「进程已在枚举与击杀之间自行退出」时会把本地化错误写进
+    # stderr，那是良性竞态，不能让它污染「脚本是否可信执行」的判据（见 parseSweepOutcome）。
+    taskkill /pid $_.ProcessId /T /F 2>$null | Out-Null;
+    # 计数必须用真实退出码，不能无条件记为「已杀」：提权错配等真失败若被记成成功，
+    # 日志会主动撒谎、且丢掉唯一能区分「杀不掉」的信号。
+    if ($LASTEXITCODE -eq 0) { $killed += $desc } else { $failed += "!$desc" }
   }
 };
 Write-Output ($killed.Count);
-foreach ($k in $killed) { Write-Output $k }`;
+foreach ($k in $killed) { Write-Output $k }
+foreach ($f in $failed) { Write-Output $f }`;
 
-/** @returns 清掉的孤儿进程数（非 Windows 或失败时为 0）。
- *  被杀进程的具体信息（PID + 命令行摘要）记 app.startup 日志。 */
-export function sweepOrphanEngines(): number {
-  if (process.platform !== 'win32') return 0;
+/** 一次孤儿清扫的结果。**必须**把「跑完了、没清到东西」与「没能执行」分开：
+ *  前者是「没有父进程已死的孤儿」，后者是「本平台不支持或 PowerShell 失败/超时」。
+ *  单例锁自愈链据此判断「锁是否确被活实例持有」（见 index.ts 的
+ *  `decideLockFailureAction`），若把两者都折叠成 0，会把「清扫执行失败、其实
+ *  无活实例」误判为「活实例持锁」而放弃自救 —— 表现为双击后没有任何窗口出现。 */
+export interface OrphanSweepResult {
+  /** 清扫脚本是否真正跑完并给出了可信输出。 */
+  ran: boolean;
+  /** 清掉的孤儿进程数（未执行时为 0）。 */
+  killed: number;
+}
+
+/** spawnSync 结果里与判定相关的字段（抽成纯函数入参，便于对失败形态做回归锚点）。 */
+export interface SweepSpawnOutcome {
+  stdout?: string | null;
+  stderr?: string | null;
+  status?: number | null;
+  /** spawnSync 的 res.error（ENOENT / 超时等）。 */
+  error?: unknown;
+}
+
+/**
+ * 解析清扫脚本的输出。**纯函数**，失败形态可单测。
+ *
+ * 这里必须显式检查 `error` 与退出码：`spawnSync` 在 ENOENT / 超时 / 非零退出时
+ * 都会给出**空 stdout**，若只看「stdout 能否解析成数字」就会把空串经 `?? '0'`
+ * 兜成 0 并判为成功（已实测复现：ENOENT、10s 超时、`exit 1` 三种形态全部产出
+ * `stdout:''` 或 `undefined`）。那正是本判据要避免的误判。
+ * 另外 CIM 枚举中途失败属**非终止**错误：脚本仍会输出 `0` 且退出码 0，故 stderr
+ * 非空同样降级为「未可信执行」。
+ */
+export function parseSweepOutcome(res: SweepSpawnOutcome): OrphanSweepResult {
+  // status 必须是明确的 0：null/undefined 表示进程非正常结束（被信号杀死等），
+  // 不可当作成功。健康机器上正常退出恒为 0，故此收紧不会引入假失败。
+  if (res.error || res.status !== 0) return { ran: false, killed: 0 };
+  if ((res.stderr ?? '').trim()) return { ran: false, killed: 0 };
+  const lines = (res.stdout ?? '').trim().split('\n').map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return { ran: false, killed: 0 };
+  const n = Number(lines[0]);
+  if (!Number.isInteger(n) || n < 0) return { ran: false, killed: 0 };
+  return { ran: true, killed: n };
+}
+
+/** 清孤儿引擎进程（详见文件头）。被杀进程信息（PID + 命令行摘要）记 app.startup 日志。 */
+export function sweepOrphanEngines(): OrphanSweepResult {
+  if (process.platform !== 'win32') return { ran: false, killed: 0 };
   const res = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', PS_SCRIPT], {
     windowsHide: true,
     encoding: 'utf8',
     timeout: 10_000,
   });
+  const parsed = parseSweepOutcome(res);
+  if (!parsed.ran) {
+    // 失败必须留痕：否则「这台机器 sweep 坏了」在日志里完全不可见。
+    log.warn('app.startup', 'orphan sweep did not run reliably', {
+      status: res.status,
+      hasError: !!res.error,
+      stderr: (res.stderr ?? '').trim().slice(0, 200) || undefined,
+    }, res.error ?? undefined);
+    return parsed;
+  }
+  // 后续行：击杀成功的是 `PID:命令行摘要`；`!` 前缀 = 尝试击杀但 taskkill 失败
+  // （如提权错配）。两者分开记，日志不再把「杀不掉」谎报成「已杀」。
   const lines = (res.stdout ?? '').trim().split('\n').map((l) => l.trim()).filter(Boolean);
-  const n = Number(lines[0] ?? '0');
-  if (!Number.isFinite(n)) {
-    if (res.error) log.warn('app.startup', 'orphan sweep script failed', undefined, res.error);
-    return 0;
+  for (const line of lines.slice(1)) {
+    if (line.startsWith('!')) {
+      log.warn('app.startup', 'orphan engine kill failed', { detail: line.slice(1) });
+    } else {
+      log.info('app.startup', 'orphan engine killed', { detail: line });
+    }
   }
-  // 后续行是被杀进程的 PID:CommandLine 摘要
-  for (let i = 1; i < lines.length; i++) {
-    log.info('app.startup', 'orphan engine killed', { detail: lines[i] });
-  }
-  return n;
+  return parsed;
 }

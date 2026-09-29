@@ -177,3 +177,55 @@ describe('ModelPicker claude 网关映射展示', () => {
     container.remove();
   });
 });
+
+describe('ModelPicker 触发胶囊不挂子代理角标', () => {
+  beforeEach(() => {
+    // jsdom 无 matchMedia；展开选择器会渲染 HeightMorph（usePrefersReducedMotion）。
+    window.matchMedia = ((query: string) => ({
+      matches: false,
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as never;
+    useChatStore.setState({
+      // codex = per-role 能力 + 3 个内置角色（default/explorer/worker）。
+      sessions: [{ ...meta(), engine: 'codex', modelId: 'gpt-5', subagentOverrides: { codex: { default: 'gpt-5' } } }],
+      ui: { [SID]: { ...uiWithModels(), models: { current: 'gpt-5', available: ['gpt-5'] } } },
+      settings: { language: 'zh' } as never,
+      codexCatalog: [],
+      kimiModels: [],
+      claudeModelLabels: {},
+      ompCatalog: null,
+      efforts: {},
+    });
+  });
+
+  afterEach(() => {
+    useChatStore.setState({ sessions: [], ui: {}, efforts: {}, activeSessionId: null });
+  });
+
+  it('底栏胶囊不含 👥 角标，入口与数量仍在下拉仪表盘里', async () => {
+    const { container, root } = mountPicker();
+    root.render(<ModelPicker sessionId={SID} />);
+    await act(async () => {});
+
+    // ① 触发胶囊（输入框底栏那个宽度敏感位）：**不**挂 Users 角标。
+    //    修复前这里会渲染 <Users size={10} /> + 已指定数量，常驻底栏是噪音。
+    const trigger = container.querySelector('button')!;
+    expect(trigger.querySelector('svg.lucide-users')).toBeNull();
+    expect(trigger.textContent).not.toContain('/3');
+
+    // ② 入口本身照旧保留：下拉仪表盘的「子代理模型」行如实呈现 N/M。
+    await act(async () => {
+      trigger.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(document.body.textContent).toContain('子代理模型 (1/3)');
+
+    root.unmount();
+    container.remove();
+  });
+});
