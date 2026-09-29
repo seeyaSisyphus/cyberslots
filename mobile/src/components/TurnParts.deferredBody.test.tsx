@@ -1,0 +1,186 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 手机端工具卡「大正文按需拉取」（defer）契约：
+ *  投影对终态超阈值的 detail/command 只带 `*Deferred` 标记（不随帧下发），
+ *  卡片点按时必须**先取回全文再展开**（fetch-then-open），且：
+ *  ① 取回期间只替换既有固定尺寸槽位（chevron）的内容 → 卡头 DOM 子元素数与几何零变化；
+ *  ② 取回成功后单次展开并渲染全文（内容不截断）；
+ *  ③ 取回失败（旧桌面 method_not_found）→ 保持折叠、不崩、可重试；
+ *  ④ 旧协议（正文内联、无标记）行为完全不变（向后兼容）。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from 'vitest';
+
+import { useRemoteStore } from '../store/remoteStore';
+import { ToolStandalone } from './TurnParts';
+import { SessionIdContext } from './sessionScope';
+import type { RemoteMessage } from '../rpc/protocol';
+
+type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
+
+const BODY = 'BODY-HEAD' + 'x'.repeat(8000) + 'BODY-TAIL';
+
+const msg = (extra: Partial<ToolCallMsg>): ToolCallMsg =>
+  ({
+    kind: 'tool_call',
+    id: 'm-defer',
+    turnId: 1,
+    title: 'npm run typecheck',
+    toolKind: 'execute',
+    status: 'completed',
+    createdAt: 1,
+    ...extra,
+  }) as ToolCallMsg;
+
+let host: HTMLDivElement;
+let root: Root;
+/** 按需拉取的替身：成功时把正文写进真实 store（从而走真实的缓存读取路径）。 */
+let loadMessageBody: MockInstance<(sessionId: string, messageId: string) => Promise<boolean>>;
+
+async function render(m: ToolCallMsg): Promise<HTMLElement> {
+  await act(async () => {
+    root.render(
+      <SessionIdContext.Provider value="s-1">
+        <ToolStandalone msg={m} />
+      </SessionIdContext.Provider>,
+    );
+  });
+  return host;
+}
+
+const cardButton = (el: HTMLElement): HTMLElement | null => el.querySelector('button');
+
+beforeEach(() => {
+  useRemoteStore.setState({ messageBodies: {} });
+  loadMessageBody = vi
+    .spyOn(useRemoteStore.getState(), 'loadMessageBody')
+    .mockImplementation(async (sessionId: string, messageId: string) => {
+      useRemoteStore.setState({
+        messageBodies: { [`${sessionId}:${messageId}`]: { detail: BODY, progress: { transcript: [{ seq: 0, kind: 'text', text: BODY, ts: 0 }] } } },
+      });
+      return true;
+    });
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(() => {
+  act(() => root.unmount());
+  host.remove();
+  loadMessageBody.mockRestore();
+});
+
+describe('工具卡大正文按需拉取（defer）', () => {
+  it('未取回时点按 → 先拉正文、到位后展开并渲染全文（fetch-then-open）', async () => {
+    const el = await render(msg({ detailDeferred: true }));
+
+    // 标记在场、正文缺席：卡仍可展开（chevron 槽位存在），但展开区未渲染。
+    expect(el.querySelector('pre')).toBeNull();
+    expect(cardButton(el)).not.toBeNull();
+
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 取回的是全文（不截断），且已展开可见。
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    expect(el.textContent).toContain('BODY-HEAD');
+    expect(el.textContent).toContain('BODY-TAIL');
+  });
+
+  it('取回失败（旧桌面无此方法）→ 保持折叠、不抛错、可重试', async () => {
+    loadMessageBody.mockImplementation(async () => false);
+    const el = await render(msg({ detailDeferred: true }));
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledTimes(1);
+    expect(el.textContent).not.toContain('BODY-HEAD');
+    // 可重试：再点一次会再发一次（失败不缓存）。
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledTimes(2);
+  });
+
+  it('取回期间只替换固定尺寸槽位内容：卡头子元素数量不变（无几何抖动）', async () => {
+    let resolveLoad: ((v: boolean) => void) | undefined;
+    loadMessageBody.mockImplementation(
+      () => new Promise<boolean>((res) => { resolveLoad = res; }),
+    );
+    const el = await render(msg({ detailDeferred: true }));
+    const before = cardButton(el)?.children.length;
+
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    // 在途：卡头 DOM 结构零变化（子元素数量不变），只把槽位内容换成 spinner。
+    expect(cardButton(el)?.children.length).toBe(before);
+
+    await act(async () => {
+      resolveLoad?.(true);
+    });
+  });
+
+  it('旧协议（正文内联、无标记）：不触发按需拉取，展开即见全文（向后兼容）', async () => {
+    const el = await render(msg({ detail: BODY }));
+    expect(loadMessageBody).not.toHaveBeenCalled();
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).not.toHaveBeenCalled();
+    expect(el.textContent).toContain('BODY-HEAD');
+  });
+
+  it('ShellCard 混合态（command 内联 + 输出 deferred）→ 必须取回输出再展开', async () => {
+    // 回归锚点（审核发现的阻断）：shell 卡的**主导形态**就是「命令短（内联）+ 输出超阈值
+    // （deferred）」。若判据写成 `cmd || out` 短路，这类卡会直接展开、只显示 Command 段，
+    // 输出永远取不回（无 spinner、无重试入口）—— 内容可见性回归。
+    const el = await render(msg({ command: 'npm run typecheck', detailDeferred: true }));
+    expect(el.textContent).not.toContain('BODY-HEAD');
+
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    // 输出全文已渲染（defer 前它是内联可见的，现在取回后同样全文可见）。
+    expect(el.textContent).toContain('BODY-HEAD');
+    expect(el.textContent).toContain('BODY-TAIL');
+  });
+
+  it('ShellCard 全部内联（command + 输出都在帧内）→ 不触发取回', async () => {
+    const el = await render(msg({ command: 'npm test', detail: BODY }));
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).not.toHaveBeenCalled();
+    expect(el.textContent).toContain('BODY-HEAD');
+  });
+
+  it('task 卡只 defer 了 transcript（detail 恒内联）→ 仍须先取回再展开', async () => {
+    // 回归锚点：summary（=detail）恒内联，若把「卡里有内容」当作「过程流已就位」，
+    // 这张卡会直接展开成空的且正文永不取回 —— 必须由 deferredMissing 判据拦住。
+    const el = await render(
+      msg({
+        toolKind: 'task',
+        toolName: 'task',
+        title: '审计代码',
+        detail: '卡面结果摘要（恒内联）',
+        detailDeferred: undefined,
+        task: { transcriptDeferred: true, progress: { line: 'L' } },
+      } as Partial<ToolCallMsg>),
+    );
+    // 卡头用 title 渲染（summary 只在展开区/抽屉内），故折叠态断言 title。
+    expect(el.textContent).toContain('审计代码');
+    await act(async () => {
+      cardButton(el)?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(loadMessageBody).toHaveBeenCalledWith('s-1', 'm-defer');
+    // 取回成功后展开，且取回的转录正文已到达渲染层：过程流正文超阈值时以
+    // 「Show full text (N chars)」承载（正文不直接铺在 textContent 里），
+    // 故断言**取回正文的长度**（BODY = 9 + 8000 + 9 = 8018）而非字面量。
+    expect(el.textContent).toContain('8018');
+  });
+});

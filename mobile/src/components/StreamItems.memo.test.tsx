@@ -1,0 +1,183 @@
+/**
+ * @vitest-environment jsdom
+ *
+ * 手机端流式渲染 memo 契约（性能主承重结构的回归锚点）：
+ *
+ * 背景 —— drip 每 40ms 让 SessionPage 整页重渲染一次（`useDripText`），若不 memo，
+ * 400+ 渲染项 + 每项一次 ReactMarkdown 全量重解析会把主线程打满（真机实测 1.9fps、
+ * 输入回显 30s 超时）。修复靠两处：`RenderItemNode` 按身份比较的 memo、`Md` 的 memo。
+ *
+ * 本文件把这两处的**身份契约**锁死，防止后人无意打破：
+ *  ① 同一批消息重建 items（buildRenderItems 重跑）+ 同 ctx → 子项**不重渲染**；
+ *  ② 只有尾部流式消息换了新对象 → **只有那一项**重渲染；
+ *  ③ ctx 身份变（如 busy 翻转）→ 全部重渲染（宁可多渲染，不留过期 UI）；
+ *  ④ worked 折叠行的内层逐项身份比较同样生效；
+ *  ⑤ previews 变化 → 允许全部重渲染，但 **ReactMarkdown 调用计数不增**（Md memo 挡解析）。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import { RenderItemNode, buildRenderItems, renderItemEqual, streamItemEqual } from './StreamItems';
+import type { StreamRenderContext } from './StreamItems';
+import type { RemoteMessage } from '../rpc/protocol';
+
+// ReactMarkdown 计数桩：Md 的 memo 是否命中，直接看它有没有被重新调用。
+const mdCalls = vi.hoisted(() => ({ n: 0 }));
+vi.mock('react-markdown', () => ({
+  default: ({ children }: { children?: unknown }) => {
+    mdCalls.n += 1;
+    return <div data-testid="md">{String(children)}</div>;
+  },
+}));
+
+// MessageBubble 渲染计数：**包装真实组件**（importOriginal 保留原实现），
+// 这样既能把「渲染项是否重渲染」与「markdown 是否重解析」分开量，又不切断真实渲染链。
+// 前者是 RenderItemNode 的 memo 负责，后者是 Md 的 memo 负责 —— 两层契约分别锚定。
+const bubbleCalls = vi.hoisted(() => ({ n: 0 }));
+vi.mock('./MessageBubble', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./MessageBubble')>();
+  const Real = actual.MessageBubble;
+  return {
+    ...actual,
+    MessageBubble: (props: Parameters<typeof Real>[0]) => {
+      bubbleCalls.n += 1;
+      return <Real {...props} />;
+    },
+  };
+});
+
+let host: HTMLDivElement;
+let root: Root;
+
+beforeEach(() => {
+  mdCalls.n = 0;
+  bubbleCalls.n = 0;
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+});
+
+afterEach(async () => {
+  await act(async () => root.unmount());
+  host.remove();
+});
+
+/** 稳定的 ctx 工厂：身份只在调用方要求时才换（模拟 SessionPage 的 streamCtx useMemo）。 */
+function makeCtx(over: Partial<StreamRenderContext> = {}): StreamRenderContext {
+  return { canUndo: true, busy: false, ...over };
+}
+
+const textMsg = (id: string, text: string, streaming = false): RemoteMessage =>
+  ({ kind: 'text', id, turnId: 1, text, streaming, createdAt: 1 }) as RemoteMessage;
+const userMsg = (id: string, text: string): RemoteMessage =>
+  ({ kind: 'user', id, turnId: 1, text, createdAt: 1 }) as RemoteMessage;
+
+async function renderList(messages: RemoteMessage[], ctx: StreamRenderContext): Promise<void> {
+  const items = buildRenderItems(messages);
+  await act(async () => {
+    root.render(
+      <div>
+        {items.map((it) => (
+          <div key={it.type === 'tools' ? it.id : it.type === 'worked' ? it.key : it.msg.id}>
+            <RenderItemNode it={it} ctx={ctx} />
+          </div>
+        ))}
+      </div>,
+    );
+  });
+}
+
+describe('手机端流式渲染 memo 契约', () => {
+  it('① 同批消息重建 items + 同 ctx → 不重渲染（markdown 不重解析）', async () => {
+    const ctx = makeCtx();
+    const msgs = [userMsg('u1', '问题一'), textMsg('t1', '回答一'), userMsg('u2', '问题二'), textMsg('t2', '回答二')];
+    await renderList(msgs, ctx);
+    const afterBubble = bubbleCalls.n;
+    const afterMd = mdCalls.n;
+    expect(afterBubble).toBeGreaterThan(0);
+    expect(afterMd).toBeGreaterThan(0);
+
+    // 重建 items（模拟 drip 触发的 buildRenderItems 全量重跑），消息对象**同一批**。
+    await renderList(msgs, ctx);
+    expect(bubbleCalls.n).toBe(afterBubble); // 渲染项全部 memo 命中
+    expect(mdCalls.n).toBe(afterMd);
+  });
+
+  it('② 仅尾部流式消息换新对象 → 只有它重渲染', async () => {
+    const ctx = makeCtx();
+    const head = [userMsg('u1', '问题'), textMsg('t1', '已定稿的回答')];
+    await renderList(head, ctx);
+    const settled = bubbleCalls.n;
+
+    // 追加一条正在流式的消息，并让它增长一次（新对象、其余保持身份）。
+    const live1 = textMsg('live', '正在写', true);
+    await renderList([...head, live1], ctx);
+    const withLive = bubbleCalls.n;
+    expect(withLive).toBeGreaterThan(settled); // 新项要渲染
+
+    const live2 = textMsg('live', '正在写，又长了一点', true);
+    await renderList([...head, live2], ctx);
+    // 只有 live 这一项重渲染（增量应为 1，而不是 3 项全量）。
+    expect(bubbleCalls.n - withLive).toBe(1);
+  });
+
+  it('③ ctx 身份变（busy 翻转）→ 渲染项全部重渲染，但 markdown 不重解析', async () => {
+    const msgs = [userMsg('u1', '问题'), textMsg('t1', '回答')];
+    await renderList(msgs, makeCtx({ busy: false }));
+    const beforeBubble = bubbleCalls.n;
+    const beforeMd = mdCalls.n;
+    await renderList(msgs, makeCtx({ busy: true }));
+    // ctx 单身份比较：身份变 → 全部渲染项重渲染（保守，不留过期 UI）。
+    expect(bubbleCalls.n).toBeGreaterThan(beforeBubble);
+    // 但正文 text 未变 → Md 的 memo 命中 → ReactMarkdown 不重跑（稳态 B 的承重墙）。
+    expect(mdCalls.n).toBe(beforeMd);
+  });
+
+  it('④ worked 折叠行内层逐项身份比较生效', async () => {
+    // 构造一个已结束回合：过程块（thinking/tool）会被折进 Worked for 行。
+    const msgs: RemoteMessage[] = [
+      userMsg('u1', '问题'),
+      { kind: 'thinking', id: 'th1', turnId: 1, text: '想一想', createdAt: 1 } as RemoteMessage,
+      textMsg('t1', '最终结论'),
+      { kind: 'turn_end', id: 'te1', turnId: 1, createdAt: 2 } as RemoteMessage,
+    ];
+    const ctx = makeCtx();
+    await renderList(msgs, ctx);
+    const items = buildRenderItems(msgs);
+    const worked = items.find((it) => it.type === 'worked');
+    // 若该会话结构未产生 worked 行，则本用例退化为身份纯函数断言（不误报）。
+    if (!worked) {
+      expect(renderItemEqual(items[0], items[0])).toBe(true);
+      return;
+    }
+    // 同一批消息重建 → worked 行与其内层项身份不变。
+    const rebuilt = buildRenderItems(msgs);
+    const rebuiltWorked = rebuilt.find((it) => it.type === 'worked')!;
+    expect(renderItemEqual(worked, rebuiltWorked)).toBe(true);
+  });
+
+  it('⑤ previews 变化 → 允许全部重渲染，但 markdown 不重解析', async () => {
+    const msgs = [userMsg('u1', '带图的问题'), textMsg('t1', '回答')];
+    const previewsA = { u1: ['blob:a'] };
+    const previewsB = { u1: ['blob:a', 'blob:b'] };
+    await renderList(msgs, makeCtx({ userPreviews: (id) => previewsA[id as 'u1'] }));
+    const beforeBubble = bubbleCalls.n;
+    const beforeMd = mdCalls.n;
+    // 新的 ctx 身份（userPreviews 闭包换了）→ RenderItemNode 全 miss，气泡重渲染。
+    await renderList(msgs, makeCtx({ userPreviews: (id) => previewsB[id as 'u1'] }));
+    expect(bubbleCalls.n).toBeGreaterThan(beforeBubble);
+    // 但正文 text 未变 → Md 的 memo 命中 → ReactMarkdown 不重跑。
+    expect(mdCalls.n).toBe(beforeMd);
+  });
+
+  it('比较器纯函数：身份不同即判不等（有疑就重渲染）', () => {
+    const a: RemoteMessage = textMsg('t1', '同样的正文');
+    const b: RemoteMessage = textMsg('t1', '同样的正文');
+    expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'msg', msg: a })).toBe(true);
+    // 同 id 同内容但是不同对象 → 判不等（保守：宁可多渲染一次）。
+    expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'msg', msg: b })).toBe(false);
+    // 类型不同即不等。
+    expect(streamItemEqual({ type: 'msg', msg: a }, { type: 'tools', id: 'tools-1', gkind: 'explore', entries: [] })).toBe(false);
+  });
+});

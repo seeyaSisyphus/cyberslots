@@ -42,6 +42,25 @@ export function hasOlderMessages(w: MessageWindow): boolean {
   return w.start > 0 || w.gap != null;
 }
 
+/** 「向更早加载」一页要用的**锚点**：紧随本页之后那条**已知**消息的 id。
+ *
+ *  锚点用于校验取回的一页没有被服务端的前插顶偏（活跃回合里 messageFold 会把迟到
+ *  正文 splice 到未应答提问卡之前，更早的下标会整体右移而 total 同时变大 ——
+ *  offset 本身看不出来）。锚点的位置必须恰好等于「本页起始下标 + 本页条数」：
+ *
+ *  - 无缺口：本页取到 `window.start` 为止，锚点 = 窗口首条（全局 `start`）。
+ *  - 有缺口：本页取到 `gap.end` 为止（缺口后那条已加载），锚点 = **tail 段首条**。
+ *    注意它在数组里的下标是 `gap.start - window.start`，不是 `gap.end - window.start`：
+ *    缺口只记了 [gap.start, gap.end) 这段**没加载**，数组布局是
+ *    `[prefix(start..gap.start), tail(gap.end..)]`，tail 首条紧跟 prefix 之后
+ *    （见 mergeGapWindow 的 prefixLen / mergeTailWindow 的 items 拼接）。
+ *    写成 `gap.end - start` 会指到 tail 段里错位的一条（gap 小于 tail 长度时），
+ *    锚点便永远对不上 —— 表现为「加载更早消息」对该缺口永久失效 + 900ms 重试空转。 */
+export function olderPageAnchorId(w: MessageWindow): string | undefined {
+  if (w.gap) return w.items[w.gap.start - w.start]?.id;
+  return w.items[0]?.id;
+}
+
 /**
  * 把最新尾部窗口合并进现有窗口：
  * - 保留 tail 覆盖范围之前的旧前缀（用户已经翻上来的历史不被首屏尾部冲掉）；
