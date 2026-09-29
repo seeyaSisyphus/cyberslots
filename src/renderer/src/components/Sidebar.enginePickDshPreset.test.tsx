@@ -124,7 +124,8 @@ describe('侧栏分组快捷新建 dsh 会话的模式选择', () => {
     });
 
     const el = menu();
-    expect(el.textContent).toContain('DeepSeek Harness');
+    // 段头显式点名「模式」——用户是奔着「选模式」来的，别让人靠猜。
+    expect(el.textContent).toContain('DeepSeek Harness · 模式');
     // 模式行替代了原先那条「无模式」的 dsh 引擎行。
     const presetRows = [...el.querySelectorAll('button')].filter((b) =>
       /标准模式|极简模式/.test(b.textContent ?? ''),
