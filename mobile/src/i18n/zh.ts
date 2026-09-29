@@ -213,6 +213,7 @@ export const zh: MobileTranslations = {
   goalPillBlocked: '目标已阻塞',
   goalPillUsageLimited: '目标额度受限',
   goalPillBudgetLimited: '目标预算受限',
+  goalPillRounds: '{n}/{m} 轮',
   goalPause: '暂停',
   goalResume: '继续',
   goalEdit: '编辑',

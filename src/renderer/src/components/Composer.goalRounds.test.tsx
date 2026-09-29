@@ -1,0 +1,108 @@
+// @vitest-environment jsdom
+/**
+ * 桌面 GoalBar 的**轮次显示**契约：
+ *  - dsh（有 maxGoalRounds）：主行显示「已续跑/上限」，计数 tip 走轮次口径
+ *   （dsh 不给 token 计量，tokensUsed 恒 0 → 挂 token tip 会显示「已用 0 tokens」）；
+ *  - 其余引擎（codex/kimi/agy）：无轮次字段 → 显示与改动前**完全一致**（零回归），
+ *    计数 tip 仍走 tokens/预算。
+ */
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import type { GoalInfo } from '@shared/types';
+
+import { GoalBar } from './Composer';
+import { useChatStore } from '../store/chatStore';
+
+const SID = 's-goal-bar';
+
+function mount(): { container: HTMLDivElement; root: Root } {
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => {
+    root.render(<GoalBar sessionId={SID} onEdit={vi.fn()} />);
+  });
+  return { container, root };
+}
+
+function setGoal(goal: GoalInfo | undefined): void {
+  useChatStore.setState({
+    goals: { [SID]: goal },
+    sessions: [{ id: SID, engine: 'dsh', status: 'running' } as never],
+    ui: { [SID]: { modes: { planMode: false } } } as never,
+  });
+}
+
+const base = (over: Partial<GoalInfo> = {}): GoalInfo => ({
+  objective: '目标A',
+  status: 'active',
+  tokensUsed: 0,
+  timeUsedSeconds: 0,
+  ...over,
+});
+
+/** 悬停目标图标触发 Tip（Tip 走 hover + 400ms 延迟才渲染到 portal）。 */
+async function hoverIcon(container: HTMLElement): Promise<string> {
+  const trigger = container.querySelector('.inline-flex.shrink-0.self-center');
+  expect(trigger).toBeTruthy();
+  act(() => {
+    trigger?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+  });
+  await act(async () => {
+    await new Promise((r) => setTimeout(r, 500));
+  });
+  return document.body.textContent ?? '';
+}
+
+describe('GoalBar · 轮次显示', () => {
+  beforeEach(() => {
+    useChatStore.setState({ settings: { language: 'zh' } as never, goals: {}, sessions: [], ui: {} });
+  });
+
+  afterEach(() => {
+    document.body.innerHTML = '';
+  });
+
+  it('★ dsh 有轮次：主行显示 已续跑/上限', () => {
+    setGoal(base({ roundsStarted: 4, maxGoalRounds: 256 }));
+    const { container } = mount();
+    expect(container.textContent).toContain('4/256');
+    expect(container.textContent).toContain('目标A');
+  });
+
+  it('roundsStarted 缺省按 0 显示', () => {
+    setGoal(base({ maxGoalRounds: 256 }));
+    const { container } = mount();
+    expect(container.textContent).toContain('0/256');
+  });
+
+  it('★ 无轮次字段（codex/kimi）：不出现轮次，token 口径照旧（零回归）', async () => {
+    setGoal(base({ tokensUsed: 1234, tokenBudget: 50000 }));
+    const { container } = mount();
+    expect(container.textContent).not.toMatch(/\d+\/\d{3,}/); // 无 N/256 形态
+    expect(container.textContent).toContain('目标A');
+    // tokens 计数挂在目标图标的 tip 上（fmtTokens 走紧凑形态：1234 → 1.2k）
+    const tip = await hoverIcon(container);
+    expect(tip).toContain('1.2k');
+    expect(tip).toContain('预算');
+  });
+
+  it('★ dsh 轮次口径：tip 走轮次而非 tokens（dsh 的 tokensUsed 恒 0）', async () => {
+    setGoal(base({ roundsStarted: 4, maxGoalRounds: 256 }));
+    const { container } = mount();
+    // 正向断言：轮次 tip 确实渲染（否则下面的否定断言会空过）
+    const tip = await hoverIcon(container);
+    expect(tip).toContain('4');
+    expect(tip).toContain('轮');
+    // 且不得出现「已用 0 tokens」这类对 dsh 无意义的计量
+    expect(tip).not.toContain('tokens');
+  });
+
+  it('goal 为 undefined：不渲染', () => {
+    setGoal(undefined);
+    const { container } = mount();
+    expect(container.textContent).toBe('');
+  });
+});

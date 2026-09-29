@@ -776,6 +776,9 @@ export interface RemoteGoalView {
   tokensUsed: number;
   timeUsedSeconds: number;
   tokenBudget?: number;
+  /** 续跑轮次 / 上限：仅 dsh 提供（GoalInfo 同名字段的口径见 shared/types.ts）。 */
+  roundsStarted?: number;
+  maxGoalRounds?: number;
 }
 
 /** 影子 git 判拒（桌面 ShadowRefusal 同构精简拷贝）：工作区级能力状态 ——

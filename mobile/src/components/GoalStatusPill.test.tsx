@@ -84,4 +84,39 @@ describe('GoalStatusPill', () => {
     });
     expect(host.textContent).toBe('');
   });
+
+  // 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义。
+  it('★ dsh 有轮次字段：显示 已续跑/上限', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({
+          objective: '跑满四轮', status: 'active', tokensUsed: 0, timeUsedSeconds: 12,
+          roundsStarted: 4, maxGoalRounds: 256,
+        }),
+      },
+    });
+    const host = renderPill('s1');
+    expect(host.textContent).toContain('4/256 轮');
+  });
+
+  it('roundsStarted 缺省按 0（goal 刚建、尚未起续跑轮）', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({ objective: '刚建', status: 'active', tokensUsed: 0, timeUsedSeconds: 1, maxGoalRounds: 256 }),
+      },
+    });
+    const host = renderPill('s1');
+    expect(host.textContent).toContain('0/256 轮');
+  });
+
+  it('无轮次字段（codex/kimi 等）：不显示轮次（零回归）', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({ objective: 'codex 目标', status: 'active', tokensUsed: 120, timeUsedSeconds: 65 }),
+      },
+    });
+    const host = renderPill('s1');
+    expect(host.textContent).toContain('codex 目标');
+    expect(host.textContent).not.toContain('轮');
+  });
 });

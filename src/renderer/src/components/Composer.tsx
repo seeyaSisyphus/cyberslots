@@ -3274,7 +3274,7 @@ const goalClockLedger = new Map<string, { objective: string; src: number; at: nu
 
 /** Goal 状态行 —— 内嵌输入框顶部的一体行条（引擎真实 goal 状态，
  *  codex thread/goal/updated 推 objective/status/usage，无客户端伪造）。 */
-function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
+export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: string) => void }): JSX.Element | null {
   const t = useT();
   const goal = useChatStore((s) => s.goals[sessionId]);
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
@@ -3319,6 +3319,16 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
   const displaySeconds = clock.shown;
 
   const paused = goal.status === 'paused';
+  // 轮次进度（dsh）：引擎侧自动续跑的「已起轮次/上限」。codex/kimi 无此字段 → null，
+  // 展示退回 tokens 口径。roundsStarted 缺省按 0（goal 刚建、尚未起续跑轮）。
+  const goalRounds =
+    goal.maxGoalRounds === undefined
+      ? null
+      : {
+          started: goal.roundsStarted ?? 0,
+          max: goal.maxGoalRounds,
+          label: `${goal.roundsStarted ?? 0}/${goal.maxGoalRounds}`,
+        };
   // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
   // 不会真正重启引擎 —— 这种情况下 resume 按钮是误导，只保留 edit/delete。
   // 其它引擎的 blocked/usageLimited/budgetLimited 仍可能通过 resume 恢复
@@ -3347,13 +3357,28 @@ function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (initial: s
   return (
     <div className="border-b border-line bg-bg-panel">
       <div className="flex items-baseline gap-2 px-3 py-1.5 text-[12px]">
-        {/* tokens/预算是 goal 级统计 —— tip 挂目标图标；计时器自解释不挂 tip。 */}
-        <Tip content={`${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`} side="bottom">
-          <span className="inline-flex shrink-0 self-center">
-            <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
-          </span>
-        </Tip>
+        {/* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
+            两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */}
+        {goalRounds ? (
+          <Tip content={t('goalRoundsTitle', { n: goalRounds.started })} side="bottom">
+            <span className="inline-flex shrink-0 self-center">
+              <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
+            </span>
+          </Tip>
+        ) : (
+          <Tip content={`${t('goalTokensTitle', { n: fmtTokens(goal.tokensUsed) })}${goal.tokenBudget ? t('goalTokensBudget', { n: fmtTokens(goal.tokenBudget) }) : ''}`} side="bottom">
+            <span className="inline-flex shrink-0 self-center">
+              <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
+            </span>
+          </Tip>
+        )}
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
+        {/* 轮次进度（dsh）：续跑轮次是它的唯一进度语义，直接进主行。 */}
+        {goalRounds && (
+          <span className="shrink-0 font-mono text-[11px] leading-[19px] tabular-nums text-ink-soft">
+            {goalRounds.label}
+          </span>
+        )}
         <Tip content={cleanGoalObjective(goal.objective)} side="bottom">
           <span className="min-w-0 flex-1 truncate leading-[19px] text-ink-soft">
             {cleanGoalObjective(goal.objective)}

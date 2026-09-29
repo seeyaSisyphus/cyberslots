@@ -27,9 +27,10 @@
  *   应答 = host.respondEvent（$events/result，clientId 绑定本代事件流）；
  *   瀑布撤回（cancel 帧）与他端已答同形；WS 断连广播 eventsReset 清挂起卡，
  *   重连后服务端以新 eventId 重投。
- * - 断线续传：follow 重开即快照（records + cursor + modelSelection 投影 +
- *   进程内 attempt 基线），adapter 按 seq 去重补齐断档；首次订阅不回放历史
- *   （本程序自有消息存储）。
+ * - 断线续传：follow 重开即快照（records + cursor + modelSelection/contextPressure
+ *   投影 + 进程内 attempt 基线），adapter 按 seq 去重补齐断档；首次订阅不回放历史
+ *   （本程序自有消息存储）。contextPressure 投影顺带补发 usage.update，让恢复既有
+ *   会话后的上下文占用环不必等首个回合结束。
  * - 实时正文/思考 = 进程内 assistant-stream 帧（follow 开流带
  *   assistantStream:true，帧无 seq）；持久日志只落 step 级 assistant/message，
  *   adapter 拿它的全文与 usage 对断线丢档做前缀补发（见 liveAttempt 台账）。
@@ -40,6 +41,8 @@ import { randomUUID } from 'node:crypto';
 
 import type {
   EngineEvent,
+  GoalControlAction,
+  GoalInfo,
   PermissionMode,
   PermissionOptionView,
 } from '@shared/types';
@@ -174,6 +177,12 @@ export class DshAdapter implements EngineAdapter {
   private readonly questionSteps = new Map<string, { flow: DshQuestionFlow; idx: number }>();
   /** 待确认的 steer 注入（requestId → SessionManager 预登记的 messageId）。 */
   private pendingSteer: { requestId: string; messageId: string; turnId: number } | undefined;
+  /** 最近一次 goal/change 快照（**适配器权威**）。续跑轮次的推进只有
+   *  `user/message` 一路信号（不带 status/objective），故由适配器在此快照上
+   *  推进轮次后整份发出 —— 消费端无论「合并」还是「整份替换」都能拿到正确
+   *  状态（对比：只发部分字段会让整份替换式消费端把 status 抹掉）。
+   *  goal 清除/完成时按事件置 null。 */
+  private goalSnapshot: GoalInfo | null = null;
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -296,6 +305,10 @@ export class DshAdapter implements EngineAdapter {
     this.pendingApprovals.clear();
     this.questionFlows.clear();
     this.questionSteps.clear();
+    // goal 快照不跨适配器实例存活：新实例的首订会回放快照里的 goal 事件重建
+    //（见 followSnapshot 分支的首订例外 —— 不回放则重启后 goal 显示与「停止即暂停」
+    // 双双失效）。
+    this.goalSnapshot = null;
     this.turnWatchdog.disarm();
     this.turnDone?.();
     this.turnDone = undefined;
@@ -455,12 +468,38 @@ export class DshAdapter implements EngineAdapter {
         // 首次订阅不回放历史（本程序自有消息存储，回放会重复渲染）。
         if (this.lastSeq >= 0) {
           for (const e of evt.events) this.onEvent(e);
+        } else {
+          // **首订例外：goal 快照必须回放**。goal/change 只在 mutation 时提交，且
+          // 它的下游不只是显示 —— SessionManager 用 goalStatus 判「cancel 时要不要
+          // 连带暂停 goal」。应用重启/闲置重唤醒后新建的适配器 lastSeq=-1，若跳过
+          // 回放则：GoalBar 不出现、轮次永远停更、按「停止」不再暂停 armed 的 goal
+          // （引擎会继续自动续跑烧 API）、complete 也不公告。
+          // 只回放 goal 相关事件（幂等全量快照 + 轮次信号，无消息重复渲染之虞）：
+          //   · goal/change      → 相位/目标/上限（最后一条即最新 mutation）
+          //   · user/message 携 goalRound → 当前已起的续跑轮（**不**回放则重启后
+          //     轮次停在最后一次 mutation 的值，要等下一轮才自愈）
+          // 按原顺序回放即得正确终态；窗口内没有 goal 事件则退化为现状（不更坏）。
+          for (const e of evt.events) {
+            if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
+          }
         }
         if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
         // 模型路由投影：未显式选模型时采纳（adoptCurrentModel 的精化来源）。
         if (evt.modelSelection && !this.explicitModel) {
           this.adoptSelection(evt.modelSelection);
           this.emitModels();
+        }
+        // 上下文占用投影（dsh 原生 ContextMeter 口径）：恢复既有会话（应用重启/
+        // 闲置重唤醒/断线重连）时引擎不回推回合级 usage，这是 ContextRing 恢复
+        // 即时读数的唯一通道。全新会话无历史计量（used 缺省或 0）天然不触发；
+        // 字段缺失/解析失败已在上游归一为 null/缺省，静默跳过不阻断订阅。
+        if (evt.contextPressure) {
+          const { used, size } = evt.contextPressure;
+          if (used !== undefined && used > 0 && size !== undefined && size > 0) {
+            this.contextMax = size;
+            this.lastCallTotal = used;
+            this.emit({ type: 'usage.update', used, size });
+          }
         }
         return;
       }
@@ -526,6 +565,13 @@ export class DshAdapter implements EngineAdapter {
         if (pending && evt.rpcId && evt.rpcId === pending.requestId) {
           this.pendingSteer = undefined;
           this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
+        }
+        // 续跑轮次推进（source.kind='goal'）：goal/change **不**随轮次提交，
+        // 这是唯一的实时轮次信号。整份快照 + 新轮次发出，不触碰 status
+        // （相位仍以 goal/change 为准，避免两路信号互相覆盖）。
+        if (evt.goalRound !== undefined && this.goalSnapshot) {
+          this.goalSnapshot = { ...this.goalSnapshot, roundsStarted: evt.goalRound };
+          this.emit({ type: 'goal.update', goal: this.goalSnapshot });
         }
         return;
       }
@@ -608,6 +654,14 @@ export class DshAdapter implements EngineAdapter {
         });
         this.emit({ type: 'session.status', status: 'awaiting' });
         this.turnWatchdog.pause();
+        return;
+      }
+      case 'goalChange': {
+        // dsh goal 状态回流（全量快照）→ CyberSlots 的 goal.update。
+        // goal=null（clear tombstone）同义于「无 goal」，直接透传 null。
+        // 快照留存为适配器权威：续跑轮的 user/message 只带轮次，需在此快照上推进。
+        this.goalSnapshot = evt.goal;
+        this.emit({ type: 'goal.update', goal: evt.goal });
         return;
       }
       case 'waterfallCancelled': {
@@ -1014,6 +1068,54 @@ export class DshAdapter implements EngineAdapter {
       compatAudit.record('dsh', 'rejected-method', 'commands/execute(/permission)', 'command not registered');
     } else if (!exec.ok) {
       log.warn('dsh', 'permission preset refused', { sessionId: this.sessionID, preset, text: exec.text });
+    }
+  }
+
+  /**
+   * Goal（长任务模式）：经 `commands/execute` 发 `/goal <objective>`。
+   *
+   * dsh 的 goal 是**引擎侧自动续跑**：`activation: armed` 时引擎在回合收尾后
+   * 自起下一轮，直到模型 `update_goal action:'complete'` 或达到 `maxGoalRounds`。
+   * 与 CyberSlots 的 `setGoal(objective)` 语义一致（用户显式设定目标）。
+   *
+   * 状态回流走**会话事件 `goal/change`**（全量快照，见 onEvent 的 goal 分支），
+   * 不靠命令回执文本 —— 后者是人类可读文案，解析它等于把 UI 绑到措辞上。
+   */
+  async setGoal(objective: string): Promise<void> {
+    // 已有 goal 时 `/goal <obj>` 会 409 类拒绝（引擎侧单 goal 约束）：先 clear 再建。
+    // 这与 kimi 的「先 cancel 再建」同口径（对齐 codex clear+set）。
+    await this.runGoalCommand('clear').catch(() => undefined);
+    await this.runGoalCommand(objective);
+  }
+
+  /** pause / resume / clear（`GoalControlAction` 三值与 dsh 的 `/goal` 子命令一一对应）。 */
+  async controlGoal(action: GoalControlAction): Promise<void> {
+    await this.runGoalCommand(action);
+  }
+
+  /** 发一条 `/goal <arg>` 并解析回执；失败按 compatAudit 记账（同 assertPermissionPreset 口径）。 */
+  private async runGoalCommand(arg: string): Promise<void> {
+    const conn = this.host.conn();
+    if (!conn) throw new Error(L('dsh 宿主未就绪', 'dsh host is not ready'));
+    const call = await dshRpc(
+      conn,
+      COMMANDS_EXECUTE_ENDPOINT,
+      commandsExecuteArgs(this.sessionID, `/goal ${arg}`),
+      DSH_CONTROL_TIMEOUT_MS,
+    );
+    if (!call.ok) {
+      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/goal)', message);
+      throw new Error(message);
+    }
+    const exec = parseCommandExecution(call.value);
+    if (!exec.matched) {
+      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/goal)', 'command not registered');
+      throw new Error(L('dsh 未注册 /goal 命令', 'dsh has no /goal command registered'));
+    }
+    if (!exec.ok) {
+      // 引擎拒绝（如 blocked 时不允许 resume）：文案是引擎给的，原样上抛给 UI。
+      throw new Error(exec.text || L('/goal 被引擎拒绝', '/goal was refused by the engine'));
     }
   }
 

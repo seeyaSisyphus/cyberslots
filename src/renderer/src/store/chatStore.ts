@@ -60,6 +60,7 @@ import { subagentCapability } from '@shared/subagentCapabilities';
 import { normalizeSubagentApplyStatus, shouldAnnounceSubagentApply } from '@shared/subagentApply';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive, type RaceRole } from '@shared/race';
+import { usageSeedFromMessages } from '@shared/usageSeed';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
@@ -2174,6 +2175,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         return dropped;
       };
       const dropped = commit(messages);
+      // 上下文环种子：渲染层重载/冷启动时主进程可能已无启动种子可发（引擎已在跑、
+      // 快照在册），这里从持久化消息尾部推导同一口径初值（共享实现
+      //  usageSeedFromMessages）；已有实时值（引擎事件先到）不覆盖。
+      if (!get().ui[id]?.usage) {
+        const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow);
+        if (seed && seed.size > 0) mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
+      }
       touchHistory(id);
       // 若本次水合把常驻历史推到上限以上，立即按 LRU 卸下闲置会话。
       evictSessionHistories(set, get);
@@ -5067,16 +5075,30 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // ≈68% 窗口、omp ≈85%），等回合结束再判多半被引擎抢先 —— 一达阈值立即
       // 热切；换模型不产生文本、不打断进行中回合（KAP setModel 对后续 prompt
       // 生效）。回合边界的兜底判定见 turn.ended 分支。
-      // origin==='model-switch' 是主进程切模型后的窗口桥接帧：只刷占比，不参与
-      // 降切判定——否则刚切到小窗口模型会被这帧立刻顶回去（目录值未同步前
-      // used/新窗口 极易瞬时越阈）。
+      // origin 非空（'model-switch' 窗口桥接帧 / 'resume-seed' 恢复会话种子帧）
+      // = 非实时读数：只刷占比，不参与降切判定——否则刚切到小窗口模型会被桥接帧
+      // 立刻顶回去（目录值未同步前 used/新窗口 极易瞬时越阈），陈旧种子也会误触发。
       const ratio = get().settings?.autoCompactRatio ?? 0;
-      if (event.origin !== 'model-switch' && ratio > 0 && event.size > 0 && event.used / event.size >= ratio / 100) {
+      if (!event.origin && ratio > 0 && event.size > 0 && event.used / event.size >= ratio / 100) {
         tryContextFallback(get, set, sessionId, { used: event.used, size: event.size });
       }
       return;
     case 'goal.update': {
-      const g = event.goal ? { ...event.goal, objective: cleanGoalObjective(event.goal.objective) } : null;
+      const prev = get().goals[sessionId];
+      // 合并语义的**唯一**理由是 dsh 的轮次推进：续跑轮只从 `user/message` 推进
+      //（goal/change 不随轮次提交），适配器发的是「整份快照 + 新轮次」。这里兜住
+      // 「只带轮次」的形态，免得把 objective/status 抹掉。
+      // **换目标必须作废**：objective 变了就是另一个 goal（replace 语义），继承旧
+      // goal 的 roundsStarted/tokenBudget 会让新目标从「第 7 轮」起跳、预算串值。
+      const sameGoal = prev !== undefined && prev.objective === event.goal?.objective;
+      const merged = event.goal
+        ? {
+            ...(sameGoal ? prev : {}),
+            ...event.goal,
+            objective: cleanGoalObjective(event.goal.objective),
+          }
+        : null;
+      const g = merged as GoalInfo | null;
       if (g && g.status === 'complete') {
         // 完成公告由主进程统一投递（announceGoalDone：回合在跑暂存、turn.ended
         // 补插，落库 + noteAppended 回声进视图），这里只收敛状态条与队列放行。

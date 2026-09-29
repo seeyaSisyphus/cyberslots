@@ -725,3 +725,12 @@ const { menuOpen, leaving } = useMenuAnimation(open);
 260. **目录型引擎模型展示名跨端投影与移动端同构契约（强制）**：桌面端模型选择器（`Composer` / `modelDisplayLabel`）直读本地模型目录（`OmpCatalog`/`OpencodeCatalog`/`DshCatalog`/`CodexCatalog`）的 `displayName`；移动端不持有目录，必须由主进程（`RemoteService.buildRuntimeView`）通过 `models.labels` 同源下发（值域恒为当前会话可见集合，控帧体积）；手机端 `modelDisplayLabel` 优先消费 `labels[id]`，缺条目才回落原始 slug / 去 provider 前缀，严禁无目录数据时将裸技术 ID 暴露为展示名，确保两端改 `models.yml` 等本地配置后模型名同步展示。
 
 261. **赛马发令角色卡主行核心维度同构与引擎特有模式附属行契约（强制）**：桌面端（`RaceSetup`）与移动端（`RaceFireSheet`）赛马角色配置卡片主行必须保持全引擎 100% 绝对同构的核心 4 维度排布（`[角色名] + [引擎] + [模型] + [思考深度]`），严禁因某个引擎存在特有配置项（如 DSH 独有的 `agentPreset` 模式）借用或剥夺思考深度等模型核心维度槽位；DSH 模式选择仅对执行者（`Builder`）开放，双端必须统一下沉为卡片独立附属行呈现（桌面端另起一行、移动端以轻柔微细线 `border-t border-line/40` 下挂附属行并以内嵌 `SlidersHorizontal` 图标与右侧胶囊按钮交互），且在切换为非 DSH 引擎时附属行即刻收起、切回 DSH 重新恢复，发令提交时 `effort` 与 `agentPreset` 两项必须同时保真上送。
+
+262. **移动端工作区与项目分组折叠态天体星轨与去展开横条及名片化设置契约（强制）**：
+   - **折叠态在跑天体星轨（PlanetOrbit）**：移动端首页折叠态下只要组内存在正在执行的会话（running / 投递在途 dispatching / 赛马进行中），左侧图标必须挂载微缩 `PlanetOrbit` 天体引力星轨动效（半径 10.5px 虚线圈 + 3 颗错峰脉冲四角星芒顺时针公转）并将图标点亮金色 `var(--accent)`，状态与右侧会话总数物理隔离彻底根除数字歧义；展开态（expanded）静默收起星轨与黄色高亮，回归中性软墨色（`var(--ink-soft)`），绝不反客为主抢夺正文视线；任务完成自动退场。
+   - **多目录微标收敛（×N）**：工作区多目录数严禁在展开态下以带底色的独立卡片大横条（Box-in-Box）插入会话流；必须对齐桌面端收敛为工作区组名右侧紧随呈现的极淡中性微标（`×N`，10.5px `var(--ink-faint)`）；展开后直接呈现会话卡片流。
+   - **工作区设置沉浸名片化（去对话复读）**：工作区设置弹层严禁重复平铺外面已可见的「包含对话」列表（冗余复读）；严禁在弹窗底部孤立悬挂单行重命名文字；必须采用沉浸名片风格（标题栏一体化集成极简弱化中性微胶囊 `[ ✏️ 重命名 ]`，目录列表采用 Inset Grouped 一体化大圆角 `divide-y` 细线卡片，说明文字外移为轻巧注脚）。
+
+263. **引擎进度语义按引擎实际能力选取契约（强制）**：Goal 进度面（桌面 `GoalBar` / 手机 `GoalStatusPill`）的进度口径必须按引擎**实际提供**的能力选取，严禁以恒零计量冒充进度 —— dsh 不给 token 计量与时长（`GoalSnapshot` 无 `tokensUsed`/`timeUsedSeconds`）却给续跑轮次（`roundsStarted`/`maxGoalRounds`），故 dsh 走轮次口径（`已续跑/上限`），codex / kimi 等维持 tokens / 预算口径，tip 与主行同步切换；新引擎接入 Goal 时必须同时规划「有无 goal + 相位」与「进度语义」两件事，二者缺一即为只有目标名、没有进度的空条。
+   - **续跑轮次的取数铁律**：dsh 的 `roundsStarted` **只在 `goal/change` 事件里出现，而该事件只在 mutation 时提交**（create/edit/pause/resume/complete/block/clear）—— 续跑轮**不产生** `goal/change`，实时轮次**只能**从 `user/message` 的 `source.round` 取（`source.kind === 'goal'` 时）。仅读 `goal/change` 会让计数整轮停在 0 且不报错；且 `roundsStarted` 在**事件 data 顶层**而非 `goal` 里（`goal` 里只有 `maxGoalRounds`），取错层级同样静默失效。
+   - **快照/合并的两条守卫**：① 适配器首订（`lastSeq = -1`）跳过历史回放时**必须放行 goal 事件**（幂等快照 + 轮次信号），否则重启 / 重唤醒后 GoalBar 不出现、轮次停更，且 `goalStatus` 无条目致**按「停止」不再连带暂停 armed 的 goal**；② 渲染层把 `goal.update` 与在屏快照合并时必须**同目标才合并**（objective 变了即另一个 goal），严禁让新目标继承旧 goal 的 `roundsStarted`/`tokenBudget`。

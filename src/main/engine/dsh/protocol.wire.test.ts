@@ -5,6 +5,8 @@
  *    block 边界与 start/end 静默；
  *  - 快照 assistantStream 基线展开（紧凑 text-chunks/reasoning-chunks/raw chunk）；
  *  - assistant/message settlement 归一化（正文/思考全文 + usage）、attempt 静默；
+ *  - tool/result 归一化两代形态同取：v4 一等工具消息（callId/正文/isError 挂 message）
+ *    与 v3 包装消息（ToolResultBlock）—— callId 是调用卡收终态的唯一对账键；
  *  - commands/execute 第三参 = submittedAttachments（旧名 images 已被取代）。
  * 纯函数直测，不起进程、不打桩。
  */
@@ -139,8 +141,232 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     })).toBeNull();
   });
 
+  it('★ tool/result（v4 一等工具消息）：callId/正文/isError 全取自 message', () => {
+    // 帧形取自 0.1.7-rc.2 真实会话抓取（session-format v4）：callId 在 message 上
+    // 而非 content[0] 的 ToolResultBlock 里 —— 取不到就等于结果卡与调用卡对不上号，
+    // 调用卡永远停在 in_progress（卡面「Generating…」不落、工具组永不折叠）。
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 881,
+        time: 7,
+        data: {
+          turn: 3,
+          step: 16,
+          message: {
+            id: '4527fc18',
+            role: 'tool',
+            source: { kind: 'tool', callId: 'call_00_uexZ' },
+            toolCallId: 'call_00_uexZ',
+            content: [{ type: 'text', text: 'started background job pwsh-68' }],
+            isError: false,
+          },
+        },
+      },
+    })).toEqual({
+      kind: 'toolResult',
+      sessionId: 'ses1',
+      callId: 'call_00_uexZ',
+      isError: false,
+      text: 'started background job pwsh-68',
+      seq: 881,
+    });
+  });
+
+  it('tool/result：callId 只落在 source.callId 上也算数，多 text 块按行拼', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 5,
+        time: 2,
+        data: {
+          turn: 1,
+          step: 2,
+          message: {
+            role: 'tool',
+            source: { kind: 'tool', callId: 'call-src' },
+            content: [{ type: 'text', text: 'line1' }, { type: 'reasoning', text: 'ignored' }, { type: 'text', text: 'line2' }],
+          },
+        },
+      },
+    })).toMatchObject({ kind: 'toolResult', callId: 'call-src', text: 'line1\nline2', isError: false });
+  });
+
+  it('tool/result：v3 包装形态（ToolResultBlock 承载 callId 与正文）仍照旧解析', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 6,
+        time: 3,
+        data: {
+          turn: 1,
+          step: 3,
+          message: {
+            role: 'user',
+            content: [{ type: 'tool-result', toolCallId: 'call-v3', isError: false, content: [{ type: 'text', text: 'legacy ok' }] }],
+          },
+        },
+      },
+    })).toMatchObject({ kind: 'toolResult', callId: 'call-v3', text: 'legacy ok', isError: false });
+  });
+
+  it('tool/result：中断补偿（data.error + isError）判 failed', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'tool/result',
+        seq: 7,
+        time: 4,
+        data: {
+          turn: 1,
+          step: 4,
+          error: { name: 'ToolNotStartedError', code: 'TOOL_NOT_STARTED' },
+          message: {
+            role: 'tool',
+            source: { kind: 'tool', callId: 'call-x' },
+            toolCallId: 'call-x',
+            content: [{ type: 'text', text: 'interrupted' }],
+            isError: true,
+          },
+        },
+      },
+    })).toMatchObject({ kind: 'toolResult', callId: 'call-x', isError: true, text: 'interrupted' });
+  });
+
   it('未知事件仍走 unknown 记账', () => {
     expect(normalizeFollowItem('ses1', { type: 'event', event: { type: 'future/thing', seq: 11, time: 3, data: {} } }))
       .toMatchObject({ kind: 'unknown', frameType: 'event:future/thing' });
+  });
+
+  // dsh goal（长任务模式）：`goal/change` 全量快照 → goal.update。
+  it('goal/change create：归一为 goal 快照（phase → status 直传）', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'goal/change', seq: 12, time: 4,
+        data: {
+          kind: 'goal/change', version: 1, operation: 'create',
+          goal: { id: 'goal-1', revision: 1, objective: '做两个 turn', phase: 'active', maxGoalRounds: 256 },
+          roundsStarted: 0, createdAt: 1, updatedAt: 1,
+        },
+      },
+    })).toMatchObject({
+      kind: 'goalChange', sessionId: 'ses1', operation: 'create',
+      goal: { objective: '做两个 turn', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 },
+    });
+  });
+
+  it('goal/change pause/complete：phase 映射到 status', () => {
+    const at = (phase: string) => normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'goal/change', seq: 13, time: 5, data: { operation: 'pause', goal: { objective: 'x', phase } } },
+    });
+    expect(at('paused')).toMatchObject({ goal: { status: 'paused' } });
+    expect(at('complete')).toMatchObject({ goal: { status: 'complete' } });
+    expect(at('blocked')).toMatchObject({ goal: { status: 'blocked' } });
+  });
+
+  it('goal/change clear：tombstone（无 goal）归一为 goal: null', () => {
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'goal/change', seq: 14, time: 6, data: { kind: 'goal/change', version: 1, operation: 'clear', cleared: { id: 'goal-1' }, clearedAt: 2 } },
+    })).toMatchObject({ kind: 'goalChange', sessionId: 'ses1', operation: 'clear', goal: null });
+  });
+
+  // ★ 轮次（roundsStarted/maxGoalRounds）—— 帧形取自实测 4 轮 goal 会话
+  //（seq4 create{roundsStarted:0} / seq11,25,35,45 user/message{source.round:1..4}
+  //  / seq56 complete{roundsStarted:4}）。
+  it('★ goal/change 携轮次：roundsStarted 取自事件顶层的 data.roundsStarted', () => {
+    // 陷阱：roundsStarted 不在 goal 里，而在**事件 data 顶层**（goal 里只有 maxGoalRounds）。
+    // 取错层级 → 恒 undefined → 轮次永不显示（且不报错）。
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'goal/change', seq: 56, time: 9,
+        data: {
+          kind: 'goal/change', version: 1, operation: 'complete',
+          goal: { id: 'goal-1', revision: 2, objective: '做四轮', phase: 'complete', maxGoalRounds: 256 },
+          roundsStarted: 4, createdAt: 1, updatedAt: 9,
+        },
+      },
+    })).toMatchObject({
+      kind: 'goalChange', operation: 'complete',
+      goal: { status: 'complete', roundsStarted: 4, maxGoalRounds: 256 },
+    });
+  });
+
+  it('★ user/message 携 source.round = 实时轮次信号（goal/change 不随轮次提交）', () => {
+    // 这是续跑轮**唯一**的实时信号：实测 4 轮 goal 只有 create/complete 两个
+    // goal/change，中间轮次推进全在这条上。丢了它 → 计数停在 create 时的 0。
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'user/message', seq: 11, time: 2,
+        data: {
+          id: 'msg-1', role: 'user', content: [{ type: 'text', text: 'continue' }],
+          source: { kind: 'goal', goalId: 'goal-1', revision: 1, round: 3 },
+        },
+      },
+    })).toMatchObject({ kind: 'userMessage', messageId: 'msg-1', goalRound: 3 });
+  });
+
+  it('user/message 非 goal 来源（user/plugin/宿主注入）不带轮次', () => {
+    const at = (source: unknown) => normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'user/message', seq: 12, time: 3, data: { id: 'm', source } },
+    });
+    // 用户真实提问（有 rpcId）
+    expect(at({ kind: 'user', rpcId: 'r1' })).toMatchObject({ kind: 'userMessage', rpcId: 'r1' });
+    expect(at({ kind: 'user', rpcId: 'r1' })).not.toHaveProperty('goalRound');
+    // 宿主注入的上下文块（agent-instructions / runtime-context / skill-catalog）与 plugin
+    for (const kind of ['plugin', 'agent-instructions', 'runtime-context', 'skill-catalog']) {
+      expect(at({ kind })).not.toHaveProperty('goalRound');
+    }
+  });
+
+  it('goal/change 无 roundsStarted（旧形态/裁剪载荷）：不塞 undefined 键', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'goal/change', seq: 15, time: 7, data: { operation: 'create', goal: { objective: 'x', phase: 'active' } } },
+    });
+    expect((evt as { goal: Record<string, unknown> }).goal).not.toHaveProperty('roundsStarted');
+    expect((evt as { goal: Record<string, unknown> }).goal).not.toHaveProperty('maxGoalRounds');
+  });
+
+  it('★ goal.phase 缺失时按 operation 反推相位（不得一律回退 active）', () => {
+    // 防御纵深：zod 保证线上恒有 phase，但若缺失而一律回退 'active'，
+    // pause/complete 会被错报成「进行中」→ 完成公告与 cancel 连带暂停全走错分支。
+    const at = (operation: string) => normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'goal/change', seq: 16, time: 8, data: { operation, goal: { objective: 'x' } } },
+    });
+    expect(at('pause')).toMatchObject({ goal: { status: 'paused' } });
+    expect(at('complete')).toMatchObject({ goal: { status: 'complete' } });
+    expect(at('block')).toMatchObject({ goal: { status: 'blocked' } });
+    // 真正不确定时（create/edit/resume）才回退 active
+    for (const op of ['create', 'edit', 'resume']) {
+      expect(at(op)).toMatchObject({ goal: { status: 'active' } });
+    }
+  });
+
+  it('快照 contextPressure 投影归一：used = projectedTokens ?? pressureTokens，size = contextWindow', () => {
+    // wire schema 见 deepseek-harness packages/llm/token-meter/src/usage-projection.ts
+    // （pressureSchema：三键全部可选；projectedTokens 面向下一次请求回答占用）。
+    const snap = (contextPressure: unknown) => normalizeFollowItem('ses1', {
+      type: 'snapshot', cursor: 1, records: [], projections: { values: { contextPressure } },
+    });
+    expect(snap({ pressureTokens: 40_000, projectedTokens: 45_000, contextWindow: 128_000 }))
+      .toMatchObject({ kind: 'followSnapshot', contextPressure: { used: 45_000, size: 128_000 } });
+    // 只有 pressureTokens（采样后 surface 未动的形态）：回落 pressureTokens。
+    expect(snap({ pressureTokens: 40_000, contextWindow: 128_000 }))
+      .toMatchObject({ contextPressure: { used: 40_000, size: 128_000 } });
+    // 全新会话无计量（空投影值）：contextPressure = null（适配器据此不补帧）。
+    expect(snap({})).toMatchObject({ contextPressure: null });
+    // 快照没有该投影键：undefined（与 modelSelection 同口径的「无键 = undefined」）。
+    expect(normalizeFollowItem('ses1', { type: 'snapshot', cursor: 1, records: [], projections: { values: {} } }))
+      .toMatchObject({ contextPressure: undefined });
   });
 });

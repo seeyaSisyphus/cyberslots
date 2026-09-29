@@ -48,6 +48,9 @@
  *   `{type:'snapshot', header, cursor, records, hasMore, projections,
  *   assistantStream?}`（records = 逐条原始事件，不再有打包行；
  *   projections.values.modelSelection = {lastUsed, next} 是模型路由投影；
+ *   projections.values.contextPressure = {pressureTokens?, projectedTokens?,
+ *   contextWindow?} 是 token-meter 的上下文占用投影（原生 ContextMeter 口径：
+ *   percent = (projectedTokens ?? pressureTokens) / contextWindow）；
  *   assistantStream = 进程内活跃 attempt 的紧凑基线 {revision,
  *   activeAttempt?}），随后 `{type:'event', event:{type, seq, time, data}}`
  *   与 `{type:'assistant-stream', frame}` 按观察顺序无缝续传（seq 跳号服务端
@@ -228,6 +231,14 @@ export interface DshModelSelection {
   reasoningEffort?: string;
 }
 
+/** 上下文占用投影（token-meter 的 ContextPressureProjection wire 面宽容读取）。
+ *  used = projectedTokens ?? pressureTokens（占用分子，全新会话无计量 = 缺省）；
+ *  size = contextWindow（request/context 学得的窗口，未知 = 缺省）。 */
+export interface DshContextPressure {
+  used?: number;
+  size?: number;
+}
+
 /** 回合终止原因（TurnEndReasonMap 的宽容读取面；未知 kind 归 'unknown'）。 */
 export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | 'max-tokens' | 'interrupted' | 'unknown';
 
@@ -240,8 +251,9 @@ export type DshTurnEndReason = 'completed' | 'aborted' | 'blocked' | 'error' | '
  */
 export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
-   *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null }
+   *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
+   *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -255,7 +267,9 @@ export type DshNormalizedEvent =
    *  实时帧曾丢档时由 adapter 按前缀比对补缺口、补 usage。 */
   | { kind: 'assistantSettled'; sessionId: string; turn: number; step: number; text: string; thinking: string; usage?: DshTokenUsage; seq?: number }
   /** 用户消息落库回声（source.rpcId = prompt/steer 的 requestId — steer 确认用）。 */
-  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; seq?: number }
+  /** 用户消息落库（source.rpcId 用于 steer 确认）。`goalRound` 仅在
+   *  source.kind='goal'（引擎自动续跑轮次）时出现 —— 见 goalChange 注释。 */
+  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; seq?: number }
   /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
   | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number }
   /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。 */
@@ -265,6 +279,9 @@ export type DshNormalizedEvent =
   | { kind: 'usage'; sessionId: string; usage: DshTokenUsage; seq?: number }
   /** 路由元数据（request/context：provider/model/contextWindow，变化时才记）。 */
   | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number }
+  /** goal 全量快照（`goal/change` 会话事件）；goal=null 表示已清除。
+   *  `roundsStarted`/`maxGoalRounds` 仅在此事件里出现（见 normalizeGoalChange）。 */
+  | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number } | null }
   /** $events 瀑布：approval/request（应答 = respondEvent result:'allowed-once'|'rejected'）。 */
   | { kind: 'approvalRequested'; sessionId: string; eventId: string; toolName: string; callId?: string; reason?: string }
   /** $events 瀑布：user-questions/request（minimal preset 无 ask_user，防御性处理）。 */
@@ -389,6 +406,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     const projections = isObj(value.projections) ? value.projections : {};
     const values = isObj(projections.values) ? projections.values : {};
     const modelSelection = 'modelSelection' in values ? parseModelSelection(values.modelSelection) : undefined;
+    const contextPressure = 'contextPressure' in values ? parseContextPressure(values.contextPressure) : undefined;
     const events: DshNormalizedEvent[] = [];
     for (const record of Array.isArray(value.records) ? value.records : []) {
       const evt = normalizeHistoryRecord(sessionId, record);
@@ -397,7 +415,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // 进程内 attempt 基线排在历史之后：adapter 只在重连补档时按它补实时文本缺口。
     const baseline = normalizeAssistantBaseline(sessionId, value.assistantStream);
     if (baseline) events.push(baseline);
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection };
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -435,10 +453,25 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
     case 'assistant/message':
       return normalizeAssistantMessage(sessionId, data);
     case 'user/message': {
-      // source: {kind:'user', rpcId, clientTimeZone?}（user-rpc 合并声明；rpcId = prompt 的 requestId）。
-      // 同回合 prompt 前宿主另追加一条 source.kind='plugin' 的 user/message（无 rpcId）；steer 确认只认 rpcId 命中。
+      // source 形态（实测）：
+      //   {kind:'user', rpcId, clientTimeZone?} —— 用户 prompt（rpcId = requestId）；
+      //   {kind:'plugin'}      —— 同回合 prompt 前宿主另追加（无 rpcId），steer 确认不认；
+      //   {kind:'goal', goalId, revision, round} —— **引擎自动续跑轮次**（见下）；
+      //   {kind:'agent-instructions'|'runtime-context'|'skill-catalog'} —— 宿主注入的
+      //     上下文块（非用户输入，也无轮次语义）。
       const source = isObj(data.source) ? data.source : {};
-      return { kind: 'userMessage', sessionId, messageId: strOr(data.id) ?? '', rpcId: strOr(source.rpcId) };
+      const kind = strOr(source.kind) ?? '';
+      // 续跑轮次是**唯一**的实时轮次信号：goal/change 只在 mutation 时提交，轮次推进
+      // 走这条（实测 4 轮 goal：round 1..4 全在此，goal/change 只在 create/complete）。
+      // 非 goal 来源**不塞键**（而非塞 undefined）—— 让「有无轮次」在结构上可判。
+      const goalRound = kind === 'goal' ? numOr(source.round) : undefined;
+      return {
+        kind: 'userMessage',
+        sessionId,
+        messageId: strOr(data.id) ?? '',
+        rpcId: strOr(source.rpcId),
+        ...(goalRound === undefined ? {} : { goalRound }),
+      };
     }
     case 'tool/call':
       return {
@@ -458,9 +491,78 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
         model: strOr(data.model) ?? '',
         contextWindow: numOr(data.contextWindow),
       };
+    case 'goal/change':
+      return normalizeGoalChange(sessionId, data);
     default:
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
       return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };
+  }
+}
+
+/**
+ * `goal/change` → 归一化 goal 快照。
+ *
+ * dsh 的载荷是**全量快照**（非增量）：`operation` ∈ create|edit|pause|resume|
+ * complete|blocked|clear；`goal` 是完整快照 `{id, revision, objective, phase,
+ * maxGoalRounds}`。`clear` 走的是 tombstone 形状（无 `goal`，带 `cleared`）
+ * → 归一为 `goal: null`（与 CyberSlots 的 `goal.update{goal:null}` 同义）。
+ *
+ * **只取本程序消费的字段**：`phase` 映射到 CyberSlots 的 `GoalInfo.status`
+ * （dsh 的 phase 值域 active|paused|blocked|complete 是本程序 status 的子集，
+ * 故直传；usageLimited/budgetLimited 本程序有而 dsh 无 → 永不出现）。
+ * `tokensUsed`/`timeUsedSeconds`/`tokenBudget` dsh 的 GoalSnapshot **没有**
+ * → 留 0（GoalBar 的时间外推退化为恒 0，属展示降级不阻断）。
+ *
+ * **轮次（`roundsStarted`/`maxGoalRounds`）dsh 有，但此处拿到的不是实时值**：
+ * `goal/change` **只在 mutation 时提交**（create/edit/pause/resume/complete/block/
+ * clear），续跑轮次**不产生** `goal/change` —— 实测一个 4 轮的 goal，事件序只有
+ * seq4 `create{roundsStarted:0}` 与 seq56 `complete{roundsStarted:4}`，
+ * 中间的 1/2/3/4 轮全是 `user/message` 携 `source:{kind:'goal', round:N}`
+ * （见 normalizeUserMessage）。故这里只给「mutation 时刻的快照值」，
+ * **实时推进必须靠 user/message 那一路** —— 只读本函数的轮次会整轮停在 0。
+ */
+function normalizeGoalChange(sessionId: string, data: Record<string, unknown>): DshNormalizedEvent {
+  const operation = strOr(data.operation) ?? '';
+  if (operation === 'clear') {
+    return { kind: 'goalChange', sessionId, goal: null, operation };
+  }
+  const g = isObj(data.goal) ? data.goal : undefined;
+  if (!g) return { kind: 'goalChange', sessionId, goal: null, operation };
+  const objective = strOr(g.objective) ?? '';
+  if (!objective) return { kind: 'goalChange', sessionId, goal: null, operation };
+  const phase = strOr(g.phase) ?? operationPhaseFallback(operation);
+  // maxGoalRounds 在 goal 快照里恒为正整数（zod 校验），roundsStarted 恒非负。
+  const roundsStarted = numOr(data.roundsStarted);
+  const maxGoalRounds = numOr(g.maxGoalRounds);
+  return {
+    kind: 'goalChange',
+    sessionId,
+    operation,
+    goal: {
+      objective,
+      status: phase === 'paused' || phase === 'blocked' || phase === 'complete' ? phase : 'active',
+      tokensUsed: 0,
+      timeUsedSeconds: 0,
+      ...(roundsStarted === undefined ? {} : { roundsStarted }),
+      ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }),
+    },
+  };
+}
+
+/** `goal.phase` 缺失时的兜底相位（防御纵深；zod 保证线上恒在）。
+ *  **不能一律回退 'active'** —— pause/complete 事件若缺 phase，会错报「进行中」，
+ *  进而让「完成公告」「cancel 连带暂停」这些按相位分派的动作全部走错分支。
+ *  按 operation 反推相位；只有真正不确定时才退回 'active'（create/edit/resume）。 */
+function operationPhaseFallback(operation: string): string {
+  switch (operation) {
+    case 'pause':
+      return 'paused';
+    case 'block':
+      return 'blocked';
+    case 'complete':
+      return 'complete';
+    default:
+      return 'active';
   }
 }
 
@@ -601,13 +703,29 @@ function normalizeAssistantMessage(sessionId: string, data: Record<string, unkno
   };
 }
 
-/** tool/result → 归一化（callId 从 ToolResultBlock 取，正文拼 text 块；meta 透传）。 */
+/**
+ * tool/result → 归一化（meta 透传）。两代 wire 形态同取：
+ *  - v4（0.1.7 起，session-format v4 一等工具消息）：callId 在
+ *    `message.toolCallId` / `message.source.callId`，正文直接铺在 `message.content[]`，
+ *    失败标记是 `message.isError`；
+ *  - v3（旧版包装消息）：callId/isError 在外层 ToolResultBlock 上，正文嵌在它的
+ *    `content[]` 里。
+ *  callId 是这条事件的唯一对账键：取不到就等于结果卡与调用卡对不上号 —— 调用卡
+ *  永远停在 `in_progress`（卡面「Generating…」流光不落、工具组永不折叠），只剩
+ *  一张 `result-<turnId>` 孤儿卡（v4 上线后实测整个回合 100+ 张卡全挂死）。
+ */
 function normalizeToolResult(sessionId: string, data: Record<string, unknown>): DshNormalizedEvent {
   const message = isObj(data.message) ? data.message : {};
   const content = Array.isArray(message.content) ? message.content : [];
   const block = content.find(isObj);
-  const inner = block && Array.isArray(block.content) ? block.content : [];
-  const text = inner
+  const source = isObj(message.source) ? message.source : {};
+  const callId = strOr(message.toolCallId)
+    ?? strOr(source.callId)
+    ?? (block === undefined ? undefined : strOr(block.toolCallId))
+    ?? '';
+  // v4 正文平铺在 content[]；v3 嵌在 ToolResultBlock 的 content[]（空则回落外层）。
+  const inner = block !== undefined && Array.isArray(block.content) ? block.content : [];
+  const text = (inner.length > 0 ? inner : content)
     .filter(isObj)
     .filter((b) => b.type === 'text' && typeof b.text === 'string')
     .map((b) => b.text as string)
@@ -615,8 +733,8 @@ function normalizeToolResult(sessionId: string, data: Record<string, unknown>): 
   return {
     kind: 'toolResult',
     sessionId,
-    callId: (block && strOr(block.toolCallId)) ?? '',
-    isError: (block && block.isError === true) || isObj(data.error),
+    callId,
+    isError: message.isError === true || (block !== undefined && block.isError === true) || isObj(data.error),
     text,
     meta: data.meta,
   };
@@ -632,6 +750,17 @@ function parseModelSelection(value: unknown): DshModelSelection | null {
     return provider && model ? { provider, model, reasoningEffort: strOr(v.reasoningEffort) } : null;
   };
   return pick(value.next) ?? pick(value.lastUsed);
+}
+
+/** contextPressure 投影（{pressureTokens?, projectedTokens?, contextWindow?}）
+ *  → {used, size}。used 恒取 projectedTokens 优先（它面向「下一次请求」回答占用，
+ *  会把采样之后的 surface 增减折进去）；两值全无 = null。 */
+function parseContextPressure(value: unknown): DshContextPressure | null {
+  if (!isObj(value)) return null;
+  const used = numOr(value.projectedTokens) ?? numOr(value.pressureTokens);
+  const size = numOr(value.contextWindow);
+  if (used === undefined && size === undefined) return null;
+  return { ...(used === undefined ? {} : { used }), ...(size === undefined ? {} : { size }) };
 }
 
 // ------------------------------------------------------- request payloads

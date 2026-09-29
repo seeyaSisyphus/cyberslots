@@ -1423,6 +1423,12 @@ export interface GoalInfo {
   tokensUsed: number;
   timeUsedSeconds: number;
   tokenBudget?: number;
+  /** 已消耗的续跑轮次 / 轮次上限。**仅 dsh 提供**（其 goal 是引擎侧自动续跑，
+   *  轮次即「自起了几轮」；codex/kimi/claude/agy 无此概念 → 缺省）。
+   *  与 tokensUsed 的取舍：dsh 不给 token 计量却给轮次，故 dsh 的进度条语义
+   *  走轮次而非 token（见 GoalBar 的计数 tip）。 */
+  roundsStarted?: number;
+  maxGoalRounds?: number;
 }
 
 export type GoalControlAction = 'pause' | 'resume' | 'clear';
@@ -1653,7 +1659,10 @@ export type EngineEvent =
    *  config_option_update：消费方按 model 比对丢弃旧模型的陈旧值域，避免
    *  界面档位与下发值停留在上一个模型。 */
   | { type: 'thinking.update'; current: string; available: string[]; model?: string }
-  | { type: 'usage.update'; used: number; size: number; costUsd?: number; origin?: 'model-switch' }
+  /** origin 语义：'model-switch' = 切模型后的窗口桥接帧；'resume-seed' = 恢复会话
+   *  时从本地消息库推导的种子帧（最后一条 turn_end 的 contextUsed）。两者都是
+   *  非实时读数，渲染层一律不参与满窗降切判定（守卫写法 = 只放行无 origin 的帧）。 */
+  | { type: 'usage.update'; used: number; size: number; costUsd?: number; origin?: 'model-switch' | 'resume-seed' }
   /** 引擎原生 swarm 模式状态（kimi KAP；开关回声与引擎自发退出同源）。 */
   | { type: 'swarm.update'; active: boolean }
   /** Engine-side goal state changed (null = cleared/none). */

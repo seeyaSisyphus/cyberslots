@@ -213,6 +213,7 @@ export const en: MobileTranslations = {
   goalPillBlocked: 'Goal blocked',
   goalPillUsageLimited: 'Goal usage limited',
   goalPillBudgetLimited: 'Goal budget limited',
+  goalPillRounds: '{n}/{m} rounds',
   goalPause: 'Pause',
   goalResume: 'Resume',
   goalEdit: 'Edit',
