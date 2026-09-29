@@ -1,0 +1,118 @@
+/**
+ * dsh 工具卡对账回归（session-format v4 wire）—— 真实链路：原始 wire 帧经
+ * `normalizeFollowItem` 归一化后直灌适配器，不打桩协议面。
+ *
+ * 事故：v4 把 tool/result 变成**一等工具消息**（callId 在 `message.toolCallId` /
+ * `source.callId`，正文平铺在 `message.content[]`），旧解析只认 content[0] 的
+ * ToolResultBlock → callId 恒空 → 适配器退回 `result-<turnId>` 建孤儿卡，调用卡
+ * 永远停在 in_progress：卡面「Generating…」流光不落、工具组永不折叠成摘要、
+ * 回合结束后成组挂在流里空转计时（实测一个回合 100+ 张卡全挂死）。
+ *
+ * 帧形取自 0.1.7-rc.2 真实会话抓取（`~/.dsh/sessions/<id>/session.v4.jsonl.zstd`）。
+ */
+
+import { afterEach, describe, expect, it } from 'vitest';
+
+import type { EngineEvent, PermissionMode } from '@shared/types';
+
+import { DshAdapter } from './DshAdapter';
+import { normalizeFollowItem } from './protocol';
+import type { ToolUpsertEvent } from '../toolCard';
+
+/** 原始 SessionWireEvent 帧（{type, seq, time, data}）。 */
+function wire(type: string, seq: number, data: Record<string, unknown>): Record<string, unknown> {
+  return { type: 'event', event: { type, seq, time: seq, data } };
+}
+
+interface Harness {
+  events: EngineEvent[];
+  feed: (frame: Record<string, unknown>) => void;
+}
+
+const adapters: DshAdapter[] = [];
+
+function makeAdapter(): Harness {
+  const events: EngineEvent[] = [];
+  const adapter = new DshAdapter(
+    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
+    { onCatalogSignal: () => () => {} } as never,
+    (e) => events.push(e),
+  );
+  adapters.push(adapter);
+  return {
+    events,
+    feed: (frame) => {
+      const evt = normalizeFollowItem('ses1', frame);
+      if (evt) (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(evt);
+    },
+  };
+}
+
+function upserts(events: EngineEvent[]): ToolUpsertEvent[] {
+  return events.filter((e): e is ToolUpsertEvent => e.type === 'tool.upsert');
+}
+
+/** v4 结果帧（callId 只挂 message，content 是平铺 text 块）。 */
+function resultFrame(seq: number, callId: string, text: string, isError = false, error?: Record<string, unknown>): Record<string, unknown> {
+  return wire('tool/result', seq, {
+    turn: 1,
+    step: 1,
+    ...(error ? { error } : {}),
+    message: {
+      id: `res-${seq}`,
+      role: 'tool',
+      source: { kind: 'tool', callId },
+      toolCallId: callId,
+      content: [{ type: 'text', text }],
+      isError,
+    },
+  });
+}
+
+afterEach(async () => {
+  for (const adapter of adapters.splice(0)) await adapter.dispose();
+});
+
+describe('dsh 工具卡对账（session-format v4）', () => {
+  const callId = 'call_00_ET_fYz3C4EUqLQzvSKFAHjl2282';
+
+  it('★ tool/result 与 tool/call 同 id 收卡：一张卡、终态 completed，无 result-<turnId> 孤儿卡', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(wire('tool/call', 2, { turn: 1, step: 1, callId, name: 'edit', arguments: '{"file_path":"src/renderer/src/components/Sidebar.tsx"}' }));
+    h.feed(resultFrame(3, callId, 'The file has been updated.'));
+
+    const cards = upserts(h.events);
+    expect(cards.map((c) => c.status)).toEqual(['in_progress', 'completed']);
+    // 单一身份 = 调用卡被结果帧就地收掉；身份分裂即孤儿卡（旧事故的指纹）。
+    expect(new Set(cards.map((c) => c.toolCallId))).toEqual(new Set([callId]));
+    expect(cards.every((c) => !c.toolCallId.startsWith('result-'))).toBe(true);
+    expect(cards[1]?.content?.text).toBe('The file has been updated.');
+    expect(cards[0]?.toolKind).toBe('edit');
+  });
+
+  it('多张卡各自按 callId 收卡（同回合不再退化成一张 result-<turnId>）', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(wire('tool/call', 2, { turn: 1, step: 1, callId: 'call-a', name: 'pwsh', arguments: '{"command":"echo a"}' }));
+    h.feed(wire('tool/call', 3, { turn: 1, step: 2, callId: 'call-b', name: 'read', arguments: '{"file_path":"a.ts"}' }));
+    h.feed(resultFrame(4, 'call-a', 'a'));
+    h.feed(resultFrame(5, 'call-b', 'b'));
+
+    const settled = upserts(h.events).filter((c) => c.status === 'completed');
+    expect(settled.map((c) => c.toolCallId)).toEqual(['call-a', 'call-b']);
+    expect(new Set(upserts(h.events).map((c) => c.toolCallId))).toEqual(new Set(['call-a', 'call-b']));
+  });
+
+  it('失败结果判 failed（message.isError），中断补偿同样落失败终态', () => {
+    const h = makeAdapter();
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(wire('tool/call', 2, { turn: 1, step: 1, callId: 'call-x', name: 'pwsh', arguments: '{}' }));
+    h.feed(resultFrame(3, 'call-x', 'boom', true));
+    h.feed(wire('tool/call', 4, { turn: 1, step: 2, callId: 'call-y', name: 'pwsh', arguments: '{}' }));
+    h.feed(resultFrame(5, 'call-y', 'Error: tool call aborted before dispatch', true, { name: 'AbortError', code: 'TOOL_ABORTED_BEFORE_DISPATCH' }));
+
+    const failed = upserts(h.events).filter((c) => c.status === 'failed');
+    expect(failed.map((c) => c.toolCallId)).toEqual(['call-x', 'call-y']);
+  });
+});
