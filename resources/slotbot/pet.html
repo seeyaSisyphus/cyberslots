@@ -106,17 +106,39 @@
     70% { transform: translateY(-3px) scale(1.03, 1.02) rotate(2deg); }
   }
 
-  /* 出错状态：左右急促震颤抖动 */
+  /* 出错状态（持续态）：缓慢不安的左右摇摆（2.4s 周期）。
+     报错/中断是**持续状态** —— 只要该会话还挂在看板上，mood-error 就一直保持，
+     所以这里的持续动效必须是「慢到能长期看」的：高频无限抖动会让整窗变成抽风
+     （2026-09-24 用户实拍报障「有机器人一直快速抖动不停，像抽风了」：旧实现
+     pet-error-shiver 0.35s infinite ≈2.9Hz，真机探针实测 2s 内横向零穿越 21 次）。
+     急促的报警感交给下方**一次性** error-alarm 播完即停；持续表达交给本摇摆 +
+     面屏红叉 + 轻烟雾 + 气泡红徽章，四者都不依赖高频抖动。 */
   #stage.mood-error #body,
   #stage.status-error #body {
-    animation: pet-error-shiver 0.35s ease-in-out infinite;
+    animation: pet-error-sway 2.4s ease-in-out infinite;
   }
-  @keyframes pet-error-shiver {
+  @keyframes pet-error-sway {
     0%, 100% { transform: translate(0, 0) rotate(0deg); }
-    20% { transform: translate(-2px, -1px) rotate(-3deg); }
-    40% { transform: translate(2px, 0) rotate(3deg); }
-    60% { transform: translate(-2px, 1px) rotate(-2deg); }
-    80% { transform: translate(2px, -1px) rotate(2deg); }
+    30% { transform: translate(-1.3px, 0.6px) rotate(-1.3deg); }
+    70% { transform: translate(1.3px, 0.6px) rotate(1.3deg); }
+  }
+
+  /* 进入报错态的一次性报警震颤（0.9s 有限次数，播完即停；时长与页面 JS 的
+     ERROR_ALARM_MS 成对 —— 二者不等会在半途被摘掉类而截断动画）。
+     源序敏感：与上面 mood-error 规则**同特异性**（2,1,0），靠「声明在后」取胜，
+     挪到前面会让慢摆把震颤整个盖掉（守卫用例会拦这条）。 */
+  #stage.error-alarm #body {
+    animation: pet-error-alarm 0.9s cubic-bezier(0.36, 0.07, 0.19, 0.97) 1;
+  }
+  @keyframes pet-error-alarm {
+    0% { transform: translate(0, 0) rotate(0deg); }
+    12% { transform: translate(-2.5px, -1px) rotate(-3deg); }
+    26% { transform: translate(2.5px, 0) rotate(3deg); }
+    40% { transform: translate(-2.2px, 1px) rotate(-2.4deg); }
+    54% { transform: translate(2.2px, -1px) rotate(2.4deg); }
+    68% { transform: translate(-1.6px, 0.6px) rotate(-1.6deg); }
+    82% { transform: translate(1.5px, -0.6px) rotate(1.5deg); }
+    100% { transform: translate(0, 0) rotate(0deg); }
   }
 
   /* 3. 图像渲染与双层环境外发光（兼顾深色/浅色/杂色桌面壁纸清晰度） */
@@ -880,6 +902,10 @@
   // -------------------------------------------------------------
   // 心境与状态响应机 (idle / running / analyzing / awaiting / completed / error)
   // -------------------------------------------------------------
+  /** 进入报错态的一次性报警震颤时长（ms）—— 与 CSS 的 pet-error-alarm 成对，改一处必改另一处。 */
+  var ERROR_ALARM_MS = 900;
+  var alarmTimer = null;
+
   function setMood(mood) {
     if (!mood || mood === currentMood) return;
     currentMood = mood;
@@ -887,6 +913,23 @@
     stage.className = '';
     stage.classList.add('mood-' + mood, 'status-' + mood);
     updateFaceScreen(mood);
+
+    // 报错是持续态：只在**进入**时报一次警（0.9s 有界震颤），此后交由慢摆 + 面屏
+    // 红叉 + 烟雾 + 气泡红徽章持续表达。绝不能挂成 infinite —— 会话一直挂看板时
+    // 整窗会以 ~3Hz 无限抖动（用户实拍报障的抽风态）。
+    if (alarmTimer) {
+      clearTimeout(alarmTimer);
+      alarmTimer = null;
+    }
+    stage.classList.remove('error-alarm');
+    if (mood === 'error') {
+      void stage.offsetWidth; // 重排一次，确保连点报错时动画能重新起播
+      stage.classList.add('error-alarm');
+      alarmTimer = setTimeout(function () {
+        alarmTimer = null;
+        stage.classList.remove('error-alarm');
+      }, ERROR_ALARM_MS);
+    }
 
     if (mood === 'running') {
       triggerLeverPull();
