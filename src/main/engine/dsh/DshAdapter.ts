@@ -17,10 +17,10 @@
  *   default/auto → workspace-write（auto 由适配器对 approval 自动应答
  *   allowed-once —— preset 表没有 workspace-write+never 组合），yolo →
  *   danger-full-access（approval=never，无审批瀑布帧）。
- * - cyberslots 对 dsh 固定创建 minimal preset 会话：该预设只组合一个持久
- *   shell（win32 = pwsh，POSIX = bash；0.1.3 起已移除 str_replace_editor 与
- *   fs-local），不挂 plan-mode 插件 —— 适配器不提供 Plan 轴（始终
- *   planMode:false），/permission 仅由权限档映射。
+ * - cyberslots 创建 dsh 会话时按 `opts.agentPreset` 指定 preset（standard/minimal/…；
+ *   缺省由 dsh 侧 roster 默认兜底），创建后以响应实值回写 meta。适配器**不提供
+ *   Plan 轴**（始终 planMode:false）—— 本程序未接 dsh 的 plan 通道（见
+ *   PLAN_MODE_SUPPORT 表注释），与 preset 无关；/permission 仅由权限档映射。
  * - steer 确认：prompt 必带的 requestId 落库为 user/message 事件的
  *   source.rpcId，据此发 steer.confirmed（steerConfirmable = true）。
  * - 审批/提问 = $events 瀑布（approval/request、user-questions/request），
@@ -89,8 +89,13 @@ export interface DshAdapterOptions {
   /** 思考档（reasoningEffort 独立轴，随 selectModel 下发）。 */
   effort?: string;
   permissionMode?: PermissionMode;
-  /** 兼容旧调用：dsh minimal preset 不挂 plan-mode 插件，该值被忽略。 */
+  /** 兼容旧调用：dsh 无 planMode 通道（standard 的 plan-mode 插件走 exit_plan_mode
+   *  工具 + user-questions 审批，不由本字段驱动），该值被忽略。 */
   planMode?: boolean;
+  /** agent preset（standard/minimal/…）。缺省 = 不带该字段请求，由 dsh 侧 roster
+   *  默认兜底。创建成功后会以**响应里的实际解析值**回写（见 createSessionOnce）——
+   *  这是「UI 显示 = 实跑值」的保证点。 */
+  agentPreset?: string;
   /** 无人值守（赛马角色会话）：approval 自动 allowed-once；minimal preset
    *  只用于 Builder，写盘本就合法。ask_user 提问整批 cancel（不造假答案、
    *  防死锁，opencode 先例）。 */
@@ -257,7 +262,7 @@ export class DshAdapter implements EngineAdapter {
       if (!this.opts.quietResumeFallback) {
         this.emit({ type: 'error', source: 'engine', message: L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)') });
       }
-      sid = await this.createSession(this.opts.sessionId, false);
+      sid = await this.createSession(this.opts.sessionId, true);
     }
     if (!sid) throw new Error(L('dsh 建会话失败', 'dsh session creation failed'));
     this.sessionID = sid;
@@ -363,8 +368,8 @@ export class DshAdapter implements EngineAdapter {
     }
   }
 
-  /** Plan 轴在 dsh minimal preset 下不存在：忽略入参，永远保持 false，
-   *  并复位权限断言（旧会话/外部 IPC 绕过 UI 的兜底）。 */
+  /** Plan 轴在本适配器不存在（本程序未接 dsh 的 plan 通道，见 PLAN_MODE_SUPPORT
+   *  表注释）：忽略入参，永远保持 false，并复位权限断言（旧会话/外部 IPC 绕过 UI 的兜底）。 */
   async setPlanMode(active: boolean): Promise<void> {
     void active;
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: false });
@@ -425,7 +430,7 @@ export class DshAdapter implements EngineAdapter {
   private async ensureLive(): Promise<void> {
     await this.host.ensure();
     if (this.host.gen === this.boundGen) return;
-    const sid = await this.createSession(this.sessionID, false);
+    const sid = await this.createSession(this.sessionID, true);
     if (sid && sid !== this.sessionID) {
       this.sessionID = sid;
       this.emit({ type: 'session.meta', patch: { engineSessionId: sid } });
@@ -954,8 +959,16 @@ export class DshAdapter implements EngineAdapter {
   private async createSessionOnce(sessionId: string, withPreset: boolean): Promise<{ sid: string; conflict: boolean }> {
     const conn = this.host.conn();
     if (!conn) return { sid: '', conflict: false };
-    let call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? 'minimal' : undefined }), DSH_CONTROL_TIMEOUT_MS);
-    if (!call.ok && 'error' in call && call.error.code === 'agent-preset/conflict') {
+    let call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId, agentPreset: withPreset ? this.opts.agentPreset : undefined }), DSH_CONTROL_TIMEOUT_MS);
+    // 两类 preset 拒绝都降级为「不带 preset 重建」：
+    //   · conflict —— 既有会话记着别的 preset，不带即收养（dsh 侧 requested===undefined 恒放行）；
+    //   · not-found —— preset 值失效（settings 手编错值 / 自定义 preset 被删 / dsh 降级）。
+    //     不兜底则所有新 dsh 会话都建不出来（落入下方通用失败分支）。
+    if (!call.ok && 'error' in call && (call.error.code === 'agent-preset/conflict' || call.error.code === 'agent-preset/not-found')) {
+      log.warn('dsh', 'session/create preset rejected — retrying without preset', { sessionId, code: call.error.code });
+      // 就地清当前实例的 preset：否则本实例每次 server 换代（ensureLive）都会
+      // 重发失效值 → 再撞 → 再降级，每代重复双 RPC + 告警，直至会话重开。
+      this.opts.agentPreset = undefined;
       call = await dshRpc(conn, 'session/create', sessionCreateArgs({ cwd: this.opts.cwd, sessionId }), DSH_CONTROL_TIMEOUT_MS);
     }
     if (!call.ok) {
@@ -967,6 +980,14 @@ export class DshAdapter implements EngineAdapter {
     if (!created) {
       compatAudit.record('dsh', 'parse-error', 'session/create:value', call.value);
       return { sid: '', conflict: false };
+    }
+    // 用响应里**服务端已解析**的 preset 回写（agentPreset 投影 init 自会话 header，
+    // 故该值即实跑值；web profile 恒装 roster，正常拓扑下必有值）。
+    // 这一步同时自愈三条路径：未配置用户的 fork（header 曾被 codec 的 minimal
+    // 兜底钉住）、上面的降级重建、以及升级前建的 legacy 会话（首次建连即回填）。
+    if (created.agentPreset !== this.opts.agentPreset) {
+      this.opts.agentPreset = created.agentPreset;
+      this.emit({ type: 'session.meta', patch: { agentPreset: created.agentPreset } });
     }
     return { sid: created.sessionId, conflict: false };
   }

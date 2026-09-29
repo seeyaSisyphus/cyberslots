@@ -53,7 +53,13 @@ import {
   type DshConnection,
   type DshNormalizedEvent,
 } from './protocol';
-import { assertDshProtocolVersion, resolveDshLaunch, assertDshNodeRuntime, type DshResolveInput } from './resolveDsh';
+import {
+  assertDshProtocolVersion,
+  resolveDshLaunch,
+  assertDshNodeRuntime,
+  warmDshProbe,
+  type DshResolveInput,
+} from './resolveDsh';
 
 // 源码树形态冷启动 = tsx 全量编译依赖树，首跑实测可超 30s（缓存热后 ~10-20s）；
 // 适配器外层 DSH_START_DEADLINE_MS 相应放宽，二者保持 ready < start deadline。
@@ -105,6 +111,10 @@ export class DshServerHost {
   constructor(input: DshResolveInput = {}) {
     this.input = input;
     this.inputKey = keyOf(input);
+    // 启动即预热版本探测（异步、失败静默）：跨引擎交接的**同步**可用性闸门要求
+    // 「已探到版本」，不预热的话进程内首次切到 dsh 会白降级成文本种子（见 warmDshProbe）。
+    // 组合根（src/main/index.ts）在启动时就构造本 host，故这一次覆盖首个交接时机。
+    warmDshProbe(input);
   }
 
   get running(): boolean {

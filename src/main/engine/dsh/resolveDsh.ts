@@ -11,7 +11,9 @@
  *      源码树的 node_modules）；
  *   3. PATH 上的 `dsh`（shell 解析 .cmd shim）。
  *
- * 永不写 DSH_HOME；snapshot 的 home 字段仅展示（env DSH_HOME > ~/.dsh）。
+ * 只读既有会话与凭据；**仅为跨引擎交接写入本会话自己的新会话文件**
+ * （`src/main/engine/codec/dshCodec` 合成的 `<sessions>/<projectKey>/<id>/session.v3.jsonl.zstd`，
+ * 原子写、绝不覆盖既有会话）。snapshot 的 home 字段仅展示（env DSH_HOME > ~/.dsh）。
  * 源码树形态只在显式配置 sourceDir 时启用（开发期），不做任何隐式猜测。
  *
  * 协议版本闸口：0.1.2-alpha.1 重构了 web 协议传输面（apiproxy 移除 → 斜杠
@@ -101,6 +103,25 @@ function compareSemver(a: string, b: string): number {
 export function isDshProtocolCompatible(version: string): boolean {
   return compareSemver(version, MIN_DSH_VERSION) >= 0;
 }
+
+/** 原生交接（**写会话文件**）的版本下限 —— 与协议下限刻意分开。
+ *
+ * 为什么不是 {@link MIN_DSH_VERSION}：协议面与存储面是两条独立的兼容轴。
+ * 0.1.3-alpha.1 起的 wire 面确实可用，但**那时引擎的 `SESSION_FORMAT_VERSION`
+ * 是 2**；本程序合成的是 **v3** 会话日志，引擎侧 `sourceVersion >
+ * SESSION_FORMAT_VERSION` 一律硬拒（`session-persistence-jsonl` 的
+ * `SessionFormatUnsupportedError` 分支），且该会话在 `session/list` 里**整体
+ * 不可见**。旧闸门只按协议版本放行 → 在 0.1.3 / 0.1.4 上会写出一个**引擎读不了
+ * 的会话文件**，真机后果是 resume 被拒、历史看着像丢了（比回落文本种子更糟）。
+ *
+ * 各发布代的存储格式（`git show <tag>:packages/core/session/src/types.ts` 逐 tag
+ * 实测，见 `dshCodec` 的 `DSH_SESSION_FORMAT_VERSION`）：
+ *   · ≤0.1.2 → v0
+ *   · 0.1.3 / 0.1.4 → **v2**
+ *   · 0.1.5 / 0.1.6 → **v3**（本程序写的就是这一代）
+ *   · 0.1.7+ → v4（v3 可被迁移读出，不拒）
+ * 故写侧下限 = 首个 v3 发布代 `0.1.5-alpha.1`。 */
+export const MIN_DSH_VERSION_FOR_NATIVE_HANDOVER = '0.1.5-alpha.1';
 
 /**
  * 协议版本闸口（spawn 前调用）：探测到的版本低于下限抛可读错误；
@@ -202,7 +223,8 @@ export function resolveDshLaunch(input: DshResolveInput, extraArgs: string[]): D
   return { command: 'dsh', args: extraArgs, label: 'dsh (PATH)', shell: true };
 }
 
-/** 解析到的 DSH_HOME（仅展示，永不写入）。 */
+/** 解析到的 DSH_HOME（env DSH_HOME > ~/.dsh）。本程序只读其中既有会话与凭据；
+ *  唯一的写入点是跨引擎交接合成的**本会话自己的**新会话文件（见 dshCodec）。 */
 export function dshHome(): string {
   return process.env.DSH_HOME ?? join(homedir(), '.dsh');
 }
@@ -225,9 +247,26 @@ const cliProbe = createCliVersionProbe<DshResolveInput>({
   cacheKey: (input) => `${input.cliPath?.trim() ?? ''}|${input.sourceDir?.trim() ?? ''}`,
 });
 
-/** 版本探测：CLI 形态跑 `dsh --version`；源码树形态读根 package.json。 */
+/** 版本探测：CLI 形态跑 `dsh --version`；源码树形态读根 package.json。
+ *  **解析输入在这里发布**（唯一的咽喉点：快照路径与适配器路径都过它）——
+ *  同步可用性闸门（`dshNativeHandoverAvailable`）拿不到 settings，只能读这里。 */
 function probeVersionAsync(input: DshResolveInput): Promise<string | undefined> {
+  noteDshResolveInput(input);
   return cliProbe.versionAsync(input);
+}
+
+/**
+ * 预热：发布解析输入 + 异步触发一次版本探测（失败静默 —— 探测失败就是「版本未知」，
+ * 闸门自会拒绝，不额外抛）。已在缓存里时不重复探测。
+ *
+ * 为什么需要它：可用性闸门是**同步**的、且要求「已探到版本」。不预热的话，进程内
+ * **首次**切到 dsh 会因「尚未探测」而降级成文本种子（有 compatAudit + log.warn，
+ * 但用户本可拿到原生档）。构造 `DshServerHost` 时（组合根、启动即跑）调一次即可覆盖。
+ */
+export function warmDshProbe(input: DshResolveInput): void {
+  void probeVersionAsync(input).catch(() => {
+    /* 探测失败按「版本未知」处理：闸门拒绝 → 回落文本种子 + 记账，非静默 */
+  });
 }
 
 function readSourceVersion(src: string): string | undefined {
@@ -248,10 +287,74 @@ export function dshInstalledStatic(input: DshResolveInput): boolean {
   return cliProbe.peek() !== undefined; // PATH 形态以版本探测结果为准（未探测时不证否；peek 只读不 spawn）
 }
 
+/**
+ * 最近一次解析输入（由 `probeVersionAsync` 统一发布，见那里的注释）。
+ *
+ * 为什么要有这个槽位：原生交接的可用性闸门（`dshNativeHandoverAvailable`）必须是
+ * **同步**的（`NativeCodec.available()` 是同步契约），而 CLI 探测是异步的；
+ * 没有它就只能按 PATH 形态判定 —— 那会让「配置了源码树、PATH 上没有 dsh」的开发
+ * 形态被误判为不可用（原生交接静默降级成文本种子）。
+ */
+let lastResolveInput: DshResolveInput = {};
+
+/** 发布解析输入（幂等；`cliPath`/`sourceDir` 归一成 undefined 以稳定比较）。 */
+export function noteDshResolveInput(input: DshResolveInput): void {
+  lastResolveInput = {
+    cliPath: input.cliPath?.trim() || undefined,
+    sourceDir: input.sourceDir?.trim() || undefined,
+  };
+}
+
+/**
+ * 只读探测结果（不 spawn）：给同步的展示面（`capability.note`）用。
+ * 与 `dshNativeHandoverAvailable` 同源 —— 两者都读同一份缓存。
+ */
+export function peekDshVersion(): string | undefined {
+  return cliProbe.peek();
+}
+
+/**
+ * 原生交接（跨引擎交接重放历史）的**同步**可用性闸门。
+ *
+ * 只认**已探测并缓存**的版本（`cliProbe.peek()`，只读不 spawn）。**版本未知同样判
+ * 不可用**：与「spawn 前版本闸口 `assertDshProtocolVersion` 的未知不证否」不同 ——
+ * 那个放行后由协议调用自然失败，而这里写下的是一份**持久化的存储形态**，
+ * 版本不匹配时写错形态的代价是「分片目录让 session/list 整体损坏」。
+ */
+export function dshNativeHandoverAvailable(): boolean {
+  if (!dshInstalledStatic(lastResolveInput)) return false;
+  return dshNativeHandoverRefusal(cliProbe.peek()) === undefined;
+}
+
+/**
+ * 判本程序能否对给定 dsh 版本**写原生会话文件**；返回 undefined = 放行，
+ * 否则返回不可用原因（进 compatAudit / 日志，替代此前一律同一句话的记账）。
+ *
+ * 两道版本闸门都必须过，且**它们的下限不同**（协议面与存储面是两条独立兼容轴）：
+ *   · 协议 ≥ {@link MIN_DSH_VERSION}（0.1.3-alpha.1）：assistant-stream 实时帧、
+ *     斜杠错误码、`commands/execute` 新参数名 —— 低于此协议面根本对不上；
+ *   · 存储 ≥ {@link MIN_DSH_VERSION_FOR_NATIVE_HANDOVER}（0.1.5-alpha.1）：
+ *     本程序写的是 **v3** 会话日志，0.1.3 / 0.1.4 的引擎 `SESSION_FORMAT_VERSION`
+ *     只有 2，读到更高版本会**硬拒**且该会话在 `session/list` 里整体不可见。
+ *     只按协议下限放行 = 写出引擎读不了的产物（比回落文本种子更糟）。
+ */
+export function dshNativeHandoverRefusal(version: string | undefined): string | undefined {
+  if (version === undefined) return 'dsh version not probed yet';
+  if (!isDshProtocolCompatible(version)) {
+    return `dsh ${version} below protocol floor ${MIN_DSH_VERSION}`;
+  }
+  if (compareSemver(version, MIN_DSH_VERSION_FOR_NATIVE_HANDOVER) < 0) {
+    return `dsh ${version} below session-format floor ${MIN_DSH_VERSION_FOR_NATIVE_HANDOVER} (writes v3 logs)`;
+  }
+  return undefined;
+}
+
 /** 静态只读快照（异步版本探测，不阻塞主进程；不启动 server）。 */
 export async function readDshSnapshotAsync(input: DshResolveInput): Promise<DshConfigSnapshot> {
   const snap: DshConfigSnapshot = { installed: false, home: dshHome() };
   try {
+    // 注意：解析输入的发布（noteDshResolveInput）在 probeVersionAsync 内部完成
+    // —— 故本函数**不需要**再显式发布一次，别在这里重复。
     const version = await probeVersionAsync(input);
     snap.version = version;
     const cli = input.cliPath?.trim();

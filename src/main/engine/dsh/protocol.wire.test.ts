@@ -31,6 +31,18 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     expect(normalizeEventsItem(frame)).toEqual({ kind: 'unknown', frameType: `emit:${frame.event}`, raw: frame });
   });
 
+  it('★ 0.1.7 的插件管理族静默（不登记会持续刷 unknown 审计噪音）', () => {
+    // 这三条是 0.1.7 起新增进转发白名单的（packages/api/remotes/src/remote-events.ts）。
+    // 本程序不装/不管插件、不自建镜像 → 必须静默，否则 compatAudit 会被噪音灌满，
+    // 真正的协议漂移反而看不见。
+    for (const event of ['plugin-manager/changed', 'plugin-manager/install-log', 'plugin-manager/install-state']) {
+      expect(normalizeEventsItem({ type: 'emit', event, args: [] })).toBeNull();
+    }
+    // 反向：**未知**的 plugin-manager 子事件仍必须记账（静默表是白名单不是前缀匹配）。
+    const frame = { type: 'emit', event: 'plugin-manager/future-event', args: [] };
+    expect(normalizeEventsItem(frame)).toEqual({ kind: 'unknown', frameType: `emit:${frame.event}`, raw: frame });
+  });
+
   it('follow 开流带 assistantStream:true', () => {
     expect(followOpenPayload('ses1')).toEqual({
       args: { request: { address: { kind: 'session', sessionId: 'ses1' }, assistantStream: true } },

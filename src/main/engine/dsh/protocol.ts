@@ -321,6 +321,9 @@ const KNOWN_IGNORED_EMITS = new Set([
   'cordis/request-run', 'cordis/request-run-resolved',
   'cordis/dynamic-package', 'cordis/dynamic-retract',
   'cordis/inspect-query', 'cordis/inspect-query-resolved',
+  // 0.1.7 起进入转发白名单的插件管理族（本程序不装/不管插件，不自建镜像）。
+  // 不登记这三条会持续产生 unknown-event 审计噪音 —— 而噪音会掩盖真正的漂移。
+  'plugin-manager/changed', 'plugin-manager/install-log', 'plugin-manager/install-state',
 ]);
 
 // ------------------------------------------------------- $events 帧归一化
@@ -718,10 +721,63 @@ export interface DshCatalogGroup {
   }>;
 }
 
+/** agent preset 下拉项（`agentPresets/list` 的宽容读取面；@shared/types 有同形镜像）。 */
+export interface DshAgentPresetEntry {
+  /** preset id —— 即 `session/create` 的 `agentPreset` 可接受值。 */
+  id: string;
+  /** 引擎给的展示名；缺省/与 id 相同 → undefined（UI 回落 id）。 */
+  label?: string;
+  description?: string;
+  /** 引擎侧标记的默认项（本程序不据此选值：默认走 settings.engineDefaults）。 */
+  isDefault?: true;
+}
+
 /** session/modelCatalog 响应值（ModelCatalog：groups + default + failures 局部失败不拖垮成功分组）。 */
 export function parseModelCatalog(value: unknown): { groups: DshCatalogGroup[]; defaultSelection?: DshModelSelection } {
   if (!isObj(value)) return { groups: [] };
   return { groups: parseCatalogGroups(value.groups), defaultSelection: parseSelectionValue(value.default) };
+}
+
+/**
+ * `agentPresets/list` 响应值（`AgentPresetRoster`：`{ presets: [{id, name?, description?,
+ * order?, broken?, isDefault}] }`）→ 本程序的下拉项。
+ *
+ * 宽容读：未知/畸形项跳过（不因一项坏掉整表）；`id` 缺失即无意义（是 session/create
+ * 的可接受值），故必须非空。`name` 缺省回落 id（内置 preset 的 `name` 可省）。
+ * **不回传 `broken`/`order` 给 UI** —— 本程序只呈现可选值，坏 preset 由引擎侧拒绝
+ * （适配器有 not-found 兜底），排序由引擎给的顺序承担。
+ *
+ * 类型定义在本文件（wire 层自包含，不依赖 @shared/types）；@shared/types 的
+ * `DshAgentPresetEntry` 是它的对外镜像。
+ */
+export function parseAgentPresets(value: unknown): DshAgentPresetEntry[] {
+  const roster = isObj(value) ? value : undefined;
+  const list = roster && Array.isArray(roster.presets) ? roster.presets : [];
+  const out: DshAgentPresetEntry[] = [];
+  const seen = new Set<string>();
+  for (const item of list) {
+    if (!isObj(item)) continue;
+    const id = strOr(item.id) ?? '';
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = strOr(item.name);
+    out.push({
+      id,
+      label: name && name !== id ? name : undefined,
+      description: strOr(item.description),
+      isDefault: item.isDefault === true ? true : undefined,
+    });
+  }
+  return out;
+}
+
+/** preset 拉取失败的降级原因（UI 可提示「清单可能不全」）。 */
+export function agentPresetFallbackReason(call: { transport?: string; error?: { code: string; message: string } }): string {
+  return 'transport' in call && call.transport
+    ? call.transport
+    : call.error
+      ? `${call.error.code}: ${call.error.message}`
+      : 'agentPresets/list unavailable';
 }
 
 /** ModelProviderGroup[] 宽容解析（efforts 取 adapter 实报的 reasoning.efforts[].id）。 */

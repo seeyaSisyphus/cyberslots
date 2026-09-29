@@ -20,12 +20,20 @@
  * 会在落位前的平稳窗口假收敛。
  */
 
-import type { DshCatalog, DshModelEntry } from '@shared/types';
+import type { DshAgentPresetEntry, DshCatalog, DshModelEntry } from '@shared/types';
 import { log } from '../../log/logger';
 import { compatAudit } from '../compatAudit';
-import { dshRpc, parseModelCatalog } from './protocol';
+import { agentPresetFallbackReason, dshRpc, parseAgentPresets, parseModelCatalog } from './protocol';
 import type { DshServerHost } from './DshServerHost';
 import type { DshResolveInput } from './resolveDsh';
+
+/** preset 清单完全拉不到时的静态兜底：dsh 内置且 web bundle 必带的两个。
+ *  仅用于「新建页/设置页的下拉不至于空」—— 若用户实际用不了其中一个，适配器的
+ *  `agent-preset/not-found` 兜底会降级为不带 preset 重建（不会卡住建会话）。 */
+const STATIC_PRESET_FALLBACK: DshAgentPresetEntry[] = [
+  { id: 'standard', label: 'Standard' },
+  { id: 'minimal', label: 'Minimal' },
+];
 
 const CATALOG_TIMEOUT_MS = 12_000;
 /** 信号去抖：拓扑提交点/配置连存可能短时连发，合并为一次重拉。 */
@@ -91,15 +99,26 @@ export class DshCatalogService {
 
   private async fetch(gen: number): Promise<DshCatalog> {
     const conn = this.host.conn();
-    if (!conn) return { models: [], error: 'dsh server not ready' };
-    const call = await dshRpc(conn, 'session/modelCatalog', {}, CATALOG_TIMEOUT_MS);
-    if (!call.ok) {
-      const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
+    if (!conn) return { models: [], presets: STATIC_PRESET_FALLBACK, error: 'dsh server not ready' };
+    // preset 清单与模型目录并行拉：两者都是设置页/新建页要渲染的下拉数据源。
+    // preset 失败**不阻断**模型目录（各自降级），故用 allSettled 而非 all。
+    const [modelCall, presetCall] = await Promise.all([
+      dshRpc(conn, 'session/modelCatalog', {}, CATALOG_TIMEOUT_MS),
+      dshRpc(conn, 'agentPresets/list', {}, CATALOG_TIMEOUT_MS),
+    ]);
+    const parsedPresets = parseAgentPresets(presetCall.ok ? presetCall.value : undefined);
+    const presets = parsedPresets.length ? parsedPresets : STATIC_PRESET_FALLBACK;
+    const presetFallback = presetCall.ok
+      ? (parsedPresets.length ? undefined : 'agentPresets/list returned no usable preset')
+      : agentPresetFallbackReason(presetCall);
+    if (!modelCall.ok) {
+      const message = 'transport' in modelCall ? modelCall.transport : `${modelCall.error.code}: ${modelCall.error.message}`;
       log.warn('dsh', 'session/modelCatalog fetch failed', { message });
       compatAudit.record('dsh', 'rejected-method', 'session/modelCatalog', message);
-      return { models: [], error: message };
+      // preset 拉到了也一并返回：新建页/设置页的模式下拉不因模型目录失败而空。
+      return { models: [], presets, ...(presetFallback ? { presetsDegraded: presetFallback } : {}), error: message };
     }
-    const { groups, defaultSelection } = parseModelCatalog(call.value);
+    const { groups, defaultSelection } = parseModelCatalog(modelCall.value);
     const models: DshModelEntry[] = [];
     for (const g of groups) {
       for (const m of g.models) {
@@ -113,9 +132,14 @@ export class DshCatalogService {
         });
       }
     }
-    const catalog: DshCatalog = { models, ...(defaultSelection ? { defaultSelection } : {}) };
+    const catalog: DshCatalog = {
+      models,
+      presets,
+      ...(presetFallback ? { presetsDegraded: presetFallback } : {}),
+      ...(defaultSelection ? { defaultSelection } : {}),
+    };
     this.cache = { gen: this.host.gen, catalog };
-    log.info('dsh', 'model catalog fetched', { providers: groups.length, models: models.length });
+    log.info('dsh', 'model catalog fetched', { providers: groups.length, models: models.length, presets: presets.length });
     return catalog;
   }
 }
