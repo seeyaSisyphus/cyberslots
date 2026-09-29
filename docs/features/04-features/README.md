@@ -1,4 +1,4 @@
-本章 266 个功能模块（编号至 4.281）已按模块拆分为独立文件：
+本章 267 个功能模块（编号至 4.282）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -272,3 +272,4 @@
 | 4.279 桌面萌宠报错态高频抽搐消除与有界报警震颤及持续动效地板（0.35s infinite 持续高频抖动根除 · pet-error-alarm 0.9s 一次性有界报警 · pet-error-sway 2.4s 缓慢不安摇摆接力 · 持续动效地板 ≥0.8s 静态守卫与 Electron 真机时间轴探针 · 契约 258） | [04-279-desktop-pet-error-shake-bounded-and-sustained-sway.md](04-279-desktop-pet-error-shake-bounded-and-sustained-sway.md) |
 | 4.280 外部程序打开多目录卡片化重构与下拉菜单同心几何内边距优化（项目主语强化 · 消除 20 行冗余堆叠 · 官方彩色品牌图标替换 · 彻底移除 Antigravity 冻结项与 Active 标 · DotMenu 容器留白与同心圆角匹配 · 契约 259） | [04-280-external-opener-card-layout-and-menu-concentricity.md](04-280-external-opener-card-layout-and-menu-concentricity.md) |
 | 4.281 目录型引擎模型展示名跨端投影与移动端同构（omp / opencode / dsh / codex 目录 displayName 跨端下发 · 解决改 name 手机端仍显示裸 slug 缺陷 · SessionRuntimeView models.labels 泛化 · 契约 260） | [04-281-catalog-model-display-name-cross-end-projection.md](04-281-catalog-model-display-name-cross-end-projection.md) |
+| 4.282 子代理卡 TaskCard 展开内容底部留白与双端内边距规范对齐（移动端过程区容器动态 pb-2.5 · 消除转录流滚动盒直切底边框 · 单行说明提示行补齐 pb-2.5 · 桌面端单行说明与任务简要补齐 py-2 · 契约 266） | [04-282-subagent-card-bottom-padding-parity.md](04-282-subagent-card-bottom-padding-parity.md) |

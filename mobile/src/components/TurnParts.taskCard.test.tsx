@@ -756,3 +756,46 @@ describe('手机端子代理卡「任务」段：超大任务书默认收起', (
   });
 });
 
+describe('手机端子代理卡展开底部 padding 留白（消除紧挨底边）', () => {
+  it('无结果摘要时，过程区容器挂载 pb-2.5 底部留白（避免转录内容直切底边框）', async () => {
+    const el = await render(RUNNING);
+    await toggleCard(el);
+    const procContainer = el.querySelector('.border-t.border-line\\/60.bg-bg-canvas\\/30');
+    expect(procContainer, '找不到过程区容器').toBeTruthy();
+    expect(procContainer!.className).toContain('pb-2.5');
+  });
+
+  it('有结果摘要时，过程区容器不重复添加 pb-2.5，由摘要段自带 py-2.5 提供底衬', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      detail: '这是子代理得出的结果结论',
+      task: {
+        progress: {
+          line: '',
+          transcript: [{ seq: 1, kind: 'text', text: '过程流水', ts: 100 }],
+        },
+      },
+    });
+    await toggleCard(el);
+    const procContainer = el.querySelector('.border-t.border-line\\/60.bg-bg-canvas\\/30');
+    expect(procContainer, '找不到过程区容器').toBeTruthy();
+    expect(procContainer!.className).not.toContain('pb-2.5');
+    // 摘要段自身有 py-2.5
+    const summaryBlock = el.querySelector('.bg-bg-canvas\\/40.px-3.py-2\\.5');
+    expect(summaryBlock, '找不到摘要段').toBeTruthy();
+  });
+
+  it('单行说明提示行挂载 pb-2.5，避免只有提示时贴死底边', async () => {
+    const el = await render({
+      ...BASE,
+      status: 'completed',
+      task: { bgTracking: 'detached' },
+    });
+    await toggleCard(el);
+    const p = el.querySelector('p');
+    expect(p, '找不到单行说明段').toBeTruthy();
+    expect(p!.className).toContain('pb-2.5');
+  });
+});
+

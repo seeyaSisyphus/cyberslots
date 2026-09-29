@@ -219,3 +219,47 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(tops.length).toBeLessThanOrEqual(2); // 过程区 1 条 + 结果摘要段 1 条
   });
 });
+
+describe('桌面端子代理卡展开底部留白（消除紧挨底边）', () => {
+  it('单行提示行（detached 等）带有 py-2 留白，避免贴死底边', async () => {
+    const el = await render({
+      kind: 'tool_call',
+      id: 'm-detach-1',
+      turnId: 1,
+      toolCallId: 'tc-detach',
+      title: '后台任务',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'completed',
+      createdAt: 1,
+      content: {
+        bgTracking: 'detached',
+      },
+    } as unknown as UnifiedMessage);
+    await expand(el);
+    const p = el.querySelector('p');
+    expect(p, '找不到单行说明段').toBeTruthy();
+    expect(p!.className).toContain('py-2');
+  });
+
+  it('任务简要段（briefOnly）带有 py-2 留白，避免贴死底边', async () => {
+    const el = await render({
+      kind: 'tool_call',
+      id: 'm-brief-1',
+      turnId: 1,
+      toolCallId: 'tc-brief',
+      title: '派发任务',
+      toolName: 'task',
+      toolKind: 'task',
+      status: 'in_progress',
+      createdAt: 1,
+      content: {
+        text: '任务书正文内容',
+      },
+    } as unknown as UnifiedMessage);
+    await expand(el);
+    const briefWrapper = el.querySelector('.px-3');
+    expect(briefWrapper, '找不到 briefWrapper').toBeTruthy();
+    expect(briefWrapper!.className).toContain('py-2');
+  });
+});

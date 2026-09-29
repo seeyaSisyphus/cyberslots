@@ -87,7 +87,7 @@ const hasBody = (value: unknown, deferred: true | undefined): boolean => !!value
 // ------------------------------------------------------------------ 图标
 
 /** 单色线性图标（currentColor 描边，替代 lucide 的最小内联集）。 */
-export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'layers' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number; className?: string }): JSX.Element {
+export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass' | 'search' | 'telescope' | 'terminal' | 'terminalSquare' | 'messageCircleQuestion' | 'brain' | 'chevD' | 'chevR' | 'chevL' | 'copy' | 'clipCheck' | 'check' | 'x' | 'info' | 'send' | 'stop' | 'grip' | 'folder' | 'folderOpen' | 'layers' | 'list' | 'sort' | 'filter' | 'bot' | 'maximize'; size?: number; className?: string }): JSX.Element {
   const paths: Record<string, JSX.Element> = {
     chevL: <path d="m15 18-6-6 6-6" />,
     // lucide Maximize2 同路径（子代理过程流放大入口）
@@ -178,6 +178,10 @@ export function Ic({ name, size = 13, className }: { name: 'clock' | 'hourglass'
     // lucide Folder 同路径
     folder: (
       <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+    ),
+    // lucide FolderOpen 同路径（展开态项目文件夹）
+    folderOpen: (
+      <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2" />
     ),
     // lucide List / ArrowUpDown 同路径
     list: <path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01" />,
@@ -820,26 +824,32 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
             只有真实 transcript 存在才让旧 events 摘要行让位（任务书不算）。 */}
         {/* 无终态通道的卡：终态后微标已清，只有这句常驻说明留下"本应用并不知道它何时结束"的事实（与桌面同键）。 */}
         {taskView?.bgTracking === 'detached' && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
+          <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
         )}
         {/* 兜底收尾（引擎自始至终没给终态）：与桌面同键同文案。 */}
         {taskView?.bgFallbackSettled && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+          <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
         )}
         {statsMissing && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
+          <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
         )}
         {/* 引擎未下发任务书：中性占位（与桌面同键同文案）。 */}
         {taskView?.taskPromptMissing && !taskView?.taskPrompt && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
+          <p className="px-3 pt-2 pb-2.5 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
         )}
         {/* 过程区（stats + 转录）：**本区唯一入口线在此**，底色也在此 —— stats 与转录
             共用这一份 `bg-bg-canvas/30` 才读成一片（2026-09-27 分隔线收敛：旧实现
             stats 顶边 / 转录容器顶边各一条，加结果摘要顶边就是三根连排横线）。
             与下方旧卡分支**互斥**（那里是 `transcript.length === 0`）：只有 stats 而无
-            转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。 */}
+            转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。
+            无结果摘要段时补齐 pb-2.5 底部留白，消除转录视口直贴卡片底边缘（有摘要时
+            由 SubagentResultSummary 自身的 py-2.5 承担，不重复叠加）。 */}
         {transcript.length > 0 || taskView?.taskPrompt ? (
-          <div className="border-t border-line/60 bg-bg-canvas/30">
+          <div
+            className={`border-t border-line/60 bg-bg-canvas/30 ${
+              transcript.length > 0 && summary && !briefOnly && !summaryRedundant ? '' : 'pb-2.5'
+            }`}
+          >
             {stats && (
               <div className="px-3 pt-2.5">
                 <SubagentStats stats={stats} />

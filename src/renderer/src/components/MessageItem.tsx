@@ -1851,26 +1851,26 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
       <Collapsible open={open && hasDetail}>
         {/* 无终态通道的卡：终态后微标已清，只有这句常驻说明留下「本应用并不知道它何时结束」的事实。 */}
         {c?.bgTracking === 'detached' && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
+          <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentDetachedNote')}</p>
         )}
         {/* 兜底收尾（引擎自始至终没给终态，本应用按回合结束收敛）：如实说明，
             「已完成」不能被读成引擎确认（真终态到达时该标已由折叠层擦除）。 */}
         {c?.bgFallbackSettled && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
+          <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentFallbackSettled')}</p>
         )}
         {statsMissing && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
+          <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentStatsUnavailable')}</p>
         )}
         {/* 引擎未下发任务书：中性占位（不给内容、不猜）—— 避免展开后一片空白被误读成界面丢内容。 */}
         {c?.taskPromptMissing && !c?.taskPrompt && (
-          <p className="px-3 pt-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
+          <p className="px-3 py-2 text-[11px] leading-5 text-ink-faint">{t('subagentTaskPromptMissing')}</p>
         )}
         {/* 「任务」段（仅没有派发任务书承载的旧卡需要）：排在最前 —— 它是这张卡的输入，
             不是结果。有任务书时由过程流首段呈现，不出此段。
             本分支没有过程流容器代挂分隔线：上缘紧贴卡头（进行态是 `card-sweep` 金线，
             同位叠线即双线）故只给上距、不挂 `border-t`，靠 `pt-2` 与卡头分段。 */}
         {briefOnly && !briefInBubble && summary && (
-          <div className="px-3 pt-2">
+          <div className="px-3 py-2">
             <SubagentSection bare label={t('subagentBrief')} text={summary} sessionId={sessionId} />
           </div>
         )}
