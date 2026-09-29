@@ -6,7 +6,7 @@
 
 此前系统在手机端仅支持只读预览，无法直接修改代码，移动端改码闭环缺失。为让手机端具备与桌面端一致的轻量改码能力，系统建立了「预览态 / 编辑态严格分离」的在线编辑体系：
 1. **轻量在线编辑体验**：引入自研轻量代码编辑器（`CodeEditor`），通过透明原生 `textarea` 叠加底层 `highlight.js` 高亮与独立行号列，保障移动端原生输入法、长按选区与平滑滚动的极致流畅体验，杜绝引入重型编辑器（如 CodeMirror）导致的首屏加载与弱网卡顿；
-2. **安全读写底座**：桌面端新增 `fs.write` RPC 并扩展 `fs.read` 全量读取，严格校验会话根边界与敏感目录保护规则（`settings.fsGuard`），超过 512KB 预览上限的文件进入编辑前强制全量拉取，超过 2MB（`FS_EDIT_MAX_BYTES`）强制拦截禁止编辑，绝不使用截断内容充当草稿写回覆盖原文件；
+2. **安全读写底座**：桌面端新增 `fs.write` RPC 并扩展 `fs.read` 全量读取，严格校验会话根边界与敏感目录保护规则（`settings.fsGuard`），预览读盘由主进程统一定口径（≤2MB 整篇读、>2MB 只回前 2MB 并置 `truncated`，见 §6），进入编辑前再经 `full: true` 全量拉取、超过 2MB（`FS_EDIT_MAX_BYTES`）强制拦截禁止编辑，绝不使用截断内容充当草稿写回覆盖原文件；
 3. **防丢与并发冲突三层防护**：引入内存草稿快照（切文件/关抽屉原位恢复）、未保存离开拦截（返回/关闭/系统物理返回触发三选确认）、外部磁盘修改冲突提示条（外部修改绝不盲目覆盖草稿）；
 4. **视觉与交互极致收口**：根据移动端窄屏实际体验，顶栏「编辑」与「添加到对话」收敛为 28px 纯图标按钮（`h-7 w-7` Pencil / MessageSquarePlus 图标），释放宝贵横向排版空间；编辑态接入与桌面端同口径的 **git gutter 行级变更色条**（A/M/D 三色指示）。
 
@@ -17,7 +17,7 @@
 ### ① 桌面端安全读写底座（`remoteFs.ts` / `rpcHandler.ts`）
 
 - **编辑上限常量定义（`src/main/remote/remoteFs.ts`）**：定义 `FS_EDIT_MAX_BYTES = 2 * 1024 * 1024`（2MB）。超过 2MB 的超大文件在手机端强行在线编辑会面临性能劣化与打字掉帧，明确阻断并引导至电脑端编辑。
-- **全量读取参数 `full: true`（`src/main/remote/rpcHandler.ts`）**：针对大于 512KB 预览上限但小于 2MB 的文本文件，手机端点击「编辑」时发起携带 `full: true` 的 `fs.read` RPC。服务端直接读取完整文本；若文件超出 2MB 则抛出 `file_too_large`，手机端弹 Toast 提示「文件过大，请在电脑端编辑」，严禁拿仅包含首 512KB 的截断文本充当编辑草稿写回磁盘导致文件截断损坏。
+- **全量读取参数 `full: true`（`src/main/remote/rpcHandler.ts`）**：文件超过预览读上限 2MB（见 §6）或需完整正文进入编辑时，手机端点击「编辑」发起携带 `full: true` 的 `fs.read` RPC。服务端直接读取完整文本；若文件超出 2MB 则抛出 `file_too_large`，手机端弹 Toast 提示「文件超过 2MB，请在电脑端编辑」，严禁拿截断文本充当编辑草稿写回磁盘导致文件截断损坏。
 - **安全写盘 `fs.write` RPC（`src/main/remote/rpcHandler.ts`）**：
   - 复用 `resolveSessionFs` 校验目标会话与多工作区根路径，通过 `assertInside` 严格限制写盘目标必须位于当前会话的工作区根目录树内，杜绝路径穿越；
   - 接入 `writeFileChecked(settings.fsGuard)`：写入前执行 realpath 解析与 `matchFsGuard` 敏感目录规则匹配，命中 `deny` 规则直接硬阻断并回传详细原因，写操作与桌面端 IPC `fs:write` 具备 100% 同等安全防护口径。
@@ -77,7 +77,9 @@
 | `mobile/src/components/workspace/FilePreviewView.tsx` | 修改 | 预览/编辑模式切换；全量读取前置流；三层防丢防冲突（草稿快照、离开守卫、外部冲突条）；顶栏按钮纯图标化（Pencil / MessageSquarePlus） |
 | `mobile/src/components/workspace/WorkspaceFilesSheet.tsx` | 修改 | 挂载 `leaveGuardRef`：返回文件树、关闭抽屉与系统物理返回全量接入未保存拦截 |
 | `mobile/src/pages/SessionPage.tsx` | 修改 | 会话工作区抽屉入口与属性透传对齐 |
-| `AGENTS.md` | 追加 | 沉淀第 114 条「移动端工作区代码在线编辑与防丢防冲突保护契约（强制）」 |
+| `AGENTS.md` | 追加 | 沉淀第 114 条「移动端工作区代码在线编辑与防丢防冲突保护契约（强制）」；2026-09-28 追加第 235 条「工作区文件预览读盘口径与截断语义契约（强制）」 |
+| `mobile/src/components/workspace/HtmlFilePreview.tsx` | 新增（2026-09-28） | 手机端 HTML 文件预览壳：同 `@shared/htmlPreview` 管线；iframe 恒 `sandbox="allow-scripts"`、作者脚本仅在沙箱探测通过时放行、超 2MB 不挂帧、帧底色跟随主题 |
+| `src/main/fs/fsService.ts` | 修改（2026-09-28） | 预览读盘口径单点 `PREVIEW_FULL_CAP = 2MB`：≤2MB 整篇 / >2MB 前 2MB + `truncated`；`full` 读不受限；截断按 UTF-8 字符边界裁剪 |
 
 ---
 
@@ -89,7 +91,7 @@
 - **服务端远程测试**：`npx vitest run src/main/remote`：10 个测试文件、44 项单元测试全部通过（包含 `remoteFs.test.ts`、`fsBrowse.test.ts`、`deviceRegistry.test.ts` 等）。
 - **人工场景验证**：
   - 纯文本文件点击铅笔图标流畅进入编辑态，语法高亮与行号对齐无偏移；
-  - 超过 512KB 文件进入编辑前平滑展示全量加载指示；
+  - 截断预览（>2MB）文件进入编辑前平滑展示全量加载指示（超限则提示回电脑端编辑）；
   - 编辑打字期间关闭抽屉再次进入，草稿原位无损恢复；
   - 有未保存改动时点击返回、关闭或按物理返回键，精准弹出三选确认框，放弃后干净退出、取消后留在原地、保存后成功落盘；
   - 外部修改文件时弹出冲突条，点击「保留我的修改」维持用户输入。
@@ -101,7 +103,16 @@
 - **落地（新增 `mobile/src/components/MobileMdLink.tsx` 统一 `a` 渲染器）**：
   - 本地文件引用（`parseLocalFileHref` 命中：`file:` / 盘符 / 相对路径 + 行号）→ `preventDefault()` + `onOpenFile(path, target)` 打开既有文件预览面板；手机端**没有也不加**浏览器入口（无内置浏览器、无系统浏览器 RPC）。
   - **非网页 href 一律不导航**：白名单外扩展名（`Makefile` / `.rb` / `.ipynb`）、自定义协议（`vscode://…`）、被清空的 `href=""` 全部拦下（宁可不动作，也不让 PWA 被导航走）；仅 `http(s)` / `blob:` / `mailto:` / `tel:` 与页内锚点 `#…` 保持默认锚点行为。
-  - 接入面：聊天正文（`MessageBubble.tsx`）、文件预览（`FilePreviewView.tsx`，同抽屉内切换预览目标并沿用未保存草稿的离开拦截）、计划评审卡（`ApprovalCard.tsx`，由 `SessionPage` 传 `canOpenFileRef`）、赛马产物卡（`RaceArtifactSheet.tsx` 经 `MobileRaceStatusPill` 传宿主会话预览出口）；`RaceDecisionCard.tsx` 所在页面无预览能力，只接渲染器不外跳。
+  - 接入面：聊天正文（2026-09-18 起正文渲染抽至 `MdBody.tsx` 的 `Md` 单实现，`MessageBubble.tsx` / `TurnParts.tsx` / `SubagentTranscript.tsx` 均转调，`Md` 内 `a` 渲染器即 `MobileMdLink`）、文件预览（`FilePreviewView.tsx`，同抽屉内切换预览目标并沿用未保存草稿的离开拦截）、计划评审卡（`ApprovalCard.tsx`，由 `SessionPage` 传 `canOpenFileRef`）、赛马产物卡（`RaceArtifactSheet.tsx` 经 `MobileRaceStatusPill` 传宿主会话预览出口）；`RaceDecisionCard.tsx` 所在页面无预览能力，只接渲染器不外跳。
   - 所有相关 `ReactMarkdown` 一律补 `urlTransform={markdownUrlTransform}`（经 `mobile/src/components/mdPlugins.ts` 转出 `@shared/localLinks` 单实现）。
   - `@shared/localLinks` 同步收紧：其它自定义协议（`vscode://file/…`）按 scheme 直接判为非本地文件引用。
 - **测试与验证**：`mobile/src/components/MobileMdLink.test.tsx` 8 例（file:/盘符/相对路径命中与回调、白名单外相对路径与空 href / 自定义协议一律不导航、页内锚点与 http(s) 放行）+ `MessageBubble.mdLink.test.tsx` 2 例接线回归（守住「漏补 urlTransform」）；`npx vitest run mobile/src` 127 文件 / 602 用例全绿；`npm run build:mobile` 通过；手机端产物已同步至局域网中继与打包实例目录（`index.html` / `sw.js` / `version.json` 走 no-cache、service worker 不做缓存，刷新即生效）。
+
+## 6. HTML 文件预览入口与预览读盘上限统一 2MB（2026-09-28，功能设计遗漏收口）
+
+- **背景（两条实拍反馈）**：①「手机端打开进入文件预览，没有预览 html 的按钮入口」—— 工作区文件预览此前只给 Markdown 配了「预览 / 源码」切换，`.html/.htm` 只能看源码；②「不要截取吧？不然看不全啊」—— 预览读盘按 512KB 截断，729KB 的 report.html 只渲染出前 512KB 的半截页面。
+- **① 读盘口径单点（主进程 `readFilePreview` / `src/main/fs/fsService.ts`）**：预览读上限 512KB → `PREVIEW_FULL_CAP = 2MB`，≤2MB 整篇读、>2MB 只回前 2MB 并置 `truncated: true`；`full = true`（编辑态）读全量且不受该上限约束。桌面 `fs:read` 与手机 `fs.read` 共用该入口，渲染层与移动端**不再**按扩展名自行决定读全文（一度加过、已按「口径单点」回退，杜绝两处口径漂移）。截断点按 UTF-8 字符边界裁剪 —— 末尾替换字符会让字节数反而超上限，撞上 HTML 预览管线 `HTML_PREVIEW_LIMITS.maxBytes` 的 2MB 硬闸口会导致整帧不渲染。
+- **② 手机端 HTML 文件预览入口（新增 `mobile/src/components/workspace/HtmlFilePreview.tsx`）**：`.html/.htm` 默认进渲染预览，头部「源码 / 预览」切换与 Markdown 同款；与聊天 HTML 代码块预览同一条管线（`@shared/htmlPreview` 的 `classifyHtmlFence` / `buildPreviewDocument`）与同一套安全边界 —— iframe 恒 `sandbox="allow-scripts"`（不带 `allow-same-origin`）、作者脚本仅在 `probeSandboxEnforced` 通过时放行（否则降级静态快照并在底部提示）、外部资源沿用 `settings.htmlPreviewExternalResources`（默认关）；壳形态为「文件查看器」：撑满容器、文档内部滚动、不量高不夹紧，帧底色跟随预览主题（防白色滚动条槽）。
+- **③ 提示语义对齐**：`truncated` 的唯一含义变为「>2MB 只回了前 2MB」—— 桌面 `fpTooLarge` 改「文件过大，仅预览前 2MB」、手机提示条改「文件超过 2MB，预览仅显示前 2MB。」（去掉「点『编辑』会读取完整文件」的旧承诺：>2MB 时手机端编辑同样被拒）。
+- **④ 验证**：`src/main/fs/fsService.read.test.ts` 5 例（512KB~2MB 整篇、>2MB 前缀截断、多字节边界不超上限、编辑态不受限）与 `mobile/src/components/workspace/HtmlFilePreview.test.tsx` 7 例（沙箱放行 / nonce 降级 / 超 2MB 不挂帧 / 默认预览与源码切换 / 统一截断文案 / 非 HTML 只发一次默认读）；`npx vitest run src/main/fs src/main/remote src/shared src/main/preview` 79 文件 / 921 例、`npx vitest run src/renderer` 104 文件 / 670 例、`npx vitest run mobile/src/components/workspace/ mobile/src/pages/` 42 文件 / 180 例全绿；`npm run typecheck` 与 `npx tsc --noEmit -p mobile/tsconfig.json` 零错误。
+- **行为口诀**：预览读盘只有一处上限 2MB；≤2MB 整篇、>2MB 前 2MB 并明确提示；编辑态 `full` 不受限；截断按字符边界裁。

@@ -987,7 +987,7 @@ function EnginePick({
             <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
             <div
               style={dropStyle()}
-              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : multiRootBadge || dshPresets.length > 0 ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
+              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : dshPresets.length > 0 ? 'w-48' : multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
             >
             <MenuSection label={t('pickEngine')} />
             {engineOrder.map((id) => {

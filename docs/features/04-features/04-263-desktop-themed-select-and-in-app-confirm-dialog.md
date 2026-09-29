@@ -90,7 +90,7 @@
 
 - `node scripts/ui-guard.mjs` → `U1 原生 title 62 处 ≤ 基线 62 / U2 0 处 / U3 0 处`；`--selftest` → `U1 2 处 / U2 3 处 / U3 3 处违例命中，8 条正例无误报`。注入真违例（在组件里写 `window.confirm`）→ exit 1；撤除 → exit 0。
 - `npm run typecheck`（node / web 含 hooks-guard·check-reuse·ui-guard / mobile）零错误。
-- `npx vitest run src/renderer/src` → **138 文件 / 921 用例全绿**；`test/i18nParity.test.ts` 6 例全绿（新增 i18n 键 `confirmOk` / `confirmTitle` / `confirmTitleDanger` / `confirmGotIt` / `webLinkOpenAskTitle` 桌面 zh+en 双写；这些是桌面专属键，按既有惯例不进手机端字典）。
+- `npx vitest run src/renderer/src` → **138 文件 / 921 用例全绿**（本改动落地时实测；此后其他改动持续新增用例，套件规模已增长）；`test/i18nParity.test.ts` 6 例全绿（新增 i18n 键 `confirmOk` / `confirmTitle` / `confirmTitleDanger` / `confirmGotIt` / `webLinkOpenAskTitle` 桌面 zh+en 双写；这些是桌面专属键，按既有惯例不进手机端字典）。
 
 ---
 

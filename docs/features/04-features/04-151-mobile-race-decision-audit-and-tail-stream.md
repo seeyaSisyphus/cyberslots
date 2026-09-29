@@ -79,7 +79,7 @@
 - **投影映射落地（`src/main/remote/raceProjection.ts`）**：
   - `toRemoteRaceGroup` 函数抽取并映射 `group.audit` 状态、`group.auditOverridden` 放行标记、各阶段 `group.stats` 台账以及初审推荐摘要，随 `race.get` 与 `race.list` 统一推送。
 - **5 大控制 RPC 接口（`src/main/remote/rpcHandler.ts`）**：
-  - `race.overrideAudit`：校验 `group.stage !== 'done'` 且存在未通过审计且未交付，调用 `race.overrideAudit(group.id)` 叫停审计与修复，保留当前工作树交付收官；
+  - `race.overrideAudit`：门卫按**终局性质**判（2026-09-26 修订，原为 `group.stage !== 'done'`）—— 存在未通过审计且未交付，且 `raceOutcome(group)` 为 `undefined`（进行中的回环窗口）或 `'undelivered'`（修复预算耗尽未交付）时放行，「用户中止」（`aborted`）一律拒绝（否则中止场次会冒出放行按钮、一按就把「我自己停的」标成「已交付（人工放行）」），调用 `race.overrideAudit(group.id)` 叫停审计与修复，保留当前工作树交付收官；**该门卫必须与编排器 `RaceOrchestrator.overrideAudit` 同批同口径**，否则会出现「桌面能放行、手机报 `race_invalid_state`」；
   - `race.eliminateRacer`：校验阶段处于规划、反驳或裁判未采纳期，且有效选手（未剔除角色）数量 $>2$（编排器硬性底线），调用 `race.eliminateRacer(group.id, role)`；
   - `race.retryRacer`：校验处于规划或反驳阶段，清除该选手本阶段历史白纸重跑，调用 `race.retryRacer(group.id, role)`；
   - `race.acceptPreJudge`：校验裁判阶段且推荐存在且未采纳，调用 `race.acceptPreJudge(group.id)` 自动采纳推荐策略；
@@ -161,17 +161,60 @@
   - 新增 `raceAuditSummaryTitle`、`raceAuditSummaryVerdict`、`raceAuditSummaryPassed`、`raceAuditSummaryFailed`、`raceAuditSummaryNoIssues` 及 `raceArtifactLoadFailed` 6 个 i18n 词条，完整覆盖通过、未通过、未通过但无具体 issues 等全分支。
 - **服务端权威判空与接口收口（`rpcHandler.ts` / `raceProjection.ts`）**：
   - 主进程 `race.artifact` RPC 仅回传原始正文全文，判空统一以 `body?.trim()` 为准；`raceProjection.ts` 的 `hasBody` 判定同步对齐，消除前后端口径撕裂。
+
+### 6. 移动端赛马审计卡问题条目行内 Markdown 渲染与产物抽屉顶部间距收口（`RaceAuditCard.tsx` / `RaceArtifactSheet.tsx` / `MdBody.tsx` / `index.css`，2026-09-28 收口，契约 255）
+
+- **背景与痛点**：
+  1. 用户实测移动端赛马在审计阶段查看审计卡时反馈：审计未通过的问题条目中包含大量裸反引号与星号（如 `` `QuestionPin.tsx` 的 `onJump` 改为必填 ``、`全量 grep **零命中**`），未按 markdown 渲染；而点击「查看报告」弹出的抽屉中走 ReactMarkdown 渲染却完全正常，两端视觉呈现产生强烈割裂感；
+  2. 点击「查看报告」进入产物抽屉后，正文首行「审计结论」二级标题与顶部灰色水平分割线完全贴合，没有任何上部留白，视觉局促感强烈。
+- **根因分析（功能设计遗漏 / 样式边界遗漏收口）**：
+  1. **审计问题条目未走行内 Markdown 管线** —— `RaceAuditCard.tsx` 将 `audit.issues` 数组项直接作为纯文本插值渲染（`· {issue}`）。审计问题条目是编排器从审计正文列表项提取的文字片段，自然带有代码反引号、强调星号与路径等 markdown 语法标记；纯文本直出直接破坏了原本的语法解析，导致裸标记暴露。
+  2. **缺少轻量级行内 Markdown 渲染件** —— 移动端此前只有 `MdBody.tsx` 的 `Md` 组件，而 `Md` 外层固定包裹 `.md-body`（声明 `font-size: 14.5px; line-height: 1.78; color: ...`）且内部 `<p>` 默认具备 `margin: 0.7em 0`；若将 `Md` 直接套用于紧凑的单行条目，会导致单行摘要被强制膨胀为 14.5px 正文段落，破坏父级的 11.5px / `text-ink-soft` 字阶分层与紧凑行距。
+  3. **产物抽屉首元素 margin-top 清零引发贴边** —— 全局移动端样式中声明了 `.md-body > :first-child { margin-top: 0 !important; }`，旨在消除气泡正文首行顶部的多余外边距；但 `RaceArtifactSheet.tsx` 的滚动容器仅声明了 `px-4 pb-4`（**完全没有顶部内边距**）；当正文以 `<h2>` 等标题开头时，标题自身的外边距被强制清零，导致文字顶缘直接撞在 `border-b` 分割线上（实测间隙为 0px）。
+- **具体落地方案**：
+  1. **`MdBody.tsx` 提取并导出 `MdInline` 行内渲染管线**：
+     - 与 `Md` 共用同一套 remark/rehype 插件配置（`defaultRemarkPlugins`、`defaultRehypePlugins`、`markdownUrlTransform`）、围栏作用域（`MdFenceScope`）、代码分流（`MdCodeChip`）与本地文件链接处理（`MobileMdLink`），保障全端语法解析能力 100% 同构；
+     - 覆写段落 `<p>` 为 React Fragment（`p: ({ children }) => <>{children}</>`），消除块级段落自带的上下外边距；
+     - 外层挂载 `className="md-body md-inline"`：利用 `.md-body` 完整复用行内代码胶囊（`.md-body code`）、代码块与链接样式，杜绝重复手写 CSS。
+  2. **`mobile/src/styles/index.css` 新增 `.md-inline` 样式覆盖**：
+     - 紧随 `.md-body` 规则之后声明 `.md-inline { font-size: inherit; line-height: inherit; color: inherit; }`；
+     - 同权重选择器依靠样式表后置顺序胜出，将段落级字号、行高与墨色完整让位给调用方父容器，使条目文本完美继承外部声明的 `text-[11.5px] leading-relaxed text-ink-soft`。
+  3. **`RaceAuditCard.tsx` 条目排版与项目符号解耦**：
+     - 问题条目接入 `<MdInline text={issue} />`，彻底消除反引号与星号裸露；
+     - 条目行改为 `flex items-start gap-1`，将项目符号 `·` 抽离为独立的 `<span className="shrink-0 select-none">·</span>` 占位，避免长条目多行折行时第二行顶格对齐造成的视觉错位。
+  4. **`RaceArtifactSheet.tsx` 滚动容器补齐 `pt-3` 顶部内边距**：
+     - 滚动区类名由 `px-4 pb-4` 修正为 `px-4 pt-3 pb-4`，保证首元素无论是标题还是普通段落，距离顶部分割线均有 12px 的标准呼吸留白；
+     - 挂载 `data-testid="race-artifact-scroll"` 供自动化回归锁定。
+
+### 7. 移动端赛马卡型号名自适应收缩与多余省略号根除（`RacePage.tsx`，2026-09-28 收口，契约 257）
+
+- **背景与痛点**：
+  - 用户实测移动端赛马并在详情页查看参赛选手卡片时截图反馈：「手机赛马红圈处这还有空间，不需要省略号吧？」（截图中选手 A 显示为 `wb:deepseek-v4.1-f…`，其右侧至右对齐的「进行中」状态文字之间存在超过 $100\text{px}$ 的大面积可见空白区域，但型号名却被提前粗暴打上了省略号）。
+- **根因分析（功能设计遗漏 / 宽度分配契约收口）**：
+  - **死板的硬编码宽度上限（`max-w-[120px]`）** —— 早期为了防止极端长型号名撑破行，在 `RacePage.tsx` 的选手卡（`racerRoles`）与实施角色卡（`executionRoles`）首行中对型号名 span 声明了 `truncate text-[10.5px] font-mono text-ink-faint max-w-[120px]`；
+  - **空闲空间浪费与假省略** —— 在标准移动设备（如 iPhone 14 / $390\text{px}$ 视口、内容区 $\sim 340\text{px}$）下，首行仅包含 24px 引擎圆片、45px 选手名与 32px 状态文字，型号名本有超过 $210\text{px}$ 的充裕展开空间；`wb:deepseek-v4.1-flash`（23 字符，自然宽度约 $127\text{px}$）仅因超出 $120\text{px}$ 便被强制截断为 18 字符加省略号（`wb:deepseek-v4.1-f…`），而右侧白白空出了 $101.83\text{px}$ 的无效间隙，给用户造成强烈的界面残破与信息遮蔽感；
+  - **收缩弹性链条缺失** —— 首行其余兄弟元素未显式锁定 `shrink-0`，若直接移除上限，极窄视口下会导致角色名（「选手 A」）或状态文字（「进行中」）被错误挤压折行。
+- **具体落地方案**：
+  - **移除硬编码 `max-w-[120px]`，换用 `min-w-0 truncate`**：型号名 span 类名调整为 `min-w-0 truncate text-[10.5px] font-mono text-ink-faint`；在空间充裕时按自然内容宽度（flex-basis auto）完整舒展展开，彻底根除假省略号；在空间不足时依靠 `min-w-0` 放行自然 flex 收缩并由 `truncate` 优雅呈现省略号。
+  - **同排兄弟项全量挂载 `shrink-0` 弹性保护**：
+    1. 角色名标签（`t(ROLE_KEYS[role])`）声明 `shrink-0 text-[13px] font-semibold`，杜绝「选手 A」字形被压缩折行；
+    2. 采纳胜出徽标（`raceWinnerBadge`）声明 `shrink-0 self-center rounded ...`，杜绝「已采纳」徽标变形；
+    3. 右侧状态文字（`statusText`）声明 `ml-auto shrink-0 self-center whitespace-nowrap text-[10.5px]`，确保「进行中」、「已冲线 🏁」等状态始终单行居右对齐，绝不被压成多行；
+    4. 剔除（`EliminateLaneButton`）与重试（`RetryLaneButton`）按钮已自带 `shrink-0`，整行弹性收缩预算由型号名 $100\%$ 独占吸收。
+  - **双位置对齐同步**：参赛选手区（`racerRoles`）与裁决实施区（`executionRoles`）两处完全一致收口。
 ---
 
 ## 三、研发与设计契约（`AGENTS.md` 沉淀）
 
-本轮落地沉淀为 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】第 74 条硬性契约：
+本轮落地沉淀为 `AGENTS.md`【移动端无硬线/无生硬嵌套框一体化规范（强制）】第 74、181、255 与 257 条硬性契约：
 
 > 74. **移动端赛马决策闭环、人工放行二段确认与按需快轮询贴底契约（强制）**：移动端赛马全链路操作（采纳/批注/定稿/剔除/重试/放行）必须在 RPC 层与编排器同构状态门槛（不满足回 4009）；审计未通过人工放行（`RaceAuditCard`）与选手剔除（`EliminateLaneButton`）属于破坏性/交付级关键动作，必须采用 3s 武装自动复位的二段确认交互防误触；角色会话消息拉取（`race.messages`）在长回合场景必须支持末尾切片模式（`tail: true`，取末尾 limit 条），严禁仅从头部 offset 分页导致永远看不到最新输出；lane 直播抽屉打开期间对该角色消息执行 2s 按需快轮询并在关闭时立即停止，页面开起期间赛马投影轮询提速至 2.5s；直播抽屉必须挂载触控距离守卫：内容增加自动平滑贴底，用户主动向上翻看历史（距底 $>40\text{px}$）即刻解除跟随防强行拽回，滚动回到底部（$\le 40\text{px}$）自动恢复贴底。
 
 > 181. **移动端赛马产物审阅四态状态机与本地摘要降级重试契约（强制）**：移动端赛马产物抽屉（`RaceArtifactSheet`）查看审计报告等产物全文时，必须严格维护四态状态机（正文 / 失败 / 真正空态 / 加载中），严禁把拉取失败或空正文误判为「暂无内容」空态；网络拉取失败时若持有本地快照摘要（如 `race.audit` 结论与 issues），必须首帧展示本地摘要并保留失败警告横幅与重试入口；正文请求必须挂载请求序号守卫防御时序竞态；主进程严禁下发硬编码合成的中文摘要，判空口径以 `body?.trim()` 为权威真源。
 
----
+> 255. **移动端赛马审计问题行内 Markdown 渲染与产物抽屉顶栏间距契约（强制）**：审计问题条目从审计正文列表项提取，常包含行内代码/加粗等 markdown 片段，界面呈现时严禁纯文本直出（导致用户看到裸反引号/星号，与「查看报告」抽屉渲染不一致）；必须通过行内 markdown 渲染组件（`MdBody.tsx` 的 `MdInline`）渲染，且必须通过 `.md-inline`（`font-size/line-height/color: inherit`）将整段正文排版（14.5px / 1.78 / 全量颜色）让位给调用方父级（11.5px / ink-soft），复用 `.md-body` 内部 `code` 胶囊与链接等子元素样式，列表项目符号（·）解耦为独立 `shrink-0` 槽位防折行缩进错位；产物全屏抽屉（`RaceArtifactSheet.tsx` 等模态抽屉）内部滚动容器必须提供顶部内边距（`pt-3`），严禁因 `.md-body > :first-child { margin-top: 0 !important }` 清零首元素（如 `<h2>` 标题）的外边距而导致标题紧贴顶栏分隔线。
+
+> 257. **移动端赛马卡型号名自适应收缩与多余省略号根除契约（强制）**：移动端赛马卡（`RacePage.tsx` 的 racerRoles 与 executionRoles 角色卡首行）型号名严禁使用硬编码宽度上限（如 `max-w-[120px]` 导致右侧仍有大面积空闲时发生假截断与伪省略号）；必须采用 `min-w-0 truncate` 弹性收缩架构，自然展示完整型号名，仅在整行空间真正耗尽时才触发收缩截断；同排角色名（`shrink-0`）、状态文字（`ml-auto shrink-0 whitespace-nowrap`）及徽标必须一律声明 `shrink-0`，确保在极端窄屏或多按钮拥挤状态下，收缩压力 100% 由型号名独占吸收，状态与角色文字严禁被压折行。
 
 ## 四、改动文件清单
 
@@ -182,16 +225,18 @@
 | **主进程** | `src/main/remote/rpcHandler.ts` | 新增 `overrideAudit` / `eliminateRacer` / `retryRacer` / `acceptPreJudge` / `dismissPreJudge` 5 个 RPC；`race.messages` 接入 `tail: true` 切片支持 |
 | **移动端协议** | `mobile/src/rpc/protocol.ts` | 补充新 RPC 签名与 `tail` 参数支持 |
 | **移动端状态** | `mobile/src/store/remoteStore.ts` | 接入 5 大新 action，`loadRaceMessages` 支持 options 透传 |
-| **移动端组件** | `mobile/src/components/RaceAuditCard.tsx` | 新建审计卡组件：审计中流光、未通过 issues 列表、3s 武装人工放行二段确认红钮 |
+| **移动端组件** | `mobile/src/components/RaceAuditCard.tsx` | 审计卡组件：问题条目接入 `MdInline` 行内 markdown 渲染并解耦独立项目符号槽位，消灭裸反引号/星号；审计中流光、3s 武装人工放行二段确认红钮 |
+| **移动端组件** | `mobile/src/components/MdBody.tsx` | 新增导出 `MdInline` 单行 markdown 行内渲染件，段落降级 Fragment 消除块级上下边距，包裹 `.md-body.md-inline` |
+| **移动端组件** | `mobile/src/components/RaceArtifactSheet.tsx` | 产物全屏查看抽屉：滚动区补齐 `pt-3` 消除首行「审计结论」标题与顶部分割线贴边；四态状态机、本地摘要首帧展示与失败重试 |
+| **移动端样式** | `mobile/src/styles/index.css` | 新增 `.md-inline` 样式覆盖（排在 `.md-body` 之后，继承父级字号/行高/颜色），消除整段正文排版对单行摘要的膨胀污染 |
 | **移动端组件** | `mobile/src/components/RaceStatsCard.tsx` | 新建赛马用量与耗时统计卡组件：总计行 + 6 阶段耗时/Tokens/名义费用表格 |
 | **移动端组件** | `mobile/src/components/RaceDecisionCard.tsx` | 决策卡集成初审推荐横幅（⚡）、一行理由、采纳与忽略按钮，初审到达自动预选 |
-| `mobile/src/components/RaceArtifactSheet.tsx` | 产物全屏查看抽屉：重构为严谨四态状态机（正文/失败/空态/加载中），请求序号守卫防御竞态，支持本地摘要首帧展示、失败横幅降级与就地重试 |
 | `src/main/remote/rpcHandler.raceArtifact.test.ts` | 新增主进程产物 RPC 契约测试：覆盖方案、审计报告正文拉取、空白文本归一化与不存在产物合法错误处理（5/5 PASS） |
-| `mobile/src/components/RaceArtifactSheet.test.tsx` | 产物抽屉组件测试：覆盖四态流转、本地摘要首帧呈现、失败横幅重试、空正文空态判定与时序竞态拦截（8/8 PASS） |
-| **移动端页面** | `mobile/src/pages/RacePage.tsx` | 泳道头部集成 3s 武装剔除与单路重试；直播抽屉 2s 快轮询 + tail 截断 + 贴底跟随守卫；页面轮询提速至 2.5s；人工放行完赛横幅 |
+| `mobile/src/components/RaceArtifactSheet.test.tsx` | 产物抽屉测试：覆盖四态流转、本地摘要呈现、失败重试、`pt-3` 顶部留白与标题贴线防护（11/11 PASS） |
+| `mobile/src/components/RaceAuditCard.test.tsx` | 新增审计卡测试：覆盖行内代码胶囊化、加粗语法解析、独立项目符号槽位与通过态隐藏（4/4 PASS） |
+| **移动端页面** | `mobile/src/pages/RacePage.tsx` | 泳道头部集成 3s 武装剔除与单路重试；直播抽屉 2s 快轮询 + tail 截断 + 贴底跟随守卫；页面轮询提速至 2.5s；人工放行完赛横幅；移除卡片首行型号名 `max-w-[120px]` 硬顶，同排项加挂 `shrink-0` 与 `whitespace-nowrap` 保障弹性自适应（契约 257） |
 | **国际化** | `mobile/src/i18n/zh.ts` / `en.ts` / `types.ts` | 补齐审计、放行、剔除、重试、初审采纳与统计卡双语词条 |
 | **测试** | `mobile/src/store/remoteStore.raceFire.test.ts` | 新增 5 大控制 action 与 tail 消息拉取单元测试 |
-
 ---
 
 ## 五、自动化测试与多端验证
@@ -213,6 +258,25 @@
    - 全量 23 个赛马测试套件 133 项用例 100% 绿灯；
    - `npm run typecheck`（Node + Web 双配置 + 486 个 hooks-guard 静态守卫）零错误；
    - `npm run build:mobile` PWA 生产构建成功，确认编译产物包含新国际化词条与四态逻辑。
+
+4. **审计卡行内 Markdown 渲染与抽屉顶部内边距收口验证（2026-09-28 收口）**：
+   - 新增 `mobile/src/components/RaceAuditCard.test.tsx` 4 例，断言行内反引号与星号被正确解析为 `<code>` 与 `<strong>`，文本不再裸露 markdown 源码；
+   - `RaceArtifactSheet.test.tsx` 补充滚动容器 `pt-3` 样式断言 1 例；
+   - 定向套件执行：`npx vitest run mobile/src/components/RaceAuditCard.test.tsx mobile/src/components/RaceArtifactSheet.test.tsx mobile/src/pages/RacePage.test.tsx`，**28/28 PASS**；
+   - 移动端组件与页面全量测试通过（`mobile/src/components` 572 项、`mobile/src/pages` 208 项全绿）；
+   - 代码复用与界面静态守卫检查全绿：`node scripts/check-reuse.mjs` OK、`node scripts/ui-guard.mjs` OK、`node scripts/hooks-guard.mjs` OK。
+
+5. **选手卡型号名宽度自适应与防假截断全链路实测（2026-09-28 收口，契约 257）**：
+   - 编写真实组件树离屏渲染探针（`.dev/racepage-model-probe.cjs` + `.dev/racepage-probe.html`，Electron 离屏挂载真实 `RacePage` + 最新构建产物 CSS，视口 $390\text{px}$）：
+     - **场景 1（用户截图同款）**：`wb:deepseek-v4.1-flash`（23 字符，自然宽度 $127\text{px} > 120\text{px}$）完整渲染无省略（`client=127`、`scroll=127`、`ellipsized=false`），右侧保留 $101.83\text{px}$ 自然留白；
+     - **场景 2（超长兜底保护）**：40+ 字符超长型号名仍精准触发省略号保护且行未撑破（`client=221`、`scroll=312`、`ellipsized=true`），右侧与状态文字紧密对齐（间距仅为布局 `gap-2` 的 $8\text{px}$）；
+     - **场景 3（中等长度基准）**：`deepseek-v4.1-flash`（$110\text{px}$）与短型号 `k3-256k`（$40\text{px}$）自然完整显示；
+     - **场景 4（最挤极限行）**：同时挂载「已采纳」徽标 + 重试按钮 + 状态文字（6 项并存），行横向溢出严格为 $0\text{px}$；
+     - **契约 203 可失败性反例自检（反向自检）**：把源码改回 `max-w-[120px]` 并重新构建，场景 1 即刻因“自然宽大于 120px 却打出省略号且右侧还剩 108.84px 空闲”精确报错转红，还原即绿，证实探针具备真实拦截判别力；
+     - **离屏像素级核对**：输出实机截图 `.dev/racepage-shot.png`，视觉确认 `wb:deepseek-v4.1-flash` 完整无省略、右侧自然留白舒展；
+   - 移动端全量测试执行：`npx vitest run mobile/src`，**157 个测试文件、905 项用例 100% 绿灯全部通过**（`RacePage.test.tsx` 13 项全部通过）；
+   - 移动端类型检查：`npm run typecheck:mobile` 零错误通过；
+   - 移动端静态编译新鲜度检查：`node scripts/mobile-guard.mjs` 确认产物为最新（FRESH）。
 ---
 
 > [← 返回功能列表总指引](../index.md) · [查阅变更日志](../00-changelog.md)

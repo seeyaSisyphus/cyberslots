@@ -86,4 +86,13 @@
   - `#card.card-expanded` 统一设置 `padding: 10px;`（上下左右对称 10px），`.task-row` 设置 `flex-shrink: 0;`；
   - 前端展开时通过真实测量卡片渲染高度 `card.offsetHeight + 16` 上报主进程动态调整原生窗口 bounds，并在 80px 基础高度与 320px 封顶之间平滑夹紧；收起时原子恢复 80px；
   - 实测卡片相对列表的左、右、底三侧留白绝对恒定为 11px（残差 0px），卡片底距窗口外边缘恒定 8px，彻底消除贴底和挤压变形。详见 [04-249-desktop-pet-board-sessions-parity-and-bubble-adaptive-sizing.md](04-249-desktop-pet-board-sessions-parity-and-bubble-adaptive-sizing.md)。
+
+### 4.28.5 桌面萌宠报错态高频抽搐消除、有界报警震颤与缓慢不安微晃（2026-09-28 追加）
+- **问题现象与排查**：
+  - 用户实机反馈会话报错或被手动打断时，伴随萌宠机器人（SlotBot）「一直快速抖动不停，像抽风了」；
+  - 根因为 `resources/slotbot/pet.html` 中 `#stage.mood-error #body` 配置了 `pet-error-shiver 0.35s infinite`（$\approx 2.86\text{ Hz}$，$\pm 2\text{px} / \pm 3^\circ$ 无休止剧烈抖动）；而报错/中断在底层是**持续态**（只要该会话还挂在看板上，主进程 `PetWindow.syncStatus()` 就会持续判定为 `mood = 'error'`），导致整窗以近 3Hz 永远无限高频抽搐。
+- **实现细节与闭环**：
+  - **动效通道解耦**：将持续态与即时报警分流，持续态改为 `pet-error-sway 2.4s ease-in-out infinite`（$\pm 1.3\text{px} / \pm 1.3^\circ$ 慢速不安摇摆，达到 $\ge 0.8\text{s}$ 持续动效地板）；进入报错瞬态由 `.error-alarm` 触发 `pet-error-alarm 0.9s 1` 有界报警震颤，阻尼衰减播完即停；
+  - **JS 状态机守卫**：`setMood()` 在进入 error 时通过 `void stage.offsetWidth` 强制重排起播并在 900ms 后精准摘除；同值短路拦截防止持续信号反复重播；
+  - **真机探针与静态守卫**：`scripts/pet-error-anim-probe.cjs` 实测 2.4s 窗内横向穿越从修复前的 27 次骤降至 1 次，`src/main/pet/petPageAnimation.test.ts` 7 项断言与 6 条反例自检全绿。详见 [04-279-desktop-pet-error-shake-bounded-and-sustained-sway.md](04-279-desktop-pet-error-shake-bounded-and-sustained-sway.md)。
 > [← 返回总览](../index.md)
