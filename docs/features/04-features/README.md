@@ -1,4 +1,4 @@
-本章 267 个功能模块（编号至 4.282）已按模块拆分为独立文件：
+本章 268 个功能模块（编号至 4.284）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -274,3 +274,4 @@
 | 4.281 目录型引擎模型展示名跨端投影与移动端同构（omp / opencode / dsh / codex 目录 displayName 跨端下发 · 解决改 name 手机端仍显示裸 slug 缺陷 · SessionRuntimeView models.labels 泛化 · 契约 260） | [04-281-catalog-model-display-name-cross-end-projection.md](04-281-catalog-model-display-name-cross-end-projection.md) |
 | 4.282 子代理卡 TaskCard 展开内容底部留白与双端内边距规范对齐（移动端过程区容器动态 pb-2.5 · 消除转录流滚动盒直切底边框 · 单行说明提示行补齐 pb-2.5 · 桌面端单行说明与任务简要补齐 py-2 · 契约 266） | [04-282-subagent-card-bottom-padding-parity.md](04-282-subagent-card-bottom-padding-parity.md) |
 | 4.283 内置浏览器弹出窗落位自适应与界面缩放让位同源（记忆矩形放不下工作区按 0.85 比例缩回 · 首启同样收一圈 · 同屏多开级联错开 · OS 层标题对话标题恒在首位并拦 page-title-updated · cssPxToDip 换算单点化 · dockCssRect 留原始 CSS 矩形 · 缩放落地 hook 覆盖三条写入路径 · 分辨率矩阵 + 负对照 · 契约 267） | [04-283-builtin-browser-popup-adaptive-placement-and-zoom-dip.md](04-283-builtin-browser-popup-adaptive-placement-and-zoom-dip.md) |
+| 4.284 外部程序打开第四项「终端」与两处菜单图标统一为官方彩色品牌图标（Git Bash 更正为 Git for Windows 官方四色菱形 · 图标与目标清单单一真源 openTargetIcons · 契约 259 品牌图标口径修订） | [04-284-external-opener-terminal-and-unified-brand-icons.md](04-284-external-opener-terminal-and-unified-brand-icons.md) |

@@ -1,6 +1,8 @@
 /**
  * OpenInRail / OpenInList — 「用外部程序打开」入口，复用主进程已就绪的
- * openIn(target, path)（VS Code / 文件管理器 / Git Bash / Antigravity）。
+ * openIn(target, path)（VS Code / 文件管理器 / Git Bash / Terminal）。
+ * 图标与目标清单的真源在 ./openTargetIcons（与文件预览菜单共用同一份，
+ * 杜绝两处菜单图标各长一副样子）。
  * 菜单主体 OpenInList：
  *   - 单文件夹（普通项目）：直接平铺 4 个工具，点一下打开该目录。
  *   - 多文件夹 workspace：按文件夹分组，每组一个小标题（primary 徽标 +
@@ -12,71 +14,17 @@
  * footer 分区并入「⋯」菜单（见 Sidebar）。
  */
 
-import { useRef, type ComponentType } from 'react';
+import { useRef } from 'react';
 import { ExternalLink, Folder } from 'lucide-react';
 
-import type { OpenerId, OpenTarget } from '@shared/ipc';
+import type { OpenTarget } from '@shared/ipc';
 import { pathBaseName } from '@shared/remote';
+import { needsDetect, OPEN_TARGETS, type OpenerIconComponent } from './openTargetIcons';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useAirspaceMenu } from '../hooks/useAirspaceMenu';
 import { Tip } from './Tip';
-
-type OpenerIconComponent = ComponentType<{ size?: number; className?: string }>;
-
-/** 官方 VS Code 经典蓝领结图标（识别度极高） */
-function VsCodeIcon({ size = 15, className = '' }: { size?: number; className?: string }): JSX.Element {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className}>
-      <path
-        d="M23.15 2.587L18.21.21a1.494 1.494 0 0 0-1.705.29l-9.46 8.63-4.12-3.128a.999.999 0 0 0-1.276.057L.327 7.261A1 1 0 0 0 .326 8.74L3.899 12 .326 15.26a1 1 0 0 0 .001 1.479L1.65 17.94a.999.999 0 0 0 1.276.057l4.12-3.128 9.46 8.63a1.492 1.492 0 0 0 1.704.29l4.94-2.377A1.5 1.5 0 0 0 24 20.06V3.939a1.5 1.5 0 0 0-.85-1.352zm-5.146 14.861L10.826 12l7.178-5.448v10.896z"
-        fill="#007ACC"
-      />
-    </svg>
-  );
-}
-
-/** 经典 Windows 文件资源管理器图标（黄蓝双层文件夹立体造型，区分于普通的纯线稿文件夹） */
-function ExplorerIcon({ size = 15, className = '' }: { size?: number; className?: string }): JSX.Element {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className} fill="none">
-      <path
-        d="M2.5 5.5A1.5 1.5 0 0 1 4 4h4.379a1.5 1.5 0 0 1 1.06.44l1.622 1.62a1.5 1.5 0 0 0 1.06.44H20a1.5 1.5 0 0 1 1.5 1.5v2H2.5v-4.5z"
-        fill="#FFA000"
-      />
-      <rect x="5" y="6.5" width="14" height="6.5" rx="1" fill="#00A4EF" opacity="0.9" />
-      <path
-        d="M2 10h20l-1.6 9.6a1.5 1.5 0 0 1-1.48 1.25H5.08a1.5 1.5 0 0 1-1.48-1.25L2 10z"
-        fill="#FFCA28"
-      />
-    </svg>
-  );
-}
-
-/** 官方 Git 菱形节点分支图标（识别度 100% 的 Git 灵魂标志） */
-function GitBashIcon({ size = 15, className = '' }: { size?: number; className?: string }): JSX.Element {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true" className={className}>
-      <path
-        d="M13.09 23.549a1.54 1.54 0 0 1-2.18 0L.451 13.089a1.54 1.54 0 0 1 0-2.179l7.191-7.19 2.733 2.733a1.85 1.85 0 0 0 .964 2.326v6.66a1.849 1.849 0 1 0 1.54 0V8.957l2.508 2.508a1.85 1.85 0 1 0 1.09-1.09l-2.634-2.634a1.85 1.85 0 0 0-2.378-2.377L8.73 2.63 10.91.451a1.54 1.54 0 0 1 2.179 0l10.459 10.46a1.54 1.54 0 0 1 0 2.179z"
-        fill="#F05032"
-      />
-    </svg>
-  );
-}
-
-/** 打开目标（含真实具象的品牌图标）。explorer 的显示名走 i18n（fileManager）。 */
-const OPEN_TARGETS = [
-  { id: 'vscode' as const, labelKey: null, label: 'VS Code', icon: VsCodeIcon },
-  { id: 'explorer' as const, labelKey: 'fileManager' as const, label: '', icon: ExplorerIcon },
-  { id: 'gitbash' as const, labelKey: null, label: 'Git Bash', icon: GitBashIcon },
-] satisfies Array<{ id: OpenTarget; labelKey: 'fileManager' | null; label: string; icon: OpenerIconComponent }>;
-
-/** explorer/wt 系统自带、无需检测；其余（OpenerId）按本机可用性过滤。 */
-function needsDetect(id: OpenTarget): id is OpenerId {
-  return id === 'vscode' || id === 'cursor' || id === 'gitbash';
-}
 
 /**
  * 菜单主体：工具 × 文件夹。单文件夹平铺工具；多文件夹按文件夹分组，

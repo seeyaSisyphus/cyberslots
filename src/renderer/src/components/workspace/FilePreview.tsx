@@ -17,7 +17,7 @@ import { Compartment, RangeSet, RangeSetBuilder, StateEffect, StateField, type E
 import { VS_FIND_ICON_PATHS, vsFindSearch } from './cmFindPanel';
 import { Decoration, EditorView, GutterMarker, ViewPlugin, highlightTrailingWhitespace, keymap, lineNumberMarkers, lineNumbers, type DecorationSet, type ViewUpdate } from '@codemirror/view';
 import { tags } from '@lezer/highlight';
-import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, FolderGit2, FolderOpen, MessageSquarePlus, Monitor, Pencil, Save, WrapText, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, MessageSquarePlus, Pencil, Save, WrapText, X } from 'lucide-react';
 
 import { LANG_BY_EXT } from '@shared/highlightLangs';
 import { repairStrayFence } from '@shared/mdFence';
@@ -41,8 +41,10 @@ import {
 } from '@shared/localLinks';
 import MdLink from '../MdLink';
 import { Tip } from '../Tip';
+// 「用外部程序打开」图标与目标清单真源（与 rail / 侧栏菜单共用同一份，
+// 此前这里用 lucide 单色线稿、Git Bash 用通用 Git 红标，与另一处菜单两副样子）。
+import { OPEN_TARGETS } from '../openTargetIcons';
 
-import type { OpenTarget } from '@shared/ipc';
 import { IconButton } from '../IconButton';
 
 // 扩展名 → highlight.js 语言的表已下沉 @shared/highlightLangs（与手机端同一份）。
@@ -2832,13 +2834,6 @@ function NumberedSource({
   );
 }
 
-const OPEN_TARGETS = [
-  { id: 'vscode' as const, labelKey: null, label: 'VS Code', icon: Code2 },
-  { id: 'explorer' as const, labelKey: 'fileManager' as const, label: '', icon: FolderOpen },
-  { id: 'gitbash' as const, labelKey: null, label: 'Git Bash', icon: FolderGit2 },
-  { id: 'wt' as const, labelKey: null, label: 'Terminal', icon: Monitor },
-] satisfies Array<{ id: OpenTarget; labelKey: 'fileManager' | null; label: string; icon: typeof Code2 }>;
-
 function OpenInMenu({ path, sessionId }: { path: string; sessionId: string }): JSX.Element {
   const t = useT();
   const [open, setOpen] = useState(false);
@@ -2879,7 +2874,7 @@ function OpenInMenu({ path, sessionId }: { path: string; sessionId: string }): J
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink hover:bg-bg-hover"
               >
-                <tg.icon size={16} className="text-ink-softer" />
+                <tg.icon size={16} />
                 {tg.labelKey ? t(tg.labelKey) : tg.label}
               </button>
             ))}

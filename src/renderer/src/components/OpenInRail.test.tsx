@@ -58,11 +58,20 @@ describe('OpenInList & OpenInRail', () => {
     const onPick = vi.fn();
     const dom = await mount(<OpenInList folders={['D:/project/app']} onPick={onPick} />);
 
-    // 应该平铺显示工具名称（已全面移除 Antigravity，只保留标准三大开发者工具）
+    // 应该平铺显示工具名称（Antigravity 已全面移除；终端为本轮新增的第四项）
     expect(dom.textContent).toContain('VS Code');
     expect(dom.textContent).toContain('文件管理器');
     expect(dom.textContent).toContain('Git Bash');
+    expect(dom.textContent).toContain('终端');
     expect(dom.textContent).not.toContain('Antigravity');
+    // 彩色品牌图标（统一真源 openTargetIcons）：必须是官方彩色图形，
+    // 而不是 lucide 单色线稿 —— 锁死「两处菜单图标各长一副样子」的回归。
+    expect(dom.querySelector('path[fill="#007ACC"]')).not.toBeNull(); // VS Code 蓝领结
+    expect(dom.querySelector('path[fill="#FF8080"]')).not.toBeNull(); // Git for Windows 顶红象限
+    expect(dom.querySelector('path[fill="#80B3FF"]')).not.toBeNull(); // 左蓝象限
+    expect(dom.querySelector('path[fill="#8DD35F"]')).not.toBeNull(); // 右绿象限
+    expect(dom.querySelector('path[fill="#FFE680"]')).not.toBeNull(); // 底黄象限
+    expect(dom.querySelector('path[fill="#3F3F3F"]')).not.toBeNull(); // Windows Terminal 深灰机身
     // 点击 VS Code
     const vsCodeBtn = Array.from(dom.querySelectorAll('button')).find((b) =>
       b.textContent?.includes('VS Code'),
@@ -90,9 +99,9 @@ describe('OpenInList & OpenInRail', () => {
     // 外部程序打开时不展示 Active 徽标，保持界面纯净
     expect(dom.textContent).not.toContain('Active');
 
-    // 每个项目行应有横向图标操作按钮（3 个可用工具 × 3 个项目 = 9 个图标按钮）
+    // 每个项目行应有横向图标操作按钮（4 个可用工具 × 3 个项目 = 12 个图标按钮）
     const allButtons = Array.from(dom.querySelectorAll('button'));
-    expect(allButtons.length).toBe(9);
+    expect(allButtons.length).toBe(12);
 
     // 点击第二个项目的 Git Bash 按钮
     const gitBashBtn = allButtons.find((b) =>
@@ -105,6 +114,23 @@ describe('OpenInList & OpenInRail', () => {
     });
 
     expect(mockOpenIn).toHaveBeenCalledWith('gitbash', 'D:/work/ws-b');
+    expect(onPick).toHaveBeenCalledTimes(1);
+  });
+
+  it('第四项 Terminal：点击触发 openIn(wt, 目标目录)', async () => {
+    const onPick = vi.fn();
+    const dom = await mount(<OpenInList folders={['D:/work/ws-a']} onPick={onPick} />);
+
+    const termBtn = Array.from(dom.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('终端'),
+    );
+    expect(termBtn).toBeDefined();
+
+    await act(async () => {
+      termBtn?.click();
+    });
+
+    expect(mockOpenIn).toHaveBeenCalledWith('wt', 'D:/work/ws-a');
     expect(onPick).toHaveBeenCalledTimes(1);
   });
 
@@ -121,12 +147,13 @@ describe('OpenInList & OpenInRail', () => {
     const folders = ['D:/work/ws-a', 'D:/work/ws-b'];
     const dom = await mount(<OpenInList folders={folders} />);
 
-    // 只有系统自带的 explorer（文件管理器）保留，每个项目 1 个按钮，共 2 个
+    // 系统自带的 explorer（文件管理器）与 wt（终端）保留，每个项目 2 个按钮，共 4 个
     const allButtons = Array.from(dom.querySelectorAll('button'));
-    expect(allButtons.length).toBe(2);
+    expect(allButtons.length).toBe(4);
 
-    const btn = allButtons[0];
-    expect(btn?.getAttribute('aria-label')).toContain('文件管理器');
+    const labels = allButtons.map((b) => b.getAttribute('aria-label') ?? '');
+    expect(labels.filter((l) => l.includes('文件管理器')).length).toBe(2);
+    expect(labels.filter((l) => l.includes('终端')).length).toBe(2);
   });
 
   it('OpenInRail：点击展开菜单，多目录时展示带标题和宽幅容器，按 Esc 关闭', async () => {
