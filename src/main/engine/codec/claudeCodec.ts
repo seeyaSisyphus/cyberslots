@@ -26,6 +26,11 @@
  *      stop_reason,stop_sequence:null,usage:{input_tokens,output_tokens}}`。
  *
  * v1 刻意不做的事（各自在映射点有注释）：
+ *   · **子代理只带目标 + 结果，不带内部过程** —— 子代理卡写成真 `Task` 工具调用：
+ *     目标 = `content.taskPrompt` → `input.prompt`，结果 = `content.text` →
+ *     配对 tool_result（全文）。子代理自己的逐条转录（`progress.transcript`）
+ *     **刻意不写**：用户明确说过程不需要，且 IR 里那部分本就是截断的（见单测与
+ *     nativeSubagentCall 注释）；
  *   · **不写 thinking 块** —— 该块未探针验证（跨引擎重放内部推理本来也无意义，
  *     与文本种子既有取舍一致）→ `kind:'thinking'` 与 `toolKind:'think'` 一律跳过；
  *   · 不写 `type:'system'` 行：真实 transcript 的 system 行是 CLI 自己的记账
@@ -38,21 +43,24 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import type { UnifiedMessage } from '@shared/types';
 
-import { inlineImageMime, readInlineImage } from '../attachments';
+import { DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_IMAGES, inlineImages } from './inlineImages';
+// 子代理卡判据：**唯一实现在 `./subagentCard`**（原先 claude / codex 各持一份逐字相同的
+// 副本，注释里写着「两处必须逐字同源」—— 本轮把子代理接进 omp/opencode/dsh 后复用点
+// 变五处，故抽成共享件，五处一律从那里导入）。判据本身的论证（三条各命中什么、第三条
+// 为何不可省）随实现一起搬进了 `subagentCard.ts`。本轮**只**换导入，其余逻辑未动。
+import { isSubagentCard, subagentResultText } from './subagentCard';
+import type { NativeCodec, NativeCodecContext, NativeCodecStats } from './types';
 
-/** 内联图片张数上限（缺省）：全量历史可能有几十张图，base64 后单张可达数 MB，
- *  整份 JSONL 与引擎读取开销都会失控 —— 夹到 8 张（最近的历史图片优先保不住的
- *  那部分只留路径文本，信息不丢）。 */
-export const DEFAULT_MAX_IMAGES = 8;
-/** 单张图片字节上限（缺省 4MB）：超过则**不内联**（只留路径文本并计数）——
- *  一张 4K 截图 PNG 原图常有 8–20MB，base64 再膨胀 1/3，撑爆 transcript 与
- *  首条请求的 body。 */
-export const DEFAULT_MAX_IMAGE_BYTES = 4 * 1024 * 1024;
+/** 内联图片的**夹取策略**（张数上限 / 单张字节上限 / 读盘兜底）是 claude 与
+ *  codex 共用的**单一实现**，见 `./inlineImages`；此处原样转出以保持既有导入面
+ *  （单测与调用方都不必改）。 */
+export { DEFAULT_MAX_IMAGES, DEFAULT_MAX_IMAGE_BYTES };
 
 /** 历史 assistant 行的 model 标签占位：claude 会话的 meta.modelId 存的是**别名**
  *  （sonnet/opus/default…）甚至为空（用引擎默认），而真实生效模型只有 CLI 自己
@@ -63,6 +71,13 @@ const MODEL_PLACEHOLDER = 'claude-sonnet-4-5';
 /** 未完成工具的 tool_result 正文标记（中文与文本种子同口径：种子里的标记
  *  恒为中文，不随界面语言变 —— 见 historySeed 的【用户】/【计划】）。 */
 const UNFINISHED_MARK = '（未完成/被中断）';
+
+/** 子代理任务书**缺失** / **已截断**的如实标注（写进 Task 的 `input.prompt` 正文里）。
+ *  绝不伪造一本不存在的任务书：引擎没下发就写明没下发，采集侧截断过就写明截断过
+ *  （IR 侧的 `taskPromptMissing` / `taskPromptTruncated` 是显式布尔，不靠省略号反推，
+ *  见 @shared/types 的 ToolCallContent 与 @shared/subagentTranscript）。 */
+const SUBAGENT_PROMPT_MISSING = '（任务书缺失）';
+const SUBAGENT_PROMPT_TRUNCATED = '（任务书已截断）';
 
 export interface ClaudeCodecOpts {
   /** 新会话的**引擎侧** id（= 目标 `engineSessionId`，也是文件名 `<sid>.jsonl`）。 */
@@ -82,8 +97,10 @@ export interface ClaudeCodecOpts {
   maxImageBytes?: number;
 }
 
-/** 本次编码的**如实统计**（供分割线/日志/回执披露；不含任何估算）。 */
-export interface ClaudeCodecStats {
+/** 本次编码的**如实统计**（供分割线/日志/回执披露；不含任何估算）。
+ *  继承通用统计（`NativeCodecStats`）：前者是本 codec 的**超集**，多出的是
+ *  claude 专属的行数披露（userTurns/assistantTurns），通用消费方按基类读即可。 */
+export interface ClaudeCodecStats extends NativeCodecStats {
   /** 对话轮数 = 产出 user 行的用户消息条数（与 historySeed 的 turns 同口径，
    *  差别仅在：不以「首条 user 之前的引导消息」另计一轮）。 */
   turns: number;
@@ -134,6 +151,11 @@ export function claudeTranscriptSupported(): boolean {
  *  Node 的 rename 带 MOVEFILE_REPLACE_EXISTING 语义）—— CLI 在 resume 时读这份文件，
  *  半个文件就是「历史丢了半截」，绝不允许。失败时清掉临时文件再抛（调用方回落）。 */
 export function writeClaudeTranscript(projectRoot: string, sessionId: string, jsonl: string): string {
+  // 空产物**不落盘**：0 字节的 transcript 首行不是合法记录，CLI 判 invalidHeader →
+  // resume 静默降级成新会话（用户看到历史凭空丢）。空产物是「没有可交接的内容」，
+  // 不是「写个空文件」—— 抛错由调用方记账（compatAudit）+ 回落文本种子。
+  //（与 codexCodec / ompCodec 的 materialize* 同一取舍。）
+  if (!jsonl) throw new Error('empty claude transcript artifact (no encodable history)');
   if (!/^[A-Za-z0-9_-]+$/.test(sessionId)) throw new Error(`invalid claude session id: ${sessionId}`);
   mkdirSync(projectRoot, { recursive: true });
   const target = join(projectRoot, `${sessionId}.jsonl`);
@@ -184,6 +206,42 @@ function nativeToolCall(m: ToolCallMsg): { name: string; input: Record<string, u
       // 命令」这个事实；编造更具体的工具名反而会误导）。
       return { name: 'Bash', input: { command: m.title } };
   }
+}
+
+/**
+ * 子代理卡 → claude 原生 `Task` 工具调用：**目标（任务书）随行**。
+ *
+ * 形状实证（本机真实 transcript，CLI 2.1.274，`~/.claude/projects/` 下的 4/4 样本）：
+ *   `{type:'tool_use', name:'Agent', input:{description, prompt, subagent_type, run_in_background}}`
+ * —— 2.1.274 线网上的工具名是 `Agent`；`ClaudeAdapter.ts:2586` 的注释记载 2.1.220 起
+ * `Task` / `Agent` 两名并存（取决于模型/代理翻译），**init 工具表里的 canonical 名是
+ * `Task`**，引擎两者都认。此处写版本稳定的 canonical `Task`。
+ *
+ * 任务书取 IR 的 `content.taskPrompt`（采集侧唯一真源，claude = `input.prompt`；
+ * 采集侧**不计大小全文**，旧的 64KB 上限常量已随 2026-09-23 去截断删除）。
+ * 缺失 / 已截断**如实标注在 prompt 正文里**，绝不编一本假任务书（见常量注释）；
+ * 两个标记同时按 `stats.extra` 计数。
+ *
+ * 刻意**不**写子代理的内部过程（逐条转录）：本档不带 `progress.transcript`，
+ * 用户在需求里也明确不要（且那部分在 IR 里本就是截断的）。
+ */
+function nativeSubagentCall(m: ToolCallMsg): { name: string; input: Record<string, unknown> } {
+  const captured = m.content?.taskPrompt?.trim();
+  const prompt = captured
+    ? m.content?.taskPromptTruncated === true
+      ? `${captured}\n\n${SUBAGENT_PROMPT_TRUNCATED}`
+      : captured
+    : SUBAGENT_PROMPT_MISSING;
+  const description = m.title?.trim();
+  const agentType = m.content?.subagent?.agentType?.trim();
+  return {
+    name: 'Task',
+    input: {
+      ...(description ? { description } : {}),
+      prompt,
+      ...(agentType ? { subagent_type: agentType } : {}),
+    },
+  };
 }
 
 /** 工具结果正文：IR 的 `content.text` / `content.patch` **全文，不截断** —— 这正是
@@ -280,37 +338,20 @@ export function encodeClaudeTranscript(
    *  「附件: a, b」）—— 选区引用**不另附**：发送时已序列化进 `text`（见
    *  ChatSelection 注释），再附一遍是重复。 */
   const userContent = (m: UserMsg): { text: string; images: unknown[] } => {
-    const images: unknown[] = [];
-    const plain: string[] = [];
-    for (const path of m.attachments ?? []) {
-      const mime = inlineImageMime(path);
-      // 非图片附件（含 bmp/avif 等 provider 不接受内联的格式）：只留路径文本。
-      if (!mime) {
-        plain.push(path);
-        continue;
-      }
-      // 夹取：张数上限 → 单张字节上限 → 读盘。任一跳过都退化为路径文本并计数
-      //（信息不丢：模型可以自己 Read 那个文件）。
-      if (stats.images >= maxImages) {
-        stats.imagesSkipped++;
-        plain.push(path);
-        continue;
-      }
-      let tooBig = false;
-      try {
-        tooBig = statSync(path).size > maxImageBytes;
-      } catch {
-        tooBig = true; // 文件被删/无权限：与「超限」同样处理（路径文本兜底）
-      }
-      const img = tooBig ? undefined : readInlineImage(path);
-      if (!img) {
-        stats.imagesSkipped++;
-        plain.push(path);
-        continue;
-      }
-      images.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } });
-      stats.images++;
-    }
+    // 夹取（张数上限 → 单张字节上限 → 读盘兜底）与计数口径走 codec/inlineImages
+    // 的**单一实现**（claude / codex 同款策略）；这里只负责把读到的字节包成
+    // claude 的图片块形状。`used` 传已内联张数 = 整份 transcript 的全局预算。
+    const { images: inlined, plain, skippedImages } = inlineImages(m.attachments ?? [], {
+      maxImages,
+      maxImageBytes,
+      used: stats.images,
+    });
+    const images: unknown[] = inlined.map((img) => ({
+      type: 'image',
+      source: { type: 'base64', media_type: img.mediaType, data: img.data },
+    }));
+    stats.images += inlined.length;
+    stats.imagesSkipped += skippedImages;
     const extras: string[] = [];
     if (plain.length) extras.push(`附件: ${plain.join(', ')}`);
     const text = extras.length ? `${m.text}\n（${extras.join('；')}）` : m.text;
@@ -319,6 +360,11 @@ export function encodeClaudeTranscript(
 
   // 只保留**最后一版**计划快照（中间态被后续快照取代，与文本种子同口径）。
   const lastPlanId = [...messages].reverse().find((m) => m.kind === 'plan')?.id;
+
+  /** 子代理卡的计数（进 stats.extra 如实披露，见文件末的赋值点）。 */
+  let subagentCards = 0;
+  let subagentPromptMissing = 0;
+  let subagentPromptTruncated = 0;
 
   for (const m of messages) {
     switch (m.kind) {
@@ -338,20 +384,35 @@ export function encodeClaudeTranscript(
         break;
       }
       case 'tool_call': {
-        const tool = nativeToolCall(m);
+        // 子代理卡走 Task 工具（**目标 + 结果随行**，见 nativeSubagentCall）；其余工具卡
+        // 照旧走 nativeToolCall —— 非子代理卡的行为**完全不变**（回归锚点见单测）。
+        const subagent = isSubagentCard(m);
+        const tool = subagent ? nativeSubagentCall(m) : nativeToolCall(m);
         if (!tool) break; // toolKind:'think' → 整条跳过（见文件头 v1 取舍）
+        if (subagent) {
+          subagentCards++;
+          if (m.content?.taskPromptMissing === true) subagentPromptMissing++;
+          if (m.content?.taskPromptTruncated === true) subagentPromptTruncated++;
+        }
         const callUuid = emit('assistant', {
           message: assistantMsg([{ type: 'tool_use', id: m.toolCallId, name: tool.name, input: tool.input }], 'tool_use'),
         });
         stats.toolCalls++;
         // tool_result 必须紧跟在**同一条** tool_use 之后（探针实测的配对范式）。
+        // 子代理卡的结果同样落在这里（`content.text` = 子代理的产出摘要）：本档**不再
+        // 额外截断**（IR 侧的上限在各适配器收卡点，如 claude 的 4000 字符——那是采集
+        // 侧口径，codec 不重复施加第二刀）。
         const done = m.status === 'completed' || m.status === 'failed';
         const body = toolResultBody(m);
-        const content = done
-          ? body || '（无输出）'
-          : body
-            ? `${UNFINISHED_MARK}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
-            : UNFINISHED_MARK;
+        // 子代理卡的结果口径走共享件（含「派发回执 ≠ 结果」守卫，五引擎同源）；其余
+        // 工具卡仍按「完成给正文 / 未完成加标记」的通用口径。
+        const content = subagent
+          ? subagentResultText(m, { unfinished: UNFINISHED_MARK, empty: '（无输出）' })
+          : done
+            ? body || '（无输出）'
+            : body
+              ? `${UNFINISHED_MARK}\n\n${body}` // 未完成但有部分输出：标记 + 已落下的原文
+              : UNFINISHED_MARK;
         emit('user', {
           message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: m.toolCallId, content }] },
           toolUseResult: { stdout: content, stderr: '', interrupted: !done, isImage: false },
@@ -405,8 +466,61 @@ export function encodeClaudeTranscript(
     }
   }
 
+  // 子代理卡的**如实披露**（沿用 `NativeCodecStats.extra`，调用方只透传进日志/台账）：
+  // 只在真有子代理卡时才建键，不给每个会话都挂一组恒 0 的噪声。任务书缺失/截断的**卡数**
+  // 在这里计数 —— 对应的正文标注已在 nativeSubagentCall 里就地写下，计数只为让调用方
+  // 在分割线/日志里如实说话（绝不静默）。
+  if (subagentCards) {
+    stats.extra = { subagentCards, subagentPromptMissing, subagentPromptTruncated };
+  }
+
   // 逐行 JSON.stringify：正文里的换行/引号天然被转义，**绝不**在行内插裸换行
   // （JSONL 一行 = 一条记录，裸换行会把一条记录劈成两条非法行）。末行也带换行：
   // 真实 transcript 是 newline 结尾的。
   return { jsonl: lines.length ? `${lines.join('\n')}\n` : '', stats };
 }
+
+// ─────────────────────────── 通用接口实现（v2 薄包装） ───────────────────────────
+
+/** 目标 project 目录：`homedir()/.claude/projects/<slug(cwd)>`。与同引擎 fork
+ *  （`SessionManager.forkClaudeTranscript`）**同源** —— 两处若分叉，resume 会
+ *  找不到文件而静默开新会话，历史看着像凭空丢了。**单一实现**：只在这里算。 */
+function claudeProjectRoot(cwd: string): string {
+  return join(homedir(), '.claude', 'projects', claudeProjectSlug(cwd));
+}
+
+/**
+ * `NativeCodec` 的 claude 实现 —— **薄包装**：编码仍走 `encodeClaudeTranscript`、
+ * 落盘仍走 `writeClaudeTranscript`，本文件既有的导出函数与其单测原样保留
+ * （既有调用方一行不用改）。SessionManager 只认接口，不认 claude。
+ *
+ * 能力边界（`capability.note` 同步声明）：文件级产物；真 tool_use/tool_result
+ * 配对与图片 base64 内联都支持；子代理卡写 `Task` 的**目标**（`taskPrompt` →
+ * `input.prompt`）与**结果**（`content.text` → tool_result 全文），子代理的内部过程
+ * 不带（IR 里那部分本就是截断的）；thinking / turn_end / system 一律不写。
+ */
+export const claudeNativeCodec: NativeCodec = {
+  engine: 'claude',
+  capability: {
+    images: true,
+    toolTurns: true,
+    note: '文件级（~/.claude/projects/<slug>/<sid>.jsonl）；真 tool_use/tool_result 配对；图片 base64 内联；子代理目标+结果随行（Task 的 input.prompt 与 tool_result 全文），内部过程不带；thinking/turn_end/system 不写',
+  },
+  available: claudeTranscriptSupported,
+  encode: (messages: UnifiedMessage[], ctx: NativeCodecContext) => {
+    const { jsonl, stats } = encodeClaudeTranscript(messages, {
+      sessionId: ctx.sessionId,
+      cwd: ctx.cwd,
+      model: ctx.model,
+      version: ctx.version,
+      now: ctx.now,
+      maxImages: ctx.maxImages,
+      maxImageBytes: ctx.maxImageBytes,
+    });
+    return { artifact: jsonl, stats };
+  },
+  // 空产物的拒绝在 writeClaudeTranscript 里（**单一实现**：它是本 codec 唯一的写盘
+  // 出口，见那里的注释）—— materialize 只是个薄包装。
+  materialize: (artifact: string, ctx: NativeCodecContext): string =>
+    writeClaudeTranscript(claudeProjectRoot(ctx.cwd), ctx.sessionId, artifact),
+};

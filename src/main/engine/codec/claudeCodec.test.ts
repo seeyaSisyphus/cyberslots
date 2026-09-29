@@ -514,4 +514,171 @@ describe('slug 规则与写盘', () => {
   it('claudeTranscriptSupported：v1 恒 true（真值以探针为准，单点收口）', () => {
     expect(claudeTranscriptSupported()).toBe(true);
   });
+
+  it('★ 空产物不落盘（0 字节 transcript = CLI 判 invalidHeader → 静默降级新会话）', () => {
+    // `encodeClaudeTranscript` 在历史全是跳过项时返回 jsonl:''（见上行范式）；
+    // 旧实现照样 writeFileSync+rename，落出一个 0 字节的 .jsonl —— CLI resume 读它
+    // 必判 invalidHeader，静默开新会话（历史凭空丢）。唯一写盘出口必须拒绝它
+    // （codec 的 materialize 走的就是这里 → 调用方记账 + 回落文本种子）。
+    expect(encodeClaudeTranscript([{ kind: 'thinking', id: 'k', turnId: 1, text: '想', streaming: false, createdAt: 1 }], opts()).jsonl).toBe('');
+    const root = join(tmp, 'proj-empty');
+    expect(() => writeClaudeTranscript(root, 'sid-0', '')).toThrow(/empty claude transcript/i);
+    // 拒绝发生在任何写盘之前：目录都没建、更没有任何 .jsonl（含 .tmp 残留）
+    expect(existsSync(root)).toBe(false);
+  });
+});
+
+describe('子代理（Task）卡：目标 + 结果随行、内部过程不带', () => {
+  /** 单卡 → 写出的 tool_use / tool_result 块（本档的新映射断言用）。 */
+  const blocksOf = (m: UnifiedMessage) => {
+    const lines = parseLines(encodeClaudeTranscript([m], opts()).jsonl);
+    return {
+      lines,
+      use: lines.find((l) => l.message?.content?.[0]?.type === 'tool_use')?.message.content[0],
+      result: lines.find((l) => l.message?.content?.[0]?.type === 'tool_result')?.message.content[0],
+    };
+  };
+  /** 子代理卡（claude 侧的真实形态：toolKind='task' + taskPrompt + 角色徽标）。 */
+  const subMsg = (over: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> = {}): UnifiedMessage =>
+    toolMsg({
+      toolCallId: 'toolu_task1',
+      toolKind: 'task',
+      toolName: 'Task',
+      title: '清点导出点',
+      content: { taskPrompt: '把 src 下所有 export 点列出来', subagent: { agentType: 'Explore' } },
+      ...over,
+    });
+
+  it('★ 目标写进 tool_use（Task 的真实入参形状）—— taskPrompt → input.prompt、标题 → description、角色 → subagent_type', () => {
+    const { use } = blocksOf(subMsg());
+    expect(use).toEqual({
+      type: 'tool_use',
+      id: 'toolu_task1',
+      name: 'Task',
+      input: { description: '清点导出点', prompt: '把 src 下所有 export 点列出来', subagent_type: 'Explore' },
+    });
+  });
+
+  it('★ 结果写进配对的 tool_result（id 一致、紧跟其后）', () => {
+    const { lines, use, result } = blocksOf(subMsg({ content: { taskPrompt: '盘点', text: '共 42 个导出点' } }));
+    const useRow = lines.find((l) => l.message?.content?.[0]?.type === 'tool_use');
+    const resultRow = lines.find((l) => l.message?.content?.[0]?.type === 'tool_result');
+    expect(use.name).toBe('Task');
+    expect(result).toEqual({ type: 'tool_result', tool_use_id: 'toolu_task1', content: '共 42 个导出点' });
+    expect(lines.indexOf(resultRow)).toBe(lines.indexOf(useRow) + 1);
+    expect(resultRow.parentUuid).toBe(useRow.uuid);
+  });
+
+  it('★ 结果全文不截断（>20k 字符原样落地 —— 与普通工具卡同一口径）', () => {
+    const long = `HEAD${'x'.repeat(25_000)}TAIL`;
+    const { result } = blocksOf(subMsg({ content: { taskPrompt: '盘点', text: long } }));
+    expect(result.content).toBe(long);
+    expect(result.content).toHaveLength(4 + 25_000 + 4);
+  });
+
+  it('任务书缺失 → 如实标注「（任务书缺失）」，不伪造任务书；并计入 stats.extra', () => {
+    const { jsonl, stats } = encodeClaudeTranscript(
+      [subMsg({ content: { taskPromptMissing: true, subagent: { agentType: 'Explore' } } })],
+      opts(),
+    );
+    const use = parseLines(jsonl).find((l) => l.message?.content?.[0]?.type === 'tool_use').message.content[0];
+    expect(use.input.prompt).toBe('（任务书缺失）');
+    // 角色与标题照旧带上（缺的只有任务书本身）
+    expect(use.input.subagent_type).toBe('Explore');
+    expect(stats.extra).toEqual({ subagentCards: 1, subagentPromptMissing: 1, subagentPromptTruncated: 0 });
+  });
+
+  it('任务书已截断 → 正文尾附「（任务书已截断）」标注（不静默、不装作完整）', () => {
+    const { jsonl, stats } = encodeClaudeTranscript(
+      [subMsg({ content: { taskPrompt: '头…尾', taskPromptTruncated: true } })],
+      opts(),
+    );
+    const use = parseLines(jsonl).find((l) => l.message?.content?.[0]?.type === 'tool_use').message.content[0];
+    expect(use.input.prompt).toBe('头…尾\n\n（任务书已截断）');
+    expect(stats.extra).toEqual({ subagentCards: 1, subagentPromptMissing: 0, subagentPromptTruncated: 1 });
+  });
+
+  it('opencode 形态的子代理卡（toolKind=other，只有 taskPrompt）也被认出（跨引擎判据）', () => {
+    // opencode 的 mapToolKind 没有 task 分支（OpencodeAdapter.ts:2164 → 'other'），
+    // 只靠 toolKind 判会漏掉这批卡。
+    const { use } = blocksOf(toolMsg({ toolKind: 'other', title: 'task', content: { taskPrompt: '盘点 cron' } }));
+    expect(use.name).toBe('Task');
+    expect(use.input.prompt).toBe('盘点 cron');
+  });
+
+  it('子代理的内部过程（progress.transcript）**不写**进 transcript', () => {
+    const { jsonl } = encodeClaudeTranscript(
+      [
+        subMsg({
+          content: {
+            taskPrompt: '盘点',
+            text: '结果摘要',
+            progress: {
+              line: '读文件',
+              transcript: [
+                { seq: 1, kind: 'text', text: '子代理内部推理正文', ts: 1 },
+                { seq: 2, kind: 'tool_call', text: 'Read', input: '{"file_path":"a.ts"}', ts: 2 },
+              ],
+            },
+          },
+        }),
+      ],
+      opts(),
+    );
+    expect(jsonl).toContain('结果摘要');
+    expect(jsonl).not.toContain('子代理内部推理正文');
+    expect(jsonl).not.toContain('"file_path"');
+  });
+
+  it('后台子代理卡（in_progress + background/receipt）：目标照带、结果按「派发回执」如实标注', () => {
+    const { jsonl } = encodeClaudeTranscript(
+      [subMsg({ status: 'in_progress', content: { taskPrompt: '后台盘点', background: true, receipt: true } })],
+      opts(),
+    );
+    const use = parseLines(jsonl).find((l) => l.message?.content?.[0]?.type === 'tool_use').message.content[0];
+    const result = parseLines(jsonl).find((l) => l.message?.content?.[0]?.type === 'tool_result').message.content[0];
+    expect(use.name).toBe('Task');
+    expect(use.input.prompt).toBe('后台盘点');
+    // `receipt === true` 优先于「未完成标记」：这张卡只有派发受理这一步，如实说
+    // 「结果未回传」比笼统的「未完成/被中断」更准（回执守卫见 ./subagentCard）。
+    expect(result.content).toBe('（派发回执：结果未回传）');
+    expect(result.tool_use_id).toBe('toolu_task1');
+  });
+
+  it('★ 回执**带正文**（receipt + text）→ 结果仍是「派发回执：结果未回传」+ 回执原文，不得把回执文案本身当结果（旧实现「正文判在前」在本条上必然假绿）', () => {
+    // 真实生产者在终态**仍带**这段回执文案，所以只防「回执且无正文」等于没防：
+    // 回执文案一旦被当成产出交给下游模型，就是谎报「活儿干完且有产出」。
+    const receiptText = 'Background task task-7 complete.';
+    const { jsonl } = encodeClaudeTranscript(
+      [
+        subMsg({
+          status: 'in_progress',
+          content: { taskPrompt: '后台盘点', background: true, receipt: true, text: receiptText },
+        }),
+      ],
+      opts(),
+    );
+    const lines = parseLines(jsonl);
+    const result = lines.find((l) => l.message?.content?.[0]?.type === 'tool_result').message.content[0];
+    expect(result.content).toBe(`（派发回执：结果未回传）\n\n${receiptText}`);
+    expect(result.content).not.toBe(receiptText); // ← 旧实现的返回值
+    expect(result.tool_use_id).toBe('toolu_task1');
+    // 目标照带（回执卡的入参不受结果口径影响）。
+    const use = lines.find((l) => l.message?.content?.[0]?.type === 'tool_use').message.content[0];
+    expect(use.input.prompt).toBe('后台盘点');
+  });
+
+  it('非子代理卡行为不变：普通工具卡照旧、且不产生子代理计数（不给每个会话挂恒 0 噪声）', () => {
+    const { jsonl, stats } = encodeClaudeTranscript(
+      [userMsg('跑一下'), toolMsg({ toolKind: 'execute', title: 'ls', content: { text: 'a.txt' } })],
+      opts(),
+    );
+    expect(parseLines(jsonl).find((l) => l.message?.content?.[0]?.type === 'tool_use').message.content[0]).toEqual({
+      type: 'tool_use',
+      id: 'toolu_1',
+      name: 'Bash',
+      input: { command: 'ls' },
+    });
+    expect(stats.extra).toBeUndefined();
+  });
 });
