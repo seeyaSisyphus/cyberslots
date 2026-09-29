@@ -22,7 +22,7 @@ import {
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
-import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived } from '@shared/race';
+import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived, raceTerminalNeedsAttention } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -202,11 +202,18 @@ export default function MissionControl(): JSX.Element {
         .sort((a, b) => b.updatedAt - a.updatedAt),
     [races, liveSessionIds],
   );
-  /** 进行中的赛马（非终态）→ 泳道条。 */
+  /** 进行中的赛马（非终态）→ 泳道条。
+   *  另收「终态但需人工处理」的场次（修复预算耗尽未交付）：它此前从赛马栏
+   *  消失得无影无踪，用户只能去对话页碰运气。**不进待办泳道**（那是会话的
+   *  列，赛马栏才是赛马的家）。判据走 raceOutcome 单一真源。 */
   const liveRaces = useMemo(
     () =>
       Object.values(races)
-        .filter((g) => g.stage !== 'done' && g.stage !== 'config' && !isHostHidden(g))
+        .filter(
+          (g) =>
+            !isHostHidden(g) &&
+            ((g.stage !== 'done' && g.stage !== 'config') || raceTerminalNeedsAttention(g)),
+        )
         .sort((a, b) => b.updatedAt - a.updatedAt),
     [races, liveSessionIds],
   );
@@ -303,14 +310,10 @@ export default function MissionControl(): JSX.Element {
         </div>
       </div>
 
-      {/* 全局条带：赛马泳道 + cron */}
-      <div className="flex shrink-0 flex-col gap-2 px-6 pb-3">
-        {liveRaces.length > 0 && <RaceStrip races={liveRaces} />}
-        <InterruptedCronCard />
-        <CronStrip />
-      </div>
+      {/* 全局条带：赛马泳道 + cron（仅当存在真实条带时才渲染外层容器，杜绝空态幽灵 pb-3 占位） */}
+      <GlobalStrips liveRaces={liveRaces} />
 
-      {/* 三列看板 */}
+      {/* 三列看板：无全局条带时，顶缘自然承接 Header 底边（y=88），卡内泳道标题与左侧 SESSIONS 标题行（y≈108）横向贯通对齐 */}
       <div className="grid min-h-0 flex-1 grid-cols-3 gap-4 px-6 pb-5">
         <BoardColumn
           icon={<Zap size={13} className="text-accent" />}
@@ -500,9 +503,8 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
               {/* 阶段分段进度条 */}
               <span className="flex shrink-0 items-center gap-0.5">
                 {RACE_STAGE_ORDER.slice(1, -1).map((st, i) => (
-                  <Tip content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
+                  <Tip key={st} content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
                     <span
-                      key={st}
                       className={`h-1 w-5 rounded-full transition-colors ${i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
                         }`}
                     />
@@ -515,6 +517,10 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
               {waiting ? (
                 <span className="shrink-0 animate-pulse rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">
                   {t('mcRaceDecision')}
+                </span>
+              ) : raceTerminalNeedsAttention(g) ? (
+                <span className="shrink-0 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">
+                  {t('mcRaceUndelivered')}
                 </span>
               ) : g.interrupted ? (
                 <span className="shrink-0 rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] text-err">{t('mcRaceInterrupted')}</span>
@@ -565,15 +571,19 @@ function RaceDecisionCard({ race, selected }: { race: RaceGroup; selected: boole
  *  重启应用若仍未处理（无新 run 顶替）会再次出现，与「未处理事实」一致。 */
 const dismissedInterruptedRuns = new Set<string>();
 
-/** 中断恢复卡：启动自愈标记的 interrupted run（每任务只取最新一条，被「继续」
- *  产生的新 run 顶替后自然消失）。「继续剩余 N 项」复用 runNow(onlySessionIds)
- *  重跑未完成目标——产生新 run，历史留痕可回查。 */
-function InterruptedCronCard(): JSX.Element | null {
-  const t = useT();
+export interface InterruptedCronEntry {
+  run: CronRun;
+  task: CronTask;
+  done: number;
+  remaining: string[];
+}
+
+function useInterruptedCronEntries(): {
+  entries: InterruptedCronEntry[];
+  triggerDismiss: () => void;
+} {
   const cronRuns = useChatStore((s) => s.cronRuns);
   const cronTasks = useChatStore((s) => s.cronTasks);
-  const [resumeBusy, setResumeBusy] = useState<string | null>(null);
-  const [detailTask, setDetailTask] = useState<CronTask | null>(null);
   const [dismissBump, setDismissBump] = useState(0);
 
   const entries = useMemo(() => {
@@ -585,16 +595,34 @@ function InterruptedCronCard(): JSX.Element | null {
     }
     return [...latestByTask.values()]
       .filter((r) => r.interrupted === true && !dismissedInterruptedRuns.has(r.id))
-      .map((r) => ({
-        run: r,
-        task: cronTasks.find((x) => x.id === r.taskId),
-        done: r.items.filter((i) => i.status === 'done').length,
-        remaining: r.items.filter((i) => i.status !== 'done').map((i) => i.sessionId),
-      }))
-      .filter((e) => e.task && e.remaining.length > 0);
+      .map((r) => {
+        const task = cronTasks.find((x) => x.id === r.taskId);
+        return {
+          run: r,
+          task: task!,
+          done: r.items.filter((i) => i.status === 'done').length,
+          remaining: r.items.filter((i) => i.status !== 'done').map((i) => i.sessionId),
+        };
+      })
+      .filter((e) => Boolean(e.task) && e.remaining.length > 0);
   }, [cronRuns, cronTasks, dismissBump]);
 
-  if (entries.length === 0) return null;
+  return { entries, triggerDismiss: () => setDismissBump((n) => n + 1) };
+}
+
+/** 中断恢复卡：启动自愈标记的 interrupted run（每任务只取最新一条，被「继续」
+ *  产生的新 run 顶替后自然消失）。「继续剩余 N 项」复用 runNow(onlySessionIds)
+ *  重跑未完成目标——产生新 run，历史留痕可回查。 */
+function InterruptedCronCard({
+  entries,
+  onDismiss,
+}: {
+  entries: InterruptedCronEntry[];
+  onDismiss: () => void;
+}): JSX.Element {
+  const t = useT();
+  const [resumeBusy, setResumeBusy] = useState<string | null>(null);
+  const [detailTask, setDetailTask] = useState<CronTask | null>(null);
 
   const resume = async (runId: string, taskId: string, remaining: string[]): Promise<void> => {
     setResumeBusy(runId);
@@ -614,8 +642,8 @@ function InterruptedCronCard(): JSX.Element | null {
       <div className="flex flex-col gap-1">
         {entries.map(({ run, task, done, remaining }) => (
           <div key={run.id} className="flex items-center gap-2 rounded-lg px-1.5 py-1 transition hover:bg-bg-hover">
-            <button onClick={() => setDetailTask(task!)} className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left">
-              <span className="min-w-0 truncate text-[12.5px] text-ink">{task!.name}</span>
+            <button onClick={() => setDetailTask(task)} className="flex min-w-0 flex-1 items-baseline gap-1.5 text-left">
+              <span className="min-w-0 truncate text-[12.5px] text-ink">{task.name}</span>
               <span className="shrink-0 text-[11px] tabular-nums text-ink-faint">
                 {t('mcCronInterruptedProgress', { done, total: run.items.length })}
               </span>
@@ -632,7 +660,7 @@ function InterruptedCronCard(): JSX.Element | null {
               <button
                 onClick={() => {
                   dismissedInterruptedRuns.add(run.id);
-                  setDismissBump((n) => n + 1);
+                  onDismiss();
                 }}
                 className="shrink-0 rounded p-0.5 text-ink-faint hover:text-ink"
               >
@@ -659,8 +687,10 @@ function cronNextAt(task: CronTask, now: number): number | null {
   return nextRunAtAny(crons, now);
 }
 
-function CronStrip(): JSX.Element | null {
-  const t = useT();
+function useImminentCronTasks(): {
+  visible: Array<{ task: CronTask; next: number }>;
+  now: number;
+} {
   const tasks = useChatStore((s) => s.cronTasks);
   const sessions = useChatStore((s) => s.sessions);
   const [now, setNow] = useState(() => Date.now());
@@ -671,21 +701,22 @@ function CronStrip(): JSX.Element | null {
     return () => clearInterval(timer);
   }, []);
 
-  const visible = useMemo(
-    () => {
-      // 防御：绑定会话已归档的任务调度已暂停（历史脏数据可能仍 enabled），不算临近。
-      const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
-      return tasks
-        .map((task) => ({ task, next: cronNextAt(task, now) }))
-        .filter((r): r is { task: CronTask; next: number } =>
+  const visible = useMemo(() => {
+    // 防御：绑定会话已归档的任务调度已暂停（历史脏数据可能仍 enabled），不算临近。
+    const archivedIds = new Set(sessions.filter((s) => s.archived).map((s) => s.id));
+    return tasks
+      .map((task) => ({ task, next: cronNextAt(task, now) }))
+      .filter(
+        (r): r is { task: CronTask; next: number } =>
           r.next != null && r.next - now <= CRON_STRIP_WINDOW_MS && !(r.task.sessionId != null && archivedIds.has(r.task.sessionId)),
-        );
-    },
-    [tasks, sessions, now],
-  );
+      );
+  }, [tasks, sessions, now]);
 
-  // 5 小时内无临近任务 → 整卡不显示（卡片只承载「临近执行窗口」的信息，空窗口无需占位）。
-  if (visible.length === 0) return null;
+  return { visible, now };
+}
+
+function CronStrip({ visible, now }: { visible: Array<{ task: CronTask; next: number }>; now: number }): JSX.Element {
+  const t = useT();
 
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-3 py-2">
@@ -704,6 +735,27 @@ function CronStrip(): JSX.Element | null {
           <CronRow key={task.id} task={task} next={next} now={now} />
         ))}
       </div>
+    </div>
+  );
+}
+
+/** 全局条带（赛马泳道 + cron）：只有在至少有一个条带需要渲染时才渲染外层容器，
+ *  空态（无赛马且无临近/中断 cron）彻底返回 null，消除幽灵 pb-3（12px）占位。 */
+function GlobalStrips({ liveRaces }: { liveRaces: RaceGroup[] }): JSX.Element | null {
+  const { entries: interruptedEntries, triggerDismiss } = useInterruptedCronEntries();
+  const { visible: imminentCron, now: cronNow } = useImminentCronTasks();
+
+  const hasRaces = liveRaces.length > 0;
+  const hasInterrupted = interruptedEntries.length > 0;
+  const hasCron = imminentCron.length > 0;
+
+  if (!hasRaces && !hasInterrupted && !hasCron) return null;
+
+  return (
+    <div data-mc-strips className="flex shrink-0 flex-col gap-2 px-6 pb-2.5">
+      {hasRaces && <RaceStrip races={liveRaces} />}
+      {hasInterrupted && <InterruptedCronCard entries={interruptedEntries} onDismiss={triggerDismiss} />}
+      {hasCron && <CronStrip visible={imminentCron} now={cronNow} />}
     </div>
   );
 }

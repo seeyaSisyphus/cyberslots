@@ -41,6 +41,8 @@ beforeEach(() => {
     sessionMessagesGet: messagesGet,
     sessionMarkRead: async () => undefined,
     outboxSave: async () => undefined,
+    // hydrateSession 先补拉影子 git 判拒（工作区级只读状态），缺了会中断整条水合。
+    sessionShadowRefusal: async () => null,
   };
   useChatStore.setState({
     sessions: [meta()],
@@ -123,8 +125,10 @@ describe('ops 驱动消息视图', () => {
     await vi.waitFor(() => {
       expect(useChatStore.getState().ui[SID]?.messages).toHaveLength(2);
     });
-    // 水合合并口径：持久化里缺失的条目补在前，live 尾部保持原位（按 id 去重）。
-    expect(useChatStore.getState().ui[SID]?.messages?.map((m) => m.id)).toEqual(['m2', 'm1']);
+    // 水合合并口径（mergeHydratedMessages）：库是权威 —— 顺序取库顺序，视图里已
+    // 落库的同 id 条目一律让位给库的副本；只有尚未落库的本地乐观消息（turnId -1）
+    // 追加在尾部（见 chatStore.truncationNotice.test.ts 的幽灵/乐观两用例）。
+    expect(useChatStore.getState().ui[SID]?.messages?.map((m) => m.id)).toEqual(['m1', 'm2']);
   });
 
   it('未水合会话收到 digest 不触发重水合（保持轻量）', () => {

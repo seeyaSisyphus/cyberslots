@@ -37,6 +37,8 @@ describe('history eviction', () => {
     // 桥里刻意不放消息写通道：淘汰若仍尝试落盘会直接抛错（纯内存语义的金丝雀）。
     (window as unknown as { cyberslots: unknown }).cyberslots = {
       sessionMessagesGet: messagesGet,
+      // 影子 git 判拒是只读补拉（hydrateSession 的第一步），不属写通道 —— 金丝雀口径不变。
+      sessionShadowRefusal: async () => null,
     };
     // 清理上一用例留下的模块级 pin 集合（LRU 不随 setState 重置）。
     const st = useChatStore.getState();

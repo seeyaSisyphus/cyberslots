@@ -85,8 +85,7 @@ export default function DotMenu({
     else if (above >= capH) up = true;
     else up = above > below;
     // 水平:取按钮对应边,再夹到视口内(留 margin,左对齐时菜单向右长 max-w-64
-    // 仍要保证右缘不出框,右对齐时菜单向左长 max-w-64 仍要保证左缘不出框)
-    const MENU_MAX_W = 256; // 与 className 的 max-w-64 对齐
+    const MENU_MAX_W = footer ? 288 : 256; // 包含外部工具 footer 时适度放宽宽度
     const horiz = align === 'left'
       ? { left: Math.max(margin, Math.min(r.left, vw - margin - MENU_MAX_W)) }
       : { right: Math.max(margin, Math.min(vw - r.right, vw - margin - MENU_MAX_W)) };
@@ -129,14 +128,16 @@ export default function DotMenu({
             <div className={`fixed inset-0 z-10 ${leaving ? 'overlay-out' : 'overlay-in'}`} onClick={close} />
             {/* 宽度自适应最长项（min-w 保 44 下限，max-w 兜底防超长项）：
                 项文字 nowrap，避免「添加文件夹转为工作区…」这类长项换行。 */}
-            <div style={dropStyle()} className={`z-20 max-h-[70vh] w-max min-w-44 max-w-64 overflow-y-auto rounded-[18px] border border-line/70 bg-bg-input py-1 shadow-xl ${
+            <div style={dropStyle()} className={`z-20 max-h-[70vh] w-max min-w-44 ${
+              footer ? 'max-w-72' : 'max-w-64'
+            } overflow-y-auto rounded-[18px] border border-line/70 bg-bg-input p-1.5 shadow-xl ${
               leaving ? 'pop-out pointer-events-none' : 'pop-in'
             }`}>
               {items.map((item, idx) => {
                 const inConfirm = item.confirmLabel != null && confirming === item.label;
                 return (
                   <div key={item.label}>
-                    {item.divider && idx > 0 && <div className="my-1 border-t border-line/50" />}
+                    {item.divider && idx > 0 && <div className="mx-1 my-1 border-t border-line/50" />}
                     <Tip content={item.title} side="left">
                       <button
                         disabled={item.disabled}
@@ -158,7 +159,7 @@ export default function DotMenu({
                         onMouseLeave={() => {
                           if (inConfirm) setConfirming(null);
                         }}
-                        className={`flex w-full items-center gap-2 whitespace-nowrap px-3 py-1.5 text-left text-ui transition ${item.disabled
+                        className={`flex w-full items-center gap-2 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-left text-ui transition ${item.disabled
                           ? 'cursor-not-allowed text-ink-faint/50'
                           : inConfirm
                             ? 'bg-warn/15 text-warn'
@@ -171,7 +172,7 @@ export default function DotMenu({
                   </div>
                 );
               })}
-              {footer && <div className="mt-1 border-t border-line pt-1">{footer(close)}</div>}
+              {footer && <div className="mx-0.5 mt-1 border-t border-line/50 pt-1">{footer(close)}</div>}
             </div>
           </>,
           document.body,

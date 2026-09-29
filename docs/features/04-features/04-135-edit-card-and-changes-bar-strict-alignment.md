@@ -54,16 +54,15 @@
   - **彻底移除** `relative top-[0.3px]` 人为补丁，消除跨平台字体（Windows Consolas vs Android Roboto）下的下沉偏差；
   - 引入 `hideZero` 模式（默认 false，编辑卡传 true）：单边增删缺失项以 **`invisible` 占位**（如 `+15` 配 invisible 的 `−0`），既防止冒出刺眼的 `−0`，又坚决不塌缩网格列宽。
 
-#### 2. 桌面端 `EditCard` 与 `ChangesBar` 32px 绝对右基准对齐（`MessageItem.tsx`）
-- **折叠箭头左置**：可折叠展开当次 diff 时，折叠箭头 `ChevronRight size={12}` 统一置于文件名前方（展开顺时针旋 90°），与全应用 `ChangesBar`、`TodoCard` 及分组 Collapsible 规范 100% 同构，彻底释放数字右侧空间；
-- **状态字母后置**：状态标记 `A / M / D` 紧随文件名后作为轻量 badge，不再挤占右侧数字排版；
-- **右侧 32px 恒定动作区**：右侧动作区无论 `canOpenPanel` 为 true 还是 false，恒定保持 **`w-8`（32px）**（有权限显 `FileDiff` 按钮、无权限渲染空白占位保槽位）；主按钮内边距改用 `pr-0`，使数字列距离右边框恒定锁定为 **32px + 1px 边框 = 33.00px**；
-- 与 `ChangesBar` 外层 `pr-8`（32px 关闭区）在水平 X 轴上达到 **0.00px 残差**绝对重合。
+#### 2. 桌面端 `EditCard` 头部交互与右基准（`MessageItem.tsx`）
+- **无独立展开折叠箭头（2026-09-18 用户裁决修订）**：卡头不再渲染 `ChevronRight` 折叠箭头/按钮 —— 这类卡默认即支持展开折叠，**整卡（卡头行）就是开关**：有明细（`patch / diff / text`）时点击卡面任意位置展开/折叠卡内 diff，无明细但可定位时点击降级跳变更面板；卡头 `px-3` 对称内边距下文件图标直接贴齐左基准（有无明细的卡片不再相差一枚箭头宽度）；
+- **状态字母后置**：状态标记 `A / M / D` 紧随文件名后作为轻量 badge，右侧 `+N / −N` 数字列直接右对齐卡片 `px-3` 内边距；
+- **历史口径作废说明**：本节原记录的「折叠箭头左置于文件名前」与「右侧 `w-8`（32px）恒定动作区（有权限显 `FileDiff`）」两项几何已按用户裁决先后移除 —— 右侧独立变更面板按钮见 2026-09-10 条目（§4.7 与 `00-changelog.md`），折叠箭头见 2026-09-18 条目。
 
 #### 3. 移动端 `EditCard` 同构升级与单边新增防漂移（`mobile/src/components/TurnParts.tsx`）
 - 同步接入 `inline-grid` 双列网格（`gridTemplateColumns: '4ch 4ch'` + `gap-x-2` 8px 列间距）与 `items-baseline leading-none`；
 - 单边增删（如 `types.ts` 只有 `+3`）时，减号列以 `invisible` 的 `−0` 占位，确保 `+3` 稳固留在加号列，与前后卡片的加号列垂直贯通，绝不漂移；
-- 右侧折叠箭头改用 `<span className="flex w-4 shrink-0 items-center justify-end">` 定宽插槽承载，无论卡片有无 detail，右侧恒定锁定 16px，彻底根除右边缘跳动；
+- **无独立展开折叠箭头（2026-09-18 用户裁决修订）**：移除原「右侧折叠箭头 `w-4` 定宽插槽」（`chevD / chevR`）—— 整行卡头即开关（点击卡面任意位置展开/折叠，带 `impact('light')` 触觉反馈），行数统计直接右对齐卡片内边距；
 - 状态字母紧随文件名后展示；
 - 全量重新打包构建至 `mobile/dist`（`cd mobile && npm run build`）。
 
@@ -91,7 +90,7 @@
 - 新方案（`items-baseline leading-none`，无人为偏移）：`diffTop = 0.00px`, `diffBottom = 0.00px`（**基线残差 0.00px 绝对归零**）。
 
 #### 3. 自动化测试套件
-- 桌面端新增 `src/renderer/src/components/EditCard.align.test.tsx`（覆盖 DiffStat 网格结构、真减号、32px 操作区、invisible 单边占位及 8 种典型数字组合，3/3 PASS）；
+- 桌面端新增 `src/renderer/src/components/EditCard.align.test.tsx`（覆盖 DiffStat 网格结构、真减号、invisible 单边占位及 8 种典型数字组合；**2026-09-18 追加「无独立展开折叠按钮 + 整卡即开关」回归锚点**）；
 - 核心组件单测 `src/renderer/src/components/changeStats.test.ts` 4/4 PASS；
-- 移动端单测 `mobile/src/components/TurnParts.edit.test.tsx` 7/7 PASS；
+- 移动端单测 `mobile/src/components/TurnParts.edit.test.tsx`（**2026-09-18 追加同款「整卡即开关」用例**）；
 - 全应用静态守卫与类型检查 `npm run typecheck`（Node + Web 双配置 + 197 文件 hooks-guard）与移动端 `tsc` 100% 零错误通过。

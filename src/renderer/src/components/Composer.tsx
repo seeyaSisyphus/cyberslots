@@ -78,6 +78,7 @@ import { TREE_NODE_MIME } from './workspace/FileTree';
 import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
+import ShadowGitRail from './ShadowGitRail';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
@@ -282,7 +283,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   // 回合收尾但引擎后台任务仍存活/待接续：不拦输入，占位提示后台在跑。
   const bg = ui?.bgPending;
   const bgRunning = !inFlight && !starting && !!bg && bg.alive + bg.pending > 0;
-  // dsh 只对接 minimal preset（无 plan-mode 插件）：Plan 开关禁用，且
+  // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：Plan 开关禁用，且
   // 旧会话可能残留的 planMode 快照也按 Agent 呈现（主进程已兜底落 false）。
   const planSupported = meta ? PLAN_MODE_SUPPORT[meta.engine] !== false : false;
   const isPlan = planSupported && ui?.modes.planMode === true;
@@ -1437,7 +1438,10 @@ export function TopRails({
   const mergeBar = useWorktreeMergeBarState(sessionId);
   // 「定时任务去向」rail（fork / 切引擎产物的未表态任务去向）：可见性同处一栏。
   const cronRail = useCronRailState(sessionId);
-  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail) return null;
+  // 影子 git 判拒（工作区级能力状态：本工作区改动无法回退）——与变更条同区，
+  // 但语义是「能力缺失」而非「有改动」，故排在变更条之前。
+  const shadowRefusal = useChatStore((s) => s.ui[sessionId]?.shadowRefusal);
+  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail && !shadowRefusal) return null;
   return (
     <div className="mx-6 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
       {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
@@ -1445,6 +1449,7 @@ export function TopRails({
       <QueuePanel sessionId={sessionId} onEditItem={onEditItem} onViewSelection={onViewSelection} />
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
+      {shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />}
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
@@ -1621,7 +1626,9 @@ function QueuePanel({
             </div>
           ))}
           {steerNotice && (
-            <div className="pb-1 text-[11px] text-warn">
+            // pl-[19px] = 行首槽（GripVertical 13px）+ gap-1.5（6px）：提示条左缘与队列行
+            // 正文/标题正文同列（12px 容器内边距 + 19px），不再顶到图标列而显得向左探出。
+            <div className="pl-[19px] pb-1 text-[11px] text-warn">
               {t(
                 steerNotice.kind === 'moved'
                   ? 'queueSteerMoved'
@@ -1690,6 +1697,8 @@ export function EngineBadge({
   const beginEngineSwitch = useChatStore((s) => s.beginEngineSwitch);
   const openAgySwitch = useChatStore((s) => s.openAgySwitch);
   const availability = useChatStore((s) => s.engineAvailability);
+  // dsh 模式清单：dsh 项展开为「模式子项」时的数据源（其余引擎不读）。
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
   const workspaces = useChatStore((s) => s.settings?.workspaces);
   const engineOrder = useEngineOrder();
   const engineSwitch = useChatStore((s) => s.engineSwitch);
@@ -1741,6 +1750,40 @@ export function EngineBadge({
           {others.map((other) => {
             // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
             const unavailable = availability ? !availability[other] : false;
+            // dsh 是唯一有「模式」的引擎：切过去时必须一并定下 agent preset
+            //（引擎侧会话跑过首回合即锁死，事后改不了）。故它展开为模式子项，
+            // 每个子项 = 一次「切到 dsh + 该模式」的切换。
+            const dshPresets = other === 'dsh' ? (dshCatalog?.presets ?? []) : [];
+            if (other === 'dsh' && dshPresets.length) {
+              return (
+                <div key={other}>
+                  <div className="px-3 pb-1 pt-1.5 text-[10.5px] font-semibold uppercase tracking-wider text-ink-faint">
+                    {ENGINE_LABELS.dsh}
+                  </div>
+                  {dshPresets.map((p) => (
+                    <DropdownItem
+                      key={`dsh:${p.id}`}
+                      active={false}
+                      onClick={() => {
+                        if (unavailable) return;
+                        setOpen(false);
+                        onSwitchEngine();
+                        void beginEngineSwitch(sessionId, 'dsh', { agentPreset: p.id });
+                      }}
+                    >
+                      <Tip content={unavailable ? t('engineNotDetectedTitle') : t('agentPresetLocked')} disabled={!unavailable}>
+                        <span
+                          className={`flex items-center gap-2 pl-4 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
+                        >
+                          <EngineIcon engine="dsh" size={13} />
+                          {p.label ?? p.id}
+                        </span>
+                      </Tip>
+                    </DropdownItem>
+                  ))}
+                </div>
+              );
+            }
             return (
               <DropdownItem
                 key={other}
@@ -2321,12 +2364,9 @@ export function ModelPicker({
             </span>
           </>
         )}
-        {(subagentEntryVisible || kimiUnifiedVisible) && subagentSpecificCount > 0 && (
-          <span className="flex shrink-0 items-center gap-0.5 rounded bg-bg-hover px-1 py-0.2 text-[10px] font-medium text-accent">
-            <Users size={10} />
-            <span>{subagentSpecificCount}</span>
-          </span>
-        )}
+        {/* 子代理已指定数量角标（👥N）**不再**挂在触发胶囊上：它属于「算力仪表盘」的
+            内部信息，常驻输入框底栏只是噪音（用户决策 2026-09-23）。数量仍在下拉
+            仪表盘的「子代理模型」行里如实呈现（N/M），入口本身也照旧保留。 */}
       </button>
 
       {menuOpen && (

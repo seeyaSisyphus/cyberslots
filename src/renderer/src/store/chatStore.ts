@@ -12,7 +12,7 @@ import { useRaceStore } from './raceStore';
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
 import { translate } from '../i18n';
 
-import { AUTOMATED_PROMPT_BLOCKED, DEFAULT_ENGINE_SWITCH_RECENT_TURNS, PLAN_MODE_SUPPORT } from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, PLAN_MODE_SUPPORT } from '@shared/types';
 import { cleanGoalObjective } from '@shared/goal';
 import type {
   AnnotationSelection,
@@ -43,6 +43,7 @@ import type {
   PromptOrigin,
   QueuedMessage,
   SessionMeta,
+  ShadowRefusal,
   SlashCommandInfo,
   SubagentApplyStatus,
   SubagentRole,
@@ -61,6 +62,7 @@ import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { isRaceActive, type RaceRole } from '@shared/race';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
+import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
 import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
@@ -100,6 +102,9 @@ export const DEFAULT_FILTER: SidebarFilter = { sort: 'updated', status: 'all', u
 // 排队消息类型已上移到 @shared/types（preload/main IPC 共用），此处 re-export 保持旧 import 兼容。
 export type { QueuedMessage };
 
+/** 侧栏搜索面板开关的来源（只用于日志归因，绝不参与业务判断）。 */
+export type SearchPanelCause = 'hotkey' | 'sidebar-button' | 'navigate' | 'reveal' | 'dialog';
+
 export interface SessionUiState {
   messages: UnifiedMessage[];
   usage?: { used: number; size: number; costUsd?: number };
@@ -116,6 +121,11 @@ export interface SessionUiState {
    *  即「后台运行中」派生态，组件按需读取。易失运行态，不落盘
    * （引擎重启发 change:'reset' 自愈，会话删除随 ui 条目清理）。 */
   bgPending?: { alive: number; pending: number };
+  /** 本会话所属工作区的影子 git 判拒（session.shadowRefusal 事件；切会话/
+   *  重连后经 sessionShadowRefusal 补拉）。**工作区级能力状态**，不是对话
+   *  事件：输入框上方行条据此表达「本工作区改动无法回退」，绝不落成消息。
+   *  易失运行态，不落盘（进程重启后首次快照探测重新学习）。 */
+  shadowRefusal?: ShadowRefusal;
   /** Timestamp of the latest engine event — drives the heartbeat indicator. */
   /** 子代理配置下发状态：pendingKey 存在 = 有改动待回合边界重启生效。 */
   subagents?: { pendingKey?: string; appliedKey?: string; degraded?: boolean; conflictEnv?: string; conflictActive?: boolean };
@@ -165,7 +175,10 @@ interface ChatState {
   /** 切引擎预检判为「全量装不下」（tier==='over'）时的待决策项（非空即显示
    *  决策框）。此刻**尚未创建任何会话**：用户选「仅带最近 N 轮」才真正 fork，
    *  取消则原会话分毫未动（拒绝发生在副作用之前）。 */
-  engineSwitchOver: { sessionId: string; engine: EngineId; plan: EngineSwitchPlan } | null;
+  /** 预检超窗决策框的待定态。`opts` 必须一起存：用户可能在框里选「正文全留」
+   *  /「最近 N 轮」，而 preset（dsh 模式）与 modelId/effort 一样要活到 fork
+   *  —— 只存 sessionId/engine 会让这条路径静默丢掉用户选的模式。 */
+  engineSwitchOver: { sessionId: string; engine: EngineId; plan: EngineSwitchPlan; opts?: EngineSwitchOptions } | null;
   settings: AppSettings | null;
   settingsOpen: boolean;
   /** 新用户首启欢迎层 / 「关于」页重放 / 全引擎未装横幅 共用开关。
@@ -287,6 +300,10 @@ interface ChatState {
   workspaceViews: Record<string, WorkspacePanelView | undefined>;
   /** 会话 → 路径 → 文件预览视图快照（模式 / 未保存草稿；纯内存；切会话保留）。 */
   filePreviewViews: Record<string, Record<string, FilePreviewViewState | undefined> | undefined>;
+  /** 会话 → 待消费的工作区文件变更事件（FileTree 删除/改名/移动后入队，
+   *  WorkspacePanel 消费即清）。dock 未挂载时先攒着，挂载后一次性落地——
+   *  与 pendingFilePreview 同款「信号等挂载」语义。 */
+  fsEvents: Record<string, FsPathEvent[] | undefined>;
   /** 主会话 → 右侧 sidechat 分支会话 id 列表（支持多个分支 tab）。 */
   sidechats: Record<string, string[] | undefined>;
   /** 主会话 → 右侧内嵌终端 tab 列表（多实例，cwd 可选不同工作区根目录）。 */
@@ -299,6 +316,8 @@ interface ChatState {
   planDismissed: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的变更栏签名（清单内容快照）；清单真正更新后自动恢复显示。localStorage 持久。 */
   dismissedChanges: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的影子 git 判拒行条签名（判拒快照）；判拒真变化后自动恢复显示。localStorage 持久。 */
+  dismissedShadowRefusal: Record<string, string | undefined>;
   /** 会话 → 变更清单手动刷新 nonce（接受/回退后 +1）；useChangedFiles 内部订阅，全实例同步重取。 */
   changesRefreshTick: Record<string, number>;
   /** 会话 → diff 行批注（评审意见 + 是否已发回 agent）。localStorage 持久。 */
@@ -314,8 +333,17 @@ interface ChatState {
   /** 全局搜索命中后的高亮标记：sessionId + messageId + 搜索关键词。
    *  ChatView 据此滚动到目标消息并高亮匹配文本；消费后清空。 */
   searchHighlight: { sessionId: string; messageId?: string; query: string; nonce: number } | null;
-  /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。 */
+  /** 侧栏搜索面板开关（Ctrl+F 快捷键驱动）。
+   *
+   *  【单一写入者契约】任何 UI 入口都不得直接 setState({ sidebarSearchOpen }) ——
+   *  必须走 setSearchPanelOpen(open, cause)。历史踩坑（2026-09-25 实测）：Ctrl+F 的
+   *  keydown 缺 e.repeat 守卫、DialogFrame 关闭时把焦点归还给侧栏搜索按钮（该按钮
+   *  语义是取反，Enter/Space 即原生激活）、以及离场动画期间 ColumnOverlay 的 portal
+   *  宿主从「会话列」切到 null 导致子树重建重播动画 —— 三者都会表现为「刚关掉的
+   *  搜索框自己又弹出来」，且因无埋点而无法归因。 */
   sidebarSearchOpen: boolean;
+  /** 侧栏搜索面板显式开关（唯一写入者）：cause 只用于日志归因，不参与业务判断。 */
+  setSearchPanelOpen: (open: boolean, cause: SearchPanelCause) => void;
   /** 外部传入的目标项目（如系统右键「通过 CyberSlots 打开」），进入 NewSessionView 预选聚焦态。 */
   externalProjectTarget: { cwd: string; name: string } | null;
   setExternalProjectTarget: (target: { cwd: string; name: string } | null) => void;
@@ -422,6 +450,10 @@ interface ChatState {
   webDownloadDrawerRequests: Record<string, number | undefined>;
   /** 消费并清除某会话的弹出窗下载抽屉请求。 */
   consumeWebDownloadDrawerRequest(sessionId: string): void;
+  /** 弹出窗「反馈报错」的待处理请求（复核层只住主窗面板，需先补说明/贴图再发送）。 */
+  webErrorReportRequests: Record<string, number | undefined>;
+  /** 消费并清除某会话的弹出窗报错复核请求。 */
+  consumeWebErrorReportRequest(sessionId: string): void;
   /** 内置浏览器：会话 → 下载清单（**主进程 SSOT 的渲染层镜像**；
    *  增量经 onWebDownloadEvent 合并，打开抽屉/面板重挂经 webDownloadSnapshot 拉齐）。 */
   webDownloads: Record<string, WebDownloadItem[] | undefined>;
@@ -440,8 +472,9 @@ interface ChatState {
   sendWebAnnotations(sessionId: string): Promise<void>;
   /** 外部窗口截图批注（来源 2 无 CDP 降级形态）：过脱敏闸 → 组模板 → 走现有发送管线（不进验收闭环）。返回 false = 闸上取消。 */
   sendExternalAnnotation(sessionId: string, payload: WebExternalAnnotationPayload): Promise<boolean>;
-  /** 一键反馈报错：取 console/网络错误快照 → 组模板 → 走现有发送管线（无错误时不动）。 */
-  sendWebErrorReport(sessionId: string): Promise<void>;
+  /** 一键反馈报错：取 console/网络错误快照 → 组模板 → 走现有发送管线（无错误时不动）。
+   *  note/attachments 来自复核层；脱敏闸取消返回 false 以便保留用户草稿。 */
+  sendWebErrorReport(sessionId: string, opts?: { note?: string; attachments?: string[] }): Promise<boolean>;
   /** 批注提交事件入口（send = 立即发送；collect = 入清单）。 */
   onWebAnnotationEvent(evt: WebAnnotationEvent): void;
   init(): Promise<void>;
@@ -501,6 +534,8 @@ interface ChatState {
   dismissPlan(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的变更栏（记录当前清单签名；清单内容变化后自动恢复显示）。 */
   dismissChanges(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的影子 git 判拒行条（记录判拒签名；判拒真变化后自动恢复显示）。 */
+  dismissShadowRefusal(sessionId: string, signature: string): void;
   /** 触发该会话变更清单重取（接受/回退后调用；所有 useChangedFiles 实例同步刷新）。 */
   refreshSessionChanges(sessionId: string): void;
   /** 在变更 diff 的某行添加批注（line=0 表示文件级）。 */
@@ -515,13 +550,22 @@ interface ChatState {
   requestFilePreview(sessionId: string, rawPath: string, line?: number): Promise<SessionFileResolution>;
   /** 编辑工具卡点击 → 右侧 changes tab 打开该文件 diff（仅 work 会话；相对路径按 cwd 拼绝对）。 */
   requestChangePreview(sessionId: string, rawPath: string): void;
+  /** 登记一次工作区文件变更（FileTree 删除/改名/移动成功后调用）。
+   *  WorkspacePanel 消费：命中已打开文件时关预览 / 迁移路径 / 触发失效探针。 */
+  pushFsEvent(sessionId: string, ev: Omit<FsPathEvent, 'nonce'>): void;
+  /** 取走并清空该会话待消费的文件变更事件（消费即清，避免重复处理）。 */
+  consumeFsEvents(sessionId: string): FsPathEvent[];
+  /** 把某路径（dir=true 时含其整个子树）的预览快照键迁移到新路径——
+   *  重命名/移动已打开文件时保住未保存草稿，而不是误判成「文件已删除」。 */
+  moveFilePreviewView(sessionId: string, oldPath: string, newPath: string, dir: boolean): void;
   forkToEngine(id: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<void>;
   /** 切引擎统一入口：先纯测量预检，再决定直接切 / 弹决策框。UI 只应调这个。 */
   beginEngineSwitch(id: string, engine: SessionMeta['engine'], opts?: EngineSwitchOptions): Promise<void>;
   /** 关闭「历史超出目标窗口」决策框（用户取消：不 fork、不建会话）。 */
   closeEngineSwitchOver(): void;
-  /** 决策框选「仅带最近 N 轮」：有损交接（用户显式选定）并清决策态。 */
-  confirmEngineSwitchRecent(): Promise<void>;
+  /** 决策框选「正文全留」：正文/工具标题全带、工具输出按目标窗口从新往旧回填
+   *（切点由主进程按预检同一个函数算）。用户显式选定，同样清决策态。 */
+  confirmEngineSwitchKeepProse(): Promise<void>;
   compactSession(): Promise<void>;
   /** Antigravity 切号弹窗目标会话 id（null = 关闭）。低额/无额时自动置位。 */
   agySwitchFor: string | null;
@@ -719,6 +763,23 @@ export interface FilePreviewViewState {
   full?: boolean;
 }
 
+/** 工作区文件系统变更事件（FileTree 应用内操作 → WorkspacePanel 消费）。
+ *  「已打开的文件被删/被改名」必须由操作方显式告知视图层——预览面板唯一的
+ *  刷新驱动（reloadKey = 工具调用数|会话状态|变更 nonce）与右键删改无关，
+ *  不告知就会一直显示已消失文件的幽灵内容。 */
+export interface FsPathEvent {
+  /** 单调递增，供消费方去重与触发探针。 */
+  nonce: number;
+  /** deleted = 目标已消失；moved = 目标被改名/移动（newPath 为新绝对路径）。 */
+  kind: 'deleted' | 'moved';
+  /** 被操作对象（改名/移动时是旧路径）。 */
+  path: string;
+  /** kind='moved' 时的新绝对路径。 */
+  newPath?: string;
+  /** 被操作对象是否为目录（决定是否需要按路径前缀做子树 rebase）。 */
+  dir: boolean;
+}
+
 /** 输入框草稿中的附件（图片缩略图预览为 object URL，同页面切会话时仍有效）。 */
 export interface DraftAttachment {
   path: string;
@@ -753,55 +814,23 @@ function seedMetaMode(ui: SessionUiState | undefined, meta: SessionMeta | undefi
 /** 手动关闭待办条的 localStorage 键（按会话 id 键控，重启保留）。 */
 const PLAN_DISMISS_KEY = 'cs.planDismissed';
 
-/** 签名随 shared/planVisibility 的 planSignature 直接读写：历史遗留的旧格式
- *  （"planId|status:content…" / 纯内容快照）不会再匹配新签名，最多触发
- *  一次性行条重现，无需读时清洗。 */
-function readPlanDismissed(): Record<string, string | undefined> {
-  try {
-    const raw = localStorage.getItem(PLAN_DISMISS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return {};
-    const out: Record<string, string | undefined> = {};
-    for (const [k, val] of Object.entries(parsed)) {
-      if (typeof val === 'string') out[k] = val;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
-
-function persistPlanDismissed(value: Record<string, string | undefined>): void {
-  try {
-    localStorage.setItem(PLAN_DISMISS_KEY, JSON.stringify(value));
-  } catch {
-    // 存储不可用时静默降级 — 仅本次运行内生效。
-  }
-}
-
-/** 手动关闭变更栏的 localStorage 键（按会话 id 键控，重启保留）。 */
+/** 手动关闭行条的 localStorage 键（按会话 id 键控，重启保留）。 */
 const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
+const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
 
-function readChangesDismissed(): Record<string, string | undefined> {
+/** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
+ *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。 */
+function readDismissMap(key: string): Record<string, string | undefined> {
   try {
-    const raw = localStorage.getItem(CHANGES_DISMISS_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return {};
-    const out: Record<string, string | undefined> = {};
-    for (const [k, val] of Object.entries(parsed)) {
-      if (typeof val === 'string') out[k] = val;
-    }
-    return out;
+    return parseDismissedSignatures(localStorage.getItem(key));
   } catch {
     return {};
   }
 }
 
-function persistChangesDismissed(value: Record<string, string | undefined>): void {
+function persistDismissMap(key: string, value: Record<string, string | undefined>): void {
   try {
-    localStorage.setItem(CHANGES_DISMISS_KEY, JSON.stringify(value));
+    localStorage.setItem(key, serializeDismissedSignatures(value));
   } catch {
     // 存储不可用时静默降级 — 仅本次运行内生效。
   }
@@ -851,6 +880,42 @@ function persistDiffComments(value: Record<string, DiffComment[]>): void {
 }
 
 let unsubscribe: (() => void) | undefined;
+/** fsEvents 的 nonce 发号器（模块级自增；消费方据此判「是否有新事件」）。 */
+let fsEventNonce = 0;
+/** 路径归一：去掉尾部斜杠、反斜杠折成正斜杠（Windows 分隔符混用；大小写另由
+ *  调用方决定是否折叠）。store 与 WorkspacePanel 共用，避免判据两处各写一遍。 */
+export function normPath(p: string): string {
+  return p.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+}
+
+/** 路径等价口径（Windows 不区分大小写、分隔符混用）。 */
+export function pathKeyEq(a: string, b: string): boolean {
+  return normPath(a).toLowerCase() === normPath(b).toLowerCase();
+}
+
+/** p 是否等于 dir 或位于 dir 之下（前端路径前缀判定，不解析 `..`）。 */
+export function isSameOrUnder(p: string, dir: string): boolean {
+  const k = normPath(p).toLowerCase();
+  const d = normPath(dir).toLowerCase();
+  return k === d || k.startsWith(`${d}/`);
+}
+
+/** 把 p 从 oldDir 之下重定位到 newDir 之下；不命中返回 null。
+ *  - 比较一律走小写（Windows 路径不区分大小写），但**切片用原串**，返回的新路径
+ *    保留磁盘上的真实大小写；
+ *  - `dir=false` 只在 p 与 oldDir 等价时重定位（单文件改名）；
+ *  - 结果的分隔符跟随 newDir —— 直接拼 `newDir + 剩余段` 会把
+ *    `C:\Work\Lib` 与 `/a.ts` 拼成混用分隔符，后续字符串比较/落盘路径都不干净。 */
+export function rebasePath(p: string, oldDir: string, newDir: string, dir: boolean): string | null {
+  const k = normPath(p);
+  const old = normPath(oldDir);
+  const kl = k.toLowerCase();
+  const ol = old.toLowerCase();
+  if (kl === ol) return newDir;
+  if (!dir || !kl.startsWith(`${ol}/`)) return null;
+  const sep = newDir.includes('\\') ? '\\' : '/';
+  return `${newDir}${sep}${k.slice(old.length + 1).split('/').join(sep)}`;
+}
 // worktreePending 汇总表拉取的在途/尾随标记（refreshWorktreePending 去重用，
 // 模块级单例即可——store 本身单例，测试间由 finally 复位不留脏态）。
 let worktreePendingInflight = false;
@@ -969,8 +1034,57 @@ const WARM_UP_DELAY = 400;
 const MAX_RESIDENT_HISTORIES = 8;
 /** 会话历史最近一次被使用/更新的时间（用于 LRU；不入 store，避免额外渲染）。 */
 const historyTouchedAt = new Map<string, number>();
+/**
+ * 水合合并：主进程消息库是唯一权威，视图只是同一份折叠的展示侧。
+ *
+ * 规则（对应两类真实事故形态）：
+ *  - 库中存在的 id：一律采用**库的副本** —— 视图可能持更旧的半截流式副本
+ *    （引擎事件早于磁盘读取返回），不能反过来覆盖库；直接拼接还会把视图里
+ *    位置更靠前的陈旧副本扰动全局次序。
+ *  - 库中不存在的视图消息：`turnId === -1` 是渲染层本地构造的消息（发送在途的
+ *    乐观气泡、goal 气泡、本地错误卡），尚未/永不落库，必须保留；其余（已盖了
+ *    真实回合号、库里却没有）是主进程已截断/已删除的陈旧幽灵，必须丢弃。
+ *    2026-09-23 实测：手机端回退后桌面视图仍留幽灵提问，用户点它回退即报
+ *    「未找到该提问」（主进程 `undoToMessage` 按 id 找不到）。
+ *  - 顺序 = 库顺序 + 保留的本地消息（乐观气泡只可能追加在尾部）。
+ * dropped = 被丢弃的「库中已无」条数：>0 说明视图落后于库，但也可能是「刚
+ * 落库、本次快照尚未包含」的在途消息（视图消息必来自库折叠的 ops，所以库中
+ * 没有只可能是这两种），调用方据此补一次读取收口（见 hydrateSession）。
+ */
+export function mergeHydratedMessages(
+  persisted: UnifiedMessage[],
+  live: UnifiedMessage[],
+): { messages: UnifiedMessage[]; dropped: number } {
+  const persistedIds = new Set(persisted.map((m) => m.id));
+  const keptLive = live.filter((m) => m.turnId === -1 && !persistedIds.has(m.id));
+  const dropped = live.length - keptLive.length - live.filter((m) => persistedIds.has(m.id)).length;
+  // 库空且视图全是本地消息时原样返回入参（新建会话首次水合，避免无谓重渲染）。
+  if (persisted.length === 0 && keptLive.length === live.length) return { messages: live, dropped: 0 };
+  return { messages: [...persisted, ...keptLive], dropped };
+}
+
+/** 跨端回退截断通知的视图应用（导出供测试直喂，与 applyEnvelope 同口径）。
+ *
+ *  视图无该会话：不凭空建条目（会话已删/从未打开）。
+ *  **未水合的视图并非没有消息**：引擎事件经 mutateUi 照常进 ui.messages，只是
+ *  还没拉过磁盘历史。旧实现在这里按 hydrated 直接 return，截断就永远落不到这
+ *  份视图上 —— 另一端（手机）回退后，本端那条幽灵提问气泡一直留着，用户点它
+ *  回退即得「未找到该提问」（2026-09-23 实测）。
+ *  锚点不在视图（已截断 / 本端本地回退已自行截断）：幂等跳过。 */
+export function applySessionMessagesTruncated(
+  set: SetFn,
+  get: GetFn,
+  payload: { sessionId: string; messageId: string },
+): void {
+  const ui = get().ui[payload.sessionId];
+  if (!ui) return;
+  const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === payload.messageId);
+  if (idx < 0) return;
+  mutateUi(set, payload.sessionId, (u) => ({ ...u, messages: u.messages.slice(0, idx) }));
+}
+
 /** 有组件正在消费该会话消息的 pin 集合。MissionControl 卡片水合后必须
- *   pin 到卸载 —— 否则 evict 把 hydrated 清回 false 后，卡片 effect 会
+ *  pin 到卸载 —— 否则 evict 把 hydrated 清回 false 后，卡片 effect 会
  *  再次 hydrate，形成抖动循环（此前进入总控台 OOM 的根因）。 */
 const pinnedHistories = new Set<string>();
 
@@ -1260,12 +1374,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
   rightPanels: {},
   workspaceViews: {},
   filePreviewViews: {},
+  fsEvents: {},
   sidechats: {},
   terminals: {},
   planPreview: {},
   snoozedDecisions: {},
-  planDismissed: readPlanDismissed(),
-  dismissedChanges: readChangesDismissed(),
+  planDismissed: readDismissMap(PLAN_DISMISS_KEY),
+  dismissedChanges: readDismissMap(CHANGES_DISMISS_KEY),
+  dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
   changesRefreshTick: {},
   diffComments: readDiffComments(),
   pendingFilePreview: {},
@@ -1299,6 +1415,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   webShortcut: null,
   webDebugDrawerRequests: {},
   webDownloadDrawerRequests: {},
+  webErrorReportRequests: {},
   webDownloads: {},
 
   /** 懒加载 opencode 模型目录（in-flight 去重；失败结果也缓存，避免风暴重试）。 */
@@ -1349,13 +1466,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *  后续调用重试自愈，否则本窗口内目录永久为空（设置页下拉只剩「跟随默认」）。 */
   async loadDshCatalog(force) {
     const cur = get().dshCatalog;
-    if (!force && ((cur != null && !cur.error && cur.models.length > 0) || get().dshCatalogLoading)) return;
+    // 就绪判据必须**同时**覆盖 models 与 presets：presets 是本轮新增字段，
+    // 只看 models.length 会让「改动前已缓存过目录」的进程永不重拉 → 模式下拉恒空。
+    const ready = cur != null && !cur.error && cur.models.length > 0 && cur.presets.length > 0;
+    if (!force && (ready || get().dshCatalogLoading)) return;
     set({ dshCatalogLoading: true });
     try {
       const catalog = await window.cyberslots.dshCatalogGet(force);
       set({ dshCatalog: catalog });
     } catch (err) {
-      set({ dshCatalog: { models: [], error: err instanceof Error ? err.message : String(err) } });
+      // dsh 宿主拉取失败（最常见成因：源码树形态未构建 —— dsh web 子进程启动即退出）。
+      // **仍给静态兜底清单**：主进程侧 DshCatalog.ts 已有同一份兜底，但只覆盖
+      // 「server 还没起」分支；此处若不补，UI 会连模式胶囊都不渲染，用户只看到
+      // 「某个控件莫名其妙不见了」这种无从排查的症状。
+      const message = err instanceof Error ? err.message : String(err);
+      set({
+        dshCatalog: {
+          models: [],
+          presets: [
+            { id: 'standard', label: 'Standard' },
+            { id: 'minimal', label: 'Minimal' },
+          ],
+          error: message,
+        },
+      });
     } finally {
       set({ dshCatalogLoading: false });
     }
@@ -1550,14 +1684,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 磁盘由主进程权威库承载（回退即主进程截断），渲染层只同步视图、不再落盘；
     // 桌面本地回退已自行截断，这里按 messageId 找不到即幂等跳过。
     truncatedUnsubscribe?.();
-    truncatedUnsubscribe = window.cyberslots.onSessionMessagesTruncated(({ sessionId, messageId }) => {
-      const ui = get().ui[sessionId];
-      // 未水合：内存没有完整历史，无需动作。
-      if (!ui?.hydrated) return;
-      const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === messageId);
-      if (idx < 0) return;
-      mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.slice(0, idx) }));
-    });
+    truncatedUnsubscribe = window.cyberslots.onSessionMessagesTruncated((payload) =>
+      applySessionMessagesTruncated(set, get, payload),
+    );
     // 手机端标记计划「已实施」（主进程直写磁盘后推送）→ 同步内存视图。
     // 桌面本地路径（markPlanImplemented action 经 IPC 落库后同样收此回声）幂等兼容。
     planImplementedUnsubscribe?.();
@@ -1626,10 +1755,27 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
     webShortcutUnsubscribe?.();
     webShortcutUnsubscribe = window.cyberslots.onWebShortcut((e) => {
-      // 「发送报错给 Agent」在 store 层直接执行：弹出浏览器时右侧面板已自动收起，
-      // WebBrowserPanel 不挂载，不能等组件本地 effect 消费 webShortcut。
+      // 「发送报错给 Agent」：与调试/下载同款分工——复核层只住主窗「网页」面板，
+      // 弹出态面板可能未挂载，故登记请求并展开面板，由面板消费后弹出复核层。
       if (e.key === 'weberrorreport') {
-        void get().sendWebErrorReport(e.sessionId).catch(() => undefined);
+        if (get().activeSessionId !== e.sessionId) {
+          get().closeNavigationOverlays();
+          get().selectSession(e.sessionId, { restoreRace: false });
+        }
+        set((s) => ({
+          webErrorReportRequests: {
+            ...s.webErrorReportRequests,
+            [e.sessionId]: (s.webErrorReportRequests[e.sessionId] ?? 0) + 1,
+          },
+          rightPanels: {
+            ...s.rightPanels,
+            [e.sessionId]: {
+              ...(s.rightPanels[e.sessionId] ?? { open: false, activeTab: 'files' as const }),
+              open: true,
+              activeTab: 'web',
+            },
+          },
+        }));
         return;
       }
       // 「调试数据」同理：弹出态面板已收起、WebBrowserPanel 未挂载，等组件消费会落空。
@@ -1972,6 +2118,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
   hydrateSession(id, opts) {
     if (!opts?.force && get().ui[id]?.hydrated) return;
     const meta = get().sessions.find((m) => m.id === id);
+    // 影子 git 判拒补拉：事件只在状态变化时下发，切会话/重启后必须主动取一次
+    // 才能保证行条正确（判拒是工作区级能力状态，与消息历史无关，故独立于
+    // sessionMessagesGet 的成功与否）。
+    void window.cyberslots.sessionShadowRefusal(id).then((refusal) => {
+      if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
+      mutateUi(set, id, (ui) => ({ ...ui, shadowRefusal: refusal ?? undefined }));
+    });
     void window.cyberslots.sessionMessagesGet(id).then((persisted) => {
       // 水合是**纯读视图合并**：一律原样采用主进程消息库送来的状态，绝不在此改判
       // 终态。曾经这里把「非 running 会话」的进行态工具卡归一为 canceled —— 判据
@@ -1987,8 +2140,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 旧会话迁移：sessions.json 尚无 effort 字段时，用最后一条回合盖章回填
       // 已选档并落盘（此前 per-session effort 只存在内存，重启即丢）。仅限
       // 非分支主会话 —— 分支继承的历史 stamp 属于父会话/旧引擎，不算分支自己选的。
+      // 赛马角色会话虽自 2026-09-25 起带 parentId（宿主家族挂接），但它不是
+      // fork 分支：历史全由赛马提示词自产，stamp 就是它自己选的档，应当回填。
       const liveMeta = get().sessions.find((m) => m.id === id);
-      if (liveMeta && !liveMeta.effort && !get().efforts[id] && !liveMeta.parentId) {
+      if (liveMeta && !liveMeta.effort && !get().efforts[id] && (!liveMeta.parentId || !!liveMeta.raceId)) {
         for (let i = persisted.length - 1; i >= 0; i--) {
           const stampEffort = (persisted[i] as { effort?: string }).effort;
           if (stampEffort) {
@@ -1999,26 +2154,41 @@ export const useChatStore = create<ChatState>((set, get) => ({
       }
       // 水合前已到达的实时消息（引擎事件早于磁盘读取返回）需要合并；
       // 持久化由主进程 messageStore 承载，水合是纯读视图合并、不写盘。
-      const live = get().ui[id]?.messages ?? [];
-      set((s) => {
-        // 合并而非二选一 — 曾经「流非空就丢弃持久化历史」，与早于水合
-        // 到达的引擎事件（恢复降级报错等）竞态，导致历史被截断并回写覆盖。
-        const liveIds = new Set(live.map((m) => m.id));
-        return {
+      // 合并口径见 mergeHydratedMessages：库是权威，视图里的陈旧幽灵段丢弃，
+      // 未确认的本地乐观消息（turnId -1）保留 —— 旧实现简单拼接，会把主进程
+      // 早已截断/删除的消息拼回尾部（手机端回退后桌面仍显示幽灵提问的直接成因）。
+      const commit = (list: UnifiedMessage[]): number => {
+        const live = get().ui[id]?.messages ?? [];
+        const { messages: merged, dropped } = mergeHydratedMessages(list, live);
+        set((s) => ({
           ui: {
             ...s.ui,
             [id]: {
               ...seedMetaMode(s.ui[id], meta),
-              messages: [...messages.filter((m) => !liveIds.has(m.id)), ...live],
+              messages: merged,
               hydrated: true,
             },
           },
           efforts: seedEffortsFromMetas(s.efforts, s.sessions),
-        };
-      });
+        }));
+        return dropped;
+      };
+      const dropped = commit(messages);
       touchHistory(id);
       // 若本次水合把常驻历史推到上限以上，立即按 LRU 卸下闲置会话。
       evictSessionHistories(set, get);
+      // 丢弃过「库中已无」的消息：两种可能 —— 本端视图确实陈旧（幽灵，重读无用），
+      // 或该消息在本次读取期间刚折叠落库（视图已收到 ops、快照还没它，重读即可
+      // 找回）。补一次读取收口；只补一次，不递归（避免陈旧视图反复重读）。
+      if (dropped > 0) {
+        void window.cyberslots
+          .sessionMessagesGet(id)
+          .then((again) => {
+            if (!get().sessions.some((m) => m.id === id)) return; // 会话已删：丢弃迟到结果
+            commit(again);
+          })
+          .catch(() => undefined);
+      }
     });
   },
 
@@ -2134,13 +2304,23 @@ export const useChatStore = create<ChatState>((set, get) => ({
   setExternalProjectTarget(target) {
     set({ externalProjectTarget: target });
   },
+  setSearchPanelOpen(open, cause) {
+    const prev = get().sidebarSearchOpen;
+    // 幂等：同值写入不触发渲染、不重复记日志（键盘 auto-repeat 会高频打这里）。
+    if (prev === open) return;
+    // 归因埋点（本函数是 sidebarSearchOpen 的唯一写入者）：「刚关掉的搜索框自己又
+    // 弹出来」类反馈此前无任何日志可查，只能靠读代码猜。
+    rlog.info('ui.search', 'search panel toggled', { open, cause });
+    set({ sidebarSearchOpen: open });
+  },
   closeNavigationOverlays() {
+    // 搜索面板也走单一写入者（带 navigate 归因）；其余覆盖层仍是纯布尔位。
+    get().setSearchPanelOpen(false, 'navigate');
     set({
       settingsOpen: false,
       usageOpen: false,
       archivedOpen: false,
       cronOpen: false,
-      sidebarSearchOpen: false,
       // 定时任务面板的会话作用域子状态与面板自身 close 同口径全清 ——
       // 只关面板不清过滤/草稿，下次打开会带着上一个会话的残留（见 ScheduledView.close）。
       cronAttachSessionId: null,
@@ -2219,6 +2399,45 @@ export const useChatStore = create<ChatState>((set, get) => ({
     });
   },
 
+  pushFsEvent(sessionId, ev) {
+    set((s) => ({
+      fsEvents: { ...s.fsEvents, [sessionId]: [...(s.fsEvents[sessionId] ?? []), { ...ev, nonce: ++fsEventNonce }] },
+    }));
+  },
+
+  consumeFsEvents(sessionId) {
+    const pending = get().fsEvents[sessionId];
+    if (!pending?.length) return [];
+    set((s) => ({ fsEvents: { ...s.fsEvents, [sessionId]: undefined } }));
+    return pending;
+  },
+
+  moveFilePreviewView(sessionId, oldPath, newPath, dir) {
+    set((s) => {
+      const byPath = s.filePreviewViews[sessionId];
+      if (!byPath) return {};
+      const next: Record<string, FilePreviewViewState | undefined> = {};
+      let changed = false;
+      const hasDraft = (v: FilePreviewViewState | undefined): boolean =>
+        v?.draft !== undefined && v.draft !== v.baseline;
+      for (const [key, view] of Object.entries(byPath)) {
+        const moved = rebasePath(key, oldPath, newPath, dir);
+        if (moved === null) {
+          next[key] = view;
+          continue;
+        }
+        changed = true;
+        // 目标键已有快照（罕见：该路径曾被打开过且遗留快照）时**不得静默丢草稿**：
+        // 未保存改动优先保留；两边都是草稿则认被迁移者（用户刚操作的那一份）。
+        const existing = next[moved];
+        if (existing !== undefined && hasDraft(existing) && !hasDraft(view)) continue;
+        next[moved] = view;
+      }
+      if (!changed) return {};
+      return { filePreviewViews: { ...s.filePreviewViews, [sessionId]: next } };
+    });
+  },
+
   setPlanPreview(sessionId, messageId) {
     set((s) => ({ planPreview: { ...s.planPreview, [sessionId]: messageId } }));
   },
@@ -2246,6 +2465,15 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const webDownloadDrawerRequests = { ...s.webDownloadDrawerRequests };
       delete webDownloadDrawerRequests[sessionId];
       return { webDownloadDrawerRequests };
+    });
+  },
+
+  consumeWebErrorReportRequest(sessionId) {
+    set((s) => {
+      if (s.webErrorReportRequests[sessionId] === undefined) return s;
+      const webErrorReportRequests = { ...s.webErrorReportRequests };
+      delete webErrorReportRequests[sessionId];
+      return { webErrorReportRequests };
     });
   },
 
@@ -2553,14 +2781,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     return true;
   },
 
-  async sendWebErrorReport(sessionId) {
+  async sendWebErrorReport(sessionId, opts) {
     let rep: WebErrorReport | null = null;
     try {
       rep = await window.cyberslots.webErrorReport(sessionId);
     } catch {
-      return;
+      return false;
     }
-    if (!rep || (!rep.consoleErrors.length && !rep.netErrors.length)) return;
+    if (!rep || (!rep.consoleErrors.length && !rep.netErrors.length)) return false;
     // 工程环境先过脱敏确认闸：报错串里的 key=value 形态扫一遍敏感 key。
     const ok = await gateWebSend({
       kind: 'errorReport',
@@ -2571,10 +2799,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       confirmEnabled: get().settings?.browser.envAnnotateConfirm !== false,
       hits: scanTextSensitive([...rep.consoleErrors, ...rep.netErrors]),
     });
-    if (!ok) return;
+    if (!ok) return false;
     // 验收闭环（§5.6）：报错反馈同属批注类批次（无图条目，只参与回合归因/待验收转换）。
     useWebAcceptStore.getState().recordErrorReport(sessionId, rep);
-    const text = buildWebErrorReportMessage(rep, get().settings?.language !== 'en');
+    const reportText = buildWebErrorReportMessage(rep, get().settings?.language !== 'en');
+    const note = opts?.note?.trim() ?? '';
+    const text = note ? `${note}\n\n${reportText}` : reportText;
+    const attachments = (opts?.attachments ?? []).filter((p): p is string => !!p);
     // 忙碌语义对齐普通输入框/steer：回合进行中（running/awaiting）或在途投递
     // （sending）时不裸发 —— 并发 prompt 在 claude 下会被引擎拒收且静默丢失，
     // 转排队等 turn.ended 后自动派发。starting 不拦（主进程会等启动完再投递，
@@ -2583,13 +2814,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (!meta?.archived) {
       const status = meta?.status;
       if (status === 'running' || status === 'awaiting' || get().sending[sessionId]) {
-        get().enqueueTo(sessionId, text);
-        return;
+        get().enqueueTo(sessionId, text, attachments.length ? attachments : undefined);
+        return true;
       }
     }
     void get()
-      .sendPromptTo(sessionId, text)
+      .sendPromptTo(sessionId, text, attachments.length ? attachments : undefined)
       .catch(() => undefined);
+    return true;
   },
 
   snoozeDecision(sessionId, requestId) {
@@ -2611,14 +2843,20 @@ export const useChatStore = create<ChatState>((set, get) => ({
 
   dismissPlan(sessionId, signature) {
     const next = { ...get().planDismissed, [sessionId]: signature };
-    persistPlanDismissed(next);
+    persistDismissMap(PLAN_DISMISS_KEY, next);
     set({ planDismissed: next });
   },
 
   dismissChanges(sessionId, signature) {
     const next = { ...get().dismissedChanges, [sessionId]: signature };
-    persistChangesDismissed(next);
+    persistDismissMap(CHANGES_DISMISS_KEY, next);
     set({ dismissedChanges: next });
+  },
+
+  dismissShadowRefusal(sessionId, signature) {
+    const next = { ...get().dismissedShadowRefusal, [sessionId]: signature };
+    persistDismissMap(SHADOW_DISMISS_KEY, next);
+    set({ dismissedShadowRefusal: next });
   },
 
   refreshSessionChanges(sessionId) {
@@ -2799,7 +3037,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 禁用了（EngineBadge 一直转圈）。决策框期不持锁是有意为之：它不是「在途
         // 动作」而是一个等待人输入的静止态，占锁只会把用户锁死。真正的互斥在
         // fork 真正发起时由 forkToEngine 的 engineSwitch 接管。
-        set({ engineSwitchOver: { sessionId: id, engine, plan } });
+        set({ engineSwitchOver: { sessionId: id, engine, plan, opts } });
         return;
       }
     } finally {
@@ -2819,16 +3057,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
     if (get().engineSwitchOver) set({ engineSwitchOver: null });
   },
 
-  /** 决策框选「仅带最近 N 轮」：显式有损交接（用户自己选的档位，不是我们替他
-   *  选的）→ 真正 fork 并清决策态。清态放在 fork 之前：fork 失败时公告走
-   *  announceSystem，弹窗不该继续挂着（否则用户会以为还没执行）。 */
-  async confirmEngineSwitchRecent() {
+  /** 决策框选「正文全留」：显式有损交接（用户自己选的档位，不是我们替他选的）→
+   *  真正 fork 并清决策态。清态放在 fork 之前：fork 失败时公告走 announceSystem，
+   *  弹窗不该继续挂着（否则用户会以为还没执行）。
+   *  2026-09-27：原先并列的「仅带最近 N 轮」已按用户口径删除（整轮丢弃正文）。 */
+  /** 决策框选「正文全留」（唯一有损档）：取舍由主进程按预检同一个
+   *  serializeHistoryFitted 算，渲染层不传切点（传了就是第二份口径，框里的数与
+   *  真正带的量会劈叉）。 */
+  async confirmEngineSwitchKeepProse() {
     const pending = get().engineSwitchOver;
     if (!pending) return;
     set({ engineSwitchOver: null });
-    await get().forkToEngine(pending.sessionId, pending.engine, {
-      handover: { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS },
-    });
+    await get().forkToEngine(pending.sessionId, pending.engine, { ...pending.opts, handover: { mode: 'keep-prose' } });
   },
 
   async compactSession() {
@@ -3043,6 +3283,30 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: Date.now(),
       raceResult: result,
     };
+    // **同场赛马的结果卡合并**：一场赛马可能发两次结果（先「未交付」，用户
+    // 事后人工放行再发一次「已交付（人工放行）」）。若不合并，宿主对话里会
+    // 并列两张同 raceId 的结果卡，用户分不清哪张是当前状态。就地替换已有卡
+    // 的 raceResult/text（保留原消息 id 与位置），不追加。
+    const existing = (get().ui[sessionId]?.messages ?? []).find(
+      (m) => m.kind === 'user' && m.raceResult?.raceId === result.raceId,
+    );
+    if (existing) {
+      mutateUi(set, sessionId, (ui) => ({
+        ...ui,
+        messages: ui.messages.map((m) =>
+          m.id === existing.id ? { ...m, text: engineText, raceResult: result, createdAt: Date.now() } : m,
+        ),
+      }));
+      // 落库层保持原卡（走 sessionPrompt 会再发一次引擎 prompt、重复上下文），
+      // 状态翻案由下面的公告告知引擎与用户。
+      announceSystem(
+        sessionId,
+        lang === 'zh'
+          ? `赛马成果已人工放行交付（最终方案 v${result.version}）。`
+          : `Race results delivered via manual override (final plan v${result.version}).`,
+      );
+      return;
+    }
     // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
     // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
@@ -3235,6 +3499,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       // 弹窗确认后可能已切走：这里显性化错误，不依赖确认弹窗仍挂载。
       const emsg = err instanceof Error ? err.message : String(err);
+      // 主进程库里该提问已不存在 = 本端视图持陈旧历史（另一端回退过、本端截断
+      // 通知漏收/被吞）。这是一次**视图与库分叉**的证据，不只是「回退失败」：
+      // 不收敛的话幽灵气泡会一直留着、用户反复点它反复失败。这里强制重水合对齐
+      //（水合是纯读合并，mergeHydratedMessages 会丢掉库中已无的陈旧段）。
+      if (/未找到该提问|Question message not found/i.test(emsg)) get().hydrateSession(sessionId, { force: true });
       announceSystem(
         sessionId,
         (get().settings?.language ?? 'zh') === 'zh'
@@ -3386,7 +3655,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async setPlanMode(active) {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
-    // dsh minimal preset 无 plan-mode 插件：渲染层在任何调用点都不把
+    // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：渲染层在任何调用点都不把
     // 请求 true 发往主进程（UI 按钮已禁用，这里是未来调用点的兜底）。
     const meta = get().sessions.find((m) => m.id === activeSessionId);
     const requested = meta && !PLAN_MODE_SUPPORT[meta.engine] ? false : active;
@@ -3810,6 +4079,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rightPanels: { ...s.rightPanels, [id]: undefined },
       workspaceViews: Object.fromEntries(Object.entries(s.workspaceViews).filter(([k]) => k !== id)),
       filePreviewViews: Object.fromEntries(Object.entries(s.filePreviewViews).filter(([k]) => k !== id)),
+      fsEvents: Object.fromEntries(Object.entries(s.fsEvents).filter(([k]) => k !== id)),
       goals: { ...s.goals, [id]: undefined },
       efforts: Object.fromEntries(Object.entries(s.efforts).filter(([k]) => k !== id)),
       queues: Object.fromEntries(Object.entries(s.queues).filter(([k]) => k !== id)),
@@ -3818,6 +4088,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       ui: Object.fromEntries(Object.entries(s.ui).filter(([k]) => k !== id)),
       planDismissed: { ...s.planDismissed, [id]: undefined },
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
+      dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
       changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
       diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
       sidechats: Object.fromEntries(
@@ -3826,8 +4097,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       draftAttachments: Object.fromEntries(Object.entries(s.draftAttachments).filter(([k]) => k !== id)),
       draftSegments: Object.fromEntries(Object.entries(s.draftSegments).filter(([k]) => k !== id)),
     }));
-    persistPlanDismissed(get().planDismissed);
-    persistChangesDismissed(get().dismissedChanges);
+    persistDismissMap(PLAN_DISMISS_KEY, get().planDismissed);
+    persistDismissMap(CHANGES_DISMISS_KEY, get().dismissedChanges);
+    persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
     persistDiffComments(get().diffComments);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
@@ -4585,6 +4857,13 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // 主进程会话内系统公告（MCP 注入面降级提示等）—— 消息折叠由主进程承载
       // （ops 已在函数入口应用），渲染层无其它副作用。
       return;
+    case 'session.shadowRefusal':
+      // 影子 git 判拒 = 工作区级能力状态：只喂 ui 状态（输入框上方行条），
+      // 不落消息、不入对话流。判拒是「本工作区改动无法回退」这一能力事实，
+      // 不是某个回合发生了什么 —— 旧实现写成系统消息才会「每条回答下面都跟
+      // 一段」（且每次启动重刷）。切会话/重连后由 hydrate 补拉同一状态。
+      mutateUi(set, sessionId, (ui) => ({ ...ui, shadowRefusal: event.refusal }));
+      return;
     case 'session.noteAppended':
       // 主进程直写磁盘的系统公告同步（合流提交/回源/迁移落账 note）——磁盘已是
       // 新值，只同步内存展示（按 id 去重，未水合会话日后水合按同 id 合并天然
@@ -4743,7 +5022,7 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       return;
     }
     case 'modes.update':
-      // dsh minimal preset 无 plan-mode 插件：即使未来适配器误报 true，
+      // dsh 恒无 Plan 轴（本程序未接其 plan 通道）：即使未来适配器误报 true，
       // 渲染层也按 false 收敛，避免 Plan 状态/开关复活。
       const engine = get().sessions.find((m) => m.id === sessionId)?.engine;
       const planMode = engine && !PLAN_MODE_SUPPORT[engine] ? false : event.planMode;

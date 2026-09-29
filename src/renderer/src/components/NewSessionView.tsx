@@ -66,9 +66,33 @@ export default function NewSessionView(): JSX.Element {
   const externalProjectTarget = useChatStore((s) => s.externalProjectTarget);
   const setExternalProjectTarget = useChatStore((s) => s.setExternalProjectTarget);
   const availability = useChatStore((s) => s.engineAvailability);
+  // dsh 模式清单（仅 dsh 选中时用于渲染模式下拉；其余引擎不读）。
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
   // 列表顺序跟随设置 engineOrder；默认选中排序首位引擎。
   const engineOrder = useEngineOrder();
   const [engine, setEngine] = useState<EngineId>(engineOrder[0] ?? 'codex');
+  // dsh 模式：会话级临时覆盖（'' = 跟随设置默认 → dsh 侧默认）。仅 engine==='dsh' 时呈现。
+  const [agentPreset, setAgentPreset] = useState<string>('');
+  // 未配置时的「实际会用什么」：dsh 清单的 isDefault 项（拿不到则回落通用文案）。
+  const dshDefaultPreset = dshCatalog?.presets.find((p) => p.isDefault) ?? dshCatalog?.presets[0];
+  // 清单到达且用户尚未显式选过 → 落到引擎默认项（用户要求「默认选中默认的选项」）。
+  // 用 ref 记住「用户是否手动选过」：手动选过就不再被清单回流覆盖。
+  const presetTouched = useRef(false);
+  useEffect(() => {
+    if (presetTouched.current) return;
+    if (!dshDefaultPreset) return;
+    setAgentPreset((cur) => (cur === '' ? dshDefaultPreset.id : cur));
+  }, [dshDefaultPreset]);
+  // 模式段的滑动胶囊：与引擎段同机制（测量选中项位置）。
+  useLayoutEffect(() => {
+    const el = presetRefs.current[agentPreset];
+    if (!el) {
+      setPresetPill(null);
+      return;
+    }
+    setPresetPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
+  }, [agentPreset, dshCatalog]);
   const [error, setError] = useState<string | null>(null);
   const [wsDialogOpen, setWsDialogOpen] = useState(false);
   const [folderBrowserOpen, setFolderBrowserOpen] = useState(false);
@@ -132,6 +156,9 @@ export default function NewSessionView(): JSX.Element {
   // 滑动高亮胶囊：测量选中按钮在容器内的位置，用 transform/宽度过渡实现平移而非瞬移。
   const tabRefs = useRef<Partial<Record<EngineId, HTMLButtonElement | null>>>({});
   const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+  // dsh 模式段的滑动胶囊（与引擎段同机制：测量选中项在容器内的位置）。
+  const presetRefs = useRef<Partial<Record<string, HTMLButtonElement | null>>>({});
+  const [presetPill, setPresetPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
 
   useLayoutEffect(() => {
     const el = tabRefs.current[engine];
@@ -147,6 +174,24 @@ export default function NewSessionView(): JSX.Element {
     if (first) setEngine(first);
   }, [availability, engine, engineOrder]);
 
+  // 选中 dsh 时按需拉取模式清单（本页是模式下拉的唯一入口，但目录只在
+  // 设置页/会话内/赛马面板被拉过 —— 漏这一步则新建页下拉恒空，用户「选不了模式」）。
+  // 目录已在则不再拉（loadDshCatalog 内部有 per-generation 缓存与 inflight 去重）。
+  const dshRetried = useRef(false);
+  useEffect(() => {
+    if (engine !== 'dsh') {
+      dshRetried.current = false;
+      return;
+    }
+    // 已有**成功**目录则不再拉；error 态允许**再试一次**（catch 路径会塞静态兜底，
+    // 只看 presets.length 会因兜底非空而永不重试）。用一次性标记封顶：
+    // loadDshCatalog 失败时会 set dshCatalog → 本 effect 重跑 → 不封顶就无限循环。
+    if (dshCatalog && !dshCatalog.error && dshCatalog.presets.length > 0) return;
+    if (dshRetried.current) return;
+    dshRetried.current = true;
+    void loadDshCatalog();
+  }, [engine, dshCatalog, loadDshCatalog]);
+
   const start = async (
     cwd: string,
     workspaceId?: string,
@@ -159,6 +204,9 @@ export default function NewSessionView(): JSX.Element {
         engine,
         cwd,
         workspaceId,
+        // dsh 模式（会话级临时覆盖，不写回设置）：留空则由主进程按
+        // engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
+        ...(engine === 'dsh' && agentPreset ? { agentPreset } : {}),
         ...(worktree ? { worktree: { mode: 'new' as const } } : {}),
       });
       setExternalProjectTarget(null);
@@ -221,43 +269,89 @@ export default function NewSessionView(): JSX.Element {
         <h1 className="text-lg font-semibold">{t('newSessionTitle')}</h1>
       </div>
 
-      <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
-        {/* 滑动高亮胶囊：跟随选中项平移，替代逐按钮背景的瞬移切换 */}
-        {pill && (
-          <div
-            className="pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-300 ease-out"
-            style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
-          />
-        )}
-        {engineOrder.map((id) => {
-          // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
-          const unavailable = availability ? !availability[id] : false;
-          const tipText = unavailable ? `${engineHintTooltip(t, id)}${t('engineNotDetectedSuffix')}` : engineHintTooltip(t, id);
-          return (
-            <Tip key={id} content={tipText}>
-              <button
-                ref={(el) => { tabRefs.current[id] = el; }}
-                aria-disabled={unavailable}
-                onClick={() => {
-                  if (!unavailable) setEngine(id);
-                }}
-                className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
-                  ? 'cursor-not-allowed text-ink-faint opacity-40'
-                  : engine === id
-                    ? 'font-medium text-ink'
-                    : 'text-ink-soft hover:text-ink'
+      {/* 引擎行 + dsh 模式行组成一个视觉组：模式段紧贴引擎行下方（同容器、
+          同滑动胶囊机制），不再飘到 worktree 开关那一排去。
+          引擎行背景随模式行出现而「变高」= 由外层容器统一承载圆角与底色。 */}
+      <div className="flex flex-col items-center gap-1">
+        <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
+          {/* 滑动高亮胶囊：跟随选中项平移，替代逐按钮背景的瞬移切换 */}
+          {pill && (
+            <div
+              className="pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-300 ease-out"
+              style={{ left: pill.left, top: pill.top, width: pill.width, height: pill.height }}
+            />
+          )}
+          {engineOrder.map((id) => {
+            // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
+            const unavailable = availability ? !availability[id] : false;
+            const tipText = unavailable ? `${engineHintTooltip(t, id)}${t('engineNotDetectedSuffix')}` : engineHintTooltip(t, id);
+            return (
+              <Tip key={id} content={tipText}>
+                <button
+                  ref={(el) => { tabRefs.current[id] = el; }}
+                  aria-disabled={unavailable}
+                  onClick={() => {
+                    if (!unavailable) setEngine(id);
+                  }}
+                  className={`relative flex items-center gap-1.5 rounded-full px-4 py-1.5 text-ui transition ${unavailable
+                    ? 'cursor-not-allowed text-ink-faint opacity-40'
+                    : engine === id
+                      ? 'font-medium text-ink'
+                      : 'text-ink-soft hover:text-ink'
+                    }`}
+                >
+                  <EngineIcon engine={id} size={14} />
+                  {/* 隐形加粗占位：预留 font-medium 宽度，选中变粗时不再挤动相邻按钮 */}
+                  <span className="grid">
+                    <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
+                    <span className="whitespace-nowrap [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
+                  </span>
+                </button>
+              </Tip>
+            );
+          })}
+        </div>
+        {/* dsh 模式段：仅选中 dsh 时出现在引擎行正下方（同一视觉组）。
+            滑动胶囊 + 默认选中引擎默认项（用户要求）。 */}
+        {engine === 'dsh' && (dshCatalog?.presets?.length ?? 0) > 0 && (
+          <Tip content={dshCatalog?.presetsDegraded ? t('agentPresetDegraded') : t('agentPresetTip')}>
+            <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
+              {presetPill && (
+                <div
+                  className="pointer-events-none absolute rounded-full bg-bg shadow-sm transition-all duration-300 ease-out"
+                  style={{ left: presetPill.left, top: presetPill.top, width: presetPill.width, height: presetPill.height }}
+                />
+              )}
+              {(dshCatalog?.presets ?? []).map((p) => (
+                <button
+                  key={p.id}
+                  ref={(el) => { presetRefs.current[p.id] = el; }}
+                  onClick={() => {
+                    presetTouched.current = true;
+                    setAgentPreset(p.id);
+                  }}
+                  className={`relative rounded-full px-3 py-1 text-[12px] transition ${
+                    agentPreset === p.id ? 'font-medium text-ink' : 'text-ink-soft hover:text-ink'
                   }`}
-              >
-                <EngineIcon engine={id} size={14} />
-                {/* 隐形加粗占位：预留 font-medium 宽度，选中变粗时不再挤动相邻按钮 */}
-                <span className="grid">
-                  <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
-                  <span className="whitespace-nowrap [grid-area:1/1]">{ENGINE_LABELS[id]}</span>
-                </span>
-              </button>
-            </Tip>
-          );
-        })}
+                >
+                  {/* 隐形加粗占位（同引擎段）：选中变粗时不挤动相邻项 */}
+                  <span className="grid">
+                    <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{p.label ?? p.id}</span>
+                    <span className="whitespace-nowrap [grid-area:1/1]">{p.label ?? p.id}</span>
+                  </span>
+                </button>
+              ))}
+            </div>
+          </Tip>
+        )}
+        {/* dsh 宿主不可用：**必须显式告知**。此前失败是静默的（目录为空 → 胶囊整段
+            不渲染），用户只看到「某个控件莫名其妙不见了」，无从排查。
+            最常见成因：dshSourceDir 指向的源码树未构建（dsh web 启动即退出）。 */}
+        {engine === 'dsh' && dshCatalog?.error && (
+          <div className="max-w-[520px] rounded-xl border border-warn/50 bg-warn/5 px-3 py-2 text-[11.5px] leading-5 text-warn">
+            {t('dshUnavailable', { reason: dshCatalog.error })}
+          </div>
+        )}
       </div>
       {/* 隔离 worktree 常驻开关 */}
       <Tip content={t('worktreeIsolateTip')}>

@@ -106,3 +106,24 @@ describe('ScheduledView 任务行「上次运行」状态', () => {
     expect(container.textContent).toContain('失败');
   });
 });
+
+describe('ScheduledView 任务行启停开关的适用面', () => {
+  it('纯手动任务（无 cron 无 onceAt）：不渲染无作用的启停开关，改说明「无触发计划」', async () => {
+    tasks = [task({})];
+    useChatStore.setState({ cronTasks: tasks });
+    const container = await mount();
+    expect(container.querySelector('button.h-4.w-7')).toBeNull();
+    // 静态标记（span 非 button）+ 调度 chip 明示「手动」；说明文字在 Tip 里（悬停才挂载）
+    expect(container.querySelector('span.h-4.w-7')).not.toBeNull();
+    expect(container.textContent).toContain('手动');
+  });
+
+  it('有计划的任务：启停开关照常渲染（语义 = 自动调度）', async () => {
+    tasks = [task({ crons: ['0 9 * * *'], cron: '0 9 * * *' })];
+    useChatStore.setState({ cronTasks: tasks });
+    const container = await mount();
+    const toggle = container.querySelector('button.h-4.w-7');
+    expect(toggle).not.toBeNull();
+    expect(toggle!.getAttribute('aria-label')).toBe('关闭自动调度（仍可手动立即运行）');
+  });
+});

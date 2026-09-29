@@ -35,6 +35,9 @@ beforeEach(() => {
     sessionMarkRead: async () => undefined,
     sessionMessagesGet: async () => [],
     sessionWarmUp: async () => undefined,
+    // selectSession → hydrateSession 的第一步（影子 git 判拒补拉）；导航链路只关心
+    // store 状态，这里给个空判拒即可。
+    sessionShadowRefusal: async () => null,
   };
   useChatStore.setState({
     sessions: [],

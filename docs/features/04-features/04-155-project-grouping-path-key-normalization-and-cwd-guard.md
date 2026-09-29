@@ -76,8 +76,16 @@ export interface ProjectGroup<T> {
   sessions: T[];
 }
 
-/** 按项目分组：同目录的不同写法（正反斜杠 / 大小写 / 尾斜杠）合并为一组；
- *  组序由传入的已排序列表自然决定（首见即组序）。 */
+/** 按位置分组：同目录的不同写法（正反斜杠 / 大小写 / 尾斜杠）合并为一组；
+ *  组序由传入的已排序列表自然决定（首见即组序）。
+ *
+ *  ⚠️ 上方为 2026-09-12 落地时的初始签名（仅项目/聊天两档）。后续按 §4.274
+ *  （2026-09-28）升格为「按位置分组」：函数签名扩为
+ *  `Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource' | 'workspaceId'>` 并新增
+ *  `workspaces: ReadonlyArray<WorkspaceRef>` 入参，分组结果带 `kind`（workspace/project/chat）
+ *  与 `workspaceId` / `folderCount` —— 命名工作区实体作为一级位置组优先于 cwd 项目，
+ *  `workspaceId` 指向已删实体时回落本节的 cwd 项目分组。当前实现以 §4.274 为准。
+ */
 export function groupSessionsByProject<T extends Pick<SessionSummary, 'chatMode' | 'cwd' | 'worktreeSource'>>(
   sorted: T[],
   chatLabel = '聊天',
@@ -97,6 +105,11 @@ export function groupSessionsByProject<T extends Pick<SessionSummary, 'chatMode'
   }));
 }
 ```
+
+> **演进（2026-09-28，§4.274）**：分组键与展示名仍走本节的 `pathKey` / `baseName` 同源口径不变；
+> 变化只在**分组优先级**（命名工作区实体优先）与**结果形状**（新增 `kind` / `workspaceId` /
+> `folderCount`）。`projectPathKey` / `pathBaseName` 两个端内实现已随契约 185/78 收口为
+> `@shared/remote` 的 `pathKey` 与 `@shared/format` 的 `baseName` 直接引用。
 
 #### 2. 移动端页面统一接入（`HomePage.tsx` 与 `ArchivePage.tsx`）
 - 彻底移除 `HomePage.tsx` 与 `ArchivePage.tsx` 中冗余的本地 `groupSessions` 逻辑，全量替换为 `groupSessionsByProject`；

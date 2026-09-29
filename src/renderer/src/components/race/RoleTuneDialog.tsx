@@ -126,8 +126,10 @@ export default function RoleTuneDialog(): JSX.Element | null {
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[72px_1fr_1.4fr_96px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              {/* dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）；本弹窗
-                  可调角色 = 选手 + 裁判，全是只读角色，dsh 一律禁选。 */}
+              {/* dsh 仅执行者（Builder）角色可选；本弹窗可调角色 = 选手 + 裁判，
+                  全是只读角色，dsh 一律禁选。理由：只读角色在 dsh 侧拿不到引擎级
+                  只读约束（无 planMode 通道，沙箱恒 workspace-write，只读靠提示词
+                  护栏）。放开与否待实测，见 shared/race.ts 的 readOnlyMode 注释。 */}
               <Tip content={t('raceDshBuilderOnlyTip')}>
                 <Select
                   value={d.engine}

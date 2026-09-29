@@ -164,4 +164,45 @@ export function computeFamilyTimestamps(sessions: readonly SessionMeta[]): Map<s
 - **契约固化**：根目录 `AGENTS.md` 契约 22「会话展示时间与家族排序键解耦契约（强制）」补充固化该操作分类与红线禁令；
 - **验证结果**：`npm run typecheck`（Node + Web 双配置 + 162 个 hooks-guard 静态守卫 + check-reuse 架构检查）零错误通过。
 
- > [← 返回总览](../index.md)
+---
+---
+
+### 八、赛马角色会话宿主家族挂接与历史数据幂等补齐：彻底解决有赛马对话按更新时间排序不前置缺陷（2026-09-28 功能设计遗漏收口）
+
+#### 1. 问题背景与根因定位
+用户在使用侧栏与会话列表「按更新时间排序」时提出关键问题：
+> 「按更新时间排序，有赛马的对话为何不排到前面」
+
+排查确认，该问题属于**赛马角色会话创建链路遗漏宿主家族挂接（parentId 缺失）引发的功能设计遗漏收口**：
+1. **家族冒泡机制完好，但数据边断裂**：契约 22 确立了「展示时间与排序键解耦」机制，会话卡片显示自身真实的 `updatedAt`，整树上浮依靠 `computeFamilyTimestamps`（`@shared/sessionFamily`）沿 `parentId` 链自底向上为祖先节点冒泡最大时间戳作为排序衍生键；
+2. **派发创建全链路遗漏 `parentSessionId` 挂接**：`RaceOrchestrator` 创建赛马角色会话（`spawnRole` 与 `ensurePreJudgeSession`）→ `RaceManager.spawn` → `SessionManager.create` 的全链路中，角色会话元数据仅盖了 `raceId` 隐藏标记，**从未向元数据写入 `parentId: req.parentSessionId`**（`parentId` 恒为 `undefined`）；
+3. **断链后果**：`computeFamilyTimestamps` 在构建家族树时，无法建立赛马角色会话（racerA/B/C/judge/builder/auditor/preJudge）与宿主会话之间的父子血统关系。赛马在后台活跃推进时，角色会话的最新活动时间戳被隔绝在孤岛中，宿主对话的排序时间戳停留在发起前的旧时刻，按更新时间排序严重沉底（真实数据实测用户本机 39 个历史角色会话 `parentId` 全为 `undefined`，宿主「气泡定位滚动异常」自身显示 13:41，角色会话已跑到 21:47，排序仅列第 37 位）；
+4. **历史数据存量断链**：历史创建的角色会话均无 `parentId`，若仅修新发令链路，已存在的历史或在途赛马依然无法带动宿主会话上浮。
+
+#### 2. 架构收口与全链路实现
+1. **接口与派发链路全面透传 `parentSessionId`**：
+   - `SessionCreateRequest`（`src/shared/ipc.ts`）与 `RaceSpawnSpec`（`src/main/race/RaceOrchestrator.ts`）新增 `parentSessionId?: string` 字段；
+   - `RaceOrchestrator` 的 `spawnRole` 与 `ensurePreJudgeSession` 在调用 `this.host.spawn` 时显式传入 `parentSessionId: g.parentSessionId`；
+   - `RaceManager.spawn` 将 `spec.parentSessionId` 完整透传给 `sessions.create`；
+   - `SessionManager.create` 在 `req.raceId` 存在时将 `parentId` 赋值为 `req.parentSessionId`（总控台直发无宿主保持 `undefined` 独立根会话语义），使不可见的角色会话正式成为宿主对话的家族子孙。
+2. **存量历史数据幂等自愈补齐（`linkRaceRoleFamilies`）**：
+   - `SessionManager` 新增 `linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void`；
+   - `RaceManager` 构造函数在 `loadPersisted()` 与 `backfillBuilderLinks()` 后即时调用，传入 `(raceId) => this.orchestrator.get(raceId)?.parentSessionId`；
+   - 遍历 `sessions`，对 `raceId` 存在且 `parentId` 为空的会话，若宿主会话存活则安全回填 `parentId` 并持久化；幂等设计，已有挂接或宿主已删跳过，重复启动零副作用（真实环境成功自愈用户本机 18 个历史角色会话）。
+3. **连带语义严密收口与防误杀**：
+   - **分支判据排除赛马角色**：`SessionManager.startRuntimeInner` 中静默降级补种判定原为 `!s.meta.parentId && !s.meta.chained`；赛马角色拥有 `parentId` 但并非继承历史的 fork 分支（其 `contextSeed` 为引擎初始化提示词而非祖先上下文），调整为 `const isForkBranch = (!!s.meta.parentId && !s.meta.raceId) || !!s.meta.chained;`，防止角色会话误吃「分支不补种」豁免导致失忆；
+   - **渲染层思考深度回填放行**：`chatStore.hydrateSession` 中旧会话 effort 回填条件放行角色会话 `(!liveMeta.parentId || !!liveMeta.raceId)`，确保角色会话自身回合盖章的思考档位正常回填。
+
+#### 3. 契约固化与回归验证
+- **契约固化**：根目录 `AGENTS.md` 契约 22 补充固化「赛马角色会话家族挂接（强制）」规范；
+- **自动化单测（`src/main/race/RaceOrchestrator.hostFamilyLink.test.ts`）**：新增 5 项单元测试：
+  1. 有宿主时角色会话全量携带 `parentSessionId`；
+  2. 无宿主直发赛马保持 `undefined` 原行为；
+  3. 家族冒泡能够将角色会话最新活动精确映射到宿主排序键，且宿主与角色自身 `updatedAt` 毫厘不差完全不改写（契约 22 红线）；
+  4. `linkRaceRoleFamilies` 能够幂等补齐存量角色会话挂接，且重复调用不破坏已有状态；
+  5. 宿主缺失或已删除时安全降级不挂家族边。
+- **可失败性反例自检（契约 203）**：故意在 `RaceOrchestrator` 派发中撤销 `parentSessionId`，对应单测精确转红抛出 `AssertionError: expected undefined to be 'host-1'`，还原即绿。
+- **真实数据验证**：用户真实数据模拟计算，宿主「气泡定位滚动异常」排序位置直接从 **37 位跃升至 16 位**（可见总会话 157），完全达到预期。
+- **编译检查**：`npm run typecheck:node` 与 `npm run typecheck:web`（含 hooks-guard、check-reuse、ui-guard 三重门禁）全部 100% 绿灯通过。
+
+> [← 返回总览](../index.md)

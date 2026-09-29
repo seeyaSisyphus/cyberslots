@@ -37,6 +37,7 @@ import type {
   ResolvedMode,
   SessionMeta,
   SessionUsageCost,
+  ShadowRefusal,
   SlashCommandInfo,
   SubagentApplyStatus,
   TurnUsageCost,
@@ -92,6 +93,7 @@ export const IPC = {
   sessionForkEngine: 'session:fork-engine',
   sessionEngineSwitchPlan: 'session:engine-switch-plan',
   sessionCompact: 'session:compact',
+  sessionShadowRefusal: 'session:shadow-refusal',
   sessionChangesList: 'session:changes-list',
   sessionChangesDiff: 'session:changes-diff',
   sessionChangesRevert: 'session:changes-revert',
@@ -225,6 +227,9 @@ export const IPC = {
   fsCopy: 'fs:copy',
   fsDelete: 'fs:delete',
   fsCreate: 'fs:create',
+  /** 文件是否仍存在于磁盘（预览/编辑态失效探针）。与 fsIsDir 语义不同：
+   *  本通道对「是文件」「是目录」都回 true，只对「确定不存在」回 false。 */
+  fsExists: 'fs:exists',
   openIn: 'sys:open-in',
   openersDetect: 'sys:openers-detect',
   attachmentSaveTemp: 'attachment:save-temp',
@@ -458,11 +463,19 @@ export interface SessionCreateRequest {
   permissionMode?: PermissionMode;
   /** 计划模式开关（与 permissionMode 正交，缺省 false）。 */
   planMode?: boolean;
+  /** dsh agent preset（standard/minimal/…）。缺省 → settings.engineDefaults.dsh.agentPreset
+   *  → 再缺省则由 dsh 侧默认兜底（请求不带该字段）。仅 dsh 消费。 */
+  agentPreset?: string;
   title?: string;
   /** Bind the session to a named multi-folder workspace. */
   workspaceId?: string;
   /** 赛马角色会话：所属 RaceGroup id（侧栏隐藏标记）。 */
   raceId?: string;
+  /** 赛马角色会话的宿主对话 id（总控台直发无宿主 = 省略）。
+   *  角色会话是宿主对话的**家族成员**：宿主行靠家族时间戳冒泡被顶到
+   *  「最近更新」前列（见 @shared/sessionFamily）—— 赛马在跑时宿主对话
+   *  不会沉在列表底部。仅随 raceId 使用。 */
+  parentSessionId?: string;
   /** 隔离 worktree 创建：new = 从源仓 HEAD 建任务分支。
    *  混合工作区部分隔离：git 目录建隔离检出，非 git 目录直通源路径。
    *  chat 模式（cwd=''）静默忽略。 */
@@ -1226,6 +1239,9 @@ export interface CyberSlotsApi {
    *（调用方须显式传 recent 档 —— 有损只能由用户选定）。 */
   sessionForkEngine(sessionId: string, engine: EngineId, opts?: EngineSwitchOptions): Promise<SessionMeta>;
   sessionCompact(sessionId: string): Promise<void>;
+  /** 本会话所属工作区的影子 git 判拒状态（null = 未拒用）：行条可见性真源，
+   *  切会话/重连后补拉（事件只在状态变化时下发）。 */
+  sessionShadowRefusal(sessionId: string): Promise<ShadowRefusal | null>;
   /** 本会话 AI 编辑过的文件清单（含 +/- 行数与变更类型）。 */
   sessionChangesList(sessionId: string): Promise<SessionChangeEntry[]>;
   /** 单文件编辑前/后内容（diff 视图）。 */
@@ -1405,6 +1421,10 @@ export interface CyberSlotsApi {
   fsImport(root: string, srcPaths: string[]): Promise<number>;
   /** 路径是否目录（拖放到输入框时区分文件夹/文件引用）。 */
   fsIsDir(path: string): Promise<boolean>;
+  /** 文件是否仍存在于磁盘 —— 已打开文件的失效探针（删除/重命名后预览与编辑态
+   *  据此失效）。与 fsIsDir 不同：目录/文件都回 true；权限/网络盘错误照常 reject，
+   *  调用方须把「reject」当「无法确认」而非「已删除」。 */
+  fsExists(path: string): Promise<boolean>;
   /** AI 提及的路径 → 工作区内真实存在的文件绝对路径（cwd 直拼失败时全树模糊定位）；找不到返回 null。 */
   fsResolve(root: string, rawPath: string): Promise<string | null>;
   /** Rename/move a file or directory within the workspace boundary. */

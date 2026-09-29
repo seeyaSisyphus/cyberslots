@@ -42,6 +42,7 @@ beforeEach(() => {
     sessionMessagesGet: async () => persisted,
     sessionMarkRead: async () => undefined,
     outboxSave: async () => undefined,
+    sessionShadowRefusal: async () => null,
   };
 });
 

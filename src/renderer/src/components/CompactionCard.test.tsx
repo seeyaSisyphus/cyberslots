@@ -95,4 +95,33 @@ describe('CompactionCard (桌面端)', () => {
     expect(container.textContent).toBe('已压缩上下文');
     expect(container.querySelector('.whitespace-pre-wrap')).toBeNull();
   });
+
+  it('★ 桌面端进行态与完成态统一声明 w-full 与 rounded-2xl（满宽整行对齐，彻底消除孤儿窄卡与尺寸跳变）', () => {
+    // 1. 进行态：声明 w-full、rounded-2xl、px-3.5，严禁被 max-w-xl 约束或未声明满宽退化为小气泡
+    act(() => {
+      root.render(<CompactionCard title="正在压缩上下文…" status="in_progress" />);
+    });
+    const inProgressEl = container.firstElementChild as HTMLElement;
+    expect(inProgressEl.className).toContain('w-full');
+    expect(inProgressEl.className).toContain('rounded-2xl');
+    expect(inProgressEl.className).toContain('px-3.5');
+    expect(inProgressEl.className).not.toContain('max-w-xl');
+    expect(inProgressEl.className).not.toContain('max-w-lg');
+
+    // 2. 完成态：声明 w-full、rounded-2xl、px-3.5，严禁被 max-w-lg 截断在 512px
+    act(() => {
+      root.render(
+        <CompactionCard
+          title="已压缩上下文：932k (93.2%) → 10.4k (1.0%) · 释放 922k"
+          status="completed"
+        />,
+      );
+    });
+    const completedEl = container.firstElementChild as HTMLElement;
+    expect(completedEl.className).toContain('w-full');
+    expect(completedEl.className).toContain('rounded-2xl');
+    expect(completedEl.className).toContain('px-3.5');
+    expect(completedEl.className).not.toContain('max-w-lg');
+    expect(completedEl.className).not.toContain('max-w-xl');
+  });
 });

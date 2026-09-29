@@ -23,16 +23,18 @@ import type { SubagentTranscriptEntry, UnifiedMessage } from '@shared/types';
 import {
   buildTranscriptMessages,
   isLongSubagentBody,
+  isSummaryRedundantByTranscript,
   SUBAGENT_LONG_BODY_CHARS,
+  SUBAGENT_PROMPT_ID,
   SUBAGENT_TRANSCRIPT_WINDOW,
   type TranscriptMessage,
 } from '@shared/subagentTranscript';
 import { buildStream, foldFinishedTurns, type GroupEntryOf, type RenderItemOf, type StreamItemOf } from '@shared/turnFold';
-import { fmtElapsed } from '@shared/format';
+import { fmtDurationShort, fmtTokens, fmtElapsed } from '@shared/format';
 import { defaultRehypePlugins, defaultRemarkPlugins, markdownUrlTransform } from '../mdPlugins';
 import { MdFenceScope } from '../mdFence';
 import { repairStrayFence } from '@shared/mdFence';
-import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
+import { Collapsible, MdCode, RowIconSlot, ShellCard, ThinkingBlock, ToolLine, UserBubble } from './MessageItem';
 import MdLink from './MdLink';
 import MdPre from './MdCodeBlock';
 import { useT } from '../i18n';
@@ -185,11 +187,14 @@ function TailWindowed<T>({
   );
 }
 
-/** 正文 markdown 块（子代理回复正文的唯一渲染入口）。 */
+/** 正文 markdown 块（子代理回复正文的唯一渲染入口）。
+ *  左缘口径：卡内工具行（RowIconSlot 14px + gap-2 8px = 22px）、思考行、
+ *  分段块（SubagentSection 的 ml-[6px] border-l-2 pl-3.5 = 22px）文字均起始于 22px；
+ *  此处为过程流正文添加 `pl-[22px]`，使正文左边缘与工具调用/思考文本列绝对对齐，
+ *  左侧与工具图标槽形成对齐留白，为卡内正文留出充裕呼吸空间。 */
 function MarkdownBody({ text }: { text: string }): JSX.Element {
   return (
-    <div className="md-body max-w-none text-[13px]">
-      {/* repairStrayFence：子代理正文的游离围栏会吞掉其后整段（实测事故形态）。 */}
+    <div className="md-body max-w-none text-[13px] pl-[22px]">
       <MdFenceScope text={repairStrayFence(text)}>
         <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ pre: MdPre }}>
           {repairStrayFence(text)}
@@ -248,7 +253,7 @@ function WorkedRow({ item, render }: { item: Extract<TxRenderItem, { type: 'work
 
 /** 单条流项：工具组折一行摘要；其余按主对话同款视觉分派。
  *  开合状态提在函数顶（条件 hook 会触发 React #310 黑屏，项目守卫强制）。 */
-function TranscriptItem({ it }: { it: TxStreamItem }): JSX.Element {
+function TranscriptItem({ it, sessionId }: { it: TxStreamItem; sessionId?: string }): JSX.Element {
   const [open, setOpen] = useState(false);
   if (it.type === 'tools') {
     // 摘要文案与主对话 ToolGroup 逐字同口径（MessageList.tsx:246-257）：只数
@@ -296,6 +301,19 @@ function TranscriptItem({ it }: { it: TxStreamItem }): JSX.Element {
     );
   }
   const m = it.msg;
+  // 任务书合成气泡（readOnly 用户气泡）：与主对话同款呈现，但无回退入口 ——
+  // 它不在会话消息流里，`sessionUndoPreview` 找不到这条 id（readOnly 下 UserBubble
+  // 自身已拒绝回退与富文本复制）。显式构造（禁止 as any），字段与 UnifiedMessage 的
+  // user 分支逐项对齐。
+  if (m.kind === 'user') {
+    return (
+      <UserBubble
+        msg={{ kind: 'user', id: m.id, turnId: m.turnId, text: m.text ?? '', createdAt: m.createdAt }}
+        sessionId={sessionId ?? ''}
+        readOnly
+      />
+    );
+  }
   if (m.kind === 'thinking') return <ThinkingBlock text={m.text ?? ''} streaming={m.streaming === true} createdAt={m.createdAt} />;
   if (m.kind === 'tool_call') {
     // 命令类走 ShellCard（含输出折叠），其余走 ToolLine —— 与主对话分派同口径。
@@ -313,8 +331,17 @@ function EntryLine({ entry }: { entry: TxMessage }): JSX.Element {
 }
 
 /** 转录 → 渲染项（分组 + 已结束段折叠）。导出供单测直接断言。 */
-export function buildTranscriptItems(entries: readonly SubagentTranscriptEntry[], closed: boolean): TxRenderItem[] {
-  const messages = buildTranscriptMessages(entries, { closed });
+export function buildTranscriptItems(
+  entries: readonly SubagentTranscriptEntry[],
+  closed: boolean,
+  taskPrompt?: string,
+): TxRenderItem[] {
+  const messages: TranscriptMessage[] = buildTranscriptMessages(entries, { closed });
+  // 任务书作为流首 user 气泡注入（先注入再判空：entries 为空但有任务书时也要出气泡）。
+  // createdAt 取首条条目的时间（无条目则 0）——它只影响排序/展示锚点，不参与折叠。
+  if (taskPrompt?.trim()) {
+    messages.unshift({ id: SUBAGENT_PROMPT_ID, turnId: 0, kind: 'user', text: taskPrompt, createdAt: entries[0]?.ts ?? 0 });
+  }
   if (!messages.length) return [];
   return foldFinishedTurns(buildStream(messages), messages);
 }
@@ -327,6 +354,9 @@ export function SubagentTranscriptBody({
   style,
   before,
   after,
+  taskPrompt,
+  taskPromptTruncated,
+  sessionId,
 }: {
   entries: readonly SubagentTranscriptEntry[];
   /** 子代理已终态：整段折成 `Worked for` 一行；进行中保持全程展开。 */
@@ -334,16 +364,33 @@ export function SubagentTranscriptBody({
   className?: string;
   /** 卡内承载时限高（模态传 flex-1 不限高）。 */
   style?: CSSProperties;
-  /** 流首/流末附加段（任务书、结果摘要）：随内容滚动，不占常驻空间。 */
+  /** 流首/流末附加段（结果摘要等）：随内容滚动，不占常驻空间。任务书不再走这里，
+   *  由 taskPrompt 以流首 user 气泡注入并恒定置顶（对齐移动端口径）。 */
   before?: ReactNode;
   after?: ReactNode;
+  /** 派发任务书：作为流首 user 气泡注入，摘出尾部窗口恒定渲染。
+   *  超长任务书与移动端同口径：气泡 CSS 限高（正文全量在 DOM、展开逐字可见），
+   *  不再走 SubagentSection 的「>4000 字默认不挂 DOM」收起 —— 2026-09-28 双端
+   *  统一裁决（数据层本就不截断，收缩只落在看得见的地方），不是遗漏。 */
+  taskPrompt?: string;
+  /** 任务书被截断（数据层标记）：气泡上方小字如实提示。 */
+  taskPromptTruncated?: boolean;
+  /** 用户气泡内行内文件 chip / 复制的会话通道。 */
+  sessionId?: string;
 }): JSX.Element | null {
+  const t = useT();
   // turn_end 已在 foldFinishedTurns 里当过折叠边界，落到渲染项就是一条**渲染为空**的
   // 占位（见 TranscriptItem）—— 在窗口化之前剔除，别让它白占一个窗口名额与一个 DOM 节点。
   const items = useMemo(
-    () => buildTranscriptItems(entries, closed).filter((it) => !(it.type === 'msg' && it.msg.kind === 'turn_end')),
-    [entries, closed],
+    () => buildTranscriptItems(entries, closed, taskPrompt).filter((it) => !(it.type === 'msg' && it.msg.kind === 'turn_end')),
+    [entries, closed, taskPrompt],
   );
+  // 任务书气泡**恒定置顶**：从渲染项里摘出，尾部窗口只作用于其余条目（否则流式
+  // 追加会把窗口起点右移，任务书随「显示更早的 N 条」一起被推走）。仅当它确实是
+  // 首项时摘出；否则（理论上不会发生）留在窗口内按普通 user 气泡渲染。
+  const headItem = items[0];
+  const promptHead = headItem?.type === 'msg' && headItem.msg.id === SUBAGENT_PROMPT_ID ? headItem : null;
+  const rest = promptHead ? items.slice(1) : items;
   // 贴底跟随下沉到共享件（桌面唯一真源，含「输入层立即打断 + 位置归属校验 +
   // 粘性打断复挂门禁」三道闸）：过程流是流式最密的区域（思考/工具行逐条推入），
   // 此前那份私有实现只按 `items` 变化无条件钉底、且跟随态只由 scroll 读数维护 ——
@@ -354,8 +401,11 @@ export function SubagentTranscriptBody({
   // `foldFinishedTurns` 会在回合封闭时把首项换成 `w-<turnId>#<gen>`，多回合子代理
   // 跑起来后这个 key 会突变 → 复位 effect 无 restoreRatio → 强制钉底，把正在上翻
   // 阅读的用户拽回底部。seq 只在「换子代理任务」时才换，正是我们要的复位时机。
-  const stick = useStickToBottom(items, entries.length ? String(entries[0]!.seq) : '');
-  if (!items.length && !before && !after) return null;
+  const stick = useStickToBottom(items, entries.length ? String(entries[0]!.seq) : '', {
+    // 有任务书：复位到顶部且不进入贴底跟随（首屏先读派发内容），直到用户自己滚回底缘。
+    initialPosition: taskPrompt ? 'top' : 'bottom',
+  });
+  if (!items.length && !taskPrompt?.trim() && !before && !after) return null;
   return (
     <div
       ref={stick.scrollRef}
@@ -364,12 +414,18 @@ export function SubagentTranscriptBody({
       style={style}
     >
       {before}
+      {promptHead && (
+        <div data-msg-id={SUBAGENT_PROMPT_ID}>
+          {taskPromptTruncated && <div className="text-[11px] text-ink-faint">{t('subagentPromptTruncated')}</div>}
+          <TranscriptItem it={promptHead} sessionId={sessionId} />
+        </div>
+      )}
       {/* 条目层尾部窗口：默认只把最后 TRANSCRIPT_ITEM_WINDOW 条挂进 DOM，顶部按钮
           逐次往前放出（折叠段语义不变 —— 窗口只切条目序列，不动 Worked for 等分段）。 */}
       <TailWindowed
-        items={items}
+        items={rest}
         keyOf={renderItemKey}
-        render={(it) => (it.type === 'worked' ? <WorkedRow item={it} render={(c) => <TranscriptItem it={c} />} /> : <TranscriptItem it={it} />)}
+        render={(it) => (it.type === 'worked' ? <WorkedRow item={it} render={(c) => <TranscriptItem it={c} sessionId={sessionId} />} /> : <TranscriptItem it={it} sessionId={sessionId} />)}
       />
       {after}
     </div>
@@ -426,39 +482,86 @@ export function SubagentSection({
   return bare ? body : <div className="border-t border-line bg-bg-panel px-3 py-2">{body}</div>;
 }
 
+/** 子代理三维性能指标（tok / 耗时 / 工具数）—— 双端同款（手机 `SubagentStats` 镜像件）。
+ *
+ *  **不自带上边框**：本件与转录同属「过程区」，区内不画线，入口线由容器唯一承担
+ *  （2026-09-27 分隔线收敛）。桌面此前**有转录时根本不渲染本块** —— 那是 b4e19d1
+ *  引入转录流时把整个旧面板（stats/events/tail/summary）原样降级成 `transcript===0`
+ *  回退分支的连带结果，并非有意设计；手机端自始恒渲染，且 AGENTS.md 契约 29 明确
+ *  「展开首位呈现性能指标」（无「有转录时不显示」条件），故此处补齐双端一致。
+ *
+ *  **模块身份靠标签而非分隔线**：`用量` 小标与转录的 `过程` 同款（uppercase tracking
+ *  弱色），线少了但「这是另一块」照样一眼可辨。 */
+export function SubagentStats({
+  stats,
+}: {
+  stats: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
+}): JSX.Element {
+  const t = useT();
+  return (
+    <>
+      <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-ink-faint">{t('subagentUsage')}</div>
+      <div className="flex flex-wrap items-center gap-2 font-mono text-[10.5px] text-ink-faint">
+        {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
+        {stats.totalDurationMs != null && <span>{fmtDurationShort(stats.totalDurationMs)}</span>}
+        {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
+      </div>
+    </>
+  );
+}
+
 /** 卡内就地展开：限高内滚。 */
 export function SubagentTranscript({
   entries,
   closed,
   maxHeight = 320,
   taskPrompt,
+  taskPromptTruncated,
   summary,
+  stats,
   sessionId,
 }: {
   entries: readonly SubagentTranscriptEntry[];
   closed: boolean;
   maxHeight?: number;
-  /** 派发任务书（流首「任务」段；与任务书同文本的 summary 不重复出「结果摘要」段）。 */
+  /** 派发任务书（流首 user 气泡、恒定置顶；与任务书同文本的 summary 不重复出「结果摘要」段）。 */
   taskPrompt?: string;
+  /** 任务书被截断（数据层标记）：气泡上方小字如实提示。 */
+  taskPromptTruncated?: boolean;
   summary?: string;
+  /** 三维性能指标：**有转录时同样呈现**（AGENTS.md 契约 29），与转录同属「过程区」。 */
+  stats?: { totalTokens?: number; totalDurationMs?: number; totalToolUseCount?: number };
   /** 行内代码/链接的文件预览通道（与卡内摘要段同口径；必填以免漏传静默退化）。 */
   sessionId: string;
 }): JSX.Element | null {
   const t = useT();
-  if (!entries.length && !taskPrompt) return null;
+  /* 调用方（MessageItem 的「有转录或仅有任务书」支）保证了转录或任务书至少其一非空；
+     `stats` 单独在条件里只是防御性的（本件在无转录/无任务书时也接受只带 stats 的调用，
+     不致 null 掉用量）。 */
+  if (!entries.length && !taskPrompt && !stats) return null;
   return (
+    /* **过程区容器**：本区唯一的入口分隔线在此（`border-t`），stats 与转录同属
+       「过程」，区内一律不画线（2026-09-27 分隔线收敛；旧实现 stats 与转录各画一条，
+       与结果摘要顶边叠成三根连排横线）。 */
     <div className="border-t border-line bg-bg-panel px-3 py-2">
+      {stats && (
+        <div className="mb-2">
+          <SubagentStats stats={stats} />
+        </div>
+      )}
       <SubagentTranscriptBody
         entries={entries}
         closed={closed}
         style={{ maxHeight }}
-        /* 两段都走 `bare`：本容器已自带 border-t / bg / px-3，段再叠一层 chrome 就是
-           「双分隔线 + 多缩进一格」——任务段此前正是这样与过程流差 12px（用户
-           2026-09-26 截图裁决：任务卡、展开竖线、思考图标三者左缘应对齐）。结果摘要在
-           流末，它需要的分隔线由 wrapper 补（本容器那层不重复用）。 */
-        before={taskPrompt ? <SubagentSection bare label={t('subagentBrief')} text={taskPrompt} sessionId={sessionId} /> : undefined}
+        /* 任务书走 user 气泡（与主对话同款，readOnly），不再走 SubagentSection ——
+           气泡自身已与过程流同列。结果摘要段仍走 `bare`：本容器已自带 border-t / bg /
+           px-3，段再叠一层 chrome 就是「双分隔线 + 多缩进一格」；结果摘要在流末，它需要
+           的分隔线由 wrapper 补（本容器那层不重复用）。 */
+        taskPrompt={taskPrompt}
+        taskPromptTruncated={taskPromptTruncated}
+        sessionId={sessionId}
         after={
-          summary && summary !== taskPrompt ? (
+          summary && summary !== taskPrompt && !isSummaryRedundantByTranscript(summary, entries) ? (
             <div className="border-t border-line pt-2">
               <SubagentSection bare label={t('subagentResult')} text={summary} sessionId={sessionId} />
             </div>
@@ -478,6 +581,7 @@ export function SubagentTranscriptModal({
   taskPrompt,
   taskPromptTruncated,
   summary,
+  receipt,
   sessionId,
   onClose,
 }: {
@@ -489,6 +593,8 @@ export function SubagentTranscriptModal({
   taskPrompt?: string;
   taskPromptTruncated?: boolean;
   summary?: string;
+  /** 派发回执卡标记：回执文案不是结论，不得被等价去重抑制（与卡内 `!receipt` 同款）。 */
+  receipt?: boolean;
   sessionId: string;
   onClose: () => void;
 }): JSX.Element | null {
@@ -522,15 +628,13 @@ export function SubagentTranscriptModal({
             entries={entries}
             closed={closed}
             className="min-h-0 flex-1"
-            /* 与卡内同规：本容器已给 `px-4`，两段走 `bare` 才与过程流同列（段的
-               `px-3` 会再叠 12px，比流内条目多缩进一格）。 */
-            before={
-              taskPrompt ? (
-                <SubagentSection bare label={taskPromptTruncated ? t('subagentPromptTruncated') : t('subagentBrief')} text={taskPrompt} sessionId={sessionId} />
-              ) : undefined
-            }
+            /* 任务书走 user 气泡（恒定置顶，截断小字由 Body 挂在气泡上方）；
+               结果摘要段仍走 `bare` —— 本容器已给 `px-4`，段再叠 `px-3` 会多缩进一格。 */
+            taskPrompt={taskPrompt}
+            taskPromptTruncated={taskPromptTruncated}
+            sessionId={sessionId}
             after={
-              summary && summary !== taskPrompt ? (
+              summary && summary !== taskPrompt && !(receipt !== true && isSummaryRedundantByTranscript(summary, entries)) ? (
                 <div className="border-t border-line pt-2">
                   <SubagentSection bare label={t('subagentResult')} text={summary} sessionId={sessionId} />
                 </div>

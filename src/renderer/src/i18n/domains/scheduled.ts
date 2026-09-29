@@ -8,8 +8,9 @@ export const zh = {
   cronLoading: "读取自动任务…",
   cronEmpty: "还没有自动任务",
   cronEmptyHint: "新建一个：选好引擎 / 模型 / 思考深度和触发计划即可，触发后自动向引擎发送 prompt，结果落到新会话并系统通知",
-  cronToggleOff: "点击停用",
-  cronToggleOn: "点击启用",
+  cronToggleOff: "关闭自动调度（仍可手动立即运行）",
+  cronToggleOn: "开启自动调度（到点自动触发）",
+  cronNoScheduleHint: "无触发计划：仅「立即运行」手动触发，没有可启停的自动调度",
   cronEdit: "编辑",
   cronDelete: "删除",
   cronTaskRunning: "任务正在执行中",
@@ -134,15 +135,18 @@ export const zh = {
   cronSwitchEngineHint: "有历史的对话将分叉为新会话执行，原对话保留，任务绑定自动跟随",
   cronHandoverLabel: "交接策略",
   cronHandoverAuto: "自动",
-  // 降级轮数是**可配置**的常量（DEFAULT_ENGINE_SWITCH_RECENT_TURNS）——文案由调用点
-  // 渲染 {n}，不写死数字（写死会在缺省值改动后撒谎）。双端同键同占位符。
-  cronHandoverAutoHint: "优先全量交接；全量装不下时只带最近 {n} 轮，并在运行台账如实留账",
+  // 降级档位（2026-09-27 起为 keep-prose：正文全留、只裁早期工具输出原文）。双端同键。
+  cronHandoverAutoHint: "优先全量交接；全量装不下时改为「正文全留」（保住全部正文与子代理结论，只裁早期工具输出的原文），并在运行台账如实留账",
   cronHandoverFail: "装不下即失败",
-  cronHandoverRecent: "仅带最近 {n} 轮",
-  // recent 档的就地轮数编辑控件标签（{max} = CRON_HANDOVER_MAX_RECENT 真源）
-  cronHandoverTurnsLabel: "轮数（1–{max}）",
   cronHandoverLedgerFull: "全量交接 {turns} 轮 ≈ {tokens} tokens",
-  cronHandoverLedgerRecent: "仅带最近 {turns} 轮（省略 {dropped} 轮）",
+  // 「正文全留」档：正文与工具标题行全带，裁的是早期工具输出的原文 —— 台账按**该档
+  // 自己的口径**报，别写成「全量」也别写成「最近 N 轮」（种子里丢了什么必须一致）。
+  // {kept}/{dropped} 是真账（2026-09-27 给回执补了这三个字段）：该档 droppedTurns 正常为 0，
+  // 没有这两个数，无人值守场景裁掉上千条工具输出在台账上完全不可见。
+  cronHandoverLedgerKeepProse: "正文全留 {turns} 轮 ≈ {tokens} tokens（工具输出保留 {kept} 条、裁掉 {dropped} 条）",
+  // 历史记录的**旧档**（`{mode:'recent'}` 于 2026-09-27 删除）：旧 cron-runs.json 里仍有，
+  // 必须按「已下线的旧档」如实标注 —— 落进 else 被报成 keep-prose 就是账目撒谎。
+  cronHandoverLedgerLegacy: "旧档（已下线）：仅带最近 {turns} 轮（省略 {dropped} 轮）",
   // 原生档（codec 写引擎原生会话文件）：不报 token（种子字符数含 base64 图片，
   // 换算会夸大数个数量级），改披露**交接了什么**。占位符双端必须齐备且一致。
   cronHandoverLedgerNative: "原生交接 {turns} 轮（{tools} 次工具调用、{images} 张图片，{skipped} 张未内联）",
@@ -187,8 +191,9 @@ export const en: Record<keyof typeof zh, string> = {
   cronLoading: "Loading automations…",
   cronEmpty: "No automations yet",
   cronEmptyHint: "Create one: pick engine / model / thinking effort and a trigger schedule; it sends a prompt to the engine on schedule, results land in a new session with a system notification",
-  cronToggleOff: "Click to disable",
-  cronToggleOn: "Click to enable",
+  cronToggleOff: "Turn off auto-scheduling (manual Run now still works)",
+  cronToggleOn: "Turn on auto-scheduling (fires on schedule)",
+  cronNoScheduleHint: "No schedule: fires only via manual Run now — nothing to enable or disable",
   cronEdit: "Edit",
   cronDelete: "Delete",
   cronTaskRunning: "Task is running",
@@ -313,12 +318,11 @@ export const en: Record<keyof typeof zh, string> = {
   cronSwitchEngineHint: "Chats with history are forked into new sessions to run; the originals are kept and the task binding follows automatically",
   cronHandoverLabel: "Handover",
   cronHandoverAuto: "Automatic",
-  cronHandoverAutoHint: "Prefers a full handover; when it does not fit, only the latest {n} turns are carried and the run ledger says so",
+  cronHandoverAutoHint: "Prefers a full handover; when it does not fit it keeps all prose (dropping only the raw text of early tool outputs) and says so in the run ledger",
   cronHandoverFail: "Fail if it does not fit",
-  cronHandoverRecent: "Latest {n} turns only",
-  cronHandoverTurnsLabel: "Turns (1–{max})",
   cronHandoverLedgerFull: "Full handover of {turns} turns ≈ {tokens} tokens",
-  cronHandoverLedgerRecent: "Latest {turns} turns only ({dropped} dropped)",
+  cronHandoverLedgerKeepProse: "All prose kept, {turns} turns ≈ {tokens} tokens ({kept} tool outputs kept, {dropped} trimmed)",
+  cronHandoverLedgerLegacy: "Legacy mode (retired): latest {turns} turns only ({dropped} dropped)",
   cronHandoverLedgerNative: "Native handover · {turns} turns ({tools} tool calls, {images} images, {skipped} not inlined)",
   cronExecMode: "Execution",
   cronExecParallel: "Run in parallel",

@@ -1,4 +1,4 @@
-# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 142）
+# 4.215 系统窗口控制三键区（WCO）全透明与拖拽标题条安全区让位（titleBarOverlay 背景透明 · 控制光晕边缘连续穿透 · 标题条 titlebar-right-inset 让位 · 通知中心铃铛遮挡根治修复 · 契约 142 / 228）
 
 ## 1. 概述与设计背景
 
@@ -145,5 +145,47 @@ export function applyWindowTheme(win: BrowserWindow, appearance: WindowAppearanc
 - `npm run typecheck`（Node + Web 双配置）100% 零错误通过；
 - `npm run build` 产物中验证 `.titlebar-right-inset`、`.pl-4` 及主进程 `WCO_OVERLAY_COLOR = "rgba(0, 0, 0, 0)"` 均正确打包；
 - 运行 `npx vitest run src/renderer/src/components/ControlGlow.test.tsx` 7 项测试全绿通过。
+
+---
+
+## 5. 追加收口：Portal 浮层豁免 40px 拖拽条（`body > :not(#root)` · 契约 228）
+
+### 5.1 现象与根因
+
+用户反馈侧栏工作区组头 ⋯ 菜单的**最顶部一项「重命名工作区」点不动**：同菜单的「归档全部对话 / 批量任务 / 从侧栏移除」正常，hover 高亮也照常到达（观感上极像被禁用，实际是点击事件根本没派发）。
+
+根因是拖拽区与浮层的**层级口径差**：
+
+- 主窗 `titleBarStyle: 'hidden'`，顶部 40px 标题条由 `.drag` 声明为窗口拖拽区（`-webkit-app-region: drag`），属于**布局矩形级别**的命中区；
+- Electron 判定拖拽时不看叠在其上的 DOM —— 只要浮层矩形落进该矩形，点击就被当成「拖窗口」吞掉（鼠标 hover 仍然正常，故有「能点但没反应」的错觉）；
+- DotMenu 的 `dropStyle()` 在窗口下半部会选择向上展开，并把 `maxHeight` 夹到按钮上方可用空间（`above = r.top - margin`），于是菜单顶边被顶到窗口顶端、**首项整条落进这 40px 拖拽条**；第 2 项以下在条外，一切正常；
+- 既往 CSS 只为「标题条内控件」规划了豁免（`.drag button/input/select` 与 `.no-drag`），`createPortal` 到 `document.body` 的浮层从未被覆盖 —— 同一死角对侧栏齿轮菜单、用量浮窗、各类对话框/选择器/tooltip 同样存在。
+
+真机实测的死区边界与标题条高度完全一致：点第 2 项（y≈55）正常进入二段确认态，点第 1 项自身绘制位置（y≈23）毫无反应，即 **y < 40 = 标题条高度**为死亡带。
+
+### 5.2 判据结论：功能设计遗漏（补齐）
+
+§3.3 的 `.titlebar-right-inset` 与契约 142 只解决了「标题条内控件被原生三键覆盖」这一面；「浮层画到标题条上时点击归属拖拽区还是浮层」这一面此前没有设计，属**功能设计遗漏**，本项补齐。
+
+### 5.3 落地实现（`src/renderer/src/styles/index.css`）
+
+```css
+/* Portal 浮层豁免标题条拖拽区（DotMenu / 对话框 / 选择器 / tooltip 等
+   createPortal 到 body 的层）…… */
+body > :not(#root) {
+  -webkit-app-region: no-drag;
+}
+```
+
+- **为什么用 `body > :not(#root)`**：应用全部浮层都 `createPortal` 到 `document.body`，是 `#root` 的兄弟节点；一条选择器即可覆盖全类浮层，且**只挖掉浮层自身矩形**——`.drag` 拖拽条不在浮层下的部分照旧可拖，窗口拖动与双击最大化行为不变；
+- **为什么不能整体移除 `.drag`**：拖拽条是窗口唯一拖动入口，浮层只是局部叠盖，`.drag` 与 `.drag button/input/select` / `.no-drag` 的既有语义原样保留；
+- 浮层自身的 hover/动画语义不受影响（`no-drag` 只改命中归属，不改绘制或指针事件）。
+
+### 5.4 复现与验证
+
+- **真机复现（本机同一构建）**：菜单向上展开被 `maxHeight` 夹到窗口顶端时，最顶项「重命名工作区」点击毫无反应（菜单不关、对话框不弹），同菜单第二项（y≈55，拖拽条外）正常进入二段确认态 —— 死区边界 = y < 40 = 标题条高度；
+- **最小 Electron 用例（隔离复现 + 修法验证）**：`frameless + titleBarStyle:'hidden'` 窗口内，浮层按钮位于拖拽条内时点击不触发（标题栏文案不变），给浮层容器加 `-webkit-app-region: no-drag` 后点击正常触发；同时双击标题条空白处仍能最大化 —— 证明拖拽区本身未被破坏；
+- **回归守卫**：`src/renderer/src/styles/titlebarDragRegion.test.ts` 四条静态契约（`.drag` 仍须声明 `drag`、`body > :not(#root)` 必须 `no-drag`、根节点仍为 `#root`、DotMenu 仍 portal 到 `document.body`），`npx vitest run src/renderer/src/styles/titlebarDragRegion.test.ts` **4 例全绿**；
+- **构建与类型**：`npm run build` 通过，产物 CSS 内含该规则；`npx tsc --noEmit -p tsconfig.web.json --composite false --incremental false` 零错误。
 
 > [← 返回总览](../index.md)

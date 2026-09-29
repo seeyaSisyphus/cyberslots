@@ -2,7 +2,7 @@
 /**
  * chatStore subagent card content merge：
  *   - task 卡终态 text 覆盖不得清掉 progress.tail
- *   - 后续 progress 追加去重上限 40
+ *   - 后续 progress 追加去重、尾窗按**行数**裁到 200（行数窗口，非内容刀口）
  *   - 普通工具卡保持整体替换语义
  */
 import { describe, expect, it } from 'vitest';
@@ -33,15 +33,18 @@ describe('foldMessage subagent progress merge', () => {
     expect(msg.content?.progress?.tail).toEqual(['a', 'b']);
   });
 
-  it('progress 增量追加并去重，上限 40', () => {
-    const tail = Array.from({ length: 39 }, (_, i) => `l${i}`);
-    const base = taskMsg({ progress: { line: tail[38]!, tail } });
-    const next = foldMessage([base], { type: 'tool.upsert', turnId: 1, toolCallId: 'task-1', content: { progress: { line: 'l39', tail: ['l38', 'l39', 'l40'] } } });
+  it('progress 增量追加并去重，尾窗 200 行（行数窗口，非内容刀口）', () => {
+    const tail = Array.from({ length: 199 }, (_, i) => `l${i}`);
+    const base = taskMsg({ progress: { line: tail[198]!, tail } });
+    const next = foldMessage([base], { type: 'tool.upsert', turnId: 1, toolCallId: 'task-1', content: { progress: { line: 'l199', tail: ['l198', 'l199', 'l200'] } } });
     const msg = next[0] as Extract<UnifiedMessage, { kind: 'tool_call' }>;
-    expect(msg.content?.progress?.tail).toHaveLength(40);
-    expect(msg.content?.progress?.tail?.[39]).toBe('l40');
-    expect(msg.content?.progress?.tail?.filter((l) => l === 'l38')).toHaveLength(1);
+    // 旧上限是 40（2026-09-23 按「能不截断则不截断」提到 200）：40 行在长任务里
+    // 看不到前因，而单行文本的行数成本很低。断言窗口**恰好**按行数裁到 200。
+    expect(msg.content?.progress?.tail).toHaveLength(200);
+    expect(msg.content?.progress?.tail?.[199]).toBe('l200');
+    expect(msg.content?.progress?.tail?.filter((l) => l === 'l198')).toHaveLength(1);
   });
+
 
   it('taskPrompt 不被后续回执/结果抹除（显式 undefined 也保留）', () => {
     const base = taskMsg({ taskPrompt: '审计代码', taskPromptTruncated: true, text: '派发回执' });

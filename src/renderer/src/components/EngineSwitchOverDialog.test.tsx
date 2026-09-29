@@ -2,7 +2,8 @@
 /**
  * EngineSwitchOverDialog 契约测试：
  * 1. tier==='over' 时渲染决策框，正文含预检给的三个数字（estTokens / window / 占比）；
- * 2. 「仅带最近 N 轮」→ 以 handover:{mode:'recent',turns:6} 调 sessionForkEngine 并清决策态；
+ * 2. 「正文全留」→ 以 handover:{mode:'keep-prose'} 调 sessionForkEngine 并清决策态
+ *    （2026-09-27 起它是唯一有损档，「仅带最近 N 轮」已删除）；
  * 3. 取消 → 绝不调 fork（不建会话），只清决策态；
  * 4. 无待决策项时不渲染任何 DOM（常挂载 + open 驱动）。
  */
@@ -12,7 +13,6 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
-  DEFAULT_ENGINE_SWITCH_RECENT_TURNS,
   type EngineSwitchPlan,
   type SessionMeta,
 } from '@shared/types';
@@ -114,16 +114,11 @@ describe('EngineSwitchOverDialog', () => {
     expect(text).toContain('156%'); // ratio 1.5625
   });
 
-  it('「仅带最近 N 轮」→ 以 recent 档 fork 并清决策态', async () => {
+  it('★ 已删除的「仅带最近 N 轮」不再出现（唯一有损档是 keep-prose）', async () => {
     const container = await mount(<EngineSwitchOverDialog />);
-    await act(async () => {
-      buttonByText(container, `仅带最近 ${DEFAULT_ENGINE_SWITCH_RECENT_TURNS} 轮`).click();
-    });
-
-    expect(forkEngine).toHaveBeenCalledWith(SID, TARGET, {
-      handover: { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS },
-    });
-    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    expect(container.textContent ?? '').not.toContain('仅带最近');
+    // 只剩「取消」（本 fixture 无 keepProseFit，见上方窗口未知用例）
+    expect([...container.querySelectorAll('button')].map((b) => b.textContent)).toEqual(['取消']);
   });
 
   it('取消 → 不 fork（不建会话）、只清决策态', async () => {
@@ -140,5 +135,114 @@ describe('EngineSwitchOverDialog', () => {
     useChatStore.setState({ engineSwitchOver: null });
     const container = await mount(<EngineSwitchOverDialog />);
     expect(container.querySelector('[role="dialog"]')).toBeNull();
+  });
+});
+/** 「正文全留」档的预检测算（与主进程 keepProseFitFor 同形）：窗口已知时才有。 */
+const FIT = { seedChars: 151_000, keptToolOutputs: 24, droppedToolOutputs: 7, droppedTurns: 0, truncated: false, keptSubagentOutputs: 3, historyImagesBridged: false };
+
+describe('EngineSwitchOverDialog · 正文全留档（keep-prose）', () => {
+  /** 预检给全量 over + 该档取舍（真实数字：留 24 条 / 丢 7 条 / 子代理 3 条全留）。 */
+  const withFit = (): void => {
+    useChatStore.setState({ engineSwitchOver: { sessionId: SID, engine: TARGET, plan: { ...PLAN, keepProseFit: FIT } } });
+  };
+
+  it('给出该档按钮与真实取舍：留多少条、丢多少条、子代理全留、本档实际 tokens', async () => {
+    withFit();
+    const container = await mount(<EngineSwitchOverDialog />);
+    const text = container.textContent ?? '';
+    // 按钮文案报**总数**（含豁免的子代理卡），故不写「最近 24 条」——豁免的那些
+    // 可以来自最早轮次，「最近」对它们不成立。
+    expect(text).toContain('正文全留（保留 24 条完整输出）');
+    expect(text).toContain('全部 42 轮的提问与回答、每条工具调用的标题都会带过去');
+    expect(text).toContain('较早的 7 条工具输出只保留标题行与改动标记');
+    expect(text).toContain('子代理/任务卡结论 3 条不受裁剪');
+    expect(text).toContain('151000'); // 该档真实字符数（≠ 全量档的 480000）
+    // 边界：全量档数字仍在，且**不再**出现「先压缩本会话再重试」这条无效建议
+    //（种子由 IR 历史全量重建，压缩不改交接量）。
+    expect(text).not.toContain('压缩');
+  });
+
+  it('点「正文全留」→ 以 keep-prose 档 fork 并清决策态', async () => {
+    withFit();
+    const container = await mount(<EngineSwitchOverDialog />);
+    await act(async () => {
+      buttonByText(container, '正文全留').click();
+    });
+
+    expect(forkEngine).toHaveBeenCalledWith(SID, TARGET, { handover: { mode: 'keep-prose' } });
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+  });
+
+  it('窗口未知（无 keepProseFit）→ 不提供该档，且**说明原因**（不得静默消失）', async () => {
+    // 本轮报障：手机端看到的正是「对话框里目标窗口 ——，且没有第三档」。窗口未知是
+    // 契约允许的（不猜值），但**必须说清为什么**，否则用户以为功能没做。
+    // 注意 window 必须真的缺席：默认 fixture 是带窗口的（128000），那样走不到这一支。
+    useChatStore.setState({
+      engineSwitchOver: { sessionId: SID, engine: TARGET, plan: { ...PLAN, window: undefined, ratio: undefined } },
+    });
+    const container = await mount(<EngineSwitchOverDialog />);
+    const text = container.textContent ?? '';
+    expect(text).not.toContain('正文全留（保留');
+    expect(text).toContain('这一档本次不可用');
+    expect(text).toContain('未上报上下文窗口');
+    expect(text).toContain('—'); // 窗口那一格如实显示破折号
+    expect(buttonByText(container, '取消')).toBeTruthy();
+    // 2026-09-27：「仅带最近 N 轮」已删除 → 窗口未知时**只剩「取消」**（文案须指向
+    // 真实出路：换窗口更大的引擎/模型）。
+    expect(text).not.toContain('仅带最近');
+  });
+
+  it('窗口已知但非 over（不弹本框的情形）不受影响：有 fit 时不出现「不可用」说明', async () => {
+    withFit();
+    const container = await mount(<EngineSwitchOverDialog />);
+    expect(container.textContent ?? '').not.toContain('这一档本次不可用');
+  });
+
+  it('该档自身也有损失时如实披露：整轮省略 / 尾部截断都写进框里', async () => {
+    useChatStore.setState({
+      engineSwitchOver: {
+        sessionId: SID,
+        engine: TARGET,
+        plan: { ...PLAN, keepProseFit: { ...FIT, droppedToolOutputs: 0, droppedTurns: 4, truncated: true } },
+      },
+    });
+    const container = await mount(<EngineSwitchOverDialog />);
+    const text = container.textContent ?? '';
+    expect(text).toContain('全部 38 轮的提问与回答、每条工具调用的标题都会带过去，工具输出一条不裁');
+    expect(text).toContain('正文本身已超出窗口，最早 4 轮仍会整轮省略');
+    expect(text).toContain('带过来的部分尾部还会截断');
+  });
+
+  it('kept=0 的会话（地板本身超预算，实测 77M 字符级）→ 按钮不写「保留 0 条」', async () => {
+    useChatStore.setState({
+      engineSwitchOver: {
+        sessionId: SID,
+        engine: TARGET,
+        plan: { ...PLAN, keepProseFit: { ...FIT, keptToolOutputs: 0, droppedToolOutputs: 1829, droppedTurns: 28 } },
+      },
+    });
+    const container = await mount(<EngineSwitchOverDialog />);
+    const text = container.textContent ?? '';
+    expect(text).toContain('正文全留（工具输出只留标题行）');
+    expect(text).not.toContain('保留 0 条');
+    expect(text).toContain('正文本身已超出窗口，最早 28 轮仍会整轮省略');
+  });
+
+  it('含图会话（预检不跑转写）→ 明确说清上面的条数只是上界', async () => {
+    useChatStore.setState({
+      engineSwitchOver: {
+        sessionId: SID,
+        engine: TARGET,
+        plan: { ...PLAN, keepProseFit: { ...FIT, historyImagesBridged: true } },
+      },
+    });
+    const container = await mount(<EngineSwitchOverDialog />);
+    expect(container.textContent ?? '').toContain('预检不做图片转写');
+  });
+
+  it('不含图转写的会话 → 不刷这句免责（数字是恒等值）', async () => {
+    withFit();
+    const container = await mount(<EngineSwitchOverDialog />);
+    expect(container.textContent ?? '').not.toContain('预检不做图片转写');
   });
 });

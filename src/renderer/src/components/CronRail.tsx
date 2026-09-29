@@ -21,7 +21,7 @@ import { rlog } from '../log/logger';
 import { BrandSpinner } from './brand';
 import { ENGINE_LABELS } from './EngineIcon';
 import { CollapsibleGroup } from './CollapsibleGroup';
-import { describeCrons, describeOnce } from '@shared/cronFmt';
+import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
 
 export interface CronRailView {
   /** 源会话（fork / 切引擎前的父会话）。 */
@@ -109,30 +109,37 @@ export default function CronRail({ sessionId }: { sessionId: string }): JSX.Elem
       <CollapsibleGroup expanded={open}>
         <div className="pb-2">
           <div className="space-y-0.5">
-            {view.tasks.map((task) => (
-              // 行首槽宽与上行图标同宽（w-3）+ 同 gap，任务名与标题第一个字对齐
-              <div key={task.id} className="flex items-center gap-2 px-3 py-0.5">
-                <span className="flex w-3 shrink-0 justify-center">
-                  <span className="h-1 w-1 rounded-full bg-ink-faint/50" />
-                </span>
-                <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px] text-ink">{task.name}</span>
-                {task.onceAt != null && (
-                  <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10.5px] leading-[16px] text-ink-soft">
-                    {t('cronKindOnce')}
+            {view.tasks.map((task) => {
+              // 无触发计划的任务：enabled 启停对它无作用（tick 永不命中），显示「手动」
+              // 而非「已停用」——后者会让用户以为「关了就不会再跑」，与列表页口径一致。
+              const noSchedule = cronTaskHasNoSchedule(task);
+              return (
+                // 行首槽宽与上行图标同宽（w-3）+ 同 gap，任务名与标题第一个字对齐
+                <div key={task.id} className="flex items-center gap-2 px-3 py-0.5">
+                  <span className="flex w-3 shrink-0 justify-center">
+                    <span className="h-1 w-1 rounded-full bg-ink-faint/50" />
                   </span>
-                )}
-                {!task.enabled && (
-                  <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10.5px] leading-[16px] text-ink-faint">
-                    {task.onceAt != null && task.lastRunAt ? t('cronRailDone') : t('cronRailDisabled')}
+                  <span className="min-w-0 flex-1 truncate text-[12px] leading-[18px] text-ink">{task.name}</span>
+                  {task.onceAt != null && (
+                    <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10.5px] leading-[16px] text-ink-soft">
+                      {t('cronKindOnce')}
+                    </span>
+                  )}
+                  {!task.enabled && !noSchedule && (
+                    <span className="shrink-0 rounded-full bg-bg-active px-1.5 text-[10.5px] leading-[16px] text-ink-faint">
+                      {task.onceAt != null && task.lastRunAt ? t('cronRailDone') : t('cronRailDisabled')}
+                    </span>
+                  )}
+                  <span className="shrink-0 text-[11px] leading-[18px] text-ink-faint">
+                    {task.onceAt != null
+                      ? describeOnce(task.onceAt, lang)
+                      : noSchedule
+                        ? t('cronKindManual')
+                        : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
                   </span>
-                )}
-                <span className="shrink-0 text-[11px] leading-[18px] text-ink-faint">
-                  {task.onceAt != null
-                    ? describeOnce(task.onceAt, lang)
-                    : describeCrons(task.crons?.length ? task.crons : [task.cron], lang)}
-                </span>
-              </div>
-            ))}
+                </div>
+              );
+            })}
           </div>
 
           <div className="mt-1.5 flex flex-wrap items-center justify-end gap-1.5 px-3">

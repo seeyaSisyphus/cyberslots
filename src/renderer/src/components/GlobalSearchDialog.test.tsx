@@ -81,6 +81,8 @@ beforeEach(() => {
     ...window.cyberslots,
     sessionMarkRead: vi.fn().mockResolvedValue(undefined),
     sessionMessagesGet: vi.fn().mockResolvedValue([]),
+    // hydrateSession 先补拉影子 git 判拒（工作区级只读状态），缺了会中断整条水合。
+    sessionShadowRefusal: vi.fn().mockResolvedValue(null),
     sessionSearch: vi.fn().mockImplementation(async ({ query }: { query: string }): Promise<SearchHit[]> => {
       if (query === '搜索') {
         return [
@@ -203,7 +205,7 @@ describe('GlobalSearchDialog', () => {
     expect(container.textContent).not.toContain('标题匹配');
   });
 
-  it('renders 768px width matching composer and differentiates clear vs esc close buttons', async () => {
+  it('renders 768px width with an X close button and never grows an in-input clear button', async () => {
     const onClose = vi.fn();
     const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
     const input = container.querySelector('input')!;
@@ -212,33 +214,50 @@ describe('GlobalSearchDialog', () => {
     const dialogFrame = container.querySelector('[role="dialog"]') ?? container.firstElementChild;
     expect(dialogFrame?.className).toContain('w-[768px]');
 
-    // 2. 初始空查询状态：只有 Esc 退出键帽按钮，没有清空按钮
-    const escBtn = container.querySelector('button[aria-label="退出"]') as HTMLButtonElement;
-    expect(escBtn).not.toBeNull();
-    expect(escBtn.textContent).toContain('Esc');
+    // 2. 空查询：关闭控件是右上角 X 图标按钮（不再渲染 Esc 键帽文字）
+    const closeBtn = container.querySelector('button[aria-label="退出"]') as HTMLButtonElement;
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn.textContent).toBe('');
+    expect(closeBtn.querySelector('svg')).not.toBeNull();
     expect(container.querySelector('button[aria-label="清空"]')).toBeNull();
 
-    // 点击 Esc 键帽触发关闭
+    // 点击 X 触发关闭
     await act(async () => {
-      escBtn.click();
+      closeBtn.click();
     });
     expect(onClose).toHaveBeenCalledTimes(1);
 
-    // 3. 键入内容：清空按钮浮现
+    // 3. 键入内容后输入框内不得再浮现任何一键清空控件（清空只走键盘全选删除）
     await act(async () => {
       typeInput(input, '搜索');
       await vi.advanceTimersByTimeAsync(300);
     });
-    const clearBtn = container.querySelector('button[aria-label="清空"]') as HTMLButtonElement;
-    expect(clearBtn).not.toBeNull();
-
-    // 点击清空按钮：输入框清空，清空按钮消失，Esc 退出键帽依然存在
-    await act(async () => {
-      clearBtn.click();
-    });
-    expect(input.value).toBe('');
+    expect(input.value).toBe('搜索');
     expect(container.querySelector('button[aria-label="清空"]')).toBeNull();
-    expect(container.querySelector('button[aria-label="退出"]')).not.toBeNull();
+    // 顶部搜索行只剩「关闭」一个按钮：输入框右侧不得再挂任何清空控件
+    const headerRow = input.parentElement!;
+    const headerButtons = [...headerRow.querySelectorAll('button')];
+    expect(headerButtons).toHaveLength(1);
+    expect(headerButtons[0]!.getAttribute('aria-label')).toBe('退出');
+  });
+
+  it('closes on Escape even while the input holds text (no clear-first ladder)', async () => {
+    const onClose = vi.fn();
+    const { container } = await mount(<GlobalSearchDialog open onClose={onClose} />);
+    const input = container.querySelector('input')!;
+
+    await act(async () => {
+      typeInput(input, '搜索');
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(input.value).toBe('搜索');
+
+    // DialogFrame 在 document 捕获阶段接管 Escape：有内容也直接关闭，绝不先清空内容
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(input.value).toBe('搜索');
   });
 });
 

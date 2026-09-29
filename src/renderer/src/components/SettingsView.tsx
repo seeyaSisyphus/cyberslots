@@ -1282,7 +1282,7 @@ function BrowserDesktopSection({ settings, commit }: PaneProps): JSX.Element {
             <div className="text-ui font-medium">{t('controlGlowLabel')}</div>
             <div className="mt-0.5 text-[11.5px] text-ink-faint">{t('controlGlowHint')}</div>
             <Select
-              value={settings.controlGlow === 'off' || settings.controlGlow === 'browser' || settings.controlGlow === 'computer' ? settings.controlGlow : 'both'}
+              value={settings.controlGlow === 'both' || settings.controlGlow === 'browser' || settings.controlGlow === 'off' ? settings.controlGlow : 'computer'}
               onChange={(v) =>
                 commit({
                   controlGlow:
@@ -3204,7 +3204,10 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
   const efforts = effortOptions(engine, def.modelId ?? '');
   // dsh 目录冷启动拉取在途（dsh web spawn 可达十几秒）——显「读取中」并禁用，防误判永远拉不到。
   const dshPending = engine === 'dsh' && dshCatalogLoading && !(dshCatalog && !dshCatalog.error && dshCatalog.models.length > 0);
-  const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string }>): void => {
+  // 未配置时的「实际会用什么」：取 dsh 清单里 isDefault 标记项（实测 = standard）。
+  // 胶囊直接把它作为选中项，故不再需要「跟随默认」这种含糊文案。
+  const dshDefaultPreset = dshCatalog?.presets.find((p) => p.isDefault) ?? dshCatalog?.presets[0];
+  const patch = (p: Partial<{ modelId: string; effort: string; systemPrompt: string; agentPreset: string }>): void => {
     // 只提交本引擎条目（SettingsStore.set 按引擎合并）：避免用本地快照的整表
     // 覆盖另一端（手机端 RPC settings.update）刚改的其它引擎默认值。
     void saveSettings({ engineDefaults: { [engine]: { ...def, ...p } } });
@@ -3261,6 +3264,30 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             ))}
           </Select>
         </label>
+        {/* dsh 专属：agent preset（标准/极简/…）。仅 dsh 渲染 —— 其余引擎无此概念。
+            用滑动胶囊（与设置页其它枚举项、新建页引擎选择同款），而非下拉：
+            模式是「会话身份」且档位少，胶囊能一眼看全并可直点。 */}
+        {engine === 'dsh' && (dshCatalog?.presets?.length ?? 0) > 0 && (
+          <div className="flex items-start gap-2">
+            <span className="w-24 shrink-0 pt-1.5 text-[12px] text-ink-soft">{t('agentPreset')}</span>
+            <div className="min-w-0 flex-1">
+              <Segmented
+                value={def.agentPreset ?? dshDefaultPreset?.id ?? ''}
+                options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: p.label ?? p.id }))}
+                onChange={(id) => patch({ agentPreset: id })}
+              />
+              <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{t('agentPresetLocked')}</p>
+            </div>
+          </div>
+        )}
+        {engine === 'dsh' && dshCatalog?.presetsDegraded && (
+          <p className="pl-26 text-[11px] leading-4 text-warn">{t('agentPresetDegraded')}</p>
+        )}
+        {/* dsh 宿主不可用：显式告知（此前静默 —— 目录为空则模式行整段不渲染，
+            用户只看到「控件不见了」）。与新建页同一条文案键。 */}
+        {engine === 'dsh' && dshCatalog?.error && (
+          <p className="pl-26 text-[11px] leading-4 text-warn">{t('dshUnavailable', { reason: dshCatalog.error })}</p>
+        )}
         <label className="flex items-start gap-2">
           <span className="w-24 shrink-0 pt-2 text-[12px] text-ink-soft">{t('engineSystemPrompt')}</span>
           <div className="min-w-0 flex-1 space-y-1.5">
@@ -3618,7 +3645,8 @@ function ClaudeConfigCard({ snap }: { snap: ClaudeConfigSnapshot }): JSX.Element
 
 /** DSH (deepseek-harness) 区块 — 预览引擎：dshEnabled 总开关 + CLI 路径/源码目录
  *  覆盖（本程序侧 settings，仅对新开会话生效）；凭据/模型完全委托 DSH 自身
- * （host 配置 llm.providers/models），本程序只读不写 DSH_HOME。
+ * （host 配置 llm.providers/models），本程序只读既有会话与凭据；仅为跨引擎交接
+ *  写入本会话自己的新会话文件（见 src/main/engine/codec/dshCodec）。
  *  snap 对 undefined 防御 — 主进程 dsh 探测未填充时不炸。 */
 function DshConfigCard({ snap }: { snap: DshConfigSnapshot | undefined }): JSX.Element {
   const t = useT();
@@ -4718,7 +4746,10 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
           const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
           const mOpts = modelOptions(d.engine);
           const effOpts = effortOptions(d.engine, d.modelId);
-          // dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）。
+          // dsh 仅执行者（Builder）角色可选。理由已更新（不再是「minimal 持久
+          // shell 起不了就绪态」）：只读角色在 dsh 侧拿不到引擎级只读约束
+          //（无 planMode 通道，沙箱恒 workspace-write，只读靠提示词护栏）。
+          // 放开与否待实测，见 shared/race.ts 的 readOnlyMode 注释。
           const dshBlocked = role !== 'builder';
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">

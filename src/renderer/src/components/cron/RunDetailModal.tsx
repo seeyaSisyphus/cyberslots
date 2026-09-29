@@ -241,11 +241,15 @@ export function RunDetailModal({
                         </div>
                       )}
                       {/* 交接台账（有值才渲染）：换引擎的 item 由主进程写实际口径 ——
-                          全量档报「N 轮 ≈ tokens」，recent 档连省略轮数一并如实披露。
+                          全量档报「N 轮 ≈ tokens」，正文全留档连留/裁条数一并如实披露。
                           原生档（native）**不报 token**（其种子字符数含 base64 图片，
                           换算会夸大数个数量级），改披露交接了什么（件数缺省按 0）。 */}
                       {item.handover && (
                         <div className="ml-[22px] mt-0.5 text-[11px] leading-relaxed tabular-nums text-ink-faint">
+                          {/* 逐档枚举（`EngineSwitchHandoverMode` 全值域）。**else 是「旧档」**：
+                              历史 cron-runs.json 里仍有已下线的 `mode:'recent'` 记录，落进 else
+                              被报成 keep-prose 就是账目撒谎 —— 故 else 文案专指「已下线的旧档」。
+                              keep-prose 的 {kept}/{dropped} 是真账（回执 2026-09-27 补的字段）。 */}
                           {item.handover.native === true
                             ? t('cronHandoverLedgerNative', {
                                 turns: fmtInt(item.handover.turns),
@@ -258,10 +262,17 @@ export function RunDetailModal({
                                   turns: fmtInt(item.handover.turns),
                                   tokens: fmtTokens(item.handover.estTokens),
                                 })
-                              : t('cronHandoverLedgerRecent', {
-                                  turns: fmtInt(item.handover.turns),
-                                  dropped: fmtInt(item.handover.droppedTurns),
-                                })}
+                              : item.handover.mode === 'keep-prose'
+                                ? t('cronHandoverLedgerKeepProse', {
+                                    turns: fmtInt(item.handover.turns),
+                                    tokens: fmtTokens(item.handover.estTokens),
+                                    kept: fmtInt(item.handover.keptToolOutputs ?? 0),
+                                    dropped: fmtInt(item.handover.droppedToolOutputs ?? 0),
+                                  })
+                                : t('cronHandoverLedgerLegacy', {
+                                    turns: fmtInt(item.handover.turns),
+                                    dropped: fmtInt(item.handover.droppedTurns),
+                                  })}
                         </div>
                       )}
                     </div>

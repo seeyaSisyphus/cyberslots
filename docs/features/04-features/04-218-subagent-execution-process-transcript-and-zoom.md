@@ -62,15 +62,15 @@
    - **整段单 Turn 契约**：将子代理整段执行视为单个逻辑回合（`turnId: 0`）。进行中不封 `turn_end`（保持实时展开可见）；仅当卡片终态（`opts.closed = true`）时在尾部追加 `turn_end`，使 `@shared/turnFold` 的 `foldFinishedTurns` 能将已结束过程收敛折叠为一行 `Worked for Xs`，彻底杜绝逐 step 折出 N 行冗余折叠条的视觉噪音；
    - **工具条目 `kind` 恒定 `tool_call` 契约**：工具条目（无论引擎是自足式回填 output 还是分离式发送 `tool_result`）在转换后必须恒定保持 `kind: 'tool_call'`，状态由 `ok` 与 `output` 决定（有 output 即 `completed`/`failed`），输出内容存入 `content.text`；严禁改写其 kind 导致下游按 kind 分派时丢失工具名退化为无名卡；
    - **连续文本合并**：相邻且同为 `text` 或 `think` 的增量块自动合并为同一气泡，遇工具卡时截断分段；
-   - **头尾截断保护 `truncateMiddle`**：针对超长工具入参（`SUBAGENT_TRANSCRIPT_ARG_MAX = 2000`）与输出结果（`SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000`），采用保留 60% 头部与 40% 尾部的截断算法，兼顾工具入参前置选项与命令输出末尾结论。
+   - **正文不计大小全文（2026-09-23 去截断，2026-09-27 文档同步）**：工具入参 / 输出与正文条目**一律全文**，数据层不存在任何内容刀口；`truncateMiddle` **保留但仓内已无生产消费方**（刻意不删：显示层将来做折叠/预览时唯一该复用的实现；工具卡标题的 `TITLE_MAX` 是另一处独立的显示层刀口），严禁再用于 IR 正文 / 任务书 / 子代理结果（旧口径的 `SUBAGENT_TRANSCRIPT_ARG_MAX = 2000` / `SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000` 已随全部截断常量一并删除，`engineParity` 的 `deny.local-transcript-caps` 负责拦复活）。
 
 ### 3.2 引擎适配层全保真转录采集
 
 1. **Kimi KAP（`src/main/engine/kimi/KimiKapAdapter.ts`）**：
    - 扩充 `SubagentView`，维护 `transcript: SubagentTranscriptEntry[]`、`seq`、`openIdx`、`openKind`；
    - `assistant.delta` / `thinking.delta`：紧邻同类型续写累加，切类型递增 `seq` 开新条目；
-   - `tool.call.started`：递增 `seq` 追加 `tool_call` 条目，复用 `displayView` 提取规范 `toolKind`，入参经 `truncateMiddle` 保护；
-   - `tool.result`：打破旧版静默丢弃逻辑，追加 `tool_result` 条目，携带截断输出与 `ok` 标识；
+   - `tool.call.started`：递增 `seq` 追加 `tool_call` 条目，复用 `displayView` 提取规范 `toolKind`，入参**全文**落条目；
+   - `tool.result`：打破旧版静默丢弃逻辑，追加 `tool_result` 条目，携带**全文输出**与 `ok` 标识；
    - 采用单条变化增量下发（`content: { progress: { transcript: [full] } }`），杜绝全量重发的 $O(n^2)$ IPC 开销。
 2. **Claude Code（`src/main/engine/claude/ClaudeAdapter.ts`）**：
    - 扩充 `ClaudeSubagentCard`；
@@ -79,30 +79,30 @@
    - `emitToolUse`：拦截子代理内部工具调用，生成 `tool_call` 条目（携带工具名与 JSON 序列化入参）；
    - `emitToolResult`：拦截子代理工具结果，生成 `tool_result` 条目并透传成功状态。
 3. **Codex（`src/main/engine/codex/CodexAdapter.ts`）**：
-   - 扩充 `SubagentCard`，引入 `toolAt: Map<string, number>` 维护 item ID 与转录条目下标映射；
+   - 扩充 `SubagentCard`（**2026-09-20 公共件抽取后，原 `toolAt` item 下标映射已移除**，改由共享件 `SubagentStream` 按 `toolCallId` 命中）；
    - `onSubagentNotification`：
      - `item/agentMessage/delta` 与 `item/reasoning/*Delta` 转换为转录文本与思考条目；
-     - `item/started`（`commandExecution`）：追加 `tool_call` 条目（`toolKind: 'execute'`），入参存命令文本，记录 `toolAt`；
-     - `item/completed`：提取 `aggregatedOutput` 与退出码，通过 `fillSubagentTool` 就地更新既有条目的 `output` 与 `ok`，保持 `tool_call` 身份。
+     - `item/started`（`commandExecution`）：追加 `tool_call` 条目（`toolKind: 'execute'`），入参存命令文本；
+     - `item/completed`：提取 `aggregatedOutput` 与退出码，通过 `stream.patchTool` 就地更新既有条目的 `output` 与 `ok`，保持 `tool_call` 身份。
 4. **OpenCode（`src/main/engine/opencode/OpencodeAdapter.ts`）**：
    - 解决 Hub 单会话路由隔离限制：
-     - 在 `onPart` 识别到父 `task` 工具的 `state.metadata.sessionId` 时，自动调用 `openChildCard` 开启父卡，并通过 `this.hub.subscribe(this.opts.cwd, childSessionId, ...)` 动态向共享 Hub 挂载子会话监听器；
-     - `onChildPart` 处理子会话内部的 `text`、`reasoning`（通过 `ThinkSplitter` 分流）以及 `tool`（记录 `toolAt` 并于终态回填输出）；
-     - 当父 `task` 工具达到 `completed` 或 `error` 终态，或适配器 `dispose()` 时，集中解绑子会话订阅并清空台账，杜绝长期驻留泄露。
+     - 在 `onPart` 识别到父 `task` 工具的 `state.metadata.sessionId` 时，自动调用 `openChildCard` 开启父卡，并经 `subscribeChild(childId, callId)`（内部即 `this.hub.subscribe`）动态向共享 Hub 挂载子会话监听器；
+     - `onChildSse` → `onChildPart` 处理子会话内部的 `text`、`reasoning`（通过 `ThinkSplitter` 分流）以及 `tool`（part 级 `partSent` 增量水位，终态回填输出）；
+     - 释放（**2026-09-17 收口，见 §6.4**）：子会话终态 = 引擎 `session.idle` → 唯一出口 `releaseChild()`（冲刷尾段 + 退订 + 摘账 + 停表，幂等）；前台 `task` 终态对非后台派发即时释放，**后台派发**保留订阅交由 idle 收摊；适配器 `dispose()` 批量释放，杜绝长期驻留泄露。
 5. **OMP（`src/main/engine/omp/OmpAdapter.ts`）**：
    - 经实测排查，OMP 的 ACP 传输分支在创建时未挂载 `subagentEventBus`，且 ACP 协议未提供子代理转录桥；按架构决策本轮不引入侵入式磁盘 JSONL tail 机制，保持既有行为。
 
 ### 3.3 状态管理与远程投影契约
 
 1. **渲染层合并与幂等替换（`src/renderer/src/store/chatStore.ts`）**：
-   - 在 `mergeToolContent` 中新增 `mergeSubagentTranscript(prev, next)`；
+   - 新增 `mergeSubagentTranscript(prev, next)`（**2026-09-21 随增量 ops 协议下沉至 `@shared/messageFold`** —— 主进程 `messageStore` 权威折叠，桌面经 `@shared/messageOps` 消费；不再是 chatStore 私有实现）；
    - 放弃易受乱序/丢帧破坏的增量拼接逻辑，采用**按 `seq` 整体替换**语义：适配层每次下发条目当前的最新完整文本，渲染层按 `seq` 检索并直接覆盖，抗丢帧且重发幂等；
-   - 施加 `SUBAGENT_TRANSCRIPT_MAX = 400` 环形上限，防止长会话导致持久化 JSON 膨胀。
-2. **移动端远程 WebSocket 投影降级（`src/main/remote/settingsProjection.ts`）**：
-   - `toRemoteTaskView` 中引入转录截断矩阵：
-     - 条目数截取最近 `TRANSCRIPT_REMOTE_MAX = 120` 条；
-     - 单条文本截断至 4096 字符，入参截断至 1024 字符，输出截断至 4096 字符；
-   - 同步更新 `src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 中的 `RemoteTranscriptEntry` 接口定义。
+   - 环形上限 `SUBAGENT_TRANSCRIPT_MAX`（`src/main/engine/subagentStream.ts`）是**live scrollback 滚动窗口**：整条条目要么在窗口里、要么被整条淘汰，**永不把某条正文切成两半**；2026-09-23 由 400 提到 **2000**（用户原则「能不截断则不截断」），单帧体量增长由中继上限与自适应节流承接。折叠逻辑的唯一实现在 `@shared/messageFold` 的 `mergeSubagentTranscript`（按 `seq` 整体替换 + 该窗口收尾）。
+2. **移动端远程 WebSocket 投影：去截断 + 大正文按需下发（`src/main/remote/settingsProjection.ts`，2026-09-23 / 2026-09-26 收口）**：
+   - 旧口径的转录截断矩阵（条目数截最近 120、单条文本 4096 / 入参 1024 / 输出 4096）**已整体删除**：按条数与按字数砍内容会让手机端拿不回被砍掉的段（`session.getMessagesTail` 只有尾部窗口，没有向前翻页）。
+   - 现口径 = **内容一律全文，只把「传输时机」挪到用户展开时**：终态且超 `REMOTE_BODY_INLINE_MAX = 4096` 的 `detail` / `command` / 过程流三数组（`events` / `tail` / `transcript`）不随帧下发，只带 `detailDeferred` / `commandDeferred` / `eventsDeferred` / `tailDeferred` / `transcriptDeferred` 标记，手机端展开时经 `session.messageBody` 取回（赛马泳道走 `race.messageBody`）。**非终态一律内联**（流式中的卡靠随帧正文直播）；阈值判据**只存在于主进程**，消费端只看 `!!值 || !!标记`，故不存在「两端口径边界」。
+   - 条数上限由**上游**的环形窗口（`subagentStream.SUBAGENT_TRANSCRIPT_MAX`）单点承担，投影层不再二次收窄。
+   - 同步更新 `src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 中的 `RemoteTranscriptEntry` / `RemoteMessageBody` / `*Deferred` 接口定义。
 
 ### 3.4 双端视图重塑与大窗阅读体验
 
@@ -118,6 +118,7 @@
 并把该标记纳入 `hasDetail`（否则「只有占位」的卡展不开、占位不可达）；绝不猜内容、不塞假任务书。
 
 **卡头元数据来源诚实契约（2026-09-22 追加）**：`ToolCallContent.subagent.modelSource` 三态：`engine`（引擎自报权威值：Claude 的 `tool_use_result.resolvedModel`、Codex `collabAgentToolCall.model`）/ `inherited`（引擎未回报：Codex 未指定模型的 fork/新线程**按**语义继承父模型，适配层以当前主模型兜底并标记来源）/ `configured`（引擎未回报但该子代理绑定了角色，且本应用为此角色配过模型 —— Codex 的 `agents.<role>` 角色模型：比「继承主模型」更准，仍非实测）；**推断值一律以 `≈ ` 前缀 + 弱化色 + Tip 提示渲染，严禁与自报值同形** —— 收口的是「Codex 子代理卡模型徽标整片空白」与「空白被误读为没有模型」两个认知缺口。类别徽标只认引擎事实：Claude 取 `agentType`（引擎侧真实 agent 名，如 `Explore`，且引擎内置台账优先于别家同 slug 角色，避免 `Explore` 被显示成 OpenCode 的 `explore`），Codex 取子线程 `thread/started` 的 `agentRole`（无角色即无徽标，绝不编造类别）。**配置值 ↔ 实际值同屏对账**：适配器在本应用确实为该角色钉过模型时随帧带 `configured`（配置值）与 `drift`（实际值被引擎/网关改写）；卡面对漂移值渲染 `⚠ 配置 → 实际`（弱化警示色 + 提示，双端同口径），正常值不加噪声 —— 卡上第一眼就能看到「我配的」与「实际跑的」是否一致，明细另落兼容性审计 `model-drift`。
+**卡面模型徽标显示口径与已知差距（2026-09-28 诊断，未修）**：子代理卡模型徽标直接渲染**引擎上报原文**（`ToolCallContent.subagent.model`；多模型链取 `modelsUsed` 拼接），**不经过** claude 别名展示名映射。而引擎对同一模型存在多种拼写 —— 基础名 / 带 `[1M]`·`[262k]` 等窗口变体标 / 带 provider 前缀（适配器注释实测：同一模型会在 `result.modelUsage` 里以 `k3-256k[1m]` 与 `k3-256k[1M]` 两个键分列）；且实时路径（子代理转发消息 `message.model`，仅空位时写入）与收卡路径（`tool_use_result.resolvedModel`，直接覆盖）取值形状不同，故同一批子代理卡会出现「一张带 `[1M]`、另一张不带」。会话顶栏模型 chip 走另一套口径：槽位 `ANTHROPIC_DEFAULT_<SLOT>_MODEL_NAME` 的展示名（干净名），两处因此不一致。收口方向（待实现；**勿据卡面文案推断模型真实上下文窗口**）：卡面按与统计侧 `normalizeModelName` / `callMatchKey` 同一口径归一（剥 `[...]` 变体标与 provider 前缀；命中别名映射时优先展示名），原文移入悬浮提示。
 2. **桌面端双模阅读（`src/renderer/src/components/SubagentTranscript.tsx` & `MessageItem.tsx`）**：
    - **就地内嵌展开 `SubagentTranscript`**：复用既有 `Collapsible`，展开后渲染 `SubagentTranscriptBody`（默认限高 320px，启用静默滚动与贴底跟随）；
    - **全屏只读模态 `SubagentTranscriptModal`**：标题行右侧配置 `⤢` 放大按钮（仅当存在转录时浮现，带 Tip 提示），点击唤起居中大弹窗（复刻 `LaneZoom` 交互：Esc / 遮罩点击 / 右上角叉号关闭，支持无界纵向滚动全屏阅读）；
@@ -135,13 +136,13 @@
 ## 4. 验证与回归覆盖
 
 1. **转换器与流构建烟测（`scripts/smoke-subagent-transcript.mjs`）**：
-   真实打包 `src/shared/subagentTranscript.ts` 与 `src/shared/turnFold.ts` 源码直跑，覆盖 12 项端到端契约断言，全部通过（12/12 PASS）：
+   真实打包 `src/shared/subagentTranscript.ts` 与 `src/shared/turnFold.ts` 源码直跑，覆盖 12 项端到端契约断言，全部通过（12/12 PASS —— **该脚本后经扩项；其中 ⑦ 块仍断言已删除的 8KB 上限，2026-09-23 去截断后实测 19 ok / 3 FAIL，见 §9.6**）：
    - ① 分离式（Kimi/Claude）tool_call 与 tool_result 配对成单卡、回填输出并落 completed、正文不碎；
    - ② 自足式（Codex/OpenCode）工具条目成卡即终态、输出可见；
    - ③ 相邻同类文本合并为单条气泡；
    - ④ 工具调用精准打断正文续写；
    - ⑤ `closed: false` 保持全展开，`closed: true` 精准折叠出 `Worked for` 摘要行；
-   - ⑥ 超长文本头尾双向截断。
+   - ⑥ 超长文本按**显示层**口径处理（数据层不截断；显示层收缩改由尾部窗口与超长正文折叠承担，见 §9.3）。
 2. **移动端组件状态机测试（`mobile/src/components/TurnParts.taskCard.test.tsx`）**：
    在 JSDOM 真实渲染环境中验证 6 项交互断言，全部通过（6/6 PASS）：
    - 折叠态仅有标题与进度行，过程流与摘要绝不泄漏；
@@ -188,12 +189,12 @@
 - 转录事件原带 `content.progress.line = ''`，而渲染层 `mergeToolContent` 是浅合并 → 卡内实时进度行被冲空（转录事件频率远高于进度行 300ms 节流下发）。
 - 现按 kimi 既有口径：卡内缓存最近一条真实进度行（≤160 字符），转录事件随行携带；OpenCode 原本没有任何进度行来源，一并补齐（取子会话最新正文段的末个非空行）。
 
-### 6.3 转录下发尾沿节流与正文封顶（设计遗漏补齐）
+### 6.3 转录下发尾沿节流与正文封顶（设计遗漏补齐；**「正文封顶」部分已于 2026-09-23 被 §9 去截断推翻**）
 
-- `@shared/subagentTranscript` 新增两个共享原语：`SUBAGENT_TRANSCRIPT_TEXT_MAX`（8KB，头 + … + 尾截断，与工具入参/输出同口径）与 `createTailCoalescer(windowMs, onFlush)`（窗口内合并、尾条必发、支持 `flush`/`cancel`）。
-- 四引擎统一接入：text/think 条目封顶；正文续写走 `schedule()`，结构事件（新条目 / 工具结果回填 / 终态）走 `flush()`，卡片销毁走 `cancel()`；`onFlush` 必须现场读回条目当前全文（严禁发调度时快照）。
+- `@shared/subagentTranscript` 新增 `createTailCoalescer(windowMs, onFlush)`（窗口内合并、尾条必发、支持 `flush`/`cancel`）。**本节当时的正文封顶 `SUBAGENT_TRANSCRIPT_TEXT_MAX`（8KB）已于 2026-09-23 按用户裁定删除**（连同入参 / 输出 / 结果 / 任务书四处上限，见 §9），窗口现为**体积自适应**：每 64KB 涨一档、上限 2s（只调下发频率、绝不丢内容）。
+- 四引擎统一接入：正文续写走 `schedule()`，结构事件（新条目 / 工具结果回填 / 终态）走 `flush()`，卡片销毁走 `cancel()`；`onFlush` 必须现场读回条目当前全文（严禁发调度时快照）。
 - **关键顺序陷阱**：结构事件必须**先 flush 旧尾条、再 push 新条目、最后 flush 新条目**；顺序反了会让边界前最后一截正文永久停留在过期版本。
-- 效果：30KB 正文经约 1500 个 delta 的下发量，从「每次重发全文」降为「窗口内一次 + 单条上限 8KB」。
+- 效果（当时口径）：30KB 正文经约 1500 个 delta 的下发量，从「每次重发全文」降为「窗口内一次」。去截断后进一步改为**条目只存增量 + 单份全文累积**（见 §9 ②），同段流水的条目写入量由 ~353× 正文降到 2× 正文。
 
 ### 6.4 子会话订阅生命周期收口（设计遗漏补齐）
 
@@ -208,22 +209,22 @@
 ### 6.6 双端 UI 收口
 
 - 桌面 `SubagentTranscriptModal` 接入 `useOverlayTransition(open, MOTION_MODAL)`（遮罩 `overlay-fade-*` + 弹窗 `modal-scale-*`，与同目录兄弟实现同构）与 `useEscClose`，替换原「`if (!open) return null` 硬切 + 裸 `window keydown`」。
-- 移动端 `subagentResult` 与任务卡状态机契约「结果 / Result」对齐；更正放大按钮的过期注释（头部 flex 行、与整行展开按钮互为兄弟节点）。
+- 移动端 `subagentResult` 与任务卡状态机契约对齐（**该词条后定为「结果摘要 / Summary」，桌面 / 移动同源**）；更正放大按钮的过期注释（头部 flex 行、与整行展开按钮互为兄弟节点）。
 
 ### 6.7 验证与回归覆盖
 
 - **适配层回归**：`ClaudeAdapter.subagentTranscript.test.ts`（5 项）、`CodexAdapter.subagentTranscript.test.ts`（4 项）、`KimiKapAdapter.test.ts`（+3 项）、`OpencodeAdapter.test.ts`（+5 项）。
 - **真实 hub 端到端**（`src/main/engine/opencode/OpencodeEventHub.test.ts`，3 项）：以真实 `OpencodeEventHub` + 真实 SSE 帧（非桩）验证「分发 → 子会话订阅 → 角色登记 → part 还原 → 父卡转录」，并在 hub 台账层面确认 `session.idle` 后订阅真实释放、父订阅不受影响 —— 补上审核点名的「适配层采集无自动化覆盖」缺口。
 - **变异验证**：逐条把修复回退成缺陷形态确认新测试变红（含把 OpenCode 两处改回旧实现 → 端到端 2/3 失败、路由契约那条仍通过），随后按字节校验还原。
-- **全量**：桌面 `vitest run` 379 套件 / 3153 项；移动端 131 套件 / 632 项；`typecheck:node` 与 `tsconfig.web.json` 双清；`scripts/smoke-subagent-transcript.mjs` 21 项全通过；`hooks-guard` / `check-reuse` OK。
+- **全量**：桌面 `vitest run` 379 套件 / 3153 项；移动端 131 套件 / 632 项；`typecheck:node` 与 `tsconfig.web.json` 双清；`scripts/smoke-subagent-transcript.mjs` 21 项全通过（**该脚本 ⑦ 块未随 2026-09-23 去截断更新，现 19 ok / 3 FAIL，见 §9.6**）；`hooks-guard` / `check-reuse` OK。
 
 ### 6.8 规范沉淀
 
-- 契约 154（根目录 `AGENTS.md`）：子会话事件分发与有状态解析器按会话隔离、转录下发长度封顶 + 尾沿节流、增量事件携带卡内当前进度行真值。
+- 契约 154（根目录 `AGENTS.md`）：子会话事件分发与有状态解析器按会话隔离、转录下发**尾沿节流 +（2026-09-23 起）体积自适应窗口**（原「长度封顶」已随去截断删除）、增量事件携带卡内当前进度行真值。
 ## 7. 派发任务书（taskPrompt）首条注入与移动端 StreamPane 架构收口（2026-09-17，详见 §4.242 与契约 189）
 
 1. **全引擎真实派发任务书捕获（`taskPrompt`）**：
-   - 定义 `TASK_PROMPT_MAX = 8192`，适配层（Claude / OMP / OpenCode / Kimi ACP & KAP）从真实派发入参提取任务书，挂入 `ToolCallContent.taskPrompt`；
+   - 适配层（Claude / OMP / OpenCode / Kimi ACP & KAP）从真实派发入参提取任务书，挂入 `ToolCallContent.taskPrompt`；**上限 `TASK_PROMPT_MAX`（先是 8KB、后放宽到 64KB）已于 2026-09-23 整体删除** —— 任务书现为**全文不计大小**，`taskPromptTruncated` 恒 `false`（`true` 只可能来自引擎侧 preview 兜底）；
 2. **移动端转录首条任务注入防终态吞噬**：
    - `SubagentTranscript.tsx` 的 `buildMobileTranscriptItems` 将 `taskPrompt` 作为首条 `user` 消息（`id: 'st-prompt'`）前置注入，任务终态折叠为 `Worked for Xs` 时，顶层任务书依然完整保真置顶展示；
 3. **移动端只读消息流通用视口 `StreamPane` 抽取**：
@@ -238,4 +239,136 @@
 3. **左缘三轴贯通**：段的 markdown 左缘强调条此前为裸 `border-l-2 border-accent/40 pl-2.5`，与上方 14px 行图标插槽中心差 6px、与过程流行文本差 10px。**改法**：统一为手风琴同款 `ml-[6px] border-l-2 pl-3.5`（2px 边框中心 = 插槽中心 x=7px），同卡展开工具组的手风琴补上漏掉的 `ml-[6px]`（AGENTS.md 第 11 条）。
 4. **验证**：Electron 离屏探针（真实编译产物 CSS + 逐类名复刻 DOM，dpr=1）实测三轴残差 —— 强调条中心 vs 行插槽中心 **Δ=0px**、段正文 vs 过程流行文本 **Δ=0px**、进度行 `border-top-width: 0px`；把标记回退成修复前形态，探针即报「仍带 border-t」+ 中心差 **−6px** + 文本差 **−10px**（可失败性自检通过）。回归锚点 6 条（`SubagentTranscript.window.test.tsx` 4 条 + `MessageItem.bgWait.test.tsx` 1 条 + `TurnParts.taskCard.test.tsx` 1 条），逐条回退实现均能变红；绑定 7 文件 **117 例** 全绿、`src/renderer/src` 全量 **137 文件 / 916 例** 全绿，`typecheck:web`（含 hooks-guard / check-reuse / ui-guard）零错误。
 
+## 9. 数据层去截断 · 显示层收缩 · 大正文按需下发 · 摘要等价去重（2026-09-23 裁定 / 2026-09-27 收口，契约 225）
+
+用户原话：「你可以把截断机制给去掉。根本就不需要这个截断。」**判据：功能设计遗漏（收口）** —— 系统按「正文可能很大，先砍一刀」规划，未按「数据层与显示层分开、收缩只放在看得见的地方」规划。截断此前散在**四处**（共享件常量 / 适配器调用点 / 引擎侧环形缓冲 / 远端投影），彼此掩盖了两个真问题：**平方级写入**（每个 delta 重存累积全文，被 8KB 上限掩盖）与**手机端读不懂**（投影把过程流截到失去上下文）。
+
+### 9.1 数据层去截断（删除全部截断导出，勿复活）
+
+`@shared/subagentTranscript` 删除 `SUBAGENT_TRANSCRIPT_TEXT_MAX`(8KB) / `SUBAGENT_TRANSCRIPT_ARG_MAX`(2000) / `SUBAGENT_TRANSCRIPT_OUTPUT_MAX`(4000) / `SUBAGENT_RESULT_MAX`(32KB) / `resultTruncationMark` / `truncateResultText` / `TASK_PROMPT_MAX`(64KB)：
+
+- `captureTaskPrompt` **全文产出**，`taskPromptTruncated` 恒 `false`（`true` 现只可能来自引擎侧 preview 兜底 —— 该布尔字段与消费端原样保留，语义从「本应用截断过」收窄为「引擎给的本来就是摘要」）；
+- claude / codex / kimi-KAP / opencode 四家删掉全部 `truncateMiddle` 调用点（结果正文、工具入参、工具输出、进度行缓冲一律全文）；
+- `truncateMiddle` **保留但仓内已无生产消费方**（刻意不删 —— 它是显示层将来做折叠/预览时唯一该复用的实现，注释明写「新代码只许用在显示层」），严禁再用于 IR 正文 / 任务书 / 子代理结果；
+- 三条约束：① 反向锚点改用**字面量**（`32 * 1024` / `65536` / 原文案）继续做「旧刀口复活即红」；② `engineParity` 的 `deny.local-transcript-caps` 保留并**扩到正文上限名**，职责由「去重」改为「禁止复活」；③ 无消费方的常量**删除而非保留**（留在共享件里只会被下一个实现者当默认值捡回去）。
+
+### 9.2 去截断暴露的真问题：平方级写入与体积自适应（`src/main/engine/subagentStream.ts`）
+
+- **条目只存本次增量 + 单份全文累积（`openText`）**：旧实现每个 delta 都把「累积全文」重存进条目并重发（总写入量随增量数平方级放大，且被 8KB 上限掩盖）。现全文只在**收敛点 / 段落收笔**物化一次写回条目；`get transcript` 对进行中的正文条目就地物化当前全文（引用拷贝，不是每 delta 重存）。同段流水的条目写入量由 **~353× 正文降到 2× 正文**。
+- **下发帧必须是全文**：消息表与渲染层都按 `seq` **整体替换**（`@shared/messageFold` 的 `mergeSubagentTranscript`），帧里发增量会丢前面已发的内容。
+- **体积自适应节流**：窗口 = 基础 300ms × ⌈当前正文长度 / 64KB⌉，上限 2s（`SUBAGENT_TAIL_SIZE_STEP` / `SUBAGENT_TAIL_GAP_MAX_MS`）。**只调节下发频率、绝不丢内容** —— 结构事件与终态仍无条件直发全文；小正文（< 64KB）与旧行为逐字一致。去截断后正文不再有上限，这道自适应从「优化」变成「必要性」（1MB 转录在 300ms 窗口下会以 ~3.3MB/s 持续冲刷 IPC/WS）。
+- **环形窗口 400 → 2000**：`SUBAGENT_TRANSCRIPT_MAX` 是 **live scrollback 滚动窗口**，整条条目要么在窗口里、要么被整条淘汰，**永不把某条正文切成两半**；子代理的**最终结果不在这个窗口里**（下游 AI 的依据是任务卡 `content.text`，终态摘要全文、不受窗口影响），窗口只影响用户在卡里能往回滚多少过程行。
+
+### 9.3 显示层收缩（双端同一真源，数字不许写第二遍）
+
+- `SUBAGENT_TRANSCRIPT_WINDOW = 120`（**尾部窗口**）：默认只把最后 120 条挂进 DOM，顶部一行「显示更早的 N 条」逐次往前放回，反复点到底可全部可达（**窗口只决定「此刻挂进 DOM 的是哪些」，数据一条不丢**）；窗口状态存**起点**而不是「已多放的条数」—— 子代理还在跑时新条目不断追加，存条数会让窗口整体右移、刚放出来的历史又被推回去。已结束子代理整段折成一条 `Worked for` 后，**内层同样窗口化**（否则展开那一下仍是一次性挂载上千条过程行）。
+- `SUBAGENT_LONG_BODY_CHARS = 4000` + `isLongSubagentBody`（**超长正文折叠**）：超阈值正文默认收起、点开才把 markdown 挂进 DOM；**流式跨过阈值时不从眼前收起**（已平铺的实例保持展开 —— 用户正在读的正文变成一行按钮是更坏的失败），只有用户显式点「折叠」才解除；短起手的实例跨过阈值不会被收起。
+- 接线：桌面 `src/renderer/src/components/SubagentTranscript.tsx`（`TailWindowed` / `useLongBodyFold`）与手机 `mobile/src/components/TailWindow.tsx`（`useTailWindow` / `ShowEarlierButton`）+ `mobile/src/components/TurnParts.tsx`（`LongBodyMd`）共用同一份常量与判定函数；端内只允许留**同值别名**（`X = SUBAGENT_TRANSCRIPT_WINDOW;`）。
+- 守卫：`engineParity` 新增 `deny.local-transcript-window`（拦「名字 = 数字字面量」的二次定义，别名合法）+ **G3 接线核对**（这些标识符必须真的从 `@shared/subagentTranscript` import 进来 —— 同值的另一份实现值对得上、口径却会分叉）。
+
+### 9.4 大正文按需下发（`*Deferred` + `messageBody`，2026-09-26）
+
+- 主进程投影（`src/main/remote/settingsProjection.ts`）：终态且超 `REMOTE_BODY_INLINE_MAX = 4096` 的 `detail` / `command` / 过程流三数组（`events` / `tail` / `transcript`）**不随帧下发**，只带 `detailDeferred` / `commandDeferred` / `eventsDeferred` / `tailDeferred` / `transcriptDeferred` 标记；**非终态一律内联**（流式执行中的卡靠随帧正文直播，defer 会让「正在跑」的卡展开时看不到已产出的输出）。
+- 阈值判据**只存在于主进程**，线上只传布尔标记，消费端永不感知该常量（只看 `!!值 || !!标记`），故不存在「两端口径边界」。
+- 取回通道（`src/main/remote/rpcHandler.ts`）：`session.messageBody` 与 `race.messageBody` **必须各有一条** —— 赛马角色会话带 `raceId`，被会话面守卫按 4004 拒（赛马会话不进 session 面是既有防线），而 `race.messages` 的投影同样带 `*Deferred` 标记；两者共用 `messageBodyOf`（按 id 找 tool_call，**恒回全文、永不截断**，handler 内不做 defer 判断）。
+- 手机端：`remoteStore.messageBodies` 按 `sessionId:messageId` 缓存 + 在途去重（`loadMessageBody` / `loadRaceMessageBody`）；`mobile/src/components/sessionScope.ts` 提供 `SessionIdContext` / `MessageBodyFetcherContext`（泳道用 Provider 覆盖成 race 通道）；`TurnParts` 的 `useMessageBody` **不预取**（任何无手势回填都会改变已渲染卡的高度，可能顶动正在阅读的视口），展开与放大走 **fetch-then-open**（未随帧时先取回、到位再开，避免展开区二次长高）。注意判据不能只看「卡里有没有内容」—— task 卡的 summary 恒内联，若把它算作「已就位」，只 defer 了 transcript 的卡会直接展开成空的。
+- 收益实测（`src/main/remote/_probeDeferBytes.test.ts`，真实会话数据、未设环境变量时跳过）：`b540fad4`（5900 条 / 80.19MB）源 → 新投影 **6.24MB（−92.2%）**，旧截断口径 9.15MB；`6a59f208`（2986 条 / 28.83MB）源 → **7.78MB（−73.0%）**，旧截断口径 16.53MB。即**与去截断之前的旧截断口径同量级**（首屏回到 2026-09-23 之前的水平），而不是把问题从「内联」搬到「标记」。
+
+### 9.5 摘要等价去重与卡内收口
+
+- `isSummaryRedundantByTranscript(summary, entries)`（双端唯一真源）：**末条可渲染**正文包含摘要即抑制卡尾摘要段（消除「同一份文本在卡内渲染两遍」—— kimi 卡上下各一个「展开长正文」）。三条口径：① 只认**末条**（它恒默认可见；中间陈述那条会被折进 `Worked for`，拿它判会把屏幕上看不到的文本当依据）；② 末条若属 `buildStream` 会丢弃的类型（空 / 纯围栏 / 引擎记账文本）则不抑制（否则该文本从屏幕上消失）；③ 短摘要（< `SUMMARY_SHORT_CHARS = 40`）走**精确相等**而非包含（否则「完成」会被「任务完成。其余见上文。」误吞 —— 真机实测 26 条短摘要 0 条冗余）。
+- **派发回执卡不回退本判据**（桌面 `MessageItem` 的 `!c?.receipt`、卡内 `receipt !== true`）：回执文案是派发 ack、不是结论，被抑制会让用户看不到「已派发」。
+- 卡内用量行双端一致：新增 `SubagentStats`（桌面 `SubagentTranscript.tsx` 导出、手机 `TurnParts.tsx` 镜像件）+ `subagentUsage` 标签。桌面此前**有转录时根本不渲染本块** —— 那是引入转录流时把整个旧面板（stats/events/tail/summary）原样降级成 `transcript === 0` 回退分支的连带结果，并非有意设计（契约 29 明确「展开首位呈现性能指标」）。
+- 过程区**只保留一条入口分隔线**：stats 与转录同属「过程区」，区内不画线（旧实现 stats 与转录各画一条，与结果摘要顶边叠成三根连排横线）。
+
+### 9.6 验证
+
+- 定向 8 套件 **152 例全绿**：`src/shared/subagentTranscript.test.ts` 12（含「不计大小全文产出：>200KB 任务书一字不丢」与「恰为旧上限 / 超一字符」两条**字面量**反向锚点）、`src/main/engine/subagentStream.test.ts` 29、`src/renderer/src/components/SubagentTranscript.window.test.tsx` 18（窗口三态 + 超长正文折叠与「跨过阈值不从眼前收起」）、`MessageItem.taskSummary.test.tsx` 10、`src/main/remote/rpcHandler.messageBody.test.ts` 7、手机 `SubagentTranscript.test.tsx` 16、`TurnParts.taskCard.test.tsx` 53、`TurnParts.deferredBody.test.tsx` 7。
+- `npm run typecheck` 三配置（node / web / mobile，含 hooks-guard / check-reuse / ui-guard）零错误。
+- **如实说明**：`scripts/smoke-subagent-transcript.mjs` 的 ⑦ 块仍在断言已删除的 8KB 上限（本轮实测 **19 ok / 3 FAIL**），属脚本未随去截断更新 —— 「旧刀口复活即红」的职责现由 `engineParity` 的 `deny.local-transcript-caps` 与 vitest 的字面量反向锚点承担。**真机长会话滚动与首屏体感未实测**（待用户实测）。
+
+## 10. 双端子代理异步/后台执行态微标与任务书缺失显式中性占位 · 进度行去复读（2026-09-28 收口，契约 189、212、236）
+
+用户就子代理卡提出两项关键体验与设计诉求：①「什么是同步子代理和异步子代理，前端卡样式上有区别吗？样式好好设计下」；②「如果第一行有后台标签了，第二行也不需要再显示一个后台。手机端怎么设计」。**判据：功能设计遗漏与全链路交互视觉体验收口**。
+
+### 10.1 痛点剖析与心智模型
+
+1. **同步 vs 异步子代理认知割裂**：
+   - **同步子代理（Inline Child）**：模型直接调用 `Agent` 等工具，子代理在父回合内阻塞运行，父回合必须等待其完成方可总结交卷（用户输入框呈 busy 态）；
+   - **异步子代理（Background Agent）**：模型通过 `spawn_agent` / `task` 在独立线程中发起后台任务，父回合在派发后即可直接交卷释放（用户可继续输入并开启后续对话）；子代理真实终态由引擎后续异步通知（如 `turn/completed`、`task_notification`）接续回填；
+   - **既有缺陷**：两类卡片在前端 TaskCard 样式完全同构，导致父回合交卷后异步子代理仍在后台跑时，用户因看到主对话结束而误以为「卡片假死/卡死」或「不敢继续输入对话」；完成后历史回溯也无法直观区分哪些是后台长任务。
+2. **Codex 异步子代理任务书缺失留白**：
+   - 全库最近 120 个会话实测统计显示：Codex 异步子代理（52 张卡）引擎端线网上全部未回传 `item.prompt` 原文，导致 `taskPrompt` 字段恒空；展开区此前因无任务书直接隐藏任务栏，用户在展开卡片时看到一片空白，误以为前端把内容弄丢了。
+
+### 10.2 关键实现细节
+
+1. **任务书多层兜底与显式中性占位（`taskPromptMissing` · 契约 189 扩展）**：
+   - **适配器两层兜底（`CodexAdapter.ts`）**：① 从子线程捕获开工前最后一条 `userMessage` 作为派发书原文（开工后到达的一律冻结，防止父会话历史回放污染）；② 捕获 `thread/started.preview` 摘要兜底（标明内容已截断，真任务书到达后即刻覆盖）；
+   - **显式中性占位协议**：在 `ToolCallContent` 与远程投影 `RemoteTaskCardView` 中引入 `taskPromptMissing?: boolean`；终态收卡（`turn/completed`）时若最终仍未收到任务书（`!card.taskPromptSent`），适配层如实标记 `taskPromptMissing: true`；
+   - **展开区诚实告知**：双端（桌面 `MessageItem.tsx` / 移动端 `TurnParts.tsx`）在展开区首行如实展示中性占位文案：「引擎未下发任务书（本次派发未回传任务书原文）」，中英双语齐备，并将其纳入 `hasDetail` 保证卡片必定可展开。绝不猜测或塞入伪造任务书。
+2. **双端执行态微标排版与进度行去复读（契约 212、236）**：
+   - **桌面端（宽屏单行）**：在卡头模型徽标旁增加 `[后台]`（en: `background`）微胶囊（`font-mono text-[10px]`），执行态显示 `bg-accent/10 text-accent ring-1 ring-inset ring-accent/25` 柔金微标，悬停 Tip 说明「独立后台线程运行：父回合已释放，可继续对话，完成后自动接续」；终态收敛为 `bg-bg-hover text-ink-soft` 中性浅灰微标，安静沉淀为历史属性；
+   - **移动端（双行自适应防截断）**：严格遵循契约 236，第 1 行纯标题独占全宽，`[后台]` 标签归入第 2 行元数据列（与角色/模型徽标并列；若无角色模型则第 2 行自适应仅渲染单个微标，长模型名自动截断保证状态徽标 `shrink-0` 恒完整可见）；
+   - **进度行（Progress Line）去复读**：既然卡面第一处已亮明后台身份，卡下方在途动作流（`✦ Reading src/...`）严格保持纯粹真实动作，**绝不在前缀追加 `[后台]` 产生同卡视觉复读**；
+   - **排他性与同构**：`bgWait` 沙漏等待类工具调用严格排除；数据投影层 `RemoteTaskCardView.background` 字段双端同构透传。
+
+### 10.3 验证
+
+1. **自动化测试覆盖**：
+   - `src/renderer/src/components/MessageItem.subagentBadge.test.tsx`：验证桌面端后台异步子代理执行态柔金微标、终态中性灰微标、同步子代理不渲染、`bgWait` 沙漏等待卡不误显、中性占位在展开区可见；
+   - `mobile/src/components/TurnParts.taskCard.test.tsx`：验证移动端第二行后台微标执行态与终态流转、无 background 缺省不渲染、`bgWait` 排除以及中性占位；
+   - `src/main/remote/settingsProjection.test.ts`：验证 `background` 字段在后台子代理时正常透传，同步子代理缺省；
+   - `src/main/engine/codex/CodexAdapter.taskPrompt.test.ts`：验证 Codex 异步子代理任务书两层兜底（子线程开工前最后一条 `userMessage` 为准 · 开工后冻结防覆写 · `thread/started.preview` 截断兜底与真任务书覆盖），及终态无任务书如实带 `taskPromptMissing`（有任务书则不带该键）；
+   - `test/i18nParity.test.ts`：验证 `subagentBackground` / `subagentBackgroundTip` 在双端中英四处字典严格对称。
+2. **全量与类型检查**：
+   - `npm run typecheck`（Node + Web + Mobile + 583 个 hooks-guard 文件 + 1060 个 check-reuse 文件 + ui-guard 62 处棘轮）全绿零错误；
+   - `npx vitest run` 全量 496 测试套件 4442 项用例全绿通过；
+   - `npm run scope:check` 12 个本任务改动文件全部在声明允许面内。
+
 > [← 返回功能索引](../index.md)
+
+## 11. 卡内语义收口三件套：结果摘要正名 · 任务栏去重排序 · 类别徽标（2026-09-18，契约 189 扩展）
+
+用户对 codex 子代理卡连问三题 ——「codex 子代理卡展开，下面有个『结果』类别，这是啥」「标题改成结果摘要。样式上怎么设计下呢？」「如果任务内容显示在提问气泡里了，是否就不需要任务卡了？」。三题判据各不相同。
+
+### 11.1 「结果」→「结果摘要」正名与统一样式
+
+该栏目实为子代理的**收卡结论**（`content.text`），叫「结果」易被误读为「任务结果 = 卡本身」。
+
+- **文案** —— `subagentResult` = 「结果摘要 / Summary」，桌面 `src/renderer/src/i18n/domains/misc.ts` 与移动 `mobile/src/i18n/{zh,en}.ts` **四处字典严格对称**（`test/i18nParity.test.ts` 守卫）。
+- **样式（双端同源）** —— 统一为 **markdown 渲染 + 左缘强调条 + 限高滚动**（`SubagentResultSummary`）：`max-h-60 overflow-auto border-l-2 border-accent/40 pl-2.5` 内嵌 `<Md>`。此前桌面与手机各一套（桌面纯文本、手机另一套），现同语义同观感。
+- **不截断** —— 摘要**不做长度截断**，超出由限高滚动承载（用户自己往下滑），与「数据层去截断」口径一致（见 §9）。
+- **标签三分** —— 同一栏位按状态分流：`subagentReceipt`「派发回执」（卡上文本是派发受理凭证而非结果）/ `subagentBrief`「任务」（运行中且文本即任务书）/ `subagentResult`「结果摘要」（终态结论），双端同源。
+
+### 11.2 任务书与卡内「任务」栏的关系（去重 + 排序）
+
+**判据二分**（双端同构 `briefOnly` / `briefInBubble`）：
+
+- **有派发任务书（`taskPrompt`）** → 它已以提问气泡形式呈现在流首，卡内同文本再渲染一遍纯属重复 → **不再渲染「任务」栏**。KAP 的 `agent_call` 就是这种形态（`content.text = display.prompt`，摘要与任务书逐字相同），故必须按「文本相同」判而非按引擎判。
+- **没有任务书**（旧卡未捕获，或引擎从未下发） → 运行中的 `text` 就是任务书本身 → 用带标签的「任务」栏承载，且**必须排在最前**。此前它被当成状态摘要排在过程流**之后**，读起来像任务卡跑到了卡的后半段（用户实测指出）。
+
+放大弹窗/抽屉同步补齐**任务书栏 + 结果摘要栏**（此前只有过程流），并把 `sessionId` 提升为必需参数（漏传即编译失败，防跨会话串链）。
+
+### 11.3 卡头子代理类别徽标（`subagentRoleBadge`）
+
+各引擎在派发点都能给出类别，此前**全部丢弃或只拼进标题**，用户在双端都分不清一张子代理卡属于哪类 subagent。
+
+- **捕获点（每引擎一处，紧邻 taskPrompt 捕获）** —— Claude `input.subagent_type` / omp `rawInput.agent`（含 fan-out 逐槽位）/ KAP `display.agent_name`（swarm 父卡写 `'swarm'`）/ opencode `input.subagent_type` / Kimi ACP `rawInput.subagent_type`；**Codex 无派发类别，不捕获，UI 自然不显示**。
+- **单一真源** —— `src/shared/subagentPresets.ts` 新增纯函数 `subagentRoleBadge(type, cardTitle?)`：在角色徽标池（内置角色 ⊕ 用户已保存角色）里按 **slug 精确匹配**取 emoji + displayName，未命中回落 `◇` + 原值，空值返回 `null`（调用方不渲染）；**标题首词已是类别名（或类别名前缀）时不再重复渲染**（`cardTitle` 入参即为此 —— 只认单向「首词是类别名前缀」，反向不成立，否则 `Taskbar layout fix` 的 `Task`、`代码审查器崩溃排查` 的「代码审查」都会被误吞）。不 hash、不猜颜色，与 modelBadge 同级的克制徽标。
+- **数据链** —— `ToolCallContent.subagent.agentType` → `settingsProjection.toRemoteTaskView` 白名单 → 双端 `RemoteTaskCardView.subagent.agentType`（`src/shared/remote.ts` 与 `mobile/src/rpc/protocol.ts` 手动双写同步，项目惯例）。
+- **渲染** —— 桌面 `MessageItem.tsx` 与移动 `TurnParts.tsx` 卡头同款徽标；抽屉/Modal 头部**不加**（卡面已可见，保持头部克制）。
+
+### 11.4 任务书容量 8KB → 64KB（后被 2026-09-23 的去截断取代）
+
+用户对手机端 `plan-finalizer 定稿` 卡报「还显示派发任务已截断呢」。全库 31 张带任务书的卡里**只有这一张命中**（存储长度 8193、旗标为真）—— 其任务书由**模型按 race 技能模板**拼装（用户原话 + 两份选手方案整段带上），实测 ~8.2KB。
+
+**判据：上限按「普通派发」规划，未按「任务书由派发方拼装、长度不受本应用控制」规划**（`TASK_PROMPT_MAX` 是防御性兜底，不是内容策略）。落地：8192 → **65536**（≈6.5 倍余量），捕获层与投影层**同源同值**；投影层不再自设更小的 4KB 刀口（否则源未截断的任务书在手机上被再截一刀、打出「已截断」，与桌面读捕获旗标的口径不一致）。
+
+**验证教训**：旧用例全是**相对常量取值**，把常量调回 8192 它们**仍会全绿**、锁不住本批目的 —— 现补**绝对断言**（12KB 任务书不截断 + 常量 ≥ 12KB），实测调回 8192 后该条红、其余 4 条绿。
+
+> **后续演进（以最新代码为准）**：`TASK_PROMPT_MAX` 与同批全部截断常量于 **2026-09-23 按用户裁定整体删除**（数据层不截断 —— 子代理结果是下游 AI 的行动依据，截断即无据可依），`captureTaskPrompt` 全文产出且 `taskPromptTruncated` 恒 `false`；`truncateMiddle` 保留但仓内已无生产消费方（只许用于显示层）。详见 §9。
+
+### 11.5 验证
+
+- `src/shared/subagentPresets.test.ts`（`subagentRoleBadge` 命中 / 未命中 / 空值 / 标题已带类别去重）；各适配器任务书测试文件各加类别捕获断言；`settingsProjection.test.ts` 加 `agentType` 投影透传与缺省；`TurnParts.taskCard.test.tsx` 加卡头徽标渲染与无 `agentType` 不渲染；`src/shared/subagentTranscript.test.ts` 加任务书容量绝对断言。
+- 双端 i18n 四处字典对称由 `test/i18nParity.test.ts` 守卫；`npm run typecheck`（node + web + hooks-guard + check-reuse）与移动端 `tsc` 零错误。

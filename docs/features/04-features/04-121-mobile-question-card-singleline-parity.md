@@ -82,28 +82,42 @@
 - 问题的补充说明（`card.body`）展示为可滚动的轻柔边框面板（`max-h-36 overflow-y-auto rounded-xl border border-line/60 bg-bg-panel/40 px-3 py-2 text-[12px] leading-relaxed text-ink-soft`）；
 - 多轮提问流程中的「上一题」（`card.canBack`）提炼至标题栏右侧（带 `<ChevronLeft size={13} />`），节省手机纵向视口空间。
 
+### ⑤ 标题独占全宽与长 URL 强制折行及顶栏解耦（2026-09-28 追加）
+
+用户附实拍截图反馈「超出范围了」：当模型提出的问题标题中包含未断字的长 URL（如 `http://localhost:<port>/aiApiPrefix/api/v1/sessions/<uuid>`）时，文字横向穿透了右侧的 `ENGINE` 来源徽标和 `X` 关闭按钮，冲出卡片外边缘。
+
+- **根因分析**：
+  1. `card.title` 缺少强制折行类名，浏览器遵循 `overflow-wrap: normal` 不在长单词/URL 内部断行，导致横向溢出；
+  2. 多行长标题与右侧控制按钮（上一题 `canBack`、`ENGINE` 来源徽标、`X` 关闭按钮）强行塞在同一个 `flex items-center gap-2` 容器中，不仅右侧抢占了约 100px+ 宽度加剧挤压，且 `items-center` 会将按钮垂直居中在 4 行标题的正中间（第 2~3 行高度），文字溢出时正好穿过按钮下方产生恶性重叠。
+- **收口方案**：
+  1. **顶栏操作与标题解耦**：第一行构建统一的 Header 顶栏，左侧展示会话信息（`EngineIcon` + `host?.title`，带截断保护）或类型指示（「模型提问」/「请求授权」），右侧集中放置上一题（`canBack`）、来源徽标（`origin`）与关闭按钮（`X`），保证关闭按钮与操作区恒定固定在卡片绝对右上角；
+  2. **第二行标题独占全宽**：`card.title` 独占整行（100% 可用宽度），不再被右侧按钮挤压；声明 `break-words [overflow-wrap:anywhere]`，超长 URL / 路径在容器边缘自然平滑折行；
+  3. **正文与全链路同构防护**：`card.body`、选项名、普通权限卡正文、移动端流内提问卡 `TurnParts.tsx`、桌面端 `PermissionSheet.tsx`（`QuestionCard`）与 `MessageItem.tsx` 全链路补齐 `break-words [overflow-wrap:anywhere]`。
+
 ---
 
 ## 4. 关键改动文件
 
 | 文件 | 变更说明 |
 |---|---|
-| `mobile/src/components/ApprovalCard.tsx` | 重构 `card.isQuestion` 专属单行列表与底部自适应操作栏，抽离 `skipOption`，支持单/多选与自定义文本动态切换 |
-| `mobile/src/components/ApprovalCard.test.tsx` | 新增单选单行排布、多选勾选及原始顺序提交、自定义输入动态切换发送按钮 3 组完整单测 |
-| `AGENTS.md` | 在移动端规范中沉淀第 37 条「移动端提问卡单行贯穿与双端同构规范（强制）」 |
+| `mobile/src/components/ApprovalCard.tsx` | 重构 `card.isQuestion` 专属单行列表与底部自适应操作栏；收口顶栏 Header 与标题行解耦，补齐 `break-words [overflow-wrap:anywhere]` 彻底根治长 URL 穿透与错位 |
+| `mobile/src/components/ApprovalCard.test.tsx` | 补齐单选单行排布、多选勾选提交、自定义输入动态切换、长 URL 标题折行保护与顶栏解耦等全套单测 |
+| `mobile/src/components/TurnParts.tsx` | 会话流内提问卡 `QuestionRecordCard` 补齐 `break-words [overflow-wrap:anywhere]` 折行保护 |
+| `src/renderer/src/components/PermissionSheet.tsx` | 桌面端提问卡 `QuestionCard` 与正文补充区同步补齐 `break-words [overflow-wrap:anywhere]` |
+| `src/renderer/src/components/MessageItem.tsx` | 桌面端会话流内提问卡 `QuestionRecord` 补齐 `break-words [overflow-wrap:anywhere]` |
+| `AGENTS.md` | 契约 39 补充移动端提问卡标题独占全宽、长文本折行保护与顶栏解耦强制规范 |
 
 ---
 
 ## 5. 验证结果
 
 1. **单元测试覆盖**：
-   - 执行 `npx vitest run mobile/src/components/ApprovalCard.test.tsx`，3 项测试全部通过（单选各选项独立单行渲染与作答、多选勾选与原序提交、输入文本动态切换发送按钮）。
+   - 执行 `npx vitest run mobile/src/components/ApprovalCard.test.tsx`，6 项测试全部通过（含新增的长 URL 标题折行保护与顶栏解耦断言）；
+   - 移动端会话流组件测试 `TurnParts.taskCard.test.tsx`（25/25 PASS）、`QuestionPin.test.tsx` 全部绿标通过。
 2. **移动端生产构建与资源同步**：
-   - 执行 `npm run build:mobile`，Vite 打包与 TypeScript 校验 100% 成功；
-   - 静态资源同步至 `resources/relay-server/mobile`。
+   - 执行 `npm run build:mobile`，Vite 打包与 TypeScript 校验 100% 成功。
 3. **全局类型检查与规范守卫**：
-   - 执行根目录 `npm run typecheck`（Node + Web 双配置 + 191 个文件 hooks-guard 静态守卫）零错误通过。
-
+   - 执行根目录 `npm run typecheck`（Node + Web 双配置 + 544 个文件 hooks-guard 静态守卫 + 960 个 check-reuse 守卫）零错误通过；移动端 `tsc --noEmit -p mobile/tsconfig.json` 零错误。
 ---
 
 > [← 返回功能索引](../index.md)

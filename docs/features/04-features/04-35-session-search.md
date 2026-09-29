@@ -64,11 +64,11 @@
      - 居中时与下方 Composer 输入框及正文流绝对垂直同宽同轴对齐，彻底消除缩进割裂感；
      - 横向释放 68px 视觉空间，显著减少命中条目长标题、项目相对路径与高亮上下文摘要的截断；
   2. **一键清除与视窗关闭形态/语义彻底分流**：
-     - **输入内容一键清除（局部内容域）**：采用微型实底圆圈叉 **`CircleX`（15px）**，仅在 `query && !searching` 时平滑浮现；接入主题 `<Tip content={t('searchClear')}>`（中文“清空”，英文“Clear”）；点击清空搜索词与命中结果并自动重聚焦点至输入框；
+     - ~~**输入内容一键清除（局部内容域）**：采用微型实底圆圈叉 **`CircleX`（15px）**，仅在 `query && !searching` 时平滑浮现；接入主题 `<Tip content={t('searchClear')}>`（中文“清空”，英文“Clear”）；点击清空搜索词与命中结果并自动重聚焦点至输入框~~ —— **已于 2026-09-28 按用户决策整体移除（见 4.35.6）**，输入框右侧不再提供任何一键清空控件；
      - **视窗级退出（生命周期域）**：彻底摒弃容易混淆的第二个裸 X 图标，改为精致的微型键帽退出按钮 **`<kbd className="font-mono text-[10.5px]">Esc</kbd>`**（`h-6 px-1.5 rounded-md border border-line/60 bg-bg-panel/70 text-ink-faint shadow-xs hover:border-line hover:bg-bg-hover hover:text-ink`）；接入 `<Tip content={`${t('searchClose')} (Esc)`}>`（悬浮提示“退出 (Esc)” / “Close (Esc)”）；支持鼠标直接点击关闭与键盘 Esc 退出；
      - **键盘协同**：保持输入框键盘 Esc 渐进式退出链路（输入框有字时按 Esc 优先清空内容，输入框为空时按 Esc 直接关闭弹窗），键鼠体验完全统一；
   3. **国际化支持（`src/renderer/src/i18n/domains/shell.ts`）**：
-     - 补齐 `searchClear` 双语词条（zh: "清空", en: "Clear"）；
+     - ~~补齐 `searchClear` 双语词条（zh: "清空", en: "Clear"）~~ —— 该词条随控件一并删除（见 4.35.6）；
   4. **研发与设计规范沉淀（`AGENTS.md`）**：
      - 扩充 `AGENTS.md` 第 15 条规范，固化检索弹窗 768px 同轴对齐与清空/退出双 X 交互分流红线。
 - **改动文件**：
@@ -139,5 +139,45 @@
   - 单测：`npx vitest run src/renderer/src/components/GlobalSearchDialog.test.tsx mobile/src/components/SearchSheet.test.tsx mobile/src/pages/SessionPage.searchHighlight.test.tsx`（9 项单元测试 100% PASS）；
   - 全量测试：`npm test`（179 个测试套件、1553 个测试全部 PASS）；
   - 类型检查：`npm run typecheck`（Node + Web 双配置 + hooks-guard 191 个文件零错误通过）。
+
+
+## 4.35.5 搜索结果按会话分组折叠（三端一致 · 仅标题命中退化为「打开对话」· 契约 227，2026-09-27）
+
+- **背景与用户诉求**：用户先在手机端归档搜索里反馈「有时候一个对话太多结果了，可以点击标题折叠吗」（截图为一个会话 8 处匹配刷满整屏），随后追问「如果搜索结果是标题匹配，那么点击标题还是可以跳转到对话的吧？」。
+- **根因与判据**：4.35.3 的「按会话聚合」只解决了「同一会话重复刷屏」，没有给「一个会话命中几十条」留收起出口 —— 属**功能设计遗漏**；而把折叠无条件压在标题上，会与「标题匹配靠标题进对话」的原语义冲突 —— 属**交互设计收口**：折叠只在真能收起正文命中行时存在，否则分组头部回归入口语义。
+- **判定口径（三端同一）**：`foldable = 当前过滤模式 !== 'titles' && 该会话确有正文命中行`（移动端 `filterMode`、归档页 `searchMode`、桌面弹窗 `filterMode` 同构）。
+- **落地细节**：
+  1. **可折叠分组**：分组头部即折叠开关（`ChevronDown` / `ChevronRight` + `transition-transform`），`<button type="button" aria-expanded={!collapsed}>` + `aria-label`「会话标题：折叠/展开此会话的匹配」；折叠时标题命中行与正文命中行整段不渲染；`N 处匹配` 角标在折叠态依旧可见（桌面改用新增词条 `searchMatchesCount`）。
+  2. **仅标题命中分组**：不渲染 chevron、`aria-expanded` 不下发（语义上它已不是可展开控件）、`aria-label` 用新增词条 `searchGroupOpen`（zh「打开对话」/ en "Open conversation"），点击/回车即打开该会话；「仅标题」过滤模式下所有分组自动进入该形态。
+  3. **状态生命周期**：折叠态按 sessionId 组件内 `Set` 持有（移动端 `collapsedGroups`、桌面 `collapsedGroups`），**搜索词（trim 后）变化**与**面板/弹窗关闭**时清空；过滤模式切换不清空，但非 foldable 组的残留 id 天然不生效（渲染与导航序列均以 `foldable` 复核）；不落盘、不跨会话共享。
+  4. **桌面键盘序列**：`buildGroupedSelectableItems(groups, filterMode, collapsed)` 为纯函数 —— 每个可见分组的头部恒为该组首个可导航项（`kind:'group'`），折叠组只贡献头部，标题/正文命中项一律不进序列（游标永不落在不可见行上）；`Enter` 在可折叠头部只切换折叠、不导航，在仅标题头部走 `handleOpenHit`；`data-hit-index` 与 `scrollIntoView` 共用同一份序列。
+  5. **「输入 → 回车直达首条命中」不回退**：结果稳定（`searching` 收敛）后游标自动落到首个非分组项（`autoCursorRef` + `findIndex(it => it.kind !== 'group')`）；用户 ↑/↓、hover、点击头部即视为接管、不再纠正；检索在飞时按 ↑/↓ 不消费该落点标记（此时结果区已被 spinner 遮蔽，不构成有效选择）；列表收缩只做越界 clamp，不把游标弹回顶部。
+  6. **命中行语义不变**：标题匹配行点击 = 打开会话，正文命中行点击 = 直达消息（桌面写 `chatStore.searchHighlight` 高亮定位，移动端经 `onSelectSession(id, messageId)` 直达）。
+- **行为取舍（需知悉）**：移动端可折叠分组的分组头部由「点标题直达首个命中消息」改为「点标题折叠」（折叠态下头部已无其它可点区域，保留跳转会产生「点标题到底跳还是折叠」的歧义）；直达会话改由展开后的命中行承担，仅标题命中分组仍维持点标题进对话。
+- **i18n**：移动端 `mobile/src/i18n/{zh,en,types}.ts` 新增 `searchGroupCollapse` / `searchGroupExpand` / `searchGroupOpen`；桌面 `src/renderer/src/i18n/domains/shell.ts`（zh + en 两段）新增 `searchMatchesCount` / `searchGroupCollapse` / `searchGroupExpand` / `searchGroupOpen`。
+- **涉及文件**：`src/renderer/src/components/GlobalSearchDialog.tsx`（`SearchPanel.tsx` 为其向后兼容再导出，自动同享）、`mobile/src/components/SearchSheet.tsx`（首页搜索与归档页搜索 `archivedOnly` 模式共用）、测试 `src/renderer/src/components/GlobalSearchDialog.test.tsx` / `mobile/src/components/SearchSheet.test.tsx`；归档页同一口径的会话行折叠开关见 [04-137](04-137-mobile-and-desktop-archived-sessions-management-and-performance-parity.md) §3.7。
+- **验证**：`npx vitest run mobile/src/components/SearchSheet.test.tsx src/renderer/src/components/GlobalSearchDialog.test.tsx src/renderer/src/components/ArchivedView.test.tsx` → 3 文件 36 例全绿（11 / 17 / 8）；`npm run typecheck`（node + web + mobile 三配置）零错误；变异自检：把 `foldable` 判定改回「一律折叠」、或去掉自动落点与「用户接管」标记时，新用例如期报红。
+## 4.35.6 检索弹窗关闭控件回归右上角 X 与一键清空控件整体移除（2026-09-28）
+
+- **背景与用户诉求**：用户实机使用桌面端全局搜索弹窗后提出明确交互裁决：「搜索框里的 input 不要一键清空了，所以关闭搜索框的 Esc 可以改回 X 了」。
+- **根因分析**：
+  1. **一键清空控件与用户真实编辑习惯冲突**：4.35.2 为消解「双裸 X」隐喻冲突，把输入框内的一键清空改造为圆圈叉 `CircleX`；但实测中该控件仍贴着关闭按钮同排、在打字过程中反复浮现，用户既不需要也易误触（清空是不可撤销的整段抹除），属多余控件；
+  2. **Esc 键帽关闭按钮的形态成本**：为与圆圈叉拉开语义，4.35.2 把关闭控件做成 `<kbd>Esc</kbd>` 键帽文字按钮。当输入框内不再有第二个 X 时，这层「形态分流」已无必要，键帽反而弱化了「点击关闭」的直觉与视觉重量；
+  3. **渐进退出链路实为死代码**：`handleKeyDown` 里保留了「有内容按 Esc 先清空、空内容再关闭」的分支，但 `DialogFrame` 在 **document 捕获阶段** 就已 `preventDefault + stopPropagation` 接管 Escape 并直接调用 `onClose`，该分支在任何输入状态下都不可达（已用 jsdom 探针实证：输入框有内容时按 Esc，`onClose` 触发 1 次、`input.value` 原样保留）。
+- **落地细节**：
+  1. **一键清空控件整体移除（`GlobalSearchDialog.tsx`）**：删除输入框右侧 `{query && !searching && …}` 包裹的 `CircleX` 按钮及其 `Tip`/`aria-label`，同时移除不再使用的 `CircleX` 图标导入；
+  2. **关闭控件回归标准 X 图标按钮**：右上角改为全应用统一的 `flex h-7 w-7 … rounded-full` 圆形 X 按钮（`<X size={16} />`，与 `RunDetailModal` / `WorkspaceDialog` 同款），保留 `<Tip content={`${t('searchClose')} (Esc)`}>` 悬浮提示；
+  3. **Escape 死分支清理**：删除 `handleKeyDown` 中不可达的 `Escape` 清空分支，Escape 语义唯一化为「直接关闭弹窗」（由 `DialogFrame` 统一承载），底部快捷键提示行 `Esc · 退出` 保持不变；
+  4. **国际化词条清理（`src/renderer/src/i18n/domains/shell.ts`）**：删除仅服务于该控件的 `searchClear` 双语词条（zh/en），杜绝无消费方的僵尸词条；
+  5. **研发与设计规范同步（`AGENTS.md`）**：第 15 条改写为「检索弹窗同轴对齐、同心圆角与右上角 X 关闭规范」，固化「输入框右侧严禁再提供一键清空控件」「关闭控件必须且只能是右上角 X 图标按钮」「严禁改回 Esc 键帽形态」「严禁保留先清空再关闭的渐进退出死链路」四条红线。
+- **改动文件**：
+  - `src/renderer/src/components/GlobalSearchDialog.tsx`
+  - `src/renderer/src/components/GlobalSearchDialog.test.tsx`
+  - `src/renderer/src/i18n/domains/shell.ts`
+  - `AGENTS.md`
+- **验证**：
+  - 单测：`npx vitest run src/renderer/src/components/GlobalSearchDialog.test.tsx`（17 项测试全部 PASS，含新增「输入框内不得再浮现清空控件」「有内容按 Esc 也直接关闭且不清空」两条断言）；
+  - 国际化对账：`npx vitest run test/i18nParity.test.ts`（6 项 PASS，双端词条占位符一致）；
+  - 类型检查：`npm run typecheck`（Node + Web + mobile 三配置全绿）。
 
 > [← 返回总览](../index.md)

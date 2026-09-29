@@ -23,6 +23,7 @@ import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { FinishFlag } from './RaceStatusPill';
+import { useRoleModelLabel } from './modelCatalogs';
 import { EdgeFade } from '../FadeScroll';
 import { useEdgeFade } from '../../hooks/useEdgeFade';
 import { fmtCost, fmtElapsed, fmtTokens } from '@shared/format';
@@ -202,6 +203,7 @@ function RacePitChip({
   onFocus?: () => void;
 }): JSX.Element {
   const t = useT();
+  const modelLabel = useRoleModelLabel();
   const sessionId = race.sessions[role];
   const meta = useChatStore((s) => (sessionId ? s.sessions.find((m) => m.id === sessionId) : undefined));
   const messages = useChatStore((s) => (sessionId ? s.ui[sessionId]?.messages : undefined));
@@ -264,7 +266,8 @@ function RacePitChip({
   const statusText = t(STATUS_TEXT_KEY[status]);
   const roleLabel = t(raceRoleKey(role));
   const cfg = roleConfigOf(race, role);
-  const title = `${roleLabel}${cfg ? ` · ${cfg.engine}/${cfg.modelId || t('raceDefaultModel')}` : ''} · ${statusText}${activity ? ` · ${activity}` : ''}`;
+  const model = cfg ? modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel') : '';
+  const title = `${roleLabel}${cfg ? ` · ${cfg.engine}/${model}` : ''} · ${statusText}${activity ? ` · ${activity}` : ''}`;
 
   const focusable = !!onFocus;
   return (

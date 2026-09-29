@@ -59,4 +59,57 @@
   - 更新移动端测试 `mobile/src/components/MdCodeBlock.test.tsx`（阈值 5、总 15 行断言更新为 103px 与「展开剩余 10 行」，6/6 PASS）；
   - 类型检查 `npm run typecheck`（Node + Web 双配置 + `hooks-guard` 208 个文件零错误）；
   - 移动端生产打包 `npm run build:mobile` 顺利构建。
+
+
+## 追加：游离围栏修复 + 引擎记账信封 / 围栏碎片过滤（2026-09-19 ~ 2026-09-23）
+
+本节记录 `@shared/mdFence` 在「未闭合围栏闸门」（上文 2026-08-26 节）之后的第二组能力：**不再只是「检测到未闭合就禁用折叠」，而是把模型写坏的围栏结构就地修回来**，并把「引擎内部记账」与「裸围栏碎片」两类噪声挡在渲染之外。
+
+### 一、游离围栏修复 `repairStrayFence`（两种实测形态）
+
+模型偶尔会把围栏写到不该在的位置，CommonMark 会把其后整篇正文吞进同一个代码块。两种形态都经真实事故核实，且落库文本与引擎自身 session 文件**逐字节一致** —— 即**模型产出即如此**，不是适配层丢字：
+
+- **形态 A —— 漏写开栏、只留闭栏**（2026-09-19 事故）：omp 回复画了张 ASCII 示意图，模型把开栏丢了、闭栏留下。那个游离 ``` 被 CommonMark 当成**开栏**，把其后整篇正文（小标题、表格、列表）全部吞进一个代码块。
+- **形态 B —— 开栏粘在正文/小标题前面且全文无闭栏**（2026-09-23 事故，用户截图「怎么正文都跑到代码块里了」）：该消息第 0 行是 12 个反引号**紧贴**小标题（````````````### 一、…`），CommonMark 把 `### 一、…` 整段当成 info string，其后 **2183 字正文**（6 个标题 / 26 段 / 表格 / 列表）解析成**单个 code 节点** —— 界面表现为一个大代码卡里塞满正文。
+
+**判定护栏**（三重，对真实语料实测命中全部为真事故、0 误伤）：
+
+1. 该围栏扫完仍是开栏状态（真闭栏 / 成对围栏一律不动）；
+2. **紧贴上文**：真开栏必自成一块（文首或前一行空行）；紧接非空行 = 形态 A 的漏写签名（CommonMark 允许围栏打断段落，故此条单独用不安全，必须叠加 ③）；
+3. **文首围栏的 info 不是语言标识** = 形态 B。文首没有上文可比（早期实现 `openIdx <= 0` 直接放行，形态 B 因此永远漏修），改用 info 判据：合法开栏的 info 只能是语言名（` ```tsx ` / ` ```bash ` / 空），被粘上来的正文（CJK 句子、小标题、工具调用回执）不是。判据 `LANG_TAG_RE = /^[a-zA-Z0-9#+._-]{0,24}$/`，**只对文首启用** —— 语料普查 435 条未修复的未闭合围栏里，info 非语言标识的全部落在文首（16 条，其中仅 1 条带正文结构 = 形态 B 事故）；文中开栏的漏写签名已由 ② 覆盖，不重复放大判定面；
+4. 其后确有正文结构（ATX 标题或表格分隔行）—— 代码块里成片出现这些的概率极低，缺了它宁可不动手（保守方向：漏修 = 维持现状，误修 = 可能吃掉真代码块）。
+
+只摘掉围栏本身，行内其余内容与全部行号原样保留；幂等（修复结果再过一次不变）。
+
+**接线**：桌面 `MessageItem.tsx`（聊天正文 / Plan 卡片预览 / Plan 弹窗预览）、`PlanDocPanel.tsx`、`SubagentTranscript.tsx`、`workspace/FilePreview.tsx`、`race/`（`RaceView` 审计 / `ArtifactsPreview` 方案与反驳 / `ArtifactZoom` / `JudgePanel` 最终方案）；手机 `MdBody.tsx`、`ApprovalCard.tsx`、`RaceArtifactSheet.tsx`、`RaceDecisionCard.tsx`。
+
+### 二、引擎内部记账信封过滤 `isEngineBookkeepingText`
+
+**实测事故（2026-09-19）**：omp 自动压缩（session 文件 `type=compaction` / `method=snapcompact`）把摘要器要求的 `<analysis>…</analysis><summary>…</summary>` 信封**当普通 assistant 文本吐回会话** —— 8118 字符的「Let me chronologically analyze this conversation」原样落库成一条 `kind:'text'` 消息，用户看到的是自己的助手在长篇复述内部记账。
+
+判据（宁可视而不见，绝不吞真正文）：去空白后必须**以 `<analysis>` 开头**且含 `</analysis>`，其后只能是空、或紧接 `<summary>` 起的信封下半段。**末尾不要求 `</summary>` 闭合** —— 实测事故正是**截断**形态（该条文本止于 `<summary>` 中途，引擎把余下内容分到相邻 thinking 段），强求闭合会让真事故漏修。信封之外另有开场白、或闭合后仍跟正文，一律判 false 照常渲染。
+
+### 三、裸围栏碎片判据扩展
+
+`isFenceOnlyText` 原只认 `{3,}` 的完整围栏行；实测语料（460 个会话）里另有 **1–2 字符的纯刻度残片**（模型把开栏拆在多个 delta 里吐出，适配层收尾只落了残片），渲染成悬浮小点挂在「Worked for」分隔线下。新增 `TICK_RUN_LINE_RE = /^[`~]{1,2}$/` 精确判据；**刻意不放宽成前缀匹配** —— `` ``js `` / `` `x` `` 这类非围栏行仍判 false（有回归测试钉住）。
+
+### 四、过滤面的接线
+
+两类判据由 `@shared/mdFence` 单一真源提供，双端与主进程共用：
+
+- `src/shared/turnFold.ts` `buildStream` —— 双端对话流的公共入口（手机 `buildRenderItems` 复用它，天然同源）；
+- `src/renderer/src/components/turnConclusion.ts` —— 桌面「最终结论」取值；
+- `mobile/src/components/TurnParts.tsx` `useTurnTexts` —— 手机复制回答；
+- `src/main/engine/SessionManager.ts` `transcript()` —— **赛马角色产物交接**（不过滤会让裁判把 8K 记账当方案读）；同文件 `getLiveSnippet` 的最近文本回退同样过滤；
+- `src/shared/subagentTranscript.ts` —— 子代理过程流整条丢弃判据。
+
+### 五、验证
+
+- `src/shared/mdFence.test.ts` 46 例全绿（本轮新增 `repairStrayFence` 11 例 —— 该函数此前**零测试覆盖**；含形态 B 事故原文、工具调用回执形态、合法语言标识不误伤、含空白/CJK 的伪 info、尾部无结构不动手、幂等、脏数据抛 TypeError）。
+- `src/renderer/src/components/MessageItem.strayFence.test.tsx` 2 例 —— 走**真实渲染路径**（`MessageItem` text 分支 → `repairStrayFence` → `ReactMarkdown`）断言形态 B 原文归位为 `h3` / `h4` / 段落且原本闭合的真代码块仍是唯一 `pre`。
+- **真实语料回归**（本机 26408 条文本消息）：修复数 4 → 5（+1 恰为形态 B 事故），**零条已闭合围栏消息被改动**（无误伤）。
+- **事故原文解析级对照**：修复前 mdast `{"root":1,"code":1}` → 修复后 `6 heading / 26 paragraph / 2 code`（真代码块保留），只摘掉 12 个反引号。
+- **附带收益**：修复后 `hasUnclosedFence` 转 false，真代码块恢复按阈值正常折叠（此前被伪巨型块连带禁用折叠）。
+- **可失败性自检**：回退形态 B 判据 → 单测 3 例 + 渲染测试 1 例精准转红；恢复 → 全通。
+- 依赖方套件：`thinkSplitter.test.ts` 77 例、桌面 / 手机 `MdCodeBlock.test.tsx` 10 + 9 例、`MdMermaid.test.tsx` 5 例，合计 156 例全绿；`tsc -p tsconfig.web.json` 与 `mobile/tsconfig.json` 零错误。
 > [← 返回总览](../index.md)

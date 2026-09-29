@@ -89,7 +89,7 @@
 
 - .html / .htm 文件现在默认进入渲染预览：组件读取文本后调用 htmlPreviewPublish，由主进程 cs-preview://doc/<id> 承载并返回沙箱 URL。
 - iframe 恒为 sandbox="allow-scripts"，不带 allow-same-origin；响应头 CSP 默认 default-src 'none'，脚本默认 block、外部资源默认 block，预览页无法访问宿主能力。
-- .md 仍走 ReactMarkdown 渲染预览，代码/纯文本仍走 NumberedSource 高亮源码；canPreview 统一控制「看源码 / 看预览」按钮。本地文件链接普通点击即进入该预览，Alt+点击才另开右侧内置浏览器执行脚本。详见 [04-03-conversation.md](04-03-conversation.md)。
+- .md 仍走 ReactMarkdown 渲染预览，代码/纯文本仍走 NumberedSource 高亮源码；canPreview 统一控制「看源码 / 看预览」按钮。本地文件链接普通点击即进入该预览；仅内置浏览器可渲染类型（html/htm/xhtml/svg/xml/图片）Alt+点击才另开右侧内置浏览器执行脚本，md 等纯文本回落本预览（2026-09-17 类型闸门）。详见 [04-03-conversation.md](04-03-conversation.md)。
 
 ---
 
@@ -126,3 +126,10 @@
 - 文件预览面板工具条 `OpenInMenu` 此前只有「VS Code / 资源管理器 / Git Bash / 终端」，从文件树打开的 html / svg / pdf 无法直达浏览器（而聊天链路有 Alt/Ctrl 分流）—— 属入口缺失补齐。
 - 现按 `@shared/localLinks` 判定增一项：可渲染类型显示「在内置浏览器打开」（`webOpenInPanel(sessionId, fileUrlFromPath(path))`），PDF 显示「用系统默认浏览器打开」（`openIn('browser', path)`）；md / txt / 代码 / json 等类型菜单里不出现该项，与聊天链接入口共用同一道闸。
 - i18n 新增 `railOpenInBuiltin` / `railOpenInSystem`（`src/renderer/src/i18n/domains/panels.ts`）。
+
+### 2.6 预览读盘上限统一 2MB（2026-09-28，双端单点口径）
+
+- 桌面工作区文件预览的读盘上限从 512KB 提升到 `PREVIEW_FULL_CAP = 2MB`（主进程 `readFilePreview` / `src/main/fs/fsService.ts`）：≤2MB 整篇读、>2MB 只回前 2MB 并置 `truncated: true`；`full = true`（编辑态）读全量且不受该上限约束。桌面 `fs:read` 与手机 `fs.read` 共用同一入口，渲染层不做按扩展名的读盘分支（杜绝两处口径）。
+- 截断点按 UTF-8 字符边界裁剪 —— 末尾替换字符会让字节数反而超上限，撞上 HTML 预览管线 `HTML_PREVIEW_LIMITS.maxBytes` 的 2MB 硬闸口会导致 HTML 预览整帧不渲染；`fpTooLarge` 文案同步改「文件过大，仅预览前 2MB」。
+- 深色 HTML 文档右侧曾出现的 4px 纯白竖条已同源收口：滚动条轨道铺实测页面画布色（`--cs-scrollbar-track`，探不到才透明），见 [04-98-subtle-scrollbars-parity.md](04-98-subtle-scrollbars-parity.md) 与契约 153。
+- 验证：`src/main/fs/fsService.read.test.ts` 5 例；`npx vitest run src/main/fs src/main/remote src/shared src/main/preview` 79 文件 / 921 例全绿；`npm run typecheck`（Node + Web + hooks-guard + check-reuse）零错误。

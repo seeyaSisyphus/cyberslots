@@ -17,8 +17,9 @@
    已被 codex / kimi / omp / KAP / dsh 接入，claude 是唯一漏项。
 5. **后台 Bash 卡"派发即完成"**：launch 的 tool_result 走通用收卡被标 `completed`，卡面无任何后台标记 ——
    与"同步命令跑完了"长得一模一样；而同一引擎的后台 **Agent** 卡有 `background` 标记 + 进度行 + 保持 in_progress。
-6. **各引擎表达参差**：KAP / omp / opencode 的后台派发已有 `receipt`「派发回执」；kimi ACP、omp 的 bash job、
-   antigravity 的异步委派三处**无任何标记**（antigravity 还因此把任务书文本标成「结果」）。
+6. **各引擎表达参差**：KAP / omp / opencode 的后台派发已有 `receipt`「派发回执」；omp 的 bash job 与
+   antigravity 的异步委派**无任何标记**（antigravity 还因此把任务书文本标成「结果」）。
+   （原文此处另列「kimi ACP」—— 该通道适配器随后整体删除，见 §2 注。）
 7. **派发失败会假报喜**：`isError` 回滚分支发 `terminated` → 渲染层播报「后台任务已完成」，而命令压根没跑起来。
 
 ## 二、设计（定稿要点）
@@ -36,16 +37,25 @@
 | 通道 | 有真终态事件？ | 该打 | 卡头 | 卡终态 |
 |---|---|---|---|---|
 | claude 后台 Bash（`task_notification`）、claude 后台 Agent、KAP、codex 子线程 | ✅ | `background: true`（text 是回执时并打 `receipt`） | `in background` | 保持 in_progress → 引擎事件收卡 |
-| kimi ACP、omp bash job / 单发 task、opencode task、antigravity 异步委派 | ❌ | 只打 `receipt: true` | `dispatched` | 派发即终态（诚实表达） |
+| omp bash job / 单发 task、antigravity 异步委派 | ❌ | 只打 `receipt: true` | `dispatched` | 派发即终态（诚实表达） |
 
 **严禁给无终态事件的通道打 `background`** —— 卡会永远转圈（omp 有"台账挂 1 整夜"实证）。
 > **2026-09-21 演进（见本册第六节）**：判据由**二分扩为三分** —— opencode task 从「无终态事件」档移入新增的**降级终态通道**档
 > （打 `background + in_progress`，但必须给出**有证据的收敛点**），并补「**一次派发只允许一张卡**」；契约 199 已同步改写，KAP / opencode 落地见 6.3 / 6.4。
+> **2026-09-22 演进（第七节）**：卡头徽标扩为**执行态三态**（运行中亮标 / 已派发不跟踪 / 结束清标），
+> 判据落在 `bgTracking`（`'live' | 'detached'`，见 `shared/types.ts`）而非仅凭 `background` —— 下表「卡头」列是三态制下的简化描述。
+> **2026-09-26 演进（第八节）**：claude 前台 `task_started` 误挂后台标的判据收窄 + 结构化证据优先。
+> **注（已不存在）**：本行原列「kimi ACP」—— ACP 通道适配器**已整体删除**（仓内仅存 `KimiKapAdapter`），
+> 该行描述与 §4「kimi ACP 会话全程无已完成字样」的验收项均随之失效。
 
-### 3. 公告去噪
-- 同轮多条在 **1.2s 窗口**内合并为一条（最多列 3 个任务名 + 计数）；窗口计时器与 `persistTimers` 同处清理清单
-  （`deleteSession` 摘除 + `beforeunload` 先兑现），防 ghost 消息文件复活与关窗丢公告。
-- 文案入 i18n（桌面 `domains/shell.ts`），规则抽到 `@shared/bgNotice`（选键 + 填参，三处共用）。
+### 3. 公告去噪（2026-09-21 起合并窗已移交主进程，见下）
+- 同轮多条在 **1.2s 窗口**内合并为一条（最多列 3 个任务名 + 计数）；文案入 i18n（桌面 `domains/shell.ts`），
+  规则抽到 `@shared/bgNotice`（选键 + 填参，多端共用）。
+- **合并窗落点已迁**：本轮初版把窗口放在渲染层 `chatStore`（计时器纳入 `deleteSession` / `beforeunload` 清理，
+  防 ghost 消息文件复活与关窗丢公告）；后续对话把**唯一投递点收归主进程** ——
+  `SessionManager.queueBgNotice / flushBgNotice`（`bgNoticeBuf`）经既有 `appendSystemNote` → `session.noteAppended`
+  落库并回声进视图。收益是**窗口不再随渲染窗口存亡**（桌面关窗、仅手机驱动时公告照样落库），
+  代价是渲染层不再持有合并状态（`chatStore.bgNoticeName.test.ts` 相应改为「零本地合成」锚点）。
 
 ### 4. 公告语言对齐（notice 结构化）
 `UnifiedMessage` 的 system 变体增可选 `notice: { type:'bgDone'; names: string[]; count: number }`；
@@ -79,11 +89,14 @@
 
 ## 四、验证
 
-- 定点单测：`ClaudeAdapter.test.ts`（新增 5 例：派发态/乱序/标题/回退/不泄漏）、`chatStore.bgNoticeName.test.ts`（8 例：合并/无名/超 3 名/删会话/英文）、`remoteService.background.test.ts`（5 例）、`MessageItem.bgNotice.test.tsx`（5 例）、`SessionCard.bgBadge.test.tsx`（9 例）、`MessageBubble.noticeLocale.test.tsx`（3 例）、`TurnParts.shellBg.test.tsx`（3 例）。
+- 定点单测：`ClaudeAdapter.test.ts`（新增 5 例：派发态/乱序/标题/回退/不泄漏）、`chatStore.bgNoticeName.test.ts`、`remoteService.background.test.ts`（5 例）、`MessageItem.bgNotice.test.tsx`（5 例）、`SessionCard.bgBadge.test.tsx`（9 例）、`MessageBubble.noticeLocale.test.tsx`（3 例）、`TurnParts.shellBg.test.tsx`（3 例）。
+  > `chatStore.bgNoticeName.test.ts` 在**公告投递点迁主进程后**已改为另一组锚点（「渲染层零本地合成 + 经 `noteAppended` 回声按 id 去重入视图」），
+  > 不再是本轮初版的「合并窗口 8 例」——两处并存会误导后来者，以当前文件为准。
 - 双端类型检查：`typecheck:node` / `typecheck:web` / mobile `tsc` 三配置零错误。
 - 生产验收（需真机）：CC 会话起 3 条 `run_in_background` 长命令 → 会话流只出现 **1 条**合并公告、标题为人话、
-  卡头显 `in background` 且直到 `task_notification` 才收卡；kimi ACP / omp 会话全程无「已完成」字样；
+  卡头显 `in background` 且直到 `task_notification` 才收卡；omp 会话全程无「已完成」字样；
   手机端在桌面窗口开/关两态下均能看到徽标与占位。
+  > 原验收项「kimi ACP 会话全程无已完成字样」已失效（ACP 适配器已删除，见 §2 注）。
 
 ## 五、明确不做
 
@@ -155,7 +168,7 @@
 
 ### 7.1 用户裁定与判据
 
-用户裁定三态并明确边界：**跑着才有标**（金色「后台 · 运行中」）、**引擎不提供终态事件时换中性词面**（「已派发 · 不再跟踪」）、**结束一律清标不留痕**，且**不给卡加「停止后台任务」按钮**；同时要求「拿不到的就直说」。判据为**功能设计遗漏（收口）**：第五节 D1.6 把桌面那侧记成「卡级 `content.background` 无视觉（仅生命周期门控）」，但各引擎终态翻回口径并不一致（claude / KAP / opencode 终态显式 `background:false`；codex 收卡帧不带该键、omp fan-out 终态帧仍带 `true`）—— 桌面一旦补上微标，「完成后是否留标」就随引擎分叉，且同一词面只换颜色会被读成「还在跑」。
+用户裁定三态并明确边界：**跑着才有标**（金色「后台」；词面刻意不含「运行中」—— 该标只在运行期出现，运行态已由卡头星轨公转 + 底缘 card-sweep 动效承载，2026-09-24 收窄）、**引擎不提供终态事件时换中性词面**（「已派发 · 不再跟踪」）、**结束一律清标不留痕**，且**不给卡加「停止后台任务」按钮**；同时要求「拿不到的就直说」。判据为**功能设计遗漏（收口）**：第五节 D1.6 把桌面那侧记成「卡级 `content.background` 无视觉（仅生命周期门控）」，但各引擎终态翻回口径并不一致（claude / KAP / opencode 终态显式 `background:false`；codex 收卡帧不带该键、omp fan-out 终态帧仍带 `true`）—— 桌面一旦补上微标，「完成后是否留标」就随引擎分叉，且同一词面只换颜色会被读成「还在跑」。
 
 ### 7.2 落地
 
@@ -166,7 +179,7 @@
 | 生产者 | `src/main/engine/antigravity/AntigravityAdapter.ts` | headless `invoke_subagent` 派发帧打 `bgTracking:'detached'`（协议面无逐子任务终态事件、结果由主代理转述），**刻意不打 `background`**（打了会被 `turn.ended` 豁免、永远转圈） |
 | 生产者 | `src/main/engine/claude/ClaudeAdapter.ts` | 「CLI 自动后台化」的命令卡（入参无 `run_in_background`、引擎自陈 `task_started.is_backgrounded`）补挂 `background:true`；通用收卡**显式翻回 `false`** |
 | 折叠层 | `src/shared/messageFold.ts` | `turn.ended` 兜底收敛 task 卡时写 `bgFallbackSettled`（**本应用推的结论、不是引擎事实**）；`mergeToolContent` 在任何后续引擎帧到达时擦除该标（**含只有 status、没有 content 的终态帧**） |
-| 词条 | 桌面 `src/renderer/src/i18n/domains/misc.ts` + 手机 `mobile/src/i18n/{types,zh,en}.ts` | `subagentBackground`（后台 · 运行中）、`subagentDetached`（已派发 · 不再跟踪）、`subagentDetachedNote`、`subagentFallbackSettled`、`subagentStatsUnavailable` |
+| 词条 | 桌面 `src/renderer/src/i18n/domains/misc.ts` + 手机 `mobile/src/i18n/{types,zh,en}.ts` | `subagentBackground`（后台）、`subagentDetached`（已派发 · 不再跟踪）、`subagentDetachedNote`、`subagentFallbackSettled`、`subagentStatsUnavailable` |
 | 卡面 | `src/renderer/src/components/MessageItem.tsx` + `mobile/src/components/TurnParts.tsx` | 展开区常驻三类说明：无终态通道（不跟踪终态与内部过程）、回合结束兜底收尾（可能仍在引擎侧继续）、引擎未回报用量；三者都纳入 `hasDetail`（否则「只有说明」的卡展不开） |
 
 ### 7.3 验证
@@ -221,3 +234,113 @@
 - 「后台」词面在多数卡上出现是否算吵（改词面 / 只在跨回合时显示）—— 属另一个取舍，未做。
 - 未改 `bgTaskToolUses` 的「只认 `=== true`」口径：它已按「少计」方向容错，与本次收窄无关。
 
+## 九、2026-09-18/19 追加：等待卡身份与沙漏 · 命令卡标题展示标签清洗体系
+
+### 9.1 等待卡不是子代理（`bgWait` 契约 + 双端沙漏）
+
+用户对手机端截图连问「这种等待后台任务的是 subagent 吗」「沙漏⌛图标」「卡片左侧显示沙漏就可以了吧？沙漏可以转吗」。事实：KAP 的「等后台任务」调用（`Waiting up to Ns for task …`）因**带 `progress` 行**而落进 `isTaskTool` 的 `|| progress` 支路、套用了子代理 TaskCard 外观，但它**不是子代理**（没有子代理身份、不产子代理结论）。
+
+- **判据落点** —— 新增 `ToolCallContent.bgWait?: boolean`：KAP 适配器在 `view.title == null && BG_WAIT_TITLE_RE.test(rawTitle)` 时置位（**带冲突守卫** —— 标题已有实质内容时不置），并把卡标题改写为等待语义；该字段经投影双端同构透传（`RemoteTaskCardView.wait`）。
+- **双端卡头** —— 桌面 `MessageItem.tsx` / 移动 `TurnParts.tsx` 据此把左侧图标从「子代理 Bot + 星环公转」换成**沙漏**，并**不挂子代理星环**（`wait` 与子代理态互斥）；终态沙漏静止。
+- **翻转动效** —— `wait && active` 时挂 `hourglass-flip`：`0% → 0deg`、`40%~60% → 180deg`、`100% → 360deg`，`3.6s ease-in-out infinite`（双端 CSS 同款 keyframes）。**刻意不在 `prefers-reduced-motion` 下降级** —— 本仓把「等待态动效」视为语义信息（用户据此判断卡还在等），与装饰性动效区别对待。
+
+### 9.2 命令卡标题展示标签清洗体系（`@shared/shellCommand`）
+
+用户问「命令执行卡，不是可以展开查看执行结果？展开后有原始的命令内容吧？」—— 此前卡面标题被清洗成展示标签，但**展开区只有输出**，原始命令无处可查；而命令卡恰是唯一能证明「到底怎么执行的」的地方。
+
+- **两个入口，一条剥壳流程** —— `shellCommandLabel`（**单行**语义：取脚本体首行，用于子代理过程流行/明细行）与 `shellCommandTitle`（**主时间线卡标题**：剥壳后保留**全部行** —— 标题是这条命令唯一的持久化展示位，切掉后续行等于丢内容，渲染层按单行 CSS 截断即可既让首行可见又不丢后文）。
+- **只剥两类包装噪声（都不携带用户信息）** —— ① shell 解释器包装（`"…\pwsh.exe" -NoProfile -Command '<脚本>'`，codex 实测 70% 套、omp 16%）；② 引擎自加的 `cd <会话cwd>; ` 前缀（**只在路径与会话 cwd 相同时剥** —— 模型自己写的 `cd /tmp && …` 是有意的换目录，必须原样保留）。剥引号用「连续反斜杠奇偶」判转义（`\"` 剥、`\\"` 不剥）；路径比较保留开头 `//` 语义（`//srv/share` ≠ `/srv/share`）。
+- **展开区 Command 段（双端）** —— `ToolCallContent.command` 存**原始命令行全文**（适配器写入，非渲染层反推），双端 ShellCard 展开区先给 `Command` 段（原文、可滚动）再给输出；`historySeed` 取值链补 `content?.command` 兜底。**契约**：卡面 `title` 是展示标签，`content.command` 才是原文。
+- **7 引擎接入** —— claude / codex / kimi KAP / omp / opencode / dsh 全部接 `shellCommandTitle`（`tool.upsert.title` = 显示标签，全引擎一致；KAP 的等待卡走 `rewriteBgWaitTitle` 不参与清洗）；claude 的后台任务公告取 `shellCommandTitle(...).split('\n')[0]`（公告与卡面标题**刻意分离**）。
+- **量测（本机全库 26,952 张带包装的 execute 卡）** —— codex 6,472/9,306、omp 2,526/15,369、dsh 1,614/3,937、kimi 181/2,976、claude 0/523、opencode 0/18；清洗后单行 26,110 张、多行 6,241 张（新清洗 2,475 张），**残留包装首行 0、label ≡ title 违规 0**；解释器仍可辨（node/py 3,317、PowerShell 语法 6,823、shell 562、misc 91）。
+
+### 9.3 2026-09-19 补两处残留：`$ ` 提示符标记与 MSYS 盘符形态
+
+用户实拍反馈「看这个 omp 的对话，cd cwd 还重复着」—— 卡面标题仍是 `$ cd /d/ai-agent/cyberslots && node -e "…`。**两层引擎噪声叠在一起，旧规则两层都剥不掉**：
+
+- **① `$ ` 提示符标记** —— omp 的 ACP 卡标题本身就是 `` `$ ${command}` ``（引擎源码 `acp-event-mapper.ts` 的 `buildToolStartText`）。这个 `$ ` 让 `stripLeadingCd` 的 `^cd` 锚不上、**整条形同未清洗**。新增 `stripPromptMark`（两个入口最前面统一剥 `^\$\s+`；**只认 `$` + 空白** —— `$HOME/bin/x`、`$(…)`、纯 `$` 原样保留，且不剥它会挡住解释器包装识别）。
+- **② MSYS ↔ 盘符等价** —— 命令写的是 `/d/ai-agent/cyberslots`（Windows 上 MSYS bash 形态），会话 cwd 是 `D:\ai-agent\cyberslots`，旧 `samePath` 判不等。新增盘符等价分支：**仅在至少一侧本来就是盘符路径时启用**（POSIX 下 `/d/foo` 是真实存在的「根目录下的 d 目录」，无条件当盘符会误剥 —— 同既有 `//srv` 守则的谨慎口径）；两侧按小写比较（该分支必然涉及 Windows 路径，而 Windows 文件系统不区分大小写）；`D:foo`（盘符相对路径，语义不同）与 `//d/foo`（UNC）不参与。
+- **量测** —— 全库 40,123 张 execute 卡：改前 **11,264 张带 `$ ` 标记、4,541 张带等于 cwd 的 cd 前缀**（omp 7,848/2,347、codex 2,466/1,226、kimi 689/534、claude 176/434、dsh 85/0 —— **不是只 omp 的问题**），改后两指标**残留 0**，标题被改写 24,905 张。
+- **验证** —— `shellCommand.test.ts` 新增 6 例（omp 截图原形 / 无 cd 的 `$ cmd` / `$HOME`、`$(…)` 防误剥 / MSYS 独立生效含大小写 / 不同盘符与不同目录不剥 / `$ ` 不挡解释器包装识别）；一轮独立对抗审核 **0 阻断 / 0 主要 / 3 建议**，反向验证「把两处改动分别还原成旧行为 → 新增用例分别红 4 条 / 4 条」（非假绿），既有 `//srv` 与 `winish` 守则未被绕过、旧输入回归对照 8 例全 `same`、全库无任何位置依赖「标题以 `$ ` 开头」或「保留 cd 前缀」。
+
+### 9.4 记录在案的取舍（未做）
+
+- **历史卡不重洗**：落库标题不会被重新清洗，历史会话仍显示旧标题；如需干净需一次「历史标题重洗」迁移，未做。
+- **`$ ` 标记全引擎全剥**（不只 omp）：codex 2,466 / kimi 689 / claude 176 张卡同样带该标记且同样无信息量；若将来要保留该提示符、只在它后面跟着可剥的 cd 时才剥，属另一取舍。
+- **审核 S1**：`samePath` 拿不到平台信息，故「POSIX 主机 + cwd 恰为 `/<字母>/…` + 命令写 `X:/…`」三者同时成立时会误判等价 —— 需三者同时成立，不做非对称特判，取舍已写入代码注释。
+- **审核 S2**：`stripPromptMark` 只剥一次、`|| command` 回退不可达（防御性保留）。
+
+
+## 十、2026-09-28 追加：子代理卡元数据行单行锁定与执行态微标词面去冗余（「后台」）
+
+### 10.1 用户反馈与数据实测
+
+用户在手机端查看 DSH 仓库代码变更分析会话时，omp 派发的子代理任务卡标题为长文本，第二行显示模型徽标（`workbuddy/deepseek-v4.1-flash:max`），第三行显示金色徽标（「后台 · 运行中」），整卡被撑高至三行（高度 84px），连发两问：
+1. 「后台任务一般都没有 subagent 类别 tag 吗？确认下」
+2. 「如果没有，那么后台运行中 tag 可以放到模型那一行；后台标签就显示后台就行了吧？是否运行中不是有 loading 动效吗」
+
+#### 全库数据层统计（437 张后台卡实测）
+
+通过全库真实消息文件扫描（`%APPDATA%/CyberSlots/messages/*.json`，按 `content.background === true` 统计）：
+
+| 引擎 | 后台卡总数 | 带 `agentType` | 无 `agentType` |
+|---|---|---|---|
+| codex | 217 | 0 | 217 (100%) |
+| omp | 150 | 0 | 150 (100%) |
+| kimi | 34 | 0 | 34 (100%) |
+| claude | 36 | 6（5 个 `impl-reviewer` + 1 个 `Plan`） | 30 (83.3%) |
+| **全库合计** | **437** | **6 (1.4%)** | **431 (98.6%)** |
+
+**根因分析**：
+- **omp**：fan-out 批量并行拆卡（`emitTaskFanoutCards`）通过 `rawInput.tasks` 派生子卡，协议层与适配器只带 `task` 文本与 `taskPrompt`，无每槽位角色分类；单发 `task` 虽有 `rawInput.agent`，但后台卡全量走 fan-out，故 omp 后台卡 100% 无类别徽标；
+- **codex**：异步 `spawn_agent`（`collabAgentToolCall`）开卡时不带角色，角色仅在子线程 `thread/started.agentRole` 携带，异步路径实际未落上（217/217 空）；
+- **kimi**：KAP 后台派发回执帧不带 `display.agent_name`；
+- **claude**：唯一能给后台卡带角色的引擎（模型在 `tool_use.input.subagent_type` 显式声明角色，开卡即登记），但缺省未声明时同样为空。
+
+结论：**后台任务卡在数据层绝大多数（98.6%）天然无类别徽标**，第二行元数据区原本只有模型与执行态微标两项。
+
+### 10.2 三重表达冗余与空间账
+
+代码级逻辑严格比对：
+- **微标可见条件**：`phase === 'running' && background === true && !wait`；
+- **动效可见条件**：`active && !wait`（其中 `active = status ∈ {in_progress, pending}`，即 `phase === 'running'`）；
+
+微标可见 ⟹ `active && !wait` 恒成立 ⟹ **卡头左侧 Bot 圆片上的金色引力星轨顺时针公转（`engine-orbit-ring` + 3 颗 `brand-sparkle` 错峰脉冲）与整卡底缘流动金线（`card-sweep`）必然全量处于动画中**。
+因此，微标字面再追加「· 运行中」属于 triple-encoding（三次复读）的视觉冗余。
+
+**空间账与折行根因**：
+- 在标准手机视口（360px~390px，卡片内容可用宽度约 260px~280px）下，原词面「后台 · 运行中」占用约 75px，叠加 32 字符长模型名（如 `workbuddy/deepseek-v4.1-flash:max` 约 188px + padding 12px = 200px）与间隙（6px），总宽达 281px，超出可用宽度；
+- `flex flex-wrap` 导致微标被强制挤到第三行独占整行，整卡高度膨胀至 84px；
+- 词面收窄为「后台」（英文由「Background · running」收窄为「Background」）直接释放 35px（75px → 40px），配合单行锁定彻底根治折行，在 360px+ 常见设备上让长模型名完全无需截断即可同行展示。
+
+### 10.3 落地细节
+
+| 层 | 文件 | 要点 |
+|---|---|---|
+| 元数据行排版 | `mobile/src/components/TurnParts.tsx` | 容器由 `flex flex-wrap` 改为严格单行 `flex items-center gap-1.5`；模型 chip 挂载 `min-w-0 shrink` 并在内层文字包裹 `<span className="min-w-0 truncate">`，超长时作为唯一弹性项优雅截断；类别徽标与执行态微标挂载 `shrink-0`，确保核心状态指示绝不截断 |
+| 词条精简（桌面） | `src/renderer/src/i18n/domains/misc.ts` | `subagentBackground`: `"后台 · 运行中"` → `"后台"`；英文 `"Background · running"` → `"Background"`；`subagentBackgroundTip` 保持完整原理解释不变 |
+| 词条精简（移动端） | `mobile/src/i18n/zh.ts` & `en.ts` | `subagentBackground`: `'后台'` / `'Background'`；提示词保持不变；满足契约 206 占位符一致性 |
+| 契约更新 | `AGENTS.md` 契约 212 | 正式将金标词面从「后台 · 运行中」收窄规范为「后台」，明确记录动效承载运行态的去冗余决策 |
+| 组件注释同步 | `src/renderer/src/components/MessageItem.tsx`、`src/shared/taskExecBadge.ts`、`mobile/src/components/TurnParts.tsx` | 同步更新关于微标词面刻意不写「运行中」的设计缘由注释 |
+
+### 10.4 验证
+
+1. **真实 Chromium 离屏几何探针（390px / 360px / 320px 三档视口，挂载真实组件树）**：
+   - **折行对比**：
+     - 改前（@360px）：`singleLine: false`，微标距右缘 214px（折到第二行），整卡高度 84px；
+     - 改后（@360px）：`singleLine: true`，微标距右缘 13px（右对齐），**整卡高度缩减 24.25px 至 59.75px**；
+   - **三 Tag 极端场景鲁棒性（真实 Claude 会话样本实测）**：
+     - 针对 6 例同时具有角色（如 `◇ impl-reviewer` / `📐 Plan`）、模型与后台微标的样本，在 390/360/320 三档宽度下全量 100% 保持单行（`singleLine: true`）；微标无截断（`badgeClipped: false`），仅超长网关模型名自适应截断让位。
+2. **自动化测试与可失败性反例自检（契约 203）**：
+   - `mobile/src/components/TurnParts.taskCard.test.tsx` 新增单测：
+     - 元数据行单行契约（不含 `flex-wrap`，模型 chip 具备 `min-w-0` 与内层 `truncate`，微标 `shrink-0`）；
+     - 微标词面严格不含 `running`，且断言 `.engine-orbit-ring` 星轨公转动效必然在场；
+     - 反例自检：容器改回 `flex-wrap` 或模型 chip 摘掉 `min-w-0` 即精准报红，还原即绿；
+   - `src/renderer/src/components/MessageItem.subagentBadge.test.tsx` 桌面单测同步断言词面不含「运行中」；
+   - `test/i18nParity.test.ts` 占位符双向与端内检查 100% 绿灯；
+   - 全量测试通过。
+
+### 10.5 记录在案的取舍（未做）
+
+- **未将「已派发 · 不再跟踪」缩短为「已派发」**：「不再跟踪」属于核心能力缺失声明（引擎无逐任务终态事件），不是状态复读；若缩短为「已派发」会丢失"本应用不会自动接续"的关键知情权，故刻意保留。
+- **桌面端未做 DOM 改动**：桌面端 `MessageItem.tsx` 卡头本就是单行 `flex w-full items-center gap-2`（标题自适应截断），原本就不存在换行第二行的问题，已具备同构表现。

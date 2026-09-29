@@ -147,3 +147,11 @@
 ---
 
 > **后续演进**：已归档会话多选管理与按项目一键全选体系，详见 [4.214 移动端与桌面端已归档会话批量多选与按项目一键全选管理体系](04-214-archived-sessions-batch-selection-and-project-select-all.md)；批量删除与清理流程全局互斥闸、实时对账防误杀与随时中止体系，详见 [4.241 双端归档会话批量删除全局互斥闸与实时进度及随时中止体系](04-241-archived-sessions-batch-delete-mutex-progress-and-abort.md)。
+
+### 3.7 桌面归档搜索结果按会话折叠（仅标题命中退化为静态角标，契约 227，2026-09-27）
+
+- **判定与形态**：`ArchivedRow` 在搜索态下按 `foldable = searchMode !== 'titles' && result.contentHits.length > 0` 分流 —— 可折叠时「N 处匹配」升级为独立折叠开关（`ChevronDown` / `ChevronRight` + `<button aria-expanded>` + `aria-label`「会话标题：折叠/展开此会话的匹配」，外层 `Tip`，展开/折叠两种状态命中数都可见）；仅标题命中时退化为静态角标（无 chevron、无按钮、无折叠态），该行命中列表恒按展开渲染，杜绝「只有一条命中却要先展开再点」的空折叠。
+- **不干扰既有行为**：折叠开关是独立按钮并 `e.stopPropagation()`，会话行的「打开会话 / 还原 / 删除 / 批量选择」与「标题匹配」行直达一律不变；`locked` / `busy`（删除在途）只锁还原与删除，折叠开关保持可点（它只改本地可见性、不触数据面）。
+- **生命周期**：折叠态按行内 `useState` 持有、默认展开，`searchQuery.trim()` 变化时重置为展开（尾随空格不算换词），不引入跨行共享状态。
+- **涉及文件**：`src/renderer/src/components/ArchivedView.tsx`、`src/renderer/src/components/ArchivedView.test.tsx`（新增折叠切换、静态角标退化、标题匹配行直达与换词重置用例）。
+- **验证**：`npx vitest run src/renderer/src/components/ArchivedView.test.tsx` → 8 例全绿；变异自检：把 `foldable` 改为「一律折叠」时静态角标用例如期报红。

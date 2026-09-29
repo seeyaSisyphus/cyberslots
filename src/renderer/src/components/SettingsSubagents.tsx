@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Plus, RotateCcw, Settings2, X } from 'lucide-react';
+import { Pencil, Plus, RotateCcw, Settings2, X } from 'lucide-react';
 
 import { ENGINE_LABELS, type EngineId, type SubagentRole } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
@@ -90,27 +90,68 @@ export function SubagentRolesCard({ engine }: { engine: EngineId }): JSX.Element
       ) : (
         <div className="space-y-1.5">
           {roles.map((r) => (
-            <div key={r.slug} className="flex items-center gap-2 rounded-lg border border-line/70 bg-bg-input/40 px-2.5 py-2">
-              <span className="w-5 text-center text-[14px]">{r.icon ?? '·'}</span>
+            <div
+              key={r.slug}
+              onClick={() => {
+                setIsNew(false);
+                setEditing(r);
+              }}
+              onMouseLeave={() => {
+                if (confirmDelete === r.slug) setConfirmDelete(null);
+              }}
+              className="group flex cursor-pointer items-center gap-2.5 rounded-lg border border-line/70 bg-bg-input/40 px-3 py-2 transition hover:border-line hover:bg-bg-hover/60"
+            >
+              <span className="w-5 shrink-0 text-center text-[14px]">{r.icon ?? '·'}</span>
               <div className="min-w-0 flex-1">
                 <div className="flex items-baseline gap-2">
-                  <span className="truncate text-ui font-medium text-ink">{r.displayName}</span>
+                  <span className="truncate text-ui font-medium text-ink transition-colors group-hover:text-ink">{r.displayName}</span>
                   <span className="font-mono text-[10px] text-ink-faint">{r.slug}</span>
                   {takeoverNativeFor(r.slug) && (
-                    <span className="shrink-0 rounded bg-accent/10 px-1 text-[10px] text-accent">
+                    <span className="shrink-0 rounded bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
                       {t('subagentRoleTakenOver', { agent: takeoverNativeFor(r.slug) ?? '' })}
                     </span>
                   )}
                 </div>
-                <div className="truncate text-[10px] text-ink-faint">{r.description}</div>
+                <div className="truncate text-[10.5px] text-ink-faint">{r.description}</div>
               </div>
-              <span className="shrink-0 rounded bg-bg-hover px-1.5 py-0.5 text-[10.5px] text-ink-soft">{r.model === 'inherit' ? subagentInheritLabel(t, engine, r.slug) : r.model}</span>
-              <button onClick={() => { setIsNew(false); setEditing(r); }} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">{t('subagentRoleEdit')}</button>
-              {confirmDelete === r.slug ? (
-                <button onClick={() => remove(r.slug)} className="shrink-0 rounded-md bg-err/10 px-1.5 py-0.5 text-[10px] text-err">{t('subagentRoleConfirmDelete')}</button>
-              ) : (
-                <button onClick={() => setConfirmDelete(r.slug)} className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"><X size={13} /></button>
-              )}
+              <div className="flex shrink-0 items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                <span className="rounded bg-bg-hover/80 px-2 py-0.5 font-mono text-[10.5px] text-ink-soft">
+                  {r.model === 'inherit' ? subagentInheritLabel(t, engine, r.slug) : r.model}
+                </span>
+                <Tip content={t('subagentRoleEdit')}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setIsNew(false);
+                      setEditing(r);
+                    }}
+                    aria-label={t('subagentRoleEdit')}
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                  >
+                    <Pencil size={13} />
+                  </button>
+                </Tip>
+                {confirmDelete === r.slug ? (
+                  <button
+                    type="button"
+                    onClick={() => remove(r.slug)}
+                    className="rounded-md bg-err/15 px-2 py-1 text-[10px] font-medium text-err transition hover:bg-err/25 active:scale-95"
+                  >
+                    {t('subagentRoleConfirmDelete')}
+                  </button>
+                ) : (
+                  <Tip content={t('remove')}>
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDelete(r.slug)}
+                      aria-label={t('remove')}
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-ink-faint opacity-0 transition-opacity hover:bg-bg-hover hover:text-err active:scale-95 group-hover:opacity-100 focus-visible:opacity-100 pointer-events-none group-hover:pointer-events-auto focus-visible:pointer-events-auto"
+                    >
+                      <X size={13} />
+                    </button>
+                  </Tip>
+                )}
+              </div>
             </div>
           ))}
           <div className="flex items-center justify-between pt-1">
@@ -174,6 +215,13 @@ export function KimiSubagentCard(): JSX.Element {
           <span className="w-28 shrink-0 text-[12px] text-ink-soft">{t('subagentRoleModel')}</span>
           <Select value={cfg.model} onChange={(v) => patch({ model: v })} className="min-w-0 flex-1 rounded-lg border border-line bg-bg-input px-2.5 py-1.5 text-ui outline-none">
             <option value="inherit">{t('subagentFollowMain')}</option>
+            {/* 已存值必须**恒在候选项里**：目录为空/未加载完（引擎目录读失败、配置还没拉回来）
+                时，受控 select 的 value 匹配不到任何 option 会静默回落到第一个 option 显示，
+                于是界面画出「引擎默认」而磁盘上其实存着具体模型 —— 用户读成「点了没反应，
+                还是引擎默认」。移动端 KimiSubagentSection 一直有这条补项，桌面端漏了。 */}
+            {cfg.model !== 'inherit' && !kimiModels.some((m) => m.alias === cfg.model) && (
+              <option value={cfg.model}>{cfg.model}</option>
+            )}
             {kimiModels.map((m) => <option key={m.alias} value={m.alias}>{m.alias}</option>)}
           </Select>
         </label>

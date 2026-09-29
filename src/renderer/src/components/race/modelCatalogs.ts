@@ -13,8 +13,8 @@ import { useEffect, useState } from 'react';
 
 import type { CodexCatalogModel, DshCatalog, EngineConfigsSnapshot, EngineId, OmpCatalog, OpencodeCatalog } from '@shared/types';
 import { useChatStore } from '../../store/chatStore';
-import { CLAUDE_MODELS, CLAUDE_LABELS, claudeModelLabel } from '@shared/claudeModelLabels';
-export { CLAUDE_LABELS, claudeModelLabel } from '@shared/claudeModelLabels';
+import { CLAUDE_MODELS, CLAUDE_LABELS, claudeModelLabel, engineRoleModelLabel } from '@shared/claudeModelLabels';
+export { CLAUDE_LABELS, claudeModelLabel, engineRoleModelLabel } from '@shared/claudeModelLabels';
 
 export interface ModelOption {
   value: string;
@@ -132,6 +132,16 @@ export function modelDisplayLabel(
 		if (slash > 0 && slash < id.length - 1) return id.slice(slash + 1);
 	}
 	return ANTIGRAVITY_LABELS[id] ?? CLAUDE_LABELS[id] ?? id;
+}
+
+/** 赛马「引擎 · 模型」展示位（角色行/产物芯片/泳道头部/审计卡）的统一取数：
+ *  claude 的 modelId 是别名槽位（sonnet/opus/…），第三方网关转接后必须显示实际
+ *  模型名而非裸别名；无映射回落内置友好名。`short` 形态（默认开）只出真实名，
+ *  不附「（Sonnet）」后缀 —— 赛马各展示位都是窄列，别名后缀纯噪音。 */
+export function useRoleModelLabel(): (engine: EngineId | undefined, modelId: string | undefined) => string {
+  const claudeLabels = useChatStore((s) => s.claudeModelLabels);
+  const lang = useChatStore((s) => s.settings?.language ?? 'zh');
+  return (engine, modelId) => engineRoleModelLabel(engine, modelId, claudeLabels, lang, { short: true });
 }
 
 /** omp 的 ACP 思考值域＝off/auto + 模型目录 thinking[] 精细档（动态扩展）。 */

@@ -21,7 +21,8 @@
   - `disabled?: boolean` —— 条件性关闭（如无 `statsTitle` 时不弹 token tip）；
   - `nowrap?: boolean` —— 强制单行（`whitespace: nowrap` + `maxWidth: none` + `wordBreak: normal`），适合短文本 token 统计、角色标签等不需要折行的场景；默认 false；
   - `maxWidth?: number | string` —— 自定义最大宽度（默认 `280px`；`nowrap` 时为 none）。支持结构化浮层（如 Workspace 目录透视 `maxWidth={380}`）舒展排版；
-  - `onlyOverflow?: boolean` —— 仅在目标元素内容实际产生横向或纵向溢出截断（`el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1`）时才激活 tooltip。数据列表、URL、日志、超长会话标题等场景标配。
+  - `onlyOverflow?: boolean` —— 仅在目标元素内容实际产生横向或纵向溢出截断（`el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1`）时才激活 tooltip。数据列表、URL、日志、超长会话标题等场景标配；
+  - `interactive?: boolean` —— 可交互浮层模式（默认 false，常规提示保持 pointer-events: none 纯只读）。开启后接管指针 `pointer-events: auto`，支持鼠标从触发钮移入浮层继续悬停（180ms 间隙穿越宽限）、浮层内部独立滚轮滚动不误收，并通过 `--tip-avail-h` 下发可用高度供长内容自适应（详见 §4.278）。
 - **行为细节**：`pointer-events: none`（不拦截点击）；点击触发元素立即关闭（操作反馈优先）；hover 进入 400ms 延迟（可配置）、离开 100ms 退出动画；视口碰边自动翻转（上下 / 左右单轴）+ 箭头自动重定位。
 
 ## 实现关键
@@ -31,7 +32,6 @@
 - **箭头**：`Arrow` 子组件，5×5 SVG 三角，按 `actualSide` 旋转 + 定位（`left`/`top` 像素），与 tooltip 同 `--bg-panel` 描边色（描边即外框 1px 延伸，不破坏圆角）。
 - **进出场动画**：`tip-in` / `tip-out`（CSS keyframes，100ms，进场 `opacity 0→1 + scale 0.96→1 + translateY(--tip-dy/-dx)`，离场反向）；**离场类保留 `will-change`，进场类不挂**——与 §4.11「动画类 will-change 收口」一致（常驻 `*-in` 类在 pop-out/overlay-out 才挂 will-change 绑合成层，规避文字纹理化丢失亚像素抗锯齿）。
 - **children 注入策略**：`cloneElement` 注入 `ref` + `onPointerEnter/Leave/Down`（保留原 props）；多个 Tip 嵌套时各自事件独立、不互踩。
-
 ## 应用范围
 
 - **覆盖 ≈ 30 个文件、~100 处**：侧栏（`Sidebar.tsx`）、总控台（`MissionControl.tsx`、三列头、cron 条、阶段进度条、上下文环等）、赛马（`RaceView.tsx` / `RaceLane.tsx` / `JudgePanel.tsx` / `RaceCircuit.tsx` / `ArtifactsPreview.tsx` / `EliminateButton.tsx`）、工作区（`DiffView.tsx` / `FilePreview.tsx` / `FileTree.tsx` / `WorkspacePanel.tsx`，含 line number / 文件路径 / 折叠区 / 预览 minimap）、网页面板（`WebBrowserPanel.tsx` / `WebDebugDrawer.tsx` / `WebExternalAnnotateDialog.tsx` / `WebPasswordSaveDialog.tsx`）、Composer（`IconBtn` 内部化）、SessionCard、TerminalPanel、AtFileMenu、changeStats、MdLink、DotMenu、changedFilePath、WorkspaceDialog、App.tsx 标题栏、CronBuilder/OncePicker NumberInput、RaceSetup 角色调谐、**用量统计（`UsageView.tsx` 2026-08-19 全量 7 处接入——引擎筛选全部/单引擎按钮、套餐余量刷新、OMP 刷新、排序表头、时间范围选择器、汇总费用卡、按模型费用单元格，详见 §4.16「按模型聚合行费用 tip 升级为结构化纵向对齐弹窗」）**。
@@ -67,6 +67,24 @@
 - **`useLayoutEffect` 绘制前重算锚定**：在 `Tip.tsx` 引入 `useLayoutEffect` 监听 `[content, visible, side, align]`，在 DOM 绘制上屏前按最新 `offsetWidth / offsetHeight` 同步调用 `calcPosition` 重算坐标；
 - **坐标全等保活阻断重渲染循环**：在 `setPos` 中严格比对 5 维几何属性，全等时保留旧 `prev` 对象引用，阻断「新 pos $\to$ 重渲染 $\to$ 再触发」的死循环；
 - **单测保障**：`Tip.test.tsx` 补充宽/窄/宽文案动态切换测试，4/4 全绿通过。
+
+## 折行内联元素按「指针所在行片段」锚定（2026-09-17 收口，纯决策真源 `src/shared/tooltipAnchor.ts`）
+
+- **背景与根因**：可换行内联元素（正文里折成两行的链接、行内路径 chip）的 `getBoundingClientRect()` 返回**所有行片段的并集矩形** —— 横跨整段文字宽度，居中后 tip 飘到段落中部、悬在无关文字上方（实测：链接 `03-architecture.md` 折行后 tip 落在整段中间而非指针那一行）。
+- **纯逻辑真源**：`pickAnchorRectIndex(rects, pointer, preferredIndex)` 优先级 = 指针命中的片段 → 上一帧片段（滚动/重排后指针落在亚像素缝隙里时保持锚定不跳）→ 离指针最近片段 → 首片；空 rects 返回 -1 由组件回落并集矩形。DOM 读取留在组件侧，决策纯函数可单测。
+- **组件接线（`Tip.tsx`）**：`resolveAnchorRect` 用 `el.getClientRects()` 逐行片段 + `pointerRef` 指针坐标；滚动/重排/指针跨行移动经 rAF 节流重定位；`pointerStillInside()` 判定指针已不在触发元素上（元素被 React 换走 / 列表重渲染）时收起，不再悬在原地。
+- **测试**：`src/shared/tooltipAnchor.test.ts` 8 例（isPointInRect 边界、nearestRectIndex 取最近、命中优先 / 缝隙回退 / 越界忽略 / 无指针取首片 / 空列表 -1 / 单片恒 0 等价旧行为）；`Tip.test.tsx` 新增 3 例（折行锚定不再用并集、同元素内换行重锚、指针离开即收起）。
+
+## 可交互浮层（interactive）与视口自适应内部滚动（2026-09-28 收口，详见 [§4.278 独立文档](04-278-interactive-tooltip-bridge-and-workspace-folder-scroll.md)）
+
+- **背景与根因**：工作区悬浮目录窥探（`WorkspaceFoldersTip`）包含多达 15+ 物理目录，旧实现 Portal 节点写死 `pointerEvents: 'none'`，且触发元素 `pointerleave` 时无宽限立即关闭（4px 物理间隙导致指针移向浮层必被判定为离开），造成浮层无法移入、滚轮无法接收、长列表被视口截断且滚不到。
+- **opt-in `interactive` 模式**：
+  - 存量 60+ 处普通 Tooltip 维持默认 `false`（`pointer-events: none` 绝不挡点击）；
+  - 开启 `interactive: true` 后：浮层展开态改 `pointerEvents: leaving ? 'none' : 'auto'` 接管指针与滚轮（离场动画放行防遮挡）；触发元素 pointerleave 挂载 180ms 间隙穿越宽限（`PANEL_GRACE`），进入浮层撤销收起保持展开，离开浮层方收起；浮层内部滚轮滚动豁免（不误判为页面滚动而收起或重锚）；
+  - `calcPosition` 主轴二次视口夹紧防止超高探出屏幕，并通过 CSS 变量 `--tip-avail-h` 下发到视口边缘的可用高度；
+  - 侧栏 `WorkspaceGroup` 接入 `interactive`，内部列表升级为 `maxHeight: min(15rem, calc(var(--tip-avail-h, 15rem) - 16px))` 结合 `overflow-y-auto overscroll-contain scroll-quiet` 自适应静默滚动。
+- **测试**：`Tip.test.tsx` 扩充至 12 例全绿，经契约 203 可失败性反例自检；`Sidebar.grouping.test.tsx` 扩充至 28 例全绿；真实 Chromium 离屏探针 `scripts/_ws-tip-probe.cjs` 10 项断言 PASS（含 300px 矮视口几何实测）。
+
 ## 视觉规范
 
 - **色板**：背景 `var(--bg-panel)`、边框 `var(--line)`、文字 `var(--ink)`，与项目其他 popover/菜单/dialog 同族，主题切换自动跟随。
@@ -78,10 +96,11 @@
 
 - 组件：`src/renderer/src/components/Tip.tsx`（核心组件，纯 portal + 定位 + 状态机）；
 - CSS：`src/renderer/src/styles/index.css`（`tip-in` / `tip-out` keyframes + `--tip-dy/--tip-dx` 自定义属性驱动方向）；
-- 验证：`npm run typecheck` 双配置通过；专项单测 `src/renderer/src/components/Tip.test.tsx`（4/4 PASS：验证自定义 `maxWidth`、`onlyOverflow` 截断门禁检测、`delay={500}` 延时计时机制、内容尺寸动态变化自适应重定位）。
+- 验证：`npm run typecheck` 双配置通过；专项单测 `src/renderer/src/components/Tip.test.tsx` 折行锚定新增 3 例（折行内联元素按「指针所在行片段」锚定、指针在同一折行元素内换行移动时重锚、指针已不在触发元素上时收起）全绿，连同既有 4 例（`maxWidth` / `onlyOverflow` 门禁 / `delay={500}` 计时 / 内容尺寸变化自适应重定位）共 7 例通过。
 
 ## 相关
 
 - §4.37 页面过渡动画体系（`useOverlayTransition` / `useMenuAnimation`）—— 同源 useLayoutEffect / portal / 动画类 will-change 收口；
 - §4.11 主题与窗口（CSS 变量与色板）；
 - §4.22 品牌 loading 动效（会话状态图标统一映射，Tip 不承担 loading 语义）。
+- §4.278 桌面端工作区悬浮目录列表可交互滚动与 Tip 浮层 hover 桥接体系。

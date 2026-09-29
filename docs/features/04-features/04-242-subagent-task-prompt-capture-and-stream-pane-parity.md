@@ -22,7 +22,7 @@
 - **黄金判据归类**：**功能设计遗漏与状态机生命周期收口**。
 - **根因判定分析**：
   子代理架构在从「仅展示状态」演进到「支持大窗转录」的过程中，系统设计时整体漏掉了对**派发入参（任务书）作为一等公民数据的结构化采集与持久化设计**：
-  - 遗漏了统一的任务书截断与清洗基建，适配层缺乏标准出口；
+  - 遗漏了统一的任务书清洗与全文捕获基建，适配层缺乏标准出口；
   - 遗漏了转录流首条 `user` 角色消息的注入契约，放任终态折叠算法将其与工具行一并吞噬；
   - 遗漏了移动端只读消息流统一视口的组件抽象，导致赛马与子代理两套逻辑割裂；
   - 遗漏了移动端 Claude 出厂模板一键恢复机制；
@@ -32,34 +32,27 @@
 
 ## 3. 全链路落地细节与架构设计
 
-### 3.1 跨端任务书统一捕获模型与截断基建（`@shared/subagentTranscript`）
+### 3.1 跨端任务书统一捕获模型与清洗基建（`@shared/subagentTranscript`）
 
 在共享核心层抽象单一权威任务书捕获纯函数 `captureTaskPrompt`，并在数据模型中正式确立任务书字段标准：
 
-1. **容量上限封顶（`TASK_PROMPT_MAX = 8192`）**：
-   任务书定格为 8KB 上限（8192 字符），足以完整容纳最详尽的技术任务书与背景指令，同时杜绝超大 Prompt 把进程间 IPC 传输与消息落盘文件吹大；
-2. **清洗与截断纯函数（`captureTaskPrompt`）**：
+1. **容量：全文不计大小（2026-09-23 去截断后的最终口径）**：
+   本项最初定格 8KB 上限（`TASK_PROMPT_MAX = 8192`，理由「足以容纳最详尽的任务书，同时杜绝超大 Prompt 吹大 IPC 与落盘」），随后按真实用例（竞赛类流程的定稿任务书把「用户原话 + 两份选手方案」整段带上，单条逼近 10KB）放宽到 64KB —— **最终按用户裁定「把截断机制整体去掉」把该上限连同常量一并删除**：任务书由派发方（模型 / 技能模板）拼装，长度不受本应用控制，而它是下游 AI 的行动依据，截断即无据可依。现为**全文不计大小**。
+2. **清洗纯函数（`captureTaskPrompt`，现实现）**：
    ```ts
-   export const TASK_PROMPT_MAX = 8192;
-
    export interface CapturedTaskPrompt {
      taskPrompt: string;
      taskPromptTruncated: boolean;
    }
 
-   export function captureTaskPrompt(raw: unknown): CapturedTaskPrompt | undefined {
-     if (typeof raw !== 'string') return undefined;
-     const trimmed = raw.trim();
-     if (!trimmed) return undefined;
-     if (trimmed.length <= TASK_PROMPT_MAX) {
-       return { taskPrompt: trimmed, taskPromptTruncated: false };
-     }
-     return {
-       taskPrompt: truncateMiddle(trimmed, TASK_PROMPT_MAX),
-       taskPromptTruncated: true,
-     };
+   export function captureTaskPrompt(value: unknown): CapturedTaskPrompt | undefined {
+     if (typeof value !== 'string') return undefined;
+     const text = value.trim();
+     if (!text) return undefined;
+     return { taskPrompt: text, taskPromptTruncated: false };
    }
    ```
+   `taskPromptTruncated` 字段**保留但语义收窄**：恒为 `false`（本应用不再截断）；`true` 现只可能来自**引擎侧 preview 兜底**（如 codex `thread/started.preview` 这种引擎自己给的摘要），消费端据此提示「已截断」的通道不变。
 3. **数据模型扩展（`ToolCallContent` & `RemoteMessage`）**：
    在 `src/shared/types.ts` 的 `ToolCallContent` 与 `mobile/src/rpc/protocol.ts` / `src/shared/remote.ts` 中显式扩展 `taskPrompt` 与 `taskPromptTruncated` 字段，确保数据在引擎适配层、主进程持久化、渲染层以及移动端全链路保真流转。
 
@@ -129,7 +122,7 @@
 本项全引擎任务书保真与只读对话流架构规范已正式写入根目录 `AGENTS.md`，作为后续子代理与多流视图的设计契约：
 
 > **189. 子代理真实派发任务书（taskPrompt）捕获与双端任务卡及转录首条保真契约（强制）**：
-> 子代理任务书（引擎线网上的真实派发入参 `input.prompt` / `task`）必须由适配层统一经 `@shared/subagentTranscript` 的 `captureTaskPrompt`（8KB 封顶截断）作为 `taskPrompt` 结构化捕获并随工具内容（`ToolCallContent`）持久化与投影下发，严禁仅将标题/description（如简略任务名）充当任务书，批量拆卡严禁将父卡整批 tasks 混杂复制到各成员卡；双端子代理转录大抽屉（`SubagentTranscript`）必须将 `taskPrompt` 作为首条 `user` 角色消息（`id: 'st-prompt'`）前置注入，确保在终态收尾折叠（`Worked for Xs`）后派发任务书依然完整保真可见，绝不被终态折叠吞噬；赛马与子代理等只读消息流视图统一收归 `StreamPane` 通用组件承载流式贴底、上划解锁与回到底部交互。
+> 子代理任务书（引擎线网上的真实派发入参 `input.prompt` / `task`）必须由适配层统一经 `@shared/subagentTranscript` 的 `captureTaskPrompt`（**全文不计大小**，`taskPromptTruncated` 恒 `false`；`true` 只可能来自引擎侧 preview 兜底）作为 `taskPrompt` 结构化捕获并随工具内容（`ToolCallContent`）持久化与投影下发，严禁仅将标题/description（如简略任务名）充当任务书，批量拆卡严禁将父卡整批 tasks 混杂复制到各成员卡；双端子代理转录大抽屉（`SubagentTranscript`）必须将 `taskPrompt` 作为首条 `user` 角色消息（`id: 'st-prompt'`）前置注入，确保在终态收尾折叠（`Worked for Xs`）后派发任务书依然完整保真可见，绝不被终态折叠吞噬；赛马与子代理等只读消息流视图统一收归 `StreamPane` 通用组件承载流式贴底、上划解锁与回到底部交互。
 
 ---
 
@@ -140,7 +133,7 @@
 1. **`src/shared/subagentTranscript.test.ts`**：
    - 验证 `captureTaskPrompt` 对非 string、空串安全回退 `undefined`；
    - 验证 $\le 8\text{KB}$ 原样保留且 `taskPromptTruncated: false`；
-   - 验证 $>8\text{KB}$ 执行中段截断且标记 `taskPromptTruncated: true`；
+   - 验证**不计大小全文产出**：>200KB 任务书（含旧上限 64KB 处）一字不丢、`taskPromptTruncated` 恒 `false`（反向锚点用**字面量** `65536`，旧刀口复活即红）；
 2. **五大引擎适配层专属回归测试**：
    - `ClaudeAdapter.subagentTranscript.test.ts`：断言 Task/Agent 派发入参捕获为任务书，子调用不污染；
    - `OmpAdapter.test.ts`：断言单发 task 与 fanout 逐槽位独立提取任务书；

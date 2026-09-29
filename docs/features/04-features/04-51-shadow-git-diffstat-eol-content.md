@@ -17,4 +17,6 @@
 - **改动**：`src/main/engine/shadowGit.ts` `diffStat()` —— `--ignore-cr-at-eol` flag + M+0/0 滤除 + 兜底收紧 + usage 错误降级 + numstat 整体失败可见性兜底 + `log.warn`；`src/main/engine/changeTracker.test.ts` 新增 7 例（同前）。
 - **与既有设计的接续**：① 与 2026-08-23「变更面板回退安全语义收口」同根 —— 都是「让变更统计 / 回退语义对齐用户意图」的连续收口，前者解决「别会话持有的别动」，本条解决「内容没变的别算」；② 与 §4.46「shadow-git 存储自动维护」分工清晰 —— 04-46 解决「存储生命周期 / 占用」，本条解决「内容统计口径 / 语义」，同一文件（`shadowGit.ts`）不同方法簇（`gc`/`listRepos` vs `diffStat`）。
 
+- **后续收口（2026-09-25，`diffStat` 的路径限定，详见 §4.265 §5）**：本条解决「内容没变的别算」，紧随其后的**路径限定**解决「只问几个文件就别扫全树」—— `diffStat` 新增可选 `paths`，`ChangeTracker.list` 只传本会话 touched 的路径（≤200 条，超线退回整树口径）。线上实证：手机端 `session.changesList` 单次最高 **15.079s**，根因是该会话 cwd 是一个引擎 home 目录（影子 index 1.39 万文件 / 影子库 674MB）而整树 `add -A` + 两次全树 diff 的代价随根规模线性上涨；真影子库副本实测**索引失效**时 整树 18595ms vs 路径限定 **83ms**。语义用 `shadowGit.diffStatScope.test.ts` 锁死：限定口径与整树口径在同样路径上**逐条相等**，未跟踪新建与删除照常计入（`add -A` 的语义不能被路径限定破坏）。`snapshot()` 仍需整树哈希（基线口径的设计代价，未改）。
+
 > [← 返回总览](../index.md)

@@ -14,7 +14,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
-  CircleX,
   Clock,
   CornerDownLeft,
   FileText,
@@ -24,6 +23,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   User,
+  X,
 } from 'lucide-react';
 
 import type { SearchHit } from '@shared/ipc';
@@ -373,14 +373,6 @@ export default function GlobalSearchDialog({
           handleOpenHit(active);
         }
       }
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      if (query) {
-        setQuery('');
-        setRawHits([]);
-      } else {
-        onClose();
-      }
     } else if (e.key === 'Tab') {
       e.preventDefault();
       // Tab 键循环切换过滤模式
@@ -429,31 +421,14 @@ export default function GlobalSearchDialog({
           </div>
         )}
 
-        {query && !searching && (
-          <Tip content={t('searchClear')}>
-            <button
-              type="button"
-              onClick={() => {
-                setQuery('');
-                setRawHits([]);
-                inputRef.current?.focus();
-              }}
-              className="flex shrink-0 items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
-              aria-label={t('searchClear')}
-            >
-              <CircleX size={15} />
-            </button>
-          </Tip>
-        )}
-
         <Tip content={`${t('searchClose')} (Esc)`}>
           <button
             type="button"
             onClick={onClose}
-            className="flex h-6 shrink-0 items-center justify-center self-center rounded-md border border-line/60 bg-bg-panel/70 px-1.5 text-ink-faint shadow-xs transition hover:border-line hover:bg-bg-hover hover:text-ink active:scale-95"
+            className="flex h-7 w-7 shrink-0 items-center justify-center self-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
             aria-label={t('searchClose')}
           >
-            <span className="font-mono text-[10.5px] font-medium leading-none">Esc</span>
+            <X size={16} />
           </button>
         </Tip>
       </div>

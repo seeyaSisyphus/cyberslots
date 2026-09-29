@@ -30,6 +30,10 @@ let container: HTMLDivElement;
 let root: Root;
 let api: ReturnType<typeof useStickToBottom> | null = null;
 let roCallbacks: Array<() => void> = [];
+/** initialPosition 用例专用可变探针参数（模块级，供 rerender 改变 items / resetKey）。 */
+let probeItems: number[] = [1, 2, 3];
+let probeKey = 'k';
+let probeInitial: 'top' | 'bottom' = 'bottom';
 /** jsdom 无布局引擎：用一个可变的 scrollTop 模拟真实滚动位置（钉底会改写它）。 */
 let scrollTop = 0;
 let scrollHeight = 1000;
@@ -47,6 +51,16 @@ class ResizeObserverStub {
 
 function Probe(): JSX.Element {
   api = useStickToBottom([1, 2, 3], 'k');
+  return (
+    <div ref={api.scrollRef} onScroll={api.onScroll}>
+      <div ref={api.contentRef} />
+    </div>
+  );
+}
+
+/** initialPosition 用例探针：items / resetKey / 初始档位可变，便于断言复位与跟随语义。 */
+function ProbeInitial(): JSX.Element {
+  api = useStickToBottom(probeItems, probeKey, { initialPosition: probeInitial });
   return (
     <div ref={api.scrollRef} onScroll={api.onScroll}>
       <div ref={api.contentRef} />
@@ -367,6 +381,85 @@ describe('useStickToBottom', () => {
     expect(scrollTop).toBe(800); // 1000 - 200
   });
 
+  it('收缩钳位：内容回缩把 scrollTop 钳到底缘后不得经静止窗口复挂（跳转落点被拽回底部的同源洞）', async () => {
+    await render();
+    const el = scroller();
+    geo(el, 2000, 200, 1600); // 离底（2000 - 1600 - 200 = 200）
+    await fireScroll(el); // 记录位置基准，后续 scroll 的 step 才是真实差值
+
+    // 跳转（刻度条/吸顶提问胶囊）落地：粘性打断置位、视口停在落点。
+    await act(async () => {
+      api!.interrupt();
+    });
+    await scrollTo(el, 1600);
+
+    // 视口上方内容回缩（图片重排 / 折叠收口）→ scrollTop 被顶过新的 maxScroll,
+    // 浏览器把它钳到内容末尾：scrollHeight 2000→1200，scrollTop 1600→1000（maxScroll）。
+    // 这一钳位同时把 dist 打到 0（atEdge）——旧实现据此在 120ms 静止窗口 markAtBottom，
+    // 把跟随重新武装，随后任何内容增长都被钉回底部（用户报障形态）。
+    geo(el, 1200, 200, 1000);
+    await fireScroll(el);
+
+    await act(async () => {
+      vi.advanceTimersByTime(200); // 越过静止确认窗口
+    });
+    expect(api!.atBottom).toBe(false); // 钳位不是「用户回到底部」，不得复挂
+
+    // 判别式：钳位后内容继续增长（流式正文）—— 旧实现已复挂 → 钉回底部；
+    // 修复后视口留在原处，新内容出现在下方。
+    geo(el, 1800, 200, 1000);
+    await fireResize();
+    expect(scrollTop).toBe(1000); // 未被拽回底部（旧实现为 1600）
+  });
+
+  it('静止窗口高度判据：调度后内容收缩过 ⇒ 停在底缘也不得复挂（防钳位伪到底）', async () => {
+    await render();
+    const el = scroller();
+    // 近底但未到缘：dist = 2000 - 1780 - 200 = 20（near 且 >12，不触发「明确向底 + 到缘」的即时复挂）
+    geo(el, 2000, 200, 1780);
+    await fireScroll(el); // 建立位置基准（step=0）
+
+    await act(async () => {
+      api!.interrupt();
+    });
+    await fireScroll(el); // step=0 → 进入闸 3 的 else 臂 → 调度 120ms 静止窗口（记高度 2000）
+
+    // 调度之后、开火之前内容**小幅**收缩：scrollHeight 2000→1985，scrollTop 不变（未越界），
+    // dist 由 20 掉到 5（<12 → atEdge）。此时「停在底缘」纯属收缩造成，不是用户回底；
+    // 旧实现只查位置（scrollTop 未变 ⇒ 满足 >= settleTop-2）就 markAtBottom 复挂。
+    geo(el, 1985, 200, 1780);
+    await act(async () => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(api!.atBottom).toBe(false); // 高度判据否决了这次伪到底
+
+    // 判别式：此后内容增长不得被钉回底部。
+    geo(el, 2400, 200, 1780);
+    await fireResize();
+    expect(scrollTop).toBe(1780); // 旧实现为 2200（被拽回底部）
+  });
+
+  it('跟随态不受钳位影响：贴底跟随时内容回缩把 scrollTop 钳到底，仍须继续跟随', async () => {
+    await render();
+    const el = scroller();
+    geo(el, 1000, 200, 800); // 贴底（1000 - 800 - 200 = 0）
+    await fireResize();
+    await fireScroll(el); // 建立位置/高度基准（首个 scroll 的 step 必为 0，否则签名不成立）
+    expect(api!.atBottom).toBe(true);
+
+    // 跟随时上方内容回缩（折叠收口 / 图片重排）：scrollHeight 1000→700，scrollTop 被
+    // 浏览器钳到新 maxScroll=500 ⇒ 「收缩钳位」签名成立。跟随态必须继续跟随，不得解除。
+    geo(el, 700, 200, 500);
+    await fireScroll(el);
+    expect(api!.atBottom).toBe(true);
+    expect(scrollTop).toBe(500);
+
+    // 判别式：随后内容增长仍继续贴底（被解除跟随时会停在 500）。
+    geo(el, 1100, 200, 500);
+    await fireResize();
+    expect(scrollTop).toBe(900); // 1100 - 200
+  });
+
   it('回调接线：onPersist 收到贴底/离底两态（切会话位置记忆的数据源）', async () => {
     const persist: Array<boolean> = [];
     function ProbeWithCallbacks(): JSX.Element {
@@ -399,3 +492,63 @@ describe('useStickToBottom', () => {
     expect(persist[persist.length - 1]).toBe(true);
   });
 });
+
+describe('useStickToBottom · initialPosition（初始置顶档）', () => {
+  it('对照（bottom 档）：resetKey 复位写到底部 —— 证明 top 断言可失败', async () => {
+    probeItems = [1, 2, 3];
+    probeKey = 'k';
+    probeInitial = 'bottom';
+    await act(async () => { root.render(<ProbeInitial />); });
+    await act(async () => { vi.advanceTimersByTime(600); });
+    const el = scroller();
+    geo(el, 1000, 200, 500); // 复位前用户停在中间
+    probeKey = 'k2';
+    await act(async () => { root.render(<ProbeInitial />); });
+    expect(el.scrollTop).toBe(800); // 1000 - 200 = 底部
+    expect(api!.atBottom).toBe(true);
+  });
+
+  it('top 档：resetKey 复位到顶部、保持离底；500ms guard 到期也不写底（旧实现会写 800 → 红）', async () => {
+    probeItems = [1, 2, 3];
+    probeKey = 'k';
+    probeInitial = 'top';
+    await act(async () => { root.render(<ProbeInitial />); });
+    await act(async () => { vi.advanceTimersByTime(600); });
+    const el = scroller();
+    geo(el, 1000, 200, 500);
+    probeKey = 'k2';
+    await act(async () => { root.render(<ProbeInitial />); });
+    expect(el.scrollTop).toBe(0);
+    expect(api!.atBottom).toBe(false);
+    // 越过 500ms switchGuard：top 档不得走 writeBottom(el2, true) 强制贴底
+    await act(async () => { vi.advanceTimersByTime(600); });
+    expect(el.scrollTop).toBe(0);
+  });
+
+  it('top 档：items 变化不自动跟随；用户回到真实底缘后复挂，后续增长恢复贴底', async () => {
+    probeItems = [1, 2, 3];
+    probeKey = 'k';
+    probeInitial = 'top';
+    await act(async () => { root.render(<ProbeInitial />); });
+    await act(async () => { vi.advanceTimersByTime(600); });
+    const el = scroller();
+    geo(el, 1000, 200, 0);
+
+    // 数据引用变化 + 内容增高：仍在顶部，不得被钉底（旧实现 items effect 会直接写底）
+    scrollHeight = 1400;
+    probeItems = [1, 2, 3, 4];
+    await act(async () => { root.render(<ProbeInitial />); });
+    expect(el.scrollTop).toBe(0);
+
+    // 用户真实滚到底缘 → 复挂跟随
+    await scrollTo(el, 1200);
+    expect(api!.atBottom).toBe(true);
+
+    // 复挂后 items 变化 → 恢复正常贴底跟随
+    scrollHeight = 1800;
+    probeItems = [1, 2, 3, 4, 5];
+    await act(async () => { root.render(<ProbeInitial />); });
+    expect(el.scrollTop).toBe(1600); // 1800 - 200
+  });
+});
+

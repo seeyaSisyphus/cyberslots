@@ -11,12 +11,13 @@
  *    交对话框；用户未决策前原会话分毫未动。
  * 3. 预检自身失败（IPC 抛错）→ 不挡路：公告说明后仍按 ok 全量切（主进程侧
  *    还有硬闸门兜底，不能因为一次测量失败把用户锁死在原引擎）。
- * 4. confirmEngineSwitchRecent → 以「最近 N 轮」显式有损档 fork 并清决策态。
+ * 4. confirmEngineSwitchKeepProse → 以 keep-prose（正文全留，唯一有损档）fork 并清决策态
+ *    （2026-09-27：原 `confirmEngineSwitchRecent`（「只带最近 N 轮」）随该档下线一并删除）。
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, type EngineSwitchPlan, type SessionMeta } from '@shared/types';
+import {type EngineSwitchPlan, type SessionMeta } from '@shared/types';
 
 import { useChatStore } from './chatStore';
 
@@ -207,27 +208,6 @@ describe('beginEngineSwitch — 预检编排', () => {
   });
 });
 
-describe('confirmEngineSwitchRecent — 显式有损档', () => {
-  it('以最近 N 轮 fork 并清决策态', async () => {
-    useChatStore.setState({ engineSwitchOver: { sessionId: SID, engine: TARGET, plan: plan('over') } });
-
-    await useChatStore.getState().confirmEngineSwitchRecent();
-
-    expect(bridge.sessionForkEngine).toHaveBeenCalledWith(SID, TARGET, {
-      handover: { mode: 'recent', turns: DEFAULT_ENGINE_SWITCH_RECENT_TURNS },
-    });
-    expect(useChatStore.getState().engineSwitchOver).toBeNull();
-  });
-
-  it('无待决策项时是 no-op（不误触 fork）', async () => {
-    useChatStore.setState({ engineSwitchOver: null });
-
-    await useChatStore.getState().confirmEngineSwitchRecent();
-
-    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
-  });
-});
-
 describe('closeEngineSwitchOver — 取消', () => {
   it('只清决策态，不 fork（原会话分毫未动）', () => {
     useChatStore.setState({ engineSwitchOver: { sessionId: SID, engine: TARGET, plan: plan('over') } });
@@ -235,6 +215,31 @@ describe('closeEngineSwitchOver — 取消', () => {
     useChatStore.getState().closeEngineSwitchOver();
 
     expect(useChatStore.getState().engineSwitchOver).toBeNull();
+    expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
+  });
+});
+
+describe('confirmEngineSwitchKeepProse — 唯一有损档', () => {
+  it('以 handover:{mode:"keep-prose"} fork 目标引擎，并清掉决策态', async () => {
+    // 该 inline action 是决策框「正文全留」按钮的唯一落点（对话框只负责渲染）：
+    // 档位传错（例如退回 full 或带上已删除的 turns）会静默改变交接的信息量。
+    useChatStore.setState({ engineSwitchOver: { sessionId: SID, engine: TARGET, plan: plan('over') } });
+
+    await useChatStore.getState().confirmEngineSwitchKeepProse();
+
+    expect(bridge.sessionForkEngine).toHaveBeenCalledTimes(1);
+    const [sid, engine, opts] = bridge.sessionForkEngine.mock.calls[0] as [string, string, { handover?: unknown }];
+    expect(sid).toBe(SID);
+    expect(engine).toBe(TARGET);
+    expect(opts.handover).toEqual({ mode: 'keep-prose' });
+    expect(useChatStore.getState().engineSwitchOver).toBeNull();
+  });
+
+  it('无待决策项时是空操作（不 fork、不抛错）', async () => {
+    useChatStore.setState({ engineSwitchOver: null });
+
+    await useChatStore.getState().confirmEngineSwitchKeepProse();
+
     expect(bridge.sessionForkEngine).not.toHaveBeenCalled();
   });
 });

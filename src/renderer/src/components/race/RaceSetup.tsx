@@ -44,6 +44,8 @@ interface RoleDraft {
   engine: EngineId;
   modelId: string;
   effort: string;
+  /** dsh agent preset（仅 builder 行可选；选手/裁判/审计由主进程硬编码 standard）。 */
+  agentPreset?: string;
 }
 
 /** modelId/effort 先留空，目录快照到达后由补默认 effect 填入默认模型 + 最大思考档。 */
@@ -276,7 +278,15 @@ export default function RaceSetup(): JSX.Element | null {
       const cfg = Object.fromEntries(
         visibleRoles.map((r) => [
           r,
-          { engine: roles[r].engine, modelId: roles[r].modelId.trim(), effort: roles[r].effort || undefined },
+          {
+            engine: roles[r].engine,
+            modelId: roles[r].modelId.trim(),
+            effort: roles[r].effort || undefined,
+            // dsh agent preset（仅 builder 有 UI 可选；选手/裁判/审计留空，
+            // 由主进程 resolveRoleMode 硬编码 standard）。逐字段重建 —— 漏了
+            // 则桌面发令时 builder 的模式静默丢失。
+            ...(roles[r].agentPreset ? { agentPreset: roles[r].agentPreset } : {}),
+          },
         ]),
       ) as unknown as RaceRoleConfigs;
       // AI 初审开启时携带 preJudge 角色配置（独立于 judge，避免上下文污染）
@@ -365,10 +375,16 @@ export default function RaceSetup(): JSX.Element | null {
             const d = roles[role];
             const mOpts = modelOptions(d.engine);
             const effOpts = effortOptions(d.engine, d.modelId);
-            // dsh 仅 Builder 角色可选（minimal preset 只有持久 shell，宿主只读沙箱下起不了就绪态——见 04-47 评估）。
+            // dsh 仅 Builder 角色可选。理由已更新（不再是「minimal 持久 shell」）：
+            // 只读角色在 dsh 侧拿不到引擎级只读约束（无 planMode 通道，沙箱恒
+            // workspace-write，只读靠提示词护栏）。放开与否待实测，见 race.ts
+            // 的 readOnlyMode 注释与 .dsh-analysis 方案步骤 10.6。
             const dshBlocked = role !== 'builder';
+            // dsh 模式选择只对 Builder 行呈现（选手/裁判/审计由主进程硬编码 standard）。
+            const showPreset = role === 'builder' && d.engine === 'dsh';
             return (
-              <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
+              <div key={role}>
+              <div className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_96px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
                 <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
                   <Select
@@ -421,6 +437,28 @@ export default function RaceSetup(): JSX.Element | null {
                     ))}
                   </Select>
                 )}
+              </div>
+              {/* dsh 模式（仅 Builder 行、仅 dsh 引擎）：独立一行而非塞进 4 列栅格 ——
+                  零栅格回归风险，且中文标签有充裕宽度。发令后不可改（dsh 侧 preset
+                  会话级锁定），故 tip 里明示。 */}
+              {showPreset && (
+                <div className="mb-1.5 grid grid-cols-[88px_1fr] items-center gap-2">
+                  <span />
+                  <Tip content={t('agentPresetLocked')}>
+                    <label className="flex items-center gap-2">
+                      <span className="shrink-0 text-[11px] text-ink-faint">{t('agentPreset')}</span>
+                      <Select
+                        value={d.agentPreset ?? 'standard'}
+                        onChange={(v) => setRoles((prev) => ({ ...prev, [role]: { ...prev[role], agentPreset: v } }))}
+                        className="min-w-0 rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                      >
+                        <option value="standard">{t('agentPresetStandard')}</option>
+                        <option value="minimal">{t('agentPresetMinimal')}</option>
+                      </Select>
+                    </label>
+                  </Tip>
+                </div>
+              )}
               </div>
             );
           })}

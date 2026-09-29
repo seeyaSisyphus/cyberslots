@@ -1049,6 +1049,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const loadedPathRef = useRef<string | null>(null);
   /** 非文本文件（图片/二进制）：reload 同步跳过（不能当文本读盘）。 */
   const nonTextRef = useRef(false);
+  /** 磁盘上的文件已不存在（orphan 态）。与 dirty **正交**：删除是外部事件而非
+   *  本地编辑，故不置 dirty；内容一律保留（VS Code TextFileEditorModel 同语义）。
+   *  不持久化——切会话/折叠 dock 重挂载后由 [path] 读盘失败 + 存在性探针自愈。 */
+  const [deleted, setDeleted] = useState(false);
 
   /** 预览态（源码/纯文本视图）文件内搜索。编辑态仍走 CodeMirror search panel。 */
   const [findOpen, setFindOpen] = useState(false);
@@ -1091,6 +1095,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   textRef.current = text;
   const sessionPathRef = useRef({ sessionId, path });
   sessionPathRef.current = { sessionId, path };
+  /** onClose 的稳定引用：探针回调（异步，可能晚于一次渲染）里要用最新回调。 */
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   // 始终持有最新标记表：CodeMirror StateField 的 create/update 从 ref 读取，
   // 避免扩展重建与 React 渲染的时序竞态。
   // 行级变更标记：随 git 基准 / 草稿实时重算（未保存编辑也参与，效果同 VS Code）。
@@ -1147,6 +1154,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     setConflict(null);
     setImageUrl(null);
     setBinary(false);
+    setDeleted(false); // 切文件：orphan 态归属旧文件，随新文件读盘重新判定。
     setLoadingFull(false);
     setFindOpen(false);
     setFindQuery('');
@@ -1171,7 +1179,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           else setBinary(true);
         })
         .catch(() => {
-          if (alive) setBinary(true);
+          // 图片读不出：可能是「不是真图片」，也可能是已被删除。探针确认后
+          // 干净则关闭、有改动则进 orphan 态（图片无草稿，实际走关闭分支）。
+          if (!alive) return;
+          void confirmGone().then((gone) => { if (gone && alive) handleConfirmedGone(); else if (alive) setBinary(true); });
         });
       return () => {
         alive = false;
@@ -1222,7 +1233,15 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         setMode(persisted?.mode ?? fallbackMode);
       })
       .catch((e) => {
-        if (alive) setError(e instanceof Error ? e.message : String(e));
+        if (!alive) return;
+        // 读盘失败：先探针确认是否已被删除（重挂载时文件可能已消失）。
+        // 确认删除 → 有未保存改动则 orphan（restoreDirty 分支已恢复草稿）、
+        // 干净则关闭；未确认（权限/占用）→ 维持原错误条。
+        void confirmGone().then((gone) => {
+          if (!alive) return;
+          if (gone) handleConfirmedGone();
+          else setError(e instanceof Error ? e.message : String(e));
+        });
       });
     return () => {
       alive = false;
@@ -1254,6 +1273,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     window.cyberslots
       .fsRead(path, fullLoadedRef.current)
       .then((f) => {
+        // 读盘成功 = 文件确实还在 → 无条件解除 orphan（含下面提前 return 的脏编辑
+        // 分支：否则 orphan 期间被外部重建时会留下「已删除」横幅 + 文件名划线）。
+        setDeleted(false);
         // 编辑模式且有未保存改动：磁盘也变了 → 冲突，不覆盖草稿，弹提示条。
         if (mode === 'edit' && draft !== text) {
           if (f.text !== text) setConflict(f.text);
@@ -1264,7 +1286,12 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
         setTruncated(f.truncated);
         setExt(f.ext);
       })
-      .catch(() => undefined); // 文件可能被回退删除：保留现有内容
+      .catch(() => {
+        // 读盘失败：可能是文件被删（应用内删除信号 / AI shell rm / 回退），
+        // 也可能是权限/占用等暂时性错误。走存在性探针区分，只对「确定不存在」
+        // 收尾——干净则关闭，有未保存改动则进 orphan 态保留内容。
+        void confirmGone().then((gone) => { if (gone) handleConfirmedGone(); });
+      });
   }, [reloadKey]);
 
   /** 有未保存改动（草稿 ≠ 最近一次读盘/保存的内容）。字符串比较先比长度，开销可忽略。 */
@@ -1286,6 +1313,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
       await window.cyberslots.fsWrite(path, draft, root);
       setText(draft);
       setConflict(null);
+      // 保存到已删除路径 = 重新创建文件（主进程 writeFileChecked 无 ENOENT 分支，
+      // 静默重建；与 VS Code 同款语义）→ 退出 orphan 态。
+      setDeleted(false);
       setMode(canPreview ? 'preview' : 'source');
       // 先同步清掉 dirty 快照，再让 React 状态落地；即使保存后立刻切会话，
       // 回来也不会把已保存内容误当未保存草稿恢复。
@@ -1305,6 +1335,89 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   // keymap 引用最新 save，但不随每次输入重建扩展（避免编辑器频繁重配置）。
   const saveRef = useRef(save);
   useEffect(() => { saveRef.current = save; }, [save]);
+
+  /** 读盘/保存失败后的失效判定：**只认「确定不存在」**，不匹配错误字符串
+   *  （本地化 + Electron 包装后不可靠，且权限/占用/网络盘瞬断与真删除同形）。
+   *  与 VS Code 同款二次确认（延迟 + 复探）：首次 false 后再等一拍复探，
+   *  并顺带确认所属 root 是否仍在——root 也没了视为网络盘掉线，不得据此关预览。
+   *  返回 true = 确认已被删除（调用方方可进 orphan / 关闭）。 */
+  const confirmGone = useCallback(async (): Promise<boolean> => {
+    const startPath = sessionPathRef.current.path;
+    const startSession = sessionPathRef.current.sessionId;
+    const probe = async (p: string): Promise<boolean | null> => {
+      try {
+        return (await window.cyberslots.fsExists(p)) === false;
+      } catch {
+        return null; // 探测本身失败（权限/网络）→ 无法确认，不当作已删除。
+      }
+    };
+    if ((await probe(path)) !== true) return false;
+    await new Promise((r) => setTimeout(r, 150));
+    if ((await probe(path)) !== true) return false;
+    // 在途期间用户可能已切到别的文件：本结果属于旧文件，绝不能作用到新文件上
+    // （否则会把刚打开的文件误关 / 误挂 orphan 横幅）。
+    if (sessionPathRef.current.path !== startPath || sessionPathRef.current.sessionId !== startSession) return false;
+    // root 也消失 → 大概率网络盘掉线而非单文件被删；保守起见不动。
+    const rootGone = await probe(root);
+    return rootGone !== true;
+  }, [path, root]);
+
+  /** 探测确认已删除后的统一收尾：有未保存改动 → 进 orphan 态保留内容；
+   *  干净 → 清快照并关闭（VS Code「应用内/确认删除即关闭」语义）。 */
+  const handleConfirmedGone = useCallback((): void => {
+    if (draftRef.current !== null && textRef.current !== null && draftRef.current !== textRef.current) {
+      setDeleted(true);
+      setError(null);
+      return;
+    }
+    useChatStore.getState().setFilePreviewView(sessionId, path, undefined);
+    onCloseRef.current();
+  }, [sessionId, path]);
+
+  // 外部删除感知（资源管理器/git 操作删；应用内删除走 fsEvents 信号，不经此）。
+  // 与 FileTree 同款：窗口获得焦点 / 从后台切回时节流探测一次（2s）。
+  // 此探针**不经 reloadKey**，只做存在性判定；与 reload 效果叠加时两者都只是
+  // 幂等地设置 deleted，不产生重复读盘。
+  const lastProbeRef = useRef(0);
+  useEffect(() => {
+    const probe = (): void => {
+      const now = Date.now();
+      if (now - lastProbeRef.current < 2000) return;
+      lastProbeRef.current = now;
+      void confirmGone().then((gone) => {
+        if (gone) handleConfirmedGone();
+        else if (deleted) {
+          // 文件回来了（外部重建/撤销删除）→ 解除 orphan 并重读内容。
+          // 有未保存改动时**不得**覆盖草稿：orphan 期间的编辑与重建后的磁盘内容
+          // 是两版内容，按既有冲突语义交给用户二选一（同 reload 通道）。
+          // 在途期间切了文件则整个放弃（否则旧文件内容会灌进新文件视图）。
+          if (sessionPathRef.current.path !== path) return;
+          setDeleted(false);
+          void window.cyberslots
+            .fsRead(path, fullLoadedRef.current)
+            .then((f) => {
+              if (sessionPathRef.current.path !== path) return;
+              if (draftRef.current !== textRef.current) {
+                if (f.text !== textRef.current) setConflict(f.text);
+                return;
+              }
+              setText(f.text);
+              setDraft(f.text);
+              setTruncated(f.truncated);
+              setExt(f.ext);
+            })
+            .catch(() => undefined);
+        }
+      });
+    };
+    const onVis = (): void => { if (document.visibilityState === 'visible') probe(); };
+    window.addEventListener('focus', probe);
+    document.addEventListener('visibilitychange', onVis);
+    return () => {
+      window.removeEventListener('focus', probe);
+      document.removeEventListener('visibilitychange', onVis);
+    };
+  }, [confirmGone, handleConfirmedGone, deleted, path]);
 
   /** 预览搜索上/下一条。 */
   const goFind = useCallback((delta: 1 | -1): void => {
@@ -1712,8 +1825,9 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   return (
     <div data-file-preview-ready={!hidden && !imageUrl && !binary ? '' : undefined} className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div className="flex items-center gap-1 px-3 pb-1 pt-2">
-        {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径） */}
-        <span className="min-w-0 flex-1 font-mono text-[12.5px] text-ink">
+        {/* 文件名恒完整从左起：截断只发生在弱化目录前缀（与 ChangesList 同组件同口径）。
+            orphan（磁盘已删）→ 划线 + 降透明（VS Code strikethrough 同款语义）。 */}
+        <span className={`min-w-0 flex-1 font-mono text-[12.5px] text-ink${deleted ? ' line-through opacity-60' : ''}`}>
           <FileLabel path={path} name={fileName} root={root} showRootName={showRootName} />
         </span>
         {gitBase?.status && (
@@ -1788,6 +1902,44 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
           <button onClick={() => setConflict(null)} className="shrink-0 rounded-md px-2 py-0.5 hover:bg-bg-hover">
             {t('fpKeepMine')}
           </button>
+        </div>
+      )}
+
+      {deleted && (
+        <div className="flex items-center gap-2 bg-err/10 px-2 py-1.5 text-[11px] text-err">
+          <span className="min-w-0 flex-1">{dirty ? t('fpDeletedDirty') : t('fpDeletedClean')}</span>
+          {dirty ? (
+            <>
+              {/* 保存 = 重建文件（主进程 writeFileChecked 无 ENOENT 分支，静默重建；
+                  与 VS Code「保存到已删路径即重建」同语义）。成功后 save() 内清 deleted。 */}
+              <button
+                onClick={() => void save()}
+                disabled={saving}
+                className="shrink-0 rounded-md bg-err/20 px-2 py-0.5 font-medium hover:bg-err/30 disabled:opacity-50"
+              >
+                {t('fpDeletedSave')}
+              </button>
+              <button
+                onClick={() => {
+                  clearPersistedView();
+                  onClose();
+                }}
+                className="shrink-0 rounded-md px-2 py-0.5 hover:bg-bg-hover"
+              >
+                {t('fpDeletedDiscard')}
+              </button>
+            </>
+          ) : (
+            <button
+              onClick={() => {
+                clearPersistedView();
+                onClose();
+              }}
+              className="shrink-0 rounded-md bg-err/20 px-2 py-0.5 font-medium hover:bg-err/30"
+            >
+              {t('close')}
+            </button>
+          )}
         </div>
       )}
 

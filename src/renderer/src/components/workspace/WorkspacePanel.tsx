@@ -20,6 +20,7 @@ import { Check, Info, RotateCcw, X } from 'lucide-react';
 import type { DiffComment, UnifiedMessage } from '@shared/types';
 import type { SessionChangeEntry } from '@shared/ipc';
 import { useChatStore } from '../../store/chatStore';
+import { planFsEvent } from './fsEventPlan';
 import { useRaceStore } from '../../store/raceStore';
 import { useT } from '../../i18n';
 import FileTree, { ownerRoot } from './FileTree';
@@ -158,6 +159,39 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
     onRefreshChanges();
   }, [pendingChange, sessionId, setWorkspaceView, onRefreshChanges]);
 
+  // FileTree 应用内删改信号：命中已打开的预览/diff 时——
+  //  改名/移动 → 迁移路径 + 迁移快照键（保住未保存草稿，不误判成「已删除」）；
+  //  删除     → 干净预览直接关闭并清快照（VS Code「应用内删除永远关闭」）；
+  //             有未保存改动则不关，借 reloadKey 把该事件带进 FilePreview，
+  //             由其重读失败 → 存在性探针 → 进 orphan 态（内容保留）。
+  const fsEvents = useChatStore((s) => s.fsEvents[sessionId]);
+  const [fsProbeNonce, setFsProbeNonce] = useState(0);
+  useEffect(() => {
+    if (!fsEvents?.length) return;
+    const events = useChatStore.getState().consumeFsEvents(sessionId);
+    for (const ev of events) {
+      const st = useChatStore.getState();
+      const view = st.workspaceViews[sessionId];
+      const plan = planFsEvent(ev, view, st.filePreviewViews[sessionId]);
+      // 快照键按事件自身 old→new 整棵子树迁移（含未打开文件的脏草稿）；无命中时
+      // store 侧不写入，零副作用。
+      if (plan.moveSnapshots) {
+        const { oldPath, newPath, dir } = plan.moveSnapshots;
+        st.moveFilePreviewView(sessionId, oldPath, newPath, dir);
+      }
+      // 展开原对象（保留 line 等字段）：setWorkspaceView 是浅合并，只传 {path} 会丢行号。
+      if (plan.filePath && view?.file) setWorkspaceView(sessionId, { file: { ...view.file, path: plan.filePath } });
+      if (plan.diffPath && view?.diff) setWorkspaceView(sessionId, { diff: { ...view.diff, path: plan.diffPath } });
+      if (plan.closeCleanFile) {
+        st.setFilePreviewView(sessionId, plan.closeCleanFile, undefined);
+        setWorkspaceView(sessionId, { file: null });
+      }
+      // 脏文件不关：把事件带进 reloadKey，由 FilePreview 探针确认后进 orphan 态保留内容。
+      if (plan.probeFile) setFsProbeNonce((n) => n + 1);
+      if (plan.closeDiff) setWorkspaceView(sessionId, { diff: null });
+    }
+  }, [fsEvents, sessionId, setWorkspaceView]);
+
   // 文件被回退/接受后从清单消失 → 关掉其 diff 视图（仅清单内打开的）。
   useEffect(() => {
     // 刚重挂载时清单可能还在拉取中，等首包落地再判断，避免误关恢复出来的 diff。
@@ -201,7 +235,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg-panel`}
           style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
         >
-          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}`} initialLine={openFile.line} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
+          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
         </aside>
       )}
       {openDiff && (

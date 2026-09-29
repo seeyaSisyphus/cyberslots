@@ -20,6 +20,7 @@ import type { ReactNode } from 'react';
 import { MOTION_MODAL } from '../lib/motionTokens';
 import { useOverlayTransition } from '../hooks/useOverlayTransition';
 import ColumnOverlay from './ColumnOverlay';
+import { useOverlayHostStore } from '../store/overlayHostStore';
 
 const FOCUSABLE =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -57,6 +58,22 @@ export default function DialogFrame({
 }): JSX.Element | null {
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
   const dialogRef = useRef<HTMLDivElement>(null);
+  // 离场期间宿主被摘除的处理（2026-09-25 实测定位，ColumnOverlay portal 重挂）：
+  // 浮层挂在会话列宿主里（absolute），导航切视图（新建会话/切会话）会让 ChatView
+  // 卸载 → 宿主置 null。若此刻改挂 fixed 全屏，React 会销毁重建整棵子树，离场动画
+  // 从 0% 重播 —— 观感正是「刚关掉的搜索框自己又弹出来」。宿主是「本次弹窗存活
+  // 期间才消失的」就直接不渲染，让它随原视图一起消失；弹窗本就开在无宿主场景
+  // （总控台/看板）时行为不变，仍正常播离场动画。
+  const host = useOverlayHostStore((s) => s.el);
+  // hostSeenRef 只描述「本次开启周期」：开启瞬间重新起算，之后宿主出现（会话页懒挂载）
+  // 即记录。刻意不在关闭后重置 —— 离场那一帧正是靠它区分「宿主被摘除」与「本就无宿主」。
+  const hostSeenRef = useRef(false);
+  const openRef = useRef(open);
+  useEffect(() => {
+    if (open && !openRef.current) hostSeenRef.current = !!host;
+    else if (open && host) hostSeenRef.current = true;
+    openRef.current = open;
+  }, [open, host]);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const onEnterRef = useRef(onEnter);
@@ -78,6 +95,13 @@ export default function DialogFrame({
   }, [open]);
 
   // 焦点所有权：打开时把焦点移入对话框，卸载/关闭时归还给打开前的元素。
+  //
+  // 归还前必须确认目标仍在文档里（2026-09-25 排查）：导航类关闭（Ctrl+N 新建会话、
+  // 命中搜索结果切会话）会在同一提交里把打开弹窗时的那个元素整棵子树卸掉 —— 对已
+  // 脱离文档的元素 focus() 是静默 no-op，焦点会掉到 body，键盘用户失去落点。
+  // 注意：若归还目标本身是「开关本弹窗」的按钮（如侧栏 SESSIONS 行的搜索按钮），
+  // 归还后按 Enter/Space 会重新打开弹窗 —— 那是该按钮的正当语义（键盘用户需要
+  // 它），刻意不在此处 blur。
   useEffect(() => {
     if (!open) return;
     const previous =
@@ -87,11 +111,15 @@ export default function DialogFrame({
       '[data-autofocus], [autofocus], button, input, select, textarea',
     );
     (target ?? dialog)?.focus({ preventScroll: true });
-    return () => previous?.focus({ preventScroll: true });
+    return () => {
+      if (previous?.isConnected) previous.focus({ preventScroll: true });
+    };
   }, [open]);
 
   if (!mounted) return null;
   const leaving = stage === 'leaving';
+  // 宿主在本次开启周期内存在过、却在离场期间被摘除：不再重挂到 fixed（会重播动画），直接收摊。
+  if (leaving && hostSeenRef.current && !host) return null;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
     if (e.key === 'Tab') {

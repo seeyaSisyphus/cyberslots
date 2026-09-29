@@ -323,6 +323,197 @@ describe('Tip 组件功能规格单测', () => {
   });
 
 
+  it('interactive: 浮层不拦截点击的默认行为被打破（可滚动/可点选）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="可交互内容" interactive delay={0}>
+          <button id="btn-interactive">目标</button>
+        </Tip>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-interactive') as HTMLButtonElement;
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+    // interactive 浮层必须接管指针，否则内部滚动区收不到滚轮事件
+    expect(tooltip.style.pointerEvents).toBe('auto');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    tooltip?.remove();
+  });
+
+  it('默认（非 interactive）浮层仍不拦截点击，杜绝回归', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="普通提示" delay={0}>
+          <button id="btn-plain">目标</button>
+        </Tip>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-plain') as HTMLButtonElement;
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip.style.pointerEvents).toBe('none');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    tooltip?.remove();
+  });
+
+  it('interactive: 指针离开触发元素移入浮层时不收起（宽限期内进浮层接管）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="长列表浮层" interactive delay={0}>
+          <button id="btn-bridge">目标</button>
+        </Tip>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-bridge') as HTMLButtonElement;
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+
+    // 指针离开触发元素（奔向浮层），随即进入浮层
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      tooltip.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(300); // 超过 PANEL_GRACE(180ms)
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    // 指针真正离开浮层后才收起
+    await act(async () => {
+      tooltip.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      await sleep(400);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('interactive: 浮层内滚动保持展开，不被 window scroll 监听误收', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="可滚动列表" interactive delay={0}>
+          <button id="btn-scroll">目标</button>
+        </Tip>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-scroll') as HTMLButtonElement;
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      tooltip.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    // 在浮层内部滚动（事件 target 是浮层后代）
+    const inner = document.createElement('div');
+    tooltip.appendChild(inner);
+    await act(async () => {
+      inner.dispatchEvent(new Event('scroll', { bubbles: false }));
+      await sleep(50);
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('超高浮层的主轴坐标被夹进视口（长列表不被裁到视口外）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <Tip content="超高面板" side="bottom" delay={0}>
+          <button id="btn-tall">目标</button>
+        </Tip>,
+      );
+    });
+
+    const btn = host.querySelector('#btn-tall') as HTMLButtonElement;
+    // 触发元素贴近视口底部，面板远高于剩余空间
+    Object.defineProperty(btn, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ left: 100, top: 600, right: 200, bottom: 620, width: 100, height: 20, x: 100, y: 600, toJSON: () => ({}) }),
+    });
+    await act(async () => {
+      btn.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      await sleep(50);
+    });
+    const tooltip = document.body.querySelector('[role="tooltip"]') as HTMLDivElement;
+    expect(tooltip).not.toBeNull();
+    // 面板比视口还高：上下两侧都放不下，翻转救不了 —— 只能靠主轴夹紧。
+    const TALL = window.innerHeight + 200;
+    Object.defineProperty(tooltip, 'offsetWidth', { configurable: true, value: 200 });
+    Object.defineProperty(tooltip, 'offsetHeight', { configurable: true, value: TALL });
+
+    await act(async () => {
+      root.render(
+        <Tip content="超高面板（重算）" side="bottom" delay={0}>
+          <button id="btn-tall">目标</button>
+        </Tip>,
+      );
+    });
+    // 未夹紧时 top 会停在 629（翻转后的 bottom 位）——整块面板落在视口外，滚不到
+    expect(tooltip.style.top).toBe('8px');
+    expect(Number.parseFloat(tooltip.style.top) + TALL).toBeGreaterThan(window.innerHeight - 8);
+    // 夹紧后浮层仍然贴合视口上缘，指针可从触发元素移入（不出现负坐标）
+    expect(Number.parseFloat(tooltip.style.top)).toBeGreaterThanOrEqual(8);
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+    tooltip?.remove();
+  });
+
   it('滚动重定位时若指针已不在触发元素上（元素被换走）则收起，而非悬在原地', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

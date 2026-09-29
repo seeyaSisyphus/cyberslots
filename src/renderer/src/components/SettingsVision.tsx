@@ -15,6 +15,7 @@ import { ChevronDown, Eye, EyeOff, Plus, Search, Trash2, Zap } from 'lucide-reac
 import type { AppSettings, EngineId, VisionSettings, VisionTarget } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { DEFAULT_VISION_PROMPT } from '@shared/vision';
+import { stripModelVariantSuffix } from '@shared/modelName';
 import { useT } from '../i18n';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -59,6 +60,9 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
   };
   // claude 对接第三方网关时按「实际下发模型 id」识别（运行时 resolveClaudeActualModelId
   // 解析别名后再匹配）——选择器值用快照 actualModels 的实际 id 而非别名；未映射别名原样。
+  // **value 必须是原值**（它就是运行时与 modelId 比对的那个 id），只剥 label 的
+  // `[1M]`/`[262k]` 变体后缀 —— 那只是 CLI 对变体加的标记，显示出来会让同一模型
+  // 看起来像两个（用户裁决「显示到用户界面的不带 1M」）。
   const optionsFor = (engine: EngineId): ModelOption[] => {
     const base = modelOptions(engine);
     if (engine !== 'claude') return base;
@@ -71,7 +75,12 @@ export function VisionSection({ settings, commit }: VisionPaneProps): JSX.Elemen
       // 多别名指向同一实际模型（如 default 与 sonnet 同档）只保留一项。
       if (seen.has(id)) continue;
       seen.add(id);
-      out.push(id === o.value ? o : { value: id, label: `${id}（${o.value}）` });
+      // 未映射的别名（id === 槽位名）：保留内置友好名（`Claude Sonnet`），别拿裸 id 顶掉。
+      if (id === o.value) {
+        out.push(o);
+        continue;
+      }
+      out.push({ value: id, label: `${stripModelVariantSuffix(id)}（${o.value}）` });
     }
     return out;
   };

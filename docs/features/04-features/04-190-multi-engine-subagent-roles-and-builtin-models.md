@@ -258,8 +258,19 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 - 模型值准入统一走 `isValidSubagentModel`：claude 的 `default` 只是主模型选择器槽位，写进 AgentDefinition 会被引擎拒绝，桌面/移动端选项与 `setSubagentModel` 入口双双拦截；
 - 移动端角色卡以**已存表**为基准改模型（命中只换 model、未命中才追加），只有内置 slug 允许在 `inherit` 时折回真覆盖 —— 修掉「改一条、其余 inherit 自定义角色连同 prompt/tools 被整表覆盖删除」的数据丢失缺陷。
 
-### 7.4 验证
-- `npm run typecheck`（node + web + `hooks-guard` + `check-reuse`）全绿；`npm run build:mobile` 通过；`npx vitest run` 372 文件 / 3109 项全绿；
+### 7.4 准入与下发面同源（2026-09-17 补记：三处「按已存表读、按合并表显示」的分叉）
+
+`mergedSubagentRoles` 是**显示**态真源（内置 ⊕ 已存），而准入与下发原先只读**已存表**（`settings.subagentRoles[engine]`，缺省空数组）—— 两处判据分叉，产生三个同族缺陷：
+
+- **`setSubagentModel` 准入（`src/main/engine/SessionManager.ts`）** —— 原只比对已存表，而 UI 列出的行来自合并表：用户从未在设置页存过任何角色时，**首次给内置角色选模型必然抛「子代理角色不存在」**（入口可见却永远拒绝）。现改按 `mergedSubagentRoles` 判定；真不存在的 slug 仍拒绝（不写脏 `meta.subagentOverrides`）；
+- **`resolveSubagentDefs` 下发面** —— 原同样只遍历已存表，导致内置角色的**会话级覆盖永远到不了引擎**（面板可点、defs 里查无此角色）。现按合并表遍历，但**只下发「确有增量」的角色**（内置角色在 `model === 'inherit'` 且 `prompt` 为空时剔除）：未改动的内置角色本就该维持引擎原生定义，无条件纳入会凭空产生非空 defs 指纹 —— codex/claude 的 `subagents.update` 会把「零配置」误报成「有改动待生效」，codex 还会拿空 description/prompt 写壳覆盖原生角色；
+- **`codexSubagentOverrideArgs(meta)`** —— 原签名不带 `meta`、只读全局表，于是**会话级覆盖对 codex 完全失效**（spawn 参数永远不含它）；且无条件写 `developer_instructions`（空串会把 codex 原生角色指令抹掉）。现改为消费 `resolveSubagentDefs(meta)`（内置 ⊕ 已存 ⊕ 会话覆盖）并「写了才注入」，与 §3.2 的「只覆盖写了的字段」语义一致。
+
+另：移动端会话抽屉对 `unified` 作用域（kimi 统一子代理模型）渲染**只读一行真值**（`runtime.subagents.unified`，`appliesOnSuspend: false` —— 其生效靠共享 server 换代而非会话挂起），引导去设置页修改，不提供对话内可编辑假象。
+
+### 7.5 验证
+- §7.1–7.3 收口时：`npm run typecheck`（node + web + `hooks-guard` + `check-reuse`）全绿；`npm run build:mobile` 通过；`npx vitest run` 372 文件 / 3109 项全绿；
+- §7.4 补记复核（2026-09-27）：三条分叉各自的回归锚点先复现后修复 —— `SessionManager.subagentSlug.test.ts` 在修复前实测报 `子代理角色不存在：scout`（首次覆盖内置角色被拒），修复后转绿；`codex spawn 参数：子代理覆盖投影` 断言「会话级覆盖必须落进 `-c agents.<slug>.config_file`」且「未改动的内置角色不得注入」；`subagentPresets.merge.test.ts` 锁定逐引擎增量语义。本轮全量 `npx vitest run` = 370 文件 / 3070 项全绿（与收口时的 372 / 3109 有差，系其间其他改动增删用例所致，非本节回归）；
 - 真机探针见 §6.2 第 4 条（omp 覆盖生效 / codex 角色文件语义 / kimi 换代落地 / claude 与 opencode 注入链路）。
 ---
 
@@ -293,5 +304,42 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
 - **真机探针**：`scripts/probe-opencode-agent-config.mjs`（打包真实 `OpencodeServerHost` + 起真实 `opencode serve` + 真实 HTTP 读回 `GET /config`）三断言全过：注入的 agent 条目进引擎 / 清空后换代 / 换代后旧条目消失；用旧实现（`if (next)`）跑同一探针第三条**必红**（真机证伪）。kimi 侧探针验证 `stop()→ensure()` 换代后 `POST /api/v1/config` 落新值、进程确为新生；
 - **单元与证伪**：`SessionManager.subagentApplyEvents.test.ts`（走真实 `onEngineEvent` 接线，非手调私有 flush）、`OpencodeServerHost.test.ts` / `KapServerHost.test.ts`（桩外部世界测真身）、`SettingsSubagents.scope.test.tsx`（实渲染 chip 与状态行）；把修复点逐个改坏（provider 赋值 / kimi 开关 / 赛马过滤 / 后台 drain 补挂起 / 启动窗口算忙 / 归属回调 / degrade 判据）→ 对应用例**各自变红**后还原。
 
+---
+
+## 9. 2026-09-28 收口：桌面端 Kimi 统一子代理模型受控下拉候选项保真对齐（消除目录延迟时受控 select 静默回退「引擎默认」）
+
+### 9.1 现象与根因
+用户在桌面端 Kimi 引擎设置中配置统一子代理模型（`KimiSubagentCard`）后反馈：**「怎么kimi引擎设置里我选择子代理模型点了后没反应，还是引擎默认呢」**。
+
+经全面链路排查（配置解析、主进程落盘、IPC 通信、KAP 进程配置、渲染层选项比对），确认这属于典型的**双端功能设计遗漏与受控下拉保真对齐收口**：
+1. **受控 select 缺失已存值兜底选项**：在 `src/renderer/src/components/SettingsSubagents.tsx` 的 `KimiSubagentCard` 中，模型选择下拉框直接由 `<option value="inherit">{t('subagentFollowMain')}</option>` 与 `{kimiModels.map((m) => <option key={m.alias} value={m.alias}>{m.alias}</option>)}` 组装；
+2. **DOM 渲染静默回退特性**：在前端受控组件 `<select value={cfg.model}>` 中，若当前 `cfg.model`（如用户先前配置的 `k3-256k` 或外部已生效的模型）未在下属的 `<option>` 集合中找到匹配项，浏览器原生 DOM 规则会静默回退到第一项 `<option>` 进行折叠渲染（即显示第一项文本「引擎默认」）；
+3. **双端设计不对称缺陷**：移动端 `mobile/src/pages/SettingsPage.tsx` 的 `KimiSubagentSection` 早期已充分考虑了目录异步加载延迟与失配场景，显式规划了 `options = [{ value: 'inherit', label: ... }, ...(model !== 'inherit' && !models.some((m) => m.value === model) ? [{ value: model, label: model }] : []), ...]` 保护逻辑；而桌面端 `SettingsSubagents.tsx` 在实现时遗漏了此兜底项。当用户打开设置页、引擎配置快照（`kimiModels`）尚未完成拉取或网络延迟时，即使磁盘配置中已经正确保存了具体模型，界面仍会被强行画成「引擎默认」，误导用户以为选择操作未生效或被还原；
+4. **生效机制的认知说明**：Kimi KAP 统一子代理模型是 host 共享 server 级配置（非逐会话热下发），桌面点选后主进程立刻将 `settings.json` 落盘并触发 `shared engine restarted for subagent config` 将旧 server 停机；真实的 `POST /api/v1/config` 则在用户下一次发起该引擎对话（`ensure()` 懒唤醒）时随环境开关同步注入生效。空闲态改设置时在途会话数为 0，故不展示排队进度提示条，属于正常的懒生效生命周期。
+
+### 9.2 落地改动
+1. **桌面端补齐动态兜底选项（`src/renderer/src/components/SettingsSubagents.tsx`）**：
+   在 `KimiSubagentCard` 的 `<select>` 候选项中注入保真选项：
+   ```tsx
+   {cfg.model !== 'inherit' && !kimiModels.some((m) => m.alias === cfg.model) && (
+     <option value={cfg.model}>{cfg.model}</option>
+   )}
+   ```
+   即使 `kimiModels` 为空或当前配置的模型暂未被目录包含，受控 `<select>` 也始终能精准命中已存值，界面恒定如实反映真实配置，杜绝静默回退假象；当目录加载就绪且包含该别名时，兜底项自动让位，保持选项列表纯净不重复。
+2. **研发规范沉淀（`AGENTS.md` 契约 27）**：
+   在契约 27 补充固化「**子代理模型受控下拉候选项保真（强制）**」规则：桌面与移动端子代理模型受控下拉组件必须保证已存配置值恒在候选项集合内，严禁因目录未就绪或未匹配导致受控 select 静默回退显示第一项。
+
+### 9.3 验证结果
+1. **自动化单元测试（`src/renderer/src/components/SettingsSubagents.scope.test.tsx`）**：
+   - 增补「kimi 卡：已存模型恒在候选项里，目录为空也不画出『引擎默认』（显示≠实际回归）」单测，模拟 `kimiModels: []` 时受控 select 的值与展示文本必须严格保持为已存模型 `m3`，目录就绪后不重复；
+   - 增补「kimi 卡：follow（inherit）时不额外补项，候选项就是引擎默认 + 目录」边界测试。
+2. **契约 203 可失败性反例自检（Mutation Testing）**：
+   - 故意移除 `SettingsSubagents.tsx` 中的已存模型动态补项代码并重跑测试，单测精准报错转红：`AssertionError: expected 'inherit' to be 'm3'`；
+   - 恢复修复代码后测试立即 100% 绿灯重现（12/12 passed），证明测试具有真实判别力，绝非形式空跑。
+3. **全量回归验证**：
+   - `npm run typecheck:web` 零错误通过（`hooks-guard` 609 文件 OK、`check-reuse` 1135 文件 OK、`ui-guard` 62 处 OK）；
+   - `npm run typecheck:node` 零错误通过；
+   - 渲染层全量测试（`npx vitest run src/renderer`）**132 个测试套件、872 项测试 100% 绿灯全量通过**；
+   - 子代理与配置相关测试（`settings.test.ts`、`SessionManager.subagentApply*.test.ts`）全部通过。
 
 > [← 返回功能索引](../index.md)

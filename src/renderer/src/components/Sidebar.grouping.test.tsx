@@ -317,6 +317,41 @@ describe('WorkspaceFoldersTip · 工作区悬浮目录结构展示', () => {
     host.remove();
   });
 
+  it('目录很多时内部滚动容器可滚动（overflow-y-auto + 视口自适应上界），不再被裁到滚不到', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const manyWs: WorkspaceInfo = {
+      id: 'ws-many',
+      name: 'Many Workspace',
+      folders: Array.from({ length: 24 }, (_, i) => `D:\\ai-agent\\proj-${i + 1}`),
+      createdAt: 100,
+    };
+
+    await act(async () => {
+      root.render(<WorkspaceFoldersTip workspace={manyWs} />);
+    });
+
+    // 24 个目录全部渲染（不截断数据），交给滚动容器消化高度
+    expect(host.textContent).toContain('proj-1');
+    expect(host.textContent).toContain('proj-24');
+
+    const scroller = host.querySelector('.overflow-y-auto') as HTMLElement | null;
+    expect(scroller).not.toBeNull();
+    // 可滚动：overscroll-contain 阻止滚轮穿透到侧栏，scroll-quiet 收敛滚动条外观
+    expect(scroller!.className).toContain('overscroll-contain');
+    expect(scroller!.className).toContain('scroll-quiet');
+    // 高度双上界：设计上限 15rem 与「浮层锚点到视口边缘的可用高」取小
+    expect(scroller!.style.maxHeight).toContain('15rem');
+    expect(scroller!.style.maxHeight).toContain('--tip-avail-h');
+
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
   it('当工作区无目录时展示空目录提示，不展示冗余工作区名称', async () => {
     const host = document.createElement('div');
     document.body.appendChild(host);

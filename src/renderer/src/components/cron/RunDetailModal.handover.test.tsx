@@ -2,7 +2,8 @@
 /**
  * RunDetailModal 交接台账测试：
  * - item.handover.mode='full' → 「全量交接 N 轮 ≈ X tokens」；
- * - item.handover.mode='recent' → 「仅带最近 N 轮（省略 M 轮）」；
+ * - item.handover.mode='keep-prose' → 「正文全留 N 轮 ≈ X tokens（留 k 条 / 裁 d 条）」；
+ * - 已下线的 mode='recent'（只在历史 cron-runs.json 里）→ 标注「旧档（已下线）」，绝不冒充；
  * - 无 handover（未换引擎的 item）→ 台账整行不渲染（不能凭空冒出「全量交接 0 轮」）。
  */
 
@@ -81,11 +82,46 @@ describe('RunDetailModal 交接台账', () => {
     expect(container.textContent).not.toContain('省略');
   });
 
-  it('recent 交接 → 「仅带最近 N 轮（省略 M 轮）」', async () => {
+  it('★ 已下线旧档（历史台账里的 mode=recent）→ 标注为「旧档」，不得冒充 keep-prose', async () => {
+    // `{mode:'recent'}` 已于 2026-09-27 删除，但**旧 cron-runs.json 里仍有** —— 它落在
+    // else 分支上，必须被如实标注为已下线的旧档（否则会被读成 keep-prose，而两者的
+    // 取舍完全不同：一个整轮丢正文、一个只裁工具输出原文）。
+    // 类型上 'recent' 已不在值域内，故此处 cast —— 模拟的是**从磁盘读回的旧数据**。
     const container = await mount([
-      { sessionId: 's1', status: 'done', handover: { mode: 'recent', turns: 6, droppedTurns: 36, estTokens: 48_000 } },
+      {
+        sessionId: 's1',
+        status: 'done',
+        handover: { mode: 'recent', turns: 6, droppedTurns: 36, estTokens: 48_000 } as never,
+      },
     ]);
-    expect(container.textContent).toContain('仅带最近 6 轮（省略 36 轮）');
+    expect(container.textContent).toContain('旧档（已下线）：仅带最近 6 轮（省略 36 轮）');
+    expect(container.textContent).not.toContain('正文全留'); // 绝不冒充 keep-prose
+  });
+
+  it('★ keep-prose 交接 → 按该档口径报，绝不冒充「全量」或「最近 N 轮」', async () => {
+    // 三目链只覆盖两档时，mode='keep-prose' 会被静默报成 recent（桌面）—— 种子明明
+    // 一轮正文都没丢，台账却说「仅带最近 31 轮（省略 0 轮）」，账目与产物直接矛盾。
+    const container = await mount([
+      { sessionId: 's1', status: 'done', handover: { mode: 'keep-prose', turns: 31, droppedTurns: 0, estTokens: 719_000 } },
+    ]);
+    expect(container.textContent).toContain('正文全留 31 轮 ≈ 719k tokens');
+    expect(container.textContent).not.toContain('全量交接');
+    expect(container.textContent).not.toContain('仅带最近');
+  });
+
+  it('★ keep-prose 的「留几条 / 裁几条」真账必须落在台账上（cron 无人值守的唯一披露面）', async () => {
+    // 该档 droppedTurns 正常为 0，**光看轮数会读成「零损失」** —— 回执的
+    // keptToolOutputs/droppedToolOutputs 是这层损失的唯一对外通道，断了就无人知晓。
+    const container = await mount([
+      {
+        sessionId: 's1',
+        status: 'done',
+        handover: { mode: 'keep-prose', turns: 31, droppedTurns: 0, estTokens: 719_000, keptToolOutputs: 24, droppedToolOutputs: 7 },
+      },
+    ]);
+    expect(container.textContent).toContain('工具输出保留 24 条、裁掉 7 条');
+    expect(container.textContent).not.toContain('undefined');
+    expect(container.textContent).not.toContain('NaN');
   });
 
   it('无 handover 的 item → 台账整行不渲染', async () => {
@@ -119,7 +155,7 @@ describe('RunDetailModal 交接台账', () => {
 
   it('原生档件数缺省 → 按 0 渲染，不出现 undefined/NaN', async () => {
     const container = await mount([
-      { sessionId: 's1', status: 'done', handover: { mode: 'recent', turns: 6, droppedTurns: 3, native: true } },
+      { sessionId: 's1', status: 'done', handover: { mode: 'full', turns: 6, droppedTurns: 3, native: true } },
     ]);
     expect(container.textContent).toContain('原生交接 6 轮（0 次工具调用、0 张图片，0 张未内联）');
     expect(container.textContent).not.toContain('undefined');

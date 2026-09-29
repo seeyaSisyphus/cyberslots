@@ -1,8 +1,8 @@
 // @vitest-environment jsdom
 /**
  * ControlGlow 屏幕边缘发光指示范围契约（settings.controlGlow）：
- * both = 两种控制源都亮（默认）；browser / computer = 仅该控制源点亮；
- * off = 完全不亮；settings 尚未回流（启动首帧）时按 both 兜底保持既有行为。
+ * computer = 仅桌面控制点亮（默认）；browser / both = 对应控制源点亮；
+ * off = 完全不亮；settings 尚未回流（启动首帧）时按 computer 兜底（与 settings 默认档一致）。
  */
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
@@ -52,11 +52,11 @@ describe('ControlGlow 边缘发光范围（settings.controlGlow）', () => {
     useChatStore.setState({ settings: null });
   });
 
-  it('both（默认）：browser 执行中点亮', async () => {
+  it('both：browser 执行中点亮', async () => {
     expect(glowVisible(await mountGlow('both', { browser: true, computer: false }))).toBe(true);
   });
 
-  it('both（默认）：computer 执行中点亮', async () => {
+  it('both：computer 执行中点亮', async () => {
     expect(glowVisible(await mountGlow('both', { browser: false, computer: true }))).toBe(true);
   });
 
@@ -78,7 +78,8 @@ describe('ControlGlow 边缘发光范围（settings.controlGlow）', () => {
     expect(glowVisible(await mountGlow('off', { browser: true, computer: true }))).toBe(false);
   });
 
-  it('settings 尚未回流：按 both 兜底保持既有行为', async () => {
-    expect(glowVisible(await mountGlow(undefined, { browser: true, computer: true }))).toBe(true);
+  it('settings 尚未回流：按 computer 兜底（浏览器控制不亮、桌面控制亮）', async () => {
+    expect(glowVisible(await mountGlow(undefined, { browser: true, computer: false }))).toBe(false);
+    expect(glowVisible(await mountGlow(undefined, { browser: false, computer: true }))).toBe(true);
   });
 });

@@ -408,7 +408,8 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
     const root = ownerRoot(clipboard.node.path, roots);
     try {
       if (clipboard.op === 'cut') {
-        await window.cyberslots.fsMove(root, clipboard.node.path, destDir);
+        const newPath = await window.cyberslots.fsMove(root, clipboard.node.path, destDir);
+        useChatStore.getState().pushFsEvent(sessionId, { kind: 'moved', path: clipboard.node.path, newPath, dir: clipboard.node.dir });
         setClipboard(null); // 剪切后清空（VS Code：粘贴一次即消）
       } else {
         await window.cyberslots.fsCopy(root, clipboard.node.path, destDir);
@@ -615,10 +616,11 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
                   if (newName && newName !== n.name) {
                     void (async () => {
                       try {
-                        await window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName);
+                        // 用主进程返回的绝对新路径（此前手拼 `${parent}/${newName}` 会把
+                        // Windows 的反斜杠父路径与正斜杠拼成混合分隔符）。
+                        const newPath = await window.cyberslots.fsRename(ownerRoot(n.path, roots), n.path, newName);
+                        useChatStore.getState().pushFsEvent(sessionId, { kind: 'moved', path: n.path, newPath, dir: n.dir });
                         if (selectedNode && normKey(selectedNode.path) === normKey(n.path)) {
-                          const parent = n.path.replace(/[\\/][^\\/]+$/, '');
-                          const newPath = parent ? `${parent}/${newName}` : newName;
                           const updatedNode = { ...selectedNode, name: newName, path: newPath };
                           setSelectedNode(updatedNode);
                           focusedNode.current = updatedNode;
@@ -1023,6 +1025,8 @@ export default function FileTree({ roots, activeRoot, activePath = null, onOpenF
         onConfirm={async (targetNode) => {
           try {
             await window.cyberslots.fsDelete(ownerRoot(targetNode.path, roots), targetNode.path);
+            // 告知视图层：已打开该文件（或该目录下文件）的预览/编辑态须失效。
+            useChatStore.getState().pushFsEvent(sessionId, { kind: 'deleted', path: targetNode.path, dir: targetNode.dir });
             if (selectedNode && normKey(selectedNode.path) === normKey(targetNode.path)) {
               setSelectedNode(null);
               focusedNode.current = null;

@@ -12,7 +12,8 @@
  * - portal 到 body（规避祖先 will-change/transform 造成的 fixed 偏移）
  * - getBoundingClientRect 定位 + 碰边翻转
  * - 400ms 进入延迟，100ms 淡出动画
- * - pointer-events: none（不拦截点击）
+ * - pointer-events: none（不拦截点击）；interactive 浮层（长列表/可滚动内容）改 auto，
+ *   并允许指针从触发元素移入浮层后继续悬停/滚动（宽限 180ms，离开浮层才收起）
  * - 带指示箭头
  * - 支持 string | ReactNode content
  */
@@ -39,6 +40,9 @@ const DELAY = 400;       // hover → 显示
 const ARROW = 5;          // 箭头尺寸
 const GAP = 4;            // 箭头尖到触发元素的间距
 const EDGE_PAD = 8;       // 距视口边缘最小距离
+const PANEL_GRACE = 180;  // interactive 浮层：指针离开触发元素后的宽限（够穿越间隙进浮层）
+/** 可用空间下限：触发元素贴在视口边缘时理论剩余可能趋近 0，不能让内部滚动区被压成 0 高。 */
+const MIN_AVAIL_H = 120;
 
 interface TipProps {
   content: ReactNode;
@@ -56,6 +60,11 @@ interface TipProps {
   maxWidth?: number | string;
   /** 仅在目标元素内容实际溢出截断（产生省略号或尺寸超出）时才显示 tooltip */
   onlyOverflow?: boolean;
+  /**
+   * 可交互浮层（默认 false）：浮层自身可滚动/可点击，指针可从触发元素移入浮层而不收起。
+   * 用于长列表、目录结构等内容型浮层；普通文本提示保持 false（pointer-events: none 不拦截点击）。
+   */
+  interactive?: boolean;
   children: ReactElement;
 }
 
@@ -66,7 +75,19 @@ function calcPosition(
   tipH: number,
   side: Side,
   align: Align,
-): { top: number; left: number; actualSide: Side; arrowLeft?: number; arrowTop?: number } {
+): {
+  top: number;
+  left: number;
+  actualSide: Side;
+  arrowLeft?: number;
+  arrowTop?: number;
+  /**
+   * 浮层在主轴方向上的可用空间（px）：从浮层理论锚点量到视口边缘，**不含自身尺寸**，
+   * 因此不会与「内容高度 → tipH → pos → 可用高」形成自我引用的收缩循环。
+   * interactive 浮层用它给内部滚动区设 max-height（见 --tip-avail-h）。
+   */
+  availH: number;
+} {
   const vw = window.innerWidth;
   const vh = window.innerHeight;
   const total = ARROW + GAP; // 箭头 + 间距
@@ -111,6 +132,24 @@ function calcPosition(
     else if (pos.top + tipH > vh - EDGE_PAD) pos.top = vh - EDGE_PAD - tipH;
   }
 
+  // 主轴二次夹紧：面板高于视口（长列表）时仅靠翻转仍会越界 —— 被裁掉的行既看不见也
+  // 滚不到。夹进视口内，超高部分交给浮层内部滚动消化。
+  if (isHoriz) {
+    pos.top = Math.min(Math.max(pos.top, EDGE_PAD), Math.max(EDGE_PAD, vh - EDGE_PAD - tipH));
+  } else {
+    pos.left = Math.min(Math.max(pos.left, EDGE_PAD), Math.max(EDGE_PAD, vw - EDGE_PAD - tipW));
+  }
+
+  // 主轴可用空间：由**理论锚点**（触发元素边缘 + 间隙）量到视口边缘，与 tipH 无关，
+  // 供浮层内部滚动区设上界（工作区目录列表等长内容按视口自适应）。
+  const availH = Math.max(
+    MIN_AVAIL_H,
+    isHoriz
+      ? actualSide === 'bottom'
+        ? vh - EDGE_PAD - (triggerRect.bottom + total)
+        : triggerRect.top - total - EDGE_PAD
+      : vh - 2 * EDGE_PAD,
+  );
   // 箭头位置：对准触发元素中心（clamp 在 tooltip 范围内）
   let arrowLeft: number | undefined;
   let arrowTop: number | undefined;
@@ -122,7 +161,7 @@ function calcPosition(
     arrowTop = Math.max(8, Math.min(tipH - 8, cy - pos.top));
   }
 
-  return { top: pos.top, left: pos.left, actualSide, arrowLeft, arrowTop };
+  return { top: pos.top, left: pos.left, actualSide, arrowLeft, arrowTop, availH };
 }
 
 /** 箭头 SVG — 5×5 三角，指向触发元素方向 */
@@ -210,7 +249,7 @@ function resolveAnchorRect(
   return { rect: list[index]!, index };
 }
 
-export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, maxWidth, onlyOverflow, children }: TipProps): ReactElement {
+export function Tip({ content, side = 'top', align = 'center', delay = DELAY, disabled, nowrap, maxWidth, onlyOverflow, interactive = false, children }: TipProps): ReactElement {
   const [visible, setVisible] = useState(false);
   const [leaving, setLeaving] = useState(false);
   const [pos, setPos] = useState<ReturnType<typeof calcPosition> | null>(null);
@@ -228,8 +267,13 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   const pointerRef = useRef<AnchorPointLike | null>(null);
   /** 上一帧选中的片段下标：滚动/重排后指针可能落在片段缝隙里，用它保持锚定不跳。 */
   const anchorIndexRef = useRef(-1);
+  /** interactive 浮层内是否正被悬停（含浮层内滚动）：与 hoveredRef 一起决定收起时机。 */
+  const panelHoveredRef = useRef(false);
+  /** 指针离开触发元素后的宽限定时器：留出「穿越间隙进入浮层」的窗口。 */
+  const graceTimer = useRef<ReturnType<typeof setTimeout>>();
 
   const show = useCallback(() => {
+    clearTimeout(graceTimer.current);
     clearTimeout(leaveTimer.current);
     setLeaving(false);
     enterTimer.current = setTimeout(() => {
@@ -237,19 +281,36 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     }, delay);
   }, [delay]);
 
+  /**
+   * 收起。interactive 浮层多一段宽限：指针离开触发元素后先等 PANEL_GRACE，若这期间已进入
+   * 浮层（panelHoveredRef）就保持展开 —— 否则浮层与触发元素之间的 4px 间隙会让指针在
+   * 半途被判定为「已离开」而闪收，长列表根本来不及滚动。
+   */
   const hide = useCallback(() => {
     clearTimeout(enterTimer.current);
+    clearTimeout(graceTimer.current);
     if (!visible) { setVisible(false); return; }
-    setLeaving(true);
-    leaveTimer.current = setTimeout(() => {
-      setVisible(false);
-      setLeaving(false);
-    }, 100); // 与 tip-out 动画时长同步
-  }, [visible]);
+    const collapse = (): void => {
+      setLeaving(true);
+      leaveTimer.current = setTimeout(() => {
+        setVisible(false);
+        setLeaving(false);
+      }, 100); // 与 tip-out 动画时长同步
+    };
+    if (interactive) {
+      graceTimer.current = setTimeout(() => {
+        if (!panelHoveredRef.current) collapse();
+      }, PANEL_GRACE);
+      return;
+    }
+    collapse();
+  }, [visible, interactive]);
 
   const hideImmediate = useCallback(() => {
     clearTimeout(enterTimer.current);
     clearTimeout(leaveTimer.current);
+    clearTimeout(graceTimer.current);
+    panelHoveredRef.current = false;
     setVisible(false);
     setLeaving(false);
   }, []);
@@ -269,7 +330,8 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       prev.left === next.left &&
       prev.actualSide === next.actualSide &&
       prev.arrowLeft === next.arrowLeft &&
-      prev.arrowTop === next.arrowTop
+      prev.arrowTop === next.arrowTop &&
+      prev.availH === next.availH
         ? prev
         : next,
     );
@@ -295,30 +357,53 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     return list.some((rect) => isPointInRect(pointer, rect));
   }, []);
 
+  /**
+   * 指针是否落在 interactive 浮层内部。浮层自身滚动时指针会停在浮层里（触发元素早已
+   * pointerleave、pointerRef 也已被清空），此时若只看触发元素就会误判「已离开」，把
+   * 正在阅读/滚动的浮层收掉。主判据用 panelHoveredRef（浮层 pointerenter/leave 维护），
+   * 几何命中作补充（指针已在浮层上方但 enter 尚未派发的同一帧）。
+   */
+  const pointerInsidePanel = useCallback((): boolean => {
+    if (panelHoveredRef.current) return true;
+    const pointer = pointerRef.current;
+    const tip = tipRef.current;
+    if (!pointer || !tip) return false;
+    return isPointInRect(pointer, tip.getBoundingClientRect());
+  }, []);
+
   /** rAF 节流重定位（滚动 / 视口变化 / 指针在同一元素内跨行移动共用）。 */
   const scheduleReposition = useCallback(() => {
     if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = undefined;
-      if (!pointerStillInside()) {
+      if (!pointerStillInside() && !(interactive && pointerInsidePanel())) {
+        // 既不在触发元素上、也不在 interactive 浮层内 → 触发元素已被换走/指针真的离开了。
         hideImmediate();
         return;
       }
       evaluatePosition();
     });
-  }, [evaluatePosition, pointerStillInside, hideImmediate]);
+  }, [evaluatePosition, pointerStillInside, hideImmediate, interactive, pointerInsidePanel]);
 
   // 定位计算
   useEffect(() => {
     if (!visible || !triggerRef.current) return;
     evaluatePosition();
-    const onDismiss = (): void => {
+    const onDismiss = (e: Event): void => {
       if (hoveredRef.current) {
         // 指针仍停在触发元素上：只重定位，不关闭——微滚动/内容收缩钳制不打断悬停阅读。
         scheduleReposition();
-      } else {
-        hideImmediate();
+        return;
       }
+      if (interactive && pointerInsidePanel()) {
+        // 指针在 interactive 浮层内：保持展开。
+        const tip = tipRef.current;
+        const inPanel = e.type === 'scroll' && tip != null && e.target instanceof Node && tip.contains(e.target);
+        // 浮层自身滚动不影响锚点（重锚会让内容在指针下位移）；外层容器滚动则跟随重锚。
+        if (!inPanel) scheduleReposition();
+        return;
+      }
+      hideImmediate();
     };
     window.addEventListener('scroll', onDismiss, true);
     window.addEventListener('resize', onDismiss);
@@ -328,7 +413,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       if (rafRef.current != null) cancelAnimationFrame(rafRef.current);
       rafRef.current = undefined;
     };
-  }, [visible, scheduleReposition, hideImmediate]);
+  }, [visible, scheduleReposition, hideImmediate, interactive, pointerInsidePanel]);
 
   // 触发元素几何变化（面板开合导致链接重排换行、内容撑开等）也重锚：这类重排不一定
   // 伴随 scroll/resize 事件，只靠上面两个事件会让 tip 悬空在旧行位置上。
@@ -358,7 +443,8 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       prev.left === next.left &&
       prev.actualSide === next.actualSide &&
       prev.arrowLeft === next.arrowLeft &&
-      prev.arrowTop === next.arrowTop
+      prev.arrowTop === next.arrowTop &&
+      prev.availH === next.availH
         ? prev
         : next,
     );
@@ -368,6 +454,7 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
   useEffect(() => () => {
     clearTimeout(enterTimer.current);
     clearTimeout(leaveTimer.current);
+    clearTimeout(graceTimer.current);
   }, []);
 
   if (disabled || !content) {
@@ -398,6 +485,8 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
     },
     onPointerMove: (e: PointerEvent) => {
       pointerRef.current = { x: e.clientX, y: e.clientY };
+      // interactive 浮层：宽限期内回到触发元素要撤销待收起。
+      if (interactive) clearTimeout(graceTimer.current);
       // 同一元素内跨行移动（链接折行）：换片段即重锚，避免 tip 停在旧那一行。
       if (visible) scheduleReposition();
       if (typeof childProps.onPointerMove === 'function') (childProps.onPointerMove as (e: PointerEvent) => void)(e);
@@ -406,6 +495,8 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
       hoveredRef.current = false;
       pointerRef.current = null;
       anchorIndexRef.current = -1;
+      // interactive 浮层：指针移向浮层时触发元素同样会 pointerleave，此时不能立刻收起
+      // （hide 内部走宽限，进入浮层后由 panelHoveredRef 接管）；宽限期结束仍未进入才收。
       hide();
       if (typeof childProps.onPointerLeave === 'function') (childProps.onPointerLeave as (e: PointerEvent) => void)(e);
     },
@@ -425,11 +516,30 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
           ref={tipRef}
           role="tooltip"
           className={leaving ? 'tip-out' : 'tip-in'}
+          {...(interactive
+            ? {
+                onPointerEnter: () => {
+                  panelHoveredRef.current = true;
+                  clearTimeout(graceTimer.current);
+                },
+                onPointerMove: (e) => {
+                  // 只刷新指针坐标（几何判据用），刻意不重锚：浮层在指针下移动会立刻
+                  // 触发 pointerleave 把用户正在滚动的内容闪收。
+                  pointerRef.current = { x: e.clientX, y: e.clientY };
+                },
+                onPointerLeave: () => {
+                  panelHoveredRef.current = false;
+                  hide();
+                },
+              }
+            : null)}
           style={{
             position: 'fixed',
             zIndex: 9999,
             top: pos?.top ?? -9999,
             left: pos?.left ?? -9999,
+            // 浮层主轴可用空间（interactive 浮层内部滚动区按它夹紧 max-height）
+            ['--tip-avail-h' as string]: pos ? `${Math.round(pos.availH)}px` : undefined,
             // 动画原点方向 = tooltip 朝向触发元素的方向
             ['--tip-dy' as string]:
               pos?.actualSide === 'bottom' ? '-2px' :
@@ -439,7 +549,9 @@ export function Tip({ content, side = 'top', align = 'center', delay = DELAY, di
               pos?.actualSide === 'right' ? '-2px' :
               pos?.actualSide === 'left' ? '2px' :
               '0px',
-            pointerEvents: 'none',
+            // 普通提示不拦截点击；interactive 浮层必须可滚动/可点选，改 auto 接管指针。
+            // 离场动画期间一律放行（否则正在淡出的浮层会吞掉下方元素的点击）。
+            pointerEvents: leaving ? 'none' : interactive ? 'auto' : 'none',
             maxWidth: maxWidth ?? (nowrap ? 'none' : 280),
             whiteSpace: nowrap ? 'nowrap' : undefined,
             wordBreak: nowrap ? 'normal' : 'break-word',

@@ -31,12 +31,14 @@ export const CompactionCard = memo(function CompactionCard({
   if (inProgress) {
     return (
       <div
-        className={`flex items-center gap-2 rounded-xl border border-line/35 bg-bg-panel/60 px-3 py-2 my-2 text-[12px] max-w-xl select-none ${className}`}
+        className={`flex w-full items-center justify-between gap-2 rounded-2xl border border-accent/25 bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none shadow-[0_2px_12px_rgba(212,168,83,0.06)] ${className}`}
       >
-        <BrandSpinner size={13} color="var(--accent)" />
-        <span className="activity-text font-medium leading-none" data-text={t('compacting')}>
-          {t('compacting')}
-        </span>
+        <div className="flex items-center gap-2 min-w-0">
+          <BrandSpinner size={13} color="var(--accent)" />
+          <span className="activity-text font-medium leading-none" data-text={t('compacting')}>
+            {t('compacting')}
+          </span>
+        </div>
       </div>
     );
   }
@@ -47,7 +49,7 @@ export const CompactionCard = memo(function CompactionCard({
 
   return (
     <div
-      className={`rounded-2xl border border-line/35 bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] max-w-lg select-none space-y-1.5 ${className}`}
+      className={`w-full rounded-2xl border border-line/35 bg-bg-panel/60 px-3.5 py-2.5 my-2 text-[12px] select-none space-y-1.5 ${className}`}
     >
       {/* 首行：状态与核心收益，两端对齐，0 嵌套盒 */}
       <div className="flex items-center justify-between gap-2">

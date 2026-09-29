@@ -73,6 +73,8 @@ beforeEach(() => {
     sessionMarkRead: vi.fn().mockResolvedValue(undefined),
     sessionMessagesGet: vi.fn().mockResolvedValue([]),
     sessionWarmUp: vi.fn().mockResolvedValue(undefined),
+    // hydrateSession 先补拉影子 git 判拒（工作区级只读状态），缺了会中断整条水合。
+    sessionShadowRefusal: vi.fn().mockResolvedValue(null),
     sessionSearch: vi.fn().mockImplementation(async ({ query }: { query: string }): Promise<SearchHit[]> => {
       // 'needle2'：换词用例的第二组结果集（验证会话行折叠态随搜索词重置）。
       if (query === 'needle2') {
@@ -112,8 +114,6 @@ afterEach(async () => {
 });
 
 describe('ArchivedView', () => {
-  it('supports folder collapse and sorting', async () => {
-    await mount(<ArchivedView />);
   /** 排序下拉已从原生 <select> 换成主题化 <Select>（弹层是自绘 DOM）：
    *  驱动方式随之改为「点开 → 点选项」，断言口径（排序结果）完全不变。 */
   async function pickSort(value: string): Promise<void> {
@@ -129,44 +129,38 @@ describe('ArchivedView', () => {
     });
   }
 
+  it('supports folder collapse and sorting', async () => {
+    await mount(<ArchivedView />);
 
     const rows = () => [...document.body.querySelectorAll<HTMLElement>('[data-session-id]')];
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
 
     // 标题 A→Z：顺序翻转。
-    const select = document.body.querySelector('select')!;
-    await act(async () => {
-      select.value = 'title-asc';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pickSort('title-asc');
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
     // 标题字符串 A/B 在默认下已经同序，换 Z→A 验证排序真正生效。
-    await act(async () => {
-      select.value = 'title-desc';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pickSort('title-desc');
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-2', 's-1']);
 
     // 最早归档/最早更新
-    await act(async () => {
-      select.value = 'archived-asc';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pickSort('archived-asc');
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-2', 's-1']);
 
     // 切回最近归档
-    await act(async () => {
-      select.value = 'archived-desc';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-    });
+    await pickSort('archived-desc');
     expect(rows().map((el) => el.dataset.sessionId)).toEqual(['s-1', 's-2']);
 
-    const groupToggle = document.body.querySelector<HTMLButtonElement>('button[aria-expanded]');
-    expect(groupToggle?.getAttribute('aria-expanded')).toBe('true');
+    // 分组折叠按钮：按 ChevronRight 图标锚定 —— 页面里第一个 aria-expanded
+    // 现在是排序下拉的触发钮（主题化 Select），不能再靠「第一个」取到分组头。
+    const groupToggle = document.body.querySelector<HTMLButtonElement>(
+      'button[aria-expanded] .lucide-chevron-right',
+    )?.parentElement as HTMLButtonElement | null;
+    expect(groupToggle).not.toBeNull();
+    expect(groupToggle!.getAttribute('aria-expanded')).toBe('true');
     await act(async () => {
       groupToggle!.click();
     });
-    expect(groupToggle?.getAttribute('aria-expanded')).toBe('false');
+    expect(groupToggle!.getAttribute('aria-expanded')).toBe('false');
     expect(document.body.querySelector('.group-collapse')?.className).not.toContain('expanded');
   });
 

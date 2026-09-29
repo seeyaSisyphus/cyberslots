@@ -32,6 +32,7 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
   };
 
   const [showTencentKey, setShowTencentKey] = useState(false);
+  const [saJsonError, setSaJsonError] = useState('');
   const tencent = stt.tencentAsr ?? {
     secretId: '',
     secretKey: '',
@@ -42,6 +43,14 @@ export function VoiceSection({ settings, commit }: VoiceSectionProps): JSX.Eleme
     filterPunc: 0,
     convertNumMode: 1,
   };
+
+  const vertex = stt.vertex ?? {
+    projectId: '',
+    location: 'global',
+    clientEmail: '',
+    privateKey: '',
+  };
+  const hasVertexKey = !!stt.vertex?.privateKey;
 
   const patchTencent = (patch: Partial<NonNullable<STTSettings['tencentAsr']>>): void => {
     patchStt({

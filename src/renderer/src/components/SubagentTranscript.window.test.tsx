@@ -71,12 +71,24 @@ function readEntries(n: number): SubagentTranscriptEntry[] {
   }));
 }
 
-async function renderBody(entries: SubagentTranscriptEntry[], closed = false): Promise<HTMLElement> {
+async function renderBody(
+  entries: SubagentTranscriptEntry[],
+  closed = false,
+  opts?: { taskPrompt?: string; taskPromptTruncated?: boolean },
+): Promise<HTMLElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   await act(async () => {
-    root.render(<SubagentTranscriptBody entries={entries} closed={closed} />);
+    root.render(
+      <SubagentTranscriptBody
+        entries={entries}
+        closed={closed}
+        taskPrompt={opts?.taskPrompt}
+        taskPromptTruncated={opts?.taskPromptTruncated}
+        sessionId="sess-1"
+      />,
+    );
   });
   return host;
 }
@@ -203,6 +215,78 @@ describe('桌面端子代理过程流条目层懒渲染（尾部窗口）', () =
     expect(rendered.at(-1)!.textContent).toContain('f1999.ts');
     expect(host.textContent).not.toContain('f1879.ts');
   });
+
+  it('任务书恒定置顶：2000 条条目 + taskPrompt 时气泡仍在，rest 窗口仍为 120', async () => {
+    const host = await renderBody(manyEntries(2000), false, { taskPrompt: 'PROMPT_MARKER 派发任务书' });
+    // 气泡摘出窗口：不进 `data-tx-item` 计数。
+    const bubble = host.querySelector('[data-msg-id="st-prompt"]');
+    expect(bubble, '任务书气泡不在 DOM 里').toBeTruthy();
+    expect(bubble!.textContent).toContain('PROMPT_MARKER');
+    expect(domItems(host).length).toBe(W); // rest 窗口仍为 120（气泡不占名额）
+    // 窗口外正文照旧不进 DOM（气泡不改变窗口口径）。
+    expect(host.textContent).not.toContain('BODY_0');
+    expect(host.textContent).toContain('BODY_1880');
+    // 气泡排在全部窗口条目之前。
+    const firstItem = domItems(host)[0]!;
+    expect(firstItem.textContent).toContain('BODY_1880');
+    expect(bubble!.compareDocumentPosition(firstItem) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('任务书气泡不被 Worked for 折叠吞噬：终态（closed）时仍在、且先于过程折叠行', async () => {
+    const host = await renderBody(processEntries(20), true, { taskPrompt: 'PROMPT_MARKER 派发任务书' });
+    const bubble = host.querySelector('[data-msg-id="st-prompt"]');
+    expect(bubble, '终态时任务书气泡被折叠吞掉').toBeTruthy();
+    expect(bubble!.textContent).toContain('PROMPT_MARKER');
+    expect(host.textContent).toContain('Worked');
+    // DOM 顺序：气泡先于过程折叠行。
+    const workedBtn = buttonWith(host, 'Worked');
+    expect(workedBtn).toBeTruthy();
+    expect(bubble!.compareDocumentPosition(workedBtn!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('readOnly 任务书气泡无回退钮，只保留复制', async () => {
+    const host = await renderBody([{ seq: 1, kind: 'text', text: '过程正文', ts: 1 }], false, { taskPrompt: '任务书' });
+    const bubble = host.querySelector<HTMLElement>('[data-msg-id="st-prompt"]')!;
+    // 操作行常驻占位（group-hover/user）：readOnly 下 canUndo 恒 false → 只挂复制按钮。
+    const copyRow = bubble.querySelector('[class*="group-hover/user"]');
+    expect(copyRow, '操作行未渲染').toBeTruthy();
+    const rowButtons = [...copyRow!.querySelectorAll('button')];
+    expect(rowButtons.length).toBe(1); // 只保留复制；回退入口不渲染
+    expect(rowButtons[0]!.querySelector('svg')).toBeTruthy();
+  });
+
+  it('taskPromptTruncated → 气泡上方渲染截断小字提示', async () => {
+    const host = await renderBody([{ seq: 1, kind: 'text', text: '过程正文', ts: 1 }], false, {
+      taskPrompt: '任务书',
+      taskPromptTruncated: true,
+    });
+    const bubble = host.querySelector<HTMLElement>('[data-msg-id="st-prompt"]')!;
+    const notice = [...bubble.querySelectorAll('div')].find((d) => d.textContent === '派发任务内容已截断' && d.children.length === 0);
+    expect(notice, '截断小字提示不在气泡里').toBeTruthy();
+    expect(notice!.className).toContain('text-[11px]');
+    expect(notice!.className).toContain('text-ink-faint');
+    // 小字是包裹层首个子元素：排在用户气泡本体之前（上方）。
+    expect(bubble.firstElementChild).toBe(notice);
+    expect(bubble.children.length).toBe(2);
+    // 气泡本体在提示之后。
+    expect(notice!.compareDocumentPosition(bubble.children[1]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('只有任务书（entries 为空）时也成件：气泡照常渲染，不触发空守卫早退', async () => {
+    const host = await renderBody([], false, { taskPrompt: 'ONLY_PROMPT' });
+    const bubble = host.querySelector('[data-msg-id="st-prompt"]');
+    expect(bubble, '空条目 + 任务书时气泡丢失（空守卫把 prompt 算漏了）').toBeTruthy();
+    expect(bubble!.textContent).toContain('ONLY_PROMPT');
+    expect(domItems(host).length).toBe(0); // rest 为空：窗口无条目
+    // 卡内承载同样放行（SubagentTranscript 的 `!entries.length && !taskPrompt` 守卫不吞）。
+    const cardHost = document.createElement('div');
+    document.body.appendChild(cardHost);
+    const cardRoot = createRoot(cardHost);
+    await act(async () => {
+      cardRoot.render(<SubagentTranscript entries={[]} closed={false} taskPrompt="ONLY_PROMPT" sessionId="sess-1" />);
+    });
+    expect(cardHost.querySelector('[data-msg-id="st-prompt"]')).toBeTruthy();
+  });
 });
 
 describe('桌面端子代理过程流超大正文块', () => {
@@ -270,21 +354,23 @@ describe('桌面端：追加新条目不右移窗口', () => {
   });
 });
 
-describe('桌面端子代理卡：任务书 / 结果摘要的超大正文默认收起', () => {
+describe('桌面端子代理卡：任务书气泡 / 结果摘要的超大正文', () => {
   const BRIEF = `BRIEF_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_BRIEF_TAIL`;
   const RESULT = `RESULT_HEAD_${'y'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_RESULT_TAIL`;
 
-  it('任务书超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
+  it('任务书超阈值 → 用户气泡：纯文本 + CSS 限高，全文在 DOM，无「展开长正文」钮', async () => {
     const host = await renderCard({ taskPrompt: BRIEF });
-    expect(host.textContent).toContain('任务'); // 段标签仍在
-    expect(host.textContent).not.toContain('BRIEF_HEAD_'); // 收起：正文一个字都没进 DOM
-    expect(host.textContent).toContain(String(BRIEF.length)); // 按钮上给出体量
-
-    await clickText(host, '展开长正文');
-    const shown = host.textContent ?? '';
-    expect(shown).toContain('BRIEF_HEAD_');
-    expect(shown).toContain('_BRIEF_TAIL');
-    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
+    const bubble = host.querySelector('[data-msg-id="st-prompt"]');
+    expect(bubble, '任务书气泡不在 DOM 里').toBeTruthy();
+    // 纯文本气泡：全文在 DOM（限高是 CSS 视觉裁剪，不是折叠卸载）。
+    expect(bubble!.textContent).toContain('BRIEF_HEAD_');
+    expect(bubble!.textContent).toContain('_BRIEF_TAIL');
+    expect(bubble!.textContent).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50));
+    // 不再走 SubagentSection 的「展开长正文」折叠钮。
+    expect(buttonWith(host, '展开长正文')).toBeUndefined();
+    // 任务书本身不是 markdown 段（过程流正文的 `.md-body` 不受影响，只看气泡内部）。
+    expect(bubble!.querySelector('.md-body')).toBeNull();
+    expect(bubble!.querySelector('.file-chip')).toBeNull();
   });
 
   it('结果摘要超阈值默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
@@ -338,17 +424,23 @@ describe('桌面端子代理卡：分隔线与左缘对齐（2026-09-26 裁决�
     return out;
   };
 
-  it('任务段与卡头之间只有一条分隔线（旧实现 wrapper + 段各一条 → 双线，计数 2 红）', async () => {
+  it('任务书气泡不自带任何边框线：卡容器是它上方唯一的分隔线（旧实现段级双线 → 红）', async () => {
     const host = await renderCard({ taskPrompt: '任务书正文' });
-    const seps = separatorsAbove(sectionBody(host));
-    // 唯一那条来自卡容器自身（与卡头的分隔）；任务段 `bare` 不再叠第二条。
+    const bubble = host.querySelector<HTMLElement>('[data-msg-id="st-prompt"]');
+    expect(bubble, '任务书气泡不在 DOM 里').toBeTruthy();
+    // 气泡自身与包裹层都不得挂横线 —— 过程区入口线由卡容器唯一承担。
+    expect(bubble!.className).not.toContain('border-t');
+    expect(bubble!.parentElement?.className ?? '').not.toContain('border-t');
+    const seps = separatorsAbove(bubble!);
+    // 唯一那条来自卡容器自身（与卡头的分隔）。
     expect(seps.length).toBe(1);
     expect(seps[0]!.className).toContain('bg-bg-panel'); // 卡容器，而非段自带
   });
 
   it('结果摘要段与过程流之间有且只有一条分隔线（它需要线，但不与卡容器重复）', async () => {
     const host = await renderCard({ taskPrompt: '任务书正文', summary: '结论正文' });
-    const seps = separatorsAbove(sectionBody(host, 1));
+    // 任务书不再走 SubagentSection（气泡无 `.md-body`），结果摘要段是唯一的段正文容器。
+    const seps = separatorsAbove(sectionBody(host, 0));
     // ① 结果段自己的分隔线（流末，与过程流分开）② 卡容器与卡头的分隔。
     expect(seps.length).toBe(2);
     expect(seps[0]!.className).not.toContain('bg-bg-panel'); // 段级 wrapper：只给线与上距
@@ -356,8 +448,8 @@ describe('桌面端子代理卡：分隔线与左缘对齐（2026-09-26 裁决�
   });
 
   it('左缘强调条与行图标同轴：`ml-[6px]` + `pl-3.5`（旧实现裸 border-l-2 + pl-2.5 → 红）', async () => {
-    const host = await renderCard({ taskPrompt: '任务书正文' });
-    const cls = sectionBody(host).className;
+    const host = await renderCard({ summary: '结论正文' });
+    const cls = sectionBody(host, 0).className;
     // 2px 边框中心落在段左缘 +7px = 上方 14px 行图标插槽中心（主对话/手机端同款口径）。
     expect(cls).toContain('ml-[6px]');
     expect(cls).toContain('border-l-2');
@@ -367,7 +459,7 @@ describe('桌面端子代理卡：分隔线与左缘对齐（2026-09-26 裁决�
 
   it('段内容与同卡过程流同列：段级 wrapper 不再自带横向 padding（旧实现多缩进 12px → 红）', async () => {
     const host = await renderCard({ taskPrompt: '任务书正文', summary: '结论正文' });
-    const seps = separatorsAbove(sectionBody(host, 1));
+    const seps = separatorsAbove(sectionBody(host, 0));
     expect(seps[0]!.className).not.toContain('px-3');
   });
 

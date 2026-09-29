@@ -40,6 +40,7 @@ import { useEffect, useRef, useState } from 'react';
  *     const stick = useStickToBottom(messages, sessionId, {
  *       restoreRatio: () => cachedRatio,        // 可选：切范围恢复比例位置（null = 贴底）
  *       onPersist: (el, atBottom) => save(el),  // 可选：滚动位置记忆
+ *       initialPosition: 'top',                 // 可选：复位到顶部且不自动跟随（子代理转录）
  *     });
  *     <div ref={stick.scrollRef} onScroll={stick.onScroll}>
  *       <div ref={stick.contentRef}>{rows}</div>
@@ -68,6 +69,14 @@ export interface StickToBottomOptions {
   restoreRatio?: () => number | null;
   /** 每次滚动/贴底后回调，供调用方持久化位置（LRU 缓存等）。 */
   onPersist?: (el: HTMLDivElement, atBottom: boolean) => void;
+  /**
+   * resetKey 复位时的初始位置（默认 `'bottom'`，既有调用方零变化）。
+   * `'top'`：复位到内容顶部且**不进入贴底跟随**（不写底部、items 变化也不自动
+   * 跟随），直到用户自己向下滚回底缘（onScroll near 复挂）或显式 `scrollToBottom()`。
+   * 供子代理转录「任务书置顶、首屏先读派发内容」对齐移动端 StreamPane
+   * （initialPosition='top'）语义；不置 interrupted —— 回底复挂走既有闸门。
+   */
+  initialPosition?: 'top' | 'bottom';
   /** 是否启用滚轮/触摸输入层打断（默认 true）。 */
   inputInterrupt?: boolean;
 }
@@ -113,9 +122,12 @@ export function useStickToBottom<T>(
   /** 手指是否正按在滚动区上：按下期间禁止自动写 scrollTop。 */
   const touchActive = useRef(false);
   const nearSettleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  /** 近底静止窗口调度时的内容高度：开火前若内容收缩过，说明这次「停在底缘」是
+   *  高度回缩把 scrollTop 顶过 maxScroll、被浏览器钳到底的伪到底，不得复挂。 */
+  const nearSettleHeight = useRef<number | null>(null);
   const switchGuardTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** 与 stickToBottom 同源的 state 镜像 — 仅用于「回到底部」按钮显隐（ref 不触发重渲染）。 */
-  const [atBottom, setAtBottom] = useState(true);
+  const [atBottom, setAtBottom] = useState(options.initialPosition !== 'top');
 
   // options 每次渲染都可能是新对象/新闭包：放进 ref，effect 依赖保持稳定。
   const opts = useRef(options);
@@ -254,7 +266,13 @@ export function useStickToBottom<T>(
       clearTimeout(nearSettleTimer.current);
       nearSettleTimer.current = null;
     }
+    nearSettleHeight.current = null;
     switchGuard.current = true;
+    /** 初始置顶档（子代理转录任务书场景）：复位到顶部并保持离底 —— 不写底部、
+     *  items 变化也不自动跟随，直到用户滚回底缘（onScroll 复挂）或显式
+     *  scrollToBottom()；不置 interrupted，复挂走既有闸门语义（与移动端 StreamPane
+     *  initialPosition='top' 同款）。默认 'bottom'，其余调用方零变化。 */
+    const initialTop = opts.current.initialPosition === 'top';
     const ratio = opts.current.restoreRatio?.() ?? null;
     if (el && ratio != null) {
       stickToBottom.current = false;
@@ -262,6 +280,14 @@ export function useStickToBottom<T>(
       el.scrollTop = ratio * (el.scrollHeight - el.clientHeight);
       lastWritten.current = el.scrollTop;
       prevScrollTop.current = el.scrollTop;
+    } else if (initialTop) {
+      stickToBottom.current = false;
+      setAtBottom(false);
+      if (el) {
+        el.scrollTop = 0;
+        lastWritten.current = 0;
+        prevScrollTop.current = 0;
+      }
     } else {
       stickToBottom.current = true;
       setAtBottom(true);
@@ -337,6 +363,10 @@ export function useStickToBottom<T>(
     const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
     const near = dist < STICK_NEAR_BOTTOM_PX;
     const atEdge = dist < STICK_AT_EDGE_PX;
+    // 「收缩钳位」签名：内容变矮 → scrollTop 顶过新的 maxScroll → 浏览器把 scrollTop
+    // 钳到内容末尾并派发本次 scroll。这不是用户滚动，复挂贴底的判据一律不得采信
+    //（跳转到内容尾部附近的目标时必现：落点被钳到底缘，随后被重新武装拽回底部）。
+    const clampedByShrink = contentShrunk && step < -1 && near;
 
     // 真实向历史方向位移（且非高度收缩钳制）→ 视为打断：兜住「事件监听没赶上」的
     // 通道（拖滚动条 / 键盘翻页 / 代码滚动），与闸 1 互补。
@@ -357,6 +387,7 @@ export function useStickToBottom<T>(
         clearTimeout(nearSettleTimer.current);
         nearSettleTimer.current = null;
       }
+      nearSettleHeight.current = null;
     }
     if (!near && switchGuard.current) return;
 
@@ -372,15 +403,23 @@ export function useStickToBottom<T>(
         opts.current.onPersist?.(el, false);
         // 慢拖贴底可能既不产生方向信号，scroll 步进也太小：给一个 120ms 静止
         // 确认窗口，确实停在底缘且没有重新上滑就补判回底。
-        if (!upwardGesture.current) {
+        // **闸门**：收缩钳位事件不挂该窗口 —— 那是浏览器把 scrollTop 钳到底的伪到底，
+        // 挂上就等于把跳转落点重新武装成贴底，下一次内容增长即被钉回底部。
+        if (!upwardGesture.current && !clampedByShrink) {
           if (nearSettleTimer.current) clearTimeout(nearSettleTimer.current);
           const settleTop = el.scrollTop;
+          const settleHeight = el.scrollHeight;
+          nearSettleHeight.current = settleHeight;
           nearSettleTimer.current = setTimeout(() => {
             nearSettleTimer.current = null;
             const el2 = scrollRef.current;
             if (!el2 || upwardGesture.current) return;
+            // 高度判据：调度与开火之间内容收缩过 ⇒ 这次「仍在底缘」是回缩把 scrollTop
+            // 钳到底的结果，不是用户停在了底部。
+            const heightHeld = nearSettleHeight.current == null || el2.scrollHeight >= nearSettleHeight.current - 1;
             const edge = el2.scrollHeight - el2.scrollTop - el2.clientHeight < STICK_AT_EDGE_PX;
-            if (edge && el2.scrollTop >= settleTop - 2) markAtBottom(el2);
+            nearSettleHeight.current = null;
+            if (heightHeld && edge && el2.scrollTop >= settleTop - 2) markAtBottom(el2);
           }, 120);
         }
         return;
@@ -389,6 +428,18 @@ export function useStickToBottom<T>(
     if (nearSettleTimer.current) {
       clearTimeout(nearSettleTimer.current);
       nearSettleTimer.current = null;
+    }
+    nearSettleHeight.current = null;
+    // 收缩钳位事件：到底缘是浏览器钳制的产物，不是用户回底。**仅在非跟随态**（跳转/打断后）
+    // 拒收：不得收养为贴底跟随、不得清粘性打断，也**不得把钳位位置写进 lastWritten**
+    //（第 2 道闸的位置归属校验会拿它当基准，随后放行钉底 —— 这正是闸 2 拦不住本链的原因）。
+    // **跟随态必须放行**（落到下面的 `stickToBottom.current = near`）：跟随期间一次
+    // 「提交后迟滞收缩」同样产生本签名，若在此无条件解除跟随，跟随会一直掉线。
+    if (clampedByShrink && !stickToBottom.current) {
+      stickToBottom.current = false;
+      setAtBottom(false);
+      opts.current.onPersist?.(el, false);
+      return;
     }
     stickToBottom.current = near;
     if (near) {

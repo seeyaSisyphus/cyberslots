@@ -52,7 +52,7 @@
 - iframe 恒 `sandbox="allow-scripts"`，**永不加 `allow-same-origin` / popups / forms / modals / downloads / top-navigation**；`referrerPolicy="no-referrer"`、`allow=""`。
 - 帧内**不注入任何主进程桥**（实测：预览帧内 `window.cyberslots` 为 undefined、`parent.document` 抛 SecurityError、`localStorage` 抛 SecurityError）。
 - 量高 runtime 与父层约定：只上报 `{source:'cs-preview', type: ready|height|error}`，父层必须双闸校验（`event.source === iframe.contentWindow` + `data.source === 'cs-preview'`）后才采信，除量高外不接受任何回传语义。
-- **跨文档滚动条同源注入（契约 153）**：沙箱内部通过 `buildPreviewDocument` 在作者样式之前注入 `@shared/appScrollbar` 样式表与取色探针（4px 极细胶囊 + 透明轨道 + 自动拾取 `--cs-scrollbar-ink`），既保证沙箱内部滚动条与应用全局视觉同构，又保留作者自定义 `::-webkit-scrollbar` 的优先覆盖权，且跨文档不继承。
+- **跨文档滚动条同源注入（契约 153）**：沙箱内部通过 `buildPreviewDocument` 在作者样式之前注入 `@shared/appScrollbar` 样式表与取色探针（4px 极细胶囊 + 自动拾取 `--cs-scrollbar-ink` 墨色与 `--cs-scrollbar-track` 画布色 —— 轨道铺实测页面底色，深色文档右侧不再露宿主白竖条，探不到时透明），既保证沙箱内部滚动条与应用全局视觉同构，又保留作者自定义 `::-webkit-scrollbar` 的优先覆盖权，且跨文档不继承。
 
 ---
 

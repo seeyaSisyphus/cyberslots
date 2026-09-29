@@ -20,6 +20,7 @@ import { adoptStrategyLabel, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { ENGINE_LABELS } from '../EngineIcon';
+import { useRoleModelLabel } from './modelCatalogs';
 import ArtifactZoom from './ArtifactZoom';
 import RaceLane from './RaceLane';
 import MdLink from '../MdLink';
@@ -67,6 +68,7 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
  *  推荐产出后显示 banner（结论一行 + 展开/采纳/忽略），复用 ArtifactZoom 弹窗查看详情。 */
 function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   const t = useT();
+  const modelLabel = useRoleModelLabel();
   const adopt = useRaceStore((s) => s.adopt);
   const acceptPreJudge = useRaceStore((s) => s.acceptPreJudge);
   const dismissPreJudge = useRaceStore((s) => s.dismissPreJudge);
@@ -139,7 +141,7 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
         {t('raceAdoptTitle')}
         {judge && (
           <span className="font-mono text-[10.5px] font-normal text-ink-faint">
-            {t('raceJudgePrefix')}{ENGINE_LABELS[judge.engine]} · {judge.modelId || t('raceDefaultModel')}
+            {t('raceJudgePrefix')}{ENGINE_LABELS[judge.engine]} · {modelLabel(judge.engine, judge.modelId) || t('raceDefaultModel')}
             {judge.effort ? ` · ${judge.effort}` : ''}
           </span>
         )}
@@ -394,11 +396,12 @@ function Working({
   onRevoke?: () => void;
 }): JSX.Element {
   const t = useT();
+  const modelLabel = useRoleModelLabel();
   const sessionId = race.sessions.judge;
   const cancelling = useChatStore((s) => (sessionId ? !!s.cancelling[sessionId] : false));
   const cfg = race.roles.judge;
   const subtitle = cfg
-    ? `${ENGINE_LABELS[cfg.engine]} · ${cfg.modelId || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
+    ? `${ENGINE_LABELS[cfg.engine]} · ${modelLabel(cfg.engine, cfg.modelId) || t('raceDefaultModel')}${cfg.effort ? ` · ${cfg.effort}` : ''}`
     : '';
   return (
     <div className="mx-auto mt-4 flex min-h-0 w-full max-w-3xl flex-1 flex-col gap-1">

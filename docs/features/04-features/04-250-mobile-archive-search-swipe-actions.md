@@ -1,4 +1,4 @@
-# 4.250 移动端归档搜索结果卡片左滑还原与右滑删除体系（2026-09-18）
+# 4.250 移动端归档搜索结果卡片滑动还原与删除体系（2026-09-18，2026-09-27 收口）
 
 ## 业务背景与用户诉求
 
@@ -10,7 +10,9 @@
 2. **手势方向的用户心智映射**：用户明确提出在搜索结果中采用「左滑还原、右滑删除」手势，与常规归档列表的「右滑还原、左滑删除」形成清晰的分工；
 3. **既有滑动删除提前折叠缺陷**：排查既有 `ArchivedCard` 时发现其删除手势（`executeDelete`）存在设计遗漏——在松手判定删除时立即执行了 `setCollapsed(true)`（行高 110ms 合拢），导致父级 `ConfirmDialog` 二次确认弹窗尚未确认前卡片就已被物理隐藏，若用户点击「取消」，卡片仍处于合拢隐藏状态无法再次交互。
 
-本轮改造遵循黄金判据判定为**功能设计遗漏与多视图手势交互同构补齐**：将归档主列表的滑动卡片能力抽象为可复用组件插槽，在搜索结果项无缝接入左滑还原与右滑删除，并彻底修复删除二次确认的生命周期闭环。
+本轮改造遵循黄金判据判定为**功能设计遗漏与多视图手势交互同构补齐**：将归档主列表的滑动卡片能力抽象为可复用组件插槽，在搜索结果项无缝接入还原与删除，并彻底修复删除二次确认的生命周期闭环。
+
+> 🆕 **2026-09-27 体验收口补充**：初版实现中为搜索列表配置了 `restoreDirection="left"`（使得搜索项呈现为「左滑还原、右滑删除」），用户在实际滑动时反馈方向与归档主列表相反、容易混淆（「手指左滑是删除，右滑是还原，反了？」）。经确认，全量废除反向镜像，彻底移除 `restoreDirection` 乘数，将归档搜索卡片与归档主列表 100% 同构对齐为「右滑还原、左滑删除」，彻底消除跨视图认知撕裂。
 
 ---
 
@@ -19,12 +21,11 @@
 ### 1. `ArchivedCard` 滑动内核通用插槽化与方向映射（`mobile/src/pages/ArchivePage.tsx`）
 确立归档卡片滑动内核的通用能力，避免复制代码与孤立重复实现：
 - **`children` 插槽解耦**：`ArchivedCard` 允许传入自定义 `children`，当有外部内容时直接作为卡片正面（`.swipe-track`）内容渲染，无 `children` 时优雅回退至默认的项目名、引擎图标、标题及时间戳卡片正面，天然适配搜索结果的聚合卡片结构；
-- **双向手势方向映射（`restoreDirection: 'left' | 'right'`）**：
-  - 默认 `restoreDirection="right"`：常规归档列表保持「右滑（x > 0）露出还原、左滑（x < 0）露出删除」现有行为完全不变；
-  - 搜索模式 `restoreDirection="left"`：由方向乘数 `const direction = restoreDirection === 'right' ? 1 : -1;` 贯穿整条手势管线：
-    - 位移渲染：`track.style.transform = translateX(${x * direction}px)`；
-    - 动作提示底衬（`.swipe-hint`）：左滑（`x < 0`，逻辑还原）时呈现金色渐变底与还原圆钮（`discLeft`），右滑（`x > 0`，逻辑删除）时呈现红色渐变底与删除圆钮（`discRight`）；
-    - 深滑贯穿与速度判断（`COMMIT_DEEP`、`REVEAL_THRESHOLD`、`flickLeft/flickRight`）自适应镜像；
+- **手势方向与主列表 100% 同构（2026-09-27 收口）**：
+  - 废除反向镜像 `restoreDirection="left"`，移除 `direction` 乘数与条件反转逻辑；
+  - 归档主列表与搜索结果列表统一恒定为：
+    - **右滑（`x > 0`）**：露出左侧金色渐变底衬与还原圆盘（`discLeft`），深滑贯穿或点击直接触发 `onRestore` 还原；
+    - **左滑（`x < 0`）**：露出右侧红色渐变底衬与删除圆盘（`discRight`），深滑贯穿或点击唤起二次确认弹窗；
 - **滑动互斥作用域隔离（`swipeKey`）**：
   搜索卡片声明 `swipeKey={archive-search:${session.id}}`，使搜索结果项的打开/收拢状态与后台仍挂载的归档主列表会话卡片的 `activeSwipeId` 相互隔离，杜绝跨视图展开态互相踩踏。
 
@@ -78,15 +79,15 @@
 ## 研发与设计契约强制固化（`AGENTS.md` 契约 196）
 
 在根目录 `AGENTS.md` 沉淀第 196 条强制契约：
-> **移动端归档搜索卡片左滑还原与右滑删除及实时对账契约（强制）**：移动端归档管理搜索（`SearchSheet` 在 `archivedOnly` 模式）会话聚合卡片必须支持滑动快捷操作，并与主列表形成清晰的方向分流（主列表「右滑还原 / 左滑删除」，搜索列表「左滑还原 / 右滑删除」`restoreDirection="left"`）；必须全量复用 `ArchivedCard` 滑动内核与父级 `handleRestore` / `setConfirmTarget` 确认链路，严禁直接调用底层删除 RPC 绕过二次确认；`swipeKey` 必须加挂 `archive-search:` 前缀实现互斥隔离；删除操作（含深滑贯穿）严格遵循二段确认安全网，严禁在确认前提前折叠合拢 DOM，取消确认后卡片必须原样保留且可继续操作，还原失败必须回滚位移与折叠；搜索结果与分类计数必须与实时 `archivedSessions` 存活成员严格对账，单项还原或删除后同帧移出并保持搜索词（`query`）稳定。
+> **移动端归档搜索卡片右滑还原与左滑删除同构及实时对账契约（强制）**：移动端归档管理页搜索（`SearchSheet` 处于 `archivedOnly` 模式）会话聚合卡片必须支持滑动快捷操作，并与主列表手势心智 100% 同构对齐（全量统一为「右滑还原 / 左滑删除」，消除反向镜像认知撕裂）；必须全量复用 `ArchivedCard` 滑动内核与父级 `handleRestore` / `setConfirmTarget` 二段确认链路，严禁自造孤立手势组件或直接调用底层删除 RPC 绕过二次确认；`swipeKey` 必须加挂 `archive-search:` 前缀实现展开态互斥隔离；删除操作（含深滑贯穿）严格遵循二段确认安全网，严禁在确认前提前折叠合拢 DOM，取消确认后卡片必须原样保留且可继续操作，还原失败必须回滚位移与折叠；搜索结果与分类计数必须与实时 `archivedSessions` 存活成员严格对账，单项还原或删除后同帧移出并保持搜索词（`query`）稳定。
 
 ---
 
 ## 自动化测试与全量回归保障
 
 1. **新增专属手势交互测试套件（`mobile/src/pages/ArchivePage.searchSwipe.test.tsx`）**：
-   - `left deep swipe restores; failed restore leaves search card visible and reusable`：断言在搜索结果中向左深滑（`dx = -170px`）触发还原操作，调用 `restoreArchivedSession`；当还原返回 `false` 时卡片保持 `open` 展开态且原位保留，可再次发起滑动还原；
-   - `right deep swipe requires confirmation, cancel retains card and confirmation calls delete`：断言在搜索结果中向右深滑（`dx = 170px`）不直接删除，而是唤起「永久删除该归档会话」二次确认弹窗；点击取消后卡片原样可用，再次右滑并点击删除确认按钮后精准调用 `deleteArchivedSession`；
+   - `right deep swipe restores; failed restore leaves search card visible and reusable`：断言在搜索结果中向右深滑（`dx = 170px`）触发还原操作，调用 `restoreArchivedSession`；当还原返回 `false` 时卡片保持 `open` 展开态且原位保留，可再次发起滑动还原；
+   - `left deep swipe requires confirmation, cancel retains card and confirmation calls delete`：断言在搜索结果中向左深滑（`dx = -170px`）不直接删除，而是唤起「永久删除该归档会话」二次确认弹窗；点击取消后卡片原样可用，再次左滑并点击删除确认按钮后精准调用 `deleteArchivedSession`；
    - `archive membership removes stale hits and rollback restores them without clearing query`：断言归档状态变更后，搜索结果项同帧动态对账移出，无结果时展现空态，输入框 `query` 稳定保真，store 回滚时卡片无损重现。
 2. **全量回归验证**：
    - 运行 `npx vitest run src/pages/ArchivePage.test.tsx src/components/SearchSheet.test.tsx src/pages/ArchivePage.searchSwipe.test.tsx`：3 个测试文件共 21 项单元测试全量绿灯通过；

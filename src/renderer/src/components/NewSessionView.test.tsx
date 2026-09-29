@@ -224,3 +224,63 @@ describe('NewSessionView Worktree 常驻开关与一步直达', () => {
     expect(container.textContent).toContain('不绑定目录，当普通 AI 聊天用');
   });
 });
+
+describe('NewSessionView dsh 宿主不可用的可见性', () => {
+  /** 让 dsh 可选并选中它（引擎 tab 的文本即 ENGINE_LABELS.dsh）。 */
+  async function selectDsh(container: HTMLDivElement): Promise<void> {
+    // 引擎按钮内有「隐形加粗占位」span（aria-hidden），故 textContent 是双份标签
+    // → 用包含匹配而非全等。
+    const tab = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('DeepSeek Harness'),
+    ) as HTMLButtonElement | undefined;
+    expect(tab).toBeTruthy();
+    await act(async () => {
+      tab?.click();
+    });
+  }
+
+  beforeEach(() => {
+    useChatStore.setState({
+      settings: {
+        workspaces: [],
+        engineOrder: ['codex', 'dsh'],
+        language: 'zh',
+      } as unknown as AppSettings,
+      engineAvailability: { codex: true, dsh: true } as Record<EngineId, boolean>,
+    });
+  });
+
+  it('宿主不可用时显示 warn 提示（此前静默 —— 用户只看到控件消失）', async () => {
+    // 新建页选中 dsh 会触发 loadDshCatalog → 覆盖 setState 塞的目录。
+    // 故必须让 IPC 真的失败，才能复现「宿主不可用」这条路径。
+    (window as unknown as { cyberslots: { dshCatalogGet: unknown } }).cyberslots.dshCatalogGet = vi
+      .fn()
+      .mockRejectedValue(new Error('dsh web 提前退出'));
+    const { container } = await mount();
+    await selectDsh(container);
+    // 让 effect 里的 promise 链跑完
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // ① 提示条必须出现，且带上原因
+    expect(container.textContent).toContain('dsh 宿主不可用');
+    expect(container.textContent).toContain('dsh web 提前退出');
+    // ② 静态兜底胶囊仍在（catch 路径补的 —— 不能因 error 就整段不渲染）
+    expect(container.textContent).toContain('Standard');
+  });
+
+  it('宿主正常时不显示提示条（不虚报）', async () => {
+    (window as unknown as { cyberslots: { dshCatalogGet: unknown } }).cyberslots.dshCatalogGet = vi.fn().mockResolvedValue({
+      models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
+      presets: [{ id: 'standard', isDefault: true }],
+    });
+    const { container } = await mount();
+    await selectDsh(container);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(container.textContent).not.toContain('dsh 宿主不可用');
+  });
+});

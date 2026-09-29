@@ -142,8 +142,8 @@ iframe 首屏子资源的请求恰好落在两次 attach 之间 → 请求事件
 |---|---|
 | 探针（机制层，before → after） | `order` 6/6 丢 → `warmup` 6/6 命中；`worker` 4/5 → **5/5**；`iframe` 2/4 → 响应全在（`partial` 兜底） |
 | 探针（历史栈副作用） | `["about:blank", target]` → 摘除后 `[target]`（`removeEntryAtIndex=true`） |
-| 单测 | `netBuffer.test.ts` 11 例（条目/正文双约束、流式追加与异步回填两条记账守卫）、`webDebugNetFilter.test.ts` 12 例（含预检判定与 type 列）、`WebDebugDrawer.test.tsx` 28 例（含 type 列 / 预检开关 / 导航分隔 / 正文丢弃 / 1001 条顶掉最旧 / partial 三行清单） |
-| 门禁 | `npm run typecheck`（node + web，含 hooks-guard 581 文件 / check-reuse 1048 文件 / ui-guard）零错误 |
+| 单测 | `netBuffer.test.ts` 11 例（条目/正文双约束、流式追加与异步回填两条记账守卫）、`webDebugNetFilter.test.ts` 12 例（含预检判定与 type 列）、`WebDebugDrawer.test.tsx` 31 例（本对话新增 7 例：type 列 / 预检开关 / 导航分隔 / 正文丢弃 / 1001 条顶掉最旧 / partial 三行清单 / 封顶提升；其余为其他对话在同期对该文件的用例） |
+| 门禁 | `npm run typecheck`（node + web，含 `hooks-guard` / `check-reuse` / `ui-guard`）零错误（守卫文件数随并发会话增长，故不冻死具体数字） |
 
 **探针的边界（务必知悉）**：它是独立 harness，复刻的是**机制**（CDP 域何时 enable、子 target 怎么挂），
 不是直接驱动产品代码 —— 产品侧的接线由单测 + 对抗评审覆盖；探针跑出的修复前/后数字用于证明"哪种时序能捕获、哪种不能"。

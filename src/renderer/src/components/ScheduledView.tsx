@@ -8,14 +8,9 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { CalendarClock, Check, File, FolderOpen, ListChecks, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
+import { CalendarClock, CalendarOff, Check, File, FolderOpen, ListChecks, MessageSquare, Paperclip, Pencil, Play, Plus, X } from 'lucide-react';
 
 import type { CronTask, EngineId, WorkspaceInfo } from '@shared/types';
-import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS } from '@shared/types';
-// `{ recent: N }` 的 N 上界真源（契约 24：不抄 200 副本）。常量定义在主进程的
-// 归一化模块里（`normalizeCronHandover` 与它同文件），该模块只依赖一个 type import
-// —— 无 node/electron 依赖，渲染层直接引用不会把主进程代码拖进产物。
-import { CRON_HANDOVER_MAX_RECENT } from '@shared/types';
 import { effortLabel, timeAgo } from '@shared/format';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
 import { rlog } from '../log/logger';
@@ -29,7 +24,7 @@ import { IMAGE_RE, ImageThumb, Lightbox, draftLightboxSlots } from './attachment
 import { Tip } from './Tip';
 import { SlideTabs } from './SlideTabs';
 import { CronBuilder } from './cron/CronBuilder';
-import { describeCrons, describeOnce } from '@shared/cronFmt';
+import { cronTaskHasNoSchedule, describeCrons, describeOnce } from '@shared/cronFmt';
 import { defaultOnceAt, OncePicker } from './cron/OncePicker';
 import { SessionPickerModal } from './cron/SessionPickerModal';
 import { RunDetailModal } from './cron/RunDetailModal';
@@ -70,8 +65,8 @@ export default function ScheduledView(): JSX.Element | null {
   const runCronNow = useChatStore((s) => s.runCronNow);
   const [editing, setEditing] = useState<CronTask | null>(null);
   const [error, setError] = useState('');
-  /* 列表未到达前 cronTasks 是初始 []，与真正的空态不可分 — 用本地标志区分三态 */
-  const [loaded, setLoaded] = useState(false);
+  /* 列表未到达前 cronTasks 是初始 []，与真正的空态不可分 — 若 store 已有缓存任务，保持 true 并在后台静默刷新，防止每次打开弹窗闪烁 */
+  const [loaded, setLoaded] = useState(() => useChatStore.getState().cronTasks.length > 0);
   const [saving, setSaving] = useState(false);
   /* 执行中编辑的目标对账提示（保存后短暂横幅：追加/移除已同步到进行中的运行） */
   const [reconcileHint, setReconcileHint] = useState<string | null>(null);
@@ -123,9 +118,31 @@ export default function ScheduledView(): JSX.Element | null {
       setEditing(null);
     }
     setError('');
-    setLoaded(false);
+    // 仅在内存完全无任务缓存时切 loading 骨架，已有数据时保持列表可见并在后台静默对账
+    if (st.cronTasks.length === 0) {
+      setLoaded(false);
+    }
     void st.loadCron().finally(() => setLoaded(true));
   }, [open]);
+
+  // 锁存打开期间的会话过滤与作用域：在关闭及离场动画期间（open=false 但动画尚在播放）
+  // 保持锁定，即使 close() 立即清空了 store 中的 cronListSessionId，正在离场的弹窗
+  // 内部依然稳定呈现当前会话视图，彻底根除卡片高度在中线上暴涨撕裂后消失的异常。
+  const activeListSessionIdRef = useRef<string | null>(null);
+  if (open) {
+    activeListSessionIdRef.current = listSessionId;
+  }
+  const effectiveListSessionId = open ? listSessionId : activeListSessionIdRef.current;
+
+  const close = (): void => {
+    useChatStore.setState({
+      cronOpen: false,
+      cronAttachSessionId: null,
+      cronListSessionId: null,
+      cronEditTask: null,
+      cronPrefill: null,
+    });
+  };
 
   // Esc：编辑既有任务时退回列表（保草稿）；新建（无 id）或列表态直接关闭面板。
   useEscClose(open, () => {
@@ -133,17 +150,14 @@ export default function ScheduledView(): JSX.Element | null {
       setEditing(null);
       setError('');
     } else {
-      useChatStore.setState({ cronOpen: false, cronAttachSessionId: null, cronListSessionId: null, cronEditTask: null, cronPrefill: null });
+      close();
     }
   });
   const { mounted, stage } = useOverlayTransition(open, MOTION_MODAL);
 
   if (!mounted) return null;
-
-  const close = (): void => useChatStore.setState({ cronOpen: false, cronAttachSessionId: null, cronListSessionId: null, cronEditTask: null, cronPrefill: null });
-
   // 「查看本会话定时任务」：列表只显示绑定到该会话的任务（无任务也弹窗，空态告知）。
-  const listSession = listSessionId ? sessions.find((m) => m.id === listSessionId) ?? null : null;
+  const listSession = effectiveListSessionId ? sessions.find((m) => m.id === effectiveListSessionId) ?? null : null;
   const archivedListSession = !!listSession?.archived;
   const visibleTasks = listSession ? tasks.filter((x) => taskTargetIds(x).includes(listSession.id)) : tasks;
   const startNew = listSession
@@ -348,8 +362,9 @@ function TaskRow({
   const hasMeta = !!(task.modelId || task.effort || task.workspaceId || task.attachments?.length);
   const effectiveCrons = task.crons?.length ? task.crons : [task.cron];
   const isOnce = task.onceAt != null;
-  // 无 crons 且无 onceAt = 纯手动任务（只经「立即运行」触发）。
-  const isManual = !isOnce && !effectiveCrons.some((c) => c.trim());
+  // 无 crons 且无 onceAt = 纯手动任务（只经「立即运行」触发）：主进程 tick 对它
+  // 永不命中，故启停开关对它无任何作用，改以静态「手动」标记代替（判据双端同源）。
+  const noSchedule = cronTaskHasNoSchedule(task);
   // 该任务的运行记录（新 → 旧）：进行中 run 驱动行内进度，最新 run 驱动摘要行。
   const runs = useMemo(() => cronRuns.filter((r) => r.taskId === task.id).sort((a, b) => b.firedAt - a.firedAt), [cronRuns, task.id]);
   const runningRun = runs.find((r) => r.status === 'running');
@@ -362,17 +377,28 @@ function TaskRow({
     : null;
 
   return (
-    <div className={`rounded-xl border border-line px-4 py-3 ${task.enabled ? 'bg-bg' : 'bg-bg-panel opacity-70'}`}>
+    <div className={`rounded-xl border border-line px-4 py-3 ${task.enabled || noSchedule ? 'bg-bg' : 'bg-bg-panel opacity-70'}`}>
       <div className="flex items-center gap-2">
-        <Tip content={archivedBound ? t('cronArchivedPaused') : task.enabled ? t('cronToggleOff') : isOnce && task.onceAt! < Date.now() ? t('cronOnceRefire') : t('cronToggleOn')}>
-          <button
-            onClick={onToggle}
-            disabled={archivedBound}
-            className={`h-4 w-7 rounded-full transition ${task.enabled ? 'bg-accent' : 'bg-bg-active'} ${archivedBound ? 'cursor-not-allowed opacity-50' : ''}`}
-          >
-            <span className={`block h-3 w-3 rounded-full bg-white transition ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
-          </button>
-        </Tip>
+        {noSchedule ? (
+          /* 纯手动任务：没有触发计划，启停开关没有任何作用 —— 不摆一个点了也不改变
+             行为的开关，改以静态「手动」标记直说它只经「立即运行」触发。 */
+          <Tip content={archivedBound ? t('cronArchivedPaused') : t('cronNoScheduleHint')}>
+            <span className="flex h-4 w-7 shrink-0 cursor-help items-center justify-center rounded-full bg-bg-active text-ink-faint">
+              <CalendarOff size={11} />
+            </span>
+          </Tip>
+        ) : (
+          <Tip content={archivedBound ? t('cronArchivedPaused') : task.enabled ? t('cronToggleOff') : isOnce && task.onceAt! < Date.now() ? t('cronOnceRefire') : t('cronToggleOn')}>
+            <button
+              onClick={onToggle}
+              disabled={archivedBound}
+              aria-label={task.enabled ? t('cronToggleOff') : t('cronToggleOn')}
+              className={`h-4 w-7 rounded-full transition-colors ${task.enabled ? 'bg-accent' : 'bg-bg-active'} ${archivedBound ? 'cursor-not-allowed opacity-50' : ''}`}
+            >
+              <span className={`block h-3 w-3 rounded-full bg-white transition-transform duration-150 ${task.enabled ? 'translate-x-3.5' : 'translate-x-0.5'}`} />
+            </button>
+          </Tip>
+        )}
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium">{task.name}</span>
         {targets.length === 1 && !scoped && (
           <Tip content={t('cronBoundToChat')}>
@@ -396,9 +422,9 @@ function TaskRow({
             </button>
           </Tip>
         )}
-        <Tip content={isOnce ? `${new Date(task.onceAt!).toLocaleString()} · ${t('cronKindOnce')}` : isManual ? `${t('cronKindManual')} · ${t('cronManualHint')}` : `${effectiveCrons.join(' | ')} · ${t('cronFieldSchedule')}`}>
+        <Tip content={isOnce ? `${new Date(task.onceAt!).toLocaleString()} · ${t('cronKindOnce')}` : noSchedule ? `${t('cronKindManual')} · ${t('cronManualHint')}` : `${effectiveCrons.join(' | ')} · ${t('cronFieldSchedule')}`}>
           <span className="shrink-0 max-w-72 truncate rounded-md bg-bg-active px-1.5 py-0.5 text-[11px] text-ink-soft">
-            {isOnce ? describeOnce(task.onceAt!, lang) : isManual ? t('cronKindManual') : describeCrons(effectiveCrons, lang)}
+            {isOnce ? describeOnce(task.onceAt!, lang) : noSchedule ? t('cronKindManual') : describeCrons(effectiveCrons, lang)}
           </span>
         </Tip>
         {/* 多目标运行进度：终态条目/总目标（点击开运行详情）+ 温和取消（不杀在途回合，只停后续派发） */}
@@ -563,42 +589,17 @@ function TaskForm({
   // 引擎方式：跟随各对话 / 统一切换到（switchEngine）。本地模式态与字段解耦 ——
   // 选「统一切换到」但还没点引擎时也是合法的中间态（保存校验拦截）。
   const [engineMode, setEngineMode] = useState<'follow' | 'switch'>(() => (task.switchEngine ? 'switch' : 'follow'));
-  // 交接策略（仅「统一切换到」有意义）：由 task.handover 反推三档 —— 缺省/字面
-  // 'auto' 都归「自动」档；{ recent: N } 归「仅带最近 N 轮」。本地不做独立状态，
+  // 交接策略（仅「统一切换到」有意义）：由 task.handover 反推两档 —— 'full-or-fail'
+  // 归「失败」档，其余（含历史 {recent:N} 脏值）都归「自动」档。两档语义：
+  // auto（装得下全量 / 装不下 keep-prose 正文全留）| fail（装不下即失败）。
   // 直接读写 task.handover（提交时按是否切换引擎统一收敛），避免双真源漂移。
-  const handoverMode: 'auto' | 'fail' | 'recent' =
-    task.handover === 'full-or-fail' ? 'fail' : task.handover && typeof task.handover === 'object' ? 'recent' : 'auto';
-  // recent 档的 N：沿用既有配置（可能是更早版本写入的值），否则取契约缺省 6。
-  const recentTurns =
-    typeof task.handover === 'object' && (task.handover?.recent ?? 0) > 0 ? task.handover.recent : DEFAULT_ENGINE_SWITCH_RECENT_TURNS;
-  // N 的就地编辑：草稿态（同下方 cronParallelConcurrency 的 idiom）——输入过程中
-  // 允许空串/中间态，落定时（blur / Enter）才夹取 1..CRON_HANDOVER_MAX_RECENT 并写回。
-  const [recentDraft, setRecentDraft] = useState(String(recentTurns));
-  useEffect(() => setRecentDraft(String(recentTurns)), [recentTurns]);
-  /** 夹取到合法域（主进程 normalizeCronHandover 还会再夹一次，这里是体验层——
-   *  用户不该保存出一个自己都看不懂的 N）。空串/非数回落 fallback。 */
-  const clampTurns = (raw: string, fallback: number): number => {
-    const n = Math.round(Number(raw.trim()));
-    return raw.trim() !== '' && Number.isFinite(n) ? Math.max(1, Math.min(CRON_HANDOVER_MAX_RECENT, n)) : fallback;
-  };
-  /** 界面上当前可见的 N（草稿优先）——提交载荷取它，保证「看到几轮就存几轮」。 */
-  const draftTurns = (): number => clampTurns(recentDraft, recentTurns);
-  const commitRecent = (): void => {
-    const next = clampTurns(recentDraft, DEFAULT_ENGINE_SWITCH_RECENT_TURNS);
-    setRecentDraft(String(next));
-    if (next !== recentTurns) onChange({ ...task, handover: { recent: next } });
-  };
+  // 2026-09-27：原第三档「始终只带最近 N 轮」已按用户口径删除（整轮丢弃正文）。
+  const handoverMode: 'auto' | 'fail' = task.handover === 'full-or-fail' ? 'fail' : 'auto';
   // 自动档写 undefined（= 契约缺省，payload 不落冗余字段）；失败档写字面量。
   const setHandover = (m: string): void =>
-    onChange({
-      ...task,
-      handover: m === 'fail' ? 'full-or-fail' : m === 'recent' ? { recent: draftTurns() } : undefined,
-    });
-  /** 提交用的交接档：以**界面上当前可见的档位与轮数**为准（含未落定的草稿）。
-   *  点保存本身会先 blur，但「保存到几轮」不该取决于 blur 与 click 的先后 ——
-   *  否则用户看到的 12 有可能被存成 6。 */
-  const submitHandover = (): CronTask['handover'] =>
-    handoverMode === 'fail' ? 'full-or-fail' : handoverMode === 'recent' ? { recent: draftTurns() } : undefined;
+    onChange({ ...task, handover: m === 'fail' ? 'full-or-fail' : undefined });
+  /** 提交用的交接档（与 setHandover 同源）。 */
+  const submitHandover = (): CronTask['handover'] => (handoverMode === 'fail' ? 'full-or-fail' : undefined);
   const anyTargetArchived = targets.some((id) => sessions.find((m) => m.id === id)?.archived);
 
   // 任务类型：重复（cron 计划）/ 一次性（到点跑一回）/ 手动（仅「立即运行」
@@ -892,7 +893,7 @@ function TaskForm({
                 />
                 <div className="text-[11px] leading-relaxed text-ink-faint">{t('cronSwitchEngineHint')}</div>
                 {/* 交接策略：仅在已选定目标引擎后露出（没选引擎时它没有对象）。
-                    三档沿用本文件既有胶囊分段范式；自动档就地给一句行为说明。 */}
+                    两档沿用本文件既有胶囊分段范式；自动档就地给一句行为说明。 */}
                 {task.switchEngine && (
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                     <span className="shrink-0 text-[12px] text-ink-faint">{t('cronHandoverLabel')}</span>
@@ -902,32 +903,14 @@ function TaskForm({
                       options={[
                         { id: 'auto', label: t('cronHandoverAuto') },
                         { id: 'fail', label: t('cronHandoverFail') },
-                        { id: 'recent', label: t('cronHandoverRecent', { n: recentTurns }) },
                       ]}
                       onChange={setHandover}
                     />
-                    {/* recent 档的 N 就地可编辑（此前恒为缺省 6 / 存值，用户改不了）。
-                        落定才写回：夹到 1..CRON_HANDOVER_MAX_RECENT（真源同上）。 */}
-                    {handoverMode === 'recent' && (
-                      <div className="flex items-center gap-2">
-                        <span className="shrink-0 text-[12px] text-ink-faint">{t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}</span>
-                        <input
-                          value={recentDraft}
-                          inputMode="numeric"
-                          aria-label={t('cronHandoverTurnsLabel', { max: CRON_HANDOVER_MAX_RECENT })}
-                          onChange={(e) => setRecentDraft(e.target.value)}
-                          onBlur={commitRecent}
-                          onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
-                          className="w-16 rounded-lg border border-line bg-bg-input px-2 py-1 font-mono text-[12px] text-ink outline-none focus:border-accent"
-                        />
-                      </div>
-                    )}
                   </div>
                 )}
                 {task.switchEngine && handoverMode === 'auto' && (
-                  /* {n} 由调用点渲染 —— 降级轮数缺失省常量，写死数字会在缺省值改动后撒谎 */
                   <div className="text-[11px] leading-relaxed text-ink-faint">
-                    {t('cronHandoverAutoHint', { n: DEFAULT_ENGINE_SWITCH_RECENT_TURNS })}
+                    {t('cronHandoverAutoHint')}
                   </div>
                 )}
                 {task.switchEngine && (

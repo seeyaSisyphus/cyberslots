@@ -34,6 +34,7 @@ const snap = {
     models: [
       { slug: 'deepseek/deepseek-chat', provider: 'deepseek', model: 'deepseek-chat', contextWindow: 128_000 },
     ],
+    presets: [],
   },
 };
 

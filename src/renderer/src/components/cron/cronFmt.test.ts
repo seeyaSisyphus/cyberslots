@@ -11,6 +11,7 @@ import { describe, expect, it, test } from 'vitest';
 import {
   cronFromState,
   cronsFromState,
+  cronTaskHasNoSchedule,
   describeCron,
   describeCrons,
   describeOnce,
@@ -174,5 +175,24 @@ describe('describeOnce — 一次性任务人话摘要', () => {
     expect(describeOnce(at(2026, 8, 14, 9, 5), 'en', now)).toBe('Once · tomorrow 09:05');
     expect(describeOnce(at(2026, 8, 16, 9, 0), 'en', now)).toBe('Once · Aug 16 (Sun) 09:00');
     expect(describeOnce(at(2027, 1, 2, 9, 0), 'en', now)).toBe('Once · Jan 2, 2027 09:00');
+  });
+});
+
+describe('cronTaskHasNoSchedule — 纯手动任务判据（启停开关对它无作用）', () => {
+  it('无 crons 无 onceAt → true（只经「立即运行」触发）', () => {
+    expect(cronTaskHasNoSchedule({ cron: '', crons: [], onceAt: undefined })).toBe(true);
+  });
+  it('crons 全为空白 → true（与主进程 filter(Boolean) 口径一致）', () => {
+    expect(cronTaskHasNoSchedule({ cron: '   ', crons: ['', '  '] })).toBe(true);
+  });
+  it('crons 缺省时回落单条 cron 字段（旧数据形态）', () => {
+    expect(cronTaskHasNoSchedule({ cron: '0 9 * * *' })).toBe(false);
+    expect(cronTaskHasNoSchedule({ cron: '' })).toBe(true);
+  });
+  it('有任一有效时间点 → false', () => {
+    expect(cronTaskHasNoSchedule({ cron: '', crons: ['', '30 14 * * *'] })).toBe(false);
+  });
+  it('有 onceAt → false（一次性任务有触发计划，开关有意义）', () => {
+    expect(cronTaskHasNoSchedule({ cron: '', crons: [], onceAt: 1789000000000 })).toBe(false);
   });
 });

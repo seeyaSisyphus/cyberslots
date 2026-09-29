@@ -16,7 +16,9 @@ import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
 import { agentMessageDetail, toolLabel } from '@shared/turnFold';
+import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
+import { parseEngineSwitchDivider } from '@shared/engineSwitch';
 import { CompactionCard } from './CompactionCard';
 import {
   Bot,
@@ -82,7 +84,7 @@ import MdPre, { MdInPreContext } from './MdCodeBlock';
 import { resolveEffectiveEffort } from '../effort';
 import { modelDisplayLabel } from './race/modelCatalogs';
 import { Tip } from './Tip';
-import { SubagentSection, SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
+import { SubagentSection, SubagentStats, SubagentTranscript, SubagentTranscriptModal } from './SubagentTranscript';
 import { effortLabel, fmtCostNative, fmtDurationShort, fmtElapsed as fmtDuration, fmtInt, fmtSeconds, fmtTokens } from '@shared/format';
 import { brandSpecFor, BrandLogoGlyph } from './fileBrandLogos';
 import { buildRows, foldRows, type Row } from '@shared/diffRows';
@@ -167,21 +169,44 @@ function MessageItem({
     case 'turn_end':
       return <TurnStats msg={msg} sessionId={sessionId} conclusionText={conclusionText ?? ''} turnCost={turnCost} />;
 
-    case 'system':
+    case 'system': {
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
-      if (msg.text.startsWith('⇄'))
+      if (msg.text.startsWith('⇄')) {
+        const switchView = parseEngineSwitchDivider(msg);
         return (
           <div className="flex items-center gap-3 py-1 text-[11px] text-ink-faint">
             <span className="h-px flex-1 bg-line" />
-            <span className="shrink-0">{msg.text}</span>
+            <div className="inline-flex items-center gap-1.5 shrink-0 max-w-full">
+              <span>{switchView.title}</span>
+              {switchView.detail && (
+                <Tip
+                  content={
+                    <div className="max-w-sm whitespace-pre-line text-xs leading-relaxed text-ink p-1">
+                      {switchView.detail}
+                    </div>
+                  }
+                >
+                  <span
+                    role="button"
+                    tabIndex={0}
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink cursor-pointer"
+                    aria-label="交接详情"
+                  >
+                    <Info size={12} />
+                  </span>
+                </Tip>
+              )}
+            </div>
             <span className="h-px flex-1 bg-line" />
           </div>
         );
+      }
       // 安静的左对齐小字提示行（goal 完成公告等），不加高亮框不居中。
       // 结构化公告（notice.type='bgDone'）：按**当前语言**重渲染 —— 落盘 text 是
       // 合成那一刻的定型文案，语言切换后它会过期（手机端更是独立 locale，见
       // @shared/bgNotice）。无 notice 的老记录回退 text。
       return <div className="whitespace-pre-wrap text-[11.5px] leading-5 text-ink-faint">{systemNoticeText(msg)}</div>;
+    }
 
     default:
       return null;
@@ -688,7 +713,7 @@ function AnnotationSelectionCard({ sel, hasBottomMargin = false, onOpen }: { sel
 /** 用户提问气泡 + hover 回退入口（Claude Code 的 Undo changes up to
  *  this point 同款）：确认弹窗列出将被一并撤销的文件变更；确认后
  *  还原文件、截断消息，并把提问回填输入框。另附 hover 复制提问按钮。 */
-function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'user' }>; sessionId: string }): JSX.Element {
+export function UserBubble({ msg, sessionId, readOnly }: { msg: Extract<UnifiedMessage, { kind: 'user' }>; sessionId: string; readOnly?: boolean }): JSX.Element {
   const t = useT();
   const status = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.status);
   const archived = useChatStore((s) => !!s.sessions.find((m) => m.id === sessionId)?.archived);
@@ -732,9 +757,10 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
   const busy = status === 'running' || status === 'awaiting' || sending;
   // steer 注入前主进程已拍快照（changeTracker markPrompt），可完整回退；
   // Goal 提交没有快照与回合边界，仍不提供回退。已归档会话为只读，不提供回退。
-  const canUndo = !archived && !busy && !undoing && !msg.sentAsGoal && !isRaceRole;
+  const canUndo = !readOnly && !archived && !busy && !undoing && !msg.sentAsGoal && !isRaceRole;
 
   const openUndo = (): void => {
+    if (readOnly) return;
     if (archived) return;
     setPreview(undefined);
     setUndoOpen(true);
@@ -763,6 +789,9 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       void copyRich({ text: msg.text });
     });
   };
+  // readOnly（子代理任务书合成气泡 `st-prompt`）：不走 copyQuestion —— 合成消息无附件，
+  // 也不必构建富文本 / 选区 HTML，纯文本写入即可（仍共用同一个 useCopyFeedback 反馈）。
+  const onCopyClick = readOnly ? (): void => void copyRich({ text: msg.text }) : copyQuestion;
   // 提问气泡内各卡片及附件与后方内容的间距判定，保证末位卡片上下边缘距气泡边缘 padding 严格对称。
   const annSelections = (msg.selections ?? []).filter(isAnnotationSelection);
   const hasFollowingContent = !!msg.webDebugCard || (!msg.webDebugCard && !!msg.text.trim());
@@ -833,7 +862,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
       <div className="mt-0.5 flex items-center gap-0.5 opacity-0 transition group-hover/user:opacity-100">
         <Tip content={isCopied() ? t('copied') : t('copyQuestion')}>
         <button
-          onClick={copyQuestion}
+          onClick={onCopyClick}
           className="rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
         >
           {isCopied() ? <Check size={12} className="text-ok" /> : <Copy size={12} />}
@@ -850,7 +879,7 @@ function UserBubble({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: '
           </Tip>
         )}
       </div>
-      {undoOpen && (
+      {undoOpen && !readOnly && (
         <UndoConfirmDialog
           preview={preview}
           onConfirm={() => useChatStore.getState().undoToMessage(sessionId, msg.id)}
@@ -1646,6 +1675,10 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 本身，用带标签的「任务」段承载并排在最前。
   const briefInBubble = !!c?.taskPrompt;
   const briefOnly = !!summary && !c?.receipt && (briefInBubble ? summary === c.taskPrompt : active);
+  // 摘要已被上方转录正文覆盖 → 卡尾不再重复渲染（双端同源判据，见 @shared/subagentTranscript）。
+  // `!receipt`：派发回执卡不回退本判据 —— 回执文案是引擎/应用侧生成的派发 ack，
+  // 不是结论，被抑制会让用户看不到「已派发」。
+  const summaryRedundant = !c?.receipt && isSummaryRedundantByTranscript(summary, transcript);
   const sub = c?.subagent;
   // 后台任务等待卡：引擎「等后台任务」调用因带 progress 行而套用本卡外观
   // （见 isTaskTool 的 `|| progress` 支路），但它不是子代理 —— 卡头换沙漏且
@@ -1669,7 +1702,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
   // 引擎没给用量（codex 走汇总池、omp 无子代理用量通道…）：终态卡展开区如实说明，不留空白
   // 让人误以为界面丢了数据；派发回执卡不挂（它的用量本就不会有，回执标已正名）。
   const statsMissing = !!sub && !c?.receipt && !active && !stats;
-  const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPromptMissing
+  const hasDetail = !!(tail?.length || events.length || summary || stats || transcript.length || c?.taskPrompt || c?.taskPromptMissing
     || c?.bgTracking === 'detached' || c?.bgFallbackSettled || statsMissing);
   return (
     <div className={`overflow-hidden rounded-lg border transition ${active ? 'border-accent/35' : 'border-line'}`}>
@@ -1763,7 +1796,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
               data-badge-kind={execBadge}
               className={`shrink-0 rounded px-1 font-mono text-[10px] transition ${
                 execBadge === 'bg-running'
-                  ? 'bg-accent/10 text-accent ring-1 ring-accent/25'
+                  ? 'bg-accent/10 text-accent ring-1 ring-inset ring-accent/25'
                   : 'bg-bg-hover text-ink-soft'
               }`}
             >
@@ -1783,7 +1816,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             <ChevronRight size={12} className="shrink-0 self-center text-ink-faint" />
           ))}
         {/* ⤢ 放大：与「展开」解耦（展开是就地内嵌，放大进全屏只读模态）。 */}
-        {transcript.length > 0 && (
+        {(transcript.length > 0 || !!c?.taskPrompt) && (
           <Tip content={t('subagentExpand')}>
             <span
               role="button"
@@ -1842,14 +1875,16 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           </div>
         )}
         {/* 子代理自己的对话流：与主对话同一条渲染管线（思考/工具组/工具卡/正文）。
-            有转录时以它为主视图 —— 旧的 events 摘要行随之让位（同一份数据的高保真版）。 */}
-        {transcript.length > 0 ? (
+            有转录时以它为主视图 —— 旧的 events 摘要行随之让位（同一份数据的高保真版）。
+            与下方旧卡分支**互斥**（那里是 `transcript.length === 0`）：只有 stats 而无
+            转录的卡走下方旧面板，此处不含 `stats`，否则同一份用量会渲染两遍。 */}
+        {(transcript.length > 0 || !!c?.taskPrompt) ? (
           <>
-            <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} sessionId={sessionId} />
+            <SubagentTranscript entries={transcript} closed={!active} taskPrompt={c?.taskPrompt} taskPromptTruncated={c?.taskPromptTruncated} stats={stats} sessionId={sessionId} />
             {/* 收卡摘要（子代理的结论，不属于过程流）：与旧版一致，仅展开时可见 ——
                 折叠态保持「只有标题行 + 进度行」的原样。任务书同文本的卡已在流首
                 渲染为「任务」段（briefOnly），此处不再重复。 */}
-            {summary && !briefOnly && (
+            {summary && !briefOnly && !summaryRedundant && (
               /* 摘要段：走与「任务」段**同一个** SubagentSection（markdown + 左缘强调条 +
                 超阈值默认收起），不再就地手写第二份 —— 结果正文同样没有尺寸上限（数据层
                 已整体去截断，一条可到 MB 级），就地平铺会全量解析挂载。 */
@@ -1862,11 +1897,12 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           </>
         ) : (
           <div className="max-h-96 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+            {/* 性能指标（旧卡）：与有转录分支同款呈现、同款「用量」标签，排在面板首位
+                （AGENTS.md 契约 29）。与上方分支互斥（本支恒 `transcript.length === 0`），
+                故不会与 `SubagentTranscript` 内的那份重复渲染。 */}
             {stats && (
-              <div className="mb-2 flex flex-wrap items-center gap-2 border-b border-line pb-2 font-mono text-[10.5px] text-ink-faint">
-                {stats.totalTokens != null && <span>{fmtTokens(stats.totalTokens)} tok</span>}
-                {stats.totalDurationMs != null && <span>{fmtDurationShort(stats.totalDurationMs)}</span>}
-                {stats.totalToolUseCount != null && <span>{stats.totalToolUseCount} tools</span>}
+              <div className="mb-2 border-b border-line pb-2">
+                <SubagentStats stats={stats} />
               </div>
             )}
             {events.length > 0 && (
@@ -1885,11 +1921,12 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
             {tail?.length ? (
               <pre className="whitespace-pre-wrap font-mono text-[11.5px] leading-5 text-ink-faint">{tail.join('\n')}</pre>
             ) : null}
-            {summary && !briefOnly && (
+            {summary && !briefOnly && !summaryRedundant && (
               /* 摘要段：与「有转录」分支**同一件**（`SubagentSection` 的 `bare` 档 —— 本分支
                  外面已有面板容器，跳过它的 chrome 以免双层 padding/border）。此前这里是就地
                  手写的第二份 markdown 块：结果正文没有尺寸上限（数据层已整体去截断），平铺即
-                 全量解析挂载（对抗复核点名的漏网）。`bare` 档同样带「超阈值默认收起」。 */
+                 全量解析挂载（对抗复核点名的漏网）。`bare` 档同样带「超阈值默认收起」。
+                 本分支 `transcript.length === 0` → `summaryRedundant` 恒 false，门控为安全冗余。 */
               <SubagentSection
                 bare
                 label={c?.receipt ? t('subagentReceipt') : active ? t('subagentBrief') : t('subagentResult')}
@@ -1901,7 +1938,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
         )}
       </Collapsible>
       <ToolImages images={c?.images} />
-      {transcript.length > 0 && (
+      {(transcript.length > 0 || !!c?.taskPrompt) && (
         <SubagentTranscriptModal
           open={zoom}
           title={msg.title || t('subagentTask')}
@@ -1910,6 +1947,7 @@ function TaskCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'to
           taskPrompt={c?.taskPrompt}
           taskPromptTruncated={c?.taskPromptTruncated}
           summary={summary}
+          receipt={c?.receipt}
           sessionId={sessionId}
           onClose={() => setZoom(false)}
         />

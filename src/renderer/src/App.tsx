@@ -167,6 +167,10 @@ export default function App(): JSX.Element {
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
       if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+      // 键盘 auto-repeat 一律丢弃：本处理器里的 Ctrl+F 是**取反**语义，长按会以 OS
+      // 重复率（~30/s）反复翻转，松手落点取决于重复次数的奇偶 —— 用户看到的就是
+      // 「我明明按了一下关掉，它自己又弹出来了」（2026-09-25 用户实测反馈）。
+      if (e.repeat) return;
       const el = e.target as HTMLElement | null;
       if (el?.closest?.('.xterm')) return;
       const key = e.key.toLowerCase();
@@ -190,7 +194,8 @@ export default function App(): JSX.Element {
         useChatStore.getState().openSettings();
       } else if (key === 'f') {
         e.preventDefault();
-        useChatStore.setState({ sidebarSearchOpen: !useChatStore.getState().sidebarSearchOpen });
+        const open = !useChatStore.getState().sidebarSearchOpen;
+        useChatStore.getState().setSearchPanelOpen(open, 'hotkey');
       }
     };
     window.addEventListener('keydown', onKey);
@@ -331,17 +336,17 @@ export default function App(): JSX.Element {
       <WorktreeMergePanel />
       <ArchivedView />
       <RaceSetup />
-      <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.setState({ sidebarSearchOpen: false })} />
+      <GlobalSearchDialog open={searchOpen} onClose={() => useChatStore.getState().setSearchPanelOpen(false, 'dialog')} />
       <AntigravityAccountDialog />
       <TrustDialog />
       {passwordAskPopped && <WebPasswordSaveDialog anchor="global" />}
       <WebPermissionDialog />
+      <ConfirmActionDialog />
       <WebSendConfirmDialog />
       <WebAcceptCompareDialog />
       <WebExternalAnnotateDialog />
       <ControlGlow />
       <NotificationBanner />
-      <ConfirmActionDialog />
       <SettingEffectToast />
       <WelcomeOverlay />
 

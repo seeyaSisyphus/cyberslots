@@ -19,10 +19,12 @@ import { useRaceStore } from '../../store/raceStore';
 import ArtifactZoom from './ArtifactZoom';
 import EliminateButton from './EliminateButton';
 import MdLink from '../MdLink';
+import { useRoleModelLabel } from './modelCatalogs';
 import { IconButton } from '../IconButton';
 
 export default function ArtifactsPreview({ race, fill = false }: { race: RaceGroup; fill?: boolean }): JSX.Element {
   const t = useT();
+  const modelLabel = useRoleModelLabel();
   const eliminateRacer = useRaceStore((s) => s.eliminateRacer);
   const art = race.artifacts ?? {};
   // 参赛选手（2–3 位，剔除者退场）动态排列；徽章统一品牌金、靠字母区分。
@@ -46,7 +48,7 @@ export default function ArtifactsPreview({ race, fill = false }: { race: RaceGro
             tone={r.tone}
             plan={r.plan}
             rebuttal={r.rebuttal}
-            engineLabel={`${race.roles[r.role]!.engine} · ${race.roles[r.role]!.modelId || t('raceDefaultModel')}`}
+            engineLabel={`${race.roles[r.role]!.engine} · ${modelLabel(race.roles[r.role]!.engine, race.roles[r.role]!.modelId) || t('raceDefaultModel')}`}
             onEliminate={
               canEliminate ? () => void eliminateRacer(r.role as RacerRole) : undefined
             }

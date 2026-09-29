@@ -131,10 +131,10 @@ export const MCP_TOOL_SUPPORT: Record<EngineId, McpToolSupport> = {
   dsh: 'unsupported',
 };
 
-/** 引擎是否支持 Plan 模式独立开关。dsh 只对接 minimal preset —— 该预设仅组合
- *  一个持久 shell（win32 = pwsh，POSIX = bash；0.1.3 起已无 str_replace_editor
- *  与 fs-local），不挂 plan-mode 插件 —— 因此 dsh 会话不提供、不落盘、也不接受
- *  Plan 切换；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
+/** 引擎是否支持 Plan 模式独立开关。dsh 恒 false —— 本程序**未接** dsh 的 plan 通道
+ *  （standard 的 plan-mode 插件走 `exit_plan_mode` 工具 + user-questions 审批，
+ *  与 `planMode` 这一独立开关不是同一机制）。故此表对 dsh 的 false 是**本程序侧
+ *  的未接入**，不是引擎能力缺失；主进程与渲染层共用此矩阵做创建/恢复/UI 闸口。 */
 export const PLAN_MODE_SUPPORT: Record<EngineId, boolean> = {
   codex: true,
   kimi: true,
@@ -245,6 +245,11 @@ export interface SessionMeta {
   permissionMode: PermissionMode;
   /** 计划模式独立开关 — 与 permissionMode 正交（进/出 plan 不再改权限档）。 */
   planMode: boolean;
+  /** dsh 会话的 agent preset（仅 dsh 消费）。创建时定，之后不可改 —— dsh 引擎侧
+   *  在会话跑过首个回合后即锁死（agent-preset/locked）。缺省 = 跟随
+   *  settings.engineDefaults.dsh.agentPreset，两者皆空则由 dsh 侧默认兜底。
+   *  由 session/create 响应回写为服务端实际解析值，保证 UI 显示 = 实跑值。 */
+  agentPreset?: string;
   status: SessionStatus;
   createdAt: number;
   /** 最近一次真实活动时刻（回合开跑/收尾/元数据变更只刷本会话自身；
@@ -293,6 +298,30 @@ export interface SessionMeta {
    */
   contextSeed?: string;
   /**
+   * 本会话**已知的**模型上下文窗口（token），随 usage.update / 切模型同步写入。
+   *
+   * 为什么必须落盘（2026-09-26 事故）：`SessionManager.lastUsageSnapshot` 是运行时内存
+   * Map，重启即空；而「丢上下文→重播」的种子预算 = 窗口的一半（`replaySeedBudget`），
+   * 窗口缺失就恒落 40k 地板 —— 实测 22 次降级里 16 次的种子字符精确贴着 40000。
+   * 落盘后重启首回合即有窗口，种子能按真实窗口给（1M 窗口 → 500k，而非 40k）。
+   */
+  contextWindow?: number;
+  /**
+   * 本会话的 `contextSeed` 是**切引擎交接种子**（用户在预检框里显式选定档位、并由分割线/
+   * 回执/cron 台账如实披露过口径）。
+   *
+   * 为什么需要这个持久化标记（2026-09-26 审核）：预投递闸门会按「当前预算」收窄超预算的
+   * 种子（防超窗发不出去），而闸门原本靠**内存里的交接回执**豁免交接种子 —— 回执不落盘，
+   * 于是「fork 后、首发 prompt 前重启」或「首发回合失败但种子被保留」两种情况下豁免失效，
+   * 闸门会把 100k 的交接种子砍到 40k 地板，而分割线/回执/台账照旧宣称「全量交接」。
+   * 该标记随种子一起写、在种子真正投递成功时清除（与回执同生命周期）。
+   */
+  /** true = 本会话的 `contextSeed` 是「按目标窗口算过预算」的交接/分支种子（切引擎
+   *  keep-prose 档、或 fork 的 fitted 种子）——预投递闸门据此**整支豁免**，不再按
+   *  「当前窗口的一半」重新收窄：那会把已经算好并（切引擎路上）披露过的量静默砍小。
+   *  回执只活在内存，故该标记必须落盘，否则「fork/切换后首发前重启」时豁免失效。 */
+  contextSeedIsHandover?: boolean;
+  /**
    * Sidechat 分支起始时从父会话继承的历史条数。上下文仍完整保留
    * （native engineSessionId 或 contextSeed），此计数仅供 SideChatPanel
    * 隐藏这段继承历史——分支面板只显示分支内新产生的问答，不重复渲染主对话。
@@ -319,6 +348,22 @@ export interface SessionMeta {
    * 分叉实例化（首个 result 回新 session_id）后由主进程清空。
    */
   forkPendingFromId?: string;
+  /**
+   * **协议级原生交接待注入**（跨引擎切换，只有 `inject` 没有 `encode` 的 codec）：
+   * 协议级 codec 把历史注入一个**已存在**的引擎侧会话，所以切引擎时拿不到
+   * `engineSessionId`（会话尚未建），只能先落这个标记：等 `startRuntimeInner`
+   * 让引擎建好会话（id 由适配器回填）之后、首条 prompt 派发之前，才把本会话历史
+   * 经 codec 注入进去。成功/失败都**立即清标记**（一次性待办），失败回落文本种子。
+   *
+   * 值 = 目标引擎 id（= `meta.engine`，冗余存一份是为了「引擎被换掉后标记自动作废」：
+   * 注入前会核对 `nativeHandoverPending === engine`，不一致即视为陈旧标记丢弃）。
+   *
+   * **持久化**：与 contextSeed 同理 —— 用户可能在注入发生前关掉应用，重启后标记
+   * 仍要生效（否则历史静默丢失）。**不进广播/远程投影**（见
+   * `SessionManager.projectMetasForBroadcast` 与 `remote/settingsProjection` 的注释）：
+   * 纯主进程内部状态，两端渲染层都不消费。
+   */
+  nativeHandoverPending?: EngineId;
   /** 能力快照（启动过一次后才有）；缺省时 UI 按引擎 id 兼容兑底。 */
   capabilities?: SessionCapabilities;
   /** Codex 会话实际/预测生效的 multi-agent 版本（v2/v1/off）。
@@ -430,9 +475,10 @@ export interface ToolCallContent {
   /** 引擎**未下发**任务书时的显式中性占位（只在收卡时仍为空才置位，与 taskPrompt 互斥）：
    *  卡面渲染「引擎未下发任务书」，避免空白被误读成界面丢了内容。 */
   taskPromptMissing?: boolean;
-  /** 任务书因超长被 `captureTaskPrompt` 截断（truncateMiddle 头 + … + 尾）。
-   *  显式布尔随任务书一起给出，消费端据此提示「已截断」，绝不靠正文里的
-   *  省略号反推。 */
+  /** 任务书**在来源处**就已被截断的如实标记（例如 codex 只下发 preview 的兜底路径）。
+   *  **本产品的数据层不再截断**（`captureTaskPrompt` 恒全文 —— 2026-09-23 用户要求
+   *  整体去截断），故该标记置位的唯一来源是「引擎给的本来就是残片」，不是我们切的。
+   *  消费端据此提示「已截断」，绝不靠正文里的省略号反推。 */
   taskPromptTruncated?: boolean;
   /** Claude Code Workflow / 动态工作流聚合视图。 */
   workflow?: WorkflowRunView;
@@ -749,6 +795,8 @@ export type UnifiedMessage =
        *  渲染方：有 notice 用 notice，没有才用 text。当前唯一形态：
        *  bgDone = 后台任务完成公告（names 为引擎给的任务名，最多 3 个）。 */
       notice?: { type: 'bgDone'; names: string[]; count: number };
+      /** 切换引擎等系统分割线的明细说明（点击或悬停 ⓘ 弹出查看）。 */
+      detail?: string;
     }
   | {
       kind: 'turn_end';
@@ -774,6 +822,22 @@ export type UnifiedMessage =
       /** 思考深度（回合发送时的生效档）快照 —— 回答信息 tooltip 用；旧消息
        *  无此字段，UI 回退重算会话当前生效档。 */
       effort?: string;
+      /** 本行 `usage` 已被**累计口径修复**改写（见
+       *  `main/engine/claude/cumulativeUsageRepair`）—— 只对「曾以进程累计快照
+       *  落盘」的 claude 行打标。修复后行值是**逐回合增量**，与其它增量行无法
+       *  从数值上区分，故必须显式标记：否则修复会被反复重放（把增量当累计再差
+       *  一次），且加载期重跑无法自证幂等。 */
+      usageRepaired?: true;
+      /** 修复前的**原始累计快照**（仅 `usageRepaired` 行有）：台账行（检查点/回退）
+       *  记的是同一条累计流的中途快照，差分基线要的就是这个值。见
+       *  `claude/cumulativeUsageRepair` 的 `diffLedgerRows`。 */
+      usageCumulative?: UsageInfo;
+      /** 本行 `usage.inputTokens` 已被**上行口径归一修复**改写（见
+       *  `main/engine/usageInputNormalization`）—— 只对「当年按引擎原始值透传
+       *  （input 不含缓存）」的 omp 旧行、以及「读侧累计修复写出 total 陈旧」的
+       *  claude 行打标。修复后行值与其它已归一的行无法从数值上区分，标记是幂等的
+       *  唯一自证；与 `usageRepaired` 相互独立（改的是不同维度，可同行并存）。 */
+      usageInputRepaired?: true;
       createdAt: number;
     };
 
@@ -891,8 +955,8 @@ export type ComputerUseMode = 'foreground' | 'background';
 
 /** 屏幕边缘发光指示范围（settings.controlGlow）：browser / computer use 工具执行
  *  期间程序窗口四周的品牌色脉冲光晕（渲染层 ControlGlow 覆盖层）。
- *  off = 完全关闭；browser = 仅浏览器控制时点亮；computer = 仅桌面控制时点亮；
- *  both = 两种控制源都点亮（默认，保持原有行为）。 */
+ *  off = 完全关闭；browser = 仅浏览器控制时点亮；computer = 仅桌面控制时点亮（默认）；
+ *  both = 两种控制源都点亮。 */
 export type ControlGlowScope = 'off' | 'browser' | 'computer' | 'both';
 
 /** 桌面萌宠显示模式（settings.pet）：
@@ -1039,6 +1103,20 @@ export interface FsGuardRule {
   ops: Array<'edit' | 'delete'>;
   /** deny = 直接拒绝；approve = 强制人工审批（无视自动审批模式）。 */
   effect: 'deny' | 'approve';
+}
+
+/**
+ * 影子 git 拒用原因：drive-root = cwd 是盘根；too-large = 工作树超阈值
+ * （或扫描超时保守拒）；repo-too-large = 影子仓库自身超上限。
+ *
+ * 放 `@shared` 是因为它同时是**展示面**的输入（双端行条文案由
+ * `@shared/shadowGitNotice` 从它派生），而不仅是主进程内部结构。
+ */
+export interface ShadowRefusal {
+  reason: 'drive-root' | 'too-large' | 'repo-too-large';
+  /** 判拒时观测到的规模（drive-root 无）。 */
+  files?: number;
+  bytes?: number;
 }
 
 /** 影子 git 容量闸门（防整盘/超大 cwd 把 userData 所在盘塞满）。 */
@@ -1209,6 +1287,10 @@ export interface SessionModelCost {
   input: number;
   output: number;
   cached: number;
+  /** true = 该模型未匹配到费率（有实际用量但算不出价）。渲染层据此显示
+   *  「—」而不是 `¥0` —— 后者会被读成「这个模型免费」，而事实是价目未知。
+   *  面板整体的 `costPartial` 是这些行的汇总提示。 */
+  unpriced?: boolean;
 }
 
 /** 单条回答（turn_end 统计行）的费用计算请求。渲染层把当前消息里的
@@ -1347,15 +1429,62 @@ export type GoalControlAction = 'pause' | 'resume' | 'clear';
 
 // ------------------------------------------------------------ 切引擎上下文交接
 
-/** 切引擎的上下文交接模式（唯一可选的「有损」档由用户在预检弹窗里显式选定）。
+/** 切引擎的上下文交接模式（**统一策略：能无损则无损，装不下则 keep-prose**）。
  *  - full：全量重放（缺省，信息无损 —— IR 全量文本化后注入目标引擎）；
- *  - recent：只带最近 N 轮（显式有损，用户选定；更早轮次不进种子）。 */
-export type EngineSwitchHandover = { mode: 'full' } | { mode: 'recent'; turns: number };
+ *  - keep-prose：**唯一的有损档**（装不下时用）。正文与每条工具调用的标题行全留、
+ *    子代理/任务卡结论**豁免切点永远保留**，只把**工具输出正文**按目标可用窗口从新往旧
+ *    回填（切点由 serializeHistoryFitted 自动算出；丢的是早期「那一步的原文」，命令行、
+ *    改了哪些文件、±行数都还在）。
+ *
+ *  2026-09-27 用户口径：各位置（切引擎 / 自动任务 / fork）策略一律如此；原先的
+ *  `{ mode:'recent'; turns }`（只带最近 N 轮）**已删除** —— 它会整轮丢弃正文，与本口径冲突。 */
+export type EngineSwitchHandover = { mode: 'full' } | { mode: 'keep-prose' };
+
+/** 交接口径的**值域**（单一真源）：`EngineSwitchHandover`、会话切换回执
+ *  （`EngineHandoverReceipt`）、cron 运行台账（`CronRunItem.handover`）与手机端协议
+ *  镜像四处共用。分开各写一份的后果是加档只加一半 —— 台账收到 'keep-prose' 却按
+ *  'full' 展示、手机端旧枚举把真档位当脏值丢掉，这类分叉在产物里只表现为「数字对不上」。
+ *  **历史值 `'recent'`**：旧持久化台账里可能仍有（`cron-runs.json`），展示侧须有「旧档」
+ *  兜底文案，不得让它落进 else 被报成 keep-prose。 */
+export type EngineSwitchHandoverMode = 'full' | 'keep-prose';
+
+/** 「正文全留、工具输出按预算回填」档的预检测算（EngineSwitchPlan.keepProseFit）。
+ *  **与实际生成的种子同源**：预检与 fork 都调 serializeHistoryFitted、同一个预算
+ *  （handoverSeedBudget(目标窗口)），所以框里显示的数字就是切完真正带过去的量 ——
+ *  两处各算一次正是「预检说装得下、实际发不出去」的成因。 */
+export interface EngineSwitchFit {
+  /** 该档种子字符数（≈ 上行 token 上界，同 1 token/字符口径）。 */
+  seedChars: number;
+  /** 保留完整输出 / 只剩标题行（+ 改动标记）的工具调用条数。只数实际渲染的轮次。 */
+  keptToolOutputs: number;
+  droppedToolOutputs: number;
+  /** 连正文都被整轮省略的轮数（这一档的定义是正文全留，故正常为 0；
+   *  仅在正文本身超预算时才 > 0）。 */
+  droppedTurns: number;
+  /** 其中**子代理/任务卡**的输出（豁免切点、永远保留）张数 —— keptToolOutputs 的子集。
+   *  单列是因为它是本档「信息密度最高的那部分一定在场」的凭据：用户据此判断这次
+   *  交接有没有把「另一条会话的结论」带过去。 */
+  keptSubagentOutputs: number;
+  /** 本会话历史含图片且会走视觉桥转写 —— 此时上面这组数字是**上界**，不是恒等值。
+   *
+   *  为什么会有差：预检**刻意不跑转写**（纯测量：零网络、零副作用、可在用户确认前
+   *  随意调用），而 fork 会把转写描述真写进种子，两者共用同一个预算 —— 多出来的
+   *  描述文本会把切点往前推，**实际保留的工具输出只会 ≤ keptToolOutputs**（回执、
+   *  分割线、公告报的是切完的真值，所以会出现「框里说 5 条、分割线说 3 条」）。
+   *  不含图片转写的会话（本字段 false）两条路径逐字符相同，数字恒等。
+   *  true 时**双端文案必须披露这一层**，否则框里那个数会被当成承诺。 */
+  historyImagesBridged: boolean;
+  /** 轮内尾部硬截断（正文自身超窗的极端情形）。 */
+  truncated: boolean;
+}
 
 /** 切引擎调用选项（桌面 IPC 与 cron 共用）。handover 缺省 = full。 */
 export interface EngineSwitchOptions {
   modelId?: string;
   effort?: string;
+  /** 目标为 dsh 时的 agent preset（如 'standard'/'minimal'）。缺省 → 目标引擎
+   *  配置默认（跨引擎）或源会话值（同引擎续聊）→ 再由 dsh 侧默认兜底。 */
+  agentPreset?: string;
   handover?: EngineSwitchHandover;
 }
 
@@ -1364,7 +1493,7 @@ export interface EngineSwitchOptions {
  *  保证「不替用户做有损选择」且拒绝永远发生在产生副作用之前。 */
 export interface EngineSwitchPlan {
   /** ok=全量装得下；tight=装得下但占新窗口偏高（切后提示建议压缩）；
-   *  over=全量装不下（缺省拒绝，需用户显式选 recent 档）；unknown=目标窗口未知。
+   *  over=全量装不下（缺省拒绝，需用户显式选 keep-prose 档）；unknown=目标窗口未知。
    *  判据是**可用窗口**（窗口扣除引擎自身开销预留，见 SEED_RESERVE_RATIO）——
    *  种子只是一条消息，同一窗口还要装系统提示、工具定义与模型输出。 */
   tier: 'ok' | 'tight' | 'over' | 'unknown';
@@ -1380,15 +1509,10 @@ export interface EngineSwitchPlan {
   targetModelId: string;
   /** estTokens / window（window 已知时）；供双端文案直接使用。 */
   ratio?: number;
+  /** over 档且目标窗口已知时的出路测算（keep-prose 档的真实取舍）。缺省 = 该档
+   *  不可用（窗口未知时无法定预算 —— 此时交互端只给「取消」并说明原因）。 */
+  keepProseFit?: EngineSwitchFit;
 }
-
-/** 「只带最近 N 轮」的缺省轮数：预检决策框的选项与 cron auto 档降级共用同一真源。 */
-export const DEFAULT_ENGINE_SWITCH_RECENT_TURNS = 6;
-
-/** cron 交接策略 `{ recent: N }` 的 N 上界：主进程落库归一化（`cronHandover.ts`）
- *  与双端表单（ScheduledView / CronSheet）共用同一真源 —— 放在 shared 是因为
- *  渲染层与移动端都要用它做输入夹取，不能让它们去 import 主进程模块。 */
-export const CRON_HANDOVER_MAX_RECENT = 200;
 
 
 // ------------------------------------------------------------ event model
@@ -1396,7 +1520,12 @@ export const CRON_HANDOVER_MAX_RECENT = 200;
 
 export type EngineEvent =
   | { type: 'session.status'; status: SessionStatus; detail?: string }
-  | { type: 'session.meta'; patch: Partial<SessionMeta> }
+  /** **瞬态**降级旗标（不进 SessionMeta 持久化、不落 sessions.json）：adapter 在
+   *  resume 目标缺失时换新会话 id，主进程据此知道「引擎侧上下文丢了、本地有历史就要
+   *  补种」（见 SessionManager 摘出该字段后调 seedHistoryFor）。刻意不复用
+   *  `engineSessionId` 变更来推断：fork 回填、opencode 重建 id 等也会改该字段，那些
+   *  情形**不该**补种（分支已带种子），混用会双份灌历史。 */
+  | { type: 'session.meta'; patch: Partial<SessionMeta> & { resumeDowngraded?: boolean } }
   | { type: 'turn.started'; turnId: number }
   /** Echo of a user prompt injected outside the renderer (remote direct send /
    *  cron runs / steer). messageId 与主进程 changeTracker 的 undo 快照共用
@@ -1440,6 +1569,11 @@ export type EngineEvent =
    *  会话显示为「执行中」（与发送在途 sending 同语义但来源在主进程；两个来源
    *  独立置位/清除，互不干扰）。 */
   | { type: 'session.dispatching'; active: boolean }
+  /** 影子 git 容量闸门判拒（工作区级能力状态：该 root 的改动回退底座失效）。
+   *  **不是对话事件** —— 渲染层折成输入框上方行条（与「N 个文件变更」同区），
+   *  绝不写进消息流；null 语义不在此表达（判拒只在探测命中时下发一次，
+   *  进程重启后由首次快照探测重新学习）。 */
+  | { type: 'session.shadowRefusal'; refusal: ShadowRefusal }
   /** 定时任务在绑定会话忙碌时插入排队队列（主进程 → 渲染层指令）——
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
@@ -1996,15 +2130,32 @@ export interface DshModelEntry {
   defaultEffort?: string;
 }
 
+/** DSH agent preset 下拉项（`agentPresets/list` 的呈现面）。 */
+export interface DshAgentPresetEntry {
+  /** preset id —— 即 `session/create` 的 `agentPreset` 可接受值。 */
+  id: string;
+  /** 引擎给的展示名；缺省/与 id 相同 → undefined（UI 回落 id）。 */
+  label?: string;
+  description?: string;
+  /** 引擎侧标记的默认项（本程序不据此选值：默认走 settings.engineDefaults）。 */
+  isDefault?: true;
+}
+
 /** DSH 模型目录拉取结果（dshCatalogGet IPC 返回体）。 */
 export interface DshCatalog {
   models: DshModelEntry[];
+  /** agent preset 清单（`agentPresets/list`）。与模型目录**各自降级**：preset
+   *  拉不到时为空数组 + `presetsDegraded` 说明，模型目录照常可用。 */
+  presets: DshAgentPresetEntry[];
+  /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
+  presetsDegraded?: string;
   /** 引擎侧默认路由（ModelCatalog.default）—— 会话无显式选择时的兜底盘。 */
   defaultSelection?: { provider: string; model: string; reasoningEffort?: string };
   error?: string;
 }
 
-/** DSH CLI 只读快照（静态探测，不进会话）。永不写入 DSH_HOME。 */
+/** DSH CLI 只读快照（静态探测，不进会话）。只读既有会话与凭据；仅为跨引擎交接
+ *  写入本会话自己的新会话文件（见 `src/main/engine/codec/dshCodec`）。 */
 export interface DshConfigSnapshot {
   installed: boolean;
   version?: string;
@@ -2457,7 +2608,7 @@ export interface AppSettings {
   /** Computer use 操作模式：foreground = 激活窗口 + 真实键鼠注入（现状默认）；
    *  background = 不移动鼠标、不抢占焦点，经 UIA 模式与窗口消息投递动作。新会话生效。 */
   computerUseMode: ComputerUseMode;
-  /** 屏幕边缘发光指示范围（默认 both = 保持原有行为）：browser / computer use
+  /** 屏幕边缘发光指示范围（默认 computer = 仅桌面控制时亮）：browser / computer use
    *  工具执行期间程序窗口四周的品牌色光晕，可按控制来源单独关闭。 */
   controlGlow: ControlGlowScope;
   /** 桌面萌宠显示模式（overlay 置顶覆盖 / desktop 仅桌面 / off 关闭）。 */
@@ -2594,6 +2745,9 @@ export interface EngineDefaults {
    *  codex 合并进 developer_instructions；kimi/opencode 无真注入面 → 降级
    *  首条用户消息拼接，恢复会话不重复）。 */
   systemPrompt?: string;
+  /** dsh agent preset（standard/minimal/ptc/cordis…）。空 = 跟随 dsh 引擎默认。
+   *  仅 dsh 消费；会话级可覆盖（SessionMeta.agentPreset）。 */
+  agentPreset?: string;
 }
 
 
@@ -2706,10 +2860,12 @@ export interface CronTask {
   /** 派发前把每个目标切到该引擎（lazy fork + 绑定自动迁移）；缺省 = 跟随各对话。 */
   switchEngine?: EngineId;
   /** 自动换引擎时的上下文交接策略（用户配置时选定，运行时不决策）：
-   *  auto（缺省）= 全量装得下则全量，装不下只带最近 6 轮并留账披露；
-   *  full-or-fail = 全量装不下即判本次 item 失败（完整性优先）；
-   *  recent:N = 始终只带最近 N 轮（显式有损）。 */
-  handover?: 'auto' | 'full-or-fail' | { recent: number };
+   *  auto（缺省）= 全量装得下则全量，装不下走「正文全留」（keep-prose，保住正文与
+   *  子代理结论，只裁早期工具输出的原文）并留账披露；
+   *  full-or-fail = 全量装不下即判本次 item 失败（完整性优先）。
+   *  **历史值 `{recent:N}`**（2026-09-27 删除）：旧任务文件里可能仍有，归一化时视为
+   *  auto（不报错、不留痕在类型上），由 `CronService.load()` 记日志。 */
+  handover?: 'auto' | 'full-or-fail';
   /** 串行时出错即停；缺省 = 跳过继续。 */
   stopOnError?: boolean;
   /**
@@ -2758,7 +2914,7 @@ export interface CronRunItem {
    *    数个数量级，改以 `toolCalls`/`images`/`imagesSkipped` 如实披露。
    *  cron 无人值守，台账是唯一披露面，故与分割线同口径落账。 */
   handover?: {
-    mode: 'full' | 'recent';
+    mode: EngineSwitchHandoverMode;
     turns: number;
     droppedTurns: number;
     estTokens?: number;
@@ -2768,6 +2924,14 @@ export interface CronRunItem {
     toolCalls?: number;
     images?: number;
     imagesSkipped?: number;
+    /** keep-prose 档的真实取舍（2026-09-27 补）：保留完整输出的工具调用条数 /
+     *  只剩标题行的条数 / 其中子代理与任务卡结论条数（豁免切点、永远保留）。
+     *  **为什么必须有**：该档 `droppedTurns` 正常为 0，没有这三个数，无人值守场景
+     *  裁掉上千条工具输出在台账上完全不可见 —— 那正是本仓库定义的「静默的有损交接」。
+     *  非 keep-prose 档或缺省（兜底账路径）时缺席。 */
+    keptToolOutputs?: number;
+    droppedToolOutputs?: number;
+    keptSubagentOutputs?: number;
   };
   startedAt?: number;
   endedAt?: number;

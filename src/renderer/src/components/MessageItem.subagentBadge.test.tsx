@@ -113,12 +113,23 @@ describe('桌面端任务卡模型徽标：来源诚实标记', () => {
   });
 });
 describe('桌面端任务卡执行态微标（运行中 / 已派发不跟踪 / 结束无标）', () => {
-  it('后台子代理运行中 → 金色「后台 · 运行中」微标', async () => {
+  it('后台子代理运行中 → 金色「后台」微标（词面不含「运行中」，运行态由星轨动效承载）', async () => {
     const host = await render(taskMsg(undefined, '扫描任务', undefined, { background: true }, { status: 'in_progress' }));
     const badge = host.querySelector('[data-badge="subagent-bg"]');
     expect(badge?.getAttribute('data-badge-kind')).toBe('bg-running');
     expect(badge?.textContent).toContain('后台');
+    // 反例自检：把词面改回 '后台 · 运行中' 即红 —— 运行态已由卡头星轨公转 + 底缘
+    // card-sweep 表达（badge 可见 ⟹ active && !wait ⟹ 动效必然在跑），文案不重复。
+    expect(badge?.textContent).not.toContain('运行中');
     expect(badge?.className).toContain('bg-accent/10');
+    // 描边必须画在盒内（`ring-inset`）：`ring-1` 是 box-shadow，绘制在 border-box 之外
+    // （每边 +1px），而同一行的角色/模型 chip 没有 ring —— 微标会比邻居大 2px
+    // （用户实拍「这个后台标签没必要比旁边标签大吧？」）。像素实测：去掉 ring-inset
+    // 绘制盒 17 device px vs 邻居 15；加上后三者同为 15。
+    // 反例自检：删掉 `ring-inset` 即红（实测见 scripts/subagent-badge-probe.cjs --revert-ring）。
+    expect(badge?.className).toContain('ring-inset');
+    // 与微标同时在场：星轨公转动效必须在运行期存在（「运行中」从词面移除的前提）。
+    expect(host.querySelector('.engine-orbit-ring')).toBeTruthy();
   });
 
   it('后台子代理结束后 → 清标不留痕（同一张卡不留灰标）', async () => {

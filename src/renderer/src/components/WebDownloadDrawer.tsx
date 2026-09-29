@@ -19,6 +19,7 @@ import { fmtBytes } from '@shared/format';
 import type { WebDownloadCmd, WebDownloadItem } from '@shared/webBrowser';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
+import { useDrawerMaxHeight } from '../hooks/useDrawerMaxHeight';
 import { Tip } from './Tip';
 import { IconButton } from './IconButton';
 
@@ -142,6 +143,10 @@ export default function WebDownloadDrawer({ sessionId, onClose }: { sessionId: s
   const setWebDownloads = useChatStore((s) => s.setWebDownloads);
   const [drawerHeight, setDrawerHeight] = useState(readDrawerHeight);
   const drag = useRef<{ startY: number; startH: number } | null>(null);
+  const rootRef = useRef<HTMLDivElement>(null);
+  /** 高度防溢出：可用高上界 = 面板高 − 固定兄弟行 − 网页区保底（同 WebDebugDrawer，见 hook 注释）。 */
+  const maxAvailH = useDrawerMaxHeight(rootRef);
+  const renderHeight = maxAvailH === null ? drawerHeight : Math.max(0, Math.min(drawerHeight, maxAvailH));
 
   // 打开即标记已读（清工具条徽标）→ 再拉权威快照：先 markRead 后取快照，
   // 快照里的 unread 才已是清零态（否则镜像与主进程不同步，下面的可见即已读会重复触发）。
@@ -176,14 +181,15 @@ export default function WebDownloadDrawer({ sessionId, onClose }: { sessionId: s
   const hasTerminal = items.some((d) => d.state !== 'progressing' && d.state !== 'paused');
 
   return (
-    <div className="relative flex shrink-0 flex-col border-t border-line" style={{ height: drawerHeight }}>
+    <div ref={rootRef} className="relative flex shrink-0 flex-col border-t border-line" style={{ height: renderHeight }}>
       {/* 顶部拖动条：调整抽屉高度（与调试抽屉同款交互 + 独立记忆键） */}
       <div
         className="absolute -top-1 left-0 right-0 z-20 h-2 cursor-ns-resize"
         onPointerDown={(e) => {
           e.preventDefault();
           (e.target as HTMLElement).setPointerCapture(e.pointerId);
-          drag.current = { startY: e.clientY, startH: drawerHeight };
+          // 以渲染高为基准（被可用高夹紧时 = 实际高度），避免手柄拖动整体偏一段。
+          drag.current = { startY: e.clientY, startH: renderHeight };
         }}
         onPointerMove={(e) => {
           const d = drag.current;

@@ -31,6 +31,8 @@
 | `src/main/engine/backgroundLedger.ts` | 后台任务账本（语义化动词 / key 幂等 / tombstone / pending TTL / **清零与登记必发快照**；唯一例外是 pending 的中间档递减，归 0 时必发 `reset`） | claude / codex / KAP / opencode（**omp 按设计不并入**，见 §③.3） | 只增不减 → 假阳性挂起死锁；回滚发 `terminated` 假报喜；下溢 / 重复减记；迟到残帧重登记；清账不发事件 |
 | `src/main/engine/subagentStream.ts` | 子代理过程流（续写游标 / 环形窗口 / 尾沿现场读值 / 结构事件先冲刷 / 进度行 / **按 id 修补**） | claude / codex / KAP / opencode | 同一 bug 被修四遍的那一族；**两家一字不差的 `toolAt` 下标平移循环**被结构性废除 |
 | `src/shared/virtualPath.ts` | 虚拟命名空间路径判据 | 适配器 / SessionManager / changeTracker / 渲染层 | 4 份内联正则 |
+| `src/main/engine/cliVersionProbe.ts` | CLI 版本探测（**在途与缓存按 key 分离** / 失败 TTL / `readDirect` 免 spawn 捷径 / `peek` 只认已落定值） | claude / omp / opencode / dsh 四家 resolver 退化为薄包装 | 在途单槽被顶替 → 同入参反复 spawn；更早一版在途 Promise 不分 key → **把 A 的版本回给问 B 的调用方**（两会话配不同 CLI 路径时必现） |
+| `@shared/subagentTranscript` 的两个上限常量 | 转录工具入参 / 输出上限的**唯一声明地**（2000 / 4000） | claude / codex / KAP / opencode 改 import | 四家各声明一份、**值完全相同**，而文档与注释都写着「各家互不相同」（**错结论**：实测值一致、截断函数同为 `truncateMiddle`） |
 
 ### 2.1 逐件说明
 
@@ -92,6 +94,14 @@ KAP 13 / opencode 6 / dsh 3），既有适配器测试**一行未改**全绿。
 覆盖三类**提取不了**的面：离散登记决策、消费侧静默兜底（新引擎会落到别家语义）、能力缺席声明。
 另加**重复实现 denylist**（首条规则：禁止任何文件重新实现虚拟路径正则）—— 提取物**必须被接入才生效**，
 denylist 就是那把锁。
+
+> **2026-09-21 补两条规则（提取的收口）**：提取物存在 ≠ 没人重写。补 `deny.hand-rolled-version-probe`
+> （适配器里不许再手写版本探测状态机；pattern 只认状态变量，刻意放过 `failedAt` 这类同名无关标识）
+> 与 `deny.local-transcript-caps`（任何地方不许再声明那三个转录上限常量）。后者**刻意保留原名**：
+> 职责已从「去重」转为「**禁止复活**」—— 2026-09-23 按用户要求整体去截断后，规则仍拦「再声明一次」。
+> 其 `roots` **含 `src/shared`** 不是冗余：唯一允许的声明地就在那里，把 shared 纳入扫描面这条
+> `allowedFiles` 豁免才不是死配置（只扫 `src/main/engine` 时它永远匹配不到，是误导性摆设）。
+> 两条规则各有合成样本自检，正例零误报。
 
 ## 四、`.agents/skills/engine-onboard/`（仅斜线触发）
 

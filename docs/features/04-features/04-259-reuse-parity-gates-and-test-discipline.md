@@ -98,7 +98,7 @@ if (PARITY_ALLOWLIST.some((e) => (e.symbol === name || e.symbol === key)
 
 ---
 
-## 四、`scripts/ui-guard.mjs`：原生 title 棘轮（契约 205）
+## 四、`scripts/ui-guard.mjs`：原生控件三重规则（U1 title 棘轮 · U2 原生下拉/日期控件 · U3 原生对话框，契约 205）
 
 新增静态守卫，规则 U1：**桌面渲染层（`src/renderer/src`）禁止原生 `title=` 提示，必须走 `Tip` 组件**；可访问性例外白名单 `A11Y_TITLE_TAGS = { iframe, input, textarea, select }`（已知盲区：不识别 `JsxSpreadAttribute`）。
 
@@ -109,7 +109,13 @@ const RATCHET_HISTORY = [ { date, value: 143, … }, { date, value: 62, … } ];
 const BASELINE = RATCHET_HISTORY[RATCHET_HISTORY.length - 1].value;
 ```
 
-「只增行、不改旧数」——调大基线必须**新增一行带日期的记录与理由**，使「只改数字不留记录」在物理上不可能。仅当 `hits.length > BASELINE` 时失败。另有 `--list`（按文件聚合剩余站点，当前 62 处 / 26 个文件，`SettingsView.tsx` 21 处居首）与 `--selftest`（2 处违例必中 + `iframe`/`input` 正例不误报）。
+「只增行、不改旧数」——调大基线必须**新增一行带日期的记录与理由**，使「只改数字不留记录」在物理上不可能。（U1 口径）仅当 `hits.length > BASELINE` 时失败。另有 `--list`（按文件聚合剩余站点，当前 62 处 / 26 个文件，`SettingsView.tsx` 21 处居首）与 `--selftest`（2 处违例必中 + `iframe`/`input` 正例不误报）。
+
+**后续演进（本对话之后由其他对话叠加，2026-09-28 按最新代码登记）**：同一守卫现另含两条**硬零容忍**规则（> 0 处即 exit 1），三者共用 `--selftest` / `--list` 与 `npm run typecheck` 的 `typecheck:web` 挂载点：
+
+- **U2 原生下拉与日期/时间控件**（`<select>` 及 `type=date|time|datetime-local|month|week|color`）：弹层由 Chromium/OS 自绘、CSS 够不到（`appearance` 只管收起态、`::part()` 伸不进弹层，`appearance: base-select` 需 Chromium 135+，本仓库 Electron 33 = Chromium 130）→ 下拉改 `Select.tsx` / 手机 `MobileSelect`，日期时间改桌面 `OncePicker` / `TimePicker`、手机 `DatePickerSheet` / `TimePickerSheet`；`<input type="file">` 豁免（无主题化替代）。
+- **U3 原生 `window.confirm` / `alert` / `prompt`**：系统方角样式与系统蓝按钮在暗色主题下同样白底，且 `confirm`/`prompt` **同步阻塞渲染进程** → 桌面改 `confirmStore.confirmAction` / `chooseAction` + `ConfirmActionDialog`，手机改 `ConfirmDialog` / `DialogProvider`；主进程 `dialog.showMessageBox` 不在扫描面内（U3 只扫两个渲染层根）。
+- **当前实测**：`OK（原生 title 62 处 ≤ 棘轮基线 62；分布 span 36 / button 13 / div 13）` + `OK（U2 0 处）` + `OK（U3 0 处）`；U1 的历史表仍为 2026-09-20 的 143 → 62 两行，未动。
 
 ---
 
@@ -165,11 +171,12 @@ const BASELINE = RATCHET_HISTORY[RATCHET_HISTORY.length - 1].value;
    `check-reuse: OK（1048 个文件 / R1 79 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 105 条、两侧独有跳过 330 条（--parity 看清单）/ 已登记 18 条分叉，其中已知债 3 条）`。
 3. **门禁自检（反例必须真被拦）**：
    - `node scripts/check-reuse.mjs --selftest` → `OK（R1/R2 8 条违例全部命中 / R3 1 条分叉命中 + 缺文件 1 条 + 过期条目 1 条 + 前缀配对 1 条 / 正例 12 条无误报）`；
-   - `node scripts/ui-guard.mjs --selftest` → `OK（2 处违例命中 / 2 条正例无误报）`。
+   - `node scripts/ui-guard.mjs --selftest` → `OK（2 处违例命中 / 2 条正例无误报）`（当时只有 U1；U2/U3 加入后的自检输出见第 7 条）。
 4. **覆盖面对账（只报不拦）**：`--parity` 输出 75 + 30 = 105 条比对、两侧独有合计 330 条；`--dupes` 报「同名函数/类声明出现在 ≥2 个文件共 157 个符号」。
-5. **单测**：`npx vitest run test/i18nParity.test.ts test/rpcClientMock.parity.test.ts test/skillDocCounts.test.ts test/engineParity.test.ts` → **4 文件 / 29 用例全绿**；`npx vitest run`（本轮新增的 9 个用例文件：`dates.test.ts` / 双端 `useCopyFeedback.test.tsx` / `MessageItem.copyQuestion.test.tsx` / `Composer.cutAttachments.test.tsx` / `mobile CronCard.test.tsx` / `RaceLaneSheet.test.tsx` / `mobile useForeground.test.tsx` / `ExportSheet.test.tsx`）→ **9 文件 / 52 用例全绿**。
+5. **单测**：`npx vitest run test/i18nParity.test.ts test/rpcClientMock.parity.test.ts test/skillDocCounts.test.ts test/engineParity.test.ts` → **4 文件 / 29 用例全绿**；`npx vitest run`（本轮新增的用例文件 11 个：`dates.test.ts` / `raceGlyphs.test.ts` / `ipcHandle.test.ts` / `QuestionPin.test.tsx` / 双端 `useCopyFeedback.test.tsx` / `MessageItem.copyQuestion.test.tsx` / `Composer.cutAttachments.test.tsx` / `mobile CronCard.test.tsx` / `RaceLaneSheet.test.tsx` / `mobile useForeground.test.tsx` / `ExportSheet.test.tsx`）→ 全绿（当时实测 **9 文件 / 52 用例**；`raceGlyphs.test.ts` 与 `QuestionPin.test.tsx` 系评审收尾补入、`ipcHandle.test.ts` 并入主进程套件，三件当时未计入该次 `npx vitest run` 计数）。
 6. **承重性证明**：把 `ModelUsageRow` 条目的 `pair` 临时改错 → 门禁精确报 `mobile/src/rpc/protocol.ts:1310 R3 协议投影分叉 ModelUsageRow`，复原即绿（证明第二条链路真在比对、`pair` 作用域真生效、条目不可省）。
-7. **待实测**：移动端「复制成功/失败触觉与 toast」「回前台自动对账」「自动任务卡上次运行」属真机体验，**待用户实测**。
+7. **复跑（2026-09-28，按最新代码）**：`node scripts/check-reuse.mjs` → `OK（1211 个文件 / R1 81 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 107 条、两侧独有跳过 352 条 / 已登记 18 条分叉，其中已知债 3 条）`；`node scripts/ui-guard.mjs` → 三条规则全 OK（U1 62 ≤ 62 · U2 0 处 · U3 0 处）；两条自检复跑：`check-reuse --selftest: OK（R1/R2 8 条违例全部命中 / R3 1 条分叉 + 缺文件 1 条 + 过期条目 1 条 + 前缀配对 1 条 / 正例 12 条无误报）`、`ui-guard --selftest: OK（U1 2 处违例命中 / U2 3 处违例命中 / U3 3 处违例命中 / 8 条正例无误报）`；三条守卫测试件 `test/i18nParity.test.ts` + `test/rpcClientMock.parity.test.ts` + `test/skillDocCounts.test.ts` → 3 文件 / 14 用例全绿。比对条数 105 → 107、两侧独有 330 → 352 系本对话之后仓库新增声明所致，**规则与 allowlist 口径未变**；`scripts/ui-guard.mjs` 期间由后续对话扩充 U2/U3（见 §四「后续演进」），U1 棘轮机制与基线不变。
+8. **待实测**：移动端「复制成功/失败触觉与 toast」「回前台自动对账」「自动任务卡上次运行」属真机体验，**待用户实测**。
 
 ---
 

@@ -12,6 +12,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import MessageItem from './MessageItem';
 import { SubagentTranscriptModal } from './SubagentTranscript';
+import { SUBAGENT_LONG_BODY_CHARS } from '@shared/subagentTranscript';
 import type { UnifiedMessage } from '../../../shared/types';
 
 /** 终态子代理卡：既有转录（过程流）又有收卡摘要。 */
@@ -31,6 +32,14 @@ function taskMsg(summary: string): UnifiedMessage {
       progress: { line: '', transcript: [{ seq: 1, kind: 'text', text: '过程正文', ts: 1 }] },
     },
   } as unknown as UnifiedMessage;
+}
+
+/** 同 taskMsg，但带三维性能指标（用于「有转录时 stats 仍在」契约）。 */
+function taskMsgWithStats(summary: string): UnifiedMessage {
+  const msg = taskMsg(summary);
+  const c = (msg as unknown as { content: Record<string, unknown> }).content;
+  c.subagent = { stats: { totalTokens: 123, totalDurationMs: 2300, totalToolUseCount: 7 } };
+  return msg;
 }
 
 let host: HTMLDivElement;
@@ -78,6 +87,27 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(box?.className).toContain('border-l-2');
   });
 
+  it('超大结果摘要默认收起、点开才逐字进 DOM（旧实现一上来就平铺全文 → 红）', async () => {
+    // 结果正文没有尺寸上限（数据层已整体去截断）：MB 级摘要必须默认收起 —— 旧的
+    // `max-h-60 overflow-auto` 只裁视觉，DOM 与 markdown 解析照样全量。
+    const big = `SUM_HEAD_${'x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)}_SUM_TAIL`;
+    const el = await render(taskMsg(big));
+    await expand(el);
+    expect(el.textContent).toContain('结果摘要'); // 段标签仍在
+    expect(el.textContent).not.toContain('SUM_HEAD_'); // 收起：正文一个字都没进 DOM
+    expect(el.textContent).toContain(String(big.length)); // 按钮上给出体量
+
+    const btn = [...el.querySelectorAll('button')].find((b) => (b.textContent ?? '').includes('展开长正文'));
+    expect(btn, '找不到展开钮').toBeTruthy();
+    await act(async () => {
+      btn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    const shown = el.textContent ?? '';
+    expect(shown).toContain('SUM_HEAD_');
+    expect(shown).toContain('_SUM_TAIL');
+    expect(shown).toContain('x'.repeat(SUBAGENT_LONG_BODY_CHARS + 50)); // 全文逐字可见（无省略）
+  });
+
   it('卡内文本 == 派发任务书（KAP）：只呈现一次，末尾不出「结果摘要」段', async () => {
     const msg = taskMsg('PROMPT_MARKER');
     (msg as unknown as { content: Record<string, unknown> }).content.taskPrompt = 'PROMPT_MARKER';
@@ -107,7 +137,7 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(text.indexOf('BRIEF_MARKER')).toBeLessThan(text.indexOf('EVENT_MARKER'));
   });
 
-  it('放大模态：任务书段 + 结果摘要段都在（与卡片同款）', async () => {
+  it('放大模态：任务书以 st-prompt 气泡呈现 + 结果摘要段都在（与卡片同款）', async () => {
     await act(async () => {
       root.render(
         <SubagentTranscriptModal
@@ -126,9 +156,14 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(text).toContain('BRIEF_MARKER');
     expect(text).toContain('结果摘要');
     expect(host.querySelector('strong')?.textContent).toBe('结论');
+    // 任务书走 user 气泡（不再走 markdown 段）：`data-msg-id` 锚点 + 纯文本，无 `.file-chip`。
+    const bubble = host.querySelector<HTMLElement>('[data-msg-id="st-prompt"]');
+    expect(bubble, '任务书气泡不在模态里').toBeTruthy();
+    expect(bubble!.textContent).toContain('BRIEF_MARKER');
+    expect(bubble!.querySelector('.file-chip')).toBeNull();
   });
 
-  it('放大模态：两段的行内路径走 FileChip（sessionId 已透传，与卡内同口径）', async () => {
+  it('放大模态：结果摘要段的行内路径走 FileChip（sessionId 已透传；任务书气泡不产 file-chip）', async () => {
     await act(async () => {
       root.render(
         <SubagentTranscriptModal
@@ -143,8 +178,11 @@ describe('桌面端子代理卡结果摘要段', () => {
         />,
       );
     });
-    // 任务书段 + 结果摘要段各一枚文件胶囊（缺 sessionId 时退化为普通 code，拿不到 .file-chip）。
-    expect(host.querySelectorAll('.file-chip').length).toBeGreaterThanOrEqual(2);
+    // 结果摘要段含文件胶囊（缺 sessionId 时退化为普通 code，拿不到 .file-chip）。
+    expect(host.querySelectorAll('.file-chip').length).toBeGreaterThanOrEqual(1);
+    // 任务书气泡是纯文本用户气泡：行内路径不渲染 file-chip（与主对话用户气泡同款）。
+    const bubble = host.querySelector<HTMLElement>('[data-msg-id="st-prompt"]')!;
+    expect(bubble.querySelectorAll('.file-chip').length).toBe(0);
   });
 
   it('无转录（旧数据）分支同款：markdown + 强调条，不留两套样式', async () => {
@@ -155,5 +193,29 @@ describe('桌面端子代理卡结果摘要段', () => {
     expect(el.querySelector('strong')?.textContent).toBe('旧卡结论');
     const box = [...el.querySelectorAll('div')].find((d) => d.textContent === '旧卡结论');
     expect(box?.className).toContain('border-l-2');
+  });
+
+  it('有转录时三维性能指标仍在（旧实现只挂在无转录分支 → 用量整块消失）', async () => {
+    // 跨端对齐：手机端自始恒渲染 stats，AGENTS.md 契约 29「展开首位呈现性能指标」
+    // 也无「有转录时不显示」条件；桌面此前是 b4e19d1 引入转录流时被连带关进回退分支。
+    const el = await render(taskMsgWithStats('结论'));
+    await expand(el);
+    for (const text of ['123 tok', '2.3s', '7 tools']) expect(el.textContent).toContain(text);
+  });
+
+  it('过程区只有一条入口分隔线：stats 与转录不再各画一条（旧实现三根连排横线 → 红）', async () => {
+    const el = await render(taskMsgWithStats('结论'));
+    await expand(el);
+    // 卡内所有 border-t 元素：过程区容器一条 + 结果摘要段一条（结果段走 SubagentSection
+    // 非 bare 档，自带 chrome）。stats 与转录容器都不再挂 border-t。
+    const tops = [...el.querySelectorAll<HTMLElement>('div')].filter((d) => /(^|\s)border-t(\s|$)/.test(d.className));
+    // 断言「stats 容器」与「转录容器」本身不带 border-t（分隔线由外层过程区容器唯一承担）。
+    const statsEl = [...el.querySelectorAll<HTMLElement>('div')].find((d) => d.textContent === '123 tok2.3s7 tools');
+    expect(statsEl, '找不到 stats 数值行').toBeTruthy();
+    expect(statsEl!.className).not.toContain('border-b'); // 旧实现数值行有 border-b，纯冗余
+    // stats 与转录的共同祖先（过程区容器）恰好带一条 border-t。
+    const container = statsEl!.parentElement?.closest('div.border-t');
+    expect(container, '过程区容器应带唯一入口线').toBeTruthy();
+    expect(tops.length).toBeLessThanOrEqual(2); // 过程区 1 条 + 结果摘要段 1 条
   });
 });

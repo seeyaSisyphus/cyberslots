@@ -11,6 +11,7 @@ import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import FileTree from './FileTree';
+import { useChatStore } from '../../store/chatStore';
 
 const roots: Root[] = [];
 
@@ -277,5 +278,11 @@ describe('FileTree delete confirmation and error handling', () => {
     });
 
     expect(window.cyberslots.fsDelete).toHaveBeenCalledWith('/project', '/project/locked-file.ts');
+
+    // 删除必须发「文件已消失」信号：预览/编辑面板的刷新驱动（reloadKey = 工具调用数 |
+    // 会话状态 | 变更 nonce）与右键删除无关，不发信号就会一直显示幽灵内容。
+    const events = useChatStore.getState().consumeFsEvents('s-test');
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ kind: 'deleted', path: '/project/locked-file.ts', dir: false });
   });
 });

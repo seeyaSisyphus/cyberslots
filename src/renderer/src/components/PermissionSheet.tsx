@@ -147,7 +147,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
             onNote={(text) => {
               // 原文先以 Other: … 留档到消息记录。KAP questions / claude
               // AskUserQuestion / codex request_user_input / opencode
-              // question.asked 原生支持自由文本答案（答案原文喂回模型）→
+              // question.asked / omp ask 工具（ACP elicitation `q<N>__other`）
+              // 原生支持自由文本答案（答案原文喂回模型）→
               // 原文直接作答；其余通道无此能力 → 维持降级：取消当前提问
               //（模型收到 dismiss），原文排入队列，回合结束后由 store 自动派发。
               useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
@@ -156,7 +157,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
                 meta?.engine === 'kimi' ||
                 meta?.engine === 'claude' ||
                 meta?.engine === 'codex' ||
-                meta?.engine === 'opencode';
+                meta?.engine === 'opencode' ||
+                meta?.engine === 'omp';
               if (native) {
                 void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: current.requestId, note: text });
               } else {
