@@ -104,6 +104,10 @@ const AGENT_SETTLE_FALLBACK_MS = 15_000;
  * （对齐 KimiKapAdapter 的 BG_PENDING_TIMEOUT_MS）。 */
 const BG_PENDING_TIMEOUT_MS = 30_000;
 
+/** resume 后补拉上下文用量（get_context_usage 控制请求）的响应超时：
+ *  到点无回执静默放弃（用量环靠 SessionManager 种子兜底），绝不阻塞 resume。 */
+const RESUME_USAGE_TIMEOUT_MS = 8_000;
+
 /** 权限档（纯审批轴）→ Claude Code CLI --permission-mode：
  *   default→default（逐次审批）、auto→acceptEdits（自动接受编辑，仍走
  *   can_use_tool 便于台账）、yolo→bypassPermissions（完全放行）。 */
@@ -242,6 +246,9 @@ export class ClaudeAdapter implements EngineAdapter {
   /** 待确认的 agents initialize 请求 id；超时按 fire-and-forget 收敛。 */
   private readonly agentInitRequests = new Set<string>();
   private agentInitAckTimer: NodeJS.Timeout | undefined;
+  /** resume 后补拉上下文用量（get_context_usage）的在途请求：每代 spawn 至多一条，
+   *  control_response 到达或超时结清；进程代际更替（重 spawn）时旧请求即时作废。 */
+  private resumeUsageRequest: { requestId: string; timer: NodeJS.Timeout } | undefined;
   /** output_file 增量轮询器（异步子代理）。 */
   private readonly outputPollers = new Map<string, { path: string; offset: number; timer: NodeJS.Timeout }>();
 
@@ -713,6 +720,9 @@ export class ClaudeAdapter implements EngineAdapter {
       // 每次（重）spawn 后立刻下发 agents initialize：start()/quiet-fallback/
       // prompt 边界重启三条路径统一在此覆盖，不能只挂在 prompt() 的 spawn 分支。
       this.syncAgentsInit();
+      // resume 路径（含看门狗杀树后的 --resume 重开、fork）补拉一次真实上下文用量，
+      // 让 ContextRing 不等首个回合结束即有读数；全新会话不拉（见方法注释）。
+      this.pullContextUsageOnResume();
     }
 
   private buildSpawnArgs(): string[] {
@@ -769,6 +779,7 @@ export class ClaudeAdapter implements EngineAdapter {
       if (this.agentInitAckTimer) clearTimeout(this.agentInitAckTimer);
       this.agentInitAckTimer = undefined;
       this.agentInitRequests.clear();
+      this.clearResumeUsageRequest();
       this.stopAllOutputPollers();
 
     // 清空待应答权限（拒绝，避免引擎侧永久挂起）。
@@ -1283,6 +1294,62 @@ export class ClaudeAdapter implements EngineAdapter {
     this.agentInitAckTimer.unref?.();
   }
 
+  /** resume（--resume / --fork-session）spawn 后主动补拉一次真实上下文用量：
+   *  恢复既有会话时引擎不会自推 usage.update，ContextRing 要等首个回合结束才显示；
+   *  get_context_usage 是 Claude SDK 控制协议原生通道，与 /context 命令同一条
+   *  数据路径（collectContextData，claude-code src/cli/print.ts）。控制请求由 CLI
+   *  的 stdin 循环在回合外独立处理，且 resume 的历史消息在循环启动前已装载，
+   *  故与 syncAgentsInit 同款「spawn 即写」即可，无需等 init（init 只随回合到达）。
+   *  全新会话（--session-id 首次实例化）不拉 —— 避免把系统提示词等初始占用显示出来。
+   *  失败/超时/字段缺失一律静默降级（log.debug），绝不影响 resume 主流程。 */
+  private pullContextUsageOnResume(): void {
+    // 进程代际更替：旧请求永不回执，立即结清（防残留定时器误清新一代的登记）。
+    this.clearResumeUsageRequest();
+    if (!this.child || this.disposed) return;
+    // 与 buildSpawnArgs 同口径：仅 --resume（含 --fork-session）路径的 spawn 才补拉。
+    const resuming = !!this.opts.forkFromSessionId || (!!this.sessionId && !this.ownSessionId);
+    if (!resuming) return;
+    const requestId = `ctx-usage-${randomUUID().slice(0, 8)}`;
+    const timer = setTimeout(() => {
+      this.resumeUsageRequest = undefined;
+      log.debug('engine.claude', 'get_context_usage timed out on resume — degraded silently', { requestId });
+    }, RESUME_USAGE_TIMEOUT_MS);
+    timer.unref?.();
+    this.resumeUsageRequest = { requestId, timer };
+    this.send({ type: 'control_request', request_id: requestId, request: { subtype: 'get_context_usage' } });
+  }
+
+  /** get_context_usage 回执 → usage.update（引擎新鲜帧，不标 origin ——
+   *  'resume-seed' 是 SessionManager 种子兜底帧的专属标记）。
+   *  size 口径：claude-code 里 maxTokens === rawMaxTokens ===
+   *  getContextWindowForModel(model)（analyzeContext.ts，percentage 同对值），
+   *  与本适配器 lastContextSize 取自 result.modelUsage.contextWindow 的口径一致
+   *  = 模型上下文窗口真值（200k/1M）；maxTokens 缺席时回退 rawMaxTokens。 */
+  private handleContextUsageResponse(requestId: string, response: Record<string, unknown> | undefined): void {
+    // 迟到/重复/非本代回执：静默忽略。
+    if (this.resumeUsageRequest?.requestId !== requestId) return;
+    this.clearResumeUsageRequest();
+    if (response?.subtype !== 'success') {
+      log.debug('engine.claude', 'get_context_usage rejected on resume', { requestId, error: String(response?.error ?? response?.subtype ?? '') });
+      return;
+    }
+    const data = response.response as Record<string, unknown> | undefined;
+    const used = num(data?.totalTokens);
+    const size = num(data?.maxTokens) ?? num(data?.rawMaxTokens);
+    if (used == null || size == null || size <= 0) {
+      log.debug('engine.claude', 'get_context_usage response missing token fields on resume', { requestId });
+      return;
+    }
+    this.lastContextSize = size;
+    this.emit({ type: 'usage.update', used, size });
+  }
+
+  private clearResumeUsageRequest(): void {
+    if (!this.resumeUsageRequest) return;
+    clearTimeout(this.resumeUsageRequest.timer);
+    this.resumeUsageRequest = undefined;
+  }
+
   /** prompt 回合边界：defs 指纹与已下发不一致时换进程重发。 */
   private restartForPendingAgents(): void {
     if (!this.child) return;
@@ -1311,6 +1378,11 @@ export class ClaudeAdapter implements EngineAdapter {
     // 与无回执必须可区分（「停止无效」类事故的诊断面），有则记账。
     if (requestId.startsWith('int-')) {
       log.info('engine.claude', 'interrupt acknowledged', { requestId, subtype: String(response?.subtype ?? '') });
+      return;
+    }
+    // resume 补拉的 get_context_usage 回执（ctx-usage-*）。
+    if (requestId.startsWith('ctx-usage-')) {
+      this.handleContextUsageResponse(requestId, response);
       return;
     }
     if (!requestId.startsWith('agents-init-')) return;

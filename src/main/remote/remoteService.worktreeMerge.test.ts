@@ -134,6 +134,7 @@ function makeService(
       remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
       // buildRuntimeView 同处读取判拒投影（ShadowGitPill 数据源）；本用例不涉判拒。
       shadowRefusalFor: () => null,
+      usageSnapshotFor: () => undefined,
       isDispatching: () => false,
       isUndoing: () => false,
       ...sessions,

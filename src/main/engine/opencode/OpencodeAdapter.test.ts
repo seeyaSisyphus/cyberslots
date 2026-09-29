@@ -1686,3 +1686,110 @@ describe('OpencodeAdapter 通用工具卡输出全文（无 20_000 头截）', (
     await adapter.dispose();
   });
 });
+
+describe('OpencodeAdapter resume 上下文水位补推（usage.update）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  /** resume 可驱动桩：按路径分流 fetch 响应；host 带含 contextWindow 的目录。 */
+  function makeResumable(
+    messages: Json[] | null,
+    opts?: { resume?: boolean },
+  ): { adapter: OpencodeAdapter; events: EngineEvent[]; paths: string[] } {
+    const events: EngineEvent[] = [];
+    const paths: string[] = [];
+    vi.stubGlobal('fetch', (url: string) => {
+      const path = String(url).replace('http://127.0.0.1:9', '');
+      paths.push(path);
+      let json: unknown = [];
+      if (path === '/session') json = { id: 's1' }; // POST 建会
+      else if (path === '/session/s1') json = { id: 's1' }; // GET 恢复验证
+      else if (path.startsWith('/session/s1/message')) {
+        if (messages === null) return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve(undefined) });
+        json = messages;
+      }
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(json) });
+    });
+    const host = {
+      url: 'http://127.0.0.1:9',
+      headers: () => ({}),
+      gen: 0,
+      ensure: () => Promise.resolve('http://127.0.0.1:9'),
+      getCatalog: () =>
+        Promise.resolve({
+          models: [{ slug: 'opencode/free', providerID: 'opencode', providerName: 'OC', modelID: 'free', contextWindow: 200_000 }],
+          defaults: {},
+        }),
+      onExit: () => () => undefined,
+      stop: () => undefined,
+    } as never;
+    const hub = { subscribe: () => () => undefined } as never;
+    const adapter = new OpencodeAdapter(
+      { cwd: '.', modelId: 'opencode/free', ...(opts?.resume === false ? {} : { resumeSessionId: 's1' }) },
+      host,
+      hub,
+      (e) => events.push(e),
+    );
+    return { adapter, events, paths };
+  }
+
+  const usageUpdates = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'usage.update' }> => e.type === 'usage.update');
+
+  it('resume 后补拉消息列表：倒序锚到最后一条有效 assistant 消息，emit 一帧真实水位', async () => {
+    // 升序数组（服务端 MessageV2.page 形态）；尾部是 user 与 compaction 摘要，
+    // 锚点必须倒序跳过它们命中 m2。compaction 的 tokens 故意巨大：被锚中即满窗假值。
+    const { adapter, events, paths } = makeResumable([
+      { info: { id: 'm1', role: 'user' }, parts: [] },
+      {
+        info: { id: 'm2', role: 'assistant', tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 7 } } },
+        parts: [],
+      },
+      {
+        info: { id: 'm3', role: 'assistant', mode: 'compaction', tokens: { input: 90_000, output: 50, reasoning: 0, cache: { read: 0, write: 0 } } },
+        parts: [],
+      },
+      { info: { id: 'm4', role: 'user' }, parts: [] },
+    ]);
+    const p = adapter.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await p;
+    // fire-and-forget 补拉在 start 收尾后落账：再冲一轮微任务。
+    await vi.advanceTimersByTimeAsync(0);
+    expect(paths.some((p2) => p2.startsWith('/session/s1/message'))).toBe(true);
+    const ups = usageUpdates(events);
+    expect(ups).toHaveLength(1);
+    // used = 100 + 10 + 5 + 20 + 7（TUI 同口径）；size = 目录静态窗口。
+    expect(ups[0]).toMatchObject({ used: 142, size: 200_000 });
+    expect(ups[0]).not.toHaveProperty('origin');
+    await adapter.dispose();
+  });
+
+  it('全新会话不补拉：resumeSessionId 缺席时不发 /message 请求、无 usage.update', async () => {
+    const { adapter, events, paths } = makeResumable(
+      [{ info: { id: 'm2', role: 'assistant', tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 7 } } }, parts: [] }],
+      { resume: false },
+    );
+    const p = adapter.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await p;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(paths.some((p2) => p2.startsWith('/session/s1/message'))).toBe(false);
+    expect(usageUpdates(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('补拉失败静默降级：HTTP 500 不抛错、无 usage.update、start 照常完成', async () => {
+    const { adapter, events } = makeResumable(null);
+    const p = adapter.start();
+    await vi.advanceTimersByTimeAsync(0);
+    await p; // start 主流程不受补拉失败影响
+    await vi.advanceTimersByTimeAsync(0);
+    expect(usageUpdates(events)).toHaveLength(0);
+    expect(events.some((e) => e.type === 'session.status' && e.status === 'idle')).toBe(true);
+    await adapter.dispose();
+  });
+});

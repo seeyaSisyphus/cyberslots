@@ -42,6 +42,7 @@ function makeService(): RemoteService {
       remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
       // buildRuntimeView 同处读取判拒投影（ShadowGitPill 数据源）；本用例不涉判拒。
       shadowRefusalFor: () => null,
+      usageSnapshotFor: () => undefined,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],

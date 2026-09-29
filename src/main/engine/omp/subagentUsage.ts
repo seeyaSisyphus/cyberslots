@@ -153,8 +153,9 @@ export function ompSubagentRoot(
   return undefined;
 }
 
-/** 文件存在性与尺寸（读失败即视同不存在 —— 目录惰性落盘、文件正在写都属正常）。 */
-function statSafe(path: string): { size: number; mtimeMs: number; birthtimeMs: number } | undefined {
+/** 文件存在性与尺寸（读失败即视同不存在 —— 目录惰性落盘、文件正在写都属正常）。
+ *  （resumeUsage 的会话文件尾部倒扫也复用它。） */
+export function statSafe(path: string): { size: number; mtimeMs: number; birthtimeMs: number } | undefined {
   try {
     const s = statSync(path);
     return { size: s.size, mtimeMs: s.mtimeMs, birthtimeMs: s.birthtimeMs };
@@ -179,8 +180,9 @@ function collectJsonl(dir: string, depth: number, out: string[]): void {
   }
 }
 
-/** 从文件读 `[from, to)` 字节（单次上限 `MAX_READ_BYTES`），返回文本与消费者长度。 */
-function readRange(path: string, from: number, to: number): { text: string; consumed: number } | undefined {
+/** 从文件读 `[from, to)` 字节（单次上限 `MAX_READ_BYTES`），返回文本与消费者长度。
+ *  （resumeUsage 的尾部窗口读取也复用它。） */
+export function readRange(path: string, from: number, to: number): { text: string; consumed: number } | undefined {
   const length = Math.min(to - from, MAX_READ_BYTES);
   if (length <= 0) return { text: '', consumed: 0 };
   let fd: number | undefined;

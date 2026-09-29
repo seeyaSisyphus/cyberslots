@@ -1196,8 +1196,10 @@ export class RemoteService {
       thinking,
       modes: c.modes ?? snap?.modes ?? { current: meta.permissionMode, available: [meta.permissionMode], planMode: meta.planMode },
       capabilities: c.capabilities ?? meta.capabilities,
-      // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存；首个事件前缺省。
-      usage: c.usage,
+      // 上下文占用（ContextRing 数据源）：usage.update 喂的缓存优先；缺失时回落
+      // SessionManager 的种子推导（消息库最后 turn_end + 已落盘窗口），与 bg /
+      // shadowRefusal 同构 —— 引擎自手机连上以来未启动过也能即见占用。
+      usage: c.usage ?? this.deps.sessions.usageSnapshotFor(meta.id),
       // 引擎原生 Goal 状态：goal.update 喂的缓存（无快照源）；null = 无活跃 goal。
       goal: c.goal ?? null,
       // 子代理模型（会话级覆盖 ⊕ 全局角色表）：与桌面 Composer 面板同源解析，

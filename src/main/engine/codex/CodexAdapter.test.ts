@@ -816,3 +816,86 @@ describe('codex 命令卡标题清洗（主时间线与子代理卡内同口径�
     void adapter.dispose();
   });
 });
+
+/**
+ * resume 重放用量帧回归锚点：codex ≥0.122 在 thread/resume 响应后向本连接补发
+ * 一帧 thread/tokenUsage/updated（include_turns 默认开即触发），恢复会话的
+ * 上下文环靠它立刻点亮。无在途回合时该帧只许更新上下文展示与 total 基线，
+ * 绝不得计 API 调用 / 产生回合事件 / 虚增在途快照。
+ */
+describe('CodexAdapter resume 重放用量帧（无在途回合）', () => {
+  /** 历史两次调用的累计快照（total ≠ last，含历史量）。 */
+  const REPLAY_FRAME = {
+    threadId: 'thread-parent',
+    // codex 侧 restored_token_usage_turn_id 归属 —— handler 不消费此字段。
+    turnId: 'restored-turn',
+    tokenUsage: {
+      total: { inputTokens: 9000, cachedInputTokens: 1000, outputTokens: 900 },
+      last: { inputTokens: 4000, cachedInputTokens: 400, outputTokens: 400, totalTokens: 4400 },
+      modelContextWindow: 200000,
+    },
+  };
+
+  it('重放帧即 emit usage.update（点亮上下文环），且无回合副作用、不计 API 调用', () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onNotification('thread/tokenUsage/updated', REPLAY_FRAME);
+
+    const updates = events.filter((e) => e.type === 'usage.update');
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ used: 4400, size: 200000 });
+    // 无副作用：不开/不收回合、不出工具卡。
+    expect(events.some((e) => e.type === 'turn.started' || e.type === 'turn.ended' || e.type === 'tool.upsert')).toBe(false);
+    // 重放不是本进程的 API 调用（门禁：无 turnDone 不得计数）。
+    expect((as as unknown as { turnApiCalls: number }).turnApiCalls).toBe(0);
+    // 无在途基线 → 在途快照恒 null（绝不向用量检查点多计）。
+    expect(adapter.snapshotInFlightUsage()).toBeNull();
+    void adapter.dispose();
+  });
+
+  it('重放的 total 基线喂给随后首个真实回合：turn_end 只记本回合差值与真实调用数', () => {
+    const { adapter, as, events } = makeAdapter();
+    const internals = as as unknown as {
+      turnApiCalls: number;
+      lastTurnUsage: unknown;
+      latestTotalUsage: unknown;
+      turnUsageBaseline: unknown;
+    };
+    as.onNotification('thread/tokenUsage/updated', REPLAY_FRAME);
+    // runTurn 起跑簿记（与实现同序同语义：清 last、取重放基线、计数归零、挂在途标记）。
+    internals.lastTurnUsage = undefined;
+    internals.turnUsageBaseline = internals.latestTotalUsage;
+    internals.turnApiCalls = 0;
+    as.turnDone = () => {};
+    // 本回合两次补全。
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 11000, cachedInputTokens: 1100, outputTokens: 1300 },
+        last: { inputTokens: 2000, cachedInputTokens: 100, outputTokens: 400, totalTokens: 2400 },
+        modelContextWindow: 200000,
+      },
+    });
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-parent',
+      tokenUsage: {
+        total: { inputTokens: 13000, cachedInputTokens: 1200, outputTokens: 1700 },
+        last: { inputTokens: 2000, cachedInputTokens: 100, outputTokens: 400, totalTokens: 2400 },
+        modelContextWindow: 200000,
+      },
+    });
+    as.onNotification('turn/completed', { threadId: 'thread-parent', turn: { id: 'pt', status: 'completed' } });
+
+    const ended = events.find((e) => e.type === 'turn.ended') as
+      | { usage?: { inputTokens?: number; outputTokens?: number; cachedInputTokens?: number; apiCalls?: number; contextUsed?: number; contextMax?: number } }
+      | undefined;
+    // 统计行 = 本回合差值（13000−9000 / 1200−1000 / 1700−900），不含重放的历史量。
+    expect(ended?.usage?.inputTokens).toBe(4000);
+    expect(ended?.usage?.cachedInputTokens).toBe(200);
+    expect(ended?.usage?.outputTokens).toBe(800);
+    // 重放帧不计数：本回合恰好 2 次补全。
+    expect(ended?.usage?.apiCalls).toBe(2);
+    expect(ended?.usage?.contextUsed).toBe(2400);
+    expect(ended?.usage?.contextMax).toBe(200000);
+    void adapter.dispose();
+  });
+});

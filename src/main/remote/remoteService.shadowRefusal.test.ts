@@ -52,6 +52,7 @@ function makeService(): RemoteService {
       remoteRuntimeSnapshot: () => undefined,
       remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
       shadowRefusalFor: () => memory,
+      usageSnapshotFor: () => undefined,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],

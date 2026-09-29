@@ -24,6 +24,7 @@ import { stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
 import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
+import { usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
@@ -2277,6 +2278,7 @@ export class SessionManager {
         resumed: wasResume,
         ms: Date.now() - startTs,
       });
+      this.seedUsageOnStart(s);
       this.forward(s.meta.id, { type: 'session.status', status: 'idle' });
       // 新 adapter 常驻后立即做一次 LRU 收口：一次浏览大量会话时不用
       // 等 30s 周期扫描，超出上限的旧 idle 进程当场释放。
@@ -5694,6 +5696,30 @@ export class SessionManager {
     await this.appendSystemNote(s.meta.id, note);
   }
 
+  /** 恢复会话免跑回合即点亮上下文环（双端）：引擎懒启动 + 多数引擎 resume 不回推
+   *  用量，重启后 lastUsageSnapshot 为空。用消息库种子（usageSeedFromMessages =
+   *  最后一条 turn_end 的 contextUsed + 已落盘窗口）合成一帧 usage.update；
+   *  引擎随后的补拉/实报帧后到覆盖。只在无在册快照时播种 —— 同进程热重启（idle
+   *  sweep 后重唤醒）快照仍在且更新鲜，不盖。origin:'resume-seed' 让渲染层跳过
+   *  满窗降切判定（种子是陈旧读数，不能触发自动切模型）。 */
+  private seedUsageOnStart(s: LiveSession): void {
+    if (this.lastUsageSnapshot.has(s.meta.id)) return;
+    const seed = usageSeedFromMessages(this.getMessages(s.meta.id), s.meta.contextWindow);
+    if (!seed) return;
+    this.onEngineEvent(s.meta.id, { type: 'usage.update', used: seed.used, size: seed.size, origin: 'resume-seed' });
+  }
+
+  /** 远端 buildRuntimeView 的 usage 回落（与 bg / shadowRefusal 同构）：事件缓存
+   *  缺失（引擎自手机连上以来未启动过）时从消息库种子推导，保证手机端冷连接
+   *  即见上下文占用。在册快照（size>0）优先 —— 它是本进程内的更新读数。 */
+  usageSnapshotFor(sessionId: string): { used: number; size: number } | undefined {
+    const live = this.lastUsageSnapshot.get(sessionId);
+    if (live && live.size > 0) return live;
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta) return undefined;
+    return usageSeedFromMessages(this.getMessages(sessionId), meta.contextWindow) ?? undefined;
+  }
+
   /** 切模型后把上下文窗口即时同步到双端：目录/习得值已知且与当前缓存不同
    *  时，合成一帧带 origin:'model-switch' 的 usage.update（渲染层跳过满窗降切
    *  判定，防「刚切小窗就被自动化立刻切回」）；used 超过新窗口时落系统公告
@@ -5844,6 +5870,18 @@ export class SessionManager {
   /** 会话工作目录（VisionService 等工具服务解析模型传来的相对路径用）。 */
   cwdOf(sessionId: string): string | undefined {
     return this.sessions.get(sessionId)?.meta.cwd || undefined;
+  }
+
+  /**
+   * 会话「额外工作区根」（多根会话中除 cwd 外的其余根）—— 斜线命令扫描用。
+   * 判据与引擎 spawn 侧完全同源（`effectiveWorkspaceRoots` 去掉与 cwd 同路径
+   * 者），避免「引擎按 A 放行、菜单按 B 扫描」的静默分裂：引擎真的从额外根
+   * 加载了技能，菜单就必须能扫到并回贴来源，否则技能会被误标成「引擎」。
+   */
+  extraRootsOf(sessionId: string): string[] {
+    const meta = this.sessions.get(sessionId)?.meta;
+    if (!meta?.cwd) return [];
+    return this.effectiveWorkspaceRoots(meta).filter((f) => !isSameWorkspacePath(f, meta.cwd));
   }
 
   /** 会话消息读取统一走 messageStore（内存权威；懒加载磁盘快照+journal）。

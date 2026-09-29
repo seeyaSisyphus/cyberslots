@@ -419,6 +419,10 @@ export class OpencodeAdapter implements EngineAdapter {
     // 恢复会话回填待办：引擎侧 todo 会话级持久（SQLite），todo.updated 只在
     // todowrite 时推 —— 启动时拉一次免面板空窗（老版 server 无端点则静默跳过）。
     if (resumed) await this.backfillTodos().catch(() => undefined);
+    // 恢复会话补推上下文水位：恢复路径引擎不回推 usage.update，ContextRing 要等
+    // 首个回合结束才亮 —— 补拉最近消息按 TUI 同口径 emit 一帧（fire-and-forget，
+    // 不阻塞 resume；失败在方法内静默降级）。
+    if (resumed) void this.backfillContextUsage();
     this.emit({ type: 'session.status', status: 'idle' });
     return { engineSessionId: this.sessionID };
   }
@@ -588,6 +592,47 @@ export class OpencodeAdapter implements EngineAdapter {
         priority: t.priority ? String(t.priority) : undefined,
       }));
     if (entries.length) this.emit({ type: 'plan.update', turnId: this.turnId, entries, sessionLevel: true });
+  }
+
+  /** 恢复既有会话后补推一帧真实上下文水位（ContextRing 免等首个回合结束）。
+   *  口径 = 原生 TUI（prompt/index.tsx usage memo）：倒序取最后一条
+   *  `role==='assistant' && tokens.output > 0` 的消息，
+   *  `used = input + output + reasoning + cache.read + cache.write`；
+   *  size 复用静态目录窗口（`entryOf(modelId)?.contextWindow`，缺则 0，由
+   *  SessionManager 管线补窗口）。
+   *  `GET /session/{id}/message?limit=N` 的 body 是按时间**升序**的
+   *  `{info, parts}[]`（服务端 MessageV2.page：desc 查询取最近 N 条后 reverse
+   *  回升序；不带 before 时首页即最新一页），故从数组尾部倒序找锚点。
+   *  跳过 compaction 摘要消息：其 tokens.input ≈ 压缩前全量上下文，锚到它会让
+   *  压缩刚结束的会话瞬显满窗（与 onSse 消息级快照的排除口径一致）。
+   *  fire-and-forget 专用：任何失败（HTTP 非 2xx / 结构缺失 / 网络异常）静默
+   *  降级只记 debug，绝不向上抛、绝不影响 resume 主流程。 */
+  private async backfillContextUsage(): Promise<void> {
+    try {
+      const res = await this.api(`/session/${this.sessionID}/message?limit=50`);
+      if (!res.ok) {
+        log.debug('engine.opencode', 'resume usage backfill skipped (fetch failed)', { status: res.status });
+        return;
+      }
+      if (!Array.isArray(res.json)) return;
+      for (let i = res.json.length - 1; i >= 0; i--) {
+        const info = (res.json[i] as Json | undefined)?.info as Json | undefined;
+        if (!info || String(info.role ?? '') !== 'assistant') continue;
+        if (String(info.mode ?? '') === 'compaction') continue;
+        const tokens = info.tokens as Json | undefined;
+        if (!tokens) continue;
+        const output = num(tokens.output);
+        if (output <= 0) continue;
+        const cache = (tokens.cache ?? {}) as Json;
+        const used = num(tokens.input) + output + num(tokens.reasoning) + num(cache.read) + num(cache.write);
+        if (used <= 0) continue;
+        if (this.disposed) return;
+        this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
+        return;
+      }
+    } catch (err) {
+      log.debug('engine.opencode', 'resume usage backfill failed — skipped', { err: errMsg(err) });
+    }
   }
 
   /** 服务端命令清单：GET /command → commands.update（斜杠面板）+ 拦截表。 */

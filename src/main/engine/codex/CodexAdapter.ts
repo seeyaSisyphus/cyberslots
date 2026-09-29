@@ -1064,6 +1064,15 @@ export class CodexAdapter implements EngineAdapter {
       }
       case 'thread/tokenUsage/updated': {
         const usage = params.tokenUsage as Json | undefined;
+        // resume/fork 重放帧（codex ≥0.122：thread/resume 响应后向本连接补发一帧，
+        // include_turns 默认开即触发）到达时无在途回合 —— 审计结论（2026-09-29）：
+        // 计数器由 turnDone/backgroundTurnActive 门禁天然不计；lastTurnUsage 只喂
+        // contextUsed/contextMax 展示（prompt 回合 runTurn 起跑即清，回合统计按
+        // total 差值），latestTotalUsage 恰是下方「首个回合没有基线」反推兜底
+        // 的正常态基线，lastContextUsed 供压缩前后对比 —— 四项皆安全。
+        // usage.update 必须无条件发：恢复会话的上下文环正是靠这帧立刻点亮；
+        // params.turnId（codex 侧 restored_token_usage_turn_id 归属）本 handler
+        // 不消费（路由只看 threadId），无错位风险。
         // 上下文占用以 `last`（最近一次补全的窗口内 token 数）为准 —
         // `total` 是跨回合累计值，会把占用比例越算越大（codex TUI 同此口径）。
         const last = usage?.last as Json | undefined;

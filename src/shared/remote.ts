@@ -784,7 +784,8 @@ export interface SessionRuntimeView {
   thinking?: { current: string; available: string[]; model?: string };
   modes: { current: PermissionMode; available: PermissionMode[]; planMode: boolean };
   capabilities?: SessionCapabilities;
-  /** 上下文占用（ContextRing 数据源）：usage.update 事件投影；首个事件前缺省。 */
+  /** 上下文占用（ContextRing 数据源）：usage.update 事件投影；无事件时由主进程
+   *  buildRuntimeView 回落消息库种子（usageSeedFromMessages，重启后免跑回合即有值）。 */
   usage?: { used: number; size: number };
   /** 引擎原生 Goal 状态投影（goal.update 事件喂值；complete/clear 后为 null）。
    *  恒携带（null = 无活跃 goal），手机端 GoalStatusPill 数据源；事件未到达前

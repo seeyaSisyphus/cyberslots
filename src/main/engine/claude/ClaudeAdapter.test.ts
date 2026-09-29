@@ -2636,3 +2636,79 @@ describe('ClaudeAdapter 后台 Bash 派发态与收卡', () => {
     await adapter.dispose();
   });
 });
+
+
+// ---------------------------------------------------------------- resume 补拉上下文用量（get_context_usage）
+
+/**
+ * resume 既有会话后适配器主动发一次 get_context_usage 控制请求（SDK 原生通道，
+ * 与 /context 同数据路径），响应到达即 emit 引擎新鲜帧 usage.update（不标 origin），
+ * 让 ContextRing 不等首个回合结束即有读数。回归锚点 —— ① 仅 --resume/--fork-session
+ * 路径发请求，全新会话（--session-id）不发；② success 回执 → usage.update
+ * （used=totalTokens、size=maxTokens，不带 origin）；③ error 回执静默降级（不发
+ * usage.update、不抛错）。挂假 child 捕获 stdin 写出的控制请求，直调 handleLine
+ * 驱动 control_response。
+ */
+describe('ClaudeAdapter resume 补拉上下文用量（get_context_usage）', () => {
+  type ResumeUsageInternals = AdapterInternals & {
+    pullContextUsageOnResume(): void;
+  };
+  /** 挂假 child 并触发 resume 补拉；返回写出的控制请求帧。 */
+  function makeResumeAdapter(opts: { resumeSessionId?: string }): {
+    adapter: ClaudeAdapter;
+    as: ResumeUsageInternals;
+    events: EngineEvent[];
+    written: Json[];
+  } {
+    const events: EngineEvent[] = [];
+    const written: Json[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.', resumeSessionId: opts.resumeSessionId }, (e) => events.push(e));
+    (adapter as unknown as { child: unknown }).child = {
+      stdin: { write: (s: string) => { written.push(JSON.parse(s) as Json); return true; } },
+    };
+    return { adapter, as: adapter as unknown as ResumeUsageInternals, events, written };
+  }
+  const usageUpdates = (events: EngineEvent[]) => events.filter((e) => e.type === 'usage.update');
+
+  it('resume 会话：发 get_context_usage，success 回执 → usage.update（无 origin）', async () => {
+    const { adapter, as, events, written } = makeResumeAdapter({ resumeSessionId: 'eng-1' });
+    as.pullContextUsageOnResume();
+    const req = written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'get_context_usage');
+    expect(req).toBeTruthy();
+    const requestId = String(req!.request_id);
+    expect(requestId.startsWith('ctx-usage-')).toBe(true);
+    // success 回执：used=totalTokens、size=maxTokens（与引擎 percentage 同对值），
+    // 引擎新鲜帧绝不标 origin（resume-seed 是 SessionManager 种子兜底专属）。
+    as.handleLine(line({
+      type: 'control_response',
+      response: { subtype: 'success', request_id: requestId, response: { totalTokens: 43210, maxTokens: 1000000, rawMaxTokens: 1000000, percentage: 4 } },
+    }));
+    const updates = usageUpdates(events);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]).toMatchObject({ used: 43210, size: 1000000 });
+    expect((updates[0] as { origin?: string }).origin).toBeUndefined();
+    await adapter.dispose();
+  });
+
+  it('全新会话不补拉；error 回执静默降级（不发 usage.update、不抛错）', async () => {
+    // 全新会话（无 resumeSessionId）：任何路径都不得发 get_context_usage。
+    const fresh = makeResumeAdapter({});
+    fresh.as.pullContextUsageOnResume();
+    expect(fresh.written.some((w) => w.type === 'control_request')).toBe(false);
+    await fresh.adapter.dispose();
+
+    // resume 会话的 error 回执：静默降级，resume 主流程不受影响。
+    const { adapter, as, events, written } = makeResumeAdapter({ resumeSessionId: 'eng-2' });
+    as.pullContextUsageOnResume();
+    const req = written.find((w) => w.type === 'control_request' && (w.request as Json | undefined)?.subtype === 'get_context_usage');
+    expect(req).toBeTruthy();
+    expect(() =>
+      as.handleLine(line({
+        type: 'control_response',
+        response: { subtype: 'error', request_id: String(req!.request_id), error: 'boom' },
+      })),
+    ).not.toThrow();
+    expect(usageUpdates(events)).toHaveLength(0);
+    await adapter.dispose();
+  });
+});

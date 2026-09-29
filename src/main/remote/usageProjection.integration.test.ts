@@ -88,7 +88,7 @@ function makeSessions(): { sm: SessionManager; windows: number[] } {
   return { sm, windows };
 }
 
-function makeRemote(): { svc: RemoteService; runtime: SessionRuntimeView[] } {
+function makeRemote(usageSeed?: { used: number; size: number }): { svc: RemoteService; runtime: SessionRuntimeView[] } {
   const deps: RemoteServiceDeps = {
     settings: {
       get: () => ({ remote: { enabled: true, relayUrl: '', hostId: '', hostSecretEncrypted: '', devices: [], deviceTrustHours: 168 } }),
@@ -100,6 +100,7 @@ function makeRemote(): { svc: RemoteService; runtime: SessionRuntimeView[] } {
       remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
       // buildRuntimeView 同处读取判拒投影（ShadowGitPill 数据源）；本用例不涉判拒。
       shadowRefusalFor: () => null,
+      usageSnapshotFor: () => usageSeed,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
@@ -157,5 +158,14 @@ describe('上下文占用：适配器 → SessionManager → 手机端 runtime �
     feed({ type: 'usage.update', used: 794_600, size: 1_000_000 });
     feed({ type: 'usage.update', used: 5_000, size: 200_000 });
     expect(usageOf(runtime)).toEqual({ used: 5_000, size: 200_000 });
+  });
+
+  it('⑤ 无事件冷态：buildRuntimeView 回落 SessionManager 种子（恢复会话免跑回合）；事件到达后事件优先', () => {
+    const { svc } = makeRemote({ used: 45_000, size: 200_000 });
+    // 无 usage.update 事件：回落种子（手机端冷连接即见占用）。
+    expect(svc.buildRuntimeView(META).usage).toEqual({ used: 45_000, size: 200_000 });
+    // 事件到达后：事件值（更新鲜）优先于种子。
+    svc.ingestEngineEvents([{ sessionId: SID, event: { type: 'usage.update', used: 60_000, size: 200_000 }, ts: Date.now() }]);
+    expect(svc.buildRuntimeView(META).usage).toEqual({ used: 60_000, size: 200_000 });
   });
 });

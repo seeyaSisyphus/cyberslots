@@ -50,3 +50,35 @@ describe('DshAdapter.snapshotInFlightUsage', () => {
     expect(snap.contextUsed).toBe(60); // 最后一次调用全量（lastCallTotal），非逐步总和
   });
 });
+
+describe('DshAdapter 快照 contextPressure 投影 → usage.update', () => {
+  /** 恢复既有会话（重启/闲置重唤醒/断线重连）时引擎不回推回合级 usage，
+   *  follow 快照的 contextPressure 投影是 ContextRing 即时读数的唯一通道。 */
+  it('带 contextPressure 的快照：立即 emit usage.update（used/size 原样透传）', () => {
+    const { adapter, events } = makeAdapter();
+    const onEvent = (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent;
+    onEvent.call(adapter, {
+      kind: 'followSnapshot', sessionId: 'ses1', cursor: 12, events: [],
+      contextPressure: { used: 45_000, size: 128_000 },
+    });
+    expect(events.filter((e) => e.type === 'usage.update')).toEqual([
+      { type: 'usage.update', used: 45_000, size: 128_000 },
+    ]);
+  });
+
+  it('全新会话无计量（used 缺省/0、size 缺省）或投影缺席：不发 usage.update', () => {
+    const { adapter, events } = makeAdapter();
+    const onEvent = (adapter as unknown as { onEvent: (e: DshNormalizedEvent) => void }).onEvent;
+    const cases: Array<{ used?: number; size?: number } | null | undefined> = [
+      undefined,                        // 快照无 contextPressure 键
+      null,                             // 有键但无计量
+      { size: 128_000 },                // 只有窗口（全新会话）
+      { used: 0, size: 128_000 },       // 零占用
+      { used: 45_000 },                 // 窗口未知（不发 size=0 的假帧）
+    ];
+    for (const contextPressure of cases) {
+      onEvent.call(adapter, { kind: 'followSnapshot', sessionId: 'ses1', cursor: 12, events: [], contextPressure });
+    }
+    expect(events.filter((e) => e.type === 'usage.update')).toHaveLength(0);
+  });
+});

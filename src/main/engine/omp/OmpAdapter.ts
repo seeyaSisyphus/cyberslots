@@ -85,6 +85,7 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
+import { ompSessionFileFor, readResumeUsageSeed } from './resumeUsage';
 import { SubagentUsageTracker, ompSubagentRoot } from './subagentUsage';
 
 const INIT_TIMEOUT_MS = 30_000;
@@ -569,6 +570,16 @@ export class OmpAdapter implements EngineAdapter {
 
     const sess = await this.openSession();
     this.sessionId = sess.sessionId;
+    // resume 成功的会话补一帧真实用量种子：omp ACP 在 resume/bootstrap 不推
+    // usage_update（引擎 #emitBootstrapUpdates 实证），ContextRing 要等首个回合才亮。
+    // 判据 = 本次确实恢复了既有会话（sess.sessionId 等于请求的恢复 id；resume 失败
+    // 降级 newSession 时两者不等，不补）。异步执行不阻塞 start 返回，失败静默降级。
+    if (this.resumeSessionId && sess.sessionId === this.resumeSessionId) {
+      const seedSessionId = sess.sessionId;
+      void Promise.resolve()
+        .then(() => this.seedUsageAfterResume(seedSessionId))
+        .catch(() => undefined);
+    }
     // 子代理用量采集基线：此刻之前出生的子代理转写已由上一实例（或引擎自身折叠）
     // 交代过，只采本次实例盯上之后的增量 —— 供 resume/重启后不重复吞旧内容。
     this.subagentUsage.begin();
@@ -686,6 +697,34 @@ export class OmpAdapter implements EngineAdapter {
     } finally {
       this.suppressReplay = false;
     }
+  }
+
+  /**
+   * resume 后的用量种子补拉（omp ACP resume 不推 usage_update）：读会话文件尾部
+   * 最后一条 assistant 用量锚点（`./resumeUsage`，口径与引擎 session-stats 同源），
+   * 补发一帧 `usage.update`。不标 origin —— 锚点是引擎侧持久化的真实读数，与
+   * kimi refreshStatus / claude get_context_usage 的 resume 补拉同地位（'resume-seed'
+   * 是 SessionManager 从本地消息库推导的兜底帧专属标记）。
+   * size 恒 0 —— 窗口由 SessionManager 管线补齐/异步解析（与压缩回灌同路径）。
+   * 一切失败（文件缺失/无锚点/读失败）只记 debug，绝不影响 resume 主流程。
+   */
+  private seedUsageAfterResume(sessionId: string): void {
+    // 会话已被替换（dispose / respawn）或已有更新读数（同实例 respawn 前跑过回合、
+    // 或种子落地前引擎已推 usage_update）→ 不盖。
+    if (this.disposed || this.sessionId !== sessionId || this.lastUsage) return;
+    const file = ompSessionFileFor(this.opts.cwd, sessionId);
+    if (!file) {
+      log.debug('engine.omp', 'resume usage seed skipped — session file not found', { sessionId });
+      return;
+    }
+    const used = readResumeUsageSeed(file);
+    if (used === undefined) {
+      log.debug('engine.omp', 'resume usage seed skipped — no usage anchor in session file tail', { sessionId });
+      return;
+    }
+    this.lastUsage = { used, size: 0 };
+    log.debug('engine.omp', 'resume usage seed emitted', { sessionId, used });
+    this.emit({ type: 'usage.update', used, size: 0 });
   }
 
   /** 在途用量快照（error/background 收尾终账、优雅退出冲账、周期检查点统一取它）。
