@@ -937,10 +937,17 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   useBackIntercept(showTerm, () => setShowTerm(false), { modal: 'terminal' });
   useBackIntercept(showLive, () => setShowLive(false), { modal: 'live-screen' });
   useBackIntercept(showEnginePicker, () => setShowEnginePicker(false), { modal: 'engine-picker' });
-  // 引擎菜单打开时懒拉 dsh 模式清单（用于把 dsh 展开为模式子项）。只在需要时拉
-  // 一次：目录 RPC 冷启动可达数十秒，不该在进会话时就付这个成本。
+  // 引擎菜单打开时懒拉 dsh 模式清单（用于把 dsh 展开为模式子项）；dsh 会话头部的
+  // 模式徽标也消费它（先显示 preset id、清单到达后升级为友好名）。只在需要时拉一次：
+  // 目录 RPC 冷启动可达数十秒，**全程后台、绝不阻塞渲染**，也不该在进会话时就付这个成本
+  // ——只在「当前就是带 preset 的 dsh 会话」这一条上多开一个触发面。
+  const headerDshPresetId = (() => {
+    const cur = sessions.find((s) => s.id === sessionId);
+    return cur?.engine === 'dsh' ? (cur.agentPreset ?? '') : '';
+  })();
   useEffect(() => {
-    if (!showEnginePicker || dshPresets.length > 0) return;
+    if (dshPresets.length > 0) return;
+    if (!showEnginePicker && !headerDshPresetId) return;
     void client
       .call<RemoteEngineSettingsCatalog>('engine.settingsCatalog', { force: false }, 60_000)
       .then((cat) => {
@@ -948,7 +955,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         if (Array.isArray(list) && list.length) setDshPresets(list);
       })
       .catch(() => undefined);
-  }, [showEnginePicker, dshPresets.length]);
+  }, [showEnginePicker, dshPresets.length, headerDshPresetId]);
   useBackIntercept(showRename, () => setShowRename(false), { modal: 'rename' });
   useBackIntercept(showFiles, () => setShowFiles(false), { modal: 'workspace-files' });
   useBackIntercept(showWs, () => setShowWs(false), { modal: 'workspace' });
@@ -1377,6 +1384,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const cancelJumpRef = useRef<(reason: JumpReason) => void>(() => undefined);
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
+  // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
+  // 手机端没有 hover 可用 → 模式名必须外显。清单在场取友好名，缺席先显示 preset id
+  // （清单后台到达后自动升级），非 dsh / preset 未回填一律不渲染（不拿设置默认值冒充）。
+  const dshModeLabel =
+    session?.engine === 'dsh' && session.agentPreset
+      ? (dshPresets.find((p) => p.id === session.agentPreset)?.label ?? session.agentPreset)
+      : '';
   const runtime = runtimeBySession[sessionId];
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
 
@@ -4728,6 +4742,18 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             >
               <GitBranch size={12} className="shrink-0 self-center" />
             </button>
+          )}
+          {/* dsh 模式徽标（只读）：模式是会话身份、事后改不了，手机端没有 hover 可用
+              —— 模式名必须外显（桌面同款 chip 的文字形态）。非 dsh / preset 未回填不渲染。 */}
+          {dshModeLabel && (
+            <span
+              aria-label={`${t('agentPreset')}: ${dshModeLabel}`}
+              className="flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px]"
+              style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+            >
+              <EngineIcon engine="dsh" size={12} className="shrink-0 self-center" />
+              <span className="max-w-[68px] truncate">{dshModeLabel}</span>
+            </span>
           )}
           {sessionCrons.length > 0 && (
             <button

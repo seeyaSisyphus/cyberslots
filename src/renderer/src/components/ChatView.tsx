@@ -59,6 +59,7 @@ import DotMenu from './DotMenu';
 import SessionWorkspaceDialog from './workspace/SessionWorkspaceDialog';
 import WorktreeMigrateDialog from './WorktreeMigrateDialog';
 import WorktreeBranchChip from './WorktreeBranchChip';
+import DshModeChip from './DshModeChip';
 import { SessionUsageChip } from './SessionUsageChip';
 import { nextRunAtAny } from './mission/cronNext';
 import { BrandHero, BrandSpinner } from './brand';
@@ -802,6 +803,8 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             </Tip>
           )}
           {meta?.worktree && <WorktreeBranchChip sessionId={sessionId} worktree={meta.worktree} />}
+          {/* dsh 模式 chip（只读）：模式是会话身份、事后不可改，且没有别的显示面 */}
+          <DshModeChip meta={meta} />
           <div className="flex-1" />
           <SessionUsageChip sessionId={sessionId} />
           <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching} awaiting={meta?.status === 'awaiting'} />
