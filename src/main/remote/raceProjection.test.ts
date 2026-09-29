@@ -3,10 +3,20 @@
  * （状态/活动/冲线判定/等待决策位图；方案全文不外发）。
  */
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+
+vi.mock('../engine/claude/resolveClaude', () => ({
+  // 可控 SSOT stub：真实 readClaudeAliasModelMap 读 ~/.claude/settings.json。
+  readClaudeAliasModelMap: vi.fn(() => MOCK_CLAUDE_MAP),
+}));
 
 import type { RaceGroup } from '@shared/race';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
+
+const MOCK_CLAUDE_MAP: Record<string, { actualId: string; label?: string }> = {
+  sonnet: { actualId: 'deepseek-v4-pro', label: 'deepseek-v4-pro' },
+  opus: { actualId: 'opus' },
+};
 
 import type { SessionManager } from '../engine/SessionManager';
 import { buildRaceContextSeed, toRemoteRaceGroup } from './raceProjection';
@@ -195,5 +205,30 @@ describe('raceProjection · toRemoteRaceGroup', () => {
     expect(long).toContain('y'.repeat(100));
     expect(long).not.toContain('z'.repeat(100));
     expect(long).toContain('已省略');
+  });
+});
+
+describe('raceProjection · claude 别名映射投影', () => {
+  it('角色里有 claude 时下发 modelLabels（别名槽位 → 真实模型名）', () => {
+    const g = makeRace({
+      roles: {
+        racerA: { engine: 'codex', modelId: 'gpt-5' },
+        racerB: { engine: 'claude', modelId: 'sonnet' },
+        judge: { engine: 'claude', modelId: 'sonnet' },
+        builder: { engine: 'codex', modelId: 'gpt-5' },
+        auditor: { engine: 'claude', modelId: 'sonnet' },
+      },
+    });
+    const r = toRemoteRaceGroup(g, sessionsMock({}, []));
+    // 只带被转接的槽位（opus 未映射不出条目），手机端据此把 sonnet 显示成
+    // deepseek-v4-pro —— 少了这份投影手机只能显示裸别名。
+    expect(r.modelLabels).toEqual({ sonnet: 'deepseek-v4-pro' });
+    // 下发值仍是别名槽位（展示专用，绝不参与路由）。
+    expect(r.roles.racerB?.modelId).toBe('sonnet');
+  });
+
+  it('角色里没有 claude 时不投影 modelLabels（不白读盘）', () => {
+    const r = toRemoteRaceGroup(makeRace(), sessionsMock({}, []));
+    expect(r.modelLabels).toBeUndefined();
   });
 });

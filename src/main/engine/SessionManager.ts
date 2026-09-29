@@ -9,19 +9,22 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync, mkdir as mkdirAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchHandover, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
 import { BUILTIN_SUBAGENT_ROLES, mergedSubagentRoles } from '@shared/subagentPresets';
-import { normalizeTurnUsage } from '@shared/usageSummary';
+import { isInheritedTurnEnd, normalizeTurnUsage } from '@shared/usageSummary';
+import { stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
+import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
+import { stripEchoedCommand } from '@shared/shellCommand';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
@@ -32,7 +35,6 @@ import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
 import { ChangeTracker } from './changeTracker';
-import type { ShadowRefusal } from './shadowGit';
 import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
@@ -42,13 +44,16 @@ import type { MessageOp } from '@shared/messageOps';
 import { log } from '../log/logger';
 import { writeJsonAtomicSync } from '../util/atomicFile';
 import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
-import { UsageLedger, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
+import { UsageLedger, usageRowFpVariants, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
+import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phantomCheckpointRows';
 import type { DirectUsageRecorder } from '../usage/directUsage';
 import { OpencodeAdapter } from './opencode/OpencodeAdapter';
 import { OmpAdapter } from './omp/OmpAdapter';
 import { fetchOmpCatalogCached } from './omp/resolveOmp';
 import { AntigravityAdapter } from './antigravity/AntigravityAdapter';
 import { ClaudeAdapter } from './claude/ClaudeAdapter';
+import { baselineSnapshots, cumulativeRowView, diffLedgerRows, repairCumulativeClaudeUsage } from './claude/cumulativeUsageRepair';
+import { repairUsageInputNormalization } from './usageInputNormalization';
 import { resolveClaudeActualModelId } from './claude/resolveClaude';
 import type { OpencodeServerHost } from './opencode/OpencodeServerHost';
 import type { OpencodeEventHub } from './opencode/OpencodeEventHub';
@@ -86,9 +91,10 @@ import { contextOverflowNotice } from '@shared/contextWindowNotice';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
-import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, replaySeedBudget, serializeHistory, serializeHistoryWithStats } from './historySeed';
+import { formatEngineSwitchTitle, formatEngineSwitchDetail, type EngineSwitchDividerMode } from '@shared/engineSwitch';
+import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistory, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
-import { claudeProjectSlug, claudeTranscriptSupported, encodeClaudeTranscript, writeClaudeTranscript, type ClaudeCodecStats } from './codec/claudeCodec';
+import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -115,10 +121,19 @@ interface LiveSession {
  *  disposeAll 时清。刻意**不放** SessionMeta（它会
  *  整表落 sessions.json —— 真实种子统计没有必要持久化），也**不改** forkToEngine
  *  的返回形状（SessionMeta 被 IPC/RPC 契约锁定）。只有 cron 运行台账需要它：
- *  无人值守场景里台账是唯一披露面，而轮内硬截断（truncated）无法从 plan 推算。 */
+ *  无人值守场景里台账是唯一披露面，而轮内硬截断（truncated）无法从 plan 推算。
+ *
+ *  **两个时刻**（时序对消费方有语义）：文件级原生档 / 文本档在 fork 时就写**实测**回执；
+ *  协议级档（opencode）fork 时只能写一份**预置**回执（轮数取预检真值、seedChars 0、
+ *  native:true —— cron 台账在 fork 返回后立刻取它，缺席会落 plan 推算分支并算出
+ *  estTokens=0 的假账），注入有结果后被真 stats 覆盖；注入没走成则整条撤掉
+ *（回执缺席 = 回落自身推算，此刻 contextSeed 已是真值）。 */
 export interface EngineHandoverReceipt {
-  /** 本次交接实际使用的档位。 */
-  mode: 'full' | 'recent';
+  /** 本次交接实际使用的档位（值域见 @shared/types 的 EngineSwitchHandoverMode）。
+   *  keep-prose 档下 `turns` 仍是**实带轮数**（该档正文全留，正常 = 历史总轮数）、
+   *  `droppedTurns` 只反映「正文自身超预算」那层回落、`truncated` 照旧单独披露；
+   *  真正的取舍在「工具输出留了几条」。 */
+  mode: EngineSwitchHandoverMode;
   /** **实带**轮数（= SeedStats.turns − SeedStats.droppedTurns；后者是历史口径的
    *  总轮数，别混用）。实测值，非按 plan 推算。 */
   turns: number;
@@ -127,18 +142,31 @@ export interface EngineHandoverReceipt {
   /** 轮内尾部硬截断：单轮超长时 droppedTurns 可为 0 而本值为真。 */
   truncated: boolean;
   /** 真实种子字符数（含视觉转写）；estTokens 由调用方按此换算。
-   *  **原生档例外**：该值是落盘 JSONL 的字符数，含 base64 图片（一张 4MB 截图 ≈ 5.6M
-   *  字符），按 1 token/字符 换算成 token 会离谱夸大（真实图片 token 按尺寸计，约 1–2k）。
+   *  **原生档例外**：该值是「产物串」的字符数，与文本种子**不同质**，按 1 token/字符
+   *  换算成 token 会离谱夸大。两种原生产物形态都如此：
+   *  · 文本 JSONL 档（claude / codex / omp）：是落盘 JSONL 的字符数，含 base64 图片
+   *    （一张 4MB 截图 ≈ 5.6M 字符；真实图片 token 按尺寸计，约 1–2k）；
+   *  · 二进制帧档（**dsh**）：产物是 zstd 帧拼接，`artifact` 由 base64 承载 → 该值是
+   *    **base64 串的字符数**（既不是 JSONL 字符数，也不是 token；真字节数看
+   *    `stats.extra.diskBytes`）。
    *  消费方见 `native` 为真时**不得**把它当 token 估算，改用 nativeStats 的件数披露。 */
   seedChars: number;
   /** 是否走原生 transcript 交接（codec）：为真时 seedChars 不可用于 token 换算。 */
   native: boolean;
   /** 原生档的结构件数（文本档缺省）：台账/公告据此如实披露交接了什么。 */
   nativeStats?: { toolCalls: number; images: number; imagesSkipped: number };
+  /** keep-prose 档的真实取舍（2026-09-27 补）：保留完整输出的工具调用条数 / 只剩标题行
+   *  的条数 / 其中子代理与任务卡结论条数（豁免切点、永远保留）。
+   *  **为什么必须有**：该档 `droppedTurns` 正常为 0，没有这三个数，无人值守场景（cron）
+   *  裁掉上千条工具输出在台账上完全不可见 —— 那正是本仓库定义的「静默的有损交接」。
+   *  非 keep-prose 档缺席。 */
+  keptToolOutputs?: number;
+  droppedToolOutputs?: number;
+  keptSubagentOutputs?: number;
 }
 
 /**
- * 会话 meta 的**广播**投影：剥掉 contextSeed。
+ * 会话 meta 的**广播**投影：剥掉 contextSeed 与协议级交接待注入标记。
  *
  * 为什么只剥广播、不剥落盘：contextSeed 是一次性的上下文种子，重启后新会话的
  * 首条 prompt 仍要靠它重播（投递成功才清），`sessions.json` 是它的持久化真源 ——
@@ -147,12 +175,19 @@ export interface EngineHandoverReceipt {
  * 远程旁路早已走 settingsProjection 的 toSessionSummary 剥离口径），单条种子却
  * 可达 1.2M 字符（SEED_ABSOLUTE_MAX_CHARS）—— 每次会话元数据变更整表搬运纯属
  * 白烧 IPC。
+ *
+ * `nativeHandoverPending` 一并剥掉（**明确排除**，不是漏掉）：它同样是「重启后仍要
+ * 生效」的一次性内部标记（落盘不可剥），但纯属主进程与 codec 之间的状态 ——
+ * 两端渲染层不消费（交接进度由切换分割线/公告文本承担），下发只会暴露一个引擎
+ * 内部概念。远程侧另走 toSessionSummary 白名单，天然不含它（见其注释）。
  */
 export function projectMetasForBroadcast(metas: SessionMeta[]): SessionMeta[] {
   return metas.map((m) => {
-    if (m.contextSeed === undefined) return m; // 绝大多数会话无种子：原引用直出
+    // 绝大多数会话两字段皆无：原引用直出（避免每次广播整表深拷贝）。
+    if (m.contextSeed === undefined && m.nativeHandoverPending === undefined) return m;
     const copy: SessionMeta = { ...m };
     delete copy.contextSeed;
+    delete copy.nativeHandoverPending;
     return copy;
   });
 }
@@ -503,8 +538,15 @@ export class SessionManager {
    *  折叠落库，渲染层只是同一份折叠的展示侧、永不落盘——渲染层卡顿/崩溃不再
    *  影响数据安全（2026-09-20 渲染层冻结 33 分钟致磁盘停更事故的根治）。 */
   private readonly messageStore = new MessageStore(
-    () => join(app.getPath('userData'), 'messages'),
-    reconcilePersistedMessages,
+    // 与 `metaFile` 同因：目录**构造期**捕获（此处是惰性闭包，首次调用发生在
+    // 构造函数体之后，届时 `this.userDataDir` 已落定）。写成现取
+    // `app.getPath('userData')` 会让迟到写落到别的用例目录 —— 本套件
+    // `messageStore.test.ts` 的 `managers[]` + `flushMessageWrites()` 收尾
+    // 正是为对抗这个形态（见该文件头注释的 A/B 撞车实录）。
+    () => join(this.userDataDir, 'messages'),
+    // 会话创建时刻经闭包从 sessions 现取（meta 已在构造期 loadPersistedMetas 落定）：
+    // 它是「哪些行是 fork/换引擎继承来的」判据（见 `@shared/usageSummary`）。
+    (messages, sessionId) => reconcileLoadedMessages(messages, this.sessions.get(sessionId)?.meta.createdAt),
   );
   /** modes.update 折叠需要「事件生效前的 planMode」：meta 分支先更新会丢旧值，
    *  在该分支先 stash 到这里，foldCtxFor 消费后清除。 */
@@ -534,12 +576,34 @@ export class SessionManager {
   /** sessions.json 异步写串行链。 */
   private metaWriteChain: Promise<void> = Promise.resolve();
   private persistMetasTimer: ReturnType<typeof setTimeout> | null = null;
+  /** 本实例的数据目录（构造期取一次，与上方三个 UsageLedger 同源）。
+   *
+   *  为什么必须**构造期**取而不是写盘时现取：`persistMetas()` 是 200ms 防抖、
+   *  `persistUsageRowCacheNow()` 更是 2s 防抖 —— 定时器回调里再 `app.getPath()`
+   *  拿到的是**回调执行那一刻**的目录。生产里 `resolveUserDataDir()` 只在
+   *  app ready 前 `setPath` 一次，二者恒等；但测试用可变的模块级 `state.dir`
+   *  切目录，于是上一个管理器的迟到定时器会把**它的**会话表写进**下一个用例**的
+   *  目录（实测：B 用例的 sessions.json 里只有 A 的会话 → 读回 undefined 断言失败；
+   *  且 rename 落在 afterEach 删目录之后 → ENOENT 噪音）。这属「用例间经真实 FS
+   *  串味」，与被测逻辑无关；构造期捕获让实例只写自己的目录，结构上不可能串味。 */
+  private readonly userDataDir: string;
   /** 挂起（改子代理配置 / 空闲收口）后尚未死透的 dispose：下次 spawn 前串行等，
    *  防旧进程残留状态锁把新进程打崩（见 awaitAdapterDisposal）。 */
   private readonly adapterDisposals = new Map<string, Promise<void>>();
   /** 最近一次 usage.update 的 {used,size} 快照 —— 切模型即时同步窗口
    *  （syncContextWindowForModel）的数据源；会话删除时清理。 */
   private readonly lastUsageSnapshot = new Map<string, { used: number; size: number }>();
+  /** 本回合带着种子发出、且**尚未判定**是否该保留它（见 promptInner 的种子存活标记）。
+   *  由 onEngineEvent 的 turn.ended(error) 分支置位 → 清种子那一步据此跳过。 */
+  private readonly seedPreserve = new Set<string>();
+  /** 上面那轮的**失败判定结果**：turn.ended(error) 置入，promptInner 消费后即删。
+   *  与 seedPreserve 分开的理由见 promptInner 的注释（不能拿「标记还在」当「失败了」）。 */
+  private readonly seedErroredTurns = new Set<string>();
+  /** 在途的补种 promise（键 = 会话 id）。**反应式降级**（adapter 发现 resume 目标缺失）
+   *  触发补种时，窗口未知要异步解析目录（最长 2.5s）—— 而用户看到错误卡后往往**立刻**
+   *  重发，那一发会落在补种完成之前 → 投出一条没有种子的裸消息（无声失忆）。
+   *  promptInner 拼种子前 await 它，保证「说好要重播」的那一发真的带上了历史。 */
+  private readonly seedInflight = new Map<string, Promise<unknown>>();
   /** 共享 server 引擎「改不了」不做缓存：归属随时可能翻转（用户先改设置、之后
    *  才开 kimi 会话触发 adopt；或外部实例被停掉后自有 server 接管），缓存会留下
    *  永不消散的假「未应用」/ 漏报。判据见 subagentApplyDegradedFor。 */
@@ -553,9 +617,10 @@ export class SessionManager {
     private readonly dshCatalog: DshCatalogService,
     private readonly directUsage: DirectUsageRecorder,
   ) {
-    this.usageLedger = new UsageLedger(join(app.getPath('userData'), 'usage-ledger.json'));
-    this.usageRollbackLedger = new UsageLedger(join(app.getPath('userData'), 'usage-rollback-ledger.json'));
-    this.usageCheckpointLedger = new UsageLedger(join(app.getPath('userData'), 'usage-checkpoint-ledger.json'));
+    this.userDataDir = app.getPath('userData');
+    this.usageLedger = new UsageLedger(join(this.userDataDir, 'usage-ledger.json'));
+    this.usageRollbackLedger = new UsageLedger(join(this.userDataDir, 'usage-rollback-ledger.json'));
+    this.usageCheckpointLedger = new UsageLedger(join(this.userDataDir, 'usage-checkpoint-ledger.json'));
     this.loadPersistedMetas();
     this.loadUsageRowCache();
     this.scheduleWarmupUsageRowCache();
@@ -573,7 +638,7 @@ export class SessionManager {
     // 影子 git 容量闸门：阈值同步 + 判拒会话公告（防整盘 cwd 把 userData 所在盘塞满）。
     // settings 无订阅机制，阈值运行期改动最迟下次启动生效。
     this.changes.setLimits(this.settings.get().shadowGit);
-    this.changes.onShadowRefused = (root, refusal) => this.announceShadowRefused(root, refusal);
+    this.changes.onShadowRefused = (root, refusal) => this.publishShadowRefusal(root, refusal);
   }
 
   /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
@@ -1060,6 +1125,13 @@ export class SessionManager {
       workspaceRoots: effectiveRoots,
       worktree: worktreeMeta,
       raceId: req.raceId,
+      // 赛马角色会话的宿主挂接：角色会话在数据上仍是独立会话（引擎/模型/
+      // 权限各自独立），但它是宿主对话的**家族成员** —— 宿主行的排序靠
+      // 排序期家族时间戳冒泡带动（computeFamilyTimestamps，宇宙取全量会话）。
+      // 不写这一环，赛马跑得再久宿主对话的 updatedAt 也不动，按更新时间
+      // 排序时用户根本找不到自己刚发起的赛马（2026-09-25 用户实证）。
+      // 注意：只挂 family 关系，绝不物理改写宿主 updatedAt（红线见契约 22）。
+      parentId: req.raceId ? req.parentSessionId : undefined,
       // 初始 contextSeed：多根工作区提示 +（仅无真 system 注入面的引擎）每引擎
       // 系统提示词降级前缀。claude/omp/codex 有真注入面（buildAdapter 里走
       // --append-system-prompt / developer_instructions），这里不重复塞。
@@ -1086,9 +1158,16 @@ export class SessionManager {
       effort: req.effort || (req.engine === 'antigravity' ? undefined : settings.engineDefaults?.[req.engine]?.effort) || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
       permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
-      // dsh 只对接 minimal preset（无 plan-mode 插件）：无论全局默认还是请求
-      // 显式指定，dsh 会话都不进入 Plan。
+      // dsh 恒不进 Plan：本程序未接其 plan 通道（PLAN_MODE_SUPPORT.dsh=false，
+      // 理由见该表注释），与 preset 无关 —— 无论全局默认还是请求显式指定都回落 false。
       planMode: PLAN_MODE_SUPPORT[req.engine] ? (req.planMode ?? settings.defaultPlanMode) : false,
+      // dsh agent preset 回退链（同 modelId/effort 口径）：请求显式 → 每引擎默认
+      // → undefined（由 dsh 侧 roster 默认兜底）。**不硬编码 'standard'** —— 否则
+      // dsh 改默认时本程序会钉死旧值。非 dsh 引擎恒 undefined。
+      agentPreset:
+        req.engine === 'dsh'
+          ? (req.agentPreset || settings.engineDefaults?.dsh?.agentPreset || undefined)
+          : undefined,
       status: 'starting',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -1706,7 +1785,38 @@ export class SessionManager {
     // 截止线在引擎启动完成后才起算（await runtime 后赋值）：引擎 spawn/握手
     // 可能数十秒，若从 prompt 开始起算会把 deadline 吃掉，使早已完成的
     // 转写也被降级丢弃。
+    // 若补种正在途中（反应式降级刚触发、窗口还在异步解析）→ 等它就位再拼，否则这一发
+    // 会是没有种子的裸消息（用户看到错误卡后立刻重发的场景，见 seedInflight 注释）。
+    // **必须在下面的 `if (s.meta.contextSeed)` 之前** —— 补种未完成时那个字段还是空的，
+    // 放在分支里等于永远等不到（审核 M2 的原始形态）。
+    const pendingSeedWrite = this.seedInflight.get(s.meta.id);
+    if (pendingSeedWrite) await pendingSeedWrite;
     if (s.meta.contextSeed) {
+      // **预投递闸门**（S6）：种子按「生成那一刻的窗口」算过预算，但发出去之前模型可能
+      // 已被切成小窗（1M 窗口生成的 500k 种子 + 切到 128k 模型 = 必然超窗）。超窗的后果
+      // 不是「截断」而是**整条请求发不出去**，比丢历史更糟 —— 故按**当前**预算重生成收窄。
+      //
+      // **只对「降级补种」种子生效，绝不碰「切引擎交接」种子**（2026-09-26 审核阻断）：
+      // 交接种子是用户在预检框里显式选定、并由分割线/回执/台账如实披露过口径的
+      //（`handoverSeedBudget` 用 0.75 余量、全量档甚至不限）；而新建的交接会话此刻
+      // `contextWindow` 未写、内存快照为空 → 闸门会算出 40k 地板，把 100k 的交接种子
+      // 静默砍成 35k —— 那正是「静默的有损交接」本身。
+      // 判据**两条并集**：① 内存回执存在（进程内、精确）；② 持久化标记
+      // `contextSeedIsHandover`（跨重启/首发失败后种子被保留的两种情形 —— 回执不落盘，
+      // 单靠①会在「fork 后首发前重启」时失效，审核第二轮指出的残余）。
+      if (!this.handoverReceipts.has(s.meta.id) && s.meta.contextSeedIsHandover !== true) {
+        const budgetNow = this.replaySeedBudgetForSync(s.meta.id);
+        if (s.meta.contextSeed.length > budgetNow) {
+          const shrunk = serializeHistoryFitted(this.getMessages(s.meta.id), undefined, budgetNow);
+          log.warn('session', 'contextSeed exceeds current window budget — regenerating narrower', {
+            sessionId: s.meta.id,
+            seedChars: s.meta.contextSeed.length,
+            budget: budgetNow,
+          });
+          s.meta.contextSeed = shrunk.text;
+          this.persistMetas();
+        }
+      }
       seedAttached = true;
       engineText = `${s.meta.contextSeed}\n\n用户消息：${text}`;
     } else if (route) {
@@ -1890,12 +2000,27 @@ export class SessionManager {
       // 期间会话可能已进入 running/awaiting；自动发送必须按最新状态拒绝。
       this.guardAutomatedPrompt(s, origin);
       markDispatched();
+      // **种子存活标记**（S6）：有些引擎的 provider 错误**不抛出** —— 它们 catch 吞错、
+      // 发一条 error 事件与 turn.ended(error) 后**正常返回**（omp 实测如此）。此时下面
+      // 「投递成功即清种子」会照常执行，而这一轮其实失败了 → 种子在最需要它的时刻被销毁，
+      // 用户重发时已无历史可播。故先挂标记，由 onEngineEvent 的 turn.ended 分支在
+      // 「本回合以 error 收尾」时置 preserve（见该处注释），这里据此保留种子。
+      if (seedAttached) this.seedPreserve.add(s.meta.id);
       await s.adapter?.prompt(engineText, engineAttachments, effort);
       // Clear the one-shot seed only after a successful dispatch: when the
       // adapter throws (rpc closed / disposed / busy), the message never
       // reached the engine and the seed must survive for the retry.
-      if (seedAttached) {
+      // 另加「回合以 error 收尾」这一路（见上）：那种情况下消息**已送达**但没跑成，
+      // 种子留着让下一条消息仍能带上历史，否则就是无声失忆。
+      // **只认「本回合真的报过 error」**，不认「标记还在」—— 后者在「适配器 resolve 了
+      // 但一个 turn.ended 都没发」的静默路径上会把种子永久留住（一次性种子语义被破坏，
+      // 且每条消息都重复附带全量历史）。故用「回合开始时的回合号 + 该回合是否报错」判定。
+      const erred = this.seedErroredTurns.delete(s.meta.id);
+      this.seedPreserve.delete(s.meta.id);
+      if (seedAttached && !erred) {
         s.meta.contextSeed = undefined;
+        // 交接种子的持久化标记与种子同生共死（否则重启后闸门会误豁免一条降级补种种子）。
+        s.meta.contextSeedIsHandover = undefined;
         this.persistMetas();
       }
       // 交接回执与种子同生命周期：**投递成功即清**。刻意放在 seedAttached 之外 ——
@@ -1915,6 +2040,11 @@ export class SessionManager {
         );
       }
       log.error('session', 'prompt turn failed', { sessionId, ms: Date.now() - promptStart }, err);
+      // 抛错路径也要清种子存活标记（审核次要项④）：不清会残留到下一个 turn.ended，
+      // 期间把一个**无关的**失败回合误判成「带种子失败」而白留种子。种子本身在抛错时
+      // 按既有语义**保留**（消息没送达，留着等重试）。
+      this.seedPreserve.delete(s.meta.id);
+      this.seedErroredTurns.delete(s.meta.id);
       throw err;
     }
     this.touch(s.meta);
@@ -2010,10 +2140,51 @@ export class SessionManager {
       // 上一次挂起（改子代理配置 / 空闲收口）的 dispose 可能还没死透 —— 必须
       // 串行等待，否则热重启会撞旧进程残留的状态文件锁（codex sqlite state）。
       await this.awaitAdapterDisposal(s.meta.id);
+      // **claude 毒 id 预检**（2026-09-26 真机事故）：claude 的 engineSessionId 是
+      // 我方**预生成**的 UUID，而 CLI 只有真正处理过消息才落盘 transcript —— 若某次
+      // 降级换上 id 后 10 分钟内没有 prompt 送达就被 idle-sweep 回收，文件从未创建。
+      // 此后每次唤醒都拿这个不存在的 id 去 `--resume`，CLI 1.4s 秒退、engine-exited
+      // 只摘 adapter 不清 id → 无限循环（实测 20 分钟，靠手机端每次打开会话的 warmUp
+      // 反复驱动）。
+      // 为什么既有「resume 静默降级补种」（见下方 pendingSeed 段）救不了：claude 的
+      // `start()` 是**乐观返回**（spawn 后立即回 id，不等握手），降级发生在 1.4s 后的
+      // exit 回调里，那时补种判定早已跑完 → `prior !== new` 恒不成立。
+      // 故在**这里**做存在性预检：只清 `engineSessionId`、**保留局部 priorEngineSessionId**
+      // ——于是 wasResume 仍为真、补种分支自然命中，历史照常重播，一次自愈。
+      // 跳过两种「id 尚不该存在」的形态：fork 待分支（id 由 --fork-session 惰性建立）、
+      // 协议级待注入（transcript 由 codec 预写）。
+      if (
+        s.meta.engine === 'claude' &&
+        s.meta.engineSessionId &&
+        !s.meta.forkPendingFromId &&
+        !s.meta.nativeHandoverPending &&
+        !findClaudeTranscript(s.meta.engineSessionId)
+      ) {
+        log.warn('session', 'resume target transcript missing — starting fresh with seeded history', {
+          sessionId: s.meta.id,
+          staleEngineSessionId: s.meta.engineSessionId,
+          localMessages: this.getMessages(s.meta.id).length,
+        });
+        s.meta.engineSessionId = undefined;
+      }
       adapter = await this.buildAdapter(s.meta, s.meta.engineSessionId);
       s.adapter = adapter;
       // 新适配器代：局部 turnId 从 1 重计 → 以会话已知最大回合号续号。
       this.turnIdBase.set(s.meta.id, this.sessionMaxTurnId(s.meta.id));
+      // ★ 冷启动窗口下发（2026-09-27 实测事故）：适配器是**每次唤醒重建**的（空闲
+      // 收口 idle-sweep / 崩溃热重启），而窗口字段（claude `lastContextSize`、dsh
+      // `contextMax`）是实例内存、重建即归零。零值窗口只在引擎自报后才被填上 ——
+      // 但压缩卡片文案是在 `compact_boundary` 处理器里**当场**用该字段算的，比
+      // 引擎自报（以及 SessionManager 的 size=0 补齐回灌）早一个事件：
+      // 实测 f47c3a47 空闲收口后重唤醒 → 立刻 /compact，卡片退化成
+      // 「1020k → 10.0k tokens · 释放 1010k」，百分比整块消失；占用环随后自愈，
+      // 只有这张卡永久缺百分比。
+      // 故在**任何 prompt/compact 可下达之前**（start() 之后就有下达通道）把主进程
+      // 已知窗口推给新实例。取值与 `replaySeedBudgetForSync` **同一表达式**（内存
+      // 快照 → 持久化 meta），不新增第二份口径；幂等，且引擎自报仍照常覆盖
+      // （claude `reportedCw > 0` 优先，见其 setContextWindow 注释）。
+      const knownWindow = this.lastUsageSnapshot.get(s.meta.id)?.size || s.meta.contextWindow;
+      if (knownWindow && knownWindow > 0) adapter.setContextWindow?.(knownWindow);
       // 能力快照：单一真源 = adapter 可选方法存在性（同一引擎不同通道
       // 能力不同，如 kimi KAP/ACP）— UI 据此显隐 goal/steer 等控件。
       s.meta.capabilities = {
@@ -2047,6 +2218,12 @@ export class SessionManager {
       // cwd 绑死引擎的会话存储锚点：本次建链时的 cwd。合流回源/迁移换目录后
       // 与 meta.cwd 失配 → buildAdapter 据此跳过必败的 resume。
       if (CWD_BOUND_SESSION_ENGINES.has(s.meta.engine)) s.meta.engineSessionCwd = s.meta.cwd;
+      // ★ 协议级原生交接的**延迟注入**（为只有 inject 没有 encode 的 codec 准备）：
+      // 「引擎会话已建好（上面拿到 engineSessionId）+ 首条 prompt 还没派发」正是
+      // 注入的唯一窗口 —— 契约见 SessionMeta.nativeHandoverPending。
+      // 注意：必须在下面「静默降级补种」之前跑完（注入失败会写 contextSeed，
+      // 那条分支会看到 pendingSeed 从而不重复灌）。
+      await this.injectPendingNativeHandover(s, adapter);
       // 恢复静默降级兜底：adapter 内部 resume 失败（或被 cwd 失配跳过）会自降级
       // 新建引擎会话并返回全新 id（kimi KAP/ACP openSession catch 兜底、omp/dsh
       // 同族）——此刻上一轮 prompt 早已清掉 contextSeed，引擎侧又是白纸，用户
@@ -2061,29 +2238,34 @@ export class SessionManager {
       // 种子**：此刻引擎侧白纸、本地却有完整历史，不补就是无声失忆（分割线还宣称
       // 「原生交接 N 轮」）。故放开为「无待注入种子时，分支会话同样补」。
       const pendingSeed = s.meta.contextSeed;
+      // 「分支会话」判据必须排除赛马角色会话：角色会话自 2026-09-25 起带
+      // parentId（宿主家族挂接，供排序期家族冒泡），但它**不是 fork 分支**
+      // —— 它的 contextSeed 是引擎初始化种子而非继承历史，不适用「分支已带
+      // 种子、再灌即双份」的豁免。漏排会让角色会话在种子未消费时丢掉补种。
+      const isForkBranch = (!!s.meta.parentId && !s.meta.raceId) || !!s.meta.chained;
       if (
         wasResume &&
         priorEngineSessionId &&
         priorEngineSessionId !== engineSessionId &&
-        (!pendingSeed || (!s.meta.parentId && !s.meta.chained)) &&
+        (!pendingSeed || !isForkBranch) &&
         this.getMessages(s.meta.id).length > 0
       ) {
-        // 预算 = 本会话已知窗口的一半（可投递性优先）：种子是作为**一条消息**
-        // 塞给引擎的，超出窗口就根本发不出去（实测大会话全量种子 7,000 万字符）。
-        // 比旧行为（恒 40k）更完整，又不会因「全量」把引擎打爆。
-        const seed = serializeHistoryWithStats(this.getMessages(s.meta.id), undefined, {
-          budget: replaySeedBudget(this.lastUsageSnapshot.get(s.meta.id)?.size),
-        }).text;
-        const existing = s.meta.contextSeed;
-        if (!existing?.startsWith(seed)) {
-          s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
+        // 序列化与预算口径收在 seedHistoryFor（**单一实现**：协议级注入失败回落
+        // 也走同一句 —— 两处必须给同一份历史完整度）。
+        // await：该方法现为 async（窗口可能要异步解析），且下面要拿它的真账做披露。
+        const seeded = await this.seedHistoryFor(s.meta.id);
+        if (seeded.wrote) {
           log.warn('session', 'engine resume silently downgraded to a fresh session — history serialized into contextSeed', {
             sessionId: s.meta.id,
             engine: s.meta.engine,
             priorEngineSessionId,
             engineSessionId,
-            contextSeedChars: s.meta.contextSeed.length,
+            contextSeedChars: s.meta.contextSeed?.length ?? 0,
+            budget: seeded.budget,
           });
+          // **降级不静默**：引擎侧上下文确实丢了，必须让用户知道丢了什么、还剩什么。
+          // 走既有 appendSystemNote（→ noteAppended → 手机端 refetch），双端零新 UI。
+          await this.announceSeedDowngrade(s.meta.id, s.meta.engine, seeded.stats, seeded.budget);
         }
       }
       s.meta.status = 'idle';
@@ -2591,6 +2773,17 @@ export class SessionManager {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
       if (ok.length) this.textedImages.set(id, new Set(ok));
     }
+    // **fork 的种子也走统一策略**（2026-09-27 用户口径：各位置一律「能无损则无损，
+    // 不够则最大可能保留信息」）：装得下走全量档；装不下走 keep-prose（正文全留、
+    // 子代理结论全留，只裁早期工具输出的原文）。**不再用分层档** —— 那会让长历史的
+    // fork 分支只保住最近 6 轮正文。
+    // 预算与切引擎 keep-prose **同源**（`handoverSeedBudget(窗口)`）；窗口解析先看
+    // `meta.contextWindow` 持久化值（该会话历史上解析成功过就不必再问目录），
+    // 目录不可用时回落 40k 地板（声明值，非猜值）——此时仍有损但保住正文。
+    const forkBudget = useSeed ? await this.forkSeedBudgetFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : 0;
+    const forkSeed = useSeed
+      ? serializeHistoryFitted(history, seedImages, forkBudget)
+      : undefined;
     // Fork 锚点：种子历史中最后一条 user 消息——供渲染层 seam 行与 tab tooltip
     // 展示分叉位置及「在主对话中定位」跳转，fork 时一次性快照。
     const forkAnchor = [...history].reverse().find((m) => m.kind === 'user') as
@@ -2625,6 +2818,10 @@ export class SessionManager {
       worktree: forkedWorktree ?? src.meta.worktree,
       modelId: src.meta.modelId,
       effort: src.meta.effort,
+      // dsh agent preset 沿源会话（同引擎 fork/sidechat 的分支跑同一模式）。
+      // 漏登记则分支丢 preset → 降级为种子重放时会落 dsh roster 默认，
+      // 与源会话实跑不同模式（主路径靠适配器响应回写自愈，但种子路径不会）。
+      agentPreset: src.meta.agentPreset,
         subagentOverrides: src.meta.subagentOverrides,
 
       permissionMode: src.meta.permissionMode,
@@ -2636,7 +2833,17 @@ export class SessionManager {
       sidechat: opts?.sidechat || undefined, // 临时分支：不入侧栏，只活在 SideChatPanel
       chained: undefined, // 分支不折叠父会话（区别于 forkToEngine）
       // 原生分叉（native 或 claudeFork）无需重放种子；否则注入历史。
-      contextSeed: useSeed ? serializeHistory(history, seedImages) : undefined,
+      // 装得下 → 全量档（信息无损）；装不下 → keep-prose（正文全留 + 子代理结论全留）。
+      contextSeed: forkSeed?.text,
+      // 交接标记（供预投递闸门豁免判据）**无条件**置位 —— 与切引擎的 keep-prose 档同口径
+      //（见 forkToEngineInner 里的同名字段）。判据从「裁过东西」改成「有种子」是必需的：
+      // fork 的种子同样是按窗口预算（handoverSeedBudget）算出来的，而闸门豁免只认
+      //「内存回执 ∪ 该标记」，fork 这条路**从不写回执**——于是
+      //   · 只被尾部硬截断（droppedTurns/droppedToolOutputs 均为 0，地板本身超预算）、或
+      //   · 无损但长度落在 (replaySeedBudget, handoverSeedBudget] 区间
+      // 的 fork 种子会在首发时被闸门按半窗预算**静默**收窄，而 fork 没有分割线、没有回执
+      // 台账，收窄了用户与日志都看不到（正是用户口径要根除的「静默有损」）。
+      ...(forkSeed?.text ? { contextSeedIsHandover: true } : {}),
       forkSeedCount: history.length, // 面板隐藏这段继承历史，仅显示分支内新问答
       forkAnchorId: forkAnchor?.id,
       forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
@@ -2680,11 +2887,13 @@ export class SessionManager {
     engine: SessionMeta['engine'],
     opts?: EngineSwitchOptions,
   ): Promise<SessionMeta> {
-    // 单飞键必须把交接档位算进去：同一次点击的重复请求汇合，但「全量」与
-    // 「只带最近 N 轮」是两次不同的用户决策，绝不能互相吞掉对方的结果。
+    // 单飞键必须把交接档位**逐档**算进去：同一次点击的重复请求汇合，但「全量」、
+    // 「只带最近 N 轮」与「正文全留」是三次不同的用户决策，绝不能互相吞掉对方的结果
+    //（此前 keep-prose 被折叠进 'full' 键：并发的两个档会有一个拿到另一个档的产物，
+    // 调用方以为切的是自己选的档，台账还会把别人的 mode 记成自己的）。
     const ho = opts?.handover;
-    const hoKey = ho?.mode === 'recent' ? `recent:${Math.max(1, Math.floor(ho.turns))}` : 'full';
-    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${hoKey}`;
+    const hoKey = ho?.mode ?? 'full';
+    const key = `${sessionId}->${engine}:${opts?.modelId ?? ''}:${opts?.effort ?? ''}:${opts?.agentPreset ?? ''}:${hoKey}`;
     const inflight = this.forkEngineInflight.get(key);
     if (inflight) return inflight;
     const task = this.forkToEngineInner(sessionId, engine, opts);
@@ -2697,7 +2906,7 @@ export class SessionManager {
   }
 
   /**
-   * 切引擎的目标模型/思考档解析 —— **唯一真源**：`planEngineSwitch`（预检）
+   * 切引擎的目标模型/思考档/preset 解析 —— **唯一真源**：`planEngineSwitch`（预检）
    * 与 `forkToEngineInner`（真切）必须完全同链，否则预检量的是 A 模型的窗口、
    * 实际切到 B 模型，闸门形同虚设。链同 create 的默认链（settings.engineDefaults）：
    * opts 显式值 > 目标引擎配置默认（仅真正换引擎时）> 当前会话值（同引擎续聊）。
@@ -2706,15 +2915,26 @@ export class SessionManager {
     src: { meta: SessionMeta },
     engine: SessionMeta['engine'],
     opts?: EngineSwitchOptions,
-  ): { engineChanged: boolean; targetModel: string; targetEffort: string | undefined } {
+  ): { engineChanged: boolean; targetModel: string; targetEffort: string | undefined; targetPreset: string | undefined } {
     const engineChanged = engine !== src.meta.engine;
     const defaults = this.settings.get().engineDefaults?.[engine];
     const defaultsModel = opts?.modelId || (defaults?.modelId ?? '');
     const defaultsEffort = opts?.effort !== undefined ? (opts.effort || undefined) : (defaults?.effort || undefined);
+    // preset 仅 dsh 有概念：非 dsh 目标恒 undefined —— 否则 dsh→claude 会把
+    // agentPreset 残带进 claude 的 meta 并随投影外泄。同引擎腿沿源会话值
+    // （与 modelId/effort 同构）：不沿则 dsh→dsh 的 fork 会先降档到 codec 的
+    // minimal 兜底、再靠响应回写翻正（结果对但过程有噪声）。
+    const targetPreset =
+      engine !== 'dsh'
+        ? undefined
+        : opts?.agentPreset ||
+          (engineChanged ? defaults?.agentPreset || undefined : src.meta.agentPreset) ||
+          undefined;
     return {
       engineChanged,
       targetModel: opts?.modelId || (engineChanged ? defaultsModel : src.meta.modelId),
       targetEffort: opts?.effort !== undefined ? (opts.effort || undefined) : (engineChanged ? defaultsEffort : src.meta.effort),
+      targetPreset,
     };
   }
 
@@ -2730,6 +2950,13 @@ export class SessionManager {
     sessionId: string,
     engine: SessionMeta['engine'],
     opts?: EngineSwitchOptions,
+    /** 要不要算「正文全留」档的取舍（`EngineSwitchPlan.keepProseFit`）：**双端决策框要，
+     *  内部调用不要**。它是 over 档唯一的重活（逐条量工具输出 + 一次真渲染，大历史实测
+     *  数十到数百毫秒且占主进程），而 fork 侧与 cron 只用到 window/tier/turns/estTokens
+     *  —— 顺手算一遍等于白付一次整份序列化的钱（fork 内再调一次）。
+     *  它**只服务双端决策框**：台账/回执/公告读的都是 fork 时的真种子统计，与这里无关
+     *  （cron 台账读 `handoverReceipt`，不是 plan）。 */
+    needProseFit = true,
   ): Promise<EngineSwitchPlan> {
     const src = this.require(sessionId);
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
@@ -2751,7 +2978,8 @@ export class SessionManager {
     // 仅在投递成功后才清种子 → 永久残留）。超过任何现实窗口可容量的种子，
     // 无论窗口是否已知一律按 over 拒绝。
     if (seedChars > SEED_ABSOLUTE_MAX_CHARS) {
-      return { tier: 'over', ...base, ...(window && window > 0 ? { window, ratio: estTokens / window } : {}) };
+      const over: EngineSwitchPlan = { tier: 'over', ...base, ...(window && window > 0 ? { window, ratio: estTokens / window } : {}) };
+      return { ...over, ...(needProseFit ? this.keepProseFitFor(over, history, engine) : {}) };
     }
     if (!window || window <= 0) return { tier: 'unknown', ...base };
     // 判「装得下」必须对着**可用窗口**（窗口扣掉引擎自身开销的预留），否则会在
@@ -2760,46 +2988,127 @@ export class SessionManager {
     const usable = window * (1 - SEED_RESERVE_RATIO);
     const ratio = estTokens / window;
     const tier = estTokens <= usable * SEED_TIGHT_RATIO ? 'ok' : estTokens <= usable ? 'tight' : 'over';
-    return { tier, ...base, window, ratio };
+    const plan: EngineSwitchPlan = { tier, ...base, window, ratio };
+    return { ...plan, ...(needProseFit ? this.keepProseFitFor(plan, history, engine) : {}) };
+  }
+
+  /** over 档的出路测算：**窗口已知**时给出「正文全留、工具输出按预算回填」档的确切
+   *  取舍（保留几条完整输出、丢掉几条、是否另有整轮省略/硬截断）。
+   *
+   *  **单一真源**：forkToEngineInner 的 keep-prose 档用**同一个函数、同一个预算**
+   *  （handoverSeedBudget(plan.window)）生成种子 —— 框里显示的数字即切完真正带过去的量。
+   *  窗口未知（或窗口 ≤0）时返回空：没有分母就没有预算，此时双端**不给这一档**
+   *（改为说明原因 + 只剩「取消」），不编一个数出来（契约：不猜值）。
+   *
+   *  **一处已知且必须披露的偏离**：预检不跑历史图片转写（转写要网络、要钱，而预检
+   *  必须能在用户确认前随意调用），fork 侧会把转写描述真写进种子 —— 两者共用同一个
+   *  预算，故**含图会话**的 keptToolOutputs 只是上界（实际 ≤ 它）。这一层由
+   *  `EngineSwitchFit.historyImagesBridged` 带出去，双端据此加一句披露；不含图转写的
+   *  会话两条路径逐字符相同。 */
+  private keepProseFitFor(plan: EngineSwitchPlan, history: UnifiedMessage[], engine: SessionMeta['engine']): { keepProseFit?: EngineSwitchFit } {
+    if (plan.tier !== 'over') return {};
+    const window = plan.window;
+    if (!window || window <= 0) return {};
+    const fit = serializeHistoryFitted(history, undefined, handoverSeedBudget(window));
+    return {
+      keepProseFit: {
+        seedChars: fit.text.length,
+        keptToolOutputs: fit.keptToolOutputs,
+        droppedToolOutputs: fit.droppedToolOutputs,
+        droppedTurns: fit.droppedTurns,
+        truncated: fit.truncated,
+        keptSubagentOutputs: fit.keptSubagentOutputs,
+        // 与 fork 侧逐字同源的三项前置（`transcribeHistoryImagesFor` 的 `cfg.enabled &&
+        // visionTools` + 它内部 `transcribeHistoryImages` 的 `isVisionTarget`）：只在
+        // 真会走转写时提示「数字是上界」。漏掉 isVisionTarget 那一项，就会对「视觉没配
+        // 到目标引擎/模型」的会话刷一句假免责 —— 而切完分割线报的正是框里那个数，用户
+        // 读到的是一句自相矛盾的声明。
+        historyImagesBridged:
+          !!this.visionTools &&
+          isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, plan.targetModelId)) &&
+          collectImagePaths(history).length > 0,
+      },
+    };
   }
 
   /**
-   * claude 原生 transcript 交接（最高保真档）：把统一消息日志（IR）合成为
-   * **claude 自己的**会话文件 `~/.claude/projects/<slug(cwd)>/<engineSessionId>.jsonl`，
-   * 让新会话首条 prompt 的 `--resume <engineSessionId>` 把历史当**自己的真回合**
-   * 读（真 tool_use/tool_result 配对、真图片块），取代「压成一段纯文本种子」。
-   * 格式可行性由探针 scripts/probe-claude-transcript-synth.mjs 实测（全 PASS）。
+   * 原生交接（最高保真档）：把统一消息日志（IR）经目标引擎的 codec 合成为
+   * **该引擎自己的**会话文件（claude → `~/.claude/projects/<slug>/<id>.jsonl`；
+   * codex → `<CODEX_HOME>/sessions/<Y>/<M>/<D>/rollout-<ts>-<id>.jsonl`），让新
+   * 会话首条 prompt 的 resume 把历史当**自己的真回合**读（真工具配对、真图片块），
+   * 取代「压成一段纯文本种子」。格式可行性由各引擎的探针实测
+   *（claude: scripts/probe-claude-transcript-synth.mjs；codex: .dev/probe-codex-synth.mjs）。
    *
-   * 返回 undefined = **没有**走原生档（能力闸门不放行 / 编码抛错 / 写盘失败），
-   * 调用方一律回落文本种子。失败必须留痕：compatAudit（降级记账）+ log.warn ——
-   * 「禁静默吞错」是硬契约，用户可见披露另由分割线承担（文案随 native 统计变化）。
+   * **引擎差异全在 codec 里**，本方法只跑同一条流程：
+   *   可用性闸门 → 仲裁引擎侧 id（codec 自持的查重）→ encode → materialize 落盘。
+   * 因此「哪些引擎能原生交接、各自边界如何」由 `codecFor` 注册表 + 各 codec 的
+   * `capability` 决定，本方法不认识任何具体格式。
    *
-   * 项目目录与同引擎 fork（forkClaudeTranscript）同源：`homedir()/.claude/projects`
-   * 下按同一个 slug 规则定位 —— 两处若分叉，resume 会找不到文件而**静默开新会话**
-   *（ClaudeAdapter 对 resume 目标缺失只 log.warn），历史看着像凭空丢了。
+   * 返回 undefined = **没有**走原生档（闸门不放行 / id 仲裁失败 / 编码抛错 /
+   * 写盘失败），调用方一律回落文本种子。失败必须留痕：compatAudit（降级记账）+
+   * log.warn —— 「禁静默吞错」是硬契约，用户可见披露另由分割线承担
+   *（文案随 native 统计与 `capability.images` 变化）。
+   *
+   * 产物路径与同引擎 fork 同源（claude 走 `claudeProjectSlug`、codex 走 sessions
+   * 分区）：两处若分叉，resume 会找不到文件而**静默开新会话**（适配器对 resume
+   * 目标缺失只 log.warn），历史看着像凭空丢了 —— 故路径规则只在各 codec 里写一次。
    */
-  private nativeClaudeHandover(
+  private nativeHandover(
+    codec: NativeCodec,
     cwd: string,
     model: string,
     history: UnifiedMessage[],
-  ): { engineSessionId: string; chars: number; stats: ClaudeCodecStats } | undefined {
-    if (!claudeTranscriptSupported()) {
-      // 能力闸门关（未来按 CLI 版本收口时才会走到）：不留静默 —— 记账 + 告警。
-      compatAudit.record('claude', 'rejected-method', 'native transcript handover not supported by this CLI/build');
-      log.warn('session', 'native transcript handover unsupported, falling back to text seed', { cwd });
+    agentPreset?: string,
+  ): { engineSessionId: string; chars: number; path: string; stats: NativeCodecStats } | undefined {
+    if (codec.available && !codec.available()) {
+      // 能力闸门关（CLI 版本不在本程序支持的区间时才会走到）：不留静默 —— 记账 + 告警。
+      // 记账带**具体原因**（dsh 的协议/存储两道版本闸门各有下限，见 resolveDsh）：
+      // 一律同一句话会让「协议够但存储格式不够」这种最容易被误判成 bug 的情形查不动。
+      const reason = codec.unavailableReason?.() ?? 'native transcript handover not supported by this CLI/build';
+      compatAudit.record(codec.engine, 'rejected-method', `native transcript handover not supported by this CLI/build: ${reason}`);
+      log.warn('session', 'native transcript handover unsupported, falling back to text seed', {
+        engine: codec.engine,
+        cwd,
+        reason,
+        note: codec.capability.note,
+      });
       return undefined;
     }
-    // 新会话的引擎侧 id 由**我们**预生成：它既是 `--resume <id>` 的目标，也是
-    // 文件名 —— 两者不同源就 resume 不到（claude 不接受「指定 id 但文件叫别的」）。
-    const engineSessionId = randomUUID();
+    // 新会话的引擎侧 id 由 codec 仲裁（缺省实现 = 随机 UUID）：它既是 resume 的
+    // 目标，也是产物文件名的主键 —— 两者不同源就 resume 不到（引擎不接受「指定
+    // id 但文件叫别的」）。codex 一侧还要查它自己的线程索引，避免产物被静默忽略。
+    // 本方法只服务**文件级** codec（有 encode + materialize）。协议级（只有 inject）
+    // 不走这里：它没有产物，且引擎会话此刻还不存在 → 由 forkToEngineInner 落
+    // `nativeHandoverPending` 标记、startRuntimeInner 的 injectPendingNativeHandover
+    // 在会话建好后注入。缺 encode/materialize 都视为调用方传错了 codec。
+    if (!codec.encode || !codec.materialize) {
+      throw new Error(`codec ${codec.engine} is protocol-level (no encode/materialize) — use the pending-inject path`);
+    }
+    const ctx: NativeCodecContext = {
+      sessionId: randomUUID(),
+      cwd,
+      model,
+      // agent preset（仅 dsh 消费）：写进会话 header 的创建事实，必须与适配器
+      // `session/create` 请求同源 —— 否则引擎按 header 收编、与请求值冲突。
+      agentPreset,
+      // 一次交接共用一个时间基准：**omp 的会话 id 前 48bit 必须等于产物文件名里的
+      // 毫秒时间戳**（探针实测的合成范式）。三处调用（newSessionId / encode /
+      // materialize）各自 Date.now() 会跨毫秒 → 不变量破裂。claude/codex 不受影响
+      // （它们各自的时间戳语义不变，只是从「每次取当前毫秒」变成「整次交接同一毫秒」）。
+      now: Date.now(),
+    };
     try {
-      const { jsonl, stats } = encodeClaudeTranscript(history, { sessionId: engineSessionId, cwd, model });
-      const path = writeClaudeTranscript(join(homedir(), '.claude', 'projects', claudeProjectSlug(cwd)), engineSessionId, jsonl);
+      if (codec.newSessionId) ctx.sessionId = codec.newSessionId(ctx);
+      const { artifact, stats } = codec.encode(history, ctx);
+      const path = codec.materialize(artifact, ctx);
       // 披露口径与文本种子**同单位**（字符数）：回执的 seedChars 被 cron 台账按
-      // 1 token/字符换算，两档换单位会让台账数字悄悄变味。
-      const chars = jsonl.length;
-      log.info('session', 'native claude transcript synthesized', {
-        engineSessionId,
+      // 1 token/字符换算，两档换单位会让台账数字悄悄变味。注意 `artifact` 对**二进制
+      // 产物**的引擎（dsh）是 base64 承载的帧串 → 这里量到的是 base64 长度（虚高 1/3，
+      // 且不是 JSONL 字符数）；真字节数由 codec 在 `stats.extra.diskBytes` 里另报。
+      const chars = artifact.length;
+      log.info('session', 'native session artifact synthesized', {
+        engine: codec.engine,
+        engineSessionId: ctx.sessionId,
         path,
         chars,
         turns: stats.turns,
@@ -2807,15 +3116,357 @@ export class SessionManager {
         images: stats.images,
         imagesSkipped: stats.imagesSkipped,
         skipped: stats.skipped,
+        // 引擎特有的补充披露（如 codex 的 threadIdIndex / historyMode）原样透传。
+        ...(stats.extra ?? {}),
       });
-      return { engineSessionId, chars, stats };
+      return { engineSessionId: ctx.sessionId, chars, path, stats };
     } catch (err) {
       // CompatAuditKind 只有四档（unknown-event/rejected-method/parse-error/model-drift）：
       // 本地「合成/落盘失败」最贴近 parse-error（我方解析/编码链路出错），不新增枚举。
-      compatAudit.record('claude', 'parse-error', `native handover failed: ${err instanceof Error ? err.message : String(err)}`);
-      log.warn('session', 'native claude transcript handover failed, falling back to text seed', { cwd, engineSessionId }, err);
+      compatAudit.record(codec.engine, 'parse-error', `native handover failed: ${err instanceof Error ? err.message : String(err)}`);
+      log.warn('session', 'native transcript handover failed, falling back to text seed', {
+        engine: codec.engine,
+        cwd,
+        engineSessionId: ctx.sessionId,
+      }, err);
       return undefined;
     }
+  }
+
+  /**
+   * **协议级**原生交接的延迟注入（只有 `inject` 没有 `encode` 的 codec）。
+   *
+   * 为什么是延迟的：协议级把历史注入一个**已存在**的引擎会话 —— 切引擎那一刻会话
+   * 还没建（id 由适配器建会话时给），所以 fork 只能落一个持久化标记
+   *（`SessionMeta.nativeHandoverPending`），等这里（引擎会话已建好、首条 prompt 还
+   * 没派发）再注入。**本方法就是那个唯一窗口**，幂等：标记先清后注入（注入失败也不
+   * 会重试 —— 回落文本种子是终态，重试会两面都灌）。
+   *
+   * 失败一律回落文本种子（走既有机制：与下面「静默降级补种」同一函数与预算
+   * `replaySeedBudget`）——**不静默**：compatAudit + log.warn + 会话内公告。
+   * 注意本档在 fork 时**没跑历史图片转写**（与文件级原生档一致：转写只在文本档有
+   * 意义），故回落种子不含图片描述文字，与「resume 静默降级补种」同款。
+   *
+   * **已登记的协议级 codec**：opencode（`opencodeCodec`，格式面由
+   * `.dev/probe-opencode-synth.mjs` 探针实证）→ 这条路径在真机上可达。流程本身由
+   * `SessionManager.nativeInject.test.ts`（假协议级 codec，锁骨架）与
+   * `OpencodeNativeInject.test.ts`（真 codec + 假传输层）两个套件锁住。
+   */
+  private async injectPendingNativeHandover(s: LiveSession, adapter: EngineAdapter): Promise<void> {
+    const engine = s.meta.nativeHandoverPending;
+    if (!engine) return;
+    const sessionId = s.meta.id;
+    // 一次性标记：**先清**再干活（无论成败都不再重试 —— 见方法注释），清完落盘。
+    s.meta.nativeHandoverPending = undefined;
+    this.persistMetas();
+    // 标记与当前引擎不一致（引擎被换成别的/旧数据残留）：陈旧标记不能再注入，但也
+    // **不能只丢不管** —— 目标会话此刻是白纸，丢完不补种就是「历史凭空消失且无留痕」。
+    // 记账 + 补种，与其它回落分支同一口径（静默的假无损正是这一波要根除的问题）。
+    if (engine !== s.meta.engine) {
+      log.warn('session', 'stale native handover pending marker dropped', { sessionId, pendingEngine: engine, engine: s.meta.engine });
+      compatAudit.record(
+        engine,
+        'rejected-method',
+        `stale native handover marker dropped (session engine is now ${s.meta.engine}) — falling back to text seed`,
+      );
+      this.dropPendingHandoverReceipt(sessionId);
+      await this.seedHistoryFor(sessionId);
+      return;
+    }
+    const codec = codecFor(engine);
+    if (!codec?.inject || codec.encode) {
+      // 注册表契约变了（或该引擎现在没有协议级 codec）：不静默 —— 记账 + 告警 + 补种。
+      compatAudit.record(engine, 'rejected-method', 'protocol-level native injection unavailable for this engine');
+      log.warn('session', 'native injection pending but no protocol-level codec — falling back to text seed', {
+        sessionId,
+        engine,
+      });
+      this.dropPendingHandoverReceipt(sessionId);
+      await this.seedHistoryFor(sessionId);
+      return;
+    }
+    // codec 自带的可用性闸门（与文件级 nativeHandover 同一口径）：闸门关 = 本环境
+    // 下这条路没被实证可用 → 不注入、记账、回落种子。**闸门在 codec 手里，调用方
+    // 不能替它判** —— 「适配器有没有 transport」是另一件事（下一道闸门）。
+    if (codec.available && !codec.available()) {
+      compatAudit.record(engine, 'rejected-method', 'protocol-level native injection not supported in this environment');
+      log.warn('session', 'native injection pending but codec availability gate is closed — falling back to text seed', {
+        sessionId,
+        engine,
+        note: codec.capability.note,
+      });
+      this.dropPendingHandoverReceipt(sessionId);
+      await this.seedHistoryFor(sessionId);
+      return;
+    }
+    const engineSessionId = s.meta.engineSessionId;
+    if (!engineSessionId) {
+      // 走到这里说明适配器 `start()` 没给出引擎会话 id（异常契约）：没有注入目标
+      // —— 按失败处理（不猜一个 id 去写）。
+      compatAudit.record(engine, 'rejected-method', 'adapter returned no engine session id for injection');
+      log.warn('session', 'native injection skipped: no engine session id — falling back to text seed', { sessionId, engine });
+      this.dropPendingHandoverReceipt(sessionId);
+      await this.seedHistoryFor(sessionId);
+      return;
+    }
+    const history = this.getMessages(sessionId);
+    if (!history.length) {
+      // 无历史可注（fork 后被 undo 清空等）：与其它回落分支同口径撤掉预置回执 ——
+      // 否则台账会留下「走了原生交接」的账，而事实上什么都没交接。
+      log.info('session', 'native injection skipped: no history to inject', { sessionId, engine });
+      this.dropPendingHandoverReceipt(sessionId);
+      return;
+    }
+    // transport = 适配器提供的**不透明**句柄（各 codec 自知其形状）。缺席 = 该适配器
+    // 没有协议级注入面 → 按失败处理（不猜、不降级成别的通道）。
+    const transport = adapter.nativeInjectTransport?.();
+    if (transport === undefined) {
+      compatAudit.record(engine, 'rejected-method', 'adapter provides no native inject transport');
+      log.warn('session', 'native injection skipped: adapter has no inject transport — falling back to text seed', { sessionId, engine });
+      this.dropPendingHandoverReceipt(sessionId);
+      await this.seedHistoryFor(sessionId);
+      return;
+    }
+    try {
+      const ctx: NativeCodecContext & { transport: unknown } = {
+        sessionId: engineSessionId,
+        cwd: s.meta.cwd,
+        model: s.meta.modelId,
+        now: Date.now(),
+        transport,
+      };
+      const stats = await codec.inject(history, ctx);
+      // 成功回执（与文件级同口径：cron 台账据此如实披露交接了什么）。协议级没有
+      // 「产物字符数」可言 → seedChars 记 0，且 native:true 已声明该值不可用于
+      // token 换算（cron 见 native 即跳过 estTokens，见 CronService）。
+      this.handoverReceipts.set(sessionId, {
+        mode: 'full',
+        turns: stats.turns,
+        droppedTurns: 0,
+        truncated: false,
+        seedChars: 0,
+        native: true,
+        nativeStats: { toolCalls: stats.toolCalls, images: stats.images, imagesSkipped: stats.imagesSkipped },
+      });
+      log.info('session', 'native injection into engine session completed', {
+        sessionId,
+        engine,
+        engineSessionId: ctx.sessionId,
+        turns: stats.turns,
+        toolCalls: stats.toolCalls,
+        images: stats.images,
+        imagesSkipped: stats.imagesSkipped,
+        skipped: stats.skipped,
+        ...(stats.extra ?? {}),
+      });
+      // 分割线在 fork 时只能写「待注入」（那一刻还不知道轮数）—— 这里补一条真账，
+      // 否则用户永远看不到这次到底注入了多少（诚实回执契约）。
+      const capImages = codec.capability.images;
+      // 图片子句按**该引擎声明的能力**分两支（能力是唯一开关，不按引擎名硬编码）：
+      //   · images:true：报「N 张图片」，**没能内联**的那部分（超张数/超字节/坏字节）
+      //     另加「、M 张未内联」—— 两个数字同源于 images/imagesSkipped；
+      //   · images:false：图片**没有**内联（退化为路径文本，信息不丢），但用户仍有权
+      //     知道这次有多少张图没进上下文 → 只报「K 张图片未内联（退化为路径）」，
+      //     不报「0 张图片」（那会被读成「这次一张图都没有」）。
+      // 出现在哪一支**完全由 capability 决定**：当前注册表五个引擎都声明 true
+      //（claude/codex/omp/dsh/opencode 各有探针），下一支只剩「格式里装不下图」的
+      // 未来引擎与测试里的假 codec 会走到 —— 它必须在（能力驱动的意思就是不该删）。
+      // 两支的 K=0 都不拼这一句（避免被读成「这个格式装不下图」的自白，那是 capability.note 的事）。
+      const notInlinedZh = !capImages && stats.imagesSkipped ? `、${stats.imagesSkipped} 张图片未内联（退化为路径）` : '';
+      const notInlinedEn = !capImages && stats.imagesSkipped ? `, ${stats.imagesSkipped} images not inlined (fell back to paths)` : '';
+      const detailZh = capImages
+        ? `${stats.toolCalls} 次工具调用、${stats.images} 张图片${stats.imagesSkipped ? `、${stats.imagesSkipped} 张未内联` : ''}`
+        : `${stats.toolCalls} 次工具调用${notInlinedZh}`;
+      const detailEn = capImages
+        ? `${stats.toolCalls} tool calls, ${stats.images} images${stats.imagesSkipped ? `, ${stats.imagesSkipped} not inlined` : ''}`
+        : `${stats.toolCalls} tool calls${notInlinedEn}`;
+      await this.appendSystemNote(sessionId, {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          `✓ 原生注入完成：${stats.turns} 轮（${detailZh}）。`,
+          `✓ Native injection complete: ${stats.turns} turns (${detailEn}).`,
+        ),
+        createdAt: Date.now(),
+      });
+    } catch (err) {
+      // 回落文本种子 + 留痕（**不静默**）。CompatAuditKind 四档里最贴近 parse-error
+      //（我方注入链路出错），与 nativeHandover 的失败分支同一口径。
+      compatAudit.record(engine, 'parse-error', `native injection failed: ${err instanceof Error ? err.message : String(err)}`);
+      log.warn('session', 'native injection failed, falling back to text seed', { sessionId, engine }, err);
+      this.dropPendingHandoverReceipt(sessionId);
+      await this.seedHistoryFor(sessionId);
+      await this.appendSystemNote(sessionId, {
+        kind: 'system',
+        id: randomUUID(),
+        turnId: -1,
+        text: L(
+          '⚠ 原生注入未能核实（回读超时或不通过）：已回落为文本种子交接（历史仍会作为一条消息带给目标引擎，结构保真度较低）。注意：目标引擎**可能已收到**那份合成历史（真实失败与「写进去了但读不到」无法在客户端区分）——若发现上下文重复，可回退本次切换。',
+          '⚠ Native injection could not be verified (read-back timed out or mismatched): fell back to a text-seed handover (history is still delivered as one message, with lower structural fidelity). Note: the target engine **may already have received** the synthesized history (a real failure and a "written but unreadable" case are indistinguishable client-side) — if you see duplicated context, revert this switch.',
+        ),
+        createdAt: Date.now(),
+      });
+    }
+  }
+
+  /**
+   * 撤掉 fork 时为协议级交接预写的回执（见 `forkToEngineInner` 的 pendingInject 分支）。
+   *
+   * 为什么是「撤」而不是「改成文本账」：那份回执此刻为真的只有「排定了原生注入」这一句；
+   * 任何回落分支都意味着注入**没有发生**，留着 `native:true` 的回执等于宣称走了原生档
+   * —— 与事实（回落文本种子）相反。撤掉后回执缺席，消费方回落自身推算（此刻
+   * `contextSeed` 已由 `seedHistoryFor` 写好，那才是真值）。
+   * cron 台账在 `forkToEngine` 返回后**立刻**取过回执并落账，撤掉不影响已落的账
+   *（那一笔账的语义是「排定了原生交接」，由 pending 回执如实表达；注入结果只能靠
+   * 会话内公告与日志披露 —— cron 无法等到首条 prompt 投递之后）。
+   */
+  private dropPendingHandoverReceipt(sessionId: string): void {
+    this.handoverReceipts.delete(sessionId);
+  }
+
+  /**
+   * 「引擎侧上下文降级 → 本地历史重播」的**如实披露**（双端同达：走 appendSystemNote →
+   * noteAppended → 手机端 refetch）。
+   *
+   * 为什么必须说：降级本身是自愈（好），但用户看到的表象是「AI 突然不记得前面聊过什么」
+   * ——不披露就变成「无声失忆」，而本仓库的成文原则是「静默的有损交接必须根除」。
+   * 数字全部来自 `SeedStats` 真账（不编）：带了几轮、其中几轮完整、子代理结论几条、
+   * 早期工具输出裁了多少、是否另有截断；并说明「磁盘文件不受影响」以免用户以为代码丢了。
+   */
+  private async announceSeedDowngrade(
+    sessionId: string,
+    engine: SessionMeta['engine'],
+    stats: SeedStats | undefined,
+    budget: number | undefined,
+  ): Promise<void> {
+    if (!stats) return;
+    const kept = Math.max(0, stats.turns - stats.droppedTurns);
+    const label = ENGINE_LABELS[engine] ?? engine;
+    const zh =
+      `⚠ ${label} 未能恢复自己的会话记录，已按新会话继续，并把本地历史重播为上下文：` +
+      `${kept}/${stats.turns} 轮完整带上（提问与回答原文、${stats.keptSubagentOutputs} 条子代理结论、` +
+      `最近 ${stats.keptToolOutputs} 条工具输出原文）` +
+      (stats.droppedToolOutputs > 0 ? `；较早的 ${stats.droppedToolOutputs} 条工具输出只留标题行` : '') +
+      (stats.droppedTurns > 0 ? `；最早 ${stats.droppedTurns} 轮只保留提问清单` : '') +
+      (stats.truncated ? '；另有尾部截断' : '') +
+      `（预算 ${budget ?? 0} 字符）。磁盘上的文件是当前真实状态、不受影响；` +
+      `若回答显得「失忆」，缺的是早期工具输出的原文，可在本机重新查看或让它重新读取文件。`;
+    const en =
+      `⚠ ${label} could not restore its own session; continuing in a fresh one with local history replayed as context: ` +
+      `${kept}/${stats.turns} turns carried in full (questions and answers verbatim, ${stats.keptSubagentOutputs} subagent conclusions, ` +
+      `the latest ${stats.keptToolOutputs} tool outputs)` +
+      (stats.droppedToolOutputs > 0 ? `; the earlier ${stats.droppedToolOutputs} tool outputs kept only as headlines` : '') +
+      (stats.droppedTurns > 0 ? `; the earliest ${stats.droppedTurns} turns reduced to their question list` : '') +
+      (stats.truncated ? '; plus a tail truncation' : '') +
+      ` (budget ${budget ?? 0} chars). Files on disk are unaffected and current; ` +
+      `if answers look amnesiac, what is missing is the raw text of early tool outputs.`;
+    await this.appendSystemNote(sessionId, {
+      kind: 'system',
+      id: randomUUID(),
+      turnId: -1,
+      text: L(zh, en),
+      createdAt: Date.now(),
+    });
+  }
+
+  /**
+   * 「丢上下文→重播」的**窗口感知预算**（同步两源版）：内存快照 → 持久化
+   * `meta.contextWindow` → 缺省（`replaySeedBudget(undefined)` = 40k 地板）。
+   *
+   * 为什么要有它（2026-09-26 事故）：预算 = 窗口的一半，而窗口此前只从**运行时内存**
+   * `lastUsageSnapshot` 取 —— 重启即空 → 实测 22 次降级里 16 次的种子字符精确贴着
+   * 40000（全量 3.37M 的 1.2%）。加上持久化层后，重启后的首个回合就能按真实窗口给。
+   * 需要目录解析（第三源）时用 async 版 `replaySeedBudgetFor`。
+   */
+  private replaySeedBudgetForSync(sessionId: string): number {
+    const s = this.sessions.get(sessionId);
+    const window = this.lastUsageSnapshot.get(sessionId)?.size || s?.meta.contextWindow;
+    return replaySeedBudget(window);
+  }
+
+  /** 同上，但**多一路目录解析**（`resolveModelContextWindow`，带 2.5s 超时）——用于
+   *  async 上下文（补种、undo）。超时/失败即回落同步两源，绝不阻塞主流程超过 2.5s。 */
+  private async replaySeedBudgetFor(sessionId: string): Promise<number> {
+    const sync = this.replaySeedBudgetForSync(sessionId);
+    const s = this.sessions.get(sessionId);
+    // 已知窗口（内存或持久化）就不再花那 2.5s —— 目录值不会更可信。
+    if (!s || (this.lastUsageSnapshot.get(sessionId)?.size ?? 0) > 0 || (s.meta.contextWindow ?? 0) > 0) return sync;
+    // 记下请求时的模型：解析返回后据此判「期间是否切了模型」（见下方回写守卫）。
+    const modelAtRequest = s.meta.modelId;
+    const size = await Promise.race([
+      resolveModelContextWindow(s.meta.engine, s.meta.modelId, {
+        opencodeHost: this.opencodeHost,
+        dshCatalog: this.dshCatalog,
+      }),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
+    ]).catch(() => undefined);
+    // **解析到就回写持久化**（2026-09-26 审核主要项）：不回写的话，同步预算（预投递闸门
+    // 用的那两源）永远看不到这个窗口 → 刚按 500k 生成的种子会在投递前被闸门按 40k 地板
+    // 砍回去，「窗口感知预算」在最后一刻自我作废。变更守卫防 churn。
+    // **另核 modelId 未变**（审核新3）：解析在途（≤2.5s）用户切了模型时，写进去的是旧模型
+    // 的窗口；与 syncContextWindowForModel 的 A→B→A 守卫同款（下个 usage.update 也会自愈，
+    // 但期间按错窗口算种子预算不该发生）。
+    if (size && size > 0 && s.meta.modelId === modelAtRequest && s.meta.contextWindow !== size) {
+      s.meta.contextWindow = size;
+      this.persistMetas();
+    }
+    return replaySeedBudget(size);
+  }
+
+  /** fork 的种子预算（决策 B，2026-09-27）：**优先持久化窗口** → 目录解析（带超时）
+   *  → `handoverSeedBudget(undefined)` = 40k 地板。
+   *
+   *  为什么要「持久化优先」：opencode/dsh 的窗口来自运行时目录服务（`getCatalog`/`get`），
+   *  服务未起或模型不在目录时都返回空目录 —— 此时只要该会话**历史上成功解析过一次**
+   *  （值已落 `meta.contextWindow`），就不该白白落 40k 地板（「一次成功，长期受益」）。
+   *  目录解析失败会留痕（区分「目录空」与「模型未命中」），这是排查「为何落 40k」的唯一线索。 */
+  private async forkSeedBudgetFor(engine: SessionMeta['engine'], modelId: string, persisted?: number): Promise<number> {
+    if (persisted && persisted > 0) return handoverSeedBudget(persisted);
+    const size = await Promise.race([
+      resolveModelContextWindow(engine, modelId, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog }),
+      new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
+    ]).catch(() => undefined);
+    if (!size || size <= 0) {
+      // 留痕：fork 落 40k 地板的原因（目录空 / 模型未命中 / 解析超时），供后续归因。
+      log.warn('session', 'fork seed budget fell back to the 40k floor (target window unresolved)', {
+        engine,
+        modelId,
+        persistedWindow: persisted ?? null,
+      });
+    }
+    return handoverSeedBudget(size);
+  }
+
+  /**
+   * 把本会话当前历史序列化进 `contextSeed`（下一条 prompt 自动附带重播）。
+   *
+   * **单一实现**：本方法被多处消费 —— ① 协议级原生注入失败的回落（见
+   * injectPendingNativeHandover）；② `startRuntimeInner` 里「resume 被静默降级成
+   * 新会话」的补种；③ adapter 反应式降级（`resumeDowngraded` 旗标）。各处必须是同一
+   * 句话、同一预算，否则同一件事会出现两种历史完整度。
+   *
+   * 预算 = 本会话已知窗口的一半（`replaySeedBudget`，可投递性优先：种子是作为
+   * **一条消息**塞给引擎的，超出窗口就根本发不出去）；窗口来源见 replaySeedBudgetFor。
+   * 序列化档用 **keep-prose**（正文与工具标题行全留、只按预算裁早期工具输出、子代理
+   * 结论永远保留）—— 实测同一预算下它比旧的分层压缩档强得多：40k 时旧档只带 1/22 条
+   * 用户提问，600k 时旧档因尾部截断砍掉头部省略摘要只剩 11/22，而 keep-prose 在
+   * 545k 就保住 **22/22** 且不截断。
+   *
+   * 已有种子则把历史**前置**（尾部注记保留）；已是这次的全量历史（startsWith 命中，
+   * 重复重启/重入）不重复灌。返回是否真的写了种子 + 本次真账（供公告披露）。
+   */
+  private async seedHistoryFor(sessionId: string): Promise<{ wrote: boolean; stats?: SeedStats; budget?: number }> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return { wrote: false };
+    const budget = await this.replaySeedBudgetFor(sessionId);
+    const stats = serializeHistoryFitted(this.getMessages(sessionId), undefined, budget);
+    const seed = stats.text;
+    const existing = s.meta.contextSeed;
+    if (existing?.startsWith(seed)) return { wrote: false, stats, budget };
+    s.meta.contextSeed = existing ? `${seed}\n\n${existing}` : seed;
+    this.persistMetas();
+    return { wrote: true, stats, budget };
   }
 
   /**
@@ -2833,12 +3484,14 @@ export class SessionManager {
     const history = freezeTurnModelSnapshots(this.getMessages(sessionId), src.meta.modelId);
     // 目标引擎的新会话默认（同 create 的默认链 settings.engineDefaults，与
     // planEngineSwitch 共用 resolveSwitchTarget 单一真源）。
-    const { engineChanged, targetModel, targetEffort } = this.resolveSwitchTarget(src, engine, opts);
+    const { engineChanged, targetModel, targetEffort, targetPreset } = this.resolveSwitchTarget(src, engine, opts);
     // 交接档位（缺省 = 全量，信息无损）与预检结果。预检必须在**任何副作用之前**
     // （worktreeService.forkFrom / sessions.set / 引擎侧建会话）算出来，否则
     // 「装不下就拒绝」会留下半个切换。
     const handover: EngineSwitchHandover = opts?.handover ?? { mode: 'full' };
-    const plan = await this.planEngineSwitch(sessionId, engine, opts);
+    // needProseFit=false：fork 只用到 window/tier/turns/estTokens，「正文全留」档的
+    // 取舍测算（大历史上的重活）在这里是纯浪费 —— 决策框那一次已经算过了。
+    const plan = await this.planEngineSwitch(sessionId, engine, opts, false);
     if (handover.mode === 'full' && plan.tier === 'over') {
       // 全量装不下（窗口已知超可用窗口 / 窗口未知但种子超绝对可投递上限）：
       // 不静默裁剪、不替用户做有损选择 —— 抛错让调用方（桌面/手机预检框）请
@@ -2847,12 +3500,21 @@ export class SessionManager {
       throw new Error(
         plan.window
           ? L(
-              `上下文全量交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，${target} 的窗口 ≈${plan.window} tokens。请改选「只带最近 N 轮」，或先在原会话里压缩上下文再切换。`,
-              `Full-context handover does not fit the target window: ${plan.turns} turns ≈${plan.estTokens} tokens vs ${target} window ≈${plan.window} tokens. Choose "recent N turns only", or compact the original session first.`,
+              // 建议里**不再**出现「先压缩本会话再切」：种子是从 IR 消息日志全量重建的
+              // （压缩只改引擎侧会话文件、不改 IR 历史），压缩对交接量毫无作用 ——
+              // 这条建议曾把用户支去做一件不会改变结果的事。真正的出路是本轮新增的
+              // 「正文全留」档（只裁早期工具输出的原文，见 serializeHistoryFitted）。
+              `上下文全量交接装不下目标窗口：历史 ${plan.turns} 轮 ≈${plan.estTokens} tokens，${target} 的窗口 ≈${plan.window} tokens。请改选「正文全留（只裁早期工具输出）」再切换。`,
+              `Full-context handover does not fit the target window: ${plan.turns} turns ≈${plan.estTokens} tokens vs ${target} window ≈${plan.window} tokens. Choose "keep all prose (trims early tool output)".`,
             )
           : L(
-              `历史过大，无法整体交接：${plan.turns} 轮 ≈${plan.estTokens} tokens，且 ${target} 的窗口未知（引擎未上报）——已超过任何现实窗口的可投递上限。请改选「只带最近 N 轮」，或先在原会话里压缩上下文再切换。`,
-              `History too large to hand over in full: ${plan.turns} turns ≈${plan.estTokens} tokens, and the ${target} window is unknown (never reported) — beyond what any realistic window can accept. Choose "recent N turns only", or compact the original session first.`,
+              // 窗口未知时**不提**「正文全留」档：该档的预算分母正是窗口，没有分母就只能
+              // 回落 40k 缺省，接不了这条大历史的量 —— 提一个对当前情形无效的选项
+              // 等于把用户支进另一个死胡同。
+              // 2026-09-27：原先此处建议「只带最近 N 轮」，该档已删除 → 改为指向真实出路
+              //（换窗口更大的引擎/模型；本机只有 antigravity 会落到这一支）。
+              `历史过大，无法整体交接：${plan.turns} 轮 ≈${plan.estTokens} tokens，且 ${target} 的窗口未知（引擎未上报）——已超过任何现实窗口的可投递上限。请改换窗口更大的引擎或模型后重试。`,
+              `History too large to hand over in full: ${plan.turns} turns ≈${plan.estTokens} tokens, and the ${target} window is unknown (never reported) — beyond what any realistic window can accept. Switch to an engine or model with a larger window and retry.`,
             ),
       );
     }
@@ -2872,14 +3534,20 @@ export class SessionManager {
         // 引擎配置默认（未配置则清除，回落目标引擎默认解析链）。
         src.meta.effort = targetEffort;
       }
+      // preset 单独判：同引擎仅改 preset（空 dsh 会话换模式）时上面两个 guard
+      // 都落空，但 preset 仍须落 meta —— 故用独立的 `!== undefined` 判据
+      //（与 effort 同构）。非 dsh 目标由 resolveSwitchTarget 恒给 undefined。
+      if (engineChanged || opts?.agentPreset !== undefined) {
+        src.meta.agentPreset = targetPreset;
+      }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
       // 原地换引擎后，旧引擎喂过的模型/思考/模式快照全部失效；清掉后
       // buildRuntimeView 才会以新引擎 + 新模型重新兜底，而不是继续显示旧引擎残留。
       // 仅真正换引擎时清/推；切到同一引擎不丢已水合的目录/模式信息。
-      if (engineChanged || opts?.modelId || opts?.effort !== undefined) {
+      if (engineChanged || opts?.modelId || opts?.effort !== undefined || opts?.agentPreset !== undefined) {
         this.runtimeSnaps.delete(src.meta.id);
         this.persistMetas();
-        // 同步通知渲染层与远程旁路：engine/modelId/effort 已变，RemoteService
+        // 同步通知渲染层与远程旁路：engine/modelId/effort/agentPreset 已变，RemoteService
         // 据此清掉自己的 runtime 缓存并立即重推，手机端不用回首页再进才能刷新。
         this.forward(src.meta.id, {
           type: 'session.meta',
@@ -2889,6 +3557,7 @@ export class SessionManager {
             effort: src.meta.effort,
             permissionMode: src.meta.permissionMode,
             planMode: src.meta.planMode,
+            agentPreset: src.meta.agentPreset,
           },
         });
       } else {
@@ -2915,42 +3584,65 @@ export class SessionManager {
     // 判定是否命中视觉配置 —— 命中则把历史图片转写为文字描述注入种子，
     // 让纯文本目标模型能看到历史里的图；转写成功的登记 textedImages。
     const targetModelId = targetModel;
-    // 交接口径：全量（缺省，信息无损）或用户显式选定的「只带最近 N 轮」。
-    // recent 档的 N 夹到 ≥1（0 轮交接等于什么都不带，只可能是入参脏）。
-    const recentTurns = handover.mode === 'recent' ? Math.max(1, Math.floor(handover.turns) || 1) : 0;
-    // ★ 原生 transcript 交接（claude 目标 + 全量档 + 装得下）：历史不再压成一段
-    // 纯文本种子，而是合成为 claude 自己的会话文件 —— 两个前提缺一不可：
-    //   · 目标必须是 claude（本 codec 只管 claude 的原生格式）；
-    //   · 全量档（recent 档是有损口径，用户已明确选择「只带 N 轮」，没有「保留
-    //     真结构」的诉求，且 recent 档按轮裁剪需要逐轮重排 transcript，v1 不做）。
-    // 原生档**不注入 contextSeed**（否则历史进两遍：transcript 一遍 + 种子一遍），
+    // 交接口径：全量（缺省，信息无损）或 keep-prose（装不下时，正文全留 + 子代理结论全留）。
+    // ★ 原生交接（有 codec 的目标引擎 + 全量档 + 装得下）：历史不再压成一段纯
+    // 文本种子，而是合成为该引擎自己的会话文件 —— 两个前提缺一不可：
+    //   · 目标引擎在 codec 注册表里（`codecFor`；目前**文件级** claude / codex / omp / dsh
+    //     + **协议级** opencode —— 其余引擎没有 codec，行为**完全不变**，仍走文本
+    //     种子，不为它们写占位 codec）；
+    //   · 全量档（有损档 keep-prose 没有「保留真结构」的诉求：它只裁**工具输出的原文**，
+    //     正文与工具标题行全在，原生产物对它没有额外价值；且该档按输出切点重排，
+    //     逐条重编码原生产物的成本与收益不成比例，v1 不做）。
+    // 原生档**不注入 contextSeed**（否则历史进两遍：原生产物一遍 + 种子一遍），
     // 也**不跑历史图片转写**（图片原样内联，转写纯属浪费一次视觉调用）。
     // 视觉桥名单（settings.vision.targets，单一真源 @shared/vision 的 isVisionTarget）：
     // 用户在名单里声明「这个引擎+模型看不了图，请把图转写成文字」。原生档内联的是
     // **真图片块** —— 与这条声明直接冲突（且文本档正好是走转写的那档），故命中即
     // 不用原生档，回落文本种子（转写描述）。
     const visionBridged = isVisionTarget(this.settings.get().vision, engine, this.visionModelId(engine, targetModelId));
-    const native =
-      engine === 'claude' && !visionBridged && handover.mode === 'full' && plan.tier !== 'over' && history.length > 0
-        ? this.nativeClaudeHandover(cwd, targetModelId, history)
+    const nativeCodec =
+      !visionBridged && handover.mode === 'full' && plan.tier !== 'over' && history.length > 0
+        ? codecFor(engine)
         : undefined;
-    const seedImages = native
+    // 两条互斥的原生路线（见 NativeCodec 注释）：
+    //   · 文件级（有 encode）：此刻就能合成产物 + 预置 engineSessionId；
+    //   · 协议级（只有 inject）：历史要注入一个**已存在**的引擎会话，而会话此刻还
+    //     没建（id 由适配器建会话时给）→ 现在只落一个**持久化待注入标记**，等
+    //     startRuntimeInner 建好会话后注入（`injectPendingNativeHandover`）。
+    const pendingInject = nativeCodec && !nativeCodec.encode ? nativeCodec.engine : undefined;
+    const native =
+      nativeCodec?.encode ? this.nativeHandover(nativeCodec, cwd, targetModelId, history, targetPreset) : undefined;
+    // 「历史已由原生承载（或已排定注入）」：种子/图片转写/披露口径三处共用同一判据。
+    const nativeish = !!native || !!pendingInject;
+    const seedImages = nativeish
       ? undefined
       : await this.transcribeHistoryImagesFor(id, engine, this.visionModelId(engine, targetModelId), history);
     if (seedImages?.size) {
       const ok = [...seedImages].filter(([, d]) => d.ok).map(([p]) => p);
       if (ok.length) this.textedImages.set(id, new Set(ok));
     }
-    const seed = native
+    // keep-prose 档：正文全留、工具输出按预算从新往旧回填。预算与预检**同源**
+    //（handoverSeedBudget(plan.window) + serializeHistoryFitted）—— 若这里另写一份，
+    // 「框里说保留 24 轮、实际带过去 12 轮」这类漂移会立刻发生。窗口未知时该函数
+    // 回落缺省预算（宁可少带也不发不出去），且 precheck 不会把这一档提供给用户。
+    const seed = nativeish
       ? undefined
-      : handover.mode === 'recent'
-        ? serializeHistoryWithStats(history, seedImages, { budget: SEED_MAX_CHARS, recentTurns })
+      : handover.mode === 'keep-prose'
+        ? serializeHistoryFitted(history, seedImages, handoverSeedBudget(plan.window))
         : serializeHistoryWithStats(history, seedImages, { budget: 'full' });
-    // 披露口径（分割线/回执/日志共用的数）：原生档取编码统计与 JSONL 字符数，
-    // 文本档取种子统计与种子字符数 —— 两档都必须如实（说错数字比不说更糟），
-    // 且**同单位**（字符数；回执的 seedChars 会被 cron 台账按 1 token/字符换算）。
+    // 披露口径（分割线/回执/日志共用的数）：原生档取编码统计与**产物串**字符数
+    //（文本引擎 = JSONL 字符数；dsh = base64 帧串字符数），文本档取种子统计与种子字符数
+    // —— 两档都必须如实（说错数字比不说更糟）。单位是「字符数」（回执的 seedChars
+    // 会被 cron 台账按 1 token/字符换算），但原生档已用 `native:true` 声明该值不可用于
+    // token 换算（见 EngineHandoverReceipt.seedChars 的三种形态）。
     const seedText = seed?.text ?? '';
     const carriedChars = native ? native.chars : seedText.length;
+    // 文本档的**实带轮数**（历史口径总轮数 − 整轮省略数）：回执、分割线、公告三处
+    // 共用同一表达式 —— 各写一遍就会出现「分割线说 31 轮、台账说 25 轮」这种账目分叉。
+    const seedCarriedTurns = Math.max(0, (seed?.turns ?? 0) - (seed?.droppedTurns ?? 0));
+    const keptOut = seed?.keptToolOutputs ?? 0;
+    const droppedOut = seed?.droppedToolOutputs ?? 0;
+    const keptSub = seed?.keptSubagentOutputs ?? 0;
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
@@ -2961,8 +3653,9 @@ export class SessionManager {
       workspaceRoots,
       // 隔离身份：换引擎同样新建独立检出（forkFrom，携带全部代码）。
       worktree: forkedWorktree ?? src.meta.worktree,
-      // 原生档：**预置**引擎侧 id = 合成 transcript 的文件名 —— 首条 prompt 的
-      // `--resume` 直接命中它（文本档保持 undefined，由引擎自己回填）。
+      // 文件级原生档：**预置**引擎侧 id = 合成 transcript 的文件名 —— 首条 prompt 的
+      // `--resume` 直接命中它（文本档与协议级档保持 undefined，由引擎自己回填：
+      // 协议级要等会话建好才知道 id，见 nativeHandoverPending）。
       engineSessionId: native?.engineSessionId,
       title: src.meta.title.replace(/^[⑂⇄] /, ''), // 视觉连续：沿用原标题，不加分支前缀
       parentId: src.meta.id,
@@ -2970,6 +3663,11 @@ export class SessionManager {
       // 原生档不建 contextSeed 键（历史已由 transcript 原生承载，再注入即双重）：
       // 与其余「无种子会话」形状一致（projectMetasForBroadcast 按 undefined 判等）。
       ...(seedText ? { contextSeed: seedText } : {}),
+      // 交接种子的**持久化标记**（与上面那份种子同生共死）：让预投递闸门的豁免在
+      // 重启后依然成立（回执只在内存里，见 SessionMeta.contextSeedIsHandover 注释）。
+      ...(seedText ? { contextSeedIsHandover: true } : {}),
+      // 协议级档：本刻拿不到 engineSessionId，落持久化待注入标记（重启后仍生效）。
+      ...(pendingInject ? { nativeHandoverPending: pendingInject } : {}),
       // 切到不同引擎时重置模型（否则沿用上一个引擎的模型名）；空串 = 目标引擎用其默认。
       modelId: targetModel,
         subagentOverrides: engineChanged ? undefined : src.meta.subagentOverrides,
@@ -2977,6 +3675,9 @@ export class SessionManager {
       // effort 同 modelId：切引擎时丢弃旧引擎档，改接目标引擎配置默认
       //（未配置则清除，回落目标引擎默认解析链）。
       effort: targetEffort,
+      // dsh agent preset：由 resolveSwitchTarget 单一真源解析（非 dsh 目标恒
+      // undefined，故切到 claude 等不会残带）。
+      agentPreset: targetPreset,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
       planMode: PLAN_MODE_SUPPORT[engine] ? src.meta.planMode : false,
@@ -2991,29 +3692,58 @@ export class SessionManager {
     // EngineHandoverReceipt（不进 SessionMeta、不改 IPC/RPC 返回形状）。键是新
     // 会话 id；首条 prompt **投递成功即清**（见 promptInner，与种子同一时刻，
     // 但独立于 seedAttached —— 原生档没有种子），会话删除 / disposeAll 也清。
-    this.handoverReceipts.set(id, {
-      mode: handover.mode,
-      // SeedStats.turns 是**历史口径**总轮数（含被省略的），台账/公告要的是实带
-      // 轮数 → 减掉整轮省略数（轮内截断不改轮数，另由 truncated 披露）。
-      // 原生档：轮数取编码统计（真写进行里的用户回合数），无省略/无截断概念
-      //（整份历史都编码进了文件），seedChars 报落盘 JSONL 的字符数（与文本档
-      // 同单位：cron 台账按 1 token/字符 换算，换单位会让台账数字悄悄变味）。
-      turns: native ? native.stats.turns : Math.max(0, (seed?.turns ?? 0) - (seed?.droppedTurns ?? 0)),
-      droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
-      truncated: native ? false : (seed?.truncated ?? false),
-      seedChars: carriedChars,
-      // 原生档必须标记：seedChars 在此是含 base64 的 JSONL 字符数，消费方不得当 token 用。
-      native: !!native,
-      ...(native
-        ? {
-            nativeStats: {
-              toolCalls: native.stats.toolCalls,
-              images: native.stats.images,
-              imagesSkipped: native.stats.imagesSkipped,
-            },
-          }
-        : {}),
-    });
+    // 协议级档在 fork 时写一份**区间正确**的预置回执（注入还没发生，但 cron 台账
+    // 在 forkToEngine 返回后**立刻**读回执）；注入有结果时由
+    // injectPendingNativeHandover 用真 stats 覆盖它。回执缺席时 cron 台账会回落
+    // plan 推算分支，而那条分支的 estTokens = estimateSeedTokens(0) = 0（协议级没有
+    // 种子）→ 台账会写出「全量交接 N 轮 ≈0 tokens」这种自相矛盾的半真账。
+    if (pendingInject) {
+      this.handoverReceipts.set(id, {
+        mode: handover.mode,
+        // 轮数取**预检真值**（全量档 = 历史轮数）：注入完成后会被真 stats 覆盖，
+        // 此刻它是唯一有依据的数字（协议级只在全量档下构造，见上面 nativeCodec
+        // 的构造条件）。
+        turns: plan.turns,
+        droppedTurns: 0,
+        truncated: false,
+        // 协议级没有「产物字符数」可言 → 0；native:true 声明该值不可用于 token 换算
+        //（cron 见 native 即**不写 estTokens**，见 CronService）。
+        seedChars: 0,
+        native: true,
+        // 件数此刻不可知（toolCalls/images 由注入结果给）→ 留给覆盖，不猜 0 也不编。
+      });
+    } else {
+      this.handoverReceipts.set(id, {
+        mode: handover.mode,
+        // SeedStats.turns 是**历史口径**总轮数（含被省略的），台账/公告要的是实带
+        // 轮数 → 减掉整轮省略数（轮内截断不改轮数，另由 truncated 披露）。
+        // 原生档：轮数取编码统计（真写进行里的用户回合数），无省略/无截断概念
+        //（整份历史都编码进了文件），seedChars 报**产物串**的字符数（文本引擎 = 落盘
+        // JSONL；dsh = base64 帧串而非 JSONL，且该串是 base64，真字节数另在日志的
+        // `stats.extra.diskBytes`；cron 台账按 1 token/字符 换算，故换单位会让台账数字
+        // 悄悄变味 —— 这也是必须带 native:true 的原因）。
+        turns: native ? native.stats.turns : seedCarriedTurns,
+        droppedTurns: native ? 0 : (seed?.droppedTurns ?? 0),
+        truncated: native ? false : (seed?.truncated ?? false),
+        seedChars: carriedChars,
+        // keep-prose 的真实取舍（2026-09-27）：该档 `droppedTurns` 正常为 0，没有这三个数
+        // 台账上就看不到「裁掉了多少工具输出」—— 无人值守场景（cron）唯一披露面。
+        ...(handover.mode === 'keep-prose' && !native
+          ? { keptToolOutputs: keptOut, droppedToolOutputs: droppedOut, keptSubagentOutputs: keptSub }
+          : {}),
+        // 原生档必须标记：seedChars 在此是**产物串**（含 base64）的字符数，消费方不得当 token 用。
+        native: !!native,
+        ...(native
+          ? {
+              nativeStats: {
+                toolCalls: native.stats.toolCalls,
+                images: native.stats.images,
+                imagesSkipped: native.stats.imagesSkipped,
+              },
+            }
+          : {}),
+      });
+    }
     this.persistMetas();
     // 聊天区呈现为原地换引擎：历史原样带入 + 一条切换分割线。分割线是**诚实
     // 回执**（契约）：必须说清这次到底带了多少轮、约多少 token，有损档必须披露
@@ -3025,30 +3755,74 @@ export class SessionManager {
     // 「本次交接 ≈0 tokens」这种自相矛盾的句子）。注意该值来自纯文本测量（预检
     // 不跑图片转写、也不含 codec 内联的 base64 图片）→ 图片多的会话会**低估**真实
     // 占用；文案用「≈」表述，且此时用户已在切后的上下文环里看到真实占用。
-    const actualTokens = native ? plan.estTokens : estimateSeedTokens(seedText.length);
+    // 原生档（含协议级待注入档）都没有文本种子：token 估算取**预检测量值**。协议级
+    // 档同样必须走这一支 —— 它也没有种子，取 0 会让 tight 公告写出「本次交接 ≈0
+    // tokens」这种自相矛盾的句子。
+    const actualTokens = nativeish ? plan.estTokens : estimateSeedTokens(seedText.length);
     // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
     // 只报轮数会让「仅带最近 N 轮」看起来一字未少。
     const truncZh = seed?.truncated ? '，尾部另有截断' : '';
     const truncEn = seed?.truncated ? ', tail truncated' : '';
     const skippedImagesZh = native && native.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张未内联` : '';
     const skippedImagesEn = native && native.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} not inlined` : '';
+    // 图片子句按**该引擎声明的能力**出现：没有图片能力的格式不报「0 张图片」
+    //（那会被读成「这次一张图都没有」，真相是「这个格式装不下图」），但仍要报
+    //「K 张图片未内联（退化为路径）」—— 否则用户会以为历史里的图一声不响地没了。
+    // 能力是唯一开关，**不按引擎名硬编码**：声明 images:true（当前注册表五个引擎皆是）
+    // 走上一支「N 张图片 [+ M 张未内联]」；false 走下一支。上个分支的措辞**不得**在
+    // images:true 时出现（否则「引擎装了图」被说成「未内联」），反之亦然。
+    const capImages = nativeCodec?.capability.images ?? false;
+    const notInlinedZh =
+      !capImages && native?.stats.imagesSkipped ? `、${native.stats.imagesSkipped} 张图片未内联（退化为路径）` : '';
+    const notInlinedEn =
+      !capImages && native?.stats.imagesSkipped ? `, ${native.stats.imagesSkipped} images not inlined (fell back to paths)` : '';
+    const nativeDetailZh = native
+      ? capImages
+        ? `${native.stats.toolCalls} 次工具调用、${native.stats.images} 张图片${skippedImagesZh}`
+        : `${native.stats.toolCalls} 次工具调用${notInlinedZh}`
+      : '';
+    const nativeDetailEn = native
+      ? capImages
+        ? `${native.stats.toolCalls} tool calls, ${native.stats.images} images${skippedImagesEn}`
+        : `${native.stats.toolCalls} tool calls${notInlinedEn}`
+      : '';
+    const handoverMode: EngineSwitchDividerMode = native
+      ? 'native'
+      : pendingInject
+        ? 'pending-inject'
+        : handover.mode;
+    const titleZh = formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, 'zh');
+    const titleEn = formatEngineSwitchTitle(ENGINE_LABELS[src.meta.engine], ENGINE_LABELS[engine], handoverMode, 'en');
+    const detailZh = formatEngineSwitchDetail({
+      mode: handoverMode,
+      lang: 'zh',
+      turns: native ? native.stats.turns : seedCarriedTurns,
+      droppedTurns: seed?.droppedTurns ?? 0,
+      tokens: actualTokens,
+      keptToolOutputs: keptOut,
+      droppedToolOutputs: droppedOut,
+      keptSubagents: keptSub,
+      truncated: seed?.truncated ?? false,
+      nativeDetail: nativeDetailZh,
+    });
+    const detailEn = formatEngineSwitchDetail({
+      mode: handoverMode,
+      lang: 'en',
+      turns: native ? native.stats.turns : seedCarriedTurns,
+      droppedTurns: seed?.droppedTurns ?? 0,
+      tokens: actualTokens,
+      keptToolOutputs: keptOut,
+      droppedToolOutputs: droppedOut,
+      keptSubagents: keptSub,
+      truncated: seed?.truncated ?? false,
+      nativeDetail: nativeDetailEn,
+    });
     const divider: UnifiedMessage = {
       kind: 'system',
       id: randomUUID(),
       turnId: -1,
-      text: native
-        ? L(
-            `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · 原生交接 ${native.stats.turns} 轮（${native.stats.toolCalls} 次工具调用、${native.stats.images} 张图片${skippedImagesZh}）`,
-            `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · native transcript handover, ${native.stats.turns} turns (${native.stats.toolCalls} tool calls, ${native.stats.images} images${skippedImagesEn})`,
-          )
-        : L(
-            handover.mode === 'recent'
-              ? `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · 仅带最近 ${recentTurns} 轮（省略 ${seed?.droppedTurns ?? 0} 轮${truncZh}）`
-              : `⇄ 已切换引擎 ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · 全量交接 ${seed?.turns ?? 0} 轮 ≈${actualTokens} tokens${truncZh}`,
-            handover.mode === 'recent'
-              ? `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · last ${recentTurns} turns only (${seed?.droppedTurns ?? 0} omitted${truncEn})`
-              : `⇄ Engine switched ${ENGINE_LABELS[src.meta.engine]} → ${ENGINE_LABELS[engine]} · full handover, ${seed?.turns ?? 0} turns ≈${actualTokens} tokens`,
-          ),
+      text: L(titleZh, titleEn),
+      detail: L(detailZh, detailEn),
       createdAt: Date.now(),
     };
     await this.saveMessages(id, [...history, divider]);
@@ -3067,28 +3841,6 @@ export class SessionManager {
         createdAt: Date.now(),
       });
     }
-    // recent 档：有损必须披露（省了几轮 / 尾部是否截断 + 原会话仍在，可重切）。
-    // 单轮超长时 droppedTurns 可能为 0 而 truncated 为真，故两个条件都要看。
-    // 原生档恒无省略/截断（整份历史都编码进文件）→ 不产生此公告。
-    if (!native && ((seed?.droppedTurns ?? 0) > 0 || seed?.truncated)) {
-      const dropped = seed?.droppedTurns ?? 0;
-      const detailZh = seed?.truncated
-        ? `带过来的部分还有尾部截断（最近 ${recentTurns} 轮中较早内容被砍）`
-        : `更早 ${dropped} 轮未随行`;
-      const detailEn = seed?.truncated
-        ? `the carried part was also tail-truncated (earlier content within the last ${recentTurns} turns was cut)`
-        : `${dropped} earlier turns were omitted`;
-      await this.appendSystemNote(id, {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(
-          `本次仅带最近 ${recentTurns} 轮，${detailZh}（原会话完整保留，可切回或用更多轮数重切）。`,
-          `Only the most recent ${recentTurns} turns were carried; ${detailEn} (the original conversation is kept intact — switch back or retry with more turns).`,
-        ),
-        createdAt: Date.now(),
-      });
-    }
     log.info('session', 'session forked to engine', {
       sessionId: id,
       parentId: src.meta.id,
@@ -3096,10 +3848,23 @@ export class SessionManager {
       toEngine: engine,
       historyMessages: history.length,
       handoverMode: handover.mode,
-      // 交接实现类别：排障时先看这个 —— native-transcript = 合成 claude 原生会话；
-      // text-seed = 回落/不适用时的文本种子。
-      handoverKind: native ? 'native-transcript' : 'text-seed',
-      handoverTurns: native ? native.stats.turns : handover.mode === 'recent' ? recentTurns : (seed?.turns ?? 0),
+      // 交接实现类别：排障时先看这个 —— native-transcript = 合成了目标引擎自己的
+      // 原生会话文件（引擎见 toEngine）；native-pending-inject = 协议级 codec，
+      // 注入排在引擎会话建好之后（结果另有 injectPendingNativeHandover 的日志）；
+      // text-seed = 回落/该引擎无 codec 时的文本种子。
+      handoverKind: native ? 'native-transcript' : pendingInject ? 'native-pending-inject' : 'text-seed',
+      nativeCodec: nativeCodec?.engine,
+      // 协议级档取预检真值（与预置回执同源）：它没有种子，落到 seed 分支会打出
+      // 「handoverTurns: 0」这种与回执自相矛盾的假账。
+      handoverTurns: native
+        ? native.stats.turns
+        : pendingInject
+          ? plan.turns
+          : seedCarriedTurns,
+      // keep-prose 的真实取舍（排障时要能一眼看出「丢了几条输出」，光看轮数是 0 损失）。
+      ...(handover.mode === 'keep-prose' && !native && !pendingInject
+        ? { keptToolOutputs: keptOut, droppedToolOutputs: droppedOut, keptSubagentOutputs: keptSub }
+        : {}),
       engineSessionId: native?.engineSessionId,
       toolCalls: native?.stats.toolCalls,
       images: native?.stats.images,
@@ -3182,6 +3947,34 @@ export class SessionManager {
     this.changes.link(hostSessionId, builderSessionId, builder.meta.cwd);
   }
 
+  /** 补齐历史赛马角色会话的宿主家族挂接（幂等；旧数据迁移用）。
+   *
+   *  2026-09-25 之前的赛马角色会话落盘时没有 parentId —— 于是「按更新时间
+   *  排序」时角色会话的活动顶不起宿主行（用户实证：宿主显示 13:41，同名
+   *  下角色会话已到 21:47）。挂接只写 family 关系，绝不物理改写宿主
+   *  updatedAt（红线见契约 22「会话展示时间与家族排序键解耦」）。
+   *
+   *  调用方在启动时传入 raceId → 宿主会话 id 的投影；只对**尚无 parentId**
+   *  的角色会话落值，已有挂接（或角色会话/宿主已被删）一律跳过，重复启动
+   *  无副作用。
+   */
+  linkRaceRoleFamilies(hostOfRace: (raceId: string) => string | undefined): void {
+    let linked = 0;
+    for (const s of this.sessions.values()) {
+      const raceId = s.meta.raceId;
+      if (!raceId || s.meta.parentId) continue;
+      const hostSessionId = hostOfRace(raceId);
+      // 宿主缺失（总控台直发 / 宿主已删）→ 不挂家族边，保持原行为。
+      if (!hostSessionId || !this.sessions.has(hostSessionId)) continue;
+      s.meta.parentId = hostSessionId;
+      linked += 1;
+    }
+    if (linked > 0) {
+      this.persistMetas();
+      log.info('session', 'backfilled race role family links', { linked });
+    }
+  }
+
   /** 回退到某提问将撤销的本会话文件清单 + 未归属变更计数；null = 该提问无快照（旧消息/cron 注入）。
    *  已归档会话只读：不提供回退预览。 */
   undoPreview(sessionId: string, messageId: string): Promise<UndoPreview | null> {
@@ -3241,7 +4034,7 @@ export class SessionManager {
       // 回退用量沉淀：把将被截断移除的回合统计行以 merge 模式写入回退台账。
       // 提问次数 / 请求次数 / token / 费用均不随消息截断丢失；与删除台账分离，
       // 会话仍存活时 usageStats 也会叠加回退台账。
-      const removedUsageRows = SessionManager.extractUsageRows(messages, s.meta.modelId, idx, s.meta.engine);
+      const removedUsageRows = SessionManager.extractUsageRows(messages, s.meta.modelId, idx, s.meta.engine, s.meta.createdAt);
       if (removedUsageRows.length > 0) {
         await this.usageRollbackLedger.append(sessionId, s.meta.engine, removedUsageRows, { merge: true });
         // 卫生清理：本次回退覆盖到的回合若残留作废检查点（同 turnId），顺手
@@ -3263,6 +4056,12 @@ export class SessionManager {
       // 通知渲染层截断内存列表（手机远程回退不经渲染层，否则渲染层常驻的
       // 回退前完整历史会随下一条消息的防抖落盘覆盖回磁盘，已回退消息复活）。
       // 桌面本地回退已自行截断，收到本事件按 messageId 找不到即幂等跳过。
+      //
+      // 时序红线：本通知必须晚于所有**已产出**的信封 —— 合批积压里可能躺着
+      // 指向被截断消息的 ops（如 turn_end 统计行、user.echo 原位替换），晚到会
+      // 把刚截掉的提问/回复按 id 拼回视图尾部，用户随后在幽灵气泡上点回退即
+      // 报「未找到该提问」（2026-09-23 实测）。先同步冲刷在途合批再发通知。
+      this.flushBatchNow();
       if (this.target && !this.target.isDestroyed()) {
         try {
           this.target.send(IPC.sessionMessagesTruncated, { sessionId, messageId });
@@ -3295,8 +4094,12 @@ export class SessionManager {
       // 不该再被静默裁到 40k（比旧行为完整），但也不能超过引擎一次能吞下的量。
       s.meta.contextSeed =
         truncated.length > 0
-          ? serializeHistoryWithStats(truncated, undefined, { budget: replaySeedBudget(this.lastUsageSnapshot.get(sessionId)?.size) }).text
+          ? serializeHistoryFitted(truncated, undefined, this.replaySeedBudgetForSync(sessionId)).text
           : undefined;
+      // undo 后的种子是 **replay 口径**（不是切引擎交接），必须摘掉交接标记 —— 否则
+      // 交接会话在首发前 undo，残留的 true 会让**之后**的降级补种种子继承豁免，绕过闸门
+      // 的「切小窗防超窗」保护（审核第三轮次要项①）。
+      s.meta.contextSeedIsHandover = undefined;
       this.persistMetas();
       log.info('session', 'undo to message completed', {
         sessionId,
@@ -3851,8 +4654,9 @@ export class SessionManager {
   async setPlanMode(sessionId: string, active: boolean): Promise<boolean> {
     const s = this.require(sessionId);
     if (s.starting) await s.starting;
-    // dsh minimal preset 无 plan-mode 插件：请求 true 也只回落 false（UI 已
-    // 禁用开关，这里是旧会话/外部 IPC 的兜底），并让适配器复位权限断言。
+    // dsh 恒 false（本程序未接其 plan 通道，见 PLAN_MODE_SUPPORT 表注释）：
+    // 请求 true 也只回落 false（UI 已禁用开关，这里是旧会话/外部 IPC 的兜底），
+    // 并让适配器复位权限断言。
     const effective = active && PLAN_MODE_SUPPORT[s.meta.engine];
     await s.adapter?.setPlanMode(effective);
     s.meta.planMode = effective;
@@ -4472,6 +5276,11 @@ export class SessionManager {
     this.retiredPromptMarks.delete(sessionId);
     this.pendingDispatchAborts.delete(sessionId);
     this.userStopPending.delete(sessionId);
+    // 种子存活标记与在途补种：随会话删除一并清（否则每删一个会话泄漏两条目，
+    // 进程级、量小但不该留）。审核次要项④。
+    this.seedPreserve.delete(sessionId);
+    this.seedErroredTurns.delete(sessionId);
+    this.seedInflight.delete(sessionId);
     this.historyVisionSkips.delete(sessionId);
     this.runtimeSnaps.delete(sessionId);
     this.persistMetas();
@@ -4479,7 +5288,8 @@ export class SessionManager {
     // 写链落地再删，rename 不会把已删文件「复活」成孤儿。
     // 用量沉淀：先把本会话 turn_end 用量行存入独立台账（不受会话删除
     // 影响，usageStats 叠加台账 — 归档/删除统一保留已发生消耗），再删文件。
-    const rows = this.usageRows(sessionId, modelId, engine);
+    // 会话已从 `sessions` 摘除（见上），继承行判据只能走显式传参。
+    const rows = this.usageRows(sessionId, modelId, engine, deletedMeta.createdAt);
     this.usageRowCache.delete(sessionId);
     this.schedulePersistUsageRowCache();
     this.searchIndexCache.delete(sessionId);
@@ -4912,6 +5722,12 @@ export class SessionManager {
         // 把 A 的窗口贴到 B。
         if (!cur || !live || live.meta.modelId !== modelId || cur.size === size) return;
         this.lastUsageSnapshot.set(sessionId, { ...cur, size });
+        // 窗口落盘（变更守卫）：内存快照重启即空，而种子预算 = 窗口的一半 —— 不落盘
+        // 就会在重启后恒落 40k 地板（2026-09-26 事故：22 次降级里 16 次贴着 40000）。
+        if (live.meta.contextWindow !== size) {
+          live.meta.contextWindow = size;
+          this.persistMetas();
+        }
         this.forward(sessionId, { type: 'usage.update', used: cur.used, size, origin: 'model-switch' });
         const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
         const notice = contextOverflowNotice(cur.used, size, lang);
@@ -4927,38 +5743,33 @@ export class SessionManager {
 
   // ------------------------------------------------------- shadow-git 维护
 
-  /** 已公告过的影子 git 判拒（root+会话 粒度去重；ShadowGit 每次命中拒绝态都回调，
-   *  同 root 的新会话首次命中时仍要收到自己的公告）。 */
-  private readonly shadowRefusedAnnounced = new Set<string>();
+  /** root → 已广播的判拒（进程内；判拒本身由 ShadowGit 记忆，这里只做
+   *  「状态变化才广播」的去重，避免每次 ensure 命中都刷事件）。 */
+  private readonly shadowRefusalByRoot = new Map<string, ShadowRefusal>();
 
-  /** 影子 git 容量闸门判拒公告：任务照跑但变更回退底座失效，必须让用户知情。 */
-  private announceShadowRefused(root: string, refusal: ShadowRefusal): void {
-    const gb = (n: number | undefined): string => (n === undefined ? '' : `${(n / 1024 ** 3).toFixed(1)} GB`);
-    let text: string;
-    if (refusal.reason === 'drive-root') {
-      text = L(
-        '⚠️ 影子 git（改动回退底座）已对本工作区停用：工作区是整个盘符根目录，快照会把系统盘塞满。任务可正常进行，但本会话的文件改动将无法回退，建议改用具体子目录作为工作区。该目录遗留的影子仓库已清理释放磁盘。',
-        '⚠️ Shadow git (change-revert safety net) is disabled for this workspace: the workspace is an entire drive root and snapshots would fill the system drive. The task runs normally, but file changes in this session cannot be reverted — use a specific subfolder as the workspace instead. The leftover shadow repo has been removed to free disk space.',
-      );
-    } else if (refusal.reason === 'too-large') {
-      text = L(
-        `⚠️ 影子 git（改动回退底座）已对本工作区停用：工作树规模超过上限（${refusal.files ?? 0} 个文件 / ${gb(refusal.bytes)}），快照会把系统盘塞满。任务可正常进行，但本会话的文件改动将无法回退，建议改用具体子目录作为工作区。遗留的影子仓库已清理释放磁盘。`,
-        `⚠️ Shadow git (change-revert safety net) is disabled for this workspace: the working tree exceeds the limit (${refusal.files ?? 0} files / ${gb(refusal.bytes)}) and snapshots would fill the system drive. The task runs normally, but file changes in this session cannot be reverted — use a specific subfolder as the workspace instead. The leftover shadow repo has been removed to free disk space.`,
-      );
-    } else {
-      text = L(
-        `⚠️ 影子 git（改动回退底座）已对本工作区停用：影子仓库体积超过上限（${gb(refusal.bytes)}）。任务可正常进行，但本会话的文件改动将无法继续回退；可在「设置 → 存储」压缩或清理影子仓库，重启后恢复。`,
-        `⚠️ Shadow git (change-revert safety net) is disabled for this workspace: the shadow repo exceeded the size limit (${gb(refusal.bytes)}). The task runs normally, but file changes in this session can no longer be reverted — compact or clean it in Settings → Storage, then restart to re-enable.`,
-      );
-    }
+  /** 影子 git 容量闸门判拒：**工作区级能力状态**，不是对话事件 —— 广播瞬态
+   *  事件（渲染层行条）+ 供远程 runtime 投影/渲染层重连后补拉，绝不写进
+   *  消息流。旧实现往每个同 root 会话的消息流里塞系统公告，去重集合是进程内
+   *  Set，于是每次启动都重刷一遍同一段话（本机实测单会话最多堆 4 条、14 个
+   *  会话受影响，观感即「每条回答下面都跟一段影子 git 警告」）。 */
+  private publishShadowRefusal(root: string, refusal: ShadowRefusal): void {
+    const prev = this.shadowRefusalByRoot.get(root);
+    const same =
+      prev?.reason === refusal.reason && prev?.files === refusal.files && prev?.bytes === refusal.bytes;
+    this.shadowRefusalByRoot.set(root, refusal);
+    if (same) return;
     for (const s of this.sessions.values()) {
       if (s.meta.cwd !== root) continue;
-      const key = `${root}\n${s.meta.id}`;
-      if (this.shadowRefusedAnnounced.has(key)) continue;
-      this.shadowRefusedAnnounced.add(key);
-      const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() };
-      void this.appendSystemNote(s.meta.id, note).catch((err) => log.warn('session', 'shadow refusal note failed', { sessionId: s.meta.id }, err));
+      this.forward(s.meta.id, { type: 'session.shadowRefusal', refusal });
     }
+  }
+
+  /** 会话所属工作区的判拒状态（null = 未拒用 / 尚未探测）。渲染层行条与手机端
+   *  runtime 投影的同一真源：进程内记忆，重启后首次快照探测时重新学习。 */
+  shadowRefusalFor(sessionId: string): ShadowRefusal | null {
+    const cwd = this.sessions.get(sessionId)?.meta.cwd;
+    if (!cwd) return null;
+    return this.shadowRefusalByRoot.get(cwd) ?? null;
   }
 
   /** 单飞句柄：启动延迟任务与设置页手动按钮共用，防并发重入。 */
@@ -5070,7 +5881,7 @@ export class SessionManager {
     // 缓存键 = store rev（内容版本）+ 真实变更墙钟（mtimeMs，供时间短路）。
     try {
       const meta = this.sessions.get(sessionId)?.meta;
-      const rows = SessionManager.extractUsageRows(messages, meta?.modelId, 0, meta?.engine);
+      const rows = SessionManager.extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt);
       this.usageRowCache.set(sessionId, { mtimeMs: this.messageStore.mutatedAtOf(sessionId), rev: this.messageStore.revOf(sessionId), fallbackModel: meta?.modelId, fallbackEngine: meta?.engine, rows });
       this.schedulePersistUsageRowCache();
     } catch {
@@ -5090,7 +5901,9 @@ export class SessionManager {
   }
 
   private messagesFile(sessionId: string): string {
-    return join(app.getPath('userData'), 'messages', `${sessionId}.json`);
+    // 构造期捕获的目录（与 `metaFile` / messageStore 同源）：本函数被 3s 防抖的
+    // `warmupUsageRowCache` 与异步写链调用，现取目录同样会让迟到写串到别的用例。
+    return join(this.userDataDir, 'messages', `${sessionId}.json`);
   }
 
   // -------------------------------------------------------- global search
@@ -5202,7 +6015,16 @@ export class SessionManager {
    *  （引擎切换/分叉后 claude 时期写入的行挂在当前引擎下）；全引擎统一去
    *  `provider/modelID` 前缀（opencode/omp 的 slug 及 kimi 等透传上游名）；剥离方括号
    *  后缀（上下文窗口/档位标记，如 `deepseek-v4-pro[1M]`、`minimax-m3[1m]`）；最终转小写
-   *  （`MiniMax-M3`/`minimax-m3` 合桶）。 */
+   *  （`MiniMax-M3`/`minimax-m3` 合桶）。
+   *
+   *  **冒号前缀**（`wb:global:deepseek-v4.1-flash`、`deepseek:deepseek-flash`、
+   *  `openrouter/qwen/qwen3.8-27b:free`）同样剥掉 —— 那是 cc-switch 生成目录里的
+   *  供应商分段，不是模型身份的一部分。不剥的后果是**按模型明细整行消失**：
+   *  费率表按裸模型名建键，查不到费率的段 `costUsd = 0`，而 `ownUsageCost` 的
+   *  byModel 只收 `costUsd > 0` 的桶 → 该模型在面板里连行都没有（2026-09-25 用户
+   *  实测：会话 2.66 亿 token 里 2.17 亿的 `wb:global:…` 整段不见，只剩 k3 与
+   *  deepseek-flash 两行）。与 `modelContextWindow` 的冒号后缀兜底同一判据
+   *  （那边从目录侧、这边从用量侧），两处必须同口径。 */
   static normalizeModelName(model: string): string {
     let name = model.trim();
     if (!name) return '';
@@ -5214,6 +6036,18 @@ export class SessionManager {
     // 去 provider 前缀（`deepseek/deepseek-v4-flash` → `deepseek-v4-flash`），全引擎生效。
     const slash = name.indexOf('/');
     if (slash >= 0 && slash < name.length - 1) name = name.slice(slash + 1);
+    // 去冒号前缀（`wb:global:deepseek-v4.1-flash` → `deepseek-v4.1-flash`）：那是
+    // cc-switch 生成目录里的**供应商/账号分段**（`wb:` / `global:` / `deepseek:`）。
+    // 只剥**左侧**连续的无数字段，遇到第一个含数字的段即停 —— 模型名必带版本号，
+    // 而供应商名是裸词。两条反例都对得上：`deepseek:deepseek-flash`（全段无数字）
+    // 剥到只剩末段 `deepseek-flash`；`qwen3.8-27b:free`（首段就有数字）原样保留，
+    // 不把 `:free` 这类**变体后缀**当供应商切掉。 */
+    if (name.includes(':')) {
+      const parts = name.split(':');
+      let i = 0;
+      while (i < parts.length - 1 && !/\d/.test(parts[i]!)) i++;
+      if (i > 0) name = parts.slice(i).join(':');
+    }
     // 剥掉 `[...]`（含内容）、收尾去空格并转小写；剥空则回落空串（= 引擎默认桶）。
     name = name.replace(/\[[^\]]*\]/g, '').trim().toLowerCase();
     return name;
@@ -5221,23 +6055,52 @@ export class SessionManager {
 
   /** turn_end 抽取行缓存 — 内容版本（store rev）+ fallback model/engine 命中直接
    *  复用；mtimeMs 存内容最后变更的真实墙钟（usageStats 时间短路与持久化台账用）。 */
-  private readonly usageRowCache = new Map<string, { mtimeMs: number; rev?: number; fallbackModel?: string | undefined; fallbackEngine?: LedgerEngineId | undefined; rows: UsageRow[] }>();
+  /** 用量行缓存的口径版本：行内容由消息文件内容 + **本版本**共同决定，落盘缓存
+   *  必须带上它。口径修复（如 claude 累计行还原，2026-09-24）会让旧缓存整份失效，
+   *  而 mtime/rev 命中的旧条目**永远不会**被重算 —— 不升版本就会拿着未修复的行
+   *  继续聚合（用户看到的数字纹丝不动）。任何改变行抽取口径的改动都必须 +1。
+   *  v4：`normalizeModelName` 新增冒号前缀剥离（`wb:global:…` 这类供应商分段）——
+   *  行内 `model` 字段随之变化，缓存里的旧名会让明细继续漏行。
+   *  v5：`UsageRow` 新增 `display` 字段（忠实显示名，与计费键 `model` 分离）——
+   *  旧缓存条目没有它，命中后明细会继续显示归一裸名（用户裁决要显示原样名）。 */
+  private static readonly USAGE_ROW_CACHE_VERSION = 5;
+  private readonly usageRowCache = new Map<
+    string,
+    {
+      mtimeMs: number;
+      rev?: number;
+      fallbackModel?: string | undefined;
+      fallbackEngine?: LedgerEngineId | undefined;
+      /** 继承行判据的输入（删除路径显式传、其余回读 meta）—— 必须进缓存键：
+       *  同一会话在「存活」与「删除中」两种取值下产出的行集不同。 */
+      sessionCreatedAt?: number | undefined;
+      rows: UsageRow[];
+    }
+  >();
   private persistUsageCacheTimer: NodeJS.Timeout | null = null;
   private persistUsageCacheChain: Promise<void> = Promise.resolve();
   private warmupUsageRowCacheTimer: NodeJS.Timeout | null = null;
 
   private loadUsageRowCache(): void {
-    const file = join(app.getPath('userData'), 'usage-row-cache.json');
+    const file = join(this.userDataDir, 'usage-row-cache.json');
     if (!existsSync(file)) return;
     try {
-      const raw = JSON.parse(readFileSync(file, 'utf8')) as Record<string, {
-        mtimeMs: number;
-        fallbackModel?: string | undefined;
-        fallbackEngine?: LedgerEngineId | undefined;
-        rows: UsageRow[];
-      }>;
-      if (raw && typeof raw === 'object') {
-        for (const [sid, item] of Object.entries(raw)) {
+      const raw = JSON.parse(readFileSync(file, 'utf8')) as {
+        version?: number;
+        entries?: Record<string, {
+          mtimeMs: number;
+          fallbackModel?: string | undefined;
+          fallbackEngine?: LedgerEngineId | undefined;
+          rows: UsageRow[];
+        }>;
+      };
+      // 版本不符（口径修复后）= 整份弃用，等 warmup/访问按新口径重算。
+      if (raw?.version !== SessionManager.USAGE_ROW_CACHE_VERSION) {
+        log.info('session', 'usage row cache version mismatch, discarded', { found: raw?.version });
+        return;
+      }
+      if (raw.entries && typeof raw.entries === 'object') {
+        for (const [sid, item] of Object.entries(raw.entries)) {
           if (item && typeof item.mtimeMs === 'number' && Array.isArray(item.rows)) {
             this.usageRowCache.set(sid, item);
           }
@@ -5262,16 +6125,18 @@ export class SessionManager {
       clearTimeout(this.persistUsageCacheTimer);
       this.persistUsageCacheTimer = null;
     }
-    const file = join(app.getPath('userData'), 'usage-row-cache.json');
-    const obj: Record<string, {
+    // 与 `metaFile` 同因：2s 防抖的回调里现取目录会让迟到写落到别的用例目录。
+    const file = join(this.userDataDir, 'usage-row-cache.json');
+    const entries: Record<string, {
       mtimeMs: number;
       fallbackModel?: string;
       fallbackEngine?: LedgerEngineId;
       rows: UsageRow[];
     }> = {};
     for (const [sid, val] of this.usageRowCache.entries()) {
-      obj[sid] = val;
+      entries[sid] = val;
     }
+    const obj = { version: SessionManager.USAGE_ROW_CACHE_VERSION, entries };
     const run = async (): Promise<void> => {
       try {
         const tmp = `${file}.tmp`;
@@ -5345,7 +6210,7 @@ export class SessionManager {
     };
     const meta = this.sessions.get(sessionId)?.meta;
     if (!meta || meta.raceId) return out;
-    const modelMap = new Map(out.byModel.map((m) => [m.model, { ...m }]));
+    const modelMap = new Map(out.byModel.map((m) => [m.model.toLowerCase(), { ...m, priced: m.unpriced !== true }]));
     const seen = new Set<string>();
     for (const roleId of this.raceRoleSessionsOf(sessionId)) {
       if (!roleId || roleId === sessionId || seen.has(roleId)) continue;
@@ -5364,16 +6229,21 @@ export class SessionManager {
       out.costUsd += sub.cost.costUsd;
       out.costPartial = out.costPartial || sub.cost.costPartial;
       for (const mb of sub.cost.byModel) {
-        const cur = modelMap.get(mb.model) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0 };
+        const key = mb.model.toLowerCase();
+        const cur = modelMap.get(key) ?? { model: mb.model, costUsd: 0, input: 0, output: 0, cached: 0, priced: false };
         cur.costUsd += mb.costUsd;
         cur.input += mb.input;
         cur.output += mb.output;
         cur.cached += mb.cached;
-        modelMap.set(mb.model, cur);
+        if (mb.unpriced !== true) cur.priced = true;
+        modelMap.set(key, cur);
       }
     }
     if (out.race.sessions > 0) {
-      out.byModel = [...modelMap.values()].filter((m) => m.costUsd > 0).sort((a, b) => b.costUsd - a.costUsd);
+      // 与 ownUsageCost 同口径：未命中费率的模型也出行（费用 0），只按费用+token 排序。
+      out.byModel = [...modelMap.values()]
+        .map(({ priced, ...m }) => ({ ...m, ...(priced ? {} : { unpriced: true as const }) }))
+        .sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
     }
     return out;
   }
@@ -5399,22 +6269,31 @@ export class SessionManager {
       race: { sessions: 0, calls: 0, input: 0, output: 0, cached: 0, costUsd: 0, costPartial: false },
     };
     const rows = { calls: 0, input: 0, output: 0, cached: 0 };
-    const modelMap = new Map<string, { costUsd: number; input: number; output: number; cached: number }>();
+    const modelMap = new Map<string, { model: string; costUsd: number; input: number; output: number; cached: number; priced: boolean }>();
     const liveRows = this.usageRows(sessionId, meta.modelId, meta.engine);
     const pricingTbl = pricingTable();
     /** 一行 → 合计 + 按模型桶（段级唯一算术来自 `priceRowSegments`：无分段的行
-     *  退化为整行一段，行为与逐行写法逐字段一致）。 */
+     *  退化为整行一段，行为与逐行写法逐字段一致）。
+     *  桶键 = 段 `display` 的**大小写折叠**（引擎上报的原样模型名：
+     *  `wb:global:deepseek-v4.1-flash[1M]` 与选择器里看到的一致）—— 用户裁决
+     *  「用了该模型就显示该名字，不剥离供应商」。折叠只为把 `k3-256k[1m]` /
+     *  `k3-256k[1M]` 这类**同一模型的大小写变体**合成一行（否则同一模型裂成两行）；
+     *  首见者的大小写即该行展示名（绝不改写用户可见形态）。
+     *  费用按段 `model`（归一裸名）查费率，二者在 `rowSegments` 已分离。 */
     const accumRow = (r: UsageRow): void => {
       for (const s of SessionManager.priceRowSegments(r, cnyRate, pricingTbl)) {
         out.costUsd += s.costUsd;
         if (s.input + s.output + s.cached > 0 && !s.pricing) out.costPartial = true;
-        const key = s.model || '';
+        const shown = s.display || s.model || '';
+        const key = shown.toLowerCase();
         let m = modelMap.get(key);
-        if (!m) { m = { costUsd: 0, input: 0, output: 0, cached: 0 }; modelMap.set(key, m); }
+        if (!m) { m = { model: shown, costUsd: 0, input: 0, output: 0, cached: 0, priced: false }; modelMap.set(key, m); }
         m.costUsd += s.costUsd;
         m.input += s.input;
         m.output += s.output;
         m.cached += s.cached;
+        // 任一段命中费率即算有价（同一展示名可能混着有价/无价段）。
+        if (s.pricing) m.priced = true;
       }
     };
     for (const r of liveRows) {
@@ -5428,10 +6307,22 @@ export class SessionManager {
     // 消息文件行已正式入账，台账残行让位；跨台账间同号（回退清理窗口）
     // 回退行先占键，与 usageStats 扫描顺序一致。
     const seenTurnIds = new Set(liveRows.map((r) => r.turnId).filter((t): t is number => t !== undefined));
+    // 存量幻影行排除（见 `usage/phantomCheckpointRows`）：只对**检查点**台账应用 ——
+    // 回退台账是已截断回合的唯一存证，排除它会真丢账。权威来源集惰性构建一次。
+    const phantomBase = this.usageCheckpointLedger.entries().some((e) => e.sessionId === sessionId)
+      ? this.authoritativeRowsFor(sessionId)
+      : [];
     for (const ledger of [this.usageRollbackLedger, this.usageCheckpointLedger]) {
       for (const e of ledger.entries()) {
         if (e.sessionId !== sessionId) continue;
-        for (const r0 of e.rows) {
+        // 台账的 claude 累计行先还原成逐回合增量（与 usageStats 同单点）——
+        // 否则检查点/回退行会把整个会话历史重复计一遍。
+        const repairedRows = this.repairLedgerRows(sessionId, e.engine, e.rows);
+        const ledgerRows =
+          ledger === this.usageCheckpointLedger
+            ? dropPhantomCheckpointRows(repairedRows, phantomBase)
+            : repairedRows;
+        for (const r0 of ledgerRows) {
           if (r0.turnId !== undefined) {
             if (seenTurnIds.has(r0.turnId)) continue;
             seenTurnIds.add(r0.turnId);
@@ -5450,10 +6341,23 @@ export class SessionManager {
         }
       }
     }
-    for (const [model, v] of modelMap) {
-      if (v.costUsd > 0) out.byModel.push({ model, ...v });
+    for (const v of modelMap.values()) {
+      // 未命中费率的模型**照常出行**（费用 0）—— 用户裁决「只要用了该模型就显示
+      // 出来，就算没有费率」。此前 `costUsd > 0` 的过滤让这类模型整行消失，看起来
+      // 像「没统计到」（2026-09-25 实测：`wb:global:…` 2.17 亿 token 整段不见）。
+      // 费用是否为下限由面板的 `costPartial` 提示承担，不靠隐藏行。
+      // `unpriced` 让渲染层把这类行的金额显示成「—」而非 `¥0`（后者读起来像免费）。
+      out.byModel.push({
+        model: v.model,
+        costUsd: v.costUsd,
+        input: v.input,
+        output: v.output,
+        cached: v.cached,
+        ...(v.priced ? {} : { unpriced: true }),
+      });
     }
-    out.byModel.sort((a, b) => b.costUsd - a.costUsd);
+    // 排序：有费用的按费用降序在前，无费率的按 token 量排在后面（两者都保留）。
+    out.byModel.sort((a, b) => (b.costUsd - a.costUsd) || (b.input + b.output - (a.input + a.output)));
     return { cost: out, rows };
   }
 
@@ -5575,6 +6479,38 @@ export class SessionManager {
     const byEngineMap = new Map<EngineId, EngineUsageRow>();
     // 跨来源去重：undo 写链窗口内，消息文件旧行可能与回退台账同回合并存。
     const seenRows = new Set<string>();
+    /** 存活会话**自有**行的指纹集 —— 已删会话的沉淀行与之逐字段相同 = 同一批
+     *  API 调用的副本，只计一次。
+     *
+     *  来历：删除路径曾把 fork 复制来的**继承行**一并沉淀（继承行判据在删除路径
+     *  取不到 `createdAt`，见 `usageRows` 的 `sessionCreatedAt`），而全局统计按
+     *  `${sessionId}:turn:${turnId}` 去重 —— 副本换了会话 id 就认不出来。修复已
+     *  阻断新增，但**已沉淀的行留在台账里**，故读取期按指纹对账（非破坏性、
+     *  自愈；不改写用户数据）。指纹含 `ts`（毫秒级落盘时刻），两次独立回合撞同
+     *  一毫秒的概率可忽略。
+     *  注：本集只收**自有**行（继承行已被 `extractUsageRows` 剔除），故「已删会话
+     *  的沉淀 vs 存活会话的继承行」这类单计场景不会被误杀。 */
+    const liveRowFp = new Set<string>();
+    /** 内容身份指纹集（表示无关，见 `usage/usageLedger` 的 `usageRowFpVariants`）——
+     *  为什么需要变体：`input` 有「不含缓存」与「含缓存」两种历史表示，
+     *  副本对账不能因表示差异失配（详见该函数注释）。 */
+    const rowFpVariants = usageRowFpVariants;
+    /** 内容身份闸：同一批 API 调用的副本只计一次。
+     *
+     *  场景（实测归属，见 `.dev/review-brief.md`）：fork 把父会话的 `turn_end` 连
+     *  `createdAt` 一起复制 → 同一行的副本散落在「存活会话自有行」「已删会话沉淀」
+     *  「回退台账」「检查点台账」之间。全局去重键是 `${sessionId}:turn:${turnId}`，
+     *  副本换了会话 id 就认不出来（实测 `del → del` 一类 14.4e9 token 双计）。
+     *  `ts` 是毫秒级落盘时刻，两次独立回合撞同一毫秒的概率可忽略，故指纹相同
+     *  即同一次调用。扫描顺序把消息行排在台账前 → 消息行优先。 */
+    const seenContent = new Set<string>();
+    /** 返回 true = 该内容已计过，调用方应跳过（任一表示命中即算同一批调用）。 */
+    const isDuplicate = (r: { ts: number; turnId?: number; input: number; output: number; cached: number }): boolean => {
+      const keys = rowFpVariants(r);
+      if (keys.some((k) => seenContent.has(k))) return true;
+      for (const k of keys) seenContent.add(k);
+      return false;
+    };
 
     const bucketIndex = (ts: number): number | undefined => {
       if (hourly) {
@@ -5618,10 +6554,16 @@ export class SessionManager {
       for (const s of pricedSegs) {
         cost += s.costUsd;
         if (s.input + s.output + s.cached > 0 && !s.pricing) totals.costPartial = true;
-        const key = s.model || '';
+        // 桶键 = 段 `display` 的**大小写折叠**（引擎上报的原样模型名，含供应商分段
+        // 与 `[1M]` 变体标记）—— 与模型选择器所见一致；折叠只为把同一模型的大小写
+        // 变体合成一行（首见者的大小写即展示名）。费率仍按 `model`（归一裸名）查，
+        // 见 priceRowSegments。未命中费率的段**照常出行**（costUsd=0），费用为下限
+        // 由 totals.costPartial 提示。
+        const shown = s.display || s.model || '';
+        const key = shown.toLowerCase();
         let mb = byModelMap.get(key);
         if (!mb) {
-          mb = { model: key, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
+          mb = { model: shown, requests: 0, inputTokens: 0, outputTokens: 0, cachedTokens: 0, costUsd: 0 };
           byModelMap.set(key, mb);
         }
         mb.requests += s.calls ?? 0;
@@ -5686,6 +6628,12 @@ export class SessionManager {
 
       for (const r of this.usageRows(s.meta.id, s.meta.modelId, s.meta.engine)) {
         const rowEngine = r.engine || s.meta.engine;
+        // 先登记指纹（不受 engine 筛选影响：它是**内容身份**，与视图筛选无关），
+        // 再按筛选入账 —— 否则按引擎筛选时台账副本会漏掉对账而双计。
+        for (const k of rowFpVariants(r)) liveRowFp.add(k);
+        // 消息行先扫：占内容键（**在 engine 筛选之前** —— 内容身份与视图筛选无关，
+        // 否则按引擎筛选时台账副本会漏掉对账而双计）。
+        for (const k of rowFpVariants(r)) seenContent.add(k);
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique(r, rowEngine, s.meta.id);
       }
@@ -5693,8 +6641,9 @@ export class SessionManager {
     // 已回退回合：回退台账叠加（undo 截断消息前沉淀，不受回退缩水影响）。
     // 台账行是回退时刻冻结的模型名，读时重归一，与活会话同一口径合桶。
     for (const e of this.usageRollbackLedger.entries()) {
-      for (const r of e.rows) {
+      for (const r of this.repairLedgerRows(e.sessionId, e.engine, e.rows)) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+        if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
@@ -5707,6 +6656,9 @@ export class SessionManager {
       if (this.sessions.has(e.sessionId)) continue; // 防御：同名会话复活不重复计
       for (const r of e.rows) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+        // 副本对账：与存活会话自有行（或更早扫过的任何来源）逐字段相同 = 同一次
+        // 调用的历史副本，跳过。
+        if (rowFpVariants(r).some((k) => liveRowFp.has(k)) || isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
@@ -5729,8 +6681,16 @@ export class SessionManager {
     // （删除/回退后尤其如此）。会话存活是常态，不加删除台账那种 sessions.has
     // 守卫。读时重归一模型名，与其它来源同口径合桶。
     for (const e of this.usageCheckpointLedger.entries()) {
-      for (const r of e.rows) {
+      // 存量幻影行排除（见 `usage/phantomCheckpointRows`）：omp 后台自发回合曾把
+      // 上一回合的账重复落成多行副本。**只排除不改写**（保内容指纹对账不失配），
+      // 且只对本台账应用 —— 回退/删除台账是各自回合的唯一存证，绝不可排。
+      const ckRows = dropPhantomCheckpointRows(
+        this.repairLedgerRows(e.sessionId, e.engine, e.rows),
+        this.authoritativeRowsFor(e.sessionId),
+      );
+      for (const r of ckRows) {
         if (startTs > 0 && r.ts < startTs && (r.questionTs ?? r.ts) < startTs) continue;
+        if (isDuplicate(r)) continue;
         const rowEngine = r.engine || e.engine;
         if (query.engine && rowEngine !== query.engine) continue;
         accumUnique({ ...r, model: SessionManager.normalizeModelName(r.model) }, rowEngine, e.sessionId);
@@ -5757,19 +6717,40 @@ export class SessionManager {
    *   · 有分段则逐段取用，段模型名与行模型同口径读时归一（台账是冻结值）；
    *   · `contextUsed` 只挂在与行模型同名的段上 —— 上下文分档按「该模型这次请求」判，
    *     子代理段的请求上下文无从得知，不臆造（不挂 = 走费率条目的基准/错峰档）。
+   *
+   *  **两个模型名字段，职责分离（勿合并）**：
+   *   · `model` = **计费键**：`normalizeModelName` 归一后的裸名（去 provider 前缀、
+   *     剥 `[1M]` 变体后缀、解析 claude 别名）—— 只有它查得到费率表；
+   *   · `display` = **忠实显示名**：引擎上报的原样名字（`wb:global:deepseek-v4.1-flash`
+   *     这类带供应商分段与窗口标记的形态，与模型选择器里看到的一致），仅剥
+   *     `[1M]`/`[262k]` 变体后缀（那不是身份的一部分，见 stripModelVariantSuffix）。
+   *  聚合桶按 `display` 分（用户要求：用了哪个模型就显示哪个名字，不替用户合并）；
+   *  费率按 `model` 查。合并字段会让「显示忠实」与「查得到价」二选一，故分开。
    */
-  private static rowSegments(row: UsageRow): Array<{ model: string; input: number; output: number; cached: number; calls?: number; contextUsed?: number }> {
+  private static rowSegments(row: UsageRow): Array<{ model: string; display: string; input: number; output: number; cached: number; calls?: number; contextUsed?: number }> {
     // 读时归一在**这里**（台账行是落账时刻冻结的模型名：可能带 provider 前缀/旧别名/
     // 变体后缀）—— `normalizeModelName` 幂等，对已归一的活会话行零影响。
     const mainModel = SessionManager.normalizeModelName(row.model);
+    // 行级显示名：优先抽取时留下的原样名（`display`），缺省回落 `model`（旧数据/
+    // 台账行未记 display）—— 台账行落账时冻结的 `model` 已归一，此时 display 也归一，
+    // 与历史行为一致（旧行本来就显示归一名）。
+    // **剥窗口/档位变体后缀**（`[1M]` / `[262k]`）：那不是模型身份的一部分，只是
+    // CLI 对变体加的标记；用户裁决「Claude code 里模型 id 是带 1M 的，显示到用户
+    // 界面的不带 1M」。**供应商分段保留**（`wb:global:` 不剥，见 stripModelVariantSuffix）。
+    // 读时剥 = 旧台账/旧 usage-row-cache 里的 `[1M]` 一并归一（幂等），故无需升
+    // USAGE_ROW_CACHE_VERSION —— 升版本会整份弃缓存，而本改动对已剥过的行零影响。
+    const mainDisplay = stripModelVariantSuffix(row.display || row.model);
     const segs = row.byModel;
     if (!segs?.length) {
-      return [{ model: mainModel, input: row.input, output: row.output, cached: row.cached, calls: row.calls, contextUsed: row.contextUsed }];
+      return [{ model: mainModel, display: mainDisplay, input: row.input, output: row.output, cached: row.cached, calls: row.calls, contextUsed: row.contextUsed }];
     }
     const out = segs.map((s) => {
       const model = SessionManager.normalizeModelName(s.model);
       return {
         model,
+        // 分段展示名同口径剥变体后缀（`k3-256k[1M]` → `k3-256k`）——与行级
+        // `mainDisplay` 一致，否则同一模型在行级与分段级显示成两个名字。
+        display: stripModelVariantSuffix(s.model),
         input: s.inputTokens,
         output: s.outputTokens,
         cached: s.cachedInputTokens ?? 0,
@@ -5792,8 +6773,24 @@ export class SessionManager {
     // 调用无 token 时 `modelSegments` 会把该段丢成零值段），只按 token 残差判会把这些
     // 调用永远漏在按模型请求数之外。
     if (ri > 0 || ro > 0 || rc > 0 || restCalls > 0) {
+      // 残差的**展示名**（2026-09-28 用户报障「一个没次数一个没费用」）：残差与
+      // 「同归一裸名的段」是**同一物理模型**（同计费键），必须落进同一个展示桶 ——
+      // 否则撕成两行。事故形态：claude 逐调用帧自报裸名 `deepseek-flash`、
+      // `result.modelUsage` 键带网关分段 `wb/g:deepseek-flash[1M]`；检查点/回退
+      // 台账行**不存 display**（写侧只冻结归一后的 `model`），行级名退化成裸名 →
+      // 残差 432 次调用另立 `deepseek-flash` 桶（0 token、无费率 = 没费用），
+      // token/费用留在 `wb/g:deepseek-flash` 桶（次数少 432 = 次数不全）。
+      // 判据只看**行有没有自己的 display**：没有（台账行）→ 随同名段（段名才是
+      // 该行真实的引擎上报名）；有（活会话行，`row.display` 是引擎上报原样名）→
+      // 行名优先，保住「供应商分段差异各占一行」的既定语义（用户裁决「不剥离
+      // 供应商名字」），免得把 `workbuddy/…` 行与裸名段误并。无同名段（codex 只给
+      // 具名子代理段、残差归主线程模型）时两种口径都回落行级名。
+      const restDisplay = row.display
+        ? mainDisplay
+        : (out.find((s) => s.model === mainModel)?.display ?? mainDisplay);
       out.push({
         model: mainModel,
+        display: restDisplay,
         input: Math.max(0, ri),
         output: Math.max(0, ro),
         cached: Math.max(0, rc),
@@ -5806,12 +6803,15 @@ export class SessionManager {
 
   /** 段级计费（USD 口径）—— `usageStats` 与 `ownUsageCost` 共用的唯一算术：
    *  各段**各查各的费率**（子代理模型有自己的价），未命中费率的段 costUsd=0 且
-   *  不挂 pricing（调用侧据此标 costPartial / 不显示该段费率详情）。 */
+   *  不挂 pricing（调用侧据此标 costPartial / 不显示该段费率详情）。
+   *  查费率一律用 `model`（归一裸名），`display` 只随行下传供展示 —— 二者
+   *  在 `rowSegments` 里已分离，此处**不得**改用 display 查价（带 `[1M]` /
+   *  供应商分段的原样名查不到费率）。 */
   private static priceRowSegments(
     row: UsageRow,
     cnyRate: number,
     table: readonly PricingEntry[],
-  ): Array<{ model: string; input: number; output: number; cached: number; calls?: number; costUsd: number; pricing?: PricingEntry }> {
+  ): Array<{ model: string; display: string; input: number; output: number; cached: number; calls?: number; costUsd: number; pricing?: PricingEntry }> {
     return SessionManager.rowSegments(row).map((s) => {
       if (s.input + s.output + s.cached <= 0) return { ...s, costUsd: 0 };
       const entry = findPricing(s.model, table);
@@ -5820,7 +6820,17 @@ export class SessionManager {
     });
   }
 
-  private static extractUsageRows(messages: readonly UnifiedMessage[], fallbackModel?: string, fromIndex = 0, fallbackEngine?: LedgerEngineId): UsageRow[] {
+  private static extractUsageRows(
+    messages: readonly UnifiedMessage[],
+    fallbackModel?: string,
+    fromIndex = 0,
+    fallbackEngine?: LedgerEngineId,
+    /** 本会话创建时刻：早于它的 turn_end = fork/换引擎**继承来的历史行**，
+     *  不计入（否则同一批 API 调用在原会话与本会话各计一次 —— 用户裁决
+     *  「fork 会话，原会话的 token 消耗不计入新对话，不然会重复」）。
+     *  见 `@shared/usageSummary` 的 `isInheritedTurnEnd`。 */
+    sessionCreatedAt?: number,
+  ): UsageRow[] {
     // 工具调用消息按 turnId 计数 —— 存量 omp 行无逐调用信号时
     // normalizeTurnUsage 用 1 + 工具调用数回填 calls（与运行时估算同口径）。
     const toolCallsByTurn = new Map<number, number>();
@@ -5857,6 +6867,8 @@ export class SessionManager {
       // 防止无主提问被错误归属到下一个可统计回合。
       const previousTurnEndIndex = lastTurnEndIndex;
       lastTurnEndIndex = index;
+      // 继承行（早于本会话创建）：构成边界但不入账 —— 它的消耗归属原会话。
+      if (isInheritedTurnEnd(m, sessionCreatedAt)) return [];
       // 归一口径（approx 剔除 / omp·antigravity 原始语义修正 / calls 兜底）
       // 收敛在 src/shared/usageSummary.ts —— 会话顶栏累计同口径 SSOT。
       const u = normalizeTurnUsage(m.usage, toolCallsByTurn.get(m.turnId) ?? 0);
@@ -5864,7 +6876,10 @@ export class SessionManager {
       // 模型名：优先回合实际后端模型（claude 的 init.model 快照），回退选择器
       // 快照/会话 meta；归一 = claude 别名解析 + 全引擎去 provider 前缀 +
       // 剥方括号 + 转小写（见 normalizeModelName），两者皆空 = 引擎默认。
-      const model = SessionManager.normalizeModelName(m.resolvedModel || m.modelId || fallbackModel || '');
+      // `display` 保留**归一前**的原样名（引擎上报形态，与模型选择器所见一致）：
+      // 归一结果只作计费键，展示走 display（用户裁决：不剥离供应商名）。
+      const rawModel = m.resolvedModel || m.modelId || fallbackModel || '';
+      const model = SessionManager.normalizeModelName(rawModel);
       let question = questionByTurn.get(m.turnId);
       if (!question) {
         while (orphanCursor < orphanUsers.length && orphanUsers[orphanCursor]!.index < previousTurnEndIndex) orphanCursor++;
@@ -5886,29 +6901,137 @@ export class SessionManager {
           cached: u.cached,
           contextUsed: u.contextUsed,
           model,
+          ...(rawModel ? { display: rawModel } : {}),
           engine: (m.engine as LedgerEngineId) || fallbackEngine,
           questionTs: question?.createdAt,
           questionId: question?.id,
           questions: question ? 1 : 0,
+          // 值已过累计口径修复（见 `claude/cumulativeUsageRepair`）：台账读侧据此
+          // 跳过二次差分（否则增量会被当成累计再差一次）。
+          ...(m.usageRepaired ? { usageRepaired: true as const } : {}),
           ...(byModel ? { byModel } : {}),
         },
       ];
     });
   }
 
-  private usageRows(sessionId: string, fallbackModel?: string, fallbackEngine?: LedgerEngineId): UsageRow[] {
+  /** 会话的**权威来源行**（幻影检查点行判据的比对基）：消息文件 `turn_end` ∪
+   *  回退台账 ∪ 删除台账。
+   *
+   *  **必须含回退/删除台账**（不只是消息文件）：否则用户日后 undo 或删除该会话时，
+   *  真实行沉降到回退/删除台账、消息文件证据消失，幻影行会死灰复燃重新入统
+   *  （见 `usage/phantomCheckpointRows` 的判据注释）。检查点台账自身**不**入集 ——
+   *  它是被检验的一方，拿它当自己的比对基等于自证。
+   *
+   *  惰性构建（仅该会话有检查点条目时才调），且只在两处消费点各建一次。 */
+  private authoritativeRowsFor(sessionId: string): AuthoritativeRow[] {
+    const out: AuthoritativeRow[] = [];
+    const push = (r: {
+      turnId?: number;
+      input?: number;
+      output?: number;
+      cached?: number;
+      calls?: number;
+      contextUsed?: number;
+    }): void => {
+      out.push({
+        turnId: r.turnId,
+        input: r.input ?? 0,
+        output: r.output ?? 0,
+        cached: r.cached ?? 0,
+        calls: r.calls ?? 0,
+        contextUsed: r.contextUsed,
+      });
+    };
+    try {
+      const meta = this.sessions.get(sessionId)?.meta;
+      for (const r of this.usageRows(sessionId, meta?.modelId, meta?.engine)) push(r);
+    } catch {
+      // 消息库读取失败：退回「只有台账证据」——判据自然不命中，只影响存量排除，
+      // 不影响主统计（宁可少排不可误排）。
+    }
+    for (const ledger of [this.usageRollbackLedger, this.usageLedger]) {
+      for (const e of ledger.entries()) {
+        if (e.sessionId !== sessionId) continue;
+        // 台账行是冻结值，与 usageStats 同口径先做 claude 累计还原（不还原的话
+        // 权威行的值与被检行不同源，判据会失配）。
+        for (const r of this.repairLedgerRows(sessionId, e.engine, e.rows)) push(r);
+      }
+    }
+    return out;
+  }
+
+  /** 台账里的 claude 累计行 → 逐回合增量（单点，读侧与写侧共用）。
+   *
+   *  检查点 / 回退台账记的是**回合中途的累计快照**，正确基线是前驱回合的累计值
+   *  （常在消息文件里），故必须与消息行**同链**差分 —— 台账单独处理会把整个
+   *  会话历史重复计一遍（实测 +8.6 亿）。基线取自消息行的 `usageCumulative`
+   *  留档（见 `claude/cumulativeUsageRepair` 的 `baselineSnapshots`）。
+   *  非 claude / 非累计行原样返回。 */
+  private repairLedgerRows(sessionId: string, engine: LedgerEngineId, rows: readonly UsageRow[]): UsageRow[] {
+    if (engine !== 'claude' || !rows.some((r) => r.byModel?.length && !r.usageRepaired)) return rows as UsageRow[];
+    try {
+      // 链 = 消息行的**原始累计快照**（`baselineSnapshots`）∪ 本批未修复台账行。
+      // 台账行必须与消息行同链：检查点/回退行记的是回合中途的累计快照，其正确
+      // 基线是**同一条累计流的前驱回合**，而前驱常常只存在于消息文件里（回合正常
+      // 收尾）。反向同理 —— 被 undo 截断的回合只存在于台账里，消息行的差分也
+      // 需要它。会话已删（消息文件不存在）时链自然只剩台账行自身（删除台账是
+      // 全量沉淀，自成完整链）。
+      // 基线必须带「继承/自有」标记（`sessionCreatedAt`）：fork 子的自有回合紧跟
+      // 继承回合（实测 efd856bf 继承 1–20 / 自有 21–32），拿父会话的累计值当基线
+      // 会把自有回合的独立计数夹成 0 —— 与消息链同一处判据（见
+      // `claude/cumulativeUsageRepair` 的 `diffLedgerRows`）。
+      const chain = [
+        ...baselineSnapshots(this.messageStore.get(sessionId), this.sessions.get(sessionId)?.meta.createdAt),
+      ];
+      for (const r of rows) {
+        if (r.byModel?.length && !r.usageRepaired && r.turnId !== undefined) {
+          chain.push(cumulativeRowView(r.turnId, r.input, r.output, r.byModel));
+        }
+      }
+      if (!chain.length) return rows as UsageRow[];
+      return diffLedgerRows(rows, chain) as UsageRow[];
+    } catch {
+      return rows as UsageRow[];
+    }
+  }
+
+  private usageRows(
+    sessionId: string,
+    fallbackModel?: string,
+    fallbackEngine?: LedgerEngineId,
+    /** 本会话创建时刻（继承行判据）。**删除路径必须显式传入**：该路径已先执行
+     *  `this.sessions.delete(sessionId)`，回读恒为 undefined → `isInheritedTurnEnd`
+     *  对每行都返回 false，继承行过滤静默失效并沉淀进全局台账（实测 46 条目 /
+     *  770 行 / 5.37e9 token 与存活会话逐指纹重复）。其余调用点缺省回读 meta。 */
+    sessionCreatedAt?: number,
+  ): UsageRow[] {
     // 消息库内存直读：内容版本键用 store rev（增量落盘后磁盘快照天然滞后，直读
     // 文件会读出旧账）；mtimeMs 字段保持真实墙钟（usageStats 的时间短路灯用）。
     const rev = this.messageStore.revOf(sessionId);
     const hit = this.usageRowCache.get(sessionId);
-    if (hit && hit.rev === rev && hit.fallbackModel === fallbackModel && hit.fallbackEngine === fallbackEngine) return hit.rows;
+    if (
+      hit &&
+      hit.rev === rev &&
+      hit.fallbackModel === fallbackModel &&
+      hit.fallbackEngine === fallbackEngine &&
+      hit.sessionCreatedAt === sessionCreatedAt
+    ) {
+      return hit.rows;
+    }
     let rows: UsageRow[] = [];
     try {
-      rows = SessionManager.extractUsageRows(this.messageStore.get(sessionId), fallbackModel, 0, fallbackEngine);
+      rows = SessionManager.extractUsageRows(
+        this.messageStore.get(sessionId),
+        fallbackModel,
+        0,
+        fallbackEngine,
+        sessionCreatedAt ?? this.sessions.get(sessionId)?.meta.createdAt,
+      );
     } catch {
       rows = [];
     }
-    this.usageRowCache.set(sessionId, { mtimeMs: this.messageStore.mutatedAtOf(sessionId), rev, fallbackModel, fallbackEngine, rows });
+    this.usageRowCache.set(sessionId, { mtimeMs: this.messageStore.mutatedAtOf(sessionId), rev, fallbackModel, fallbackEngine, sessionCreatedAt, rows });
     this.schedulePersistUsageRowCache();
     return rows;
   }
@@ -6152,6 +7275,9 @@ export class SessionManager {
           modelId: meta.modelId,
           effort: meta.effort,
           permissionMode: meta.permissionMode,
+          // dsh agent preset：meta → 适配器的唯一通路（漏了适配器永远拿不到值）。
+          // meta 缺省时留 undefined，由适配器不带该字段请求 → dsh 侧默认兜底。
+          agentPreset: meta.agentPreset,
           resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
@@ -6441,7 +7567,24 @@ export class SessionManager {
     /** 按模型分账（多模型回合才有；各段之和 ≡ 上面三个总量参数）。 */
     byModel?: UsageModelSegment[],
   ): UsageRow {
-    return { ts, turnId, calls, input, output, cached, contextUsed, model, engine, questions: 0, ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}) };
+    return {
+      ts,
+      turnId,
+      calls,
+      input,
+      output,
+      cached,
+      contextUsed,
+      model,
+      engine,
+      questions: 0,
+      // 写路径产出的 claude 台账行是**逐回合增量**（claude 的 `turn.ended.usage`
+      // 经 `ClaudeAdapter` 逐帧 `diffCumulative`，已是增量口径）—— 必须打标，
+      // 否则 `repairLedgerRows` 的读侧修复会把它当**累计快照**再差一遍并固化错值
+      // （实测合成序列 −42.9%；与消息行同一个 P0，见 `claude/cumulativeUsageRepair`）。
+      ...(engine === 'claude' ? { usageRepaired: true as const } : {}),
+      ...(byModel?.length ? { byModel: byModel.map((s) => ({ ...s })) } : {}),
+    };
   }
 
   /** 引擎事件中枢的兜底记账钩子（onEngineEvent 在 withSessionTurnId 之后调用 ——
@@ -6555,11 +7698,37 @@ export class SessionManager {
         // 适配器回填的元数据（如 antigravity 首个 prompt 后的 conversation_id、
         // opencode 服务端会话重建后的新 id）必须合并进 meta 并落盘 —— 否则
         // 重启后 resumeSessionId 为空，续接断链（上下文丢失）。
-        Object.assign(s.meta, event.patch);
+        // **瞬态旗标先摘出来**：resumeDowngraded 不属于 SessionMeta，落盘/广播都不该带它
+        //（见 EngineEvent 的 session.meta 定义）。它的唯一作用是触发下面的补种。
+        const { resumeDowngraded, ...metaPatch } = event.patch;
+        // 广播出去的那份也要摘干净：下面的 `forward(sessionId, event)` 走的是**原始
+        // event**，不换掉的话渲染层的内存 meta 副本会留下 resumeDowngraded:true 直到
+        // 下次全量刷新（落盘已是干净的 —— persist 的是摘后 meta）。审核次要项②。
+        event = { ...event, patch: metaPatch };
+        Object.assign(s.meta, metaPatch);
         // claude 原生分叉已实例化（拿到新 engineSessionId）→ 清分叉待就标记，
         // 否则重启/唤醒会对已分支的会话再次 --fork-session（重复分叉）。
-        if (s.meta.forkPendingFromId && event.patch.engineSessionId) {
+        if (s.meta.forkPendingFromId && metaPatch.engineSessionId) {
           s.meta.forkPendingFromId = undefined;
+        }
+        // **resume 降级补种（反应式兜底）**：adapter 发现 resume 目标缺失、已换新会话 id，
+        // 此刻引擎侧是白纸而本地有历史 —— 不补就是无声失忆（且失败回合的种子清空逻辑会
+        // 把仅存的 contextSeed 一并销毁）。与 startRuntimeInner 的「预检降级」共用同一个
+        // seedHistoryFor（**单一实现**：两处必须给同一份历史完整度）。
+        // 空会话（无本地历史）不补：引擎侧本就白纸，补种无意义。
+        if (resumeDowngraded && this.getMessages(s.meta.id).length > 0) {
+          // 登记在途 promise：用户常在错误卡后**立刻**重发，那一发必须等种子就位
+          //（见 seedInflight 注释）。promise 自身吞错，避免 unhandled rejection。
+          const inflight = this.seedHistoryFor(s.meta.id).catch(() => undefined);
+          this.seedInflight.set(s.meta.id, inflight);
+          void inflight.finally(() => {
+            if (this.seedInflight.get(s.meta.id) === inflight) this.seedInflight.delete(s.meta.id);
+          });
+          log.warn('session', 'engine resume downgraded mid-flight — history serialized into contextSeed', {
+            sessionId: s.meta.id,
+            engine: s.meta.engine,
+            engineSessionId: s.meta.engineSessionId,
+          });
         }
         this.persistMetas();
       } else if (event.type === 'models.update') {
@@ -6613,6 +7782,12 @@ export class SessionManager {
         }
         if (event.size > 0) {
           this.lastUsageSnapshot.set(sessionId, { used: event.used, size: event.size });
+          // 窗口落盘（变更守卫，防每回合 churn）：这是引擎**实报**的真值，比目录解析更可信。
+          // 不落盘则重启后种子预算恒落 40k 地板（见 SessionMeta.contextWindow 注释）。
+          if (s.meta.contextWindow !== event.size) {
+            s.meta.contextWindow = event.size;
+            this.persistMetas();
+          }
         } else {
           this.lastUsageSnapshot.set(sessionId, { used: event.used, size: 0 });
           this.syncContextWindowForModel(sessionId, s.meta.modelId);
@@ -6640,6 +7815,21 @@ export class SessionManager {
           event = { ...event, userStopped: true };
         }
         this.handleTurnEndedRetry(sessionId, event);
+        // **种子存活判定**（S6）：本回合以 error 收尾 → 标记保留 contextSeed，供
+        // promptInner 的「投递成功即清种子」跳过（那种失败是「消息送达但没跑成」，
+        // 销毁种子等于把用户仅存的历史一起丢掉）。
+        // 时序：适配器事件经同步 sink 直调 onEngineEvent，**先于** `await prompt()` 返回，
+        // 故此处置位一定能被 promptInner 读到（真机实测 omp 吞错路径即此形态）。
+        if (event.stopReason === 'error' && this.seedPreserve.has(sessionId)) {
+          this.seedErroredTurns.add(sessionId); // 本回合失败 → promptInner 据此保留种子
+          log.warn('session', 'turn ended with error while carrying contextSeed — seed preserved for the next send', {
+            sessionId,
+            turnId: event.turnId,
+            seedChars: this.sessions.get(sessionId)?.meta.contextSeed?.length ?? 0,
+          });
+        } else {
+          this.seedPreserve.delete(sessionId);
+        }
         // 错误回合仍在自动重试链中（waiting/running）不点亮未读；
         // 重试耗尽（turnRetries 已清）或不可重试错误才正常标未读。
         if (event.stopReason === 'error' && this.turnRetries.has(sessionId)) s.meta.unread = false;
@@ -6788,9 +7978,13 @@ export class SessionManager {
         if (!s.meta.contextSeed && this.getMessages(s.meta.id).length > 0) {
           // 预算同 resume 降级补种：引擎侧上下文已不可信，本地历史是唯一真源，
           // 但要先保证这条种子**发得出去**（≤ 已知窗口的一半）。
-          const seed = serializeHistoryWithStats(this.getMessages(s.meta.id), undefined, {
-            budget: replaySeedBudget(this.lastUsageSnapshot.get(s.meta.id)?.size),
-          }).text;
+          // 同步两源版预算（onEngineEvent 是同步 void，不能 await 目录解析）；
+          // 序列化档同补种（keep-prose：同预算下保住全部提问与回答正文）。
+          const seed = serializeHistoryFitted(
+            this.getMessages(s.meta.id),
+            undefined,
+            this.replaySeedBudgetForSync(s.meta.id),
+          ).text;
           s.meta.contextSeed = seed;
           this.persistMetas();
           log.warn('session', 'engine context lost — history serialized into contextSeed', {
@@ -6968,6 +8162,17 @@ export class SessionManager {
     if (!this.batchTimer) {
       this.batchTimer = setTimeout(() => this.flushBatch(), this.BATCH_WINDOW_MS);
     }
+  }
+
+  /** 立即冲刷在途合批（不等 16ms 窗口到点）：用于「必须排在某个 IPC 之前」的
+   *  信封序场景。语义与窗口到点完全一致（含远程旁路与失效目标兜底），只是把
+   *  时序决定权从定时器收回到调用方。 */
+  private flushBatchNow(): void {
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = null;
+    }
+    this.flushBatch();
   }
 
   /** 合批窗口到点：一次性把积压事件发给渲染层；目标销毁/退出时清空。 */
@@ -7265,12 +8470,27 @@ export class SessionManager {
     await (this.scanSettle.get(sessionId) ?? Promise.resolve()).catch(() => {});
     // 审计摘要只取 Builder 自己的台账 —— 若 Builder 会话后来又被当作其它
     // 赛马的宿主，归并视图会混入嵌套赛马的改动，污染审计输入。
+    //
+    // 取数走 auditList（宽召回）而非 list（保守）：共享 cwd 下 Builder 的写入
+    // 常被并发会话的台账先持有，保守口径恒不认领 → 摘要残缺 → 审计对缺失主体
+    // 的证据判 FAIL，修复回环空转至配额耗尽（2026-08-19 事故：四轮摘要恒为
+    // 2 个文件而实际写了 +791 行）。审计要「全」，回退要「准」，两条轨分账。
     const s = this.sessions.get(sessionId);
-    const list = s ? await this.changes.list(sessionId, s.meta.cwd) : [];
-    if (!list.length) return '';
-    return list
+    if (!s) return '';
+    const { entries, widened } = await this.changes.auditList(sessionId, s.meta.cwd);
+    if (!entries.length) return '';
+    const body = entries
       .map((c) => `${c.status === 'accepted' ? '✓' : c.status === 'added' ? 'A' : c.status === 'deleted' ? 'D' : 'M'} ${c.path} (+${c.adds}/-${c.dels})${c.status === 'accepted' ? ' [已接受]' : ''}`)
       .join('\n');
+    if (!widened) return body;
+    // 宽召回会夹带「本会话工具窗口内、但归属被别会话台账持有」的文件 —— 可能是
+    // 并行会话的写入。如实标注条数，交审计员对照方案核实归属，而不是让摘要冒充铁证。
+    // 措辞必须说清 widened 是**补入**条数（清单总行数 ≥ widened）：写成「以上共 N 项」
+    // 会与可见行数矛盾，误导审计员低估证据规模。
+    return `${body}\n\n${L(
+      `（注：以上清单中有 ${widened} 项是按「本会话各回合写窗口内的全部变化」补入的，归属存疑，可能属于并行会话的写入；请对照最终方案核实归属，勿据此直接判「越权写入」）`,
+      `(Note: ${widened} entr${widened === 1 ? 'y' : 'ies'} in the list above ${widened === 1 ? 'was' : 'were'} added from all write windows of this session's turns; ${widened === 1 ? 'its attribution is' : 'their attributions are'} uncertain and may belong to parallel sessions. Verify ownership against the final plan rather than judging "unauthorized writes" from this digest alone.)`,
+    )}`;
   }
 
   private require(sessionId: string): LiveSession {
@@ -7309,7 +8529,7 @@ export class SessionManager {
   }
 
   private get metaFile(): string {
-    return join(app.getPath('userData'), 'sessions.json');
+    return join(this.userDataDir, 'sessions.json');
   }
 
   /** sessions.json 防抖 + 异步原子写：状态变更频繁但无需每次同步阻塞
@@ -7419,9 +8639,34 @@ async function renameWithRetry(tmp: string, file: string): Promise<void> {
   }
 }
 
+/** 加载期整理的**唯一入口**（消息库注入此函数，见 `MessageStore` 的
+ *  `MessageLoadReconcile`）：把各格历史收敛按固定次序串起来 —— 每格无命中时
+ *  原样返回，任一格有改动即标脏、随下次快照落地（读路径不回写磁盘）。
+ *
+ *  次序有依赖：用量口径修复必须最先跑（它改写的是随后所有统计的输入）。 */
+function reconcileLoadedMessages(messages: UnifiedMessage[], sessionCreatedAt?: number): UnifiedMessage[] {
+  const repaired = repairCumulativeClaudeUsage(messages, sessionCreatedAt);
+  // 次序：累计修复（claude 的累计↔增量）**先**跑 —— 它会重算总量与逐段值，
+  // 若先做上行归一，它的 Σ段 判据会看到被改写过的输入。上行口径修复排在其后，
+  // 判据对「累计修复写出的 total 陈旧」形态（B 类）正是为此而设。
+  const normalized = repairUsageInputNormalization(repaired);
+  return reconcilePersistedMessages(normalized);
+}
+
 function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[] {
   let changed = false;
-  const out = messages.map((m) => {
+  const out: UnifiedMessage[] = [];
+  for (const m of messages) {
+    // 影子 git 判拒的历史系统公告剥离（旧实现把它写进消息流，且去重集合是
+    // 进程内的，每次启动重刷一遍 —— 本机实测单会话最多堆 4 条）。判拒现在由
+    // 工作区级状态面表达（渲染层行条 / 手机端 pill），历史行必须清掉。
+    if (m.kind === 'system' && isLegacyShadowRefusalNote(m.text)) {
+      changed = true;
+      continue;
+    }
+    out.push(m);
+  }
+  const healed = out.map((m) => {
     if (m.kind === 'tool_call' && (m.status === 'pending' || m.status === 'in_progress' || m.status === 'proposed')) {
       changed = true;
       // 被重启打断 ≠ 工具真的报错：用 canceled 与 failed 区分（灰色而非红色）。
@@ -7443,11 +8688,45 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
       changed = true;
       return { ...m, streaming: false };
     }
+    // 老命令卡的历史回显剥离（就地收敛，与适配器的新数据口径同源同函数）。
+    if (m.kind === 'tool_call' && m.toolKind === 'execute') {
+      const healed = healLegacyCommandEcho(m);
+      if (healed) {
+        changed = true;
+        return healed;
+      }
+    }
     return m;
   });
-  const hoisted = hoistLateQuestionPreamble(out);
+  const hoisted = hoistLateQuestionPreamble(healed);
   const merged = mergeSplitSegments(hoisted);
-  return changed || hoisted !== out || merged.length !== hoisted.length ? merged : messages;
+  return changed || hoisted !== healed || merged.length !== hoisted.length ? merged : messages;
+}
+
+/** 老命令卡的**历史回显**剥离（加载期收敛的一格，与适配器新数据口径同源同函数）。
+ *
+ *  成因：omp 的 ACP mapper 把「回显段 + 真实结果」两段合进 `content`，适配器旧版
+ *  原样拼进 `content.text` —— 展开区因此把命令行排了三遍（卡面 title、COMMAND 段、
+ *  输出头部）。适配器已在新数据入口剥掉（OmpAdapter.mapToolContent），但**已落盘的
+ *  历史行**只有走这条加载期收敛才会消失：消息库是权威真源，渲染层不做视图层改判
+ *  （契约 210）。本机实测 14612 行（逐字节无损、0 残留空正文、0 非幂等；omp 独占，
+ *  claude/codex/kimi/dsh/opencode 零命中）。
+ *
+ *  判据沿用 `stripEchoedCommand`（逐字节相等 + 换行边界，无启发式）：
+ *  候选优先 content.command（首帧登记的命令原文），其次 title —— 老数据里相当一部分
+ *  卡没有 command 键（首帧未落该字段），而 title 此时正是引擎原始命令行；
+ *  两者都拿不到（或都不命中）即原样返回，绝不猜。
+ *  幂等：剥完再跑一次必然无命中（回显段已不在头部）。 */
+function healLegacyCommandEcho(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): UnifiedMessage | undefined {
+  const text = m.content?.text;
+  if (!text) return undefined;
+  const candidates = [m.content?.command, m.title].filter((c): c is string => !!c);
+  if (candidates.length === 0) return undefined;
+  for (const command of candidates) {
+    const stripped = stripEchoedCommand(text, command);
+    if (stripped !== text) return { ...m, content: { ...m.content, text: stripped } };
+  }
+  return undefined;
 }
 
 /** 相邻同 turn 的 text/thinking 碎段并回一条 —— 渲染层 foldMessage 曾在工具/
@@ -7501,6 +8780,24 @@ function freezeTurnModelSnapshots(history: UnifiedMessage[], fallbackModel: stri
 
 // ----------------------------------------------------- claude file-level fork
 
+/** 在全部 `~/.claude/projects/<slug>/` 下找某 claude 会话的 transcript 文件路径。
+ *  **单一实现**：fork（复制）与 resume 预检（存在性校验）共用同一份扫描口径 ——
+ *  claude 的 `--resume` 是跨 slug 目录全局查找（见 sessionCwdBinding 文件头），
+ *  两处若各写一份，「fork 找得到、预检找不到」这类分叉就会静默出现。
+ *  返回 undefined = 不存在（调用方各自决定降级策略）。 */
+function findClaudeTranscript(sessionId: string): string | undefined {
+  try {
+    const root = join(homedir(), '.claude', 'projects');
+    for (const dir of readdirSync(root)) {
+      const src = join(root, dir, `${sessionId}.jsonl`);
+      if (existsSync(src)) return src;
+    }
+  } catch {
+    /* 目录不存在 / 无权限 —— 视同找不到 */
+  }
+  return undefined;
+}
+
 /** Copy a claude transcript (~/.claude/projects/<slug>/<sid>.jsonl) to a new
  *  session id for an exact-point fork. `claude --resume <newId>` detects the
  *  lines belong to another (still existing) session and migrates them into a
@@ -7510,21 +8807,19 @@ function freezeTurnModelSnapshots(history: UnifiedMessage[], fallbackModel: stri
  *  or copied (caller falls back to the lazy --fork-session path). */
 function forkClaudeTranscript(parentEngineSessionId: string): string | undefined {
   try {
-    const root = join(homedir(), '.claude', 'projects');
-    for (const dir of readdirSync(root)) {
-      const src = join(root, dir, `${parentEngineSessionId}.jsonl`);
-      if (!existsSync(src)) continue;
-      const raw = readFileSync(src);
-      // jsonl is append-only: cut at the last complete line so a line caught
-      // mid-write cannot corrupt the copy.
-      let end = raw.length;
-      while (end > 0 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end--;
-      const lastNl = raw.lastIndexOf(0x0a, Math.max(0, end - 1));
-      if (lastNl <= 0) return undefined;
-      const newId = randomUUID();
-      writeFileSync(join(root, dir, `${newId}.jsonl`), raw.subarray(0, lastNl + 1));
-      return newId;
-    }
+    const src = findClaudeTranscript(parentEngineSessionId);
+    if (!src) return undefined;
+    const raw = readFileSync(src);
+    // jsonl is append-only: cut at the last complete line so a line caught
+    // mid-write cannot corrupt the copy.
+    let end = raw.length;
+    while (end > 0 && (raw[end - 1] === 0x0a || raw[end - 1] === 0x0d)) end--;
+    const lastNl = raw.lastIndexOf(0x0a, Math.max(0, end - 1));
+    if (lastNl <= 0) return undefined;
+    const newId = randomUUID();
+    // 新文件与源同目录（slug 不变）—— findClaudeTranscript 已定位到源路径。
+    writeFileSync(join(dirname(src), `${newId}.jsonl`), raw.subarray(0, lastNl + 1));
+    return newId;
   } catch {
     /* fall through to lazy fork */
   }

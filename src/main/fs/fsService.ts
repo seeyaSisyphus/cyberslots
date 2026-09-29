@@ -668,8 +668,11 @@ export async function renameEntry(root: string, oldPath: string, newName: string
   return newPath;
 }
 
-/** True when `path` exists; ENOENT is treated as false, other stat errors propagate. */
-async function pathExists(path: string): Promise<boolean> {
+/** True when `path` exists; ENOENT is treated as false, other stat errors propagate.
+ *  渲染层「已打开文件是否还在磁盘上」的探针走此函数（fs:exists）：**只认 ENOENT 为
+ *  「确定不存在」**，权限/网络盘瞬断等其它错误照常抛出 —— 调用方据此区分
+ *  「真被删了」与「暂时读不到」，后者不得据此关闭预览（VS Code 同款二次确认语义）。 */
+export async function pathExists(path: string): Promise<boolean> {
   try {
     await stat(path);
     return true;

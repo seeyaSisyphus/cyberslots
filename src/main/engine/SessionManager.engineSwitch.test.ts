@@ -12,7 +12,7 @@
  *  4. tight 档切得成但有「接近上限」公告；单飞键把 handover 纳入（不同选择不汇合）。
  */
 
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -25,6 +25,7 @@ vi.mock('./modelContextWindow', () => ({
 }));
 
 import type { EngineId, SessionMeta, UnifiedMessage } from '@shared/types';
+import { handoverSeedBudget } from './historySeed';
 import { worktreeService } from '../worktree/WorktreeService';
 import type { EngineAdapter } from './EngineAdapter';
 import { SessionManager } from './SessionManager';
@@ -33,13 +34,46 @@ const dirs: string[] = [];
 /** worktree fork 的探针：本套件所有用例都在「不该 fork」的路径上（拒绝/纯测量），
  *  真被调用即视为失败（顺带把假 worktree 挡在真实 FS 操作之外）。 */
 let forkSpy: { mockRestore: () => void } | undefined;
-afterEach(() => {
+/** 本套件建过的全部管理器 —— 见 afterEach 的「必须停掉遗留异步写」。 */
+const managers: SessionManager[] = [];
+
+/** 停掉一个管理器里会**异步落到 userData** 的尾巴，并等它写完。
+ *
+ *  为什么必须有：`persistMetas()` 是 200ms 防抖（`sessions.json`），用例结束到
+ *  防抖窗口到期之间没人管它 —— 定时器会在**后续用例**里触发，把上一个管理器的
+ *  会话表写进**当前用例**的 `state.dir`（各用例共用一个可变的模块级 `state.dir`，
+ *  这正是本套件 `vi.mock('electron')` 的切目录手法）。实测后果：
+ *  ① 广播投影用例读到的是前序用例的会话列表 → `find(id)` 落空 → 断言拿到 undefined；
+ *  ② 定时器在 afterEach 的 rmSync 之后触发 → rename 报 ENOENT 噪音。
+ *  两者都是「用例之间经真实 FS 串味」，与被测逻辑无关。 */
+async function quiesce(sm: SessionManager): Promise<void> {
+  const priv = sm as unknown as {
+    persistMetasTimer: ReturnType<typeof setTimeout> | null;
+    persistUsageCacheTimer: ReturnType<typeof setTimeout> | null;
+    warmupUsageRowCacheTimer: ReturnType<typeof setTimeout> | null;
+    metaWriteChain: Promise<void>;
+    persistUsageCacheChain: Promise<void>;
+  };
+  for (const key of ['persistMetasTimer', 'persistUsageCacheTimer', 'warmupUsageRowCacheTimer'] as const) {
+    if (priv[key]) {
+      clearTimeout(priv[key]!);
+      priv[key] = null;
+    }
+  }
+  // 已过防抖窗口、写链在途的也要排空：否则写盘落在 rmSync 之后（ENOENT 噪音）。
+  await priv.metaWriteChain.catch(() => undefined);
+  await priv.persistUsageCacheChain.catch(() => undefined);
+}
+
+afterEach(async () => {
   // 注意：不能用 vi.restoreAllMocks() —— 它会把 vi.mock('./modelContextWindow')
   // 工厂返回的函数实现一并重置，后续用例的窗口解析会全变 undefined（tier 恒
   // unknown），本套件的断言静默失效。
   forkSpy?.mockRestore();
   forkSpy = undefined;
-  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  // 先停掉遗留异步写，再删目录（顺序不能反：反了就是 rename ENOENT）。
+  await Promise.all(managers.splice(0).map(quiesce));
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 });
 beforeEach(() => {
   state.dir = mkdtempSync(join(tmpdir(), 'sm-engswitch-'));
@@ -50,7 +84,10 @@ beforeEach(() => {
   });
 });
 
-function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: string }> = {}): SessionManager {
+function makeSM(
+  engineDefaults: Record<string, { modelId?: string; effort?: string }> = {},
+  vision: { enabled?: boolean; targets?: { engine: string; models: string[] }[] } = {},
+): SessionManager {
   const settings = {
     cnyRate: 7.2,
     workspaceAutoTrust: true,
@@ -58,11 +95,12 @@ function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: stri
     engineDefaults,
     browserUse: { enabled: false },
     computerUse: undefined,
-    vision: { enabled: false, targets: [] },
+    // 缺省关 + 无目标：存量用例维持「不走视觉桥」的口径。
+    vision: { enabled: vision.enabled ?? false, targets: vision.targets ?? [] },
     mcpManager: false,
     mcpServers: [],
   };
-  return new SessionManager(
+  const sm = new SessionManager(
     { get: () => settings } as never,
     {} as never,
     {} as never,
@@ -71,6 +109,8 @@ function makeSM(engineDefaults: Record<string, { modelId?: string; effort?: stri
     {} as never,
     { entries: () => [], record: () => undefined } as never,
   );
+  managers.push(sm); // afterEach 负责停掉它的防抖写（见 quiesce）
+  return sm;
 }
 
 function metaOf(id: string, engine: EngineId, partial: Partial<SessionMeta> = {}): SessionMeta {
@@ -134,6 +174,18 @@ const dividerOf = (sm: SessionManager, id: string): string[] =>
     .get(id)
     .filter((m) => m.kind === 'system')
     .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).text);
+
+/** 分割线消息的**明细正文**（`detail` 字段）。
+ *
+ *  2026-09-28 契约迁移：分割线的 `text` 收敛为**精炼单行标题**（模式短标），
+ *  统计明细（轮数 / 工具输出取舍 / tokens / 截断）迁到 `detail` 字段，由双端
+ *  渲染成 ⓘ 弹层（窄屏不再被长统计文本撑破）。故断言「明细里有 N 轮」必须读
+ *  `detail`，读 `text` 只能看到模式短标 —— 见 `@shared/engineSwitch` 头注释。 */
+const detailOf = (sm: SessionManager, id: string): string[] =>
+  (sm as unknown as { messageStore: { get: (s: string) => UnifiedMessage[] } }).messageStore
+    .get(id)
+    .filter((m) => m.kind === 'system')
+    .map((m) => (m as Extract<UnifiedMessage, { kind: 'system' }>).detail ?? '');
 
 describe('planEngineSwitch：纯测量 + 四档判定', () => {
   it('全量装得下 → ok；同时给出轮数/tokens/窗口/目标模型', async () => {
@@ -245,27 +297,30 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     ).toBe(4);
   });
 
-  it('显式 recent 档可越过闸门：切成功且只带最近 N 轮', async () => {
+  it('★ keep-prose 档可越过闸门：切成功且正文一条不丢（唯一有损档）', async () => {
+    // 2026-09-27 用户口径：`{mode:'recent'}`（只带最近 N 轮）已删除 —— 它整轮丢弃正文，
+    // 与「最大可能保留信息」冲突。装不下时的唯一出路是 keep-prose：正文与每条工具调用
+    // 的标题行全留、子代理结论全留，只把**工具输出的原文**从新往旧裁到预算内。
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
     injectSession(sm, metaOf('s1', 'codex'));
     seedMessages(sm, 's1', history(5));
-    state.window = 1_000; // 全量必 over
+    state.window = 1_000; // 全量必 over（`handoverSeedBudget(1000)` 落 40k 地板）
 
-    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 2 } });
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
     expect(created.id).not.toBe('s1');
     expect(created.engine).toBe('kimi');
     expect(created.parentId).toBe('s1');
-    // 只带最近 2 轮：最早 3 轮整轮省略（留提问摘要行），最近 2 轮正文在场。
+    // **正文一条不丢**（这正是与已删 recent 档的分界：那里最早 3 轮会被整轮省略）。
     const seed = seedOf(sm, created.id);
-    expect(seed).toContain('最早 3 轮已省略');
-    expect(seed).toContain('【助手】回答 5 的内容');
-    expect(seed).toContain('【助手】回答 4 的内容');
-    expect(seed).not.toContain('【助手】回答 3 的内容');
-    // 分割线是诚实回执（契约：⇄ 开头 + 省略轮数披露）。
+    expect(seed).not.toContain('已省略');
+    for (const n of [1, 2, 3, 4, 5]) expect(seed).toContain(`【助手】回答 ${n} 的内容`);
+    // 分割线是诚实回执（契约：⇄ 开头 + 按该档自己的口径披露取舍）。
+    // 迁移后 text = 精炼标题（模式短标），明细在 detail（双端 ⓘ 弹层）。
     const divider = dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '));
-    expect(divider).toContain('仅带最近 2 轮（省略 3 轮）');
-    // 有损披露公告：原会话完整保留、可重切。
-    expect(dividerOf(sm, created.id).some((t) => t.includes('更早 3 轮未随行'))).toBe(true);
+    expect(divider).toContain('正文全留');
+    expect(divider).not.toContain('仅带最近'); // 该档已不存在
+    const detail = detailOf(sm, created.id).find((d) => d.includes('正文全留'));
+    expect(detail).toContain('全部 5 轮的提问与回答都在场');
   });
 
   it('full 档切成功：分割线报告全量轮数与 ≈tokens', async () => {
@@ -280,8 +335,11 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(seed).toContain('长'.repeat(9_000));
     expect(seed).not.toContain('（截断');
     const divider = dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!;
-    expect(divider).toContain('全量交接 3 轮');
-    expect(divider).toMatch(/≈\d+ tokens/);
+    expect(divider).toContain('全量交接');
+    const detail = detailOf(sm, created.id).find((d) => d.includes('全量交接'))!;
+    expect(detail).toContain('完整交接 3 轮');
+    // detail 里 tokens 走 `toLocaleString()`（千分位），故允许逗号。
+    expect(detail).toMatch(/≈[\d,]+ tokens/);
     // 无省略 → 不产生有损披露公告
     expect(dividerOf(sm, created.id).some((t) => t.includes('未随行'))).toBe(false);
   });
@@ -318,8 +376,8 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(liveSessions(sm).size).toBe(before); // 拒绝仍在任何副作用之前
     expect(forkSpy).not.toHaveBeenCalled?.(); // 未建 worktree（探针即抛错）
 
-    // 用户显式选有损档 → 可切（recent 档带自己的预算，不受该上限影响）。
-    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 1 } });
+    // 用户显式选有损档（keep-prose）→ 可切：不受「绝对可投递上限」那条全量档闸门影响。
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
     expect(created.id).not.toBe('s1');
     expect(seedOf(sm, created.id).length).toBeLessThanOrEqual(40_000);
   });
@@ -331,14 +389,14 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     state.window = 10_000_000;
 
     const [a, b] = await Promise.all([
-      sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 2 } }),
-      sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 2 } }),
+      sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } }),
+      sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } }),
     ]);
     expect(a.id).toBe(b.id); // 同一次决策的重复请求 → 汇合
     expect(liveSessions(sm).size).toBe(2); // s1 + 一个新分支
 
     const [c, d] = await Promise.all([
-      sm.forkToEngine('s1', 'omp', { handover: { mode: 'recent', turns: 2 } }),
+      sm.forkToEngine('s1', 'omp', { handover: { mode: 'keep-prose' } }),
       sm.forkToEngine('s1', 'omp', { handover: { mode: 'full' } }),
     ]);
     expect(c.id).not.toBe(d.id); // 不同档位是两次不同的用户决策，不互相吞结果
@@ -351,8 +409,9 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     seedMessages(sm, 's1', history(2, 4_000));
     state.window = 1_000;
     expect((await sm.planEngineSwitch('s1', 'kimi')).tier).toBe('over');
-    await expect(sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } })).rejects.toThrow(/只带最近 N 轮/);
-    await expect(sm.forkToEngine('s1', 'kimi')).rejects.toThrow(/只带最近 N 轮/);
+    // 2026-09-27：「只带最近 N 轮」已删 → 被拒时指向的出路是「正文全留」（唯一有损档）。
+    await expect(sm.forkToEngine('s1', 'kimi', { handover: { mode: 'full' } })).rejects.toThrow(/改选「正文全留/);
+    await expect(sm.forkToEngine('s1', 'kimi')).rejects.toThrow(/改选「正文全留/);
   });
 });
 
@@ -379,7 +438,7 @@ describe('会话 meta 广播投影：只剥广播，不剥落盘', () => {
     seedMessages(sm, 's1', history(5));
     state.window = 10_000_000;
 
-    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 2 } });
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
     // 前提：种子确实在场（否则「广播里没有」是假绿）。
     expect(seedOf(sm, created.id).length).toBeGreaterThan(0);
 
@@ -413,32 +472,41 @@ describe('切引擎交接的瞬时回执（cron 台账真源）', () => {
     seedMessages(sm, 's1', history(5));
     state.window = 10_000_000;
 
-    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 2 } });
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
     const receipt = sm.handoverReceipt(created.id)!;
     // 实测统计（serializeHistoryWithStats 的真值），不是按 plan 推算：
-    expect(receipt.mode).toBe('recent');
-    expect(receipt.turns).toBe(2);
-    expect(receipt.droppedTurns).toBe(3);
+    expect(receipt.mode).toBe('keep-prose');
+    // 窗口 10M ≫ 正文：该档正文一轮不丢（这正是它与已下线的「只带最近 N 轮」的分野 ——
+    // 后者会把 5 轮砍到 2 轮，前者只在**装不下**时裁早期工具输出的原文）。
+    expect(receipt.turns).toBe(5);
+    expect(receipt.droppedTurns).toBe(0);
     expect(receipt.truncated).toBe(false);
+    // 该档的真实取舍面（2026-09-27 补的回执字段）：夹具无工具调用 → 留 0 丢 0，
+    // 但字段本身必须在场 —— cron 无人值守场景下它是「裁了几条」的唯一披露面。
+    expect(receipt.keptToolOutputs).toBe(0);
+    expect(receipt.droppedToolOutputs).toBe(0);
+    expect(receipt.keptSubagentOutputs).toBe(0);
     expect(receipt.seedChars).toBe(seedOf(sm, created.id).length);
     // 回执是只读快照：改它不影响内部台账
     receipt.turns = 99;
-    expect(sm.handoverReceipt(created.id)!.turns).toBe(2);
+    expect(sm.handoverReceipt(created.id)!.turns).toBe(5);
 
     const { texts } = attachAdapter(sm, created.id, async () => undefined);
     await sm.prompt(created.id, '接着干');
     // 种子作为前缀进了引擎（首条 prompt 带上下文），随后种子与回执一并清。
-    expect(texts[0]).toContain('最早 3 轮已省略');
+    // 正文全留 = **最早一轮也在场**（不是「只带最近 N 轮」那种砍头）。
+    expect(texts[0]).toContain('【用户】提问 1 请继续处理这一段');
     expect(texts[0]).toContain('用户消息：接着干');
     expect(seedOf(sm, created.id)).toBe('');
     expect(sm.handoverReceipt(created.id)).toBeUndefined();
   });
 
-  it('轮内硬截断时会话回执 truncated 为真（保底轮次仍超预算：droppedTurns 可为 0）', async () => {
+  it('★ keep-prose 档下正文自身超预算 → 尾部硬截断如实披露（droppedTurns 可为 0）', async () => {
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
     injectSession(sm, metaOf('s1', 'codex'));
-    // 单轮里 8 条各 1 万字符的助手正文：单条虽被 SEED_FULL_TEXT_CAP(6k) 压缩，
-    // 合计仍超 recent 档预算(40k) —— 轮数一轮没少，只能轮内硬截断。
+    // 单轮里 8 条各 1 万字符的助手正文：keep-prose 不压单条（正文全留），合计 8 万字
+    // 远超 40k 预算 —— 而**只有一轮**，省略阶梯无处可丢，只能轮内尾部硬截断。
+    // （旧实现此处靠 `SEED_FULL_TEXT_CAP` 把单条压到 6k；keep-prose 刻意不压正文。）
     const longTurn: UnifiedMessage[] = [
       userMsg(1),
       ...Array.from({ length: 8 }, (_, i) => ({
@@ -451,16 +519,17 @@ describe('切引擎交接的瞬时回执（cron 台账真源）', () => {
       })),
     ];
     seedMessages(sm, 's1', longTurn);
-    state.window = 10_000_000;
+    state.window = 1_000; // 预算落 40k 地板（< 8 万字正文）
 
-    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'recent', turns: 2 } });
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
     const receipt = sm.handoverReceipt(created.id)!;
     expect(receipt.truncated).toBe(true);
     expect(receipt.droppedTurns).toBe(0); // 轮数没少 —— 只报轮数会看起来「一字未少」
     expect(receipt.turns).toBe(1); // 实带轮数照旧
     expect(receipt.seedChars).toBeLessThan(50_000);
     // 会话流的分割线同口径披露（台账与分割线不能说两套话）。
-    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))).toContain('尾部另有截断');
+    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))).toContain('正文全留');
+    expect(detailOf(sm, created.id).find((d) => d.includes('正文全留'))).toContain('尾部还有硬截断');
   });
 
   it('投递失败（adapter 抛错）→ 种子与回执都留着，等重试时统计仍有效', async () => {
@@ -594,7 +663,10 @@ describe('原生 transcript 交接（claude 目标 + 全量档）', () => {
 
     // 分割线如实披露原生档（与文本档「全量交接 N 轮 ≈T tokens」可区分）
     const divider = dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!;
-    expect(divider).toContain('原生交接 2 轮（1 次工具调用、0 张图片）');
+    expect(divider).toContain('原生交接');
+    expect(detailOf(sm, created.id).find((d) => d.includes('原生会话'))!).toContain(
+      '成功交接 2 轮（1 次工具调用、0 张图片）',
+    );
     // 回执：轮数取编码统计；原生档无省略/截断概念
     expect(sm.handoverReceipt(created.id)).toMatchObject({ mode: 'full', turns: 2, droppedTurns: 0, truncated: false });
     expect(sm.handoverReceipt(created.id)!.seedChars).toBeGreaterThan(25_000); // = 落盘字节
@@ -631,22 +703,27 @@ describe('原生 transcript 交接（claude 目标 + 全量档）', () => {
     const created = await sm.forkToEngine('s1', 'kimi');
     expect(created.engineSessionId).toBeUndefined();
     expect(created.contextSeed).toContain('【助手】回答 3 的内容');
-    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接 3 轮');
+    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接');
+    expect(detailOf(sm, created.id).find((d) => d.includes('全量交接'))!).toContain('完整交接 3 轮');
     // 一个字节都没往 claude 目录写
     expect(existsSync(join(fakeHome, '.claude'))).toBe(false);
   });
 
-  it('claude 目标但 recent 档：仍走文本种子（有损档没有「保真结构」的诉求）', async () => {
+  it('claude 目标但 keep-prose 档：仍走文本种子（有损档没有「保真结构」的诉求）', async () => {
     const { existsSync } = await import('node:fs');
     const sm = makeSM({ claude: { modelId: 'sonnet' } });
     injectSession(sm, metaOf('s1', 'codex'));
     seedMessages(sm, 's1', history(5));
     state.window = 10_000_000;
 
-    const created = await sm.forkToEngine('s1', 'claude', { handover: { mode: 'recent', turns: 2 } });
+    const created = await sm.forkToEngine('s1', 'claude', { handover: { mode: 'keep-prose' } });
     expect(created.engineSessionId).toBeUndefined();
-    expect(created.contextSeed).toContain('最早 3 轮已省略');
-    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('仅带最近 2 轮');
+    // 正文全留：窗口 10M 下一轮都不丢，最早已在（没有整轮省略行）
+    expect(created.contextSeed).toContain('【用户】提问 1 请继续处理这一段');
+    expect(created.contextSeed).toContain('【助手】回答 5 的内容');
+    expect(created.contextSeed).not.toContain('最早');
+    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('正文全留');
+    expect(detailOf(sm, created.id).find((d) => d.includes('正文全留'))!).toContain('全部 5 轮的提问与回答都在场');
     expect(existsSync(join(fakeHome, '.claude'))).toBe(false);
   });
 
@@ -672,7 +749,8 @@ describe('原生 transcript 交接（claude 目标 + 全量档）', () => {
     const created = await sm.forkToEngine('s1', 'claude');
     expect(created.engineSessionId).toBeUndefined();
     expect(created.contextSeed).toBeTruthy();
-    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接 3 轮');
+    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接');
+    expect(detailOf(sm, created.id).find((d) => d.includes('全量交接'))!).toContain('完整交接 3 轮');
     expect(existsSync(join(fakeHome, '.claude'))).toBe(false);
   });
 
@@ -689,7 +767,318 @@ describe('原生 transcript 交接（claude 目标 + 全量档）', () => {
     expect(created.engineSessionId).toBeUndefined(); // 没预置 = 没走成原生档
     expect(created.contextSeed).toContain('【助手】回答 3 的内容'); // 回落：文本种子照旧注入
     const divider = dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!;
-    expect(divider).toContain('全量交接 3 轮'); // 文案如实回落到文本档口径
+    expect(divider).toContain('全量交接'); // 文案如实回落到文本档口径
+    expect(detailOf(sm, created.id).find((d) => d.includes('全量交接'))!).toContain('完整交接 3 轮');
     expect(auditSpy).toHaveBeenCalledWith('claude', 'parse-error', expect.stringContaining('native handover failed'));
+  });
+});
+
+/**
+ * 原生交接（codex 目标）—— 通用 `nativeHandover` 的**接线**回归（第二个引擎接入
+ * 后必须与 claude 走同一条流程）。
+ *
+ * codec 自身的映射 / 夹取 / id 仲裁在 `codec/codexCodec.test.ts` 里定点验证；这里
+ * 只锁「接线是否正确」：预置引擎侧 id、不注入 contextSeed、产物落到 CODEX_HOME 的
+ * sessions 分区、失败回落文本种子且留痕。
+ *
+ * 安全：`CODEX_HOME` 被指向临时目录，且**重定向失败即当场抛错**
+ *（绝不在用户真实 `~/.codex` 上做写盘测试）。
+ */
+describe('原生交接（codex 目标 + 全量档）', () => {
+  let fakeCodexHome = '';
+  let prevCodexHome: string | undefined;
+  let auditSpy: { mockRestore: () => void } | undefined;
+
+  beforeEach(async () => {
+    fakeCodexHome = mkdtempSync(join(tmpdir(), 'sm-codex-home-'));
+    dirs.push(fakeCodexHome);
+    prevCodexHome = process.env.CODEX_HOME;
+    process.env.CODEX_HOME = fakeCodexHome;
+    const { codexHomeDir } = await import('./codex/codexHome');
+    if (codexHomeDir() !== fakeCodexHome) {
+      throw new Error(`CODEX_HOME 未被指向临时目录（拿到 ${codexHomeDir()}）—— 拒绝在真实 home 上跑写盘测试`);
+    }
+    const { compatAudit } = await import('./compatAudit');
+    auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+  });
+  afterEach(() => {
+    auditSpy?.mockRestore();
+    auditSpy = undefined;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+  });
+
+  /** 落进假 CODEX_HOME 的所有 rollout 文件（相对路径）。 */
+  function rolloutFiles(root: string): string[] {
+    const out: string[] = [];
+    const walk = (d: string): void => {
+      let names: string[];
+      try {
+        names = readdirSync(d);
+      } catch {
+        return;
+      }
+      for (const n of names) {
+        const p = join(d, n);
+        if (statSync(p).isDirectory()) walk(p);
+        else if (n.startsWith('rollout-')) out.push(p);
+      }
+    };
+    walk(join(root, 'sessions'));
+    return out;
+  }
+
+  /** 一条含 tool_call 的历史（turn 1 带 1 次工具调用，turn 2 收尾）。 */
+  const LONG_TOOL_OUT = `HEAD${'x'.repeat(25_000)}TAIL`;
+  const nativeHistory = (): UnifiedMessage[] => [
+    userMsg(1),
+    textMsg(1, '先读一下文件'),
+    {
+      kind: 'tool_call',
+      id: 't1',
+      turnId: 1,
+      toolCallId: 'toolu_x',
+      title: 'D:/repo/a.ts',
+      toolKind: 'read',
+      status: 'completed',
+      locations: ['D:/repo/a.ts'],
+      content: { text: LONG_TOOL_OUT },
+      createdAt: 1,
+    },
+    textMsg(2, '文件里是 hello'),
+    userMsg(2),
+    textMsg(3, '好的'),
+  ];
+
+  it('★ codex 目标 + 全量档：预置引擎侧 id、不注入 contextSeed、产物落到 sessions 分区', async () => {
+    const sm = makeSM({ codex: { modelId: 'gpt-5' } });
+    injectSession(sm, metaOf('s1', 'claude')); // cwd = D:/repo
+    seedMessages(sm, 's1', nativeHistory());
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'codex');
+    // 引擎侧 id 由 codec 仲裁（codex 实测是 UUIDv7 形状），不是引擎回填的
+    expect(created.engineSessionId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    // 原生档**不注入种子**（否则历史进两遍：rollout 一遍 + 种子一遍）
+    expect(created.contextSeed).toBeUndefined();
+    expect('contextSeed' in created).toBe(false);
+
+    const files = rolloutFiles(fakeCodexHome);
+    expect(files).toHaveLength(1);
+    // 文件名必须含 rollout- 前缀 + 我们的 id（否则引擎报 no rollout found）
+    expect(files[0]).toContain(`rollout-`);
+    expect(files[0]).toContain(created.engineSessionId!);
+    const lines = readFileSync(files[0]!, 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    expect(lines[0]!.type).toBe('session_meta');
+    expect(lines[0]!.payload.id).toBe(created.engineSessionId);
+    expect(lines[0]!.payload.session_id).toBe(created.engineSessionId);
+    expect(lines[0]!.payload.cwd).toBe('D:/repo');
+    // ★ 真 function_call/function_call_output 配对落地，且工具输出**全文**（25k 不截断）
+    const call = lines.find((l) => l.payload?.type === 'function_call')!;
+    const out = lines.find((l) => l.payload?.type === 'function_call_output')!;
+    expect(call.payload.name).toBe('exec_command');
+    expect(JSON.parse(call.payload.arguments)).toMatchObject({ cmd: 'cat "D:/repo/a.ts"', workdir: 'D:/repo' });
+    expect(out.payload.call_id).toBe(call.payload.call_id);
+    expect(out.payload.output).toBe(LONG_TOOL_OUT);
+
+    // 分割线如实披露原生档（与文本档「全量交接 N 轮 ≈T tokens」可区分）
+    const divider = dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!;
+    expect(divider).toContain('原生交接');
+    expect(detailOf(sm, created.id).find((d) => d.includes('原生会话'))!).toContain(
+      '成功交接 2 轮（1 次工具调用、0 张图片）',
+    );
+    expect(sm.handoverReceipt(created.id)).toMatchObject({ mode: 'full', turns: 2, droppedTurns: 0, truncated: false, native: true });
+    expect(sm.handoverReceipt(created.id)!.seedChars).toBeGreaterThan(25_000); // = 落盘产物字符数
+    // 不做索引（codex 自己扫描 sessions 目录）：假 home 里不该冒出任何 state 库
+    expect(rolloutFiles(fakeCodexHome)).toHaveLength(1);
+  });
+
+  it('codex 目标 + keep-prose 档：仍走文本种子（有损档没有「保真结构」的诉求）', async () => {
+    const sm = makeSM({ codex: { modelId: 'gpt-5' } });
+    injectSession(sm, metaOf('s1', 'claude'));
+    seedMessages(sm, 's1', history(5));
+    state.window = 10_000_000;
+
+    const created = await sm.forkToEngine('s1', 'codex', { handover: { mode: 'keep-prose' } });
+    expect(created.engineSessionId).toBeUndefined();
+    // 正文全留：最早一轮也在场（文本种子），且没往 codex 的会话目录写任何原生结构
+    expect(created.contextSeed).toContain('【用户】提问 1 请继续处理这一段');
+    expect(created.contextSeed).not.toContain('最早');
+    expect(rolloutFiles(fakeCodexHome)).toHaveLength(0);
+  });
+
+  it('★ 写盘失败 → 回落文本种子，且 compatAudit + log 留痕（回落路径可达，不静默降级）', async () => {
+    const sm = makeSM({ codex: { modelId: 'gpt-5' } });
+    injectSession(sm, metaOf('s1', 'claude'));
+    seedMessages(sm, 's1', history(3));
+    state.window = 10_000_000;
+    // 让 materialize 必失败：把 <CODEX_HOME>/sessions 占成一个普通文件 → mkdir 抛错
+    writeFileSync(join(fakeCodexHome, 'sessions'), 'blocked');
+
+    const created = await sm.forkToEngine('s1', 'codex');
+    expect(created.engineSessionId).toBeUndefined(); // 没预置 = 没走成原生档
+    expect(created.contextSeed).toContain('【助手】回答 3 的内容'); // 回落：文本种子照旧注入
+    expect(dividerOf(sm, created.id).find((t) => t.startsWith('⇄ '))!).toContain('全量交接');
+    expect(detailOf(sm, created.id).find((d) => d.includes('全量交接'))!).toContain('完整交接 3 轮');
+    expect(auditSpy).toHaveBeenCalledWith('codex', 'parse-error', expect.stringContaining('native handover failed'));
+  });
+});
+describe('keep-prose 档：正文全留、工具输出按预算从新往旧回填', () => {
+  /** 工具卡：输出正文 15k 字，末位带轮号（断言哪几条的原文被裁）。 */
+  const toolMsg = (n: number): UnifiedMessage => ({
+    kind: 'tool_call',
+    id: `t${n}`,
+    turnId: n,
+    toolCallId: `tc${n}`,
+    title: `跑命令 ${n}`,
+    toolKind: 'bash',
+    status: 'completed',
+    content: { text: `输出正文${n}${'出'.repeat(15_000)}` },
+    createdAt: n,
+  });
+  /** 子代理卡：结论 20k 字（判据 toolKind='task'，五 codec 同一真源）。 */
+  const subMsg = (n: number): UnifiedMessage => ({
+    kind: 'tool_call',
+    id: `s${n}`,
+    turnId: n,
+    toolCallId: `sc${n}`,
+    title: `子代理 ${n}`,
+    toolKind: 'task',
+    status: 'completed',
+    content: { text: `子代理结论${n}${'代'.repeat(20_000)}`, taskPrompt: '去查一件事' },
+    createdAt: n,
+  });
+  /** 4 轮：每轮 1 问 1 答 + 一条 15k 字输出的工具卡；第 1 轮另有 20k 字的子代理结论。
+   *  预算 = handoverSeedBudget(1000) = 40k（缺省地板）→ 必然要裁：60k 普通输出只能留最新那条。 */
+  const historyWithTools = (): UnifiedMessage[] => {
+    const out: UnifiedMessage[] = [];
+    for (let i = 1; i <= 4; i++) {
+      out.push(userMsg(i), textMsg(i));
+      if (i === 1) out.push(subMsg(1));
+      out.push(toolMsg(i));
+    }
+    return out;
+  };
+
+  it('预检 over 档同时给出该档的真实取舍（含子代理保底计数）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', historyWithTools());
+    state.window = 1_000; // 全量 80k 字 → 必 over
+
+    const plan = await sm.planEngineSwitch('s1', 'kimi');
+    expect(plan.tier).toBe('over');
+    expect(plan.keepProseFit).toBeDefined();
+    const fit = plan.keepProseFit!;
+    expect(fit.droppedTurns).toBe(0); // 正文全留
+    expect(fit.seedChars).toBeGreaterThan(0);
+    // 子代理结论 20k 字恒保留 + 最新一条普通输出 15k 字，其余 3 条只剩标题行。
+    expect(fit.keptSubagentOutputs).toBe(1);
+    expect(fit.keptToolOutputs).toBe(2);
+    expect(fit.droppedToolOutputs).toBe(3);
+    // 本会话无图（或视觉关）→ 预检与真切逐字符同源，上面的数字是恒等值而非上界。
+    expect(fit.historyImagesBridged).toBe(false);
+  });
+
+  /** 含图历史：id 必须与 historyWithTools 里的 u1 区分开 —— messageStore 按 id 去重，
+   *  重用一个没有附件的同 id 消息会把这张图静默顶掉（用例会假绿成「无图」）。 */
+  const withImage = (): UnifiedMessage[] => [
+    { kind: 'user', id: 'img1', turnId: 0, text: '看看这张图', attachments: ['D:/p/shot.png'], createdAt: 1 },
+    ...historyWithTools(),
+  ];
+
+  it('★ 含图 + 视觉命中目标引擎/模型 → 预检标出「数字只是上界」（转写描述只在 fork 侧进种子）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } }, { enabled: true, targets: [{ engine: 'kimi', models: ['kimi-k2'] }] });
+    sm.setVisionTools({} as never); // 只要非空即可（预检不调用它，只判门闸）
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', withImage());
+    state.window = 1_000;
+
+    const plan = await sm.planEngineSwitch('s1', 'kimi');
+    expect(plan.tier).toBe('over');
+    expect(plan.keepProseFit!.historyImagesBridged).toBe(true);
+  });
+
+  it('含图但视觉没配到目标引擎/模型 → 不刷假免责（门闸与 fork 侧逐字同源）', async () => {
+    // 视觉只配了 claude，本次切到 kimi：fork 侧 isVisionTarget 为假 → 根本不转写，
+    // 种子与预检逐字符相同 → 标 true 会让框里那句「实际只会更少」与分割线自相矛盾。
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } }, { enabled: true, targets: [{ engine: 'claude', models: ['claude-sonnet-4-5'] }] });
+    sm.setVisionTools({} as never);
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', withImage());
+    state.window = 1_000;
+
+    const plan = await sm.planEngineSwitch('s1', 'kimi');
+    expect(plan.tier).toBe('over');
+    expect(plan.keepProseFit!.historyImagesBridged).toBe(false);
+  });
+
+  it('切成功且正文一条不丢：最早轮次的提问与回答在场、早期工具输出只剩标题行', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', historyWithTools());
+    state.window = 1_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
+    expect(created.id).not.toBe('s1');
+    const seed = seedOf(sm, created.id);
+    // 正文全留（与 recent 档的本质区别：最早那一问一答照样在）。
+    expect(seed).toContain('【用户】提问 1');
+    expect(seed).toContain('【助手】回答 1 的内容');
+    expect(seed).not.toContain('已省略');
+    // 工具输出从新往旧：最新那条的原文在场，更早的只剩标题行与标记。
+    expect(seed).toContain(`输出正文4${'出'.repeat(15_000)}`);
+    expect(seed).toContain('· [bash] 跑命令 1');
+    expect(seed).not.toContain(`输出正文1${'出'.repeat(15_000)}`);
+    expect(seed).not.toContain(`输出正文2${'出'.repeat(15_000)}`);
+    // 子代理结论不受切点裁剪（用户口径：那一行是另一条会话的结论，最不可再生）。
+    expect(seed).toContain(`子代理结论1${'代'.repeat(20_000)}`);
+  });
+
+  it('分割线与公告按该档如实披露（不得写成「全量交接」，也不得写成「仅带最近 N 轮」）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', historyWithTools());
+    state.window = 1_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
+    const notes = dividerOf(sm, created.id);
+    const divider = notes.find((t) => t.startsWith('⇄ '))!;
+    expect(divider).toContain('正文全留');
+    const detail = detailOf(sm, created.id).find((d) => d.includes('正文全留'))!;
+    expect(detail).toContain('全部 4 轮的提问与回答都在场');
+    expect(detail).toContain('较早的 3 条工具输出只保留了标题行与改动标记');
+    expect(detail).toContain('最近 2 条完整保留');
+    expect(detail).toContain('子代理/任务卡结论 1 条全留');
+    expect(divider).not.toContain('全量交接');
+    expect(divider).not.toContain('仅带最近');
+    // 取舍披露**只此一处**（迁移前是分割线 + 第二条系统小作文两处，后者已并入
+    // detail —— 见 `@shared/engineSwitch` 头注释「消除重复刷屏的第二条小作文」）。
+    // 断言 detail 必须说清「丢的是早期工具输出的原文、正文与标题行都在」，且可切回重切。
+    expect(detail).toContain('较早的 3 条工具输出只保留了标题行与改动标记');
+    expect(detail).toContain('原会话完整保留');
+    // 不得再有第二条披露公告（回归锚点：防「并入 detail」被改回双份披露）。
+    expect(notes.filter((t) => t.includes('「正文全留」交接'))).toHaveLength(0);
+  });
+
+  it('回执 mode 落 keep-prose（cron 台账按真实档位记账，不冒充全量）', async () => {
+    const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
+    injectSession(sm, metaOf('s1', 'codex'));
+    seedMessages(sm, 's1', historyWithTools());
+    state.window = 1_000;
+
+    const created = await sm.forkToEngine('s1', 'kimi', { handover: { mode: 'keep-prose' } });
+    const receipt = sm.handoverReceipt(created.id)!;
+    expect(receipt.mode).toBe('keep-prose');
+    expect(receipt.turns).toBe(4); // 正文全留 → 实带轮数 = 历史轮数
+    expect(receipt.droppedTurns).toBe(0);
+    expect(receipt.truncated).toBe(false);
+    // 「预检数字 = 回执数字 = 真正注入的种子」这条契约在 fork 层面也钉一次：
+    // 三者若各自漂移，框里说留 24 条、切完只留 12 条这类账就再也对不上。
+    expect(receipt.seedChars).toBe(seedOf(sm, created.id).length);
+    expect(receipt.seedChars).toBeLessThanOrEqual(handoverSeedBudget(1_000));
   });
 });

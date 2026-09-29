@@ -106,20 +106,37 @@ export function isEngineBookkeepingText(text: string): boolean {
 /** 正文结构性行（判定「围栏后面到底是不是正文」）：ATX 标题 / 表格分隔行。 */
 const ATX_HEADING_RE = /^ {0,3}#{1,6} \S/;
 const TABLE_SEP_RE = /^\s*\|?[\s:|-]*-[\s:|-]*\|[\s:|-]*$/;
+/** 合法围栏 info string = 语言标识（```tsx / ```bash / 空）。
+ *  只允许 ASCII 标识字符；任何含 CJK、冒号、花括号、引号、空白的「info」都
+ *  不是语言名 —— 那是被粘上来的正文（小标题、说明句、工具调用回执）。
+ *  空串合法（裸 ``` 开栏）。 */
+const LANG_TAG_RE = /^[a-zA-Z0-9#+._-]{0,24}$/;
 
 /**
- * 游离围栏修复：模型漏写**开栏**、只写了闭栏时的救正。
+ * 游离围栏修复：模型把围栏写到不该在的位置时的救正。两种实测形态：
  *
- * 背景（2026-09-19 实测事故）：omp 回复画了张 ASCII 示意图，模型把开栏丢了、
- * 闭栏留下 —— 于是那个 ``` 被 CommonMark 当成**开栏**，把其后整篇正文（小标题、
- * 表格、列表）全部吞进一个代码块。落库文本与引擎自身 session 文件逐字节一致
- * （`~/.omp/agent/sessions/*.jsonl`），即**模型产出即如此**，不是适配层丢字。
+ * 形态 A —— 漏写**开栏**、只写了闭栏（2026-09-19 事故）：omp 回复画了张 ASCII
+ * 示意图，模型把开栏丢了、闭栏留下 —— 那个 ``` 被 CommonMark 当成**开栏**，
+ * 把其后整篇正文（小标题、表格、列表）全部吞进一个代码块。
  *
- * 判定（三重护栏，对 2325 条真实未闭合围栏 + 7910 条 assistant 文本块实测：
- * 命中 3 条、全部为真事故、0 误伤）：
+ * 形态 B —— 开栏**粘在正文/小标题前面**且全文无闭栏（2026-09-23 事故，用户
+ * 截图「怎么正文都跑到代码块里了」）：12 个反引号紧贴 `### 一、…`，CommonMark
+ * 把 `### 一、…` 整个当成 info string，其后 2183 字正文（6 标题 / 26 段 / 表格 /
+ * 列表）解析成单个 code 节点。
+ *
+ * 两形态的落库文本都与引擎自身 session 文件逐字节一致，即**模型产出即如此**，
+ * 不是适配层丢字。
+ *
+ * 判定（护栏对真实语料实测，命中全部为真事故、0 误伤）：
  *  ① 该围栏扫完仍是开栏状态（真闭栏/成对围栏不动）；
- *  ② **紧贴上文**：真开栏必自成一块（文首或前一行空行）；紧接非空行 = 漏写签名
- *     （CommonMark 允许围栏打断段落，故此条单独用不安全，必须叠加 ③）；
+ *  ② **紧贴上文**：真开栏必自成一块（文首或前一行空行）；紧接非空行 = 形态 A
+ *     的漏写签名（CommonMark 允许围栏打断段落，故此条单独用不安全，必须叠加 ③）；
+ *  ②b **文首围栏的 info 不是语言标识** = 形态 B。文首没有上文可比（原先
+ *     `openIdx <= 0` 直接放行，事故因此漏修），改用 info 判据：合法开栏的 info
+ *     只能是语言名（```tsx / ```bash / 空），被粘上来的正文（CJK 句子、小标题、
+ *     工具调用回执）不是。只对文首启用 —— 语料普查 435 条未修复的未闭合围栏里
+ *     info 非语言标识的全部落在文首（16 条，仅 1 条带正文结构 = 形态 B 事故）；
+ *     文中开栏的漏写签名已由 ② 覆盖，不重复放大判定面。
  *  ③ 其后确有正文结构（ATX 标题或表格分隔行）—— 代码块里成片出现这些的概率极低，
  *     缺了它宁可不动手（保守方向：漏修 = 维持现状，误修 = 可能吃掉真代码块）。
  *
@@ -132,6 +149,7 @@ export function repairStrayFence(text: string): string {
   let openLen = 0;
   let openIdx = -1;
   let openCol = 0;
+  let openInfo = '';
   for (let i = 0; i < lines.length; i++) {
     const m = FENCE_LINE_RE.exec(lines[i]!);
     const fence = m?.[1];
@@ -145,15 +163,26 @@ export function repairStrayFence(text: string): string {
       openLen = fence.length;
       openIdx = i;
       openCol = lines[i]!.indexOf(fence);
+      openInfo = info;
     } else if (ch === openChar && fence.length >= openLen && info.trim() === '') {
       openChar = '';
       openLen = 0;
       openIdx = -1;
     }
   }
-  if (!openChar || openIdx <= 0) return text;
+  if (!openChar) return text;
   // ② 真开栏自成一块：紧接非空上文即漏写签名。
-  if ((lines[openIdx - 1] ?? '').trim() === '') return text;
+  const gluedToPrev = openIdx > 0 && (lines[openIdx - 1] ?? '').trim() !== '';
+  // ②b 文首围栏没有上文可比（原先 `openIdx <= 0` 直接放行，实测事故因此漏修）——
+  //     改用「info string 到底是不是语言标识」判据：合法开栏的 info 只能是语言名
+  //     （```tsx / ```bash / 空），不可能是被粘上来的正文。实测事故（2026-09-23
+  //     桌面端截图）：12 个反引号粘着小标题（````````````### 一、…`），info 被当成
+  //     语言标识 → 其后 2183 字正文（小标题/表格/列表）整篇吞进一个代码块。
+  //     只对**文首**开栏启用：语料普查 435 条未被修复的未闭合围栏里，info 非语言
+  //     标识的全部落在文首（16 条，且仅 1 条带正文结构 = 本事故）；文中开栏的漏写
+  //     签名已由 ② 的紧贴上文覆盖，不在此重复放大判定面。
+  const bogusInfo = openIdx === 0 && !LANG_TAG_RE.test(openInfo.trim());
+  if (!gluedToPrev && !bogusInfo) return text;
   // ③ 尾部必须仍是正文。
   const tail = lines.slice(openIdx + 1);
   if (!tail.some((l) => ATX_HEADING_RE.test(l) || TABLE_SEP_RE.test(l))) return text;

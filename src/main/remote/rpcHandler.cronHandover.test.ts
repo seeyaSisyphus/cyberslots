@@ -96,8 +96,8 @@ function saveArgs(handover: unknown): Record<string, unknown> {
 }
 
 describe('cron.save 的 handover 落库白名单', () => {
-  it("三档合法值原样落库并可经 cron.list 读回：'auto' / 'full-or-fail' / { recent: 6 }", async () => {
-    for (const h of ['auto', 'full-or-fail', { recent: 6 }] as const) {
+  it("两档合法值原样落库并可经 cron.list 读回：'auto' / 'full-or-fail'", async () => {
+    for (const h of ['auto', 'full-or-fail'] as const) {
       const { rpc, cron } = makeRpc();
       const list = (await rpc.handle('cron.save', saveArgs(h), ctx)) as { handover?: unknown }[];
       expect(cron.save).toHaveBeenCalledTimes(1);
@@ -107,17 +107,17 @@ describe('cron.save 的 handover 落库白名单', () => {
     }
   });
 
-  it('recent 取整并夹到 1..200（0/-5/2.9/1e9）', async () => {
-    const cases: [unknown, number][] = [
-      [{ recent: 0 }, 1],
-      [{ recent: -5 }, 1],
-      [{ recent: 2.9 }, 2],
-      [{ recent: 1e9 }, 200],
-    ];
-    for (const [input, expected] of cases) {
+  it('★ 已下线的 { recent: N } 旧档 → 归一为 auto（N 取什么都一样，不落库、不抛错）', async () => {
+    // 2026-09-27 用户口径：只带最近 N 轮会整轮丢弃正文，与「最大可能保留信息」冲突 →
+    // 该档连同它的取整/夹取（1..200）一并删除。磁盘旧数据与旧客户端一律按 **auto** 处理：
+    // 装得下走全量、装不下走「正文全留」，信息量都严格优于旧的「只带最近 N 轮」。
+    // 故此处不再有「N 决定档位行为」这回事，取值域全打一遍证明它与 N 无关。
+    for (const n of [0, -5, 2.9, 1e9, 6]) {
       const { rpc, cron } = makeRpc();
-      await rpc.handle('cron.save', saveArgs(input), ctx);
-      expect((cron.save.mock.calls[0]![0] as CronTask).handover).toEqual({ recent: expected });
+      const list = (await rpc.handle('cron.save', saveArgs({ recent: n }), ctx)) as { handover?: unknown }[];
+      expect(cron.save).toHaveBeenCalledTimes(1);
+      expect((cron.save.mock.calls[0]![0] as CronTask).handover).toBeUndefined();
+      expect(list[0]!.handover).toBeUndefined();
     }
   });
 

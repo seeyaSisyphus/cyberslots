@@ -12,6 +12,18 @@
  * delta starts a new one. tool.upsert progress updates for an existing card
  * must NOT close the segment: kimi emits background-tool progress while the
  * main text stream is still flowing (see chatStore.foldMessage).
+ *
+ * **Why a segment opens at the boundary, not at the first delta** (2026-09-24):
+ * some engines deliver a call's whole output in one burst at the *end* of
+ * generation (omp 18.1.18 实测：一个 437 字符 thinking 块 durationMs=97ms，
+ * 该回合 10 次 API 调用共 73.5s，而 tracker 只量到 939ms）。以「首个 delta
+ * 到达」为段起点会把整段生成时间量成 ~0，分母塌缩 ⇒ t/s 虚高数十倍
+ * （实测 2829 tokens / 939ms = 3012.8 t/s，同一回合按调用区间只有 ~47 t/s）。
+ * 段起点改取「上一个边界结束时刻」（工具完成 / 审批答复 / 回合起跑 / 上一段
+ * 收尾），于是：
+ *   · 突发投递：lastTokenAt ≈ 该次调用结束 ⇒ 段长 = 调用全时长（含 TTFT）；
+ *   · 渐进流式：段长同样 = 调用全时长。
+ * 两种投递形态同一口径，且**只会把分母变大**（率更保守），不会再造虚高。
  */
 
 import type { EngineEvent } from '@shared/types';
@@ -19,7 +31,10 @@ import type { EngineEvent } from '@shared/types';
 interface OutputClock {
   turnId: number;
   totalMs: number;
-  segmentStartedAt: number;
+  /** 当前输出段起点（undefined = 无在流段）。取「上一个边界结束时刻」，见模块头。 */
+  segmentStartedAt: number | undefined;
+  /** 上一个非 LLM 区间（工具执行 / 审批等待）结束时刻 —— 新段的起点。 */
+  lastBoundaryAt: number;
   lastTokenAt: number;
   readonly toolCallIds: Set<string>;
   readonly permissionIds: Set<string>;
@@ -51,12 +66,14 @@ export class TurnOutputDurationTracker {
         const now = this.now();
         const durationMs = event.type === 'thinking.delta' ? event.durationMs : undefined;
         if (!event.text && !durationMs) return event;
-        if (!clock.segmentStartedAt) clock.segmentStartedAt = now;
+        // 段起点 = 上一个边界结束时刻（不是首个 delta 到达时刻）：突发投递下
+        // 后者会把整段生成量成 ~0，见模块头。
+        if (clock.segmentStartedAt === undefined) clock.segmentStartedAt = clock.lastBoundaryAt;
         if (event.text) clock.lastTokenAt = Math.max(clock.lastTokenAt, now);
         // opencode reports the real reasoning interval in thinking.delta
         // (SSE snapshots often arrive in one burst, so local wall time is
         // useless for that segment). Use the reported end when available.
-        if (durationMs != null && durationMs > 0) {
+        if (durationMs != null && durationMs > 0 && clock.segmentStartedAt !== undefined) {
           clock.lastTokenAt = Math.max(clock.lastTokenAt, clock.segmentStartedAt + durationMs);
         }
         return event;
@@ -66,10 +83,16 @@ export class TurnOutputDurationTracker {
         if (!clock) return event;
         // First sighting of a tool call = the previous LLM output segment has
         // finished. Subsequent updates (progress / terminal status) must not
-        // split a still-flowing text stream.
+        // split a still-flowing text stream — but the tool's *completion* is
+        // when the engine becomes free to start the next LLM call, so it sets
+        // the boundary a later segment opens from.
         if (!clock.toolCallIds.has(event.toolCallId)) {
           clock.toolCallIds.add(event.toolCallId);
-          this.closeSegment(clock, this.now());
+          const now = this.now();
+          this.closeSegment(clock, now);
+          clock.lastBoundaryAt = now;
+        } else if (event.status === 'completed' || event.status === 'failed' || event.status === 'canceled') {
+          clock.lastBoundaryAt = Math.max(clock.lastBoundaryAt, this.now());
         }
         return event;
       }
@@ -78,20 +101,39 @@ export class TurnOutputDurationTracker {
         if (!clock) return event;
         if (!clock.permissionIds.has(event.requestId)) {
           clock.permissionIds.add(event.requestId);
-          this.closeSegment(clock, this.now());
+          const now = this.now();
+          this.closeSegment(clock, now);
+          clock.lastBoundaryAt = now;
+        }
+        return event;
+      }
+      case 'permission.resolved': {
+        // 审批答复 = 非 LLM 区间结束（下一次调用从这里起算）。事件不带 turnId，
+        // 按 requestId 归属到已知的审批回合。
+        const clock = this.clock;
+        if (clock?.permissionIds.has(event.requestId)) {
+          clock.lastBoundaryAt = Math.max(clock.lastBoundaryAt, this.now());
         }
         return event;
       }
       case 'plan.update': {
         const clock = this.matchingClock(event.turnId);
-        if (clock) this.closeSegment(clock, this.now());
+        if (clock) {
+          const now = this.now();
+          this.closeSegment(clock, now);
+          clock.lastBoundaryAt = now;
+        }
         return event;
       }
       case 'usage.update': {
         // Several engines emit usage.update at LLM-call boundaries
         // (opencode step-finish, dsh usage chunk, codex tokenUsage/updated).
         const clock = this.matchingClock((event as { turnId?: number }).turnId);
-        if (clock) this.closeSegment(clock, this.now());
+        if (clock) {
+          const now = this.now();
+          this.closeSegment(clock, now);
+          clock.lastBoundaryAt = now;
+        }
         return event;
       }
       case 'turn.ended': {
@@ -111,10 +153,12 @@ export class TurnOutputDurationTracker {
   }
 
   private reset(turnId: number): void {
+    const now = this.now();
     this.clock = {
       turnId,
       totalMs: 0,
-      segmentStartedAt: 0,
+      segmentStartedAt: undefined,
+      lastBoundaryAt: now,
       lastTokenAt: 0,
       toolCallIds: new Set(),
       permissionIds: new Set(),
@@ -129,10 +173,11 @@ export class TurnOutputDurationTracker {
    * segment.
    */
   private closeSegment(clock: OutputClock, endAt?: number): void {
-    if (!clock.segmentStartedAt) return;
-    const end = Math.max(clock.segmentStartedAt, clock.lastTokenAt, endAt ?? 0);
-    if (end > clock.segmentStartedAt) clock.totalMs += end - clock.segmentStartedAt;
-    clock.segmentStartedAt = 0;
+    const start = clock.segmentStartedAt;
+    if (start === undefined) return;
+    const end = Math.max(start, clock.lastTokenAt, endAt ?? 0);
+    if (end > start) clock.totalMs += end - start;
+    clock.segmentStartedAt = undefined;
     clock.lastTokenAt = 0;
   }
 

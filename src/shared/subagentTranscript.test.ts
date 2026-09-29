@@ -2,12 +2,21 @@
  * `captureTaskPrompt`（子代理任务书捕获，双端 + 各引擎唯一真源）单测。
  * 覆盖四条验收线：① 非字面字符串 / 空串不产出字段（绝不 String(value) 兜成
  * `[object Object]`、绝不产出空任务书让卡片展开区空一块）；② 正常字符串 trim
- * 后原样产出且显式给出 `taskPromptTruncated: false`；③ 超长按 truncateMiddle
- * 截到 TASK_PROMPT_MAX（头 + … + 尾）并显式置 true；④ 边界值恰为上限时不截断。
+ * 后原样产出且显式给出 `taskPromptTruncated: false`；③ **不计大小全文产出** ——
+ * 远超旧上限（64KB 乃至 200KB+）的任务书一字不丢，且 `taskPromptTruncated` 恒为
+ * false（用户 2026-09-23 要求：任务书是下游 AI 的行动依据，截断即无据可依）；
+ * ④ 边界值（旧上限处）不再有任何特殊行为。
  */
 import { describe, expect, it } from 'vitest';
 
-import { captureTaskPrompt, TASK_PROMPT_MAX, truncateMiddle } from './subagentTranscript';
+import { captureTaskPrompt, isSummaryRedundantByTranscript } from './subagentTranscript';
+
+/**
+ * 旧任务书上限的字面量（`TASK_PROMPT_MAX` 已在 2026-09-23 随去截断一并删除）。
+ * 用例刻意用**字面量**跨过它：旧刀口一旦复活（按 64KB 截断），下面这些哨兵断言
+ * 立刻变红 —— 反向锚点的守卫力不依赖已删常量。
+ */
+const LEGACY_TASK_PROMPT_MAX = 65536;
 
 describe('captureTaskPrompt 子代理任务书捕获', () => {
   it('非字面字符串一律不产出字段（结构化派发 / 数字 / null / undefined）', () => {
@@ -32,28 +41,91 @@ describe('captureTaskPrompt 子代理任务书捕获', () => {
     });
   });
 
-  it('上限足够容纳真实长任务书：10KB 级派发任务书不截断（绝对断言，防上限被调回过小）', () => {
+  it('上限足够容纳真实长任务书：10KB 级派发任务书逐字不截（绝对断言，不随常量缩放）', () => {
     // 回归锚点：竞赛定稿类任务书（用户原话 + 两份选手方案）实测 8.2KB，曾被 8KB 上限
-    // 拦腰截断、手机端打出「派发任务内容已截断」。这里用**绝对长度**断言（不随常量缩放），
-    // 上限一旦被调回 ≤10KB 这条即红 —— 其余用例都相对 TASK_PROMPT_MAX 取值，锁不住这一点。
+    // 拦腰截断、手机端打出「派发任务内容已截断」。这里用**绝对长度**断言。
+    // 2026-09-23 起捕获层已无任何尺寸上限（上限常量已删），故只断言「逐字全量」。
     const REALISTIC_PROMPT = 12 * 1024;
-    const captured = captureTaskPrompt('x'.repeat(REALISTIC_PROMPT));
+    const body = 'x'.repeat(REALISTIC_PROMPT);
+    const captured = captureTaskPrompt(body);
     expect(captured?.taskPromptTruncated).toBe(false);
+    expect(captured?.taskPrompt).toBe(body);
     expect(captured?.taskPrompt.length).toBe(REALISTIC_PROMPT);
-    expect(TASK_PROMPT_MAX).toBeGreaterThanOrEqual(REALISTIC_PROMPT);
   });
 
-  it('恰为上限不截断；超一字符即截断且显式置 true', () => {
-    const exact = 'x'.repeat(TASK_PROMPT_MAX);
+  it('不计大小全文产出：>200KB 任务书（含旧上限 64KB 处）一字不丢，标记恒为 false', () => {
+    // 2026-09-23 用户要求：任务书是下游 AI 的行动依据，截断即无据可依 —— 捕获层
+    // 不再有尺寸上限（旧口径 truncateMiddle 截到 TASK_PROMPT_MAX 已废）。
+    // 哨兵跨过旧上限（TASK_PROMPT_MAX = 64KB）落在中段与尾段，长度逐字对账。
+    const body = `HEAD哨兵${'x'.repeat(LEGACY_TASK_PROMPT_MAX)}MID哨兵${'y'.repeat(140 * 1024)}TAIL哨兵`;
+    const captured = captureTaskPrompt(`  ${body}  `);
+    expect(captured?.taskPrompt).toBe(body); // 只 trim，不截断
+    expect(captured?.taskPromptTruncated).toBe(false);
+    expect(captured!.taskPrompt.length).toBeGreaterThan(200 * 1024);
+    expect(captured!.taskPrompt).toContain('HEAD哨兵');
+    expect(captured!.taskPrompt).toContain('MID哨兵');
+    expect(captured!.taskPrompt).toContain('TAIL哨兵');
+    // 反向断言：旧口径的截断痕迹一个都不许有。
+    expect(captured!.taskPrompt).not.toContain('…');
+    expect(captured!.taskPrompt).not.toContain('已截断');
+  });
+
+  it('恰为旧上限 / 超一字符：两者都原样全量产出（旧上限处不再有特殊行为）', () => {
+    const exact = 'x'.repeat(LEGACY_TASK_PROMPT_MAX);
     expect(captureTaskPrompt(exact)).toEqual({ taskPrompt: exact, taskPromptTruncated: false });
 
-    const over = `${'x'.repeat(TASK_PROMPT_MAX)}TAIL`;
-    const capped = captureTaskPrompt(over);
-    expect(capped?.taskPromptTruncated).toBe(true);
-    expect(capped?.taskPrompt).toBe(truncateMiddle(over, TASK_PROMPT_MAX));
-    // 头 + … + 尾：总长 = 上限 + 1（省略号），尾部结论保留。
-    expect(capped!.taskPrompt.length).toBe(TASK_PROMPT_MAX + 1);
-    expect(capped!.taskPrompt).toContain('…');
-    expect(capped!.taskPrompt.endsWith('TAIL')).toBe(true);
+    const over = `${'x'.repeat(LEGACY_TASK_PROMPT_MAX)}TAIL`;
+    expect(captureTaskPrompt(over)).toEqual({ taskPrompt: over, taskPromptTruncated: false });
+  });
+});
+
+/**
+ * `isSummaryRedundantByTranscript`（结果摘要等价去重判据，双端唯一真源）单测。
+ *
+ * 覆盖六条边界：① 末条正文包含摘要 → 抑制；② 短摘要走精确相等（包含不算）；
+ * ③ 末条是「会被 buildStream 丢弃」的两类文本时**不**抑制（否则文本消失）；
+ * ④ 相邻同类 text 条目按气泡合并后再判；⑤ 无转录 / 空摘要 → 不抑制；
+ * ⑥ 中间陈述被折进 Worked for 的那条**不算**「末条」（取末条而非任意条目）。
+ */
+describe('isSummaryRedundantByTranscript', () => {
+  const t = (text: string, seq = 1) => ({ kind: 'text', text, seq });
+
+  it('末条正文包含摘要 → 抑制（真机主路径：摘要 == 末条正文）', () => {
+    const body = 'A'.repeat(100);
+    expect(isSummaryRedundantByTranscript(body, [t('earlier'), t(body, 2)])).toBe(true);
+    // 截断副本（kimi 截 2000 / ACP 截 4000）：摘要是末条的**前缀**，同样抑制。
+    expect(isSummaryRedundantByTranscript(body.slice(0, 60), [t(body)])).toBe(true);
+  });
+
+  it('短摘要走精确相等：仅被包含不算（`完成` ⊄ `任务完成。其余见上文。`）', () => {
+    expect(isSummaryRedundantByTranscript('完成', [t('任务完成。其余见上文。')])).toBe(false);
+    expect(isSummaryRedundantByTranscript('完成', [t('完成')])).toBe(true);
+  });
+
+  it('末条是会被 buildStream 丢弃的文本 → 不抑制（否则该文本屏幕上无处可见）', () => {
+    // 围栏碎片
+    expect(isSummaryRedundantByTranscript('```', [t('```')])).toBe(false);
+    // 引擎记账信封（omp 压缩摘要器形态）
+    const book = '<analysis>核对完毕</analysis><summary>结论：全部通过</summary>';
+    expect(isSummaryRedundantByTranscript('结论：全部通过', [t(book)])).toBe(false);
+  });
+
+  it('相邻同类 text 条目按气泡合并后再判（引擎按 delta 下发时会拼成一条）', () => {
+    const parts = ['AB', 'CD', 'EF'];
+    const summary = 'ABCDEF';
+    expect(isSummaryRedundantByTranscript(summary, parts.map((p, i) => t(p, i)))).toBe(true);
+  });
+
+  it('无转录 / 空摘要 → 不抑制（无转录卡必须保留摘要段）', () => {
+    expect(isSummaryRedundantByTranscript('结论', [])).toBe(false);
+    expect(isSummaryRedundantByTranscript('结论', undefined)).toBe(false);
+    expect(isSummaryRedundantByTranscript('', [t('结论')])).toBe(false);
+    expect(isSummaryRedundantByTranscript('   ', [t('结论')])).toBe(false);
+  });
+
+  it('只认末条：中间陈述那条即使包含摘要也不算（它会被折进 Worked for）', () => {
+    const mid = 'MID_CONCLUSION_BODY';
+    // 末条是另一段不同文本 → 不抑制（即使中间那条包含摘要）
+    expect(isSummaryRedundantByTranscript(mid, [t(mid), t('tool_call'), t('FINAL_OTHER', 3)])).toBe(false);
   });
 });

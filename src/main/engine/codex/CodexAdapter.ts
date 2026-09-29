@@ -26,7 +26,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
-import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX, truncateMiddle, type CapturedTaskPrompt } from '@shared/subagentTranscript';
+import { captureTaskPrompt, type CapturedTaskPrompt } from '@shared/subagentTranscript';
 import { shellCommandLabel } from '@shared/shellCommand';
 import { buildToolCard, buildToolContent } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
@@ -69,6 +69,13 @@ import { formatCompactionTitle } from '../compactionFormat';
 
 const INIT_TIMEOUT_MS = 30_000;
 
+/** 进度行只从正文缓冲的**尾部**这一段里取最后一行。
+ *  SubagentCard.textBuf 已改为**全文累积**（结果是下游 AI 的行动依据，不截断），
+ *  而 `lastLine` 是 `split` 全量 → 每个 delta 都扫全缓冲会退化成 O(n²)。进度行只
+ *  关心最新一行，取尾部窗口即可 —— 这是「计算窗口」，不是截断：收卡摘要仍取
+ *  textBuf 全文。 */
+const SUBAGENT_PROGRESS_LINE_TAIL = 8 * 1024;
+
 type Json = Record<string, unknown>;
 
 /** 已知且刻意不渲染的通知 — 不进兼容审计；各类 *Delta 流另按后缀豁免
@@ -102,7 +109,10 @@ interface SubagentCard {
   toolCallId: string;
   /** 代理路径（SubAgentActivity.agentPath，如 /root/audit_xxx）— 卡片标题来源。 */
   path: string;
-  /** 正文 delta 滚动缓冲 — 进度行与收卡摘要的数据源（thinking 只过进度行不进缓冲）。 */
+  /** 正文 delta 缓冲 — 进度行与收卡摘要的数据源（thinking 只过进度行不进缓冲）。
+   *  **不计大小全文累积**（2026-09-23 用户要求：结果是下游 AI 的行动依据，截断即
+   *  无据可依）—— 旧口径是尾窗（`slice(-32KB)`，保尾弃头），已废（该上限常量已删除）。
+   *  进度行另取尾部窗口算，见 SUBAGENT_PROGRESS_LINE_TAIL。 */
   textBuf: string;
   /** thinking delta 滚动缓冲（仅投影进度行）。 */
   thinkBuf: string;
@@ -1227,10 +1237,14 @@ export class CodexAdapter implements EngineAdapter {
         this.freezeSubagentTaskPrompt(thread);
         const card = this.subagentCard(thread);
         const delta = String(params.delta ?? '');
-        card.textBuf = (card.textBuf + delta).slice(-4000);
+        // 正文缓冲同时是**收卡摘要的数据源**（closeSubagentCard 取 textBuf），故不计
+        // 大小**全文累积**（用户 2026-09-23 明确要求：子代理结果是下游 AI 的行动依据，
+        // 截断即无据可依）—— 「数据层不截断」，显示层折叠不在此列。
+        // 进度行另取尾部窗口算（计算窗口，不是截断；见 SUBAGENT_PROGRESS_LINE_TAIL）。
+        card.textBuf += delta;
         // 顺序不可倒：进度行先落（共享件 setLine 内部就是那 300ms 节流），转录帧才带
         // **本 delta** 的行 —— 倒过来转录帧会带上一帧的旧行（A 级判据）。
-        const line = lastLine(card.textBuf);
+        const line = lastLine(card.textBuf.slice(-SUBAGENT_PROGRESS_LINE_TAIL));
         if (line) card.stream.setLine(line);
         // 行源由本处给出（codex 的正文/思考各取各的缓冲）→ 关掉共享件的自动推导。
         card.stream.pushText(delta, { line: false });
@@ -1268,10 +1282,11 @@ export class CodexAdapter implements EngineAdapter {
           // 过程流：命令原文进条目，输出由 item/completed 回填（旧实现只留
           // 一行命令、输出全程不可见）。行标签用剥离 shell 包装/引擎 cd 前缀的
           // 命令体（@shared/shellCommand），原始命令行仍完整保留在 input 明细里。
-          // 入参按本引擎上限截断后传入（共享件不再截工具文本）。
+          // 入参**不计大小全文**传入（2026-09-23 用户要求数据层去截断；旧口径截到
+          // 2000 已废。共享件本就不截工具文本）。
           card.stream.pushToolCall({
             text: cmd || String(item.command ?? 'command'),
-            input: truncateMiddle(String(item.command ?? ''), SUBAGENT_TRANSCRIPT_ARG_MAX),
+            input: String(item.command ?? ''),
             toolCallId: String(item.id ?? '') || undefined,
             toolKind: 'execute',
           });
@@ -1287,7 +1302,7 @@ export class CodexAdapter implements EngineAdapter {
         if (item?.type === 'commandExecution' && itemId) {
           const out = String(item.aggregatedOutput ?? '');
           this.subagentCard(thread).stream.patchTool(itemId, {
-            output: truncateMiddle(out, SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+            output: out,
             ok: true,
           });
         }
@@ -1595,7 +1610,11 @@ export class CodexAdapter implements EngineAdapter {
         toolCallId: card.toolCallId,
         status,
         content: buildToolContent({
-          text: summary ? summary.slice(-2000) : undefined,
+          // 收卡摘要即 textBuf **全文**：不计大小、不截断（用户 2026-09-23 明确要求：
+          // 子代理结果是下游 AI 的行动依据，截断即无据可依）—— 旧口径是尾窗
+          // 2000 / 32KB（保尾弃头），已废（上限常量已删除）。「数据层不截断」；
+          // 显示层折叠不在此列。
+          text: summary ? summary : undefined,
           // 收卡时仍没拿到任务书 → 如实挂中性占位（引擎的异步派发不回传 prompt 的实测形态）。
           ...(card.taskPromptSent ? {} : { taskPromptMissing: true }),
         }),

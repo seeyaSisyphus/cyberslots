@@ -7,7 +7,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { shellCommandLabel, shellCommandTitle } from './shellCommand';
+import { shellCommandLabel, shellCommandTitle, stripEchoedCommand } from './shellCommand';
 
 const PWSh = '"C:\\Users\\user\\AppData\\Local\\Programs\\PowerShell\\7\\pwsh.exe"';
 const CWD = 'D:\\ai-agent\\cyberslots';
@@ -183,5 +183,42 @@ describe('shellCommandTitle：主时间线标题不丢信息', () => {
 
   it('未包装多行命令原样返回（不切行、不误剥）', () => {
     expect(shellCommandTitle('echo one\necho two', { cwd: CWD })).toBe('echo one\necho two');
+  });
+});
+
+describe('stripEchoedCommand：剥掉工具结果头部的命令回显段', () => {
+  it('omp ACP 回显形态：`$ <命令>` + 换行 + 真实输出 → 只留输出', () => {
+    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp my-gateway.exe gateway.exe.bak-20260916-1218';
+    const text = `${cmd}\n=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168 Sep 23 11:53 gateway.exe.bak-20260916-1218`;
+    expect(stripEchoedCommand(text, cmd)).toBe(
+      '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168 Sep 23 11:53 gateway.exe.bak-20260916-1218',
+    );
+  });
+
+  it('多行命令（`node -e "…"` / eval 块）整段逐字节匹配，剥完不留半截', () => {
+    const cmd = '$ node -e "\nconst fs=require(\'fs\');\nconsole.log(fs.readdirSync(\'.\').length);\n"';
+    expect(stripEchoedCommand(`${cmd}\n42\n\nWall time: 0.18 seconds`, cmd)).toBe('42\n\nWall time: 0.18 seconds');
+    // eval 块（`[py] 标题` + 脚本体）同形态 —— 它不是命令回显，但判据只看「与引擎标题相等+换行」。
+    const block = '[py] inspect line 3\nwith open("a.md") as f:\n    print(f.readlines()[2])';
+    expect(stripEchoedCommand(`${block}\n954\n> 最后更新：2026-09-01`, block)).toBe('954\n> 最后更新：2026-09-01');
+  });
+
+  it('CRLF 边界同样剥（引擎在 Windows 上可能带 \\r）', () => {
+    expect(stripEchoedCommand('ls -la\r\ntotal 8', 'ls -la')).toBe('total 8');
+  });
+
+  it('不是回显就不动：无换行边界 / 前缀非整段 / 空 command', () => {
+    // 真实输出的首行恰好等于整条命令（`opencode debug` 这类 CLI 会回打自己的命令行）：
+    // 无换行边界时按「多留一份」方向容错，绝不删。
+    expect(stripEchoedCommand('ls -la', 'ls -la')).toBe('ls -la');
+    expect(stripEchoedCommand('ls -la extra\nmore', 'ls -la')).toBe('ls -la extra\nmore');
+    expect(stripEchoedCommand('输出正文', undefined)).toBe('输出正文');
+    expect(stripEchoedCommand('', 'ls')).toBe('');
+  });
+
+  it('只剥头部一次：命令在输出中间/尾部出现时原样保留', () => {
+    const cmd = 'npm test';
+    const text = 'npm test\nok 1\nnpm test\nok 2';
+    expect(stripEchoedCommand(text, cmd)).toBe('ok 1\nnpm test\nok 2');
   });
 });

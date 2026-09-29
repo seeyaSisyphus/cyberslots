@@ -129,7 +129,9 @@ describe('skill 文档活计数对账', () => {
     // ② 短语被删（空声明）→ 必判（不能变成「没写就不查」）
     expect(reconcile('x', [], 10).length).toBeGreaterThan(0);
     // ③ 真文档被改坏 → 真检查也要判出来（不是只测 helper）
-    const tampered = skillMd.replace('已覆盖 **10** 条', '已覆盖 **8** 条');
+    // 篡改值**随真实条数走**：原先写死 `**10** 条 → **8** 条`，规则数涨到 11 后该
+    // 字面量不再命中、替换空转，这条自检就退化成「必然通过」（实测踩过）。
+    const tampered = skillMd.replace(/(已覆盖 \*\*)\d+(\*\* 条)/, `$1${DENY_RULES.length + 1}$2`);
     expect(tampered).not.toBe(skillMd);
     const denyLines = linesWith(tampered, 'DENY_RULES').join('\n');
     expect(reconcile('DENY_RULES 条数', statedCounts(denyLines, /(\d+)\s*条/g), DENY_RULES.length).length).toBeGreaterThan(0);

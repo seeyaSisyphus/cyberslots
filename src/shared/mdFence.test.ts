@@ -6,7 +6,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { hasUnclosedFence, isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+import { hasUnclosedFence, isEngineBookkeepingText, isFenceOnlyText, repairStrayFence } from './mdFence';
 
 describe('hasUnclosedFence', () => {
   it('已平衡文本 → false', () => {
@@ -206,5 +206,86 @@ describe('isEngineBookkeepingText', () => {
     expect(isEngineBookkeepingText('引擎会写 `<analysis>` 标签')).toBe(false);
     expect(isEngineBookkeepingText('<analysis>')).toBe(false);
     expect(isEngineBookkeepingText('')).toBe(false);
+  });
+});
+
+describe('repairStrayFence', () => {
+  // 实测事故（2026-09-23 桌面端截图）：「怎么正文都跑到代码块里了」——
+  // 12 个反引号粘在小标题前面且全文无闭栏，mdast 把 2183 字整篇正文
+  // （6 个标题 / 26 段 / 表格 / 列表）解析成单个 code 节点。
+  const INCIDENT =
+    '````````````### 一、文字下那块背景色条是什么？\n' +
+    '\n' +
+    '这块深色条是桌面端任务卡（`TaskCard`）在…\n' +
+    '\n' +
+    '```tsx\n' +
+    '{transcript.length > 0 ? (\n' +
+    '  <SubagentTranscript ... />\n' +
+    ')}\n' +
+    '```\n' +
+    '\n' +
+    '#### 为什么取消后会变成一个空色条？\n' +
+    '1. 原先的代码使用了简单的三元运算。\n';
+
+  it('文首围栏的 info 是被粘上来的正文（小标题）→ 摘掉围栏，正文归位', () => {
+    const out = repairStrayFence(INCIDENT);
+    expect(out).not.toBe(INCIDENT);
+    expect(out.startsWith('### 一、文字下那块背景色条是什么？')).toBe(true);
+    expect(out).toContain('#### 为什么取消后会变成一个空色条？');
+    expect(out.length).toBe(INCIDENT.length - 12); // 只摘掉 12 个反引号
+    // 原本闭合的真代码块必须原样保留。
+    expect(out).toContain('```tsx\n{transcript.length > 0 ? (');
+  });
+
+  it('文首围栏 info 是工具调用回执（非语言标识）→ 同样修复', () => {
+    const t = '```call:default_api:read{path:src/x.ts}\n\n### 标题\n正文段落。\n';
+    expect(repairStrayFence(t)).toBe('call:default_api:read{path:src/x.ts}\n\n### 标题\n正文段落。\n');
+  });
+
+  it('文首围栏 info 是合法语言标识 → 一律不动（真代码块）', () => {
+    for (const lang of ['tsx', 'bash', 'python', 'c++', 'objective-c', '']) {
+      const t = '```' + lang + '\n### 这行在代码块里\n正文\n';
+      expect(repairStrayFence(t), `lang=${lang}`).toBe(t);
+    }
+  });
+
+  it('语言标识形态但含空白/CJK 的 info 不算语言（是正文）→ 修复', () => {
+    expect(repairStrayFence('```ts 语言\n### 标题\n正文\n')).toBe('ts 语言\n### 标题\n正文\n');
+    expect(repairStrayFence('```中文说明\n### 标题\n正文\n')).toBe('中文说明\n### 标题\n正文\n');
+  });
+
+  it('尾部无正文结构（无标题/表格）→ 不动手（保守：宁可漏修）', () => {
+    const t = '````````````### 只有标题没有后续结构\n';
+    expect(repairStrayFence(t)).toBe(t);
+  });
+
+  it('已闭合围栏 → 原样返回', () => {
+    const t = '前文\n\n```tsx\nconst a = 1;\n```\n\n### 后文标题\n正文';
+    expect(repairStrayFence(t)).toBe(t);
+  });
+
+  it('无围栏文本 → 原样返回（含 ~ 的正文不误判）', () => {
+    expect(repairStrayFence('纯正文，含 `行内代码` 与 ~ 符号。')).toBe('纯正文，含 `行内代码` 与 ~ 符号。');
+  });
+
+  // 旧口径（漏写开栏、只留闭栏）必须继续生效，且不得被新判据削弱。
+  it('文中漏写开栏（紧贴上文 + 尾部有正文结构）→ 仍修复', () => {
+    const t = '正文一句\n```\n### 小标题\n后续段落';
+    expect(repairStrayFence(t)).toBe('正文一句\n\n### 小标题\n后续段落');
+  });
+
+  it('文中开栏自成一块（前一行空行）→ 不动（可能是真代码块）', () => {
+    const t = '正文\n\n```\n### 在代码块里\n正文\n';
+    expect(repairStrayFence(t)).toBe(t);
+  });
+
+  it('幂等：修复结果再过一次不变', () => {
+    const once = repairStrayFence(INCIDENT);
+    expect(repairStrayFence(once)).toBe(once);
+  });
+
+  it('脏数据：null / undefined 抛 TypeError（与同族函数一致）', () => {
+    expect(() => repairStrayFence(null as unknown as string)).toThrow(TypeError);
+    expect(() => repairStrayFence(undefined as unknown as string)).toThrow(TypeError);
   });
 });

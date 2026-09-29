@@ -129,8 +129,14 @@ function isTaskLikeToolCall(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
 
 /** 子代理转录合并：适配层下发的条目按其 seq 定位（同 seq = 同一条目在更新），
  *  内容**整体替换** —— 适配层发的是该条目当前的完整正文（不是增量），因此丢帧
- *  不会损坏文本，且节流重发幂等。环形上限防 payload 膨胀（与适配层上限同思路）。 */
-const SUBAGENT_TRANSCRIPT_MAX = 400;
+ *  不会损坏文本，且节流重发幂等。
+ *
+ *  **这是双端（桌面 + 手机）的合并侧真源**：本窗口比适配层的生产者窗口小的话，
+ *  生产者给多少都会被这里再砍一次 —— 故与 `subagentStream.SUBAGENT_TRANSCRIPT_MAX`
+ *  取同一值（2026-09-23 一起从 400 提到 2000，用户原则「能不截断则不截断」）。
+ *  仍是**整条淘汰**的滚动窗口（防 payload/内存无界），不是把某条正文切成两半；
+ *  子代理的最终结果不在窗口里（走 `content.text` 全文）。 */
+const SUBAGENT_TRANSCRIPT_MAX = 2000;
 
 export function mergeSubagentTranscript(
   prev: SubagentTranscriptEntry[] | undefined,
@@ -190,7 +196,10 @@ function mergeToolContent(
   for (const line of next.progress.tail ?? []) {
     if (tail[tail.length - 1] !== line) tail.push(line);
   }
-  if (tail.length > 40) tail.splice(0, tail.length - 40);
+  // 进度行尾部窗口：**行数**窗口（每行本身就是单行摘要），不是内容刀口。
+  // 2026-09-23 从 40 提到 200：40 行在长任务里会看不到前因，而单行文本的行数
+  // 成本很低（200 行 × 常见几十字 ≈ 十几 KB）。
+  if (tail.length > 200) tail.splice(0, tail.length - 200);
   const progress = {
     ...(prev?.progress ?? {}),
     ...next.progress,
@@ -578,6 +587,12 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
           engine: ctx?.engine,
           modelId: ctx?.modelId,
           resolvedModel: event.resolvedModel,
+          // 写路径产出的 claude 行是**逐回合增量**（`ClaudeAdapter.handleResult` 逐帧
+          // `diffCumulative`），与读侧历史修复（`claude/cumulativeUsageRepair`）的产物
+          // 同一口径 —— 必须同样打标，否则下次加载的读侧修复会把它当**累计快照**
+          // 再差一遍，值被永久削掉（实测 f47c3a47：8.4% 损失、13/33 行受损，且受损
+          // 行随即被打标、损失冻结进文件）。幂等契约必须读写两端闭合。
+          ...(ctx?.engine === 'claude' ? { usageRepaired: true as const } : {}),
           createdAt: now,
         },
       ];
@@ -632,7 +647,7 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       // plan→build 切换（plan_exit approved / 用户发消息触发）：自动标记有
       // planExitRequestId 的 planDoc 卡为已实施（按钮消失）。
       // ctx.planMode 是事件生效前的旧值；引擎不支持 plan 轴时按 false 收敛
-      //（PLAN_MODE_SUPPORT 卡口，dsh minimal preset 无 plan-mode 插件）。
+      //（PLAN_MODE_SUPPORT 卡口；dsh 恒 false —— 本程序未接其 plan 通道）。
       const effective = ctx?.engine && !PLAN_MODE_SUPPORT[ctx.engine] ? false : event.planMode;
       if (effective || !ctx?.planMode) return messages;
       if (!messages.some((m) => m.kind === 'text' && m.planDoc && m.planExitRequestId && !m.planImplemented)) {

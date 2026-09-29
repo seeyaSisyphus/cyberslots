@@ -148,6 +148,30 @@ describe('ClaudeAdapter 回合用量按模型分账（子代理进账）', () =>
     await adapter.dispose();
   });
 
+  it('★ 网关混排前缀（2026-09-28 实测）：帧自报裸名、modelUsage 键带 wb/g: 分段仍认领到调用次数', async () => {
+    // 事故形态：帧 message.model = 'deepseek-flash'（裸名），result.modelUsage 的键
+    // = 'wb/g:deepseek-flash[1M]'（cc-switch/relay 网关分段）。旧 callMatchKey 只剥
+    // 斜杠前缀 → 键算成 'g:deepseek-flash' ≠ 'deepseek-flash'，次数认领落空 →
+    // 统计侧残差把次数全补给裸名、token 留在 wb/g: 行，按模型表撕成两行
+    // （一行 0 次有费用、一行有次数 0 token）。
+    const { adapter, as, events } = makeAdapter();
+    armTurn(as);
+    as.handleLine(line(frame('deepseek-flash', 'g1', null, { input_tokens: 100, output_tokens: 10 })));
+    as.handleLine(line(frame('deepseek-flash', 'g2', null, { input_tokens: 100, output_tokens: 10 })));
+    as.handleLine(line({
+      type: 'result', subtype: 'success', is_error: false, num_turns: 2, duration_ms: 1000,
+      usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 10 },
+      modelUsage: {
+        'wb/g:deepseek-flash[1M]': { inputTokens: 200, outputTokens: 20, cacheReadInputTokens: 0, cacheCreationInputTokens: 0, contextWindow: 1_000_000 },
+      },
+    }));
+    const u = turnEnded(events)[0]!.usage!;
+    expect(u.byModel).toEqual([
+      { model: 'wb/g:deepseek-flash[1M]', inputTokens: 200, outputTokens: 20, calls: 2 },
+    ]);
+    await adapter.dispose();
+  });
+
   it('modelUsage 缺失（反向代理剥字段）→ 退回 result.usage（仅主线程，修复前口径）', async () => {
     const { adapter, as, events } = makeAdapter();
     armTurn(as);

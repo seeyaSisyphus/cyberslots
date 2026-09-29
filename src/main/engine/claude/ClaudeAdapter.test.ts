@@ -9,6 +9,14 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
+import { killEngineTree } from '../killTree';
+
+// 杀树必须可断言（审核补强）：真机上 killEngineTree 的 taskkill 无法在单测执行，
+// mock 后以「谁在何时被杀」为行为锚点 —— 删掉实现里的 killEngineTree 调用必须转红。
+vi.mock('../killTree', () => ({
+  killEngineTree: vi.fn(),
+  awaitEngineTreeExit: vi.fn(async () => undefined),
+}));
 import {
   ClaudeAdapter,
   clampEffortToListed,
@@ -183,6 +191,16 @@ function armTurn(as: TurnInternals): void {
   };
 }
 
+/** 挂起态用户停止（stopKill 宽限）用例的私有面。 */
+type StopInternals = TurnInternals & {
+  child: unknown;
+  turnHeld: boolean;
+  stopKilling: boolean;
+  stopKillTimer?: unknown;
+  watchdogKilling: boolean;
+  handleProcessExit(clock: number | null, signal: string | null): void;
+};
+
 const turnEnded = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'turn.ended' }> => e.type === 'turn.ended');
 
@@ -292,6 +310,123 @@ describe('ClaudeAdapter 异步后台 Agent 生命周期', () => {
       const ended = turnEnded(events);
       expect(ended).toHaveLength(1);
       expect(ended[0]!.stopReason).toBe('end_turn');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  /** 2026-09-26 用户实报：输入框显示空闲但引擎仍在执行。根因 = 兜底收回合把
+   *  「前台工具长执行 / LLM 请求在途」的静默误判成「引擎消停」而提前收尾
+   *  （会话 34ea623d：前台 node -e 跑 22s 触发，此后 127 条消息全挂错 turnId、
+   *  4.56M token 未入账）。两条活性判据的锚点见下。 */
+  it('★ 前台工具在途：兜底不火灾（工具返回前引擎仍在跑，不得判消停）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-9', name: 'Agent', input: { description: '探索' } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-9', tool_use_id: 'agent-9' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-9', content: 'Async agent launched successfully.' }] } }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 100, output_tokens: 50 } }));
+      // 最后一个 Agent 收卡 → arm 兜底。
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-9', tool_use_id: 'agent-9', status: 'completed', summary: '报告' }));
+      // 主线程前台 Bash 起跑（长执行，tool_result 迟迟不回）—— 静默窗内引擎在跑。
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'node -e "扫全库"' } }] } }));
+      vi.advanceTimersByTime(60_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      // 工具返回 → 出账；再满一窗（相位 15s + 静默窗 15s 上界）才收尾。
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'bash-1', content: 'done' }] } }));
+      vi.advanceTimersByTime(31_000);
+      const ended = turnEnded(events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.stopReason).toBe('end_turn');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ LLM 请求在途（TTFT 静默）：兜底不火灾；响应帧到达后才恢复正常收尾', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-7', name: 'Agent', input: { description: '探索' } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-7', tool_use_id: 'agent-7' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-7', content: 'Async agent launched successfully.' }] } }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-7', tool_use_id: 'agent-7', status: 'completed', summary: '报告' }));
+      // 接续请求发出（requesting 单发帧）→ 响应未开始，TTFT 静默。
+      as.handleLine(line({ type: 'system', subtype: 'status', status: 'requesting' }));
+      vi.advanceTimersByTime(60_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      // 响应帧到达 → 清零；再满一窗才收尾。
+      as.handleLine(line({ type: 'stream_event', event: { type: 'message_start', message: { usage: { input_tokens: 5 } } } }));
+      vi.advanceTimersByTime(31_000);
+      expect(turnEnded(events)).toHaveLength(1);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ api_error 重试退避不清在途标（否则退避静默 >15s 照旧误收尾）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-6', name: 'Agent', input: { description: '探索' } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-6', tool_use_id: 'agent-6' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-6', content: 'Async agent launched successfully.' }] } }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-6', tool_use_id: 'agent-6', status: 'completed', summary: '报告' }));
+      as.handleLine(line({ type: 'system', subtype: 'status', status: 'requesting' }));
+      // 重试退避：api_error 是非 status 帧，但**不得**清零在途标。
+      // 真机形态（1dc760a8）：连续 api_error 各自刷新 lastActivityAt，退避停止后
+      // 进入**长静默**——若无在途标，这段静默 >15s 就会误收尾。故断言必须跨过
+      // 静默窗（只推进 14s 会退化成「测 lastActivityAt 刷新」，是假锚点）。
+      // 钉死这条规则，防后人改回「任意非 status 帧清零」把真机事故放回来。
+      for (let i = 0; i < 3; i++) {
+        as.handleLine(line({ type: 'system', subtype: 'api_error', error: { message: 'overloaded' } }));
+        vi.advanceTimersByTime(10_000);
+        expect(turnEnded(events)).toHaveLength(0);
+      }
+      // 退避停止后的长静默：靠在途标让位，绝不火灾。
+      vi.advanceTimersByTime(60_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      // 请求最终失败：`result(error_during_execution)` 走 interrupted 收尾 ——
+      // 同步 finishTurn（handleResult 内联，不经定时器），故此处无需再推进时钟。
+      as.handleLine(line({ type: 'result', subtype: 'error_during_execution', is_error: true, usage: {} }));
+      expect(turnEnded(events)).toHaveLength(1);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('子代理转发的内部工具不入在途账（只主线程工具参与兜底判据）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-5', name: 'Agent', input: { description: '探索' } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-5', tool_use_id: 'agent-5' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-5', content: 'Async agent launched successfully.' }] } }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-5', tool_use_id: 'agent-5', status: 'completed', summary: '报告' }));
+      // 子代理转发的内部工具（带 parent_tool_use_id）：不返 tool_result 也不该挡收尾。
+      as.handleLine(line({ type: 'assistant', parent_tool_use_id: 'agent-5', message: { content: [{ type: 'tool_use', id: 'inner-1', name: 'Bash', input: { command: 'ls' } }] } }));
+      expect((adapter as unknown as { toolCallSeen: Set<string> }).toolCallSeen.size).toBe(0);
+      vi.advanceTimersByTime(16_000);
+      expect(turnEnded(events)).toHaveLength(1);
       await adapter.dispose();
     } finally {
       vi.useRealTimers();
@@ -1452,6 +1587,10 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
       armTurn(t);
       as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-1', name: 'Agent', input: { description: '探索', run_in_background: true } }] } }));
       as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-1' }));
+      // 派发回执（真协议里异步 Agent 的 tool_result 恒为立即返回的这句）：本用例
+      // 只关心「收卡 → 兜底」时序，但 tool_use 一旦入在途账就必须有配对出账，
+      // 否则兜底守卫会永久让位（见 ClaudeAdapter 的 toolCallSeen 生命周期契约）。
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-1', content: 'Async agent launched successfully.' }] } }));
       as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
       // 收卡 → pending 1（同时 arm 15s 兜底收回合）。
       as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-1', tool_use_id: 'agent-1', status: 'completed', summary: '报告' }));
@@ -1516,6 +1655,151 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     expect(ended[0]!.backgroundPending).toBe(false);
     expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
     await adapter.dispose();
+  });
+
+  it('stopKilling 与 watchdogKilling 交叠：用户停止优先收尾，双标记不跨代残留', async () => {
+    // 审核补锚点：停止宽限与看门狗火灾可能抢跑（两者都杀同一进程树）。exit 到达时
+    // 两个标记同时在场 —— 语义必须按「用户停止优先」，且两标记都要消费，否则残留
+    // 到下一代会让真实意外退出被静默改判（吞掉崩溃错误）。
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+      int.child = child;
+      await adapter.cancel();
+      vi.advanceTimersByTime(5_100);
+      expect(int.stopKilling).toBe(true);
+      // 看门狗火灾抢跑：两标记同时在场时 exit 到达。
+      int.watchdogKilling = true;
+      int.handleProcessExit(1, null);
+      const ended = turnEnded(events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.stopReason).toBe('interrupted');
+      expect(int.stopKilling).toBe(false);
+      expect(int.watchdogKilling).toBe(false);
+      // 下一代真实意外退出必须回到通用错误路径（防残留标记静默改判）：
+      // 重新武装一个活跃回合 → 进程崩溃 → 必须出「意外退出」错误，而非静默 interrupted。
+      armTurn(t);
+      int.child = { pid: 1, exitCode: null, killed: false, stdin: { write: () => true } };
+      int.handleProcessExit(9, null);
+      const errMsgs = events
+        .filter((e): e is Extract<EngineEvent, { type: 'error' }> => e.type === 'error')
+        .map((e) => String(e.message ?? ''));
+      expect(errMsgs.some((m) => m.includes('意外退出'))).toBe(true);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('★ 挂起态用户停止：引擎对 interrupt 零响应 → 短宽限杀树、按 interrupted 收尾', async () => {
+    // 2026-09-28 真机事故（会话 sess-sample-1）：后台 bash 轮询任务挂起后连续两次点停止，
+    // CLI 对 interrupt 零帧零收尾（transcript 不再更新），UI 只能干等 30 分钟看门狗。
+    // 本锚点锁死修复：宽限内没有收尾就杀进程树，exit 按 interrupted 收尾（不报错误）。
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      // 挂起链路：后台 bash 在跑 + 主 result 已到 → turnHeld（迟迟不出 turn.ended）。
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      expect(int.turnHeld).toBe(true);
+      // 挂起态必有活进程：注入 fake child（exitCode 非 null → killEngineTree 幂等 no-op；
+      // exit 收尾由下面手动走 handleProcessExit，与真机 child exit 事件同入口）。
+      const written: string[] = [];
+      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: (s: string) => (written.push(s), true) } };
+      int.child = child;
+      vi.mocked(killEngineTree).mockClear();
+      await adapter.cancel();
+      expect(written.some((s) => s.includes('"subtype":"interrupt"'))).toBe(true);
+      // 宽限内引擎零响应：不收尾、不杀。
+      vi.advanceTimersByTime(4_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(int.stopKilling).toBe(false);
+      expect(vi.mocked(killEngineTree)).not.toHaveBeenCalled();
+      // 宽限到点：真正派单杀掉这棵进程树（后台任务一并陪葬）—— 本断言防止
+      // 「只置标记不杀」的假修复：删掉实现里的 killEngineTree 调用必须转红。
+      vi.advanceTimersByTime(1_100);
+      expect(int.stopKilling).toBe(true);
+      expect(vi.mocked(killEngineTree)).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(killEngineTree)).toHaveBeenCalledWith(child);
+      // 进程退出（真机由 exit 事件驱动）→ interrupted 收尾 + 账本归零 + 不弹错误。
+      int.handleProcessExit(1, null);
+      const ended = turnEnded(events);
+      expect(ended).toHaveLength(1);
+      expect(ended[0]!.stopReason).toBe('interrupted');
+      expect(ended[0]!.backgroundPending).toBe(false);
+      expect(bgStatus(events).at(-1)).toMatchObject({ change: 'reset', alive: 0, pending: 0 });
+      expect(events.some((e) => e.type === 'error')).toBe(false);
+      expect(t.promptActive).toBe(false);
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('挂起态用户停止：宽限内引擎正常收尾 → 撤杀，不杀进程树', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      expect(int.turnHeld).toBe(true);
+      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+      int.child = child;
+      await adapter.cancel();
+      // 宽限内后台任务恰好完成：通知 → 挂起回合内 init（合并播报）→ result 收尾。
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'completed' }));
+      as.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-1' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
+      expect(turnEnded(events)).toHaveLength(1);
+      // finishTurn 已撤掉杀树计时：越过宽限窗也不杀、不误伤活进程。
+      expect(int.stopKillTimer).toBeUndefined();
+      vi.mocked(killEngineTree).mockClear();
+      vi.advanceTimersByTime(10_000);
+      expect(int.stopKilling).toBe(false);
+      expect(int.child).toBe(child);
+      expect(vi.mocked(killEngineTree)).not.toHaveBeenCalled();
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('非挂起态用户停止：不 arm 杀树宽限（普通 interrupt 路径零变化）', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t); // promptActive 但无后台任务挂起
+      const written: string[] = [];
+      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: (s: string) => (written.push(s), true) } };
+      int.child = child;
+      vi.mocked(killEngineTree).mockClear();
+      await adapter.cancel();
+      expect(written.some((s) => s.includes('"subtype":"interrupt"'))).toBe(true);
+      vi.advanceTimersByTime(60_000);
+      expect(int.stopKilling).toBe(false);
+      expect(int.stopKillTimer).toBeUndefined();
+      expect(vi.mocked(killEngineTree)).not.toHaveBeenCalled();
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

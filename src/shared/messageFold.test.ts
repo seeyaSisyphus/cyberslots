@@ -7,7 +7,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, PlanEntry, UnifiedMessage } from './types';
-import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText } from './messageFold';
+import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText, type FoldCtx } from './messageFold';
 
 let seq = 0;
 const uuid = () => `id-${++seq}`;
@@ -346,5 +346,21 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
     expect(looksLikePlanDoc('# 标题')).toBe(true);
     expect(looksLikePlanDoc('- 列表')).toBe(true);
     expect(looksLikePlanDoc('x'.repeat(301))).toBe(true);
+  });
+});
+
+describe('★ claude turn_end 打 usageRepaired 标（审核发现 P0 的写侧闭合）', () => {
+  it('claude 回合产出的 turn_end 带 usageRepaired（读侧修复据此幂等，不再二次差分）', () => {
+    const ev = { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } } as EngineEvent;
+    const out = foldMessages([], ev, { engine: 'claude', modelId: 'sonnet' } as FoldCtx);
+    const row = out.find((m) => m.kind === 'turn_end') as { usageRepaired?: true } | undefined;
+    expect(row?.usageRepaired).toBe(true);
+  });
+
+  it('非 claude 引擎不打标（其它引擎的 byModel 本就是逐回合口径，误标会掩盖真问题）', () => {
+    const ev = { type: 'turn.ended', turnId: 1, stopReason: 'end_turn', usage: { inputTokens: 100, outputTokens: 10 } } as EngineEvent;
+    const out = foldMessages([], ev, { engine: 'omp', modelId: 'gemini-3.8-flash' } as FoldCtx);
+    const row = out.find((m) => m.kind === 'turn_end') as { usageRepaired?: true } | undefined;
+    expect(row?.usageRepaired).toBeUndefined();
   });
 });

@@ -6,9 +6,10 @@
 import { app, BrowserWindow, globalShortcut, Menu, nativeImage, powerMonitor, shell, Tray } from 'electron';
 import { installPreviewProtocol, isAllowedPreviewFrameUrl, registerPreviewScheme, sanitizePreviewUrl } from './preview/PreviewProtocol';
 import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 
-import { processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
+import { logDataDirResolution, processPendingOldDataDir, resolveUserDataDir } from './config/dataDir';
 
 import { SettingsStore } from './config/settings';
 import { L, setMainLang } from './i18n';
@@ -40,6 +41,17 @@ import { WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
+import {
+  decideExternalFolderDelivery,
+  decideLockFailureAction,
+  EXTERNAL_FOLDER_FALLBACK_WINDOW_MS,
+  externalFolderLockPayload,
+  initialDeliveryState,
+  isSweptArgv,
+  readExternalFolderSource,
+  type DeliveryState,
+  type ExternalFolderSource,
+} from './externalFolderGate';
 import { TITLEBAR_HEIGHT, WCO_OVERLAY_COLOR, appIconPath, applyWindowTheme, chromeFor, resolveMode } from './windowTheme';
 import {
   applyZoom,
@@ -244,24 +256,50 @@ function extractFolderFromArgv(argv: string[]): string | null {
 let pendingExternalFolder: string | null = null;
 
 /**
- * 外部文件夹事件去重投递：单实例锁自愈链（同进程重试 + --cs-swept relaunch）
- * 会让同一次右键「通过 CyberSlots 打开」向首实例重复派发 second-instance，
- * 重复投递 openExternalFolder 会把用户已创建并进入的新会话硬拉回新建会话页
- * （activeSessionId 被重置为 null）。同文件夹在窗口期内只投递第一次；
- * 窗口聚焦（showMainWindow）不去重。
+ * 本进程的身份标记。`bootId` 每次进程启动唯一：同一次启动内 requestSingleInstanceLock
+ * 被调用多次（拿锁失败后的重试）时它不变，据此把「同一次启动的锁重试广播」与
+ * 「用户又右键了一次」区分开 —— 后者必然来自另一个 bootId。
+ * 掺入随机数：pid 会被系统复用，若两代进程恰好同 pid 且同毫秒启动，纯 pid+时间
+ * 会碰撞，导致新的真实意图被误判成上一代进程的回声（静默吞掉用户的打开动作）。
  */
-const EXTERNAL_FOLDER_DEDUP_MS = 10_000;
-let lastExternalFolderSent: { key: string; at: number } | null = null;
+const BOOT_ID = `${process.pid}-${Date.now().toString(36)}-${randomUUID().slice(0, 8)}`;
+/** 本进程是否为单实例自愈链 relaunch 的产物（argv 带 --cs-swept）。 */
+const IS_SWEPT_DESCENDANT = process.argv.includes('--cs-swept');
+const SELF_SOURCE: ExternalFolderSource = { bootId: BOOT_ID, sweptDescendant: IS_SWEPT_DESCENDANT };
+/**
+ * 冷启动**自身** argv 携带的外部文件夹来源。刻意不带 swept 标记：能走到
+ * 冷启动投递说明本进程已经拿到锁（即自愈链的胜者），它 argv 里的目录就是用户
+ * 当初右键的那个 —— 是真实意图，必须投递，不能按「自愈链回声」抑制。
+ */
+const SELF_COLD_LAUNCH_SOURCE: ExternalFolderSource = { bootId: BOOT_ID, sweptDescendant: false };
 
-function sendExternalFolderToRenderer(folder: string): void {
+/**
+ * 外部文件夹事件去重投递。判据本体在 externalFolderGate（纯函数、可单测）：
+ * swept 后代与同 bootId 的锁重试**与时间无关地**抑制（自愈链再长也不击穿）；
+ * 其余情况（另一进程 / 来源不可识别）走时间窗。这里只负责取时钟、记日志、投 IPC。
+ *
+ * 为什么不能只靠固定时间窗：自愈链跨度可达 ~16s（2026-09-28 实测），窗口一旦被
+ * 击穿，重复投递 openExternalFolder 会把用户已创建并进入的新会话硬拉回新建会话页
+ * （activeSessionId 被重置为 null）。窗口聚焦（showMainWindow）不去重。
+ */
+let deliveryState: DeliveryState = initialDeliveryState();
+
+function sendExternalFolderToRenderer(folder: string, source: ExternalFolderSource | null = null): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
-  const key = process.platform === 'win32' ? folder.toLowerCase() : folder;
   const now = Date.now();
-  if (lastExternalFolderSent && lastExternalFolderSent.key === key && now - lastExternalFolderSent.at < EXTERNAL_FOLDER_DEDUP_MS) {
-    log.info('app.startup', 'duplicate external folder event suppressed', { folder });
+  const decision = decideExternalFolderDelivery(deliveryState, { folder, source }, now);
+  if (!decision.deliver) {
+    log.info('app.startup', 'duplicate external folder event suppressed', {
+      folder,
+      reason: decision.reason,
+      // 首事件即被抑制（如 swept 回声先到）时 at 仍为 0，差值会是从纪元起的巨值；
+      // 此时省略该字段，避免日志误导排查。
+      elapsedMs: deliveryState.at > 0 ? now - deliveryState.at : undefined,
+      fallbackWindowMs: EXTERNAL_FOLDER_FALLBACK_WINDOW_MS,
+    });
     return;
   }
-  lastExternalFolderSent = { key, at: now };
+  deliveryState = decision.state;
   mainWindow.webContents.send(IPC.appOpenExternalFolder, folder);
 }
 
@@ -372,9 +410,13 @@ function cleanupStaleLockFiles(): void {
 
 // 启动时清一遍孤儿引擎进程（~0.5s）：dev 热重启强杀旧主进程、生产环境
 // 重启电脑（Fast Startup）都可能残留握着句柄的孤儿引擎，先清掉。
-const preSweepCount = sweepOrphanEngines();
-if (preSweepCount > 0) {
-  log.info('app.startup', 'pre-sweep killed orphan engines', { count: preSweepCount });
+const preSweep = sweepOrphanEngines();
+if (preSweep.killed > 0) {
+  log.info('app.startup', 'pre-sweep killed orphan engines', { count: preSweep.killed });
+} else if (!preSweep.ran) {
+  // 清扫没能执行（非 win32 / PowerShell 失败/超时）也要留痕：否则「这台机器
+  // sweep 坏了」只在锁失败路径才可见，平时完全静默。
+  log.info('app.startup', 'pre-sweep did not run', { platform: process.platform });
 }
 
 // 单例锁只在生产环境启用（防用户开两份、并聚焦已有窗口）。
@@ -386,22 +428,47 @@ if (isDev) {
   startApp();
 } else {
   cleanupStaleLockFiles();
-  const gotLock = app.requestSingleInstanceLock();
+  // 每次拿锁都带上本进程的来源标记：拿锁失败会向首实例广播 second-instance，
+  // 首实例据此认出「这是同一次启动的重试/自愈链回声」而非新的用户意图。
+  const gotLock = app.requestSingleInstanceLock(externalFolderLockPayload(SELF_SOURCE));
   if (!gotLock) {
     // 拿锁失败：可能是真实第二实例，也可能是残留锁/孤儿进程。
-    // 清孤儿 + 删 lock 文件 + 重试一次。
+    // 清孤儿 + 删 lock 文件 + 重试一次。仍失败时的处置由纯函数判定（可单测）。
     const swept = sweepOrphanEngines();
     cleanupStaleLockFiles();
-    if (app.requestSingleInstanceLock()) {
+    if (app.requestSingleInstanceLock(externalFolderLockPayload(SELF_SOURCE))) {
       startApp();
-    } else if (!process.argv.includes('--cs-swept')) {
-      log.warn('app.startup', 'single-instance lock unavailable, relaunching once', { swept });
-      app.relaunch({ args: [...process.argv.slice(1), '--cs-swept'] });
-      app.quit();
     } else {
-      // 已重试过仍拿不到 → 确有另一个真实实例在跑，聚焦它并退出本实例。
-      log.info('app.startup', 'another instance is running, exiting');
-      app.quit();
+      const action = decideLockFailureAction({
+        sweepRan: swept.ran,
+        sweptCount: swept.killed,
+        alreadySwept: process.argv.includes('--cs-swept'),
+      });
+      if (action === 'exit') {
+        // 清扫**确实跑完了**且没清到任何孤儿 → 锁被活实例持有，确有另一个实例在跑。
+        // 此时 relaunch 毫无意义：新进程同样拿不到锁，只会再走一遍这条链。
+        // 实测 6/6 次 relaunch 都是这个场景（swept=0），全部无效，其中 5 次连
+        // app ready 都没到 —— 纯粹的启动风暴。这条链还是外部文件夹事件被重复广播的
+        // 源头（relaunch 派生的进程会向首实例再广播一次 second-instance），
+        // 故直接聚焦已有实例并退出，从源头消除重投与 ~10s 卡顿。
+        // 判据必须区分「没清到」与「清扫没跑成」：后者可能压根没有活实例
+        // （如 PowerShell 失败/超时、非 win32），不能放弃自救。
+        log.info('app.startup', 'another instance is running, exiting', {
+          swept: swept.killed,
+          sweepRan: swept.ran,
+          relaunch: false,
+        });
+        app.quit();
+      } else {
+        // 清掉了孤儿（锁可能确由已死进程残留），或清扫没能执行（失败/非 win32）：
+        // 两种情况都值得 relaunch 一次重新拿锁，不能直接放弃。
+        log.warn('app.startup', 'single-instance lock unavailable, relaunching once', {
+          swept: swept.killed,
+          sweepRan: swept.ran,
+        });
+        app.relaunch({ args: [...process.argv.slice(1), '--cs-swept'] });
+        app.quit();
+      }
     }
   } else {
     startApp();
@@ -414,20 +481,31 @@ function startApp(): void {
     log.info('app.startup', 'external folder detected on cold launch', { folder: pendingExternalFolder });
   }
 
-  app.on('second-instance', (_event, argv) => {
+  app.on('second-instance', (_event, argv, _workingDirectory, additionalData) => {
     // 缩到托盘后主窗已隐藏：二次启动统一走 showMainWindow 唤回并抢前台。
     if (mainWindow && !mainWindow.isDestroyed()) {
       showMainWindow();
       const folder = extractFolderFromArgv(argv);
       if (folder) {
-        log.info('app.startup', 'external folder received via second-instance', { folder });
-        sendExternalFolderToRenderer(folder);
+        // 来源优先取 additionalData（argv 会被 Chromium 追加/重排，additionalData
+        // 不会）；拿不到时退回 argv 里的 --cs-swept 兜底 —— 首实例可能是未升级的
+        // 老版本，但 swept 后代必然由本程序 relaunch 追加该 flag。
+        const fromData = readExternalFolderSource(additionalData);
+        const source: ExternalFolderSource | null =
+          fromData ?? (isSweptArgv(argv) ? { bootId: 'unknown-swept', sweptDescendant: true } : null);
+        log.info('app.startup', 'external folder received via second-instance', {
+          folder,
+          source: source ? (source.sweptDescendant ? 'swept-descendant' : 'instance') : 'unknown',
+        });
+        sendExternalFolderToRenderer(folder, source);
       }
     }
   });
 
   void app.whenReady().then(() => {
     initLogger();
+    // 数据目录来源诊断行（解析发生在 ready 前，此处 logger 已就绪再输出）。
+    logDataDirResolution();
     // 主进程最后一道网：未捕获异常/未处理 rejection 全量落日志（不退出，
     // Electron 默认行为继续；崩溃类异常交给系统 crash reporter）。
     process.on('uncaughtException', (err) => log.error('app.error', 'uncaught exception', undefined, err));
@@ -665,7 +743,7 @@ function startApp(): void {
         const target = pendingExternalFolder;
         pendingExternalFolder = null;
         setTimeout(() => {
-          sendExternalFolderToRenderer(target);
+          sendExternalFolderToRenderer(target, SELF_COLD_LAUNCH_SOURCE);
         }, 120);
       }
     });

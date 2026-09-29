@@ -58,7 +58,9 @@ function toolSummary(m: Extract<UnifiedMessage, { kind: 'tool_call' }>): string 
   const name = m.toolName ?? m.toolKind ?? 'tool';
   const title = m.title ? ` · ${m.title}` : '';
   const status = m.status === 'completed' ? '' : ` [${m.status}]`;
-  const text = m.content?.text ? `\n\n${String(m.content.text).slice(0, 4000)}` : '';
+  // 工具正文**全文导出**（2026-09-23 去截断；旧口径 slice(0, 4000) 已删）——
+  // 「用户能把完整对话带走」是导出的设计目标，截断与目标直接冲突。
+  const text = m.content?.text ? `\n\n${String(m.content.text)}` : '';
   return `${TOOL_KIND_LABEL[m.toolKind] ?? 'Tool'}: ${name}${title}${status}${text}`;
 }
 
@@ -227,7 +229,8 @@ export function buildSessionPlainText(
         if (options?.includeTools === false) break;
         lines.push(`[Tool: ${m.toolName ?? m.toolKind ?? 'tool'}${m.title ? ` · ${m.title}` : ''}]`);
         if (m.content?.text) {
-          lines.push(String(m.content.text).slice(0, 1000));
+          // 全文（旧口径 slice(0, 1000) 已删，2026-09-23 去截断）。
+          lines.push(String(m.content.text));
         }
         lines.push('');
         break;

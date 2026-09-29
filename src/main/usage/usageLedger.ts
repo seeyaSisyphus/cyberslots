@@ -44,10 +44,12 @@ export interface UsageRow {
    *  **计费键**：读时经 `normalizeModelName` 归一（去 provider 前缀/剥变体后缀/
    *  解析 claude 别名）后查费率表 —— 展示请用 `display`，勿用本字段。 */
   model: string;
-  /** 忠实显示名（引擎上报的原样模型名：`wb:global:deepseek-v4.1-flash[1M]` 这类
-   *  带供应商分段与窗口标记的形态，与模型选择器所见一致）。**仅用于展示**：
+  /** 忠实显示名（引擎上报的原样模型名：`wb:global:deepseek-v4.1-flash` 这类
+   *  带供应商分段的形态，与模型选择器所见一致）。**仅用于展示**：
    *  按模型聚合行以它为桶键（用户裁决「用了哪个模型就显示哪个名字」），费率
    *  一律按 `model` 查。缺省 = 旧数据/台账未记，展示时回落 `model`。
+   *  **落账时原样冻结**（可含 `[1M]`/`[262k]` 变体后缀，那是引擎上报形态）——
+   *  展示侧读时经 `stripModelVariantSuffix` 剥掉（旧台账一并归一，幂等）。
    *  刻意不参与 `usageRowKey` 与内容指纹 —— 二者是身份/去重键，加展示字段会让
    *  同一行的历史副本认不出来（双计）。 */
   display?: string;

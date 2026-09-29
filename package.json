@@ -21,9 +21,9 @@
     "deploy:lan": "node scripts/deploy-lan.mjs",
     "deploy:all": "node scripts/deploy-all.mjs",
     "start": "electron-vite preview",
-    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false --incremental false",
-    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false --incremental false && node scripts/hooks-guard.mjs && node scripts/check-reuse.mjs && node scripts/ui-guard.mjs",
-    "typecheck:mobile": "tsc --noEmit -p mobile/tsconfig.json",
+    "typecheck:node": "tsc --noEmit -p tsconfig.node.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-node.tsbuildinfo",
+    "typecheck:web": "tsc --noEmit -p tsconfig.web.json --composite false --incremental --tsBuildInfoFile node_modules/.tsout/tc-web.tsbuildinfo && node scripts/hooks-guard.mjs && node scripts/check-reuse.mjs && node scripts/ui-guard.mjs",
+    "typecheck:mobile": "tsc --noEmit -p mobile/tsconfig.json --incremental --tsBuildInfoFile node_modules/.tsout/tc-mobile.tsbuildinfo",
     "typecheck": "npm run typecheck:node && npm run typecheck:web && npm run typecheck:mobile",
     "test": "vitest run",
     "scope:check": "node scripts/scope-guard.mjs",
@@ -72,6 +72,7 @@
     "web-push": "3.6.7",
     "ws": "8.21.1",
     "zod": "4.4.3",
+    "zstd-codec": "^0.1.5",
     "zustand": "5.0.2"
   },
   "devDependencies": {

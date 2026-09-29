@@ -17,6 +17,7 @@ import { app, shell } from 'electron';
 import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { cp, lstat, readdir, readlink, stat, statfs, symlink, unlink, writeFile } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, normalize, relative } from 'node:path';
+import { tmpdir } from 'node:os';
 
 import type { DataDirInspect, DataDirMigrateProgress, DataDirMigrateResult } from '@shared/ipc';
 import { dirSize } from '../fs/dirSize';
@@ -58,16 +59,55 @@ function readPointerFile(f: string): string | undefined {
   }
 }
 
-/** 读用户配置的数据目录：exe 旁指针优先；打包版且其缺失/非法/置空时穿透
- *  读默认目录里的兜底指引；再无 → undefined（用默认目录）。 */
-function readPointer(): string | undefined {
+/** 数据目录来源：exe 旁权威指针 / 默认目录兜底指引 / 默认目录本身。 */
+export type DataDirSource = 'beside' | 'fallback' | 'default';
+
+/** 兜底指引是否被指向了临时目录。隔离跑打包版（冒烟/探针）曾把临时 userData
+ *  经 syncFallbackPointer 写进全局兜底，此后「重建删掉 exe 旁指针 → 穿透读
+ *  兜底」就会把正式启动带到临时目录（表现为数据全空、路径莫名改变）。
+ *  兜底是跨 exe 位置的全局锚点，指向临时目录必非用户本意，故判为污染并忽略。 */
+function isTempDir(p: string): boolean {
+  const t = normalize(tmpdir()).toLowerCase();
+  const n = normalize(p).toLowerCase();
+  return n === t || n.startsWith(t + '\\') || n.startsWith(t + '/');
+}
+
+/** 显式隔离运行的目标目录（优先级最高，绕过全部指针）：
+ *  - CS_USER_DATA_DIR 环境变量（本程序自有开关，供自动化/冒烟使用）
+ *  - --user-data-dir 命令行开关（Chromium 原生语义）
+ *  两者语义一致 = 「本次运行别碰真实数据目录」。除目录让位外，还必须跳过
+ *  全局兜底锚点同步：兜底跨 exe 位置长期存活，被隔离目录占位后，后续
+ *  「重建删掉 exe 旁指针 → 穿透读兜底」会把正式启动带到隔离目录
+ *  （2026-09-24 实测事故即此形态）。 */
+function isolationOverride(): { dir: string; source: 'env' | 'cli' } | undefined {
+  const env = (process.env.CS_USER_DATA_DIR ?? '').trim();
+  if (env && isAbsolute(env)) return { dir: normalize(env), source: 'env' };
+  try {
+    const cli = (app.commandLine.getSwitchValue('user-data-dir') ?? '').trim();
+    if (cli && isAbsolute(cli)) return { dir: normalize(cli), source: 'cli' };
+  } catch {
+    /* app.commandLine 不可用时按未指定处理 */
+  }
+  return undefined;
+}
+
+/** 读用户配置的数据目录及其来源：exe 旁指针优先；打包版且其缺失/非法/置空时
+ *  穿透读默认目录里的兜底指引；再无 → 默认目录。 */
+export function readPointerWithSource(): { dir?: string; source: DataDirSource } {
   const beside = readPointerFile(pointerFile());
-  if (beside !== undefined) return beside;
+  if (beside !== undefined) return { dir: beside, source: 'beside' };
   // exe 旁文件不存在才查兜底；存在但值为空串 = 用户显式置空（非缺失），
   // 视为「无指针」但不穿透兜底（防止老迁移残留的兜底劫持显式默认配置）。
-  if (existsSync(pointerFile())) return undefined;
-  if (!app.isPackaged) return undefined;
-  return readPointerFile(fallbackPointerFile());
+  if (existsSync(pointerFile())) return { source: 'default' };
+  if (!app.isPackaged) return { source: 'default' };
+  const fb = readPointerFile(fallbackPointerFile());
+  if (fb === undefined) return { source: 'default' };
+  return { dir: fb, source: 'fallback' };
+}
+
+/** 读用户配置的数据目录（无 → undefined = 用默认目录）。 */
+function readPointer(): string | undefined {
+  return readPointerWithSource().dir;
 }
 
 /** 尽力而为写/清兜底指引（失败只留痕）。value '' = 删除文件。 */
@@ -76,6 +116,15 @@ function writeFallbackPointer(value: string): void {
   const f = fallbackPointerFile();
   try {
     if (value) {
+      // 全局兜底锚点不接受临时目录：兜底跨 exe 位置存活，是「换文件夹后找回
+      // 数据目录」的长期锚点，临时目录天然不可长期持有。一旦被隔离运行
+      // （冒烟/探针/测试驱动 setDataDir）写入临时路径，后续「重建删掉 exe 旁
+      // 指针 → 穿透读兜底」就会把正式启动带到临时空目录——2026-09-24 实测
+      // 事故形态。此处统一拦在唯一写入点，setDataDir 与自动同步一并覆盖。
+      if (isTempDir(value)) {
+        log.warn('app.startup', 'temp dir refused as fallback anchor', { dir: value, file: f });
+        return;
+      }
       mkdirSync(dirname(f), { recursive: true });
       writeJsonAtomicSync(f, { dataDir: value });
     } else if (existsSync(f)) {
@@ -103,7 +152,8 @@ function syncFallbackPointer(): void {
  */
 export function resolveUserDataDir(): string {
   const fallback = defaultDataDir();
-  const override = readPointer();
+  const forced = isolationOverride();
+  const { dir: override, source } = forced ?? readPointerWithSource();
 
   const target = override ?? fallback;
   try {
@@ -118,8 +168,39 @@ export function resolveUserDataDir(): string {
       log.error('app.startup', 'default data dir unavailable', { fallback }, err2);
     }
   }
-  syncFallbackPointer();
+  // 本函数跑在 app ready 之前，此刻 logger 尚未就绪（写路径不可用），
+  // 故只记账，由 initLogger() 之后的 logDataDirResolution() 统一输出。
+  resolution = {
+    dir: app.getPath('userData'),
+    source,
+    beside: app.isPackaged ? pointerFile() : '',
+    fallbackFile: app.isPackaged ? fallbackPointerFile() : '',
+    fallbackDir: app.isPackaged ? (readPointerFile(fallbackPointerFile()) ?? '') : '',
+    isolationOverride: forced?.dir ?? '',
+  };
+  // 隔离运行不碰全局兜底指引（另有临时目录闸门兜底非常规路径）。
+  if (!forced) syncFallbackPointer();
   return app.getPath('userData');
+}
+
+/** 本次启动的数据目录解析结果（resolveUserDataDir 记账，供 ready 后输出）。 */
+let resolution:
+  | {
+      dir: string;
+      source: DataDirSource | 'env' | 'cli';
+      beside: string;
+      fallbackFile: string;
+      fallbackDir: string;
+      isolationOverride: string;
+    }
+  | undefined;
+
+/** 输出数据目录来源诊断行（须在 initLogger() 之后调用一次）。
+ *  三个来源谁赢了、兜底指引当前指向哪，一行可见——「重建后跑到别处」
+ *  类问题无需再靠翻文件系统猜。 */
+export function logDataDirResolution(): void {
+  if (!resolution) return;
+  log.info('app.startup', 'data dir resolved', { ...resolution });
 }
 
 export interface DataDirResult {

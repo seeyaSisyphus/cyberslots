@@ -44,6 +44,7 @@ import {
   type RemoteSessionWorkspaceUpdateResult,
   type RemoteWorkspaceCreateResult,
   type RemoteWorkspaceEntry,
+  type RemoteMessageBody,
   type SafeSessionMeta,
   type SidechatOpenResult,
   type SessionDigest,
@@ -86,12 +87,12 @@ import type { SessionManager } from '../engine/SessionManager';
 import { sharesWorktree, WorktreeError, worktreeService } from '../worktree/WorktreeService';
 import { buildCommitPrompt, buildConflictResolutionPrompt } from '@shared/worktreeMergePrompt';
 import type { RaceManager } from '../race/RaceManager';
-import { isRaceActive, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
+import { isRaceActive, raceOutcome, RACER_ROLES, RACE_ROLES, type RaceAdoptStrategy, type RaceCreateRequest, type RacePreJudgeMode, type RaceRole, type RaceRoleConfig, type RacerRole } from '@shared/race';
 import type { CronService } from '../cron/CronService';
 import { normalizeCronHandover } from '../cron/cronHandover';
 import { actCronRail, attachCronRail } from '../cron/rail';
 import type { NotificationCenter } from '../notify/NotificationCenter';
-import { log } from '../log/logger';
+import { log, writeMobileLogs, type LogData, type RendererLogEntry } from '../log/logger';
 import { setMainLang } from '../i18n';
 import { UntrustedWorkspaceError, trustService } from '../trust/trustService';
 import { DeviceRegistry, RemoteError } from './deviceRegistry';
@@ -99,11 +100,11 @@ import type { ApprovalTracker } from './approvalTracker';
 import type { RemoteService } from './remoteService';
 import type { WebPushService } from './webPushService';
 import { isAllowedImageMime, saveRemoteAttachments, type RemoteAttachmentInput } from './attachmentStore';
-import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, readFilePreview, writeFileChecked } from '../fs/fsService';
+import { assertInside, gitBaseContent, gitStatusWithIgnored, listTree, pathExists, readFilePreview, writeFileChecked } from '../fs/fsService';
 import { inlineImageDataUrl, inlineImageMime } from '../engine/attachments';
 import { listDirs, listRoots } from './fsBrowse';
 import { DIFF_REMOTE_MAX_CHARS, FS_EDIT_MAX_BYTES, FS_TREE_MAX_ENTRIES, GIT_STATUS_MAX_ENTRIES, IMAGE_INLINE_MAX_BYTES, remoteFsError, resolveSessionFs, sessionRootsOf } from './remoteFs';
-import { toPublicSettings, toRemoteCronTask, toRemoteMessages, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
+import { toPublicSettings, toRemoteCronTask, toRemoteMessageBody, toRemoteMessages, toRemoteWorkspaceEntry, toSafeMeta, toSessionDigest, toSessionSummary } from './settingsProjection';
 import { toRemoteRaceGroup, buildRaceContextSeed } from './raceProjection';
 import { generateTitle } from '../titleGen';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -116,7 +117,15 @@ import { GEMINI_TRANSCRIBE_LIVE_MODEL, resolveVertexCredentialsPatch, type STTPr
 import type { TerminalService } from '../terminal/TerminalService';
 import { SCREENCAST_ERR } from './inputUnlock';
 import type { ScreencastHub } from './screencastHub';
+import { withTimeout } from '../util/async';
 const SCOPE = 'remote.rpc';
+
+/** device.logs 单帧上限（有界：手机端已自限，这里是信任边界上的兜底）。
+ *  注意三处循环都是**先过滤坏帧再计数** —— 先按下标截断会让坏帧占掉配额、
+ *  把后面的好帧挤掉。 */
+const MAX_DEVICE_LOG_ENTRIES = 100;
+const MAX_DEVICE_BOOT_ENTRIES = 8;
+const MAX_DEVICE_NAV_ENTRIES = 8;
 
 /** 远程终端 PTY key 前缀：与桌面 tab 的 uuid 隔离；同会话幂等复用同一 PTY。 */
 export const REMOTE_TERMINAL_PREFIX = 'remote:';
@@ -148,6 +157,22 @@ export interface RpcCtx {
   connId: string;
   deviceId: string;
   deviceName?: string;
+  /** 慢调用成因诊断（可选出参）：需要归因的 handler 把阶段耗时/规模写进来，
+   *  慢调用时由 RemoteService 打进 `rpc slow` 日志。缺省 undefined —— 不写不收费，
+   *  不影响其它 handler。写入约定：只放**低基数**数字/短字符串（便于聚合），
+   *  不要塞路径列表或 payload。 */
+  diag?: Record<string, unknown>;
+}
+
+/** 目录条目 → 模型展示名表（`slug → displayName`）。与 slug 逐字相同的展示名
+ *  不投影：手机端的回落本就是原始 slug，多传一份纯冗余（omp 目录里两者相同的
+ *  条目实测占比极高）。唯一真源在引擎目录，这里只做形状归一。 */
+function modelLabelsFrom(entries: ReadonlyArray<{ slug: string; displayName?: string }>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const e of entries) {
+    if (e.displayName && e.displayName !== e.slug) out[e.slug] = e.displayName;
+  }
+  return out;
 }
 
 /** 会话守卫：存在且满足可见性策略（非 archived/sidechat/race）；隐藏会话按不存在处理。 */
@@ -201,29 +226,64 @@ function str(v: unknown, name: string, max = 4096): string {
   return v;
 }
 
+/** 发送类文本（session.send / goalSet / enqueue / steerQueued）的长度闸。
+ *
+ *  **口径：不设产品级字数上限**（2026-09-28 用户裁定「手机端长文输入不限制」）——
+ *  旧的 `200_000` 是一道凭空拍出来的业务闸，超限抛 `text too long`，而手机端
+ *  `doSend` 的 catch 只认 attachment 关键字，用户看到的是笼统的「发送失败，请重试」，
+ *  正文被整条拒收且无从得知原因。
+ *
+ *  这里保留的**不是产品限制，而是传输层护栏**：host ⇄ relay 的单帧上限是解压后
+ *  32MiB（`relayLeg.maxPayload` ⇄ `relay.js` 的 `MAX_PAYLOAD`，两处同口径且由
+ *  `relayPayloadLimit.test.ts` 守着）。文本一旦让整帧越过该硬闸，ws 会直接以 1009
+ *  断开连接 —— 那是比「干净的 -32602」恶劣得多的失败形态（用户看到掉线而非报错）。
+ *
+ *  **取值口径**：本值计的是 JS `length`（UTF-16 码元），而帧上限计的是**字节** ——
+ *  全中文按 3 字节/码元算，8M 字符 ≈ 24MiB（非 8MB），加上附件 ≤5MB 仍在 32MiB 内
+ *  且留有余量。任何人工输入都远低于此，撞上它只可能是异常客户端 —— 此时给一条
+ *  明确的 RPC 错误才是正确处置。（病态情形如大量控制字符被 JSON 转义成 `\uXXXX`
+ *  可达 6 字节/码元并越过硬闸，但那同样只来自异常客户端，1009 断连可接受。） */
+export const MAX_SEND_TEXT_CHARS = 8 * 1024 * 1024;
+
+/** `race.create` 的 prompt 上限（**有意保留，非遗漏**）：赛马 prompt 会扇出到最多
+ *  6 个角色会话（racerA/B/C + judge/builder/auditor），8M × 6 的引擎上下文与落盘
+ *  放大不可接受；且赛马发令面板不属用户所说的「长文输入」场景。 */
+const RACE_PROMPT_MAX_CHARS = 50_000;
+
 /** 可选字符串参数（信任边界口径）：非字符串/超长/空串一律当没传，不抛错。 */
 function optStr(v: unknown, max = 256): string | undefined {
   return typeof v === 'string' && v && v.length <= max ? v : undefined;
 }
 
 /** 切引擎交接口径的入参消毒（信任边界：非法形状忽略为 undefined = 缺省全量档，
- *  绝不因脏入参抛错；turns 取整并夹到 ≥1）。 */
+ *  绝不因脏入参抛错；`turns` 参数已随 recent 档一并删除，来什么都不看）。 */
 function parseHandover(v: unknown): EngineSwitchHandover | undefined {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return undefined;
   const o = v as Record<string, unknown>;
   if (o.mode === 'full') return { mode: 'full' };
-  if (o.mode === 'recent' && typeof o.turns === 'number' && Number.isFinite(o.turns)) {
-    return { mode: 'recent', turns: Math.max(1, Math.floor(o.turns)) };
-  }
+  // keep-prose 无参数：取舍由主进程按预检窗内算（同一个 serializeHistoryFitted），
+  // 手机端只管选档 —— 让入参带切点等于把「框里说的」和「真正带的」劈成两个数。
+  if (o.mode === 'keep-prose') return { mode: 'keep-prose' };
+  // **旧客户端的 `{mode:'recent'}`**（该档已于 2026-09-27 删除）：回落 **keep-prose**
+  // 而非 undefined —— 两者都是有损档，而 keep-prose 的信息保留**严格优于** recent
+  //（正文全留、只裁早期工具输出），故旧手机端切超窗会话不会硬性失败，且拿到的比原来多。
+  // 形状残缺（`{mode:'recent'}` 不带 turns / turns 非数）**同样**回落 keep-prose：
+  // mode 一栏已是「我要的不是全量档」的明确意图，回落到 full 反而会在 over 档被闸门
+  // 拒掉整次切换（旧客户端切不了引擎），而 keep-prose 既满足该意图又比它要的更多。
+  // **其余未知形状仍回落 undefined**（= 缺省全量档）：脏入参不得从「静默无损」变成
+  //「静默有损」（见方案 §7 主要-3）。
+  if (o.mode === 'recent') return { mode: 'keep-prose' };
   return undefined;
 }
 
 /** cron 任务自动换引擎的交接口径（CronTask.handover，与上面切引擎的
- *  EngineSwitchHandover **值域不同**：这里是 'auto' | 'full-or-fail' | { recent }）。
+ *  EngineSwitchHandover **值域不同**：这里是 'auto' | 'full-or-fail'；历史 `{recent:N}`
+ *  已删除，归一为 auto）。
  *  归一化实现收在 `cron/cronHandover.normalizeCronHandover` —— 桌面 IPC 直通路径
- *  也要夹同一份边界，两处各写一份必然漂移；此处只做转发。 */
+ *  也要夹同一份边界，两处各写一份必然漂移；此处只做转发（取 `.value`，信任边界
+ *  不关心 legacy 留痕 —— 那条日志由落库侧 CronService 统一打）。 */
 function parseCronHandover(v: unknown): CronTask['handover'] {
-  return normalizeCronHandover(v);
+  return normalizeCronHandover(v).value;
 }
 
 /** 终端行列参数：合法（有限整数 1..500）则返回，非法/缺省返回 undefined 由调用方兜底。 */
@@ -499,6 +559,20 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
 const CODEX_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
+/** 模型展示名取自**引擎目录**的引擎（`models.labels` 投影的来源）。
+ *  Record 形状而非数组：新引擎接入时必须显式表态「展示名从哪来」，漏填编译不过。
+ *  kimi 不在列 —— 它的模型列表来自 providers 快照，alias 即展示名；
+ *  claude 也不在列 —— 它走别名映射（同步读 env，不经目录水合）。 */
+const CATALOG_LABEL_ENGINES: Record<EngineId, boolean> = {
+  kimi: false,
+  codex: true,
+  opencode: true,
+  omp: true,
+  antigravity: false,
+  claude: false,
+  dsh: true,
+};
+
 interface SendInFlightEntry {
   promise: Promise<{ accepted: true; messageId: string }>;
 }
@@ -521,10 +595,48 @@ let enginesLoading: Promise<EngineConfigsSnapshot> | null = null;
 /** 手机端引擎目录整包缓存（engine.settingsCatalog）。目录探测要 spawn omp CLI +
  *  走 opencode serve / dsh server 代理，单次实测 4–46s；设置页每次进入「引擎」分类
  *  都会拉一次，缓存后重复调用（切引擎 chip、重进设置页）秒回。
- *  新鲜窗口内直接命中，过期重探；force=true 绕过（显式刷新入口）。 */
+ *  新鲜窗口内直接命中，过期重探；force=true 绕过（显式刷新入口）。
+ *  refresh=true 只绕本缓存（不向各段传播 force）—— 手机端「重试」按钮用。 */
 const ENGINE_CATALOG_FRESH_MS = 60_000;
 let engineCatalogCache: { at: number; data: RemoteEngineSettingsCatalog } | null = null;
 let engineCatalogLoading: Promise<RemoteEngineSettingsCatalog> | null = null;
+
+/** 单引擎目录段的**硬预算** —— 聚合目录是「快照式」的：当下拿得到什么就给什么，
+ *  绝不为了等一个慢段/挂段把整包扣住。
+ *
+ *  为什么必须有这层（线上实证，本机主进程日志全量聚合）：
+ *  - dsh 段 `DshCatalogService.get()` 首行 `await host.ensure()`，就绪上限 75s、
+ *    失败要等子进程 exit 才 reject（健康冷启动 p50 23.8s / max 39.7s；失败
+ *    spawn→exit p50 12.9s / max 80.4s）。整包曾因此被扣到 57.6s / 64.4s / 75.5s。
+ *  - opencode 段 `getCatalog()` 同样 `await ensure()`，其就绪上限 30s
+ *    （健康 spawn→ready p50 2.4s / max 15.5s）。
+ *  - 而 `engine.settingsCatalog` 的 54 次调用里 p50 = 1ms（缓存命中）：这个 RPC
+ *    正常态是**瞬时**的，被单段拖到分钟级完全不可接受。
+ *
+ * 取值依据：
+ *  - DSH 5s：只覆盖「dsh 服务已在跑（ensure 立即返回）时的本地目录 RPC」——
+ *    实测暖路径（ready → 目录拉取）n=16 全部 ≤0.1s，5s 有 50 倍余量。冷启动
+ *    （p50 23.8s）一律不等，改由其就绪后的**自愈作废**兜（见 engineSettingsCatalog）。
+ *    调大这个常量只会让每次调用都多等，不会提高 dsh 段的命中率 —— 除非实测
+ *    暖路径 p90 逼近 5s（届时按日志里的 'model catalog fetched' 分位回调）。
+ *  - OPENCODE 15s：其自身 HTTP 拉取超时是 12s（OpencodeServerHost.getCatalog），
+ *    15s 覆盖正常路径，同时把「挂住不退出」从 30s 收到 15s。
+ *  - omp 不加包装：fetchOmpCatalog 内部已有 15s 硬超时且**恒 resolve**
+ *    （超时也返回 {models:[], error}），已是硬上界；再包一层是冗余。 */
+export const DSH_CATALOG_BUDGET_MS = 5_000;
+export const OPENCODE_CATALOG_BUDGET_MS = 15_000;
+
+/** 三段引擎目录的公共形状（三个数据源都把失败编码为 resolve 的 `error` 字段，
+ *  成功则给 `models`）。只取自愈判据用得到的两个字段，避免为此 import 三套目录类型。 */
+type SegmentCatalog = { models: ReadonlyArray<unknown>; error?: string };
+
+/** 段级结算：超预算/失败/段缺失一律收敛为 null（= 本次没有该段），绝不向上抛。
+ *  被放弃的原 promise 仍会在后台跑完并落各自的进程级缓存（三段都写在**内层**
+ *  promise 上），这正是「自愈作废」的前提。 */
+function settleSegment<T>(p: Promise<T>, budgetMs: number, label: string): Promise<T | null> {
+  const settled = budgetMs > 0 ? withTimeout(p, budgetMs, `${label} 目录探测超预算`) : p;
+  return settled.catch(() => null);
+}
 
 /** 未选具体模型时的引擎级兜底思考档位 —— 与桌面 race/modelCatalogs.effortOptions
  *  同口径：codex/omp/claude 有引擎级兜底；kimi/opencode/dsh 必须由所选模型的声明
@@ -618,31 +730,97 @@ export class RpcHandler {
 
   /** engine.settingsCatalog — 手机端引擎设置页的模型/思考深度目录。
    *  整包缓存 + 单飞：目录探测是秒级～数十秒的重操作，重复调用（切引擎 chip、
-   *  重进设置页）必须秒回；force=true 才重探。 */
-  async engineSettingsCatalog(force: boolean): Promise<RemoteEngineSettingsCatalog> {
-    if (!force && engineCatalogCache && Date.now() - engineCatalogCache.at < ENGINE_CATALOG_FRESH_MS) {
+   *  重进设置页）必须秒回；force=true 才重探。
+   *  refresh=true 只绕**本聚合缓存**（不向各段传播 force）—— 手机端「重试」按钮用：
+   *  段级失败（如 dsh 启动失败）时若仍走缓存，60s 内重试永远得到同一份缺段目录。
+   *  刻意不传播 force：opencode 段的 force 语义是「杀掉 serve 进程再拉」，一个
+   *  重试按钮不该顺手结束在途回合。 */
+  async engineSettingsCatalog(force: boolean, ctx?: RpcCtx, refresh = false): Promise<RemoteEngineSettingsCatalog> {
+    if (!force && !refresh && engineCatalogCache && Date.now() - engineCatalogCache.at < ENGINE_CATALOG_FRESH_MS) {
+      if (ctx) ctx.diag = { cache: 'hit', ageMs: Date.now() - engineCatalogCache.at };
       return engineCatalogCache.data;
     }
-    if (!force && engineCatalogLoading) return engineCatalogLoading;
-    const load = this.buildEngineSettingsCatalog(force).then((data) => {
+    if (!force && engineCatalogLoading) {
+      // 与另一次加载合流：耗时含「等前一次」的时间，必须标明，否则会误判成本次加载慢。
+      if (ctx) ctx.diag = { cache: 'coalesced' };
+      return engineCatalogLoading;
+    }
+    const t0 = Date.now();
+    const load = this.buildEngineSettingsCatalog(force).then(({ data, pending }) => {
       engineCatalogCache = { at: Date.now(), data };
+      // ── 自愈：被预算放弃的段在后台跑完后，若它**确实拿到了可用目录**，就作废
+      //    本聚合缓存，让下一次调用即刻补上该段（不必等 60s 新鲜窗口过期）。
+      //    判据必须看**落地值**而不是「有没有 resolve」：dsh/opencode/omp 三个数据源
+      //    都把失败编码为 resolve 的 `{models:[], error}`（不是 reject），若按
+      //    resolve 就作废，则 dsh 持续慢失败（其 dshRpc 超时 12s > 5s 预算）时
+      //    缓存会被反复作废、每次调用都重付预算 —— 比不加这层更糟。
+      //    身份守卫：只作废「仍是本次那一份」的缓存，防 force 并发覆写后误清新值。
+      for (const p of pending) {
+        void p.then(
+          (seg) => {
+            // 只看「拿到目录」这一个信号：错误值（error 非空）与 reject 一视同仁忽略。
+            const usable = !!seg && !seg.error && seg.models.length > 0;
+            if (usable && engineCatalogCache?.data === data) engineCatalogCache = null;
+          },
+          () => undefined,
+        );
+      }
       return data;
     });
     let tracked: Promise<RemoteEngineSettingsCatalog>;
     tracked = load.finally(() => {
       if (engineCatalogLoading === tracked) engineCatalogLoading = null;
+      // 成因：冷加载还是 force 重探、实际构建耗时（含各引擎目录 spawn）。
+      // 线上 15.1s 那次就是这条 —— 只有数字没有成因，无法判断该不该加缓存。
+      if (ctx) ctx.diag = { cache: 'miss', force, refresh, buildMs: Date.now() - t0 };
     });
     engineCatalogLoading = tracked;
     return tracked;
   }
 
-  private async buildEngineSettingsCatalog(force: boolean): Promise<RemoteEngineSettingsCatalog> {
+  /** 构建聚合目录。返回 `{ data, pending }`：`pending` = 被预算放弃的段原 promise，
+   *  调用方据此注册「段就绪即作废聚合缓存」的自愈回调。
+   *
+   *  各段独立预算（见 DSH/OPENCODE_CATALOG_BUDGET_MS）：任一段慢/挂只让自己缺席，
+   *  绝不拖住整包。**载荷契约**：段不可得（超预算/失败/段缺失）→ **不下发该键**，
+   *  手机端据此区分「确实没有该引擎的目录」与「这次没拿到」（类型本就是 Partial，
+   *  无需改线协议）；真实空目录（无 error、models 为空）照常下发，如实表达「确实没有」。 */
+  private async buildEngineSettingsCatalog(
+    force: boolean,
+  ): Promise<{ data: RemoteEngineSettingsCatalog; pending: Promise<SegmentCatalog | null>[] }> {
     const snap = await loadEngineSnap(force, this.deps.settings);
-    const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([
-      this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force) : Promise.resolve(null),
-      fetchOmpCatalogCached(force).catch(() => null),
-      this.deps.dshCatalog ? this.deps.dshCatalog.get(force).catch(() => null) : Promise.resolve(null),
-    ]);
+    // 三段各自结算：opencode 段此前**没有** .catch，而其 getCatalog 首行 `await
+    // ensure()` 在 serve 启动失败/超时（30s）时会 reject → Promise.all 整体 reject
+    // → 整个聚合 RPC 报错、目录恒空。这是与 dsh 挂起并列的第二条根因，补 catch 修掉。
+    //
+    // 自愈回调必须挂在**原始段 promise**（不是 settle 包装后的那个）上：包装后的
+    // promise 在预算到点时就已 settle 为 null，之后再 .then 只会立刻拿到 null，
+    // 自愈永不触发。原始 promise 才携带「段最终到底拿到了什么」。
+    const ocRaw = this.deps.opencodeHost ? this.deps.opencodeHost.getCatalog(force) : null;
+    const ompRaw = fetchOmpCatalogCached(force);
+    const dshRaw = this.deps.dshCatalog ? this.deps.dshCatalog.get(force) : null;
+    const ocP = ocRaw ? settleSegment(ocRaw, OPENCODE_CATALOG_BUDGET_MS, 'opencode') : Promise.resolve(null);
+    const ompP = settleSegment(ompRaw, 0, 'omp');
+    const dshP = dshRaw ? settleSegment(dshRaw, DSH_CATALOG_BUDGET_MS, 'dsh') : Promise.resolve(null);
+    const [ocCatalog, ompCatalog, dshCatalog] = await Promise.all([ocP, ompP, dshP]);
+    // 被放弃的段：结果非 null 说明它是**自己**落地的（含失败值），无需自愈回调；
+    // null = 本次没拿到，等它的原 promise 落地后作废缓存。
+    const pending: Promise<SegmentCatalog | null>[] = [];
+    if (ocCatalog === null && ocRaw) pending.push(ocRaw);
+    if (dshCatalog === null && dshRaw) pending.push(dshRaw);
+    // 段可用判据（三个数据源都把失败编码为 resolve 的 {models:[], error}，不是 reject）：
+    //  - null（超预算/未注入该 host）→ 不可用；
+    //  - 带 error 但有 presets → **可用但 models 空**：dsh 的 preset 清单是搭本目录的
+    //    车下发的（见下方 presets 分支），整键省略会让手机新建页的模式选择器
+    //    从「Standard/Minimal 兜底」变成「无清单」；preset 与模型目录本就各自降级。
+    //  - 带 error 且无 presets → 不可用（不下发该键）。
+    //  - 真实空目录（无 error、models 为空）→ 可用，如实表达「确实没有」。
+    const segUsable = (engine: EngineId): boolean => {
+      if (engine === 'opencode') return !!ocCatalog && !ocCatalog.error;
+      if (engine === 'omp') return !!ompCatalog && !ompCatalog.error;
+      if (engine === 'dsh') return !!dshCatalog && (!dshCatalog.error || (dshCatalog.presets?.length ?? 0) > 0);
+      return true;
+    };
       const settings = this.deps.settings.get();
       const hidden = new Set(settings.opencodeHiddenModels ?? []);
       const ompHidden = new Set(settings.ompHiddenModels ?? []);
@@ -652,6 +830,10 @@ export class RpcHandler {
     const modelOption = (value: string, label: string, efforts: string[]): RemoteEngineModelOption => ({ value, label, efforts });
 
     for (const engine of REMOTE_ENGINE_IDS) {
+      // 载荷契约：段不可得 → 不下发该键（手机端据此区分「确实没有该引擎目录」与
+      // 「这次没拿到」，后者走「目录刷新失败 + 重试」而不是撒谎成「该模型不支持
+      // 自定义思考深度」）。codex/kimi/antigravity/claude 来自快照，恒可用。
+      if (!segUsable(engine)) continue;
       let models: RemoteEngineModelOption[] = [];
       if (engine === 'codex') {
         models = (snap.codex.catalogModels ?? []).map((m) => modelOption(m.slug, m.displayName ?? m.slug, m.efforts?.length ? m.efforts : ['low', 'medium', 'high', 'xhigh']));
@@ -691,7 +873,9 @@ export class RpcHandler {
         if (labels?.custom) base.push({ value: 'custom', label: `Custom（${labels.custom}）` });
         models = base.map((m) => modelOption(m.value, m.label, ['low', 'medium', 'high', 'xhigh', 'max']));
       } else if (engine === 'dsh') {
-        models = (dshCatalog?.models ?? [])
+        // segUsable 已放行「带 error 但有 presets」的情形 → models 恒取空表，
+        // presets 仍在下发（见下方分支）。加 error 守卫是防目录解析出半截数据。
+        models = (dshCatalog && !dshCatalog.error ? dshCatalog.models : [])
           .map((m) => modelOption(m.slug, `${m.provider} / ${m.displayName ?? m.model}`, m.efforts ?? []));
       }
       out[engine] = {
@@ -700,9 +884,17 @@ export class RpcHandler {
         // claude 别名槽位 → 展示名：手机端内置代理文案「固定 opus 槽位 → {actual}」
         // 必须与桌面同源（同一个 readClaudeAliasModelMap），否则两端显示不同模型名。
         ...(engine === 'claude' && snap.claude.modelLabels ? { modelLabels: snap.claude.modelLabels } : {}),
+        // dsh agent preset 清单：搭本目录的车下发（同一份 dshCatalog 已在上面拉过，
+        // 不新增 RPC/往返）。手机端设置页「默认模式」与新建页模式选择据此渲染。
+        ...(engine === 'dsh' && dshCatalog
+          ? {
+              presets: dshCatalog.presets.map((p) => ({ id: p.id, ...(p.label ? { label: p.label } : {}), ...(p.isDefault ? { isDefault: true as const } : {}) })),
+              ...(dshCatalog.presetsDegraded ? { presetsDegraded: dshCatalog.presetsDegraded } : {}),
+            }
+          : {}),
       };
     }
-    return out;
+    return { data: out, pending };
   }
 
 
@@ -719,6 +911,8 @@ export class RpcHandler {
         return this.raceGet(params);
       case 'race.messages':
         return this.raceMessages(params);
+      case 'race.messageBody':
+        return this.raceMessageBody(params);
       case 'race.stop':
         return this.raceStop(params);
       case 'race.resume':
@@ -761,6 +955,8 @@ export class RpcHandler {
         return this.sessionGetMeta(params);
       case 'session.getMessages':
         return this.sessionGetMessages(params);
+      case 'session.messageBody':
+        return this.sessionMessageBody(params);
         case 'session.getMessagesTail':
           return this.sessionGetMessagesTail(params);
       case 'session.exportData':
@@ -784,11 +980,14 @@ export class RpcHandler {
       case 'engine.listAvailable':
         return this.engineList(params.force === true);
         case 'engine.settingsCatalog':
-          return this.engineSettingsCatalog(params.force === true);
+          // refresh=true 只绕聚合缓存（手机端「重试」按钮）；force 仍走全量重探。
+          return this.engineSettingsCatalog(params.force === true, ctx, params.refresh === true);
       case 'project.list':
         return this.projectList();
       case 'workspace.list':
         return this.workspaceList();
+      case 'workspace.rename':
+        return this.workspaceRename(params);
       case 'worktree.inspect':
         return this.worktreeInspectRpc(params);
       case 'worktree.mergePrecheck':
@@ -802,7 +1001,7 @@ export class RpcHandler {
       case 'worktree.mergeDispatch':
         return this.worktreeMergeDispatchRpc(params, ctx);
       case 'worktree.pendingSummary':
-        return this.worktreePendingSummaryRpc();
+        return this.worktreePendingSummaryRpc(ctx);
       case 'worktree.quickCommit':
         return this.worktreeQuickCommitRpc(params);
       case 'workspace.create':
@@ -813,6 +1012,8 @@ export class RpcHandler {
         return this.fsTree(params);
       case 'fs.read':
         return this.fsRead(params);
+      case 'fs.exists':
+        return this.fsExists(params);
       case 'fs.write':
         return this.fsWrite(params);
       case 'fs.gitStatus':
@@ -820,7 +1021,7 @@ export class RpcHandler {
       case 'fs.gitBase':
         return this.fsGitBase(params);
       case 'session.changesList':
-        return this.sessionChangesList(params);
+        return this.sessionChangesList(params, ctx);
       case 'session.changesDiff':
         return this.sessionChangesDiff(params);
       case 'session.undoPreview':
@@ -883,6 +1084,17 @@ export class RpcHandler {
         this.deps.registry.touchLastSeen(ctx.deviceId);
         return { version: app.getVersion(), uptime: Math.round(process.uptime()), hostname: hostname(), now: Date.now() };
       }
+      /** 手机侧观测上报（RTT 分布 / ping 超时 / 断开原因）。
+       *  手机才知道自己的 RTT 曲线与断开原因，桌面只能看到连接消失 —— 这条把两端
+       *  的观测并到同一个日志文件，让「局域网延迟高/不稳」的归因不再靠反推。
+       *  只落日志、不回存、不参与任何业务判定；字段经形状校验后按原样记录。 */
+      case 'device.report':
+        return this.deviceReport(params, ctx);
+      /** 手机端日志回传（运行期 warn/error + 上次异常启动的面包屑）。
+       *  与 device.report 同契约：只落日志、不回存、不参与业务判定。
+       *  旧桌面不认此方法 → 手机端收到 -32601 后静默降级（不重试、不打扰用户）。 */
+      case 'device.logs':
+        return this.deviceLogs(params, ctx);
       case 'device.createTransfer':
         return this.deps.service.transfer.issue(ctx.deviceId, ctx.deviceName);
       // ---------------------------------------------------------- 动作
@@ -907,7 +1119,7 @@ export class RpcHandler {
       case 'session.compact':
         return this.sessionCompact(params);
       case 'session.warmUp':
-        return this.sessionWarmUp(params);
+        return this.sessionWarmUp(params, ctx);
       case 'session.markRead':
         return this.sessionMarkRead(params);
       case 'session.setArchived':
@@ -1028,7 +1240,7 @@ export class RpcHandler {
     const race = this.deps.race;
     if (!race) throw new RemoteError(-32603, 'race_unavailable');
     const meta = requireRemoteSession(this.deps.sessions, params.parentSessionId);
-    const prompt = str(params.prompt, 'prompt', 50_000).trim();
+    const prompt = str(params.prompt, 'prompt', RACE_PROMPT_MAX_CHARS).trim();
     if (!prompt) throw new RemoteError(-32602, 'invalid_params: prompt');
 
     const defaults = this.raceDefaults();
@@ -1039,7 +1251,11 @@ export class RpcHandler {
       const engine = typeof obj.engine === 'string' && obj.engine.trim() ? (obj.engine as EngineId) : fallback?.engine ?? 'codex';
       const modelId = typeof obj.modelId === 'string' ? obj.modelId.trim().slice(0, 200) : fallback?.modelId ?? '';
       const effort = typeof obj.effort === 'string' && obj.effort.trim() ? obj.effort.trim().slice(0, 64) : fallback?.effort;
-      return { engine, modelId, effort };
+      // dsh agent preset：手机端 builder 行的模式选择走这里进 cfg（漏了则手机端
+      // 的 preset 控件是纯摆设 —— 选了 minimal 静默跑 standard，且无任何报错）。
+      const agentPreset =
+        typeof obj.agentPreset === 'string' && obj.agentPreset.trim() ? obj.agentPreset.trim().slice(0, 64) : fallback?.agentPreset;
+      return { engine, modelId, effort, ...(agentPreset ? { agentPreset } : {}) };
     };
     const includeC =
       params.racerC === true ||
@@ -1230,10 +1446,15 @@ export class RpcHandler {
     return { kind, text };
   }
 
-  /** race.overrideAudit — 审计未通过时人工放行交付（编排器叫停审计/修复回合后按已交付收官）。 */
+  /** race.overrideAudit — 审计未通过时人工放行交付（编排器叫停审计/修复回合后按已交付收官）。
+   *  门卫必须与编排器 `overrideAudit` **同批同口径**（否则会出现「桌面能放行、
+   *  手机报 race_invalid_state」）：按终局性质判，只有「修复预算耗尽未交付」
+   *  可在终态事后放行，「用户中止」不得被标成人工放行。 */
   private raceOverrideAudit(params: Record<string, unknown>): RemoteRaceGroup {
     const { race, group } = this.requireRace(params.raceId);
-    if (group.stage === 'done' || !group.audit || group.audit.passed || group.delivered) throw new RemoteError(4009, 'race_invalid_state');
+    if (!group.audit || group.audit.passed || group.delivered) throw new RemoteError(4009, 'race_invalid_state');
+    const outcome = raceOutcome(group);
+    if (outcome !== undefined && outcome !== 'undelivered') throw new RemoteError(4009, 'race_invalid_state');
     race.overrideAudit(group.id);
     return toRemoteRaceGroup(group, this.deps.sessions);
   }
@@ -1472,6 +1693,41 @@ export class RpcHandler {
     return { total: all.length, items: toRemoteMessages(all.slice(all.length - count), this.msgLang()) };
   }
 
+  /** session.messageBody：手机端展开工具卡时按需拉取**全文正文**。
+   *  投影对终态超阈值的 detail/command/子代理过程流只带 `*Deferred` 标记（见
+   *  settingsProjection 的 REMOTE_BODY_INLINE_MAX）—— 大正文不随帧，展开时取回。
+   *  **恒回全文、永不截断**（数据层去截断原则不变），handler 内不做 defer 判断（幂等）。 */
+  private sessionMessageBody(params: Record<string, unknown>): RemoteMessageBody {
+    const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
+    return this.messageBodyOf(meta.id, params.messageId);
+  }
+
+  /** race.messageBody：赛马泳道同款按需取回。
+   *  **必须单独一条** —— 赛马角色会话带 `raceId`，被 `requireRemoteSessionOrSidechatAllowArchived`
+   *  一律按 4004 拒（赛马会话不进 session 面，是既有防线）；但 `race.messages` 的投影同样带
+   *  `*Deferred` 标记，泳道里不提供取回通道就等于把大正文变成不可达。
+   *  信任边界与 `race.messages` 完全一致：`requireRace` + 该角色会话 id。 */
+  private raceMessageBody(params: Record<string, unknown>): RemoteMessageBody {
+    const { group } = this.requireRace(params.raceId);
+    const role = params.role;
+    if (typeof role !== 'string' || (role !== 'preJudge' && !(RACE_ROLES as readonly string[]).includes(role))) {
+      throw new RemoteError(-32602, 'invalid_params: role');
+    }
+    const sessionId = group.sessions[role as RaceRole];
+    if (!sessionId) throw new RemoteError(4004, 'session not found');
+    return this.messageBodyOf(sessionId, params.messageId);
+  }
+
+  /** 按 id 取单条 tool_call 的全文正文（两个 RPC 共用；守卫由调用方各自把关）。 */
+  private messageBodyOf(sessionId: string, messageIdRaw: unknown): RemoteMessageBody {
+    const messageId = str(messageIdRaw, 'messageId', 64);
+    const msg = this.deps.sessions
+      .getMessages(sessionId)
+      .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
+    if (!msg) throw new RemoteError(4000, 'message_not_found');
+    return toRemoteMessageBody(msg);
+  }
+
   /** session.selectionSnapshot：手机端点击选区/批注魔法贴时按需拉取快照正文。
    *  快照可能达数万字符，不随消息投影下发（投影只带 RemoteSelectionRef 标记视图）。 */
   private sessionSelectionSnapshot(params: Record<string, unknown>): { selection: ChatSelection } {
@@ -1621,12 +1877,16 @@ export class RpcHandler {
   /** getRuntime 必须给手机端「打开会话即可见思考深度选择器」的确定视图：
    *  codex/claude/omp 由 buildRuntimeView 静态兜底；kimi/opencode/dsh 依赖
    *  模型目录，这里在缺省时补一次水合再返回（warmUp 并发水合只做去重），
-   *  避免手机端 warmUp 与 getRuntime 竞态拿到空 thinking 后不再重试。 */
+   *  避免手机端 warmUp 与 getRuntime 竞态拿到空 thinking 后不再重试。
+   *  模型展示名同理由此兜底：目录型引擎（codex/omp/opencode/dsh）缺 labels
+   *  时补一次水合 —— 手机端不持有目录，缺投影就只能显示原始 slug。 */
   private async sessionGetRuntime(params: Record<string, unknown>): Promise<unknown> {
     const meta = requireRemoteSessionOrSidechatAllowArchived(this.deps.sessions, params.sessionId);
     let view = this.deps.service.buildRuntimeView(meta);
-    if (!view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh')) {
-      await this.hydrateThinkingCatalog(meta);
+    const needsThinking = !view.thinking && (meta.engine === 'kimi' || meta.engine === 'opencode' || meta.engine === 'dsh');
+    const needsLabels = !view.models.labels && CATALOG_LABEL_ENGINES[meta.engine];
+    if (needsThinking || needsLabels) {
+      await this.hydrateEngineCatalog(meta);
       view = this.deps.service.buildRuntimeView(meta);
     }
     return view;
@@ -1821,7 +2081,7 @@ export class RpcHandler {
       name: str(p.name, 'name', 200),
       cron: typeof p.cron === 'string' ? p.cron : '',
       crons: Array.isArray(p.crons) ? p.crons.filter((x): x is string => typeof x === 'string').slice(0, 64) : undefined,
-      prompt: str(p.prompt, 'prompt', 200_000),
+      prompt: str(p.prompt, 'prompt', MAX_SEND_TEXT_CHARS),
       engine: str(p.engine, 'engine', 64) as EngineId,
       cwd: typeof p.cwd === 'string' ? p.cwd : '',
       modelId: typeof p.modelId === 'string' ? p.modelId : undefined,
@@ -1899,7 +2159,7 @@ export class RpcHandler {
   private async sessionSend(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
-    const text = str(params.text, 'text', 200_000);
+    const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
     const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
     if (!text.trim() && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
@@ -1965,7 +2225,7 @@ export class RpcHandler {
   private async sessionGoalSet(params: Record<string, unknown>, ctx: RpcCtx): Promise<{ accepted: true; messageId: string }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
-    const objective = str(params.text, 'text', 200_000);
+    const objective = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
     if (!objective.trim()) throw new RemoteError(-32602, 'invalid_params: text');
     const nonce = str(params.nonce, 'nonce', 64);
     if (!NONCE_RE.test(nonce)) throw new RemoteError(-32602, 'invalid_params: nonce');
@@ -2126,7 +2386,7 @@ export class RpcHandler {
   private async sessionEnqueue(params: Record<string, unknown>): Promise<{ ok: true }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
-    const text = str(params.text, 'text', 200_000);
+    const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
     const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
     if (!text.trim() && !hasAttachments) throw new RemoteError(-32602, 'invalid_params: text');
     if (sessions.isUndoing(meta.id)) throw new RemoteError(4009, 'undoing');
@@ -2165,7 +2425,7 @@ export class RpcHandler {
   private async sessionSteerQueued(params: Record<string, unknown>): Promise<{ ok: true; steered?: boolean }> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSession(sessions, params.sessionId);
-    const text = str(params.text, 'text', 200_000);
+    const text = str(params.text, 'text', MAX_SEND_TEXT_CHARS);
     const hasAttachments = Array.isArray(params.attachments) && params.attachments.length > 0;
     // synced 项本身已在桌面队列中携带附件，手机端 guide 时不需重传附件；
     // 因此图片-only 的排队项也允许以空文本引导。
@@ -2278,30 +2538,43 @@ export class RpcHandler {
     }
   }
 
-  private async sessionWarmUp(params: Record<string, unknown>): Promise<Record<string, never>> {
+  private async sessionWarmUp(params: Record<string, unknown>, ctx: RpcCtx): Promise<Record<string, never>> {
     const sessions = this.deps.sessions;
     const meta = requireRemoteSessionOrSidechat(sessions, params.sessionId);
     assertNotUndoing(sessions, meta);
+    const t0 = Date.now();
     await sessions.warmUp(meta.id);
+    const warmMs = Date.now() - t0;
     // 目录水合：codex/kimi 等引擎不发 thinking.update，思考档位从引擎目录补齐
     // 并立即回推 runtime —— 手机打开会话后选择器即有可选项。
-    await this.hydrateThinkingCatalog(meta);
+    const t1 = Date.now();
+    await this.hydrateEngineCatalog(meta);
+    // 成因：引擎预热与目录水合各占多少 —— 线上 4.5s 那次两者都有嫌疑。
+    ctx.diag = { warmMs, hydrateMs: Date.now() - t1 };
     this.pushRuntime(meta.id);
     return {};
   }
 
-  /** 引擎目录 → 思考档位兜底表（RemoteService.buildRuntimeView 消费）。
-   *  codex 无 catalog 也补通用四档（桌面选择器同款兜底）；kimi 命不中模型
-   *  配置就保持隐藏；opencode/dsh 运行时目录无声明也保持隐藏。 */
-  private async hydrateThinkingCatalog(meta: SessionMeta): Promise<void> {
+  /** 引擎目录 → runtime 兜底表（RemoteService.buildRuntimeView 消费）：**思考档位**
+   *  与**模型展示名**。codex 无 catalog 也补通用四档（桌面选择器同款兜底）；
+   *  kimi 命不中模型配置就保持隐藏；opencode/dsh 运行时目录无声明也保持隐藏。
+   *
+   *  展示名只有引擎目录里有（手机端不持有目录）—— 缺这份投影时手机端只能显示
+   *  原始 slug（provider 前缀剥掉后的技术 id），用户在目录里改的名字两端不一致。
+   *  目录**确无展示名**才清表（回落原始 slug）；拉取失败一律跳过，保留旧表防抖动。 */
+  private async hydrateEngineCatalog(meta: SessionMeta): Promise<void> {
     try {
       const snap = await loadEngineSnap(false, this.deps.settings);
       let efforts: string[] | undefined;
       let defaultEffort: string | undefined;
+      /** 目录条目（成功拉到才赋值）：undefined = 本次不可得 → 不动展示名表。 */
+      let catalog: ReadonlyArray<{ slug: string; displayName?: string }> | undefined;
       if (meta.engine === 'codex') {
-        const entry = snap.codex.catalogModels?.find((m) => m.slug === meta.modelId);
+        const models = snap.codex.catalogModels;
+        const entry = models?.find((m) => m.slug === meta.modelId);
         efforts = entry?.efforts ?? CODEX_EFFORTS;
         defaultEffort = [snap.codex.reasoningEffort, entry?.defaultEffort, 'medium'].find((e) => e && efforts?.includes(e)) ?? efforts[efforts.length - 1];
+        if (models) catalog = models;
       } else if (meta.engine === 'kimi') {
         const entry = snap.kimi.providers.flatMap((p) => p.models).find((m) => m.model === meta.modelId || m.alias === meta.modelId);
         efforts = entry?.efforts;
@@ -2316,6 +2589,10 @@ export class RpcHandler {
         const info = await this.deps.sessions.engineEffortsFor('omp', meta.modelId);
         efforts = info?.efforts;
         defaultEffort = info?.defaultEffort;
+        // 同一次目录（进程级缓存，不额外 spawn）顺带取展示名。目录拉到了
+        // （哪怕空）就是权威：空表意味着确实没有展示名 → 清表回落原始 slug。
+        const ompCatalog = await fetchOmpCatalogCached().catch(() => null);
+        if (ompCatalog && !ompCatalog.error) catalog = ompCatalog.models;
       } else if (meta.engine === 'opencode' || meta.engine === 'dsh') {
         // 运行时目录（opencode serve /config/providers、dsh session/modelCatalog）在
         // SessionManager 手里，经其统一取档；defaultEffort 一并水合，无声明
@@ -2323,8 +2600,13 @@ export class RpcHandler {
         const info = await this.deps.sessions.engineEffortsFor(meta.engine, meta.modelId);
         efforts = info?.efforts;
         defaultEffort = info?.defaultEffort;
+        const oc = meta.engine === 'opencode'
+          ? await this.deps.opencodeHost?.getCatalog(false).catch(() => null)
+          : await this.deps.dshCatalog?.get(false).catch(() => null);
+        if (oc && !oc.error) catalog = oc.models;
       }
       if (efforts?.length) this.deps.service.setThinkingFallback(meta.engine, meta.modelId, efforts, defaultEffort);
+      if (catalog) this.deps.service.setModelLabels(meta.engine, modelLabelsFrom(catalog));
     } catch {
       /* 目录探测失败静默（codex/claude/omp 仍有 buildRuntimeView 静态兜底） */
     }
@@ -2366,6 +2648,12 @@ export class RpcHandler {
         title,
         permissionMode: this.deps.settings.get().defaultPermissionMode,
         planMode: this.deps.settings.get().defaultPlanMode,
+        // dsh agent preset（仅 dsh 消费）：手机端新建页的模式选择据此下发。
+        // 缺省不传 → sessions.create 的默认链（engineDefaults.dsh.agentPreset
+        // → dsh 侧 roster 默认）。长度上限与桌面同口径（engineDefaults 的 64）。
+        ...(engineId === 'dsh' && typeof params.agentPreset === 'string' && params.agentPreset.trim()
+          ? { agentPreset: params.agentPreset.trim().slice(0, 64) }
+          : {}),
         // 手机端隔离 worktree 创建入口：布尔透传（不可用目录由主进程类型化报错）。
         ...(params.worktree === true ? { worktree: { mode: 'new' as const } } : {}),
       });
@@ -2510,10 +2798,17 @@ export class RpcHandler {
 
   /** worktree.pendingSummary：全量轻量待合流汇总（手机端首页「仅看待合流」筛选
    *  数据源）。按 isRemoteVisible 白名单过滤，隐藏会话不出现在表里。 */
-  private async worktreePendingSummaryRpc(): Promise<WorktreePendingSummary> {
+  private async worktreePendingSummaryRpc(ctx: RpcCtx): Promise<WorktreePendingSummary> {
+    const t0 = Date.now();
     const all = await this.deps.sessions.worktreePendingSummary();
+    const probeMs = Date.now() - t0;
+    const t1 = Date.now();
     const visible = new Set(this.deps.sessions.list().filter(isRemoteVisible).map((m) => m.id));
-    return Object.fromEntries(Object.entries(all).filter(([id]) => visible.has(id)));
+    const filtered = Object.fromEntries(Object.entries(all).filter(([id]) => visible.has(id)));
+    // 成因：探测了几个 worktree 会话（= 几组 git 进程）、探测阶段花了多久、
+    // 返回几条（手机端只关心可见的）。这条是 7.8s 那类调用唯一能自证的口径。
+    ctx.diag = { worktrees: Object.keys(all).length, visible: Object.keys(filtered).length, probeMs, filterMs: Date.now() - t1 };
+    return filtered;
   }
 
   /** worktree.quickCommit：程序化快速提交（手机端抽屉「立即提交」）。 */
@@ -2562,9 +2857,9 @@ export class RpcHandler {
     return this.sessionSend({ sessionId: meta.id, text: prompts.join('\n\n'), nonce: randomUUID() }, ctx);
   }
 
-  /** 已有工作区列表（只给名称与目录数，路径不外发）。 */
+  /** 已有工作区列表（只给名称、目录数与成员**显示名**；绝对路径不外发）。 */
   private workspaceList(): RemoteWorkspaceEntry[] {
-    return this.deps.settings.get().workspaces.map((w) => ({ id: w.id, name: w.name, folderCount: w.folders.length }));
+    return this.deps.settings.get().workspaces.map(toRemoteWorkspaceEntry);
   }
 
   /** workspace.create：手机端新建命名多目录工作区。
@@ -2592,7 +2887,7 @@ export class RpcHandler {
       // 否则手机端建的会话因 wsIds 匹配不上被降级归进 Projects、自定义名字消失。
       if (r.settings !== before) this.broadcastSettings(r.settings);
       return {
-        workspace: { id: r.workspace.id, name: r.workspace.name, folderCount: r.workspace.folders.length },
+        workspace: toRemoteWorkspaceEntry(r.workspace),
         reused: r.reused,
       };
     } catch (err) {
@@ -2600,6 +2895,23 @@ export class RpcHandler {
     }
   }
 
+  /** workspace.rename：手机端重命名工作区实体（桌面侧栏同入口 workspaceRename）。
+   *  实体不存在 → 4004（前端据此提示已被移除并刷新列表，而不是笼统的「失败」）。 */
+  private async workspaceRename(params: Record<string, unknown>): Promise<RemoteWorkspaceEntry> {
+    const id = str(params.id, 'id', 128);
+    const name = str(params.name, 'name', 80).trim();
+    if (!name) throw new RemoteError(-32602, 'invalid_params: name');
+    const before = this.deps.settings.get();
+    if (!before.workspaces.some((w) => w.id === id)) throw new RemoteError(4004, 'workspace_not_found');
+    try {
+      const r = await this.deps.sessions.workspaceRename(id, name);
+      log.info(SCOPE, 'workspace renamed via remote', { workspaceId: id });
+      if (r.settings !== before) this.broadcastSettings(r.settings);
+      return toRemoteWorkspaceEntry(r.workspace);
+    } catch (err) {
+      throw new RemoteError(-32603, (err instanceof Error ? err.message : String(err)).slice(0, 160));
+    }
+  }
 
   /** fs.browse：手机端目录浏览器。缺省 path = 根层（Windows 盘符列表）；
    *  只读列子目录，错误映射为 -32602 + 原因码（dir_not_found / dir_unavailable）。 */
@@ -2649,6 +2961,23 @@ export class RpcHandler {
         const content = await readFilePreview(target, full);
         const binary = content.text.slice(0, 8192).includes('\0');
         return { path: content.path, text: binary ? '' : content.text, truncated: content.truncated, ext: content.ext, size: st.size, ...(binary ? { binary } : {}) };
+      } catch (err) {
+        if (err instanceof RemoteError) throw err;
+        throw remoteFsError(err, 'file_unavailable');
+      }
+    }
+
+    /** fs.exists：已打开文件的失效探针（删除/重命名后预览与编辑态据此失效）。
+     *  与桌面 IPC fs:exists 同口径（复用 fsService.pathExists）——ENOENT → false；
+     *  权限/网络盘等其它错误走 remoteFsError 抛出，手机端须把「reject」当
+     *  「无法确认」而非「已删除」，不得据此关闭预览。 */
+    private async fsExists(params: Record<string, unknown>): Promise<{ exists: boolean }> {
+      const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const raw = str(params.path, 'path', 1024);
+      const { root, target } = resolveSessionFs(meta, raw);
+      try {
+        assertInside(root, target);
+        return { exists: await pathExists(target) };
       } catch (err) {
         if (err instanceof RemoteError) throw err;
         throw remoteFsError(err, 'file_unavailable');
@@ -2724,9 +3053,18 @@ export class RpcHandler {
 
     /** session.changesList：本会话 ChangeTracker 台账的只读投影（含接受态条目，
      *  不提供接受/回退动作）。 */
-    private async sessionChangesList(params: Record<string, unknown>): Promise<RemoteSessionChangeEntry[]> {
+    private async sessionChangesList(params: Record<string, unknown>, ctx: RpcCtx): Promise<RemoteSessionChangeEntry[]> {
       const meta = requireRemoteSession(this.deps.sessions, params.sessionId);
+      const t0 = Date.now();
       const entries = await this.deps.sessions.changesList(meta.id);
+      const listMs = Date.now() - t0;
+      // 成因：本次查到几条变更、其中多少条来自其它会话的合并账（多会话共享检出时
+      // 条目数会叠加）、列表阶段耗时。影子 git 走路径限定后这个数应当远小于全树规模。
+      ctx.diag = {
+        entries: entries.length,
+        merged: entries.filter((e) => e.sessions > 1).length,
+        listMs,
+      };
       return entries.map((e) => ({
         path: e.path,
         name: e.name,
@@ -2834,7 +3172,7 @@ export class RpcHandler {
       if (r.settings !== before) this.broadcastSettings(r.settings);
       return {
         meta: toSafeMeta(r.meta),
-        ...(r.ambiguous ? { ambiguous: r.ambiguous.map((w) => ({ id: w.id, name: w.name, folderCount: w.folders.length })) } : {}),
+        ...(r.ambiguous ? { ambiguous: r.ambiguous.map(toRemoteWorkspaceEntry) } : {}),
         ...(r.untrusted ? { untrusted: r.untrusted } : {}),
       };
     } catch (err) {
@@ -2955,7 +3293,7 @@ export class RpcHandler {
     await sessions.setModel(meta.id, modelId);
     // 切模型后思考档值域可能变化：先水合新模型目录再推 runtime，
     // 手机端选择器不会在 models.update 事件帧短暂消失。
-    await this.hydrateThinkingCatalog(meta);
+    await this.hydrateEngineCatalog(meta);
     this.pushRuntime(meta.id);
     return {};
   }
@@ -3040,7 +3378,7 @@ export class RpcHandler {
     }
     // 打开即预热 + 水合思考档目录 + 回推 runtime：手机端选择器立即有可选项。
     await sessions.warmUp(meta.id);
-    await this.hydrateThinkingCatalog(meta);
+    await this.hydrateEngineCatalog(meta);
     this.pushRuntime(meta.id);
     return { ...toSafeMeta(meta), forkSeedCount: meta.forkSeedCount, forkAnchorText: meta.forkAnchorText };
   }
@@ -3086,6 +3424,7 @@ export class RpcHandler {
     return sessions.planEngineSwitch(meta.id, engineId, {
       modelId: optStr(params.modelId, 256),
       effort: optStr(params.effort, 64),
+      agentPreset: optStr(params.agentPreset, 64),
     });
   }
 
@@ -3100,10 +3439,22 @@ export class RpcHandler {
     // 交接口径（缺省全量）。远程是信任边界：形状非法一律忽略为缺省档而不是抛错
     // ——手机端旧版本/半破包不该因此切不了引擎。
     const handover = parseHandover(params.handover);
+    // modelId/effort/agentPreset 与 planEngineSwitch 同口径透传（预检用它们算窗口，
+    // 真切若不带就会「预检按 A 模型、实际切到 B」）。远程是信任边界：形状非法一律
+    // 忽略为缺省而不是抛错 —— 手机端旧版本/半破包不该因此切不了引擎。
+    // 三个可选值**全空时传 undefined**（而非空对象）：保持既有「缺省 = 不带 opts」
+    // 语义，调用方与单测都以 undefined 为「未指定」的判据。
+    const modelId = optStr(params.modelId, 256);
+    const effort = optStr(params.effort, 64);
+    const agentPreset = optStr(params.agentPreset, 64);
+    const switchOpts =
+      modelId === undefined && effort === undefined && agentPreset === undefined && !handover
+        ? undefined
+        : { ...(handover ? { handover } : {}), modelId, effort, agentPreset };
     const created = attachCronRail(
       sessions,
       this.deps.cron,
-      await sessions.forkToEngine(meta.id, engineId, handover ? { handover } : undefined),
+      await sessions.forkToEngine(meta.id, engineId, switchOpts),
       meta.id,
     );
     const inPlace = created.id === meta.id;
@@ -3114,7 +3465,7 @@ export class RpcHandler {
     // 切到同一引擎无需清缓存（保留已水合的目录/模式信息）。
     if (engineChanged || !inPlace) {
       this.deps.service.invalidateRuntime(created.id);
-      await this.hydrateThinkingCatalog(created);
+      await this.hydrateEngineCatalog(created);
       this.pushRuntime(created.id);
     }
     this.deps.sessions.notifyMetasChanged();
@@ -3276,9 +3627,153 @@ export class RpcHandler {
     }
   }
 
+  /** 手机侧观测上报（device.report）：RTT 分布 / ping 超时 / 断开原因。
+   *  手机才知道自己的 RTT 曲线与断开原因，桌面只能看到连接消失 —— 这条把两端观测
+   *  并到同一个日志文件，让「局域网延迟高/不稳」的归因不再靠反推。
+   *  只落日志、不回存、不参与任何业务判定。 */
+  private deviceReport(params: Record<string, unknown>, ctx: RpcCtx): { ok: true } {
+    const num = (v: unknown): number | null => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+    const reasons = Array.isArray(params.reasons)
+      ? params.reasons.slice(0, 8).map((r) => {
+          const o = (r ?? {}) as Record<string, unknown>;
+          // cause = 谁先动的手（客户端判死 / relay 通知 host 下线 / 对端断开）；
+          // 关闭码只说明「怎么断的」，两者合起来才够定位。
+          const cause = typeof o.cause === 'string' && o.cause ? o.cause.slice(0, 24) : 'remote';
+          // 该连接存活期间的 RTT 摘要：断线那一刻手机侧窗口会被清空，
+          // 这里是「抖动到多少才断的」这条证据的唯一出口。
+          const rttMax = num(o.rttMax);
+          const rttP50 = num(o.rttP50);
+          return {
+            code: num(o.code) ?? 0,
+            livedMs: num(o.livedMs) ?? 0,
+            cause,
+            ...(rttMax !== null ? { rttMax, rttP50 } : {}),
+          };
+        })
+      : [];
+    log.info(SCOPE, 'device report', {
+      conn: ctx.connId,
+      deviceName: ctx.deviceName,
+      // 样本所属腿（手机端 relayUrl 的 host）：断线会清空 RTT 窗口，所以同一窗口内
+      // 样本必然同腿。缺这个字段时日志里 r0/r1 无法区分，会把两条腿的分位混算。
+      relayHost: typeof params.relayHost === 'string' ? params.relayHost.slice(0, 80) : '',
+      windowMs: num(params.windowMs),
+      samples: num(params.samples),
+      rttMin: num(params.rttMin),
+      rttP50: num(params.rttP50),
+      rttP90: num(params.rttP90),
+      rttMax: num(params.rttMax),
+      over1500: num(params.over1500),
+      pingTimeouts: num(params.pingTimeouts),
+      disconnects: num(params.disconnects),
+      reasons,
+    });
+    return { ok: true };
+  }
+
+  /** 手机端日志回传（device.logs）：运行期 warn/error 批量 + 上次异常启动的面包屑。
+   *
+   *  为什么要有这条：手机端 PWA 的现场只有它自己知道，而**启动闪退发生在 auth 完成
+   *  之前** —— 实时上报根本来不及发出，只能靠本地同步面包屑 + 下次启动补发。
+   *  这条把手机端日志并进桌面日志目录（独立 `mobile-*.jsonl` 分片），
+   *  让「打开就闪退」不再只能靠反推。
+   *
+   *  契约与 device.report 一致：只落日志、不回存、不参与任何业务判定。
+   *  设备/连接信息由桌面侧权威覆盖（手机自报不可信）。 */
+  private deviceLogs(params: Record<string, unknown>, ctx: RpcCtx): { ok: true; n: number } {
+    // 运行期日志：形状校验后复用桌面落盘通道（自带脱敏与截断）。
+    // **先过滤坏帧再截断** —— 反过来的话坏帧会占掉配额、把后面的好帧挤掉
+    //（实测：12 条里 1 条坏帧时，先截后滤只得 7 条有效）。
+    const rawEntries = Array.isArray(params.entries) ? params.entries : [];
+    const entries: RendererLogEntry[] = [];
+    for (const r of rawEntries) {
+      if (entries.length >= MAX_DEVICE_LOG_ENTRIES) break;
+      const o = (r ?? {}) as Record<string, unknown>;
+      if (typeof o.msg !== 'string' || typeof o.scope !== 'string') continue;
+      const level = o.level;
+      if (level !== 'debug' && level !== 'info' && level !== 'warn' && level !== 'error') continue;
+      entries.push({
+        ts: typeof o.ts === 'number' && Number.isFinite(o.ts) ? o.ts : Date.now(),
+        level,
+        scope: o.scope.slice(0, 64),
+        msg: o.msg.slice(0, 500),
+        ...(o.data && typeof o.data === 'object' ? { data: o.data as LogData } : {}),
+        ...(o.err && typeof o.err === 'object' ? { err: o.err as RendererLogEntry['err'] } : {}),
+      });
+    }
+    if (entries.length > 0) writeMobileLogs(entries);
+
+    // 启动面包屑：逐条落成独立日志行（便于按 outcome 聚合统计闪退率）。
+    // 同 entries：先过滤无结论的坏帧，再受上限约束。
+    const rawBoots = Array.isArray(params.boots) ? params.boots : [];
+    let boots = 0;
+    for (const b of rawBoots) {
+      if (boots >= MAX_DEVICE_BOOT_ENTRIES) break;
+      const o = (b ?? {}) as Record<string, unknown>;
+      const outcome = typeof o.outcome === 'string' ? o.outcome.slice(0, 24) : '';
+      if (!outcome) continue;
+      boots += 1;
+      const lastMarkAt = typeof o.lastMarkAt === 'number' && Number.isFinite(o.lastMarkAt) ? o.lastMarkAt : null;
+      // 用 warn 级：闪退是需要主动关注的事件，不该淹没在 info 里。
+      log.warn(SCOPE, 'mobile boot verdict', {
+        conn: ctx.connId,
+        deviceId: ctx.deviceId,
+        deviceName: ctx.deviceName,
+        bootId: typeof o.bootId === 'string' ? o.bootId.slice(0, 64) : '',
+        outcome,
+        confidence: typeof o.confidence === 'string' ? o.confidence.slice(0, 8) : '',
+        lastMark: typeof o.lastMark === 'string' ? o.lastMark.slice(0, 32) : '',
+        lastMarkAt,
+        navType: typeof o.navType === 'string' ? o.navType.slice(0, 16) : '',
+        mode: typeof o.mode === 'string' ? o.mode.slice(0, 16) : '',
+        buildAt: typeof o.buildAt === 'string' ? o.buildAt.slice(0, 40) : '',
+        reachedAuthOk: o.reachedAuthOk === true,
+        // 错误摘要只带前 3 条、message 已由手机端截断（这里再兜一层）。
+        errors: Array.isArray(o.errors)
+          ? o.errors.slice(0, 3).map((e) => {
+              const eo = (e ?? {}) as Record<string, unknown>;
+              return {
+                scope: typeof eo.scope === 'string' ? eo.scope.slice(0, 40) : '',
+                name: typeof eo.name === 'string' ? eo.name.slice(0, 40) : '',
+                message: typeof eo.message === 'string' ? eo.message.slice(0, 200) : '',
+              };
+            })
+          : [],
+      });
+    }
+
+    // SW 侧导航取证：每条记「导航时还有几个同源 window client 存活」，
+    // 是判定「新页面顶掉旧页面」的唯一直接证据（桌面日志与页面埋点都拿不到）。
+    const rawTrail = Array.isArray(params.navTrail) ? params.navTrail : [];
+    let navs = 0;
+    for (const t of rawTrail) {
+      if (navs >= MAX_DEVICE_NAV_ENTRIES) break;
+      const o = (t ?? {}) as Record<string, unknown>;
+      const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : null;
+      if (at === null) continue;
+      navs += 1;
+      log.info(SCOPE, 'mobile nav trace', {
+        conn: ctx.connId,
+        deviceId: ctx.deviceId,
+        at,
+        // >0 = 导航发生时上一个页面仍存活（新页面顶掉旧页面）。
+        aliveClients: typeof o.alive === 'number' && Number.isFinite(o.alive) ? o.alive : null,
+        url: typeof o.url === 'string' ? o.url.slice(0, 200) : '',
+      });
+    }
+
+    log.info(SCOPE, 'device logs', {
+      conn: ctx.connId,
+      deviceName: ctx.deviceName,
+      n: entries.length,
+      boots,
+      navs,
+    });
+    return { ok: true, n: entries.length };
+  }
+
   /** stt.getTencentSignedUrl — 桌面只签名（HMAC-SHA1 纯计算，不访问网络）；
-   *  手机拿到预签名 URL 后直连腾讯云 ASR WebSocket，音频不经过桌面中转。 */
-  private sttGetTencentSignedUrl(): unknown {
+   *  手机拿到预签名 URL 后直连腾讯云 ASR WebSocket，音频不经过桌面中转。 */  private sttGetTencentSignedUrl(): unknown {
     const creds = this.deps.settings.get().stt?.tencentAsr;
     if (!creds?.secretId || !creds?.secretKey || !creds.appId?.trim()) {
       log.warn(SCOPE, 'STT 签名被拒：腾讯云配置不完整', {

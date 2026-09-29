@@ -11,8 +11,19 @@ function observeEnded(t: TurnOutputDurationTracker, turnId = 1, outputDurationMs
   return t.observe(ended(turnId, outputDurationMs)) as Extract<EngineEvent, { type: 'turn.ended' }>;
 }
 
+/**
+ * 分母口径（2026-09-24 收口）：**段的起止 = 引擎把回合交给 LLM 的区间**
+ * （起点 = 上一个边界结束时刻，终点 = 末个 token / 边界）。
+ *
+ * 旧口径是「首个 delta 到达 → 末个 delta」，在**突发投递**的引擎上会塌缩成毫秒级
+ * ——实测 omp 18.1.18：一个 437 字符 thinking 块 `durationMs=97ms`，该回合 10 次
+ * API 调用共 73.5s，tracker 只量到 939ms，于是 2829 tokens 被算成 3012.8 t/s
+ * （同一回合按调用区间只有 ~47 t/s）。突发投递下「首 token 延迟」与「生成时间」
+ * 在到达时刻上不可分，故段长一律取调用区间（含 TTFT）——只会把分母变大、
+ * 率更保守，不会再造虚高。
+ */
 describe('TurnOutputDurationTracker', () => {
-  it('纯文本回合：只算首 token 到末 token，不含首 token 等待和收尾间隙', () => {
+  it('纯文本回合：段长 = 回合起跑 → 末个 token（含首 token 等待）', () => {
     let now = 0;
     const t = new TurnOutputDurationTracker(() => now);
 
@@ -25,7 +36,8 @@ describe('TurnOutputDurationTracker', () => {
     now = 9_000;
     const ev = observeEnded(t);
 
-    expect(ev.outputDurationMs).toBe(2_000);
+    // 1_000 → 5_000（3_000 的首 token 等待 + 2_000 生成）；收尾间隙 5_000→9_000 不计。
+    expect(ev.outputDurationMs).toBe(4_000);
   });
 
   it('工具循环：多段输出求和，工具执行时间不计入', () => {
@@ -47,7 +59,27 @@ describe('TurnOutputDurationTracker', () => {
     now = 10_000;
     const ev = observeEnded(t);
 
-    expect(ev.outputDurationMs).toBe(3_000);
+    // 段1 = 0→3_000（首次见到 t1 即该次调用结束）；段2 = 5_000（t1 完成）→9_000。
+    // t1 执行的 3_000→5_000 与 t2 执行的 9_000→10_000 都在段外。
+    expect(ev.outputDurationMs).toBe(7_000);
+  });
+
+  it('★ 突发投递：整段生成只在末尾一次到达，段长仍覆盖整次调用（不塌缩成毫秒）', () => {
+    let now = 0;
+    const t = new TurnOutputDurationTracker(() => now);
+
+    now = 0;
+    t.observe({ type: 'turn.started', turnId: 1 });
+    // 这一次调用实际跑了 60s，但引擎把整段思考一次性投递（d1f08f89 turn7 实测形态）
+    now = 60_000;
+    t.observe({ type: 'thinking.delta', turnId: 1, text: '…437 字符…' });
+    now = 60_050;
+    t.observe({ type: 'tool.upsert', turnId: 1, toolCallId: 't1', status: 'in_progress' });
+    now = 61_000;
+    const ev = observeEnded(t);
+
+    // 旧口径（首个 delta 到达才开段）只量到 50ms —— 2829 tokens 会被算成 5.6 万 t/s。
+    expect(ev.outputDurationMs).toBe(60_050);
   });
 
   it('既有工具卡的过程更新不会切断仍在流动的正文', () => {
@@ -66,7 +98,8 @@ describe('TurnOutputDurationTracker', () => {
     t.observe({ type: 'text.delta', turnId: 1, text: 'b' });
     const ev = observeEnded(t);
 
-    expect(ev.outputDurationMs).toBe(3_000);
+    // 过程更新（无终态）不关段：单段 1_000→5_000。
+    expect(ev.outputDurationMs).toBe(4_000);
   });
 
   it('审批等待前后各成一段，等待时间不计入', () => {
@@ -86,13 +119,17 @@ describe('TurnOutputDurationTracker', () => {
       title: 'run tool',
       options: [],
     });
+    // 用户 5.5s 后答复：等待结束即下一段起点（不答则整段等待会被计入 —— 保守方向）
+    now = 7_500;
+    t.observe({ type: 'permission.resolved', requestId: 'p1', optionId: 'allow' });
     now = 8_000;
     t.observe({ type: 'text.delta', turnId: 1, text: 'b' });
     now = 9_000;
     t.observe({ type: 'text.delta', turnId: 1, text: 'c' });
     const ev = observeEnded(t);
 
-    expect(ev.outputDurationMs).toBe(2_000);
+    // 段1 = 0→2_000；段2 = 7_500→9_000；审批等待 2_000→7_500 在段外。
+    expect(ev.outputDurationMs).toBe(3_500);
   });
 
   it('适配器已给 outputDurationMs 时保持原值', () => {
@@ -102,4 +139,3 @@ describe('TurnOutputDurationTracker', () => {
     expect(ev.outputDurationMs).toBe(1234);
   });
 });
-

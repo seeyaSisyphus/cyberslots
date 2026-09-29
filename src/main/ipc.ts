@@ -43,7 +43,7 @@ import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyA
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
 import { disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
-import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
+import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
@@ -249,6 +249,7 @@ export function registerIpc(
     return attachCronRail(sessions, cron, meta, sessionId);
   });
   handle(IPC.sessionCompact, (_e, sessionId: string) => sessions.compact(sessionId));
+  handle(IPC.sessionShadowRefusal, (_e, sessionId: string) => sessions.shadowRefusalFor(sessionId));
   handle(IPC.sessionChangesList, (_e, sessionId: string) => sessions.changesList(sessionId));
   handle(IPC.sessionChangesDiff, (_e, sessionId: string, path: string) =>
     sessions.changesDiff(sessionId, path),
@@ -296,16 +297,34 @@ export function registerIpc(
   handle(IPC.sessionSetLocked, (_e, sessionId: string, locked: boolean) =>
     sessions.setLocked(sessionId, locked),
   );
-  handle(IPC.workspaceCreate, (_e, req: WorkspaceCreateRequest) =>
-    sessions.workspaceCreate(req),
-  );
-  handle(IPC.workspaceRename, (_e, id: string, name: string) =>
-    sessions.workspaceRename(id, name),
-  );
-  handle(IPC.workspaceRemove, (_e, id: string) => sessions.workspaceRemove(id));
-  handle(IPC.sessionWorkspaceUpdate, (_e, req: SessionWorkspaceUpdateRequest) =>
-    sessions.sessionWorkspaceUpdate(req),
-  );
+  // 工作区实体的增删改都要广播设置快照：手机端首页按 workspaceId 聚合分组、
+  // 创建抽屉列实体，都只认 settings 投影 —— 桌面改完不推，手机端会一直显示
+  // 旧名字（或把已删实体当有效分组键），直到下次重启才自愈。
+  handle(IPC.workspaceCreate, async (_e, req: WorkspaceCreateRequest) => {
+    const before = settings.get();
+    const r = await sessions.workspaceCreate(req);
+    // 目录集合命中已有实体（reused）时 settings 原样返回：不必推一条等价快照。
+    if (r.settings !== before) broadcastSettings?.(r.settings);
+    return r;
+  });
+  handle(IPC.workspaceRename, async (_e, id: string, name: string) => {
+    const r = await sessions.workspaceRename(id, name);
+    broadcastSettings?.(r.settings);
+    return r;
+  });
+  handle(IPC.workspaceRemove, (_e, id: string) => {
+    const next = sessions.workspaceRemove(id);
+    broadcastSettings?.(next);
+    return next;
+  });
+  handle(IPC.sessionWorkspaceUpdate, async (_e, req: SessionWorkspaceUpdateRequest) => {
+    // 目录集合变更可能新落一个工作区实体（指纹未命中）：与 workspace.* 同口径广播，
+    // 手机端首页的分组名与创建抽屉列表当场跟上。
+    // 不做「引用变了才推」判定 —— settings.set 恒定返回新对象，那样的判定恒真只是噪音。
+    const r = await sessions.sessionWorkspaceUpdate(req);
+    broadcastSettings?.(r.settings);
+    return r;
+  });
 
   handle(IPC.settingsGet, () => settings.get());
   // 用户费率覆盖/排除注入费率模块（启动初始 + 每次变更）— 估算与设置页表同步生效。
@@ -525,6 +544,9 @@ export function registerIpc(
   handle(IPC.gitBaseContent, (_e, root: string, path: string) => gitBaseContent(root, path));
   handle(IPC.fsImport, (_e, root: string, srcPaths: string[]) => importPaths(root, srcPaths));
   handle(IPC.fsIsDir, (_e, path: string) => isDirectory(path));
+  // 存在性探针：ENOENT → false；权限/网络盘等其它错误原样抛出（渲染层按
+  // 「无法确认」处理，不据此关闭预览）。
+  handle(IPC.fsExists, (_e, path: string) => pathExists(path));
   handle(IPC.fsResolve, (_e, root: string, rawPath: string) => resolveWorkspaceFile(root, rawPath));
   handle(IPC.fsRename, (_e, root: string, oldPath: string, newName: string) => renameEntry(root, oldPath, newName));
   handle(IPC.fsMove, (_e, root: string, oldPath: string, destDir: string) => moveEntry(root, oldPath, destDir));

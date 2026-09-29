@@ -35,3 +35,20 @@ export const CLAUDE_LABELS: Record<string, string> = {
   default: 'Default（默认）',
   custom: 'Custom',
 };
+
+/** 「引擎 · 模型」展示位的统一口径（赛马角色行 / 产物芯片 / 泳道头部 / 审计卡）：
+ *  claude 的 modelId 存的是别名槽位（sonnet/opus/...），第三方网关经
+ *  ANTHROPIC_DEFAULT_*_MODEL 转接时必须显示实际模型名而非裸别名；无映射时回落
+ *  内置友好名（Claude Sonnet）。其余引擎的 modelId 已是可读 id，原样返回。
+ *  展示专用 —— 绝不参与模型路由，下发值仍是别名。 */
+export function engineRoleModelLabel(
+  engine: string | undefined,
+  modelId: string | undefined,
+  claudeLabels: Record<string, string> | null | undefined,
+  lang: 'zh' | 'en',
+  opts?: { short?: boolean },
+): string {
+  if (!modelId) return '';
+  if (engine === 'claude') return claudeModelLabel(modelId, claudeLabels?.[modelId], lang, opts);
+  return modelId;
+}

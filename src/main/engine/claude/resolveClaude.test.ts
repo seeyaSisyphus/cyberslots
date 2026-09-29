@@ -14,6 +14,18 @@ const prevUserProfile = process.env.USERPROFILE;
 const prevHome = process.env.HOME;
 const prevModel = process.env.ANTHROPIC_MODEL;
 const prevDefaultModel = process.env.ANTHROPIC_DEFAULT_MODEL;
+/** 开发机进程环境里的全部 ANTHROPIC_* 键（原值快照，afterAll 复原）。
+ *
+ *  为什么必须整族隔离：`readClaudeEnv` 返回的是 `{...process.env, ...settingsEnv}`
+ *  —— 临时 HOME 只能挡住 settings.json 那一半，进程 env 里的键仍会被 `pickEnv`
+ *  读到。开发壳（如第三方网关/CLI 包装）常注入 `ANTHROPIC_DEFAULT_*_MODEL(_NAME)`，
+ *  于是「无 _NAME 时展示名回退实际 id」这类断言会被本机映射污染（实测 label 被
+ *  读成开发壳里的 `wb:deepseek-flash`）。快照 + 全删，让本用例只认自己写的文件。 */
+const prevAnthropicEnv = new Map(
+  Object.keys(process.env)
+    .filter((k) => k.toUpperCase().startsWith('ANTHROPIC_'))
+    .map((k) => [k, process.env[k]]),
+);
 
 beforeAll(() => {
   mkdirSync(join(home, '.claude'), { recursive: true });
@@ -32,9 +44,10 @@ beforeAll(() => {
   );
   process.env.USERPROFILE = home;
   process.env.HOME = home;
-  // 隔离开发机真实进程环境（settings 文件缺 ANTHROPIC_MODEL 后会读进程 env）。
-  delete process.env.ANTHROPIC_MODEL;
-  delete process.env.ANTHROPIC_DEFAULT_MODEL;
+  // 隔离开发机真实进程环境（settings 文件缺 ANTHROPIC_MODEL 后会读进程 env）：
+  // 整族清空，不只清本文件显式用到的那两个键 —— 别名映射表会读 SONNET/OPUS/
+  // HAIKU/FABLE/CUSTOM 的 MODEL 与 MODEL_NAME 共十余个键，漏一个就漏一条污染源。
+  for (const k of prevAnthropicEnv.keys()) delete process.env[k];
 });
 
 afterAll(() => {
@@ -42,10 +55,14 @@ afterAll(() => {
   else process.env.USERPROFILE = prevUserProfile;
   if (prevHome === undefined) delete process.env.HOME;
   else process.env.HOME = prevHome;
-  if (prevModel === undefined) delete process.env.ANTHROPIC_MODEL;
-  else process.env.ANTHROPIC_MODEL = prevModel;
-  if (prevDefaultModel === undefined) delete process.env.ANTHROPIC_DEFAULT_MODEL;
-  else process.env.ANTHROPIC_DEFAULT_MODEL = prevDefaultModel;
+  // 复原整族原值（含用例运行期未新增的键；用例内临时注入的键由该用例自行清理）。
+  for (const k of Object.keys(process.env)) {
+    if (k.toUpperCase().startsWith('ANTHROPIC_') && !prevAnthropicEnv.has(k)) delete process.env[k];
+  }
+  for (const [k, v] of prevAnthropicEnv) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
   rmSync(home, { recursive: true, force: true });
 });
 

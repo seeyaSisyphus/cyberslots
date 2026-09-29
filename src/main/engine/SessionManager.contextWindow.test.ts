@@ -136,3 +136,98 @@ describe('上下文窗口下发到适配器', () => {
     await tick();
   });
 });
+
+/**
+ * 冷启动窗口下发（2026-09-27 实测事故）回归锚点。
+ *
+ * 现象：会话空闲被 idle-sweep 收口 → 重新唤醒 → **立刻** /compact，压缩卡片退化成
+ * 「1020k → 10.0k tokens · 释放 1010k」，百分比整块消失（占用环随后自愈，只有这张
+ * 卡永久缺）。
+ *
+ * 根因不是「没有窗口」，而是**时序**：适配器每次唤醒都重建，窗口字段（claude
+ * `lastContextSize`）是实例内存、重建即 0；而卡片文案在 `compact_boundary` 处理器里
+ * 当场用该字段算，比引擎自报 / `usage.update` 的 size=0 补齐回灌**早一个事件**。
+ * 主进程一直知道窗口（内存快照 → 持久化 meta），只是没人在唤醒时推给新实例。
+ *
+ * 修法：`startRuntimeInner` 在 `adapter.start()`（下达通道开启）之前下发。
+ */
+describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
+  /** 直接驱动 startRuntime：走真实 startRuntimeInner（含 buildAdapter 接线）。 */
+  async function runStart(sm: SessionManager, live: unknown): Promise<void> {
+    await (sm as unknown as { startRuntime: (s: unknown) => Promise<void> }).startRuntime(live);
+  }
+
+  /** 假 buildAdapter：返回带 setContextWindow 探针的适配器。 */
+  function stubBuildAdapter(sm: SessionManager, sink: number[]): void {
+    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
+      start: async () => ({ engineSessionId: 'eng-1' }),
+      dispose: async () => undefined,
+      setContextWindow: (size: number) => sink.push(size),
+    }));
+  }
+
+  /** 会话 + 历史（chatMode:'chat' + cwd:'' → 自管 scratch 目录，跳过信任门）。 */
+  function liveFor(sm: SessionManager, id: string, meta: Partial<SessionMeta>): unknown {
+    const live = {
+      meta: { ...metaOf(id, 'claude'), ...meta },
+      adapter: undefined,
+      adapterLastUsedAt: 0,
+      bgAlive: 0,
+      bgPending: 0,
+      starting: false,
+    };
+    (sm as unknown as { sessions: Map<string, unknown> }).sessions.set(id, live);
+    return live;
+  }
+
+  it('★ 唤醒时内存快照有窗口 → start() 之前即下发（压缩卡片算得出百分比）', async () => {
+    const sm = makeSM();
+    const seen: number[] = [];
+    stubBuildAdapter(sm, seen);
+    const live = liveFor(sm, 'c1', {});
+    seedUsage(sm, 'c1', 1_020_000, 1_000_000);
+    await runStart(sm, live);
+    expect(seen).toEqual([1_000_000]);
+  });
+
+  it('★ 内存快照为空（进程重启后首次唤醒）→ 回落持久化 meta.contextWindow 仍能下发', async () => {
+    const sm = makeSM();
+    const seen: number[] = [];
+    stubBuildAdapter(sm, seen);
+    // 进程重启：lastUsageSnapshot 是内存 Map，重启即空；meta 是落盘真值。
+    const live = liveFor(sm, 'c2', { contextWindow: 1_000_000 } as Partial<SessionMeta>);
+    expect((sm as unknown as { lastUsageSnapshot: Map<string, unknown> }).lastUsageSnapshot.get('c2')).toBeUndefined();
+    await runStart(sm, live);
+    expect(seen).toEqual([1_000_000]);
+  });
+
+  it('两源都无窗口 → 不下发（不拿 0 值污染适配器，维持纯 token 降级）', async () => {
+    const sm = makeSM();
+    const seen: number[] = [];
+    stubBuildAdapter(sm, seen);
+    const live = liveFor(sm, 'c3', {});
+    await runStart(sm, live);
+    expect(seen).toEqual([]);
+  });
+
+  it('内存快照优先于持久化 meta（引擎实报值比落盘的旧值可信）', async () => {
+    const sm = makeSM();
+    const seen: number[] = [];
+    stubBuildAdapter(sm, seen);
+    // meta 是旧的 200k（历史残留），快照是本次引擎实报的 1M → 必须用快照。
+    const live = liveFor(sm, 'c4', { contextWindow: 200_000 } as Partial<SessionMeta>);
+    seedUsage(sm, 'c4', 5_000, 1_000_000);
+    await runStart(sm, live);
+    expect(seen).toEqual([1_000_000]);
+  });
+
+  it('适配器未实现该可选成员时不炸（多数引擎自报窗口，无需兜底）', async () => {
+    const sm = makeSM();
+    (sm as unknown as { buildAdapter: unknown }).buildAdapter = vi.fn(async () => ({
+      start: async () => ({ engineSessionId: 'eng-1' }),
+      dispose: async () => undefined,
+    }));
+    const live = liveFor(sm, 'c5', { contextWindow: 1_000_000 } as Partial<SessionMeta>);
+    await expect(runStart(sm, live)).resolves.toBeUndefined();
+  });
+});

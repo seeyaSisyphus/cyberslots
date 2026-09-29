@@ -11,7 +11,6 @@
 import { describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent, PermissionMode } from '@shared/types';
-import { SUBAGENT_TRANSCRIPT_TEXT_MAX } from '@shared/subagentTranscript';
 import { KimiKapAdapter, mapKapPerm, mapModeToKap } from './KimiKapAdapter';
 import type { KapServerHost } from './KapServerHost';
 
@@ -866,7 +865,8 @@ describe('KimiKapAdapter 后台任务等待卡（标题改名 + bgWait 标记）
 /**
  * 子代理转录下发回归锚点 —— ① 正文续写走 300ms 尾沿节流：N 个 delta 只出
  * 常数级 upsert（根治「每次变化重发全文」的 O(n²) IPC / 落盘放大）；② text
- * 条目正文封顶 8KB 且按「头 + … + 尾」截断（两头都留）；③ 结构事件（工具卡）
+ * 条目正文**不截断**（旧口径封顶 8KB 且「头 + … + 尾」截断，2026-09-23 去截断后
+ * 逐字全量，且条目存增量、全文在收敛点物化一次）；③ 结构事件（工具卡）
  * 先冲刷在途尾条再落新条目，顺序与窗口内最新增量都不丢；④ 终态先冲刷尾条
  * 再收卡，收卡后 cancel 不得补发陈旧尾条。直调私有 onEvent + fake timers 驱动。
  */
@@ -874,7 +874,7 @@ const transcripts = (events: EngineEvent[]) =>
   upserts(events).flatMap((e) => e.content?.progress?.transcript ?? []);
 
 describe('KimiKapAdapter 子代理转录下发（尾沿节流 + 封顶）', () => {
-  it('1500 个 delta 只产生常数级下发，条目正文封顶 8KB 且头尾兼留', async () => {
+  it('1500 个 delta 只产生常数级下发，条目正文逐字全量（不截断）', async () => {
     vi.useFakeTimers();
     try {
       const { adapter, as, events } = makeEventAdapter();
@@ -890,8 +890,11 @@ describe('KimiKapAdapter 子代理转录下发（尾沿节流 + 封顶）', () =
       expect(text.length).toBeLessThan(100);
       expect(text.every((e) => e.seq === 1)).toBe(true);
       const last = text.at(-1)!;
-      expect(last.text!.length).toBeLessThanOrEqual(SUBAGENT_TRANSCRIPT_TEXT_MAX + 1);
-      expect(last.text).toContain('…');
+      // 1500 × 20 = 30000 字**逐字全量**（旧口径在 8KB 处截断并加省略号 —— 反向锚点：
+      // 旧刀口复活即掉长度/掉尾部哨兵）。8KB 旧上限写进断言，防「上限被调小」式回归。
+      expect(last.text!.length).toBe(1500 * 20);
+      expect(last.text!.length).toBeGreaterThan(8 * 1024);
+      expect(last.text).not.toContain('…');
       expect(last.text!.startsWith('0'.repeat(20))).toBe(true); // 头部保留
       expect(last.text!.endsWith('9'.repeat(20))).toBe(true); // 尾部保留（末条 delta）
       await adapter.dispose();

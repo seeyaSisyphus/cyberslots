@@ -36,7 +36,7 @@ import type {
 import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
-import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX, truncateMiddle } from '@shared/subagentTranscript';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { buildToolCard, buildToolContent } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -1807,10 +1807,11 @@ export class KimiKapAdapter implements EngineAdapter {
       // 工具调用打断正文：行源缓冲一并清掉，否则下一条正文会从上一段末尾推导出陈旧行。
       view.stream.clearLineSource();
       // 工具调用开新条目：入参原文 + 引擎自报的 toolKind（复用 displayView 口径）。
-      // 入参按本引擎的 2000 上限截断后传入（共享件不截工具文本 —— 各家上限不同）。
+      // 入参**不计大小全文**传入（2026-09-23 用户要求数据层去截断；旧口径
+      // truncateMiddle 到 2000 已废。共享件本就不截工具文本）。
       view.stream.pushToolCall({
         text: String(p.name ?? 'tool'),
-        input: truncateMiddle(p.args == null ? '' : JSON.stringify(p.args), SUBAGENT_TRANSCRIPT_ARG_MAX),
+        input: p.args == null ? '' : JSON.stringify(p.args),
         toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
         toolKind: displayView(p.display as Json | undefined).toolKind ?? 'other',
       });
@@ -1820,7 +1821,7 @@ export class KimiKapAdapter implements EngineAdapter {
       // 工具结果原文 —— 旧实现注释为「噪音」整条丢弃，展开视图里它是关键内容。
       view.stream.pushToolResult({
         text: String(p.name ?? ''),
-        output: truncateMiddle(String(p.output ?? ''), SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+        output: String(p.output ?? ''),
         toolCallId: p.toolCallId == null ? undefined : String(p.toolCallId),
         ok: p.isError !== true,
       });

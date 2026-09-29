@@ -10,13 +10,14 @@
  *   ④ 进度行不被冲空；
  *   ⑤ 环形窗口移位后 `patchTool` 仍命中正确条目（toolAt 平移的替代）；
  *   ⑥ 同 kind 相邻段续写同一条目、切 kind / 遇工具另开；
- *   ⑦ 单条正文超限头尾兼留；
+ *   ⑦ 正文**不计大小逐字全量**（2026-09-23 去截断；旧口径是 8KB「头 + … + 尾」）、
+ *     且「条目存增量 + 段落收笔写回全文 + getter 物化」三者叠加后，读到的永远是全文；
  *   ⑧ `cancel` 只停表不发、`close` 先 flush 再停。
  */
 
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { SubagentStream, type SubagentProgressFrame } from './subagentStream';
+import { SubagentStream, SUBAGENT_TRANSCRIPT_MAX, type SubagentProgressFrame } from './subagentStream';
 
 function makeStream(opts?: ConstructorParameters<typeof SubagentStream>[1]) {
   const frames: SubagentProgressFrame[] = [];
@@ -45,6 +46,37 @@ describe('subagentStream 结构与时序', () => {
     const texts = entries().map((e) => e.text);
     expect(texts).toEqual(['第一段', '第一段第二段']); // 第二次是全文，不是增量
     expect(new Set(entries().map((e) => e.seq)).size).toBe(1); // seq 不变
+  });
+
+  it('★ 正文越大下发越疏（自适应节流）：内容一个不丢，终态仍是全文', () => {
+    vi.useFakeTimers();
+    const { stream, frames, entries } = makeStream({ windowMs: 300 });
+    /** 只数**转录帧**（进度行帧不参与节流 —— 它们不带正文，与旧行为一致）。 */
+    const txFrames = (): number => frames.filter((f) => f.transcript !== undefined).length;
+    stream.pushText('x'.repeat(200_000)); // 首段（新条目）→ 立即发
+    stream.pushText('y'); // 续写：200KB ⇒ 窗口被抬到 300×4 = 1200ms
+    const before = txFrames();
+    vi.advanceTimersByTime(300); // 基础窗口到点，但自适应窗口未到 → 不放行
+    expect(txFrames()).toBe(before);
+    vi.advanceTimersByTime(900); // 累计 1200ms → 放行一帧
+    expect(txFrames()).toBeGreaterThan(before);
+    expect(entries().at(-1)!.text!.length).toBe(200_001); // 且那一帧是**全文**
+    // 结构事件（收笔）仍**无条件直发**全文 —— 自适应只影响节拍，不影响内容。
+    stream.pushToolCall({ toolCallId: 't1', toolKind: 'read', text: 'a.ts' });
+    const textFrames = entries().filter((e) => e.text?.startsWith('xxx'));
+    expect(textFrames.at(-1)!.text!.length).toBe(200_001);
+  });
+
+  it('对照：小正文（< 64KB）节拍与旧行为一致（300ms 到点即发全文）', () => {
+    vi.useFakeTimers();
+    const { stream, frames, entries } = makeStream({ windowMs: 300 });
+    const txFrames = (): number => frames.filter((f) => f.transcript !== undefined).length;
+    stream.pushText('第一段');
+    stream.pushText('第二段');
+    const before = txFrames();
+    vi.advanceTimersByTime(300); // 小正文窗口 = 基础窗口 → 到点即发
+    expect(txFrames()).toBeGreaterThan(before);
+    expect(entries().at(-1)!.text).toBe('第一段第二段');
   });
 
   it('★ 写时复制：续写不得追溯改写已下发的帧（KAP:732-753 钉的就是这条）', () => {
@@ -121,6 +153,27 @@ describe('subagentStream 结构与时序', () => {
     expect(r.toolCallId).toBe('tc-1');
     expect(r.output).toBe('输出');
     expect(r.ok).toBe(true);
+  });
+
+  it('★ 环形窗口 = 2000 条：只**整条**淘汰最老的，正文永不切半', () => {
+    // 这是 **live scrollback 滚动窗口**（防内存/落盘/单帧无界），不是内容刀口 ——
+    // 窗口内条目一律逐字全文，绝不出现「某条正文被切成半句」。
+    // 2026-09-23：400 → 2000（用户原则「能不截断则不截断」）。
+    // 本用例**不当消费帧**（emit 空实现）：500 帧 × 每帧一份窗口快照纯属浪费，断言只
+    // 关心窗口本身；帧体量的实测在交付报告里，不在这里。
+    const stream = new SubagentStream({ emit: () => {} });
+    const body = 'x'.repeat(120);
+    for (let i = 0; i < 2500; i++) {
+      stream.pushToolCall({ toolCallId: `tc-${i}`, toolName: 'Bash', input: `in-${i}-${body}` });
+    }
+    const kept = stream.transcript;
+    expect(SUBAGENT_TRANSCRIPT_MAX).toBe(2000);
+    expect(kept).toHaveLength(2000); // 旧上限 400 ⇒ 必红
+    expect(kept[0]!.toolCallId).toBe('tc-500'); // 淘汰的是**最老**的 500 条，不是最新的
+    expect(kept.at(-1)!.toolCallId).toBe('tc-2499');
+    // 整条淘汰：保留条目的入参逐字完整（没有半截、没有 `…`）
+    expect(kept[0]!.input).toBe(`in-500-${body}`);
+    expect(kept.every((e) => e.input === `in-${e.toolCallId!.slice(3)}-${body}`)).toBe(true);
   });
 });
 
@@ -236,18 +289,29 @@ describe('subagentStream 环形窗口与修补', () => {
   });
 });
 
-describe('subagentStream 截断', () => {
-  it('单条正文超限头尾兼留', () => {
+describe('subagentStream 去截断（2026-09-23）', () => {
+  it('单条正文不计大小、逐字全量（旧口径 8KB「头 + … + 尾」截断已删）', () => {
     const { stream, entries } = makeStream();
-    stream.pushText('头'.repeat(6000) + '尾'.repeat(6000));
+    const body = '头'.repeat(6000) + '尾'.repeat(6000);
+    stream.pushText(body);
     const t = entries().at(-1)!.text!;
-    expect(t.length).toBeLessThan(6000 + 6000);
-    expect(t).toContain('…');
+    expect(t).toBe(body); // 逐字全量（旧实现在此截成 8KB 并插省略号）
+    expect(t).not.toContain('…');
+    expect(t.length).toBe(6000 + 6000);
     expect(t.startsWith('头')).toBe(true);
     expect(t.endsWith('尾')).toBe(true);
   });
 
-  it('工具入参 / 输出**不由本模块截断**：各引擎上限互不相同（4000 / 2000 / …）', () => {
+  it('★ 段落收笔把累积全文写回条目：切 kind 后旧条目仍是完整正文（不是末段增量）', () => {
+    const { stream } = makeStream();
+    stream.pushText('A'.repeat(5000));
+    stream.pushText('B'.repeat(5000)); // 续写同一段：条目只存本次增量，全文在 openText
+    stream.pushThink('思考'); // 切 kind → 上一段收笔
+    expect(stream.transcript[0]!.text).toBe('A'.repeat(5000) + 'B'.repeat(5000));
+    expect(stream.transcript[1]!.text).toBe('思考');
+  });
+
+  it('工具入参 / 输出**不由本模块截断**（旧口径由各适配器先截到 2000 / 4000，已删）', () => {
     const { stream, entries } = makeStream();
     const raw = 'o'.repeat(20000);
     stream.pushToolResult({ toolCallId: 'tc', output: raw });

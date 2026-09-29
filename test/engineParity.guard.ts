@@ -404,6 +404,9 @@ export function collectReport(opts?: {
   const violations: Violation[] = [];
   const warnings: Violation[] = [];
   const all = [...collectViolations(opts), ...collectDenyViolations()];
+  // 端内「窗口/阈值接线」核对只在读**真实仓库**时跑：注入合成样本的自检（G0/G1/G2、
+  // legacy 机制）不该被真实文件的违例污染。
+  if (!opts) all.push(...collectRenderWindowViolations());
   for (const v of all) {
     // 粗探针的「未命中」不足以定性（大文件里引擎名可能因无关理由缺席），
     // 归入弱提示；legacy 是已登记的存量借款，同样只提示。
@@ -560,8 +563,28 @@ export const DENY_RULES: readonly DenyRule[] = [
     // `SUBAGENT_TRANSCRIPT_ARG_MAX = 2000` + `_OUTPUT_MAX = 4000`，值**完全相同**
     // 却各存一份（共享件里那句「口径互不相同」是错的）——改一处漏三处的经典温床。
     // 只认**定义**形态（`= 数字`），引用不受影响。
-    pattern: /\b(?:SUBAGENT_TRANSCRIPT_ARG_MAX|SUBAGENT_TRANSCRIPT_OUTPUT_MAX)\s*=/,
-    useInstead: 'import { SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX } from "@shared/subagentTranscript"',
+    //
+    // 2026-09-23：这两个上限连同正文上限（8KB）与手机下行刀口已按用户要求**整体删除**
+    // （「把数据层的截断机制去掉，根本就不需要这个截断」）—— 规则**刻意保留并保留原名**：
+    // 它现在的职责从「去重」变成**禁止复活**：任何地方（含曾经的声明地）再声明这三个
+    // 同名上限都会被拦下。规则本体的自检夹具（`engineParity.test.ts` 的
+    // `deny-bad.ts`/`deny-good.ts`）同步钉住「定义即违例、引用不违例」两条语义。
+    pattern: /\b(?:SUBAGENT_TRANSCRIPT_ARG_MAX|SUBAGENT_TRANSCRIPT_OUTPUT_MAX|SUBAGENT_TRANSCRIPT_TEXT_MAX)\s*=/,
+    useInstead: '数据层**不得**再引入转录/工具正文上限（2026-09-23 用户要求整体去截断，那三个常量已删除）；需要收缩显示请走**渲染层折叠/滚动**（`truncateMiddle` 仅供显示层单行场景，且**不得**用于 IR 正文、任务书、子代理结果）',
+  },
+  {
+    id: 'deny.local-transcript-window',
+    // 上一半（transcript-caps）管「数据层不许截断」，这一半管「显示层口径只有一份」：
+    // 去截断后收缩全在渲染层（尾部窗口 + 超长正文折叠），这两个数是**双端**口径 ——
+    // 桌面曾写 `TRANSCRIPT_ITEM_WINDOW = 120` / `TRANSCRIPT_LONG_BODY_CHARS = 4000`，
+    // 手机另写 `TAIL_WINDOW_STEP = 120`，正是「改一处漏一处」的温床（对抗审核实测：
+    // 移动端当时连长正文折叠都整个没有）。真源只有 `src/shared/subagentTranscript.ts`
+    // 一份；端内**同值别名**（`X = SUBAGENT_TRANSCRIPT_WINDOW;`）合法 —— 故只认
+    // 「名字 = 数字字面量」这一种定义形态。
+    roots: ['src/main/engine', 'src/shared', 'src/renderer/src', 'mobile/src'],
+    allowedFiles: ['src/shared/subagentTranscript.ts'],
+    pattern: /\b(?:SUBAGENT_TRANSCRIPT_WINDOW|SUBAGENT_LONG_BODY_CHARS|TRANSCRIPT_ITEM_WINDOW|TRANSCRIPT_LONG_BODY_CHARS|TRANSCRIPT_WINDOW_STEP|TAIL_WINDOW_STEP)\s*=\s*\d/,
+    useInstead: "import { SUBAGENT_TRANSCRIPT_WINDOW, SUBAGENT_LONG_BODY_CHARS, isLongSubagentBody } from '@shared/subagentTranscript'（双端唯一真源；端内可留同值别名，但数字不许再写一遍）",
   },
 ];
 
@@ -606,6 +629,79 @@ export function collectDenyViolations(listFiles: (root: string) => string[] = li
             detail: `${rel} 重新实现了共享件已覆盖的形态；请改用 ${rule.useInstead}`,
           });
         }
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * 显示层窗口 / 长正文阈值的**双端同源**核对（G3，非引擎面）。
+ *
+ * 为什么需要它：`deny.local-transcript-window` 只拦「数字重写」，拦不住「同值的另一份
+ * 实现」—— 端内若自己写一遍 `isLongSubagentBody` 的等价比较（或换个常量名接上同样的
+ * 120 / 4000），值对得上、口径却分叉了（一端改运算符另一端不知道）。这里钉的是
+ * **接线**：这些标识符必须真的从 `@shared/subagentTranscript` import 进来。
+ *
+ * 与 denylist 一样是启发式（读源码文本，不做类型分析）：只看「该文件有没有从这个模块
+ * import 这些名字」，够拦「各写一份」，不做更多承诺。
+ */
+export interface RenderWindowConsumer {
+  file: string;
+  /** 该端必须从共享件消费的标识符（出现在 import 列表里）。 */
+  names: readonly string[];
+}
+
+export const RENDER_WINDOW_CONSUMERS: readonly RenderWindowConsumer[] = [
+  // 桌面：窗口步长 / 长正文阈值 / 判定口径，三者都从共享件来（别名 re-export 给测试）。
+  // `isSummaryRedundantByTranscript`：结果摘要等价去重判据（双端同源，端内不许再写一份）。
+  { file: 'src/renderer/src/components/SubagentTranscript.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW', 'SUBAGENT_LONG_BODY_CHARS', 'isLongSubagentBody', 'isSummaryRedundantByTranscript'] },
+  // 手机：窗口封装的步长别名、长正文折叠的判定口径。
+  { file: 'mobile/src/components/TailWindow.tsx', names: ['SUBAGENT_TRANSCRIPT_WINDOW'] },
+  { file: 'mobile/src/components/TurnParts.tsx', names: ['isLongSubagentBody', 'isSummaryRedundantByTranscript'] },
+];
+
+/** 共享件里必须**声明**这两个常量（定义侧的存在性；缺了说明真源被搬走或改名）。 */
+export const RENDER_WINDOW_DECLARATION = 'src/shared/subagentTranscript.ts';
+
+export function collectRenderWindowViolations(opts?: {
+  consumers?: readonly RenderWindowConsumer[];
+  declaration?: string;
+}): Violation[] {
+  const out: Violation[] = [];
+  const declFile = opts?.declaration ?? RENDER_WINDOW_DECLARATION;
+  const consumers = opts?.consumers ?? RENDER_WINDOW_CONSUMERS;
+  const decl = readSource(declFile);
+  if (decl === undefined) {
+    out.push({ face: 'parity.render-window-source', engine: '-', code: 'PROBE_FILE_MISSING', detail: `${declFile} 读不到（窗口/阈值真源必须在共享件）` });
+  } else {
+    for (const name of ['SUBAGENT_TRANSCRIPT_WINDOW', 'SUBAGENT_LONG_BODY_CHARS']) {
+      if (!new RegExp(`export\\s+const\\s+${name}\\b`).test(decl)) {
+        out.push({ face: 'parity.render-window-source', engine: '-', code: 'WINDOW_SOURCE_MISSING', detail: `${declFile} 未导出 ${name}` });
+      }
+    }
+  }
+  for (const c of consumers) {
+    const src = readSource(c.file);
+    if (src === undefined) {
+      out.push({ face: 'parity.render-window-source', engine: '-', code: 'PROBE_FILE_MISSING', detail: `${c.file} 读不到` });
+      continue;
+    }
+    const imported = new Set<string>();
+    // 多行 import 也要认（`[^}]*` 命中换行）：桌面端的 import 列表就是多行的。
+    const re = /import\s*(?:type\s*)?\{([^}]*)\}\s*from\s*'@shared\/subagentTranscript'/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(src))) {
+      for (const piece of m[1]!.split(',')) imported.add(piece.replace(/^\s*type\s+/, '').trim());
+    }
+    for (const name of c.names) {
+      if (!imported.has(name)) {
+        out.push({
+          face: 'parity.render-window-source',
+          engine: '-',
+          code: 'WINDOW_SOURCE_DRIFT',
+          detail: `${c.file} 未从 @shared/subagentTranscript import ${name} —— 窗口步长/长正文阈值与判定必须双端同源（不许同值的第二份实现）`,
+        });
       }
     }
   }

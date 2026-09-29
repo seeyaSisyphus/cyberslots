@@ -35,7 +35,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX, truncateMiddle } from '@shared/subagentTranscript';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolCard, buildToolContent, type ToolCardContentInput, type ToolCardOpts } from '../toolCard';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
@@ -49,6 +49,12 @@ import { log } from '../../log/logger';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
 import { readCommandBody, substituteArgs } from '../../slash/slashService';
 import type { OpencodeEventHub, OpencodeSseEvent } from './OpencodeEventHub';
+import type {
+  OpencodeInjectTransport,
+  OpencodeModelRef,
+  OpencodeReplayEvent,
+  OpencodeReplayResult,
+} from '../codec/opencodeCodec';
 import { opencodeFetch, opencodeFetchWithTimeout } from './opencodeHttp';
 import type { OpencodeServerHost } from './OpencodeServerHost';
 
@@ -1193,8 +1199,8 @@ export class OpencodeAdapter implements EngineAdapter {
           view.stream.pushToolCall({
             toolCallId: callId,
             text: String(part.tool ?? 'tool'),
-            // 入参 / 工具类别是本引擎的口径（共享件不截工具文本，按本引擎上限先截）。
-            input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
+            // 入参 / 工具类别是本引擎的口径（共享件不截工具文本，本处同样不计大小全文）。
+            input: JSON.stringify(input),
             toolKind: mapToolKind(String(part.tool ?? '')),
           });
           // 刻意不 return：慢订阅时首个快照就可能已是终态（part 早跑完了），
@@ -1210,7 +1216,7 @@ export class OpencodeAdapter implements EngineAdapter {
         if (!entry || (entry.output != null && entry.ok != null)) return; // 已回填，幂等
         // 自足式工具条目：结果补丁回**同一条**（改 kind='tool_result' 会丢掉与工具名的配对）。
         view.stream.patchTool(callId, {
-          output: truncateMiddle(out, SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+          output: out,
           ok: status !== 'error',
         });
         return;
@@ -1871,9 +1877,13 @@ export class OpencodeAdapter implements EngineAdapter {
     // 收掉对应的后台 task 卡（对齐 claude：派发侧保持 in_progress，结果到达才收）。
     // 锚点 = 注入文本里的 `<task id="…">`（与派发回执的 `<task id>` 同源）+ 描述兜底。
     const jobId = /<task id="([^"]+)"/.exec(text)?.[1];
+    // 结果正文优先于摘要描述：这段注入文本里**两者同时都在**，卡面要的是交付物本身
+    //（`<summary>` 只是「哪个任务、成了没有」，与卡头标题重复）。真机探针实证
+    //（.dev/_oc-bg-result-probe.mjs）：信封正文 === 子会话最后一条 assistant text 全文。
+    const result = extractBackgroundTaskResult(text);
     this.settleBackgroundTaskCard(
       { jobId, desc: title },
-      { status: /Background task failed/.test(text) ? 'failed' : 'completed', text: title },
+      { status: /Background task failed/.test(text) ? 'failed' : 'completed', text: title, result },
     );
   }
 
@@ -1885,10 +1895,16 @@ export class OpencodeAdapter implements EngineAdapter {
    *  · 条目**保留**（settled 只改标记）—— 台账同时是「这张卡已收终态」的记忆，
    *    摘除会让下一次重复 part 快照读不到条目、把卡复位回派发态（三轮主-1 的次生窗口）。
    *  注意：本方法**只由确有证据的调用点**驱动（注入回合 / 子会话 idle / server 更替），
-   *  刻意不做「按回合起跑猜测」—— 后台任务跨回合存活是既定用法（见字段注释）。 */
+   *  刻意不做「按回合起跑猜测」—— 后台任务跨回合存活是既定用法（见字段注释）。
+   *
+   *  `opts.result` = **真结果正文**（只有注入回合拿得到，见
+   *  `extractBackgroundTaskResult`）。有它就用它当卡面文本；没有才回退
+   *  `opts.text`（摘要描述，或 `releaseChild` 的「结果随后自动汇报」占位）——
+   *  未收终态的卡先由子会话 idle 收一轮占位，注入回合再补挂正文（`settled`
+   *  分支只补文本、不动 status，正是为这条升级路径留的）。 */
   private settleBackgroundTaskCard(
     anchor: { callId?: string | undefined; jobId?: string | undefined; desc?: string | undefined },
-    opts: { status: 'completed' | 'failed' | 'canceled'; text?: string },
+    opts: { status: 'completed' | 'failed' | 'canceled'; text?: string; result?: string },
   ): void {
     // 身份已确知（`releaseChild` 手里就有 callId）时不走模糊锚定 —— 否则两个同描述、
     // 双缺 jobId 的任务会 hits=2 被拒收、漏到 host exit（还触发主1 的误报中断；
@@ -1912,6 +1928,8 @@ export class OpencodeAdapter implements EngineAdapter {
     // 丢弃」时永远显示 completed = 谎报成功（三轮对抗评审次-2）；反过来把 failed 洗成
     // completed 的方向**不允许** —— 只有乐观方向需要闸。
     const canRewriteStatus = !meta.settled || (opts.status === 'failed' && meta.settledStatus !== 'failed');
+    // 真结果正文优先（注入回合同帧带来）；没有正文才回退摘要描述 / idle 占位文案。
+    const body = opts.result ?? opts.text;
     const card = buildToolCard(
       {
         turnId: meta.turnId,
@@ -1921,7 +1939,7 @@ export class OpencodeAdapter implements EngineAdapter {
           // 显式翻回：派发期挂的是「派发回执 / 后台运行中」，终态到了要正名。
           receipt: false,
           background: false,
-          ...(opts.text ? { text: opts.text } : {}),
+          ...(body ? { text: body } : {}),
         }),
       },
       TOOL_CARD_OPTS,
@@ -2030,6 +2048,120 @@ export class OpencodeAdapter implements EngineAdapter {
     await this.api(`/session/${sid}`, { method: 'PATCH', body: JSON.stringify({ permission: rules }) }).catch(() => undefined);
   }
 
+  /**
+   * **协议级**原生交接的注入通道（跨引擎 fork 时把历史注入本会话）。
+   *
+   * 形状契约 = `OpencodeInjectTransport`（定义见 `../codec/opencodeCodec` 头部，
+   * 那里也写了每一步「为什么」）。这里只做三件事的**传输实现**：
+   *   · `sessionModel`  → `GET /session/{id}` 的当前模型（历史事件的模型标签要写
+   *     「引擎实际会用」的那个，而不是 fork 那一刻的意图快照）；
+   *   · `nextSeq`       → `POST /sync/history` 里末条 seq + 1。body = `{<aggregateID>:
+   *     <seq 下界>}`，实现传 **0**（取回该聚合 `seq > 0` 的全部事件）。**不能传 -1**：
+   *     服务端对 body 里的 seq 校验下限是 0，传 -1 直接 400
+   *     `Expected a value greater than or equal to 0, got -1`。取不到就**抛**（不是猜 0）
+   *     ——codec 会退回「从 1 起头 + seq 冲突自愈」，宁可多一次往返也不给一个错答案；
+   *   · `replay` / `readMessages` → `POST /sync/replay`（**原样带回服务端错误原文**：
+   *     seq 冲突的期望值就写在里面）与 `GET /session/{id}/message`。
+   *
+   * 鉴权与目录路由**复用既有 `headers()`**（Basic opencode:<password> +
+   * `x-opencode-directory`），不另写一套；目录取 codec 传来的值（header 与 replay
+   * body 用**同一个**值，免得两处漂移导致注入落到别的 directory）。
+   *
+   * 不参与能力快照（见 `EngineAdapter.nativeInjectTransport` 注释）：它不是 UI 能力位，
+   * 只是本引擎私有的协议通路。
+   */
+  nativeInjectTransport(): OpencodeInjectTransport {
+    // 返回的是**普通对象字面量**（不是本类实例）：方法里的 `this` 指向它自己，
+    // 故先把要用到的两件东西取到闭包里（`opts.cwd` 与 host 都由 `send` 的闭包持有）。
+    const cwd = this.opts.cwd;
+    const send = async (
+      path: string,
+      opts: { method?: string; body?: string; directory: string; timeoutMs?: number },
+    ): Promise<{ ok: boolean; status: number; json: unknown; text: string }> => {
+      // 控制类短请求统一超时（与 api() 同源的 15s 量级）；replay 会带更多事件、
+      // 由调用方放宽。
+      const res = await opencodeFetchWithTimeout(
+        `${this.host.url}${path}`,
+        {
+          method: opts.method ?? 'GET',
+          body: opts.body,
+          headers: {
+            Accept: 'application/json',
+            ...(opts.body ? { 'Content-Type': 'application/json' } : {}),
+            ...this.host.headers(opts.directory),
+          },
+        },
+        opts.timeoutMs ?? OPENCODE_CONTROL_TIMEOUT_MS,
+      );
+      const text = await res.text().catch(() => '');
+      let json: unknown;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = undefined;
+      }
+      return { ok: res.ok, status: res.status, json, text };
+    };
+
+    return {
+      async sessionModel(sessionID: string): Promise<OpencodeModelRef | undefined> {
+        const res = await send(`/session/${sessionID}`, { directory: cwd });
+        if (!res.ok) throw new Error(`GET /session/${sessionID} → HTTP ${res.status}`);
+        const m = (res.json as Json | undefined)?.model as Json | undefined;
+        if (!m) return undefined;
+        const providerID = typeof m.providerID === 'string' ? m.providerID : '';
+        // 会话对象里的 model 形状是 `{id, providerID, variant?}`（与建会 body 同款，
+        // 注意**不是** message body 的 `{providerID, modelID}`）——两个字段名都认，
+        // 以免某一侧的字段名随版本漂移就静默退化成占位标签。
+        const modelID = typeof m.modelID === 'string' ? m.modelID : typeof m.id === 'string' ? m.id : '';
+        if (!providerID || !modelID) return undefined;
+        return { providerID, modelID, ...(typeof m.variant === 'string' ? { variant: m.variant } : {}) };
+      },
+
+      async nextSeq(sessionID: string): Promise<number> {
+        const res = await send(`/sync/history?directory=${encodeURIComponent(cwd)}`, {
+          method: 'POST',
+          body: JSON.stringify({ [sessionID]: 0 }),
+          directory: cwd,
+        });
+        if (!res.ok) throw new Error(`POST /sync/history → HTTP ${res.status} ${res.text.slice(0, 200)}`);
+        // 返回的是该聚合 **seq > 0** 的全部事件（snake_case 原始行），取末号 + 1。
+        const rows = Array.isArray(res.json) ? res.json : [];
+        let max = 0;
+        for (const r of rows) {
+          const s = (r as Json | undefined)?.seq;
+          if (typeof s === 'number' && s > max) max = s;
+        }
+        // 一条都没读回来 → 该会话还没有事件，下一条就是 1。
+        // **依据（真机探针实测，非猜测）**：真 server 上对 `POST /session` 新建的会话，
+        // 首次 `POST /sync/replay` 带 seq=1 **直接成功**（无 "Sequence mismatch"）
+        // —— 见 `.dev/probe-opencode-codec.mjs` 的 stats.extra.startSeq/seqHeals。
+        // （注：body 里的 seq 下限是 **0**，传 -1 会被 400 挡掉：
+        //  `Expected a value greater than or equal to 0, got -1`。）
+        return max + 1;
+      },
+
+      async replay(sessionID: string, directory: string, events: OpencodeReplayEvent[]): Promise<OpencodeReplayResult> {
+        const res = await send('/sync/replay', {
+          method: 'POST',
+          body: JSON.stringify({ directory, events }),
+          directory,
+          // 整批历史的重放比控制类请求重：给 60s（不分块 —— 引擎自身 Workspace
+          // 同步按 10 条分块是为跨 workspace 搬运，本场景不需要）。
+          timeoutMs: 60_000,
+        });
+        if (res.ok) return { ok: true, status: res.status };
+        return { ok: false, status: res.status, error: res.text.slice(0, 800) || `HTTP ${res.status}` };
+      },
+
+      async readMessages(sessionID: string, directory: string): Promise<unknown[]> {
+        const res = await send(`/session/${sessionID}/message`, { directory });
+        if (!res.ok) throw new Error(`GET /session/${sessionID}/message → HTTP ${res.status}`);
+        return Array.isArray(res.json) ? res.json : [];
+      },
+    };
+  }
+
   private async api(path: string, init?: { method?: string; body?: string }): Promise<{ ok: boolean; status: number; json: unknown }> {
     // 控制类短请求统一加超时（建会话 / 恢复验证 / 命令清单等）：server 失联挂起
     // 时不再让 UI 永久转圈；回合长连接（message / command / SSE）不受此限。
@@ -2089,6 +2221,42 @@ function mapToolKind(tool: string): string {
   return 'other';
 }
 
+/** 后台任务**注入文本** → 真结果正文（`<task_result>` / 失败时的 `<task_error>` 内文）。
+ *
+ *  引擎侧实证（1.18.31 包源 `TaskTool.injectBackgroundResult` → 序列化函数
+ *  `Rr(...)`，本机 bin/opencode.exe 反查）：后台 job 完成时引擎往**父会话**塞一条
+ *  synthetic user 文本 part，形如
+ *      <task id="<子会话 id>" state="completed">
+ *      <summary>Background task completed: <描述></summary>
+ *      <task_result>
+ *      <子代理最终答复全文>
+ *      </task_result>
+ *      </task>
+ *  （失败时 state="error" 且元素名换 `<task_error>`，summary 换
+ *  `Background task failed:`。）**结果全文就在父侧**，字段就是这条 part 的 `text` ——
+ *  真机探针三判据实测（.dev/_oc-bg-result-probe.mjs）：信封正文与子会话最后一条
+ *  assistant text **逐字相等**（P3 EQUAL）。
+ *
+ *  适配器此前只抽 `<summary>`（描述），正文被整段丢掉，卡上最终只剩
+ *  「子代理已结束（结果随后自动汇报）」—— 切引擎交接时用户看得到「完成了」却拿不到
+ *  结果，正是本次修的缺口。
+ *
+ *  两条口径：
+ *  ① 解析**对齐引擎自己的读法**（包源解析函数 `$t`）：非贪婪匹配 + trim，正文为空
+ *     视作「无正文」→ 调用方回退摘要，绝不落一段空白；
+ *  ② 全文落卡：**数据层不截断**（用户 2026-09-23 明确要求——子代理结果是下游 AI 的
+ *     行动依据），与 claude / codex / omp 同一条口径；`buildToolContentFromPart`
+ *     也不再对通用工具输出做 20_000 头截（详见该函数注释）。显示层折叠不在此列。 */
+function extractBackgroundTaskResult(text: string): string | undefined {
+  const m =
+    /<task_result>\s*([\s\S]*?)\s*<\/task_result>/.exec(text) ??
+    /<task_error>\s*([\s\S]*?)\s*<\/task_error>/.exec(text);
+  const body = m?.[1]?.trim();
+  // 结果**不计大小全文保留**：子代理结果是下游 AI 的行动依据，截断即无据可依
+  //（用户 2026-09-23 明确要求）。数据层与交接层都不得加刀口，显示层折叠不在此列。
+  return body || undefined;
+}
+
 /** 从工具 state.metadata / input 提炼 UI 徽章数据：行数变更、A/M 判定、
  *  搜索命中数、shell 退出码（opencode edit 带 filediff，write 带 exists）。
  *
@@ -2103,14 +2271,20 @@ function buildToolContentFromPart(
   meta: Json,
 ): ToolCallContent | undefined {
   const c: ToolCardContentInput = {};
-  if (output) c.text = output.slice(0, 20_000);
+  // 工具输出**全文**（原先 20_000 头截是静默的：真实库里约 10% 的前台 task 结果
+  // 因此被砍）。前台 task 卡在此保留引擎自己的 `<task…>` 信封原文，不在这一层
+  // 解包改写——解包只发生在后台注入路径（extractBackgroundTaskResult）。
+  if (output) c.text = output;
   const fd = meta.filediff as Json | undefined;
   if (fd && typeof fd === 'object') {
     c.additions = num(fd.additions);
     c.deletions = num(fd.deletions);
-    if (fd.patch) c.patch = String(fd.patch).slice(0, 40_000);
+    // diff **全文**：编辑类工具的 patch 才是真改动（`text` 常只是「已编辑」标签），
+    // 与上面 `c.text` 同口径（旧实现的 40_000 静默截与「工具输出是下游 AI 的行动
+    // 依据 → 全文」直接矛盾）。显示层折叠不在此列。
+    if (fd.patch) c.patch = String(fd.patch);
   } else if (typeof meta.diff === 'string' && meta.diff) {
-    c.patch = meta.diff.slice(0, 40_000);
+    c.patch = meta.diff;
   }
   const t = tool.toLowerCase();
   if (t.includes('write')) {

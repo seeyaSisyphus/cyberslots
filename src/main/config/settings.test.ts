@@ -198,26 +198,26 @@ describe('kimiSubagentModel 消毒', () => {
 });
 
 describe('controlGlow 屏幕边缘发光范围消毒', () => {
-  it('新装默认 both（保持既有行为）', () => {
-    expect(storeWith(undefined).get().controlGlow).toBe('both');
+  it('新装默认 computer（仅桌面控制时亮）', () => {
+    expect(storeWith(undefined).get().controlGlow).toBe('computer');
   });
 
-  it('老配置缺字段 → 回填 both 且不丢既有字段', () => {
+  it('老配置缺字段 → 回填 computer 且不丢既有字段', () => {
     const s = storeWith({ computerUse: true, computerUseMode: 'background' }).get();
-    expect(s.controlGlow).toBe('both');
+    expect(s.controlGlow).toBe('computer');
     expect(s.computerUse).toBe(true);
     expect(s.computerUseMode).toBe('background');
   });
 
-  it('合法值 off / browser / computer / both 原样保留', () => {
+  it('合法值 off / browser / computer / both 原样保留（both 不再被消毒成默认档）', () => {
     for (const scope of ['off', 'browser', 'computer', 'both'] as const) {
       expect(storeWith({ controlGlow: scope }).get().controlGlow).toBe(scope);
     }
   });
 
-  it('非法值回退 both', () => {
-    expect(storeWith({ controlGlow: 'screen' }).get().controlGlow).toBe('both');
-    expect(storeWith({ controlGlow: true }).get().controlGlow).toBe('both');
+  it('非法值回退 computer', () => {
+    expect(storeWith({ controlGlow: 'screen' }).get().controlGlow).toBe('computer');
+    expect(storeWith({ controlGlow: true }).get().controlGlow).toBe('computer');
   });
 
   it('set() 写入并持久化（新实例重读同目录可见）', () => {

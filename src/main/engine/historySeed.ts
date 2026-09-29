@@ -15,16 +15,22 @@
  * 【图片 N（文件名，转写失败）】原因（失败）；未命中/未转写的图片维持
  * 旧行为：只渲染 `附件: path` 路径文本（信息不丢，零网络请求）。
  *
- * 档位（SeedOptions，切引擎交接用）：budget:'full' = 全量（不丢轮次、不做单条
- * 截断，缺省交接档）；recentTurns:N = 只带最近 N 轮（用户显式选定的有损档，
- * 更早轮次整轮省略 + 提问摘要行）。不传 opts = 今天的行为（40k 预算 + 6 轮）。
+ * 档位（SeedOptions，交接用）：budget:'full' = 全量（不丢轮次、不做单条截断，缺省档）；
+ *  budget:数字 = 按预算分层（最近若干轮全保真、更早轮次压缩，超预算才整轮省略）。
+ *  不传 opts = 40k 预算 + SEED_RECENT_TURNS 轮全保真的分层档。
  */
 
-import { DEFAULT_ENGINE_SWITCH_RECENT_TURNS, type PermissionOptionView, type UnifiedMessage } from '@shared/types';
+import { type PermissionOptionView, type UnifiedMessage } from '@shared/types';
+// 子代理/任务卡的判据（五引擎单一真源）—— 「结果永远保留」档要按它挑出不参与回填的卡。
+// 单向依赖：本模块只认 IR，subagentCard 也只 import @shared/types（无环，见其文件头）。
+import { isSubagentCard } from './codec/subagentCard';
 import type { HistoryImageOutcome } from './visionBridge';
 
 export const SEED_MAX_CHARS = 40_000; // 总预算（≈ 1–2 万 token，六引擎窗口均 ≥128k）
-export const SEED_RECENT_TURNS = 6; // 最近 N 轮全保真（含工具输出/补丁预览）
+/** 分层档的「最近 N 轮全保真」轮数（更早轮次压缩保留、超预算才整轮省略）。
+ *  **这是分层档的内部参数，不是「只带 N 轮」的用户档** —— 后者（`recentTurns` 显式值
+ *  与 `{mode:'recent'}`）已于 2026-09-27 按用户口径删除（它会整轮丢弃正文）。 */
+export const SEED_RECENT_TURNS = 6;
 export const SEED_FULL_TEXT_CAP = 6_000; // 全保真轮次单条正文上限
 export const SEED_TOOL_OUT_CAP = 700; // 工具输出/补丁预览上限（仅全保真轮次）
 export const SEED_OLD_TEXT_CAP = 500; // 压缩轮次正文截断
@@ -58,23 +64,38 @@ export function replaySeedBudget(windowTokens: number | undefined): number {
   const byWindow = Math.floor((windowTokens ?? 0) * 0.5);
   return Math.min(SEED_REPLAY_MAX_CHARS, Math.max(SEED_MAX_CHARS, byWindow));
 }
-/** cron auto 档降级 / 预检决策框「只带最近 N 轮」的缺省轮数 —— 单一真源在
- *  @shared/types（引擎与双端共用），这里 re-export 防两处各写一个 6。 */
-export const SEED_AUTO_RECENT_TURNS = DEFAULT_ENGINE_SWITCH_RECENT_TURNS;
-
 /** 单条上限的「无上限」哨兵：budget:'full' 时正文/工具输出/补丁/图片描述一律
  *  不截断（clip 的比较对 Infinity 恒为假，天然走原样返回分支）。 */
 const UNCAPPED = Number.POSITIVE_INFINITY;
 
-/** 种子序列化选项。缺省（不传 opts）= 今天的行为：SEED_MAX_CHARS 预算 +
- *  SEED_RECENT_TURNS 轮全保真 —— 存量调用方与存量测试不受影响。 */
+/** 种子序列化选项。缺省（不传 opts）= SEED_MAX_CHARS 预算 + SEED_RECENT_TURNS 轮
+ *  全保真的分层档（存量调用方与存量测试不受影响）。 */
 export interface SeedOptions {
   /** 数字 = 字符预算（超预算从最早轮次起整轮省略）；'full' = 全量档：不设上限、
-   *  不丢轮次、不做单条截断（信息无损，切引擎的缺省交接口径）。 */
+   *  不丢轮次、不做单条截断（信息无损）。 */
   budget?: number | 'full';
-  /** 最近 N 轮全保真（更早轮次整轮省略 + 提问摘要行）。缺省 SEED_RECENT_TURNS；
-   *  budget:'full' 时此值不起作用（全部轮次全保真）。 */
+  /** 分层档的「最近 N 轮全保真」轮数（更早轮次压缩保留、超预算才整轮省略）。
+   *  缺省 SEED_RECENT_TURNS；budget:'full' 时此值不起作用（全部轮次全保真）。
+   *  **不是「只带 N 轮」**：本参数不再有任何「整轮丢弃更早轮次」的语义 —— 显式值
+   *  也只影响「哪几轮按全保真渲染」，省略仍由预算驱动。 */
   recentTurns?: number;
+  /** 正文（提问 / 回答 / 系统行）不做单条上限（SEED_FULL_TEXT_CAP / SEED_OLD_TEXT_CAP
+   *  一律不生效）——「正文全留」档专用。注意它**只放开正文**：工具输出仍由
+   *  `toolOutputFromIndex` 决定，thinking/turn_end 照旧不入种子。 */
+  proseUncapped?: boolean;
+  /** 逐条工具输出的**保留起点**（messages 下标，含）：仅该下标及之后的工具卡
+   *  渲染输出正文，之前的只留标题行与标记（改动文件/±行数/失败/被中断）。
+   *  由 `serializeHistoryFitted` 按预算贪心算出后透传 —— 手写此字段等于手写切点，
+   *  除该函数外不应有第二个调用方。 */
+  toolOutputFromIndex?: number;
+  /** **子代理/任务卡的结果永远保留**：判据取自 codec/subagentCard 的 isSubagentCard
+   *  （五引擎单一真源），命中的卡**不受 `toolOutputFromIndex` 切点影响**，输出正文一律
+   *  完整渲染。理由：那一行的产出是「另一条会话的结论」，跨引擎续接时最不可再生；
+   *  而普通工具输出（命令回显、补丁预览）多数可由磁盘现状与改动标记推回。缺省 false =
+   *  存量口径（所有工具输出一视同仁），只有 `serializeHistoryFitted` 会打开它。
+   *  注意它**不是**免死金牌：整轮省略与尾部硬截断（正文自身超预算）照旧适用，那种
+   *  情形由 SeedStats 的 droppedTurns / truncated 如实披露。 */
+  keepSubagentOutputs?: boolean;
 }
 
 /** 序列化结果 + 本次口径统计（调用方据此写切换回执/系统公告/运行台账）。 */
@@ -87,6 +108,17 @@ export interface SeedStats {
   /** 轮内硬截断（保底轮次仍超预算 → 尾部被砍，droppedTurns 不反映它）。
    *  回执/公告据此补充披露，否则「仅带最近 N 轮」会漏报这层损失。 */
   truncated: boolean;
+  /** 保留完整输出的工具调用条数 / 只剩标题行（与改动标记）的条数 —— 只数**实际
+   *  渲染出来**的轮次（整轮省略的那些不计）。既有档位下 droppedToolOutputs 恒为 0
+   *  （输出不算计时它是 0 条）；「正文全留、工具输出按预算回填」档靠这两个数如实
+   *  披露丢了什么。 */
+  keptToolOutputs: number;
+  droppedToolOutputs: number;
+  /** 子代理/任务卡的结果条数：`keepSubagentOutputs` 打开时这些结果**全部完整保留**
+   *  （不随回填切点丢弃），故本数只随「整轮省略 / 尾部硬截断」变化 —— 数的是**实际
+   *  渲染出来**的张数。未打开该档时恒等于「有结果的子代理卡数」，供调用方判断该档
+   *  在多大程度上依赖这条规则。 */
+  keptSubagentOutputs: number;
 }
 
 function clip(s: string, max: number): string {
@@ -117,6 +149,9 @@ function seedLine(
   lastPlanId: string | undefined,
   imageDescs?: ReadonlyMap<string, HistoryImageOutcome>,
   uncapped = false,
+  /** 本条的**工具输出正文**是否保留（缺省 = full）。「正文全留、工具输出按预算
+   *  回填」档靠它把两个语义拆开：正文上限看 full/uncapped，工具输出看它。 */
+  keepOutput = full,
 ): string | null {
   switch (m.kind) {
     case 'user': {
@@ -162,11 +197,20 @@ function seedLine(
       if (m.status === 'failed') marks.push('失败');
       else if (m.status === 'canceled') marks.push('被中断');
       let line = `· [${m.toolName ?? m.toolKind}] ${m.title}${marks.length ? `（${marks.join('，')}）` : ''}`;
-      if (full) {
+      if (keepOutput) {
         // 补丁优于输出预览（编辑类工具的 patch 信息密度更高）；命令卡在结果到达前
         // 只有 command（如 dsh 的参数文本），补它作兜底，别让种子丢这一段。
         const out = m.content?.patch ?? m.content?.text ?? m.content?.command;
-        if (out?.trim()) line += `\n  ↳ ${clip(out.trim(), uncapped ? UNCAPPED : SEED_TOOL_OUT_CAP).replace(/\n/g, '\n    ')}`;
+        if (m.content?.receipt === true) {
+          // **派发回执 ≠ 结果**：回执卡的 text 是回执文案（`Background task X complete.`
+          // 之类），把原文当输出贴进种子会让接续的模型以为「活儿干完且有产出」。与
+          // codec 五引擎的守卫同口径（见 codec/subagentCard 的 subagentResultText）：
+          // 先如实标注，回执原文附在后面仅供取证。
+          const ack = out?.trim();
+          line += `\n  ↳ （派发回执：结果未回传）${ack ? ` ${clip(ack.replace(/\s+/g, ' '), SEED_OLD_TEXT_CAP)}` : ''}`;
+        } else if (out?.trim()) {
+          line += `\n  ↳ ${clip(out.trim(), uncapped ? UNCAPPED : SEED_TOOL_OUT_CAP).replace(/\n/g, '\n    ')}`;
+        }
       }
       return line;
     }
@@ -200,16 +244,18 @@ export function serializeHistoryWithStats(
   imageDescs?: ReadonlyMap<string, HistoryImageOutcome>,
   opts?: SeedOptions,
 ): SeedStats {
-  const uncapped = opts?.budget === 'full';
+  // fullMode = 全量档（无预算、不丢轮次、单条也放开）。proseUncapped 只放开**单条上限**
+  // （正文与保留下来的工具输出都按原文长度），不豁免预算与转轮省略 —— 「正文全留、
+  // 工具输出按预算回填」档要的正是这个组合：预算与省略阶梯照旧在，只是不再砍单条。
+  const fullMode = opts?.budget === 'full';
+  const uncapped = fullMode || opts?.proseUncapped === true;
   // 全量档无上限：下面所有比较对 Infinity 恒为假 = 不省略、不硬截断。
-  const budget = uncapped ? UNCAPPED : typeof opts?.budget === 'number' ? opts.budget : SEED_MAX_CHARS;
-  // recentTurns 显式给出 = 用户选定的「只带最近 N 轮」有损档：更早轮次一律
-  // 整轮省略（留提问摘要行）。不指定 = 今天的缺省口径：最近 6 轮全保真、更早
-  // 轮次压缩保留，仅超预算才从最早起整轮省略 —— 缺省路径行为与存量完全一致。
+  const budget = fullMode ? UNCAPPED : typeof opts?.budget === 'number' ? opts.budget : SEED_MAX_CHARS;
+  // recentTurns 只决定「最近 N 轮按全保真渲染」；**不再有任何整轮丢弃语义**
+  //（2026-09-27 用户口径：`{mode:'recent'}` 那套「更早轮次一律省略」已删除 ——
+  // 省略只能由预算驱动，且要走 keep-prose 的「正文全留」路径）。
   const requested = opts?.recentTurns;
-  const explicitRecent = typeof requested === 'number' && Number.isFinite(requested);
-  // 显式值夹到 ≥1（0 轮交接等于什么都不带，只可能是调用方笔误）。
-  const recentTurns = explicitRecent ? Math.max(1, Math.floor(requested as number)) : SEED_RECENT_TURNS;
+  const recentTurns = typeof requested === 'number' && Number.isFinite(requested) ? Math.max(1, Math.floor(requested)) : SEED_RECENT_TURNS;
   // 按用户提问切轮：一轮 = 一条 user 消息到下一条 user 之前（首轮前的引导消息自成一组）。
   const turns: UnifiedMessage[][] = [];
   let cur: UnifiedMessage[] = [];
@@ -232,28 +278,85 @@ export function serializeHistoryWithStats(
     if (editish) for (const loc of m.locations ?? []) edited.add(loc);
   }
 
+  // 「正文全留、工具输出按预算回填」档：输出保留起点由 serializeHistoryFitted 贪心
+  // 算出后透传（缺省 undefined = 逐条是否保留跟 full 走，存量口径不变）。这里只负责
+  // 按起点逐条决定；正文仍按 full/uncapped 渲染，两者互不影响。
+  const outputFrom = typeof opts?.toolOutputFromIndex === 'number' ? opts.toolOutputFromIndex : undefined;
+  const indexOf = outputFrom === undefined ? undefined : new Map(messages.map((m, i) => [m, i] as const));
+  // 子代理/任务卡的结果永远保留（见 SeedOptions.keepSubagentOutputs）：命中的卡不进
+  // 回填切点的裁剪面。判据用 codec/subagentCard 的 isSubagentCard —— 与五个 codec
+  // 「这张卡是不是子代理卡」同源，免得种子认一批、产物认另一批。
+  const exemptSubagent = opts?.keepSubagentOutputs === true;
+
+  // 披露计数：只数**实际渲染出来**的轮次（assemble 每次重跑都从 0 起算，被整轮省略的
+  // 轮次不会进来）—— 见 SeedStats.keptToolOutputs / droppedToolOutputs / keptSubagentOutputs。
+  let keptOutputs = 0;
+  let strippedOutputs = 0;
+  let keptSubagent = 0;
+
   const renderTurn = (turn: UnifiedMessage[], full: boolean): string =>
     turn
-      .map((m) => seedLine(m, full, lastPlanId, imageDescs, uncapped))
+      .map((m) => {
+        // byCutoff = 只看回填切点的口径（豁免不计入）；keep = 实际是否渲染输出正文。
+        const byCutoff = indexOf ? (indexOf.get(m) ?? 0) >= outputFrom! : full;
+        const subagent =
+          exemptSubagent && m.kind === 'tool_call' && m.toolKind !== 'think' && isSubagentCard(m);
+        const keep = byCutoff || subagent;
+        if (m.kind === 'tool_call' && m.toolKind !== 'think') {
+          const out = m.content?.patch ?? m.content?.text ?? m.content?.command;
+          if (typeof out === 'string' && out.trim()) {
+            if (keep) keptOutputs += 1;
+            else strippedOutputs += 1;
+            if (subagent && keep) keptSubagent += 1;
+          }
+        }
+        return seedLine(m, full, lastPlanId, imageDescs, uncapped, keep);
+      })
       .filter((l): l is string => l !== null)
       .join('\n');
 
   // 全量档：recentStart = 0 ⇒ 所有轮次都按 full 渲染（含工具输出/补丁）。
-  const recentStart = uncapped ? 0 : Math.max(0, turns.length - recentTurns);
-  // 显式 recentN 档从「最近 N 轮」起带：更早轮次直接整轮省略（这就是用户选定
-  // 的有损口径）；缺省档不预先省略，交给下面的预算循环决定（今天的口径）。
-  let dropped = explicitRecent && !uncapped ? recentStart : 0;
+  const recentStart = fullMode ? 0 : Math.max(0, turns.length - recentTurns);
+  // 省略**只由预算驱动**（下面的阶梯循环）：2026-09-27 起不再有「按用户选定轮数预先
+  // 整轮丢弃」那套语义 —— 那正是被删除的 `{mode:'recent'}` 档，与「最大可能保留信息」
+  // 的用户口径冲突。
+  let dropped = 0;
+
+  /** 在某省数下真渲一次、只看是否装得下；**把 `dropped` 与三个计数都还原** ——
+   *  它是一次探针渲染，不能污染「最终那次渲染才是统计真源」这条约定。 */
+  const renderAtFits = (n: number, limit: number): boolean => {
+    const prevDropped = dropped;
+    const snap: [number, number, number] = [keptOutputs, strippedOutputs, keptSubagent];
+    dropped = n;
+    const len = assemble().length;
+    dropped = prevDropped;
+    [keptOutputs, strippedOutputs, keptSubagent] = snap;
+    return len <= limit;
+  };
+
+  // 被省略轮次的提问摘要 —— **模板只有这一处**：assemble 拼真串、阶梯模型量长度
+  // 都用它，免得「模型算的长度」与「真拼出来的串」各写一份而悄悄漂移。
+  const Q_SEP = ' / ';
+  const Q_NONE = '（无提问记录）';
+  /** 每轮被省略时进摘要的那一问（clipped）；无 user 消息的轮次不进摘要。 */
+  const questions: (string | null)[] = turns.map((t) => {
+    const u = t.find((m) => m.kind === 'user');
+    return u ? clip(u.text.replace(/\s+/g, ' '), 60) : null;
+  });
+  const omissionLine = (n: number, joined: string): string => `…（最早 ${n} 轮已省略，其间用户问过：${joined}）`;
+  const omissionJoined = (n: number): string =>
+    questions.slice(0, n).filter((q): q is string => !!q).join(Q_SEP) || Q_NONE;
+
   const assemble = (): string => {
+    seedLadderDiagnostics.assembleCalls += 1;
+    // 三个计数**必须一起**归零：超预算时下面的省略阶梯每丢一轮就重跑一次 assemble，
+    // 漏重置任何一个都会把同一批卡重复累加（keptSubagent 曾漏在这里 —— 阶梯触发时
+    // 「子代理结论 3 条」而文本里只有 1 条，回执/分割线/预检框全跟着虚报）。
+    keptOutputs = 0;
+    strippedOutputs = 0;
+    keptSubagent = 0;
     const parts: string[] = [];
-    if (dropped > 0) {
-      // 被省略轮次不默默蒸发 —— 留提问摘要行，新引擎至少知道聊过什么。
-      const qs = turns
-        .slice(0, dropped)
-        .map((t) => t.find((m) => m.kind === 'user'))
-        .filter((m): m is Extract<UnifiedMessage, { kind: 'user' }> => !!m)
-        .map((m) => clip(m.text.replace(/\s+/g, ' '), 60));
-      parts.push(`…（最早 ${dropped} 轮已省略，其间用户问过：${qs.join(' / ') || '（无提问记录）'}）`);
-    }
+    if (dropped > 0) parts.push(omissionLine(dropped, omissionJoined(dropped))); // 被省略轮次不默默蒸发
     for (let i = dropped; i < turns.length; i++) {
       const body = renderTurn(turns[i]!, i >= recentStart);
       if (body) parts.push(body);
@@ -261,25 +364,114 @@ export function serializeHistoryWithStats(
     return parts.join('\n\n');
   };
 
-  let transcript = assemble();
-  // 超预算：从最早轮次起整轮省略（最近 N 轮保底不丢）。全量档 budget = Infinity
-  // 恒不成立 —— 不省略任何轮次。
-  while (transcript.length > budget && dropped < recentStart) {
-    dropped++;
-    transcript = assemble();
-  }
-  let truncated = false;
-  if (transcript.length > budget) {
-    // 保底轮次仍超预算（单轮超长工具输出等极端情形）— 尾部硬截断兑底。
-    // 全量档不会走到这里（无预算）。截断必须**如实披露**：droppedTurns 只数
-    // 「整轮省略」，这条是轮内截断，回执若只报轮数会漏掉这段损失。
-    transcript = `…（更早内容已截断）\n${transcript.slice(-budget)}`;
-    truncated = true;
-  }
+  /** 阶梯目标（**算术**，不逐轮重渲）：首个使文本 ≤ fitBudget 的省略轮数。
+   *
+   *  为什么要它：逐轮循环每丢一轮就重渲整段 ⇒ O(轮数²)。实测最坏形状（每轮正文都
+   *  超预算）2000 轮 / 12.5M 字符要 9.7s，且它落在**共用路径**上（缺省 40k 档、
+   *  replay、undo、export 都走）。
+   *
+   *  依据（对 assemble 结构的精确刻画，不是估算）：某个 n 下的文本 = 省略行(n) + 各轮
+   *  body 以 '\n\n' 拼接（空 body 不入 parts、不计分隔） —— 各轮 body 只与轮号有关
+   *  （`full` 判定看 i ≥ recentStart，与 n 无关），故把每轮渲一次拿到长度即可推任意 n。
+   *  **先与 dropped0 处真渲出的长度对账**：不符即模型不可信 → 返回 null，调用方退回
+   *  逐轮循环（保证正确，只是慢）。取「首个可行 n」而非数学最小 —— 与逐轮循环同语义
+   *  （文本对 n 不单调：省略一轮也会往摘要里加字）。 */
+  const firstFittingDrop = (baseLen: number): number | null => {
+    const bodies: string[] = turns.map((t, i) => renderTurn(t, i >= recentStart)); // 每轮仅此一次
+    const suffix: number[] = new Array<number>(bodies.length + 1).fill(0); // 非空 body 长度和
+    const nonEmpty: number[] = new Array<number>(bodies.length + 1).fill(0); // 非空 body 条数
+    for (let i = bodies.length - 1; i >= 0; i--) {
+      const b = bodies[i]!;
+      suffix[i] = suffix[i + 1]! + b.length;
+      nonEmpty[i] = nonEmpty[i + 1]! + (b ? 1 : 0);
+    }
+    const partsAt = (n: number): number => (n > 0 ? 1 : 0) + nonEmpty[n]!;
+    const totalAt = (n: number, joinedLen: number): number => {
+      const parts = partsAt(n);
+      if (!parts) return 0;
+      return (n > 0 ? omissionLine(n, 'x'.repeat(joinedLen)).length : 0) + suffix[n]! + 2 * (parts - 1);
+    };
+    let k = 0;
+    let sumQ = 0;
+    for (let i = 0; i < dropped; i++) {
+      const q = questions[i];
+      if (q) {
+        k += 1;
+        sumQ += q.length;
+      }
+    }
+    const joinedLen = (): number => (k > 0 ? sumQ + Q_SEP.length * (k - 1) : Q_NONE.length);
+    if (totalAt(dropped, joinedLen()) !== baseLen) return null; // 对账不符：模型不可信
+    for (let n = dropped + 1; n <= recentStart; n++) {
+      const q = questions[n - 1];
+      if (q) {
+        k += 1;
+        sumQ += q.length;
+      }
+      if (totalAt(n, joinedLen()) <= fitBudget) return n;
+    }
+    return recentStart; // 走到头仍装不下：与逐轮循环同终点（随后由截断分支兜底）
+  };
 
+  // 信封的固定开销（不含 transcript）：预算判的是**返回的整段文本**，不是光杆正文 ——
+  // SEED_MAX_CHARS 的注释写的就是「总预算」，信封与截断前缀必须算在内，否则每次
+  // 都在预算之外多带 ~141 字（超窗种子恰好卡在可用窗口边界时，吃掉的正是给系统提示
+  // 留的预留）。overview 参与拼接但不随省略变化，故一次性算好。
   const overview = edited.size
     ? `本会话此前已改动的文件（磁盘上即当前状态）：\n${[...edited].slice(0, 40).join('\n')}\n\n`
     : '';
+  const overhead =
+    [
+      '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
+      '<history>',
+      '',
+      '</history>',
+      '历史中的工具调用与文件改动都已真实执行完毕，请勿重复执行；磁盘文件以当前实际内容为准。',
+      '请基于以上上下文回答用户接下来的消息。',
+    ].join('\n').length + overview.length;
+  const fitBudget = budget - overhead; // 正文自己的可用额度（budget 为 Infinity 时仍是 Infinity）
+
+  let transcript = assemble();
+  // 超预算：从最早轮次起整轮省略（最近 N 轮保底不丢）。全量档 budget = Infinity
+  // 恒不成立 —— 不省略任何轮次。
+  // 先**算术**求目标省数（不逐轮重渲，见 firstFittingDrop），再渲一次并把结果与预算
+  // 对账；模型不可信/不符预期就退回下面的逐轮循环 —— 那条路慢但绝对正确，是兜底。
+  if (transcript.length > fitBudget && dropped < recentStart) {
+    const startDropped = dropped;
+    const target = firstFittingDrop(transcript.length);
+    if (target !== null && target > startDropped) {
+      seedLadderDiagnostics.modelHits += 1;
+      dropped = target;
+      transcript = assemble();
+      // 反向验证（模型偏保守 ⇒ 白省了几轮）：target−1 处真渲应**仍装不下**；装得下就
+      // **有界回退**继续往少省的方向退。模型精确时一次都不触发（target 就是首个可行
+      // 省数 ⇒ target−1 必然装不下），只在渲染口径漂移时才有代价，且每次多渲的都是
+      // 「丢弃后剩下的那段」（≈ 预算大小，与历史总量无关）。单次检查只能挡一轮漂移，
+      // 跨越 ≥2 轮的漂移会白省正文 —— 故写成循环而不是 if。
+      while (dropped - 1 > startDropped && renderAtFits(dropped - 1, fitBudget)) {
+        seedLadderDiagnostics.modelPessimistic += 1;
+        dropped -= 1;
+      }
+      if (dropped !== target) transcript = assemble(); // 退过步才有必要重渲（计数真源=最终那次）
+    }
+    while (transcript.length > fitBudget && dropped < recentStart) {
+      seedLadderDiagnostics.loopFallbacks += 1;
+      dropped++;
+      transcript = assemble();
+    }
+  }
+  let truncated = false;
+  if (transcript.length > fitBudget) {
+    // 保底轮次仍超预算（单轮超长工具输出等极端情形）— 尾部硬截断兑底。
+    // 全量档不会走到这里（无预算）。截断必须**如实披露**：droppedTurns 只数
+    // 「整轮省略」，这条是轮内截断，回执若只报轮数会漏掉这段损失。
+    // keep = 正文还能留多少：夹到 0 起，**不写 `slice(-keep)`**（keep=0 时 slice(-0)
+    // 等于 slice(0)，会把整段正文原样留下 —— 预算极小时反而最长的那个陷阱）。
+    const marker = '…（更早内容已截断）\n';
+    const keep = Math.max(0, fitBudget - marker.length);
+    transcript = keep > 0 ? `${marker}${transcript.slice(-keep)}` : marker.trimEnd();
+    truncated = true;
+  }
 
   const text = [
     '以下是本会话此前的对话与执行历史（可能由另一个 AI 引擎执行），请接续上下文继续工作：',
@@ -293,7 +485,15 @@ export function serializeHistoryWithStats(
   // turns/droppedTurns 是**历史口径**（含被省略的轮次），供回执与台账披露；
   // 信封文本不计入 seedChars 之外的任何语义。truncated = 轮内硬截断（droppedTurns
   // 不含它），调用方的回执/公告必须一并披露。
-  return { text, turns: turns.length, droppedTurns: dropped, truncated };
+  return {
+    text,
+    turns: turns.length,
+    droppedTurns: dropped,
+    truncated,
+    keptToolOutputs: keptOutputs,
+    droppedToolOutputs: strippedOutputs,
+    keptSubagentOutputs: keptSubagent,
+  };
 }
 
 /** 缺省档薄封装（存量调用方与测试的唯一入口）：等价于
@@ -303,4 +503,176 @@ export function serializeHistory(
   imageDescs?: ReadonlyMap<string, HistoryImageOutcome>,
 ): string {
   return serializeHistoryWithStats(messages, imageDescs).text;
+}
+
+/** 「正文全留、工具输出按预算回填」档的**预算真源**（字符）= 目标窗口扣除引擎自身
+ *  开销预留后的可用部分（窗内还要装系统提示、工具定义与模型输出）。窗口未知 →
+ *  回落 SEED_MAX_CHARS：不取「窗口一半」那种保守，因为该档只在**窗口已知**（预检
+ *  能算出 ratio）时才会被提供给用户 —— 窗口未知时双端**不给这一档**（说明原因后
+ *  只剩「取消」），故地板只在「无窗口的自动路径」（cron 降级 / fork）上被用到。
+ *
+ *  **已知边界**：地板（SEED_MAX_CHARS）优先于「不超过可用窗口」—— `window=50k` 时
+ *  预算是 40k 而可用只有 37.5k，理论上这条出路在小窗口上仍可能超窗。现实六个引擎
+ *  窗口都 ≥128k（该档又只在 over 档、窗口已知时提供），故保留地板而不夹这一刀：
+ *  夹了会让「预算」这个数在双端文案里变得难以解释。 */
+export function handoverSeedBudget(windowTokens: number | undefined): number {
+  if (!windowTokens || windowTokens <= 0) return SEED_MAX_CHARS;
+  return Math.max(SEED_MAX_CHARS, Math.floor(windowTokens * (1 - SEED_RESERVE_RATIO)));
+}
+
+/** 「正文全留、工具输出按预算回填」档 —— 大历史切引擎的出路（预检 over 档的推荐项）。
+ *
+ *  口径（与既有档位的关系）：
+ *   · **全部轮次都带**：每轮的提问与回答正文、每一条工具调用行（工具名 + 标题 +
+ *     改动标记 / 失败 / 被中断 / ±行数）都在 —— 「聊过什么、做过什么」不丢；
+ *   · **只把工具输出正文**（命令输出 / 补丁预览 / 子代理产出）按 `budgetChars` 从最新
+ *     往回保留，更早的那些只剩上面那一行 —— 丢的是「那一步的原文」；
+ *   · **子代理/任务卡的结果永远保留**（用户口径，见 SeedOptions.keepSubagentOutputs）：
+ *     那一行产出是「另一条会话的结论」，跨引擎续接时最不可再生，故不受切点裁剪；
+ *   · 切点**自动**：见下。
+ *
+ *  切点算法（**贪心 + 自校**，见 `cutoffByGreedy`）：切点只会落在「某条工具调用的
+ *  输出被计入 / 不计入」之间，而每条输出的贡献**恰好等于它自己那一段文本**（正文与
+ *  标题行不随切点变），所以能一次性算出全部候选起点对应的长度，从最早往回丢到刚好装下
+ *  —— 与二分找**同一个**最小可行起点，但只需 1 次地板量尺 + 1 次真渲染，而不是
+ *  log2(N) 次全量序列化（70M 字符级历史实测 4s → 约 1s，且不再阻塞主进程）。
+ *  仍以**真渲染**为准：算出的起点会再真渲染一次并与预测长度逐字符对账，不符就退回
+ *  二分（`fittedByBinarySearch`）—— 预测只是省算力的手段，**口径真源永远是渲染本身**。
+ *  若固定成本（正文本身）已超预算，起点退化为「一条输出都不带」，此时才回落到既有
+ *  阶梯：先从最早整轮省略（droppedTurns）、仍超则尾部硬截断（truncated），两者都由
+ *  SeedStats 如实回报。
+ *
+ *  为什么单开函数而不是给调用方开选项：**预检框显示的取舍必须与实际生成的种子同源**，
+ *  两处各算一次等于允许两个数字漂移。 */
+export function serializeHistoryFitted(
+  messages: UnifiedMessage[],
+  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
+  budgetChars: number,
+): SeedStats {
+  // 量尺与产出**同一个开关**（keepSubagentOutputs:true 两处都开）：子代理输出豁免切点，
+  // 若只在产出侧打开，量出的长度就不含这批豁免 → 切点偏晚、真种子超预算。
+  const sizeAt = (k: number): number =>
+    serializeHistoryWithStats(messages, imageDescs, { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true })
+      .text.length;
+  // **地板必须是实测渲染量**（不是估算）：`lo === messages.length` 那一支不自校，
+  // 它成立全靠「floor 是真渲染量的 + delta ≥ 0 ⇒ floor > 预算时丢光是唯一可行解」。
+  // 若哪天把这里换成估算/近似量尺，那条分支立刻失效。
+  const floor = sizeAt(messages.length); // 地板：只带正文 + 标题行 + 子代理输出（豁免恒在）
+  seedFittedDiagnostics.floorMeasurements += 1;
+  const cut = cutoffByGreedy(messages, imageDescs, budgetChars, floor);
+  const fitted = renderFitted(messages, imageDescs, budgetChars, cut.lo);
+  // 自校：预测与实际不符 → 退回二分。判据不能只比长度：预测偏低时真渲染会溢出并被
+  // 尾部硬截断，而截断后的**长度恰好等于预算**（见预算口径），于是「预测 = 预算」与
+  // 「真值 = 预算」长度相等而内容不同 —— 只比长度就漏过去了（结果是多留一张卡并白截
+  // 一段）。`lo < n` 时预测若正确则该档不可能截断，故 truncated 为真即证明预测有偏。
+  // 两条判据都只在**渲染口径漂移**时触发，正常路径永不发生；留着是因为预检框的数字要当承诺用。
+  if (cut.lo < messages.length && (fitted.truncated || fitted.text.length !== cut.predicted)) {
+    seedFittedDiagnostics.binaryFallbacks += 1;
+    return fittedByBinarySearch(messages, imageDescs, budgetChars);
+  }
+  seedFittedDiagnostics.greedyHits += 1;
+  return fitted;
+}
+
+/** **诊断计数（只读，不参与任何行为）**：单测用它核实「贪心 + 自校」这条快路径真的被
+ *  走到，而不是每次都退化去兜底二分 —— 兜底**正确但慢**，只看返回的文本分辨不出来
+ *  （正是「优化悄悄失效而测试全绿」的那类）。 */
+export const seedFittedDiagnostics = { floorMeasurements: 0, greedyHits: 0, binaryFallbacks: 0 };
+
+/** 整轮省略阶梯的诊断计数（同上，只读）：`assembleCalls` 是**渲染整段的次数** ——
+ *  逐轮循环每丢一轮就重渲一次，修好后一位数就够（模型命中 + 两侧验证 + 收尾）。
+ *  用例据它钉住「阶梯不再逐轮重渲」，否则「优化悄悄失效」在文本上完全看不出来。 */
+export const seedLadderDiagnostics = { assembleCalls: 0, modelHits: 0, modelPessimistic: 0, loopFallbacks: 0 };
+
+/** 按起点真渲染（预检与 fork 共用的唯一产出面）。 */
+function renderFitted(
+  messages: UnifiedMessage[],
+  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
+  budgetChars: number,
+  lo: number,
+): SeedStats {
+  return serializeHistoryWithStats(messages, imageDescs, {
+    budget: budgetChars,
+    proseUncapped: true,
+    toolOutputFromIndex: lo,
+    keepSubagentOutputs: true,
+  });
+}
+
+/** 二分切点（原实现，逐字保留）：长度对起点单调不增，收敛到**最小可行起点**。
+ *  只在贪心自校不符时作兜底 —— 它用真文本量，逻辑最直白，代价是 log2(N) 次全量序列化。
+ *  hi 侧不是「零输出」而是**只带子代理输出**（豁免项恒在）：连它都超预算时收敛到
+ *  hi = messages.length，由既有阶梯（整轮省略 → 尾部硬截断）兜底并如实披露。 */
+function fittedByBinarySearch(
+  messages: UnifiedMessage[],
+  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
+  budgetChars: number,
+): SeedStats {
+  const sizeAt = (k: number): number =>
+    serializeHistoryWithStats(messages, imageDescs, { budget: 'full', toolOutputFromIndex: k, keepSubagentOutputs: true })
+      .text.length;
+  let lo = 0;
+  let hi = messages.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (sizeAt(mid) <= budgetChars) hi = mid;
+    else lo = mid + 1;
+  }
+  return renderFitted(messages, imageDescs, budgetChars, lo);
+}
+
+/** 贪心求切点：返回最小可行起点 `lo` 与该起点下的**预测**总长度。
+ *
+ *  依据（对当前渲染结构的精确刻画，不是估算）：
+ *   · 一条工具调用的行文本 = 「标题行」+（保留输出时再追加输出块），而**输出块只由它
+ *     自己那段内容决定**（`seedLine` 的同一次调用、只差 keepOutput 一个开关）；
+ *   · 行与行、轮与轮之间的分隔符与切点无关。
+ *  于是 total(lo) = 地板 + Σ{下标 ≥ lo 且不豁免的卡} 该卡输出块长度，逐条**从最早往
+ *  回丢**到刚好 ≤ 预算，即得最小可行起点（与二分同解）。
+ *
+ *  代价：每条候选卡两次 `seedLine`（只渲染它自己那一段），不再反复整份序列化。
+ *  注意它**只提供切点与预测值**，最终文本一律由 `renderFitted` 真渲染产出。 */
+function cutoffByGreedy(
+  messages: UnifiedMessage[],
+  imageDescs: ReadonlyMap<string, HistoryImageOutcome> | undefined,
+  budgetChars: number,
+  floor: number,
+): { lo: number; predicted: number } {
+  const lastPlanId = [...messages].reverse().find((m) => m.kind === 'plan')?.id;
+  const droppable: { index: number; delta: number }[] = [];
+  messages.forEach((m, index) => {
+    if (m.kind !== 'tool_call' || m.toolKind === 'think') return;
+    const raw = m.content?.patch ?? m.content?.text ?? m.content?.command;
+    const hasOut = typeof raw === 'string' && raw.trim().length > 0;
+    // 候选面必须与**渲染**逐条对齐：派发回执卡即使一个字都没有 `content.text`，只要
+    // `receipt === true` 就会渲染一行「（派发回执：结果未回传）」（真实形状：
+    // AntigravityAdapter 的 detached 回执卡 = { progress, receipt: true, bgTracking }）。
+    // 只按「有 text」筛会漏掉它的差额 → 预测偏低（自校能兜住，但白付一次兜底）。
+    if (!hasOut && m.content?.receipt !== true) return;
+    if (isSubagentCard(m)) return; // 豁免项恒在，不进裁剪面（见 keepSubagentOutputs）
+    // `full` 只影响 keepOutput 的缺省值与正文上限；后者被 uncapped=true 覆盖，前者此处
+    // 显式给出 —— 故这条差值对 full 的取值不敏感（若将来不再成立，自校会兜住）。
+    const withOut = seedLine(m, true, lastPlanId, imageDescs, true, true);
+    const withoutOut = seedLine(m, true, lastPlanId, imageDescs, true, false);
+    if (withOut === null || withoutOut === null) return;
+    droppable.push({ index, delta: withOut.length - withoutOut.length });
+  });
+  let kept = droppable.reduce((sum, c) => sum + c.delta, 0);
+  let lo = 0;
+  if (floor + kept > budgetChars) {
+    // 从最早的那条开始丢，第一次装下处即最小可行起点（再往后的起点只会更宽松）。
+    lo = messages.length;
+    for (const c of droppable) {
+      kept -= c.delta;
+      if (floor + kept <= budgetChars) {
+        lo = c.index + 1;
+        break;
+      }
+    }
+  }
+  // 预测值取**从 lo 起实际保留的那些卡**，含豁免项（它们始终在场），与真渲染对账用。
+  const predicted =
+    floor +
+    droppable.filter((c) => c.index >= lo).reduce((sum, c) => sum + c.delta, 0);
+  return { lo, predicted };
 }

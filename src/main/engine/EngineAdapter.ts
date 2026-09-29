@@ -123,7 +123,11 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
    * 见 SessionManager.trackUsageCheckpoint）。必须与该适配器 finishTurn 构造
    * UsageInfo 的口径逐字段一致（codex 语义：inputTokens 含 cachedInputTokens
    * 子集）；纯只读——不得清空/消费任何累计槽；无可靠中途累计时返回 null
-   * 或不实现（omp / kimi ACP / antigravity 缺席）。
+   * 或不实现（kimi ACP / antigravity 缺席）。
+   *
+   * omp 实现在此处**额外**承担一件事：异步子代理的用量只能从子代理转写文件采集
+   * （引擎不折进父会话，见 `omp/subagentUsage`），故快照前必须先收一次增量 ——
+   * 否则中断/后台回合的子代理 token 会整块漏账。
    */
   snapshotInFlightUsage?(): InFlightUsageSnapshot | null;
   /**
@@ -148,6 +152,27 @@ command?(name: string, args: string, attachments?: string[], path?: string, isSk
   setContextWindow?(size: number): void;
   /** Kill the engine process and release resources. */
   dispose(): Promise<void>;
+
+  /**
+   * **协议级**原生交接的通道句柄（可选；缺席 = 该适配器不提供协议级注入面）。
+   *
+   * 谁用：`NativeCodec.inject`（只有 inject 没有 encode 的那类 codec，把历史注入
+   * 一个**已存在**的引擎会话）。什么时候调：`SessionManager.startRuntimeInner` 在
+   * `start()` 建好会话之后、首条 prompt 之前，且 meta 上有
+   * `nativeHandoverPending` 标记时（见该字段注释）。
+   *
+   * 形状是**不透明的**（`unknown`）：各 codec 自知它要什么，调用方只做搬运、不解释
+   * 内容 —— 这样 `SessionManager` 不必认识任何引擎协议（与「引擎差异全在 codec /
+   * 适配器里」的既有分层一致）。**已实现的形状只有一个**：opencode 的
+   * `OpencodeInjectTransport`（`src/main/engine/codec/opencodeCodec.ts` 头部有完整
+   * 契约：`sessionModel / nextSeq? / replay / readMessages`），由
+   * `OpencodeAdapter.nativeInjectTransport()` 实现。通用层**刻意不 import 它的类型**
+   * （那会把某个引擎的协议泄进引擎无关的接口）。
+   *
+   * **不参与能力快照**（`SessionManager` 的能力快照是显式键表，不是
+   * `Object.keys(adapter)`）—— 加了这个成员不会凭空造出 UI 能力位。
+   */
+  nativeInjectTransport?(): unknown;
 }
 
 export type EngineEventSink = (event: EngineEvent) => void;

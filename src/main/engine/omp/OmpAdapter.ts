@@ -46,12 +46,14 @@ import {
   type Client,
   type CreateElicitationRequest,
   type CreateElicitationResponse,
+  type ElicitationPropertySchema,
   type McpServer,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionNotification,
 } from '@agentclientprotocol/sdk';
 
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type {
   EngineEvent,
   PermissionMode,
@@ -62,8 +64,8 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { shellCommandTitle } from '@shared/shellCommand';
-import type { EngineAdapter, EngineEventSink } from '../EngineAdapter';
+import { shellCommandTitle, stripEchoedCommand } from '@shared/shellCommand';
+import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import {
   SettledTools,
   buildToolCard,
@@ -83,8 +85,22 @@ import { compatAudit } from '../compatAudit';
 import { log } from '../../log/logger';
 import { formatCompactionTitle } from '../compactionFormat';
 import { resolveOmpCli, ompSpawnEnv } from './resolveOmp';
+import { SubagentUsageTracker, ompSubagentRoot } from './subagentUsage';
 
 const INIT_TIMEOUT_MS = 30_000;
+/** resume/load 的**独立**超时（2026-09-26）：实测成功 resume 的 p99=59.3s、max=78.7s
+ *  —— 对健康机器校准的 30s 会把大量**本可成功**的恢复误判为失败并降级新建会话。
+ *  为什么只有 omp 需要：它是唯一每次 resume 都要付完整冷启动（bun + 22MB cli.js +
+ *  对所有配置 provider 做网络发现）的引擎，其余引擎 p99 均在 1s 内（claude 314ms /
+ *  codex 11.7s / dsh 17.2s）。initialize/newSession/fork 仍走 30s 快死。 */
+const RESUME_TIMEOUT_MS = 75_000;
+/** resume 首轮超时后的**宽限**：`withTimeout` 是裸 Promise.race、**不取消**在途请求 ——
+ *  超时那一刻服务端往往仍在推进（真机事故：判死后 30s 引擎才就绪）。故对**同一个
+ *  promise** 再等一段，宽限内回来即算成功（不换 id、不发红条、不丢上下文）。
+ *  零协议成本；进程真死时 ACP SDK 在连接关闭时立即 reject，不会白等满宽限。 */
+const RESUME_GRACE_MS = 45_000;
+/** withTimeout 抛出的超时错误标记（调用方据此区分「超时」与「真错误」）。 */
+const ACP_TIMEOUT_CODE = 'ACP_TIMEOUT';
 /** 后台自发回合的静默收尾窗口（无更多事件即判定该 background 回合结束）。 */
 const BACKGROUND_QUIET_MS = 1_500;
 /** omp bash 自动后台化的派发回执文本标记（实测：真后台化的工具卡终态文本
@@ -209,12 +225,45 @@ interface PendingPermission {
   resolve: (r: RequestPermissionResponse) => void;
 }
 
-/** ACP elicitation（表单）挂起项：OMP 在 plan 提案等交互上走此通道。 */
-interface PendingElicitation {
-  resolve: (r: CreateElicitationResponse) => void;
-  /** requestedSchema.properties.value.type — 应答时把 optionId 还原成协议值。 */
-  valueKind: 'string' | 'boolean' | 'number' | 'integer';
+/** ask 工具（AskUserQuestion 桥）表单里的一问（引擎 `askDialog` schema 形态）。 */
+interface AskQuestion {
+  /** 协议键：`q<N>`（选项答案）。 */
+  key: string;
+  /** 配套自由文本键：`q<N>__other`。 */
+  otherKey: string;
+  question: string;
+  /** 题头（引擎 schema 的 `description`）——进卡面富正文。 */
+  header?: string;
+  options: Array<{ label: string; description?: string }>;
+  multi: boolean;
+  /** 引擎给的推荐项（单选 `default` / 多选 `default[]`）；无人值守时优先选它。 */
+  recommended?: string[];
 }
+
+/** ACP elicitation（表单）挂起项：OMP 在 plan 提案 / ask 工具提问上走此通道。
+ *  **两条形态互斥、必须分流**：`value`（select/confirm/input 单值）与
+ *  `q<N>`（ask 工具多问）—— 只认前者会把后者判成「无 value 属性」静默 cancel，
+ *  而引擎的 ask 工具把 cancel 当用户取消并 abort 整个回合（见 onElicitation）。 */
+type PendingElicitation =
+  | {
+      kind: 'value';
+      resolve: (r: CreateElicitationResponse) => void;
+      /** requestedSchema.properties.value.type — 应答时把 optionId 还原成协议值。 */
+      valueKind: 'string' | 'boolean' | 'number' | 'integer';
+    }
+  | {
+      kind: 'ask';
+      resolve: (r: CreateElicitationResponse) => void;
+      questions: AskQuestion[];
+      /** 已答键（`q<N>` / `q<N>__other`）→ 协议值；收齐后一次性 accept。 */
+      answers: Record<string, string | string[]>;
+    };
+
+/** 单值 elicitation 挂起项（`value` 属性形态）。 */
+type ValueElicitation = Extract<PendingElicitation, { kind: 'value' }>;
+
+/** form 模式 elicitation 请求（`requestedSchema` 只在 form 分支存在）。 */
+type FormElicitationRequest = Extract<CreateElicitationRequest, { mode: 'form' }>;
 
 /** `local://<slug>-plan.md` 计划制品缓存：write 入参原文 + 结果中的真实路径。 */
 interface PlanArtifact {
@@ -265,6 +314,12 @@ export class OmpAdapter implements EngineAdapter {
    *  which ensureBackgroundTurn would fold into a NEW background turn and
    *  persist duplicated history on every resume -- prefer resume, never load. */
   private resumeCap = false;
+  /** 启动分段计时（S2 诊断留痕）：spawn→initialize 完成、以及 initialize→resume 的
+   *  两段耗时。真机事故里定位最贵的就是「进程没起」与「resume 慢」分不开 —— 有了这两个
+   *  数，下次一眼可判（见 openSession 的 warn/info）。 */
+  private lastSpawnTs: number | undefined;
+  private lastInitDoneTs: number | undefined;
+  private lastSpawnToInitMs: number | undefined;
   /** Legacy-omp fallback marker: while a session/load call is in flight its
    *  history-replay notifications are dropped (see loadSessionSuppressed). */
   private suppressReplay = false;
@@ -273,6 +328,11 @@ export class OmpAdapter implements EngineAdapter {
    *  omp 的 prompt.usage 是**回合增量**（引擎侧已基线差分），故只 `addRaw` 进账，
    *  绝不在此差分/累积。 */
   private readonly turnUsage = new TurnUsageAccumulator();
+  /** **异步**子代理用量采集（见 `./subagentUsage`）：omp 不把异步 spawn 的 token
+   *  折进父会话，只能从子代理转写文件增量采集。采集到的量按子代理**自己的模型名**
+   *  并入出账回合的分账槽（`turnUsage.add(..., { model })`）——于是「对话累计」与
+   *  「按模型表」同时补上这块，且 Σ段 ≡ 总量仍由累积器结构性保证。 */
+  private readonly subagentUsage = new SubagentUsageTracker(() => ompSubagentRoot(this.opts.cwd, this.sessionId));
   private lastUsage: { used: number; size: number } | undefined;
   private turnOutputChars = 0;
   /** 回合内主文本流缓冲（== text.delta 原文拼接，截顶防超大回复占内存）——
@@ -360,6 +420,13 @@ export class OmpAdapter implements EngineAdapter {
   /** 已回填的产物正文长度（key = 子卡 toolCallId）：只许变长 —— 同一信封会在
    *  快照卡 / `read agent://X` 卡里反复出现，短的预览不得覆盖先前更全的正文。 */
   private readonly subagentResultLen = new Map<string, number>();
+  /** 命令回显台账（key = toolCallId → 引擎 title 原文）：omp 的
+   *  `tool_execution_end` / `tool_execution_update` 帧**不带 title 与 kind**
+   *  （只有 `tool_execution_start` 首帧带，实证 acp-event-mapper.ts）—— 而
+   *  回显段与真实结果正是这两帧合出来的。故只认首帧登记的原文，末帧据此剥回显
+   *  （`@shared/shellCommand` 的 stripEchoedCommand；判据=逐字节相等+换行边界，
+   *  不做启发式）。 */
+  private readonly echoCommands = new Map<string, string>();
   /** 已发过卡的是子代理卡 id：后续帧常无 rawInput（isTask 形态判定失效），
    *  agentId 学习与产物回填只有靠这张表才认得出「这 id 是张子代理卡」。 */
   private readonly subagentCardIds = new Set<string>();
@@ -371,6 +438,8 @@ export class OmpAdapter implements EngineAdapter {
   private readonly splitter = new ThinkSplitter();
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingElicitations = new Map<string, PendingElicitation>();
+  /** ask 工具多问流程的出卡步骤（`<uiId>#<idx>` → uiId+下标），应答据此回填。 */
+  private readonly askSteps = new Map<string, { uiId: string; idx: number }>();
   private readonly planArtifacts = new Map<string, PlanArtifact>();
   private readonly stderrTail: string[] = [];
 
@@ -480,6 +549,7 @@ export class OmpAdapter implements EngineAdapter {
     const stream = ndJsonStream(Writable.toWeb(child.stdin), Readable.toWeb(child.stdout));
     this.client = new ClientSideConnection(() => this.buildClient(), stream);
 
+    this.lastSpawnTs = Date.now();
     const initRes = await withTimeout(
       this.client.initialize({
         protocolVersion: 1,
@@ -488,6 +558,8 @@ export class OmpAdapter implements EngineAdapter {
       INIT_TIMEOUT_MS,
       'ACP initialize',
     );
+    this.lastInitDoneTs = Date.now();
+    this.lastSpawnToInitMs = this.lastInitDoneTs - this.lastSpawnTs;
     this.imagePromptCap =
       (initRes as { agentCapabilities?: { promptCapabilities?: { image?: boolean } } })
         .agentCapabilities?.promptCapabilities?.image === true;
@@ -497,6 +569,9 @@ export class OmpAdapter implements EngineAdapter {
 
     const sess = await this.openSession();
     this.sessionId = sess.sessionId;
+    // 子代理用量采集基线：此刻之前出生的子代理转写已由上一实例（或引擎自身折叠）
+    // 交代过，只采本次实例盯上之后的增量 —— 供 resume/重启后不重复吞旧内容。
+    this.subagentUsage.begin();
     // resume 回来的引擎会话保留其持久化模型（--model flag 不覆盖 resume 的存储
     // 配置），与期望模型不符时启动后对齐 —— 典型现场：cron switchEngine 同引擎
     // 目标在适配器挂起期 setModel 只落了 meta，resume 后引擎仍在跑旧模型（显示
@@ -529,13 +604,41 @@ export class OmpAdapter implements EngineAdapter {
   private async openSession(): Promise<{ sessionId: string; configOptions?: unknown }> {
     const client = this.client!;
     if (this.resumeSessionId) {
+      // 提到 try 外：外层 catch 的失败日志也要报「等了多久」（见下）。
+      const resumeSentTs = Date.now();
       try {
         const params = { sessionId: this.resumeSessionId, cwd: this.opts.cwd, mcpServers: this.opts.mcpServers ?? [] };
-        const res = await withTimeout(
-          this.resumeCap ? client.resumeSession(params as never) : this.loadSessionSuppressed(params),
-          INIT_TIMEOUT_MS,
-          this.resumeCap ? 'ACP session/resume' : 'ACP session/load (replay suppressed)',
-        );
+        const tag = this.resumeCap ? 'ACP session/resume' : 'ACP session/load (replay suppressed)';
+        // **同一个 promise** 先按 resume 超时等，超时后再宽限等一次 —— 不重发请求
+        //（同连接叠第二个 session/resume 有 already-in-use 类冲突风险），而是继续等
+        // 那份仍在途的请求（withTimeout 是裸 race、不取消）。
+        const p = this.resumeCap ? client.resumeSession(params as never) : this.loadSessionSuppressed(params);
+        let res: unknown;
+        try {
+          res = await withTimeout(p, RESUME_TIMEOUT_MS, tag);
+        } catch (err) {
+          const isTimeout = (err as { code?: string } | null)?.code === ACP_TIMEOUT_CODE;
+          // 仅「超时 + 未 disposed」才宽限：真错误（SDK reject / RPC 拒绝）重等是白等，
+          // disposed（starting 窗口点回退）必须立即抛出让 start() 快速失败。
+          if (!isTimeout || this.disposed) throw err;
+          log.warn('engine.omp', 'session resume exceeded timeout — granting grace on the same in-flight request', {
+            sessionId: this.resumeSessionId,
+            timeoutMs: RESUME_TIMEOUT_MS,
+            graceMs: RESUME_GRACE_MS,
+            spawnToInitMs: this.lastSpawnToInitMs,
+            initToResumeMs: resumeSentTs - (this.lastInitDoneTs ?? resumeSentTs),
+          });
+          res = await withTimeout(p, RESUME_GRACE_MS, `${tag} (grace)`);
+        }
+        const waited = Date.now() - resumeSentTs;
+        if (waited > INIT_TIMEOUT_MS) {
+          // 慢成功也要留痕：这是「30s 线太紧」的直接证据，回归归因靠它。
+          log.info('engine.omp', 'session resume succeeded slowly', {
+            sessionId: this.resumeSessionId,
+            resumeWaitMs: waited,
+            spawnToInitMs: this.lastSpawnToInitMs,
+          });
+        }
         return {
           sessionId: this.resumeSessionId,
           configOptions: (res as { configOptions?: unknown }).configOptions,
@@ -554,6 +657,13 @@ export class OmpAdapter implements EngineAdapter {
             message: `${L('会话恢复失败，已新建会话继续（历史上下文不在引擎侧）', 'Session resume failed — started a new session (history context is not engine-side)')}: ${errorMessage(err)}`,
           });
         }
+        log.warn('engine.omp', 'session resume failed — falling back to a fresh session', {
+          sessionId: this.resumeSessionId,
+          resumeWaitMs: Date.now() - resumeSentTs,
+          spawnToInitMs: this.lastSpawnToInitMs,
+          initToResumeMs: resumeSentTs - (this.lastInitDoneTs ?? resumeSentTs),
+          error: errorMessage(err),
+        });
       }
     }
     const sess = await withTimeout(
@@ -578,8 +688,19 @@ export class OmpAdapter implements EngineAdapter {
     }
   }
 
+  /** 在途用量快照（error/background 收尾终账、优雅退出冲账、周期检查点统一取它）。
+   *  与出账行同源（`turnUsage.snapshot`，见 `../turnUsage`）——**先把异步子代理的
+   *  新增量收进来再快照**，否则中断/后台回合的终账会把子代理那块整个漏掉（那正是
+   *  本引擎唯一能拿到子代理 token 的通道）。采集是增量语义，与出账路径共享同一
+   *  offset，多取不重复计。 */
+  snapshotInFlightUsage(): InFlightUsageSnapshot | null {
+    this.absorbSubagentUsage();
+    return this.turnUsage.snapshot();
+  }
+
   async dispose(): Promise<void> {
     this.disposed = true;
+    this.echoCommands.clear();
     this.turnWatchdog.disarm();
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     if (this.bgLifetimeTimer) clearTimeout(this.bgLifetimeTimer);
@@ -592,9 +713,12 @@ export class OmpAdapter implements EngineAdapter {
       pending.resolve({ action: 'cancel' });
       this.pendingElicitations.delete(id);
     }
+    this.askSteps.clear();
     if (this.child) killEngineTree(this.child);
     this.child = undefined;
     this.client = undefined;
+    // 子代理用量台账随实例销毁（新实例 `begin()` 重新立基线，绝不跨实例重放）。
+    this.subagentUsage.clear();
   }
 
   // ------------------------------------------------------------- actions
@@ -617,6 +741,7 @@ export class OmpAdapter implements EngineAdapter {
     const turnId = ++this.turnId;
     this.turnUsage.reset();
     this.turnToolCallIds.clear();
+    this.echoCommands.clear(); // 回显台账逐回合清（命令原文只在当回合的末帧复用）
     this.splitter.reset();
     this.promptCancelRequested = false;
     this.promptActive = true;
@@ -732,6 +857,11 @@ export class OmpAdapter implements EngineAdapter {
       //（SessionManager 直取 u.inputTokens）因此不再差一份缓存。
       // 上下文水位只存不参与算术，两分支同源（usage_update 快照 lastUsage）。
       this.turnUsage.setContext({ used: this.lastUsage?.used, max: this.lastUsage?.size || undefined });
+      // 异步子代理用量（唯一来源 = 子代理转写文件，见 `./subagentUsage`）：omp 不把它
+      // 折进父会话，故此处在出账前采集增量并入账 —— 按子代理**自己的模型名**进分账槽，
+      // 于是「本对话累计」与「按模型表」同时补上，且 Σ段 ≡ 总量由累积器保证。
+      // 三个出账分支（真实/水位兜底/纯估算）之前统一入账，故后续任何一条路径都带上它。
+      this.absorbSubagentUsage();
       const turnApiCalls = Math.max(1, 1 + this.turnToolCallIds.size);
       const resUsage = (res as { usage?: Record<string, unknown> }).usage;
       let usage: UsageInfo | undefined;
@@ -957,7 +1087,14 @@ export class OmpAdapter implements EngineAdapter {
     if (!this.promptActive) return;
     // 同 kimi ACP：挂起权限/elicitation 一并取消，避免引擎停在等待授权上。
     for (const requestId of [...this.pendingPermissions.keys()]) this.answerPermission(requestId);
-    for (const requestId of [...this.pendingElicitations.keys()]) this.answerPermission(requestId);
+    // ask 逐问卡：直接收卡 + 整单 resolve(cancel)，**不走 answerPermission** ——
+    // 那条路会 surfaceAskStep 出下一题，取消途中反而再挂起一轮。
+    for (const [requestId] of [...this.askSteps]) this.emit({ type: 'permission.resolved', requestId });
+    this.askSteps.clear();
+    for (const [uiId, pending] of [...this.pendingElicitations]) {
+      this.pendingElicitations.delete(uiId);
+      pending.resolve({ action: 'cancel' });
+    }
     await this.requireClient().cancel({ sessionId: this.sessionId });
   }
 
@@ -1032,6 +1169,7 @@ export class OmpAdapter implements EngineAdapter {
       pending.resolve({ action: 'cancel' });
       this.pendingElicitations.delete(id);
     }
+    this.askSteps.clear();
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
     this.closeBackgroundTurn();
     // 旧进程陪葬 = 其后台子代理全部终止：开着的 fan-out 子卡先收 canceled，再换进程
@@ -1132,9 +1270,17 @@ export class OmpAdapter implements EngineAdapter {
     this.turnWatchdog.resume();
     const selected = Array.isArray(optionId) ? optionId[0] : optionId;
 
+    // ask 工具逐问出卡（`<uiId>#<idx>`）优先：回填后可能重出下一题（保持暂停）。
+    const askStep = this.askSteps.get(requestId);
+    if (askStep) {
+      this.answerAskStep(askStep.uiId, askStep.idx, requestId, optionId, note);
+      return;
+    }
+
     // ACP elicitation（omp plan 审批等）优先于普通 request_permission。
     const elicitation = this.pendingElicitations.get(requestId);
     if (elicitation) {
+      if (elicitation.kind === 'ask') return; // 整单入口不直接应答（走 askSteps）
       this.pendingElicitations.delete(requestId);
       const value = toElicitationValue(elicitation.valueKind, selected);
       elicitation.resolve(value === undefined ? { action: 'cancel' } : { action: 'accept', content: { value } });
@@ -1236,11 +1382,14 @@ export class OmpAdapter implements EngineAdapter {
         if (toolCallId && updText.includes(BG_RECEIPT_MARK)) this.toolBgReceiptMarked.add(toolCallId);
         // 后台作业派发嗅探（rawOutput.details.async 可见引擎侧后台化决策）。
         this.sniffBackgroundDispatch(u, turnId);
+        // 子代理用量台账（见 `./subagentUsage`）：须看**全部** task 帧 —— 判定
+        // 「本次派发含同步子集（引擎已折）」的 `results[]` 只出现在终帧上。
+        this.observeSubagentUsageFrame(u);
         // 回合内收账嗅探（同回合 hub 轮询消费结果后 omp 抑制注入，接续回合不来）。
         this.sniffBackgroundSettle(u);
         if (toolCallId) this.turnToolCallIds.add(toolCallId);
         let toolName = extractToolName(u);
-        const content = mapToolContent(u);
+        const content = mapToolContent(u, toolCallId ? this.echoCommands.get(toolCallId) : undefined);
         // task 子代理在 omp 下强制 yolo（headless 不受主会话审批约束）——
         // 显式标注给 UI，TaskCard 据此显「免审批」，不再对全部引擎误显。
         // omp ACP 的 tool_call 不带可靠工具名：task 按 rawInput 形态识别
@@ -1310,6 +1459,10 @@ export class OmpAdapter implements EngineAdapter {
         // （TaskToolDetails.progress/results[].resolvedModel，<provider>/<id>[:level]）
         // 经 tool_call_update.rawOutput 透传 —— 比 CyberSlots 侧配置映射更准确。
         let outContent = isTask ? taskContent(content) : content;
+        // 命令回显台账登记（首帧=唯一带 title/kind 的帧）：末帧据此剥回显，见字段注释。
+        if (toolCallId && !isTask && String(u.kind ?? '') === 'execute' && u.title != null) {
+          this.echoCommands.set(toolCallId, String(u.title));
+        }
         if (isTask) {
           // 单发 task 的真实任务书 = rawInput.task（ACP 仅 tool_call 首帧带
           // rawInput，后续 update 常缺 —— 缺则不产字段，渲染层 content 浅合并
@@ -1416,11 +1569,33 @@ export class OmpAdapter implements EngineAdapter {
   private ensureBackgroundTurn(): void {
     if (!this.backgroundTurnId) {
       this.backgroundTurnId = ++this.turnId;
+      // **开账**（对齐 kimi `KimiKapAdapter.ts` 的自发回合 reset / opencode
+      // `openSpontaneousTurn`）：不 reset 则 `turnUsage.acc` 仍装着**上一个已结算
+      // 回合**的账 —— `finish()` 只 `takeHeld()` 清挂起池、**从不清 `acc`**
+      // （见 `../turnUsage`），而本路径没有任何别的 reset 点（`prompt()` 的 reset
+      // 在回合开头、只覆盖真实 prompt 回合）。
+      //
+      // 后果（2026-09-26 用户实报，实测 66 行 / 22.2 亿 token）：后台回合静默 1.5s
+      // 后由 `closeBackgroundTurn` 发 `turn.ended(background)`（**不带 usage**）→
+      // `SessionManager.trackUsageCheckpoint` 走 `snapshotInFlightUsage()` 兜底 →
+      // 拿到上一回合的陈旧账 → 按 `turn:<新 turnId>` merge 落盘。turnId 每次递增
+      // 故键永不复用 → 每来一次后台回合就多一行同一份账的副本。
+      //
+      // 开账后快照只含本回合窗口内**真实新采到**的量：omp 后台回合无 prompt 响应
+      // （无 `res.usage`）、`usage_update` 只带上下文水位不带 token，故唯一来源是
+      // `snapshotInFlightUsage` 里 `absorbSubagentUsage` 采到的异步子代理增量。
+      // 无增量 → 快照 null → `trackUsageCheckpoint` 的「row 为 null 不写不删」自然
+      // 不落行 —— 这正是期望：后台接续回合**没有属于自己的 token**（其消耗已含在
+      // 触发它的那个真实回合行里），此前记的是别人账。与契约 213「只向少计方向
+      // 容错」同向：本修复消除的是**多计**源。
+      this.turnUsage.reset();
       this.emit({ type: 'turn.started', turnId: this.backgroundTurnId });
       // 接续到达收账：结果注入的自发回合是 omp 侧主要的后台完成信号，开新
       // 回合即清零 bgAlive。刻意排在 turn.started 之后：drain「无活跃回合」
       // 判定不命中，被延迟的完成语义留到本回合收尾统一实现（时序理由同
       // kimi ACP 收账）。
+      // （`settleBackgroundSniff` 只清 `bgJobs/bgAliveAnon`，不碰 `turnUsage`，
+      //   故与上面的开账无相互影响。）
       this.settleBackgroundSniff('bg-turn');
     }
     if (this.backgroundTimer) clearTimeout(this.backgroundTimer);
@@ -1851,7 +2026,9 @@ export class OmpAdapter implements EngineAdapter {
         content: buildToolContent({
           autoApproved: true,
           background: true,
-          text: text.slice(0, 4000),
+          // 不计大小全文保留（用户 2026-09-23 明确要求）：子代理结果是下游 AI 的行动
+          // 依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
+          text,
           receipt: isJobReceipt(text) ? true : undefined,
           subagent: slot.model ? { model: slot.model } : undefined,
         }),
@@ -1881,6 +2058,38 @@ export class OmpAdapter implements EngineAdapter {
     }
   }
 
+  /** 采集**异步**子代理的新增用量并入本回合账（唯一来源 = 子代理转写文件，见
+   *  `./subagentUsage` 的缺口实证）。按子代理自己的模型名进分账槽：
+   *   · 有模型名 → 该模型独占一段（「按模型表」因此出现 `deepseek-v4.1-flash` 这类行）；
+   *   · 无模型名（文件未自报）→ 只计总量、不建段，由统计侧的「残差归行模型」兜住，
+   *     Σ段 ≡ 总量 不破。
+   *  调用点只有出账前与在途快照两处 —— 增量语义（采集器按字节 offset 推进），
+   *  多调不会重复计。 */
+  private absorbSubagentUsage(): void {
+    for (const s of this.subagentUsage.harvest()) {
+      this.turnUsage.add(s.breakdown, { calls: s.calls, model: s.model || undefined });
+    }
+  }
+
+  /** 把一帧 tool_call/update 交给子代理用量台账（task 帧才有 progress/results）。
+   *
+   *  **必须看全部帧**（不能只看 `sniffBackgroundDispatch` 那条路）：那条路在
+   *  `async.state !== 'running'` 时早返回，而「本次派发含同步子集」的判据
+   *  （`results[]` 非空）恰恰出现在**终帧**上 —— 漏看终帧就会把已被引擎折进
+   *  父会话的同步子代理当成待采对象（双计，见 `./subagentUsage` 的 foldedCalls）。 */
+  private observeSubagentUsageFrame(u: Record<string, unknown> & { sessionUpdate: string }): void {
+    const details = (u.rawOutput as { details?: Record<string, unknown> } | undefined)?.details;
+    if (!details || typeof details !== 'object') return;
+    const asyncD = details.async as { state?: unknown; type?: unknown; jobId?: unknown } | undefined;
+    // 只管 task 帧：判据与 `taskModelEntries`（同上，引擎侧 TaskToolDetails 形状）
+    // 同源 —— `rawInput.tasks` 的批量形态也走这里（拆卡的 early return 在本函数之后）。
+    const isTaskFrame = asyncD?.type === 'task' || Array.isArray(details.results);
+    if (!isTaskFrame) return;
+    const callKey = String(u.toolCallId ?? '') || (typeof asyncD?.jobId === 'string' ? asyncD.jobId : '');
+    if (!callKey) return;
+    this.subagentUsage.observe(callKey, details, asyncD?.state === 'running');
+  }
+
   /** 子代理产物回填：从**任意**工具输出 / 注入文本里扫 `<task-result id=…>` 信封，
    *  按引擎侧 agentId 认回子卡并写回正文（信封形态见 omp
    *  prompts/tools/task-summary.md；正文取 `<output>`（≤5KB 时是原文）或
@@ -1894,8 +2103,12 @@ export class OmpAdapter implements EngineAdapter {
    *  卡）的输出里，只盯原 toolCallId 永远等不到它。
    *
    *  同一信封会在多张卡里重复出现 → 按正文长度去重（只许变长，短预览不覆盖
-   *  先前更全的正文）。上游 ACP 面本身把工具文本截到 ACP_TEXT_LIMIT=4000
-   *  字符（omp modes/acp/acp-event-mapper.ts），故回填上限与时间线同宽。 */
+   *  先前更全的正文）。**本侧**不再按过程流的 4000 卡口，也**不计大小、不截断**
+   *  （用户 2026-09-23 明确要求：结果是下游 AI 的行动依据，截断即无据可依）——
+   *  旧口径 truncateResultText / 32KB 上限（超限截断并标注）已废（两者均已删除）。
+   *  ⚠ 上游 omp 自己的 ACP 面另有一道 ACP_TEXT_LIMIT=4000
+   *  （modes/acp/acp-event-mapper.ts）与 FULL_OUTPUT_THRESHOLD=5000「超长只给头部
+   *  预览」——那道口子在本仓之外，本侧放宽不影响它（见 backfill 已知边界）。 */
   private backfillSubagentResults(turnId: number, text: string): void {
     if (this.subagentCards.size === 0 || !text.includes('<task-result')) return;
     for (const m of text.matchAll(TASK_RESULT_ENVELOPE_RE)) {
@@ -1916,15 +2129,21 @@ export class OmpAdapter implements EngineAdapter {
     body: string,
     status?: 'completed' | 'failed' | 'canceled',
   ): boolean {
-    // ⚠ 已知口径（2026-09-21 审计）：omp 的子代理**没有**独立用量通道 —— 协议里
-    // 只有 `<task-result>` 正文（本函数）与 TaskToolDetails 的 `resolvedModel`
-    //（卡面模型徽标），没有 token 字段；子代理在同会话内跑，其消耗只能靠引擎的
-    // 会话级 `res.usage` 增量**隐含**带上（那也正是别家要按模型分账的那部分）。
-    // 故 omp **无法**做按模型分账，总量是否正确取决于引擎自身口径 —— 这不是本仓
-    // 能修的缺口，记录在此以免后来者重复排查。
-    const text = body.trim().slice(0, 4000);
-    if (!text || text.length <= (this.subagentResultLen.get(cardId) ?? 0)) return false;
-    this.subagentResultLen.set(cardId, text.length);
+    // ⚠ 口径（2026-09-21 审计，2026-09-23 修正）：omp 的子代理**协议面无** token
+    // 字段（只有 `<task-result>` 正文与本函数的卡面模型徽标），但**异步 spawn 的
+    // 消耗也不在父会话里** —— 引擎只在同步 spawn 时折叠 `details.usage`，异步子集
+    // 跑在独立 agent 会话里，父会话 JSONL 一个字节都没有（实证：父文件全量求和与
+    // 界面「本对话累计」逐位相同、且不含子代理）。故采集走**子代理转写文件**
+    //（唯一真源），见 `./subagentUsage` 与 `absorbSubagentUsage` —— 那条链同时补上
+    // 总量与按模型分账。此前本注释断言「只能靠 res.usage 隐含带上、omp 无法按模型
+    // 分账」，已被上述实测证伪（异步形态下 res.usage 根本不含它）。
+    // 结果正文**不计大小、不截断**（用户 2026-09-23 明确要求：子代理结果是下游 AI 的
+    // 行动依据，截断即无据可依）—— 旧口径（truncateResultText / 32KB 上限，
+    // 归一上限 + 截断标注）已废（两者均已删除）；去重键仍用**原文**长度，只许变长、
+    // 短预览不覆盖更全的。
+    const raw = body.trim();
+    if (!raw || raw.length <= (this.subagentResultLen.get(cardId) ?? 0)) return false;
+    this.subagentResultLen.set(cardId, raw.length);
     this.subagentCardIds.add(cardId);
     // 回填命中即把对应 fan-out 槽位一并置终态：否则该槽位在 ②/⑥ 眼里仍是
     // 「未结算」，随后一帧作业回执会把它重新结算一遍、用回执原文顶掉刚回填的
@@ -1939,7 +2158,7 @@ export class OmpAdapter implements EngineAdapter {
         toolKind: 'task',
         toolName: 'task',
         status: status ?? 'completed',
-        content: buildToolContent({ autoApproved: true, receipt: false, text }),
+        content: buildToolContent({ autoApproved: true, receipt: false, text: raw }),
       },
       { cwd: this.opts.cwd, settled: this.settledTools },
     );
@@ -2052,7 +2271,14 @@ export class OmpAdapter implements EngineAdapter {
   private async onElicitation(p: CreateElicitationRequest): Promise<CreateElicitationResponse> {
     this.turnWatchdog.feed();
     if (p.mode !== 'form') return { action: 'cancel' };
-    const prop = p.requestedSchema.properties?.value;
+    const props = p.requestedSchema.properties ?? {};
+    // **两条形态必须先分流**：`q<N>` = ask 工具（AskUserQuestion 桥）多问表单，
+    // `value` = select/confirm/input 单值表单。只认后者会把整单提问判成「无 value
+    // 属性」静默 cancel —— 而引擎把 cancel 当**用户取消提问**并 `abort()` 整个回合
+    //（omp ask 工具源码：`if(!E)throw o.abort(),new Ve("Ask tool was cancelled by the
+    // user")`），表现为长回合被一句「已停止」收掉（2026-09-23 实证：130 分钟回合）。
+    if (Object.keys(props).some((k) => /^q\d+$/.test(k))) return this.onAskElicitation(p);
+    const prop = props.value;
     if (!prop || typeof prop !== 'object') {
       compatAudit.record('omp', 'parse-error', 'elicitation:missing-value-property', p);
       return { action: 'cancel' };
@@ -2116,8 +2342,141 @@ export class OmpAdapter implements EngineAdapter {
     this.emit({ type: 'session.status', status: 'awaiting' });
     this.turnWatchdog.pause();
     return new Promise<CreateElicitationResponse>((resolve) => {
-      this.pendingElicitations.set(requestId, { resolve, valueKind });
+      this.pendingElicitations.set(requestId, { kind: 'value', resolve, valueKind });
     });
+  }
+
+  // ------------------------------------------------------ ask 工具提问
+
+  /**
+   * ask 工具（AskUserQuestion 桥）多问表单：omp 把 `ask` 工具的每一问摊成
+   * `q<N>`（选项，`type:'string'` + `oneOf`；`multi` 时为 `type:'array'` +
+   * `items.anyOf`）+ `q<N>__other`（自由文本）两个属性，整单**一次** elicitation
+   * 下发（引擎 askDialog 源码实证）。客户端逐问出卡、收齐后一次性 `accept`。
+   *
+   * 与 plan 审批（单 `value` 属性）共用 `pendingElicitations`，但应答回填语义不同：
+   * 这里必须回**完整对象**（缺键 = 该问未作答，引擎按未答/取消处理）。
+   */
+  private onAskElicitation(p: FormElicitationRequest): Promise<CreateElicitationResponse> {
+    const props = p.requestedSchema.properties ?? {};
+    const questions: AskQuestion[] = [];
+    for (const key of Object.keys(props).sort((a, b) => Number(a.slice(1)) - Number(b.slice(1)))) {
+      if (!/^q\d+$/.test(key)) continue;
+      const prop = props[key];
+      if (!prop || typeof prop !== 'object') continue;
+      const { options, multi, recommended } = askOptionsOf(prop);
+      if (options.length === 0) continue;
+      questions.push({
+        key,
+        otherKey: `${key}__other`,
+        question: prop.title?.trim() || p.message || key,
+        header: prop.description?.trim() || undefined,
+        options,
+        multi,
+        recommended,
+      });
+    }
+    if (questions.length === 0) {
+      compatAudit.record('omp', 'parse-error', 'elicitation:ask-without-options', p);
+      return Promise.resolve({ action: 'cancel' });
+    }
+    // 无人值守（赛马角色会话）：按推荐项/首项自动作答，防无人应答把整回合 abort。
+    if (this.opts.unattended) {
+      const content: Record<string, string | string[]> = {};
+      for (const q of questions) {
+        // 推荐项须**确实在选项里**（引擎给的 default 可能与 oneOf 漂移）；否则退首项。
+        const picks = (q.recommended ?? []).filter((r) => q.options.some((o) => o.label === r));
+        const chosen = picks.length > 0 ? picks : [q.options[0]!.label];
+        content[q.key] = q.multi ? chosen : chosen[0]!;
+      }
+      return Promise.resolve({ action: 'accept', content });
+    }
+    const uiId = randomUUID();
+    return new Promise<CreateElicitationResponse>((resolve) => {
+      this.pendingElicitations.set(uiId, { kind: 'ask', resolve, questions, answers: {} });
+      this.surfaceAskStep(uiId, 0);
+    });
+  }
+
+  /** 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。 */
+  private surfaceAskStep(uiId: string, idx: number): void {
+    const flow = this.pendingElicitations.get(uiId);
+    if (!flow || flow.kind !== 'ask') return;
+    const q = flow.questions[idx];
+    if (!q) return;
+    const requestId = `${uiId}#${idx}`;
+    this.askSteps.set(requestId, { uiId, idx });
+    const options: PermissionOptionView[] = q.options.map((o) => ({
+      optionId: o.label,
+      name: o.label,
+      kind: 'allow_once',
+    }));
+    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    // header + 选项说明进富正文区（对照 claude/kimi/codex 提问卡展示）。
+    const detail = [q.header ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+      .filter(Boolean)
+      .join('\n');
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: true,
+      multiSelect: q.multi || undefined,
+      // 多问流程第 2 题起可回上一题（前端出回切按钮，应答 __back__）。
+      canBack: idx > 0,
+      title: `${prefix}${q.question}`,
+      body: detail || undefined,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
+  }
+
+  /** 单问作答：选项 label / 多选数组 / note 原文；收齐后一次性 accept。
+   *
+   *  **跳过的语义由引擎决定**（omp ask 工具源码）：多问流程或多选题留空 = 该问
+   *  未作答，回合继续；**单问 + 单选**留空则引擎按「用户取消提问」`abort()` 整个
+   *  回合（与 TUI 里按 Esc 同义，回执 `Ask tool was cancelled by the user`）——
+   *  这是引擎自身的契约，不是本适配器的降级。故此处只负责**如实回空**，
+   *  绝不替用户编造一个选项值去换「回合不死」。 */
+  private answerAskStep(uiId: string, idx: number, requestId: string, optionId?: string | string[], note?: string): void {
+    const flow = this.pendingElicitations.get(uiId);
+    if (!flow || flow.kind !== 'ask') {
+      this.askSteps.delete(requestId);
+      return;
+    }
+    const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），同一 requestId
+    // 重出前一题的卡；引擎侧不感知，flow 挂起等改答。首题收到回切按跳过兜底。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.askSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceAskStep(uiId, idx - 1);
+        return;
+      }
+      optionId = 'skip';
+    }
+    this.askSteps.delete(requestId);
+    const q = flow.questions[idx]!;
+    if (noteText) {
+      flow.answers[q.otherKey] = noteText;
+    } else if (!optionId || optionId === 'skip') {
+      // 跳过：整单不 abort（引擎侧该问按未作答收口），只留空。
+    } else if (q.multi) {
+      flow.answers[q.key] = Array.isArray(optionId) ? optionId : [optionId];
+    } else {
+      flow.answers[q.key] = Array.isArray(optionId) ? optionId[0]! : optionId;
+    }
+    this.emit({ type: 'permission.resolved', requestId, optionId: optionId === 'skip' ? undefined : optionId, note: noteText });
+    if (idx + 1 < flow.questions.length) {
+      this.surfaceAskStep(uiId, idx + 1);
+      return;
+    }
+    this.pendingElicitations.delete(uiId);
+    flow.resolve({ action: 'accept', content: flow.answers });
+    if (this.promptActive) this.emit({ type: 'session.status', status: 'running' });
   }
 
   /** 从已缓存的计划 write 入参 / omp 会话 local 目录读计划全文。 */
@@ -2253,7 +2612,7 @@ function extractPlanFsPath(u: Record<string, unknown>, content: ToolCallContent 
 
 /** 无人值守自动应答值：计划审批恒选 Approve and execute；其余选默认/首项。 */
 function autoElicitationValue(
-  valueKind: PendingElicitation['valueKind'],
+  valueKind: ValueElicitation['valueKind'],
   enumValues: string[],
   defaultValue: unknown,
   planApproval: boolean,
@@ -2270,9 +2629,43 @@ function autoElicitationValue(
   return enumValues[0];
 }
 
+/** ask 表单的一问 → 选项集（引擎 askDialog 的两条形态：单选 `oneOf`/`enum`、
+ *  多选 `items.anyOf`/`items.enum`；label 即选项文本，也是应答值）。
+ *
+ *  逐项 `description` 由引擎写入 `oneOf[]`（`askDialog` 源码：
+ *  `{const:m.label,title:m.label,...m.description?{description}:{}}`），但 ACP SDK 的
+ *  `EnumOption` 类型没有该字段 —— 只能按 `in` 守卫读，不能当契约字段断言。 */
+function askOptionsOf(prop: ElicitationPropertySchema): {
+  options: Array<{ label: string; description?: string }>;
+  multi: boolean;
+  recommended?: string[];
+} {
+  // 引擎写入的 `description` 不在 ACP SDK 的 `EnumOption` 里，故形参按运行期实际
+  // 形态声明（可选 `unknown` 再逐项守卫），不假装是 SDK 契约字段。
+  const titled = (list: ReadonlyArray<{ title: string; description?: unknown }>): Array<{ label: string; description?: string }> =>
+    list.map((o) => ({
+      label: o.title,
+      ...(typeof o.description === 'string' && o.description.trim() ? { description: o.description.trim() } : {}),
+    }));
+  if (prop.type === 'array') {
+    const items = prop.items;
+    return {
+      options: 'anyOf' in items ? titled(items.anyOf) : items.enum.map((v) => ({ label: v })),
+      multi: true,
+      recommended: prop.default ?? undefined,
+    };
+  }
+  if (prop.type !== 'string') return { options: [], multi: false };
+  return {
+    options: prop.oneOf ? titled(prop.oneOf) : (prop.enum ?? []).map((v) => ({ label: v })),
+    multi: false,
+    recommended: prop.default ? [prop.default] : undefined,
+  };
+}
+
 /** optionId → ACP elicitation content value。 */
 function toElicitationValue(
-  valueKind: PendingElicitation['valueKind'],
+  valueKind: ValueElicitation['valueKind'],
   optionId: string | undefined,
 ): string | number | boolean | undefined {
   if (optionId === undefined) return undefined;
@@ -2401,9 +2794,12 @@ const JOB_RECEIPT_LINE_RE = /^Background task \S+ (?:complete|failed)\.$/;
 function taskContent(content: ToolCallContent | undefined): ToolCallContent {
   const out: ToolCallContent = { ...(content ?? {}), autoApproved: true };
   // 收卡摘要常裹在 <task-result …>…</task-result> 里 —— 提取内文，去掉 XML 壳。
+  // 不计大小全文保留（用户 2026-09-23 明确要求）：子代理结果是下游 AI 的行动依据，
+  // 截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列（旧口径 32KB 截断 +
+  // 原始字数标注已废，相关常量/函数均已删除）。
   if (out.text) {
     const m = /<task-result[^>]*>([\s\S]*?)<\/task-result>/.exec(out.text);
-    if (m?.[1]?.trim()) out.text = m[1].trim().slice(0, 4000);
+    if (m?.[1]?.trim()) out.text = m[1].trim();
   }
   if (out.text) {
     const lines = out.text.split(/\r?\n/);
@@ -2476,7 +2872,7 @@ function toolUpdateText(u: Record<string, unknown>): string {
   return parts.join('\n');
 }
 
-function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined {
+function mapToolContent(u: Record<string, unknown>, echoCommand?: string): ToolCallContent | undefined {
   const raw = u.content;
   const out: ToolCallContent = {};
   const texts: string[] = [];
@@ -2509,6 +2905,13 @@ function mapToolContent(u: Record<string, unknown>): ToolCallContent | undefined
   const imgs = collectImages(raw);
   if (imgs.length) out.images = imgs;
   if (texts.length > 0) out.text = texts.join('\n');
+  // 引擎侧命令回显段剥离（ACP mapper 先塞 `$ <command>` 再拼真实结果，全等去重放行
+  // 两段）：不剥则展开区「卡面 title / COMMAND 段 / 输出头部」同一命令行连排三次。
+  // 末帧（tool_execution_end / update）**不带 title 与 kind**（实证
+  // acp-event-mapper.ts）—— 只认首帧登记、随调用传入的原文；命中要求 `text` 与
+  // 引擎原始标题逐字节相等 + 换行边界，判据全在引擎自报数据里，无启发式
+  //（@shared/shellCommand）。
+  if (out.text && echoCommand) out.text = stripEchoedCommand(out.text, echoCommand);
   // 编辑行数不在此补算：卡内容经 buildToolContent 构造时统一补算（唯一真源）。
   return out.text || out.diff || out.patch || out.progress || out.images ? out : undefined;
 }
@@ -2576,7 +2979,13 @@ function numOrU(v: unknown): number | undefined {
 function withTimeout<T>(promise: Promise<T>, ms: number, tag: string): Promise<T> {
   let timer: NodeJS.Timeout;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(L(`${tag} 超时 (${ms}ms)`, `${tag} timed out (${ms}ms)`))), ms);
+    timer = setTimeout(() => {
+      const err = new Error(L(`${tag} 超时 (${ms}ms)`, `${tag} timed out (${ms}ms)`));
+      // 挂标记供调用方区分「超时」与「真错误」—— 只有超时才值得宽限重等
+      //（真错误如 SDK reject / RPC 拒绝，重等只是白等）。
+      (err as Error & { code?: string }).code = ACP_TIMEOUT_CODE;
+      reject(err);
+    }, ms);
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer!));
 }

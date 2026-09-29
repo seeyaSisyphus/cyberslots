@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage, UsageInfo } from './types';
-import { normalizeTurnUsage, summarizeMessages } from './usageSummary';
+import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from './usageSummary';
 
 describe('normalizeTurnUsage', () => {
   it('无 usage → calls 按 1 兜底并标 estimated', () => {
@@ -259,5 +259,47 @@ describe('summarizeMessages 耗时/性能口径', () => {
     const s = summarizeMessages([user(1, 0), at(1, 1), ask, at(1, 23), end(1, { inputTokens: 10, outputTokens: 10 }, 50_000)]);
     expect(s.llmMs).toBe(30_000);
     expect(s.firstTokenAvgMs).toBe(1_000);
+  });
+});
+
+describe('isInheritedTurnEnd（fork/换引擎继承行）', () => {
+  const turnEnd = (createdAt: number, input: number): UnifiedMessage =>
+    ({
+      kind: 'turn_end',
+      id: `t${createdAt}`,
+      turnId: 1,
+      stopReason: 'end_turn',
+      createdAt,
+      usage: { inputTokens: input, outputTokens: 10 },
+    }) as UnifiedMessage;
+
+  it('★ 早于会话创建时刻的 turn_end = 继承行（fork 复制来的父会话历史）', () => {
+    const created = 10_000;
+    expect(isInheritedTurnEnd(turnEnd(9_000, 100), created)).toBe(true);
+    expect(isInheritedTurnEnd(turnEnd(11_000, 100), created)).toBe(false);
+  });
+
+  it('缺省创建时刻（老数据 / 会话已删）不剔除：退回旧口径而非全部误杀', () => {
+    expect(isInheritedTurnEnd(turnEnd(9_000, 100), undefined)).toBe(false);
+    expect(isInheritedTurnEnd(turnEnd(9_000, 100), Number.NaN)).toBe(false);
+  });
+
+  it('非 turn_end 消息永不算继承（用户提问/工具卡不受影响）', () => {
+    const user = { kind: 'user', id: 'u1', turnId: 1, text: 'hi', createdAt: 1 } as UnifiedMessage;
+    expect(isInheritedTurnEnd(user, 10_000)).toBe(false);
+  });
+
+  it('递归成立：跨代 fork 只计一次（判据是本会话创建，不是父会话创建）', () => {
+    // 祖 → 父 → 孙：孙复制了父的全部历史（含祖的），故孙里所有早于孙创建的行都剔除。
+    const grandparentRows = [turnEnd(1_000, 500), turnEnd(2_000, 700)];
+    const parentCreated = 3_000;
+    const parentRows = [...grandparentRows, turnEnd(4_000, 900)];
+    const childCreated = 5_000;
+    const childRows = [...parentRows, turnEnd(6_000, 1_100)];
+    const own = (rows: UnifiedMessage[], created: number): number =>
+      rows.filter((m) => !isInheritedTurnEnd(m, created)).reduce((a, m) => a + ((m as { usage?: UsageInfo }).usage?.inputTokens ?? 0), 0);
+    expect(own(grandparentRows, 0)).toBe(1_200); // 祖：全自有
+    expect(own(parentRows, parentCreated)).toBe(900); // 父：只算自己的
+    expect(own(childRows, childCreated)).toBe(1_100); // 孙：只算自己的
   });
 });

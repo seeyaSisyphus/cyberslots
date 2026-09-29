@@ -64,10 +64,11 @@ import type {
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { captureTaskPrompt, SUBAGENT_TRANSCRIPT_ARG_MAX, SUBAGENT_TRANSCRIPT_OUTPUT_MAX, truncateMiddle } from '@shared/subagentTranscript';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { subagentDefsKey } from '@shared/subagentCapabilities';
 import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, engineBuiltinAgents } from '@shared/subagentPresets';
 import { shellCommandTitle } from '@shared/shellCommand';
+import { stripGatewaySegments } from '@shared/modelName';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { buildToolCard, buildToolContent } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
@@ -88,6 +89,11 @@ const INIT_TIMEOUT_MS = 30_000;
 const TURN_WATCHDOG_DEFAULT_MIN = 30;
 /** 看门狗火灾后的 interrupt 宽限：唤得回 result 正常收尾，唤不回杀进程树。 */
 const WATCHDOG_KILL_GRACE_MS = 15_000;
+/** 挂起态用户停止后的 interrupt 宽限：CLI 对「主 result 已到、后台任务仍在」
+ *  的挂起回合实测零响应（2.1.274：后台 bash 挂起后连续停止 → 引擎零帧零收尾，
+ *  只能干等 30 分钟活性看门狗），到点仍无收尾即杀进程树兑现停止。取 5s：
+ *  远小于 UI 的 15s「未确认停止」提示窗，正常收尾不让用户看到告警。 */
+const USER_STOP_KILL_GRACE_MS = 5_000;
 
 /** 最后一个后台 Agent 收卡后，注入回合未跟随的兜底收回合窗口（静默判定）。 */
 const AGENT_SETTLE_FALLBACK_MS = 15_000;
@@ -274,6 +280,10 @@ export class ClaudeAdapter implements EngineAdapter {
   private watchdogKillTimer: NodeJS.Timeout | undefined;
   /** 本进程死于看门狗强杀：exit 走静默收尾（火灾时已报错，不重复）。 */
   private watchdogKilling = false;
+  /** 挂起态用户停止后的杀树宽限计时（见 cancel()/armStopKillFallback）。 */
+  private stopKillTimer: NodeJS.Timeout | undefined;
+  /** 本进程为兑现用户停止被强杀：exit 按 interrupted 静默收尾（不弹意外退出错误）。 */
+  private stopKilling = false;
   /** compact() 触发的 /compact 回合标记 — 见 prompt() 的 compactPromptActive。 */
   private compactTurnActive = false;
   /** 当前回合是否为 /compact 命令回合（含用户手输）：background 收尾 + 进度提示。 */
@@ -299,14 +309,14 @@ export class ClaudeAdapter implements EngineAdapter {
    *  2.1.274：主线程 2 次调用 = 2 个 id 出现在 3 条帧里；子代理 3 次调用 = 3 个 id 出现在
    *  5 条帧里），按 id 去重即真实调用次数。清账与 `turnUsage` 同点（回合收尾 / dispose）。 */
   private readonly apiCallIdsByModel = new Map<string, Set<string>>();
-  /** 已随前面的 result 报出去的逐模型调用数 —— 挂起期（后台子代理等待）一个回合会有
-   *  **多条 result**，逐模型计数必须报**增量**：`apiCallIdsByModel` 是本回合累计集，
-   *  每条 result 都报累计值的话，挂起池相加会把调用次数重复计（`apiCalls` 虚高）。 */
-  private readonly apiCallsReportedByModel = new Map<string, number>();
   /** 上一帧 result 的 `modelUsage` 快照（模型名 → 已归一三元组）—— 该字段是**进程累计**
    *  口径，见 `handleResult` 的差分注释；按帧差分即得逐回合增量。
    *  随进程重建清空（`spawnProcess` 起跑置空）。 */
   private lastModelUsage = new Map<string, UsageBreakdown>();
+  /** 已随前面的 result 报出去的逐模型调用数 —— 挂起期（后台子代理等待）一个回合会有
+   *  **多条 result**，逐模型计数必须报**增量**：`apiCallIdsByModel` 是本回合累计集，
+   *  每条 result 都报累计值的话，挂起池相加会把调用次数重复计（`apiCalls` 虚高）。 */
+  private readonly apiCallsReportedByModel = new Map<string, number>();
   /** 已喂进 `turnUsage` 在途槽的帧身份（`message.id`；无 id 时用「模型+四元组」指纹）。
    *  一次 API 调用产出**多条帧**（thinking/text/tool_use 共用同一份 usage），不去重
    *  会把同一次调用累加数倍（实测 587 个 id 里 488 个出现多次）。清账与 `turnUsage`
@@ -318,8 +328,18 @@ export class ClaudeAdapter implements EngineAdapter {
   private readonly questionFlows = new Map<string, PendingQuestionFlow>();
   /** 子问题卡 requestId（`${uiId}#${idx}`）→ 所属流 + 序号。 */
   private readonly questionSteps = new Map<string, { flow: PendingQuestionFlow; idx: number }>();
-  /** tool_use_id → 前端展示用 toolCallId（保持 upsert 稳定）。 */
+  /** **在途前台工具账**：tool_use 入账、其 tool_result 出账（回合起点 `prompt()` 清空）。
+   *  唯一用途是**回合活性判据** —— 兜底收回合（armAgentSettleFallback）据此区分
+   *  「引擎真消停」与「前台工具正在长执行」（后者零协议帧，与前者在事件流上同形）。
+   *  ⚠ 生命周期守卫，勿当展示缓存删。子代理转发的内部工具调用在 emitToolUse 的
+   *  `if (subagentId)` 早退处返回（不到入账点），故本账只含主线程工具。 */
   private readonly toolCallSeen = new Set<string>();
+  /** **在途 LLM 请求**：CLI 发 `system/status{requesting}` 置位，响应进度帧
+   *  （stream_event / assistant / user / result）到达清零。**system 帧一律不清** ——
+   *  `system/api_error` 是非 status 帧，重试退避期必须保持让位（否则退避静默 >15s
+   *  照旧误收尾，2026-09-26 真机实证）。判据语义：请求周期已开始、响应尚未开始
+   *  （TTFT 窗口），这正是 lastActivityAt 覆盖不到的那段静默。 */
+  private requestInFlight = false;
   /** Claude 2.1.x Task* 清单（跨回合持久；引擎不推快照，客户端增量聚合）。 */
   private readonly taskEntries = new Map<string, PlanEntry>();
   /** TaskCreate tool_use_id → 暂存（引擎分配的数字 id 在 tool_result 文本里）。 */
@@ -530,6 +550,110 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emit({ type: 'modes.update', current: this.mode, available: ['default', 'auto', 'yolo'], planMode: this.plan });
   }
 
+
+  /** 进程退出处理（原为 spawn 内联闭包；抽出以便单测覆盖「resume 目标缺失」分支）。
+   *  调用方已做 disposed / child 代次守卫。 */
+  private handleProcessExit(code: number | null, signal: string | null): void {
+      if (this.disposed) return;
+      // 进程退出 = 其后台子代理全部陪葬（claude 侧 registerCleanup 会 kill 掉
+      // 异步 agent）—— 开着的子代理卡永远等不到终态事件，统一标 canceled。
+      this.cancelOpenSubagentCards();
+      // 用户停止强杀的预期退出（挂起态 interrupt 无响应 → cancel() 宽限杀树）：
+      // 按 interrupted 静默收尾 —— 不弹「意外退出」错误；后台任务已随进程陪葬，
+      // finishTurn 的 interrupted 分支负责把挂起账本归零并广播。
+      // 必须先于 watchdogKilling 判定：两者可能交叠（停止宽限与看门狗火灾抢跑），
+      // 用户停止语义优先，且交叠时把 watchdogKilling 一并消费 —— 否则它会残留
+      // 到下一代，让后续真实意外退出被静默改判成看门狗强杀。
+      if (this.stopKilling) {
+        this.stopKilling = false;
+        this.watchdogKilling = false;
+        this.child = undefined;
+        log.warn('engine.claude', 'engine killed to honor user stop', { code, signal: signal ?? 'none' });
+        this.finishTurn('interrupted');
+        return;
+      }
+      // 看门狗强杀的预期退出：火灾时已向用户报错，这里静默收尾回合；
+      // child 置空，下次 prompt() 按 --resume 自动重开（上下文不丢）。
+      if (this.watchdogKilling) {
+        this.watchdogKilling = false;
+        this.child = undefined;
+        log.warn('engine.claude', 'engine killed by turn watchdog', { code, signal: signal ?? 'none' });
+        this.finishTurn('error');
+        return;
+      }
+      // resume 目标在引擎侧不存在：CLI 报 `No conversation found with session ID: <id>`
+      // 后 1.2-1.5s 退出。**这与「进程意外退出」是两类事**：
+      //  · 根因是 id 从未落盘（claude 的 sessionId 由我方预生成，CLI 只有处理过消息才写
+      //    transcript）—— 重试同一个 id 必然再死，故绝不能落进下面的通用重试链；
+      //  · 换新 id 重开是**唯一正确出路**，且引擎侧此刻是白纸 → 主进程必须补种历史
+      //    （由 resumeDowngraded 旗标触发，见 SessionManager 的同名处理）。
+      // 此处**不设 quietResumeFallback 门槛**：那个门槛是「零消息会话才静默」的旧口径，
+      // 而真机事故里恰恰是「降级自己产生的失败回合消息」把门槛永久关掉 → 死循环 20 分钟
+      //（2026-09-26）。有无本地历史只决定**要不要补种**，不决定该不该降级。
+      if (
+        this.opts.resumeSessionId &&
+        !this.promptActive &&
+        code !== 0 &&
+        this.stderrTail.some((l) => l.includes('No conversation found'))
+      ) {
+        const quiet = this.opts.quietResumeFallback === true; // 零消息会话：静默无感
+        log.warn('engine.claude', 'resume target missing, falling back to a fresh session', {
+          staleSessionId: this.sessionId,
+          code,
+          signal: signal ?? 'none',
+          quiet,
+        });
+        this.sessionId = randomUUID();
+        this.ownSessionId = true;
+        this.stderrTail.length = 0;
+        this.child = undefined;
+        this.spawnProcess();
+        // 新 engineSessionId 回填 meta 并落盘 —— 否则下次唤醒仍 resume 失效旧 id。
+        // resumeDowngraded 是**瞬态旗标**（不进 SessionMeta 持久化）：主进程据此知道
+        // 「这次降级丢了引擎侧上下文，本地有历史就要补种」，无历史的空会话不置位。
+        this.emit({
+          type: 'session.meta',
+          patch: { engineSessionId: this.sessionId, ...(quiet ? {} : { resumeDowngraded: true }) },
+        });
+        if (!quiet) {
+          this.emit({
+            type: 'error',
+            source: 'engine',
+            // transient:false 是最强保险（分类第一优先级、语言无关）；code 再兜一层
+            // （命中 NEVER_RETRY_RE 的 not found）。两条一起，确保不排必死重试链。
+            transient: false,
+            code: 'conversation not found',
+            message: L(
+              `引擎端找不到本会话的记录（可能从未落盘或已被清理），已按新会话继续，历史将从本地重播。`,
+              `The engine has no record of this session (never persisted or since removed). Continuing in a fresh session; history will be replayed from local storage.`,
+            ),
+          });
+        }
+        return;
+      }
+      log.warn('engine.claude', 'engine exited unexpectedly', {
+        code,
+        signal: signal ?? 'none',
+        pid: this.child?.pid,
+        promptActive: this.promptActive,
+        stderrTail: this.stderrTail.slice(-8).join(' | '),
+      });
+      // 进程意外退出：结束进行中的回合（含注入回合），避免 UI 永久转圈。
+      if (this.promptActive || this.injectedTurnActive) {
+        const tail = this.stderrTail.slice(-8).join('\n');
+        this.emit({
+          type: 'error',
+          source: classifyExit(tail),
+          // 语言无关的分类输入（同 codex 的进程退出分支）。
+          code: 'process exited unexpectedly',
+          message: `${L('claude 进程意外退出', 'claude process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${tail}`.trim(),
+        });
+        this.finishTurn('error');
+      }
+    this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
+    this.child = undefined;
+  }
+
   private spawnProcess(): void {
     const args = this.buildSpawnArgs();
     const spec = resolveClaudeCli(args, this.opts.cliEntry);
@@ -553,6 +677,9 @@ export class ClaudeAdapter implements EngineAdapter {
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
+    // 同理复位「用户停止杀树」标记：上一代 exit 已消费（或 dispose 竞态被守卫
+    // 吞掉）—— 绝不带进新进程的退出判定，防真实意外退出被静默改判。
+    this.stopKilling = false;
     log.info('engine.claude', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -581,69 +708,12 @@ export class ClaudeAdapter implements EngineAdapter {
     });
     child.on('exit', (code, signal) => {
       if (this.disposed || this.child !== child) return;
-      // 进程退出 = 其后台子代理全部陪葬（claude 侧 registerCleanup 会 kill 掉
-      // 异步 agent）—— 开着的子代理卡永远等不到终态事件，统一标 canceled。
-      this.cancelOpenSubagentCards();
-      // 看门狗强杀的预期退出：火灾时已向用户报错，这里静默收尾回合；
-      // child 置空，下次 prompt() 按 --resume 自动重开（上下文不丢）。
-      if (this.watchdogKilling) {
-        this.watchdogKilling = false;
-        this.child = undefined;
-        log.warn('engine.claude', 'engine killed by turn watchdog', { code, signal: signal ?? 'none', pid: child.pid });
-        this.finishTurn('error');
-        return;
-      }
-      // 空会话静默降级：--resume 目标在引擎侧无落盘（空会话从未对话、或
-      // 首条 prompt 因故未送达），无上下文可丢 —— 换新 sessionId 重开进程，
-      // 对用户无感（kimi/opencode 已有同款兜底，此处补齐消费）。
-      if (
-        this.opts.resumeSessionId &&
-        this.opts.quietResumeFallback &&
-        !this.promptActive &&
-        code !== 0 &&
-        this.stderrTail.some((l) => l.includes('No conversation found'))
-      ) {
-        log.warn('engine.claude', 'resume target missing, falling back to a fresh session', {
-          staleSessionId: this.sessionId,
-          code,
-          signal: signal ?? 'none',
-        });
-        this.sessionId = randomUUID();
-        this.ownSessionId = true;
-        this.stderrTail.length = 0;
-        this.child = undefined;
-        this.spawnProcess();
-        // 新 engineSessionId 回填 meta 并落盘 —— 否则下次唤醒仍 resume 失效旧 id。
-        this.emit({ type: 'session.meta', patch: { engineSessionId: this.sessionId } });
-        return;
-      }
-      log.warn('engine.claude', 'engine exited unexpectedly', {
-        code,
-        signal: signal ?? 'none',
-        pid: child.pid,
-        promptActive: this.promptActive,
-        stderrTail: this.stderrTail.slice(-8).join(' | '),
-      });
-      // 进程意外退出：结束进行中的回合（含注入回合），避免 UI 永久转圈。
-      if (this.promptActive || this.injectedTurnActive) {
-        const tail = this.stderrTail.slice(-8).join('\n');
-        this.emit({
-          type: 'error',
-          source: classifyExit(tail),
-          // 语言无关的分类输入（同 codex 的进程退出分支）。
-          code: 'process exited unexpectedly',
-          message: `${L('claude 进程意外退出', 'claude process exited unexpectedly')} (code=${code} signal=${signal ?? 'none'})\n${tail}`.trim(),
-        });
-        this.finishTurn('error');
-      }
-      this.emit({ type: 'session.status', status: 'error', detail: 'engine-exited' });
-      this.child = undefined;
+      this.handleProcessExit(code, signal);
     });
       // 每次（重）spawn 后立刻下发 agents initialize：start()/quiet-fallback/
       // prompt 边界重启三条路径统一在此覆盖，不能只挂在 prompt() 的 spawn 分支。
       this.syncAgentsInit();
     }
-
 
   private buildSpawnArgs(): string[] {
     const args = [
@@ -731,11 +801,18 @@ export class ClaudeAdapter implements EngineAdapter {
     this.asyncTaskIds.clear();
     this.taskIdToToolUse.clear();
     this.closedSubagentToolUses.clear();
+    // 回合活性账同组清（卫生闭环）：dispose 后新回合由 prompt() 起点重清，
+    // 但残留会让「本进程代级已死」的旧账被下一代的兜底守卫读到。
+    this.toolCallSeen.clear();
+    this.requestInFlight = false;
     this.cancelOpenWorkflowCards();
     for (const pc of this.pendingClose.values()) clearTimeout(pc.timer);
     this.pendingClose.clear();
     if (this.agentSettleTimer) clearTimeout(this.agentSettleTimer);
     this.agentSettleTimer = undefined;
+    if (this.stopKillTimer) clearTimeout(this.stopKillTimer);
+    this.stopKillTimer = undefined;
+    this.stopKilling = false;
     clearTimeout(this.goalCompletionTimer);
     this.goalCompletionTimer = undefined;
     // goal 内存态清零（dispose = 会话销毁，不 emit null —— 会话已消失，渲染层不关心）。
@@ -802,6 +879,9 @@ export class ClaudeAdapter implements EngineAdapter {
       this.goalCompletionTimer = undefined;
       this.turnOutputChars = 0;
       this.toolCallSeen.clear();
+      // 与 dispose 的卫生口径对齐（实际不可达：挂起态起点前必经 result 帧，
+      // 而 result 在 handleLine 已清零；此处只是不留跨回合残值）。
+      this.requestInFlight = false;
       this.emit({ type: 'turn.started', turnId });
       this.emit({ type: 'session.status', status: 'running' });
 
@@ -873,6 +953,12 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     this.sendInterrupt();
+    // 挂起态（主 result 已到、后台任务未消停）实测 CLI 对 interrupt 零响应
+    // （2.1.274 真机：后台 bash 任务挂起后两次停止 → 引擎零帧零收尾，UI 只能
+    // 干等 30 分钟活性看门狗）。用户停止语义优先：短宽限内没有收尾就杀进程树。
+    // 证据边界：本次真机只覆盖 held 态（主 result 已到）；主 result 未到但
+    // asyncTaskIds 非空等形态不在本升级通道内（interrupt 对活跃回合本就有效）。
+    if (this.turnHeld) this.armStopKillFallback();
   }
 
   /** 发一条内部静默 `/effort <level>` 回合热切思考档：
@@ -935,6 +1021,26 @@ export class ClaudeAdapter implements EngineAdapter {
 
   private sendInterrupt(): void {
     this.send({ type: 'control_request', request_id: `int-${randomUUID().slice(0, 8)}`, request: { subtype: 'interrupt' } });
+  }
+
+  /** 挂起态用户停止的杀树宽限（见 cancel()）：宽限到点仍在挂起就杀进程树
+   *  （后台任务随进程陪葬，下次发消息 --resume 自动恢复）；任何正常收尾都会
+   *  在 finishTurn 撤掉本计时器，进程退出由 handleProcessExit 的 stopKilling
+   *  分支按 interrupted 收尾。 */
+  private armStopKillFallback(): void {
+    if (this.stopKillTimer || this.stopKilling) return; // 幂等：未到点不重排；已杀过不再排
+    this.stopKillTimer = setTimeout(() => {
+      this.stopKillTimer = undefined;
+      // 宽限内已收尾 / 已销毁 → 无事可做。
+      if (this.disposed || !this.turnHeld || !this.promptActive || !this.child) return;
+      log.warn('engine.claude', 'user stop unanswered on held turn — killing engine tree', {
+        turnId: this.turnId,
+        pid: this.child.pid,
+      });
+      this.stopKilling = true;
+      killEngineTree(this.child);
+    }, USER_STOP_KILL_GRACE_MS);
+    this.stopKillTimer.unref?.();
   }
 
   async setModel(modelId: string): Promise<void> {
@@ -1199,6 +1305,12 @@ export class ClaudeAdapter implements EngineAdapter {
     const requestId = String(response?.request_id ?? ev.request_id ?? '');
     if (requestId.startsWith('mode-')) {
       this.handleModeResponse(requestId, response);
+      return;
+    }
+    // interrupt 回执（int-*）：CLI 对挂起态 interrupt 可能完全不回执 —— 有回执
+    // 与无回执必须可区分（「停止无效」类事故的诊断面），有则记账。
+    if (requestId.startsWith('int-')) {
+      log.info('engine.claude', 'interrupt acknowledged', { requestId, subtype: String(response?.subtype ?? '') });
       return;
     }
     if (!requestId.startsWith('agents-init-')) return;
@@ -1590,6 +1702,13 @@ export class ClaudeAdapter implements EngineAdapter {
     this.lastActivityAt = Date.now();
     this.armTurnWatchdog();
     const type = String(ev.type ?? '');
+    // 在途 LLM 请求清零：只认**响应进度帧**。system 帧一律不清 —— 重试退避期的
+    // `system/api_error` 若清零，退避静默 >15s 就会让兜底误收尾（2026-09-26
+    // 真机实证：1dc760a8 火灾前 4 条 api_error，每次到达都在推迟火灾）。
+    // 请求成功 → 首个响应帧（stream_event/assistant）清零；最终失败 → result 清零。
+    if (type === 'stream_event' || type === 'assistant' || type === 'user' || type === 'result') {
+      this.requestInFlight = false;
+    }
     switch (type) {
       case 'system':
         this.handleSystem(ev);
@@ -1623,6 +1742,12 @@ export class ClaudeAdapter implements EngineAdapter {
   private handleSystem(ev: Record<string, unknown>): void {
     const subtype = String(ev.subtype ?? '');
     this.captureSession(ev.session_id);
+    // 在途 LLM 请求置位：CLI 发出新请求时的单发帧（探针实测：`requesting` 只在
+    // 请求开始出现，无配对结束帧 —— 结束靠 handleLine 的响应进度帧清零）。
+    // 语义是「请求周期已开始、响应尚未开始」= TTFT 窗口，这段静默 lastActivityAt
+    // 看不见（它只知道最后一帧在何时），兜底会把它误判成引擎消停。
+    // 刻意挂在 compact 分支之外：压缩回合的请求同样在途。
+    if (subtype === 'status' && ev.status === 'requesting') this.requestInFlight = true;
     if (subtype === 'init') {
       // 后台子代理完成通知会驱动 CLI 自起一个迷你回合汇报（2.1.220 实测：
       // task_notification 后紧跟新 init → 主线程 commentary → result）。init 只在
@@ -1962,7 +2087,12 @@ export class ClaudeAdapter implements EngineAdapter {
         // （既有行为，勿动）。
         if (this.bgSniffedToolUses.delete(toolUseId)) this.bgReceiptTombstones.add(toolUseId);
         const status = str(ev.status);
-        const summary = str(ev.summary) ?? (card.textBuf.trim() || undefined);
+        // 结果正文（随交接带走的那一份）：引擎 summary 优先，缺则回退卡内正文缓冲。
+        // 不计大小全文保留（用户 2026-09-23 明确要求）：子代理结果是下游 AI 的行动
+        // 依据，截断即无据可依 —— 此为「数据层不截断」；显示层折叠不在此列。
+        const engineSummary = str(ev.summary);
+        const fallback = card.textBuf.trim();
+        const summary = engineSummary ? engineSummary : fallback ? fallback : undefined;
         const closed = buildToolCard({
           turnId: this.turnId,
           toolCallId: toolUseId,
@@ -1972,7 +2102,7 @@ export class ClaudeAdapter implements EngineAdapter {
           content: buildToolContent({
             background: false,
             receipt: false,
-            text: summary ? summary.slice(0, 4000) : undefined,
+            text: summary,
             subagent: meta,
           }),
         });
@@ -2003,7 +2133,9 @@ export class ClaudeAdapter implements EngineAdapter {
           content: buildToolContent({
             background: false,
             receipt: false,
-            text: summary ? summary.slice(0, 4000) : undefined,
+            // 不计大小全文保留（用户 2026-09-23 明确要求）：结果是下游 AI 的行动
+            // 依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
+            text: summary ? summary : undefined,
           }),
         });
         if (closed) this.emit(closed);
@@ -2193,6 +2325,19 @@ export class ClaudeAdapter implements EngineAdapter {
       // 等应答清账后自然恢复兜底判定。必须重排后再 return：只 return 不重排，
       // 清账后没人再触发兜底，回合永久悬挂。
       if (this.pendingPermissions.size > 0 || this.questionFlows.size > 0) {
+        this.armAgentSettleFallback();
+        return;
+      }
+      // 在途工作让位（两条与「静默」正交的活性判据 —— 它们覆盖的静默窗里
+      // lastActivityAt 恒不更新，与「引擎真消停」在事件流上完全同形）：
+      //   · toolCallSeen：前台工具正在长执行（2026-09-26 用户实报：扫全库的
+      //     node -e 跑 22s，静默窗内被误判消停，输入框假空闲、后续 127 条消息
+      //     全挂错 turnId、4.56M token 未入账）；
+      //   · requestInFlight：LLM 请求已发出、响应未开始（慢 TTFT / api_error
+      //     重试退避）。4 次真机误收尾里 3 次属此列，toolCallSeen 对它们无效。
+      // 两者都是「重排+return」自续轮询（同权限卡让位模式）：清账后下一轮
+      // 自然恢复判定，收尾延迟上界 = 最后活动后 15s(相位) + 15s(静默窗)。
+      if (this.toolCallSeen.size > 0 || this.requestInFlight) {
         this.armAgentSettleFallback();
         return;
       }
@@ -2411,9 +2556,9 @@ export class ClaudeAdapter implements EngineAdapter {
           if (subagentId) {
             this.markSubagentDelta(subagentId, 'text');
             this.pushSubagentLine(subagentId, text, false, 'text', { kind: 'text', title: text.slice(0, 200), ts: Date.now() });
-            // `line: false`：行进度的行源是本适配器自己的 textBuf/thinkBuf（text 与
-            // think 分缓冲、上限 4000/1000，见 pushSubagentLine），不是共享件那份
-            // 共用尾缓冲 —— 关掉自动行推导，行只由 pushSubagentLine 的 setLine 下发。
+            // `line: false`：行进度的行源是本适配器自己的 textBuf/thinkBuf（text 全文
+            // 累积、think 小窗，见 pushSubagentLine），不是共享件那份共用尾缓冲 ——
+            // 关掉自动行推导，行只由 pushSubagentLine 的 setLine 下发。
             this.subagentStream(subagentId)?.pushText(text, { line: false });
           } else this.emit({ type: 'text.delta', turnId, text });
       }
@@ -2621,11 +2766,12 @@ export class ClaudeAdapter implements EngineAdapter {
         const detail = JSON.stringify(input).slice(0, 300);
         this.pushSubagentLine(subagentId, `↳ ${baseTitle}`, true, 'tool', { kind: 'tool_call', title: baseTitle, detail, ts: Date.now() });
         // 过程流：工具名 + 入参原文（旧实现只留 300 字摘要，展开区看不出调了什么）。
-        // 入参按本引擎的 2000 上限**先截断**再交给共享件（共享件不截工具文本）。
+        // 入参**不计大小全文**交给共享件（旧口径 truncateMiddle 到 2000 已废 ——
+        // 2026-09-23 用户要求数据层去截断；共享件本就不截工具文本）。
         this.subagentStream(subagentId)?.pushToolCall({
           toolCallId: id,
           toolName: name,
-          input: truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX),
+          input: JSON.stringify(input),
           toolKind: kind,
         });
         return;
@@ -2740,6 +2886,13 @@ export class ClaudeAdapter implements EngineAdapter {
 
   private emitToolResult(block: Record<string, unknown>, turnId: number, subagentId?: string, structuredToolUseResult?: unknown): void {
     const id = String(block.tool_use_id ?? '');
+    // **必须在一切早退分支之前出账**（含下方 Task* / Workflow / 子代理 / 回执 /
+    // tombstone 各支路，它们同样 return）：放任何分支之后都会让该 id 永久滞留
+    // 在途账 → 兜底守卫永久让位 → 回合收尾悬挂（契约 203 锚点钉死）。
+    // **无条件删**（不带 `if (id)`）：入账点 emitToolUse 对畸形空 id 也会
+    // `add('')`（那里无 `!id` 守卫），加了条件就会漏删 `''` 而永久泄漏。
+    // 与入账点严格配对（那里同样在一切早退之后、无条件执行）。
+    this.toolCallSeen.delete(id);
     if (!id) return;
     const isError = block.is_error === true;
     const content = extractResultText(block.content);
@@ -2767,11 +2920,12 @@ export class ClaudeAdapter implements EngineAdapter {
         // 内部工具结果不再丢弃：作为 tool_result 事件进入父卡时间序，detail 截断 300 字符。
         if (content) {
           this.pushSubagentLine(subagentId, `↳ ${content.slice(0, 120)}`, true, 'tool', { kind: 'tool_result', title: content.slice(0, 120), detail: content.slice(0, 300), ts: Date.now() });
-          // 过程流：完整结果（截断上限远大于摘要的 120/300）—— 展开区才是真正读得到的地方。
-          // 结果按本引擎的 4000 上限**先截断**再交给共享件（口径与 codex/KAP 不同，不统一）。
+          // 过程流：完整结果（远大于摘要的 120/300）—— 展开区才是真正读得到的地方。
+          // 结果**不计大小全文**交给共享件（旧口径 truncateMiddle 到 4000 已废 ——
+          // 2026-09-23 用户要求数据层去截断）。
           this.subagentStream(subagentId)?.pushToolResult({
             toolCallId: id,
-            output: truncateMiddle(content, SUBAGENT_TRANSCRIPT_OUTPUT_MAX),
+            output: content,
             ok: !isError,
           });
         }
@@ -2857,7 +3011,12 @@ export class ClaudeAdapter implements EngineAdapter {
       // 收卡前 `close()`：先兑现转录尾沿（最后一段正文可能还在节流窗口里）再停表。
       subCard.stream.close();
       this.subagentCards.delete(id);
-      const summary = content || (subCard.textBuf.trim() || undefined);
+      // 结果正文在此**一次性**取定（不计大小全文）—— scheduleSubagentClose 会把
+      // 这一份存进 pendingClose 并可能重发，故出口处必须原样，不得再动它。
+      // 不计大小全文保留（用户 2026-09-23 明确要求）：子代理结果是下游 AI 的行动
+      // 依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
+      const fallback = subCard.textBuf.trim();
+      const summary = content ? content : fallback ? fallback : undefined;
         const cardMeta = this.subagentCardMeta(subCard);
         this.scheduleSubagentClose(id, isError, summary, turnId, cardMeta);
       return;
@@ -2919,7 +3078,9 @@ export class ClaudeAdapter implements EngineAdapter {
         // 显式翻回 background：CLI 自动后台化的命令卡在 task_started 挂过该标，
         // 完成时不翻回就会永远挂着 in background（同本文件其余收卡路径的纪律）。
         background: false,
-        text: content ? content.slice(0, 4000) : undefined,
+        // 不计大小全文保留（用户 2026-09-23 明确要求）：工具/子代理结果是下游 AI 的
+        // 行动依据，截断即无据可依 —— 「数据层不截断」，显示层折叠不在此列。
+        text: content ? content : undefined,
       }),
     });
     if (done) this.emit(done);
@@ -2935,8 +3096,10 @@ export class ClaudeAdapter implements EngineAdapter {
       this.pendingClose.delete(id);
       // summary / meta 两侧都缺时，原实现建的是 `content: {}`（键恒在）——
       // 逐字等价保留，不让 buildToolContent 的「无内容即 undefined」改事件形状。
+      // summary 由调用点（emitToolResult 收卡支路）**已经**取定全文（不计大小、
+      // 不截断，见该处注释），这里原样落盘 —— 任何二次加工都会让下游 AI 无据可依。
       const payload = buildToolContent({
-        text: summary ? summary.slice(0, 4000) : undefined,
+        text: summary,
         subagent: meta,
       }) ?? {};
       const closed = buildToolCard({
@@ -2987,11 +3150,18 @@ export class ClaudeAdapter implements EngineAdapter {
     if (source === "tool") {
       line = text;
     } else {
-      const cap = source === "text" ? 4000 : 1000;
-      const next = ((source === "text" ? card.textBuf : card.thinkBuf) + text).slice(-cap);
-      if (source === "text") card.textBuf = next;
-      else card.thinkBuf = next;
-      line = lastLine(next);
+      // text 缓冲同时是**收卡摘要兜底**（引擎不给 tool_result 正文时用它），故不计
+      // 大小**全文累积**（用户 2026-09-23 明确要求：子代理结果是下游 AI 的行动依据，
+      // 截断即无据可依）—— 「数据层不截断」，显示层折叠不在此列。进度行另取尾部
+      // 窗口算（见 SUBAGENT_PROGRESS_LINE_TAIL，那是计算窗口不是截断）。
+      // think 只服务进度行，仍走过程流的小窗。
+      if (source === "text") {
+        card.textBuf += text;
+        line = lastLine(card.textBuf.slice(-SUBAGENT_PROGRESS_LINE_TAIL));
+      } else {
+        card.thinkBuf = (card.thinkBuf + text).slice(-1000);
+        line = lastLine(card.thinkBuf);
+      }
       if (!line) return;
     }
     if (card.tail[card.tail.length - 1] !== line) {
@@ -3383,6 +3553,16 @@ export class ClaudeAdapter implements EngineAdapter {
     // 才退回 `result.usage`（口径 = 仅主线程，即本次修复之前的行为）。
     const numTurns = num(ev.num_turns) || 0;
     const entries: Array<{ model: string; breakdown: UsageBreakdown }> = [];
+    // ⚠ `result.modelUsage` 是**进程累计**口径（2026-09-24 实测，2.1.274 + 本机 relay）：
+    // 同一进程内连发两条 prompt，帧1 `modelUsage[deepseek-flash] = in:19136 out:92`、
+    // 帧2 = `in:19332 out:95`（= 帧1 + 自身 196/3），而帧2 自己的 `result.usage` 只有
+    // 196/3；逐调用 assistant 帧也只带自身 usage。即 CLI 把该字段按**会话累计**写，
+    // 只有 `result.usage` 是逐回合的。
+    // 后果（本修复前的生产现场）：每个回合的账 = 会话到当前为止的总量，越往后越离谱
+    // —— 实测 26b6e60a 末回合记 2,758,691 输出 token / 619M 上行（1M 窗口的 619 倍），
+    // 叠加上分母塌缩后 t/s 显示 31200.9。故此处按帧差分取增量（`lastModelUsage`）。
+    // 差分口径仍保留 Σ 各条目的结构：子代理/次级模型是**另外的条目**，逐条目差分后
+    // 相加，子代理消耗照常进账（「用了 k3 但总计里查无此模型」那条修复不回退）。
     for (const [id, mu] of Object.entries(modelUsage)) {
       const cur = bucketsToBreakdown({
         input: num(mu?.inputTokens) ?? 0,
@@ -3554,6 +3734,8 @@ export class ClaudeAdapter implements EngineAdapter {
     this.watchdogKillTimer = setTimeout(() => {
       this.watchdogKillTimer = undefined;
       if ((!this.turnDone && !this.injectedTurnActive) || !this.child) return;
+      // 用户停止已接管（cancel() 宽限杀树）：不再重复杀、不重复报错。
+      if (this.stopKilling) return;
       log.warn('engine.claude', 'interrupt failed to recover the turn — killing engine tree', { pid: this.child.pid });
       this.emit({
         type: 'error',
@@ -3603,6 +3785,10 @@ export class ClaudeAdapter implements EngineAdapter {
     if (this.agentSettleTimer) {
       clearTimeout(this.agentSettleTimer);
       this.agentSettleTimer = undefined;
+    }
+    if (this.stopKillTimer) {
+      clearTimeout(this.stopKillTimer);
+      this.stopKillTimer = undefined;
     }
     // 收尾即清挂起账本（用户中止 / 看门狗 / compact 等非 result 收尾路径靠这里兜底；
     // result 路径已由 mergeHeldUsage 的 finish() 并入并清空）。
@@ -3874,6 +4060,12 @@ function toolInputContent(name: string, input: Record<string, unknown>): ToolCal
 const SUBAGENT_CLOSE_DELAY_MS = 500;
 /** 子代理卡稳定行累积上限（展开看尾部输出）。 */
 const SUBAGENT_TAIL_MAX = 40;
+/** 进度行只从正文缓冲的**尾部**这一段里取最后一行。
+ *  textBuf 已改为**全文累积**（结果是下游 AI 的行动依据，不截断），而 `lastLine`
+ *  是 `split` 全量 → 每个 delta 都扫全缓冲会退化成 O(n²)（10MB 级子代理正文足以
+ *  卡住主进程）。进度行只关心最新一行，取尾部窗口即可 —— 这是「计算窗口」，不是
+ *  截断：结果正文仍取 textBuf 全文。 */
+const SUBAGENT_PROGRESS_LINE_TAIL = 8 * 1024;
 /** 每次 progress emit 携带的最近行数（防 payload 膨胀；渲染层只看尾部）。 */
 const SUBAGENT_TAIL_EMIT = 20;
 
@@ -3887,7 +4079,9 @@ const SUBAGENT_EVENTS_EMIT = 80;
 
 /** 子代理（Task 工具）卡状态。 */
 interface ClaudeSubagentCard {
-  /** 完整 text 块累计  进度行数据源 + 收卡摘要兜底（收卡优先用 tool_result 文本）。 */
+  /** 完整 text 块累计  进度行数据源 + 收卡摘要兜底（收卡优先用 tool_result 文本）。
+   *  **不计大小全文累积**（2026-09-23 用户要求：结果是下游 AI 的行动依据，截断即
+   *  无据可依）；进度行另取尾部窗口算，见 SUBAGENT_PROGRESS_LINE_TAIL。 */
   textBuf: string;
   /** thinking 累计  进度行数据源（滚动窗取尾行）。 */
   thinkBuf: string;
@@ -4058,8 +4252,7 @@ function readCompactTokens(ev: Record<string, unknown>): { pre?: number; post?: 
 }
 
 /**
- * 模型**匹配键**：在 `claudeModelBaseId`（剥 `[...]` 变体后缀）之上再去 provider
- * 前缀、转小写。
+ * 模型身份比对键（帧自报 model ↔ result.modelUsage 键 ↔ 主模型候选 三方对齐）。
  *
  * 为什么需要它：帧自报模型实测可能带前缀（`stealth/union-alpha`），而
  * `result.modelUsage` 的键是裸模型名（大小写还可能不同 —— 实测 `k3-256k[1m]` /
@@ -4068,9 +4261,16 @@ function readCompactTokens(ev: Record<string, unknown>): { pre?: number; post?: 
  *   · ContextRing 窗口退回「末位 wins」，被后置的子代理窗口覆盖（见 handleResult 注释）。
  * 与统计侧 `normalizeModelName` 同款思路（那边还会解析 claude 别名槽位，这里不需要
  * —— 本函数的入参都是引擎已解析过的实际模型名）。
+ *
+ * 网关分段必须**斜杠与冒号都剥**（2026-09-28 实测事故：claude result.modelUsage
+ * 的键是 `wb/g:deepseek-flash[1M]`，帧自报是裸名 `deepseek-flash`。旧实现只剥
+ * 斜杠前缀 → 键算成 `g:deepseek-flash` ≠ `deepseek-flash`，调用次数认领落空 →
+ * 统计侧「残差归行模型」把次数全补给裸名行，token/费用留在 `wb/g:` 行 ——
+ * 按模型表撕成「一行 0 次有费用、一行有次数 0 token」。分段剥离的真源在
+ * `@shared/modelName` 的 `stripGatewaySegments`，与 `normalizeModelName` 同判据）。
  */
 function callMatchKey(model: string): string {
-  return claudeModelBaseId(model)
+  return stripGatewaySegments(claudeModelBaseId(model))
     .toLowerCase()
     .replace(/^.*\//, '');
 }

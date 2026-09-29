@@ -23,7 +23,7 @@ import { randomUUID } from 'node:crypto';
 import { app, BrowserWindow, powerMonitor } from 'electron';
 import type WebSocket from 'ws';
 
-import type { AppSettings, EngineEventEnvelope, NotificationCenterItem, SessionMeta } from '@shared/types';
+import type { AppSettings, EngineEventEnvelope, EngineId, NotificationCenterItem, SessionMeta } from '@shared/types';
 import { ENGINE_LABELS, OMP_BASE_EFFORTS } from '@shared/types';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
 import { subagentCapability } from '@shared/subagentCapabilities';
@@ -62,7 +62,7 @@ import { PairingManager } from './pairingManager';
 import { RelayLeg, type RelayLegCallbacks } from './relayLeg';
 import type { LanRelayService } from './lanRelay';
 import { ApprovalTracker } from './approvalTracker';
-import { RpcHandler, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
+import { RpcHandler, MAX_SEND_TEXT_CHARS, REMOTE_TERMINAL_PREFIX, type RpcCtx } from './rpcHandler';
 import { toSessionSummary } from './settingsProjection';
 import { WebPushService } from './webPushService';
 import type { DirectUsageRecorder } from '../usage/directUsage';
@@ -83,6 +83,9 @@ const MAX_AUTH_FAILURES = 5;
 const RATE_BURST = 90;
 const RATE_REFILL_PER_SEC = 3;
 const RATE_OVER_LIMIT_CLOSE = 50;
+/** 限流观测窗：被限流满这个时长且期间一条都没上报过，就落一条 warn 汇总
+ *  （含方法分布）。目的是消除「手机在悄悄重试被限流的请求」这个盲区。 */
+const RATE_LIMIT_WARN_MS = 60_000;
 /** 重连退避/被顶替/健康会话/keepalive 常量已随连接生命周期移入 relayLeg.ts（每腿一份）。 */
 /** session.updated 合批窗口。 */
 const UPDATED_FLUSH_MS = 16;
@@ -90,6 +93,12 @@ const UPDATED_FLUSH_MS = 16;
 const TURN_ENDED_DELAY_MS = 250;
 /** session.listChanged 防抖。 */
 const LIST_CHANGED_DEBOUNCE_MS = 500;
+/** 慢调用告警阈值（ms）：超过它就在 `rpc ok` 之外**再**打一条 `rpc slow`（warn），
+ *  并带上 handler 经 ctx.diag 报的成因（阶段耗时/规模）。
+ *  为什么需要：`rpc ok.ms` 只说「多慢」，不说「为什么慢」——线上排查时 7.8s 的
+ *  worktree.pendingSummary 到底是几个 worktree、几个 git 进程、卡在哪一阶段，
+ *  全靠人肉反推。1s 是「用户能感觉到卡」的量级，低于它的调用不刷屏。 */
+const SLOW_RPC_WARN_MS = 1_000;
 /** 流式快照节流：text.delta 攒批后以 append 增量推手机（实时回显）。
  *  300ms 一批（~3.3 帧/s，个人 relay 带宽仍无压力）——手机端有 drip 平滑层
  *  （mobile/src/hooks/useDripText.ts）按 40ms 节拍匀速释放，攒批越短批次间
@@ -136,7 +145,18 @@ interface ConnState {
   authFailures: number;
   lastSeenAt: number;
   unauthTimer?: NodeJS.Timeout;
-  rate: { tokens: number; lastAt: number; overLimitStreak: number };
+  rate: {
+    tokens: number;
+    lastAt: number;
+    overLimitStreak: number;
+    /** 本轮节流窗内被限流的次数与按方法的分布（观测用）。
+     *  限流响应**不落 rpc 日志**，只在 streak 达 RATE_OVER_LIMIT_CLOSE 时记一条 ——
+     *  于是「手机在悄悄重试被限流的请求」这件事在日志里完全不可见，
+     *  排查延迟时会把它误判成链路问题。这里累计并在窗口结束时落一条 warn。 */
+    limited: number;
+    limitedByMethod: Map<string, number>;
+    limitedSince: number;
+  };
 }
 
 export interface RemoteServiceDeps {
@@ -202,6 +222,9 @@ export class RemoteService {
   private updatedTimer?: NodeJS.Timeout;
   private turnEndedTimers = new Map<string, NodeJS.Timeout>();
   private listChangedTimer?: NodeJS.Timeout;
+  /** 上次推 listChanged 时的列表结构签名（成员/归档/重命名/置顶/锁定）——
+   *  逐会话字段走 session.updated，见 scheduleListChanged 的「列表签名」注释。 */
+  private lastListSignature = '';
 
   /** powerMonitor 唤醒/解锁即时重连（dispose 时摘除）。 */
   private readonly onPowerWake = (): void => this.handlePowerWake();
@@ -505,7 +528,14 @@ export class RemoteService {
         authed: false,
         authFailures: 0,
         lastSeenAt: Date.now(),
-        rate: { tokens: RATE_BURST, lastAt: Date.now(), overLimitStreak: 0 },
+        rate: {
+          tokens: RATE_BURST,
+          lastAt: Date.now(),
+          overLimitStreak: 0,
+          limited: 0,
+          limitedByMethod: new Map(),
+          limitedSince: Date.now(),
+        },
       };
       this.conns.set(key, conn);
       this.startUnauthTimer(conn);
@@ -636,6 +666,29 @@ export class RemoteService {
       return;
     }
     if (!this.consumeRate(conn)) {
+      // 观测：累计被限流的次数与方法分布（见 ConnState.rate 的注释）。
+      // 每 RATE_LIMIT_WARN_MS 落一条 warn —— 既不让日志被刷屏，也不留盲区。
+      const r = conn.rate;
+      r.limited += 1;
+      r.limitedByMethod.set(method, (r.limitedByMethod.get(method) ?? 0) + 1);
+      if (Date.now() - r.limitedSince >= RATE_LIMIT_WARN_MS) {
+        const top = [...r.limitedByMethod]
+          .sort((a, b) => b[1] - a[1])
+          .slice(0, 5)
+          .map(([m, n]) => `${m}:${n}`);
+        log.warn(SCOPE, 'rate limited (window summary)', {
+          conn: connId,
+          windowMs: Date.now() - r.limitedSince,
+          limited: r.limited,
+          topMethods: top,
+        });
+        // 滚动窗：告警即开新窗。**判据只看时间**，不看 overLimitStreak ——
+        // 后者是「连续被限」的计数、由成功请求递减，持续高负载下长期 >0，
+        // 拿它当窗口结束条件会让这条连接余生只报一条（与「每 60s 一条」不符）。
+        r.limited = 0;
+        r.limitedByMethod.clear();
+        r.limitedSince = Date.now();
+      }
       this.respondError(connId, id, 4029, 'rate_limited');
       if (conn.rate.overLimitStreak >= RATE_OVER_LIMIT_CLOSE) {
         log.warn(SCOPE, 'rate limit streak exceeded, closing conn', { conn: connId });
@@ -650,7 +703,12 @@ export class RemoteService {
       // 仅 undefined（void 方法）补空对象，保证响应帧始终带 result 字段。
       // 历史 bug：result ?? {} 把 null 改成 {}，手机端 UndoSheet 读 preview.files.length 直接崩到错误边界。
       this.respond(connId, id, result === undefined ? {} : result);
-      log.info(SCOPE, 'rpc ok', { method, ms: Date.now() - started, conn: connId });
+      const ms = Date.now() - started;
+      log.info(SCOPE, 'rpc ok', { method, ms, conn: connId });
+      // 慢调用单独留痕（含成因）：`rpc ok` 的行结构与既有分析口径不变，这条是增量。
+      if (ms >= SLOW_RPC_WARN_MS) {
+        log.warn(SCOPE, 'rpc slow', { method, ms, conn: connId, ...(ctx.diag ?? {}) });
+      }
     } catch (err) {
       if (err instanceof RemoteError) {
         this.respondError(connId, id, err.code, err.message, err.data);
@@ -914,6 +972,17 @@ export class RemoteService {
         }
         break;
       }
+      case 'session.shadowRefusal': {
+        // 影子 git 判拒 → runtime 投影（手机端 ShadowGitPill 数据源）。与 bg 同形：
+        // 事件喂缓存 + 推 runtime；判拒不写消息、不动消息签名，故同样需要
+        // markUpdated 驱动首页摘要刷新（否则手机端要等下一次无关刷新才见到）。
+        if (meta) {
+          this.runtimeFor(meta).shadowRefusal = { ...ev.refusal };
+          this.markUpdated(meta.id);
+          this.pushRuntime(meta);
+        }
+        break;
+      }
       case 'goal.update':
         if (meta) {
           // 引擎原生 Goal 状态投影（手机 GoalStatusPill 数据源）：complete / null
@@ -926,9 +995,13 @@ export class RemoteService {
         break;
       case 'session.meta': {
         if (!meta) break;
-        // rail 表态（桌面侧发起 / 远程侧落定）后立即补推会话投影，让其它在线端
-        // 收起「定时任务去向」rail —— 手机端没有全量台账订阅，只有这条推送。
-        if ('cronRail' in ev.patch) this.markUpdated(meta.id);
+        // **任何** meta 补丁都补一次会话投影：手机端列表/会话头展示的字段（unread、
+        // interrupted、title、pinned、locked…）只能走 session.updated —— 列表签名收敛后
+        // listChanged 只兜结构变化，少这一下就是「跨端未读角标不同步」这类静默过期
+        //（2026-09-25 评审 M1 实测：markRead 只发 session.meta patch，两条推送通道同时缺席）。
+        // rail 表态（桌面侧发起 / 远程侧落定）同理：其它在线端靠这条投影收起「定时任务去向」。
+        // 合批器 16ms 去重、patch 类事件频率低，不构成推送压力。
+        this.markUpdated(meta.id);
         const engineChanged = typeof ev.patch.engine === 'string';
         // 原地换引擎（空白会话 forkToEngine）后，旧引擎喂过的 models/thinking/
         // modes 全部失效：清掉本地 runtime 缓存，让 buildRuntimeView 从新 meta
@@ -1098,14 +1171,11 @@ export class RemoteService {
       current: rawModels.current,
       available: this.filterHiddenModels(meta, rawModels.available),
     };
-    // 冷态与事件态同源补齐展示名；别名仍是选择/下发真值，映射删除后不沿用旧标签。
-    if (meta.engine === 'claude') {
-      const labels: Record<string, string> = {};
-      for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {
-        if (mapping.label) labels[alias] = mapping.label;
-      }
-      if (Object.keys(labels).length) models.labels = labels;
-    }
+    // 冷态与事件态同源补齐展示名；id/slug 仍是选择/下发真值，映射删除后不沿用旧标签。
+    // claude 走别名映射（同步读 env，改配置即时生效）；其余引擎走目录水合表
+    // （`setModelLabels`，与桌面 modelDisplayLabel 的目录分支同源）。
+    const labels = meta.engine === 'claude' ? this.claudeAliasLabels() : this.modelLabels[meta.engine];
+    if (labels && Object.keys(labels).length) models.labels = labels;
     let thinking = c.thinking ?? snap?.thinking;
     // 值域归属比对（omp 的 thinking[] 随模型变化）：快照带 model 标记时与当前
     // 模型不符即作废，空值域同样无效 —— 否则手机端在切模型后停留在上一个模型
@@ -1137,6 +1207,10 @@ export class RemoteService {
       // SessionManager 的实时镜像 —— 冷启动/远程服务重启（事件在连接之前就发生过）
       // 只能靠这条回填，否则「后台任务启动之后才连上手机的会话」永远看不到徽标。
       bg: c.bg ?? this.deps.sessions.remoteBackgroundCounts(meta.id) ?? { alive: 0, pending: 0 },
+      // 影子 git 判拒（工作区级能力状态）：事件喂值优先，冷启动/重连窗口回落
+      // SessionManager 的进程内记忆 —— 与 bg 同一取舍（判拒可能在手机连上之前
+      // 就发生过）。缺省 = 未拒用，手机端据此隐藏 pill。
+      shadowRefusal: c.shadowRefusal ?? this.deps.sessions.shadowRefusalFor(meta.id) ?? undefined,
     };
   }
 
@@ -1250,6 +1324,28 @@ export class RemoteService {
     if (cur && thinking.available.includes(cur)) return cur;
     const current = thinking.current;
     return current && thinking.available.includes(current) ? current : undefined;
+  }
+
+  /** claude 别名槽位 → 配置展示名（同步读 env，不缓存：改配置即时生效）。 */
+  private claudeAliasLabels(): Record<string, string> {
+    const labels: Record<string, string> = {};
+    for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {
+      if (mapping.label) labels[alias] = mapping.label;
+    }
+    return labels;
+  }
+
+  /** 引擎目录的模型展示名表（`engine → slug → displayName`）。目录型引擎
+   *  （codex/omp/opencode/dsh）的展示名只有目录里有，手机端不持有目录 ——
+   *  没有这份投影它只能显示原始 slug（provider 前缀剥掉后的技术 id）。
+   *  rpcHandler 目录水合结果落位，buildRuntimeView 是唯一读取方。 */
+  private readonly modelLabels: Partial<Record<EngineId, Record<string, string>>> = {};
+
+  /** rpcHandler 目录水合结果落位（空表 = 目录确无展示名 → 清掉旧表，
+   *  手机端回落原始 slug；拉取失败**不调本方法**，保留旧表防瞬态抖动）。 */
+  setModelLabels(engine: EngineId, labels: Record<string, string>): void {
+    if (Object.keys(labels).length === 0) delete this.modelLabels[engine];
+    else this.modelLabels[engine] = labels;
   }
 
   /** 引擎目录兜底的思考档位表（`${engine}|${modelId}` → 值域 + 默认档）。 */
@@ -1494,7 +1590,10 @@ export class RemoteService {
       sessionId: entry.sessionId,
       item: {
         id: it.id,
-        text: it.text.slice(0, 200_000),
+        // 与 sessionSend 的入参闸同口径：该文本正是手机端投递进来的那条，
+        // 用同一个上限兜底即「凡被接收的就一定完整回传」，绝不在投影里再砍一刀
+        // （旧口径 200_000 会把已收下的长消息截成半截回显）。
+        text: it.text.slice(0, MAX_SEND_TEXT_CHARS),
         imageCount: typeof it.imageCount === 'number' ? it.imageCount : undefined,
         goal: it.goal === true ? true : undefined,
       },
@@ -1536,6 +1635,24 @@ export class RemoteService {
       for (const [ptyId, sid] of [...this.attachedTerminals]) {
         if (!alive.has(sid) || !this.deps.terminal?.has(ptyId)) this.attachedTerminals.delete(ptyId);
       }
+      // 列表签名：只在**列表结构**真的变了时才推 listChanged。onMetasChanged 在任何
+      // meta 变动都会触发（活跃会话几乎每几秒一次），而手机端把它当作「整轮刷新」信号
+      // ——无差别推送 = 活跃期间持续刷新风暴（2026-09-25 线上实测：单条 33s 连接里 446 次
+      // RPC、每 2~3 秒整轮重刷，主机与手机一起被拖进「高延迟 → 强制重连 → 再刷新」）。
+      // 逐会话字段（状态/摘要/模型/用量）由 session.updated 单播覆盖（toSessionSummary
+      // 全量）；这里兜的是列表自身那一类：增删、归档进出、重命名、置顶/锁定分组。
+      // 签名口径（评审 M2）：① 只算手机端看得到的会话 —— sidechat / 赛马角色不进手机
+      // 列表，而它们的活动会翻转全量数组的相对位置，顺序一变签名就变（赛马期间又是
+      // ≤500ms 一拍的风暴）；② 按 id 排序后拼接，**顺序本身不参与签名**（各会话先后由
+      // session.updated 单播与手机端本地按 updatedAt 排序维持）。
+      const visible = metas
+        .filter((m) => !m.sidechat && !m.raceId)
+        .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      const signature = visible
+        .map((m) => `${m.id}${m.title}${m.archived ? 1 : 0}${m.archivedAt ?? 0}${m.pinned ? 1 : 0}${m.locked ? 1 : 0}`)
+        .join('');
+      if (signature === this.lastListSignature) return;
+      this.lastListSignature = signature;
       this.push('session.listChanged', { reason: 'metas' });
     }, LIST_CHANGED_DEBOUNCE_MS);
   }

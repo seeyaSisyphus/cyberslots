@@ -155,6 +155,39 @@ describe('SessionManager.undoToMessage（远程回退可信 ack）', () => {
     expect(send).toHaveBeenCalledWith(IPC.sessionMessagesTruncated, { sessionId: 's1', messageId: 'u2' });
   });
 
+  it('截断通知晚于在途合批：指向已截断消息的信封不得后到（否则视图复活幽灵提问）', async () => {
+    // 事故形态（2026-09-23 实测）：手机端回退的瞬间，主进程合批队列里还压着
+    // 上一回合的信封（turn_end / user.echo 等，携带指向被截断消息的 ops）。
+    // 通知先到、信封后到 —— 渲染层刚按通知截断，又被 ops 按 id 把幽灵拼回尾部，
+    // 用户点它回退即报「未找到该提问」。
+    //
+    // 断言口径：合批队列在回退期间**始终非空**（回退路径自身会产出信封），
+    // 因此「截断通知之后不得再有信封」等价于「通知时在途合批已同步冲刷」——
+    // 无需等真实时钟，窗口到点的行为不参与判定。
+    const sm = makeSM();
+    injectSession(sm, 's1', 'kimi');
+    writeMessages('s1', [userMsg('u1', 1), userMsg('u2', 2)]);
+    const { wc, send } = stubTarget();
+    sm.attach(wc);
+
+    // 制造在途合批：user.echo 折叠落库并进合批队列（16ms 窗口未到点）。
+    sm.announceUser('s1', 'text of u2', undefined, 'u2');
+    await sm.undoToMessage('s1', 'u2');
+
+    const idxOf = (channel: string): number => send.mock.calls.findIndex((c) => c[0] === channel);
+    const lastEngineEvent = send.mock.calls.reduce((acc, c, i) => (c[0] === IPC.engineEvent ? i : acc), -1);
+    const idxTruncated = idxOf(IPC.sessionMessagesTruncated);
+    expect(idxTruncated).toBeGreaterThanOrEqual(0);
+    // 回退路径自身不产出信封（本用例无 goal），排在通知前的信封只可能来自
+    // 上面压入的 user.echo —— 序断言因此有判别力（旧实现：该信封在通知之后
+    // 才随窗口到点送出）。
+    expect(lastEngineEvent).toBeGreaterThanOrEqual(0);
+    expect(lastEngineEvent).toBeLessThan(idxTruncated);
+    // 合批队列已排空：冲刷后窗口到点无事可发（旧实现此刻才把 user.echo 信封送出）。
+    expect((sm as unknown as { batchQueue: unknown[] }).batchQueue).toEqual([]);
+    expect((sm as unknown as { batchTimer: unknown }).batchTimer).toBeNull();
+  });
+
   it('渲染层目标已销毁时不广播也不影响回退本身', async () => {
     const sm = makeSM();
     injectSession(sm, 's1', 'kimi');

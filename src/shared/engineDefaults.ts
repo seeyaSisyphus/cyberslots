@@ -19,6 +19,7 @@ const FIELD_LIMITS: Array<[keyof EngineDefaults, number]> = [
   ['modelId', 200],
   ['effort', 100],
   ['systemPrompt', 20_000],
+  ['agentPreset', 64],
 ];
 
 const KNOWN_ENGINE_IDS = Object.keys(ENGINE_LABELS) as EngineId[];
@@ -46,9 +47,14 @@ export function mergeEngineDefaultsPatch(
         delete entry[field];
         continue;
       }
-      if (typeof v === 'string') entry[field] = v.slice(0, max);
+      // 存值统一 trim：与 settings.ts 的 sanitizeEngineDefaults 同口径。
+      // 不 trim 会让 ' minimal ' 这类带空白值原样落盘并直达引擎调用
+      //（dsh 的 session/create 收到它 → agent-preset/not-found → 白降级重建）。
+      if (typeof v === 'string') entry[field] = v.trim().slice(0, max);
     }
-    if (entry.modelId || entry.effort || entry.systemPrompt) next[id] = entry;
+    // keep 检查必须覆盖全部字段：只配 agentPreset（不配模型/深度）的条目
+    // 若漏在这里会被整条删除 → 用户「设了不生效」且无任何报错。
+    if (entry.modelId || entry.effort || entry.systemPrompt || entry.agentPreset) next[id] = entry;
     else delete next[id];
   }
   return Object.keys(next).length ? next : undefined;

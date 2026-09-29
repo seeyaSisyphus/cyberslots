@@ -55,6 +55,8 @@ const SINGLE_SOURCE_ROOTS = ['src/shared', 'src/main/util', 'src/main/infra'];
  * 名单随迁移梯队推进收紧 —— 加名字前先把全部副本切到共享实现。
  */
 const REPEAT_DENYLIST = [
+  // 子代理卡判据（双端渲染层共用同一份口径，端内不许再写一遍比较）
+  'isSummaryRedundantByTranscript',
   // 时间 / 相对时间
   'timeAgo',
   'timeAgoHuman',
@@ -169,6 +171,9 @@ const REPEAT_DENYLIST = [
   // 文件类型表查表（真源 @shared/fileIconTable；此前两端 + fileBrandLogos 各一份 extOf）
   'extOf',
   'iconSpecFor',
+  // 模型名展示归一：剥 `[1M]`/`[262k]` 变体后缀（真源 @shared/modelName；
+  // 用量明细展示与 claude 的 claudeModelBaseId 共用同一实现，防止两处漂移）
+  'stripModelVariantSuffix',
 ];
 
 /**

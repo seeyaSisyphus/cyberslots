@@ -15,6 +15,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineEvent } from '@shared/types';
 import { OpencodeAdapter } from './OpencodeAdapter';
+
+/**
+ * 旧刀口**字面量**（`SUBAGENT_RESULT_MAX` / `resultTruncationMark` 已随 2026-09-23
+ * 去截断一并删除，全仓零消费方）：用例刻意保留「32KB 上限 + 标记原文案」的字面量做
+ * 反向锚点 —— 旧 32KB 刀口或截断标记一旦复活，下面的断言立刻变红；守卫力不依赖已删常量。
+ */
+const LEGACY_RESULT_MAX = 32 * 1024;
+const legacyResultTruncationMark = (originalLength: number): string => `\n…（结果已截断，原文 ${originalLength} 字）`;
 import type { OpencodeSseEvent } from './OpencodeEventHub';
 
 type Json = Record<string, unknown>;
@@ -550,7 +558,10 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     as.onSse({ type: 'message.part.updated', properties: { part: injectPart('p-inj') } });
     const done = toolUpserts(events).filter((e) => e.toolCallId === first.toolCallId).at(-1)!;
     expect(done.status).toBe('completed');
-    expect(done.content?.text).toContain('调研方案');
+    // 2026-09-23 行为变更：卡面 = 注入信封的 `<task_result>` **正文**（真结果），
+    // 不再是 `<summary>` 的描述（旧断言 `toContain('调研方案')` 钉的正是「结果被丢、
+    // 只剩描述」这个缺口）。夹具 injectPart 携 `<task_result>done</task_result>`。
+    expect(done.content?.text).toBe('done');
     expect(done.content?.background).toBe(false);
     as.onSse({ type: 'session.idle', properties: {} });
     await vi.advanceTimersByTimeAsync(0);
@@ -780,7 +791,8 @@ describe('OpencodeAdapter 后台任务挂起账本（降级收账链路）', () 
     expect(last.status).toBe('completed');
     expect(last.content?.receipt).toBe(false);
     expect(last.content?.background).toBe(false);
-    expect(last.content?.text).toContain('调研方案');
+    // 终态文案 = 注入信封的 `<task_result>` 正文（真结果），见上条用例的行为变更说明。
+    expect(last.content?.text).toBe('done');
     expect(toolUpserts(events).filter((e) => e.toolCallId === 'c1' && e.status === 'in_progress').length).toBe(1); // 只有最初那一帧
     await adapter.dispose();
   });
@@ -1305,6 +1317,140 @@ describe('OpencodeAdapter 子代理过程流（子会话转录）', () => {
   });
 
   /**
+   * ★ 后台（异步）子代理的**结果全文**要落到卡上（2026-09-23 真机探针缺口）。
+   *
+   * 事故：后台 task 派发侧刻意保持 in_progress、只挂派发回执；注入回合到达时旧实现
+   * 只从注入文本里抽 `<summary>`（描述），卡面最终停在「子代理已结束（结果随后自动
+   * 汇报）」——**真结果正文被整段丢掉**，切引擎交接时用户看得到「完成了」却拿不到结果。
+   *
+   * 真机证据（1.18.31，.dev/_oc-bg-result-probe.mjs 三判据实测）：
+   *   P1 派发 part 的 state.metadata.background===true；
+   *   P2 父会话收到 synthetic user 文本 part，含 `<task_result>` 信封；
+   *   P3 信封正文与子会话最后一条 assistant text **逐字相等**。
+   * 故结果全文在父侧**可得**，字段就是这条 part 的 text —— 这里钉死「落卡的是正文」。
+   */
+  it('★ 后台注入携 <task_result> → 卡面 text 是真结果正文（不是派发回执、不是摘要描述）', async () => {
+    const { adapter, as, events, listeners, run } = await setupChild({ background: true });
+    const ups = () => toolUpserts(events).filter((e) => e.toolCallId === 'c1');
+    // 状态只看**带 status 的帧**（已 settled 的补文本帧刻意不带 status，见 settled 分支）
+    const lastWithStatus = () => ups().filter((e) => e.status !== undefined).at(-1);
+    // 派发侧：卡上是**派发回执**（receipt=true），不得被当成结果。
+    const dispatched = lastWithStatus()!;
+    expect(dispatched.content?.receipt).toBe(true);
+    expect(dispatched.content?.text).toBe('已在后台运行，完成后自动汇报 — 调研方案');
+    // 子会话 idle 先收一轮（只证明「停了」）—— 占位文案
+    const fn = listeners.get('child-1')!;
+    fn({ type: 'session.idle', properties: { sessionID: 'child-1' } });
+    expect(lastWithStatus()!.status).toBe('completed');
+    expect(lastWithStatus()!.content?.text).toBe('子代理已结束（结果随后自动汇报）');
+    // 注入回合：真结果到达（探针实测格式原文）
+    const body = '## 调研结论\n\n推荐方案 A：因为 X、Y、Z。\n（正文结束）';
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-inj-result',
+          sessionID: 's1',
+          messageID: 'm2',
+          type: 'text',
+          synthetic: true,
+          text: `<task id="job-c1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n<task_result>\n${body}\n</task_result>\n</task>`,
+        },
+      },
+    });
+    const settled = ups().at(-1)!;
+    // settled 分支只补文本、不再写 status（idle 已收过 completed）
+    expect(settled.status).toBeUndefined();
+    expect(lastWithStatus()!.status).toBe('completed');
+    // 真结果正文**逐字**落卡（含换行；信封两侧空白按引擎读法 trim）
+    expect(settled.content?.text).toBe(body);
+    // 正名：回执/后台徽标必须翻回，否则 UI 仍按「派发回执」渲染
+    expect(settled.content?.receipt).toBe(false);
+    expect(settled.content?.background).toBe(false);
+    // 反面：不得拿回执文案或摘要描述冒充结果
+    expect(settled.content?.text).not.toBe('已在后台运行，完成后自动汇报 — 调研方案');
+    expect(settled.content?.text).not.toBe('调研方案');
+    expect(settled.content?.text).not.toContain('<task_result>'); // 信封不入卡面
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('★ 注入只带 summary（无 <task_result> 的降级形态）→ 回退摘要描述，卡面不留空', async () => {
+    const { adapter, as, events, run } = await setupChild({ background: true });
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-inj-nobody',
+          sessionID: 's1',
+          messageID: 'm2',
+          type: 'text',
+          synthetic: true,
+          text: '<task id="job-c1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n</task>',
+        },
+      },
+    });
+    const settled = toolUpserts(events).filter((e) => e.toolCallId === 'c1').at(-1)!;
+    expect(settled.status).toBe('completed');
+    expect(settled.content?.text).toBe('调研方案');
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('★ 结果正文超旧上限（32KB） → 仍全文落卡（数据层不截断，用户 2026-09-23 明确要求）', async () => {
+    const { adapter, as, events, run } = await setupChild({ background: true });
+    const body = 'x'.repeat(LEGACY_RESULT_MAX + 1234);
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-inj-big',
+          sessionID: 's1',
+          messageID: 'm2',
+          type: 'text',
+          synthetic: true,
+          text: `<task id="job-c1" state="completed">\n<summary>Background task completed: 调研方案</summary>\n<task_result>\n${body}\n</task_result>\n</task>`,
+        },
+      },
+    });
+    const settled = toolUpserts(events).filter((e) => e.toolCallId === 'c1').at(-1)!;
+    // 子代理结果是下游 AI 的行动依据：**不计大小全文入 IR**（截断即无据可依）。
+    // 反向断言守住「旧 32KB 刀口与截断标记都不得复活」——显示层折叠不在此列。
+    expect(settled.content?.text).toBe(body);
+    expect(settled.content?.text).not.toContain('原文');
+    expect(settled.content?.text).not.toContain(legacyResultTruncationMark(body.length));
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  it('★ failed 注入的 <task_error> 正文同样落卡（失败原因不是摘要描述）', async () => {
+    const { adapter, as, events, run } = await setupChild({ background: true });
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-inj-err',
+          sessionID: 's1',
+          messageID: 'm2',
+          type: 'text',
+          synthetic: true,
+          text: '<task id="job-c1" state="error">\n<summary>Background task failed: 调研方案</summary>\n<task_error>\nSubagent failed: upstream 529\n</task_error>\n</task>',
+        },
+      },
+    });
+    const settled = toolUpserts(events).filter((e) => e.toolCallId === 'c1').at(-1)!;
+    expect(settled.status).toBe('failed');
+    expect(settled.content?.text).toBe('Subagent failed: upstream 529');
+    expect(settled.content?.receipt).toBe(false);
+    as.onSse({ type: 'session.idle', properties: {} });
+    await run;
+    await adapter.dispose();
+  });
+
+  /**
    * ★ 子代理用量并入父回合（2026-09-21 真机实测带出的账目缺口）。
    *
    * 事故：opencode 的子代理跑在**独立子会话**里，旧实现的 `onChildPart` 只处理
@@ -1436,5 +1582,107 @@ describe('OpencodeAdapter 快照只读性', () => {
     expect(ended[0]!.usage).toMatchObject({ inputTokens: 120, outputTokens: 15, apiCalls: 1 });
     await adapter.dispose();
     vi.useRealTimers();
+  });
+});
+
+/**
+ * ★ 通用工具卡输出**全文**落卡（去 20_000 头截刀口，2026-09-23）。
+ *
+ * `buildToolContentFromPart` 服务的是**所有**工具（不止 task）：旧实现写的是
+ * `c.text = output.slice(0, 20_000)` —— **静默**头截，20k 之后的正文凭空消失，
+ * 卡上没有任何「已截断」痕迹，下游 AI 拿到的是半截输出却看不出半截。
+ * 本档此前**没有任何锚点**（既有的长正文用例都走子代理/后台注入路径），故补这一条：
+ * 构造一个**非 task** 的通用工具（`bash`），输出 >20_000 字符，断言全文 + 无标记。
+ */
+describe('OpencodeAdapter 通用工具卡输出全文（无 20_000 头截）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const toolUpserts = (events: EngineEvent[]) =>
+    events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+
+  /** assistant 消息登记：part 的 role 必须先登记，否则整帧被丢（引擎次序实证）。 */
+  const assistantMsg = (id: string): OpencodeSseEvent => ({
+    type: 'message.updated',
+    properties: { info: { id, role: 'assistant' } },
+  });
+
+  /** 通用（非 task）工具 part：`bash` 的 `state.output` 就是我们要验的正文。 */
+  const bashPart = (output: string) => ({
+    id: 'p-bash',
+    messageID: 'm1',
+    type: 'tool',
+    tool: 'bash',
+    callID: 'c-bash',
+    state: { status: 'completed', title: 'ls', input: { command: 'ls' }, output },
+  });
+
+  /** 编辑类工具 part：`state.metadata.filediff.patch` 是我们要验的正文。 */
+  const editPart = (patch: string) => ({
+    id: 'p-edit',
+    messageID: 'm1',
+    type: 'tool',
+    tool: 'edit',
+    callID: 'c-edit',
+    state: {
+      status: 'completed',
+      title: 'a.ts',
+      input: { filePath: 'a.ts' },
+      output: '',
+      metadata: { filediff: { patch, additions: 1, deletions: 1 } },
+    },
+  });
+
+  it('★ >40_000 字符的 patch 全文落卡（编辑类工具的真改动不得静默截断）', async () => {
+    const HEAD = 'PATCH-HEAD-SENTINEL';
+    const TAIL = 'PATCH-TAIL-SENTINEL';
+    const patch = `${HEAD}\n${'x'.repeat(45_000)}\n${TAIL}`;
+    expect(patch.length).toBeGreaterThan(40_000); // 用例前提：确实越过旧刀口
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: editPart(patch) } });
+    const ups = toolUpserts(events).filter((e) => e.toolCallId === 'c-edit');
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.content?.patch).toBe(patch); // 逐字相等（旧实现只留前 40_000 字）
+    expect(ups[0]!.content?.patch).toContain(TAIL);
+  });
+
+  it('★ >20_000 字符的**通用工具**输出全文落卡（头/中/尾哨兵全在，且无截断标记）', async () => {
+    const HEAD = 'SENTINEL-HEAD-20k';
+    const MID = 'SENTINEL-MID-20k';
+    const TAIL = 'SENTINEL-TAIL-20k';
+    const output = `${HEAD}\n${'x'.repeat(25_000)}\n${MID}\n${'y'.repeat(25_000)}\n${TAIL}`;
+    expect(output.length).toBeGreaterThan(20_000); // 用例前提：确实越过旧刀口
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bashPart(output) } });
+    const ups = toolUpserts(events).filter((e) => e.toolCallId === 'c-bash');
+    expect(ups).toHaveLength(1);
+    expect(ups[0]!.content?.text).toBe(output); // ★ 逐字相等 = 零截断（旧实现只留前 20_000 字）
+    expect(ups[0]!.content?.text).toHaveLength(output.length);
+    expect(ups[0]!.content?.text).toContain(HEAD);
+    expect(ups[0]!.content?.text).toContain(MID);
+    expect(ups[0]!.content?.text).toContain(TAIL);
+    expect(ups[0]!.content?.text).not.toContain('原文'); // 静默头截之外，也不得改走「显式标注」那条
+    await adapter.dispose();
+  });
+
+  it('★ 反向：这不是 task 分支的副作用 —— 该卡是**普通工具卡**（无 receipt / background 标记），全文来自通用路径', async () => {
+    const output = `P${'z'.repeat(30_000)}Q`;
+    const { adapter, as, events } = makeAdapter();
+    as.onSse(assistantMsg('m1'));
+    as.onSse({ type: 'message.part.updated', properties: { part: bashPart(output) } });
+    const card = toolUpserts(events).filter((e) => e.toolCallId === 'c-bash')[0]!;
+    // 卡面形态证明它**没**走 task/后台分支（那两个分支才会写 receipt / background）。
+    expect(card.toolName).toBe('bash');
+    expect(card.content?.receipt).toBeUndefined();
+    expect(card.content?.background).toBeUndefined();
+    expect(card.status).toBe('completed');
+    // 同一形状的 task 卡若被后台分支接管，会显式带 receipt —— 此处必须是「没有」。
+    expect(card.content?.text).toBe(output);
+    await adapter.dispose();
   });
 });

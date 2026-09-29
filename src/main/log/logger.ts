@@ -5,6 +5,7 @@
  * - 结构化 JSONL（每行一条记录），按天切分：
  *     userData/logs/main-YYYY-MM-DD.jsonl      主进程
  *     userData/logs/renderer-YYYY-MM-DD.jsonl  渲染进程（经 IPC 转发，同格式）
+ *     userData/logs/mobile-YYYY-MM-DD.jsonl    手机端 PWA（经 RPC device.logs 转发，同格式）
  *     userData/logs/compat-audit.jsonl         引擎兼容性审计（独立通道，不动）
  * - 日志边界：引擎 CLI 自己落的日志归引擎（不进本系统）；本系统只记
  *   「本程序侧」行为 —— 生命周期、spawn/exit、协议异常摘要、持久化失败、
@@ -36,6 +37,9 @@ export interface RendererLogEntry {
   data?: LogData;
   err?: { name?: string; message: string; stack?: string };
 }
+
+/** 日志流（按来源分文件）。渲染层走 IPC、手机端走 RPC，落盘格式与脱敏同源。 */
+export type LogStream = 'main' | 'renderer' | 'mobile';
 
 /** 日志保留天数（默认 14）；由 settings.logRetentionDays 在启动后注入。 */
 let retentionDays = 14;
@@ -135,7 +139,7 @@ function buildLine(ts: Date, level: LogLevel, scope: string, msg: string, data?:
 }
 
 function record(
-  stream: 'main' | 'renderer',
+  stream: LogStream,
   ts: Date,
   level: LogLevel,
   scope: string,
@@ -168,8 +172,9 @@ export const log = {
     record('main', new Date(), 'error', scope, msg, data, err),
 };
 
-/** 渲染进程批量日志落盘（IPC 转发入口；信任边界内做最基本字段校验）。 */
-export function writeRendererLogs(entries: RendererLogEntry[]): void {
+/** 远端批量日志落盘的共享实现（渲染层 IPC / 手机端 RPC 同一套校验与落盘）。
+ *  信任边界内的最基本字段校验：非对象 / 缺 scope·msg 一律跳过，不让坏帧炸链路。 */
+function writeEntries(stream: LogStream, entries: RendererLogEntry[]): void {
   if (!Array.isArray(entries)) return;
   for (const e of entries.slice(0, 200)) {
     if (!e || typeof e.msg !== 'string' || typeof e.scope !== 'string') continue;
@@ -177,11 +182,23 @@ export function writeRendererLogs(entries: RendererLogEntry[]): void {
     if (LEVEL_ORDER[level] < LEVEL_ORDER[FILE_LEVEL]) continue;
     const ts = typeof e.ts === 'number' ? new Date(e.ts) : new Date();
     try {
-      writeLine(join(logDir(), `renderer-${dayKey(ts)}.jsonl`), buildLine(ts, level, e.scope, e.msg, e.data, e.err));
+      writeLine(join(logDir(), `${stream}-${dayKey(ts)}.jsonl`), buildLine(ts, level, e.scope, e.msg, e.data, e.err));
     } catch {
       /* 同 record：路径求值失败不外抛 */
     }
   }
+}
+
+/** 渲染进程批量日志落盘（IPC 转发入口）。 */
+export function writeRendererLogs(entries: RendererLogEntry[]): void {
+  writeEntries('renderer', entries);
+}
+
+/** 手机端批量日志落盘（RPC `device.logs` 转发入口）。
+ *  手机端 PWA 的现场只有它自己知道（启动闪退、白屏、未捕获异常），而它的实时上报
+ *  受限于「必须先 auth 成功」—— 故手机端日志落独立分片，便于与桌面侧对照排查。 */
+export function writeMobileLogs(entries: RendererLogEntry[]): void {
+  writeEntries('mobile', entries);
 }
 
 /** 注入日志保留天数（1–365 取整钳制）；来自 settings.logRetentionDays。 */
@@ -206,7 +223,8 @@ export function sweepOldShards(): number {
   const cutoffKey = dayKey(cutoff);
   for (const name of names) {
     // 文件名全匹配白名单 + 日期阈值：只认本程序自产的分片名，其余一律跳过。
-    const m = /^(main|renderer)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
+    // 新增日志流时必须同步这里 —— 漏改会让该流的分片永不清理、无限增长。
+    const m = /^(main|renderer|mobile)-(\d{4}-\d{2}-\d{2})\.jsonl$/.exec(name);
     if (!m || !m[2] || !(m[2] < cutoffKey)) continue;
     const target = join(logDir(), name);
     try {

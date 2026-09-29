@@ -406,6 +406,9 @@ export class ChangeTracker {
   /** diffStat 单飞 + 5s TTL：多端/轮询重复调用只跑一次整仓 add+diff。
    *  paths 给定时按路径限定（缓存键含路径集合，与整树口径分开）—— 见 shadowGit.diffStat。 */
   private diffStatShared(root: string, hash: string, paths?: readonly string[]): Promise<Map<string, DiffEntry>> {
+    // 契约：paths 未传**或为空数组** = 整树口径（见 shadowGit 的 diffStat 测试）。
+    // 「空域 = 本根无物可比」不走这里 —— 调用方 list() 直接跳过，不把空数组透传进来，
+    // 否则会为「零条目」白付一次整树扫描（线上曾观测到零条目却耗时 10.6s）。
     const scoped = !!paths && paths.length > 0;
     const key = scoped ? root + '|' + hash + '|' + paths!.join('\u0000') : root + '|' + hash;
     const hit = this.diffStatCache.get(key);
@@ -420,6 +423,19 @@ export class ChangeTracker {
     return p;
   }
 
+  /** diffStatShared 的空域守卫：`[]` 在 shadowGit 的契约里是**整树口径**（见其
+   *  diffStat 测试），而 diffScopeFor 会用空数组表达「本根无物可比」——两者语义
+   *  撞车，所以「空域」必须在调用方这里拦掉，不能透传。否则会为一次注定零条目的
+   *  查询白扫整棵树（线上实测：零条目却耗时 10.6s）。 */
+  private diffStatScoped(
+    root: string,
+    hash: string,
+    scope: string[] | undefined,
+  ): Promise<Map<string, DiffEntry>> {
+    if (scope !== undefined && scope.length === 0) return Promise.resolve(new Map<string, DiffEntry>());
+    return this.diffStatShared(root, hash, scope);
+  }
+
   /** list() 的 diffStat 路径域：只要本会话碰过的文件。
    *  整树口径的代价随根规模线性上涨（实测 C:/Users/user/.omp 影子 index 1.39 万
    *  文件 → 单次冷调用 ≈15s），而 touched 的常见规模是个位数；路径数超过上限时
@@ -428,13 +444,35 @@ export class ChangeTracker {
    *  由调用方直接跳过，不在这里表达。 */
   private diffScopeFor(root: string, paths: Iterable<string>): string[] | undefined {
     const rels: string[] = [];
+    let over = false;
     for (const abs of paths) {
       const rel = this.relOf(root, abs);
       // 根之外（relOf 会给出 ../ 前缀）不可能出现在本根的任何 diff 口径里，剔除。
-      if (rel && !rel.startsWith('..')) rels.push(rel);
-      if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS) return undefined;
+      //
+      // `isAbsolute(rel)` 这一条不能省：`path.relative` 在**跨盘符**（或 UNC 不匹配）时
+      // 不抛错、也**不给 `../` 形式**，而是原样返回绝对路径（Windows 上
+      // `relative('D:\a\b','C:\x\y') === 'C:\x\y'`）。只判 `..` 会把这类路径当成「根内」
+      // 放进 pathspec，git 随即 `fatal: '<abs>' is outside repository` —— 而 `add -A --`
+      // 与 `--name-status` 用的是**同一份 spec**，会一起失败 → diffStat 返回空 map →
+      // 变更面板里**该会话根内的文件也一并静默消失**（日志文案「keep name-status
+      // fallback entries visible」在这种失败模式下是假的）。
+      // 实测（2026-09-25 引入该过滤后）：每天 200+ 次 numstat failed、100% 是
+      // `is outside repository`，52 个会话受影响（其中 51 个真走路径限定）。
+      // 仓库另有两处同款先例：`config/dataDir.ts`、`engine/ompCodec.ts`（后者注释点名了
+      // 这个 Windows 陷阱）。**别改成只判 `..`**。
+      if (rel && !rel.startsWith('..') && !isAbsolute(rel)) rels.push(rel);
+      if (rels.length > DIFFSTAT_SCOPE_MAX_PATHS) over = true;
     }
-    return rels.length > 0 ? rels : undefined;
+    // 全部 touched 都在本根之外：本根无物可比 → 返回**空域**（调用方据此连 git 都不跑），
+    // 而不是退化成整树扫描。旧实现这里返回 undefined（=整树），是「零条目却扫十秒」的成因之一。
+    if (rels.length === 0) return [];
+    // 路径数超上限 → 整树口径。**这条是实测最优，不是偷懒**：分批限定（200 条/批）会把
+    // git 调用从 3 次涨到上百次，而每次调用都要重载整个 index —— 在 11546 文件的影子库
+    // 上实测：冷索引整树 16.9s vs 分批 5881 条（90 次调用）60.3s（**慢 3.6 倍**）；
+    // 热索引整树约 3.2s(add)+4.8s(numstat)，与线上观测到的 changesList 10.6s 同量级。
+    // 想再优化请先复测，别直接改成批处理。
+    if (over) return undefined;
+    return rels;
   }
 
   /** 本会话 AI 编辑过、且与基线有差异的文件清单（已接受文件也保留展示）。
@@ -449,7 +487,7 @@ export class ChangeTracker {
     const scope = s.touched.size > 0 ? this.diffScopeFor(root, s.touched.keys()) : undefined;
     const stat =
       s.baselineHash && s.touched.size > 0
-        ? await this.diffStatShared(root, s.baselineHash, scope)
+        ? await this.diffStatScoped(root, s.baselineHash, scope)
         : new Map<string, DiffEntry>();
     const index = this.pathIndexFor(root); // 建表一次，替代逐文件全表扫描
     const out: SessionChangeEntry[] = [];
@@ -522,7 +560,7 @@ export class ChangeTracker {
     // 看到的是「相对本会话基线」的现态净变化 —— 已被后续回合还原到基线的文件
     // 自然落空跳过（无净变化 = 无可审计内容），正是想要的口径。
     const stat = s.baselineHash
-      ? await this.diffStatShared(root, s.baselineHash, this.diffScopeFor(root, absPaths))
+      ? await this.diffStatScoped(root, s.baselineHash, this.diffScopeFor(root, absPaths))
       : new Map<string, DiffEntry>();
     let widened = 0;
     for (const rel of extra) {

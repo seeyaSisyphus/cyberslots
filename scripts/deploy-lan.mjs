@@ -128,6 +128,23 @@ const homeRes = await testGet('https://127.0.0.1:9190/');
 if (homeRes.ok && homeRes.status === 200) {
   const entry = homeRes.body.match(/index-[^"]*\.js/)?.[0] || 'unknown';
   console.log(`✓ 局域网 HTTPS Web 根路径访问成功！HTTP 200，入口脚本: ${entry}`);
+
+  // 入口引用的 hash 产物必须真的取得到：`cpSync` 重建期存在「新 index.html 已落盘、
+  // 其引用的 assets 尚未拷完」的窗口，此时手机冷启动会拿到 HTML 顶替 JS（MIME 拦下、
+  // 应用不启动）并被 immutable 缓存一年。这里就地核验，把这个窗口暴露在部署日志里。
+  if (entry !== 'unknown') {
+    const assetRes = await testGet(`https://127.0.0.1:9190/assets/${entry}`);
+    const ct = String(assetRes.headers?.['content-type'] || '');
+    if (assetRes.ok && assetRes.status === 200 && /javascript|ecmascript/i.test(ct)) {
+      console.log(`✓ 入口脚本可取且 MIME 正确（${ct}）`);
+    } else {
+      console.log(
+        `❌ 入口脚本核验失败：status=${assetRes.status ?? assetRes.error} content-type=${ct || '(空)'}` +
+          `\n   期望 200 + javascript。若拿到 text/html 说明回落到了 index.html（静态产物不一致或未同步）。`,
+      );
+      process.exitCode = 1;
+    }
+  }
 } else {
   console.log(`⚠️ 根路径访问未就绪或未启用局域网中继:`, homeRes);
 }

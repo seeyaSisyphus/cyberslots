@@ -8,7 +8,9 @@
  * 项目 .env 层（<invocation cwd>/.env）不复制——本程序托管 spawn 的 cwd 语义与
  * dsh CLI 自行启动不同，猜了只会误读。自定义 apiKeyEnv 引用名不探测（内置
  * deepseek 提供方固定引用 DEEPSEEK_API_KEY）。
- * 全程只读：绝不写 DSH_HOME；值只在主进程内用于余额查询，不进 renderer/日志。
+ * 本模块全程只读：绝不写 DSH_HOME 的任何凭据/配置文件（本程序对 DSH_HOME 唯一的
+ * 写入点是跨引擎交接合成的本会话新会话文件，见 src/main/engine/codec/dshCodec）；
+ * 值只在主进程内用于余额查询，不进 renderer/日志。
  */
 
 import { existsSync, readFileSync } from 'node:fs';

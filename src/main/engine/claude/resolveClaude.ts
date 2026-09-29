@@ -23,6 +23,7 @@ import { join } from 'node:path';
 import type { ClaudeConfigSnapshot } from '@shared/types';
 import type { SpawnSpec } from '../kimi/resolveKimi';
 import { builtinAgentEnvOverrides } from '@shared/subagentPresets';
+import { stripModelVariantSuffix } from '@shared/modelName';
 import { newestNpmPackage } from '../npmGlobal';
 
 /** 判定入口是否为 JS 脚本（需用 Node 直跑）。 */
@@ -325,10 +326,11 @@ export function resolveClaudeActualModelId(alias: string): string {
 
 /** Claude 模型 id 的窗口变体后缀剥离：CLI 对 1M beta 等变体会在 id 尾部带
  *  `[1M]` 类标记（result.modelUsage 的键实测为 `deepseek-flash[1M]` 形态）；
- *  比对模型身份（主模型窗口选取 / 习得窗口表查询）一律按基础 id。 */
+ *  比对模型身份（主模型窗口选取 / 习得窗口表查询）一律按基础 id。
+ *  **委托共享真源**（`@shared/modelName`）——展示侧（用量明细）剥的是同一个标记，
+ *  两处各写一份必然漂移；本函数只是 claude 侧的语义化别名。 */
 export function claudeModelBaseId(id: string): string {
-  const i = id.indexOf('[');
-  return i > 0 ? id.slice(0, i) : id;
+  return stripModelVariantSuffix(id);
 }
 
 /** Claude 模型下拉可用槽位：内置别名（含 fable）+ 配置了自定义模型时追加 custom。 */

@@ -31,6 +31,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     if (typeof proto.scrollIntoView !== 'function') proto.scrollIntoView = (): void => undefined;
   }
 
+  // Range.getClientRects：jsdom 未实现，而 CodeMirror 的选区矩形计算（coordsAtPos →
+  // RectangleMarker.forRange）会直接抛 TypeError，把编辑器挂载打成一片 stderr 噪音
+  // （断言未必失败，但真实报错会被淹没）。空列表即「无矩形」，无布局副作用。
+  if (typeof Range !== 'undefined' && typeof Range.prototype.getClientRects !== 'function') {
+    Range.prototype.getClientRects = (): DOMRectList => Object.assign([], { item: () => null }) as unknown as DOMRectList;
+  }
+
   // `__BUILD_AT__` 是构建期注入的裸全局（mobile/vite.config.ts 的 define）。vitest 不注入，
   // 这里给一个稳定默认值，避免读取它的模块（useAutoUpdate）在未显式赋值的用例里
   // ReferenceError；需要精确值的用例仍自行赋值覆盖。

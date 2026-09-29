@@ -25,6 +25,86 @@ export interface ModelContextWindowDeps {
   dshCatalog?: DshCatalogService;
 }
 
+/** 目录里按 slug 找窗口，**精确优先、唯一后缀兜底**。
+ *
+ *  为什么要后缀兜底：目录 slug 与用户实际选定的 model 值常不同形 —— 实测 cc-switch
+ *  生成的 codex 目录 9 条全是 `wb:global:deepseek-v4.1-flash` 这类带供应商前缀的形态，
+ *  而 `settings.engineDefaults.codex.modelId` 存的是 `deepseek-flash`。精确匹配落空会让
+ *  窗口变 undefined，而窗口是切引擎预检的**分母**（tier 判定、「正文全留」档的预算）——
+ *  分母没了，整条出路就静默消失。
+ *
+ *  **只在唯一命中时采纳**：多个候选（如同时有 `a:x` 与 `b:x`）说明短名有歧义，宁可
+ *  维持 undefined（契约：不猜值），由引擎回合上报补齐。
+ *
+ *  `onHit`（可选）把**命中方式**交回调用方留痕：精确命中与「唯一残段兜底」在返回值上
+ *  无法区分，而后者可能选到语义不同的同尾模型（`a:x` vs `x`）—— 窗口取错，预检的 tier
+ *  与「正文全留」的预算跟着错，排障时必须能回溯到是哪条 slug 给的。 */
+export function windowByCatalogSlug<T>(
+  models: readonly T[],
+  modelId: string,
+  slugOf: (m: T) => string,
+  windowOf: (m: T) => number | undefined,
+  onHit?: (info: { how: 'exact' | 'suffix'; slug: string }) => void,
+): number | undefined {
+  const exact = models.find((m) => slugOf(m) === modelId);
+  if (exact) {
+    onHit?.({ how: 'exact', slug: slugOf(exact) });
+    return windowOf(exact);
+  }
+  const short = modelId.split(':').pop()!;
+  if (!short) return undefined;
+  const hits = models.filter((m) => slugOf(m).split(':').pop() === short);
+  if (hits.length !== 1) return undefined;
+  onHit?.({ how: 'suffix', slug: slugOf(hits[0]!) });
+  return windowOf(hits[0]!);
+}
+
+/** 窗口未命中时留痕（方案 §6-6②）。
+ *
+ *  窗口是切引擎预检的 tier 判据与「正文全留」档预算的**分母** —— 分母缺失会让整条出路
+ *  静默消失（回落 40k 地板），而「为什么没有窗口」有四种完全不同的成因：目录服务拿不到
+ *  （未注入 / 服务未起 / 拉取失败 → `catalog.error`）、目录拿到了但是空的、模型不在目录里
+ *  （用户选的模型目录没收录）、模型在目录里但**那条没声明窗口**。不区分就没法排查
+ *  「为何落 40k」，更没法区分「换个模型」与「等目录就绪」两种处置。
+ *
+ *  走 debug 级：解析在每次 models.update 与 fork 时都跑，miss 属常态（目录尚未就绪）。 */
+function logWindowMiss(
+  engine: EngineId,
+  modelId: string,
+  catalog: { models: readonly unknown[]; error?: string } | undefined,
+  /** 目录里是否**认得**这个模型（slug 命中，只是没给出窗口值）。 */
+  modelFound = false,
+): void {
+  log.debug('session', 'context window miss', {
+    engine,
+    modelId,
+    reason: !catalog
+      ? 'catalog-unavailable'
+      : catalog.models.length === 0
+        ? 'catalog-empty'
+        : modelFound
+          ? 'window-not-declared'
+          : 'model-not-in-catalog',
+    catalogModels: catalog?.models.length ?? 0,
+    ...(catalog?.error ? { catalogError: catalog.error } : {}),
+  });
+}
+
+/** 目录里是否**认得**这个模型（精确或唯一后缀命中，只是没给出窗口值）。
+ *  匹配语义与 `windowByCatalogSlug` 同源（`split(':').pop()` 的同尾规则），本函数只服务
+ *  日志归因 —— 它区分「模型不在目录里（换个模型）」与「在目录里但没声明窗口（等目录/换口径）」。 */
+function slugKnown(models: readonly { slug: string }[], modelId: string): boolean {
+  const short = modelId.split(':').pop();
+  return models.some((m) => m.slug === modelId || (!!short && m.slug.split(':').pop() === short));
+}
+
+/** 后缀兜底命中时留痕：返回值上看不出窗口是「这条 slug 精确给的」还是「同尾唯一一条兜的」，
+ *  而后者可能语义不同（`a:x` vs `x`）——窗口一旦取错，预检 tier 与 keep-prose 预算都错。 */
+function logSuffixHit(engine: EngineId, modelId: string, hit: { how: 'exact' | 'suffix'; slug: string }): void {
+  if (hit.how !== 'suffix') return;
+  log.debug('session', 'context window resolved by unique suffix fallback', { engine, modelId, slug: hit.slug });
+}
+
 export async function resolveModelContextWindow(
   engine: EngineId | undefined,
   modelId: string,
@@ -35,27 +115,51 @@ export async function resolveModelContextWindow(
     switch (engine) {
       case 'kimi': {
         const snap = await readKimiConfigAsync();
+        const all = snap.providers.flatMap((p) => p.models);
         for (const p of snap.providers) {
           const hit = p.models.find((m) => m.alias === modelId);
           if (hit?.maxContextSize) return hit.maxContextSize;
         }
+        logWindowMiss('kimi', modelId, { models: all }, all.some((m) => m.alias === modelId));
         return undefined;
       }
       case 'codex': {
         const snap = await readCodexConfigAsync();
-        return snap.catalogModels?.find((m) => m.slug === modelId)?.contextWindow;
+        const models = snap.catalogModels ?? [];
+        // 目录 slug 与「用户实际选定的 model 值」未必逐字相同：cc-switch 生成的目录把
+        // 供应商前缀写进 slug（实测本机 9 条全是 `wb:global:…` / `deepseek:…` 形态），
+        // 而 settings.engineDefaults 里存的是不带前缀的短名（`deepseek-flash`）——
+        // 精确匹配落空 ⇒ 窗口 undefined ⇒ 切引擎预检的 tier 判据与「正文全留」档的
+        // 预算（都以窗口为分母）全部失效。故精确未命中时按**冒号分段后缀**兜一次：
+        // 只在唯一命中时采纳（多义即不猜，维持 undefined 的既有契约）。
+        const window = windowByCatalogSlug(models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
+          logSuffixHit('codex', modelId, hit),
+        );
+        if (window === undefined) logWindowMiss('codex', modelId, { models }, slugKnown(models, modelId));
+        return window;
       }
       case 'omp': {
         const catalog = await fetchOmpCatalogCached(false);
-        return catalog.models.find((m) => m.slug === modelId)?.contextWindow;
+        // 同 codex：omp 目录 slug 也可能带 `workbuddy/` 之类前缀，而会话 meta 里存短名。
+        const window = windowByCatalogSlug(catalog.models, modelId, (m) => m.slug, (m) => m.contextWindow, (hit) =>
+          logSuffixHit('omp', modelId, hit),
+        );
+        if (window === undefined) logWindowMiss('omp', modelId, catalog, slugKnown(catalog.models, modelId));
+        return window;
       }
       case 'opencode': {
         const catalog = await deps.opencodeHost?.getCatalog(false);
-        return catalog?.models.find((m) => m.slug === modelId)?.contextWindow;
+        const hit = catalog?.models.find((m) => m.slug === modelId);
+        if (!hit) logWindowMiss('opencode', modelId, catalog);
+        else if (hit.contextWindow === undefined) logWindowMiss('opencode', modelId, catalog, true);
+        return hit?.contextWindow;
       }
       case 'dsh': {
         const catalog = await deps.dshCatalog?.get(false);
-        return catalog?.models.find((m) => m.slug === modelId)?.contextWindow;
+        const hit = catalog?.models.find((m) => m.slug === modelId);
+        if (!hit) logWindowMiss('dsh', modelId, catalog);
+        else if (hit.contextWindow === undefined) logWindowMiss('dsh', modelId, catalog, true);
+        return hit?.contextWindow;
       }
       case 'claude': {
         // modelId 是别名槽位；习得表按实际模型 id 登记（custom 槽位取

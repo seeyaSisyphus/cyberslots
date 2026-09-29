@@ -23,14 +23,25 @@
  */
 
 import type { SubagentTranscriptEntry } from './types';
+import { isEngineBookkeepingText, isFenceOnlyText } from './mdFence';
+
+/** 派发任务书在转录消息流里的固定 id（契约 189：双端子代理转录把 taskPrompt
+ *  作为首条 user 角色消息注入时使用；渲染层按此把它摘出尾部窗口、恒定置顶）。
+ *  **双端唯一真源**：桌面 `SubagentTranscript` 与移动端 `buildMobileTranscriptItems`
+ *  都从这里取，禁止两端各写一份字面量。 */
+export const SUBAGENT_PROMPT_ID = 'st-prompt';
 
 /** 转录还原出的最小消息形状 —— UnifiedMessage / RemoteMessage 的共有子集。
  *  刻意不引入二者任一类型：shared 不允许反向依赖端内消息类型，而两端消息
- *  形状也并非逐字段同构（远端多了 imageCount 等投影字段）。 */
+ *  形状也并非逐字段同构（远端多了 imageCount 等投影字段）。
+ *
+ *  `kind: 'user'` 只由端内渲染层在流首注入任务书气泡时使用（id:
+ *  `SUBAGENT_PROMPT_ID`）—— `buildTranscriptMessages` 本体**永不产出** user
+ *  （其返回类型是下面的 `TranscriptEntryMessage`）。 */
 export interface TranscriptMessage {
   id: string;
   turnId: number;
-  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end';
+  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end' | 'user';
   text?: string;
   streaming?: boolean;
   createdAt: number;
@@ -43,34 +54,24 @@ export interface TranscriptMessage {
   content?: { text?: string };
 }
 
-/** 工具卡标题显示上限（对象位，超长入参不进标题）。 */
+/** `buildTranscriptMessages` 的产物：「转录条目能还原出的 kind」子集（**不含 user**）。
+ *  收窄返回类型的原因：`TranscriptMessage` 加入了 `'user'`（任务书气泡注入形态），
+ *  但条目转换本身永远不产出 user —— 移动端 `toRemote` 的 else 分支按 tool_call
+ *  构造，若返回类型放任 user 会给下游留下静默走错分支的雷。 */
+export type TranscriptEntryMessage = TranscriptMessage & {
+  kind: 'text' | 'thinking' | 'tool_call' | 'turn_end';
+};
+
+/** 工具卡标题显示上限（对象位，超长入参不进标题）。**显示层**刀口，不在数据层。 */
 const TITLE_MAX = 80;
 
 /**
- * text/think 条目的正文上限（字符）。条目按 delta 累积、**每次变化重发全文**，
- * 无上限时一条长正文（30KB 级）会把 IPC 与消息落盘一起吹成 O(n²) 放大；8KB
- * 足够还原阅读，且与工具入参/输出同走 truncateMiddle 口径（头 + … + 尾）。
- */
-export const SUBAGENT_TRANSCRIPT_TEXT_MAX = 8 * 1024;
-
-/**
- * 工具**入参** / **输出**的转录条目上限（字符）。
+ * 超长文本按「头 + … + 尾」截断。
  *
- * 2026-09-21 收敛：这两个数此前在 claude / codex / KAP / opencode 四家各写一遍
- * （`SUBAGENT_TRANSCRIPT_ARG_MAX` / `_OUTPUT_MAX`），而**四家的值完全相同** ——
- * 也就是说共享件里那句「口径互不相同，故留给各适配器自己定」是**与代码不符**的
- * （值一样、截断函数同为 `truncateMiddle`，差别只在传进去的正文是什么）。
- * 同值同口径就该只有一份：改一处漏三处的风险不值得留。
- *
- * 与远端投影的下行节流上限（`settingsProjection.ts` 的 4096/1024/4096）**不是一套**：
- * 那是「手机端 WS 下发」的降级刀口，比源上限更紧，属刻意的第二套口径。
- */
-export const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;
-export const SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000;
-
-/**
- * 超长文本按「头 + … + 尾」截断：工具入参看头部最有用、工具输出结论在尾部，
- * 两头都留比单纯尾截更符合阅读预期（适配层落盘与远端投影共用同一口径）。
+ * ⚠ **已无生产消费方**（2026-09-23 数据层全量去截断后，仓内调用点清零）。
+ * 刻意保留函数本体而非删除：它是**显示层**将来做折叠/预览时唯一该复用的实现
+ * （禁重复实现共享件）；**新代码若要用它，只能用在显示层**，绝不可再把它接回
+ * 数据层（落库 IR / 手机下行投影 / 交接种子）。
  */
 export function truncateMiddle(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -80,23 +81,164 @@ export function truncateMiddle(text: string, max: number): string {
 }
 
 /**
- * 子代理「任务书」截断上限（字符）。任务书 = 引擎线网上的**真实派发入参**
- * （Claude Task/Agent 的 input.prompt、omp 单发 task 与 fanout 各槽位的 task、
- * opencode / Kimi ACP 的 input.prompt、KAP 的 agent_call display.prompt）。
- * 上限取 64KB：任务书由**派发方**（模型/技能模板）拼装，长度不受本应用控制 ——
- * 实测竞赛类流程的定稿任务书把「用户原话 + 两份选手方案」整段带上，单条逼近 10KB，
- * 旧的 8KB 上限会把它拦腰截断、并在手机上打出「派发任务内容已截断」。放宽到 64KB
- * 后真实用例不再触发截断（截断仍是防御性兜底：> 64KB 的病态内容不吹爆 IPC 与落盘）。
- * 展示层不截断（限高滚动由用户自己翻），落盘保留同一上限。
+ * ## 显示层两个刀口（**双端同一真源**）
+ *
+ * 2026-09-23 数据层整体去截断后（条目环 400→2000、单条正文**无尺寸上限**，见下方
+ * 留痕），把整段过程流一次性挂进 DOM 的代价从「有界」变成「无界」—— 收缩动作因此
+ * 全部落在**显示层**：尾部窗口 + 超长正文折叠。这两个数此前在两端各自硬编码
+ * （桌面 `TRANSCRIPT_ITEM_WINDOW` / `TRANSCRIPT_LONG_BODY_CHARS`、手机
+ * `TAIL_WINDOW_STEP`），现下沉到本文件作唯一真源，两端 import —— 值不再各写一份，
+ * 改一处即双端生效（守门测试与 `engineParity` 的 `deny.local-transcript-window`
+ * 规则共同钉住「不许再各自写一遍」）。
+ *
+ * ⚠ 这两个是**渲染层**刀口，不是数据刀口：窗口只决定「此刻挂进 DOM 哪些条目」，
+ * 折叠只决定「markdown 何时解析/挂载」；展开后仍逐字全文。**绝不可**由此反推去裁剪
+ * 落库 IR / 手机下行投影 / 交接种子 —— 那正是 2026-09-23 删掉的那批截断。
  */
-export const TASK_PROMPT_MAX = 65536;
+
+/**
+ * 尾部窗口步长（条目数）。取 120 的依据：单条流项在卡内约 20~80px，120 条约 2~4 屏，
+ * 足够覆盖「往回翻一眼刚才干了什么」的常用操作；再往前由用户按同一粒度逐次放出。
+ * 条目环上限 2000 意味着不窗口化时一张卡展开就是 2000 项（每项背后是工具卡或
+ * markdown 子树）一次性挂载。
+ */
+export const SUBAGENT_TRANSCRIPT_WINDOW = 120;
+
+/**
+ * 单条正文的「超大」阈值（字符数）—— 超过即默认收起，点开才把 markdown 挂进 DOM。
+ * 4000 字符 ≈ 13px 正文 100 行以上（一屏装不下两屏）；低于它的正文逐字不变。
+ * 去截断后**一条正文可以到 MB 级**（任务书 / 结果 / 单条正文都不再有尺寸上限），
+ * 阈值只在「默认收起」这一步起作用 —— 展开是全文，不是截断。
+ */
+export const SUBAGENT_LONG_BODY_CHARS = 4000;
+
+/**
+ * 「这条正文算不算超大」—— **口径**与阈值同源（两端渲染层共用同一判定，避免一端改了
+ * 比较运算符而另一端不知道）。判定用 `>`：恰好等于阈值不算超大（与既有断言一致）。
+ */
+export function isLongSubagentBody(text: string): boolean {
+  return text.length > SUBAGENT_LONG_BODY_CHARS;
+}
+
+/**
+ * 短摘要阈值（字符数）：**低于**此长度的摘要走「精确相等」判据，不再用包含。
+ *
+ * 取值本身**不敏感**（真实冗余源是引擎侧截断副本，恒 ~2000/4000 字，远超此值）；
+ * 它只负责把「标题式短摘要」切到更严的口径 —— 短串的包含关系过弱（`"完成"` ⊂
+ * `"任务完成。其余见上文。"`），会把一条与结论无关的过程性陈述当成结论抑制掉。
+ * 真机 26 张短摘要里包含口径命中 0，收紧不损失任何覆盖。
+ */
+export const SUMMARY_SHORT_CHARS = 40;
+
+/**
+ * 判据只需要「一条转录条目」的最小形状 —— 刻意不写死 `SubagentTranscriptEntry`：
+ * 手机端的 `RemoteTranscriptEntry` 是它的同构投影，但 `kind` 是宽化的 `string`
+ * （见 `mobile/src/rpc/protocol.ts`），两端各自的本体类型都不必为此改宽或强转。
+ */
+export interface TranscriptEntryLike {
+  kind: string;
+  text?: string;
+}
+
+/**
+ * 「结果摘要」是否已被上方转录正文覆盖（**双端唯一真源**）—— 覆盖则卡尾不再渲染
+ * 摘要段，消除同一份文本被渲染两遍（真机实测：949 张卡里 516 张的摘要与转录正文
+ * 重复，其中 kimi/ACP 截断副本占 382 张）。
+ *
+ * 判据（逐步收严，每一步都对应一个真机/结构依据）：
+ *  ① 摘要 trim 后为空 → false（无摘要可言）。
+ *  ② 取**末条「可渲染」正文气泡**，而非任意条目：
+ *     · 末条 text 在 `foldFinishedTurns` 下**恒不被折进 `Worked for`** —— 折叠只吃
+ *       「末个过程块之前」的 text；末条 text 若在过程块之前则整段 text 都不折叠
+ *       （见 `turnFold.ts` 的 `collapsed` 与「整段只有一个 text 段…必须保持可见」注释）。
+ *       取「任意条目」则可能命中被折进折叠区的那条，抑制后屏幕上反而看不见它。
+ *     · 同时跳过 `buildStream` 会**整条丢弃**的两类文本（围栏碎片 / 引擎记账信封），
+ *       否则「末条恰是被丢弃的那条」时，抑制摘要会让该文本在屏幕上无处可见。
+ *     · 相邻同类 text 按 `buildTranscriptMessages` 的口径**合并**后再判（引擎按 delta
+ *       下发时，一条气泡会由多条相邻条目拼成）。
+ *  ③ 短摘要（< `SUMMARY_SHORT_CHARS`）→ 精确相等；否则 → 包含（覆盖被截断的副本）。
+ *
+ * 刻意**不**剥离 `<usage>` 尾注：剥离后真机命中仍为 0，而尾注可能是 `stats` 块缺失时
+ * 唯一的用量出处（8 张卡属此类）。
+ *
+ * 典型不命中（必须保留摘要段）：无转录的卡（antigravity 全部、omp 系、切引擎交接后
+ * 只带 `content.text`）、错误/护栏/配额文案、摘要包裹正文（含额外前言）、真正不同。
+ */
+export function isSummaryRedundantByTranscript(
+  summary: string | undefined,
+  entries: readonly TranscriptEntryLike[] | undefined,
+): boolean {
+  const s = (summary ?? '').trim();
+  if (!s || !entries?.length) return false;
+
+  // 从尾部回溯：跳过非 text，按相邻同类合并成「气泡」，取第一条可渲染的即为末条气泡。
+  let last: string | undefined;
+  let i = entries.length - 1;
+  while (i >= 0) {
+    if (entries[i]!.kind !== 'text') {
+      i--;
+      continue;
+    }
+    const parts: string[] = [];
+    while (i >= 0 && entries[i]!.kind === 'text') {
+      parts.unshift(entries[i]!.text ?? '');
+      i--;
+    }
+    // 与 buildTranscriptMessages 同口径：相邻条目直接拼接（不插分隔符），再整体 trim。
+    const joined = parts.join('').trim();
+    if (!joined) continue; // 空白气泡：buildStream 也会丢
+    if (isFenceOnlyText(joined) || isEngineBookkeepingText(joined)) continue; // 会被整条丢弃
+    last = joined;
+    break;
+  }
+  if (!last) return false;
+
+  return s.length < SUMMARY_SHORT_CHARS ? last === s : last.includes(s);
+}
+
+/**
+ * ## 2026-09-23 去截断留痕（本文件删掉的六个导出，**勿复活**）
+ *
+ * 用户原话：「你可以把截断机制给去掉。根本就不需要这个截断。」—— 数据层（落库 IR、
+ * 引擎侧缓冲、交接种子之外的一切正文）一律**不计大小全文**；显示层折叠不在此列。
+ *
+ * 已删除的导出与它们曾经的职责：
+ *   · `SUBAGENT_TRANSCRIPT_TEXT_MAX = 8 * 1024` —— 正文条目上限。它还掩盖了
+ *     `subagentStream` 「每个 delta 把累积全文重存一遍」的平方级写入；该模块已改为
+ *     「条目存本次 delta + 单份累积 + 收敛点/段落收笔各物化一次全文」（见其类注释与
+ *     该模块单测：同段流水的条目写入量由 ~353× 正文降到 2× 正文）。
+ *   · `SUBAGENT_TRANSCRIPT_ARG_MAX = 2000` / `SUBAGENT_TRANSCRIPT_OUTPUT_MAX = 4000`
+ *     —— 工具入参 / 输出上限（2026-09-21 从 claude / codex / KAP / opencode 四家
+ *     收敛进本文件，四家值本就完全相同）。消费点全部改为全文。
+ *   · `SUBAGENT_RESULT_MAX = 32 * 1024` —— 子代理**结果正文**上限（更早是 claude /
+ *     omp 头部 4000、codex 尾窗 2000「保尾弃头」，后统一抬到 32KB）。用户裁定：
+ *     **结果是下游 AI 的行动依据，截断即无据可依**。
+ *   · `resultTruncationMark(n)` —— 结果截断标记，原文案
+ *     「…（结果已截断，原文 N 字）」（中文单语，与 IR 里既有的「（未完成/被中断）」/
+ *     「（任务书已截断）」同款口径）。
+ *   · `truncateResultText(text, { tail, originalLength })` —— 超上限即截断并追加上述标记。
+ *   · `TASK_PROMPT_MAX = 65536` —— 任务书上限；最后一个消费方是手机下行投影
+ *     （`settingsProjection.ts` 的 64KB 刀口），该刀口同日一并去掉（手机全文下行）。
+ *     任务书由 `captureTaskPrompt` 全文产出、恒置 `taskPromptTruncated: false`
+ *     （true 现在只可能来自引擎侧 preview 兜底）；**该布尔字段与其消费端
+ *     （codec / toolCard / 桌面与移动卡片）原样保留**。
+ *
+ * 三条约束：
+ *   ① 反向锚点守卫力不下降 —— 测试里改用**字面量**（`32 * 1024` / 65536 /
+ *      「（结果已截断，原文 N 字）」原文案）继续做「旧刀口复活即红」；
+ *   ② `engineParity` 的 `deny.local-transcript-caps` 规则**保留并扩到正文上限名**，
+ *      职责由「去重」改为「禁止复活」；
+ *   ③ 无消费方的常量**删除而非保留** —— 留在共享件里只会被下一个实现者当默认值捡回去。
+ */
 
 /** `captureTaskPrompt` 的产出 —— ToolCallContent 的 taskPrompt 子集。 */
 export interface CapturedTaskPrompt {
-  /** 任务书正文（已 trim；超长已按 truncateMiddle 截断）。 */
+  /** 任务书正文（已 trim；**不截断**，不计大小全文保留）。 */
   taskPrompt: string;
   /** 是否发生截断。**显式布尔恒与任务书一起产出** —— 消费端据此提示「已截断」，
-   *  不必靠正文里的省略号反推。 */
+   *  不必靠正文里的省略号反推。
+   *  ⚠ 捕获层（本函数）**永远产出 false**（不再有尺寸上限）；true 现在只可能来自
+   *  **引擎侧 preview 兜底**（如 codex `thread/started` 的必然不完整摘要）。字段保留，勿删。 */
   taskPromptTruncated: boolean;
 }
 
@@ -107,8 +249,10 @@ export interface CapturedTaskPrompt {
  *  - 非字符串（引擎把 prompt 发成结构化对象 / 数组）一律不产出字段 —— 绝不
  *    `String(value)` 把 `[object Object]` 当任务书；
  *  - 空串 / 纯空白同样不产出 —— 卡片展开区宁可缺字段，也不要空一块。
- * 超长按 `truncateMiddle` 截到 `TASK_PROMPT_MAX`（头 + … + 尾）并显式置
- * `taskPromptTruncated: true`。
+ *
+ * **不计大小全文产出**（2026-09-23 用户要求：任务书是下游 AI 的行动依据，截断即
+ * 无据可依），恒置 `taskPromptTruncated: false`。历史口径（truncateMiddle 截到
+ * 64KB）与手机下行的二次刀口已全部移除。
  *
  * 调用点只落在**该引擎真的看得到这段派发文本**的地方；绝不从父卡向 swarm
  * 成员卡复制（见 KimiKapAdapter `onSubagentLifecycle` 的 adopt 注释）。
@@ -117,8 +261,7 @@ export function captureTaskPrompt(value: unknown): CapturedTaskPrompt | undefine
   if (typeof value !== 'string') return undefined;
   const text = value.trim();
   if (!text) return undefined;
-  if (text.length <= TASK_PROMPT_MAX) return { taskPrompt: text, taskPromptTruncated: false };
-  return { taskPrompt: truncateMiddle(text, TASK_PROMPT_MAX), taskPromptTruncated: true };
+  return { taskPrompt: text, taskPromptTruncated: false };
 }
 
 /**
@@ -136,9 +279,13 @@ export interface TailCoalescer {
   cancel(): void;
 }
 
-export function createTailCoalescer(windowMs: number, onFlush: () => void): TailCoalescer {
+export function createTailCoalescer(windowMs: number | (() => number), onFlush: () => void): TailCoalescer {
   let last = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  /** 窗口可以传常量，也可以传 **getter**（自适应节流：正文越大越疏，
+   *  见 `subagentStream` 的 effectiveTailGapMs）。每次调度都现场求值 —— 传常量时
+   *  行为与旧实现逐字一致。 */
+  const gapMs = (): number => (typeof windowMs === 'function' ? windowMs() : windowMs);
   const run = (): void => {
     if (timer) {
       clearTimeout(timer);
@@ -149,12 +296,13 @@ export function createTailCoalescer(windowMs: number, onFlush: () => void): Tail
   };
   return {
     schedule(): void {
+      const w = gapMs();
       const elapsed = Date.now() - last;
-      if (elapsed >= windowMs) {
+      if (elapsed >= w) {
         run();
         return;
       }
-      if (!timer) timer = setTimeout(run, windowMs - elapsed);
+      if (!timer) timer = setTimeout(run, w - elapsed);
     },
     flush(): void {
       run();
@@ -186,12 +334,13 @@ function titleOf(entry: SubagentTranscriptEntry): string {
  *                否则实时过程流一出现就被折叠看不见（同 foldFinishedTurns
  *                「进行中回合永不折叠」契约）。
  * @returns 可直接喂 `buildStream` / `foldFinishedTurns` 的消息数组（时序升序）。
+ *          **不含 user** —— 任务书气泡由端内渲染层另行注入（见 SUBAGENT_PROMPT_ID）。
  */
 export function buildTranscriptMessages(
   entries: readonly SubagentTranscriptEntry[],
   opts?: { closed?: boolean },
-): TranscriptMessage[] {
-  const out: TranscriptMessage[] = [];
+): TranscriptEntryMessage[] {
+  const out: TranscriptEntryMessage[] = [];
   /** toolCallId → 已建工具卡在 out 中的下标（tool_result 就地回填，不另开卡）。 */
   const toolAt = new Map<string, number>();
   /** 相邻同类 text/think 的累积（引擎按 delta 下发，逐条建卡会碎成一地）。 */

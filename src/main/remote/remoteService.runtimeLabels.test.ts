@@ -1,7 +1,9 @@
 /**
- * RemoteService Claude 模型展示名投影回归：buildRuntimeView 是冷/热/快照三态
- * 唯一汇聚点，Claude 会话从 readClaudeAliasModelMap 派生 models.labels 供手机端
- * 显示「自定义名（别名）」；其余引擎不附带，current/available 语义不变。
+ * RemoteService models.labels 投影回归：buildRuntimeView 是冷/热/快照三态唯一
+ * 汇聚点。claude 从 readClaudeAliasModelMap 派生「自定义名（别名）」；目录型引擎
+ * （omp/opencode/dsh/codex）从 `setModelLabels` 水合表派生目录 displayName ——
+ * 手机端不持有引擎目录，缺这份投影就只能显示原始 slug（用户在目录里改的名字
+ * 两端不一致，即本用例要锁的回归）。current/available 语义不受 labels 影响。
  */
 import { describe, expect, it, vi } from 'vitest';
 
@@ -50,6 +52,8 @@ function makeService(meta: SessionMeta = META): RemoteService {
       list: () => [meta],
       remoteRuntimeSnapshot: () => undefined,
       remoteBackgroundCounts: () => ({ alive: 0, pending: 0 }),
+      // buildRuntimeView 同处读取判拒投影（ShadowGitPill 数据源）；本用例不涉判拒。
+      shadowRefusalFor: () => null,
     } as unknown as RemoteServiceDeps['sessions'],
     notifications: {} as RemoteServiceDeps['notifications'],
     cron: { onChanged: vi.fn(() => vi.fn()), onRunsChanged: vi.fn(() => vi.fn()) } as unknown as RemoteServiceDeps['cron'],
@@ -74,10 +78,54 @@ describe('RemoteService Claude models.labels 投影', () => {
     expect(view.models.current).toBe('sonnet');
   });
 
-  it('非 claude 引擎不附带 labels', () => {
+  it('未水合的目录型引擎不附带 labels（客户端回落原始 slug）', () => {
     const meta = { ...META, engine: 'codex', modelId: 'gpt-5' } as unknown as SessionMeta;
     const view = makeService(meta).buildRuntimeView(meta);
     expect(view.models.labels).toBeUndefined();
     expect(view.models.current).toBe('gpt-5');
+  });
+});
+
+describe('RemoteService 目录型引擎 models.labels 投影', () => {
+  /** omp 会话（用户在 ~/.omp/agent/models.yml 里改了 name 的那类）。 */
+  const OMP_META = {
+    id: 's2',
+    engine: 'omp',
+    modelId: 'workbuddy/global:deepseek-v4.1-flash',
+    permissionMode: 'default',
+    planMode: false,
+    archived: false,
+    sidechat: false,
+  } as unknown as SessionMeta;
+
+  it('水合后的 omp 目录展示名进入 labels，current/available 不受影响', () => {
+    const svc = makeService(OMP_META);
+    svc.setModelLabels('omp', {
+      'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
+      'workbuddy/deepseek-v4.1-flash': 'WorkBuddy DeepSeek V4.1 Flash',
+    });
+    const view = svc.buildRuntimeView(OMP_META);
+    // 回归本体：手机端选择器读到的就是目录里那个名字（此前恒 undefined → 显示裸 slug）。
+    expect(view.models.labels).toEqual({
+      'workbuddy/global:deepseek-v4.1-flash': 'Global DeepSeek Flash',
+      'workbuddy/deepseek-v4.1-flash': 'WorkBuddy DeepSeek V4.1 Flash',
+    });
+    // 下发真值恒为 slug，labels 只影响显示。
+    expect(view.models.current).toBe('workbuddy/global:deepseek-v4.1-flash');
+  });
+
+  it('展示名表只对所属引擎生效（omp 的表不泄漏给 opencode 会话）', () => {
+    const svc = makeService(OMP_META);
+    svc.setModelLabels('omp', { 'p/a': 'A 展示名' });
+    const ocMeta = { ...OMP_META, engine: 'opencode' } as unknown as SessionMeta;
+    expect(svc.buildRuntimeView(ocMeta).models.labels).toBeUndefined();
+  });
+
+  it('空表 = 目录确无展示名 → 清掉旧表（回落原始 slug，不沿用陈旧名字）', () => {
+    const svc = makeService(OMP_META);
+    svc.setModelLabels('omp', { 'p/a': '旧展示名' });
+    expect(svc.buildRuntimeView(OMP_META).models.labels).toEqual({ 'p/a': '旧展示名' });
+    svc.setModelLabels('omp', {});
+    expect(svc.buildRuntimeView(OMP_META).models.labels).toBeUndefined();
   });
 });

@@ -52,6 +52,24 @@ const childUserMessage = (as: AdapterInternals, item: Json): void =>
   as.onNotification('item/started', { threadId: 'sub-1', turnId: 't1', item: { type: 'userMessage', id: 'u1', ...item } });
 
 describe('CodexAdapter 子代理任务书捕获', () => {
+  it('>64KB 派发书全文随行且 taskPromptTruncated 为假（不计大小保留）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    spawn(as);
+    // 不计大小全文保留（2026-09-23 用户要求：任务书是下游 AI 的行动依据，截断即无据
+    // 可依）—— 哨兵跨过旧上限（64KB）落在头/中/尾，200KB+ 正文逐字对账。
+    const long = `HEAD哨兵${'x'.repeat(64 * 1024)}MID哨兵${'y'.repeat(140 * 1024)}TAIL哨兵`;
+    childUserMessage(as, { content: [{ type: 'text', text: long }] });
+    const got = lastPrompt(events);
+    expect(got?.taskPromptTruncated).toBe(false);
+    expect(got?.taskPrompt).toBe(long);
+    expect(got!.taskPrompt!.length).toBeGreaterThan(200 * 1024);
+    expect(got?.taskPrompt).toContain('HEAD哨兵');
+    expect(got?.taskPrompt).toContain('MID哨兵');
+    expect(got?.taskPrompt).toContain('TAIL哨兵');
+    expect(got?.taskPrompt).not.toContain('已截断');
+    await adapter.dispose();
+  });
+
   it('collab item 不带 prompt → 子线程 user 消息兜底挂上派发书（不标截断）', async () => {
     const { adapter, as, events } = makeAdapter();
     spawn(as);

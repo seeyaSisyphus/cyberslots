@@ -315,3 +315,20 @@ export function validateCronExpr(expr: string): boolean {
   }
   return true;
 }
+
+/** 任务是否「没有触发计划」= 纯手动任务（无一次性时刻、无任何非空 cron 时间点）。
+ *
+ *  这类任务只经「立即运行」触发：主进程 `tick()` 对它永不命中（CronService
+ *  的 `effectiveCrons(...).filter(Boolean).length === 0` 分支直接 continue），
+ *  故 `enabled` 启停开关对它**没有任何作用**——把它读成「总闸」会让用户以为
+ *  「关了就不会再跑」，而手动执行照旧（真实困惑来源）。
+ *
+ *  双端 UI 据此隐藏这个无意义的开关、改用「无计划」标识；开关本身的语义
+ *  收敛为「自动调度」：关掉只停按计划触发，「立即运行」始终可用（唯一例外
+ *  是绑定会话全部归档时的调度绝对锁死，那由主进程另行硬拦）。
+ */
+export function cronTaskHasNoSchedule(task: { onceAt?: number | null; crons?: string[]; cron?: string }): boolean {
+  if (task.onceAt != null) return false;
+  const crons = task.crons?.length ? task.crons : [task.cron ?? ""];
+  return !crons.some((c) => c.trim());
+}

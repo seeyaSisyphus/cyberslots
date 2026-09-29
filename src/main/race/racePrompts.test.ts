@@ -5,7 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 
-import { finalPlanProblems, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithSeed } from './racePrompts';
+import { finalPlanProblems, auditPrompt, judgeFusePrompt, judgePlanFixPrompt, parseAuditVerdict, taskWithSeed } from './racePrompts';
 
 describe('parseAuditVerdict', () => {
   it('只提取「必须修复的问题」小节内的条目，忽略表格与标题', () => {
@@ -66,6 +66,42 @@ describe('parseAuditVerdict', () => {
     const passed = parseAuditVerdict('一切符合要求。\nVERDICT: PASS');
     expect(passed.passed).toBe(true);
     expect(passed.issues).toEqual([]);
+  });
+
+  it('未交卷（无裁决行）→ hasVerdict=false，与「FAIL 零条目」可区分', () => {
+    // 2026-08-19 事故原文：审计员查到一半就 end_turn，正文只剩这一句。
+    const stalled = parseAuditVerdict('Found a suspected defect in newly added code. Let me confirm it precisely.');
+    expect(stalled.hasVerdict).toBe(false);
+    expect(stalled.passed).toBe(false);
+    expect(stalled.issues).toEqual([]);
+
+    // 有裁决行但零条目：交卷了，只是没写出可修项 —— 两者必须可分，
+    // 调用方据此走不同的 stall 文案（换审计员 vs 查格式/配置）。
+    const emptyFail = parseAuditVerdict('## 审计结论\n整体不达标。\nVERDICT: FAIL');
+    expect(emptyFail.hasVerdict).toBe(true);
+    expect(emptyFail.passed).toBe(false);
+    expect(emptyFail.issues).toEqual([]);
+
+    // 关键词兜底 PASS 仍算有效交卷（兼容旧审计员，不缩紧既有语义）。
+    const keyword = parseAuditVerdict('本次审计通过，无问题。');
+    expect(keyword.passed).toBe(true);
+    expect(keyword.hasVerdict).toBe(true);
+  });
+
+  it('审计 prompt 含「未交卷会被整体重审」的合同告知', () => {
+    const prompt = auditPrompt('方案正文', 'M a.ts (+1/-1)');
+    expect(prompt).toContain('未交卷');
+    expect(prompt).toContain('VERDICT: PASS');
+  });
+
+  it('裁决行接受全角冒号（中文标点习惯的审计员不被误判未交卷）', () => {
+    const full = parseAuditVerdict('一切符合要求。\nVERDICT：PASS');
+    expect(full.hasVerdict).toBe(true);
+    expect(full.passed).toBe(true);
+    const fail = parseAuditVerdict('### 必须修复的问题\n1. 缺少方案主体实现，需补齐定位事务。\nVERDICT：FAIL');
+    expect(fail.hasVerdict).toBe(true);
+    expect(fail.passed).toBe(false);
+    expect(fail.issues).toHaveLength(1);
   });
 });
 

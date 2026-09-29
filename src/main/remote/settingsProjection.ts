@@ -13,32 +13,45 @@ import type {
   CronTask,
   SessionMeta,
   UnifiedMessage,
+  WorkspaceInfo,
 } from '@shared/types';
 import { isRemoteVisible, sanitizeScreencastPinTtlMin } from '@shared/remote';
 import { FILE_CHIP_IMAGE_RE } from '@shared/fileChips';
 import { selectionChipMarker, type SelectionChipLabelT } from '@shared/selectionChips';
-import { TASK_PROMPT_MAX, truncateMiddle } from '@shared/subagentTranscript';
 import type { RemoteSelectionRef } from '@shared/remote';
 import { mapWorktreeToRoot } from '../worktree/WorktreeService';
+import { pathBaseName } from '@shared/remote';
 import type {
   PublicSettings,
   RemoteBrowserActionPreview,
   RemoteComputerActionPreview,
   RemoteCronTask,
   RemoteMessage,
+  RemoteMessageBody,
   RemoteSubagentEvent,
   RemoteTaskCardView,
+  RemoteWorkspaceEntry,
   SafeSessionMeta,
   SessionDigest,
   SessionSummary,
 } from '@shared/remote';
 
+/**
+ * 白名单投影（**新增字段默认不外泄**）：SessionMeta → SessionSummary。
+ *
+ * 已知的「**明确排除**」项（不是漏掉，据此不要再补）：
+ *   · `contextSeed`（一次性大种子，可达 1.2M 字符）；
+ *   · `nativeHandoverPending`（协议级原生交接受待注入标记 —— 纯主进程内部状态，
+ *     手机端不消费；交接进度由切换分割线/公告文本承担，见 SessionManager 的
+ *     延迟注入流程）。
+ */
 export function toSessionSummary(m: SessionMeta): SessionSummary {
   return {
     id: m.id,
     engine: m.engine,
     title: m.title,
     cwd: m.cwd,
+    workspaceId: m.workspaceId,
     workspaceRoots: m.workspaceRoots ? [...m.workspaceRoots] : undefined,
     status: m.status,
     chatMode: m.chatMode,
@@ -46,6 +59,7 @@ export function toSessionSummary(m: SessionMeta): SessionSummary {
     effort: m.effort,
     permissionMode: m.permissionMode,
     planMode: m.planMode,
+    agentPreset: m.agentPreset,
     unread: m.unread,
     pinned: m.pinned,
       locked: m.locked,
@@ -76,6 +90,7 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     effort: m.effort,
     permissionMode: m.permissionMode,
     planMode: m.planMode,
+    agentPreset: m.agentPreset,
     status: m.status,
     createdAt: m.createdAt,
     updatedAt: m.updatedAt,
@@ -90,6 +105,20 @@ export function toSafeMeta(m: SessionMeta): SafeSessionMeta {
     chained: m.chained,
     cronRail: m.cronRail,
     worktreeEntries: m.worktree ? m.worktree.entries.map((e) => ({ path: e.path, sourceRepo: e.sourceRepo })) : undefined,
+  };
+}
+
+/**
+ * WorkspaceInfo → 手机端投影（**唯一真源**，rpcHandler 与 toPublicSettings 共用）：
+ * 成员只给**显示名**（路径末段，如 `alpha`）—— 手机端首页「N 目录」胶囊点开列的就是
+ * 这份清单，而完整绝对路径属桌面磁盘结构，永不下发（与既有「路径不外发」同一隐私边界）。
+ */
+export function toRemoteWorkspaceEntry(w: WorkspaceInfo): RemoteWorkspaceEntry {
+  return {
+    id: w.id,
+    name: w.name,
+    folderCount: w.folders.length,
+    folders: w.folders.map((f) => pathBaseName(f) || f),
   };
 }
 
@@ -121,36 +150,63 @@ function toPermissionRemote(raw: Extract<UnifiedMessage, { kind: 'permission' }>
   };
 }
 
-/** 子代理事件 → 手机宽化投影：逐条截断标题/详情（保行首，长任务不把手机历史拉爆）。 */
+/** 大正文随帧下发的上限（**字符**数；超此值的终态字段改按需拉取）。
+ *
+ *  为什么是这个量级：本机真实会话实测（5900 条 / 80.18MB）里 `tool_call` 正文
+ *  75.27MB，但 `>4KB` 的条目仅 656/3084（21%）—— 即约 79% 的卡内联即可，展开
+ *  零新增 RPC；而被拦截的少数巨值（32 条 >1MB）正是撑爆局域网首屏的元凶。
+ *  阈值判据**只存在于主进程**：线上只传「有正文但未随帧」的布尔标记，消费端永不
+ *  感知本常量，故不存在「两端口径边界」（客户端只看 `!!值 || !!标记`）。 */
+export const REMOTE_BODY_INLINE_MAX = 4096;
+
+/** 是否把该字段改按需下发：**仅终态**且估算长超阈值。
+ *  非终态（pending/in_progress）一律内联 —— 流式执行中的卡靠随帧正文直播，
+ *  defer 会让「正在跑」的卡展开时看不到已产出的输出。 */
+function shouldDeferBody(text: string | undefined, status: string): boolean {
+  if (status === 'pending' || status === 'in_progress') return false;
+  return !!text && text.length > REMOTE_BODY_INLINE_MAX;
+}
+
+/** 子代理事件 → 手机宽化投影：**纯形状**投影（只留 kind/title/detail，剥掉引擎侧时间戳等
+ *  内部字段），**正文一律逐字全文**。
+ *
+ *  2026-09-23 去截断：旧口径对 title/detail 各截 200 字并拼 `…`（理由「长任务不把手机历史
+ *  拉爆」），已按用户原则整体删除。这里**不是**列表摘要行 —— 事件是子代理任务卡里逐步执行
+ *  的过程记录，`…` 会让手机端读到被打断的半句；真正的取舍（帧体量）由中继上限与自适应节流
+ *  承担，不由改内容承担。 */
 function toRemoteEvent(e: { kind: string; title: string; detail?: string }): RemoteSubagentEvent {
   return {
     kind: e.kind,
-    title: e.title.length > 200 ? `${e.title.slice(0, 200)}…` : e.title,
-    detail: e.detail == null ? undefined : e.detail.length > 200 ? `${e.detail.slice(0, 200)}…` : e.detail,
+    title: e.title,
+    detail: e.detail == null ? undefined : e.detail,
   };
 }
 
-/** 尾部输出行收敛：从最新行往回装，单行截 512 字符（保行首）、总预算 4KB。 */
-function capTail(entries: string[]): string[] {
-  const out: string[] = [];
-  let budget = 4096;
-  for (let i = entries.length - 1; i >= 0 && budget > 0; i--) {
-    const raw = entries[i] ?? '';
-    const line = raw.length > 512 ? `${raw.slice(0, 512)}…` : raw;
-    out.unshift(line);
-    budget -= line.length;
-  }
-  return out;
+/** 过程事件数组的估算长（判 defer 用）：title + detail 字符数之和。
+ *  与下方 tail/transcript 的估算同为「字符数」，不是字节数 —— 只用于与阈值比大小，
+ *  口径一致即可（中文字符实际占 3 字节，会让真实字节更早触发 defer，方向安全）。 */
+function eventsLength(events: ReadonlyArray<{ title: string; detail?: string }> | undefined): number {
+  if (!events?.length) return 0;
+  let n = 0;
+  for (const e of events) n += e.title.length + (e.detail?.length ?? 0);
+  return n;
 }
 
+/** 过程流条目的估算长（判 defer 用）：正文/入参/输出三者字符数之和。 */
+function transcriptLength(tx: ReadonlyArray<{ text?: string; input?: string; output?: string }> | undefined): number {
+  if (!tx?.length) return 0;
+  let n = 0;
+  for (const e of tx) n += (e.text?.length ?? 0) + (e.input?.length ?? 0) + (e.output?.length ?? 0);
+  return n;
+}
 
-/** 子代理转录下发上限：条目数 + 单条正文/入参/输出各自截断。
- *  手机端走 WS（大仓 + 并行 fanout 时转录可达数百 KB），必须节流下发；
- *  截断保**头部**（工具入参看头部最有用）与**尾部**（输出结论在末尾）兼顾。 */
-const TRANSCRIPT_REMOTE_MAX = 120;
-const TRANSCRIPT_TEXT_MAX = 4096;
-const TRANSCRIPT_INPUT_MAX = 1024;
-const TRANSCRIPT_OUTPUT_MAX = 4096;
+/** 尾部输出行的估算长（判 defer 用）。 */
+function tailLength(tail: readonly string[] | undefined): number {
+  if (!tail?.length) return 0;
+  let n = 0;
+  for (const l of tail) n += l.length;
+  return n;
+}
 
 /** UnifiedMessage(tool_call) → 手机子代理任务卡视图（桌面 MessageItem.isTaskTool
  *  同口径判定）：仅 task 类调用携带；结果摘要不在此处 —— 复用既有 detail 字段
@@ -159,18 +215,36 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
   const c = raw.content;
   const isTask = (raw.toolName ?? '').toLowerCase() === 'task' || raw.toolKind === 'task' || !!c?.progress;
   if (!isTask) return undefined;
-  const events = c?.progress?.events?.length ? c.progress.events.slice(-50).map(toRemoteEvent) : undefined;
-  const tail = c?.progress?.tail?.length ? capTail(c.progress.tail) : undefined;
-  // 过程流按段裁剪后下发（保留尾窗 —— 最新的执行步骤最有用）。
-  const rawTx = c?.progress?.transcript;
+  // 三个大数组（events / tail / transcript）**终态且超阈值**时改按需下发（2026-09-26）：
+  // 实测子代理密集会话（2986 条 / 28.83MB）的 `progress.transcript` 单项 18.49MB ——
+  // 是独立于工具 detail 的第二大贡献项，只修 detail 会让这类会话依旧慢。
+  // 条数与内容都不截断（2026-09-23 原则不变），只把传输时机挪到用户展开时。
+  const deferred = raw.status !== 'pending' && raw.status !== 'in_progress';
+  const eventsDeferred = deferred && eventsLength(c?.progress?.events) > REMOTE_BODY_INLINE_MAX;
+  const tailDeferred = deferred && tailLength(c?.progress?.tail) > REMOTE_BODY_INLINE_MAX;
+  const transcriptDeferred = deferred && transcriptLength(c?.progress?.transcript) > REMOTE_BODY_INLINE_MAX;
+  // 事件全量下发（2026-09-23 去截断）：旧口径 `slice(-50)` 是按**条数**砍内容，
+  // 且手机端**没有向前翻页能力**（只有 `session.getMessagesTail` 尾部窗口）——
+  // 被砍掉的 50 条之前的事件在手机上永远拿不回来。条数不再是投影的刀口。
+  const events = !eventsDeferred && c?.progress?.events?.length ? c.progress.events.map(toRemoteEvent) : undefined;
+  // tail（「最近几行输出」）**原样透传**。2026-09-23 去截断：旧 `capTail(entries)` 会按
+  // 4KB 预算从最新行往回装、并把单行截到 512 字符加 `…` —— 那是内容刀口，已整体删除；
+  // 函数因此只剩 identity，按「不留空壳子」的纪律直接删掉，此处改为直取。
+  // 行源本身在引擎侧就是 2000 字符的取行尾缓冲（`subagentStream.SUBAGENT_BUF_TAIL`），
+  // 那是「取哪一行」的结构约束，不是切内容。
+  const tail = !tailDeferred && c?.progress?.tail?.length ? c.progress.tail : undefined;
+  // 过程流全量下发（2026-09-23 去截断）：旧口径 `slice(-TRANSCRIPT_REMOTE_MAX)`（120 条）
+  // 同样按条数砍 —— 与上面 events 同理，手机端拿不回被砍掉的段。上限由**上游**的
+  // 环形窗口（`subagentStream.SUBAGENT_TRANSCRIPT_MAX`）单点承担，投影层不再二次收窄。
+  const rawTx = transcriptDeferred ? undefined : c?.progress?.transcript;
   const transcript =
     rawTx?.length
-      ? rawTx.slice(-TRANSCRIPT_REMOTE_MAX).map((e) => ({
+      ? rawTx.map((e) => ({
           seq: e.seq,
           kind: e.kind,
-          text: e.text == null ? undefined : truncateMiddle(e.text, TRANSCRIPT_TEXT_MAX),
-          input: e.input == null ? undefined : truncateMiddle(e.input, TRANSCRIPT_INPUT_MAX),
-          output: e.output == null ? undefined : truncateMiddle(e.output, TRANSCRIPT_OUTPUT_MAX),
+          text: e.text == null ? undefined : e.text,
+          input: e.input == null ? undefined : e.input,
+          output: e.output == null ? undefined : e.output,
           toolCallId: e.toolCallId,
           toolKind: e.toolKind,
           ok: e.ok,
@@ -179,11 +253,14 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
       : undefined;
   const sub = c?.subagent;
   return {
-    // 任务书上限与捕获层同源（TASK_PROMPT_MAX = 64KB）：手机下行不再自设更小的
-    // 4KB 刀口 —— 否则源未截断的任务书在手机上被再截一刀、打出「已截断」，
-    // 与桌面（读捕获旗标）口径不一致（实测 5228 字的派发任务书就是这样）。
-    taskPrompt: c?.taskPrompt ? truncateMiddle(c.taskPrompt, TASK_PROMPT_MAX) : undefined,
-    taskPromptTruncated: c?.taskPrompt ? !!c.taskPromptTruncated || c.taskPrompt.length > TASK_PROMPT_MAX : undefined,
+    // 任务书**全文下行**（2026-09-23 用户要求数据层去截断）：手机投影原有的 64KB
+    // 二次刀口已删除 —— 它与捕获层（`captureTaskPrompt`，恒 false）本来就不同源，
+    // 会造成「桌面读旗标说没截、手机被打出已截断」的两端口径分裂（实测 5228 字的
+    // 派发任务书正是这样被截成 4096 并打出「已截断」）。
+    taskPrompt: c?.taskPrompt ? c.taskPrompt : undefined,
+    // 旗标**按源透传**（不再按长度自行合成）：捕获层恒 false，true 只可能来自
+    // 引擎侧 preview 兜底（codex `thread/started` 的必然不完整摘要）。
+    taskPromptTruncated: c?.taskPrompt ? !!c.taskPromptTruncated : undefined,
     // 中性占位同帧透传（引擎确实没下发任务书时手机端也要如实说明，而不是留白）。
     taskPromptMissing: c?.taskPrompt ? undefined : c?.taskPromptMissing || undefined,
     // 本视图内三态标记一律 **truthy 透传**：显式 false 折成 undefined（消费端一律
@@ -198,7 +275,16 @@ function toRemoteTaskView(raw: Extract<UnifiedMessage, { kind: 'tool_call' }>): 
     // 兜底收尾标同帧透传（手机端据此渲染「可能仍在引擎侧继续」的中性说明）。
     bgFallbackSettled: c?.bgFallbackSettled || undefined,
     wait: c?.bgWait || undefined,
-    progress: c?.progress || tail || events ? { line: c?.progress?.line, tail, events, transcript } : undefined,
+    // 未随帧下发的三态标记（truthy-only）：消费端 `!!值 || !!标记` 判可展开性。
+    eventsDeferred: eventsDeferred || undefined,
+    tailDeferred: tailDeferred || undefined,
+    transcriptDeferred: transcriptDeferred || undefined,
+    // line 恒内联（在途卡的 progressLine 依赖它，且量极小）；三个数组全 defer 时
+    // progress 仍须存在 —— 否则标记无处安放，消费端会以为这张卡没有过程流。
+    progress:
+      c?.progress?.line != null || tail || events || transcript || eventsDeferred || tailDeferred || transcriptDeferred
+        ? { line: c?.progress?.line, tail, events, transcript }
+        : undefined,
     subagent: sub
       ? {
           model: sub.model,
@@ -280,11 +366,22 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         break;
       case 'tool_call': {
         // 展开明细投影（手机端 function-call 展开瀑布流，样式对齐桌面
-        // ToolLine/ShellCard/EditCard）：输出正文尾截 4KB（shell 输出可达数百 KB，
-        // 手机只留尾部、截断加 … 前缀）；patch 尾截 8KB；命中数/退出码原样；locations 供
-        // 对象位显示文件名（toolLabel 同桌面口径）；edit 卡片携带增删行与 diff 视图。
-        const text = raw.content?.text;
-        const patch = raw.content?.patch;
+        // ToolLine/ShellCard/EditCard）：**数据层明细一律全文**（2026-09-23 去截断）
+        // —— 旧口径为输出正文尾截 4KB（`…` 前缀）、命令 truncateMiddle 到 4KB、
+        // patch 尾截 8KB，三者已删除。命中数/退出码原样；locations 供对象位显示
+        // 文件名（toolLabel 同桌面口径）；edit 卡片携带增删行与 diff 视图。
+        // 注：`diff`（结构化 diff 视图）与 `locations` 本就**从未**截断 —— 去掉 patch
+        // 的 8KB 刀口后三者口径一致，不再出现「同一个 diff 的两种形态一截一不截」。
+        //
+        // 2026-09-26 大正文**按需下发**：终态且超 `REMOTE_BODY_INLINE_MAX` 的输出正文/
+        // 命令原文不随帧，只带 `*Deferred` 标记（展开时经 `session.messageBody` 取全文）。
+        // 这是**运输时机**的改动，不是内容刀口 —— 数据层仍是全文。
+        // **task 卡例外**：其 detail 是卡面结果摘要，且手机端 `briefOnly` 判定依赖
+        // `summary === taskPrompt` 等值比较，defer 会击穿该比较（见 TurnParts）。
+        // `patch`/`diff` 恒内联：EditCard 折叠态 +N/-N 徽章与展开渲染都依赖它们。
+        const taskView = toRemoteTaskView(raw);
+        const detailDeferred = !taskView && shouldDeferBody(raw.content?.text, raw.status);
+        const commandDeferred = shouldDeferBody(raw.content?.command, raw.status);
         out.push({
           kind: 'tool_call',
           id: raw.id,
@@ -295,19 +392,20 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
           status: raw.status,
           durationMs: raw.durationMs,
           createdAt: raw.createdAt,
-          detail: text == null ? undefined : text.length > 4096 ? `…${text.slice(-4096)}` : text,
+          detail: detailDeferred ? undefined : raw.content?.text,
+          detailDeferred: detailDeferred || undefined,
           matches: raw.content?.matches,
           exitCode: raw.content?.exitCode,
-          // 命令原文（= 展开区要显示的原始命令行）：超长用 truncateMiddle（头+尾）而非尾截
-          // —— 命令的**开头**（可执行名 + 前几个参数）才是识别性最强的部分，与 detail
-          //（输出，尾部才有价值）的截断取向本就不同。
-          command: raw.content?.command ? truncateMiddle(raw.content.command, 4096) : undefined,
+          // 命令原文（= 展开区要显示的原始命令行）：全文透传（旧口径 truncateMiddle
+          // 保头+保尾到 4096，已删）；超阈值终态改按需。
+          command: commandDeferred ? undefined : raw.content?.command,
+          commandDeferred: commandDeferred || undefined,
           locations: raw.locations,
-          task: toRemoteTaskView(raw),
+          task: taskView,
           changeKind: raw.content?.changeKind,
           additions: raw.content?.additions,
           deletions: raw.content?.deletions,
-          patch: patch == null ? undefined : patch.length > 8192 ? `…${patch.slice(-8192)}` : patch,
+          patch: raw.content?.patch,
           diff: raw.content?.diff,
           // 后台/派发回执标记：手机端 ShellCard 卡头据此显示 in background /
           // dispatched receipt（与桌面同构，见 04-45 §后台任务）。
@@ -345,7 +443,16 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
       case 'system':
         // notice 必须透传：白名单重建会剥掉未知字段，而手机端就是靠它按**本机
         // locale** 重渲染公告（text 是合成时那一刻的定型文案，跟随桌面语言）。
-        out.push({ kind: 'system', id: raw.id, turnId: raw.turnId, text: raw.text, createdAt: raw.createdAt, ...(raw.notice ? { notice: raw.notice } : {}) });
+        // detail 同样透传：切换引擎等系统分割线的明细说明供手机端点击 ⓘ 弹出。
+        out.push({
+          kind: 'system',
+          id: raw.id,
+          turnId: raw.turnId,
+          text: raw.text,
+          createdAt: raw.createdAt,
+          ...(raw.notice ? { notice: raw.notice } : {}),
+          ...(raw.detail ? { detail: raw.detail } : {}),
+        });
         break;
       case 'turn_end':
         // usage 白名单投影（手机端统计行同桌面 TurnStats 口径；费用计算依赖
@@ -379,7 +486,45 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
   return out;
 }
 
-/** 单行摘要清洗：换行折空格 + 截断（保行首语义在调用侧已保证，这里是兜底）。 */
+/** UnifiedMessage(tool_call) → `session.messageBody` 应答（**恒回全文，永不截断**）。
+ *
+ *  与 `toRemoteMessages` 的分工：投影层只发「未随帧」标记，本函数负责把正文整份取回。
+ *  整形**复用**投影的同一批函数（`toRemoteEvent` / transcript 映射）—— 否则展开区看到
+ *  的事件/转录形状会与投影路径逐渐分叉（双源漂移）。
+ *  仅对 `tool_call` 有意义；调用方保证 id 命中，未命中由 RPC 抛 message_not_found。 */
+export function toRemoteMessageBody(raw: UnifiedMessage): RemoteMessageBody {
+  if (raw.kind !== 'tool_call') return {};
+  const c = raw.content;
+  const rawTx = c?.progress?.transcript;
+  const transcript = rawTx?.length
+    ? rawTx.map((e) => ({
+        seq: e.seq,
+        kind: e.kind,
+        text: e.text == null ? undefined : e.text,
+        input: e.input == null ? undefined : e.input,
+        output: e.output == null ? undefined : e.output,
+        toolCallId: e.toolCallId,
+        toolKind: e.toolKind,
+        ok: e.ok,
+        ts: e.ts,
+      }))
+    : undefined;
+  const events = c?.progress?.events?.length ? c.progress.events.map(toRemoteEvent) : undefined;
+  const tail = c?.progress?.tail?.length ? c.progress.tail : undefined;
+  return {
+    detail: c?.text,
+    command: c?.command,
+    ...(events || tail || transcript ? { progress: { events, tail, transcript } } : {}),
+  };
+}
+
+/** **列表摘要行**清洗：换行折空格 + 截断（保行首语义在调用侧已保证，这里是兜底）。
+ *
+ *  ⚠ 这里的 `…` **不是内容刀口，故保留**：本函数只服务 `digestActivity` —— 首页会话卡
+ *  那一行「当前在干什么」的**列表摘要**（`SessionDigest.activity`）。列表行物理上只能是一行，
+ *  且它与正文**同源不同道**：被折掉的部分读者随时能在会话正文里看到全文。
+ *  **唯一调用面就是列表**（全仓 grep `oneLine(` 只有 `digestActivity` 内五处）；
+ *  若日后有人把它用到详情页/正文渲染，那处必须改读全文 —— 详情页没有「一行」这个约束。 */
 function oneLine(s: string, cap: number): string {
   const flat = s.replace(/\s+/g, ' ').trim();
   return flat.length > cap ? `${flat.slice(0, cap)}…` : flat;
@@ -503,6 +648,10 @@ export function toPublicSettings(s: AppSettings): PublicSettings {
     defaultPermissionMode: s.defaultPermissionMode,
     defaultPlanMode: s.defaultPlanMode,
     engineOrder: s.engineOrder,
+    // 工作区实体（名称/目录数/成员显示名，绝对路径不外发）：手机端首页按 workspaceId
+    // 聚合分组、创建抽屉列实体、组头「N 目录」胶囊列成员，三处共用同一投影 —— 少了它，
+    // 工作区会话在手机端只能按 cwd 散成项目组，自定义名字与成员清单永久不可见。
+    workspaces: (s.workspaces ?? []).map(toRemoteWorkspaceEntry),
     notifications: s.notifications,
     // 视觉转写为桌面独占配置（手机端无入口）：仍投影 enabled 只为旧版缓存包不崩。
     vision: { enabled: s.vision.enabled },

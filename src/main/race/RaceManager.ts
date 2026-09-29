@@ -455,7 +455,10 @@ export class RaceManager implements RaceSessionHost {
       const alive = new Set(this.sessions.list().map((s) => s.id));
       return groups.map((g) => {
         if (g.stage === 'done') return g;
-        if (!g.parentSessionId || !alive.has(g.parentSessionId)) return { ...g, stage: 'done' as const };
+        // 宿主已删/无宿主 → 收敛为已结束。这是 finish() 之外的**第五个终局写入点**
+        // （绕过编排器），必须一并盖 outcome，否则收敛场次会落进 raceOutcome 的
+        // 回落分支灰区（delivered=undefined 既不交付也不算待处理，双端静默）。
+        if (!g.parentSessionId || !alive.has(g.parentSessionId)) return { ...g, stage: 'done' as const, outcome: 'aborted' as const };
         // AI 初审在飞（未收场、无推荐、未采纳）不是纯等待用户 —— 进程重启
         // 时评审链已死，必须按中断恢复（resume 会重跑 runPreJudge），否则
         // 永远定格在「初审评审中」且无恢复入口（2026-09-11 死锁事故）。

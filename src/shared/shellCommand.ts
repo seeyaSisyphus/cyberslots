@@ -164,3 +164,30 @@ export function shellCommandTitle(command: string, opts: { cwd?: string } = {}):
   const body = unwrapShell(raw);
   return stripLeadingCd(body ?? raw, opts.cwd) || body || raw; // 同 label：非空输入恒非空
 }
+
+/**
+ * 工具结果正文 → 剥掉开头那段**命令回显**（命令卡展开区「命令 → 命令 → 输出」
+ * 三段连排的修正，omp ACP 实测）。
+ *
+ * 成因在引擎侧：命令类工具的 `content` 数组先塞一段回显
+ * （`acp-event-mapper.ts` 的 `buildToolStartContent` → `` `$ ${command}` ``），再把真实
+ * 结果拼在后面；而 `mergeToolUpdateContent` 的去重是**全等**比较（`hasEquivalentTextContent`）
+ * —— `$ cmd` 与结果带着的 `cmd` 既不相等也不互为前缀，于是两段都进数组。适配器把各段
+ * 文本按 `\n` 拼成 `text` 后，展开区里命令行就出现两次：卡面 title 之外，`COMMAND` 段已
+ * 给出原文，输出区头部这一份纯属重复（实测本机 store 全量回放：14612 行命中且逐字节无损、
+ * 0 残留空正文、0 非幂等；全部集中在本条通道 —— claude / codex / kimi / dsh / opencode
+ * 零命中，同批 codex `aggregatedOutput` 实测不带回显头）。
+ *
+ * **只剥头部一次，且必须与 command 逐字节相等（后随一个换行）** —— 不做任何启发式：
+ * 真实输出的首行恰好等于整条命令是可能的（`opencode debug` 这类 CLI 会把自己的命令行
+ * 打进输出，实测 2 例），那类情况按「多留一份」方向容错（宁可留也不误删）；`text` 整段
+ * 就是这一份回显（无输出）时同样原样保留 —— 无从判断真结果，不做推断。
+ */
+export function stripEchoedCommand(text: string, command: string | undefined): string {
+  if (!text || !command) return text;
+  if (!text.startsWith(command)) return text;
+  const rest = text.slice(command.length);
+  if (rest.startsWith('\r\n')) return rest.slice(2);
+  if (rest.startsWith('\n')) return rest.slice(1);
+  return text; // 无换行边界 = 不是独立的回显块（含 text === command），保留
+}

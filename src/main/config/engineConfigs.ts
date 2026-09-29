@@ -30,6 +30,7 @@ import { readAntigravitySnapshotAsync } from '../engine/antigravity/resolveAntig
 import { readClaudeSnapshotAsync } from '../engine/claude/resolveClaude';
 import { readDshSnapshotAsync } from '../engine/dsh/resolveDsh';
 import { detectKap } from '../engine/kimi/KapServerHost';
+import { codexHomeDir } from '../engine/codex/codexHome';
 import { codexSpawnEnv, resolveCodexCli } from '../engine/codex/resolveCodex';
 import { kimiSpawnEnv, resolveKimiCli } from '../engine/kimi/resolveKimi';
 import { newestNpmPackage } from '../engine/npmGlobal';
@@ -127,9 +128,9 @@ export function kimiHomeDir(): string {
   return process.env.KIMI_CODE_HOME ?? join(homedir(), '.kimi-code');
 }
 
-export function codexHomeDir(): string {
-  return process.env.CODEX_HOME ?? join(homedir(), '.codex');
-}
+/** codex 的 home 目录：**单一实现**已下沉到 `engine/codex/codexHome`（零依赖，
+ *  codec 层也要用；此处转出以保持既有导入面不变）。 */
+export { codexHomeDir };
 
 // ------------------------------------------------------------- snapshots
 

@@ -13,6 +13,7 @@ import { truncateOneLine } from '@shared/text';
 import type { UnifiedMessage } from '@shared/types';
 
 import type { SessionManager } from '../engine/SessionManager';
+import { readClaudeAliasModelMap } from '../engine/claude/resolveClaude';
 
 const STAGE_ORDER: readonly RaceStage[] = [
   'config',
@@ -126,7 +127,26 @@ export function buildRaceContextSeed(messages: readonly UnifiedMessage[]): strin
   if (!messages.length) return '';
   return serializeContextSeed(buildSeedItems(messages, ''), 'zh');
 }
+/** 赛马角色里出现 claude 时返回「别名槽位 → 展示名」表（无映射 = undefined，
+ *  客户端回落内置友好名）。惰性求值：非 claude 赛马不读盘（readClaudeAliasModelMap
+ *  每次都要 stat settings.json）。 */
+function claudeRaceLabels(roles: RaceGroup['roles']): Record<string, string> | undefined {
+  const hasClaude = Object.values(roles).some((c) => c?.engine === 'claude');
+  if (!hasClaude) return undefined;
+  const labels: Record<string, string> = {};
+  for (const [alias, mapping] of Object.entries(readClaudeAliasModelMap())) {
+    if (mapping.label) labels[alias] = mapping.label;
+  }
+  return Object.keys(labels).length ? labels : undefined;
+}
+
 export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): RemoteRaceGroup {
+  // claude 别名槽位 → 展示名：与桌面 claudeModelLabels / 手机端 SessionToolbar
+  // 同源（同一个 readClaudeAliasModelMap）。角色行与产物芯片的「引擎 · 模型」位
+  // 据此把 sonnet 等槽位别名显示为转接后的真实模型名 —— 少了这份投影，手机端
+  // 只能显示裸别名（桌面显示真实模型名），正是本轮要消灭的跨端口径分叉。
+  // 单次求值：readClaudeAliasModelMap 每次都要 stat settings.json，别读两遍。
+  const claudeLabels = claudeRaceLabels(g.roles);
   const roles: RemoteRaceGroup['roles'] = {};
   const roleViews: RemoteRaceGroup['roleViews'] = {};
   for (const role of RACE_ROLES) {
@@ -136,6 +156,9 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
         engine: cfg.engine,
         modelId: cfg.modelId || undefined,
         effort: cfg.effort || undefined,
+        // dsh agent preset（仅 builder 有值）。投影漏登记会让手机端看不到
+        // 已发令赛马的实际模式（RemoteRaceRoleConfig 已声明该字段）。
+        agentPreset: cfg.agentPreset || undefined,
       };
     }
     roleViews[role] = roleView(g, role, sessions);
@@ -149,6 +172,9 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
         engine: cfg.engine,
         modelId: cfg.modelId || undefined,
         effort: cfg.effort || undefined,
+        // preJudge 是只读角色，主进程 resolveRoleMode 恒归一到 standard
+        //（cfg 里通常无值，此处仍如实投影以防未来放开）。
+        agentPreset: cfg.agentPreset || undefined,
       };
     }
     roleViews.preJudge = roleView(g, 'preJudge', sessions);
@@ -185,12 +211,17 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
     lastAnnotation: g.annotations.length ? g.annotations[g.annotations.length - 1] : undefined,
     audit: g.audit ? { passed: g.audit.passed, issues: g.audit.issues, hasBody: !!g.audit.body?.trim() } : undefined,
     auditOverridden: g.auditOverridden || undefined,
+    ...(claudeLabels ? { modelLabels: claudeLabels } : {}),
     stats: g.stats,
     preJudgeRecommendation: g.preJudgeRecommendation
       ? { strategy: g.preJudgeRecommendation.strategy, summary: g.preJudgeRecommendation.summary }
       : undefined,
     maxRepairRounds: g.maxRepairRounds,
     delivered: g.delivered,
+    // 终局性质：手机端判「需要处理 / 已终结」的唯一真源。必须下发 —— 只给
+    // delivered 的话，手机端无法区分「用户中止」与「修复预算耗尽未交付」，
+    // 只能靠 repairRound>=max 之类拼凑（末轮取消窗口会误判）。
+    outcome: g.outcome,
     createdAt: g.createdAt,
     updatedAt: g.updatedAt,
   };

@@ -130,19 +130,20 @@ describe('session.engineSwitchPlan', () => {
 });
 
 describe('session.forkToEngine 的 handover 入参消毒', () => {
-  it('合法 recent → 原样下传（取整夹到 ≥1）', async () => {
-    const { rpc, sessions } = makeRpc();
-    await rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi', handover: { mode: 'recent', turns: 2.9 } }, ctx);
-    expect(handoverArg(sessions)).toEqual({ handover: { mode: 'recent', turns: 2 } });
-  });
-
-  it('turns 为 0/负数 → 夹到 1', async () => {
-    const a = makeRpc();
-    await a.rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi', handover: { mode: 'recent', turns: 0 } }, ctx);
-    expect(handoverArg(a.sessions)).toEqual({ handover: { mode: 'recent', turns: 1 } });
-    const b = makeRpc();
-    await b.rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi', handover: { mode: 'recent', turns: -5 } }, ctx);
-    expect(handoverArg(b.sessions)).toEqual({ handover: { mode: 'recent', turns: 1 } });
+  it('★ 旧客户端发 { mode: "recent", turns: N } → 回落 keep-prose（有损档对有损档，且保留更多）', async () => {
+    // 该档 2026-09-27 下线。旧手机端仍在用，故必须回落而不是硬失败：keep-prose 同样
+    // 是有损档，但正文全留、只裁早期工具输出 → 信息保留严格优于「只带最近 N 轮」。
+    // `turns` 来什么都不看（档位已不由轮数决定），连 0/负数/小数一并覆盖。
+    for (const turns of [6, 2.9, 0, -5, 'x']) {
+      const { rpc, sessions } = makeRpc();
+      await rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi', handover: { mode: 'recent', turns } }, ctx);
+      expect(handoverArg(sessions)).toEqual({ handover: { mode: 'keep-prose' } });
+    }
+    // 形状残缺（不带 turns）同样按 keep-prose 处理：mode 已表明「不要全量档」，
+    // 回落到 full 反而会在 over 档被闸门拒掉整次切换。
+    const bare = makeRpc();
+    await bare.rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi', handover: { mode: 'recent' } }, ctx);
+    expect(handoverArg(bare.sessions)).toEqual({ handover: { mode: 'keep-prose' } });
   });
 
   it('显式 full → 下传 full', async () => {
@@ -152,7 +153,7 @@ describe('session.forkToEngine 的 handover 入参消毒', () => {
   });
 
   it('非法形状（未知 mode / turns 非数字 / 字符串 / 缺省）→ 忽略为缺省（不抛错）', async () => {
-    for (const bad of [{ mode: 'nope', turns: 3 }, { mode: 'recent' }, { mode: 'recent', turns: 'x' }, 'recent', 'full', 5, [], null, undefined]) {
+    for (const bad of [{ mode: 'nope', turns: 3 }, { mode: 'RECENT' }, { mode: 'Full' }, 'recent', 'full', 5, [], null, undefined]) {
       const { rpc, sessions } = makeRpc();
       const res = await rpc.handle('session.forkToEngine', { sessionId: 's1', engineId: 'kimi', handover: bad }, ctx);
       // 调用仍然成功（旧版手机端不该因脏字段切不了引擎），且 opts 未带 handover。

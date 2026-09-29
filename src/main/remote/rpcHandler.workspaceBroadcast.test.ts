@@ -120,6 +120,13 @@ function makeHarness(): Harness {
       const next = store.set({ workspaces: [...current.workspaces, workspace] });
       return { meta: { ...meta(), workspaceId: workspace.id, workspaceRoots: workspace.folders }, settings: next };
     },
+    workspaceRename: async (id: string, name: string) => {
+      const cur = current.workspaces.find((w) => w.id === id);
+      if (!cur) throw new Error('Workspace not found');
+      const workspace: WorkspaceInfo = { ...cur, name: name.trim() || cur.name };
+      const next = store.set({ workspaces: current.workspaces.map((w) => (w.id === id ? workspace : w)) });
+      return { workspace, settings: next, reused: false };
+    },
   };
   const rpc = new RpcHandler({
     settings: store as unknown as SettingsStore,
@@ -209,3 +216,42 @@ describe('远程建工作区的 settings 广播', () => {
     expect(h.push).not.toHaveBeenCalled();
   });
 });
+
+describe('手机端工作区重命名', () => {
+  /** 建一个实体后返回 harness（rename 需要既有实体）。 */
+  async function withWorkspace(): Promise<Harness> {
+    const h = makeHarness();
+    await h.rpc.handle('workspace.create', { name: 'agents', folders: ['D:\\a', 'D:\\b'] }, ctx);
+    h.onSettingsChanged.mockClear();
+    h.push.mockClear();
+    return h;
+  }
+
+  it('workspace.rename 改名 → 回包新名与成员显示名并广播（桌面侧栏与其它手机端同步）', async () => {
+    const h = await withWorkspace();
+    const res = (await h.rpc.handle('workspace.rename', { id: 'ws-new', name: 'agents-2' }, ctx)) as {
+      id: string;
+      name: string;
+      folderCount: number;
+      folders?: string[];
+    };
+    expect(res).toEqual({ id: 'ws-new', name: 'agents-2', folderCount: 2, folders: ['a', 'b'] });
+    expect(h.onSettingsChanged).toHaveBeenCalledTimes(1);
+    expect(h.current().workspaces[0]!.name).toBe('agents-2');
+    expect(h.push.mock.calls[0]![0]).toBe('settings.updated');
+  });
+
+  it('workspace.rename 空名 → -32602，且不改动实体', async () => {
+    const h = await withWorkspace();
+    await expect(h.rpc.handle('workspace.rename', { id: 'ws-new', name: '   ' }, ctx)).rejects.toMatchObject({ code: -32602 });
+    expect(h.current().workspaces[0]!.name).toBe('agents');
+    expect(h.onSettingsChanged).not.toHaveBeenCalled();
+  });
+
+  it('workspace.rename 实体不存在 → 4004（前端据此提示已被移除并刷新）', async () => {
+    const h = await withWorkspace();
+    await expect(h.rpc.handle('workspace.rename', { id: 'ws-gone', name: 'x' }, ctx)).rejects.toMatchObject({ code: 4004 });
+    expect(h.onSettingsChanged).not.toHaveBeenCalled();
+  });
+});
+

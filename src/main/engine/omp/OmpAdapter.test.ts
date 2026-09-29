@@ -15,6 +15,9 @@ import type { EngineEvent } from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { OmpAdapter, approvalBucket } from './OmpAdapter';
 
+/** 旧任务书上限（64KB）的**字面量**：常量已随 2026-09-23 去截断删除，用例仍跨过它做反向锚点。 */
+const LEGACY_TASK_PROMPT_MAX = 65536;
+
 type Json = Record<string, unknown>;
 
 /** 私有面访问（仅测试）：ACP 事件入口、prompt 态与两轴内部件。 */
@@ -70,6 +73,71 @@ describe('OmpAdapter task（子代理）卡识别', () => {
     await adapter.dispose();
   });
 
+  it('命令回显段从输出剥掉：展开区不再「命令 → 命令 → 输出」三段连排', async () => {
+    // 成因（omp 18.1.18，acp-event-mapper.ts）：命令类工具的输出经**两帧**合出 ——
+    // ① `tool_execution_start` 首帧：title/kind + `$ <command>` 回显段；②
+    // `tool_execution_end` 末帧：**无 title/kind**，content = 回显段 + 真实结果
+    // （mergeToolUpdateContent 的全等去重放行两段）。适配器只认首帧登记的命令原文。
+    const cmd = '$ cd D:/work/demo-app && echo "=== 升级前备份旧二进制 ===" && cp my-gateway.exe gateway.exe.bak-20260916-1218';
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-echo',
+        title: cmd, // 引擎 title 就是命令行本体
+        kind: 'execute',
+        status: 'in_progress',
+      },
+    });
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update', // 末帧：不带 title / kind（实证）
+        toolCallId: 'tc-echo',
+        status: 'completed',
+        content: [
+          // 回显段（引擎自加）—— 实测形态：结果本体不带 `$ ` 前缀。
+          { type: 'content', content: { type: 'text', text: cmd } },
+          { type: 'content', content: { type: 'text', text: '=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168' } },
+        ],
+      },
+    });
+    const ups = upserts(events).filter((e) => e.toolCallId === 'tc-echo');
+    const up = ups.at(-1);
+    // 回显段消失，展开区输出首行直接是结果第一行。
+    expect(up?.content?.text).toBe('=== 升级前备份旧二进制 ===\n-rwxrwxrwx 1 somebody somegroup 11335168');
+    // 原文照旧可查（展开区 COMMAND 段用它）：首帧登记，渲染层浅合并保活。
+    expect(ups[0]?.content?.command).toBe(cmd);
+    await adapter.dispose();
+  });
+
+  it('输出首行恰好等于整条命令时不剥（无换行边界 → 按多留一份容错）', async () => {
+    // `opencode debug` 这类 CLI 会把自己的命令行回打进输出（本机实测 2 例）：
+    // 无从与「引擎回显段」区分，按「宁可留也不误删」方向容错。
+    // 必须走**两帧**（首帧登记命令 → 末帧才有剥离闸门），否则测的是「台账缺席」而非判据。
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-self',
+        title: '$ opencode debug',
+        kind: 'execute',
+        status: 'in_progress',
+      },
+    });
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-self',
+        status: 'completed',
+        // CLI 回打的命令行就是整段输出：与 command 全等、但**无换行边界** → 不剥。
+        content: [{ type: 'content', content: { type: 'text', text: '$ opencode debug' } }],
+      },
+    });
+    const up = upserts(events).filter((e) => e.toolCallId === 'tc-self').at(-1);
+    expect(up?.content?.text).toBe('$ opencode debug');
+    await adapter.dispose();
+  });
+
   it('单发 task（rawInput.agent + task）识别为 task 卡并标免审批', async () => {
     const { adapter, as, events } = makeAdapter();
     as.onSessionUpdate({
@@ -91,6 +159,32 @@ describe('OmpAdapter task（子代理）卡识别', () => {
     expect(up?.content?.taskPromptTruncated).toBe(false);
     // 类别徽标数据源：rawInput.agent（角色/槽位名）。
     expect(up?.content?.subagent?.agentType).toBe('task');
+    await adapter.dispose();
+  });
+
+  it('>64KB 任务书（rawInput.task）全文随行且 taskPromptTruncated 为假（不计大小）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    // 不计大小全文保留（2026-09-23 用户要求：任务书是下游 AI 的行动依据，截断即无据
+    // 可依）—— 哨兵跨过旧上限（64KB，现以字面量表示）落在头/中/尾，逐字对账。
+    const long = `HEAD哨兵${'x'.repeat(LEGACY_TASK_PROMPT_MAX)}MID哨兵${'y'.repeat(140 * 1024)}TAIL哨兵`;
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-long',
+        title: '长任务',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { agent: 'task', task: long },
+      },
+    });
+    const up = upserts(events).find((e) => e.toolCallId === 'tc-long');
+    expect(up?.content?.taskPromptTruncated).toBe(false);
+    expect(up?.content?.taskPrompt).toBe(long);
+    expect(up!.content!.taskPrompt!.length).toBeGreaterThan(200 * 1024);
+    expect(up?.content?.taskPrompt).toContain('HEAD哨兵');
+    expect(up?.content?.taskPrompt).toContain('MID哨兵');
+    expect(up?.content?.taskPrompt).toContain('TAIL哨兵');
+    expect(up?.content?.taskPrompt).not.toContain('已截断');
     await adapter.dispose();
   });
 
@@ -216,6 +310,69 @@ describe('OmpAdapter task 卡标题与摘要', () => {
     });
     const up = upserts(events).find((e) => e.toolCallId === 'tc-14');
     expect(up?.status).toBeUndefined(); // status 缺失 → 渲染层保持原 in_progress
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 子代理**结果正文**（随切引擎交接带走的那一份）口径回归：旧口径把 content.text
+ * 硬截到 4000（后抬到 SUBAGENT_RESULT_MAX 并加截断标注）。2026-09-23 用户明确
+ * 要求：子代理结果是下游 AI 的行动依据，截断即无据可依 —— **不计大小全文保留**。
+ * taskContent 是 task 卡正文的唯一出口（工具 update / <task-result> 信封 / 回填都
+ * 过它或同口径），故在此锚定：① >200KB 全文随行；② 跨过全部历史上限（4000 /
+ * 32KB）都**不再出现任何截断标记**（反向断言）；③ 短正文原样（防误伤）。
+ *
+ * ⚠ omp 的真实上限在上游（ACP 面把工具文本截到 ACP_TEXT_LIMIT=4000、另有
+ * FULL_OUTPUT_THRESHOLD=5000 的头部预览），本侧改的是**我们自己的**落库口径。
+ */
+describe('OmpAdapter 子代理结果正文口径（不计大小全文保留）', () => {
+  /** task 收卡帧：<task-result> 信封内文即结果正文。 */
+  const frame = (toolCallId: string, body: string): { update: Json } => ({
+    update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'completed',
+      rawInput: { agent: 'task', task: '跑审计' },
+      content: [{ type: 'content', content: { type: 'text', text: `<task-result id="job1" status="completed">\n${body}\n</task-result>` } }],
+    },
+  });
+
+  it('>200KB 结果全文随行（头 / 中 / 尾哨兵都在，长度逐字对账，无截断标记）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const body = `HEAD哨兵${'x'.repeat(40 * 1024)}MID哨兵${'y'.repeat(160 * 1024)}TAIL哨兵`;
+    as.onSessionUpdate(frame('tc-20', body));
+    const text = upserts(events).find((e) => e.toolCallId === 'tc-20')?.content?.text ?? '';
+    expect(text).toBe(body); // 逐字对账：不截断、不改写、不加标记
+    expect(text.length).toBe(body.length);
+    expect(text).toContain('HEAD哨兵');
+    expect(text).toContain('MID哨兵');
+    expect(text).toContain('TAIL哨兵');
+    expect(text).not.toContain('结果已截断');
+    expect(text).not.toContain('…');
+    await adapter.dispose();
+  });
+
+  it('跨过全部历史上限（4000 / 32KB）仍不出现任何截断标记（反向断言）', async () => {
+    // 旧实现：4000 处头部**静默**截断（保头弃尾）、32KB 处截断并追加
+    // 「…（结果已截断，原文 N 字）」。二者都不许再出现（防旧标记残留）。
+    for (const [i, cap] of [4000, 32 * 1024].entries()) {
+      const { adapter, as, events } = makeAdapter();
+      const body = `HEAD哨兵${'x'.repeat(cap)}TAIL哨兵`;
+      as.onSessionUpdate(frame(`tc-21-${i}`, body));
+      const text = upserts(events).find((e) => e.toolCallId === `tc-21-${i}`)?.content?.text ?? '';
+      expect(text).toBe(body);
+      expect(text).toContain('TAIL哨兵'); // 尾部不再被头部口径切掉
+      expect(text).not.toContain('已截断');
+      await adapter.dispose();
+    }
+  });
+
+  it('未超上限的结果正文原样（防误伤）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate(frame('tc-22', '审计结论：无重大问题'));
+    const text = upserts(events).find((e) => e.toolCallId === 'tc-22')?.content?.text ?? '';
+    expect(text).toBe('审计结论：无重大问题');
+    expect(text).not.toContain('结果已截断');
     await adapter.dispose();
   });
 });
@@ -530,6 +687,27 @@ describe('OmpAdapter 子代理产物回填（后台 spawn）', () => {
     as.onSessionUpdate(snapshot('tc-snap3', envelope('Lynx', 'scout', 'completed', '单发产物正文')));
     expect(last(events, 'tc-b3')).toMatchObject({ status: 'completed' });
     expect(last(events, 'tc-b3')?.content).toMatchObject({ text: '单发产物正文', receipt: false });
+    await adapter.dispose();
+  });
+
+  it('回填 >200KB 产物正文全文随行（applySubagentResult 不计大小，无截断标记）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.onSessionUpdate({
+      update: { sessionUpdate: 'tool_call', toolCallId: 'tc-b9', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'scout', task: '跑侦察' } },
+    });
+    as.onSessionUpdate(frame('tc-b9', 'Spawned agent `Big` (job `j10`).', 'completed'));
+    as.onSessionUpdate(frame('tc-b9', 'Background task Big complete.'));
+    // 旧口径在 32KB 处截断并加「…（结果已截断，原文 N 字）」；现为全文。
+    const body = `HEAD哨兵${'x'.repeat(40 * 1024)}MID哨兵${'y'.repeat(160 * 1024)}TAIL哨兵`;
+    as.onSessionUpdate(snapshot('tc-snap9', envelope('Big', 'scout', 'completed', body)));
+    const got = last(events, 'tc-b9')?.content;
+    expect(got?.text).toBe(body);
+    expect(got?.text?.length).toBe(body.length);
+    expect(got?.text).toContain('HEAD哨兵');
+    expect(got?.text).toContain('MID哨兵');
+    expect(got?.text).toContain('TAIL哨兵');
+    expect(got?.text).not.toContain('已截断');
+    expect(got?.receipt).toBe(false);
     await adapter.dispose();
   });
 

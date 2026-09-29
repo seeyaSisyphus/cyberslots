@@ -145,7 +145,10 @@ function sanitizeEngineDefaults(raw: unknown): Partial<Record<EngineId, EngineDe
     // systemPrompt 是多行文本：只按 trim 判断非空，但保留原值（首尾空白/换行
     //  对用户输入有意义，trim 存储会让回流值≠输入值 → 受控输入被打断）。
     if (typeof entry.systemPrompt === 'string' && entry.systemPrompt.trim()) d.systemPrompt = entry.systemPrompt;
-    if (d.modelId || d.effort || d.systemPrompt) out[id] = d;
+    // dsh agent preset：单行短串，trim 存储（与 modelId/effort 同口径）。
+    if (typeof entry.agentPreset === 'string' && entry.agentPreset.trim()) d.agentPreset = entry.agentPreset.trim().slice(0, 64);
+    // keep 检查须覆盖全部字段（漏 agentPreset 会让「只配 preset」的条目在重启后蒸发）。
+    if (d.modelId || d.effort || d.systemPrompt || d.agentPreset) out[id] = d;
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -634,7 +637,7 @@ const DEFAULTS: AppSettings = {
   },
   computerUse: false,
   computerUseMode: 'foreground',
-  controlGlow: 'both',
+  controlGlow: 'computer',
   pet: 'overlay',
   vision: defaultVisionSettings(),
   documentAttachments: {
@@ -932,8 +935,9 @@ function migrate(stored: Record<string, unknown>): AppSettings {
     browserUse: sanitizeBrowserUseSettings(s.browserUse, s as { browserUse?: unknown; browserUseMode?: unknown; browserUseWarmStart?: unknown; browserNavWhitelist?: unknown }),
     computerUse: typeof s.computerUse === 'boolean' ? s.computerUse : DEFAULTS.computerUse,
     computerUseMode: s.computerUseMode === 'background' ? 'background' : DEFAULTS.computerUseMode,
+    // 四个档位都是合法用户值（both 不再等于默认值，必须显式放行，否则被消毒成默认档）。
     controlGlow:
-      s.controlGlow === 'off' || s.controlGlow === 'browser' || s.controlGlow === 'computer'
+      s.controlGlow === 'off' || s.controlGlow === 'browser' || s.controlGlow === 'computer' || s.controlGlow === 'both'
         ? s.controlGlow
         : DEFAULTS.controlGlow,
     pet: s.pet === 'overlay' ? 'overlay' : s.pet === 'desktop' ? 'desktop' : s.pet === 'off' ? 'off' : DEFAULTS.pet,

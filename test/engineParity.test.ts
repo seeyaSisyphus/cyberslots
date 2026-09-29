@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   __setSource,
   collectDenyViolations,
+  collectRenderWindowViolations,
   collectReport,
   collectViolations,
   extractArrayItems,
@@ -177,6 +178,10 @@ describe('engineParity denylist 自检', () => {
         'const PROBE_FAIL_TTL = 300_000;',
         'let cachedVersion: string | null | undefined;',
         'const SUBAGENT_TRANSCRIPT_ARG_MAX = 2000;',
+        // 2026-09-23 追加：去截断后该规则改为「禁止复活」，正文上限名一并纳入模式。
+        'const SUBAGENT_TRANSCRIPT_TEXT_MAX = 8 * 1024;',
+        // 显示层窗口/阈值：数字重写在端内 = 违例（真源只在 @shared/subagentTranscript）。
+        'const TAIL_WINDOW_STEP = 120;',
       ].join('\n'),
     );
     const good = '__selftest__/deny-good.ts';
@@ -191,12 +196,16 @@ describe('engineParity denylist 自检', () => {
         'const cliProbe = createCliVersionProbe({ resolve, timeoutMs: 5_000, parse });',
         'function probeVersion(): string | undefined { return cliProbe.version(undefined); }',
         'truncateMiddle(JSON.stringify(input), SUBAGENT_TRANSCRIPT_ARG_MAX);',
+        // 合法形态：**同值别名**（引用共享件，不重写数字）与引用判定函数。
+        'const TRANSCRIPT_ITEM_WINDOW = SUBAGENT_TRANSCRIPT_WINDOW;',
+        'if (isLongSubagentBody(text)) return null;',
       ].join('\n'),
     );
     const v = collectDenyViolations((root) => (root === 'src/main/engine' ? [bad, good] : []));
     const faces = new Set(v.map((x) => x.face));
-    // 十条规则全部命中（虚拟路径正则那条在 S7 已加，S1–S5 各批追加；
-    // E1「手写版本探测」/ E3「转录上限同值重声明」两条在 2026-09-21 收敛时追加）
+    // 十一条规则全部命中（虚拟路径正则那条在 S7 已加，S1–S5 各批追加；
+    // E1「手写版本探测」/ E3「转录上限同值重声明」两条在 2026-09-21 收敛时追加；
+    // 「显示层窗口/阈值不许在端内重写数字」于 2026-09-23 双端同源收敛时追加）
     expect([...faces].sort()).toEqual([
       'deny.cached-over-input-sniff',
       'deny.chars-per-token-estimate',
@@ -206,6 +215,7 @@ describe('engineParity denylist 自检', () => {
       'deny.local-transcript-caps',
       'deny.local-transcript-coalescer',
       'deny.local-transcript-index-bookkeeping',
+      'deny.local-transcript-window',
       'deny.local-usage-arithmetic',
       'deny.virtual-uri-regex',
     ]);
@@ -342,5 +352,41 @@ describe('engineParity 新引擎禁用 legacy', () => {
     const fresh = collectReport({ faces, matrix: freshMatrix, engines: ['newbie'] as unknown as readonly (typeof PARITY_ENGINES)[number][] });
     expect(fresh.violations.map((v) => v.code)).toContain('LEGACY_NOT_FOR_NEW_ENGINE');
     expect(fresh.warnings.map((w) => w.code)).not.toContain('LEGACY_DEBT');
+  });
+});
+
+/**
+ * 显示层窗口 / 长正文阈值的**双端同源**（2026-09-23 收敛）。
+ *
+ * 两条互补的锁：
+ *  ① `deny.local-transcript-window` 拦「端内把数字再写一遍」（denylist 自检覆盖）；
+ *  ② 本组钉「接线」—— 端内必须真的从 `@shared/subagentTranscript` import 这些标识符，
+ *     同值的第二份实现（常量名换了、比较运算符改了）也会被拦。
+ * 另有**真仓库**断言：真实源码此刻就是同源的（改回硬编码会让门禁直接红，不只是自检红）。
+ */
+describe('engineParity 显示层窗口/阈值同源', () => {
+  it('真仓库：两端都从共享件 import，且共享件确实导出两个常量', () => {
+    expect(collectRenderWindowViolations()).toEqual([]);
+  });
+
+  it('自检：端内改用同值的自持常量（未 import 共享件）会被拦', () => {
+    const decl = '__selftest__/window-decl.ts';
+    __setSource(decl, 'export const SUBAGENT_TRANSCRIPT_WINDOW = 120;\nexport const SUBAGENT_LONG_BODY_CHARS = 4000;');
+    const consumer = '__selftest__/window-consumer.ts';
+    __setSource(consumer, 'export const TAIL_WINDOW_STEP = 120;\n');
+    const v = collectRenderWindowViolations({
+      declaration: decl,
+      consumers: [{ file: consumer, names: ['SUBAGENT_TRANSCRIPT_WINDOW'] }],
+    });
+    expect(v.map((x) => x.code)).toEqual(['WINDOW_SOURCE_DRIFT']);
+    expect(v[0]!.detail).toContain(consumer);
+  });
+
+  it('自检：共享件缺常量声明（真源被搬走/改名）会被拦', () => {
+    const decl = '__selftest__/window-decl-thin.ts';
+    __setSource(decl, 'export const SUBAGENT_TRANSCRIPT_WINDOW = 120;\n');
+    const v = collectRenderWindowViolations({ declaration: decl, consumers: [] });
+    expect(v.map((x) => x.code)).toEqual(['WINDOW_SOURCE_MISSING']);
+    expect(v[0]!.detail).toContain('SUBAGENT_LONG_BODY_CHARS');
   });
 });

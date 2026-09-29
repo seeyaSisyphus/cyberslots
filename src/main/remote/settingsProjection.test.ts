@@ -33,6 +33,25 @@ describe('toPublicSettings — 跨端设置补齐投影', () => {
     expect(pub.htmlPreviewExternalResources).toBe(false);
     expect(JSON.stringify(pub)).not.toContain('SECRET-KEY');
   });
+
+  it('工作区实体投影：给 id/名称/目录数与成员显示名，绝对路径绝不下发；旧存档缺失时回落空数组', () => {
+    const pub = toPublicSettings(
+      legacySettings({
+        workspaces: [
+          { id: 'ws-1', name: 'agents', folders: ['D:\\repo\\a', 'D:\\repo\\b'] },
+          { id: 'ws-2', name: 'docs', folders: ['D:\\docs'] },
+        ],
+      }),
+    );
+    // 成员只给路径末段（手机端「N 目录」胶囊点开列的清单）；目录数与之同源。
+    expect(pub.workspaces).toEqual([
+      { id: 'ws-1', name: 'agents', folderCount: 2, folders: ['a', 'b'] },
+      { id: 'ws-2', name: 'docs', folderCount: 1, folders: ['docs'] },
+    ]);
+    // 完整绝对路径属桌面磁盘结构：一旦下发就等于把它透出到远端。
+    expect(JSON.stringify(pub.workspaces)).not.toContain('D:');
+    expect(toPublicSettings(legacySettings()).workspaces).toEqual([]);
+  });
 });
 
 
@@ -86,13 +105,18 @@ describe('toPublicSettings — HTML 预览开关投影', () => {
  * settingsProjection 子代理任务卡投影单测：UnifiedMessage(tool_call) →
  * RemoteMessage.task（桌面 TaskCard 同构视图）。回归锚点 ——
  * ① 仅 task 类调用投影（toolName 'task' / toolKind 'task' / 带 progress）；
- * ② 进度事件只留尾部 50 条且逐条截断、tail 尾截预算；
+ * ② 进度事件/tail/transcript **全量逐字下行**（条数窗口 50/120 与内容刀口 200/512/4KB
+ *    已于 2026-09-23 按「能不截断则不截断」删除）—— 用例改为**反向锚点**：刀口复活即红；
  * ③ 非 task 工具不带 task 视图；纯 Task 工具调用（无 content）也给卡壳。
  */
 import { describe, expect, it } from 'vitest';
 import type { AppSettings, ToolCallContent, UnifiedMessage } from '@shared/types';
-import { captureTaskPrompt, TASK_PROMPT_MAX } from '@shared/subagentTranscript';
-import { toPublicSettings, toRemoteMessages } from './settingsProjection';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { toPublicSettings, toRemoteMessageBody, toRemoteMessages } from './settingsProjection';
+
+/** 旧任务书上限（64KB）的**字面量** —— 常量已随 2026-09-23 去截断删除，
+ *  用例仍跨过它做反向锚点：手机下行刀口复活即红。 */
+const LEGACY_TASK_PROMPT_MAX = 65536;
 
 function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>> & { content?: ToolCallContent }): Extract<UnifiedMessage, { kind: 'tool_call' }> {
   return {
@@ -131,37 +155,69 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(out.task?.subagent?.stats).toEqual({ totalTokens: 1234, totalDurationMs: 4567, totalToolUseCount: 3 });
   });
 
-  it('captureTaskPrompt → 投影真实链路：正文与旗标两端一致（上限同源、幂等）', () => {
-    // 两端同上限时，投影不会对捕获产物再截一刀（幂等）：短书原样、超长书原样且
-    // 旗标一致 —— 任一侧改了上限而另一侧没跟上，这条会红。
-    for (const len of [5228, TASK_PROMPT_MAX + 500]) {
-      const captured = captureTaskPrompt('z'.repeat(len));
-      if (!captured) throw new Error('capture failed');
-      const out = toRemoteMessages([toolMsg({ content: { ...captured } })])[0];
-      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
-      expect(out.task?.taskPrompt).toBe(captured.taskPrompt);
-      expect(out.task?.taskPromptTruncated).toBe(captured.taskPromptTruncated);
-    }
+  it('captureTaskPrompt → 投影真实链路：两层都全文，旗标按源透传（下行刀口已删）', () => {
+    // 2026-09-23 起**两层都全文**：
+    //  · 捕获层（`captureTaskPrompt`）是**数据层**：任务书不计大小全文入 IR、恒置
+    //    `taskPromptTruncated: false`（用户要求——截断即无据可依）；
+    //  · 投影层（本视图）原有的 64KB 下行刀口已**删除** —— 它与捕获层不同源，会造成
+    //    「桌面读旗标说没截、手机被打出已截断」的口径分裂。
+    const short = 5228;
+    const capturedShort = captureTaskPrompt('z'.repeat(short));
+    if (!capturedShort) throw new Error('capture failed');
+    const outShort = toRemoteMessages([toolMsg({ content: { ...capturedShort } })])[0];
+    if (!outShort || outShort.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(outShort.task?.taskPrompt).toBe(capturedShort.taskPrompt); // 短书原样
+    expect(outShort.task?.taskPromptTruncated).toBeFalsy();
+
+    const long = LEGACY_TASK_PROMPT_MAX + 500;
+    const capturedLong = captureTaskPrompt('z'.repeat(long));
+    if (!capturedLong) throw new Error('capture failed');
+    expect(capturedLong.taskPrompt.length).toBe(long); // 捕获层：全文
+    expect(capturedLong.taskPromptTruncated).toBe(false); // 且不再谎报截断
+    const outLong = toRemoteMessages([toolMsg({ content: { ...capturedLong } })])[0];
+    if (!outLong || outLong.kind !== 'tool_call') throw new Error('kind mismatch');
+    // 下行**逐字全文**（旧断言是「≤ 旧上限 + 1」，即断言「一定被截」—— 反向锚点）。
+    expect(outLong.task?.taskPrompt).toBe(capturedLong.taskPrompt);
+    expect(outLong.task?.taskPrompt?.length).toBe(long);
+    expect(outLong.task?.taskPromptTruncated).toBe(false); // 源没截 → 手机也不得被打「已截断」
   });
 
-  it('命令原文 command 投影透传（超长按尾截兜底，缺省不带键）', () => {
+  it('命令原文 command 投影：逐字全文透传（不截断，缺省不带键）', () => {
     const raw = '"C:\\pwsh.exe" -Command "cd D:\\x; npm test"';
     const kept = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'npm test', content: { command: raw, text: 'ok' } })])[0];
     if (!kept || kept.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(kept.command).toBe(raw);
 
-    // 超长命令：truncateMiddle（保头 + 保尾）—— 命令开头（可执行名/前几个参数）识别性最强，
-    // 不能像输出那样只留尾部。
-    const long = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'x', content: { command: `npx vitest run ${'y'.repeat(5000)} --reporter=dot` } })])[0];
+    // 超长命令：**逐字全文**（旧口径 truncateMiddle 保头+保尾到 4096、加省略号，已删）。
+    const longCmd = `npx vitest run ${'y'.repeat(5000)} --reporter=dot`;
+    const long = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'x', content: { command: longCmd } })])[0];
     if (!long || long.kind !== 'tool_call') throw new Error('kind mismatch');
-    expect(long.command?.length).toBe(4097); // 4096（头+尾）+ 省略号
-    expect(long.command?.startsWith('npx vitest run ')).toBe(true); // 头部保留
-    expect(long.command?.endsWith('--reporter=dot')).toBe(true); // 尾部保留
-    expect(long.command).toContain('…');
+    expect(long.command).toBe(longCmd);
+    expect(long.command?.length).toBe(longCmd.length);
+    expect(long.command).not.toContain('…');
+    expect(long.command?.startsWith('npx vitest run ')).toBe(true); // 头部（识别性最强）保留
+    expect(long.command?.endsWith('--reporter=dot')).toBe(true); // 尾部同样保留
 
     const none = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'x', content: { text: 'ok' } })])[0];
     if (!none || none.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(none.command).toBeUndefined();
+  });
+
+  it('detail / patch 投影逐字全文（旧尾截 4096 / 8192 已删，反向锚点）', () => {
+    // 旧口径：`detail` 尾截 4096（加 `…` 前缀）、`patch` 尾截 8192。两者都是展开区
+    // 真正要读的正文，2026-09-23 一并去掉 —— 这里用**跨过旧上限**的哨兵钉住
+    // 「全文 + 无省略号 + 头尾都在」，旧刀口复活即红。
+    const detailBody = `DETAIL-HEAD${'d'.repeat(6000)}DETAIL-TAIL`;
+    const patchBody = `--- a/x\n+PATCH-HEAD${'p'.repeat(9000)}+PATCH-TAIL`;
+    const out = toRemoteMessages([toolMsg({ toolKind: 'execute', title: 'x', content: { text: detailBody, patch: patchBody } })])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.detail).toBe(detailBody);
+    expect(out.detail).not.toContain('…');
+    expect(out.detail?.startsWith('DETAIL-HEAD')).toBe(true);
+    expect(out.detail?.endsWith('DETAIL-TAIL')).toBe(true);
+    expect(out.patch).toBe(patchBody);
+    expect(out.patch).not.toContain('…');
+    expect(out.patch?.length).toBe(patchBody.length);
   });
 
   it('receipt 派发回执标记原样透传', () => {
@@ -185,26 +241,70 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(plain.task?.wait).toBeUndefined();
   });
 
-  it('事件只留尾部 50 条，标题/详情逐条截断保行首', () => {
-    const events = Array.from({ length: 60 }, (_, i) => ({ kind: 'text' as const, title: `ev-${i}`, detail: 'x'.repeat(300), ts: i }));
+  it('事件全量下发（旧 slice(-50) 已删）且标题/详情逐字全文', () => {
+    // 旧口径：只留尾部 50 条（ev-10 起），title/detail 各截 200 字加 `…`。
+    // 手机端没有向前翻页能力 ⇒ 被砍的 50 条之外永远拿不回来，故条数与内容都不再砍。
+    const longTitle = `T-HEAD${'t'.repeat(300)}T-TAIL`;
+    const longDetail = `D-HEAD${'d'.repeat(300)}D-TAIL`;
+    const events = Array.from({ length: 60 }, (_, i) => ({
+      kind: 'text' as const,
+      title: i === 0 ? longTitle : `ev-${i}`,
+      detail: i === 0 ? longDetail : 'x'.repeat(300),
+      ts: i,
+    }));
     const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', events } } })])[0];
       if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
     const evs = out.task?.progress?.events ?? [];
-    expect(evs).toHaveLength(50);
-    expect(evs[0]?.title).toBe('ev-10');
-    expect(evs[0]?.detail?.endsWith('…')).toBe(true);
-    expect(evs[0]?.detail?.length).toBe(201);
+    expect(evs).toHaveLength(60); // 旧实现 50 ⇒ 必红
+    expect(evs[1]?.title).toBe('ev-1'); // 旧实现首条是 ev-10（头 10 条被砍）
+    // 逐字全文：首尾都在、长度等于原串、无省略号。
+    expect(evs[0]?.title).toHaveLength(longTitle.length);
+    expect(evs[0]?.title?.startsWith('T-HEAD')).toBe(true);
+    expect(evs[0]?.title?.endsWith('T-TAIL')).toBe(true);
+    expect(evs[0]?.detail).toBe(longDetail); // 逐字相等（旧实现是 201 字的截断串）
+    expect(evs[0]?.title?.includes('…')).toBe(false);
+    expect(evs[0]?.detail?.includes('…')).toBe(false);
+    expect(evs[59]?.title).toBe('ev-59');
   });
 
-  it('tail 从最新行往回装，总预算 4KB、单行截 512', () => {
+  it('tail 原样透传（旧 4KB 预算 + 单行 512 刀口已删）', () => {
     const lines = Array.from({ length: 100 }, (_, i) => `line-${i}-${'y'.repeat(600)}`);
     const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', tail: lines } } })])[0];
       if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
     const tail = out.task?.progress?.tail ?? [];
-    expect(tail.length).toBeLessThan(100);
-    for (const l of tail) expect(l.length).toBeLessThanOrEqual(513);
-    // 最新行必须保留在尾部
-    expect(tail[tail.length - 1]).toContain('line-99-');
+    expect(tail).toHaveLength(100); // 旧实现按 4KB 预算只剩十几行 ⇒ 必红
+    expect(tail[0]).toBe(lines[0]); // 逐字相等：首行（旧实现被预算挤掉）
+    expect(tail[99]).toBe(lines[99]);
+    expect(tail[0]?.length).toBeGreaterThan(512); // 单行不再被切到 512
+    for (const l of tail) expect(l.includes('…')).toBe(false);
+  });
+
+  it('transcript 全量下发（旧 slice(-120) 已删），单条正文/入参/输出逐字全文', () => {
+    // 旧口径：只带最近 120 条（transcript 的条数窗口）；单条内容刀口（4096/1024/4096）
+    // 已在更早一轮去掉，本用例同时锚住这两者都不复活。
+    const body = `B-HEAD${'b'.repeat(5000)}B-TAIL`;
+    const tx = Array.from({ length: 150 }, (_, i) => ({
+      seq: i,
+      kind: 'text' as const,
+      text: i === 0 ? body : `tx-${i}`,
+      input: i === 1 ? body : undefined,
+      output: i === 2 ? body : undefined,
+      ts: i,
+    }));
+    const out = toRemoteMessages([toolMsg({ content: { progress: { line: 'L', transcript: tx } } })])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    const rtx = out.task?.progress?.transcript ?? [];
+    expect(rtx).toHaveLength(150); // 旧实现 120 ⇒ 必红
+    expect(rtx[0]?.seq).toBe(0); // 旧实现从 seq 30 起（头 30 条被砍）
+    expect(rtx[0]?.text).toBe(body); // 逐字全文（旧内容刀口是 4096 的截断串）
+    expect(rtx[0]?.text?.startsWith('B-HEAD')).toBe(true);
+    expect(rtx[0]?.text?.endsWith('B-TAIL')).toBe(true);
+    expect(rtx[1]?.input).toBe(body);
+    expect(rtx[2]?.output).toBe(body);
+    for (const e of rtx) {
+      expect(e.text?.includes('…') ?? false).toBe(false);
+    }
+    expect(rtx[149]?.text).toBe('tx-149');
   });
 
   it('taskPromptMissing 投影：无任务书时如实透传；有任务书时不带该键', () => {
@@ -245,34 +345,36 @@ describe('toRemoteMessages 子代理任务卡投影', () => {
     expect(cleared.task?.background).toBeUndefined();
     expect(cleared.background).toBe(false);
   });
-  it('taskPrompt 投影：透传与截断标志、超长截断、无正文不带键', () => {
+  it('taskPrompt 投影：逐字全文透传 + 旗标按源，无正文不带键', () => {
     const kept = toRemoteMessages([toolMsg({ content: { taskPrompt: '审计代码', taskPromptTruncated: false } })])[0];
       if (!kept || kept.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(kept.task?.taskPrompt).toBe('审计代码');
     expect(kept.task?.taskPromptTruncated).toBe(false);
 
-    // 上限与捕获层同源（TASK_PROMPT_MAX = 64KB）：源未截断的 5.2KB 任务书**不再**
-    // 被手机下行二次截断（实测回归锚点：派发任务书 5228 字曾被截成 4096 并打出
-    // 「派发任务内容已截断」，而桌面读捕获旗标为 false —— 两端口径不一致）。
+    // 手机下行**不再有二次刀口**（旧 64KB 上限已删）。实测回归锚点：派发任务书 5228 字
+    // 曾被截成 4096 并打出「派发任务内容已截断」，而桌面读捕获旗标为 false。
     const mid = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(5228), taskPromptTruncated: false } })])[0];
       if (!mid || mid.kind !== 'tool_call') throw new Error('kind mismatch');
     expect(mid.task?.taskPrompt?.length).toBe(5228);
     expect(mid.task?.taskPrompt?.includes('…')).toBe(false);
     expect(mid.task?.taskPromptTruncated).toBe(false);
 
-    // 源真被截断（> 上限）时才在两端一致地标「已截断」。
-    const long = toRemoteMessages([toolMsg({ content: { taskPrompt: 'x'.repeat(TASK_PROMPT_MAX + 100), taskPromptTruncated: true } })])[0];
+    // 跨过旧上限（64KB）：正文仍**逐字全文**（旧断言是「= 旧上限 + 1」，即断言「一定被截」）。
+    const overLegacy = LEGACY_TASK_PROMPT_MAX + 100;
+    const longBody = 'x'.repeat(overLegacy);
+    const long = toRemoteMessages([toolMsg({ content: { taskPrompt: longBody, taskPromptTruncated: true } })])[0];
       if (!long || long.kind !== 'tool_call') throw new Error('kind mismatch');
-    expect(long.task?.taskPrompt?.length).toBe(TASK_PROMPT_MAX + 1); // truncateMiddle：上限正文 + 省略号
-    expect(long.task?.taskPrompt?.includes('…')).toBe(true);
-    expect(long.task?.taskPromptTruncated).toBe(true);
+    expect(long.task?.taskPrompt).toBe(longBody);
+    expect(long.task?.taskPrompt?.length).toBe(overLegacy);
+    expect(long.task?.taskPrompt?.includes('…')).toBe(false);
+    expect(long.task?.taskPromptTruncated).toBe(true); // 源旗标（引擎侧 preview 兜底）原样透传
 
-    // 源旗标缺失 + 正文超限（异常数据，未经捕获层）：投影保留「如实标记截断」的
-    // 兜底防御 —— 旗标由长度判定补齐，不靠源旗标单点。
-    const fallback = toRemoteMessages([toolMsg({ content: { taskPrompt: 'y'.repeat(TASK_PROMPT_MAX + 100) } })])[0];
-      if (!fallback || fallback.kind !== 'tool_call') throw new Error('kind mismatch');
-    expect(fallback.task?.taskPrompt?.length).toBe(TASK_PROMPT_MAX + 1); // 兜底截断：上限正文 + 省略号
-    expect(fallback.task?.taskPromptTruncated).toBe(true);
+    // 源旗标缺失（异常数据，未经捕获层）：投影**不再按长度自行合成旗标**（旧的
+    // 「兜底截断 + 补齐旗标」已删）—— 正文全文、旗标按源为 false。
+    const noFlag = toRemoteMessages([toolMsg({ content: { taskPrompt: 'y'.repeat(overLegacy) } })])[0];
+      if (!noFlag || noFlag.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(noFlag.task?.taskPrompt?.length).toBe(overLegacy);
+    expect(noFlag.task?.taskPromptTruncated).toBe(false);
 
     const none = toRemoteMessages([toolMsg({})])[0];
       if (!none || none.kind !== 'tool_call') throw new Error('kind mismatch');
@@ -390,5 +492,138 @@ describe('toRemoteMessages 用户消息附件投影', () => {
     const en = toRemoteMessages([msg], 'en')[0];
     if (!en || en.kind !== 'user') throw new Error('kind mismatch');
     expect(en.selections?.[1]?.marker).toBe('p 3 lines(D:/p)');
+  });
+});
+
+/**
+ * 大正文**按需下发**（2026-09-26）投影锚点。
+ *
+ * 背景：局域网（RTT ≤ 200ms）恒走「整段加载、全部到齐才上屏」分支，去截断后
+ * 单会话投影可达 80MB ⇒ 首屏随会话体量线性膨胀。修法是把**只在展开时才需要**的
+ * 大正文从投影里挪走（终态 + 超 REMOTE_BODY_INLINE_MAX 时只带 `*Deferred` 标记），
+ * 展开时经 `session.messageBody` 取回全文。
+ *
+ * 这里钉住四条**不可回退**的性质：
+ *  ① 终态 + 超阈值 → 正文缺席、标记在（否则首屏字节重新膨胀）；
+ *  ② 非终态 + 超阈值 → **仍内联**（流式执行中的卡靠随帧正文直播，defer 会让
+ *     「正在跑」的卡展开看不到已产出的输出）；
+ *  ③ ≤ 阈值 → 内联且**不带标记**（绝大多数卡零新增 RPC）；
+ *  ④ task 卡的 detail **恒内联**（手机端 briefOnly 依赖 `summary === taskPrompt`
+ *     等值比较，defer 会击穿它）——而过程流三数组照常 defer。
+ * 另有 `toRemoteMessageBody` 的「全文可取回」锚点（defer 时代的「不截断」承载者）。
+ */
+describe('toRemoteMessages 大正文按需下发（defer）', () => {
+  const LONG = 'D-HEAD' + 'd'.repeat(6000) + 'D-TAIL'; // 跨过 REMOTE_BODY_INLINE_MAX(4096)
+
+  it('终态 + 超阈值：detail/command 缺席并带标记（首屏字节收口）', () => {
+    // toolKind 必须显式非 task：helper 默认 toolKind='task'，而 task 卡的 detail 是
+    // 例外（恒内联，见本组第四条用例）。
+    const out = toRemoteMessages([
+      toolMsg({ status: 'completed', toolKind: 'execute', content: { text: LONG, command: `npx x ${'y'.repeat(5000)}` } }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.detail).toBeUndefined();
+    expect(out.detailDeferred).toBe(true);
+    expect(out.command).toBeUndefined();
+    expect(out.commandDeferred).toBe(true);
+    // 标记 ≠ 截断：被 defer 的正文**不以任何形式**出现在投影里（含尾截/省略号）。
+    expect(JSON.stringify(out).includes('D-TAIL')).toBe(false);
+  });
+
+  it('非终态 + 超阈值：仍逐字内联、不带标记（流式直播依赖）', () => {
+    // toolMsg helper 默认 status='in_progress'；显式写全两档非终态。
+    for (const status of ['in_progress', 'pending'] as const) {
+      const out = toRemoteMessages([toolMsg({ status, toolKind: 'execute', content: { text: LONG, command: LONG } })])[0];
+      if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+      expect(out.detail).toBe(LONG);
+      expect(out.detailDeferred).toBeUndefined();
+      expect(out.command).toBe(LONG);
+      expect(out.commandDeferred).toBeUndefined();
+    }
+  });
+
+  it('≤ 阈值：内联且不带标记（约 79% 的卡零新增 RPC）', () => {
+    const small = 'x'.repeat(4096); // 边界值：不超阈值 ⇒ 内联
+    const out = toRemoteMessages([toolMsg({ status: 'completed', toolKind: 'execute', content: { text: small, command: 'npm test' } })])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.detail).toBe(small);
+    expect(out.detailDeferred).toBeUndefined();
+    expect(out.command).toBe('npm test');
+    expect(out.commandDeferred).toBeUndefined();
+  });
+
+  it('task 卡 detail 恒内联（briefOnly 等值比较依赖），过程流三数组照常 defer', () => {
+    // 终态 task 卡：detail 超阈值也不 defer；transcript 超阈值要 defer。
+    const tx = Array.from({ length: 200 }, (_, i) => ({ seq: i, kind: 'text' as const, text: 'B'.repeat(300), ts: i }));
+    const out = toRemoteMessages([
+      toolMsg({ status: 'completed', toolKind: 'task', toolName: 'task', content: { text: LONG, progress: { line: 'L', transcript: tx } } }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.detail).toBe(LONG); // 任务卡摘要恒内联
+    expect(out.detailDeferred).toBeUndefined();
+    expect(out.task?.progress?.transcript).toBeUndefined();
+    expect(out.task?.transcriptDeferred).toBe(true);
+    // line 恒内联（在途卡进度行依赖），且标记必须与 progress 同帧存在。
+    expect(out.task?.progress?.line).toBe('L');
+  });
+
+  it('task 卡非终态：过程流全量内联、不带标记', () => {
+    const tx = Array.from({ length: 200 }, (_, i) => ({ seq: i, kind: 'text' as const, text: 'B'.repeat(300), ts: i }));
+    const out = toRemoteMessages([
+      toolMsg({ status: 'in_progress', toolKind: 'task', toolName: 'task', content: { progress: { line: 'L', transcript: tx } } }),
+    ])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.task?.progress?.transcript).toHaveLength(200);
+    expect(out.task?.transcriptDeferred).toBeUndefined();
+  });
+});
+
+describe('toRemoteMessageBody — 按需正文全文（defer 时代的「不截断」承载者）', () => {
+  it('取回的 detail/command/过程流逐字等于源数据（头尾俱在、无省略号）', () => {
+    const LONG = 'D-HEAD' + 'd'.repeat(70000) + 'D-TAIL'; // ≥64KB 哨兵，跨过所有历史刀口
+    const tx = Array.from({ length: 150 }, (_, i) => ({
+      seq: i,
+      kind: 'text' as const,
+      text: i === 0 ? LONG : `tx-${i}`,
+      input: i === 1 ? LONG : undefined,
+      output: i === 2 ? LONG : undefined,
+      ts: i,
+    }));
+    const body = toRemoteMessageBody(
+      toolMsg({ status: 'completed', content: { text: LONG, command: LONG, progress: { line: 'L', transcript: tx } } }),
+    );
+    expect(body.detail).toBe(LONG);
+    expect(body.command).toBe(LONG);
+    expect(body.detail?.startsWith('D-HEAD')).toBe(true);
+    expect(body.detail?.endsWith('D-TAIL')).toBe(true);
+    expect(body.detail).not.toContain('…');
+    // 过程流同样全文：条数不被砍（旧 slice(-120) ⇒ 必红）、单条不被截。
+    expect(body.progress?.transcript).toHaveLength(150);
+    expect(body.progress?.transcript?.[0]?.text).toBe(LONG);
+    expect(body.progress?.transcript?.[1]?.input).toBe(LONG);
+    expect(body.progress?.transcript?.[2]?.output).toBe(LONG);
+  });
+
+  it('非 tool_call 消息返回空体（不抛错）', () => {
+    const body = toRemoteMessageBody({ kind: 'thinking', id: 'x', turnId: 1, text: 't', createdAt: 1 } as UnifiedMessage);
+    expect(body).toEqual({});
+  });
+});
+
+describe('toRemoteMessages system 消息 detail 投影', () => {
+  it('透传切换引擎等系统消息的 detail 字段供手机端查看', () => {
+    const out = toRemoteMessages([
+      {
+        kind: 'system',
+        id: 'sys-1',
+        turnId: -1,
+        text: '⇄ 已切换引擎 Codex → Claude Code · 正文全留',
+        detail: '全部 39 轮都在场，较早 13 条工具输出精简。',
+        createdAt: 12345,
+      },
+    ])[0];
+    if (!out || out.kind !== 'system') throw new Error('kind mismatch');
+    expect(out.text).toBe('⇄ 已切换引擎 Codex → Claude Code · 正文全留');
+    expect(out.detail).toBe('全部 39 轮都在场，较早 13 条工具输出精简。');
   });
 });
