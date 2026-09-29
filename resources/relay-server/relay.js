@@ -50,23 +50,50 @@ if (Number.isInteger(PARENT_PID) && PARENT_PID > 0) {
 
 // hostId 由桌面端生成 randomUUID；严格白名单格式，避免 relay Map 被灌任意 key。
 const HOST_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_PAYLOAD = 8 * 1024 * 1024; // 单帧 8MB：50 条长消息分页 + 审批截图 dataURL 的余量
+// 单帧上限（**解压后**字节数；见下方 PER_MESSAGE_DEFLATE 注释）。
+// 2026-09-23：8MiB → 32MiB。为什么敢提：线上升幅**很小** —— permessage-deflate 对 JSON
+// 业务帧压缩率 70~90%，一个 14MiB 的未压缩帧在线上只有约 1.4~4.2MiB。这个上限的本意从来
+// 不是「限流量」，而是**解压后的内存/防炸保护**（一个恶意或畸形的压缩帧可以解压成任意大，
+// 所以必须**在解压后**校验）—— 该语义保持不变，只是把「多少算炸」提到与真实业务体量
+// （去截断后的全量历史/子代理转录）相称的量级。
+// 与 host 侧必须同口径：src/main/remote/relayLeg.ts 的 `maxPayload`（两处一起改）。
+const MAX_PAYLOAD = 32 * 1024 * 1024;
+// 软阈值告警（**不拒绝，只留痕**）：单帧解压后超过此值就打一行日志。
+// 为什么需要：32MiB 是硬闸，撞上就是断连（用户可见的故障），而在撞上之前体量是**渐进增长**的
+// —— 去截断之后没人再压着帧体量，我们需要在真正撞墙前就看见趋势（哪一类帧在长、长了多少）。
+// 阈值取硬闸的 1/4：留出一个数量级的观察窗口，同时远高于正常业务帧（几 MB 级）不会刷屏。
+const SOFT_PAYLOAD_WARN = 8 * 1024 * 1024;
 const MAX_CLIENTS_PER_HOST = 8; // 单 host 最多 8 台手机
 const MAX_CONNS_PER_IP = 16; // 单 IP 总连接数上限（含 host/client）
 const HOST_GONE_GRACE_MS = 5 * 60 * 1000; // host 失联后给存量 client 的宽限期
 // 慢消费者清场：ws 待发字节连续两拍（≈30~60s）超阈值，说明下行链路劣化或对端 doze ——
 // TCP FIFO 下所有新帧（含 ping/pong 与 ping 回包）都排在陈年老数据后面，RTT 秒级且永不自愈。
-// 阈值远低于单帧上限（8MB），合法大帧的瞬时突发不会连续两拍超限，不误杀。
+// 阈值远低于单帧上限（32MiB），合法大帧的瞬时突发不会连续两拍超限，不误杀。
+//（注意：这里的 bufferedAmount 是**压缩后**的待发字节，而 MAX_PAYLOAD 卡的是解压后 ——
+// 一个贴着上限的帧线上仍是几 MiB 级，故 2MiB 阈值与 32MiB 硬闸之间不冲突。）
 const SLOW_CONSUMER_BYTES = 2 * 1024 * 1024;
 const SLOW_CONSUMER_TICKS = 2;
 
 // perMessageDeflate：JSON 业务帧（历史分页/消息列表）压缩率约 70-90%，手机流量收益大。
 // 双端 noContextTakeover：不保留压缩上下文，内存占用低且多帧之间无状态串扰；
 // threshold 以下小帧不压（ping/ack 类不亏 CPU）。maxPayload 在解压后校验，防护不削弱。
+const RAW_DEFLATE_LEVEL = Number.parseInt(process.env.RELAY_DEFLATE_LEVEL || '6', 10);
+// 非法值必须回落：NaN 传进 zlib 会在**首个压缩帧**抛 ERR_OUT_OF_RANGE，而那条路径在
+// 消息处理栈里没有 try/catch → 中继进程级崩溃。配置手误不该炸服务。
+const DEFLATE_LEVEL =
+  Number.isInteger(RAW_DEFLATE_LEVEL) && RAW_DEFLATE_LEVEL >= -1 && RAW_DEFLATE_LEVEL <= 9 ? RAW_DEFLATE_LEVEL : 6;
+if (DEFLATE_LEVEL !== RAW_DEFLATE_LEVEL) {
+  console.warn('invalid RELAY_DEFLATE_LEVEL, falling back to 6', { raw: process.env.RELAY_DEFLATE_LEVEL });
+}
 const PER_MESSAGE_DEFLATE = {
   serverNoContextTakeover: true,
   clientNoContextTakeover: true,
   threshold: 1024,
+  // 压缩档位（zlib level，缺省 6 = zlib 默认）：压一个大业务帧的 CPU 直接决定中继
+  // 事件循环停多久（单线程，期间所有连接的新帧都排队 —— 手机端表现为「延迟突高」）。
+  // 用 scripts/probe-relay-forward-bench.mjs 的 tail 指标实测选档，可用
+  // RELAY_DEFLATE_LEVEL 覆写做对照。
+  zlibDeflateOptions: { level: DEFLATE_LEVEL },
 };
 
 // 静态资源根目录：优先环境变量 RELAY_STATIC_DIR，次选同级 mobile 目录，再兜底开发目录 ../../mobile/dist
@@ -123,14 +150,35 @@ function serveStatic(req, res) {
     }
   } catch {}
 
+  const targetExists = (() => {
+    try {
+      return fs.existsSync(targetFile) && !fs.statSync(targetFile).isDirectory();
+    } catch {
+      return false;
+    }
+  })();
+
+  // 缺失的构建产物（带扩展名的静态文件）必须真 404，**绝不**回落 index.html：
+  // 回落会把入口 HTML 以 text/html 顶替 JS/CSS 的位置 —— ES module 被 MIME 校验
+  // 直接拦下（`Failed to load module script`），整个应用不启动；更糟的是响应会被
+  // 打上 immutable 长缓存，浏览器把这份 HTML 缓存一年，用户此后每次打开都是白屏。
+  // 2026-09-26「PWA 打开白屏、网页端正常」事故根因：发版窗口期旧 hash 已删、新 hash
+  // 未落盘，手机端恰好在这几秒内冷启动（WebAPK 冷启动会重新拉取全部资源）。
+  // 只有**无扩展名**的路径才当作 SPA 虚拟路由回落入口页。
+  if (!targetExists && path.extname(safePath) !== '') {
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    res.end('Not Found');
+    return;
+  }
+
   let isFallback = false;
-  if (!fs.existsSync(targetFile) || fs.statSync(targetFile).isDirectory()) {
+  if (!targetExists) {
     targetFile = path.join(STATIC_DIR, 'index.html');
     isFallback = true;
   }
 
   if (!fs.existsSync(targetFile)) {
-    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
     res.end('Not Found');
     return;
   }
@@ -208,7 +256,11 @@ function relayFrame(method, params = {}) {
   });
 }
 function sendRaw(ws, raw) {
-  if (ws && ws.readyState === 1) ws.send(raw);
+  if (!ws || ws.readyState !== 1) return;
+  // Buffer = 原样转发的业务帧（见下方 host→client 路径）：必须显式 binary:false ——
+  // 否则这张帧会以二进制发出，手机端走 screencast 解码分支，业务帧当场丢失。
+  if (typeof raw === 'string') ws.send(raw);
+  else ws.send(raw, { binary: false });
 }
 function decIp(ip) {
   const n = (ipCount.get(ip) ?? 0) - 1;
@@ -287,7 +339,25 @@ wss.on('connection', (ws, req) => {
     for (const w of pair.clients.values()) sendRaw(w, raw);
   };
 
+  // 软阈值告警的**按连接节流**（60s 一条）：大帧可能每 300ms 就来一个（子代理转录帧体量
+  // 随正文线性增长），不限速的话告警本身会把日志刷爆 —— 那反而盖住了我们要看的趋势。
+  let softWarnAt = 0;
   ws.on('message', (data, isBinary) => {
+    // 软阈值告警（不拒绝，只留痕）：见 SOFT_PAYLOAD_WARN。`data.length` 是 ws 给出的
+    // **解压后**字节数（与 maxPayload 同一口径）—— 这行日志要回答的是「业务帧本身长到
+    // 多大了」，那正是硬闸要量的东西；线上实际传输量（压缩后）不在此列。
+    if (data.length > SOFT_PAYLOAD_WARN && Date.now() - softWarnAt > 60_000) {
+      softWarnAt = Date.now();
+      console.warn('large frame (over soft limit; not rejected)', {
+        hostId,
+        role,
+        conn: connId,
+        bytes: data.length,
+        isBinary: !!isBinary,
+        softLimit: SOFT_PAYLOAD_WARN,
+        hardLimit: MAX_PAYLOAD,
+      });
+    }
     // 二进制帧（screencast 画面直通）：[0xCB][ver][u16le 头长][JSON 头][JPEG]。
     // 只解析小头取 conn 路由，载荷零拷贝原样转发；不压缩（JPEG 不可压）。
     if (isBinary) {
@@ -336,6 +406,13 @@ wss.on('connection', (ws, req) => {
       return;
     }
 
+    // host→client 的业务帧**原样转发**（不重新 JSON.stringify）：帧内容在路由判定后
+    // 不变（conn 已在帧里），但整帧重序列化在 4MiB 量级要再花掉一次解析+序列化的 CPU
+    // ——中继是单线程事件循环，这段时间所有连接的新帧（ping/ack）都排在后面，就是手机端
+    // 看到的「延迟突高」。实测（本机 4MiB 不可压缩载荷）：改前 tail p50≈363ms，
+    // 改后见 scripts/probe-relay-forward-bench.mjs。client→host 方向仍需注入 conn，
+    // 保持 parse + stringify（那条路上是手机发来的小请求帧）。
+    //
     // host 专用管理帧：desktop 用来关闭未认证/应替换的 client 连接（relay 不代答业务）
     if (frame.relay === true && role === 'host') {
       const p = frame.rpc.params;
@@ -356,10 +433,12 @@ wss.on('connection', (ws, req) => {
     if (role === 'host') {
       if (typeof frame.conn === 'string') {
         // 关键修复：conn 不认识时丢弃，绝不允许降级成广播。
-        if (pair.clients.has(frame.conn)) unicast(frame.conn, JSON.stringify(frame));
+        if (pair.clients.has(frame.conn)) unicast(frame.conn, data);
         else console.warn('host sent frame to unknown conn, dropped', { hostId, conn: frame.conn });
       } else if (frame.conn === undefined) {
-        broadcast(JSON.stringify({ ...frame, conn: undefined }));
+        // 广播帧：走到这里说明帧里本就没有 conn 字段，原样转发与
+        // `{ ...frame, conn: undefined }` 等价（stringify 会丢掉 undefined）。
+        broadcast(data);
       } else {
         ws.close(4002, 'bad conn field');
         return;

@@ -2,7 +2,8 @@
  * RelayLeg — 到单个 relay 的一条出站连接（RemoteService 多归 multi-homing 的单位）。
  *
  * 每条腿独立维护：握手认证（Authorization: Bearer hostSecret）、指数退避重连、
- * 应用层 keepalive（半开 TCP 检测）、「健康会话」判定（坏密钥防紧循环）。
+ * 应用层 keepalive（半开 TCP 检测）、「健康会话」判定（坏密钥防紧循环）、
+ * 连接失败时的域名解析体检（fake-ip 识别见 relayDnsDiagnostic）。
  * connId 的作用域仅在单腿内有效 —— 业务侧 conn 表以腿区分来源（见
  * RemoteService.ensureConn 的命名空间键），跨腿同 id 绝不互通。
  */
@@ -11,12 +12,16 @@ import WebSocket from 'ws';
 
 import type { RelayEnvelope } from '@shared/remote';
 import { log } from '../log/logger';
+import { diagnoseRelayDns } from './relayDnsDiagnostic';
 
 const SCOPE = 'remote';
 
-/** 断线重连退避：1s→2s→4s→8s→16s 上限 30s（±20% jitter）。 */
+/** 断线重连退避：1s→2s→4s→8s，上限 8s（±20% jitter）。
+ *  上限从 30s 压到 8s：中继是手机端唯一的入口，网络抖一下得几秒内自愈；旧上限会把
+ *  几十秒的抽风放大成「手机看着 host 长期不在线」。1→2→4→8 仍是整倍递增，量级与
+ *  DshServerHost / KimiKapAdapter 的 10s 上限一致（曲线回归见 relayLeg.reconnect.test.ts）。 */
 const RECONNECT_BASE_MS = 1_000;
-const RECONNECT_MAX_MS = 30_000;
+const RECONNECT_MAX_MS = 8_000;
 /** host 被顶替（同 hostId 双实例）时的固定起步退避。 */
 const REPLACED_BACKOFF_MS = 30_000;
 /** 存活超过该时长的连接才算「健康会话」：清退避特例与重连计数。
@@ -29,6 +34,14 @@ const HEALTHY_SESSION_MS = 60_000;
 const KEEPALIVE_INTERVAL_MS = 20_000;
 const KEEPALIVE_DEAD_MS = 90_000;
 const KEEPALIVE_STALL_TOLERANCE_MS = KEEPALIVE_INTERVAL_MS * 2;
+
+/** 单次重连延时（不含 jitter）：正常走指数曲线，「被顶替 / 密钥错」走固定慢档 ——
+ *  后者是 relay 明确拒绝，快重试只会更吵（双实例抢位还会互相踢）。
+ *  导出仅为让单测直接断言曲线：8s/30s 量级的真实等待在用例里不可接受。 */
+export function reconnectDelayMs(attempt: number, replaced: boolean): number {
+  if (replaced) return REPLACED_BACKOFF_MS;
+  return Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** attempt);
+}
 
 export interface RelayLegCallbacks {
   /** 连接前取凭据；解密失败/配置缺失返回 undefined（fail closed，本腿保持离线）。 */
@@ -54,6 +67,8 @@ export class RelayLeg {
   private replacedBackoff = false;
   private reconnectTimer?: NodeJS.Timeout;
   lastError?: string;
+  /** 解析体检的序号：只认最新一次结论，防止过期结果盖掉更新的状态。 */
+  private diagnoseSeq = 0;
   /** keepalive 活性时间戳：收到 pong 或任何入站帧即刷新。 */
   private lastRelayPong = 0;
   private lastKeepaliveTickAt = 0;
@@ -99,7 +114,11 @@ export class RelayLeg {
     const ws = new WebSocket(url.toString(), {
       headers: { Authorization: `Bearer ${auth.secret}` },
       handshakeTimeout: 10_000,
-      maxPayload: 8 * 1024 * 1024,
+      // 单帧上限（**解压后**字节数）32MiB —— 必须与 relay 侧 `MAX_PAYLOAD` 同口径
+      //（resources/relay-server/relay.js，两处一起改）：任一侧卡得低，另一侧就永远
+      // 看不到自己「没超限」的假绿。8MiB → 32MiB 的取舍见 relay.js 注释（线上压缩后
+      // 增幅很小；该上限的本意是解压后的内存/防炸保护，不是限流量）。
+      maxPayload: 32 * 1024 * 1024,
       ...(ca ? { ca } : {}),
       // 与 relay 侧配置对齐（resources/relay-server/relay.js）：JSON 业务帧压缩省手机流量；
       // 双端 noContextTakeover 不保留压缩上下文。浏览器 client 自动协商、无需配置。
@@ -112,6 +131,7 @@ export class RelayLeg {
     ws.on('error', (err) => {
       log.warn(SCOPE, 'relay connection error', { leg: this.tag, message: err.message });
       this.lastError = err.message.slice(0, 120);
+      this.diagnoseResolution();
     });
     ws.on('message', (data) => {
       this.lastRelayPong = Date.now(); // 任何入站帧都证明连接活着
@@ -168,11 +188,19 @@ export class RelayLeg {
   dispose(): void {
     this.clearReconnectTimer();
     this.stopKeepalive();
+    this.diagnoseSeq += 1; // 在途体检作废：结论不该再写回一条已拆除的腿
     const ws = this.ws;
     this.ws = undefined;
     this.connected = false;
     if (ws) {
       ws.removeAllListeners();
+      // 摘掉监听器后必须补一个 error 兜底：socket 仍在 CONNECTING 时 close() 走
+      // `abortHandshake` → `process.nextTick(emitErrorAndClose)` → `emit('error')`，
+      // 而**无监听器的 error 事件在 EventEmitter 上直接抛** —— 「拆除一条还没握上手的
+      // 腿」于是变成进程级 uncaught（线上实证 2026-09-23 23:18:23 / 23:36:41 两次
+      // app.error，栈顶就是本方法）。收尾错误本就无人在意，静默吞掉即可。
+      // 注意顺序：必须挂在 removeAllListeners 之后（先挂会被一起摘掉）。
+      ws.on('error', () => undefined);
       try {
         ws.close();
       } catch {
@@ -189,7 +217,7 @@ export class RelayLeg {
   private scheduleReconnect(): void {
     if (!this.cb.alive()) return;
     this.clearReconnectTimer();
-    const base = this.replacedBackoff ? REPLACED_BACKOFF_MS : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempt);
+    const base = reconnectDelayMs(this.reconnectAttempt, this.replacedBackoff);
     const jitter = base * (0.8 + Math.random() * 0.4);
     this.reconnectAttempt += 1;
     log.info(SCOPE, 'reconnect scheduled', { leg: this.tag, attempt: this.reconnectAttempt, delayMs: Math.round(jitter) });
@@ -198,6 +226,48 @@ export class RelayLeg {
       this.reconnectTimer = undefined;
       this.connect();
     }, jitter);
+  }
+
+  /** 连接失败时补一次域名解析体检（异步、尽力而为）。
+   *  ws 的错误只会说「TLS 建立前 socket 就断了」，不会说是 fake-ip 把地址换掉了 ——
+   *  线上为这句话排查了几小时（见 relayDnsDiagnostic 文件头）。命中可行动的结论就
+   *  改写 lastError 顶到设置页；已连上 / 已拆除 / 有更新的体检在途 / lastError 已被
+   *  更权威的文案改写（4003 密钥错等，见 errorAtStart）时一律不覆盖。 */
+  private diagnoseResolution(): void {
+    const hostname = this.hostname();
+    if (!hostname) return;
+    const seq = ++this.diagnoseSeq;
+    // 触发本次体检的那条错误：只有 lastError 期间没被更权威的文案改写过，结论才允许写回。
+    // 光靠 seq 不够 —— onClose(4003/4000/4001) 与 connect 的凭据失败都不重排 seq，
+    // 而它们说的才是用户真正要做的事（核对 RELAY_HOST_SECRET、修配置），
+    // 让一条过期的解析结论盖上去等于把人指向相反方向。快照比对对**所有**写入者生效，
+    // 将来新增的权威文案也不必记得来这里补一次 bump。 */
+    const errorAtStart = this.lastError;
+    void diagnoseRelayDns(hostname)
+      .then((verdict) => {
+        if (
+          !verdict.message ||
+          seq !== this.diagnoseSeq ||
+          this.lastError !== errorAtStart ||
+          this.connected ||
+          !this.cb.alive()
+        ) {
+          return;
+        }
+        log.warn(SCOPE, 'relay dns diagnosis', { leg: this.tag, kind: verdict.kind, relayHost: hostname });
+        this.lastError = verdict.message;
+        this.cb.onState();
+      })
+      .catch(() => undefined);
+  }
+
+  /** 本腿 URL 的主机名（体检用）；URL 不合法时 undefined（connect 另有报错路径）。 */
+  private hostname(): string | undefined {
+    try {
+      return new URL(this.url).hostname;
+    } catch {
+      return undefined;
+    }
   }
 
   private onOpen(): void {

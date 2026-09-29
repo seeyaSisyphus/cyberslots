@@ -13,9 +13,11 @@
 |---|---|---|
 | `main-YYYY-MM-DD.jsonl` | 主进程日志（按天切分） | 主进程 `log` |
 | `renderer-YYYY-MM-DD.jsonl` | 渲染进程日志（同格式） | 渲染 `rlog` → IPC 转发主进程落盘 |
+| `mobile-YYYY-MM-DD.jsonl` | 手机端 PWA 日志（同格式） | 手机 `mlog`/`bootTrace` → RPC `device.logs` 转发主进程落盘 |
 | `compat-audit.jsonl` | 引擎兼容性审计样本库（未知事件/被拒方法/解析失败的原始报文） | compatAudit（独立通道，生命周期独立） |
 
-保留策略：`main-`/`renderer-` 分片保留 **14 天**（默认，可在存储设置「日志保留时长」改，1–365 天，settings.logRetentionDays），启动与设置变更时自动清理过期分片（只删 `main-`/`renderer-YYYY-MM-DD.jsonl` 全匹配白名单 + 日期严格小于阈值 + 仅普通文件，目录/符号链接跳过）；
+保留策略：`main-`/`renderer-`/`mobile-` 分片保留 **14 天**（默认，可在存储设置「日志保留时长」改，1–365 天，settings.logRetentionDays），启动与设置变更时自动清理过期分片（只删 `main-`/`renderer-`/`mobile-YYYY-MM-DD.jsonl` 全匹配白名单 + 日期严格小于阈值 + 仅普通文件，目录/符号链接跳过）；
+**新增日志流时必须同步扩这条白名单正则**，漏改不会报任何错，只会让该流分片永不清理、无限增长。
 `compat-audit.jsonl` 不参与清理（审计样本库，指纹限量写入，体积受控）。
 
 ## 2. 行格式（JSONL，每行一条）
@@ -65,7 +67,9 @@
 | `cron` | 定时任务触发/完成/失败/持久化 |
 | `fs` / `settings` / `quota` / `titlegen` / `terminal` / `ipc` / `compat` / `log` | 文件操作、配置读写、供应商配额、标题生成、内嵌终端、IPC 错误、兼容性审计、日志系统自身 |
 | `changes` | 变更跟踪台账（影子 git init 失败 → 回退能力失效、台账落盘失败/损坏） |
+| `mobile.boot` | 手机端启动面包屑结论（闪退归因，落 `main-` 流：`mobile boot verdict`） |
 | 渲染侧：`app` / `chat` / `race` / `ui.error` | 启动、关键 IPC 调用失败、全局未捕获异常、ErrorBoundary |
+| 手机侧：`ui.error` / `app` / `conn` … | 全局未捕获异常、ErrorBoundary、关键连接事件（落 `mobile-` 流） |
 
 ## 5. 代码入口
 
@@ -90,6 +94,16 @@ rlog.error('chat', 'sessionPrompt ipc failed', { sessionId }, err);
 
 - 渲染日志 600ms 节流批量转发（`log:write` IPC，fire-and-forget），
   `error` 级立即冲刷，页面隐藏/关闭前自动冲刷。
+- 手机端（PWA）走 RPC 而非 IPC，三处差异都是手机端特有约束：
+  ```ts
+  import { mlog } from './log/logger';   // mobile/src/log/logger.ts
+  mlog.warn('ui.error', 'unhandled rejection', { source }, err);
+  ```
+  ① **仅 `warn`/`error` 上网络**（纯 info/debug 进 console 不占流量）；
+  ② `error` 级冲刷带 500ms 门控 —— 连发 error 会撞桌面限流
+  （`RATE_BURST=90` / `RATE_OVER_LIMIT_CLOSE=50`）把连接打死；
+  ③ 上报出口（sink）由 `remoteStore` 在**连接 ready 时**注入，
+  sink 未注册前 `flush()` **保留缓冲不清空**（否则首屏日志被静默丢弃）。
 - 所有 IPC handler 已被 `src/main/ipc.ts` 的统一 `handle()` 包装：
   handler 抛错自动记 `error` 日志（含通道名 + 参数摘要），**不需要**
   在 handler 内重复记同一个错误。
@@ -110,8 +124,10 @@ rlog.error('chat', 'sessionPrompt ipc failed', { sessionId }, err);
 ## 7. 查看方式
 
 - 设置 → 引擎总览页底部「程序日志」卡：显示日志目录，一键打开文件夹。
-- 反馈问题：附上当天的 `main-*.jsonl` 与 `renderer-*.jsonl`。
+- 反馈问题：附上当天的 `main-*.jsonl`、`renderer-*.jsonl` 与 `mobile-*.jsonl`。
 - 排查引擎协议漂移：设置页「引擎兼容性诊断」卡 + `compat-audit.jsonl`。
+- 排查手机端「打开就闪退」：搜 `main-*.jsonl` 的 `mobile boot verdict`
+  （闪退面包屑结论，见 §9）。
 
 ## 8. 新增日志 checklist
 
@@ -120,3 +136,49 @@ rlog.error('chat', 'sessionPrompt ipc failed', { sessionId }, err);
 3. 失败路径用 `warn`（可恢复/降级）或 `error`（失败），附 `err`。
 4. 高频路径（每回合多次）用 `debug`，避免刷屏。
 5. 用户操作意图（点击触发）记 `info`，自动流程的内部步骤按需 `debug`。
+6. **新增日志流**（新分片前缀）时，必须同步扩 `src/main/log/logger.ts` 的
+   `sweepOldShards` 白名单正则 —— 漏改会让该流永不清理且无任何报错。
+
+## 9. 手机端启动闪退取证（bootTrace）
+
+**问题背景**：手机端 PWA 存在「打开立刻闪退、要点很多次才进来」的问题。
+真机日志实测：冷启动连接中约 **12%** 在建连/认证窗口内（<1500ms）被销毁且
+**从未完成认证**，而正常连接 connect→auth 仅 p50 61ms。
+
+**为什么不能靠实时上报**：闪退发生在 auth 完成之前，任何 RPC 都来不及发出。
+
+**机制（本地同步面包屑 + 下次启动回传）**：
+1. `mobile/index.html` 内联 `boot0` 探针 —— 页面 JS 执行前就记下导航事实
+   （`navType` / `activationStart` / sessionStorage 残留 / standalone 模式）。
+   **这是唯一能覆盖「死在模块加载前」的窗口**。
+2. `mobile/src/log/bootTrace.ts` —— 每次 `mark()` **同步写 localStorage**，
+   记录里程碑与 `lastMarkAt`（相对启动的毫秒偏移）。renderer 被强杀时不给
+   任何回调机会，只有已落盘的 `lastMarkAt` 才是可信的存活证据。
+3. 下次启动读回上一条，交 `@shared/bootTrace` 的 `classifyPrevBoot` 分类
+   （判据唯一真源，双端共享，见契约 24）。
+4. 判定为真异常时压入待上报缓冲，连接 ready 后经 `device.logs` 回传，
+   桌面落成 `main-*.jsonl` 的 `mobile boot verdict`（**warn 级**）。
+   去重：**仅在收到 `{ok:true}` 后**才 ack 清除，失败留到下次启动再试。
+
+**分类档位**（五档 + 置信度，宁可标 `unknown` 也不误判）：
+`first` / `clean` / `crash` / `crash-suspect` / `reload-crash` / `backgrounded` / `unknown`。
+
+**判据设计要点（改判据前必读）**：
+- 主证据是 `lastMarkAt`，**不是 sessionStorage**。Android WebAPK 是单实例
+  Activity，Activity 重建时 Chromium 会保留同一 browsing context 的
+  sessionStorage —— 用它判「窗口被销毁」会**静默漏报**真闪退（最危险的失败模式）。
+- **「是否打算连接」必须用 `connect_intent` 里程碑，不能用 `ws_open`**
+  （2026-09-28 真机实测修正）：最常见的闪退形态是「页面起来了、准备连、但连接
+  根本没建起来」—— 此时只有 `connect_intent`、没有 `ws_open`。若判据写成
+  「无 ws_open 即正常」，这种形态会被**静默吞掉、一条 verdict 都上报不出来**
+  （实测当天 3 条 SW 导航记录之后从未出现任何 client connected，全部漏报）。
+  `connect_intent` 由 `RpcClient.connect()` 在**建连前**打点。
+- 未配对（无 `connect_intent`）一律判 `clean`：配对页永远到不了 auth_ok，
+  否则每次打开都被误报成闪退。
+- 后台回收（`hiddenAt` 即最后一次写盘）判 `backgrounded` 不报；
+  但 `lastMarkAt` **远早于** `hiddenAt` 说明隐藏前就死了，是真闪退。
+
+**排查时的分析纪律（踩过的坑）**：用桌面日志推断手机侧行为时，
+`gone == null` 的连接**不能当作「存活」** —— 它可能只是缺少 `client gone`
+记录（跨天分片 / peerGone 未落盘，实测占 4.3%）。凡「并发存活」类结论，
+必须用「伙伴有明确关闭时间且时间区间真重叠」的严格口径复核。

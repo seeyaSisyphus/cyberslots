@@ -392,26 +392,50 @@ ${PUB_IP}.sslip.io {
     handle {
         root * /opt/relay/mobile
 
-        # 带内容 hash 的构建产物：长缓存 + immutable（内容变则文件名变）
-        @hashed path /assets/*
-        header @hashed Cache-Control "public, max-age=31536000, immutable"
-
-        # 入口/manifest/SW：每次回源校验（ETag 命中走 304），保证发版即生效
-        @entry path / /index.html /manifest.json /sw.js
-        header @entry Cache-Control "no-cache"
-
-        # 图标/启动图：内容基本不变，一周缓存
-        @icons path *.png
-        header @icons Cache-Control "public, max-age=604800"
-
-        # HSTS：省掉 HTTP→HTTPS 重定向的一次 RTT
-        header Strict-Transport-Security "max-age=31536000"
-
-        try_files {path} /index.html
-        # 静态预压缩：mobile 构建期已生成 .br/.gz 副本，VPS 零运行时 CPU
-        file_server {
-            precompressed br gzip
+        # 带内容 hash 的构建产物：缺失必须真 404，绝不回落 index.html。
+        # 回落会把入口 HTML 以 text/html 顶替 JS/CSS 的位置 —— ES module 被 MIME
+        # 校验直接拦下（Failed to load module script），整个应用不启动；且该响应会
+        # 被浏览器按 immutable 缓存一年，白屏此后无法自愈。
+        # （2026-09-26「PWA 打开白屏、网页端正常」事故根因：发版窗口期旧 hash 已删、
+        #  新 hash 未落盘，手机端恰好在这几秒内冷启动。）
+        # 必须与下面的 SPA 回落**同级并列**：try_files 在 Caddy 指令序中先于 handle，
+        # 若把本块嵌进含 try_files 的 handle 内，外层回落会先命中，=404 永不生效。
+        handle /assets/* {
+            route {
+                try_files {path} =404
+                header Cache-Control "public, max-age=31536000, immutable"
+                file_server {
+                    precompressed br gzip
+                }
+            }
         }
+
+        handle {
+            # 入口/manifest/SW/version：每次回源校验（ETag 命中走 304），保证发版即生效
+            @entry path / /index.html /manifest.json /sw.js /version.json
+            header @entry Cache-Control "no-cache"
+
+            # 图标/启动图：内容基本不变，一周缓存
+            @icons path *.png
+            header @icons Cache-Control "public, max-age=604800"
+
+            # HSTS：省掉 HTTP→HTTPS 重定向的一次 RTT
+            header Strict-Transport-Security "max-age=31536000"
+
+            # SPA 虚拟路由（无扩展名的路径）才回落入口页
+            try_files {path} /index.html
+            # 静态预压缩：mobile 构建期已生成 .br/.gz 副本，VPS 零运行时 CPU
+            file_server {
+                precompressed br gzip
+            }
+        }
+    }
+
+    # 缺失产物与其它错误一律不可缓存：否则发版窗口期落下的 404 会被浏览器存住，
+    # 等产物补齐后仍拿旧 404 顶替，白屏无法自愈。（须置于站点级，Caddy 不允许嵌套在 handle 内。）
+    handle_errors {
+        header Cache-Control "no-store"
+        respond "{err.status_code} {err.status_text}" {err.status_code}
     }
 }
 CADDY
