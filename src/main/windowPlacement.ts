@@ -50,6 +50,32 @@ function overlapOf(a: Rect, b: Rect): { width: number; height: number } {
   };
 }
 
+/**
+ * CSS px 长度 → DIP（Chromium zoom 语义：视觉 DIP = CSS px × zoomFactor）。
+ *
+ * 为什么需要这个换算：渲染层 `getBoundingClientRect()` 报的是 **CSS px**，而 Electron 的
+ * 窗口/视图几何 API（`WebContentsView.setBounds` 等）收的是 **DIP** —— 两者仅在 zoom=1
+ * 时相等，界面缩放（设置页 0.75~1.5）一开就分叉。
+ *
+ * 2026-09-29 实测（本机）：同一 400×300 元素在 zoom=1.5 下 rect 仍报 400×300，
+ * 视觉上却占 600×450 DIP；原样当 DIP 用会让原生 view 偏 50 DIP、窄 200 DIP
+ * （网页右侧留白、与宿主占位元素错位）。
+ */
+export function cssPxToDipLength(px: number, zoom: number): number {
+  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  return Math.round(px * z);
+}
+
+/** CSS px 矩形 → DIP 矩形（逐分量走 cssPxToDipLength，换算口径单点）。 */
+export function cssPxToDip(rect: Rect, zoom: number): Rect {
+  return {
+    x: cssPxToDipLength(rect.x, zoom),
+    y: cssPxToDipLength(rect.y, zoom),
+    width: cssPxToDipLength(rect.width, zoom),
+    height: cssPxToDipLength(rect.height, zoom),
+  };
+}
+
 /** 顶部条带是否在任一显示器上可抓（≥100px 宽且整条高可见）。 */
 export function topStripGrabbable(rect: Rect, stripHeight: number, displays: readonly WorkAreaDisplay[]): boolean {
   const strip: Rect = { x: rect.x, y: rect.y, width: rect.width, height: stripHeight };

@@ -60,6 +60,7 @@ import {
   boundsForBrowserWindow,
   migrateLoginItem,
   resolveInitialWindowBounds,
+  setZoomAppliedHook,
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
@@ -583,6 +584,11 @@ function startApp(): void {
         .flatMap((g) => Object.values(g.sessions).filter((sid): sid is string => !!sid)),
     );
     webBrowser = new WebBrowserService(settings);
+    // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
+    // 而 zoom 变化**不发任何事件**（实测 zoom-changed / resize 均不触发），
+    // 故必须由缩放写入方主动通知重算。挂在这里（而非各调用点）是因为写入路径有三条：
+    // 设置页 appZoomSet、settings.set 的 zoomFactor 补丁、Ctrl +/-/0 快捷键。
+    setZoomAppliedHook(() => webBrowser?.refitPopups());
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
     app.on('select-client-certificate', (event, wc, url, list, callback) => {

@@ -43,6 +43,7 @@ import {
 } from './fileNavGuard';
 import { decideWindowOpen, POPUP_LIMIT, type WindowOpenDecision } from './windowOpenPolicy';
 import { POPUP_TABSTRIP_H, resolvePopupBounds, type PopupDisplay } from './popupPlacement';
+import { cssPxToDip } from '../windowPlacement';
 import { listUrls as poolListUrls, noteUrl as poolNoteUrl, removeUrl as poolRemoveUrl } from './urlPool';
 import { ANNOTATION_LAYER_SRC } from './annotationLayer';
 import { addBookmark, listBookmarks as bookmarkList, removeBookmark } from './bookmarks';
@@ -164,6 +165,12 @@ interface WebGroup {
   tabSeq: number;
   /** dock 区最近上报的布局矩形（切 tab/冻结重建时重放给新挂载的 view） */
   dockRect: Electron.Rectangle | null;
+  /**
+   * 最近上报的**原始 CSS px 矩形**（渲染层 getBoundingClientRect 原值）。
+   * 缩放变化时渲染层不会重报（zoom 不触发 ResizeObserver / window resize），
+   * 只能靠这份原值按新 zoom 重算；存 DIP 再反解是错的（旧 zoom 已丢失）。
+   */
+  dockCssRect: Electron.Rectangle | null;
   /** 活动 view 当前可见（dockRect 非空且未弹出） */
   visible: boolean;
   narrowViewport: boolean;
@@ -538,8 +545,49 @@ export class WebBrowserService {
     const state = this.buildState(g);
     this.send(IPC.webEvent, state);
     // 弹出态：chrome 工具条页订阅同一份状态（地址栏/导航钮/批注钮同步）
-    if (g.popup && !g.popup.isDestroyed()) g.popup.webContents.send(IPC.webEvent, state);
+    if (g.popup && !g.popup.isDestroyed()) {
+      g.popup.webContents.send(IPC.webEvent, state);
+      this.syncPopupTitle(g);
+    }
     this.agentTargetsNotify?.(); // agent CDP 桥：活动 tab 集/标题/URL 可能已变（桥侧 diff，廉价幂等）
+  }
+
+  /**
+   * 弹出窗的 OS 层标题（任务栏 / Alt+Tab / 窗口列表）同步。
+   *
+   * 契约：**对话标题恒在首位**（用户报告「任务栏两个弹出窗都叫 CyberSlots Browser，
+   * 分不清哪个是哪个对话」），活动页面的标题只作后缀补充。挂在本组状态推送的
+   * 唯一出口上：切 tab / 页面标题变化 / 导航都会经 pushState 到达这里，
+   * 不需要在各调用点重复接线。标题未变时不触碰原生窗口（防无谓的 setTitle 抖动）。
+   */
+  private syncPopupTitle(g: WebGroup): void {
+    const popup = g.popup;
+    if (!popup || popup.isDestroyed()) return;
+    const next = this.popupTitle(g, this.activeTab(g));
+    try {
+      if (popup.getTitle() !== next) popup.setTitle(next);
+    } catch { /* 窗口销毁竞态：静默（下一次 pushState 已无窗口） */ }
+  }
+
+  /**
+   * 弹出窗标题的**单一拼装实现**（建窗初值、状态推送、页面标题事件共用）。
+   *
+   * `g.sessionTitle` 由渲染层传入，形如「会话标题 · 工作目录」（popup chrome 页的
+   * 会话胶囊取第一段作可见文案、整串留给悬浮提示）—— OS 层标题沿用同一约定只取
+   * 第一段：任务栏/Alt+Tab 本就截断，把 cwd 堆进去只会把真正要认的对话标题挤没。
+   * 页面标题作后缀补充（无标题时退化为主机名），两者皆无才回落到品牌串 ——
+   * 无论如何都不会再出现「两个窗口同名」的裸品牌串。
+   */
+  private popupTitle(g: WebGroup, tab: WebTab): string {
+    const parts: string[] = [];
+    const session = (g.sessionTitle ?? '').split(' · ')[0]?.trim() ?? '';
+    if (session) parts.push(session);
+    const page = tab.title.trim();
+    if (page && page !== session) parts.push(page);
+    else if (!page && tab.url) {
+      try { parts.push(new URL(tab.url).host); } catch { /* about:blank 等非 URL：跳过 */ }
+    }
+    return parts.join(' · ') || 'CyberSlots Browser';
   }
 
   private pushOff(sessionId: string): void {
@@ -554,7 +602,7 @@ export class WebBrowserService {
     const g: WebGroup = {
       sessionId, root, partition,
       tabs: [], activeTabId: '', tabSeq: 0,
-      dockRect: null, visible: false, narrowViewport: false,
+      dockRect: null, dockCssRect: null, visible: false, narrowViewport: false,
       viewportPreset: this.cfg().viewportDefault,
       debugWatchWanted: false, popped: false, popup: null,
       popupGuests: new Set(),
@@ -1034,7 +1082,12 @@ export class WebBrowserService {
     });
     wc.on('did-navigate', syncNav);
     wc.on('did-navigate-in-page', syncNav);
-    wc.on('page-title-updated', (_e, title) => { tab.title = title; this.pushState(g); });
+    wc.on('page-title-updated', (_e, title) => {
+      tab.title = title;
+      // 页面标题变化也走 pushState 出口：弹出态下它顺带刷新 popup 的 OS 层标题
+      // （活动 tab 换标题 → 后缀跟随），无需在此重复接线 setTitle。
+      this.pushState(g);
+    });
     wc.on('did-fail-load', (_e, code, desc, _url, isMainFrame) => {
       if (!isMainFrame || code === -3) return; // -3 = ERR_ABORTED（用户主动停/跳转覆盖）
       log.warn('web.nav', 'did-fail-load', { sessionId: id, code, desc });
@@ -1199,6 +1252,17 @@ export class WebBrowserService {
   private displaySnapshot(): PopupDisplay[] {
     const primaryId = screen.getPrimaryDisplay().id;
     return screen.getAllDisplays().map((d) => ({ workArea: d.workArea, primary: d.id === primaryId }));
+  }
+
+  /** 当前已存在的弹出窗矩形（同屏多开级联错开用；跳过已销毁与最小化窗口）。 */
+  private existingPopupRects(): Array<{ x: number; y: number; width: number; height: number }> {
+    const out: Array<{ x: number; y: number; width: number; height: number }> = [];
+    for (const g of this.groups.values()) {
+      const popup = g.popup;
+      if (!popup || popup.isDestroyed() || popup.isMinimized()) continue;
+      out.push(popup.getNormalBounds());
+    }
+    return out;
   }
 
   /** popup 客窗窗口参数：同 partition session + 沙箱 preload（密码捕获同 SSO 旧分支），
@@ -1394,6 +1458,21 @@ export class WebBrowserService {
 
   // ---------- bounds / 可见性（airspace §3.2） ----------
 
+  /**
+   * 主窗当前界面缩放（dock 布局换算用；窗口销毁/异常时按 1 算）。
+   *
+   * 渲染层 `visibleRectOf()` 交上来的是 `getBoundingClientRect()` 的 **CSS px**，
+   * 而 `view.setBounds()` 收的是 **DIP**。两者仅在 zoom=1 时相等：
+   * 2026-09-29 实测 zoom=1.5 下同一元素 rect 仍报 400，视觉上却占 600 DIP ——
+   * 原样传会让原生 view 偏 50 DIP、窄 200 DIP（网页右侧留白、与宿主元素错位）。
+   */
+  private mainZoom(): number {
+    try {
+      if (this.win && !this.win.isDestroyed()) return this.win.webContents.getZoomFactor() || 1;
+    } catch { /* 窗口销毁竞态：按 1 算 */ }
+    return 1;
+  }
+
   setBounds(sessionId: string, rect: Electron.Rectangle | null): void {
     const g = this.groups.get(sessionId);
     if (!g) {
@@ -1411,15 +1490,18 @@ export class WebBrowserService {
     const tab = this.activeTab(g);
     if (!rect || rect.width <= 0 || rect.height <= 0) {
       g.dockRect = null;
+      g.dockCssRect = null;
       tab.view?.setBounds(OFF);
       if (g.visible) log.debug('web.bounds', 'view hidden', { sessionId });
       g.visible = false;
       return;
     }
-    const r = {
-      x: Math.round(rect.x), y: Math.round(rect.y),
-      width: Math.round(rect.width), height: Math.round(rect.height),
-    };
+    // 渲染层给的是 CSS px（getBoundingClientRect），setBounds 要 DIP：在此单点换算
+    // （纯函数 cssPxToDip，与弹出窗 chrome 让位同口径）。
+    // 同时留一份**原始 CSS 矩形**：缩放变化时渲染层不会重报（zoom 不触发 RO/resize），
+    // 只能靠这份原值按新 zoom 重算 —— 存 DIP 再除新 zoom 是错的（旧 zoom 已丢失）。
+    g.dockCssRect = { x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+    const r = cssPxToDip(rect, this.mainZoom());
     g.dockRect = r;
     tab.view?.setBounds(r);
     g.visible = true;
@@ -1500,24 +1582,78 @@ export class WebBrowserService {
     }
   }
 
-  /** popup 内 view 铺满 chrome 以下区域（顶部 36px 页签条 + 38px 工具条留给自绘 chrome）。 */
+  /**
+   * popup 自绘 chrome 条在**当前缩放下的实际 DIP 高度**。
+   *
+   * chrome 条高度在 popup.html 里是 CSS px（页签 36 + 工具条 38 = 74），而主进程给
+   * WebContentsView 让位用的是 DIP。zoom ≠ 1 时两者不再相等：74 CSS px 在 zoom=1.5 下
+   * 实际占 111 DIP（2026-09-29 实测）。故这里按 popup 自己的 zoomFactor 换算，
+   * 页面才不会被 chrome 压住（实测压 37 DIP）。
+   *
+   * zoom 的三条来路（探针 zoom-chrome-check 实证）：
+   *  ① 出生时可能继承（Chromium 按 origin 持久化 zoom，profile 里有记录就带上来）；
+   *  ② 设置页改缩放会经 setZoomFactor 广播到 getAllWindows()，把已开着的 popup 一起改；
+   *  ③ zoom 变化**不发任何事件**（zoom-changed / resize 均不触发），故没有被动重算的
+   *     时机，必须由写入方主动调 refitPopups()。
+   */
+  private popupChromeDip(popup: BrowserWindow): number {
+    let zoom = 1;
+    try { zoom = popup.webContents.getZoomFactor() || 1; } catch { /* 窗口销毁竞态：按 1 算 */ }
+    return Math.round(POPUP_CHROME_TOTAL_H * zoom);
+  }
+
+  /** popup 内 view 铺满 chrome 以下区域（自绘 chrome 条 = 页签 + 工具条，按缩放换算 DIP）。 */
   private fitPopup(g: WebGroup): void {
     const popup = g.popup;
     const view = this.activeTab(g)?.view;
     if (!popup || popup.isDestroyed() || !view) return;
     const b = popup.getContentBounds();
-    view.setBounds({ x: 0, y: POPUP_CHROME_TOTAL_H, width: b.width, height: Math.max(0, b.height - POPUP_CHROME_TOTAL_H) });
+    const chrome = this.popupChromeDip(popup);
+    view.setBounds({ x: 0, y: chrome, width: b.width, height: Math.max(0, b.height - chrome) });
     this.maybeEmitAgentViewReady(g);
+  }
+
+  /**
+   * 界面缩放变化后让所有已挂载的网页 view 按新 zoom 重新让位。
+   *
+   * 两条路径都要管（都是 CSS px / DIP 口径分叉的受害者）：
+   *  - **弹出窗**：chrome 条 74 CSS px，view 从 74×zoom DIP 处开始铺；
+   *  - **dock 内嵌**：渲染层上报的是 CSS px，而渲染层此刻**不会**重报
+   *    （zoom 变化不触发 ResizeObserver / resize，面板矩形也没动），
+   *    故必须在这里按缓存的 CSS 矩形重算 —— 否则内嵌网页会一直停在旧 zoom 的摆位上。
+   *
+   * 由 windowState 的缩放落地回调（index.ts 注入）在三条写入路径后统一调用。
+   */
+  refitPopups(): void {
+    for (const g of this.groups.values()) {
+      if (g.popped) {
+        if (g.popup && !g.popup.isDestroyed()) this.fitPopup(g);
+        continue;
+      }
+      // dock 内嵌：用**原始 CSS 矩形**按新 zoom 重算（渲染层不会重报，见 setBounds 注释）
+      const view = this.activeTab(g).view;
+      if (!view || !g.visible || !g.dockCssRect) continue;
+      const next = cssPxToDip(g.dockCssRect, this.mainZoom());
+      view.setBounds(next);
+      g.dockRect = next;
+    }
   }
 
   private popOut(g: WebGroup, title?: string): void {
     const tab = this.activeTab(g);
     const view = tab.view;
     if (g.popped || !view || !this.win || this.win.isDestroyed()) return;
-    // 位置记忆 + 落位（§3.3）：返回矩形恒完整落在某块显示器工作区内 —— 顶部自绘
+    // 位置记忆 + 落位（§3.3）：返回矩形恒满足「顶部页签条可抓 + 尺寸落进工作区」——
     // 页签条是 titleBarStyle:'hidden' 下唯一的拖拽手柄，顶边出屏 = 窗口再也挪不动
-    // （2026-09-17 用户实测：保存位置 y 为负时旧校验判「可见」原样复用，顶部悬空）。
-    const placed = resolvePopupBounds(this.cfg().popupBounds, this.displaySnapshot());
+    // （2026-09-17 实测：保存位置 y 为负时旧校验判「可见」原样复用，顶部悬空）；
+    // 尺寸不夹则在小工作区上弹出比屏幕还大的窗，看着像全屏且右侧工具钮点不到
+    // （2026-09-29 实测，见 popupPlacement 文件头）。avoid 传入同屏既存弹出窗：
+    // popupBounds 是全局单值，不避让会让第二个弹出窗 1:1 盖住第一个。
+    const placed = resolvePopupBounds(this.cfg().popupBounds, this.displaySnapshot(), this.existingPopupRects());
+    // 会话标题（渲染层随 popOut 传入的 meta.title）先落到组上：建窗初值与
+    // page-title-updated 拦截共用 popupTitle 单一实现拼 OS 层标题。
+    const sessionTitle = title?.trim() || '';
+    g.sessionTitle = sessionTitle;
     // chrome 工具条页参数：语言/主题取设置快照（chrome 页内置小字典，不走渲染层 i18n）
     const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
     const mode = resolveMode(this.settings.get().themeMode);
@@ -1531,7 +1667,7 @@ export class WebBrowserService {
       // （顶部 36px 自绘页签条已按 env(titlebar-area-width) 让位并自绘同色底）。
       titleBarStyle: 'hidden',
       titleBarOverlay: { color: WCO_OVERLAY_COLOR, symbolColor: chrome.symbol, height: POPUP_TABSTRIP_H },
-      title: title?.trim() || tab.title || 'CyberSlots Browser',
+      title: this.popupTitle(g, tab),
       show: false,
       webPreferences: {
         // 与主窗同款 preload / 隔离配置：chrome 页直接用 window.cyberslots.* 既有 API
@@ -1546,6 +1682,15 @@ export class WebBrowserService {
     });
     try { popup.setIcon(appIconPath()); } catch { /* noop */ }
     applyWindowTheme(popup, { mode }, POPUP_TABSTRIP_H);
+    // 标题钉住：popup.html 自带静态 <title>CyberSlots Browser</title>，chrome 页一提交
+    // 就会经 page-title-updated 把窗口标题（任务栏 / Alt+Tab / 窗口列表）覆盖成那句
+    // 通用串 —— 两个弹出窗在任务栏完全同名，分不清哪个是哪个对话。
+    // 这里拦下事件并恒定回写 popupTitle（对话标题在首位），让 OS 层与页签条最左的
+    // 会话胶囊同源；此后活动页面换标题由 pushState → syncPopupTitle 继续跟随。
+    popup.webContents.on('page-title-updated', (e) => {
+      e.preventDefault();
+      this.syncPopupTitle(g);
+    });
     this.win.contentView.removeChildView(view);
     // P19/P20 实证：view 挂进「自身页面未提交」的 popup，chrome 页提交重建合成器表面时
     // 有概率连带 view 不再出新帧（弹窗全黑）。故先摘出待命，等 chrome 页 did-finish-load
@@ -1554,8 +1699,6 @@ export class WebBrowserService {
     g.popped = true;
     g.popup = popup;
     g.visible = false;
-    const sessionTitle = title?.trim() || '';
-    g.sessionTitle = sessionTitle;
     const query: Record<string, string> = {
       sessionId: g.sessionId,
       lang,

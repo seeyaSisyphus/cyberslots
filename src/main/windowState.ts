@@ -63,7 +63,14 @@ export function applyZoom(win: BrowserWindow, settings: SettingsStore): void {
   }
 }
 
-/** 全局设置缩放并广播到所有窗口。 */
+/**
+ * 全局设置缩放并广播到所有窗口。
+ *
+ * 落地后统一调用 `zoomAppliedHook`：内置浏览器需要它把弹出窗 chrome 让位、dock 内嵌
+ * view 按新 zoom 重算（zoom 变化**不发任何事件**，只能由写入方主动通知）。
+ * 走模块级 holder 而非调用方传参 —— 缩放的写入路径不止一条（设置页 IPC、
+ * settings.set 补丁、Ctrl +/-/0 快捷键），散着接必然漏一条。
+ */
 export function setZoomFactor(factor: number, settings: SettingsStore): number {
   const next = clampZoom(factor);
   settings.set({ zoomFactor: next === 1 ? undefined : next });
@@ -75,7 +82,24 @@ export function setZoomFactor(factor: number, settings: SettingsStore): number {
       log.warn('window', 'broadcast zoom failed', undefined, err);
     }
   }
+  try { zoomAppliedHook?.(); } catch (err) {
+    log.warn('window', 'zoom applied hook failed', undefined, err);
+  }
   return next;
+}
+
+/**
+ * 缩放变更的落地回调（由 index.ts 注入 WebBrowserService 的重算入口）。
+ *
+ * 用模块级 holder 而非给每个调用点传参：`attachZoomShortcuts` 的快捷键处理器在建窗时
+ * 闭包捕获，拿不到之后才创建的 WebBrowserService —— 而快捷键恰是用户最常用的缩放
+ * 路径，漏掉它就等于「用快捷键改缩放时网页仍被压住」。
+ */
+let zoomAppliedHook: (() => void) | null = null;
+
+/** 注册缩放落地回调（幂等覆盖；传 null 注销）。 */
+export function setZoomAppliedHook(hook: (() => void) | null): void {
+  zoomAppliedHook = hook;
 }
 
 export function attachZoomShortcuts(win: BrowserWindow, settings: SettingsStore): void {

@@ -10,6 +10,7 @@
 import { describe, expect, it } from 'vitest';
 
 import {
+  cssPxToDip, cssPxToDipLength,
   ensureTopStripVisible, fitIntoWorkArea, hostWorkArea,
   topStripGrabbable, TOP_STRIP_GRAB_MIN_WIDTH,
   type PlacementConstraints, type Rect, type WorkAreaDisplay,
@@ -137,5 +138,49 @@ describe('ensureTopStripVisible — 只修真失联的窗口', () => {
   it('幂等：修过一次的结果再修不变', () => {
     const once = ensureTopStripVisible({ x: -30, y: -400, width: 1120, height: 800 }, displays, POPUP);
     expect(ensureTopStripVisible(once, displays, POPUP)).toEqual(once);
+  });
+});
+
+/**
+ * CSS px → DIP 换算（渲染层 getBoundingClientRect 的口径 vs Electron 几何 API 的口径）。
+ *
+ * 回归背景（2026-09-29 实测）：dock 内嵌网页的原生 view 由渲染层上报 rect 定位，
+ * 而 `getBoundingClientRect()` 报的是 **CSS px**、`setBounds()` 收的是 **DIP**。
+ * zoom=1 时两者相等，掩盖了错配；zoom=1.5 下同一 400×300 元素 rect 仍报 400×300，
+ * 视觉上却占 600×450 DIP —— 原样传会让 view 偏 50 DIP、窄 200 DIP。
+ */
+describe('cssPxToDip — 界面缩放下的口径换算', () => {
+  const RECT: Rect = { x: 100, y: 80, width: 400, height: 300 };
+
+  it('zoom=1 → 原样（不进缩放分支，行为与修复前一致）', () => {
+    expect(cssPxToDip(RECT, 1)).toEqual(RECT);
+  });
+
+  it('zoom=1.5 → 逐分量 ×1.5（实测错位场景）', () => {
+    expect(cssPxToDip(RECT, 1.5)).toEqual({ x: 150, y: 120, width: 600, height: 450 });
+  });
+
+  it('缩放边界 0.75 / 1.5 都算对（设置页允许的极值）', () => {
+    expect(cssPxToDip(RECT, 0.75)).toEqual({ x: 75, y: 60, width: 300, height: 225 });
+    expect(cssPxToDip(RECT, 1.5)).toEqual({ x: 150, y: 120, width: 600, height: 450 });
+  });
+
+  it('非法 / 退化 zoom 一律按 1 处理（不产生 NaN 或负尺寸）', () => {
+    for (const bad of [0, -1, NaN, Infinity, undefined as unknown as number]) {
+      expect(cssPxToDip(RECT, bad)).toEqual(RECT);
+    }
+  });
+
+  it('单分量换算与整矩形口径一致（同一实现，不出现两套取整）', () => {
+    const r = cssPxToDip(RECT, 1.25);
+    expect(r.x).toBe(cssPxToDipLength(RECT.x, 1.25));
+    expect(r.width).toBe(cssPxToDipLength(RECT.width, 1.25));
+    // 0.5 进位方向一致（Math.round）
+    expect(cssPxToDipLength(1.5, 1)).toBe(2);
+    expect(cssPxToDipLength(2.5, 1)).toBe(3);
+  });
+
+  it('零尺寸保持零（隐藏态归零不被缩放放大成可见）', () => {
+    expect(cssPxToDip({ x: 0, y: 0, width: 0, height: 0 }, 1.5)).toEqual({ x: 0, y: 0, width: 0, height: 0 });
   });
 });
