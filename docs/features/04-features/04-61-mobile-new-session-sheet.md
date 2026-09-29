@@ -127,4 +127,31 @@ client.call<RemoteWorkspaceEntry[]>('workspace.list', {}) // → workspaces
   - `mobile/src/i18n/`（`types.ts` / `zh.ts` / `en.ts`）：新增 `startingSession` 词条及类型定义
   - `mobile/src/pages/HomePage.worktree.test.tsx`：补充吸底状态栏与首位置顶单元测试
 
+## DeepSeek Harness 模式选择器一体化附翼收纳（2026-09-29，契约 265）
+
+用户反馈在手机端打开新建对话抽屉时，选择 DeepSeek Harness 引擎后弹出的模式选择栏（`standard / ptc / minimal / cordis`）与上方的引擎选择器距离较远，视觉上完全看不出从属关系，容易产生困惑。
+
+### 1. 根因分析（功能设计遗漏 / 格式塔主从层级断层）
+- **双重平级底槽争夺视觉重心**：引擎选择器和下方的模式选择器原本各自渲染为独立的 `Segmented size="md"` 大卡片底槽（`rounded-2xl bg-bg-panel` 带外边框），视觉权重完全平级，直觉上呈现为两个互不相关的步骤，破坏了格式塔心理学的归属感知；
+- **语义标记缺失**：模式条原本直接裸放模式单字，无任何「模式 / Mode」或 DSH 引擎标记，选项含义不明确；
+- **孤立悬空与布局膨胀**：DSH 模式选择器原本直接平铺在引擎网格与 Worktree 隔离开关之间，切到 DSH 突然在外部插入大卡片，不仅高度跳变突兀，而且将下方的模式与目标选择卡片推离视线焦点。
+
+### 2. 落地设计与实现细节
+1. **一体化内嵌卡片（消灭 Box-in-Box）**：
+   - 将原先在外部平铺的独立 `Segmented` 块彻底移除，并入 `EnginePicker` 复合组件；
+   - 整个卡片外层统一由 `rounded-2xl bg-bg-panel/75 overflow-hidden` 闭环包裹，严格遵循**契约 53**（一体化内嵌分组卡片，去硬线，去嵌套框）。
+2. **主从降阶与同心几何（契约 43）**：
+   - 上半区引擎网格保持 `rounded-xl` 大按钮与白色滑块（Lv1 主入口，外框 `rounded-2xl p-1` 严格同心）；
+   - 下半区模式选择降阶为 `Segmented size="sm"` 紧凑小胶囊（Lv2 次级附翼，外框 `rounded-xl p-0.5`，内层滑块与按钮严格锁定 `rounded-[10px]`），主从层级分明；
+   - 左侧配备金色 `<EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />` 图标与 `t('agentPreset')`（“模式”/“Mode”），彻底根除语义缺失。
+3. **微细线分割与物理平滑折叠（CollapsibleGroup）**：
+   - 附翼顶部使用 `1px solid color-mix(in srgb, var(--line) 40%, transparent)` 半透明微细线自然划分；
+   - 展开与折叠统一接入 `CollapsibleGroup`（240ms `grid-template-rows: 0fr ↔ 1fr` 贝塞尔过渡）；
+   - 引入 `lastPresetsRef` 锁存机制，在切离 DSH 瞬间锁定非空清单，确保 240ms 折叠离场期平滑收拢不闪白。
+
+### 3. 验证
+- **单元测试**：新增 `mobile/src/pages/HomePage.dshMode.test.tsx` 4 项测试全部通过（覆盖非 DSH 不展示附翼、选 DSH 同卡展开、切换具体模式创建携带 `agentPreset`、切其他引擎平滑折叠且创建不带模式）；并通过修改断言完成契约 203 假绿自检；
+- **全量测试**：`mobile/src/pages/HomePage*.test.tsx` 全量 11 个测试文件、67 个测试全部绿灯通过；
+- **类型检查**：`npm run typecheck:mobile` 零错误通过。
+
 > [← 返回总览](../index.md)

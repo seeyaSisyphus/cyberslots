@@ -651,7 +651,11 @@ function PositionGroupHeader({
             {isWorkspace ? (
               <Ic name="layers" size={14} />
             ) : group.kind === 'project' ? (
-              <Ic name="folder" size={14} />
+              collapsed ? (
+                <Ic name="folder" size={14} />
+              ) : (
+                <Ic name="folderOpen" size={14} />
+              )
             ) : (
               <MessageSquare size={14} />
             )}
@@ -1696,11 +1700,9 @@ export default function HomePage(): JSX.Element {
               onClick={() => wsMenu && openWsRename(wsMenu)}
               aria-label={t('rename')}
               title={t('rename')}
-              className="flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-normal transition hover:bg-bg-hover active:scale-95"
-              style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-90"
             >
-              <Pencil size={11} className="text-ink-faint" />
-              <span>{t('rename')}</span>
+              <Pencil size={13} />
             </button>
           </div>
           <button
