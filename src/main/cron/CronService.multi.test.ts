@@ -24,7 +24,6 @@ vi.mock('../config/engineConfigs', () => ({
 }));
 
 import { CronService } from './CronService';
-import { CRON_HANDOVER_MAX_RECENT } from './cronHandover';
 import { readEngineConfigs } from '../config/engineConfigs';
 import { notifyWithSession } from '../notify';
 
@@ -277,12 +276,12 @@ describe('CronService 多目标批量任务', () => {
     expect(sessions.setModel).toHaveBeenCalledWith('s2', 'kimi-k2');
   });
 
-  it('save 归一化 handover：桌面直通路径的脏值在落库前被夹住', () => {
+  it('save 归一化 handover：已删除的 {recent:N} 落库前归一为 auto', () => {
     const { svc } = makeService();
-    // 桌面 IPC 无白名单：无上限的 recent 必须在 upsert 归一化处被夹住，
-    // 否则会落库并流转到手机端（与 RPC 信任边界形成不对称）。
-    svc.save(task({ switchEngine: 'kimi', handover: { recent: 1e9 } }));
-    expect(svc.list()[0]!.handover).toEqual({ recent: CRON_HANDOVER_MAX_RECENT });
+    // 2026-09-27：{recent:N} 档已删除（整轮丢弃正文，与「最大可能保留信息」口径冲突）
+    // → 旧任务文件里的该形状必须在 upsert 归一化处被归一为 auto，绝不落库为脏值。
+    svc.save(task({ switchEngine: 'kimi', handover: { recent: 1e9 } as never }));
+    expect(svc.list()[0]!.handover).toBeUndefined();
     // 非法字面量 → 缺省 auto（undefined），任务本身不丢。
     svc.save(task({ switchEngine: 'kimi', handover: 'bogus' as never }));
     expect(svc.list()[0]!.handover).toBeUndefined();
@@ -323,11 +322,14 @@ describe('CronService 多目标批量任务', () => {
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     // 全量档不传 handover（缺省即全量）：入参形状与改造前一致。
     expect(handoverArgOf()).not.toHaveProperty('handover');
-    expect(sessions.planEngineSwitch).toHaveBeenCalledWith('s1', 'kimi', { modelId: undefined, effort: undefined });
+    // 第 4 参 needProseFit=false：cron 侧不消费「正文全留」档的取舍测算（台账读的是
+    // handoverReceipt），降级档的取舍由 fork 内部按同一预算自算 —— 传 true 等于每个
+    // item 白付一次整份序列化。
+    expect(sessions.planEngineSwitch).toHaveBeenCalledWith('s1', 'kimi', { modelId: undefined, effort: undefined }, false);
     expect(itemOf().handover).toEqual({ mode: 'full', turns: 4, droppedTurns: 0, estTokens: 120, window: 200_000 });
   });
 
-  it('switchEngine auto 档：全量 over → 降级「最近 6 轮」，条目如实记账（含丢轮数）', async () => {
+  it('switchEngine auto 档：全量 over → 降级「正文全留」，条目如实记账（正文一轮不丢）', async () => {
     const { svc, handoverArgOf, itemOf } = handoverService({
       tier: 'over',
       seedChars: 900_000,
@@ -340,9 +342,12 @@ describe('CronService 多目标批量任务', () => {
     svc.save(task({ switchEngine: 'kimi' }));
     svc.runNow('t1');
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
-    // auto 的运行时不决策：降级到配置时已声明的缺省有损档。
-    expect(handoverArgOf()).toMatchObject({ handover: { mode: 'recent', turns: 6 } });
-    expect(itemOf().handover).toEqual({ mode: 'recent', turns: 6, droppedTurns: 3, estTokens: 120, window: 200_000 });
+    // auto 的运行时不决策：降级到配置时已声明的缺省有损档（2026-09-27 起 = 正文全留，
+    // 不再是整轮丢正文的「只带最近 N 轮」）。
+    expect(handoverArgOf()).toMatchObject({ handover: { mode: 'keep-prose' } });
+    // 该档不按轮数裁剪 → droppedTurns=0（丢的是工具输出原文，非本用例的桩回执可表；
+    // 真账由 SessionManager 的 handoverReceipt 提供，见 engineSwitch 套件）。
+    expect(itemOf().handover).toEqual({ mode: 'keep-prose', turns: 9, droppedTurns: 0, estTokens: 120, window: 200_000 });
   });
 
   it('switchEngine full-or-fail 档：全量 over → item 记 error 且不降级重试', async () => {
@@ -391,7 +396,7 @@ describe('CronService 多目标批量任务', () => {
     expect(item.handover).toBeUndefined();
   });
 
-  it('switchEngine { recent: N } 档：始终按 N 走（即使全量装得下），N 透传并记账', async () => {
+  it('switchEngine 历史 { recent: N } 旧档 → 归一化为 auto（装得下即全量，不写 handover）', async () => {
     const { svc, handoverArgOf, itemOf } = handoverService({
       tier: 'ok',
       seedChars: 100,
@@ -400,11 +405,13 @@ describe('CronService 多目标批量任务', () => {
       turns: 9,
       targetModelId: 'kimi-k2',
     });
-    svc.save(task({ switchEngine: 'kimi', handover: { recent: 3 } }));
+    // 磁盘上的旧任务可能仍写着 `{recent:N}`（该档 2026-09-27 下线）：必须按 auto 处理 ——
+    // 全量装得下就全量交接，而不是继续按 N 砍正文（信息量只多不少）。
+    svc.save(task({ switchEngine: 'kimi', handover: { recent: 6 } as never }));
     svc.runNow('t1');
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
-    expect(handoverArgOf()).toMatchObject({ handover: { mode: 'recent', turns: 3 } });
-    expect(itemOf().handover).toEqual({ mode: 'recent', turns: 3, droppedTurns: 6, estTokens: 120, window: 200_000 });
+    expect(handoverArgOf()).not.toHaveProperty('handover');
+    expect(itemOf().handover).toEqual({ mode: 'full', turns: 9, droppedTurns: 0, estTokens: 120, window: 200_000 });
   });
 
   it('switchEngine 预检缺席（窗口未知）→ 按全量档走，不误判 over，且不留半真交接账', async () => {
@@ -435,20 +442,23 @@ describe('CronService 多目标批量任务', () => {
   });
 
   it('★ 优先用主进程交接回执记账：truncated 如实落账（plan 推算不出这一项）', async () => {
-    // 配置 recent:3、历史 9 轮：回执说实带 3 轮 / 整轮省略 4 轮 / **轮内另有硬截断**
-    //（plan 推算只会给 droppedTurns = 6，且永远不知道 truncated）。
+    // keep-prose：回执说实带 9 轮 / 整轮省略 4 轮 / **轮内另有硬截断** + 工具输出取舍真账
+    //（plan 推算给不出 truncated，更给不出 kept/droppedToolOutputs）。
     const { svc, sessions, itemOf } = handoverService(
       { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
-      { mode: 'recent', turns: 3, droppedTurns: 4, truncated: true, seedChars: 900, native: false },
+      { mode: 'keep-prose', turns: 9, droppedTurns: 4, truncated: true, seedChars: 900, native: false, keptToolOutputs: 12, droppedToolOutputs: 30, keptSubagentOutputs: 2 },
     );
-    svc.save(task({ switchEngine: 'kimi', handover: { recent: 3 } }));
+    svc.save(task({ switchEngine: 'kimi' }));
     svc.runNow('t1');
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     expect(sessions.handoverReceipt).toHaveBeenCalledWith('s1-fork');
     expect(itemOf().handover).toEqual({
-      mode: 'recent',
-      turns: 3,
+      mode: 'keep-prose',
+      turns: 9,
       droppedTurns: 4,
+      keptToolOutputs: 12,
+      droppedToolOutputs: 30,
+      keptSubagentOutputs: 2,
       estTokens: 900, // 回执的真实种子长度，不是假分支 contextSeed 的 120
       truncated: true,
       window: 200_000, // 窗口仍取预检值（回执不含窗口）
@@ -511,14 +521,14 @@ describe('CronService 多目标批量任务', () => {
   it('原生档回执缺 nativeStats → 件数按 0 落账（消费端不必再兜 undefined）', async () => {
     const { svc, itemOf } = handoverService(
       { tier: 'ok', seedChars: 100, estTokens: 100, window: 200_000, turns: 9, targetModelId: 'kimi-k2' },
-      { mode: 'recent', turns: 2, droppedTurns: 7, truncated: true, seedChars: 6_000_000, native: true },
+      { mode: 'keep-prose', turns: 9, droppedTurns: 7, truncated: true, seedChars: 6_000_000, native: true },
     );
-    svc.save(task({ switchEngine: 'kimi', handover: { recent: 2 } }));
+    svc.save(task({ switchEngine: 'kimi' }));
     svc.runNow('t1');
     await vi.waitFor(() => expect(svc.listRuns('t1')[0]?.status).toBe('done'));
     expect(itemOf().handover).toEqual({
-      mode: 'recent',
-      turns: 2,
+      mode: 'keep-prose',
+      turns: 9,
       droppedTurns: 7,
       truncated: true,
       native: true,

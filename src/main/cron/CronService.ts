@@ -17,7 +17,7 @@ import { basename, extname, join, resolve, sep } from 'node:path';
 
 import type { CronRun, CronRunItem, CronTask, EngineId, EngineSwitchHandover, NotificationKind } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
-import { SEED_AUTO_RECENT_TURNS, estimateSeedTokens } from '../engine/historySeed';
+import { estimateSeedTokens } from '../engine/historySeed';
 import type { CronRailSkipReason } from '@shared/ipc';
 import type { SessionManager } from '../engine/SessionManager';
 import type { SettingsStore } from '../config/settings';
@@ -212,7 +212,19 @@ export class CronService {
       // 交接口径归一化走唯一真源（rpcHandler 信任边界共用同一份）：桌面 IPC
       // 是直通路径、没有白名单，脏值（如手改 json 的 recent:1e9）必须在这里
       // 夹住，否则会落库再流转到手机端。
-      handover: normalizeCronHandover(task.handover),
+      // `{recent:N}` 是已删除的历史档 → 归一为 auto；**留痕**（否则「任务行为悄悄
+      // 变了」无从归因，见 §7 主要-4）。
+      ...(() => {
+        const n = normalizeCronHandover(task.handover);
+        if (n.legacyRecent) {
+          log.info('cron', 'legacy {recent:N} handover normalized to auto (that mode was removed 2026-09-27)', {
+            taskId: task.id,
+            name: task.name,
+            legacy: JSON.stringify(task.handover),
+          });
+        }
+        return { handover: n.value };
+      })(),
     };
     // 多目标绑定归一：合并去重后按规范布局回写（sessionId 首位）。绑定总数
     // 不设限（串行/并行均不限）——机器负载由并行派发并发窗口保护。
@@ -934,9 +946,11 @@ export class CronService {
    *  绑定里的旧 id 原子替换为新 id（persist，自动迁移不走 rail 表态）。
    *
    *  上下文交接口径由 task.handover（**配置时**由用户选定）决定，运行时不
-   *  再替用户决策：auto = 全量装得下就全量、装不下才降级「最近 N 轮」并在
-   *  item.handover 留账披露；full-or-fail = 装不下即判本次失败（完整性优先）；
-   *  { recent: N } = 始终只带最近 N 轮。 */
+   *  再替用户决策：auto = 全量装得下就全量、装不下才降级「正文全留」（keep-prose：
+   *  正文与子代理结论全保、只裁早期工具输出的原文）并在 item.handover 留账披露；
+   *  full-or-fail = 装不下即判本次失败（完整性优先）。
+   *  历史 `{recent:N}` 档已于 2026-09-27 下线，读盘时归一化为 auto（见
+   *  normalizeCronHandover 与构造器里的 legacy 留痕）。 */
   private async switchTargetEngine(
     task: CronTask,
     runRec: CronRun,
@@ -967,13 +981,15 @@ export class CronService {
     // 测量失败（未知窗口等）不拦切换 —— plan 缺席时按全量档走，
     // 「装不下就拒绝」的兜底判定仍在 SessionManager 里（单一真源）。
     const plan = await this.sessions
-      .planEngineSwitch(item.sessionId, target, { modelId: task.modelId || undefined, effort: task.effort || undefined })
+      // needProseFit=false：cron 的自动交接只用到 tier/window/turns/estTokens —— keep-prose
+      // 档的**取舍测算由 fork 内部自己算**（`handoverSeedBudget(plan.window)` 同源），cron
+      // 侧不消费 `keepProseFit`（台账读的是 `handoverReceipt`）→ 不必付这份钱（大历史可达
+      // 数百毫秒且阻塞主进程，批量任务会逐 item 累积）。
+      .planEngineSwitch(item.sessionId, target, { modelId: task.modelId || undefined, effort: task.effort || undefined }, false)
       .catch(() => undefined);
     const cfg = task.handover;
     let handover: EngineSwitchHandover | undefined;
-    if (cfg && typeof cfg === 'object') {
-      handover = { mode: 'recent', turns: Math.max(1, Math.floor(cfg.recent) || 1) };
-    } else if (plan?.tier === 'over') {
+    if (plan?.tier === 'over') {
       if (cfg === 'full-or-fail') {
         // 完整性优先：不降级重试、不静默裁剪，直接判本次 item 失败（原因含数字）。
         // over 有两支来源（窗口已知超可用窗口 / 窗口未知但超绝对可投递上限），
@@ -991,8 +1007,11 @@ export class CronService {
         });
         return false;
       }
-      // auto（缺省）：降级「最近 N 轮」—— 有损，但在配置时已声明，运行时不决策。
-      handover = { mode: 'recent', turns: SEED_AUTO_RECENT_TURNS };
+      // auto（缺省）：降级「正文全留」（keep-prose）—— 正文与子代理结论全留，只裁早期
+      // 工具输出的原文（预算按目标窗口；窗口未知落 40k 地板并如实披露）。
+      // 2026-09-27 用户口径：各位置一律「能无损则无损，不够则最大可能保留信息」，
+      // 原先的「只带最近 N 轮」（整轮丢弃正文）已删除。
+      handover = { mode: 'keep-prose' };
     }
     try {
       const created = await this.sessions.forkToEngine(item.sessionId, target, {
@@ -1013,7 +1032,8 @@ export class CronService {
       // 空白会话原地换引擎都没有「交接了几轮」可言，硬记会写出「全量交接 0 轮
       // ≈X tokens」这种半真账。
       const fullTurns = plan?.turns ?? 0;
-      const keptTurns = handover?.mode === 'recent' ? Math.min(fullTurns, handover.turns) : fullTurns;
+      // keep-prose 档正文全留 → 实带轮数就是全量轮数（该档不按轮数裁剪）。
+      const keptTurns = fullTurns;
       if (created.id !== item.sessionId && receipt) {
         // 原生档（codec 写引擎原生会话文件）：receipt.seedChars 是**落盘 JSONL 的
         // 字符数，含 base64 图片**（一张 4MB 截图 ≈ 5.6M 字符），按 1 token/字符
@@ -1041,6 +1061,15 @@ export class CronService {
                 droppedTurns: receipt.droppedTurns,
                 estTokens: estimateSeedTokens(receipt.seedChars),
                 truncated: receipt.truncated,
+                // keep-prose 的取舍真账（2026-09-27）：该档 droppedTurns 正常为 0，不落这三个
+                // 数则「裁掉了多少工具输出」在台账上不可见（cron 无人值守，台账是唯一披露面）。
+                ...(receipt.keptToolOutputs !== undefined
+                  ? {
+                      keptToolOutputs: receipt.keptToolOutputs,
+                      droppedToolOutputs: receipt.droppedToolOutputs ?? 0,
+                      keptSubagentOutputs: receipt.keptSubagentOutputs ?? 0,
+                    }
+                  : {}),
                 ...(plan?.window !== undefined ? { window: plan.window } : {}),
               },
         });
@@ -1456,7 +1485,23 @@ export class CronService {
   private load(): void {
     try {
       if (!existsSync(this.file)) return;
-      this.tasks = JSON.parse(readFileSync(this.file, 'utf8')) as CronTask[];
+      const parsed = JSON.parse(readFileSync(this.file, 'utf8')) as CronTask[];
+      // 交接口径**读时归一**（与 save 的落库归一同一真源 `normalizeCronHandover`）：
+      // 旧任务文件里的 `{recent:N}` 是已删除的档位，一律按 auto 处理。**读时也要留痕** ——
+      // 那批「磁盘上有旧值、但用户此后再没编辑过」的任务，恰恰是「行为悄悄变了却无从
+      // 归因」的那批，而 save 路径的留痕永远覆盖不到它们（见方案 §7 主要-4）。
+      this.tasks = parsed.map((t) => {
+        const n = normalizeCronHandover(t.handover);
+        if (n.legacyRecent) {
+          log.info('cron', 'legacy {recent:N} handover normalized to auto (that mode was removed 2026-09-27)', {
+            taskId: t.id,
+            name: t.name,
+            legacy: JSON.stringify(t.handover),
+            phase: 'load',
+          });
+        }
+        return { ...t, handover: n.value };
+      });
     } catch (err) {
       log.error('cron', 'load failed', { file: this.file }, err);
     }
