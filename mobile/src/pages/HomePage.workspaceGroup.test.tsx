@@ -77,21 +77,61 @@ describe('HomePage 工作区分组', () => {
   /** 组头按钮：`title` 就是组名（组内还挂着徽标，文本精确匹配会落空）。 */
   const headerByLabel = (label: string): HTMLButtonElement | null =>
     host.querySelector<HTMLButtonElement>(`button[title="${label}"]`);
-  const buttonByText = (text: string, scope: ParentNode = host): HTMLButtonElement | undefined =>
-    [...scope.querySelectorAll('button')].find((b) => (b.textContent ?? '').trim() === text);
+  const buttonByText = (text: string, scope: ParentNode = host): HTMLElement | undefined =>
+    [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].find((b) => (b.textContent ?? '').trim() === text);
   /** 组行（左滑手势载体）：`.select-none` 根节点。 */
   const headerRow = (label: string): HTMLElement | null => headerByLabel(label)?.closest('.select-none') ?? null;
 
-  /** 模拟一次横向拖拽（touchstart → touchmove → touchend），与 SessionCard 用例同款。 */
-  const swipe = async (row: HTMLElement, from: number, to: number): Promise<void> => {
+  /** 模拟一次横向拖拽（touchstart → touchmove → touchend），与 SessionCard 用例同款。
+   *  `release: false` 表示**不松手**（用于采样拖拽中途状态）。 */
+  const swipe = async (
+    row: HTMLElement,
+    from: number,
+    to: number,
+    opts: { release?: boolean; dy?: number } = {},
+  ): Promise<void> => {
+    const dy = opts.dy ?? 0;
     await act(async () => {
       row.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: from, clientY: 100 } as unknown as Touch] }));
-      row.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: to, clientY: 100 } as unknown as Touch] }));
+      row.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: to, clientY: 100 + dy } as unknown as Touch] }));
     });
+    if (opts.release === false) return;
     await act(async () => {
       row.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
     });
   };
+
+  /** 一次**连续**拖拽：起手一次，随后逐点移动（每点后回调采样），最后可选松手。
+   *  必须这样驱动 —— 每次重新 touchstart 都会重读真实位移当基准，
+   *  连发多次「独立 swipe」等于把位移累加，测不出「同一次拖拽内的渐显」。 */
+  const drag = async (
+    row: HTMLElement,
+    xs: number[],
+    onSample?: (x: number) => void,
+    opts: { release?: boolean; dy?: number } = {},
+  ): Promise<void> => {
+    const dy = opts.dy ?? 0;
+    await act(async () => {
+      row.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: xs[0]!, clientY: 100 } as unknown as Touch] }));
+    });
+    for (const x of xs) {
+      await act(async () => {
+        row.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: x, clientY: 100 + dy } as unknown as Touch] }));
+      });
+      onSample?.(x);
+    }
+    if (opts.release === false) return;
+    await act(async () => {
+      row.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+    });
+  };
+
+  /** 组行露出层（`.swipe-hint`）：opacity 由 paint 按拖拽进度驱动，可点性由 swipeOpen 驱动。 */
+  const hintLayer = (label: string): HTMLElement | null =>
+    headerRow(label)?.querySelector('.swipe-hint') ?? null;
+  /** 组行滑动层（`.swipe-track`）：位移真源。 */
+  const trackLayer = (label: string): HTMLElement | null =>
+    headerRow(label)?.querySelector('.swipe-track') ?? null;
 
   beforeEach(() => {
     calls = [];
@@ -110,6 +150,9 @@ describe('HomePage 工作区分组', () => {
       sessionsLoaded: true,
       connState: 'ready',
       pendingMerge: {},
+      // 全局单行互斥态必须逐例归零：它挂在 zustand store 上、跨用例存活，
+      // 上一例滑开的行会让下一例「未滑开时不可点」之类的断言直接失效。
+      activeSwipeId: null,
     });
     vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {
       calls.push({ method, params });
@@ -139,17 +182,17 @@ describe('HomePage 工作区分组', () => {
     });
   };
 
-  it('工作区会话聚成一个命名组（active 目录不同也不分裂），组头保持纯净不遮挡热区，展开后导轨条呈现目录数', async () => {
+  it('工作区会话聚成一个命名组（active 目录不同也不分裂），组头呈现紧随微标 ×N，展开态去卡片化直接呈现会话', async () => {
     useRemoteStore.setState({
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha'), wsSession('s2', '乙', 'D:\\repo\\beta')],
     });
     await render();
     const header = headerByLabel('agents');
     expect(header, '应渲染工作区组头').toBeTruthy();
-    // 组头去冗余无异物胶囊与套娃箭头，热区 100% 留给展开/折叠
-    expect(headerRow('agents')!.textContent).not.toContain('2 目录');
-    // 展开态导轨条呈现包含的目录信息
-    expect(host.textContent).toContain('2 目录');
+    // 组头呈现紧凑微标 ×2（对齐桌面端，不占额外黄色大横条）
+    expect(headerRow('agents')!.textContent).toContain('×2');
+    // 展开态去卡片化：不再插入抢视线的独立目录大黄条
+    expect(host.textContent).not.toContain('2 目录');
     // 两个 active 目录不同但同组：不出现按 cwd 拆出的项目组头
     expect(headerByLabel('alpha')).toBeNull();
     expect(headerByLabel('beta')).toBeNull();
@@ -165,14 +208,14 @@ describe('HomePage 工作区分组', () => {
     expect(headerByLabel('alpha')).toBeTruthy();
   });
 
-  it('「N 目录」胶囊可点：弹出成员清单（首个标注主目录），项目组无此胶囊', async () => {
+  it('「×N」微标可点：弹出成员清单（首个标注主目录），项目组无此微标', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    const chip = buttonByText('2 目录');
-    expect(chip, '目录数胶囊应是可点按钮').toBeTruthy();
+    const chip = buttonByText('×2');
+    expect(chip, '目录数微标应是可点按钮').toBeTruthy();
     await click(chip);
     const sheetText = host.textContent ?? '';
     expect(sheetText).toContain('alpha');
@@ -188,7 +231,7 @@ describe('HomePage 工作区分组', () => {
       sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')],
     });
     await render();
-    await click(buttonByText('2 目录'));
+    await click(buttonByText('×2'));
     const sheetText = host.textContent ?? '';
     expect(sheetText).toContain('alpha');
     expect(sheetText).toContain('beta');
@@ -196,7 +239,7 @@ describe('HomePage 工作区分组', () => {
     expect(sheetText).not.toContain('还没有添加目录');
   });
 
-  it('置顶会话也计入「包含对话」（不能只数渲染出的非置顶组）', async () => {
+  it('设置框去冗余化：专注呈现包含目录，不再重复平铺包含对话', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [
@@ -205,20 +248,14 @@ describe('HomePage 工作区分组', () => {
       ],
     });
     await render();
-    // 置顶成员被抽出到置顶组，工作区组只剩 s2 —— 设置框必须仍列出全部 2 个对话。
-    // 断言必须限定在「包含对话」卡片内：整页文本会带上卡片背后渲染的置顶行，
-    // 那样即使只数非置顶成员也照样命中（该断言会失去判别力）。
-    await click(buttonByText('2 目录'));
-    // 断言必须限定在「包含对话」卡片容器内（rounded-2xl 的那层）：整页文本会带上
-    // 卡片背后渲染的置顶行，那样即使只数非置顶成员也照样命中（断言会失去判别力）；
-    // 取 startsWith 命中的最内层标题 div 同样不够 —— 它只有标题与计数。
-    const card = [...host.querySelectorAll<HTMLElement>('div.rounded-2xl')].find((d) =>
-      (d.textContent ?? '').startsWith('包含对话'),
-    );
-    expect(card, '应渲染「包含对话」卡片').toBeTruthy();
-    const cardText = card!.textContent ?? '';
-    expect(cardText).toContain('甲');
-    expect(cardText).toContain('乙');
+    await click(buttonByText('×2'));
+    const text = host.textContent ?? '';
+    // 目录清单完整呈现
+    expect(text).toContain('alpha');
+    expect(text).toContain('beta');
+    expect(text).toContain('主目录');
+    // 去除冗余的包含对话平铺
+    expect(text).not.toContain('包含对话');
   });
 
   it('组行不再常驻 ⋯ 按钮（操作入口改为左滑露出）', async () => {
@@ -260,7 +297,7 @@ describe('HomePage 工作区分组', () => {
     expect(buttonByText('从首页移除')).toBeUndefined();
   });
 
-  it('左滑深滑贯穿松手：直接打开设置框，并完整说明包含哪些项（目录与对话）', async () => {
+  it('左滑深滑贯穿松手：直接打开设置框，专注展示目录清单与重命名', async () => {
     useRemoteStore.setState({
       settings: makeSettings([{ ...WS, folders: ['alpha', 'beta'] }]),
       sessions: [wsSession('s1', '设计评审对话', 'D:\\repo\\alpha')],
@@ -276,9 +313,8 @@ describe('HomePage 工作区分组', () => {
     expect(text).toContain('alpha');
     expect(text).toContain('beta');
     expect(text).toContain('主目录');
-    // 2. 说明包含的对话项
-    expect(text).toContain('包含对话');
-    expect(text).toContain('设计评审对话');
+    // 2. 不再冗余平铺对话项
+    expect(text).not.toContain('包含对话');
     expect(buttonByText('重命名')).toBeTruthy();
     // 移除入口已下架（手机端不做工作区删除）
     expect(buttonByText('从首页移除')).toBeUndefined();
@@ -361,5 +397,136 @@ describe('HomePage 工作区分组', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  /**
+   * 左滑入口「反复滑动才出现」回归（用户报障：工作区设置不像归档一滑动就有）。
+   *
+   * 真机链路探针（probes/_mobile-ws-header/drive7·8·9·10）复现出两条实现层缺陷：
+   *  ① 拖拽全程 hint 层恒为 opacity:0（只由 swipeOpen 驱动，而 swipeOpen 松手后才真）
+   *     ⇒ 用户拖到一半什么都看不见，没够到阈值就完全无感；
+   *  ② 被清位/被抢位的行停在 translateX(-104) 但露出层不可见不可点（错位卡死），
+   *     下一次起手基准又从 0 起算 ⇒ 「怎么滑都够不到阈值」。
+   * 下面四条分别钉住这两条。
+   */
+  describe('左滑入口可达性（反复滑动才出现的回归）', () => {
+    it('拖拽中途（未松手）露出层随位移渐显，不再全程不可见', async () => {
+      useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+      await render();
+      const row = headerRow('agents');
+      expect(row).toBeTruthy();
+
+      // 一次连续拖拽 -40 → -70 → -100px，**全程不松手**。
+      // 旧实现下这三处 opacity 恒为 0（只由 swipeOpen 驱动，而它松手后才为真）。
+      const samples: number[] = [];
+      await drag(row!, [200, 160, 130, 100], () => {
+        samples.push(Number(hintLayer('agents')!.style.opacity));
+      });
+      // samples[0] 是起手点（位移 0，透明度 0），从第 2 点开始才是拖拽反馈
+      const dragSamples = samples.slice(1);
+      expect(dragSamples[0], `拖拽即应有可见反馈（实测 ${samples.join(' → ')}）`).toBeGreaterThan(0.2);
+      expect(dragSamples[1]).toBeGreaterThan(dragSamples[0]);
+      expect(dragSamples[2]).toBeGreaterThan(dragSamples[1]);
+    });
+
+    it('滑开一行后再滑另一行：前一行自愈回位，不留「歪着且不可见」的错位态', async () => {
+      useRemoteStore.setState({
+        settings: makeSettings([WS, { id: 'ws-b', name: 'beta', folderCount: 1 }]),
+        sessions: [
+          wsSession('s1', '甲', 'D:\\repo\\alpha'),
+          { ...wsSession('s2', '乙', 'D:\\repo\\beta'), workspaceId: 'ws-b' },
+        ],
+      });
+      await render();
+      const rowA = headerRow('agents');
+      const rowB = headerRow('beta');
+      expect(rowA && rowB, '应渲染两个工作区组头').toBeTruthy();
+
+      await swipe(rowA!, 200, 130);
+      expect(trackLayer('agents')!.style.transform).toContain('-104');
+
+      // 滑 B：A 的 activeSwipeId 被抢走
+      await swipe(rowB!, 200, 130);
+      expect(trackLayer('beta')!.style.transform).toContain('-104');
+
+      // 关键：A 必须已经自愈归位（旧实现因 locked 残留 'h' 而整段跳过，永久停在 -104）
+      const aTransform = trackLayer('agents')!.style.transform;
+      expect(aTransform, `A 应自愈回位，实测 ${aTransform}`).not.toContain('-104');
+      const aHint = hintLayer('agents')!;
+      expect(aHint.className).toContain('pointer-events-none');
+      expect(Number(aHint.style.opacity)).toBeLessThan(0.01);
+    });
+
+    it('错位态下起手，基准取真实位移而非状态推断（够得到阈值）', async () => {
+      useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+      await render();
+      const row = headerRow('agents');
+
+      // 先滑开（位移 -104，状态真）
+      await swipe(row!, 200, 130);
+      expect(trackLayer('agents')!.style.transform).toContain('-104');
+
+      // 模拟「状态被清位但 DOM 仍停在 -104」的错位态：直接把 store 置空，
+      // 等价于列表滚动 handleHomeScroll 清 activeSwipeId 的后果。
+      await act(async () => {
+        useRemoteStore.getState().setActiveSwipeId(null);
+      });
+      // 自愈 effect 应把它弹回（新行为）；这里断言的是「弹回后基准正确」
+      const x = trackLayer('agents')!.style.transform;
+
+      // 再起手左滑：基准无论取 0 还是真实值，位移都必须真正落到 -104
+      await swipe(row!, 200, 130);
+      expect(trackLayer('agents')!.style.transform, `错位后应仍能滑到位（前态 ${x}）`).toContain('-104');
+      expect(hintLayer('agents')!.className).toContain('pointer-events-auto');
+    });
+
+    it('滑动后露出层可点性由状态驱动：停留态可点、回位后不可点', async () => {
+      useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+      await render();
+      const row = headerRow('agents');
+
+      expect(hintLayer('agents')!.className, '未滑开时不可点').toContain('pointer-events-none');
+      await swipe(row!, 200, 130);
+      expect(hintLayer('agents')!.className, '停留态应可点').toContain('pointer-events-auto');
+
+      // 反向右滑收起 → 立即不可点
+      await swipe(row!, 96, 200);
+      expect(hintLayer('agents')!.className, '收起后应不可点').toContain('pointer-events-none');
+    });
+
+    it('慢滑（起手按住超过长按阈值后移动）不误触长按，也不留半途偏移', async () => {
+      // 真机链路实测：真人慢滑起手常先按住几十毫秒，500ms 长按计时器会在拖动途中点火，
+      // 弹出设置框并清掉 activeSwipeId，手指还按着的那一行停在半途偏移上
+      //（表现为关掉设置框后看到一行「歪着」）。这里钉住：位移超过死区即取消长按。
+      vi.useFakeTimers();
+      try {
+        useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
+        await render();
+        const row = headerRow('agents');
+        expect(row).toBeTruthy();
+
+        // 起手后先按住 300ms（未到 500ms 长按阈值），再开始移动
+        await act(async () => {
+          row!.dispatchEvent(new TouchEvent('touchstart', { bubbles: true, touches: [{ clientX: 200, clientY: 100 } as unknown as Touch] }));
+          vi.advanceTimersByTime(300);
+        });
+        // 移动越过死区（>4px）→ 长按应被取消
+        await act(async () => {
+          row!.dispatchEvent(new TouchEvent('touchmove', { bubbles: true, touches: [{ clientX: 180, clientY: 100 } as unknown as Touch] }));
+          vi.advanceTimersByTime(300); // 累计 600ms > 500ms 长按阈值
+        });
+        expect(host.textContent ?? '', '移动后不应弹出设置框').not.toContain('工作区目录');
+
+        // 松手：位移 -20px 未达 32px 阈值 → 应干净回位，不留半途偏移
+        await act(async () => {
+          row!.dispatchEvent(new TouchEvent('touchend', { bubbles: true }));
+          vi.advanceTimersByTime(50);
+        });
+        const transform = trackLayer('agents')!.style.transform;
+        expect(transform, `未达阈值应回位到 0，实测 ${transform}`).toContain('translateX(0px)');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 });

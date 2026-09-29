@@ -19,6 +19,7 @@ import { baseName, timeAgo } from '@shared/format';
 import { raceTerminalNeedsAttention } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { SwipeRail } from '../components/SwipeRail';
+import { mobileRaceHintForSession } from '../components/RaceStatusPill';
 import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -282,7 +283,26 @@ function PositionGroupHeader({
   const t = useT();
   const isWorkspace = group.kind === 'workspace';
   const swipable = isWorkspace && !!onOpenSettings;
+  const folderCount =
+    group.folderCount ||
+    (isWorkspace
+      ? new Set(group.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : []))).size
+      : 0);
+  const dispatching = useRemoteStore((s) => s.dispatching);
+  const races = useRemoteStore((s) => s.races);
+
+  // 折叠态且组内存在在跑会话（running / 投递在途 dispatching / 赛马在跑）时激活左侧图标天体星轨
+  const isRunning = useMemo(() => {
+    return group.sessions.some((s) => {
+      if (s.status === 'running' || Boolean(dispatching[s.id])) return true;
+      if (races && mobileRaceHintForSession(races, s.id) === 'running') return true;
+      return false;
+    });
+  }, [group.sessions, dispatching, races]);
+  const orbitActive = collapsed && isRunning;
+
   const trackRef = useRef<HTMLDivElement>(null);
+  const hintRef = useRef<HTMLDivElement>(null);
   const discRef = useRef<HTMLDivElement>(null);
   const labelRef = useRef<HTMLSpanElement>(null);
   const gesture = useRef<{ x0: number; y0: number; locked: 'h' | 'v' | null; baseX: number; x: number; samples: Array<{ x: number; t: number }> }>({
@@ -295,6 +315,9 @@ function PositionGroupHeader({
   });
    const lastSwipeAt = useRef(0);
    const timers = useRef<number[]>([]);
+   /** 手指正按在本行横向拖动中（lock 到 touchend 之间）。互斥 effect 据此区分
+    *  「用户放弃」与「被列表滚动清位」，后者绝不弹回（会把行从手指下抽走）。 */
+   const draggingRef = useRef(false);
    const [deepArmed, setDeepArmed] = useState(false);
   const longPressTimer = useRef<number | null>(null);
   const longPressed = useRef(false);
@@ -314,7 +337,13 @@ function PositionGroupHeader({
      };
    }, []);
 
-  /** 直写 transform（左滑位移为负；拖拽期无 transition，松手时加 settle 类触发过渡）。 */
+  /** 直写 transform（左滑位移为负；拖拽期无 transition，松手时加 settle 类触发过渡）。
+   *
+   *  **hint 层透明度必须在这里按拖拽进度驱动**（与会话卡 `SessionCard.paint` 同款）：
+   *  此前它只由 ref 回调按 `swipeOpen` 置 0/1，而 `swipeOpen` 只在**松手**后才为真
+   *  ⇒ 手指拖动全程 hint 恒为 opacity:0，用户拖到一半「什么都看不见」，
+   *  没够到阈值就完全无感（实测真机链路：拖到 -104px 全程 hint 透明度 = 0.000，
+   *  会话卡同期为 0.25→0.96）。这正是「不像归档一样一滑动就有」的直接观感来源。 */
   const paint = (x: number, fade: number, deep: boolean): void => {
     const track = trackRef.current;
     if (track) {
@@ -323,6 +352,7 @@ function PositionGroupHeader({
     }
     const dist = Math.max(0, -x);
     const p = Math.min(1, dist / WS_REVEAL_W);
+    if (hintRef.current) hintRef.current.style.opacity = (p * 0.96).toFixed(3);
     if (discRef.current) {
       discRef.current.style.opacity = (0.35 + 0.65 * p).toFixed(3);
       discRef.current.style.transform = deep ? 'scale(1.08)' : `scale(${(0.7 + 0.3 * p).toFixed(3)})`;
@@ -331,6 +361,27 @@ function PositionGroupHeader({
       labelRef.current.style.opacity = (p * p).toFixed(3);
       labelRef.current.textContent = deep ? t('wsReleaseToSettings') : t('workspaceSettings');
     }
+  };
+  /** 读出 track 当前**真实**位移：手势基准与自愈弹回都以此为准，绝不信 React 状态。
+   *  `DOMMatrixReadOnly` 缺失的环境（老 WebView / jsdom）退回文本解析 —— 少了这条兜底，
+   *  这些环境里位移恒读成 0，自愈与基准重读会双双静默失效（即回归测试覆盖不到真路径）。 */
+  const readTrackX = (): number => {
+    const track = trackRef.current;
+    if (!track) return 0;
+    const m = getComputedStyle(track).transform;
+    if (!m || m === 'none') return 0;
+    try {
+      return new DOMMatrixReadOnly(m).m41;
+    } catch {
+      /* 落到下方文本解析 */
+    }
+    const mat = /matrix\(([^)]+)\)/.exec(m);
+    if (mat) {
+      const parts = mat[1]!.split(',').map((s) => Number(s.trim()));
+      return parts.length >= 6 && Number.isFinite(parts[4]!) ? parts[4]! : 0;
+    }
+    const tx = /translateX\((-?[\d.]+)px\)/.exec(m);
+    return tx ? Number(tx[1]) : 0;
   };
   const settle = (x: number, deep: boolean): void => {
     const track = trackRef.current;
@@ -345,18 +396,33 @@ function PositionGroupHeader({
     paint(x, 1, deep);
   };
   const closeReveal = (): void => {
+    setDeepArmed(false);
     settle(0, false);
     onSwipeOpenChange?.(false);
   };
 
-  // 互斥：别的行展开时本行弹回（与 SessionCard 同款全局单卡协调）。
+  /**
+   * 互斥 + 自愈：别的行展开时本行弹回（与 SessionCard 同款全局单卡协调）。
+   *
+   * **判据必须以 track 真实位移为准，绝不能用 `gesture.current.locked`**：
+   * `locked` 在 touchend 后不复位（只在下次 touchstart 重置），于是「滑开本行 → 再滑另一行」
+   * 时本行 locked 仍残留 'h'，旧写法 `if (!swipeOpen && locked !== 'h')` 整段跳过
+   * ⇒ 本行永远停在 translateX(-104)，而露出层由 `swipeOpen` 驱动（false）
+   * ⇒ 界面「歪着 104px 却什么都没有、还点不动」，用户只能反复滑（真机链路实测 3/3 确定性复现）。
+   * 同样地，列表一滚动 `handleHomeScroll` 就无条件清 `activeSwipeId`，露出态行随即掉进同一错位态。
+   *
+   * 唯一不能弹回的窗口 = 手指正按在本行横向拖动（`draggingRef`）：此时弹回等于
+   * 把行从手指下抽走、位移与基准错位。其余任何情况都按真实位移自愈归零。
+   */
   useEffect(() => {
-    if (!swipeOpen && gesture.current.locked !== 'h') settle(0, false);
+    if (swipeOpen || draggingRef.current) return;
+    if (Math.abs(readTrackX()) > 1) settle(0, false);
   }, [swipeOpen]);
 
    const onTouchStart = (e: React.TouchEvent): void => {
     clearLongPress();
     longPressed.current = false;
+    draggingRef.current = false;
     const t0 = e.touches[0];
     if (t0 && swipable) {
       longPressTimer.current = window.setTimeout(() => {
@@ -369,15 +435,10 @@ function PositionGroupHeader({
     }
      if (!swipable) return;
      if (!t0) return;
-     let baseX = 0;
-     if (swipeOpen && trackRef.current) {
-       const m = getComputedStyle(trackRef.current).transform;
-       try {
-         baseX = m === 'none' ? -WS_REVEAL_W : new DOMMatrixReadOnly(m).m41;
-       } catch {
-         baseX = -WS_REVEAL_W;
-       }
-     }
+     // 基准恒取 track **真实**位移，而不是「swipeOpen 为真就当 -104」的推断：
+     // 状态与 DOM 一旦错位（见上面互斥 effect 的说明），推断值会让整段位移从错误基准起算，
+     // 表现为「怎么滑都够不到阈值」—— 正是「反复滑动好几次才能出现」的体感来源。
+     const baseX = readTrackX();
      gesture.current = { x0: t0.clientX, y0: t0.clientY, locked: null, baseX, x: baseX, samples: [{ x: baseX, t: performance.now() }] };
    };
    const onTouchMove = (e: React.TouchEvent): void => {
@@ -385,7 +446,12 @@ function PositionGroupHeader({
     if (t0 && gesture.current.x0) {
       const dxRaw = t0.clientX - gesture.current.x0;
       const dyRaw = t0.clientY - gesture.current.y0;
-      if (Math.abs(dxRaw) > 8 || Math.abs(dyRaw) > 8) {
+      // 任何方向越过死区都取消长按：长按语义是「按住不动」，一旦手指动了就不该再点火。
+      // 真人慢滑起手常先按住几十毫秒，旧写法用 8px 固定死区，横向锁定（8px 且压过纵向
+      // 1.5 倍）可能在计时器点火之后才成立 —— 于是长按在拖动途中弹出设置框并清掉
+      // activeSwipeId，手指还按着的那一行停在半途偏移上（实测真机链路 1/6 轮命中，
+      // 表现为「歪着且不可见不可点」的残留态）。锁定横向时再补一次取消，双保险。
+      if (Math.abs(dxRaw) > 4 || Math.abs(dyRaw) > 4) {
         clearLongPress();
       }
     }
@@ -397,13 +463,27 @@ function PositionGroupHeader({
     if (g.locked === null) {
       if (Math.abs(dxRaw) < WS_LOCK_AT && Math.abs(dyRaw) < WS_LOCK_AT) return;
       // 方向锁：横向且明显压过纵向才接管（否则让给列表纵向滚动）。
-      if (Math.abs(dxRaw) >= WS_LOCK_AT && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.5) g.locked = 'h';
-      else {
+      if (Math.abs(dxRaw) >= WS_LOCK_AT && Math.abs(dxRaw) > Math.abs(dyRaw) * 1.5) {
+        g.locked = 'h';
+        clearLongPress();
+        // **基准在此刻重读 DOM**，不沿用 touchstart 时的快照：起手到锁定之间
+        // 若发生滚动清位（列表惯性滑动），互斥 effect 会把本行弹回 0，
+        // 沿用旧快照就会让整段位移从错误基准起算（「怎么滑都够不到阈值」）。
+        // 速度采样同步重置，避免把弹回位移算进甩动速度。
+        g.baseX = readTrackX();
+        g.x = g.baseX;
+        g.samples = [{ x: g.baseX, t: performance.now() }];
+        // 拖拽期必须零 transition（否则手指位移被 280ms 缓动吃掉，行跟不上手指）。
+        // 上一次 settle 可能仍在途，这里显式清掉 —— 会话卡靠 touchstart 摘
+        // `swipe-settle` 类做同一件事，组头此前漏了，是「一滑不动」的又一来源。
+        if (trackRef.current) trackRef.current.style.transition = '';
+      } else {
         g.locked = 'v';
         return;
       }
     }
     if (g.locked !== 'h') return;
+    draggingRef.current = true;
     lastSwipeAt.current = Date.now();
     let x = g.baseX + dxRaw;
     // 反向（右滑，x > 0）强阻尼：本行只做左滑，反向拖动只给微弱粘手感。
@@ -425,7 +505,14 @@ function PositionGroupHeader({
   };
    const onTouchEnd = (): void => {
     clearLongPress();
-    if (longPressed.current) return;
+    draggingRef.current = false;
+    if (longPressed.current) {
+      // 长按已直接打开设置框（onOpenSettings 会清 activeSwipeId）——若此时手指已经
+      // 拖出了一段位移，行会停在半途偏移上：swipeOpen 没有变化 ⇒ 互斥 effect 不重跑
+      // ⇒ 关掉设置框后能看到一行「歪着」。这里显式归零，杜绝残留。
+      settle(0, false);
+      return;
+    }
      if (!swipable) return;
      const g = gesture.current;
      if (g.locked !== 'h') return;
@@ -451,6 +538,11 @@ function PositionGroupHeader({
       if (-g.x < WS_REVEAL_W - 16 || flickRight) {
         closeReveal();
       } else {
+        // 停在展开态：**必须把 swipeOpen 显式置真**。露出层（opacity / 可点性）
+        // 完全由 swipeOpen 驱动，而「原本已展开」不等于「状态仍为真」——
+        // 拖动期间列表一滚动，`handleHomeScroll` 就会清掉 activeSwipeId，
+        // 旧写法只 settle 位移、不回写状态，于是行歪在 -104 却不可见不可点。
+        onSwipeOpenChange?.(true);
         settle(-WS_REVEAL_W, false);
       }
       return;
@@ -464,6 +556,12 @@ function PositionGroupHeader({
     }
   };
 
+  const onTouchCancel = (): void => {
+    clearLongPress();
+    draggingRef.current = false;
+    if (swipable) closeReveal();
+  };
+
    return (
      <div
        className="relative select-none overflow-hidden rounded-sheet"
@@ -471,21 +569,18 @@ function PositionGroupHeader({
        onTouchStart={onTouchStart}
        onTouchMove={onTouchMove}
        onTouchEnd={onTouchEnd}
-      onTouchCancel={() => {
-        clearLongPress();
-        if (swipable) closeReveal();
-      }}
+      onTouchCancel={onTouchCancel}
      >
-      {/* 背景动作区：左滑露出右侧「设置」圆钮（停留态点它 = 深滑贯穿 = 打开设置框） */}
+      {/* 背景动作区：左滑露出右侧「设置」圆钮（停留态点它 = 深滑贯穿 = 打开设置框）。
+          **透明度由 paint() 按拖拽进度驱动**，这里只给初值 0；刻意不再用 ref 回调
+          按 swipeOpen 覆写 —— 那会让拖动全程恒为 0（见 paint 注释）。 */}
       {swipable && (
         <div
+          ref={hintRef}
           className={`swipe-hint absolute inset-0 flex items-center justify-end pr-2.5 ${swipeOpen ? 'pointer-events-auto' : 'pointer-events-none'}`}
           style={{
             opacity: 0,
             background: 'linear-gradient(90deg, transparent 20%, color-mix(in srgb, var(--accent) 14%, transparent) 100%)',
-          }}
-          ref={(el) => {
-            if (el) el.style.opacity = swipeOpen ? '1' : '0';
           }}
         >
           <button
@@ -547,18 +642,56 @@ function PositionGroupHeader({
           style={{ background: 'var(--bg-hover)', color: 'var(--ink-soft)' }}
           aria-label={collapsed ? t('expand') : t('collapse')}
         >
-          {isWorkspace ? (
-            <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
+          <span
+            className="relative flex h-5 w-5 shrink-0 items-center justify-center self-center"
+            style={{
+              color: orbitActive || (collapsed && isWorkspace) ? 'var(--accent)' : 'inherit',
+            }}
+          >
+            {isWorkspace ? (
               <Ic name="layers" size={14} />
-            </span>
-          ) : group.kind === 'project' ? (
-            <Ic name="folder" size={14} />
-          ) : (
-            <MessageSquare size={14} className="shrink-0 self-center" />
-          )}
-          <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
-            {group.label}
+            ) : group.kind === 'project' ? (
+              <Ic name="folder" size={14} />
+            ) : (
+              <MessageSquare size={14} />
+            )}
+            {orbitActive && (
+              <PlanetOrbit
+                targetSize={14}
+                orbitRadius={10.5}
+                starSizes={[2.2, 1.7, 1.4]}
+              />
+            )}
           </span>
+          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="truncate text-[12.5px] font-medium" style={{ color: 'var(--ink)' }}>
+              {group.label}
+            </span>
+            {isWorkspace && folderCount > 1 && (
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  haptics.impact('light');
+                  onOpenSettings?.();
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onOpenSettings?.();
+                  }
+                }}
+                className="shrink-0 cursor-pointer text-[10.5px] font-normal tabular-nums transition active:opacity-60"
+                style={{ color: 'var(--ink-faint)' }}
+                aria-label={t('workspaceFoldersTitle')}
+                title={t('workspaceFolderCount', { n: folderCount })}
+              >
+                ×{folderCount}
+              </span>
+            )}
+          </div>
           <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--bg-active)', color: 'var(--ink-faint)' }}>
             {group.sessions.length}
           </span>
@@ -1451,77 +1584,6 @@ export default function HomePage(): JSX.Element {
                   })()}
                   <CollapsibleGroup open={!collapsedGroups[g.key]}>
                     <div className="mt-1.5 space-y-2 pl-1">
-                      {g.kind === 'workspace' && (() => {
-                        const ws = g.workspaceId
-                          ? (workspaces.find((w) => w.id === g.workspaceId) ?? {
-                              id: g.workspaceId,
-                              name: g.label,
-                              folderCount: g.folderCount ?? 0,
-                              folders: g.sessions.flatMap((s) => s.workspaceRoots ?? (s.cwd ? [s.cwd] : [])).map((r) => baseName(r) || r),
-                            })
-                          : undefined;
-                        if (!ws) return null;
-                        const folders = (ws.folders && ws.folders.length > 0 ? ws.folders : []).map((f) => baseName(f) || f);
-                        const count = folders.length || ws.folderCount || g.folderCount || 0;
-                        return (
-                          <div
-                            className="flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 transition"
-                            style={{
-                              background: 'color-mix(in srgb, var(--accent) 7%, var(--bg-panel))',
-                              color: 'var(--ink-soft)',
-                            }}
-                          >
-                            <div className="flex min-w-0 flex-1 items-center gap-1.5 text-[11px]">
-                              <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
-                                <Ic name="folder" size={12} />
-                              </span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  haptics.impact('light');
-                                  setActiveSwipeId(null);
-                                  setWsMenu(ws);
-                                }}
-                                aria-label={t('workspaceFoldersTitle')}
-                                className="shrink-0 font-medium transition active:opacity-70"
-                                style={{ color: 'var(--accent)' }}
-                              >
-                                {t('workspaceFolderCount', { n: count })}
-                              </button>
-                              {folders.length > 0 && (
-                                <>
-                                  <span className="shrink-0 text-ink-faint">·</span>
-                                  <span
-                                    onClick={() => {
-                                      haptics.impact('light');
-                                      setActiveSwipeId(null);
-                                      setWsMenu(ws);
-                                    }}
-                                    className="min-w-0 flex-1 cursor-pointer truncate font-mono text-[10.5px]"
-                                    style={{ color: 'var(--ink-faint)' }}
-                                  >
-                                    {folders.join(' · ')}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                haptics.impact('light');
-                                setActiveSwipeId(null);
-                                setWsMenu(ws);
-                              }}
-                              aria-label={t('workspaceSettings')}
-                              className="flex shrink-0 items-center gap-1 text-[10.5px] transition active:opacity-70"
-                              style={{ color: 'var(--accent)' }}
-                            >
-                              <Settings2 size={12} className="opacity-80" />
-                              <Ic name="chevR" size={10} />
-                            </button>
-                          </div>
-                        );
-                      })()}
                       <SessionListRows
                         sessions={g.sessions}
                         allSessions={treeUniverse}
@@ -1619,125 +1681,84 @@ export default function HomePage(): JSX.Element {
 )}
 
       {/* 工作区设置框（组行左滑露出 / 深滑贯穿打开）：说明包含项 + 重命名 + 移除 */}
-      <Sheet open={!!wsMenu} onClose={() => setWsMenu(null)}>
-        <div className="mb-2.5 flex items-center justify-between text-[13px] font-medium" style={{ color: 'var(--ink)' }}>
-          <div className="flex min-w-0 items-center gap-2">
+      <Sheet open={!!wsMenu} onClose={() => setWsMenu(null)} cardClassName="rounded-[22px]">
+        {/* 标题栏：左侧图标 + 工作区名 + 弱化微胶囊「重命名」+ 右侧关闭 ✕ */}
+        <div className="mb-3 flex items-center justify-between">
+          <div className="flex min-w-0 flex-1 items-center gap-2 pr-2">
             <span className="flex shrink-0 self-center" style={{ color: 'var(--accent)' }}>
               <Ic name="layers" size={15} />
             </span>
             <span className="min-w-0 truncate text-[14px] font-semibold" style={{ color: 'var(--ink)' }}>
               {wsMenu?.name ?? t('workspaceSettings')}
             </span>
+            <button
+              type="button"
+              onClick={() => wsMenu && openWsRename(wsMenu)}
+              aria-label={t('rename')}
+              title={t('rename')}
+              className="flex shrink-0 items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-normal transition hover:bg-bg-hover active:scale-95"
+              style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}
+            >
+              <Pencil size={11} className="text-ink-faint" />
+              <span>{t('rename')}</span>
+            </button>
           </div>
           <button
             type="button"
             onClick={() => setWsMenu(null)}
             aria-label={t('close')}
-            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-ink-faint transition active:scale-90 active:bg-bg-hover active:text-ink"
+            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink active:scale-95"
           >
             <X size={15} />
           </button>
         </div>
 
-        {/* 包含项说明：包含的项目目录 + 包含的对话项 */}
-        <div className="mb-2.5 space-y-2">
-          {/* 1. 包含的项目目录列表 */}
-          <div className="rounded-2xl px-3 py-2.5" style={{ background: 'var(--bg-panel)' }}>
-            <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
-              <span>{t('workspaceFoldersTitle')}</span>
-              {wsDisplayFolders.length > 0 && (
-                <span className="rounded-full px-1.5 py-0.2 text-[9.5px] font-mono" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-                  {wsDisplayFolders.length}
-                </span>
-              )}
-            </div>
+        {/* 包含的项目目录列表（iOS Inset Grouped 一体化无框风格） */}
+        <div>
+          <div className="mb-1.5 flex items-center justify-between px-0.5 text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
+            <span>{t('workspaceFoldersTitle')}</span>
+            {wsDisplayFolders.length > 0 && (
+              <span className="rounded-full px-1.5 py-0.2 font-mono text-[9.5px] tabular-nums" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
+                {wsDisplayFolders.length}
+              </span>
+            )}
+          </div>
+          <div
+            className="overflow-hidden rounded-2xl divide-y"
+            style={{
+              background: 'var(--bg-panel)',
+              borderColor: 'color-mix(in srgb, var(--line) 35%, transparent)',
+            }}
+          >
             {wsDisplayFolders.length > 0 ? (
-              <div className="space-y-1">
-                {wsDisplayFolders.map((f, i) => (
-                  <div key={`${f}-${i}`} className="flex items-center gap-2 py-0.5 text-[12.5px]" style={{ color: 'var(--ink)' }}>
-                    <span className="flex shrink-0 self-center text-ink-faint">
-                      <Ic name="folder" size={13} />
+              wsDisplayFolders.map((f, i) => (
+                <div key={`${f}-${i}`} className="flex items-center gap-2.5 px-3 py-2 text-[12.5px]" style={{ color: 'var(--ink)' }}>
+                  <span className="flex shrink-0 self-center text-ink-faint">
+                    <Ic name="folder" size={13} />
+                  </span>
+                  <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{f}</span>
+                  {i === 0 && (
+                    <span
+                      className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium"
+                      style={{
+                        background: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+                        color: 'var(--accent)',
+                      }}
+                    >
+                      {t('workspacePrimaryFolder')}
                     </span>
-                    <span className="min-w-0 flex-1 truncate font-mono text-[12px]">{f}</span>
-                    {i === 0 && (
-                      <span className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px]" style={{ background: 'color-mix(in srgb, var(--accent) 15%, transparent)', color: 'var(--accent)' }}>
-                        {t('workspacePrimaryFolder')}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
+                  )}
+                </div>
+              ))
             ) : (
-              <div className="py-1 text-[11.5px] text-ink-faint">
+              <div className="px-3 py-2 text-[11.5px] text-ink-faint">
                 {t('workspaceNoFolders')}
               </div>
             )}
-            <p className="mt-2 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
-              {t('workspaceFoldersHint')}
-            </p>
           </div>
-
-          {/* 2. 包含的对话列表 */}
-          {wsMenu && (
-            <div className="rounded-2xl px-3 py-2.5" style={{ background: 'var(--bg-panel)' }}>
-              <div className="mb-1.5 flex items-center justify-between text-[11px] font-medium" style={{ color: 'var(--ink-faint)' }}>
-                <span>{t('workspaceSessionsTitle')}</span>
-                <span className="rounded-full px-1.5 py-0.2 text-[9.5px] font-mono" style={{ background: 'var(--bg-active)', color: 'var(--ink-soft)' }}>
-                  {wsSessions.length}
-                </span>
-              </div>
-              {wsSessions.length > 0 ? (
-                <div className="space-y-1">
-                  {wsSessions.slice(0, 4).map((s) => (
-                    <button
-                      key={s.id}
-                      type="button"
-                      onClick={() => {
-                        haptics.impact('light');
-                        setWsMenu(null);
-                        location.hash = `#session/${s.id}`;
-                      }}
-                      className="flex w-full items-center gap-2 rounded-xl py-1 text-left transition active:scale-[0.99] active:opacity-75"
-                    >
-                      <span className="flex shrink-0 self-center text-ink-faint">
-                        <MessageSquare size={12} />
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[12px]" style={{ color: 'var(--ink)' }}>
-                        {s.title || t('newChat')}
-                      </span>
-                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
-                        {baseName(s.worktreeSource ?? s.cwd)} · {timeAgo(s.updatedAt, isZh ? 'zh' : 'en')}
-                      </span>
-                    </button>
-                  ))}
-                  {wsSessions.length > 4 && (
-                    <div className="pt-0.5 text-[10.5px] text-ink-faint">
-                      {t('workspaceMoreSessions', { n: wsSessions.length - 4 })}
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <div className="py-1 text-[11.5px] text-ink-faint">
-                  {t('workspaceNoSessions')}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-
-        {/* 3. 操作按钮：重命名 / 移除 */}
-        <div className="space-y-0.5">
-          <button
-            type="button"
-            onClick={() => wsMenu && openWsRename(wsMenu)}
-            className="flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-[13px] font-medium transition active:scale-[0.98] active:bg-bg-hover"
-            style={{ color: 'var(--ink)' }}
-          >
-            <span className="flex w-5 shrink-0 items-center justify-center text-ink-faint">
-              <Pencil size={14} />
-            </span>
-            <span>{t('rename')}</span>
-          </button>
+          <p className="mt-2 px-1 text-[10.5px] leading-relaxed" style={{ color: 'var(--ink-faint)' }}>
+            {t('workspaceFoldersHint')}
+          </p>
         </div>
       </Sheet>
 
@@ -1887,25 +1908,19 @@ export default function HomePage(): JSX.Element {
               {enginesLoading && <BrandSpinner size={13} color="var(--accent)" />} 正在获取引擎…
             </div>
           ) : (
-            <EnginePicker engines={engines} engineId={engineId} onSelect={setEngineId} />
-          )}
-        </div>
-        {/* dsh 模式段（仅选中 dsh 时）：紧贴引擎选择器下方，同 Segmented 滑动胶囊。
-            默认选中引擎默认项（isDefault），用户手动选过则不再被清单回流覆盖。 */}
-        {engineId === 'dsh' && dshPresets.length > 0 && (
-          <div className="px-4 pb-2">
-            <Segmented
-              size="md"
-              value={agentPreset}
-              options={dshPresets.map((p) => ({ id: p.id, label: p.label ?? p.id }))}
-              onChange={(id) => {
+            <EnginePicker
+              engines={engines}
+              engineId={engineId}
+              onSelect={setEngineId}
+              agentPreset={agentPreset}
+              dshPresets={dshPresets}
+              onSelectPreset={(id) => {
                 presetTouchedRef.current = true;
                 setAgentPreset(id);
               }}
-              className="w-full"
             />
-          </div>
-        )}
+          )}
+        </div>
         {/* 隔离 worktree 常驻开关 */}
         <div className="px-4 pb-2">
           <WorktreeToggle
@@ -2173,8 +2188,23 @@ function CollapsibleGroup({ open, children }: { open: boolean; children: ReactNo
   );
 }
 
-/** 引擎分段选择器（桌面 NewSessionView 同款）：复用 Segmented 通用分段器（size="md"，严格同心圆角）。 */
-function EnginePicker({ engines, engineId, onSelect }: { engines: EngineInfo[]; engineId: string; onSelect: (id: string) => void }): JSX.Element {
+/** 引擎分段选择器（含 DSH 模式一体化附翼）：大底槽卡片 + 内层滑动胶囊 + DSH 模式微细线附翼。 */
+function EnginePicker({
+  engines,
+  engineId,
+  onSelect,
+  agentPreset,
+  dshPresets,
+  onSelectPreset,
+}: {
+  engines: EngineInfo[];
+  engineId: string;
+  onSelect: (id: string) => void;
+  agentPreset?: string;
+  dshPresets?: Array<{ id: string; label?: string; isDefault?: true }>;
+  onSelectPreset?: (presetId: string) => void;
+}): JSX.Element {
+  const t = useT();
   const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
   const options = useMemo(
     () =>
@@ -2185,13 +2215,96 @@ function EnginePicker({ engines, engineId, onSelect }: { engines: EngineInfo[]; 
       })),
     [availableEngines],
   );
+
+  const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const [pill, setPill] = useState<{ left: number; top: number; width: number; height: number } | null>(null);
+
+  useLayoutEffect(() => {
+    const el = btnRefs.current[engineId];
+    if (!el) {
+      setPill(null);
+      return;
+    }
+    setPill({ left: el.offsetLeft, top: el.offsetTop, width: el.offsetWidth, height: el.offsetHeight });
+  }, [engineId, options]);
+
+  // 锁存最后一次非空的 presets，避免在折叠离场动画期间内容突变成空白。
+  const lastPresetsRef = useRef(dshPresets);
+  if (dshPresets && dshPresets.length > 0) {
+    lastPresetsRef.current = dshPresets;
+  }
+  const showDshPreset = engineId === 'dsh' && !!dshPresets && dshPresets.length > 0;
+  const presetsToRender = showDshPreset ? dshPresets : lastPresetsRef.current;
+
   return (
-    <Segmented
-      size="md"
-      value={engineId}
-      options={options}
-      onChange={onSelect}
-      className="w-full"
-    />
+    <div
+      className="relative flex w-full flex-col overflow-hidden rounded-2xl select-none"
+      style={{
+        background: 'var(--bg-panel)',
+        border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)',
+      }}
+    >
+      {/* 引擎网格（上半区） */}
+      <div className="relative inline-flex max-w-full flex-wrap items-center gap-0.5 p-1">
+        {pill && (
+          <div
+            className="pointer-events-none absolute rounded-xl bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]"
+            style={{
+              left: pill.left,
+              top: pill.top,
+              width: pill.width,
+              height: pill.height,
+              boxShadow: '0 1px 4px rgba(0,0,0,.18)',
+            }}
+          />
+        )}
+        {options.map((o) => {
+          const active = o.id === engineId;
+          return (
+            <button
+              key={o.id}
+              type="button"
+              ref={(el) => {
+                btnRefs.current[o.id] = el;
+              }}
+              onClick={() => {
+                haptics.selection();
+                onSelect(o.id);
+              }}
+              className={`relative z-10 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[12px] font-medium transition active:scale-[0.98] ${
+                active ? 'text-ink' : 'text-ink-soft'
+              }`}
+            >
+              {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
+              <span className="whitespace-nowrap">{o.label}</span>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开 */}
+      <CollapsibleGroup open={showDshPreset}>
+        <div
+          className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2"
+          style={{
+            borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
+          }}
+        >
+          <div className="flex shrink-0 items-center gap-1.5 text-[11.5px] font-medium" style={{ color: 'var(--ink-soft)' }}>
+            <EngineIcon engine="dsh" size={12} className="shrink-0 text-accent" />
+            <span>{t('agentPreset')}</span>
+          </div>
+          {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
+            <Segmented
+              size="sm"
+              value={agentPreset ?? ''}
+              options={presetsToRender.map((p) => ({ id: p.id, label: p.label ?? p.id }))}
+              onChange={onSelectPreset}
+              className="shrink-0"
+            />
+          )}
+        </div>
+      </CollapsibleGroup>
+    </div>
   );
 }
