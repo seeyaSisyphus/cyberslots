@@ -189,9 +189,11 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
   const selectSession = useChatStore((s) => s.selectSession);
   const settings = useChatStore((s) => s.settings);
   const [wsDialog, setWsDialog] = useState<{ open: boolean; editing: WorkspaceInfo | null }>({ open: false, editing: null });
-  const [quickProjectEngine, setQuickProjectEngine] = useState<EngineId | null>(null);
+  // 「Projects 组头 + → 选引擎 → 浏览目录 → 建会话」的中间态：浏览器第二步也要带上
+  // 第一步选定的 dsh 模式（否则这一步把模式吞掉）。
+  const [quickProjectEngine, setQuickProjectEngine] = useState<{ engine: EngineId; agentPreset?: string } | null>(null);
   const searchOpen = useChatStore((s) => s.sidebarSearchOpen);
-  const setSearchOpen = (v: boolean): void => useChatStore.setState({ sidebarSearchOpen: v });
+  const setSearchOpen = (v: boolean): void => useChatStore.getState().setSearchPanelOpen(v, 'sidebar-button');
 
   // 赛马角色会话（raceId 标记）与 sidechat 临时分支（sidechat 标记）不入侧栏
   // —— 赛马寄生于宿主对话（🏇 入口查看）；sidechat 只活在右侧 SideChatPanel，关 tab 即删。
@@ -229,7 +231,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     revealHandled.current = reveal.nonce;
     const id = reveal.sessionId;
     // 搜索面板会顶掉会话列表 —— 定位意图优先，退出搜索。
-    if (useChatStore.getState().sidebarSearchOpen) useChatStore.setState({ sidebarSearchOpen: false });
+    if (useChatStore.getState().sidebarSearchOpen) useChatStore.getState().setSearchPanelOpen(false, 'reveal');
     if (groups.pinned.some((m) => m.id === id)) setPinCollapsed(false);
     if (groups.workspaces.some((g) => g.sessions.some((m) => m.id === id))) setWsCollapsed(false);
     if (groups.projects.some((g) => g.sessions.some((m) => m.id === id))) setProjCollapsed(false);
@@ -249,14 +251,20 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
     };
     revealScrollTimer.current = setTimeout(attempt, 240);
   }, [reveal, groups, listFade.ref]);
-  const quickNewChat = (engine: EngineId): void => void createSession({ engine, cwd: '' });
-  const quickNewProject = async (engine: EngineId): Promise<void> => {
+  const quickNewChat = (engine: EngineId, opts?: EnginePickOpts): void =>
+    // dsh 模式（会话级、创建时定）：菜单里选的是哪个模式就带哪个，缺省由主进程
+    // 按 engineDefaults.dsh.agentPreset → dsh 侧默认 回退。
+    void createSession({ engine, cwd: '', ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) });
+  const quickNewProject = async (engine: EngineId, opts?: EnginePickOpts): Promise<void> => {
     const mode = settings?.folderPickerMode ?? 'builtin';
     if (mode === 'native') {
       const dir = await window.cyberslots.dialogPickFolder();
-      if (dir) await createSession({ engine, cwd: dir });
+      if (dir) {
+        await createSession({ engine, cwd: dir, ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}) });
+      }
     } else {
-      setQuickProjectEngine(engine);
+      // 目录浏览是第二步：模式随预选一起暂存，选完目录再一并带上（否则此处丢模式）。
+      setQuickProjectEngine({ engine, agentPreset: opts?.agentPreset });
     }
   };
   return (
@@ -345,7 +353,7 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
             }
           </CollapsibleGroup>
 
-          <GroupHeader label={t('projects')} addTitle={t('newProject')} onAddEngine={(engine) => void quickNewProject(engine)} collapsed={projCollapsed} onToggle={() => setProjCollapsed(!projCollapsed)} />
+          <GroupHeader label={t('projects')} addTitle={t('newProject')} onAddEngine={(engine, opts) => void quickNewProject(engine, opts)} collapsed={projCollapsed} onToggle={() => setProjCollapsed(!projCollapsed)} />
           <CollapsibleGroup expanded={!projCollapsed}>
             {groups.projects.length === 0
               ? <EmptyHint />
@@ -408,10 +416,14 @@ export default function Sidebar({ overlay }: { overlay?: boolean }): JSX.Element
         multi={false}
         onClose={() => setQuickProjectEngine(null)}
         onPick={async (folders) => {
-          const eng = quickProjectEngine;
+          const picked = quickProjectEngine;
           setQuickProjectEngine(null);
-          if (!eng || !folders.length || !folders[0]) return;
-          await createSession({ engine: eng, cwd: folders[0] });
+          if (!picked || !folders.length || !folders[0]) return;
+          await createSession({
+            engine: picked.engine,
+            cwd: folders[0],
+            ...(picked.agentPreset ? { agentPreset: picked.agentPreset } : {}),
+          });
         }}
       />
     </aside>
@@ -593,8 +605,10 @@ export interface RailLine {
   continueDown?: boolean;
 }
 
-export const RAIL_STEP = 16;
 export const RAIL_BASE_X = 15;
+export const RAIL_STEP = 24;
+/** 拐弯横向引线宽度：精准衔接缩进卡片左边缘（RAIL_BASE_X + RAIL_LEAD_W === RAIL_STEP = 24px） */
+export const RAIL_LEAD_W = 9;
 export const RAIL_LINE_COLOR = 'color-mix(in srgb, var(--ink) 12%, transparent)';
 
 /**
@@ -677,37 +691,37 @@ function SessionBranchRail({ lines }: { lines: RailLine[] }): JSX.Element | null
           );
         }
 
-        // 分支接入引线（带 5px 柔和圆角与 8px 横向引线接入子节点）
+        // 分支接入引线（带 9px 饱满流线大圆角与平直引线平齐对接缩进卡片左边缘）
         return (
           <Fragment key={`branch-${line.level}`}>
-            {/* 上半段垂直线：自上一行/父行垂下至拐角上端 (y = 11px) */}
+            {/* 上半段垂直线：自上一行/父行垂下至拐角上端 (y = 8px) */}
             <span
               className="absolute top-0 w-px"
               style={{
                 left: x,
-                height: 11,
+                height: 8,
                 background: RAIL_LINE_COLOR,
               }}
             />
-            {/* 拐弯圆角弧线与横向引线：自 y=10px 至 y=16px（行中心，精准正对折叠箭头与标题中心） */}
+            {/* 拐弯圆角弧线与横向引线：自 y=7px 至 y=16px（行中心，精准平齐对接缩进卡片左边缘，9px 饱满流线弧角） */}
             <span
-              className="absolute rounded-bl-[5px]"
+              className="absolute rounded-bl-[9px]"
               style={{
                 left: x,
-                top: 10,
-                width: 8,
-                height: 6,
+                top: 7,
+                width: RAIL_LEAD_W,
+                height: 9,
                 borderLeft: `1px solid ${RAIL_LINE_COLOR}`,
                 borderBottom: `1px solid ${RAIL_LINE_COLOR}`,
               }}
             />
-            {/* 下半段垂直线：若后续仍有同级兄弟，自 y=16px 垂直延伸至行底以接力下一行 */}
+            {/* 下半段垂直线：若后续仍有同级兄弟，自 y=15px 垂直延伸至行底以接力下一行 */}
             {line.continueDown && (
               <span
                 className="absolute bottom-0 w-px"
                 style={{
                   left: x,
-                  top: 16,
+                  top: 15,
                   background: RAIL_LINE_COLOR,
                 }}
               />
@@ -818,7 +832,7 @@ function GroupHeader({
   label: string;
   addTitle?: string;
   onAdd?: () => void;
-  onAddEngine?: (engine: EngineId) => void;
+  onAddEngine?: (engine: EngineId, opts?: EnginePickOpts) => void;
   collapsed?: boolean;
   onToggle?: () => void;
 }): JSX.Element {
@@ -860,6 +874,15 @@ function GroupHeader({
   );
 }
 
+/** 快捷创建的附加选项。**模式必须能在此选出来**：dsh 的 agent preset 是会话身份
+ *  （引擎在会话跑过首回合后即锁死 `agent-preset/locked`），漏传即把该入口建出的
+ *  dsh 会话静默钉死在设置默认模式上（用户反馈：「project 里新建 dsh 对话没有选择
+ *  模式的地方」）。非 dsh 引擎恒缺省 —— 主进程按 engineDefaults 回退。 */
+interface EnginePickOpts {
+  worktree?: boolean;
+  agentPreset?: string;
+}
+
 /** 快捷创建的引擎选择 — 建会话时定引擎，避免进会话后切引擎走 forkToEngine 产生分支。
  *  列表顺序跟随设置 engineOrder。multiRootBadge = 目标是多目录工作区，
  *  无原生多根的引擎（opencode/kimi/antigravity）行尾挂「非原生工作区」徽标。
@@ -867,7 +890,10 @@ function GroupHeader({
  *  worktree」开关行：打开菜单即重置为关并预查 git 可用性；勾选后点引擎
  *  创建请求带 worktree:{mode:'new'}。
  *  无目录目标（Chats 组 / 先选引擎后选目录的 Projects 组头）不传 target，
- *  开关行不显示。 */
+ *  开关行不显示。
+ *  dsh 行展开为**模式子项**（每个子项 = 一次「以该模式建 dsh 会话」，与会话内
+ *  切引擎下拉 Composer 同构）：模式是会话身份、事后改不了，故必须是可选入口而
+ *  不是设置里的隐藏默认值。清单未就绪时回退为普通引擎行（不阻塞建会话）。 */
 function EnginePick({
   title,
   onPick,
@@ -877,7 +903,7 @@ function EnginePick({
   worktreeTarget,
 }: {
   title?: string;
-  onPick: (engine: EngineId, opts?: { worktree?: boolean }) => void;
+  onPick: (engine: EngineId, opts?: EnginePickOpts) => void;
   btnClass: string;
   iconSize: number;
   multiRootBadge?: boolean;
@@ -888,6 +914,16 @@ function EnginePick({
   const btnRef = useRef<HTMLButtonElement>(null);
   const availability = useChatStore((s) => s.engineAvailability);
   const engineOrder = useEngineOrder();
+  // dsh 模式清单：dsh 行展开为「模式子项」的数据源（其余引擎不读）。
+  const dshCatalog = useChatStore((s) => s.dshCatalog);
+  const loadDshCatalog = useChatStore((s) => s.loadDshCatalog);
+  // 只有 dsh 真在可选引擎表里时才把它当模式段（否则菜单宽度/行数会白涨）。
+  const dshPresets = engineOrder.includes('dsh') ? (dshCatalog?.presets ?? []) : [];
+  // 清单此前只有落地页/设置页会拉（本菜单原先不展示模式）——首次打开且清单未就绪
+  // 时补拉一次，否则侧栏这条新建入口永远只剩光秃秃的引擎行、选不了模式。
+  useEffect(() => {
+    if (open && !dshCatalog && availability?.dsh) void loadDshCatalog();
+  }, [open, dshCatalog, availability?.dsh, loadDshCatalog]);
   useEscClose(open, () => setOpen(false));
   // worktree 开关无状态：每次打开菜单重置为关；inspect 结果按 nonce 防陈旧回包。
   const [worktreeOn, setWorktreeOn] = useState(false);
@@ -951,12 +987,41 @@ function EnginePick({
             <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
             <div
               style={dropStyle()}
-              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : multiRootBadge ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
+              className={`z-20 max-h-[70vh] overflow-y-auto ${worktreeTarget ? 'w-52' : multiRootBadge || dshPresets.length > 0 ? 'w-44' : 'w-36'} rounded-xl border border-line bg-bg-input py-1 shadow-lg`}
             >
             <MenuSection label={t('pickEngine')} />
             {engineOrder.map((id) => {
               // 未安装置灰展示（可见不可选）；尚未探测（null）时不置灰。
               const unavailable = availability ? !availability[id] : false;
+              // dsh 是唯一有「模式」的引擎，且模式是**会话身份**（跑过首回合即锁死）
+              // —— 展开为模式子项，每个子项 = 一次「以该模式建 dsh 会话」。
+              if (id === 'dsh' && dshPresets.length > 0) {
+                return (
+                  <div key={id}>
+                    <MenuSection label={`${ENGINE_LABELS.dsh} · ${t('agentPreset')}`} />
+                    {dshPresets.map((p) => (
+                      <Tip key={`dsh:${p.id}`} content={unavailable ? t('engineNotDetectedTitle') : t('agentPresetLocked')}>
+                        <button
+                          disabled={unavailable}
+                          onClick={(ev) => {
+                            ev.stopPropagation();
+                            setOpen(false);
+                            onPick('dsh', {
+                              worktree: worktreeOn && wtInspect?.available === true,
+                              agentPreset: p.id,
+                            });
+                          }}
+                          className={`flex w-full items-center gap-2 py-1.5 pl-7 pr-3 text-left text-ui transition ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : 'text-ink hover:bg-bg-hover'
+                            }`}
+                        >
+                          <EngineIcon engine="dsh" size={13} />
+                          <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                        </button>
+                      </Tip>
+                    ))}
+                  </div>
+                );
+              }
               return (
                 <Tip key={id} content={unavailable ? t('engineNotDetectedTitle') : undefined}>
                   <button
@@ -1022,7 +1087,13 @@ export function WorkspaceFoldersTip({ workspace }: { workspace: WorkspaceInfo })
 
   return (
     <div className="w-max min-w-[140px] max-w-[360px] select-none text-left py-0.5">
-      <div className="max-h-60 divide-y divide-line/25 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet">
+      {/* 高度双上界：① 设计上限 240px；② 浮层锚点到视口边缘的可用高（Tip 以
+          --tip-avail-h 下发，扣掉浮层自身 padding）——窗口矮时同步收窄，超高部分
+          交给内部滚动。绝不让行落到视口外（裁掉的行滚不到）。 */}
+      <div
+        className="divide-y divide-line/25 overflow-y-auto overscroll-contain pr-0.5 scroll-quiet"
+        style={{ maxHeight: 'min(15rem, calc(var(--tip-avail-h, 15rem) - 16px))' }}
+      >
         {folders.map((folder, idx) => {
           const folderName = folder.split(/[\\/]/).filter(Boolean).pop() ?? folder;
           const isDefault = idx === 0 && folders.length > 1;
@@ -1118,6 +1189,7 @@ function WorkspaceGroup({
           align="start"
           maxWidth={380}
           delay={400}
+          interactive
         >
           <button onClick={() => setExpanded(!expanded)} className="flex min-w-0 flex-1 items-center gap-2 text-ui text-ink">
             {/* 文件夹开合即展开态（取代旋转箭头）；workspace 叠加 git 徽标区分 */}
@@ -1170,13 +1242,7 @@ function WorkspaceGroup({
               onClick: () => void removeWorkspace(workspace.id),
             },
           ]}
-          footer={(close) => (
-            <>
-              {archiveAll.result && <ArchiveAllSummary result={archiveAll.result} />}
-              <div className="px-3 pb-0.5 pt-1 text-[10.5px] tracking-wide text-ink-faint">{t('railOpenIn')}</div>
-              <OpenInList folders={workspace.folders} onPick={close} />
-            </>
-          )}
+          footer={archiveAll.result ? () => <ArchiveAllSummary result={archiveAll.result!} /> : undefined}
         />
         <EnginePick
           title={t('newSession')}
@@ -1185,6 +1251,8 @@ function WorkspaceGroup({
               engine,
               cwd: '',
               workspaceId: workspace.id,
+              // dsh 模式（会话级、创建时定死）随菜单选择一并落库。
+              ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
               ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
             })
           }
@@ -1352,7 +1420,7 @@ function ProjectGroup({
           footer={(close) => (
             <>
               {archiveAll.result && <ArchiveAllSummary result={archiveAll.result} />}
-              <div className="px-3 pb-0.5 pt-1 text-[10.5px] tracking-wide text-ink-faint">{t('railOpenIn')}</div>
+              <div className="px-2 pb-0.5 pt-1 text-[10.5px] tracking-wide text-ink-faint">{t('railOpenIn')}</div>
               <OpenInList folders={[cwd]} onPick={close} />
             </>
           )}
@@ -1363,6 +1431,8 @@ function ProjectGroup({
             void createSession({
               engine,
               cwd,
+              // dsh 模式（会话级、创建时定死）随菜单选择一并落库。
+              ...(opts?.agentPreset ? { agentPreset: opts.agentPreset } : {}),
               ...(opts?.worktree ? { worktree: { mode: 'new' as const } } : {}),
             })
           }
@@ -1405,7 +1475,9 @@ function ProjectGroup({
   );
 }
 
-function SessionRow({
+/** 导出供单测（同 RowIndicator）：层叠/缩进契约（卡片缩进、导轨外置、连接线在卡片层内）
+ *  只能在真实 DOM 结构上钉住 —— 纯函数几何测试覆盖不到绘制顺序。 */
+export function SessionRow({
   meta,
   depth,
   isBranch,
@@ -1513,146 +1585,160 @@ function SessionRow({
 
   return (
     <div
-      onClick={onClick}
       data-session-id={meta.id}
-      style={{ paddingLeft: `${8 + depth * RAIL_STEP}px` }}
-      className={`group relative flex cursor-pointer items-baseline gap-2 rounded-md py-1.5 pr-2 text-ui text-ink ${active ? 'bg-bg-active' : 'hover:bg-bg-hover'
-        }`}
+      className="relative flex w-full"
     >
-      {/* 树形分支导轨引线（祖先贯穿轴线 + 拐弯接入引线） */}
+      {/* 树形分支导轨引线（祖先贯穿轴线 + 拐弯接入引线，始终在暗底独立绘制，绝不被卡片高亮覆盖） */}
       {railLines && railLines.length > 0 && <SessionBranchRail lines={railLines} />}
 
-      {/* 父分支展开且下方紧邻子分支时，从小箭头向下引出微导轨无缝衔接子节点 */}
-      {hasChildren && !childrenCollapsed && hasChildRowBelow && (
-        <span
-          className="pointer-events-none absolute w-px"
-          style={{
-            left: RAIL_BASE_X + depth * RAIL_STEP,
-            top: 22,
-            bottom: 0,
-            background: RAIL_LINE_COLOR,
-          }}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
-          无子分支的行留同宽占位槽，保证各 depth 标题对齐、缩进层级可见。 */}
-      {hasChildren ? (
-        <Tip content={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              onToggleChildren?.();
-            }}
-            className={`flex w-[15px] shrink-0 self-center items-center justify-center rounded transition ${
-              childrenCollapsed
-                ? 'text-accent hover:bg-accent-soft/40'
-                : 'text-ink-faint hover:bg-bg-active hover:text-ink'
-            }`}
-          >
-            <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
-          </button>
-        </Tip>
-      ) : (
-        <span className="w-[15px] shrink-0 self-center" />
-      )}
-      {/* 分支会话（fork/chained）前缀：会话显其 engine 图标，让用户在侧栏
-          任意位置一眼分辨该分支用的是哪台引擎（即便跨引擎切换，codex→kimi
-          的 chained fork 也各自带角标）。普通 root 会话不加，保持标题区干净；
-          group 头部 "..." 的 EnginePick 已能新建时定引擎，无需每行都标。
-          isBranch 由 ArrangedRows 按实时嵌套深度传入：父归档后被投影到最近
-          可见祖先下（仍显图标）；整链不可见才兜底 root（隐藏角标），与层级一致。
-          active 态下随父文本一同切到高亮色。 */}
-      {isBranch && (
-        <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
-      )}
-      <Tip
-        content={<span className="break-words text-[11.5px] leading-relaxed text-ink">{meta.title}</span>}
-        delay={500}
-        onlyOverflow
-        side="top"
-        align="start"
+      {/* 会话交互卡片：随 depth 真正向右缩进，hover/active 高亮严格局限在卡片自身范围内 */}
+      <div
+        onClick={onClick}
+        style={{ marginLeft: depth > 0 ? `${depth * RAIL_STEP}px` : undefined }}
+        className={`group relative flex min-w-0 flex-1 cursor-pointer items-baseline gap-2 rounded-md py-1.5 px-2 text-ui text-ink transition-colors ${
+          active ? 'bg-bg-active' : 'hover:bg-bg-hover'
+        }`}
       >
-        <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
-      </Tip>
-      {/* 赛马标识：名下发起过赛马时显示，活跃态金色高亮、已完赛浅灰，Tip 显示任务名 */}
-      {hasRace && (
-        <Tip content={t('raceSessionBadgeTip', { prompt: sessionRace.prompt })}>
-          <span className="flex shrink-0 self-center items-center justify-center">
-            <RaceHorse
-              size={13}
-              strokeWidth={1.7}
-              className={`shrink-0 ${raceActive ? 'text-accent' : 'text-ink-faint'}`}
-            />
-          </span>
-        </Tip>
-      )}
-      {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
-          不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
-          金色，均在 17px 槽位加圆形无界底衬（.wt-branch-badge，无边框），让 13px 小图标
-          在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
-          （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
-          点击直达合流面板。 */}
-      {meta.worktree && (
-        <Tip content={wtTip}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              useChatStore.getState().openWorktreeMerge(meta.id);
+
+        {/* 父分支展开且下方紧邻子分支时，从小箭头向下引出微导轨，无缝衔接子节点。
+            **必须画在卡片层内**（本元素的子节点）：卡片是 positioned（relative），同一层叠
+            上下文内的 positioned 元素按**树序**绘制 —— 把它留在卡片之前作兄弟，卡片
+            active/hover 的背景会按树序把整段盖掉（旧版高亮铺满整行时它在行子层、反而是可见的，
+            这次把高亮收进卡片后就轮到了它）。左缘取 RAIL_BASE_X（卡片左边缘 +15px = 折叠槽中心），
+            与下一层干线 X = RAIL_BASE_X + depth * RAIL_STEP 同轴 —— 几何契约见 arrange.test。 */}
+        {hasChildren && !childrenCollapsed && hasChildRowBelow && (
+          <span
+            data-rail-connector=""
+            className="pointer-events-none absolute w-px"
+            style={{
+              left: RAIL_BASE_X,
+              top: 22,
+              bottom: 0,
+              background: RAIL_LINE_COLOR,
             }}
-            aria-label={wtTip}
-            className={`flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center transition ${
-              wtTone
-                ? `wt-branch-badge ${wtTone === 'conflict' ? 'wt-branch-badge--conflict' : 'wt-branch-badge--pending'}`
-                : 'rounded-md p-0.5 hover:bg-bg-active'
-            }`}
-          >
-            <GitBranch size={13} className={`shrink-0 ${wtTone ? '' : 'text-ink-faint'}`} />
-          </button>
-        </Tip>
-      )}
-      {meta.locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
-      {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
-          报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
-          未读（已完成未查看）金色实心点；否则显相对时间。定宽 w-6 靠右对齐，
-          使左侧分支徽标（GitBranch）不随时间长短（1m vs 13m）忽左忽右、垂直贯通对齐。 */}
-      <span className={`flex w-6 shrink-0 self-center items-center justify-end ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
-        <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
-      </span>
-      {meta.pinned && (
-        <Tip content={t('unpinChat')}>
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              void useChatStore.getState().pinSession(meta.id, false);
-            }}
-            className="hidden h-[17px] w-[17px] self-center items-center justify-center rounded-md p-0.5 text-ink-faint transition group-hover:flex hover:bg-bg-active hover:text-ink"
-          >
-            <PinOff size={13} />
-          </button>
-        </Tip>
-      )}
-      <span className={`${confirming ? 'flex' : 'hidden group-hover:flex'} w-6 shrink-0 self-center items-center justify-end`}>
-        <Tip content={blocked ? (archiveTitle ?? t('archiveBlockedBusy')) : confirming ? t('confirmArchive') : t('archive')}>
-          <button
-            onClick={onArchive}
-            disabled={blocked}
-            onMouseLeave={() => {
-              clearTimeout(timer.current);
-              setConfirming(false);
-            }}
-            className={`flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 transition ${blocked
-                ? 'cursor-not-allowed text-ink-faint opacity-40'
-                : confirming
-                  ? 'bg-warn/15 text-warn'
-                  : 'text-ink-faint hover:text-ink'
+            aria-hidden="true"
+          />
+        )}
+        {/* 嵌套子分支折叠箭头：收起/展开全部后代行（fork 父子嵌套）。
+            有子分支的行展示折叠按钮；无子分支的根会话保留 15px 占位槽使标题与有分支的根行对齐；
+            而无子分支的分支会话（isBranch=true）直接省略该空白占位槽，使 EngineIcon 紧贴
+            卡片前部（左侧仅留 8px 内边距），实现导轨引线与引擎图标紧密咬合，彻底消除 31px 虚空。 */}
+        {hasChildren ? (
+          <Tip content={childrenCollapsed ? t('branchExpand') : t('branchCollapse')}>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleChildren?.();
+              }}
+              className={`flex w-[15px] shrink-0 self-center items-center justify-center rounded transition ${
+                childrenCollapsed
+                  ? 'text-accent hover:bg-accent-soft/40'
+                  : 'text-ink-faint hover:bg-bg-active hover:text-ink'
               }`}
-          >
-            {confirming ? <Check size={13} /> : <Archive size={13} />}
-          </button>
+            >
+              <ChevronRight size={11} className={`transition-transform ${childrenCollapsed ? '' : 'rotate-90'}`} />
+            </button>
+          </Tip>
+        ) : isBranch ? null : (
+          <span className="w-[15px] shrink-0 self-center" />
+        )}
+        {/* 分支会话（fork/chained）前缀：会话显其 engine 图标，让用户在侧栏
+            任意位置一眼分辨该分支用的是哪台引擎（即便跨引擎切换，codex→kimi
+            的 chained fork 也各自带角标）。普通 root 会话不加，保持标题区干净；
+            group 头部 "..." 的 EnginePick 已能新建时定引擎，无需每行都标。
+            isBranch 由 ArrangedRows 按实时嵌套深度传入：父归档后被投影到最近
+            可见祖先下（仍显图标）；整链不可见才兜底 root（隐藏角标），与层级一致。
+            active 态下随父文本一同切到高亮色。 */}
+        {isBranch && (
+          <EngineIcon engine={meta.engine} size={12} className="shrink-0 self-center text-ink-soft" />
+        )}
+        <Tip
+          content={<span className="break-words text-[11.5px] leading-relaxed text-ink">{meta.title}</span>}
+          delay={500}
+          onlyOverflow
+          side="top"
+          align="start"
+        >
+          <span className="min-w-0 flex-1 leading-[20px] truncate">{meta.title}</span>
         </Tip>
-      </span>
+        {/* 赛马标识：名下发起过赛马时显示，活跃态金色高亮、已完赛浅灰，Tip 显示任务名 */}
+        {hasRace && (
+          <Tip content={t('raceSessionBadgeTip', { prompt: sessionRace.prompt })}>
+            <span className="flex shrink-0 self-center items-center justify-center">
+              <RaceHorse
+                size={13}
+                strokeWidth={1.7}
+                className={`shrink-0 ${raceActive ? 'text-accent' : 'text-ink-faint'}`}
+              />
+            </span>
+          </Tip>
+        )}
+        {/* 隔离 worktree 会话徽标：归进源项目组（分组键 = repoRoot）。有待合流代码时
+            不止换色 —— 冲突中（merging）琥珀、待合流提交/未提交改动（ahead/dirty）
+            金色，均在 17px 槽位加圆形无界底衬（.wt-branch-badge，无边框），让 13px 小图标
+            在密集列表里一眼可辨；干净态不加底衬保持中性灰。色调由 CSS 类统一给
+            （含浅色肤 --warn 兜底），故有色调时图标不再自带 text-* 色。Tip 详述状态，
+            点击直达合流面板。 */}
+        {meta.worktree && (
+          <Tip content={wtTip}>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                useChatStore.getState().openWorktreeMerge(meta.id);
+              }}
+              aria-label={wtTip}
+              className={`flex h-[17px] w-[17px] shrink-0 self-center items-center justify-center transition ${
+                wtTone
+                  ? `wt-branch-badge ${wtTone === 'conflict' ? 'wt-branch-badge--conflict' : 'wt-branch-badge--pending'}`
+                  : 'rounded-md p-0.5 hover:bg-bg-active'
+              }`}
+            >
+              <GitBranch size={13} className={`shrink-0 ${wtTone ? '' : 'text-ink-faint'}`} />
+            </button>
+          </Tip>
+        )}
+        {meta.locked && <Lock size={11} className="shrink-0 self-center text-ink-faint" />}
+        {/* 右侧状态位（codex 风）：运行中灰色菜单 / 待回答黄色问号 /
+            报错红色叹号 / 名下赛马待处理或进行中（会话自身空闲时）/
+            未读（已完成未查看）金色实心点；否则显相对时间。定宽 w-6 靠右对齐，
+            使左侧分支徽标（GitBranch）不随时间长短（1m vs 13m）忽左忽右、垂直贯通对齐。 */}
+        <span className={`flex w-6 shrink-0 self-center items-center justify-end ${confirming ? 'hidden' : 'group-hover:hidden'}`}>
+          <RowIndicator meta={meta} raceHint={raceHint} dispatching={dispatching} />
+        </span>
+        {meta.pinned && (
+          <Tip content={t('unpinChat')}>
+            <button
+              onClick={(e) => {
+                e.stopPropagation();
+                void useChatStore.getState().pinSession(meta.id, false);
+              }}
+              className="hidden h-[17px] w-[17px] self-center items-center justify-center rounded-md p-0.5 text-ink-faint transition group-hover:flex hover:bg-bg-active hover:text-ink"
+            >
+              <PinOff size={13} />
+            </button>
+          </Tip>
+        )}
+        <span className={`${confirming ? 'flex' : 'hidden group-hover:flex'} w-6 shrink-0 self-center items-center justify-end`}>
+          <Tip content={blocked ? (archiveTitle ?? t('archiveBlockedBusy')) : confirming ? t('confirmArchive') : t('archive')}>
+            <button
+              onClick={onArchive}
+              disabled={blocked}
+              onMouseLeave={() => {
+                clearTimeout(timer.current);
+                setConfirming(false);
+              }}
+              className={`flex h-[17px] w-[17px] items-center justify-center rounded-md p-0.5 transition ${blocked
+                  ? 'cursor-not-allowed text-ink-faint opacity-40'
+                  : confirming
+                    ? 'bg-warn/15 text-warn'
+                    : 'text-ink-faint hover:text-ink'
+                }`}
+            >
+              {confirming ? <Check size={13} /> : <Archive size={13} />}
+            </button>
+          </Tip>
+        </span>
+      </div>
     </div>
   );
 }
