@@ -83,7 +83,51 @@ describe('RaceStatusPill · 归属过滤', () => {
     const config = makeRace({ id: 'config', parentSessionId: 'host', stage: 'config', updatedAt: 88 });
     const running = makeRace({ id: 'running', parentSessionId: 'host', stage: 'building', updatedAt: 77 });
     expect(activeComposerRace([done, config, running], 'host')?.id).toBe('running');
-    expect(activeComposerRace([done, config], 'host')).toBeUndefined();
+  });
+
+  it('未完成优先；无未完成时回落到「需要人工处理的终态」（修复预算耗尽未交付）', () => {
+    // 2026-09-26 语义变更：终态未交付此前从对话页彻底消失（桌面 pill 静默），
+    // 而手机端同时提示「需要处理」—— 同一事实两端相反。现在桌面也浮现它。
+    const undelivered = makeRace({
+      id: 'undelivered',
+      parentSessionId: 'host',
+      stage: 'done',
+      delivered: false,
+      outcome: 'undelivered',
+      updatedAt: 99,
+    });
+    expect(activeComposerRace([undelivered], 'host')?.id).toBe('undelivered');
+    // 有未完成场次时仍以未完成为准（不抢现场）。
+    const running = makeRace({ id: 'running', parentSessionId: 'host', stage: 'building', updatedAt: 50 });
+    expect(activeComposerRace([undelivered, running], 'host')?.id).toBe('running');
+  });
+
+  it('用户中止（aborted）/正常交付的终态不浮现 —— 不需要任何动作', () => {
+    const aborted = makeRace({
+      id: 'aborted',
+      parentSessionId: 'host',
+      stage: 'done',
+      delivered: false,
+      outcome: 'aborted',
+      updatedAt: 99,
+    });
+    const delivered = makeRace({
+      id: 'delivered',
+      parentSessionId: 'host',
+      stage: 'done',
+      delivered: true,
+      outcome: 'delivered',
+      updatedAt: 98,
+    });
+    expect(activeComposerRace([aborted, delivered], 'host')).toBeUndefined();
+  });
+
+  it('终态未交付的色调/标题/动作走「待处理 + 放行」档', () => {
+    const r = makeRace({ stage: 'done', delivered: false, outcome: 'undelivered' });
+    expect(pillToneForRace(r, undefined)).toBe('attention');
+    expect(pillTitleKeyForRace(r, undefined)).toBe('raceStatusUndelivered');
+    expect(pillActionKeyForRace(r, 'attention')).toBe('raceStatusActionRelease');
+    expect(pillShortActionKeyForRace(r, 'attention')).toBe('raceStatusGoRelease');
   });
 });
 

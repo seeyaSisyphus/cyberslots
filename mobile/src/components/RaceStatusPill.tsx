@@ -24,7 +24,7 @@ import type {
   RemoteRaceStage,
 } from '../rpc/protocol';
 import { fmtElapsedClock } from '@shared/format';
-import { isTerminalStage } from '@shared/race';
+import { isTerminalStage, raceTerminalNeedsAttention } from '@shared/race';
 
 export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
 
@@ -65,7 +65,9 @@ export function activeMobileRace(races: readonly RemoteRaceGroup[] | undefined, 
 
 export function mobileRaceTone(race: RemoteRaceGroup): MobileRaceTone {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'error';
-  if (isTerminalStage(race.stage) && !race.delivered) return 'error';
+  // 终态未交付：只有「修复预算耗尽」才是 error 档（需要人决策）；用户中止
+  // 是自己停的 → done 档。旧实现用裸 `!delivered` 把两者混为一谈。
+  if (raceTerminalNeedsAttention(race)) return 'error';
   if (race.interrupted || race.awaitingDecision || race.awaitingFinalize) return 'attention';
   if (isTerminalStage(race.stage)) return 'done';
   return 'running';
@@ -82,7 +84,7 @@ export type MobileRaceTitleKey =
 
 export function mobileRaceTitleKey(race: RemoteRaceGroup): MobileRaceTitleKey {
   if (race.error || Object.values(race.roleViews).some((v) => v?.status === 'error')) return 'racePillError';
-  if (isTerminalStage(race.stage) && !race.delivered) return 'racePillUndelivered';
+  if (raceTerminalNeedsAttention(race)) return 'racePillUndelivered';
   if (isTerminalStage(race.stage)) return 'racePillDone';
   if (race.interrupted) return 'racePillInterrupted';
   if (race.awaitingDecision) return 'racePillDecision';
@@ -247,7 +249,9 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   const stageLabel = currentRole
     ? t('raceRoleSessionBanner', { role: t(MOBILE_ROLE_KEYS[currentRole]) })
     : tone === 'error'
-      ? t('racePillError')
+      // 判据与 mobileRaceTitleKey 同源（该函数此前只有单测在调，组件内是另
+      // 一份手写内联链 —— 两份口径迟早分叉）。这里按 key 取文案，消掉重复。
+      ? t(mobileRaceTitleKey(race))
       : race.interrupted
         ? t('racePillStopped')
         : race.awaitingDecision || race.awaitingFinalize

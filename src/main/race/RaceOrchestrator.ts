@@ -24,6 +24,7 @@ import type {
   RaceCreateRequest,
   RaceEvent,
   RaceGroup,
+  RaceOutcome,
   RaceRepairDecision,
   RaceRepairRound,
   RaceRole,
@@ -32,7 +33,7 @@ import type {
   RaceWorkStage,
   RacerRole,
 } from '@shared/race';
-import { RACER_ROLES, resolveRoleMode } from '@shared/race';
+import { RACER_ROLES, raceOutcome, resolveRoleMode } from '@shared/race';
 import { log } from '../log/logger';
 import {
   auditPrompt,
@@ -563,18 +564,40 @@ export class RaceOrchestrator {
     void this.safe(g.id, () => this.runPlanning(g));
   }
 
-  /** Abort a race (best-effort): mark done; role sessions are left intact. */
+  /** Abort a race (best-effort): mark done; role sessions are left intact.
+   *
+   *  **必须同时切断在途阶段链**：`runAuditing`/`runRepair` 的入口没有 done/gen
+   *  守卫（gen 只护着 planning/rebuttal），若只盖章不唤醒，在途回合正常收尾后
+   *  链会继续推进 —— 把已 done 的赛马 `setStage` 回工作阶段，极端路径下会被
+   *  审计通过分支自行为 `finish(delivered)`，把「用户主动中止」翻案成「已交付」。
+   *  唤醒 = 让 `runTurn` 的等待以 superseded 静默退场（与剔除选手同语义）。 */
   cancel(raceId: string): void {
     const g = this.groups.get(raceId);
     if (!g) return;
-    this.finish(g, false);
+    this.gen.set(g.id, (this.gen.get(g.id) ?? 0) + 1);
+    for (const sid of Object.values(g.sessions)) {
+      if (!sid || !this.pendingTurns.has(sid)) continue;
+      this.host.cancelTurn(sid);
+      this.pendingTurns.get(sid)?.();
+      this.pendingTurns.delete(sid);
+    }
+    this.finish(g, 'aborted');
   }
 
   /** 审计未通过但执行者坚持当前实现时，由用户人工放行：叫停当前审计/修复
-   *  回合，把当前改动按"已交付"结束，不再继续审计-修复循环。 */
+   *  回合，把当前改动按"已交付"结束，不再继续审计-修复循环。
+   *
+   *  门卫按**终局性质**而不是 stage 判：只有「修复预算耗尽未交付」该放行。
+   *  若改成「删掉 `stage === 'done'`」，则「用户中止 + 此前已有失败审计」的场次
+   *  恰好满足 `!audit.passed && !delivered` → 中止场次会冒出放行按钮，一按就把
+   *  「我自己停的」标成「已交付（人工放行）」并把产物回流宿主对话。 */
   overrideAudit(raceId: string): void {
     const g = this.groups.get(raceId);
-    if (!g || g.stage === 'done' || !g.audit || g.audit.passed || g.delivered) return;
+    if (!g || !g.audit || g.audit.passed || g.delivered) return;
+    const outcome = raceOutcome(g);
+    // 未终结：正常流程中的人工放行（审计 FAIL 后的回环窗口）。
+    // 已终结：仅「预算耗尽未交付」可事后放行。
+    if (outcome !== undefined && outcome !== 'undelivered') return;
     for (const role of ['builder', 'auditor'] as const) {
       const sid = g.sessions[role];
       if (!sid || !this.pendingTurns.has(sid)) continue;
@@ -583,8 +606,8 @@ export class RaceOrchestrator {
       this.pendingTurns.delete(sid);
     }
     g.auditOverridden = true;
-    log.info('race', 'audit overridden by user', { raceId });
-    this.finish(g, true);
+    log.info('race', 'audit overridden by user', { raceId, from: outcome ?? 'running' });
+    this.finish(g, 'overridden');
   }
 
   /**
@@ -1071,8 +1094,8 @@ export class RaceOrchestrator {
       body: verdict.body,
       repairRound: g.repairRound,
     });
-    if (verdict.passed) return this.finish(g, true);
-    if (g.repairRound >= g.maxRepairRounds) return this.finish(g, false);
+    if (verdict.passed) return this.finish(g, 'delivered');
+    if (g.repairRound >= g.maxRepairRounds) return this.finish(g, 'undelivered');
     await this.runRepair(g, g.audit);
   }
 
@@ -1164,10 +1187,14 @@ export class RaceOrchestrator {
     ));
   }
 
-  private finish(g: RaceGroup, delivered: boolean): void {
-    g.delivered = delivered;
+  /** 收官并盖章终局性质。`outcome` 必须由调用方明确传入 —— 四类终局里
+   *  「用户中止」与「修复预算耗尽」在 `delivered` 上同为 false，靠既有字段
+   *  事后无法区分（见 {@link RaceOutcome}），这个字段是唯一的记录点。 */
+  private finish(g: RaceGroup, outcome: RaceOutcome): void {
+    g.outcome = outcome;
+    g.delivered = outcome === 'delivered' || outcome === 'overridden';
     this.setStage(g, 'done');
-    this.host.emit(g.id, { type: 'race.done', delivered, overridden: g.auditOverridden });
+    this.host.emit(g.id, { type: 'race.done', delivered: g.delivered, overridden: g.auditOverridden });
   }
 
   // ------------------------------------------------------------- helpers
@@ -1279,6 +1306,20 @@ export class RaceOrchestrator {
   }
 
   private setStage(g: RaceGroup, stage: RaceStage): void {
+    // done 是**硬终态**：赛马一旦收官，任何在途阶段链都不许把它推回工作阶段
+    // （否则「用户中止」会被在途回合翻案成「已交付」，见 cancel() 注释）。
+    // 这是不变量守卫，不是入口约定 —— 入口门卫挡不住已经在跑的链。
+    // 将来若要支持「未交付后重开」，走显式 reopen()（清 outcome 再进工作阶段），
+    // 不要放开这道闸。
+    if (g.stage === 'done' && stage !== 'done' && stage !== 'config') {
+      log.warn('race', 'stage transition refused: race already finished', {
+        raceId: g.id,
+        from: g.stage,
+        to: stage,
+        outcome: g.outcome,
+      });
+      return;
+    }
     this.settleStageTimer(g); // 先结转上一阶段的墙钟增量
     log.info('race', 'stage transition', { raceId: g.id, from: g.stage, to: stage, repairRound: g.repairRound });
     g.stage = stage;

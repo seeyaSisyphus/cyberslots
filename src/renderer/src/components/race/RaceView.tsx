@@ -15,7 +15,7 @@ import { RaceHorse } from '../RaceHorse';
 
 import type { EngineId } from '@shared/types';
 import type { RaceGroup, RaceRole, RaceStage, RacerRole } from '@shared/race';
-import { RACER_ROLES } from '@shared/race';
+import { RACER_ROLES, raceOutcome } from '@shared/race';
 import { raceRoleKey, raceStageKey, useT, type MsgKey } from '../../i18n';
 import { MdFenceScope } from '../../mdFence';
 import { repairStrayFence } from '@shared/mdFence';
@@ -747,7 +747,7 @@ export function AuditCard({ race, review = false, layout }: { race: RaceGroup; r
           )}
         </>
       ) : null}
-      {!review && audit && !audit.passed && race.stage !== 'done' && !race.delivered && (
+      {!review && audit && !audit.passed && !race.delivered && (
         <div className="mt-3 flex shrink-0 flex-wrap items-center gap-2 border-t border-line pt-3">
           <Tip content={t('raceOverrideAuditTitle')}>
             <button
@@ -831,7 +831,11 @@ function BuilderSection({ race, review = false, hideAudit = false }: { race: Rac
             ? t('raceDoneDeliveredOverride')
             : race.delivered
               ? t('raceDoneDelivered')
-              : t('raceDoneEnded')}
+              : raceOutcome(race) === 'undelivered'
+                // 修复预算耗尽：与「用户中止」必须分开说 —— 前者可放行/可回看，
+                // 后者是用户自己停的。旧实现用一句 raceDoneEnded 把两类都吞了。
+                ? t('raceDoneUndelivered')
+                : t('raceDoneEnded')}
           <span className="ml-1 text-[12px] text-ink-faint">{t('raceDoneKept')}</span>
         </div>
         <RaceStatsCard race={race} />

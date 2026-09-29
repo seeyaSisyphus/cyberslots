@@ -84,8 +84,26 @@ describe('MobileRaceStatusPill · tone / title', () => {
     expect(mobileRaceTone(race)).toBe('running');
     expect(mobileRaceTitleKey(race)).toBe('racePillRunning');
   });
-  it('delivered=false (未交付意外终结) → error + racePillUndelivered', () => {
-    const race = makeRace({ stage: 'done', delivered: false });
+  it('修复预算耗尽未交付（outcome=undelivered）→ error + racePillUndelivered', () => {
+    const race = makeRace({ stage: 'done', delivered: false, outcome: 'undelivered' });
+    expect(mobileRaceTone(race)).toBe('error');
+    expect(mobileRaceTitleKey(race)).toBe('racePillUndelivered');
+  });
+  it('用户中止（outcome=aborted）→ done 档，不误报「需要处理」', () => {
+    // 语义变更（2026-09-26）：旧实现用裸 `!delivered` 把「中止」与「预算耗尽」
+    // 混为一谈，中止的场次也会提示「需要处理」而点进去没有动作。
+    const race = makeRace({ stage: 'done', delivered: false, outcome: 'aborted' });
+    expect(mobileRaceTone(race)).toBe('done');
+    expect(mobileRaceTitleKey(race)).toBe('racePillDone');
+  });
+  it('旧数据回落：审计未通过 + 轮次用满 → undelivered（跨版本中继兼容）', () => {
+    const race = makeRace({
+      stage: 'done',
+      delivered: false,
+      audit: { passed: false, issues: ['x'], hasBody: false },
+      repairRound: 3,
+      maxRepairRounds: 3,
+    });
     expect(mobileRaceTone(race)).toBe('error');
     expect(mobileRaceTitleKey(race)).toBe('racePillUndelivered');
   });

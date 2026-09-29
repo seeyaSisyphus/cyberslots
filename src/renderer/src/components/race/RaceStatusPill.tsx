@@ -11,7 +11,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { ArrowUpRight, ChevronRight } from 'lucide-react';
 
 import type { RaceGroup, RaceRole } from '@shared/race';
-import { raceAwaitingDecision } from '@shared/race';
+import { raceAwaitingDecision, raceTerminalNeedsAttention } from '@shared/race';
 import type { SessionMeta, SessionStatus, UnifiedMessage } from '@shared/types';
 
 import { raceRoleKey, raceStageKey, useT } from '../../i18n';
@@ -40,14 +40,24 @@ export function racesForComposer(races: readonly RaceGroup[], sessionId: string)
     .sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
-/** 取最近一场「未完成且已越过 config」的赛马；没有则 undefined。 */
+/** 取最近一场「未完成且已越过 config」的赛马；没有则 undefined。
+ *
+ *  未完成优先；**没有未完成的则回落到「需要人工处理的终态」**（修复预算耗尽
+ *  未交付）—— 否则这类场次在对话页完全消失（事故：桌面 pill 静默、手机却提示
+ *  「需要处理」，同一事实两端结论相反）。判据走 {@link raceOutcome} 单一真源，
+ *  用户中止（aborted）不在此列（是自己停的，无需动作）。 */
 export function activeComposerRace(races: readonly RaceGroup[], sessionId: string): RaceGroup | undefined {
-  return racesForComposer(races, sessionId).find((r) => r.stage !== 'done' && r.stage !== 'config');
+  const mine = racesForComposer(races, sessionId);
+  const unfinished = mine.find((r) => r.stage !== 'done' && r.stage !== 'config');
+  if (unfinished) return unfinished;
+  return mine.find((r) => raceTerminalNeedsAttention(r));
 }
 
-/** pill 色调：error > 待人工（中断/待决策/待定稿） > 运行中。 */
+/** pill 色调：error > 待人工（中断/待决策/待定稿/终态未交付） > 运行中。 */
 export function pillToneForRace(race: RaceGroup, error: string | undefined): RacePillTone {
   if (error) return 'error';
+  // 终态未交付（修复预算耗尽）需要人决策 → 与中断同档「待处理」。
+  if (raceTerminalNeedsAttention(race)) return 'attention';
   if (race.interrupted) return 'attention';
   if (race.stage === 'judging') {
     if (raceAwaitingDecision(race)) return 'attention';
@@ -61,11 +71,14 @@ export type RacePillTitleKey =
   | 'raceStatusDecision'
   | 'raceStatusFinalize'
   | 'raceStatusInterrupted'
+  | 'raceStatusUndelivered'
   | 'raceStatusError';
 
 /** 标题键选择（纯函数，供单测）。 */
 export function pillTitleKeyForRace(race: RaceGroup, error: string | undefined): RacePillTitleKey {
   if (error) return 'raceStatusError';
+  // 终态未交付：必须与「已结束」区分（旧实现用一句 raceDoneEnded 吞掉了它）。
+  if (raceTerminalNeedsAttention(race)) return 'raceStatusUndelivered';
   if (race.interrupted) return 'raceStatusInterrupted';
   if (race.stage === 'judging') {
     if (raceAwaitingDecision(race)) return 'raceStatusDecision';
@@ -78,12 +91,14 @@ export type RacePillActionKey =
   | 'raceStatusActionDecision'
   | 'raceStatusActionFinalize'
   | 'raceStatusActionResume'
+  | 'raceStatusActionRelease'
   | 'raceStatusActionError'
   | 'raceStatusActionOpen';
 
 /** 右侧 icon-only 按钮的 tooltip 文案键。 */
 export function pillActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillActionKey {
   if (tone === 'error') return 'raceStatusActionError';
+  if (raceTerminalNeedsAttention(race)) return 'raceStatusActionRelease';
   if (race.interrupted) return 'raceStatusActionResume';
   if (race.stage === 'judging') {
     if (raceAwaitingDecision(race)) return 'raceStatusActionDecision';
@@ -96,11 +111,13 @@ export type RacePillShortActionKey =
   | 'raceStatusGoDecision'
   | 'raceStatusGoFinalize'
   | 'raceStatusGoResume'
+  | 'raceStatusGoRelease'
   | 'raceStatusGoError';
 
 /** 非运行态右侧文字按钮的短文案键。 */
 export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillShortActionKey | undefined {
   if (tone === 'error') return 'raceStatusGoError';
+  if (raceTerminalNeedsAttention(race)) return 'raceStatusGoRelease';
   if (race.interrupted) return 'raceStatusGoResume';
   if (race.stage === 'judging') {
     if (raceAwaitingDecision(race)) return 'raceStatusGoDecision';

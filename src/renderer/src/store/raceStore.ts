@@ -11,6 +11,7 @@
 import { create } from 'zustand';
 
 import type { RaceAdoptStrategy, RaceEventEnvelope, RaceGroup, RacePreJudgeMode, RaceRole, RaceRoleConfig, RaceRoleConfigs, RaceStage } from '@shared/race';
+import { raceOutcome } from '@shared/race';
 import { raceRoleKey, translate } from '../i18n';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
@@ -195,7 +196,9 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
                 ? translate('raceAnnounceDoneDeliveredOverride', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
                 : event.delivered
                 ? translate('raceAnnounceDoneDelivered', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
-                : translate('raceAnnounceDoneEnded', { prompt: g.prompt.slice(0, 40) }),
+                : raceOutcome(g) === 'undelivered'
+                ? translate('raceAnnounceDoneUndelivered', { prompt: g.prompt.slice(0, 40) })
+                : translate('raceAnnounceDoneAborted', { prompt: g.prompt.slice(0, 40) }),
             );
           });
         } else if (parentSessionId) {
@@ -206,7 +209,9 @@ function applyRaceEvent(set: SetFn, envelope: RaceEventEnvelope): void {
               ? translate('raceAnnounceDoneDeliveredOverride', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
               : event.delivered
               ? translate('raceAnnounceDoneDelivered', { prompt: g.prompt.slice(0, 40), v: g.finalPlanVersion })
-              : translate('raceAnnounceDoneEnded', { prompt: g.prompt.slice(0, 40) }),
+              : raceOutcome(g) === 'undelivered'
+                ? translate('raceAnnounceDoneUndelivered', { prompt: g.prompt.slice(0, 40) })
+                : translate('raceAnnounceDoneAborted', { prompt: g.prompt.slice(0, 40) }),
           );
         }
         break;

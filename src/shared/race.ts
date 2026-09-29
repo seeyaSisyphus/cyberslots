@@ -115,6 +115,76 @@ export function isTerminalStage(stage: RaceStage): boolean {
 }
 
 /**
+ * 终局性质 —— 一场赛马**为什么**结束。与 `stage`（跑到哪一步）正交：
+ * `stage === 'done'` 只说明「不再有引擎工作」，说不出「是交付了、被人放行了、
+ * 还是修复预算烧完了」。
+ *
+ * 为什么必须单列一个字段而不能从 `delivered` 推：`finish()` 的四个调用点里，
+ * 「用户主动中止」（`cancel()`）与「修复预算耗尽」的产物**逐字段相同**
+ *（`delivered:false` + 最近一次 FAIL 的 `audit` + `repairRound === max`）——
+ * 前者用户自己停的、不需要任何动作，后者需要人工决策。`cancel()` 无门卫，
+ * 可以在最后一轮修复/审计进行中被调用，这个窗口是分钟级的真实窗口。
+ * 靠既有字段无论怎么派生都会把「中止」误判成「待处理」。
+ *
+ * 双端（桌面 RaceGroup / 手机 RemoteRaceGroup）共用同一枚举，判定一律走
+ * {@link raceOutcome}，禁止各自手写 `stage !== 'done'` 之类的谓词 ——
+ * 桌面 `activeComposerRace` 与手机 `HomePage` 曾因此对同一场赛马得出相反结论
+ * （桌面静默、手机显示「需要处理」）。
+ */
+export type RaceOutcome = 'delivered' | 'overridden' | 'undelivered' | 'aborted';
+
+/** `raceOutcome` 的最小结构子集（不把任一端协议类型带进本模块）。 */
+export interface RaceOutcomeLike {
+  stage: string;
+  /** 是否已作为成果交付。 */
+  delivered?: boolean;
+  /** 审计未通过但用户人工放行。 */
+  auditOverridden?: boolean;
+  /** 终局性质（新数据）；缺省 = 旧持久化数据，按 {@link raceOutcome} 的回落分支派生。 */
+  outcome?: RaceOutcome;
+  /** 最近一次审计结论（判「修复预算耗尽」用）。 */
+  audit?: { passed: boolean };
+  repairRound?: number;
+  maxRepairRounds?: number;
+}
+
+/**
+ * 终局性质判定（**跨端唯一真源**）。未终结返回 undefined。
+ *
+ * 优先读持久化的 `outcome`；缺失（旧盘数据 / 旧版桌面投影）时按现有字段回落
+ * —— 这个回落是**永久设施**而非临时脚手架：旧 races.json 会长期存在，且跨版本
+ * 中继（新手机连旧桌面）的投影里就是没有 outcome。
+ *
+ * 回落分支的已知误差：在「最后一轮修复/审计进行中」被用户中止的场次会被判成
+ * `undelivered`（多一次「待处理」提示）。该窗口无法用现有字段区分，代价有界
+ * （用户可关闭提示），故接受。
+ */
+export function raceOutcome(g: RaceOutcomeLike): RaceOutcome | undefined {
+  if (g.outcome) return g.outcome;
+  if (g.stage !== 'done') return undefined;
+  if (g.delivered) return g.auditOverridden ? 'overridden' : 'delivered';
+  // 修复预算耗尽：审计未通过且已用满轮次（`finish(g, false)` 只在 `:1065` 这一条
+  // 路径上带着「已用满」的现场）。其余未交付（用户中止 / 宿主被删收敛）→ aborted。
+  const exhausted =
+    g.audit != null &&
+    !g.audit.passed &&
+    typeof g.repairRound === 'number' &&
+    typeof g.maxRepairRounds === 'number' &&
+    g.repairRound >= g.maxRepairRounds;
+  return exhausted ? 'undelivered' : 'aborted';
+}
+
+/** 终局是否「需要人工决策」—— 只有修复预算耗尽未交付这一类。 */
+export function raceTerminalNeedsAttention(g: RaceOutcomeLike): boolean {
+  return raceOutcome(g) === 'undelivered';
+}
+
+/** 是否已终结（含收敛/中止）—— 语义等价 `isTerminalStage(g.stage)`，但吃最小结构。 */
+export function raceIsOver(g: RaceOutcomeLike): boolean {
+  return g.stage === 'done';
+}
+
+/**
  * 宿主对话已归档 → 赛马视为一并收纳：不进总控台泳道/待办列，
  * 也不计入角标。赛马寄生于宿主对话（侧栏无独立入口），归档宿主
  * 即用户对整条任务线「收起」的表达；还原宿主后赛马自动回来。
@@ -399,6 +469,11 @@ export interface RaceGroup {
   audit?: RaceAuditResult;
   /** 是否已作为成果交付（审计通过，或审计未通过但用户人工放行）。 */
   delivered?: boolean;
+  /** 终局性质（见 {@link RaceOutcome}）：由 `finish()` 的调用方明确盖章 ——
+   *  四类终局的产物在 `delivered` 上不可区分（中止与预算耗尽都是 false），
+   *  故必须显式记录「为什么结束」。缺省 = 旧持久化数据，读取方一律走
+   *  {@link raceOutcome} 的回落分支派生，不要直接读本字段。 */
+  outcome?: RaceOutcome;
   /** 审计未通过但用户人工放行交付（overrideAudit）。UI/结果卡片据此显示
    *  「人工放行」而非普通「已交付」，避免把流程放行误读为审计通过/已实施。 */
   auditOverridden?: boolean;

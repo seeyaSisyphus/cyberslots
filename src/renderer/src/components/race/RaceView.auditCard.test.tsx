@@ -15,6 +15,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RaceGroup } from '@shared/race';
 
 import { AuditCard } from './RaceView';
+import { useChatStore } from '../../store/chatStore';
 
 const roots: Root[] = [];
 
@@ -42,11 +43,12 @@ function race(partial: {
   stage?: RaceGroup['stage'];
   audit?: RaceGroup['audit'];
   delivered?: boolean;
+  roles?: RaceGroup['roles'];
 }): RaceGroup {
   return {
     id: 'r1',
     stage: partial.stage ?? 'done',
-    roles: {},
+    roles: partial.roles ?? {},
     sessions: {},
     audit: partial.audit,
     delivered: partial.delivered ?? false,
@@ -74,8 +76,10 @@ describe('AuditCard · 完成页三态', () => {
     expect(c.textContent).toContain('✗ 未通过 · 2 处问题');
     expect(c.textContent).toContain('零写盘被违反');
     expect(c.querySelector('svg.lucide-maximize2')).not.toBeNull();
-    // 放行按钮不出现在完成页。
-    expect(c.textContent).not.toContain('接受当前实现并交付');
+    // 放行按钮**出现在完成页**（2026-09-26 语义变更）：修复预算耗尽未交付的
+    // 场次此前在终态零可达动作（用户点进来什么也做不了），放行门卫已按终局
+    // 性质放开 —— 见 RaceOrchestrator.overrideAudit 与 rpcHandler 的同口径门卫。
+    expect(c.textContent).toContain('接受当前实现并交付');
 
     await act(async () => {
       (c.querySelector('svg.lucide-maximize2')!.closest('button') as HTMLElement).click();
@@ -119,6 +123,32 @@ describe('AuditCard · 完成页三态', () => {
       <AuditCard race={race({ stage: 'repairing', audit: failedAudit, delivered: true })} layout="dock" />,
     );
     expect(delivered.textContent).not.toContain('接受当前实现并交付');
+  });
+
+  it('claude 审计角色被网关转接时，标题位显示真实模型名而不是裸槽位名', async () => {
+    // 用户配了 ANTHROPIC_DEFAULT_SONNET_MODEL=deepseek-v4-pro：审计卡副标题必须
+    // 显示 deepseek-v4-pro。显示裸 sonnet 会被读成「跑的就是 Sonnet」——与真实
+    // 下发的网关模型不符（本用例锁的就是这条）。
+    useChatStore.setState({ claudeModelLabels: { sonnet: 'deepseek-v4-pro' } });
+    const c = await mount(
+      <AuditCard
+        race={race({ audit: passedAudit, roles: { auditor: { engine: 'claude', modelId: 'sonnet' } } as RaceGroup['roles'] })}
+        layout="done"
+      />,
+    );
+    expect(c.textContent).toContain('deepseek-v4-pro');
+    expect(c.textContent).not.toContain('sonnet');
+  });
+
+  it('claude 审计角色未配映射时回落内置友好名', async () => {
+    useChatStore.setState({ claudeModelLabels: null });
+    const c = await mount(
+      <AuditCard
+        race={race({ audit: passedAudit, roles: { auditor: { engine: 'claude', modelId: 'sonnet' } } as RaceGroup['roles'] })}
+        layout="done"
+      />,
+    );
+    expect(c.textContent).toContain('Claude Sonnet');
   });
 
   it('full 回看态：通过也展示正文与放大按钮', async () => {

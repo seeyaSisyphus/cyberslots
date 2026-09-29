@@ -10,6 +10,7 @@ import { useEffect, useState } from 'react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { BrandSpinner } from './BrandSpinner';
+import { MdInline } from './MdBody';
 import type { RemoteRaceArtifactKind, RemoteRaceGroup } from '../rpc/protocol';
 
 export default function RaceAuditCard({
@@ -77,8 +78,17 @@ export default function RaceAuditCard({
           {!audit.passed && audit.issues.length > 0 && (
             <div className="mt-1.5 space-y-1">
               {audit.issues.slice(0, 5).map((issue, i) => (
-                <div key={i} className="text-[11.5px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
-                  · {issue}
+                <div
+                  key={i}
+                  className="flex items-start gap-1 text-[11.5px] leading-relaxed"
+                  style={{ color: 'var(--ink-soft)' }}
+                >
+                  <span className="shrink-0 select-none" aria-hidden>·</span>
+                  {/* 条目是审计正文的列表项，含行内代码/加粗等 markdown ——
+                      必须走行内渲染管线，严禁纯文本直出（否则用户看到裸反引号）。 */}
+                  <div className="min-w-0 flex-1">
+                    <MdInline text={issue} />
+                  </div>
                 </div>
               ))}
               {audit.issues.length > 5 && audit.hasBody && (
@@ -94,7 +104,10 @@ export default function RaceAuditCard({
             </div>
           )}
           {/* 人工放行（条件与桌面同：未通过 && 未收官 && 未交付）；二段确认防误触 */}
-          {!audit.passed && stage !== 'done' && !race.delivered && (
+          {/* 放行门卫：按终局性质放行 —— 「修复预算耗尽未交付」在终态也要能放行
+              （旧实现被 stage !== 'done' 挡住，用户点进来零动作）。中止的场次
+              在服务端会被同口径门卫拒绝，这里不必重复判。 */}
+          {!audit.passed && !race.delivered && (
             <button
               type="button"
               disabled={sending}
