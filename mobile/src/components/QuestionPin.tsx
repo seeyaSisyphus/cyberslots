@@ -18,6 +18,10 @@ export interface QuestionPinProps {
   scrollRef: React.RefObject<HTMLDivElement>;
   messages: RemoteMessage[];
   hidden?: boolean;
+  /** 定位事务飞行中（SessionPage 下发的一次性展示态）。**只读展示开关**：
+   *  true 期间不播入场动画、冻结上推位移，避免定位过程中胶囊因目标切换重挂重播
+   *  造成的闪动。不写 scrollTop、不接管事务，也不影响上报的目标 id。 */
+  jumping?: boolean;
   onJump: (msgId: string) => void;
 }
 
@@ -26,6 +30,7 @@ export function QuestionPin({
   scrollRef,
   messages,
   hidden,
+  jumping,
   onJump,
 }: QuestionPinProps): JSX.Element | null {
   const t = useT();
@@ -114,13 +119,22 @@ export function QuestionPin({
     onJump(pinned.id);
   }, [pinned, onJump]);
 
+  // 飞行期冻结上推位移：进入 jumping 那一刻的取值，飞行期间不再随阈值抖动。
+  // pinned 与目标 push 照常持续计算（下一段 effect 保证不陈旧），只是**不显示**中间态；
+  // 释放后 shownPush 立刻回到最新 push（一次更新到位），ref 同步跟上供下次冻结取用。
+  const frozenPushRef = useRef(0);
+  useEffect(() => {
+    if (!jumping) frozenPushRef.current = push;
+  }, [jumping, push]);
+  const shownPush = jumping ? frozenPushRef.current : push;
+
   if (!pinned || hidden) return null;
 
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0 z-10 flex justify-end overflow-hidden pt-2 px-4">
       <div
         className="flex max-w-full justify-end"
-        style={push ? { transform: `translateY(${Math.round(push)}px)` } : undefined}
+        style={shownPush ? { transform: `translateY(${Math.round(shownPush)}px)` } : undefined}
       >
         <button
           key={pinned.id}
@@ -129,7 +143,9 @@ export function QuestionPin({
           onClick={jump}
           aria-label={t('pinnedQuestionJump')}
           title={t('pinnedQuestionJump')}
-          className={`${push === 0 ? 'question-pin ' : ''}pointer-events-auto max-w-[80vw] truncate rounded-full px-3.5 py-1.5 text-left text-[12px] shadow-sm transition active:scale-95`}
+          // 飞行期不走入场动画路径：`key={pinned.id}` 会随目标切换重挂并重播
+          // question-pin-in（胶囊自己在闪，与滚动无关的第二个闪动源）。
+          className={`${!jumping && shownPush === 0 ? 'question-pin ' : ''}pointer-events-auto max-w-[80vw] truncate rounded-full px-3.5 py-1.5 text-left text-[12px] shadow-sm transition active:scale-95`}
           style={{
             background: 'color-mix(in srgb, var(--bg-hover) 90%, transparent)',
             backdropFilter: 'blur(16px)',

@@ -52,6 +52,36 @@ type Geom = {
    * 前插补偿等）。这正是「让位闸门」要压到 0 的量 —— 事务自己的重定向/终局校正不算。
    */
   readonly unrelatedCancel: number;
+  /**
+   * **单次离散写入**造成的最大 scrollTop 位移（px）。验收口径里的「无 >60px 瞬移」
+   * 说的就是它：平滑动画是逐帧推进的（每帧位移 = 总距离 × 帧长/动画时长），按 40ms
+   * 采样去量会把「正常的一帧推进」误判成瞬移 —— 长距离定位时一帧本就可能上百 px。
+   * 真正的瞬移是**一次赋值**就跨过 >60px（`el.scrollTop = target` 的硬吸附）。
+   */
+  readonly maxWriteJump: number;
+  /** 逐次离散写入的 [写前, 请求值, 钳位后] 三元组（排查「谁挪了视口」时用）。 */
+  readonly writeTrace: Array<[number, number, number]>;
+  /**
+   * **视觉瞬移**口径：盯住一个对照节点（非目标），记录每次离散写入让它相对视口
+   * 移动了多少，取最大值。
+   *
+   * 为什么不能用 scrollTop 的原始位移（maxWriteJump）：同帧零位移补偿**故意**把
+   * scrollTop 移很大一段（上方插入多少就补多少），而对照物在屏幕上纹丝不动 ——
+   * 那是补偿不是瞬移。真正让用户「眼前一跳」的是对照物的视口坐标被某一次写入
+   * 挪走（预算耗尽后的硬吸附、腰斩后的重新起跳）。
+   */
+  readonly maxAnchorJump: number;
+  /**
+   * **>60px 视觉瞬移的次数**（对照节点被单次离散写入挪走 >60px 的次数）。
+   *
+   * 为什么是「次数」而不是「最大幅度」：既有设计里有一次**必需**的终局收口 ——
+   * 飞行前 2/3 预算用尽后，若内容真实改变了目标坐标，事务按契约做一次瞬时校正
+   *（`jumpTick` 的 `!retargetWindowOpen` 臂，方案「已知残留」明列）。它与本 bug
+   * 的区别是「**一次**且终局」，而 bug 形态是反复重启/来回甩。故判据取「次数」：
+   * ≤1 且其后视口不再移动 = 正常收口；多次 = 拉扯回归。
+   */
+  readonly bigAnchorJumps: number;
+  watchAnchor: (id: string) => void;
   setScrollTop: (v: number) => void;
   setOrder: (ids: string[]) => void;
   grow: (id: string, px: number) => void;
@@ -98,6 +128,18 @@ function buildShortConversation(): RemoteMessage[] {
 let geom: Geom;
 let allMessages: RemoteMessage[];
 let renderedIds: string[];
+/** K2 专用：非 null 时把 session.getMessages 的应答扣在闸里，由测试手动放行。 */
+let olderGate: Array<() => void> | null = null;
+
+/** 放行闸里扣住的全部应答（下一 tick 让 promise 落地）。 */
+async function releaseOlder(): Promise<void> {
+  const pending = olderGate ?? [];
+  olderGate = null;
+  await act(async () => {
+    for (const resolve of pending) resolve();
+    await Promise.resolve();
+  });
+}
 
 function installGeometry(): Geom {
   const heights = new Map<string, number>();
@@ -107,6 +149,16 @@ function installGeometry(): Geom {
   let smoothCalls = 0;
   let cancelCount = 0;
   let unrelatedCancel = 0;
+  let maxWriteJump = 0;
+  let maxAnchorJump = 0;
+  let bigAnchorJumps = 0;
+  let watchId: string | null = null;
+  const writeTrace: Array<[number, number, number]> = [];
+  /** 对照节点的当前视口偏移（未 watch 或未上屏时 null）。 */
+  const anchorOffset = (): number | null => {
+    if (!watchId || contentTop(watchId) < 0) return null;
+    return contentTop(watchId) - scrollTopValue;
+  };
   const writes: number[] = [];
   const roCbs = new Set<ResizeObserverCallback>();
 
@@ -130,6 +182,20 @@ function installGeometry(): Geom {
       }
       smooth = null;
       writes.push(v);
+      // 离散写入造成的瞬时位移（钳位后的真实落点差）：瞬移判据只看它。
+      // 动画推进（internal=true）不算 —— 它是逐帧演化的位移，不是「跳」。
+      const landed = v > maxScroll() ? maxScroll() : Math.max(0, v);
+      maxWriteJump = Math.max(maxWriteJump, Math.abs(landed - scrollTopValue));
+      writeTrace.push([scrollTopValue, v, landed]);
+      // 视觉瞬移：这一次写入把**对照节点**在屏幕上挪动了多少。
+      // 零位移补偿会移 scrollTop，但对照节点坐标同步平移 ⇒ 差值恒 ≈0，不计入。
+      const before = anchorOffset();
+      if (before != null) {
+        const after = contentTop(watchId!) - landed;
+        const moved = Math.abs(after - before);
+        maxAnchorJump = Math.max(maxAnchorJump, moved);
+        if (moved > 60) bigAnchorJumps += 1;
+      }
     }
     const next = v > maxScroll() ? maxScroll() : Math.max(0, v);
     if (next === scrollTopValue) return;
@@ -251,6 +317,23 @@ function installGeometry(): Geom {
     },
     get unrelatedCancel() {
       return unrelatedCancel;
+    },
+    get maxWriteJump() {
+      return maxWriteJump;
+    },
+    get writeTrace() {
+      return writeTrace;
+    },
+    get maxAnchorJump() {
+      return maxAnchorJump;
+    },
+    get bigAnchorJumps() {
+      return bigAnchorJumps;
+    },
+    watchAnchor: (id) => {
+      watchId = id;
+      maxAnchorJump = 0; // 换对照物即重新起算（旧基线对新节点无意义）
+      bigAnchorJumps = 0;
     },
     setScrollTop: (v) => write(v, false),
     setOrder: (ids) => {
@@ -465,7 +548,12 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       if (method === 'session.getMessages') {
         const offset = Math.max(0, p.offset ?? 0);
         const limit = Math.max(0, p.limit ?? 0);
-        return Promise.resolve({ total: allMessages.length, items: allMessages.slice(offset, offset + limit) });
+        // 可控在途闸（仅 K2 用）：断言期间把后续分页 RPC 扣住，就能精确摆出
+        // 「已 fetch 完成、提交前锁已激活」的竞态形态（自动续载是异步的，靠推进
+        // 时间凑不齐这个交叠）。gateOlder 为 null 时完全不介入。
+        const page = { total: allMessages.length, items: allMessages.slice(offset, offset + limit) };
+        const gate = olderGate;
+        return gate ? new Promise((resolve) => gate.push(() => resolve(page))) : Promise.resolve(page);
       }
       if (method === 'session.getMeta') {
         return Promise.resolve({ id: SID, engine: 'codex', title: '定位事务会话', cwd: '/test', status: 'idle', createdAt: 0, updatedAt: 0 });
@@ -477,6 +565,7 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
   });
 
   afterEach(() => {
+    olderGate = null;
     geom.restore();
     document.body.innerHTML = '';
     vi.clearAllTimers();
@@ -882,6 +971,290 @@ describe('SessionPage 定位事务（吸顶提问胶囊回跳）', () => {
       geom.fireResize();
       await pump(600);
       expect(distToBottom()).toBe(0); // 慢拖回底后跟随恢复
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 45_000);
+
+  // ────────────────────────────────────────────────────────────────────────
+  // K 组：首屏刚上屏即点（不等 900ms 后台续载）+ 自动续载闸门与释放恢复 +
+  // 无关 RO 不空烧重定向预算 + 救援页不被冻结。
+  //
+  // 现场：高延迟渐进首屏只上屏尾部 80 条；900ms 后 loadAllOlder 批量前插，其后
+  // 260ms 一页的 queueAutoLoad 逐页前插。用户在首屏刚出现（<900ms）就点胶囊时，
+  // 这些前插正落在飞行窗口里 —— 每页把内容整体下推、目标坐标随之漂移，事务的
+  // 重定向预算（JUMP_MAX_RETARGETS=6）被追着烧光后退化为瞬时吸附，与在途平滑
+  // 动画方向相反 ⇒ 用户看到的「一股上滑、一股下拉」。
+  // ────────────────────────────────────────────────────────────────────────
+
+  /**
+   * 采样**目标节点在视口内的偏移**（与落点判据 offsetOf 同一个量）。
+   *
+   * 为什么「无反向段」必须用它而不是 scrollTop：前插的同帧零位移补偿会**故意**改
+   * scrollTop（内容在上方插入多少就补多少），此刻视口视觉上是钉死不动的 —— 用
+   * scrollTop 序列量就会把这次零位移补偿误判成一大段反向位移。目标节点的视口偏移
+   * 才是用户真正看到的东西：它单调走向终态 = 视口单向平滑，它反复 = 拉扯。
+   */
+  async function sampleTargetOffsets(
+    host: HTMLElement,
+    id: string,
+    ms: number,
+    sliceMs = 40,
+  ): Promise<number[]> {
+    const out: number[] = [];
+    const push = (): void => {
+      const off = offsetOf(host, id);
+      if (off != null) out.push(off); // 节点尚未上屏的样本跳过（无从谈位移）
+    };
+    push();
+    let left = ms;
+    while (left > 0) {
+      const slice = Math.min(sliceMs, left);
+      left -= slice;
+      await settle(slice);
+      push();
+    }
+    return out;
+  }
+
+  /** 反向累计位移与最大单帧跳变。**方向感知**：本定位是向上飞行（scrollTop 递减），
+   *  故「反向」= 与净位移方向相反的增量（向下回退），而不是简单取 d<0 —— 那样会把
+   *  全部前进位移都算成反向段。 */
+  function reverseStats(seq: number[]): { back: number; maxJump: number; net: number } {
+    const net = seq[seq.length - 1] - seq[0];
+    const forward = net < 0 ? -1 : 1;
+    let back = 0;
+    let maxJump = 0;
+    for (let i = 1; i < seq.length; i += 1) {
+      const d = seq[i] - seq[i - 1];
+      if (d * forward < 0) back += Math.abs(d);
+      maxJump = Math.max(maxJump, Math.abs(d));
+    }
+    return { back, maxJump, net };
+  }
+
+  it('K1 首屏即点：飞行期视口单向平滑、无反向段/瞬移，auto 续载释放后恢复，无定时器泄漏', async () => {
+    // 只推进到首屏刚上屏：**刻意不等** 900ms 的 loadAllOlder 与 260ms 分页链，
+    // 这正是用户「刚进对话、胶囊刚出现就点」的时刻（现场路径）。
+    const { root, host } = await mountPage(60);
+    try {
+      seedHeights();
+      expect(renderedIds.length).toBeGreaterThan(0);
+      expect(geom.order.length).toBeLessThan(allMessages.length); // 前提：历史尚未拉齐
+
+      // 贴底态（用户刚进对话）→ 等胶囊出现（最后一条提问已滚出视口顶边）。
+      await scrollToBottomForReal(host);
+      await settle(40);
+      expect(await waitFor(host, 'button[aria-label="回到这条提问"]')).not.toBeNull();
+
+      const smoothBefore = geom.smoothCalls;
+      const heightBefore = geom.scrollHeight();
+      const getMsgsBefore = callMock.mock.calls.filter((c) => c[0] === 'session.getMessages').length;
+      // 视觉瞬移对照物：取目标**下方**一条稳定消息（不受本次定位落点影响的旁观者）。
+      // 它相对视口的坐标被某一次写入挪走 >60px = 用户眼里的「跳」。
+      const witnessId = renderedIds[renderedIds.length - 1];
+      expect(witnessId).toBeTruthy();
+
+      // ── 摆出竞态现场（本用例的判别力全靠它）────────────────────────────
+      // 后台自动续载是异步的：只推进时间并不能保证它的**回包**恰好落在飞行窗口里
+      //（实测那样跑 K1 全程 getMessages=0，即根本没碰到竞态 —— 用例会假绿）。
+      // 故把 auto 批的应答扣在闸里，等它真发出请求后点击建锁，再把这一批放行到飞行窗口内。
+      olderGate = [];
+      await settle(940);
+      expect(olderGate.length).toBeGreaterThan(0); // 前提：确有一批 auto 已在途
+
+      expect(clickPin(host)).toBe(true);
+      const id = flashId(host);
+      expect(id).not.toBeNull();
+
+      // 飞行窗口采样：把在途 auto 批**放行在窗口正中**（旧实现在此必然被前插下推）。
+      // 用**目标节点的视口偏移**序列（用户真正看到的东西），不用 scrollTop —— 同帧
+      // 零位移补偿会故意改 scrollTop 而视口纹丝不动，用 scrollTop 量会把补偿误判为反向段。
+      // 方向：胶囊钉住的是**已滚出视口上沿**的提问（偏移为负），落位把它拉到 +12 ⇒ 偏移递增。
+      geom.watchAnchor(witnessId);
+      const seqP: number[] = [];
+      const pushOff = (): void => {
+        const off = offsetOf(host, id!);
+        if (off != null) seqP.push(off);
+      };
+      pushOff();
+      await settle(400);
+      pushOff();
+      await releaseOlder(); // 在途 auto 批落在飞行窗口内（锁已激活 ⇒ 必须被弃置）
+      for (let i = 0; i < 15; i += 1) {
+        await settle(40);
+        pushOff();
+      }
+      const seq = seqP;
+      const { back, net } = reverseStats(seq);
+      expect(net).toBeGreaterThan(0); // 前提：目标从视口上方进入顶部留白位（向上飞行）
+      expect(back).toBeLessThanOrEqual(2); // 无反向段（允许 2px 级亚像素残差）
+      // 无瞬移：>60px 的单次视觉跳跃**至多一次**（且只能来自 `jumpTick` 的终局收口）。
+      // 判据取次数而非幅度 —— 见 bigAnchorJumps 注释：契约允许一次必需收口，
+      // 而本 bug 的形态是反复重启/来回甩（次数 >1）。
+      // 不用 scrollTop 原始位移：同帧零位移补偿会移很大一段 scrollTop 而屏幕纹丝不动。
+      expect(geom.bigAnchorJumps).toBeLessThanOrEqual(1);
+      // 而且那一次必须在**末尾**：落定后视口不再被挪走（末尾 5 个采样必须全等）。
+      const tailSamples = seq.slice(-5);
+      expect(new Set(tailSamples.map((v) => Math.round(v))).size).toBe(1);
+      expect(geom.unrelatedCancel).toBe(0); // 无关写入方（RO 贴底 / 视口锚定）全部让位
+      // 首帧平滑 + 至多一次真实漂移重定向；旧实现被 900ms 前插追着重启会远超此数。
+      expect(geom.smoothCalls - smoothBefore).toBeLessThanOrEqual(2);
+      // 闸门生效（本用例主判据）：飞行窗口内在途 auto 批被弃置 ⇒ 内容总高不变。
+      // 关掉步骤 1 的两道闸门，这一批前插会当场落地 → 目标被整体下推 → 反向段/多次重启。
+      expect(geom.scrollHeight()).toBe(heightBefore);
+      expect(callMock.mock.calls.filter((c) => c[0] === 'session.getMessages').length).toBeGreaterThan(getMsgsBefore);
+
+      // 终态落点 12±8px（胶囊 align:'start' 契约，绝不改判为居中）。
+      await settle(3200); // 走完飞行上限 + 1.5s hold + 释放
+      const off = offsetOf(host, id!);
+      expect(off).not.toBeNull();
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8);
+      expect(geom.scrollTop).not.toBe(geom.maxScroll()); // 跳转后不回底
+
+      // 释放后 auto 续载必须自动恢复（事件驱动的一次 queueAutoLoad(0)，无轮询）。
+      // 判据用**内容总高增长**而不是 DOM 条目数：折叠组里的旧消息不带 data-msg-id，
+      // 条目数会低估落地量；总高对「更早历史被前插进来」是单调且灵敏的。
+      await pump(2600);
+      expect(geom.scrollHeight()).toBeGreaterThan(heightBefore);
+
+      // 泄漏核对：卸载后不得残留定时器（含被闸门挡下的那条链）。
+      await act(async () => root.unmount());
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      host.remove();
+    }
+  }, 60_000);
+
+  it('K2 在途 auto 批锁内被弃置、释放后重拉；历史继续补齐', async () => {
+    const { root, host } = await mountPage(60);
+    try {
+      seedHeights();
+      // 前提：历史尚未拉齐（首屏只上了尾部 80 条），后台续载链还在跑。
+      expect(geom.order.length).toBeLessThan(allMessages.length);
+      await scrollToBottomForReal(host);
+      await settle(40);
+      expect(await waitFor(host, 'button[aria-label="回到这条提问"]')).not.toBeNull();
+
+      // 把后续 auto 分页的应答扣在闸里，等它真发出请求（此时这一批在途）。
+      // 闸门要在 900ms bulk kick **之前**装上：否则那一次会先正常落地、把历史拉齐，
+      // 后面就没有「在途批」可造了。
+      olderGate = [];
+      await settle(940);
+      expect(olderGate.length).toBeGreaterThan(0); // 前提：确有一批 auto 已在途
+      const heightBefore = geom.scrollHeight();
+
+      // 在途期间点击建锁 → 再放行这一批：它「已 fetch 完成、提交前锁已激活」。
+      expect(clickPin(host)).toBe(true);
+      const id = flashId(host);
+      expect(id).not.toBeNull();
+      await releaseOlder();
+      await settle(600);
+      // 必须被**弃置**：锁内不得有 older 前插落地（内容总高不变 —— 比 DOM 条目数灵敏：
+      // 折叠组里的旧消息不带 data-msg-id，条目数会低估落地量）。
+      expect(geom.scrollHeight()).toBe(heightBefore);
+      expect(geom.unrelatedCancel).toBe(0);
+      const offInLock = offsetOf(host, id!);
+      if (offInLock != null) expect(Math.abs(offInLock - 12)).toBeLessThanOrEqual(8);
+
+      // 释放后重拉成功：历史继续补齐（游标由窗口最老消息推导，不丢数据）。
+      await settle(3200);
+      await pump(2600);
+      expect(geom.scrollHeight()).toBeGreaterThan(heightBefore);
+      expect(renderedIds.length).toBeGreaterThan(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 60_000);
+
+  it('K3 无关 RO 不空烧重定向预算：飞行中每 40ms 撑高尾部，smoothCalls 不增', async () => {
+    const { root, host } = await mountPage(1600); // 历史已拉齐：排除自动续载这一变量
+    try {
+      seedHeights();
+      await scrollToRatio(host, 0.45);
+      expect(await waitFor(host, 'button[aria-label="回到这条提问"]')).not.toBeNull();
+
+      expect(clickPin(host)).toBe(true);
+      const id = flashId(host);
+      expect(id).not.toBeNull();
+      await settle(80); // 首帧动画起步
+      const smoothAtStart = geom.smoothCalls;
+      const targetTopAtStart = geom.contentTop(id!);
+      const tailId = renderedIds[renderedIds.length - 1];
+
+      // 每 40ms 撑高**尾部**（流式 drip 撑尾 / refetch 尾并的等价物）：目标内容坐标
+      // 一点没动，落点当然也没动 —— 旧实现每个 RO 都 retargetJump，把预算烧光。
+      for (let i = 0; i < 10; i += 1) {
+        geom.grow(tailId, 120);
+        geom.fireResize();
+        await settle(40);
+      }
+      expect(geom.contentTop(id!)).toBe(targetTopAtStart); // 前提：目标坐标确实没被挪动
+      expect(geom.smoothCalls).toBe(smoothAtStart); // 未重启平滑动画（一次预算都没烧）
+
+      await settle(3600);
+      const off = offsetOf(host, id!);
+      expect(Math.abs((off as number) - 12)).toBeLessThanOrEqual(8); // 终态仍正确落位
+      expect(geom.unrelatedCancel).toBe(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+    }
+  }, 45_000);
+
+  it('K4 救援页不被冻结：目标缺失触发的事务自救 loadOlder 在锁内照常落地，无反向段且落位正确', async () => {
+    const { root, host } = await mountPage(200);
+    try {
+      seedHeights();
+      // 目标取「当前窗口上沿往上一格」：按构造必然不在 DOM 里，一次 loadOlder 的页就能补上。
+      // 派生目标 → 断言前提 → 派发定位必须在同一同步块内（窗口随时被撑大）。
+      const lowestId = host.querySelector('.session-scroll [data-msg-id]')?.getAttribute('data-msg-id') ?? '';
+      const firstIdx = allMessages.findIndex((m) => m.id === lowestId);
+      expect(firstIdx).toBeGreaterThan(0);
+      const targetId = allMessages[firstIdx - 1].id;
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).toBeNull();
+      const olderCalls = (): number => callMock.mock.calls.filter((c) => c[0] === 'session.getMessages').length;
+
+      // 通道说明：能**确定性**造出「目标节点缺失」的只有 searchHighlight 通道
+      //（胶囊只会钉住已在 DOM 里的提问），它与胶囊共用同一个 beginJumpToMessage /
+      // jumpTick / 自救 loadOlder —— 本用例要验的「救援页不被冻结」正是这段共用代码。
+      // 落点契约按本通道自己的口径判（search 走 align:'center'，不是胶囊的 12px
+      // start 留白；胶囊口径的 12±8px 由 K1/K2/K3 覆盖）。
+      const scroller = host.querySelector('.session-scroll') as HTMLElement;
+      const before = olderCalls();
+      // 视觉瞬移对照物：取当下**已在屏**的一条消息（旁观者，非本次定位目标）。
+      const witnessId = host.querySelector('.session-scroll [data-msg-id]')?.getAttribute('data-msg-id') ?? '';
+      if (witnessId) geom.watchAnchor(witnessId);
+      useRemoteStore.getState().setSearchHighlight({ sessionId: SID, messageId: targetId, nonce: 1 });
+      // 自救页在约 300ms 后发出并落地；目标节点上屏后才会进入这条偏移序列。
+      const seq = await sampleTargetOffsets(host, targetId, 700);
+      // ① 自救页必须真的发出去了（不传 auto ⇒ 不受闸门约束）。
+      expect(olderCalls()).toBeGreaterThan(before);
+      // ② 且它在锁内**照常落地** —— 目标节点随之上屏。
+      //    若把自救一并冻结/弃置，这一页永远补不上（目标不出现 → 只能等看门狗超时收场，
+      //    「目标缺失」这条自救臂就形同虚设）。
+      expect(host.querySelector(`[data-msg-id="${targetId}"]`)).not.toBeNull();
+      expect(seq.length).toBeGreaterThan(1); // 前提：确实采到了目标的视口位移
+
+      // ③ 无反向段（用户看到的就是目标节点的视口位移；同帧零位移补偿只改 scrollTop
+      //    不改视口，故不能用 scrollTop 序列量它 —— 见 sampleTargetOffsets 注释）。
+      //    本用例的判据按方案 K4 原文：**无反向段 + 终态落位**（瞬移口径归 K1 把关；
+      //    前插型布局下夹具的几何表与 DOM 顺序在写入当帧并不同步，量瞬移会假红）。
+      const { back } = reverseStats(seq);
+      expect(back).toBeLessThanOrEqual(2); // 允许 2px 级亚像素残差
+      expect(geom.unrelatedCancel).toBe(0); // 无关写入方（RO 贴底 / 视口锚定）全程让位
+
+      await settle(3200);
+      const off = offsetOf(host, targetId);
+      expect(off).not.toBeNull();
+      // ⑤ 终态落位正确：center 通道口径 = 目标顶边落在视口垂直中部 ±8px。
+      const node = host.querySelector(`[data-msg-id="${targetId}"]`) as HTMLElement;
+      const centerTarget = (scroller.clientHeight - node.offsetHeight) / 2;
+      expect(Math.abs((off as number) - centerTarget)).toBeLessThanOrEqual(8);
+      expect(geom.unrelatedCancel).toBe(0);
+      expect(geom.scrollTop).not.toBe(geom.maxScroll()); // 绝不回退贴底
     } finally {
       await act(async () => root.unmount());
       host.remove();
