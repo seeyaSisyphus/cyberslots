@@ -76,6 +76,8 @@ export const IPC = {
   sessionSetModel: 'session:set-model',
   /** 渲染层直发系统公告（满窗降切等）：主进程落盘 + 回声 + 手机 invalidate。 */
   sessionAppendNote: 'session:append-note',
+  /** 主进程就地改写落库的赛马结果卡（人工放行后的交付态翻案）。 */
+  sessionRaceResultPatch: 'session:race-result-patch',
   sessionMarkPlanImplemented: 'session:mark-plan-implemented',
     sessionSetSubagentModel: 'session:set-subagent-model',
 
@@ -379,6 +381,8 @@ export const IPC = {
   sessionMetasChanged: 'session:metas-changed',
   sessionMessagesTruncated: 'session:messages-truncated',
   sessionPlanImplemented: 'session:plan-implemented',
+  /** 主进程已就地改写赛马结果卡（携带改写后的整条消息与被去重删除的 id 列表）。 */
+  sessionRaceResultPatched: 'session:race-result-patched',
   terminalData: 'terminal:data',
   raceEvent: 'race:event',
   compatAudit: 'compat:audit',
@@ -699,7 +703,12 @@ export interface WorktreeMigrateResult {
 
 export interface SessionPromptRequest {
   sessionId: string;
+  /** **引擎下发文本**（含选区信封与只读护栏等机器前缀）——引擎读的是它。 */
   text: string;
+  /** 用户气泡/历史存储用的**显示文本**（用户真正打的那段）。缺省 = text。
+   *  机器前缀只该随请求下发，绝不进消息库：落库后气泡会把它渲染成用户自己
+   *  说的话，且 undo/重发会再拼一遍信封（双份快照）。 */
+  displayText?: string;
   /** Absolute paths attached via drag/@ mention. */
   attachments?: string[];
   /** Reasoning effort override (codex turn/start). */
@@ -981,6 +990,11 @@ export interface SlashListRequest {
   /** 引擎运行时推送的命令（commands.update）—主进程用全生态扫描索引
    *  给它们回贴来源（全局/项目 + skill/command 类别），未命中保留 builtin。 */
   pushedCommands?: SlashCommandInfo[];
+  /** 会话 id — 主进程据此解析「额外工作区根」（多根会话除 cwd 外的其余根）。
+   *  传会话 id 而非让渲染层自带 roots：根判据必须与引擎 spawn 侧同源
+   *  （SessionManager.effectiveWorkspaceRoots），否则引擎加载了、菜单扫不到，
+   *  技能会被误标成「引擎」。缺省时退化为仅扫 cwd（旧调用方兼容）。 */
+  sessionId?: string;
 }
 
 /** 本会话被 AI 编辑的单个文件（含行级增删与变更类型），供「变更」面板接受/回退。 */
@@ -1026,6 +1040,22 @@ export interface UndoPreview {
 export interface CancelSessionResult {
   /** 有活跃 goal 且暂停失败/超时——中断后引擎可能自动续跑，UI 应明确提示。 */
   goalPauseFailed?: boolean;
+}
+
+/** 赛马结果卡的落库改写请求（交付态翻案：人工放行）。`delivery` 为改写后的
+ *  交付字段；`lang` 用于正文尾部交付段重写时语言识别失败的回落。 */
+export interface SessionRaceResultPatchRequest {
+  sessionId: string;
+  raceId: string;
+  delivery: {
+    delivered: boolean;
+    overridden?: boolean;
+    auditPassed: boolean;
+    repairRound: number;
+    version: number;
+    finalPlan: string;
+  };
+  lang?: 'zh' | 'en';
 }
 
 /** 全局搜索请求（跨会话搜索标题 + 消息内容）。 */
@@ -1229,6 +1259,10 @@ export interface CyberSlotsApi {
   sessionMessagesGet(sessionId: string): Promise<UnifiedMessage[]>;
   /** 「按此计划实施」落标：主进程直写磁盘 + plan-implemented 广播（幂等）。 */
   sessionMarkPlanImplemented(sessionId: string, messageId: string): Promise<boolean>;
+  /** 就地改写落库的赛马结果卡（交付态翻案：人工放行后把卡从「未交付」改为
+   *  「已交付（人工放行）」）。返回 true = 主进程确有该 raceId 的卡且已改写；
+   *  false = 无卡（属首次交付，调用方走正常落库路径）。 */
+  sessionRaceResultPatch(req: SessionRaceResultPatchRequest): Promise<boolean>;
   /** 全局搜索：跨会话搜索标题和消息内容。 */
   sessionSearch(req: SessionSearchRequest): Promise<SearchHit[]>;
   /** 导出单个会话为 Markdown（主进程弹保存对话框）。 */
@@ -1264,8 +1298,9 @@ export interface CyberSlotsApi {
   /** 执行回退：还原文件 + 截断消息 + 重置引擎上下文；返回被移除的提问供回填
    *（sentAsGoal 标记供回填时恢复目标模式 —— goal 提问重发仍走 setGoal 编辑语义）。 */
   sessionUndo(sessionId: string, messageId: string): Promise<{ text: string; attachments?: string[]; selections?: ChatSelection[]; sentAsGoal?: boolean }>;
-  /** Steer the in-flight turn; resolves false when not steerable. */
-  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean>;
+  /** Steer the in-flight turn; resolves false when not steerable.
+   *  displayText = 回显/落库用的显示文本（选区信封等机器前缀不进气泡）；缺省 = text。 */
+  sessionSteer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean>;
   /** Engine-native goal (codex thread/goal). 附件随 objective 上送（goal API 无附件载体，主进程转写/路径附注）。 */
   sessionGoalSet(sessionId: string, objective: string, attachments?: string[], userMessageId?: string): Promise<void>;
   sessionGoalControl(sessionId: string, action: GoalControlAction): Promise<void>;
@@ -1669,6 +1704,11 @@ export interface CyberSlotsApi {
   /** 主进程侧标记计划「已实施」（手机端入口）推送：渲染层据此同步内存中的
    *  消息标记并落盘，防止陈旧内存防抖回写把磁盘上的标记覆盖掉。 */
   onSessionPlanImplemented(listener: (payload: { sessionId: string; messageId: string }) => void): () => void;
+  /** 主进程已就地改写赛马结果卡：渲染层按 id 替换该卡（并删除被去重的旧卡），
+   *  防止陈旧视图在后续 digest 对账时把卡片翻回旧交付态。 */
+  onSessionRaceResultPatched(
+    listener: (payload: { sessionId: string; message: UnifiedMessage; removedIds?: string[] }) => void,
+  ): () => void;
   /** 引擎兼容性审计快照（未知事件/被拒方法/解析失败的聚合计数）。 */
   compatAuditGet(): Promise<CompatAuditSnapshot>;
   /** 订阅审计快照变更（新指纹出现/计数增长时节流推送）。 */

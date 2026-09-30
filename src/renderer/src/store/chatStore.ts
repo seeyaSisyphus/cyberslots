@@ -64,6 +64,7 @@ import { usageSeedFromMessages } from '@shared/usageSeed';
 import { pendingQuestionInsertIndex } from '@shared/messageOrder';
 import { buildRecordingSelectionText } from '@shared/selectionChips';
 import { parseDismissedSignatures, serializeDismissedSignatures } from '@shared/dismissedRails';
+import { isContextOverflow } from '@shared/contextWindowNotice';
 import type { WebAnnotation, WebAnnotationEvent, WebDownloadEvent, WebDownloadItem, WebErrorReport, WebExternalAnnotationPayload, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import { ABS_PATH_RE, isPathInside } from '@shared/localLinks';
@@ -82,6 +83,7 @@ import {
 import { isAnnotationSelection, isCodeSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
+import { buildRaceResultReport } from '@shared/raceResultReport';
 import { rlog } from '../log/logger';
 import { useTrustStore } from './trustStore';
 import { gateWebSend, scanTextSensitive } from './webSendGateStore';
@@ -287,6 +289,24 @@ interface ChatState {
   draftSegments: Record<string, ChipDraftSnapshot | undefined>;
   /** 侧边栏折叠态（localStorage 持久）。 */
   sidebarCollapsed: boolean;
+  /** 侧栏二级工作区折叠状态（workspaceId -> 是否折叠，true=折叠，false/undefined=展开）。localStorage 持久。 */
+  collapsedWorkspaces: Record<string, boolean>;
+  /** 侧栏二级项目折叠状态（projectPathKey -> 是否折叠，true=折叠，false/undefined=展开）。localStorage 持久。 */
+  collapsedProjects: Record<string, boolean>;
+  /** 侧栏顶层工作区大分类折叠状态（一级），默认展开（false）。localStorage 持久。 */
+  wsCollapsed: boolean;
+  /** 侧栏顶层项目大分类折叠状态（一级），默认展开（false）。localStorage 持久。 */
+  projCollapsed: boolean;
+  /** 切换单个二级工作区折叠状态 */
+  toggleWorkspaceCollapse: (workspaceId: string) => void;
+  /** 切换单个二级项目折叠状态 */
+  toggleProjectCollapse: (projectKey: string) => void;
+  /** 快捷键 Alt+W：展开/折叠所有二级工作区下的对话（全展开则全折叠，否则全展开；展开时联动展开一级） */
+  toggleAllWorkspacesCollapse: () => void;
+  /** 快捷键 Alt+P：展开/折叠所有二级项目下的对话（全展开则全折叠，否则全展开；展开时联动展开一级） */
+  toggleAllProjectsCollapse: () => void;
+  setWsCollapsed: (collapsed: boolean) => void;
+  setProjCollapsed: (collapsed: boolean) => void;
   /** 网页调试模式：收窄对话区、扩大右侧 dock（收起侧栏 + 面板宽度拉满，纯内存）。
    *  面板宽度的记忆/恢复在 RightDock 侧（宽度状态局部于组件 + localStorage）。 */
   dockFocus: boolean;
@@ -319,6 +339,13 @@ interface ChatState {
   dismissedChanges: Record<string, string | undefined>;
   /** 会话 → 被手动关闭的影子 git 判拒行条签名（判拒快照）；判拒真变化后自动恢复显示。localStorage 持久。 */
   dismissedShadowRefusal: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的「上下文超出模型窗口」行条签名（窗口 + 占用桶，见
+   *  @shared/contextWindowNotice）；状态解除（换大窗口模型 / 压缩完成）即清记忆 ——
+   *  下一次超窗是新事件、必须重新提示。localStorage 持久。 */
+  dismissedContextOverflow: Record<string, string | undefined>;
+  /** 会话 → 「打开模型选择器」请求 nonce（超窗行条的「换大模型」快捷入口驱动
+   *  ModelPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
+  modelPickerRequests: Record<string, number | undefined>;
   /** 会话 → 变更清单手动刷新 nonce（接受/回退后 +1）；useChangedFiles 内部订阅，全实例同步重取。 */
   changesRefreshTick: Record<string, number>;
   /** 会话 → diff 行批注（评审意见 + 是否已发回 agent）。localStorage 持久。 */
@@ -537,6 +564,11 @@ interface ChatState {
   dismissChanges(sessionId: string, signature: string): void;
   /** 手动关闭输入框上方的影子 git 判拒行条（记录判拒签名；判拒真变化后自动恢复显示）。 */
   dismissShadowRefusal(sessionId: string, signature: string): void;
+  /** 手动关闭输入框上方的「上下文超出模型窗口」行条（记录 窗口+占用桶 签名；
+   *  状态解除后记忆即清，之后再次超窗会重新提示）。 */
+  dismissContextOverflow(sessionId: string, signature: string): void;
+  /** 请求展开该会话的模型选择器（超窗行条「换大模型」快捷入口）。 */
+  requestModelPicker(sessionId: string): void;
   /** 触发该会话变更清单重取（接受/回退后调用；所有 useChangedFiles 实例同步刷新）。 */
   refreshSessionChanges(sessionId: string): void;
   /** 在变更 diff 的某行添加批注（line=0 表示文件级）。 */
@@ -818,6 +850,8 @@ const PLAN_DISMISS_KEY = 'cs.planDismissed';
 /** 手动关闭行条的 localStorage 键（按会话 id 键控，重启保留）。 */
 const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
+/** 上下文超窗行条的关闭记忆键（同构于 cs.shadowRefusalDismissed）。 */
+const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 
 /** 「已关闭行条签名」读取：解析/校验口径在 @shared/dismissedRails（双端唯一真源），
  *  这里只做 localStorage 读写（shared 不碰 DOM 全局，见 check-reuse 的 R2）。 */
@@ -880,6 +914,29 @@ function persistDiffComments(value: Record<string, DiffComment[]>): void {
   }
 }
 
+const COLLAPSED_WORKSPACES_KEY = 'cs.collapsedWorkspaces';
+const COLLAPSED_PROJECTS_KEY = 'cs.collapsedProjects';
+const WS_COLLAPSED_KEY = 'cs.wsCollapsed';
+const PROJ_COLLAPSED_KEY = 'cs.projCollapsed';
+
+function readJsonMap<T>(key: string): Record<string, T> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, T>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function persistJsonMap(key: string, val: Record<string, unknown>): void {
+  try {
+    localStorage.setItem(key, JSON.stringify(val));
+  } catch {
+    // 存储不可用时静默降级
+  }
+}
 let unsubscribe: (() => void) | undefined;
 /** fsEvents 的 nonce 发号器（模块级自增；消费方据此判「是否有新事件」）。 */
 let fsEventNonce = 0;
@@ -940,6 +997,7 @@ let settingsChangedUnsubscribe: (() => void) | undefined;
 let subagentApplyUnsubscribe: (() => void) | undefined;
 let truncatedUnsubscribe: (() => void) | undefined;
 let planImplementedUnsubscribe: (() => void) | undefined;
+let raceResultPatchedUnsubscribe: (() => void) | undefined;
 let queuesSyncUnsubscribe: (() => void) | undefined;
 
 /** loadOpencodeCatalog 的 in-flight 标记（模块级，不入 store）。 */
@@ -1082,6 +1140,37 @@ export function applySessionMessagesTruncated(
   const idx = ui.messages.findIndex((m) => m.kind === 'user' && m.id === payload.messageId);
   if (idx < 0) return;
   mutateUi(set, payload.sessionId, (u) => ({ ...u, messages: u.messages.slice(0, idx) }));
+}
+
+/**
+ * 主进程已就地改写赛马结果卡（人工放行的交付态翻案）→ 同步内存视图：
+ * 按 id 原位替换该卡、按 `removedIds` 删除被去重的旧卡。
+ *
+ * **未水合的视图是 no-op**（同 `onSessionPlanImplemented` 范式）：视图里只有
+ * 乐观残片，凭空插入会让卡片落在错误位置；后续水合自然带上权威版本。
+ *
+ * 为什么必须有这条回声：视图若停留在旧交付态，下一次 `turn.ended` 的 digest
+ * 对账（`messagesDigest` 含 `text.length`）会判定分叉并强制重水合，把卡片翻回
+ * 旧态 —— 那正是「人工放行后仍显示未交付」的活体复发路径。
+ *
+ * 导出供测试直喂（与 `applySessionMessagesTruncated` 同口径）。
+ */
+export function applyRaceResultPatched(
+  set: SetFn,
+  get: GetFn,
+  payload: { sessionId: string; message: UnifiedMessage; removedIds?: string[] },
+): void {
+  const ui = get().ui[payload.sessionId];
+  if (!ui?.hydrated) return;
+  const drop = new Set(payload.removedIds ?? []);
+  const hasTarget = ui.messages.some((m) => m.id === payload.message.id);
+  if (!hasTarget && drop.size === 0) return;
+  mutateUi(set, payload.sessionId, (u) => ({
+    ...u,
+    messages: u.messages
+      .filter((m) => !drop.has(m.id))
+      .map((m) => (m.id === payload.message.id ? payload.message : m)),
+  }));
 }
 
 /** 有组件正在消费该会话消息的 pin 集合。MissionControl 卡片水合后必须
@@ -1369,6 +1458,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
   draftAttachments: {},
   draftSegments: {},
   sidebarCollapsed: localStorage.getItem('cs.sidebarCollapsed') === '1',
+  collapsedWorkspaces: readJsonMap<boolean>(COLLAPSED_WORKSPACES_KEY),
+  collapsedProjects: readJsonMap<boolean>(COLLAPSED_PROJECTS_KEY),
+  wsCollapsed: localStorage.getItem(WS_COLLAPSED_KEY) === '1',
+  projCollapsed: localStorage.getItem(PROJ_COLLAPSED_KEY) === '1',
   dockFocus: false,
   dockFocusSidebar: null,
   sidebarReveal: null,
@@ -1383,6 +1476,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
   planDismissed: readDismissMap(PLAN_DISMISS_KEY),
   dismissedChanges: readDismissMap(CHANGES_DISMISS_KEY),
   dismissedShadowRefusal: readDismissMap(SHADOW_DISMISS_KEY),
+  dismissedContextOverflow: readDismissMap(CTX_OVERFLOW_DISMISS_KEY),
+  modelPickerRequests: {},
   changesRefreshTick: {},
   diffComments: readDiffComments(),
   pendingFilePreview: {},
@@ -1700,6 +1795,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
         messages: u.messages.map((m) => (m.kind === 'text' && m.id === messageId ? { ...m, planImplemented: true } : m)),
       }));
     });
+    // 主进程已就地改写赛马结果卡（人工放行的交付态翻案）→ 同步内存视图：
+    // 按 id 原位替换该卡、按 removedIds 删除被去重的旧卡。**未水合的视图是
+    // no-op**（照上面 planImplemented 的范式）：视图里只有乐观残片，凭空插入
+    // 会让卡片落在错误位置；后续水合自然带上权威版本。
+    // 为什么必须有这条：视图若停留在旧交付态，下一次 turn.ended 的 digest 对账
+    //（messagesDigest 含 text.length）会判定分叉并强制重水合，把卡片翻回旧态。
+    raceResultPatchedUnsubscribe?.();
+    raceResultPatchedUnsubscribe = window.cyberslots.onSessionRaceResultPatched((payload) =>
+      applyRaceResultPatched(set, get, payload),
+    );
     // dsh 目录失效重拉后的全量推送（provider 注册落位 / 用户改 dsh 配置）——
     // 直接覆盖内存目录，设置页下拉与选择器无需重开即补全。
     dshCatalogUnsubscribe?.();
@@ -2180,7 +2285,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       //  usageSeedFromMessages）；已有实时值（引擎事件先到）不覆盖。
       if (!get().ui[id]?.usage) {
         const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow);
-        if (seed && seed.size > 0) mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
+        if (seed && seed.size > 0) {
+          mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
+          clearOverflowDismissIfResolved(set, get, id, seed);
+        }
       }
       touchHistory(id);
       // 若本次水合把常驻历史推到上限以上，立即按 LRU 卸下闲置会话。
@@ -2293,6 +2401,86 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // 网页调试模式期间用户手动切侧栏：把最新选择记为退出时恢复目标，
     // 否则退出调试模式会把侧栏弹回进入前的旧状态，覆盖用户手动操作。
     set({ sidebarCollapsed: next, ...(get().dockFocus ? { dockFocusSidebar: next } : {}) });
+  },
+
+  setWsCollapsed(collapsed) {
+    try {
+      localStorage.setItem(WS_COLLAPSED_KEY, collapsed ? '1' : '0');
+    } catch {}
+    set({ wsCollapsed: collapsed });
+  },
+
+  setProjCollapsed(collapsed) {
+    try {
+      localStorage.setItem(PROJ_COLLAPSED_KEY, collapsed ? '1' : '0');
+    } catch {}
+    set({ projCollapsed: collapsed });
+  },
+
+  toggleWorkspaceCollapse(workspaceId) {
+    const next = !get().collapsedWorkspaces[workspaceId];
+    const map = { ...get().collapsedWorkspaces, [workspaceId]: next };
+    persistJsonMap(COLLAPSED_WORKSPACES_KEY, map);
+    set({ collapsedWorkspaces: map });
+  },
+
+  toggleProjectCollapse(projectKey) {
+    const next = !get().collapsedProjects[projectKey];
+    const map = { ...get().collapsedProjects, [projectKey]: next };
+    persistJsonMap(COLLAPSED_PROJECTS_KEY, map);
+    set({ collapsedProjects: map });
+  },
+
+  toggleAllWorkspacesCollapse() {
+    const s = get();
+    const workspaces = s.settings?.workspaces ?? [];
+    if (workspaces.length === 0) return;
+    // 判断是否全部二级工作区都已展开（全为 false/undefined）
+    const allExpanded = workspaces.every((w) => !s.collapsedWorkspaces[w.id]);
+    const nextCollapsed = allExpanded; // 全展开 -> 全部折叠；否则 -> 全部展开
+    const map: Record<string, boolean> = { ...s.collapsedWorkspaces };
+    for (const w of workspaces) {
+      map[w.id] = nextCollapsed;
+    }
+    persistJsonMap(COLLAPSED_WORKSPACES_KEY, map);
+    if (!nextCollapsed && s.wsCollapsed) {
+      try {
+        localStorage.setItem(WS_COLLAPSED_KEY, '0');
+      } catch {}
+    }
+    set({
+      collapsedWorkspaces: map,
+      ...(nextCollapsed ? {} : { wsCollapsed: false }),
+    });
+  },
+
+  toggleAllProjectsCollapse() {
+    const s = get();
+    const wsIds = new Set((s.settings?.workspaces ?? []).map((w) => w.id));
+    const projectKeys = new Set<string>();
+    for (const m of s.sessions) {
+      if (m.archived) continue;
+      if (m.workspaceId && wsIds.has(m.workspaceId)) continue;
+      const raw = sessionProjectKey(m);
+      if (raw) projectKeys.add(pathKey(raw));
+    }
+    if (projectKeys.size === 0) return;
+    const allExpanded = Array.from(projectKeys).every((k) => !s.collapsedProjects[k]);
+    const nextCollapsed = allExpanded;
+    const map: Record<string, boolean> = { ...s.collapsedProjects };
+    for (const k of projectKeys) {
+      map[k] = nextCollapsed;
+    }
+    persistJsonMap(COLLAPSED_PROJECTS_KEY, map);
+    if (!nextCollapsed && s.projCollapsed) {
+      try {
+        localStorage.setItem(PROJ_COLLAPSED_KEY, '0');
+      } catch {}
+    }
+    set({
+      collapsedProjects: map,
+      ...(nextCollapsed ? {} : { projCollapsed: false }),
+    });
   },
 
   toggleDockFocus() {
@@ -2867,6 +3055,16 @@ export const useChatStore = create<ChatState>((set, get) => ({
     set({ dismissedShadowRefusal: next });
   },
 
+  dismissContextOverflow(sessionId, signature) {
+    const next = { ...get().dismissedContextOverflow, [sessionId]: signature };
+    persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, next);
+    set({ dismissedContextOverflow: next });
+  },
+
+  requestModelPicker(sessionId) {
+    set((s) => ({ modelPickerRequests: { ...s.modelPickerRequests, [sessionId]: (s.modelPickerRequests[sessionId] ?? 0) + 1 } }));
+  },
+
   refreshSessionChanges(sessionId) {
     set((s) => ({ changesRefreshTick: { ...s.changesRefreshTick, [sessionId]: (s.changesRefreshTick[sessionId] ?? 0) + 1 } }));
   },
@@ -3082,8 +3280,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
   async compactSession() {
     const { activeSessionId } = get();
     if (!activeSessionId) return;
-    // 不支持压缩的引擎（antigravity 无 adapter.compact）会 reject —— 显性
-    // 提示，不再无声失败；剥掉 ipcRenderer.invoke 的包装前缀取主进程原消息。
+    // 能力快照前置门（单一真源 = 主进程 capabilities.compact）：不支持的引擎
+    // **不发必败 IPC**，直接给明确文案（`!== false` 与移动端同解；undefined =
+    // 会话未启动过，按支持处理，启动后快照纠正）。
+    if (get().sessions.find((m) => m.id === activeSessionId)?.capabilities?.compact === false) {
+      announceSystem(activeSessionId, `⚠️ ${translate('compactUnsupported')}`);
+      return;
+    }
+    // 支持引擎的失败仍显性提示（剥掉 ipcRenderer.invoke 的包装前缀取主进程原消息）。
     try {
       await window.cyberslots.sessionCompact(activeSessionId);
     } catch (err) {
@@ -3199,6 +3403,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
       await window.cyberslots.sessionPrompt({
         sessionId,
         text: finalText,
+        // 气泡/落库用显示文本（用户真正打的那段）：引擎信封与只读护栏只随
+        // 请求下发，落库后会被气泡渲染成用户自己说的话（且 undo/重发会再拼
+        // 一遍信封 → 双份快照）。
+        displayText: typedText,
         attachments,
         effort: effectiveEffort && effectiveEffort.explicit ? effectiveEffort.value : undefined,
         userMessageId: userMsg.id,
@@ -3241,46 +3449,51 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async sendRaceResult(sessionId, result) {
-    // 赛马结果回流属于程序代发：宿主会话忙碌/等审批时不硬闯，抛哨兵
-    // 错误让 raceStore 走既有降级公告（不留下「未发送的结果卡」）。
+    const lang = (get().settings?.language ?? 'zh') as 'zh' | 'en';
+    const delivery = {
+      delivered: result.delivered,
+      overridden: result.overridden,
+      auditPassed: result.auditPassed,
+      repairRound: result.repairRound,
+      version: result.version,
+      finalPlan: result.finalPlan,
+    };
+    // **交付态翻案走主进程权威**（不再在渲染层视图里"合并"）：一场赛马可能发
+    // 两次结果（先「未交付」，用户事后人工放行再发一次「已交付（人工放行）」）。
+    // 旧实现在**视图**里找同 raceId 的卡就地替换 —— 落库的仍是旧态，渲染层一
+    // 重启就从磁盘水合回「未交付」，导出/搜索/换引擎种子也读到自相矛盾的正文
+    //（2026-09-30 用户报障）。判据必须在权威侧：主进程确有该卡即就地改写并去重。
+    //
+    // **顺序红线**：patch 必须先于 announceSystem 完成 —— 手机端的三段式
+    // refetch 由该公告的 noteAppended 驱动，反序会 refetch 到旧值且不再自动重取。
+    let patched = false;
+    try {
+      patched = await window.cyberslots.sessionRaceResultPatch({ sessionId, raceId: result.raceId, delivery, lang });
+    } catch (err) {
+      // 翻案失败不该阻断交付：退化为「按首次交付落库」，卡状态由加载期收敛兜底。
+      rlog.error('chat', 'sessionRaceResultPatch ipc failed', { sessionId, raceId: result.raceId }, err);
+    }
+    if (patched) {
+      announceSystem(
+        sessionId,
+        lang === 'zh'
+          ? `赛马成果已人工放行交付（最终方案 v${result.version}）。`
+          : `Race results delivered via manual override (final plan v${result.version}).`,
+      );
+      return;
+    }
+    // 主进程无卡 = 首次交付：走正常落库路径（append + 通知引擎）。
+    // 守卫只该守这条真会向引擎注入 prompt 的路径 —— 放在函数最上方会让
+    // 「宿主正忙时放行」变成卡永远陈旧（宿主常驻不淘汰，加载期收敛也够不着，
+    // 只能重启才修好），而上面的 patch 是元数据直写、不需要会话空闲。
     const hostStatus = get().sessions.find((m) => m.id === sessionId)?.status;
     if (hostStatus === 'running' || hostStatus === 'awaiting') {
       throw new Error(`${AUTOMATED_PROMPT_BLOCKED}:${hostStatus}`);
     }
-    const lang = (get().settings?.language ?? 'zh') as 'zh' | 'en';
-    const auditSummary = result.auditPassed
-      ? (lang === 'zh' ? '审计通过' : 'Audit passed')
-      : (lang === 'zh' ? '审计未通过' : 'Audit failed');
-    // 审计未通过 + 已交付 = 用户人工放行：必须与普通「已交付」区分，
-    // 否则下游会把流程放行误读成「问题已解决/代码已实施」。
-    const overridden = !!result.overridden || (result.delivered && !result.auditPassed);
-    const deliverySummary = overridden
-      ? (lang === 'zh' ? '已交付（人工放行）' : 'Delivered (manual override)')
-      : result.delivered
-        ? (lang === 'zh' ? '已交付' : 'Delivered')
-        : (lang === 'zh' ? '未交付' : 'Not delivered');
-    const repairSummary = result.repairRound > 0
-      ? ` · ${lang === 'zh' ? `修复 ${result.repairRound} 轮` : `${result.repairRound} repair round(s)`}`
-      : '';
-    // 发给引擎的完整文本 —— AI 读这段话获得赛马结果上下文，后续提问能据此回答。
-    const engineText = [
-      lang === 'zh'
-        ? '以下是刚完成的方案赛马结果，请阅读了解，后续我会就方案提问：'
-        : 'The following is the result of a just-completed plan race. Please read and understand it; I will ask questions about the plan next.',
-      '',
-      `【任务】\n${result.prompt}`,
-      '',
-      `【最终方案 v${result.version}】\n${result.finalPlan}`,
-      '',
-      `【执行结果】${auditSummary}${repairSummary} · ${deliverySummary}`,
-      ...(overridden
-        ? [
-            lang === 'zh'
-              ? '注意：审计未通过，交付为人工放行，不代表问题已解决或代码已实施。'
-              : 'Note: audit failed; delivered via manual override. This does not mean the issue is fixed or the code was implemented.',
-          ]
-        : []),
-    ].join('\n');
+    const engineText = buildRaceResultReport(
+      { ...delivery, prompt: result.prompt },
+      lang,
+    );
     // user 消息携带 raceResult 标记 —— UI 渲染为赛马结果卡片，而非普通用户气泡。
     // text 存完整汇报文本（持久化 + compact 时保留语义）。
     const userMsg: UnifiedMessage = {
@@ -3291,30 +3504,6 @@ export const useChatStore = create<ChatState>((set, get) => ({
       createdAt: Date.now(),
       raceResult: result,
     };
-    // **同场赛马的结果卡合并**：一场赛马可能发两次结果（先「未交付」，用户
-    // 事后人工放行再发一次「已交付（人工放行）」）。若不合并，宿主对话里会
-    // 并列两张同 raceId 的结果卡，用户分不清哪张是当前状态。就地替换已有卡
-    // 的 raceResult/text（保留原消息 id 与位置），不追加。
-    const existing = (get().ui[sessionId]?.messages ?? []).find(
-      (m) => m.kind === 'user' && m.raceResult?.raceId === result.raceId,
-    );
-    if (existing) {
-      mutateUi(set, sessionId, (ui) => ({
-        ...ui,
-        messages: ui.messages.map((m) =>
-          m.id === existing.id ? { ...m, text: engineText, raceResult: result, createdAt: Date.now() } : m,
-        ),
-      }));
-      // 落库层保持原卡（走 sessionPrompt 会再发一次引擎 prompt、重复上下文），
-      // 状态翻案由下面的公告告知引擎与用户。
-      announceSystem(
-        sessionId,
-        lang === 'zh'
-          ? `赛马成果已人工放行交付（最终方案 v${result.version}）。`
-          : `Race results delivered via manual override (final plan v${result.version}).`,
-      );
-      return;
-    }
     // 乐观气泡先上屏；落库由主进程承载（userMessageId 同 id，ops 回声原位替换）。
     mutateUi(set, sessionId, (ui) => ({ ...ui, messages: [...ui.messages, userMsg] }));
     // 本轮计时起点：必须在 sending 置位前盖章（守卫按忙碌态跳过）。
@@ -3864,6 +4053,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         serializeSelections(item.selections) + item.text,
         item.attachments,
         steerMessageId,
+        // 回显/落库用显示文本（用户真正打的那段）：信封只随请求下发。
+        item.text,
       );
     } catch (err) {
       // 引擎/网络异常：消息保留，继续按不可注入降级（插队到队首）。
@@ -4024,14 +4215,18 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   async archiveSession(id, archived) {
-    // 拦截兜底：锁定对话 / 进行中的会话 / 名下有进行中赛马的宿主不可归档
-    // （UI 入口已禁用/跳过，这里防未来新入口绕过；还原不拦）。
+    // 拦截兜底：锁定对话 / 进行中的会话 / 等待应答中 / 赛马角色会话 / 名下有
+    // 进行中赛马的宿主不可归档（UI 入口已禁用/跳过，这里防未来新入口绕过；
+    // 还原不拦）。awaiting 与 raceId 两条与主进程 setArchived 的兜底同口径 ——
+    // 归档不停引擎，随后删除会让等在 turn.ended 上的调用方永久悬挂。
     if (archived) {
       const meta = get().sessions.find((m) => m.id === id);
       const busy =
         meta?.locked ||
         meta?.status === 'running' ||
         meta?.status === 'starting' ||
+        meta?.status === 'awaiting' ||
+        !!meta?.raceId ||
         get().sending[id] ||
         get().dispatching[id] ||
         Object.values(useRaceStore.getState().races).some((g) => g.parentSessionId === id && isRaceActive(g));
@@ -4097,6 +4292,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
       planDismissed: { ...s.planDismissed, [id]: undefined },
       dismissedChanges: { ...s.dismissedChanges, [id]: undefined },
       dismissedShadowRefusal: { ...s.dismissedShadowRefusal, [id]: undefined },
+      dismissedContextOverflow: { ...s.dismissedContextOverflow, [id]: undefined },
+      modelPickerRequests: Object.fromEntries(Object.entries(s.modelPickerRequests).filter(([k]) => k !== id)),
       changesRefreshTick: Object.fromEntries(Object.entries(s.changesRefreshTick).filter(([k]) => k !== id)),
       diffComments: Object.fromEntries(Object.entries(s.diffComments).filter(([k]) => k !== id)),
       sidechats: Object.fromEntries(
@@ -4108,6 +4305,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     persistDismissMap(PLAN_DISMISS_KEY, get().planDismissed);
     persistDismissMap(CHANGES_DISMISS_KEY, get().dismissedChanges);
     persistDismissMap(SHADOW_DISMISS_KEY, get().dismissedShadowRefusal);
+    persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, get().dismissedContextOverflow);
     persistDiffComments(get().diffComments);
     scheduleOutboxPersist(get);
     // 其余按会话 id 键控的散表一并摘（会话已不存在，残留即泄漏）。
@@ -4625,8 +4823,9 @@ export function contextWindowForModel(
  *  setModel 都不发 usage），期间圆圈占比会停留在旧模型窗口——短→长切换的
  *  体感就是「没更新」。目录已知新窗口且 usage 已存在时更新 size（used 是真实
  *  已用 token，不受切换影响）；目录未知则保持原值，等引擎下个回合回推。
- *  超窗警告由主进程接管（SessionManager.syncContextWindowForModel 落系统公告，
- *  双端可见），渲染层不再本地插「已超过新模型窗口」提示。 */
+ *  超窗提示是**派生状态**：双端输入框上方行条按 `@shared/contextWindowNotice`
+ *  的 `isContextOverflow` 实时显隐（切回大窗口即消失），主进程与渲染层都
+ *  不再往消息流写「已超过新模型窗口」公告。 */
 export function syncUsageContextWindow(
   get: GetFn,
   set: SetFn,
@@ -4641,6 +4840,28 @@ export function syncUsageContextWindow(
   const size = contextWindowForModel(s, meta.engine, modelId);
   if (!size || size <= 0 || size === usage.size) return;
   mutateUi(set, sessionId, (ui) => (ui.usage ? { ...ui, usage: { ...ui.usage, size } } : ui));
+  clearOverflowDismissIfResolved(set, get, sessionId, { used: usage.used, size });
+}
+
+/** 超窗状态解除即清关闭记忆：换回大窗口模型 / 压缩完成之后，用户此前对这条
+ *  提示的「已读」不再有意义 —— 之后再次超窗是新事件、必须重新提示。
+ *  每一处 usage 写入后调用（状态由 used/size 实时派生，见 @shared/contextWindowNotice）。
+ *
+ *  **只在窗口已知（size>0）且已不再超窗时才清**：size=0 是「窗口未知」而非
+ *  「状态解除」，清掉会让同一状态（窗口恢复上报后签名依旧相同）重新弹一遍
+ *  —— 与 ShadowGitRail 的「同原因同规模 = 同一状态」关闭语义相悖。 */
+function clearOverflowDismissIfResolved(
+  set: SetFn,
+  get: GetFn,
+  sessionId: string,
+  usage: { used: number; size: number } | undefined,
+): void {
+  if (!usage || !(usage.size > 0)) return;
+  if (isContextOverflow(usage.used, usage.size)) return;
+  if (get().dismissedContextOverflow[sessionId] === undefined) return;
+  const next = { ...get().dismissedContextOverflow, [sessionId]: undefined };
+  persistDismissMap(CTX_OVERFLOW_DISMISS_KEY, next);
+  set(() => ({ dismissedContextOverflow: next }));
 }
 
 /** 默认标题哨兵：主进程按当前语言建会话（新会话 / New chat），两种都视为未命名。 */
@@ -4870,7 +5091,9 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       // 不落消息、不入对话流。判拒是「本工作区改动无法回退」这一能力事实，
       // 不是某个回合发生了什么 —— 旧实现写成系统消息才会「每条回答下面都跟
       // 一段」（且每次启动重刷）。切会话/重连后由 hydrate 补拉同一状态。
-      mutateUi(set, sessionId, (ui) => ({ ...ui, shadowRefusal: event.refusal }));
+      // 事件带 `null` = 瞬时判拒（scan-timeout）已恢复 → 归一成 undefined
+      // （行条按 truthy 渲染，undefined 即撤下）。
+      mutateUi(set, sessionId, (ui) => ({ ...ui, shadowRefusal: event.refusal ?? undefined }));
       return;
     case 'session.noteAppended':
       // 主进程直写磁盘的系统公告同步（合流提交/回源/迁移落账 note）——磁盘已是
@@ -5071,6 +5294,8 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
         ...ui,
         usage: { used: event.used, size: event.size, costUsd: event.costUsd },
       }));
+      // 超窗状态解除（压缩完成 / 换回大窗口）→ 清关闭记忆，下次超窗重新提示。
+      clearOverflowDismissIfResolved(set, get, sessionId, { used: event.used, size: event.size });
       // 满窗降切的事件驱动判定：引擎内部压缩在回合中途触发（kimi KAP 实测
       // ≈68% 窗口、omp ≈85%），等回合结束再判多半被引擎抢先 —— 一达阈值立即
       // 热切；换模型不产生文本、不打断进行中回合（KAP setModel 对后续 prompt
@@ -5307,7 +5532,10 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
             // 降切后新窗口是否已装下当前占用；装不下才需要压缩。
             const after = get().ui[sessionId]?.usage;
             const windowOk = !!after && after.size > 0 && after.used / after.size < 1;
-            if (!(switched && windowOk)) {
+            // 引擎不支持压缩（能力快照）→ 跳过自动压缩，不再发必败 IPC。
+            const autoCompactCapable =
+              get().sessions.find((m) => m.id === sessionId)?.capabilities?.compact !== false;
+            if (!(switched && windowOk) && autoCompactCapable) {
               autoCompactGuard.set(sessionId, { baselineUsed: u.used, skipTurns: 3 });
               const lang = get().settings?.language ?? 'zh';
               void window.cyberslots.sessionCompact(sessionId).catch(() => {
@@ -5349,9 +5577,11 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
           // 污染 transcript），仅压缩对赛马排除。主判定已前移到 usage.update
           // （事件驱动，见该分支），此处为回合边界兜底。
           const switched = !guarded && tryContextFallback(get, set, sessionId, u);
-          if (!switched && !isRaceRole && !guarded) {
+          // 引擎不支持压缩（能力快照）→ 跳过自动压缩（不再发必败 IPC）。
+          const fallbackCompactCapable =
+            get().sessions.find((m) => m.id === sessionId)?.capabilities?.compact !== false;
+          if (!switched && !isRaceRole && !guarded && fallbackCompactCapable) {
             autoCompactGuard.set(sessionId, { baselineUsed: u.used, skipTurns: 3 });
-            // catch：不支持的引擎（antigravity 无 adapter.compact）会 reject。
             void window.cyberslots.sessionCompact(sessionId).catch(() => undefined);
           }
         }

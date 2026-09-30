@@ -157,4 +157,32 @@ describe('RaceResultCard · 赛马结果卡片与最终方案查看测试', () =
     });
     expect(container.textContent).toContain('最终方案内容过短');
   });
+
+  it('★ 显式 overridden 标记（delivered 且 auditPassed 均为真）也判为人工放行', async () => {
+    // 交付态翻案后的权威形态：overridden 是显式字段，不能只靠
+    // 「delivered && !auditPassed」这一派生组合（审计通过后又被人工放行等形态）。
+    const msg: RemoteMessage = {
+      kind: 'user',
+      id: 'm-race-result-override-flag',
+      turnId: 3,
+      text: '赛马结果汇报',
+      createdAt: 3000,
+      raceResult: {
+        raceId: 'race-test-789',
+        prompt: '重构鉴权模块',
+        finalPlan: '方案正文',
+        version: 2,
+        delivered: true,
+        overridden: true,
+        auditPassed: true,
+        repairRound: 1,
+      },
+    };
+    await act(async () => {
+      root.render(<MessageBubble msg={msg} />);
+    });
+    const text = container.textContent ?? '';
+    expect(text).toContain('已交付（人工放行）');
+    expect(text).toContain('审计未通过，交付为人工放行');
+  });
 });

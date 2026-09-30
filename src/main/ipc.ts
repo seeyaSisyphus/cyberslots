@@ -7,7 +7,7 @@ import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electro
 import { join } from 'node:path';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
@@ -153,6 +153,7 @@ export function registerIpc(
       selections: req.selections,
       webDebugCard: req.webDebugCard,
       raceResult: req.raceResult,
+      displayText: req.displayText,
     }),
   );
   handle(IPC.sessionCancel, (_e, sessionId: string) => sessions.cancel(sessionId));
@@ -170,6 +171,10 @@ export function registerIpc(
   // 持久化，渲染层落盘通道已拆除）。
   handle(IPC.sessionMarkPlanImplemented, (_e, sessionId: string, messageId: string) =>
     sessions.markPlanImplemented(sessionId, messageId),
+  );
+  // 赛马结果卡的交付态翻案（人工放行）：主进程就地改写落库卡 + 广播回声。
+  handle(IPC.sessionRaceResultPatch, (_e, req: SessionRaceResultPatchRequest) =>
+    sessions.patchRaceResultCard(req),
   );
   handle(IPC.sessionSetSubagentModel, (_e, sessionId: string, engine: EngineId, slug: string, model: string) =>
     sessions.setSubagentModel(sessionId, engine, slug, model),
@@ -268,8 +273,8 @@ export function registerIpc(
   handle(IPC.sessionUndo, (_e, sessionId: string, messageId: string) =>
     sessions.undoToMessage(sessionId, messageId),
   );
-  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string) =>
-    sessions.steer(sessionId, text, attachments, messageId),
+  handle(IPC.sessionSteer, (_e, sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string) =>
+    sessions.steer(sessionId, text, attachments, messageId, displayText),
   );
   handle(IPC.sessionGoalSet, (_e, sessionId: string, objective: string, attachments?: string[], userMessageId?: string) =>
     sessions.setGoal(sessionId, objective, attachments, userMessageId),
@@ -362,6 +367,7 @@ export function registerIpc(
     if (patch.pricingExcluded !== undefined) setPricingExcluded(next.pricingExcluded);
     pet?.applyMode(); // 桌面萌宠显示模式即时生效（off 隐藏 / desktop、overlay 切置顶层级）
     if (patch.openAtLogin !== undefined) setLoginItemEnabled(next.openAtLogin === true);
+    // 缩放落地后由 windowState 的 hook 统一通知内置浏览器重算让位（见 setZoomFactor 注释）。
     if (patch.zoomFactor !== undefined) setZoomFactor(next.zoomFactor ?? 1, settings);
     // 日志保留时长变更 → 立即按新阈值清一轮过期分片（启动时那轮按旧值清过）。
     if (patch.logRetentionDays !== undefined) {
@@ -424,6 +430,7 @@ export function registerIpc(
     return getContextMenuStatus();
   });
   handle(IPC.appZoomGet, () => clampZoom(settings.get().zoomFactor));
+  // 缩放落地后的内置浏览器重算由 windowState 的 hook 统一负责（见 setZoomFactor 注释）。
   handle(IPC.appZoomSet, (_e, factor: number) => setZoomFactor(factor, settings));
   // 存储占用：分类统计带缓存；清理/压缩后失效缓存，前端重扫拿新值。
   handle(IPC.storageUsageGet, (_e, force?: boolean) => scanStorageUsage(!!force));
@@ -562,12 +569,15 @@ export function registerIpc(
 
   // 斜线命令候选（skills/commands 目录扫描，纯只读）。skillManager 开时叠加
   // 「受管」标记（realpath 解析进 userData/skills 托管根的投影项）。
+  // 额外工作区根由主进程按 sessionId 解析（与引擎 spawn 侧同源）——多根会话
+  // 里引擎会从其余根加载技能，菜单必须同样扫到并回贴来源，否则误标「引擎」。
   handle(IPC.slashList, (_e, req: SlashListRequest) =>
     listSlashItems(
       req.cwd,
       req.engine,
       req.pushedCommands,
       settings.get().skillManager ? join(app.getPath('userData'), 'skills') : undefined,
+      req.sessionId ? sessions.extraRootsOf(req.sessionId) : [],
     ),
   );
 

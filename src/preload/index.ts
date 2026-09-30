@@ -7,7 +7,7 @@ import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 import type { CyberSlotsApi, DataDirMigrateProgress, HtmlPreviewPublishRequest, LoginItemStatus, RemoteConfigureRequest, RemotePushDeviceView, RemoteScreencastInputConfigureRequest, RemoteStatusView } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus } from '@shared/types';
+import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus, UnifiedMessage } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
 import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
@@ -61,6 +61,7 @@ const api: CyberSlotsApi = {
   sessionSetModel: (sessionId, modelId) => ipcRenderer.invoke(IPC.sessionSetModel, sessionId, modelId),
   sessionAppendNote: (sessionId, text) => ipcRenderer.invoke(IPC.sessionAppendNote, sessionId, text),
   sessionMarkPlanImplemented: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionMarkPlanImplemented, sessionId, messageId),
+  sessionRaceResultPatch: (req) => ipcRenderer.invoke(IPC.sessionRaceResultPatch, req),
     sessionSetSubagentModel: (sessionId, engine, slug, model) =>
       ipcRenderer.invoke(IPC.sessionSetSubagentModel, sessionId, engine, slug, model),
 
@@ -98,8 +99,8 @@ const api: CyberSlotsApi = {
   sessionChangesUndoRevert: (sessionId) => ipcRenderer.invoke(IPC.sessionChangesUndoRevert, sessionId),
   sessionUndoPreview: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndoPreview, sessionId, messageId),
   sessionUndo: (sessionId, messageId) => ipcRenderer.invoke(IPC.sessionUndo, sessionId, messageId),
-  sessionSteer: (sessionId, text, attachments, messageId) =>
-    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId),
+  sessionSteer: (sessionId, text, attachments, messageId, displayText) =>
+    ipcRenderer.invoke(IPC.sessionSteer, sessionId, text, attachments, messageId, displayText),
   sessionGoalSet: (sessionId, objective, attachments, userMessageId) => ipcRenderer.invoke(IPC.sessionGoalSet, sessionId, objective, attachments, userMessageId),
   sessionGoalControl: (sessionId, action) => ipcRenderer.invoke(IPC.sessionGoalControl, sessionId, action),
   sessionSetSwarm: (sessionId, active) => ipcRenderer.invoke(IPC.sessionSetSwarm, sessionId, active),
@@ -270,6 +271,14 @@ const api: CyberSlotsApi = {
       listener(payload);
     ipcRenderer.on(IPC.sessionPlanImplemented, wrapped);
     return () => ipcRenderer.removeListener(IPC.sessionPlanImplemented, wrapped);
+  },
+  onSessionRaceResultPatched: (listener) => {
+    const wrapped = (
+      _e: Electron.IpcRendererEvent,
+      payload: { sessionId: string; message: UnifiedMessage; removedIds?: string[] },
+    ): void => listener(payload);
+    ipcRenderer.on(IPC.sessionRaceResultPatched, wrapped);
+    return () => ipcRenderer.removeListener(IPC.sessionRaceResultPatched, wrapped);
   },
   // --- 受管浏览器（browser use） ---
   browserGetState: () => ipcRenderer.invoke(IPC.browserGetState),

@@ -33,6 +33,53 @@ import { inlineOmpLocalArtifacts } from './engineArtifacts';
  *  （10~15min），给足合法长后台任务的宽限，又保证赛马不挂死。 */
 const BG_DRAIN_MAX_WAIT_MS = 15 * 60_000;
 
+/** 「空转终态」的加长静默窗：识别出重放帧（见 {@link isNoOpTurnEnd}）后不立即
+ *  交卷，改等这么久 —— 真回合通常在这段时间内自起（发 turn.started），到时
+ *  上面的 `turn.started` 分支会撤回定时器；真·空回合只是多等这点时间
+ *  （本就该等用户处理），代价可接受。
+ *
+ *  取值 45s：覆盖实测最坏重放间隔（34s），又不至于让真·空回合久等。
+ *  **兜底性质**：即便真回合起得比窗口还晚，它随后的 turn.ended 也会重新起算
+ *  一轮 settle，不会漏交卷。 */
+const SETTLE_VERIFY_MS = 45_000;
+
+/** 「会话忙」时交卷轮询的绝对上限：`awaiting`（提问卡/权限卡/计划审批）下适配器
+ *  暂停看门狗、永不发 turn.ended，若无限等下去角色回合会永久悬挂（编排器无回合
+ *  超时）。到该上限即按现有 transcript 交卷 —— 与 {@link BG_DRAIN_MAX_WAIT_MS}
+ *  同一取舍：宁可交出半截让用户看到并介入，也不让赛马静默挂死。
+ *  取值 15min，与 BG_DRAIN 对齐（都覆盖「合法的长人工等待」量级）。 */
+const SETTLE_BUSY_MAX_WAIT_MS = 15 * 60_000;
+
+/** 「空转终态」判据：引擎报出的回合终态**没有任何产出** —— 即 `--resume` 重放帧。
+ *
+ *  实测签名（2026-09-29，a5cec14d 会话 4 次 `--resume` 全部命中）：进程被杀后
+ *  下次 spawn 走 `--resume`，CLI 会把「上一次被打断的那一轮」的 result 重放
+ *  一遍 —— 它 `durationMs` 仅 22~31ms、usage 全零、且该回合**一帧
+ *  assistant/thinking/tool 都没有**（消息库里该 turnId 只有 user + turn_end
+ *  两行）。之后（机器繁忙时可达 30s+）才真正开始本轮工作。
+ *
+ *  误判这帧的后果（本函数存在的理由）：2s 静默窗在重放帧后照常到点 → 编排器
+ *  以为「执行者交卷了」→ 推进审计 → 审计拿到空改动摘要判 FAIL → 进修复回环时
+ *  执行者的**真回合正在跑** → 自动发送门拒绝 → 整场赛马卡在 repairing
+ *  （即 2026-09-29 那条 AUTOMATED_PROMPT_BLOCKED）。
+ *
+ *  **三条判据必须同时成立**（缺一会误伤，见下）：
+ *    1. usage 全零；
+ *    2. `durationMs` **存在**；
+ *    3. `durationMs` 极小（< 1s）。
+ *
+ *  为什么必须要求 durationMs 存在：omp 的 `closeBackgroundTurn` 发的 turn.ended
+ *  **既无 usage 也无 durationMs**（`OmpAdapter.ts` 实测），而那条路径是「异步
+ *  子代理结果接续」这一**正常**信号（会经 unmarkBgDrain 释放挂起）。若把「缺席」
+ *  也当「极小」，omp 每次 drain 释放都要白等一个 SETTLE_VERIFY_MS
+ *  （2026-09-29 审核 A6/B6 指出）。而重放帧实测**恒带** durationMs（22~31ms），
+ *  所以要求它存在不会漏判。 */
+export function isNoOpTurnEnd(usage: UsageInfo | undefined, durationMs: number | undefined): boolean {
+  if (durationMs === undefined) return false;
+  const tokens = (usage?.inputTokens ?? 0) + (usage?.outputTokens ?? 0) + (usage?.cachedInputTokens ?? 0);
+  return tokens === 0 && durationMs < 1_000;
+}
+
 export class RaceManager implements RaceSessionHost {
   private target: WebContents | undefined;
   /** 远程手机端事件出口（index.ts 装配；缺省仅桌面渲染层收事件）。 */
@@ -57,6 +104,10 @@ export class RaceManager implements RaceSessionHost {
     // 历史赛马角色会话的宿主家族挂接补齐（2026-09-25 前的数据没有 parentId，
     // 角色会话活动顶不起宿主行的「最近更新」排序）。幂等：只补尚无挂接者。
     this.sessions.linkRaceRoleFamilies((raceId) => this.orchestrator.get(raceId)?.parentSessionId);
+    // 赛马权威终局态查询注入（加载期收敛据此对齐落库的赛马结果卡：人工放行后
+    // 把「未交付」翻成「已交付（人工放行）」）。闭包只捕获 this、orchestrator
+    // 已赋值，无循环依赖；惰性求值，不引入启动期读盘。
+    this.sessions.setRaceLookup((raceId) => this.orchestrator.get(raceId));
   }
 
   /** Renderer webContents that receives race events. */
@@ -280,6 +331,43 @@ export class RaceManager implements RaceSessionHost {
       if (usage.approx) acc.approx = true;
     };
     const settleCost = (): number | undefined => this.estimateTurnCostUsd(sessionId, acc, lastContextUsed);
+    /** 交卷：到点前再确认一次会话没有在跑 —— 空转终态等的是「重放帧后真回合会否
+     *  起来」，而 `turn.started` 与定时器同刻到达时两者顺序不定。
+     *
+     *  **会话忙时必须重排轮询，不能直接 return**：`awaiting`（提问卡/权限卡/计划
+     *  审批）也算「忙」，而该状态下适配器会**暂停回合看门狗**（claude
+     *  `pauseTurnWatchdog` / dsh `turnWatchdog.pause`）→ **永远不会发 turn.ended**，
+     *  编排器侧也没有任何回合超时。若这里直接让位，角色回合就永久悬挂、阶段不推进
+     *  且无错误横幅（2026-09-29 审核 A7 指出的回归：旧实现无条件交卷，这是本次改动
+     *  新引入的窗口）。故按 `settleMs` 重排轮询，并用 `SETTLE_BUSY_MAX_WAIT_MS`
+     *  兜底 —— 等用户应答超过该上限即按现有 transcript 交卷（与 BG_DRAIN 的绝对
+     *  上限同一语义：宁可交出半截，也不让赛马永久挂死）。 */
+    const settleAfter = (ms: number): void => {
+      if (settle) clearTimeout(settle);
+      // 忙等计时起点：只在「从空闲转入忙」时重置，重排轮询不重置（否则永不封顶）。
+      let busySince = 0;
+      const attempt = (delay: number): void => {
+        settle = setTimeout(() => {
+          settle = undefined;
+          if (!this.sessions.automatedPromptBlockingStatus(sessionId)) {
+            cb('end_turn', acc, undefined, settleCost());
+            return;
+          }
+          if (busySince === 0) busySince = Date.now();
+          const waited = Date.now() - busySince;
+          if (waited >= SETTLE_BUSY_MAX_WAIT_MS) {
+            log.warn('race', 'session stayed busy past the cap; settling with current transcript', {
+              sessionId,
+              waitMs: waited,
+            });
+            cb('end_turn', acc, undefined, settleCost());
+            return;
+          }
+          attempt(settleMs); // 继续等用户应答或引擎收尾
+        }, delay);
+      };
+      attempt(ms);
+    };
     const off = this.sessions.subscribe(sessionId, (event: EngineEvent) => {
       if (event.type === 'turn.started') {
         // 引擎续跑（自发回合/内部第二回合）→ 撤回待定的交卷。
@@ -292,8 +380,7 @@ export class RaceManager implements RaceSessionHost {
         // 回合不能无限等：按 drain 处理进入静默交卷，产物以现有 transcript 为准。
         if (event.change === 'timeout' && event.alive === 0 && event.pending === 0 && this.unmarkBgDrain(sessionId)) {
           log.info('race', 'background drain timed out; settling withheld role turn', { sessionId });
-          if (settle) clearTimeout(settle);
-          settle = setTimeout(() => cb('end_turn', acc, undefined, settleCost()), settleMs);
+          settleAfter(settleMs);
         }
         return;
       }
@@ -319,7 +406,7 @@ export class RaceManager implements RaceSessionHost {
             sessionId, waitMs: BG_DRAIN_MAX_WAIT_MS,
           });
           if (settle) clearTimeout(settle);
-          settle = setTimeout(() => cb('end_turn', acc, undefined, settleCost()), settleMs);
+          settleAfter(settleMs);
         });
         return;
       }
@@ -331,8 +418,20 @@ export class RaceManager implements RaceSessionHost {
       }
       // 正常/background 收束：静默 settleMs 后才算交卷（background 收束同样
       // 可能是最终产物所在回合 —— 不再一律忽略）。
-      if (settle) clearTimeout(settle);
-      settle = setTimeout(() => cb('end_turn', acc, undefined, settleCost()), settleMs);
+      //
+      // **空转终态加长静默窗**：`--resume` 重放帧（见 isNoOpTurnEnd）不能当交卷 ——
+      // 用它推进阶段会让审计拿到空摘要、修复回环撞上正在跑的执行者而卡死整场赛马。
+      // 等 SETTLE_VERIFY_MS 是安全的：真回合若在这期间开跑，上面的 turn.started
+      // 会撤回定时器；真·空回合只是多等这点时间（本就该等用户处理）。
+      const noOp = isNoOpTurnEnd(event.usage, event.durationMs);
+      if (noOp) {
+        log.info('race', 'no-op turn end (likely stale resume replay); extending settle window', {
+          sessionId,
+          stopReason: reason,
+          durationMs: event.durationMs,
+        });
+      }
+      settleAfter(noOp ? SETTLE_VERIFY_MS : settleMs);
     });
     return () => {
       if (settle) clearTimeout(settle);
@@ -377,12 +476,28 @@ export class RaceManager implements RaceSessionHost {
     return true;
   }
 
-  /** 会话删除时清掉其后台挂起标记（由 ipc.ts 的 sessionDelete 处理器
-   *  接线调用，与 cron.deleteBySession 同级联模式）；未接线的删除路径
-   *  下标记也惰性失效 —— 已删会话不再产生任何回合事件，残留标记不
-   *  影响判定。 */
+  /** 会话删除时的赛马侧级联（由 ipc.ts 的 sessionDelete 处理器接线调用，
+   *  与 cron.deleteBySession 同级联模式）：
+   *
+   *   1. 清后台挂起标记（未接线的删除路径下标记也惰性失效 —— 已删会话不再
+   *      产生任何回合事件，残留标记不影响判定）；
+   *   2. **唤醒挂在该会话上的在途等待**：角色会话被删时，编排器 `runTurn` 的
+   *      `await` 只认 `turn.ended`，而会话销毁路径刻意不 emit 终态
+   *      （SessionManager.close 注释）→ 该回调永不到来、Promise 永久悬挂
+   *      （`settleRacers` 的 allSettled 永不合拢）。这里用现成句柄按 superseded
+   *      语义唤醒（消费方静默退场，与「剔除选手」同一路径），不弹错误横幅。
+   *   3. 摘除该会话在全部赛马里的角色登记 —— 否则 ensureRole 会复用死 id
+   *      （现另有存活校验兜底，两处互为防线）。 */
   onSessionDeleted(sessionId: string): void {
     this.unmarkBgDrain(sessionId);
+    this.orchestrator.dropSession(sessionId);
+  }
+
+  /** 会话是否仍存活（未被删除）—— RaceSessionHost 契约，供 ensureRole 判活。
+   *  用 `hasSession` 而非 `list().some(...)`：后者每次都会跑全量家族时间戳
+   *  排序（computeFamilyTimestamps），而本方法在阶段推进时被高频调用。 */
+  isSessionAlive(sessionId: string): boolean {
+    return this.sessions.hasSession(sessionId);
   }
 
   emit(raceId: string, event: RaceEvent): void {
