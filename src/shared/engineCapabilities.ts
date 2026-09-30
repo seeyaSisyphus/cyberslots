@@ -536,8 +536,8 @@ export const ENGINE_CAPABILITIES = {
       { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不实现 steer（走 FIFO 排队降级）' },
       { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
     ),
-    fork: N('test/conformance/capability.anchors.test.ts', 'opencode.fork：POST /session/{id}/fork 服务端复制历史'),
-    compact: N('test/conformance/capability.anchors.test.ts', 'opencode.compact：POST summarize（模型标识完整时）'),
+    fork: N('test/conformance/capability.anchors.test.ts', 'opencode.fork：POST /api/session/{id}/fork 服务端复制历史'),
+    compact: N('test/conformance/capability.anchors.test.ts', 'opencode.compact：POST /api/session/{id}/compact（v2 无参；v1 是 /summarize）'),
     swarm: U(
       'opencode 无会话级 swarm 模式开关（agent 由配置逐角色定义，无模式位）',
       '桌面不渲染 ⚡ Swarm 控件',
@@ -555,22 +555,30 @@ export const ENGINE_CAPABILITIES = {
       'opencode 的内置角色经 agent.<name>.model 逐角色可覆盖，无硬编码不可改项需顶替',
       '设置页不渲染同名接管区',
     ),
-    nativeSlashCommand: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeSlashCommand：command 走 POST /session/{id}/command 端点'),
+    nativeSlashCommand: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeSlashCommand：command 走 POST /api/session/{id}/command 端点'),
     nativeSkillPrompt: U(
       'opencode 无 skill 输入项（技能经 command 端点 + 模板展开），无独立 promptSkill 通道',
       '技能路由走 command() 模板展开路径',
     ),
-    nativeInject: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeInject：nativeInjectTransport 提供协议级注入句柄'),
+    // **v2 原生实现**：v2 用 `POST /api/experimental/session/import` 交一份
+    // `{info,messages}` 让服务端**建**会话（会话 id 由客户端给）。真机实证：
+    // 导入后模型能复述历史暗号与工具结果（探针 `.dev/ocv2-probe/probe-import.mjs`）。
+    nativeInject: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeInject：nativeInjectTransport 提供 v2 结构化导入句柄（import/delete/readMessageIds）'),
     nativeDocumentAttach: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeDocumentAttach：nativeDocumentExtensions 声明 .pdf 可直发'),
     modelDocDetection: N('test/conformance/capability.anchors.test.ts', 'opencode.modelDocDetection：modelDocumentExtensions 按模型目录给文档能力'),
-    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'opencode.inFlightUsage：step-finish 累计进在途快照'),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'opencode.inFlightUsage：session.step.ended 逐步值进在途快照'),
     contextWindowPush: U(
       'opencode 的窗口由运行时目录/引擎自报，无 setContextWindow 接缝',
       '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
     ),
-    askUserForm: N('test/conformance/capability.anchors.test.ts', 'opencode.askUserForm：question.asked 出 permission.request 卡'),
-    planStream: N('test/conformance/capability.anchors.test.ts', 'opencode.planStream：todo.updated 归一为 plan.update（待办）'),
-    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'opencode.backgroundLedger：task metadata.background=true 广播 started'),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'opencode.askUserForm：form.created 出 permission.request 卡（v2 Form 机制）'),
+    // **v1→v2 降级**：v2 把待办清单写入工具列入 REMOVED_TOOLS、该会话级待办端点
+    // 返回 404、也没有对应的待办事件 —— 待办/计划面在 v2 协议里整体消失。
+    planStream: U(
+      'opencode v2 移除了待办清单能力（清单写入工具进 REMOVED_TOOLS、会话级待办端点返回 404、无待办事件族），无计划数据源',
+      '不出现计划卡与 PlanWidget；计划内容以普通正文流产出',
+    ),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'opencode.backgroundLedger：subagent input.background=true 广播 started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'opencode.usageMetering：resume 水位补推发 usage.update'),
     goalState: U(
       'opencode 无 goal 概念，不存在 goal.update 事件源',
@@ -585,7 +593,7 @@ export const ENGINE_CAPABILITIES = {
     // 字段级细化：opencode 产 taskPrompt/transcript/resultText/agentType，**不产
     // `subagent.model`**（子代理模型只进用量分账 `:1303`，协议不映射到卡面）与 stats/
     // bgTracking。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
     // 经源码核实：opencode 无 `thinking.update` 发射点；档位随请求体 `variant` 下发。
     thinkingTier: U(
       'opencode 无档位值域事件（thinking.update）：档位随请求体 variant 下发，值域由模型目录给出',
@@ -890,20 +898,21 @@ export const ENGINE_CAPABILITIES = {
     ),
     steer: N('test/conformance/capability.anchors.test.ts', 'dsh.steer：无在途回合时返回 false（客户端走排队降级）'),
     fork: N('test/conformance/capability.anchors.test.ts', 'dsh.fork：无连接时返回 null（客户端走种子重放降级）'),
-    compact: U(
-      'dsh 协议无 compaction 端点（会话上下文由服务端自管），客户端无压缩通道',
-      '桌面/移动端隐藏压缩入口；自动压缩跳过该会话并给明确文案',
+    compact: N(
+      'test/conformance/capability.anchors.test.ts',
+      'dsh.compact：经 commands/execute 发 /compact（standard/ptc/cordis 挂载 command-compact；minimal 未挂载 → 未注册降级文案）',
+      '实测（隔离 DSH_HOME 起 dsh web + 带对照）：`commands/execute /compact` → `{"kind":"success","text":"No compactable history yet."}`（**真命令**；对照未注册命令只回 `{ok:true}` 无 result）。preset 挂载差异见 packages/bundle/web-app/presets/*.patch.yml。',
     ),
     swarm: U(
-      'dsh 协议无 swarm 模式位（无子代理概念），无原生 swarm 开关',
+      'dsh 无 swarm 模式位：子代理派发由宿主的 spawn provider 决定，协议上没有可切换的并发/集群开关',
       '桌面不渲染 ⚡ Swarm 控件',
     ),
     subagentRoles: U(
-      'dsh 协议无子代理事件与角色概念，注册会造出永不下发/永不出卡的假入口',
-      '设置页不渲染子代理区（无逐角色编辑器）',
+      'dsh 的子代理无逐角色模型定义面：`subagent` 工具只有 description/prompt 入参，角色（若有）由宿主的 spawn provider 决定且模型写在子会话的 descriptor 里，本端在父会话侧改不动',
+      '设置页不渲染子代理角色区（无逐角色编辑器）',
     ),
     builtinAgentSwitches: U(
-      'dsh 协议无子代理与内置代理概念，无开关可下发',
+      'dsh 无编译期内置代理名：spawn provider 是宿主插件，不向本端暴露可切换的具名代理',
       '设置页不渲染内置代理开关区',
     ),
     builtinAgentTakeovers: U(
@@ -947,15 +956,11 @@ export const ENGINE_CAPABILITIES = {
       'dsh 无 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件',
     ),
-    subagentCards: U(
-      'dsh 协议无子代理事件（mapToolKind 返回值域无 task），不存在子代理卡',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
-    ),
-    // dsh 无子代理卡 ⇒ 字段级表整行为 unsupported（与 subagentCards 面同源）。
-    subagentCardFields: U(
-      'dsh 协议无子代理事件族（mapToolKind 返回值域无 task），不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
-    ),
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'dsh.subagentCards：subagent 工具调用开子代理卡（toolKind=task）'),
+    // dsh 的字段级映射：**父流上确实拿得到的只有四项** —— 任务书（tool/call 的 prompt
+    // 入参）、结果（结算通知里的子代理收尾正文）、后台标、跟踪标。过程流/用量/模型/
+    // 角色在父流上根本不存在（要到子会话另开 follow 流才有），如实 unsupported。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
     // 经源码核实：dsh 无 `thinking.update` 发射点（只有内容 `thinking.delta`）；
     // 档位经 selectModel 的 reasoningEffort 下发。故本面 = unsupported。
     thinkingTier: U(
@@ -1070,23 +1075,23 @@ export const SUBAGENT_CARD_FIELDS = {
 
   // ---------------------------------------------------------------- opencode
   opencode: {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
-    transcript: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
     stats: U(
-      'opencode 子代理用量并入父回合（子会话 step-finish 归父账），协议无逐子代理用量回传，卡上无 stats 可映射',
+      'opencode 子代理用量并入父回合（子会话 usage 归父账，按子代理模型分账），协议无逐子代理汇总字段，卡上无 stats 可映射',
       '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
     ),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
     bgTracking: U(
-      'opencode 有子会话 idle 逐任务终态信号（releaseChild 收敛点），缺省即 live —— detached 仅无终态通道的引擎需要',
+      'opencode 有子会话 execution.* 逐任务终态信号（releaseChild 收敛点），缺省即 live —— detached 仅无终态通道的引擎需要',
       '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
     ),
-    agentType: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
-    model: U(
-      'opencode 子代理模型只进用量分账（OpencodeAdapter.ts:1303 的 {calls,model}），协议不把它映射到卡面（卡上只有 agentType :1706）',
-      '模型徽标不显示（卡头无模型标）；用量分账仍按子代理自报模型归行',
-    ),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    // **v1→v2 升级**：v2 的子代理跑在**真子会话**里并有自己的模型选择
+    // （`session.model.selected` / `session.created` 的 `model`）—— 协议**权威**可映射到卡面，
+    // 故由 unsupported 升为 native（modelSource='engine'）。
+    model: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
   },
 
   // ---------------------------------------------------------------- omp
@@ -1156,38 +1161,36 @@ export const SUBAGENT_CARD_FIELDS = {
   },
 
   // ---------------------------------------------------------------- dsh
+  //
+  // dsh 的子代理面是**父流可得性**决定的：跟随父会话的那一条 `session/follow` 流上，
+  // 关于一个子代理只有三样东西 —— 创建事实（`subagent/catalog`）、派发回执
+  // （`tool/result` 的 `started subagent <id>`）、结算通知
+  // （`user/message` 的 `source.kind='subagent-settled'`）。
+  // **子代理自己的过程/用量/模型只存在于子会话日志**，父流上没有任何通道 ——
+  // 要拿到它们必须另开一条 `session/follow({address:{kind:'subagent',…}})` 或读
+  // `session/projections({sessionId:childId})`（本适配器刻意不做：那会让一个会话的
+  // 事件数随子代理数线性膨胀，且 dsh 的 follow 流按会话订阅、不聚合）。故下面四格
+  // native、四格 unsupported，逐格给机制理由。
   dsh: {
-    taskPrompt: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
-    ),
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
     transcript: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+      'dsh 父流不含子代理过程：子代理是独立会话，其 assistant/tool 事件只落子会话日志；父流只转发创建事实与结算通知，无 progress 通道可映射',
+      '卡面不渲染过程流区（转录恒空，卡内不出现空的「执行过程」标签；展开区只有任务书与结果两段）',
     ),
-    resultText: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
-    ),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
     stats: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+      'dsh 父流不含子代理用量：tokenUsage 由各会话自己的 assistant/message 折叠，父会话的行只计父会话自身的调用，子代理消耗不在其中，卡上无数字可用',
+      '终态卡的展开区由 statsMissing 文案如实说明「引擎未回报该子代理的用量（本应用不代为估算）」，绝不留空白或填伪值',
     ),
-    background: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
-    ),
-    bgTracking: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
-    ),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
+    bgTracking: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
     agentType: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+      'dsh 的 subagent 工具没有角色/类型入参（只有 description/prompt/provider/model），`subagent/catalog` 也不带类型字段，父流上不存在可映射的类别值',
+      '卡面不渲染角色徽标（`subagentRoleBadge` 收到空值即不产标，无占位空间）',
     ),
     model: U(
-      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
-      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+      'dsh 父流不回报子代理**实际**模型：模型在子会话的 `subagent/descriptor`（agentProvider/agentModel）与其 request/context 里，父流的 catalog 与结算通知都不带；派发入参里那个可选 model 是**请求值**，拿它当真值就是「看着像实测」的静默误导',
+      '卡面不渲染模型徽标（不出现推断值也不回显请求值；要按实际情况核对须打开子会话）',
     ),
   },
 } satisfies Record<EngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;

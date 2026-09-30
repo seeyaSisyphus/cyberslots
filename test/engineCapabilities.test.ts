@@ -105,13 +105,15 @@ describe('engineCapabilities · 快照对账（换源前后逐字段相等）', 
   });
 
   it('★ 声明 unsupported 的位恒 false（即便实例意外有实现）', () => {
-    // dsh 的 compact 声明为 unsupported；人为给实例挂一个 compact 也不该翻成 true。
+    // 取 dsh 的 **swarm**（仍为 unsupported）作样本；人为给实例挂一个 swarm 也不该翻成 true。
+    // 注：本条原以 dsh.compact 为例 —— 自 compact 翻为 native（commands/execute /compact）后
+    // 该样本失效，改取仍 unsupported 的位，保持断言语义不变。
     const adapter = stubs.dsh();
-    (adapter as unknown as Record<string, unknown>).compact = async () => undefined;
+    (adapter as unknown as Record<string, unknown>).setSwarm = async () => undefined;
     const snap = projectSessionCapabilities('dsh', (m) =>
       !!(adapter as unknown as Record<string, unknown>)[m],
     );
-    expect(snap.compact).toBe(false);
+    expect(snap.swarm).toBe(false);
   });
 
   it('★ 未知引擎：六个位全 false（不臆测能力）', () => {
@@ -157,7 +159,7 @@ describe('engineCapabilities · 双向一致性自检', () => {
   it('★ 负样本：声明 unsupported 但实例有实现 → UNSUPPORTED_WITH_IMPL', () => {
     const v = checkCapabilityConsistency({
       engines: ['dsh'],
-      present: (_e, m) => m === 'compact', // dsh 声明 compact unsupported
+      present: (_e, m) => m === 'setSwarm', // dsh 声明 swarm unsupported（compact 已翻 native）
     });
     expect(v.map((x) => x.code)).toContain('UNSUPPORTED_WITH_IMPL');
   });
@@ -189,7 +191,9 @@ describe('engineCapabilities · 双向一致性自检', () => {
     expect(weakCapabilityReason('TODO')).toBe(true);
     expect(weakCapabilityReason('待定')).toBe(true);
     expect(weakCapabilityReason('暂不支持')).toBe(true);
-    expect(weakCapabilityReason('dsh 协议无 compaction 端点，客户端无压缩通道')).toBe(false);
+    // 反面样本用**真表里现存的** unsupported 理由（措辞够具体即合格）—— 刻意不用
+    // 已废弃的旧 dsh.compact 理由（「协议无 compaction 端点」是**失实**的，见其 N 化）。
+    expect(weakCapabilityReason(ENGINE_CAPABILITIES.dsh.swarm.reason)).toBe(false);
   });
 
   it('★ 负样本：emulated 三件套缺件（via 空 / 锚点空）→ EMULATED_INCOMPLETE', () => {
@@ -318,12 +322,14 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
   });
 
   it('★ 关键格钉死（防日后「顺手补全」把协议事实改掉）', () => {
-    // stats 只有 claude 产；model 有 opencode 不产；transcript 有 omp 不产；bgTracking 只有 agy。
+    // stats 只有 claude 产；transcript 有 omp 不产；bgTracking 只有 agy。
+    // ⚠ `opencode.model` 于 v1→v2 替换时由 unsupported **升为 native**（v2 的子代理
+    // 跑在真子会话里并有权威自报模型）—— 此处随之改为钉死 native，防止被「顺手改回」。
     expect(SUBAGENT_CARD_FIELD_IDS.map((f) => [f, SUBAGENT_CARD_FIELDS.claude[f].state])).toContainEqual(['stats', 'native']);
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'dsh'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('unsupported');
     }
-    expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('unsupported');
+    expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.omp.transcript.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.antigravity.bgTracking.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.antigravity.background.state).toBe('unsupported');

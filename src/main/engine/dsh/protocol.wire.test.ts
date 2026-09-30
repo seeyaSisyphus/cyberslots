@@ -13,7 +13,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { commandsExecuteArgs, followOpenPayload, normalizeEventsItem, normalizeFollowItem } from './protocol';
+import { commandsExecuteArgs, followOpenPayload, normalizeEventsItem, normalizeFollowItem, parseSessionProjections, sessionProjectionsArgs } from './protocol';
 
 /** 构造一帧 assistant-stream（默认 chunk 形）。 */
 function chunkFrame(chunk: unknown): Record<string, unknown> {
@@ -443,5 +443,41 @@ describe('dsh protocol · goal 投影解析', () => {
       goal: { id: 'g1', revision: 3, objective: '跑完了', phase: 'complete', maxGoalRounds: 40 },
       roundsStarted: 12, createdAt: 1, updatedAt: 2,
     }))).toMatchObject({ goalProjection: { status: 'complete', roundsStarted: 12 } });
+  });
+});
+
+// ★ `session/projections` 回执 → 上下文占用（**压缩后水位回流**的数据源）。
+// 线上形取自 dsh 自身：`projection.d.ts` 的 `{pressureTokens?, projectedTokens?,
+// contextWindow?}`，官方 UI 同口径 `projectedTokens ?? pressureTokens`
+//（`ui-conversation/context-occupancy.ts`）。**不是** `{used,size}`（那是本程序
+// 解析后的内部形）—— 混淆两者会让测试假绿而线上取不到值。
+describe('dsh protocol · session/projections 投影读取', () => {
+  it('★ wire 原形（projectedTokens/contextWindow）→ {used,size}', () => {
+    expect(parseSessionProjections({
+      asOfSeq: 42,
+      values: { contextPressure: { pressureTokens: 900, projectedTokens: 14554, contextWindow: 1_000_000 } },
+    })).toEqual({ used: 14_554, size: 1_000_000 });
+  });
+
+  it('无 projectedTokens → 回落 pressureTokens（与官方 UI 同优先级）', () => {
+    expect(parseSessionProjections({ values: { contextPressure: { pressureTokens: 777, contextWindow: 1000 } } }))
+      .toEqual({ used: 777, size: 1000 });
+  });
+
+  it('★ 全新会话的空投影（实测线上即 `{}`）→ null（无计量不发数，调用方据此跳过）', () => {
+    // 真机实测：新建会话的 `contextPressure` 就是 `{}`。两个字段都缺 = 还没有计量，
+    // 归一为 null（不产事件）—— 与 follow 快照分支的 used>0 && size>0 守卫同效。
+    expect(parseSessionProjections({ values: { contextPressure: {} } })).toBeNull();
+  });
+
+  it('缺 contextPressure 键 / 形状异常 → null（不臆造）', () => {
+    expect(parseSessionProjections({ values: {} })).toBeNull();
+    expect(parseSessionProjections({ values: { contextPressure: null } })).toBeNull();
+    expect(parseSessionProjections(null)).toBeNull();
+    expect(parseSessionProjections('nope')).toBeNull();
+  });
+
+  it('args 形 = {request:{sessionId}}（session/* 恒单 request 参数）', () => {
+    expect(sessionProjectionsArgs('ses1')).toEqual({ request: { sessionId: 'ses1' } });
   });
 });

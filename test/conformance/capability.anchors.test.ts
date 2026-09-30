@@ -394,20 +394,29 @@ function opencode(): { adapter: OpencodeAdapter; as: { sessionID: string; onSse:
   const calls: Array<{ path: string }> = [];
   vi.stubGlobal('fetch', (url: string) => {
     calls.push({ path: String(url) });
-    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ id: 'forked-1' }) });
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      // v2 的 api() 走 text + 首字节判 HTML 假成功 → 夹具必须给 text()，
+      // 只给 json() 会让所有响应被当成空数据（假绿形态）。
+      text: () => Promise.resolve(JSON.stringify({ data: { id: 'forked-1' } })),
+      json: () => Promise.resolve({ data: { id: 'forked-1' } }),
+    });
   });
   // `compact()` 走 ensureLive() → host.ensure()；桩必须给 ensure（真测同款）。
   const hostStub = {
     url: 'http://127.0.0.1:9',
+    gen: 1,
     headers: () => ({}),
     ensure: async () => ({ url: 'http://127.0.0.1:9', headers: () => ({}) }),
     current: () => ({ url: 'http://127.0.0.1:9', headers: () => ({}) }),
-    getCatalog: async () => ({ models: [], agents: [], commands: [] }),
+    getCatalog: async () => ({ models: [], defaults: {} }),
     onCatalogSignal: () => () => undefined,
   };
-  // hub 需要 subscribe（ensureLive 会订阅事件流）。
+  // hub 需要 subscribe / subscribeDirectory（ensureLive 与 subscribe 都会用）。
   const hubStub = {
     subscribe: () => () => undefined,
+    subscribeDirectory: () => () => undefined,
     onEvent: () => () => undefined,
     close: () => undefined,
   };
@@ -416,22 +425,31 @@ function opencode(): { adapter: OpencodeAdapter; as: { sessionID: string; onSse:
   return { adapter, as: adapter as unknown as { sessionID: string; onSse: (e: unknown) => void }, events, calls };
 }
 
+/** v2 事件信封：`{type, data}`（会话键在 `data.sessionID`）。 */
+const ocSse = (type: string, data: Record<string, unknown> = {}) => ({
+  id: 'evt_x',
+  created: Date.now(),
+  type,
+  data: { sessionID: 's1', ...data },
+});
+
 describe('锚点 · opencode', () => {
-  it('opencode.fork：POST /session/{id}/fork 服务端复制历史', async () => {
+  it('opencode.fork：POST /api/session/{id}/fork 服务端复制历史', async () => {
     const { adapter } = opencode();
     const res = await adapter.fork();
     expect(res).toEqual({ engineSessionId: 'forked-1' });
     await adapter.dispose();
   });
 
-  it('opencode.compact：POST summarize（模型标识完整时）', async () => {
+  it('opencode.compact：POST /api/session/{id}/compact（v2 无参；v1 是 /summarize）', async () => {
     const { adapter, calls } = opencode();
     await adapter.compact();
-    expect(calls.some((c) => c.path.includes('/summarize'))).toBe(true);
+    expect(calls.some((c) => c.path.includes('/compact'))).toBe(true);
+    expect(calls.some((c) => c.path.includes('/summarize'))).toBe(false);
     await adapter.dispose();
   });
 
-  it('opencode.nativeSlashCommand：command 走 POST /session/{id}/command 端点', async () => {
+  it('opencode.nativeSlashCommand：command 走 POST /api/session/{id}/command 端点', async () => {
     const { adapter } = opencode();
     // 命令端点依赖服务端清单（ensureLive 会真连服务端）——本锚点只钉
     // 「原生 command 通道**存在**」；端点路径与载荷由 OpencodeAdapter.test.ts 覆盖。
@@ -439,9 +457,14 @@ describe('锚点 · opencode', () => {
     await adapter.dispose();
   });
 
-  it('opencode.nativeInject：nativeInjectTransport 提供协议级注入句柄', async () => {
+  it('opencode.nativeInject：nativeInjectTransport 提供 v2 结构化导入句柄（import/delete/readMessageIds）', async () => {
     const { adapter } = opencode();
     expect(typeof adapter.nativeInjectTransport).toBe('function');
+    // v2 契约：三个动作缺一不可（缺方法 = codec 会抛「通道形状不符」并回落文本种子）。
+    const t = adapter.nativeInjectTransport() as unknown as Record<string, unknown>;
+    expect(typeof t.importSession).toBe('function');
+    expect(typeof t.deleteSession).toBe('function');
+    expect(typeof t.readMessageIds).toBe('function');
     await adapter.dispose();
   });
 
@@ -457,81 +480,88 @@ describe('锚点 · opencode', () => {
     await adapter.dispose();
   });
 
-  it('opencode.inFlightUsage：step-finish 累计进在途快照', async () => {
+  it('opencode.inFlightUsage：session.step.ended 逐步值进在途快照', async () => {
     const { adapter, as } = opencode();
-    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
-    as.onSse({ type: 'message.part.updated', properties: { part: { id: 'f1', messageID: 'm1', type: 'step-finish', tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } } } });
+    // 在途快照与回合绑定（无在途回合时逐步账会被丢弃），故先起跑回合。
+    const internals = adapter as unknown as { turnDone?: () => void; turnStartedAt: number };
+    internals.turnDone = () => undefined;
+    internals.turnStartedAt = Date.now();
+    as.onSse(ocSse('session.step.ended', { tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } }));
     expect(adapter.snapshotInFlightUsage()).not.toBeNull();
+    internals.turnDone = undefined;
     await adapter.dispose();
   });
 
-  it('opencode.askUserForm：question.asked 出 permission.request 卡', async () => {
+  it('opencode.askUserForm：form.created 出 permission.request 卡（v2 Form 机制）', async () => {
     const { adapter, as, events } = opencode();
-    as.onSse({
-      type: 'question.asked',
-      properties: {
-        id: 'q1',
-        sessionID: 's1',
-        tool: { messageID: 'm1', callID: 'c1' },
-        questions: [{ question: '是否需要命令面板？', header: '范围', options: [{ label: '暂不做' }] }],
-      },
-    });
+    as.onSse(
+      ocSse('form.created', {
+        form: { id: 'frm_1', title: '范围', fields: [{ key: 'k', label: '是否需要命令面板？', options: [{ value: 'no', label: '暂不做' }] }] },
+      }),
+    );
     expect(of(events, 'permission.request').length).toBeGreaterThan(0);
     await adapter.dispose();
   });
 
-  it('opencode.planStream：todo.updated 归一为 plan.update（待办）', async () => {
+  it('opencode.backgroundLedger：subagent input.background=true 广播 started', async () => {
     const { adapter, as, events } = opencode();
-    as.onSse({ type: 'todo.updated', properties: { sessionID: 's1', todos: [{ content: '任务A', status: 'completed', priority: 'high' }] } });
-    expect(of(events, 'plan.update').length).toBeGreaterThan(0);
-    await adapter.dispose();
-  });
-
-  it('opencode.backgroundLedger：task metadata.background=true 广播 started', async () => {
-    const { adapter, as, events } = opencode();
-    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
-    as.onSse({
-      type: 'message.part.updated',
-      properties: {
-        part: {
-          id: 'p-c1',
-          messageID: 'm1',
-          type: 'tool',
-          tool: 'task',
-          callID: 'c1',
-          state: { status: 'completed', title: '调研方案', input: { background: true, description: '调研方案' }, metadata: { background: true, jobId: 'job-c1' }, output: '<task id="job-c1" state="running">…</task>' },
-        },
-      },
-    });
+    const internals = adapter as unknown as { turnDone?: () => void };
+    internals.turnDone = () => undefined;
+    as.onSse(ocSse('session.tool.input.started', { assistantMessageID: 'm1', id: 'c1', name: 'subagent' }));
+    as.onSse(
+      ocSse('session.tool.called', {
+        assistantMessageID: 'm1',
+        id: 'c1',
+        input: { background: true, description: '调研方案', prompt: '…' },
+      }),
+    );
     expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    internals.turnDone = undefined;
     await adapter.dispose();
   });
 
   it('opencode.usageMetering：resume 水位补推发 usage.update', async () => {
     const { adapter, as, events } = opencode();
-    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
-    as.onSse({ type: 'message.part.updated', properties: { part: { id: 'f1', messageID: 'm1', type: 'step-finish', tokens: { input: 100, output: 10, cache: { read: 20, write: 0 } } } } });
+    const internals = adapter as unknown as { turnDone?: () => void };
+    internals.turnDone = () => undefined;
+    as.onSse(ocSse('session.step.ended', { tokens: { input: 100, output: 10, cache: { read: 20, write: 0 } } }));
     expect(of(events, 'usage.update').length).toBeGreaterThan(0);
+    internals.turnDone = undefined;
     await adapter.dispose();
   });
 
   it('opencode.subagentCards：子会话转录还原为父卡条目', async () => {
-    const { adapter, as, events } = opencode();
-    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
-    as.onSse({
-      type: 'message.part.updated',
-      properties: {
-        part: {
-          id: 'p-t1',
-          messageID: 'm1',
-          type: 'tool',
-          tool: 'task',
-          callID: 'c1',
-          state: { status: 'running', title: '调研', input: { description: '调研', prompt: '…' }, metadata: {} },
-        },
+    const listeners = new Map<string, (e: unknown) => void>();
+    const events: EngineEvent[] = [];
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve('{}'), json: () => Promise.resolve({}) }),
+    );
+    const hub = {
+      subscribe: (_d: string, sid: string, fn: (e: unknown) => void) => {
+        listeners.set(sid, fn);
+        return () => listeners.delete(sid);
       },
-    });
-    expect(of(events, 'tool.upsert').length).toBeGreaterThan(0);
+      subscribeDirectory: () => () => undefined,
+    };
+    const host = {
+      url: 'http://127.0.0.1:9',
+      gen: 1,
+      headers: () => ({}),
+      ensure: async () => ({}),
+      getCatalog: async () => ({ models: [], defaults: {} }),
+    };
+    const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, host as never, hub as never, (e) => events.push(e));
+    const as = adapter as unknown as { sessionID: string; onSse: (e: unknown) => void; turnDone?: () => void };
+    as.sessionID = 's1';
+    as.turnDone = () => undefined;
+    // 父卡 + 子会话订阅锚点（v2：progress 的 metadata.sessionID）。
+    as.onSse(ocSse('session.tool.input.started', { assistantMessageID: 'm1', id: 'c1', name: 'subagent' }));
+    as.onSse(ocSse('session.tool.called', { assistantMessageID: 'm1', id: 'c1', input: { description: '调研' } }));
+    as.onSse(ocSse('session.tool.progress', { assistantMessageID: 'm1', id: 'c1', metadata: { sessionID: 'child-1', status: 'running' } }));
+    // 子会话增量 → 父卡转录。
+    listeners.get('child-1')?.({ id: 'e2', created: Date.now(), type: 'session.text.delta', data: { sessionID: 'child-1', assistantMessageID: 'cm1', ordinal: 0, delta: '子代理输出' } });
+    expect(JSON.stringify(events.filter((e) => e.type === 'tool.upsert'))).toContain('子代理输出');
+    as.turnDone = undefined;
     await adapter.dispose();
   });
 });
@@ -899,6 +929,16 @@ describe('锚点 · dsh', () => {
     await adapter.dispose();
   });
 
+  it('dsh.compact：经 commands/execute 发 /compact（standard/ptc/cordis 挂载 command-compact；minimal 未挂载 → 未注册降级文案）', async () => {
+    const { adapter } = dsh();
+    // 实现存在（不再是能力矩阵里的 U）
+    expect(typeof adapter.compact).toBe('function');
+    // 无连接时必须**显性报错**，不得静默成功 —— 静默会让用户以为已压缩而实际没压。
+    // 三条真实路径（成功 / 未注册 / busy）的行为覆盖见 capability.conformance.test.ts。
+    await expect(adapter.compact!()).rejects.toThrow(/宿主未就绪|host is not ready/);
+    await adapter.dispose();
+  });
+
   it('dsh.steer：无在途回合时返回 false（客户端走排队降级）', async () => {
     const { adapter } = dsh();
     expect(await adapter.steer('补一句')).toBe(false);
@@ -942,6 +982,16 @@ describe('锚点 · dsh', () => {
     const { adapter, as, events } = dsh();
     as.onEvent({ kind: 'goalChange', sessionId: 'ses1', operation: 'pause', goal: { objective: 'x', status: 'paused', tokensUsed: 0, timeUsedSeconds: 0 } });
     expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('dsh.subagentCards：subagent 工具调用开子代理卡（toolKind=task）', async () => {
+    const { adapter, as, events } = dsh();
+    // 工具卡在**回合内**投影：先开回合包络（真实链路里 follow 流先到 turn/start）。
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({ kind: 'toolCall', sessionId: 'ses1', callId: 'call-a', name: 'subagent', argumentsText: JSON.stringify({ description: '调研', prompt: '盘点事件面' }) });
+    const cards = of(events, 'tool.upsert');
+    expect(cards.some((c) => c.toolKind === 'task')).toBe(true);
     await adapter.dispose();
   });
 

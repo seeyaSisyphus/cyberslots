@@ -59,6 +59,7 @@ import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
 import {
   COMMANDS_EXECUTE_ENDPOINT,
+  SESSION_PROJECTIONS_ENDPOINT,
   approvalOutcome,
   commandsExecuteArgs,
   dshRpc,
@@ -68,11 +69,13 @@ import {
   parseCommandExecution,
   parseSessionCreated,
   parseSessionForked,
+  parseSessionProjections,
   questionCancelOutcome,
   questionOutcome,
   sessionCancelArgs,
   sessionCreateArgs,
   sessionForkArgs,
+  sessionProjectionsArgs,
   sessionPromptArgs,
   sessionSelectModelArgs,
   subagentSettlementStatus,
@@ -1368,27 +1371,89 @@ export class DshAdapter implements EngineAdapter {
 
   /** 发一条 `/goal <arg>` 并解析回执；失败按 compatAudit 记账（同 assertPermissionPreset 口径）。 */
   private async runGoalCommand(arg: string): Promise<void> {
+    await this.runSlashCommand(`/goal ${arg}`, '/goal');
+  }
+
+  /**
+   * 上下文压缩（`/compact`）—— **一等斜杠命令**，不是自造机制。
+   *
+   * 可用性随 **preset** 变：`standard` / `ptc` / `cordis` 挂载 `command-compact`，
+   * **`minimal` 不挂载**（见 `packages/bundle/web-app/presets/*.patch.yml`）。本程序
+   * 的能力矩阵是**按引擎**的、表达不了 preset 差异，故按「命令未注册」降级兜底
+   * （与 `/goal` 同口径），而不是假装支持。
+   *
+   * **命令是阻塞式的**：RPC 返回即压缩结束（`compaction/*` 事件已落日志），
+   * 故用远长于控制面超时的时限 —— 大历史的一次 summarize 调用可能数分钟。
+   * 失败文案（`busy` / `cancelled` / `changed` / `summary` / `commit` / `persistence`）
+   * 由引擎给出且**人类可读**，原样上抛给 UI，不做二次措辞。
+   */
+  async compact(): Promise<void> {
+    await this.runSlashCommand('/compact', '/compact', {
+      timeoutMs: DSH_COMPACT_TIMEOUT_MS,
+      notFound: L(
+        '当前 dsh 模式未挂载 /compact（极简模式不含上下文压缩）',
+        'This dsh mode has no /compact mounted (minimal does not include compaction)',
+      ),
+    });
+    await this.refreshContextPressure();
+  }
+
+  /**
+   * 压缩后的**水位回流** —— 主动取一次会话投影，把上下文占用环刷到压缩后的真实值。
+   *
+   * 为什么必须显式做：follow 流的 `projections` 只在**快照**里给（服务端不实时推送
+   * 投影变化，见 session-controller/history.ts 的 `projectionMode`），压缩成功后若
+   * 不主动取，环会一直停在压缩前的读数（**用户会以为压缩没生效**）—— 其它引擎的
+   * 压缩面都有这一步（claude 用 `compact_boundary.post_tokens`、omp 用回执文本），
+   * conformance 的压缩面正是以「进度卡与水位回流」为契约。
+   *
+   * 取 `session/projections` 是**结构化**来源：不解析 `/compact` 的回执文案
+   * （那是把 UI 绑到引擎措辞上，措辞一变就静默失效）。失败一律静默 —— 环会在
+   * 下一回合的 usage chunk 自愈，不值得为一次读数让压缩报错。
+   */
+  private async refreshContextPressure(): Promise<void> {
+    const conn = this.host.conn();
+    if (!conn) return;
+    const call = await dshRpc(conn, SESSION_PROJECTIONS_ENDPOINT, sessionProjectionsArgs(this.sessionID), DSH_CONTROL_TIMEOUT_MS).catch(() => undefined);
+    if (!call?.ok) return;
+    const pressure = parseSessionProjections(call.value);
+    if (!pressure) return;
+    const { used, size } = pressure;
+    // 与 follow 快照的 contextPressure 分支**同一条守卫**（全新/空计量天然不触发）。
+    if (used === undefined || used <= 0 || size === undefined || size <= 0) return;
+    this.contextMax = size;
+    this.lastCallTotal = used;
+    this.emit({ type: 'usage.update', used, size });
+  }
+
+  /**
+   * 发一条斜杠命令并解析回执（`/goal`、`/compact` 共用；失败按 compatAudit 记账，
+   * 与 `assertPermissionPreset` 同口径）。
+   * @param line 完整命令行（含前导 `/`）。
+   * @param label 记账与报错用的命令名（如 `/goal`）。
+   * @param opts.timeoutMs 该命令的合理时限（缺省 = 控制面超时）。
+   * @param opts.notFound 未注册时的文案（缺省 = 通用「未注册」；压缩要说明 preset 差异）。
+   */
+  private async runSlashCommand(line: string, label: string, opts: { timeoutMs?: number; notFound?: string } = {}): Promise<void> {
     const conn = this.host.conn();
     if (!conn) throw new Error(L('dsh 宿主未就绪', 'dsh host is not ready'));
-    const call = await dshRpc(
-      conn,
-      COMMANDS_EXECUTE_ENDPOINT,
-      commandsExecuteArgs(this.sessionID, `/goal ${arg}`),
-      DSH_CONTROL_TIMEOUT_MS,
-    );
+    const call = await dshRpc(conn, COMMANDS_EXECUTE_ENDPOINT, commandsExecuteArgs(this.sessionID, line), opts.timeoutMs ?? DSH_CONTROL_TIMEOUT_MS);
     if (!call.ok) {
       const message = 'transport' in call ? call.transport : `${call.error.code}: ${call.error.message}`;
-      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/goal)', message);
+      compatAudit.record('dsh', 'rejected-method', `commands/execute(${label})`, message);
       throw new Error(message);
     }
     const exec = parseCommandExecution(call.value);
     if (!exec.matched) {
-      compatAudit.record('dsh', 'rejected-method', 'commands/execute(/goal)', 'command not registered');
-      throw new Error(L('dsh 未注册 /goal 命令', 'dsh has no /goal command registered'));
+      // 未注册（未知名/非命令行 → ok:true 且**无** result）：本程序固定提供的命令面
+      // 与引擎实际注册面不一致时走这里，必须显性化而非静默。
+      compatAudit.record('dsh', 'rejected-method', `commands/execute(${label})`, 'command not registered');
+      throw new Error(opts.notFound ?? L(`dsh 未注册 ${label} 命令`, `dsh has no ${label} command registered`));
     }
     if (!exec.ok) {
-      // 引擎拒绝（如 blocked 时不允许 resume）：文案是引擎给的，原样上抛给 UI。
-      throw new Error(exec.text || L('/goal 被引擎拒绝', '/goal was refused by the engine'));
+      // 引擎拒绝（如 /goal blocked 时不允许 resume、/compact 时 agent 非空闲）：
+      // 文案是引擎给的且人类可读，原样上抛给 UI。
+      throw new Error(exec.text || L(`${label} 被引擎拒绝`, `${label} was refused by the engine`));
     }
   }
 
@@ -1504,6 +1569,9 @@ export class DshAdapter implements EngineAdapter {
 // 冷编译首跑），否则外层先杀导致「刚编译完就被重启」。
 const DSH_START_DEADLINE_MS = 90_000;
 const DSH_CONTROL_TIMEOUT_MS = 15_000;
+/** `/compact` 是**阻塞式**长命令（RPC 返回即压缩结束）：大历史的一次 summarize
+ *  调用可能数分钟，故与控制面超时分开（15s 会必然误判为失败）。 */
+const DSH_COMPACT_TIMEOUT_MS = 600_000;
 
 /** 目标全文相对已显示前缀的新增后缀；目标不是前缀（对不上）时返回 ''。 */
 function suffixOf(full: string, shown: string): string {

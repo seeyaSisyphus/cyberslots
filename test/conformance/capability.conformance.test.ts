@@ -26,7 +26,7 @@
  * 每面附一条「把期望写错必须判红」的用例：守卫自己腐烂时这条先炸。
  */
 
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
 import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
@@ -127,6 +127,40 @@ function makeDsh(): Probe {
   };
 }
 
+/** dsh 压缩探针夹具：打桩 `commands/execute`（wire 面 = server-response 信封）并
+ *  记录发出的命令行。`matched:false` 复刻「未注册命令」的真实回执（ok:true 且**无**
+ *  result）；`ok:false` 复刻引擎拒绝（busy 等 kind:'error'）。 */
+function makeDshCompact(
+  reply: { matched: boolean; ok?: boolean; text?: string },
+  /** `session/projections` 应答的 contextPressure —— **wire 原形**（`projectedTokens` /
+   *  `contextWindow`；`{used,size}` 是本程序解析后的内部形，不是线上形）。
+   *  出处：`packages/llm/token-meter/lib/types/projection.d.ts` 与
+   *  dsh 官方 UI `ui-conversation/context-occupancy.ts` 的 `projectedTokens ?? pressureTokens`。 */
+  pressure: { projectedTokens?: number; pressureTokens?: number; contextWindow?: number } = {},
+): { adapter: DshAdapter; lines: string[]; events: EngineEvent[] } {
+  const lines: string[] = [];
+  const events: EngineEvent[] = [];
+  vi.stubGlobal('fetch', async (url: unknown, init?: { body?: unknown }) => {
+    // 压缩后的水位回流会另发一条 session/projections —— 按端点分流。
+    if (String(url).includes('session/projections')) {
+      const result = { ok: true, value: { asOfSeq: 9, values: { contextPressure: pressure } } };
+      return new Response(JSON.stringify({ type: 'server-response', rpcId: 'x', result }), { status: 200 });
+    }
+    const req = JSON.parse(String(init?.body)) as { payload: { args: { line: string } } };
+    lines.push(req.payload.args.line);
+    const result = reply.matched
+      ? { ok: true, value: { commandId: 'c1', result: { kind: reply.ok === false ? 'error' : 'success', text: reply.text } } }
+      : { ok: true };
+    return new Response(JSON.stringify({ type: 'server-response', rpcId: 'x', result }), { status: 200 });
+  });
+  const adapter = new DshAdapter(
+    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
+    { conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }), onCatalogSignal: () => () => {} } as never,
+    (e) => events.push(e),
+  );
+  return { adapter, lines, events };
+}
+
 function makeOmp(): Probe {
   const events: EngineEvent[] = [];
   const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
@@ -139,10 +173,22 @@ function makeOmp(): Probe {
 function makeOpencode(): Probe {
   const events: EngineEvent[] = [];
   const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, {} as never, (e) => events.push(e));
-  (adapter as unknown as { sessionID: string }).sessionID = 's1';
+  const as = adapter as unknown as { sessionID: string; turnDone?: () => void; turnStartedAt: number };
+  as.sessionID = 's1';
+  // 本包的 opencode 探针钉的都是**回合内**语义（逐步用量入账、后台派发计数）——
+  // v2 起这些路径都要求「有在途回合」（无回合时逐步 / 子代理用量按契约丢弃）。
+  as.turnDone = () => undefined;
+  as.turnStartedAt = Date.now();
   return {
     events,
-    feed: (frame) => (adapter as unknown as { onSse: (e: unknown) => void }).onSse(frame),
+    // v2 信封：`{type, data}`，会话键在 `data.sessionID`。
+    feed: (frame) =>
+      (adapter as unknown as { onSse: (e: unknown) => void }).onSse({
+        id: 'evt_x',
+        created: Date.now(),
+        ...(frame as { type: string }),
+        data: { sessionID: 's1', ...((frame as { data?: Record<string, unknown> }).data ?? {}) },
+      }),
     dispose: () => adapter.dispose(),
   };
 }
@@ -243,13 +289,9 @@ describe('conformance · 用量口径（usage.update 的 used/size 语义）', (
     await p.dispose();
   });
 
-  it('opencode：step-finish 累计 → usage.update（contextUsed 取最后一步全量）', async () => {
+  it('opencode：step.ended 逐步 → usage.update（contextUsed 取该步全量）', async () => {
     const p = makeOpencode();
-    p.feed({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
-    p.feed({
-      type: 'message.part.updated',
-      properties: { part: { id: 'f1', messageID: 'm1', type: 'step-finish', tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } } },
-    });
+    p.feed({ type: 'session.step.ended', data: { tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } } });
     const updates = of(p.events, 'usage.update');
     expect(updates.length).toBeGreaterThan(0);
     await p.dispose();
@@ -314,26 +356,16 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
     await p.dispose();
   });
 
-  it('opencode：task 工具 metadata.background=true → started 广播（含标题）', async () => {
+  it('opencode：subagent 工具 input.background=true → started 广播（含标题）', async () => {
     const p = makeOpencode();
-    p.feed({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    p.feed({ type: 'session.tool.input.started', data: { assistantMessageID: 'm1', id: 'c1', name: 'subagent' } });
     p.feed({
-      type: 'message.part.updated',
-      properties: {
-        part: {
-          id: 'p-c1',
-          messageID: 'm1',
-          type: 'tool',
-          tool: 'task',
-          callID: 'c1',
-          state: {
-            status: 'completed',
-            title: '调研方案',
-            input: { description: '调研方案', prompt: '…', background: true, subagent_type: 'explore' },
-            metadata: { background: true, jobId: 'job-c1' },
-            output: '<task id="job-c1" state="running">…</task>',
-          },
-        },
+      type: 'session.tool.called',
+      data: {
+        assistantMessageID: 'm1',
+        id: 'c1',
+        input: { description: '调研方案', prompt: '…', background: true, agent: 'explore' },
+        executed: false,
       },
     });
     const bg = of(p.events, 'background.status');
@@ -396,9 +428,13 @@ describe('conformance · 后台任务账本（background.status 计数语义）'
  * kimi → `KimiKapAdapter.test.ts`「compact 合成回合同属自发族」；
  * opencode → `OpencodeAdapter.test.ts`「压缩自发回合：busy 开络 + compaction 消息 → status idle 收尾 background/compact」；
  * omp → `OmpAdapter.test.ts`「压缩结果文本 → 补发 usage.update（after 值）」；
- * codex → `CodexAdapter.ts` compact() 的 thread/compact/start（端到端待真机，锚点见 capability.anchors）。
+ * codex → `CodexAdapter.ts` compact() 的 thread/compact/start（端到端待真机，锚点见 capability.anchors）；
+ * dsh → 真机实测（隔离 DSH_HOME 起 `dsh web`，带「未注册命令」对照）`commands/execute /compact`
+ *   → `{kind:'success',text:'No compactable history yet.'}`；此处按 wire 面打桩覆盖三条路径。
  */
 describe('conformance · 压缩（compact 的进度卡与水位回流）', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
   it('claude：manual compact_boundary 出压缩卡（in_progress → completed）且水位回灌', async () => {
     const p = makeClaude();
     p.feed({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] });
@@ -418,15 +454,35 @@ describe('conformance · 压缩（compact 的进度卡与水位回流）', () =>
     await p.dispose();
   });
 
+  it('dsh：/compact 经 commands/execute 发出（成功即结束；未注册与 busy 各有明确文案）', async () => {
+    // 路径 1：成功（引擎回 kind:'success'，如真实会话的 "No compactable history yet."）
+    // 同时断言**水位回流**：压缩后必须补发 usage.update（follow 的 projections 只在
+    // 快照里给、无实时推送，不主动取一次环会一直停在压缩前读数 → 用户以为没压成功）。
+    const ok = makeDshCompact({ matched: true, ok: true, text: 'Compaction finished.' }, { projectedTokens: 14_554, contextWindow: 1_000_000 });
+    await expect(ok.adapter.compact()).resolves.toBeUndefined();
+    expect(ok.lines).toEqual(['/compact']);
+    expect(of(ok.events, 'usage.update').at(-1)).toMatchObject({ used: 14_554, size: 1_000_000 });
+    await ok.adapter.dispose();
+
+    // 路径 2：未注册（minimal preset 未挂载 command-compact → ok:true 且无 result）
+    const miss = makeDshCompact({ matched: false });
+    await expect(miss.adapter.compact()).rejects.toThrow(/未挂载 \/compact|no \/compact/);
+    await miss.adapter.dispose();
+
+    // 路径 3：引擎拒绝（占用中）—— 文案由引擎给出，原样上抛
+    const busy = makeDshCompact({ matched: true, ok: false, text: 'Compaction is unavailable because this process has an active compaction, or the agent is not idle.' });
+    await expect(busy.adapter.compact()).rejects.toThrow(/active compaction/);
+    await busy.adapter.dispose();
+  });
+
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex'];
+    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex', 'dsh'];
     const missing = nativesOf('compact').filter((e) => !covered.includes(e));
     expect(missing, `compact 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无 compact 面）', () => {
     expect(nativesOf('compact')).not.toContain('antigravity');
-    expect(nativesOf('compact')).not.toContain('dsh');
   });
 
   it('★ 变异自检：压缩后 used 不回落（仍是压缩前值）必须判红', () => {
@@ -549,8 +605,9 @@ describe('conformance · 思考档（档位值域与下发）', () => {
  * fixture 出处：claude → `ClaudeAdapter.test.ts`「ExitPlanMode 计划文本投 plan.document，不产 plan.update」；
  * codex → `CodexAdapter.test.ts`「item/completed 的 plan item 投 plan.document（权威全文）」；
  * kimi → `KimiKapAdapter.test.ts`「无人值守：投 plan.document（全文、无 questionRequestId）」；
- * opencode → `OpencodeAdapter.test.ts`「交互 plan_exit：照常投 plan.document 且带 requestId」；
  * omp → `OmpAdapter.ts` case 'plan'|'plan_update'（锚点见 capability.anchors）。
+ *
+ * opencode 于 v1→v2 替换时**移出本面**（v2 无待办面 → planStream 改 unsupported）。
  */
 describe('conformance · 计划文档（plan.document 归一）', () => {
   it('claude：ExitPlanMode 的计划文本投 plan.document（不产 plan.update）', async () => {
@@ -606,14 +663,16 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
   });
 
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
-    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude'];
+    // opencode 于 v1→v2 替换时移出：v2 把 `todowrite` 列入 REMOVED_TOOLS、
+    // `/session/{id}/todo` 返回 404、`todo.updated` 事件不存在 → 该面已 unsupported。
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude'];
     const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
     expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['antigravity', 'dsh']);
+    expect(unsupported.sort()).toEqual(['antigravity', 'dsh', 'opencode']);
   });
 
   it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {

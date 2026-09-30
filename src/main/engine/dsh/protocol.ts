@@ -148,6 +148,10 @@ export const DSH_EVENTS_STREAM_ID = 'events';
 export const DSH_EVENTS_RESULT_ENDPOINT = '$events/result';
 export const DSH_FOLLOW_ENDPOINT = 'session/follow';
 export const COMMANDS_EXECUTE_ENDPOINT = 'commands/execute';
+/** 会话投影读取（`{asOfSeq, values}`）。用于**压缩后的水位回流** —— follow 流的
+ *  projections 只在**快照**里给（服务端不实时推送投影变化），压缩成功若不主动取
+ *  一次，上下文占用环会一直停在压缩前读数。 */
+export const SESSION_PROJECTIONS_ENDPOINT = 'session/projections';
 
 /** 会话 follow 逻辑流的 streamId（一路流对应一个会话订阅）。 */
 export function followStreamId(sessionId: string): string {
@@ -331,6 +335,11 @@ const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'session/title', 'session/title-llm-request',
   'model/selection', 'agent-preset/selected',
   'tool/ptc-dispatch-start', 'tool/ptc-dispatch',
+  // 压缩族（用户触发 `/compact` 时落日志）：全部 **log-only**（服务端注释明确
+  // "no surfaceOp"），真正的历史替换由紧随其后的 user/message 承载 —— 本程序
+  // 不回放该类消息、上下文占用由 contextPressure 投影/下回合 usage 回流，故
+  // 静默。不登记会持续刷 unknown 审计噪音（一次压缩落 start+summary+end 三条）。
+  'compaction/start', 'compaction/summary', 'compaction/end', 'compaction/prune',
 ]);
 /** 已知且刻意静默的 chunk 类型（block 边界 / 工具参数增量：卡片由 tool/call 事件驱动）。 */
 const KNOWN_IGNORED_CHUNKS = new Set(['block-start', 'tool-call-delta', 'block-end', 'finish']);
@@ -959,6 +968,20 @@ export function sessionSelectModelArgs(sessionId: string, provider: string, mode
  *  第三参 0.1.3 起叫 submittedAttachments —— 旧名 images 会被 exact-keys 校验拒绝）。 */
 export function commandsExecuteArgs(agentId: string, line: string, submittedAttachments: Array<Record<string, unknown>> = []): Record<string, unknown> {
   return { agentId, line, submittedAttachments };
+}
+
+/** `session/projections` 的 args（session/* 恒为单个 request 参数）。 */
+export function sessionProjectionsArgs(sessionId: string): Record<string, unknown> {
+  return { request: { sessionId } };
+}
+
+/** `session/projections` 回执 → 上下文占用投影（宽容读取：形状不同即 null）。
+ *  与 follow 快照走**同一个** `parseContextPressure`，两条来源口径不可能漂移。 */
+export function parseSessionProjections(value: unknown): DshContextPressure | null {
+  if (!isObj(value)) return null;
+  const values = isObj(value.values) ? value.values : undefined;
+  if (!values) return null;
+  return 'contextPressure' in values ? parseContextPressure(values.contextPressure) : null;
 }
 
 /** $events/result 的 args（瀑布应答；clientId = 本代 ready 帧回执值）。 */
