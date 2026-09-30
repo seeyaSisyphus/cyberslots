@@ -100,7 +100,7 @@ import { resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
-import { advanceGoalClock } from '@shared/goalDuration';
+import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 import { formatEngineSwitchTitle, formatEngineSwitchDetail, type EngineSwitchDividerMode } from '@shared/engineSwitch';
 import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistory, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
@@ -311,6 +311,11 @@ export class SessionManager {
    *  存状态而非布尔：cancel 联动暂停只对未终结的活跃态生效（blocked/complete
    *  已终结，再 pause 会把终态改回 paused）；挂起闸门沿用「非 complete 即占用」。 */
   private readonly goalStatus = new Map<string, GoalInfo['status']>();
+  /** 各会话 goal 的**计时台账**（`advanceGoalClock` 状态），与两端 GoalBar/Pill 同源。
+   *  存在理由是完成公告要与显示**同口径**（活跃耗时，暂停/中断不计入）—— 公告只在
+   *  complete 那一刻算一次，若那时才起表就拿不到「此前暂停了多久」，故全程维护。
+   *  goal 清空/会话关闭时删除（见 clearGoalTracking）。 */
+  private readonly goalClocks = new Map<string, GoalClock>();
   /** goal 投递在途（setGoal 全程）：期间引擎侧 goal.update null 快照（冷启动
    *  start() 冲残留）不转发渲染层 —— 否则会把渲染层乐观置入的 GoalBar 清出空窗。 */
   private readonly goalDispatchInFlight = new Set<string>();
@@ -4164,6 +4169,7 @@ export class SessionManager {
       // goal 随引擎会话一起消亡（codex/kimi 的 goal 绑定 engineSessionId，上面已重置）：
       // 清本地台账并向渲染层/移动端投影 clear（双端同语义），否则 GoalBar 幽灵常驻、
       // canSuspendAdapter / cancel 的 goal 判定对着一个引擎已不存在的目标误判。
+      this.goalClocks.delete(sessionId);
       if (this.goalStatus.delete(sessionId)) {
         this.forward(sessionId, { type: 'goal.update', goal: null });
       }
@@ -5357,6 +5363,7 @@ export class SessionManager {
     await this.close(sessionId);
     this.sessions.delete(sessionId);
     this.goalStatus.delete(sessionId);
+    this.goalClocks.delete(sessionId);
     this.goalDispatchInFlight.delete(sessionId);
     this.handoverReceipts.delete(sessionId);
     this.changes.clear(sessionId);
@@ -8310,16 +8317,23 @@ export class SessionManager {
             objective: cleanGoalObjective(event.goal.objective),
           };
         }
+        // 全程推进计时台账（与两端显示同源）—— 必须在 complete 判断**之前**，
+        // 这样 complete 帧携的仍是「进 complete 那一刻」的活跃读数。
+        const tick = advanceGoalClock(this.goalClocks.get(sessionId), event.goal ?? { status: 'unknown' });
+        if (event.goal) {
+          if (tick.clock) this.goalClocks.set(sessionId, tick.clock);
+          else this.goalClocks.delete(sessionId); // 该引擎无绝对锚点 → 不记
+        } else {
+          this.goalClocks.delete(sessionId);
+        }
         if (event.goal?.status === 'complete' && wasActive) {
           this.notifyGoalComplete(s.meta, event.goal.objective);
           // 消息流公告（权威迁移后主进程承载：渲染层乐观插入已撤，此处统一落账+回声）。
-          // 耗时口径：优先用引擎给的 `timeUsedSeconds`（codex/kimi/claude 真值）；
-          // dsh 该字段恒 0，但它给了绝对时刻，用共享的暂停感知算法就地算 —— 否则
-          // 公告永远是「用时 0 秒」（与 GoalBar 显示不一致）。
-          const elapsed =
-            event.goal.timeUsedSeconds > 0
-              ? event.goal.timeUsedSeconds
-              : (advanceGoalClock(undefined, event.goal, Date.now()).seconds ?? event.goal.timeUsedSeconds);
+          // 耗时口径按序取（用户口径：**与显示一致，暂停/中断不计入**）：
+          //   ① 台账读数 —— dsh 等走此路（暂停感知；靠全程维护才拿得到暂停额）；
+          //   ② 引擎自报 timeUsedSeconds —— 台账未建立时的兜底（无绝对锚点的引擎）；
+          //   ③ 0 —— 最后兜底。
+          const elapsed = tick.seconds ?? event.goal.timeUsedSeconds;
           this.announceGoalDone(sessionId, event.goal.objective, elapsed);
         }
       } else if (event.type === 'steer.confirmed') {

@@ -418,3 +418,55 @@ describe('SessionManager × messageStore 接线', () => {
     expect(cardOf(sm, 's1', 'tc-self')?.content?.text).toBe(cmd);
   });
 });
+
+/**
+ * ★ 公告耗时 = **活跃**耗时（用户口径：「不包含中断和暂停的时间」）。
+ * 与两端 GoalBar/Pill 同源：SessionManager 全程维护 goalClocks 台账，
+ * complete 时取 `tick.seconds`（而非 `updatedAt − createdAt` 的挂钟差）。
+ *
+ * 用真实 Date.now() 构造「跑了 2 秒 → 暂停 → 恢复后又过 8 秒」：
+ *   挂钟差 ≈ 10 秒；活跃 = 2 秒 + 恢复后的增量。
+ * 断言公告**远小于**挂钟差 → 证明暂停被排除（若直取 updatedAt−createdAt 会得 ~10 秒）。
+ */
+describe('dsh goal 完成公告：暂停/中断不计入（与显示同口径）', () => {
+  it('★ 挂钟 10s / 活跃 2s：公告取活跃值，不取挂钟差', async () => {
+    // 必须用假时钟：主进程用真实 Date.now()，无法「把 create 回填到 10 秒前」——
+    // 只能让时间真的往前走（跑 2s → 暂停 8s → 恢复 → 完成），否则首帧就会被算成
+    // 「已活跃 10 秒」（那是正确的，只是场景不对）。
+    vi.useFakeTimers();
+    try {
+      const T0 = 1_790_000_000_000;
+      vi.setSystemTime(T0);
+      const sm = makeSM();
+      injectSession(sm, 's1', 'dsh');
+      attachTarget(sm);
+      const goal = (status: string, updatedAtMs: number) => ({
+        type: 'goal.update' as const,
+        goal: { objective: '目标P', status: status as 'active', tokensUsed: 0, timeUsedSeconds: 0, createdAtMs: T0, updatedAtMs },
+      });
+
+      // ① 创建（T0，活跃 0s）
+      fire(sm, 's1', goal('active', T0));
+      // ② 跑 2 秒后暂停（updatedAt = 暂停时刻）
+      vi.setSystemTime(T0 + 2_000);
+      fire(sm, 's1', goal('paused', T0 + 2_000));
+      // ③ 暂停 8 秒后恢复
+      vi.setSystemTime(T0 + 10_000);
+      fire(sm, 's1', goal('active', T0 + 10_000));
+      (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'idle';
+      // ④ 立刻完成
+      fire(sm, 's1', goal('complete', T0 + 10_000));
+
+      const note = sm.getMessages('s1').find((m) => m.kind === 'system' && m.text.includes('目标P'));
+      expect(note).toBeTruthy();
+      const text = (note as { text: string }).text;
+      // 活跃 = 2s（暂停的 8s 不计入）；**不得**是挂钟的 10 秒，也不得是 0
+      expect(text).toContain('用时 2 秒');
+      expect(text).not.toContain('用时 10 秒');
+      expect(text).not.toContain('用时 0 秒');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+});
