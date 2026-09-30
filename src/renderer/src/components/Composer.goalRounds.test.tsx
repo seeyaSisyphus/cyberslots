@@ -17,10 +17,17 @@ import { useChatStore } from '../store/chatStore';
 
 const SID = 's-goal-bar';
 
+/** 挂载过的 root 统一持有：afterEach 必须 unmount。
+ *  Tip 走 createPortal 挂到 document.body；若只清 innerHTML 而不卸载，React 删 portal
+ *  容器时会抛 NotFoundError —— 被 vitest 计为 unhandled error，**用例全绿也把退出码
+ *  打成 1**，直接阻断 npm test / npm run pack:dir 的打包前闸门。 */
+const roots: Root[] = [];
+
 function mount(): { container: HTMLDivElement; root: Root } {
   const container = document.createElement('div');
   document.body.appendChild(container);
   const root = createRoot(container);
+  roots.push(root);
   act(() => {
     root.render(<GoalBar sessionId={SID} onEdit={vi.fn()} />);
   });
@@ -62,26 +69,29 @@ describe('GoalBar · 轮次显示', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) root.unmount();
     document.body.innerHTML = '';
   });
 
-  it('★ dsh 有轮次：主行显示 已续跑/上限', () => {
+  it('★ dsh 有轮次：主行显示 第 N 轮（不显示上限）', () => {
     setGoal(base({ roundsStarted: 4, maxGoalRounds: 256 }));
     const { container } = mount();
-    expect(container.textContent).toContain('4/256');
+    expect(container.textContent).toContain('第 4 轮');
+    // 上限不占主行（避免与「第 N 轮」读数打架）→ 只在 tip 里
+    expect(container.textContent).not.toContain('256');
     expect(container.textContent).toContain('目标A');
   });
 
-  it('roundsStarted 缺省按 0 显示', () => {
+  it('roundsStarted 缺省按 0 显示「第 0 轮」（尚未起续跑轮，非「没在干活」）', () => {
     setGoal(base({ maxGoalRounds: 256 }));
     const { container } = mount();
-    expect(container.textContent).toContain('0/256');
+    expect(container.textContent).toContain('第 0 轮');
   });
 
   it('★ 无轮次字段（codex/kimi）：不出现轮次，token 口径照旧（零回归）', async () => {
     setGoal(base({ tokensUsed: 1234, tokenBudget: 50000 }));
     const { container } = mount();
-    expect(container.textContent).not.toMatch(/\d+\/\d{3,}/); // 无 N/256 形态
+    expect(container.textContent).not.toContain('轮'); // 无「第 N 轮」形态
     expect(container.textContent).toContain('目标A');
     // tokens 计数挂在目标图标的 tip 上（fmtTokens 走紧凑形态：1234 → 1.2k）
     const tip = await hoverIcon(container);
@@ -89,13 +99,14 @@ describe('GoalBar · 轮次显示', () => {
     expect(tip).toContain('预算');
   });
 
-  it('★ dsh 轮次口径：tip 走轮次而非 tokens（dsh 的 tokensUsed 恒 0）', async () => {
+  it('★ dsh 轮次口径：tip 走轮次（含上限）而非 tokens', async () => {
     setGoal(base({ roundsStarted: 4, maxGoalRounds: 256 }));
     const { container } = mount();
     // 正向断言：轮次 tip 确实渲染（否则下面的否定断言会空过）
     const tip = await hoverIcon(container);
     expect(tip).toContain('4');
     expect(tip).toContain('轮');
+    expect(tip).toContain('256'); // 上限在 tip 里
     // 且不得出现「已用 0 tokens」这类对 dsh 无意义的计量
     expect(tip).not.toContain('tokens');
   });

@@ -214,8 +214,9 @@ export interface MobileTranslations {
   goalPillBlocked: string;
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
-  /** 轮次进度（仅 dsh）：`{n}` = 已续跑轮次，`{m}` = 上限。 */
-  goalPillRounds: string;
+  /** 轮次进度（仅 dsh）：`{n}` = 已续跑轮次（「第 N 轮」），`{m}` = 上限。 */
+  goalPillRoundCurrent: string;
+  goalPillRoundCap: string;
   goalPause: string;
   goalResume: string;
   goalEdit: string;

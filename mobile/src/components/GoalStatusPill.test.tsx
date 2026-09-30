@@ -4,7 +4,7 @@
  * GoalStatusPill：引擎真实 goal 状态经 session.runtime 投影驱动 ——
  * 有 goal 显示状态标签/目标正文/计时（m:ss），goal 为 null 不渲染。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import React from 'react';
@@ -22,6 +22,9 @@ function runtimeWithGoal(goal: SessionRuntimeView['goal']): SessionRuntimeView {
   };
 }
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('GoalStatusPill', () => {
   beforeEach(() => {
     useI18nStore.getState().setLocale('zh');
@@ -29,6 +32,7 @@ describe('GoalStatusPill', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     document.body.innerHTML = '';
   });
 
@@ -36,6 +40,7 @@ describe('GoalStatusPill', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
+    roots.push(root);
     act(() => {
       root.render(<GoalStatusPill sessionId={sessionId} />);
     });
@@ -86,7 +91,7 @@ describe('GoalStatusPill', () => {
   });
 
   // 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义。
-  it('★ dsh 有轮次字段：显示 已续跑/上限', () => {
+  it('★ dsh 有轮次字段：显示 第 N 轮 · 上限 M', () => {
     useRemoteStore.setState({
       runtimeBySession: {
         s1: runtimeWithGoal({
@@ -96,7 +101,8 @@ describe('GoalStatusPill', () => {
       },
     });
     const host = renderPill('s1');
-    expect(host.textContent).toContain('4/256 轮');
+    expect(host.textContent).toContain('第 4 轮');
+    expect(host.textContent).toContain('上限 256');
   });
 
   it('roundsStarted 缺省按 0（goal 刚建、尚未起续跑轮）', () => {
@@ -106,7 +112,7 @@ describe('GoalStatusPill', () => {
       },
     });
     const host = renderPill('s1');
-    expect(host.textContent).toContain('0/256 轮');
+    expect(host.textContent).toContain('第 0 轮');
   });
 
   it('无轮次字段（codex/kimi 等）：不显示轮次（零回归）', () => {

@@ -3359,15 +3359,18 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   const displaySeconds = clock.shown;
 
   const paused = goal.status === 'paused';
-  // 轮次进度（dsh）：引擎侧自动续跑的「已起轮次/上限」。codex/kimi 无此字段 → null，
+  // 轮次进度（dsh）：引擎侧自动续跑的**第几轮**。codex/kimi 无此字段 → null，
   // 展示退回 tokens 口径。roundsStarted 缺省按 0（goal 刚建、尚未起续跑轮）。
+  // 语义：dsh 的 roundsStarted 计「**已起**的续跑轮数」（round k 进行中即 = k），
+  // 首个人类回合不计入 → 主行显「第 0 轮」= 尚未起续跑轮（不是「没在干活」）。
+  // 上限（模型可自定，缺省 256）不占主行、进 tip，避免与「第 N 轮」读数打架。
   const goalRounds =
     goal.maxGoalRounds === undefined
       ? null
       : {
           started: goal.roundsStarted ?? 0,
           max: goal.maxGoalRounds,
-          label: `${goal.roundsStarted ?? 0}/${goal.maxGoalRounds}`,
+          label: t('goalRoundCurrent', { n: goal.roundsStarted ?? 0 }),
         };
   // 仅 Claude 的 blocked 是「Stop hook 结构性失效」且其 resume 只改本地状态、
   // 不会真正重启引擎 —— 这种情况下 resume 按钮是误导，只保留 edit/delete。
@@ -3400,7 +3403,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
         {/* 计数 tip 按引擎口径：dsh 只给轮次（不给 token 计量），其余引擎给 tokens/预算。
             两者互斥——dsh 的 tokensUsed 恒 0，挂 token tip 会显示「已用 0 tokens」。 */}
         {goalRounds ? (
-          <Tip content={t('goalRoundsTitle', { n: goalRounds.started })} side="bottom">
+          <Tip content={t('goalRoundTip', { n: goalRounds.started, m: goalRounds.max })} side="bottom">
             <span className="inline-flex shrink-0 self-center">
               <Target size={12} className={goal.status === 'active' ? 'text-accent' : 'text-ink-faint'} />
             </span>

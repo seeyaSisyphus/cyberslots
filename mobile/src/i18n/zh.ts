@@ -213,7 +213,8 @@ export const zh: MobileTranslations = {
   goalPillBlocked: '目标已阻塞',
   goalPillUsageLimited: '目标额度受限',
   goalPillBudgetLimited: '目标预算受限',
-  goalPillRounds: '{n}/{m} 轮',
+  goalPillRoundCurrent: '第 {n} 轮',
+  goalPillRoundCap: '上限 {m}',
   goalPause: '暂停',
   goalResume: '继续',
   goalEdit: '编辑',
@@ -1176,7 +1177,7 @@ export const zh: MobileTranslations = {
   fpDeletedSave: '保存并重建',
   fpDeletedDiscard: '放弃并关闭',
 
-  deviceOverloadTitle: '电脑高负载运转中（持续 {s} 秒）',
+  deviceOverloadTitle: '电脑高负载运转中（持续 {d}）',
   deviceOverloadCpu: 'CPU 使用率',
   deviceOverloadMemory: '物理内存',
   deviceOverloadCores: '({n} 核)',
@@ -1184,7 +1185,7 @@ export const zh: MobileTranslations = {
   deviceOverloadTotalMem: '总计 {v} GB',
   deviceOverloadTip: '可能导致本地编译、代码生成或工具执行变慢',
   deviceAlertTitle: '硬件高负载提醒',
-  deviceAlertHint: '当 CPU 或内存占用达到该阈值并持续达指定时长时，桌面标题栏与手机端将弹出告警提醒；回落到阈值以下 5 个百分点后自动解除。',
+  deviceAlertHint: '当 CPU 或内存占用达到该阈值并持续达指定时长时，桌面标题栏与手机端将弹出告警提醒；CPU 与内存同时回落到阈值以下 5 个百分点并持续约 4 秒后自动解除。',
   deviceAlertThreshold: '触发阈值（CPU / 内存）',
   deviceAlertDuration: '持续触发时长',
 };

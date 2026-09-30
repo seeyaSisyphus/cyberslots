@@ -213,7 +213,8 @@ export const en: MobileTranslations = {
   goalPillBlocked: 'Goal blocked',
   goalPillUsageLimited: 'Goal usage limited',
   goalPillBudgetLimited: 'Goal budget limited',
-  goalPillRounds: '{n}/{m} rounds',
+  goalPillRoundCurrent: 'Round {n}',
+  goalPillRoundCap: 'cap {m}',
   goalPause: 'Pause',
   goalResume: 'Resume',
   goalEdit: 'Edit',
@@ -1170,7 +1171,7 @@ export const en: MobileTranslations = {
   fpDeletedSave: 'Save & recreate',
   fpDeletedDiscard: 'Discard & close',
 
-  deviceOverloadTitle: 'Host device under heavy load ({s}s sustained)',
+  deviceOverloadTitle: 'Host device under heavy load ({d} sustained)',
   deviceOverloadCpu: 'CPU Usage',
   deviceOverloadMemory: 'Physical Memory',
   deviceOverloadCores: '({n} cores)',
@@ -1178,7 +1179,7 @@ export const en: MobileTranslations = {
   deviceOverloadTotalMem: 'Total {v} GB',
   deviceOverloadTip: 'May cause slower local builds, code generation, or tool execution',
   deviceAlertTitle: 'Hardware high-load alert',
-  deviceAlertHint: 'When CPU or memory usage reaches this threshold continuously for the duration, an alert appears in the title bar and mobile app. Automatically clears when both drop 5% below threshold.',
+  deviceAlertHint: 'When CPU or memory usage reaches this threshold continuously for the duration, an alert appears in the title bar and mobile app. Automatically clears after both CPU and memory drop 5 percentage points below the threshold for about 4 seconds.',
   deviceAlertThreshold: 'Trigger threshold (CPU / Memory)',
   deviceAlertDuration: 'Minimum duration',
 };

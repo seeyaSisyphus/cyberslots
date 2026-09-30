@@ -169,10 +169,12 @@ export default function GoalStatusPill({
         <span className="min-w-0 flex-1 truncate text-[11px]" style={{ color: 'var(--ink-soft)' }}>
           {goal.objective}
         </span>
-        {/* 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义；其余引擎无此字段 → 不显示。 */}
+        {/* 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义；其余引擎无此字段 → 不显示。
+            手机 pill 无 hover，故上限直接随行呈现（`第 N 轮 · 上限 M`），不藏 tip。 */}
         {goal.maxGoalRounds !== undefined && (
           <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-soft)' }}>
-            {t('goalPillRounds', { n: goal.roundsStarted ?? 0, m: goal.maxGoalRounds })}
+            {t('goalPillRoundCurrent', { n: goal.roundsStarted ?? 0 })}
+            <span style={{ color: 'var(--ink-faint)' }}> · {t('goalPillRoundCap', { m: goal.maxGoalRounds })}</span>
           </span>
         )}
         <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
