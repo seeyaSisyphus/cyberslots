@@ -6,7 +6,7 @@
  */
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { CalendarDays, ChevronRight, CircleGauge, Clock } from 'lucide-react';
+import { CalendarDays, CircleGauge, Clock } from 'lucide-react';
 import { Tip } from './Tip';
 
 
@@ -610,12 +610,11 @@ export function UsageQuickButton(): JSX.Element {
         >
           <button
             onClick={openBig}
-            className="group -mx-1 -mt-1 mb-2 flex w-[calc(100%+8px)] items-center justify-between rounded-lg px-1 py-1 text-left transition hover:bg-bg-hover"
+            className="group -mx-1 -mt-1 mb-2 flex w-[calc(100%+8px)] items-center rounded-lg px-1 py-1 text-left transition hover:bg-bg-hover"
           >
             <span className="text-[11px] font-semibold text-ink transition group-hover:text-accent">
               {t('usageTodayTitle')}
             </span>
-            <ChevronRight size={12} className="text-ink-faint transition group-hover:translate-x-0.5 group-hover:text-accent" />
           </button>
           <FlyRow label={t('usageTotalRequests')} value={totals ? fmtInt(totals.requests) : pending} />
           <FlyRow label={t('usageTotalTokens')} value={totals ? fmtShort(totals.totalTokens, lang) : pending} />
