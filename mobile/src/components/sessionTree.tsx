@@ -15,7 +15,8 @@
 
 import React, { useLayoutEffect, useRef, useState } from 'react';
 import type { EngineId, SessionSummary } from '../rpc/protocol';
-import { computeFamilyTimestamps, SESSION_STATUS_RANK } from '@shared/sessionFamily';
+import { computeFamilyTimestamps, SESSION_STATUS_RANK, type SessionFamilyNode } from '@shared/sessionFamily';
+import type { RaceSortSignal } from './RaceStatusPill';
 
 export interface ArrangedSessionRow {
   session: SessionSummary;
@@ -62,22 +63,59 @@ export function statusRank(status: SessionSummary['status'], dispatching = false
   return SESSION_STATUS_RANK[status] ?? 3;
 }
 
+/** 空信号表（默认参数与无赛马场景共用的稳定引用，避免每次渲染新建）。 */
+export const EMPTY_RACE_SIGNALS: ReadonlyMap<string, RaceSortSignal> = new Map();
+
+/**
+ * 赛马宿主家族节点合成：把「赛马活动」作为宿主会话的内存家族后代参与冒泡。
+ *
+ * 手机端 session.list 按 `isRemoteVisible` 滤掉赛马角色会话，家族时间戳冒泡因此
+ * 缺了「角色会话 -> 宿主」这条血统边（桌面靠 linkRaceRoleFamilies 挂接的真实
+ * parentId 冒泡）—— 赛马在跑的宿主会按自身旧时间沉底，而角色回合恰恰不刷宿主
+ * updatedAt（实测：宿主 09:48、builder 跑到 11:25，宿主却沉在第 7 位）。
+ * 这里用投影字段 activeAt 合成等价节点补链：纯排序期内存数据、绝不落盘，
+ * 展示时间恒为会话自身 updatedAt（契约 250）。
+ */
+export function raceFamilyUniverse(
+  universe: readonly SessionFamilyNode[],
+  signals: ReadonlyMap<string, RaceSortSignal>,
+): SessionFamilyNode[] {
+  if (signals.size === 0) return [...universe];
+  const nodes: SessionFamilyNode[] = [...universe];
+  for (const [hostId, sig] of signals) {
+    if (sig.activeAt > 0) nodes.push({ id: `__race__${hostId}`, parentId: hostId, updatedAt: sig.activeAt });
+  }
+  return nodes;
+}
+
 /**
  * 首页会话列表排序：家族聚合仅用于排序期时间推导（内存实时计算、不落盘），
  * 子孙活动把整块顶起，展示时间恒用会话自身 updatedAt。
  * 家族时间戳必须基于「全量宇宙」（mergeSessionUniverse 装配，含已归档等隐藏
  * 成员）推导 —— 只传展示集会在归档中间层处断链，子孙最新活动顶不起根行，
  * 整族排序按根自身时间掉落。状态/未读一律用会话自身值，不跨对话集协同。
+ * 赛马宿主：角色会话不在手机端宇宙内，经 raceFamilyUniverse 合成家族节点补链；
+ * 「进行中优先」下宿主自身空闲（idle/closed/starting）时由名下赛马信号接管梯队
+ * （与卡片状态图标/桌面 RowIndicator 同口径，自身有明确状态时不越权）。
  */
 export function sortSessions(
   list: SessionSummary[],
   key: SessionSortKey,
   dispatching: Record<string, boolean> = {},
   universe: SessionSummary[] = list,
+  raceSignals: ReadonlyMap<string, RaceSortSignal> = EMPTY_RACE_SIGNALS,
 ): SessionSummary[] {
   const arr = [...list];
-  const familyTimes = computeFamilyTimestamps(universe);
+  const familyTimes = computeFamilyTimestamps(raceFamilyUniverse(universe, raceSignals));
   const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
+  const rankOf = (s: SessionSummary): number => {
+    const own = statusRank(s.status, dispatching[s.id]);
+    if (own < SESSION_STATUS_RANK.idle) return own;
+    const hint = raceSignals.get(s.id)?.hint;
+    if (hint === 'running') return SESSION_STATUS_RANK.running;
+    if (hint === 'awaiting') return SESSION_STATUS_RANK.awaiting;
+    return own;
+  };
   switch (key) {
     case 'updatedAtAsc':
       arr.sort((a, b) => a.updatedAt - b.updatedAt);
@@ -86,12 +124,9 @@ export function sortSessions(
       arr.sort((a, b) => a.title.localeCompare(b.title, 'zh') || b.updatedAt - a.updatedAt);
       break;
     case 'status':
-      // 状态按各会话自身状态排（dispatching/running 优先），次级键用家族时间。
-      arr.sort(
-        (a, b) =>
-          statusRank(a.status, dispatching[a.id]) - statusRank(b.status, dispatching[b.id]) ||
-          recencyOf(b) - recencyOf(a),
-      );
+      // 状态按各会话自身状态排（dispatching/running 优先），空闲宿主按赛马信号
+      // 补位；次级键用家族时间。
+      arr.sort((a, b) => rankOf(a) - rankOf(b) || recencyOf(b) - recencyOf(a));
       break;
     case 'unread':
       // 未读按各会话自身未读排，次级键用家族时间。

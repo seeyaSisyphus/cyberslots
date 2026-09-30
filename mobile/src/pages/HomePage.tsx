@@ -6,10 +6,10 @@
  *  + 选定目标后的隔离 worktree 创建条），引擎/项目列表挂载即预取，弹层打开不再空壳等列表突现。 */
 
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { ArrowUpRight, CircleHelp, GitBranch, MessageSquare, Pencil, Pin, RefreshCw, Settings2, X } from 'lucide-react';
+import { ArrowUpRight, ChevronDown, CircleHelp, GitBranch, MessageSquare, Pencil, Pin, RefreshCw, Settings2, X } from 'lucide-react';
 
 import { useForeground } from '../hooks/useForeground';
-import type { EngineInfo, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
+import type { EngineInfo, RemoteEngineSettingsCatalog, RemoteProjectEntry, RemoteRaceGroup, RemoteWorkspaceEntry, SessionCreateResult, SessionSummary, WorktreeInspectResult, WorktreePendingSummary } from '../rpc/protocol';
 import { RpcError } from '../rpc/client';
 import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
@@ -19,7 +19,7 @@ import { baseName, timeAgo } from '@shared/format';
 import { raceTerminalNeedsAttention } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
 import { SwipeRail } from '../components/SwipeRail';
-import { mobileRaceHintForSession } from '../components/RaceStatusPill';
+import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
 import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { EngineIcon } from '../components/EngineIcon';
@@ -55,6 +55,41 @@ const STAGE_KEYS: Record<string, MobileMsgKey> = {
   repairing: 'raceStageRepairing',
   done: 'raceStageDone',
 };
+
+/** 赛马紧急度评分（排序优先级 SSOT）：待决策(3) > 异常/未交付(2) > 进行中(1) */
+function racePriorityScore(r: RemoteRaceGroup): number {
+  if (r.awaitingDecision || r.awaitingFinalize) return 3;
+  if (r.error || raceTerminalNeedsAttention(r) || r.interrupted) return 2;
+  return 1;
+}
+
+function compareHomeRace(a: RemoteRaceGroup, b: RemoteRaceGroup): number {
+  const diff = racePriorityScore(b) - racePriorityScore(a);
+  if (diff !== 0) return diff;
+  return b.updatedAt - a.updatedAt;
+}
+
+function stageLabelForRace(
+  race: RemoteRaceGroup,
+  t: (key: MobileMsgKey) => string,
+): string {
+  if (race.error || (race.stage === 'done' && !race.delivered)) {
+    return t('raceHomeStripError');
+  }
+  if (race.interrupted) {
+    return t('racePillStopped');
+  }
+  if (race.awaitingDecision || race.awaitingFinalize) {
+    return t('raceStageJudging');
+  }
+  if (race.stage === 'planning') {
+    return race.roles?.racerC ? t('raceStagePlanningThree') : t('raceStagePlanning');
+  }
+  if (race.stage === 'building' && race.repairRound) {
+    return t('raceStageRepairing');
+  }
+  return t(STAGE_KEYS[race.stage] ?? 'raceStagePlanning');
+}
 
 const SORT_STORAGE_KEY = 'cs.mobile.home.sort';
 const GROUP_STORAGE_KEY = 'cs.mobile.home.groupByProject';
@@ -757,7 +792,7 @@ export default function HomePage(): JSX.Element {
   const refreshSessions = useRemoteStore((s) => s.refreshSessions);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
   const races = useRemoteStore((s) => s.races);
-  const activeHomeRace = useMemo(() => {
+  const activeHomeRaces = useMemo(() => {
     return (races ?? [])
       .filter((r) => {
         // 已归档 / 已删除对话的赛马无需展示到首页
@@ -768,46 +803,73 @@ export default function HomePage(): JSX.Element {
         if (r.stage === 'config') return false;
         if (r.stage !== 'done') return true;
         // 终态：只留「需要人工决策」的（修复预算耗尽未交付）与错误/中断。
-        // 用 raceTerminalNeedsAttention 而不是裸 `delivered === false`：后者会把
-        // 「用户主动中止」也当成待处理（自己停的，不需要动作），且与桌面端
-        // 判据不同源（曾出现桌面静默、手机提示的相反结论）。
         return raceTerminalNeedsAttention(r) || !!r.error || !!r.interrupted;
       })
-      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+      .sort(compareHomeRace);
   }, [races, sessions]);
-  // 赛马提示条的「关闭记忆」：左滑隐藏后记住关闭那一刻的签名，签名不变就一直隐藏；
-  // 赛马换代（换 id）、阶段流转、或又有新进展（updatedAt 推进，含重试后再次失败）
-  // 即换签名，行条带新内容原地浮现；判定唯一真源见 @shared/raceNotice。
+
+  // 赛马提示条的「关闭记忆」：按各自签名过滤未关闭赛马
   const raceNoticeDismissed = useRemoteStore((s) => s.raceNoticeDismissed);
   const dismissRaceNotice = useRemoteStore((s) => s.dismissRaceNotice);
-  const homeRaceNotice = useMemo(
-    () => resolveVisibleRaceNotice(activeHomeRace, activeHomeRace ? raceNoticeDismissed[activeHomeRace.id] : undefined),
-    [activeHomeRace, raceNoticeDismissed],
-  );
-  // 正在关闭的签名（离场动画窗口）：仅当它与当前赛马签名一致时才走离场态 ——
-  // 动画窗口内赛马换代/推进（签名变化）会让离场自动失效，新通知原地留在屏幕上。
+
+  const visibleHomeRaces = useMemo(() => {
+    return activeHomeRaces.filter((r) => {
+      const sig = raceNoticeDismissed[r.id];
+      return resolveVisibleRaceNotice(r, sig) !== null;
+    });
+  }, [activeHomeRaces, raceNoticeDismissed]);
+
+  const activeHomeRace = visibleHomeRaces[0];
+  const homeRaceNotice = activeHomeRace ?? null;
+
+  // 多赛马手风琴展开状态（默认收起，多场聚合展示；用户可点按展开/收起）
+  const [racesExpanded, setRacesExpanded] = useState(false);
+
+  // 正在关闭的签名（离场动画窗口）：仅当它与当前赛马签名一致时才走离场态
   const [dismissingRaceNoticeSig, setDismissingRaceNoticeSig] = useState<string | null>(null);
   const homeRaceSig = activeHomeRace ? raceNoticeSignature(activeHomeRace) : '';
   const dismissingRaceNotice = dismissingRaceNoticeSig !== null && dismissingRaceNoticeSig === homeRaceSig;
-  // 关闭记忆不在滑动那一刻写，而在离场动画末尾（210ms）以**届时最新**赛马快照为准
-  // 落库；届时签名已变（赛马在动画窗口内推进/换代）则放弃落库，让新通知原地留在屏幕上。
+
   const handleDismissRaceNotice = useCallback((): void => {
     if (!activeHomeRace) return;
     const sig = raceNoticeSignature(activeHomeRace);
     setDismissingRaceNoticeSig(sig);
     window.setTimeout(() => {
-      // 离场态无论如何都要清：落库分支与放弃分支共用，否则「放弃落库」会留下
-      // 陈旧签名，赛马日后回到同一签名时会被误判成仍在离场（行条静止不动）。
       setDismissingRaceNoticeSig((cur) => (cur === sig ? null : cur));
       const latest = (useRemoteStore.getState().races ?? []).find((r) => r.id === activeHomeRace.id);
       if (!latest || raceNoticeSignature(latest) !== sig) return;
       dismissRaceNotice(activeHomeRace.id, sig);
     }, 210);
   }, [activeHomeRace, dismissRaceNotice]);
+
   const handleUndoRaceNoticeDismiss = useCallback((): void => {
     setDismissingRaceNoticeSig(null);
     if (activeHomeRace) dismissRaceNotice(activeHomeRace.id, '');
   }, [activeHomeRace, dismissRaceNotice]);
+
+  // 多赛马批量关闭全部（左滑外层卡片一键 Snooze 当前全部可见赛马）
+  const handleDismissAllVisibleRaces = useCallback((): void => {
+    if (visibleHomeRaces.length === 0) return;
+    const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: raceNoticeSignature(r) }));
+    setDismissingRaceNoticeSig('multi');
+    window.setTimeout(() => {
+      setDismissingRaceNoticeSig((cur) => (cur === 'multi' ? null : cur));
+      const latestRaces = useRemoteStore.getState().races ?? [];
+      for (const t of targets) {
+        const cur = latestRaces.find((r) => r.id === t.id);
+        if (cur && raceNoticeSignature(cur) === t.sig) {
+          dismissRaceNotice(t.id, t.sig);
+        }
+      }
+    }, 210);
+  }, [visibleHomeRaces, dismissRaceNotice]);
+
+  const handleUndoDismissAllVisibleRaces = useCallback((): void => {
+    setDismissingRaceNoticeSig(null);
+    for (const r of visibleHomeRaces) {
+      dismissRaceNotice(r.id, '');
+    }
+  }, [visibleHomeRaces, dismissRaceNotice]);
   // 新建对话（同桌面 NewSessionView）：选引擎 → Chat 直建 / Project / Workspace；
   // 已有项目/工作区点选为创建目标（出现 worktree 创建条），或经 fs.browse 浏览桌面任意文件夹选定。
   const [showCreate, setShowCreate] = useState(false);
@@ -1251,7 +1313,13 @@ export default function HomePage(): JSX.Element {
 
   // 家族排序键基于全量宇宙（含已归档成员）推导：归档中间层不断链，
   // 子孙最新活动仍能顶起整族（详见 sessionTree.sortSessions 契约注释）。
-  const visible = useMemo(() => sortSessions(sessions, sortKey, dispatching, treeUniverse), [sessions, sortKey, dispatching, treeUniverse]);
+  // 赛马信号：角色会话不在手机端宇宙内，用投影合成家族节点补链 + 空闲宿主
+  // 按赛马状态接管「进行中优先」梯队（与卡片状态图标同源）。
+  const raceSignals = useMemo(() => raceHostSignals(races), [races]);
+  const visible = useMemo(
+    () => sortSessions(sessions, sortKey, dispatching, treeUniverse, raceSignals),
+    [sessions, sortKey, dispatching, treeUniverse, raceSignals],
+  );
   // 「仅看待合流」：只留有待合流（merging / ahead>0 / dirty 未提交改动）的
   // worktree 会话；快照缺失（null）/会话无条目一律滤掉（视为无待合流）。
   const filtered = useMemo(
@@ -1401,34 +1469,170 @@ export default function HomePage(): JSX.Element {
                 {connState === 'ready' ? '正在同步会话…' : '正在连接桌面…'}
               </span>
             </div>
-          ) : filtered.length === 0 && approvals.length === 0 && !homeRaceNotice ? (
+          ) : filtered.length === 0 && approvals.length === 0 && visibleHomeRaces.length === 0 ? (
             <Empty text={t('noSessions')} />
           ) : (
             <>
-              {/* 活跃/待处理赛马专属条：仅在有活跃/中断赛马时浮现，点击直达赛马大厅。
-                  左滑隐藏 → 记住关闭签名 → 赛马换代/流转/有新进展才再出现
-                  （手势容器复用 SwipeRail，与输入框上方各 rails 行条同一套心智）。 */}
-              {homeRaceNotice && (() => {
+              {/* 活跃/待处理赛马专属条：
+                  1. 存在多场（>=2）活跃赛马时：手风琴聚合卡片，默认紧凑单行，点击展开全量列表；
+                  2. 仅 1 场活跃赛马时：保持单行直显，无多余层级；
+                  3. 均支持左滑隐藏（SwipeRail），签名机制保障新进展自愈重现。 */}
+              {visibleHomeRaces.length > 1 ? (() => {
+                const hasAnyBusy = visibleHomeRaces.some(
+                  (r) =>
+                    r.stage !== 'done' &&
+                    !r.interrupted &&
+                    !r.error &&
+                    !r.awaitingDecision &&
+                    !r.awaitingFinalize,
+                );
+                const awaitingCount = visibleHomeRaces.filter(
+                  (r) => r.awaitingDecision || r.awaitingFinalize,
+                ).length;
+                const attentionCount = visibleHomeRaces.filter(
+                  (r) => r.error || raceTerminalNeedsAttention(r) || r.interrupted,
+                ).length;
+                const hasAnyAttention = awaitingCount > 0;
+                const hasAnyError = visibleHomeRaces.some((r) => r.error || raceTerminalNeedsAttention(r));
+                const hasAnyInterrupted = visibleHomeRaces.some((r) => r.interrupted);
+
+                return (
+                  <SwipeRail
+                    onDismiss={handleDismissAllVisibleRaces}
+                    onUndoDismiss={handleUndoDismissAllVisibleRaces}
+                    dismissToastText={t('raceNoticeDismissToast')}
+                    dismissing={dismissingRaceNoticeSig === 'multi'}
+                    className="rounded-[18px]"
+                    style={{
+                      background: 'color-mix(in srgb, var(--accent) 10%, var(--bg-panel))',
+                      border: '1px solid color-mix(in srgb, var(--accent) 30%, transparent)',
+                    }}
+                  >
+                    <div className="flex w-full flex-col">
+                      {/* 卡片头部（点击切换展开/收起） */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          haptics.impact('light');
+                          setRacesExpanded(!racesExpanded);
+                        }}
+                        className="flex w-full items-center justify-between gap-2.5 p-2.5 text-left transition active:opacity-90"
+                        aria-expanded={racesExpanded}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          {/* 赛马图标圆片 */}
+                          <span
+                            className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
+                              hasAnyBusy ? 'ring-1 ring-accent/35 shadow-sm' : ''
+                            }`}
+                            style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
+                            aria-hidden
+                          >
+                            <span className="text-[14px] leading-none select-none">🏇</span>
+                            {hasAnyBusy ? (
+                              <PlanetOrbit targetSize={28} />
+                            ) : hasAnyAttention ? (
+                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
+                            ) : hasAnyError ? (
+                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
+                            ) : hasAnyInterrupted ? (
+                              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
+                            ) : null}
+                          </span>
+
+                          {/* 头部标题与徽标 */}
+                          <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                            <span className="text-[12.5px] font-semibold text-ink">
+                              {t('raceHomeMultiTitle', { n: visibleHomeRaces.length })}
+                            </span>
+                            {awaitingCount > 0 && (
+                              <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn animate-pulse">
+                                {t('raceHomeMultiDecision', { n: awaitingCount })}
+                              </span>
+                            )}
+                            {attentionCount > 0 && awaitingCount === 0 && (
+                              <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
+                                {t('raceHomeMultiAttention', { n: attentionCount })}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        {/* 右侧展开/收起指示 */}
+                        <span className="flex shrink-0 items-center gap-1 text-[11.5px] font-medium text-ink-faint">
+                          <span>{racesExpanded ? t('raceHomeCollapse') : t('raceHomeExpand')}</span>
+                          <ChevronDown
+                            size={13}
+                            className={`transition-transform duration-200 ${racesExpanded ? 'rotate-180' : ''}`}
+                          />
+                        </span>
+                      </button>
+
+                      {/* 展开列表：CollapsibleGroup 0fr↔1fr 平滑动画 */}
+                      <CollapsibleGroup open={racesExpanded}>
+                        <div className="divide-y divide-line/30 border-t border-line/25 px-1 pb-1 pt-0.5">
+                          {visibleHomeRaces.map((r) => {
+                            const isBusy =
+                              r.stage !== 'done' &&
+                              !r.interrupted &&
+                              !r.error &&
+                              !r.awaitingDecision &&
+                              !r.awaitingFinalize;
+                            const label = stageLabelForRace(r, t);
+                            return (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  haptics.impact('light');
+                                  location.hash = `#race/${r.id}`;
+                                }}
+                                className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left transition active:bg-bg-hover/60"
+                              >
+                                <div className="flex min-w-0 flex-1 items-center gap-2">
+                                  {/* 单项状态指示 */}
+                                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                                    {isBusy ? (
+                                      <BrandSpinner size={12} color="var(--accent)" />
+                                    ) : r.awaitingDecision || r.awaitingFinalize ? (
+                                      <span className="h-2 w-2 rounded-full bg-accent animate-pulse" />
+                                    ) : r.error || raceTerminalNeedsAttention(r) ? (
+                                      <span className="h-2 w-2 rounded-full bg-err" />
+                                    ) : r.interrupted ? (
+                                      <span className="h-2 w-2 rounded-full bg-warn" />
+                                    ) : (
+                                      <span className="h-1.5 w-1.5 rounded-full bg-line" />
+                                    )}
+                                  </span>
+                                  <span className="min-w-0 flex-1 truncate text-[12px] font-medium text-ink">
+                                    {r.prompt}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`flex shrink-0 items-center gap-0.5 text-[11px] font-semibold ${
+                                    r.awaitingDecision || r.awaitingFinalize ? 'text-warn' : 'text-accent'
+                                  }`}
+                                >
+                                  <span>{label}</span>
+                                  <ArrowUpRight size={11} className="opacity-75" />
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </CollapsibleGroup>
+                    </div>
+                  </SwipeRail>
+                );
+              })() : homeRaceNotice ? (() => {
                 const raceBusy =
                   homeRaceNotice.stage !== 'done' &&
                   !homeRaceNotice.interrupted &&
                   !homeRaceNotice.error &&
                   !homeRaceNotice.awaitingDecision &&
                   !homeRaceNotice.awaitingFinalize;
-                const stageLabel =
-                  homeRaceNotice.error || (homeRaceNotice.stage === 'done' && !homeRaceNotice.delivered)
-                    ? t('raceHomeStripError')
-                    : homeRaceNotice.interrupted
-                      ? t('racePillStopped')
-                      : homeRaceNotice.awaitingDecision || homeRaceNotice.awaitingFinalize
-                        ? t('raceStageJudging')
-                        : homeRaceNotice.stage === 'planning'
-                          ? homeRaceNotice.roles?.racerC
-                            ? t('raceStagePlanningThree')
-                            : t('raceStagePlanning')
-                          : homeRaceNotice.stage === 'building' && homeRaceNotice.repairRound
-                            ? t('raceStageRepairing')
-                            : t(STAGE_KEYS[homeRaceNotice.stage] ?? 'raceStagePlanning');
+                const stageLabel = stageLabelForRace(homeRaceNotice, t);
 
                 return (
                   <SwipeRail
@@ -1485,7 +1689,7 @@ export default function HomePage(): JSX.Element {
                   </button>
                   </SwipeRail>
                 );
-              })()}
+              })() : null}
               {/* 待审批动态提醒卡片：有待审批或待提问时在会话列表最顶部自然浮现 */}
               {approvals.length > 0 && (
                 <div

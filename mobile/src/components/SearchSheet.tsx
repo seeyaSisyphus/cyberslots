@@ -33,7 +33,8 @@ import { Sheet } from './Sheet';
 import { EngineIcon } from './EngineIcon';
 import { BrandSpinner } from './BrandSpinner';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
-import { mergeSessionUniverse } from './sessionTree';
+import { mergeSessionUniverse, raceFamilyUniverse } from './sessionTree';
+import { raceHostSignals } from './RaceStatusPill';
 import { baseName as pathBaseName } from '@shared/format';
 
 const DEBOUNCE_MS = 160;
@@ -70,6 +71,7 @@ export function SearchSheet({
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
   const sessions = archivedOnly ? archivedSessions : visibleSessions;
   const connState = useRemoteStore((s) => s.connState);
+  const races = useRemoteStore((s) => s.races);
 
   const [query, setQuery] = useState('');
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
@@ -216,10 +218,10 @@ export function SearchSheet({
   );
   const recentSessions = useMemo(() => {
     const arr = [...sessions];
-    const familyTimes = computeFamilyTimestamps(familyUniverse);
+    const familyTimes = computeFamilyTimestamps(raceFamilyUniverse(familyUniverse, raceHostSignals(races)));
     const recencyOf = (s: SessionSummary) => familyTimes.get(s.id) ?? s.updatedAt;
     return arr.sort((a, b) => recencyOf(b) - recencyOf(a)).slice(0, 5);
-  }, [sessions, familyUniverse]);
+  }, [sessions, familyUniverse, races]);
 
   const handlePick = (sessionId: string, messageId?: string): void => {
     haptics.impact('light');

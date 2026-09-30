@@ -3,7 +3,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import type { SessionSummary } from '../rpc/protocol';
-import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, sortSessions } from './sessionTree';
+import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, raceFamilyUniverse, sortSessions } from './sessionTree';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 
 const makeSession = (id: string, patch: Partial<SessionSummary> = {}): SessionSummary => ({
@@ -146,5 +146,62 @@ describe('sessionTree 移动端树形编排算法', () => {
     expect(sortSessions(display, 'updatedAt', {}, universe).map((s) => s.id)).toEqual(['L', 'R', 'O']);
     // 误传展示集会断链：R 家族时间退回自身 1000，整族掉到 O 之后 —— 本轮回归
     expect(sortSessions(display, 'updatedAt', {}).map((s) => s.id)).toEqual(['L', 'O', 'R']);
+  });
+
+  it('sortSessions 赛马宿主经合成家族节点顶起：「最近更新」不靠宿主自身旧时间沉底', () => {
+    // 场景回归（2026-09-29 用户报障）：宿主自身 1000，名下赛马角色跑到 9000。
+    // 角色会话不进手机端 session.list，家族边由 raceSignals 合成补全 ——
+    // 缺这条边宿主会按自身旧时间排在普通完成会话（5000）之后。
+    const host = makeSession('H', { updatedAt: 1000 });
+    const finished = makeSession('F', { updatedAt: 5000 });
+    const signals = new Map([['H', { hint: 'running' as const, activeAt: 9000 }]]);
+    expect(sortSessions([host, finished], 'updatedAt', {}, [host, finished], signals).map((s) => s.id)).toEqual(['H', 'F']);
+    // 无信号时保持既有家族口径：宿主按自身 1000 排在 F 之后（本修复不改变无关会话行为）
+    expect(sortSessions([host, finished], 'updatedAt', {}, [host, finished]).map((s) => s.id)).toEqual(['F', 'H']);
+  });
+
+  it('sortSessions「进行中优先」：宿主自身空闲时由赛马信号接管梯队', () => {
+    // 场景回归：赛马在跑的宿主自身 status=idle（回合都发生在角色会话里），
+    // 旧实现落 idle 梯队；必须按名下赛马信号进 running/awaiting 梯队。
+    const raceHost = makeSession('RH', { updatedAt: 1000 });
+    const raceAwait = makeSession('RA', { updatedAt: 900 });
+    const idleNew = makeSession('N', { updatedAt: 9000 });
+    const signals = new Map([
+      ['RH', { hint: 'running' as const, activeAt: 5000 }],
+      ['RA', { hint: 'awaiting' as const, activeAt: 6000 }],
+    ]);
+    expect(sortSessions([idleNew, raceHost, raceAwait], 'status', {}, [idleNew, raceHost, raceAwait], signals).map((s) => s.id)).toEqual([
+      'RH',
+      'RA',
+      'N',
+    ]);
+  });
+
+  it('sortSessions 赛马信号不越权：会话自身已有明确状态（running/awaiting/error）时以自身为准', () => {
+    // 自身 running 且名下赛马在跑 → 仍进 running 梯队（不被赛马信号改写）；
+    // 自身 error（明确异常态）也不被赛马 running 信号降级为 running。
+    const selfRunning = makeSession('SR', { status: 'running', updatedAt: 1000 });
+    const selfError = makeSession('SE', { status: 'error', updatedAt: 2000 });
+    const plainIdle = makeSession('I', { updatedAt: 9000 });
+    const signals = new Map([
+      ['SR', { hint: 'awaiting' as const, activeAt: 5000 }],
+      ['SE', { hint: 'running' as const, activeAt: 8000 }],
+    ]);
+    expect(
+      sortSessions([plainIdle, selfError, selfRunning], 'status', {}, [plainIdle, selfError, selfRunning], signals).map((s) => s.id),
+    ).toEqual(['SR', 'SE', 'I']);
+  });
+
+  it('raceFamilyUniverse 只补宿主家族边，不落盘改写任何会话（展示时间恒为自身 updatedAt）', () => {
+    const host = makeSession('H', { updatedAt: 1000 });
+    const nodes = raceFamilyUniverse([host], new Map([['H', { hint: 'running' as const, activeAt: 7000 }]]));
+    // 合成节点以宿主为 parentId，宿主自身节点原样保留（updatedAt 未被改写）
+    expect(nodes).toHaveLength(2);
+    expect(nodes[0]?.updatedAt).toBe(1000);
+    expect(nodes[1]?.parentId).toBe('H');
+    expect(nodes[1]?.updatedAt).toBe(7000);
+    // activeAt=0（无活动时间）不合成幽灵节点
+    expect(raceFamilyUniverse([host], new Map([['H', { hint: null, activeAt: 0 }]]))).toHaveLength(1);
+    expect(raceFamilyUniverse([host], new Map())).toHaveLength(1);
   });
 });
