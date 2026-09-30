@@ -33,7 +33,7 @@ import {
   Zap,
 } from 'lucide-react';
 
-import { hourLabel, two } from '@shared/dates';
+import { formatTrendTickLabel, hourLabel, sameDay, two } from '@shared/dates';
 import type { EngineId, ModelUsageRow, OffpeakTimezone, PricingTier, UsageBucket, UsageStatsResult } from '@shared/types';
 import { windowToDisplay } from '@shared/offpeakWindow';
 import { useEscClose } from '../hooks/useEscClose';
@@ -712,6 +712,9 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
   const buckets = result.buckets;
   const n = buckets.length;
   const hourly = result.bucketMs < DAY_MS;
+  const firstBucket = buckets[0];
+  const lastBucket = buckets[n - 1];
+  const allSameDay = hourly && !!firstBucket && !!lastBucket && sameDay(firstBucket.ts, lastBucket.ts);
 
   const { maxTok, maxReq, points } = useMemo(() => {
     let mt = 0;
@@ -751,8 +754,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
   const pCache = smoothPath(points.map((p) => ({ x: p.x, y: p.yCache })));
   const pReq = smoothPath(points.map((p) => ({ x: p.x, y: p.yReq })));
 
-  const bucketLabel = (ts: number): string =>
-    hourly ? `${two(new Date(ts).getMonth() + 1)}/${two(new Date(ts).getDate())} ${two(new Date(ts).getHours())}:00` : `${two(new Date(ts).getMonth() + 1)}/${two(new Date(ts).getDate())}`;
+  const bucketLabel = (ts: number): string => formatTrendTickLabel(ts, hourly, allSameDay);
 
   // X 轴稀疏刻度（约 6 个）
   const xTicks = useMemo(() => {
@@ -765,8 +767,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, points, n, hourly]);
-
+  }, [buckets, points, n, hourly, allSameDay]);
   const onMove = (e: React.MouseEvent<SVGSVGElement>): void => {
     if (!n || !width) return;
     const rect = e.currentTarget.getBoundingClientRect();
@@ -823,13 +824,16 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: 'zh' | '
             );
           })}
 
-          {/* X 轴标签 */}
+          {/* X 轴刻度点（基线同心微圆点）与标签 */}
           {xTicks.map((tk, i) => (
-            <text key={i} x={tk.x} y={H - 8} textAnchor="middle" fontSize={10.5} fill="var(--ink-faint)">
-              {tk.label}
-            </text>
+            <g key={i}>
+              <circle cx={tk.x} cy={baseY} r={3} fill="var(--bg-panel)" />
+              <circle cx={tk.x} cy={baseY} r={1.6} fill="var(--ink-faint)" opacity={0.75} />
+              <text x={tk.x} y={H - 8} textAnchor="middle" fontSize={10.5} fill="var(--ink-faint)">
+                {tk.label}
+              </text>
+            </g>
           ))}
-
           {/* 面积 + 折线 */}
           {!empty && (
             <>

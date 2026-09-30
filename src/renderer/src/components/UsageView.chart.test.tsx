@@ -107,4 +107,58 @@ describe('UsageView 折线图图例点击显隐', () => {
     });
     expect(reqBtn?.querySelector('.line-through')).toBeTruthy();
   });
+
+  it('同一自然日 hourly 数据时，X 轴刻度文本瘦身为 HH:00 且在基准线上渲染同心微圆点', async () => {
+    const origDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 600 });
+
+    try {
+      const dayStart = new Date(2026, 8, 29, 0, 0, 0).getTime();
+      const dayLater = new Date(2026, 8, 29, 5, 0, 0).getTime();
+      const sameDayStats: UsageStatsResult = {
+        bucketMs: 3600000,
+        buckets: [
+          { ts: dayStart, inputTokens: 5000, outputTokens: 2000, cachedTokens: 1000, requests: 10, questions: 2, costUsd: 0.05 },
+          { ts: dayLater, inputTokens: 8000, outputTokens: 3000, cachedTokens: 2000, requests: 15, questions: 3, costUsd: 0.1 },
+        ],
+        totals: { totalTokens: 18000, inputTokens: 13000, outputTokens: 5000, cachedTokens: 3000, questions: 5, requests: 25, costUsd: 0.15, costPartial: false },
+        byModel: [],
+        byEngine: [],
+      };
+      window.cyberslots.usageStats = vi.fn(async () => sameDayStats);
+
+      const { container } = await mount(<UsageView />);
+      await act(async () => {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        setTimeout(resolve, 50);
+        await promise;
+      });
+
+      const svg = container.querySelector('svg[height="280"]');
+      expect(svg).toBeTruthy();
+
+      // 查找 X 轴刻度点（r=1.6 的微圆点与 r=3 的底衬圆）
+      const tickDots = Array.from(svg?.querySelectorAll('circle[r="1.6"]') ?? []);
+      const outerHalos = Array.from(svg?.querySelectorAll('circle[r="3"]') ?? []);
+      expect(tickDots.length).toBeGreaterThanOrEqual(1);
+      expect(outerHalos.length).toBe(tickDots.length);
+
+      // 验证刻度点全部位于基准线 baseY = 280 - 26 = 254
+      for (const dot of tickDots) {
+        expect(dot.getAttribute('cy')).toBe('254');
+      }
+
+      // 查找 X 轴刻度文本：断言纯时间格式 HH:00，绝不包含日期斜杠 MM/
+      const tickLabels = tickDots.map((dot) => dot.parentElement?.querySelector('text')?.textContent?.trim());
+      expect(tickLabels.length).toBeGreaterThanOrEqual(1);
+      for (const label of tickLabels) {
+        expect(label).toMatch(/^\d{2}:00$/);
+        expect(label).not.toContain('/');
+      }
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', origDesc);
+      }
+    }
+  });
 });

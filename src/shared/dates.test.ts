@@ -8,7 +8,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { defaultOnceAt, hourLabel, rangeMinTs, sameDay, startOfDay, two, WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from './dates';
+import { defaultOnceAt, formatTrendTickLabel, hourLabel, rangeMinTs, sameDay, startOfDay, two, WEEKDAY_EN_SHORT, WEEKDAY_ZH_SHORT } from './dates';
 
 describe('two — 两位补零', () => {
   it('个位补零、两位原样、跨两位不截断', () => {
@@ -88,5 +88,27 @@ describe('星期短标签表', () => {
     expect(WEEKDAY_EN_SHORT).toHaveLength(7);
     expect(WEEKDAY_ZH_SHORT[0]).toBe('日');
     expect(WEEKDAY_EN_SHORT[0]).toBe('Su');
+  });
+});
+
+describe('formatTrendTickLabel — 用量趋势图 X 轴刻度标签', () => {
+  it('hourly 且同一天：精简为等宽 HH:00，彻底去除冗余 MM/DD', () => {
+    const t1 = new Date(2026, 8, 29, 0, 0, 0).getTime();
+    const t2 = new Date(2026, 8, 29, 5, 0, 0).getTime();
+    const t3 = new Date(2026, 8, 29, 23, 0, 0).getTime();
+    expect(formatTrendTickLabel(t1, true, true)).toBe('00:00');
+    expect(formatTrendTickLabel(t2, true, true)).toBe('05:00');
+    expect(formatTrendTickLabel(t3, true, true)).toBe('23:00');
+  });
+
+  it('hourly 但跨天：输出完整 MM/DD HH:00 确保跨日识别', () => {
+    const t1 = new Date(2026, 8, 29, 5, 0, 0).getTime();
+    expect(formatTrendTickLabel(t1, true, false)).toBe('09/29 05:00');
+  });
+
+  it('daily（日分桶）：输出 MM/DD 纯日期', () => {
+    const t1 = new Date(2026, 8, 29, 0, 0, 0).getTime();
+    expect(formatTrendTickLabel(t1, false, false)).toBe('09/29');
+    expect(formatTrendTickLabel(t1, false, true)).toBe('09/29');
   });
 });

@@ -75,3 +75,20 @@ export function rangeMinTs(range: TimeRange): number {
 /** 窄选择器用的星期短标签（中文单字 / 英文两字母；与 cronFmt 的三字母表**不同款**，勿混用）。 */
 export const WEEKDAY_ZH_SHORT = ['日', '一', '二', '三', '四', '五', '六'];
 export const WEEKDAY_EN_SHORT = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
+
+/**
+ * 用量趋势图 X 轴刻度标签格式化（双端单一真源）：
+ * - hourly 且跨度落在同一自然日内（如「今日」模式）：精简去除冗余的 MM/DD 前缀，仅输出等宽 5 字符 'HH:mm'（如 '05:00'）；
+ * - hourly 但跨天：输出 'MM/DD HH:mm' 保障日期准确性；
+ * - daily（日分桶）：输出 'MM/DD'。
+ */
+export function formatTrendTickLabel(ts: number, hourly: boolean, allSameDay = false): string {
+  const d = new Date(ts);
+  const m = two(d.getMonth() + 1);
+  const date = two(d.getDate());
+  const h = two(d.getHours());
+  if (hourly) {
+    return allSameDay ? `${h}:00` : `${m}/${date} ${h}:00`;
+  }
+  return `${m}/${date}`;
+}

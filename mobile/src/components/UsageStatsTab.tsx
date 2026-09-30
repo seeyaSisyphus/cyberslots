@@ -18,6 +18,7 @@ import { BrandSpinner } from './BrandSpinner';
 import { BrandHero } from './BrandHero';
 import { EngineIcon } from './EngineIcon';
 import { countdown, fmtCost, fmtInt, fmtShort } from '@shared/format';
+import { formatTrendTickLabel, sameDay } from '@shared/dates';
 import { ENGINE_LABELS } from '@shared/types';
 import { COLOR_CACHE, COLOR_INPUT, COLOR_OUTPUT, COLOR_REQ, fmtAxis, niceCeil, smoothPath } from '@shared/usageChart';
 import { useT, useI18nStore, type MobileMsgKey } from '../i18n';
@@ -823,7 +824,9 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
   const buckets = result.buckets;
   const n = buckets.length;
   const hourly = result.bucketMs < DAY_MS;
-
+  const firstBucket = buckets[0];
+  const lastBucket = buckets[n - 1];
+  const allSameDay = hourly && !!firstBucket && !!lastBucket && sameDay(firstBucket.ts, lastBucket.ts);
   const { maxTok, maxReq, points } = useMemo(() => {
     let mt = 0;
     let mr = 0;
@@ -861,11 +864,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
   const pCache = smoothPath(points.map((p) => ({ x: p.x, y: p.yCache })));
   const pReq = smoothPath(points.map((p) => ({ x: p.x, y: p.yReq })));
 
-  const bucketLabel = (ts: number): string =>
-    hourly
-      ? `${String(new Date(ts).getMonth() + 1).padStart(2, '0')}/${String(new Date(ts).getDate()).padStart(2, '0')} ${String(new Date(ts).getHours()).padStart(2, '0')}:00`
-      : `${String(new Date(ts).getMonth() + 1).padStart(2, '0')}/${String(new Date(ts).getDate()).padStart(2, '0')}`;
-
+  const bucketLabel = (ts: number): string => formatTrendTickLabel(ts, hourly, allSameDay);
   const xTicks = useMemo(() => {
     const step = Math.max(1, Math.ceil(n / 5));
     const out: Array<{ x: number; label: string }> = [];
@@ -876,8 +875,7 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buckets, points, n, hourly]);
-
+  }, [buckets, points, n, hourly, allSameDay]);
   const allHidden = !visible.input && !visible.output && !visible.cache && !visible.req;
   const empty = (result.totals.requests === 0 && result.totals.questions === 0) || allHidden;
 
@@ -923,11 +921,14 @@ function TrendChart({ result, lang }: { result: UsageStatsResult; lang: string }
           })}
 
           {xTicks.map((tk, i) => (
-            <text key={i} x={tk.x} y={H - 6} textAnchor="middle" fontSize={8.5} fill="var(--ink-faint)">
-              {tk.label}
-            </text>
+            <g key={i}>
+              <circle cx={tk.x} cy={baseY} r={2.8} fill="var(--bg-panel)" />
+              <circle cx={tk.x} cy={baseY} r={1.5} fill="var(--ink-faint)" opacity={0.75} />
+              <text x={tk.x} y={H - 6} textAnchor="middle" fontSize={8.5} fill="var(--ink-faint)">
+                {tk.label}
+              </text>
+            </g>
           ))}
-
           {!empty && (
             <>
               {visible.cache && <path d={areaOf(pCache)} fill="url(#mobile-usage-grad-cache)" />}

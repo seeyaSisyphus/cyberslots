@@ -481,4 +481,68 @@ describe('UsageStatsTab 手机端用量统计模型聚合与排序', () => {
     await act(async () => root.unmount());
     host.remove();
   });
+
+  it('趋势图同一自然日 hourly 数据时，X 轴刻度文本瘦身为 HH:00 且在基准线上渲染同心微圆点', async () => {
+    const origDesc = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'clientWidth');
+    Object.defineProperty(HTMLElement.prototype, 'clientWidth', { configurable: true, value: 360 });
+
+    try {
+      const dayStart = new Date(2026, 8, 29, 0, 0, 0).getTime();
+      const dayLater = new Date(2026, 8, 29, 5, 0, 0).getTime();
+      const sameDayStats: UsageStatsResult = {
+        bucketMs: 3600000,
+        buckets: [
+          { ts: dayStart, inputTokens: 5000, outputTokens: 2000, cachedTokens: 1000, requests: 10, questions: 2, costUsd: 0.05 },
+          { ts: dayLater, inputTokens: 8000, outputTokens: 3000, cachedTokens: 2000, requests: 15, questions: 3, costUsd: 0.1 },
+        ],
+        totals: { totalTokens: 18000, inputTokens: 13000, outputTokens: 5000, cachedTokens: 3000, questions: 5, requests: 25, costUsd: 0.15, costPartial: false },
+        byModel: [{ model: 'deepseek-flash', inputTokens: 13000, outputTokens: 5000, cachedTokens: 3000, requests: 25, costUsd: 0.15 }],
+        byEngine: [],
+      };
+
+      vi.spyOn(client, 'call').mockImplementation(async (method) => {
+        if (method === 'usage.stats') return sameDayStats;
+        if (method === 'usage.ompQuota') return { ok: true, accounts: [] };
+        if (method === 'usage.providerQuota') return [];
+        return null;
+      });
+
+      const host = document.createElement('div');
+      document.body.appendChild(host);
+      const root = createRoot(host);
+
+      await act(async () => {
+        root.render(<UsageStatsTab />);
+      });
+
+      const svg = host.querySelector('svg[height="160"]');
+      expect(svg).toBeTruthy();
+
+      // 查找 X 轴刻度点（r=1.5 的微圆点与 r=2.8 的底衬圆）
+      const tickDots = Array.from(svg?.querySelectorAll('circle[r="1.5"]') ?? []);
+      const outerHalos = Array.from(svg?.querySelectorAll('circle[r="2.8"]') ?? []);
+      expect(tickDots.length).toBeGreaterThanOrEqual(1);
+      expect(outerHalos.length).toBe(tickDots.length);
+
+      // 验证刻度点位于基准线 baseY = 160 - 20 = 140
+      for (const dot of tickDots) {
+        expect(dot.getAttribute('cy')).toBe('140');
+      }
+
+      // 查找 X 轴刻度文本：断言纯时间格式 HH:00，绝不包含日期斜杠 MM/
+      const tickLabels = tickDots.map((dot) => dot.parentElement?.querySelector('text')?.textContent?.trim());
+      expect(tickLabels.length).toBeGreaterThanOrEqual(1);
+      for (const label of tickLabels) {
+        expect(label).toMatch(/^\d{2}:00$/);
+        expect(label).not.toContain('/');
+      }
+
+      await act(async () => root.unmount());
+      host.remove();
+    } finally {
+      if (origDesc) {
+        Object.defineProperty(HTMLElement.prototype, 'clientWidth', origDesc);
+      }
+    }
+  });
 });
