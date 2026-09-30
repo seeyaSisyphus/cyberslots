@@ -220,6 +220,42 @@ function createAnnotationChipElement(id: string, name: string, path: string): HT
   return chip;
 }
 
+/**
+ * 把纯文本落进 contenteditable 的当前插入点。
+ *
+ * 为什么不再一律用 `execCommand('insertText')`：Chromium 对每个 `\n` 都要新建一个
+ * 块级元素并重排，耗时随行数**超线性**（2026-09-29 真实 Chromium 实测：1.0k 行
+ * 1.6s、2.0k 行 6.3s、4.0k 行 26.9s、13.6k 行 317s —— 每翻倍约 ×4，即 O(n²)），
+ * 粘贴大段代码/日志会整窗假死约 14s。它还**不忠实**：行首空格被改写成 nbsp、
+ * 末尾凭空多出一个换行（16 例语料中 5 例与剪贴板原文不符，见
+ * `probes/_chip-paste/`）。
+ *
+ * 走 `insertHTML` 则快 100~2000 倍、逐字节保真，**且同样进原生撤销栈**
+ * （实测撤销可把整段粘贴与之前的输入分离）。代价是需自行把文本转义成 HTML
+ * 并按行拼 `<br>`（输入框是 `white-space: pre-wrap`，`<br>` 即换行）。
+ *
+ * 空串必须短路：`insertHTML('')` 会插入一个多余换行（实测），`insertText('')`
+ * 才是无操作。无换行的短文本仍走原生通道，行为与历史完全一致。
+ *
+ * 导出供单测锁「通道选择与载荷形状」（同 `isFullSelection` 的惯例）。
+ */
+export function insertPlainText(text: string): void {
+  if (!text) return;
+  if (text.indexOf('\n') < 0) {
+    document.execCommand('insertText', false, text);
+    return;
+  }
+  const html = text
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'))
+    .join('<br>');
+  if (!document.execCommand('insertHTML', false, html)) {
+    // 命令不可用（异常环境）→ 退回原生通道，宁可慢也不丢内容。
+    document.execCommand('insertText', false, text);
+  }
+}
+
 const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
   { value, onChange, onDraftSnapshot, onKeyDown, onImagePaste, onSelChipsChange, onFileChipsChange, onSelectionsPaste, onFullCopyCut, onSelectionClick, onFileClick, placeholder, className, disabled },
   ref,
@@ -570,6 +606,9 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
 
   /** 剪贴板 HTML 里的胶囊节点 → 干净胶囊重建（只认白名单数据集，防外部 HTML 注入）。 */
   const restoreChip = (src: HTMLElement): void => {
+    // 注意：此处的 putText 入参是**单个节点文本/换行**，且 walk 依赖
+    // `insertText('\n')` 的软换行语义（`insertHTML('<br>')` 在已有内容后不产生换行，
+    // 实测会吞掉行分隔）——故保持原生通道，不得改走 insertPlainText。
     const putText = (s: string): void => {
       document.execCommand('insertText', false, s);
     };
@@ -628,9 +667,19 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     // Chromium 换行用 <div> 包块 / <br> 软换行，还原时补回 '\n'。
     let emitted = false;
     let lastChar = '';
-    const putText = (s: string): void => {
+    /** 换行哨兵 / 短串：必须走原生通道（见下）。 */
+    const putRaw = (s: string): void => {
       if (!s) return;
       document.execCommand('insertText', false, s);
+      emitted = true;
+      lastChar = s.slice(-1);
+    };
+    /** 真实文本节点的内容 —— 可能是**整段正文**（「复制提问」把全文放进一个
+     *  text node，`\n` 原样保留），故必须走批量通道，否则粘贴长回答仍会 O(n²)
+     *  卡死（实测 3000 行 14.9s）。 */
+    const putText = (s: string): void => {
+      if (!s) return;
+      insertPlainText(s);
       emitted = true;
       lastChar = s.slice(-1);
     };
@@ -646,10 +695,10 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
         return;
       }
       if (node.tagName === 'BR') {
-        putText('\n');
+        putRaw('\n');
         return;
       }
-      if (node.tagName === 'DIV' && emitted && lastChar !== '\n') putText('\n');
+      if (node.tagName === 'DIV' && emitted && lastChar !== '\n') putRaw('\n');
       for (const child of Array.from(node.childNodes)) walk(child);
     };
     for (const child of Array.from(root.childNodes)) walk(child);
@@ -722,7 +771,7 @@ const ChipInput = forwardRef<ChipInputHandle, Props>(function ChipInput(
     // 其余强制纯文本粘贴（避免 contenteditable 吞入富文本格式）。
     const text = e.clipboardData.getData('text/plain');
     e.preventDefault();
-    document.execCommand('insertText', false, text);
+    insertPlainText(text);
     onInput();
   };
   const handleClick = (e: React.MouseEvent<HTMLDivElement>): void => {

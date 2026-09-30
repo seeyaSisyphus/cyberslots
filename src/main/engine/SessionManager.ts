@@ -23,11 +23,16 @@ import { isInheritedTurnEnd, normalizeTurnUsage } from '@shared/usageSummary';
 import { stripModelVariantSuffix } from '@shared/modelName';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { isEngineBookkeepingText, isFenceOnlyText } from '@shared/mdFence';
+import { stripSelectionEnvelope } from '@shared/selectionChips';
+import { SIDECHAT_GUARD } from '@shared/sidechat';
 import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
+import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
+import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
 import { usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
+import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
 import type { EngineAdapter } from './EngineAdapter';
@@ -39,6 +44,8 @@ import { ChangeTracker } from './changeTracker';
 import { mayMutateWorkspaceFiles } from './fileMutationRisk';
 import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
+import { auditAdapterCapabilities } from './engineCapabilityAudit';
+import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
 import { MessageStore } from './messageStore';
 import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
@@ -88,7 +95,7 @@ import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { resolveModelContextWindow } from './modelContextWindow';
-import { contextOverflowNotice } from '@shared/contextWindowNotice';
+import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
@@ -547,8 +554,32 @@ export class SessionManager {
     () => join(this.userDataDir, 'messages'),
     // 会话创建时刻经闭包从 sessions 现取（meta 已在构造期 loadPersistedMetas 落定）：
     // 它是「哪些行是 fork/换引擎继承来的」判据（见 `@shared/usageSummary`）。
-    (messages, sessionId) => reconcileLoadedMessages(messages, this.sessions.get(sessionId)?.meta.createdAt),
+    (messages, sessionId) => reconcileLoadedMessages(messages, this.sessions.get(sessionId)?.meta.createdAt, this.raceById),
+    // 常驻预算淘汰的忙碌保护：在跑回合 / 在途投递 / 隔离区写操作 / 后台任务账本
+    // 非零的会话绝不可被淘汰（淘汰是「先快照再摘表」，撞上在写的会话会丢数据）。
+    // 宁可暂时超预算，也不许淘汰在跑会话。
+    (sessionId) => this.isMessageResidentProtected(sessionId),
   );
+
+  /** 会话消息常驻淘汰的保护判据（与 canSuspendAdapter 同源但更宽：已挂起 adapter
+   *  的会话仍可能有在途写链，同样不许淘汰）。 */
+  private isMessageResidentProtected(sessionId: string): boolean {
+    const s = this.sessions.get(sessionId);
+    if (!s) return false; // 已删会话：允许淘汰（写链自持引用，删表不影响在途落盘）
+    if (s.adapter || s.starting) return true;
+    if (s.meta.status === 'running' || s.meta.status === 'awaiting' || s.meta.status === 'starting') return true;
+    if (this.dispatchingCount.has(sessionId)) return true;
+    if (this.pendingDispatchAborts.has(sessionId)) return true;
+    if (this.pendingSteerEcho.has(sessionId)) return true;
+    if (this.historyVisionSkips.has(sessionId)) return true;
+    if (this.undoingSessions.has(sessionId)) return true;
+    if (this.turnOpen.has(sessionId)) return true;
+    if (this.worktreeOpsBusy.has(sessionId)) return true;
+    if (this.seedInflight.has(sessionId)) return true;
+    if (this.goalStatus.get(sessionId) && this.goalStatus.get(sessionId) !== 'complete') return true;
+    if ((s.bgAlive ?? 0) > 0 || (s.bgPending ?? 0) > 0) return true;
+    return false;
+  }
   /** modes.update 折叠需要「事件生效前的 planMode」：meta 分支先更新会丢旧值，
    *  在该分支先 stash 到这里，foldCtxFor 消费后清除。 */
   private readonly foldPrevPlanMode = new Map<string, boolean>();
@@ -625,7 +656,14 @@ export class SessionManager {
     this.loadPersistedMetas();
     this.loadUsageRowCache();
     this.scheduleWarmupUsageRowCache();
-    this.idleAdapterSweep = setInterval(() => this.sweepIdleAdapters(), this.ADAPTER_SWEEP_INTERVAL_MS);
+    this.idleAdapterSweep = setInterval(() => {
+      this.sweepIdleAdapters();
+      // 常驻预算兜底（放在 sweepIdleAdapters 之外：它内部有 idle.length===0 早退，
+      // 而绝大多数无 adapter 的会话恰恰不在 idle 里 —— 放里面等于永不执行）。
+      // 用**收敛式**闸：读路径只淘汰干净会话后，脏会话全靠这里回收，而旧版
+      // 每 tick 只淘汰 1 个 → 积压可停留数百 MB～GB（审核主要项 M1）。
+      void this.messageStore.enforceResidentCapFully().catch(() => undefined);
+    }, this.ADAPTER_SWEEP_INTERVAL_MS);
     this.idleAdapterSweep.unref?.();
     this.usageCheckpointSweep = setInterval(() => this.sweepUsageCheckpoints(), this.USAGE_CHECKPOINT_SWEEP_MS);
     this.usageCheckpointSweep.unref?.();
@@ -640,6 +678,7 @@ export class SessionManager {
     // settings 无订阅机制，阈值运行期改动最迟下次启动生效。
     this.changes.setLimits(this.settings.get().shadowGit);
     this.changes.onShadowRefused = (root, refusal) => this.publishShadowRefusal(root, refusal);
+    this.changes.onShadowRecovered = (root) => this.clearShadowRefusal(root);
   }
 
   /** 共享 server 引擎的全局子代理配置接线（组合根调用一次，早于任何 spawn）。
@@ -741,6 +780,16 @@ export class SessionManager {
 
   setRaceRoleSessionsResolver(resolver: (parentSessionId: string) => string[]): void {
     this.raceRoleSessionsOf = resolver;
+  }
+
+  /** 按 raceId 取赛马权威终局态（加载期收敛对齐赛马结果卡用）。
+   *  与 {@link setRaceRoleSessionsResolver} 同因注入：依赖方向是
+   *  RaceManager → SessionManager，反向直接引用会成环。惰性求值（每次收敛
+   *  现调），RaceManager 侧是纯内存查表，无额外读盘。 */
+  private raceById: (raceId: string) => RaceGroup | undefined = () => undefined;
+
+  setRaceLookup(lookup: (raceId: string) => RaceGroup | undefined): void {
+    this.raceById = lookup;
   }
 
   /** 视觉 MCP 匹配用的模型 ID：claude 引擎把别名槽位（sonnet/haiku 等）解析为
@@ -1632,7 +1681,7 @@ export class SessionManager {
     origin: PromptOrigin = 'user',
     /** 渲染层组装的完整用户消息字段（选区魔法贴/网页调试卡/赛马结果卡）——主进程据此把
      *  用户消息落库（渲染层不再负责落盘）。 */
-    userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'] },
+    userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult']; displayText?: string },
   ): Promise<void> {
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
@@ -1701,16 +1750,34 @@ export class SessionManager {
     signal: AbortSignal,
     markDispatched: () => void,
     historySkipSignal: AbortSignal,
-    userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard },
+    userMsgExtras?: {
+      selections?: ChatSelection[];
+      webDebugCard?: WebDebugCard;
+      raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
+      displayText?: string;
+    },
   ): Promise<void> {
     throwIfAborted(signal);
     const historySignal = AbortSignal.any([signal, historySkipSignal]);
     const s = this.require(sessionId);
     this.guardAutomatedPrompt(s, origin);
     /** 用户消息落库（幂等按 id）：引擎就绪（含信任闸）后、真正下发前。
-     *  渲染层乐观气泡只是视图，磁盘权威在这里。 */
+     *  渲染层乐观气泡只是视图，磁盘权威在这里。
+     *
+     *  **text 取显示文本**：`text` 是引擎下发文本（选区信封 + 只读护栏等机器
+     *  前缀全在里面），落库的必须是用户真正打的那段 —— 否则气泡把信封渲染成
+     *  用户自己说的话，undo/重发还会在它前面再拼一遍信封（双份快照）。
+     *  缺省（主进程来源：cron/race/远程）无机器前缀，text 即显示文本。 */
+    const displayText = userMsgExtras?.displayText ?? text;
     const appendUser = (): void =>
-      this.appendUserMessageFromPrompt(sessionId, { userMessageId, text, attachments, ...userMsgExtras });
+      this.appendUserMessageFromPrompt(sessionId, {
+        userMessageId,
+        text: displayText,
+        attachments,
+        selections: userMsgExtras?.selections,
+        webDebugCard: userMsgExtras?.webDebugCard,
+        raceResult: userMsgExtras?.raceResult,
+      });
     // 用户一发消息就算续跑：被打断标记即清，跨 slash/正常分支都走这里。
     if (s.meta.interrupted) {
       s.meta.interrupted = undefined;
@@ -2186,16 +2253,17 @@ export class SessionManager {
       // （claude `reportedCw > 0` 优先，见其 setContextWindow 注释）。
       const knownWindow = this.lastUsageSnapshot.get(s.meta.id)?.size || s.meta.contextWindow;
       if (knownWindow && knownWindow > 0) adapter.setContextWindow?.(knownWindow);
-      // 能力快照：单一真源 = adapter 可选方法存在性（同一引擎不同通道
-      // 能力不同，如 kimi KAP/ACP）— UI 据此显隐 goal/steer 等控件。
-      s.meta.capabilities = {
-        goal: !!adapter.setGoal,
-        steer: !!adapter.steer,
-        fork: !!adapter.fork,
-        compact: !!adapter.compact,
-        swarm: !!adapter.setSwarm,
-        goalLiveEdit: !!adapter.supportsLiveGoalEdit,
-      };
+      // 能力快照：单一真源 = `@shared/engineCapabilities` 的三态声明 ⊕ 实例实况
+      //（同一引擎不同通道能力不同，如 kimi KAP/ACP；旧 CLI 的构造期版本门摘方法
+      // 也在实例实况里体现）— UI 据此显隐 goal/steer 等控件。
+      // 语义 =「声明可用（native|emulated）∧ 该实例确有实现路径」：声明 unsupported
+      // 的位恒 false，声明 native/emulated 但被版本门摘掉的位也恒 false（实况 ⊆ 声明）。
+      s.meta.capabilities = projectSessionCapabilities(s.meta.engine, (member) =>
+        !!(adapter as unknown as Record<string, unknown>)[member],
+      );
+      // 声明 ↔ 实况一致性审计（生产只落 compat-audit + 告警，**绝不阻断**会话：
+      // 见 engineCapabilityAudit 的纪律注释）。构造期已跑完版本门，此处即最终实况。
+      auditAdapterCapabilities(s.meta.engine, adapter);
       // 预热/唤醒的状态过渡只持久化，不刷 updatedAt — 否则选中即预热
       // 会把会话顶到侧栏顶部，快速连点时列表顺序乱跳。
       s.meta.status = 'starting';
@@ -3881,6 +3949,12 @@ export class SessionManager {
 
   async compact(sessionId: string): Promise<void> {
     const s = this.require(sessionId);
+    // 能力声明前置拒绝（**在 ensureRuntime 之前**）：不支持的引擎不为此冷启动
+    // 一个引擎进程。声明来源 = descriptor（单一真源），与快照同层；
+    // 实例版本门（如未来某引擎旧版摘 compact）仍由下面的 adapter 检查兜底。
+    if (capabilityOf(s.meta.engine, 'compact')?.state === 'unsupported') {
+      throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
+    }
     await this.ensureRuntime(s);
     if (!s.adapter?.compact) throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
     log.info('session', 'context compaction requested', { sessionId, engine: s.meta.engine });
@@ -4122,7 +4196,7 @@ export class SessionManager {
   }
 
   /** Steer the running turn; false = not supported / not steerable (re-queue). */
-  async steer(sessionId: string, text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+  async steer(sessionId: string, text: string, attachments?: string[], messageId?: string, displayText?: string): Promise<boolean> {
     if (this.undoingSessions.has(sessionId)) return false;
     // worktree 占用期返回 false：渲染层把该条留在队列/改排队，占用结束自动出队。
     if (this.worktreeOpBlocking(sessionId)) return false;
@@ -4135,7 +4209,7 @@ export class SessionManager {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
     try {
-      return await this.steerInner(sessionId, text, attachments, messageId, ctrl.signal, markDispatched);
+      return await this.steerInner(sessionId, text, attachments, messageId, ctrl.signal, markDispatched, displayText);
     } catch (err) {
       // 视觉转写期被中止 = 用户停止：按不可注入返回 false，渲染层把该条
       // steer 留在队列/改为排队，不把 AbortError 当引擎故障上报。
@@ -4153,11 +4227,15 @@ export class SessionManager {
     messageId: string | undefined,
     signal: AbortSignal,
     markDispatched: () => void,
+    displayText?: string,
   ): Promise<boolean> {
     throwIfAborted(signal);
     const s = this.require(sessionId);
     if (!s.adapter?.steer) return false;
     const confirmable = !!s.adapter.steerConfirmable && !!messageId;
+    // 回显文本 = 用户气泡口径（渲染层给的显示文本；缺省退化为原样 —— 远程
+    // 直发等无信封来源）。**下发文本**仍用 sendText（信封 + 文档提取 + 转写）。
+    const echoText = displayText ?? text;
     // 与 prompt 同一条自动转写链路：命中配置的图片附件先转写再注入。
     // 与 prompt 同规的发送等待上限兜底（此前 steer 无 deadline，视觉端点
     // 卡死时注入会挂到 fetch 超时×2 + 限流排队，数分钟无响应）+ 进度提示。
@@ -4216,7 +4294,7 @@ export class SessionManager {
     if (confirmable) {
       // 预登记：引擎的 userMessage item 通知可能早于 turn/steer 响应恢复
       // 到达（同一 JSONL chunk 内先于 await 恢复被处理），晚登记会错过确认。
-      this.trackPendingSteerEcho(sessionId, messageId!, sendText, sendAttachments);
+      this.trackPendingSteerEcho(sessionId, messageId!, echoText, sendAttachments);
     }
     try {
       // 与普通提问同语义：注入前先拍「该提问发送前」的快照，作为回退还原点。
@@ -4238,7 +4316,7 @@ export class SessionManager {
     if (!ok) return false;
     if (!confirmable) {
       // kimi 等无确认能力的引擎：接受即视为已注入，立即回显（原行为）。
-      this.forward(sessionId, { type: 'user.echo', turnId: 0, text: sendText, attachments: sendAttachments, messageId });
+      this.forward(sessionId, { type: 'user.echo', turnId: 0, text: echoText, attachments: sendAttachments, messageId });
     }
     return true;
   }
@@ -4861,6 +4939,22 @@ export class SessionManager {
     if (archived && s.meta.locked) {
       throw new Error(L('对话已锁定，请先解锁后再归档', 'This chat is locked — unlock it before archiving'));
     }
+    // 赛马角色会话不可归档（主进程兜底，双端拉平）：角色会话由赛马编排器驱动，
+    // 归档会把它从编排器的可达面里摘出去而**不停止赛马**（赛马 prompt 走
+    // origin='auto'，归档只拦 user），导致阶段链拿到一个已归档/已删的会话；
+    // 归档页又不按 raceId 过滤 → 用户能接着把它删掉 → 编排器 runTurn 等不到
+    // turn.ended 而永久悬挂（仅 race.cancel 可解）。渲染层入口已不显示该会话，
+    // 这里防的是 RPC/新入口绕过。角色会话随其赛马收官自然结束，不需归档。
+    if (archived && s.meta.raceId) {
+      throw new Error(L('赛马角色会话不可归档（随赛马收官自动结束）', 'Race role sessions cannot be archived (they end with the race)'));
+    }
+    // 执行中/审批挂起中不可归档：`awaiting` 尤其关键 —— 它表示引擎正等用户
+    // 应答，此刻归档不会停住引擎，随后删除会让等在 turn.ended 上的调用方
+    // （赛马 runTurn / 重试链）永远等不到终态。渲染层已拦 running/starting，
+    // 这里补齐 awaiting 并作为主进程兜底。
+    if (archived && (s.meta.status === 'running' || s.meta.status === 'starting' || s.meta.status === 'awaiting')) {
+      throw new Error(L('会话执行中或等待应答，结束后才能归档', 'Finish the running turn (or answer the pending prompt) before archiving'));
+    }
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
     if (archived) {
@@ -5195,9 +5289,11 @@ export class SessionManager {
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
     // 工具服务层按会话回收：browser 关该会话标签页并清授权记忆，computer 释放
-    // write 独占；fire-and-forget（两边实现幂等且不 reject），delete() 经 close 覆盖。
+    // write 独占，vision 清本会话物化的 claude-mcp 输入源文件；fire-and-forget
+    // （三者实现幂等且不 reject），delete() 经 close 覆盖。
     void this.browserTools?.releaseSession?.(sessionId)?.catch(() => undefined);
     void this.computerTools?.releaseSession?.(sessionId)?.catch(() => undefined);
+    void this.visionTools?.releaseSession?.(sessionId)?.catch(() => undefined);
     // 该会话物化的 claude --mcp-config 已无引用，随会话清理（防长期堆积）。
     try {
       rmSync(join(app.getPath('userData'), 'claude-mcp', `claude-mcp-${sessionId}.json`), { force: true });
@@ -5259,6 +5355,9 @@ export class SessionManager {
     if (deletedCwd && ![...this.sessions.values()].some((x) => x.meta.cwd === deletedCwd)) {
       void this.changes.destroyRoot(deletedCwd).catch(() => undefined);
     }
+    // 会话自管产物清理（挂 delete，**不挂 close** —— close 是 undo/换引擎的重启
+    // 路径，会话仍存活、产物还被历史消息引用着；见下方 browser-payloads 说明）。
+    this.removeSessionArtifacts(deletedMeta);
     this.localListeners.delete(sessionId);
     this.turnText.delete(sessionId);
     // 同族回合缓冲一并清（漏删会让残留产物在本会话 id 下阴魂不散）：
@@ -5722,9 +5821,14 @@ export class SessionManager {
 
   /** 切模型后把上下文窗口即时同步到双端：目录/习得值已知且与当前缓存不同
    *  时，合成一帧带 origin:'model-switch' 的 usage.update（渲染层跳过满窗降切
-   *  判定，防「刚切小窗就被自动化立刻切回」）；used 超过新窗口时落系统公告
-   *  （双端可见，此前渲染层本地公告手机端看不到）。窗口真值仍以引擎下个回合
-   *  上报为准，此处只是切换瞬间的桥接。 */
+   *  判定，防「刚切小窗就被自动化立刻切回」）。窗口真值仍以引擎下个回合上报
+   *  为准，此处只是切换瞬间的桥接。
+   *
+   *  **超窗提示不在这里落消息**：`used > size` 是**派生状态**（随模型窗口/压缩
+   *  实时翻转），双端由输入框上方行条按同一判据呈现（`@shared/contextWindowNotice`
+   *  的 `isContextOverflow`）—— 切回大窗口即同帧消失。旧实现在这里 `appendSystemNote`
+   *  把警告永久写进消息流，用户换回大模型后那行「已超过新模型窗口」仍横在历史里
+   *  （2026-09-30 用户报障），历史残留由加载期收敛剥离。 */
   private syncContextWindowForModel(sessionId: string, modelId: string): void {
     const cached = this.lastUsageSnapshot.get(sessionId);
     if (!cached) return;
@@ -5755,14 +5859,6 @@ export class SessionManager {
           this.persistMetas();
         }
         this.forward(sessionId, { type: 'usage.update', used: cur.used, size, origin: 'model-switch' });
-        const lang = this.settings.get().language === 'en' ? 'en' : 'zh';
-        const notice = contextOverflowNotice(cur.used, size, lang);
-        if (notice) {
-          const note: UnifiedMessage = { kind: 'system', id: randomUUID(), turnId: -1, text: notice, createdAt: Date.now() };
-          void this.appendSystemNote(sessionId, note).catch((err) =>
-            log.warn('session', 'model-switch overflow note failed', { sessionId }, err instanceof Error ? err : undefined),
-          );
-        }
       })
       .catch((err) => log.warn('session', 'context window sync failed', { sessionId, modelId }, err instanceof Error ? err : undefined));
   }
@@ -5796,6 +5892,17 @@ export class SessionManager {
     const cwd = this.sessions.get(sessionId)?.meta.cwd;
     if (!cwd) return null;
     return this.shadowRefusalByRoot.get(cwd) ?? null;
+  }
+
+  /** 瞬时判拒（scan-timeout）已恢复：**清记忆并广播**，否则行条与手机 pill 会
+   *  永久停在「稍后自动恢复」这句不再为真的话上（2026-09-29 审核 A1/B3 独立指出）。
+   *  与 publishShadowRefusal 对称：只动工作区级状态，绝不写消息流。 */
+  private clearShadowRefusal(root: string): void {
+    if (!this.shadowRefusalByRoot.delete(root)) return; // 本来就没记 → 无需广播
+    for (const s of this.sessions.values()) {
+      if (s.meta.cwd !== root) continue;
+      this.forward(s.meta.id, { type: 'session.shadowRefusal', refusal: null });
+    }
   }
 
   /** 单飞句柄：启动延迟任务与设置页手动按钮共用，防并发重入。 */
@@ -5900,7 +6007,9 @@ export class SessionManager {
     if (!changed) return false;
     this.messageStore.flush(sessionId);
     // 保持旧可观测契约：「await 返回 ⇒ .json 快照文件已含该标记」（直写点即时快照）。
-    await this.messageStore.snapshot(sessionId);
+    // awaitFresh：在飞快照闸不能把这句 await 变成空操作 —— 必须等链排空并确保
+    // 本 patch 已进快照（详见 messageStore.snapshot 的 opts 说明）。
+    await this.messageStore.snapshot(sessionId, { awaitFresh: true });
     if (this.target && !this.target.isDestroyed()) {
       try {
         this.target.send(IPC.sessionPlanImplemented, { sessionId, messageId });
@@ -5908,6 +6017,69 @@ export class SessionManager {
         /* 渲染帧失效：磁盘已是新值，下次水合读到的就是新内容 */
       }
     }
+    return true;
+  }
+
+  /** 就地改写落库的赛马结果卡（交付态翻案：人工放行）。
+   *
+   *  为什么必须由主进程做：卡片此前只在**渲染层视图**里被"合并"改写（旧
+   *  `chatStore.sendRaceResult` 的合并分支），落库的仍是「未交付」——渲染层一
+   *  重启就从磁盘水合回旧态，导出/搜索/换引擎历史种子也读到自相矛盾的正文
+   *  （2026-09-30 用户报障「人工放行后顶部赛马卡还显示未交付」）。消息库是
+   *  唯一权威，翻案必须在权威侧发生。
+   *
+   *  同 raceId 多张卡（视图冷时走过 append 路径）一并去重：只留与权威终局态
+   *  一致的那张、删其余**user 卡**（绝不碰 turn_end / 助手正文）。
+   *
+   *  返回值：true = 确有该 raceId 的卡且已改写；false = 无卡（首次交付，调用方
+   *  走正常落库路径）。**不依赖会话空闲** —— 纯元数据直写，宿主在跑也能改。 */
+  async patchRaceResultCard(req: SessionRaceResultPatchRequest): Promise<boolean> {
+    const { sessionId, raceId, delivery } = req;
+    const report: RaceResultReportInput = {
+      // prompt 不在改写输入里（卡片正文的【任务】段要逐字节保留），仅在
+      // 需要重建整篇时用（本方法只重写交付段，故取卡上已有的值）。
+      prompt: '',
+      finalPlan: delivery.finalPlan,
+      version: delivery.version,
+      delivered: delivery.delivered,
+      overridden: delivery.overridden,
+      auditPassed: delivery.auditPassed,
+      repairRound: delivery.repairRound,
+    };
+    const cards = this.messageStore
+      .get(sessionId)
+      .map((m, index) => ({ m, index }))
+      .filter((x) => x.m.kind === 'user' && x.m.raceResult?.raceId === raceId);
+    if (cards.length === 0) return false;
+    // 保留哪张：优先与权威终局态已一致的那张（若有多张一致则取最后一张，
+    // 与"后来者取代先前者"的时序直觉一致）；都不一致时取最后一张（它是
+    // 最近一次交付的产物），其余删除。
+    const consistent = cards.filter((x) => sameDelivery(x.m, delivery));
+    const keep = (consistent.length > 0 ? consistent[consistent.length - 1] : cards[cards.length - 1])!;
+    const removedIds: string[] = [];
+    for (const c of cards) {
+      if (c.m.id === keep.m.id) continue;
+      if (this.messageStore.remove(sessionId, c.m.id)) removedIds.push(c.m.id);
+    }
+    const prev = keep.m as Extract<UnifiedMessage, { kind: 'user' }>;
+    const next: Extract<UnifiedMessage, { kind: 'user' }> = {
+      ...prev,
+      text: rewriteRaceResultReportDelivery(prev.text, report, req.lang ?? 'zh'),
+      raceResult: { ...prev.raceResult!, ...delivery },
+    };
+    // createdAt 刻意不动：卡片位置/时序是历史事实，翻案不该让它跳到末尾。
+    this.messageStore.patch(sessionId, prev.id, () => next);
+    this.messageStore.flush(sessionId);
+    // 保持旧可观测契约：「await 返回 ⇒ .json 快照已含该变更」（同 markPlanImplemented）。
+    await this.messageStore.snapshot(sessionId, { awaitFresh: true });
+    if (this.target && !this.target.isDestroyed()) {
+      try {
+        this.target.send(IPC.sessionRaceResultPatched, { sessionId, message: next, removedIds });
+      } catch {
+        /* 渲染帧失效：磁盘已是新值，下次水合读到的就是新内容 */
+      }
+    }
+    log.info('session', 'race result card patched', { sessionId, raceId, removed: removedIds.length });
     return true;
   }
 
@@ -5920,7 +6092,15 @@ export class SessionManager {
     try {
       const meta = this.sessions.get(sessionId)?.meta;
       const rows = SessionManager.extractUsageRows(messages, meta?.modelId, 0, meta?.engine, meta?.createdAt);
-      this.usageRowCache.set(sessionId, { mtimeMs: this.messageStore.mutatedAtOf(sessionId), rev: this.messageStore.revOf(sessionId), fallbackModel: meta?.modelId, fallbackEngine: meta?.engine, rows });
+      this.usageRowCache.set(sessionId, {
+        mtimeMs: this.messageStore.mutatedAtOfIfResident(sessionId) ?? this.diskMtimeMs(sessionId),
+        stamp: this.messageStore.stamp(sessionId),
+        diskStamp: this.messageStore.diskStamp(sessionId),
+        resident: this.messageStore.isResident(sessionId),
+        fallbackModel: meta?.modelId,
+        fallbackEngine: meta?.engine,
+        rows,
+      });
       this.schedulePersistUsageRowCache();
     } catch {
       this.usageRowCache.delete(sessionId);
@@ -5935,6 +6115,15 @@ export class SessionManager {
       await this.messageStore.whenIdle(sessionId);
     } else {
       await this.messageStore.flushAll();
+    }
+  }
+
+  /** 磁盘快照 mtime（未驻留会话的内容戳依据；缺失返回 0 = 永不复用旧缓存）。 */
+  private diskMtimeMs(sessionId: string): number {
+    try {
+      return statSync(this.messagesFile(sessionId)).mtimeMs;
+    } catch {
+      return 0;
     }
   }
 
@@ -5999,17 +6188,18 @@ export class SessionManager {
         try {
           const messages = source ?? (JSON.parse(readFileSync(this.messagesFile(meta.id), 'utf8')) as UnifiedMessage[]);
           entries = [];
+          let bytes = 0;
           for (const msg of messages) {
             const text = this.extractSearchText(msg);
             if (!text) continue;
-            entries.push({
-              messageId: msg.id,
-              kind: msg.kind,
-              text,
-              lowerText: text.toLowerCase(),
-            });
+            const lowerText = text.toLowerCase();
+            // 计量 text + lowerText 两份驻留体量（UTF-16 按字符近似，保守取 2 字节）。
+            bytes += (text.length + lowerText.length) * 2;
+            entries.push({ messageId: msg.id, kind: msg.kind, text, lowerText });
           }
-          this.searchIndexCache.set(meta.id, { mtimeMs: stamp, entries });
+          this.searchIndexCache.set(meta.id, { mtimeMs: stamp, at: Date.now(), bytes, entries });
+          // 写入后立即收口：搜索是唯一会把全库文本拉进堆的路径，必须自带闸门。
+          this.pruneSearchIndex();
         } catch {
           continue;
         }
@@ -6101,12 +6291,17 @@ export class SessionManager {
    *  行内 `model` 字段随之变化，缓存里的旧名会让明细继续漏行。
    *  v5：`UsageRow` 新增 `display` 字段（忠实显示名，与计费键 `model` 分离）——
    *  旧缓存条目没有它，命中后明细会继续显示归一裸名（用户裁决要显示原样名）。 */
-  private static readonly USAGE_ROW_CACHE_VERSION = 5;
+  private static readonly USAGE_ROW_CACHE_VERSION = 6;
   private readonly usageRowCache = new Map<
     string,
     {
       mtimeMs: number;
-      rev?: number;
+      /** 驻留态内容戳（r<rev>）。 */
+      stamp?: string;
+      /** 写入时的磁盘快照戳（m<mtime>:<size>）—— 冷态查询的命中依据。 */
+      diskStamp?: string;
+      /** 写入时的驻留态（决定用哪个戳比对）。 */
+      resident?: boolean;
       fallbackModel?: string | undefined;
       fallbackEngine?: LedgerEngineId | undefined;
       /** 继承行判据的输入（删除路径显式传、其余回读 meta）—— 必须进缓存键：
@@ -6127,6 +6322,9 @@ export class SessionManager {
         version?: number;
         entries?: Record<string, {
           mtimeMs: number;
+          stamp?: string;
+          diskStamp?: string;
+          resident?: boolean;
           fallbackModel?: string | undefined;
           fallbackEngine?: LedgerEngineId | undefined;
           rows: UsageRow[];
@@ -6167,6 +6365,9 @@ export class SessionManager {
     const file = join(this.userDataDir, 'usage-row-cache.json');
     const entries: Record<string, {
       mtimeMs: number;
+      stamp?: string;
+      diskStamp?: string;
+      resident?: boolean;
       fallbackModel?: string;
       fallbackEngine?: LedgerEngineId;
       rows: UsageRow[];
@@ -6196,31 +6397,51 @@ export class SessionManager {
     this.warmupUsageRowCacheTimer.unref?.();
   }
 
+  /** 启动预热**最近 K 个**会话的用量行缓存（其余按需惰性计算）。
+   *
+   *  为什么不再全量：全量预热会经 `usageRows` 把每个会话整份历史 JSON.parse 进
+   *  堆且永久常驻 —— 本机 514 会话 / 1283MB 快照实测 2GB 堆，74 分钟即 OOM。
+   *  预热的意义只是「首屏用量面板不卡」，故只覆盖最近活跃的 K 个；冷会话在
+   *  首次被查询时按需计算（`usageRows` 自带懒计算路径）。
+   *  每个会话处理完立即淘汰常驻（非保护者），把峰值压在「单会话大小 × 常数」。 */
   private async warmupUsageRowCache(): Promise<void> {
+    const WARMUP_SESSIONS = 48;
+    const targets = [...this.sessions.values()]
+      .sort((a, b) => (b.meta.updatedAt ?? 0) - (a.meta.updatedAt ?? 0))
+      .slice(0, WARMUP_SESSIONS);
     let checked = 0;
     let loaded = 0;
-    for (const s of this.sessions.values()) {
-      const f = this.messagesFile(s.meta.id);
+    for (const s of targets) {
+      const id = s.meta.id;
+      const f = this.messagesFile(id);
       let mtimeMs = 0;
       try {
         mtimeMs = statSync(f).mtimeMs;
       } catch {
         continue;
       }
-      const hit = this.usageRowCache.get(s.meta.id);
-      if (!hit || hit.mtimeMs !== mtimeMs || hit.fallbackModel !== s.meta.modelId || hit.fallbackEngine !== s.meta.engine) {
-        this.usageRows(s.meta.id, s.meta.modelId, s.meta.engine);
+      const hit = this.usageRowCache.get(id);
+      const stale =
+        !hit ||
+        hit.fallbackModel !== s.meta.modelId ||
+        hit.fallbackEngine !== s.meta.engine ||
+        // 冷态缓存用磁盘 mtime 判新鲜；驻留态用内存墙钟（与写入侧同源）。
+        (hit.resident === false ? hit.mtimeMs !== mtimeMs : false);
+      if (stale) {
+        this.usageRows(id, s.meta.modelId, s.meta.engine);
         loaded++;
       }
+      // 预热完即淘汰（非保护者）：内存恒定，且下次真正需要时按需重算。
+      this.messageStore.evictIfIdle(id);
       checked++;
-      if (checked % 20 === 0) {
+      if (checked % 8 === 0) {
         const { promise, resolve } = Promise.withResolvers<void>();
         setTimeout(resolve, 10);
         await promise;
       }
     }
     if (loaded > 0) {
-      log.info('session', 'warmup usage row cache completed', { checked, loaded });
+      log.info('session', 'warmup usage row cache completed', { checked, loaded, candidates: targets.length });
       await this.persistUsageRowCacheNow();
     }
   }
@@ -6228,8 +6449,32 @@ export class SessionManager {
    *  命中时 0 磁盘 IO、0 JSON.parse，纯内存检索毫秒级返回，彻底根除搜索卡顿。 */
   private readonly searchIndexCache = new Map<string, {
     mtimeMs: number;
+    at: number;
+    bytes: number;
     entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
   }>();
+
+  /** 搜索索引预算（双闸）：全文索引是**派生缓存**，无落盘义务，可随时重建。
+   *  按字节设主闸 —— 本机全库可索引文本 413.6M 字符（thinking 独占 367M），
+   *  只按会话数封顶挡不住「一个大会话几十 MB × 12」这种形态。 */
+  private static readonly SEARCH_INDEX_MAX_SESSIONS = 12;
+  private static readonly SEARCH_INDEX_MAX_BYTES = 64 * 1024 * 1024;
+
+  /** 索引预算闸：先按 LRU 淘汰，直到同时满足会话数与字节双闸。 */
+  private pruneSearchIndex(): void {
+    let bytes = 0;
+    for (const v of this.searchIndexCache.values()) bytes += v.bytes;
+    while (
+      (this.searchIndexCache.size > SessionManager.SEARCH_INDEX_MAX_SESSIONS ||
+        bytes > SessionManager.SEARCH_INDEX_MAX_BYTES) &&
+      this.searchIndexCache.size > 0
+    ) {
+      const oldest = [...this.searchIndexCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (!oldest) break;
+      this.searchIndexCache.delete(oldest[0]);
+      bytes -= oldest[1].bytes;
+    }
+  }
 
   /** 单个会话累计估算费用（会话顶栏「本对话累计用量」）：
    *  = 会话自身消耗（ownUsageCost）+ 赛马归并 —— 本对话作为宿主发起的全部
@@ -6654,7 +6899,8 @@ export class SessionManager {
       if (startTs > 0) {
         const cached = this.usageRowCache.get(s.meta.id);
         let mtimeMs = cached?.mtimeMs;
-        if (mtimeMs === undefined) {
+        if (mtimeMs === undefined || cached?.resident === false) {
+          // 冷态缓存的 mtimeMs 已与磁盘同源；缺失/驻留态切换时现取磁盘。
           try {
             mtimeMs = statSync(this.messagesFile(s.meta.id)).mtimeMs;
           } catch {
@@ -7044,13 +7290,23 @@ export class SessionManager {
      *  770 行 / 5.37e9 token 与存活会话逐指纹重复）。其余调用点缺省回读 meta。 */
     sessionCreatedAt?: number,
   ): UsageRow[] {
-    // 消息库内存直读：内容版本键用 store rev（增量落盘后磁盘快照天然滞后，直读
-    // 文件会读出旧账）；mtimeMs 字段保持真实墙钟（usageStats 的时间短路灯用）。
-    const rev = this.messageStore.revOf(sessionId);
+    // 缓存键按驻留态分别取用（**绝不在此调用会触发加载的 revOf** —— 一次缓存
+    // 比对把整份历史 JSON.parse 进堆并永久常驻，正是 2026-09-29 主进程 OOM 的成因）：
+    //  - 驻留：内存权威，键 = r<rev>（rev 经 revFloor 保单调）；
+    //  - 未驻留：磁盘快照完整（淘汰必先快照），键 = m<mtime>:<size>。
+    // 冷态必须比对**写入时记录的磁盘戳**：只比当前驻留态戳的话，冷会话每次判 miss
+    // 并重新加载，加载又挤掉别人 → 形成「每次查询全量重解析」的抖动（用量面板
+    // 跨多会话聚合时尤甚）。磁盘戳未变 ⇒ 快照未变 ⇒ 缓存行仍然有效。
+    const resident = this.messageStore.isResident(sessionId);
     const hit = this.usageRowCache.get(sessionId);
+    const stampFresh = hit
+      ? resident
+        ? hit.resident === true && hit.stamp === this.messageStore.stamp(sessionId)
+        : hit.diskStamp !== undefined && hit.diskStamp === this.messageStore.diskStamp(sessionId)
+      : false;
     if (
+      stampFresh &&
       hit &&
-      hit.rev === rev &&
       hit.fallbackModel === fallbackModel &&
       hit.fallbackEngine === fallbackEngine &&
       hit.sessionCreatedAt === sessionCreatedAt
@@ -7069,7 +7325,19 @@ export class SessionManager {
     } catch {
       rows = [];
     }
-    this.usageRowCache.set(sessionId, { mtimeMs: this.messageStore.mutatedAtOf(sessionId), rev, fallbackModel, fallbackEngine, sessionCreatedAt, rows });
+    this.usageRowCache.set(sessionId, {
+      // 驻留态：内存墙钟（快照有滞后）；冷态：磁盘 mtime（与 stamp 同源，保证
+      // 下次 warmup 能命中而不是恒 miss）。
+      mtimeMs: this.messageStore.mutatedAtOfIfResident(sessionId) ?? this.diskMtimeMs(sessionId),
+      stamp: this.messageStore.stamp(sessionId),
+      // 同时记磁盘戳：冷态查询据此直接命中，不必把会话重新拉进内存。
+      diskStamp: this.messageStore.diskStamp(sessionId),
+      resident: this.messageStore.isResident(sessionId),
+      fallbackModel,
+      fallbackEngine,
+      sessionCreatedAt,
+      rows,
+    });
     this.schedulePersistUsageRowCache();
     return rows;
   }
@@ -8556,6 +8824,47 @@ export class SessionManager {
     return join(app.getPath('userData'), 'scratch');
   }
 
+  /**
+   * 会话删除时清理其自管产物（仅 `delete()` 调用；**不可**挂 `close()`）：
+   *
+   *  · `scratch/<id>/`（纯聊天会话 cwd）—— 判据与影子 git 同款：**该 cwd 无其他
+   *    存活会话引用**才删。fork / sidechat / 换引擎分支都继承父 cwd
+   *    （见 fork 的 `cwd = src.meta.cwd`），删父会话时分支可能仍在用同一目录；
+   *    归档会话也占引用（setArchived 只改 meta、会话仍在 sessions 里）。
+   *    路径比较一律走 `workspacePathKey` 归一（Windows 大小写/斜杠差异会让裸
+   *    `===` 漏判，同 isScratchChatDir 的既有写法）。
+   *  · `browser-payloads/<sid>/`（browser 大载荷落盘）—— **必须挂 delete 而非
+   *    close**：其绝对路径被写进工具结果正文（BrowserService.spillPayloadResult），
+   *    随消息历史持久化；undo 走 close 且消息仍在，删了会让用户回看历史时指向
+   *    不存在的文件。目录名用 BrowserService 同款 sanitize 规则（两边必须同源，
+   *    否则永远删不到）。
+   *
+   * 失败一律只记日志：会话已删，产物残留不该回滚删除本身。
+   */
+  private removeSessionArtifacts(meta: SessionMeta): void {
+    // scratch：cwd 末引用判定（chat 模式才有 scratch；work 模式 cwd 是用户目录，
+    // 绝不能碰）。
+    // 不变量：会话一旦被 `setSessionWorkspace` 加根就会转成 chatMode='work'
+    //（见该方法），从而脱离 scratch 管辖 —— 所以「别人把 scratch/<A> 加为额外根」
+    // 这种理论共享面不存在，只需比对 meta.cwd 一个维度。
+    const cwd = meta.cwd;
+    if (cwd && this.isScratchChatDir(meta) && ![...this.sessions.values()].some((x) => x.meta.cwd && workspacePathKey(x.meta.cwd) === workspacePathKey(cwd))) {
+      try {
+        rmSync(cwd, { recursive: true, force: true });
+        log.info('session', 'scratch dir removed (last session of cwd deleted)', { sessionId: meta.id, cwd });
+      } catch (err) {
+        log.warn('session', 'scratch dir removal failed', { sessionId: meta.id, cwd }, err instanceof Error ? err : undefined);
+      }
+    }
+    // browser 大载荷目录（sanitize 规则与 BrowserService.spillPayload 同源）。
+    try {
+      const dir = join(app.getPath('userData'), 'browser-payloads', meta.id.replace(/[^A-Za-z0-9_-]/g, '_') || 'anon');
+      rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      log.warn('session', 'browser payload dir removal failed', { sessionId: meta.id }, err instanceof Error ? err : undefined);
+    }
+  }
+
   private scratchDirOf(id: string): string {
     return join(this.scratchRoot(), id);
   }
@@ -8682,23 +8991,135 @@ async function renameWithRetry(tmp: string, file: string): Promise<void> {
  *  原样返回，任一格有改动即标脏、随下次快照落地（读路径不回写磁盘）。
  *
  *  次序有依赖：用量口径修复必须最先跑（它改写的是随后所有统计的输入）。 */
-function reconcileLoadedMessages(messages: UnifiedMessage[], sessionCreatedAt?: number): UnifiedMessage[] {
+function reconcileLoadedMessages(
+  messages: UnifiedMessage[],
+  sessionCreatedAt?: number,
+  raceById?: (raceId: string) => RaceGroup | undefined,
+): UnifiedMessage[] {
   const repaired = repairCumulativeClaudeUsage(messages, sessionCreatedAt);
   // 次序：累计修复（claude 的累计↔增量）**先**跑 —— 它会重算总量与逐段值，
   // 若先做上行归一，它的 Σ段 判据会看到被改写过的输入。上行口径修复排在其后，
   // 判据对「累计修复写出的 total 陈旧」形态（B 类）正是为此而设。
   const normalized = repairUsageInputNormalization(repaired);
-  return reconcilePersistedMessages(normalized);
+  const reconciled = reconcilePersistedMessages(normalized);
+  // 赛马结果卡交付态对齐排最后：它依赖前面几格已把消息结构收敛稳定
+  //（早跑的话后续格再改 text 会让「交付段已最新」的判定失效，白标一次脏）。
+  return raceById ? healRaceResultCards(reconciled, raceById) : reconciled;
 }
 
-function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[] {
-  let changed = false;
+/** 卡片现有交付字段是否已与目标一致（去重与改写判定共用）。 */
+function sameDelivery(
+  m: UnifiedMessage,
+  d: { delivered: boolean; overridden?: boolean; auditPassed: boolean; repairRound: number; version: number },
+): boolean {
+  const r = m.kind === 'user' ? m.raceResult : undefined;
+  if (!r) return false;
+  return (
+    !!r.delivered === d.delivered &&
+    !!r.overridden === !!d.overridden &&
+    !!r.auditPassed === d.auditPassed &&
+    r.repairRound === d.repairRound &&
+    r.version === d.version
+  );
+}
+
+/** 赛马权威终局态 → 卡片交付字段（**判据只走 `raceOutcome`**，不直读
+ *  `delivered`/`outcome` 原始字段：旧盘数据无 `outcome`，直读会走错回落分支）。
+ *  权威缺某项（如中止于审计前没有 `audit`）时保留卡上原值，不凭空造。 */
+function raceDeliveryFromAuthority(
+  g: RaceGroup,
+  outcome: RaceOutcome,
+  fallback: { auditPassed: boolean; repairRound: number; version: number; finalPlan: string },
+): { delivered: boolean; overridden?: boolean; auditPassed: boolean; repairRound: number; version: number; finalPlan: string } {
+  return {
+    delivered: outcome === 'delivered' || outcome === 'overridden',
+    overridden: outcome === 'overridden' ? true : undefined,
+    auditPassed: g.audit ? g.audit.passed : fallback.auditPassed,
+    repairRound: typeof g.repairRound === 'number' ? g.repairRound : fallback.repairRound,
+    version: g.finalPlanVersion || fallback.version,
+    finalPlan: g.finalPlan || fallback.finalPlan,
+  };
+}
+
+/**
+ * 加载期收敛：赛马结果卡的交付态对齐 + 同 raceId 去重。
+ *
+ * 为什么必须收敛历史：卡片此前只在**渲染层视图**里被"合并"改写（人工放行后
+ * 视图对了、落库仍是「未交付」），渲染层一重启就水合回旧态；视图冷时还会走
+ * append 落出**第二张同 raceId 的卡**（本机实证：宿主 `1dc760a8-…` 里同一
+ * raceId 并列两张）。消息库是权威真源，渲染层不做视图层改判（契约 210），
+ * 故一律在加载期就地收敛，结果标脏随下次快照落盘（读路径不回写磁盘）。
+ *
+ * 只删/改 **user 卡**，绝不碰 `turn_end`、助手正文或任何其它消息。
+ * 幂等：跑第二遍时卡片已与权威一致、交付段已是最新 → 原样返回不标脏。
+ * 权威缺失（races.json 已清 / 跨机中继拿不到）→ 视为 unknown：不改、不标脏，
+ * 下次加载仍可补（**不缓存 negative 结果**）。
+ */
+function healRaceResultCards(
+  messages: UnifiedMessage[],
+  raceById: (raceId: string) => RaceGroup | undefined,
+): UnifiedMessage[] {
+  const byRace = new Map<string, number[]>();
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i]!;
+    const raceId = m.kind === 'user' ? m.raceResult?.raceId : undefined;
+    if (!raceId) continue;
+    const arr = byRace.get(raceId);
+    if (arr) arr.push(i);
+    else byRace.set(raceId, [i]);
+  }
+  if (byRace.size === 0) return messages;
+
+  const drop = new Set<number>();
+  const replace = new Map<number, UnifiedMessage>();
+  for (const [raceId, idxs] of byRace) {
+    const g = raceById(raceId);
+    if (!g) continue; // 权威缺失：unknown，不改不标脏
+    const outcome = raceOutcome(g);
+    if (!outcome) continue; // 未终结：不该有终局交付态，不动
+    const lastIdx = idxs[idxs.length - 1]!;
+    const last = messages[lastIdx]! as Extract<UnifiedMessage, { kind: 'user' }>;
+    const target = raceDeliveryFromAuthority(g, outcome, {
+      auditPassed: last.raceResult!.auditPassed,
+      repairRound: last.raceResult!.repairRound,
+      version: last.raceResult!.version,
+      finalPlan: last.raceResult!.finalPlan,
+    });
+    // 保留哪张：与权威态一致的**最后一张**（多张一致时取最近）；都不一致时
+    // 取最后一张 —— 它是最近一次交付的产物，其余属被取代的历史卡。
+    const consistent = idxs.filter((i) => sameDelivery(messages[i]!, target));
+    const keep = consistent.length > 0 ? consistent[consistent.length - 1]! : lastIdx;
+    for (const i of idxs) if (i !== keep) drop.add(i);
+    const card = messages[keep]! as Extract<UnifiedMessage, { kind: 'user' }>;
+    const text = rewriteRaceResultReportDelivery(card.text, { prompt: '', ...target });
+    if (!sameDelivery(card, target) || text !== card.text) {
+      replace.set(keep, { ...card, raceResult: { ...card.raceResult!, ...target }, text });
+    }
+  }
+  if (drop.size === 0 && replace.size === 0) return messages;
+  const out: UnifiedMessage[] = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (drop.has(i)) continue;
+    out.push(replace.get(i) ?? messages[i]!);
+  }
+  return out;
+}
+
+function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[] {  let changed = false;
   const out: UnifiedMessage[] = [];
   for (const m of messages) {
     // 影子 git 判拒的历史系统公告剥离（旧实现把它写进消息流，且去重集合是
     // 进程内的，每次启动重刷一遍 —— 本机实测单会话最多堆 4 条）。判拒现在由
     // 工作区级状态面表达（渲染层行条 / 手机端 pill），历史行必须清掉。
     if (m.kind === 'system' && isLegacyShadowRefusalNote(m.text)) {
+      changed = true;
+      continue;
+    }
+    // 切模型超窗公告的历史剥离（同一形态的历史事故，2026-09-30 收口）：超窗是
+    // 派生状态（随模型窗口/压缩实时翻转），现由输入框上方行条按 `isContextOverflow`
+    // 呈现 —— 旧实现写进消息流的那些行会让用户换回大模型后仍看到「已超过新模型窗口」。
+    // 只清历史、不新增；幂等（判据只认开头，剥完再跑不再命中）。
+    if (m.kind === 'system' && isLegacyContextOverflowNote(m.text)) {
       changed = true;
       continue;
     }
@@ -8726,6 +9147,19 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
       changed = true;
       return { ...m, streaming: false };
     }
+    // 用户气泡正文里残留的**引擎信封**剥离（选区/批注魔法贴序列化块 + sidechat
+    // 只读护栏）：迁移前的落库口径把引擎下发文本当成了显示文本，气泡因此把整段
+    // `用户引用了以下代码选区…` 渲染成用户自己说的话，undo/重发还会在它前面再拼
+    // 一遍信封（双份快照）。消息库是权威真源、渲染层不做视图层改判（契约 210），
+    // 故只在加载期就地收敛。判据零启发式（开头逐字节命中 + 与已登记快照重新序列化
+    // 逐字节相等），命中不了原样返回。幂等：剥完再跑开头已不是信封。
+    if (m.kind === 'user') {
+      const stripped = stripUserDisplayPrefix(m.text, m.selections);
+      if (stripped !== m.text) {
+        changed = true;
+        return { ...m, text: stripped };
+      }
+    }
     // 老命令卡的历史回显剥离（就地收敛，与适配器的新数据口径同源同函数）。
     if (m.kind === 'tool_call' && m.toolKind === 'execute') {
       const healed = healLegacyCommandEcho(m);
@@ -8739,6 +9173,23 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
   const hoisted = hoistLateQuestionPreamble(healed);
   const merged = mergeSplitSegments(hoisted);
   return changed || hoisted !== healed || merged.length !== hoisted.length ? merged : messages;
+}
+
+/** 用户消息正文里**引擎前缀**的剥离（加载期收敛的一格）。
+ *
+ *  两类前缀都只在「发送那一刻随请求下发」的意义上存在，落库后毫无价值：
+ *  ① 选区/批注魔法贴的序列化信封（`serializeSelections` 产出）——判据是
+ *     「开头逐字节命中 + 与消息自带的 selections 重新序列化逐字节相等」；
+ *  ② sidechat 只读护栏（`SIDECHAT_GUARD`，渲染层为 kimi/opencode 分支逐条前置）——
+ *     判据是开头逐字节命中（只有该分支的提问会带它）。
+ *  两条判据都零启发式、命中不了原样返回；**顺序固定**：先剥护栏（它在最外层），
+ *  再剥信封。幂等：剥完再跑开头已不是任一前缀。
+ *  与发送侧同源：渲染层 `sendPromptTo` 的 `enginePrefix` + 信封拼装顺序一致。 */
+function stripUserDisplayPrefix(text: string, selections?: ChatSelection[]): string {
+  let out = text;
+  const guardPrefix = `${SIDECHAT_GUARD}\n\n`;
+  if (out.startsWith(guardPrefix)) out = out.slice(guardPrefix.length);
+  return stripSelectionEnvelope(out, selections);
 }
 
 /** 老命令卡的**历史回显**剥离（加载期收敛的一格，与适配器新数据口径同源同函数）。
