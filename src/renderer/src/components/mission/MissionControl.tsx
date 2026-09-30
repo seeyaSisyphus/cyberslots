@@ -497,7 +497,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
             <button
               key={g.id}
               onClick={() => useRaceStore.getState().openRace(g.id)}
-              className="group flex items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
+              className="group flex w-full items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
             >
               <span className="min-w-0 flex-1 truncate text-[12px] text-ink">{g.prompt}</span>
               {/* 阶段分段进度条 */}
@@ -505,30 +505,35 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                 {RACE_STAGE_ORDER.slice(1, -1).map((st, i) => (
                   <Tip key={st} content={t(raceStageKey(st, Boolean(g.roles?.racerC)))} side="bottom">
                     <span
-                      className={`h-1 w-5 rounded-full transition-colors ${i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
-                        }`}
+                      className={`h-1 w-5 rounded-full transition-colors ${
+                        i + 1 < idx ? 'bg-accent' : i + 1 === idx ? 'bg-accent animate-pulse' : 'bg-line'
+                      }`}
                     />
                   </Tip>
                 ))}
               </span>
-              <span className="w-16 shrink-0 text-[11px] text-ink-soft">
+              <span className="w-16 shrink-0 truncate text-[11px] text-ink-soft">
                 {t(raceStageKey(g.stage, Boolean(g.roles?.racerC)))}
               </span>
-              {waiting ? (
-                <span className="shrink-0 animate-pulse rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">
-                  {t('mcRaceDecision')}
-                </span>
-              ) : raceTerminalNeedsAttention(g) ? (
-                <span className="shrink-0 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn">
-                  {t('mcRaceUndelivered')}
-                </span>
-              ) : g.interrupted ? (
-                <span className="shrink-0 rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] text-err">{t('mcRaceInterrupted')}</span>
-              ) : (
-                <span className="shrink-0 text-[11px] text-ink-faint opacity-0 transition group-hover:opacity-100">
-                  {t('mcRaceOpen')} →
-                </span>
-              )}
+              <span className="flex w-[88px] shrink-0 items-center justify-end">
+                {waiting ? (
+                  <span className="shrink-0 animate-pulse rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn whitespace-nowrap">
+                    {t('mcRaceDecision')}
+                  </span>
+                ) : raceTerminalNeedsAttention(g) ? (
+                  <span className="shrink-0 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn whitespace-nowrap">
+                    {t('mcRaceUndelivered')}
+                  </span>
+                ) : g.interrupted ? (
+                  <span className="shrink-0 rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] text-err whitespace-nowrap">
+                    {t('mcRaceInterrupted')}
+                  </span>
+                ) : (
+                  <span className="shrink-0 text-[11px] text-ink-faint opacity-0 transition group-hover:opacity-100 whitespace-nowrap">
+                    {t('mcRaceOpen')} →
+                  </span>
+                )}
+              </span>
             </button>
           );
         })}

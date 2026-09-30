@@ -123,4 +123,67 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(header?.nextElementSibling).toBe(strips);
     expect(strips?.nextElementSibling).toBe(grid);
   });
+
+  it('赛马条目每行均拥有 w-full 与定宽 w-[88px] 右侧槽位，确保不同状态下进度条与阶段名垂直绝对对齐', async () => {
+    useRaceStore.setState({
+      races: {
+        r1: {
+          id: 'r1',
+          sessionId: 's1',
+          prompt: '正常进行赛马',
+          stage: 'repairing',
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
+          sessions: {},
+          eliminatedRoles: [],
+          scores: {},
+        } as unknown as RaceGroup,
+        r2: {
+          id: 'r2',
+          sessionId: 's1',
+          prompt: '被打断的赛马',
+          stage: 'repairing',
+          interrupted: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
+          sessions: {},
+          eliminatedRoles: [],
+          scores: {},
+        } as unknown as RaceGroup,
+      },
+    });
+
+    const { container } = await mount(<MissionControl />);
+
+    const strips = container.querySelector('[data-mc-strips]');
+    expect(strips).not.toBeNull();
+
+    const buttons = strips!.querySelectorAll('button');
+    expect(buttons.length).toBe(2);
+
+    // 两行按钮都必须声明 w-full
+    for (const btn of buttons) {
+      expect(btn.className).toContain('w-full');
+      expect(btn.className).toContain('gap-3');
+
+      // 阶段名称列必须有定宽与 truncate
+      const stageSpan = btn.querySelector('span.w-16');
+      expect(stageSpan).not.toBeNull();
+      expect(stageSpan?.className).toContain('truncate');
+      expect(stageSpan?.className).toContain('shrink-0');
+
+      // 最右侧状态槽位必须定宽 w-[88px] 且 justify-end，保证无论是否有 badge 均同宽对齐
+      const rightSlot = btn.querySelector('span.w-\\[88px\\]');
+      expect(rightSlot).not.toBeNull();
+      expect(rightSlot?.className).toContain('shrink-0');
+      expect(rightSlot?.className).toContain('justify-end');
+    }
+
+    // 第一行右侧为「进入赛场 →」
+    expect(buttons[0]!.textContent).toContain('进入赛场');
+    // 第二行右侧为「被打断」
+    expect(buttons[1]!.textContent).toContain('被打断');
+  });
 });
