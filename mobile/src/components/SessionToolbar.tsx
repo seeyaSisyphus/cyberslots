@@ -551,6 +551,15 @@ export function ModelEffortPicker({
   const [view, setView] = useState<'dashboard' | 'models' | 'subagents'>('dashboard');
   const [query, setQuery] = useState('');
 
+  // 外部请求展开（超窗行条「换大模型」快捷入口）：nonce 驱动，重复点击重开。
+  const pickerRequest = useRemoteStore((s) => s.modelPickerRequests[sessionId]);
+  const consumedPickerRequest = useRef(pickerRequest);
+  useEffect(() => {
+    if (pickerRequest === undefined || pickerRequest === consumedPickerRequest.current) return;
+    consumedPickerRequest.current = pickerRequest;
+    setSheetOpen(true);
+  }, [pickerRequest]);
+
   useEffect(() => {
     if (!sheetOpen) {
       setView('dashboard');

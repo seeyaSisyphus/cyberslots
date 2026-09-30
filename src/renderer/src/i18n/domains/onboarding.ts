@@ -150,6 +150,16 @@ export const zh = {
   ctxSendAnyway: "仍然发送",
   compactBusy: "任务进行中，暂时无法压缩 — 请等本轮结束后再试。",
   compactStart: "开始压缩",
+  // 引擎不支持压缩（能力快照 compact=false）：入口前置隐藏，不再「点击后报错」。
+  compactUnsupported: "当前引擎不支持上下文压缩",
+  // 上下文超窗行条（派生状态：占用 > 当前模型窗口；切回大窗口/压缩完成即消失，
+  // 绝不落对话流 —— 旧实现写系统公告，换回大模型后历史仍残留误导）。
+  ctxOverflowRail: "上下文占用 {used} 已超出当前模型窗口 {size}，继续使用可能报错",
+  ctxOverflowCompact: "立即压缩",
+  ctxOverflowSwitch: "换大模型",
+  ctxOverflowCompacting: "压缩中…",
+  ctxOverflowCompactHint: "压缩当前会话上下文，释放占用",
+  ctxOverflowDismissHint: "隐藏这条提示（超窗状态解除后再次超出会重新提示）",
   expandInput: "展开为大输入框",
   addMenu: "添加",
   addFiles: "选择文件…",
@@ -304,6 +314,14 @@ export const en: Record<keyof typeof zh, string> = {
   ctxSendAnyway: "Send anyway",
   compactBusy: "A task is running — compaction is unavailable until the current turn finishes.",
   compactStart: "Compact",
+  // Engine does not support compaction (capability snapshot compact=false): entry hidden up-front.
+  compactUnsupported: "Context compaction is not supported by this engine",
+  ctxOverflowRail: "Context ({used}) exceeds the current model window ({size}) — compact before continuing",
+  ctxOverflowCompact: "Compact",
+  ctxOverflowSwitch: "Switch model",
+  ctxOverflowCompacting: "Compacting…",
+  ctxOverflowCompactHint: "Compact this conversation to free context",
+  ctxOverflowDismissHint: "Hide this notice (reappears if context exceeds the window again)",
   expandInput: "Expand to large editor",
   addMenu: "Add",
   addFiles: "Add files…",

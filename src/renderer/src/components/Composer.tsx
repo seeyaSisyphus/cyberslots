@@ -79,6 +79,7 @@ import PlanWidget from './PlanWidget';
 import { resolveVisiblePlan } from '@shared/planVisibility';
 import ChangesBar from './ChangesBar';
 import ShadowGitRail from './ShadowGitRail';
+import ContextOverflowRail, { useContextOverflowRailState } from './ContextOverflowRail';
 import WorktreeMergeBar, { useWorktreeMergeBarState } from './WorktreeMergeBar';
 import CronRail, { useCronRailState } from './CronRail';
 import { resolveVisibleChanges } from '@shared/changesVisibility';
@@ -445,6 +446,9 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
   const showGoal = goalCapable || goalActive;
   // ⚡ Swarm 仅 kimi KAP 原生面可切（会话能力快照）：+ 菜单据此决定是否收录该项。
   const swarmCapable = !!meta?.capabilities?.swarm;
+  // 压缩能力（与移动端 SessionToolbar 同解：`!== false`）—— undefined（会话未启动过）
+  // 按支持处理，启动后快照纠正。用于 CtxFullDialog 的前置入口收敛。
+  const compactCapable = meta?.capabilities?.compact !== false;
   const toggleGoalMode = (): void => {
     if (archived) return;
     if (!goalCapable) return; // 兜底：控件本不渲染，仅防能力快照竞态
@@ -667,14 +671,14 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
     if (!slashOpen) return;
     let live = true;
     void window.cyberslots
-      .slashList({ cwd: meta?.cwd ?? '', engine: meta?.engine ?? 'codex', pushedCommands: engineCmds ?? [] })
+      .slashList({ cwd: meta?.cwd ?? '', engine: meta?.engine ?? 'codex', pushedCommands: engineCmds ?? [], sessionId })
       .then((items) => live && setSlashItems(items))
       .catch(() => live && setSlashItems([]));
     return () => {
       live = false;
     };
     // 只依赖真正影响扫描范围/时机的字段（meta 引用每轮渲染都变）。
-  }, [slashOpen, starting, meta?.cwd, meta?.engine, engineCmds]);
+  }, [slashOpen, starting, sessionId, meta?.cwd, meta?.engine, engineCmds]);
 
   // 实时过滤：名称精确 > 前缀 > 子串 > 描述命中；组内相关度+字母序，
   // 展示顺序 命令组 → 技能组 → 引擎命令组。slashItems 已是主进程合并
@@ -1382,6 +1386,7 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
           }}
           onClose={() => setCtxFullOpen(false)}
           busy={busy}
+          compactCapable={compactCapable}
         />
       )}
 
@@ -1441,7 +1446,21 @@ export function TopRails({
   // 影子 git 判拒（工作区级能力状态：本工作区改动无法回退）——与变更条同区，
   // 但语义是「能力缺失」而非「有改动」，故排在变更条之前。
   const shadowRefusal = useChatStore((s) => s.ui[sessionId]?.shadowRefusal);
-  if (!hasQueue && !hasGoal && !hasPlan && !visibleChanges && !hasRace && !mergeBar && !cronRail && !shadowRefusal) return null;
+  // 上下文超窗（派生状态：占用 > 当前模型窗口）——切回大窗口/压缩完成即自动消失，
+  // 绝不落对话流（旧实现写系统公告，换回大模型后历史仍残留误导）。
+  const ctxOverflow = useContextOverflowRailState(sessionId);
+  if (
+    !hasQueue &&
+    !hasGoal &&
+    !hasPlan &&
+    !visibleChanges &&
+    !hasRace &&
+    !mergeBar &&
+    !cronRail &&
+    !shadowRefusal &&
+    !ctxOverflow
+  )
+    return null;
   return (
     <div className="mx-6 -mb-px overflow-hidden rounded-t-xl border border-b-0 border-line bg-bg-panel">
       {mergeBar && <WorktreeMergeBar sessionId={sessionId} state={mergeBar} />}
@@ -1450,6 +1469,7 @@ export function TopRails({
       <PlanWidget sessionId={sessionId} />
       <RaceStatusPill sessionId={sessionId} />
       {shadowRefusal && <ShadowGitRail sessionId={sessionId} refusal={shadowRefusal} />}
+      {ctxOverflow && <ContextOverflowRail sessionId={sessionId} used={ctxOverflow.used} size={ctxOverflow.size} />}
       {visibleChanges && <ChangesBar sessionId={sessionId} entries={visibleChanges} />}
       <GoalBar sessionId={sessionId} onEdit={onEditGoal} />
     </div>
@@ -2165,6 +2185,14 @@ export function ModelPicker({
 
   const btnRef = useRef<HTMLButtonElement>(null);
   const { menuOpen, leaving } = useMenuAnimation(open);
+  // 外部请求展开（超窗行条「换大模型」快捷入口）：nonce 驱动，重复点击重开。
+  const pickerRequest = useChatStore((s) => s.modelPickerRequests[sessionId]);
+  const consumedPickerRequest = useRef(pickerRequest);
+  useEffect(() => {
+    if (pickerRequest === undefined || pickerRequest === consumedPickerRequest.current) return;
+    consumedPickerRequest.current = pickerRequest;
+    setOpen(true);
+  }, [pickerRequest]);
 
   // 重置子视图
   useEffect(() => {
@@ -3113,6 +3141,10 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const usage = useChatStore((s) => s.ui[sessionId]?.usage);
   const compactSession = useChatStore((s) => s.compactSession);
+  // 压缩能力快照（单一真源 = 主进程 capabilities.compact）：不支持的引擎**前置**
+  // 隐藏压缩按钮，不再「点击后报错」。undefined（会话未启动过）按**支持**处理 ——
+  // 与移动端 `!== false` 同解（启动后快照会纠正）。
+  const compactCapable = useChatStore((s) => s.sessions.find((m) => m.id === sessionId)?.capabilities?.compact !== false);
   const busy = useChatStore((s) => {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'awaiting';
@@ -3195,7 +3227,12 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
                   <span className="font-mono tabular-nums text-ink">{fmtTokens(usage.size)}</span>
                 </div>
               </div>
-              {busy ? (
+              {!compactCapable ? (
+                // 引擎不支持压缩（能力快照 compact=false）→ 前置说明，不出按钮。
+                <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-ink-faint">
+                  {t('compactUnsupported')}
+                </div>
+              ) : busy ? (
                 // 任务进行中不能压缩（会与正跑的回合争引擎回合）→ 给提示。
                 <div className="rounded-lg bg-bg-panel px-3 py-2 text-[11px] leading-5 text-warn">
                   {t('compactBusy')}
@@ -3225,11 +3262,14 @@ function CtxFullDialog({
   onSendAnyway,
   onClose,
   busy,
+  compactCapable = true,
 }: {
   onCompact: () => void;
   onSendAnyway: () => void;
   onClose: () => void;
   busy?: boolean;
+  /** 引擎是否支持压缩（能力快照）；false 时隐藏「压缩并继续」入口。 */
+  compactCapable?: boolean;
 }): JSX.Element {
   const t = useT();
   useEscClose(true, onClose);
@@ -3253,7 +3293,7 @@ function CtxFullDialog({
           <button onClick={onSendAnyway} className="rounded-lg border border-line px-3.5 py-1.5 text-ui text-ink-soft transition hover:border-warn/60 hover:text-warn">
             {t('ctxSendAnyway')}
           </button>
-          {!busy && (
+          {!busy && compactCapable && (
             <button onClick={onCompact} className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
               {t('ctxCompactNow')}
             </button>

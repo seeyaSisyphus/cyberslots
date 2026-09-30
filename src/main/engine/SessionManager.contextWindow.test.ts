@@ -9,7 +9,7 @@
  * 本文件独立于 checkpoint 套件：那里的用例同样会走这条路径，共用 mock 会互相干扰。
  */
 
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -24,6 +24,11 @@ vi.mock('./modelContextWindow', () => ({
 import type { EngineAdapter } from './EngineAdapter';
 import type { EngineId, SessionMeta } from '@shared/types';
 import { SessionManager } from './SessionManager';
+
+function writeMessages(id: string, messages: unknown[]): void {
+  mkdirSync(join(state.dir, 'messages'), { recursive: true });
+  writeFileSync(join(state.dir, 'messages', `${id}.json`), JSON.stringify(messages), 'utf8');
+}
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -229,5 +234,102 @@ describe('冷启动/唤醒后窗口下发（时序锚点）', () => {
     }));
     const live = liveFor(sm, 'c5', { contextWindow: 1_000_000 } as Partial<SessionMeta>);
     await expect(runStart(sm, live)).resolves.toBeUndefined();
+  });
+});
+
+/**
+ * 切模型超窗提示「状态化」回归锚点（2026-09-30 用户报障收口）。
+ *
+ * 报障：切到短上下文模型后对话区出现「⚠ 当前上下文占用 571k 已超过新模型窗口
+ * 200k」；改回大模型后**这段话还在**（它是被 appendSystemNote 永久写进消息流的
+ * 系统消息，不是随状态显隐的提示），造成「我不是换了大模型吗」的误导。
+ *
+ * 契约：超窗是派生状态（used > size），由双端输入框上方行条按
+ * `@shared/contextWindowNotice` 的 `isContextOverflow` 实时显隐 ——
+ * ① 切模型路径**绝不写消息**（本组用例锚住）；
+ * ② 历史遗留的那些行由加载期收敛剥离（isLegacyContextOverflowNote）。
+ */
+describe('切模型超窗不落消息（状态化契约）', () => {
+  /** 事件探针：收集所有 forward 出去的信封（含 session.noteAppended）。 */
+  function collectEvents(sm: SessionManager): string[] {
+    const seen: string[] = [];
+    sm.setEngineEventTap((batch) => {
+      for (const env of batch) seen.push(env.event.type);
+    });
+    return seen;
+  }
+
+  /** 等过合批窗口（BATCH_WINDOW_MS=16）后事件才会经 tap 出站。 */
+  const flush = (): Promise<void> => new Promise((r) => setTimeout(r, 40));
+
+  it('★ 切到更小窗口且已超窗 → 只发 usage.update，绝不追加系统公告', async () => {
+    const sm = makeSM();
+    const seen: number[] = [];
+    injectSession(sm, 's1', stubAdapter(seen));
+    const events = collectEvents(sm);
+    // 占用 571k（超过 200k 的新窗口）。
+    seedUsage(sm, 's1', 571_000, 1_000_000);
+    state.resolved = 200_000;
+    syncWindow(sm, 's1', 'sonnet');
+    await flush();
+    // 桥接帧照发（ContextRing 立即按新窗口显示占比）……
+    expect(seen).toEqual([200_000]);
+    // ……且必须**经 forward 出站**（删掉这行 forward，ContextRing 即时性会静默回归；
+    // 只断言适配器 sink / noteAppended 缺席都拦不住 —— 契约 203 的出口覆盖）。
+    expect(events).toContain('usage.update');
+    // ……但绝不写消息：noteAppended 缺席（旧实现正是靠它把警告永久写进历史）。
+    expect(events).not.toContain('session.noteAppended');
+    // 消息库也没有任何系统消息落进去。
+    expect(sm.getMessages('s1')).toEqual([]);
+  });
+
+  it('★ 切回大窗口（不再超窗）同样不写消息 —— 状态翻转由行条呈现，历史零残留', async () => {
+    const sm = makeSM();
+    const seen: number[] = [];
+    injectSession(sm, 's1', stubAdapter(seen));
+    const events = collectEvents(sm);
+    seedUsage(sm, 's1', 571_000, 200_000);
+    state.resolved = 1_000_000;
+    syncWindow(sm, 's1', 'sonnet');
+    await flush();
+    expect(seen).toEqual([1_000_000]);
+    expect(events).toContain('usage.update'); // 桥接帧仍出站（同上）
+    expect(events).not.toContain('session.noteAppended');
+    expect(sm.getMessages('s1')).toEqual([]);
+  });
+});
+
+describe('历史遗留超窗公告的加载期剥离', () => {
+  it('★ 已落盘的超窗系统消息在读取时被剥离（换回大模型后历史不再残留误导）', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', stubAdapter([]));
+    // 模拟旧实现写下的消息流：用户提问 + 超窗公告 + 回答。
+    const legacy = [
+      { kind: 'user', id: 'u1', turnId: 1, text: '继续', createdAt: 1 },
+      {
+        kind: 'system',
+        id: 'n1',
+        turnId: -1,
+        text: '⚠ 当前上下文占用 571k 已超过新模型窗口 200k，继续使用可能报错，建议先压缩。',
+        createdAt: 2,
+      },
+      { kind: 'text', id: 'a1', turnId: 1, text: '好的', createdAt: 3 },
+    ];
+    writeMessages('s1', legacy as never);
+    // 读取触发加载期收敛：公告行被剥掉，其余原样保留。
+    const out = sm.getMessages('s1');
+    expect(out.map((m) => m.id)).toEqual(['u1', 'a1']);
+  });
+
+  it('英文历史公告同样剥离，且不误伤正常系统消息', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', stubAdapter([]));
+    const mixed = [
+      { kind: 'system', id: 'n1', turnId: -1, text: '⚠ Current context (300k) exceeds the new model window (200k) — compact before continuing.', createdAt: 1 },
+      { kind: 'system', id: 'n2', turnId: -1, text: '后台任务已完成：跑测试', createdAt: 2 },
+    ];
+    writeMessages('s1', mixed as never);
+    const out = sm.getMessages('s1');
+    expect(out.map((m) => m.id)).toEqual(['n2']);
   });
 });

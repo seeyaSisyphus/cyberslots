@@ -259,6 +259,7 @@ export interface MobileTranslations {
   slashCommands: string;
   stopTurn: string;
   stopped: string;
+  stopUnconfirmed: string;
   thinkingTitle: string;
   thinkingTime: string;
   planTitle: string;
@@ -313,6 +314,8 @@ export interface MobileTranslations {
   compacting: string;
   contextCompacted: string;
   contextAutoCompacted: string;
+  contextCompactFailed: string;
+  contextNotCompacted: string;
   tokensSaved: string;
   copyQuestion: string;
   undoToHere: string;
@@ -659,6 +662,8 @@ export interface MobileTranslations {
   shadowRefusalTooLargeHint: string;
   shadowRefusalRepoTooLarge: string;
   shadowRefusalRepoTooLargeHint: string;
+  shadowRefusalScanTimeout: string;
+  shadowRefusalScanTimeoutHint: string;
   shadowRefusalDismissToast: string;
   browseDir: string;
   noChanges: string;
@@ -756,6 +761,7 @@ export interface MobileTranslations {
   cronNeedSwitchEngine: string;
   cronSelectEngine: string;
   cronRunCancel: string;
+  cronRunCanceledRest: string;
   cronRunOpenDetail: string;
   cronReconcileAdded: string;
   cronReconcileRemoved: string;
@@ -894,6 +900,11 @@ export interface MobileTranslations {
     raceHomeStripUndelivered: string;
     raceNoticeDismissToast: string;
     raceHomeStripEnter: string;
+    raceHomeMultiTitle: string;
+    raceHomeMultiDecision: string;
+    raceHomeMultiAttention: string;
+    raceHomeExpand: string;
+    raceHomeCollapse: string;
     raceMenuReviewLast: string;
     raceMenuFireNew: string;
     raceMenuTitle: string;
@@ -903,6 +914,8 @@ export interface MobileTranslations {
     racePillWaiting: string;
     racePillFinished: string;
     racePillRunningShort: string;
+    /** 当前阶段无 AI 在跑（等你决策/审核、或故障待处理）—— 计时已停表。 */
+    raceStatsPaused: string;
     racePillStopped: string;
     raceStageConfig: string;
     raceStagePlanning: string;
@@ -928,6 +941,14 @@ export interface MobileTranslations {
     raceRoleBuilder: string;
     raceRoleAuditor: string;
     raceRolePreJudge: string;
+    // 角色徽标短名（见 zh.ts 说明：严禁取全名末字）
+    raceRoleShortRacerA: string;
+    raceRoleShortRacerB: string;
+    raceRoleShortRacerC: string;
+    raceRoleShortJudge: string;
+    raceRoleShortBuilder: string;
+    raceRoleShortAuditor: string;
+    raceRoleShortPreJudge: string;
     // Race fire sheet
     raceFireTitle: string;
     raceFirePromptPlaceholder: string;
@@ -1151,8 +1172,16 @@ export interface MobileTranslations {
   liveRotate: string;
   liveRotateExit: string;
 
+  // 上下文超窗行条（派生状态：占用 > 当前模型窗口；切回大窗口/压缩完成即消失，
   // 绝不落对话流 —— 旧实现写系统公告，换回大模型后历史仍残留误导）。
   // 键名与桌面同名，占位符由 test/i18nParity.test.ts 自动比对。
+  ctxOverflowRail: string;
+  ctxOverflowCompact: string;
+  ctxOverflowCompactHint: string;
+  ctxOverflowDismissHint: string;
+  ctxOverflowDismissToast: string;
+  ctxOverflowCompacting: string;
+  ctxOverflowSwitch: string;
 
   // 文件预览 —— 磁盘文件已被删除（orphan 态；键名与桌面 fpDeleted* 同名，
   // 占位符由 test/i18nParity.test.ts 自动比对）
@@ -1168,6 +1197,10 @@ export interface MobileTranslations {
   deviceOverloadUsedMem: string;
   deviceOverloadTotalMem: string;
   deviceOverloadTip: string;
+  deviceAlertTitle: string;
+  deviceAlertHint: string;
+  deviceAlertThreshold: string;
+  deviceAlertDuration: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

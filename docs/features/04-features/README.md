@@ -1,4 +1,4 @@
-本章 273 个功能模块（编号至 4.289）已按模块拆分为独立文件：
+本章 274 个功能模块（编号至 4.290）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -280,3 +280,4 @@
 | 4.287 顶部渐隐遮罩双端单一真源与「回到底部」胶囊唯一实现（8+4 处内联 gradient 收敛至 @shared/fadeMasks · 桌面三处回底胶囊收敛至 BackToBottom · check-reuse 新增 R5 门禁防回抄 · 契约 202/205） | [04-287-fade-mask-single-source-and-back-to-bottom-unification.md](04-287-fade-mask-single-source-and-back-to-bottom-unification.md) |
 | 4.288 文本截断与行高下伸部（Descender）安全守卫 + 总控台赛马行状态槽位定宽对齐（truncate 与 leading-none 混用削平 g/j/p/q/y 根治 · scripts/ui-guard 新增 U4 静态门禁 · RaceStrip 右侧状态操作槽位定宽 w-[88px] 消除进度条阶梯错位 · 契约 270） | [04-288-descender-clipping-guard-and-race-strip-alignment.md](04-288-descender-clipping-guard-and-race-strip-alignment.md) |
 | 4.289 移动端吸顶提问胶囊定位事务与后台历史续载并发拉扯根治 + 胶囊去闪烁（首屏即点冻结自动续载 · 在途前插提交期弃置 · 不可避免前插同帧零位移补偿 · 真实漂移门控 · jumping 状态防抖 · 契约 279） | [04-289-mobile-scroll-question-pin-jump-concurrency.md](04-289-mobile-scroll-question-pin-jump-concurrency.md) |
+| 4.290 上下文超窗提示「状态化」重构（双端输入框上方行条取代对话流系统公告 · 派生状态 used>size 实时显隐 · 历史残留加载期收敛剥离 · 换大模型与立即压缩两条出路 · 签名分桶关闭记忆与状态解除即清 · 契约 272） | [04-290-context-overflow-stateful-rail-and-legacy-note-strip.md](04-290-context-overflow-stateful-rail-and-legacy-note-strip.md) |

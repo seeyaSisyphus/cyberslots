@@ -49,6 +49,7 @@ import type {
 import { RpcClient, RpcError, type ClientState } from '../rpc/client';
 import { rpcErrorMessage } from '../rpc/errors';
 import { BOOT_MARKS } from '@shared/bootTrace';
+import { isContextOverflow } from '@shared/contextWindowNotice';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
 import { setSink } from '../log/logger';
 import { translate } from '../i18n';
@@ -355,7 +356,18 @@ interface RemoteStore extends PersistedState {
   dismissChanges: (sessionId: string, signature: string) => void;
   /** 会话 → 被手动关闭的影子 git 判拒行条签名（判拒快照）；判拒真变化后自动恢复显示。localStorage 持久。 */
   shadowRefusalDismissed: Record<string, string | undefined>;
+  /** 会话 → 被手动关闭的「上下文超出模型窗口」行条签名（窗口 + 占用桶，见
+   *  @shared/contextWindowNotice）；状态解除（换大窗口模型 / 压缩完成）即清记忆 ——
+   *  下一次超窗是新事件、必须重新提示。 */
+  ctxOverflowDismissed: Record<string, string | undefined>;
+  /** 会话 → 「打开模型选择抽屉」请求 nonce（超窗行条「换大模型」快捷入口驱动
+   *  ModelEffortPicker 展开；消费即停在当前值，重复点击 +1 重开）。 */
+  modelPickerRequests: Record<string, number | undefined>;
   dismissShadowRefusal: (sessionId: string, signature: string) => void;
+  /** 手动关闭「上下文超出模型窗口」行条（记录 窗口+占用桶 签名；状态解除后记忆即清）。 */
+  dismissContextOverflow: (sessionId: string, signature: string) => void;
+  /** 请求展开该会话的模型选择抽屉（超窗行条「换大模型」快捷入口）。 */
+  requestModelPicker: (sessionId: string) => void;
   /** 首页赛马提示条 → 被手动左滑隐藏的提示签名（关闭那一刻的赛马快照）；
    *  赛马换代 / 流转 / 有新进展后自动恢复显示。localStorage 持久。 */
   raceNoticeDismissed: Record<string, string | undefined>;
@@ -403,6 +415,8 @@ const PLAN_DISMISS_KEY = 'cs.planDismissed';
 const CHANGES_DISMISS_KEY = 'cs.changesDismissed';
 /** 手动关闭影子 git 判拒行条的 localStorage 键（同构于桌面端 cs.shadowRefusalDismissed）。 */
 const SHADOW_DISMISS_KEY = 'cs.shadowRefusalDismissed';
+/** 手动关闭「上下文超出模型窗口」行条的 localStorage 键（同构于桌面端 cs.contextOverflowDismissed）。 */
+const CTX_OVERFLOW_DISMISS_KEY = 'cs.contextOverflowDismissed';
 /** 手动关闭首页赛马提示条的 localStorage 键（按赛马 id 键控，重启保留）。 */
 const RACE_NOTICE_DISMISS_KEY = 'cs.raceNoticeDismissed';
 
@@ -447,6 +461,28 @@ export const client = new RpcClient();
 let subagentApplySnapshotSeq = 0;
 let subagentApplySnapshotPinned: Set<string> | null = null;
 
+/**
+ * 超窗状态解除即清关闭记忆（与桌面 chatStore.clearOverflowDismissIfResolved 同口径）：
+ * 换回大窗口模型 / 压缩完成之后，用户此前对这条提示的「已读」不再有意义 ——
+ * 之后再次超窗是新事件、必须重新提示。每次 runtime 快照写入后调用。
+ *
+ * **只在窗口已知（size>0）且已不再超窗时才清**：size=0 是「窗口未知」而非
+ * 「状态解除」（见桌面同函数的同款守卫）。
+ */
+function clearCtxOverflowDismissIfResolved(
+  set: (partial: Partial<RemoteStore>) => void,
+  get: () => RemoteStore,
+  sessionId: string,
+  usage: { used: number; size: number } | undefined,
+): void {
+  if (!usage || !(usage.size > 0)) return;
+  if (isContextOverflow(usage.used, usage.size)) return;
+  if (get().ctxOverflowDismissed[sessionId] === undefined) return;
+  const next = { ...get().ctxOverflowDismissed, [sessionId]: undefined };
+  persistDismissedMap(CTX_OVERFLOW_DISMISS_KEY, next);
+  set({ ctxOverflowDismissed: next });
+}
+
 export const useRemoteStore = create<RemoteStore>()(
   persist(
     (set, get) => ({
@@ -482,11 +518,22 @@ export const useRemoteStore = create<RemoteStore>()(
         persistDismissedMap(CHANGES_DISMISS_KEY, next);
         set({ changesDismissed: next });
       },
+      ctxOverflowDismissed: readDismissedMap(CTX_OVERFLOW_DISMISS_KEY),
+      modelPickerRequests: {},
       shadowRefusalDismissed: readDismissedMap(SHADOW_DISMISS_KEY),
       dismissShadowRefusal: (sessionId, signature) => {
         const next = { ...get().shadowRefusalDismissed, [sessionId]: signature };
         persistDismissedMap(SHADOW_DISMISS_KEY, next);
         set({ shadowRefusalDismissed: next });
+      },
+      dismissContextOverflow: (sessionId, signature) => {
+        const next = { ...get().ctxOverflowDismissed, [sessionId]: signature };
+        persistDismissedMap(CTX_OVERFLOW_DISMISS_KEY, next);
+        set({ ctxOverflowDismissed: next });
+      },
+
+      requestModelPicker: (sessionId) => {
+        set({ modelPickerRequests: { ...get().modelPickerRequests, [sessionId]: (get().modelPickerRequests[sessionId] ?? 0) + 1 } });
       },
       raceNoticeDismissed: readDismissedMap(RACE_NOTICE_DISMISS_KEY),
       dismissRaceNotice: (raceId, signature) => {
@@ -1207,6 +1254,7 @@ export const useRemoteStore = create<RemoteStore>()(
       /** 显式写入某会话的 runtime 视图（getRuntime 拉取结果；事件推送同此入口）。 */
       setRuntime: (sessionId, view) => {
         set({ runtimeBySession: { ...get().runtimeBySession, [sessionId]: view } });
+        clearCtxOverflowDismissIfResolved(set, get, sessionId, view.usage);
       },
 
       handleEvent: (method, paramsRaw) => {
@@ -1303,11 +1351,10 @@ export const useRemoteStore = create<RemoteStore>()(
             break;
           }
           case 'session.runtime': {
-            const runtimeBySession = {
-              ...get().runtimeBySession,
-              [String(p.sessionId)]: p.runtime as SessionRuntimeView,
-            };
-            set({ runtimeBySession });
+            const sid = String(p.sessionId);
+            const view = p.runtime as SessionRuntimeView;
+            set({ runtimeBySession: { ...get().runtimeBySession, [sid]: view } });
+            clearCtxOverflowDismissIfResolved(set, get, sid, view.usage);
             break;
           }
           case 'approval.new': {
