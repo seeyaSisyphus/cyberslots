@@ -9,7 +9,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { rename as renameAsync, mkdir as mkdirAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
-import { basename, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
@@ -87,6 +87,7 @@ import {
   workspaceDisplayName,
   workspacePathKey,
 } from '../workspace/workspacePaths';
+import { resolveWorkspaceName } from '@shared/workspaceName';
 import { assertAutomatedPromptAllowed, automatedPromptBlockingStatus, type PromptOrigin } from './automatedPromptGuard';
 import { collectImagePaths, degradeOnDeadline, throwIfAborted, transcribeForModel, transcribeHistoryImages, type DescribeImageOptions, type HistoryImageOutcome, type VisionTranscribeResult } from './visionBridge';
 import { inlineImageMime } from './attachments';
@@ -94,10 +95,12 @@ import { documentExtension, enrichTextWithDocuments } from './documents';
 import { resolveNativeDocumentExtensions } from './documentPolicy';
 import { documentFailureCache } from './documentFailureCache';
 import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
+import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverflowError';
 import { resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
+import { advanceGoalClock } from '@shared/goalDuration';
 import { BG_NOTICE_MAX_NAMES, bgNoticeRender, bgNoticeSeparator, type BgDoneNotice } from '@shared/bgNotice';
 import { formatEngineSwitchTitle, formatEngineSwitchDetail, type EngineSwitchDividerMode } from '@shared/engineSwitch';
 import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistory, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
@@ -625,6 +628,11 @@ export class SessionManager {
   /** 最近一次 usage.update 的 {used,size} 快照 —— 切模型即时同步窗口
    *  （syncContextWindowForModel）的数据源；会话删除时清理。 */
   private readonly lastUsageSnapshot = new Map<string, { used: number; size: number }>();
+  /** usageSnapshotFor 的种子记忆化（键 = messageStampForRemote，见该方法注释）：
+   *  没有它，手机端每次 session.digests 都会把全部可见会话的历史整份重读。
+   *  **只存消息派生量 used**（`undefined` = 无 turn_end）：窗口 size 每次现算，
+   *  因为它会被不改消息的路径独立改写（见 usageSnapshotFor 注释）。 */
+  private readonly usageSeedCache = new Map<string, { stamp: string; used: number | undefined }>();
   /** 本回合带着种子发出、且**尚未判定**是否该保留它（见 promptInner 的种子存活标记）。
    *  由 onEngineEvent 的 turn.ended(error) 分支置位 → 清种子那一步据此跳过。 */
   private readonly seedPreserve = new Set<string>();
@@ -3217,10 +3225,12 @@ export class SessionManager {
    * 注意本档在 fork 时**没跑历史图片转写**（与文件级原生档一致：转写只在文本档有
    * 意义），故回落种子不含图片描述文字，与「resume 静默降级补种」同款。
    *
-   * **已登记的协议级 codec**：opencode（`opencodeCodec`，格式面由
-   * `.dev/probe-opencode-synth.mjs` 探针实证）→ 这条路径在真机上可达。流程本身由
-   * `SessionManager.nativeInject.test.ts`（假协议级 codec，锁骨架）与
-   * `OpencodeNativeInject.test.ts`（真 codec + 假传输层）两个套件锁住。
+   * **当前无在册的协议级 codec**（2026-09-30）：唯一实现曾是 opencode，v2 删除了
+   * 它依赖的 `POST /sync/replay`（实测 405）→ `opencodeCodec` 已移除、注册表摘掉
+   * opencode，故本路径在真机上暂无可达引擎。骨架本身仍由
+   * `SessionManager.nativeInject.test.ts`（假协议级 codec）锁住 —— 保留它是为了
+   * 「文件级 codec 之外还有一条延迟注入路线」这条能力不被无声删掉，将来若有引擎
+   * 提供结构化导入面（如 v2 的 `POST /api/experimental/session/import`）可直接接上。
    */
   private async injectPendingNativeHandover(s: LiveSession, adapter: EngineAdapter): Promise<void> {
     const engine = s.meta.nativeHandoverPending;
@@ -5027,7 +5037,7 @@ export class SessionManager {
     }
     const workspace: WorkspaceInfo = {
       id: randomUUID(),
-      name: req.name?.trim() || workspaceDisplayName(roots),
+      name: resolveWorkspaceName(req.name, roots),
       folders: roots,
       createdAt: Date.now(),
     };
@@ -5217,7 +5227,8 @@ export class SessionManager {
     });
 
     // 只给本会话注入一次性目录公告（实体编辑不再有广播通道）。
-    const label = workspaceName ?? members.map((m) => basename(m) || m).join(' + ');
+    // label 走共享真源（与实体落库、手机端预览同一答案）——严禁在此内联再抄 basename 版。
+    const label = workspaceName ?? workspaceDisplayName(members);
     const removedText = removed.length
       ? L(`已从本会话移除：${removed.join('\n')}`, `Removed from this conversation:\n${removed.join('\n')}`)
       : '';
@@ -5366,6 +5377,7 @@ export class SessionManager {
     this.turnPlanDoc.delete(sessionId);
     this.turnFresh.delete(sessionId);
     this.lastUsageSnapshot.delete(sessionId);
+    this.usageSeedCache.delete(sessionId); // 种子记忆化：随会话一并清（防残留旧种子）
     this.liveSnippets.delete(sessionId);
     this.turnOpen.delete(sessionId);
     this.turnOutputDuration.delete(sessionId);
@@ -5810,13 +5822,66 @@ export class SessionManager {
 
   /** 远端 buildRuntimeView 的 usage 回落（与 bg / shadowRefusal 同构）：事件缓存
    *  缺失（引擎自手机连上以来未启动过）时从消息库种子推导，保证手机端冷连接
-   *  即见上下文占用。在册快照（size>0）优先 —— 它是本进程内的更新读数。 */
+   *  即见上下文占用。在册快照（size>0）优先 —— 它是本进程内的更新读数。
+   *
+   *  **种子必须按 stamp 记忆化**：`usageSeedFromMessages` 只是尾扫（很便宜），
+   *  贵的是它前面的 `getMessages` —— 那会触发 messageStore 的懒加载
+   *  （readFileSync + JSON.parse 整份历史进堆）。而 `buildRuntimeView` 是
+   *  **每个可见会话**都调一次的路径，且它在 `sessionDigests` 的 digestCache
+   *  判断**之前**执行（缓存保护不到它）→ 手机端每次 digests 都把全部可见会话的
+   *  历史重读一遍：实测 137 个会话 / 458MB → 单次 2.7 秒（read 1649ms + parse
+   *  1080ms）、主线程纯同步冻结（533 个 digests 窗口内其他日志行数 = 0，最长
+   *  冻结 15.8s）、今天累计 1550 秒；而 messageStore 的驻留预算是 16 个 / 160MB，
+   *  加载完立刻被淘汰 → **下次再从磁盘整份重读**，驻留收益为零（实测首调
+   *  2916ms vs 后续 2738ms，毫无加速）。
+   *
+   *  记忆化键取 `messageStampForRemote`（已驻留用内存 rev、未驻留用磁盘
+   *  `mtime:size`，本来就便宜）：会话内容一变 stamp 就变，缓存自然失效 ——
+   *  与 `usageRowCache` / `digestCache` 同一套新鲜度口径。
+   *
+   *  **两条形态边界（改前请读）**：
+   *  - 驻留↔未驻留切换时 stamp 会换形态（`r5` ↔ `1712345:6789`），缓存**误失效**
+   *    一次 → 该会话重付一次加载。这是**性能回退，不是正确性问题**（字符串不等
+   *    就不会复用），可接受。
+   *  - 未驻留分支用 `mtime:size`：写盘走 `writeFileAtomic`（tmp + rename），
+   *    内容变必然更新 mtime，故不会「内容变了 stamp 不变」→ 不会读到旧种子。
+   *
+   *  **为什么不改用 `messageStore.diskStamp()`（恒为磁盘 `m<mtime>:<size>`）当键**：
+   *  那样确实能免掉驻留翻转带来的重复加载（`diskStamp` 的注释正是为这种抖动写的），
+   *  但它对**驻留中**的会话不安全 —— 快照只在淘汰/压缩时才重写，驻留期的追加只进
+   *  journal，故磁盘戳**不随内容变化**；而 `used` 取自最后一条 `turn_end.contextUsed`，
+   *  驻留期新落一条 turn_end 后磁盘戳可能纹丝不动 → 缓存会返回**过期用量**。
+   *  「快照永远最新」是**未驻留态**的不变量（淘汰必先快照），不是全局不变量。
+   *  想拿这份收益，正确做法是按 `usageRowCache` 的双形键（冷态条目存磁盘戳、
+   *  驻留态条目存 r 形戳，各自判新鲜），而不是把键统一成磁盘戳。 */
   usageSnapshotFor(sessionId: string): { used: number; size: number } | undefined {
     const live = this.lastUsageSnapshot.get(sessionId);
     if (live && live.size > 0) return live;
-    const meta = this.sessions.get(sessionId)?.meta;
+    const s = this.sessions.get(sessionId);
+    const meta = s?.meta;
     if (!meta) return undefined;
-    return usageSeedFromMessages(this.getMessages(sessionId), meta.contextWindow) ?? undefined;
+    const stamp = this.messageStampForRemote(sessionId) ?? `${meta.updatedAt}`;
+    const hit = this.usageSeedCache.get(sessionId);
+    let used: number | undefined;
+    if (hit && hit.stamp === stamp) {
+      used = hit.used;
+    } else {
+      used = usageSeedFromMessages(this.getMessages(sessionId), meta.contextWindow)?.used;
+      this.usageSeedCache.set(sessionId, { stamp, used });
+      // 上限兜底（会话很多时按插入序淘汰最旧）：与 digestCache 同量级即可。
+      if (this.usageSeedCache.size > 256) {
+        const oldest = this.usageSeedCache.keys().next().value;
+        if (oldest) this.usageSeedCache.delete(oldest);
+      }
+    }
+    // **size 每次现算，不进缓存**：它取自 `meta.contextWindow`，而窗口会被
+    // `replaySeedBudgetFor`（直接写 meta.contextWindow）/ `syncContextWindowForModel`
+    // / `usage.update` 独立改写 —— 这些路径都**不动消息**，故消息戳变不了。
+    // 把 size 并进缓存会让「窗口已换、消息未变」的会话把旧窗口（常见是 0）冻结住，
+    // 消费端（rpcHandler 把 size<=0 折成 undefined）表现为上下文环亮不起来。
+    // 只缓存 used 还顺带省掉一次加载：窗口变化时无需重读消息。
+    if (used === undefined) return undefined;
+    return { used, size: meta.contextWindow && meta.contextWindow > 0 ? meta.contextWindow : 0 };
   }
 
   /** 切模型后把上下文窗口即时同步到双端：目录/习得值已知且与当前缓存不同
@@ -8248,7 +8313,14 @@ export class SessionManager {
         if (event.goal?.status === 'complete' && wasActive) {
           this.notifyGoalComplete(s.meta, event.goal.objective);
           // 消息流公告（权威迁移后主进程承载：渲染层乐观插入已撤，此处统一落账+回声）。
-          this.announceGoalDone(sessionId, event.goal.objective, event.goal.timeUsedSeconds);
+          // 耗时口径：优先用引擎给的 `timeUsedSeconds`（codex/kimi/claude 真值）；
+          // dsh 该字段恒 0，但它给了绝对时刻，用共享的暂停感知算法就地算 —— 否则
+          // 公告永远是「用时 0 秒」（与 GoalBar 显示不一致）。
+          const elapsed =
+            event.goal.timeUsedSeconds > 0
+              ? event.goal.timeUsedSeconds
+              : (advanceGoalClock(undefined, event.goal, Date.now()).seconds ?? event.goal.timeUsedSeconds);
+          this.announceGoalDone(sessionId, event.goal.objective, elapsed);
         }
       } else if (event.type === 'steer.confirmed') {
         // 引擎确认已真正消费该 steer：此刻补发 user.echo（turnId 已映射为
@@ -8307,6 +8379,32 @@ export class SessionManager {
         return;
       }
       if (event.type === 'error') {
+        // 上游拒收「请求超出窗口」时，文案里的 token 数是**这份路由下唯一可信的
+        // 上下文真值**——引擎自报 usage 可能是另一条路由的读数（2026-09-30 实测
+        // 同会话两条路由差 1.86×：环上 602.4k/60%，协议直连路由判 1,121,198 → 400）。
+        // 回灌占用环：`used > size` 是双端超窗行条与输入框「上下文已满」闸门的
+        // 唯一判据（`@shared/contextWindowNotice`），故两端无需任何新增 UI。
+        // 所有引擎的错误都从这里过，故只在这一处收口（跨引擎同口径）。
+        const overflow = parseContextOverflowError(event.message);
+        if (overflow?.used !== undefined) {
+          log.warn('session', 'provider rejected request over context window — true size fed back to usage ring', {
+            sessionId,
+            engine: s.meta.engine,
+            used: overflow.used,
+            max: overflow.max,
+            requested: overflow.requested,
+          });
+          // size 交 0：窗口真值由本层补齐（`usage.update` 分支：已知快照 → 同帧补齐；
+          // 未知 → 异步解析后再下发），绝不拿上游文案里的 max 去改本会话窗口
+          // —— 那是「这家上游怎么算」，与引擎/目录给的窗口不是一回事。
+          // 边界（审核记录）：窗口**解析不出来**时这条读数到不了任何端（size=0 的帧
+          // 不下发）—— 面窄（目录完全未知的自定义模型），代价是那一档仍显示旧读数。
+          //
+          // **刻意不打 origin**：这一帧是真实发生的拒收（不是切模型的窗口桥接帧），
+          // 应参与渲染层的满窗处置（先按规则表试降切、再自动压缩），故与其它
+          // 引擎上传的 usage 同待遇。
+          this.onEngineEvent(sessionId, { type: 'usage.update', used: overflow.used, size: 0 });
+        }
         this.turnError.set(sessionId, {
           turnId: event.turnId ?? 0,
           source: event.source,
@@ -8314,7 +8412,9 @@ export class SessionManager {
           quotaExhausted: event.quotaExhausted,
           // 语言无关的分类输入原样带下去（message 是本地化后的，正则表却只有
           // 一套文本 → 不带上就会中英文判定相反，见 turnRetry 的注释）。
-          code: event.code,
+          // 超窗已由上面的解析坐实 → 盖语言无关的码，中英文界面判定一致且绝不重试
+          // （重试等于把同一份超大请求原样再发一遍，白烧一份上行）。
+          code: overflow ? CONTEXT_OVERFLOW_CODE : event.code,
           transient: event.transient,
         });
         // 引擎/供应商侧错误全量留痕（UI 通知可能关闭或被错过）。

@@ -202,6 +202,39 @@ describe('SessionManager × messageStore 接线', () => {
     expect(batches.flat().some((e) => e.event.type === 'session.noteAppended')).toBe(true);
   });
 
+  it('★ dsh 完成公告用时取真实值（timeUsedSeconds 恒 0 → 用绝对时刻就地算）', async () => {
+    // 用户实测「goal 完成后显示的小字用时 0 秒」：dsh 的 timeUsedSeconds 恒 0，
+    // 公告若直取该字段就永远显示 0。dsh 给了 createdAt/updatedAt，用共享的
+    // 暂停感知算法就地算，与 GoalBar 显示一致。
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh');
+    attachTarget(sm);
+    const created = Date.now() - 125_000; // goal 创建于 2 分 5 秒前
+    fire(sm, 's1', { type: 'goal.update', goal: { objective: '目标D', status: 'active', tokensUsed: 0, timeUsedSeconds: 0, createdAtMs: created, updatedAtMs: created } });
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'idle';
+    // complete 的 mutation 把 updatedAt 顶到**完成时刻**（真实数据形态）
+    fire(sm, 's1', {
+      type: 'goal.update',
+      goal: { objective: '目标D', status: 'complete', tokensUsed: 0, timeUsedSeconds: 0, createdAtMs: created, updatedAtMs: Date.now() },
+    });
+    const note = sm.getMessages('s1').find((m) => m.kind === 'system' && m.text.includes('目标D'));
+    expect(note).toBeTruthy();
+    // 约 2 分 5 秒（允许执行抖动）——**关键是不为 0 秒**
+    expect((note as { text: string }).text).not.toContain('用时 0 秒');
+    expect((note as { text: string }).text).toMatch(/用时 2 分 5 秒|用时 2 分 6 秒/);
+  });
+
+  it('引擎自报 timeUsedSeconds 优先（codex/kimi/claude 真值不被算法覆盖）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'claude');
+    attachTarget(sm);
+    fire(sm, 's1', { type: 'goal.update', goal: { objective: '目标C', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 } });
+    (sm as unknown as { sessions: Map<string, { meta: SessionMeta }> }).sessions.get('s1')!.meta.status = 'idle';
+    fire(sm, 's1', { type: 'goal.update', goal: { objective: '目标C', status: 'complete', tokensUsed: 0, timeUsedSeconds: 90 } });
+    const note = sm.getMessages('s1').find((m) => m.kind === 'system' && m.text.includes('目标C'));
+    expect((note as { text: string }).text).toContain('1 分 30 秒');
+  });
+
   it('后台任务完成公告：合并窗收拢 + notice 结构化载荷', async () => {
     vi.useFakeTimers();
     try {
