@@ -1449,6 +1449,12 @@ export interface GoalInfo {
    *  组件内会在重挂载（手机重进会话 / 桌面切回 / 重载）时归零 → 耗时"重新从 0 计"。
    *  有绝对锚点即可算 `now - createdAtMs`，跨重载稳定。 */
   createdAtMs?: number;
+  /** 最近一次 goal **mutation** 时刻（ms epoch：create/edit/pause/resume/complete/block）。
+   *  **仅 dsh 提供**。与 createdAtMs 配合做**暂停感知**计时：暂停期不产生 mutation，
+   *  故 `updatedAtMs − createdAtMs` 天然排除暂停时长（活跃时再加 `now − updatedAtMs`）。
+   *  只用 createdAt 会把暂停期间也算进去（暂停 1 小时 → 计时虚增 1 小时）。
+   *  口径与算法见 `@shared/goalDuration`。 */
+  updatedAtMs?: number;
 }
 
 export type GoalControlAction = 'pause' | 'resume' | 'clear';

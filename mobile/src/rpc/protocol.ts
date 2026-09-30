@@ -782,6 +782,9 @@ export interface RemoteGoalView {
   /** goal 绝对创建时刻（ms epoch）：仅 dsh 提供；重进会话后据此锚定耗时，
    *  避免计时从 0 重计（见 shared/types.ts GoalInfo.createdAtMs）。 */
   createdAtMs?: number;
+  /** 最近一次 goal mutation 时刻（ms epoch）：仅 dsh 提供；与 createdAtMs 配合做
+   *  暂停感知计时（暂停期不计入）。算法见 `@shared/goalDuration`。 */
+  updatedAtMs?: number;
 }
 
 /** 影子 git 判拒（桌面 ShadowRefusal 同构精简拷贝）：工作区级能力状态 ——

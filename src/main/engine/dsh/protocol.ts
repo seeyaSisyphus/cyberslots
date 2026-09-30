@@ -283,7 +283,7 @@ export type DshNormalizedEvent =
   | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number }
   /** goal 全量快照（`goal/change` 会话事件）；goal=null 表示已清除。
    *  `roundsStarted`/`maxGoalRounds` 仅在此事件里出现（见 normalizeGoalChange）。 */
-  | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number } | null }
+  | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null }
   /** `subagent/catalog`：父会话里一条**子代理创建事实**（子会话 id + 模式 + 派发描述）。
    *  载荷**不带 callId** —— 与发起它的 `tool/call` 的关联由适配器按
    *  「label === 派发 description」或结果文本 `started subagent <id>` 回填
@@ -571,9 +571,12 @@ function normalizeGoalChange(sessionId: string, data: Record<string, unknown>): 
   // maxGoalRounds 在 goal 快照里恒为正整数（zod 校验），roundsStarted 恒非负。
   const roundsStarted = numOr(data.roundsStarted);
   const maxGoalRounds = numOr(g.maxGoalRounds);
-  // createdAt 是 goal 的**绝对创建时刻**（ms epoch）—— 唯一能跨重载锚定计时的字段：
-  // 手机端重进会话 / 桌面切回来时以它为基准算耗时，而不是从 0 起表。
+  // createdAt / updatedAt 是 goal 的**绝对时刻**（ms epoch）。createdAt 是创建时刻，
+  // updatedAt 是**最近一次 mutation**（create/edit/pause/resume/complete/block）的墙钟
+  // —— 后者是**暂停感知计时**的关键：暂停期不产生 mutation，故 resume 的 mutation 一落，
+  // 「updatedAt − createdAt」即不含暂停时长（见 @shared/goalDuration）。
   const createdAtMs = numOr(data.createdAt);
+  const updatedAtMs = numOr(data.updatedAt);
   return {
     kind: 'goalChange',
     sessionId,
@@ -586,6 +589,7 @@ function normalizeGoalChange(sessionId: string, data: Record<string, unknown>): 
       ...(roundsStarted === undefined ? {} : { roundsStarted }),
       ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }),
       ...(createdAtMs === undefined ? {} : { createdAtMs }),
+      ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
     },
   };
 }

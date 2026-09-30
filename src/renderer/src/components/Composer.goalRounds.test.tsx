@@ -15,7 +15,11 @@ import type { GoalInfo } from '@shared/types';
 import { GoalBar } from './Composer';
 import { useChatStore } from '../store/chatStore';
 
-const SID = 's-goal-bar';
+// 每个用例用**唯一 sessionId**：GoalBar 的计时台账是模块级的，跨用例复用同一
+// sessionId 会让上一个用例的 shown（单调 max）串到下一个，造成「预期 1:05 实得 3:05」
+// 这类与业务无关的假失败。
+let SID = '';
+let sidSeq = 0;
 
 /** 挂载过的 root 统一持有：afterEach 必须 unmount。
  *  Tip 走 createPortal 挂到 document.body；若只清 innerHTML 而不卸载，React 删 portal
@@ -65,6 +69,7 @@ async function hoverIcon(container: HTMLElement): Promise<string> {
 
 describe('GoalBar · 轮次显示', () => {
   beforeEach(() => {
+    SID = `s-goal-bar-${++sidSeq}`;
     useChatStore.setState({ settings: { language: 'zh' } as never, goals: {}, sessions: [], ui: {} });
   });
 

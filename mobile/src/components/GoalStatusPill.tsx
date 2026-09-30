@@ -8,6 +8,7 @@
  */
 import { useEffect, useState } from 'react';
 import { Check, Pause, Pencil, Play, Target, Trash2 } from 'lucide-react';
+import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { useT } from '../i18n';
 import type { MobileMsgKey } from '../i18n/types';
 import { client, useRemoteStore } from '../store/remoteStore';
@@ -17,7 +18,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 
 /** 计时锚点台账（模块级，按 sessionId）：换目标/快照值变化 → 重置外推基线；
  *  shown 单调不回跳；goal 清掉（complete/clear）后回收条目。 */
-const clockLedger = new Map<string, { objective: string; src: number; at: number; shown: number; created?: number }>();
+const clockLedger = new Map<string, { objective: string; src: number; at: number; shown: number; clock?: GoalClock }>();
 
 function fmtElapsedSec(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -77,27 +78,27 @@ export default function GoalStatusPill({
 
   if (!goal) return null;
 
-  let clock = clockLedger.get(sessionId);
-  // 新 goal 判定含**绝对创建时刻**（同 objective 被删后重建是另一个 goal，
-  // 若只比 objective 会沿用旧台账、被单调 max 顶成旧值盖掉新锚点）。
-  if (!clock || clock.objective !== goal.objective || clock.created !== goal.createdAtMs) {
-    clock = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0, created: goal.createdAtMs };
-  } else if (clock.src !== goal.timeUsedSeconds) {
-    clock = { ...clock, src: goal.timeUsedSeconds, at: Date.now() };
+  let entry = clockLedger.get(sessionId);
+  if (!entry || entry.objective !== goal.objective) {
+    entry = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0, clock: undefined };
+  } else if (entry.src !== goal.timeUsedSeconds) {
+    entry = { ...entry, src: goal.timeUsedSeconds, at: Date.now() };
   }
-  // dsh 有**绝对创建时刻**（createdAtMs）：手机端重进会话时组件重挂载、台账条目
-  // 已被回收，若只靠墙钟外推会从 0 重计时（用户实测「重新进来就又从 0 显示时间」）。
-  // 有绝对锚点即直接算 now − 创建时刻，跨重载稳定。
-  const anchored =
-    goal.createdAtMs === undefined ? undefined : Math.max(0, Math.floor((Date.now() - goal.createdAtMs) / 1000));
-  const extrapolated =
-    anchored !== undefined
-      ? anchored
-      : active
-        ? clock.src + Math.floor((Date.now() - clock.at) / 1000)
-        : goal.timeUsedSeconds;
-  clock.shown = Math.max(clock.shown, extrapolated);
-  clockLedger.set(sessionId, clock);
+  // dsh 走**绝对时刻 + 暂停感知**：手机端重进会话时组件重挂载，若只靠墙钟外推会从 0
+  // 重计时（用户实测「重新进来就又从 0 显示时间」）；且「暂停→继续」不得把暂停时长
+  // 算进读数（见 @shared/goalDuration）。其余引擎无这些字段，维持原外推。
+  const adv = advanceGoalClock(entry.clock, goal);
+  if (adv.seconds !== null) {
+    // 绝对锚点轨：advanceGoalClock 自带换 goal 重置与单调保护，直接采信。
+    entry.clock = adv.clock ?? undefined;
+    entry.shown = adv.seconds;
+  } else {
+    const extrapolated = active
+      ? entry.src + Math.floor((Date.now() - entry.at) / 1000)
+      : goal.timeUsedSeconds;
+    entry.shown = Math.max(entry.shown, extrapolated);
+  }
+  clockLedger.set(sessionId, entry);
 
   // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项（桌面同口径）。
   const busy = session?.status === 'running' || session?.status === 'awaiting' || dispatching;
@@ -190,7 +191,7 @@ export default function GoalStatusPill({
           </span>
         )}
         <span className="shrink-0 font-mono text-[10px] tabular-nums" style={{ color: 'var(--ink-faint)' }}>
-          {fmtElapsedSec(clock.shown)}
+          {fmtElapsedSec(entry.shown)}
         </span>
         {!claudeBlockedTerminal &&
           (goal.status === 'paused'
