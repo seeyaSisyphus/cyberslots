@@ -132,18 +132,11 @@ export default function RaceTuneSheet({
   const patch = (role: TuneRole, p: Partial<RoleDraft>): void =>
     setDrafts((prev) => (prev[role] ? { ...prev, [role]: { ...prev[role]!, ...p } } : prev));
 
-  const engineOptionsFor = (role: TuneRole): SelectOption[] =>
+  const engineOptionsFor = (_role: TuneRole): SelectOption[] =>
     (Array.isArray(engines) ? engines : []).map((e) => ({
       value: e.id,
-      // 本抽屉全是只读角色（选手/裁判），dsh 仅执行者可选一律禁选；
-      // 未安装引擎禁选（调整过去 spawn 必败）。
-      label:
-        e.id === 'dsh'
-          ? `${e.label}${t('raceDshBuilderOnly')}`
-          : !e.available
-            ? `${e.label}${t('raceNotInstalled')}`
-            : e.label,
-      disabled: e.id === 'dsh' || !e.available,
+      label: !e.available ? `${e.label}${t('raceNotInstalled')}` : e.label,
+      disabled: !e.available,
     }));
 
   const modelOptionsFor = (role: TuneRole): SelectOption[] => {
@@ -314,7 +307,7 @@ export default function RaceTuneSheet({
                               {t('model')}
                             </span>
                             <span
-                              className="mt-1 block truncate font-mono text-[11px] leading-none"
+                              className="mt-1 block truncate font-mono text-[11px] leading-[1.25]"
                               style={{ color: curModel ? 'var(--ink-soft)' : 'var(--ink-faint)' }}
                             >
                               {curModel || t('raceFireModelEmpty')}
@@ -335,7 +328,7 @@ export default function RaceTuneSheet({
                             <span className="block text-[9.5px] leading-none" style={{ color: 'var(--ink-faint)' }}>
                               {t('thinking')}
                             </span>
-                            <span className="mt-1 block truncate text-[11px] leading-none" style={{ color: 'var(--ink-soft)' }}>
+                            <span className="mt-1 block truncate text-[11px] leading-[1.25]" style={{ color: 'var(--ink-soft)' }}>
                               {hasEffort ? d.effort || t('raceFireEffortDefault') : '—'}
                             </span>
                           </span>

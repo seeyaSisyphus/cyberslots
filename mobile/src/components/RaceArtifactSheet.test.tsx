@@ -131,6 +131,30 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
     expect(container.textContent).toContain('Claude Sonnet');
   });
 
+  it('模型标签芯片 truncate 必须保持安全行高 leading-[1.2]，严禁使用 leading-none 削平 g/j/p/q/y 下伸部', async () => {
+    await act(async () => {
+      root.render(
+        <RaceArtifactSheet
+          raceId="race-1"
+          kind="audit"
+          title="审计报告"
+          roleConfig={{ engine: 'trae', modelId: 'glm-5.3' }}
+          onClose={vi.fn()}
+        />,
+      );
+    });
+
+    const labelSpan = container.querySelector('span.truncate');
+    expect(labelSpan).not.toBeNull();
+    expect(labelSpan?.textContent).toBe('glm-5.3');
+    // 必须有安全行高，绝不能有 leading-none
+    expect(labelSpan?.className).toContain('leading-[1.2]');
+    expect(labelSpan?.className).not.toContain('leading-none');
+
+    const outerChip = labelSpan?.parentElement;
+    expect(outerChip?.className).not.toContain('leading-none');
+  });
+
   it('从 kind=null 打开 kind=audit 时，异步拉取正文并正确呈现，而不是显示暂无内容', async () => {
     const loadMock = vi.fn().mockImplementation(async (raceId, kind) => {
       useRemoteStore.setState({

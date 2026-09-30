@@ -1,4 +1,4 @@
-本章 271 个功能模块（编号至 4.287）已按模块拆分为独立文件：
+本章 272 个功能模块（编号至 4.288）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -278,3 +278,4 @@
 | 4.285 电脑硬件性能监控与双端高负载告警（`node:os` 零依赖采样 CPU/内存 · 超 90% 持续 15 秒触发 · 回差 85%+4s 解除 · 观测断层守卫防休眠时长误报 · 桌面标题栏胶囊 hover 详情 / 手机端延迟左侧胶囊点击抽屉 · 萌宠联动 · 契约 274） | [04-285-device-performance-monitor-and-overload-alert.md](04-285-device-performance-monitor-and-overload-alert.md) |
 | 4.286 模型正文 Markdown 渲染唯一壳与围栏内容检验归一（正文误渲染代码块根治 · 判定层从语法配平翻转为结果校验 · check-reuse R4 AST 门禁 · MdCodeBlock prose 降级 · 全语料不变量回归 · 契约 277） | [04-286-markdown-fence-prose-block-normalization-and-render-shell.md](04-286-markdown-fence-prose-block-normalization-and-render-shell.md) |
 | 4.287 顶部渐隐遮罩双端单一真源与「回到底部」胶囊唯一实现（8+4 处内联 gradient 收敛至 @shared/fadeMasks · 桌面三处回底胶囊收敛至 BackToBottom · check-reuse 新增 R5 门禁防回抄 · 契约 202/205） | [04-287-fade-mask-single-source-and-back-to-bottom-unification.md](04-287-fade-mask-single-source-and-back-to-bottom-unification.md) |
+| 4.288 文本截断与行高下伸部（Descender）安全守卫 + 总控台赛马行状态槽位定宽对齐（truncate 与 leading-none 混用削平 g/j/p/q/y 根治 · scripts/ui-guard 新增 U4 静态门禁 · RaceStrip 右侧状态操作槽位定宽 w-[88px] 消除进度条阶梯错位 · 契约 270） | [04-288-descender-clipping-guard-and-race-strip-alignment.md](04-288-descender-clipping-guard-and-race-strip-alignment.md) |

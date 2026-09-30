@@ -220,6 +220,86 @@ function loadU2Sources() {
   return out;
 }
 
+/**
+ * 规则 U4：禁止 `truncate` 与 `leading-none` 混用（渲染层 + 手机端，硬零容忍）。
+ *
+ * 为什么是硬零容忍：
+ *   `leading-none`（line-height: 1）将行盒高度压缩至等于 font-size；
+ *   而西文字符的下伸部（descender：g, j, p, q, y 等）天然探出基线以下；
+ *   `truncate`（overflow: hidden）会建立紧贴行盒底边的裁剪矩形（clip rect），
+ *   导致所有带下伸部的字母尾巴被整齐切断（如 glm-5.3 的 g、deepseek 的 p）。
+ *   中文无 descender，自测容易漏看，到真实英文/模型名必暴雷。
+ *
+ * 替代品：
+ *   去掉 leading-none，改用 leading-[1.2] / leading-tight / 自然行高；
+ *   垂直居中一律由外层 flex items-center 承担，严禁用 leading-none 调对齐。
+ */
+const U4_SCAN_ROOTS = ['src/renderer/src', 'mobile/src'];
+
+export function findDescenderClips(sources) {
+  const hits = [];
+  for (const { path: relPath, text } of sources) {
+    const sf = ts.createSourceFile(relPath, text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+    const visit = (node) => {
+      if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+        for (const attr of node.attributes.properties) {
+          if (!ts.isJsxAttribute(attr)) continue;
+          const attrName = attr.name.getText(sf);
+          if (attrName !== 'className' && attrName !== 'class') continue;
+          const init = attr.initializer;
+          if (!init) continue;
+
+          const rawClasses = [];
+          if (ts.isStringLiteral(init)) {
+            rawClasses.push(init.text);
+          } else if (ts.isJsxExpression(init) && init.expression) {
+            const expr = init.expression;
+            if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
+              rawClasses.push(expr.text);
+            } else if (ts.isTemplateExpression(expr)) {
+              rawClasses.push(expr.head.text);
+              for (const span of expr.templateSpans) {
+                rawClasses.push(span.literal.text);
+              }
+            } else {
+              const collectStrings = (n) => {
+                if (ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n)) {
+                  rawClasses.push(n.text);
+                }
+                ts.forEachChild(n, collectStrings);
+              };
+              collectStrings(expr);
+            }
+          }
+
+          for (const raw of rawClasses) {
+            const tokens = new Set(raw.split(/\s+/));
+            if (tokens.has('truncate') && tokens.has('leading-none')) {
+              const line = sf.getLineAndCharacterOfPosition(attr.getStart(sf)).line + 1;
+              hits.push({ file: relPath, line, raw });
+              break;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+  return hits;
+}
+
+function loadU4Sources() {
+  const out = [];
+  for (const root of U4_SCAN_ROOTS) {
+    for (const full of walk(join(PKG_ROOT, root))) {
+      if (/\.test\.tsx?$/.test(full)) continue;
+      out.push({ path: relative(PKG_ROOT, full).split('\\').join('/'), text: readFileSync(full, 'utf8') });
+    }
+  }
+  return out;
+}
+
 
 function loadSources() {
   const out = [];
@@ -285,13 +365,28 @@ function selftest() {
   const u3GoodHits = findNativeDialogs(u3Good);
   if (u3BadHits.length !== 3) failures.push(`U3 合成违例应命中 3 处，实际 ${u3BadHits.length}`);
   if (u3GoodHits.length !== 0) failures.push(`U3 合成正例不应命中，实际 ${u3GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
+  // U4 反例自检：truncate 与 leading-none 混用必须命中；安全行高与单独 leading-none 不得误报。
+  const u4Bad = [
+    { path: 'mobile/src/components/Q.tsx', text: 'export const Q = () => <span className="truncate leading-none">glm-5.3</span>;\n' },
+    { path: 'src/renderer/src/components/R.tsx', text: 'export const R = () => <div className={`block truncate font-mono text-[11px] leading-none`} />;\n' },
+  ];
+  const u4Good = [
+    // 包含安全行高（如 leading-[1.2] 或 leading-tight）：合法
+    { path: 'mobile/src/components/S.tsx', text: 'export const S = () => <span className="truncate leading-[1.2]">glm-5.3</span>;\n' },
+    // 单独 leading-none 没有 truncate（不溢出裁剪）：合法
+    { path: 'src/renderer/src/components/T.tsx', text: 'export const T = () => <span className="leading-none text-accent">★</span>;\n' },
+  ];
+  const u4BadHits = findDescenderClips(u4Bad);
+  const u4GoodHits = findDescenderClips(u4Good);
+  if (u4BadHits.length !== 2) failures.push(`U4 合成违例应命中 2 处，实际 ${u4BadHits.length}`);
+  if (u4GoodHits.length !== 0) failures.push(`U4 合成正例不应命中，实际 ${u4GoodHits.map((h) => `${h.file}:${h.line}`).join(', ')}`);
 
   if (failures.length) {
     console.error('ui-guard --selftest: FAIL');
     for (const f of failures) console.error(`  ${f}`);
     process.exit(1);
   }
-  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} 处违例命中 / U2 ${u2BadHits.length} 处违例命中 / U3 ${u3BadHits.length} 处违例命中 / ${good.length + u2Good.length + u3Good.length} 条正例无误报）`);
+  console.log(`ui-guard --selftest: OK（U1 ${badHits.length} 处违例命中 / U2 ${u2BadHits.length} 处违例命中 / U3 ${u3BadHits.length} 处违例命中 / U4 ${u4BadHits.length} 处违例命中 / ${good.length + u2Good.length + u3Good.length + u4Good.length} 条正例无误报）`);
 }
 
 const isMain = process.argv[1] && process.argv[1].endsWith('ui-guard.mjs');
@@ -341,5 +436,15 @@ if (isMain) {
       process.exit(1);
     }
     console.log('ui-guard: OK（U3 原生 confirm/alert/prompt 0 处）');
+
+    // U4：西文降部截断硬零容忍（truncate 结合 leading-none 削平 g/j/p/q/y）。
+    const u4Hits = findDescenderClips(loadU4Sources());
+    if (u4Hits.length > 0) {
+      console.error('ui-guard: 出现 truncate 与 leading-none 混用（U4：line-height: 1 结合 overflow: hidden 导致 g/j/p/q/y 下伸部 descender 物理截断）：');
+      for (const h of u4Hits) console.error(`  ${h.file}:${h.line}: class="${h.raw}"`);
+      console.error('\n替代品：去掉 leading-none，改用 leading-[1.2] / leading-tight / 自然行高；垂直居中一律由外层 flex items-center 承担，严禁用 leading-none 调对齐。');
+      process.exit(1);
+    }
+    console.log('ui-guard: OK（U4 truncate+leading-none 降部截断 0 处）');
   }
 }
