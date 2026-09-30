@@ -268,8 +268,10 @@ export type DshNormalizedEvent =
   | { kind: 'assistantSettled'; sessionId: string; turn: number; step: number; text: string; thinking: string; usage?: DshTokenUsage; seq?: number }
   /** 用户消息落库回声（source.rpcId = prompt/steer 的 requestId — steer 确认用）。 */
   /** 用户消息落库（source.rpcId 用于 steer 确认）。`goalRound` 仅在
-   *  source.kind='goal'（引擎自动续跑轮次）时出现 —— 见 goalChange 注释。 */
-  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; seq?: number }
+   *  source.kind='goal'（引擎自动续跑轮次）时出现 —— 见 goalChange 注释。
+   *  `sourceKind`/`sourceSummary`/`senderSessionId` 是**归因**（宿主后台任务结算
+   *  通知 `tool-jobs` 等）：消息本身照常按用户消息渲染，适配器另据它收子代理卡。 */
+  | { kind: 'userMessage'; sessionId: string; messageId: string; rpcId?: string; goalRound?: number; sourceKind?: string; sourceSummary?: string; senderSessionId?: string; text?: string; seq?: number }
   /** 模型请求一次工具调用（参数已拼装为完整 JSON 串；0.1.2 起无 view 槽）。 */
   | { kind: 'toolCall'; sessionId: string; callId: string; name: string; argumentsText: string; seq?: number }
   /** meta = 工具自报 presentationMeta（minimal preset 的持久 shell 未声明，防御性透传）。 */
@@ -281,7 +283,18 @@ export type DshNormalizedEvent =
   | { kind: 'requestContext'; sessionId: string; provider: string; model: string; contextWindow?: number; seq?: number }
   /** goal 全量快照（`goal/change` 会话事件）；goal=null 表示已清除。
    *  `roundsStarted`/`maxGoalRounds` 仅在此事件里出现（见 normalizeGoalChange）。 */
-  | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number } | null }
+  | { kind: 'goalChange'; sessionId: string; operation: string; goal: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number } | null }
+  /** `subagent/catalog`：父会话里一条**子代理创建事实**（子会话 id + 模式 + 派发描述）。
+   *  载荷**不带 callId** —— 与发起它的 `tool/call` 的关联由适配器按
+   *  「label === 派发 description」或结果文本 `started subagent <id>` 回填
+   *  （见 DshAdapter 的子代理台账；这是父流上唯一的子代理身份来源）。 */
+  | { kind: 'subagentCatalog'; sessionId: string; childId: string; childCreatedAt?: number; mode: string; label?: string; seq?: number }
+  /** 子代理**结算通知**（`user/message` 的 source.kind='subagent-settled'）——
+   *  父流上**唯一**可靠的子代理终态信号（无逐子代理进度/用量通道）。
+   *  `summary` 是宿主写的一行结算文案（「… finished and will do no further work…」/
+   *  「… failed before it finished.」等，见 statusOfSubagentSettlement）；
+   *  `text` 是其后的子代理收尾正文（summary 块与「Its closing message:」引导行已剥）。 */
+  | { kind: 'subagentSettled'; sessionId: string; childId: string; summary: string; text: string; seq?: number }
   /** $events 瀑布：approval/request（应答 = respondEvent result:'allowed-once'|'rejected'）。 */
   | { kind: 'approvalRequested'; sessionId: string; eventId: string; toolName: string; callId?: string; reason?: string }
   /** $events 瀑布：user-questions/request（minimal preset 无 ask_user，防御性处理）。 */
@@ -457,10 +470,28 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       //   {kind:'user', rpcId, clientTimeZone?} —— 用户 prompt（rpcId = requestId）；
       //   {kind:'plugin'}      —— 同回合 prompt 前宿主另追加（无 rpcId），steer 确认不认；
       //   {kind:'goal', goalId, revision, round} —— **引擎自动续跑轮次**（见下）；
+      //   {kind:'agent-message', form:'relay', senderSessionId} —— 子代理主动汇报；
+      //   {kind:'subagent-settled', form:'notice', summary, senderSessionId} —— 子代理结算；
       //   {kind:'agent-instructions'|'runtime-context'|'skill-catalog'} —— 宿主注入的
       //     上下文块（非用户输入，也无轮次语义）。
       const source = isObj(data.source) ? data.source : {};
       const kind = strOr(source.kind) ?? '';
+      // 子代理结算走独立事件：它是子代理卡的**唯一终态来源**（见 DshNormalizedEvent）。
+      // 排在 userMessage 之前归一是刻意的 —— 消费端若先收 userMessage 会把这条通知
+      // 当成一条新的用户输入渲染（宿主把它落成 role:'user'，但一条子代理结算不是人说的话）。
+      if (kind === 'subagent-settled') {
+        const senderSessionId = strOr(source.senderSessionId) ?? '';
+        // 无发送者 = 无从归属到任何子代理卡。**不静默丢**：归一为 unknown 让适配器
+        // 记账（compatAudit），否则「结算通知没生效」在日志里毫无痕迹。
+        if (!senderSessionId) return { kind: 'unknown', sessionId, frameType: 'user/message:subagent-settled-no-sender', raw: event };
+        return {
+          kind: 'subagentSettled',
+          sessionId,
+          childId: senderSessionId,
+          summary: strOr(source.summary) ?? '',
+          text: subagentSettlementBody(data),
+        };
+      }
       // 续跑轮次是**唯一**的实时轮次信号：goal/change 只在 mutation 时提交，轮次推进
       // 走这条（实测 4 轮 goal：round 1..4 全在此，goal/change 只在 create/complete）。
       // 非 goal 来源**不塞键**（而非塞 undefined）—— 让「有无轮次」在结构上可判。
@@ -471,8 +502,14 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
         messageId: strOr(data.id) ?? '',
         rpcId: strOr(source.rpcId),
         ...(goalRound === undefined ? {} : { goalRound }),
+        // 归因（宿主注入的后台任务结算通知等）：消息照常渲染，适配器另据它收卡。
+        ...(kind ? { sourceKind: kind } : {}),
+        ...(strOr(source.summary) === undefined ? {} : { sourceSummary: strOr(source.summary) }),
+        ...(strOr(source.senderSessionId) === undefined ? {} : { senderSessionId: strOr(source.senderSessionId) }),
       };
     }
+    case 'subagent/catalog':
+      return normalizeSubagentCatalog(sessionId, data);
     case 'tool/call':
       return {
         kind: 'toolCall',
@@ -534,6 +571,9 @@ function normalizeGoalChange(sessionId: string, data: Record<string, unknown>): 
   // maxGoalRounds 在 goal 快照里恒为正整数（zod 校验），roundsStarted 恒非负。
   const roundsStarted = numOr(data.roundsStarted);
   const maxGoalRounds = numOr(g.maxGoalRounds);
+  // createdAt 是 goal 的**绝对创建时刻**（ms epoch）—— 唯一能跨重载锚定计时的字段：
+  // 手机端重进会话 / 桌面切回来时以它为基准算耗时，而不是从 0 起表。
+  const createdAtMs = numOr(data.createdAt);
   return {
     kind: 'goalChange',
     sessionId,
@@ -545,6 +585,7 @@ function normalizeGoalChange(sessionId: string, data: Record<string, unknown>): 
       timeUsedSeconds: 0,
       ...(roundsStarted === undefined ? {} : { roundsStarted }),
       ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }),
+      ...(createdAtMs === undefined ? {} : { createdAtMs }),
     },
   };
 }
@@ -564,6 +605,86 @@ function operationPhaseFallback(operation: string): string {
     default:
       return 'active';
   }
+}
+
+/**
+ * `subagent/catalog` → 子代理创建事实。
+ *
+ * 载荷（`@deepseek-ai/dsh-subagent` 的 `SubagentCatalogEvent`，实测 v0）：
+ * `{version, childId, childCreatedAt, mode: 'one-shot'|'continuable'|'unknown', label?}`。
+ * `label` = 派发工具调用的 `description` 入参（continuable 恒在，one-shot 可省）——
+ * 它是本事件与发起它的 `tool/call` 之间**唯一的**关联线索（载荷没有 callId）。
+ *
+ * `childId` 缺失即无意义（它是子代理卡的落点），return null 交调用方记账。
+ * `mode` 未知/缺失时记为 `'unknown'`（v1 载荷允许该值；不编造 one-shot）。
+ */
+function normalizeSubagentCatalog(sessionId: string, data: Record<string, unknown>): DshNormalizedEvent | null {
+  const childId = strOr(data.childId) ?? '';
+  if (!childId) return null;
+  return {
+    kind: 'subagentCatalog',
+    sessionId,
+    childId,
+    childCreatedAt: numOr(data.childCreatedAt),
+    mode: strOr(data.mode) ?? 'unknown',
+    label: strOr(data.label),
+  };
+}
+
+/**
+ * 子代理结算通知的正文 → **子代理收尾正文**（剥掉宿主加的信封）。
+ *
+ * 宿主（`continuation-messages.createSettlementMessage`）把 content 拼成
+ * `[summary 行] + ('Its closing message:' + 子代理正文 | 'It left no closing message.')`。
+ * 卡面要的是**子代理自己写的那段**：summary 已有独立字段（也用于判终态），
+ * 引导行是宿主的话术 —— 两者都剥掉；无收尾正文时返回空串（不是把宿主文案当结果）。
+ *
+ * 判据零启发式：只认与 summary 逐字节相等的**首块**、以及两个固定引导串，命中不了原样保留。
+ */
+function subagentSettlementBody(data: Record<string, unknown>): string {
+  const blocks = (Array.isArray(data.content) ? data.content : [])
+    .filter(isObj)
+    .filter((b) => b.type === 'text' && typeof b.text === 'string')
+    .map((b) => b.text as string);
+  if (blocks.length === 0) return '';
+  const source = isObj(data.source) ? data.source : {};
+  const summary = strOr(source.summary) ?? '';
+  // 首块 = summary 回声（宿主把它当正文第一段）。只是「多显示一行宿主话术」，不算结果。
+  let rest = blocks[0] === summary ? blocks.slice(1) : blocks;
+  if (rest[0] === SUBAGENT_CLOSING_LEAD) rest = rest.slice(1);
+  else if (rest[0] === SUBAGENT_NO_CLOSING) rest = rest.slice(1);
+  return rest.join('\n').trim();
+}
+
+/** 宿主结算通知里的固定引导行（`Its closing message:` / 无收尾正文时的说明）。 */
+const SUBAGENT_CLOSING_LEAD = 'Its closing message:';
+const SUBAGENT_NO_CLOSING = 'It left no closing message.';
+
+/**
+ * 子代理结算文案 → 终态（宿主的 `settlementSummary` 逐条对应）。
+ * 判据按**文末短语**匹配（`subject` 前缀是 `Background subagent <id>`，不必参与）；
+ * 命中不了归 `'unknown'` —— 绝不默认成 completed（那会把失败当成功收卡）。
+ *
+ * `max-tokens`（"ran out of room before it finished."）归 **failed 而非 canceled**：
+ * 卡片状态语义里 canceled = 有人叫停（灰），failed = 没干完（红）；子代理耗尽额度
+ * 不是任何人的取消动作，标成 canceled 会读成「用户停的」。回合级另有 `max_tokens`
+ * 收尾原因承载「额度用尽」的精确语义，卡面这一档只需如实说「没成功」。
+ */
+export function subagentSettlementStatus(summary: string): 'completed' | 'failed' | 'canceled' | 'unknown' {
+  const s = summary.trim();
+  if (s.endsWith('finished and will do no further work unless you send it more.')) return 'completed';
+  if (s.endsWith('was stopped before it finished.')) return 'canceled';
+  if (s.endsWith('ran out of room before it finished.')) return 'failed';
+  if (s.endsWith('failed before it finished.') || s.endsWith('declined the task.')) return 'failed';
+  if (s.includes('ended abnormally')) return 'failed';
+  return 'unknown';
+}
+
+/** 宿主后台任务结算文案（`tool-jobs` 的 `completionSummary`）→ 结束短语。
+ *  `[status: completed]` / `[status: failed, ...]` —— 取 `status:` 后的首个词。 */
+export function jobSettlementStatus(summary: string): string | undefined {
+  const m = /\[status:\s*([^,\]]+)/.exec(summary);
+  return m?.[1]?.trim();
 }
 
 /**

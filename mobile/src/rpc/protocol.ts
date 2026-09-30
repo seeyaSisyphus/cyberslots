@@ -779,12 +779,21 @@ export interface RemoteGoalView {
   /** 续跑轮次 / 上限：仅 dsh 提供（GoalInfo 同名字段的口径见 shared/types.ts）。 */
   roundsStarted?: number;
   maxGoalRounds?: number;
+  /** goal 绝对创建时刻（ms epoch）：仅 dsh 提供；重进会话后据此锚定耗时，
+   *  避免计时从 0 重计（见 shared/types.ts GoalInfo.createdAtMs）。 */
+  createdAtMs?: number;
 }
 
 /** 影子 git 判拒（桌面 ShadowRefusal 同构精简拷贝）：工作区级能力状态 ——
- *  该工作区的改动回退底座失效（盘根 / 工作树超限 / 影子仓库超限）。 */
+ *  该工作区的改动回退底座失效（盘根 / 工作树超限 / 影子仓库超限 / 规模扫描超时）。
+ *
+ *  ⚠️ **reason 联合类型必须与 `@shared/types.ShadowRefusal.reason` 逐字对齐**：
+ *  本类型是手写拷贝、无 parity 守卫覆盖（`scripts/check-reuse.mjs` 的 R3 只比对
+ *  它登记过的协议面），漏一个成员不会编译失败，只会让手机端把新 reason 落进
+ *  `shadowRefusalRender` 的兜底分支、显示成「影子仓库超限」——**静默分裂**。
+ *  改桌面侧那个联合类型时，务必同步这里。 */
 export interface RemoteShadowRefusal {
-  reason: 'drive-root' | 'too-large' | 'repo-too-large';
+  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
   /** 判拒时观测到的规模（drive-root 无）。 */
   files?: number;
   bytes?: number;
@@ -862,6 +871,8 @@ export interface RemoteRaceGroup {
   id: string;
   prompt: string;
   stage: RemoteRaceStage;
+  /** 当前阶段 **AI 运行窗起点**（无 AI 在跑时缺省 = 停表：等用户决策/批注/
+   *  审核、阶段间隙、故障待处理）。手机端走针据此起停，与桌面同口径。 */
   stageAt?: number;
   interrupted?: boolean;
   error?: string;
@@ -900,6 +911,12 @@ export interface RemoteRaceGroup {
   outcome?: 'delivered' | 'overridden' | 'undelivered' | 'aborted';
   createdAt: number;
   updatedAt: number;
+  /** 角色会话最大 updatedAt（服务端聚合）。赛马角色会话不进手机端 session.list
+   *  （`isRemoteVisible` 一律滤掉），客户端因此缺了「宿主后代」的活动信号 ——
+   *  家族时间戳冒泡断链，赛马在跑的宿主会按自身旧时间沉底。客户端据此合成家族
+   *  节点补全链路，口径与桌面「角色会话挂接宿主」的冒泡严格同源（契约 250：
+   *  只用真实活动时间，不改写任何会话的 updatedAt）。无角色会话时缺省。 */
+  activeAt?: number;
 }
 
 
@@ -1316,6 +1333,11 @@ export interface PublicSTTSettingsPatch {
   };
 }
 
+export interface DeviceMonitorSettings {
+  thresholdPercent: number;
+  minDurationSec: number;
+}
+
 export interface PublicSettings {
   themeMode: string;
   language: string;
@@ -1328,6 +1350,8 @@ export interface PublicSettings {
   /** 命名多目录工作区实体（id/名称/目录数；目录路径不外发）——首页工作区分组与
    *  创建抽屉共用，桌面改名/移除经 settings.updated 实时同步。 */
   workspaces: RemoteWorkspaceEntry[];
+  /** 硬件高负载提醒阈值（CPU/内存百分比 + 持续秒数）。 */
+  deviceMonitor?: DeviceMonitorSettings;
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
   /** 视觉转写（Vision Bridge）：桌面独占配置，手机端不提供入口；
    *  保留该字段只为兼容仍在缓存里的旧版手机包（旧 JS 会读 settings.vision.enabled）。 */
@@ -1390,7 +1414,7 @@ export interface ContextFallbackRule {
  *  `workspaces` 与 `screencast` 恒排除：工作区实体只能经 workspace.* RPC 增删改，
  *  观测档位是桌面独占 —— 放进 patch 就等于让手机端整表覆盖桌面真源。 */
 export type PublicSettingsPatch = Partial<
-  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast'>
+  Omit<PublicSettings, 'notifications' | 'vision' | 'browserUse' | 'engineDefaults' | 'stt' | 'errorRetry' | 'workspaces' | 'screencast' | 'deviceMonitor'>
 > & {
   /** 重试设置按字段部分更新（未提供的字段沿用桌面已调好的值）。 */
   errorRetry?: Partial<{ enabled: boolean; maxAttempts: number }>;
@@ -1399,6 +1423,7 @@ export type PublicSettingsPatch = Partial<
   browserUse?: Partial<PublicSettings['browserUse']>;
   engineDefaults?: Partial<Record<EngineId, Partial<PublicEngineDefaults>>>;
   stt?: PublicSTTSettingsPatch;
+  deviceMonitor?: Partial<DeviceMonitorSettings>;
 };
 
 export interface RemoteCronTask {

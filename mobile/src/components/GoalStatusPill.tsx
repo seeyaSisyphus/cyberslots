@@ -17,7 +17,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 
 /** 计时锚点台账（模块级，按 sessionId）：换目标/快照值变化 → 重置外推基线；
  *  shown 单调不回跳；goal 清掉（complete/clear）后回收条目。 */
-const clockLedger = new Map<string, { objective: string; src: number; at: number; shown: number }>();
+const clockLedger = new Map<string, { objective: string; src: number; at: number; shown: number; created?: number }>();
 
 function fmtElapsedSec(totalSeconds: number): string {
   const s = Math.max(0, Math.floor(totalSeconds));
@@ -78,12 +78,24 @@ export default function GoalStatusPill({
   if (!goal) return null;
 
   let clock = clockLedger.get(sessionId);
-  if (!clock || clock.objective !== goal.objective) {
-    clock = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0 };
+  // 新 goal 判定含**绝对创建时刻**（同 objective 被删后重建是另一个 goal，
+  // 若只比 objective 会沿用旧台账、被单调 max 顶成旧值盖掉新锚点）。
+  if (!clock || clock.objective !== goal.objective || clock.created !== goal.createdAtMs) {
+    clock = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0, created: goal.createdAtMs };
   } else if (clock.src !== goal.timeUsedSeconds) {
     clock = { ...clock, src: goal.timeUsedSeconds, at: Date.now() };
   }
-  const extrapolated = active ? clock.src + Math.floor((Date.now() - clock.at) / 1000) : goal.timeUsedSeconds;
+  // dsh 有**绝对创建时刻**（createdAtMs）：手机端重进会话时组件重挂载、台账条目
+  // 已被回收，若只靠墙钟外推会从 0 重计时（用户实测「重新进来就又从 0 显示时间」）。
+  // 有绝对锚点即直接算 now − 创建时刻，跨重载稳定。
+  const anchored =
+    goal.createdAtMs === undefined ? undefined : Math.max(0, Math.floor((Date.now() - goal.createdAtMs) / 1000));
+  const extrapolated =
+    anchored !== undefined
+      ? anchored
+      : active
+        ? clock.src + Math.floor((Date.now() - clock.at) / 1000)
+        : goal.timeUsedSeconds;
   clock.shown = Math.max(clock.shown, extrapolated);
   clockLedger.set(sessionId, clock);
 

@@ -125,4 +125,33 @@ describe('GoalStatusPill', () => {
     expect(host.textContent).toContain('codex 目标');
     expect(host.textContent).not.toContain('轮');
   });
+
+  // ★ 重进会话不重置计时（用户实测「手机端重新进来就又从 0 显示时间」）。
+  // dsh 不给 timeUsedSeconds（恒 0）也无实时时间戳，只有绝对创建时刻 createdAtMs：
+  // 组件重挂载时台账条目已回收，若只靠墙钟外推会从 0 重计时。
+  it('★ dsh 有 createdAtMs：重挂载后按绝对时刻显示已耗时（不重置为 0）', () => {
+    // goal 创建于 3 分 5 秒前（同一次 goal，跨"重进会话"两次挂载）
+    const created = Date.now() - 185_000;
+    const g = { objective: '长跑目标', status: 'active' as const, tokensUsed: 0, timeUsedSeconds: 0, createdAtMs: created };
+    useRemoteStore.setState({ runtimeBySession: { s1: runtimeWithGoal(g) } });
+    const first = renderPill('s1').textContent ?? '';
+    expect(first).toContain('3:05');
+    // 重新进入会话 = 组件卸载重挂载（台账已回收）→ 仍应显示 ~3:05，而非 0:00
+    document.body.innerHTML = '';
+    useRemoteStore.setState({ runtimeBySession: {} }); // 模拟离开时投影清空
+    useRemoteStore.setState({ runtimeBySession: { s1: runtimeWithGoal(g) } });
+    const second = renderPill('s1').textContent ?? '';
+    expect(second).toContain('3:0'); // 3:05 或 3:06（秒级推进）
+    expect(second).not.toContain('0:00');
+  });
+
+  it('无 createdAtMs（codex/kimi）：维持原墙钟外推（零回归）', () => {
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({ objective: 'codex', status: 'active', tokensUsed: 0, timeUsedSeconds: 65 }),
+      },
+    });
+    const host = renderPill('s1');
+    expect(host.textContent).toContain('1:05');
+  });
 });

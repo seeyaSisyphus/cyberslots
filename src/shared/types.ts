@@ -1106,17 +1106,32 @@ export interface FsGuardRule {
 }
 
 /**
- * 影子 git 拒用原因：drive-root = cwd 是盘根；too-large = 工作树超阈值
- * （或扫描超时保守拒）；repo-too-large = 影子仓库自身超上限。
+ * 影子 git 拒用原因：drive-root = cwd 是盘根；too-large = 工作树超阈值；
+ * repo-too-large = 影子仓库自身超上限；scan-timeout = 规模扫描**未在时限内走完**
+ * （瞬时，见 ShadowGit.assessRoot —— 与 too-large 的后果完全不同：不销毁仓库、
+ * 不停用回退能力，冷却后自动重扫）。
  *
  * 放 `@shared` 是因为它同时是**展示面**的输入（双端行条文案由
  * `@shared/shadowGitNotice` 从它派生），而不仅是主进程内部结构。
  */
 export interface ShadowRefusal {
-  reason: 'drive-root' | 'too-large' | 'repo-too-large';
+  /** `scan-timeout` = 规模扫描未在时限内走完（**不是**真超限，见 ShadowGit.assessRoot）：
+   *  它与 too-large 的后果完全不同 —— 不得销毁仓库、不得停用回退能力。 */
+  reason: 'drive-root' | 'too-large' | 'repo-too-large' | 'scan-timeout';
   /** 判拒时观测到的规模（drive-root 无）。 */
   files?: number;
   bytes?: number;
+}
+
+/**
+ * 硬件高负载提醒阈值（settings.deviceMonitor，设置页「通用」）。
+ * 判定真源在 `@shared/deviceMetrics`（`deviceMonitorConfigFromUser` 派生回差带）。
+ */
+export interface DeviceMonitorSettings {
+  /** CPU / 内存触发提醒的占用百分比（默认 90）。 */
+  thresholdPercent: number;
+  /** 任一项持续超阈值多久才提醒（秒，默认 15）。 */
+  minDurationSec: number;
 }
 
 /** 影子 git 容量闸门（防整盘/超大 cwd 把 userData 所在盘塞满）。 */
@@ -1429,6 +1444,11 @@ export interface GoalInfo {
    *  走轮次而非 token（见 GoalBar 的计数 tip）。 */
   roundsStarted?: number;
   maxGoalRounds?: number;
+  /** goal 的**绝对创建时刻**（ms epoch）。**仅 dsh 提供**。
+   *  用途：dsh 不给 `timeUsedSeconds`（恒 0），渲染层只能自走表；而走表基线放在
+   *  组件内会在重挂载（手机重进会话 / 桌面切回 / 重载）时归零 → 耗时"重新从 0 计"。
+   *  有绝对锚点即可算 `now - createdAtMs`，跨重载稳定。 */
+  createdAtMs?: number;
 }
 
 export type GoalControlAction = 'pause' | 'resume' | 'clear';
@@ -1579,7 +1599,10 @@ export type EngineEvent =
    *  **不是对话事件** —— 渲染层折成输入框上方行条（与「N 个文件变更」同区），
    *  绝不写进消息流；null 语义不在此表达（判拒只在探测命中时下发一次，
    *  进程重启后由首次快照探测重新学习）。 */
-  | { type: 'session.shadowRefusal'; refusal: ShadowRefusal }
+  /** `null` = **已恢复**（仅瞬时判据 scan-timeout 会在冷却重扫成功后发）：
+   *  渲染层据此撤下陈旧的行条/pill —— 少了这一路，提示会永久停在
+   *  「稍后自动恢复」这句不再为真的话上（2026-09-29 审核 A1/B3）。 */
+  | { type: 'session.shadowRefusal'; refusal: ShadowRefusal | null }
   /** 定时任务在绑定会话忙碌时插入排队队列（主进程 → 渲染层指令）——
    *  渲染层折进 outbox（source:'cron' 角标），与用户手打排队同一 FIFO，
    *  当前回合结束后自动出队作为新一轮发送；队列经 outbox.json 落盘不丢。 */
@@ -1772,11 +1795,18 @@ export interface EngineEventEnvelope {
 /** 引擎兼容性审计事件分类：降级对用户静默，对维护者全记账。
  *  unknown-event = 引擎发来不认识的事件/通知（可能是新增能力）；
  *  rejected-method = 我方调用被引擎拒绝（Method not found 等，可能被砍）；
- *  parse-error = 协议流里解析失败的报文（格式漂移信号）。 */
+ *  parse-error = 协议流里解析失败的报文（格式漂移信号）；
+ *  protocol-mismatch = 响应形状与预期协议不符（典型：v2 对未注册路径回
+ *    **SPA HTML + 200**，若当「空数据」吞掉就会把「协议错配」伪装成
+ *    「引擎没数据」——红线 #1 禁静默吞错）；
+ *  deprecated-event = 收到**已废弃**事件（典型：opencode v2 的 `session.idle`
+ *    仅存 schema 定义、全仓无发布点）。收到即说明引擎协议回退或版本不符。 */
 export type CompatAuditKind =
   | 'unknown-event'
   | 'rejected-method'
   | 'parse-error'
+  | 'protocol-mismatch'
+  | 'deprecated-event'
   /** 子代理实际模型 ≠ 本应用配置的模型（配置值被引擎/网关改写）。
    *  只对**本应用钉过模型的角色**判（引擎内置代理的固定槽位属引擎语义，不算漂移）。 */
   | 'model-drift';
@@ -2641,6 +2671,8 @@ export interface AppSettings {
   /** 影子 git 容量闸门：cwd 为盘根或工作树超阈值时拒用影子 git（变更回退
    *  底座失效、任务照跑，会话内公告告知），防整盘 cwd 把 userData 所在盘塞满。 */
   shadowGit: ShadowGitSettings;
+  /** 硬件高负载提醒阈值（CPU/内存占用百分比 + 持续秒数）；设置页「通用」可调。 */
+  deviceMonitor: DeviceMonitorSettings;
   /** 每引擎新会话默认（模型/思考深度）。空字段 = 跟随引擎自身配置默认；
    *  只影响新建会话 —— 历史对话继续使用会话里已选过的配置。 */
   engineDefaults?: Partial<Record<EngineId, EngineDefaults>>;

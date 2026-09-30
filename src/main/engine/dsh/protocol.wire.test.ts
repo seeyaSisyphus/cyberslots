@@ -269,6 +269,31 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     expect(at('blocked')).toMatchObject({ goal: { status: 'blocked' } });
   });
 
+  it('★ goal/change 携 createdAt → createdAtMs（重载后锚定耗时的唯一绝对时刻）', () => {
+    // dsh 不给 timeUsedSeconds（恒 0），渲染层只能自走表；而走表基线在重挂载
+    //（手机重进会话 / 桌面切回）时会归零 → 耗时「重新从 0 计」。createdAt 是
+    // 绝对创建时刻，据此算 now − createdAt 即可跨重载稳定。
+    expect(normalizeFollowItem('ses1', {
+      type: 'event',
+      event: {
+        type: 'goal/change', seq: 4, time: 1,
+        data: {
+          kind: 'goal/change', version: 1, operation: 'create',
+          goal: { id: 'goal-1', revision: 1, objective: 'x', phase: 'active', maxGoalRounds: 40 },
+          roundsStarted: 0, createdAt: 1790653860722, updatedAt: 1790653860722,
+        },
+      },
+    })).toMatchObject({ goal: { createdAtMs: 1790653860722 } });
+  });
+
+  it('goal/change 无 createdAt（旧形态）：不塞 undefined 键', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'goal/change', seq: 5, time: 2, data: { operation: 'create', goal: { objective: 'x', phase: 'active' } } },
+    });
+    expect((evt as { goal: Record<string, unknown> }).goal).not.toHaveProperty('createdAtMs');
+  });
+
   it('goal/change clear：tombstone（无 goal）归一为 goal: null', () => {
     expect(normalizeFollowItem('ses1', {
       type: 'event',

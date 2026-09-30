@@ -116,4 +116,26 @@ describe('GoalBar · 轮次显示', () => {
     const { container } = mount();
     expect(container.textContent).toBe('');
   });
+
+  // ★ 重挂载不重置计时（dsh 不给 timeUsedSeconds，只有绝对创建时刻 createdAtMs）。
+  it('★ dsh 有 createdAtMs：重挂载后按绝对时刻显示已耗时（不重置为 0）', () => {
+    const created = Date.now() - 185_000; // 3:05 前
+    const g = base({ createdAtMs: created });
+    setGoal(g);
+    const first = mount().container.textContent ?? '';
+    expect(first).toContain('3:05');
+    // 切走再切回 = 组件卸载重挂载（台账已回收）→ 仍 ~3:05，而非 0:00
+    document.body.innerHTML = '';
+    useChatStore.setState({ goals: {} });
+    setGoal(g);
+    const second = mount().container.textContent ?? '';
+    expect(second).not.toContain('0:00');
+    expect(second).toContain('3:0');
+  });
+
+  it('无 createdAtMs（codex/kimi）：维持原墙钟外推（零回归）', () => {
+    setGoal(base({ timeUsedSeconds: 65 }));
+    const { container } = mount();
+    expect(container.textContent).toContain('1:05');
+  });
 });

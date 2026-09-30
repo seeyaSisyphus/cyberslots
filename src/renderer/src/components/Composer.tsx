@@ -3310,7 +3310,7 @@ function CtxFullDialog({
  *  goal 工具调用）推 timeUsedSeconds，两次推送间本地墙钟外推。放模块级而非
  *  组件 ref：切会话回来组件重挂载时 ref 归零、基线被重置成最后一次快照旧值，
  *  长回合（引擎中途不推送）表现为计时回跳「超过 N 分钟显示不出来」。 */
-const goalClockLedger = new Map<string, { objective: string; src: number; at: number; shown: number }>();
+const goalClockLedger = new Map<string, { objective: string; src: number; at: number; shown: number; created?: number }>();
 
 /** Goal 状态行 —— 内嵌输入框顶部的一体行条（引擎真实 goal 状态，
  *  codex thread/goal/updated 推 objective/status/usage，无客户端伪造）。 */
@@ -3344,16 +3344,24 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   if (!goal || isPlan) return null;
 
   // 换了目标 = 新 goal，单调保护归零；快照值变化 → 重置外推基线。
+  // dsh 另有**绝对创建时刻**（createdAtMs）：重挂载（手机重进 / 切回会话 / 重载）时
+  // 台账条目已被回收，若只靠墙钟外推会从 0 重计时；有绝对锚点则直接算 now − 创建时刻。
+  const anchored = goal.createdAtMs === undefined ? undefined : Math.max(0, Math.floor((Date.now() - goal.createdAtMs) / 1000));
   let clock = goalClockLedger.get(sessionId);
-  if (!clock || clock.objective !== goal.objective) {
-    clock = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: 0 };
+  // 新 goal 判定必须含**绝对创建时刻**：同一 objective 被删后重建是**另一个 goal**
+  //（如「修复全部类型错误」跑完 10 分钟后又建同名目标），若只比 objective 就会沿用
+  // 旧台账、被单调 max 顶成 10:00 —— 绝对锚点算出的 1s 反被旧值盖掉。
+  if (!clock || clock.objective !== goal.objective || clock.created !== goal.createdAtMs) {
+    clock = { objective: goal.objective, src: goal.timeUsedSeconds, at: Date.now(), shown: anchored ?? 0, created: goal.createdAtMs };
   } else if (clock.src !== goal.timeUsedSeconds) {
     clock = { ...clock, src: goal.timeUsedSeconds, at: Date.now() };
   }
   const extrapolated =
-    goal.status === 'active'
-      ? clock.src + Math.floor((Date.now() - clock.at) / 1000)
-      : goal.timeUsedSeconds;
+    anchored !== undefined
+      ? anchored
+      : goal.status === 'active'
+        ? clock.src + Math.floor((Date.now() - clock.at) / 1000)
+        : goal.timeUsedSeconds;
   clock.shown = Math.max(clock.shown, extrapolated);
   goalClockLedger.set(sessionId, clock);
   const displaySeconds = clock.shown;
