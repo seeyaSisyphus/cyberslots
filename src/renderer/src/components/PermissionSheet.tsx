@@ -98,7 +98,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
     if (!pendingBar) return null;
     return (
       <div className="shrink-0 px-6 pb-2">
-        <div className="mx-auto max-w-3xl">{pendingBar}</div>
+        {/* 契约 80 同构：内层 px-6 收敛为 720px，与正文内容区及下方 TopRails 绝对同宽同轴对齐 */}
+        <div className="mx-auto max-w-3xl px-6">{pendingBar}</div>
       </div>
     );
   }
@@ -134,7 +135,8 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
 
   return (
     <div className="shrink-0 px-6 pb-2">
-      <div className="mx-auto max-w-3xl space-y-2">
+      {/* 契约 80 同构：内层 px-6 收敛为 720px，与正文内容区及下方 TopRails 绝对同宽同轴对齐 */}
+      <div className="mx-auto max-w-3xl px-6 space-y-2">
         {pendingBar}
         {current.kind === 'ask_user' ? (
           <QuestionCard
