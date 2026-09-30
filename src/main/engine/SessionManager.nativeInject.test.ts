@@ -540,7 +540,7 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
     }
   });
 
-  it('tight 档公告：协议级档同样报预检估算，不写「≈0 tokens」（无种子 ≠ 空交接）', async () => {
+  it('★ 协议级（原生）档不报 token 数：既不写「≈0 tokens」，也不再有 tight 公告', async () => {
     const sm = makeSM({ opencode: { modelId: 'oc-1' } });
     const src = metaOf('s1', 'claude', { cwd: WS() });
     injectSession(sm, src);
@@ -552,9 +552,14 @@ describe('协议级原生交接：延迟注入骨架（假 codec，真注册表�
 
     const created = await sm.forkToEngine('s1', 'opencode');
     expect(created.nativeHandoverPending).toBe('opencode');
-    const tight = systemTexts(sm, created.id).find((t) => t.includes('上下文已接近目标引擎窗口上限'))!;
-    expect(tight).toContain(`≈${plan.estTokens} tokens`);
-    expect(tight).not.toContain('≈0 tokens');
+    const texts = systemTexts(sm, created.id);
+    // 前提：预检**确实**算出了 token 估算 —— 不是「没得报」，而是这一档**不该报**
+    //（无种子 ⇒ 取 0 会写出「本次交接 ≈0 tokens」这种与事实相反的句子；产物真值只有
+    // 字节数，换算成 token 只是估算）。断言整个系统文本面零 token 数。
+    expect(plan.estTokens).toBeGreaterThan(0);
+    expect(texts.some((t) => t.includes('tokens'))).toBe(false);
+    // tight 公告已于 2026-10-01 按用户裁定删除（无损交接不提示「接近上限」）
+    expect(texts.some((t) => t.includes('接近目标引擎窗口上限'))).toBe(false);
   });
 
   it('广播投影剥掉待注入标记（明确排除，不下发给渲染层/手机端）', async () => {

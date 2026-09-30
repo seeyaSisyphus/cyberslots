@@ -9,7 +9,8 @@
  *  1. planEngineSwitch 是**纯测量**：四档（ok/tight/over/unknown）+ 零副作用；
  *  2. full + over → 抛错，且此刻没有任何副作用（不建会话、不建 worktree）；
  *  3. recent 档能切成功，分割线/公告如实披露省略轮数；
- *  4. tight 档切得成但有「接近上限」公告；单飞键把 handover 纳入（不同选择不汇合）。
+ *  4. tight 档切得成、**不再有**「接近上限」公告（2026-10-01 用户裁定：无损交接不提示）；
+ *     单飞键把 handover 纳入（不同选择不汇合）。
  */
 
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -344,7 +345,7 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
     expect(dividerOf(sm, created.id).some((t) => t.includes('未随行'))).toBe(false);
   });
 
-  it('tight 档：切得成 + 一条「接近上限，建议压缩」公告（含窗口与占比）', async () => {
+  it('★ tight 档（全量装得下 = 无损）：切得成，但不再发「接近上限 / 建议压缩」公告', async () => {
     const sm = makeSM({ kimi: { modelId: 'kimi-k2' } });
     injectSession(sm, metaOf('s1', 'codex'));
     seedMessages(sm, 's1', history(3));
@@ -356,7 +357,13 @@ describe('forkToEngine 闸门：full 装不下即拒绝（副作用为零）', (
 
     const created = await sm.forkToEngine('s1', 'kimi');
     const notes = dividerOf(sm, created.id);
-    expect(notes.some((t) => t.includes('接近目标引擎窗口上限') && t.includes(`≈${state.window} tokens`))).toBe(true);
+    // 分割线照旧（交接确实发生、轮数照报）
+    expect(notes.some((t) => t.startsWith('⇄ '))).toBe(true);
+    // 但**没有**告警（2026-10-01 用户裁定）：tight 的语义就是「全量装得下」= 无损交接，
+    // 没有需要用户补救的损失；且该公告报的是**原始窗口**占比，而判 tier 用的是扣除引擎
+    // 开销预留后的可用窗口（同一件事读起来比实际宽松一大截），是误导而非提示。
+    expect(notes.some((t) => t.includes('接近目标引擎窗口上限'))).toBe(false);
+    expect(notes.some((t) => t.includes('建议在目标引擎里压缩'))).toBe(false);
   });
 
   it('窗口未知但种子超绝对可投递上限 → 仍按 over 拒绝（full 拒、recent 可行）', async () => {

@@ -39,7 +39,10 @@ export const SEED_OLD_TEXT_CAP = 500; // 压缩轮次正文截断
 export const SEED_IMAGE_DESC_CAP = 1_200;
 
 /** 切引擎 tier 阈值真源（见 EngineSwitchPlan）：**可用窗口**占比 ≤ 此值 = ok；
- *  (阈值, 1] = tight（切得成但要提示压缩）；> 1 = over（装不下，拒绝）。 */
+ *  (阈值, 1] = tight（切得成，全量装得下 = 无损）；> 1 = over（装不下，拒绝）。
+ *  **tight 不再驱动任何用户可见提示**（2026-10-01 用户裁定：无损交接不需要「接近上限」
+ *  告警 —— 详见 SessionManager.forkToEngineInner 里分割线之后的注释），保留该分级只为
+ *  测量口径与将来的消费方。 */
 export const SEED_TIGHT_RATIO = 0.6;
 /** 目标窗口必须为「引擎自己的开销」预留的比例：种子上行只是首条请求的一部分，
  *  同一窗口还要装系统提示、工具定义、本轮用户消息与模型输出。不留这笔余量，
