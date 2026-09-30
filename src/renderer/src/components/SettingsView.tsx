@@ -24,6 +24,13 @@ import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
 import { hourLabel } from '@shared/dates';
 import { effortLabel, fmtBytes, fmtCtxWindow } from '@shared/format';
+import {
+  DEFAULT_DEVICE_MONITOR_CONFIG,
+  DEVICE_THRESHOLD_MIN_PERCENT,
+  DEVICE_THRESHOLD_MAX_PERCENT,
+  DEVICE_DURATION_MIN_SEC,
+  DEVICE_DURATION_MAX_SEC,
+} from '@shared/deviceMetrics';
 import { useRoleCatalogs } from './race/modelCatalogs';
 import { ANTIGRAVITY_LABELS } from './race/modelCatalogs';
 import { useEscClose } from '../hooks/useEscClose';
@@ -90,6 +97,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'autoCompactOff', 'contextFallbackMatch', 'contextFallbackTo', 'contextFallbackAdd',
     'motionPack', 'motionStandard', 'motionSnappy', 'motionCalm', 'motionOff',
     'folderPickerMode', 'folderPickerBuiltin', 'folderPickerNative',
+    'deviceAlertTitle', 'deviceAlertThreshold', 'deviceAlertDuration', 'deviceAlertHint',
   ],
   permissions: [
     'defaultPlanMode', 'defaultPermMode', 'workspaceTrustSection', 'fsGuardSection',
@@ -670,6 +678,33 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
     setTimeoutDraft(String(next));
     if (next !== timeoutMin) commit({ engineTurnTimeoutMin: next });
   };
+  // 硬件高负载提醒阈值：占用率与持续秒数由共享常量定界（见 @shared/deviceMetrics）。
+  const deviceMonitor = settings.deviceMonitor ?? {
+    thresholdPercent: DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent,
+    minDurationSec: DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec,
+  };
+  const [thresholdDraft, setThresholdDraft] = useState(String(deviceMonitor.thresholdPercent));
+  useEffect(() => setThresholdDraft(String(deviceMonitor.thresholdPercent)), [deviceMonitor.thresholdPercent]);
+  const saveThreshold = (): void => {
+    const raw = thresholdDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(DEVICE_THRESHOLD_MIN_PERCENT, Math.min(DEVICE_THRESHOLD_MAX_PERCENT, n)) : deviceMonitor.thresholdPercent;
+    setThresholdDraft(String(next));
+    if (next !== deviceMonitor.thresholdPercent) {
+      commit({ deviceMonitor: { ...deviceMonitor, thresholdPercent: next } });
+    }
+  };
+  const [durationDraft, setDurationDraft] = useState(String(deviceMonitor.minDurationSec));
+  useEffect(() => setDurationDraft(String(deviceMonitor.minDurationSec)), [deviceMonitor.minDurationSec]);
+  const saveDuration = (): void => {
+    const raw = durationDraft.trim();
+    const n = Math.round(Number(raw));
+    const next = raw !== '' && Number.isFinite(n) ? Math.max(DEVICE_DURATION_MIN_SEC, Math.min(DEVICE_DURATION_MAX_SEC, n)) : deviceMonitor.minDurationSec;
+    setDurationDraft(String(next));
+    if (next !== deviceMonitor.minDurationSec) {
+      commit({ deviceMonitor: { ...deviceMonitor, minDurationSec: next } });
+    }
+  };
   // 错误自动重试：额外次数 1–20；最大退避 1–60 分钟。
   const retry = settings.errorRetry;
   const [retryAttemptsDraft, setRetryAttemptsDraft] = useState(String(retry.maxAttempts));
@@ -919,6 +954,39 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
           />
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('engineTurnTimeoutHint')}</p>
+      </Section>
+      <Section title={t('deviceAlertTitle')}>
+        <div className="grid max-w-md grid-cols-2 gap-3">
+          <label className="text-xs text-ink-soft">
+            {t('deviceAlertThreshold')}
+            <div className="relative mt-1 flex items-center">
+              <input
+                value={thresholdDraft}
+                inputMode="numeric"
+                onChange={(e) => setThresholdDraft(e.target.value)}
+                onBlur={saveThreshold}
+                onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 pr-8 font-mono text-ui outline-none"
+              />
+              <span className="pointer-events-none absolute right-2.5 text-xs text-ink-faint">%</span>
+            </div>
+          </label>
+          <label className="text-xs text-ink-soft">
+            {t('deviceAlertDuration')}
+            <div className="relative mt-1 flex items-center">
+              <input
+                value={durationDraft}
+                inputMode="numeric"
+                onChange={(e) => setDurationDraft(e.target.value)}
+                onBlur={saveDuration}
+                onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()}
+                className="w-full rounded-lg border border-line bg-bg-input px-2.5 py-1.5 pr-8 font-mono text-ui outline-none"
+              />
+              <span className="pointer-events-none absolute right-2.5 text-xs text-ink-faint">s</span>
+            </div>
+          </label>
+        </div>
+        <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('deviceAlertHint')}</p>
       </Section>
       <Section title={t('errorRetry')}>
         <div className="flex items-center justify-between">
@@ -4240,6 +4308,10 @@ const AUDIT_KIND_KEYS: Record<CompatAuditKind, MsgKey> = {
   'rejected-method': 'auditRejectedMethod',
   'parse-error': 'auditParseError',
   'model-drift': 'auditModelDrift',
+  'protocol-mismatch': 'auditProtocolMismatch',
+  'deprecated-event': 'auditDeprecatedEvent',
+  'usage-dropped': 'auditUsageDropped',
+  'steer-unconfirmed': 'auditSteerUnconfirmed',
 };
 
 /** 引擎兼容性诊断 — 各 adapter 降级点的审计计数（未知事件/被拒方法/
@@ -4663,21 +4735,18 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
             return (
               <div className="mt-2 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
                 <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey('preJudge'))}</span>
-                {/* dsh 仅 Builder 角色可选 — preJudge 是只读角色，一律禁选。 */}
-                <Tip content={t('raceDshBuilderOnlyTip')}>
-                  <Select
-                    value={d.engine}
-                    onChange={(v) => patchRole('preJudge', { engine: v as EngineId, modelId: '', effort: '' })}
-                    className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                  >
-                    {engineOrder.map((eng) => (
-                      <option key={eng} value={eng} disabled={eng === 'dsh' ? true : raceAvailability ? !raceAvailability[eng] : false}>
-                        {ENGINE_LABELS[eng]}
-                        {eng === 'dsh' ? t('raceDshBuilderOnly') : raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                      </option>
-                    ))}
-                  </Select>
-                </Tip>
+                <Select
+                  value={d.engine}
+                  onChange={(v) => patchRole('preJudge', { engine: v as EngineId, modelId: '', effort: '' })}
+                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+                >
+                  {engineOrder.map((eng) => (
+                    <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
+                      {ENGINE_LABELS[eng]}
+                      {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
+                    </option>
+                  ))}
+                </Select>
                 <Select
                   value={d.modelId}
                   onChange={(v) => patchRole('preJudge', { modelId: v, effort: '' })}
@@ -4746,28 +4815,21 @@ function RacePane({ settings, commit }: PaneProps): JSX.Element {
           const d: RaceRoleDefaultSetting = race.roles[role] ?? { engine: 'codex', modelId: '', effort: '' };
           const mOpts = modelOptions(d.engine);
           const effOpts = effortOptions(d.engine, d.modelId);
-          // dsh 仅执行者（Builder）角色可选。理由已更新（不再是「minimal 持久
-          // shell 起不了就绪态」）：只读角色在 dsh 侧拿不到引擎级只读约束
-          //（无 planMode 通道，沙箱恒 workspace-write，只读靠提示词护栏）。
-          // 放开与否待实测，见 shared/race.ts 的 readOnlyMode 注释。
-          const dshBlocked = role !== 'builder';
           return (
             <div key={role} className="mb-1.5 grid grid-cols-[88px_1fr_1.4fr_110px] items-center gap-2">
               <span className="text-[12.5px] font-medium text-ink">{t(raceRoleKey(role))}</span>
-              <Tip content={t('raceDshBuilderOnlyTip')} disabled={!dshBlocked}>
-                <Select
-                  value={d.engine}
-                  onChange={(v) => patchRole(role, { engine: v as EngineId, modelId: '', effort: '' })}
-                  className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
-                >
-                  {engineOrder.map((eng) => (
-                    <option key={eng} value={eng} disabled={eng === 'dsh' && dshBlocked ? true : raceAvailability ? !raceAvailability[eng] : false}>
-                      {ENGINE_LABELS[eng]}
-                      {eng === 'dsh' && dshBlocked ? t('raceDshBuilderOnly') : raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
-                    </option>
-                  ))}
-                </Select>
-              </Tip>
+              <Select
+                value={d.engine}
+                onChange={(v) => patchRole(role, { engine: v as EngineId, modelId: '', effort: '' })}
+                className="rounded-lg border border-line bg-bg-input px-2 py-1.5 text-[12px] text-ink-soft outline-none transition focus:border-accent"
+              >
+                {engineOrder.map((eng) => (
+                  <option key={eng} value={eng} disabled={raceAvailability ? !raceAvailability[eng] : false}>
+                    {ENGINE_LABELS[eng]}
+                    {raceAvailability && !raceAvailability[eng] ? t('raceNotInstalled') : ''}
+                  </option>
+                ))}
+              </Select>
               <Select
                 value={d.modelId}
                 onChange={(v) => patchRole(role, { modelId: v, effort: '' })}
@@ -4898,6 +4960,8 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+A'], key: 'shortcutSelectAllFile' },
       { keys: ['Alt+↑', 'Alt+↓'], key: 'shortcutCycleSession' },
       { keys: ['Alt+1-9'], key: 'shortcutJumpSession' },
+      { keys: ['Alt+W'], key: 'shortcutToggleWorkspaces' },
+      { keys: ['Alt+P'], key: 'shortcutToggleProjects' },
       { keys: ['Ctrl+L'], key: 'shortcutFocusComposer' },
       { keys: ['a-z', '0-9'], key: 'shortcutTypeToFocus' },
       { keys: ['1-9'], key: 'shortcutAnswerPermission' },

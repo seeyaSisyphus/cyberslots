@@ -531,11 +531,11 @@ export const ENGINE_CAPABILITIES = {
       'opencode 无 goal 面，故无「中途替换」语义',
       'busy 时无 goal 编辑入口可显隐（goal 面同为 unsupported）',
     ),
-    steer: E(
-      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递（回合结束后派发）',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不实现 steer（走 FIFO 排队降级）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
-    ),
+    // **v1→v2 后由 emulated 升为 native**：v2 把「排队/插话」做成了 prompt 的
+    // **投递方式**（`delivery:"steer"|"queue"`）而不是两个端点 —— 真机实测（v2.0.20）：
+    // 投递 +7.3s、`session.inbox.delivered` +22.0s、`turn.ended` +49.0s 且只一次，
+    // 即该输入在**当前回合的步边界**被消费（同回合插话，不是排到下一轮）。
+    steer: N('test/conformance/capability.anchors.test.ts', 'opencode.steer：prompt 带 delivery:"steer" 注入在途回合（200 + Inbox 回执 → true）'),
     fork: N('test/conformance/capability.anchors.test.ts', 'opencode.fork：POST /api/session/{id}/fork 服务端复制历史'),
     compact: N('test/conformance/capability.anchors.test.ts', 'opencode.compact：POST /api/session/{id}/compact（v2 无参；v1 是 /summarize）'),
     swarm: U(
@@ -593,17 +593,17 @@ export const ENGINE_CAPABILITIES = {
     // 字段级细化：opencode 产 taskPrompt/transcript/resultText/agentType，**不产
     // `subagent.model`**（子代理模型只进用量分账 `:1303`，协议不映射到卡面）与 stats/
     // bgTracking。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
     // 经源码核实：opencode 无 `thinking.update` 发射点；档位随请求体 `variant` 下发。
     thinkingTier: U(
       'opencode 无档位值域事件（thinking.update）：档位随请求体 variant 下发，值域由模型目录给出',
       '档位选择器用模型目录值域，不等待事件回声',
     ),
-    steerAck: E(
-      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不产 steer.confirmed（引擎无该事件）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
-    ),
+    // 引擎对**每条** inbox 条目都会在真正消费时发 `session.inbox.delivered`（带 inboxID）
+    // —— 恰是 steer 的确认锚点。适配器按「我们投过的 inboxID」过滤后发 `steer.confirmed`，
+    // 故 `steerConfirmable = true`：`SessionManager` 不再「接受即回显」，改为等真确认
+    // （60s 超时兜底仍在，最长等待与旧行为一致）。
+    steerAck: N('test/conformance/capability.anchors.test.ts', 'opencode.steerAck：session.inbox.delivered 命中 inboxID → steer.confirmed'),
     contextLostSignal: U(
       'opencode SSE 无上下文丢失专用事件；会话丢失走通用 error/重建通道',
       '上下文丢失提示由通用 error 卡承载',
@@ -1075,23 +1075,20 @@ export const SUBAGENT_CARD_FIELDS = {
 
   // ---------------------------------------------------------------- opencode
   opencode: {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
-    transcript: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
-    stats: U(
-      'opencode 子代理用量并入父回合（子会话 usage 归父账，按子代理模型分账），协议无逐子代理汇总字段，卡上无 stats 可映射',
-      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
-    ),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
     bgTracking: U(
       'opencode 有子会话 execution.* 逐任务终态信号（releaseChild 收敛点），缺省即 live —— detached 仅无终态通道的引擎需要',
       '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
     ),
-    agentType: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
     // **v1→v2 升级**：v2 的子代理跑在**真子会话**里并有自己的模型选择
     // （`session.model.selected` / `session.created` 的 `model`）—— 协议**权威**可映射到卡面，
     // 故由 unsupported 升为 native（modelSource='engine'）。
-    model: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含 model 为 native）'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（model 与 stats 均为 native）'),
   },
 
   // ---------------------------------------------------------------- omp

@@ -167,7 +167,10 @@ describe('engineCapabilities · 双向一致性自检', () => {
   it('★ 负样本：声明 emulated 但实例有原生实现 → EMULATED_WITH_IMPL（该标 native）', () => {
     const v = checkCapabilityConsistency({
       engines: ['opencode'],
-      present: (_e, m) => m === 'steer', // opencode 声明 steer emulated
+      // opencode 声明 subagentRoles emulated（角色经 spawn 配置下发，无 adapter 方法）。
+      // ⚠ 本夹具原用 `steer`：2026-09-30 opencode 接入 v2 原生 steer 后该格已升 native，
+      // 夹具随之改挂到仍是 emulated 的 subagentRoles —— 规则覆盖不许因某格升级而丢失。
+      present: (_e, m) => m === 'setSubagentModels',
     });
     expect(v.map((x) => x.code)).toContain('EMULATED_WITH_IMPL');
   });
@@ -322,11 +325,14 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
   });
 
   it('★ 关键格钉死（防日后「顺手补全」把协议事实改掉）', () => {
-    // stats 只有 claude 产；transcript 有 omp 不产；bgTracking 只有 agy。
+    // stats 有 claude（引擎自报）与 opencode（客户端累计观测）两家产；transcript 有 omp 不产；bgTracking 只有 agy。
     // ⚠ `opencode.model` 于 v1→v2 替换时由 unsupported **升为 native**（v2 的子代理
     // 跑在真子会话里并有权威自报模型）—— 此处随之改为钉死 native，防止被「顺手改回」。
+    // ⚠ `opencode.stats` 同样在 v2 升为 native（子会话逐步用量 + 客户端累计：
+    // 后台子代理在父回合收尾后产出的量由适配器携带并冲账）—— 一并钉死。
     expect(SUBAGENT_CARD_FIELD_IDS.map((f) => [f, SUBAGENT_CARD_FIELDS.claude[f].state])).toContainEqual(['stats', 'native']);
-    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'dsh'] as const) {
+    expect(SUBAGENT_CARD_FIELDS.opencode.stats.state).toBe('native');
+    for (const e of ['kimi', 'codex', 'omp', 'antigravity', 'dsh'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('unsupported');
     }
     expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('native');

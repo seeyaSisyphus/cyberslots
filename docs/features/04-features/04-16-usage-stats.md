@@ -162,4 +162,13 @@
   - **③ 研发规范沉淀** —— 根目录 `AGENTS.md` 固化沉淀第 280 条契约「用量趋势图横轴刻度时间瘦身与基轴同心微圆点契约（强制）」。
   - **④ 验证** —— `src/shared/dates.test.ts` 补充格式化单测；`UsageView.chart.test.tsx` 与 `UsageStatsTab.test.tsx` 双端分别补充同一自然日等宽 `HH:00` 格式与基轴刻度圆点数量、坐标与对齐断言；契约 203 可失败性反向自检已实测（断言改带斜杠即刻报红，还原即绿）；`npm run scope:check` 全绿。
 
+- **opencode v2 后台（异步）子代理 token 上报修复 + 子代理用量双计根治（2026-10-01，功能设计遗漏收口，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① 根因（功能设计遗漏）** —— v2 无「父会话汇总子代理用量」通道（子代理跑在自己的会话里），父回合收尾后到达的 `session.step.ended` 在适配器里被当场丢弃（旧实现只发一行 `log.warn`），真机实测单次后台子代理十万级 token 直接蒸发：用量看板、会话费用条、全局聚合全部少计整笔。
+  - **② 携带池 + 多时点冲账（`src/main/engine/opencode/OpencodeAdapter.ts`、`src/main/engine/EngineAdapter.ts`、`src/main/engine/SessionManager.ts`）** —— 适配器新增携带池 `backgroundUsage` 与消费型出口 `takeBackgroundUsage()`（`EngineAdapter` 可选成员，取出即清空）；`SessionManager.flushBackgroundUsage` 在**所有适配器消失点**冲账：`background.status` 归零（子代理终态主路径）、`turn.ended`、`close()`、`rehomeRuntime`（**必须显式传 adapter**——调用方先摘了 `s.adapter`，只读它会静默空转后随 dispose 丢账）、`suspendAdapter`、`engine-exited`、`disposeAll`，并挂进既有 30s 检查点 sweep（闪退窗口 ≤ 一个间隔）。
+  - **③ 台账行身份（刻意不带 turnId）** —— 冲账写成 `usageCheckpointLedger` 的**无 `turnId`** 行 + `bgFlushTs` 保证的单调 `ts`：借号（如 `max+1`）会与真实回合撞 `turn:<id>` merge 键造成后写覆盖先写（静默并账），无 turnId 是台账既有合法形态（退化为 `legacy:${ts}|…` 内容键）；幻影守卫 `isPhantomCheckpointRow` 对 `turnId === undefined` 短路返回 false，结构上不会误杀，`removeTurns` 也只按 turnId 过滤。
+  - **④ 子代理用量双计根治** —— 真机实测每步 `step.ended` 之后紧跟一条**等值**的 `usage.updated`，其差分恰等于该步值，两条 ingest 都入账会让第 2 步起每步计两遍（逐步 75120 + 差分 73360 对同一批调用）。新增 `sawStepUsage` 闸门（与父会话 `hasStepUsage` 同款）：该子代理一旦发过**非零**逐步值，累计差分只作兜底不再入账。
+  - **⑤ 卡面可见（`ToolCallContent.subagent.stats.totalTokens`）** —— 三处终态建卡共用 `subagentMetaFor()`：模型与自身消耗存**同一条按 callID 的记录**（避免「只带 stats 的帧」把 `model/modelSource` 整体顶掉）；只报 `totalTokens`（总上行含缓存 + 下行），**刻意不写** `totalToolUseCount`（本适配器掌握的是 API 调用数而非工具调用数，混标即撒谎）。
+  - **⑥ 不可冲账时如实播报** —— 新增 `CompatAuditKind 'usage-dropped'`（双端 i18n「用量丢失」/`Usage dropped`）：适配器带着未冲账残量被 dispose 时记审计 + 告警，绝不静默。
+  - **⑦ 验证** —— 真机探针（真 host + 真 server + 真后台子代理 + 真 `SessionManager` + 真台账落盘，**全程不发第二轮 prompt**）：冲账行与引擎自身子会话账**逐字段精确吻合**（`input = 子会话 input + cache.read`、`output = output + reasoning`），台账 1 行且 `turnId` 缺省，卡面 `stats.totalTokens` 同步可见 ⇒ 「无后续回合也不丢」成立；`SessionManager.checkpoint.test.ts` 覆盖冲账各接线点（override / engine-exited / suspend / sweep / close）、幂等与不覆盖、零量不建行、幻影守卫不误杀；`test/conformance/capability.subagentCard.test.ts` 的 opencode `model`/`stats` 两格由 unsupported 翻正为 native 并各带真探针。
+
 > [← 返回总览](../index.md)

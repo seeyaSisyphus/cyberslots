@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import { assert, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { EngineAdapter, InFlightUsageSnapshot } from './EngineAdapter';
-import type { EngineEvent, EngineId, SessionMeta, UsageStatsQuery } from '@shared/types';
+import type { EngineEvent, EngineId, SessionMeta, UsageInfo, UsageStatsQuery } from '@shared/types';
 import { estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { SessionManager } from './SessionManager';
 
@@ -1372,5 +1372,226 @@ describe('★ 删除路径的继承行过滤（审核发现：静默失效）', 
     const ids = onDisk.map((m) => m.id);
     expect(ids).toContain('session-from-B');
     expect(ids, 'A 的会话不该出现在 B 的目录里').not.toContain('session-from-A');
+  });
+});
+
+/**
+ * 「未入账后台用量」冲账（opencode v2 后台子代理的账）。
+ *
+ * 真机实测：父回合 `session.execution.succeeded` 之后 20+ 秒，后台子代理才产出
+ * `session.step.ended`（单次十万级 token）。适配器改为**携带**后由这里冲账 ——
+ * 本组锁住三件事：① 落成**无 turnId** 台账行（不与真实回合互踩）；
+ * ② 计入 `usageStats` 与 `sessionUsageCost`（两个消费点同源）；
+ * ③ 多次冲账不互相覆盖（ts 单调），且接线在 background.status 归零 / close 两处。
+ */
+describe('SessionManager 未入账后台用量冲账', () => {
+  /** 携带池 stub：`takeBackgroundUsage` 取一次即空（与真适配器同语义）。 */
+  function carryAdapter(usage: UsageInfo | undefined): { adapter: EngineAdapter; takes: () => number } {
+    let pending = usage;
+    let takes = 0;
+    return {
+      adapter: {
+        takeBackgroundUsage: () => {
+          takes++;
+          const u = pending;
+          pending = undefined;
+          return u;
+        },
+        dispose: async () => {},
+      } as unknown as EngineAdapter,
+      takes: () => takes,
+    };
+  }
+
+  const flush = (sm: SessionManager, sessionId: string, adapter?: EngineAdapter): void =>
+    (sm as unknown as { flushBackgroundUsage: (s: string, a?: EngineAdapter) => void }).flushBackgroundUsage(sessionId, adapter);
+
+  const childUsage: UsageInfo = {
+    inputTokens: 204_951,
+    outputTokens: 28,
+    cachedInputTokens: 1000,
+    apiCalls: 2,
+    byModel: [
+      { model: 'opencode/longcat-2.5-preview-free', inputTokens: 204_951, cachedInputTokens: 1000, outputTokens: 28, calls: 2 },
+    ],
+  };
+
+  it('★ 冲账落成**无 turnId** 台账行，并计入 usageStats 与会话费用条（同源）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'opencode', carryAdapter(childUsage).adapter);
+    flush(sm, 's1');
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    // 刻意不带 turnId：借号会与真实回合撞 `turn:<id>` merge 键（后写覆盖先写）。
+    expect(rows[0]!.turnId).toBeUndefined();
+    expect(rows[0]!.input).toBe(204_951);
+    expect(rows[0]!.cached).toBe(1000);
+    expect(rows[0]!.output).toBe(28);
+    expect(rows[0]!.calls).toBe(2);
+    expect(rows[0]!.model).toBe('opencode/longcat-2.5-preview-free');
+    // 消费点①：全局统计聚合。
+    expect(statsOf(sm).totals.inputTokens).toBe(204_951);
+    // 消费点②：会话费用条（台账行并入 ledger 合计）。
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 2, input: 204_951, output: 28, cached: 1000 });
+  });
+
+  it('★ 幂等与不覆盖：取出即空（第二次不建行）；两次真冲账各成一行（ts 单调）', async () => {
+    const sm = makeSM();
+    let pending: UsageInfo | undefined = childUsage;
+    const adapter = {
+      takeBackgroundUsage: () => {
+        const u = pending;
+        pending = undefined;
+        return u;
+      },
+      dispose: async () => {},
+    } as unknown as EngineAdapter;
+    injectSession(sm, 's1', 'opencode', adapter);
+    flush(sm, 's1');
+    flush(sm, 's1'); // 池已空 → 不建空行
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+    // 第二笔真用量（同一会话再次后台派发）→ 必须**另起一行**，绝不因
+    // `legacy:` 内容键相同而互相覆盖（ts 单调递增保证）。
+    pending = { inputTokens: 7, outputTokens: 1, apiCalls: 1 };
+    flush(sm, 's1');
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(2);
+    expect(rows.map((r) => r.input).sort((a, b) => Number(a) - Number(b))).toEqual([7, 204_951]);
+    expect(new Set(rows.map((r) => r.ts)).size).toBe(2);
+  });
+
+  it('★ 零量不建行（不产生 0 token 的噪声行）', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'opencode', carryAdapter({ inputTokens: 0, outputTokens: 0 }).adapter);
+    flush(sm, 's1');
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(0);
+  });
+
+  it('★ 适配器没有该通道（其它引擎）→ 空转，不影响既有路径', async () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'dsh', { snapshotInFlightUsage: () => null, dispose: async () => {} } as unknown as EngineAdapter);
+    expect(() => flush(sm, 's1')).not.toThrow();
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(0);
+  });
+
+  it('★ 接线：background.status 归零才冲账（未归零不冲）；turn.ended 兜底再冲一次', () => {
+    const sm = makeSM();
+    injectSession(sm, 's1', 'opencode', carryAdapter(childUsage).adapter);
+    const spy = vi.spyOn(sm as unknown as { flushBackgroundUsage: () => void }, 'flushBackgroundUsage');
+    const emit = (e: EngineEvent): void => (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent('s1', e);
+    // 子代理仍在跑（alive=1）→ 不冲（账还没到）。
+    emit({ type: 'background.status', change: 'started', alive: 1, pending: 0 });
+    expect(spy).not.toHaveBeenCalled();
+    // 归零 = 引擎侧后台工作收口 → 冲。
+    emit({ type: 'background.status', change: 'terminated', alive: 0, pending: 0 });
+    expect(spy).toHaveBeenCalledTimes(1);
+    // 回合收尾是第二道口（兜住账本未归零但引擎已不再产出的残量）。
+    track(sm, 's1', { type: 'turn.ended', turnId: 3, stopReason: 'background', usage: { inputTokens: 5, outputTokens: 1 } });
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it('★ 接线：close() 在 dispose 之前冲账（此后永无回合，最后一道口）', async () => {
+    const sm = makeSM();
+    const { adapter } = carryAdapter(childUsage);
+    injectSession(sm, 's1', 'opencode', adapter);
+    const spy = vi.spyOn(sm as unknown as { flushBackgroundUsage: () => void }, 'flushBackgroundUsage');
+    await sm.close('s1');
+    expect(spy).toHaveBeenCalledWith('s1');
+    await flushLedger(sm);
+    // 冲账确实落了行（close 之后台账仍在 —— 它是删除/回退也不丢账的通道）。
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+  });
+
+  it('★ 显式传入 adapter 时，即使 s.adapter 已被摘掉也照常冲账（rehome/挂起/引擎退出三条路的共同前提）', async () => {
+    // 回归锚点（审核发现 P0）：热重启/挂起/engine-exited 都在调用前把 `s.adapter`
+    // 置空，若冲账只读 `s.adapter` 就恒空转，紧接着 dispose 把携带池一起带走 ——
+    // 整笔真实消耗永久消失。故这里钉死「override 必须生效」。
+    const sm = makeSM();
+    const { adapter } = carryAdapter(childUsage);
+    injectSession(sm, 's1', 'opencode'); // 注意：s.adapter 缺席
+    flush(sm, 's1', adapter);
+    await flushLedger(sm);
+    const rows = checkpointRows(sm, 's1');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.input).toBe(204_951);
+  });
+
+  it('★ 接线：engine-exited（引擎进程已死）也先冲账再摘 adapter', async () => {
+    const sm = makeSM();
+    const { adapter, takes } = carryAdapter(childUsage);
+    injectSession(sm, 's1', 'opencode', adapter);
+    (sm as unknown as { onEngineEvent: (s: string, e: EngineEvent) => void }).onEngineEvent('s1', {
+      type: 'session.status',
+      status: 'idle',
+      detail: 'engine-exited',
+    });
+    expect(takes()).toBe(1);
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+  });
+
+  it('★ 周期 sweep 也携带池兜底（闪退窗口 ≤ 一个检查点间隔），且无在途回合时照跑', async () => {
+    const sm = makeSM();
+    const { adapter } = carryAdapter(childUsage);
+    injectSession(sm, 's1', 'opencode', adapter);
+    // 无在途回合（inFlightTurn 空）—— 旧版 sweep 会在第一行就 return，池永远等不到兜底。
+    (sm as unknown as { sweepUsageCheckpoints: () => void }).sweepUsageCheckpoints();
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+  });
+
+  it('★ 幻影守卫不误杀无 turnId 冲账行（即便五元组与某条权威行全等）', async () => {
+    // 冲账行刻意不带 turnId，其身份靠 `legacy:${ts}|…` 内容键 + 唯一 ts。而幻影守卫
+    // （`usage/phantomCheckpointRows`）的第一条判据就是 `turnId === undefined → false`
+    // （短路，先于判据 2/3），故这类行**结构上不可能**被判成「上一回合的重复副本」。
+    // 本用例把它钉死：权威来源存在时守卫确实跑了，而冲账行仍在两个消费点里计钱。
+    const sm = makeSM();
+    const amount = { inputTokens: 300, outputTokens: 100, cachedInputTokens: 50, apiCalls: 4 };
+    injectSession(sm, 's1', 'opencode', carryAdapter(amount).adapter);
+    // 权威行（消息文件 turn_end）：**五元组与冲账行完全相同** —— 最容易被误判成副本的形态。
+    const msgDir = join(state.dir, 'messages');
+    mkdirSync(msgDir, { recursive: true });
+    const ts = Date.now() - 1_000;
+    writeFileSync(
+      join(msgDir, 's1.json'),
+      JSON.stringify([
+        { kind: 'user', id: 'q1', turnId: 11, text: 'hi', createdAt: ts - 1_000 },
+        {
+          kind: 'turn_end',
+          id: 't1',
+          turnId: 11,
+          stopReason: 'end_turn',
+          createdAt: ts,
+          usage: { inputTokens: 300, outputTokens: 100, cachedInputTokens: 50, apiCalls: 4 },
+          modelId: 'deepseek-chat',
+        },
+      ]),
+      'utf8',
+    );
+    flush(sm, 's1');
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
+    // 消费点①：会话费用条 —— 台账行照常并入（没被当幻影剔掉）。
+    expect(sm.sessionUsageCost('s1')!.ledger).toEqual({ calls: 4, input: 300, output: 100, cached: 50 });
+    // 消费点②：全局统计聚合 —— 权威行 + 冲账行**各自计一次**（它们是两笔真实消耗：
+    // 一个来自父会话的回合，一个来自后台子代理；五元组相同纯属本用例刻意构造）。
+    expect(statsOf(sm).totals.inputTokens).toBe(600);
+  });
+
+  it('★ 接线：挂起（idle 回收 / 子代理配置换届）也先冲账再 dispose', async () => {
+    // 池非空恰出现在「看起来空闲」的状态（回合已收尾、账本已归零、status=idle），
+    // 而 canSuspendAdapter 只看 bgAlive/bgPending —— 故挂起路径必须自己冲账。
+    const sm = makeSM();
+    const { adapter } = carryAdapter(childUsage);
+    injectSession(sm, 's1', 'opencode', adapter);
+    const s = (sm as unknown as { sessions: Map<string, unknown> }).sessions.get('s1');
+    (sm as unknown as { suspendAdapter: (s: unknown, reason: string) => void }).suspendAdapter(s, 'probe');
+    await flushLedger(sm);
+    expect(checkpointRows(sm, 's1')).toHaveLength(1);
   });
 });

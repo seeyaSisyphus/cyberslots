@@ -46,18 +46,19 @@ const EMIT_EVIDENCE: Record<string, RegExp> = {
   goalState: /type: 'goal\.update'/,
   swarmState: /type: 'swarm\.update'/,
   // 子代理卡两条产出路径：① 直接 emit `tool.upsert`（agy/kimi 等）；
-  // ② 经共享构造器 `buildToolCard` 产卡（kimi 部分路径 / claude / codex）。
+  // ② 经共享构造器 `buildToolCard` 产卡（kimi 部分路径 / claude / codex / dsh）。
   // 子代理卡的**精确**判据（不是任意 tool.upsert —— 那是通用工具卡）：
-  //   · `toolKind: 'task'`（kimi/codex/opencode/omp/agy 的字面量形态）；
+  //   · `toolKind: 'task'`（kimi/codex/opencode/omp/agy/dsh 的字面量形态）；
   //   · `toolKind: subagent ? 'task' : kind`（claude 的三元形态，实测 2895 行）；
   //   · `type: 'subagents.update'`（角色配置回执族，codex/claude 另有）。
-  // ⚠ 不能只认 `'task'`：dsh 的 `'task'` 是 **backgroundKind（回合收尾原因）**，
-  //   与子代理卡无关 —— 这正是「按字面量宽搜会假阳性」的实例。
+  // ⚠ 不能只认 `'task'`：dsh 的 `'task'` 还出现在 **backgroundKind（回合收尾原因）**
+  //   与 `mapToolKind` 之外的地方 —— 但卡面判据只认 `toolKind: 'task'` 这个键值对。
   subagentCards: /toolKind:\s*(?:subagent\s*\?\s*)?'task'|type: 'subagents\.(update|conflict)'/,
-  // 字段级细化面：证据 = 「该引擎走统一捕获器产出任务书」**或**「该引擎是唯一需要
-  // 显式标注无终态通道的 agy」。刻意**不含** `toolKind:'task'`（那会把 dsh 之外的一切
-  // 都算命中，失去区分力）也不含 `buildToolContent`（dsh 有它 —— 那是普通工具卡构造）。
-  // 逐引擎实测：五家 native 经 captureTaskPrompt；agy 命中 bgTracking:'detached'；dsh 两者皆无。
+  // 字段级细化面：证据 = 「该引擎走统一捕获器产出任务书」**或**「该引擎如实标注了
+  // 字段缺席」。刻意**不含** `toolKind:'task'`（那会把 dsh 之外的一切都算命中，
+  // 失去区分力）也不含 `buildToolContent`（各家都有它 —— 那是普通工具卡构造）。
+  // 逐引擎实测：五家 native 经 captureTaskPrompt；agy 命中 bgTracking:'detached'；
+  // dsh 两者都有（任务书走统一捕获器、mode='unknown' 的子代理标 detached）。
   subagentCardFields: /captureTaskPrompt|bgTracking:\s*'detached'/,
   thinkingTier: /type: 'thinking\.update'/,
   steerAck: /type: 'steer\.confirmed'/,
@@ -115,25 +116,31 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(readSrc('antigravity')).not.toMatch(/type: 'background\.status'/);
     // backgroundLedger：dsh 无发射点。
     expect(readSrc('dsh')).not.toMatch(/type: 'background\.status'/);
-    // subagentCards：dsh 的 mapToolKind 无 'task' 类 → 不产子代理卡。
-    expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('unsupported');
-    expect(readSrc('dsh')).not.toMatch(/return 'task'/);
-    // subagentCardFields（字段级细化）：dsh 不产（与 subagentCards 同源）；agy 产卡
-    // 故 native（**不是 emulated** —— 它没有「客户端补出缺失字段」的降级路径，字段缺席
-    // 是协议事实）。证据正则的两端都钉死：五家经 captureTaskPrompt、agy 走 detached、
-    // dsh 两者皆无。防日后有人把正则改宽（例如加回 `toolKind:'task'`）时这里先炸。
-    expect(ENGINE_CAPABILITIES.dsh.subagentCardFields.state).toBe('unsupported');
+    // subagentCards：dsh 经 subagent 工具调用开子代理卡（toolKind='task'）。
+    expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('native');
+    expect(readSrc('dsh')).toMatch(/toolKind:\s*'task'/);
+    // subagentCardFields（字段级细化）：dsh 产卡且**如实标注缺席字段** —— 走统一捕获器
+    // 拿任务书、对 mode='unknown' 的子代理标 detached。四格 native / 四格 unsupported
+    // 的逐格理由在 `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
+    expect(ENGINE_CAPABILITIES.dsh.subagentCardFields.state).toBe('native');
     expect(ENGINE_CAPABILITIES.antigravity.subagentCardFields.state).toBe('native');
-    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude'] as const) {
+    for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
       expect(ENGINE_CAPABILITIES[e].subagentCardFields.state, `${e}.subagentCardFields`).toBe('native');
       expect(readSrc(e), `${e} 应有 captureTaskPrompt`).toMatch(/captureTaskPrompt/);
     }
-    expect(readSrc('dsh')).not.toMatch(/captureTaskPrompt/);
-    expect(readSrc('dsh')).not.toMatch(/bgTracking:\s*'detached'/);
-    // steerAck：只有 codex / dsh 声明 native（真发 steer.confirmed）。
+    // dsh 的 detached 标：mode='unknown' 的子代理（无终态通道）如实标注。
+    expect(readSrc('dsh')).toMatch(/bgTracking:\s*'detached'/);
+    // dsh **产**子代理过程流（结算后读子会话补 progress.transcript，2026-09-30 起）；
+    // 但**仍不产**用量（stats 面 unsupported）—— 不得凭空写出来。
+    expect(readSrc('dsh')).toMatch(/progress:/);
+    expect(readSrc('dsh')).not.toMatch(/stats:/);
+    // steerAck：codex / dsh / **opencode** 声明 native（真发 steer.confirmed）。
+    // opencode 2026-09-30 接入 v2 原生 steer：`session.inbox.delivered`（带 inboxID）
+    // 即确认锚点 —— 该事件在 `KNOWN_IGNORED_SSE` 里已被移出并改为真处理。
     expect(ENGINE_CAPABILITIES.codex.steerAck.state).toBe('native');
     expect(ENGINE_CAPABILITIES.dsh.steerAck.state).toBe('native');
-    for (const e of ['kimi', 'opencode', 'omp', 'claude', 'antigravity'] as const) {
+    expect(ENGINE_CAPABILITIES.opencode.steerAck.state).toBe('native');
+    for (const e of ['kimi', 'omp', 'claude', 'antigravity'] as const) {
       expect(ENGINE_CAPABILITIES[e].steerAck.state, `${e}.steerAck`).toBe('emulated');
     }
   });

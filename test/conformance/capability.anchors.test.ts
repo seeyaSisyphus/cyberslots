@@ -389,18 +389,29 @@ describe('锚点 · codex', () => {
 
 // ---------------------------------------------------------------- opencode
 
-function opencode(): { adapter: OpencodeAdapter; as: { sessionID: string; onSse: (e: unknown) => void }; events: EngineEvent[]; calls: Array<{ path: string }> } {
+function opencode(): { adapter: OpencodeAdapter; as: { sessionID: string; onSse: (e: unknown) => void }; events: EngineEvent[]; calls: Array<{ path: string; body?: string }> } {
   const events: EngineEvent[] = [];
-  const calls: Array<{ path: string }> = [];
-  vi.stubGlobal('fetch', (url: string) => {
-    calls.push({ path: String(url) });
+  const calls: Array<{ path: string; body?: string }> = [];
+  vi.stubGlobal('fetch', (url: string, init?: { body?: string }) => {
+    // body 也要留痕：`steer` 的判据正是「prompt 载荷带了 delivery:"steer"」，
+    // 只记 path 会让该断言无从落地（夹具不覆盖新字段 = 漏接线永远不报错）。
+    calls.push({ path: String(url), body: init?.body });
+    // **回显客户端自带 id**：真机实测（v2.0.20）带 `id` 投递时回执精确回显该 id，
+    // 夹具不模拟这一点就会让「锚点前置」在锚点里失真（且触发 id 不一致的漂移审计）。
+    let echoed = 'forked-1';
+    try {
+      const sent = init?.body ? (JSON.parse(init.body) as { id?: string }) : undefined;
+      if (sent?.id) echoed = sent.id;
+    } catch { /* 非 JSON body：保持默认 */ }
     return Promise.resolve({
       ok: true,
       status: 200,
       // v2 的 api() 走 text + 首字节判 HTML 假成功 → 夹具必须给 text()，
       // 只给 json() 会让所有响应被当成空数据（假绿形态）。
-      text: () => Promise.resolve(JSON.stringify({ data: { id: 'forked-1' } })),
-      json: () => Promise.resolve({ data: { id: 'forked-1' } }),
+      // `delivery:"steer"` 与真机回执同形（**真机每条回执都带它**）：缺了会让
+      // `steer()` 的「引擎降级为 queue」分支在锚点里永不执行 = 假绿。
+      text: () => Promise.resolve(JSON.stringify({ data: { id: echoed, delivery: 'steer' } })),
+      json: () => Promise.resolve({ data: { id: echoed, delivery: 'steer' } }),
     });
   });
   // `compact()` 走 ensureLive() → host.ensure()；桩必须给 ensure（真测同款）。
@@ -1024,21 +1035,52 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     await adapter.dispose();
   });
 
-  it('opencode 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
-    const { adapter } = opencode();
-    expect(adapter.steer).toBeUndefined();
+  it('opencode.steer：prompt 带 delivery:"steer" 注入在途回合（200 + Inbox 回执 → true）', async () => {
+    const { adapter, as, calls, events } = opencode();
+    // 无在途回合 → 绝不注入（调用方按「不支持」同款降级）。
+    await expect(adapter.steer('补一句')).resolves.toBe(false);
+    // 起跑一个回合（turnDone 置位 = 有可注入的对象）。
+    const p = (adapter as unknown as { runTurn: (path: string, body: Record<string, unknown>) => Promise<void> }).runTurn(
+      '/api/session/s1/prompt',
+      { text: 'hi' },
+    );
+    await Promise.resolve();
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    const steerCall = calls.filter((c) => c.path.includes('/prompt')).at(-1)!;
+    expect(steerCall.body).toContain('"delivery":"steer"');
+    // **不建新回合**：steer 属当前回合，若走 runTurn 会多一次 turn.started。
+    expect(of(events, 'turn.started')).toHaveLength(1);
+    as.onSse(ocSse('session.execution.succeeded'));
+    await p;
+    void adapter.dispose();
+  });
+
+  it('opencode.steerAck：session.inbox.delivered 命中 inboxID → steer.confirmed', async () => {
+    const { adapter, as, events } = opencode();
+    const p = (adapter as unknown as { runTurn: (path: string, body: Record<string, unknown>) => Promise<void> }).runTurn(
+      '/api/session/s1/prompt',
+      { text: 'hi' },
+    );
+    await Promise.resolve();
+    await adapter.steer('补一句', undefined, 'q-1');
+    // 夹具回显客户端自带 id（= `msg_` + 队列项 id）→ 确认锚点即该 id。
+    as.onSse(ocSse('session.inbox.delivered', { inboxID: 'msg_q-1' }));
+    const confirms = of(events, 'steer.confirmed');
+    expect(confirms).toHaveLength(1);
+    // 契约字段是**渲染层给的那条 id**（SessionManager 的待回显登记按它归键），
+    // 不是引擎的 inboxID —— 两者必须映射对。
+    expect(confirms[0]!.messageId).toBe('q-1');
+    // 别的输入被消费（普通提问也会发 delivered）绝不误报成我们的确认。
+    as.onSse(ocSse('session.inbox.delivered', { inboxID: 'someone-else' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(1);
+    as.onSse(ocSse('session.execution.succeeded'));
+    await p;
     void adapter.dispose();
   });
 
   it('opencode 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）', () => {
     const { adapter } = opencode();
     expect(adapter.setSubagentModels).toBeUndefined();
-    void adapter.dispose();
-  });
-
-  it('opencode 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
-    const { adapter } = opencode();
-    expect(adapter.steerConfirmable).toBeUndefined();
     void adapter.dispose();
   });
 
