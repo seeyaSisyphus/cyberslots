@@ -21,7 +21,7 @@ codex/KAP 走 `toolName='subagent' + toolKind='task'`。
 
 | 字段 | 要求 |
 |---|---|
-| `content.taskPrompt` | 引擎线网上**真实派发入参**。经 `@shared/subagentTranscript` 的 `captureTaskPrompt()` 统一捕获：只认字面字符串且 trim 非空（绝不 `String(v)` 造 `[object Object]`），超长按 `truncateMiddle` 截到 `TASK_PROMPT_MAX`（64KB） |
+| `content.taskPrompt` | 引擎线网上**真实派发入参**。经 `@shared/subagentTranscript` 的 `captureTaskPrompt()` 统一捕获：只认字面字符串且 trim 非空（绝不 `String(v)` 造 `[object Object]`）。**不计大小全文产出**（2026-09-23 数据层整体去截断后，`TASK_PROMPT_MAX` 与 `truncateMiddle` 的调用点已从共享件删除），`taskPromptTruncated` 恒 `false` —— 该旗标置真的唯一来源是**引擎侧 preview 兜底**（如 codex `thread/started` 的不完整摘要） |
 | `content.taskPromptTruncated` | **显式布尔**恒与任务书一起给出 —— 消费端据此提示「已截断」，不靠正文省略号反推 |
 | `content.subagent.agentType` | 角色/类型名（claude `subagent_type`、KAP `agent_name`、omp `agent`）。**必须保活**：只带 model 的增量帧不得把它顶掉 |
 | `content.subagent.{model,modelsUsed,stats}` | 模型徽标与统计（tok / 耗时 / 工具数） |

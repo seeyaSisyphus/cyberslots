@@ -15,6 +15,7 @@ import { join } from 'node:path';
 
 import type { EngineId } from '../src/shared/types';
 import { ENGINE_PARITY, ENGINE_PARITY_FACES, LEGACY_BASELINE_ENGINES, PARITY_ENGINES, type Cell, type Face, type Probe } from './engineParity.matrix';
+import { collectCapabilityRules } from './engineCapability.rules';
 
 /** 仓库根 = 进程 cwd。**刻意不用 `import.meta.dirname`** —— 本模块会被
  *  `.agents/skills/engine-onboard/parity-report.mjs` 用 esbuild 打包后 import，
@@ -406,11 +407,19 @@ export function collectReport(opts?: {
   const all = [...collectViolations(opts), ...collectDenyViolations()];
   // 端内「窗口/阈值接线」核对只在读**真实仓库**时跑：注入合成样本的自检（G0/G1/G2、
   // legacy 机制）不该被真实文件的违例污染。
-  if (!opts) all.push(...collectRenderWindowViolations());
+  if (!opts) {
+    all.push(...collectRenderWindowViolations());
+    // 能力面规则（Phase 3）：锚点存在性 / 声明↔源码 / 消费点 / 静默 stub / legacy 棘轮。
+    // 同样只在真实仓库跑（自检由 engineCapability.rules 的合成样本覆盖）。
+    all.push(...collectCapabilityRules());
+  }
   for (const v of all) {
     // 粗探针的「未命中」不足以定性（大文件里引擎名可能因无关理由缺席），
     // 归入弱提示；legacy 是已登记的存量借款，同样只提示。
     if (v.code === 'WEAK_PROBE_MISS' || v.code === 'LEGACY_DEBT') warnings.push(v);
+    // 已登记的「无消费点」位（`fork`：该能力对所有引擎恒可用，UI 无需按位门控）
+    // 归弱提示；**未登记**的死字段仍是硬违例（新增位没人用会立刻红）。
+    else if (v.code === 'CAPABILITY_CONSUMED_WAIVED') warnings.push(v);
     // `LEGACY_NOT_FOR_NEW_ENGINE` **刻意不进弱提示** —— 它就是要当硬违例。
     else violations.push(v);
   }

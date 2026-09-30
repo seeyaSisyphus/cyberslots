@@ -290,6 +290,25 @@ export const ENGINE_PARITY_FACES: readonly Face[] = [
     probe: { kind: 'binding-object', file: 'src/renderer/src/components/TrustDialog.tsx', binding: 'TRUST_CONSEQUENCE_KEY' },
     stage: 'P3',
   },
+
+  // ------------------------------------------- 能力面（Phase 3 新增两类 face）
+  // ⚠ 这两面**不从声明生成**（期望与探针同源即门禁自证失效）：矩阵只登记
+  // 「该引擎在能力面上被提到了」，逐格真伪由 `engineCapability.rules.ts` 的规则核对
+  // （锚点存在性 / 声明↔源码 / 消费点 / 静默 stub / legacy 棘轮）。
+  {
+    id: 'capability.matrix',
+    kind: 'registry',
+    consequence: '★ 该引擎在能力面总表（engineCapabilities）里没有逐面三态表态 → 新引擎接入时能力面靠猜，漏接静默退化成「不支持」',
+    probe: { kind: 'binding-object', file: 'src/shared/engineCapabilities.ts', binding: 'ENGINE_CAPABILITIES' },
+    stage: 'P2',
+  },
+  {
+    id: 'capability.consumed',
+    kind: 'registry',
+    consequence: '★ 声明的能力位没有任何 UI/编排消费点 → 死字段（声明了没人用，形同虚设）',
+    probe: { kind: 'file-presence', file: 'test/engineCapability.rules.ts', pattern: 'CAPABILITY_CONSUMER_FILES' },
+    stage: 'P2',
+  },
 ];
 
 export type FaceId = (typeof ENGINE_PARITY_FACES)[number]['id'];
@@ -324,6 +343,13 @@ export const LEGACY_BASELINE_ENGINES: readonly EngineId[] = [
   'claude',
   'dsh',
 ];
+
+/**
+ * **legacy 格计数基线（棘轮）** —— 契约 205 棘轮纪律：借款只许还、不许添。
+ * `collectLegacyRatchet` 断言全表 legacy 格**计数单调不升**；还清一笔就下调这里
+ * （下调本身是进步，不设下限）。当前 3 格全部是 antigravity 的存量借款（冻结面）。
+ */
+export const LEGACY_CELL_BASELINE = 3;
 
 const R = { kind: 'registered' } as const;
 const W = (reason: string): Cell => ({ kind: 'waived', reason });
@@ -574,4 +600,9 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   },
   'fallback.planStreamsAsText': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
   'fallback.trustConsequence': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+
+  // 能力面：**逐引擎都必须表态**（新引擎漏填 = G0 直接红）。
+  // 这两面的真伪由 engineCapability.rules 核对，矩阵只保证「引擎被提到」。
+  'capability.matrix': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
+  'capability.consumed': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
 };

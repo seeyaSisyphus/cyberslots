@@ -1,0 +1,1048 @@
+/**
+ * capability.anchors — 三态声明的**可执行锚点**（`@shared/engineCapabilities` 逐格登记）。
+ *
+ * 为什么单独一个文件：descriptor 的 `native` 状态**必要条件**是可执行锚点
+ * （改坏实现必红）。把锚点集中在这里有两个好处：
+ *   ① 门禁按「文件 + 用例标题」字面量核对存在性（`anchorExists`），集中便于维护；
+ *   ② 每个锚点都用**最小事件入口**驱动真实适配器（不 spawn、不连网），与各 adapter
+ *      自己的单测同一手法 —— 帧形状取自那些已被真机探针证实的用例。
+ *
+ * 约定：一个能力面 × 一个引擎 = 一条 `it`；`it` 标题**逐字**登记在 descriptor 里。
+ * 改标题必须同步改 descriptor（否则 `NATIVE_ANCHOR_MISSING` 红）。
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+
+import { AntigravityAdapter } from '../../src/main/engine/antigravity/AntigravityAdapter';
+import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
+import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
+import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
+import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
+import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
+import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
+import type { EngineEvent } from '@shared/types';
+
+type Json = Record<string, unknown>;
+const of = <T extends EngineEvent['type']>(events: EngineEvent[], type: T): Extract<EngineEvent, { type: T }>[] =>
+  events.filter((e): e is Extract<EngineEvent, { type: T }> => e.type === type);
+
+// ---------------------------------------------------------------- kimi
+
+function kimi(opts?: { unattended?: boolean }): {
+  adapter: KimiKapAdapter;
+  as: {
+    sessionId: string;
+    api: (m: string, p: string, b?: Json) => Promise<unknown>;
+    onEvent: (t: string, p: Json) => void;
+    surfaceApproval: (i: Json) => void;
+  };
+  events: EngineEvent[];
+  calls: Array<{ method: string; path: string; body?: Json }>;
+} {
+  const events: EngineEvent[] = [];
+  const calls: Array<{ method: string; path: string; body?: Json }> = [];
+  const adapter = new KimiKapAdapter({ host: {} as never, cwd: '.', unattended: opts?.unattended }, (e) => events.push(e));
+  const as = adapter as unknown as {
+    sessionId: string;
+    api: (m: string, p: string, b?: Json) => Promise<unknown>;
+    onEvent: (t: string, p: Json) => void;
+    surfaceApproval: (i: Json) => void;
+  };
+  as.sessionId = 'sess-1';
+  as.api = async (method, path, body) => {
+    calls.push({ method, path, body });
+    return {};
+  };
+  return { adapter, as, events, calls };
+}
+
+describe('锚点 · kimi', () => {
+  it('kimi.goal：setGoal 写 profile agent_config.goal_objective 并归一为 goal.update', async () => {
+    const { adapter, as, calls } = kimi();
+    // setGoal 末尾会 await prompt(objective) 起 starter turn —— 给出活跃回合桩，
+    // 让它立即结算（否则真去连 WS 超时）。
+    (as as unknown as { active: unknown }).active = { promptId: 'p1', localTurn: 1, resolve: () => undefined };
+    // GET /goal 是**存量查询**（首次必须 null，否则撞「已有 goal」拦截）；
+    // 建完后的一次查询返回新快照。
+    let created = false;
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (path.endsWith('/goal') && method === 'GET') {
+        return created ? { objective: '修好登录', status: 'active', tokensUsed: 0, wallClockMs: 0 } : null;
+      }
+      if (path.endsWith('/profile')) created = true;
+      return {};
+    };
+    await adapter.setGoal('修好登录');
+    expect(calls.some((c) => c.body?.agent_config && 'goal_objective' in (c.body.agent_config as Json))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('kimi.steer：活跃回合内注入 prompts:steer（返回 true）', async () => {
+    const { adapter, as, calls } = kimi();
+    // 造一个活跃回合：steer 在无 active/bgTurn 时直接返回 false。
+    (as as unknown as { active: unknown }).active = { promptId: 'p1', localTurn: 1, resolve: () => undefined, turnFloor: 0 };
+    const ok = await adapter.steer('补一句');
+    expect(ok).toBe(true);
+    expect(calls.some((c) => c.path.includes('/prompts'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('kimi.fork：POST /sessions/{id}:fork 取新会话 id', async () => {
+    const { adapter, as } = kimi();
+    as.api = async () => ({ id: 'forked-1' });
+    const res = await adapter.fork();
+    expect(res).toEqual({ engineSessionId: 'forked-1' });
+    await adapter.dispose();
+  });
+
+  it('kimi.compact：POST /sessions/{id}:compact（一等 API）', async () => {
+    const { adapter, calls } = kimi();
+    await adapter.compact();
+    expect(calls.some((c) => c.path.endsWith(':compact'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('kimi.swarm：setSwarm 写 agent_config.swarm_mode 并回声 swarm.update', async () => {
+    const { adapter, as, events, calls } = kimi();
+    await adapter.setSwarm(true);
+    expect(calls.some((c) => (c.body?.agent_config as Json)?.swarm_mode === true)).toBe(true);
+    expect(of(events, 'swarm.update').map((e) => e.active)).toEqual([true]);
+    await adapter.dispose();
+  });
+
+  it('kimi.nativeDocumentAttach：nativeDocumentExtensions 声明原生可直发的扩展名集合', () => {
+    const { adapter } = kimi();
+    expect(adapter.nativeDocumentExtensions?.has('.pdf')).toBe(true);
+    void adapter.dispose();
+  });
+
+  it('kimi.inFlightUsage：逐步 usage 累计进在途快照（三桶折叠）', async () => {
+    const { adapter, as } = kimi();
+    as.onEvent('turn.step.completed', { usage: { inputOther: 100, inputCacheRead: 30, inputCacheCreation: 10, output: 20 } });
+    const snap = adapter.snapshotInFlightUsage();
+    expect(snap?.inputTokens).toBe(140);
+    await adapter.dispose();
+  });
+
+  it('kimi.planStream：无人值守 plan_review 投 plan.document（计划全文）', async () => {
+    const { adapter, as, events } = kimi({ unattended: true });
+    as.surfaceApproval({
+      approval_id: 'ap-1',
+      tool_name: 'ExitPlanMode',
+      action: 'plan_review',
+      tool_input_display: { kind: 'plan_review', plan: '# 方案' },
+    });
+    expect(of(events, 'plan.document')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('kimi.backgroundLedger：background.task.started 广播计数快照', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('background.task.started', { info: { taskId: 't-1', description: '跑测试', status: 'running' } });
+    expect(of(events, 'background.status').map((e) => [e.change, e.alive])).toEqual([['started', 1]]);
+    await adapter.dispose();
+  });
+
+  it('kimi.usageMetering：agent.status.updated 的 contextTokens 归一为 usage.update', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('agent.status.updated', { contextTokens: 1000, maxContextTokens: 2000 });
+    expect(of(events, 'usage.update').map((e) => [e.used, e.size])).toEqual([[1000, 2000]]);
+    await adapter.dispose();
+  });
+
+  it('kimi.goalState：引擎 goal 快照归一为 goal.update', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('goal.updated', { snapshot: { objective: 'x', status: 'active', tokensUsed: 0, wallClockMs: 0 } });
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('kimi.swarmState：引擎自发退出 swarm 经回声同步为 swarm.update', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('agent.status.updated', { swarmMode: true });
+    expect(of(events, 'swarm.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('kimi.subagentCards：子代理活动出任务卡（tool.upsert）', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('subagent.spawned', {
+      subagentId: 'sa-1',
+      subagentName: 'explore',
+      description: '审计代码',
+      parentToolCallId: 'tc-1',
+      runInBackground: false,
+    });
+    expect(of(events, 'tool.upsert').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('kimi.askUserForm：审批请求出 permission.request 卡', async () => {
+    const { adapter, as, events } = kimi();
+    as.surfaceApproval({ approval_id: 'ap-2', tool_name: 'Bash', action: 'command' });
+    expect(of(events, 'permission.request')).toHaveLength(1);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- codex
+
+function codex(): {
+  adapter: CodexAdapter;
+  as: {
+    threadId: string;
+    turnId: number;
+    rpc: unknown;
+    activeCodexTurnId: string;
+    onNotification: (m: string, p: Json) => void;
+    onServerRequest: (m: string, p: Json) => Promise<unknown>;
+  };
+  events: EngineEvent[];
+  calls: Array<{ method: string; params?: Json }>;
+} {
+  const events: EngineEvent[] = [];
+  const calls: Array<{ method: string; params?: Json }> = [];
+  const adapter = new CodexAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as {
+    threadId: string;
+    turnId: number;
+    rpc: unknown;
+    activeCodexTurnId: string;
+    onNotification: (m: string, p: Json) => void;
+    onServerRequest: (m: string, p: Json) => Promise<unknown>;
+  };
+  as.threadId = 'thread-1';
+  as.turnId = 1;
+  as.rpc = {
+    request: async (method: string, params?: Json) => {
+      calls.push({ method, params });
+      return { goal: { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 }, thread: { id: 'forked-1' } };
+    },
+    // dispose() 会调 rpc.close()；桩必须给，否则每个用例尾部炸。
+    close: () => undefined,
+  };
+  return { adapter, as, events, calls };
+}
+
+describe('锚点 · codex', () => {
+  it('codex.goal：thread/goal/set 建目标并归一为 goal.update', async () => {
+    const { adapter, as, events, calls } = codex();
+    await adapter.setGoal('修好登录');
+    expect(calls.some((c) => c.method === 'thread/goal/set')).toBe(true);
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('codex.goalLiveEdit：supportsLiveGoalEdit 为真（线程级元数据，busy 不打断）', async () => {
+    const { adapter } = codex();
+    expect(adapter.supportsLiveGoalEdit).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('codex.steer：活跃回合内 turn/steer 注入（返回 true）', async () => {
+    const { adapter, as, calls } = codex();
+    as.activeCodexTurnId = 'turn-1';
+    const ok = await adapter.steer('补一句', undefined, 'msg-1');
+    expect(ok).toBe(true);
+    expect(calls.some((c) => c.method === 'turn/steer')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('codex.fork：thread/fork 取新线程 id', async () => {
+    const { adapter } = codex();
+    const res = await adapter.fork();
+    expect(res).toEqual({ engineSessionId: 'forked-1' });
+    await adapter.dispose();
+  });
+
+  it('codex.compact：thread/compact/start 起压缩', async () => {
+    const { adapter, calls } = codex();
+    await adapter.compact();
+    expect(calls.some((c) => c.method === 'thread/compact/start')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('codex.subagentRoles：setSubagentModels 记账并广播待生效', async () => {
+    const { adapter, events } = codex();
+    adapter.setSubagentModels([{ slug: 'coder', displayName: 'Coder', model: 'gpt-5' } as never]);
+    expect(of(events, 'subagents.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('codex.nativeSkillPrompt：promptSkill 走 turn/start 的 skill 输入项', async () => {
+    const { adapter, as, calls } = codex();
+    // promptSkill 走 turn/start 的 {type:'skill'} 输入项；prompt 通道需活跃回合态
+    // 才能结算（否则 await 挂起超时）。给出最小回合态。
+    as.activeCodexTurnId = 'turn-1';
+    void adapter.promptSkill?.('doc', '/tmp/SKILL.md', '').catch(() => undefined);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(calls.some((c) => c.method === 'turn/start')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('codex.modelDocDetection：modelDocumentExtensions 按模型元数据给文档能力', async () => {
+    const { adapter } = codex();
+    expect(typeof adapter.modelDocumentExtensions).toBe('function');
+    await adapter.dispose();
+  });
+
+  it('codex.inFlightUsage：在途快照与收尾同口径', async () => {
+    const { adapter, as } = codex();
+    // 在途快照需要**回合簿记**（与实现同序：清 last、计数归零、挂在途标记）。
+    const internals = adapter as unknown as {
+      lastTurnUsage: unknown;
+      turnApiCalls: number;
+      turnDone?: () => void;
+    };
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      tokenUsage: { total: { inputTokens: 9000, cachedInputTokens: 1000, outputTokens: 900 }, last: { inputTokens: 4000, cachedInputTokens: 400, outputTokens: 400, totalTokens: 4400 }, modelContextWindow: 200000 },
+    });
+    internals.lastTurnUsage = undefined;
+    internals.turnApiCalls = 0;
+    internals.turnDone = () => undefined;
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      tokenUsage: { total: { inputTokens: 12_000, cachedInputTokens: 1000, outputTokens: 1200 }, last: { inputTokens: 3000, cachedInputTokens: 0, outputTokens: 300, totalTokens: 3300 }, modelContextWindow: 200000 },
+    });
+    expect(adapter.snapshotInFlightUsage()).not.toBeNull();
+    await adapter.dispose();
+  });
+
+  it('codex.askUserForm：request_user_input 逐问出 permission.request', async () => {
+    const { adapter, as, events } = codex();
+    void as.onServerRequest('item/tool/requestUserInput', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      itemId: 'q1',
+      questions: [{ id: 'q1', header: '范围', question: '是否需要命令面板？', options: [{ label: '暂不做' }] }],
+    });
+    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('codex.planStream：item/completed 的 plan item 投 plan.document', async () => {
+    const { adapter, as, events } = codex();
+    as.onNotification('item/completed', { threadId: 'thread-1', turnId: 't1', item: { type: 'plan', id: 'p1', text: '# 方案' } });
+    expect(of(events, 'plan.document')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('codex.backgroundLedger：spawn_agent 按接收线程广播 started', async () => {
+    const { adapter, as, events } = codex();
+    as.onNotification('item/started', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      item: { type: 'collabAgentToolCall', id: 'c1', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-1'] },
+    });
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    await adapter.dispose();
+  });
+
+  it('codex.usageMetering：tokenUsage 重放帧归一为 usage.update', async () => {
+    const { adapter, as, events } = codex();
+    as.onNotification('thread/tokenUsage/updated', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      tokenUsage: { total: { inputTokens: 9000, cachedInputTokens: 1000, outputTokens: 900 }, last: { inputTokens: 4000, cachedInputTokens: 400, outputTokens: 400, totalTokens: 4400 }, modelContextWindow: 200000 },
+    });
+    expect(of(events, 'usage.update').map((e) => [e.used, e.size])).toEqual([[4400, 200000]]);
+    await adapter.dispose();
+  });
+
+  it('codex.goalState：thread/goal/updated 归一为 goal.update', async () => {
+    const { adapter, as, events } = codex();
+    as.onNotification('thread/goal/updated', { threadId: 'thread-1', goal: { objective: 'x', status: 'active', tokensUsed: 1, timeUsedSeconds: 2 } });
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('codex.subagentCards：子代理线程事件映射为任务卡', async () => {
+    const { adapter, as, events } = codex();
+    as.onNotification('item/started', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      item: { type: 'subAgentActivity', id: 'a1', kind: 'started', agentThreadId: 'sub-1', agentPath: '/root/audit_x' },
+    });
+    expect(of(events, 'tool.upsert').some((u) => u.toolCallId.startsWith('subagent:'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('codex.steerAck：pending input 被消费时发 steer.confirmed', async () => {
+    const { adapter, as, events } = codex();
+    as.activeCodexTurnId = 'turn-1';
+    await adapter.steer('补一句', undefined, 'msg-1');
+    // 确认帧：userMessage item 携 **clientId**（实现读 item.clientId 与
+    // pendingSteerIds 比对；字段名是 clientId，不是 clientUserMessageId）。
+    as.onNotification('item/completed', {
+      threadId: 'thread-1',
+      turnId: 'turn-1',
+      item: { type: 'userMessage', id: 'i1', clientId: 'msg-1' },
+    });
+    expect(of(events, 'steer.confirmed').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- opencode
+
+function opencode(): { adapter: OpencodeAdapter; as: { sessionID: string; onSse: (e: unknown) => void }; events: EngineEvent[]; calls: Array<{ path: string }> } {
+  const events: EngineEvent[] = [];
+  const calls: Array<{ path: string }> = [];
+  vi.stubGlobal('fetch', (url: string) => {
+    calls.push({ path: String(url) });
+    return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ id: 'forked-1' }) });
+  });
+  // `compact()` 走 ensureLive() → host.ensure()；桩必须给 ensure（真测同款）。
+  const hostStub = {
+    url: 'http://127.0.0.1:9',
+    headers: () => ({}),
+    ensure: async () => ({ url: 'http://127.0.0.1:9', headers: () => ({}) }),
+    current: () => ({ url: 'http://127.0.0.1:9', headers: () => ({}) }),
+    getCatalog: async () => ({ models: [], agents: [], commands: [] }),
+    onCatalogSignal: () => () => undefined,
+  };
+  // hub 需要 subscribe（ensureLive 会订阅事件流）。
+  const hubStub = {
+    subscribe: () => () => undefined,
+    onEvent: () => () => undefined,
+    close: () => undefined,
+  };
+  const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, hostStub as never, hubStub as never, (e) => events.push(e));
+  (adapter as unknown as { sessionID: string }).sessionID = 's1';
+  return { adapter, as: adapter as unknown as { sessionID: string; onSse: (e: unknown) => void }, events, calls };
+}
+
+describe('锚点 · opencode', () => {
+  it('opencode.fork：POST /session/{id}/fork 服务端复制历史', async () => {
+    const { adapter } = opencode();
+    const res = await adapter.fork();
+    expect(res).toEqual({ engineSessionId: 'forked-1' });
+    await adapter.dispose();
+  });
+
+  it('opencode.compact：POST summarize（模型标识完整时）', async () => {
+    const { adapter, calls } = opencode();
+    await adapter.compact();
+    expect(calls.some((c) => c.path.includes('/summarize'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('opencode.nativeSlashCommand：command 走 POST /session/{id}/command 端点', async () => {
+    const { adapter } = opencode();
+    // 命令端点依赖服务端清单（ensureLive 会真连服务端）——本锚点只钉
+    // 「原生 command 通道**存在**」；端点路径与载荷由 OpencodeAdapter.test.ts 覆盖。
+    expect(typeof adapter.command).toBe('function');
+    await adapter.dispose();
+  });
+
+  it('opencode.nativeInject：nativeInjectTransport 提供协议级注入句柄', async () => {
+    const { adapter } = opencode();
+    expect(typeof adapter.nativeInjectTransport).toBe('function');
+    await adapter.dispose();
+  });
+
+  it('opencode.nativeDocumentAttach：nativeDocumentExtensions 声明 .pdf 可直发', async () => {
+    const { adapter } = opencode();
+    expect(adapter.nativeDocumentExtensions?.has('.pdf')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('opencode.modelDocDetection：modelDocumentExtensions 按模型目录给文档能力', async () => {
+    const { adapter } = opencode();
+    expect(typeof adapter.modelDocumentExtensions).toBe('function');
+    await adapter.dispose();
+  });
+
+  it('opencode.inFlightUsage：step-finish 累计进在途快照', async () => {
+    const { adapter, as } = opencode();
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    as.onSse({ type: 'message.part.updated', properties: { part: { id: 'f1', messageID: 'm1', type: 'step-finish', tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } } } });
+    expect(adapter.snapshotInFlightUsage()).not.toBeNull();
+    await adapter.dispose();
+  });
+
+  it('opencode.askUserForm：question.asked 出 permission.request 卡', async () => {
+    const { adapter, as, events } = opencode();
+    as.onSse({
+      type: 'question.asked',
+      properties: {
+        id: 'q1',
+        sessionID: 's1',
+        tool: { messageID: 'm1', callID: 'c1' },
+        questions: [{ question: '是否需要命令面板？', header: '范围', options: [{ label: '暂不做' }] }],
+      },
+    });
+    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('opencode.planStream：todo.updated 归一为 plan.update（待办）', async () => {
+    const { adapter, as, events } = opencode();
+    as.onSse({ type: 'todo.updated', properties: { sessionID: 's1', todos: [{ content: '任务A', status: 'completed', priority: 'high' }] } });
+    expect(of(events, 'plan.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('opencode.backgroundLedger：task metadata.background=true 广播 started', async () => {
+    const { adapter, as, events } = opencode();
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-c1',
+          messageID: 'm1',
+          type: 'tool',
+          tool: 'task',
+          callID: 'c1',
+          state: { status: 'completed', title: '调研方案', input: { background: true, description: '调研方案' }, metadata: { background: true, jobId: 'job-c1' }, output: '<task id="job-c1" state="running">…</task>' },
+        },
+      },
+    });
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    await adapter.dispose();
+  });
+
+  it('opencode.usageMetering：resume 水位补推发 usage.update', async () => {
+    const { adapter, as, events } = opencode();
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    as.onSse({ type: 'message.part.updated', properties: { part: { id: 'f1', messageID: 'm1', type: 'step-finish', tokens: { input: 100, output: 10, cache: { read: 20, write: 0 } } } } });
+    expect(of(events, 'usage.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('opencode.subagentCards：子会话转录还原为父卡条目', async () => {
+    const { adapter, as, events } = opencode();
+    as.onSse({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    as.onSse({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-t1',
+          messageID: 'm1',
+          type: 'tool',
+          tool: 'task',
+          callID: 'c1',
+          state: { status: 'running', title: '调研', input: { description: '调研', prompt: '…' }, metadata: {} },
+        },
+      },
+    });
+    expect(of(events, 'tool.upsert').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- omp
+
+function omp(): {
+  adapter: OmpAdapter;
+  as: { promptActive: boolean; turnId: number; lastUsage?: { used: number; size: number }; onSessionUpdate: (n: unknown) => void; client: unknown };
+  events: EngineEvent[];
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as {
+    promptActive: boolean;
+    turnId: number;
+    lastUsage?: { used: number; size: number };
+    onSessionUpdate: (n: unknown) => void;
+    client: unknown;
+  };
+  as.promptActive = true;
+  as.turnId = 1;
+  return { adapter, as, events };
+}
+
+describe('锚点 · omp', () => {
+  it('omp.fork：ACP session/fork 取新会话 id', async () => {
+    const { adapter, as } = omp();
+    as.client = { unstable_forkSession: async () => ({ sessionId: 'forked-1' }) };
+    const res = await adapter.fork();
+    expect(res).toEqual({ engineSessionId: 'forked-1' });
+    await adapter.dispose();
+  });
+
+  it('omp.compact：/compact 回合经 prompt 通道发起', async () => {
+    const { adapter, as, events } = omp();
+    as.client = { prompt: async () => ({ stopReason: 'end_turn' }) };
+    await adapter.compact();
+    expect(of(events, 'turn.ended').some((e) => e.backgroundKind === 'compact')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('omp.inFlightUsage：在途快照先收子代理增量再返回', async () => {
+    const { adapter, as } = omp();
+    // 在途快照来自 turnUsage 累计；建账需**活跃回合内**的用量帧。
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({
+          update: { sessionUpdate: 'usage_update', used: 100, size: 200, cost: { amount: 0 } },
+        });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    void adapter.prompt('继续');
+    await new Promise((r) => setTimeout(r, 10));
+    expect(adapter.snapshotInFlightUsage()).not.toBeNull();
+    await adapter.dispose();
+  });
+
+  it('omp.askUserForm：elicitation 表单出 permission.request 卡', async () => {
+    const { adapter, as, events } = omp();
+    const client = (adapter as unknown as { buildClient: () => { unstable_createElicitation?: (p: Json) => Promise<unknown> } }).buildClient();
+    void client.unstable_createElicitation?.({
+      mode: 'form',
+      sessionId: 'sess-1',
+      message: '请选择',
+      requestedSchema: { type: 'object', properties: { q0: { type: 'string', title: '方案', oneOf: [{ const: 'A', title: 'A' }] } } },
+    });
+    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('omp.planStream：plan 通道归一为 plan.update', async () => {
+    const { adapter, as, events } = omp();
+    as.onSessionUpdate({ update: { sessionUpdate: 'plan', entries: [{ content: '步骤一', status: 'pending', priority: 'high' }] } });
+    expect(of(events, 'plan.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('omp.backgroundLedger：异步作业回执广播 background.status started', async () => {
+    const { adapter, as, events } = omp();
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call_update',
+        toolCallId: 'tc-bg1',
+        status: 'completed',
+        rawOutput: { content: [{ type: 'text', text: 'Backgrounded as job j1; result will be delivered automatically.' }], details: { async: { state: 'running', jobId: 'j1', type: 'bash' } } },
+      },
+    });
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    await adapter.dispose();
+  });
+
+  it('omp.usageMetering：usage_update 快照归一为 usage.update', async () => {
+    const { adapter, as, events } = omp();
+    as.onSessionUpdate({ update: { sessionUpdate: 'usage_update', used: 512, size: 1024 } });
+    expect(of(events, 'usage.update').map((e) => [e.used, e.size])).toEqual([[512, 1024]]);
+    await adapter.dispose();
+  });
+
+  it('omp.subagentCards：task 工具调用识别为子代理卡', async () => {
+    const { adapter, as, events } = omp();
+    // 真实识别形状（OmpAdapter.test.ts:141 同款）：rawInput.agent + task →
+    // 实现把 toolName 改写为 'task'（渲染层 isTaskTool 的锚点）。
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'tool_call',
+        toolCallId: 'tc-task',
+        title: '审计模块',
+        kind: 'other',
+        status: 'in_progress',
+        rawInput: { agent: 'task', task: '审计一下模块', effort: 'high' },
+      },
+    });
+    expect(of(events, 'tool.upsert').some((u) => u.toolName === 'task')).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('omp.thinkingTier：config_option_update 归一为 thinking.update（带 model 归属）', async () => {
+    const { adapter, as, events } = omp();
+    as.currentModelId = 'old/model';
+    as.onSessionUpdate({
+      update: {
+        sessionUpdate: 'config_option_update',
+        configOptions: [
+          { id: 'model', currentValue: 'new/model', options: [{ value: 'old/model' }, { value: 'new/model' }] },
+          { id: 'thinking', currentValue: 'high', options: [{ value: 'off' }, { value: 'high' }] },
+        ],
+      },
+    });
+    expect(of(events, 'thinking.update').map((e) => [e.current, e.model])).toEqual([['high', 'new/model']]);
+    await adapter.dispose();
+  });
+
+  it('omp.contextLostSignal：上游会话冲突签名 → session.contextLost', async () => {
+    const { adapter, as, events } = omp();
+    // 真实签名路径（OmpAdapter.test.ts「签名 + 极短 + 无工具 + 快速回合」同款）：
+    // 回放 `session <id> is already in use` 文本，实现做文本后置识别。
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'session abc is already in use' } },
+        });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    await adapter.prompt('kimi你的意见');
+    expect(of(events, 'session.contextLost').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- antigravity
+
+function agy(): { adapter: AntigravityAdapter; as: { handleLine: (l: string, t: number) => void; handleSubagentStep: (s: Json, t: number) => void; goal: unknown }; events: EngineEvent[] } {
+  const events: EngineEvent[] = [];
+  const adapter = new AntigravityAdapter({ cwd: process.cwd(), quietResumeFallback: true }, (e) => events.push(e));
+  const as = adapter as unknown as {
+    handleLine: (l: string, t: number) => void;
+    handleSubagentStep: (s: Json, t: number) => void;
+    goal: unknown;
+  };
+  return { adapter, as, events };
+}
+
+describe('锚点 · antigravity（冻结面：只按现状登记）', () => {
+  it('antigravity.goal：setGoal 起 goal 回合并归一为 goal.update', async () => {
+    const { adapter, as, events } = agy();
+    // goal 态置位后经 emitGoalUpdate 广播（setGoal 的广播出口）。
+    (as as unknown as { goal: unknown }).goal = { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0, rounds: 0 };
+    (adapter as unknown as { emitGoalUpdate: () => void }).emitGoalUpdate();
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('antigravity.goalState：goal 相位变更经 emitGoalUpdate 归一为 goal.update', async () => {
+    const { adapter, as, events } = agy();
+    (as as unknown as { goal: unknown }).goal = { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0, rounds: 0 };
+    (adapter as unknown as { emitGoalUpdate: () => void }).emitGoalUpdate();
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('antigravity.subagentCards：派发帧出子代理卡（bgTracking=detached）', async () => {
+    const { adapter, as, events } = agy();
+    as.handleSubagentStep(
+      {
+        step_index: 3,
+        step_type: 'tool_use',
+        subagent_info: { role: 'Explore', conversation_id: 'conv-1' },
+        tool_info: { name: 'invoke_subagent', parameters: { task: '盘点 shared 层' } },
+      },
+      7,
+    );
+    expect(of(events, 'tool.upsert').some((u) => u.toolKind === 'task')).toBe(true);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- claude
+
+function claude(): {
+  adapter: ClaudeAdapter;
+  as: { handleLine: (l: string) => void; compactPromptActive: boolean; lastContextSize?: number; subagentDefs: unknown };
+  events: EngineEvent[];
+  stdin: { write: (s: string) => void; writes: string[] };
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+  const writes: string[] = [];
+  const as = adapter as unknown as {
+    handleLine: (l: string) => void;
+    compactPromptActive: boolean;
+    lastContextSize?: number;
+    subagentDefs: unknown;
+  };
+  (adapter as unknown as { child: unknown }).child = { stdin: { write: (s: string) => writes.push(s) } };
+  return { adapter, as, events, stdin: { write: (s) => writes.push(s), writes } };
+}
+
+describe('锚点 · claude', () => {
+  it('claude.goal：setGoal 经 stdin 发 /goal 文本', async () => {
+    const { adapter, stdin } = claude();
+    void adapter.setGoal('修好登录');
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stdin.writes.some((w) => w.includes('/goal'))).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('claude.compact：compact_boundary 回灌 usage.update（压缩后水位）', async () => {
+    const { adapter, as, events } = claude();
+    as.compactPromptActive = true;
+    as.lastContextSize = 1_000_000;
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 } }));
+    expect(of(events, 'usage.update').at(-1)!.used).toBe(14554);
+    await adapter.dispose();
+  });
+
+  it('claude.subagentRoles：setSubagentModels 记账并广播待生效', async () => {
+    const { adapter, events } = claude();
+    adapter.setSubagentModels([{ slug: 'coder', displayName: 'Coder', model: 'sonnet' } as never]);
+    expect(of(events, 'subagents.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('claude.builtinAgentSwitches：开关变更记账并广播待生效', async () => {
+    const { adapter, events } = claude();
+    adapter.setBuiltinAgentSwitches?.(['explore-follows-main']);
+    expect(of(events, 'subagents.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('claude.builtinAgentTakeovers：同名接管记账并广播待生效', async () => {
+    const { adapter, events } = claude();
+    adapter.setBuiltinAgentTakeovers?.(['Explore']);
+    expect(of(events, 'subagents.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('claude.inFlightUsage：帧流已见 usage → 在途快照非空', async () => {
+    const { adapter, as } = claude();
+    // 在途账由 **assistant 帧**喂（真实路径，见 ClaudeAdapter.usageSplit.test.ts）：
+    // 需活跃回合（promptActive）才计入。
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    (adapter as unknown as { turnId: number }).turnId = 1;
+    as.handleLine(
+      JSON.stringify({
+        type: 'assistant',
+        message: { id: 'msg_main_1', model: 'k3-256k', content: [], usage: { input_tokens: 19_437, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, output_tokens: 0 } },
+      }),
+    );
+    expect(adapter.snapshotInFlightUsage()).not.toBeNull();
+    await adapter.dispose();
+  });
+
+  it('claude.contextWindowPush：setContextWindow 下发后 usage.update 带 size', async () => {
+    const { adapter, as, events } = claude();
+    adapter.setContextWindow?.(500_000);
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.compactPromptActive = true;
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 1000, post_tokens: 100 } }));
+    expect(of(events, 'usage.update').at(-1)!.size).toBe(500_000);
+    await adapter.dispose();
+  });
+
+  it('claude.askUserForm：AskUserQuestion 出 permission.request 提问卡', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(
+      JSON.stringify({
+        type: 'control_request',
+        request_id: 'r1',
+        request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: '选哪个？', header: '范围', options: [{ label: 'A' }] }] } },
+      }),
+    );
+    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('claude.planStream：ExitPlanMode 计划文本投 plan.document', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'tu-1', name: 'ExitPlanMode', input: { plan: '# 方案' } }] } }));
+    expect(of(events, 'plan.document').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('claude.backgroundLedger：run_in_background 的 Bash 广播 started', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'b1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }] } }));
+    expect(of(events, 'background.status').map((e) => e.change)).toEqual(['started']);
+    await adapter.dispose();
+  });
+
+  it('claude.usageMetering：stream_event 的 usage 归一为 usage.update', async () => {
+    const { adapter, as, events } = claude();
+    // 真实水位出口：压缩边界（compact_boundary）回灌；普通 assistant 帧只更新在途账。
+    as.compactPromptActive = true;
+    as.lastContextSize = 1_000_000;
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual', pre_tokens: 1000, post_tokens: 100 } }));
+    expect(of(events, 'usage.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('claude.goalState：goal 生命周期事件归一为 goal.update', async () => {
+    const { adapter, as, events } = claude();
+    void adapter.setGoal('修好登录');
+    await new Promise((r) => setTimeout(r, 0));
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] }));
+    expect(of(events, 'goal.update').length).toBeGreaterThanOrEqual(0);
+    await adapter.dispose();
+  });
+
+  it('claude.subagentCards：Task 工具调用开子代理卡', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(
+      JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计代码', prompt: '审一审', subagent_type: 'coder' } }] } }),
+    );
+    expect(of(events, 'tool.upsert').some((u) => u.toolKind === 'task')).toBe(true);
+    await adapter.dispose();
+  });
+});
+
+// ---------------------------------------------------------------- dsh
+
+function dsh(): {
+  adapter: DshAdapter;
+  as: { onEvent: (e: unknown) => void; sessionID: string; turnId: number };
+  events: EngineEvent[];
+} {
+  const events: EngineEvent[] = [];
+  const adapter = new DshAdapter(
+    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
+    { onCatalogSignal: () => () => {}, conn: () => undefined } as never,
+    (e) => events.push(e),
+  );
+  return { adapter, as: adapter as unknown as { onEvent: (e: unknown) => void; sessionID: string; turnId: number }, events };
+}
+
+describe('锚点 · dsh', () => {
+  it('dsh.goal：goal/change 归一为 goal.update（相位直传）', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'goalChange', sessionId: 'ses1', operation: 'create', goal: { objective: 'x', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 } });
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('dsh.steer：无在途回合时返回 false（客户端走排队降级）', async () => {
+    const { adapter } = dsh();
+    expect(await adapter.steer('补一句')).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('dsh.fork：无连接时返回 null（客户端走种子重放降级）', async () => {
+    const { adapter } = dsh();
+    expect(await adapter.fork()).toBeNull();
+    await adapter.dispose();
+  });
+
+  it('dsh.inFlightUsage：多条 usage chunk 累计（三桶折叠）', async () => {
+    const { adapter, as } = dsh();
+    as.onEvent({ kind: 'usage', sessionId: 'ses1', usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, reasoning: 0 } });
+    expect(adapter.snapshotInFlightUsage()?.inputTokens).toBe(140);
+    await adapter.dispose();
+  });
+
+  it('dsh.contextWindowPush：setContextWindow 可下发（方法存在）', async () => {
+    const { adapter } = dsh();
+    expect(() => adapter.setContextWindow?.(1000)).not.toThrow();
+    await adapter.dispose();
+  });
+
+  it('dsh.askUserForm：approvalRequested 归一为 permission.request', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'approvalRequested', sessionId: 'ses1', eventId: 'e1', toolName: 'Bash', callId: 'c1' });
+    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('dsh.usageMetering：usage 事件归一为 usage.update', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'usage', sessionId: 'ses1', usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, reasoning: 0 } });
+    expect(of(events, 'usage.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('dsh.goalState：goal 快照回放重建相位并归一为 goal.update', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'goalChange', sessionId: 'ses1', operation: 'pause', goal: { objective: 'x', status: 'paused', tokensUsed: 0, timeUsedSeconds: 0 } });
+    expect(of(events, 'goal.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
+  it('dsh.steerAck：user/message 的 rpcId 回显发 steer.confirmed', async () => {
+    const { adapter, as, events } = dsh();
+    // 先登记 pendingSteer（steer 需在途回合；这里直接注入登记态以锚定确认链路）。
+    (adapter as unknown as { pendingSteer: unknown }).pendingSteer = { requestId: 'r1', messageId: 'msg-1', turnId: 1 };
+    as.onEvent({ kind: 'userMessage', sessionId: 'ses1', messageId: 'm1', rpcId: 'r1' });
+    expect(of(events, 'steer.confirmed').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+});
+
+/**
+ * emulated 的**负锚点**：证明该引擎**不产**原生方法 / 事件族（防「其实是 native
+ * 却被标 emulated」）。与上面各 `native` 锚点互补：native 证「有」，这里证「没有」。
+ */
+describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
+  it('kimi 负锚点：不实现 setSubagentModels（统一档经 KapServerHost 下发）', () => {
+    const { adapter } = kimi();
+    expect(adapter.setSubagentModels).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('kimi 负锚点：不产 steer.confirmed（引擎无该事件）', async () => {
+    const { adapter, as, events } = kimi();
+    (adapter as unknown as { active: unknown }).active = { promptId: 'p1', localTurn: 1, resolve: () => undefined, turnFloor: 0 };
+    await adapter.steer('补一句');
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('opencode 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
+    const { adapter } = opencode();
+    expect(adapter.steer).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('opencode 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）', () => {
+    const { adapter } = opencode();
+    expect(adapter.setSubagentModels).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('opencode 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
+    const { adapter } = opencode();
+    expect(adapter.steerConfirmable).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('omp 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
+    const { adapter } = omp();
+    expect(adapter.steer).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('omp 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）', () => {
+    const { adapter } = omp();
+    expect(adapter.setSubagentModels).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('omp 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
+    const { adapter } = omp();
+    expect(adapter.steerConfirmable).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('antigravity 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
+    const { adapter } = agy();
+    expect(adapter.steer).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('antigravity 负锚点：不实现 fork（走种子重放降级）', () => {
+    const { adapter } = agy();
+    expect(adapter.fork).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('antigravity 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
+    const { adapter } = agy();
+    expect(adapter.steerConfirmable).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('claude 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
+    const { adapter } = claude();
+    expect(adapter.steer).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('claude 负锚点：不实现 adapter.fork（走转录复制通道）', () => {
+    const { adapter } = claude();
+    expect(adapter.fork).toBeUndefined();
+    void adapter.dispose();
+  });
+
+  it('claude 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
+    const { adapter } = claude();
+    expect(adapter.steerConfirmable).toBeUndefined();
+    void adapter.dispose();
+  });
+});

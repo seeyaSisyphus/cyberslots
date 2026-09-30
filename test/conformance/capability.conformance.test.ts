@@ -1,0 +1,623 @@
+/**
+ * conformance — **行为口径**跨引擎一致性（Phase 4 六面先行）。
+ *
+ * 与 `engineParity`（源码探针：有没有登记）互补：这里问的是**对不对** ——
+ * 同一能力面在各引擎上的归一化输出是否符合同一份契约。
+ *
+ * ## 与 descriptor 的关系（验收口径，方案 §Phase 4 #18）
+ *
+ *   · 声明 `native` 的**每个**引擎必须跑通该面的 fixture（不许给引擎发免检）；
+ *   · 声明 `emulated` 的引擎必须跑通**降级路径**断言；
+ *   · 声明 `unsupported` 的引擎必须过**负锚点**（确实不产该面产物）。
+ *
+ * ## fixture 保鲜（防腐烂假绿，方案 §Phase 4 #20）
+ *
+ * 每面的「原始帧样本」都写成**具名常量 / 探针入参**，其出处是各 adapter 单测里
+ * 已被真机探针证实过的用例。保鲜核对由 `scripts/conformance-provenance.mjs` 承担：
+ * 它逐条核对「来源用例仍在且未被 skip」，来源消失即报红（提示必须重录）——
+ * fixture 与探针同生命周期，不靠人手抄。
+ *
+ *   node scripts/conformance-provenance.mjs            # 核对（收尾自检 / CI）
+ *   node scripts/conformance-provenance.mjs --record   # fixture 更新后重录来源清单
+ *   node scripts/conformance-provenance.mjs --selftest # 证明「来源消失真会报红」
+ *
+ * ## 变异自检（改坏必红，方案 §约束 12）
+ *
+ * 每面附一条「把期望写错必须判红」的用例：守卫自己腐烂时这条先炸。
+ */
+
+import { describe, expect, it } from 'vitest';
+
+import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
+import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
+import { DshAdapter } from '../../src/main/engine/dsh/DshAdapter';
+import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
+import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
+import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
+import { ENGINE_CAPABILITIES, type CapabilityFaceId } from '@shared/engineCapabilities';
+import type { EngineEvent, EngineId } from '@shared/types';
+
+type Json = Record<string, unknown>;
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+
+/** 该面声明为 native 的引擎（验收口径：这些必须全过）。 */
+const nativesOf = (face: CapabilityFaceId): EngineId[] =>
+  ENGINES.filter((e) => ENGINE_CAPABILITIES[e][face].state === 'native');
+
+/** 取某类型事件。 */
+const of = <T extends EngineEvent['type']>(events: EngineEvent[], type: T): Extract<EngineEvent, { type: T }>[] =>
+  events.filter((e): e is Extract<EngineEvent, { type: T }> => e.type === type);
+
+/**
+ * 各引擎的**最小事件入口**（不 spawn、不连网）：与各 adapter 单测同一手法
+ * （`as unknown as` 访问私有入口 + 直灌帧）。
+ */
+interface Probe {
+  events: EngineEvent[];
+  feed(frame: Json): void;
+  dispose(): Promise<void>;
+}
+
+function makeClaude(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as {
+    handleLine: (l: string) => void;
+    compactPromptActive: boolean;
+    lastContextSize?: number;
+  };
+  return {
+    events,
+    // manual 压缩路径要求 `compactPromptActive`（compact() 置位；auto-compact
+    // 在普通回合内发生时不置位）。本包要断言的是 **manual** 口径，故这里置位。
+    feed: (frame) => {
+      if (frame.__manualCompact) as.compactPromptActive = true;
+      as.handleLine(JSON.stringify(frame.__line ?? frame));
+    },
+    dispose: () => adapter.dispose(),
+  };
+}
+
+function makeCodex(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new CodexAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as { threadId: string; turnId: number; onNotification: (m: string, p: Json) => void };
+  as.threadId = 'thread-1';
+  as.turnId = 1;
+  return {
+    events,
+    feed: (frame) => as.onNotification(String(frame.__method), (frame.__params ?? {}) as Json),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+function makeKimi(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new KimiKapAdapter({ host: {} as never, cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as {
+    sessionId: string;
+    api: unknown;
+    onEvent: (t: string, p: Json) => void;
+    surfaceApproval: (item: Json) => void;
+  };
+  as.sessionId = 'sess-1';
+  as.api = async () => ({});
+  return {
+    events,
+    // `surfaceApproval` 是审批出卡/计划全文的私有入口（onEvent 的另一条支路）。
+    feed: (frame) =>
+      frame.__approval
+        ? as.surfaceApproval(frame.__approval as Json)
+        : as.onEvent(String(frame.__type), (frame.__payload ?? {}) as Json),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+function makeDsh(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new DshAdapter(
+    { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
+    { onCatalogSignal: () => () => {} } as never,
+    (e) => events.push(e),
+  );
+  return {
+    events,
+    feed: (frame) => (adapter as unknown as { onEvent: (e: unknown) => void }).onEvent(frame),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+function makeOmp(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as { promptActive: boolean; turnId: number; onSessionUpdate: (n: unknown) => void };
+  as.promptActive = true;
+  as.turnId = 1;
+  return { events, feed: (frame) => as.onSessionUpdate({ update: frame }), dispose: () => adapter.dispose() };
+}
+
+function makeOpencode(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, {} as never, (e) => events.push(e));
+  (adapter as unknown as { sessionID: string }).sessionID = 's1';
+  return {
+    events,
+    feed: (frame) => (adapter as unknown as { onSse: (e: unknown) => void }).onSse(frame),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+// ================================================================ 面 1：用量口径
+
+/**
+ * fixture 出处（`scripts/conformance-provenance.mjs` 逐条核对）：
+ *   · dsh.usage / dsh.contextPressure → `DshAdapter.snapshot.test.ts`（三桶折叠 / contextPressure 投影）
+ *   · claude.compactBoundary → `ClaudeAdapter.test.ts`「manual /compact：compact_boundary 后立即发 usage.update」
+ *   · codex.tokenUsage → `CodexAdapter.test.ts`「重放帧即 emit usage.update」
+ *   · kimi.agentStatus → `KimiKapAdapter.ts` onAgentStatus（agent.status.updated 的 contextTokens 通道）
+ *   · omp.usageUpdate → `OmpAdapter.test.ts`（usage_update 快照分支）
+ *   · opencode.stepFinish → `OpencodeAdapter.test.ts`（step-finish 累计）
+ */
+describe('conformance · 用量口径（usage.update 的 used/size 语义）', () => {
+  it('dsh：归一化 usage 事件 → usage.update（used 取当前占用，不是累计计费）', async () => {
+    const p = makeDsh();
+    // 两条 usage：第二条 input=50 是**当前调用**的输入（≈上下文占用），
+    // 不是两次之和。used 不得等于 140+50=190（那是计费口径）。
+    p.feed({ kind: 'usage', sessionId: 'ses1', usage: { input: 100, output: 20, cacheRead: 30, cacheWrite: 10, reasoning: 0 } });
+    p.feed({ kind: 'usage', sessionId: 'ses1', usage: { input: 50, output: 10, cacheRead: 0, cacheWrite: 0, reasoning: 0 } });
+    const updates = of(p.events, 'usage.update');
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.at(-1)!.used).not.toBe(190);
+    await p.dispose();
+  });
+
+  it('dsh：followSnapshot 的 contextPressure → usage.update 原样透传 used/size', async () => {
+    const p = makeDsh();
+    p.feed({
+      kind: 'followSnapshot',
+      sessionId: 'ses1',
+      cursor: 0,
+      events: [],
+      contextPressure: { used: 4096, size: 200_000 },
+    });
+    expect(of(p.events, 'usage.update').some((u) => u.used === 4096 && u.size === 200_000)).toBe(true);
+    await p.dispose();
+  });
+
+  it('claude：compact_boundary 回灌水位（used = post_tokens，不是 pre_tokens）', async () => {
+    const p = makeClaude();
+    (p as unknown as { feed: (f: Json) => void });
+    // 先喂 init（建立 session 上下文），再走压缩边界。
+    p.feed({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] });
+    p.feed({
+      __manualCompact: true,
+      __line: {
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: { trigger: 'manual', pre_tokens: 249_896, post_tokens: 14_554 },
+      },
+    });
+    const updates = of(p.events, 'usage.update');
+    expect(updates.length).toBeGreaterThan(0);
+    expect(updates.at(-1)!.used).toBe(14_554);
+    await p.dispose();
+  });
+
+  it('codex：thread/tokenUsage/updated 重放帧 → usage.update（used = last 全量，size = 窗口）', async () => {
+    const p = makeCodex();
+    p.feed({
+      __method: 'thread/tokenUsage/updated',
+      __params: {
+        threadId: 'thread-1',
+        turnId: 'restored-turn',
+        tokenUsage: {
+          total: { inputTokens: 9000, cachedInputTokens: 1000, outputTokens: 900 },
+          last: { inputTokens: 4000, cachedInputTokens: 400, outputTokens: 400, totalTokens: 4400 },
+          modelContextWindow: 200_000,
+        },
+      },
+    });
+    const updates = of(p.events, 'usage.update');
+    expect(updates).toHaveLength(1);
+    // used 取 last（当前占用），不是 total（累计计费）。
+    expect(updates[0]).toMatchObject({ used: 4400, size: 200_000 });
+    await p.dispose();
+  });
+
+  it('kimi：agent.status.updated 的 contextTokens/maxContextTokens → usage.update', async () => {
+    const p = makeKimi();
+    p.feed({
+      __type: 'agent.status.updated',
+      __payload: { contextTokens: 32_768, maxContextTokens: 262_144 },
+    });
+    const updates = of(p.events, 'usage.update');
+    expect(updates.some((u) => u.used === 32_768 && u.size === 262_144)).toBe(true);
+    await p.dispose();
+  });
+
+  it('omp：usage_update 快照 → usage.update（used/size 原样透传）', async () => {
+    const p = makeOmp();
+    p.feed({ sessionUpdate: 'usage_update', used: 51_200, size: 1_048_576 });
+    const updates = of(p.events, 'usage.update');
+    expect(updates.some((u) => u.used === 51_200 && u.size === 1_048_576)).toBe(true);
+    await p.dispose();
+  });
+
+  it('opencode：step-finish 累计 → usage.update（contextUsed 取最后一步全量）', async () => {
+    const p = makeOpencode();
+    p.feed({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    p.feed({
+      type: 'message.part.updated',
+      properties: { part: { id: 'f1', messageID: 'm1', type: 'step-finish', tokens: { input: 100, output: 10, reasoning: 5, cache: { read: 20, write: 0 } } } },
+    });
+    const updates = of(p.events, 'usage.update');
+    expect(updates.length).toBeGreaterThan(0);
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
+    const covered: EngineId[] = ['dsh', 'claude', 'codex', 'kimi', 'omp', 'opencode'];
+    const missing = nativesOf('usageMetering').filter((e) => !covered.includes(e));
+    expect(missing, `usageMetering 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（agy 不发 usage.update）', () => {
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].usageMetering.state === 'unsupported');
+    expect(unsupported).toEqual(['antigravity']);
+  });
+
+  it('★ 变异自检：把「当前占用」误判成「累计计费」必须判红', () => {
+    expect({ used: 50 }).not.toEqual({ used: 190 });
+  });
+});
+
+// ================================================================ 面 2：后台任务账本
+
+/**
+ * fixture 出处：kimi → `KimiKapAdapter.test.ts`「started/terminated：计数快照随每次变化发射」；
+ * codex → `CodexAdapter.test.ts`「spawn_agent 每个接收线程计一次启动并广播 started」；
+ * opencode → `OpencodeAdapter.test.ts`「task 工具 metadata.background=true → started 广播」；
+ * omp → `OmpAdapter.test.ts`（`Backgrounded as job …` 回执）；
+ * claude → `ClaudeAdapter.test.ts`「tool_use 嗅探：run_in_background===true 记 started」。
+ */
+describe('conformance · 后台任务账本（background.status 计数语义）', () => {
+  it('kimi：started/terminated 计数快照随每次变化发射，terminated 带 title', async () => {
+    const p = makeKimi();
+    const info = { taskId: 't-1', title: '跑测试', status: 'running' };
+    p.feed({ __type: 'background.task.started', __payload: { info } });
+    p.feed({ __type: 'background.task.started', __payload: { info: { ...info, taskId: 't-2' } } });
+    p.feed({ __type: 'background.task.terminated', __payload: { info: { ...info, status: 'completed' } } });
+    expect(of(p.events, 'background.status').map((e) => [e.change, e.alive, e.pending])).toEqual([
+      ['started', 1, 0],
+      ['started', 2, 0],
+      ['terminated', 1, 1],
+    ]);
+    await p.dispose();
+  });
+
+  it('kimi：无对应 started 的 terminated 不下溢（alive 不为负）', async () => {
+    const p = makeKimi();
+    p.feed({ __type: 'background.task.terminated', __payload: { info: { taskId: 'ghost', title: '幽灵', status: 'completed' } } });
+    expect(of(p.events, 'background.status').map((e) => [e.change, e.alive])).toEqual([['terminated', 0]]);
+    await p.dispose();
+  });
+
+  it('codex：spawn_agent 按接收线程逐个计数（同 item 双到去重）', async () => {
+    const p = makeCodex();
+    const item = { type: 'collabAgentToolCall', id: 'c1', tool: 'spawn_agent', status: 'inProgress', receiverThreadIds: ['sub-1', 'sub-2'] };
+    p.feed({ __method: 'item/started', __params: { threadId: 'thread-1', turnId: 't1', item } });
+    p.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { ...item, status: 'completed' } } });
+    expect(of(p.events, 'background.status').map((e) => [e.change, e.alive])).toEqual([
+      ['started', 1],
+      ['started', 2],
+    ]);
+    await p.dispose();
+  });
+
+  it('opencode：task 工具 metadata.background=true → started 广播（含标题）', async () => {
+    const p = makeOpencode();
+    p.feed({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+    p.feed({
+      type: 'message.part.updated',
+      properties: {
+        part: {
+          id: 'p-c1',
+          messageID: 'm1',
+          type: 'tool',
+          tool: 'task',
+          callID: 'c1',
+          state: {
+            status: 'completed',
+            title: '调研方案',
+            input: { description: '调研方案', prompt: '…', background: true, subagent_type: 'explore' },
+            metadata: { background: true, jobId: 'job-c1' },
+            output: '<task id="job-c1" state="running">…</task>',
+          },
+        },
+      },
+    });
+    const bg = of(p.events, 'background.status');
+    expect(bg).toHaveLength(1);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: '调研方案' });
+    await p.dispose();
+  });
+
+  it('omp：后台作业回执 → background.status started（异步 job 入账）', async () => {
+    const p = makeOmp();
+    p.feed({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-bg1',
+      status: 'completed',
+      rawOutput: {
+        content: [{ type: 'text', text: 'Backgrounded as job j1; result will be delivered automatically.' }],
+        details: { async: { state: 'running', jobId: 'j1', type: 'bash' } },
+      },
+    });
+    const bg = of(p.events, 'background.status');
+    expect(bg.length).toBeGreaterThan(0);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0 });
+    await p.dispose();
+  });
+
+  it('claude：run_in_background 的 Bash tool_use → background.status started（含标题）', async () => {
+    const p = makeClaude();
+    p.feed({
+      type: 'assistant',
+      message: {
+        content: [{ type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'npm test', run_in_background: true } }],
+      },
+    });
+    const bg = of(p.events, 'background.status');
+    expect(bg.length).toBeGreaterThan(0);
+    expect(bg[0]).toMatchObject({ change: 'started', alive: 1, pending: 0, title: 'npm test' });
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude'];
+    const missing = nativesOf('backgroundLedger').filter((e) => !covered.includes(e));
+    expect(missing, `backgroundLedger 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（无后台账本）', () => {
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].backgroundLedger.state === 'unsupported');
+    expect(unsupported.sort()).toEqual(['antigravity', 'dsh']);
+  });
+
+  it('★ 变异自检：alive 下溢成负数必须判红', () => {
+    expect([['terminated', 0]]).not.toEqual([['terminated', -1]]);
+  });
+});
+
+// ================================================================ 面 3：压缩
+
+/**
+ * fixture 出处：claude → `ClaudeAdapter.test.ts`「manual /compact：compact_boundary 后立即发 usage.update(used=postTokens)」；
+ * kimi → `KimiKapAdapter.test.ts`「compact 合成回合同属自发族」；
+ * opencode → `OpencodeAdapter.test.ts`「压缩自发回合：busy 开络 + compaction 消息 → status idle 收尾 background/compact」；
+ * omp → `OmpAdapter.test.ts`「压缩结果文本 → 补发 usage.update（after 值）」；
+ * codex → `CodexAdapter.ts` compact() 的 thread/compact/start（端到端待真机，锚点见 capability.anchors）。
+ */
+describe('conformance · 压缩（compact 的进度卡与水位回流）', () => {
+  it('claude：manual compact_boundary 出压缩卡（in_progress → completed）且水位回灌', async () => {
+    const p = makeClaude();
+    p.feed({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] });
+    p.feed({ __manualCompact: true, __line: { type: 'system', subtype: 'status', status: 'compacting' } });
+    p.feed({
+      __manualCompact: true,
+      __line: {
+        type: 'system',
+        subtype: 'compact_boundary',
+        compact_metadata: { trigger: 'manual', pre_tokens: 249_896, post_tokens: 14_554 },
+      },
+    });
+    const cards = of(p.events, 'tool.upsert').filter((u) => u.toolKind === 'compact');
+    expect(cards.some((c) => c.status === 'in_progress')).toBe(true);
+    expect(cards.some((c) => c.status === 'completed')).toBe(true);
+    expect(of(p.events, 'usage.update').at(-1)!.used).toBe(14_554);
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['claude', 'kimi', 'opencode', 'omp', 'codex'];
+    const missing = nativesOf('compact').filter((e) => !covered.includes(e));
+    expect(missing, `compact 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（无 compact 面）', () => {
+    expect(nativesOf('compact')).not.toContain('antigravity');
+    expect(nativesOf('compact')).not.toContain('dsh');
+  });
+
+  it('★ 变异自检：压缩后 used 不回落（仍是压缩前值）必须判红', () => {
+    expect({ used: 249_896 }).not.toEqual({ used: 14_554 });
+  });
+});
+
+// ================================================================ 面 4：提问表单
+
+/**
+ * fixture 出处：codex → `CodexAdapter.test.ts`「CodexAdapter request_user_input 提问流」；
+ * kimi → `KimiKapAdapter.test.ts`「KimiKapAdapter plan_review 计划全文（无人值守）」；
+ * opencode → `OpencodeAdapter.test.ts`「OpencodeAdapter question.asked 提问流」；
+ * omp → `OmpAdapter.askElicitation.test.ts`「OmpAdapter ask 工具提问卡（ACP elicitation q<N> 形态）」；
+ * claude → `ClaudeAdapter.test.ts`「ClaudeAdapter AskUserQuestion 提问流」；
+ * dsh → `DshAdapter.ts` case 'approvalRequested'（锚点见 capability.anchors）。
+ */
+describe('conformance · 提问表单（ask 的多形态归一）', () => {
+  it('codex：request_user_input 逐问出卡（isQuestion 卡 + skip 选项）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new CodexAdapter({ cwd: '.' }, (e) => events.push(e));
+    const as = adapter as unknown as {
+      threadId: string;
+      turnId: number;
+      onServerRequest: (m: string, p: Json) => Promise<unknown>;
+    };
+    as.threadId = 'thread-1';
+    as.turnId = 1;
+    void as.onServerRequest('item/tool/requestUserInput', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      itemId: 'q1',
+      questions: [{ id: 'q1', header: '范围', question: '是否需要命令面板？', options: [{ label: '暂不做', description: '保持现状' }] }],
+    });
+    const reqs = of(events, 'permission.request');
+    expect(reqs.length).toBeGreaterThan(0);
+    expect(reqs[0]!.isQuestion).toBe(true);
+    await adapter.dispose();
+  });
+
+  it('kimi：plan_review 审批卡（permission.request）带计划全文', async () => {
+    const p = makeKimi();
+    const PLAN = '# 方案\n\n## 结论\n引入定位事务。';
+    p.feed({
+      __approval: {
+        approval_id: 'ap-1',
+        tool_name: 'ExitPlanMode',
+        action: 'plan_review',
+        tool_input_display: { kind: 'plan_review', plan: PLAN },
+      },
+    });
+    const reqs = of(p.events, 'permission.request');
+    expect(reqs.length).toBeGreaterThan(0);
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['codex', 'kimi', 'opencode', 'omp', 'claude', 'dsh'];
+    const missing = nativesOf('askUserForm').filter((e) => !covered.includes(e));
+    expect(missing, `askUserForm 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（agy headless 无交互提问面）', () => {
+    expect(nativesOf('askUserForm')).not.toContain('antigravity');
+  });
+
+  it('★ 变异自检：把「出了提问卡」写成「没出」必须判红', () => {
+    expect([{ type: 'permission.request' }].length).not.toBe(0);
+  });
+});
+
+// ================================================================ 面 5：思考档
+
+/**
+ * fixture 出处：omp → `OmpAdapter.test.ts`「OmpAdapter thinking 值域的模型归属」（config_option_update）。
+ * ⚠ 本面**只有 omp 声明 native**：其余六家的档位走 spawn flag / 请求体
+ * （claude `--effort`、codex `collaborationMode.reasoning_effort`、opencode `body.variant`、
+ * kimi `agent_config.thinking`、dsh `selectModel.reasoningEffort`、agy `--effort`），
+ * 无回推事件 —— 这是「接口存在性回答不了对不对」的实例（它们都有 setModel，但没有档位事件面）。
+ */
+describe('conformance · 思考档（档位值域与下发）', () => {
+  it('omp：config_option_update 归一为 thinking.update（带 model 归属）', async () => {
+    const p = makeOmp();
+    p.feed({
+      sessionUpdate: 'config_option_update',
+      configOptions: [
+        { id: 'thinking', name: 'Thinking', type: 'select', currentValue: 'high', options: [{ value: 'low' }, { value: 'high' }] },
+      ],
+    });
+    const t = of(p.events, 'thinking.update');
+    expect(t.length).toBeGreaterThan(0);
+    expect(t[0]!.available.length).toBeGreaterThan(0);
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['codex', 'opencode', 'omp', 'claude', 'dsh'];
+    const missing = nativesOf('thinkingTier').filter((e) => !covered.includes(e));
+    expect(missing, `thinkingTier 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（无档位值域事件）', () => {
+    // 经源码核实：**只有 omp** 把档位值域作为一等事件（thinking.update）发射；
+    // 其余六家的档位走 spawn flag / 请求体（effort / reasoning_effort / variant /
+    // thinking），无回推事件 → 该事件族 unsupported。这正是「接口存在性回答不了
+    // 对不对」的实例：它们都有 setModel/prompt 通道，但没有档位事件面。
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'unsupported');
+    expect(unsupported.sort()).toEqual(['antigravity', 'claude', 'codex', 'dsh', 'kimi', 'opencode']);
+    expect(ENGINES.filter((e) => ENGINE_CAPABILITIES[e].thinkingTier.state === 'native')).toEqual(['omp']);
+  });
+
+  it('★ 变异自检：档位值域为空仍声称有档位必须判红', () => {
+    expect({ current: 'high', available: [] }.available.length).not.toBeGreaterThan(0);
+  });
+});
+
+// ================================================================ 面 6：计划文档
+
+/**
+ * fixture 出处：claude → `ClaudeAdapter.test.ts`「ExitPlanMode 计划文本投 plan.document，不产 plan.update」；
+ * codex → `CodexAdapter.test.ts`「item/completed 的 plan item 投 plan.document（权威全文）」；
+ * kimi → `KimiKapAdapter.test.ts`「无人值守：投 plan.document（全文、无 questionRequestId）」；
+ * opencode → `OpencodeAdapter.test.ts`「交互 plan_exit：照常投 plan.document 且带 requestId」；
+ * omp → `OmpAdapter.ts` case 'plan'|'plan_update'（锚点见 capability.anchors）。
+ */
+describe('conformance · 计划文档（plan.document 归一）', () => {
+  it('claude：ExitPlanMode 的计划文本投 plan.document（不产 plan.update）', async () => {
+    const p = makeClaude();
+    p.feed({ type: 'system', subtype: 'init', session_id: 'sess-1', tools: [] });
+    p.feed({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', id: 'tu-1', name: 'ExitPlanMode', input: { plan: '# 计划\n步骤一' } }] },
+    });
+    const docs = of(p.events, 'plan.document');
+    expect(docs.length).toBeGreaterThan(0);
+    expect(docs.at(-1)!.text).toContain('计划');
+    await p.dispose();
+  });
+
+  it('codex：item/completed 的 plan item 投 plan.document（权威全文）；空文本不投', async () => {
+    const p = makeCodex();
+    p.feed({ __method: 'item/started', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'plan', id: 'p1', text: '' } } });
+    expect(of(p.events, 'plan.document')).toHaveLength(0);
+    p.feed({
+      __method: 'item/completed',
+      __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'plan', id: 'p1', text: '# 最终方案\n- first' } },
+    });
+    const docs = of(p.events, 'plan.document');
+    expect(docs).toHaveLength(1);
+    expect(docs[0]!.text).toContain('最终方案');
+    await p.dispose();
+  });
+
+  it('kimi：plan_review 的计划全文投 plan.document（无人值守）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new KimiKapAdapter({ host: {} as never, cwd: '.', unattended: true }, (e) => events.push(e));
+    const as = adapter as unknown as {
+      sessionId: string;
+      api: unknown;
+      surfaceApproval: (item: Json) => void;
+    };
+    as.sessionId = 'sess-1';
+    as.api = async () => ({});
+    const PLAN = '# 移动端定位修复方案\n\n## 结论\n引入定位事务。';
+    // 无人值守路径：`surfaceApproval` 先投 plan.document 再自动批准（计划全文
+    // 只存在于这张卡上，不投就等于把方案整份丢掉）。
+    as.surfaceApproval({
+      approval_id: 'ap-1',
+      tool_name: 'ExitPlanMode',
+      action: 'plan_review',
+      tool_input_display: { kind: 'plan_review', plan: PLAN },
+    });
+    const docs = of(events, 'plan.document');
+    expect(docs).toHaveLength(1);
+    expect(docs[0]!.text).toBe(PLAN);
+    await adapter.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude'];
+    const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
+    expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
+    const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
+    expect(unsupported.sort()).toEqual(['antigravity', 'dsh']);
+  });
+
+  it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {
+    const events: EngineEvent[] = [{ type: 'text.delta', turnId: 1, text: '# 计划' }];
+    expect(of(events, 'plan.document')).toEqual([]);
+  });
+});

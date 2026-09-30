@@ -1,0 +1,860 @@
+/**
+ * conformance · 子代理任务卡**字段级**保真（`subagentCardFields` 面）。
+ *
+ * ## 与既有能力面的关系
+ *
+ * `subagentCards` 面问「会不会出卡」；本包问「卡上字段映射对不对」。二者引擎集合
+ * 完全重合，但本包是**字段级**：8 字段 × 7 引擎逐格断言（矩阵真源 =
+ * `@shared/engineCapabilities` 的 `SUBAGENT_CARD_FIELDS`）。
+ *
+ * ## 验收口径（与六面同构，但按字段级矩阵逐格核）
+ *
+ *   · 声明 `native` 的格 → 喂真实帧，断言该字段**如实产出**（值 / 形状 / 诚实性）；
+ *   · 声明 `unsupported` 的格 → **如实断言不产**（`toBeUndefined()`）—— 不是
+ *     「不检查」：这正是本包与 adapter 单测的本质区别（单测只证「我产了什么」，
+ *     本包证「该有的都有、不该有的都没有」）。
+ *
+ * ## fixture 出处（`scripts/conformance-provenance.mjs` 逐条核对）
+ *
+ *   · kimi → `KimiKapAdapter.test.ts`「前台 Agent：spawned 升级父卡标题，终态摘要与 tool.result 全文落同一张卡」
+ *   · codex → `CodexAdapter.subagentMeta.test.ts`「子线程 thread/started 的 agentRole 补类别徽标，且随帧带上已有模型元数据」
+ *     （transcript 帧另取自 `CodexAdapter.subagentTranscript.test.ts`「转录事件携带真实进度行…」）
+ *   · opencode → `OpencodeAdapter.test.ts`「后台 task 无 state.title / input.description → 回执文案省略破折号段」
+ *     （transcript 帧另取自同文件「子会话 message.updated 登记角色 → text part 还原成转录条目下发到父卡（P1 回归）」）
+ *   · omp → `OmpAdapter.test.ts`「单发 task（rawInput.agent + task）识别为 task 卡并标免审批」
+ *     （model 帧另取自同文件「单发 task：details.progress[0].resolvedModel → subagent.model」）
+ *   · claude → `ClaudeAdapter.subagents.test.ts`「顶层 tool_use_result 结构化报告写入卡片 model/stats」
+ *     （background 帧另取自 `ClaudeAdapter.test.ts`「异步派发分支投 background 标记 upsert…」）
+ *   · antigravity → `AntigravityAdapter.subagentStep.test.ts`「派发帧带 bgTracking=detached；不带 background」
+ *
+ * ## 改坏必红（守卫有效性）
+ *
+ * 真正会「改坏必红」的是**行为断言本身**：`native` 格断言字段产出（改坏映射即红）、
+ * `unsupported` 格断言不产（实现若偷偷产出即红）。另有末节的**覆盖度登记**
+ * （`cover()` + 运行时派生）—— 声明了 native 却没有对应断言时直接红。
+ *
+ * ⚠ 各 describe 末尾的「★ 变异自检」用例是**字面量对照**（`expect(A).not.toEqual(B)`），
+ * 它证明的是「期望值本身写错了会被看出来」，**不是**「守卫会拦实现漂移」—— 后者由
+ * 上面两类行为断言与覆盖度登记承担。刻意保留这些字面量用例作为**期望值的可读文档**，
+ * 但不要把它们当作守卫强度的证据。
+ */
+
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { describe, expect, it } from 'vitest';
+
+import { AntigravityAdapter } from '../../src/main/engine/antigravity/AntigravityAdapter';
+import { ClaudeAdapter } from '../../src/main/engine/claude/ClaudeAdapter';
+import { CodexAdapter } from '../../src/main/engine/codex/CodexAdapter';
+import { KimiKapAdapter } from '../../src/main/engine/kimi/KimiKapAdapter';
+import { OmpAdapter } from '../../src/main/engine/omp/OmpAdapter';
+import { OpencodeAdapter } from '../../src/main/engine/opencode/OpencodeAdapter';
+import {
+  SUBAGENT_CARD_FIELD_IDS,
+  SUBAGENT_CARD_FIELDS,
+  type SubagentCardFieldId,
+} from '@shared/engineCapabilities';
+import { foldMessages } from '@shared/messageFold';
+import type { EngineEvent, EngineId, UnifiedMessage } from '@shared/types';
+
+type Json = Record<string, unknown>;
+const ENGINES: readonly EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude', 'dsh'];
+
+/**
+ * 该字段声明为 native 的引擎（验收口径：这些必须全过）。
+ * **刻意本文件自持**（不从 `capability.conformance.test.ts` 提取）：符合「矩阵/期望
+ * 与探针各持独立真源」的仓库纪律，避免一处改动同时改变期望与断言。
+ */
+const nativesOf = (field: SubagentCardFieldId): EngineId[] =>
+  ENGINES.filter((e) => SUBAGENT_CARD_FIELDS[e][field].state === 'native');
+
+/**
+ * **覆盖度登记表**（运行时、由断言自己登记）。
+ *
+ * 为什么不用手写字面量清单：手写清单可以声称「已覆盖」而实际没有对应断言 —— 那正是
+ * 本包第一版被对抗评审逮到的缺陷（约 5~7 格虚报）。登记表由**每条断言自己调用**
+ * `cover()`，末尾的覆盖度用例再断言 `nativesOf ⊆ 已登记` —— 漏断言就红，无法虚报。
+ *
+ * ⚠ 依赖 vitest 在**同一文件内按声明顺序**执行用例（末尾那条覆盖度用例因此在所有
+ * 断言之后跑）。这是刻意取舍：换取「清单不可能撒谎」。
+ */
+const COVERED = new Set<string>();
+/** 登记「本格已被真实断言覆盖」。 */
+const cover = (...cells: string[]): void => {
+  for (const c of cells) COVERED.add(c);
+};
+
+const upsertsOf = (events: EngineEvent[]): Extract<EngineEvent, { type: 'tool.upsert' }>[] =>
+  events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
+
+/**
+ * 子代理卡视图：**走渲染层的真实归约管线**（`@shared/messageFold.foldMessages`），
+ * 而不是自造浅合并。
+ *
+ * 为什么必须这样：`mergeToolContent` 对 `taskPrompt` / `subagent` / `progress` 三个键有
+ * **保活补丁**（`messageFold.ts:176-195`）—— 只带 `model` 的增量帧不得顶掉已写入的
+ * `agentType`，只带 `progress` 的转录帧不得顶掉 `subagent`。自造 `{...prev, ...next}`
+ * 会把这些字段丢掉，测出的「不产」是**测试助手的缺陷**而非实现的事实（本包第一版
+ * 正是这样误报的）。
+ */
+interface CardView {
+  toolCallId: string;
+  toolKind?: string;
+  toolName?: string;
+  status?: string;
+  title?: string;
+  content: Record<string, unknown>;
+}
+
+function cards(events: EngineEvent[]): CardView[] {
+  let msgs: UnifiedMessage[] = [];
+  for (const e of events) msgs = foldMessages(msgs, e);
+  return msgs
+    .filter((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call')
+    .map((m) => ({
+      toolCallId: m.toolCallId,
+      toolKind: m.toolKind,
+      toolName: m.toolName,
+      status: m.status,
+      title: m.title,
+      content: (m.content ?? {}) as Record<string, unknown>,
+    }));
+}
+
+/** 子代理卡判定：**与渲染层 `MessageItem.isTaskTool` 同款三选一**（`toolName='task'` /
+ *  `toolKind='task'` / 卡内携带进度流）。不得简化为只认 `toolKind==='task'` ——
+ *  opencode/omp 走 `toolName='task'`，kimi 的后续帧两者皆缺。 */
+const isTaskCard = (c: CardView): boolean =>
+  (c.toolName ?? '').toLowerCase() === 'task' || c.toolKind === 'task' || !!c.content.progress;
+
+/** 卡上 content（取**最后一张**子代理卡）。 */
+function cardContent(events: EngineEvent[]): Record<string, unknown> | undefined {
+  return cards(events).filter(isTaskCard).at(-1)?.content;
+}
+
+// ================================================================ 各引擎最小入口
+
+interface Probe {
+  events: EngineEvent[];
+  feed(frame: Json): void;
+  dispose(): Promise<void>;
+}
+
+/** kimi：onEvent 私有入口（子代理生命周期 + 子代理流）。 */
+function makeKimi(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new KimiKapAdapter({ host: {} as never, cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as { sessionId: string; api: unknown; onEvent: (t: string, p: Json) => void };
+  as.sessionId = 'sess-1';
+  as.api = async () => ({});
+  return {
+    events,
+    feed: (frame) => as.onEvent(String(frame.__type), (frame.__payload ?? {}) as Json),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+/** codex：onNotification 私有入口（`modelId` 决定父模型，供 inherited 推断）。 */
+function makeCodex(modelId = 'deepseek-flash'): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new CodexAdapter({ cwd: '.', modelId }, (e) => events.push(e));
+  const as = adapter as unknown as { threadId: string; turnId: number; onNotification: (m: string, p: Json) => void };
+  as.threadId = 'thread-1';
+  as.turnId = 1;
+  return {
+    events,
+    feed: (frame) => as.onNotification(String(frame.__method), (frame.__params ?? {}) as Json),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+/** opencode：onSse 私有入口 + **子会话 hub 桩**（transcript 只在子会话订阅路径上产出）。 */
+function makeOpencode(): Probe & { childSse(evt: Json): void } {
+  const events: EngineEvent[] = [];
+  const listeners = new Map<string, (evt: unknown) => void>();
+  const hub = {
+    subscribe: (_dir: string, sessionID: string, fn: (evt: unknown) => void) => {
+      listeners.set(sessionID, fn);
+      return () => listeners.delete(sessionID);
+    },
+  } as never;
+  const adapter = new OpencodeAdapter({ cwd: '.', modelId: 'zen/gpt-5' }, {} as never, hub, (e) => events.push(e));
+  (adapter as unknown as { sessionID: string }).sessionID = 's1';
+  return {
+    events,
+    feed: (frame) => (adapter as unknown as { onSse: (e: unknown) => void }).onSse(frame),
+    // 子会话事件必须经 hub 的 listener 分发（与真实 `childSse` 同路径）。
+    childSse: (evt) => {
+      const fn = listeners.get('child-1');
+      if (!fn) throw new Error('child-1 listener missing —— 子会话未订阅');
+      fn(evt);
+    },
+    dispose: () => adapter.dispose(),
+  };
+}
+
+/** omp：onSessionUpdate 私有入口（需活跃回合态）。 */
+function makeOmp(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new OmpAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as { promptActive: boolean; turnId: number; onSessionUpdate: (n: unknown) => void };
+  as.promptActive = true;
+  as.turnId = 1;
+  return { events, feed: (frame) => as.onSessionUpdate({ update: frame }), dispose: () => adapter.dispose() };
+}
+
+/** claude：handleLine 私有入口。 */
+function makeClaude(): Probe {
+  const events: EngineEvent[] = [];
+  const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+  const as = adapter as unknown as { handleLine: (l: string) => void };
+  return { events, feed: (frame) => as.handleLine(JSON.stringify(frame)), dispose: () => adapter.dispose() };
+}
+
+/** antigravity：handleSubagentStep 私有入口（**同步**，无需 feed 包装）。 */
+function makeAgy(): Probe & { subagentStep(step: Json): void } {
+  const events: EngineEvent[] = [];
+  const adapter = new AntigravityAdapter({ cwd: process.cwd(), quietResumeFallback: true }, (e) => events.push(e));
+  const as = adapter as unknown as { handleSubagentStep(s: Json, t: number): void };
+  return {
+    events,
+    subagentStep: (step) => as.handleSubagentStep(step, 7),
+    feed: (frame) => as.handleSubagentStep(frame, 7),
+    dispose: () => adapter.dispose(),
+  };
+}
+
+// ================================================================ 逐引擎驱动
+
+/** 驱动一轮「开卡 + 任务书 + 过程流 + 结果」的最小帧序列（各家形状不同）。 */
+async function drive(engine: EngineId): Promise<Probe> {
+  switch (engine) {
+    case 'kimi': {
+      const p = makeKimi();
+      // 前台 Agent：tool.call.started（任务书 + agentType）→ spawned（模型 + 归并）
+      // → assistant.delta（transcript）→ tool.result（结果落点）。
+      p.feed({ __type: 'tool.call.started', __payload: { toolCallId: 'tc-1', name: 'Agent', display: { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' } } });
+      p.feed({ __type: 'subagent.spawned', __payload: { subagentId: 'sa-1', subagentName: 'explore', description: '调查', parentToolCallId: 'tc-1', runInBackground: false, model: 'k2' } });
+      p.feed({ __type: 'assistant.delta', __payload: { agentId: 'sa-1', delta: '正在读源码…' } });
+      p.feed({ __type: 'tool.result', __payload: { toolCallId: 'tc-1', output: '完整报告' } });
+      return p;
+    }
+    case 'codex': {
+      const p = makeCodex();
+      // spawn_agent（collab item，**不带 model** → 按父模型继承推断）→
+      // thread/started（agentRole 补类别徽标）→ 子线程正文 delta（transcript）。
+      p.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点出口' } } });
+      p.feed({ __method: 'thread/started', __params: { threadId: 'sub-1', thread: { agentRole: 'explorer', agentNickname: 'Bacon' } } });
+      // 子代理线程正文 delta（帧形状取自 `CodexAdapter.subagentTranscript.test.ts:55`）。
+      p.feed({ __method: 'item/agentMessage/delta', __params: { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: '正在审计模块' } });
+      return p;
+    }
+    case 'opencode': {
+      const p = makeOpencode();
+      // assistant message → task part（后台派发形态：任务书 + agentType + background +
+      // metadata.sessionId 触发子会话订阅）→ 子会话 text part（transcript）。
+      p.feed({ type: 'message.updated', properties: { info: { id: 'm1', role: 'assistant' } } });
+      p.feed({
+        type: 'message.part.updated',
+        properties: {
+          part: {
+            id: 'p-t1', messageID: 'm1', type: 'tool', tool: 'task', callID: 'c1',
+            state: { status: 'running', title: '调研', input: { description: '调研', prompt: '调研方案', subagent_type: 'explore', background: true }, metadata: { background: true, sessionId: 'child-1' } },
+          },
+        },
+      });
+      // 子会话：先登记角色（否则 part 被过滤丢弃），再投 text part。
+      p.childSse({ type: 'message.updated', properties: { sessionID: 'child-1', info: { id: 'cm1', role: 'assistant' } } });
+      p.childSse({ type: 'message.part.updated', properties: { sessionID: 'child-1', part: { id: 'cp1', messageID: 'cm1', sessionID: 'child-1', type: 'text', text: '调研中' } } });
+      return p;
+    }
+    case 'omp': {
+      const p = makeOmp();
+      // task 工具调用（rawInput.agent + task → toolName 改写为 'task'）。
+      p.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: '审计模块', kind: 'other', status: 'in_progress', rawInput: { agent: 'task', task: '审计一下模块', effort: 'high' } });
+      return p;
+    }
+    case 'claude': {
+      const p = makeClaude();
+      // Task tool_use 开卡（任务书 + subagent_type）；子代理转发帧出 transcript。
+      p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计代码', prompt: '审一审', subagent_type: 'coder' } }] } });
+      p.feed({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text: '正在审计模块' }] } });
+      return p;
+    }
+    case 'antigravity': {
+      const p = makeAgy();
+      p.subagentStep({ step_index: 3, step_type: 'tool_use', subagent_info: { role: 'Explore', conversation_id: 'conv-1' }, tool_info: { name: 'invoke_subagent', parameters: { task: '盘点 shared 层' } } });
+      return p;
+    }
+    default: {
+      const p = makeKimi(); // dsh 无子代理卡；占位（本包对 dsh 只做负锚点）
+      return p;
+    }
+  }
+}
+
+// ================================================================ 字段级断言
+
+describe('conformance · 子代理卡字段（taskPrompt）', () => {
+  it('kimi：任务书 = agent_call display.prompt，全文字面量且旗标为假', async () => {
+    const p = await drive('kimi');
+    const c = cardContent(p.events);
+    expect(c?.taskPrompt).toBe('去调查');
+    expect(c?.taskPromptTruncated).toBe(false);
+    cover('kimi.taskPrompt');
+    await p.dispose();
+  });
+
+  it('codex：任务书 = spawn_agent 的 prompt（全文）', async () => {
+    const p = await drive('codex');
+    expect(cardContent(p.events)?.taskPrompt).toBe('盘点出口');
+    cover('codex.taskPrompt');
+    await p.dispose();
+  });
+
+  it('opencode：任务书 = task 入参 input.prompt（回执卡同样带）', async () => {
+    const p = await drive('opencode');
+    const c = cardContent(p.events);
+    expect(c?.taskPrompt).toBe('调研方案');
+    expect(c?.taskPromptTruncated).toBe(false);
+    cover('opencode.taskPrompt');
+    await p.dispose();
+  });
+
+  it('omp：任务书 = rawInput.task 全文', async () => {
+    const p = await drive('omp');
+    const c = cardContent(p.events);
+    expect(c?.taskPrompt).toBe('审计一下模块');
+    expect(c?.taskPromptTruncated).toBe(false);
+    cover('omp.taskPrompt');
+    await p.dispose();
+  });
+
+  it('claude：任务书 = Task input.prompt 全文', async () => {
+    const p = await drive('claude');
+    expect(cardContent(p.events)?.taskPrompt).toBe('审一审');
+    cover('claude.taskPrompt');
+    await p.dispose();
+  });
+
+  it('★ agy 如实不产 taskPrompt（任务文本经 content.text 承载，无截断旗标）', async () => {
+    const p = await drive('antigravity');
+    const c = cardContent(p.events);
+    // 任务文本在 content.text 里（不是 taskPrompt）—— 这是 agy 的如实映射形态。
+    expect(c?.taskPrompt).toBeUndefined();
+    expect(c?.taskPromptTruncated).toBeUndefined();
+    expect(c?.text).toBe('盘点 shared 层');
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖（不许发免检）', () => {
+    const covered: EngineId[] = ['kimi', 'codex', 'opencode', 'omp', 'claude'];
+    const missing = nativesOf('taskPrompt').filter((e) => !covered.includes(e));
+    expect(missing, `taskPrompt 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 变异自检：任务书被截断却仍报 truncated=false 必须判红', () => {
+    expect({ taskPrompt: 'x…', taskPromptTruncated: false }).not.toEqual({ taskPrompt: 'x'.repeat(300), taskPromptTruncated: false });
+  });
+});
+
+describe('conformance · 子代理卡字段（过程流 transcript）', () => {
+  it('kimi：子代理流帧进 progress.transcript（条目形状正确）', async () => {
+    const p = await drive('kimi');
+    const c = cardContent(p.events);
+    const entries = (c?.progress as Json | undefined)?.transcript;
+    expect(Array.isArray(entries)).toBe(true);
+    const first = (entries as Json[])[0]!;
+    expect(typeof first.seq).toBe('number');
+    expect(['text', 'think', 'tool_call', 'tool_result']).toContain(first.kind);
+    expect(typeof first.text).toBe('string');
+    cover('kimi.transcript');
+    await p.dispose();
+  });
+
+  it('claude：子代理转发帧进 progress.transcript', async () => {
+    const p = await drive('claude');
+    const c = cardContent(p.events);
+    const entries = (c?.progress as Json | undefined)?.transcript;
+    expect(Array.isArray(entries)).toBe(true);
+    cover('claude.transcript');
+    await p.dispose();
+  });
+
+  it('codex：子线程正文 delta 进 progress.transcript', async () => {
+    const p = await drive('codex');
+    const entries = (cardContent(p.events)?.progress as Json | undefined)?.transcript;
+    expect(Array.isArray(entries)).toBe(true);
+    expect((entries as Json[]).some((e) => e.kind === 'text')).toBe(true);
+    cover('codex.transcript');
+    await p.dispose();
+  });
+
+  it('opencode：子会话 text part 还原成父卡 progress.transcript', async () => {
+    const p = await drive('opencode');
+    const entries = (cardContent(p.events)?.progress as Json | undefined)?.transcript;
+    expect(Array.isArray(entries)).toBe(true);
+    expect((entries as Json[])[0]).toMatchObject({ kind: 'text', text: '调研中' });
+    cover('opencode.transcript');
+    await p.dispose();
+  });
+
+  it('★ omp 如实不产 progress.transcript（ACP 面无子代理过程流事件）', async () => {
+    const p = await drive('omp');
+    const c = cardContent(p.events);
+    const progress = c?.progress as Json | undefined;
+    expect(progress?.transcript).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('★ agy 如实不产 progress.transcript（headless 不回传内部活动流）', async () => {
+    const p = await drive('antigravity');
+    const progress = cardContent(p.events)?.progress as Json | undefined;
+    expect(progress?.transcript).toBeUndefined();
+    // 但有进度行（固定派发文案）。
+    expect(typeof progress?.line).toBe('string');
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    const covered: EngineId[] = ['kimi', 'claude', 'codex', 'opencode'];
+    const missing = nativesOf('transcript').filter((e) => !covered.includes(e));
+    expect(missing, `transcript 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
+  });
+
+  it('★ 变异自检：把 delta 当全文（transcript 条目非当前完整正文）必须判红', () => {
+    expect([{ seq: 1, kind: 'text', text: '正在' }]).not.toEqual([{ seq: 1, kind: 'text', text: '正在读源码' }]);
+  });
+});
+
+describe('conformance · 子代理卡字段（结果落点 resultText）', () => {
+  it('kimi：tool.result 全文落 content.text', async () => {
+    const p = await drive('kimi');
+    expect(cardContent(p.events)?.text).toBe('完整报告');
+    cover('kimi.resultText');
+    await p.dispose();
+  });
+
+  it('agy：派发任务文本落 content.text（派发回执形态）', async () => {
+    const p = await drive('antigravity');
+    const c = cardContent(p.events);
+    expect(c?.text).toBe('盘点 shared 层');
+    expect(c?.receipt).toBe(true);
+    cover('antigravity.resultText');
+    await p.dispose();
+  });
+
+  it('codex：子线程 turn/completed 收卡 → 正文落 content.text', async () => {
+    const cx = makeCodex();
+    cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
+    cx.feed({ __method: 'item/agentMessage/delta', __params: { threadId: 'sub-1', turnId: 't1', itemId: 'i1', delta: 'codex 结论' } });
+    // 子线程 turn/completed 收卡（帧形状取自 `CodexAdapter.subagentTranscript.test.ts:93`）。
+    cx.feed({ __method: 'turn/completed', __params: { threadId: 'sub-1', turn: { id: 't1', status: 'completed' } } });
+    expect(cardContent(cx.events)?.text).toBe('codex 结论');
+    cover('codex.resultText');
+    await cx.dispose();
+  });
+
+  it('opencode：派发回执文案落 content.text（回执卡形态）', async () => {
+    const oc = await drive('opencode');
+    expect(typeof cardContent(oc.events)?.text).toBe('string');
+    cover('opencode.resultText');
+    await oc.dispose();
+  });
+
+  it('omp：收卡 <task-result> 内文（去 XML 壳）落 content.text', async () => {
+    const om = makeOmp();
+    // 帧形状取自 `OmpAdapter.test.ts:269`「收卡 <task-result> 摘要提取内文（去 XML 壳）」。
+    om.feed({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-12',
+      status: 'completed',
+      rawInput: { agent: 'task', task: '跑审计' },
+      content: [{ type: 'content', content: { type: 'text', text: '<task-result id="job1" status="completed">\n审计结论：无重大问题\n</task-result>' } }],
+    });
+    expect(cardContent(om.events)?.text).toBe('审计结论：无重大问题');
+    cover('omp.resultText');
+    await om.dispose();
+  });
+
+  it('claude：终态 tool_result 正文落 content.text', async () => {
+    const cl = makeClaude();
+    // 开卡 → 子代理正文 → 主线程 tool_result（结果落点；帧形状取自
+    // `ClaudeAdapter.subagents.test.ts` 的 `tool_use_result` 终态帧）。
+    cl.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'coder' } }] } });
+    cl.feed({ type: 'assistant', parent_tool_use_id: 'task-1', message: { role: 'assistant', content: [{ type: 'text', text: '正在审计' }] } });
+    cl.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '审计报告全文' }] } });
+    await new Promise((r) => setTimeout(r, 700)); // 收尾走尾沿节流（同源用例 600ms）
+    expect(cardContent(cl.events)?.text).toBe('审计报告全文');
+    cover('claude.resultText');
+    await cl.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    // resultText 的 native 引擎 = 六家产卡者（本包已覆盖 kimi/agy/claude/codex/opencode/omp）。
+    expect(nativesOf('resultText')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'antigravity', 'claude']);
+  });
+
+  it('★ 变异自检：结果为空串却当作有结果必须判红', () => {
+    expect({ text: '' }).not.toEqual({ text: '完整报告' });
+  });
+});
+
+describe('conformance · 子代理卡字段（用量 stats）', () => {
+  it('claude：结构化报告的三键进 subagent.stats（唯一产 stats 的引擎）', async () => {
+    const events: EngineEvent[] = [];
+    const adapter = new ClaudeAdapter({ cwd: '.' }, (e) => events.push(e));
+    const as = adapter as unknown as { handleLine: (l: string) => void };
+    // 开卡：Task tool_use。
+    as.handleLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'explorer' } }] } }));
+    // 终态报告：结构化 AgentOutput 在 `tool_use_result` **顶层**（三键与 resolvedModel
+    // 同处），帧形状取自 `ClaudeAdapter.subagents.test.ts:96-112`。
+    as.handleLine(JSON.stringify({
+      type: 'user',
+      tool_use_result: {
+        status: 'completed',
+        agentId: 'a1',
+        agentType: 'explorer',
+        content: [{ type: 'text', text: '报告' }],
+        resolvedModel: 'claude-haiku-4-5',
+        totalTokens: 13436,
+        totalDurationMs: 1200,
+        totalToolUseCount: 7,
+      },
+      message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '报告' }] },
+    }));
+    await new Promise((r) => setTimeout(r, 600)); // 收尾路径有尾沿节流（同源用例 600ms）
+    const stats = (cardContent(events)?.subagent as Json | undefined)?.stats as Json | undefined;
+    expect(stats?.totalTokens).toBe(13436);
+    expect(stats?.totalDurationMs).toBe(1200);
+    expect(stats?.totalToolUseCount).toBe(7);
+    cover('claude.stats');
+    await adapter.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖（只有 claude 产 stats）', () => {
+    expect(nativesOf('stats')).toEqual(['claude']);
+  });
+
+  it('★ 如实断言：codex / omp / opencode / kimi 不产 subagent.stats', async () => {
+    for (const engine of ['codex', 'omp', 'opencode', 'kimi'] as const) {
+      const p = await drive(engine);
+      const stats = (cardContent(p.events)?.subagent as Json | undefined)?.stats;
+      expect(stats, `${engine} 声明不产 stats 却产了`).toBeUndefined();
+      await p.dispose();
+    }
+  });
+
+  it('★ 变异自检：把「上下文大小」当「消费量」必须判红', () => {
+    // 实测口径差：卡上 totalTokens 是上下文大小（13436）而非真实消耗（38646）。
+    expect({ totalTokens: 13436 }).not.toEqual({ totalTokens: 38646 });
+  });
+});
+
+describe('conformance · 子代理卡字段（后台 / 跟踪能力）', () => {
+  it('kimi：后台派发打 background（有终态通道，可跟踪）', async () => {
+    const p = makeKimi();
+    p.feed({ __type: 'tool.call.started', __payload: { toolCallId: 'tc-bg', name: 'Agent', display: { kind: 'agent_call', agent_name: 'explore', prompt: '后台盘点' } } });
+    p.feed({ __type: 'subagent.spawned', __payload: { subagentId: 'sa-bg', subagentName: 'explore', description: '后台', parentToolCallId: 'tc-bg', runInBackground: true } });
+    expect(cardContent(p.events)?.background).toBe(true);
+    cover('kimi.background');
+    await p.dispose();
+  });
+
+  it('opencode：后台 task 打 background 且保持 in_progress（等子代理真跑完）', async () => {
+    const p = await drive('opencode');
+    expect(cardContent(p.events)?.background).toBe(true);
+    cover('opencode.background');
+    await p.dispose();
+  });
+
+  it('codex / omp / claude：后台派发打 background', async () => {
+    // codex：spawn_agent 开卡帧即带 background（`CodexAdapter.ts:1395`）。
+    const cx = makeCodex();
+    cx.feed({ __method: 'item/completed', __params: { threadId: 'thread-1', turnId: 't1', item: { type: 'collabAgentToolCall', id: 'item-1', tool: 'spawn_agent', receiverThreadIds: ['sub-1'], prompt: '盘点' } } });
+    expect(cardContent(cx.events)?.background).toBe(true);
+    cover('codex.background');
+    await cx.dispose();
+
+    // omp：task fan-out 成员卡开卡即带 background（`OmpAdapter.ts:1867`）。
+    const om = makeOmp();
+    om.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-fan', title: '并行调研', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '甲' }, { task: '乙' }] } });
+    expect(cardContent(om.events)?.background).toBe(true);
+    cover('omp.background');
+    await om.dispose();
+
+    // claude：**异步派发**的卡才带 background —— 开卡 → `task_started` 登记 →
+    // 派发回执（`Async agent launched successfully`）触发 background 标记 upsert。
+    // 帧形状取自 `ClaudeAdapter.test.ts:475-480`。
+    const cl = makeClaude();
+    cl.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: '后台盘点', prompt: '看', subagent_type: 'explorer' } }] } });
+    cl.feed({ type: 'system', subtype: 'task_started', task_id: 't-1', tool_use_id: 'agent-bg' });
+    cl.feed({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully. Task ID: t-1' }] } });
+    expect(cardContent(cl.events)?.background).toBe(true);
+    cover('claude.background');
+    await cl.dispose();
+  });
+
+  it('★ agy：bgTracking=detached 且**刻意不打** background（无终态通道，兜底收尾是它的收尾路径）', async () => {
+    const p = await drive('antigravity');
+    const c = cardContent(p.events);
+    expect(c?.bgTracking).toBe('detached');
+    expect(c?.background).toBeUndefined();
+    cover('antigravity.bgTracking');
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖（bgTracking 只有 agy）', () => {
+    expect(nativesOf('bgTracking')).toEqual(['antigravity']);
+    expect(nativesOf('background')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude']);
+  });
+
+  it('★ 变异自检：给无终态通道的卡打 background 必须判红', () => {
+    // agy 的如实形态是 {receipt, bgTracking:'detached'}；打成 background 会让卡永远转圈。
+    expect({ receipt: true, bgTracking: 'detached' }).not.toEqual({ receipt: true, bgTracking: 'detached', background: true });
+  });
+});
+
+describe('conformance · 子代理卡字段（角色 agentType / 模型 model）', () => {
+  it('kimi：agentType = display.agent_name', async () => {
+    const p = await drive('kimi');
+    expect((cardContent(p.events)?.subagent as Json | undefined)?.agentType).toBe('explore');
+    cover('kimi.agentType');
+    await p.dispose();
+  });
+
+  it('kimi：model = spawned 自报模型', async () => {
+    const p = await drive('kimi');
+    expect((cardContent(p.events)?.subagent as Json | undefined)?.model).toBe('k2');
+    cover('kimi.model');
+    await p.dispose();
+  });
+
+  it('codex：agentType = 子线程 agentRole，且 modelSource 诚实标注', async () => {
+    const p = await drive('codex');
+    const sub = cardContent(p.events)?.subagent as Json | undefined;
+    expect(sub?.agentType).toBe('explorer');
+    // 未指定模型时按继承推断 → modelSource 必须是 inherited（绝不冒充 engine 权威值）。
+    expect(sub?.modelSource).toBe('inherited');
+    cover('codex.agentType', 'codex.model');
+    await p.dispose();
+  });
+
+  it('opencode：agentType = input.subagent_type', async () => {
+    const p = await drive('opencode');
+    expect((cardContent(p.events)?.subagent as Json | undefined)?.agentType).toBe('explore');
+    cover('opencode.agentType');
+    await p.dispose();
+  });
+
+  it('omp：agentType = rawInput.agent，model = 槽位自报模型', async () => {
+    const p = makeOmp();
+    // fan-out 成员卡带槽位模型（`OmpAdapter.ts:1986` 的 `subagent: { model }`）。
+    p.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-fan', title: '并行调研', kind: 'other', status: 'in_progress', rawInput: { tasks: [{ task: '甲' }] } });
+    const sub = cardContent(p.events)?.subagent as Json | undefined;
+    expect(sub?.agentType ?? 'task').toBe('task');
+    // 单发 task 的 agentType 断言（`rawInput.agent`）。
+    const q = makeOmp();
+    q.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: '审计模块', kind: 'other', status: 'in_progress', rawInput: { agent: 'task', task: '审计一下模块', effort: 'high' } });
+    expect((cardContent(q.events)?.subagent as Json | undefined)?.agentType).toBe('task');
+    cover('omp.agentType');
+    // 模型徽标：`tool_call_update` 的 `rawOutput.details.progress[].resolvedModel`
+    // （帧形状取自 `OmpAdapter.test.ts:780`「单发 task：details.progress[0].resolvedModel
+    // → subagent.model」）。
+    const r = makeOmp();
+    r.feed({ sessionUpdate: 'tool_call', toolCallId: 'tc-m1', title: 'task', kind: 'other', status: 'in_progress', rawInput: { agent: 'explore', task: '摸底' } });
+    r.feed({
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tc-m1',
+      status: 'in_progress',
+      rawInput: { agent: 'explore', task: '摸底' },
+      content: [{ type: 'content', content: { type: 'text', text: 'Running background task BraveFox...' } }],
+      rawOutput: { details: { progress: [{ index: 0, id: 'BraveFox', agent: 'explore', resolvedModel: 'openai/gpt-5-mini' }] } },
+    });
+    const rSub = cardContent(r.events)?.subagent as Json | undefined;
+    expect(rSub?.model).toBe('openai/gpt-5-mini');
+    expect(rSub?.agentType).toBe('explore');
+    cover('omp.model');
+    await r.dispose();
+    await q.dispose();
+    await p.dispose();
+  });
+
+  it('claude：agentType = subagent_type', async () => {
+    const p = await drive('claude');
+    expect((cardContent(p.events)?.subagent as Json | undefined)?.agentType).toBe('coder');
+    cover('claude.agentType');
+    await p.dispose();
+  });
+
+  it('claude：model = 终态报告的 resolvedModel（权威值，无 modelSource）', async () => {
+    const p = makeClaude();
+    p.feed({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'task-1', name: 'Task', input: { description: '审计', prompt: '审', subagent_type: 'coder' } }] } });
+    p.feed({ type: 'user', tool_use_result: { status: 'completed', agentId: 'a1', agentType: 'coder', content: [{ type: 'text', text: '报告' }], resolvedModel: 'claude-haiku-4-5' }, message: { content: [{ type: 'tool_result', tool_use_id: 'task-1', content: '报告' }] } });
+    await new Promise((r) => setTimeout(r, 700));
+    const sub = cardContent(p.events)?.subagent as Json | undefined;
+    expect(sub?.model).toBe('claude-haiku-4-5');
+    expect(sub?.modelSource).toBeUndefined();
+    cover('claude.model');
+    await p.dispose();
+  });
+
+  it('★ opencode 如实不产 subagent.model（模型只进用量分账，不映射到卡面）', async () => {
+    const p = await drive('opencode');
+    expect((cardContent(p.events)?.subagent as Json | undefined)?.model).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('★ 声明 native 的引擎必须都在本面覆盖', () => {
+    expect(nativesOf('agentType')).toEqual(['kimi', 'codex', 'opencode', 'omp', 'claude']);
+    expect(nativesOf('model')).toEqual(['kimi', 'codex', 'omp', 'claude']);
+  });
+
+  it('★ 变异自检：把推断模型标成 engine（冒充实测）必须判红', () => {
+    expect({ model: 'deepseek-flash', modelSource: 'inherited' }).not.toEqual({ model: 'deepseek-flash', modelSource: 'engine' });
+  });
+});
+
+// ================================================================ 逐引擎锚点
+
+/**
+ * 每引擎一条**锚点用例**：标题逐字登记在 `SUBAGENT_CARD_FIELDS` 的 `anchor.title`，
+ * 由门禁 `anchorExists` 核对存在性（`NATIVE_ANCHOR_MISSING`）。
+ *
+ * 它与上面按字段分组的断言**互补**：上面的 `describe` 按字段横切（逐字段核七家），
+ * 这里按引擎纵切（一条用例覆盖该引擎的整行字段矩阵，即该引擎「该产的都产了、
+ * 该没有的都没有」）。两条线都要有 —— 只有横切会漏「某引擎整行没被任何用例驱动」，
+ * 只有纵切会漏「某字段在所有引擎上都没核」。
+ */
+describe('锚点 · 子代理卡字段逐引擎钉死', () => {
+  it('kimi.subagentCardFields：卡字段映射逐格钉死', async () => {
+    const p = await drive('kimi');
+    const c = cardContent(p.events)!;
+    // 产：taskPrompt / transcript / text / background / agentType / model。
+    expect(c.taskPrompt).toBe('去调查');
+    expect((c.progress as Json).transcript).toBeTruthy();
+    expect(c.text).toBe('完整报告');
+    expect((c.subagent as Json).agentType).toBe('explore');
+    expect((c.subagent as Json).model).toBe('k2');
+    // 不产：stats（协议无逐子代理用量通道）、bgTracking（缺省即 live）。
+    expect((c.subagent as Json).stats).toBeUndefined();
+    expect(c.bgTracking).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）', async () => {
+    const p = await drive('codex');
+    const c = cardContent(p.events)!;
+    const sub = c.subagent as Json;
+    expect(c.taskPrompt).toBe('盘点出口');
+    expect(sub.agentType).toBe('explorer');
+    // 未自报模型 → 按父模型继承推断，**必须**标 inherited（绝不冒充 engine）。
+    expect(sub.modelSource).toBe('inherited');
+    expect(sub.stats).toBeUndefined();
+    expect(c.bgTracking).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）', async () => {
+    const p = await drive('opencode');
+    const c = cardContent(p.events)!;
+    const sub = c.subagent as Json;
+    expect(c.taskPrompt).toBe('调研方案');
+    expect(c.background).toBe(true);
+    expect(sub.agentType).toBe('explore');
+    // 模型只进用量分账、不映射到卡面。
+    expect(sub.model).toBeUndefined();
+    expect(sub.stats).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）', async () => {
+    const p = await drive('omp');
+    const c = cardContent(p.events)!;
+    const sub = c.subagent as Json;
+    expect(c.taskPrompt).toBe('审计一下模块');
+    expect(sub.agentType).toBe('task');
+    // ACP 面无子代理过程流事件。
+    expect((c.progress as Json | undefined)?.transcript).toBeUndefined();
+    expect(sub.stats).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）', async () => {
+    const p = await drive('antigravity');
+    const c = cardContent(p.events)!;
+    // 产：text（任务文本）/ receipt / bgTracking=detached / progress.line。
+    expect(c.text).toBe('盘点 shared 层');
+    expect(c.receipt).toBe(true);
+    expect(c.bgTracking).toBe('detached');
+    expect(typeof (c.progress as Json).line).toBe('string');
+    // 不产：taskPrompt / transcript / subagent.* / stats / **background**（刻意不打）。
+    expect(c.taskPrompt).toBeUndefined();
+    expect((c.progress as Json).transcript).toBeUndefined();
+    expect(c.subagent).toBeUndefined();
+    expect(c.background).toBeUndefined();
+    await p.dispose();
+  });
+
+  it('claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）', async () => {
+    const p = await drive('claude');
+    const c = cardContent(p.events)!;
+    expect(c.taskPrompt).toBe('审一审');
+    expect((c.progress as Json).transcript).toBeTruthy();
+    expect((c.subagent as Json).agentType).toBe('coder');
+    // claude 的模型恒为引擎自报权威值 → 无 modelSource（不存在推断路径）。
+    expect((c.subagent as Json).modelSource).toBeUndefined();
+    expect(c.bgTracking).toBeUndefined();
+    await p.dispose();
+  });
+});
+
+// ================================================================ 负锚点 / 穷举
+
+describe('conformance · 子代理卡字段（负锚点与穷举）', () => {
+  it('★ dsh 负锚点：DshAdapter 无 toolKind:"task" 卡产出（协议无子代理事件族）', () => {
+    const src = readFileSync(join(process.cwd(), 'src/main/engine/dsh/DshAdapter.ts'), 'utf8');
+    // 钉死「无 task 卡产出」——**不得**宽 grep「dsh 源码无 subagent 字样」：
+    // `codec/dshCodec.ts` 有 `subagentCards` / `subagentPromptMissing` 字面量，
+    // 那是 shell 文本降级披露（不是子代理卡），宽 grep 会假阳性。
+    expect(/toolKind:\s*'task'/.test(src)).toBe(false);
+    expect(/captureTaskPrompt/.test(src)).toBe(false);
+  });
+
+  it('★ dsh 整行字段声明均为 unsupported（与 subagentCards 面同源）', () => {
+    for (const field of SUBAGENT_CARD_FIELD_IDS) {
+      expect(SUBAGENT_CARD_FIELDS.dsh[field].state, `dsh.${field}`).toBe('unsupported');
+    }
+  });
+
+  it('★ 穷举：字段表 7 引擎 × 8 字段无空格，且与面级 native 集合一致', () => {
+    for (const e of ENGINES) {
+      for (const f of SUBAGENT_CARD_FIELD_IDS) {
+        expect(SUBAGENT_CARD_FIELDS[e][f], `${e}.${f} 无声明`).toBeTruthy();
+      }
+    }
+    // 面级 native 的引擎（产卡的六家）与字段表「至少有字段产」的引擎集合一致。
+    const faceNatives = ENGINES.filter((e) => e !== 'dsh');
+    const withFields = ENGINES.filter((e) =>
+      SUBAGENT_CARD_FIELD_IDS.some((f) => SUBAGENT_CARD_FIELDS[e][f].state === 'native'),
+    );
+    expect(withFields.sort()).toEqual([...faceNatives].sort());
+  });
+
+  it('★ 字段级 native 的每格都必须在本包有对应断言（防「声明了没测」）', () => {
+    // 覆盖度**由断言自己登记**（`cover()`），不靠人手维护清单 —— 手写清单可以声称
+    // 「已覆盖」而实际没有对应断言（本包第一版正是这样虚报了 5~7 格，被对抗评审逮到）。
+    // 本用例在所有断言之后运行（同文件内按声明顺序），故此时 COVERED 已收齐。
+    const missing: string[] = [];
+    for (const e of ENGINES) {
+      for (const f of SUBAGENT_CARD_FIELD_IDS) {
+        if (SUBAGENT_CARD_FIELDS[e][f].state !== 'native') continue;
+        if (!COVERED.has(`${e}.${f}`)) missing.push(`${e}.${f}`);
+      }
+    }
+    expect(missing, `字段级 native 但本包无断言：${missing.join(', ')}`).toEqual([]);
+    // 自检：登记表非空且确实登记了格子（防 cover() 被删后本用例空转）。
+    expect(COVERED.size).toBeGreaterThan(20);
+  });
+});

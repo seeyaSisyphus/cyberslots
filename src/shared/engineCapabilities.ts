@@ -1,0 +1,1392 @@
+/**
+ * engineCapabilities — 引擎能力面的**三态穷举声明**（单一真源）。
+ *
+ * ## 为什么需要它
+ *
+ * 新引擎接入此前靠「AI 地毯式排查」：`EngineAdapter` 是统一接口，但「哪些可选方法
+ * 实现了、哪些事件族会发射」没有一张可机读的表 —— 漏接不报错，而是静默退化成
+ * 「引擎不支持」（本仓已有三次同类静默失效事故）。本文件把这件事改成
+ * **能力面穷举声明 + 编译期穷举强制**：
+ *
+ *   · 每个引擎 × 每个能力面**必须**有格子（`satisfies Record<EngineId, …>`：
+ *     新增 `EngineId` 而不填表 = typecheck 直接红，缺失面数等于面总数）；
+ *   · 每格**必须**三态显式表态（native / emulated / unsupported），
+ *     没有「不写就是默认」这一档。
+ *
+ * ## 严禁空实现（本文件存在的根本理由）
+ *
+ * 任何引擎不支持的能力**不得**写 no-op / 假成功 / 静默 `return`：
+ * 空实现会把「协议写错」伪装成「引擎不支持」，让能力快照与存在性扫描全部失效。
+ * 正确缺省形态是**显式表态**：
+ *
+ *   · `native`      —— 引擎协议原生支持。**必要条件**是可执行的锚点测试
+ *                      （`anchor`：改坏实现必红）。探针原始帧证据是可选文档
+ *                      （`evidence`），**不作为判定依据**（字符串证据编译期验不了
+ *                      真伪，协议升级后会静默过期）。
+ *   · `emulated`    —— 引擎不原生支持，但**客户端有真实降级路径**（如 fork 的
+ *                      历史种子重放、steer 的 FIFO 排队投递）。必须给降级实现标识
+ *                      `via` + **负锚点**（证明不产原生事件/方法）+ **降级路径行为
+ *                      锚点**。门槛**高于** unsupported（方向是收窄不是放水）。
+ *   · `unsupported` —— 显式不支持。必须给**机制级理由**（占位语会被 WEAK_REASON
+ *                      拦截）+ 双端 UI 收敛方式（`ui`）。
+ *
+ * 红线二：「没测出来」**不得**写成 unsupported —— 协议写错与真不支持必须靠探针
+ * 区分，写错成 unsupported 会永久掩盖缺陷。
+ *
+ * ## 运行时两层模型（与 SessionManager 的接缝）
+ *
+ *   · 本表表达**引擎级能力上限**（静态、编译期穷举）；
+ *   · adapter **构造期版本门**（claude 旧 CLI 摘 goal、agy 旧版摘 goal）对快照做
+ *     **向下修正**（实例实况 ⊆ 声明）。
+ *   断言方向恒为「实例实况 ⊆ 声明」，且「声明 native 必有实现路径」。
+ *
+ * ## 与 parity 矩阵的关系
+ *
+ * parity 矩阵（`test/engineParity.matrix.ts`）是**源码探针真源**，覆盖注册/兜底
+ * 两类散点面，与本表**互相独立**（严禁从本表生成矩阵 —— 期望与探针同源即门禁自证
+ * 失效）。矩阵另有 `capability.matrix` / `capability.consumed` 两类 face 与本表
+ * 对账：逐格状态一致性、以及「每个声明能力位必须有 ≥1 个消费点」。
+ *
+ * ## Phase 0 盘点结论（面数以此处为准，不手抄）
+ *
+ * 面粒度按形态二分：**命令型**（方法调用，`seam: 'adapter-method' | 'client-path'`）
+ * 与**事件型**（事件族，`seam: 'event-family'`；其「缺席」语义 = 不发射该事件族）。
+ * 引擎私有概念不撑公共面（走 adapter 内 custom 登记 + compat-audit）。
+ * 各面的归一化数据结构 / 消费方 / 降级语义见 `CAPABILITY_FACE_META`。
+ */
+
+import type { EngineId } from './types';
+
+// ---------------------------------------------------------------- 类型
+
+/** 能力面的形态与接缝。 */
+export type CapabilitySeam =
+  /** 命令型：`EngineAdapter` 上的可选方法 / 属性（存在性可机械核对）。 */
+  | 'adapter-method'
+  /** 命令型：客户端旁路（SessionManager / spawn 配置），非 adapter 方法。 */
+  | 'client-path'
+  /** 事件型：`EngineEvent` 事件族（「缺席」= 不发射该族，无方法体可查）。 */
+  | 'event-family';
+
+/** 锚点：一条可执行、改坏必红的测试用例（文件 + 用例标题）。 */
+export interface CapabilityAnchor {
+  /** 相对仓库根的路径。 */
+  file: string;
+  /** `it(...)` / `describe(...)` 的标题（门禁按字面量核对存在性）。 */
+  title: string;
+}
+
+/** 三态声明。 */
+export type CapabilityDeclaration =
+  /** 引擎协议原生支持（必须登记可执行锚点）。 */
+  | {
+      state: 'native';
+      /** **必要条件**：改坏实现必红的锚点测试。 */
+      anchor: CapabilityAnchor;
+      /** 可选文档：探针原始帧证据的指针（不作为判定依据）。 */
+      evidence?: string;
+    }
+  /** 引擎不原生支持，但客户端有真实降级路径（门槛高于 unsupported）。 */
+  | {
+      state: 'emulated';
+      /** 降级实现标识（消费方可读的稳定标识，如 'SessionManager.forkSession→seed'）。 */
+      via: string;
+      /** **负锚点**：证明该引擎不产原生方法/事件（防「其实是 native 却被标 emulated」）。 */
+      negativeAnchor: CapabilityAnchor;
+      /** 降级路径的**行为锚点**：证明降级确实发生且结果可用。 */
+      pathAnchor: CapabilityAnchor;
+    }
+  /** 显式不支持（必须给机制级理由 + 双端 UI 收敛方式）。 */
+  | {
+      state: 'unsupported';
+      /** 机制级理由（≥16 字、非占位语；占位语被 WEAK_REASON 拦截）。 */
+      reason: string;
+      /** 双端 UI 收敛方式（入口怎么藏/禁用；编排层怎么跳过）。 */
+      ui: string;
+    };
+
+/** 能力面 id。 */
+export type CapabilityFaceId =
+  // —— 命令型 ——
+  | 'goal'
+  | 'goalLiveEdit'
+  | 'steer'
+  | 'fork'
+  | 'compact'
+  | 'swarm'
+  | 'subagentRoles'
+  | 'builtinAgentSwitches'
+  | 'builtinAgentTakeovers'
+  | 'nativeSlashCommand'
+  | 'nativeSkillPrompt'
+  | 'nativeInject'
+  | 'nativeDocumentAttach'
+  | 'modelDocDetection'
+  | 'inFlightUsage'
+  | 'contextWindowPush'
+  | 'askUserForm'
+  // —— 事件型 ——
+  | 'planStream'
+  | 'backgroundLedger'
+  | 'usageMetering'
+  | 'goalState'
+  | 'swarmState'
+  | 'subagentCards'
+  | 'subagentCardFields'
+  | 'thinkingTier'
+  | 'steerAck'
+  | 'contextLostSignal';
+
+/** 面的建档三要素（Phase 0 产出：归一化结构 / 消费方 / 不支持时的降级语义）。 */
+export interface CapabilityFaceMeta {
+  seam: CapabilitySeam;
+  /** 归一化数据结构：该面在客户端统一成什么（下游只认这个形状）。 */
+  normalized: string;
+  /** 消费方：桌面 / 移动端 / 编排层（主进程）。 */
+  consumers: readonly string[];
+  /** **不支持时的降级语义**（逐面写清：UI 藏入口 / 编排跳过 / 客户端模拟路径）。 */
+  degradation: string;
+  /** 关联的 `SessionCapabilities` 位（若有）—— 快照投影的机械依据。 */
+  snapshotBit?: keyof CapabilitySnapshotBits;
+}
+
+/** 现有 `SessionCapabilities` 的六个布尔位（投影形态保持不变）。 */
+export interface CapabilitySnapshotBits {
+  goal: boolean;
+  steer: boolean;
+  fork: boolean;
+  compact: boolean;
+  swarm: boolean;
+  goalLiveEdit: boolean;
+}
+
+// ---------------------------------------------------------------- 面总表
+
+/**
+ * 能力面总表（Phase 0 产出）。`Record<CapabilityFaceId, …>` 天然穷举：
+ * 新增面而不建档 = typecheck 红。
+ */
+export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> = {
+  goal: {
+    seam: 'adapter-method',
+    normalized: 'GoalInfo（objective/status/tokensUsed/timeUsedSeconds/rounds）经 goal.update 推送；提交走 setGoal，控制走 controlGoal(clear|pause|resume)',
+    consumers: ['桌面 Composer（goal 开关/GoalBar）', '移动端 SessionPage/GoalStatusPill', '编排层（SessionManager.setGoal / rpcHandler.sessionGoalSet）'],
+    degradation: '引擎无原生 goal：双端隐藏 goal 入口，提交退回普通 prompt 回合（不静默吞、不假成功）',
+    snapshotBit: 'goal',
+  },
+  goalLiveEdit: {
+    seam: 'adapter-method',
+    normalized: 'supportsLiveGoalEdit 布尔位（busy 时 setGoal 立即生效、不打断在跑回合）',
+    consumers: ['桌面 Composer（busy 时 goal 编辑入口）', '移动端 GoalStatusPill', '编排层 rpcHandler.sessionGoalSet（liveEdit 时 busy 放行）'],
+    degradation: '无该能力：busy 时隐藏编辑入口，goal 提交退回 FIFO 队列（回合结束后派发）',
+    snapshotBit: 'goalLiveEdit',
+  },
+  steer: {
+    seam: 'adapter-method',
+    normalized: 'steer(text, attachments, messageId) → boolean；可确认引擎另发 steer.confirmed 事件',
+    consumers: ['桌面 Composer（引导中态/steerQueued）', '移动端 SessionPage（steerCapable 门控）', '编排层 SessionManager.steer/steerInner'],
+    degradation: '无原生 steer：客户端降级为 FIFO 排队投递（回显在回合结束后派发），UI 如实提示「已在队首」',
+    snapshotBit: 'steer',
+  },
+  fork: {
+    seam: 'adapter-method',
+    normalized: 'fork() → { engineSessionId } | null；null = CLI 拒绝，调用方回落',
+    consumers: ['桌面 sidechat（chatStore.openSidechat）', '移动端分支入口', '编排层 SessionManager.forkSession'],
+    degradation: '无原生 fork（含 adapter.fork 返回 null）：客户端降级为**历史种子重放**（serializeHistory 注入新会话），分支仍可用、只是引擎侧非真分支',
+    snapshotBit: 'fork',
+  },
+  compact: {
+    seam: 'adapter-method',
+    normalized: 'compact() 触发压缩；进度/结果经 background 回合与 usage.update 回流',
+    consumers: ['桌面 Composer（ContextRing / CtxFullDialog）', '移动端 SessionToolbar', '编排层 SessionManager.compact / chatStore autoCompact'],
+    degradation: '无原生 compact：双端隐藏/禁用压缩入口，自动压缩跳过该会话并给明确文案（不再发必败 IPC）',
+    snapshotBit: 'compact',
+  },
+  swarm: {
+    seam: 'adapter-method',
+    normalized: 'setSwarm(active) 下发；引擎回声经 swarm.update',
+    consumers: ['桌面 Composer（⚡ Swarm 开关）', '编排层 chatStore.setSwarm'],
+    degradation: '无原生 swarm：不渲染该控件（委派交由模型自主决策），不写假开关',
+    snapshotBit: 'swarm',
+  },
+  subagentRoles: {
+    seam: 'adapter-method',
+    normalized: 'ResolvedSubagentDef[]（slug/displayName/icon/model/prompt）经 setSubagentModels 或 spawn 配置下发',
+    consumers: ['桌面 SettingsView（逐角色编辑器）', '移动端设置页', '编排层 SessionManager.refreshSubagentRoles'],
+    degradation: '无逐角色面：走该引擎的统一档（kimi secondary_model）或 spawn 级配置；设置页不渲染逐角色编辑器',
+  },
+  builtinAgentSwitches: {
+    seam: 'adapter-method',
+    normalized: 'string[] | undefined（引擎内置代理的进程级开关键集）经 setBuiltinAgentSwitches 下发',
+    consumers: ['桌面 SettingsView（内置代理开关）', '编排层 SessionManager.refreshBuiltinAgentSwitches'],
+    degradation: '无该面：设置页不渲染该区，开关值不下发（不写假开关）',
+  },
+  builtinAgentTakeovers: {
+    seam: 'adapter-method',
+    normalized: 'string[] | undefined（把本应用角色顶到引擎原生 agent 名上注册的键集）',
+    consumers: ['桌面 SettingsView', '编排层 SessionManager.refreshBuiltinAgentTakeovers'],
+    degradation: '无该面：设置页不渲染该区；角色按各自 slug 注册（不冒充原生名）',
+  },
+  nativeSlashCommand: {
+    seam: 'adapter-method',
+    normalized: 'command(name, args, attachments, path, isSkill, effort) 原生命令回合',
+    consumers: ['桌面 Composer 斜杠路由', '移动端斜杠面板', '编排层 SessionManager.prompt 发送侧路由'],
+    degradation: '无原生命令端点：路由层退回「读命令模板文本展开」成普通 prompt',
+  },
+  nativeSkillPrompt: {
+    seam: 'adapter-method',
+    normalized: 'promptSkill(name, path, args) 原生技能注入回合（引擎直读 SKILL.md）',
+    consumers: ['桌面 Composer 技能触发', '编排层 SessionManager.prompt 技能路由'],
+    degradation: '无原生技能注入：路由层退回「读技能文件全文 + base dir 提示」文本展开',
+  },
+  nativeInject: {
+    seam: 'adapter-method',
+    normalized: 'nativeInjectTransport() → unknown（不透明句柄，交 NativeCodec.inject 消费）',
+    consumers: ['编排层 SessionManager.startRuntimeInner（nativeHandoverPending 时）', 'codec 层'],
+    degradation: '无协议级注入面：回落文本种子重放（historySeed），并记 compat-audit rejected-method',
+  },
+  nativeDocumentAttach: {
+    seam: 'adapter-method',
+    normalized: 'ReadonlySet<string>（小写含点扩展名：可作原生文档附件直发的类型）',
+    consumers: ['编排层 SessionManager（文档决策链）/ documentPolicy', '桌面 SettingsDocuments 覆盖开关'],
+    degradation: '未声明：全部文档扩展名走「本地文本提取 + 注入」（不静默丢附件）',
+  },
+  modelDocDetection: {
+    seam: 'adapter-method',
+    normalized: 'modelDocumentExtensions() → ReadonlySet<string> | undefined（当前模型的文档输入能力自动识别）',
+    consumers: ['编排层 documentPolicy（原生发送 vs 提取的判据）'],
+    degradation: '返回 undefined = 无可靠元数据：按「信任原生发送」的保守口径处理，不阻断发送',
+  },
+  inFlightUsage: {
+    seam: 'adapter-method',
+    normalized: 'InFlightUsageSnapshot（inputTokens 含 cached 子集 / outputTokens / cachedInputTokens / apiCalls / contextUsed / byModel）',
+    consumers: ['编排层 SessionManager.trackUsageCheckpoint（中断/后台收尾终账兜底）'],
+    degradation: '无中途累计：返回 null，收尾终账退回「已完成回合的账」（不编造在途数字）',
+  },
+  contextWindowPush: {
+    seam: 'adapter-method',
+    normalized: 'setContextWindow(size) 下发**当前模型**的窗口 tokens',
+    consumers: ['编排层 SessionManager.startRuntimeInner（冷启动窗口下发 / 自愈补发）'],
+    degradation: '无该接缝：窗口只从引擎自报帧学（反代剥字段时可能恒缺 → 压缩卡片缺百分比，不报错）',
+  },
+  askUserForm: {
+    // **事件族**（不是 adapter 方法）：本面问的是「引擎会不会向用户提问」= 会不会发
+    // `permission.request`。`answerPermission` 只是回执通道，且是 EngineAdapter 的
+    // **必填**方法（headless 的 agy 也有，是空实现）—— 按方法存在性判定会把 agy
+    // 误判成「支持提问」。这正是「接口存在性回答不了对不对」的实例。
+    seam: 'event-family',
+    normalized: 'permission.request（含 ask 表单形态）→ answerPermission(requestId, optionId?, note?)',
+    consumers: ['桌面 ChatView 提问卡', '移动端提问卡', '编排层 SessionManager.answerPermission'],
+    degradation: '不发射该族（headless 无交互面）：引擎自行决定，客户端不渲染提问卡',
+  },
+
+  planStream: {
+    seam: 'event-family',
+    normalized: 'plan.update（PlanEntry[]，可带 sessionLevel）/ plan.document（计划全文，可带 questionRequestId）',
+    consumers: ['桌面 ChatView 计划卡', '移动端计划卡', '编排层 SessionManager（计划文档通道/计划落账）'],
+    degradation: '不发射该族：UI 不出现计划卡；计划以普通正文流产出（planStreamsAsText 兜底口径）',
+  },
+  backgroundLedger: {
+    seam: 'event-family',
+    normalized: 'background.status（change: started|terminated|timeout|reset；alive/pending/title）',
+    consumers: ['桌面 后台徽章', '移动端 后台徽章', '编排层 SessionManager（延迟完成语义/队列补发判定）'],
+    degradation: '不发射该族：后台计数恒 0（UI 不显示后台态），完成语义不延迟（回合边界即结束）',
+  },
+  usageMetering: {
+    seam: 'event-family',
+    normalized: 'usage.update（used/size/costUsd/origin）',
+    consumers: ['桌面 ContextRing', '移动端 占用环', '编排层 chatStore（满窗降切/自动压缩判定）'],
+    degradation: '不发射该族：占用环无数据（不显示），满窗降切与自动压缩不触发（不误判）',
+  },
+  goalState: {
+    seam: 'event-family',
+    normalized: 'goal.update（GoalInfo | null）',
+    consumers: ['桌面 GoalBar', '移动端 GoalStatusPill', '编排层 SessionManager（goal 完成通知/续跑）'],
+    degradation: '不发射该族：GoalBar 不出现（goal 面必为 unsupported，两者同源）',
+  },
+  swarmState: {
+    seam: 'event-family',
+    normalized: 'swarm.update（active）',
+    consumers: ['桌面 Composer ⚡ 开关回声'],
+    degradation: '不发射该族：开关无回声（swarm 面必为 unsupported，两者同源）',
+  },
+  subagentCards: {
+    seam: 'event-family',
+    normalized: 'subagents.update（applied/key/degraded）/ subagents.conflict（env/active）+ tool.upsert 的子代理卡',
+    consumers: ['桌面 子代理设置生效提示/任务卡', '移动端 任务卡', '编排层 SessionManager（子代理应用对账）'],
+    degradation: '不发射该族：无子代理卡与生效提示（子代理面为 unsupported 时同源）',
+  },
+  // 本面是 `subagentCards` 的**字段级细化**（不是替换）：`subagentCards` 问「会不会出卡」，
+  // 本面问「卡上的字段映射是否逐格表态并钉死」。二者引擎集合**完全重合**（同为 agy/dsh
+  // 之外五家 + agy native + dsh unsupported）—— 面级声明**零新增信息量**，本面的全部价值
+  // 在 `SUBAGENT_CARD_FIELDS`（8 字段 × 7 引擎逐格三态）+ 字段级 conformance 断言。
+  // 刻意不拆成 8 个面：这 8 个字段同生共死（同一 `buildToolContent` 产出、同一张卡承载、
+  // 同一批消费点），拆开只会产生「只支持 agentType 不支持 model」这类无操作意义的组合。
+  subagentCardFields: {
+    seam: 'event-family',
+    normalized:
+      'tool.upsert 子代理卡的字段映射（逐字段三态见 SUBAGENT_CARD_FIELDS）：taskPrompt(+Truncated/Missing) / progress.transcript / content.text（结果落点）/ subagent.stats / background / bgTracking / subagent.agentType / subagent.model(+modelSource)',
+    consumers: [
+      '桌面 MessageItem.tsx（taskExecBadge/modelBadge/modelDrift/roleBadge/statsMissing）',
+      '移动端 TurnParts.tsx（同判据，共用 @shared/taskExecBadge）',
+      '远端投影 settingsProjection.ts（字段逐项透传）',
+    ],
+    degradation:
+      '字段合法缺席：stats 缺 → 卡内如实说明「用量不可得」（statsMissing）；taskPrompt 缺 → 中性占位（taskPromptMissing）；无终态通道 → bgTracking=detached 中性微标；引擎侧截断 → taskPromptTruncated 旗标如实标注',
+  },
+  thinkingTier: {
+    seam: 'event-family',
+    normalized: 'thinking.update（current/available/model）',
+    consumers: ['桌面 Composer 思考档选择器', '移动端 档位选择器'],
+    degradation: '不发射该族：档位选择器隐藏（无档位面），下发值域退回静态表/快照',
+  },
+  steerAck: {
+    seam: 'event-family',
+    normalized: 'steer.confirmed（turnId/messageId：引擎真正消费该 steer 时）',
+    consumers: ['编排层 SessionManager（延迟 user.echo 到真正消费）', '桌面/移动端 引导回显时序'],
+    degradation: '不发射该族：steer 成功后立即回显（不延迟），UI 观感与官方客户端略有差异',
+  },
+  contextLostSignal: {
+    seam: 'event-family',
+    normalized: 'session.contextLost（reason/transcript：引擎侧上下文丢失）',
+    consumers: ['编排层 SessionManager（上下文丢失判定/降级提示）', '桌面/移动端 错误提示'],
+    degradation: '不发射该族：上下文丢失只能从通用 error 推断（判据更弱，不误报）',
+  },
+};
+
+// ---------------------------------------------------------------- 声明表
+
+type Cap = CapabilityDeclaration;
+type A = CapabilityAnchor;
+
+/** native 构造（必须带锚点）。 */
+const N = (file: string, title: string, evidence?: string): Cap =>
+  evidence ? { state: 'native', anchor: { file, title }, evidence } : { state: 'native', anchor: { file, title } };
+/** emulated 构造（via + 负锚点 + 降级路径锚点，三件套齐备）。 */
+const E = (via: string, negativeAnchor: A, pathAnchor: A): Cap => ({ state: 'emulated', via, negativeAnchor, pathAnchor });
+/** unsupported 构造（机制级理由 + 双端 UI 收敛）。 */
+const U = (reason: string, ui: string): Cap => ({ state: 'unsupported', reason, ui });
+
+/**
+ * 三态声明全表 —— **编译期穷举**：`satisfies Record<EngineId, Record<CapabilityFaceId, Cap>>`
+ * 保证「新增引擎不填表」与「新增面不表态」都在 typecheck 阶段直接红。
+ *
+ * ⚠ 本表**只**表达引擎级能力上限。adapter 构造期版本门（claude/agy 旧 CLI 摘 goal）
+ * 造成的实例级差异由快照投影层向下修正，**不**在此表分叉。
+ * ⚠ antigravity 按现状登记（冻结面）：只如实记录它有什么，不改其任何逻辑。
+ */
+export const ENGINE_CAPABILITIES = {
+  // ---------------------------------------------------------------- kimi（KAP）
+  kimi: {
+    goal: N('test/conformance/capability.anchors.test.ts', 'kimi.goal：setGoal 写 profile agent_config.goal_objective 并归一为 goal.update'),
+    goalLiveEdit: U(
+      'kimi replace 需先 cancel，会连坐杀掉在跑回合，故无「busy 时立即替换」语义（supportsLiveGoalEdit 缺省）',
+      '桌面/移动端 busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
+    ),
+    steer: N('test/conformance/capability.anchors.test.ts', 'kimi.steer：活跃回合内注入 prompts:steer（返回 true）'),
+    fork: N('test/conformance/capability.anchors.test.ts', 'kimi.fork：POST /sessions/{id}:fork 取新会话 id'),
+    compact: N('test/conformance/capability.anchors.test.ts', 'kimi.compact：POST /sessions/{id}:compact（一等 API）'),
+    swarm: N('test/conformance/capability.anchors.test.ts', 'kimi.swarm：setSwarm 写 agent_config.swarm_mode 并回声 swarm.update'),
+    // kimi 是 **unified 单档**（引擎级 secondary_model），不是逐角色 adapter 方法：
+    // 角色模型经 `KapServerHost.setSecondaryModelProvider` 写 server 配置（client-path）。
+    // 故标 emulated（客户端有真实下发路径，但非 adapter.setSubagentModels 接缝）。
+    subagentRoles: E(
+      'SessionManager 构造 KapServerHost 时注入 setSecondaryModelProvider → [secondary_model] 写 server 配置（unified 档，非逐角色）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'kimi 负锚点：不实现 setSubagentModels（统一档经 KapServerHost 下发）' },
+      { file: 'src/main/engine/SessionManager.subagentApply.test.ts', title: 'kimi 统一子代理模型（host 级）：requestSubagentApply 触发空闲换代重启' },
+    ),
+    builtinAgentSwitches: U(
+      'kimi 无编译期内置代理（子代理走统一 secondary_model 档），不存在「引擎硬编码、本端改不动」的具名代理',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'kimi 无原生 agent 名注册面（无逐角色定义层），不存在可被顶替的内置代理名',
+      '设置页不渲染同名接管区；角色按各自 slug 走统一档下发',
+    ),
+    nativeSlashCommand: U(
+      'kimi 无专用命令端点：斜杠命令由引擎自行解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
+      '斜杠路由按「引擎自解析」处理，不调 command()',
+    ),
+    nativeSkillPrompt: U(
+      'kimi 无原生技能注入面（协议无 skill 输入项），技能只能读文件全文文本展开',
+      '技能路由退回文本展开路径',
+    ),
+    nativeInject: U(
+      'kimi 无协议级历史注入面（KAP 无 replay 类端点），交接只能走文本种子重放',
+      '交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: N('test/conformance/capability.anchors.test.ts', 'kimi.nativeDocumentAttach：nativeDocumentExtensions 声明原生可直发的扩展名集合'),
+    modelDocDetection: U(
+      'KAP 无「当前模型文档输入能力」元数据端点，无法自动识别（只有本地扩展名集合）',
+      '按「信任原生发送」的保守口径处理，不阻断发送',
+    ),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'kimi.inFlightUsage：逐步 usage 累计进在途快照（三桶折叠）'),
+    contextWindowPush: U(
+      'kimi 的窗口来自 providers 快照（引擎自报），无 setContextWindow 接缝可下发主进程值',
+      '窗口只从引擎自报帧学；冷启动期占用环可能暂缺（自愈）',
+    ),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'kimi.askUserForm：审批请求出 permission.request 卡'),
+    planStream: N('test/conformance/capability.anchors.test.ts', 'kimi.planStream：无人值守 plan_review 投 plan.document（计划全文）'),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'kimi.backgroundLedger：background.task.started 广播计数快照'),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'kimi.usageMetering：agent.status.updated 的 contextTokens 归一为 usage.update'),
+    goalState: N('test/conformance/capability.anchors.test.ts', 'kimi.goalState：引擎 goal 快照归一为 goal.update'),
+    swarmState: N('test/conformance/capability.anchors.test.ts', 'kimi.swarmState：引擎自发退出 swarm 经回声同步为 swarm.update'),
+    // kimi 不产 `subagents.update`（那是「角色配置已应用」的回执族），但产**子代理卡**
+    // （tool.upsert）。本面语义 = 子代理可见卡片，故按卡锚点声明 native。
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'kimi.subagentCards：子代理活动出任务卡（tool.upsert）'),
+    // 字段级细化（逐字段三态见 SUBAGENT_CARD_FIELDS）：kimi 产 taskPrompt/transcript/
+    // resultText/agentType/model，不产 stats（协议无逐子代理用量通道）与 bgTracking
+    //（缺省即 live，无需标注）。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    // 经源码核实：kimi 无 `thinking.update` 发射点；档位经 profile `agent_config.thinking`
+    // 下发、值域由 providers 快照静态给出。故本面 = unsupported（**不发射该事件族**）。
+    thinkingTier: U(
+      'KAP 无 thinking 配置选项事件面（档位经 profile agent_config.thinking 下发、值域由 providers 快照静态给出），源码无 thinking.update 发射点',
+      '档位选择器用静态/快照值域，不等待事件回声',
+    ),
+    steerAck: E(
+      'SessionManager.steerInner：steer 成功后立即回显（无 steer.confirmed 事件）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'kimi 负锚点：不产 steer.confirmed（引擎无该事件）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    contextLostSignal: U(
+      'KAP 无上下文丢失专用事件；会话丢失走通用 error 通道（reason 无结构）',
+      '上下文丢失提示由通用 error 卡承载，不显示专用 contextLost 文案',
+    ),
+  },
+
+  // ---------------------------------------------------------------- codex（app-server）
+  codex: {
+    goal: N('test/conformance/capability.anchors.test.ts', 'codex.goal：thread/goal/set 建目标并归一为 goal.update'),
+    goalLiveEdit: N('test/conformance/capability.anchors.test.ts', 'codex.goalLiveEdit：supportsLiveGoalEdit 为真（线程级元数据，busy 不打断）'),
+    steer: N('test/conformance/capability.anchors.test.ts', 'codex.steer：活跃回合内 turn/steer 注入（返回 true）'),
+    fork: N('test/conformance/capability.anchors.test.ts', 'codex.fork：thread/fork 取新线程 id'),
+    compact: N('test/conformance/capability.anchors.test.ts', 'codex.compact：thread/compact/start 起压缩'),
+    swarm: U(
+      'codex 无原生 swarm 模式开关（多代理由 collab 工具按需 spawn，非会话级模式位）',
+      '桌面不渲染 ⚡ Swarm 控件（委派交由模型自主决策）',
+    ),
+    subagentRoles: N('test/conformance/capability.anchors.test.ts', 'codex.subagentRoles：setSubagentModels 记账并广播待生效'),
+    builtinAgentSwitches: U(
+      'codex 的内置角色模型经 agents.* 配置逐角色覆盖，无「进程级 env 开关」这一面',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'codex 的内置角色经 agents.* 逐角色可覆盖，不存在「引擎硬编码、本端改不动」需顶替的具名代理',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: U(
+      'codex 的原生命中走 promptSkill()（turn/start 的 skill 输入项），不走 command() 通道',
+      '斜杠路由按「专用端点」处理，不调 command()',
+    ),
+    nativeSkillPrompt: N('test/conformance/capability.anchors.test.ts', 'codex.nativeSkillPrompt：promptSkill 走 turn/start 的 skill 输入项'),
+    nativeInject: U(
+      'codex 无协议级历史注入面（app-server 无 replay 类端点），交接只能走文本种子重放',
+      '交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'codex 未声明 nativeDocumentExtensions（源码注释明写原生文档 part 未声明），文档只能本地提取后注入',
+      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
+    ),
+    modelDocDetection: N('test/conformance/capability.anchors.test.ts', 'codex.modelDocDetection：modelDocumentExtensions 按模型元数据给文档能力'),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'codex.inFlightUsage：在途快照与收尾同口径'),
+    contextWindowPush: U(
+      'codex 的窗口由引擎目录/快照自报，无 setContextWindow 接缝可下发主进程值',
+      '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
+    ),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'codex.askUserForm：request_user_input 逐问出 permission.request'),
+    planStream: N('test/conformance/capability.anchors.test.ts', 'codex.planStream：item/completed 的 plan item 投 plan.document'),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'codex.backgroundLedger：spawn_agent 按接收线程广播 started'),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'codex.usageMetering：tokenUsage 重放帧归一为 usage.update'),
+    goalState: N('test/conformance/capability.anchors.test.ts', 'codex.goalState：thread/goal/updated 归一为 goal.update'),
+    swarmState: U(
+      'codex 无会话级 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件（与 swarm 面同为 unsupported）',
+    ),
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'codex.subagentCards：子代理线程事件映射为任务卡'),
+    // 字段级细化：codex 是**唯一产 `subagent.modelSource`** 的引擎（engine/inherited/
+    // configured 三值诚实标注）；不产 stats（子代理用量并入 thread/tokenUsage 汇总池，
+    // 见 CodexAdapter.ts:351/:1559 注释）与 bgTracking。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    // 经源码核实：codex 无 `thinking.update` 发射点；档位随 turn/start 的
+    // collaborationMode.reasoning_effort 下发。故本面 = unsupported。
+    thinkingTier: U(
+      'codex 无档位值域事件（thinking.update）：档位随 turn/start 的 collaborationMode.reasoning_effort 下发，值域由本地静态表给出',
+      '档位选择器用静态表值域（CODEX_EFFORTS），不等待事件回声',
+    ),
+    steerAck: N('test/conformance/capability.anchors.test.ts', 'codex.steerAck：pending input 被消费时发 steer.confirmed'),
+    contextLostSignal: U(
+      'codex app-server 无上下文丢失专用事件；会话冲突走通用 error/session 重建通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
+
+  // ---------------------------------------------------------------- opencode
+  opencode: {
+    goal: U(
+      'opencode 协议无 goal 概念（无目标驱动/续跑语义），无法原生建 goal',
+      '桌面/移动端隐藏 goal 入口，goal 提交退回普通 prompt 回合',
+    ),
+    goalLiveEdit: U(
+      'opencode 无 goal 面，故无「中途替换」语义',
+      'busy 时无 goal 编辑入口可显隐（goal 面同为 unsupported）',
+    ),
+    steer: E(
+      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递（回合结束后派发）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不实现 steer（走 FIFO 排队降级）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    fork: N('test/conformance/capability.anchors.test.ts', 'opencode.fork：POST /session/{id}/fork 服务端复制历史'),
+    compact: N('test/conformance/capability.anchors.test.ts', 'opencode.compact：POST summarize（模型标识完整时）'),
+    swarm: U(
+      'opencode 无会话级 swarm 模式开关（agent 由配置逐角色定义，无模式位）',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    subagentRoles: E(
+      'SessionManager.buildAdapter：opencode 的角色模型经 spawn 级 OPENCODE_CONFIG_CONTENT 的 agent.<name>.model 下发（非 adapter 方法）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）' },
+      { file: 'src/main/engine/SessionManager.subagentApply.test.ts', title: '共享 server 引擎（opencode）：全引擎空闲才重启，且只重启一次' },
+    ),
+    builtinAgentSwitches: U(
+      'opencode 的内置角色经 OPENCODE_CONFIG_CONTENT 逐角色可覆盖，无进程级 env 开关面',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'opencode 的内置角色经 agent.<name>.model 逐角色可覆盖，无硬编码不可改项需顶替',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeSlashCommand：command 走 POST /session/{id}/command 端点'),
+    nativeSkillPrompt: U(
+      'opencode 无 skill 输入项（技能经 command 端点 + 模板展开），无独立 promptSkill 通道',
+      '技能路由走 command() 模板展开路径',
+    ),
+    nativeInject: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeInject：nativeInjectTransport 提供协议级注入句柄'),
+    nativeDocumentAttach: N('test/conformance/capability.anchors.test.ts', 'opencode.nativeDocumentAttach：nativeDocumentExtensions 声明 .pdf 可直发'),
+    modelDocDetection: N('test/conformance/capability.anchors.test.ts', 'opencode.modelDocDetection：modelDocumentExtensions 按模型目录给文档能力'),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'opencode.inFlightUsage：step-finish 累计进在途快照'),
+    contextWindowPush: U(
+      'opencode 的窗口由运行时目录/引擎自报，无 setContextWindow 接缝',
+      '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
+    ),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'opencode.askUserForm：question.asked 出 permission.request 卡'),
+    planStream: N('test/conformance/capability.anchors.test.ts', 'opencode.planStream：todo.updated 归一为 plan.update（待办）'),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'opencode.backgroundLedger：task metadata.background=true 广播 started'),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'opencode.usageMetering：resume 水位补推发 usage.update'),
+    goalState: U(
+      'opencode 无 goal 概念，不存在 goal.update 事件源',
+      'GoalBar 不出现（与 goal 面同为 unsupported）',
+    ),
+    swarmState: U(
+      'opencode 无 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    // opencode 不产 `subagents.update`（角色配置回执族），但产**子代理卡**（tool.upsert）。
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'opencode.subagentCards：子会话转录还原为父卡条目'),
+    // 字段级细化：opencode 产 taskPrompt/transcript/resultText/agentType，**不产
+    // `subagent.model`**（子代理模型只进用量分账 `:1303`，协议不映射到卡面）与 stats/
+    // bgTracking。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    // 经源码核实：opencode 无 `thinking.update` 发射点；档位随请求体 `variant` 下发。
+    thinkingTier: U(
+      'opencode 无档位值域事件（thinking.update）：档位随请求体 variant 下发，值域由模型目录给出',
+      '档位选择器用模型目录值域，不等待事件回声',
+    ),
+    steerAck: E(
+      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不产 steer.confirmed（引擎无该事件）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    contextLostSignal: U(
+      'opencode SSE 无上下文丢失专用事件；会话丢失走通用 error/重建通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
+
+  // ---------------------------------------------------------------- omp（ACP）
+  omp: {
+    goal: U(
+      'omp ACP 协议无 goal 面（无目标驱动/续跑语义），无法原生建 goal',
+      '桌面/移动端隐藏 goal 入口，goal 提交退回普通 prompt 回合',
+    ),
+    goalLiveEdit: U(
+      'omp 无 goal 面，故无「中途替换」语义',
+      'busy 时无 goal 编辑入口可显隐（goal 面同为 unsupported）',
+    ),
+    steer: E(
+      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不实现 steer（走 FIFO 排队降级）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    fork: N('test/conformance/capability.anchors.test.ts', 'omp.fork：ACP session/fork 取新会话 id'),
+    compact: N('test/conformance/capability.anchors.test.ts', 'omp.compact：/compact 回合经 prompt 通道发起'),
+    swarm: U(
+      'omp 无会话级 swarm 模式开关（task 工具按需派发，无模式位）',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    subagentRoles: E(
+      'SessionManager.buildAdapter：omp 的角色模型经 spawn 级 task.agentModelOverrides 下发（非 adapter 方法）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）' },
+      // omp 的角色模型经 **spawn 级配置**下发（`task.agentModelOverrides`），
+      // 生效靠「挂起引擎 → 下次发送读新配置」这条**通用**路径 —— 仓内无 omp 专属
+      // 用例，故指向该通用路径的行为锚点（诚实标注：它证的是机制，不是 omp 专属）。
+      { file: 'src/main/engine/SessionManager.subagentApply.test.ts', title: '空闲会话：立即挂起（改动即刻生效，下次发送读新配置）' },
+    ),
+    builtinAgentSwitches: U(
+      'omp 的内置角色经 task.agentModelOverrides 逐角色可覆盖，无进程级 env 开关面',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'omp 的内置角色经 task.agentModelOverrides 逐角色可覆盖，无硬编码不可改项需顶替',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: U(
+      'omp 的斜杠命令由引擎自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
+      '斜杠路由按「引擎自解析」处理，不调 command()',
+    ),
+    nativeSkillPrompt: U(
+      'omp 无 skill 输入项（技能经斜杠自解析 + 文件展开），无独立 promptSkill 通道',
+      '技能路由退回文本展开路径',
+    ),
+    nativeInject: U(
+      'omp ACP 无协议级历史注入面，交接只能走文本种子重放',
+      '交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'omp 未声明 nativeDocumentExtensions，文档只能本地提取后注入',
+      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
+    ),
+    modelDocDetection: U(
+      'omp ACP 无「当前模型文档输入能力」元数据面，无法自动识别',
+      '按「信任原生发送」的保守口径处理，不阻断发送',
+    ),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'omp.inFlightUsage：在途快照先收子代理增量再返回'),
+    contextWindowPush: U(
+      'omp 的窗口由 ACP 会话配置自报，无 setContextWindow 接缝',
+      '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
+    ),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'omp.askUserForm：elicitation 表单出 permission.request 卡'),
+    planStream: N('test/conformance/capability.anchors.test.ts', 'omp.planStream：plan 通道归一为 plan.update'),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'omp.backgroundLedger：异步作业回执广播 background.status started'),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'omp.usageMetering：usage_update 快照归一为 usage.update'),
+    goalState: U(
+      'omp 无 goal 概念，不存在 goal.update 事件源',
+      'GoalBar 不出现（与 goal 面同为 unsupported）',
+    ),
+    swarmState: U(
+      'omp 无 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    // omp 不产 `subagents.update`（角色配置回执族），但产**子代理卡**（tool.upsert）。
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'omp.subagentCards：task 工具调用识别为子代理卡'),
+    // 字段级细化：omp 产 taskPrompt/resultText/agentType/model，**不产
+    // `progress.transcript`**（omp ACP 面无子代理过程流事件，OmpAdapter.ts:2934 注释
+    // 明写「从不发送」，进度行由 taskContent() 从回执文本提取）与 stats/bgTracking。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
+    thinkingTier: N('test/conformance/capability.anchors.test.ts', 'omp.thinkingTier：config_option_update 归一为 thinking.update（带 model 归属）'),
+    steerAck: E(
+      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'omp 负锚点：不产 steer.confirmed（引擎无该事件）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    contextLostSignal: N('test/conformance/capability.anchors.test.ts', 'omp.contextLostSignal：上游会话冲突签名 → session.contextLost'),
+  },
+
+  // ---------------------------------------------------------------- antigravity（冻结面：按现状登记）
+  antigravity: {
+    goal: N('test/conformance/capability.anchors.test.ts', 'antigravity.goal：setGoal 起 goal 回合并归一为 goal.update'),
+    goalLiveEdit: U(
+      'agy 的 goal 是「一次超长 headless 运行」，pause/clear 靠杀进程（无进程内暂停面），故无中途替换语义',
+      'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
+    ),
+    steer: E(
+      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 steer（走 FIFO 排队降级）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    fork: E(
+      'SessionManager.forkSession：无 adapter.fork 时走历史种子重放（serializeHistory 注入新会话）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不实现 fork（走种子重放降级）' },
+      { file: 'src/main/engine/SessionManager.seedGate.test.ts', title: '★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍' },
+    ),
+    compact: U(
+      'agy headless 无压缩面（每回合一进程，会话上下文由 CLI 自管），协议无 compaction 端点',
+      '桌面/移动端隐藏压缩入口；自动压缩跳过该会话并给明确文案',
+    ),
+    swarm: U(
+      'agy 无会话级 swarm 模式开关（无模式位）',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    subagentRoles: U(
+      'agy CLI 不暴露 agent 定义面，只有单层派发回执；注册会造出永不下发/永不出卡的假入口',
+      '设置页不渲染子代理区（无逐角色编辑器）',
+    ),
+    builtinAgentSwitches: U(
+      'agy CLI 不暴露 agent 定义面，无进程级内置代理开关可下发',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'agy CLI 不暴露 agent 定义面，无内置代理名可顶替',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: U(
+      'agy 的原生命中走 CLI 自解析（斜杠原文透传），不走 command() 专用端点',
+      '斜杠路由按「引擎自解析」处理，不调 command()',
+    ),
+    nativeSkillPrompt: U(
+      'agy 无 skill 输入项（无技能概念），无 promptSkill 通道',
+      '技能路由退回文本展开路径',
+    ),
+    nativeInject: U(
+      'agy 无协议级历史注入面（headless 每回合一进程），交接只能走文本种子重放',
+      '交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'agy 未声明 nativeDocumentExtensions，且无图片内联通道（只能给路径让模型自己 view_file）',
+      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
+    ),
+    modelDocDetection: U(
+      'agy 无模型文档能力元数据面，无法自动识别',
+      '按「信任原生发送」的保守口径处理，不阻断发送',
+    ),
+    inFlightUsage: U(
+      'agy headless 无中途累计面（usage 只在回合 result 里一次给出），无可靠在途快照',
+      '收尾终账只用回合 result 的用量；中断回合无在途账（不编造数字）',
+    ),
+    contextWindowPush: U(
+      'agy 的窗口由 CLI 自报，无 setContextWindow 接缝',
+      '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
+    ),
+    // agy 有 `answerPermission` 方法（EngineAdapter 必填接口）但**不发射** permission.request
+    // —— 该方法是空实现（headless 无交互面）。故本面 = unsupported（按「不产该事件族」判定，
+    // 而非按方法存在性）。这正是「接口存在性回答不了对不对」的实例。
+    askUserForm: U(
+      'agy headless 无交互式权限/提问面（权限由策略/flag 决定，不回传交互请求）；answerPermission 是必填接口的空实现，不发射 permission.request',
+      '不渲染提问卡；双端均无提问入口',
+    ),
+    planStream: U(
+      'agy 无原生计划通道（计划以普通正文流产出），不发射 plan.update/plan.document',
+      '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
+    ),
+    backgroundLedger: U(
+      'agy 的异步委派无终态事件（bgTracking: detached），不存在后台计数事件源',
+      '子代理卡如实渲染「已派发 · 不再跟踪」，不显示后台计数徽章',
+    ),
+    usageMetering: U(
+      'agy 不发 usage.update（用量只在回合 result 里随 turn.ended 给出）',
+      '占用环在该会话回合结束后由 turn.ended 的用量回填；回合中无实时读数',
+    ),
+    goalState: N('test/conformance/capability.anchors.test.ts', 'antigravity.goalState：goal 相位变更经 emitGoalUpdate 归一为 goal.update'),
+    swarmState: U(
+      'agy 无 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'antigravity.subagentCards：派发帧出子代理卡（bgTracking=detached）'),
+    // 字段级细化：agy 只产 `progress.line` + `receipt` + `bgTracking:'detached'` + `text`
+    // （AntigravityAdapter.ts:546-547）；不产 taskPrompt（headless 无派发入参面，任务文本经
+    // `content.text` 承载且 :797 自建 2000 字截断、**无截断旗标**）、不产 transcript
+    //（headless 不回传内部活动流）、不产 subagent.*（无模型/角色元数据面）、不产 stats。
+    // **不产 `background`** 是刻意正确的：`@shared/taskExecBadge:44-49` 明确「无终态通道的卡
+    // 不打 background（打了会被 turn.ended 兜底错误豁免）」，agy 以 `receipt` 正名派发即终态。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）'),
+    thinkingTier: U(
+      'agy 无档位面（renderer/src/effort.ts 的 default 分支明写「antigravity 等：无档位面，不下发」）',
+      '档位选择器隐藏',
+    ),
+    steerAck: E(
+      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'antigravity 负锚点：不产 steer.confirmed（引擎无该事件）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    contextLostSignal: U(
+      'agy 无上下文丢失专用事件；会话丢失走通用 error 通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
+
+  // ---------------------------------------------------------------- claude（CLI stream-json）
+  claude: {
+    goal: N('test/conformance/capability.anchors.test.ts', 'claude.goal：setGoal 经 stdin 发 /goal 文本'),
+    goalLiveEdit: U(
+      'claude setGoal 等引擎静默（CLI 无「busy 时替换目标」语义），supportsLiveGoalEdit 缺省',
+      'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
+    ),
+    steer: E(
+      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'claude 负锚点：不实现 steer（走 FIFO 排队降级）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    fork: E(
+      'SessionManager.forkSession：claude 走 forkClaudeTranscript 复制转录 + --fork-session（引擎侧真分支，但非 adapter.fork 通道）',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'claude 负锚点：不实现 adapter.fork（走转录复制通道）' },
+      { file: 'src/main/engine/SessionManager.seedGate.test.ts', title: '★ fork（全量档）后首发 prompt：种子原样送达，不被 40k 地板砍' },
+    ),
+    compact: N('test/conformance/capability.anchors.test.ts', 'claude.compact：compact_boundary 回灌 usage.update（压缩后水位）'),
+    swarm: U(
+      'claude 无会话级 swarm 模式开关（Task 工具按需派发，无模式位）',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    subagentRoles: N('test/conformance/capability.anchors.test.ts', 'claude.subagentRoles：setSubagentModels 记账并广播待生效'),
+    builtinAgentSwitches: N('test/conformance/capability.anchors.test.ts', 'claude.builtinAgentSwitches：开关变更记账并广播待生效'),
+    builtinAgentTakeovers: N('test/conformance/capability.anchors.test.ts', 'claude.builtinAgentTakeovers：同名接管记账并广播待生效'),
+    nativeSlashCommand: U(
+      'claude 的斜杠命令由 CLI 自解析（NATIVE_SLASH_ENGINES 名单），不走 command() 通道',
+      '斜杠路由按「引擎自解析」处理，不调 command()',
+    ),
+    nativeSkillPrompt: U(
+      'claude 无 skill 输入项（技能经斜杠自解析 + 文件展开），无独立 promptSkill 通道',
+      '技能路由退回文本展开路径',
+    ),
+    nativeInject: U(
+      'claude 无协议级历史注入面（CLI 无 replay 端点），交接只能走文本种子重放',
+      '交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'claude 未声明 nativeDocumentExtensions（其源码注释亦明写原生文档 part 未声明），文档只能本地提取后注入',
+      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
+    ),
+    modelDocDetection: U(
+      'claude 无模型文档能力元数据面（CLI 不回传），无法自动识别',
+      '按「信任原生发送」的保守口径处理，不阻断发送',
+    ),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'claude.inFlightUsage：帧流已见 usage → 在途快照非空'),
+    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'claude.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'claude.askUserForm：AskUserQuestion 出 permission.request 提问卡'),
+    planStream: N('test/conformance/capability.anchors.test.ts', 'claude.planStream：ExitPlanMode 计划文本投 plan.document'),
+    backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'claude.backgroundLedger：run_in_background 的 Bash 广播 started'),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'claude.usageMetering：stream_event 的 usage 归一为 usage.update'),
+    goalState: N('test/conformance/capability.anchors.test.ts', 'claude.goalState：goal 生命周期事件归一为 goal.update'),
+    swarmState: U(
+      'claude 无 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    subagentCards: N('test/conformance/capability.anchors.test.ts', 'claude.subagentCards：Task 工具调用开子代理卡'),
+    // 字段级细化：claude 是**唯一产 `subagent.stats`** 的引擎（totalTokens/
+    // totalDurationMs/totalToolUseCount，:2140/:3034/:3114）；不产 modelSource
+    //（模型恒为引擎自报权威值 resolvedModel，全文件无 modelSource 写入）与 bgTracking。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    // 经源码核实：claude 无 `thinking.update` 发射点；档位走 spawn flag/`--effort`
+    // 与 prompt 载荷。故本面 = unsupported。
+    thinkingTier: U(
+      'claude 无档位值域事件（thinking.update）：档位走 --effort 启动旗标与 prompt 载荷，值域由 CLI 自报解析',
+      '档位选择器用 CLI 解析出的值域，不等待事件回声',
+    ),
+    steerAck: E(
+      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
+      { file: 'test/conformance/capability.anchors.test.ts', title: 'claude 负锚点：不产 steer.confirmed（引擎无该事件）' },
+      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    ),
+    contextLostSignal: U(
+      'claude 无上下文丢失专用事件；会话丢失走 resume 失败 + 通用 error 通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
+
+  // ---------------------------------------------------------------- dsh
+  dsh: {
+    goal: N('test/conformance/capability.anchors.test.ts', 'dsh.goal：goal/change 归一为 goal.update（相位直传）'),
+    goalLiveEdit: U(
+      'dsh 无「busy 时替换 goal」语义（goal 状态由服务端快照驱动，替换走 clear+set），supportsLiveGoalEdit 缺省',
+      'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
+    ),
+    steer: N('test/conformance/capability.anchors.test.ts', 'dsh.steer：无在途回合时返回 false（客户端走排队降级）'),
+    fork: N('test/conformance/capability.anchors.test.ts', 'dsh.fork：无连接时返回 null（客户端走种子重放降级）'),
+    compact: U(
+      'dsh 协议无 compaction 端点（会话上下文由服务端自管），客户端无压缩通道',
+      '桌面/移动端隐藏压缩入口；自动压缩跳过该会话并给明确文案',
+    ),
+    swarm: U(
+      'dsh 协议无 swarm 模式位（无子代理概念），无原生 swarm 开关',
+      '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    subagentRoles: U(
+      'dsh 协议无子代理事件与角色概念，注册会造出永不下发/永不出卡的假入口',
+      '设置页不渲染子代理区（无逐角色编辑器）',
+    ),
+    builtinAgentSwitches: U(
+      'dsh 协议无子代理与内置代理概念，无开关可下发',
+      '设置页不渲染内置代理开关区',
+    ),
+    builtinAgentTakeovers: U(
+      'dsh 协议无 agent 定义面，无内置代理名可顶替',
+      '设置页不渲染同名接管区',
+    ),
+    nativeSlashCommand: U(
+      'dsh 无斜杠命令面：0.1.2 起 prompt 通道不再拦截斜杠，「/」开头的文本直接发给模型',
+      '斜杠路由按「直发模型」处理，不调 command()',
+    ),
+    nativeSkillPrompt: U(
+      'dsh 无 skill 输入项（协议无技能概念），无 promptSkill 通道',
+      '技能路由退回文本展开路径',
+    ),
+    nativeInject: U(
+      'dsh 无协议级历史注入面，交接只能走文本种子重放',
+      '交接回落 historySeed 文本重放',
+    ),
+    nativeDocumentAttach: U(
+      'dsh 未声明 nativeDocumentExtensions，文档只能本地提取后注入',
+      '全部文档扩展名走「本地文本提取 + 注入」，设置页覆盖开关对它不可达',
+    ),
+    modelDocDetection: U(
+      'dsh 无模型文档能力元数据面，无法自动识别',
+      '按「信任原生发送」的保守口径处理，不阻断发送',
+    ),
+    inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'dsh.inFlightUsage：多条 usage chunk 累计（三桶折叠）'),
+    contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'dsh.contextWindowPush：setContextWindow 可下发（方法存在）'),
+    askUserForm: N('test/conformance/capability.anchors.test.ts', 'dsh.askUserForm：approvalRequested 归一为 permission.request'),
+    planStream: U(
+      'dsh 协议无原生计划通道（计划以普通正文流产出），不发射 plan.update/plan.document',
+      '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
+    ),
+    backgroundLedger: U(
+      'dsh 协议无后台任务概念（无子代理/无任务账本），不存在 background.status 事件源',
+      '不显示后台计数徽章',
+    ),
+    usageMetering: N('test/conformance/capability.anchors.test.ts', 'dsh.usageMetering：usage 事件归一为 usage.update'),
+    goalState: N('test/conformance/capability.anchors.test.ts', 'dsh.goalState：goal 快照回放重建相位并归一为 goal.update'),
+    swarmState: U(
+      'dsh 无 swarm 模式位，不存在 swarm.update 事件源',
+      '不渲染 swarm 回声控件',
+    ),
+    subagentCards: U(
+      'dsh 协议无子代理事件（mapToolKind 返回值域无 task），不存在子代理卡',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    // dsh 无子代理卡 ⇒ 字段级表整行为 unsupported（与 subagentCards 面同源）。
+    subagentCardFields: U(
+      'dsh 协议无子代理事件族（mapToolKind 返回值域无 task），不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    // 经源码核实：dsh 无 `thinking.update` 发射点（只有内容 `thinking.delta`）；
+    // 档位经 selectModel 的 reasoningEffort 下发。故本面 = unsupported。
+    thinkingTier: U(
+      'dsh 无档位值域事件（thinking.update）：档位经 selectModel 的 reasoningEffort 下发，无回推事件',
+      '档位选择器用静态/快照值域，不等待事件回声',
+    ),
+    steerAck: N('test/conformance/capability.anchors.test.ts', 'dsh.steerAck：user/message 的 rpcId 回显发 steer.confirmed'),
+    contextLostSignal: U(
+      'dsh 无上下文丢失专用事件；会话冲突走 session/conflict 重建通道',
+      '上下文丢失提示由通用 error 卡承载',
+    ),
+  },
+} satisfies Record<EngineId, Record<CapabilityFaceId, CapabilityDeclaration>>;
+
+// ---------------------------------------------------------------- 字段级并列表
+
+/**
+ * 子代理卡字段 id（`subagentCardFields` 面的**字段级细化**）。
+ *
+ * 为什么不拆成 7 个能力面：这 7 个字段**同生共死** —— 同一 `buildToolContent` 产出、
+ * 同一张卡承载、同一批消费点（桌面 `MessageItem.tsx` / 移动端 `TurnParts.tsx`）。
+ * 拆成 7 面会产生「只支持 `agentType` 不支持 `model`」这类无操作意义的组合，
+ * 且面数会从 27 膨胀到 33，与本文件「面 = 事件族/接缝」的粒度约定相悖。
+ *
+ * `background` 与 `bgTracking` 是**两个独立 IR 字段**（`types.ts` 的
+ * `ToolCallContent.background` 与 `.bgTracking`），取值互斥但语义不同：
+ * 前者 = 「跨回合后台运行且本应用能收到终态」；后者 = 「本应用能否收到终态」。
+ * 故各占一格（agy 正是「不产前者、产后者 detached」的实例）。
+ */
+export type SubagentCardFieldId =
+  | 'taskPrompt'
+  | 'transcript'
+  | 'resultText'
+  | 'stats'
+  | 'background'
+  | 'bgTracking'
+  | 'agentType'
+  | 'model';
+
+/** 全部字段 id（顺序稳定，供遍历/报告）。 */
+export const SUBAGENT_CARD_FIELD_IDS: readonly SubagentCardFieldId[] = [
+  'taskPrompt',
+  'transcript',
+  'resultText',
+  'stats',
+  'background',
+  'bgTracking',
+  'agentType',
+  'model',
+];
+
+// （字段 id → 归一化形状的说明写在 `CAPABILITY_FACE_META.subagentCardFields.normalized`
+//  与下方各格的理由里，不另立 `LABELS` 常量 —— 本仓纪律：无消费方的常量删除而非保留。）
+
+/**
+ * 逐引擎 × 逐字段三态声明（**编译期穷举**：`satisfies Record<EngineId, …>`）。
+ *
+ * 语义与面级三态一致（复用 `CapabilityDeclaration`，**刻意不加第四态** —— 那会牵连
+ * `checkCapabilityConsistency` / `collectCapabilitySourceDrift` / `collectSilentStub` /
+ * `engineCapabilityEmitParity` 四处 `state ===` 判断）：
+ *
+ *   · `native`      —— 该引擎**如实映射**该字段（含「协议确实不提供该数据」时如实不产，
+ *                      但此时应标 `unsupported` —— 见下）。必要条件是可执行锚点。
+ *   · `unsupported` —— 引擎协议**不提供该数据**，客户端如实不产。必须给机制级理由
+ *                      （占位语被 `weakCapabilityReason` 拦）+ 双端 UI 收敛方式。
+ *
+ * ⚠ **本表的语义与面级表有一处关键差别**：这里的 `unsupported` **不是缺陷** ——
+ * 字段的「不产」多数是**合法态**（有缺省语义或 UI 降级，如 `statsMissing` 文案、
+ * `bgTracking` 缺省即 live），故它是「协议事实」而非「能力缺失」。这正是本表存在的
+ * 意义：把「哪些字段本来就该没有」写死，防下个接入者把「协议写错」伪装成「引擎不支持」。
+ *
+ * ⚠ 本表**不进** `FACE_ADAPTER_MEMBER`（字段不是 adapter 方法），故快照投影与
+ * 命令型面的存在性检查都不涉及它；它的门禁在 `test/engineCapabilities.test.ts`
+ * 的字段级检查（理由质量 / ui 非空 / native 锚点存在性）与 conformance 包。
+ */
+export const SUBAGENT_CARD_FIELDS = {
+  // ---------------------------------------------------------------- kimi（KAP）
+  kimi: {
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    stats: U(
+      'KAP 协议无逐子代理用量通道：子代理 token 并入父回合总量（按模型分账），卡上无 stats 字段可映射',
+      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
+    ),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    bgTracking: U(
+      'KAP 有逐子代理终态事件（subagent.completed/failed），缺省即 live —— 无需显式标注，detached 仅无终态通道的引擎需要',
+      '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
+    ),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'kimi.subagentCardFields：卡字段映射逐格钉死'),
+  },
+
+  // ---------------------------------------------------------------- codex（app-server）
+  codex: {
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    stats: U(
+      'codex 子代理用量并入 thread/tokenUsage 汇总池（CodexAdapter.ts:351/:1559 注释），协议无逐子代理用量回传，卡上无 stats 可映射',
+      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
+    ),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    bgTracking: U(
+      'codex 有子线程 turn/completed 逐任务终态事件，缺省即 live —— 无需显式标注，detached 仅无终态通道的引擎需要',
+      '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
+    ),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+  },
+
+  // ---------------------------------------------------------------- opencode
+  opencode: {
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    stats: U(
+      'opencode 子代理用量并入父回合（子会话 step-finish 归父账），协议无逐子代理用量回传，卡上无 stats 可映射',
+      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
+    ),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    bgTracking: U(
+      'opencode 有子会话 idle 逐任务终态信号（releaseChild 收敛点），缺省即 live —— detached 仅无终态通道的引擎需要',
+      '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
+    ),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'opencode.subagentCardFields：卡字段映射逐格钉死（含不产 model）'),
+    model: U(
+      'opencode 子代理模型只进用量分账（OpencodeAdapter.ts:1303 的 {calls,model}），协议不把它映射到卡面（卡上只有 agentType :1706）',
+      '模型徽标不显示（卡头无模型标）；用量分账仍按子代理自报模型归行',
+    ),
+  },
+
+  // ---------------------------------------------------------------- omp
+  omp: {
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
+    transcript: U(
+      'omp ACP 面无子代理过程流事件（OmpAdapter.ts:2934 注释明写「从不发送」），进度行由 taskContent() 从回执文本提取',
+      '卡内过程区退化为进度行 + tail 摘要（旧口径），不出现按主对话管线渲染的转录视图',
+    ),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
+    stats: U(
+      'omp 无逐子代理用量通道（子代理用量进会话快照按模型分账），卡上无 stats 字段可映射',
+      '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
+    ),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
+    bgTracking: U(
+      'omp 有逐 agent 回执（异步作业终态）逐任务终态通道，缺省即 live —— detached 仅无终态通道的引擎需要',
+      '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
+    ),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'omp.subagentCardFields：卡字段映射逐格钉死（含不产 transcript）'),
+  },
+
+  // ---------------------------------------------------------------- antigravity（冻结面）
+  antigravity: {
+    taskPrompt: U(
+      'agy headless 无派发入参面：任务文本经 content.text 承载（AntigravityAdapter.ts:547）且 :797 自建 2000 字截断、无截断旗标，不走 captureTaskPrompt',
+      '卡内不显「任务」段；任务文本以卡内正文形态呈现（展开区首段），无「已截断」提示（引擎侧截断无旗标）',
+    ),
+    transcript: U(
+      'agy headless 不回传子代理内部活动流（AntigravityAdapter.ts:538 注释「headless 不回传过程流」），只有一行固定派发文案',
+      '卡内过程区只有一行进度文案；不出现转录视图',
+    ),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）'),
+    stats: U(
+      'agy headless 不回传子代理执行统计（无逐子代理用量/耗时/工具数），卡上无 stats 可映射',
+      '卡内不显用量区；因是派发回执卡（receipt）故不挂 statsMissing 文案（回执卡用量本就不会有）',
+    ),
+    background: U(
+      'agy 无逐任务终态事件（headless 结果由主代理转述），按 @shared/taskExecBadge 的互斥纪律刻意不打 background —— 打了会被 turn.ended 兜底错误豁免、卡永远转圈',
+      '不渲染「后台」微标；以 receipt 正名「派发回执」，卡面如实说明结果由主代理转述',
+    ),
+    bgTracking: N('test/conformance/capability.subagentCard.test.ts', 'antigravity.subagentCardFields：卡字段映射逐格钉死（最小字段集 + detached）'),
+    agentType: U(
+      'agy 的 subagent_info.role 只作为卡标题来源（AntigravityAdapter.ts:807 的 title 取值），协议无独立的类别元数据面映射到 content.subagent.agentType',
+      '卡头不显类别徽标（角色名已并入卡标题，重复渲染是冗余）',
+    ),
+    model: U(
+      'agy headless 不回传子代理模型（无 subagent.* 元数据面），卡上无 model 可映射',
+      '模型徽标不显示（卡头无模型标）',
+    ),
+  },
+
+  // ---------------------------------------------------------------- claude
+  claude: {
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    bgTracking: U(
+      'claude 有 task_notification + child-exit 的逐任务终态通道，缺省即 live —— detached 仅无终态通道的引擎需要',
+      '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
+    ),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'claude.subagentCardFields：卡字段映射逐格钉死（含唯一 stats 产出）'),
+  },
+
+  // ---------------------------------------------------------------- dsh
+  dsh: {
+    taskPrompt: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    transcript: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    resultText: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    stats: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    background: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    bgTracking: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    agentType: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+    model: U(
+      'dsh 协议无子代理事件族，不存在子代理卡，故无卡字段可映射',
+      '不渲染子代理卡（子代理活动以普通工具卡呈现）',
+    ),
+  },
+} satisfies Record<EngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;
+
+// ---------------------------------------------------------------- 快照投影
+
+/** 全部面 id（顺序稳定，供遍历/报告）。 */
+export const CAPABILITY_FACE_IDS = Object.keys(CAPABILITY_FACE_META) as CapabilityFaceId[];
+
+/** `SessionCapabilities` 的六个位 → 承载它的面。 */
+export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityFaceId> = {
+  goal: 'goal',
+  steer: 'steer',
+  fork: 'fork',
+  compact: 'compact',
+  swarm: 'swarm',
+  goalLiveEdit: 'goalLiveEdit',
+};
+
+/**
+ * 面 → `EngineAdapter` 上的实现标识（**adapter-method** 接缝才有）。
+ * 快照投影用它做「实例实况 ⊆ 声明」的向下修正：方法缺失 → 该位必为 false。
+ */
+export const FACE_ADAPTER_MEMBER: Partial<Record<CapabilityFaceId, string>> = {
+  goal: 'setGoal',
+  goalLiveEdit: 'supportsLiveGoalEdit',
+  steer: 'steer',
+  fork: 'fork',
+  compact: 'compact',
+  swarm: 'setSwarm',
+  subagentRoles: 'setSubagentModels',
+  builtinAgentSwitches: 'setBuiltinAgentSwitches',
+  builtinAgentTakeovers: 'setBuiltinAgentTakeovers',
+  nativeSlashCommand: 'command',
+  nativeSkillPrompt: 'promptSkill',
+  nativeInject: 'nativeInjectTransport',
+  nativeDocumentAttach: 'nativeDocumentExtensions',
+  modelDocDetection: 'modelDocumentExtensions',
+  inFlightUsage: 'snapshotInFlightUsage',
+  contextWindowPush: 'setContextWindow',
+};
+
+/** 取某引擎某面的声明（引擎未知时返回 undefined）。 */
+export function capabilityOf(engine: string | undefined, face: CapabilityFaceId): CapabilityDeclaration | undefined {
+  if (!engine) return undefined;
+  const row = (ENGINE_CAPABILITIES as Record<string, Record<string, CapabilityDeclaration> | undefined>)[engine];
+  return row?.[face];
+}
+
+/**
+ * 快照投影：`SessionCapabilities` 的六个位。
+ *
+ * 语义 = **「声明可用」∧「实例实况」**：
+ *   · 声明可用 = `state !== 'unsupported'`（native 或 emulated —— emulated 有客户端
+ *     降级路径，故对用户而言「该能力可用」）；
+ *   · 实例实况 = adapter 上确有对应方法/属性（`present` 回调）。
+ *
+ * 与换源前 `!!adapter.x` **逐字段相等**（对账见 `test/engineCapabilities.test.ts`）：
+ * 唯一可能分叉的情形是「声明 unsupported 但实例有实现」——那是声明错误，
+ * 由 `checkCapabilityConsistency` 的 `UNSUPPORTED_WITH_IMPL` 抓出。
+ *
+ * @param engine 引擎 id
+ * @param present 实例实况回调：`member` 是否存在（如 `(m) => !!(adapter as never)[m]`）
+ */
+export function projectSessionCapabilities(
+  engine: string | undefined,
+  present: (member: string) => boolean,
+): CapabilitySnapshotBits {
+  const bit = (face: CapabilityFaceId): boolean => {
+    const decl = capabilityOf(engine, face);
+    if (!decl || decl.state === 'unsupported') return false;
+    const member = FACE_ADAPTER_MEMBER[face];
+    return member ? present(member) : true;
+  };
+  return {
+    goal: bit('goal'),
+    steer: bit('steer'),
+    fork: bit('fork'),
+    compact: bit('compact'),
+    swarm: bit('swarm'),
+    goalLiveEdit: bit('goalLiveEdit'),
+  };
+}
+
+// ---------------------------------------------------------------- 一致性自检
+
+export interface CapabilityViolation {
+  engine: string;
+  face: CapabilityFaceId;
+  code: string;
+  detail: string;
+}
+
+/** 占位语（与 parity 门禁同口径；`\b` 防误伤 `agent.<name>.model` 里的 "na"）。 */
+const PLACEHOLDER_RE = /\b(TODO|FIXME|TBD|待定|暂不|待补|N\/A|NA)\b/i;
+
+/** 理由必须够具体（≥16 字）且不是占位语。 */
+export function weakCapabilityReason(reason: string): boolean {
+  return reason.trim().length < 16 || PLACEHOLDER_RE.test(reason);
+}
+
+/**
+ * 双向一致性自检（纯函数：typecheck 期由测试跑、开发期由自检跑、生产期只告警）。
+ *
+ * 规则：
+ *   ① `DECLARED_NATIVE_WITHOUT_IMPL`：声明 native/emulated 但 adapter 无实现路径
+ *      （adapter-method 接缝；emulated 接缝若为 client-path 不查）。
+ *   ② `UNSUPPORTED_WITH_IMPL`：声明 unsupported 但实例有实现 —— 声明与实况矛盾
+ *      （且会让快照位与旧推导分叉）。
+ *   ③ `EMULATED_INCOMPLETE`：emulated 三件套缺 `via` / 负锚点 / 降级路径锚点。
+ *   ④ `UNSUPPORTED_WEAK_REASON`：unsupported 理由过弱或含占位语。
+ *   ⑤ `UNSUPPORTED_WITHOUT_UI`：unsupported 未给双端 UI 收敛方式。
+ *   ⑥ `NATIVE_ANCHOR_MISSING`：native 的锚点测试文件/标题在仓库里找不到。
+ *
+ * @param present 实例实况（member 是否存在）；不传 = 跳过 ①②（纯声明自检）。
+ * @param readSource 读源码（锚点存在性核对）；不传 = 跳过 ⑥。
+ */
+export function checkCapabilityConsistency(opts?: {
+  engines?: readonly string[];
+  present?: (engine: string, member: string) => boolean;
+  readSource?: (rel: string) => string | undefined;
+}): CapabilityViolation[] {
+  const engines = opts?.engines ?? (Object.keys(ENGINE_CAPABILITIES) as string[]);
+  const out: CapabilityViolation[] = [];
+  for (const engine of engines) {
+    for (const face of CAPABILITY_FACE_IDS) {
+      const decl = capabilityOf(engine, face);
+      if (!decl) {
+        out.push({ engine, face, code: 'FACE_MISSING', detail: '该引擎在此面没有声明格子' });
+        continue;
+      }
+      const meta = CAPABILITY_FACE_META[face];
+      const member = FACE_ADAPTER_MEMBER[face];
+      const impl = member && opts?.present ? opts.present(engine, member) : undefined;
+
+      if (decl.state === 'native') {
+        if (meta.seam === 'adapter-method' && impl === false) {
+          out.push({ engine, face, code: 'DECLARED_NATIVE_WITHOUT_IMPL', detail: `声明 native 但 adapter 无 ${member} 实现` });
+        }
+        if (opts?.readSource && !anchorExists(decl.anchor, opts.readSource)) {
+          out.push({ engine, face, code: 'NATIVE_ANCHOR_MISSING', detail: `锚点不存在：${decl.anchor.file} :: ${decl.anchor.title}` });
+        }
+      } else if (decl.state === 'emulated') {
+        if (!decl.via.trim()) out.push({ engine, face, code: 'EMULATED_INCOMPLETE', detail: 'emulated 缺 via（降级实现标识）' });
+        if (!decl.negativeAnchor?.file || !decl.negativeAnchor.title) {
+          out.push({ engine, face, code: 'EMULATED_INCOMPLETE', detail: 'emulated 缺负锚点' });
+        } else if (opts?.readSource && !anchorExists(decl.negativeAnchor, opts.readSource)) {
+          out.push({ engine, face, code: 'EMULATED_ANCHOR_MISSING', detail: `负锚点不存在：${decl.negativeAnchor.file} :: ${decl.negativeAnchor.title}` });
+        }
+        if (!decl.pathAnchor?.file || !decl.pathAnchor.title) {
+          out.push({ engine, face, code: 'EMULATED_INCOMPLETE', detail: 'emulated 缺降级路径行为锚点' });
+        } else if (opts?.readSource && !anchorExists(decl.pathAnchor, opts.readSource)) {
+          out.push({ engine, face, code: 'EMULATED_ANCHOR_MISSING', detail: `降级路径锚点不存在：${decl.pathAnchor.file} :: ${decl.pathAnchor.title}` });
+        }
+        // emulated 的 adapter-method 面**必须没有**原生实现（否则它就是 native）
+        if (meta.seam === 'adapter-method' && impl === true) {
+          out.push({ engine, face, code: 'EMULATED_WITH_IMPL', detail: `声明 emulated 但 adapter 有 ${member} 实现 —— 应标 native` });
+        }
+      } else {
+        if (weakCapabilityReason(decl.reason)) {
+          out.push({ engine, face, code: 'UNSUPPORTED_WEAK_REASON', detail: `unsupported 理由过弱或含占位语：「${decl.reason}」` });
+        }
+        if (!decl.ui?.trim()) {
+          out.push({ engine, face, code: 'UNSUPPORTED_WITHOUT_UI', detail: 'unsupported 未给双端 UI 收敛方式' });
+        }
+        if (impl === true) {
+          out.push({ engine, face, code: 'UNSUPPORTED_WITH_IMPL', detail: `声明 unsupported 但 adapter 有 ${member} 实现 —— 声明与实况矛盾` });
+        }
+      }
+    }
+  }
+  return out;
+}
+
+/** 锚点存在性：文件里有该标题字面量，且**未被 skip/todo 跳过**。 */
+export function anchorExists(anchor: CapabilityAnchor, readSource: (rel: string) => string | undefined): boolean {
+  const src = readSource(anchor.file);
+  if (!src) return false;
+  const idx = src.indexOf(anchor.title);
+  if (idx < 0) return false;
+  // 往回找最近的 `it(` / `describe(` 前缀：带**条件跳过**的视为**不存在**
+  //（登记了却永不跑 = 假锚点）。`.only` 不判红 —— 它照样执行。
+  //
+  // 必须覆盖的形态（对抗评审实测的绕过通道）：
+  //   · `it.skip('x'` / `it.todo('x'` / `describe.todo("x"` —— 静态跳过；
+  //   · `it.skipIf(!win)('x'` / `describe.runIf(cond)('x'` —— **条件跳过**。
+  //     后者是漏洞：`.skip` 之后是 `If(` 而非 `(`，旧正则不命中 → 判为「存在且
+  //     未跳过」。而 `it.skipIf(...)` / `describe.runIf(...)` 在本仓**已在用**
+  //     （`src/main/remote/remoteFs.test.ts`、`_probeDeferBytes.test.ts`），
+  //     即开发者会自然写出这条绕过路径。
+  // 故判据放宽为「`.skip` / `.todo` / `.skipIf` / `.runIf` 之后到最近的 `(`」。
+  // 窗口取 96 字符：`it.skipIf(!process.env.CI)('` 这类前缀较长。
+  const before = src.slice(Math.max(0, idx - 96), idx);
+  // 去掉空白，简化匹配（`it . skip (` 这类间距写法一并覆盖）。
+  const compact = before.replace(/\s+/g, '');
+  // 静态跳过：`it.skip('` / `it.todo("` / `describe.todo(` + 反引号。
+  if (/\.(skip|todo)\(['"`]?$/.test(compact)) return false;
+  // 条件跳过：`it.skipIf(!win)('` / `describe.runIf(cond)('` —— 两次调用串在
+  // 一起，中间参数（可含括号，如 `a && b()`）用贪心 `.*` 吞掉，末尾要求 `)(`。
+  if (/\.(skipIf|runIf)\(.*\)\(['"`]?$/.test(compact)) return false;
+  return true;
+}
