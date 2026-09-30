@@ -171,4 +171,28 @@
   - **③ 模式下沉为卡片独立附属行（Segmented 附翼同构）** —— 仅当 `role === 'builder' && cfg.engine === 'dsh'` 时，在卡片内下方通过 `border-t border-line/40` 微细线挂载附翼，左侧统一为金色 `EngineIcon` 鲸鱼微标与模式标签，右侧直接内嵌 `Segmented size="sm"` 紧凑分段滑动胶囊（选项平铺为 `[标准模式 | 极简模式]`），支持原地 0 层级直接点选并伴随滑动高亮与触觉反馈，彻底废弃次级 `SelectSheet` 弹窗；切为其他引擎附属行自动收起，切回 DSH 重新恢复，与新建对话（HomePage）附翼形态 100% 同构。
   - **④ 提交载荷保真** —— 发令提交时，`payloadRoles.builder` 既包含用户选定的 `effort`，又包含选定的 `agentPreset`，两项独立且并存上送。
   - **⑤ 验证** —— 新增移动端组件测试 `RaceFireSheet.dsh.test.tsx` 2 项测试全绿（覆盖思考深度切换、模式附属行切换、发令 payload 双字段保真以及引擎切换动态显隐），通过契约 203 能红自检；`RaceFireSheet` 既有单测全绿；`npm run typecheck`（Node + Web + Mobile）双端全量通过。
+- **★ 移动端赛马宿主「进行中优先 / 最近更新」排序识别（2026-09-30，功能设计遗漏收口，契约 250 补齐）**：
+  - **① 痛点与根因（功能设计遗漏收口）** —— 用户附截图反馈：桌面端「进行中优先」已能识别赛马对话排到最前，但手机端赛马的对话未按进行中优先筛选规则排到前面，中间还隔着几个完成的对话（实测样本：宿主会话「移动端滚动闪烁」自身最后更新为 09:48，名下赛马执行者跑到 11:25，但在移动端列表中沉于第 7 位）。根因在于移动端家族时间戳冒泡与状态排序的系统设计遗漏：
+    1. **家族冒泡断链**：桌面端依靠 `linkRaceRoleFamilies` 启动期自愈将赛马角色会话（`raceId`）挂接至宿主 `parentId`（契约 250），全量会话宇宙中角色会话的最新活动时间可直接自底向上冒泡至宿主；但移动端受 `isRemoteVisible` 安全白名单限制，`session.list` 一律排除了角色会话，导致手机端家族宇宙内缺失了「角色会话 -> 宿主」这一关键血统边，宿主会话只能按自身旧 `updatedAt` 排序而严重沉底；
+    2. **梯队接管缺位**：移动端「进行中优先」（`sortKey === 'status'`）排序此前纯粹依据会话自身 `statusRank(s.status)`，而赛马执行期间所有回合都发生于角色会话，宿主自身 `status` 通常为 `idle` 或 `closed`（归入最末第 3 梯队），未按名下活跃赛马的态势进行梯队接管。
+  - **② 服务端 activeAt 投影扩展（`src/shared/remote.ts`、`mobile/src/rpc/protocol.ts`、`src/main/remote/raceProjection.ts`）** —— 在 `RemoteRaceGroup` 增加可选字段 `activeAt?: number`（角色会话最大 `updatedAt`）。`toRemoteRaceGroup` 遍历赛马名下各角色会话的 `SessionMeta` 动态聚合最大 `updatedAt` 并下发，无角色会话时安全缺省（不下发，客户端向后兼容回落 `updatedAt`）。
+  - **③ 客户端家族后代节点内存合成（`mobile/src/components/sessionTree.tsx`）** —— 新增纯函数 `raceFamilyUniverse(universe, signals)`：为名下有赛马活动的每个宿主，在排序期内存合成一个挂在宿主 `parentId: hostId` 下的虚拟家族后代节点（`__race__${hostId}`，`updatedAt: activeAt`）。该节点仅在计算 `computeFamilyTimestamps` 时生效，不进展示集、不落盘、不篡改会话自身 `updatedAt`，与桌面端家族冒泡机制严格同口径。
+  - **④ 赛马信号与状态排序梯队接管（`mobile/src/components/RaceStatusPill.tsx`、`mobile/src/components/sessionTree.tsx`）** —— 在 `RaceStatusPill.tsx` 抽象 `RaceSortSignal` 接口与 `raceHostSignals(races)` 纯函数，宿主提示复用 `mobileRaceHintForSession` 保证与卡片状态图标单一真源；`sortSessions` 扩充第 5 参数 `raceSignals`，其 `rankOf` 函数在宿主自身处于空闲梯队（`own < SESSION_STATUS_RANK.idle` 时以自身为准不越权）时，由赛马提示接管梯队：`hint === 'running'` 接管为 `running` 梯队（0），`hint === 'awaiting'` 接管为 `awaiting` 梯队（1），兼顾自身明确状态的权威性。
+  - **⑤ 首页与搜索页同构接线（`mobile/src/pages/HomePage.tsx`、`mobile/src/components/SearchSheet.tsx`）** —— 首页列表传参 `raceSignals` 驱动排序；搜索抽屉空搜索「最近活跃」列表通过 `raceFamilyUniverse` 补齐家族边，消除跨页面排序口径漂移。
+  - **⑥ 研发规范沉淀** —— 根目录 `AGENTS.md` 契约 22（会话展示时间与家族排序键解耦契约）补充移动端赛马角色家族冒泡合成与梯队接管强制约束。
+  - **⑦ 验证** —— 新增与受影响测试 **4 个套件 39 项单测 100% 绿灯**：
+    1. `src/main/remote/raceProjection.test.ts`：角色会话最大 `updatedAt` 聚合与缺省不下发断言；
+    2. `mobile/src/components/RaceStatusPill.test.ts`：`raceHostSignals` 提示同口径与 `activeAt` 取最大值及缺省回落断言；
+    3. `mobile/src/components/sessionTree.test.ts`：赛马合成家族节点冒泡把宿主顶起、空闲宿主进 running/awaiting 梯队、会话自身明确状态不被越权改写、合成节点不改写宿主真实 `updatedAt` 4 项断言；
+    4. `mobile/src/pages/HomePage.raceSort.test.tsx`：端到端 DOM 顺序渲染断言（默认「最近更新」赛马在跑宿主排在已完成对话之前、「进行中优先」进 running 梯队居首胜过更旧的普通 running 对话、赛马已完成对照不误顶起）；
+    5. 契约 203 可失败性反向自检已实测（变异 ① 关掉家族合成节点导致 3 项用例报错报红；变异 ② 关掉梯队接管导致 2 项用例报错报红；变异 ③ 投影去掉 `activeAt` 导致 1 项用例报错报红，还原后全部复绿）；
+    6. 全量移动端测试 1105 项通过；`npm run scope:check` 验证本改动范围文件全部受控。
+    **待用户实测**：手机端在存在正在运行的赛马时打开首页，验证默认「最近更新」与「进行中优先」排序下赛马宿主均浮动在列表前列。
+- **★ 赛马 AI 初审意见产出物全关口可达与回看闭环（2026-09-30，功能设计遗漏收口，契约 281，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① 痛点与根因（功能设计遗漏收口）** —— 用户在手机端赛马进入执行环节后查看产物，报障「回看看不到初审意见呢？」（附截图：阶段处于「执行」进行中，产物区列出方案 A/B/C、反驳 A/B/C、最终方案，唯独缺少 AI 初审意见）。根因在于 AI 初审意见此前在双端均只被当作「采纳决策前的一次性辅助提示」，仅内联在选策略（桌面 `AdoptStep` / 手机 `awaitingDecision`）分支里；一旦采纳（suggest 模式用户确认采纳、auto 模式自动采纳、或 designate 赛前预决策自动采纳），该分支即被卸载，初审推荐结论与详情在出方案等待窗口、方案评审关口（`ReviewStep`）、电路阶段回看（`readOnly`）以及产物区全部没有入口，导致用户在后续环节或赛后回看时完全找不到初审意见。
+  - **② 桌面端横幅抽离与全关口复用（`src/renderer/src/components/race/JudgePanel.tsx`）** —— 提取自包含详情放大弹层（`ArtifactZoom`）的 `PreJudgeBanner` 纯组件（调用方零接线）；除采纳决策关口保留采纳/忽略动作外，在出方案等待窗口（`Working`）、最终方案评审关口（`ReviewStep` 顶部）以及电路历史回看（`readOnly`，包括无最终方案与有最终方案两分支）均常驻挂载 `actions=false` 的只读初审横幅，展示推荐策略、一句话总结与「展开」详情弹窗入口。
+  - **③ 移动端决策卡同构横幅（`mobile/src/components/RaceDecisionCard.tsx`）** —— 同样抽象自包含的 `PreJudgeBanner`；在 `awaitingDecision`（含采纳/忽略动作）、`awaitingFinalize`（定稿评审只读横幅）与出方案等待窗口（`adoptStrategy && !hasFinalPlan` 伴随 `WaitingCard` 只读横幅）三分支全覆盖，消除决策后的信息断层。
+  - **④ 移动端产物区「初审详情」芯片常驻可达（`mobile/src/pages/RacePage.tsx`）** —— 手机端无桌面式电路节点历史回看，产物区是贯穿所有阶段与赛后回看的唯一总入口。在 `deliveryChips` 中新增 `kind: 'preJudgeDetail'` 交付产物芯片（展示引擎图标与模型名称），点击直通 `RaceArtifactSheet` 查看器；正文复用 `race.artifact kind='preJudgeDetail'` RPC 端点按需拉取，与桌面详情弹窗同源，彻底根治赛马中后期与完赛后无法回看初审意见的缺陷。
+  - **⑤ 研发规范沉淀** —— 根目录 `AGENTS.md` 固化沉淀第 281 条契约「赛马 AI 初审意见产出物全关口可达契约（强制）」。
+  - **⑥ 验证** —— 双端针对回看、定稿评审、出方案等待与产物芯片补充 8 条严密回归用例（`JudgePanel.preJudge.test.tsx` 4 例、`RaceDecisionCard.test.tsx` 2 例、`RacePage.test.tsx` 2 例）；全部通过契约 203 能红反向自检（禁用横幅/芯片条件断言即刻报红，恢复即绿）；三套件 22/22 绿，赛马相关套件 109/109 绿；`typecheck:mobile` 与代码规范静态门禁全部通过。
 > [← 返回总览](../index.md)

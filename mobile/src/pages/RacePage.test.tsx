@@ -398,22 +398,22 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
       root.render(<RacePage raceId="race-test-1" />);
     });
 
-    // 1. 选手 A 的行：独立包含方案 A 与反驳 A，两列严格网格对齐
+    // 1. 选手 A 的行：独立包含方案 A 与 A 的反驳，两列严格网格对齐
     const rowA = container.querySelector('[data-racer-row="A"]');
     expect(rowA).not.toBeNull();
     expect(rowA?.className).toContain('grid-cols-2');
     expect(rowA?.textContent).toContain('方案 A');
-    expect(rowA?.textContent).toContain('反驳 A');
+    expect(rowA?.textContent).toContain('A 的反驳');
     expect(rowA?.textContent).not.toContain('方案 B');
-    expect(rowA?.textContent).not.toContain('反驳 B');
-    // 2. 选手 B 的行：独立包含方案 B 与反驳 B
+    expect(rowA?.textContent).not.toContain('B 的反驳');
+    // 2. 选手 B 的行：独立包含方案 B 与 B 的反驳
     const rowB = container.querySelector('[data-racer-row="B"]');
     expect(rowB).not.toBeNull();
     expect(rowB?.className).toContain('grid-cols-2');
     expect(rowB?.textContent).toContain('方案 B');
-    expect(rowB?.textContent).toContain('反驳 B');
+    expect(rowB?.textContent).toContain('B 的反驳');
     expect(rowB?.textContent).not.toContain('方案 A');
-    expect(rowB?.textContent).not.toContain('反驳 A');
+    expect(rowB?.textContent).not.toContain('A 的反驳');
     // 3. 选手 C 的行：包含方案 C
     const rowC = container.querySelector('[data-racer-row="C"]');
     expect(rowC).not.toBeNull();
@@ -550,5 +550,66 @@ describe('RacePage · 进度栏与行星环绕 Loading 测试', () => {
     expect(container.textContent).toContain('问题一');
     expect(container.textContent).toContain('问题二');
     expect(container.textContent).not.toContain('暂无内容');
+  });
+
+  // 2026-09-30 用户报障「回看看不到初审意见」：初审意见是产出物而非一次性提示，
+  // 采纳后（含 auto 自动采纳）必须在产物区常驻全文入口。
+  it('产物区：初审推荐存在时提供「初审详情」入口（采纳后仍可达）', async () => {
+    const race = makeRace({
+      stage: 'judging',
+      roles: {
+        racerA: { engine: 'codex', modelId: 'deepseek-flash' },
+        racerB: { engine: 'kimi', modelId: 'k3-256k' },
+        preJudge: { engine: 'codex', modelId: 'gpt-5' },
+      },
+      artifacts: { planA: true, planB: true },
+      adoptStrategy: 'adoptA',
+      preJudgeRecommendation: { strategy: 'adoptA', summary: 'A 更稳' },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const chip = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('初审详情'),
+    );
+    expect(chip).toBeTruthy();
+    expect(container.querySelector('[data-testid="race-artifact-scroll"]')).toBeNull();
+    // 入口必须真打开查看器（渲染层出口，不是死按钮）
+    await act(async () => {
+      chip?.click();
+    });
+    expect(container.querySelector('[data-testid="race-artifact-scroll"]')).not.toBeNull();
+  });
+
+  it('产物区：无初审推荐时不渲染初审详情入口（不伪造产出物）', async () => {
+    const race = makeRace({
+      stage: 'judging',
+      artifacts: { planA: true, planB: true },
+    });
+    useRemoteStore.setState({
+      races: [race],
+      racesLoaded: true,
+      raceMessages: {},
+      sessions: [],
+      sessionsLoaded: true,
+    });
+
+    await act(async () => {
+      root.render(<RacePage raceId="race-test-1" />);
+    });
+
+    const chip = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('初审详情'),
+    );
+    expect(chip).toBeFalsy();
   });
 });

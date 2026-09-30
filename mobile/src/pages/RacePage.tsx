@@ -268,6 +268,17 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     }
 
     const deliveryChips: ChipItem[] = [];
+    // AI 初审意见也是本场产出物（采纳后依然可回看全文，2026-09-30 报障）：
+    // 正文走 race.artifact kind='preJudgeDetail'，与桌面「详情」弹窗同源。
+    if (race?.preJudgeRecommendation) {
+      const cfg = race.roles.preJudge;
+      deliveryChips.push({
+        kind: 'preJudgeDetail',
+        title: t('racePreJudgeDetail'),
+        engine: cfg?.engine,
+        modelId: cfg?.modelId,
+      });
+    }
     if (race?.hasFinalPlan) {
       const cfg = race.roles.judge;
       deliveryChips.push({ kind: 'finalPlan', title: t('raceFinalPlanTitle'), engine: cfg?.engine, modelId: cfg?.modelId });
@@ -678,7 +689,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         <RaceDecisionCard key={race.id} race={race} onViewArtifact={openArtifact} onTune={() => setTuneOpen(true)} />
 
         {/* 审计卡（审计中/修复回环/未通过人工放行/通过；无审计相关态内部返回 null） */}
-        <RaceAuditCard race={race} onViewArtifact={openArtifact} />
+        <RaceAuditCard race={race} onViewArtifact={openArtifact} onOpenLane={setLaneRole} />
 
         {isTerminalStage(race.stage) ? (
           <div

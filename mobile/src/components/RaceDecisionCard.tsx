@@ -71,6 +71,75 @@ function WaitingCard({ text, preview }: { text: string; preview?: string }): JSX
   );
 }
 
+/** AI 初审意见横幅（结论一行 + 详情 + 可选采纳/忽略）。
+ *
+ *  为什么抽成组件（2026-09-30 用户报障「回看看不到初审意见」）：此前它内联在
+ *  「采纳决策」分支里 —— 一旦采纳（suggest 点采纳 / auto 自动采纳 / designate
+ *  预决策），初审意见就整块消失，评审关口、产物区都没有它的入口，手机端更是
+ *  连阶段回看都没有。初审意见是产出物而非一次性提示。
+ *
+ *  `onAccept` / `onDismiss` 不传 = 只读（评审/回看关口：采纳已发生，重放这两个
+ *  动作无意义）。详情正文走 `race.artifact kind='preJudgeDetail'` 由父级打开。 */
+function PreJudgeBanner({
+  preJudge,
+  onDetail,
+  onAccept,
+  onDismiss,
+  busy = false,
+}: {
+  preJudge: { strategy: RemoteRaceAdoptStrategy; summary?: string };
+  onDetail: () => void;
+  onAccept?: () => void;
+  onDismiss?: () => void;
+  busy?: boolean;
+}): JSX.Element {
+  const t = useT();
+  return (
+    <div
+      className="flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11.5px]"
+      style={{ border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)', background: 'var(--accent-soft)' }}
+    >
+      <span className="shrink-0 text-[12px]">⚡</span>
+      <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
+        <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}：</span>
+        {t(STRATEGY_KEY[preJudge.strategy])}
+        {preJudge.summary ? <span style={{ color: 'var(--ink-faint)' }}> · {preJudge.summary}</span> : null}
+      </span>
+      <button
+        type="button"
+        onClick={onDetail}
+        className="shrink-0 rounded-lg px-1.5 py-0.5 text-[10.5px]"
+        style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
+      >
+        {t('racePreJudgeExpand')}
+      </button>
+      {onAccept && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onAccept}
+          className="shrink-0 rounded-lg px-2 py-0.5 text-[10.5px] font-semibold text-white disabled:opacity-40"
+          style={{ background: 'var(--accent)' }}
+        >
+          {t('racePreJudgeAccept')}
+        </button>
+      )}
+      {onDismiss && (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={onDismiss}
+          className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md disabled:opacity-40"
+          style={{ color: 'var(--ink-faint)' }}
+          aria-label={t('close')}
+        >
+          <X size={12} />
+        </button>
+      )}
+    </div>
+  );
+}
+
 export default function RaceDecisionCard({
   race,
   onViewArtifact,
@@ -192,43 +261,14 @@ export default function RaceDecisionCard({
 
         {/* AI 初审推荐横幅（与桌面 AdoptStep 同语义）：结论一行 + 详情 / 采纳 / 忽略 */}
         {preJudge && (
-          <div
-            className="mt-2 flex items-center gap-1.5 rounded-xl px-2.5 py-2 text-[11.5px]"
-            style={{ border: '1px solid color-mix(in srgb, var(--accent) 35%, transparent)', background: 'var(--accent-soft)' }}
-          >
-            <span className="shrink-0 text-[12px]">⚡</span>
-            <span className="min-w-0 flex-1 truncate" style={{ color: 'var(--ink-soft)' }}>
-              <span className="font-medium" style={{ color: 'var(--ink)' }}>{t('racePreJudgeRec')}：</span>
-              {t(STRATEGY_KEY[preJudge.strategy])}
-              {preJudge.summary ? <span style={{ color: 'var(--ink-faint)' }}> · {preJudge.summary}</span> : null}
-            </span>
-            <button
-              type="button"
-              onClick={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
-              className="shrink-0 rounded-lg px-1.5 py-0.5 text-[10.5px]"
-              style={{ border: '1px solid var(--line)', color: 'var(--ink-soft)' }}
-            >
-              {t('racePreJudgeExpand')}
-            </button>
-            <button
-              type="button"
-              disabled={sending}
-              onClick={() => void submitAcceptPreJudge()}
-              className="shrink-0 rounded-lg px-2 py-0.5 text-[10.5px] font-semibold text-white disabled:opacity-40"
-              style={{ background: 'var(--accent)' }}
-            >
-              {t('racePreJudgeAccept')}
-            </button>
-            <button
-              type="button"
-              disabled={sending}
-              onClick={() => void submitDismissPreJudge()}
-              className="shrink-0 rounded-lg px-1 py-0.5 text-[10.5px] disabled:opacity-40"
-              style={{ color: 'var(--ink-faint)' }}
-              aria-label={t('close')}
-            >
-              ✕
-            </button>
+          <div className="mt-2">
+            <PreJudgeBanner
+              preJudge={preJudge}
+              onDetail={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
+              onAccept={() => void submitAcceptPreJudge()}
+              onDismiss={() => void submitDismissPreJudge()}
+              busy={sending}
+            />
           </div>
         )}
         <div className="mt-2 grid grid-cols-2 gap-1.5">
@@ -341,6 +381,16 @@ export default function RaceDecisionCard({
     };
     return (
       <div className="mb-3 rounded-2xl px-3 py-3" style={{ border: '1px solid var(--line)', background: 'var(--bg-panel)' }}>
+        {/* AI 初审意见（只读）：采纳后它不再是「待决策提示」而是本场产出物之一。
+            此前只活在采纳分支里，auto 模式下一采纳就再也看不到（2026-09-30 报障）。 */}
+        {race.preJudgeRecommendation && (
+          <div className="mb-2">
+            <PreJudgeBanner
+              preJudge={race.preJudgeRecommendation}
+              onDetail={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
+            />
+          </div>
+        )}
         <div className="flex items-center gap-1.5">
           <span className="text-[13px] font-semibold" style={{ color: 'var(--ink)' }}>{t('raceFinalPlanTitle')}</span>
           <span className="rounded-md px-1.5 py-0.5 font-mono text-[10px]" style={{ border: '1px solid var(--line)', color: 'var(--ink-faint)' }}>
@@ -446,6 +496,21 @@ export default function RaceDecisionCard({
 
   // 已采纳待出稿窗口（裁判回合进行中）：lane 卡也在播，但给一张明确的等待卡。
   // 反悔（重选策略）入口与桌面一致放在错误横幅上（裁判被中止/报错时出现）。
-  if (race.adoptStrategy && !race.hasFinalPlan) return <WaitingCard text={t('raceJudgeWorkingMobile')} />;
+  // 初审意见与桌面 Working 窗口同口径保留（采纳后它仍是本场产出物）。
+  if (race.adoptStrategy && !race.hasFinalPlan) {
+    return (
+      <>
+        {race.preJudgeRecommendation && (
+          <div className="mb-2">
+            <PreJudgeBanner
+              preJudge={race.preJudgeRecommendation}
+              onDetail={() => onViewArtifact('preJudgeDetail', t('racePreJudgeDetail'))}
+            />
+          </div>
+        )}
+        <WaitingCard text={t('raceJudgeWorkingMobile')} />
+      </>
+    );
+  }
   return null;
 }

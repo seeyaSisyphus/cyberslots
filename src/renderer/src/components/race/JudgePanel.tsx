@@ -37,24 +37,32 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
   if (readOnly) {
     if (race.finalPlan) return <ReviewStep race={race} readOnly />;
     return (
-      <div className="mx-auto w-full max-w-2xl rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
-        {t('raceJudgeNoFinal')}
+      <div className="mx-auto flex min-h-0 w-full max-w-2xl flex-1 flex-col">
+        {/* 无最终方案时也要能看到初审意见 —— 它不依附于最终方案存在。 */}
+        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
+        <div className="shrink-0 rounded-2xl border border-line bg-bg-panel p-5 text-center text-[12px] text-ink-faint">
+          {t('raceJudgeNoFinal')}
+        </div>
       </div>
     );
   }
   if (!race.adopt) return <AdoptStep race={race} />;
   if (!race.finalPlan)
     return (
-      <Working
-        race={race}
-        label={
-          race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate'
-            ? t('racePreJudgeAutoWorking', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })
-            : t('raceJudgeWorking', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })
-        }
-        onStop={stopJudge}
-        onRevoke={race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate' ? undefined : () => void revokeAdopt()}
-      />
+      <div className="flex min-h-0 flex-1 flex-col">
+        {/* 裁判出方案窗口：初审意见同样可达（采纳后它没有消失，只是换了位置）。 */}
+        {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
+        <Working
+          race={race}
+          label={
+            race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate'
+              ? t('racePreJudgeAutoWorking', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })
+              : t('raceJudgeWorking', { strategy: adoptStrategyLabel(t, race.adopt.strategy) })
+          }
+          onStop={stopJudge}
+          onRevoke={race.preJudgeMode === 'auto' || race.preJudgeMode === 'designate' ? undefined : () => void revokeAdopt()}
+        />
+      </div>
     );
   return <ReviewStep race={race} stopJudge={stopJudge} />;
 }
@@ -62,19 +70,16 @@ export default function JudgePanel({ race, readOnly = false }: { race: RaceGroup
 /** ④a 采纳决策：先由你定方向；对各方方案不满意可回退重跑双规划。
  *  策略集按在场选手动态生成（剔除者退场：剔 B 后剩 A+C → 只列 A/C 策略）。
  *  AI 初审模式（suggest/auto）下：进入时先显示"AI 评审中"等待态，
- *  推荐产出后显示 banner（结论一行 + 展开/采纳/忽略），复用 ArtifactZoom 弹窗查看详情。 */
+ *  推荐产出后显示 banner（结论一行 + 展开/采纳/忽略；详情弹窗由 banner 自持）。 */
 function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   const t = useT();
   const modelLabel = useRoleModelLabel();
   const adopt = useRaceStore((s) => s.adopt);
-  const acceptPreJudge = useRaceStore((s) => s.acceptPreJudge);
-  const dismissPreJudge = useRaceStore((s) => s.dismissPreJudge);
   const openTune = useRaceStore((s) => s.openTune);
   const restartPlanning = useRaceStore((s) => s.restartPlanning);
   const isPreJudging = useRaceStore((s) => !!s.preJudging[race.id]);
   const [strategy, setStrategy] = useState<RaceAdoptStrategy | null>(null);
   const [comment, setComment] = useState('');
-  const [zoomPreJudge, setZoomPreJudge] = useState(false);
 
   const preJudge = race.preJudgeRecommendation;
   const hasPreJudge = !!preJudge;
@@ -147,52 +152,9 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
         {t('raceAdoptDesc')}
       </div>
 
-      {/* AI 初审 banner：结论一行 + 展开（弹窗详情）/ 采纳 / 忽略。
+      {/* AI 初审意见横幅（结论一行 + 详情 / 采纳 / 忽略；详情弹窗自持）。
           auto 模式下为只读过场（AI 已自动采纳，banner 仅展示推荐 + 查看理由）。 */}
-      {hasPreJudge && preJudge && (
-        <div className="mb-3 flex items-center gap-2 rounded-xl border border-accent/30 bg-accent-soft/50 px-3 py-2 text-[12px]">
-          <span className="shrink-0 text-[13px]">⚡</span>
-          <span className="min-w-0 flex-1 truncate text-ink-soft">
-            <span className="font-medium text-ink">{t('racePreJudgeRecommend')}：</span>
-            {adoptStrategyLabel(t, preJudge.strategy)}
-            {preJudge.summary && <span className="text-ink-faint"> · {preJudge.summary}</span>}
-          </span>
-          <Tip content={t('racePreJudgeExpandTitle')}>
-          <button
-            onClick={() => setZoomPreJudge(true)}
-            className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-          >
-            {t('racePreJudgeExpand')}
-          </button>
-          </Tip>
-          {!isAutoMode && (
-            <>
-              <button
-                onClick={() => void acceptPreJudge()}
-                className="shrink-0 rounded-lg bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
-              >
-                {t('racePreJudgeAccept')}
-              </button>
-              <Tip content={t('racePreJudgeDismissTitle')}>
-              <button
-                onClick={() => void dismissPreJudge()}
-                className="shrink-0 rounded-lg p-0.5 text-ink-faint transition hover:text-ink"
-              >
-                <X size={12} />
-              </button>
-              </Tip>
-            </>
-          )}
-        </div>
-      )}
-
-      {zoomPreJudge && preJudge && (
-        <ArtifactZoom
-          title={t('racePreJudgeDetailTitle')}
-          text={preJudge.detail}
-          onClose={() => setZoomPreJudge(false)}
-        />
-      )}
+      {preJudge && <PreJudgeBanner preJudge={preJudge} actions={!isAutoMode} />}
 
       <div className={`mb-3 grid gap-2 ${letters.length > 2 ? 'grid-cols-3' : 'grid-cols-2'}`}>
         {strategies.map((st) => (
@@ -245,6 +207,77 @@ function AdoptStep({ race }: { race: RaceGroup }): JSX.Element {
   );
 }
 
+/** AI 初审意见横幅（结论一行 + 详情 + 可选采纳/忽略）。
+ *
+ *  为什么抽成组件（2026-09-30 用户报障「回看看不到初审意见」）：此前它内联在
+ *  `AdoptStep` 里，而 `AdoptStep` 只在「未采纳」窗口渲染 —— 一旦采纳（suggest
+ *  点采纳 / auto 自动采纳 / designate 预决策），初审意见就随 AdoptStep 一起
+ *  从评审关口（`ReviewStep`）与只读回看里整体消失，产物区也没有它的入口。
+ *  初审意见是产出物而非一次性提示，必须在「决策关口 + 评审关口 + 回看」都可达。
+ *
+ *  `actions` 缺省 true（决策关口可采纳/忽略）；评审与回看关口传 false —— 那时
+ *  采纳已发生，重放这两个动作无意义（忽略会把回看时的展示也抹掉）。
+ *
+ *  详情弹窗（ArtifactZoom）由本组件自持：调用方无需各自维护 zoom 状态，
+ *  少一处就能少一处漏接线。 */
+function PreJudgeBanner({
+  preJudge,
+  actions = false,
+}: {
+  preJudge: NonNullable<RaceGroup['preJudgeRecommendation']>;
+  actions?: boolean;
+}): JSX.Element {
+  const t = useT();
+  const acceptPreJudge = useRaceStore((s) => s.acceptPreJudge);
+  const dismissPreJudge = useRaceStore((s) => s.dismissPreJudge);
+  const [zoom, setZoom] = useState(false);
+  return (
+    <>
+      <div className="mb-3 flex shrink-0 items-center gap-2 rounded-xl border border-accent/30 bg-accent-soft/50 px-3 py-2 text-[12px]">
+        <span className="shrink-0 text-[13px]">⚡</span>
+        <span className="min-w-0 flex-1 truncate text-ink-soft">
+          <span className="font-medium text-ink">{t('racePreJudgeRecommend')}：</span>
+          {adoptStrategyLabel(t, preJudge.strategy)}
+          {preJudge.summary && <span className="text-ink-faint"> · {preJudge.summary}</span>}
+        </span>
+        <Tip content={t('racePreJudgeExpandTitle')}>
+        <button
+          onClick={() => setZoom(true)}
+          className="shrink-0 rounded-lg border border-line bg-bg-input px-2 py-0.5 text-[11px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+        >
+          {t('racePreJudgeExpand')}
+        </button>
+        </Tip>
+        {actions && (
+          <>
+            <button
+              onClick={() => void acceptPreJudge()}
+              className="shrink-0 rounded-lg bg-accent px-2.5 py-0.5 text-[11px] font-semibold text-white transition hover:opacity-90"
+            >
+              {t('racePreJudgeAccept')}
+            </button>
+            <Tip content={t('racePreJudgeDismissTitle')}>
+            <button
+              onClick={() => void dismissPreJudge()}
+              className="shrink-0 rounded-lg p-0.5 text-ink-faint transition hover:text-ink"
+            >
+              <X size={12} />
+            </button>
+            </Tip>
+          </>
+        )}
+      </div>
+      {zoom && (
+        <ArtifactZoom
+          title={t('racePreJudgeDetailTitle')}
+          text={preJudge.detail}
+          onClose={() => setZoom(false)}
+        />
+      )}
+    </>
+  );
+}
+
 /** ④c 方案评审：批注修订循环 + 定稿。 */
 function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; stopJudge?: () => void; readOnly?: boolean }): JSX.Element {
   const t = useT();
@@ -271,6 +304,10 @@ function ReviewStep({ race, stopJudge, readOnly = false }: { race: RaceGroup; st
 
   return (
     <div className="mx-auto flex min-h-0 w-full max-w-3xl flex-1 flex-col">
+      {/* AI 初审意见（只读）：评审关口与回看关口都必须可达 —— 采纳后它不再是
+          「待决策提示」而是本场产出物之一（桌面此前只有 AdoptStep 有入口，
+          一采纳就再也看不到，2026-09-30 用户报障）。 */}
+      {race.preJudgeRecommendation && <PreJudgeBanner preJudge={race.preJudgeRecommendation} />}
       {/* 最终方案卡：header 固定，方案内容区内滚（占满剩余高度）。
           重新出方案（rework）期间隐藏——新方案将 v+1 整体覆盖，旧内容
           此时已过期，留着只会误导（批注修订 revise 是增量改，保留作基准）。 */}
