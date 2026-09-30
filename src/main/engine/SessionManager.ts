@@ -371,6 +371,10 @@ export class SessionManager {
   private readonly turnIdBase = new Map<string, number>();
   /** 本进程已发出的最大会话全局回合号（重映射时同步推进，供续号取底）。 */
   private readonly maxSessionTurnId = new Map<string, number>();
+  /** 「未入账后台用量」冲账的**单调时间戳**水位（每会话）。
+   *  冲账行刻意不带 turnId（见 `flushBackgroundUsage`），其台账 merge 键退化为
+   *  `legacy:${ts}|…` —— 同毫秒两次冲账会互相覆盖，故保证 ts 严格递增。 */
+  private readonly bgFlushTs = new Map<string, number>();
   /** 完成语义延迟登记：turn.ended 时 backgroundPending=true（引擎后台任务
    *  存活或待接续）的会话未「消停」——不盖 completedAt、不发完成通知，等
    *  drain 统一实现（路径 A = 无挂起回合收尾；路径 B = background.status
@@ -2177,6 +2181,7 @@ export class SessionManager {
     try {
       await this.ensureWorkspaceDirReady(s.meta);
     } catch (err) {
+      this.flushBackgroundUsage(s.meta.id, s.adapter);
       s.adapter = undefined;
       // close()/undo/delete 可与异步探测交错（inner catch 的同款竞态契约）：
       // 回退事务中静默收尾（error 红卡会污染已回退干净的会话）；已删除的
@@ -2379,6 +2384,7 @@ export class SessionManager {
         await adapter.dispose().catch(() => undefined);
         return;
       }
+      this.flushBackgroundUsage(s.meta.id, adapter ?? s.adapter);
       s.adapter = undefined;
       this.reportRuntimeStartFailure(s.meta, Date.now() - startTs, err);
       if (adapter) await adapter.dispose().catch(() => undefined);
@@ -2485,6 +2491,11 @@ export class SessionManager {
   private suspendAdapter(s: LiveSession, reason: string): void {
     const adapter = s.adapter;
     if (!adapter) return;
+    // 挂起 = 该 adapter 即将 dispose，池随对象消失。**池非空恰出现在「看起来空闲」
+    // 的状态**（回合已收尾、账本或已归零、status=idle：前台子代理从不 bg.register，
+    // 后台卡也可能先 settle 而子代理仍在产帧）—— 故不能只靠 canSuspendAdapter 的
+    // bgAlive/bgPending 守卫来间接保护它，必须在这里显式冲账。
+    this.flushBackgroundUsage(s.meta.id, adapter);
     s.adapter = undefined;
     log.info('session', 'suspending engine adapter', {
       sessionId: s.meta.id,
@@ -3836,13 +3847,11 @@ export class SessionManager {
     // 原生档同口径：报轮数 + 工具调用数 + 内联图片数（**与文本档文案可区分**，
     // 用户一眼能看出这次走的是原生交接还是文本种子）。原生档不报 token 估算：
     // 真值是文件字节，换算成 token 只是估算，不如直接报结构件数有意义。
-    // 原生档没有文本种子：token 估算取**预检测量值**（取 0 会让 tight 公告写出
-    // 「本次交接 ≈0 tokens」这种自相矛盾的句子）。注意该值来自纯文本测量（预检
-    // 不跑图片转写、也不含 codec 内联的 base64 图片）→ 图片多的会话会**低估**真实
-    // 占用；文案用「≈」表述，且此时用户已在切后的上下文环里看到真实占用。
-    // 原生档（含协议级待注入档）都没有文本种子：token 估算取**预检测量值**。协议级
-    // 档同样必须走这一支 —— 它也没有种子，取 0 会让 tight 公告写出「本次交接 ≈0
-    // tokens」这种自相矛盾的句子。
+    // 原生档（含协议级待注入档）没有文本种子：token 估算取**预检测量值**（取 0 会得到
+    // 「本次交接 ≈0 tokens」这种自相矛盾的句子）。注意该值来自纯文本测量（预检不跑图片
+    // 转写、也不含 codec 内联的 base64 图片）→ 图片多的会话会**低估**真实占用；文案用
+    // 「≈」表述。该值只进**文本档**的分割线 detail —— 原生/协议级的 detail 报的是轮数与
+    // 结构件数、不报 token（产物真值只有字节数，换算成 token 只是估算）。
     const actualTokens = nativeish ? plan.estTokens : estimateSeedTokens(seedText.length);
     // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
     // 只报轮数会让「仅带最近 N 轮」看起来一字未少。
@@ -3911,21 +3920,16 @@ export class SessionManager {
       createdAt: Date.now(),
     };
     await this.saveMessages(id, [...history, divider]);
-    // tight：装得下但占新窗口偏高 —— 提示用户在目标引擎里压缩上下文；原会话
-    // 完整保留（干净分支模型），随时可回切。
-    if (plan.tier === 'tight' && plan.window) {
-      const pct = Math.round((plan.ratio ?? 0) * 100);
-      await this.appendSystemNote(id, {
-        kind: 'system',
-        id: randomUUID(),
-        turnId: -1,
-        text: L(
-          `⚠ 上下文已接近目标引擎窗口上限：本次交接 ≈${actualTokens} tokens / ${ENGINE_LABELS[engine]}·${plan.targetModelId} 窗口 ≈${plan.window} tokens（≈${pct}%），建议在目标引擎里压缩上下文后再继续；原会话完整保留，可随时回切。`,
-          `⚠ Context is close to the target window limit: this handover ≈${actualTokens} tokens vs ${ENGINE_LABELS[engine]}·${plan.targetModelId} window ≈${plan.window} tokens (≈${pct}%). Consider compacting in the target engine; the original conversation is kept intact and you can switch back anytime.`,
-        ),
-        createdAt: Date.now(),
-      });
-    }
+    // **不再发「上下文已接近目标引擎窗口上限 / 建议压缩」公告**（2026-10-01 用户裁定）。
+    // 该公告的唯一触发条件是 tier='tight'，而 tight 的语义恰恰是「全量装得下」= **无损**
+    // 交接 —— 用户原话：「这种原生交接，上下文只是占用较大，也没超，无损切换的，就不需要
+    // 那段上下文接近的提示了吧？」。三条理由：①无损交接没有需要用户补救的损失；
+    // ②它报的占比是对**原始窗口**的占用，而判 tier 用的是扣除引擎开销预留后的**可用窗口**
+    //（真机实测：公告显示 ≈63%，可用窗口口径已 ≈84%），同一件事在公告里读起来比实际宽松
+    // 一大截，是误导而非提示；③原生档的 token 数还只是预检的 **IR 估算**（产物真值只有
+    // 字节数），拿它去喊「接近上限」本就不实。占用情况用户随时能在目标会话的上下文环 /
+    // 占用卡里看到，不需要一次性的告警。`tier='tight'` 仍保留在契约里作为测量分级，
+    // 只是不再驱动任何用户可见提示（`SEED_TIGHT_RATIO` 的注释同步）。
     log.info('session', 'session forked to engine', {
       sessionId: id,
       parentId: src.meta.id,
@@ -4367,8 +4371,14 @@ export class SessionManager {
     if (byMessage!.size === 0) this.pendingSteerEcho.delete(sessionId);
   }
 
-  /** 确认/超时路径统一出口：补发 user.echo 并清理登记。 */
-  private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0): void {
+  /** 确认/超时路径统一出口：补发 user.echo 并清理登记。
+   *
+   *  `confirmed` 区分两条来路：引擎真确认（`steer.confirmed`）vs **60s 超时兜底**。
+   *  两者都发 `user.echo`（渲染层据此把队列项移出「引导中」，否则会永久卡住），但
+   *  超时那条**并不知道模型有没有看到** —— 旧实现让它静默冒充「已送达」。现在如实
+   *  记一条协议审计 + 告警：用户侧的观感与旧行为一致（气泡照常落地），但
+   *  「这条引导其实没被引擎确认」在兼容性诊断里查得到，不再无声无息。 */
+  private flushPendingSteerEcho(sessionId: string, messageId: string, turnId = 0, confirmed = false): void {
     const byMessage = this.pendingSteerEcho.get(sessionId);
     const entry = byMessage?.get(messageId);
     if (!entry) return;
@@ -4376,6 +4386,16 @@ export class SessionManager {
     byMessage!.delete(messageId);
     if (byMessage!.size === 0) this.pendingSteerEcho.delete(sessionId);
     if (!this.sessions.has(sessionId)) return; // 会话已关闭/删除：不再回显
+    if (!confirmed) {
+      const engine = this.sessions.get(sessionId)?.meta.engine ?? 'opencode';
+      compatAudit.record(
+        engine,
+        'steer-unconfirmed',
+        'steer',
+        `超过 ${Math.round(this.STEER_CONFIRM_TIMEOUT_MS / 1000)}s 未收到引擎确认，已按「已送达」回显（模型可能并未看到这条输入）`,
+      );
+      log.warn('session', 'steer unconfirmed — echoed by timeout fallback', { sessionId, messageId, engine });
+    }
     this.forward(sessionId, {
       type: 'user.echo',
       turnId,
@@ -5285,6 +5305,11 @@ export class SessionManager {
     s.meta.status = 'starting';
     this.persistMetas();
     this.forward(s.meta.id, { type: 'session.status', status: 'starting' });
+    // 热重启 = 旧适配器即将消失：先冲掉它携带的未入账用量（后台子代理的账），
+    // 否则换目录/工作区变更会把这批量一起丢掉。
+    // **必须把 adapter 显式传进去**：三个调用点都在调用前已 `s.adapter = undefined`，
+    // 只读 `s.adapter` 的版本会恒空转（等于没接），随后 dispose 带走整笔。
+    this.flushBackgroundUsage(s.meta.id, adapter);
     await adapter?.dispose().catch(() => undefined);
     await this.startRuntime(s);
   }
@@ -5303,6 +5328,9 @@ export class SessionManager {
     // engineSessionId/status back over the closed/reset session (undo/fork
     // during the startup window used to silently fail + orphan the engine).
     const adapter = s.adapter;
+    // 关闭前**最后一道冲账**：此后该适配器再不会产出任何回合，携带池里的量
+    // （后台子代理在父回合收尾后产出的账）若不带出去就永久消失。
+    this.flushBackgroundUsage(sessionId);
     s.adapter = undefined;
     await adapter?.dispose().catch(() => undefined);
     // 工具服务层按会话回收：browser 关该会话标签页并清授权记忆，computer 释放
@@ -5390,6 +5418,7 @@ export class SessionManager {
     this.turnOutputDuration.delete(sessionId);
     this.turnIdBase.delete(sessionId);
     this.maxSessionTurnId.delete(sessionId);
+    this.bgFlushTs.delete(sessionId);
     this.deferredCompletion.delete(sessionId);
     this.historyImageCache.delete(sessionId);
     this.textedImages.delete(sessionId);
@@ -7452,6 +7481,9 @@ export class SessionManager {
     }
     const live = [...this.sessions.values()].filter((s) => s.adapter).length;
     log.info('session', 'disposeAll: killing engine processes', { live, total: this.sessions.size });
+    // 退出前先把各适配器携带的未入账用量冲进兜底台账 —— dispose 之后携带池随
+    // 对象消失，这是**最后一道**冲账口（此后写盘 flush 才把台账落稳）。
+    for (const sessionId of this.sessions.keys()) this.flushBackgroundUsage(sessionId);
     const results = await Promise.allSettled([...this.sessions.values()].map((s) => s.adapter?.dispose()));
     const failed = results.filter((r) => r.status === 'rejected');
     if (failed.length) log.warn('session', 'disposeAll: some engines failed to dispose', { failed: failed.length });
@@ -7931,9 +7963,14 @@ export class SessionManager {
   // ------------------------------------------------ 在途兜底记账（checkpoint ledger）
 
   /** 构造兜底台账行。questions 显式 0 —— 聚合侧 `r.questions ?? 1` 会把缺省
-   *  当 1 次提问，漏写会虚增提问数（提问口径仍由消息文件统计，台账只补缺）。 */
+   *  当 1 次提问，漏写会虚增提问数（提问口径仍由消息文件统计，台账只补缺）。
+   *
+   *  `turnId` 允许 `undefined` = **不归属任何回合**的账（引擎已发生但发生在回合之外，
+   *  如 opencode v2 后台子代理）。这不是新形态：`UsageRow.turnId` 本就可选
+   *  （「旧台账可能缺省」），此时台账 merge 键退化为内容键 `legacy:`（见
+   *  `usageLedger.usageRowKey`）。**刻意不借真实回合号** —— 见 `flushBackgroundUsage`。 */
   private checkpointRow(
-    turnId: number,
+    turnId: number | undefined,
     model: string,
     calls: number,
     input: number,
@@ -7965,6 +8002,72 @@ export class SessionManager {
     };
   }
 
+  /**
+   * **冲账**：把「引擎已发生、但不属于任何在途回合」的用量落成兜底台账行。
+   *
+   * 场景（opencode v2 后台子代理，真机实测）：父回合 `session.execution.succeeded`
+   * 之后子代理才产出 `session.step.ended`，回合账已被 `finish()` 取空 —— 旧实现
+   * 当场丢弃（只有一行 `log.warn`），十万级 token 直接蒸发。适配器现改为**携带**
+   * （`EngineAdapter.takeBackgroundUsage`），由本方法在三个时点冲账：
+   *   ① `background.status` 归零（子代理终态，主路径）；
+   *   ② `turn.ended`（兜住「账本未归零但引擎已不再产出」的残量）；
+   *   ③ 会话 `close()` 前（此后永无回合，最后一道闸）。
+   * 故**不依赖用户再发下一轮**，也不会挪用下一回合的行。
+   *
+   * **为什么刻意不带 `turnId`**：那是**全局回合号**空间，真实回合的号由
+   * `withSessionTurnId`（`turnIdBase + 适配器局部号`）分配，同一适配器代内会继续
+   * 往后取号。若在这里借号（如 `max+1`），下一个真实回合就可能撞上同一个号，而
+   * 台账 merge 键恰是 `turn:${turnId}`（`usageLedger.usageRowKey`）→ 后写覆盖先写，
+   * 两笔账静默并成一笔（正是要避免的丢账）。无 turnId 是台账既有合法形态，
+   * 退化为内容键，而下面保证 `ts` 单调唯一 → 既能入统、又永不与真实回合互踩。
+   *
+   * 记账身份与守卫：聚合侧按 `usageRowFpVariants`（含 `ts`）做跨来源去重，唯一 `ts`
+   * 即唯一身份；幻影行守卫 `isPhantomCheckpointRow` 判据 2（需同 turnId 权威行）
+   * 与判据 3（需「更早且五元组全等」）都不会命中本行；即便理论命中，方向也是少计。
+   */
+  private flushBackgroundUsage(sessionId: string, adapterOverride?: EngineAdapter): void {
+    const s = this.sessions.get(sessionId);
+    // **必须支持显式传入 adapter**：热重启/挂起/引擎退出这几条路都在调用前就把
+    // `s.adapter` 摘掉了（随后 dispose）—— 只读 `s.adapter` 会让冲账**静默空转**，
+    // 紧接着 dispose 把携带池一起带走（= 真丢账，且这次连审计都不会有）。
+    const adapter = adapterOverride ?? s?.adapter;
+    const u = adapter?.takeBackgroundUsage?.();
+    if (!s || !u) return;
+    const input = u.inputTokens ?? 0;
+    const output = u.outputTokens ?? 0;
+    const cached = u.cachedInputTokens ?? 0;
+    if (!input && !output && !cached) return;
+    // 严格单调：同毫秒两次冲账在 `legacy:` 内容键上会互相覆盖。
+    const ts = Math.max(Date.now(), (this.bgFlushTs.get(sessionId) ?? 0) + 1);
+    this.bgFlushTs.set(sessionId, ts);
+    // 模型取**子代理自报**（分账段的第一段）；无自报则回落会话模型 —— 只是费率兜底，
+    // 不改变量。`contextUsed` 留空：那是**本会话**窗口口径，子代理跑在自己的会话里，
+    // 拿它的上下文冒充会污染分档计费。
+    const model = u.byModel?.[0]?.model ?? s.meta.modelId ?? '';
+    const row = this.checkpointRow(
+      undefined,
+      model,
+      u.apiCalls || 1,
+      input,
+      output,
+      cached,
+      undefined,
+      ts,
+      s.meta.engine,
+      u.byModel,
+    );
+    void this.usageCheckpointLedger.append(sessionId, s.meta.engine, [row], { merge: true });
+    log.info('session', 'background usage flushed to checkpoint ledger', {
+      sessionId,
+      engine: s.meta.engine,
+      model,
+      input,
+      output,
+      cached,
+      calls: u.apiCalls ?? 0,
+    });
+  }
+
   /** 引擎事件中枢的兜底记账钩子（onEngineEvent 在 withSessionTurnId 之后调用 ——
    *  event.turnId 已是会话全局号，与渲染层 turn_end 行同空间，去重键天然对齐）。
    *
@@ -7978,6 +8081,9 @@ export class SessionManager {
     if (event.type !== 'turn.started' && event.type !== 'turn.ended') return;
     const s = this.sessions.get(sessionId);
     if (!s) return;
+    // 回合收尾是**第二道冲账口**（主路径在 background.status 归零、最后一道在
+    // close()）：兜住「后台账本未归零但引擎已不再产出」的残量，确保不因时序漏账。
+    if (event.type === 'turn.ended') this.flushBackgroundUsage(sessionId);
     if (event.type === 'turn.started') {
       // turnId<=0 是「无回合」哨兵（system / steer·cron 的 user.echo），不登记。
       if (event.turnId > 0) {
@@ -8018,6 +8124,13 @@ export class SessionManager {
   /** 周期检查点（纯闪退兜底）：在途回合快照值有变化才 merge 写盘；同回合键
    *  覆盖为最新累计值（非增量，永不叠加），强杀最多丢最后一个间隔。 */
   private sweepUsageCheckpoints(): void {
+    // 携带池也吃这道闪退兜底：它**不属于任何在途回合**（恰在回合收尾之后产生），
+    // 故不能挂在下面的 `inFlightTurn` 上 —— 独立扫一遍有 adapter 的会话。
+    // 池空时是一次纯函数调用（takeBackgroundUsage 返回 undefined），零成本；
+    // 池非空则落成一行（每轮至多一行，且各轮是**互不重叠的增量**，不会双计）。
+    for (const [sessionId, s] of this.sessions) {
+      if (s.adapter) this.flushBackgroundUsage(sessionId);
+    }
     if (this.inFlightTurn.size === 0) return;
     for (const [sessionId, inflight] of this.inFlightTurn) {
       const snap = this.sessions.get(sessionId)?.adapter?.snapshotInFlightUsage?.();
@@ -8059,6 +8172,10 @@ export class SessionManager {
         // via the persisted engineSessionId. Previously the dead adapter
         // lingered and every prompt failed with 'rpc closed' until app restart.
         if (event.detail === 'engine-exited') {
+          // 引擎进程已死，但**它已经发生**的账还在适配器的携带池里（后台子代理在
+          // 父回合收尾后产出的用量）—— 丢掉这个对象前先冲账，否则「引擎崩了」
+          // 会连带把这笔真实消耗一起抹掉。
+          this.flushBackgroundUsage(s.meta.id, s.adapter);
           s.adapter = undefined;
         }
         // 仅真正开跑才刷 updatedAt — 预热/唤醒的状态过渡不该改变
@@ -8272,6 +8389,10 @@ export class SessionManager {
         // 主进程镜像后台任务账本 —— idle 挂起判定必须避开仍在跑/待接续的会话。
         s.bgAlive = event.alive;
         s.bgPending = event.pending;
+        // **冲账主路径**：账本归零 = 引擎侧后台工作已收口（子代理终态/注入丢失兜底），
+        // 此刻把适配器携带的未入账用量落成台账行。刻意排在 deferredCompletion 之前：
+        // 冲账与「完成语义是否收敛」无关，任何归零（含 reset 自愈）都该冲。
+        if (event.alive === 0 && event.pending === 0) this.flushBackgroundUsage(sessionId);
         // drain 路径 B（无回合 drain）：alive/pending 双归零且当前无活跃回合
         // （turnOpen 由 trackTurnText 按 turn.started/ended 维护，可复用）时，
         // 把挂起期间延迟的完成语义统一实现 —— 补盖章 + 复用任务完成通知报喜。
@@ -8339,7 +8460,8 @@ export class SessionManager {
       } else if (event.type === 'steer.confirmed') {
         // 引擎确认已真正消费该 steer：此刻补发 user.echo（turnId 已映射为
         // 会话全局号），确认事件本身不转发渲染层。
-        this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId);
+        // `confirmed = true`：这是真确认，不走超时兜底的审计。
+        this.flushPendingSteerEcho(sessionId, event.messageId, event.turnId, true);
         return;
       } else if (event.type === 'tool.upsert') {
         // 回合内出现可能写文件的工具 → 才允许回合末把无 fileChange 事件的

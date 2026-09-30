@@ -44,6 +44,7 @@ import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
 import { disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
 import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
+import { clearWatcher, initFileWatcher, setWatchedFiles } from './fs/fileWatcher';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
 import { listSlashItems } from './slash/slashService';
@@ -554,6 +555,28 @@ export function registerIpc(
   // 存在性探针：ENOENT → false；权限/网络盘等其它错误原样抛出（渲染层按
   // 「无法确认」处理，不据此关闭预览）。
   handle(IPC.fsExists, (_e, path: string) => pathExists(path));
+  // 已打开文件的外部变更监视：渲染层声明「当前关心哪些文件」（覆盖式），
+  // 主进程按父目录共享 watcher、stat 指纹确认、去抖后推 fs:file-changed。
+  // 监视器本身不读文件内容，只发「这个路径变了」的通知。
+  initFileWatcher((paths) => {
+    for (const w of BrowserWindow.getAllWindows()) {
+      if (w.isDestroyed() || w.webContents.isLoading()) continue;
+      w.webContents.send(IPC.fsFileChanged, paths);
+    }
+  });
+  // 窗口销毁即摘订阅：否则关掉的面板会永久占着目录 watcher（句柄泄漏）。
+  const watchOwnersHooked = new Set<number>();
+  handle(IPC.fsWatch, (e, paths: string[]) => {
+    const id = e.sender.id;
+    if (!watchOwnersHooked.has(id)) {
+      watchOwnersHooked.add(id);
+      e.sender.once('destroyed', () => {
+        watchOwnersHooked.delete(id);
+        clearWatcher(id);
+      });
+    }
+    setWatchedFiles(id, paths);
+  });
   handle(IPC.fsResolve, (_e, root: string, rawPath: string) => resolveWorkspaceFile(root, rawPath));
   handle(IPC.fsRename, (_e, root: string, oldPath: string, newName: string) => renameEntry(root, oldPath, newName));
   handle(IPC.fsMove, (_e, root: string, oldPath: string, destDir: string) => moveEntry(root, oldPath, destDir));

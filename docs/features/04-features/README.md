@@ -1,4 +1,4 @@
-本章 274 个功能模块（编号至 4.290）已按模块拆分为独立文件：
+本章 275 个功能模块（编号至 4.292）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -281,3 +281,5 @@
 | 4.288 文本截断与行高下伸部（Descender）安全守卫 + 总控台赛马行状态槽位定宽对齐（truncate 与 leading-none 混用削平 g/j/p/q/y 根治 · scripts/ui-guard 新增 U4 静态门禁 · RaceStrip 右侧状态操作槽位定宽 w-[88px] 消除进度条阶梯错位 · 契约 270） | [04-288-descender-clipping-guard-and-race-strip-alignment.md](04-288-descender-clipping-guard-and-race-strip-alignment.md) |
 | 4.289 移动端吸顶提问胶囊定位事务与后台历史续载并发拉扯根治 + 胶囊去闪烁（首屏即点冻结自动续载 · 在途前插提交期弃置 · 不可避免前插同帧零位移补偿 · 真实漂移门控 · jumping 状态防抖 · 契约 279） | [04-289-mobile-scroll-question-pin-jump-concurrency.md](04-289-mobile-scroll-question-pin-jump-concurrency.md) |
 | 4.290 上下文超窗提示「状态化」重构（双端输入框上方行条取代对话流系统公告 · 派生状态 used>size 实时显隐 · 历史残留加载期收敛剥离 · 换大模型与立即压缩两条出路 · 签名分桶关闭记忆与状态解除即清 · 契约 272） | [04-290-context-overflow-stateful-rail-and-legacy-note-strip.md](04-290-context-overflow-stateful-rail-and-legacy-note-strip.md) |
+| 4.291 dsh 引擎子代理任务卡接入（父流三条事实缝合 callId↔childId · 任务书/结果/后台标/跟踪标四项如实映射 · 过程流与用量如实缺席 · 派发回执不得留作结论 · 契约 282） | [04-291-dsh-subagent-task-cards.md](04-291-dsh-subagent-task-cards.md) |
+| 4.292 主进程权威消息库与增量日志落盘重构（根除渲染层卡顿致落盘停摆与消息截断 · 纯函数折叠与 ops 视图驱动 · 内存直出加速手机端读取 · 契约 276/278） | [04-292-main-process-authoritative-messagestore-and-incremental-journal.md](04-292-main-process-authoritative-messagestore-and-incremental-journal.md) |

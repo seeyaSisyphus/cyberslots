@@ -3211,7 +3211,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
    *
    *  预检必须在**任何副作用之前**：tier==='over' 时用户取消，原会话分毫未动
    *  （不 fork、不建 worktree、不写盘）。tier 语义：
-   *   - 'ok' / 'tight'：全量装得下 → 直接全量切（tight 由主进程发「建议压缩」
+   *   - 'ok' / 'tight'：全量装得下 → 直接全量切（tight 曾由主进程发「建议压缩」
+   *     公告，该公告已于 2026-10-01 按用户裁定删除：无损交接不提示）
    *     公告，桌面不复述，避免双份噪音）；
    *   - 'unknown'：目标窗口解析不到（契约要求不猜值）→ 按 ok 处理；
    *   - 'over'：全量装不下 → 置 engineSwitchOver 交对话框渲染。
@@ -4043,6 +4044,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       return 'sent';
     }
     let ok = false;
+    // **乐观置位 `steering`（必须早于 IPC）**：出队逻辑 `dispatchNextQueued` 唯一的
+    // 跳过判据就是 `!q.steering`（本文件 `queue.findIndex((q) => !q.steering)`）。
+    // 而这次 steer 在途可能很久（主进程侧文档提取 + 视觉转写 + 影子快照，最长约 90s），
+    // 期间 `turn.ended` 一旦到达就会把**同一段文本**当普通排队消息再发一次 ——
+    // 模型收到两遍、两条 user 气泡，且确认回执因该项已摘队而匹配不到（静默）。
+    // 故：进 steer 前先置位，失败/降级时再撤回（下方）。
+    set((s) => ({
+      queues: {
+        ...s.queues,
+        [sessionId]: (s.queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering: true } : q)),
+      },
+    }));
+    scheduleOutboxPersist(get);
     try {
       // 直接用队列项 id 作为引擎侧 client_user_message_id：确认回显
       // （user.echo.messageId）到达时按同一 id 从队列移除该项；同时与
@@ -4061,15 +4075,19 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rlog.error('chat', 'sessionSteer ipc failed (queued)', { sessionId }, err);
     }
     if (ok) {
-      set((s) => ({
-        queues: {
-          ...s.queues,
-          [sessionId]: (s.queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering: true } : q)),
-        },
-      }));
-      scheduleOutboxPersist(get);
+      // 已在调用前置位，这里只需推送镜像/落盘（手机端镜像行同刻进「引导中」）。
+      scheduleQueueSync(get);
       return 'steering';
     }
+    // 未注入成功 → **撤回乐观置位**，否则该项会被出队逻辑永久跳过（既没插进去、
+    // 也不会被自动派发），比原来的「事后置位」更糟。
+    set((s) => ({
+      queues: {
+        ...s.queues,
+        [sessionId]: (s.queues[sessionId] ?? []).map((q) => (q.id === id ? { ...q, steering: false } : q)),
+      },
+    }));
+    scheduleOutboxPersist(get);
     // 无原生 steer 或当前回合不可注入（review/compact）: fall back to queue
     // head; when already there, report 'head' so the UI can explain.
     const after = get().queues[sessionId] ?? [];

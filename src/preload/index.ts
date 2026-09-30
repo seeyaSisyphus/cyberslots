@@ -211,6 +211,12 @@ const api: CyberSlotsApi = {
   fsImport: (root, srcPaths) => ipcRenderer.invoke(IPC.fsImport, root, srcPaths),
   fsIsDir: (path) => ipcRenderer.invoke(IPC.fsIsDir, path),
   fsExists: (path) => ipcRenderer.invoke(IPC.fsExists, path),
+  fsWatch: (paths) => ipcRenderer.invoke(IPC.fsWatch, paths),
+  onFsFileChanged: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, paths: string[]): void => listener(paths);
+    ipcRenderer.on(IPC.fsFileChanged, wrapped);
+    return () => ipcRenderer.removeListener(IPC.fsFileChanged, wrapped);
+  },
   fsResolve: (root, rawPath) => ipcRenderer.invoke(IPC.fsResolve, root, rawPath),
   fsRename: (root, oldPath, newName) => ipcRenderer.invoke(IPC.fsRename, root, oldPath, newName),
   fsMove: (root, oldPath, destDir) => ipcRenderer.invoke(IPC.fsMove, root, oldPath, destDir),

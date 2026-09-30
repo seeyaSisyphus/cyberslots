@@ -366,7 +366,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   'registry.mcpEngineId': {
     kimi: R,
     codex: R,
-    opencode: W('opencode 无 MCP 注入面（共享 server 无 per-session 注入通道），McpEngineId 刻意不含它'),
+    opencode: W('opencode 无 MCP 注入面（v2 的共享 server 仍无 per-session 注入通道；MCP 经 /api/mcp 端点由引擎自管），McpEngineId 刻意不含它'),
     omp: R,
     antigravity: W('agy 无 MCP 注入面（headless 每回合一进程、无会话级注入通道）'),
     claude: R,
@@ -398,7 +398,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     omp: W('同 codex：omp 内置角色经 task.agentModelOverrides 逐角色覆盖，inherit 语义已由 registry.builtinRoleInherit 登记'),
     antigravity: W('agy CLI 不暴露 agent 定义面（同 subagentCapabilities 的豁免），无内置代理台账可登记'),
     claude: R,
-    dsh: W('dsh 协议无子代理事件与角色概念（同 subagentCapabilities 豁免），无内置代理可登记'),
+    dsh: W('dsh 无编译期内置代理名（spawn provider 是宿主插件，不向本端暴露具名代理），无内置代理可登记'),
   },
   'registry.defaultEngineOrder': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
   'registry.settingsEngineIds': { kimi: R, codex: R, opencode: R, omp: R, antigravity: R, claude: R, dsh: R },
@@ -409,7 +409,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     omp: R,
     antigravity: W('agy CLI 不暴露 agent 定义面，只有单层派发回执；注册会造出永不下发/永不出卡的假入口'),
     claude: R,
-    dsh: W('dsh 协议无子代理事件、连子代理卡都没有（mapToolKind 返回值域无 task）'),
+    dsh: W('dsh 的子代理是宿主级 spawn（无逐角色模型定义面）：其 `subagent` 工具只有 description/prompt 入参，`subagent/descriptor` 的 agentModel 在**子会话**里，本端不在父会话侧改写'),
   },
   'registry.builtinSubagentRoles': {
     kimi: W('kimi 无出厂角色表：其子代理走「统一模型」unified 档（引擎级 secondary_model），无逐角色语义'),
@@ -418,7 +418,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     omp: R,
     antigravity: W('同 subagentCapabilities：无角色定义面'),
     claude: W('claude 的内置角色由 CLI 自身提供，本端走 restoreClaudeSubagentPresets 恢复模板而不在此表'),
-    dsh: W('同 subagentCapabilities：无子代理'),
+    dsh: W('同 subagentCapabilities：无逐角色定义面（子代理角色由宿主的 spawn provider 决定，本端不可配置）'),
   },
   'registry.builtinRoleInherit': {
     kimi: W('无出厂角色表，故无别名语义需要声明（同 builtinSubagentRoles）'),
@@ -427,7 +427,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     omp: R,
     antigravity: W('agy 无 agent 角色定义面（CLI 不暴露），故无 inherit 别名语义可声明'),
     claude: W('claude 的角色来自 CLI 内置 AgentDefinition，inherit 语义由 CLI 决定，本端不声明别名（内置代理的硬编码策略另见 registry.engineBuiltinAgents）'),
-    dsh: W('dsh 协议无子代理与角色概念，不存在 inherit 语义'),
+    dsh: W('dsh 的子代理无角色定义层：`subagent` 工具只有 description/prompt，descriptor 里的 agentModel 在子会话侧，不存在 inherit 别名语义'),
   },
   'registry.cwdBound': {
     kimi: W('kimi 的 engineSessionId 全局唯一，resume 与 cwd 无关（会话存储不按目录分项目）'),
@@ -450,7 +450,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   'registry.nativeSlash': {
     kimi: R,
     codex: W('codex 的原生命中走 command()/promptSkill() 专用端点（turn/start 的 skill 输入项），不属「斜杠原文透传」这条通道'),
-    opencode: W('opencode 走原生 POST /session/{id}/command 端点，同样不属「斜杠原文透传」通道'),
+    opencode: W('opencode 走原生 POST /api/session/{id}/command 端点（v2 路径），同样不属「斜杠原文透传」通道'),
     omp: R,
     antigravity: L('核实 agy 是否应入名单：它的 /goal 确实靠 CLI 自展开（≥1.1.9），但 stream-json 输入下斜杠命令被官方明示不可用 —— 两者矛盾，需实测定论'),
     claude: R,
@@ -459,7 +459,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
   'registry.mcpEngineIds': {
     kimi: R,
     codex: R,
-    opencode: W('opencode 共享 server 无 per-session 注入面，扩展注册表条目不会投影到它'),
+    opencode: W('opencode 共享 server 无 per-session 注入面（v2 同理），扩展注册表条目不会投影到它'),
     omp: R,
     antigravity: W('agy 无 MCP 注入面（headless 每回合一进程，无会话级注入通道）'),
     claude: R,
@@ -542,7 +542,7 @@ export const ENGINE_PARITY: Record<FaceId, Record<EngineId, Cell>> = {
     omp: R,
     antigravity: W('无子代理能力（见 subagentCapabilities），设置页不渲染该区，不存在落到别家的问题'),
     claude: R,
-    dsh: W('同 antigravity：无子代理能力，设置页不渲染该区'),
+    dsh: W('同 antigravity：无逐角色子代理模型能力，设置页不渲染该区'),
   },
   'fallback.settingsViewSysPrompt': {
     // 窗口收到 8 行 = 只罩住 `sysPromptHintKey` 的函数体（claude/omp/agy 走**尾支**，体里不具名）。

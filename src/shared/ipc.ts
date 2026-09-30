@@ -233,6 +233,10 @@ export const IPC = {
   /** 文件是否仍存在于磁盘（预览/编辑态失效探针）。与 fsIsDir 语义不同：
    *  本通道对「是文件」「是目录」都回 true，只对「确定不存在」回 false。 */
   fsExists: 'fs:exists',
+  /** 声明本窗口当前需要监视的文件集（覆盖式；空数组 = 全部摘除）。 */
+  fsWatch: 'fs:watch',
+  /** 被监视文件的外部变更推送（目录级 watcher + 去抖 + stat 指纹确认）。 */
+  fsFileChanged: 'fs:file-changed',
   openIn: 'sys:open-in',
   openersDetect: 'sys:openers-detect',
   attachmentSaveTemp: 'attachment:save-temp',
@@ -1463,6 +1467,14 @@ export interface CyberSlotsApi {
    *  据此失效）。与 fsIsDir 不同：目录/文件都回 true；权限/网络盘错误照常 reject，
    *  调用方须把「reject」当「无法确认」而非「已删除」。 */
   fsExists(path: string): Promise<boolean>;
+  /** 声明本窗口当前需要监视的文件集（覆盖式，传空数组即全部摘除）。
+   *
+   *  已打开文件被**外部**改盘（后台引擎、终端、外部编辑器）时经 `onFsFileChanged`
+   *  推送，预览据此重读正文并重取 git 基准 —— 不再需要关掉文件重开。
+   *  主进程按父目录共享 watcher、按 stat 指纹二次确认、尾沿去抖后推送。 */
+  fsWatch(paths: string[]): Promise<void>;
+  /** 被监视文件的外部变更推送（去抖后批量），返回取消订阅函数。 */
+  onFsFileChanged(listener: (paths: string[]) => void): () => void;
   /** AI 提及的路径 → 工作区内真实存在的文件绝对路径（cwd 直拼失败时全树模糊定位）；找不到返回 null。 */
   fsResolve(root: string, rawPath: string): Promise<string | null>;
   /** Rename/move a file or directory within the workspace boundary. */
