@@ -54,6 +54,7 @@ import { log } from '../../log/logger';
 import { readInlineImage } from '../attachments';
 import { compatAudit } from '../compatAudit';
 import { DEFAULT_TURN_WATCHDOG_MIN, TurnWatchdog } from '../turnWatchdog';
+import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { DshCatalogService } from './DshCatalog';
 import type { DshServerHost } from './DshServerHost';
 import {
@@ -62,6 +63,7 @@ import {
   commandsExecuteArgs,
   dshRpc,
   isObj,
+  jobSettlementStatus,
   numOr,
   parseCommandExecution,
   parseSessionCreated,
@@ -73,6 +75,7 @@ import {
   sessionForkArgs,
   sessionPromptArgs,
   sessionSelectModelArgs,
+  subagentSettlementStatus,
   type DshModelSelection,
   type DshNormalizedEvent,
   type DshQuestion,
@@ -122,6 +125,33 @@ interface DshQuestionFlow {
   answers: Array<{ id: string; selected: string[]; custom?: string }>;
   uiId: string;
 }
+
+/** 一次子代理派发的台账（父流上 tool/call ↔ subagent/catalog ↔ 结算通知的缝合点）。 */
+interface DshSubagentView {
+  /** 父会话里的派发工具卡 id（`tool/call` 的 callId）—— 一切 upsert 都打到这张卡。 */
+  callId: string;
+  /** 派发描述（tool/call 的 `description` 入参）—— 卡标题、与 catalog 的关联键，
+   *  后台**作业**结算通知再按它回找卡片（`summary.includes(label)`）。 */
+  label: string;
+  /** 派发时的回合（开卡时定格：子代理卡跨回合存活，收卡要回到原回合）。 */
+  turnId: number;
+  /** 已收终态（幂等闸：迟到帧不得把终态翻回去）。 */
+  settled: boolean;
+}
+
+/** 已开卡、等待 `subagent/catalog` 认领的派发。 */
+interface DshPendingSubagent {
+  callId: string;
+  label: string;
+  turnId: number;
+}
+
+/** `subagent` 工具的**结果文本**形态（宿主 `tool-subagent` 的 render 逐字产出）：
+ *  continuable 模式 = `started subagent <childId>`；one-shot 后台 = `started background subagent job <jobId>`。
+ *  jobId 是**后台任务账本 id、不是会话 id**（one-shot 子代理没有子会话）—— 两者必须分开。 */
+const SUBAGENT_CREATED_RE = /^started subagent (\S+)$/;
+/** 前台（`run_in_background: false`）派发：结果就是子代理的正文，没有独立卡片语义。 */
+const SUBAGENT_FOREGROUND_RE = /^started foreground subagent /;
 
 export class DshAdapter implements EngineAdapter {
   /** steer 可确认：user/message 事件的 source.rpcId 回显 prompt 的 requestId。 */
@@ -183,6 +213,20 @@ export class DshAdapter implements EngineAdapter {
    *  状态（对比：只发部分字段会让整份替换式消费端把 status 抹掉）。
    *  goal 清除/完成时按事件置 null。 */
   private goalSnapshot: GoalInfo | null = null;
+  /** 子代理台账（父流上的子代理状态机）。DSH 的父流**不带 callId ↔ childId 关联**：
+   *  `subagent/catalog` 只有 `{childId, mode, label}`，而发起它的 `tool/call` 只有
+   *  `{callId, name:'subagent', arguments:{description,prompt}}` —— 两者靠
+   *  「label === description」或结果文本 `started subagent <id>` 挂钩。
+   *
+   *  为什么要挂：渲染层把「子代理卡」判为 `toolKind==='task'` 的**工具卡**，
+   *  而卡片的一切过程/终态都要落回那张同 id 的卡上。台账把两侧连起来。
+   *
+   *  `pending` 是「已见到 tool/call 但还没见到 catalog」的窗口态：catalog 在
+   *  实测里紧跟 tool/call 到达（seq 217→219→220），但**可能同回合多路并发**，
+   *  故按 label 精确匹配、匹配不上时按「首个无主 pending」兜底（顺序即派发顺序）。 */
+  private readonly subagents = new Map<string, DshSubagentView>();
+  /** 已开卡但尚未挂上 childId 的派发（按到达顺序，供 label 匹配与兜底）。 */
+  private readonly pendingSubagents: DshPendingSubagent[] = [];
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -453,6 +497,13 @@ export class DshAdapter implements EngineAdapter {
     await this.assertPermissionPreset();
   }
 
+  /** 落定 goal 快照并广播（`goal/change` 事件与 follow 快照的 goal 投影共用一条路径，
+   *  两条来源的语义完全一致：全量快照、null = 无活跃 goal）。 */
+  private applyGoalSnapshot(goal: GoalInfo | null): void {
+    this.goalSnapshot = goal;
+    this.emit({ type: 'goal.update', goal });
+  }
+
   private onEvent(evt: DshNormalizedEvent): void {
     if (this.disposed) return;
     this.turnWatchdog.feed();
@@ -469,18 +520,32 @@ export class DshAdapter implements EngineAdapter {
         if (this.lastSeq >= 0) {
           for (const e of evt.events) this.onEvent(e);
         } else {
-          // **首订例外：goal 快照必须回放**。goal/change 只在 mutation 时提交，且
+          // **首订例外：goal 状态必须恢复**。goal/change 只在 mutation 时提交，且
           // 它的下游不只是显示 —— SessionManager 用 goalStatus 判「cancel 时要不要
-          // 连带暂停 goal」。应用重启/闲置重唤醒后新建的适配器 lastSeq=-1，若跳过
-          // 回放则：GoalBar 不出现、轮次永远停更、按「停止」不再暂停 armed 的 goal
-          // （引擎会继续自动续跑烧 API）、complete 也不公告。
-          // 只回放 goal 相关事件（幂等全量快照 + 轮次信号，无消息重复渲染之虞）：
-          //   · goal/change      → 相位/目标/上限（最后一条即最新 mutation）
-          //   · user/message 携 goalRound → 当前已起的续跑轮（**不**回放则重启后
-          //     轮次停在最后一次 mutation 的值，要等下一轮才自愈）
-          // 按原顺序回放即得正确终态；窗口内没有 goal 事件则退化为现状（不更坏）。
-          for (const e of evt.events) {
-            if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
+          // 连带暂停 goal」。应用重启/闲置重唤醒后新建的适配器 lastSeq=-1，若不恢复则：
+          // GoalBar 不出现、轮次永远停更、按「停止」不再暂停 armed 的 goal（引擎会
+          // 继续自动续跑烧 API）、complete 也不公告。
+          //
+          // **优先用 goal 投影（权威、不受窗口裁剪）**：records 是尾部窗口，而 goal 的
+          // create 是会话早期事件 —— 长跑 goal（实测数小时）重启后 create 早已滚出窗口，
+          // 只回放 records 会恢复不出 goal。投影由服务端按自身状态维护（含落盘
+          // storages/session_projcache），实测 follow 快照里恒携。投影为 null = 引擎侧
+          // 确无活跃 goal（与「缺键」不同：缺键才回退到 records 回放）。
+          // 回放还需补**实时轮次**：投影的 roundsStarted 是最后 mutation 时刻的值，
+          // 续跑轮推进只在 user/message 里（不补则重启后轮次停在 mutation 值）。
+          const proj = evt.goalProjection;
+          if (proj !== undefined) {
+            this.applyGoalSnapshot(proj);
+            for (const e of evt.events) {
+              if (e.kind === 'userMessage' && e.goalRound !== undefined) this.onEvent(e);
+            }
+          } else {
+            // 无投影（服务端未给该键）：退回 records 回放（含幂等全量快照 + 轮次信号，
+            // 无消息重复渲染之虞）。按原顺序回放即得正确终态；窗口内没有 goal 事件则
+            // 退化为现状（不更坏）。
+            for (const e of evt.events) {
+              if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
+            }
           }
         }
         if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
@@ -566,6 +631,12 @@ export class DshAdapter implements EngineAdapter {
           this.pendingSteer = undefined;
           this.emit({ type: 'steer.confirmed', turnId: pending.turnId, messageId: pending.messageId });
         }
+        // 宿主后台任务结算通知（`tool-jobs`）：子代理以 one-shot 后台**作业**形态派发时
+        // （`started background subagent job <jobId>`），这是它**唯一**的终态信号 ——
+        // 收不到就等于那张卡永远转圈。按 summary 里的 `[status: …]` 收卡。
+        if (evt.sourceKind === 'tool-jobs' && evt.sourceSummary) {
+          this.settleJobNotice(evt.sourceSummary);
+        }
         // 续跑轮次推进（source.kind='goal'）：goal/change **不**随轮次提交，
         // 这是唯一的实时轮次信号。整份快照 + 新轮次发出，不触碰 status
         // （相位仍以 goal/change 为准，避免两路信号互相覆盖）。
@@ -575,11 +646,26 @@ export class DshAdapter implements EngineAdapter {
         }
         return;
       }
+      case 'subagentCatalog': {
+        // 子代理创建事实 → 认领先前开出的任务卡（补 childId / 模式）。
+        this.attachSubagentCatalog(evt.childId, evt.label, evt.mode);
+        return;
+      }
+      case 'subagentSettled': {
+        // 子代理终态（父流上唯一可靠的终态信号）→ 收卡 + 落结果正文。
+        this.settleSubagent(evt.childId, evt.summary, evt.text);
+        return;
+      }
       case 'toolCall': {
         if (!this.turnDone || this.cancelRequested) return;
         // 0.1.2 起无宿主 presenter view：卡片按原始事件派生（标题 = 工具名，
         // 正文 = 完整参数 JSON；与官方 UI 的客户端侧派生同策略）。
         const args = evt.argumentsText ?? '';
+        // 子代理派发走**任务卡**（不是普通工具行）：见 openSubagentCard 的契约注释。
+        if (isSubagentToolName(evt.name)) {
+          this.openSubagentCard(evt.callId || `call-${this.turnId}-${evt.name}`, evt.name, args);
+          return;
+        }
         // 标题：引擎把工具名当标题，两种形态都要展示清洗 ——
         //  ① 工具名就是整条命令行（Windows 上带 shell 包装）→ 剥包装；
         //  ② 工具名只是解释器名（实测某会话 475/475 张 execute 卡标题都是 `pwsh`）→
@@ -613,6 +699,10 @@ export class DshAdapter implements EngineAdapter {
       case 'toolResult': {
         if (!this.turnDone || this.cancelRequested) return;
         const meta = isObj(evt.meta) ? evt.meta : undefined;
+        // 子代理派发的结果 = `started subagent <childId>` 回执：它**不是执行结果**，
+        // 必须原样留作「派发回执」（`receipt: true`），卡仍保持 in_progress 等结算通知。
+        // 前台派发（`started foreground subagent…`）结果就是子代理正文，走普通卡。
+        if (this.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
         const settled = buildToolCard({
           turnId: this.turnId,
           toolCallId: evt.callId || `result-${this.turnId}`,
@@ -660,8 +750,7 @@ export class DshAdapter implements EngineAdapter {
         // dsh goal 状态回流（全量快照）→ CyberSlots 的 goal.update。
         // goal=null（clear tombstone）同义于「无 goal」，直接透传 null。
         // 快照留存为适配器权威：续跑轮的 user/message 只带轮次，需在此快照上推进。
-        this.goalSnapshot = evt.goal;
-        this.emit({ type: 'goal.update', goal: evt.goal });
+        this.applyGoalSnapshot(evt.goal);
         return;
       }
       case 'waterfallCancelled': {
@@ -751,6 +840,190 @@ export class DshAdapter implements EngineAdapter {
         compatAudit.record('dsh', 'unknown-event', 'turn/end:unknown-reason', evt);
         return this.turnHadError ? 'error' : 'end_turn';
     }
+  }
+
+  // ---------------------------------------------------------- subagent cards
+
+  /**
+   * 开一张**子代理任务卡**（`toolKind: 'task'`）。
+   *
+   * 为什么必须显式映射：渲染层的「子代理卡」判据是
+   * `toolName==='task' || toolKind==='task' || content.progress`（桌面 `MessageItem.ShellCard`
+   * 分派 / 手机 `TurnParts.ToolStandalone` / 远端投影 `toRemoteTaskView` 三处同口径）——
+   * DSH 的工具名是 `subagent`（配置驱动），不映射就只落到普通工具行。
+   *
+   * 字段诚实性（父流上**确实**拿得到的只有这些）：
+   *   · `taskPrompt`  ← `tool/call` 的 `prompt` 入参（经 `captureTaskPrompt` 全量捕获）；
+   *   · 标题          ← `description` 入参（宿主 `subagent/catalog` 的 label 同源同值）；
+   *   · `background`  ← continuable / 后台作业**都有真终态事件**（结算通知 / 作业结算），
+   *                     故按「有终态通道」打标，终态由引擎事件收卡（不提前收敛）；
+   *   · `receipt`     ← 结果文本 `started subagent <id>` 是**派发回执**不是执行产物；
+   *   · `subagent: {}`← 无字段可映射的**如实表达**：引擎在父流上不回报该子代理的
+   *                     模型/类别/用量（见下方 capability 表），但「这是一张子代理卡、
+   *                     用量不可得」必须让卡面说出来（契约 212 的 statsMissing 文案
+   *                     只在 `content.subagent` 在场时触发，留空即等于静默）。
+   */
+  private openSubagentCard(callId: string, name: string, argsText: string): void {
+    if (!callId) return;
+    const parsed = parseJsonObject(argsText);
+    const description = strOf(parsed?.description) ?? name;
+    const captured = captureTaskPrompt(parsed?.prompt);
+    const opened = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId: callId,
+        title: description,
+        toolKind: 'task',
+        toolName: name,
+        status: 'in_progress',
+        content: buildToolContent({
+          background: true,
+          subagent: {},
+          ...(captured ?? {}),
+        }),
+      },
+      { cwd: this.opts.cwd },
+    );
+    if (opened) this.emit(opened);
+    this.pendingSubagents.push({ callId, label: description, turnId: this.turnId });
+  }
+
+  /**
+   * `subagent/catalog` 认领先前开出的卡：把 childId 记进台账（结算通知按它回找卡）。
+   *
+   * 关联判据**两级**（载荷没有 callId，这是父流上仅有的两条线索）：
+   *   ① `label === description`（宿主把同一个值写进两处，实测逐字节相等）；
+   *   ② 兜底取**最早未认领**的一张（同回合并发派发时 ① 必中，兜底只防 label 缺失）。
+   * 认领后补发一帧：`mode: 'unknown'` 的子代理无已知终态通道 → `bgTracking: 'detached'`
+   * 如实告知「已派发 · 不再跟踪」（契约 212），其余保持缺省 live。
+   */
+  private attachSubagentCatalog(childId: string, label: string | undefined, mode: string): void {
+    const at = label === undefined ? -1 : this.pendingSubagents.findIndex((p) => p.label === label);
+    // ② 兜底取**最早未认领**的一张（索引 0）；队列为空时 undefined → 走未认领分支。
+    const idx = at >= 0 ? at : 0;
+    const pending = this.pendingSubagents[idx];
+    if (!pending) {
+      // 没有在途派发（历史回放 / 别端创建）：无卡可认领，如实记账不造卡。
+      compatAudit.record('dsh', 'unknown-event', 'subagent/catalog:no-pending-call', { childId, label, mode });
+      return;
+    }
+    this.pendingSubagents.splice(idx, 1);
+    this.subagents.set(childId, {
+      callId: pending.callId,
+      label: pending.label,
+      turnId: pending.turnId,
+      settled: false,
+    });
+    if (mode === 'unknown') {
+      const frame = buildToolCard({
+        turnId: pending.turnId,
+        toolCallId: pending.callId,
+        content: buildToolContent({ bgTracking: 'detached' }),
+      });
+      if (frame) this.emit(frame);
+    }
+  }
+
+  /**
+   * 子代理派发的工具结果。
+   *
+   * @returns 是否已由子代理路径消费（true = 调用方不再走普通工具卡）。
+   *
+   * 两种形态：
+   *   · `started subagent <childId>`（continuable 派发回执）→ 只落回执文案，
+   *     卡**保持 in_progress**（真实终态由结算通知驱动，契约 199「一次派发一张卡」）；
+   *   · 其余（前台 `run_in_background:false`：结果即子代理产物）→ 就地收卡。
+   */
+  private settleSubagentDispatch(callId: string, text: string, isError: boolean): boolean {
+    if (!callId) return false;
+    const view = this.viewByCallId(callId);
+    if (!view && !this.pendingSubagents.some((p) => p.callId === callId)) return false;
+    const body = text.trim();
+    if (SUBAGENT_CREATED_RE.test(body) || SUBAGENT_FOREGROUND_RE.test(body)) {
+      // 回执只落文案，卡保持 in_progress —— childId 由随后到达的 `subagent/catalog`
+      // 正式登记（父流保证 catalog 在 tool/result 之前，实测 seq 217→219→220）。
+      const frame = buildToolCard({
+        turnId: view?.turnId ?? this.turnId,
+        toolCallId: callId,
+        content: buildToolContent({ receipt: true, text }),
+      });
+      if (frame) this.emit(frame);
+      return true;
+    }
+    // 前台派发：工具调用已返回，产物就是这张卡的结果。
+    this.settleSubagentByCallId(callId, isError ? 'failed' : 'completed', text);
+    return true;
+  }
+
+  /** 子代理终态（结算通知）：收卡 + 落结果正文（`text` 已剥宿主信封）。 */
+  private settleSubagent(childId: string, summary: string, text: string): void {
+    const view = this.subagents.get(childId);
+    if (!view) {
+      // 未认领的结算（本端接入前的历史子代理 / 他端创建）：如实记账，不造卡。
+      compatAudit.record('dsh', 'unknown-event', 'subagent-settled:unknown-child', { childId, summary });
+      return;
+    }
+    const status = subagentSettlementStatus(summary);
+    // 无收尾正文时用**引擎自己的结算陈述**兜底（summary 本就完整：含子代理 id 与结局）。
+    // 关键作用是**覆盖掉屏幕上那份派发回执** —— 留着它会让「结果摘要」栏显示
+    // `started subagent <id>`（真机回放实测到的假结果：把派发 ack 当成了结论）。
+    const body = text || summary;
+    // 未知结算文案按 failed 收敛（不谎报成功）：卡面定红但正文如实，优于假装完成。
+    this.settleSubagentByCallId(view.callId, status === 'completed' ? 'completed' : status === 'canceled' ? 'canceled' : 'failed', body);
+  }
+
+  /**
+   * 后台**作业**结算通知（`tool-jobs`）：one-shot 子代理以作业形态派发时，
+   * 这是它唯一的终态信号。按 summary 的 `subagent <label>` 段回找卡片。
+   */
+  private settleJobNotice(summary: string): void {
+    const status = jobSettlementStatus(summary);
+    if (!status || status === 'running') return;
+    const view = [...this.subagents.values()].find((v) => !v.settled && summary.includes(v.label));
+    if (!view) return;
+    this.settleSubagentByCallId(
+      view.callId,
+      status === 'completed' ? 'completed' : status === 'canceled' ? 'canceled' : 'failed',
+      '',
+    );
+  }
+
+  /**
+   * 收一张子代理卡：终态 + 结果正文，并**显式翻回** `background`/`receipt`
+   * （浅合并语义：只发 text 会让卡永远挂着「派发回执」徽标，见契约 199）。
+   * 幂等：已收的卡不再重复收（迟到帧不得把终态翻回去）。
+   */
+  private settleSubagentByCallId(callId: string, status: 'completed' | 'failed' | 'canceled', text: string): void {
+    const view = this.viewByCallId(callId);
+    if (view?.settled) return;
+    if (view) view.settled = true;
+    else {
+      // 尚未被 catalog 认领的派发（前台派发常见）：从待认领队列摘掉。
+      // `at >= 0` 是**下标语义守卫**而非可达分支：三个调用点都先证明过该 callId 在队
+      // （`settleSubagentDispatch` 的成员守卫 / 另两处都持 view）。但 `findIndex` 的类型
+      // 是 `number`，`splice(-1, 1)` 会静默删掉队列里**最后一条无关**派发 —— 那条派发
+      // 随后收到 catalog 时便无处认领（卡永远转圈）。这里挡的是这个 JS 语义陷阱。
+      const at = this.pendingSubagents.findIndex((p) => p.callId === callId);
+      if (at < 0) return;
+      this.pendingSubagents.splice(at, 1);
+    }
+    const frame = buildToolCard({
+      turnId: view?.turnId ?? this.turnId,
+      toolCallId: callId,
+      status,
+      content: buildToolContent({
+        background: false,
+        receipt: false,
+        ...(text ? { text } : {}),
+      }),
+    });
+    if (frame) this.emit(frame);
+  }
+
+  /** 按派发卡 id 找子代理台账（未认领的派发返回 undefined）。 */
+  private viewByCallId(callId: string): DshSubagentView | undefined {
+    for (const view of this.subagents.values()) if (view.callId === callId) return view;
+    return undefined;
   }
 
   // --------------------------------------------------------- question flow
@@ -1264,6 +1537,35 @@ function mapToolKind(name: string): string {
   if (t.includes('fetch') || t.includes('web')) return 'fetch';
   if (t.includes('todo')) return 'think';
   return 'other';
+}
+
+/**
+ * 子代理派发工具判据。DSH 的工具名**配置驱动**（`tool-subagent` 的 `toolName` 默认
+ * `subagent`），出厂还并列一个 `subagent_fork`（one-shot fork 派发）—— 两者都是
+ * 「派发一张子代理卡」，故按前缀族判定，与渲染层 `isSubagentDelegationTool`
+ * （`name === 'subagent' || name.startsWith('subagent_')`）同口径。
+ *
+ * **控制面工具不算**（`send_message` / `list_agents` / `interrupt_agent`）：它们操作
+ * 已存在的子代理，本身是普通工具调用，映射成任务卡会凭空多出「一张正在派发的卡」。
+ */
+function isSubagentToolName(name: string): boolean {
+  return name === 'subagent' || name.startsWith('subagent_');
+}
+
+/** 工具入参 JSON → 对象（解析失败/非对象返回 undefined，不抛）。 */
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  if (!text.trim()) return undefined;
+  try {
+    const value: unknown = JSON.parse(text);
+    return isObj(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 非空字符串取值（空串与缺省同义 —— 空标题/空任务书都不该建键）。 */
+function strOf(v: unknown): string | undefined {
+  return typeof v === 'string' && v ? v : undefined;
 }
 
 /** 工具名是否只是 shell 解释器名（无命令信息，如 `pwsh` / `powershell.exe`）。 */

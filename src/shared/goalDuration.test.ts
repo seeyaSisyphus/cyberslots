@@ -127,3 +127,64 @@ describe('advanceGoalClock（暂停感知计时）', () => {
     expect(advanceGoalClock(undefined, g, T0 + 42_000)!.seconds).toBe(42);
   });
 });
+
+/**
+ * 跨「程序退出」的续接行为（用户追问「程序退出了再继续能正常处理吗」）。
+ * 台账是进程内观测量，重启 = 台账丢失（prev 传 undefined）。以下把各路径钉死，
+ * 并**显式记录**唯一无法恢复的降级。
+ */
+describe('advanceGoalClock · 跨进程重启（台账丢失后重建）', () => {
+  const MIN = 60_000;
+  const C = 1_790_000_000_000;
+
+  it('① 无暂停史、活跃中重启 → 精确（now − createdAt）', () => {
+    const g = { status: 'active', createdAtMs: C, updatedAtMs: C };
+    expect(advanceGoalClock(undefined, g, C + 8 * MIN)!.seconds).toBe(480);
+  });
+
+  it('② 暂停中重启 → 精确（冻结在 updatedAt − createdAt）', () => {
+    const paused = { status: 'paused', createdAtMs: C, updatedAtMs: C + 4 * MIN };
+    expect(advanceGoalClock(undefined, paused, C + 99 * MIN)!.seconds).toBe(240);
+  });
+
+  it('③ 暂停中重启 → 再继续 → 继续累加正确（不停留在暂停值）', () => {
+    const paused = { status: 'paused', createdAtMs: C, updatedAtMs: C + 4 * MIN };
+    const a = advanceGoalClock(undefined, paused, C + 99 * MIN)!; // 重启后首个快照
+    expect(a.seconds).toBe(240);
+    // 重启后 resume：updatedAt 顶到 resume 时刻
+    const resumed = { status: 'active', createdAtMs: C, updatedAtMs: C + 100 * MIN };
+    const b = advanceGoalClock(a.clock!, resumed, C + 100 * MIN)!;
+    expect(b.seconds).toBe(240); // 起点前移到 resume，不带暂停的 96 分钟
+    const c = advanceGoalClock(b.clock!, resumed, C + 101 * MIN)!;
+    expect(c.seconds).toBe(300);
+  });
+
+  it('★ ④ 暂停+恢复都发生在重启之前 → 无法恢复，退回 now − createdAt（偏大，含暂停）', () => {
+    // 真实历史：0→3min 活跃、3→60min 暂停、60→62min 活跃；在 62min 处重启
+    // 精确活跃 = 3 + 2 = 5 分钟；但台账已随进程消失，引擎只给 createdAt + 最后一次
+    // mutation（resume @60min），拿不到「暂停前活跃了 3 分钟」这段。
+    const after = { status: 'active', createdAtMs: C, updatedAtMs: C + 60 * MIN };
+    const v = advanceGoalClock(undefined, after, C + 62 * MIN)!.seconds;
+    expect(v).toBe(62 * 60); // = now − createdAt（含那 57 分钟暂停）
+    expect(v).toBeGreaterThan(300); // 已知降级：偏大
+    // 但**绝不为 0、绝不回跳**（这是本模块的硬底线）
+    expect(v).toBeGreaterThan(0);
+  });
+
+  it('★ ⑤ 程序停机期间也不计为活跃（同属无法区分的一类）', () => {
+    // 应用退出 → dsh 子进程被连带杀 → 引擎不在跑，但日志里没有 pause mutation，
+    // 故 now − createdAt 会把停机时长算进去。与 ④ 同源（缺累计活跃时长）。
+    const g = { status: 'active', createdAtMs: C, updatedAtMs: C };
+    const v = advanceGoalClock(undefined, g, C + 120 * MIN)!.seconds;
+    expect(v).toBe(120 * 60); // 含 2 小时停机
+    expect(v).toBeGreaterThan(0);
+  });
+
+  it('⑥ 重启后读数单调：不会因重建而小于之前显示值', () => {
+    const g = { status: 'active', createdAtMs: C, updatedAtMs: C };
+    const before = advanceGoalClock(undefined, g, C + 10 * MIN)!;
+    // 重启（台账丢失）后立刻取：now 前进，故新值 ≥ 旧值
+    const after = advanceGoalClock(undefined, g, C + 10 * MIN + 1000)!;
+    expect(after.seconds!).toBeGreaterThanOrEqual(before.seconds!);
+  });
+});

@@ -395,3 +395,53 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
       .toMatchObject({ contextPressure: undefined });
   });
 });
+// ★ goal 投影（`projections.values.goal`）—— 跨「程序退出」恢复 goal 的**权威**来源。
+// 实测帧形（probe：session-projprobe-8386 真实 follow 快照）：
+//   keys: title, goal, tokenUsage, contextPressure, ...
+//   goal = {goal:{id,revision,objective,phase,maxGoalRounds}, roundsStarted, createdAt, updatedAt}
+describe('dsh protocol · goal 投影解析', () => {
+  const snap = (goalVal: unknown) => ({
+    type: 'snapshot', cursor: 42, records: [],
+    projections: { asOfSeq: 42, values: { goal: goalVal } },
+  });
+
+  it('★ 携活跃 goal 投影 → 解析出目标/相位/轮次/绝对时刻（不依赖 records）', () => {
+    const evt = normalizeFollowItem('ses1', snap({
+      goal: { id: 'g1', revision: 2, objective: '长跑目标', phase: 'active', maxGoalRounds: 40 },
+      roundsStarted: 7, createdAt: 1790761353563, updatedAt: 1790764953563,
+    }));
+    expect(evt).toMatchObject({
+      kind: 'followSnapshot',
+      goalProjection: {
+        objective: '长跑目标', status: 'active',
+        roundsStarted: 7, maxGoalRounds: 40,
+        createdAtMs: 1790761353563, updatedAtMs: 1790764953563,
+      },
+    });
+  });
+
+  it('投影为 null（无活跃 goal）→ goalProjection: null（与「缺键」区分开）', () => {
+    expect(normalizeFollowItem('ses1', snap(null))).toMatchObject({ goalProjection: null });
+  });
+
+  it('无 goal 键（服务端未给该投影）→ 值为 undefined（调用方据此回退 records 回放）', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'snapshot', cursor: 1, records: [], projections: { values: { title: 'x' } },
+    });
+    // 关键是**值**为 undefined（适配器据此走 records 回退路径）；
+    // 不代表「无活跃 goal」（那是显式 null）。
+    expect((evt as { goalProjection?: unknown }).goalProjection).toBeUndefined();
+  });
+
+  it('投影里 goal 缺 objective（异常形态）→ 视同无 goal（不造空条）', () => {
+    expect(normalizeFollowItem('ses1', snap({ goal: { id: 'g1', phase: 'active' }, roundsStarted: 3 })))
+      .toMatchObject({ goalProjection: null });
+  });
+
+  it('投影 phase=complete → status complete（终态不误报 active）', () => {
+    expect(normalizeFollowItem('ses1', snap({
+      goal: { id: 'g1', revision: 3, objective: '跑完了', phase: 'complete', maxGoalRounds: 40 },
+      roundsStarted: 12, createdAt: 1, updatedAt: 2,
+    }))).toMatchObject({ goalProjection: { status: 'complete', roundsStarted: 12 } });
+  });
+});

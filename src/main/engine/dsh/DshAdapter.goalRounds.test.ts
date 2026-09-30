@@ -190,3 +190,79 @@ describe('DshAdapter goal 轮次（实测 4 轮会话回放）', () => {
     expect(goalsOf(events).at(-1)).toMatchObject({ status: 'active', roundsStarted: 1 });
   });
 });
+
+/**
+ * ★ goal **投影**恢复（跨「程序退出」的权威来源）。
+ *
+ * 为什么必须有这条：首订只回放 `records` 里的 `goal/change`，而 records 是**尾部窗口**
+ * ——长跑 goal（实测数小时）重启后 `create` 早已滚出窗口，回放拿不到 → goal 状态丢失
+ * （GoalBar 不出现、用时无从锚定、按「停止」不再连带暂停 armed 的 goal）。
+ * 实测 follow 快照恒携 `projections.values.goal`（服务端按自身状态维护、含落盘
+ * projcache），**不依赖窗口**，故改用投影。
+ */
+describe('DshAdapter goal 投影恢复（重启后不依赖 records 窗口）', () => {
+  it('★ 首订快照 records 为空但携 goal 投影 → 仍恢复 goal 与耗时锚点', () => {
+    const { adapter, events } = makeAdapter();
+    const created = Date.now() - 600_000; // 10 分钟前创建
+    // records 里**没有** goal/change（模拟 create 已滚出窗口）
+    feed(adapter, {
+      kind: 'followSnapshot', sessionId: 'ses1', cursor: 9999, events: [],
+      goalProjection: {
+        objective: '长跑目标', status: 'active', tokensUsed: 0, timeUsedSeconds: 0,
+        roundsStarted: 7, maxGoalRounds: 40, createdAtMs: created, updatedAtMs: created,
+      },
+    });
+    const goals = goalsOf(events);
+    expect(goals).toHaveLength(1);
+    // 关键：objective / 轮次 / 上限 / 耗时锚点全部恢复
+    expect(goals[0]).toMatchObject({
+      objective: '长跑目标', status: 'active', roundsStarted: 7, maxGoalRounds: 40, createdAtMs: created,
+    });
+  });
+
+  it('★ 投影 null（引擎侧确无活跃 goal）→ 广播 null 清空，不被 records 的陈旧 create 复活', () => {
+    const { adapter, events } = makeAdapter();
+    feed(adapter, {
+      kind: 'followSnapshot', sessionId: 'ses1', cursor: 5, events: [
+        { kind: 'goalChange', sessionId: 'ses1', operation: 'create',
+          goal: { objective: '陈旧残留', status: 'active', tokensUsed: 0, timeUsedSeconds: 0 } },
+      ],
+      goalProjection: null, // 权威：当前无 goal
+    });
+    const goals = goalsOf(events);
+    // 投影宣告无 goal → 只广播一条 null（供 UI 清空），**不得**出现陈旧 create 的目标。
+    expect(goals).toEqual([null]);
+    expect(goals.some((g) => g?.objective === '陈旧残留')).toBe(false);
+  });
+
+  it('投影 + records 里的轮次信号叠加：补上实时轮次（投影只到 mutation 时刻）', () => {
+    const { adapter, events } = makeAdapter();
+    feed(adapter, {
+      kind: 'followSnapshot', sessionId: 'ses1', cursor: 9999,
+      events: [
+        { kind: 'userMessage', sessionId: 'ses1', messageId: 'm1', goalRound: 8 },
+        { kind: 'userMessage', sessionId: 'ses1', messageId: 'm2', goalRound: 9 },
+      ],
+      goalProjection: {
+        objective: '长跑目标', status: 'active', tokensUsed: 0, timeUsedSeconds: 0,
+        roundsStarted: 7, maxGoalRounds: 40,
+      },
+    });
+    // 投影给 7，records 的续跑轮把它推到 9
+    expect(goalsOf(events).at(-1)).toMatchObject({ roundsStarted: 9 });
+  });
+
+  it('无投影键（服务端未给）→ 退回 records 回放（不更坏）', () => {
+    const { adapter, events } = makeAdapter();
+    feed(adapter, {
+      kind: 'followSnapshot', sessionId: 'ses1', cursor: 9999,
+      events: [
+        { kind: 'goalChange', sessionId: 'ses1', operation: 'create',
+          goal: { objective: OBJECTIVE, status: 'active', tokensUsed: 0, timeUsedSeconds: 0, roundsStarted: 0, maxGoalRounds: 256 } },
+        { kind: 'userMessage', sessionId: 'ses1', messageId: 'm1', goalRound: 1 },
+      ],
+      // goalProjection 缺省（undefined）→ 走旧回放路径
+    });
+    expect(goalsOf(events).at(-1)).toMatchObject({ status: 'active', roundsStarted: 1 });
+  });
+});

@@ -253,7 +253,7 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null }
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -420,6 +420,9 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     const values = isObj(projections.values) ? projections.values : {};
     const modelSelection = 'modelSelection' in values ? parseModelSelection(values.modelSelection) : undefined;
     const contextPressure = 'contextPressure' in values ? parseContextPressure(values.contextPressure) : undefined;
+    // goal 投影（**权威**，见 parseGoalProjection）：不依赖 records 窗口，是跨
+    // 「程序退出/长时间重连」恢复 goal 状态的可靠来源。
+    const goalProjection = 'goal' in values ? parseGoalProjection(values.goal) : undefined;
     const events: DshNormalizedEvent[] = [];
     for (const record of Array.isArray(value.records) ? value.records : []) {
       const evt = normalizeHistoryRecord(sessionId, record);
@@ -428,7 +431,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // 进程内 attempt 基线排在历史之后：adapter 只在重连补档时按它补实时文本缺口。
     const baseline = normalizeAssistantBaseline(sessionId, value.assistantStream);
     if (baseline) events.push(baseline);
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure };
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure, goalProjection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -565,33 +568,64 @@ function normalizeGoalChange(sessionId: string, data: Record<string, unknown>): 
   }
   const g = isObj(data.goal) ? data.goal : undefined;
   if (!g) return { kind: 'goalChange', sessionId, goal: null, operation };
+  const goal = parseGoalFields(g, numOr(data.roundsStarted), numOr(data.createdAt), numOr(data.updatedAt), operation);
+  if (!goal) return { kind: 'goalChange', sessionId, goal: null, operation };
+  return { kind: 'goalChange', sessionId, operation, goal };
+}
+
+/**
+ * goal 快照 → CyberSlots `GoalInfo` 子集（**事件与投影共用同一映射**，
+ * 两条来源的字段口径不可能漂移）。
+ *
+ * 入参差异只在「轮次/时刻从哪取」：`goal/change` 事件的 `roundsStarted`/`createdAt`/
+ * `updatedAt` 挂在**事件 data 顶层**，而 `projections.values.goal` 投影把它们与 `goal`
+ * 平级放在同一对象里 —— 故调用方各取各的，本函数只认已取好的值。
+ *
+ * @param g goal 快照本体（`{objective, phase, maxGoalRounds}`）。
+ * @returns null = 无目标（objective 缺失，视同无 goal）。
+ */
+function parseGoalFields(
+  g: Record<string, unknown>,
+  roundsStarted: number | undefined,
+  createdAtMs: number | undefined,
+  updatedAtMs: number | undefined,
+  operation: string,
+): { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null {
   const objective = strOr(g.objective) ?? '';
-  if (!objective) return { kind: 'goalChange', sessionId, goal: null, operation };
+  if (!objective) return null;
+  // phase 缺失时按 operation 反推（不能一律回退 active，否则 pause/complete 错报「进行中」）。
   const phase = strOr(g.phase) ?? operationPhaseFallback(operation);
-  // maxGoalRounds 在 goal 快照里恒为正整数（zod 校验），roundsStarted 恒非负。
-  const roundsStarted = numOr(data.roundsStarted);
-  const maxGoalRounds = numOr(g.maxGoalRounds);
-  // createdAt / updatedAt 是 goal 的**绝对时刻**（ms epoch）。createdAt 是创建时刻，
-  // updatedAt 是**最近一次 mutation**（create/edit/pause/resume/complete/block）的墙钟
-  // —— 后者是**暂停感知计时**的关键：暂停期不产生 mutation，故 resume 的 mutation 一落，
-  // 「updatedAt − createdAt」即不含暂停时长（见 @shared/goalDuration）。
-  const createdAtMs = numOr(data.createdAt);
-  const updatedAtMs = numOr(data.updatedAt);
   return {
-    kind: 'goalChange',
-    sessionId,
-    operation,
-    goal: {
-      objective,
-      status: phase === 'paused' || phase === 'blocked' || phase === 'complete' ? phase : 'active',
-      tokensUsed: 0,
-      timeUsedSeconds: 0,
-      ...(roundsStarted === undefined ? {} : { roundsStarted }),
-      ...(maxGoalRounds === undefined ? {} : { maxGoalRounds }),
-      ...(createdAtMs === undefined ? {} : { createdAtMs }),
-      ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
-    },
+    objective,
+    status: phase === 'paused' || phase === 'blocked' || phase === 'complete' ? phase : 'active',
+    // dsh 的 GoalSnapshot 无 token 计量 → 恒 0（GoalBar 对 dsh 走轮次口径，不读它）。
+    tokensUsed: 0,
+    timeUsedSeconds: 0,
+    ...(roundsStarted === undefined ? {} : { roundsStarted }),
+    ...(numOr(g.maxGoalRounds) === undefined ? {} : { maxGoalRounds: numOr(g.maxGoalRounds) }),
+    ...(createdAtMs === undefined ? {} : { createdAtMs }),
+    ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
   };
+}
+
+/**
+ * `projections.values.goal` → 归一化 goal（**跨重启恢复的权威来源**）。
+ *
+ * 为什么必须用它、而不是只回放 `records` 里的 `goal/change`：`records` 是**尾部窗口**
+ * （服务端按页裁剪），而 goal 的 `create` 是会话早期事件 —— 长跑 goal（实测跑数小时）
+ * 重启后 `create` 早已滚出窗口，只回放 records 会**恢复不出 goal**（GoalBar 不出现、
+ * 用时无从锚定、按「停止」也不再连带暂停 armed 的 goal）。投影由服务端按自身状态维护
+ * （含落盘 `storages/session_projcache`），**不依赖窗口**，实测 follow 快照里恒携。
+ *
+ * 形状：`{goal: {id, revision, objective, phase, maxGoalRounds}, roundsStarted,
+ * createdAt, updatedAt}` 或**无活跃 goal 时为 `null`**（注意是 null，不是缺键——
+ * 缺键才代表「服务端没给这个投影」，两者要分开）。
+ */
+function parseGoalProjection(value: unknown): { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null {
+  if (!isObj(value)) return null; // null / 非法 → 无活跃 goal
+  const g = isObj(value.goal) ? value.goal : undefined;
+  if (!g) return null;
+  return parseGoalFields(g, numOr(value.roundsStarted), numOr(value.createdAt), numOr(value.updatedAt), '');
 }
 
 /** `goal.phase` 缺失时的兜底相位（防御纵深；zod 保证线上恒在）。
