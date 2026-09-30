@@ -11,6 +11,7 @@
 - **纯文本无箭头**：移除多余的 `↑` 向上箭头，仅展示纯提问文本单行截断（`truncate`），释放窄屏横向空间并消除操作视觉噪音；
 - **材质同源**：采用 `color-mix(in srgb, var(--bg-hover) 90%, transparent)` + `backdrop-filter: blur(16px)` + 细微边框，与新的中性实体用户气泡同色系呼应；
 - **事件监听守卫**：补齐 `addEventListener('scroll', run, { passive: true })`，确保真机滚动时实时精准计算接棒与推出；
+- **纯图片提问支持与 `[图片]` 占位**：吸顶提问候选判据复用 `@shared/questionPin` 单一实现（`isPinnableQuestion`），纯图片（无文字）提问同样计入钉住序列，防止吸顶胶囊越过纯图片提问误钉上一轮历史文字提问；胶囊文本自适应展示多语言 `[图片]` / `[Image]`（`pinnedQuestionImage`）占位，点击精准平滑回跳该图片提问；
 - 详见 [04-features/04-227-mobile-user-bubble-contrast-and-question-pin-parity.md](04-227-mobile-user-bubble-contrast-and-question-pin-parity.md)。
 
 > [← 返回总览](../index.md)
