@@ -84,4 +84,13 @@
   - **升级后怎么做**：读 `packages/goal/goal/src/index.ts` 的 `goalProjectionSchema` 与 `domain.ts` 的 `GoalSnapshot` / `GoalView`，确认是否新增活跃时长字段；若有，则 ① `protocol.ts` 的 `parseGoalFields` 透传该字段；② `@shared/goalDuration` 改为直接采用引擎真值（进程内累计退化为兜底）；③ 摘除本条挂账，并把残留降级段从 `04-47` / `index.md` / `00-changelog.md` 一并删掉（**不留已不存在行为的描述**）。
   - **本轮已做的相关工作**（便于对比）：把公告口径从「挂钟差」改为「活跃耗时」与显示一致；跨重启恢复改用 `goal` 投影（`projections.values.goal`，不依赖 `records` 窗口裁剪）。
 
+- **[ ] 2. 子代理卡的三项缺失（角色名 / 模型 / 过程流）是否被上游补齐** —— 影响 dsh 子代理卡能否与其它引擎对齐（用户 2026-09-30 实测提问「dsh subagent 只有任务书没有过程和角色名和模型？」）。
+  - **现状（源码级核验，2026-09-30）**：三项**当前都不在父流里**，且看源码是**引擎的设计边界**而非我们漏读：
+    - **角色名**：**dsh 无此概念**。派发工具（`packages/subagent/tool-subagent/src/index.ts:389`）的参数只有 `description` / `prompt` /（`modelSelectionEnabled` 时）`provider` / `model` / `reasoning_effort` —— **没有任何角色/型别入参**；父侧投影 `subagentCatalog` 的条目恒为 `{id, createdAt, mode, label}`（`subagent/src/projection-types.ts` 的 `SubagentCatalogEntry`）；`list_agents` 只回 `{id, label, status}`；设置面 `ui-settings-subagent` 只有「子代理默认模型选择」这类**配置**，**没有命名角色/类型注册表**。→ **无源可接，硬显示就得编**。
+    - **模型**：真值存在但**在子会话**：`subagent/descriptor`（v3，`subagent/src/descriptor.ts`）对 **continuable** 子代理携 `agentProvider` / `agentModel` / `agentReasoningEffort` / `persona`；而父侧的 `subagent` 投影**刻意只保留 mode+label**（`subagent/src/projection.ts:147-164` 的 `descriptorIdentity` 显式丢弃其余字段）。派发入参里的 `model` 是**请求值**（可省略 → 引擎按配置解析或继承父路由），**当真值显示即撒谎**。
+    - **过程流**：父流不转发子会话事件。**官方 UI 的定位就是「目录显示 label+status，要看内容就打开子会话」**（`ui-subagent/src/client/SubagentHeaderLineage.tsx:454` 只消费 `snapshot.values.subagentCatalog`，另有 `openChild` / `openChildAside` 打开子会话）。
+  - **本轮决定：不 hack**（用户 2026-09-30 口径：源码不支持就先不做，等上游；dsh 更新频率高，可能很快支持）。**明确否决**的做法：对每个子代理另开一条 `session/follow({address:{kind:'subagent',…}})`（一个会话的事件数随子代理数线性膨胀），或逐子代理调 `session/projections({sessionId:childId})` 把子会话的 `modelSelection`/`turnOutline` 拉到父卡上 —— 二者技术上可行，但都**超出引擎在父侧的既定暴露面**，属自造语义。
+  - **升级后怎么做**：查 `subagent/src/projection-types.ts` 的 `SubagentCatalogEntry` 是否新增字段（尤其 model / role / agentType 之类），以及 `descriptorIdentity`（`subagent/src/projection.ts`）是否开始透传 `agentModel`/`persona`；若父侧开始给，则 ① `protocol.ts` 归一该字段；② 子代理卡补对应展示；③ 摘除本条挂账并把 `04-291` 的 `known 边界` 与能力表 `agentType`/`model`/`transcript` 三格同步改写。若上游仍不给，则**保持现状**（卡片如实只显示已拿到的四项）。
+  - **本轮只做文档**：不改任何代码（能力表三格维持现状；`04-291` 的已知边界已按源码核验结论补精确出处）。
+
 > [← 返回总览](../index.md)
