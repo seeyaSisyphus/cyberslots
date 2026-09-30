@@ -10,7 +10,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   ArchiveRestore,
-  ArrowDown,
   Bot,
   Bug,
   CalendarClock,
@@ -48,6 +47,7 @@ import { rlog } from '../log/logger';
 import { activeFirstRoots, sessionWorkspaceRoots, worktreeDisplayRoot } from '../workspaceContext';
 import { inCodeMirror } from '../shortcuts';
 import MessageList from './MessageList';
+import { BackToBottom } from './BackToBottom';
 import Composer from './Composer';
 import PermissionSheet from './PermissionSheet';
 import QuestionPin from './QuestionPin';
@@ -837,16 +837,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           {/* 当前提问滚出上缘后钉在顶部的提问胶囊（点击回跳） */}
           <QuestionPin sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
           {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方，与 QuestionPin 同款胶囊样式） */}
-          {!atBottom && (
-            <Tip content={t('scrollToBottom')}>
-              <button
-                onClick={scrollToBottom}
-                className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-bg-active p-2 text-ink-soft shadow-md transition-colors hover:text-ink"
-              >
-                <ArrowDown size={14} />
-              </button>
-            </Tip>
-          )}
+          <BackToBottom show={!atBottom} onClick={scrollToBottom} />
         </div>
 
         <PermissionSheet sessionId={sessionId} />

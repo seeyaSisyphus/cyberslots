@@ -7,6 +7,7 @@
 
 import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { orbitStarPath } from '@shared/starGlyphs';
+import { BODY_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
@@ -1435,12 +1436,8 @@ export function ThinkingBlock({
               streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
             }`}
             style={{
-              WebkitMaskImage: hasScrolledTop
-                ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-                : undefined,
-              maskImage: hasScrolledTop
-                ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-                : undefined,
+              WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
+              maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
             }}
           >
             {text.trimEnd()}

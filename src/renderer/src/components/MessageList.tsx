@@ -16,6 +16,7 @@ import { ChevronDown, ChevronRight, Clock, Telescope, TerminalSquare } from 'luc
 
 import type { TurnUsageCost, TurnUsageCostRequest, UnifiedMessage } from '@shared/types';
 import { fmtElapsed } from '@shared/format';
+import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import MessageItem, { Collapsible, RowIconSlot, ShellCard, ThinkingBlock, ToolLine } from './MessageItem';
@@ -345,8 +346,8 @@ function ActivityWindow({
           // 顶部渐隐遮罩仅在折叠态 + 有「被裁掉」的更早条目时启用，提示用户
           // 上方还有历史（见 ToolSummary 展开入口）。
           height: openInTail ? undefined : rows * 20,
-          WebkitMaskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
-          maskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
+          WebkitMaskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
         <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
@@ -468,12 +469,8 @@ function ThinkingReveal({ text, streaming }: { text: string; streaming: boolean 
           streaming ? 'max-h-[120px] overflow-y-auto' : 'max-h-72 overflow-y-auto'
         }`}
         style={{
-          WebkitMaskImage: hasScrolledTop
-            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-            : undefined,
-          maskImage: hasScrolledTop
-            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-            : undefined,
+          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
+          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
         }}
       >
         {text.trimEnd()}

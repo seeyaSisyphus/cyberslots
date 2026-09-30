@@ -304,6 +304,21 @@ const MD_SHELL_FILES = new Set([
 const MD_RENDER_ROOTS = ['src/renderer/src/', 'mobile/src/'];
 
 /**
+ * R5：「回到底部」悬浮钮的**唯一实现**（两端各一件；桌面 30px 图标钮、手机 36px
+ * pop 动画钮 —— 形态刻意不同款，但各自的锚定/皮肤类名只许在这两个文件里出现）。
+ *
+ * 动机（2026-09-30）：桌面三处（ChatView / BrowserPanel / ComputerPanel）各写了一遍
+ * 同一段胶囊（连注释「与对话区同款胶囊样式」都抄了三份），收口为 `BackToBottom`
+ * 后本规则把「再抄回去」从静默变显式。判据是该钮特有的锚定三元组
+ * `bottom-3` + `left-1/2` + `-translate-x-1/2`（用类名串而非组件名：站点重抄时
+ * **不会**叫 BackToBottom，组件名判据对此完全失明）。
+ */
+const R5_UNIQUE_IMPL = new Set([
+  'src/renderer/src/components/BackToBottom.tsx',
+  'mobile/src/components/BackToBottom.tsx',
+]);
+
+/**
  * R4 理由式豁免：**只认「显式注释 + 一句话理由」**，且以**数据**形式在册。
  *
  * 为什么是数据而非「检测注释就放行」：后者等于给门禁装了个后门 —— 随手加一行标记
@@ -439,6 +454,22 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
       };
       r4visit(sf);
     }
+
+    // ---- R5 「回到底部」悬浮钮唯一实现（常量见模块级 R5_UNIQUE_IMPL）
+    const r5visit = (node) => {
+      if (ts.isJsxAttribute(node) && node.name.getText(sf) === 'className' && node.initializer && ts.isStringLiteral(node.initializer)) {
+        const cls = node.initializer.text;
+        if (/\bbottom-3\b/.test(cls) && /\bleft-1\/2\b/.test(cls) && /-translate-x-1\/2/.test(cls) && !R5_UNIQUE_IMPL.has(relPath)) {
+          violations.push(
+            `${relPath}:${at(node)}: R5 手写「回到底部」胶囊 — 唯一实现在 ` +
+              `${[...R5_UNIQUE_IMPL].join(' / ')}（桌面 import { BackToBottom }；手机同目录 BackToBottom），` +
+              `锚定与皮肤类名不得在各站点重抄`,
+          );
+        }
+      }
+      ts.forEachChild(node, r5visit);
+    };
+    if (!isTest) r5visit(sf);
 
     // 收集 R3 协议 parity 样本（仅成对文件）：导出声明 + 该文件的「已知名字」集合。
     // 后两者用于前缀配对的安全判定（见 R3 段的 canonKnowsBare）。
@@ -806,6 +837,33 @@ function selftest() {
     failures.push(`R4 在册豁免缺注释应命中 1 条（豁免不可成无声后门），实际 ${r4ExemptUnmarked.length} 条：\n${r4ExemptUnmarked.join('\n')}`);
   }
 
+  // R5「回到底部」唯一实现（反例自检：站点重抄那段锚定类名必须报红）
+  const r5Bad = [
+    {
+      path: 'src/renderer/src/components/FakePanel.tsx',
+      text: 'export const A = () => <button className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full">x</button>;\n',
+    },
+  ];
+  const r5Good = [
+    // 唯一实现在册 → 放行
+    {
+      path: 'src/renderer/src/components/BackToBottom.tsx',
+      text: 'export const B = () => <button className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full">x</button>;\n',
+    },
+    // 站点走组件（不内联类名）→ 放行
+    { path: 'src/renderer/src/components/GoodSite.tsx', text: 'export const C = () => <BackToBottom show onClick={f} />;\n' },
+    // 测试文件不参与 R5
+    { path: 'src/renderer/src/components/Site.test.tsx', text: 'export const D = () => <button className="absolute bottom-3 left-1/2 -translate-x-1/2">x</button>;\n' },
+    // 只有左对齐定位（非本钮，如居中分隔线）→ 不该误伤
+    { path: 'src/renderer/src/components/GoodRule.tsx', text: 'export const E = () => <div className="absolute bottom-3 left-1/2 h-px w-5" />;\n' },
+  ];
+  const r5BadViolations = checkSources(r5Bad);
+  const r5GoodViolations = checkSources(r5Good);
+  if (r5BadViolations.length !== r5Bad.length) {
+    failures.push(`R5 合成违例应命中 ${r5Bad.length} 条，实际 ${r5BadViolations.length} 条：\n${r5BadViolations.join('\n')}`);
+  }
+  if (r5GoodViolations.length) failures.push(`R5 合成正例不应报错：\n${r5GoodViolations.join('\n')}`);
+
   // R3 协议投影样本（需成对文件，单独一组）。
   // 第二条链路（@shared/types ⇄ protocol）的文件也得在场，否则 requireParityPairs 的
   // 「缺文件即失效」会替下面每个用例多报一条，把预期数全带偏。
@@ -888,7 +946,7 @@ function selftest() {
     process.exit(1);
   }
   console.log(
-    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / 正例 ${good.length + parityGood.length + 1 + r4Good.length} 条无误报）`,
+    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / R5 ${r5BadViolations.length} 条手写回底胶囊命中 / 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length} 条无误报）`,
   );
 }
 
@@ -913,7 +971,7 @@ if (isMain) {
     // 覆盖面进摘要：只写「已登记 N 条分叉」会讓人以为 R3 管着全部声明。
     const skipped = parityStats.groups.reduce((n, g) => n + g.projOnly.length + g.canonOnly.length, 0);
     console.log(
-      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
+      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / R5 回底胶囊唯一实现：${R5_UNIQUE_IMPL.size} 处在册 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
     );
   }
 }

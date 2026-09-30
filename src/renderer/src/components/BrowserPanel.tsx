@@ -8,7 +8,7 @@
 
 import { useState } from 'react';
 
-import { ArrowDown, Globe, Info, Smartphone } from 'lucide-react';
+import { Globe, Info, Smartphone } from 'lucide-react';
 
 import type { BrowserActionRecord, BrowserPanelState } from '@shared/types';
 import { fmtDuration, timeAgoHuman } from '@shared/format';
@@ -16,6 +16,7 @@ import { useStickToBottom } from '../hooks/useStickToBottom';
 import { useChatStore } from '../store/chatStore';
 import { useT, type MsgKey, type TParams } from '../i18n';
 import { BrandHero, BrandSpinner } from './brand';
+import { BackToBottom } from './BackToBottom';
 import { Tip } from './Tip';
 
 /** 状态文案 i18n 键与状态点配色（off 灰 / starting 黄脉冲 / running 绿 / error 红）。 */
@@ -174,16 +175,7 @@ export default function BrowserPanel({ width }: { width: number }): JSX.Element 
               </div>
             </div>
             {/* 离底时悬浮在列表底缘中央的「回到底部」（与对话区同款胶囊样式） */}
-            {!stick.atBottom && (
-              <Tip content={t('scrollToBottom')}>
-                <button
-                  onClick={stick.scrollToBottom}
-                  className="absolute bottom-3 left-1/2 z-10 -translate-x-1/2 rounded-full border border-line bg-bg-active p-2 text-ink-soft shadow-md transition-colors hover:text-ink"
-                >
-                  <ArrowDown size={14} />
-                </button>
-              </Tip>
-            )}
+            <BackToBottom show={!stick.atBottom} onClick={stick.scrollToBottom} />
           </div>
         )}
       </div>

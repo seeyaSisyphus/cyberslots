@@ -21,6 +21,7 @@ type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
 import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
@@ -437,12 +438,8 @@ export function ThinkingBlock({
             style={{
               color: 'var(--ink-soft)',
               overflowWrap: 'anywhere',
-              WebkitMaskImage: hasScrolledTop
-                ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-                : undefined,
-              maskImage: hasScrolledTop
-                ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-                : undefined,
+              WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
+              maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
             }}
           >
             {text.trimEnd()}
@@ -1540,12 +1537,8 @@ function ThinkReveal({ text, streaming }: { text: string; streaming: boolean }):
         style={{
           color: 'var(--ink-faint)',
           overflowWrap: 'anywhere',
-          WebkitMaskImage: hasScrolledTop
-            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-            : undefined,
-          maskImage: hasScrolledTop
-            ? 'linear-gradient(to bottom, transparent 0px, rgba(0, 0, 0, 0.22) 20px, #000 40px, #000 100%)'
-            : undefined,
+          WebkitMaskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
+          maskImage: hasScrolledTop ? BODY_TOP_FADE_MASK : undefined,
         }}
       >
         {text.trimEnd()}
@@ -1664,8 +1657,8 @@ function ActivityWindow({
         className="overflow-hidden transition-[height] duration-150 ease-out"
         style={{
           height: openInTail ? undefined : rows * 20,
-          WebkitMaskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
-          maskImage: !openInTail && tail.length > windowRows ? 'linear-gradient(to bottom, transparent 0, #000 22px)' : undefined,
+          WebkitMaskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
+          maskImage: !openInTail && tail.length > windowRows ? WINDOW_TOP_FADE_MASK : undefined,
         }}
       >
         <div className={`flex flex-col ${openInTail ? '' : 'min-h-full justify-end'}`}>
