@@ -58,4 +58,17 @@
   - **改法（`src/main/engine/dsh/protocol.ts` 的 `normalizeToolResult`）**：两代 wire 形态同取 —— 对账键三级回落 `message.toolCallId` → `message.source.callId` → 旧块 `toolCallId`；正文兼容 `message.content[]`（v4 平铺）与块内嵌 `content[]`（v3）；失败判定 `message.isError` / 块 `isError` / `data.error` 三取或。**行为口诀：事件对账键（callId）取不到不是「少一列展示数据」，而是调用卡永久假进行态** —— 上游 wire 形态换代时先核该键的取值面。
   - **验证**：`protocol.wire.test.ts` 增补 4 例（v4 真实帧形 / 只带 `source.callId` + 多 text 块 / v3 包装形态回归 / 中断补偿判 failed）；新增 `src/main/engine/dsh/DshAdapter.toolResult.test.ts` 端到端 3 例（原始 wire 帧 → `normalizeFollowItem` → 适配器，断言**同 id 一张卡**收终态、多卡各自按 callId 收卡、失败与中断补偿落 `failed`，并以「无 `result-*` 孤儿卡」为回归指纹）；`npx vitest run src/main/engine/dsh` **63 例全绿**（6 文件）。**待用户实测**：重启应用后在 dsh 会话跑一个写文件回合，确认 edit 卡显行数变更（不再挂「Generating…」）、工具组收成 `Explored N files` / `Ran N commands`、回合结束整段折进一行 `Worked for`；**已落盘的旧卡不追溯结算**，重启加载按既有自愈规则记为 `Canceled`。
 - **0.1.7 新增会话事件待登记静默（仅记录，未处理）**：真实回放显示 `session-log-deepseek/delivery-accepted` 与 `workspace/changes` 不在 `KNOWN_IGNORED_SESSION_EVENTS` 白名单内，会持续落 `compatAudit` 的 `unknown` 桶（本次实测前者单会话 133 帧），噪音会掩盖真正的协议漂移，建议后续按既有静默表口径登记。
+
+## ⏳ dsh 升级时必查清单（挂账项）
+
+> 以下各项**当前实现已按现有引擎能力定稿**，但受上游字段缺失所限留有降级；**每次 dsh 升级时必须逐条复核**，上游补齐即可摘除并改走真值。
+
+- **[ ] 1. goal 累计活跃时长（`activeMs` / `activeSeconds` 之类）是否出现** —— 影响「goal 耗时」的暂停排除精度。
+  - **现状**：dsh 的 goal 快照只有 `createdAt`（创建时刻）与 `updatedAt`（**最近一次 mutation** 时刻），**没有累计活跃时长**。本程序据此用 `@shared/goalDuration` 的 `advanceGoalClock` 在**进程内**做暂停感知累计（只算活跃、暂停/中断不计入），三处共用同一份：桌面 `GoalBar`、手机 `GoalStatusPill`、主进程完成公告（`SessionManager.goalClocks`，见契约 263）。
+  - **残留降级（唯一无法消除的一条）**：进程内台账**随重启消失**。若「暂停 + 恢复」**都发生在重启之前**，新进程只拿得到 `createdAt` 与最后一次 mutation，**无法还原「暂停前活跃了多久」**，只能退回 `now − createdAt`（把那段暂停算进去 → 读数**偏大**）。
+    - 精确反例：`10:00 建 goal → 10:03 暂停 → 11:00 继续 → 11:02 重启 → 11:05 完成`：真实活跃 = 3 + 3 = **6 分钟**，但重启后只能算 `11:05 − 10:00 = 65 分钟`（多算 57 分钟暂停）。恢复若发生在重启**之后**则精确（新台账从恢复那一刻起算）。
+    - 底线（已保证）：**绝不清零、绝不回跳**；未暂停过的 goal 完全精确；codex / kimi 不受影响（引擎自报 `timeUsedSeconds` / `wallClockMs` 真值）。
+  - **升级后怎么做**：读 `packages/goal/goal/src/index.ts` 的 `goalProjectionSchema` 与 `domain.ts` 的 `GoalSnapshot` / `GoalView`，确认是否新增活跃时长字段；若有，则 ① `protocol.ts` 的 `parseGoalFields` 透传该字段；② `@shared/goalDuration` 改为直接采用引擎真值（进程内累计退化为兜底）；③ 摘除本条挂账，并把残留降级段从 `04-47` / `index.md` / `00-changelog.md` 一并删掉（**不留已不存在行为的描述**）。
+  - **本轮已做的相关工作**（便于对比）：把公告口径从「挂钟差」改为「活跃耗时」与显示一致；跨重启恢复改用 `goal` 投影（`projections.values.goal`，不依赖 `records` 窗口裁剪）。
+
 > [← 返回总览](../index.md)
