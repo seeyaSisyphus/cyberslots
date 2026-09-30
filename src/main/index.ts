@@ -38,6 +38,8 @@ import type { RemoteService } from './remote';
 import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
 
+import { getDeviceMonitor } from './system/deviceMonitor';
+import { handleIpc } from './util/ipcHandle';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
 import { sweepOrphanEngines } from './orphanSweep';
@@ -739,6 +741,15 @@ function startApp(): void {
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
+    const deviceMonitor = getDeviceMonitor();
+    deviceMonitor.start();
+    deviceMonitor.onMetrics((metrics) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.deviceMetrics, metrics);
+      }
+    });
+    handleIpc(IPC.deviceGetMetrics, () => deviceMonitor.getLatestMetrics(), 'system.device');
+
     createWindow(settings.get());
     ensureTray();
     // 等渲染层 did-finish-load 再启动 remote：target/preload 均就绪，
@@ -798,6 +809,7 @@ function startApp(): void {
     void browser?.stop();
     void computer?.stop();
     webBrowser?.dispose();
+    getDeviceMonitor().dispose();
     if (cleanedUp || !sessions) return;
     cleanedUp = true;
     if (isDev) {

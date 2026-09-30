@@ -12,6 +12,7 @@ import { BOOT_MARKS } from '@shared/bootTrace';
 import { mark } from './log/bootTrace';
 import { BrandHero } from './components/BrandHero';
 import { ConnIndicator } from './components/ConnIndicator';
+import { DeviceOverloadIndicator } from './components/DeviceOverloadIndicator';
 import HomePage from './pages/HomePage';
 import { HomeMoreMenu } from './components/HomeMoreMenu';
 import CronSheet from './components/CronSheet';
@@ -237,7 +238,10 @@ export default function App(): JSX.Element {
               <Settings size={15} className="shrink-0" />
             </button>
           </div>
-          <ConnIndicator />
+          <div className="flex items-center gap-1.5">
+            <DeviceOverloadIndicator />
+            <ConnIndicator />
+          </div>
         </div>
       )}
 

@@ -19,6 +19,7 @@ import FileIcon from '../components/workspace/fileIcons';
 import { Lightbox } from '../components/Lightbox';
 import { StatusBadge } from '../components/StatusBadge';
 import { ConnIndicator } from '../components/ConnIndicator';
+import { DeviceOverloadIndicator } from '../components/DeviceOverloadIndicator';
 import { BrandSpinner } from '../components/BrandSpinner';
 import { BrandHero } from '../components/BrandHero';
 import { Sheet } from '../components/Sheet';
@@ -5712,7 +5713,8 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
           </div>
         </div>
         {/* 输入框下方细小延迟与连接状态指示 */}
-        <div className="mt-1 flex items-center justify-center">
+        <div className="mt-1 flex items-center justify-center gap-1.5">
+          <DeviceOverloadIndicator compact />
           <ConnIndicator compact />
         </div>
       </div>

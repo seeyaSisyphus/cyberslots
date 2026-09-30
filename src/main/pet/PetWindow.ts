@@ -26,6 +26,8 @@ import type { SettingsStore } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import { notificationCenter } from '../notify/NotificationCenter';
 import type { NotificationCenterItem } from '@shared/types';
+import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
+import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
 import { PetBubbleWindow } from './PetBubbleWindow';
 
@@ -51,6 +53,8 @@ export class PetWindow {
   private offNotification?: () => void;
   private offLiveActivity?: () => void;
   private hideTimer: NodeJS.Timeout | undefined;
+  private offDeviceOverload?: () => void;
+  private offDeviceNormal?: () => void;
   private isHiding = false;
 
   constructor(
@@ -70,6 +74,16 @@ export class PetWindow {
       });
     } catch (err) {
       log.warn('pet', 'subscribe notificationCenter failed', undefined, err);
+    }
+    try {
+      this.offDeviceOverload = getDeviceMonitor().onOverload((metrics) => {
+        this.handleDeviceOverload(metrics);
+      });
+      this.offDeviceNormal = getDeviceMonitor().onNormal(() => {
+        this.syncStatus();
+      });
+    } catch (err) {
+      log.warn('pet', 'subscribe deviceMonitor failed', undefined, err);
     }
 
     // pet:click 只接受来自萌宠窗自身的消息（通道无鉴权，防主渲染进程误触发）。
@@ -326,6 +340,19 @@ export class PetWindow {
       });
     }
   }
+  private handleDeviceOverload(metrics: DevicePerformanceMetrics): void {
+    if (this.mode() === 'off') return;
+    if (!this.win || this.win.isDestroyed() || !this.win.isVisible()) return;
+
+    this.setTempMood('error', 5000);
+    this.showBubble({
+      id: `dev-overload-${metrics.timestamp}`,
+      kind: 'error',
+      title: '电脑高负载运转中 ⚡',
+      body: `CPU ${metrics.cpuPercent}% · 内存 ${metrics.memoryPercent}%`,
+      duration: 6500,
+    });
+  }
 
   /** 弹出萌宠头顶气泡。 */
   showBubble(payload: PetBubblePayload): void {
@@ -420,6 +447,8 @@ export class PetWindow {
     this.bubble.destroy();
     this.offNotification?.();
     this.offLiveActivity?.();
+    this.offDeviceOverload?.();
+    this.offDeviceNormal?.();
     if (this.tempMoodTimer) {
       clearTimeout(this.tempMoodTimer);
       this.tempMoodTimer = undefined;

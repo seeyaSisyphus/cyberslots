@@ -1148,4 +1148,12 @@ export const zh: MobileTranslations = {
   fpDeletedClean: '此文件已从磁盘删除。',
   fpDeletedSave: '保存并重建',
   fpDeletedDiscard: '放弃并关闭',
+
+  deviceOverloadTitle: '电脑高负载运转中（持续 {s} 秒）',
+  deviceOverloadCpu: 'CPU 使用率',
+  deviceOverloadMemory: '物理内存',
+  deviceOverloadCores: '({n} 核)',
+  deviceOverloadUsedMem: '已用 {v} GB',
+  deviceOverloadTotalMem: '总计 {v} GB',
+  deviceOverloadTip: '可能导致本地编译、代码生成或工具执行变慢',
 };

@@ -56,6 +56,7 @@ import type {
   ScriptExplanation,
   WorkspaceInfo,
 } from './types';
+import type { DevicePerformanceMetrics } from './deviceMetrics';
 import type { RemoteFsListing } from './remote';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceEventEnvelope, RaceGroup, RaceRole, RaceRoleConfig } from './race';
 import type { RemotePushDeviceView, RemoteQueueConsumedItem, RemoteQueuedItem, RemoteScreencastInputView, RemoteStatusView } from './remote';
@@ -452,6 +453,8 @@ export const IPC = {
   htmlPreviewSave: 'html-preview:save',
   trustCheck: 'trust:check',
   trustConfirm: 'trust:confirm',
+  deviceGetMetrics: 'device:get-metrics',
+  deviceMetrics: 'device:metrics',
 } as const;
 
 export interface SessionCreateRequest {
@@ -1771,6 +1774,9 @@ export interface CyberSlotsApi {
   remoteQueueConsumed(entry: { sessionId: string; item: RemoteQueueConsumedItem }): void;
   /** 远程队列操作回执：渲染层应用 remote.enqueue/steer/remove/move 后回执 opId。 */
   remoteQueueOpAck(opId: string, ok: boolean): Promise<void>;
+  // --- 硬件健康度监控（CPU / 内存） ---
+  deviceGetMetrics(): Promise<DevicePerformanceMetrics | null>;
+  onDeviceMetrics(listener: (metrics: DevicePerformanceMetrics) => void): () => void;
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile(file: File): string;
 }

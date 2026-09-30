@@ -30,6 +30,7 @@ import RaceView from './components/race/RaceView';
 import RaceSetup from './components/race/RaceSetup';
 import MissionControl from './components/mission/MissionControl';
 import NotificationCenterButton from './components/NotificationCenterButton';
+import { DeviceOverloadBadge } from './components/DeviceOverloadBadge';
 import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
 import ControlGlow from './components/ControlGlow';
@@ -276,7 +277,8 @@ export default function App(): JSX.Element {
           />
         </IconButton>
         {/* 通知中心铃铛：靠右（drag 区内 button 自动 no-drag 可点） */}
-        <span className="ml-auto flex items-center">
+        <span className="ml-auto flex items-center gap-2">
+          <DeviceOverloadBadge />
           <NotificationCenterButton />
         </span>
       </header>

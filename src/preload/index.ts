@@ -10,6 +10,7 @@ import { IPC } from '@shared/ipc';
 import type { AppSettings, CompatAuditSnapshot, ContextMenuStatus, CronRun, CronTask, DshCatalog, EngineEventEnvelope, BrowserPanelState, ComputerPanelState, NotificationCenterItem, ResolvedMode, SessionMeta, SubagentApplyStatus } from '@shared/types';
 import type { WebAnnotationEvent, WebConsoleEntry, WebDownloadEvent, WebDownloadItem, WebNetworkEntry, WebPasswordSaveAsk, WebPermissionAsk, WebRecordingEvent, WebRecordingSnapshot, WebRecordingStep, WebShortcutEvent, WebViewState } from '@shared/webBrowser';
 import type { RaceEventEnvelope } from '@shared/race';
+import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 
 // 首帧主题注入：主进程建窗时已解析出实际外观（light/white/dark），经
 // additionalArguments 传到这里。必须在页面脚本执行前同步设置
@@ -500,6 +501,12 @@ const api: CyberSlotsApi = {
   remoteQueueOpAck: (opId, ok) => ipcRenderer.invoke(IPC.remoteQueueOpAck, opId, ok),
   logsDir: () => ipcRenderer.invoke(IPC.logsDir),
   logsOpenDir: () => ipcRenderer.invoke(IPC.logsOpenDir),
+  deviceGetMetrics: () => ipcRenderer.invoke(IPC.deviceGetMetrics) as Promise<DevicePerformanceMetrics | null>,
+  onDeviceMetrics: (listener) => {
+    const wrapped = (_e: Electron.IpcRendererEvent, metrics: DevicePerformanceMetrics): void => listener(metrics);
+    ipcRenderer.on(IPC.deviceMetrics, wrapped);
+    return () => ipcRenderer.removeListener(IPC.deviceMetrics, wrapped);
+  },
   /** Absolute path of a dropped File (drag-and-drop attachments). */
   getPathForFile: (file) => webUtils.getPathForFile(file),
 };

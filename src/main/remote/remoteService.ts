@@ -54,6 +54,7 @@ import type { DshCatalogService } from '../engine/dsh/DshCatalog';
 import type { CronService } from '../cron/CronService';
 import type { NotificationCenter } from '../notify/NotificationCenter';
 import type { RaceManager } from '../race/RaceManager';
+import { getDeviceMonitor } from '../system/deviceMonitor';
 import { log } from '../log/logger';
 import { decryptSecret, isSecretStorageAvailable } from './secretStore';
 import { DeviceRegistry, RemoteError, tokenFingerprint } from './deviceRegistry';
@@ -72,6 +73,21 @@ import type { ComputerService } from '../computer/ComputerService';
 import { InputUnlockManager } from './inputUnlock';
 import { ScreencastHub } from './screencastHub';
 const SCOPE = 'remote';
+
+/**
+ * 硬件指标推送门（纯函数，便于测试锚定 —— 契约 203）。
+ *
+ * 超载期间每拍都推（手机端要看到实时读数与持续时长）；恢复正常时补推一帧
+ * 收口（否则手机端会停在告警态直到断连）；正常期间不推（2s 一拍全量外发
+ * 是无谓的流量与耗电）。
+ */
+export function shouldPushDeviceMetrics(
+  isOverloaded: boolean,
+  lastOverloadPushed: boolean,
+): { push: boolean; nextOverloadPushed: boolean } {
+  if (isOverloaded) return { push: true, nextOverloadPushed: true };
+  return { push: lastOverloadPushed, nextOverloadPushed: false };
+}
 
 /** 未认证 conn 的 auth 完成期限。 */
 const UNAUTH_TIMEOUT_MS = 15_000;
@@ -214,6 +230,7 @@ export class RemoteService {
   private runtimeCacheEngine = new Map<string, string>();
   private runtimePushedJson = new Map<string, string>();
   /** 渲染层推送的排队队列镜像（sessionId → 投影）：session.getQueued 拉取用。 */
+  private offDeviceMetrics?: () => void;
   private queueMirror = new Map<string, RemoteQueuedItem[]>();
 
   private eventQueue: EngineEventEnvelope[] = [];
@@ -312,6 +329,14 @@ export class RemoteService {
     // 多目标批量任务的运行台账变更（run/item 每次状态迁移）→ 全量推手机端，
     // 与桌面 cron:runs-changed 同源；dispose 时摘除。
     this.cronRunsChangedUnsubscribe = deps.cron.onRunsChanged(() => this.rpc.pushCronRunsUpdated());
+    // 硬件指标推送门（纯函数，见 shouldPushDeviceMetrics）：超载期间每拍都推
+    // （手机端要看到实时读数），恢复正常时补推一帧收口，正常期间不推（省流量）。
+    let lastOverloadPushed = false;
+    this.offDeviceMetrics = getDeviceMonitor().onMetrics((metrics) => {
+      const decision = shouldPushDeviceMetrics(metrics.isOverloaded, lastOverloadPushed);
+      lastOverloadPushed = decision.nextOverloadPushed;
+      if (decision.push) this.push('device.metrics', metrics);
+    });
     // 系统唤醒/解锁：半开 TCP 不会自动触发 close，按 keepalive 活性立即判死重连。
     powerMonitor.on('resume', this.onPowerWake);
     powerMonitor.on('unlock-screen', this.onPowerWake);
@@ -474,6 +499,8 @@ export class RemoteService {
     this.cronChangedUnsubscribe = undefined;
     this.cronRunsChangedUnsubscribe?.();
     this.cronRunsChangedUnsubscribe = undefined;
+    this.offDeviceMetrics?.();
+    this.offDeviceMetrics = undefined;
     this.attachedTerminals.clear();
     this.lanRelay?.dispose();
     for (const leg of this.legs.values()) leg.dispose();
@@ -808,6 +835,10 @@ export class RemoteService {
       // 多归候选列表：手机端每次认证成功即刷新地址切换列表（含主地址与 LAN 地址）。
       relays: this.advertisedRelayUrls(),
     });
+    const latestMetrics = getDeviceMonitor().getLatestMetrics();
+    if (latestMetrics) {
+      this.pushTo(conn.connId, 'device.metrics', latestMetrics);
+    }
   }
 
   // ------------------------------------------------------------- responses

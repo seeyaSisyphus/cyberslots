@@ -1151,12 +1151,23 @@ export interface MobileTranslations {
   liveRotate: string;
   liveRotateExit: string;
 
+  // 绝不落对话流 —— 旧实现写系统公告，换回大模型后历史仍残留误导）。
+  // 键名与桌面同名，占位符由 test/i18nParity.test.ts 自动比对。
+
   // 文件预览 —— 磁盘文件已被删除（orphan 态；键名与桌面 fpDeleted* 同名，
   // 占位符由 test/i18nParity.test.ts 自动比对）
   fpDeletedDirty: string;
   fpDeletedClean: string;
   fpDeletedSave: string;
   fpDeletedDiscard: string;
+  // 电脑硬件性能高负载告警（占位符与桌面端一致）
+  deviceOverloadTitle: string;
+  deviceOverloadCpu: string;
+  deviceOverloadMemory: string;
+  deviceOverloadCores: string;
+  deviceOverloadUsedMem: string;
+  deviceOverloadTotalMem: string;
+  deviceOverloadTip: string;
 }
 
 export type MobileMsgKey = keyof MobileTranslations;

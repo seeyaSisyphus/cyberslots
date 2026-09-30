@@ -8,6 +8,7 @@
 
 import { create } from 'zustand';
 import { createJSONStorage, persist } from 'zustand/middleware';
+import type { DevicePerformanceMetrics } from '@shared/deviceMetrics';
 
 import { t } from '../i18n';
 import { subscribeForeground } from '../hooks/useForeground';
@@ -45,7 +46,7 @@ import type {
   CronRailDecision,
   WorktreePendingSummary,
 } from '../rpc/protocol';
-import { RpcClient, RpcError } from '../rpc/client';
+import { RpcClient, RpcError, type ClientState } from '../rpc/client';
 import { rpcErrorMessage } from '../rpc/errors';
 import { BOOT_MARKS } from '@shared/bootTrace';
 import { ackBootVerdicts, clearNavTrail, mark, readNavTrail, takeBootVerdicts } from '../log/bootTrace';
@@ -155,6 +156,7 @@ interface RemoteStore extends PersistedState {
   /** 最近一次 device.ping 往返延迟（ms；断线 null）——首页「已连接 · Nms」。 */
   latencyMs: number | null;
   // 数据（全量替换）
+  deviceMetrics: DevicePerformanceMetrics | null;
   /** session.list 至少成功拉取过一次：会话页据此区分「未加载」与「真不存在」，
    *  防 F5 直达详情页时拿空列表误判成「会话已删除」。 */
   sessionsLoaded: boolean;
@@ -459,6 +461,7 @@ export const useRemoteStore = create<RemoteStore>()(
       replacedNotice: false,
       hostInfo: null,
       latencyMs: null,
+      deviceMetrics: null,
       sessionsLoaded: false,
       pendingMergeOnly: false,
       pendingMerge: null,
@@ -567,7 +570,7 @@ export const useRemoteStore = create<RemoteStore>()(
         }
         client.clearToken();
         client.disconnect();
-        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
+        set({ deviceToken: '', deviceId: '', relayCandidates: [], hostInfo: null, deviceMetrics: null, sessionsLoaded: false, sessions: [], archivedLoaded: false, archivedSessions: [], digests: {}, approvals: [], notifications: [], crons: [], cronRuns: [], races: [], racesLoaded: false, raceDefaults: null, raceMessages: {}, raceArtifacts: {}, messageBodies: {}, drafts: {}, draftImages: {}, draftFiles: {}, toolActivity: {}, subagentApply: {} });
       },
 
       refreshAll: async () => {
@@ -1209,6 +1212,10 @@ export const useRemoteStore = create<RemoteStore>()(
       handleEvent: (method, paramsRaw) => {
         const p = (paramsRaw ?? {}) as Record<string, unknown>;
         switch (method) {
+          case 'device.metrics': {
+            set({ deviceMetrics: p as unknown as DevicePerformanceMetrics });
+            break;
+          }
           case 'settings.updated': {
             // 桌面侧任意来源的设置变更（桌面设置页、手机端另一设备）→ 权威投影直接覆盖：
             // 否则本机 store 会拿着旧快照继续渲染/回写，跨端互相覆盖。
@@ -1623,10 +1630,22 @@ async function flushBootVerdicts(): Promise<void> {
   }
 }
 
+/**
+ * 连接状态 → store 补丁（纯函数，便于测试锚定）。
+ *
+ * 链路不在位时清掉硬件告警投影：该指示器表达的是主机「当前」状态，断连期间
+ * 推送到不了（remoteService.push 只走 authed conn），冻结的旧读数会把
+ * 「电脑高负载」无限期挂在手机端（主机退出/崩溃后尤其误导）。
+ * 重连时 auth 补推会立即带回最新快照，恢复判定不依赖这条清理。
+ */
+export function connStatePatch(state: ClientState): { connState: ClientState; deviceMetrics?: null } {
+  return state === 'ready' ? { connState: state } : { connState: state, deviceMetrics: null };
+}
+
 function ensureClientWiring(): void {
   if (!wiringDone) {
     wiringDone = true;
-    client.onState((st) => useRemoteStore.setState({ connState: st }));
+    client.onState((st) => useRemoteStore.setState(connStatePatch(st)));
     // 日志上报出口：连接 ready 即挂上（早于任何业务 RPC）。不用 hydrated 门控 ——
     // 水合是异步的，首屏日志会在门控打开前积压甚至丢上下文。
     // 挂上时顺带把上次异常启动的面包屑送出去（闪退发生在 auth 之前，只能下次启动回传）。

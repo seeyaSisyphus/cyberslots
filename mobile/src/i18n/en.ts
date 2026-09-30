@@ -1142,4 +1142,12 @@ export const en: MobileTranslations = {
   fpDeletedClean: 'This file was deleted from disk.',
   fpDeletedSave: 'Save & recreate',
   fpDeletedDiscard: 'Discard & close',
+
+  deviceOverloadTitle: 'Host device under heavy load ({s}s sustained)',
+  deviceOverloadCpu: 'CPU Usage',
+  deviceOverloadMemory: 'Physical Memory',
+  deviceOverloadCores: '({n} cores)',
+  deviceOverloadUsedMem: 'Used {v} GB',
+  deviceOverloadTotalMem: 'Total {v} GB',
+  deviceOverloadTip: 'May cause slower local builds, code generation, or tool execution',
 };

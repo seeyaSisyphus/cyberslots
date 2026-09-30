@@ -192,6 +192,11 @@ export const zh = {
   justNow: "刚刚",
   errUiCrash: "界面渲染出错（已隔离，应用仍在运行）",
   errUiRetry: "重试渲染",
+  deviceOverloadTitle: "电脑高负载运转中（持续 {s} 秒）",
+  deviceOverloadCpu: "CPU 使用率",
+  deviceOverloadMemory: "物理内存",
+  deviceOverloadCores: "({n} 核)",
+  deviceOverloadTip: "可能导致本地编译、代码生成或工具执行变慢",
 };
 
 export const en: Record<keyof typeof zh, string> = {
@@ -382,5 +387,10 @@ export const en: Record<keyof typeof zh, string> = {
   compatNewEntries: " (new engine-compat diagnostics entries)",
   justNow: "now",
   errUiCrash: "UI render error (isolated — the app is still running)",
+  deviceOverloadTitle: "Host device under heavy load ({s}s sustained)",
+  deviceOverloadCpu: "CPU Usage",
+  deviceOverloadMemory: "Physical Memory",
+  deviceOverloadCores: "({n} cores)",
+  deviceOverloadTip: "May cause slower local builds, code generation, or tool execution",
   errUiRetry: "Retry render",
 };
