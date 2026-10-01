@@ -613,6 +613,35 @@ describe('手机端子代理卡头自适应双行与展开箭头去重', () => {
     // 与卡头的区分改由底衬承担（不再靠那条线）。
     expect(progressRow!.className).toContain('bg-bg-canvas/30');
   });
+
+  it('单行无执行行且未展开时不渲染底边流光 card-sweep，仅在有执行行或展开分行时显示', async () => {
+    // 1. 单行进行中卡（无 progress.line 且未展开，如刚派发的后台子代理）
+    const singleLineActive: ToolCallMsg = {
+      ...BASE,
+      status: 'in_progress',
+      task: { background: true, taskPrompt: 'AUDIT_PROMPT' },
+    };
+    const el = await render(singleLineActive);
+    expect(el.querySelector('.card-sweep')).toBeNull();
+
+    // 2. 点击展开后分行：展开区出现，卡头底缘出现 card-sweep 流光作为分界线
+    const headerBtn = el.querySelector('button');
+    expect(headerBtn).toBeTruthy();
+    await act(async () => {
+      headerBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.querySelector('.card-sweep')).toBeTruthy();
+
+    // 3. 再次点击折叠收起：恢复单行，card-sweep 再次消失
+    await act(async () => {
+      headerBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.querySelector('.card-sweep')).toBeNull();
+
+    // 4. 有 progress.line 时即使未展开，因存在执行状态小行分行，card-sweep 正常渲染
+    const withProgress = await render(RUNNING);
+    expect(withProgress.querySelector('.card-sweep')).toBeTruthy();
+  });
 });
 
 describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / 结束无标）', () => {
@@ -634,6 +663,13 @@ describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / �
     // 绘制盒 20 device px vs 邻居 18；加上后三者同为 18。
     // 反例自检：删掉 `ring-inset` 即红（实测见 scripts/subagent-badge-probe.cjs --revert-ring）。
     expect(badge?.className).toContain('ring-inset');
+    // 文字上下留白视觉居中对称：采用 font-sans 消除 monospace baseline 下沉，
+    // 配套 pt-px pb-[3px] 补偿字形视心差额，保持 4px 总 padding 与兄弟 chip 等高（18px）。
+    // 反例自检：改回 py-0.5 或漏掉 font-sans 即红。
+    expect(badge?.className).toContain('font-sans');
+    expect(badge?.className).toContain('pt-px');
+    expect(badge?.className).toContain('pb-[3px]');
+    expect(badge?.className).not.toContain('py-0.5');
     // 与微标同时在场：星轨公转动效必须在运行期存在（「运行中」从词面移除的前提）。
     expect(el.querySelector('.engine-orbit-ring')).toBeTruthy();
   });
@@ -650,6 +686,10 @@ describe('手机端子代理执行态微标（运行中 / 已派发不跟踪 / �
     expect(badge?.getAttribute('data-badge-kind')).toBe('bg-detached');
     expect(badge?.textContent).toContain('not tracked');
     expect(badge?.className).toContain('bg-bg-hover');
+    expect(badge?.className).toContain('font-sans');
+    expect(badge?.className).toContain('pt-px');
+    expect(badge?.className).toContain('pb-[3px]');
+    expect(badge?.className).not.toContain('py-0.5');
   });
 
   it('无终态通道的卡结束后 → 同样清标', async () => {
