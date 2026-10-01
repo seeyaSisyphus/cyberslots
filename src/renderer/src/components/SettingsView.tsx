@@ -858,6 +858,13 @@ function GeneralPane({ settings, commit }: PaneProps): JSX.Element {
               {t('settingsContextMenuMismatch')}
             </span>
           )}
+          {/* 查询失败 ≠ 未启用：开关展示的是偏好回退值，必须提示「状态未知」。 */}
+          {contextMenu?.queryFailed && (
+            <span className="flex items-center gap-1 rounded-md bg-warn/10 px-2 py-0.5 text-[11px] text-warn">
+              <CircleAlert size={12} className="shrink-0" />
+              {t('settingsContextMenuQueryFailed')}
+            </span>
+          )}
         </div>
         <p className="text-[11px] leading-5 text-ink-faint">
           {contextMenu?.supported ? t('settingsContextMenuHint') : t('settingsContextMenuNotSupported')}
@@ -4960,6 +4967,7 @@ const SHORTCUT_GROUPS: Array<{ titleKey: MsgKey; items: Array<{ keys: string[]; 
       { keys: ['Ctrl+`'], key: 'shortcutToggleSidebar' },
       { keys: ['Ctrl+,'], key: 'shortcutOpenSettings' },
       { keys: ['Ctrl+F'], key: 'shortcutSearch' },
+      { keys: ['Ctrl+Shift+F'], key: 'shortcutWorkspaceSearch' },
       { keys: ['Ctrl+S'], key: 'shortcutSaveFile' },
       { keys: ['Ctrl+A'], key: 'shortcutSelectAllFile' },
       { keys: ['Alt+↑', 'Alt+↓'], key: 'shortcutCycleSession' },

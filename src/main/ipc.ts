@@ -43,8 +43,8 @@ import { fetchAntigravityCatalog } from './engine/antigravity/resolveAntigravity
 import { listAgyAccounts, listAgyImportCandidates, importAgyAccounts, importAgyAccountsFromFile, removeAgyAccount, switchAgyAccount, queryAgyQuota, queryActiveAgyQuota } from './engine/antigravity/agyAccounts';
 import { applyWindowTheme } from './windowTheme';
 import { clampZoom, loginItemStatus, setLoginItemEnabled, setZoomFactor } from './windowState';
-import { disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
-import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, writeFileChecked } from './fs/fsService';
+import { contextMenuLabel, disableContextMenu, enableContextMenu, getContextMenuStatus } from './platform/contextMenu';
+import { copyEntry, createEntry, deleteEntry, detectOpeners, gitBaseContent, gitStatusWithIgnored, importPaths, isDirectory, listTree, moveEntry, openIn, pathExists, readFilePreview, renameEntry, resolveWorkspaceFile, saveTempAttachment, searchWorkspaceText, writeFileChecked } from './fs/fsService';
 import { clearWatcher, initFileWatcher, setWatchedFiles } from './fs/fileWatcher';
 import { compatAudit } from './engine/compatAudit';
 import { inlineImageDataUrl } from './engine/attachments';
@@ -443,18 +443,16 @@ export function registerIpc(
   });
   handle(IPC.appLoginItemGet, () => loginItemStatus());
   handle(IPC.appLoginItemSet, (_e, enabled: boolean) => setLoginItemEnabled(!!enabled));
-  handle(IPC.appContextMenuGet, () => getContextMenuStatus());
+  // 查询失败（reg.exe 超时/被拦截）时 enabled 回退到用户偏好并带 queryFailed，
+  // 渲染层据其提示「状态未知」—— 严禁把未知态谎报成「关」。
+  handle(IPC.appContextMenuGet, () => getContextMenuStatus(settings.get().contextMenuEnabled === true));
   handle(IPC.appContextMenuSet, async (_e, enabled: boolean) => {
-    if (enabled) {
-      const lang = settings.get().language;
-      const label = lang === 'en' ? 'Open with CyberSlots' : '通过 CyberSlots 打开';
-      await enableContextMenu(label);
-      settings.set({ contextMenuEnabled: true });
-    } else {
-      await disableContextMenu();
-      settings.set({ contextMenuEnabled: false });
-    }
-    return getContextMenuStatus();
+    const res = enabled
+      ? await enableContextMenu(contextMenuLabel(settings.get().language))
+      : await disableContextMenu();
+    // 注册/注销成功才落偏好；失败保持原值，由返回的实时状态驱动开关回落。
+    if (res.success) settings.set({ contextMenuEnabled: enabled });
+    return getContextMenuStatus(enabled);
   });
   handle(IPC.appZoomGet, () => clampZoom(settings.get().zoomFactor));
   // 缩放落地后的内置浏览器重算由 windowState 的 hook 统一负责（见 setZoomFactor 注释）。
@@ -655,6 +653,7 @@ export function registerIpc(
   handle(IPC.fsBrowse, (_e, p?: string) => (p ? listDirs(p) : listRoots()));
   handle(IPC.fsTree, (_e, root: string, sub?: string) => listTree(root, sub));
   handle(IPC.fsRead, (_e, path: string, full?: boolean) => readFilePreview(path, full));
+  handle(IPC.fsSearch, (_e, root: string, req?: FsSearchRequest) => searchWorkspaceText(root, req));
   handle(IPC.fsWrite, (_e, path: string, text: string, root: string) =>
     writeFileChecked(path, text, root, settings.get().fsGuard),
   );

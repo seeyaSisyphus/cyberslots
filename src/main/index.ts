@@ -31,6 +31,7 @@ import { refreshModelPricing } from './usage/pricing';
 import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
+import { ensureContextMenuRegistration } from './platform/contextMenu';
 import { setPersistErrorNotifier } from './util/atomicFile';
 import { initRemoteService, registerRemoteIpc } from './remote';
 import { toPublicSettings } from './remote/settingsProjection';
@@ -530,6 +531,9 @@ function startApp(): void {
     setLogRetentionDays(settings.get().logRetentionDays);
     sweepOldShards();
     setMainLang(settings.get().language);
+    // 右键菜单启动自愈：偏好开启但注册表键被清理软件误删/换机丢失（或路径漂移）时
+    // 静默重注册对齐；查询失败/未开启不动注册表，失败只记日志不阻塞启动。
+    void ensureContextMenuRegistration(settings.get().contextMenuEnabled === true, settings.get().language);
     initNotificationCenter(settings, () => mainWindow);
     // 落盘失败（典型 ENOSPC）一等告警出口：通知中心（2026-09-15 磁盘写满事故
     // 曾 45 分钟 304 次写入失败无人知晓，最终截断 settings.json）。

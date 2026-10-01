@@ -161,6 +161,27 @@ export type SessionStatus =
  *  在审批弹窗上替用户回车。 */
 export type PromptOrigin = 'user' | 'auto';
 
+/** `SessionManager.prompt()` 的投递结果。
+ *
+ *  为什么需要它（2026-10-01 幽灵提问 + cron 假成功事故）：投递期被中止时
+ *  `prompt()` 曾静默 resolve —— 调用方一律以为「发出去了」。程序化调用方
+ *  （cron / 赛马 / 自动续跑）据此记 `lastResult='ok'` 并发成功通知，而引擎
+ *  根本没跑；渲染层则留下一条永不收敛的乐观气泡。
+ *
+ *  语义：`delivered === false` 表示**引擎必然没收到**这条消息（`adapter.prompt`
+ *  未被调用）。此时若 `persisted === true`，主进程已把该条用户消息回滚出库
+ *  （与 setGoal 失败回滚同语义），调用方不应再把它当作已发生的提问。 */
+export interface PromptDeliveryResult {
+  /** 是否已交到引擎（`adapter.prompt/command/promptSkill` 被调用）。 */
+  delivered: boolean;
+  /** 未送达的原因（delivered=true 时缺省）。 */
+  reason?: 'aborted' | 'superseded';
+  /** 中止时该条用户消息是否曾落库（落库即回滚，供调用方如实记账）。 */
+  persisted?: boolean;
+  /** 中止发生的阶段（判别用）。 */
+  phase?: 'runtime' | 'marking' | 'vision' | 'history' | 'appended';
+}
+
 /** 自动发送被安全门拦截的错误哨兵（嵌在 Error.message 里，主/渲染层据此识别）。 */
 export const AUTOMATED_PROMPT_BLOCKED = 'AUTOMATED_PROMPT_BLOCKED';
 
@@ -591,8 +612,21 @@ export interface AnnotationSelection {
   recording?: WebRecordingStep[];
 }
 
-/** 输入框/历史气泡里可挂载的选区引用：文件选区、终端选区或浏览器批注。 */
-export type ChatSelection = CodeSelection | TerminalSelection | AnnotationSelection;
+/** 赛马环节产物引用：方案/反驳/审计/初审等快照进入输入框，发送后渲染为魔法贴。
+ *  artifactKind 词汇表仅桌面本地使用；RPC 侧另有 RemoteRaceArtifactKind
+ * （'preJudgeDetail' 对应此处 'preJudge'）—— 两侧独立演化，跨侧使用必须显式映射。 */
+export interface RaceArtifactSelection {
+  id: string;
+  kind: 'race_artifact';
+  raceId: string;
+  artifactKind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit';
+  title: string;
+  roleLabel?: string;
+  text: string;
+}
+
+/** 输入框/历史气泡里可挂载的选区引用：文件选区、终端选区、浏览器批注或赛马产物。 */
+export type ChatSelection = CodeSelection | TerminalSelection | AnnotationSelection | RaceArtifactSelection;
 
 /** 排队待发送的消息（渲染层 outbox）：回合结束后自动补发；
  *  经 userData/outbox.json 持久化，应用重启不丢失。 */
@@ -1576,6 +1610,30 @@ export type EngineEvent =
    *  与 markPlanImplemented 的 sessionPlanImplemented 同模式：主进程直写磁盘必须
    *  同步渲染层内存，否则打开中的会话看不到，且下次防抖落盘会用旧内存把它盖掉。 */
   | { type: 'session.noteAppended'; message: UnifiedMessage }
+  /** 投递期中止（用户点停止 / 会话关闭 / 回退重置引擎）：该 prompt 尚未交到
+   *  adapter（`markDispatched()` 未执行），引擎**必然没收到**这条消息。
+   *
+   *  为什么必须有这条事件（2026-10-01 幽灵提问事故）：主进程落库点在
+   *  `await runtime`（引擎冷启，实测可达 8s+）**之后**，投递期被中止时
+   *  `appendUser()` 从未执行，而 `prompt()` 的取消分支又静默 resolve ——
+   *  渲染层无从得知「这条没发出去」，乐观气泡永驻成幽灵，用户点它的回退入口
+   *  即报「未找到该提问」（库里根本没有该 id）。
+   *
+   *  `persisted` 区分两种子形态（两者此前在日志里完全同形）：
+   *   - `false`：消息从未落库（中止发生在 `await runtime`/路由解析期）→
+   *     主进程已确认库中无此条，渲染层须撤下气泡并把内容回填输入框；
+   *   - `true`：消息已落库但未送达引擎（中止发生在落库之后、`markDispatched()`
+   *     之前的 marking/视觉转写/历史补注期）→ 主进程已回滚该条（与 setGoal
+   *     失败回滚同语义），渲染层同样撤气泡并回填。 */
+  | {
+      type: 'session.dispatchAborted';
+      messageId?: string;
+      origin: PromptOrigin;
+      /** 该条用户消息是否曾在权威消息库中落库（回滚前的状态）。 */
+      persisted: boolean;
+      /** 中止发生的阶段（判别用；'appended' = 已落库）。 */
+      phase: 'runtime' | 'marking' | 'vision' | 'history' | 'appended';
+    }
   /** 视觉转写进度（瞬态状态提示，不进消息流、不落盘）——active=true 期间渲染层
    *  在流末尾显示「正在转写图片 done/total」；active=false 清除。done/total 为
    *  当条消息图片与历史补注图片两批的合计；转写开始（done=0）即推首帧。
@@ -2910,6 +2968,9 @@ export interface ContextMenuStatus {
   registeredPath?: string;
   /** 当前程序可执行文件实际路径。 */
   currentPath: string;
+  /** 注册表查询失败（reg.exe 超时/被安全软件拦截等）：enabled 是用户偏好回退值
+   *  而非实测，状态未知。消费端必须据此提示，严禁把未知态谎报成「关」。 */
+  queryFailed?: boolean;
 }
 // ------------------------------------------------------------ remote control
 
