@@ -6,8 +6,9 @@
 
 import { useEffect, useRef, useState } from 'react';
 import ColumnOverlay from './ColumnOverlay';
-import { ChevronLeft, ChevronRight, Image as ImageIcon, X } from 'lucide-react';
+import { ChevronLeft, ChevronRight, CircleHelp, Image as ImageIcon, X } from 'lucide-react';
 import { BrandHero } from './brand';
+import { Tip } from './Tip';
 
 import { useT } from '../i18n';
 import { useChatStore, type DraftAttachment } from '../store/chatStore';
@@ -153,6 +154,7 @@ export function Lightbox({
   }
 
   const [view, setView] = useState<ZoomView>(FIT_VIEW);
+  const [dragging, setDragging] = useState(false);
   const viewportRef = useRef<HTMLDivElement>(null);
   const dragRef = useRef<{ px: number; py: number } | null>(null);
 
@@ -216,7 +218,8 @@ export function Lightbox({
 
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     dragRef.current = { px: e.clientX, py: e.clientY };
-    e.currentTarget.setPointerCapture(e.pointerId);
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    setDragging(true);
   };
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>): void => {
     const d = dragRef.current;
@@ -229,6 +232,7 @@ export function Lightbox({
   };
   const endDrag = (): void => {
     dragRef.current = null;
+    setDragging(false);
   };
 
   if (!mounted) return null;
@@ -308,8 +312,13 @@ export function Lightbox({
           )}
         </div>
 
-        {/* 顶部中央悬浮控制岛（HUD）：去通栏硬线，轻透毛玻璃胶囊 */}
-        <div className="pointer-events-none absolute inset-x-12 top-2.5 z-10 flex justify-center">
+        {/* 底部中央悬浮控制岛（HUD）：去通栏硬线，极简轻量化胶囊，避让顶部正文，拖拽平移时智能淡出 */}
+        <div
+          data-testid="lightbox-hud"
+          className={`pointer-events-none absolute inset-x-12 bottom-3 z-10 flex justify-center transition-opacity duration-200 ${
+            dragging ? 'opacity-0' : 'opacity-100'
+          }`}
+        >
           <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-full border border-line/60 bg-bg/85 px-3 py-1 shadow-lg backdrop-blur-md text-ui text-ink-faint">
             <span className="w-11 tabular-nums font-mono text-xs text-ink">{Math.round(view.scale * 100)}%</span>
             <span className="h-3 w-px bg-line/60" />
@@ -327,7 +336,15 @@ export function Lightbox({
               </>
             )}
             <span className="h-3 w-px bg-line/60" />
-            <span className="truncate text-[11px] text-ink-faint">{t('lightboxHint')}</span>
+            <Tip content={t('lightboxHint')} side="top">
+              <button
+                type="button"
+                aria-label={t('lightboxHint')}
+                className="flex items-center text-ink-faint transition hover:text-ink"
+              >
+                <CircleHelp size={13} />
+              </button>
+            </Tip>
           </div>
         </div>
 

@@ -92,10 +92,12 @@ const nextIdx = curIdx != null ? stepTo(curIdx, 1) : null;
 2. **全局键盘 ←→ 翻页与编辑区守卫让位**：
    - 注册全局 `keydown` 监听，按下 `ArrowLeft` 切换上一张、`ArrowRight` 切换下一张；
    - 内置 `inEditableTarget` 焦点守卫：当用户焦点处于输入框（`INPUT` / `TEXTAREA` / `isContentEditable`）时，方向键主动让位给文本光标移动，绝不抢焦。
-3. **顶部悬浮控制岛（HUD 胶囊 · 2026-10-01 现代化重构）**：
+3. **底部轻量悬浮控制岛（HUD 胶囊 · 2026-10-01 现代化重构）**：
    - 彻底移除原 40px 高度、带 `border-b border-line` 的水平横切线；视口 100% 满高通铺占满整个 `rounded-modal`（24px）卡片，视界完全沉浸通透；
-   - 顶部中央挂载轻透毛玻璃悬浮控制岛（`pointer-events-none absolute inset-x-12 top-2.5 z-10 flex justify-center` 搭配内层 `pointer-events-auto rounded-full backdrop-blur-md bg-bg/85`），左右保留 48px 安全区防遮挡右上角，胶囊外点击与拖拽 100% 穿透至底层视口；
-   - 胶囊内部紧凑集成等宽等高缩放百分比、重置按钮、等宽多图计数及自适应截断提示词；多图时展示等宽对齐的工整数字胶囊 `{dispIdx + 1} / {dispCount}`（`tabular-nums text-ink-soft`），单图时自动隐去。
+   - 底部中央挂载轻透毛玻璃轻量悬浮控制岛（`pointer-events-none absolute inset-x-12 bottom-3 z-10 flex justify-center` 搭配内层 `pointer-events-auto rounded-full backdrop-blur-md bg-bg/85`），彻底释放图片顶部标题与代码核心视口；
+   - 胶囊极致瘦身（从近 400px 收敛至 ~150px），快捷操作提示收拢至胶囊末尾 `CircleHelp` 图标并通过 `<Tip content={t('lightboxHint')} side="top">` 按需悬浮查看，不再常驻占据视窗；
+   - 挂载交互避让状态机：用户拖拽平移图片时通过 `dragging ? 'opacity-0' : 'opacity-100'`（`transition-opacity duration-200`）智能淡出避让，松手后自然恢复，胶囊外点击与拖拽 100% 穿透至底层视口；
+   - 多图时展示等宽对齐的工整数字胶囊 `{dispIdx + 1} / {dispCount}`（`tabular-nums text-ink-soft`），单图时自动隐去。
 4. **右上角同心圆角关闭按钮（对齐输入框发送按钮同心圆环律 · 2026-10-01，契约 293）**：
    - 彻底终结关闭按钮被矮通栏 Flex 垂直居中绑架产生的顶 6px / 右 12px 偏心失衡；
    - 关闭按钮升级为 32px 1:1 正圆（`h-8 w-8`，半径 16px），使用 `absolute right-2 top-2 z-10` 绝对定位，顶边距与右边距严格对称恒定为 8px；

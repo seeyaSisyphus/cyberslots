@@ -225,12 +225,35 @@ describe('Lightbox 画廊切换', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('渲染顶部悬浮 HUD 胶囊与操作提示', () => {
+  it('渲染底部轻量悬浮 HUD 胶囊与操作提示按钮', () => {
     const host = renderLightbox(
       <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
     );
+    const hud = host.querySelector<HTMLDivElement>('[data-testid="lightbox-hud"]');
+    expect(hud).not.toBeNull();
+    expect(hud!.className).toContain('bottom-3');
     expect(host.textContent).toContain('100%');
     expect(host.textContent).toContain(translate('reset'));
-    expect(host.textContent).toContain(translate('lightboxHint'));
+    const hintBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate('lightboxHint')}"]`);
+    expect(hintBtn).not.toBeNull();
+  });
+
+  it('拖拽平移时底部 HUD 智能淡出避让画面，松手后恢复显示', () => {
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    const viewport = host.querySelector<HTMLDivElement>('.cursor-grab')!;
+    const hud = host.querySelector<HTMLDivElement>('[data-testid="lightbox-hud"]')!;
+    expect(hud.className).toContain('opacity-100');
+
+    act(() => {
+      viewport.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, clientX: 50, clientY: 50 }));
+    });
+    expect(hud.className).toContain('opacity-0');
+
+    act(() => {
+      viewport.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: 70, clientY: 70 }));
+    });
+    expect(hud.className).toContain('opacity-100');
   });
 });
