@@ -1,4 +1,4 @@
-本章 279 个功能模块（编号至 4.296）已按模块拆分为独立文件：
+本章 280 个功能模块（编号至 4.297）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -287,3 +287,4 @@
 | 4.294 移动端归档会话绑定自动任务可见性与暂停态同构（归档绑定任务正常投影下发 · 根除全归档后手机端列表空态 · 任务卡片归档暂停态呈现 · 保存时继承 pausedByArchive · 契约 29 补齐与收口） | [04-294-mobile-cron-archived-bound-visibility-and-paused-parity.md](04-294-mobile-cron-archived-bound-visibility-and-paused-parity.md) |
 | 4.295 切模型即时同步上下文窗口与自动降切宽限（主模型优先择取 · Claude 习得窗口表 · 降切公告跨端落盘 · 契约 285） | [04-295-model-switch-context-window-sync-and-fallback-grace.md](04-295-model-switch-context-window-sync-and-fallback-grace.md) |
 | 4.296 多目标批量自动任务编排与运行台账（双端同构 · 串行 Lazy Fork 与并发窗口信号量 · 目标集实时对账 · 退出中断常驻恢复卡 · 契约 30/32/98/184/286） | [04-296-multi-target-batch-automations-and-run-ledger.md](04-296-multi-target-batch-automations-and-run-ledger.md) |
+| 4.297 跨端非交互层复用体系与 check-reuse 守门机制（纯逻辑/纯数据唯一真源 · 纯函数下沉 @shared · 契约性分叉白名单 · R1 重复定义与 R2 共享纯净性 AST 守卫 · 契约 24/202） | [04-297-cross-end-shared-modules-and-check-reuse-guard.md](04-297-cross-end-shared-modules-and-check-reuse-guard.md) |
