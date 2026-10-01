@@ -2216,7 +2216,27 @@ export class RpcHandler {
     // sidechat 只读护栏（kimi/opencode）：投引擎文本前置只读指令，气泡仍显示原文
     // （对齐桌面 sendPromptTo 的 enginePrefix 语义；codex 分支由 plan 模式硬隔离）。
     const engineText = meta.sidechat && sidechatNeedsGuard(meta.engine) ? `${SIDECHAT_GUARD}\n\n${text}` : text;
-    void sessions.prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user').catch(() => undefined);
+    // displayText 显式下发：announceUser 先落的是显示文本，若 prompt 落库仍用
+    // engineText，同 id 的原位替换会把护栏写进气泡（与桌面同一条双轨口径）。
+    // .catch 不再静默吞：投递期被中止/启动失败在手机端本不可见（气泡已由
+    // announceUser 落库，refetch 必命中），但必须留痕才能排查「消息在库里、
+    // 引擎没跑」这一类假成功（字段只含 id 与原因，无正文）。
+    void sessions
+      .prompt(meta.id, engineText, attachmentPaths.length ? attachmentPaths : undefined, effort, messageId, 'user', { displayText: text })
+      .then((delivery) => {
+        if (!delivery.delivered) {
+          log.warn(SCOPE, 'remote send dispatch aborted before reaching engine', {
+            sessionId: meta.id,
+            messageId,
+            reason: delivery.reason,
+            persisted: delivery.persisted,
+            phase: delivery.phase,
+          });
+        }
+      })
+      .catch((err) => {
+        log.error(SCOPE, 'remote send dispatch failed', { sessionId: meta.id, messageId }, err instanceof Error ? err : undefined);
+      });
     log.info(SCOPE, 'session send accepted', { sessionId: meta.id, chars: text.length, attachments: attachmentPaths.length });
 
     const result = { accepted: true as const, messageId };
@@ -2265,7 +2285,11 @@ export class RpcHandler {
       this.autoTitleRemote(meta.id, objective, goalFileRefPaths);
       sessions.announceUser(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId, { sentAsGoal: true });
       try {
-        await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined);
+        // userMessageId 必须传：setGoalInner 落库后若投递失败会按该 id 回滚这条
+        // 「Sent as goal」气泡。旧实现漏传 → 守卫不成立 → 手机端报失败并撤气泡、
+        // 而**桌面库里那条气泡仍在**，用户按提示重发即产生第二条同文本消息
+        //（2026-10-01 审核发现的「已落库却报失败」错位）。
+        await sessions.setGoal(meta.id, objective, attachmentPaths.length ? attachmentPaths : undefined, messageId);
       } catch (err) {
         // 业务错误透传 message（同 sessionUndo 的 4000 模式）：kimi「已有进行中的
         // Goal，请先停止当前回合再改目标」/「引擎不支持原生 Goal」这类可操作指导

@@ -8,12 +8,12 @@ import { app } from 'electron';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { rename as renameAsync, mkdir as mkdirAsync, stat as statAsync, writeFile as writeFileAsync } from 'node:fs/promises';
+import { mkdir as mkdirAsync, stat as statAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
 import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
@@ -50,7 +50,7 @@ import { MessageStore } from './messageStore';
 import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
 import { log } from '../log/logger';
-import { writeJsonAtomicSync } from '../util/atomicFile';
+import { writeJsonAtomicSync, writeJsonAtomic } from '../util/atomicFile';
 import { entryCurrency, estimateRowCost, estimateRowCostUsd, findPricing, pricingTable } from '../usage/pricing';
 import { UsageLedger, usageRowFpVariants, type LedgerEngineId, type UsageRow } from '../usage/usageLedger';
 import { dropPhantomCheckpointRows, type AuthoritativeRow } from '../usage/phantomCheckpointRows';
@@ -1321,16 +1321,24 @@ export class SessionManager {
     }
   }
 
-  private trackPendingDispatchAbort(sessionId: string, ctrl: AbortController): void {
+  /** 在途投递的**判别元数据**（ctrl → 这条投递是谁）：`aborting pending
+   *  dispatch(es)` 只记 count 时，排查「幽灵提问」只能靠 mark 时间戳反推是
+   *  哪条消息被中止（2026-10-01 实测：判定窗口仅 617ms）。带上 userMessageId
+   *  后，一次中止能直接点名到具体消息。 */
+  private readonly pendingDispatchMeta = new Map<AbortController, { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }>();
+
+  private trackPendingDispatchAbort(sessionId: string, ctrl: AbortController, meta?: { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' }): void {
     let set = this.pendingDispatchAborts.get(sessionId);
     if (!set) {
       set = new Set();
       this.pendingDispatchAborts.set(sessionId, set);
     }
     set.add(ctrl);
+    if (meta) this.pendingDispatchMeta.set(ctrl, meta);
   }
 
   private untrackPendingDispatchAbort(sessionId: string, ctrl: AbortController): void {
+    this.pendingDispatchMeta.delete(ctrl);
     const set = this.pendingDispatchAborts.get(sessionId);
     if (!set) return;
     set.delete(ctrl);
@@ -1342,7 +1350,15 @@ export class SessionManager {
   private abortPendingDispatches(sessionId: string): boolean {
     const set = this.pendingDispatchAborts.get(sessionId);
     if (!set?.size) return false;
-    log.info('session', 'aborting pending dispatch(es)', { sessionId, count: set.size });
+    log.info('session', 'aborting pending dispatch(es)', {
+      sessionId,
+      count: set.size,
+      // 被叫停的具体消息（判别幽灵气泡的关键：哪条、什么来源）。
+      targets: [...set]
+        .map((c) => this.pendingDispatchMeta.get(c))
+        .filter((m): m is { userMessageId?: string; kind: 'prompt' | 'steer' | 'goal' } => !!m)
+        .map((m) => ({ id: m.userMessageId, kind: m.kind })),
+    });
     for (const ctrl of set) ctrl.abort();
     return true;
   }
@@ -1699,7 +1715,7 @@ export class SessionManager {
     /** 渲染层组装的完整用户消息字段（选区魔法贴/网页调试卡/赛马结果卡）——主进程据此把
      *  用户消息落库（渲染层不再负责落盘）。 */
     userMsgExtras?: { selections?: ChatSelection[]; webDebugCard?: WebDebugCard; raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult']; displayText?: string },
-  ): Promise<void> {
+  ): Promise<PromptDeliveryResult> {
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请稍候再发送', 'Session is being rolled back — please wait'));
     }
@@ -1717,31 +1733,78 @@ export class SessionManager {
       throw new Error(L('已归档不能继续输入，若需要输入请还原归档', 'This chat is archived — restore it before sending messages'));
     }
     const ctrl = new AbortController();
-    this.trackPendingDispatchAbort(sessionId, ctrl);
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'prompt' });
     const historySkip = new AbortController();
     this.trackHistoryVisionSkip(sessionId, historySkip);
     this.dispatchingBegin(sessionId);
     let dispatched = false;
+    // 投递阶段账本：中止分支要靠它区分「从未落库」与「已落库未送达」两种子形态
+    //（此前两者在日志里完全同形，判别只能靠 changes 台账反推）。
+    let persisted = false;
+    let phase: 'runtime' | 'marking' | 'vision' | 'history' | 'appended' = 'runtime';
+    const dispatchState = {
+      markPersisted: (): void => {
+        persisted = true;
+        phase = 'appended';
+      },
+      setPhase: (next: 'marking' | 'vision' | 'history'): void => {
+        if (!persisted) phase = next;
+      },
+    };
     const markDispatched = (): void => {
       // 已交到引擎：后续「停止」走各 adapter 的回合中断，不再 abort 本信号；
       // 否则 cancel() 会误把下一次 prompt 或正常收尾当成投递期取消吞掉。
       dispatched = true;
       this.untrackPendingDispatchAbort(sessionId, ctrl);
     };
+    let result: PromptDeliveryResult = { delivered: true };
     try {
-      await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, historySkip.signal, userMsgExtras);
+      await this.promptInner(sessionId, text, attachments, effort, userMessageId, origin, ctrl.signal, markDispatched, historySkip.signal, userMsgExtras, dispatchState);
     } catch (err) {
       // 投递期被用户中止 = 预期取消：不再把 rejection 抛给渲染层记 error。
       if (ctrl.signal.aborted && !dispatched) {
-        log.info('session', 'prompt dispatch cancelled before reaching engine', { sessionId });
-        return;
+        // 引擎**必然没收到**这条消息（markDispatched 未执行 ⟹ adapter.prompt 未被
+        // 调用）。已落库的要回滚 —— 否则库里留下一条「发了没人理」的提问：气泡
+        // 是真的、undo 也能成功，但回合永远不会开始，且没有任何 turn.ended/错误
+        // 提示。回滚语义与 setGoal 失败回滚同款（见 setGoalInner 的 catch）。
+        let rolledBack = false;
+        if (persisted && userMessageId) {
+          try {
+            rolledBack = this.messageStore.remove(sessionId, userMessageId);
+          } catch (e) {
+            log.warn('session', 'rollback of aborted prompt message failed', { sessionId, userMessageId }, e instanceof Error ? e : undefined);
+          }
+        }
+        log.info('session', 'prompt dispatch cancelled before reaching engine', {
+          sessionId,
+          userMessageId,
+          persisted,
+          rolledBack,
+          phase,
+          origin,
+        });
+        // 如实告知渲染层（乐观气泡的唯一收敛信号）：撤气泡 + 内容回填输入框。
+        // 不带 messageId 时（cron/race 等主进程来源，无渲染层乐观气泡）事件仍是
+        // 有效信号，渲染层按 id 找不到即幂等跳过。
+        this.forward(sessionId, {
+          type: 'session.dispatchAborted',
+          ...(userMessageId ? { messageId: userMessageId } : {}),
+          origin,
+          persisted,
+          phase,
+        });
+        // 如实回报调用方（程序化来源据此记账，不再假报成功；IPC 侧忽略返回值，
+        // 渲染层的收敛走上面的 session.dispatchAborted 事件）。
+        result = { delivered: false, reason: 'aborted', persisted, phase };
+      } else {
+        throw err;
       }
-      throw err;
     } finally {
       this.untrackPendingDispatchAbort(sessionId, ctrl);
       this.untrackHistoryVisionSkip(sessionId, historySkip);
       this.dispatchingEnd(sessionId);
     }
+    return result;
   }
 
   /** 自动发送门：running/awaiting 拒绝，并记录结构化日志（不落消息正文）。 */
@@ -1773,6 +1836,9 @@ export class SessionManager {
       raceResult?: Extract<UnifiedMessage, { kind: 'user' }>['raceResult'];
       displayText?: string;
     },
+    /** 投递阶段账本（由 prompt() 持有）：落库点回报「已落库」、各等待段回报阶段，
+     *  供中止分支区分「从未落库」与「已落库未送达」。 */
+    dispatchState?: { markPersisted: () => void; setPhase: (p: 'marking' | 'vision' | 'history') => void },
   ): Promise<void> {
     throwIfAborted(signal);
     const historySignal = AbortSignal.any([signal, historySkipSignal]);
@@ -1786,7 +1852,7 @@ export class SessionManager {
      *  用户自己说的话，undo/重发还会在它前面再拼一遍信封（双份快照）。
      *  缺省（主进程来源：cron/race/远程）无机器前缀，text 即显示文本。 */
     const displayText = userMsgExtras?.displayText ?? text;
-    const appendUser = (): void =>
+    const appendUser = (): void => {
       this.appendUserMessageFromPrompt(sessionId, {
         userMessageId,
         text: displayText,
@@ -1795,6 +1861,10 @@ export class SessionManager {
         webDebugCard: userMsgExtras?.webDebugCard,
         raceResult: userMsgExtras?.raceResult,
       });
+      // 落库已发生（或该来源本就不带 id = 无需落库）：回报阶段，中止分支据此
+      // 决定是否回滚（不带 id 的来源没有可回滚的库记录，persisted 语义仍如实）。
+      if (userMessageId) dispatchState?.markPersisted();
+    };
     // 用户一发消息就算续跑：被打断标记即清，跨 slash/正常分支都走这里。
     if (s.meta.interrupted) {
       s.meta.interrupted = undefined;
@@ -2015,11 +2085,13 @@ export class SessionManager {
     try {
       await runtime;
       appendUser();
+      dispatchState?.setPhase('marking');
       await this.abortable(signal, marking ?? Promise.resolve());
       throwIfAborted(signal);
       const deadlineAt = Date.now() + effectiveVisionDeadlineMs(visionCfg());
       this.touch(s.meta);
       if (visionTask) {
+        dispatchState?.setPhase('vision');
         // attachments 非空时 transcribeAttachments 必然返回结果（null 仅用于
         // 无附件分支；此处 if 已保证 visionTask 存在）。
         const fallbackAttachments = this.withoutForcedExtractedDocuments(
@@ -2051,6 +2123,7 @@ export class SessionManager {
       // 顺序固定：本轮图片全部转写完成后才开始历史批 ——「跳过历史转写」
       // 只可能出现在本轮完成之后，不会误伤本轮图片。
       if (this.visionTools && visionCfg().enabled) {
+        dispatchState?.setPhase('history');
         const historyTask = this.buildHistoryImageNote(
           sessionId,
           attachments,
@@ -4103,6 +4176,13 @@ export class SessionManager {
     if (s.meta.status === 'running' || s.meta.status === 'awaiting') {
       throw new Error(L('会话进行中，无法回退', 'Session is busy — cannot undo'));
     }
+    // 投递在途（prompt 已收下、尚未交到引擎）期间拒绝回退：此刻消息可能还没落库
+    //（appendUser 在 await runtime 之后），回退要么找不到它、要么与紧随其后的
+    // 落库写入打架。手机端 RPC 侧早有同款守卫（rpcHandler 的 sessionUndo），
+    // 桌面此前漏了 —— 双端口径必须一致（2026-10-01 幽灵提问事故的守卫面收口）。
+    if (this.isDispatching(sessionId)) {
+      throw new Error(L('会话正在投递消息，请稍候再回退', 'Session is dispatching a message — try again shortly'));
+    }
     if (this.undoingSessions.has(sessionId)) {
       throw new Error(L('会话正在回退，请勿重复操作', 'Session is already being rolled back'));
     }
@@ -4166,6 +4246,18 @@ export class SessionManager {
       // 把刚截掉的提问/回复按 id 拼回视图尾部，用户随后在幽灵气泡上点回退即
       // 报「未找到该提问」（2026-09-23 实测）。先同步冲刷在途合批再发通知。
       this.flushBatchNow();
+      // 广播留痕（此前发送侧与接收侧**两侧全无日志**）：判别「另一端回退后本端
+      // 幽灵」时，`removedIds` 与后续 journal 的 put 取交集即可确定性地判断
+      // 视图是否被迟到信封拼回（成因②/c 的现场证据）。上限 20 条防爆。
+      const removedIds = messages.slice(idx).map((m) => m.id);
+      log.info('session', 'messages truncated broadcast', {
+        sessionId,
+        messageId,
+        kept: truncated.length,
+        removedCount: removedIds.length,
+        removedIds: removedIds.slice(0, 20),
+        delivered: !!(this.target && !this.target.isDestroyed()),
+      });
       if (this.target && !this.target.isDestroyed()) {
         try {
           this.target.send(IPC.sessionMessagesTruncated, { sessionId, messageId });
@@ -4230,7 +4322,7 @@ export class SessionManager {
     // worktree 占用期返回 false：渲染层把该条留在队列/改排队，占用结束自动出队。
     if (this.worktreeOpBlocking(sessionId)) return false;
     const ctrl = new AbortController();
-    this.trackPendingDispatchAbort(sessionId, ctrl);
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId: messageId, kind: 'steer' });
     let dispatched = false;
     const markDispatched = (): void => {
       // 已交到 adapter.steer：后续停止走 adapter.cancel 的回合中断。
@@ -4437,7 +4529,7 @@ export class SessionManager {
     // 之前置位（start() 发生在 ensureRuntime 内部，晚置位等于没保护）。
     this.goalDispatchInFlight.add(sessionId);
     const ctrl = new AbortController();
-    this.trackPendingDispatchAbort(sessionId, ctrl);
+    this.trackPendingDispatchAbort(sessionId, ctrl, { userMessageId, kind: 'goal' });
     this.dispatchingBegin(sessionId);
     let dispatched = false;
     const markDispatched = (): void => {
@@ -4565,6 +4657,18 @@ export class SessionManager {
     } finally {
       if (s.desiredModel === modelId) s.desiredModel = undefined;
     }
+    // 适配器空闲挂起/未启动时不会有任何 models.update 发出（乐观回发只挂在
+    // adapter.setModel 尾部），事件喂的两层快照（runtimeSnaps / 远端
+    // runtimeCache）停留在旧模型、且在 buildRuntimeView 里优先级高于 meta —
+    // 手机端切模型「点了没反应」，回首页再进要靠 warmUp 重启引擎才恢复
+    // （2026-10-01 实测）。成功路径与 setEffort 同形：补快照 + 广播 meta
+    // 补丁，不依赖乐观更新的消费端（手机 runtime 投影）即时对齐；失败路径
+    // 引擎状态未变、两层快照本就是旧值，无需回滚。
+    const knownModels = this.runtimeSnaps.get(sessionId)?.models;
+    this.noteRuntimeSnap(sessionId, {
+      models: { current: modelId, available: knownModels?.available ?? [] },
+    });
+    this.forward(sessionId, { type: 'session.meta', patch: { modelId } });
     this.persistMetas();
   }
 
@@ -4836,24 +4940,28 @@ export class SessionManager {
     const cleanNote = note?.trim();
     if (cleanNote || optionId !== undefined) {
       try {
-        const all = this.getMessages(sessionId);
-        let changed = false;
-        const next = all.map((m) => {
-          if (m.kind === 'ask_user' && m.requestId === requestId) {
-            changed = true;
-            return {
-              ...m,
-              answeredNote: cleanNote || m.answeredNote,
-              answeredOptionId:
-                (Array.isArray(optionId) ? optionId[0] : optionId) ??
-                (cleanNote ? (m.answeredOptionId && m.answeredOptionId !== '__cancelled__' ? m.answeredOptionId : '__note__') : '__cancelled__'),
-              answeredOptionIds: Array.isArray(optionId) ? optionId : m.answeredOptionIds,
-              resolvedAt: Date.now(),
-            };
-          }
-          return m;
-        });
-        if (changed) void this.saveMessages(sessionId, next);
+        // 走 messageStore.patch 按 id 原位更新 —— **不再** `getMessages → map →
+        // saveMessages` 读-改-写全量替换：那是「读快照 + 整包覆写」，窗口内并发
+        // 折叠（引擎事件在主进程同步 fold 落库）产出的新消息会被整包覆盖抹掉
+        //（2026-10-01 审核发现的竞态；patch 只动目标那一条，与并发 fold 安全共存）。
+        const ids = this.getMessages(sessionId)
+          .filter((m) => m.kind === 'ask_user' && m.requestId === requestId)
+          .map((m) => m.id);
+        for (const id of ids) {
+          this.messageStore.patch(sessionId, id, (m) =>
+            m.kind !== 'ask_user' || m.requestId !== requestId
+              ? m
+              : {
+                  ...m,
+                  answeredNote: cleanNote || m.answeredNote,
+                  answeredOptionId:
+                    (Array.isArray(optionId) ? optionId[0] : optionId) ??
+                    (cleanNote ? (m.answeredOptionId && m.answeredOptionId !== '__cancelled__' ? m.answeredOptionId : '__note__') : '__cancelled__'),
+                  answeredOptionIds: Array.isArray(optionId) ? optionId : m.answeredOptionIds,
+                  resolvedAt: Date.now(),
+                },
+          );
+        }
       } catch {
         /* best effort */
       }
@@ -4900,6 +5008,14 @@ export class SessionManager {
         raceResult: opts.raceResult,
         sentAsGoal: opts.sentAsGoal || undefined,
         createdAt: Date.now(),
+      });
+      // 落库留痕（debug 级，避开热路径噪音）：排查「幽灵提问」时要能确定性地回答
+      // 「这条 id 到底进没进库」——旧实现成功路径零日志，只能靠 changes 台账反推，
+      // 而 mark 是 best-effort（8s 超时/影子判拒时会缺失），反推链会断。
+      log.debug('session', 'user message persisted', {
+        sessionId,
+        userMessageId: opts.userMessageId,
+        via: opts.sentAsGoal ? 'goal' : 'prompt',
       });
     } catch (err) {
       log.error('session', 'append user message failed', { sessionId }, err);
@@ -6528,9 +6644,7 @@ export class SessionManager {
     const obj = { version: SessionManager.USAGE_ROW_CACHE_VERSION, entries };
     const run = async (): Promise<void> => {
       try {
-        const tmp = `${file}.tmp`;
-        await writeFileAsync(tmp, JSON.stringify(obj), 'utf8');
-        await renameAsync(tmp, file);
+        await writeJsonAtomic(file, obj);
       } catch (err) {
         log.warn('session', 'failed to persist usage row cache', undefined, err);
       }
@@ -9178,9 +9292,7 @@ export class SessionManager {
     const file = this.metaFile;
     const run = async (): Promise<void> => {
       try {
-        const tmp = `${file}.tmp`;
-        await writeFileAsync(tmp, JSON.stringify(this.list(), null, 2), 'utf8');
-        await renameAsync(tmp, file);
+        await writeJsonAtomic(file, this.list());
       } catch (err) {
         log.error('session', 'persist sessions.json failed', { count: this.sessions.size }, err);
       }
@@ -9253,23 +9365,6 @@ export class SessionManager {
  * 持久化历史里的 tool_call 转圈、待处理授权、进行中计划项永远不会再有
  * 后续事件，重启后必须按终态渲染，否则界面永远停在加载中。
  */
-/** Windows 下 tmp→json 的原子 rename 偶发 EPERM（杀软/索引器短暂占用目标
- *  文件）。退避重试通常几十到几百毫秒内自愈；真失败仍交由上层记日志。 */
-const RENAME_RETRY_DELAYS_MS = [60, 180, 450, 1000];
-
-async function renameWithRetry(tmp: string, file: string): Promise<void> {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      await renameAsync(tmp, file);
-      return;
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      const retriable = process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY');
-      if (!retriable || attempt >= RENAME_RETRY_DELAYS_MS.length) throw err;
-      await new Promise((resolve) => setTimeout(resolve, RENAME_RETRY_DELAYS_MS[attempt]));
-    }
-  }
-}
 
 /** 加载期整理的**唯一入口**（消息库注入此函数，见 `MessageStore` 的
  *  `MessageLoadReconcile`）：把各格历史收敛按固定次序串起来 —— 每格无命中时

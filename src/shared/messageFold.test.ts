@@ -55,6 +55,28 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     expect(out2[0]).toMatchObject({ kind: 'user', id: 'id-1', sentAsGoal: true });
   });
 
+  it('user.echo：同 id 幂等 —— 与 append 通道双到不落两条（幽灵双气泡根因）', () => {
+    // 形态：announceUser（远程直发/cron/赛马，携带 messageId）先落，随后 prompt
+    // 通道的 appendUserMessageFromPrompt 以**同一 id** 再落一次 —— 合法双通道。
+    // 旧实现无条件追加 → 内存/磁盘真落两条同 id（视图侧被 tolerant put 按 id
+    // 原位替换而看不出，快照写盘后下次水合即显形为「同一提问两个气泡」，
+    // 且 undo 按 id 只截断到第一条、第二条永远清不掉）。
+    const first = fold([], { type: 'user.echo', turnId: 1, text: '提问', messageId: 'dup-1' }, ctx);
+    const again = fold(first, { type: 'user.echo', turnId: 1, text: '提问', messageId: 'dup-1' }, ctx);
+    // 内容一致 → 引用原样返回（幂等零开销，不产出无意义 ops）。
+    expect(again).toBe(first);
+    expect(again.filter((m) => m.id === 'dup-1')).toHaveLength(1);
+  });
+
+  it('user.echo：同 id 但内容不同 → 原位替换（后到者为权威）', () => {
+    const first = fold([], { type: 'user.echo', turnId: 1, text: '旧文本', messageId: 'dup-2' }, ctx);
+    const second = fold(first, { type: 'user.echo', turnId: 1, text: '新文本', messageId: 'dup-2' }, ctx);
+    expect(second).toHaveLength(1);
+    expect(second[0]).toMatchObject({ id: 'dup-2', text: '新文本' });
+    // 原位（不是追加）——前序引用不变，位置稳定。
+    expect(second[0] === first[0]).toBe(false);
+  });
+
   it('text.delta：同段续写（尾替换，前序引用不变）', () => {
     const head = text('h', 1, '前文');
     const s1 = fold([head], { type: 'text.delta', turnId: 1, text: '你' }, ctx);

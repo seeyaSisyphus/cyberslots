@@ -129,3 +129,31 @@ SessionManager.forward()  ───► 【主进程权威 MessageStore】 (内�
    - 编写专门测试用例模拟渲染层在长文本流式输出期间离线/卡顿，主进程持续接收引擎 delta 并正常落盘，回合结束后磁盘记录完整保留全部文本与 `turn_end` 统计行，断点截断现象彻底消除。
 4. **性能对比**：
    - 3000+ 条巨型会话在流式输出期间的主进程全量写入开销降低 99%（由 18.6MB 降至 KB 级 append）；手机端拉取最新消息延迟降低 97%（由 ~200ms 降至 <5ms）。
+
+---
+
+## 追加：落库权威移交后的三处收口（2026-10-01）
+
+本次架构重构把消息持久化权威从渲染层移交主进程，方向正确，但移交时漏规划了三条路径，均由真机数据暴露：
+
+### ① 投递期中止 → 乐观气泡失去收敛信号（功能设计遗漏收口）
+
+**根因**：`appendUserMessageFromPrompt` 的调用点在 `promptInner` 里位于 `await runtime`（引擎冷启，实测 8.35s）**之后**；投递期被中止时它从未执行，而 `prompt()` 的取消分支静默 `return`（IPC 正常 resolve）。**重构前渲染层 `schedulePersist` 会把乐观气泡落盘，主进程读得到，故不成问题**；移交后落库点后移到引擎就绪，中止即「库里没有」→ 渲染层 `turnId: -1` 气泡永驻成幽灵，点它的回退入口报「未找到该提问」。详见 [04-19-undo-to-prompt.md](04-19-undo-to-prompt.md) 文末条目。
+
+**收口**：中止分支新增投递阶段账本（区分「从未落库」与「已落库未送达」），已落库者回滚出库，并广播 `session.dispatchAborted` 让渲染层撤气泡 + 回填输入框；`prompt()` 返回 `PromptDeliveryResult` 如实回报程序化来源（cron / 赛马据此不再假报成功，见下）。
+
+### ② `user.echo` 折叠缺同 id 幂等（与 `append` 不对称）
+
+`messageStore.append` 按 id 幂等（同 id 原位替换），但折叠器的 `user.echo` 分支原为无条件追加 —— 而「`announceUser` 回显（远程/cron/赛马，携带 messageId）」与「`appendUserMessageFromPrompt` 落库」会以**同一 id** 双通道到达（这是合法形态）。后果：库里真落两条同 id（视图侧被 tolerant `put` 按 id 原位替换而看不出，快照写盘后下次水合即显形为「同一提问两个气泡」，且回退按 id 只截断到第一条、第二条永远清不掉）。**收口**：该分支补同 id 守卫（内容一致零开销返回，不同则原位替换），与 `append` 对称。
+
+### ③ 原子写共用 tmp 导致并发写互相吃掉（真数据丢失）
+
+**实测证据**：本机 `messageStore persist failed` **55 条**（`ENOENT: rename *.json.tmp` / `EPERM: open *.journal.jsonl`），且某会话 user turnId 序列**缺整个 turn 5**。
+
+**根因**：`writeFileAtomic` 固定用 `${file}.tmp` —— 两个并发写同一目标时共用同一 tmp，先完成者 rename **吃掉** tmp，后到者即 ENOENT；任一方失败时的 `rm(tmp)` 清理还会删掉对方正在写的文件。更严重的是 `flushJournalNow` **先清空 `pendingOps` 再写**，落盘失败即永久丢失那批 ops（缺 turn 5 的直接成因）。
+
+**收口**：1) `atomicFile.ts` 新增 `uniqueTmp()`（pid + 自增序号），同步/异步原子写一律按次唯一；2) journal 追加加 Windows 占用退避重试（`appendFileWithRetry`）；3) `flushJournalNow` 失败时**把 ops 放回缓冲**（`st.pendingOps = [...ops, ...st.pendingOps]`）交下一次冲刷点重试；4) `persistMetas` / 用量缓存两处手写 `${file}.tmp` 一并收敛到 `writeJsonAtomic`。
+
+### 验证
+
+`npm run typecheck`（Node + Web + Mobile 三配置 + hooks-guard / check-reuse / ui-guard 四项守卫）**退出码 0**；`src/main/engine/messageStore.test.ts`（31 例）、`src/main/engine/SessionManager.messageStore.test.ts`（16 例）、`src/shared/messageFold.test.ts`（31 例，含新增同 id 幂等 2 例）、`src/main/engine/SessionManager.promptAbort.test.ts`（4 例）全绿。

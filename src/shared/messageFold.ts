@@ -256,20 +256,44 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       return messages;
     }
 
-    case 'user.echo':
-      return [
-        ...messages,
-        {
-          kind: 'user',
-          id: event.messageId ?? uuid(),
-          turnId: event.turnId,
-          text: event.text,
-          attachments: event.attachments,
-          // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注。
-          sentAsGoal: event.sentAsGoal || undefined,
-          createdAt: now,
-        },
-      ];
+    case 'user.echo': {
+      const echoId = event.messageId ?? uuid();
+      // **同 id 幂等**（与 messageStore.append 的按 id 幂等对称）：
+      // `announceUser`（远程直发 / cron / 赛马，携带 messageId）与 prompt 通道的
+      // `appendUserMessageFromPrompt` 会以**同一 id** 双通道到达，这是合法形态。
+      // 旧实现无条件追加 → 库里真落两条同 id（视图侧被 tolerant put 按 id 原位
+      // 替换而看不出，掩盖症状），快照写盘后下次水合即显形为「同一提问两个气泡」，
+      // 且回退按 id 只截断到第一条、第二条永远清不掉。
+      // 原位替换语义：后到者以最新文本/附件为准（回显通常先到、落库后到，
+      // 两者内容一致；若不一致，后到者即用户可见的权威版本）。
+      const existingIdx = messages.findIndex((m) => m.id === echoId);
+      const echo: UnifiedMessage = {
+        kind: 'user',
+        id: echoId,
+        turnId: event.turnId,
+        text: event.text,
+        attachments: event.attachments,
+        // 远程 goal 提交（session.goalSet）的目标内容回显带「Sent as goal」标注。
+        sentAsGoal: event.sentAsGoal || undefined,
+        createdAt: now,
+      };
+      if (existingIdx >= 0) {
+        const prev = messages[existingIdx]!;
+        // 已是同一条（内容一致）→ 原样返回，避免无意义 ops（幂等零开销）。
+        if (
+          prev.kind === 'user' &&
+          prev.turnId === echo.turnId &&
+          prev.text === echo.text &&
+          prev.sentAsGoal === echo.sentAsGoal
+        ) {
+          return messages;
+        }
+        const next = messages.slice();
+        next[existingIdx] = echo;
+        return next;
+      }
+      return [...messages, echo];
+    }
 
     case 'text.delta':
     case 'thinking.delta': {

@@ -240,7 +240,7 @@ export class RaceManager implements RaceSessionHost {
     return meta.id;
   }
 
-  prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void> {
+  async prompt(sessionId: string, text: string, effort?: string, attachments?: string[], echoMessageId?: string): Promise<void> {
     // 安全门预检：角色会话停在审批/提问或仍在跑时，禁止再注入下一阶段
     // prompt —— 先回显后拒绝会把未送达指令留成气泡。
     const blocked = this.sessions.automatedPromptBlockingStatus(sessionId);
@@ -262,7 +262,20 @@ export class RaceManager implements RaceSessionHost {
       // 上面那行标记，复用同一 id 会落成两条同 id 消息。
       isRetry ? undefined : echoMessageId,
     );
-    return this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
+    const delivery = await this.sessions.prompt(sessionId, text, attachments, effort, undefined, 'auto');
+    // 投递期被中止（用户点停止 / 回退重置引擎 / 会话被关）时引擎**必然没跑**：
+    // 必须 reject —— `runTurn` 只靠 `onTurnEnded` 或 `prompt().catch` 收尾，
+    // 旧实现静默 resolve 会让两条路都不触发，阶段链永久悬挂、计时窗不关
+    //（「AI 在跑」假态 + 用时虚增），而 runTurn 内没有绝对超时兜底。
+    // 判据用 `=== false` 正向否定：只在我们**确知**未送达时才改判。
+    if (delivery?.delivered === false) {
+      throw new Error(
+        L(
+          '回合投递被中止（未送达引擎），可重试当前阶段',
+          'Turn dispatch was aborted before reaching the engine — retry the current stage',
+        ),
+      );
+    }
   }
 
   /** 赛马开局账号预检（步骤4）：首个 prompt 发出前对全部 agy 席位统一检查

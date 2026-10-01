@@ -235,6 +235,16 @@ function groupDigits(n: number): string {
   return Math.round(n).toLocaleString('en-US');
 }
 
+/** 桥接气泡（派发中乐观占位）的 id 前缀：`steer-<队列项id>`（引导消费桥接）与
+ *  `disp-<队列项id>`（派发消费桥接）。它们是**本地派生 id**，与主进程权威 id
+ *  （队列项 id 本身 / 派发时新建的 uuid）结构上不可能相等 —— 回退这类气泡必然
+ *  报「未找到该提问」（2026-10-01 幽灵提问事故的移动端同族形态）。
+ *  判据与生成点（`bridgeId`）同源，新增前缀必须同步这里。 */
+const BRIDGE_BUBBLE_PREFIXES = ['steer-', 'disp-'] as const;
+function isBridgeBubbleId(id: string): boolean {
+  return BRIDGE_BUBBLE_PREFIXES.some((p) => id.startsWith(p));
+}
+
 /** 「正文全留」档的取舍文案（预检 keepProseFit 的**唯一**消费点，与桌面同键同口径）。
  *  返回 '' = 该档不可用（窗口未知没有预算分母，主进程不给 keepProseFit）或预检缺席。
  *  句子按**真实取舍**拼：一条不裁 / 裁了几条 / 正文自身超窗 / 尾部截断 / 子代理保底
@@ -3925,6 +3935,15 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     (msgId: string, text: string) => {
       if (busy || undoing) {
         showToast(translate('undoBusyToast'));
+        return;
+      }
+      // 桥接气泡（`steer-<队列项id>` / `disp-<队列项id>`）是**本地派生 id**，
+      // 与主进程权威 id（队列项 id 本身 / 派发时新建的 uuid）结构上不可能相等
+      // ⇒ 回退必报「未找到该提问」（2026-10-01 幽灵提问事故的移动端同族形态）。
+      // 这类气泡只是「派发中」的乐观占位，本就不该提供回退入口 —— 直接拒绝，
+      // 不给用户一个点了必然失败的按钮（同桌面 canUndoMessage 的 notPersisted 判据）。
+      if (isBridgeBubbleId(msgId)) {
+        showToast(translate('undoBridgeBubbleToast'));
         return;
       }
       setUndoTarget({ msgId, text });

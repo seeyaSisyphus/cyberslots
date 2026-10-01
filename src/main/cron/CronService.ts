@@ -646,7 +646,11 @@ export class CronService {
           // 按首条消息规则自动命名（AI 标题生成开启时异步覆盖，失败回退截取式）。
           this.autoTitleFirstPrompt(singleBound, task.prompt);
           this.sessions.announceUser(singleBound, task.prompt, task.attachments);
-          await this.sessions.prompt(singleBound, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+          const delivery = await this.sessions.prompt(singleBound, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+          // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
+          // 用 `=== false` 正向否定（同 dispatchToSession）：老调用方/测试替身
+          // 返回 undefined 时保持原行为。
+          if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
           const landed = this.current(task);
           landed.lastSessionId = singleBound;
           landed.lastResult = 'ok';
@@ -671,7 +675,10 @@ export class CronService {
       fired = true;
       // Echo the prompt so the session transcript shows what was asked.
       this.sessions.announceUser(meta.id, task.prompt, task.attachments);
-      await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+      const delivery = await this.sessions.prompt(meta.id, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+      // 投递期被中止 = 引擎没跑：抛错走 catch 的 error 分支，不假报成功。
+      // 用 `=== false` 正向否定（同 dispatchToSession）。
+      if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
       this.current(task).lastResult = 'ok';
       log.info('cron', 'task completed', { taskId: task.id, name: task.name, sessionId: meta.id, ms: Date.now() - startTs });
       this.notifySuccess(task, meta.id);
@@ -936,7 +943,12 @@ export class CronService {
     this.setItem(runRec, item, 'running', { startedAt: Date.now() });
     this.autoTitleFirstPrompt(item.sessionId, task.prompt);
     this.sessions.announceUser(item.sessionId, task.prompt, task.attachments);
-    await this.sessions.prompt(item.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+    const delivery = await this.sessions.prompt(item.sessionId, task.prompt, task.attachments, task.effort || undefined, undefined, 'auto');
+    // 投递期被中止（用户点停止 / 会话被关 / 引擎重置）时引擎**必然没跑**：
+    // 如实记 error，绝不假报成功（旧实现静默 resolve 即记 done + 发成功通知）。
+    // 判据用 `=== false` 正向否定：只在我们**确知**未送达时才改判，
+    // 老调用方/测试替身返回 undefined 时保持原行为（不误伤）。
+    if (delivery?.delivered === false) throw new Error(L('投递被中止，任务未送达引擎', 'Dispatch aborted before reaching the engine'));
     this.setItem(runRec, item, 'done');
     log.info('cron', 'run item completed', { taskId: task.id, runId: runRec.id, sessionId: item.sessionId });
   }
