@@ -6,6 +6,9 @@ scripts/_select-probe.bundle.js
 scripts/_select-probe.css
 scripts/_select-probe-run.html
 scripts/_select-probe*.png
+scripts/_bare-report-probe.bundle.js
+scripts/_bare-report-probe.css
+scripts/_bare-report-probe.png
 scripts/_confirm-probe.bundle.js
 scripts/_confirm-probe.css
 scripts/_confirm-probe-run.html

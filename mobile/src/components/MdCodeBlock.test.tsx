@@ -410,12 +410,26 @@ describe('MdCodeBlock 兜底自检（手机端 · 与桌面端同构）', () => 
     });
   }
 
-  it('裸围栏（lang 为空）→ 保持代码卡，不降级（ASCII 示意图的合法展示形态）', async () => {
+  it('裸围栏（lang 为空）+ ASCII 示意图 → 保持代码卡，不降级（等宽对齐守卫）', async () => {
     const body = ['┌────────────┐', '│ 🐋 选手 A  │', '└────────────┘'].join('\n');
     const { host, root } = await renderBlock('', body);
     expect(host.querySelector('[data-md-prose-fallback]')).toBeNull();
     expect(host.querySelector('.md-code-block')).toBeTruthy();
     expect(host.querySelector('pre')?.textContent).toContain('选手 A');
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it('裸围栏（lang 为空）+ 报告行集合 → 降级为文本段落（验证摘要不再渲染成「代码」卡）', async () => {
+    // 用户报障原文（会话 60dfb146 回合 15）：三行验证摘要被渲染成标题为「代码」的代码卡。
+    const body = ['测试：55 passed (8 files)', 'typecheck：node / web / mobile 三组全部零错误', 'scope:check：0 越界'].join('\n');
+    const { host, root } = await renderBlock('', body);
+    expect(host.querySelector('[data-md-prose-fallback]')).toBeTruthy();
+    expect(host.querySelector('.md-code-block')).toBeNull();
+    expect(host.querySelector('pre')).toBeNull();
+    // 只改外观、不改内容：逐字保留
+    expect(host.textContent).toContain('测试：55 passed (8 files)');
+    expect(host.textContent).toContain('scope:check：0 越界');
     await act(async () => root.unmount());
     host.remove();
   });
