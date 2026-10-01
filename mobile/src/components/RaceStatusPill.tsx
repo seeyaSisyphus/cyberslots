@@ -12,6 +12,7 @@ import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
+import { BrandSpinner } from './BrandSpinner';
 import { PlanetOrbit } from './PlanetOrbit';
 import RaceArtifactSheet from './RaceArtifactSheet';
 import type { OpenLocalFile } from './MobileMdLink';
@@ -24,8 +25,9 @@ import type {
   RemoteRaceStage,
 } from '../rpc/protocol';
 import { fmtElapsedClock } from '@shared/format';
-import { isTerminalStage, raceTerminalNeedsAttention } from '@shared/race';
-
+import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import { formatRaceArtifactSnippet } from '@shared/selectionChips';
+import { rpcErrorMessage } from '../rpc/errors';
 export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
 
 export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
@@ -148,6 +150,39 @@ export function mobileRaceHintForSession(
   return running ? 'running' : null;
 }
 
+/** 赛马对宿主会话的排序信号（首页列表排序期消费）。 */
+export interface RaceSortSignal {
+  /** 梯队提示：与卡片状态图标 / 桌面 RowIndicator 同口径（mobileRaceHintForSession）。 */
+  hint: 'running' | 'awaiting' | null;
+  /** 赛马最近活动时刻 = max(名下各赛马 activeAt ?? updatedAt)；无数据时 0。 */
+  activeAt: number;
+}
+
+/**
+ * 宿主 id -> 排序信号。手机端 session.list 按 `isRemoteVisible` 滤掉赛马角色会话，
+ * 家族时间戳冒泡缺「角色会话 -> 宿主」这条边（桌面靠 linkRaceRoleFamilies 的真实
+ * parentId 挂接）—— 本函数用投影字段合成等价信号，让赛马在跑的宿主在「最近活跃」
+ * 排序里被顶起、在「进行中优先」里进对应梯队。
+ * hint 判定复用 mobileRaceHintForSession，与卡片状态图标严格同源。
+ */
+export function raceHostSignals(
+  races: readonly RemoteRaceGroup[] | undefined,
+): Map<string, RaceSortSignal> {
+  const list = races ?? [];
+  const hosts = new Set<string>();
+  for (const r of list) if (r.parentSessionId) hosts.add(r.parentSessionId);
+  const map = new Map<string, RaceSortSignal>();
+  for (const hostId of hosts) {
+    let activeAt = 0;
+    for (const r of list) {
+      if (r.parentSessionId !== hostId) continue;
+      activeAt = Math.max(activeAt, r.activeAt ?? r.updatedAt);
+    }
+    map.set(hostId, { hint: mobileRaceHintForSession(list, hostId), activeAt });
+  }
+  return map;
+}
+
 const STAGE_KEY: Record<RemoteRaceStage, MobileMsgKey> = {
   config: 'raceStageConfig',
   planning: 'raceStagePlanning',
@@ -168,6 +203,19 @@ export const MOBILE_ROLE_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
   builder: 'raceRoleBuilder',
   auditor: 'raceRoleAuditor',
   preJudge: 'raceRolePreJudge',
+};
+
+/** 角色徽标短名键（与桌面 `raceRoleShortKey` 同源同值）。**严禁 `t(MOBILE_ROLE_KEYS[r]).slice(-1)`**
+ *  —— 中文全名取末字会得到「者」（执行者）/「计」（审计）这类无意义残字
+ *  （2026-09-30 用户报障「『者』是啥，显示不全啊」）。 */
+export const MOBILE_ROLE_SHORT_KEYS: Record<RemoteRaceRole, MobileMsgKey> = {
+  racerA: 'raceRoleShortRacerA',
+  racerB: 'raceRoleShortRacerB',
+  racerC: 'raceRoleShortRacerC',
+  judge: 'raceRoleShortJudge',
+  builder: 'raceRoleShortBuilder',
+  auditor: 'raceRoleShortAuditor',
+  preJudge: 'raceRoleShortPreJudge',
 };
 
 const EMPTY_RACES: RemoteRaceGroup[] = [];
@@ -216,6 +264,8 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   const t = useT();
   const races = useRemoteStore((s) => s.races ?? EMPTY_RACES);
   const refreshRaces = useRemoteStore((s) => s.refreshRaces);
+  const resumeRace = useRemoteStore((s) => s.resumeRace);
+  const showToast = useRemoteStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
   const [viewPlan, setViewPlan] = useState(false);
 
@@ -234,16 +284,27 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
 
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!race || race.interrupted) return;
+    // 走针只在有 AI 在跑时启动（stageAt 为空 = 等人工/无在飞回合 → 停表）。
+    if (!race || race.interrupted || race.stageAt == null) return;
     setNow(Date.now());
     const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [race, race?.interrupted]);
+  }, [race, race?.interrupted, race?.stageAt]);
 
   // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
   const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
+  // 一键继续的在途态：同 hook 规则，必须在 `if (!race) return null` 之前声明。
+  const [resuming, setResuming] = useState(false);
 
   if (!race) return null;
+
+  const handleQuote = (text: string, title: string) => {
+    const snippet = formatRaceArtifactSnippet(title, text);
+    const cur = useRemoteStore.getState().drafts[sessionId] ?? '';
+    const next = cur ? `${cur}\n\n${snippet}\n` : `${snippet}\n`;
+    useRemoteStore.getState().setDraft(sessionId, next);
+    showToast(t('raceQuotedToChat'));
+  };
 
   const tone = mobileRaceTone(race);
   const stageLabel = currentRole
@@ -267,7 +328,13 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
                   ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
                   : t('raceStageDone')
                 : t(STAGE_KEY[race.stage] ?? 'raceStagePlanning');
-  const elapsed = race.stageAt != null ? fmtElapsedClock(now - race.stageAt) : null;
+  // 走针口径 = **本阶段累积的 AI 运行时间**（与桌面同源，见桌面 RaceStatusPill 的
+  // 长注释）：已结算累计 `stats[stage].durationMs` + 在飞窗实时增量。两者不重叠
+  // （窗口关闭时既已入账、stageAt 也清空），故相加不重复计数；人工等待自然停表。
+  const stageAccumulatedMs = stageElapsedMs(race.stats, race.stage);
+  const liveMs = race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
+  const elapsedMs = stageAccumulatedMs + liveMs;
+  const elapsed = elapsedMs > 0 ? fmtElapsedClock(elapsedMs) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
   const isDonePlan = isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
@@ -288,6 +355,25 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   const handleBackToHost = (): void => {
     haptics.impact('light');
     if (race.parentSessionId) location.hash = `session/${race.parentSessionId}`;
+  };
+
+  // 一键继续：被打断且停在可重跑阶段时就地 resume，不再需要进赛马页点第二次。
+  // 判据走 @shared/race 单一真源（与桌面 RaceStatusPill 同口径）。
+  //
+  // 与桌面的一处**刻意不对称**（勿当 bug 修掉）：桌面在错误档（`errors[raceId]`
+  // 有值）时把按钮让给「去处理」，因为那个按钮是**同一个**、文案必须与行为同档；
+  // 手机端的「继续」是**独立新增**的按钮，文案恒为「继续」、行为恒为 resume，
+  // 不存在标签/行为分叉。错误档在场时它仍然可用 —— `race.resume` 正是
+  // RacePage 错误横幅上「重试当前阶段」的同一动作，隐藏它反而少一条恢复路径。
+  const canResumeDirectly = raceResumeDirectly(race);
+  const handleResume = (): void => {
+    if (resuming) return;
+    haptics.impact('light');
+    setResuming(true);
+    void resumeRace(race.id)
+      .then(() => showToast(t('racePageResume')))
+      .catch((err) => showToast(rpcErrorMessage(err, t('raceDecisionError'))))
+      .finally(() => setResuming(false));
   };
 
   return (
@@ -349,6 +435,20 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
             <span>{t('racePillBackToHost')}</span>
           </button>
         )}
+        {/* 一键继续：被打断时就地 resume，不必进赛马页点第二次（与桌面横条同款）。
+            其余状态仍走「查看赛马」进页面在环节上下文里操作。 */}
+        {canResumeDirectly && (
+          <button
+            type="button"
+            aria-label={t('racePageResume')}
+            onClick={handleResume}
+            disabled={resuming}
+            className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition active:scale-95 disabled:opacity-60"
+          >
+            {resuming && <BrandSpinner size={10} color="#fff" />}
+            {t('racePageResume')}
+          </button>
+        )}
         <button
           type="button"
           aria-label={t('racePillOpen')}
@@ -391,7 +491,7 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
                       color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
                     }}
                   >
-                    {t(MOBILE_ROLE_KEYS[role]).slice(-1)}
+                    {t(MOBILE_ROLE_SHORT_KEYS[role])}
                   </span>
                   {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
                   <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
@@ -419,10 +519,12 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
       {/* 最终方案查看器抽屉 */}
       {isDonePlan && (
         <RaceArtifactSheet
+          race={race}
           raceId={race.id}
           kind={viewPlan ? 'finalPlan' : null}
           title={`${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`}
           roleConfig={race.roles.judge}
+          onQuote={handleQuote}
           onClose={() => setViewPlan(false)}
           onOpenFile={onOpenFile}
         />

@@ -637,7 +637,7 @@ export interface RemoteRaceResult {
  *  session.selectionSnapshot 按需拉取）。 */
 export interface RemoteSelectionRef {
   id: string;
-  kind: 'code' | 'terminal' | 'annotation';
+  kind: 'code' | 'terminal' | 'annotation' | 'race_artifact';
   /** 序列化进正文的完整标记字面量（与桌面 ChipInput 逐字节一致）。 */
   marker: string;
   /** 胶囊主标签（文件名 / 终端名 / 批注文案）。 */
@@ -837,6 +837,8 @@ export interface RemoteRaceGroup {
   id: string;
   prompt: string;
   stage: RaceStage;
+  /** 当前阶段 **AI 运行窗起点**（无 AI 在跑时缺省 = 停表：等用户决策/批注/
+   *  审核、阶段间隙、故障待处理）。手机端走针据此起停，与桌面同口径。 */
   stageAt?: number;
   interrupted?: boolean;
   error?: string;
@@ -882,6 +884,12 @@ export interface RemoteRaceGroup {
   outcome?: RaceOutcome;
   createdAt: number;
   updatedAt: number;
+  /** 角色会话最大 updatedAt（服务端聚合）。赛马角色会话不进手机端 session.list
+   *  （`isRemoteVisible` 一律滤掉），客户端因此缺了「宿主后代」的活动信号 ——
+   *  家族时间戳冒泡断链，赛马在跑的宿主会按自身旧时间沉底。客户端据此合成家族
+   *  节点补全链路，口径与桌面「角色会话挂接宿主」的冒泡严格同源（契约 250：
+   *  只用真实活动时间，不改写任何会话的 updatedAt）。无角色会话时缺省。 */
+  activeAt?: number;
 }
 
 /** 手机端发令面板的赛马默认配置（race.defaults 响应）。 */
@@ -904,7 +912,9 @@ export interface RemoteRaceCreateResult {
   race: RemoteRaceGroup;
 }
 
-/** 赛马产物类别（race.artifact 按需拉取；投影只外发存在性位图，正文走这里）。 */
+/** 赛马产物类别（race.artifact 按需拉取；投影只外发存在性位图，正文走这里）。
+ *  与桌面 RaceArtifactSelection.artifactKind 词汇表独立：'preJudgeDetail' 对应其
+ *  'preJudge'；两侧不可直接互传，跨侧使用必须显式映射（见 types.ts）。 */
 export type RemoteRaceArtifactKind =
   | 'planA'
   | 'planB'

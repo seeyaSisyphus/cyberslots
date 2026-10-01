@@ -71,9 +71,9 @@ export function MessageBubble({
   const locale = useI18nStore((s) => s.locale);
   switch (msg.kind) {
     case 'user':
-      if (msg.raceResult || isRaceResultText(msg.text)) {
-        return <RaceResultCard result={msg.raceResult} rawText={msg.text} onImage={setZoom} />;
-      }
+       if (msg.raceResult || isRaceResultText(msg.text)) {
+        return <RaceResultDivider result={msg.raceResult} rawText={msg.text} />;
+       }
       return (
         <UserMessageBubble
           msg={msg}
@@ -312,7 +312,6 @@ function parseRaceResultText(text: string): {
   version: number;
   auditPassed: boolean;
   overridden: boolean;
-  raceId?: string;
 } {
   const vMatch = text.match(/【最终方案\s*v?(\d+)】/i);
   const version = vMatch ? parseInt(vMatch[1] ?? '1', 10) : 1;
@@ -337,112 +336,76 @@ function parseRaceResultText(text: string): {
   return { prompt, finalPlan, version, auditPassed, overridden };
 }
 
-/** 赛马结果卡片 — 移动端与桌面端同构（可折叠查看最终方案正文，底部可直达赛马全程）。 */
-function RaceResultCard({
+/** 赛马结果里程碑分割线 — 移动端与桌面端同构（居中轻量提示行，替代展开数百行方案的大卡片）。 */
+function RaceResultDivider({
   result,
   rawText,
-  onImage,
 }: {
   result?: RemoteRaceResult;
   rawText: string;
-  onImage: (src: string) => void;
 }): JSX.Element {
   const t = useT();
-  const [open, setOpen] = useState(false);
   const parsed = useMemo(() => (!result ? parseRaceResultText(rawText) : null), [result, rawText]);
 
   const version = result?.version ?? parsed?.version ?? 1;
-  const finalPlan = result?.finalPlan ?? parsed?.finalPlan ?? rawText;
   const auditPassed = result ? result.auditPassed : (parsed?.auditPassed ?? true);
   const overridden = result ? (!!result.overridden || (result.delivered && !result.auditPassed)) : (parsed?.overridden ?? false);
   const delivered = result ? result.delivered : true;
-  const effectiveRaceId = result?.raceId ?? parsed?.raceId;
+  // legacy 文本解析拿不到 raceId（正文里没有可靠标记），回看按钮只在结构化
+  // result 携带 raceId 时出现 —— parsed 永远提供不了，不再引用它的死字段。
+  const effectiveRaceId = result?.raceId;
   const repairRound = result?.repairRound ?? 0;
 
   return (
-    <div className="my-1.5 overflow-hidden rounded-[22px] border border-line/70 bg-bg-panel shadow-sm">
-      {/* 标题行：点击折叠/展开 */}
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        className="flex w-full items-center gap-2 px-3.5 py-2.5 text-left transition active:bg-bg-hover"
-      >
-        <span className="text-[14px] leading-none select-none">🏇</span>
-        <span className="text-[13px] font-semibold text-ink">{t('raceResultTitle')}</span>
-        <span className="rounded-md border border-line/60 px-1.5 py-0.5 font-mono text-[10px] text-ink-faint">
+    <div className="my-2 flex items-center gap-2 text-[11px] text-ink-faint select-none">
+      <span className="h-px flex-1 bg-line/60" />
+      <div className="inline-flex max-w-full flex-wrap items-center justify-center gap-1.5 shrink-0">
+        <span className="text-[13px] leading-none select-none">🏇</span>
+        <span className="font-medium text-ink">{t('raceResultTitle')}</span>
+        <span className="rounded-md border border-line/60 px-1 py-0.5 font-mono text-[10px] text-ink-faint">
           v{version}
         </span>
-        <div className="flex shrink-0 items-center gap-1.5">
-          <span
-            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-              auditPassed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
-            }`}
-          >
-            {auditPassed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
-          </span>
-          <span
-            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-              overridden
-                ? 'bg-warn/10 text-warn'
-                : delivered
-                  ? 'bg-ok/10 text-ok'
-                  : 'bg-err/10 text-err'
-            }`}
-          >
-            {overridden
-              ? t('raceResultDeliveredOverride')
-              : delivered
-                ? t('raceResultDelivered')
-                : t('raceResultNotDelivered')}
-          </span>
-          {repairRound > 0 && (
-            <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
-              {t('raceResultRepairRound', { n: repairRound })}
-            </span>
-          )}
-        </div>
-        <span className="ml-auto shrink-0 text-ink-faint">
-          <ChevronDown size={14} className={`transition-transform duration-200 ${open ? 'rotate-180' : ''}`} />
+        <span
+          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+            auditPassed ? 'bg-ok/10 text-ok' : 'bg-warn/10 text-warn'
+          }`}
+        >
+          {auditPassed ? t('raceResultAuditPassed') : t('raceResultAuditFailed')}
         </span>
-      </button>
-
-      {overridden && (
-        <div className="border-t border-warn/20 bg-warn/5 px-3.5 py-1.5 text-[11px] text-warn">
-          {t('raceResultOverrideNotice')}
-        </div>
-      )}
-
-      {/* 展开后的最终方案正文 */}
-      {open && (
-        <div className="max-h-[60vh] overflow-y-auto border-t border-line/60 p-3.5">
-          <div className="mb-2 text-[11px] font-semibold uppercase tracking-wider text-ink-faint">
-            {t('raceResultFinalPlan')}
-          </div>
-          {finalPlan.trim().length < 100 && (
-            <div className="mb-2 rounded-lg bg-warn/10 px-2.5 py-1.5 text-[11px] text-warn">
-              {t('raceResultPlanShortWarning')}
-            </div>
-          )}
-          <Md text={finalPlan} onImage={onImage} />
-        </div>
-      )}
-
-      {/* 底部操作行 */}
-      <div className="flex items-center justify-between border-t border-line/60 bg-bg/40 px-3.5 py-2">
-        {effectiveRaceId ? (
+        <span
+          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+            overridden
+              ? 'bg-warn/10 text-warn'
+              : delivered
+                ? 'bg-ok/10 text-ok'
+                : 'bg-err/10 text-err'
+          }`}
+        >
+          {overridden
+            ? t('raceResultDeliveredOverride')
+            : delivered
+              ? t('raceResultDelivered')
+              : t('raceResultNotDelivered')}
+        </span>
+        {repairRound > 0 && (
+          <span className="rounded-md bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+            {t('raceResultRepairRound', { n: repairRound })}
+          </span>
+        )}
+        {effectiveRaceId && (
           <button
             type="button"
             onClick={() => {
-              location.hash = `#race/${effectiveRaceId}`;
+              window.location.hash = `#race/${effectiveRaceId}`;
             }}
-            className="flex items-center gap-1 rounded-lg border border-line bg-bg px-2.5 py-1 text-[11px] font-medium text-ink-soft shadow-xs transition active:scale-95"
+            className="ml-0.5 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10.5px] text-ink-soft transition active:bg-bg-hover active:text-accent"
           >
-            <ArrowUpRight size={12} />
             <span>{t('raceResultViewFull')}</span>
+            <ArrowUpRight size={10} />
           </button>
-        ) : <span />}
-        <span className="text-[10.5px] text-ink-faint">{t('raceResultAskHint')}</span>
+        )}
       </div>
+      <span className="h-px flex-1 bg-line/60" />
     </div>
   );
 }

@@ -8,13 +8,13 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowUpRight, ChevronRight } from 'lucide-react';
+import { ArrowUpRight, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
 
 import type { RaceGroup, RaceRole } from '@shared/race';
-import { raceAwaitingDecision, raceTerminalNeedsAttention } from '@shared/race';
-import type { SessionMeta, SessionStatus, UnifiedMessage } from '@shared/types';
+import { raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention, stageAccumulatedMs as stageElapsedMs } from '@shared/race';
+import type { RaceArtifactSelection, SessionMeta, SessionStatus, UnifiedMessage } from '@shared/types';
 
-import { raceRoleKey, raceStageKey, useT } from '../../i18n';
+import { raceRoleKey, raceRoleShortKey, raceStageKey, useT, type MsgKey, type TParams } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
 import { BrandSpinner } from '../brand';
@@ -23,6 +23,7 @@ import { EngineIcon } from '../EngineIcon';
 import { RaceHorse } from '../RaceHorse';
 import { Tip } from '../Tip';
 import { fmtElapsed } from '@shared/format';
+import ArtifactZoom from './ArtifactZoom';
 import {
   latestChipActivity,
   pitRolesForStage,
@@ -31,7 +32,7 @@ import {
   roleConfigOf,
   type RaceChipStatus,
 } from './RacePitWall';
-export type RacePillTone = 'running' | 'attention' | 'error';
+export type RacePillTone = 'running' | 'attention' | 'error' | 'done';
 
 /** 与 RaceToggle 同口径：属于当前会话（宿主或任一角色会话）的赛马。 */
 export function racesForComposer(races: readonly RaceGroup[], sessionId: string): RaceGroup[] {
@@ -50,7 +51,10 @@ export function activeComposerRace(races: readonly RaceGroup[], sessionId: strin
   const mine = racesForComposer(races, sessionId);
   const unfinished = mine.find((r) => r.stage !== 'done' && r.stage !== 'config');
   if (unfinished) return unfinished;
-  return mine.find((r) => raceTerminalNeedsAttention(r));
+  const needsAttention = mine.find((r) => raceTerminalNeedsAttention(r));
+  if (needsAttention) return needsAttention;
+  // 完赛且有方案：保留在 TopRails 供审阅最终方案、查看各环节产物与引用（与移动端同构）
+  return mine.find((r) => r.stage === 'done' && (r.finalPlan || (r.finalPlanVersion ?? 0) > 0));
 }
 
 /** pill 色调：error > 待人工（中断/待决策/待定稿/终态未交付） > 运行中。 */
@@ -63,6 +67,7 @@ export function pillToneForRace(race: RaceGroup, error: string | undefined): Rac
     if (raceAwaitingDecision(race)) return 'attention';
     if (race.finalPlan && !race.delivered) return 'attention';
   }
+  if (race.stage === 'done') return 'done';
   return 'running';
 }
 
@@ -72,8 +77,8 @@ export type RacePillTitleKey =
   | 'raceStatusFinalize'
   | 'raceStatusInterrupted'
   | 'raceStatusUndelivered'
-  | 'raceStatusError';
-
+  | 'raceStatusError'
+  | 'raceStatusDone';
 /** 标题键选择（纯函数，供单测）。 */
 export function pillTitleKeyForRace(race: RaceGroup, error: string | undefined): RacePillTitleKey {
   if (error) return 'raceStatusError';
@@ -84,6 +89,7 @@ export function pillTitleKeyForRace(race: RaceGroup, error: string | undefined):
     if (raceAwaitingDecision(race)) return 'raceStatusDecision';
     if (race.finalPlan && !race.delivered) return 'raceStatusFinalize';
   }
+  if (race.stage === 'done') return 'raceStatusDone';
   return 'raceStatusRunning';
 }
 
@@ -93,8 +99,8 @@ export type RacePillActionKey =
   | 'raceStatusActionResume'
   | 'raceStatusActionRelease'
   | 'raceStatusActionError'
+  | 'raceStatusActionViewPlan'
   | 'raceStatusActionOpen';
-
 /** 右侧 icon-only 按钮的 tooltip 文案键。 */
 export function pillActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillActionKey {
   if (tone === 'error') return 'raceStatusActionError';
@@ -104,6 +110,7 @@ export function pillActionKeyForRace(race: RaceGroup, tone: RacePillTone): RaceP
     if (raceAwaitingDecision(race)) return 'raceStatusActionDecision';
     if (race.finalPlan && !race.delivered) return 'raceStatusActionFinalize';
   }
+  if (race.stage === 'done') return 'raceStatusActionViewPlan';
   return 'raceStatusActionOpen';
 }
 
@@ -112,9 +119,8 @@ export type RacePillShortActionKey =
   | 'raceStatusGoFinalize'
   | 'raceStatusGoResume'
   | 'raceStatusGoRelease'
-  | 'raceStatusGoError';
-
-/** 非运行态右侧文字按钮的短文案键。 */
+  | 'raceStatusGoError'
+  | 'raceStatusGoViewPlan';
 export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillShortActionKey | undefined {
   if (tone === 'error') return 'raceStatusGoError';
   if (raceTerminalNeedsAttention(race)) return 'raceStatusGoRelease';
@@ -123,6 +129,7 @@ export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): 
     if (raceAwaitingDecision(race)) return 'raceStatusGoDecision';
     if (race.finalPlan && !race.delivered) return 'raceStatusGoFinalize';
   }
+  if (race.stage === 'done') return 'raceStatusGoViewPlan';
   return undefined;
 }
 
@@ -172,15 +179,118 @@ export function pillActivityForRace(
   return best;
 }
 
-/** 整场赛马状态指示器：进行中用 loading 图标，打断/错误用状态圆点，杜绝与未读金点混淆。 */
+/** 整场赛马状态指示器：进行中用 loading 图标，打断/错误用状态圆点，完赛用绿色冲线点/旗标。 */
 function PillToneIcon({ tone }: { tone: RacePillTone }): JSX.Element {
   if (tone === 'running') {
     return <BrandSpinner size={12} />;
+  }
+  if (tone === 'done') {
+    return <FinishFlag size={12} className="text-ok" />;
   }
   if (tone === 'error') {
     return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-err" />;
   }
   return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-warn" />;
+}
+
+export interface RaceArtifactEntry {
+  kind: 'finalPlan' | 'planA' | 'planB' | 'planC' | 'rebuttalA' | 'rebuttalB' | 'rebuttalC' | 'preJudge' | 'audit';
+  title: string;
+  roleLabel?: string;
+  text: string;
+  icon: string;
+}
+
+/** 提取赛马当前所有已产出的各环节正文条目。 */
+export function getRaceArtifactEntries(race: RaceGroup, t: (key: MsgKey, params?: TParams) => string): RaceArtifactEntry[] {
+  const entries: RaceArtifactEntry[] = [];
+  if (race.finalPlan) {
+    entries.push({
+      kind: 'finalPlan',
+      title: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
+      roleLabel: t('raceRoleJudge'),
+      text: race.finalPlan,
+      icon: '📋',
+    });
+  }
+  if (race.artifacts?.planA) {
+    entries.push({
+      kind: 'planA',
+      title: t('raceZoomPlanTitle', { letter: 'A' }),
+      roleLabel: race.roles.racerA ? `${race.roles.racerA.engine}` : undefined,
+      text: race.artifacts.planA,
+      icon: '🏎️',
+    });
+  }
+  if (race.artifacts?.planB) {
+    entries.push({
+      kind: 'planB',
+      title: t('raceZoomPlanTitle', { letter: 'B' }),
+      roleLabel: race.roles.racerB ? `${race.roles.racerB.engine}` : undefined,
+      text: race.artifacts.planB,
+      icon: '🏎️',
+    });
+  }
+  if (race.artifacts?.planC && race.roles?.racerC) {
+    entries.push({
+      kind: 'planC',
+      title: t('raceZoomPlanTitle', { letter: 'C' }),
+      roleLabel: `${race.roles.racerC.engine}`,
+      text: race.artifacts.planC,
+      icon: '🏎️',
+    });
+  }
+  if (race.artifacts?.rebuttalA) {
+    entries.push({
+      kind: 'rebuttalA',
+      title: t('raceZoomRebuttalTitle', { letter: 'A' }),
+      roleLabel: t('raceRoleRacerA'),
+      text: race.artifacts.rebuttalA,
+      icon: '⚔️',
+    });
+  }
+  if (race.artifacts?.rebuttalB) {
+    entries.push({
+      kind: 'rebuttalB',
+      title: t('raceZoomRebuttalTitle', { letter: 'B' }),
+      roleLabel: t('raceRoleRacerB'),
+      text: race.artifacts.rebuttalB,
+      icon: '⚔️',
+    });
+  }
+  // 三选手赛马的 C 位反驳（rebutKeyOf 产出 rebuttalC）：漏登会让 C 的反驳在
+  // Rail 看不到、引用不了。守卫与 planC 同构（C 选手在场才有意义）。
+  if (race.artifacts?.rebuttalC && race.roles?.racerC) {
+    entries.push({
+      kind: 'rebuttalC',
+      title: t('raceZoomRebuttalTitle', { letter: 'C' }),
+      roleLabel: t('raceRoleRacerC'),
+      text: race.artifacts.rebuttalC,
+      icon: '⚔️',
+    });
+  }
+  if (race.audit?.body || race.audit?.issues?.length) {
+    // 与上行准入同口径（||）：body 为空串时视为无正文，回落 issues 列表，
+    // 防止空审计正文入列（?? 只处理 null/undefined，吞不掉 ''）。
+    const auditText = race.audit.body || race.audit.issues.map((i) => `- ${i}`).join('\n\n');
+    entries.push({
+      kind: 'audit',
+      title: t('raceStageAuditing'),
+      roleLabel: race.audit.passed ? t('raceResultAuditPassed') : t('raceResultAuditFailed'),
+      text: auditText,
+      icon: '🛡️',
+    });
+  }
+  if (race.preJudgeRecommendation?.detail || race.preJudgeRecommendation?.summary) {
+    entries.push({
+      kind: 'preJudge',
+      title: t('racePreJudgeDetailTitle'),
+      roleLabel: race.preJudgeRecommendation.summary,
+      text: race.preJudgeRecommendation.detail || race.preJudgeRecommendation.summary,
+      icon: '⚖️',
+    });
+  }
+  return entries;
 }
 
 /** 冲线旗（Checkered Finish Flag）图标：赛马冲线状态专用。 */
@@ -221,10 +331,16 @@ function useNow(active: boolean): number {
   return now;
 }
 
-/** 成员状态指示器：进行中用 loading 图标，已完成/冲线用冲线旗图标，停止与等待用圆点。 */
+/** 成员状态指示器：进行中用**静态色点**，已完成/冲线用冲线旗图标，停止与等待用圆点。
+ *
+ *  **进行中严禁再用第二个 loading**（2026-09-30 用户报障「rail 行怎么两个 loading」）：
+ *  本行左侧的 `PillToneIcon` 已经表达了「整场在跑」，成员 chip 再转一个圈就是同一
+ *  事实的第二份动画（三选手竞速时更会变成 1+3 个）。成员位改用**静态 accent 点**
+ *  表达「该成员进行中」—— 语义不丢（旁边还有「进行中」文字与实时活动行），动画
+ *  只留一个。 */
 function PillStatusIcon({ status, mode }: { status: RaceChipStatus; mode: 'mini' | 'row' }): JSX.Element {
   if (status === 'running') {
-    return <BrandSpinner size={mode === 'mini' ? 11 : 12} />;
+    return <span className={`shrink-0 rounded-full bg-accent ${mode === 'mini' ? 'h-1.5 w-1.5' : 'h-2 w-2'}`} />;
   }
   if (status === 'finished' || status === 'done') {
     return <FinishFlag size={mode === 'mini' ? 10 : 12} className="text-accent" />;
@@ -235,11 +351,18 @@ function PillStatusIcon({ status, mode }: { status: RaceChipStatus; mode: 'mini'
   return <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-line" />;
 }
 
+/** 产物摘要行：压平空白后超 50 字才截断加省略号（短文本不挂假省略）。 */
+function artifactSummaryPreview(text: string): string {
+  const flat = text.replace(/\s+/g, ' ');
+  return flat.length > 50 ? `${flat.slice(0, 50)}…` : flat;
+}
+
 export default function RaceStatusPill({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const races = useRaceStore((s) => s.races);
   const errors = useRaceStore((s) => s.errors);
   const openRace = useRaceStore((s) => s.openRace);
+  const resumeRaceById = useRaceStore((s) => s.resumeRaceById);
   const sessions = useChatStore((s) => s.sessions);
   const ui = useChatStore((s) => s.ui);
 
@@ -248,14 +371,20 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
     [races, sessionId],
   );
   const [open, setOpen] = useState(false);
-
-  // 赛马切换/结束/会话切换时收回展开状态。
+  // 「继续」在途态：按钮从「纯导航」变成「真动作」后，连点不再无害 —— 必须在
+  // early return 之前声明（React Hook 规则），并与手机端同款禁用。
+  const [resuming, setResuming] = useState(false);
+  const [zoomedArtifact, setZoomedArtifact] = useState<RaceArtifactEntry | null>(null);
+  const artifacts = useMemo(
+    () => (race && race.stage === 'done' ? getRaceArtifactEntries(race, t) : []),
+    [race, t],
+  );
   useEffect(() => {
     setOpen(false);
   }, [race?.id, sessionId]);
 
-  const now = useNow(race != null && !race.interrupted);
-
+  // 走针只在有 AI 在跑时启动（stageAt 为空 = 等人工/无在飞回合 → 停表）。
+  const now = useNow(race != null && !race.interrupted && race.stageAt != null);
   if (!race) return null;
 
   const error = errors[race.id];
@@ -263,12 +392,27 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   const titleKey = pillTitleKeyForRace(race, error);
   const actionKey = pillActionKeyForRace(race, tone);
   const shortActionKey = pillShortActionKeyForRace(race, tone);
+  const isDone = race.stage === 'done';
   const title =
-    titleKey === 'raceStatusRunning' || titleKey === 'raceStatusInterrupted'
+    // 仅正常完赛才以「最终方案 vN」作标题；未交付/中断/错误终态必须保留各自
+    // 标题，否则被 vN 吞掉，用户看不到「未交付待处理」的事实。
+    isDone && titleKey === 'raceStatusDone'
+      ? `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`
+      : titleKey === 'raceStatusRunning' || titleKey === 'raceStatusInterrupted'
       ? t(titleKey, { stage: t(raceStageKey(race.stage, Boolean(race.roles?.racerC))) })
       : t(titleKey);
   const roles = pitRolesForStage(race, race.stage);
-  const elapsed = race.stageAt != null ? fmtElapsed(Math.max(0, now - race.stageAt)) : null;
+  // 走针口径 = **本阶段累积的 AI 运行时间**（不是「本次运行窗」）。
+  // 2026-09-30 用户报障：「中断后继续的赛马，rail 里的时间就是继续后的时间，合理吗？」
+  // 旧实现只显示 `now - stageAt`（当前这一段连续运行窗），而 `resume` 会清 stageAt
+  // 让恢复后重新起表 → 中断前跑了 29 分钟、继续后 rail 从 0 开始，看着像时间丢了。
+  // 正确口径 = 已结算的累计（`stats[stage].durationMs`，每段窗口关闭时逐笔累加）
+  // + 在飞窗的实时增量。两者**不重叠**：窗口关闭时既已入账、stageAt 也已清空，
+  // 故相加不会重复计数；人工等待/中断停机期间无在飞窗，自然停表（口径不变）。
+  const stageAccumulatedMs = stageElapsedMs(race.stats, race.stage);
+  const liveMs = race.stageAt != null ? Math.max(0, now - race.stageAt) : 0;
+  const elapsedMs = stageAccumulatedMs + liveMs;
+  const elapsed = elapsedMs > 0 ? fmtElapsed(elapsedMs) : null;
 
   const memberRows = roles.map((role) => {
     const roleSessionId = race.sessions[role];
@@ -281,9 +425,57 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
       activity: latestChipActivity(roleSessionId ? ui[roleSessionId]?.messages : undefined),
     };
   });
-
   const goRace = (): void => {
     openRace(race.id);
+  };
+
+  const handleQuoteArtifact = (entry: RaceArtifactEntry): void => {
+    const sel: RaceArtifactSelection = {
+      id: `race-sel-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      kind: 'race_artifact',
+      raceId: race.id,
+      artifactKind: entry.kind,
+      title: entry.title,
+      roleLabel: entry.roleLabel,
+      text: entry.text,
+    };
+    useChatStore.getState().addSelection(sessionId, sel);
+  };
+  // 「继续」是四个短按钮里**唯一**无需额外输入即可执行的动作（去决策要选策略、
+  // 去定稿要批注、放行要看审计正文 —— 契约 250），故只有它就地调 resume 直达；
+  // 其余仍是「开赛马页 → 在环节上下文里操作」（契约 94 的收归语义不变）。
+  //
+  // 两个判据必须**同时**成立：`raceResumeDirectly` 是跨端语义真源（与手机端同
+  // 一口径），`shortActionKey` 是本次真实渲染的文案。只取前者的话，错误档在场时
+  // 按钮写着「去处理」而点击却触发 resume —— 标签与行为分叉，正是契约 88 记的
+  // 「看着能点却点不动」那类错位。两者不一致时一律回落导航（安全侧）。
+  const canResumeDirectly = shortActionKey === 'raceStatusGoResume' && raceResumeDirectly(race);
+  const handleShortAction = (): void => {
+    if (shortActionKey === 'raceStatusGoViewPlan') {
+      if (race.finalPlan) {
+        setZoomedArtifact({
+          kind: 'finalPlan',
+          title: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
+          roleLabel: t('raceRoleJudge'),
+          text: race.finalPlan,
+          icon: '📋',
+        });
+      } else {
+        setOpen((v) => !v);
+      }
+      return;
+    }
+    if (canResumeDirectly) {
+      // 失败不额外弹提示：编排器 safe() 会 emit race.error，本横条读
+      // errors[raceId] 自动降级为「需要处理」档（既有通道，不另起一套）。
+      // 必须 catch：store 侧故意把拒绝抛出来（供调用方感知），这里若不接住
+      // 就是一条未处理拒绝 —— 纯噪声，反馈已由 errors 横幅承担。
+      void resumeRaceById(race.id)
+        .catch(() => undefined)
+        .finally(() => setResuming(false));
+      return;
+    }
+    goRace();
   };
 
   return (
@@ -311,6 +503,12 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
             </span>
           </Tip>
           {/* 成员微缩 chip 列表 */}
+          {isDone ? (
+            <span className="hidden sm:inline-flex items-center gap-1 rounded border border-line bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
+              <span>📋</span>
+              <span>{artifacts.length} {t('raceArtifactAll')}</span>
+            </span>
+          ) : (
           <span className="hidden sm:flex min-w-0 shrink items-center gap-1">
             {memberRows.map((m) => (
               <span
@@ -324,10 +522,11 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
                 }`}
               >
                 <PillStatusIcon status={m.status} mode="mini" />
-                {t(raceRoleKey(m.role)).slice(-1)}
+                {t(raceRoleShortKey(m.role))}
               </span>
             ))}
           </span>
+          )}
           <span className="min-w-0 flex-1" />
           {elapsed != null && (
             <span className="shrink-0 font-mono text-[11px] leading-[19px] tabular-nums text-ink-faint">
@@ -336,13 +535,15 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
           )}
         </button>
 
-        {/* 右侧动作按钮 */}
+        {/* 右侧动作按钮：继续就地执行；其余（去决策/去定稿/放行/去处理）仍开赛马页 */}
         {shortActionKey ? (
           <button
             type="button"
-            onClick={goRace}
-            className="h-5 shrink-0 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition hover:opacity-90 active:scale-95"
+            onClick={handleShortAction}
+            disabled={resuming}
+            className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent px-2 text-[10.5px] font-semibold text-white transition hover:opacity-90 active:scale-95 disabled:opacity-60"
           >
+            {resuming && <BrandSpinner size={10} color="#fff" />}
             {t(shortActionKey)}
           </button>
         ) : (
@@ -359,64 +560,113 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
         )}
       </div>
 
-      {/* 原地展开区 */}
+      {/* 原地展开区：完赛显示产物清单与引用入口，进行中显示成员态势 */}
       <CollapsibleGroup expanded={open}>
-        <div className="border-t border-line/40 px-3 pb-2 pt-1">
-          <div className="space-y-1">
-            {memberRows.map((m) => {
-              const cfg = roleConfigOf(race, m.role);
-              return (
+        <div className="border-t border-line/40 px-3 pb-2 pt-1.5">
+          {isDone ? (
+            <div className="space-y-1">
+              {artifacts.map((a) => (
                 <div
-                  key={m.role}
-                  onClick={goRace}
-                  className="flex items-center gap-2 rounded-md px-2 py-1 text-ui transition hover:bg-bg-hover cursor-pointer"
+                  key={a.kind}
+                  className="flex items-center gap-2 rounded-md px-2 py-1 text-ui transition hover:bg-bg-hover"
                 >
-                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
-                    <PillStatusIcon status={m.status} mode="row" />
-                  </span>
-                  <span
-                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border border-line bg-bg-input text-[10px] font-bold ${
-                      m.status === 'finished' || m.status === 'done'
-                        ? 'text-accent'
-                        : m.status === 'stopped'
-                          ? 'text-warn'
-                          : 'text-ink-soft'
-                    }`}
-                  >
-                    {t(raceRoleKey(m.role)).slice(-1)}
-                  </span>
-                  {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
-                  <span className="shrink-0 text-[12px] font-semibold text-ink">
-                    {t(raceRoleKey(m.role))}
-                  </span>
-                  <span
-                    className={`shrink-0 text-[10px] ${
-                      m.status === 'running'
-                        ? 'text-accent font-medium'
-                        : m.status === 'stopped'
-                          ? 'text-warn'
-                          : 'text-ink-faint'
-                    }`}
-                  >
-                    {m.status === 'finished' || m.status === 'done'
-                      ? t('raceLaneFinished')
-                      : m.status === 'running'
-                        ? t('raceLaneRunning')
-                        : m.status === 'stopped'
-                          ? t('raceLaneStopped')
-                          : t('racePitWaiting')}
-                  </span>
-                  <Tip content={m.activity ?? ''} side="bottom">
-                    <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint">
-                      {m.activity ?? ''}
+                  <span className="text-[13px] leading-none shrink-0">{a.icon}</span>
+                  <span className="shrink-0 text-[12px] font-medium text-ink">{a.title}</span>
+                  {a.roleLabel && (
+                    <span className="shrink-0 rounded border border-line bg-bg-input px-1.5 py-0.5 text-[9.5px] text-ink-faint">
+                      {a.roleLabel}
                     </span>
-                  </Tip>
+                  )}
+                  <span className="min-w-0 flex-1 truncate text-[11px] text-ink-faint/70">
+                    {artifactSummaryPreview(a.text)}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setZoomedArtifact(a)}
+                    className="flex h-5 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-2 text-[10.5px] text-ink-soft transition hover:bg-bg-hover hover:text-ink active:scale-95"
+                  >
+                    <Eye size={11} />
+                    <span>{t('raceArtifactView')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleQuoteArtifact(a)}
+                    className="flex h-5 shrink-0 items-center gap-1 rounded bg-accent/10 px-2 text-[10.5px] font-medium text-accent transition hover:bg-accent/20 active:scale-95"
+                  >
+                    <MessageSquarePlus size={11} />
+                    <span>{t('raceQuoteToChat')}</span>
+                  </button>
                 </div>
-              );
-            })}
-          </div>
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-1">
+              {memberRows.map((m) => {
+                const cfg = roleConfigOf(race, m.role);
+                return (
+                  <div
+                    key={m.role}
+                    onClick={goRace}
+                    className="flex items-center gap-2 rounded-md px-2 py-1 text-ui transition hover:bg-bg-hover cursor-pointer"
+                  >
+                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center">
+                      <PillStatusIcon status={m.status} mode="row" />
+                    </span>
+                    <span
+                      className={`flex h-5 w-5 shrink-0 items-center justify-center rounded border border-line bg-bg-input text-[10px] font-bold ${
+                        m.status === 'finished' || m.status === 'done'
+                          ? 'text-accent'
+                          : m.status === 'stopped'
+                            ? 'text-warn'
+                            : 'text-ink-soft'
+                      }`}
+                    >
+                      {t(raceRoleShortKey(m.role))}
+                    </span>
+                    {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
+                    <span className="shrink-0 text-[12px] font-semibold text-ink">
+                      {t(raceRoleKey(m.role))}
+                    </span>
+                    <span
+                      className={`shrink-0 text-[10px] ${
+                        m.status === 'running'
+                          ? 'text-accent font-medium'
+                          : m.status === 'stopped'
+                            ? 'text-warn'
+                            : 'text-ink-faint'
+                      }`}
+                    >
+                      {m.status === 'finished' || m.status === 'done'
+                        ? t('raceLaneFinished')
+                        : m.status === 'running'
+                          ? t('raceLaneRunning')
+                          : m.status === 'stopped'
+                            ? t('raceLaneStopped')
+                            : t('racePitWaiting')}
+                    </span>
+                    <span className="min-w-0 flex-1" />
+                    {m.activity && (
+                      <span className="hidden md:block max-w-[200px] truncate text-[10.5px] text-ink-faint">
+                        {m.activity}
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
         </div>
       </CollapsibleGroup>
+
+      {/* 产物只读放大弹窗 */}
+      {zoomedArtifact && (
+        <ArtifactZoom
+          title={zoomedArtifact.title}
+          text={zoomedArtifact.text}
+          onQuote={() => handleQuoteArtifact(zoomedArtifact)}
+          onClose={() => setZoomedArtifact(null)}
+        />
+      )}
     </div>
   );
 }

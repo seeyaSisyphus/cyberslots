@@ -80,7 +80,7 @@ import {
   recordRateWindowHit,
   type RateWindow,
 } from '@shared/agyPolicy';
-import { isAnnotationSelection, isCodeSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
+import { isAnnotationSelection, isCodeSelection, isRaceArtifactSelection, isTerminalSelection, serializeSelections, selectionRangeLabel } from '../selections';
 import { resolveEffectiveEffort } from '../effort';
 import { applyOpsTolerant, messagesDigest } from '@shared/messageOps';
 import { buildRaceResultReport } from '@shared/raceResultReport';
@@ -317,6 +317,8 @@ interface ChatState {
   sidebarReveal: { sessionId: string; nonce: number } | null;
   /** 会话 → 右侧 dock 的打开状态与当前 tab（纯内存；切会话保留，重启不保留）。 */
   rightPanels: Record<string, RightPanelState | undefined>;
+  /** 搜索 tab 聚焦信号（Ctrl+Shift+F 打开 tab 后驱动 SearchPanel 聚焦输入框）。 */
+  searchFocusTick: number;
   /** 会话 → WorkspacePanel 的文件预览 / 变更 diff 明细视图（纯内存；切会话保留）。 */
   workspaceViews: Record<string, WorkspacePanelView | undefined>;
   /** 会话 → 路径 → 文件预览视图快照（模式 / 未保存草稿；纯内存；切会话保留）。 */
@@ -548,6 +550,8 @@ interface ChatState {
   requestSidebarReveal(sessionId: string): void;
   /** 更新某会话右侧 dock 状态（只写补丁，保留未提及字段）。 */
   setRightPanel(sessionId: string, patch: Partial<RightPanelState>): void;
+  /** 打开搜索 tab 的同时聚焦其输入框（Ctrl+Shift+F 信号，nonce 自增）。 */
+  requestSearchFocus(): void;
   /** 更新某会话 WorkspacePanel 的视图状态（只写补丁，保留未提及字段）。 */
   setWorkspaceView(sessionId: string, patch: Partial<WorkspacePanelView>): void;
   /** 保存/清除某会话下某路径的文件预览视图快照。 */
@@ -761,10 +765,12 @@ export interface RightPanelState {
   activeTab: string;
 }
 
-/** 文件预览面板打开的文件（切会话恢复用；line 为 AI 链接带入的行号）。 */
+/** 文件预览面板打开的文件（切会话恢复用；line 为 AI 链接带入的行号）。
+ *  lineNonce = 行定位信号序号：同 path:line 重复点击也借此驱动 FilePreview 再跳。 */
 export interface WorkspaceFileView {
   path: string;
   line?: number;
+  lineNonce?: number;
 }
 
 /** 变更明细面板打开的 diff（external = 编辑工具卡点击打开，不受清单消失自动关闭）。 */
@@ -1143,6 +1149,52 @@ export function applySessionMessagesTruncated(
 }
 
 /**
+ * 投递期中止（`session.dispatchAborted`）的视图收敛：撤下那条**从未送达引擎**
+ * 的乐观气泡，并把内容回填输入框（用户不丢字）。
+ *
+ * 为什么必须由主进程驱动：落库点在 `await runtime`（引擎冷启，实测可达 8s+）
+ * **之后**，投递期被中止时 `appendUser()` 从未执行，而 `prompt()` 的取消分支
+ * 此前静默 resolve —— 渲染层收不到任何失败信号，`sending` 又在 finally 里被清掉，
+ * 气泡就此永驻成幽灵（用户点它的回退入口即报「未找到该提问」，库里根本没这条）。
+ *
+ * 与 `applySessionMessagesTruncated` 的区别：那条是「截断锚点及其之后全移除」，
+ * 本条只移除**指定 id 这一条**（用户可能已经在它之后发了别的消息）。
+ *
+ * 回填走 `composerDrafts`（nonce 驱动、Composer 消费即清）——与回退成功后的
+ * 回填同一条链路，图片附件/选区魔法贴的原位还原能力一并复用。
+ * 找不到该 id（未水合视图 / 已被别的路径移除）时仍回填文本：用户输入不能丢。
+ * 导出供测试直喂（与 applySessionMessagesTruncated 同口径）。
+ */
+export function applySessionDispatchAborted(
+  set: SetFn,
+  get: GetFn,
+  payload: { sessionId: string; messageId?: string; origin: PromptOrigin },
+): void {
+  const { sessionId, messageId } = payload;
+  // 用户来源才回填：cron/赛马等自动来源没有渲染层输入框草稿语义，回填会污染
+  // 用户正在编辑的内容（它们的气泡由 announceUser 先落库，本就不产生幽灵）。
+  if (payload.origin !== 'user') return;
+  const ui = get().ui[sessionId];
+  if (!ui) return;
+  const target = messageId ? ui.messages.find((m) => m.kind === 'user' && m.id === messageId) : undefined;
+  if (messageId) {
+    mutateUi(set, sessionId, (u) => ({ ...u, messages: u.messages.filter((m) => m.id !== messageId) }));
+  }
+  if (!target || target.kind !== 'user') return;
+  set((s) => ({
+    composerDrafts: {
+      ...s.composerDrafts,
+      [sessionId]: {
+        text: target.text,
+        attachments: target.attachments,
+        selections: target.selections,
+        nonce: Date.now(),
+      },
+    },
+  }));
+}
+
+/**
  * 主进程已就地改写赛马结果卡（人工放行的交付态翻案）→ 同步内存视图：
  * 按 id 原位替换该卡、按 `removedIds` 删除被去重的旧卡。
  *
@@ -1466,6 +1518,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   dockFocusSidebar: null,
   sidebarReveal: null,
   rightPanels: {},
+  searchFocusTick: 0,
   workspaceViews: {},
   filePreviewViews: {},
   fsEvents: {},
@@ -2575,6 +2628,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }));
   },
 
+  requestSearchFocus() {
+    set((s) => ({ searchFocusTick: s.searchFocusTick + 1 }));
+  },
+
   setWorkspaceView(sessionId, patch) {
     set((s) => {
       const prev = s.workspaceViews[sessionId];
@@ -3371,7 +3428,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ? sel0.fileName
           : isAnnotationSelection(sel0)
             ? sel0.instruction
-            : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
+            : isRaceArtifactSelection(sel0)
+              ? sel0.title
+              : `${sel0.fileName} ${selectionRangeLabel(sel0)}`
         : '';
       const title = typedText.slice(0, 24) || selTitle || session.title;
       autoTitleSession(get, set, sessionId, typedText, title);
@@ -3557,7 +3616,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
   addSelection(sessionId, sel) {
     set((s) => {
       const list = s.selections[sessionId] ?? [];
-      // 同出处同内容不重复添加（文件按路径+行号，终端按 tab+快照；避免卡片刷屏）。
+      // 同出处同内容不重复添加（文件按路径+行号，终端按 tab+快照，赛马产物按
+      // raceId+类别+正文快照 —— finalPlan 重定稿出新版本后正文变化、允许再引用；
+      // 避免卡片刷屏 —— 同一产物两处入口连点会插两颗相同胶囊）。
       const dup = list.some((x) => {
         if (isAnnotationSelection(sel) || isAnnotationSelection(x)) {
           return isAnnotationSelection(sel) && isAnnotationSelection(x)
@@ -3569,6 +3630,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }
         if (isCodeSelection(sel) && isCodeSelection(x)) {
           return x.path === sel.path && x.startLine === sel.startLine && x.endLine === sel.endLine;
+        }
+        if (isRaceArtifactSelection(sel) && isRaceArtifactSelection(x)) {
+          return x.raceId === sel.raceId && x.artifactKind === sel.artifactKind && x.text === sel.text;
         }
         return false;
       });
@@ -3698,10 +3762,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 弹窗确认后可能已切走：这里显性化错误，不依赖确认弹窗仍挂载。
       const emsg = err instanceof Error ? err.message : String(err);
       // 主进程库里该提问已不存在 = 本端视图持陈旧历史（另一端回退过、本端截断
-      // 通知漏收/被吞）。这是一次**视图与库分叉**的证据，不只是「回退失败」：
-      // 不收敛的话幽灵气泡会一直留着、用户反复点它反复失败。这里强制重水合对齐
-      //（水合是纯读合并，mergeHydratedMessages 会丢掉库中已无的陈旧段）。
-      if (/未找到该提问|Question message not found/i.test(emsg)) get().hydrateSession(sessionId, { force: true });
+      // 通知漏收/被吞），**或**该气泡是渲染层本地构造、从未落库的幽灵
+      //（投递期中止/引擎启动失败 → 主进程 appendUser 从未执行）。
+      // 这是一次**视图与库分叉**的证据，不只是「回退失败」：不收敛的话幽灵会
+      // 一直留着、用户反复点它反复失败。两步收口：
+      //  ① 就地按 id 移除该气泡 —— 主进程已**权威否定**这条消息的存在，
+      //     不是启发式判断（同 applySessionMessagesTruncated 的按 id 截断口径）；
+      //  ② 强制重水合对齐 —— 收敛同 id 之外的其它陈旧段（turnId>=0 的跨端幽灵）。
+      // 顺序有讲究：先移除再水合，水合合并时该 id 已不在 live 里，不会被
+      // mergeHydratedMessages 的「保留 turnId===-1 本地消息」规则再放行一次。
+      if (/未找到该提问|Question message not found/i.test(emsg)) {
+        mutateUi(set, sessionId, (ui) => ({
+          ...ui,
+          messages: ui.messages.filter((m) => m.id !== messageId),
+        }));
+        get().hydrateSession(sessionId, { force: true });
+      }
       announceSystem(
         sessionId,
         (get().settings?.language ?? 'zh') === 'zh'
@@ -5120,6 +5196,15 @@ export function applyEnvelope(set: SetFn, get: GetFn, { sessionId, event, ops, d
       mutateUi(set, sessionId, (ui) =>
         ui.messages.some((m) => m.id === event.message.id) ? ui : { ...ui, messages: [...ui.messages, event.message] },
       );
+      return;
+    case 'session.dispatchAborted':
+      // 投递期中止：主进程确认这条从未送达引擎（persisted=false 时库中也无），
+      // 撤气泡 + 回填输入框 —— 乐观气泡的唯一收敛信号（详见 applySessionDispatchAborted）。
+      applySessionDispatchAborted(set, get, {
+        sessionId,
+        ...(event.messageId ? { messageId: event.messageId } : {}),
+        origin: event.origin,
+      });
       return;
     case 'background.status': {
       // 引擎后台任务计数快照 → bgPending，供 UI 派生「后台运行中」态（计数

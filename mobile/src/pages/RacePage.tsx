@@ -29,6 +29,7 @@ import RaceTuneSheet from '../components/RaceTuneSheet';
 import { mobileMemberStatus, mobileRaceRolesForStage } from '../components/RaceStatusPill';
 import { RACE_STAGE_ORDER, isTerminalStage } from '@shared/race';
 import { fmtTokens } from '@shared/format';
+import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import type { RemoteRaceArtifactKind, RemoteRaceRole, RemoteRaceStage } from '../rpc/protocol';
 
 /** 阶段轨道节点 = 共享阶段序去掉 `config`（未开跑的配置态不占赛道节点）。
@@ -438,6 +439,16 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
     } else {
       location.hash = '#home';
     }
+  };
+
+  // 引用产物到宿主对话：snippet 追加进草稿并跳回该会话（与输入框 pill 的引用同语义）。
+  const handleQuoteArtifact = (text: string, artifactTitle: string): void => {
+    if (!parentSession) return;
+    const snippet = formatRaceArtifactSnippet(artifactTitle, text);
+    const cur = useRemoteStore.getState().drafts[parentSession.id] ?? '';
+    useRemoteStore.getState().setDraft(parentSession.id, cur ? `${cur}\n\n${snippet}\n` : `${snippet}\n`);
+    showToast(t('raceQuotedToChat'));
+    location.hash = `#session/${parentSession.id}`;
   };
 
   return (
@@ -932,6 +943,7 @@ export default function RacePage({ raceId }: { raceId: string }): JSX.Element {
         roleConfig={artifactKind && race ? race.roles[artifactRoleOf(artifactKind)] : undefined}
         modelLabels={race?.modelLabels}
         fallbackText={artifactFallbackText}
+        onQuote={parentSession ? handleQuoteArtifact : undefined}
         onClose={() => setArtifactKind(null)}
       />
 
