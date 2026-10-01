@@ -56,6 +56,7 @@ export interface MobileTranslations {
   worktreeMergeCommitted: string;
   worktreeMergeCommitNoop: string;
   worktreeMergeTitleFromChat: string;
+  worktreeMergeClearTitle: string;
   worktreeMergeConflictHint: string;
   worktreeMergeAiResolve: string;
   worktreeMergeAbort: string;
@@ -214,6 +215,7 @@ export interface MobileTranslations {
   goalPillBlocked: string;
   goalPillUsageLimited: string;
   goalPillBudgetLimited: string;
+  goalDetailTitle: string;
   /** 轮次进度（仅 dsh）：`{n}` = 已续跑轮次（「第 N 轮」），`{m}` = 上限。 */
   goalPillRoundCurrent: string;
   goalPillRoundCap: string;
@@ -292,7 +294,6 @@ export interface MobileTranslations {
   subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
   toolCalls: string;
-  copyMessage: string;
   copyAnswer: string;
   copyConclusion: string;
   answerInfo: string;
@@ -331,6 +332,7 @@ export interface MobileTranslations {
   undoSuccess: string;
   undoFailed: string;
   undoBusyToast: string;
+  undoBridgeBubbleToast: string;
   undoPreviewLoading: string;
   expand: string;
   expandInput: string;
@@ -625,6 +627,8 @@ export interface MobileTranslations {
   workspaceEmptyHint: string;
   workspaceFoldersTitle: string;
   workspacePrimaryFolder: string;
+  setAsDefault: string;
+  setAsDefaultFolder: string;
   workspaceFolderHint: string;
   workspaceNoFolders: string;
   workspaceAddFolder: string;
@@ -915,6 +919,9 @@ export interface MobileTranslations {
     racePillWaiting: string;
     racePillFinished: string;
     racePillRunningShort: string;
+   raceQuoteToChat: string;
+   raceQuotedToDraft: string;
+   raceArtifactView: string;
     /** 当前阶段无 AI 在跑（等你决策/审核、或故障待处理）—— 计时已停表。 */
     raceStatsPaused: string;
     racePillStopped: string;

@@ -16,6 +16,7 @@ import type { RemoteWorkspaceCreateResult, RemoteWorkspaceEntry } from '../rpc/p
 import { RpcError } from '../rpc/client';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { baseName } from '@shared/format';
+import { workspaceDisplayName } from '@shared/workspaceName';
 import { BrandSpinner } from './BrandSpinner';
 import { FolderBrowser } from './FolderBrowser';
 import { Sheet } from './Sheet';
@@ -56,7 +57,10 @@ export function WorkspaceCreateSheet({
   const [error, setError] = useState('');
   const busyRef = useRef(false);
 
-  const autoName = useMemo(() => (folders.length ? folders.map(baseName).join(' + ') : ''), [folders]);
+  // 自动名 = 与主进程落库、桌面弹窗预览同一真源（@shared/workspaceName）。
+  // 不再端内 `folders.map(baseName).join(' + ')` 抄一份 —— 那份对磁盘根等边界的
+  // 处理与共享实现不一致，预览会跟落库结果对不上。
+  const autoName = useMemo(() => (folders.length ? workspaceDisplayName(folders) : ''), [folders]);
   const canSubmit = !busy && folders.length >= 2;
   const submitAccent = canSubmit || busy;
 
@@ -119,9 +123,10 @@ export function WorkspaceCreateSheet({
       return updated;
     });
 
-    if (folders.length === 0 && !name.trim() && newDirs[0]) {
-      setName(baseName(newDirs[0]));
-    }
+    // 刻意**不**预填名称：名称留空 = 按目录集合自动命名（`alpha + beta`）。
+    // 预填首目录名会让「留空将自动命名为…」这条提示与 placeholder 预览永远不可达，
+    // 并让工作区名被钉成第一个目录的项目名（与 UI 承诺、桌面端行为分叉）。
+    // 落库命名统一由主进程 resolveWorkspaceName（@shared/workspaceName）决定，本端只做预览。
 
     if (hasDuplicate && addedCount === 0) {
       showToast(t('workspaceDuplicateFolder'));
@@ -137,6 +142,15 @@ export function WorkspaceCreateSheet({
   const removeFolder = (dir: string): void => {
     if (busy || busyRef.current) return;
     setFolders((prev) => prev.filter((f) => f !== dir));
+    haptics.selection();
+  };
+
+  const promoteFolder = (dir: string): void => {
+    if (busy || busyRef.current) return;
+    setFolders((prev) => {
+      if (!prev.includes(dir) || prev[0] === dir) return prev;
+      return [dir, ...prev.filter((f) => f !== dir)];
+    });
     haptics.selection();
   };
 
@@ -252,45 +266,59 @@ export function WorkspaceCreateSheet({
                   {t('workspaceNoFolders')}
                 </div>
               )}
-              {folders.map((f, i) => (
-                <div
-                  key={f}
-                  className="flex items-center gap-2.5 px-3 py-2.5"
-                  style={{
-                    borderBottom: '1px solid var(--line)',
-                    background: i === 0 ? 'color-mix(in srgb, var(--accent-soft) 46%, var(--bg-input))' : 'transparent',
-                  }}
-                >
-                  <span className="shrink-0 text-[13px]" style={{ color: i === 0 ? 'var(--accent)' : 'var(--ink-faint)' }}>
-                    📁
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[12.5px] font-medium">{baseName(f)}</span>
-                      {i === 0 && (
-                        <span
-                          className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
-                          style={{ background: 'var(--accent)', color: '#fff' }}
-                        >
-                          {t('workspacePrimaryFolder')}
-                        </span>
-                      )}
-                    </div>
-                    <div className="truncate font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                      {f}
-                    </div>
-                  </div>
-                  <button
-                    onClick={() => removeFolder(f)}
-                    disabled={busy}
-                    aria-label={t('workspaceRemoveFolder')}
-                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition active:scale-90"
-                    style={{ background: 'var(--bg-hover)', color: 'var(--ink-faint)', opacity: busy ? 0.4 : 1 }}
+              {folders.map((f, i) => {
+                const isPrimary = i === 0;
+                return (
+                  <div
+                    key={f}
+                    onClick={() => {
+                      if (!isPrimary) promoteFolder(f);
+                    }}
+                    role={isPrimary ? undefined : 'button'}
+                    tabIndex={isPrimary ? undefined : 0}
+                    aria-label={isPrimary ? undefined : `${t('setAsDefaultFolder')}: ${baseName(f)}`}
+                    className={`flex items-center gap-2.5 px-3 py-2.5 transition select-none ${
+                      isPrimary ? '' : 'cursor-pointer active:bg-bg-panel/70'
+                    }`}
+                    style={{
+                      borderBottom: '1px solid var(--line)',
+                      background: isPrimary ? 'color-mix(in srgb, var(--accent-soft) 46%, var(--bg-input))' : 'transparent',
+                    }}
                   >
-                    <Ic name="x" size={11} />
-                  </button>
-                </div>
-              ))}
+                    <span className="shrink-0 text-[13px]" style={{ color: isPrimary ? 'var(--accent)' : 'var(--ink-faint)' }}>
+                      📁
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[12.5px] font-medium">{baseName(f)}</span>
+                        {isPrimary && (
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{ background: 'var(--accent)', color: '#fff' }}
+                          >
+                            {t('workspacePrimaryFolder')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="truncate font-mono text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                        {f}
+                      </div>
+                    </div>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        removeFolder(f);
+                      }}
+                      disabled={busy}
+                      aria-label={t('workspaceRemoveFolder')}
+                      className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full transition active:scale-90"
+                      style={{ background: 'var(--bg-hover)', color: 'var(--ink-faint)', opacity: busy ? 0.4 : 1 }}
+                    >
+                      <Ic name="x" size={11} />
+                    </button>
+                  </div>
+                );
+              })}
               <button
                 onClick={() => setBrowserOpen(true)}
                 disabled={busy}
