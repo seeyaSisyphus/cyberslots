@@ -99,6 +99,15 @@ describe('Segmented 移动端分段选择器', () => {
     );
     expect(allBtn?.className).toContain('text-accent');
     expect(allBtn?.className).not.toContain('text-ink');
+    // 选中项在 accent 变体下走 semibold
+    expect(allBtn?.className).toContain('font-semibold');
+    // 未选中项必须保持 font-medium —— 2026-10-01 回归：曾把基线 font-medium 挪进
+    // 三元分支，非选中项字重静默掉回 400（全消费方视觉回退）。
+    const inactiveBtn = Array.from(container.querySelectorAll('button')).find((b: HTMLButtonElement) =>
+      b.textContent?.includes('仅标题'),
+    );
+    expect(inactiveBtn?.className).toContain('font-medium');
+    expect(inactiveBtn?.className).not.toContain('font-semibold');
 
     const pill = container.querySelector('.pointer-events-none') as HTMLElement;
     expect(pill).toBeDefined();

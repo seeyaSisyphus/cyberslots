@@ -85,9 +85,9 @@ export function Segmented({
               haptics.selection();
               onChange(o.id);
             }}
-            className={`relative z-10 flex items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} transition active:scale-[0.98] ${
-              active ? (isAccent ? 'text-accent font-semibold' : 'text-ink font-medium') : 'text-ink-soft'
-            }`}
+            className={`relative z-10 flex items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} ${
+              active && isAccent ? 'font-semibold' : 'font-medium'
+            } transition active:scale-[0.98] ${active ? (isAccent ? 'text-accent' : 'text-ink') : 'text-ink-soft'}`}
           >
             {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}
             <span className="whitespace-nowrap">{o.label}</span>
