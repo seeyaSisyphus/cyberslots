@@ -2420,6 +2420,97 @@ export interface EngineConfigsSnapshot {
   dsh: DshConfigSnapshot;
 }
 
+// ------------------------------------------------- 引擎 CLI 版本与升级
+
+/** 引擎 CLI 相对「可升级」的状态。
+ *  - `current` 已是最新；`ahead` 本机版本高于 registry latest（抢先/预发布通道，
+ *    **绝不提示更新** —— 否则点完升级会得到「版本未变」的永久误报）；
+ *  - `outdated` 落后且可升级；`not-installed` 未探到版本；
+ *  - `unmanaged` 装在不归 npm 管的位置（pnpm/nvm/原生安装）或经 PATH 解析；
+ *  - `unknown` 探测失败 / 离线（latest 拿不到）。
+ *
+ *  注：本功能**不纳入 dsh**（尚未发布稳定版 + 常以源码树形态运行，见
+ *  `engineCliUpdate` 的 ENGINE_CLI_SPECS 注释），故无「源码运行」态。 */
+export type EngineCliVersionState =
+  | 'current'
+  | 'ahead'
+  | 'outdated'
+  | 'not-installed'
+  | 'unmanaged'
+  | 'unknown';
+
+/** 安装渠道（决定「升级」是否可点，以及行内徽标文案）。 */
+export type EngineCliChannel =
+  | 'npm'
+  | 'npm-bun'
+  /** npm 包，但装在非 npm 全局根（pnpm global / nvm 等）。 */
+  | 'npm-external'
+  /** 经 PATH 解析到的裸命令名，锚不到具体安装。 */
+  | 'path'
+  | 'native'
+  | 'unknown';
+
+/** 单引擎 CLI 版本信息（设置页「引擎版本」Section 的一行）。 */
+export interface EngineCliVersionInfo {
+  engine: EngineId;
+  /** 本机当前版本（来自 engineConfigs 快照；undefined = 未探到/未安装）。 */
+  current?: string;
+  /** registry 上的最新版本（离线/查询失败为 undefined）。 */
+  latest?: string;
+  state: EngineCliVersionState;
+  channel: EngineCliChannel;
+  /** 锚定到的 npm 包名（@scope/name）。 */
+  package?: string;
+  /** 锚定到的 npm prefix（node_modules 的父目录）—— 升级只动这一处。 */
+  anchorRoot?: string;
+  /** 触发锚定的那个绝对路径（展示用，让用户看清「升的是哪一份」）。 */
+  anchorEntry?: string;
+  /** 不可升级时的原因（i18n 文案，主进程已按当前语言生成）。 */
+  reason?: string;
+}
+
+/** 升级计划（确认弹窗展示用）。真正执行时主进程会重新解析一遍 ——
+ *  **绝不信任渲染层回传的命令或包名**（防命令注入面扩大）。 */
+export interface EngineCliUpdatePlan {
+  engine: EngineId;
+  package: string;
+  from?: string;
+  to: string;
+  /** npm `--prefix` 目标（= 锚定到的 npm 全局根）。 */
+  prefix: string;
+  /** 包根绝对路径（…/node_modules/<package>）。 */
+  packageRoot: string;
+  /** 将执行的命令（仅展示）。 */
+  command: string;
+}
+
+/** 引擎 CLI 升级结果（IPC 返回值）。
+ *  `queued: true` = 该引擎当时有对话在跑，已**入队等空闲**（不是失败）。 */
+export interface EngineCliUpdateResult {
+  ok: boolean;
+  engine: EngineId;
+  from?: string;
+  to?: string;
+  /** 失败类别：busy 忙闸拒绝 / not-upgradable 位置不可升级 / not-outdated 已最新 /
+   *  npm-failed 安装失败 / version-unchanged 命令成功但版本未变（被别处遮蔽）。 */
+  code?: 'busy' | 'not-upgradable' | 'not-outdated' | 'npm-failed' | 'version-unchanged';
+  /** 失败详情（npm 输出末尾若干行，或主进程已本地化的原因）。 */
+  message?: string;
+  /** 已入队等空闲（引擎忙）。UI 显示「N 个对话结束后自动升级」并给取消入口。 */
+  queued?: boolean;
+  /** 入队时挡着的会话数。 */
+  blockers?: number;
+}
+
+/** 「引擎版本」Section 的整表快照。 */
+export interface EngineCliVersionsSnapshot {
+  versions: EngineCliVersionInfo[];
+  /** 正在升级中的引擎（并发保护 + 行内进度态）。 */
+  updating: EngineId[];
+  /** 排队等空闲的引擎（引擎忙，回合收尾后自动执行）。 */
+  queued: EngineId[];
+}
+
 /** A named multi-folder workspace (sidebar top-level group). */
 export interface WorkspaceInfo {
   id: string;

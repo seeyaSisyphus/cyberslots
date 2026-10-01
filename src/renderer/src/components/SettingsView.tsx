@@ -47,6 +47,7 @@ import { VoiceSection } from './SettingsVoice';
 import FadeScroll from './FadeScroll';
 import { IconButton } from './IconButton';
 import { Select } from './Select';
+import { EngineCliVersionSection } from './EngineCliVersionSection';
 
 type MainCategory = 'general' | 'permissions' | 'race' | 'notifications' | 'shortcuts' | 'storage' | 'pricing' | 'about';
 /** 工具分组下挂的子设置页 id（同引擎分组结构，「工具」组标题可点 = 总览页）。 */
@@ -137,7 +138,7 @@ const CATEGORY_SEARCH_TERMS: Partial<Record<Category, readonly MsgKey[]>> = {
     'pricingInvalid', 'pricingTimezoneBeijing', 'pricingTimezoneUtc',
   ],
   about: ['settingsAbout', 'aboutText', 'onboardingReplay'],
-  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag'],
+  engines: ['settingsEngines', 'supportedEngines', 'engineOrder', 'enginesOverviewHint', 'engineOrderDrag', 'cliSectionTitle', 'cliCheckUpdates', 'cliUpdate', 'cliStateOutdated', 'cliSectionHint'],
   tools: ['settingsTools', 'toolSections', 'toolOverviewHint'],
   'tool-browser': [
     'browserUseSection', 'browserUseLabel', 'browserUseModeLabel', 'browserUseWarmStartLabel',
@@ -3112,6 +3113,9 @@ function EnginesOverviewPane({ commit, onOpenEngine }: PaneProps & { onOpenEngin
         </div>
         <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('enginesOverviewHint')}</p>
       </Section>
+      {/* 引擎 CLI 版本与升级 — 紧接「支持的引擎」（同为「我有哪些引擎、什么状态」的语义），
+          排在拖拽排序之前：版本落后是比排序更该先被看见的事。 */}
+      <EngineCliVersionSection />
       <Section title={t('engineOrder')}>
         <div className="w-full max-w-md space-y-1" onDragOver={(e) => e.preventDefault()}>
           {order.map((id, i) => {

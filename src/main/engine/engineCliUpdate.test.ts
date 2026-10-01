@@ -1,0 +1,553 @@
+/**
+ * engineCliUpdate 单测 —— 锚定判定、状态机与升级执行的回归锚点。
+ *
+ * 分工：**真机形态**（本机 npm 布局、registry 镜像、真实包根）由
+ * `scripts/probe-engine-cli-update.mjs` 覆盖（48 项断言）；本文件钉纯逻辑与
+ * 状态机分支 —— 尤其是那些「真机上恰好不会同时出现」的形态（非 npm 全局根、
+ * 原生安装、源码树、抢先通道、忙闸拒绝）。
+ *
+ * 重点钉住的三条契约：
+ *  ① **只升级本程序实际在用的那一份**：锚定到非 npm 全局根时判 unmanaged 拒绝执行
+ *    （退回裸 `npm i -g` 会另装一份，要么被遮蔽要么顶替）；
+ *  ② **抢先通道不误报**：current > latest 判 ahead 且不给升级计划（否则点了升级
+ *    得到「版本未变」的永久误报）；
+ *  ③ **忙闸拒绝而非排队**：有在跑会话时直接拒绝，且**不得**触碰停进程/安装。
+ */
+
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+
+import {
+  cancelQueuedEngineCliUpdate,
+  computeEngineCliPlan,
+  engineCliUpdateQueued,
+  flushQueuedEngineCliUpdate,
+  resetEngineCliUpdateQueue,
+  resetLatestCache,
+  resetNpmGlobalPrefixCache,
+  resetNpmRegistryCache,
+  runEngineCliUpdate,
+  setEngineCliUpdateOutcomeListener,
+  packageFromShimText,
+  type EngineCliUpdateDeps,
+} from './engineCliUpdate';
+
+// npmGlobal / 引擎解析器都要打真实文件系统；这里按需 mock 到受控布局。
+const npmRoots = vi.hoisted(() => ({ value: [] as string[] }));
+vi.mock('./npmGlobal', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('./npmGlobal')>();
+  return {
+    ...actual,
+    npmNodeModulesRoots: () => npmRoots.value,
+    newestNpmPackage: (rel: string) => {
+      for (const root of npmRoots.value) {
+        const hit = actual.newestNpmPackage(rel);
+        if (hit) return hit;
+      }
+      return undefined;
+    },
+  };
+});
+
+// 引擎解析器：受控返回（真机形态由探针覆盖）。
+const resolveStub = vi.hoisted(() => ({
+  kimi: { command: 'kimi', args: [], shell: true } as Record<string, unknown>,
+  codex: { command: 'codex', args: [], shell: true } as Record<string, unknown>,
+  opencode: { command: 'opencode', args: [], shell: true } as Record<string, unknown>,
+  omp: { command: 'omp', args: [], shell: true } as Record<string, unknown>,
+  claude: { command: 'claude', args: [], shell: true } as Record<string, unknown>,
+}));
+vi.mock('./kimi/resolveKimi', () => ({ resolveKimiCli: () => resolveStub.kimi }));
+vi.mock('./codex/resolveCodex', () => ({ resolveCodexCli: () => resolveStub.codex }));
+vi.mock('./opencode/resolveOpencode', () => ({ resolveOpencodeCli: () => resolveStub.opencode }));
+vi.mock('./omp/resolveOmp', () => ({ resolveOmpCli: () => resolveStub.omp }));
+vi.mock('./claude/resolveClaude', () => ({ resolveClaudeCli: () => resolveStub.claude }));
+// dsh 刻意**不 mock**：本模块不 import 它（未纳入本功能），mock 一个不存在的依赖
+// 会掩盖「日后误加回来」的回归。
+
+// spawnProbe：npm 安装子进程的受控应答（默认成功）。
+const spawnProbeStub = vi.hoisted(() => ({ fn: vi.fn() }));
+vi.mock('./spawnProbe', () => ({ spawnProbe: (...args: unknown[]) => spawnProbeStub.fn(...args) }));
+
+// engineConfigs 的版本缓存作废口：观察调用顺序（真实模块会读文件系统，太重）。
+const engineConfigsStub = vi.hoisted(() => ({ invalidate: vi.fn() }));
+vi.mock('../config/engineConfigs', () => ({
+  invalidateEngineConfigVersionCache: () => engineConfigsStub.invalidate(),
+}));
+
+// spawnSync：npm prefix -g / npm config get registry 的受控应答。
+const spawnSyncStub = vi.hoisted(() => ({ fn: vi.fn() }));
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return { ...actual, spawnSync: (...args: unknown[]) => spawnSyncStub.fn(...args) };
+});
+
+// fetch：registry latest 的受控应答。
+const fetchStub = vi.hoisted(() => ({ fn: vi.fn() }));
+vi.stubGlobal('fetch', (...args: unknown[]) => fetchStub.fn(...args));
+
+const PREFIX = 'C:/npm-global';
+const NODE_MODULES = `${PREFIX}/node_modules`;
+
+/** 让 `npm prefix -g` 返回受控 prefix、`npm config get registry` 返回受控源。 */
+function primeNpm(prefix = PREFIX, registry = 'https://registry.example'): void {
+  spawnSyncStub.fn.mockImplementation((cmd: string, args: string[]) => {
+    if (args.includes('prefix')) return { stdout: `${prefix}\n`, status: 0 };
+    if (args.includes('registry')) return { stdout: `${registry}\n`, status: 0 };
+    return { stdout: '', status: 0 };
+  });
+}
+
+/** 让 registry 返回指定 latest。 */
+function primeLatest(version: string | undefined, ok = true): void {
+  fetchStub.fn.mockResolvedValue({
+    ok,
+    status: ok ? 200 : 500,
+    json: async () => ({ 'dist-tags': version ? { latest: version } : {} }),
+  });
+}
+
+const settings = { claudeCliPath: '', dshCliPath: '', dshSourceDir: '' } as never;
+
+beforeEach(() => {
+  npmRoots.value = [NODE_MODULES];
+  resetLatestCache();
+  resetNpmGlobalPrefixCache();
+  resetNpmRegistryCache();
+  spawnSyncStub.fn.mockReset();
+  fetchStub.fn.mockReset();
+  spawnProbeStub.fn.mockReset();
+  engineConfigsStub.invalidate.mockReset();
+  resetEngineCliUpdateQueue();
+  setEngineCliUpdateOutcomeListener(undefined);
+  // 默认：npm 安装成功。
+  spawnProbeStub.fn.mockResolvedValue({ status: 0, stdout: 'added 1 package', stderr: '', timedOut: false });
+  primeNpm();
+});
+
+describe('packageFromShimText — 从 npm shim 文本反查包名', () => {
+  it('Windows .cmd 形态（node_modules\\<pkg>\\...）', () => {
+    const cmd = 'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@deepseek-ai\\dsh\\lib\\bin.js" %*';
+    expect(packageFromShimText(cmd)).toBe('@deepseek-ai/dsh');
+  });
+
+  it('POSIX 形态（node_modules/<pkg>/...）', () => {
+    expect(packageFromShimText('#!/bin/sh\nexec node "$basedir/../lib/node_modules/opencode-ai/bin/opencode" "$@"')).toBe(
+      'opencode-ai',
+    );
+  });
+
+  it('非 scoped 包', () => {
+    expect(packageFromShimText('"%dp0%\\node_modules\\some-cli\\cli.js"')).toBe('some-cli');
+  });
+
+  it('认不出返回 undefined（不猜）', () => {
+    expect(packageFromShimText('#!/bin/sh\necho hello')).toBeUndefined();
+  });
+});
+
+describe('computeEngineCliPlan — 状态判定', () => {
+  it('落后 → outdated 且给出计划（from/to/prefix/packageRoot）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'kimi',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('outdated');
+    expect(info.channel).toBe('npm');
+    expect(info.latest).toBe('2.0.0');
+    expect(plan).toMatchObject({
+      engine: 'kimi',
+      package: '@moonshot-ai/kimi-code',
+      from: '1.0.0',
+      to: '2.0.0',
+      prefix: PREFIX,
+    });
+    expect(plan!.command).toContain('--prefix');
+  });
+
+  it('相等 → current 且不给计划', async () => {
+    primeLatest('1.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const { info, plan } = await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
+    expect(info.state).toBe('current');
+    expect(plan).toBeUndefined();
+  });
+
+  it('本机领先（抢先/预发布通道）→ ahead 且不给计划（绝不误报可更新）', async () => {
+    primeLatest('1.0.0');
+    resolveStub.claude = { command: `${NODE_MODULES}/@anthropic-ai/claude-code/cli.js`, args: [] };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'claude',
+      settings,
+      currentVersion: '2.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('ahead');
+    expect(plan).toBeUndefined();
+  });
+
+  it('latest 拿不到（离线）→ unknown，不误报可更新', async () => {
+    primeLatest(undefined, false);
+    resolveStub.codex = { command: `${NODE_MODULES}/@openai/codex/bin/codex.js`, args: [] };
+    const { info, plan } = await computeEngineCliPlan({ engine: 'codex', settings, currentVersion: '1.0.0', force: true });
+    expect(info.state).toBe('unknown');
+    expect(plan).toBeUndefined();
+  });
+
+  it('锚定到非 npm 全局根（pnpm/nvm）→ unmanaged 拒绝执行（红线①）', async () => {
+    // 包在一个**不是** `npm prefix -g` 的根里（模拟 pnpm global / nvm）。
+    npmRoots.value = ['C:/other-prefix/node_modules'];
+    primeLatest('9.9.9');
+    resolveStub.opencode = { command: 'C:/other-prefix/node_modules/@opencode/cli/bin/opencode.exe', args: [] };
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'opencode',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('unmanaged');
+    expect(info.channel).toBe('npm-external');
+    expect(info.reason).toBeTruthy();
+    expect(plan).toBeUndefined();
+  });
+
+  it('PATH 形态且找不到 shim → unmanaged（说不清升级目标就不动）', async () => {
+    primeLatest('9.9.9');
+    resolveStub.omp = { command: 'omp', args: [], shell: true };
+    const { info, plan } = await computeEngineCliPlan({ engine: 'omp', settings, currentVersion: '1.0.0', force: true });
+    expect(info.state).toBe('unmanaged');
+    expect(info.channel).toBe('path');
+    expect(plan).toBeUndefined();
+  });
+
+  it('dsh 完全不参与本功能（未发稳定版 → 无 spec → 不给计划，也不打 registry）', async () => {
+    primeLatest('9.9.9');
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'dsh',
+      settings: { ...(settings as object), dshSourceDir: 'D:/src/dsh' } as never,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('unmanaged');
+    expect(plan).toBeUndefined();
+    // 不纳入 = 连 registry 都不该打（省一次外网往返）。
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+    // 原因文案必须与 antigravity（原生安装）区分开 —— 不能都推给「原生安装」。
+    expect(info.reason).toContain('不代为升级');
+    expect(info.reason).not.toContain('原生安装');
+  });
+
+  it('antigravity 原生安装且冻结 → unmanaged/native，从不给计划', async () => {
+    const { info, plan } = await computeEngineCliPlan({
+      engine: 'antigravity',
+      settings,
+      currentVersion: '1.0.0',
+      force: true,
+    });
+    expect(info.state).toBe('unmanaged');
+    expect(info.channel).toBe('native');
+    expect(plan).toBeUndefined();
+    // 原生安装引擎不该去打 registry。
+    expect(fetchStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('latest 查询走本机 npm registry（镜像用户不得看到假可更新）', async () => {
+    primeNpm(PREFIX, 'https://registry.npmmirror.com');
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
+    expect(String(fetchStub.fn.mock.calls[0]![0])).toContain('registry.npmmirror.com');
+  });
+
+  it('scoped 包名在 registry URL 里编码为 %2F', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
+    expect(String(fetchStub.fn.mock.calls[0]![0])).toContain('@moonshot-ai%2Fkimi-code');
+  });
+
+  it('npm prefix 探测失败（npm 不可用）→ 一律判 unmanaged（装不了就不动）', async () => {
+    spawnSyncStub.fn.mockReturnValue({ stdout: '', status: 1 });
+    primeLatest('9.9.9');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const { info, plan } = await computeEngineCliPlan({ engine: 'kimi', settings, currentVersion: '1.0.0', force: true });
+    expect(info.state).toBe('unmanaged');
+    expect(plan).toBeUndefined();
+  });
+});
+
+describe('runEngineCliUpdate — 忙闸与执行顺序', () => {
+  const deps = (over: Partial<EngineCliUpdateDeps> = {}): EngineCliUpdateDeps => ({
+    gate: { busySessions: () => 0, stopEngine: vi.fn(async () => undefined) },
+    readCurrent: vi.fn(async () => '2.0.0'),
+    ...over,
+  });
+
+  it('忙 → 入队等空闲（不打断回合、不停引擎、不跑 npm）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 2, stopEngine }, readCurrent: async () => '1.0.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res.ok).toBe(false);
+    expect(res.queued).toBe(true);
+    expect(res.blockers).toBe(2);
+    // 关键：排队**不得**触碰引擎进程，也不得跑 npm（回合还在跑）。
+    expect(stopEngine).not.toHaveBeenCalled();
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    expect(engineCliUpdateQueued()).toContain('kimi');
+  });
+
+  it('已是最新 → not-outdated，且不停引擎', async () => {
+    primeLatest('1.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const stopEngine = vi.fn(async () => undefined);
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent: async () => '1.0.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('not-outdated');
+    expect(stopEngine).not.toHaveBeenCalled();
+  });
+
+  it('不可升级位置 → not-upgradable', async () => {
+    primeLatest('9.9.9');
+    resolveStub.kimi = { command: 'kimi', args: [], shell: true };
+    const d = deps({ readCurrent: async () => '1.0.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('not-upgradable');
+  });
+
+  it('成功路径：停引擎 → npm 锚定安装 → 校验版本', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const order: string[] = [];
+    const stopEngine = vi.fn(async () => {
+      order.push('stop');
+    });
+    spawnProbeStub.fn.mockImplementation(async () => {
+      order.push('npm');
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    // 第一次读（算计划）是旧版本，第二次读（校验）是新版本。
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    const d = deps({ gate: { busySessions: () => 0, stopEngine }, readCurrent });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res).toMatchObject({ ok: true, engine: 'kimi', from: '1.0.0', to: '2.0.0' });
+    // 停引擎必须发生在 npm 之前（Windows 文件锁：引擎持 exe 句柄时 npm 写不进去）。
+    expect(order).toEqual(['stop', 'npm']);
+  });
+
+  it('npm 非 0 退出 → npm-failed 且回传 stderr 末尾', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValueOnce({ status: 1, stdout: '', stderr: 'npm ERR! EPERM\nline2', timedOut: false });
+    const d = deps({ readCurrent: async () => '1.0.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('npm-failed');
+    expect(res.message).toContain('EPERM');
+  });
+
+  it('npm 超时 → npm-failed（不悬挂）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    spawnProbeStub.fn.mockResolvedValueOnce({ status: null, stdout: '', stderr: '', timedOut: true });
+    const res = await runEngineCliUpdate('kimi', settings, deps({ readCurrent: async () => '1.0.0' }));
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('npm-failed');
+  });
+
+  it('命令成功但版本未变 → version-unchanged（被别处遮蔽，如实上报）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 升级前后都读到旧版本（被别处安装遮蔽）。
+    const d = deps({ readCurrent: async () => '1.0.0' });
+    const res = await runEngineCliUpdate('kimi', settings, d);
+    expect(res.ok).toBe(false);
+    expect(res.code).toBe('version-unchanged');
+    expect(res.message).toContain('1.0.0');
+  });
+
+  it('安装参数锚定 prefix 且 --allow-scripts 为 = 形式（npm 11.19+ 默认拦脚本）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    const spec = spawnProbeStub.fn.mock.calls.at(-1)![0] as { args: string[] };
+    expect(spec.args).toContain('--prefix');
+    expect(spec.args[spec.args.indexOf('--prefix') + 1]).toBe(PREFIX);
+    // 必须是单个 `=` 形式参数：拆成两个会被当成 flag 的值吞掉包名。
+    expect(spec.args).toContain('--allow-scripts=@moonshot-ai/kimi-code');
+    expect(spec.args.at(-1)).toBe('@moonshot-ai/kimi-code@latest');
+  });
+
+  it('同引擎并发 → 第二次直接 busy（不重复停进程/安装）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    spawnProbeStub.fn.mockImplementationOnce(async () => {
+      await gate;
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    const d = deps({ readCurrent });
+    const first = runEngineCliUpdate('kimi', settings, d);
+    // 等第一个进入 running（npm 已在途）。
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
+    const second = await runEngineCliUpdate('kimi', settings, d);
+    expect(second.code).toBe('busy');
+    release();
+    await expect(first).resolves.toMatchObject({ ok: true });
+  });
+
+  it('升级成功后作废版本探测缓存（否则界面版本号永远不变）', async () => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+    // 用**真实**探测实例验行为（spy 拦不到 ESM 静态绑定）。走 `readDirect` 捷径：
+    // 它不 spawn（本文件把 spawnSync/spawnProbe 都 mock 了），正好只验缓存语义。
+    const probeMod = await import('./cliVersionProbe');
+    let direct = '1.0.0';
+    const probe = probeMod.createCliVersionProbe<void>({
+      resolve: () => ({ command: 'noop', args: [] }),
+      timeoutMs: 1_000,
+      parse: () => undefined,
+      readDirect: () => direct,
+    });
+    expect(probe.version(undefined)).toBe('1.0.0');
+    direct = '2.0.0';
+    // 成功结果是**永久缓存**：不作废就永远读旧值（这正是「升级成功但版本号不变」的成因）。
+    expect(probe.version(undefined)).toBe('1.0.0');
+
+    const readCurrent = vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0');
+    await runEngineCliUpdate('kimi', settings, deps({ readCurrent }));
+    // 升级路径已作废全部探测缓存 → 重新探测拿到新值。
+    expect(probe.version(undefined)).toBe('2.0.0');
+  });
+
+  it('codex/kimi 的 versionCache 也必须在**校验前**作废（否则成功升级被误报 version-unchanged）', async () => {
+    // 这条钉住一个真实时序 bug：engineConfigs 的 versionCache 若只在 IPC handler 里
+    // 「成功后」清，就晚于本模块的升级后校验 —— 校验读到旧版本 → 误报失败。
+    // 用模块 mock 观察调用顺序（ESM 静态绑定 spy 拦不到，模块 mock 可以）。
+    primeLatest('2.0.0');
+    resolveStub.codex = { command: `${NODE_MODULES}/@openai/codex/bin/codex.js`, args: [] };
+    const order: string[] = [];
+    engineConfigsStub.invalidate.mockImplementation(() => {
+      order.push('invalidate');
+    });
+    const readCurrent = vi.fn(async () => {
+      order.push('readCurrent');
+      // 第一次读 = 算计划（旧版本）；之后 = 校验（新版本）。
+      return order.filter((o) => o === 'readCurrent').length === 1 ? '1.0.0' : '2.0.0';
+    });
+    const res = await runEngineCliUpdate('codex', settings, deps({ readCurrent }));
+    expect(res.ok).toBe(true);
+    expect(res.to).toBe('2.0.0');
+    // 契约：作废必须发生在**校验那次读**之前（顺序 = [read(plan), invalidate, read(verify)]）。
+    expect(order).toEqual(['readCurrent', 'invalidate', 'readCurrent']);
+  });
+});
+
+describe('排队收口（flushQueuedEngineCliUpdate）', () => {
+  const deps = (over: Partial<EngineCliUpdateDeps> = {}): EngineCliUpdateDeps => ({
+    gate: { busySessions: () => 0, stopEngine: vi.fn(async () => undefined) },
+    readCurrent: vi.fn(async () => '2.0.0'),
+    ...over,
+  });
+
+  const armKimi = (): void => {
+    primeLatest('2.0.0');
+    resolveStub.kimi = { command: `${NODE_MODULES}/@moonshot-ai/kimi-code/dist/main.mjs`, args: [] };
+  };
+
+  it('忙时入队 → 空闲后 flush 自动执行并回报结果', async () => {
+    armKimi();
+    // 先忙（入队）。
+    let busy = 2;
+    const outcomes: Array<{ ok: boolean; to?: string }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok, to: o.to }));
+    const d = deps({
+      gate: { busySessions: () => busy, stopEngine: vi.fn(async () => undefined) },
+      readCurrent: vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0'),
+    });
+    await runEngineCliUpdate('kimi', settings, d);
+    expect(engineCliUpdateQueued()).toContain('kimi');
+    // 仍忙 → flush 保留排队项，不执行。
+    await flushQueuedEngineCliUpdate('kimi', settings, d);
+    expect(engineCliUpdateQueued()).toContain('kimi');
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+    // 回合收尾（空闲）→ flush 自动执行。
+    busy = 0;
+    await flushQueuedEngineCliUpdate('kimi', settings, d);
+    expect(engineCliUpdateQueued()).not.toContain('kimi');
+    expect(spawnProbeStub.fn).toHaveBeenCalled();
+    expect(outcomes).toEqual([{ ok: true, to: '2.0.0' }]);
+  });
+
+  it('取消排队后 flush 不再执行', async () => {
+    armKimi();
+    const d = deps({ gate: { busySessions: () => 1, stopEngine: vi.fn(async () => undefined) } });
+    await runEngineCliUpdate('kimi', settings, d);
+    expect(engineCliUpdateQueued()).toContain('kimi');
+    expect(cancelQueuedEngineCliUpdate('kimi')).toBe(true);
+    expect(cancelQueuedEngineCliUpdate('kimi')).toBe(false);
+    // 空闲后 flush：无排队项 → 不动引擎。
+    const idle = deps();
+    await flushQueuedEngineCliUpdate('kimi', settings, idle);
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('未排队的引擎 flush 是空操作（不会误升级）', async () => {
+    armKimi();
+    await flushQueuedEngineCliUpdate('kimi', settings, deps());
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('flush 期间仍忙（别的会话又起来）→ 保留排队项等下次', async () => {
+    armKimi();
+    let busy = 1;
+    const d = deps({ gate: { busySessions: () => busy, stopEngine: vi.fn(async () => undefined) } });
+    await runEngineCliUpdate('kimi', settings, d);
+    busy = 3;
+    await flushQueuedEngineCliUpdate('kimi', settings, d);
+    expect(engineCliUpdateQueued()).toContain('kimi');
+    expect(spawnProbeStub.fn).not.toHaveBeenCalled();
+  });
+
+  it('已有手动升级在跑 → flush 保留排队项，不误报「已有升级在进行中」', async () => {
+    armKimi();
+    // ① 先入队（引擎忙）。
+    const busyDeps = deps({ gate: { busySessions: () => 1, stopEngine: vi.fn(async () => undefined) } });
+    await runEngineCliUpdate('kimi', settings, busyDeps);
+    expect(engineCliUpdateQueued()).toContain('kimi');
+    // ② 手动起一次升级占住 running（模拟用户对另一处直接点了升级）。
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    spawnProbeStub.fn.mockImplementationOnce(async () => {
+      await gate;
+      return { status: 0, stdout: '', stderr: '', timedOut: false };
+    });
+    const manual = runEngineCliUpdate(
+      'kimi',
+      settings,
+      deps({ readCurrent: vi.fn().mockResolvedValueOnce('1.0.0').mockResolvedValue('2.0.0') }),
+    );
+    await vi.waitFor(() => expect(spawnProbeStub.fn).toHaveBeenCalled());
+    // ③ flush：running 非空 → 保留排队项（不得把「已有升级在进行中」当失败上报）。
+    const outcomes: Array<{ ok: boolean }> = [];
+    setEngineCliUpdateOutcomeListener((o) => outcomes.push({ ok: o.ok }));
+    await flushQueuedEngineCliUpdate('kimi', settings, deps());
+    expect(engineCliUpdateQueued()).toContain('kimi');
+    expect(outcomes).toEqual([]);
+    release();
+    await manual;
+  });
+});

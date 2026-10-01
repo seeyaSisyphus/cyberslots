@@ -7,9 +7,9 @@ import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electro
 import { join } from 'node:path';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
-import type { AnswerPermissionRequest, FsCreateKind, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
+import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
-import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
+import type { AgyAccountsSnapshot, AntigravityCatalog, AppSettings, CronRailDecision, CronTask, EngineCliUpdateResult, EngineConfigsSnapshot, EngineId, EngineSwitchOptions, GoalControlAction, PermissionMode, QueuedMessage, SkillTargetId, TurnUsageCostRequest, UsageStatsQuery, WindowAppearance } from '@shared/types';
 import type { DirectUsageRecorder } from './usage/directUsage';
 import { AUTOMATED_PROMPT_BLOCKED } from '@shared/types';
 import type { RaceAdoptStrategy, RaceCreateRequest, RaceRole, RaceRoleConfig } from '@shared/race';
@@ -32,7 +32,8 @@ import type { TerminalService } from './terminal/TerminalService';
 import type { RaceManager } from './race/RaceManager';
 import { registerWebBrowserIpc, type WebBrowserService } from './webbrowser/WebBrowserService';
 import { registerExternalCaptureIpc } from './webbrowser/externalCapture';
-import { readEngineConfigs } from './config/engineConfigs';
+import { readEngineConfigs, invalidateEngineConfigVersionCache } from './config/engineConfigs';
+import { computeAllEngineCliPlans, cancelQueuedEngineCliUpdate, engineCliUpdateQueued, engineCliUpdateRunning, flushQueuedEngineCliUpdate, runEngineCliUpdate, setEngineCliUpdateOutcomeListener } from './engine/engineCliUpdate';
 import { inspectDataDir, migrateDataDir, scheduleOldDataDirRemoval, setDataDir } from './config/dataDir';
 import { isRaceActive } from '@shared/race';
 import { builtinAgentSwitchEngines, builtinAgentTakeoverEngines, changedSubagentRoleEngines } from '@shared/subagentPresets';
@@ -70,6 +71,28 @@ let engineConfigsCache: { at: number; key: string; snap: EngineConfigsSnapshot }
 let engineConfigsLoading: Promise<EngineConfigsSnapshot> | null = null;
 let engineConfigsLoadingKey = '';
 const ENGINE_CONFIGS_CACHE_TTL = 10_000;
+
+/** 快照 → 单引擎版本读数（engineCliUpdate 的 readCurrent 用）。
+ *  与渲染层 statusOf / rpcHandler.availabilityFromSnap 同源口径：kimi/codex 的
+ *  `exists` 是配置存在性而非 CLI 存在性，故这里只取 version，不据 exists 判安装。 */
+function engineVersionFromSnapshot(snap: EngineConfigsSnapshot, engine: EngineId): string | undefined {
+  switch (engine) {
+    case 'kimi':
+      return snap.kimi.version;
+    case 'codex':
+      return snap.codex.version;
+    case 'opencode':
+      return snap.opencode.version;
+    case 'omp':
+      return snap.omp.version;
+    case 'claude':
+      return snap.claude.version;
+    case 'dsh':
+      return snap.dsh?.version;
+    case 'antigravity':
+      return snap.antigravity.version;
+  }
+}
 
 function readEngineConfigsCached(
   force: boolean,
@@ -131,6 +154,9 @@ export function registerIpc(
    * 由 index.ts 注入（remote 服务在 registerIpc 之后创建，无法直接依赖）。
    */
   broadcastSettings?: (next: AppSettings) => void,
+  /** 排队引擎 CLI 升级的终态出口（推渲染层）：排队期用户可能已离开设置页，
+   *  结果必须主动告知而不是等他回来重拉。由 index.ts 注入（mainWindow 归它持有）。 */
+  onEngineCliUpdateOutcome?: (outcome: EngineCliUpdateResult) => void,
 ): void {
   // 内置浏览器（web:* 域，自带 ipcMain.handle 注册；cwdOf 解析会话工程根）。
   if (webBrowser) registerWebBrowserIpc(webBrowser, (id) => sessions.cwdOf(id) ?? '');
@@ -469,6 +495,90 @@ export function registerIpc(
     const s = settings.get();
     return readEngineConfigsCached(!!force, { claudeCliPath: s.claudeCliPath ?? '', dshCliPath: s.dshCliPath, dshSourceDir: s.dshSourceDir });
   });
+  // 引擎 CLI 版本检测：current 复用 engineConfigs 快照（10s TTL，选择器高频路径），
+  // latest 走 engineCliUpdate 自己的 registry 缓存（10min TTL，force = 显式「检查更新」）。
+  // 两条缓存的 TTL 差异是刻意的：版本读数要跟手，registry 查询是外网动作。
+  handle(IPC.engineCliVersionsGet, async (_e, force?: boolean) => {
+    const s = settings.get();
+    const snap = await readEngineConfigsCached(false, {
+      claudeCliPath: s.claudeCliPath ?? '',
+      dshCliPath: s.dshCliPath,
+      dshSourceDir: s.dshSourceDir,
+    });
+    const versions = await computeAllEngineCliPlans(
+      s,
+      {
+        kimi: snap.kimi.version,
+        codex: snap.codex.version,
+        opencode: snap.opencode.version,
+        omp: snap.omp.version,
+        claude: snap.claude.version,
+        dsh: snap.dsh?.version,
+        antigravity: snap.antigravity.version,
+      },
+      !!force,
+    );
+    return { versions, updating: engineCliUpdateRunning(), queued: engineCliUpdateQueued() };
+  });
+  // 一键升级：忙闸（在跑的引擎**入队等空闲**）+ 停引擎 + 锚定 npm 安装 + 版本校验。
+  // 成功后作废两条版本探测缓存（cliVersionProbe 全量 + codex/kimi 的 versionCache）
+  // 并让 engineConfigs 的 10s 快照缓存失效 —— 否则「升级成功但版本号不变」。
+  const cliUpdateDeps = {
+    gate: {
+      busySessions: (e: EngineId) => sessions.engineCliUpdateBlockers(e),
+      stopEngine: (e: EngineId) => sessions.stopEngineForCliUpdate(e),
+    },
+    readCurrent: async (e: EngineId) => {
+      const s = settings.get();
+      const snap = await readEngineConfigsCached(true, {
+        claudeCliPath: s.claudeCliPath ?? '',
+        dshCliPath: s.dshCliPath,
+        dshSourceDir: s.dshSourceDir,
+      });
+      return engineVersionFromSnapshot(snap, e);
+    },
+  };
+  /** 排队升级的低频兜底扫描句柄（见下方 setInterval 注释）。 */
+  let cliUpdateQueueSweep: NodeJS.Timeout;
+  // 引擎回到空闲 → 收口排队中的升级（与子代理账本同一批钩子：判据同为「能否停引擎进程」）。
+  sessions.onEngineIdleForCliUpdate = (engine) => {
+    void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
+      // 升级可能刚替换了包文件：让设置页下次读取拿到新版本。
+      engineConfigsCache = null;
+    });
+  };
+  // 安全网：排队收口主要靠事件钩子（会话转 idle / 后台账本归零），但「挡住升级」
+  // 的条件不止回合在跑 —— 例如会话 idle 却挂着活跃 goal（canSuspendAdapter 明拒），
+  // 其结束路径未必发 session.status 事件。低频兜底扫描保证排队项最终一定收敛，
+  // 不会因为某条结束路径没发事件而永久挂着（用户以为排了队、实际永远不执行）。
+  // flush 内部会复查忙闸，仍忙则原样保留，故这里无脑调用是幂等且廉价的。
+  cliUpdateQueueSweep = setInterval(() => {
+    for (const engine of engineCliUpdateQueued()) {
+      void flushQueuedEngineCliUpdate(engine, settings.get(), cliUpdateDeps).then(() => {
+        engineConfigsCache = null;
+      });
+    }
+  }, 30_000);
+  cliUpdateQueueSweep.unref?.();
+  // 排队升级的终态告知：用户点下按钮后可能已离开设置页，结果必须主动推。
+  // 推送出口由 index.ts 注入（mainWindow 归它持有）—— 这里只负责清缓存。
+  setEngineCliUpdateOutcomeListener((outcome) => {
+    if (outcome.ok) {
+      invalidateEngineConfigVersionCache();
+      engineConfigsCache = null;
+    }
+    onEngineCliUpdateOutcome?.(outcome);
+  });
+  handle(IPC.engineCliUpdate, async (_e, engine: EngineId) => {
+    const result = await runEngineCliUpdate(engine, settings.get(), cliUpdateDeps);
+    if (result.ok) {
+      invalidateEngineConfigVersionCache();
+      engineConfigsCache = null;
+    }
+    return result;
+  });
+  // 取消排队（用户在 UI 上反悔）。
+  handle(IPC.engineCliUpdateCancel, (_e, engine: EngineId) => cancelQueuedEngineCliUpdate(engine));
   // 引擎兼容性审计快照（设置页诊断卡首次打开时拉取；增量走推送）。
   handle(IPC.compatAuditGet, () => compatAudit.snapshot());
   // opencode 模型目录 — 主进程代理 /config/providers（renderer 不直连

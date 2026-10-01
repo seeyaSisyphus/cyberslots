@@ -2722,11 +2722,20 @@ export class SessionManager {
     for (const engine of engines) this.notifySubagentApply(engine);
   }
 
-  /** 引擎回到空闲 / 回合收尾时的统一收口：会话级挂起 + 共享 server 重启。 */
+  /** 引擎回到空闲 / 回合收尾时的统一收口：会话级挂起 + 共享 server 重启
+   *  + 排队中的引擎 CLI 升级（用户点了升级但当时有对话在跑）。 */
   private flushEngineSubagentApply(engine: EngineId): void {
     if (this.sharedSubagentApplyPending.has(engine)) this.flushSharedSubagentApply(engine);
     else this.flushSubagentApplyPending(engine);
+    // 引擎 CLI 升级的排队收口：与本钩子同源（会话转 idle / 后台账本归零），
+    // 因为「何时可以停引擎进程」正是同一个判据（engineCliUpdateBlockers === 0）。
+    // 依赖由组合根注入（engine 层不反向依赖 ipc/组合根）。
+    this.onEngineIdleForCliUpdate?.(engine);
   }
+
+  /** 引擎 CLI 升级的排队收口钩子（组合根接线：flushQueuedEngineCliUpdate）。
+   *  未接线时（单测/未启用）静默跳过。 */
+  onEngineIdleForCliUpdate: ((engine: EngineId) => void) | undefined;
 
   /** 会话关闭/删除：从待生效集合摘除（进程都没了，无需再挂起），防 pending 计数虚高
    *  （设置页「N 个对话执行结束后自动生效」会一直挂着不收敛）。 */
@@ -4626,6 +4635,46 @@ export class SessionManager {
    *  空闲即换代重启，忙则排队等收尾。 */
   requestSubagentApply(engine: EngineId): void {
     this.markSubagentApplyPending(engine);
+  }
+
+  /** 引擎 CLI 升级的忙闸：该引擎此刻挡着「停进程」的会话数。
+   *  与 `engineBusySessions` 同源 —— 那个是共享 server 换代的内部判据，这里是
+   *  给 engineCliUpdate 用的公开读数（0 = 可安全停全部进程装新版本）。 */
+  engineCliUpdateBlockers(engine: EngineId): number {
+    return this.engineBusySessions(engine);
+  }
+
+  /** 引擎 CLI 升级：停掉该引擎全部进程并**等死透**。
+   *  Windows 上引擎进程持有 exe 句柄时 npm 写不进去（EBUSY/EPERM），故必须先停；
+   *  `awaitEngineTreeExit` 是既有契约（dispose 只是异步派单，不等就会撞上残留状态锁）。
+   *  调用方必须先确认 `engineCliUpdateBlockers(engine) === 0`。 */
+  async stopEngineForCliUpdate(engine: EngineId): Promise<void> {
+    const pending: Array<Promise<void>> = [];
+    for (const s of this.sessions.values()) {
+      if (s.meta.engine !== engine) continue;
+      // 共享 server 引擎（opencode/kimi/dsh）：进程归 host 管，不是会话级 adapter。
+      if (s.adapter) {
+        const adapter = s.adapter;
+        s.adapter = undefined; // 摘引用先于 dispose（迟到事件不得回写状态）
+        pending.push(
+          adapter.dispose().catch((err) => {
+            log.warn('session', 'adapter dispose failed for CLI update', { sessionId: s.meta.id, engine }, err);
+          }),
+        );
+      }
+    }
+    try {
+      if (engine === 'opencode') this.opencodeHost.stop();
+      else if (engine === 'kimi') this.kapHost.stop();
+      else if (engine === 'dsh') this.dshHost.stop();
+    } catch (err) {
+      log.warn('session', 'shared engine stop failed for CLI update', { engine }, err);
+    }
+    await Promise.all(pending);
+    // 共享 server 的 stop 是同步派单：给它一个短窗口让 taskkill 真正落地，
+    // 否则 npm 可能仍撞上未退出的旧进程（Windows 文件锁）。
+    await new Promise<void>((r) => setTimeout(r, 400));
+    log.info('session', 'engine stopped for CLI update', { engine, sessions: pending.length });
   }
 
   /** kimi KAP 统一子代理模型  host ensure 参数（全局作用域、server 重启生效）。

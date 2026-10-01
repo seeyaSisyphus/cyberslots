@@ -47,6 +47,15 @@ const versionCache = new Map<string, { value?: string; failedAt?: number }>();
 const versionProbes = new Map<string, Promise<string | undefined>>();
 const VERSION_FAIL_TTL = 300_000;
 
+/** 作废 codex/kimi 的版本缓存 —— **引擎 CLI 升级成功后必须调用**。
+ *  本模块的 `versionCache` 与 `cliVersionProbe` 一样是「成功后永久缓存」，
+ *  不作废就会出现「升级成功但设置页版本号永远不变」（cc-switch #4701 的原始 bug）。
+ *  两条探测路径（npm 快路径 / `--version` 兜底）共用本缓存，故一次 clear 即覆盖。 */
+export function invalidateEngineConfigVersionCache(): void {
+  versionCache.clear();
+  versionProbes.clear();
+}
+
 /** npm 全局包 package.json 的版本快路径；在所有 npm 根里取最高版本。 */
 function npmPkgVersion(...segments: string[]): string | undefined {
   return newestNpmPackage(segments.join('/'))?.version;

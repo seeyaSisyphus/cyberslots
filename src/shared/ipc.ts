@@ -21,6 +21,8 @@ import type {
   ChatSelection,
   DshCatalog,
   EngineConfigsSnapshot,
+  EngineCliUpdateResult,
+  EngineCliVersionsSnapshot,
   EngineEventEnvelope,
   EngineId,
   EngineSwitchOptions,
@@ -178,6 +180,14 @@ export const IPC = {
   providerQuota: 'usage:provider-quota',
   pricingTable: 'pricing:table',
   engineConfigsGet: 'engine-configs:get',
+  /** 引擎 CLI 版本检测（current + registry latest + 锚定路径 + 可升级判定）。 */
+  engineCliVersionsGet: 'engine-cli:versions-get',
+  /** 引擎 CLI 一键升级（忙闸 + 停引擎 + npm 锚定安装 + 版本校验）。 */
+  engineCliUpdate: 'engine-cli:update',
+  /** 取消排队中的引擎 CLI 升级。 */
+  engineCliUpdateCancel: 'engine-cli:update-cancel',
+  /** 排队升级的终态推送（主 → 渲染）：排队期用户可能已离开设置页。 */
+  engineCliUpdateDone: 'engine-cli:update-done',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
   antigravityCatalogGet: 'antigravity:catalog-get',
@@ -1391,6 +1401,16 @@ export interface CyberSlotsApi {
   /** CLI 配置只读快照（~/.kimi-code、~/.codex 及各引擎 CLI 探测）。
    *  force = 跳过主进程短 TTL 缓存；选择器展开等非显式场景不传。 */
   engineConfigsGet(force?: boolean): Promise<EngineConfigsSnapshot>;
+  /** 引擎 CLI 版本检测：逐引擎 current/latest/状态/锚定路径/可升级判定。
+   *  force = 跳过 registry 短 TTL 缓存（显式「检查更新」）。 */
+  engineCliVersionsGet(force?: boolean): Promise<EngineCliVersionsSnapshot>;
+  /** 一键升级某个引擎的 CLI。主进程重新解析升级目标（不信任渲染层回传）；
+   *  引擎忙时**入队等空闲**（返回 queued: true），不打断在跑的回合。 */
+  engineCliUpdate(engine: EngineId): Promise<EngineCliUpdateResult>;
+  /** 取消排队中的升级。返回是否确有排队项被取消。 */
+  engineCliUpdateCancel(engine: EngineId): Promise<boolean>;
+  /** 订阅排队升级的终态（主进程在回合收尾后自动执行完推送）。 */
+  onEngineCliUpdateDone(listener: (result: EngineCliUpdateResult) => void): () => void;
   /** opencode 模型目录（主进程代理 /config/providers，按需启动 server）。 */
   opencodeCatalogGet(force?: boolean): Promise<OpencodeCatalog>;
   /** omp 模型目录（主进程代理 `omp models --json`，带缓存）。 */

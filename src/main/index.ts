@@ -737,18 +737,17 @@ function startApp(): void {
       (next) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
         remote?.push('settings.updated', toPublicSettings(next));
+        // 硬件告警阈值：随设置广播回流到监控单例（热更新，下一拍生效）。
+        applyDeviceThresholds(next);
+      },
+      // 排队引擎 CLI 升级的终态 → 渲染层（排队期用户可能已离开设置页，
+      // 不能只靠他回来重拉；主窗销毁/未创建时静默丢弃）。
+      (outcome) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.engineCliUpdateDone, outcome);
       },
     );
     // 自定义协议 handler 需在 ready 后安装（scheme 权限已在启动阶段注册）。
     installPreviewProtocol();
-    const deviceMonitor = getDeviceMonitor();
-    deviceMonitor.start();
-    deviceMonitor.onMetrics((metrics) => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send(IPC.deviceMetrics, metrics);
-      }
-    });
-    handleIpc(IPC.deviceGetMetrics, () => deviceMonitor.getLatestMetrics(), 'system.device');
 
     createWindow(settings.get());
     ensureTray();
