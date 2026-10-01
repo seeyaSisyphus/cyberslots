@@ -88,8 +88,9 @@
     - **第 2 层：被打断待恢复（`interrupted`）**：另起独立新行，单卡同样保持标准半宽，绝不与待审批或运行中同排；
     - **第 3 层：正常运行中（`running`）**：在最下方另起全新独立网格，两两并排（2×2、2×3 流式对齐），绝不上浮挤入上方任何待处理行的空位中。
   - **④ 赛马裁决完全收归顶部专属泳道（`RaceStrip`）** —— 移除下方看板重复生成的 `RaceDecisionCard`；赛马等待采纳方案时，顶层 `RaceStrip` 行右侧定宽 `w-[88px]` 槽位显式浮出 `[ 裁决方案 → ]` 按钮，点击直达裁决面板，下层会话区纯粹承载对话会话。
-  - **⑤ 批量恢复文案精准收敛（`mcResumeInterrupted`）** —— 废除有歧义的「全部继续」与「恢复打断」，文案精准升级为 **`继续执行未完成 ({n})`**（英文 `Resume unfinished ({n})`），与右侧 **`全部停止 ({n})`** 形成清晰的主谓宾对仗，彻底根除理解偏差。
-  - **⑥ 顶栏精简与冗余清理** —— 移除顶栏常驻的 `w-64`（256px）搜索输入框及局部状态 `query`、`searchRef` 与 `lastActivity` 冗余监听，顶栏回归纯净品牌标题与高通透留白，搜索心智 100% 收归全局 Spotlight（`Ctrl+F`）。
-  - **⑦ 研发规范沉淀** —— 根目录 `AGENTS.md` 沉淀第 292 条契约「总控台双区工作台与三类在途任务行级物理分流契约（强制）」。
-  - **⑧ 自动化测试验证** —— `src/renderer/src/components/mission/` 57 项单测全绿（含双区结构、独立三层网格隔离断言、打断操作文案精准匹配）；`test/i18nParity.test.ts` 双端占位符一致性全绿；`npm run typecheck:web` 零错误；`node scripts/scope-guard.mjs` 通过。
+  - **⑤ 赛马泳道被打断赛马就地恢复与批量继续（`RaceStrip`）** —— 1) **单行就地继续**：赛马行通过 `raceResumeDirectly(g)` 判定，在被打断时右侧定宽 `w-[88px]` 槽位渲染 `[ ▶ 继续 ]` 按钮（`mcRaceResume`），点击触发 `e.stopPropagation()` 并调用 `useRaceStore.getState().resumeRaceById(g.id)` 就地开跑（带 BrandSpinner 进行态），绝不弹窗打断视线；2) **头部一键批量恢复**：`RaceStrip` 头部在存在被打断赛马时展示打断徽标 `● {n} 场被打断` 与专属批量按钮 **`[ ▶ 继续未完成赛马 ({n}) ]`**（`mcResumeInterruptedRaces`），`Promise.all` 并行唤醒所有打断场次，与下方会话工作台按钮形成同构对齐。
+  - **⑥ 批量恢复文案精准收敛（`mcResumeInterrupted`）** —— 废除有歧义的「全部继续」与「恢复打断」，文案精准升级为 **`继续执行未完成 ({n})`**（英文 `Resume unfinished ({n})`），与右侧 **`全部停止 ({n})`** 形成清晰的主谓宾对仗，彻底根除理解偏差。
+  - **⑦ 顶栏精简与冗余清理** —— 移除顶栏常驻的 `w-64`（256px）搜索输入框及局部状态 `query`、`searchRef` 与 `lastActivity` 冗余监听，顶栏回归纯净品牌标题与高通透留白，搜索心智 100% 收归全局 Spotlight（`Ctrl+F`）。
+  - **⑧ 研发规范沉淀** —— 根目录 `AGENTS.md` 沉淀第 292 条契约「总控台双区工作台与三类在途任务行级物理分流契约（强制）」。
+  - **⑨ 自动化测试验证** —— `src/renderer/src/components/mission/` 58 项单测全绿（含双区结构、独立三层网格隔离断言、打断操作文案精准匹配、赛马行内继续与头部批量唤醒）；`test/i18nParity.test.ts` 双端占位符一致性全绿；`npm run typecheck:web` 零错误；`node scripts/scope-guard.mjs` 通过。
 > [← 返回总览](../index.md)

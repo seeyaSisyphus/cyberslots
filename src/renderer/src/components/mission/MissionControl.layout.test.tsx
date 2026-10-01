@@ -160,33 +160,36 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     const strips = container.querySelector('[data-mc-strips]');
     expect(strips).not.toBeNull();
 
-    const buttons = strips!.querySelectorAll('button');
-    expect(buttons.length).toBe(2);
+    const raceRows = strips!.querySelectorAll('div[role="button"]');
+    expect(raceRows.length).toBe(2);
 
-    // 两行按钮都必须声明 w-full
-    for (const btn of buttons) {
-      expect(btn.className).toContain('w-full');
-      expect(btn.className).toContain('gap-3');
+    // 两行条目都必须声明 w-full
+    for (const row of raceRows) {
+      expect(row.className).toContain('w-full');
+      expect(row.className).toContain('gap-3');
 
       // 阶段名称列必须有定宽与 truncate
-      const stageSpan = btn.querySelector('span.w-16');
+      const stageSpan = row.querySelector('span.w-16');
       expect(stageSpan).not.toBeNull();
       expect(stageSpan?.className).toContain('truncate');
       expect(stageSpan?.className).toContain('shrink-0');
 
       // 最右侧状态槽位必须定宽 w-[88px] 且 justify-end，保证无论是否有 badge 均同宽对齐
-      const rightSlot = btn.querySelector('span.w-\\[88px\\]');
+      const rightSlot = row.querySelector('span.w-\\[88px\\]');
       expect(rightSlot).not.toBeNull();
       expect(rightSlot?.className).toContain('shrink-0');
       expect(rightSlot?.className).toContain('justify-end');
     }
 
     // 第一行右侧为「进入赛场 →」
-    expect(buttons[0]!.textContent).toContain('进入赛场');
-    // 第二行右侧为「被打断」
-    expect(buttons[1]!.textContent).toContain('被打断');
-  });
+    expect(raceRows[0]!.textContent).toContain('进入赛场');
+    // 第二行被打断赛马右侧为就地继续按钮「继续」
+    expect(raceRows[1]!.textContent).toContain('继续');
 
+    // 泳道条头部应包含被打断状态统计和「继续未完成赛马 (1)」批量按钮
+    expect(strips!.textContent).toContain('1 场被打断');
+    expect(strips!.textContent).toContain('继续未完成赛马 (1)');
+  });
   it('双区看板：左区为活跃工作台（自适应双列网格），右区为成果流水线', async () => {
     useChatStore.setState({
       sessions: [
@@ -295,5 +298,68 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(runningCards.length).toBe(2);
     expect(runningCards[0]!.getAttribute('data-mc-card')).toBe('s3');
     expect(runningCards[1]!.getAttribute('data-mc-card')).toBe('s4');
+  });
+
+  it('赛马条带被打断行内继续按钮点击直接调用 resumeRaceById 且不打开赛场弹窗，批量按钮并行唤醒', async () => {
+    const resumeSpy = vi.fn().mockResolvedValue(undefined);
+    useRaceStore.setState({
+      resumeRaceById: resumeSpy,
+      activeRaceId: null,
+      races: {
+        r1: {
+          id: 'r1',
+          sessionId: 's1',
+          prompt: '打断赛马 1',
+          stage: 'repairing',
+          interrupted: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
+          sessions: {},
+          eliminatedRoles: [],
+          scores: {},
+        } as unknown as RaceGroup,
+        r2: {
+          id: 'r2',
+          sessionId: 's2',
+          prompt: '打断赛马 2',
+          stage: 'repairing',
+          interrupted: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
+          sessions: {},
+          eliminatedRoles: [],
+          scores: {},
+        } as unknown as RaceGroup,
+      },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const strips = container.querySelector('[data-mc-strips]');
+    expect(strips).not.toBeNull();
+
+    // 单行内继续按钮
+    const rowButtons = strips!.querySelectorAll('div[role="button"] button');
+    expect(rowButtons.length).toBe(2);
+
+    await act(async () => {
+      rowButtons[0]!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(resumeSpy).toHaveBeenCalledWith('r1');
+    // 没有打开赛场弹窗
+    expect(useRaceStore.getState().activeRaceId).toBeNull();
+
+    // 头部批量恢复按钮
+    resumeSpy.mockClear();
+    const batchBtn = strips!.querySelector('div.mb-1\\.5 button');
+    expect(batchBtn).not.toBeNull();
+    expect(batchBtn?.textContent).toContain('继续未完成赛马 (2)');
+
+    await act(async () => {
+      batchBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(resumeSpy).toHaveBeenCalledWith('r1');
+    expect(resumeSpy).toHaveBeenCalledWith('r2');
   });
 });

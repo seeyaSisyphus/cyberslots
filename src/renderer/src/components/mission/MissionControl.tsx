@@ -21,7 +21,7 @@ import {
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
-import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived, raceTerminalNeedsAttention } from '@shared/race';
+import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -429,21 +429,77 @@ function stageIndex(stage: RaceStage): number {
 
 function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
   const t = useT();
+  const [resumingAll, setResumingAll] = useState(false);
+  const [resumingId, setResumingId] = useState<string | null>(null);
+
+  const interruptedRaces = useMemo(() => races.filter((g) => raceResumeDirectly(g)), [races]);
+
+  const handleResumeSingle = async (raceId: string): Promise<void> => {
+    if (resumingId) return;
+    setResumingId(raceId);
+    try {
+      await useRaceStore.getState().resumeRaceById(raceId);
+    } catch {
+      // 失败静默吸收：refreshRace 已将权威状态盖回
+    } finally {
+      setResumingId(null);
+    }
+  };
+
+  const handleResumeAll = async (): Promise<void> => {
+    if (resumingAll || interruptedRaces.length === 0) return;
+    setResumingAll(true);
+    try {
+      const store = useRaceStore.getState();
+      await Promise.all(interruptedRaces.map((g) => store.resumeRaceById(g.id).catch(() => undefined)));
+    } finally {
+      setResumingAll(false);
+    }
+  };
+
   return (
     <div className="rounded-xl border border-line bg-bg-panel px-3 py-2">
       <div className="mb-1.5 flex items-center gap-1.5 text-[11.5px] font-semibold text-ink-soft">
         <RaceHorse size={18} className="shrink-0" />
-        {t('mcRaceLane')}
+        <span>{t('mcRaceLane')}</span>
+        <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
+          {races.length}
+        </span>
+        {interruptedRaces.length > 0 && (
+          <span className="flex items-center gap-1 rounded-full bg-bg-hover px-2 py-0.5 text-[10.5px] text-ink-faint">
+            <span className="h-1.5 w-1.5 rounded-full bg-warn" />
+            {t('mcRaceInterruptedCount', { n: interruptedRaces.length })}
+          </span>
+        )}
+        <span className="flex-1" />
+        {interruptedRaces.length > 0 && (
+          <Tip content={t('mcRaceResumeAllHint')} side="bottom">
+            <button
+              disabled={resumingAll}
+              onClick={() => void handleResumeAll()}
+              className="flex items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-40"
+            >
+              {resumingAll ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={11} />}
+              {t('mcResumeInterruptedRaces', { n: interruptedRaces.length })}
+            </button>
+          </Tip>
+        )}
       </div>
       <div className="flex flex-col gap-1.5">
         {races.map((g) => {
           const idx = stageIndex(g.stage);
           const waiting = raceAwaitingDecision(g);
+          const canResume = raceResumeDirectly(g);
           return (
-            <button
+            <div
               key={g.id}
+              role="button"
+              tabIndex={0}
               onClick={() => useRaceStore.getState().openRace(g.id)}
-              className="group flex w-full items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') useRaceStore.getState().openRace(g.id);
+              }}
+              className="group flex w-full cursor-pointer items-center gap-3 rounded-lg px-1.5 py-1 text-left transition hover:bg-bg-hover"
             >
               <span className="min-w-0 flex-1 truncate text-[12px] text-ink">{g.prompt}</span>
               {/* 阶段分段进度条 */}
@@ -470,6 +526,18 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   <span className="shrink-0 rounded-md bg-warn/15 px-1.5 py-0.5 text-[11px] font-medium text-warn whitespace-nowrap">
                     {t('mcRaceUndelivered')}
                   </span>
+                ) : canResume ? (
+                  <button
+                    disabled={resumingId === g.id}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleResumeSingle(g.id);
+                    }}
+                    className="flex shrink-0 items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-50 whitespace-nowrap"
+                  >
+                    {resumingId === g.id ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={10} />}
+                    {t('mcRaceResume')}
+                  </button>
                 ) : g.interrupted ? (
                   <span className="shrink-0 rounded-md bg-err/10 px-1.5 py-0.5 text-[11px] text-err whitespace-nowrap">
                     {t('mcRaceInterrupted')}
@@ -480,7 +548,7 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   </span>
                 )}
               </span>
-            </button>
+            </div>
           );
         })}
       </div>
