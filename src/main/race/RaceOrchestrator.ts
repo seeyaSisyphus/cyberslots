@@ -1266,12 +1266,15 @@ export class RaceOrchestrator {
    *  等待登记到 pendingTurns：剔除僵死选手时可主动唤醒（reject），
    *  否则阶段链会永远挂在一个不再产生任何事件的会话上。 */
   private runTurn(g: RaceGroup, sessionId: string, text: string, cfg: RaceRoleConfig, attachments?: string[], echoMessageId?: string): Promise<string> {
+    // 归属阶段在此快照：本回合的 token/费用记进**起跑时**所属的阶段，而不是
+    // 结算时刻的 `g.stage`（见 recordUsage 注释）。
+    const ownerStage = this.isWorkStage(g.stage) ? g.stage : undefined;
     return new Promise<string>((resolve, reject) => {
       const off = this.host.onTurnEnded(sessionId, (stopReason, usage, quotaExhausted, costUsd) => {
         this.pendingTurns.delete(sessionId);
         off();
         // 成败失败都记账 —— 异常收束的回合 token 也真实烧掉了。
-        this.recordUsage(g, cfg.engine, usage, costUsd);
+        this.recordUsage(g, cfg.engine, usage, costUsd, ownerStage);
         // 出错/被中止的回合不算产出 —— 阻断阶段推进，交给用户重试。
         if (stopReason === 'error' || stopReason === 'cancelled' || stopReason === 'interrupted') {
           reject(new Error(
@@ -1356,14 +1359,21 @@ export class RaceOrchestrator {
   /** 角色回合 token/费用记账。字符数估算（approx，kimi ACP 降级）不参与统计，
    *  与主进程用量统计同口径；kimi KAP 通道的真实 usage 照常计入。costUsd
    *  由 host 按费率表估算（undefined = 未匹配费率，不计）。 */
-  private recordUsage(g: RaceGroup, engine: EngineId, usage?: UsageInfo, costUsd?: number): void {
+  private recordUsage(
+    g: RaceGroup,
+    engine: EngineId,
+    usage?: UsageInfo,
+    costUsd?: number,
+    stage?: RaceWorkStage,
+  ): void {
     if (!usage || usage.approx) return;
-    if (!this.isWorkStage(g.stage)) return;
+    const target = stage ?? (this.isWorkStage(g.stage) ? g.stage : undefined);
+    if (!target) return;
     const inputTokens = usage.inputTokens ?? 0;
     const outputTokens = usage.outputTokens ?? 0;
     const cachedTokens = Math.min(usage.cachedInputTokens ?? 0, inputTokens);
     if (!inputTokens && !outputTokens) return;
-    this.bumpStats(g, g.stage, { inputTokens, outputTokens, cachedTokens, costUsd });
+    this.bumpStats(g, target, { inputTokens, outputTokens, cachedTokens, costUsd });
   }
 
   /** 往某阶段的累计桶加增量，随后持久化并推 race.stats。 */
