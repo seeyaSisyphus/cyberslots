@@ -99,7 +99,6 @@ export type RacePillActionKey =
   | 'raceStatusActionResume'
   | 'raceStatusActionRelease'
   | 'raceStatusActionError'
-  | 'raceStatusActionViewPlan'
   | 'raceStatusActionOpen';
 /** 右侧 icon-only 按钮的 tooltip 文案键。 */
 export function pillActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillActionKey {
@@ -110,7 +109,6 @@ export function pillActionKeyForRace(race: RaceGroup, tone: RacePillTone): RaceP
     if (raceAwaitingDecision(race)) return 'raceStatusActionDecision';
     if (race.finalPlan && !race.delivered) return 'raceStatusActionFinalize';
   }
-  if (race.stage === 'done') return 'raceStatusActionViewPlan';
   return 'raceStatusActionOpen';
 }
 
@@ -119,8 +117,7 @@ export type RacePillShortActionKey =
   | 'raceStatusGoFinalize'
   | 'raceStatusGoResume'
   | 'raceStatusGoRelease'
-  | 'raceStatusGoError'
-  | 'raceStatusGoViewPlan';
+  | 'raceStatusGoError';
 export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): RacePillShortActionKey | undefined {
   if (tone === 'error') return 'raceStatusGoError';
   if (raceTerminalNeedsAttention(race)) return 'raceStatusGoRelease';
@@ -129,7 +126,6 @@ export function pillShortActionKeyForRace(race: RaceGroup, tone: RacePillTone): 
     if (raceAwaitingDecision(race)) return 'raceStatusGoDecision';
     if (race.finalPlan && !race.delivered) return 'raceStatusGoFinalize';
   }
-  if (race.stage === 'done') return 'raceStatusGoViewPlan';
   return undefined;
 }
 
@@ -451,20 +447,6 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
   // 「看着能点却点不动」那类错位。两者不一致时一律回落导航（安全侧）。
   const canResumeDirectly = shortActionKey === 'raceStatusGoResume' && raceResumeDirectly(race);
   const handleShortAction = (): void => {
-    if (shortActionKey === 'raceStatusGoViewPlan') {
-      if (race.finalPlan) {
-        setZoomedArtifact({
-          kind: 'finalPlan',
-          title: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
-          roleLabel: t('raceRoleJudge'),
-          text: race.finalPlan,
-          icon: '📋',
-        });
-      } else {
-        setOpen((v) => !v);
-      }
-      return;
-    }
     if (canResumeDirectly) {
       // 失败不额外弹提示：编排器 safe() 会 emit race.error，本横条读
       // errors[raceId] 自动降级为「需要处理」档（既有通道，不另起一套）。
@@ -502,30 +484,25 @@ export default function RaceStatusPill({ sessionId }: { sessionId: string }): JS
               {race.prompt}
             </span>
           </Tip>
-          {/* 成员微缩 chip 列表 */}
-          {isDone ? (
-            <span className="hidden sm:inline-flex items-center gap-1 rounded border border-line bg-bg-input px-1.5 py-0.5 text-[10px] text-ink-faint">
-              <span>📋</span>
-              <span>{artifacts.length} {t('raceArtifactAll')}</span>
+          {/* 成员微缩 chip 列表：仅进行中阶段展示各角色微缩 chip */}
+          {!isDone && (
+            <span className="hidden sm:flex min-w-0 shrink items-center gap-1">
+              {memberRows.map((m) => (
+                <span
+                  key={m.role}
+                  className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
+                    m.status === 'finished' || m.status === 'done'
+                      ? 'text-accent'
+                      : m.status === 'stopped'
+                        ? 'text-warn'
+                        : 'text-ink-soft'
+                  }`}
+                >
+                  <PillStatusIcon status={m.status} mode="mini" />
+                  {t(raceRoleShortKey(m.role))}
+                </span>
+              ))}
             </span>
-          ) : (
-          <span className="hidden sm:flex min-w-0 shrink items-center gap-1">
-            {memberRows.map((m) => (
-              <span
-                key={m.role}
-                className={`flex h-4 shrink-0 items-center gap-1 rounded border border-line bg-bg-input px-1 text-[9.5px] leading-none ${
-                  m.status === 'finished' || m.status === 'done'
-                    ? 'text-accent'
-                    : m.status === 'stopped'
-                      ? 'text-warn'
-                      : 'text-ink-soft'
-                }`}
-              >
-                <PillStatusIcon status={m.status} mode="mini" />
-                {t(raceRoleShortKey(m.role))}
-              </span>
-            ))}
-          </span>
           )}
           <span className="min-w-0 flex-1" />
           {elapsed != null && (
