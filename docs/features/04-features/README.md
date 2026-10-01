@@ -1,4 +1,4 @@
-本章 276 个功能模块（编号至 4.293）已按模块拆分为独立文件：
+本章 277 个功能模块（编号至 4.294）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -284,3 +284,4 @@
 | 4.291 dsh 引擎子代理任务卡接入（父流三条事实缝合 callId↔childId · 任务书/结果/后台标/跟踪标四项如实映射 · 过程流与用量如实缺席 · 派发回执不得留作结论 · 契约 282） | [04-291-dsh-subagent-task-cards.md](04-291-dsh-subagent-task-cards.md) |
 | 4.292 主进程权威消息库与增量日志落盘重构（根除渲染层卡顿致落盘停摆与消息截断 · 纯函数折叠与 ops 视图驱动 · 内存直出加速手机端读取 · 契约 276/278） | [04-292-main-process-authoritative-messagestore-and-incremental-journal.md](04-292-main-process-authoritative-messagestore-and-incremental-journal.md) |
 | 4.293 移动端会话家族排序全量宇宙同源与归档穿透（排序键推导全量宇宙同源 · 根除二级归档后三级活动顶不起根会话 · 契约 22 补齐与收口） | [04-293-mobile-family-sort-archive-universe-parity.md](04-293-mobile-family-sort-archive-universe-parity.md) |
+| 4.294 移动端归档会话绑定自动任务可见性与暂停态同构（归档绑定任务正常投影下发 · 根除全归档后手机端列表空态 · 任务卡片归档暂停态呈现 · 保存时继承 pausedByArchive · 契约 29 补齐与收口） | [04-294-mobile-cron-archived-bound-visibility-and-paused-parity.md](04-294-mobile-cron-archived-bound-visibility-and-paused-parity.md) |

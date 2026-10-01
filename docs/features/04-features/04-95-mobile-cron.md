@@ -242,6 +242,15 @@
 - **新增用例**：`mobile/src/components/CronCard.test.tsx` 5 例 —— 时间+状态同时渲染 / 无 `lastRunAt` 不显示「上次」/ 无终态不留悬空 `·` / 英文整行走 i18n；
 - **同批 i18n 治理守卫**：`test/i18nParity.test.ts` 断言双端词典交集键的**占位符集合**一致、端内 zh↔en 占位符一致（详见 [§4.259 独立文档](04-259-reuse-parity-gates-and-test-discipline.md)）。
 
+## 移动端归档会话绑定任务可见性与暂停态同构（2026-10-01 追加，详见 [§4.294 独立文档](04-294-mobile-cron-archived-bound-visibility-and-paused-parity.md)）
+
+- **判据（功能设计遗漏收口）**：用户在绑定会话归档后打开手机端自动任务面板显示「暂无自动任务」，而桌面端正常展示。根因是主进程 `toRemoteCronTask` 投影层将 `isRemoteVisible(meta)` 用于绑定会话过滤，绑定全归档的任务被误判为不可见并整条丢弃；
+- **投影层对齐**：仅过滤纯内部会话（`sidechat` 或 `raceId`），归档/已删会话绑定的任务正常下发，并透传 `pausedByArchive` 标记；
+- **移动端任务卡暂停态**：`CronSheet.tsx` 对齐桌面端呈现开关禁用（点击 Toast 提示 `cronArchivedPaused`）、立即运行禁用、卡内常驻黄色警告行，运行记录正常可查；
+- **保存标记继承**：`CronService.upsert` 在局部更新缺少 `pausedByArchive` 时自动继承既有状态，杜绝移动端编辑保存抹掉归档暂停标记导致无法自动恢复。
+
+---
+
 ---
 
 > [← 返回总览](../index.md)
