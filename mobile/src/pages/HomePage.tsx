@@ -2501,7 +2501,7 @@ function EnginePicker({
       {/* DSH 模式附翼（下半区）：仅在选中 dsh 且有可用预设时平滑展开 */}
       <CollapsibleGroup open={showDshPreset}>
         <div
-          className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-2"
+          className="flex flex-wrap items-center gap-2.5 px-3 py-2"
           style={{
             borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
           }}
@@ -2513,6 +2513,7 @@ function EnginePicker({
           {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
             <Segmented
               size="sm"
+              variant="accent"
               value={agentPreset ?? ''}
               options={presetsToRender.map((p) => ({ id: p.id, label: p.label ?? p.id }))}
               onChange={onSelectPreset}

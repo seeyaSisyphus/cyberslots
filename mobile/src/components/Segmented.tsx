@@ -20,12 +20,14 @@ export function Segmented({
   options,
   onChange,
   size = 'sm',
+  variant = 'default',
   className = '',
 }: {
   value: string;
   options: SegmentedOption[];
   onChange: (id: string) => void;
   size?: 'sm' | 'md';
+  variant?: 'default' | 'accent';
   className?: string;
 }): JSX.Element {
   const btnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
@@ -38,27 +40,35 @@ export function Segmented({
   }, [value, options]);
 
   const isMd = size === 'md';
+  const isAccent = variant === 'accent';
   const containerRadiusCls = isMd ? 'rounded-2xl p-1' : 'rounded-xl p-0.5';
   const innerRadiusCls = isMd ? 'rounded-xl' : 'rounded-[10px]';
   const btnPaddingCls = isMd ? 'px-2.5 py-1.5 text-[12px]' : 'px-3 py-1.5 text-[12px]';
+  const containerBg = isAccent
+    ? 'color-mix(in srgb, var(--ink) 4%, transparent)'
+    : isMd
+      ? 'var(--bg-panel)'
+      : 'color-mix(in srgb, var(--bg-hover) 80%, transparent)';
 
   return (
     <div
       className={`relative inline-flex max-w-full flex-wrap items-center gap-0.5 select-none ${containerRadiusCls} ${className}`}
       style={{
-        background: isMd ? 'var(--bg-panel)' : 'color-mix(in srgb, var(--bg-hover) 80%, transparent)',
-        border: isMd ? '1px solid color-mix(in srgb, var(--line) 65%, transparent)' : undefined,
+        background: containerBg,
+        border: !isAccent && isMd ? '1px solid color-mix(in srgb, var(--line) 65%, transparent)' : undefined,
       }}
     >
       {pill && (
         <div
-          className={`pointer-events-none absolute ${innerRadiusCls} bg-bg transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]`}
+          className={`pointer-events-none absolute ${innerRadiusCls} ${isAccent ? '' : 'bg-bg'} transition-all duration-240 ease-[cubic-bezier(0.32,0.72,0,1)]`}
           style={{
             left: pill.left,
             top: pill.top,
             width: pill.width,
             height: pill.height,
-            boxShadow: isMd ? '0 1px 4px rgba(0,0,0,.18)' : '0 1px 2px rgba(0,0,0,.06)',
+            background: isAccent ? 'var(--accent-soft)' : undefined,
+            border: isAccent ? '1px solid color-mix(in srgb, var(--accent) 30%, transparent)' : undefined,
+            boxShadow: isAccent ? 'none' : isMd ? '0 1px 4px rgba(0,0,0,.18)' : '0 1px 2px rgba(0,0,0,.06)',
           }}
         />
       )}
@@ -75,8 +85,8 @@ export function Segmented({
               haptics.selection();
               onChange(o.id);
             }}
-            className={`relative z-10 flex items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} font-medium transition active:scale-[0.98] ${
-              active ? 'text-ink' : 'text-ink-soft'
+            className={`relative z-10 flex items-center gap-1.5 ${innerRadiusCls} ${btnPaddingCls} transition active:scale-[0.98] ${
+              active ? (isAccent ? 'text-accent font-semibold' : 'text-ink font-medium') : 'text-ink-soft'
             }`}
           >
             {o.icon && <span className="shrink-0 self-center">{o.icon}</span>}

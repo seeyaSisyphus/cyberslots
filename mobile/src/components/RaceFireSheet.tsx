@@ -492,11 +492,10 @@ export default function RaceFireSheet({
   useBackIntercept(open && !sttActive && !!picker, () => setPicker(null), { modal: 'race-fire-picker' });
   useBackIntercept(open && !sttActive && !picker && !strategyOpen, onClose, { modal: 'race-fire-sheet' });
 
-  const engineOptionsFor = (role: RemoteRaceRole): SelectOption[] =>
+  const engineOptionsFor = (_role: RemoteRaceRole): SelectOption[] =>
     (Array.isArray(engines) ? engines : []).map((e) => ({
       value: e.id,
-      label: e.id === 'dsh' && role !== 'builder' ? `${e.label}${t('raceDshBuilderOnly')}` : e.label,
-      disabled: e.id === 'dsh' && role !== 'builder',
+      label: e.label,
     }));
 
   const adoptOptions = useMemo<SelectOption<RemoteRaceAdoptStrategy>[]>(
@@ -968,7 +967,7 @@ export default function RaceFireSheet({
                         金色小鲸鱼图标 + Segmented 紧凑滑动分段胶囊，原地直接切换，免次级抽屉。 */}
                     {showPreset && (
                       <div
-                        className="flex flex-wrap items-center justify-between gap-1.5 px-3 py-1.5"
+                        className="flex flex-wrap items-center gap-2.5 px-3 py-1.5"
                         style={{
                           borderTop: '1px solid color-mix(in srgb, var(--line) 40%, transparent)',
                         }}
@@ -979,6 +978,7 @@ export default function RaceFireSheet({
                         </div>
                         <Segmented
                           size="sm"
+                          variant="accent"
                           value={cfg.agentPreset ?? 'standard'}
                           options={[
                             { id: 'standard', label: t('agentPresetStandard') },

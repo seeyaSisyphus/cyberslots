@@ -87,4 +87,23 @@ describe('Segmented 移动端分段选择器', () => {
     });
     expect(onChange).toHaveBeenCalledWith('title');
   });
+
+  it('variant="accent" 采用柔金底色滑块与金色高亮文字，去除外凸白色投影', async () => {
+    const onChange = vi.fn();
+    const { container } = await mount(
+      <Segmented value="all" options={options} onChange={onChange} variant="accent" />,
+    );
+
+    const allBtn = Array.from(container.querySelectorAll('button')).find((b: HTMLButtonElement) =>
+      b.textContent?.includes('全部'),
+    );
+    expect(allBtn?.className).toContain('text-accent');
+    expect(allBtn?.className).not.toContain('text-ink');
+
+    const pill = container.querySelector('.pointer-events-none') as HTMLElement;
+    expect(pill).toBeDefined();
+    expect(pill.className).not.toContain('bg-bg');
+    expect(pill.style.boxShadow).toBe('none');
+    expect(pill.style.background).toBe('var(--accent-soft)');
+  });
 });
