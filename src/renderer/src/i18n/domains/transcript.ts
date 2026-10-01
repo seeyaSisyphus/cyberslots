@@ -154,6 +154,8 @@ export const zh = {
   slotAdded: "已添加 {name}",
   contextCompacted: "已压缩上下文",
   contextAutoCompacted: "已自动压缩上下文",
+  contextCompactFailed: "上下文压缩失败",
+  contextNotCompacted: "未发生压缩",
   compacting: "正在压缩上下文…",
   tokensSaved: "释放",
 };
@@ -309,6 +311,8 @@ export const en: Record<keyof typeof zh, string> = {
   slotAdded: "Added {name}",
   contextCompacted: "Context compacted",
   contextAutoCompacted: "Context auto-compacted",
+  contextCompactFailed: "Context compaction failed",
+  contextNotCompacted: "No compaction happened",
   compacting: "Compacting context…",
   tokensSaved: "Saved",
 };
