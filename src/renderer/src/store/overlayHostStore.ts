@@ -15,12 +15,22 @@ import { create } from 'zustand';
 
 interface OverlayHostStore {
   el: HTMLElement | null;
+  activeCount: number;
   setHost(el: HTMLElement | null): void;
+  incrementOverlay(): void;
+  decrementOverlay(): void;
 }
 
 export const useOverlayHostStore = create<OverlayHostStore>((set) => ({
   el: null,
+  activeCount: 0,
   setHost(el) {
     set({ el });
+  },
+  incrementOverlay() {
+    set((s) => ({ activeCount: s.activeCount + 1 }));
+  },
+  decrementOverlay() {
+    set((s) => ({ activeCount: Math.max(0, s.activeCount - 1) }));
   },
 }));

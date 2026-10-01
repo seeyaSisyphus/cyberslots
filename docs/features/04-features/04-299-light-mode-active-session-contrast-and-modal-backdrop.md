@@ -64,13 +64,19 @@
 - **`Composer.tsx`**：满窗提问、目标删除、长文编辑等会话区浮层同步换用 `modal-backdrop` 与 `modal-scale-in`。
 - **`SessionWorkspaceDialog.tsx` & `MessageItem.tsx`**：浮层遮罩统一收拢为 `modal-backdrop`。
 
+### ⑤ 会话列遮罩从顶栏下方起跑，保留对话标题清晰（用户裁决方案 B）
+- **宿主下移（`ChatView.tsx`）**：`columnHostRef` 浮层宿主由原先的外层整个中间列 `div` 迁移至 Header 标题栏下方的消息内容容器（`<div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">`）；弹窗遮罩自然从标题栏底边缘开始铺设，不再将对话标题、工作区 CWD 路径及用量状态一同模糊，保留操作期间的上下文安全感。
+- **浮层生命周期计数与顶栏失活防护（`overlayHostStore.ts` & `ColumnOverlay.tsx`）**：
+  - `overlayHostStore` 扩展 `activeCount` 计数器与 `incrementOverlay / decrementOverlay` 方法；
+  - `ColumnOverlay` 在挂载与卸载时自动维护计数，并在卸载时保证归零安全；
+  - `ChatView` 监听 `overlayActive = activeCount > 0`，在浮层在途期间为 `<header>` 自动挂载 `pointer-events-none select-none`，保持视觉 100% 锐利清晰但物理阻断改名、菜单、用量小窗等误触与竞态冲突。
+
 ---
 
 ## 4. 研发规范沉淀
 
 在根目录 `AGENTS.md` 沉淀第 289 条契约：
-**浅色模式侧栏选中高亮与全应用模态毛玻璃遮罩契约（强制）**：桌面侧栏会话卡片（`SessionRow`）选中态必须保持显著可见对比度（`--bg-active` 在米色 `:root` 与纯白 `[data-mode='white']` 下相对 `--bg-canvas` 对比度必须 $\ge 1.2:1$，且选中卡片挂载 `bg-bg-active font-medium shadow-sm`，相对时间保持 `font-normal`，严禁仅依靠 1.04:1 微弱色阶导致高亮隐形）；全应用模态弹窗与会话浮层遮罩一律统一采用自适应毛玻璃类名 `.modal-backdrop`（浅色/白色模式采用 `rgba(0, 0, 0, 0.10)` 极淡微遮罩 + `backdrop-filter: blur(4px)` 保留底色暖相环境光并柔和虚化底层代码正文、暗色模式自适应 `rgba(0, 0, 0, 0.45)` + `blur(4px)`），严禁在浅色模式下裸用无模糊的 `bg-black/30` 将底色压成水泥灰泥浆色污损界面，弹窗本体统一接入 `overlay-fade-in` 与 `modal-scale-in` 平滑过渡。
-
+**浅色模式侧栏选中高亮与全应用模态毛玻璃遮罩契约（强制）**：桌面侧栏会话卡片（`SessionRow`）选中态必须保持显著可见对比度（`--bg-active` 在米色 `:root` 与纯白 `[data-mode='white']` 下相对 `--bg-canvas` 对比度必须 $\ge 1.2:1$，且选中卡片挂载 `bg-bg-active font-medium shadow-sm`，相对时间保持 `font-normal`，严禁仅依靠 1.04:1 微弱色阶导致高亮隐形）；全应用模态弹窗与会话浮层遮罩一律统一采用自适应毛玻璃类名 `.modal-backdrop`（浅色/白色模式采用 `rgba(0, 0, 0, 0.10)` 极淡微遮罩 + `backdrop-filter: blur(4px)` 保留底色暖相环境光并柔和虚化底层代码正文、暗色模式自适应 `rgba(0, 0, 0, 0.45)` + `blur(4px)`），严禁在浅色模式下裸用无模糊的 `bg-black/30` 将底色压成水泥灰泥浆色污损界面，弹窗本体统一接入 `overlay-fade-in` 与 `modal-scale-in` 平滑过渡；会话列浮层宿主（`columnHostRef`）严格位于 Header 标题栏下方，遮罩从标题栏底边起跑，保留对话标题、项目路径与状态 100% 锐利常驻，浮层激活期间 Header 自动挂载 `pointer-events-none select-none` 阻断误触与并发冲突。
 ---
 
 ## 5. 效果对比与验证

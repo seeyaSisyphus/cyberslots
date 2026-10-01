@@ -32,6 +32,7 @@ import {
   Pencil,
   Pin,
   PinOff,
+  Search,
   SquareTerminal,
 } from 'lucide-react';
 
@@ -242,16 +243,25 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           ? t('slotBusy')
           : undefined;
   const archiveBlocked =
-    meta?.locked || meta?.status === 'running' || meta?.status === 'starting' || dispatching || raceBusy;
+    meta?.locked ||
+    meta?.status === 'running' ||
+    meta?.status === 'starting' ||
+    // awaiting = 引擎正等用户应答。此刻归档不停引擎，随后若删除会让等在
+    // turn.ended 上的调用方（赛马 runTurn / 自动重试链）永远等不到终态。
+    meta?.status === 'awaiting' ||
+    dispatching ||
+    raceBusy;
   const archiveBlockedTitle = meta?.locked
     ? t('archiveBlockedLocked')
     : raceBusy
       ? t('archiveBlockedRace')
-      : meta?.status === 'starting' || dispatching
-        ? t('archiveBlockedStarting')
-        : meta?.status === 'running'
-          ? t('archiveBlockedRunning')
-          : undefined;
+      : meta?.status === 'awaiting'
+        ? t('archiveBlockedAwaiting')
+        : meta?.status === 'starting' || dispatching
+          ? t('archiveBlockedStarting')
+          : meta?.status === 'running'
+            ? t('archiveBlockedRunning')
+            : undefined;
   // 切会话时关掉上一个会话的工作区弹窗（组件实例跨会话复用）。
   useEffect(() => {
     setWorkspaceDialog(null);
@@ -323,7 +333,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
 
   // 当前会话可用的 tab 集合（顺序 = dock tab 栏顺序）。
   const allTabs = [
-    ...(isWork ? ['files', 'changes'] : []),
+    ...(isWork ? ['files', 'changes', 'search'] : []),
     ...terms.map((tm) => `${TERM_PREFIX}${tm.id}`),
     ...sidechatIds.map((id) => `${SIDE_PREFIX}${id}`),
     ...(sidechatOpening ? [SIDE_PENDING] : []), // fork 进行中的占位 tab
@@ -492,7 +502,7 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   // 分区之间用 RailSeparator 细线；条件组缺席时分隔线随组一起消失，不留悬挂线。
   const railButtons = (
     <>
-      {/* ② 工作区：文件 / 变更 */}
+      {/* ② 工作区：文件 / 变更 / 搜索 */}
       {isWork && (
         <>
           <RailButton
@@ -508,6 +518,16 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
             onClick={() => openTab('changes')}
           >
             <FileDiff size={16} />
+          </RailButton>
+          <RailButton
+            title={t('railSearch')}
+            active={panelOpen && activeTab === 'search'}
+            onClick={() => {
+              openTab('search');
+              useChatStore.getState().requestSearchFocus();
+            }}
+          >
+            <Search size={16} />
           </RailButton>
         </>
       )}
@@ -581,12 +601,13 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
   const columnHostRef = useCallback((el: HTMLDivElement | null) => {
     useOverlayHostStore.getState().setHost(el);
   }, []);
+  const overlayActive = useOverlayHostStore((s) => s.activeCount > 0);
 
   return (
     <div className="view-enter relative flex h-full min-w-0">
       {/* 中间列保底宽度 — 防右侧 dock 把会话流/Composer 挤成条（溢出时由 dock 一侧收缩） */}
-      <div ref={columnHostRef} className="relative flex h-full min-w-[340px] flex-1 flex-col">
-        <header className="flex h-12 shrink-0 items-center gap-3 px-5">
+      <div className="relative flex h-full min-w-[340px] flex-1 flex-col">
+        <header className={`flex h-12 shrink-0 items-center gap-3 px-5 ${overlayActive ? 'pointer-events-none select-none' : ''}`}>
           {renaming ? (
             <input
               autoFocus
@@ -810,38 +831,41 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
           <Heartbeat sessionId={sessionId} busy={meta?.status === 'running' || meta?.status === 'awaiting' || dispatching} awaiting={meta?.status === 'awaiting'} />
         </header>
 
-        {/* 赛马角色会话不在侧栏，落进来后靠面包屑标明归属与回路 */}
-        {meta?.raceId && <RaceCrumb raceId={meta.raceId} />}
+        {/* 宿主容器（ColumnOverlay portal 目标）：位于 header 下方，弹窗遮罩从标题栏下方起跑，保留对话标题清晰 */}
+        <div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">
+          {/* 赛马角色会话不在侧栏，落进来后靠面包屑标明归属与回路 */}
+          {meta?.raceId && <RaceCrumb raceId={meta.raceId} />}
 
-        {/* 消息滚动区 — relative 供刻度条测量锚点；左缘叠加 codex 同款回合导航刻度 */}
-        <div className="relative min-h-0 flex-1">
-          {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动 */}
-          <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-x-hidden overflow-y-auto outline-none">
-            <div ref={contentRef} className="mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col gap-4 px-6 py-6">
-              {messages.length === 0 && (
-                <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
-                  {/* 大场面拉霸仪式：启动中=等开奖；空会话=拉一把开聊 */}
-                  <BrandHero size={64} />
-                  {meta?.status === 'starting' ? (
-                    /* 启动不阻塞输入 — 消息会在引擎就绪后自动投递 */
-                    <span className="text-[14px]">{t('chatStartingBanner')}</span>
-                  ) : (
-                    <span className="text-[14px]">{t('chatFirstMessage')}</span>
-                  )}
-                </div>
-              )}
-              <MessageList sessionId={sessionId} messages={messages} />
+          {/* 消息滚动区 — relative 供刻度条测量锚点；左缘叠加 codex 同款回合导航刻度 */}
+          <div className="relative min-h-0 flex-1">
+            {/* tabIndex 使键盘可聚焦（Esc 焦点乒乓落点）：聚焦后原生方向键/PgUp/PgDn 滚动 */}
+            <div ref={scrollRef} onScroll={onScroll} tabIndex={0} data-chat-scroll="" className="relative h-full overflow-x-hidden overflow-y-auto outline-none">
+              <div ref={contentRef} className="mx-auto flex min-h-full w-full min-w-0 max-w-3xl flex-col gap-4 px-6 py-6">
+                {messages.length === 0 && (
+                  <div className="flex flex-1 flex-col items-center justify-center gap-3 text-ink-faint">
+                    {/* 大场面拉霸仪式：启动中=等开奖；空会话=拉一把开聊 */}
+                    <BrandHero size={64} />
+                    {meta?.status === 'starting' ? (
+                      /* 启动不阻塞输入 — 消息会在引擎就绪后自动投递 */
+                      <span className="text-[14px]">{t('chatStartingBanner')}</span>
+                    ) : (
+                      <span className="text-[14px]">{t('chatFirstMessage')}</span>
+                    )}
+                  </div>
+                )}
+                <MessageList sessionId={sessionId} messages={messages} />
+              </div>
             </div>
+            <TurnRail sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
+            {/* 当前提问滚出上缘后钉在顶部的提问胶囊（点击回跳） */}
+            <QuestionPin sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
+            {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方，与 QuestionPin 同款胶囊样式） */}
+            <BackToBottom show={!atBottom} onClick={scrollToBottom} />
           </div>
-          <TurnRail sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
-          {/* 当前提问滚出上缘后钉在顶部的提问胶囊（点击回跳） */}
-          <QuestionPin sessionId={sessionId} scrollRef={scrollRef} onBeforeJump={stick.interrupt} />
-          {/* 离底时悬浮在滚动区底缘中央的「回到底部」（Composer 上方，与 QuestionPin 同款胶囊样式） */}
-          <BackToBottom show={!atBottom} onClick={scrollToBottom} />
-        </div>
 
-        <PermissionSheet sessionId={sessionId} />
-        <Composer sessionId={sessionId} />
+          <PermissionSheet sessionId={sessionId} />
+          <Composer sessionId={sessionId} />
+        </div>
       </div>
 
       {/* 右侧 dock：统一 tab 化的辅助面板（文件/变更/Agents/终端/sidechat/plan）。
