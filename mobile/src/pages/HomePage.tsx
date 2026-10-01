@@ -56,6 +56,19 @@ const STAGE_KEYS: Record<string, MobileMsgKey> = {
   done: 'raceStageDone',
 };
 
+/** 赛马是否处于「正在跑」：未终结且无任何需人工介入的状态。三处消费方
+ *  （多场头部 / 展开列表行 / 单场卡片）必须同口径，否则同一场赛马在头部与
+ *  列表行会呈现不同的状态指示（星轨 vs 静态点）。 */
+function isRaceRunning(r: RemoteRaceGroup): boolean {
+  return (
+    r.stage !== 'done' &&
+    !r.interrupted &&
+    !r.error &&
+    !r.awaitingDecision &&
+    !r.awaitingFinalize
+  );
+}
+
 /** 赛马紧急度评分（排序优先级 SSOT）：待决策(3) > 异常/未交付(2) > 进行中(1) */
 function racePriorityScore(r: RemoteRaceGroup): number {
   if (r.awaitingDecision || r.awaitingFinalize) return 3;
@@ -847,7 +860,11 @@ export default function HomePage(): JSX.Element {
     if (activeHomeRace) dismissRaceNotice(activeHomeRace.id, '');
   }, [activeHomeRace, dismissRaceNotice]);
 
-  // 多赛马批量关闭全部（左滑外层卡片一键 Snooze 当前全部可见赛马）
+  // 多赛马批量关闭全部（左滑外层卡片一键 Snooze 当前全部可见赛马）。
+  // 撤销**刻意依赖闭包捕获**（与单场路径同机制）：SwipeRail 把 onUndoDismiss
+  // 作为函数对象存进 toast，此刻闭包里的 visibleHomeRaces 仍是关闭前的非空
+  // 快照（关闭在 210ms 后才落库），故撤销能精确还原这一批。改用 ref 记
+  // 「本次关掉了谁」反而更差：第二批关闭会覆盖 ref，点旧 toast 的撤销会串味。
   const handleDismissAllVisibleRaces = useCallback((): void => {
     if (visibleHomeRaces.length === 0) return;
     const targets = visibleHomeRaces.map((r) => ({ id: r.id, sig: raceNoticeSignature(r) }));
@@ -1478,23 +1495,17 @@ export default function HomePage(): JSX.Element {
                   2. 仅 1 场活跃赛马时：保持单行直显，无多余层级；
                   3. 均支持左滑隐藏（SwipeRail），签名机制保障新进展自愈重现。 */}
               {visibleHomeRaces.length > 1 ? (() => {
-                const hasAnyBusy = visibleHomeRaces.some(
-                  (r) =>
-                    r.stage !== 'done' &&
-                    !r.interrupted &&
-                    !r.error &&
-                    !r.awaitingDecision &&
-                    !r.awaitingFinalize,
-                );
-                const awaitingCount = visibleHomeRaces.filter(
-                  (r) => r.awaitingDecision || r.awaitingFinalize,
-                ).length;
-                const attentionCount = visibleHomeRaces.filter(
-                  (r) => r.error || raceTerminalNeedsAttention(r) || r.interrupted,
-                ).length;
-                const hasAnyAttention = awaitingCount > 0;
-                const hasAnyError = visibleHomeRaces.some((r) => r.error || raceTerminalNeedsAttention(r));
-                const hasAnyInterrupted = visibleHomeRaces.some((r) => r.interrupted);
+                // 单次遍历聚合头部所需全部计数（此前 4 次独立遍历同一数组）。
+                let runningCount = 0;
+                let awaitingCount = 0;
+                let failedCount = 0;
+                let interruptedCount = 0;
+                for (const r of visibleHomeRaces) {
+                  if (r.error || raceTerminalNeedsAttention(r)) failedCount += 1;
+                  else if (r.interrupted) interruptedCount += 1;
+                  if (r.awaitingDecision || r.awaitingFinalize) awaitingCount += 1;
+                  if (isRaceRunning(r)) runningCount += 1;
+                }
 
                 return (
                   <SwipeRail
@@ -1523,24 +1534,24 @@ export default function HomePage(): JSX.Element {
                           {/* 赛马图标圆片 */}
                           <span
                             className={`relative flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-all duration-300 ${
-                              hasAnyBusy ? 'ring-1 ring-accent/35 shadow-sm' : ''
+                              runningCount > 0 ? 'ring-1 ring-accent/35 shadow-sm' : ''
                             }`}
                             style={{ background: 'color-mix(in srgb, var(--accent) 16%, var(--bg-panel))' }}
                             aria-hidden
                           >
                             <span className="text-[14px] leading-none select-none">🏇</span>
-                            {hasAnyBusy ? (
+                            {runningCount > 0 ? (
                               <PlanetOrbit targetSize={28} />
-                            ) : hasAnyAttention ? (
+                            ) : awaitingCount > 0 ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-accent ring-1.5 ring-bg-panel animate-pulse" />
-                            ) : hasAnyError ? (
+                            ) : failedCount > 0 ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-err ring-1.5 ring-bg-panel" />
-                            ) : hasAnyInterrupted ? (
+                            ) : interruptedCount > 0 ? (
                               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-warn ring-1.5 ring-bg-panel" />
                             ) : null}
                           </span>
 
-                          {/* 头部标题与徽标 */}
+                          {/* 头部标题与徽标：待决策（琥珀，最高优先）> 失败（红）> 打断（琥珀） */}
                           <div className="flex min-w-0 flex-1 items-center gap-1.5">
                             <span className="text-[12.5px] font-semibold text-ink">
                               {t('raceHomeMultiTitle', { n: visibleHomeRaces.length })}
@@ -1550,9 +1561,14 @@ export default function HomePage(): JSX.Element {
                                 {t('raceHomeMultiDecision', { n: awaitingCount })}
                               </span>
                             )}
-                            {attentionCount > 0 && awaitingCount === 0 && (
+                            {awaitingCount === 0 && failedCount > 0 && (
                               <span className="rounded-md bg-err/10 px-1.5 py-0.5 text-[10.5px] font-medium text-err">
-                                {t('raceHomeMultiAttention', { n: attentionCount })}
+                                {t('raceHomeMultiAttention', { n: failedCount })}
+                              </span>
+                            )}
+                            {awaitingCount === 0 && failedCount === 0 && interruptedCount > 0 && (
+                              <span className="rounded-md bg-warn/15 px-1.5 py-0.5 text-[10.5px] font-medium text-warn">
+                                {t('raceHomeMultiAttention', { n: interruptedCount })}
                               </span>
                             )}
                           </div>
@@ -1568,16 +1584,15 @@ export default function HomePage(): JSX.Element {
                         </span>
                       </button>
 
-                      {/* 展开列表：CollapsibleGroup 0fr↔1fr 平滑动画 */}
+                      {/* 展开列表：CollapsibleGroup 0fr↔1fr 平滑动画。
+                          限高内滚：一是防长列表把下方会话区顶出视口，二是
+                          SwipeRail 离场动画（rail-row-out）首帧 max-height
+                          为 320px —— 卡片总高必须低于它，否则左滑隐藏时
+                          会先被钳到 320px 再收拢（高度跳变）。 */}
                       <CollapsibleGroup open={racesExpanded}>
-                        <div className="divide-y divide-line/30 border-t border-line/25 px-1 pb-1 pt-0.5">
+                        <div className="no-scrollbar max-h-[232px] divide-y divide-line/30 overflow-y-auto overscroll-contain border-t border-line/25 px-1 pb-1 pt-0.5">
                           {visibleHomeRaces.map((r) => {
-                            const isBusy =
-                              r.stage !== 'done' &&
-                              !r.interrupted &&
-                              !r.error &&
-                              !r.awaitingDecision &&
-                              !r.awaitingFinalize;
+                            const isBusy = isRaceRunning(r);
                             const label = stageLabelForRace(r, t);
                             return (
                               <button
@@ -1626,12 +1641,7 @@ export default function HomePage(): JSX.Element {
                   </SwipeRail>
                 );
               })() : homeRaceNotice ? (() => {
-                const raceBusy =
-                  homeRaceNotice.stage !== 'done' &&
-                  !homeRaceNotice.interrupted &&
-                  !homeRaceNotice.error &&
-                  !homeRaceNotice.awaitingDecision &&
-                  !homeRaceNotice.awaitingFinalize;
+                const raceBusy = isRaceRunning(homeRaceNotice);
                 const stageLabel = stageLabelForRace(homeRaceNotice, t);
 
                 return (
