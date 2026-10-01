@@ -197,7 +197,10 @@ type StopInternals = TurnInternals & {
   turnHeld: boolean;
   stopKilling: boolean;
   stopKillTimer?: unknown;
+  agentSettleTimer?: ReturnType<typeof setTimeout>;
+  asyncTaskIds: Set<string>;
   watchdogKilling: boolean;
+  handleLine(line: string): void;
   handleProcessExit(clock: number | null, signal: string | null): void;
 };
 
@@ -1759,6 +1762,55 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     await adapter.dispose();
   });
 
+  it('stopKillTimer 撤掉后台 drain fallback，防旧 exit 错收下一回合', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'agent-bg', name: 'Agent', input: { description: 'background', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'agent-bg', task_type: 'local_agent' }));
+      as.handleLine(line({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'agent-bg', content: 'Async agent launched successfully.' }] } }));
+      // 主 result 到达，后台 Agent 尚存 → held；通知到达后会安排 15s drain fallback。
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'agent-bg', status: 'completed', summary: 'done' }));
+      expect(int.agentSettleTimer).toBeDefined();
+      const oldChild = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+      int.child = oldChild;
+      await adapter.cancel();
+      vi.advanceTimersByTime(5_100);
+      expect(int.stopKilling).toBe(true);
+      // 5 秒升级时撤掉了 15 秒 fallback；接下来应维持原回合直到旧 child exit。
+      vi.advanceTimersByTime(20_000);
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(t.promptActive).toBe(true);
+      expect(int.stopKilling).toBe(true);
+      int.handleProcessExit(1, null);
+      expect(turnEnded(events)).toHaveLength(1);
+      expect(turnEnded(events)[0]!.stopReason).toBe('interrupted');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it('watchdog 已派杀后忽略迟到 result，直到 child exit 才收尾', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    const int = adapter as unknown as StopInternals;
+    armTurn(t);
+    int.child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+    int.watchdogKilling = true; // onTurnWatchdogFire 的 kill grace 已到点
+    int.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+    expect(turnEnded(events)).toHaveLength(0);
+    expect(t.promptActive).toBe(true);
+    // 看门狗 kill 的 exit 分支才以 error 兑现回合收尾。
+    int.handleProcessExit(1, null);
+    expect(turnEnded(events)).toHaveLength(1);
+    expect(turnEnded(events)[0]!.stopReason).toBe('error');
+    expect(t.promptActive).toBe(false);
+    await adapter.dispose();
+  });
   it('stopKilling 与 watchdogKilling 交叠：用户停止优先收尾，双标记不跨代残留', async () => {
     // 审核补锚点：停止宽限与看门狗火灾可能抢跑（两者都杀同一进程树）。exit 到达时
     // 两个标记同时在场 —— 语义必须按「用户停止优先」，且两标记都要消费，否则残留
@@ -1849,6 +1901,38 @@ describe('ClaudeAdapter 后台任务挂起账本', () => {
     }
   });
 
+  it('杀树派单到 exit 间忽略旧代协议帧，避免 drain 提前放行新 prompt', async () => {
+    vi.useFakeTimers();
+    try {
+      const { adapter, as, events } = makeAdapter();
+      const t = adapter as unknown as TurnInternals;
+      const int = adapter as unknown as StopInternals;
+      armTurn(t);
+      as.handleLine(line({ type: 'assistant', message: { content: [{ type: 'tool_use', id: 'bash-bg', name: 'Bash', input: { command: 'poll login', run_in_background: true } }] } }));
+      as.handleLine(line({ type: 'system', subtype: 'task_started', task_id: 't-bg', tool_use_id: 'bash-bg', task_type: 'local_bash' }));
+      as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 10, output_tokens: 5 } }));
+      expect(int.turnHeld).toBe(true);
+      const child = { pid: 4242, exitCode: 0, killed: false, stdin: { write: () => true } };
+      int.child = child;
+      await adapter.cancel();
+      vi.advanceTimersByTime(5_100);
+      expect(int.stopKilling).toBe(true);
+      // taskkill 是异步派单：exit 前模拟旧进程排队输出的后台终态 / 注入帧。
+      int.handleLine(line({ type: 'system', subtype: 'task_notification', task_id: 't-bg', tool_use_id: 'bash-bg', status: 'completed' }));
+      int.handleLine(line({ type: 'system', subtype: 'init', session_id: 's-old' }));
+      int.handleLine(line({ type: 'result', subtype: 'success', is_error: false, usage: { input_tokens: 1, output_tokens: 1 } }));
+      expect(turnEnded(events)).toHaveLength(0);
+      expect(int.turnHeld).toBe(true);
+      expect(int.asyncTaskIds.size).toBe(1);
+      // child exit 才是唯一权威收尾点。
+      int.handleProcessExit(1, null);
+      expect(turnEnded(events)).toHaveLength(1);
+      expect(turnEnded(events)[0]!.stopReason).toBe('interrupted');
+      await adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('挂起态用户停止：宽限内引擎正常收尾 → 撤杀，不杀进程树', async () => {
     vi.useFakeTimers();
     try {

@@ -92,10 +92,10 @@ const INIT_TIMEOUT_MS = 30_000;
 const TURN_WATCHDOG_DEFAULT_MIN = 30;
 /** 看门狗火灾后的 interrupt 宽限：唤得回 result 正常收尾，唤不回杀进程树。 */
 const WATCHDOG_KILL_GRACE_MS = 15_000;
-/** 挂起态用户停止后的 interrupt 宽限：CLI 对「主 result 已到、后台任务仍在」
- *  的挂起回合实测零响应（2.1.274：后台 bash 挂起后连续停止 → 引擎零帧零收尾，
- *  只能干等 30 分钟活性看门狗），到点仍无收尾即杀进程树兑现停止。取 5s：
- *  远小于 UI 的 15s「未确认停止」提示窗，正常收尾不让用户看到告警。 */
+/** 挂起态用户停止后的 interrupt 宽限：2.1.274 真机现场中，主 result 已到且
+ *  后台任务仍在时，点停止后适配器未观察到任何后续协议帧或回合收尾；日志无法
+ *  区分 CLI 未消费 interrupt 与收到后无法中止已完成主回合的后台任务。超过 5s
+ *  仍未收尾就杀进程树兑现明确的用户停止。正常收尾应早于 UI 的 15s 未确认提示。 */
 const USER_STOP_KILL_GRACE_MS = 5_000;
 
 /** 最后一个后台 Agent 收卡后，注入回合未跟随的兜底收回合窗口（静默判定）。 */
@@ -696,6 +696,7 @@ export class ClaudeAdapter implements EngineAdapter {
     // 同理复位「用户停止杀树」标记：上一代 exit 已消费（或 dispose 竞态被守卫
     // 吞掉）—— 绝不带进新进程的退出判定，防真实意外退出被静默改判。
     this.stopKilling = false;
+    this.watchdogKilling = false;
     log.info('engine.claude', 'engine spawned', {
       command: spec.command,
       args: spec.args.join(' '),
@@ -973,9 +974,10 @@ export class ClaudeAdapter implements EngineAdapter {
       return;
     }
     this.sendInterrupt();
-    // 挂起态（主 result 已到、后台任务未消停）实测 CLI 对 interrupt 零响应
-    // （2.1.274 真机：后台 bash 任务挂起后两次停止 → 引擎零帧零收尾，UI 只能
-    // 干等 30 分钟活性看门狗）。用户停止语义优先：短宽限内没有收尾就杀进程树。
+    // 挂起态（主 result 已到、后台任务未消停）实测停止后适配器观察到零协议帧、
+    // 零回合收尾（2.1.274 真机）；现有证据不能区分 interrupt 未被 CLI 消费，还是
+    // CLI 无法用它中止已完成主回合后继续运行的后台任务。用户停止语义优先：
+    // 短宽限内没有收尾就杀进程树。
     // 证据边界：本次真机只覆盖 held 态（主 result 已到）；主 result 未到但
     // asyncTaskIds 非空等形态不在本升级通道内（interrupt 对活跃回合本就有效）。
     if (this.turnHeld) this.armStopKillFallback();
@@ -1053,6 +1055,12 @@ export class ClaudeAdapter implements EngineAdapter {
       this.stopKillTimer = undefined;
       // 宽限内已收尾 / 已销毁 → 无事可做。
       if (this.disposed || !this.turnHeld || !this.promptActive || !this.child) return;
+      // killEngineTree 是异步派单：在 exit 到达前，禁止后台 drain 兜底先收回合，
+      // 否则用户可在旧 child 仍存在时起新 prompt，旧 child 的 exit 会误收新回合。
+      if (this.agentSettleTimer) {
+        clearTimeout(this.agentSettleTimer);
+        this.agentSettleTimer = undefined;
+      }
       log.warn('engine.claude', 'user stop unanswered on held turn — killing engine tree', {
         turnId: this.turnId,
         pid: this.child.pid,
@@ -1383,10 +1391,10 @@ export class ClaudeAdapter implements EngineAdapter {
       this.handleModeResponse(requestId, response);
       return;
     }
-    // interrupt 回执（int-*）：CLI 对挂起态 interrupt 可能完全不回执 —— 有回执
-    // 与无回执必须可区分（「停止无效」类事故的诊断面），有则记账。
+    // interrupt 回执（int-*）：有响应与无响应必须可区分（「停止无效」类事故的
+    // 诊断面）。记录 subtype 而不预设 success，避免把拒绝回执也记成已接受。
     if (requestId.startsWith('int-')) {
-      log.info('engine.claude', 'interrupt acknowledged', { requestId, subtype: String(response?.subtype ?? '') });
+      log.info('engine.claude', 'interrupt response', { requestId, subtype: String(response?.subtype ?? '') });
       return;
     }
     // resume 补拉的 get_context_usage 回执（ctx-usage-*）。
@@ -1784,6 +1792,10 @@ export class ClaudeAdapter implements EngineAdapter {
       if (line.startsWith('{')) compatAudit.record('claude', 'parse-error', 'stdout-malformed-json', line);
       return;
     }
+    // 用户停止或看门狗已升级为杀树：killEngineTree 是异步派单，exit 到达前仍可能有已排队
+    // 的 task_notification / result。不可再让旧代事件收尾回合或开启注入回合；否则
+    // 可能在 child 真正退出前放行新 prompt，随后旧 exit 会错收新回合。
+    if (this.stopKilling || this.watchdogKilling) return;
     // 协议活性：任何成功解析的事件都重置回合看门狗（含 control_response 回执）。
     this.lastActivityAt = Date.now();
     this.armTurnWatchdog();
