@@ -157,3 +157,37 @@ SessionManager.forward()  ───► 【主进程权威 MessageStore】 (内�
 ### 验证
 
 `npm run typecheck`（Node + Web + Mobile 三配置 + hooks-guard / check-reuse / ui-guard 四项守卫）**退出码 0**；`src/main/engine/messageStore.test.ts`（31 例）、`src/main/engine/SessionManager.messageStore.test.ts`（16 例）、`src/shared/messageFold.test.ts`（31 例，含新增同 id 幂等 2 例）、`src/main/engine/SessionManager.promptAbort.test.ts`（4 例）全绿。
+
+## 追加：用户气泡泄露引擎信封 —— 显示文本与下发文本双轨分离（2026-10-01）
+
+### 现象
+
+用户附实拍截图报障：「下面一行是我发的魔法帖，发出去后怎么上面多出来一段文字」。截图显示用户气泡里在自己提问**上方**多出一整段机器文本 —— `用户引用了以下代码选区（来自文件预览，内容为添加时的快照；如需选区外的更多上下文，可用 read 工具按 path 与行号读取该文件）：` 加 `<selection path="…" lines="116-119">` 与代码围栏，紧随其后才是用户真正打的那句提问与选区胶囊。
+
+### 根因（功能设计遗漏：单字段承载两种语义）
+
+`sessionPrompt.text` 一个字段同时承载两件事：**引擎下发文本**（选区信封 + 只读护栏 + 用户提问）与**显示文本**（用户真正打的那段）。渲染层发送时把前者交了出去，主进程 `appendUserMessageFromPrompt` 原样落库，`user.echo` 的 ops 回声再把渲染层乐观气泡**原位替换**成带信封的那条 —— 气泡于是把整段机器信封当成用户自己说的话渲染。
+
+**这是落库权威移交引入的回归**：迁移前渲染层自己落盘时存的是 `typedText`（干净显示文本），迁移后主进程改存引擎下发文本，同一份 `text` 被两种语义复用而没有任何一处声明区分。同类漏网还有 sidechat 只读护栏（`SIDECHAT_GUARD`，渲染层为 kimi/opencode 分支逐条前置）。
+
+**连带缺陷**：提问级回退（`undoToMessage`）返回的 `target.text` 也带信封 → 回填输入框时渲染层会**再拼一遍信封**（双份快照）；`retryLast` / 队列重发同理。
+
+### 收口
+
+**① 双轨文本（`src/shared/ipc.ts` / `src/main/ipc.ts` / `src/preload/index.ts`）** —— `SessionPromptRequest` 与 `sessionSteer` 新增可选 `displayText`（缺省 = `text`，主进程来源 cron/race/远程无机器前缀故行为不变）。**引擎下发文本逐字节不变**（AI 上下文零影响），气泡/落库一律取显示文本。
+
+**② 主进程落库与回显口径（`src/main/engine/SessionManager.ts`）** —— `promptInner` 的 `appendUser` 与 `steerInner` 的回显文本（`echoText`）改取 `displayText ?? text`；`prompt()` / `steer()` 的 `userMsgExtras` 透传该字段。
+
+**③ 信封序列化与剥离下沉共享层（`src/shared/selectionChips.ts` / `src/renderer/src/selections.ts`）** —— `serializeSelections` 从渲染层迁入 `@shared/selectionChips`（跨端与主进程**单一真源**：信封字面量一旦分叉，剥离判据就会静默失配），新增其逆运算 `stripSelectionEnvelope`；渲染层 `selections.ts` 收敛为纯 re-export 薄壳。判据**零启发式**：只在正文**开头**逐字节命中信封，且剥到与消息自带的 `selections` 重新序列化后**逐字节相等**的长度为止 —— 命中不了原样返回，宁可多留一段历史文本，绝不误删用户真话；幂等（剥完再跑开头已不是信封）。
+
+**④ 历史脏行加载期收敛（`src/main/engine/SessionManager.ts`）** —— `reconcilePersistedMessages` 新增一格 `stripUserDisplayPrefix`（先剥 `SIDECHAT_GUARD` 再剥信封，顺序固定）：迁移前已落盘的脏行在**加载期**就地剥净并随下次快照落盘。消息库是权威真源、渲染层不做视图层改判（契约 210），故只能在加载期收敛。
+
+**⑤ 渲染层发送侧（`src/renderer/src/store/chatStore.ts`）** —— `sendPromptTo` 随 `sessionPrompt` 下发 `displayText: typedText`；队列派发 `steerQueued` 随 `sessionSteer` 下发 `item.text`；远程 `sessionSend` 的 sidechat 护栏路径同批补 `{ displayText: text }`（否则 `announceUser` 先落的显示文本会被 prompt 落库的护栏版本原位覆盖）。
+
+**⑥ 规范沉淀** —— 根目录 `AGENTS.md` 沉淀第 309 条契约「引擎机器前缀与显示文本双轨契约（强制）」。
+
+### 验证
+
+新增 `src/main/engine/SessionManager.displayText.test.ts`（6 例：prompt 落库取显示文本 + 引擎仍收信封、缺省 displayText 行为不变、steer 回显取显示文本、加载期收敛脏行且幂等、复述信封文字不误删、已净行不被改写）与 `src/shared/selectionChips.test.ts` 信封组（5 例：序列化含出处与快照、剥离只留提问、幂等、零启发式四条反例、三类选区各自成篇）。
+
+**契约 203 可失败性自检通过**：分别把「落库取 text」「加载期剥离」「steer 回显」「剥离函数本体」四处改坏，对应用例逐组转红（2 红 / 2 红 / 1 红 / 2 红），还原后全绿。`npm run typecheck` 全量通过；受影响面（`src/shared/`、`src/main/engine/`、`src/renderer/src/store/`、`src/main/remote/`）**1295 例全绿**。端到端场景核对：引擎文本含信封、收敛后只剩提问、幂等、复述信封文字不误删。
