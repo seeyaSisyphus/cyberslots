@@ -189,6 +189,17 @@ export interface RemoteQueuedItem {
   1. **服务端放行 starting 态直发**（`src/main/remote/rpcHandler.ts`）：`sessionSend` 的 busy 预检规则调整为仅拦截 `running / awaiting`，放行 `starting` 态直接投递；底层 `SessionManager.prompt()` 内置 `ensureRuntime` 会在引擎启动完成后自动投递，与桌面端 Composer 行为同构；
   2. **手机端 starting 态直接发送**（`mobile/src/pages/SessionPage.tsx`）：当会话为 `starting` 且无投递在途时直接调用 `session.send`，不再转桌面排队队列；
   3. **桌面端 starting → idle 状态流转主动派发**（`src/renderer/src/store/chatStore.ts`）：在 `session.status` 事件处理中，若检测到会话由 `starting` 转为 `idle`，立即触发 `dispatchNextQueued(sessionId)`，对齐状态机触发闭环，同时为旧版本排入的滞留消息提供兜底派发能力。
+
+### ⑥ 移动端不支持 steer 引擎能力短路与 'head' 状态权威收敛（2026-10-01 追加，双端行为对齐与状态机收口）
+
+- **背景与根因**：
+  用户反馈在不支持即时引导（steer）的引擎（如 claude / opencode / omp / kimi ACP）上，桌面端点击队列 steer 会如实提示「当前引擎不支持即时引导；已在队首，本轮结束后自动发送」，而手机端点击后却一直显示「引导中…」动画。排查发现两处缺陷：
+  1. **手机端缺乏前置能力短路与 `else` 分支丢失**：`mobile/src/pages/SessionPage.tsx` 的 `steerQueuedItem` 在点击时未前置检查会话能力的 `steer` 位，直接设置 `steeringId` 并置位 `setQueuedSteering(true)`；且历史提交中处理 `session.steerQueued` 返回结果时意外删除了 `else` 分支，当主进程 RPC 返回 `steered: false` 时无任何处理，导致本地项永久停在「引导中…」；
+  2. **桌面端 `head` 结局快照推送缺席**：对于已委托桌面的 `synced` 队列项，当条目已在队首时桌面 `steerQueued` 返回 `'head'`，此时队列数组无变动不会触发 `useChatStore` 订阅推送，导致手机端此前乐观打上的 `steering` 标记无法被收敛清除。
+- **落地收口三件套**：
+  1. **前置能力短路与插队提示同构**（`mobile/src/pages/SessionPage.tsx`）：在 `runtime.capabilities.steer === false` 且会话忙碌时，不置位 `steering` 标记，直接执行队首插队逻辑（`moveQueued`，`synced` 项调用 `session.moveQueued` 同步桌面），并按是否已在队首分流 Toast 提示，完全对齐桌面文案；
+  2. **恢复本机项 `steered: false` 分流处理**（`mobile/src/pages/SessionPage.tsx`）：当引擎拒绝注入时，即刻清除 `steering` 标记，并插队队首展示提示；
+  3. **桌面端 `head` 状态显式快照同步**（`src/renderer/src/store/chatStore.ts`）：在 `steerQueued` 返回 `'head'` 时主动触发 `scheduleQueueSync(get)`，确保手机端乐观标记在权威快照中收敛清除。
 ---
 
 ## 4. 关键改动文件清单
