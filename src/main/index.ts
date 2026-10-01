@@ -27,7 +27,8 @@ import { BrowserService } from './browser/BrowserService';
 import { ComputerService } from './computer/ComputerService';
 import { VisionService } from './vision/VisionService';
 import { SkillService } from './extension/skillService';
-import { refreshModelPricing } from './usage/pricing';
+import { refreshModelPricing, setHolidayCalendar } from './usage/pricing';
+import { holidayCalendar, loadHolidayCalendar, refreshHolidayCalendar } from './usage/holidayCalendar';
 import { DirectUsageRecorder } from './usage/directUsage';
 import { ensureToastShortcut } from './notify/ToastRegistrar';
 import { initNotificationCenter, notificationCenter } from './notify/NotificationCenter';
@@ -729,6 +730,9 @@ function startApp(): void {
     });
     registerRemoteIpc(remote, settings);
     cron.start();
+    // 非工作日日历（法定节假日 + 调休补班）— 计费口径的输入，必须在任何
+    // 费用估算之前注入：先同步读缓存（零网络），网络刷新在下面 20s 批次里。
+    setHolidayCalendar(loadHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json')));
     registerIpc(
       sessions, directUsage, settings, cron, opencodeHost, dshCatalog, terminal, race,
       browser, computer, vision, skillService, pet, webBrowser,
@@ -779,6 +783,11 @@ function startApp(): void {
       // 开放费率源补充/覆盖内置 USD 条目（国内 CNY 原价条目不受覆盖）；
       // 7 天节流 + 网络不可达静默降级内置表，失败不阻塞。
       void refreshModelPricing(join(app.getPath('userData'), 'model-pricing.json'));
+      // 非工作日日历刷新（同批、同思路）：拉国务院通知的开放镜像补当年与次年；
+      // 7 天节流 + 取不到就沿用缓存/周末规则降级，绝不阻塞也不影响任何估算。
+      void refreshHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json')).then(() => {
+        setHolidayCalendar(holidayCalendar());
+      });
     }, 20_000).unref();
     log.info('app.startup', 'app ready', { isDev, singleInstance: !isDev });
 

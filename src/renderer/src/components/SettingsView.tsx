@@ -6,12 +6,12 @@
  * 不提供任何配置文件修改功能。
  */
 
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, ArrowLeft, ArrowUp, ArrowUpDown, Bell, Box, CalendarDays, ChevronRight, CircleAlert, CircleCheck, Coins, Database, Eye, EyeOff, FileLock2, FileText, FolderInput, GitBranch, Globe, GripVertical, Info, Keyboard, Monitor, Pencil, Plug, Plus, RefreshCw, RotateCcw, Search, Settings2, ShieldCheck, Smartphone, Sparkles, Trash2, Upload, Wand2, X } from 'lucide-react';
 import { Mic } from 'lucide-react';
 import { Tip } from './Tip';
 
-import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
+import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, HolidayCalendarStatus, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
@@ -1541,6 +1541,8 @@ interface PricingEditDraft {
   windowsTimezone: OffpeakTimezone;
   /** 错峰时段窗口草稿（按 windowsTimezone 显示的小时字符串对）。 */
   windows: Array<{ start: string; end: string }>;
+  /** 非工作日全天谷价（法定工作日口径：周末 + 法定节假日；调休补班日按工作日）。 */
+  workdaysOnly: boolean;
 }
 /** 错峰预填默认（DeepSeek 官方窗口 UTC；仅编辑草稿初始值，用户可改）。 */
 const OFFPEAK_WINDOWS_PRESET = [
@@ -1619,6 +1621,7 @@ function draftFromEntry(e: PricingSourceEntry): PricingEditDraft {
           return { start: String(d.start), end: String(d.end) };
         })
       : OFFPEAK_WINDOWS_PRESET.map((w) => ({ ...w })),
+    workdaysOnly: !!e.offpeak?.workdaysOnly,
   };
 }
 
@@ -1639,6 +1642,36 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
   useEscClose(addOpen, closeAddModal);
   const userPricing = settings.userPricing ?? [];
   const excluded = settings.pricingExcluded ?? [];
+  /** 非工作日日历状态（法定节假日 + 调休补班）——「非工作日全天谷价」的判定依据。
+   *  数据源是第三方开放镜像，取不到时降级为只认周末；这里把降级态透出到界面。
+   *
+   *  三态必须分开，不能把「查询失败」压成「未加载」：失败时主进程实际已按
+   *  「只认周末」计费，若沿用 null 走「未加载」分支，编辑行会向用户断言
+   *  「按法定工作日口径判定」而状态条整体消失 —— 既误导又抽掉重试入口。
+   *    undefined = 加载中 / null = 查询失败（按降级态渲染，保留刷新按钮）。 */
+  const [calendar, setCalendar] = useState<HolidayCalendarStatus | null | undefined>(undefined);
+  const [calendarRefreshing, setCalendarRefreshing] = useState(false);
+  const reloadCalendar = useCallback((): void => {
+    void window.cyberslots
+      .holidayCalendarStatus()
+      .then(setCalendar)
+      .catch(() => setCalendar(null));
+  }, []);
+  useEffect(() => {
+    reloadCalendar();
+  }, [reloadCalendar]);
+  const refreshCalendar = (): void => {
+    setCalendarRefreshing(true);
+    void window.cyberslots
+      .holidayCalendarRefresh()
+      .then(setCalendar)
+      .catch(() => reloadCalendar())
+      .finally(() => setCalendarRefreshing(false));
+  };
+  /** 降级态：日历没拿到（查询失败，或当年确无数据）—— 计费实际只认周末。
+   *  加载中（undefined）**不算**降级，避免首帧闪一下黄标。
+   *  查询失败（null）保守按降级提示：无法确知主进程状态时，宁可多提示，不可谎报已生效。 */
+  const calendarDegraded = calendar === null || (calendar !== undefined && calendar.currentYearReady === false);
 
   // 打开页/覆盖变更后重拉生效表（来源徽章与生效值随覆盖即时刷新）。
   useEffect(() => {
@@ -1696,6 +1729,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
       offpeak: false, opInput: '', opOutput: '', opCacheRead: '',
       windowsTimezone: 'utc',
       windows: OFFPEAK_WINDOWS_PRESET.map((w) => ({ ...w })),
+      workdaysOnly: false,
     });
     setAddOpen(true);
   };
@@ -1794,7 +1828,12 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
         return;
       }
       entry.offpeak = { input: oi, output: oo, cacheRead: oc, windows: ws };
-      if (draft.windowsTimezone === 'beijing') entry.offpeak.timezone = 'beijing';
+      // 时区**显式落两档**，不能只在 beijing 时落：timezone 是「哪一天算非工作日」
+      // 的判定输入（计费语义），省略会让「切到 UTC 保存」把口径变更藏进缺省值，
+      // 用户以为只是显示切换。显式落值也让指纹稳定可比。
+      entry.offpeak.timezone = draft.windowsTimezone;
+      // 非工作日全天谷价：只有勾选才落字段（缺省 = 旧行为，兼容存量条目）。
+      if (draft.workdaysOnly) entry.offpeak.workdaysOnly = true;
     }
     commit({
       userPricing: [...userPricing.filter((e) => e.model !== model), entry],
@@ -1914,6 +1953,55 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
         <p className="mt-1 text-[11px] leading-5 text-ink-faint">
           {t('pricingUnitNote')} · {t('usageCostHint')}
         </p>
+        {/* 非工作日日历状态：不引入全局开关（是否启用是每行费率自己的事），
+            这里只交代「判定依据从哪来 + 当前是否降级」与手动刷新入口。
+            查询失败（calendar === null）时**照常渲染**并显示降级态 —— 抽掉状态条
+            会让用户既看不到降级、也失去刷新入口。 */}
+        {calendar !== undefined && (
+          <div className="mt-2 flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="text-ink-faint">{t('pricingCalendarLabel')}</span>
+            {calendar !== null && calendar.currentYearReady ? (
+              <span className="text-ink-soft">{t('pricingCalendarReady', { y: new Date().getFullYear() })}</span>
+            ) : (
+              <span className="flex items-center gap-1 text-warn">
+                <CircleAlert size={12} />
+                {calendar === null
+                  ? t('pricingCalendarUnavailable')
+                  : t('pricingCalendarDegraded', { y: new Date().getFullYear() })}
+              </span>
+            )}
+            {calendar !== null && calendar.years.length > 0 && (
+              <span className="text-ink-faint">
+                {t('pricingCalendarYears', {
+                  // 年份项只出「年 · 节假日/补班」数字，不用任何 CJK 标点 ——
+                  // 括号由 i18n 模板承载，否则英文界面会混进全角括号（契约 206）。
+                  list: calendar.years.map((y) => `${y.year} · ${y.offDays}/${y.workDays}`).join('  '),
+                })}
+              </span>
+            )}
+            {/* 历史年份缺口：费用对历史回合逐条重算，缺年份的法定节假日会被按高峰
+                计价（偏高）。这不影响新回合，但会让旧对话的费用显示虚高 —— 明说。 */}
+            {calendar !== null && calendar.missingYears.length > 0 && (
+              <span className="flex items-center gap-1 text-warn">
+                <CircleAlert size={12} />
+                {t('pricingCalendarMissingYears', { list: calendar.missingYears.join(' / ') })}
+              </span>
+            )}
+            <button
+              onClick={refreshCalendar}
+              disabled={calendarRefreshing}
+              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink disabled:opacity-50"
+            >
+              {calendarRefreshing ? <BrandSpinner size={11} /> : <RefreshCw size={11} />}
+              {t('pricingCalendarRefresh')}
+            </button>
+            <Tip content={t('pricingCalendarTip')} side="bottom">
+              <span className="cursor-help text-ink-faint">
+                <Info size={12} />
+              </span>
+            </Tip>
+          </div>
+        )}
       </Section>
       {/* 表格：单一滚动容器 + header sticky 吸顶 — 滚动只发生在表格区域内，
           不撑开设置页；header 与行同容器同宽，列不随滚动条占位错位。 */}
@@ -1938,7 +2026,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
           sorted.map((e) =>
             editing === e.model && draft ? (
               <div key={e.model} className="border-b border-line px-4 py-2.5 last:border-b-0">
-                <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew={false} onSave={saveDraft} onCancel={cancelEdit} inputCls={inputCls} />
+                <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew={false} onSave={saveDraft} onCancel={cancelEdit} inputCls={inputCls} calendarDegraded={calendarDegraded} />
               </div>
             ) : (
               <div key={e.model} className={`${grid} group border-b border-line px-4 py-2 last:border-b-0 hover:bg-bg-hover/50`}>
@@ -1964,11 +2052,14 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
                 <span className="text-right text-ui tabular-nums text-ink-soft">{fmtPricingRate(e.cacheRead, pricingCurrencyOf(e))}</span>
                 <span className="flex items-center justify-center">
                   {e.offpeak && (
-                    <Tip content={`${t('pricingOffpeakHint')}: ${fmtPricingRate(e.offpeak.input, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.output, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.cacheRead, pricingCurrencyOf(e))}\n${t('pricingWindows')} (${tzLabel(offpeakTimezoneOf(e))}): ${fmtPricingWindows(e.offpeak.windows, offpeakTimezoneOf(e))}`} side="bottom">
-                    <span
-                      className="rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft"
-                    >
+                    <Tip content={`${t('pricingOffpeakHint')}: ${fmtPricingRate(e.offpeak.input, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.output, pricingCurrencyOf(e))} / ${fmtPricingRate(e.offpeak.cacheRead, pricingCurrencyOf(e))}\n${t('pricingWindows')} (${tzLabel(offpeakTimezoneOf(e))}): ${fmtPricingWindows(e.offpeak.windows, offpeakTimezoneOf(e))}${e.offpeak.workdaysOnly ? `\n${t('pricingWorkdaysOnly')}` : ''}`} side="bottom">
+                    <span className="flex items-center gap-0.5 whitespace-nowrap rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft">
                       {t('pricingColOffpeak')}
+                      {/* 日历条件用图标标记而非文字后缀：该列固定 4.5rem=72px，
+                          「错峰 · 非工作日」在中文下折 2 行、英文 Off-peak ·
+                          non-workdays 折 4 行，会把整行撑高（实测）。图标语言无关、
+                          恒占位，详情由悬浮提示承载。 */}
+                      {e.offpeak.workdaysOnly && <CalendarDays size={10} className="shrink-0 text-accent" />}
                     </span>
                     </Tip>
                   )}
@@ -2095,6 +2186,10 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
                   {t('pricingColOffpeak')} {fmtPricingRate(conflict.entry.official!.offpeak!.input, conflict.entry.official!.currency)} /{' '}
                   {fmtPricingRate(conflict.entry.official!.offpeak!.output, conflict.entry.official!.currency)} ·{' '}
                   {t('pricingWindows')} ({tzLabel(offpeakTimezoneOf(conflict.entry.official!))}) {fmtPricingWindows(conflict.entry.official!.offpeak!.windows, offpeakTimezoneOf(conflict.entry.official!))}
+                  {/* 日历条件是本次冲突最常见的成因（官方条目新带 workdaysOnly），
+                      这里不写出来，用户会看到官方档与自己「逐字相同」而误判为
+                      只是时段写法不同，随手同步却不明白引入了什么。 */}
+                  {conflict.entry.official!.offpeak!.workdaysOnly && <div>{t('pricingWorkdaysOnly')}</div>}
                 </div>
               )}
             </div>
@@ -2127,7 +2222,7 @@ function PricingPane({ settings, commit }: PaneProps): JSX.Element {
           >
             <h3 className="mb-4 text-base font-medium text-ink">{t('pricingAdd')}</h3>
             {draft && (
-              <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew onSave={saveDraft} onCancel={closeAddModal} inputCls={inputCls} />
+              <PricingEditRow draft={draft} setDraft={setDraft} err={err} isNew onSave={saveDraft} onCancel={closeAddModal} inputCls={inputCls} calendarDegraded={calendarDegraded} />
             )}
           </div>
         </div>,
@@ -2146,6 +2241,7 @@ function PricingEditRow({
   onSave,
   onCancel,
   inputCls,
+  calendarDegraded,
 }: {
   draft: PricingEditDraft;
   setDraft: (d: PricingEditDraft) => void;
@@ -2154,6 +2250,10 @@ function PricingEditRow({
   onSave: () => void;
   onCancel: () => void;
   inputCls: string;
+  /** 日历降级态（查询失败或当年无数据）：勾选「非工作日全天谷价」时就地提示
+   *  「当前只按周末判定」。传布尔而非整个状态 —— 判定口径只有一处（PricingPane），
+   *  避免「可点性判定与展示判定各写一遍」的分叉。 */
+  calendarDegraded: boolean;
 }): JSX.Element {
   const t = useT();
   const patch = (p: Partial<PricingEditDraft>): void => setDraft({ ...draft, ...p });
@@ -2326,7 +2426,9 @@ function PricingEditRow({
               <option value="utc">{t('pricingTimezoneUtc')}</option>
               <option value="beijing">{t('pricingTimezoneBeijing')}</option>
             </Select>
-            <span className="rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft">{t('pricingWindowsFill')}</span>
+            <span className="rounded bg-bg-active px-1.5 py-0.5 text-[10px] text-ink-soft">
+              {draft.workdaysOnly ? t('pricingWindowsFillWorkday') : t('pricingWindowsFill')}
+            </span>
             <button
               onClick={() => patch({ windows: [...draft.windows, { start: '0', end: '1' }] })}
               className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-ink-soft transition hover:bg-bg-hover hover:text-ink"
@@ -2380,7 +2482,33 @@ function PricingEditRow({
               </div>
             ))}
           </div>
-          <p className="mt-2 text-[11px] leading-5 text-ink-faint">{t('pricingWindowsHint')}</p>
+          <p className="mt-2 text-[11px] leading-5 text-ink-faint">
+            {draft.workdaysOnly ? t('pricingWindowsHintWorkday') : t('pricingWindowsHint')}
+          </p>
+          {/* 非工作日全天谷价：DeepSeek 官方口径的日历条件（周末 + 法定节假日；
+              调休补班日按工作日）。勾选后上方时段语义收窄为「工作日内的谷价时段」。 */}
+          <label className="mt-2 flex items-center gap-1.5 border-t border-line pt-2 text-[11px] text-ink-soft">
+            <input
+              type="checkbox"
+              checked={draft.workdaysOnly}
+              onChange={(e) => patch({ workdaysOnly: e.target.checked })}
+              className="accent-accent"
+            />
+            {t('pricingWorkdaysOnly')}
+          </label>
+          {draft.workdaysOnly && (
+            <p className="mt-1.5 text-[11px] leading-5 text-ink-faint">
+              {calendarDegraded
+                ? t('pricingWorkdaysOnlyDegraded', { y: new Date().getFullYear() })
+                : t('pricingWorkdaysOnlyHint')}
+            </p>
+          )}
+          {/* 上下文分档优先于错峰档（types.ts 已声明该优先级）：两者同开时
+              勾选项在命中分档的请求上**完全不生效**，不提示会让用户以为它坏了。
+              这是「按上下文长度分档」与「按时间分档」两套维度撞车的必然结果。 */}
+          {draft.workdaysOnly && draft.contextTiers.length > 0 && (
+            <p className="mt-1.5 text-[11px] leading-5 text-warn">{t('pricingWorkdaysOnlyTierConflict')}</p>
+          )}
         </div>
       )}
       <div className="flex items-center justify-end gap-2">

@@ -26,6 +26,7 @@ import type {
   EngineSwitchOptions,
   EngineSwitchPlan,
   GoalControlAction,
+  HolidayCalendarStatus,
   OpencodeCatalog,
   OmpCatalog,
   OmpQuota,
@@ -177,6 +178,9 @@ export const IPC = {
   turnUsageCosts: 'usage:turn-costs',
   providerQuota: 'usage:provider-quota',
   pricingTable: 'pricing:table',
+  /** 非工作日日历（法定节假日 + 调休补班）状态查询与手动刷新。 */
+  holidayCalendarStatus: 'pricing:holiday-status',
+  holidayCalendarRefresh: 'pricing:holiday-refresh',
   engineConfigsGet: 'engine-configs:get',
   opencodeCatalogGet: 'opencode:catalog-get',
   ompCatalogGet: 'omp:catalog-get',
@@ -1388,6 +1392,11 @@ export interface CyberSlotsApi {
   providerQuota(force?: boolean): Promise<ProviderQuotaInfo[]>;
   /** 当前生效费率表（含来源标记 user/online/builtin）— 设置页费率管理用。 */
   pricingTable(): Promise<PricingSourceEntry[]>;
+  /** 非工作日日历状态（法定节假日/调休补班的收录年份与降级态）— 设置页费率面板。
+   *  取不到数据时 currentYearReady=false，此时「非工作日全天谷价」按只认周末降级。 */
+  holidayCalendarStatus(): Promise<HolidayCalendarStatus>;
+  /** 手动刷新非工作日日历（跳过节流）；返回刷新后的状态。 */
+  holidayCalendarRefresh(): Promise<HolidayCalendarStatus>;
   /** CLI 配置只读快照（~/.kimi-code、~/.codex 及各引擎 CLI 探测）。
    *  force = 跳过主进程短 TTL 缓存；选择器展开等非显式场景不传。 */
   engineConfigsGet(force?: boolean): Promise<EngineConfigsSnapshot>;

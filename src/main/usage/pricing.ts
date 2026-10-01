@@ -22,7 +22,8 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { writeFile as writeFileAsync } from 'node:fs/promises';
 
-import type { PricingCurrency, PricingEntry, PricingSourceEntry, PricingTier } from '@shared/types';
+import type { HolidayCalendar, OffpeakTimezone, PricingCurrency, PricingEntry, PricingSourceEntry, PricingTier } from '@shared/types';
+import { inOffpeakAt } from '@shared/offpeakWindow';
 import { log } from '../log/logger';
 
 // ------------------------------------------------------------- 费率结构
@@ -32,15 +33,24 @@ export type { PricingEntry, PricingTier } from '@shared/types';
 /** DeepSeek 错峰窗口：官方 2026-08-16 起高峰为 UTC 01:00–04:00 与
  *  06:00–10:00（= 北京时间 09:00–12:00、14:00–18:00），错峰 = 其余时段半价。
  *  两段与设置页预填 OFFPEAK_WINDOWS_PRESET 同形；10→1 跨午夜环绕，
- *  并集等价于旧三段写法（UTC 10–24 / 0–1 / 4–6）。 */
+ *  并集等价于旧三段写法（UTC 10–24 / 0–1 / 4–6）。
+ *
+ *  **注意官方口径还带日历条件**：高峰仅限「周一至周五（不含中国法定节假日）」，
+ *  周末与法定节假日全天为谷价 —— 故内置条目带 `workdaysOnly`，判定由
+ *  @shared/offpeakWindow 的 inOffpeakAt 统一承担（含调休补班日按工作日计）。 */
 const DEEPSEEK_OFFPEAK_WINDOWS = [
   { start: 10, end: 1 },
   { start: 4, end: 6 },
 ];
 
-/** UTC 小时是否命中任一错峰窗口；start > end = 跨午夜环绕（如 22→6）。 */
-export function inOffpeakWindow(hourUtc: number, windows: readonly { start: number; end: number }[]): boolean {
-  return windows.some((w) => (w.start <= w.end ? hourUtc >= w.start && hourUtc < w.end : hourUtc >= w.start || hourUtc < w.end));
+/** 注入的法定节假日日历（holidayCalendar 提供；缺省 = 只认周末的降级态）。 */
+let holidayCalendarRef: HolidayCalendar = { days: {} };
+
+/** settings/启动期注入日历；变更后清合并表缓存（合并表本身不含日历，
+ *  清缓存只为让 effectivePricingTable 的指纹与展示口径同步刷新）。 */
+export function setHolidayCalendar(calendar: HolidayCalendar): void {
+  holidayCalendarRef = calendar;
+  mergedTable = null;
 }
 
 // ------------------------------------------------------------- 内置费率表
@@ -53,39 +63,40 @@ const cny = (usd: number): number => Number((usd * CNY_SNAPSHOT_RATE).toFixed(2)
 
 /** 内置费率（人工按官方定价页核对；国内模型为人民币原价，分段条目带 offpeak 多窗口）。 */
 const BUILTIN_PRICING: PricingEntry[] = [
-  // DeepSeek V4（官网人民币标价：高峰 = 北京时间 09–12 / 14–18，
-  // 其余为空闲；空闲价 = 高峰半价。input = 缓存未命中价，cacheRead = 命中价）
+  // DeepSeek V4（官网人民币标价：高峰 = 北京时间周一至周五（不含法定节假日）
+  // 09–12 / 14–18，其余为空闲；空闲价 = 高峰半价。input = 缓存未命中价，
+  // cacheRead = 命中价；workdaysOnly = 周末与法定节假日全天谷价，调休补班日按工作日）
   {
     model: 'deepseek-v4-pro',
     currency: 'cny',
     input: 9.0, output: 27.0, cacheRead: 0.30,
-    offpeak: { input: 4.5, output: 13.5, cacheRead: 0.15, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+    offpeak: { input: 4.5, output: 13.5, cacheRead: 0.15, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing', workdaysOnly: true },
   },
   {
     model: 'deepseek-v4-flash',
     currency: 'cny',
     input: 3.0, output: 9.0, cacheRead: 0.10,
-    offpeak: { input: 1.5, output: 4.5, cacheRead: 0.05, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+    offpeak: { input: 1.5, output: 4.5, cacheRead: 0.05, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing', workdaysOnly: true },
   },
   // DeepSeek V4.1 Flash（官网 2026-09-10 12:00 生效：上行 2 / 下行 8 / 缓存命中 0.04；空闲半价）
   {
     model: 'deepseek-v4.1-flash',
     currency: 'cny',
     input: 2.0, output: 8.0, cacheRead: 0.04,
-    offpeak: { input: 1.0, output: 4.0, cacheRead: 0.02, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+    offpeak: { input: 1.0, output: 4.0, cacheRead: 0.02, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing', workdaysOnly: true },
   },
   {
     model: 'deepseek-flash',
     currency: 'cny',
     input: 2.0, output: 8.0, cacheRead: 0.04,
-    offpeak: { input: 1.0, output: 4.0, cacheRead: 0.02, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+    offpeak: { input: 1.0, output: 4.0, cacheRead: 0.02, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing', workdaysOnly: true },
   },
   // 裸 `deepseek-v4`（catalog 别名）按 Pro 档
   {
     model: 'deepseek-v4',
     currency: 'cny',
     input: 9.0, output: 27.0, cacheRead: 0.30,
-    offpeak: { input: 4.5, output: 13.5, cacheRead: 0.15, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing' },
+    offpeak: { input: 4.5, output: 13.5, cacheRead: 0.15, windows: DEEPSEEK_OFFPEAK_WINDOWS, timezone: 'beijing', workdaysOnly: true },
   },
   // V3.2 时代（官网人民币标价，不分段）
   { model: 'deepseek-chat', currency: 'cny', input: cny(0.28), output: cny(0.42), cacheRead: cny(0.028) },
@@ -211,11 +222,13 @@ function selectContextTier(entry: PricingEntry, contextUsed?: number): PricingTi
 }
 
 /** 单行费用（按条目原币）。input 含 cached 子集（usageStats 归一口径）。
- *  优先级：contextTiers（contextUsed 命中时）→ 错峰/基准时段档。 */
+ *  优先级：contextTiers（contextUsed 命中时）→ 错峰/基准时段档。
+ *  错峰判定走 @shared/offpeakWindow 的 inOffpeakAt（含「非工作日全天谷价」的
+ *  日历条件，按注入的法定节假日表判定；未注入 = 只认周末）。 */
 export function estimateRowCost(entry: PricingEntry, ts: number, input: number, output: number, cached: number, contextUsed?: number): number {
   const tier =
     selectContextTier(entry, contextUsed) ??
-    (entry.offpeak && inOffpeakWindow(new Date(ts).getUTCHours(), entry.offpeak.windows) ? entry.offpeak : entry);
+    (entry.offpeak && inOffpeakAt(entry.offpeak, ts, holidayCalendarRef) ? entry.offpeak : entry);
   const fresh = Math.max(0, input - cached);
   return (fresh * tier.input + cached * tier.cacheRead + output * tier.output) / 1_000_000;
 }
@@ -226,15 +239,26 @@ export function estimateRowCostUsd(entry: PricingEntry, ts: number, input: numbe
   return entryCurrency(entry) === 'cny' ? native / (cnyRate > 0 ? cnyRate : 7.2) : native;
 }
 
-/** 费率条目值指纹（币种 + 基准三值 + 上下文分档 + 错峰三值与窗口；
- *  round 6 位抗浮点噪声）。用于「用户值 vs 官方值」一致性与「忽略后官方值再变」判定。 */
+/** 费率条目值指纹（币种 + 基准三值 + 上下文分档 + 错峰三值与窗口/日历条件；
+ *  round 6 位抗浮点噪声）。用于「用户值 vs 官方值」一致性与「忽略后官方值再变」判定。
+ *
+ *  **timezone 必须参与**：它是「哪一天算非工作日」的判定输入（见 @shared/offpeakWindow
+ *  的 localDayKey），即计费语义输入而非纯展示项。漏掉它会让「仅时区不同」的两条费率
+ *  被判成同一费率 —— 冲突提示失明，用户改时区可静默改变计费口径。 */
 export function pricingFingerprint(e: {
   currency?: PricingCurrency;
   input: number;
   output: number;
   cacheRead: number;
   contextTiers?: Array<{ max?: number; input: number; output: number; cacheRead: number }>;
-  offpeak?: { input: number; output: number; cacheRead: number; windows: { start: number; end: number }[] };
+  offpeak?: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    windows: { start: number; end: number }[];
+    timezone?: OffpeakTimezone;
+    workdaysOnly?: boolean;
+  };
 }): string {
   const r = (v: number): number => Math.round(v * 1e6) / 1e6;
   return JSON.stringify([
@@ -246,7 +270,15 @@ export function pricingFingerprint(e: {
           .map((t) => [t.max ?? null, r(t.input), r(t.output), r(t.cacheRead)])
       : null,
     e.offpeak
-      ? [r(e.offpeak.input), r(e.offpeak.output), r(e.offpeak.cacheRead), e.offpeak.windows.map((w) => [w.start, w.end])]
+      ? [
+          r(e.offpeak.input), r(e.offpeak.output), r(e.offpeak.cacheRead),
+          e.offpeak.windows.map((w) => [w.start, w.end]),
+          // 日历条件参与指纹：仅「工作日高峰」与「全天高峰」是两种不同费率，
+          // 不纳入会让「官方改成 workdaysOnly、用户沿用旧值」判成一致而漏提示。
+          !!e.offpeak.workdaysOnly,
+          // 时区参与指纹：缺省归一为 'utc'（与 sanitizeUserPricing 的存储口径一致）。
+          e.offpeak.timezone === 'beijing' ? 'beijing' : 'utc',
+        ]
       : null,
   ]);
 }

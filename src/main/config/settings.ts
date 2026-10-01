@@ -791,7 +791,8 @@ function sanitizePricingExcluded(raw: unknown): string[] {
 
 /** 用户费率覆盖消毒：单档三值须为 ≥0 有限数，model 归一（trim + 小写）、
  *  currency 只接受 usd/cny（缺省 = usd，不落字段以兼容旧数据）、
- *  offpeak 可选同校验且须带至少一条合法窗口（UTC 0–24、start≠end，允许环绕）；
+ *  offpeak 可选同校验且须带至少一条合法窗口（UTC 0–24、start≠end，允许环绕）、
+ *  workdaysOnly（非工作日全天谷价）布尔透传；
  *  ignoredSyncFp（忽略同步指纹）字符串透传；剔非法条目、同名去重（保留最后一条）。 */
 function sanitizeUserPricing(raw: unknown): PricingEntry[] {
   if (!Array.isArray(raw)) return [];
@@ -847,6 +848,8 @@ function sanitizeUserPricing(raw: unknown): PricingEntry[] {
       entry.offpeak = { ...op, windows: ws };
       const tz = (e.offpeak as Record<string, unknown> | undefined)?.timezone;
       if (tz === 'utc' || tz === 'beijing') entry.offpeak.timezone = tz;
+      // 非工作日全天谷价：只有显式 true 才落字段（缺省 = 旧行为，兼容存量条目）。
+      if ((e.offpeak as Record<string, unknown> | undefined)?.workdaysOnly === true) entry.offpeak.workdaysOnly = true;
     }
     if (typeof e.ignoredSyncFp === 'string' && e.ignoredSyncFp) entry.ignoredSyncFp = e.ignoredSyncFp;
     byKey.set(model, entry); // 同名后者覆盖前者

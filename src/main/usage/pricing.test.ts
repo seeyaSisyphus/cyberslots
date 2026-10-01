@@ -1,10 +1,12 @@
 /**
  * pricing 单测：费率匹配（精确/段前缀）、费用计算口径（input 含 cached）、
- * DeepSeek 高峰/错峰分段判定与分档计费、models.dev 数据归一。
+ * DeepSeek 高峰/错峰分段判定与分档计费（含非工作日日历条件）、
+ * models.dev 数据归一。
  */
 
 import { describe, expect, it } from 'vitest';
 
+import { inOffpeakAt, inWindow } from '@shared/offpeakWindow';
 import {
   BUILTIN_TABLE_FOR_TEST,
   effectivePricingTable,
@@ -12,17 +14,32 @@ import {
   estimateRowCost,
   estimateRowCostUsd,
   findPricing,
-  inOffpeakWindow,
   pricingFingerprint,
   pricingTable,
+  setHolidayCalendar,
   setPricingExcluded,
   setUserPricing,
 } from './pricing';
 
-/** 北京时间 2026-08-17 10:00（= UTC 02:00，高峰 = 错峰窗口外）。 */
+/** 北京时间 2026-08-17 10:00（= UTC 02:00，周一工作日高峰）。 */
 const PEAK_TS = Date.UTC(2026, 7, 17, 2, 0, 0);
-/** 北京时间 2026-08-17 22:00（= UTC 14:00，错峰窗口内）。 */
+/** 北京时间 2026-08-17 22:00（= UTC 14:00，周一错峰窗口内）。 */
 const OFFPEAK_TS = Date.UTC(2026, 7, 17, 14, 0, 0);
+/** 北京时间 2026-08-22 10:00（= UTC 02:00，周六 —— 工作日高峰时段内但属周末）。 */
+const SAT_PEAK_TS = Date.UTC(2026, 7, 22, 2, 0, 0);
+/** 北京时间 2026-10-01 10:00（= UTC 02:00，周四，国庆法定节假日）。 */
+const HOLIDAY_PEAK_TS = Date.UTC(2026, 9, 1, 2, 0, 0);
+/** 北京时间 2026-10-10 10:00（= UTC 02:00，周六，国庆调休补班日）。 */
+const MAKEUP_SAT_TS = Date.UTC(2026, 9, 10, 2, 0, 0);
+
+/** 2026 年国务院通知的例外日（只列本测试用到的：节假日 + 调休补班）。 */
+const CAL_2026 = {
+  days: {
+    '2026-10-01': true,
+    '2026-10-02': true,
+    '2026-10-10': false,
+  },
+};
 
 describe('findPricing', () => {
   it('精确命中', () => {
@@ -86,24 +103,69 @@ describe('findPricing', () => {
   });
 });
 
-describe('inOffpeakWindow', () => {
-  it('DeepSeek 内置窗口：UTC 10→1 环绕 + 04–06 为错峰', () => {
-    const pro = findPricing('deepseek-v4-pro', BUILTIN_TABLE_FOR_TEST)!;
-    const ws = pro.offpeak!.windows;
-    expect(inOffpeakWindow(0, ws)).toBe(true);
-    expect(inOffpeakWindow(4.5, ws)).toBe(true);
-    expect(inOffpeakWindow(23.99, ws)).toBe(true);
-    // 高峰：UTC 01–04 / 06–10
-    expect(inOffpeakWindow(1, ws)).toBe(false);
-    expect(inOffpeakWindow(3.99, ws)).toBe(false);
-    expect(inOffpeakWindow(6, ws)).toBe(false);
-    expect(inOffpeakWindow(9.99, ws)).toBe(false);
+describe('inOffpeakAt（错峰判定：窗口 + 非工作日日历）', () => {
+  const pro = findPricing('deepseek-v4-pro', BUILTIN_TABLE_FOR_TEST)!;
+
+  it('内置 DeepSeek 条目带 workdaysOnly（官方口径：高峰仅限法定工作日）', () => {
+    for (const m of ['deepseek-v4-pro', 'deepseek-v4-flash', 'deepseek-v4.1-flash', 'deepseek-flash', 'deepseek-v4']) {
+      expect(findPricing(m, BUILTIN_TABLE_FOR_TEST)?.offpeak?.workdaysOnly, m).toBe(true);
+    }
   });
-  it('跨午夜环绕窗口（22→6）', () => {
-    const ws = [{ start: 22, end: 6 }];
-    expect(inOffpeakWindow(23, ws)).toBe(true);
-    expect(inOffpeakWindow(3, ws)).toBe(true);
-    expect(inOffpeakWindow(12, ws)).toBe(false);
+
+  it('工作日：仅窗口内为谷价（UTC 10→1 环绕 + 04–06）', () => {
+    const op = pro.offpeak!;
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 0), CAL_2026)).toBe(true); // 北京 08:00
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 4.5), CAL_2026)).toBe(true); // 北京 12:30
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 23.99), CAL_2026)).toBe(true); // 北京次日 08:00
+    // 高峰：北京 09–12 / 14–18 = UTC 01–04 / 06–10
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 1), CAL_2026)).toBe(false);
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 3.99), CAL_2026)).toBe(false);
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 6), CAL_2026)).toBe(false);
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 17, 9.99), CAL_2026)).toBe(false);
+  });
+
+  it('周末：高峰时段内也是谷价（日历条件生效，修「周末被按高峰算」）', () => {
+    const op = pro.offpeak!;
+    // 周六 10:00 北京时间 —— 旧实现（只看小时窗）会判 false 即高峰，高估一倍
+    expect(inOffpeakAt(op, SAT_PEAK_TS, CAL_2026)).toBe(true);
+    // 周日同样
+    expect(inOffpeakAt(op, Date.UTC(2026, 7, 23, 2), CAL_2026)).toBe(true);
+  });
+
+  it('法定节假日：工作日也全天谷价（2026-10-01 周四）', () => {
+    expect(inOffpeakAt(pro.offpeak!, HOLIDAY_PEAK_TS, CAL_2026)).toBe(true);
+  });
+
+  it('调休补班日：周六仍按工作日计高峰（法定工作日口径）', () => {
+    // 2026-10-10 周六补班，北京 10:00 属高峰时段 → 高峰
+    expect(inOffpeakAt(pro.offpeak!, MAKEUP_SAT_TS, CAL_2026)).toBe(false);
+  });
+
+  it('日历缺失（降级）：只认周末，绝不把法定节假日当工作日高峰', () => {
+    // 无日历：周末仍谷价（比按高峰算准），节假日则退化为按星期判 → 10-01 周四判高峰
+    expect(inOffpeakAt(pro.offpeak!, SAT_PEAK_TS)).toBe(true);
+    expect(inOffpeakAt(pro.offpeak!, HOLIDAY_PEAK_TS)).toBe(false);
+  });
+
+  it('workdaysOnly 关闭（存量条目）：周末不受日历影响，旧行为不变', () => {
+    const legacy = { windows: [{ start: 10, end: 1 }, { start: 4, end: 6 }] };
+    expect(inOffpeakAt(legacy, SAT_PEAK_TS, CAL_2026)).toBe(false); // 周六 10:00 仍是高峰
+    expect(inOffpeakAt(legacy, OFFPEAK_TS, CAL_2026)).toBe(true);
+  });
+
+  it('星期按 timezone 的本地日切分，不用 getUTCDay（跨午夜窗口陷阱）', () => {
+    // 北京 22–6 = UTC 14–22：周一 05:00 北京 = 周日 21:00 UTC，
+    // 用 UTC 判星期会误判成周末。这里断言它仍按周一（工作日）判。
+    const overnight = { windows: [{ start: 14, end: 22 }], timezone: 'beijing' as const, workdaysOnly: true };
+    expect(inOffpeakAt(overnight, Date.UTC(2026, 7, 16, 21), CAL_2026)).toBe(true); // 周一 05:00 北京，窗口内
+    expect(inOffpeakAt(overnight, Date.UTC(2026, 7, 17, 3), CAL_2026)).toBe(false); // 周一 11:00 北京，窗口外
+  });
+
+  it('跨午夜环绕窗口（22→6，UTC 口径）', () => {
+    const ws = { windows: [{ start: 22, end: 6 }] };
+    expect(inOffpeakAt(ws, Date.UTC(2026, 7, 17, 23), CAL_2026)).toBe(true);
+    expect(inOffpeakAt(ws, Date.UTC(2026, 7, 17, 3), CAL_2026)).toBe(true);
+    expect(inOffpeakAt(ws, Date.UTC(2026, 7, 17, 12), CAL_2026)).toBe(false);
   });
 });
 
@@ -156,6 +218,33 @@ describe('estimateRowCost', () => {
     expect(peak).toBeCloseTo(120, 6);
     expect(offpeak).toBeCloseTo(120, 6);
   });
+
+  describe('非工作日全天谷价（日历注入）', () => {
+    it('周末高峰时段按谷价计费（注入日历前后对照）', () => {
+      // 无日历（降级）：周末仍由星期判定为谷价 —— 1M fresh + 1M output = 4.5 + 13.5
+      setHolidayCalendar({ days: {} });
+      expect(estimateRowCost(pro, SAT_PEAK_TS, 1_000_000, 1_000_000, 0)).toBeCloseTo(18, 6);
+      // 注入日历后同价（周末本就是非工作日）
+      setHolidayCalendar(CAL_2026);
+      expect(estimateRowCost(pro, SAT_PEAK_TS, 1_000_000, 1_000_000, 0)).toBeCloseTo(18, 6);
+    });
+
+    it('法定节假日按谷价、调休补班日按高峰', () => {
+      setHolidayCalendar(CAL_2026);
+      // 国庆 10-01（周四）10:00 北京：谷价 4.5 + 13.5
+      expect(estimateRowCost(pro, HOLIDAY_PEAK_TS, 1_000_000, 1_000_000, 0)).toBeCloseTo(18, 6);
+      // 10-10（周六补班）10:00 北京：高峰 9 + 27
+      expect(estimateRowCost(pro, MAKEUP_SAT_TS, 1_000_000, 1_000_000, 0)).toBeCloseTo(36, 6);
+      setHolidayCalendar({ days: {} });
+    });
+
+    it('降级态（无日历）：法定节假日退回高峰 —— 这是「只认周末」的已知代价', () => {
+      setHolidayCalendar({ days: {} });
+      expect(estimateRowCost(pro, HOLIDAY_PEAK_TS, 1_000_000, 1_000_000, 0)).toBeCloseTo(36, 6);
+      setHolidayCalendar(CAL_2026);
+      setHolidayCalendar({ days: {} });
+    });
+  });
 });
 
 describe('pricingTable 合成', () => {
@@ -186,8 +275,8 @@ describe('pricingTable 合成', () => {
     const pro = findPricing('deepseek-v4-pro', BUILTIN_TABLE_FOR_TEST)!;
     expect(pro.offpeak?.timezone).toBe('beijing');
     // 存储窗口仍为 UTC：北京时间 09–12 高峰在 UTC 01–04 窗口外。
-    expect(inOffpeakWindow(1, pro.offpeak!.windows)).toBe(false);
-    expect(inOffpeakWindow(12, pro.offpeak!.windows)).toBe(true);
+    expect(inWindow(1, pro.offpeak!.windows)).toBe(false);
+    expect(inWindow(12, pro.offpeak!.windows)).toBe(true);
   });
 
   it('内置表可用（在线表为空时直通）', () => {
@@ -286,9 +375,72 @@ describe('effectivePricingTable 冲突检测', () => {
     setUserPricing([]);
   });
 
+  it('workdaysOnly（非工作日全天谷价）参与指纹', () => {
+    const builtin = BUILTIN_TABLE_FOR_TEST.find((e) => e.model === 'deepseek-v4-pro')!;
+    const op = builtin.offpeak!;
+    // 内置条目自带 workdaysOnly=true；这里显式构造「不带该字段」的旧值形态。
+    const { workdaysOnly: _omit, ...opLegacy } = op;
+    // 三值/窗口/时区全同，仅差 workdaysOnly —— 必须是两种不同费率，
+    // 否则「官方改成非工作日谷价、用户沿用旧值」会被判成一致而漏提示。
+    const withWorkdays = pricingFingerprint({ ...builtin, offpeak: { ...op, workdaysOnly: true } });
+    const without = pricingFingerprint({ ...builtin, offpeak: { ...op, workdaysOnly: false } });
+    const absent = pricingFingerprint({ ...builtin, offpeak: opLegacy });
+    expect(withWorkdays).not.toBe(without);
+    // 缺省与显式 false 等价（存量条目不落字段）
+    expect(without).toBe(absent);
+    // 用户沿用「只按窗口」的旧值 vs 官方带日历 → 冲突必须成立
+    setUserPricing([
+      {
+        model: 'deepseek-v4-pro',
+        currency: 'cny',
+        input: builtin.input, output: builtin.output, cacheRead: builtin.cacheRead,
+        offpeak: { input: op.input, output: op.output, cacheRead: op.cacheRead, windows: op.windows.map((w) => ({ ...w })), timezone: 'beijing' },
+      },
+    ]);
+    const row = effectivePricingTable().find((e) => e.model === 'deepseek-v4-pro')!;
+    expect(row.userFp).not.toBe(row.official!.fp);
+    expect(hasConflict(row)).toBe(true);
+    setUserPricing([]);
+  });
+
   /** 渲染层 hasConflict 同式判定：source=user && official && userFp≠fp && ignoredSyncFp≠fp。 */
   const hasConflict = (e: { source: string; official?: { fp: string }; userFp?: string; ignoredSyncFp?: string }): boolean =>
     e.source === 'user' && !!e.official && e.userFp !== e.official.fp && e.ignoredSyncFp !== e.official.fp;
+
+  it('timezone 参与指纹（时区是「哪一天算非工作日」的判定输入，非纯展示项）', () => {
+    const base = { input: 4.5, output: 13.5, cacheRead: 0.15, windows: [{ start: 0, end: 8 }], workdaysOnly: true };
+    const bj = pricingFingerprint({ currency: 'cny', input: 9, output: 27, cacheRead: 0.3, offpeak: { ...base, timezone: 'beijing' } });
+    const utc = pricingFingerprint({ currency: 'cny', input: 9, output: 27, cacheRead: 0.3, offpeak: { ...base, timezone: 'utc' } });
+    const absent = pricingFingerprint({ currency: 'cny', input: 9, output: 27, cacheRead: 0.3, offpeak: { ...base } });
+    // 两条费率仅时区不同 → 必须是不同指纹，否则冲突提示失明、改时区可静默改口径
+    expect(bj).not.toBe(utc);
+    // 缺省归一为 utc（与 sanitizeUserPricing 存储口径一致）
+    expect(utc).toBe(absent);
+  });
+
+  it('仅时区不同（用户 utc vs 官方 beijing）→ 冲突必须成立', () => {
+    const builtin = BUILTIN_TABLE_FOR_TEST.find((e) => e.model === 'deepseek-v4-pro')!;
+    const op = builtin.offpeak!;
+    // 用户把时区切成 utc 保存（窗口数值原样）：语义确实变了（日界不同），
+    // 必须出黄标提示「官方费率与你的设置不一致」，而不是静默通过。
+    setUserPricing([
+      {
+        model: 'deepseek-v4-pro',
+        currency: 'cny',
+        input: builtin.input, output: builtin.output, cacheRead: builtin.cacheRead,
+        offpeak: {
+          input: op.input, output: op.output, cacheRead: op.cacheRead,
+          windows: op.windows.map((w) => ({ ...w })),
+          timezone: 'utc',
+          workdaysOnly: true,
+        },
+      },
+    ]);
+    const row = effectivePricingTable().find((e) => e.model === 'deepseek-v4-pro')!;
+    expect(row.userFp).not.toBe(row.official!.fp);
+    expect(hasConflict(row)).toBe(true);
+    setUserPricing([]);
+  });
 
   it('忽略当前官方值（ignoredSyncFp=official.fp）后不再判冲突', () => {
     const builtin = BUILTIN_TABLE_FOR_TEST.find((e) => e.model === 'kimi-k3')!;

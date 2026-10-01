@@ -51,7 +51,8 @@ import { listSlashItems } from './slash/slashService';
 import { trustService } from './trust/trustService';
 import { worktreeService } from './worktree/WorktreeService';
 import { getProviderQuotas } from './usage/providerQuota';
-import { effectivePricingTable, setPricingExcluded, setUserPricing } from './usage/pricing';
+import { effectivePricingTable, setHolidayCalendar, setPricingExcluded, setUserPricing } from './usage/pricing';
+import { holidayCalendar, holidayCalendarStatus, refreshHolidayCalendar } from './usage/holidayCalendar';
 import { queryOmpQuota } from './usage/ompQuota';
 import { generateTitle } from './titleGen';
 import { explainScript } from './scriptExplain';
@@ -462,6 +463,15 @@ export function registerIpc(
   handle(IPC.providerQuota, (_e, force?: boolean) => getProviderQuotas(!!force, { dshEnabled: !!settings.get().dshEnabled }));
   // 当前生效费率表（含来源标记）— 设置页费率管理展示。
   handle(IPC.pricingTable, () => effectivePricingTable());
+  // 非工作日日历（法定节假日 + 调休补班）— 「非工作日全天谷价」的判定依据。
+  // 数据源是第三方开放镜像（非官方 API），拿不到时降级为只认周末；状态查询
+  // 必须把降级态透出，刷新入口让用户可手动重试（新年份通知未发布时如此）。
+  handle(IPC.holidayCalendarStatus, () => holidayCalendarStatus());
+  handle(IPC.holidayCalendarRefresh, async () => {
+    await refreshHolidayCalendar(join(app.getPath('userData'), 'holiday-cn.json'), true);
+    setHolidayCalendar(holidayCalendar());
+    return holidayCalendarStatus();
+  });
   // CLI 配置只读快照 — key 从不跨进 renderer（只有 hasKey 标记）。
   // 短 TTL 结果缓存：选择器每次展开都会调这里；版本/auth 探测走异步 spawn，
   // 不会再因 spawnSync 卡住主进程。非显式场景复用缓存；设置页显式「刷新」传 force。

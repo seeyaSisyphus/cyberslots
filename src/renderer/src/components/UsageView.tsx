@@ -576,6 +576,9 @@ function ModelBreakdown({ rows, lang }: { rows: ModelUsageRow[]; lang: 'zh' | 'e
                 return `${hourLabel(d.start)}–${hourLabel(d.end)}`;
               })
               .join('  ')}
+            {/* 「非工作日全天谷价」是时段之外的第二维条件：时段只约束工作日，
+                不写出来会让用户以为周末也走这几个窗口。 */}
+            {p.offpeak.workdaysOnly && <div className="mt-0.5">{t('pricingWorkdaysOnly')}</div>}
           </div>
         )}
       </div>
