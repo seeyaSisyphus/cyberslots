@@ -207,4 +207,30 @@ describe('Lightbox 画廊切换', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('渲染右上角 1:1 正圆同心关闭按钮，点击触发 onClose', () => {
+    const onClose = vi.fn();
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={onClose} />,
+    );
+    const closeBtn = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate('close')}"]`);
+    expect(closeBtn).not.toBeNull();
+    expect(closeBtn!.className).toContain('rounded-full');
+    expect(closeBtn!.className).toContain('h-8');
+    expect(closeBtn!.className).toContain('w-8');
+    expect(closeBtn!.className).toContain('top-2');
+    expect(closeBtn!.className).toContain('right-2');
+
+    act(() => closeBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true })));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('渲染顶部悬浮 HUD 胶囊与操作提示', () => {
+    const host = renderLightbox(
+      <Lightbox srcs={['data:image/png;base64,AAA']} index={0} onIndexChange={() => {}} onClose={() => {}} />,
+    );
+    expect(host.textContent).toContain('100%');
+    expect(host.textContent).toContain(translate('reset'));
+    expect(host.textContent).toContain(translate('lightboxHint'));
+  });
 });
