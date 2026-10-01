@@ -34,4 +34,21 @@
   - **本机队列项 `steered: false` 降级修复（`mobile/src/pages/SessionPage.tsx`）**：恢复历史误删的 `else` 分支，当主进程 RPC 回复 `steered === false` 时，即刻清除本地 `steering` 标记并分流插队队首提示，彻底消除本机项永久悬挂「引导中…」动画缺陷。
   - **桌面端 `head` 结局快照同步收敛（`src/renderer/src/store/chatStore.ts`）**：在 `steerQueued` 返回 `'head'`（项已在队首、队列无位移）时，显式调用 `scheduleQueueSync(get)` 广播队列快照，确保手机端此前乐观打上的 `steering` 标记在对账回包中被权威清除。
 
+
+- **用户手动中止与等待队列扣留及跨端同构（2026-10-01 追加，功能设计遗漏收口，契约 284）**：
+  - **背景与痛点**：用户在任务执行期间往队列添加了后续指令，但在任务执行中途发现方向偏航或需要打断调整思路时，点击手动中止按钮（桌面停止/手机停止）。期望是「打断当前任务，保留排队消息供用户审查、修改或删除，输入调整意见」；但此前手机端中止后，排队消息却被立即取出并发送了出去，导致错误的任务继续往下跑。
+  - **根因分析（功能设计遗漏收口）**：
+    1. **跨端取消判定分裂**：桌面端点击停止会在渲染层内存打上 `stopRequested` 标记，`turn.ended` 判定 `userStopped` 并扣留队列；但手机端中止走远程 RPC `session.cancel` 直达主进程 `SessionManager.cancel()`，**不经过桌面渲染层的 `stopRequested` 内存表**，只能单靠事件中的 `event.stopReason ∈ {cancelled, interrupted}` 兜底。
+    2. **引擎收尾协议漂移**：Claude Code 等引擎在挂起等待（后台 Agent 仍在运行或注入回合播报）期间被 interrupt 打断时，其主线程已到达的 result 或超时收账会回报 `stopReason: 'end_turn'` 或 `'background'`，未能落进 `cancelled/interrupted` 黑名单，导致主进程与渲染层误将其判为「正常完成」而放行队列。
+    3. **其余派发路径无闩锁保护**：渲染层除 `turn.ended` 外存在多个队列派发入口（如 `session.dispatching` 结束、状态切 idle 等）；`stopRequested` 在 `turn.ended` 被单次消费（delete）后失忆，后续由状态收尾触发的派发路径缺乏持久拦截。
+    4. **后台任务超时收账出队遗漏**：普通回合收尾若因后台工作挂起（`backgroundPending: true`），队列被合理扣留等待接续回合；但当接续回合超时未到达（适配器宣告 `change: 'timeout'` 归零收账时），此前渲染层未补踢出队探测，导致正常完成的回合排队消息永久滞留。
+  - **实现方案**：
+    1. **主进程权威盖章（`src/main/engine/SessionManager.ts`）**：在 `cancel()` 下发中断给 adapter 时，主进程统一挂载 `userStopPending` 会话级账本；在该会话当前回合 `turn.ended` 到达时权威盖章 `userStopped: true`（消费式清除），抹平成各引擎异构 stopReason；该回合同时抑制「任务完成」系统通知与自动重试链起跑，新回合起跑（`turn.started`）或会话销毁时自愈清理。
+    2. **渲染层持久闩锁与早退门禁（`src/renderer/src/store/chatStore.ts`）**：在 `dispatchNextQueued` 入口引入持久闩锁 `userStopLatch`：无论桌面本地 `cancelSession` 还是主进程带 `userStopped: true` 的回合收尾均置位闩锁；所有非用户主动发送的自动出队路径（含 dispatching 结束等）一律被闩锁硬拦截；闩锁仅在用户再次主动发新消息（`sendPromptTo`）或新回合起跑（`turn.started`）时方可解除。
+    3. **后台超时收账兜底出队（`src/renderer/src/store/chatStore.ts`）**：在 `background.status` 收到 `change === 'timeout'` 且 `alive === 0 && pending === 0` 时，若会话已回到空闲态，主动调用 `dispatchNextQueued(..., { noRetry: true })` 补踢一次一次性出队探测，彻底根除接续回合不自起场景下的队列死锁。
+  - **测试验证**：
+    - `src/main/engine/SessionManager.userStopped.test.ts`：5 项用例验证主进程在各种收尾形态（end_turn / background / error）下的权威盖章、空窗中止清理与自动重试阻断。
+    - `src/renderer/src/store/chatStore.userStopQueue.test.ts`：5 项用例验证 userStopLatch 对多路径出队的持久拦截与新回合解除。
+    - `src/renderer/src/store/chatStore.bgTimeoutKick.test.ts`：4 项用例验证后台超时收账自动补踢出队与 alive 状态互斥保护。
+
 > [← 返回总览](../index.md)
