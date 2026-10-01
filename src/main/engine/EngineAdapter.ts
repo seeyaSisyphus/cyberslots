@@ -44,8 +44,9 @@ export interface EngineAdapter {
   setBuiltinAgentTakeovers?(keys: string[] | undefined): void;
 
   /** Answer a pending permission / ask-user request. note = ask_user 的自定义
-   *  文本回答（仅支持自由文本答案的通道消费，如 kimi KAP kind:'other'）。
-   *  optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */
+   *  文本回答。哪些引擎消费 note = 能力面 `askUserFreeText`（单一真源
+   *  `@shared/engineCapabilities`；桌面 PermissionSheet 据此决定出不出自定义
+   *  回答输入行）。optionId 数组 = 多选提问的选项集（多选提问卡确认时传入）。 */
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void;
   /**
    * Fork the live engine session into an independent copy (sidechat).

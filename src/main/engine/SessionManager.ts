@@ -4056,11 +4056,30 @@ export class SessionManager {
     if (capabilityOf(s.meta.engine, 'compact')?.state === 'unsupported') {
       throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
     }
-    await this.ensureRuntime(s);
-    if (!s.adapter?.compact) throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
-    log.info('session', 'context compaction requested', { sessionId, engine: s.meta.engine });
-    await s.adapter.compact();
+    // **在途互斥（主进程权威）**：压缩是长动作（180s 量级），且**未必是回合** ——
+    // dsh 走 `commands/execute` 的阻塞式 `/compact`，全程不置 session.status，
+    // 故 UI 侧的 `busy` 挡不住连点。渲染层的在途闩只在组件挂载期有效（切会话
+    // 重挂载即丢），故必须在此兜底。与远端路径 `rpcHandler.sessionCompact` 的
+    // `compactingSessions` 守卫**同口径**（2026-10-01：桌面 IPC 路径此前漏配，
+    // 用户连点第二次命中引擎 "this process has an active compaction" 拒绝）。
+    // 抛错文案**原样上抛**（chatStore.compactSession 剥壳后落对话流），
+    // 与「引擎不支持」同一条显性通道，不静默吞。
+    if (this.compactingSessions.has(sessionId)) {
+      throw new Error(L('压缩已在进行中，请等它完成', 'A compaction is already in progress — wait for it to finish'));
+    }
+    this.compactingSessions.add(sessionId);
+    try {
+      await this.ensureRuntime(s);
+      if (!s.adapter?.compact) throw new Error(L(`引擎 ${s.meta.engine} 不支持上下文压缩`, `Engine ${s.meta.engine} does not support context compaction`));
+      log.info('session', 'context compaction requested', { sessionId, engine: s.meta.engine });
+      await s.adapter.compact();
+    } finally {
+      this.compactingSessions.delete(sessionId);
+    }
   }
+
+  /** 压缩在途的会话集（主进程权威，跨渲染层重挂载存活）。 */
+  private readonly compactingSessions = new Set<string>();
 
   /** 本会话 AI 编辑过的文件清单（含 +/- 与变更类型）。
    *  主对话会同时归并已挂接的赛马 Builder 会话变更（见 linkChanges）。 */

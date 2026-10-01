@@ -42,7 +42,7 @@ import {
 } from 'lucide-react';
 
 import type { FsNode, SlashItem } from '@shared/ipc';
-import type { ChatSelection, CodexCatalogModel, EngineId, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole } from '@shared/types';
+import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, McpToolSupport, OmpModelEntry, OpencodeModelEntry, PermissionMode, SubagentRole } from '@shared/types';
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
@@ -1387,8 +1387,11 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       {ctxFullOpen && (
         <CtxFullDialog
           onCompact={() => {
-            setCtxFullOpen(false);
-            void useChatStore.getState().compactSession();
+            // **不关弹窗**：压缩是长动作（180s 量级），弹窗要留着承载「压缩中…」
+            // 与禁用态 —— 关掉等于又回到「没有任何反馈」的原始症状。
+            // 在途闩在 CtxFullDialog 内部（与 ContextRing 同款，见其注释）；
+            // 返回 Promise 让弹窗在结算时复位闩（chatStore.compactSession 内部吞错）。
+            return useChatStore.getState().compactSession();
           }}
           onSendAnyway={() => {
             setCtxFullOpen(false);
@@ -3147,7 +3150,8 @@ function EffortSlider({ index, count, onSelect }: { index: number; count: number
 
 // ---------------------------------------------------------- context ring
 
-function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
+/** 上下文占用环 + 用量浮层（含「开始压缩」入口）。导出供测试直接驱动（同 AddMenu）。 */
+export function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
   const t = useT();
   const usage = useChatStore((s) => s.ui[sessionId]?.usage);
   const compactSession = useChatStore((s) => s.compactSession);
@@ -3159,6 +3163,20 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
     const st = s.sessions.find((m) => m.id === sessionId)?.status;
     return st === 'running' || st === 'awaiting';
   });
+  // 压缩在途本地闩：`busy` 要等引擎回合事件才翻转，但**并非所有引擎的压缩都是回合** ——
+  // dsh 走 `commands/execute` 的阻塞式 `/compact`，全程不置 session.status，
+  // 故 `busy` 在整段压缩期间恒为 false、按钮恒可点（**本次事故就是 dsh**）。
+  // 其余引擎的压缩确实会开回合：claude / omp 的 `compact()` → `prompt('/compact')`
+  // 置 `promptActive` + 发 `session.status running`（ClaudeAdapter.ts:897,907 /
+  // OmpAdapter.ts:795,817），codex / kimi 亦有 running 帧 —— 对它们 `busy` 分支本就
+  // 挡得住，本闩是给 dsh 这类不起回合通道的兜底（顺带统一四处的即时反馈）。
+  // 无闩时用户以为「没反应」而连点 → 第二次命中引擎的「已有压缩在途 / 非空闲」
+  // 拒绝（dsh 原文 "Compaction is unavailable because this process has an active
+  // compaction, or the agent is not idle."），正是本闩要消除的噪声。
+  // 与 `ContextOverflowRail` / `CtxFullDialog` / 移动端 `ContextOverflowPill` 同口径；
+  // 主进程 `SessionManager.compact` 另有权威守卫（跨渲染层重挂载存活）。
+  // 2026-10-01 用户实测「点了没反应还能继续点」。
+  const [compacting, setCompacting] = useState(false);
   const [open, setOpen] = useState(false);
   useEscClose(open, () => setOpen(false));
   // 触发钮锚点：本组件同样在底栏 AnimatedBarItem 内，面板就地 absolute/fixed 都会被
@@ -3250,12 +3268,18 @@ function ContextRing({ sessionId }: { sessionId: string }): JSX.Element | null {
               ) : (
                 <button
                   onClick={() => {
-                    setOpen(false);
-                    void compactSession();
+                    // 在途闩双保险（disabled 已挡，此处再拦一次防键盘/程序化触发）。
+                    if (compacting) return;
+                    setCompacting(true);
+                    // **不关面板**：压缩期间面板必须留着承载「压缩中…」态 ——
+                    // 关掉会让用户又看不到任何反馈（2026-10-01 实测的原始症状）。
+                    void compactSession().finally(() => setCompacting(false));
                   }}
-                  className="w-full rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90"
+                  disabled={compacting}
+                  className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-accent py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
                 >
-                  {t('compactStart')}
+                  {compacting && <BrandSpinner size={12} color="#fff" />}
+                  {compacting ? t('ctxOverflowCompacting') : t('compactStart')}
                 </button>
               )}
             </div>
@@ -3274,7 +3298,8 @@ function CtxFullDialog({
   busy,
   compactCapable = true,
 }: {
-  onCompact: () => void;
+  /** 触发压缩；返回的 Promise 结算即复位在途闩（内部已吞错，不会 reject）。 */
+  onCompact: () => Promise<void>;
   onSendAnyway: () => void;
   onClose: () => void;
   busy?: boolean;
@@ -3283,6 +3308,12 @@ function CtxFullDialog({
 }): JSX.Element {
   const t = useT();
   useEscClose(true, onClose);
+  // 压缩在途闩（与 `ContextRing` / `ContextOverflowRail` / 手机 `ContextOverflowPill`
+  // 同口径）：`busy` 只挡「回合在跑」，挡不住 dsh 这类**不起回合**的压缩
+  //（`commands/execute` 阻塞式 `/compact`）—— 无闩时用户以为没反应而连点，
+  // 第二次命中引擎 "this process has an active compaction" 拒绝。
+  // 主进程 `SessionManager.compact` 另有权威守卫（跨重挂载存活），此处是即时反馈。
+  const [compacting, setCompacting] = useState(false);
   return (
     <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
       <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
@@ -3304,8 +3335,19 @@ function CtxFullDialog({
             {t('ctxSendAnyway')}
           </button>
           {!busy && compactCapable && (
-            <button onClick={onCompact} className="rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90">
-              {t('ctxCompactNow')}
+            <button
+              onClick={() => {
+                if (compacting) return; // 在途闩双保险（disabled 已挡）
+                setCompacting(true);
+                // onCompact 返回压缩 Promise（内部已吞错，不会 reject）——
+                // 用 finally 复位闩，避免永久卡「压缩中…」。
+                void onCompact().finally(() => setCompacting(false));
+              }}
+              disabled={compacting}
+              className="flex items-center justify-center gap-1.5 rounded-lg bg-accent px-4 py-1.5 text-ui font-medium text-white transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {compacting && <BrandSpinner size={12} color="#fff" />}
+              {compacting ? t('ctxOverflowCompacting') : t('ctxCompactNow')}
             </button>
           )}
         </div>
@@ -3331,6 +3373,18 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
   const isPlan = useChatStore((s) => s.ui[sessionId]?.modes.planMode === true);
   const controlGoal = useChatStore((s) => s.controlGoal);
   const [deleteOpen, setDeleteOpen] = useState(false);
+  // 暂停/继续的在途闩（与移动端 `GoalStatusPill.control` 的 `pendingAction` 同口径）：
+  // `controlGoal` 不做乐观更新（goal 只由引擎 `goal.update` 事件喂），故首次点击到
+  // 事件回推之间按钮仍显示旧态 —— 双击会发两次 `session.goalControl`。dsh 走斜杠命令
+  // 面（`runSlashCommand('/goal pause')`，引擎可拒绝）→ 第二次失败经 store 的
+  // announceSystem 落一条「⚠ Goal 操作失败」噪声（与压缩连点同型）。
+  const [pendingAction, setPendingAction] = useState<GoalControlAction | null>(null);
+  const runControl = (action: GoalControlAction): void => {
+    if (pendingAction) return;
+    setPendingAction(action);
+    // controlGoal 内部已吞错（失败走 announceSystem），不会 reject → finally 必达。
+    void controlGoal(action).finally(() => setPendingAction(null));
+  };
   // 执行中（含投递在途）时删除确认弹窗给「同时停止当前回合」选项。
   const busy = useChatStore((s) => {
     const m = s.sessions.find((x) => x.id === sessionId);
@@ -3453,12 +3507,12 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
           {fmtElapsedClock(displaySeconds * 1000)}
         </span>
         {!terminalGoal && (paused ? (
-          <IconBtn title={t('goalResume')} onClick={() => void controlGoal('resume')}>
-            <Play size={11} />
+          <IconBtn title={t('goalResume')} disabled={pendingAction !== null} onClick={() => runControl('resume')}>
+            {pendingAction === 'resume' ? <BrandSpinner size={11} /> : <Play size={11} />}
           </IconBtn>
         ) : (
-          <IconBtn title={t('goalPause')} onClick={() => void controlGoal('pause')}>
-            <Pause size={11} />
+          <IconBtn title={t('goalPause')} disabled={pendingAction !== null} onClick={() => runControl('pause')}>
+            {pendingAction === 'pause' ? <BrandSpinner size={11} /> : <Pause size={11} />}
           </IconBtn>
         ))}
         {(!busy || goalLiveEdit) && (
@@ -3937,10 +3991,26 @@ function ExpandDialog({
 
 // ------------------------------------------------------------- primitives
 
-function IconBtn({ title, onClick, children }: { title: string; onClick: () => void; children: React.ReactNode }): JSX.Element {
+function IconBtn({
+  title,
+  onClick,
+  children,
+  disabled = false,
+}: {
+  title: string;
+  onClick: () => void;
+  children: React.ReactNode;
+  /** 在途禁用（GoalBar 的暂停/继续在途闩用）。 */
+  disabled?: boolean;
+}): JSX.Element {
   return (
     <Tip content={title}>
-      <button onClick={onClick} className="flex items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink">
+      <button
+        onClick={onClick}
+        disabled={disabled}
+        aria-label={title}
+        className="flex items-center justify-center self-center rounded-full p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-transparent disabled:hover:text-ink-faint"
+      >
         {children}
       </button>
     </Tip>

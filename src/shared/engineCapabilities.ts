@@ -66,7 +66,20 @@ export type CapabilitySeam =
   /** 命令型：客户端旁路（SessionManager / spawn 配置），非 adapter 方法。 */
   | 'client-path'
   /** 事件型：`EngineEvent` 事件族（「缺席」= 不发射该族，无方法体可查）。 */
-  | 'event-family';
+  | 'event-family'
+  /**
+   * 命令型：**必填方法的一个可选参数**是否被真正消费。
+   *
+   * 为什么需要第三类接缝：`answerPermission(requestId, optionId?, note?)` 是
+   * `EngineAdapter` 的**必填**方法（headless 的 agy 也有，是空实现），故「方法存在性」
+   * 对 `note` 这一参数毫无区分力 —— 存在性判据会把 agy 也判成「支持自由文本」。
+   * 与 `askUserForm` 把「必填方法的空实现」显式排除在外是同一条教训（见该面注释）。
+   *
+   * 本接缝**不进** `FACE_ADAPTER_MEMBER`（没有专属成员名可查），门禁改由
+   * `test/engineCapabilityEmitParity.test.ts` 的源码消费点对账承担：声明 native 的
+   * 引擎必须在适配器源码里**真的读**了 `note`，声明 unsupported 的必须没有。
+   */
+  | 'adapter-param';
 
 /** 锚点：一条可执行、改坏必红的测试用例（文件 + 用例标题）。 */
 export interface CapabilityAnchor {
@@ -125,6 +138,7 @@ export type CapabilityFaceId =
   | 'inFlightUsage'
   | 'contextWindowPush'
   | 'askUserForm'
+  | 'askUserFreeText'
   // —— 事件型 ——
   | 'planStream'
   | 'backgroundLedger'
@@ -279,6 +293,28 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     consumers: ['桌面 ChatView 提问卡', '移动端提问卡', '编排层 SessionManager.answerPermission'],
     degradation: '不发射该族（headless 无交互面）：引擎自行决定，客户端不渲染提问卡',
   },
+  askUserFreeText: {
+    // **与 askUserForm 正交的第二问**：前者问「引擎会不会向用户提问」，本面问
+    // 「提问卡上用户不选预设、直接敲自由文本时，这条回答能不能原样喂回引擎」。
+    // 两者独立：dsh 两个都是 native；agy 两个都不支持；kimi 两个都支持。
+    //
+    // 为什么必须单独立面：桌面 `PermissionSheet` 的提问卡底部有一个「自定义回答」
+    // 输入行，它在**引擎不支持**时走的是「取消提问 + 原文排进发送队列」的降级 ——
+    // 这是一条**有损**路径（用户以为答了，实际是取消 + 下一回合另起一问）。此前该
+    // 判定是渲染层一处硬编码引擎白名单（kimi/claude/codex/opencode/omp），dsh 接入
+    // 时漏项 → 用户在 dsh 会话敲自定义回答被降级成「已跳过」，而 dsh 适配器
+    // (`DshAdapter.answerQuestionStep`) 其实**完整消费** `custom` 字段。
+    // 漏项无人拦得住，正是因为这条语义**没有建档**（2026-10-01 实测事故）。
+    seam: 'adapter-param',
+    normalized:
+      'answerPermission(requestId, optionId?, note?) 的 note 参数被消费：note 非空时作为「自由文本答案」随作答回喂引擎（kimi kind:other / codex answers[] / claude answers{} / opencode form value / omp otherKey / dsh custom），且 permission.resolved 带 note 供双端定格为 Other: 原文。**note 独占答案**：note 与 optionId 同时非空时，六家适配器一律以 note 为准、丢弃 optionId（kimi `noteText ? other : …`、claude `noteText ?? …`、opencode `noteText ?? …`、omp `if (noteText) … else if`、codex `noteText ? [noteText] : …`、dsh `selected: noteText ? [] : …`）—— 这是跨引擎既有统一语义（「Other: 原文」即覆盖所选），本面如实登记，不引入分叉',
+    consumers: [
+      '桌面 PermissionSheet.tsx（QuestionCard 的自定义回答输入行：原生通道 vs 取消+入队降级）',
+      '移动端 ApprovalCard.tsx（提问卡自定义回答行：**无引擎门控**，一律把 note 透传给 approval.respond）',
+    ],
+    degradation:
+      '不消费 note：桌面提问卡**仍出**自定义回答输入行，提交走**有损降级** —— 取消当前提问（模型收到 dismiss）+ 原文排进本会话发送队列、回合结束后由 store 自动派发（用户以为答了，实际是取消 + 下一回合另起一问）；移动端不受影响（无门控，照常透传 note，引擎忽略）',
+  },
 
   planStream: {
     seam: 'event-family',
@@ -426,6 +462,7 @@ export const ENGINE_CAPABILITIES = {
       '窗口只从引擎自报帧学；冷启动期占用环可能暂缺（自愈）',
     ),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'kimi.askUserForm：审批请求出 permission.request 卡'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'kimi.askUserFreeText：note 原文以 kind:other 回喂引擎'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'kimi.planStream：无人值守 plan_review 投 plan.document（计划全文）'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'kimi.backgroundLedger：background.task.started 广播计数快照'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'kimi.usageMetering：agent.status.updated 的 contextTokens 归一为 usage.update'),
@@ -495,6 +532,7 @@ export const ENGINE_CAPABILITIES = {
       '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
     ),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'codex.askUserForm：request_user_input 逐问出 permission.request'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'codex.askUserFreeText：note 原文注入 answers 数组'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'codex.planStream：item/completed 的 plan item 投 plan.document'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'codex.backgroundLedger：spawn_agent 按接收线程广播 started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'codex.usageMetering：tokenUsage 重放帧归一为 usage.update'),
@@ -572,11 +610,22 @@ export const ENGINE_CAPABILITIES = {
       '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
     ),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'opencode.askUserForm：form.created 出 permission.request 卡（v2 Form 机制）'),
+    askUserFreeText: N(
+      'test/conformance/capability.anchors.test.ts',
+      'opencode.askUserFreeText：note 原文进 form value 提交',
+      // ⚠ 未决：真机 `Form.Answer` 是 `Record<string, Form.Value>`（key 由服务端 `fields[].key`
+      // 定，`.dev/ocv2-probe/openapi-schemas.json`），而适配器固定用保留键 `value` 提交
+      //（`answerForm` 注释自陈「未拿到字段清单时按保留键 value 提交」）。锚点走 stub，**未验真机**。
+      // 该形态是**选项路径既有的**猜测（非本次引入），列为待真机核验项：若真机 key 非 `value`，
+      // 选项作答与自由文本作答会**同时**失效，届时按真机回帧改成按 `fields[].key` 组装。
+      'unverified: Form.Answer key 由服务端 fields[].key 定，适配器固定用 `value`（stub 锚点未验真机）',
+    ),
     // **v1→v2 降级**：v2 把待办清单写入工具列入 REMOVED_TOOLS、该会话级待办端点
     // 返回 404、也没有对应的待办事件 —— 待办/计划面在 v2 协议里整体消失。
     planStream: U(
-      'opencode v2 移除了待办清单能力（清单写入工具进 REMOVED_TOOLS、会话级待办端点返回 404、无待办事件族），无计划数据源',
-      '不出现计划卡与 PlanWidget；计划内容以普通正文流产出',
+      'opencode v2 移除了待办清单能力（清单写入工具进 REMOVED_TOOLS、无待办事件族），无计划数据源；' +
+        '会话级待办端点已不在 v2 路由表，且 v2 对未注册路径回 SPA HTML + 200（假成功）而非 404',
+      '不出现 PlanWidget 计划条；计划模式产出的方案以普通正文卡呈现（planStreamsAsText 兜底口径）',
     ),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'opencode.backgroundLedger：subagent input.background=true 广播 started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'opencode.usageMetering：resume 水位补推发 usage.update'),
@@ -673,6 +722,7 @@ export const ENGINE_CAPABILITIES = {
       '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
     ),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'omp.askUserForm：elicitation 表单出 permission.request 卡'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'omp.askUserFreeText：note 原文进 otherKey 字段'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'omp.planStream：plan 通道归一为 plan.update'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'omp.backgroundLedger：异步作业回执广播 background.status started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'omp.usageMetering：usage_update 快照归一为 usage.update'),
@@ -771,6 +821,10 @@ export const ENGINE_CAPABILITIES = {
       'agy headless 无交互式权限/提问面（权限由策略/flag 决定，不回传交互请求）；answerPermission 是必填接口的空实现，不发射 permission.request',
       '不渲染提问卡；双端均无提问入口',
     ),
+    askUserFreeText: U(
+      'agy 既不发射 permission.request（无提问卡），answerPermission 也是必填接口的空实现（AntigravityAdapter.ts:342 空体）—— 自由文本回答无通道可走',
+      '提问卡本就不渲染，故无自定义回答输入行可出；用户想补充说明只能在下一条消息里说',
+    ),
     planStream: U(
       'agy 无原生计划通道（计划以普通正文流产出），不发射 plan.update/plan.document',
       '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
@@ -859,6 +913,7 @@ export const ENGINE_CAPABILITIES = {
     inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'claude.inFlightUsage：帧流已见 usage → 在途快照非空'),
     contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'claude.contextWindowPush：setContextWindow 下发后 usage.update 带 size'),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'claude.askUserForm：AskUserQuestion 出 permission.request 提问卡'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'claude.askUserFreeText：note 原文进 answers 映射'),
     planStream: N('test/conformance/capability.anchors.test.ts', 'claude.planStream：ExitPlanMode 计划文本投 plan.document'),
     backgroundLedger: N('test/conformance/capability.anchors.test.ts', 'claude.backgroundLedger：run_in_background 的 Bash 广播 started'),
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'claude.usageMetering：stream_event 的 usage 归一为 usage.update'),
@@ -942,6 +997,7 @@ export const ENGINE_CAPABILITIES = {
     inFlightUsage: N('test/conformance/capability.anchors.test.ts', 'dsh.inFlightUsage：多条 usage chunk 累计（三桶折叠）'),
     contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'dsh.contextWindowPush：setContextWindow 可下发（方法存在）'),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'dsh.askUserForm：approvalRequested 归一为 permission.request'),
+    askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'dsh.askUserFreeText：note 原文以 custom 回喂引擎'),
     planStream: U(
       'dsh 协议无原生计划通道（计划以普通正文流产出），不发射 plan.update/plan.document',
       '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
@@ -1202,6 +1258,30 @@ export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityF
   swarm: 'swarm',
   goalLiveEdit: 'goalLiveEdit',
 };
+
+/**
+ * 该引擎的提问卡是否支持**自由文本回答**（`answerPermission` 的 note 被消费）。
+ *
+ * 为什么需要这个具名谓词：渲染层 `PermissionSheet` 的提问卡底部有一个「自定义
+ * 回答」输入行，它要么走原生通道（note 随作答喂回引擎），要么走**有损**降级
+ *（取消当前提问 + 原文排进发送队列）。这条判定此前是渲染层就地硬编码的一串
+ * `engine === '…'`，dsh 接入时漏项 → 用户在 dsh 会话敲自定义回答被降级成
+ * 「已跳过」而 dsh 其实完整支持（2026-10-01 实测事故）。
+ *
+ * 与 `capabilityOf` / `subagentCapability` 同款：引擎级查表，未知引擎 = 不支持
+ *（保守侧：宁可不出输入行，也不做「假装答了」的有损降级）。
+ *
+ * ⚠ 判据只认 `state === 'native'`：本面的**客户端降级路径恰恰就是那条有损路径**
+ *（取消 + 入队），故 `emulated` 对调用方等价于「不支持」—— 一个被标 emulated 的
+ * 引擎在这里返回 false 是**有意**的，不是漏写。若将来真有引擎想走 emulated，
+ * 必须同时改这里并在 `ui` 里写清双端收敛方式。
+ *
+ * ⚠ 本面是**引擎级**声明（`adapter-param` 接缝，无实例实况可查），故不进
+ * `SessionCapabilities` 快照 —— 后者是「实例实况 ⊆ 声明」的向下修正通道。
+ */
+export function engineSupportsAskUserFreeText(engine: string | undefined): boolean {
+  return capabilityOf(engine, 'askUserFreeText')?.state === 'native';
+}
 
 /**
  * 面 → `EngineAdapter` 上的实现标识（**adapter-method** 接缝才有）。

@@ -883,8 +883,9 @@ export interface AnswerPermissionRequest {
   requestId: string;
   /** undefined → cancelled/dismissed；数组 → 多选提问的选项集 */
   optionId?: string | string[];
-  /** ask_user 的自定义文本回答（Other: …）。仅支持自由文本答案的通道
-   *  （kimi KAP questions，kind:'other'）消费；其余通道忽略。 */
+  /** ask_user 的自定义文本回答（Other: …）。哪些引擎消费该参数 = 能力面
+   *  `askUserFreeText`（单一真源 `@shared/engineCapabilities`，判据
+   *  `engineSupportsAskUserFreeText`）；不消费的通道忽略。 */
   note?: string;
 }
 

@@ -33,6 +33,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { Tip } from './Tip';
 import { BrandSpinner } from './brand';
 import { isRejectKind } from '@shared/approvalOptions';
+import { engineSupportsAskUserFreeText } from '@shared/engineCapabilities';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { IconButton } from './IconButton';
@@ -147,21 +148,21 @@ export default function PermissionSheet({ sessionId }: { sessionId: string }): J
             onDismiss={() => answer(current.requestId)}
             onSnooze={() => useChatStore.getState().snoozeDecision(sessionId, current.requestId)}
             onNote={(text) => {
-              // 原文先以 Other: … 留档到消息记录。KAP questions / claude
-              // AskUserQuestion / codex request_user_input / opencode
-              // question.asked / omp ask 工具（ACP elicitation `q<N>__other`）
-              // 原生支持自由文本答案（答案原文喂回模型）→
-              // 原文直接作答；其余通道无此能力 → 维持降级：取消当前提问
-              //（模型收到 dismiss），原文排入队列，回合结束后由 store 自动派发。
+              // 原文先以 Other: … 留档到消息记录（渲染层乐观留档；主进程落库由
+              // 随后的 answerPermission 承载，见 noteAskUserAnswer 注释）。
+              //
+              // 走原生通道还是降级，**查能力真源**（`askUserFreeText` 面，单一
+              // 真源 = `@shared/engineCapabilities`）：原生 = 原文直接作答喂回
+              // 模型；不支持 = 维持降级 —— 取消当前提问（模型收到 dismiss），原文
+              // 排入本会话队列、回合结束后由 store 自动派发。
+              //
+              // ⚠ 此前这里是一串就地硬编码的 `engine === '…'`，dsh 接入时漏项，
+              // 用户在 dsh 会话敲自定义回答被静默降级成「已跳过」而 dsh 其实完整
+              // 支持（2026-10-01 实测事故）。改为查表后，**再加引擎不会再漏**：
+              // 漏填能力表是 typecheck 红（`Record` 穷举），填了 unsupported 才降级。
               useChatStore.getState().noteAskUserAnswer(sessionId, current.requestId, text);
-              const meta = useChatStore.getState().sessions.find((m) => m.id === sessionId);
-              const native =
-                meta?.engine === 'kimi' ||
-                meta?.engine === 'claude' ||
-                meta?.engine === 'codex' ||
-                meta?.engine === 'opencode' ||
-                meta?.engine === 'omp';
-              if (native) {
+              const engine = useChatStore.getState().sessions.find((m) => m.id === sessionId)?.engine;
+              if (engineSupportsAskUserFreeText(engine)) {
                 void window.cyberslots.sessionAnswerPermission({ sessionId, requestId: current.requestId, note: text });
               } else {
                 answer(current.requestId);

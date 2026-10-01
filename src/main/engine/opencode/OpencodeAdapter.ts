@@ -907,13 +907,18 @@ export class OpencodeAdapter implements EngineAdapter {
   /** v2 Form 应答：`{answer: {<fieldKey>: value}}`；无选项（拒绝）= DELETE 取消整单。 */
   private answerForm(formId: string, optionId?: string | string[], note?: string): void {
     const route = ocV2SessionRoute(this.sessionID, `form/${encodeURIComponent(formId)}`);
-    if (optionId === undefined) {
+    const noteText = note?.trim();
+    // ⚠ 判据必须是「**既无 note 也无选项**」才算取消：只按 `optionId === undefined`
+    // 判会把「用户在提问卡上敲了自定义回答、没选任何预设项」当成取消整单 ——
+    // 用户以为答了、引擎收到取消（2026-10-01 实测；与桌面 PermissionSheet 的
+    // dsh 白名单漏项属同一缺陷类：自由文本这条通道没被单独立面钉住）。
+    if (!noteText && optionId === undefined) {
       void this.api(route, { method: 'DELETE' }).catch(() => undefined);
       return;
     }
     // 表单字段 key 由服务端定；未拿到字段清单时按保留键 `value` 提交
     // （自由文本回答进 note，选项回答进 optionId）。
-    const answer: Record<string, unknown> = { value: note ?? (Array.isArray(optionId) ? optionId : optionId) };
+    const answer: Record<string, unknown> = { value: noteText ?? (Array.isArray(optionId) ? optionId : optionId) };
     void this.api(`${route}/reply`, { method: 'POST', body: JSON.stringify({ answer }) }).catch(() => undefined);
   }
 

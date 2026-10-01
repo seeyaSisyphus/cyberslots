@@ -922,14 +922,25 @@ function dsh(): {
   adapter: DshAdapter;
   as: { onEvent: (e: unknown) => void; sessionID: string; turnId: number };
   events: EngineEvent[];
+  /** `host.respondEvent` 的出参留痕（提问/审批应答的**协议载荷**只在这里可见）。 */
+  responded: Array<{ eventId: string; outcome: Json }>;
 } {
   const events: EngineEvent[] = [];
+  const responded: Array<{ eventId: string; outcome: Json }> = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-    { onCatalogSignal: () => () => {}, conn: () => undefined, subscribeSubagent: () => () => undefined } as never,
+    {
+      onCatalogSignal: () => () => {},
+      conn: () => undefined,
+      subscribeSubagent: () => () => undefined,
+      respondEvent: async (eventId: string, outcome: Json) => {
+        responded.push({ eventId, outcome });
+        return { ok: true };
+      },
+    } as never,
     (e) => events.push(e),
   );
-  return { adapter, as: adapter as unknown as { onEvent: (e: unknown) => void; sessionID: string; turnId: number }, events };
+  return { adapter, as: adapter as unknown as { onEvent: (e: unknown) => void; sessionID: string; turnId: number }, events, responded };
 }
 
 describe('锚点 · dsh', () => {
@@ -1012,6 +1023,150 @@ describe('锚点 · dsh', () => {
     (adapter as unknown as { pendingSteer: unknown }).pendingSteer = { requestId: 'r1', messageId: 'msg-1', turnId: 1 };
     as.onEvent({ kind: 'userMessage', sessionId: 'ses1', messageId: 'm1', rpcId: 'r1' });
     expect(of(events, 'steer.confirmed').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+});
+
+/**
+ * `askUserFreeText` 面锚点：**提问卡上的自由文本回答（note）必须原样回喂引擎**。
+ *
+ * 这一面的存在理由（2026-10-01 实测事故）：桌面 `PermissionSheet` 的提问卡底部有
+ * 一个「自定义回答」输入行，判定走原生通道还是「取消 + 排进发送队列」降级的那段
+ * 逻辑，此前是渲染层一处**硬编码引擎白名单**（kimi/claude/codex/opencode/omp），
+ * dsh 接入时漏项 → 用户在 dsh 会话敲自定义回答被降级成「已跳过」（引擎侧收到
+ * `cancelled by user`，`ask_user_question failed`），而 `DshAdapter` 其实**完整
+ * 消费** `custom` 字段。漏项无人拦得住，正因为这条语义没有建档。
+ *
+ * 与 `askUserForm` 的分工：那一面证「会出提问卡」，本面证「卡上的自由文本进得了引擎」。
+ * 逐引擎断言的是**协议载荷**（POST body / control_response / resolve 值），不是
+ * 「调用了某个方法」—— 后者对必填的 `answerPermission` 毫无区分力。
+ */
+describe('锚点 · askUserFreeText（自由文本回答回喂引擎）', () => {
+  it('kimi.askUserFreeText：note 原文以 kind:other 回喂引擎', async () => {
+    const { adapter, as, events, calls } = kimi();
+    as.api = async (method, path, body) => {
+      calls.push({ method, path, body });
+      if (path.includes('/questions?status=pending')) {
+        return { items: [{ question_id: 'qid-1', questions: [{ id: 'q1', header: '范围', question: '选哪个？', options: [{ id: 'a', label: 'A' }] }] }] };
+      }
+      return {};
+    };
+    await (adapter as unknown as { pullQuestions: () => Promise<void> }).pullQuestions();
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await Promise.resolve();
+    const submit = calls.find((c) => c.path.includes('/questions/qid-1'));
+    expect(submit?.body).toMatchObject({ answers: { q1: { kind: 'other', text: '我的自定义回答' } } });
+    await adapter.dispose();
+  });
+
+  it('codex.askUserFreeText：note 原文注入 answers 数组', async () => {
+    const { adapter, as, events } = codex();
+    const pending = as.onServerRequest('item/tool/requestUserInput', {
+      threadId: 'thread-1',
+      turnId: 't1',
+      itemId: 'q1',
+      questions: [{ id: 'q1', header: '范围', question: '选哪个？', options: [{ label: 'A' }] }],
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await expect(pending).resolves.toEqual({ answers: { q1: { answers: ['我的自定义回答'] } } });
+    await adapter.dispose();
+  });
+
+  it('opencode.askUserFreeText：note 原文进 form value 提交', async () => {
+    const { adapter, as, calls } = opencode();
+    as.onSse(ocSse('form.created', { form: { id: 'frm_1', title: '范围', fields: [{ key: 'k', label: '选哪个？', options: [{ value: 'a', label: 'A' }] }] } }));
+    adapter.answerPermission('frm_1', undefined, '我的自定义回答');
+    const reply = calls.find((c) => c.path.includes('/form/frm_1/reply'));
+    expect(JSON.parse(reply?.body ?? '{}')).toEqual({ answer: { value: '我的自定义回答' } });
+    await adapter.dispose();
+  });
+
+  it('omp.askUserFreeText：note 原文进 otherKey 字段', async () => {
+    const { adapter, as, events } = omp();
+    const client = (adapter as unknown as { buildClient: () => { unstable_createElicitation?: (p: Json) => Promise<unknown> } }).buildClient();
+    const pending = client.unstable_createElicitation?.({
+      mode: 'form',
+      sessionId: 'sess-1',
+      message: '请选择',
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          q0: { type: 'string', title: '选哪个？', oneOf: [{ const: 'A', title: 'A' }] },
+          q0__other: { type: 'string', title: 'Other (type your own)' },
+        },
+      },
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await expect(pending).resolves.toEqual({ action: 'accept', content: { q0__other: '我的自定义回答' } });
+    await adapter.dispose();
+  });
+
+  it('claude.askUserFreeText：note 原文进 answers 映射', async () => {
+    const { adapter, as, events, stdin } = claude();
+    // ⚠ 选项须 ≥2 个：`surfaceQuestionFlow` 对 options<2 的子问题**跳过**
+    //（退回普通权限卡兜底），只给一个选项会走不到提问流、锚点假红。
+    as.handleLine(
+      JSON.stringify({
+        type: 'control_request',
+        request_id: 'r1',
+        request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: '选哪个？', header: '范围', options: [{ label: 'A' }, { label: 'B' }] }] } },
+      }),
+    );
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    const res = JSON.parse(stdin.writes.at(-1)!);
+    expect(res.response.response.updatedInput.answers).toMatchObject({ '选哪个？': '我的自定义回答' });
+    await adapter.dispose();
+  });
+
+  it('dsh.askUserFreeText：note 原文以 custom 回喂引擎', async () => {
+    const { adapter, as, events, responded } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({
+      kind: 'questionRequested',
+      sessionId: 'ses1',
+      eventId: 'e1',
+      questions: [{ id: 'q1', question: '选哪个？', options: [{ label: 'A' }] }],
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, undefined, '我的自定义回答');
+    await Promise.resolve();
+    expect(responded.at(-1)).toMatchObject({
+      eventId: 'e1',
+      outcome: { kind: 'result', value: { answers: [{ id: 'q1', selected: [], custom: '我的自定义回答' }] } },
+    });
+    await adapter.dispose();
+  });
+
+  /**
+   * **note 独占答案**（跨引擎统一语义）：note 与 optionId 同时非空时，六家一律以
+   * note 为准、丢弃 optionId ——「Other: 原文」的语义就是覆盖所选。此处以 dsh 为代表
+   * 钉死（其余五家同形：kimi `noteText ? other : …` / claude `noteText ?? …` /
+   * opencode `noteText ?? …` / omp `if (noteText) … else if` / codex `noteText ? […] : …`）。
+   *
+   * 为什么值得单独一条：该语义此前**无建档无测试**（对抗评审把 opencode 的同一形态
+   * 报成「选项被静默丢弃」的疑似缺陷）。钉死它既锁定契约，也让「改判据」这件事
+   * 必须显式改测试 —— 而非悄悄漂移。
+   */
+  it('dsh.askUserFreeText：note 与 optionId 同时非空时，note 独占答案（选项被覆盖）', async () => {
+    const { adapter, as, events, responded } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({
+      kind: 'questionRequested',
+      sessionId: 'ses1',
+      eventId: 'e2',
+      questions: [{ id: 'q1', question: '选哪个？', options: [{ label: 'A' }, { label: 'B' }] }],
+    });
+    const card = of(events, 'permission.request')[0]!;
+    adapter.answerPermission(card.requestId, 'A', '我的自定义回答');
+    await Promise.resolve();
+    expect(responded.at(-1)).toMatchObject({
+      eventId: 'e2',
+      outcome: { kind: 'result', value: { answers: [{ id: 'q1', selected: [], custom: '我的自定义回答' }] } },
+    });
     await adapter.dispose();
   });
 });

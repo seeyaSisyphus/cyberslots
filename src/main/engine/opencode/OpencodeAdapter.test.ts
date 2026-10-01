@@ -283,9 +283,22 @@ describe('OpencodeAdapter v2 表单面（替代 v1 /question）', () => {
     expect(reply?.path).toBe('/api/session/ses_1/form/frm_1/reply');
     expect(reply?.body).toEqual({ answer: { value: 'a' } });
 
-    a.adapter.answerPermission('frm_1'); // 无 optionId = 拒绝
+    a.adapter.answerPermission('frm_1'); // 无 optionId 无 note = 拒绝
     const del = a.calls.find((c) => c.method === 'DELETE' && c.path.includes('/form/'));
     expect(del?.path).toBe('/api/session/ses_1/form/frm_1');
+    await a.adapter.dispose();
+  });
+
+  it('★ 纯自由文本作答（只给 note、不选任何选项）必须 reply 而非 DELETE —— 取消判据只认「两者皆无」', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    a.as.onSse(sse('form.created', { form: { id: 'frm_note', title: 'T', fields: [{ key: 'k', label: '选哪个？', options: [{ value: 'a', label: 'A' }] }] } }));
+    a.adapter.answerPermission('frm_note', undefined, '我的自定义回答');
+    // 事故形态（2026-10-01）：旧实现按 `optionId === undefined` 判取消 → 这里会
+    // 发出 DELETE，用户在提问卡上敲的自由文本被静默丢弃、引擎收到「用户取消」。
+    expect(a.calls.some((c) => c.method === 'DELETE')).toBe(false);
+    const reply = a.calls.find((c) => c.path.includes('/form/frm_note/reply'));
+    expect(reply?.body).toEqual({ answer: { value: '我的自定义回答' } });
     await a.adapter.dispose();
   });
 
