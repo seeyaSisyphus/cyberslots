@@ -82,12 +82,15 @@ describe('SessionCard 完成徽章颜色契约', () => {
     expectDone(await mountCard(mockMeta({ status })));
   });
 
-  it.each(['idle', 'closed'] as const)('%s 的未读黄点独立于绿色完成徽章', async (status) => {
+  it.each(['idle', 'closed'] as const)('%s 的未读黄点独立于绿色完成徽章且位于右侧淡出容器内', async (status) => {
     const container = await mountCard(mockMeta({ status, unread: true }));
     expectDone(container);
     const unreadDot = container.querySelector('span.rounded-full.bg-accent');
     expect(unreadDot).not.toBeNull();
     expect(badge(container).contains(unreadDot)).toBe(false);
+    const fadeContainer = unreadDot?.closest('div.transition-opacity');
+    expect(fadeContainer).not.toBeNull();
+    expect(fadeContainer?.classList.contains('group-hover:opacity-0')).toBe(true);
   });
 
   it('已读完成卡没有未读黄点', async () => {

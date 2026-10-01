@@ -5,7 +5,12 @@
 
 export const zh = {
   mcTitle: "One-Man Army",
-  mcSearch: "搜索会话…",
+  mcColActive: "活跃工作台",
+  mcColActiveEmpty: "全员待命，暂无在途任务",
+  mcAwaitingCount: "{n} 项待处理",
+  mcInterruptedCount: "{n} 项被打断",
+  mcResumeInterrupted: "继续执行未完成 ({n})",
+  mcStopRunning: "全部停止 ({n})",
   mcColRunning: "执行中",
   mcColInbox: "等待指令",
   mcColInterrupted: "被打断",
@@ -35,6 +40,7 @@ export const zh = {
   mcRaceLane: "赛马",
   mcRaceDecision: "等你决策",
   mcRaceDecisionDesc: "裁判已完成评审，等你选择采纳策略。",
+  mcRaceDecisionAction: "裁决方案 →",
   mcRaceInterrupted: "被打断",
   mcRaceUndelivered: "未交付",
   mcRaceOpen: "进入赛场",
@@ -54,7 +60,12 @@ export const zh = {
 
 export const en: Record<keyof typeof zh, string> = {
   mcTitle: "One-Man Army",
-  mcSearch: "Search sessions…",
+  mcColActive: "Active Tasks",
+  mcColActiveEmpty: "All clear — no active tasks",
+  mcAwaitingCount: "{n} awaiting",
+  mcInterruptedCount: "{n} interrupted",
+  mcResumeInterrupted: "Resume unfinished ({n})",
+  mcStopRunning: "Stop all ({n})",
   mcColRunning: "Running",
   mcColInbox: "Awaiting Orders",
   mcColInterrupted: "Interrupted",
@@ -84,6 +95,7 @@ export const en: Record<keyof typeof zh, string> = {
   mcRaceLane: "Races",
   mcRaceDecision: "Your call",
   mcRaceDecisionDesc: "The judge finished reviewing — pick an adoption strategy.",
+  mcRaceDecisionAction: "Decide →",
   mcRaceInterrupted: "Interrupted",
   mcRaceUndelivered: "Not delivered",
   mcRaceOpen: "Open race",

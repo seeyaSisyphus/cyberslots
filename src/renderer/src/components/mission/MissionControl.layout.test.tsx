@@ -87,9 +87,9 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     const header = container.querySelector('h1')?.closest('div.h-12');
     expect(header).not.toBeNull();
 
-    const grid = container.querySelector('div.grid.grid-cols-3');
-    expect(grid).not.toBeNull();
-    expect(header?.nextElementSibling).toBe(grid);
+    const board = container.querySelector('[data-mc-board]');
+    expect(board).not.toBeNull();
+    expect(header?.nextElementSibling).toBe(board);
   });
 
   it('有活跃赛马时，渲染带有安全下内边距的条带容器', async () => {
@@ -119,9 +119,9 @@ describe('MissionControl 顶栏与全局条带布局', () => {
 
     // 条带容器位于 Header 与看板网格之间
     const header = container.querySelector('h1')?.closest('div.h-12');
-    const grid = container.querySelector('div.grid.grid-cols-3');
+    const board = container.querySelector('[data-mc-board]');
     expect(header?.nextElementSibling).toBe(strips);
-    expect(strips?.nextElementSibling).toBe(grid);
+    expect(strips?.nextElementSibling).toBe(board);
   });
 
   it('赛马条目每行均拥有 w-full 与定宽 w-[88px] 右侧槽位，确保不同状态下进度条与阶段名垂直绝对对齐', async () => {
@@ -185,5 +185,115 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     expect(buttons[0]!.textContent).toContain('进入赛场');
     // 第二行右侧为「被打断」
     expect(buttons[1]!.textContent).toContain('被打断');
+  });
+
+  it('双区看板：左区为活跃工作台（自适应双列网格），右区为成果流水线', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'running', title: '任务 1' }),
+        mockMeta('s2', { status: 'running', title: '任务 2' }),
+        mockMeta('s3', { status: 'idle', completedAt: 1500, title: '已完成任务' }),
+      ],
+    });
+
+    const { container } = await mount(<MissionControl />);
+
+    const board = container.querySelector('[data-mc-board]');
+    expect(board).not.toBeNull();
+
+    // 双区结构：左区 flex-[68]，右区 flex-[32]
+    const zones = board!.children;
+    expect(zones.length).toBe(2);
+    expect(zones[0]!.className).toContain('flex-[68]');
+    expect(zones[1]!.className).toContain('flex-[32]');
+
+    // 左区标题为「活跃工作台」，右区标题为「最近完成」
+    expect(zones[0]!.textContent).toContain('活跃工作台');
+    expect(zones[1]!.textContent).toContain('最近完成');
+
+    // 活跃任务网格包含自适应网格类名
+    const grid = zones[0]!.querySelector('div.grid');
+    expect(grid).not.toBeNull();
+    expect(grid?.className).toContain('xl:grid-cols-2');
+
+    // 卡片渲染正确分布
+    const activeCards = zones[0]!.querySelectorAll('[data-mc-card]');
+    expect(activeCards.length).toBe(2);
+    const doneCards = zones[1]!.querySelectorAll('[data-mc-card]');
+    expect(doneCards.length).toBe(1);
+  });
+
+  it('存在被打断任务时，活跃工作台头部展示精准的「继续执行未完成」操作按钮', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'idle', interrupted: { at: Date.now() }, title: '打断任务 1' }),
+        mockMeta('s2', { status: 'idle', interrupted: { at: Date.now() }, title: '打断任务 2' }),
+        mockMeta('s3', { status: 'running', title: '执行中任务' }),
+      ],
+    });
+
+    const { container } = await mount(<MissionControl />);
+
+    const board = container.querySelector('[data-mc-board]');
+    const activeHeader = board!.children[0]!;
+
+    // 头部应包含被打断状态统计和「恢复打断 (2)」按钮
+    expect(activeHeader.textContent).toContain('2 项被打断');
+    expect(activeHeader.textContent).toContain('继续执行未完成 (2)');
+  });
+
+  it('无在途活跃任务时，左区渲染优雅待命空态占位', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'idle', completedAt: 1500, title: '已完成任务' }),
+      ],
+    });
+
+    const { container } = await mount(<MissionControl />);
+
+    const board = container.querySelector('[data-mc-board]');
+    const activeZone = board!.children[0]!;
+    expect(activeZone.textContent).toContain('全员待命，暂无在途任务');
+  });
+
+  it('待审批、被打断、运行中三类任务各自独占独立网格行，绝不混排在同一行', async () => {
+    useChatStore.setState({
+      sessions: [
+        mockMeta('s1', { status: 'awaiting', title: '待审批任务 1' }),
+        mockMeta('s2', { status: 'idle', interrupted: { at: Date.now() }, title: '被打断任务 1' }),
+        mockMeta('s3', { status: 'running', title: '执行中任务 1' }),
+        mockMeta('s4', { status: 'running', title: '执行中任务 2' }),
+      ],
+    });
+
+    const { container } = await mount(<MissionControl />);
+
+    const board = container.querySelector('[data-mc-board]');
+    const activeZone = board!.children[0]!;
+
+    const inboxGrid = activeZone.querySelector('[data-mc-inbox-grid]');
+    const interruptedGrid = activeZone.querySelector('[data-mc-interrupted-grid]');
+    const runningGrid = activeZone.querySelector('[data-mc-running-grid]');
+
+    // 三者均为独立的网格容器
+    expect(inboxGrid).not.toBeNull();
+    expect(interruptedGrid).not.toBeNull();
+    expect(runningGrid).not.toBeNull();
+
+    // 待审批网格仅 1 张卡片，col-1 宽度自然（不拉皮）
+    const inboxCards = inboxGrid!.querySelectorAll('[data-mc-card]');
+    expect(inboxCards.length).toBe(1);
+    expect(inboxCards[0]!.getAttribute('data-mc-card')).toBe('s1');
+
+    // 被打断网格在独立行，仅 1 张卡片，不与待审批或运行中同排
+    const interruptedCards = interruptedGrid!.querySelectorAll('[data-mc-card]');
+    expect(interruptedCards.length).toBe(1);
+    expect(interruptedCards[0]!.getAttribute('data-mc-card')).toBe('s2');
+
+    // 运行中网格另起一行，拥有 2 张卡片正常并排
+    const runningCards = runningGrid!.querySelectorAll('[data-mc-card]');
+    expect(runningCards.length).toBe(2);
+    expect(runningCards[0]!.getAttribute('data-mc-card')).toBe('s3');
+    expect(runningCards[1]!.getAttribute('data-mc-card')).toBe('s4');
   });
 });

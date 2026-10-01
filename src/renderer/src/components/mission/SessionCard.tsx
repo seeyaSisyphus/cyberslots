@@ -331,13 +331,19 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       <div className="flex items-center gap-2">
         <EngineIcon engine={meta.engine} size={13} className="shrink-0 text-ink-soft" />
         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{meta.title}</span>
-        {meta.unread && !meta.interrupted && <Tip content={t('unreadOnly')}><span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" /></Tip>}
-        {/* 常规态右侧：状态指示 + 相对时间（hover/打开追加时淡出让位给操作胶囊） */}
+        {/* 常规态右侧：未读点 + 状态指示 + 相对时间（hover/打开追加时淡出让位给操作胶囊） */}
         <div
           className={`flex shrink-0 items-center gap-1.5 transition-opacity duration-150 ${
-            steerOpen ? 'opacity-0' : 'group-hover:opacity-0 group-focus-within:opacity-0'
+            steerOpen
+              ? 'pointer-events-none opacity-0'
+              : 'group-hover:pointer-events-none group-hover:opacity-0 group-focus-within:pointer-events-none group-focus-within:opacity-0'
           }`}
         >
+          {meta.unread && !meta.interrupted && (
+            <Tip content={t('unreadOnly')}>
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+            </Tip>
+          )}
           <span className={`flex shrink-0 items-center gap-1 text-[11px] ${style.text}`}>
             {/* 状态图标与左侧会话列表保持一致：执行中/后台挂起=品牌三星动效，
                 等待操作=黄问号，其余状态=静态圆点（interrupted 优先走琥珀点）。 */}
