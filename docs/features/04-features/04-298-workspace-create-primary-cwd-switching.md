@@ -8,64 +8,65 @@
 在助理初步提出「在每一行放置操作按钮」后，用户立即给出了敏锐且一针见血的反驳：
 > 「常驻一个按钮“设置为主目录”，如果项目多那就是一竖排，好难看啊？」
 
-### ① 根因（功能设计遗漏）
-- **底层支持，但创建期交互断层**：工作区实体 `WorkspaceInfo` 内部由 `folders: string[]` 记录路径，约定 `folders[0]` 为新会话默认工作目录（主 CWD）。创建会话运行后，双端均已有成熟的 `session.workspaceUpdate` 切换当前激活 CWD；但在**新建工作区弹窗内（创建前）**，以往直接按添加时间顺序将第一个选定的目录硬编码为 `folders[0]` 并打上「主目录」标，未规划任何切换首选 CWD 的交互手段。若用户想以第二个目录为主，唯一的笨拙办法是删掉第一个目录让第二个补位再重新添回第一个目录。
-- **视觉排版与留白危机**：若在每行非主目录后盲目常驻一个文本按钮（如「设为主目录」），在移动端 360–390px 窄屏视口下会严重挤压长文件名与路径，且项目较多时右侧会形成一整列重复的汉字方块，破坏卡片的一体化留白（违背工程既定的【移动端去嵌套框/去冗余复读】契约）。
+在助理进一步通过数组调序尝试实现置顶后，用户再次指出关键的人机交互痛点：
+> 「设为默认后改了文件夹顺序，我以为没变化呢。改顺序合理吗？」
+> 「上面那个“首个 = 主目录”那段小字不需要，用本软件的都是专业开发者，根本不需要这些基础提示」
 
----
+### ① 根因与人机交互缺陷（变化盲视 Change Blindness）
+- **空间记忆被打破与视觉反馈错位**：用户在多目录列表中的视觉焦点停留在正在操作的目标行上。若切换主目录伴随物理列表顺序颠倒（洗牌式置顶），而第一行永远挂着金色的主目录徽标，在瞬间重绘中用户的目光焦点处依然没有金标，而最顶部依然有金标，极易诱发心理学上的「变化盲视（Change Blindness）」，误以为点击无效。
+- **底层实现与用户心智倒错**：底层工程需要 `folders[0]` 作为初始 CWD，是底层的存储与协议细节；用户在界面上的心智诉求是「指定其中某项为主目录」（单选打标打勾），绝非「对整个文件夹清单洗牌重排序」。
+- **专业开发者纯净留白**：用 CyberSlots 的都是专业开发者，卡片底部的「首个 = 主目录」基础教学小字纯属视觉噪声，应彻底清除。
+
 
 ## 2. 设计选型与方案决策
 
-用户裁定采用**方案二：常态 100% 极简留白 + 双端交互分流（移动端整行点选直接切换 / 桌面端整行点选 + 悬停淡入快捷操作）**。
+确立**「列表顺序绝对不动、金标就地跟随、提交时组装首位、彻底移除基础提示」**的终极极简规范：
 
 | 交互维度 | 移动端（`WorkspaceCreateSheet.tsx`） | 桌面端（`WorkspaceDialog.tsx`） |
 | :--- | :--- | :--- |
-| **常态视觉** | 仅首行展示金色微标 `主目录`；其余所有行**零额外文字、零额外按钮** | 仅首行展示 `默认目录` 胶囊；其余所有行**零额外按钮** |
-| **主操作行为** | 点击非主目录行任意空白区域，直接将该目录提升置顶（`promoteFolder`） | 点击非默认目录行，直接将该目录提升置顶（`promoteFolder`） |
+| **常态视觉** | 仅当前选中的主目录行挂金色微标 `主目录`；其余所有行**零额外文字、零额外按钮** | 仅当前选中的默认目录行展示 `默认目录` 胶囊；其余所有行**零额外按钮** |
+| **主操作行为** | 点击非主目录行任意空白区域，金标直接落在被点行，**列表顺序 100% 保持不动** | 点击非默认目录行，默认胶囊直接移到该行，**列表顺序 100% 保持不动** |
 | **桌面专属微操作** | 触屏无 hover，不设次级显隐控件 | 鼠标光标悬停（Hover）在非首行时，在 `✕` 按钮左邻平滑淡入轻量文字按钮 `设为默认`（移出即隐藏） |
-| **触感与反馈** | 触发轻触感振动 `haptics.selection()`，金标瞬时移动，自动命名实时推导 | 按钮即时响应，自动命名与首行标签同拍刷新 |
+| **数据层衔接** | 内部 `folders` 保持用户添加顺序，`orderedFolders` 在提交时自动把主项目前置到首位 | 同左 |
+| **触感与反馈** | 触发轻触感振动 `haptics.selection()`，金标就地亮起，自动名按主项目优先推导 | 按钮即时响应，自动名实时推导 |
 | **防误触隔离** | 右侧 `✕` 移除按钮挂载 `e.stopPropagation()`，点击移除绝不串扰切换 | 右侧 `✕` 移除按钮挂载 `e.stopPropagation()`，点击移除绝不串扰切换 |
-| **引导文案** | 底部提示明确标注：「点击项目可设为主目录」 | 底部/副标题提示明确标注：「点击或悬停可设为默认」 |
-
----
+| **基础提示去噪** | 彻底移除底部「首个目录 = 新会话默认工作目录」小字 | 彻底移除标题旁「首个 = 新会话默认目录」小字 |
 
 ## 3. 落地细节
 
-### ① 移动端整行点选与置顶算法（`mobile/src/components/WorkspaceCreateSheet.tsx`）
-- **置顶算法 `promoteFolder`**：
+### ① 状态解耦与就地跟随（`mobile/src/components/WorkspaceCreateSheet.tsx`）
+- **状态与衍生数据**：
   ```tsx
-  const promoteFolder = (dir: string): void => {
-    if (busy || busyRef.current) return;
-    setFolders((prev) => {
-      if (!prev.includes(dir) || prev[0] === dir) return prev;
-      return [dir, ...prev.filter((f) => f !== dir)];
-    });
-    haptics.selection();
-  };
+  const [folders, setFolders] = useState<string[]>([]);
+  const [primaryFolder, setPrimaryFolder] = useState<string>('');
+
+  // 当前有效主目录：优先取用户指定的 primaryFolder；未指定或被删除时回退首项
+  const activePrimary = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : (folders[0] ?? '');
+
+  // 提交与命名时的有序目录：主目录保证在 folders[0]，但列表视觉排布保持用户添加顺序不动
+  const orderedFolders = useMemo(() => {
+    if (!folders.length) return [];
+    const prime = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : folders[0]!;
+    return [prime, ...folders.filter((f) => f !== prime)];
+  }, [folders, primaryFolder]);
   ```
 - **行容器交互语义**：
   - 非主目录行挂载 `role="button"`、`tabIndex={0}`、`aria-label` 与 `cursor-pointer active:bg-bg-panel/70`；
-  - 主目录行保持只读，不呈现可点按压反馈；
-  - 移除按钮 `removeFolder` 严格前置 `e.stopPropagation()`。
+  - 点击非主目录行直接调用 `setPrimary(dir)`（更新 `primaryFolder`），触感轻震，**DOM 顺序 100% 维持不变，金标原地亮起**；
+  - 移除按钮 `removeFolder` 严格前置 `e.stopPropagation()`，主目录被移除时自愈回退至剩余第一项；
+  - 彻底移除原底部「首个目录 = 新会话默认工作目录」提示文案，面向专业开发者死守纯净留白。
 
 ### ② 桌面端悬停快捷按钮与整行点击（`src/renderer/src/components/WorkspaceDialog.tsx`）
-- **悬停淡入操作**：
-  - 非默认目录行在 `group-hover` 时，通过 `opacity-0 transition group-hover:opacity-100` 淡入 `<Tip content={t('setAsDefaultFolder')}>` 包裹的 `设为默认` 按钮；
-  - 未悬停时完全透明，彻底消除一竖排按钮的视觉污染；
-  - 同样支持整行直接点击置顶。
-
-### ③ 双端国际化字典更新（`mobile/src/i18n/` 与 `src/renderer/src/i18n/domains/workspace.ts`）
-- 按照契约 206 规则，在桌面端与移动端双端四处（桌面 zh/en、手机 zh/en/types）同步补齐 `setAsDefault` 与 `setAsDefaultFolder` 键；
-- 底部引导文案升级：
-  - 移动端：`首个目录 = 新会话默认工作目录（点击项目可设为主目录）；至少添加 2 个`；
-  - 桌面端：`首个 = 新会话默认目录（点击或悬停可设为默认）`。
-
+- 采用相同的数据状态解耦架构（`primaryFolder` + `orderedFolders`）；
+- 彻底移除标题行旁的 `{t('workspaceFolderHint')}` 基础提示小字；
+- 非默认目录行在 `group-hover` 时，通过 `opacity-0 transition group-hover:opacity-100` 淡入 `<Tip content={t('setAsDefaultFolder')}>` 包裹的 `设为默认` 按钮；
+- 同样支持整行直接点击，行顺序保持绝对恒定，彻底消灭视觉洗牌与变化盲视。
 ---
 
 ## 4. 研发契约沉淀
 
 在根目录 `AGENTS.md` 沉淀第 288 条契约：
-> **288. 新建工作区主目录切换与双端去常驻按钮极简交互契约（强制）**：新建多目录工作区（桌面 `WorkspaceDialog` 与移动端 `WorkspaceCreateSheet`）默认以 `folders[0]` 为新会话主工作目录（主 CWD）；界面严禁在非主目录行上常驻「设为主目录」等冗余文本按钮（杜绝多项目时形成垂直按钮列挤压长路径与视觉割裂）；移动端非主目录行必须支持整行直接点选（`cursor-pointer active:bg-bg-panel/70` + `haptics.selection()`），点击直接置顶（`promoteFolder`）升格为主目录并同步驱动输入框下方自动命名预览（`autoName`），右侧移除按钮挂载 `e.stopPropagation()` 阻断串扰；桌面端支持整行点选以及鼠标悬停（Hover）在移除按钮左侧平滑淡入轻量快捷操作「设为默认」（`group-hover:opacity-100` 并带 `<Tip>` 提示），光标移出即刻收拢；双端底部引导文案（`workspaceFolderHint`）必须同步更新指导点选/悬停切换心智。
+> **288. 新建工作区主目录切换与双端去常驻按钮极简交互契约（强制）**：新建多目录工作区（桌面 `WorkspaceDialog` 与移动端 `WorkspaceCreateSheet`）默认以 `folders[0]` 为新会话主工作目录（主 CWD）；界面严禁在非主目录行上常驻「设为主目录」等冗余文本按钮（杜绝多项目时形成垂直按钮列挤压长路径与视觉割裂）；点选切换采用「**列表顺序绝对不动、金标就地跟随、提交时组装首位**」心智，杜绝元素上下跳位导致视觉洗牌与变化盲视（Change Blindness）；移动端非主目录行必须支持整行直接点选（`cursor-pointer active:bg-bg-panel/70` + `haptics.selection()`），金标原地转移至被点项目，并驱动输入框下方自动命名预览（`autoName`）实时更新；右侧移除按钮挂载 `e.stopPropagation()` 阻断串扰；桌面端支持整行点选以及鼠标悬停（Hover）在移除按钮左侧平滑淡入轻量快捷操作「设为默认」（`group-hover:opacity-100` 并带 `<Tip>` 提示），光标移出即刻收拢；提交时由前端自动将选中的主目录组装至 `folders[0]` 下发；双端彻底移除「首个 = 新会话默认目录」等冗余基础提示文案，面向专业开发者死守纯净留白。
 
 ---
 

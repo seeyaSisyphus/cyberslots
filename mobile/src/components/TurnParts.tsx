@@ -629,6 +629,10 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
     }
     setSheet(true);
   };
+  // 底部流光（card-sweep）：仅在卡片分行（下方有在途执行行 progressLine，或已展开详情）时
+  // 充当卡头与下方内容的分割流动金线；单行紧凑态无下方行时不挂，避免底边框重叠重影。
+  const hasBottomContent = !!progressLine || (open && hasDetail);
+  const showSweep = active && hasBottomContent;
 
   return (
     <div
@@ -639,8 +643,8 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       }`}
     >
       {/* 头部行：整行按钮（点击展开/收起卡片）+ 右侧放大按钮并列（点击直接进入全屏大抽屉）。
-          card-sweep 底缘流动金线必须挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。 */}
-      <div className={`flex items-stretch ${active ? 'card-sweep' : ''}`}>
+          card-sweep 底缘流动金线仅在分行时挂在满宽父容器上，保证光效完整流动至最右侧（含放大按钮下方）。 */}
+      <div className={`flex items-stretch ${showSweep ? 'card-sweep' : ''}`}>
       <button
         type="button"
         onClick={() => hasDetail && openWithBody()}
@@ -751,7 +755,7 @@ function TaskCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
                 <span
                   data-badge="subagent-bg"
                   data-badge-kind={execBadge}
-                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 py-0.5 transition-colors ${
+                  className={`inline-flex shrink-0 items-center whitespace-nowrap rounded px-1.5 pt-px pb-[3px] font-sans transition-colors ${
                     execBadge === 'bg-running'
                       ? 'bg-accent/10 text-accent ring-1 ring-inset ring-accent/25'
                       : 'bg-bg-hover text-ink-soft'
@@ -1033,6 +1037,8 @@ export function ToolLine({ msg }: { msg: ToolCallMsg }): JSX.Element {
  *  有输出点击展开 `<pre>`（进行中自动贴底）。进行中卡缘 accent 35% +
  *  card-sweep 底缘扫描线。 */
 function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const t = useT();
+  const { isCopied, copy } = useCopyFeedback();
   const [open, setOpen] = useState(false);
   const active = msg.status === 'in_progress' || msg.status === 'pending';
   // 大正文未随帧时（detailDeferred / commandDeferred）先按「有内容」渲染 chevron，
@@ -1121,27 +1127,88 @@ function ShellCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
       </button>
       <Collapsible open={open && expandable}>
         {cmd && (
-          <div className="border-t px-3 py-2" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+          <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
             {/* 微标签沿用本卡既有内联英文口径（Ran / Exit N 同族）。 */}
-            <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
-              Command
+            <div className="mb-1.5 flex items-center justify-between">
+              <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+                Command
+              </span>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copy(cmd, 'cmd');
+                }}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                style={{ color: isCopied('cmd') ? 'var(--ok)' : 'var(--ink-faint)' }}
+                aria-label={t('copyCode')}
+              >
+                <Ic name={isCopied('cmd') ? 'check' : 'copy'} size={11} />
+                <span style={{ color: isCopied('cmd') ? 'var(--ok)' : undefined }}>
+                  {isCopied('cmd') ? t('copiedShort') : t('copyCode')}
+                </span>
+              </button>
             </div>
-            <pre
-              className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
-              style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+            <div
+              className="rounded border px-2.5 py-2"
+              style={{ borderColor: 'color-mix(in srgb, var(--line) 50%, transparent)', background: 'var(--bg)' }}
             >
-              {cmd}
-            </pre>
+              <pre
+                className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+                style={{ color: 'var(--ink)', overflowWrap: 'anywhere' }}
+              >
+                {cmd}
+              </pre>
+            </div>
           </div>
         )}
         {out && (
-          <pre
-            ref={outRef}
-            className={`max-h-64 overflow-auto whitespace-pre-wrap px-3 py-2 font-mono text-[11.5px] leading-5 ${cmd ? '' : 'border-t'}`}
-            style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)', color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
-          >
-            {out}
-          </pre>
+          <div className="border-t px-3 py-2.5" style={{ borderColor: 'var(--line)', background: 'var(--bg-panel)' }}>
+            <div className="mb-1.5 flex items-center justify-between">
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] font-semibold uppercase tracking-wider" style={{ color: 'var(--ink-faint)' }}>
+                  Output
+                </span>
+                {exit != null && exit !== 0 ? (
+                  <span
+                    className="rounded px-1 py-0.5 font-mono text-[9.5px] font-medium leading-none"
+                    style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}
+                  >
+                    Exit {exit}
+                  </span>
+                ) : msg.status === 'failed' ? (
+                  <span
+                    className="rounded px-1 py-0.5 text-[9.5px] font-medium leading-none"
+                    style={{ background: 'color-mix(in srgb, var(--err) 10%, transparent)', color: 'var(--err)' }}
+                  >
+                    Failed
+                  </span>
+                ) : null}
+              </div>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void copy(out, 'out');
+                }}
+                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] transition active:scale-95"
+                style={{ color: isCopied('out') ? 'var(--ok)' : 'var(--ink-faint)' }}
+                aria-label={t('copyCode')}
+              >
+                <Ic name={isCopied('out') ? 'check' : 'copy'} size={11} />
+                <span style={{ color: isCopied('out') ? 'var(--ok)' : undefined }}>
+                  {isCopied('out') ? t('copiedShort') : t('copyCode')}
+                </span>
+              </button>
+            </div>
+            <pre
+              ref={outRef}
+              className="max-h-64 overflow-auto whitespace-pre-wrap font-mono text-[11.5px] leading-5"
+              style={{ color: 'var(--ink-soft)', overflowWrap: 'anywhere' }}
+            >
+              {out}
+            </pre>
+          </div>
         )}
       </Collapsible>
     </div>

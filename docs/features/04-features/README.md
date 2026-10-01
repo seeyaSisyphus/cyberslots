@@ -1,4 +1,4 @@
-本章 282 个功能模块（编号至 4.299）已按模块拆分为独立文件：
+本章 283 个功能模块（编号至 4.300）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -290,3 +290,4 @@
 | 4.297 跨端非交互层复用体系与 check-reuse 守门机制（纯逻辑/纯数据唯一真源 · 纯函数下沉 @shared · 契约性分叉白名单 · R1 重复定义与 R2 共享纯净性 AST 守卫 · 契约 24/202） | [04-297-cross-end-shared-modules-and-check-reuse-guard.md](04-297-cross-end-shared-modules-and-check-reuse-guard.md) |
 | 4.298 新建工作区多目录主 CWD 切换与极简交互（双端去常驻按钮列 · 移动端整行点选直接切换主目录置顶 + 触感反馈 · 桌面端整行点选及悬停快捷设为默认 · 自动命名联动与删除事件隔离 · 契约 288） | [04-298-workspace-create-primary-cwd-switching.md](04-298-workspace-create-primary-cwd-switching.md) |
 | 4.299 浅色模式侧栏选中会话高亮对比度与全应用模态毛玻璃遮罩规范（--bg-active 色阶重塑 · SessionRow 字重微投影聚焦 · .modal-backdrop 消除水泥灰泥浆色 · 契约 289） | [04-299-light-mode-active-session-contrast-and-modal-backdrop.md](04-299-light-mode-active-session-contrast-and-modal-backdrop.md) |
+| 4.300 工具调用命令卡三段式视觉隔离与独立标头及复制收口（Header / Command / Output 明确因果解耦 · 彻底根治有命令时分割线反向抹除病灶 · 双端对齐 COMMAND 与 OUTPUT 大写微标头 · 非零退出码红标 Exit 状态点睛 · 源码内嵌底衬框与开放式日志流材质对比 · 双端快捷复制闭环与 useCopyFeedback 状态机 · 契约 290） | [04-300-tool-shell-card-three-stage-visual-isolation.md](04-300-tool-shell-card-three-stage-visual-isolation.md) |

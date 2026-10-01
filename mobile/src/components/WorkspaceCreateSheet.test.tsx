@@ -204,9 +204,18 @@ describe('WorkspaceCreateSheet 命名（不预填目录名，留空按目录集�
       betaRow!.click();
     });
 
-    // 切换后：beta 成为首位主目录，自动名联动更新为 beta + alpha
+    // 切换后：金标跟随至 beta，但 DOM 列表视觉顺序严格保持 [alpha, beta]，绝不洗牌跳位
+    const folderTexts = Array.from(document.body.querySelectorAll<HTMLElement>('.truncate.text-\\[12\\.5px\\]')).map(
+      (el) => el.textContent,
+    );
+    expect(folderTexts).toEqual(['alpha', 'beta']);
+
+    // 自动名联动更新为 beta + alpha，placeholder 同步更新
     expect(document.body.textContent).toContain('留空将自动命名为 beta + alpha');
     expect(nameInput().placeholder).toBe('beta + alpha');
+
+    // 基础提示文案已整体移除（契约要求保持纯净留白）
+    expect(document.body.textContent).not.toContain('首个目录 = 新会话默认工作目录');
 
     await submit();
     expect(lastCreateParams!.folders).toEqual(['D:\\projects\\beta', 'D:\\projects\\alpha']);

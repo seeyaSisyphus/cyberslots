@@ -183,8 +183,17 @@ describe('WorkspaceDialog 工作区命名（不预填目录名，留空按目录
       setDefaultBtn!.click();
     });
 
-    // 切换后：beta 成为首位默认目录，自动名联动更新为 beta + alpha
+    // 切换后：默认目录徽标跟随至 beta，但 DOM 列表视觉顺序严格保持 [alpha, beta]，绝不洗牌跳位
+    const folderTexts = Array.from(document.body.querySelectorAll<HTMLElement>('.bg-bg-input .truncate.text-ui')).map(
+      (el) => el.textContent,
+    );
+    expect(folderTexts).toEqual(['alpha', 'beta']);
+
+    // 自动名联动更新为 beta + alpha
     expect(document.body.textContent).toContain('留空将自动命名为 beta + alpha');
+
+    // 基础提示文案已整体移除
+    expect(document.body.textContent).not.toContain('首个 = 新会话默认目录');
 
     await submit();
     expect(addWorkspace.mock.calls[0]?.[1]).toEqual(['D:\\projects\\beta', 'D:\\projects\\alpha']);

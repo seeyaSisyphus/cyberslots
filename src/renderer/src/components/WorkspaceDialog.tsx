@@ -34,13 +34,25 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
   const updateWorkspace = useChatStore((s) => s.updateWorkspace);
   const [name, setName] = useState('');
   const [folders, setFolders] = useState<string[]>([]);
+  const [primaryFolder, setPrimaryFolder] = useState<string>('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [browserModalOpen, setBrowserModalOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const settings = useChatStore((s) => s.settings);
+
+  // 当前有效主目录：优先取用户指定的 primaryFolder；未指定或被删除时回退首项
+  const activePrimary = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : (folders[0] ?? '');
+
+  // 提交与命名时的有序目录：主目录保证在 folders[0]，但列表视觉排布保持用户添加顺序不动
+  const orderedFolders = useMemo(() => {
+    if (!folders.length) return [];
+    const prime = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : folders[0]!;
+    return [prime, ...folders.filter((f) => f !== prime)];
+  }, [folders, primaryFolder]);
+
   // 空名预览（与手机端同口径、同真源）：名称框留空时下方实时显示将落库的自动名。
-  const autoName = useMemo(() => (folders.length ? workspaceDisplayName(folders) : ''), [folders]);
+  const autoName = useMemo(() => (orderedFolders.length ? workspaceDisplayName(orderedFolders) : ''), [orderedFolders]);
   const { mounted, stage } = useOverlayTransition(open, MODAL_DURATION);
   useEscClose(open, onClose);
 
@@ -48,6 +60,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     if (open) {
       setName(editing?.name ?? '');
       setFolders(editing?.folders ?? []);
+      setPrimaryFolder(editing?.folders?.[0] ?? '');
       setError(null);
     }
   }, [open, editing]);
@@ -61,6 +74,10 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
         if (!updated.includes(d)) updated.push(d);
       }
       return updated;
+    });
+    setPrimaryFolder((prev) => {
+      if (prev && folders.includes(prev)) return prev;
+      return newDirs[0] ?? '';
     });
     // 刻意**不**把首个目录名预填进名称框：名称留空 = 由目录集合自动命名
     // （workspaceDisplayName → `alpha + beta`，与主进程落库、手机端预览同一真源）。
@@ -98,17 +115,25 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
     }
   };
 
-  const promoteFolder = (dir: string): void => {
+  const setPrimary = (dir: string): void => {
+    if (busy) return;
+    setPrimaryFolder(dir);
+  };
+
+  const removeFolder = (dir: string): void => {
     if (busy) return;
     setFolders((prev) => {
-      if (!prev.includes(dir) || prev[0] === dir) return prev;
-      return [dir, ...prev.filter((x) => x !== dir)];
+      const next = prev.filter((x) => x !== dir);
+      if (primaryFolder === dir) {
+        setPrimaryFolder(next[0] ?? '');
+      }
+      return next;
     });
   };
 
   const submit = async (): Promise<void> => {
     if (busy) return;
-    if (!editing && folders.length < 2) {
+    if (!editing && orderedFolders.length < 2) {
       setError(t('workspaceNeedTwoFolders'));
       return;
     }
@@ -118,9 +143,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
       if (editing) {
         await updateWorkspace(editing.id, name);
       } else {
-        // 空名不在此臆造兜底：原样交给主进程 resolveWorkspaceName，
-        // 避免「弹窗自己算一套、主进程再算一套」两处判据分叉。
-        const ws = await addWorkspace(name.trim(), folders);
+        const ws = await addWorkspace(name.trim(), orderedFolders);
         onCreated?.(ws);
       }
       onClose();
@@ -180,7 +203,6 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
             <div>
               <div className="mb-1.5 flex items-baseline justify-between text-[12px] text-ink-soft">
                 <span>{t('sourceFolders')}</span>
-                <span className="text-[10.5px] text-ink-faint">{t('workspaceFolderHint')}</span>
               </div>
               <div
                 onDragOver={(e) => {
@@ -198,13 +220,13 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                     {t('noFoldersYet')} · 支持拖入文件夹
                   </div>
                 )}
-                {folders.map((f, i) => {
-                  const isPrimary = i === 0;
+                {folders.map((f) => {
+                  const isPrimary = f === activePrimary;
                   return (
                     <div
                       key={f}
                       onClick={() => {
-                        if (!isPrimary) promoteFolder(f);
+                        if (!isPrimary) setPrimary(f);
                       }}
                       role={isPrimary ? undefined : 'button'}
                       tabIndex={isPrimary ? undefined : 0}
@@ -230,7 +252,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                             type="button"
                             onClick={(e) => {
                               e.stopPropagation();
-                              promoteFolder(f);
+                              setPrimary(f);
                             }}
                             className="shrink-0 rounded px-1.5 py-0.5 text-[10.5px] text-ink-faint opacity-0 transition group-hover:opacity-100 hover:bg-bg-hover hover:text-accent"
                           >
@@ -243,7 +265,7 @@ export default function WorkspaceDialog({ open, editing, onClose, onCreated }: P
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            setFolders((prev) => prev.filter((x) => x !== f));
+                            removeFolder(f);
                           }}
                           className="shrink-0 rounded-md p-1 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
                         >

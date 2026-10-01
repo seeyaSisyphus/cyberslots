@@ -51,16 +51,25 @@ export function WorkspaceCreateSheet({
   const showToast = useRemoteStore((s) => s.showToast);
   const [name, setName] = useState('');
   const [folders, setFolders] = useState<string[]>([]);
+  const [primaryFolder, setPrimaryFolder] = useState<string>('');
   const [browserOpen, setBrowserOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [busyStep, setBusyStep] = useState<'workspace' | 'session'>('workspace');
   const [error, setError] = useState('');
   const busyRef = useRef(false);
 
+  // 当前有效主目录：优先取用户主动指定的 primaryFolder；未指定或被删除时回退首项
+  const activePrimary = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : (folders[0] ?? '');
+
+  // 提交与命名时的有序目录：主目录保证在 folders[0]，但列表视觉排布保持用户添加顺序不动
+  const orderedFolders = useMemo(() => {
+    if (!folders.length) return [];
+    const prime = (primaryFolder && folders.includes(primaryFolder)) ? primaryFolder : folders[0]!;
+    return [prime, ...folders.filter((f) => f !== prime)];
+  }, [folders, primaryFolder]);
+
   // 自动名 = 与主进程落库、桌面弹窗预览同一真源（@shared/workspaceName）。
-  // 不再端内 `folders.map(baseName).join(' + ')` 抄一份 —— 那份对磁盘根等边界的
-  // 处理与共享实现不一致，预览会跟落库结果对不上。
-  const autoName = useMemo(() => (folders.length ? workspaceDisplayName(folders) : ''), [folders]);
+  const autoName = useMemo(() => (orderedFolders.length ? workspaceDisplayName(orderedFolders) : ''), [orderedFolders]);
   const canSubmit = !busy && folders.length >= 2;
   const submitAccent = canSubmit || busy;
 
@@ -75,10 +84,10 @@ export function WorkspaceCreateSheet({
     }
     setName('');
     setFolders([]);
+    setPrimaryFolder('');
     setBrowserOpen(false);
     setBusy(false);
     setError('');
-    busyRef.current = false;
     setBusyStep('workspace');
   }, [open]);
 
@@ -123,6 +132,10 @@ export function WorkspaceCreateSheet({
       return updated;
     });
 
+    setPrimaryFolder((prev) => {
+      if (prev && folders.includes(prev)) return prev;
+      return newDirs[0] ?? '';
+    });
     // 刻意**不**预填名称：名称留空 = 按目录集合自动命名（`alpha + beta`）。
     // 预填首目录名会让「留空将自动命名为…」这条提示与 placeholder 预览永远不可达，
     // 并让工作区名被钉成第一个目录的项目名（与 UI 承诺、桌面端行为分叉）。
@@ -141,22 +154,25 @@ export function WorkspaceCreateSheet({
 
   const removeFolder = (dir: string): void => {
     if (busy || busyRef.current) return;
-    setFolders((prev) => prev.filter((f) => f !== dir));
+    setFolders((prev) => {
+      const next = prev.filter((f) => f !== dir);
+      if (primaryFolder === dir) {
+        setPrimaryFolder(next[0] ?? '');
+      }
+      return next;
+    });
     haptics.selection();
   };
 
-  const promoteFolder = (dir: string): void => {
+  const setPrimary = (dir: string): void => {
     if (busy || busyRef.current) return;
-    setFolders((prev) => {
-      if (!prev.includes(dir) || prev[0] === dir) return prev;
-      return [dir, ...prev.filter((f) => f !== dir)];
-    });
+    setPrimaryFolder(dir);
     haptics.selection();
   };
 
   const submit = async (): Promise<void> => {
     if (busy || busyRef.current) return;
-    if (folders.length < 2) {
+    if (orderedFolders.length < 2) {
       setError(t('workspaceNeedTwoFolders'));
       return;
     }
@@ -167,7 +183,7 @@ export function WorkspaceCreateSheet({
     try {
       const r = await client.call<RemoteWorkspaceCreateResult>(
         'workspace.create',
-        { name: name.trim(), folders },
+        { name: name.trim(), folders: orderedFolders },
         60_000,
       );
       setBusyStep('session');
@@ -266,13 +282,13 @@ export function WorkspaceCreateSheet({
                   {t('workspaceNoFolders')}
                 </div>
               )}
-              {folders.map((f, i) => {
-                const isPrimary = i === 0;
+              {folders.map((f) => {
+                const isPrimary = f === activePrimary;
                 return (
                   <div
                     key={f}
                     onClick={() => {
-                      if (!isPrimary) promoteFolder(f);
+                      if (!isPrimary) setPrimary(f);
                     }}
                     role={isPrimary ? undefined : 'button'}
                     tabIndex={isPrimary ? undefined : 0}
@@ -330,9 +346,6 @@ export function WorkspaceCreateSheet({
                 </span>
                 {t('workspaceAddFolder')}
               </button>
-            </div>
-            <div className="mt-1.5 text-[10.5px] leading-4" style={{ color: 'var(--ink-faint)' }}>
-              {t('workspaceFolderHint')}
             </div>
           </div>
 
