@@ -78,7 +78,9 @@ describe('HomePage 工作区分组', () => {
   const headerByLabel = (label: string): HTMLButtonElement | null =>
     host.querySelector<HTMLButtonElement>(`button[title="${label}"]`);
   const buttonByText = (text: string, scope: ParentNode = host): HTMLElement | undefined =>
-    [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].find((b) => (b.textContent ?? '').trim() === text);
+    [...scope.querySelectorAll<HTMLElement>('button, [role="button"]')].find(
+      (b) => (b.textContent ?? '').trim() === text || b.getAttribute('aria-label') === text || b.getAttribute('title') === text,
+    );
   /** 组行（左滑手势载体）：`.select-none` 根节点。 */
   const headerRow = (label: string): HTMLElement | null => headerByLabel(label)?.closest('.select-none') ?? null;
 
@@ -345,8 +347,7 @@ describe('HomePage 工作区分组', () => {
     useRemoteStore.setState({ sessions: [wsSession('s1', '甲', 'D:\\repo\\alpha')] });
     await render();
     await swipe(headerRow('agents')!, 300, 120);
-    const sheetText = host.textContent ?? '';
-    expect(sheetText).toContain('重命名');
+    expect(buttonByText('重命名')).toBeTruthy();
     expect(buttonByText('删除')).toBeUndefined();
     expect(buttonByText('从首页移除')).toBeUndefined();
     expect(buttonByText('移除工作区')).toBeUndefined();
@@ -370,7 +371,7 @@ describe('HomePage 工作区分组', () => {
 
       const sheetText = host.textContent ?? '';
       expect(sheetText).toContain('工作区目录');
-      expect(sheetText).toContain('重命名');
+      expect(buttonByText('重命名')).toBeTruthy();
     } finally {
       vi.useRealTimers();
     }
