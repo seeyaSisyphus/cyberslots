@@ -302,6 +302,44 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     expect(btnByText('带入对话标题')).toBeNull();
   });
 
+  it('dirty 提交标题输入框一键清空：仅 focus 且有内容时浮现，pointerdown 防失焦，点击清空并保留 focus', async () => {
+    useRemoteStore.setState({ sessions: [makeSession(SID, '修 worktree 合流')] });
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: ['src/a.ts'] })]), lastRef: true };
+    await mount();
+
+    const input = host.querySelector('input')!;
+    // 1. 初始空标题：无清空按钮
+    expect(host.querySelector('button[aria-label="清空标题"]')).toBeNull();
+
+    // 2. 带入标题后，输入框未 focus：清空按钮保持隐藏（移动端浏览态不遮挡文本）
+    await click(btnByText('带入对话标题'));
+    expect(inputValue()).toBe('修 worktree 合流');
+    expect(host.querySelector('button[aria-label="清空标题"]')).toBeNull();
+
+    // 3. 输入框聚焦：清空按钮浮现
+    await act(async () => {
+      input.focus();
+    });
+    const clearBtn = host.querySelector('button[aria-label="清空标题"]') as HTMLButtonElement;
+    expect(clearBtn).not.toBeNull();
+
+    // 4. pointerdown 验证：必须 preventDefault 阻止失焦
+    const pdEvent = new PointerEvent('pointerdown', { bubbles: true, cancelable: true });
+    clearBtn.dispatchEvent(pdEvent);
+    expect(pdEvent.defaultPrevented).toBe(true);
+
+    // 5. 点击清空按钮：标题清空且按钮隐退
+    await click(clearBtn);
+    expect(inputValue()).toBe('');
+    expect(host.querySelector('button[aria-label="清空标题"]')).toBeNull();
+
+    // 6. 输入框再次失焦：按钮依然保持隐藏
+    await act(async () => {
+      input.blur();
+    });
+    expect(host.querySelector('button[aria-label="清空标题"]')).toBeNull();
+  });
+
   it('merge 态：主按钮 mergeApply → readyToFinalize 自动接 mergeFinalize(cleanup=true) → success', async () => {
     precheckResult = { precheck: precheck([entry({ commitsAhead: 3 })]), lastRef: true };
     applyResult = {
