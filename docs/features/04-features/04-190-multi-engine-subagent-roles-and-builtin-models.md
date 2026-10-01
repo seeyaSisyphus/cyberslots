@@ -342,4 +342,47 @@ settings.subagentRoles ───────┼── OpenCode ──> OPENCODE_
    - 渲染层全量测试（`npx vitest run src/renderer`）**132 个测试套件、872 项测试 100% 绿灯全量通过**；
    - 子代理与配置相关测试（`settings.test.ts`、`SessionManager.subagentApply*.test.ts`）全部通过。
 
+---
+
+## 10. 2026-10-01 收口：桌面端子代理角色卡片交互与视觉升级（移除纯文字「编辑」、整卡可点直达编辑、X 按钮悬浮淡入）
+
+### 10.1 现象与用户反馈
+用户附桌面端设置页截图（Claude Code 引擎配置中的「子代理角色」列表）反馈：
+> **「配置子代里那里不用写着文字的“编辑”吧， 太没设计了」**
+> **「X按钮也不需要一直显示， 悬浮再出现就够了」**
+
+经排查与走查，确认为**功能设计遗漏与视觉交互规范收口**：
+1. **纯文字按钮割裂感强**：在角色卡片右侧，直接渲染小字文本按钮 `{t('subagentRoleEdit')}`（“编辑”），与邻近的 `×` 图标按钮视觉语言割裂，缺乏卡片级交互规范；
+2. **缺乏整卡交互心智**：用户无法直接点击角色卡片主体展开编辑，只能精确寻找并点击右侧狭小的“编辑”两字；
+3. **破坏性删除按钮常驻造成视觉噪音**：每个角色后方常驻显示灰色 `×` 删除图标，整列一字排开，界面凌乱并给用户带来不必要的心理压迫感。
+
+### 10.2 落地改动
+1. **移除生硬的纯文字「编辑」按钮，统一升级为微型 Pencil 图标按钮（`src/renderer/src/components/SettingsSubagents.tsx`）**：
+   - 彻底废除裸文字 `<button>{t('subagentRoleEdit')}</button>`；
+   - 替换为统一规格的定宽定高图标按钮 `<Pencil size={13} />`，配备 `<Tip content={t('subagentRoleEdit')}>` 悬浮提示与 `aria-label={t('subagentRoleEdit')}`；
+2. **整卡支持点击直达编辑弹窗**：
+   - 卡片外层容器挂载 `cursor-pointer` 与 `hover:border-line hover:bg-bg-hover/60`，点击卡片主体任意区域直接打开 `SubagentRoleEditor` 编辑弹窗，交互更符合现代桌面卡片规范；
+   - 右侧动作按钮区（Pencil 与 X）挂载 `e.stopPropagation()`，点击删除或触发二段确认时不会误开卡片编辑弹窗；
+3. **删除（X）按钮常态隐形、悬浮时平滑淡入（零抖动）**：
+   - 常态下 X 按钮保持 `h-6 w-6` 占位，挂载 `opacity-0 pointer-events-none transition-opacity`；
+   - 鼠标悬浮到角色卡片（`group-hover`）或获得焦点（`focus-visible`）时平滑淡入（`group-hover:opacity-100 group-hover:pointer-events-auto`），完全消除元素显隐引发的横向位移抖动（Zero Jitter）；
+   - 点击 X 按钮进入二段确认删除态（`confirmDelete === r.slug`）时，红色确认按钮常驻完全可见；鼠标移出卡片（`onMouseLeave`）自动复位收起，避免卡在确认态。
+
+### 10.3 研发规范沉淀（`AGENTS.md` 契约 29）
+在契约 29 补充固化「**自定义子代理角色卡片交互与操作按钮规范（强制）**」。
+
+### 10.4 验证结果
+1. **自动化单元测试（`src/renderer/src/components/SettingsSubagents.test.tsx`）**：
+   - 验证角色卡操作区不再渲染裸文字「编辑」按钮，而是提供 Pencil 图标按钮与 `aria-label`；
+   - 验证点击整张卡片主体可直接展开编辑弹窗并正确回填 draft 数据；
+   - 验证点击 Pencil 按钮同样可打开编辑弹窗；
+   - 验证常态下 X 按钮包含 `opacity-0` 与 `group-hover:opacity-100`，点击触发二段确认不误开弹窗，鼠标移开自动复位；
+   - 验证点击「确认删除」成功派发 `saveSettings` 删除该角色。
+2. **可失败性反例自检（Mutation Testing，契约 203）**：
+   - 变异验证：临时将整卡点击移除或改坏，测试精准失败转红；还原后 5/5 PASS。
+3. **全量回归验证**：
+   - `npm test -- src/renderer/src/components/SettingsSubagents`（17/17 PASS）；
+   - `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误全通过；
+   - `npm run scope:check` 通过。
+
 > [← 返回功能索引](../index.md)
