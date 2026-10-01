@@ -142,7 +142,7 @@
 
 - **★ 移动端调整选手与环节重跑 · 错误横幅与恢复通道 · 统计卡显示币种双端对齐（2026-09-12，功能设计遗漏与全链路闭环，详见 [04-160-mobile-race-tune-rerun-and-stats-currency-parity.md](04-160-mobile-race-tune-rerun-and-stats-currency-parity.md)）**：
   - **① 远程通道与控制 RPC 补齐（`rpcHandler.ts` + `remoteStore.ts`）** —— 补齐 `race.updateRole`（逐角色更新引擎/模型/思考深度）、`race.restartPlanning`（重跑规划，未采纳阶段）、`race.rerunJudge`（重新出方案，版本追踪）、`race.revokeAdopt`（撤回采纳，未出终稿反悔窗口）四个 RPC，响应回写最新投影就地更新；
-  - **② 移动端调整选手抽屉 `RaceTuneSheet`** —— 桌面 `RoleTuneDialog` 移动端同构抽屉版；逐角色独立草稿，空值物化防幻影 dirty，仅变更角色触发 updateRole；未安装/DSH 引擎禁用保护；表单编辑类抽屉禁止手势下滑或点击遮罩误关（`dragToDismiss={false}`）；保存后停摆角色与出方案中裁判自动重跑；
+  - **② 移动端调整选手抽屉 `RaceTuneSheet`** —— 桌面 `RoleTuneDialog` 移动端同构抽屉版；逐角色独立草稿，空值物化防幻影 dirty，仅变更角色触发 updateRole；未安装引擎禁用保护；表单编辑类抽屉禁止手势下滑或点击遮罩误关（`dragToDismiss={false}`）；保存后停摆角色与出方案中裁判自动重跑；
   - **③ 入口上下文收归与桌面同款错误横幅（`RacePage.tsx` + `RaceDecisionCard.tsx`）** —— 坚决废弃顶栏全局脱节按钮；选策略页提供「重跑规划」（ConfirmDialog 二次确认）与「调整选手」；方案评审页提供「重新出方案」（版本追踪等待态）与「调整选手」；赛马报错时弹出桌面同款红色错误横幅（`race.error`），支持重选策略、调整选手、重试当前阶段与 ✕ 本地隐藏，重试拉活后清空 error 自然离场；
   - **④ 赛马统计卡估算费用接入 `displayCurrency` 显示币种设置（双端收口）** —— 桌面端 `RaceStatsCard.tsx` 从 `useChatStore` 读 `displayCurrency` / `cnyRate` 并传参 `fmtCost`；移动端 `RaceStatsCard.tsx` 本地 `fmtCost` 升级为币种感知版本，从 `useRemoteStore` 读取设置，配置 CNY 时正确以 `¥` 符号与汇率折算显示，彻底解决设置 CNY 仍显 USD 的功能遗漏；
   - **⑤ 验证** —— 移动端赛马相关测试套件（`RacePage.test.tsx`、`RaceDecisionCard.test.tsx`、`RaceStatsCard.test.tsx` 等 7 个套件 32 项单测）全部 PASS；双端类型检查 0 错误。
@@ -176,6 +176,7 @@
   - **③ 模式下沉为卡片独立附属行（Segmented 附翼同构）** —— 仅当 `role === 'builder' && cfg.engine === 'dsh'` 时，在卡片内下方通过 `border-t border-line/40` 微细线挂载附翼，左侧统一为金色 `EngineIcon` 鲸鱼微标与模式标签，右侧直接内嵌 `Segmented size="sm"` 紧凑分段滑动胶囊（选项平铺为 `[标准模式 | 极简模式]`），支持原地 0 层级直接点选并伴随滑动高亮与触觉反馈，彻底废弃次级 `SelectSheet` 弹窗；切为其他引擎附属行自动收起，切回 DSH 重新恢复，与新建对话（HomePage）附翼形态 100% 同构。
   - **④ 提交载荷保真** —— 发令提交时，`payloadRoles.builder` 既包含用户选定的 `effort`，又包含选定的 `agentPreset`，两项独立且并存上送。
   - **⑤ 验证** —— 新增移动端组件测试 `RaceFireSheet.dsh.test.tsx` 2 项测试全绿（覆盖思考深度切换、模式附属行切换、发令 payload 双字段保真以及引擎切换动态显隐），通过契约 203 能红自检；`RaceFireSheet` 既有单测全绿；`npm run typecheck`（Node + Web + Mobile）双端全量通过。
+  - **⑥ 只读角色放开 DSH 引擎（2026-10-01 收口，契约 261 修订）** —— 早期因 minimal preset 持久 shell 在只读沙箱下不可用而设的 Builder-only 禁选已失去根因（角色固定走 standard one-shot shell，只读行为正常），六处 gate 全部移除：桌面 `RaceSetup` / `RoleTuneDialog` / `SettingsView` 与移动端 `RaceFireSheet` / `RaceTuneSheet` 的引擎下拉放开 `DeepSeek Harness`（不再置灰、不再带「（仅执行者）」后缀）；只读约束与 kimi 同口径，仅靠 `READONLY_GUARD` 提示词护栏（dsh 无 planMode 通道、沙箱恒 `workspace-write`）；模式附翼仍仅 Builder 渲染（`resolveRoleAgentPreset` 对非 Builder 恒归 `standard`）。移动端附翼 `Segmented` 采用 `variant="accent"` 柔金底滑块并与模式标签紧邻成组（`gap-2.5`，消除 `justify-between` 两端拉开）；`raceDshBuilderOnly` / `raceDshBuilderOnlyTip` i18n 键双端删除；新增 `RaceSetup.test.tsx` 钉住「只读角色可选 DSH 且不渲染模式行」（契约 203 反例自检：恢复 gate 即刻报红 `expected 'true' to be null`）。
 - **★ 移动端赛马宿主「进行中优先 / 最近更新」排序识别（2026-09-30，功能设计遗漏收口，契约 250 补齐）**：
   - **① 痛点与根因（功能设计遗漏收口）** —— 用户附截图反馈：桌面端「进行中优先」已能识别赛马对话排到最前，但手机端赛马的对话未按进行中优先筛选规则排到前面，中间还隔着几个完成的对话（实测样本：宿主会话「移动端滚动闪烁」自身最后更新为 09:48，名下赛马执行者跑到 11:25，但在移动端列表中沉于第 7 位）。根因在于移动端家族时间戳冒泡与状态排序的系统设计遗漏：
     1. **家族冒泡断链**：桌面端依靠 `linkRaceRoleFamilies` 启动期自愈将赛马角色会话（`raceId`）挂接至宿主 `parentId`（契约 250），全量会话宇宙中角色会话的最新活动时间可直接自底向上冒泡至宿主；但移动端受 `isRemoteVisible` 安全白名单限制，`session.list` 一律排除了角色会话，导致手机端家族宇宙内缺失了「角色会话 -> 宿主」这一关键血统边，宿主会话只能按自身旧 `updatedAt` 排序而严重沉底；
