@@ -21,7 +21,7 @@ import {
 
 import type { CronRun, CronTask, SessionMeta } from '@shared/types';
 import type { RaceGroup, RaceStage } from '@shared/race';
-import { RACE_STAGE_ORDER, raceAwaitingDecision, raceHostArchived, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
+import { RACE_STAGE_ORDER, raceAwaitingDecision, raceResumeDirectly, raceTerminalNeedsAttention } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { useChatStore } from '../../store/chatStore';
 import { useRaceStore } from '../../store/raceStore';
@@ -430,19 +430,32 @@ function stageIndex(stage: RaceStage): number {
 function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
   const t = useT();
   const [resumingAll, setResumingAll] = useState(false);
-  const [resumingId, setResumingId] = useState<string | null>(null);
+  const [resumingIds, setResumingIds] = useState<Set<string>>(new Set());
+  // 恢复失败可见性：errors[raceId] 由编排器 safe() 经 race.error 事件写入，
+  // RaceStrip 不在对话页内没有横幅可依托 —— 就地挂微提示防「点了没动静」。
+  const errors = useRaceStore((s) => s.errors);
 
-  const interruptedRaces = useMemo(() => races.filter((g) => raceResumeDirectly(g)), [races]);
+  // 计数与批量口径必须排除「等你决策」场次（raceAwaitingDecision）：侧栏/
+  // 待办卡/角标共 5 处均按该谓词排除（契约 94 档位同源）；行内徽标靠分支
+  // 顺序天然规避（waiting 分支在 canResume 之前），计数徽标无分支顺序可依。
+  const interruptedRaces = useMemo(
+    () => races.filter((g) => raceResumeDirectly(g) && !raceAwaitingDecision(g)),
+    [races],
+  );
 
   const handleResumeSingle = async (raceId: string): Promise<void> => {
-    if (resumingId) return;
-    setResumingId(raceId);
+    if (resumingIds.has(raceId)) return;
+    setResumingIds((prev) => new Set(prev).add(raceId));
     try {
       await useRaceStore.getState().resumeRaceById(raceId);
     } catch {
-      // 失败静默吸收：refreshRace 已将权威状态盖回
+      // 失败静默吸收：refreshRace 已将权威状态盖回，errors 徽标就地提示。
     } finally {
-      setResumingId(null);
+      setResumingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(raceId);
+        return next;
+      });
     }
   };
 
@@ -470,6 +483,14 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
             <span className="h-1.5 w-1.5 rounded-full bg-warn" />
             {t('mcRaceInterruptedCount', { n: interruptedRaces.length })}
           </span>
+        )}
+        {interruptedRaces.some((g) => errors[g.id]) && (
+          <Tip content={t('mcRaceResumeFailedHint')} side="bottom">
+            <span className="flex items-center gap-1 rounded-full bg-err/10 px-2 py-0.5 text-[10.5px] text-err">
+              <CircleAlert size={10} />
+              {t('mcRaceResumeFailed')}
+            </span>
+          </Tip>
         )}
         <span className="flex-1" />
         {interruptedRaces.length > 0 && (
@@ -528,14 +549,14 @@ function RaceStrip({ races }: { races: RaceGroup[] }): JSX.Element {
                   </span>
                 ) : canResume ? (
                   <button
-                    disabled={resumingId === g.id}
+                    disabled={resumingIds.has(g.id)}
                     onClick={(e) => {
                       e.stopPropagation();
                       void handleResumeSingle(g.id);
                     }}
                     className="flex shrink-0 items-center gap-1 rounded-md bg-warn/15 px-2 py-0.5 text-[11px] font-medium text-warn transition hover:bg-warn/25 disabled:opacity-50 whitespace-nowrap"
                   >
-                    {resumingId === g.id ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={10} />}
+                    {resumingIds.has(g.id) ? <BrandSpinner size={11} color="var(--warn)" /> : <Play size={10} />}
                     {t('mcRaceResume')}
                   </button>
                 ) : g.interrupted ? (

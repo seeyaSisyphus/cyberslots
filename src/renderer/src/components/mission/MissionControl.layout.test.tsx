@@ -332,6 +332,20 @@ describe('MissionControl 顶栏与全局条带布局', () => {
           eliminatedRoles: [],
           scores: {},
         } as unknown as RaceGroup,
+        // 等你决策的打断赛马（judging 且未采纳）：不进计数、不被批量唤醒、行内显「等你决策」
+        r3: {
+          id: 'r3',
+          sessionId: 's3',
+          prompt: '等你决策的打断赛马',
+          stage: 'judging',
+          interrupted: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
+          sessions: {},
+          eliminatedRoles: [],
+          scores: {},
+        } as unknown as RaceGroup,
       },
     });
 
@@ -339,7 +353,11 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     const strips = container.querySelector('[data-mc-strips]');
     expect(strips).not.toBeNull();
 
-    // 单行内继续按钮
+    // 计数徽标只算 2 场（排除等你决策的 r3），批量按钮同口径
+    expect(strips!.textContent).toContain('2 场被打断');
+    expect(strips!.textContent).toContain('继续未完成赛马 (2)');
+
+    // 单行内继续按钮：r1/r2 有（repairing 可恢复），r3 无（judging 等决策）
     const rowButtons = strips!.querySelectorAll('div[role="button"] button');
     expect(rowButtons.length).toBe(2);
 
@@ -350,7 +368,7 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     // 没有打开赛场弹窗
     expect(useRaceStore.getState().activeRaceId).toBeNull();
 
-    // 头部批量恢复按钮
+    // 头部批量恢复按钮：只唤醒 r1/r2，绝不触碰等你决策的 r3
     resumeSpy.mockClear();
     const batchBtn = strips!.querySelector('div.mb-1\\.5 button');
     expect(batchBtn).not.toBeNull();
@@ -361,5 +379,33 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     });
     expect(resumeSpy).toHaveBeenCalledWith('r1');
     expect(resumeSpy).toHaveBeenCalledWith('r2');
+    expect(resumeSpy).not.toHaveBeenCalledWith('r3');
+  });
+
+  it('赛马恢复失败在泳道条头部挂「恢复失败」错误徽标就地可见', async () => {
+    useRaceStore.setState({
+      activeRaceId: null,
+      errors: { rErr: 'race busy' },
+      races: {
+        rErr: {
+          id: 'rErr',
+          sessionId: 's1',
+          prompt: '恢复失败的打断赛马',
+          stage: 'repairing',
+          interrupted: true,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          roles: { racerA: 'a', racerB: 'b', judge: 'j' },
+          sessions: {},
+          eliminatedRoles: [],
+          scores: {},
+        } as unknown as RaceGroup,
+      },
+    });
+
+    const { container } = await mount(<MissionControl />);
+    const strips = container.querySelector('[data-mc-strips]');
+    expect(strips).not.toBeNull();
+    expect(strips!.textContent).toContain('恢复失败');
   });
 });
