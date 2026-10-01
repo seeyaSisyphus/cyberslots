@@ -256,6 +256,7 @@ export const en: MobileTranslations = {
   selLineCount: '{n} lines',
   slashCommands: 'Slash Commands',
   stopTurn: 'Stop',
+  stopping: 'Stopping',
   stopped: 'Stopped',
   stopUnconfirmed:
     '⚠ Engine did not confirm the stop for a long time (the turn may still be running); the button is back — stop again or check the engine.',
@@ -959,7 +960,6 @@ export const en: MobileTranslations = {
     raceFireEffortDefault: 'Default',
     raceFireEffortUnsupported: 'Thinking effort is not supported for this model',
     raceFireModelEmpty: 'No models available',
-    raceDshBuilderOnly: ' (Builder only)',
     agentPreset: 'Mode',
     agentPresetFollowNamed: 'Follow engine default ({name})',
     agentPresetStandard: 'Standard',

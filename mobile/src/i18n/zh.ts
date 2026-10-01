@@ -256,6 +256,7 @@ export const zh: MobileTranslations = {
   selLineCount: '{n} 行',
   slashCommands: '斜线命令',
   stopTurn: '停止',
+  stopping: '正在停止',
   stopped: '已停止',
   stopUnconfirmed:
     '⚠ 引擎长时间未确认停止（回合可能仍在运行）；按钮已恢复，可再次停止或检查引擎。',
@@ -965,7 +966,6 @@ export const zh: MobileTranslations = {
     raceFireEffortDefault: '默认',
     raceFireEffortUnsupported: '该模型不支持调整思考深度',
     raceFireModelEmpty: '暂无可选模型',
-    raceDshBuilderOnly: '（仅执行者）',
     agentPreset: '模式',
     agentPresetFollowNamed: '跟随引擎默认（{name}）',
     agentPresetStandard: '标准模式',

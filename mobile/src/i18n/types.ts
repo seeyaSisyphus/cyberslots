@@ -261,6 +261,7 @@ export interface MobileTranslations {
   selLineCount: string;
   slashCommands: string;
   stopTurn: string;
+  stopping: string;
   stopped: string;
   stopUnconfirmed: string;
   thinkingTitle: string;
@@ -965,7 +966,6 @@ export interface MobileTranslations {
     raceFireEffortDefault: string;
     raceFireEffortUnsupported: string;
     raceFireModelEmpty: string;
-    raceDshBuilderOnly: string;
     agentPreset: string;
     agentPresetFollowNamed: string;
     agentPresetStandard: string;
