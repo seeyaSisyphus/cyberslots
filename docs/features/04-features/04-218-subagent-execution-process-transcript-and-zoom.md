@@ -372,3 +372,54 @@
 
 - `src/shared/subagentPresets.test.ts`（`subagentRoleBadge` 命中 / 未命中 / 空值 / 标题已带类别去重）；各适配器任务书测试文件各加类别捕获断言；`settingsProjection.test.ts` 加 `agentType` 投影透传与缺省；`TurnParts.taskCard.test.tsx` 加卡头徽标渲染与无 `agentType` 不渲染；`src/shared/subagentTranscript.test.ts` 加任务书容量绝对断言。
 - 双端 i18n 四处字典对称由 `test/i18nParity.test.ts` 守卫；`npm run typecheck`（node + web + hooks-guard + check-reuse）与移动端 `tsc` 零错误。
+
+---
+
+## 12. 子代理卡过程流正文左侧对齐与呼吸留白优化（2026-10-01，契约 305）
+
+用户附子代理执行卡实拍截图提出排版问题：「正文里文字左侧边缘都是和工具调用左侧对齐的。 subagent卡里， 正文左侧比工具调用更左些呢？就以现在工具调用左侧为基准， 调整正文左侧边缘， 现在也离边缘太近正好留点呼吸空间」。
+
+### 12.1 根因剖析（功能设计遗漏与排版几何对齐收口）
+
+1. **网格基准线分裂**：
+   - 在 `SubagentTranscriptBody` 中，工具组摘要行（`it.type === 'tools'`，如 `Ran 3 commands`）、独立工具行（`ToolLine`）、思考行（`ThinkingBlock`）均带有 14px 定宽居中插槽 `<RowIconSlot>` 与 8px 间距（`gap-2`），其文本起始列恒定位于 **$22\text{px}$** 纵轴；
+   - 任务书与结果摘要分段块（`SubagentSection bare`）通过 `ml-[6px] border-l-2 border-accent/40 pl-3.5`（$6 + 2 + 14 = 22\text{px}$）排版，文本同样起始于 **$22\text{px}$**；
+   - 手风琴展开内部（`ToolGroup` / `ThinkingBlock`）同样挂载 `ml-[6px] border-l-2 pl-3.5`，内容亦从 **$22\text{px}$** 起始；
+   - 唯独过程流直接回复正文（`MarkdownBody` / `LongBodyText`）此前直接以 `<div className="md-body max-w-none text-[13px]">` 渲染，无左内边距（起始于 $0\text{px}$），导致正文比卡内所有其他文本列向左突出了整整 $22\text{px}$。
+2. **边缘逼仄感**：
+   - `SubagentTranscript` 容器自带 `px-3`（$12\text{px}$）内边距，起始于 $0\text{px}$ 的正文距卡片左外边框仅有 $12\text{px}$，在深色卡片衬底上显得极其拥挤逼仄，阅读时产生明显的左、右视觉锯齿来回跳动。
+
+### 12.2 解决方案（`src/renderer/src/components/SubagentTranscript.tsx`）
+
+在 `MarkdownBody` 容器上添加 `pl-[22px]`：
+```tsx
+function MarkdownBody({ text }: { text: string }): JSX.Element {
+  return (
+    <div className="md-body max-w-none text-[13px] pl-[22px]">
+      <MdFenceScope text={repairStrayFence(text)}>
+        <ReactMarkdown remarkPlugins={defaultRemarkPlugins} urlTransform={markdownUrlTransform} rehypePlugins={defaultRehypePlugins} components={{ pre: MdPre }}>
+          {repairStrayFence(text)}
+        </ReactMarkdown>
+      </MdFenceScope>
+    </div>
+  );
+}
+```
+- **纵向贯通对齐**：普通回复正文首字与工具调用文本（`Ran N commands` / `ToolName`）、思考行文本（`Thought`）及分段块文本左边缘在 $22\text{px}$ 绝对对齐；
+- **舒适呼吸空间**：左侧与工具图标槽形成 $22\text{px}$ 视觉留白，叠加外层容器内边距后距卡片左边框达到 $34\text{px}$，彻底根除贴边压迫感；
+- **全屏模态同构**：全屏模态窗口（`SubagentTranscriptModal`）同样复用 `SubagentTranscriptBody`，过程流长正文与折叠展开均继承同一纵向对齐基准。
+
+### 12.3 研发与设计规范沉淀
+
+在根目录 `AGENTS.md` 沉淀第 305 条强制契约：
+- **桌面端子代理卡过程流正文左侧对齐与留白呼吸契约（强制）**：子代理卡过程流（`SubagentTranscriptBody`）中，工具行（`RowIconSlot` 14px + `gap-2` 8px = 22px）、思考行（`ThinkingBlock`）、分段块（`SubagentSection bare` 22px）与长正文折叠按钮的文本起始列均恒定在 22px 纵轴；过程流直接回复正文（`MarkdownBody` / `LongBodyText`）必须显式挂载 `pl-[22px]`，使正文首字与工具调用文本起始列绝对贯通对齐，左侧留出与工具图标槽同宽的视觉留白（加上外层 `px-3` 共形成 34px 呼吸缓冲带），严禁正文在 0px 裸露排版导致向左突出及紧贴卡片左边框产生逼仄感。
+
+### 12.4 验证
+
+1. **单测覆盖与能红自检（契约 203）**：
+   - 新增 `src/renderer/src/components/SubagentTranscript.layout.test.tsx`，覆盖短文本与长文本折叠展开后 `pl-[22px]` 挂载与文本列对齐断言（2/2 PASS）；
+   - 变异自检：故意移除 `pl-[22px]` 跑测，2 项断言全部准确变红报错，还原后全绿；
+   - 关联套件 `SubagentTranscript.*` 3 文件 22 项测试全绿。
+2. **工程门禁与类型检查**：
+   - `npm run scope:check` 通过；
+   - `npm run typecheck`（Node + Web + Mobile + 四道静态 AST 规则）零错误全通过。
