@@ -78,4 +78,43 @@ describe('主题语义色 token 完备性', () => {
   it('桌面 · 浅色米色肤确实定义了 --warn（历史漏定义回归点）', () => {
     expect(effectiveVars(DESKTOP_CSS, [':root']).has('--warn')).toBe(true);
   });
+
+  it('桌面浅色（米色与白色）下 --bg-active 与 --bg-canvas 具有显著可视对比度（≥1.2:1，杜绝高亮不可辨）', () => {
+    const parseHex = (hex: string): [number, number, number] => {
+      const h = hex.replace('#', '').trim();
+      return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
+    };
+    const relLum = ([r, g, b]: [number, number, number]): number => {
+      const sRGB = [r, g, b].map((v) => {
+        const c = v / 255;
+        return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+      });
+      return 0.2126 * sRGB[0]! + 0.7152 * sRGB[1]! + 0.0722 * sRGB[2]!;
+    };
+    const contrastRatio = (hex1: string, hex2: string): number => {
+      const l1 = relLum(parseHex(hex1));
+      const l2 = relLum(parseHex(hex2));
+      return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+    };
+    const extractVar = (layer: string, varName: string): string => {
+      const all = blocks(DESKTOP_CSS);
+      for (const b of all) {
+        if (b.selectors.includes(layer)) {
+          const m = new RegExp(`${varName}\\s*:\\s*([^;]+);`).exec(b.body);
+          if (m) return m[1]!.trim();
+        }
+      }
+      throw new Error(`missing ${varName} in ${layer}`);
+    };
+
+    // 米色浅色
+    const rootCanvas = extractVar(':root', '--bg-canvas');
+    const rootActive = extractVar(':root', '--bg-active');
+    expect(contrastRatio(rootCanvas, rootActive)).toBeGreaterThanOrEqual(1.2);
+
+    // 纯白肤
+    const whiteCanvas = extractVar("[data-mode='white']", '--bg-canvas');
+    const whiteActive = extractVar("[data-mode='white']", '--bg-active');
+    expect(contrastRatio(whiteCanvas, whiteActive)).toBeGreaterThanOrEqual(1.2);
+  });
 });

@@ -20,7 +20,7 @@ import { ChevronDown, ChevronRight, Code2, Eye, ExternalLink, MessageSquarePlus,
 import { LANG_BY_EXT } from '@shared/highlightLangs';
 import type { CodeSelection } from '@shared/types';
 import type { GitBaseContent } from '@shared/ipc';
-import { useChatStore, type FilePreviewViewState } from '../../store/chatStore';
+import { useChatStore, pathKeyEq, type FilePreviewViewState } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { FileLabel } from '../changedFilePath';
 import { translate, useT, type MsgKey, type TParams } from '../../i18n';
@@ -59,6 +59,40 @@ const GIT_BADGE_CLS: Record<string, string> = {
 const IMG_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'ico', 'avif', 'svg']);
 
 const EMPTY_STICKY: Array<{ ln: number; text: string }> = [];
+
+/**
+ * 外部改盘监视的订阅登记表（模块级单例）。
+ *
+ * 为什么不是每个 FilePreview 各调一次 `fsWatch`：该通道是**覆盖式**语义
+ * （主进程按 webContents 归属整批替换订阅集），而多个会话/多份 ChatView 可能
+ * 同时挂载各自的 FilePreview —— 各自覆盖式声明会互相把对方的订阅挤掉，表现为
+ * 「只有最后打开的那个文件能实时刷新」。这里在渲染层先归并成全集再声明一次。
+ */
+const watchRegistry = new Map<string, number>();
+let watchPushTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 归并后的订阅集推给主进程（微任务级合并：同一拍内多个实例挂载/卸载只发一次）。 */
+function flushWatchRegistry(): void {
+  watchPushTimer = null;
+  // 老版本 preload / 测试桩可能没有这个通道：缺了就静默降级为「无实时刷新」，
+  // 绝不能因为一个可选增强把预览整个打挂（手动切文件重开仍然照常工作）。
+  void window.cyberslots.fsWatch?.([...watchRegistry.keys()]);
+}
+
+function retainWatch(path: string): void {
+  watchRegistry.set(path, (watchRegistry.get(path) ?? 0) + 1);
+  if (watchPushTimer) clearTimeout(watchPushTimer);
+  watchPushTimer = setTimeout(flushWatchRegistry, 0);
+}
+
+function releaseWatch(path: string): void {
+  const n = watchRegistry.get(path);
+  if (n === undefined) return;
+  if (n > 1) watchRegistry.set(path, n - 1);
+  else watchRegistry.delete(path);
+  if (watchPushTimer) clearTimeout(watchPushTimer);
+  watchPushTimer = setTimeout(flushWatchRegistry, 0);
+}
 
 /** 大文件预览 highlight.js 全量高亮的上限。视口虚拟化已解决 DOM 渲染开销，
  *  唯一成本是 hljs 的一次性解析——512KB JSON 约 2-3s，可接受（useMemo）。
@@ -135,6 +169,9 @@ interface Props {
   reloadKey?: string;
   /** 打开时滚动到的行号（AI 文件链接 path:line）；1-based，未提供不跳转。 */
   initialLine?: number;
+  /** initialLine 的重触发信号（工作区搜索点击命中行）：同行重复点击也要重新跳转，
+   *  nonce 变化即新请求；reload 同步时 nonce 不变，不重复拉回旧行。 */
+  initialLineNonce?: number;
   /** 所在 WorkspacePanel 被其他 tab 隐藏时保持挂载；隐藏时关闭浮层/搜索并停用快捷键。 */
   hidden?: boolean;
   onClose: () => void;
@@ -183,7 +220,7 @@ const CM_THEME = EditorView.theme({
   // 颜色走 CSS 变量，data-mode 切换时深浅色自动跟随。
   // 验证方法：进入文件编辑态后，DevTools 检查 .cm-activeLineGutter 的 computed
   // background 应为 var(--bg-active) 而非 #e2f2ff / #222227；切浅/深主题应分别看到
-  // #ece8d7 / #363330（而不是两边都是同一个浅蓝）。
+  // #dad2c0 / #363330（而不是两边都是同一个浅蓝）。
   '& .cm-lineNumbers .cm-activeLineGutter': {
     backgroundColor: 'var(--bg-active)',
     color: 'var(--ink)',
@@ -1017,7 +1054,7 @@ function buildLineMarkers(
   return { deco: deco.finish(), markers: markers.finish() };
 }
 
-export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, hidden = false, onClose }: Props): JSX.Element {
+export default function FilePreview({ path, root, showRootName, sessionId, reloadKey, initialLine, initialLineNonce, hidden = false, onClose }: Props): JSX.Element {
   const t = useT();
   const [text, setText] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
@@ -1048,6 +1085,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const loadedPathRef = useRef<string | null>(null);
   /** 非文本文件（图片/二进制）：reload 同步跳过（不能当文本读盘）。 */
   const nonTextRef = useRef(false);
+  /** 外部改盘信号（主进程 fs:file-changed 推送）：递增即重取 git 基准 + 重读正文。
+   *  与 reloadKey 分开是因为语义不同 —— reloadKey 是「AI 正在改」，本信号是
+   *  「盘上已经不是我们看到的那份」，两者都要刷新但触发源与节流口径无关。 */
+  const [externalNonce, setExternalNonce] = useState(0);
   /** 磁盘上的文件已不存在（orphan 态）。与 dirty **正交**：删除是外部事件而非
    *  本地编辑，故不置 dirty；内容一律保留（VS Code TextFileEditorModel 同语义）。
    *  不持久化——切会话/折叠 dock 重挂载后由 [path] 读盘失败 + 存在性探针自愈。 */
@@ -1092,6 +1133,10 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   draftRef.current = draft;
   const textRef = useRef(text);
   textRef.current = text;
+  /** 最新 mode：reloadFromDisk 由长驻订阅（外部变更推送）触发，
+   *  闭包里捕获的 mode 会是挂载期快照，必须走 ref 读当前值。 */
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
   const sessionPathRef = useRef({ sessionId, path });
   sessionPathRef.current = { sessionId, path };
   /** onClose 的稳定引用：探针回调（异步，可能晚于一次渲染）里要用最新回调。 */
@@ -1110,10 +1155,23 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   lineDiffRef.current = lineDiff;
 
   // 拉取 git 基准：切文件时清零旧标记，到达后按当前草稿重算。
+  //
+  // 为什么依赖 externalNonce：git 基准（HEAD 内容 + 文件级状态码）是**磁盘事实**，
+  // 不只是「打开那一刻的事实」——后台引擎把干净文件改成 M、或把 M 的文件提交掉，
+  // 状态码与基准都会变。此前这里只依赖 [root, path]，于是外部改盘后 gutter 与
+  // 状态徽标长期陈旧，必须关掉文件重开才对（用户实测复现）。对齐 VS Code：
+  // quick diff 在「工作树变化」事件上重算（quickDiffModel.ts 的
+  // `provider.onDidChangeResources → triggerDiff`），而不是只算一次。
+  const gitBasePathRef = useRef<string | null>(null);
   useEffect(() => {
     let alive = true;
-    setGitBase(null);
-    lineDiffRef.current = EMPTY_LINE_DIFF;
+    // 只在**换文件**时清零：外部改盘的刷新必须保留旧标记直到新基准到达，
+    // 否则每次保存都会看到 gutter 色条闪一下再回来。
+    if (gitBasePathRef.current !== path) {
+      gitBasePathRef.current = path;
+      setGitBase(null);
+      lineDiffRef.current = EMPTY_LINE_DIFF;
+    }
     void window.cyberslots.gitBaseContent(root, path).then((g) => {
       if (!alive) return;
       setGitBase(g);
@@ -1123,7 +1181,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     return () => {
       alive = false;
     };
-  }, [root, path]);
+  }, [root, path, externalNonce]);
 
   // 编辑语言按扩展名匹配（language-data 内含 js/ts/py/rs/yaml/html/md 等），
   // 首次进入编辑时短暂异步加载，之后复用。
@@ -1259,40 +1317,6 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     });
   }, [sessionId, path, mode, draft, text, imageUrl, binary]);
 
-  // AI 改动/回退后重新读盘 — 实时同步预览。编辑模式不覆盖未保存草稿；
-  // 首渲染跳过（交由上面的 [path] 效果加载）。
-  const firstRef = useRef(true);
-  useEffect(() => {
-    if (reloadKey === undefined) return;
-    if (firstRef.current) {
-      firstRef.current = false;
-      return;
-    }
-    if (nonTextRef.current) return; // 图片/二进制不当文本重读
-    window.cyberslots
-      .fsRead(path, fullLoadedRef.current)
-      .then((f) => {
-        // 读盘成功 = 文件确实还在 → 无条件解除 orphan（含下面提前 return 的脏编辑
-        // 分支：否则 orphan 期间被外部重建时会留下「已删除」横幅 + 文件名划线）。
-        setDeleted(false);
-        // 编辑模式且有未保存改动：磁盘也变了 → 冲突，不覆盖草稿，弹提示条。
-        if (mode === 'edit' && draft !== text) {
-          if (f.text !== text) setConflict(f.text);
-          return;
-        }
-        setText(f.text);
-        setDraft(f.text);
-        setTruncated(f.truncated);
-        setExt(f.ext);
-      })
-      .catch(() => {
-        // 读盘失败：可能是文件被删（应用内删除信号 / AI shell rm / 回退），
-        // 也可能是权限/占用等暂时性错误。走存在性探针区分，只对「确定不存在」
-        // 收尾——干净则关闭，有未保存改动则进 orphan 态保留内容。
-        void confirmGone().then((gone) => { if (gone) handleConfirmedGone(); });
-      });
-  }, [reloadKey]);
-
   /** 有未保存改动（草稿 ≠ 最近一次读盘/保存的内容）。字符串比较先比长度，开销可忽略。 */
   const dirty = text !== null && draft !== text;
 
@@ -1372,6 +1396,91 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     useChatStore.getState().setFilePreviewView(sessionId, path, undefined);
     onCloseRef.current();
   }, [sessionId, path]);
+
+  /** 重新读盘（AI 改动 / 回退 / 外部改盘共用）。编辑模式不覆盖未保存草稿；
+   *  读盘失败走存在性探针，只对「确定不存在」收尾（干净关闭 / 脏进 orphan）。
+   *
+   *  一律走 ref 读最新值：本回调被多个 effect 触发（reloadKey、外部变更推送），
+   *  闭包捕获的 mode/draft/text 在长驻订阅里会是挂载期的陈旧快照。 */
+  const reloadFromDisk = useCallback((): void => {
+    if (nonTextRef.current) return; // 图片/二进制不当文本重读
+    const p = sessionPathRef.current.path;
+    void window.cyberslots
+      .fsRead(p, fullLoadedRef.current)
+      .then((f) => {
+        // 在途期间切了文件：本结果属于旧文件，绝不能灌进新文件视图。
+        if (sessionPathRef.current.path !== p) return;
+        // 读盘成功 = 文件确实还在 → 无条件解除 orphan（含下面提前 return 的脏编辑
+        // 分支：否则 orphan 期间被外部重建时会留下「已删除」横幅 + 文件名划线）。
+        setDeleted(false);
+        // 编辑模式且有未保存改动：磁盘也变了 → 冲突，不覆盖草稿，弹提示条。
+        if (modeRef.current === 'edit' && draftRef.current !== textRef.current) {
+          if (f.text !== textRef.current) setConflict(f.text);
+          return;
+        }
+        setText(f.text);
+        setDraft(f.text);
+        setTruncated(f.truncated);
+        setExt(f.ext);
+      })
+      .catch(() => {
+        // 读盘失败：可能是文件被删（应用内删除信号 / AI shell rm / 回退），
+        // 也可能是权限/占用等暂时性错误。走存在性探针区分，只对「确定不存在」
+        // 收尾——干净则关闭，有未保存改动则进 orphan 态保留内容。
+        if (sessionPathRef.current.path !== p) return;
+        void confirmGone().then((gone) => { if (gone) handleConfirmedGone(); });
+      });
+  }, [confirmGone, handleConfirmedGone]);
+  /** 稳定引用：两个触发 effect（reloadKey / 外部推送）只按各自的 nonce 重跑。
+   *  直接把 reloadFromDisk 放进依赖数组会让它在 path 变化时也换身份 ——
+   *  切文件会连带多打一次 fsRead（[path] 主效果已经读过一次）。 */
+  const reloadRef = useRef(reloadFromDisk);
+  reloadRef.current = reloadFromDisk;
+
+  // AI 改动/回退后重新读盘 — 实时同步预览。
+  // 首渲染跳过（交由上面的 [path] 效果加载）。
+  const firstRef = useRef(true);
+  useEffect(() => {
+    if (reloadKey === undefined) return;
+    if (firstRef.current) {
+      firstRef.current = false;
+      return;
+    }
+    reloadRef.current();
+  }, [reloadKey]);
+
+  // 外部改盘 → 重读正文。git 基准由上面的 [externalNonce] 效果一并重取，
+  // 两者同拍刷新，gutter 与正文不会互相错位。首渲染跳过（同上）。
+  const externalFirstRef = useRef(true);
+  useEffect(() => {
+    if (externalFirstRef.current) {
+      externalFirstRef.current = false;
+      return;
+    }
+    reloadRef.current();
+  }, [externalNonce]);
+
+  // 订阅「本文件被外部改盘」：声明式登记（模块级归并，见 watchRegistry），
+  // 主进程按父目录共享 watcher + stat 指纹确认 + 去抖后推 fs:file-changed。
+  // 命中本文件即递增 externalNonce —— 该信号同时驱动 git 基准重取（gutter /
+  // 状态徽标）与正文重读，因此后台引擎改完盘**不需要关掉文件重开**。
+  //
+  // 隐藏（非当前 tab）时照常订阅：切回 files tab 那一刻必须已是新内容，
+  // 而不是先看到陈旧正文再等一次刷新。
+  useEffect(() => {
+    const abs = path;
+    retainWatch(abs);
+    // 同 flushWatchRegistry：通道缺失时降级为「无实时刷新」，不抛。
+    const off = window.cyberslots.onFsFileChanged?.((paths) => {
+      // 路径比较走 store 的大小写不敏感口径（Windows 盘符/大小写混用）。
+      if (!paths.some((p) => pathKeyEq(p, abs))) return;
+      setExternalNonce((n) => n + 1);
+    });
+    return () => {
+      off?.();
+      releaseWatch(abs);
+    };
+  }, [path]);
 
   // 外部删除感知（资源管理器/git 操作删；应用内删除走 fsEvents 信号，不经此）。
   // 与 FileTree 同款：窗口获得焦点 / 从后台切回时节流探测一次（2s）。
@@ -1675,8 +1784,11 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
   const addSelection = useChatStore((s) => s.addSelection);
   /** 当前文档行数（编辑中随草稿实时变），供 DiffOverview 比例映射。 */
   const totalLines = useMemo(() => countTextLines(draft), [draft]);
+  /** 代码视图（源码/编辑态）：横向滚动条需要加宽命中区（见 .pv-code-scroll）。
+   *  Markdown/HTML 渲染预览是流式排版、不横向滚动，不加。 */
+  const codeScroll = !(canPreview && mode === 'preview');
   const showDiffOverview =
-    text !== null && (lineDiff.rows.size > 0 || lineDiff.dels.size > 0) && !(canPreview && mode === 'preview');
+    text !== null && (lineDiff.rows.size > 0 || lineDiff.dels.size > 0) && codeScroll;
   /** 点击概览条竖条跳转：编辑态走 CodeMirror scrollIntoView；源码态按行高比例滚。 */
   const jumpToLine = useCallback(
     (line: number): void => {
@@ -1695,14 +1807,31 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
     [mode],
   );
 
-  /** initialLine 只消费一次：reload 同步不应再次把用户拉回旧行。 */
-  const initialLineHandledRef = useRef(false);
+  /** initialLine 消费去重键（path:line:nonce）：同文件不同行、同行重复点击
+   *  都要重新跳转；reload 同步（text 变、key 不变）不重复拉回旧行。
+   *  跳转后目标行脉冲高亮（search-flash）：虚拟滚动的行渲染有延迟，多时间点重试。 */
+  const initialLineHandledRef = useRef('');
   useEffect(() => {
-    if (!initialLine || text === null || initialLineHandledRef.current) return;
-    initialLineHandledRef.current = true;
-    const timer = setTimeout(() => jumpToLine(initialLine), 80);
-    return () => clearTimeout(timer);
-  }, [initialLine, text, jumpToLine]);
+    if (!initialLine || text === null) return;
+    const key = `${path}:${initialLine}:${initialLineNonce ?? 0}`;
+    if (initialLineHandledRef.current === key) return;
+    initialLineHandledRef.current = key;
+    const flashRow = (): void => {
+      const row = contentScrollRef.current?.querySelector<HTMLElement>(`[data-ln="${initialLine}"]`);
+      if (!row || row.dataset.searchFlashed) return;
+      row.dataset.searchFlashed = '1';
+      row.classList.add('search-flash');
+      setTimeout(() => {
+        row.classList.remove('search-flash');
+        delete row.dataset.searchFlashed;
+      }, 2100);
+    };
+    const timers = [80, 400, 900, 1600].map((delay) => setTimeout(() => {
+      if (delay === 80) jumpToLine(initialLine);
+      flashRow();
+    }, delay));
+    return () => timers.forEach(clearTimeout);
+  }, [initialLine, initialLineNonce, text, jumpToLine, path]);
 
   const editExtensions = useMemo(
     () => [
@@ -1983,7 +2112,7 @@ export default function FilePreview({ path, root, showRootName, sessionId, reloa
             focusNonce={findFocusNonce}
           />
         )}
-        <div ref={contentScrollRef} className="h-full overflow-auto">
+        <div ref={contentScrollRef} className={`h-full overflow-auto${codeScroll ? ' pv-code-scroll' : ''}`}>
           {imageUrl ? (
             <div className="flex h-full items-center justify-center p-4">
               <img src={imageUrl} alt={fileName} className="max-h-full max-w-full object-contain" />
@@ -2919,7 +3048,13 @@ function DiffOverview({ lineDiff, total, onJump }: { lineDiff: LineDiff; total: 
   const KIND_LABEL = { add: t('fpDiffAdd'), mod: t('fpDiffMod'), del: t('fpDiffDel') } as const;
 
   return (
-    <div ref={ref} className="pointer-events-none absolute bottom-2 right-2 top-2 z-10 w-[3px]">
+    // 下缘让开加宽后的横向滚动条命中区（否则最后几像素的竖条被条带盖住、
+    // 既看不全也点不到）。高度取「真正可见的代码区」，比例映射也更准。
+    <div
+      ref={ref}
+      className="pointer-events-none absolute right-2 top-2 z-10 w-[3px]"
+      style={{ bottom: 'calc(var(--code-scrollbar-hit, 12px) + 2px)' }}
+    >
       {step > 0 &&
         marks.map((m, i) => {
           const h = Math.max(m.kind === 'del' ? 2 : 3, (m.to - m.from + 1) * step);

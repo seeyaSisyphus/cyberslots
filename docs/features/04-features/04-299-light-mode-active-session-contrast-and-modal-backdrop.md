@@ -1,0 +1,89 @@
+# 04-299 浅色模式侧栏选中会话高亮对比度与全应用模态毛玻璃遮罩规范
+
+## 1. 概述与用户诉求
+
+在桌面客户端浅色模式（米色与纯白主题）下，用户反馈两大视觉辨识度与美观度问题：
+1. **侧栏选中态不可见**：用户附截图反馈「浅色模式看不出来哪个对话是高亮的」，侧栏会话列表中当前选中的会话与未选中的普通会话几乎完全无法从视觉上区分。
+2. **对话区模态遮罩污浊割裂**：用户打开「确认回退」（`UndoConfirmDialog`）弹窗时附截图反馈「浅色这对话区蒙层也太丑了」，会话列浮层背景呈现为一块突兀、生硬的泥浆水泥灰（`#b2b0a8`），底层文字锐利显露且严重污染浅色底色氛围。
+
+经排查，上述两处均属于**浅色模式视觉阶梯对比度塌缩与遮罩缺乏景深模糊的系统性设计遗漏**，本功能点完成全链路修复与统一规范收口。
+
+---
+
+## 2. 根因分析
+
+### ① 侧栏选中态对比度塌缩（1.040:1）
+- **画布与高亮色阶重叠**：桌面侧栏直接绘制于窗口画布 `--bg-canvas` 之上（`:root` 米色肤下为 `#f0ecdf`，RGB 240, 236, 223）。此前 `:root` 将 `--bg-active` 定义为 `#ece8d7`（RGB 236, 232, 215），两者仅相差 4 个 RGB 阶度，对比度低至 **1.040:1**（肉眼分辨阈值之外）；纯白模式（`[data-mode='white']`）下画布 `#ececec` 与旧激活态 `#e4e4e4` 仅差 8 阶度（对比度 **1.076:1**）。
+- **缺乏排版与立体层次**：`SessionRow` 选中态仅切换 `bg-bg-active`，标题字重仍为平铺的 `font-normal`，且无任何阴影或边框层叠，在浅色环境下彻底隐形。
+
+### ② 纯黑 30% 遮罩摧毁浅色底感（水泥灰污浊感）
+- **色调污染**：会话列弹窗（`UndoConfirmDialog`、`Composer` 计划/目标弹窗等）通过 `ColumnOverlay` 挂载在会话列宿主（`columnHostRef`）。此前遮罩硬编码为 `bg-black/30`（`rgba(0, 0, 0, 0.3)`），叠加在暖奶油底色（`#fffcf0`）上时，纯黑强行压暗暖相，调和产出灰黑混浊的冷灰泥浆色（`#b2b0a8`）。
+- **缺乏毛玻璃景深模糊（0 blur）**：无 `backdrop-filter` 介入，底层代码与正文 100% 锐利透出却被暗色污染，导致弹窗背后像蒙了一层脏抹布水，既干扰前景阅读，又破坏了界面的现代通透感。
+- **缺乏微动画**：部分弹窗缺少 `overlay-fade-in` 与 `modal-scale-in`，硬切出现破坏平滑度。
+
+---
+
+## 3. 设计方案与落地实现
+
+### ① 修正浅色主题 `--bg-active` 色阶（`src/renderer/src/styles/index.css`）
+- **米色浅色（`:root`）**：`--bg-active` 由 `#ece8d7` 调优为 `#dad2c0`（RGB 218, 210, 192）：
+  - 相对画布 `#f0ecdf` 对比度升至 **1.273:1**（亮度差 27%），高亮轮廓分明。
+  - 相对主墨色文字 `#37352f` 保持 **8.15:1**，远超 WCAG AAA 级（$\ge 7:1$）文本可读性标准。
+- **纯白肤（`[data-mode='white']`）**：`--bg-active` 由 `#e4e4e4` 调优为 `#d6d6d6`（RGB 214, 214, 214），相对画布 `#ececec` 对比度升至 **1.233:1**。
+- **全局受益面**：侧栏选中卡片、侧栏 `archivedCount` 徽标、设置页 `navPill` 高亮胶囊、搜索模式切换胶囊、`BackToBottom` 回底胶囊及代码编辑器当前行号高亮等全链路同步获得清晰层次。
+
+### ② 会话行选中态字重微投影聚焦（`src/renderer/src/components/Sidebar.tsx`）
+- 会话交互卡片（`SessionRow`）选中态挂载 `bg-bg-active font-medium shadow-sm`：
+  - `font-medium`：赋予当前激活会话标题明确的字重视觉焦点。
+  - `shadow-sm`：注入 $1\text{px}$ 细腻微投影（`rgba(0,0,0,0.05)`），在浅色画布上浮现微卡片悬浮层次，且 0 布局位移。
+- `RowIndicator` 时间文本显式补充 `font-normal`，避免元信息字重被父级误加粗。
+
+### ③ 全应用通用模态弹窗遮罩规范（`src/renderer/src/styles/index.css`）
+在 `index.css` 建立 `.modal-backdrop` 基础类：
+```css
+/* ============ 全应用通用模态弹窗遮罩（双肤自适应 + 柔和毛玻璃）============
+   浅色/白色模式：10% 纯黑微遮罩 + 4px 柔和模糊，保留底色暖相光感，消除水泥灰污浊感；
+   暗色模式：45% 纯黑遮罩 + 4px 柔和模糊，压暗正文文字，突出前景卡片。 */
+.modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.10);
+  backdrop-filter: blur(4px);
+  -webkit-backdrop-filter: blur(4px);
+}
+
+[data-mode='dark'] .modal-backdrop {
+  background-color: rgba(0, 0, 0, 0.45);
+}
+```
+
+### ④ 弹窗全面接入与动效收口
+- **`UndoConfirmDialog.tsx`（用户截图现场）**：
+  - 遮罩升级为 `modal-backdrop overlay-fade-in`，平滑淡入淡出。
+  - 弹窗卡片挂载 `modal-scale-in`，中心微弹入场。
+  - 右上角关闭按钮补齐 `active:scale-95` 与 `aria-label`（对齐契约 234）。
+- **`DialogFrame.tsx`**：默认遮罩 `backdropClassName` 升级为 `modal-backdrop`，让所有基于 `DialogFrame` 的弹窗自动受益。
+- **`Composer.tsx`**：满窗提问、目标删除、长文编辑等会话区浮层同步换用 `modal-backdrop` 与 `modal-scale-in`。
+- **`SessionWorkspaceDialog.tsx` & `MessageItem.tsx`**：浮层遮罩统一收拢为 `modal-backdrop`。
+
+---
+
+## 4. 研发规范沉淀
+
+在根目录 `AGENTS.md` 沉淀第 289 条契约：
+**浅色模式侧栏选中高亮与全应用模态毛玻璃遮罩契约（强制）**：桌面侧栏会话卡片（`SessionRow`）选中态必须保持显著可见对比度（`--bg-active` 在米色 `:root` 与纯白 `[data-mode='white']` 下相对 `--bg-canvas` 对比度必须 $\ge 1.2:1$，且选中卡片挂载 `bg-bg-active font-medium shadow-sm`，相对时间保持 `font-normal`，严禁仅依靠 1.04:1 微弱色阶导致高亮隐形）；全应用模态弹窗与会话浮层遮罩一律统一采用自适应毛玻璃类名 `.modal-backdrop`（浅色/白色模式采用 `rgba(0, 0, 0, 0.10)` 极淡微遮罩 + `backdrop-filter: blur(4px)` 保留底色暖相环境光并柔和虚化底层代码正文、暗色模式自适应 `rgba(0, 0, 0, 0.45)` + `blur(4px)`），严禁在浅色模式下裸用无模糊的 `bg-black/30` 将底色压成水泥灰泥浆色污损界面，弹窗本体统一接入 `overlay-fade-in` 与 `modal-scale-in` 平滑过渡。
+
+---
+
+## 5. 效果对比与验证
+
+| 模块 | 改动前 | 改动后 |
+|---|---|---|
+| **侧栏选中会话背景** | `#ece8d7`（对比度 1.04:1），几乎与底色同色 | `#dad2c0`（对比度 1.27:1），轮廓清晰醒目 |
+| **侧栏选中文字** | `font-normal`，与普通行无异 | `font-medium` + `shadow-sm`，焦点突出立体 |
+| **会话区弹窗蒙层** | `bg-black/30` 无模糊，冷灰污浊泥浆色 | `rgba(0,0,0,0.1)` + `blur(4px)`，通透温润微霜 |
+| **弹窗入场效果** | 硬切突现 | `overlay-fade-in` + `modal-scale-in` 优雅过渡 |
+
+### 自动化测试保障
+1. `src/renderer/src/styles/themeTokens.test.ts`：新增浅色（米色与白色）下 `--bg-active` 相对 `--bg-canvas` 对比度 $\ge 1.2:1$ 的硬性断言（7/7 PASS）。
+2. `src/renderer/src/components/Sidebar.arrange.test.tsx`：断言选中态卡片挂载 `bg-bg-active`、`font-medium` 与 `shadow-sm`，非选中态无此类名（27/27 PASS）。
+3. 全工程 `npm run typecheck`（Node + Web + Mobile + 4 道 AST 静态守卫）：0 错误。
+4. `npm run scope:check`：改动面全部通过。

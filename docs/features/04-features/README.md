@@ -1,4 +1,4 @@
-本章 281 个功能模块（编号至 4.298）已按模块拆分为独立文件：
+本章 282 个功能模块（编号至 4.299）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -289,3 +289,4 @@
 | 4.296 多目标批量自动任务编排与运行台账（双端同构 · 串行 Lazy Fork 与并发窗口信号量 · 目标集实时对账 · 退出中断常驻恢复卡 · 契约 30/32/98/184/286） | [04-296-multi-target-batch-automations-and-run-ledger.md](04-296-multi-target-batch-automations-and-run-ledger.md) |
 | 4.297 跨端非交互层复用体系与 check-reuse 守门机制（纯逻辑/纯数据唯一真源 · 纯函数下沉 @shared · 契约性分叉白名单 · R1 重复定义与 R2 共享纯净性 AST 守卫 · 契约 24/202） | [04-297-cross-end-shared-modules-and-check-reuse-guard.md](04-297-cross-end-shared-modules-and-check-reuse-guard.md) |
 | 4.298 新建工作区多目录主 CWD 切换与极简交互（双端去常驻按钮列 · 移动端整行点选直接切换主目录置顶 + 触感反馈 · 桌面端整行点选及悬停快捷设为默认 · 自动命名联动与删除事件隔离 · 契约 288） | [04-298-workspace-create-primary-cwd-switching.md](04-298-workspace-create-primary-cwd-switching.md) |
+| 4.299 浅色模式侧栏选中会话高亮对比度与全应用模态毛玻璃遮罩规范（--bg-active 色阶重塑 · SessionRow 字重微投影聚焦 · .modal-backdrop 消除水泥灰泥浆色 · 契约 289） | [04-299-light-mode-active-session-contrast-and-modal-backdrop.md](04-299-light-mode-active-session-contrast-and-modal-backdrop.md) |

@@ -71,7 +71,7 @@ import RaceStatusPill, { activeComposerRace, racesForComposer } from './race/Rac
 import ChipInput, { type ChipInputHandle } from './ChipInput';
 import SlashMenu from './SlashMenu';
 import AtFileMenu from './AtFileMenu';
-import { isAnnotationSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
+import { isAnnotationSelection, isRaceArtifactSelection, isTerminalSelection, selectionLineCount, selectionRangeLabel } from '../selections';
 import { CLAUDE_EFFORTS, EFFORTS, OMP_BASE_EFFORTS, resolveEffectiveEffort } from '../effort';
 import { activeFirstRoots } from '../workspaceContext';
 import { OMP_PROVIDER_LABELS, modelDisplayLabel } from './race/modelCatalogs';
@@ -750,9 +750,18 @@ export default function Composer({ sessionId }: { sessionId: string }): JSX.Elem
       for (const s of added) {
         if (isAnnotationSelection(s)) {
           chipRef.current?.insertAnnotationChip(s, t('annChipLabel', { text: s.instruction }));
+           continue;
+         }
+        if (isRaceArtifactSelection(s)) {
+          chipRef.current?.insertSelectionChip({
+            id: s.id,
+            fileName: s.title,
+            rangeLabel: s.roleLabel ? ` (${s.roleLabel})` : '',
+            path: `race:${s.raceId}:${s.artifactKind}`,
+          });
           continue;
         }
-        chipRef.current?.insertSelectionChip({
+         chipRef.current?.insertSelectionChip({
           id: s.id,
           fileName: s.fileName,
           rangeLabel: isTerminalSelection(s) ? ` ${t('selLineCount', { n: selectionLineCount(s) })}` : selectionRangeLabel(s),
@@ -1579,7 +1588,7 @@ function QueuePanel({
                 </Tip>
               )}
               {item.selections && item.selections.length > 0 && (
-                <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : s.fileName)).join(', ')} side="bottom">
+                <Tip content={item.selections.map((s) => (isAnnotationSelection(s) ? s.instruction : isRaceArtifactSelection(s) ? s.title : s.fileName)).join(', ')} side="bottom">
                   <button
                     type="button"
                     onClick={(e) => {
@@ -3275,8 +3284,8 @@ function CtxFullDialog({
   const t = useT();
   useEscClose(true, onClose);
   return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30" onClick={onClose}>
-      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center modal-backdrop overlay-fade-in" onClick={onClose}>
+      <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <CircleAlert size={16} className="text-err" />
           {t('ctxFullTitle')}
@@ -3429,7 +3438,7 @@ export function GoalBar({ sessionId, onEdit }: { sessionId: string; onEdit: (ini
         <span className="shrink-0 font-medium leading-[19px] text-ink">{statusLabel}</span>
         {/* 轮次进度（dsh）：续跑轮次是它的唯一进度语义，直接进主行。 */}
         {goalRounds && (
-          <span className="shrink-0 font-mono text-[11px] leading-[19px] tabular-nums text-ink-soft">
+          <span className="shrink-0 font-sans text-[11px] leading-[19px] tabular-nums text-ink-soft">
             {goalRounds.label}
           </span>
         )}
@@ -3514,7 +3523,7 @@ function GoalDeleteDialog({
   };
 
   return (
-    <ColumnOverlay z="z-40" className={`flex items-center justify-center bg-black/30 ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
+    <ColumnOverlay z="z-40" className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
       <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Target size={15} className="text-accent" />
@@ -3894,8 +3903,8 @@ function ExpandDialog({
   }, []);
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
-    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-black/30">
-      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center modal-backdrop overlay-fade-in">
+      <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>
           <button onClick={onClose} className="flex h-7 w-7 items-center justify-center rounded-full text-ink-faint transition hover:bg-bg-hover hover:text-ink">

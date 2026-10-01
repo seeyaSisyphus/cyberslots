@@ -264,6 +264,21 @@ describe('SessionRow · 导轨线与卡片高亮解耦（层叠与缩进契约�
     await dispose();
   });
 
+  it('选中态卡片挂载 bg-bg-active、font-medium 与 shadow-sm 质感高亮，非选中态无此类名', async () => {
+    const activeRow = await renderRow({ active: true });
+    expect(activeRow.card.classList.contains('bg-bg-active')).toBe(true);
+    expect(activeRow.card.classList.contains('font-medium')).toBe(true);
+    expect(activeRow.card.classList.contains('shadow-sm')).toBe(true);
+    await activeRow.dispose();
+
+    const inactiveRow = await renderRow({ active: false });
+    expect(inactiveRow.card.classList.contains('bg-bg-active')).toBe(false);
+    expect(inactiveRow.card.classList.contains('font-medium')).toBe(false);
+    expect(inactiveRow.card.classList.contains('shadow-sm')).toBe(false);
+    expect(inactiveRow.card.classList.contains('hover:bg-bg-hover')).toBe(true);
+    await inactiveRow.dispose();
+  });
+
   it('折叠连接线绘制在卡片层内（卡片高亮盖不住它），且与下一层干线同轴', async () => {
     const { row, card, dispose } = await renderRow({
       depth: 2,
@@ -411,6 +426,141 @@ describe('SessionRow · 分支导轨流线弧度与图标紧密咬合契约', ()
     const placeholder = card.querySelector('span.w-\\[15px\\]');
     expect(placeholder).toBeTruthy();
 
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+});
+
+describe('SessionRow · 引擎图标呈现契约（有分支默认常驻，无分支悬浮淡入）', () => {
+  it('无分支普通行（!isBranch && !hasChildren）：左侧 15px 槽位内置引擎图标且平时透明（opacity-0）、悬浮原位淡入（group-hover:opacity-100）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <SessionRow
+          meta={A}
+          depth={0}
+          isBranch={false}
+          hasChildren={false}
+          active={false}
+          onClick={() => undefined}
+        />,
+      );
+    });
+
+    const card = host.querySelector('[data-session-id="A"] .cursor-pointer') as HTMLElement;
+    // 15px 占位槽存在，且具备悬浮淡入类名
+    const hoverSlot = card.querySelector('span.w-\\[15px\\]') as HTMLElement;
+    expect(hoverSlot).toBeTruthy();
+    expect(hoverSlot.className).toContain('opacity-0');
+    expect(hoverSlot.className).toContain('group-hover:opacity-100');
+
+    // 槽位内部包含 EngineIcon
+    const iconInSlot = hoverSlot.querySelector('svg');
+    expect(iconInSlot).toBeTruthy();
+
+    // 标题紧随 hover 槽，中间没有多余的常驻 EngineIcon
+    const title = card.querySelector('span.truncate');
+    expect(title).toBeTruthy();
+    expect(hoverSlot.nextElementSibling).toBe(title);
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('有子分支的父会话行（!isBranch && hasChildren）：左侧呈现折叠箭头，同时紧随常驻展示引擎图标（父子多引擎对称）', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <SessionRow
+          meta={A}
+          depth={0}
+          isBranch={false}
+          hasChildren
+          active={false}
+          onClick={() => undefined}
+        />,
+      );
+    });
+
+    const card = host.querySelector('[data-session-id="A"] .cursor-pointer') as HTMLElement;
+    // 左侧呈现 15px 折叠按钮（无 opacity-0 槽位）
+    const chevronBtn = card.querySelector('button.w-\\[15px\\]');
+    expect(chevronBtn).toBeTruthy();
+    expect(card.querySelector('span.w-\\[15px\\]')).toBeNull();
+
+    // 紧随折叠箭头常驻呈现 EngineIcon（位于折叠按钮和标题之间，非透明）
+    const chevronTip = chevronBtn?.closest('span') ?? chevronBtn;
+    const engineIcon = chevronTip?.nextElementSibling;
+    expect(engineIcon?.tagName.toLowerCase()).toBe('svg');
+    expect(engineIcon?.getAttribute('class') ?? '').toContain('text-ink-soft');
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('叶子分支行（isBranch && !hasChildren）：无 15px 槽位，默认常态展示引擎图标', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <SessionRow
+          meta={B}
+          depth={1}
+          isBranch
+          hasChildren={false}
+          active={false}
+          onClick={() => undefined}
+        />,
+      );
+    });
+
+    const card = host.querySelector('[data-session-id="B"] .cursor-pointer') as HTMLElement;
+    expect(card.querySelector('.w-\\[15px\\]')).toBeNull();
+    const firstSvg = card.querySelector('svg');
+    expect(firstSvg).toBeTruthy();
+    expect(firstSvg?.getAttribute('class') ?? '').toContain('text-ink-soft');
+    await act(async () => {
+      root.unmount();
+    });
+    host.remove();
+  });
+
+  it('多级分支中间父会话（isBranch && hasChildren）：左侧呈现折叠箭头，同时常驻展示自身引擎图标', async () => {
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    await act(async () => {
+      root.render(
+        <SessionRow
+          meta={B}
+          depth={1}
+          isBranch
+          hasChildren
+          active={false}
+          onClick={() => undefined}
+        />,
+      );
+    });
+
+    const card = host.querySelector('[data-session-id="B"] .cursor-pointer') as HTMLElement;
+    // 呈现折叠箭头
+    const chevronBtn = card.querySelector('button.w-\\[15px\\]');
+    expect(chevronBtn).toBeTruthy();
+
+    // 紧随其后呈现常驻自身的 EngineIcon
+    const chevronTip = chevronBtn?.closest('span') ?? chevronBtn;
+    const engineIcon = chevronTip?.nextElementSibling;
+    expect(engineIcon?.tagName.toLowerCase()).toBe('svg');
+    expect(engineIcon?.getAttribute('class') ?? '').toContain('text-ink-soft');
     await act(async () => {
       root.unmount();
     });

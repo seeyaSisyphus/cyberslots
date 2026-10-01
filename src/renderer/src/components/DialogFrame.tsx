@@ -37,7 +37,7 @@ export default function DialogFrame({
   onClose,
   z = 'z-40',
   className = '',
-  backdropClassName = 'bg-black/30',
+  backdropClassName = 'modal-backdrop',
   closeOnBackdrop = false,
   onEnter,
   ariaLabel,
