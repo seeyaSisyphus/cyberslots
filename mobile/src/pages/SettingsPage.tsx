@@ -16,6 +16,13 @@ import { isValidSubagentModel, subagentCapability } from '@shared/subagentCapabi
 // 移动端 EngineId 是 string 别名（跨进程协议值不做收窄），@shared 的判定按引擎
 // union 收窄 → 调用处显式断言；未知引擎由各函数自身兜底。
 import { ENGINE_LABELS, type EngineId as SharedEngineId } from '@shared/types';
+import {
+  DEFAULT_DEVICE_MONITOR_CONFIG,
+  DEVICE_DURATION_MAX_SEC,
+  DEVICE_DURATION_MIN_SEC,
+  DEVICE_THRESHOLD_MAX_PERCENT,
+  DEVICE_THRESHOLD_MIN_PERCENT,
+} from '@shared/deviceMetrics';
 
 import { BrandSpinner } from '../components/BrandSpinner';
 import { ConfirmDialog } from '../components/ConfirmDialog';
@@ -162,6 +169,18 @@ function applyPublicSettingsPatch(prev: PublicSettings, patch: PublicSettingsPat
           maxAttempts: patch.errorRetry.maxAttempts ?? prev.errorRetry?.maxAttempts ?? 3,
         }
       : prev.errorRetry,
+    deviceMonitor: patch.deviceMonitor
+      ? {
+          thresholdPercent:
+            patch.deviceMonitor.thresholdPercent ??
+            prev.deviceMonitor?.thresholdPercent ??
+            DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent,
+          minDurationSec:
+            patch.deviceMonitor.minDurationSec ??
+            prev.deviceMonitor?.minDurationSec ??
+            DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec,
+        }
+      : prev.deviceMonitor,
     vision: patch.vision ? { ...prev.vision, ...patch.vision } : prev.vision,
     browserUse: patch.browserUse ? { ...prev.browserUse, ...patch.browserUse } : prev.browserUse,
     stt,
@@ -940,6 +959,38 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                     min={0}
                     max={720}
                     onCommit={(engineTurnTimeoutMin) => commit({ engineTurnTimeoutMin })}
+                  />
+                </SettingRow>
+
+                <SettingRow label={t('deviceAlertThreshold')} hint={t('deviceAlertHint')}>
+                  <NumberField
+                    value={settings.deviceMonitor?.thresholdPercent ?? DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent}
+                    min={DEVICE_THRESHOLD_MIN_PERCENT}
+                    max={DEVICE_THRESHOLD_MAX_PERCENT}
+                    onCommit={(thresholdPercent) =>
+                      commit({
+                        deviceMonitor: {
+                          ...settings.deviceMonitor,
+                          thresholdPercent,
+                        },
+                      })
+                    }
+                  />
+                </SettingRow>
+
+                <SettingRow label={t('deviceAlertDuration')}>
+                  <NumberField
+                    value={settings.deviceMonitor?.minDurationSec ?? DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec}
+                    min={DEVICE_DURATION_MIN_SEC}
+                    max={DEVICE_DURATION_MAX_SEC}
+                    onCommit={(minDurationSec) =>
+                      commit({
+                        deviceMonitor: {
+                          ...settings.deviceMonitor,
+                          minDurationSec,
+                        },
+                      })
+                    }
                   />
                 </SettingRow>
 

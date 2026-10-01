@@ -39,6 +39,8 @@ import { PetWindow } from './pet/PetWindow';
 import { WebBrowserService } from './webbrowser/WebBrowserService';
 
 import { getDeviceMonitor } from './system/deviceMonitor';
+import { createDiagnosisTrigger } from './system/diagnostics';
+import { deviceMonitorConfigFromUser } from '@shared/deviceMetrics';
 import { handleIpc } from './util/ipcHandle';
 import { registerIpc } from './ipc';
 import { initLogger, log, setLogRetentionDays, sweepOldShards } from './log/logger';
@@ -657,6 +659,28 @@ function startApp(): void {
     // 时 endpoint.json 已就位（Chrome 由首个工具调用懒启动）。
     void browser.warmEndpoint().catch((err) => log.warn('browser', 'warm endpoint failed', undefined, err));
     void vision.warmEndpoint().catch((err) => log.warn('vision', 'warm endpoint failed', undefined, err));
+    // 硬件监控单例：阈值来自设置（通用页可自定义）。**必须先于 initRemoteService
+    // 建立** —— 手机端 RPC（settings.update）的回流回调在下面，两条写入路径
+    // （桌面 IPC.settingsSet 与手机 settings.update）都要能即时热更新阈值。
+    const deviceMonitor = getDeviceMonitor();
+    const diagnosisTrigger = createDiagnosisTrigger();
+    const applyDeviceThresholds = (s: AppSettings): void => {
+      deviceMonitor.setConfig(
+        deviceMonitorConfigFromUser(s.deviceMonitor.thresholdPercent, s.deviceMonitor.minDurationSec),
+      );
+    };
+    applyDeviceThresholds(settings.get());
+    deviceMonitor.start();
+    // 高负载进程归属诊断：越过阈值时抓一拍全机进程快照，回答「是本程序造成的
+    // 还是这台机器本来就需要这么多」。自带 10 分钟节流 + 单飞（见 createDiagnosisTrigger），
+    // 报告落 userData/logs/diagnostics/（JSON 全量明细 + 同名 .txt 人可读结论）。
+    deviceMonitor.onOverload((metrics) => diagnosisTrigger.onOverload(metrics));
+    deviceMonitor.onMetrics((metrics) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send(IPC.deviceMetrics, metrics);
+      }
+    });
+    handleIpc(IPC.deviceGetMetrics, () => deviceMonitor.getLatestMetrics(), 'system.device');
     // 远程控制（docs/远程控制实施规格.md §4.2）：browser/computer 构造完成、
     // 锁屏/会话解析器接线完成之后；registerIpc 与 cron.start 之前。
     // tap 注入（全部在 registerIpc 前完成）：engine:event 审批在 target 未
@@ -678,6 +702,9 @@ function startApp(): void {
       //  否则桌面持有旧快照，下次写设置（如引擎默认卡片）会把手机端改动整表写回。
       onSettingsChanged: (next) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(IPC.settingsChanged, next);
+        // 硬件告警阈值：手机端改的阈值必须与桌面路径同口径回流监控单例，
+        // 否则「显示已生效、判定未生效」会静默分裂到下次重启（或桌面任意一次写设置）。
+        applyDeviceThresholds(next);
       },
     });
     race.setRemoteEmitter((raceId, event) => remote?.push('race.updated', { raceId, event }));

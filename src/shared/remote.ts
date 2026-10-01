@@ -10,6 +10,7 @@ import type {
   BrowserActionPreview,
   ChatSelection,
   CronRailState,
+  DeviceMonitorSettings,
   ComputerActionPreview,
   EngineId,
   GoalInfo,
@@ -1057,6 +1058,8 @@ export interface PublicSettings {
   /** 命名多目录工作区实体（id/名称/目录数；目录路径不外发）——手机端首页工作区
    *  分组与创建抽屉共用，桌面改名/移除经 settings.updated 实时同步。 */
   workspaces: RemoteWorkspaceEntry[];
+  /** 硬件高负载提醒阈值（CPU/内存百分比 + 持续秒数）。 */
+  deviceMonitor?: DeviceMonitorSettings;
   notifications: { taskComplete: boolean; question: boolean; error: boolean };
   vision: { enabled: boolean };
   browserUse: { enabled: boolean; mode: string };

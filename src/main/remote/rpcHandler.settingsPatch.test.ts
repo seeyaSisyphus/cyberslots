@@ -55,6 +55,35 @@ describe('sanitizeRemotePublicPatch — 手机端可写字段白名单', () => {
     expect(sanitizeRemotePublicPatch({}, settings({ kimiSubagentModel: { model: 'k', force: true } }))?.kimiSubagentModel).toBeUndefined();
   });
 
+  it('硬件告警阈值：部分更新保住另一字段，越界钳位，非法回退当前值', () => {
+    const base = settings({
+      deviceMonitor: { thresholdPercent: 80, minDurationSec: 20 },
+    });
+
+    // 只传阈值：时长必须保住旧值（部分更新语义）
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 70 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 70, minDurationSec: 20 });
+
+    // 只传时长：阈值保住旧值
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { minDurationSec: 30 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 80, minDurationSec: 30 });
+
+    // 越界钳位到共享边界
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 0 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 1, minDurationSec: 20 });
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { minDurationSec: 99999 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 80, minDurationSec: 600 });
+
+    // 低阈值原样透传（不受人为下限影响）
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 10 } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 10, minDurationSec: 20 });
+
+    // 非法值回退当前值；非对象形状整条不写
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: { thresholdPercent: 'abc' } }, base)?.deviceMonitor)
+      .toEqual({ thresholdPercent: 80, minDurationSec: 20 });
+    expect(sanitizeRemotePublicPatch({ deviceMonitor: [] }, base)?.deviceMonitor).toBeUndefined();
+  });
+
   it('非法枚举不写；数值越界按区间钳位', () => {
     const patch = sanitizeRemotePublicPatch(
       { mobileTheme: 'neon', mobileLanguage: 'fr', displayCurrency: 'eur', cnyRate: 0, codeCollapseThreshold: -5 },

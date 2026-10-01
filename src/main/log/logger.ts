@@ -20,7 +20,7 @@
  */
 
 import { app } from 'electron';
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
@@ -239,7 +239,41 @@ export function sweepOldShards(): number {
       console.error('[log] sweep shard failed:', name, err);
     }
   }
+  swept += sweepOldDiagnostics(cutoff.getTime());
   return swept;
+}
+
+/**
+ * 清理过期诊断报告（`logs/diagnostics/`，与主日志同保留期）。
+ *
+ * 修复痕迹：分片白名单只认 `main|renderer|mobile-*.jsonl`，诊断报告不在其中 ——
+ * 若不在同一处清理，报告会无限堆积（日志契约对此有明文警告）。
+ * 放在 `sweepOldShards` 内是为了让「新增日志流要同步清理」这件事只有一个地方要看。
+ *
+ * 只删普通文件（不跟随符号链接、不递归），与分片清理同款防守。
+ */
+function sweepOldDiagnostics(cutoffMs: number): number {
+  const dir = join(logDir(), 'diagnostics');
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0; // 目录还不存在（从未触发过诊断）—— 不是错误
+  }
+  let removed = 0;
+  for (const name of names) {
+    if (!/^diag-[\w.-]+\.(json|txt)$/.test(name)) continue;
+    const target = join(dir, name);
+    try {
+      if (!lstatSync(target).isFile()) continue;
+      if (statSync(target).mtimeMs >= cutoffMs) continue;
+      unlinkSync(target);
+      removed += 1;
+    } catch {
+      // 并发删除 / 被占用：跳过，下轮再试
+    }
+  }
+  return removed;
 }
 
 /** 启动初始化：建目录、清旧分片、写启动行。必须在 app ready 之后调用。 */

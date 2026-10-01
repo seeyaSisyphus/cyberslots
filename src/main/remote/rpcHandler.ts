@@ -18,6 +18,7 @@ import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMerge
 import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
 import { extractFileChips } from '@shared/fileChips';
+import { sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import {
   isRemoteVisible,
   pathBaseName,
@@ -392,6 +393,20 @@ export function sanitizeRemotePublicPatch(raw: unknown, current: AppSettings): P
   if (p.cronParallelConcurrency !== undefined) {
     if (typeof p.cronParallelConcurrency === 'number' && Number.isFinite(p.cronParallelConcurrency)) {
       patch.cronParallelConcurrency = Math.max(1, Math.min(20, Math.round(p.cronParallelConcurrency)));
+    }
+  }
+  if (p.deviceMonitor !== undefined) {
+    if (p.deviceMonitor && typeof p.deviceMonitor === 'object' && !Array.isArray(p.deviceMonitor)) {
+      const dm = p.deviceMonitor as Record<string, unknown>;
+      const cur = current.deviceMonitor;
+      patch.deviceMonitor = sanitizeDeviceThresholds(
+        {
+          thresholdPercent: dm.thresholdPercent !== undefined ? dm.thresholdPercent : cur.thresholdPercent,
+          minDurationSec: dm.minDurationSec !== undefined ? dm.minDurationSec : cur.minDurationSec,
+        },
+        // 本次输入非法时保留用户原值，而不是静默重置为编译期默认。
+        cur,
+      );
     }
   }
 

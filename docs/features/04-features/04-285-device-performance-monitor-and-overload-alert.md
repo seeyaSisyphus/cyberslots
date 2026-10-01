@@ -1,7 +1,7 @@
 # 4.285 电脑硬件性能监控与双端高负载告警
 
 > 归属模块：主进程系统层（`src/main/system/`）+ 桌面渲染层 + 移动端 PWA + 桌面萌宠
-> 相关文件：`src/shared/deviceMetrics.ts` · `src/main/system/deviceMonitor.ts` · `src/renderer/src/components/DeviceOverloadBadge.tsx` · `mobile/src/components/DeviceOverloadIndicator.tsx` · `mobile/src/components/DeviceOverloadSheet.tsx`
+> 相关文件：`src/shared/deviceMetrics.ts` · `src/main/system/deviceMonitor.ts` · `src/main/system/processDiagnosis.ts` · `src/main/system/diagnostics.ts` · `src/renderer/src/components/DeviceOverloadBadge.tsx` · `src/renderer/src/components/SettingsView.tsx` · `mobile/src/components/DeviceOverloadIndicator.tsx` · `mobile/src/components/DeviceOverloadSheet.tsx` · `mobile/src/pages/SettingsPage.tsx`
 
 ## 背景与诉求
 
@@ -14,6 +14,8 @@
 3. **移除核数冗余噪音**：移除 CPU 旁的 `({n} 核)` 规格标注，排版更紧凑纯净；
 4. **状态机断层重置与起算点自愈**：根治 CPU 100% 满载或休眠唤醒导致时长塌缩为 0s 或卡死在 15s 的缺陷，真实时长原样透传；
 5. **手机端指示器与抽屉**：挂在网络延迟左侧，指示器与抽屉同构接入去黄化精准点睛排版。
+6. **自定义阈值与持续时长（双端设置同构）**：触发阈值与持续时长全面开放用户自定义配置（阈值 1%~99%，默认 90%；持续时长 5s~600s，默认 15s），桌面端与手机端设置页通用分类完全对等，失焦即自动持久化；修改后即时热生效（免重启）；
+7. **高负载全机进程归属诊断系统（`system.diag`）**：当系统硬件指标越过阈值时，自动抓取全机进程树快照并计算 CPU/内存占用差分，递归判定压力来自「本程序 vs 其余程序」，自动生成带人类可读结论的诊断报告，回答“究竟是本程序的问题，还是机器真需要消耗那么多”。
 ## 设计
 
 ### 采样与判定（主进程单例）
@@ -36,6 +38,34 @@
 - **起算点自愈保护**：`stepDeviceMonitorState` 状态机在处于告警态（`isOverloaded: true`）但 `overloadStartedAt === null` 时，自动以 `nowMs - minDurationSec * 1000` 补齐起算点，保证告警态下时长恒 $\ge \text{minDurationSec}$，绝不塌缩为 0；
 - **墙钟回拨**：时长计算全程 `Math.max(0, …)` 钳位，回拨不误触发、不误解除、时长不为负；
 - **采样失败留痕**：默认采样器 catch 内 warn（成功→失败翻转时记一次，防刷屏），不再静默失效。
+
+### 自定义阈值与持续时长（双端设置同构）
+
+硬件告警的阈值与持续时长不再写死，由 `settings.deviceMonitor` 持久化管理：
+
+- **值域与边界**：由 `@shared/deviceMetrics` 单一真源导出 `DEVICE_THRESHOLD_MIN_PERCENT = 1`（支持低阈值，不设人为下限）、`DEVICE_THRESHOLD_MAX_PERCENT = 99`、`DEVICE_DURATION_MIN_SEC = 5`、`DEVICE_DURATION_MAX_SEC = 600`；**严禁端内写死任何字面量**；
+- **动态回差保护**：回差阈值随配置动态派生为 `max(1, overloadThresholdPercent - 5)`（如设 70% 则回落到 <65% 解除；设 10% 则回落到 <5% 解除；设 1% 则回落到 <1% 归零但不塌陷为负数），无论阈值如何调整均保证不产生死锁；
+- **双端热生效与回流**：桌面设置修改（`IPC.settingsSet`）与手机端 RPC（`settings.update`）均通过 `applyDeviceThresholds` 即时回流 `DeviceMonitor.setConfig`；`setConfig` 具备四字段全等无变化守卫（避免无关设置写入清零在途 15s 累计导致漏报）；配置变更时清空在途窗口并重置 `isOverloaded: false`（避免告警态残留旧时间戳导致显示「持续 0 秒」）；
+- **非法输入保留原值**：`sanitizeDeviceThresholds` 携带 `fallback` 参数，用户在输入框误输非法值时保留当前有效值，严禁静默回退为编译期默认；
+- **动态阈值载荷**：`thresholdPercent` 随每次指标快照下发，手机端抽屉内 CPU/内存进度条的警示设色动态对齐当前生效阈值。
+
+### 高负载全机进程归属诊断系统（`system.diag`）
+
+针对“电脑卡顿究竟是本程序造成的，还是系统其他程序本身就需要消耗那么多”的诊断诉求，主进程新增高负载全机进程归属分析器（`src/main/system/processDiagnosis.ts`）与采集落盘层（`src/main/system/diagnostics.ts`）：
+
+- **触发机制**：复用设备监控的告警判定，当 CPU 或内存超标触发告警时自动起跑诊断；
+- **双采差分与整机归一**：仅限 Windows 平台（利用 `Get-CimInstance Win32_Process`），通过两次间隔约 1.2 秒的进程快照，计算每个进程在采样窗口内的 CPU 耗时差分；CPU 占用率严格按整机逻辑核心数归一化（如 8 核机器上吃满 1 单核 = 12.5%），与任务管理器及系统整体占用绝对对齐；
+- **进程树归属判定（拒绝纯名字匹配）**：从 Electron 主进程 PID 出发，沿 `ParentProcessId` 递归认领整棵后代进程树（含主进程、渲染进程、GPU 进程、各引擎 CLI、终端子进程及构建工具等全部子孙），其余归为外部程序；机器上跑有多个同名 `node.exe` 时仅凭名字无法区分，进程树是唯一能准确认领本程序真实消耗的方案；
+- **智能裁决结论（DiagnosisVerdict）**：
+  - `app-dominated`：本程序侧占整机当前已用资源的份额 $\ge 50\%$（确实是本程序主导的高负载）；
+  - `external-dominated`：本程序侧占整机已用资源 $< 50\%$（明确回答“不是本程序造成的”，不推卸为不可判定）；
+  - `inconclusive`：两拍采集均未采到有效样本时，不强套结论；
+- **绝对安全红线（严禁采集命令行）**：CIM 采集脚本显式限定字段（`ProcessId`, `ParentProcessId`, `Name`, `WorkingSetSize`, `KernelModeTime`, `UserModeTime`），**坚决不采集 `CommandLine`**；引擎 CLI 的启动命令行通常携带 API Key、Token 或用户隐私，日志系统契约明令禁止任何凭据落盘，从数据源头杜绝泄密风险；
+- **性能与防压垮守卫**：
+  - **10 分钟节流与单飞**：自带 `THROTTLE_MS = 10 * 60 * 1000` 节流，持续高负载期间不频繁写盘；采集在途时挂载 `inFlight` 互斥，严禁在机器满载时并发叠跑多份 PowerShell 枚举；采集失败时自动退还节流位，避免单次瞬态偶发失败造成 10 分钟观测盲区；
+  - **异步非阻塞执行**：快照采集通过 `execFile` 异步调用，采样等待窗口使用 `Promise.withResolvers` 与 `setTimeout` 异步挂起，严禁使用同步忙等阻塞主线程事件循环；
+  - **剔除 System Idle Process（pid 0）**：系统空闲进程累积的是 CPU 空闲滴答，数值巨大，采样解析时严格整条剔除，防止空闲时间被计入外部程序造成外因虚增；
+- **诊断报告落盘与过期清理**：报告落盘于 `userData/logs/diagnostics/`，包含 `diag-<时间戳>.json` 全量明细与 `diag-<时间戳>.txt` 人类可读结论（用户打开目录一眼看清结论，无需手工解析 JSON）；同时记一条 `scope: system.diag` 日志；诊断文件统一纳入 `src/main/log/logger.ts` 的 `sweepOldShards`，与主日志共享 `logRetentionDays` 保留期自动清理，杜绝无限堆积。
 ### 分发链路
 
 ```
@@ -77,13 +107,15 @@ DeviceMonitor.onMetrics
 
 | 套件 | 覆盖 |
 |---|---|
-| `src/shared/deviceMetrics.test.ts`（18） | CPU/内存计算、触发/不触发/恢复/回差、**阈值等值边界**（恰好 90% 触发、恰好 85% 不解除）、**墙钟回拨**不误触发不误解除、**告警态时间戳异常丢失自愈补齐** |
+| `src/shared/deviceMetrics.test.ts`（19） | CPU/内存计算、触发/不触发/恢复/回差、**阈值等值边界**（恰好 90% 触发、恰好 85% 不解除）、**墙钟回拨**不误触发不误解除、**告警态时间戳异常丢失自愈补齐**、**低阈值 1% 安全保留**、**下限不塌为负数** |
 | `src/main/system/deviceMonitor.test.ts`（7） | 2s 节拍下的完整告警周期、`start()` 幂等 / `dispose()` 彻底停摆、**观测断层作废计时窗**、**已告警后发生观测断层完整重开并重新累计（时长持续攀升不卡死）**、`setConfig` 热更新重置与 no-op 守卫 |
+| `src/main/system/processDiagnosis.test.ts`（19） | CIM 大小写兼容解析、剔除 System Idle Process（pid 0）、缺失 pid 丢弃、进程树 BFS 认领后代树、同名进程树内外区分、悬空孤儿进程安全归外、PID 循环防死循环、整机核数归一化、两次采样差分、智能裁决各分支、人可读摘要生成 |
+| `src/main/system/diagnostics.test.ts`（5） | 诊断触发器 10 分钟节流、超窗后再次采集、**单飞互斥防并发**（时间隔离断言）、采集失败退还节流位、平台非 Windows 守卫 |
+| `src/main/remote/rpcHandler.settingsPatch.test.ts`（9） | 移动端 RPC 阈值补丁部分更新保留字段、数值区间钳位、**低阈值原样透传**、**非法输入保留当前值** |
 | `src/main/remote/deviceMetricsPush.test.ts`（5） | 推送门四态 + 完整周期帧序列 `[true, true, false]`（上升沿推 / 超载中推 / 下降沿收口 / 正常静默） |
 | `mobile/src/store/remoteStore.deviceMetrics.test.ts`（3） | 非 ready 态清空投影、ready 保留、`unpair` 清空 |
 | `mobile/src/components/DeviceOverloadIndicator.test.tsx`（9） | 显隐、百分比、**抽屉断言收窄到抽屉节点**、**解除后不自动重开**、**英文环境无中文泄漏**、断连后消失、**抽屉内按真实水位独立精准着色（仅超标项 warn、正常项中性）**、**时长超 1 分钟分秒格式化**、**0s 时长原样透传不篡改** |
 | `src/renderer/src/components/DeviceOverloadBadge.test.tsx`（4） | 显隐、数值、**⚡+数据胶囊与手机端同构**、**hover 无 tooltip（事件与延迟窗真实拦截）**、点击展开面板与精准着色、**0s 时长原样透传不兜底**、实时推送动态切换、**卸载即退订守卫** |
-
 **可失败性自检（契约 203）**：逐条破坏实现确认变红 —— 断层守卫（泄漏 `7202s`）、断连清空（2 例红）、推送下降沿（帧序列不符）、抽屉自动重开、退订清理；全部还原后复验绿。
 
 **验证命令**：`npm run typecheck`（Node + Web + Mobile + hooks-guard / check-reuse / ui-guard 四门禁）零错误；`npm run scope:check` 通过。**未实测**：真机负载告警链路（需跑满 CPU 触发，工具默认关）。
