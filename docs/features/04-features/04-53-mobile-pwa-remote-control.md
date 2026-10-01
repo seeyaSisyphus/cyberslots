@@ -1183,3 +1183,15 @@ GET /assets/index-<hash>.js   →  200 OK
 **S1–S5（次要）与提示项**：`hiddenAt` 容差窗口的双向误判（已在测试中锁住现状语义，标注为已知取舍）、`slimBootRecord` 丢 `navType`/`activationStart`、合成记录用数值哨兵、`gapMs` 定义未消费 —— 均为可接受取舍或已记录，未在本次处理。
 
 **验证**：`src/shared/bootTrace.test.ts` 增至 **26 例**（新增 bfcache、`hiddenAt` 边界、back_forward、降级清空 marks 四组），采集层 **20 例**（新增饱和逐个取证、降级链保真），总计 **68 例**相关测试全绿；typecheck 我的文件零错误（修掉 2 个本轮引入的类型错）。
+
+## 43. 手机端长文字数限制移除与草稿持久化「整条跳过」（2026-10-01，详见 §4.308 与契约 308）
+
+用户提请「移动端长文输入有最大字数限制？去掉」，并明确口径「超长的不存 localStorage 就好了」。移动端长文输入路径上原有两道**产品级**字数上限，失败形态均不可见：
+
+**① 发送链路 200k 业务闸（`src/main/remote/rpcHandler.ts`）** —— `str()` 助手把 `session.send` / `goalSet` / `enqueue` / `steerQueued` 四方法入参文本统一卡在 `200_000`，超限抛 `-32602 text too long`；手机端 `doSend` 的 catch 只识别 `attachment` 关键字，用户看到的是笼统的「发送失败，请重试」。现改为 `MAX_SEND_TEXT_CHARS = 8 * 1024 * 1024`，**只保留传输层护栏**：真正的硬约束是 host ⇄ relay 单帧解压后 32MiB（`relay.js` 的 `MAX_PAYLOAD` ⇄ `relayLeg.ts` 的 `maxPayload`，同口径由 `relayPayloadLimit.test.ts` 守），越过会被 ws 以 1009 断开，故必须留一道远高于人工输入的护栏并给明确报错。**口径要点**：护栏计的是 UTF-16 码元而帧上限计字节，全中文 3 字节/码元 → 8M 字符 ≈ 24MiB，加附件 ≤5MB 仍在 32MiB 内。`race.create` 的 50k 提取为 `RACE_PROMPT_MAX_CHARS` 具名常量（值不变，扇出 6 角色会话故有意保留）；`remoteService.handleQueueConsumed` 的队列回传投影同用该常量兜底，不再把已收下的长消息截成半截回显。
+
+**② 草稿持久化 20k 静默截断（`mobile/src/store/remoteStore.ts`）** —— persist `partialize` 原对每条草稿执行 `slice(0, 20_000)`，只在写 localStorage 时截断（内存仍全量），重载后草稿只剩半截且无提示。现改为「**只决定存不存，绝不裁剪内容**」：超限草稿整条跳过持久化（`DRAFT_PERSIST_MAX_CHARS = 200_000`），内存草稿不受影响。
+
+**③ 超时纳入文本体积（`mobile/src/services/images.ts`）** —— 放开限制暴露的回归：`sendTimeoutMs` 原只按附件缩放，纯文本固定 15s，100 万字符中文 ≈3MB 在 1Mbps 下需 ≈24s → 慢链路确定性超时 → 本机队列兜底 → 补发又整帧重传的循环。修为文本（按 1Mbps 线性，短消息取整为 0 不改既有语义）与附件一并计入，6 个调用点全部传入文本。
+
+**验证**：新建 `rpcHandler.sendTextLimit.test.ts`（4/4）+ 扩展 `remoteStore.drafts.test.ts`（+1）与 `images.test.ts`（+4）共 15/15 全绿，均做可失败性反例自检；回归 58 文件 / 413 例通过；`npm run typecheck` 三配置零错误。经 `impl-reviewer` 两轮审核（首轮揪出超时回归，第二轮可交付）。
