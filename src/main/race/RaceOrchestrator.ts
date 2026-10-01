@@ -1358,7 +1358,34 @@ export class RaceOrchestrator {
 
   /** 角色回合 token/费用记账。字符数估算（approx，kimi ACP 降级）不参与统计，
    *  与主进程用量统计同口径；kimi KAP 通道的真实 usage 照常计入。costUsd
-   *  由 host 按费率表估算（undefined = 未匹配费率，不计）。 */
+   *  由 host 按费率表估算（undefined = 未匹配费率，不计）。
+   *
+   *  `stage` = **该回合起跑时所属的阶段**（`runTurn` 派发时快照后传入），不是
+   *  结算时刻的 `g.stage`。**可达路径（实测 B1）**：preJudge 回合在 `judging`
+   *  里飞着，用户点「重跑规划」—— `restartPlanning` 只唤醒选手
+   *  （`pendingTurns` 里没有 preJudge），紧接着 `setStage(g, 'planning')`；
+   *  该回合随后交卷时 `g.stage` 已是 `planning`，按结算时刻判定会把这一百万级
+   *  token 记到 `planning` 头上，而它实际是裁判的预热消耗。起跑快照后记进
+   *  `judging`。（`cancel()` / `overrideAudit()` 会**先唤醒**在途等待，回调里
+   *  直接 `off()` 而不记账 —— 那条路的用量死在唤醒路径上，任何归属规则都到不了。）
+   *
+   *  **本修复的边界（勿扩大解读）**：它只对「回调仍在册」的回合生效。若
+   *  `turn.ended` 到达时该会话已无监听者（上一回合被 stale replay 帧提前交卷、
+   *  `off()` 已摘除订阅，而真回合的 result 几十分钟后才回来），用量在进入本函数
+   *  **之前**就没了 —— race 3781f3cf 的 turn 9 正是这一类：2026-09-29
+   *  21:13:14 → 22:16:50（`durationMs` 3,815,941 / 5770 万上行 / `stopReason:
+   *  background`），同会话 turn 8 的 22ms 空帧在 21:13:13 提前交卷并推进
+   *  `building → auditing`（21:13:15），审计打回 `repairing` 后链失败
+   *  （21:19:22 `stage chain failed`），执行者直到 22:20:33 才被再次派发 ——
+   *  turn 9 的 result 落在 22:16:50 这段**无监听者的空窗**里。统计侧证据：
+   *  `building` = 0 / 0 / ¥0，`repairing` = 60,465,225 恰等于 turn 10 + turn 13
+   *  （9,433,180 + 51,032,045），turn 9 一笔不在。根治那条要靠「stale replay 帧
+   *  不得提前交卷」（RaceManager `isNoOpTurnEnd` + `SETTLE_VERIFY_MS`），不是本函数。
+   *
+   *  传 `undefined` 表示本回合起跑时就不在工作阶段（`isWorkStage` 为假），此时
+   *  回落按**结算时刻**的 `g.stage` 记账 —— 这是刻意保留的兼容分支：宁可把这笔
+   *  用量记在当下这个工作阶段头上，也不让它无声消失（`runTurn` 是唯一调用点，
+   *  恒传 `ownerStage`，故该分支只在「起跑于非工作阶段」时生效）。 */
   private recordUsage(
     g: RaceGroup,
     engine: EngineId,
