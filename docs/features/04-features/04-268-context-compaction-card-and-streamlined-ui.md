@@ -40,6 +40,13 @@
 1. **ClaudeAdapter**：
    - `compactPromptActive` 时，`ev.status === 'compacting'` 发射 `tool.upsert`（`status: 'in_progress'`, `toolKind: 'compact'`, `title: '正在压缩上下文…'`）；
    - 收到 `compact_boundary` / `compact_result` 时，原地更新该卡为 `status: 'completed'`；auto-compact 同样发射 `toolKind: 'compact'`；彻底移除 `text.delta` 污染；
+   - **手输 `/compact` 超窗失败收口与占用真值回灌（2026-10-01 追加，功能设计遗漏收口）**：
+     - **背景与根因**：手输 `/compact` 遇到上游 400 上下文超窗拒收时，CLI 2.1.274 在 NDJSON 中输出 `status{status: null, compact_result: 'failed', compact_error: 'Error during compaction: API Error: 400 ...'}`，随后照常收尾派发 `result{subtype: 'success'}`。原适配层未消费失败帧，导致压缩卡只能被 `finishTurn` 兜底收成 canceled（「未发生压缩」），语义错配；且报错文本中的最新实际 token 数未回灌，ContextRing 滞留旧读数制造未超窗假象；
+     - **收口改动**：
+       1. 消费 `ev.compact_result === 'failed'`，立即发射 `status: 'failed'` 终态卡（`toolKind: 'compact'`, 标题为「上下文压缩失败」），并将 `compactCardSettled = true` 闭锁兜底，彻底终结 canceled 语义错配；
+       2. 调用跨引擎纯函数 `parseContextOverflowError(ev.compact_error)` 提取输入真实占用 `overflow.used`，即时发射 `usage.update({ used: overflow.used, size: 0 })`（`size: 0` 由 SessionManager 依据会话当前模型补齐真实窗口，不改写模型 max）；
+       3. 覆写 `this.lastApiInputTokens = overflow.used`，防随后的 result 帧因携带全 0 用量而在 `handleResult` 处顶回旧读数；
+       4. `log.warn('engine.claude', ...)` 记录摘要，不派发 `turnError` 与重试；CLI 原生 synthetic assistant 错误说明流入正文。
 2. **OmpAdapter**：
    - `/compact` 回合起跑发射 `in_progress` 的 `compact` 工具卡；
    - 收尾时解析回执并原地更新为 `completed`；
@@ -99,7 +106,7 @@
   - `src/shared/turnFold.test.ts`（66/66 PASS，覆盖免折叠守卫）
   - `src/renderer/src/components/CompactionCard.test.tsx`（6/6 PASS，覆盖桌面端两层排版与百分比断言）
   - `mobile/src/components/CompactionCard.test.tsx`（7/7 PASS，覆盖移动端中英双语、两层排版与百分比断言）
-  - `src/main/engine/claude/ClaudeAdapter.test.ts`（100/100 PASS）
+  - `src/main/engine/claude/ClaudeAdapter.test.ts`（132/132 PASS，包含新增的 `★ status{compact_result:failed} 直接收 failed 卡并回灌真值` 回归用例）
   - `src/main/engine/omp/OmpAdapter.test.ts`（84/84 PASS）
   - `src/main/engine/codex/CodexAdapter.test.ts`（44/44 PASS）
   - `src/main/engine/kimi/KimiKapAdapter.test.ts`（37/37 PASS）

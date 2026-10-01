@@ -71,6 +71,7 @@ import { shellCommandTitle } from '@shared/shellCommand';
 import { stripGatewaySegments } from '@shared/modelName';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { buildToolCard, buildToolContent } from '../toolCard';
+import { parseContextOverflowError } from '../contextOverflowError';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { addBreakdown, approxUsage, breakdownOf, bucketsToBreakdown, diffCumulative, feedUsage, isZeroBreakdown, modelSegments, TurnUsageAccumulator, usageFromBreakdown, ZERO_BREAKDOWN, type UsageBreakdown } from '../turnUsage';
@@ -83,6 +84,8 @@ import { formatCompactionTitle } from '../compactionFormat';
 import { claudeModelBaseId, claudeSpawnEnv, claudeSpawnEnvWithBuiltinSwitches, claudeSubagentModelOverridesAll, claudeSupportsForwardSubagentText, claudeSupportsGoalCommand, readClaudeEnv, readClaudeModelSlugs, resolveClaudeActualModelId, resolveClaudeCli, resolveClaudeCustomModelId } from './resolveClaude';
 import { claudeModelWindows } from './modelWindows';
 
+/** stdout 行缓冲硬上限（字符）：畸形/洪水输出长期不含换行时的堆保护闸。 */
+const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
 const INIT_TIMEOUT_MS = 30_000;
 
 /** 回合活性看门狗默认无活动分钟数（settings.engineTurnTimeoutMin 覆盖；0 = 关）。 */
@@ -297,6 +300,12 @@ export class ClaudeAdapter implements EngineAdapter {
   private compactPromptActive = false;
   /** compact 回合内 compacting 提示只发一次。 */
   private compactStatusSeen = false;
+  /** compact 卡是否已被正常结果（compact_boundary/result）收尾。
+   *  false + compactStatusSeen = 「卡开着但没等到结果」——回合收尾时要兜底关掉，
+   *  否则压缩失败（如上游 400 超窗）会让卡片永远停在「正在压缩上下文…」
+   *  （2026-09-30 事故：手机端一直显示压缩中，落库卡在 in_progress，
+   *  直到应用重启才被加载期收敛成 canceled）。 */
+  private compactCardSettled = true;
   /** result.modelUsage 里的 contextWindow（usage.update 的 size 来源，2.1.x 实测携带）。 */
   private lastContextSize = 0;
   /** 最近一次主线程 API 调用的上下文占用（assistant 消息 usage 的
@@ -1752,6 +1761,11 @@ export class ClaudeAdapter implements EngineAdapter {
   // ------------------------------------------------------- stream parsing
 
   private onStdout(chunk: string): void {
+    // 行缓冲硬上限（同 codex/rpc.ts）：畸形/洪水输出不含换行时防无界增长。
+    if (this.stdoutBuf.length > MAX_STDOUT_BUFFER_CHARS) {
+      this.stdoutBuf = this.stdoutBuf.slice(-MAX_STDOUT_BUFFER_CHARS / 2);
+      compatAudit.record('claude', 'parse-error', 'stdout-buffer-overflow');
+    }
     this.stdoutBuf += chunk;
     let idx: number;
     while ((idx = this.stdoutBuf.indexOf('\n')) >= 0) {
@@ -1877,12 +1891,12 @@ export class ClaudeAdapter implements EngineAdapter {
       // 模型选择以 start() 静态下发 + setModel() 用户显选为准。
     }
     if (subtype === 'status' && this.compactPromptActive) {
-      // /compact 回合的进度反馈：compacting → 提示一次；失败有 claude 自己的
-      // assistant 文本兜底（"Not enough messages to compact."），不重复发。
-      // 引擎 auto-compact 在普通回合内部发生（compactPromptActive=false），
-      // 其 status 一律静默，不污染正文与赛马 transcript。
+      // /compact 回合的进度反馈：compacting → 提示一次；compact_result:failed →
+      // 失败收尾（见下分支）。引擎 auto-compact 在普通回合内部发生
+      // （compactPromptActive=false），其 status 一律静默，不污染正文与赛马 transcript。
       if (ev.status === 'compacting' && !this.compactStatusSeen) {
         this.compactStatusSeen = true;
+        this.compactCardSettled = false;
         const card = buildToolCard(
           {
             turnId: this.turnId,
@@ -1894,6 +1908,45 @@ export class ClaudeAdapter implements EngineAdapter {
           { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
         );
         if (card) this.emit(card);
+      } else if (ev.compact_result === 'failed') {
+        // 手输 /compact 失败在 stdout 上的唯一结构化信号（CLI 2.1.274 实测帧序：
+        // status{compacting} → status{status:null, compact_result:'failed',
+        // compact_error:'…'} → init → synthetic assistant → result{subtype:'success'}）。
+        // 此前这帧被整帧吞掉，而引擎失败后照发 success result、回合正常闭合 ——
+        // 卡片只能靠 finishTurn 兜底收成 canceled「未发生压缩」（语义错配），
+        // 占用环也拿不到拒收文案里的真值（2026-10-01 事故：上游 400 超窗，
+        // 用户连点三次压缩全部无反馈）。在此直收 failed 并回灌，finishTurn 兜底
+        // 经 compactCardSettled 让位。刻意不发 error 事件：回合本身没报错，
+        // turnError 会悬挂到下一回合并误派失败通知（turnRetry 契约）。
+        this.compactCardSettled = true;
+        const card = buildToolCard(
+          {
+            turnId: this.turnId,
+            toolCallId: 'compact-' + String(this.turnId),
+            title: L('上下文压缩失败', 'Context compaction failed'),
+            toolKind: 'compact',
+            status: 'failed',
+          },
+          { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+        );
+        if (card) this.emit(card);
+        // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值（同会话两条
+        // 路由实测差 1.86×）→ 回灌占用环，驱动双端超窗行条与「上下文已满」闸门。
+        // size 交 0、窗口由 SessionManager 补齐 —— 与 provider error 收口同口径，
+        // 绝不拿上游文案里的 max 改本会话窗口。lastApiInputTokens 同步真值，
+        // 防 result 帧的 usage 兜底把压缩前的陈旧读数再顶回来。
+        const errText = String(ev.compact_error ?? '');
+        const overflow = parseContextOverflowError(errText);
+        if (overflow?.used !== undefined) {
+          this.lastApiInputTokens = overflow.used;
+          this.emit({ type: 'usage.update', used: overflow.used, size: 0 });
+        }
+        log.warn('engine.claude', 'manual /compact failed — card settled as failed, true usage fed back', {
+          turnId: this.turnId,
+          used: overflow?.used,
+          max: overflow?.max,
+          error: errText.slice(0, 160),
+        });
       }
       return;
     }
@@ -1916,6 +1969,9 @@ export class ClaudeAdapter implements EngineAdapter {
         { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
       );
       if (card) this.emit(card);
+      // 卡已由真实结果收尾 → finishTurn 的兜底不得再覆盖它（同一 toolCallId
+      // 的 upsert 会把「已压缩上下文 N→M」顶成「压缩失败」）。
+      this.compactCardSettled = true;
       // 同源把压缩后占用刷回应用层（见 applyCompactTokens）。
       this.applyCompactTokens(post);
       return;
@@ -3878,6 +3934,28 @@ export class ClaudeAdapter implements EngineAdapter {
     const injected = this.injectedTurnActive;
     const compacting = this.compactPromptActive;
     this.injectedTurnActive = false;
+    // compact 卡的兜底收尾：卡开着却没等到 compact_boundary/result —— 引擎不会
+    // 再发任何东西，卡片会永远停在「正在压缩上下文…」（2026-09-30 事故：上游
+    // 400 超窗 → 压缩回合 error 收尾，手机端一直显示压缩中，落库 in_progress
+    // 直到应用重启才被加载期收敛）。两种收尾：回合报错 → failed（红）；回合正常
+    // 结束却没有压缩结果（引擎侧「消息不足」类）→ canceled（灰，语义是没压成）。
+    // 唯一 toolCallId 的 upsert 会覆盖 in_progress 那一帧，故必须在 finishTurn
+    // 而不是更早 —— 此刻才能确定本回合不会再有 compact_boundary。
+    if (compacting && this.compactStatusSeen && !this.compactCardSettled) {
+      this.compactCardSettled = true;
+      const failed = stopReason === 'error';
+      const card = buildToolCard(
+        {
+          turnId: this.turnId,
+          toolCallId: 'compact-' + String(this.turnId),
+          title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
+          toolKind: 'compact',
+          status: failed ? 'failed' : 'canceled',
+        },
+        { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+      );
+      if (card) this.emit(card);
+    }
     // 终态用量：**在途槽优先于 `lastUsage` 兜底**。
     //
     // `lastUsage` 是上一个已汇报回合的值（`result` 帧里赋值），在「回合中途被杀」

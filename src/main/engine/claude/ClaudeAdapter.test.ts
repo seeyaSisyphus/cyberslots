@@ -1205,6 +1205,108 @@ describe('ClaudeAdapter compact_boundary 回灌 usage', () => {
   });
 });
 
+// ---------------------------------------------------------------- compact 卡兜底收尾
+
+/**
+ * 2026-09-30 事故锚点（会话「赛马继续按钮失效」）：压缩回合被上游拒收（400 超窗）时
+ * 引擎不会发 compact_boundary / compact_result，卡片会永远停在「正在压缩上下文…」
+ * ——手机端一直显示压缩中、落库卡在 in_progress，直到应用重启才被加载期收敛。
+ * 兜底必须挂在**回合收尾点**：那里才能确定本回合不会再有 compact_boundary；同时
+ * 正常路径要标记已收尾，否则同一 toolCallId 的 upsert 会把「已压缩上下文 N→M」
+ * 顶成「压缩失败」。
+ */
+describe('ClaudeAdapter compact 卡兜底收尾', () => {
+  type CompactCloseInternals = CompactInternals & { promptActive: boolean };
+  const compactCards = (events: EngineEvent[]) => upserts(events).filter((e) => e.toolKind === 'compact');
+
+  const openCompactCard = (as: CompactCloseInternals): void => {
+    as.promptActive = true;
+    as.compactPromptActive = true;
+    as.turnId = 9;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+  };
+
+  it('★ 压缩回合 error 收尾（上游 400 超窗实测形态）：卡收 failed，不停在进行中', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    expect(compactCards(events)).toMatchObject([{ toolCallId: 'compact-9', status: 'in_progress' }]);
+
+    as.handleLine(line({
+      type: 'result',
+      subtype: 'success',
+      is_error: true,
+      session_id: 's-x',
+      usage: {},
+      result: "API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1153198 tokens (1121198 in the messages, 32000 in the completion).",
+    }));
+
+    const cards = compactCards(events);
+    expect(cards.at(-1)).toMatchObject({ toolCallId: 'compact-9', status: 'failed', title: '上下文压缩失败' });
+    // 进行中帧只此一帧，之后必被终态覆盖（渲染层 upsert 同 id）
+    expect(cards.filter((c) => c.status === 'in_progress')).toHaveLength(1);
+  });
+
+  it('★ status{compact_result:failed} 直接收 failed 卡并回灌真值（CLI 2.1.274 实测：失败后照发 result success，此前只能靠兜底收成 canceled）', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    // 环上是另一条路由的陈旧读数（2026-09-30 实测同会话两条路由差 1.86×）。
+    as.lastContextSize = 1_048_576;
+    as.lastApiInputTokens = 602_400;
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'status',
+      status: null,
+      compact_result: 'failed',
+      compact_error:
+        "Error during compaction: API Error: 400 This model's maximum context length is 1048576 tokens. However, you requested 1158168 tokens (1126168 in the messages, 32000 in the completion). Please reduce the length of the messages or completion.",
+    }));
+    // CLI 失败后照发 result{subtype:'success'} → 回合正常闭合。
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: {} }));
+
+    const cards = compactCards(events);
+    expect(cards.map((c) => c.status)).toEqual(['in_progress', 'failed']);
+    expect(cards.at(-1)).toMatchObject({ toolCallId: 'compact-9', status: 'failed', title: '上下文压缩失败' });
+    // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值 → 回灌占用环
+    //（size 交 0，窗口由 SessionManager 补齐，与 provider error 收口同口径）。
+    const ups = usageUpdates(events);
+    expect(ups[0]).toMatchObject({ used: 1_126_168, size: 0 });
+    // result 帧的 usage 兜底不得把压缩前的陈旧读数顶回来。
+    expect(ups.at(-1)).toMatchObject({ used: 1_126_168 });
+    expect(as.lastApiInputTokens).toBe(1_126_168);
+    // 不发 error 事件：回合本身没报错，turnError 悬挂会误派失败通知 + 污染下一回合。
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(turnEnded(events).at(-1)?.stopReason).toBe('background');
+  });
+
+  it('压缩回合正常结束却没压缩结果（消息不足类）：收 canceled「未发生压缩」', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+
+    expect(compactCards(events).at(-1)).toMatchObject({ toolCallId: 'compact-9', status: 'canceled', title: '未发生压缩' });
+  });
+
+  it('正常压缩路径不被兜底覆盖：compact_boundary 的完成帧是最后一帧', () => {
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    openCompactCard(internals);
+    as.lastContextSize = 1_000_000;
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'compact_boundary',
+      compact_metadata: { trigger: 'manual', pre_tokens: 249896, post_tokens: 14554 },
+    }));
+    as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
+
+    const cards = compactCards(events);
+    expect(cards.map((c) => c.status)).toEqual(['in_progress', 'completed']);
+    expect(cards.at(-1)!.title).toContain('已压缩上下文');
+  });
+});
+
 // ---------------------------------------------------------------- stream_event usage（ContextRing 单次占用）
 
 /**
