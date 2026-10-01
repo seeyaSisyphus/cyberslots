@@ -209,4 +209,10 @@
   - **⑥ 双端协议与国际化规范对齐（`remote.ts`、`types.ts`、i18n）** —— 1) 契约显式互指：在 `types.ts` 与 `remote.ts` 补充注释明确桌面本地 `RaceArtifactEntry.kind`（`preJudge`）与远程 RPC `RemoteRaceArtifactKind`（`preJudgeDetail`）的映射关系，保持线上协议向后兼容；2) 双端 i18n 键名与排版对齐：统一使用 `raceQuoteToChat`（引用到对话）与 `raceQuotedToChat`（已引用产物到输入框/草稿），消除移动端异化孤儿键 `raceQuotedToDraft`。
   - **⑦ 研发规范沉淀** —— 根目录 `AGENTS.md` 沉淀第 302 条契约「赛马环节产物魔法贴引用与双端闭环及选区快照去重契约（强制）」。
   - **⑧ 自动化测试与工程验证** —— 1) 移动端产物抽屉测试 `RaceArtifactSheet.test.tsx` 8/8 PASS；2) 双端代码与类型检查通过；3) 契约 203 能红反向自检已实测。
+- **★ 移动端赛马产物区反驳报告属格正名 · 消除「反驳 A」及物动宾歧义 · 改为「A 的反驳」（2026-10-01，功能设计遗漏与文案交互收口，契约 177，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① 痛点与根因（功能设计遗漏收口）** —— 用户附手机端赛马详情页实拍截图反馈「这文字不应该叫“反驳A”吧，感觉被反驳了。」。赛马详情页移动端在产物区展示选手反驳报告时，原词条直接将英文标签直译为 `反驳 {letter}`（渲染为「反驳 A」/「Rebuttal A」）。在中文语境下，「反驳」作为动词前置加代号（“反驳 A”）默认形成及物动宾短语（“反驳 [对象 A]”），在阅读直觉上极易被误读为“针对方案 A 的反驳”或“方案 A 被反驳了”；而事实上该产物是选手 A 自身针对其余对手产出的反驳与辩护报告，主体和作者正是选手 A（芯片右侧亦标注着选手 A 的引擎与模型名）。
+  - **② 词条结构由动宾式调整为偏正属格表达（`zh.ts` / `en.ts`）** —— 1) 中文：`raceArtifactRebuttal` 由 `'反驳 {letter}'` 调整为 `'{letter} 的反驳'`（渲染为「A 的反驳」、「B 的反驳」、「C 的反驳」），明确表达归属关系，彻底消除“被反驳”的语义倒错；2) 英文：`raceArtifactRebuttal` 同步调整为 `"{letter}'s Rebuttal"`（渲染为「A's Rebuttal」），双端占位符 `{letter}` 严格对齐；3) 产物全屏抽屉（`RaceArtifactSheet`）标题同步显示为 `A 的反驳`，与副标题模型名形成自洽的「作者 $\to$ 模型」格式塔认知。
+  - **③ 网格排版与视觉几何保持（`RacePage.tsx`）** —— 修正后的 `A 的反驳` 仅 4 字符，与左列 `方案 A`（3 字符）在双列等宽网格（`grid-cols-2 gap-1.5`）中保持高度对称，完全不挤占右侧模型名宽度，各端排版零抖动。
+  - **④ 研发规范沉淀** —— 根目录 `AGENTS.md` 契约 177 补充反驳产物芯片属格规范：「各选手反驳产物芯片统一采用偏正属格表达（中文「`{letter} 的反驳`」、英文「`{letter}'s Rebuttal`」），严禁使用动宾式「反驳 {letter}」引发被反驳歧义」。
+  - **⑤ 验证** —— 1) `mobile/src/pages/RacePage.test.tsx` 同步断言更新并通过（13/13 PASS）；2) `test/i18nParity.test.ts` 占位符双向核验全绿；3) `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误全通过；4) `npm run scope:check` 通过。
 > [← 返回总览](../index.md)

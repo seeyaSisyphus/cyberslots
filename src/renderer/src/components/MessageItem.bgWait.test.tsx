@@ -111,4 +111,30 @@ describe('桌面端后台任务等待卡卡头', () => {
     // 与卡头的区分改由底衬承担（不再靠那条线）。
     expect(progressRow!.className).toContain('bg-bg-panel');
   });
+
+  it('单行无执行行且未展开时不渲染底边流光 card-sweep，仅在有执行行或展开分行时显示', async () => {
+    // 1. 单行进行中卡（无 progress.line 且未展开）
+    const el = await render(
+      toolMsg({ background: true, taskPrompt: 'AUDIT_PROMPT' }, { status: 'in_progress', toolKind: 'task' }),
+    );
+    expect(el.querySelector('.card-sweep')).toBeNull();
+
+    // 2. 点击展开后分行：卡头底缘出现 card-sweep 流光作为分界线
+    const headerBtn = el.querySelector('button');
+    expect(headerBtn).toBeTruthy();
+    await act(async () => {
+      headerBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.querySelector('.card-sweep')).toBeTruthy();
+
+    // 3. 再次点击折叠收起：恢复单行，card-sweep 再次消失
+    await act(async () => {
+      headerBtn!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+    expect(el.querySelector('.card-sweep')).toBeNull();
+
+    // 4. 有 progress.line 时即使未展开，因存在执行状态小行分行，card-sweep 正常渲染
+    const withProgress = await render(toolMsg({ progress: { line: 'PROGRESS_MARKER' } }));
+    expect(withProgress.querySelector('.card-sweep')).toBeTruthy();
+  });
 });

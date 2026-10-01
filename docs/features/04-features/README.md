@@ -1,4 +1,4 @@
-本章 287 个功能模块（编号至 4.304）已按模块拆分为独立文件：
+本章 288 个功能模块（编号至 4.305）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -295,3 +295,4 @@
 | 4.302 移动端子代理后台状态徽标文字垂直居中与留白对称性优化（font-sans 消除 monospace baseline 下沉 · pt-px pb-[3px] 精确补偿字形视心差额 · 保持 4px 总 padding 与兄弟 chip 像素级等高对齐 · 契约 295） | [04-302-mobile-subagent-badge-vertical-centering-and-padding-symmetry.md](04-302-mobile-subagent-badge-vertical-centering-and-padding-symmetry.md) |
 | 4.303 移动端自动任务选择对话视觉层级重构与树形导轨同轴贯通体系（Project 组头独立圆角底衬 Section Header 卡片化 · 彻底移除同引擎 ↳ 根除分叉 · 导轨干线与父级 Checkbox 中心同轴贯通 · 拐角引线 12px 严密对接子级 Checkbox 方块 · 顶部垂线区间解耦彻底消除向下穿透尾巴 · 父节点展开下延垂线闭环） | [04-303-mobile-cron-session-picker-visual-hierarchy-and-branch-rail.md](04-303-mobile-cron-session-picker-visual-hierarchy-and-branch-rail.md) |
 | 4.304 硬件性能诊断扫描 skill（perf-diagnostics）（读时归一聚合告警事件流 + 诊断报告 · detected↔recovered 配对与阈值变更历史 · 归因分布与外部占用者 TOP 跨报告归并 · --live 现场诊断复用 processDiagnosis 纯逻辑并自动锚定应用主进程 · 内置「数据在哪 / 按钮在哪」速查表 · 18 项 selftest 含契约 203 可失败性自检） | [04-304-perf-diagnostics-scan-skill.md](04-304-perf-diagnostics-scan-skill.md) |
+| 4.305 子代理卡片（TaskCard）单行态无下方执行行时去除底边流光（消除单行卡片外框底边扫光重影与生硬切角 · hasBottomContent 动态分流 · 双端同构收口 · 契约 300） | [04-305-subagent-card-single-line-sweep-removal.md](04-305-subagent-card-single-line-sweep-removal.md) |
