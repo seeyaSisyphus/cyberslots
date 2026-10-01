@@ -1,4 +1,4 @@
-本章 288 个功能模块（编号至 4.305）已按模块拆分为独立文件：
+本章 289 个功能模块（编号至 4.310）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -224,7 +224,7 @@
 | 4.229 桌面端输入框草稿胶囊与正文穿插顺序保真与批量选区事务化对账（ChipDraftSnapshot · draftSegments · setSegments preserveWhitespace · 批量补插事务化防逐颗误剪枝 · 契约 170） | [04-229-composer-ordered-draft-segments-and-batch-sel-reconcile.md](04-229-composer-ordered-draft-segments-and-batch-sel-reconcile.md) |
 | 4.230 Claude Code 模型友好显示名与网关别名映射单一真源（@shared/claudeModelLabels · SessionRuntimeView models.labels 投影 · 移动端同构展示与搜索 · Default 双语 · 契约 171） | [04-230-claude-model-labels-shared-source-and-mobile-parity.md](04-230-claude-model-labels-shared-source-and-mobile-parity.md) |
 | 4.231 双端长文输入框光标落点继承与末尾兜底状态机（caretTextOffset · 用户主动落点解耦 · 挂载阶段 setSelectionRange · 消除 autoFocus 恒落开头 · 契约 172） | [04-231-expand-input-caret-inheritance-and-boundary.md](04-231-expand-input-caret-inheritance-and-boundary.md) |
-| 4.232 外部目标项目事件幂等去重与新建会话路由防回退（sendExternalFolderToRenderer 统一出口 · 10s 幂等时间窗口 · Windows 大小写不敏感规范化 · 根除单实例自愈重试多次派发 second-instance 导致新建会话被二次拉回新建页 · 契约 174） | [04-232-external-folder-dedupe-and-new-session-route.md](04-232-external-folder-dedupe-and-new-session-route.md) |
+| 4.232 外部目标项目事件幂等去重与新建会话路由防回退（sendExternalFolderToRenderer 统一出口 · 来源标记判据与时间解耦：`bootId` + `sweptDescendant` 识别自愈链回声 · 10s 同目标窗 + 30s 兜底窗 · Windows 大小写不敏感规范化 · `decideLockFailureAction` / `parseSweepOutcome` 收口无效 relaunch · 根除单实例自愈重试多次派发 second-instance 导致新建会话被二次拉回新建页 · 契约 174） | [04-232-external-folder-dedupe-and-new-session-route.md](04-232-external-folder-dedupe-and-new-session-route.md) |
 | 4.233 移动端会话页＋菜单 CSS 上下文锚定重构与弹层静止态几何防抖（根除 ＋ 菜单弹出左右位移 · 触发钮 active:scale 中间态补偿 anchorPoint · 锚定角 transformOrigin 进场消扫 · 契约 175） | [04-233-mobile-plus-menu-css-anchor-and-popup-jitter.md](04-233-mobile-plus-menu-css-anchor-and-popup-jitter.md) |
 | 4.234 移动端触觉反馈（Haptics）地毯式对齐收口与全交互链路覆盖（三大类冲击与通知规范分级 · TopRails 各行条/等待队列补齐 · 消息流正文思考/摘要/工具/代码折叠全量贯穿 · 首页与会话树折叠对齐 · 工作区抽屉 Tab/目录树对齐 · 底栏与标题菜单全交互链路闭环 · 契约 176） | [04-234-mobile-haptics-carpet-parity-and-coverage.md](04-234-mobile-haptics-carpet-parity-and-coverage.md) |
 | 4.235 移动端归档中间层会话树层级塌陷根治 · 会话全量宇宙装配与归档投影乐观对齐（mergeSessionUniverse 纯函数 · treeUniverse 祖先上溯穿透 · 归档瞬间乐观投影 · HomePage 与 SessionPickerSheet 双端一致性收口 · 契约 183） | [04-235-mobile-session-tree-archive-universe-and-hierarchy-parity.md](04-235-mobile-session-tree-archive-universe-and-hierarchy-parity.md) |
@@ -297,3 +297,4 @@
 | 4.304 硬件性能诊断扫描 skill（perf-diagnostics）（读时归一聚合告警事件流 + 诊断报告 · detected↔recovered 配对与阈值变更历史 · 归因分布与外部占用者 TOP 跨报告归并 · --live 现场诊断复用 processDiagnosis 纯逻辑并自动锚定应用主进程 · 内置「数据在哪 / 按钮在哪」速查表 · 18 项 selftest 含契约 203 可失败性自检） | [04-304-perf-diagnostics-scan-skill.md](04-304-perf-diagnostics-scan-skill.md) |
 | 4.305 子代理卡片（TaskCard）单行态无下方执行行时去除底边流光（消除单行卡片外框底边扫光重影与生硬切角 · hasBottomContent 动态分流 · 双端同构收口 · 契约 300） | [04-305-subagent-card-single-line-sweep-removal.md](04-305-subagent-card-single-line-sweep-removal.md) |
 | 4.308 手机端长文字数限制移除与草稿持久化「整条跳过」口径（发送链路去业务闸仅留传输层护栏 `MAX_SEND_TEXT_CHARS` · 队列回传投影同口径 · 超长草稿绝不裁剪 · 发送超时纳入文本体积 · 契约 308） | [04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md](04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md) |
+| 4.310 切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露（居中分割线降噪 · 消除流内重复系统小作文 · 移动端防撑破溢出 · 历史长文本自愈 · 契约 310） | [04-310-engine-switch-divider-compact-and-info-detail-modal.md](04-310-engine-switch-divider-compact-and-info-detail-modal.md) |
