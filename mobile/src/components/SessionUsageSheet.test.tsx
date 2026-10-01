@@ -87,12 +87,21 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     expect(host.textContent).toContain('总 Token');
     expect(host.textContent).toContain('$0.05');
 
-    // 验证 2x2 指标
-    expect(host.textContent).toContain('请求次数');
-    expect(host.textContent).toContain('缓存命中率');
-    expect(host.textContent).toContain('LLM 耗时');
-    expect(host.textContent).toContain('工具调用');
+    // 验证 Token 卡片包含缓存与节省
+    expect(host.textContent).toContain('缓存 50.0%');
+    expect(host.textContent).toContain('省 8k');
+    expect(host.textContent).toContain('实 8k');
 
+    // 验证 2x2 性能四元组
+    expect(host.textContent).toContain('API 调用');
+    expect(host.textContent).toContain('1 次提问');
+    expect(host.textContent).toContain('首 Token 响应');
+    expect(host.textContent).toContain('平均响应');
+    expect(host.textContent).toContain('LLM 耗时');
+    expect(host.textContent).toContain('636.4 t/s');
+    expect(host.textContent).not.toMatch(/总 \d+/);
+    expect(host.textContent).toContain('工具调用');
+    expect(host.textContent).toContain('1 次');
     // 验证按模型明细
     expect(host.textContent).toContain('claude-3-7-sonnet');
     expect(host.textContent).toContain('deepseek-chat');
@@ -125,6 +134,51 @@ describe('SessionUsageSheet 手机端会话累计用量与费用抽屉', () => {
     });
 
     expect(host.textContent).toContain('当前会话暂无 Token 消耗数据');
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+  it('当首 Token 有数据时展示平均响应耗时', async () => {
+    vi.spyOn(client, 'call').mockResolvedValue({
+      costUsd: 0.01,
+      costPartial: false,
+      byModel: [],
+    });
+
+    const messages: RemoteMessage[] = [
+      { kind: 'user', id: 'u1', turnId: 1, text: 'Hi', createdAt: 1000 },
+      { kind: 'text', id: 't1', turnId: 1, text: 'Hello', streaming: false, createdAt: 3500 },
+      {
+        kind: 'turn_end',
+        id: 'te1',
+        turnId: 1,
+        stopReason: 'stop',
+        durationMs: 4000,
+        apiDurationMs: 2500,
+        usage: { inputTokens: 100, outputTokens: 50 },
+        createdAt: 5000,
+      },
+    ];
+
+    const host = document.createElement('div');
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <SessionUsageSheet
+          open={true}
+          onClose={vi.fn()}
+          sessionId="s-ft"
+          messages={messages}
+        />,
+      );
+    });
+
+    // 首 Token 平均延迟 = 3500 - 1000 = 2500ms -> 2.5s
+    expect(host.textContent).toContain('首 Token 响应');
+    expect(host.textContent).toContain('2.5s');
+    expect(host.textContent).toContain('平均响应');
 
     await act(async () => root.unmount());
     host.remove();

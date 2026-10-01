@@ -9,109 +9,15 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, ArrowDownToLine, ArrowUpFromLine, Clock, Coins, Database, Wrench, X } from 'lucide-react';
+import { Activity, Clock, Coins, Database, Wrench, X, Zap } from 'lucide-react';
 
 import type { RemoteMessage, SessionUsageCost } from '../rpc/protocol';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { Sheet } from './Sheet';
 import { BrandSpinner } from './BrandSpinner';
-import { fmtCost, fmtDurationUsage, fmtShort } from '@shared/format';
-import { isInheritedTurnEnd } from '@shared/usageSummary';
+import { fmtCost, fmtDurationShort, fmtDurationUsage, fmtShort } from '@shared/format';
+import { isInheritedTurnEnd, summarizeMessages } from '@shared/usageSummary';
 import { useT, useI18nStore } from '../i18n';
-
-// -------------------------------------------------------------- 消息汇总计算
-
-interface LocalSummary {
-  turns: number;
-  countableTurns: number;
-  calls: number;
-  input: number;
-  output: number;
-  cached: number;
-  freshInput: number;
-  durationMs: number;
-  llmMs: number;
-  toolMs: number;
-  toolCallsCount: number;
-}
-
-function summarizeMessages(msgs: RemoteMessage[]): LocalSummary {
-  let turns = 0;
-  let countableTurns = 0;
-  let calls = 0;
-  let input = 0;
-  let output = 0;
-  let cached = 0;
-  let durationMs = 0;
-  let llmMs = 0;
-  let toolMs = 0;
-  let toolCallsCount = 0;
-
-  // 统计每回合工具调用耗时与次数
-  const toolsByTurn = new Map<number, { count: number; durationMs: number }>();
-  for (const m of msgs) {
-    if (m.kind === 'tool_call') {
-      toolCallsCount++;
-      const cur = toolsByTurn.get(m.turnId) ?? { count: 0, durationMs: 0 };
-      cur.count++;
-      if (typeof m.durationMs === 'number' && m.durationMs > 0) {
-        cur.durationMs += m.durationMs;
-        toolMs += m.durationMs;
-      }
-      toolsByTurn.set(m.turnId, cur);
-    }
-  }
-
-  for (const m of msgs) {
-    if (m.kind === 'turn_end') {
-      turns++;
-      const u = m.usage;
-      const tInfo = toolsByTurn.get(m.turnId) ?? { count: 0, durationMs: 0 };
-      const explicitCalls = (u as { apiCalls?: number } | undefined)?.apiCalls;
-      const turnCalls = explicitCalls != null ? Math.max(1, explicitCalls) : Math.max(1, 1 + tInfo.count);
-      calls += turnCalls;
-
-      if (m.durationMs && m.durationMs > 0) {
-        durationMs += m.durationMs;
-      }
-
-      if (m.apiDurationMs && m.apiDurationMs > 0) {
-        llmMs += m.apiDurationMs;
-      } else if (m.durationMs && m.durationMs > 0) {
-        llmMs += Math.max(0, m.durationMs - tInfo.durationMs);
-      }
-
-      if (u && !u.approx) {
-        const rawIn = u.inputTokens ?? 0;
-        const cIn = u.cachedInputTokens ?? 0;
-        const out = u.outputTokens ?? 0;
-        const normIn = cIn > rawIn ? rawIn + cIn : rawIn;
-
-        if (normIn > 0 || out > 0 || cIn > 0) {
-          countableTurns++;
-          input += normIn;
-          output += out;
-          cached += cIn;
-        }
-      }
-    }
-  }
-
-  const freshInput = Math.max(0, input - cached);
-  return {
-    turns,
-    countableTurns,
-    calls,
-    input,
-    output,
-    cached,
-    freshInput,
-    durationMs,
-    llmMs,
-    toolMs,
-    toolCallsCount,
-  };
-}
 
 // -------------------------------------------------------------- 组件本体
 
@@ -222,55 +128,68 @@ export function SessionUsageSheet({
           <>
             {/* 1. Hero 顶栏概览双卡：左 Token 消耗，右 预估费用 */}
             <div className="grid grid-cols-2 gap-2.5">
-              {/* 左卡：总 Token 消耗 */}
+              {/* 左卡：总 Token 消耗与缓存 */}
               <div
-                className="relative overflow-hidden rounded-2xl border p-3.5"
+                className="relative flex flex-col justify-between overflow-hidden rounded-2xl border p-3.5"
                 style={{
                   borderColor: 'var(--line)',
                   background: 'linear-gradient(135deg, rgba(59, 130, 246, 0.05), transparent 70%), var(--bg-input)',
                 }}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-[11.5px] font-medium text-ink-soft">{t('sessUsageTokens')}</span>
-                  <Database size={14} className="text-info" />
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11.5px] font-medium text-ink-soft">{t('sessUsageTokens')}</span>
+                    <Database size={14} className="text-info" />
+                  </div>
+                  <div className="mt-1.5">
+                    <span className="font-mono text-[20px] font-bold tracking-tight text-ink tabular-nums">
+                      {fmtShort(totalTokens, lang)}
+                    </span>
+                  </div>
                 </div>
-                <div className="mt-2">
-                  <span className="font-mono text-[20px] font-bold tracking-tight text-ink tabular-nums">
-                    {fmtShort(totalTokens, lang)}
-                  </span>
-                </div>
-                <div className="mt-1 flex items-center gap-1.5 text-[10px] font-mono text-ink-faint tabular-nums">
-                  <span>↑{fmtShort(totalInput, lang)}</span>
-                  <span>·</span>
-                  <span>↓{fmtShort(totalOutput, lang)}</span>
+                <div className="mt-2 space-y-0.5">
+                  <div className="flex items-center justify-between text-[10px] font-mono text-ink-faint tabular-nums">
+                    <span>缓存 {cachePct.toFixed(1)}%</span>
+                    {totalCached > 0 && <span>省 {fmtShort(totalCached, lang)}</span>}
+                  </div>
+                  <div className="flex items-center gap-1 text-[10px] font-mono text-ink-faint tabular-nums">
+                    <span>↑{fmtShort(totalInput, lang)}</span>
+                    {totalFreshInput > 0 && totalCached > 0 && (
+                      <span className="text-ink-soft">(实 {fmtShort(totalFreshInput, lang)})</span>
+                    )}
+                    <span>·</span>
+                    <span>↓{fmtShort(totalOutput, lang)}</span>
+                  </div>
                 </div>
               </div>
 
               {/* 右卡：预估费用 */}
               <div
-                className="relative overflow-hidden rounded-2xl border p-3.5"
+                className="relative flex flex-col justify-between overflow-hidden rounded-2xl border p-3.5"
                 style={{
                   borderColor: 'var(--line)',
                   background: 'linear-gradient(135deg, rgba(234, 179, 8, 0.06), transparent 70%), var(--bg-input)',
                 }}
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-[11.5px] font-medium text-ink-soft">{t('sessUsageCost')}</span>
-                  <Coins size={14} className="text-accent" />
+                <div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-[11.5px] font-medium text-ink-soft">{t('sessUsageCost')}</span>
+                    <Coins size={14} className="text-accent" />
+                  </div>
+                  <div className="mt-1.5 flex items-baseline gap-1">
+                    {loadingCost && !cost ? (
+                      <div className="py-1">
+                        <BrandSpinner size={16} color="var(--accent)" />
+                      </div>
+                    ) : (
+                      <span className="font-mono text-[20px] font-bold tracking-tight text-accent tabular-nums">
+                        {costPartial ? '≥ ' : ''}
+                        {fmtCost(costUsd, currency, cnyRate)}
+                      </span>
+                    )}
+                  </div>
                 </div>
-                <div className="mt-2 flex items-baseline gap-1">
-                  {loadingCost && !cost ? (
-                    <div className="py-1">
-                      <BrandSpinner size={16} color="var(--accent)" />
-                    </div>
-                  ) : (
-                    <span className="font-mono text-[20px] font-bold tracking-tight text-accent tabular-nums">
-                      {costPartial ? '≥ ' : ''}
-                      {fmtCost(costUsd, currency, cnyRate)}
-                    </span>
-                  )}
-                </div>
-                <p className="mt-1 text-[10px] leading-tight text-ink-faint">
+                <p className="mt-2 text-[10px] leading-tight text-ink-faint">
                   {costPartial ? t('sessUsageCostPartial') : t('sessUsageCostHint')}
                 </p>
               </div>
@@ -290,9 +209,9 @@ export function SessionUsageSheet({
               </div>
             )}
 
-            {/* 2. 2×2 核心指标宫格 */}
+            {/* 2. 2×2 核心指标宫格（纯粹性能看板） */}
             <div className="grid grid-cols-2 gap-2.5">
-              {/* 请求次数 */}
+              {/* 1. API 调用 */}
               <div
                 className="rounded-2xl border p-3"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
@@ -305,30 +224,34 @@ export function SessionUsageSheet({
                   <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
                     {totalCalls} <span className="text-[11px] font-normal text-ink-faint">次</span>
                   </span>
-                  <span className="text-[11px] text-ink-faint">{summary.turns} 轮对话</span>
+                  <span className="text-[10.5px] font-mono text-ink-faint tabular-nums">
+                    {t('sessUsagePrompts', { n: summary.turns })}
+                  </span>
                 </div>
               </div>
 
-              {/* 缓存命中率 */}
+              {/* 2. 首 Token 响应 */}
               <div
                 className="rounded-2xl border p-3"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
               >
                 <div className="flex items-center gap-1.5 text-[11px] text-ink-faint">
-                  <ArrowUpFromLine size={13} className="text-warn" />
-                  <span>{t('sessUsageCacheRate')}</span>
+                  <Zap size={13} className="text-warn" />
+                  <span>{t('sessUsageFirstToken')}</span>
                 </div>
                 <div className="mt-1.5 flex items-baseline justify-between">
                   <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
-                    {cachePct.toFixed(1)}%
+                    {summary.firstTokenAvgMs != null && summary.firstTokenAvgMs > 0
+                      ? fmtDurationShort(summary.firstTokenAvgMs)
+                      : '—'}
                   </span>
-                  <span className="text-[10.5px] font-mono text-ink-faint tabular-nums">
-                    省 {fmtShort(totalCached, lang)}
+                  <span className="text-[10.5px] text-ink-faint">
+                    {t('sessUsageAvgResponse')}
                   </span>
                 </div>
               </div>
 
-              {/* LLM 耗时 */}
+              {/* 3. LLM 耗时 */}
               <div
                 className="rounded-2xl border p-3"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}
@@ -341,13 +264,15 @@ export function SessionUsageSheet({
                   <span className="font-mono text-[16px] font-semibold text-ink tabular-nums">
                     {fmtDurationUsage(summary.llmMs)}
                   </span>
-                  <span className="text-[10.5px] text-ink-faint">
-                    总 {fmtDurationUsage(summary.durationMs)}
-                  </span>
+                  {summary.tokensPerSec != null && summary.tokensPerSec > 0 && (
+                    <span className="text-[10.5px] font-mono text-ink-faint tabular-nums">
+                      {summary.tokensPerSec.toFixed(1)} t/s
+                    </span>
+                  )}
                 </div>
               </div>
 
-              {/* 工具调用 */}
+              {/* 4. 工具调用 */}
               <div
                 className="rounded-2xl border p-3"
                 style={{ borderColor: 'var(--line)', background: 'var(--bg-input)' }}

@@ -98,6 +98,8 @@ export interface SessionUsageSummary {
   /** 工具调用耗时合计。优先工具卡 durationMs；仅 apiDuration 可用时按
    *  墙钟 − LLM 反推。 */
   toolMs: number;
+  /** 工具调用总次数（tool_call 消息总数）。 */
+  toolCallsCount: number;
   /** 首 token 平均耗时（ms）。仅统计同时有回合起点与首个文本/思考输出的
    *  可计 token 回合；缺省 = 无样本。 */
   firstTokenAvgMs?: number;
@@ -117,9 +119,33 @@ export const EMPTY_SESSION_USAGE: SessionUsageSummary = {
   durationMs: 0,
   llmMs: 0,
   toolMs: 0,
+  toolCallsCount: 0,
 };
 
-export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsageSummary {
+/** 具有统计必要字段的最小消息抽象，兼容 UnifiedMessage 与移动端 RemoteMessage。 */
+export type UsageSummarizableMessage = {
+  kind: string;
+  turnId: number;
+  durationMs?: number;
+  apiDurationMs?: number;
+  outputDurationMs?: number;
+  createdAt: number;
+  resolvedAt?: number;
+  toolCallId?: string;
+  usage?: {
+    inputTokens?: number;
+    outputTokens?: number;
+    cachedInputTokens?: number;
+    contextUsed?: number;
+    apiCalls?: number;
+    approx?: boolean;
+    apiCallsEstimated?: boolean;
+  };
+};
+
+export function summarizeMessages(
+  msgs: readonly (UnifiedMessage | UsageSummarizableMessage)[],
+): SessionUsageSummary {
   const s: SessionUsageSummary = { ...EMPTY_SESSION_USAGE };
   // 工具调用消息按 turnId 计数（tool.upsert 语义 = 每 toolCallId 一条消息）。
   const toolCallsByTurn = new Map<number, number>();
@@ -135,6 +161,7 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
   const standaloneWaitByTurn = new Map<number, number>();
   for (const m of msgs) {
     if (m.kind === 'tool_call') {
+      s.toolCallsCount += 1;
       toolCallsByTurn.set(m.turnId, (toolCallsByTurn.get(m.turnId) ?? 0) + 1);
       if (m.durationMs !== undefined) {
         toolMsByTurn.set(m.turnId, (toolMsByTurn.get(m.turnId) ?? 0) + Math.max(0, m.durationMs));
@@ -147,9 +174,11 @@ export function summarizeMessages(msgs: readonly UnifiedMessage[]): SessionUsage
       const prev = firstOutputAtByTurn.get(m.turnId);
       if (prev === undefined || m.createdAt < prev) firstOutputAtByTurn.set(m.turnId, m.createdAt);
     } else if (m.kind === 'permission' || m.kind === 'ask_user') {
-      if (!m.resolvedAt || m.resolvedAt <= m.createdAt) continue;
-      if (m.kind === 'permission' && m.toolCallId) continue; // 已含在该工具卡耗时内
-      const wait = m.resolvedAt - m.createdAt;
+      const resAt = 'resolvedAt' in m ? (m.resolvedAt as number | undefined) : undefined;
+      if (!resAt || resAt <= m.createdAt) continue;
+      const tcId = 'toolCallId' in m ? (m.toolCallId as string | undefined) : undefined;
+      if (m.kind === 'permission' && tcId) continue; // 已含在该工具卡耗时内
+      const wait = resAt - m.createdAt;
       standaloneWaitByTurn.set(m.turnId, (standaloneWaitByTurn.get(m.turnId) ?? 0) + wait);
     }
   }

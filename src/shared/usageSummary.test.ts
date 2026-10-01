@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { UnifiedMessage, UsageInfo } from './types';
-import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages } from './usageSummary';
+import { isInheritedTurnEnd, normalizeTurnUsage, summarizeMessages, type UsageSummarizableMessage } from './usageSummary';
 
 describe('normalizeTurnUsage', () => {
   it('无 usage → calls 按 1 兜底并标 estimated', () => {
@@ -301,5 +301,27 @@ describe('isInheritedTurnEnd（fork/换引擎继承行）', () => {
     expect(own(grandparentRows, 0)).toBe(1_200); // 祖：全自有
     expect(own(parentRows, parentCreated)).toBe(900); // 父：只算自己的
     expect(own(childRows, childCreated)).toBe(1_100); // 孙：只算自己的
+  });
+});
+
+describe('summarizeMessages toolCallsCount 与通用消息兼容', () => {
+  it('正确统计工具调用总次数 toolCallsCount 并支持 RemoteMessage 最小结构', () => {
+    const msgs: UsageSummarizableMessage[] = [
+      { kind: 'user', turnId: 1, createdAt: 1000 },
+      { kind: 'tool_call', turnId: 1, durationMs: 500, createdAt: 1100 },
+      { kind: 'tool_call', turnId: 1, durationMs: 300, createdAt: 1200 },
+      {
+        kind: 'turn_end',
+        turnId: 1,
+        durationMs: 2000,
+        outputDurationMs: 1000,
+        usage: { inputTokens: 100, outputTokens: 50 },
+        createdAt: 2000,
+      },
+    ];
+    const s = summarizeMessages(msgs);
+    expect(s.toolCallsCount).toBe(2);
+    expect(s.toolMs).toBe(800);
+    expect(s.tokensPerSec).toBe(50); // 50 tokens / 1s
   });
 });

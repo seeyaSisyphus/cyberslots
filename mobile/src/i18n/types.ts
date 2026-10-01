@@ -857,6 +857,9 @@ export interface MobileTranslations {
   sessUsageCost: string;
   sessUsageTokens: string;
   sessUsageRequests: string;
+  sessUsagePrompts: string;
+  sessUsageFirstToken: string;
+  sessUsageAvgResponse: string;
   sessUsageCacheRate: string;
   sessUsageLlmTime: string;
   sessUsageToolTime: string;
