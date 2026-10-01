@@ -90,8 +90,8 @@ describe('GoalStatusPill', () => {
     expect(host.textContent).toBe('');
   });
 
-  // 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义。
-  it('★ dsh 有轮次字段：显示 第 N 轮 · 上限 M', () => {
+  // 轮次进度（仅 dsh）：引擎侧自动续跑的唯一进度语义（上限为内部 cap 不显示在主行）。
+  it('★ dsh 有轮次字段：显示 第 N 轮（不显示上限）', () => {
     useRemoteStore.setState({
       runtimeBySession: {
         s1: runtimeWithGoal({
@@ -102,7 +102,7 @@ describe('GoalStatusPill', () => {
     });
     const host = renderPill('s1');
     expect(host.textContent).toContain('第 4 轮');
-    expect(host.textContent).toContain('上限 256');
+    expect(host.textContent).not.toContain('上限');
   });
 
   it('roundsStarted 缺省按 0（goal 刚建、尚未起续跑轮）', () => {
@@ -153,5 +153,34 @@ describe('GoalStatusPill', () => {
     });
     const host = renderPill('s1');
     expect(host.textContent).toContain('1:05');
+  });
+  it('点击目标标题：弹出完整目标详情对话框（剥离附件标记），只读仅关闭', async () => {
+    const rawObjective = '修复所有类型错误【图片 1（附加文本）】';
+    useRemoteStore.setState({
+      runtimeBySession: {
+        s1: runtimeWithGoal({ objective: rawObjective, status: 'active', tokensUsed: 0, timeUsedSeconds: 10 }),
+      },
+    });
+    const host = renderPill('s1');
+    expect(host.textContent).toContain('修复所有类型错误');
+    expect(host.textContent).not.toContain('【图片');
+
+    // 找到标题按钮并点击
+    const titleBtn = host.querySelector('button[aria-label="修复所有类型错误"]');
+    expect(titleBtn).toBeTruthy();
+
+    act(() => {
+      titleBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    });
+
+    // 弹窗应出现在 DOM 中，展示清洗后的完整目标
+    expect(document.body.textContent).toContain('目标内容');
+    expect(document.body.textContent).toContain('修复所有类型错误');
+    expect(document.body.textContent).not.toContain('【图片');
+
+    // **只读弹框**：只有关闭，没有「复制正文」（目标正文已在 rail 完整可见，复制入口属冗余）。
+    expect(document.body.textContent).not.toContain('复制正文');
+    const closeBtn = document.body.querySelector('button');
+    expect(closeBtn).toBeTruthy();
   });
 });

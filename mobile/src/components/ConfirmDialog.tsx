@@ -79,18 +79,18 @@ export function ConfirmDialog({
       aria-modal="true"
     >
       <div
-        className={`w-full max-w-xs rounded-[22px] p-5 shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
+        className={`flex w-full max-w-xs max-h-[80vh] flex-col rounded-[22px] p-5 shadow-2xl ${leaving ? 'pop-out' : 'pop-in'}`}
         style={{ background: 'var(--bg)', border: '1px solid color-mix(in srgb, var(--line) 65%, transparent)' }}
         onClick={(e) => e.stopPropagation()}
       >
         {title && (
-          <div className="text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
+          <div className="shrink-0 text-[15px] font-semibold leading-tight" style={{ color: 'var(--ink)' }}>
             {title}
           </div>
         )}
         {/* whitespace-pre-line：多段说明（如切引擎超窗决策框的「该档真实取舍」）按 \n 分段，
-            单段文案的渲染不受影响。 */}
-        <div className="mt-2 whitespace-pre-line text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
+            单段文案的渲染不受影响；min-h-0 flex-1 overflow-y-auto 保证长文本（如目标全文）自适应内部滚动不顶破视口。 */}
+        <div className="mt-2 min-h-0 flex-1 overflow-y-auto overscroll-contain whitespace-pre-line text-[13px] leading-relaxed" style={{ color: 'var(--ink-soft)' }}>
           {message}
         </div>
         {children}

@@ -542,8 +542,10 @@
 - **交互入口**：在 `SessionPage` 的输入框左侧「＋」加号菜单中新增「目标模式（Goal）」切换项（不支持的引擎整行置灰可点、弹「不支持」提示）；开启后加号右侧浮出金色 Target 状态图标（点击弹 Tip 浮层可退出），输入框发送按钮就地变形为 Target 目标图标；提交即退出模式（桌面 Composer 同语义）；
 - **状态横条（`GoalStatusPill.tsx`）**：输入框上方（等待发送队列/赛马行条同槽位）挂载 Goal 状态横条：
   - 状态文案标签五档：目标进行中 / 已暂停 / 已阻塞 / 额度受限 / 预算受限（i18n 双语 `goalPillActive/Paused/Blocked/UsageLimited/BudgetLimited`）；Target 图标 active 态金色、其余淡墨；
-  - 展示当前目标文本内容（单行截断）；
-  - 耗时计时器（`m:ss`，≥1 小时 `h:mm:ss`）：数据源为引擎结算点（回合边界/goal 工具调用）推送的 `timeUsedSeconds`，两次推送间本地墙钟外推；模块级 `clockLedger` 按 sessionId 锚定、`shown` 单调不回跳（切会话重挂载不丢基线，桌面 GoalBar 同法）；goal 清除后回收台账条目；
+  - 轮次进度（仅 DSH）：紧随状态后展示「第 N 轮」（font-sans tabular-nums，主行彻底移除 cap 上限数字以最大化释放弹性空间，契约 263）；
+  - 展示当前目标文本内容（单行截断；点击目标标题通过自适应 `ConfirmDialog` 弹出查看清洗后的完整目标正文，支持一键复制到剪贴板）；
+  - 行内排版与基线对齐：遵循 `AGENTS.md` 行内混排规范（第 1–2 条），容器采用 `items-baseline gap-1.5 px-3 py-1.5 text-[11.5px]`，非文本项（Target 与按钮）`self-center`，文本项统一 `leading-[20px]`，彻底根除字体混合导致的上下参差锯齿；
+  - 耗时计时器（`m:ss`，≥1 小时 `h:mm:ss`）：数据源为引擎结算点推送的 `timeUsedSeconds` 或 DSH 绝对创建时刻 `createdAtMs`，两次推送间本地墙钟外推；模块级 `clockLedger` 按 sessionId 锚定、`shown` 单调不回跳；goal 清除后回收条目；
   - 目标完成（complete）或清除（clear）→ 投影置 `null`，横条即时收起，无完成驻留态；
   - 与计划模式（Plan）严格互斥：激活 Plan 模式时自动让位隐藏，与桌面端 `GoalBar` 交互契约保持一致；
 - **协议与投影**：`src/shared/remote.ts` 的 `SessionRuntimeView` 恒携带 `goal?: GoalInfo | null`（`null` = 无活跃 goal）；服务端 `remoteService.ts` 的 `goal.update` 事件分支把快照喂进 runtime 缓存（complete/null → 清 `null`），经 `session.runtime` 推送与 `session.getRuntime` 拉取双通道同构下发；`mobile/src/rpc/protocol.ts` 维护 `RemoteGoalView` 同构精简拷贝。
@@ -1118,3 +1120,66 @@ GET /assets/index-<hash>.js   →  200 OK
 - 默认测试夹具补 `connect_intent`（否则所有 crash 用例会静默变成 clean）
 
 **同时观察到的第二个缺口**：SW 导航取证的 `aliveClients` 至今全为 0。这**不能**作为「没有新旧页面并存」的结论 —— 该字段是 SW 内 `clients.matchAll()` 在**导航请求到达时**的计数，而按定义此时新 client 尚未注册、旧 client 若已销毁也为 0，故 0 是预期值而非证据。要证实「新页面顶旧页面」需要改在**导航之后**（如 SW 的 `activate` 或页面侧启动时）再取一次计数，本次未做。
+
+### 8. 真机实测第二轮：三个判据漏洞与「无痕闪退」（2026-09-30）
+
+用户再次反馈「刚才闪退好几次」。查日志：当日 `mobile nav trace` 10 条、**`mobile boot verdict` 仍为 0**。逐层排查后修掉**三个**判据漏洞，其中一个揭示了此前完全没看到的闪退形态。
+
+**漏洞 A：存活性判据用错了刻度基准**
+原判据「`lastMarkAt < 600ms` 才算崩溃」的 600ms 是按 **socket 存活**标定的（正常 connect→auth p50 仅 61ms），但 `lastMarkAt` 是**从页面起点算**的 —— 含 1.35MB 入口 bundle 的解析与执行。实测「导航→建连」要 **2.2–7.5s**，即**正常启动本身就超过 600ms**；闪退记录的 `lastMarkAt` 因而落进「活得够长」档判 `unknown`，一条都报不出来。
+→ 改为**里程碑驱动**：只要停在启动关键路径上（未到 `ready`）即为异常。刻度基准错了，放大阈值只是挪边界，仍会随 bundle 体积漂移。
+
+**漏洞 B：死在页面 JS 之前的启动零留痕**
+`index.html` 内联探针原来**覆盖式**写单条 `cs_mobile_boot0`；而 `startBoot()` 要等模块图执行到才跑。若某次启动死在 **bundle 解析/执行阶段**，`startBoot` 从未执行 → `CUR_KEY` 里躺的还是更早那次成功启动的记录（已到 ready → `unknown` 不报），那次崩溃**完全没有痕迹**。
+→ 探针改为**追加**到导航链 `cs_mobile_navs`；`startBoot()` 发现链尾之前还有条目即知「中间那次没跑到这里」，合成崩溃记录上报。这是「打开就闪退」最极端也最隐蔽的形态，此前一直在观测盲区里。
+
+**漏洞 C：「曾可用」被等同于「正常结束」**
+原判据「`reachedAuthOk → clean`」假设「曾可用 ⇒ 用户自己关的」。但真机连接时长分布显示**成串的「认证成功后只活 3–6 秒然后无痕消失」**：
+
+```
+09:03:26 存活4.0s   09:03:59 存活3.8s
+09:04:22 存活3.5s   09:05:47 存活3.6s   ← 2.5 分钟内四次
+09:50:17 存活5.0s   10:16:51 存活5.7s
+```
+
+用户视角就是「打开了、能用一下、然后自己没了」—— **正是用户报的闪退，却被原判据整个放过**。
+→ 区分依据改为**是否进过后台**：进过后台（`hiddenAt` 有值）= 用户主动切走后被系统回收（正常）；从未进后台就无痕消失 = 前台被杀（`crash-suspect`）。
+
+**同时修正的两处工程缺陷**：
+- `pushHistory` 缺 `bootId` 去重 —— 崩溃后 `CUR_KEY` 仍留着未到 ready 的记录，每次启动都会重新分类它，导致同一次闪退被反复入列、反复上报。
+- `slimBootRecord`（配额降级）必须保住 `ended` / `hiddenAt` / `connectIntent` 三个判据字段，否则降级后记录被误分类（已补断言锁住）。
+
+**新增回归锚点**（共 6 例）：死在模块加载前的合成记录被抓到、导航链只留本次、曾可用但无痕消失判 `crash-suspect`、曾可用+进后台判 `backgrounded`、降级链三字段保真、bootId 去重。
+
+**仍未解释**：当日 10 条 nav 全部在 0.9–5.5s 内建连（无孤儿导航），故「闪退」不是「连不上」，而是上面漏洞 C 那种「连上后很快无痕消失」。其**上游成因**（谁杀了页面）仍需下一轮真机的 `crash-suspect` verdict + 里程碑序列来定位。
+
+### 9. 独立对抗审核与修复（2026-09-30）
+
+按仓库约定派**独立子代理**做对口审核（`impl-reviewer` 因模型配额 403 起不来，按既有处置换 `reviewer` 角色）。审核覆盖判据完备性、数据流完整性、契约 224 一致性、测试盲区、边界自保五方面，共提出 **1 阻断 + 6 主要 + 5 次要 + 3 提示**。逐条**复跑验证**后确认并修复主要项。
+
+**B1（阻断）导航链饱和后静默漏报**
+`NAVS_MAX = 8` 是**死常量**（只在声明处出现），`index.html` 硬编码 `8`，消费端只 `slice(0,-1)` 取一条。真机连续 8 次「打开即白屏」时链被 `slice(-8)` 钉死，中间 6 次崩溃**永远不在评估范围内** —— 而「打开就闪退」恰恰最容易连续触发到饱和。
+→ 常量上移 `src/shared/bootTrace.ts` 两端共享；消费端改为**逐个取证链内全部非链尾条目**，并加 `chainSaturated` 标记；补「链满 8 条仍抓到 7 条」锚点。
+
+**M1（主要）降级链中段清空 marks，把真闪退降级成 clean**
+`writeRecord` 的降级顺序是「完整 → 去 errors → **清空 marks** → 瘦身版」。中段 `{...rec, marks:{}}` 清掉 marks 后，分类判据（靠 `marks[connect_intent]`）会把「打算连但没连上」判成 `clean` **静默漏报**。文档声称「降级不得改变语义」，而实际链的中段违反。
+→ `slimBootRecord`（保住 connectIntent/hiddenAt/ended）提到清空 marks **之前**；补降级链锚点。
+
+**M2/M3/M4（主要）导航类型取错对象、bfcache 未参与判据**
+- 分类用的是**本次** `boot0.navType`，而判的是**上一条**记录——F5 重载后崩溃会被误判 `crash` 而非 `reload-crash`。
+- `activationStart > 0`（bfcache/prerender 恢复）全程未参与判据：恢复时秒崩会被并入「冷启动闪退」污染统计；且恢复记录常带 `reachedAuthOk`，若让「曾可用」分支先跑会误报 `crash-suspect`。
+→ 新增 `activationStart > 0 → unknown` 分支，**排在所有异常判据之前**；合成记录跳过恢复条目。
+
+**M5（主要）ack 不校验桌面实际接收**
+桌面 `deviceLogs` 对坏帧 `continue` 丢弃后仍返回 `{ok:true}`，手机端据此无条件清库 → 被丢弃的那几条**永久丢失**。
+→ 桌面回包带 `accepted`（实际落盘的 bootId 列表）；手机端只 ack 交集，旧桌面无该字段时保守清空整批。
+
+**M6（主要）pushHistory 无降级，配额满后取证静默停摆**
+`pushHistory` 直接 `setItem`，配额满时抛错被 `catch{}` 吞掉，此后每条标记都写不进且无任何信号。
+→ 逐级裁剪（保最新优先）直到写得进为止。
+
+**审核的「已核对未发现缺陷」项**：判定顺序互不遮蔽、`slimBootRecord` 的 connectIntent 守卫、`pushHistory` 的 bootId 去重、take/ack 的「未 ack 不清」契约、流量自保口径、`pagehide` 的 `persisted + reachedReady` 双条件、`formatBootVerdict` 有界性、SW 导航链 schema 对齐。
+
+**S1–S5（次要）与提示项**：`hiddenAt` 容差窗口的双向误判（已在测试中锁住现状语义，标注为已知取舍）、`slimBootRecord` 丢 `navType`/`activationStart`、合成记录用数值哨兵、`gapMs` 定义未消费 —— 均为可接受取舍或已记录，未在本次处理。
+
+**验证**：`src/shared/bootTrace.test.ts` 增至 **26 例**（新增 bfcache、`hiddenAt` 边界、back_forward、降级清空 marks 四组），采集层 **20 例**（新增饱和逐个取证、降级链保真），总计 **68 例**相关测试全绿；typecheck 我的文件零错误（修掉 2 个本轮引入的类型错）。
