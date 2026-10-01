@@ -14,6 +14,7 @@ import type { CreateElicitationRequest, Client } from '@agentclientprotocol/sdk'
 import type { EngineEvent } from '@shared/types';
 import { compatAudit } from '../compatAudit';
 import { OmpAdapter, approvalBucket } from './OmpAdapter';
+import { MD_FENCE_ECHO_BALANCED_TEXT, MD_FENCE_ECHO_UNPAIRED_TEXT } from '@shared/mdFenceEchoIncident';
 
 /** 旧任务书上限（64KB）的**字面量**：常量已随 2026-09-23 去截断删除，用例仍跨过它做反向锚点。 */
 const LEGACY_TASK_PROMPT_MAX = 65536;
@@ -1487,6 +1488,127 @@ describe('OmpAdapter 上游会话冲突假回合检测', () => {
     await adapter.prompt('第二问');
     expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
     expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+});
+
+/**
+ * 末位回执 dump 假正常收尾的**引擎层**回归锚点（2026-09-30 事故 5f90ee34…：
+ * 模型把「想发起工具调用」序列化成正文吐出后，omp 按 end_turn 正常收尾，
+ * 文档任务静默停摆；与上方 MALFORMED_FUNCTION_CALL 后缀形态互补）。
+ * 判据本体（endsWithToolCallEcho 的围栏守卫/末位锚定）由
+ * src/shared/mdFence.normalize.test.ts 覆盖，本组只钉接线：固件原文 → 改判
+ * error + 自动重试可识别；end_turn 之外的收尾不触碰。
+ */
+describe('OmpAdapter 工具调用回执 dump 假正常检测（无失败后缀形态）', () => {
+  it('未配平形态固件（19 行 dump 收尾）→ provider 错误（code 锚点）+ error 收尾，不发 contextLost', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        // 失败前已有正常工具调用（事故回合即如此）：不妨碍识别。
+        as.onSessionUpdate({ update: { sessionUpdate: 'tool_call', toolCallId: 'tc-e1', status: 'in_progress', rawInput: {} } });
+        // 跨帧投递（事故回合经多个 agent_message_chunk 到达）。
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: MD_FENCE_ECHO_UNPAIRED_TEXT.slice(0, 700) } } });
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: MD_FENCE_ECHO_UNPAIRED_TEXT.slice(700) } } });
+        return { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 36, totalTokens: 46 } };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    const err = events.find((e) => e.type === 'error');
+    expect(err).toMatchObject({ source: 'provider', code: 'tool-call-echo-stall', transient: true });
+    expect(events.find((e) => e.type === 'session.contextLost')).toBeUndefined();
+    const ends = events.filter((e) => e.type === 'turn.ended');
+    expect(ends).toHaveLength(1);
+    expect(ends[0]).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('配平形态固件（`}``` ` 双写收尾）同样改判', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: MD_FENCE_ECHO_BALANCED_TEXT } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toMatchObject({ code: 'tool-call-echo-stall' });
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
+    await adapter.dispose();
+  });
+
+  it('dump 后仍有正文 → 不改判（中途 dump 是自愈续跑，不是停摆）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `${MD_FENCE_ECHO_UNPAIRED_TEXT}\n\n随后我继续完成了剩余工作，结论如下。` } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('用户取消（stopReason cancelled）即便文本以 dump 收尾也不改判（取消非停摆）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: MD_FENCE_ECHO_UNPAIRED_TEXT } } });
+        return { stopReason: 'cancelled' };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'cancelled' });
+    await adapter.dispose();
+  });
+
+  it('跨回合重置：上一回合的 dump 尾不泄漏进下一回合判定', async () => {
+    const { adapter, as, events } = makeAdapter();
+    let first = true;
+    as.client = {
+      prompt: async () => {
+        if (first) {
+          first = false;
+          as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: MD_FENCE_ECHO_UNPAIRED_TEXT } } });
+          return { stopReason: 'end_turn' };
+        }
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '好' } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    await adapter.prompt('第一问'); // 命中检测的回合
+    events.length = 0;
+    await adapter.prompt('第二问');
+    expect(events.find((e) => e.type === 'error')).toBeUndefined();
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'end_turn' });
+    await adapter.dispose();
+  });
+
+  it('长回合：dump 距回合起点超 8KB 错误签名缓冲、仍被尾沿缓冲接住并改判', async () => {
+    // 判别性锚点：若判据改用头截断的 turnTextBuffer（8KB 上限），长回合前段
+    // 会把 dump 挤掉、识别失效 —— 尾沿保留（TURN_TEXT_TAIL_CAP）是修复本形态的
+    // 必要件，本用例把它钉死。
+    const { adapter, as, events } = makeAdapter();
+    const filler = `长回合前文占位。${'无签名正文段落，持续产出。'.repeat(900)}\n`;
+    expect(filler.length).toBeGreaterThan(8 * 1024);
+    as.client = {
+      prompt: async () => {
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: filler } } });
+        as.onSessionUpdate({ update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: MD_FENCE_ECHO_UNPAIRED_TEXT } } });
+        return { stopReason: 'end_turn' };
+      },
+    };
+    events.length = 0;
+    await adapter.prompt('继续');
+    expect(events.find((e) => e.type === 'error')).toMatchObject({ code: 'tool-call-echo-stall' });
+    expect(events.find((e) => e.type === 'turn.ended')).toMatchObject({ stopReason: 'error' });
     await adapter.dispose();
   });
 });
