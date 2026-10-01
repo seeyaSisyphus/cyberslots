@@ -1297,7 +1297,7 @@ function PlanDocCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 
 
       {/* 赛马角色会话的弹窗预览（无右侧面板可用）：完整 md + 下载 */}
       {modalOpen && (
-        <ColumnOverlay z="z-50" className="flex items-center justify-center modal-backdrop overlay-fade-in" onClick={() => setModalOpen(false)}>
+        <ColumnOverlay z="z-50" className="flex items-center justify-center bg-transparent overlay-fade-in" onClick={() => setModalOpen(false)}>
           <div
             onClick={(e) => e.stopPropagation()}
             className="flex h-[82vh] w-[780px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in"

@@ -3284,7 +3284,7 @@ function CtxFullDialog({
   const t = useT();
   useEscClose(true, onClose);
   return (
-    <ColumnOverlay z="z-40" className="flex items-center justify-center modal-backdrop overlay-fade-in" onClick={onClose}>
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
       <div onClick={(e) => e.stopPropagation()} className="w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <CircleAlert size={16} className="text-err" />
@@ -3523,7 +3523,7 @@ function GoalDeleteDialog({
   };
 
   return (
-    <ColumnOverlay z="z-40" className={`flex items-center justify-center modal-backdrop ${stage === 'leaving' ? 'overlay-fade-out' : 'overlay-fade-in'}`} onClick={onClose}>
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent" onClick={onClose}>
       <div onClick={(e) => e.stopPropagation()} className={`w-[420px] max-w-full rounded-modal border border-line bg-bg p-5 shadow-2xl ${stage === 'leaving' ? 'modal-scale-out' : 'modal-scale-in'}`}>
         <div className="mb-2 flex items-center gap-2 text-sm font-semibold">
           <Target size={15} className="text-accent" />
@@ -3903,7 +3903,7 @@ function ExpandDialog({
   }, []);
   return (
     /* 编辑类弹窗：点击空白处不关闭（防误触丢失大输入框里填了一半的内容） */
-    <ColumnOverlay z="z-40" className="flex items-center justify-center modal-backdrop overlay-fade-in">
+    <ColumnOverlay z="z-40" className="flex items-center justify-center bg-transparent">
       <div onClick={(e) => e.stopPropagation()} className="flex h-[70vh] w-[760px] max-w-full flex-col rounded-modal border border-line bg-bg p-5 shadow-2xl modal-scale-in">
         <div className="mb-3 flex items-center justify-between">
           <span className="text-sm font-semibold">{t('longInputTitle')}</span>

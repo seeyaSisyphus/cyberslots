@@ -55,17 +55,16 @@
 }
 ```
 
-### ④ 弹窗全面接入与动效收口
-- **`UndoConfirmDialog.tsx`（用户截图现场）**：
-  - 遮罩升级为 `modal-backdrop overlay-fade-in`，平滑淡入淡出。
-  - 弹窗卡片挂载 `modal-scale-in`，中心微弹入场。
-  - 右上角关闭按钮补齐 `active:scale-95` 与 `aria-label`（对齐契约 234）。
-- **`DialogFrame.tsx`**：默认遮罩 `backdropClassName` 升级为 `modal-backdrop`，让所有基于 `DialogFrame` 的弹窗自动受益。
-- **`Composer.tsx`**：满窗提问、目标删除、长文编辑等会话区浮层同步换用 `modal-backdrop` 与 `modal-scale-in`。
-- **`SessionWorkspaceDialog.tsx` & `MessageItem.tsx`**：浮层遮罩统一收拢为 `modal-backdrop`。
+### ④ 会话内局部弹窗零蒙层纯悬浮规范（用户裁决方案 B）
+- **对齐桌面 IDE 纯悬浮心智**：在现代桌面工具（VS Code / Linear / macOS 轻量确认框）中，会话内局部操作（如「确认回退」等）从不把编辑器单独染黑或蒙上一块毛玻璃补丁（三栏式布局下，左右两侧和顶栏都是亮的，中间单独蒙上一块长条无论如何调色都像补丁）。
+- **遮罩层设为纯透明（`bg-transparent`）**：
+  - **100% 保持底色通透**：会话区的消息文本、代码块与暖奶油底色（`#fffcf0`）完全不发生任何变色、变暗或模糊，消灭一切污浊感；
+  - **安全网完备**：遮罩层依然占据 `absolute inset-0`，点击外部空白处依然正常触发 `onClick={close}` 取消关闭，且天然阻断用户误点击底层消息中的可交互项；
+  - **卡片自立浮起**：弹窗卡片依靠自身的纯净底色（`bg-bg`）、细腻边框（`border border-line`）与深层立体投影（`shadow-2xl`）自然脱离底面浮起；
+  - **已适配组件**：`UndoConfirmDialog.tsx`、`Composer.tsx`（`CtxFullDialog`、`GoalDeleteDialog`、`ExpandDialog`）、`SessionWorkspaceDialog.tsx`、`MessageItem.tsx` 预览浮层；`DialogFrame.tsx` 在检测到 `host` 存在时亦自动将默认 `modal-backdrop` 降解为 `bg-transparent`，杜绝任何会话列内的局部补丁。
 
-### ⑤ 会话列遮罩从顶栏下方起跑，保留对话标题清晰（用户裁决方案 B）
-- **宿主下移（`ChatView.tsx`）**：`columnHostRef` 浮层宿主由原先的外层整个中间列 `div` 迁移至 Header 标题栏下方的消息内容容器（`<div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">`）；弹窗遮罩自然从标题栏底边缘开始铺设，不再将对话标题、工作区 CWD 路径及用量状态一同模糊，保留操作期间的上下文安全感。
+### ⑤ 会话列宿主下移与顶栏失活防护
+- **宿主下移（`ChatView.tsx`）**：`columnHostRef` 浮层宿主位于 Header 标题栏下方的消息内容容器（`<div ref={columnHostRef} className="relative flex min-h-0 flex-1 flex-col">`），对话标题、工作区 CWD 路径及用量状态 100% 锐利常驻，保留操作期间的上下文安全感。
 - **浮层生命周期计数与顶栏失活防护（`overlayHostStore.ts` & `ColumnOverlay.tsx`）**：
   - `overlayHostStore` 扩展 `activeCount` 计数器与 `incrementOverlay / decrementOverlay` 方法；
   - `ColumnOverlay` 在挂载与卸载时自动维护计数，并在卸载时保证归零安全；
@@ -76,7 +75,7 @@
 ## 4. 研发规范沉淀
 
 在根目录 `AGENTS.md` 沉淀第 289 条契约：
-**浅色模式侧栏选中高亮与全应用模态毛玻璃遮罩契约（强制）**：桌面侧栏会话卡片（`SessionRow`）选中态必须保持显著可见对比度（`--bg-active` 在米色 `:root` 与纯白 `[data-mode='white']` 下相对 `--bg-canvas` 对比度必须 $\ge 1.2:1$，且选中卡片挂载 `bg-bg-active font-medium shadow-sm`，相对时间保持 `font-normal`，严禁仅依靠 1.04:1 微弱色阶导致高亮隐形）；全应用模态弹窗与会话浮层遮罩一律统一采用自适应毛玻璃类名 `.modal-backdrop`（浅色/白色模式采用 `rgba(0, 0, 0, 0.10)` 极淡微遮罩 + `backdrop-filter: blur(4px)` 保留底色暖相环境光并柔和虚化底层代码正文、暗色模式自适应 `rgba(0, 0, 0, 0.45)` + `blur(4px)`），严禁在浅色模式下裸用无模糊的 `bg-black/30` 将底色压成水泥灰泥浆色污损界面，弹窗本体统一接入 `overlay-fade-in` 与 `modal-scale-in` 平滑过渡；会话列浮层宿主（`columnHostRef`）严格位于 Header 标题栏下方，遮罩从标题栏底边起跑，保留对话标题、项目路径与状态 100% 锐利常驻，浮层激活期间 Header 自动挂载 `pointer-events-none select-none` 阻断误触与并发冲突。
+**浅色模式侧栏选中高亮与会话内局部弹窗零蒙层悬浮规范（强制）**：桌面侧栏会话卡片（`SessionRow`）选中态必须保持显著可见对比度（`--bg-active` 在米色 `:root` 与纯白 `[data-mode='white']` 下相对 `--bg-canvas` 对比度必须 $\ge 1.2:1$，且选中卡片挂载 `bg-bg-active font-medium shadow-sm`，相对时间保持 `font-normal`，严禁仅依靠 1.04:1 微弱色阶导致高亮隐形）；全屏模态弹窗（定时任务/归档会话等）采用自适应毛玻璃类名 `.modal-backdrop`；会话内局部弹窗（回退确认 `UndoConfirmDialog`、上下文已满、目标删除、长文编辑、会话工作区管理等挂载在 `ColumnOverlay` 会话宿主内的浮层）一律遵循桌面 IDE 纯悬浮规范 —— **遮罩层采用纯透明（`bg-transparent`）零蒙层设计**，严禁在局部会话列中单独铺设黑灰色块或局部毛玻璃补丁导致工作区视觉割裂，依靠卡片自身饱满圆角与深层立体投影（`border-line` + `bg-bg` + `shadow-2xl`）自然悬浮脱离底面；遮罩层保持物理点击阻断与点击空白处取消/关闭响应，浮层激活期间 Header 自动挂载 `pointer-events-none select-none` 阻断误触与并发冲突。
 ---
 
 ## 5. 效果对比与验证
@@ -85,11 +84,14 @@
 |---|---|---|
 | **侧栏选中会话背景** | `#ece8d7`（对比度 1.04:1），几乎与底色同色 | `#dad2c0`（对比度 1.27:1），轮廓清晰醒目 |
 | **侧栏选中文字** | `font-normal`，与普通行无异 | `font-medium` + `shadow-sm`，焦点突出立体 |
-| **会话区弹窗蒙层** | `bg-black/30` 无模糊，冷灰污浊泥浆色 | `rgba(0,0,0,0.1)` + `blur(4px)`，通透温润微霜 |
-| **弹窗入场效果** | 硬切突现 | `overlay-fade-in` + `modal-scale-in` 优雅过渡 |
+| **会话区局部弹窗** | `bg-black/30` 局部黑灰色块，生硬像长条脏补丁 | `bg-transparent` 零蒙层纯悬浮，100% 保持底色通透 |
+| **对话顶栏与路径** | 被整列遮罩模糊，丢失当前会话安全感 | 顶栏 100% 锐利常驻，在途期间挂载防误触保护 |
+| **弹窗入场效果** | 硬切突现 | `modal-scale-in` 中心微弹优雅浮现 |
 
 ### 自动化测试保障
 1. `src/renderer/src/styles/themeTokens.test.ts`：新增浅色（米色与白色）下 `--bg-active` 相对 `--bg-canvas` 对比度 $\ge 1.2:1$ 的硬性断言（7/7 PASS）。
 2. `src/renderer/src/components/Sidebar.arrange.test.tsx`：断言选中态卡片挂载 `bg-bg-active`、`font-medium` 与 `shadow-sm`，非选中态无此类名（27/27 PASS）。
-3. 全工程 `npm run typecheck`（Node + Web + Mobile + 4 道 AST 静态守卫）：0 错误。
-4. `npm run scope:check`：改动面全部通过。
+3. `src/renderer/src/components/UndoConfirmDialog.test.tsx`：新增确认弹窗遮罩为纯透明（`bg-transparent`）且不含 `modal-backdrop` 混浊色块的回归断言（4/4 PASS）。
+4. `src/renderer/src/components/ColumnOverlay.test.tsx`：新增浮层生命周期计数 `activeCount` 挂载与卸载归零断言（4/4 PASS）。
+5. 全工程 `npm run typecheck`（Node + Web + Mobile + 4 道 AST 静态守卫）：0 错误。
+6. `npm run scope:check`：改动面全部通过。

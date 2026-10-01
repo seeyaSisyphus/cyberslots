@@ -152,7 +152,7 @@ export default function DialogFrame({
   return (
     <ColumnOverlay
       z={z}
-      className={`flex items-center justify-center ${backdropClassName} ${
+      className={`flex items-center justify-center ${host && backdropClassName === 'modal-backdrop' ? 'bg-transparent' : backdropClassName} ${
         leaving ? 'overlay-fade-out' : 'overlay-fade-in'
       }`}
       onClick={closeOnBackdrop ? onCloseRef.current : undefined}
