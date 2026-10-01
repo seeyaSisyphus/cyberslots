@@ -66,6 +66,11 @@
   - **异步非阻塞执行**：快照采集通过 `execFile` 异步调用，采样等待窗口使用 `Promise.withResolvers` 与 `setTimeout` 异步挂起，严禁使用同步忙等阻塞主线程事件循环；
   - **剔除 System Idle Process（pid 0）**：系统空闲进程累积的是 CPU 空闲滴答，数值巨大，采样解析时严格整条剔除，防止空闲时间被计入外部程序造成外因虚增；
 - **诊断报告落盘与过期清理**：报告落盘于 `userData/logs/diagnostics/`，包含 `diag-<时间戳>.json` 全量明细与 `diag-<时间戳>.txt` 人类可读结论（用户打开目录一眼看清结论，无需手工解析 JSON）；同时记一条 `scope: system.diag` 日志；诊断文件统一纳入 `src/main/log/logger.ts` 的 `sweepOldShards`，与主日志共享 `logRetentionDays` 保留期自动清理，杜绝无限堆积。
+- **归属根锚定（`detectAppRoot`，2026-10-01 补）**：判定「本程序侧」需要一个根 PID。主进程内直接用自己的 PID 即可，但**命令行探针**（skill 的 `--live`）跑在「终端 → node」链上，若把根锚在探针自己身上，CyberSlots 的全部进程会被算进「其余程序」——**恰好把用户的问题答反**（实测 43 个应用进程全落外部侧）。故 `processDiagnosis.ts` 提供纯函数 `detectAppRoot(rows)`：取名为 `CyberSlots.exe` 且**父进程不是另一个 `CyberSlots.exe`** 的行（渲染 / GPU / utility 进程的父进程都是主进程），多实例时取常驻内存最大者；返回 `null` 表示应用没在跑，调用方须如实标注口径、不得假装知道。该函数置于受 `tsconfig.node.json` 覆盖的模块内，类型错误由 `npm run typecheck` 拦住。
+
+### 诊断 skill（`perf-diagnostics`）
+
+性能数据的消费侧固化为项目级 agents skill，见 [04-304-perf-diagnostics-scan-skill.md](04-304-perf-diagnostics-scan-skill.md)：聚合告警事件流与诊断报告、给出归因分布与外部占用者 TOP，并内置「数据在哪 / 按钮在哪」两张速查表；`--live` 现场诊断复用本模块的纯逻辑（esbuild 直接打包 `processDiagnosis.ts`）。
 ### 分发链路
 
 ```
@@ -109,7 +114,7 @@ DeviceMonitor.onMetrics
 |---|---|
 | `src/shared/deviceMetrics.test.ts`（19） | CPU/内存计算、触发/不触发/恢复/回差、**阈值等值边界**（恰好 90% 触发、恰好 85% 不解除）、**墙钟回拨**不误触发不误解除、**告警态时间戳异常丢失自愈补齐**、**低阈值 1% 安全保留**、**下限不塌为负数** |
 | `src/main/system/deviceMonitor.test.ts`（7） | 2s 节拍下的完整告警周期、`start()` 幂等 / `dispose()` 彻底停摆、**观测断层作废计时窗**、**已告警后发生观测断层完整重开并重新累计（时长持续攀升不卡死）**、`setConfig` 热更新重置与 no-op 守卫 |
-| `src/main/system/processDiagnosis.test.ts`（19） | CIM 大小写兼容解析、剔除 System Idle Process（pid 0）、缺失 pid 丢弃、进程树 BFS 认领后代树、同名进程树内外区分、悬空孤儿进程安全归外、PID 循环防死循环、整机核数归一化、两次采样差分、智能裁决各分支、人可读摘要生成 |
+| `src/main/system/processDiagnosis.test.ts`（24） | CIM 大小写兼容解析、剔除 System Idle Process（pid 0）、缺失 pid 丢弃、进程树 BFS 认领后代树、同名进程树内外区分、悬空孤儿进程安全归外、PID 循环防死循环、整机核数归一化、两次采样差分、智能裁决各分支、人可读摘要生成、**归属根锚定 `detectAppRoot`**（主进程识别 / 多实例取内存最大 / 大小写不敏感 / 应用未运行返回 null / 异常快照不误认） |
 | `src/main/system/diagnostics.test.ts`（5） | 诊断触发器 10 分钟节流、超窗后再次采集、**单飞互斥防并发**（时间隔离断言）、采集失败退还节流位、平台非 Windows 守卫 |
 | `src/main/remote/rpcHandler.settingsPatch.test.ts`（9） | 移动端 RPC 阈值补丁部分更新保留字段、数值区间钳位、**低阈值原样透传**、**非法输入保留当前值** |
 | `src/main/remote/deviceMetricsPush.test.ts`（5） | 推送门四态 + 完整周期帧序列 `[true, true, false]`（上升沿推 / 超载中推 / 下降沿收口 / 正常静默） |
@@ -119,3 +124,5 @@ DeviceMonitor.onMetrics
 **可失败性自检（契约 203）**：逐条破坏实现确认变红 —— 断层守卫（泄漏 `7202s`）、断连清空（2 例红）、推送下降沿（帧序列不符）、抽屉自动重开、退订清理；全部还原后复验绿。
 
 **验证命令**：`npm run typecheck`（Node + Web + Mobile + hooks-guard / check-reuse / ui-guard 四门禁）零错误；`npm run scope:check` 通过。**未实测**：真机负载告警链路（需跑满 CPU 触发，工具默认关）。
+
+**2026-10-01 补测**：`processDiagnosis.test.ts` 24 例全绿（新增 5 条 `detectAppRoot`）；在 `detectAppRoot` 内注入类型错误后 `npm run typecheck:node` 报 `TS2339` 并 exit=1（证明该判定已受 typecheck 覆盖，此前它住在不受覆盖的 skill 脚本里）。

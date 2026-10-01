@@ -293,3 +293,22 @@ export function summarizeDiagnosis(report: DiagnosisReport, topN = 5): string {
       (topExt ? ` ［${topExt}］` : ''),
   ].join('\n');
 }
+
+/**
+ * 找出 CyberSlots **主进程**行，作为归属树的根。
+ *
+ * 为什么不能直接用「当前进程」当根：命令行探针（如 skill 的 `--live`）跑在
+ * 「终端 → node」这条链上，而真正要判定的是**桌面应用**。实测直接 root 在探针自己身上时，
+ * CyberSlots 的全部进程被算进「其余程序」—— 恰好把用户的问题答反了。
+ *
+ * 判据：名为 `CyberSlots.exe` 且**父进程不是另一个 `CyberSlots.exe`** 的那个
+ * （渲染 / GPU / utility 进程的父进程都是主进程）。多实例时取常驻内存最大的。
+ * 返回 `null` 表示应用没在跑 —— 调用方应如实说明口径，不得假装知道。
+ */
+export function detectAppRoot(rows: RawProcRow[]): RawProcRow | null {
+  const isApp = (r: RawProcRow): boolean => /^cyberslots\.exe$/i.test(r.name);
+  const appPids = new Set(rows.filter(isApp).map((r) => r.pid));
+  const roots = rows.filter((r) => isApp(r) && !appPids.has(r.ppid));
+  if (roots.length === 0) return null;
+  return roots.sort((a, b) => b.workingSetBytes - a.workingSetBytes)[0] ?? null;
+}

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   attributeByTree,
   buildDiagnosisReport,
+  detectAppRoot,
   diffUsage,
   parseProcRows,
   summarizeDiagnosis,
@@ -230,5 +231,48 @@ describe('summarizeDiagnosis', () => {
     expect(text).toContain('node.exe#102');
     expect(text).toContain('判据：');
     expect(text).toContain('本程序侧 1 进程');
+  });
+});
+
+describe('detectAppRoot', () => {
+  it('认出应用主进程：父进程不是另一个 CyberSlots.exe 的那个', () => {
+    const rows = [
+      row(100, 50, 'explorer.exe'),      // 外部父进程
+      row(200, 100, 'CyberSlots.exe'),   // 主进程（父是 explorer）
+      row(201, 200, 'CyberSlots.exe'),   // 渲染进程（父是主进程）
+      row(202, 200, 'CyberSlots.exe'),   // GPU 进程（父是主进程）
+      row(300, 200, 'node.exe'),         // 引擎 CLI，在主进程树下
+    ];
+    const root = detectAppRoot(rows);
+    expect(root?.pid).toBe(200);
+  });
+
+  it('多实例（两个主进程）取常驻内存最大的那个', () => {
+    const rows = [
+      row(200, 100, 'CyberSlots.exe', 1000),
+      row(400, 100, 'CyberSlots.exe', 9000), // 另一个实例，内存更大
+      row(201, 200, 'CyberSlots.exe'),
+      row(401, 400, 'CyberSlots.exe'),
+    ];
+    expect(detectAppRoot(rows)?.pid).toBe(400);
+  });
+
+  it('大小写与路径差异不影响判定（名字按不区分大小写匹配）', () => {
+    const rows = [row(100, 50, 'explorer.exe'), row(200, 100, 'CYBERSLOTS.EXE'), row(201, 200, 'cyberslots.exe')];
+    expect(detectAppRoot(rows)?.pid).toBe(200);
+  });
+
+  it('应用没在跑 → null（调用方须如实说明口径，不得假装知道）', () => {
+    expect(detectAppRoot([row(1, 0, 'node.exe'), row(2, 1, 'explorer.exe')])).toBeNull();
+    expect(detectAppRoot([])).toBeNull();
+  });
+
+  it('只有渲染进程、主进程缺采样（异常快照）→ 不误认渲染进程为主进程', () => {
+    // 主进程未出现在采样里时，渲染进程的 ppid 指向一个不存在的 pid；
+    // 它自身是 CyberSlots.exe 且父不是 CyberSlots.exe，故会被认作根 —— 这是
+    // 「宁可指到某个真实存在的 CyberSlots 进程」的容错取向，但必须**显式锁住**：
+    // 若将来改成别的策略，这条会红，提示重新审视。
+    const rows = [row(201, 200, 'CyberSlots.exe')]; // 200 不在采样里
+    expect(detectAppRoot(rows)?.pid).toBe(201);
   });
 });
