@@ -39,7 +39,7 @@ interface SessionGroup {
   sessions: SessionSummary[];
 }
 
-/** 移动端会话选择器单行导轨组件（1.5px 极简半透明圆角引线） */
+/** 移动端会话选择器单行导轨组件（1.5px 极简半透明圆角引线，与父级 Checkbox 中心绝对同轴贯通） */
 function PickerBranchRail({
   depth,
   isLastChild,
@@ -50,35 +50,40 @@ function PickerBranchRail({
   hasAncestorSibling?: boolean;
 }): JSX.Element {
   const isDepth2 = depth >= 2;
-  const trunkLeft = isDepth2 ? 22 : 8;
+  // depth=1 导轨干线钉在 left: 24px（对齐上一级 depth=0 Checkbox 中心 24px）；
+  // depth=2 钉在 left: 44px（对齐上一级 depth=1 Checkbox 中心 44px）
+  const trunkLeft = isDepth2 ? 44 : 24;
   const lineColor = 'color-mix(in srgb, var(--ink) 12%, transparent)';
   return (
-    <div className="pointer-events-none absolute bottom-0 left-0 top-0 overflow-visible" aria-hidden="true">
-      {/* 祖先层级穿透线：当 depth >= 2 且一级兄弟分支在后续仍有存活，在 left: 8px 处整行贯穿 */}
+    <div
+      className="pointer-events-none absolute -top-0.5 bottom-0 left-0 overflow-visible"
+      aria-hidden="true"
+    >
+      {/* 祖先层级穿透线：当 depth >= 2 且一级兄弟分支在后续仍有存活，在 left: 24px 处整行贯穿 */}
       {isDepth2 && hasAncestorSibling && (
         <span
-          className="absolute inset-y-0 w-[1.5px]"
-          style={{ left: 8, background: lineColor }}
+          className="absolute bottom-0 top-0 w-[1.5px]"
+          style={{ left: 24, background: lineColor }}
         />
       )}
-      {/* 顶部进线 */}
+      {/* 顶部进线：自上一行底边无缝垂下至拐角弧线顶端 */}
       <span
         className="absolute top-0 w-[1.5px]"
-        style={{ left: trunkLeft, height: '50%', background: lineColor }}
+        style={{ left: trunkLeft, height: 'calc(50% - 7px)', background: lineColor }}
       />
-      {/* 拐角横向弧线 */}
+      {/* 拐角横向弧线：高 8px 底边锁定在 50% 轴线，以 8px 饱满圆角平滑拐向右侧 12px 严密贴合 Checkbox 方块左边框 */}
       <span
-        className="absolute rounded-bl-[10px]"
+        className="absolute rounded-bl-[8px]"
         style={{
           left: trunkLeft,
-          top: 'calc(50% - 10px)',
-          width: 14,
-          height: 10,
+          top: 'calc(50% - 8px)',
+          width: 12,
+          height: 8,
           borderLeft: `1.5px solid ${lineColor}`,
           borderBottom: `1.5px solid ${lineColor}`,
         }}
       />
-      {/* 若非末尾兄弟，向下延展 */}
+      {/* 若非末尾兄弟，主干轴自 50% 拐弯处向下贯通至本行底部（bottom: 0），末尾兄弟绝无任何多余下延线 */}
       {!isLastChild && (
         <span
           className="absolute bottom-0 w-[1.5px]"
@@ -282,44 +287,63 @@ export function SessionPickerSheet({
         {groups.length === 0 ? (
           <div className="py-12 text-center text-[12.5px] text-ink-faint">{t('cronPickerEmpty')}</div>
         ) : (
-          groups.map((g) => {
+          groups.map((g, gIdx) => {
             // 组头三态统计当前可见（搜索+时间筛选后）的全部行（含已绑定行）。
             const rows = g.sessions;
             const onCount = rows.filter((m) => checked.has(m.id)).length;
             const tri: 'all' | 'some' | 'none' = rows.length > 0 && onCount === rows.length ? 'all' : onCount > 0 ? 'some' : 'none';
             return (
-              <div key={g.key || '__chat__'} className="pb-1.5">
-                {/* 组头整行热区：三态全选（作用于当前筛选结果）；图标槽与行同轴、文字起始列贯通 */}
+              <div key={g.key || '__chat__'} className={gIdx === 0 ? 'pb-2' : 'pt-2.5 pb-2'}>
+                {/* 组头整行热区：三态全选（作用于当前筛选结果）；独立圆角底衬 Section Header，消除与旗下对话混淆 */}
                 <div
                   onClick={() => toggleGroup(rows, tri === 'all')}
                   aria-label={rows.length > 0 ? t('cronPickerGroupToggle') : undefined}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-1.5 py-1 text-left text-[11px] font-medium text-ink-faint transition active:bg-bg-hover"
+                  className="flex w-full items-center gap-2 rounded-xl px-2 py-1.5 text-left transition active:scale-[0.99] select-none"
+                  style={{
+                    background: 'var(--bg-hover)',
+                    color: 'var(--ink)',
+                  }}
                 >
-                  <span className="flex h-8 w-8 shrink-0 items-center justify-center self-center">
+                  <span className="flex h-7 w-7 shrink-0 items-center justify-center self-center">
                     {rows.length > 0 && (
                       <span
                         className={`flex h-4 w-4 items-center justify-center rounded border transition ${
                           tri === 'none' ? 'border-line bg-bg-input' : 'border-accent bg-accent text-white'
                         }`}
                       >
-                        {tri === 'all' && <Check size={11} />}
-                        {tri === 'some' && <Minus size={11} />}
+                        {tri === 'all' && <Check size={11} strokeWidth={2.5} />}
+                        {tri === 'some' && <Minus size={11} strokeWidth={2.5} />}
                       </span>
                     )}
                   </span>
-                  <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
-                    {g.isChat ? <MessageSquare size={13} /> : <Folder size={13} />}
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center self-center">
+                    {g.isChat ? (
+                      <MessageSquare size={13} className="text-ink-soft" />
+                    ) : (
+                      <Folder size={13} style={{ color: 'var(--accent)' }} />
+                    )}
                   </span>
-                  <span className="min-w-0 flex-1 truncate">{g.label}</span>
+                  <span className="min-w-0 flex-1 truncate text-[12px] font-semibold tracking-tight" style={{ color: 'var(--ink)' }}>
+                    {g.label}
+                  </span>
                   {rows.length > 0 && (
-                    <span className="shrink-0 tabular-nums">{t('cronPickerSelCount', { n: onCount, total: rows.length })}</span>
+                    <span
+                      className={`shrink-0 rounded-full px-2 py-0.5 text-[10.5px] font-mono tabular-nums transition ${
+                        onCount > 0
+                          ? 'bg-accent-soft text-accent font-semibold'
+                          : 'bg-bg-active text-ink-faint'
+                      }`}
+                    >
+                      {t('cronPickerSelCount', { n: onCount, total: rows.length })}
+                    </span>
                   )}
                 </div>
-                <div className="space-y-0.5">
+                <div className="mt-1 space-y-0.5">
                   {(() => {
                     const arranged = arrangeSessions(g.sessions, treeUniverse);
                     const visibleRows = filterCollapsedBranches(arranged, collapsedBranchIds);
                     const railProps = computeMobileRailProps(visibleRows);
+                    const lineColor = 'color-mix(in srgb, var(--ink) 12%, transparent)';
                     return visibleRows.map((row, idx) => {
                       const m = row.session;
                       const on = checked.has(m.id);
@@ -331,7 +355,7 @@ export function SessionPickerSheet({
                           onClick={() => toggle(m.id)}
                           className="relative flex w-full items-center gap-2 rounded-xl py-2 pr-1.5 text-left transition active:bg-bg-hover"
                           style={{
-                            paddingLeft: row.depth === 1 ? '22px' : row.depth >= 2 ? '38px' : '6px',
+                            paddingLeft: row.depth === 1 ? '28px' : row.depth >= 2 ? '48px' : '8px',
                           }}
                         >
                           {/* 分支导轨引线 */}
@@ -340,6 +364,19 @@ export function SessionPickerSheet({
                               depth={row.depth}
                               isLastChild={railProps[idx]?.isLastChild ?? row.isLastChild}
                               hasAncestorSibling={railProps[idx]?.hasAncestorSibling ?? false}
+                            />
+                          )}
+
+                          {/* 父节点有展开的子分支时，从 Checkbox 底边向下引出垂直垂线贯通接续下一行 */}
+                          {row.hasChildren && !row.childrenCollapsed && (
+                            <span
+                              className="pointer-events-none absolute w-[1.5px]"
+                              style={{
+                                left: row.depth === 0 ? 24 : 44,
+                                top: 'calc(50% + 8px)',
+                                bottom: 0,
+                                background: lineColor,
+                              }}
                             />
                           )}
 
@@ -363,13 +400,11 @@ export function SessionPickerSheet({
                             </span>
                           </button>
 
-                          {/* 引擎图标 + 切引擎/分支微标 */}
+                          {/* 引擎图标 + 切引擎微标（仅跨引擎派生时呈现 ⇄，普通分支已由左侧导轨线完整表达，严禁重复渲染 ↳ 造成分叉） */}
                           <span className="flex shrink-0 items-center gap-1 self-center">
-                            {isSwitched ? (
+                            {isSwitched && (
                               <span className="text-[10px] font-semibold text-accent">⇄</span>
-                            ) : row.isBranch ? (
-                              <span className="text-[10px] text-ink-faint">↳</span>
-                            ) : null}
+                            )}
                             <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
                               <EngineIcon engine={m.engine} size={14} />
                             </span>

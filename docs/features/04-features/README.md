@@ -1,4 +1,4 @@
-本章 285 个功能模块（编号至 4.302）已按模块拆分为独立文件：
+本章 286 个功能模块（编号至 4.303）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -293,3 +293,4 @@
 | 4.300 工具调用命令卡三段式视觉隔离与独立标头及复制收口（Header / Command / Output 明确因果解耦 · 彻底根治有命令时分割线反向抹除病灶 · 双端对齐 COMMAND 与 OUTPUT 大写微标头 · 非零退出码红标 Exit 状态点睛 · 源码内嵌底衬框与开放式日志流材质对比 · 双端快捷复制闭环与 useCopyFeedback 状态机 · 契约 290） | [04-300-tool-shell-card-three-stage-visual-isolation.md](04-300-tool-shell-card-three-stage-visual-isolation.md) |
 | 4.301 桌面侧栏首列图标定宽居中插槽与垂直贯通对齐体系（SidebarLeadSlot 单一真源 · 彻底根治 2.0px 中心轴线断裂与 1.5px 边缘外凸 · 15px 定宽与会话树导轨干线 0 残差同轴 · PlanetOrbit 星芒公转与 hoverFade 动效自包含 · 契约 291） | [04-301-desktop-sidebar-lead-icon-slot-unification.md](04-301-desktop-sidebar-lead-icon-slot-unification.md) |
 | 4.302 移动端子代理后台状态徽标文字垂直居中与留白对称性优化（font-sans 消除 monospace baseline 下沉 · pt-px pb-[3px] 精确补偿字形视心差额 · 保持 4px 总 padding 与兄弟 chip 像素级等高对齐 · 契约 295） | [04-302-mobile-subagent-badge-vertical-centering-and-padding-symmetry.md](04-302-mobile-subagent-badge-vertical-centering-and-padding-symmetry.md) |
+| 4.303 移动端自动任务选择对话视觉层级重构与树形导轨同轴贯通体系（Project 组头独立圆角底衬 Section Header 卡片化 · 彻底移除同引擎 ↳ 根除分叉 · 导轨干线与父级 Checkbox 中心同轴贯通 · 拐角引线 12px 严密对接子级 Checkbox 方块 · 顶部垂线区间解耦彻底消除向下穿透尾巴 · 父节点展开下延垂线闭环） | [04-303-mobile-cron-session-picker-visual-hierarchy-and-branch-rail.md](04-303-mobile-cron-session-picker-visual-hierarchy-and-branch-rail.md) |

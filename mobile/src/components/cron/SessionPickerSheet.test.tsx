@@ -284,7 +284,7 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     expect(confirmed).toEqual(['s-a2']);
   });
 
-  it('展示树形缩进、分支符号与切引擎符号，并支持折叠子分支', async () => {
+  it('展示树形缩进、分支导轨与切引擎符号，彻底根除 ↳ 分叉并支持折叠子分支', async () => {
     const sParent = mkSession({ id: 'p1', title: '主干任务', engine: 'codex', chatMode: 'work', cwd: 'D:/tree-proj', updatedAt: NOW });
     const sFork = mkSession({ id: 'f1', parentId: 'p1', title: '派生分支', engine: 'codex', chatMode: 'work', cwd: 'D:/tree-proj', updatedAt: NOW - 1000 });
     const sSwitch = mkSession({ id: 'sw1', parentId: 'f1', title: '切换引擎分支', engine: 'kimi', chatMode: 'work', cwd: 'D:/tree-proj', updatedAt: NOW - 2000 });
@@ -297,9 +297,14 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
     expect(document.body.textContent).toContain('派生分支');
     expect(document.body.textContent).toContain('切换引擎分支');
 
-    // 同引擎分支包含 ↳，切引擎分支包含 ⇄
-    expect(document.body.textContent).toContain('↳');
+    // 导轨引线已完整表达分支层级，同引擎分支严禁再渲染 ↳ 造成分叉
+    expect(document.body.textContent).not.toContain('↳');
+    // 切引擎分支包含 ⇄
     expect(document.body.textContent).toContain('⇄');
+
+    // 分支行渲染了独立的导轨引线容器
+    const rails = document.body.querySelectorAll('div[aria-hidden="true"]');
+    expect(rails.length).toBeGreaterThan(0);
 
     // 查找折叠分支按钮
     const collapseBtns = document.body.querySelectorAll('button[aria-label="折叠分支"]');
@@ -326,5 +331,65 @@ describe('SessionPickerSheet 分组 / 组头全选 / 时间筛选', () => {
 
     // 恢复可见
     expect(document.body.textContent).toContain('派生分支');
+  });
+
+  it('Project 组头样式呈现为独立 Section Header，包含 Accent 文件夹图标与微胶囊选择计数', async () => {
+    useRemoteStore.setState({
+      sessions: [
+        mkSession({ id: 's1', title: '会话1', chatMode: 'work', cwd: 'D:/alpha-proj', updatedAt: NOW }),
+      ] as never,
+    });
+    await render(['s1']);
+
+    const [header] = groupHeaders();
+    expect(header).toBeDefined();
+    expect(header.textContent).toContain('alpha-proj');
+    // 具有选择计数胶囊
+    expect(header.textContent).toContain('1/1');
+    // 包含金色 Accent 文件夹图标
+    const folderIcon = header.querySelector('svg.lucide-folder');
+    expect(folderIcon).toBeTruthy();
+    // 组头具有独立背景底衬样式与圆角
+    expect(header.className).toContain('rounded-xl');
+  });
+
+  it('树形导轨线精密几何：各层级 paddingLeft 梯级递进，导轨干线与父级 Checkbox 中心绝对对齐且无缝贴合子级 Checkbox', async () => {
+    const s0 = mkSession({ id: 'p0', title: '根会话', engine: 'codex', chatMode: 'work', cwd: 'D:/geo-proj', updatedAt: NOW });
+    const s1 = mkSession({ id: 'c1', parentId: 'p0', title: '一级分支', engine: 'codex', chatMode: 'work', cwd: 'D:/geo-proj', updatedAt: NOW - 1000 });
+    const s2 = mkSession({ id: 'c2', parentId: 'c1', title: '二级分支', engine: 'codex', chatMode: 'work', cwd: 'D:/geo-proj', updatedAt: NOW - 2000 });
+
+    useRemoteStore.setState({ sessions: [s0, s1, s2] as never });
+    await render([]);
+
+    const rows = Array.from(document.body.querySelectorAll('div.relative.flex.w-full.items-center')) as HTMLDivElement[];
+    expect(rows.length).toBe(3);
+
+    // depth=0, depth=1, depth=2 的 paddingLeft 分别为 8px, 28px, 48px
+    expect(rows[0].style.paddingLeft).toBe('8px');
+    expect(rows[1].style.paddingLeft).toBe('28px');
+    expect(rows[2].style.paddingLeft).toBe('48px');
+
+    // 父节点 rows[0] 具有展开的子节点，因而具有在 left: 24px 从 Checkbox 底边向下引出的出线
+    const parentDownwardLine = rows[0].querySelector('span.pointer-events-none.absolute') as HTMLSpanElement;
+    expect(parentDownwardLine).toBeTruthy();
+    expect(parentDownwardLine.style.left).toBe('24px');
+
+    // 一级子分支 rows[1] 的导轨容器
+    const rail1 = rows[1].querySelector('div[aria-hidden="true"]') as HTMLDivElement;
+    expect(rail1).toBeTruthy();
+    const spans1 = Array.from(rail1.querySelectorAll('span')) as HTMLSpanElement[];
+    // spans1 包含：顶部进线 (left: 24px), 拐角引线 (left: 24px, width: 12px), 底部下延线 (left: 24px)
+    expect(spans1.some((s) => s.style.left === '24px' && s.style.width === '12px')).toBe(true);
+
+    // 二级子分支 rows[2] 的导轨容器：干线在 left: 44px
+    const rail2 = rows[2].querySelector('div[aria-hidden="true"]') as HTMLDivElement;
+    expect(rail2).toBeTruthy();
+    const spans2 = Array.from(rail2.querySelectorAll('span')) as HTMLSpanElement[];
+    expect(spans2.some((s) => s.style.left === '44px' && s.style.width === '12px')).toBe(true);
+    // rows[2] 作为末尾子分支（isLastChild=true），仅有进线与拐角 2 个 span，绝无多余的第 3 个下延刺穿竖线
+    expect(spans2.length).toBe(2);
+    // 顶部进线在拐角顶端（50% - 7px）结束，拐角高 8px 底边锁定在 50%，绝不向下穿透多出一截
+    expect(spans2[0].style.height).toBe('calc(50% - 7px)');
+    expect(spans2[1].style.height).toBe('8px');
   });
 });
