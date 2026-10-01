@@ -235,9 +235,19 @@ codex 死锁回归 + 时序顺序、KAP 下溢补偿 + TTL、opencode 双到只�
 
 | 档 | 谁 | 含义 |
 |---|---|---|
-| `transcript` | claude / codex / KAP / opencode | 有精细过程流 |
+| `transcript` | claude / codex / KAP / opencode / **dsh** | 有精细过程流 |
 | `progressOnly` | **omp**（回执行）、**agy**（固定文案） | 有卡有进度行，无转录 |
-| `none` | **kimi ACP**（连 progress 都没有）、**dsh**（连子代理卡都没有） | — |
+| `none` | **kimi ACP**（连 progress 都没有） | — |
+
+> **dsh 的过程流要自己开流**（2026-10-01）：父流的 `session/follow` 确实**一个字节都不转发**子会话事件
+> （`subagent/catalog` 只给身份、结算通知只给终态），但**另开一条子会话 follow 流**即可拿到全量
+> 实时帧（`session/follow` 的 subagent 地址 + `assistantStream`，与官方 `openChild` 同款）——
+> 本适配器正是这么做的（认领即开、收卡即关），组装全量复用共享件 `SubagentStream`，
+> 故 dsh 归 `transcript` 档。**代价是明确的**：每个活跃子代理占一条 follow 流，事件量正比于真实活动
+> （早期曾以「事件数随子代理数线性膨胀」为由不做，2026-10-01 用户裁定反转）。
+> 流未覆盖到的卡（历史子代理 / 订阅被拒 / 认领太晚）由结算后的 `session/projections` 取 `turnOutline` **预览**兜底
+> —— 粒度如实更低（逐回合、截断带「…」）；**流过条目的卡不再回退这份预览**（两套 `seq` 体系混发会互踩，
+> 且实时全文比预览保真更高，反向覆盖即降级）。
 
 ## ④.3 提取障碍（★）
 
@@ -267,7 +277,7 @@ codex 死锁回归 + 时序顺序、KAP 下溢补偿 + TTL、opencode 双到只�
 ## ④.5 S4 实施结果（2026-09-20）
 
 **交付物**：`src/main/engine/subagentStream.ts`（+ `subagentStream.test.ts` 23 例）。
-**四家接入**：claude / codex / KAP / opencode。omp（无转录）/ dsh（无子代理）不涉及。
+**四家接入**：claude / codex / KAP / opencode。omp（无转录）不涉及；dsh 于 2026-10-01 接入（子会话 follow 实时流 + 结算兜底，见 ④.2）。
 
 **API**：`pushText / pushThink / pushToolCall / pushToolResult / patchTool /
 setLine / clearLineSource / flush / flushIfDirty / cancel / close` + `line` / `transcript` 只读。
