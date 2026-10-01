@@ -180,6 +180,18 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
     roleViews.preJudge = roleView(g, 'preJudge', sessions);
   }
   const art = g.artifacts ?? {};
+  // 角色会话最大 updatedAt → 手机端家族冒泡的唯一信号源。角色会话不进手机端
+  // session.list（`isRemoteVisible` 一律滤掉），少了这条血统边，客户端算家族时间
+  // 时看不见「宿主有后代在跑」，赛马活跃的宿主只能按自身旧时间排序（实测：
+  // 宿主 09:48、builder 跑到 11:25，宿主却沉在第 7 位）。口径与桌面角色会话挂接
+  // 宿主后的冒泡严格同源：只读真实活动时间，绝不改写任何会话的 updatedAt。
+  const sessionById = new Map(sessions.list().map((s) => [s.id, s]));
+  let activeAt: number | undefined;
+  for (const sid of Object.values(g.sessions)) {
+    if (!sid) continue;
+    const m = sessionById.get(sid);
+    if (m && (activeAt === undefined || m.updatedAt > activeAt)) activeAt = m.updatedAt;
+  }
   return {
     id: g.id,
     prompt: g.prompt,
@@ -224,5 +236,6 @@ export function toRemoteRaceGroup(g: RaceGroup, sessions: SessionManager): Remot
     outcome: g.outcome,
     createdAt: g.createdAt,
     updatedAt: g.updatedAt,
+    activeAt,
   };
 }
