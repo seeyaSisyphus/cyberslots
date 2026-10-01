@@ -176,6 +176,43 @@ export function followOpenPayload(sessionId: string): Record<string, unknown> {
   return { args: { request: { address: { kind: 'session', sessionId }, assistantStream: true } } };
 }
 
+/** 子代理子会话 follow 逻辑流的 streamId（与 `follow:` 前缀分域，同一 WS 多路复用）。 */
+export function subagentFollowStreamId(childId: string): string {
+  return `subfollow:${childId}`;
+}
+
+/** 子代理地址的 mode 值域（父流 `subagent/catalog` 的 mode 归一；未知值收敛为 unknown）。 */
+export type DshSubagentAddressMode = 'one-shot' | 'continuable' | 'unknown';
+
+/**
+ * 子代理子会话的开流载荷（官方 UI openChild 同款通道）。
+ *
+ * 服务端语义（`session-controller` 的 `sourceFor`）：subagent 地址**强制
+ * `projectionMode:'all'`** —— 打开快照即携子会话投影（`modelSelection` 权威路由 /
+ * `tokenUsage` / `turnOutline`），随后按序续传 durable 事件（`tool/call`、
+ * `assistant/message`…）与 `assistant-stream` 实时增量帧。校验：child 的 header 必须
+ * 是本 parent 的 `origin:'subagent'` 子会话，否则拒绝（调用方按流错误兜底）。
+ */
+export function subagentFollowOpenPayload(
+  parentSessionId: string,
+  childId: string,
+  mode: DshSubagentAddressMode,
+): Record<string, unknown> {
+  return {
+    args: {
+      request: {
+        address: { kind: 'subagent', parentSessionId, childSessionId: childId, mode },
+        assistantStream: true,
+      },
+    },
+  };
+}
+
+/** 父流 catalog 的 mode 字符串 → 地址值域（未知/缺省一律 `unknown`，绝不猜）。 */
+export function normalizeSubagentMode(mode: string | undefined): DshSubagentAddressMode {
+  return mode === 'one-shot' || mode === 'continuable' ? mode : 'unknown';
+}
+
 /** 下行流帧（parseStreamMessage 的宽容读取面）。 */
 export type DshStreamMessage =
   | { type: 'item'; streamId: string; value: unknown }
@@ -982,6 +1019,78 @@ export function parseSessionProjections(value: unknown): DshContextPressure | nu
   const values = isObj(value.values) ? value.values : undefined;
   if (!values) return null;
   return 'contextPressure' in values ? parseContextPressure(values.contextPressure) : null;
+}
+
+/** 子代理**子会话**的明细（父流上拿不到的那些）。 */
+export interface DshSubagentDetail {
+  /** 引擎**实际路由**的模型（`provider/model`）。 */
+  model?: string;
+  /**
+   * 逐回合过程（子会话 `turnOutline` 的**产出**）。
+   *
+   * 只带 `response`：`prompt` 字段（wire 上有）刻意**不解析** —— 卡面没有它的消费方
+   * （任务书已在 `taskPrompt`；后续回合的续跑指令无展示位），按本仓「无消费方的字段
+   * 删除而非保留」纪律不留。
+   */
+  turns?: Array<{ turn: number; response: string }>;
+  /** 子会话自耗 tokens（`tokenUsage` 四桶求和；引擎自己的折叠，非本端估算）。 */
+  totalTokens?: number;
+}
+
+/**
+ * `session/projections(childId)` 回执 → 子代理明细。
+ *
+ * **为什么读子会话**：dsh 的哲学是「子代理 = 一个独立新对话，要看就打开它」——
+ * 父侧的 `subagentCatalog` 投影**刻意只给** `{id, createdAt, mode, label}`，模型、
+ * 过程与用量都不上父流（官方 UI 亦如此：目录只渲染 label+status，另有 openChild）。
+ * 上游不会为我们的卡片改这个哲学，故**主动读子会话**（用户 2026-09-30 裁定）。
+ * 三样各有独立投影：模型 `modelSelection` / 过程 `turnOutline` / 用量 `tokenUsage`；
+ * 子会话的 `subagent` 投影只有 `{mode, label}`（角色类别全链无此概念，如实不产）。
+ *
+ * **模型取 `lastUsed` 而非 `next`**：与 follow 快照的模型路由采纳相反 —— 那里关心
+ * 「下一个请求用哪个」（`next`），这里要的是「它**实际用**了哪个」。真机实测两者同值，
+ * 但语义必须取对，否则子代理刚被改路由时会报出未发生的值。
+ */
+export function parseSubagentDetail(value: unknown): DshSubagentDetail | null {
+  if (!isObj(value)) return null;
+  const values = isObj(value.values) ? value.values : undefined;
+  if (!values) return null;
+  const out: DshSubagentDetail = {};
+  // 实际路由（lastUsed；缺则该子代理还没发过请求）
+  const sel = isObj(values.modelSelection) ? values.modelSelection : undefined;
+  const used = sel && isObj(sel.lastUsed) ? sel.lastUsed : undefined;
+  const provider = used ? strOr(used.provider) : undefined;
+  const model = used ? strOr(used.model) : undefined;
+  if (provider && model) out.model = `${provider}/${model}`;
+  // 逐回合过程（turnOutline 是本程序已消费的投影形态：{turn, seq, prompt, response}）。
+  // ⚠ response/prompt 是**引擎侧的回合预览**（`session-turn-outline` 的 preview()：
+  // 空白折叠、response 至多 ~120 字符、截断带「…」，与官方 UI 回合导轨同源同口径），
+  // **非增量流**——粒度如实更高不上去（子会话的可读投影仅此一条），卡面照原样呈现
+  // （含「…」标记），绝不回填或补全未读到的部分。
+  const outline = Array.isArray(values.turnOutline) ? values.turnOutline : [];
+  const turns = outline.flatMap((t) => {
+    if (!isObj(t)) return [];
+    const turn = numOr(t.turn);
+    const response = strOr(t.response);
+    // `turn` 作渲染层的 seq，须为整数（防御性：上游是回合号，绝不会是小数/NaN）。
+    if (turn === undefined || !Number.isInteger(turn) || response === undefined) return [];
+    return [{ turn, response }];
+  });
+  if (turns.length) out.turns = turns;
+  // 子会话自耗用量：`tokenUsage` 投影的 wire 形态 = 四桶 `totals`（`uncachedInputTokens`
+  // / `cacheReadTokens` / `cacheWriteTokens` / `outputTokens`，源自
+  // `packages/llm/token-meter` 对**本会话自己** `assistant/message` 用量样本的折叠）。
+  // 四桶全零 = 该子代理还没发过请求（或 provider 不报用量）→ 如实不产，
+  // 绝不填 0 冒充「测到了」。
+  const usage = isObj(values.tokenUsage) ? values.tokenUsage : undefined;
+  if (usage) {
+    const total = ['uncachedInputTokens', 'cacheReadTokens', 'cacheWriteTokens', 'outputTokens'].reduce(
+      (sum, k) => sum + (numOr(usage[k]) ?? 0),
+      0,
+    );
+    if (total > 0) out.totalTokens = total;
+  }
+  return out.model !== undefined || out.turns !== undefined || out.totalTokens !== undefined ? out : null;
 }
 
 /** $events/result 的 args（瀑布应答；clientId = 本代 ready 帧回执值）。 */

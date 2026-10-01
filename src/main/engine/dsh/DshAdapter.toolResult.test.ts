@@ -35,7 +35,7 @@ function makeAdapter(): Harness {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' as PermissionMode },
-    { onCatalogSignal: () => () => {} } as never,
+    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
     (e) => events.push(e),
   );
   adapters.push(adapter);

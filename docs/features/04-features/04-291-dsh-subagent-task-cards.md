@@ -1,4 +1,4 @@
-# 4.290 dsh 引擎子代理任务卡接入（父流三条事实缝合 callId↔childId · 任务书/结果/后台标/跟踪标四项如实映射 · 过程流与用量如实缺席 · 回执不得留作结论）
+# 4.290 dsh 引擎子代理任务卡接入（父流三条事实缝合 callId↔childId · 任务书/结果/后台标/跟踪标四项如实映射 · 过程/模型/用量结算后读子会话补齐 · 回执不得留作结论）
 
 ## 现象与根因
 
@@ -56,8 +56,9 @@
   **控制面工具不算**（`send_message` / `list_agents` / `interrupt_agent`）——
   它们操作已存在的子代理，映射成任务卡会凭空多出一张「正在派发」的卡；
 - `openSubagentCard`：`toolKind:'task'` + 标题取 `description` + 任务书经
-  `captureTaskPrompt(prompt)` 全量捕获 + `background:true` + `subagent:{}`（在场但空，
-  让卡面说「用量不可得」而不是静默）；
+  `captureTaskPrompt(prompt)` 全量捕获 + `background:true` + `subagent:{}`（**派发阶段**
+  在场但空 —— 让卡面说出「这是一张子代理卡」而不是静默；模型随子会话实时流早出、
+  用量于结算后由 `hydrateSubagent` 读子会话补上）；
 - `attachSubagentCatalog`：按 `label === description` 认领，`mode:'unknown'` 补发 `bgTracking:'detached'`；
 - `settleSubagentDispatch` / `settleSubagent` / `settleSubagentByCallId`：回执只落文案保持
   `in_progress`；结算时收终态 + 落结果正文 + **显式翻回** `background:false, receipt:false`
@@ -71,8 +72,9 @@
 
 ### ③ 能力表（`src/shared/engineCapabilities.ts`）
 
-`subagentCards` 与 `subagentCardFields` 两面的 dsh 格由 `unsupported` 改为 `native`，
-并按**父流可得性**逐格如实表态（四 native / 四 unsupported）：
+`subagentCards` 与 `subagentCardFields` 两面的 dsh 格由 `unsupported` 改为 `native`。
+字段表经**同日二次修订**（过程/模型/用量三格改由结算后读子会话补齐），现为
+**七 native / 一 unsupported**：
 
 | 字段 | 态 | 依据 |
 |---|---|---|
@@ -80,10 +82,10 @@
 | `resultText` | native | 结算通知的子代理收尾正文 |
 | `background` | native | continuable / 后台作业都有真终态事件 |
 | `bgTracking` | native | `mode:'unknown'` 无终态通道 → `detached` |
-| `transcript` | unsupported | 子代理是独立会话，父流不转发其过程 |
-| `stats` | unsupported | 用量各会话自算，父会话的行只计父会话自身 |
-| `agentType` | unsupported | `subagent` 工具无角色入参，catalog 也不带 |
-| `model` | unsupported | 实际模型在子会话 descriptor 里；入参里的 model 是请求值，当真值即误导 |
+| `transcript` | native | **运行中实时流**（`session/follow` 的 subagent 地址 + `assistantStream`，官方 openChild 同款；正文增量/工具活动**未收卡即见**，`SubagentStream` 共享件组装）＋ 结算兜底（流未覆盖的卡用 `turnOutline` 逐回合预览补齐） |
+| `stats` | native | 同上取 `tokenUsage` 四桶求和（引擎对子会话的折叠，非本端估算） |
+| `model` | native | 同上取 `modelSelection.lastUsed`（**实际路由**，非派发请求值；`modelSource:'engine'`） |
+| `agentType` | unsupported | **全链无此概念**：工具无角色入参、catalog 不带、子会话投影只折 mode/label |
 
 同时修正 `subagentRoles` / `builtinAgentSwitches` / `swarm` 等格的理由文案 ——
 它们**仍然 unsupported（逐角色模型配置本端确实改不动）**，但原文「dsh 无子代理概念」已是假话。
@@ -97,38 +99,59 @@
   且任何卡的结果都**不以 `started …subagent` 开头**（回执不得留作结论）。该探针在修复前
   真的红了 —— 它逮到的正是「回执当结果」这条假绿；
 - `test/conformance/capability.subagentCard.test.ts` 新增 dsh 驱动与 7 条字段级断言
-  （含过程流/用量/类别/模型的**如实不产**断言，与 native 格一一对应）；
+  （含类别/模型的**如实不产/产出**断言，与 native 格一一对应）；同日补
+  `driveHydratingDsh`（子会话读取桩）与三条补明细用例（过程/用量/模型）；
 - `test/conformance/capability.anchors.test.ts` 新增 `dsh.subagentCards` 锚点；
-- `test/engineCapabilityEmitParity.test.ts` 关键格复核翻转为 native 并钉死「不产 progress/stats」。
+- `test/engineCapabilityEmitParity.test.ts` 关键格复核翻转为 native，并钉死
+  「stats 只能由子会话读回值映射」（源码级防伪锚在 conformance 包）。
 
-全量相关套件 288 例全绿。
+全量相关套件 288 例全绿；补明细（含对抗评审修复与实时流升格：子会话 follow / 双通道防双显 / 结算兜底不覆盖 / 唯一收卡漏斗 / 回合空行分段 / 请求体 sessionId）后 dsh 套件 117 例（含实时流 9 例）、conformance 包 59 例全绿。
 
-## 已知边界（如实登记，不修）
+## 已知边界（如实登记；可修的三项已修，余下无源不修）
 
-> **2026-09-30 源码级复核**（用户实测再问「dsh subagent 只有任务书没有过程和角色名和模型？」后逐条查证）：
-> 下表三项**当前都不在父流里**，且看源码是**引擎的设计边界**而非本端漏读 —— 故**决定不 hack，等上游**
-> （用户口径：源码不支持就先不做；dsh 更新频率高）。核验出处与「升级后怎么办」见
-> `04-47-dsh-engine.md` 的「⏳ dsh 升级时必查清单」第 2 条。
+> **2026-09-30 源码级复核 + 同日改判；2026-10-01 二次改判（实时化）**（用户实测再问「dsh subagent 只有任务书没有过程和角色名和模型？」后逐条查证）：
+> 三项都不在父流里，且看源码是**引擎的设计边界**（官方哲学：子代理 = 独立新对话，要看就 openChild）而非本端漏读。
+> 首轮决定「不 hack，等上游」；**用户同日改判**：上游不会为我们的卡片改这个哲学，**本端主动读，数据齐全**；
+> **10-01 再改判**（「会话结束了才有？这不合理吧」）：读取从「结算后一次」升格为**运行中实时流
+> （openChild 同款）+ 结算兜底**（见下「补明细 =」条）。核验出处与
+> 「升级后怎么办」见 `04-47-dsh-engine.md` 的「⏳ dsh 升级时必查清单」第 2 条。
 >
-> - **角色名**：**dsh 无此概念**。派发工具参数只有 `description`/`prompt`/（可选）`provider`/`model`/
->   `reasoning_effort`（`subagent/tool-subagent/src/index.ts:389`），**无角色/型别入参**；父侧投影条目恒为
->   `{id, createdAt, mode, label}`（`SubagentCatalogEntry`）；`list_agents` 只回 `{id, label, status}`；
->   设置面只有「子代理默认模型选择」这类配置，**无命名角色注册表**。
-> - **模型**：真值在**子会话**的 `subagent/descriptor`（v3 对 continuable 子代理携 `agentModel`/
->   `agentProvider`/`agentReasoningEffort`/`persona`），而父侧 `subagent` 投影**刻意只保留 mode+label**
->   （`subagent/src/projection.ts:147-164` 的 `descriptorIdentity` 显式丢弃其余字段）。派发入参里的 `model`
->   是**请求值**（可省略 → 引擎按配置解析或继承父路由）—— **当真值显示即撒谎**，原文判断正确。
-> - **过程流**：父流不转发子会话事件；**官方 UI 的定位亦是「目录显示 label+status，要看内容就打开子会话」**
->   （`ui-subagent/src/client/SubagentHeaderLineage.tsx:454` 只消费 `snapshot.values.subagentCatalog`，
->   另有 `openChild`/`openChildAside`）。
-> - **被明确否决的做法**：给每个子代理另开 `session/follow`（事件数随子代理数线性膨胀），或逐子代理调
->   `session/projections({sessionId:childId})` 把子会话的 `modelSelection`/`turnOutline` 拉上父卡 ——
->   二者技术可行，但**超出引擎在父侧的既定暴露面**，属自造语义。
+> - **角色名**：**dsh 全链无此概念 —— 唯一仍缺的一项**。派发工具参数只有 `description`/`prompt`/（可选）
+>   `provider`/`model`/`reasoning_effort`（`subagent/tool-subagent/src/index.ts:389`），**无角色/型别入参**；
+>   父侧投影条目恒为 `{id, createdAt, mode, label}`（`SubagentCatalogEntry`）；`list_agents` 只回
+>   `{id, label, status}`；子会话侧同样没有（`subagent/descriptor` 及其 `subagent` 投影只承载 mode/label）；
+>   设置面只有「子代理默认模型选择」这类配置，**无命名角色注册表**。→ 无源可接，如实留 unsupported。
+> - **模型 / 过程流**：真值只在子会话（模型在 `subagent/descriptor`（v3，continuable 携 `agentModel`/
+>   `agentProvider`/`agentReasoningEffort`/`persona`），父侧 `subagent` 投影**刻意只保留 mode+label**
+>   —— `subagent/src/projection.ts:147-164` 的 `descriptorIdentity` 显式丢弃其余字段；过程流父流不转发）。
+>   派发入参里的 `model` 是**请求值**（可省略 → 引擎按配置解析或继承父路由），**当真值显示即撒谎**。
+>   → 已改读子会话：**一次** `session/projections(childId)` 取 `modelSelection.lastUsed`（实际路由，
+>   与请求值区分）/ `turnOutline`（逐回合**预览**） / `tokenUsage`，收卡后补进卡面
+>   （`DshAdapter.hydrateSubagent`，唯一收卡漏斗触发）；读失败/无样本时**如实不产**，绝不造值。
+> - **~~明确不做~~ → 已改判并落地（2026-10-01）**：给每个子代理挂 `session/follow`
+>   （subagent 地址 + `assistantStream`）曾以「事件数随子代理数线性膨胀」为由不做；用户裁定
+>   「会话结束了才有？这不合理吧」后**反转为主通道**（与本仓 opencode v2 的子会话订阅同模式）：
+>   认领即开流（运行中模型/过程/工具活动未收卡即见），收卡即收流（退订 + 冲刷尾条），
+>   结算后仍以一次 `session/projections` 兜底（权威 lastUsed / 用量 / 流未覆盖时的预览转录）。
+>   「膨胀」代价被接受：事件量正比于子代理的**真实活动**，且与 opencode v2 既有先例一致。
 
-- **过程流与用量拿不到**：要补必须对每个子代理另开一条 `session/follow({address:{kind:'subagent',…}})`
-  或读 `session/projections({sessionId:childId})`。本适配器刻意不做 —— 那会让一个会话的事件数
-  随子代理数线性膨胀，而 dsh 的 follow 流按会话订阅、不聚合。用户要过程需打开子会话
-  （`~/.dsh/sessions/<project>/<childId>/`）。
 - **重启后未认领的结算通知只记账不造卡**：历史回放/别端创建的子代理没有本端开出的卡可收，
   `compatAudit` 记 `subagent-settled:unknown-child`；孤立进行中的卡由既有的加载期收敛
   （`reconcilePersistedMessages`）标 canceled 兜底。
+- **续跑（send_message 唤醒 continuable 子代理）无实时流**（如实登记的边界）：收卡即收流且
+  `childStreams` 去重，续跑不会重挂。续跑期间的运行过程不上卡面；下一次结算时会再走一次
+  兜底补明细（流未覆盖 → turnOutline 预览转录）。要覆盖需在续跑信号处重挂流（暂无此信号）。
+- **补明细 = 实时流（运行中）+ 结算兜底（终态）**：
+  - **实时流**：`subagent/catalog` 认领即挂子会话 follow（`host.subscribeSubagent`；官方
+    openChild 同款）。正文明细由共享件 `SubagentStream` 组装（节流/环形窗口/结构事件时序的
+    唯一实现）；双通道防双显（本段已有增量则不重复补结算文本）；断线由宿主重连重开、按
+    seq 台账补档；地址被拒以 `streamError` 收流、如实不产。
+  - **结算兜底**：**唯一收卡漏斗**（`settleSubagentByCallId`）—— 三个收卡调用点（结算通知 /
+    前台就地 / 作业通知）先收流（退订 + 冲刷尾条），再异步补一次 `session/projections`
+    （权威 lastUsed 模型 / 用量；**流已落过程条目的卡跳过 transcript/line** —— seq 体系不同
+    会互踩，且流式全文保真高于 turnOutline 预览，绝不反向覆盖）。幂等闸在收尾之前（重复结算
+    不重发）。未认领（无 childId）不补；历史会话不补 —— 卡面维持「引擎未回报」的如实形态。
+- **多回合过程流以空行分段**：渲染层对相邻同类转录条目按 delta 语义**直接拼接**
+  （`buildTranscriptMessages`），故第 2 回合起前置空行保住回合边界（只影响呈现，不改写引擎文本）。
+  连带：结果摘要去重判据（`isSummaryRedundantByTranscript`）的短摘要档补「**逐段相等**」
+  —— 末回合产出与结算摘要同文时，「结果」区不再重复渲染一遍。

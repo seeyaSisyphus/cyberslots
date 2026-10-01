@@ -332,9 +332,16 @@ describe('engineCapabilities · 子代理卡字段级表', () => {
     // 后台子代理在父回合收尾后产出的量由适配器携带并冲账）—— 一并钉死。
     expect(SUBAGENT_CARD_FIELD_IDS.map((f) => [f, SUBAGENT_CARD_FIELDS.claude[f].state])).toContainEqual(['stats', 'native']);
     expect(SUBAGENT_CARD_FIELDS.opencode.stats.state).toBe('native');
-    for (const e of ['kimi', 'codex', 'omp', 'antigravity', 'dsh'] as const) {
+    for (const e of ['kimi', 'codex', 'omp', 'antigravity'] as const) {
       expect(SUBAGENT_CARD_FIELDS[e].stats.state, `${e}.stats`).toBe('unsupported');
     }
+    // ⚠ `dsh` 三格（过程/用量/模型）于 2026-09-30 升为 native：结算后**一次**
+    // `session/projections(childId)` 读子会话（官方哲学是 openChild，上游不会为我们的
+    // 卡片改它，故本端主动读 —— 用户裁定）；余下的 agentType **全链无此概念**，如实留 unsupported。
+    expect(SUBAGENT_CARD_FIELDS.dsh.transcript.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS.dsh.stats.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS.dsh.model.state).toBe('native');
+    expect(SUBAGENT_CARD_FIELDS.dsh.agentType.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.opencode.model.state).toBe('native');
     expect(SUBAGENT_CARD_FIELDS.omp.transcript.state).toBe('unsupported');
     expect(SUBAGENT_CARD_FIELDS.antigravity.bgTracking.state).toBe('native');

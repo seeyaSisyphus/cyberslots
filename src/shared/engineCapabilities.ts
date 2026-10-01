@@ -317,9 +317,9 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     degradation: '不发射该族：无子代理卡与生效提示（子代理面为 unsupported 时同源）',
   },
   // 本面是 `subagentCards` 的**字段级细化**（不是替换）：`subagentCards` 问「会不会出卡」，
-  // 本面问「卡上的字段映射是否逐格表态并钉死」。二者引擎集合**完全重合**（同为 agy/dsh
-  // 之外五家 + agy native + dsh unsupported）—— 面级声明**零新增信息量**，本面的全部价值
-  // 在 `SUBAGENT_CARD_FIELDS`（8 字段 × 7 引擎逐格三态）+ 字段级 conformance 断言。
+  // 本面问「卡上的字段映射是否逐格表态并钉死」。二者引擎集合**完全重合**（七家都产卡：
+  // 面级全 native，字段级逐格三态见 `SUBAGENT_CARD_FIELDS`）—— 面级声明**零新增信息量**，
+  // 本面的全部价值在字段表（8 字段 × 7 引擎逐格三态）+ 字段级 conformance 断言。
   // 刻意不拆成 8 个面：这 8 个字段同生共死（同一 `buildToolContent` 产出、同一张卡承载、
   // 同一批消费点），拆开只会产生「只支持 agentType 不支持 model」这类无操作意义的组合。
   subagentCardFields: {
@@ -957,10 +957,10 @@ export const ENGINE_CAPABILITIES = {
       '不渲染 swarm 回声控件',
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'dsh.subagentCards：subagent 工具调用开子代理卡（toolKind=task）'),
-    // dsh 的字段级映射：**父流上确实拿得到的只有四项** —— 任务书（tool/call 的 prompt
-    // 入参）、结果（结算通知里的子代理收尾正文）、后台标、跟踪标。过程流/用量/模型/
-    // 角色在父流上根本不存在（要到子会话另开 follow 流才有），如实 unsupported。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
+    // dsh 的字段级映射：父流四项（任务书 / 结果落点 / 后台标 / 跟踪标）+ **结算后读
+    // 子会话**补三项（过程 / 用量 / 模型，见 `SUBAGENT_CARD_FIELDS.dsh` 的逐格理由）。
+    // 余下 `agentType` 如实 unsupported —— 不是「父流没有」而是**全链无此概念**。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
     // 经源码核实：dsh 无 `thinking.update` 发射点（只有内容 `thinking.delta`）；
     // 档位经 selectModel 的 reasoningEffort 下发。故本面 = unsupported。
     thinkingTier: U(
@@ -1163,32 +1163,28 @@ export const SUBAGENT_CARD_FIELDS = {
   // 关于一个子代理只有三样东西 —— 创建事实（`subagent/catalog`）、派发回执
   // （`tool/result` 的 `started subagent <id>`）、结算通知
   // （`user/message` 的 `source.kind='subagent-settled'`）。
-  // **子代理自己的过程/用量/模型只存在于子会话日志**，父流上没有任何通道 ——
-  // 要拿到它们必须另开一条 `session/follow({address:{kind:'subagent',…}})` 或读
-  // `session/projections({sessionId:childId})`（本适配器刻意不做：那会让一个会话的
-  // 事件数随子代理数线性膨胀，且 dsh 的 follow 流按会话订阅、不聚合）。故下面四格
-  // native、四格 unsupported，逐格给机制理由。
+  // **子代理自己的过程/用量/模型只存在于子会话**（官方哲学：子代理 = 独立新对话，
+  // 目录投影刻意只给 `{id,createdAt,mode,label}`，要看就 openChild）。上游不会为我们的
+  // 卡片改这个哲学（用户 2026-09-30 裁定），故本适配器主动读子会话，**两条通道**：
+  //   · **实时流（主）**：认领即挂 `session/follow` 的 subagent 地址（官方 openChild
+  //     同款；可选 `assistantStream` 增量）—— 运行中的模型/过程/工具活动**未收卡即
+  //     可见**（`SubagentStream` 共享件组装，防双显/断线补档归适配器）；
+  //   · **结算兜底**：收卡后一次 `session/projections(childId)` 取权威
+  //     `modelSelection.lastUsed` / `tokenUsage` / `turnOutline`（流未覆盖的卡才用
+  //     turnOutline 补转录——它是**逐回合预览**口径，流式全文保真更高绝不反向覆盖）。
+  // 余下只有**角色类别**一格 unsupported —— 那不是「父流没有」而是**全链无此概念**（见该格理由）。
   dsh: {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
-    transcript: U(
-      'dsh 父流不含子代理过程：子代理是独立会话，其 assistant/tool 事件只落子会话日志；父流只转发创建事实与结算通知，无 progress 通道可映射',
-      '卡面不渲染过程流区（转录恒空，卡内不出现空的「执行过程」标签；展开区只有任务书与结果两段）',
-    ),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
-    stats: U(
-      'dsh 父流不含子代理用量：tokenUsage 由各会话自己的 assistant/message 折叠，父会话的行只计父会话自身的调用，子代理消耗不在其中，卡上无数字可用',
-      '终态卡的展开区由 statsMissing 文案如实说明「引擎未回报该子代理的用量（本应用不代为估算）」，绝不留空白或填伪值',
-    ),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
-    bgTracking: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流可得四项）'),
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+    stats: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
+    bgTracking: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
     agentType: U(
-      'dsh 的 subagent 工具没有角色/类型入参（只有 description/prompt/provider/model），`subagent/catalog` 也不带类型字段，父流上不存在可映射的类别值',
+      'dsh **全链没有角色/类别概念**（不是「父流拿不到」）：subagent 工具无此类入参（只有 description/prompt/provider/model），父流 catalog 不带，子会话侧亦然 —— `subagent/descriptor` 及其 `subagent` 投影只承载 mode/label 与续跑组合，不含任何类别字段。不存在可映射的值，也不做任何推断代填',
       '卡面不渲染角色徽标（`subagentRoleBadge` 收到空值即不产标，无占位空间）',
     ),
-    model: U(
-      'dsh 父流不回报子代理**实际**模型：模型在子会话的 `subagent/descriptor`（agentProvider/agentModel）与其 request/context 里，父流的 catalog 与结算通知都不带；派发入参里那个可选 model 是**请求值**，拿它当真值就是「看着像实测」的静默误导',
-      '卡面不渲染模型徽标（不出现推断值也不回显请求值；要按实际情况核对须打开子会话）',
-    ),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'dsh.subagentCardFields：卡字段映射逐格钉死（父流四项 + 子会话补明细）'),
   },
 } satisfies Record<EngineId, Record<SubagentCardFieldId, CapabilityDeclaration>>;
 

@@ -82,10 +82,11 @@ describe('captureTaskPrompt 子代理任务书捕获', () => {
 /**
  * `isSummaryRedundantByTranscript`（结果摘要等价去重判据，双端唯一真源）单测。
  *
- * 覆盖六条边界：① 末条正文包含摘要 → 抑制；② 短摘要走精确相等（包含不算）；
+ * 覆盖七条边界：① 末条正文包含摘要 → 抑制；② 短摘要走精确相等（包含不算）；
  * ③ 末条是「会被 buildStream 丢弃」的两类文本时**不**抑制（否则文本消失）；
  * ④ 相邻同类 text 条目按气泡合并后再判；⑤ 无转录 / 空摘要 → 不抑制；
- * ⑥ 中间陈述被折进 Worked for 的那条**不算**「末条」（取末条而非任意条目）。
+ * ⑥ 中间陈述被折进 Worked for 的那条**不算**「末条」（取末条而非任意条目）；
+ * ⑦ 短摘要的逐段（`\n\n`）相等 → 抑制（dsh 一卡多回合的空行分段口径）。
  */
 describe('isSummaryRedundantByTranscript', () => {
   const t = (text: string, seq = 1) => ({ kind: 'text', text, seq });
@@ -100,6 +101,13 @@ describe('isSummaryRedundantByTranscript', () => {
   it('短摘要走精确相等：仅被包含不算（`完成` ⊄ `任务完成。其余见上文。`）', () => {
     expect(isSummaryRedundantByTranscript('完成', [t('任务完成。其余见上文。')])).toBe(false);
     expect(isSummaryRedundantByTranscript('完成', [t('完成')])).toBe(true);
+  });
+
+  it('短摘要的逐段（`\\n\\n`）相等 → 抑制（dsh 一卡多回合：末回合产出 == 结算摘要）', () => {
+    // dsh 适配器为逐回合条目在条目间插空行；合并后末气泡 = 「第 1 回合\\n\\n末回合」。
+    expect(isSummaryRedundantByTranscript('复核：无遗漏', [t('调研结论：三条'), t('\n\n复核：无遗漏', 2)])).toBe(true);
+    // 段内不精确相等仍不抑制（防误杀：粗判「包含」在短摘要上不采纳）。
+    expect(isSummaryRedundantByTranscript('遗漏', [t('调研结论：三条'), t('\n\n复核：无遗漏', 2)])).toBe(false);
   });
 
   it('末条是会被 buildStream 丢弃的文本 → 不抑制（否则该文本屏幕上无处可见）', () => {

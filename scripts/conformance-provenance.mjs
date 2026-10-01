@@ -57,6 +57,7 @@ const FIXTURE_SOURCES = [
   { fixture: 'omp.subagentCardFields', file: 'src/main/engine/omp/OmpAdapter.test.ts', title: '单发 task（rawInput.agent + task）识别为 task 卡并标免审批' },
   { fixture: 'claude.subagentCardFields', file: 'src/main/engine/claude/ClaudeAdapter.subagents.test.ts', title: '顶层 tool_use_result 结构化报告写入卡片 model/stats' },
   { fixture: 'antigravity.subagentCardFields', file: 'src/main/engine/antigravity/AntigravityAdapter.subagentStep.test.ts', title: '派发帧带 bgTracking=detached；不带 background（无终态事件，兜底收尾才是它的收尾路径）' },
+  { fixture: 'dsh.subagentCardFields', file: 'src/main/engine/dsh/DshAdapter.subagent.test.ts', title: '★ 结算后补「实际模型（engine 权威）」「逐回合过程」「自耗用量」，且只发一次 RPC' },
 ];
 
 const argv = process.argv.slice(2);

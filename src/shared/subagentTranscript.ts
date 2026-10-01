@@ -156,7 +156,9 @@ export interface TranscriptEntryLike {
  *       否则「末条恰是被丢弃的那条」时，抑制摘要会让该文本在屏幕上无处可见。
  *     · 相邻同类 text 按 `buildTranscriptMessages` 的口径**合并**后再判（引擎按 delta
  *       下发时，一条气泡会由多条相邻条目拼成）。
- *  ③ 短摘要（< `SUMMARY_SHORT_CHARS`）→ 精确相等；否则 → 包含（覆盖被截断的副本）。
+ *  ③ 短摘要（< `SUMMARY_SHORT_CHARS`）→ 精确相等，**或逐段（`\n\n`）相等**；否则 →
+ *     包含（覆盖被截断的副本）。逐段相等服务「一卡多回合」形态（dsh 的逐回合条目在
+ *     适配器侧以空行分段拼进同一气泡）：末回合产出 == 结算摘要时不得重复渲染。
  *
  * 刻意**不**剥离 `<usage>` 尾注：剥离后真机命中仍为 0，而尾注可能是 `stats` 块缺失时
  * 唯一的用量出处（8 张卡属此类）。
@@ -193,7 +195,11 @@ export function isSummaryRedundantByTranscript(
   }
   if (!last) return false;
 
-  return s.length < SUMMARY_SHORT_CHARS ? last === s : last.includes(s);
+  if (s.length >= SUMMARY_SHORT_CHARS) return last.includes(s);
+  // 短摘要：精确相等，**逐段相等亦算**。段 = 空行（`\n\n`）分隔 —— 一卡多回合的转录
+  // 把每回合产出拼进同一气泡（dsh 的逐回合条目在适配器侧以前置空行分段），末回合
+  // 产出与结算摘要同文时不得在「结果」区再渲染一遍。
+  return last === s || last.split('\n\n').some((seg) => seg.trim() === s);
 }
 
 /**

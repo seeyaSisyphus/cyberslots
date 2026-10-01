@@ -926,7 +926,7 @@ function dsh(): {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-    { onCatalogSignal: () => () => {}, conn: () => undefined } as never,
+    { onCatalogSignal: () => () => {}, conn: () => undefined, subscribeSubagent: () => () => undefined } as never,
     (e) => events.push(e),
   );
   return { adapter, as: adapter as unknown as { onEvent: (e: unknown) => void; sessionID: string; turnId: number }, events };

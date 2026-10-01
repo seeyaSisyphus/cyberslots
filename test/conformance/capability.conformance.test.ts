@@ -117,7 +117,7 @@ function makeDsh(): Probe {
   const events: EngineEvent[] = [];
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-    { onCatalogSignal: () => () => {} } as never,
+    { onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
     (e) => events.push(e),
   );
   return {
@@ -155,7 +155,7 @@ function makeDshCompact(
   });
   const adapter = new DshAdapter(
     { sessionId: 'app-ses1', cwd: '.', modelId: 'deepseek-chat', permissionMode: 'default' },
-    { conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }), onCatalogSignal: () => () => {} } as never,
+    { conn: () => ({ origin: 'http://dsh.test', cookie: 'c' }), onCatalogSignal: () => () => {}, subscribeSubagent: () => () => undefined } as never,
     (e) => events.push(e),
   );
   return { adapter, lines, events };

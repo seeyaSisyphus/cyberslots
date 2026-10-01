@@ -120,8 +120,9 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     expect(ENGINE_CAPABILITIES.dsh.subagentCards.state).toBe('native');
     expect(readSrc('dsh')).toMatch(/toolKind:\s*'task'/);
     // subagentCardFields（字段级细化）：dsh 产卡且**如实标注缺席字段** —— 走统一捕获器
-    // 拿任务书、对 mode='unknown' 的子代理标 detached。四格 native / 四格 unsupported
-    // 的逐格理由在 `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
+    // 拿任务书、对 mode='unknown' 的子代理标 detached、结算后读子会话补模型/过程/用量
+    // （七格 native / 一格 unsupported，余下的 agentType 全链无此概念）。逐格理由在
+    // `SUBAGENT_CARD_FIELDS.dsh`，此处只钉「证据正则的两端确实成立」。
     expect(ENGINE_CAPABILITIES.dsh.subagentCardFields.state).toBe('native');
     expect(ENGINE_CAPABILITIES.antigravity.subagentCardFields.state).toBe('native');
     for (const e of ['kimi', 'codex', 'opencode', 'omp', 'claude', 'dsh'] as const) {
@@ -130,10 +131,11 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     }
     // dsh 的 detached 标：mode='unknown' 的子代理（无终态通道）如实标注。
     expect(readSrc('dsh')).toMatch(/bgTracking:\s*'detached'/);
-    // dsh **产**子代理过程流（结算后读子会话补 progress.transcript，2026-09-30 起）；
-    // 但**仍不产**用量（stats 面 unsupported）—— 不得凭空写出来。
+    // dsh **产**子代理过程流与用量：都来自结算后一次 `session/projections(childId)` 的
+    // 子会话读回值（2026-09-30 起；映射形状的强锚点在 capability.subagentCard ——
+    // `stats.totalTokens` 的实参必须是 `detail.totalTokens`，不得编造/估算）。
     expect(readSrc('dsh')).toMatch(/progress:/);
-    expect(readSrc('dsh')).not.toMatch(/stats:/);
+    expect(readSrc('dsh')).toMatch(/stats:\s*\{/);
     // steerAck：codex / dsh / **opencode** 声明 native（真发 steer.confirmed）。
     // opencode 2026-09-30 接入 v2 原生 steer：`session.inbox.delivered`（带 inboxID）
     // 即确认锚点 —— 该事件在 `KNOWN_IGNORED_SSE` 里已被移出并改为真处理。

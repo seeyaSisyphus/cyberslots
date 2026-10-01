@@ -13,7 +13,7 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { commandsExecuteArgs, followOpenPayload, normalizeEventsItem, normalizeFollowItem, parseSessionProjections, sessionProjectionsArgs } from './protocol';
+import { commandsExecuteArgs, followOpenPayload, followStreamId, normalizeEventsItem, normalizeFollowItem, normalizeSubagentMode, parseSessionProjections, parseSubagentDetail, sessionProjectionsArgs, subagentFollowOpenPayload, subagentFollowStreamId } from './protocol';
 
 /** 构造一帧 assistant-stream（默认 chunk 形）。 */
 function chunkFrame(chunk: unknown): Record<string, unknown> {
@@ -49,6 +49,30 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
     expect(followOpenPayload('ses1')).toEqual({
       args: { request: { address: { kind: 'session', sessionId: 'ses1' }, assistantStream: true } },
     });
+  });
+
+  it('子代理 follow：address.kind=subagent（parent/child/mode 三件套，官方 openChild 同款）', () => {
+    expect(subagentFollowOpenPayload('parent-1', 'child-1', 'continuable')).toEqual({
+      args: {
+        request: {
+          address: { kind: 'subagent', parentSessionId: 'parent-1', childSessionId: 'child-1', mode: 'continuable' },
+          assistantStream: true,
+        },
+      },
+    });
+  });
+
+  it('子代理 follow 的 streamId 与会话流分域（同一 WS 多路复用不碰撞）', () => {
+    expect(subagentFollowStreamId('child-1')).toBe('subfollow:child-1');
+    expect(followStreamId('child-1')).toBe('follow:child-1');
+    expect(subagentFollowStreamId('child-1')).not.toBe(followStreamId('child-1'));
+  });
+
+  it('catalog 的 mode → 地址值域：未知/缺省/垃圾值一律收敛 unknown（绝不猜）', () => {
+    expect(normalizeSubagentMode('continuable')).toBe('continuable');
+    expect(normalizeSubagentMode('one-shot')).toBe('one-shot');
+    expect(normalizeSubagentMode(undefined)).toBe('unknown');
+    expect(normalizeSubagentMode('future-mode')).toBe('unknown');
   });
 
   it('commands/execute 第三参 = submittedAttachments（旧名 images 会被 exact-keys 拒绝）', () => {
@@ -479,5 +503,84 @@ describe('dsh protocol · session/projections 投影读取', () => {
 
   it('args 形 = {request:{sessionId}}（session/* 恒单 request 参数）', () => {
     expect(sessionProjectionsArgs('ses1')).toEqual({ request: { sessionId: 'ses1' } });
+  });
+});
+
+// ★ 子代理**子会话**明细（`session/projections(childId)`）—— 父流拿不到的模型与过程。
+// 帧形取自真机探针（真派发一个子代理后读其子会话）：
+//   modelSelection = {lastUsed:{provider:'deepseek-official',model:'deepseek-flash',
+//                     reasoningEffort:'high'}, next:{...同值}}
+//   turnOutline    = [{turn:1, seq:4, prompt:'只回复 OK', response:'OK'}]
+describe('dsh protocol · 子代理子会话明细', () => {
+  const childProj = (over: Record<string, unknown> = {}) => ({
+    asOfSeq: 9,
+    values: {
+      modelSelection: {
+        lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+        next: { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'high' },
+      },
+      turnOutline: [{ turn: 1, seq: 4, prompt: '只回复 OK', response: 'OK' }],
+      ...over,
+    },
+  });
+
+  it('★ 真机帧形 → 模型取 lastUsed（`provider/model`）+ 逐回合过程', () => {
+    // `lastUsed.reasoningEffort` 与回合的 `prompt` 刻意**不入详情**：卡面没有它们的
+    // 消费方（无思考档徽标位；任务书已在 taskPrompt、续跑指令无展示位），按本仓
+    // 「无消费方的字段删除而非保留」纪律不解析（wire 帧里带着，证明「被忽略」）。
+    expect(parseSubagentDetail(childProj())).toEqual({
+      model: 'deepseek-official/deepseek-flash',
+      turns: [{ turn: 1, response: 'OK' }],
+    });
+  });
+
+  it('★ 模型取 lastUsed 而非 next（语义：它**实际用了**哪个，不是下一个用哪个）', () => {
+    const v = parseSubagentDetail({
+      values: {
+        modelSelection: {
+          lastUsed: { provider: 'deepseek-official', model: 'deepseek-flash' },
+          next: { provider: 'deepseek-official', model: 'deepseek-reasoner' },
+        },
+      },
+    });
+    expect(v).toEqual({ model: 'deepseek-official/deepseek-flash' });
+  });
+
+  it('子代理还没发过请求（无 lastUsed）→ 不报模型（不拿 next 冒充实测）', () => {
+    const v = parseSubagentDetail({ values: { modelSelection: { next: { provider: 'p', model: 'm' } } } });
+    expect(v).toBeNull();
+  });
+
+  it('无 turnOutline / 回合缺 response → 不产过程（不造空回合）', () => {
+    expect(parseSubagentDetail({ values: { modelSelection: { lastUsed: { provider: 'p', model: 'm' } }, turnOutline: [] } }))
+      .toEqual({ model: 'p/m' });
+    expect(parseSubagentDetail({ values: { turnOutline: [{ turn: 1, prompt: 'x' }] } })).toBeNull();
+  });
+
+  it('★ tokenUsage 四桶求和 → totalTokens（wire 形态 = 引擎对**本会话**用量样本的折叠）', () => {
+    const v = parseSubagentDetail(childProj({
+      tokenUsage: { uncachedInputTokens: 500, cacheReadTokens: 100, cacheWriteTokens: 0, outputTokens: 23 },
+    }));
+    expect(v?.totalTokens).toBe(623);
+  });
+
+  it('tokenUsage 四桶全零 → 不产 totalTokens（无样本 ≠ 消耗 0，绝不填 0 冒充测到）', () => {
+    const v = parseSubagentDetail(childProj({
+      tokenUsage: { uncachedInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0 },
+    }));
+    expect(v).not.toBeNull(); // 模型/过程仍在（三样各自独立）
+    expect(v?.totalTokens).toBeUndefined();
+  });
+
+  it('tokenUsage 畸形（非对象 / 桶非数字 / 部分桶缺失）→ 按 0 计且不抛', () => {
+    expect(parseSubagentDetail(childProj({ tokenUsage: 'nope' }))?.totalTokens).toBeUndefined();
+    const v = parseSubagentDetail(childProj({ tokenUsage: { uncachedInputTokens: 'x', outputTokens: 7 } }));
+    expect(v?.totalTokens).toBe(7);
+  });
+
+  it('形状异常一律 null（不臆造）', () => {
+    expect(parseSubagentDetail(null)).toBeNull();
+    expect(parseSubagentDetail('nope')).toBeNull();
+    expect(parseSubagentDetail({ values: {} })).toBeNull();
   });
 });
