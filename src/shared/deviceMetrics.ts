@@ -21,6 +21,12 @@ export interface DevicePerformanceMetrics {
   isOverloaded: boolean;
   overloadDurationSec: number;
   timestamp: number;
+  /**
+   * 本次判定使用的触发阈值百分比（随设置页自定义）。
+   * 随载荷下发，使双端 UI（进度条警示色、说明文案）自动跟随配置，
+   * 无需各自读取设置或另开推送通道。
+   */
+  thresholdPercent: number;
 }
 
 export interface DeviceMonitorConfig {
@@ -34,12 +40,74 @@ export interface DeviceMonitorConfig {
   recoveryMinDurationSec: number;
 }
 
+/**
+ * 阈值边界（用户可配）：百分比 1~99，持续秒数 5~600。
+ * 消毒与 UI 输入钳位共用同一组常量，严禁两端各写一份。
+ *
+ * 下限取 1 而非某个「看似合理」的中间值（曾误设 50，用户填 10 被静默抬到 50）：
+ * 阈值是用户的判断，产品不该替他决定「多少才算高」。低阈值下回差带由
+ * `deviceMonitorConfigFromUser` 以 `max(1, 阈值 − 5)` 派生，窄到零宽时只是
+ * 失去迟滞阻尼、不会出现负数或永久挂起。
+ */
+export const DEVICE_THRESHOLD_MIN_PERCENT = 1;
+export const DEVICE_THRESHOLD_MAX_PERCENT = 99;
+export const DEVICE_DURATION_MIN_SEC = 5;
+export const DEVICE_DURATION_MAX_SEC = 600;
+
+/**
+ * 把用户配置的阈值钳到合法区间（非法值回退 `fallback`，缺省为默认配置）。
+ *
+ * `fallback` 存在的意义：部分更新路径（`SettingsStore.set` / 手机 RPC）会先把
+ * `current` 合并进 raw，但**显式传入的非法值**会覆盖掉 current —— 此时若回退
+ * 到编译期默认（90/15），等于把用户已调好的阈值静默重置。「非法的本次输入
+ * 不生效、保留用户原值」才是正确语义，故调用方须把自己的 current 传进来；
+ * 只有首次迁移（无 current 可保留）才回退默认。
+ */
+export function sanitizeDeviceThresholds(
+  raw: {
+    thresholdPercent?: unknown;
+    minDurationSec?: unknown;
+  },
+  fallback: { thresholdPercent: number; minDurationSec: number } = {
+    thresholdPercent: DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent,
+    minDurationSec: DEFAULT_DEVICE_MONITOR_CONFIG.overloadMinDurationSec,
+  },
+): { thresholdPercent: number; minDurationSec: number } {
+  const pct = raw.thresholdPercent;
+  const sec = raw.minDurationSec;
+  const thresholdPercent =
+    typeof pct === 'number' && Number.isFinite(pct)
+      ? Math.max(DEVICE_THRESHOLD_MIN_PERCENT, Math.min(DEVICE_THRESHOLD_MAX_PERCENT, Math.round(pct)))
+      : fallback.thresholdPercent;
+  const minDurationSec =
+    typeof sec === 'number' && Number.isFinite(sec)
+      ? Math.max(DEVICE_DURATION_MIN_SEC, Math.min(DEVICE_DURATION_MAX_SEC, Math.round(sec)))
+      : fallback.minDurationSec;
+  return { thresholdPercent, minDurationSec };
+}
+
 export const DEFAULT_DEVICE_MONITOR_CONFIG: DeviceMonitorConfig = {
   overloadThresholdPercent: 90,
   overloadMinDurationSec: 15,
   recoveryThresholdPercent: 85,
   recoveryMinDurationSec: 4,
 };
+
+/**
+ * 由用户配置（阈值百分比 + 持续秒数）派生完整判定配置。
+ *
+ * 回差阈值固定为「触发阈值 − 5 个百分点」（下限 1）：回差带宽是防临界抖动的
+ * 工程常量，不随用户阈值漂移；否则把阈值调到 51% 时回差带会变成负数。
+ */
+export function deviceMonitorConfigFromUser(thresholdPercent: number, minDurationSec: number): DeviceMonitorConfig {
+  const sanitized = sanitizeDeviceThresholds({ thresholdPercent, minDurationSec });
+  return {
+    overloadThresholdPercent: sanitized.thresholdPercent,
+    overloadMinDurationSec: sanitized.minDurationSec,
+    recoveryThresholdPercent: Math.max(1, sanitized.thresholdPercent - 5),
+    recoveryMinDurationSec: DEFAULT_DEVICE_MONITOR_CONFIG.recoveryMinDurationSec,
+  };
+}
 
 export interface DeviceMonitorState {
   isOverloaded: boolean;
@@ -154,7 +222,11 @@ export function stepDeviceMonitorState(
       overloadStartedAt = null;
     }
   } else {
-    // 处于告警态，检查滞后解除
+    // 处于告警态：若 overloadStartedAt 因断层等原因丢失，自愈补齐起算点（至少满足触发阈值时长，防 durationSec 塌缩为 0）
+    if (overloadStartedAt === null) {
+      overloadStartedAt = nowMs - config.overloadMinDurationSec * 1000;
+    }
+    // 检查滞后解除
     if (isSafeLoad) {
       if (recoveryStartedAt === null) {
         recoveryStartedAt = nowMs;
@@ -186,6 +258,7 @@ export function stepDeviceMonitorState(
     isOverloaded,
     overloadDurationSec,
     timestamp: nowMs,
+    thresholdPercent: config.overloadThresholdPercent,
   };
 
   return {

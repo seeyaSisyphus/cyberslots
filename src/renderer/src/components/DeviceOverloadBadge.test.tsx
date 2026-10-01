@@ -53,6 +53,7 @@ describe('DeviceOverloadBadge', () => {
       isOverloaded: false,
       overloadDurationSec: 0,
       timestamp: Date.now(),
+      thresholdPercent: 90,
     });
 
     await act(async () => {
@@ -62,7 +63,7 @@ describe('DeviceOverloadBadge', () => {
     expect(container.querySelector('[data-testid="device-overload-badge"]')).toBeNull();
   });
 
-  it('过载时（isOverloaded 为 true）渲染 CPU 和内存数值', async () => {
+  it('过载时渲染 ⚡+CPU/内存 数据胶囊（与手机端同构），点击展开详情面板', async () => {
     mockGetMetrics.mockResolvedValue({
       cpuPercent: 92.4,
       memoryPercent: 95.8,
@@ -73,6 +74,7 @@ describe('DeviceOverloadBadge', () => {
       isOverloaded: true,
       overloadDurationSec: 18,
       timestamp: Date.now(),
+      thresholdPercent: 90,
     });
 
     await act(async () => {
@@ -81,8 +83,58 @@ describe('DeviceOverloadBadge', () => {
 
     const badge = container.querySelector('[data-testid="device-overload-badge"]');
     expect(badge).toBeTruthy();
+    // 与手机端指示器同构：⚡ + 取整后的 CPU%/内存%
+    expect(badge?.textContent).toContain('⚡');
     expect(badge?.textContent).toContain('92%');
     expect(badge?.textContent).toContain('96%');
+    // 无底色块：不是整块琥珀背景（仅纯文字 + hover 反馈）
+    expect(badge?.className).not.toContain('bg-warn');
+    // 默认面板未展开
+    expect(document.body.querySelector('[data-testid="device-overload-panel"]')).toBeNull();
+
+    // hover 不再弹 tooltip（交互心智 = 点击开面板）
+    await act(async () => {
+      badge?.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const { promise, resolve } = Promise.withResolvers<void>();
+      setTimeout(resolve, 450);
+      await promise;
+    });
+    expect(document.body.querySelector('[role="tooltip"]')).toBeNull();
+
+    // 点击展开面板
+    await act(async () => {
+      (badge as HTMLButtonElement).click();
+    });
+
+    const panel = document.body.querySelector('[data-testid="device-overload-panel"]');
+    expect(panel).toBeTruthy();
+    expect(panel?.textContent).toContain('92%');
+    expect(panel?.textContent).toContain('96%');
+  });
+
+  it('时长原样透传：0 值不得被渲染层兜底成 15s（失真读数必须可区分）', async () => {
+    mockGetMetrics.mockResolvedValue({
+      cpuPercent: 92.4,
+      memoryPercent: 95.8,
+      usedMemoryBytes: 30 * 1024 * 1024 * 1024,
+      totalMemoryBytes: 32 * 1024 * 1024 * 1024,
+      cpuModel: 'Intel Core i7',
+      cpuCores: 8,
+      isOverloaded: true,
+      overloadDurationSec: 0,
+      timestamp: Date.now(),
+      thresholdPercent: 90,
+    });
+
+    await act(async () => {
+      root.render(<DeviceOverloadBadge />);
+    });
+
+    const badge = container.querySelector('[data-testid="device-overload-badge"]');
+    expect(badge).toBeTruthy();
+    // 曾把主进程恒 0 的失真值兜底成恒定「持续 15s」——0 必须原样透传
+    expect(badge?.getAttribute('aria-label')).toContain('0s');
+    expect(badge?.getAttribute('aria-label')).not.toContain('15s');
   });
 
   it('收到实时事件推送后动态显隐', async () => {
@@ -103,6 +155,7 @@ describe('DeviceOverloadBadge', () => {
           cpuCores: 16,
           isOverloaded: true,
           overloadDurationSec: 15,
+          thresholdPercent: 90,
           timestamp: Date.now(),
         });
       }
@@ -110,8 +163,21 @@ describe('DeviceOverloadBadge', () => {
 
     const badge = container.querySelector('[data-testid="device-overload-badge"]');
     expect(badge).toBeTruthy();
-    expect(badge?.textContent).toContain('91%');
 
+    // 点击展开面板
+    await act(async () => {
+      (badge as HTMLButtonElement).click();
+    });
+    const panel = document.body.querySelector('[data-testid="device-overload-panel"]');
+    expect(panel).toBeTruthy();
+    expect(panel?.textContent).toContain('91%');
+    // 单项超载精准着色：CPU 91% (>=90%) 亮 warn，内存 40% (<90%) 不亮 warn
+    const allTabular = panel?.querySelectorAll('.tabular-nums');
+    expect(allTabular?.[0]?.textContent).toBe('91%');
+    expect(allTabular?.[0]?.className).toContain('text-warn');
+    expect(allTabular?.[1]?.textContent).toBe('40%');
+    expect(allTabular?.[1]?.className).not.toContain('text-warn');
+    expect(allTabular?.[1]?.className).toContain('text-ink');
     // 推送恢复正常
     await act(async () => {
       for (const l of listeners) {
@@ -121,6 +187,7 @@ describe('DeviceOverloadBadge', () => {
           usedMemoryBytes: 8 * 1024 * 1024 * 1024,
           totalMemoryBytes: 16 * 1024 * 1024 * 1024,
           cpuModel: 'AMD Ryzen',
+          thresholdPercent: 90,
           cpuCores: 16,
           isOverloaded: false,
           overloadDurationSec: 0,

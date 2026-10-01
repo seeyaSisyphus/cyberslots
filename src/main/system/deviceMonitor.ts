@@ -29,7 +29,7 @@ export class DeviceMonitor {
   /** 采样失败只在「成功 → 失败」翻转时记一次，防每拍 warn 刷屏。 */
   private cpuSampleFailLogged = false;
   private memSampleFailLogged = false;
-  private readonly config: DeviceMonitorConfig;
+
   private readonly sampleIntervalMs: number;
   private readonly getCpuSamples: () => Array<{ model: string; times: CpuTimes }>;
   private readonly getMemory: () => { totalBytes: number; freeBytes: number };
@@ -37,6 +37,8 @@ export class DeviceMonitor {
   private readonly metricsListeners = new Set<(metrics: DevicePerformanceMetrics) => void>();
   private readonly overloadListeners = new Set<(metrics: DevicePerformanceMetrics) => void>();
   private readonly normalListeners = new Set<(metrics: DevicePerformanceMetrics) => void>();
+  /** 判定配置可变：设置页改阈值后经 setConfig 热更新，下一拍即生效（无需重启）。 */
+  private config: DeviceMonitorConfig;
 
   constructor(deps: DeviceMonitorDeps = {}) {
     this.config = deps.config ?? DEFAULT_DEVICE_MONITOR_CONFIG;
@@ -119,6 +121,7 @@ export class DeviceMonitor {
     if (gap > this.sampleIntervalMs * 3) {
       this.state = {
         ...this.state,
+        isOverloaded: false,
         overloadStartedAt: null,
         recoveryStartedAt: null,
       };
@@ -186,6 +189,41 @@ export class DeviceMonitor {
 
   getLatestMetrics(): DevicePerformanceMetrics | null {
     return this.state.lastMetrics;
+  }
+
+  /**
+   * 热更新判定配置（设置页改阈值/持续秒数后调用）。
+   *
+   * 阈值变化会改变「当前是否处于高负载」的判据，故同时作废在途计时窗
+   * （`overloadStartedAt` / `recoveryStartedAt`）—— 否则旧阈值下累计的时长
+   * 会被新阈值继承：把阈值从 90% 调到 50% 时，一个在 60% 跑了 14 秒的样本
+   * 会立刻凑满 15 秒触发（用户刚放宽阈值就收到告警）。
+   *
+   * **配置未变时必须直接返回**：本方法挂在设置广播上，任何无关设置写入
+   * （改开关、建工作区、另一台设备改任意项）都会触发；无条件清窗会把已经
+   * 累计的 15s 清零，把真实告警推迟一整个周期（最长 600s）→ 静默漏报。
+   */
+  setConfig(config: DeviceMonitorConfig): void {
+    const c = this.config;
+    if (
+      c.overloadThresholdPercent === config.overloadThresholdPercent &&
+      c.overloadMinDurationSec === config.overloadMinDurationSec &&
+      c.recoveryThresholdPercent === config.recoveryThresholdPercent &&
+      c.recoveryMinDurationSec === config.recoveryMinDurationSec
+    ) {
+      return;
+    }
+    this.config = config;
+    this.state = {
+      ...this.state,
+      // 一并清 `isOverloaded`：只清时间戳会让下一拍走「已告警」分支，
+      // 而 durationSec 因 startedAt 为 null 恒为 0 → 双端告警卡显示
+      // 「持续 0 秒」（最长挂到恢复窗口结束）。清成未告警态后按新阈值重算，
+      // 仍在阈值上则重新累计时长（与「改了阈值就重新计时」的用户心智一致）。
+      isOverloaded: false,
+      overloadStartedAt: null,
+      recoveryStartedAt: null,
+    };
   }
 
   onMetrics(listener: (metrics: DevicePerformanceMetrics) => void): () => void {

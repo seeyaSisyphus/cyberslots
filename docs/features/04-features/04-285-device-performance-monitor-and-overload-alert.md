@@ -7,12 +7,13 @@
 
 用户提出：能否检测本机 CPU 与内存占用？当任一项超 90% 持续 15 秒，能否在桌面端与手机端展示设备性能数据？界面怎么设计？
 
-落地口径（经用户逐轮确认）：
+落地口径（经用户逐轮确认与视觉重构）：
 
-1. 桌面端：标题栏右上角显示 CPU / 内存图标与百分比，**hover 显示说明**；
-2. 手机端：挂在**网络延迟左侧**，点击弹出说明；
-3. 首页也放在右下（与延迟同处），**不在输入框上方挂 Rail**。
-
+1. **桌面端指示器**：标题栏右上角铃铛左侧显示紧凑纯文字按钮 `⚡ CPU%/内存%`（与手机端指示器同构），**无任何背景色块**（仅 hover/展开时有低调 `bg-bg-hover`），仅 `⚡` 闪电点睛琥珀，数字回归清爽柔和的中性墨色（`text-ink-soft`）；**hover 不弹提示**，**点击弹出详情面板**；
+2. **双端面板去黄化点睛排版**：大标题与指标标签（「CPU 使用率 / 物理内存」）恒定保持纯净中性墨色（`text-ink` / `text-ink-soft`），严禁染黄；核心数值与图标仅超载项点睛琥珀，未超载项保持低调中性灰；进度条仅超载项渲染琥珀色条（`var(--warn)`），**未超载项坚决废除金色 `var(--accent)`（在暗色模式下也是黄色导致全卡全黄的元凶），改为低调柔和的中性墨灰底条（`color-mix(in srgb, var(--ink) 25%, transparent)`）**；
+3. **移除核数冗余噪音**：移除 CPU 旁的 `({n} 核)` 规格标注，排版更紧凑纯净；
+4. **状态机断层重置与起算点自愈**：根治 CPU 100% 满载或休眠唤醒导致时长塌缩为 0s 或卡死在 15s 的缺陷，真实时长原样透传；
+5. **手机端指示器与抽屉**：挂在网络延迟左侧，指示器与抽屉同构接入去黄化精准点睛排版。
 ## 设计
 
 ### 采样与判定（主进程单例）
@@ -31,10 +32,10 @@
 
 三项工程守卫：
 
-- **观测断层守卫**：休眠/待机期间墙钟照走而 `setInterval` 停摆，唤醒后首拍墙钟差可达数小时 —— 间隔超 3 倍采样周期即视为断层，作废本拍的超载/恢复计时窗，**杜绝「持续 7200 秒」这类荒谬时长**（实测泄漏过 `overloadDurationSec: 7202`）；
+- **观测断层守卫与完整重开**：休眠/待机期间墙钟照走而 `setInterval` 停摆，唤醒后首拍墙钟差可达数小时 —— 间隔超 3 倍采样周期即视为断层，作废本拍的超载/恢复计时窗并**同步重置 `isOverloaded: false`**（旧实现漏清告警位，导致时间戳清空而告警位仍为 true，时长塌缩为 0s），确保断层后窗口完整重开并重新累计；
+- **起算点自愈保护**：`stepDeviceMonitorState` 状态机在处于告警态（`isOverloaded: true`）但 `overloadStartedAt === null` 时，自动以 `nowMs - minDurationSec * 1000` 补齐起算点，保证告警态下时长恒 $\ge \text{minDurationSec}$，绝不塌缩为 0；
 - **墙钟回拨**：时长计算全程 `Math.max(0, …)` 钳位，回拨不误触发、不误解除、时长不为负；
 - **采样失败留痕**：默认采样器 catch 内 warn（成功→失败翻转时记一次，防刷屏），不再静默失效。
-
 ### 分发链路
 
 ```
@@ -54,33 +55,34 @@ DeviceMonitor.onMetrics
 **桌面端**（`DeviceOverloadBadge`，挂 `App.tsx` 标题栏铃铛左侧）：
 
 - 平时**完全隐蔽**（返回 `null`），零视觉干扰；
-- 触发时滑出琥珀微胶囊 `⚡ CPU 90% · 内存 96%`（`pop-in` 动效 + `text-warn` / `bg-warn/15` 无界底衬 + `tabular-nums`）；
-- hover 用项目 `Tip`（`side="bottom"`）展示详情卡：已持续秒数、CPU 占用与核数、内存已用/总计、以及降载提示；
-- 快照回填按 `timestamp` 比新旧，防「较新推送被较旧快照盖回」。
+- 触发时呈现与手机端同构的纯文字胶囊按钮 `⚡ 100%/77%`（`h-7 px-2 font-mono text-[11px] tabular-nums`，透明底无背景色块，仅 `⚡` 闪电点睛琥珀，数字为柔和中性墨色 `text-ink-soft`，仅 hover/展开时有低调 `bg-bg-hover`）；
+- **点击弹出**轻量详情面板（`createPortal` + `pop-in/out` + `useMenuAnimation` + `useEscClose` + 1:1 正圆关闭钮）；
+- **hover 无任何 tooltip**（交互心智聚焦于点击展开，移除多余提示噪音）；
+- **面板内克制点睛排版（去黄化）**：大标题「电脑高负载运转中」回归纯净主墨色（`text-ink font-semibold`），持续时间为低调淡灰（`text-ink-faint`），仅 `⚡` 点睛琥珀；指标标签「CPU 使用率 / 物理内存」恒定保持中性，严禁染黄；核心数值仅超载项亮琥珀，未超载项保持中性灰；进度条仅超载项为琥珀色（`var(--warn)`），未超载项使用低调柔和的中性墨灰底条（`color-mix(in srgb, var(--ink) 25%, transparent)`），严禁使用金色 `var(--accent)`。
 
 **手机端**（`DeviceOverloadIndicator` + `DeviceOverloadSheet`）：
 
 - 挂在 `ConnIndicator` **左侧**（会话页输入框下方居中区、首页底栏右下角两处），用 `gap-1.5` 排布；
-- 平时隐蔽；触发时显示微型胶囊 `⚡ 90%/96%`（`text-[9.5px]` / `leading-none`，与并排 `ConnIndicator` 同构）；
-- 点击呼出贴底抽屉（`Sheet dock` + `portal` + `useBackIntercept` + 正圆关闭钮）：CPU / 内存双轨进度条（警示色阈值取自共享配置 `DEFAULT_DEVICE_MONITOR_CONFIG.overloadThresholdPercent`，不写死 90）、核数、已用/总计与降载说明；
+- 平时隐蔽；触发时指示器微调为仅 `⚡` 琥珀，数字回归中性墨色 `text-ink-soft`（`text-[9.5px]` / `leading-none`，与并排 `ConnIndicator` 同构）；
+- 点击呼出贴底抽屉（`Sheet dock` + `portal` + `useBackIntercept` + 正圆关闭钮）：同步接入去黄化精准点睛排版（大标题与标签中性主墨色，未超标进度条为低调墨灰底条）；
 - 触觉反馈 `haptics.impact('light')`；**超载解除时复位抽屉开关**（`useEffect`），否则组件因 early return 未卸载会保留 `sheetOpen`，下一轮告警在用户零操作下自行弹窗。
 
 **桌面萌宠**（`PetWindow`）：主窗失焦/最小化时，超载触发 `setTempMood('error', 5000)` + 头顶气泡提示（`电脑高负载运转中 ⚡ / CPU xx% · 内存 xx%`），恢复时 `syncStatus()` 回落基准心境。
 
 ### i18n
 
-键：`deviceOverloadTitle`（含 `{s}` 占位符）/ `deviceOverloadCpu` / `deviceOverloadMemory` / `deviceOverloadCores`（`{n}`）/ `deviceOverloadUsedMem`（`{v}`）/ `deviceOverloadTotalMem`（`{v}`）/ `deviceOverloadTip`。桌面 `misc.ts` 与手机端 `types/zh/en` 四处齐备，占位符经 `test/i18nParity.test.ts` 双向校验；**无硬编码中文**（`已用 / 总计 / (N核)` 曾泄漏到英文界面，已收口）。
+键：`deviceOverloadTitle`（含 `{d}` 占位符，值为 `fmtDurationShort` 的紧凑时长，如 `45s` / `7m 41s` —— **严禁自己拼秒数**）/ `deviceOverloadCpu` / `deviceOverloadMemory` / `deviceOverloadCores`（`{n}`）/ `deviceOverloadUsedMem`（`{v}`）/ `deviceOverloadTotalMem`（`{v}`）/ `deviceOverloadTip`。桌面 `misc.ts` 与手机端 `types/zh/en` 四处齐备，占位符经 `test/i18nParity.test.ts` 双向校验；**无硬编码中文**（`已用 / 总计 / (N核)` 曾泄漏到英文界面，已收口）。**时长格式共用项目既有 `@shared/format` 的 `fmtDurationShort`**（契约 241 口径：`< 60s` 显秒、`≥ 60s` 转 `Nm Ns`），双端均不得在手写文案里追加「秒」单位。
 
 ## 测试与验证
 
 | 套件 | 覆盖 |
 |---|---|
-| `src/shared/deviceMetrics.test.ts`（11） | CPU/内存计算、触发/不触发/恢复/回差、**阈值等值边界**（恰好 90% 触发、恰好 85% 不解除）、**墙钟回拨**不误触发不误解除 |
-| `src/main/system/deviceMonitor.test.ts`（4） | 2s 节拍下的完整告警周期、**`start()` 定时器接线与幂等 / `dispose()` 彻底停摆**、**观测断层作废计时窗**（断言的正是「不得报出休眠时长」） |
+| `src/shared/deviceMetrics.test.ts`（18） | CPU/内存计算、触发/不触发/恢复/回差、**阈值等值边界**（恰好 90% 触发、恰好 85% 不解除）、**墙钟回拨**不误触发不误解除、**告警态时间戳异常丢失自愈补齐** |
+| `src/main/system/deviceMonitor.test.ts`（7） | 2s 节拍下的完整告警周期、`start()` 幂等 / `dispose()` 彻底停摆、**观测断层作废计时窗**、**已告警后发生观测断层完整重开并重新累计（时长持续攀升不卡死）**、`setConfig` 热更新重置与 no-op 守卫 |
 | `src/main/remote/deviceMetricsPush.test.ts`（5） | 推送门四态 + 完整周期帧序列 `[true, true, false]`（上升沿推 / 超载中推 / 下降沿收口 / 正常静默） |
 | `mobile/src/store/remoteStore.deviceMetrics.test.ts`（3） | 非 ready 态清空投影、ready 保留、`unpair` 清空 |
-| `mobile/src/components/DeviceOverloadIndicator.test.tsx`（6） | 显隐、百分比、**抽屉断言收窄到抽屉节点**（防恒真）、**解除后不自动重开**、**英文环境无中文泄漏**、断连后消失 |
-| `src/renderer/src/components/DeviceOverloadBadge.test.tsx`（3） | 显隐、数值、实时推送动态切换、**卸载即退订守卫** |
+| `mobile/src/components/DeviceOverloadIndicator.test.tsx`（9） | 显隐、百分比、**抽屉断言收窄到抽屉节点**、**解除后不自动重开**、**英文环境无中文泄漏**、断连后消失、**抽屉内按真实水位独立精准着色（仅超标项 warn、正常项中性）**、**时长超 1 分钟分秒格式化**、**0s 时长原样透传不篡改** |
+| `src/renderer/src/components/DeviceOverloadBadge.test.tsx`（4） | 显隐、数值、**⚡+数据胶囊与手机端同构**、**hover 无 tooltip（事件与延迟窗真实拦截）**、点击展开面板与精准着色、**0s 时长原样透传不兜底**、实时推送动态切换、**卸载即退订守卫** |
 
 **可失败性自检（契约 203）**：逐条破坏实现确认变红 —— 断层守卫（泄漏 `7202s`）、断连清空（2 例红）、推送下降沿（帧序列不符）、抽屉自动重开、退订清理；全部还原后复验绿。
 
