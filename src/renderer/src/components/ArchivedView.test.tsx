@@ -544,4 +544,13 @@ describe('ArchivedView', () => {
     });
     expect(deleteSessionSpy).toHaveBeenCalledTimes(1);
   });
+
+  it('dsh 引擎归档会话在列表定宽徽标中展示短名 DSH', async () => {
+    useChatStore.setState({
+      sessions: [baseSession({ id: 's-dsh', engine: 'dsh', title: 'DSH 会话' })],
+    });
+    await mount(<ArchivedView />);
+    const badge = document.body.querySelector<HTMLElement>('[data-session-id="s-dsh"] .w-\\[74px\\]');
+    expect(badge?.textContent?.trim()).toBe('DSH');
+  });
 });

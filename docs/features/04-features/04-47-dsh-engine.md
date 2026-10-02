@@ -72,6 +72,9 @@
     - **真机判据**：`.dev/probe-dsh-projections-rpc.mjs` 确认 `session/projections` 端点可用且 `values.contextPressure` 在（空会话为 `{}`）。
   - **门禁补位**：`dsh.compact` 由 `U` 翻 `N` 时，`conformance`（compact 面要求「声明 native 的引擎必须都有探针」+ unsupported 负锚点）与 `engineCapabilities`（声明↔实况一致）**六条门禁同时转红**，逐条补齐后全绿 —— 这正是它们该有的表现。注：现有门禁只能抓「声明与实现矛盾」，**抓不到「理由文案失实」**（本例的实现确实不存在，故此前一致），故新增 `AGENTS.md` 契约 263 子条要求 unsupported 理由必须核实。
 - **0.1.7 新增会话事件待登记静默（仅记录，未处理）**：真实回放显示 `session-log-deepseek/delivery-accepted` 与 `workspace/changes` 不在 `KNOWN_IGNORED_SESSION_EVENTS` 白名单内，会持续落 `compatAudit` 的 `unknown` 桶（本次实测前者单会话 133 帧），噪音会掩盖真正的协议漂移，建议后续按既有静默表口径登记。
+- **引擎展示名双轨制（空间敏感位采用短名 DSH，2026-10-02，契约 325）**：`DeepSeek Harness` 达 16 字符（是全站其他引擎的 1.5~3 倍），在紧凑 UI 区域引发严重排版拥挤与截断（如移动端新建对话网格撑宽折行、赛马发令角色卡压迫模型名被裁为 `DeepSeek...`、桌面归档列表 74px 徽标截断）。
+  - **实现方案**：在 `@shared/types.ts` 定义 `ENGINE_SHORT_LABELS`（`dsh: 'DSH'`，其余引擎 $\le 11$ 字符保持原名），导出 `engineLabel(id, { short: true })` 纯函数。
+  - **分流口径**：空间敏感位（移动端 `HomePage.tsx` 的 `EnginePicker` 网格、移动端 `RaceFireSheet.tsx` 与 `RaceTuneSheet.tsx` 角色行按钮、桌面端 `ArchivedView.tsx` 归档徽标）消费短名 `DSH`（3字符）；宽幅场景（设置页、全屏抽屉 `SelectSheet` 选项列表、系统公告与桌面落地页）恒定保持全称 `DeepSeek Harness`，消除认知歧义。
 
 ## ⏳ dsh 升级时必查清单（挂账项）
 

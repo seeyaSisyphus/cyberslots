@@ -124,7 +124,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     // 确认卡片中有执行者
     const text = host.textContent || '';
     expect(text).toContain('执行者');
-    expect(text).toContain('DeepSeek Harness');
+    expect(text).toContain('DSH');
     expect(text).toContain('DeepSeek R1');
     // 主行依然保留思考深度 max，且不被模式冲掉
     expect(text).toContain('max');
@@ -216,7 +216,7 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
     // 找到执行者的引擎选择按钮（执行者卡片内第一个按钮）
     const builderCard = getBuilderCard();
     const engineBtn = Array.from(builderCard.querySelectorAll('button'))[0];
-    expect(engineBtn?.textContent?.trim()).toBe('DeepSeek Harness');
+    expect(engineBtn?.textContent?.trim()).toBe('DSH');
     click(engineBtn!);
 
     await act(async () => {
@@ -300,8 +300,8 @@ describe('RaceFireSheet DSH 思考深度与模式附属行', () => {
       await promise;
     });
 
-    // 选手 A 引擎已切换为 DeepSeek Harness
-    expect(racerACard!.textContent).toContain('DeepSeek Harness');
+    // 选手 A 引擎已切换为 DSH（主行空间敏感位展示短名）
+    expect(racerACard!.textContent).toContain('DSH');
     // 选手 A 属于只读角色：绝不渲染模式附翼（不含模式标签与 Segmented）
     expect(racerACard!.textContent).not.toContain('模式');
     // 选手 A 正常具备 3 个主行按钮（引擎、模型、思考深度，无模式附翼胶囊）

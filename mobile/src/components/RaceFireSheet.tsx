@@ -21,6 +21,7 @@ import {
 } from '@shared/raceSeed';
 import { useLocale, useT, type MobileMsgKey } from '../i18n';
 import { claudeModelLabel } from '@shared/claudeModelLabels';
+import { engineLabel as getEngineLabel, type EngineId } from '@shared/types';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { client, useRemoteStore, type LocalImage } from '../store/remoteStore';
 import { addImageFiles, triggerImagePicker } from '../services/images';
@@ -542,6 +543,7 @@ export default function RaceFireSheet({
   };
 
   const engineLabel = (engine: string): string => (Array.isArray(engines) ? engines : []).find((e) => e.id === engine)?.label ?? engine;
+  const engineShortLabel = (engine: string): string => getEngineLabel(engine as EngineId, { short: true });
   const modelLabel = (cfg: RemoteRaceRoleConfig): string => {
     if (!cfg.modelId) return '' ;
     // claude 优先走别名映射（与桌面 modelOptions 同口径）；其余引擎回落目录 label。
@@ -939,7 +941,7 @@ export default function RaceFireSheet({
                         className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1 text-left text-[11px]"
                         style={{ color: 'var(--ink-soft)' }}
                       >
-                        {engineLabel(cfg.engine)}
+                        {engineShortLabel(cfg.engine)}
                       </button>
                       <button
                         type="button"
@@ -978,7 +980,6 @@ export default function RaceFireSheet({
                         </div>
                         <Segmented
                           size="sm"
-                          variant="accent"
                           value={cfg.agentPreset ?? 'standard'}
                           options={[
                             { id: 'standard', label: t('agentPresetStandard') },

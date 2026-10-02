@@ -18,6 +18,7 @@ import { arrangeSessions, filterCollapsedBranches, mergeSessionUniverse, BranchR
 import { baseName, timeAgo } from '@shared/format';
 import { raceTerminalNeedsAttention } from '@shared/race';
 import { raceNoticeSignature, resolveVisibleRaceNotice } from '@shared/raceNotice';
+import { engineLabel, type EngineId } from '@shared/types';
 import { SwipeRail } from '../components/SwipeRail';
 import { mobileRaceHintForSession, raceHostSignals } from '../components/RaceStatusPill';
 import { groupSessionsByProject, type ProjectGroup, type WorkspaceRef } from './projectGroups';
@@ -2426,7 +2427,7 @@ function EnginePicker({
     () =>
       availableEngines.map((e) => ({
         id: e.id,
-        label: e.label,
+        label: engineLabel(e.id as EngineId, { short: true }),
         icon: <EngineIcon engine={e.id} size={14} />,
       })),
     [availableEngines],
@@ -2513,7 +2514,6 @@ function EnginePicker({
           {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
             <Segmented
               size="sm"
-              variant="accent"
               value={agentPreset ?? ''}
               options={presetsToRender.map((p) => ({ id: p.id, label: p.label ?? p.id }))}
               onChange={onSelectPreset}

@@ -115,6 +115,23 @@ export const ENGINE_LABELS: Record<EngineId, string> = {
   dsh: 'DeepSeek Harness',
 };
 
+/** 引擎短名（空间敏感位：移动端网格、赛马发令角色行、紧凑徽标等）。
+ *  仅 dsh 精简为 DSH，其余引擎本身较短（≤11字符）保持不变。 */
+export const ENGINE_SHORT_LABELS: Record<EngineId, string> = {
+  codex: 'Codex',
+  kimi: 'Kimi Code',
+  opencode: 'opencode',
+  omp: 'Oh My Pi',
+  antigravity: 'Antigravity',
+  claude: 'Claude Code',
+  dsh: 'DSH',
+};
+
+/** 获取引擎展示名：opts.short 为 true 时取短名（DSH），默认取全称（DeepSeek Harness）。 */
+export function engineLabel(id: EngineId, opts?: { short?: boolean }): string {
+  return opts?.short ? ENGINE_SHORT_LABELS[id] ?? id : ENGINE_LABELS[id] ?? id;
+}
+
 /** browser/computer 工具（每会话 MCP 注入）的引擎支持矩阵 —— 与主进程
  *  SessionManager.buildAdapter 的 logDegraded 分支保持同步：kimi 走唯一的 KAP
  *  通道，无注入面；opencode/antigravity/dsh 亦无注入面。

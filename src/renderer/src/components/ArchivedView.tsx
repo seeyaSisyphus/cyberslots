@@ -38,7 +38,7 @@ import { timeAgo } from '@shared/format';
 import { useChatStore } from '../store/chatStore';
 import { useT } from '../i18n';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
-import { ENGINE_LABELS } from './EngineIcon';
+import { ENGINE_SHORT_LABELS } from './EngineIcon';
 import { BrandSpinner } from './brand';
 import { CollapsibleGroup } from './CollapsibleGroup';
 import { ConfirmTrashButton } from './ConfirmTrashButton';
@@ -1520,7 +1520,7 @@ function ArchivedRow({
               文字用 ink-soft 不用 ink-faint：10px 小字在 bg-panel 底上 faint 对比
               仅 ~3.5:1，整行行首一片灰（实测用户反馈「文字特别淡」）。 */}
           <span className="w-[74px] shrink-0 truncate rounded-lg border border-line/40 bg-bg-panel/90 px-1.5 py-0.5 text-center font-mono text-[10px] text-ink-soft">
-            {ENGINE_LABELS[meta.engine]}
+            {ENGINE_SHORT_LABELS[meta.engine] ?? meta.engine}
           </span>
           <span className="min-w-0 flex-1 truncate text-ui text-ink">
             {searching && result ? <HighlightText text={meta.title} query={searchQuery} /> : meta.title}

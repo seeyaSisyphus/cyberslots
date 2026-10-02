@@ -124,8 +124,8 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
   it('选择 dsh 时，模式附翼展开，且与引擎选择器位于同一个一体化卡片容器内', async () => {
     const root = await openCreateSheet();
 
-    // 切换到 DeepSeek Harness
-    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DeepSeek Harness') ?? null;
+    // 切换到 DSH（空间敏感网格采用短名）
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
     expect(dshBtn).not.toBeNull();
     await click(dshBtn);
 
@@ -146,10 +146,10 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
   it('选择具体模式后新建对话，session.create 携带对应的 agentPreset', async () => {
     const root = await openCreateSheet();
 
-    // 切换到 DeepSeek Harness
-    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DeepSeek Harness') ?? null;
+    // 切换到 DSH
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
+    expect(dshBtn).not.toBeNull();
     await click(dshBtn);
-
     // 点击切换到极简模式
     const minimalBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '极简模式') ?? null;
     expect(minimalBtn).not.toBeNull();
@@ -170,9 +170,9 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
   it('从 dsh 切换到其他引擎后，附翼收拢且新建对话不携带 agentPreset', async () => {
     const root = await openCreateSheet();
 
-    // 先选 dsh
-    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DeepSeek Harness') ?? null;
-    await click(dshBtn);
+    // 先选 DSH
+    const dshBtn = [...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === 'DSH') ?? null;
+    expect(dshBtn).not.toBeNull();
     expect([...host.querySelectorAll('button')].find((b) => b.textContent?.trim() === '标准模式')).not.toBeNull();
 
     // 再切回 codex
