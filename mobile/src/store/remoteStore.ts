@@ -675,15 +675,32 @@ export const useRemoteStore = create<RemoteStore>()(
           // 刷新），旧 sessions 整表覆盖直接丢弃——其余投影无互踩问题照常落地（旧一档
           // 的 approvals/notifications 无人再补，丢了反而缺更新）。墓碑过滤与
           // refreshSessions 同口径：归档前发出的旧快照不把刚划走的卡片写回首页。
+          // 运行时守卫（与 cron.updated 推送路径同口径）：`call<T[]>` 的泛型只是
+          // TS 断言，回包形状异常（服务端故障 / 测试替身对未覆盖方法默认返回 `{}`）
+          // 时直接 set 会把数组字段写成对象、把 settings 冲成 `{}`，下游
+          // `crons.find` / `settings.stt.enabled` 当场崩或静默失效。
+          // 语义：形状不可信 → **保持现值**（不制造新状态，也不吞掉真实 RPC 错误——
+          // 那些走 reject → catch 原路径）。
+          const safeCrons = Array.isArray(crons) ? crons : get().crons;
+          const safeApprovals = Array.isArray(approvals) ? approvals : get().approvals;
+          const safeNotifications = Array.isArray(notifications) ? notifications : get().notifications;
+          const safeArchived = Array.isArray(archivedSessions) ? archivedSessions : get().archivedSessions;
+          // settings 以 engineOrder 为形状锚（与 settings.updated 推送路径 :1345 同口径）。
+          const safeSettings =
+            settings && Array.isArray(settings.engineOrder) ? settings : get().settings;
           if (epoch !== sessionListEpoch) {
-            set({ archivedSessions, archivedLoaded: true, approvals, notifications, crons, settings });
-          } else {
+            set({ archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings });
+          } else if (Array.isArray(sessions)) {
+            // 注：此处**不**给 sessions 兜底成 get().sessions —— 形状异常时应整体跳过本次
+            // 对账（保留 dispatching/stream 等本地进行态），而非拿旧列表重跑 stripStaleActivity。
+            // stripStaleActivity 会清「status=idle 且有 dispatching」的条目，而投递在途
+            // （消息在途、回合未开始）时 status 恰为 idle —— 误清会让折叠组星轨不亮。
             const visible = sessions.filter((s) => !isSessionBuried(s.id));
-            set({ sessions: visible, archivedSessions, archivedLoaded: true, approvals, notifications, crons, settings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
+            set({ sessions: visible, archivedSessions: safeArchived, archivedLoaded: true, approvals: safeApprovals, notifications: safeNotifications, crons: safeCrons, settings: safeSettings, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
           }
             void reconcilePushNotifications([
-              ...notifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
-              ...approvals.map((a) => approvalPushTag(a.requestId)),
+              ...safeNotifications.filter((n) => !n.read).flatMap((n) => pushTagsForNotification(n)),
+              ...safeApprovals.map((a) => approvalPushTag(a.requestId)),
             ]);
           ok = true;
         } catch (err) {
@@ -758,7 +775,8 @@ export const useRemoteStore = create<RemoteStore>()(
         try {
           const sessions = await client.call<SessionSummary[]>('session.list');
           // 旧回包作废（已有更新请求发出）；墓碑滤掉旧快照里刚划走的会话。
-          if (epoch === sessionListEpoch) {
+          // 形状守卫：非数组回包保持现值，勿把 `{}` 写进 sessions（下游 filter 会崩）。
+          if (epoch === sessionListEpoch && Array.isArray(sessions)) {
             const visible = sessions.filter((s) => !isSessionBuried(s.id));
             set({ sessions: visible, sessionsLoaded: true, ...stripStaleActivity(visible, get().dispatching, get().streamBySession) });
           }
@@ -1245,7 +1263,10 @@ export const useRemoteStore = create<RemoteStore>()(
       saveCron: async (task) => {
         try {
           const crons = await client.call<RemoteCronTask[]>('cron.save', { task }, 60_000);
-          set({ crons });
+          // 运行时守卫：`call<T[]>` 的泛型只是 TS 断言，服务端/替身返回非数组时
+          // 直接 set 会让 crons 变成对象，下游 CronRail 的 `crons.find` 当场崩。
+          // 与 cron.updated 推送路径（Array.isArray 守卫）同口径。
+          set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
           get().showToast(err instanceof RpcError ? err.message : '定时任务保存失败');
           throw err;
@@ -1255,7 +1276,7 @@ export const useRemoteStore = create<RemoteStore>()(
       deleteCron: async (id) => {
         try {
           const crons = await client.call<RemoteCronTask[]>('cron.delete', { id }, 60_000);
-          set({ crons });
+          set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch (err) {
           get().showToast(err instanceof RpcError ? err.message : '定时任务删除失败');
           throw err;
@@ -1287,7 +1308,7 @@ export const useRemoteStore = create<RemoteStore>()(
         // （桌面 cron.updated 推送仍会二次自愈，失败不阻断表态）。
         try {
           const crons = await client.call<RemoteCronTask[]>('cron.list');
-          set({ crons });
+          set({ crons: Array.isArray(crons) ? crons : get().crons });
         } catch {
           /* 忽略：推送自愈 */
         }
@@ -1297,7 +1318,9 @@ export const useRemoteStore = create<RemoteStore>()(
       updateSettings: async (patch) => {
         try {
           const next = await client.call<PublicSettings>('settings.update', patch);
-          set({ settings: next });
+          // 形状守卫（与 settings.updated 推送路径 :1345 同口径）：回包非 settings
+          // 形状时保持现值，勿把 `{}` 写进 settings（下游 settings.stt.* 会静默失效）。
+          if (next && Array.isArray(next.engineOrder)) set({ settings: next });
         } catch {
           get().showToast(t('settingsSaveFailed'));
           void get().refreshAll(); // 与桌面重新对齐

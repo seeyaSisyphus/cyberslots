@@ -3612,6 +3612,9 @@ export class RpcHandler {
       meta.engine,
       pushed,
       managedRoot,
+      // 额外工作区根（多根会话）：与引擎 spawn 侧同源解析，否则额外根里被引擎
+      // 加载的技能查不到来源，会被误标成「引擎」徽标。
+      this.deps.sessions.extraRootsOf(meta.id),
     );
     return items.map((it) => ({
       name: it.name,

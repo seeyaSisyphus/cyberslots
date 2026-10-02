@@ -119,11 +119,49 @@ function cacheClaudeBuiltins(all: SlashItem[], pushed: SlashCommandInfo[]): void
   saveClaudeBuiltinCache(builtins);
 }
 
+/**
+ * 宽松同路径判定（去尾分隔符 + win32 大小写拉平）—— 用于剔除「额外根里
+ * 其实就是 cwd 的那一项」（`SessionManager` 已按 isSameWorkspacePath 过滤过，
+ * 这里是第二道防线，避免重复扫描与去重语义漂移）。
+ */
+function samePathLoose(a: string, b: string): boolean {
+  const norm = (p: string): string => {
+    const s = p.replace(/[\\/]+$/, '').replace(/\\/g, '/');
+    return process.platform === 'win32' ? s.toLowerCase() : s;
+  };
+  return norm(a) === norm(b);
+}
+
 interface Root {
   dir: string;
   engine: SlashItem['engine'];
   scope: SlashItem['scope'];
 }
+
+/**
+ * 「额外工作区根会真的扩技能发现」的引擎登记表 —— 引擎 → 额外根内的
+ * 技能/命令子目录（相对根）。**只有实测/源码确证的引擎才可登记**，否则
+ * 菜单出现的是幽灵入口（点了引擎不认，报 Unknown command）。
+ *
+ * 实测结论（CLI 2.1.274 / codex 0.154.0，2026-09-29）：
+ * - claude：`--add-dir <root>` **确实**加载 `<root>/.claude/{skills,commands}`
+ *   （三组对照实测：cwd 中立 + `--add-dir` 指向某仓库根 → 该根技能进
+ *   init.slash_commands）。且**严格单级、不上溯祖先**（`--add-dir <root>/sub`
+ *   只加载 sub 的，不加载 root 的）——故额外根**不得**套 projectDirs 上溯。
+ * - omp：`--add-dir` 只放行文件访问。斜线清单来自 `Ym({cwd, extensionRoots})`，
+ *   而 extensionRoots 源自 additionalExtensionPaths（与 additionalDirectories
+ *   是两套）→ **不扩技能发现**。
+ * - codex：`runtimeWorkspaceRoots` / `-c writable_roots` 均为沙箱语义，实测
+ *   skills/list 不变；能扩的是 `skills/extraRoots/set`，但它吃的是「技能目录」
+ *   而非「工作区根」，且适配器从未调用 → **不扩**。
+ * - kimi / dsh / antigravity：无多根通道。
+ *
+ * 注：子目录按引擎各自声明（而非共用一个 `.claude/...` 常量）—— 将来登记
+ * 别的引擎时不会误扫 claude 的路径。
+ */
+const MULTI_ROOT_SKILL_SUBDIRS: Partial<Record<EngineId, { skills: string; commands: string }>> = {
+  claude: { skills: '.claude/skills', commands: '.claude/commands' },
+};
 
 /**
  * 项目级扫描目录链：git 根 → cwd 每一级，**按离 cwd 由近到远返回**（scanAll
@@ -143,7 +181,11 @@ function projectDirs(cwd: string): string[] {
   return chain.reverse().slice(0, MAX_PROJECT_LEVELS);
 }
 
-function scanRoots(cwd: string): { skills: Root[]; commands: Root[] } {
+function scanRoots(
+  cwd: string,
+  extraRoots: string[] = [],
+  engine?: EngineId,
+): { skills: Root[]; commands: Root[] } {
   const codexHome = codexHomeDir();
   const kimiHome = kimiHomeDir();
   const ocHome = join(homedir(), '.config', 'opencode');
@@ -196,6 +238,20 @@ function scanRoots(cwd: string): { skills: Root[]; commands: Root[] } {
       );
     }
   }
+  // 额外工作区根（多根会话的其余根）：仅对「实测会从额外根加载技能」的引擎
+  // 扫描（登记表见 MULTI_ROOT_SKILL_SUBDIRS）。**严格单级、不上溯祖先** ——
+  // claude `--add-dir` 实测只加载该目录自身的 .claude/*，祖先层不加载（上溯
+  // 会把引擎没加载的条目摆进菜单 = 幽灵入口）。**不扫 .agents/skills** ——
+  // claude 不认该根（实测 dsh 型目录 14 个技能对 claude 完全不可见），扫了
+  // 就是一批点击即报错的幽灵。
+  const subdirs = engine ? MULTI_ROOT_SKILL_SUBDIRS[engine] : undefined;
+  if (engine && subdirs && extraRoots.length) {
+    for (const root of extraRoots) {
+      if (!root || samePathLoose(root, cwd)) continue;
+      skills.push({ dir: join(root, subdirs.skills), engine, scope: 'project' });
+      commands.push({ dir: join(root, subdirs.commands), engine, scope: 'project' });
+    }
+  }
   return { skills, commands };
 }
 
@@ -227,8 +283,9 @@ export async function listSlashItems(
   engine: EngineId,
   pushed?: SlashCommandInfo[],
   managedRoot?: string,
+  extraRoots: string[] = [],
 ): Promise<SlashItem[]> {
-  const all = await scanAll(cwd);
+  const all = await scanAll(cwd, extraRoots, engine);
   // kimi 的项目级 generic 收窄需要 git 根基准（visible 第三参）。
   const dirs = cwd ? projectDirs(cwd) : [];
   const gitRoot = dirs[dirs.length - 1];
@@ -302,8 +359,8 @@ function statIsDir(p: string): boolean {
 }
 
 /** 扫描全部根（不受可见性过滤），项目级排前—供去重与来源回贴共用。 */
-async function scanAll(cwd: string): Promise<SlashItem[]> {
-  const roots = scanRoots(cwd);
+async function scanAll(cwd: string, extraRoots: string[] = [], engine?: EngineId): Promise<SlashItem[]> {
+  const roots = scanRoots(cwd, extraRoots, engine);
   const groups = await Promise.all([
     ...roots.skills.map((r) => scanSkills(r)),
     ...roots.commands.map((r) => scanCommands(r)),
@@ -382,6 +439,20 @@ export type SlashRoute =
  *  实测 stream-json 下命令模板展开 / 技能激活均生效）；kimi ACP（内置命令
  *  + skill:name 引擎侧解析）与 KAP（适配器拦截走 :activate）；omp ACP 同。 */
 const NATIVE_SLASH_ENGINES = new Set<EngineId>(['claude', 'kimi', 'omp']);
+
+/**
+ * 不变量：`MULTI_ROOT_SKILL_SUBDIRS` 登记的引擎必须是 `NATIVE_SLASH_ENGINES` 的
+ * **子集**。因为 `routeSlashPrompt`（发送侧路由）不接额外根、只按 cwd 展开，
+ * 它靠「本引擎原生透传」提前 return null 来规避。若将来把某个**非原生**引擎
+ * （codex/opencode/dsh/antigravity —— 客户端展开模板者）登记进来，菜单会扫出
+ * 额外根条目、点击后 `routeSlashPrompt` 却按 cwd 找不到 → 菜单能选、发送即
+ * 失败的分裂。届时必须同步给 `routeSlashPrompt` 传额外根。
+ *
+ * 导出供 probe-slash 断言（不在此抛错：模块加载期抛异常会连累整个主进程）。
+ */
+export function multiRootWhitelistViolations(): EngineId[] {
+  return (Object.keys(MULTI_ROOT_SKILL_SUBDIRS) as EngineId[]).filter((e) => !NATIVE_SLASH_ENGINES.has(e));
+}
 
 /**
  * 发送侧斜杠路由 — 引擎侧不解析斜杠文本时由客户端补齐执行语义：
