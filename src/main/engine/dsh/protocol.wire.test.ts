@@ -584,3 +584,83 @@ describe('dsh protocol · 子代理子会话明细', () => {
     expect(parseSubagentDetail({ values: {} })).toBeNull();
   });
 });
+
+/**
+ * `todo/write` → `todoWrite` 归一化（2026-10-02 接线）。
+ *
+ * 该事件此前在 `KNOWN_IGNORED_SESSION_EVENTS` 里被**静默**（旧判断「dsh 无原生
+ * 计划通道」），但 `tool-todo` 插件（standard/ptc/cordis 挂载）确实发这条全量快照，
+ * 载荷 `{ todos: TodoItem[] }` 与 CyberSlots 的 `PlanEntry` 几乎同形 —— 静默会让
+ * dsh 会话的「待办」行条永不出现（其余 5 家引擎都有）。
+ */
+describe('dsh todo/write 归一化', () => {
+  const frame = (data: unknown): Record<string, unknown> => ({
+    type: 'event',
+    event: { type: 'todo/write', seq: 7, time: 3, data },
+  });
+
+  // ⚠ 本组守的是「`case 'todo/write'` 显式分支存在」——**不是**「不在 KNOWN_IGNORED」。
+  // 显式 case 早于 `default` 里的静默表检查，故把该事件加回 KNOWN_IGNORED 是 **no-op**
+  //（对抗评审实测：6 条仍全绿）。真正会让本组转红的变异是**删除 `case 'todo/write'`**
+  //（删后落 default → unknown）。从 KNOWN_IGNORED 移除它仍是**必要**的（该表语义是
+  //「刻意忽略」，留着自相矛盾），但它不是本组测试的守护对象。
+  it('★ 帧归一为 todoWrite 事件（显式 case 分支，不再落 default 被吞）', () => {
+    const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: '接线', status: 'in_progress' }] }));
+    // seq 由 normalizeWireEvent 从帧上附加（event.seq = 7）。
+    expect(evt).toEqual({
+      kind: 'todoWrite',
+      sessionId: 'ses1',
+      todos: [{ content: '接线', status: 'in_progress' }],
+      seq: 7,
+    });
+  });
+
+  it('status 三态直传（与 PlanEntry 值域逐字相同，不做映射）', () => {
+    const evt = normalizeFollowItem('ses1', frame({
+      todos: [
+        { content: 'a', status: 'pending' },
+        { content: 'b', status: 'in_progress' },
+        { content: 'c', status: 'completed' },
+      ],
+    }));
+    expect(evt).toMatchObject({ kind: 'todoWrite' });
+    expect((evt as { todos: Array<{ status: string }> }).todos.map((t) => t.status)).toEqual([
+      'pending', 'in_progress', 'completed',
+    ]);
+  });
+
+  it('★ 未知 status 收敛为 pending（保守侧：不把未知态谎报成「进行中/已完成」）', () => {
+    const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: 'x', status: 'blocked' }] }));
+    expect((evt as { todos: Array<{ status: string }> }).todos).toEqual([{ content: 'x', status: 'pending' }]);
+  });
+
+  it('★ 缺 content 的条目丢弃（渲染层按 content 显示，空条目会变成一行空白）', () => {
+    const evt = normalizeFollowItem('ses1', frame({
+      todos: [{ content: '', status: 'pending' }, { status: 'pending' }, { content: '留下我', status: 'pending' }, null, 'nope'],
+    }));
+    expect((evt as { todos: Array<{ content: string }> }).todos).toEqual([{ content: '留下我', status: 'pending' }]);
+  });
+
+  it('★ 空数组 = 清空清单（不是 null、不是 unknown —— 消费端据此收起行条）', () => {
+    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7 });
+  });
+
+  it('★ 畸形载荷（todos 缺键/非数组）= 协议漂移 → 落 unknown 记账，**不**谎报成「清空」', () => {
+    // 若把畸形一律收敛成 `todos: []`，一次上游改名会被下游读成「用户清空了待办」
+    // 而静默收起行条 —— 正是「静默失效」最难查的形态（对照 normalizeSubagentCatalog
+    // 对缺 childId 的处理：return null → compatAudit）。
+    for (const bad of [{}, { todos: 'nope' }, { todos: null }, { todos: 42 }]) {
+      const evt = normalizeFollowItem('ses1', frame(bad));
+      expect(evt).toMatchObject({ kind: 'unknown', frameType: 'event:todo/write:bad-payload' });
+    }
+  });
+
+  it('★ 合法空数组仍产出 todoWrite（清空清单，与畸形载荷区分）', () => {
+    expect(normalizeFollowItem('ses1', frame({ todos: [] }))).toEqual({ kind: 'todoWrite', sessionId: 'ses1', todos: [], seq: 7 });
+  });
+
+  it('★ 纯空白 content 一并丢弃（与上游 toTodoList 的 trim() 口径一致）', () => {
+    const evt = normalizeFollowItem('ses1', frame({ todos: [{ content: '   ', status: 'pending' }, { content: ' 留下 ', status: 'pending' }] }));
+    expect((evt as { todos: Array<{ content: string }> }).todos).toEqual([{ content: '留下', status: 'pending' }]);
+  });
+});

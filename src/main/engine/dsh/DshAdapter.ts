@@ -47,6 +47,7 @@ import type {
   PermissionOptionView,
   SubagentTranscriptEntry,
 } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { buildToolCard, buildToolContent } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
@@ -591,6 +592,18 @@ export class DshAdapter implements EngineAdapter {
               if (e.kind === 'goalChange' || (e.kind === 'userMessage' && e.goalRound !== undefined)) this.onEvent(e);
             }
           }
+          // **待办同款恢复**（2026-10-02）：`todo/write` 也是尾部窗口事件，长会话重启后
+          // 早滚出 records 窗口 → 只回放 records 恢复不出待办（行条消失）。投影是权威
+          // 来源，与 goal 同一论证。`undefined` = 服务端未给该键 → 退回 records 回放
+          //（窗口内有则恢复，无则退化为现状）；`null` = 引擎侧确无待办（不投）。
+          const todosProj = evt.todosProjection;
+          if (todosProj === undefined) {
+            for (const e of evt.events) {
+              if (e.kind === 'todoWrite') this.onEvent(e);
+            }
+          } else if (todosProj !== null) {
+            this.emit({ type: 'plan.update', turnId: this.turnId, entries: todosProj.map((t) => ({ content: t.content, status: t.status })) });
+          }
         }
         if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
         // 模型路由投影：未显式选模型时采纳（adoptCurrentModel 的精化来源）。
@@ -795,6 +808,23 @@ export class DshAdapter implements EngineAdapter {
         // goal=null（clear tombstone）同义于「无 goal」，直接透传 null。
         // 快照留存为适配器权威：续跑轮的 user/message 只带轮次，需在此快照上推进。
         this.applyGoalSnapshot(evt.goal);
+        return;
+      }
+      case 'todoWrite': {
+        // dsh `todo/write`（tool-todo 插件的全量待办快照）→ CyberSlots 的 plan.update。
+        // 与其余 5 家引擎的 todo 工具**同构**（kimi mapTodoEntries / claude TodoWrite /
+        // codex / omp / opencode 都投这一事件），故 dsh 会话的「待办」行条与它们同观感。
+        //
+        // **整表替换**语义（last-write-wins）：每次 write 就是完整清单，故直接整体投递，
+        // **不做增量合并**；空数组 = 清空（`entries: []` 让行条自行收起，与 kimi 同解）。
+        //
+        // `status` 值域与 `PlanEntry` 逐字相同（pending|in_progress|completed），
+        // 故无需映射（归一化层已收敛未知值到 pending、丢弃空 content 条目）。
+        this.emit({
+          type: 'plan.update',
+          turnId: this.turnId,
+          entries: evt.todos.map((t) => ({ content: t.content, status: t.status })),
+        });
         return;
       }
       case 'waterfallCancelled': {
@@ -1401,7 +1431,15 @@ export class DshAdapter implements EngineAdapter {
       void this.host.respondEvent(eventId, questionCancelOutcome()).catch(() => undefined);
       return;
     }
-    const flow: DshQuestionFlow = { eventId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${this.turnId}-${this.questionFlows.size}` };
+    // uiId 必须是**全局唯一**的：下游（approvalTracker → 手机端 SessionPage 的
+    // seenApprovalIdsRef 去重集、messageFold 的同 id 复位分支）都按 requestId
+    // 认卡。此前用 `dq-${turnId}-${questionFlows.size}`，而 size 在最后一步作答后
+    // 归零（见 answerQuestionStep 的 delete）—— 同回合第二次 ask_user 会算出
+    // **同一个** `dq-1-0`，requestId 撞号 `dq-1-0#0`：手机端判定「已弹过」直接
+    // return，第二次提问静默不出窗（真机 18:30/18:38 两条通知同 id 为证）。
+    // 客户端自造 id 的引擎（claude/codex/omp）一律用 randomUUID，此处对齐；
+    // kimi/opencode 的提问 id 取自服务端（question_id / form.id），不在本对照面内。
+    const flow: DshQuestionFlow = { eventId, questions: questions.slice(0, 4), answers: [], uiId: `dq-${randomUUID()}` };
     this.questionFlows.set(flow.uiId, flow);
     this.surfaceQuestionStep(flow, 0);
   }
@@ -1436,6 +1474,23 @@ export class DshAdapter implements EngineAdapter {
     const { flow, idx } = step;
     const requestId = `${flow.uiId}#${idx}`;
     const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），**同一 uiId** 重出
+    // 前一题的卡；引擎侧不感知，flow 保持挂起等改答。首题收到回切按取消兜底。
+    //
+    // dsh 当前**不 emit canBack**（`surfaceQuestionStep` 不设该字段），故在售 UI
+    // 渲染不出「上一题」按钮、本分支不可达；但 `rpcHandler` 对 `__back__` 是显式
+    // 放行的（不走 optionId 白名单），手工构造 RPC 能把它送进来 —— 缺此分支会被
+    // 当成字面答案记进 `selected: ['__back__']` 提交给引擎。四家引擎（claude/
+    // codex/omp/kimi）同款兜底，此处对齐。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.questionSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceQuestionStep(flow, idx - 1);
+        return;
+      }
+      optionId = undefined; // 首题回切 → 落下方取消支
+    }
     this.questionSteps.delete(requestId);
     if (!noteText && (!optionId || optionId === 'skip')) {
       // 取消整批（含未出卡步骤）：rejected 支应答。

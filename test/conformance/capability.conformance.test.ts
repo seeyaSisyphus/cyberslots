@@ -637,6 +637,29 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
     await p.dispose();
   });
 
+  it('dsh：todo/write 全量快照归一为 plan.update（待办行条）；空数组清空', async () => {
+    const p = makeDsh();
+    // 全量替换（last-write-wins）：两次 write 之间不合并，直接整表覆盖。
+    p.feed({ kind: 'todoWrite', sessionId: 'ses1', todos: [
+      { content: '接线 protocol 层', status: 'completed' },
+      { content: '接线适配器', status: 'in_progress' },
+      { content: '补锚点', status: 'pending' },
+    ] });
+    const ups = of(p.events, 'plan.update');
+    expect(ups.length).toBe(1);
+    expect(ups[0]!.entries.map((e) => [e.content, e.status])).toEqual([
+      ['接线 protocol 层', 'completed'],
+      ['接线适配器', 'in_progress'],
+      ['补锚点', 'pending'],
+    ]);
+    // 空数组 = 清空清单（渲染层据此收起行条，与 kimi 同解）。
+    p.feed({ kind: 'todoWrite', sessionId: 'ses1', todos: [] });
+    const ups2 = of(p.events, 'plan.update');
+    expect(ups2.length).toBe(2);
+    expect(ups2[1]!.entries).toEqual([]);
+    await p.dispose();
+  });
+
   it('kimi：plan_review 的计划全文投 plan.document（无人值守）', async () => {
     const events: EngineEvent[] = [];
     const adapter = new KimiKapAdapter({ host: {} as never, cwd: '.', unattended: true }, (e) => events.push(e));
@@ -665,14 +688,15 @@ describe('conformance · 计划文档（plan.document 归一）', () => {
   it('★ 声明 native 的引擎必须都在本面覆盖', () => {
     // opencode 于 v1→v2 替换时移出：v2 把 `todowrite` 列入 REMOVED_TOOLS、
     // `/session/{id}/todo` 返回 404、`todo.updated` 事件不存在 → 该面已 unsupported。
-    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude'];
+    // dsh 2026-10-02 接入：`todo/write` 全量快照 → plan.update（无 plan.document）。
+    const covered: EngineId[] = ['kimi', 'codex', 'omp', 'claude', 'dsh'];
     const missing = nativesOf('planStream').filter((e) => !covered.includes(e));
     expect(missing, `planStream 声明 native 但本包无探针：${missing.join(', ')}`).toEqual([]);
   });
 
   it('★ 声明 unsupported 的引擎必须过负锚点（无原生计划通道）', () => {
     const unsupported = ENGINES.filter((e) => ENGINE_CAPABILITIES[e].planStream.state === 'unsupported');
-    expect(unsupported.sort()).toEqual(['antigravity', 'dsh', 'opencode']);
+    expect(unsupported.sort()).toEqual(['antigravity', 'opencode']);
   });
 
   it('★ 变异自检：计划文本被当普通正文投递（无 plan.document）必须判红', () => {

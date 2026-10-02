@@ -1025,6 +1025,23 @@ describe('锚点 · dsh', () => {
     expect(of(events, 'steer.confirmed').length).toBeGreaterThan(0);
     await adapter.dispose();
   });
+
+  it('dsh.planStream：todo/write 归一为 plan.update（待办行条）', async () => {
+    const { adapter, as, events } = dsh();
+    as.onEvent({ kind: 'turnStart', sessionId: 'ses1', turn: 1 });
+    as.onEvent({
+      kind: 'todoWrite',
+      sessionId: 'ses1',
+      todos: [
+        { content: '第一步', status: 'completed' },
+        { content: '第二步', status: 'in_progress' },
+      ],
+    });
+    const ups = of(events, 'plan.update');
+    expect(ups.length).toBeGreaterThan(0);
+    expect(ups.at(-1)!.entries.map((e) => e.content)).toEqual(['第一步', '第二步']);
+    await adapter.dispose();
+  });
 });
 
 /**

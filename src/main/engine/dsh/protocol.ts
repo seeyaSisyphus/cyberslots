@@ -294,7 +294,7 @@ export type DshNormalizedEvent =
   /** follow 流首帧：最近窗口历史（逐条原始事件、过滤已知静默类型，各携 seq）
    *  + 投影里的模型路由（无 modelSelection 键 = undefined；有键但无选择 = null）
    *  与上下文占用（contextPressure 同理：无键 = undefined，有键但无计量 = null）。 */
-  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null }
+  | { kind: 'followSnapshot'; sessionId: string; cursor: number; events: DshNormalizedEvent[]; modelSelection?: DshModelSelection | null; contextPressure?: DshContextPressure | null; goalProjection?: { objective: string; status: 'active' | 'paused' | 'blocked' | 'complete'; tokensUsed: number; timeUsedSeconds: number; roundsStarted?: number; maxGoalRounds?: number; createdAtMs?: number; updatedAtMs?: number } | null; todosProjection?: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null }
   | { kind: 'turnStart'; sessionId: string; turn: number; seq?: number }
   | { kind: 'turnEnd'; sessionId: string; turn: number; reason: DshTurnEndReason; errorMessage?: string; seq?: number }
   /** 实时正文增量（assistant-stream chunk；attemptId 用于 attempt 连续性判别）。 */
@@ -346,6 +346,10 @@ export type DshNormalizedEvent =
   | { kind: 'eventsReset' }
   /** 宿主级 agent 错误（api-session/error emit：无回合位置的活体失败）。 */
   | { kind: 'agentError'; sessionId: string; message: string }
+  /** dsh `todo/write` 全量待办快照（`tool-todo` 插件的 write 动作）。
+   *  **整表替换**（last-write-wins，无 id / 无稳定身份）→ 空数组 = 清空清单。
+   *  映射到 CyberSlots 的 `plan.update`（待办行条），与其余 5 家引擎的 todo 工具同构。 */
+  | { kind: 'todoWrite'; sessionId: string; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; seq?: number }
   /** 逻辑流自身的错误/终结帧（impl 中途崩溃、session-not-found 等）。 */
   | { kind: 'streamError'; sessionId?: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
@@ -357,16 +361,21 @@ export type DshNormalizedEvent =
  * 失败/重试 settlement（实时帧已呈现部分输出，再出账会双计）；system/message 是
  * 系统提示词 surface 节点（v3 起每回合落一条，本客户端不自建镜像）；command/
  * permission/sandbox/approval 审计对（/permission 断言的状态回声与审批审计，
- * 适配器以瀑布/应答为准）；llm/retry 自动重试（无对应 UI 面）；todo、end-seed、
+ * 适配器以瀑布/应答为准）；llm/retry 自动重试（无对应 UI 面）；end-seed、
  * 收件箱、自动标题、模型选择落库（投影已读）、preset 选中回声、PTC 派发对
  * （minimal preset 不挂 code-mode 插件，防御性静默）。
+ *
+ * ⚠ `todo/write` **不在**此列（2026-10-02 接线）：它曾因「协议无原生计划通道」
+ * 的旧判断被静默，但 dsh 的 `tool-todo` 插件确实发这条全量快照，且载荷与
+ * CyberSlots 的 `PlanEntry` 几乎同形 —— 静默会让 dsh 会话的待办行条永不出现
+ * （其余 5 家引擎都有）。现归一为 `todoWrite` → 适配器投 `plan.update`。
  */
 const KNOWN_IGNORED_SESSION_EVENTS = new Set([
   'step/start', 'step/end',
   'assistant/attempt',
   'system/message',
   'llm/retry', 'llm/retry-started',
-  'todo/write', 'request/header', 'session/end-seed', 'command/run', 'command/done',
+  'request/header', 'session/end-seed', 'command/run', 'command/done',
   'permission/preset', 'sandbox/mode', 'approval/policy', 'approval/asked', 'approval/decided',
   'agent/inbox/spliced',
   'session/title', 'session/title-llm-request',
@@ -469,6 +478,12 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // goal 投影（**权威**，见 parseGoalProjection）：不依赖 records 窗口，是跨
     // 「程序退出/长时间重连」恢复 goal 状态的可靠来源。
     const goalProjection = 'goal' in values ? parseGoalProjection(values.goal) : undefined;
+    // todos 投影（**权威**，同 goal 的论证）：`todo/write` 是**尾部窗口**里的 durable
+    // 事件，长会话重启后早已滚出 records 窗口 → 只回放 records 恢复不出当前待办
+    //（行条消失，要等下一次 todo_write 才重现）。服务端按自身状态维护该投影
+    //（`SessionProjectionStateMap.todos`，`turn/start` 清空、write 整表覆盖），
+    // 故与 goal 一样取它作权威恢复源。`null` = 引擎侧确无待办（与「缺键」不同）。
+    const todosProjection = 'todos' in values ? parseTodosProjection(values.todos) : undefined;
     const events: DshNormalizedEvent[] = [];
     for (const record of Array.isArray(value.records) ? value.records : []) {
       const evt = normalizeHistoryRecord(sessionId, record);
@@ -477,7 +492,7 @@ export function normalizeFollowItem(sessionId: string, value: unknown): DshNorma
     // 进程内 attempt 基线排在历史之后：adapter 只在重连补档时按它补实时文本缺口。
     const baseline = normalizeAssistantBaseline(sessionId, value.assistantStream);
     if (baseline) events.push(baseline);
-    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure, goalProjection };
+    return { kind: 'followSnapshot', sessionId, cursor: numOr(value.cursor) ?? -1, events, modelSelection, contextPressure, goalProjection, todosProjection };
   }
   if (value.type === 'event') return normalizeWireEvent(sessionId, value.event);
   if (value.type === 'assistant-stream') return normalizeAssistantFrame(sessionId, value.frame);
@@ -579,10 +594,46 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       };
     case 'goal/change':
       return normalizeGoalChange(sessionId, data);
+    case 'todo/write':
+      return normalizeTodoWrite(sessionId, event, data);
     default:
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
       return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };
   }
+}
+
+/**
+ * dsh `todo/write` → 归一化待办快照。
+ *
+ * 载荷 `{ todos: TodoItem[] }`，`TodoItem = { content, status }`（**刻意最小**：
+ * 无 id / 无 priority / 无 activeForm —— 每次 write 是整表替换，故条目无需稳定身份）。
+ * `status` 值域 `pending | in_progress | completed` 与 CyberSlots 的 `PlanEntry`
+ * **逐字相同**（故直传，不做映射）。**空数组 = 清空清单**（消费端据此清面板）。
+ *
+ * **畸形载荷与「合法空清单」必须区分**（本仓纪律：不静默丢、要留痕）：
+ * `todos` 键缺失 / 非数组 = **协议漂移**（上游改名/改形）→ 返回 `unknown` 记账，
+ * 让 compatAudit 看得见；只有**确实是数组**（含合法的 `[]`）才产出 `todoWrite`。
+ * 若把畸形一律收敛成「清空」，一次协议漂移会被下游读成「用户清空了待办」而静默
+ * 收起行条 —— 正是「静默失效」最难查的形态（对照 `normalizeSubagentCatalog` 对
+ * 缺 childId 的处理）。
+ *
+ * 条目级防御：未知 status 值按 `pending` 收敛（不把未知态谎报成「进行中/已完成」）；
+ * `content` 缺失 / 空串 / **纯空白**一律丢弃（渲染层按 content 显示，空白条目会变成
+ * 一行空行）—— 与上游 `toTodoList` 的 `trim()` 口径一致。
+ */
+function normalizeTodoWrite(sessionId: string, event: Record<string, unknown>, data: Record<string, unknown>): DshNormalizedEvent {
+  if (!Array.isArray(data.todos)) {
+    return { kind: 'unknown', sessionId, frameType: 'event:todo/write:bad-payload', raw: event };
+  }
+  const todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> = [];
+  for (const item of data.todos) {
+    if (!isObj(item)) continue;
+    const content = (strOr(item.content) ?? '').trim();
+    if (!content) continue;
+    const s = strOr(item.status) ?? '';
+    todos.push({ content, status: s === 'completed' ? 'completed' : s === 'in_progress' ? 'in_progress' : 'pending' });
+  }
+  return { kind: 'todoWrite', sessionId, todos };
 }
 
 /**
@@ -652,6 +703,32 @@ function parseGoalFields(
     ...(createdAtMs === undefined ? {} : { createdAtMs }),
     ...(updatedAtMs === undefined ? {} : { updatedAtMs }),
   };
+}
+
+/**
+ * `projections.values.todos` → 归一化待办清单（**跨重启恢复的权威来源**，同 goal）。
+ *
+ * 为什么必须用它、而不是只回放 `records` 里的 `todo/write`：`records` 是**尾部窗口**
+ * （服务端按页裁剪），而待办常在会话早期写下 —— 长会话重启后那些 `todo/write` 早已
+ * 滚出窗口，只回放 records 会**恢复不出当前待办**（行条消失，要等下一次 `todo_write`
+ * 才重现）。投影由服务端按自身状态维护（`SessionProjectionStateMap.todos`：write 整表
+ * 覆盖、`turn/start` 清空），**不依赖窗口**。
+ *
+ * 形状：`TodoItem[]`（可为空数组 = 确无待办）或**首次写入前为 `null`**（注意是 null，
+ * 不是缺键 —— 缺键才代表「服务端没给这个投影」，两者要分开，同 goal 的口径）。
+ * 条目级防御与 `normalizeTodoWrite` 同规（空白 content 丢弃、未知 status 收敛 pending）。
+ */
+function parseTodosProjection(value: unknown): Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> | null {
+  if (!Array.isArray(value)) return null; // null / 非法 → 引擎侧确无待办
+  const todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }> = [];
+  for (const item of value) {
+    if (!isObj(item)) continue;
+    const content = (strOr(item.content) ?? '').trim();
+    if (!content) continue;
+    const s = strOr(item.status) ?? '';
+    todos.push({ content, status: s === 'completed' ? 'completed' : s === 'in_progress' ? 'in_progress' : 'pending' });
+  }
+  return todos;
 }
 
 /**

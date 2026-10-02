@@ -321,6 +321,10 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     normalized: 'plan.update（PlanEntry[]，可带 sessionLevel）/ plan.document（计划全文，可带 questionRequestId）',
     consumers: ['桌面 ChatView 计划卡', '移动端计划卡', '编排层 SessionManager（计划文档通道/计划落账）'],
     degradation: '不发射该族：UI 不出现计划卡；计划以普通正文流产出（planStreamsAsText 兜底口径）',
+    // 判据 = 「**任一**原生计划通道存在」（plan.update **或** plan.document），
+    // 不要求两者齐全 —— omp 只有 plan.update（ACP plan 快照，无 ExitPlanMode 式
+    // 计划全文）却与 kimi/claude/codex 同为 native，即此口径的既有实例。
+    // dsh 2026-10-02 接线 todo/write → plan.update 后与 omp 同处境，故同样 native。
   },
   backgroundLedger: {
     seam: 'event-family',
@@ -998,9 +1002,10 @@ export const ENGINE_CAPABILITIES = {
     contextWindowPush: N('test/conformance/capability.anchors.test.ts', 'dsh.contextWindowPush：setContextWindow 可下发（方法存在）'),
     askUserForm: N('test/conformance/capability.anchors.test.ts', 'dsh.askUserForm：approvalRequested 归一为 permission.request'),
     askUserFreeText: N('test/conformance/capability.anchors.test.ts', 'dsh.askUserFreeText：note 原文以 custom 回喂引擎'),
-    planStream: U(
-      'dsh 协议无原生计划通道（计划以普通正文流产出），不发射 plan.update/plan.document',
-      '计划以普通正文卡呈现（planStreamsAsText 兜底口径）',
+    planStream: N(
+      'test/conformance/capability.anchors.test.ts',
+      'dsh.planStream：todo/write 归一为 plan.update（待办行条）',
+      'todo/write 全量快照（tool-todo 插件，standard/ptc/cordis 挂载）→ plan.update；dsh 无 ExitPlanMode 式计划全文（与 omp 同为「只有 plan.update」的 native 实例）',
     ),
     backgroundLedger: U(
       'dsh 协议无后台任务概念（无子代理/无任务账本），不存在 background.status 事件源',
