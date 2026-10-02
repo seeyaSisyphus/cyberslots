@@ -24,7 +24,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { EngineEvent, PermissionMode } from '@shared/types';
 
 import { DshAdapter } from './DshAdapter';
-import { normalizeEventsItem } from './protocol';
+import { normalizeEventsItem, questionCancelOutcome } from './protocol';
 
 /** 原始 `$events` waterfall 帧（user-questions/request）。 */
 function waterfall(eventId: string, questions: Array<Record<string, unknown>>): Record<string, unknown> {
@@ -136,7 +136,36 @@ describe('dsh 提问 · requestId 唯一性（同回合多次 ask_user 不得撞
     expect(cards).toHaveLength(3);
     expect(cards[2]!.requestId).toMatch(/#0$/);
     expect(cards[2]!.requestId).toBe(cards[0]!.requestId);
+    // 被回切的卡必须 emit `permission.resolved`（前端按 requestId 核销当前卡；
+    // 缺这条会让 #1 卡在前端永不收口）。
+    const resolved = events.filter(
+      (e): e is Extract<EngineEvent, { type: 'permission.resolved' }> => e.type === 'permission.resolved',
+    );
+    expect(resolved.map((e) => e.requestId)).toEqual([cards[0]!.requestId, second.requestId]);
     // **关键**：全程没有把 `__back__` 当答案提交给引擎。
+    expect(JSON.stringify(responded)).not.toContain('__back__');
+  });
+
+  it('★ 首题收到 `__back__` → 按取消兜底（整批 cancel，不提交空答案）', () => {
+    // 新分支的另一半路径：idx===0 时无前题可回，兜底成取消（与 claude/codex 同）。
+    // 若被改成记账/前进，`questionCancelOutcome()` 不会提交、流不删除 —— 本用例钉住。
+    const { events, feed } = makeAdapter();
+    const adapter = adapters.at(-1)!;
+    const responded: Array<{ eventId: string; outcome: unknown }> = [];
+    (adapter as unknown as { host: { respondEvent: (id: string, o: unknown) => Promise<unknown> } }).host.respondEvent =
+      async (eventId, outcome) => {
+        responded.push({ eventId, outcome });
+        return { ok: true };
+      };
+    feed(waterfall('evt-1', QUESTION));
+    adapter.answerPermission(asks(events)[0]!.requestId, '__back__');
+    // 提交的是**取消** outcome（不是把 `__back__` 当答案）。
+    expect(responded).toHaveLength(1);
+    expect(responded[0]!.outcome).toEqual(questionCancelOutcome());
+    // 流已清账：后续再作答找不到 step（幂等静默）。
+    const before = asks(events).length;
+    adapter.answerPermission(asks(events)[0]!.requestId, 'A');
+    expect(asks(events)).toHaveLength(before);
     expect(JSON.stringify(responded)).not.toContain('__back__');
   });
 });
