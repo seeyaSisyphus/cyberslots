@@ -284,3 +284,122 @@ describe('NewSessionView dsh 宿主不可用的可见性', () => {
     expect(container.textContent).not.toContain('dsh 宿主不可用');
   });
 });
+
+describe('NewSessionView dsh 模式选择器居中对齐与非顶起行为', () => {
+  beforeEach(() => {
+    useChatStore.setState({
+      settings: {
+        workspaces: [],
+        engineOrder: ['codex', 'dsh'],
+        language: 'zh',
+      } as unknown as AppSettings,
+      engineAvailability: { codex: true, dsh: true } as Record<EngineId, boolean>,
+      dshCatalog: {
+        models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
+        presets: [
+          { id: 'standard', label: 'Standard', isDefault: true },
+          { id: 'ptc', label: 'PTC' },
+          { id: 'minimal', label: 'Minimal' },
+          { id: 'cordis', label: 'Cordis' },
+        ],
+      },
+    });
+    (window as unknown as { cyberslots: { dshCatalogGet?: unknown } }).cyberslots.dshCatalogGet = vi.fn().mockResolvedValue({
+      models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
+      presets: [
+        { id: 'standard', label: 'Standard', isDefault: true },
+        { id: 'ptc', label: 'PTC' },
+        { id: 'minimal', label: 'Minimal' },
+        { id: 'cordis', label: 'Cordis' },
+      ],
+    });
+  });
+
+  it('选中 dsh 后模式选择器水平居中对齐 dsh 按钮正下方', async () => {
+    const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetWidth');
+    const origOffsetLeft = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetLeft');
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+
+    Object.defineProperty(HTMLElement.prototype, 'offsetWidth', {
+      configurable: true,
+      get() {
+        if (this.tagName === 'BUTTON' && this.textContent?.includes('DeepSeek Harness')) return 160;
+        if (this.tagName === 'DIV' && this.className?.includes('transition-[left]')) return 240;
+        if (this.tagName === 'DIV' && this.className?.includes('rounded-full border border-line/70')) return 740;
+        return 100;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetLeft', {
+      configurable: true,
+      get() {
+        if (this.tagName === 'BUTTON' && this.textContent?.includes('DeepSeek Harness')) return 400;
+        return 0;
+      },
+    });
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() {
+        return 34;
+      },
+    });
+
+    try {
+      const { container } = await mount();
+      const dshTab = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('DeepSeek Harness'),
+      );
+      expect(dshTab).toBeTruthy();
+      await act(async () => {
+        dshTab?.click();
+      });
+
+      // dshCenter = 400 + 160 / 2 = 480
+      // presetLeft = 480 - 240 / 2 = 360
+      const presetBox = container.querySelector('.transition-\\[left\\]') as HTMLDivElement | null;
+      expect(presetBox).toBeTruthy();
+      expect(presetBox?.style.left).toBe('360px');
+    } finally {
+      if (origOffsetWidth) Object.defineProperty(HTMLElement.prototype, 'offsetWidth', origOffsetWidth);
+      if (origOffsetLeft) Object.defineProperty(HTMLElement.prototype, 'offsetLeft', origOffsetLeft);
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+    }
+  });
+
+  it('展开 dsh 模式时内容包装器向下补偿，抵消居中上浮且切回时复位', async () => {
+    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
+    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
+      configurable: true,
+      get() {
+        return 34;
+      },
+    });
+
+    try {
+      const { container } = await mount();
+      const wrapper = container.querySelector('.transition-\\[top\\]') as HTMLDivElement | null;
+      expect(wrapper).toBeTruthy();
+      expect(wrapper?.style.top).toBe('0px');
+
+      const dshTab = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('DeepSeek Harness'),
+      );
+      await act(async () => {
+        dshTab?.click();
+      });
+
+      // extraHeight = 34 + 4 = 38，向下补偿 top = 38 / 2 = 19px
+      expect(wrapper?.style.top).toBe('19px');
+
+      const codexTab = Array.from(container.querySelectorAll('button')).find((b) =>
+        (b.textContent ?? '').includes('Codex'),
+      );
+      await act(async () => {
+        codexTab?.click();
+      });
+
+      expect(wrapper?.style.top).toBe('0px');
+    } finally {
+      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
+    }
+  });
+});
