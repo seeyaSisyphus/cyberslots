@@ -298,3 +298,4 @@
 | 4.305 子代理卡片（TaskCard）单行态无下方执行行时去除底边流光（消除单行卡片外框底边扫光重影与生硬切角 · hasBottomContent 动态分流 · 双端同构收口 · 契约 300） | [04-305-subagent-card-single-line-sweep-removal.md](04-305-subagent-card-single-line-sweep-removal.md) |
 | 4.308 手机端长文字数限制移除与草稿持久化「整条跳过」口径（发送链路去业务闸仅留传输层护栏 `MAX_SEND_TEXT_CHARS` · 队列回传投影同口径 · 超长草稿绝不裁剪 · 发送超时纳入文本体积 · 契约 308） | [04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md](04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md) |
 | 4.310 切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露（居中分割线降噪 · 消除流内重复系统小作文 · 移动端防撑破溢出 · 历史长文本自愈 · 契约 310） | [04-310-engine-switch-divider-compact-and-info-detail-modal.md](04-310-engine-switch-divider-compact-and-info-detail-modal.md) |
+| 4.311 移动端流式渲染性能收口（消息流 memo 化 + ctx 身份稳定化 + 长正文自适应降拍 · 合成 300 条流式中 5.5→57.3 FPS · 长任务 305→0 · 打字回显 >8s→24~116ms · 契约 315） | [04-311-mobile-streaming-render-memo-and-adaptive-drip.md](04-311-mobile-streaming-render-memo-and-adaptive-drip.md) |
