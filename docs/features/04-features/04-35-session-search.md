@@ -180,4 +180,28 @@
   - 国际化对账：`npx vitest run test/i18nParity.test.ts`（6 项 PASS，双端词条占位符一致）；
   - 类型检查：`npm run typecheck`（Node + Web + mobile 三配置全绿）。
 
+## 4.35.7 搜索面板「关掉又自己弹出来」三处缺陷收口与开关状态归因埋点（2026-09-25）
+
+- **背景与用户诉求**：用户报障「刚才关闭了搜索框，新建了对话，结果搜索框又自己弹出来了」，并追问能否查日志。
+- **根因与判据**：**功能设计遗漏**（三条独立缺陷，任一处都能单独造成该现象）——
+  1. **全局 `Ctrl+F` 缺 `e.repeat` 守卫**：该快捷键是取反语义，长按期间 OS 以 ~30 次/秒重复派发 keydown 并逐次翻转，松手落点取决于重复次数奇偶；
+  2. **焦点归还落到「开关本弹窗」的按钮**：`DialogFrame` 关闭时把焦点归还给打开前的元素，若该元素是侧栏 SESSIONS 行搜索按钮（语义同为取反），随后任意 Enter/Space 会原生激活它 → 弹窗重开；
+  3. **离场动画期间 portal 宿主被摘除**：浮层 portal 进会话列宿主，导航切视图使 `ChatView` 卸载 → 宿主置 `null` → 改挂 `fixed`，jsdom 探针实测该切换**销毁重建整棵子树**、CSS 离场动画从 0% 重播（观感即「又弹了一下」）。
+- **落地细节**：
+  1. **`e.repeat` 守卫（`src/renderer/src/App.tsx`）**：全局 Ctrl 系处理器入口丢弃键盘 auto-repeat 事件；
+  2. **`isConnected` 守卫（`src/renderer/src/components/DialogFrame.tsx`）**：归还焦点前校验目标仍在文档内，已随导航卸载时跳过归还（对脱离文档的节点 `focus()` 是静默 no-op，会把焦点丢给 body）；**侧栏搜索按钮的键盘可达性刻意保留**（它是开关本弹窗的正当语义，不加 blur 之类破坏无障碍的硬拦）；
+  3. **开启周期宿主摘除收摊（`DialogFrame.tsx`）**：新增 `hostSeenRef` 记录「本次开启周期内宿主是否出现过」—— 在 `open` false→true 边沿重新起算，周期内宿主出现即置位，关闭后刻意不重置（离场那一帧正是靠它区分「宿主被摘除」与「本就无宿主」）；离场期间宿主消失且曾出现过 → 直接收摊不重挂；
+  4. **开关状态单一写入者与归因埋点（`src/renderer/src/store/chatStore.ts`）**：`sidebarSearchOpen` 收敛为唯一写入者 `setSearchPanelOpen(open, cause)`（`cause: 'hotkey' | 'sidebar-button' | 'navigate' | 'reveal' | 'dialog'`，**只用于日志归因、不参与业务判断**）；同值写入幂等 return（auto-repeat 高频打进来不触发渲染、不重复记日志）；每次真实翻转记一条 `scope=ui.search` / `search panel toggled`（`{ open, cause }`）。原 `App.tsx` 快捷键与弹窗 `onClose`、`Sidebar.tsx` 搜索按钮与侧栏定位、`closeNavigationOverlays` 内联置位全部改走该出口。
+- **改动文件**：
+  - `src/renderer/src/App.tsx`
+  - `src/renderer/src/components/DialogFrame.tsx`
+  - `src/renderer/src/components/Sidebar.tsx`
+  - `src/renderer/src/store/chatStore.ts`
+  - `src/renderer/src/components/SearchPanelReopen.test.tsx`（新增）
+- **验证**：
+  - 新增 `SearchPanelReopen.test.tsx` 7 例全绿（单一写入者幂等 · 导航出口恒关闭 · 目标仍挂载时恢复焦点 · 目标已卸载时不调用 focus · 宿主摘除式离场不重挂 · 无宿主仍正常播离场动画 · 宿主摘除关闭后再次开启 `hostSeen` 正确重新起算）；
+  - 契约 203 可失败性自检（逐条还原实现即红，均已实测）：去掉宿主摘除收摊 / 去掉 `isConnected` 守卫 / 去掉开启周期重置 → 对应用例各自报红；
+  - 相关套件 `DialogFrame` / `GlobalSearchDialog` / `ColumnOverlay` / `NewSessionView` / `shortcuts` / `chatStore.newSessionNavigation` 45 例全绿；`src/renderer/src/store` 全量 112 例全绿；
+  - `npx tsc --noEmit` 双配置零错误；`hooks-guard` / `check-reuse` / `ui-guard` 三道守卫 OK。
+
 > [← 返回总览](../index.md)
