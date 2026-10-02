@@ -541,6 +541,24 @@ export class OpencodeAdapter implements EngineAdapter {
       return false;
     }
     if (!res.ok) {
+      // **409 = 这条 id 此前已成功投递过**（真机实证 2026-10-01）：
+      // `{"_tag":"ConflictError","message":"Prompt message ID conflicts with an existing
+      // durable record: msg_…"}`。id 命名空间是**按项目(cwd)持久**的（换会话复用同 id 也 409，
+      // 同会话重投同样 409；实测与 id 格式无关，只与「是否用过」有关）。
+      //
+      // 语义后果：这不是「引擎拒绝了这次引导」，而是「你要投的这条**已经在里面了**」——
+      // 最典型的来路正是**上一次 steer 超时/响应丢失后的重试**（`api()` 超时只断了客户端
+      // socket，服务端其实已入队）。故此时必须按**已投递**处理：
+      // 返 true（别让调用方降级排队 → 否则同一段文本会被再发一次），并保留待确认登记
+      // （真正的确认仍由 `session.inbox.delivered` 给出，超时兜底照旧）。
+      // 只有当**不是我们自己的 id**时才可能是真冲突 —— 那属于异常，照旧记审计。
+      if (res.status === 409 && engineId) {
+        log.warn('engine.opencode', 'steer id already admitted — treating as delivered', {
+          sessionId: this.sessionID,
+          inboxId: engineId,
+        });
+        return true;
+      }
       // 404 = 会话刚被关掉/换代（预期竞态，调用方降级即可，不污染审计面板）；
       // 其余一律上审计表 —— codex 的教训：字段名错会让原生引导**从未生效**却不报错。
       log.warn('engine.opencode', 'steer rejected by engine', { sessionId: this.sessionID, status: res.status });
@@ -954,9 +972,7 @@ export class OpencodeAdapter implements EngineAdapter {
     }
     // 压缩是**异步 Inbox 项** —— 起跑帧在此发，收尾由 compaction.ended/failed 驱动
     //（契约：压缩卡必须成对，且不做成 text.delta 混入正文）。
-    this.compactionBefore = this.turnTokens
-      ? this.turnTokens.input + this.turnTokens.cacheRead + this.turnTokens.cacheWrite
-      : undefined;
+    this.compactionBefore = this.contextUsed();
     const card = buildToolCard(
       {
         turnId: this.turnId,
@@ -1282,6 +1298,18 @@ export class OpencodeAdapter implements EngineAdapter {
    */
   private onDirEvent(evt: OpencodeSseEvent): void {
     if (this.disposed) return;
+    // **子会话 announce 的兜底入口（2026-10-01 真机实证）**：v2 的子会话模型**只出现在
+    // `session.created`**（`session.model.selected` 只对父会话发过），而该帧的
+    // `data.sessionID` 是**子会话 id** —— hub 按会话键精确派发，父 adapter 只订阅父 id，
+    // 于是父侧永远收不到它，`childModels` 填不上 → **卡面 model 徽标恒空**（真机实测：
+    // `subagent={stats,agentType}` 无 model）。
+    // 这里在目录级通道上补收：只挑 `parentID === 本会话` 的那帧转交 `onSse` 的既有分支
+    // （复用同一段解析，绝不复制一份逻辑）。
+    if (evt.type === 'session.created') {
+      const d = (evt.data ?? {}) as Json;
+      if (String(d.parentID ?? '') === this.sessionID) this.onSse(evt);
+      return;
+    }
     if (evt.type === 'command.updated') void this.refreshCommands().catch(() => undefined);
     else if (evt.type === 'model.updated' || evt.type === 'provider.updated') {
       void this.host
@@ -1429,21 +1457,29 @@ export class OpencodeAdapter implements EngineAdapter {
       }
       // -------------------------------------------- 压缩（v2 事件族）
       case 'session.compaction.started': {
-        this.compactionBefore = this.turnTokens
-          ? this.turnTokens.input + this.turnTokens.cacheRead + this.turnTokens.cacheWrite
-          : undefined;
-        this.compactionCardId = 'compact-' + Date.now();
-        const card = buildToolCard(
-          {
-            turnId: this.turnId,
-            toolCallId: this.compactionCardId,
-            title: L('正在压缩上下文', 'Compacting context'),
-            toolKind: 'compact',
-            status: 'in_progress',
-          },
-          TOOL_CARD_OPTS,
-        );
-        if (card) this.emit(card);
+        // **已有在跑的卡就复用它，绝不另建**（2026-10-01 真机实证的孤儿卡缺陷）：
+        // `compact()` 自己会先发一张 `compact-<t1>` 起跑卡（压缩在 v2 是异步 Inbox 项，
+        // 起跑帧由本端发），紧接着引擎又发本事件 —— 旧实现这里再建一张 `compact-<t2>`
+        // 并覆盖 `compactionCardId`，收尾只认 t2，于是 **t1 永久停在 in_progress**
+        //（真机连做两次压缩 → 孤儿 2 张）。引擎**自发**压缩（自动压缩，未经 `compact()`）
+        // 时 id 为空，仍照常建卡 —— 两条来路都覆盖。
+        if (!this.compactionCardId) {
+          this.compactionCardId = 'compact-' + Date.now();
+          const card = buildToolCard(
+            {
+              turnId: this.turnId,
+              toolCallId: this.compactionCardId,
+              title: L('正在压缩上下文', 'Compacting context'),
+              toolKind: 'compact',
+              status: 'in_progress',
+            },
+            TOOL_CARD_OPTS,
+          );
+          if (card) this.emit(card);
+        }
+        // 「压缩前」水位只补空缺，绝不覆盖 —— `compact()` 起跑时已按当时水位记过；
+        // 这里再写一次会把基准换成压缩**后**的值，卡片就成 `? → N` 或前值虚高。
+        if (this.compactionBefore === undefined) this.compactionBefore = this.contextUsed();
         return;
       }
       case 'session.compaction.ended': {
@@ -1574,11 +1610,22 @@ export class OpencodeAdapter implements EngineAdapter {
     }
   }
 
+  /**
+   * 当前上下文水位（in + cache 读写）—— 压缩卡的「压缩前」基准。
+   *
+   * `turnTokens` 在压缩尚未开跑时可能还是 undefined（回合未走完一步），此时回落
+   * `lastCumulative`（同为**会话累计**口径，见 `session.step.ended` 分支），避免卡片
+   * 打出 `? → N` 这种坏前值（真机实测踩到：同一批帧里引擎自己有值，我们却显示 `?`）。
+   */
+  private contextUsed(): number | undefined {
+    const t = this.turnTokens ?? this.lastCumulative;
+    if (!t) return undefined;
+    return t.input + t.cacheRead + t.cacheWrite;
+  }
+
   /** 压缩卡片收尾（契约：before → after · 释放量，成对绑定百分比）。 */
   private emitCompactionCard(ok: boolean, d: Json): void {
-    const after = this.turnTokens
-      ? this.turnTokens.input + this.turnTokens.cacheRead + this.turnTokens.cacheWrite
-      : undefined;
+    const after = this.contextUsed();
     const before = this.compactionBefore;
     const window = this.entryOf(this.modelId)?.contextWindow ?? 0;
     const pct = (v: number | undefined): string => (window > 0 && v !== undefined ? ` (${Math.round((v / window) * 100)}%)` : '');
@@ -1604,6 +1651,11 @@ export class OpencodeAdapter implements EngineAdapter {
       TOOL_CARD_OPTS,
     );
     if (card) this.emit(card);
+    // **收尾即清态**（2026-10-01 真机实证）：`compactionCardId` 若留着不空，下一次
+    // **引擎自发压缩**（自动压缩，未经本端 `compact()`）会命中 `started` 分支的
+    // 「已有在跑卡」守卫而**永不建卡** —— 修孤儿卡不能把自发压缩的卡一起修没。
+    this.compactionCardId = '';
+    this.compactionBefore = undefined;
   }
 
   /**

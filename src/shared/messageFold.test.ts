@@ -7,6 +7,8 @@
 import { describe, expect, it } from 'vitest';
 
 import type { EngineEvent, PlanEntry, UnifiedMessage } from './types';
+import { PLAN_MODE_SUPPORT } from './types';
+import { ENGINE_CAPABILITIES } from './engineCapabilities';
 import { collapsePlanDocsPerTurn, foldMessages, looksLikePlanDoc, planStreamsAsText, type FoldCtx } from './messageFold';
 
 let seq = 0;
@@ -343,12 +345,62 @@ describe('planDoc 工具件（从渲染层迁入）', () => {
   it('planStreamsAsText 逐引擎显式表态', () => {
     expect(planStreamsAsText('kimi')).toBe(false);
     expect(planStreamsAsText('claude')).toBe(false);
-    expect(planStreamsAsText('opencode')).toBe(false);
     expect(planStreamsAsText('omp')).toBe(false);
     expect(planStreamsAsText('codex')).toBe(false);
     expect(planStreamsAsText('dsh')).toBe(true);
     expect(planStreamsAsText('antigravity')).toBe(true); // 冻结，保持原行为
     expect(planStreamsAsText(undefined)).toBe(true);
+  });
+
+  it('★ 与能力表同口径：planStream 声明 unsupported 的引擎必须开正文兜底（否则计划卡两头落空）', () => {
+    // 2026-10-01 收口。能力表对 unsupported 的降级说明写的是「计划以普通正文卡呈现
+    //（planStreamsAsText 兜底口径）」—— 即那张卡**只能**由本表的正文提升产出。
+    // 若这里为 false，该引擎就同时失去「专属通道」与「正文兜底」，用户拿得到方案文本
+    // 却永远看不到计划卡（opencode 曾正是此形态：v1 印象「有专属通道」沿用到 v2，
+    // 而 v2 已移除待办面）。
+    for (const e of Object.keys(PLAN_MODE_SUPPORT) as (keyof typeof PLAN_MODE_SUPPORT)[]) {
+      const face = ENGINE_CAPABILITIES[e]?.planStream;
+      if (face?.state !== 'unsupported') continue;
+      // 冻结的 antigravity 不纳入本次收口（其计划通道未核查，保持原行为）。
+      if (e === 'antigravity') continue;
+      expect(planStreamsAsText(e), `${e}: planStream=unsupported 却未开正文兜底`).toBe(true);
+    }
+  });
+
+  it('★ opencode 计划模式：无专属通道 + 开正文兜底 → 正文提升成计划卡', () => {
+    // 三处必须一致，缺一条就出不了卡。
+    expect(PLAN_MODE_SUPPORT.opencode).toBe(true); // 计划开关对用户可见
+    expect(ENGINE_CAPABILITIES.opencode.planStream.state).toBe('unsupported'); // 无专属通道
+    expect(planStreamsAsText('opencode')).toBe(true); // 故必须靠正文兜底
+    // 行为验证：planMode + 像文档的正文 → 提升为 planDoc（与既有 antigravity 用例同形状）。
+    const long = '# 方案\n\n- 先做 A\n- 再做 B';
+    const out = fold([], { type: 'text.delta', turnId: 1, text: long }, { ...ctx, planMode: true, engine: 'opencode' });
+    expect((out[0] as { planDoc?: boolean }).planDoc).toBe(true);
+  });
+
+  it('★ 流式文档在**段收尾**提升（段起点只见首个 delta，判据永不成立）', () => {
+    // 真机实测形态：方案经 107 条 text.delta 流式产出 2088 字。段起点判据只能看到
+    // 首个 delta（几个字符），`looksLikePlanDoc` 对它永远为假 —— 若只在段起点判，
+    // opencode 计划卡恒不出现（能力表却写着「计划以普通正文卡呈现」）。
+    const c = { ...ctx, planMode: true, engine: 'opencode' as const };
+    // 逐字流式：首帧只有 "#"，后续逐段追加。
+    let msgs = fold([], { type: 'text.delta', turnId: 1, text: '#' }, c);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: ' 实施方案\n\n' }, c);
+    msgs = fold(msgs, { type: 'text.delta', turnId: 1, text: '- 步骤一\n- 步骤二\n' }, c);
+    // 收尾前：还没提升（判据只在段收尾跑）。
+    expect(msgs.some((m) => m.kind === 'text' && m.planDoc)).toBe(false);
+    // 回合收尾 → 文本已完整 → 提升。
+    msgs = fold(msgs, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, c);
+    const cards = msgs.filter((m) => m.kind === 'text' && m.planDoc);
+    expect(cards).toHaveLength(1);
+    // 反向对照：非计划模式不得提升（普通回复不该被误判成计划卡）。
+    let plain = fold([], { type: 'text.delta', turnId: 1, text: '# 实施方案\n\n- 步骤一\n' }, { ...ctx, planMode: false, engine: 'opencode' });
+    plain = fold(plain, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, planMode: false, engine: 'opencode' });
+    expect(plain.some((m) => m.kind === 'text' && m.planDoc)).toBe(false);
+    // 反向对照：走专属通道的引擎（codex）不得靠正文提升。
+    let native = fold([], { type: 'text.delta', turnId: 1, text: '# 实施方案\n\n- 步骤一\n' }, { ...ctx, planMode: true, engine: 'codex' });
+    native = fold(native, { type: 'turn.ended', turnId: 1, stopReason: 'end_turn' }, { ...ctx, planMode: true, engine: 'codex' });
+    expect(native.some((m) => m.kind === 'text' && m.planDoc)).toBe(false);
   });
 
   it('collapsePlanDocsPerTurn：只留同回合最新一张', () => {

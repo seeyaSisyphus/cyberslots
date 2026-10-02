@@ -19,10 +19,12 @@ import type { OpencodeSseEvent } from './OpencodeEventHub';
 
 type Json = Record<string, unknown>;
 
-/** 私有面访问（仅测试）：SSE 入口 + 回合通道。 */
+/** 私有面访问（仅测试）：SSE 入口 + 回合通道 + 子会话模型台账 + 目录通道。 */
 type AdapterInternals = {
   onSse(evt: OpencodeSseEvent): void;
+  onDirEvent(evt: OpencodeSseEvent): void;
   runTurn(path: string, body: Json): Promise<void>;
+  childModels: Map<string, string>;
 };
 
 const hostStub = {
@@ -895,6 +897,47 @@ describe('OpencodeAdapter v2 原生 steer（delivery:"steer" + inbox.delivered �
     return { resolve: (body: string) => release(body), paths };
   }
 
+  it('★ 409 = 该 id 此前已投递过 → 按已投递处理（返 true，绝不当拒绝去重发）', async () => {
+    // 真机实证（v2.0.20）：同 id 重投必 409 `ConflictError: Prompt message ID conflicts
+    // with an existing durable record`；id 命名空间**按项目(cwd)持久**（换会话复用同 id
+    // 也 409），且与 id 格式无关、只与「是否用过」有关。
+    // 最典型来路 = 上一次 steer 超时（`api()` 超时只断客户端 socket、服务端其实已入队）
+    // 后的重试。若把 409 当「被拒绝」→ 调用方降级排队 → 同一段文本被再发一次。
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const a = makeAdapter({ respond: (path) => (path.includes('/prompt') ? { ok: false, status: 409 } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    await expect(a.adapter.steer('补一句', undefined, 'q-dup')).resolves.toBe(true);
+    // 已投递 ⇒ 不得记成「被拒绝」（否则诊断面板会把它当协议异常，掩盖真实拒绝）。
+    expect(auditSpy).not.toHaveBeenCalledWith('opencode', 'rejected-method', expect.anything(), expect.stringContaining('409'));
+    // 登记仍在：真正的确认照旧由 delivered 给出。
+    a.as.onSse(sse('session.inbox.delivered', withSid({ inboxID: 'msg_q-dup' })));
+    const confirms = of(a.events, 'steer.confirmed');
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0]!.messageId).toBe('q-dup');
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    auditSpy.mockRestore();
+    await a.adapter.dispose();
+  });
+
+  it('★ 无 id 的 409（异常冲突）仍如实记审计并返 false', async () => {
+    const { compatAudit } = await import('../compatAudit');
+    const auditSpy = vi.spyOn(compatAudit, 'record').mockImplementation(() => undefined);
+    const a = makeAdapter({ respond: (path) => (path.includes('/prompt') ? { ok: false, status: 409 } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    await expect(a.adapter.steer('补一句')).resolves.toBe(false);
+    expect(auditSpy).toHaveBeenCalledWith('opencode', 'rejected-method', expect.stringContaining('delivery=steer'), expect.stringContaining('409'));
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    auditSpy.mockRestore();
+    await a.adapter.dispose();
+  });
+
   it('★ 锚点前置：`delivered` **早于** POST 响应到达也能当场确认（无需早到兜底容器）', async () => {
     const f = deferredFetch();
     const events: EngineEvent[] = [];
@@ -1144,6 +1187,126 @@ describe('OpencodeAdapter 工具卡（v2 事件族）', () => {
     const last = upserts(a.events).filter((e) => e.toolCallId === 'call_f1').at(-1)!;
     expect(last.status).toBe('failed');
     expect(last.content?.text).toBe('命令失败');
+    await a.adapter.dispose();
+  });
+});
+
+/**
+ * 2026-10-01 真机实测审核揪出的三条「静默失效」回归锚点。
+ *
+ * 三者的共同形态：**代码看起来完全正确，但永不执行 / 留脏态 / 填不上值** ——
+ * 单看实现读不出问题，只有把「事件真的长这样」钉进测试才防得住复发。
+ */
+describe('OpencodeAdapter v2 路由与压缩卡回归（真机实测形态）', () => {
+  it('★ `form.created`（会话键嵌在 `data.form`）→ 弹模型提问卡 + awaiting（曾是死代码）', async () => {
+    // 真机抓帧：`data` 顶层**只有 form**（`Object.keys(data) === ['form']`），
+    // sessionID 在 `data.form.sessionID`。hub 的 sessionIdOf 只读顶层时该帧被判为
+    // 「全局事件」→ 只投目录订阅者 → 本 case 永不执行 → **模型提问永不弹窗**、
+    // 回合挂到 30 分钟看门狗（审核实测确认，本会话已修 sessionIdOf）。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    a.as.onSse(
+      sse('form.created', {
+        form: {
+          id: 'frm-1',
+          sessionID: S,
+          title: '选一个',
+          fields: [{ label: '你更喜欢？', options: [{ value: 'cat', label: '猫' }] }],
+        },
+      }),
+    );
+
+    const q = of(a.events, 'permission.request');
+    expect(q).toHaveLength(1);
+    expect(q[0]!.isQuestion).toBe(true);
+    expect(q[0]!.requestId).toBe('frm-1');
+    expect(q[0]!.body).toContain('你更喜欢？');
+    expect(q[0]!.options?.map((o) => o.optionId)).toEqual(['cat']);
+    expect(of(a.events, 'session.status').some((e) => e.status === 'awaiting')).toBe(true);
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('★ 子会话 `session.created` 经目录通道到达 → 卡面 model 徽标有源（不再恒空）', async () => {
+    // 真机实测：子会话模型**只出现在 `session.created`**（`session.model.selected` 只对父
+    // 会话发过），而该帧 `data.sessionID` 是**子会话 id** → hub 按会话键派发，父 adapter
+    // 只订阅父 id ⇒ 父侧收不到 → `childModels` 填不上 → 卡面 `model` 恒空。
+    // 修法：目录通道上补收 `parentID === 本会话` 的 announce。
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+
+    a.as.onDirEvent(
+      sse('session.created', {
+        sessionID: 'child-1',
+        parentID: S,
+        agent: 'explore',
+        model: { providerID: 'p1', modelID: 'm1' },
+      }),
+    );
+    expect(a.as.childModels.get('child-1')).toBe('p1/m1');
+
+    // 别会话的子会话 announce 不得串进本适配器（目录级通道是广播的）。
+    a.as.onDirEvent(
+      sse('session.created', { sessionID: 'child-x', parentID: 'other', model: { providerID: 'p1', modelID: 'm1' } }),
+    );
+    expect(a.as.childModels.has('child-x')).toBe(false);
+
+    await a.adapter.dispose();
+  });
+
+  it('★ `compact()` + 引擎 `compaction.started` → 只建一张卡，收尾闭合同一张（无孤儿）', async () => {
+    // 真机实测：`compact()` 先发 `compact-<t1>`，引擎 `started` 又建 `compact-<t2>` 并覆盖
+    // `compactionCardId`，收尾只认 t2 → **t1 永久 in_progress**（连做两次压缩孤儿 2 张）。
+    const a = makeAdapter({ respond: (path) => (path.includes('/compact') ? { ok: true, body: '{}' } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    await a.adapter.compact();
+    const started = upserts(a.events).filter((e) => e.toolKind === 'compact');
+    expect(started).toHaveLength(1);
+    const cardId = started[0]!.toolCallId;
+
+    // 引擎的 started 到达：复用本端卡，不另建。
+    a.as.onSse(sse('session.compaction.started', withSid()));
+    expect(upserts(a.events).filter((e) => e.toolKind === 'compact')).toHaveLength(1);
+
+    a.as.onSse(sse('session.compaction.ended', withSid()));
+    const cards = upserts(a.events).filter((e) => e.toolKind === 'compact');
+    const done = cards.at(-1)!;
+    expect(done.toolCallId).toBe(cardId); // 收尾闭合的就是起跑那张 → 无孤儿
+    expect(done.status).toBe('completed');
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
+    await a.adapter.dispose();
+  });
+
+  it('★ 压缩收尾即清态：引擎**自发**压缩（未经 `compact()`）仍会建卡', async () => {
+    // 修孤儿卡不能把自发压缩的卡一起修没：若 `compactionCardId` 收尾后不清，下一次
+    // 引擎自发压缩会命中「已有在跑卡」守卫而永不建卡（自动压缩全程无提示）。
+    const a = makeAdapter({ respond: (path) => (path.includes('/compact') ? { ok: true, body: '{}' } : {}) });
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+
+    await a.adapter.compact();
+    a.as.onSse(sse('session.compaction.ended', withSid()));
+    const afterFirst = upserts(a.events).filter((e) => e.toolKind === 'compact').length;
+
+    // 引擎自发压缩（没有本端 compact() 起跑帧）。
+    a.as.onSse(sse('session.compaction.started', withSid()));
+    const cards = upserts(a.events).filter((e) => e.toolKind === 'compact');
+    expect(cards.length).toBe(afterFirst + 1);
+    expect(cards.at(-1)!.status).toBe('in_progress');
+
+    a.as.onSse(sse('session.execution.succeeded', withSid()));
+    await p;
     await a.adapter.dispose();
   });
 });
