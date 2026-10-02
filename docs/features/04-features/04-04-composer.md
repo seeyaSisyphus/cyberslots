@@ -84,4 +84,13 @@
   - **两个易漏点（均已踩过并修）** —— ① **调用点不止 `onPaste`**：应用内「复制提问」回粘走 `pasteHtmlFragment`，其**真实文本节点可携带整段正文**（`MessageItem` 的 `escapeHtml` 不转义 `\n`，全文落在一个 text node），只改 `onPaste` 会让「复制长回答 → 粘回」仍假死（实测 3000 行 82.7 秒 → 修复后 36.8ms）。但该函数里插**换行哨兵**的调用必须留 `insertText`：实测 `insertHTML('<br>')` 在**已有内容之后**不产生换行（会把两行粘连），故按「哨兵 vs 真实文本」拆成 `putRaw` / `putText` 两个函数，后者才走批量通道。② **jsdom 没有 `execCommand`**（实测 `document.execCommand is not a function`），单测只能锁「通道选择与载荷形状」，真实行为必须用真实 Chromium 探针；**接线要单独锚点** —— 只测函数本体时把调用点改回 `insertText` 仍全绿，那正是回归形态（本仓有「测试说绿、接线整段消失」前科）。
   - **验证** —— 真实 Chromium 探针（`probes/_chip-paste/`：`_chip-paste-probe.cjs` 驱动线上组件真实 `onPaste` + `_channel-lab.cjs` 三通道对照 + `_edge-lab.cjs` 边界等价）改动前后**同环境对照**：**606 行 3042.6ms → 21.1ms（144×）**、**1206 行 13788.7ms → 22.6ms（610×）**，全量 **16386 行 / 467KB 仅 173.9ms**（行数翻倍耗时翻倍 = 回到线性）；保真 **6 例修复、0 例回归**；行为等价逐项一致（继续打字 / 选区替换 / 中间插入 / 大规模粘贴后光标落末尾 / 粘贴后原生撤销可用且可分离）。单测 `ChipInput.paste.test.tsx` **12 例**（函数本体 9 + 真实 paste 事件接线 3），**7 个变异全部报红**（含 2 个接线变异）；ChipInput 四文件 21 例、Composer 全套 29 例全绿。**探针保真注意**：探针 HTML 必须复刻线上 `white-space: pre-wrap`，首版漏该样式导致连续空格被折叠、一度误报「首行缩进变成 nbsp」（实际 DOM 层两通道逐字节相同）。
 
+- **桌面端模型选择器多 Provider 样式优化与吸顶导航（2026-10-02 追加，功能设计遗漏与视觉体验收口，契约 102 / 契约 259，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **痛点与现象**：用户在桌面端使用 opencode、omp 等具有多 Provider 分组的引擎时反馈「模型选择器多 provider 的，桌面样式不如手机端呢。然后不要最底下 opencode 的小字说连接更多 providerxxx」。排查确认：桌面端二级模型列表（`cardView === 'models'`）定宽仅 `w-[276px]` 导致长模型名与标签逼仄拥挤；且将「返回」与搜索框包裹在 `overflow-y-auto` 滚动区内，向下滚动列表时 Header 整体滚出视口，导致无法返回与搜索失联；列表项采用贴边直角按钮破坏外框圆角；组头无视觉分割层级；底部残留 opencode 命令行注脚。
+  - **改法（`src/renderer/src/components/Composer.tsx`）**：
+    - **① 固顶吸顶导航栏（Header 防滚出）**：将「返回」按钮与搜索框抽离出列表滚动容器，升格为顶层 `shrink-0 border-b border-line/60 px-2.5 pb-2 pt-1.5` 吸顶导航条，列表滚动时导航条恒定可见；子代理列表（`subagents`）同构优化。
+    - **② 排版尺寸与同心圆角规范化**：浮层宽度扩展为舒展的 `w-[320px]`；列表滚动区挂载 `px-1.5 py-1`，模型项升级为 `rounded-xl px-2.5 py-1.5`，符合契约 259 几何同心公式（外框 18px 配内层 12px），消除 hover 破坏外框圆角的视觉缺陷。
+    - **③ 多 Provider 分组视觉升级**：非首组顶部增加轻柔分隔微细线与留白（`mt-1.5 pt-2 border-t border-line/30`）；组头采用两端排版（左侧 Provider 友好大写名称，右侧轻量微弱显示该组可用模型数量 `tabular-nums`），层次分明。
+    - **④ 选中状态精致化**：当前选中的模型项（`m === activeId`）采用淡金底衬（`bg-accent-soft text-accent font-medium`），并在右侧显式展示 `<Check size={13} className="shrink-0 text-accent" strokeWidth={2.5} />` 勾号标记，一目了然；单列表引擎（Codex / Claude / Kimi / Dsh 等）统一复用该套精致项。
+    - **⑤ 彻底移除底部连接引导小字**：移除 opencode 列表底部硬编码的 `ocConnectMore` / `opencode auth login` 提示区块，列表底部保持纯净无噪音。
+  - **验证**：自动化测试 `Composer.modelPicker.test.tsx` 新增 2 组用例覆盖多 Provider 分组、数量计数、选中勾号、吸顶返回跳转及无底部小字；契约 203 可失败性反例自检通过；真实 Electron 探针 `scripts/_model-picker-probe.cjs` 渲染截屏确认视觉质感完全对齐移动端。
 > [← 返回总览](../index.md)

@@ -17,6 +17,9 @@ type Json = Record<string, unknown>;
 export type NotificationHandler = (method: string, params: Json) => void;
 export type ServerRequestHandler = (method: string, params: Json) => Promise<unknown>;
 
+/** stdout 行缓冲硬上限（字符）：畸形/洪水输出长期不含换行时的堆保护闸。 */
+const MAX_STDOUT_BUFFER_CHARS = 8 * 1024 * 1024;
+
 /** 带错误码的 RPC 错误 — 上层可精确判 -32601（Method not found）降级。 */
 export class RpcError extends Error {
   constructor(message: string, readonly code?: number) {
@@ -81,6 +84,12 @@ export class NdjsonRpc {
   }
 
   private feed(chunk: string): void {
+    // 行缓冲硬上限：畸形/洪水输出若长期不含换行会让 buffer 无界增长（撑爆主进程堆）。
+    // 超限即截断保留尾部（帧首已被破坏，保留最近内容更可能解析出后续合法帧）。
+    if (this.buffer.length > MAX_STDOUT_BUFFER_CHARS) {
+      this.buffer = this.buffer.slice(-MAX_STDOUT_BUFFER_CHARS / 2);
+      compatAudit.record('codex', 'parse-error', 'stdout-buffer-overflow');
+    }
     this.buffer += chunk;
     let idx: number;
     while ((idx = this.buffer.indexOf('\n')) >= 0) {
