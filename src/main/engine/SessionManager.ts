@@ -5192,10 +5192,6 @@ export class SessionManager {
     if (archived && this.raceActiveForHost(sessionId)) {
       throw new Error(L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'));
     }
-    // 名下有**进行中**赛马的宿主不可归档（主进程兜底）：赛马照跑而宿主从侧栏
-    // 消失，结果卡回流无处可见、用户也找不到入口处理。渲染层三处（ChatView /
-    // Sidebar / chatStore）与手机 RPC 都拦了，唯独桌面 IPC 直通本方法 —— 这里
-    // 补上，防未来新入口绕过（经注入回调查，避免与 RaceManager 成环）。
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
     if (archived) {
