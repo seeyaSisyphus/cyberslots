@@ -18,7 +18,7 @@ import type { RaceGroup, RaceRole, RaceRoleConfig, RaceStage, RacerRole } from '
 import { RACER_ROLES } from '@shared/race';
 import type { UnifiedMessage } from '@shared/types';
 
-import { raceRoleKey, useT } from '../../i18n';
+import { raceRoleKey, raceRoleShortKey, useT } from '../../i18n';
 import { useChatStore } from '../../store/chatStore';
 import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
@@ -289,7 +289,7 @@ function RacePitChip({
           )}
         </span>
         <span className={`race-pit-badge ${status === 'done' || status === 'finished' ? 'text-accent' : 'text-ink-soft'}`}>
-          {roleLabel.slice(-1)}
+          {t(raceRoleShortKey(role))}
         </span>
         {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
         <span className="shrink-0 text-[11.5px] font-semibold text-ink">{roleLabel}</span>
@@ -303,7 +303,7 @@ function RacePitChip({
 }
 
 
-/** 阶段计时：live 时每秒走针；回看只读不续跑计时。 */
+/** 阶段计时：有 AI 在跑（since 非空）时每秒走针；等人工/回看不续跑计时。 */
 function StageElapsed({ since, live }: { since?: number; live: boolean }): JSX.Element | null {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {

@@ -7,8 +7,7 @@
  */
 
 import { useEffect, useMemo, useState, type CSSProperties } from 'react';
-import { ArrowLeft, ArrowUpRight, ChevronRight } from 'lucide-react';
-
+import { ArrowLeft, ArrowUpRight, ChevronRight, Eye, MessageSquarePlus } from 'lucide-react';
 import { useT } from '../i18n';
 import { useRemoteStore } from '../store/remoteStore';
 import { EngineIcon } from './EngineIcon';
@@ -19,6 +18,7 @@ import type { OpenLocalFile } from './MobileMdLink';
 import { haptics } from '../services/haptics';
 import type { MobileMsgKey } from '../i18n/types';
 import type {
+  RemoteRaceArtifactKind,
   RemoteRaceGroup,
   RemoteRaceRole,
   RemoteRaceRoleView,
@@ -29,6 +29,114 @@ import { isTerminalStage, raceResumeDirectly, raceTerminalNeedsAttention, stageA
 import { formatRaceArtifactSnippet } from '@shared/selectionChips';
 import { rpcErrorMessage } from '../rpc/errors';
 export type MobileRaceTone = 'running' | 'attention' | 'error' | 'done';
+
+export interface MobileRaceArtifactEntry {
+  kind: RemoteRaceArtifactKind;
+  title: string;
+  roleLabel?: string;
+  icon: string;
+}
+
+/** 移动端赛马完赛产物清单提取（与桌面端 getRaceArtifactEntries 同构）。 */
+export function getMobileRaceArtifactEntries(
+  race: RemoteRaceGroup,
+  t: (key: MobileMsgKey, params?: Record<string, string | number>) => string,
+): MobileRaceArtifactEntry[] {
+  const entries: MobileRaceArtifactEntry[] = [];
+  if (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0) {
+    entries.push({
+      kind: 'finalPlan',
+      title: `${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`,
+      roleLabel: t('raceRoleJudge'),
+      icon: '📋',
+    });
+  }
+  if (race.artifacts?.planA) {
+    entries.push({
+      kind: 'planA',
+      title: t('raceArtifactPlan', { letter: 'A' }),
+      roleLabel: race.roles.racerA ? `${race.roles.racerA.engine}` : undefined,
+      icon: '🏎️',
+    });
+  }
+  if (race.artifacts?.planB) {
+    entries.push({
+      kind: 'planB',
+      title: t('raceArtifactPlan', { letter: 'B' }),
+      roleLabel: race.roles.racerB ? `${race.roles.racerB.engine}` : undefined,
+      icon: '🏎️',
+    });
+  }
+  if (race.artifacts?.planC && race.roles?.racerC) {
+    entries.push({
+      kind: 'planC',
+      title: t('raceArtifactPlan', { letter: 'C' }),
+      roleLabel: `${race.roles.racerC.engine}`,
+      icon: '🏎️',
+    });
+  }
+  if (race.artifacts?.rebuttalA) {
+    entries.push({
+      kind: 'rebuttalA',
+      title: t('raceArtifactRebuttal', { letter: 'A' }),
+      roleLabel: t('raceRoleRacerA'),
+      icon: '⚔️',
+    });
+  }
+  if (race.artifacts?.rebuttalB) {
+    entries.push({
+      kind: 'rebuttalB',
+      title: t('raceArtifactRebuttal', { letter: 'B' }),
+      roleLabel: t('raceRoleRacerB'),
+      icon: '⚔️',
+    });
+  }
+  if (race.artifacts?.rebuttalC && race.roles?.racerC) {
+    entries.push({
+      kind: 'rebuttalC',
+      title: t('raceArtifactRebuttal', { letter: 'C' }),
+      roleLabel: t('raceRoleRacerC'),
+      icon: '⚔️',
+    });
+  }
+  // 准入与抽屉 Tab 同口径（hasBody || issues）：仅有 audit 壳而无正文无 issues 时
+  // 不出行 —— 否则点「查看」进抽屉找不到对应 Tab（死行）。
+  if (race.audit?.hasBody || race.audit?.issues?.length) {
+    entries.push({
+      kind: 'audit',
+      title: t('raceStageAuditing'),
+      roleLabel: race.audit.passed ? t('raceResultAuditPassed') : t('raceResultAuditFailed'),
+      icon: '🛡️',
+    });
+  }
+  if (race.preJudgeRecommendation) {
+    entries.push({
+      kind: 'preJudgeDetail',
+      title: t('racePreJudgeDetail'),
+      roleLabel: race.preJudgeRecommendation.summary,
+      icon: '⚖️',
+    });
+  }
+  return entries;
+}
+
+/**
+ * 审计正文的本地摘要兜底（正文经 race.artifact 拉取；主进程只回正文本身，
+ * 空正文归一为空串 → 客户端必须自备摘要，否则 issues-only 审计会显示空态）。
+ * 手机端 locale 由设备决定，服务端无从合成用户可见文案，故摘要在客户端生成。
+ * RacePage 产物抽屉与 Rail 产物抽屉共用同一份（防两处漂移）。
+ */
+export function auditSummaryFallback(
+  audit: { passed: boolean; issues: readonly string[] } | undefined,
+  t: (key: MobileMsgKey, params?: Record<string, string | number>) => string,
+): string | undefined {
+  if (!audit) return undefined;
+  if (audit.issues.length > 0) {
+    return `## ${t('raceAuditSummaryFailedTitle')}\n\n### ${t('raceAuditSummaryIssues')}\n\n${audit.issues.map((it) => '- ' + it).join('\n')}`;
+  }
+  if (audit.passed) return `## ${t('raceAuditSummaryPassedTitle')}\n\n✓ ${t('raceAuditSummaryPassedBody')}`;
+  return `## ${t('raceAuditSummaryFailedTitle')}\n\n${t('raceAuditSummaryNoIssues')}`;
+}
 
 export function findSessionRole(race: RemoteRaceGroup | undefined, sessionId: string): RemoteRaceRole | undefined {
   if (!race) return undefined;
@@ -267,10 +375,9 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   const resumeRace = useRemoteStore((s) => s.resumeRace);
   const showToast = useRemoteStore((s) => s.showToast);
   const [open, setOpen] = useState(false);
-  const [viewPlan, setViewPlan] = useState(false);
+  const [viewArtifactKind, setViewArtifactKind] = useState<RemoteRaceArtifactKind | null>(null);
 
   const race = useMemo(() => activeMobileRace(races, sessionId), [races, sessionId]);
-
   // P0 轮询：5s 一次。race.updated 推送接入后改为事件驱动，轮询降为 30s 兜底。
   useEffect(() => {
     void refreshRaces(sessionId);
@@ -279,7 +386,11 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   }, [sessionId, refreshRaces]);
 
   useEffect(() => {
-    if (!race) setOpen(false);
+    // 换场（race.id 变化，含赛马消失 → undefined）：收起折叠区并关闭产物抽屉。
+    // 残留的 viewArtifactKind 会把上一场的产物类别套在新赛马上（抽屉标题按新场
+    // artifacts.find 取，类别可能不存在 → 空标题 + 空正文），且抽屉会无故弹开。
+    setOpen(false);
+    setViewArtifactKind(null);
   }, [race?.id]);
 
   const [now, setNow] = useState(() => Date.now());
@@ -293,6 +404,11 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
 
   // 当前会话在赛马里的角色槽位：hook 必须在 early return 之前无条件执行（React Hook 规则）。
   const currentRole = useMemo(() => (race ? findSessionRole(race, sessionId) : null), [race, sessionId]);
+  const isDonePlan = Boolean(race && isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0));
+  const artifacts = useMemo(
+    () => (race && isDonePlan ? getMobileRaceArtifactEntries(race, t) : []),
+    [race, isDonePlan, t],
+  );
   // 一键继续的在途态：同 hook 规则，必须在 `if (!race) return null` 之前声明。
   const [resuming, setResuming] = useState(false);
 
@@ -336,7 +452,6 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
   const elapsedMs = stageAccumulatedMs + liveMs;
   const elapsed = elapsedMs > 0 ? fmtElapsedClock(elapsedMs) : null;
   const roles = mobileRaceRolesForStage(race, race.stage);
-  const isDonePlan = isTerminalStage(race.stage) && (race.hasFinalPlan || (race.finalPlanVersion ?? 0) > 0);
 
   const handleOpenRace = (): void => {
     haptics.impact('light');
@@ -345,13 +460,41 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
 
   const handleRowClick = (): void => {
     haptics.impact('light');
-    if (isDonePlan) {
-      setViewPlan(true);
-    } else {
-      setOpen((v) => !v);
-    }
+    setOpen((v) => !v);
   };
 
+  const handleQuoteKind = (kind: RemoteRaceArtifactKind, itemTitle: string): void => {
+    const key = `${race.id}:${kind}`;
+    const cached = useRemoteStore.getState().raceArtifacts[key];
+    if (cached) {
+      handleQuote(cached, itemTitle);
+      return;
+    }
+    // 顺序铁律：缓存 → **先拉全文** → 失败才降级本地摘要。反序（先摘要）会让
+    // 「引用」永远只拿到 issues 列表 / 一行 summary，审计报告全文与初审详情
+    // 正文永远进不了草稿（引用本意就是全文）。
+    void useRemoteStore.getState().loadRaceArtifact(race.id, kind).then((ok) => {
+      const loaded = useRemoteStore.getState().raceArtifacts[key];
+      if (ok && loaded) {
+        handleQuote(loaded, itemTitle);
+        return;
+      }
+      // 拉取失败：退到本地已有摘要（audit → 与抽屉同源的摘要文档；preJudge →
+      // summary），两者都没有才如实报失败。
+      if (kind === 'audit') {
+        const summary = auditSummaryFallback(race.audit, t);
+        if (summary) {
+          handleQuote(summary, itemTitle);
+          return;
+        }
+      }
+      if (kind === 'preJudgeDetail' && race.preJudgeRecommendation?.summary) {
+        handleQuote(race.preJudgeRecommendation.summary, itemTitle);
+        return;
+      }
+      showToast(t('raceArtifactLoadFailed'));
+    });
+  };
   const handleBackToHost = (): void => {
     haptics.impact('light');
     if (race.parentSessionId) location.hash = `session/${race.parentSessionId}`;
@@ -464,68 +607,128 @@ export default function MobileRaceStatusPill({ sessionId, onOpenFile }: {
       <div className={`collapsible ${open ? 'open' : ''}`}>
         <div>
           <div className="space-y-1 px-3 pb-2 pt-1 border-t" style={{ borderColor: 'color-mix(in srgb, var(--line) 40%, transparent)' }}>
-            {roles.map((role) => {
-              const view = race.roleViews[role];
-              const cfg = race.roles[role];
-              const hasSession = !!race.sessions[role];
-              const status = mobileMemberStatus(view, hasSession);
-              const statusText =
-                status === 'finished'
-                  ? `${t('racePillFinished')} 🏁`
-                  : status === 'running'
-                    ? t('racePillRunningShort')
-                    : status === 'stopped'
-                      ? t('racePillStopped')
-                      : t('racePillWaiting');
-              return (
-                <div
-                  key={role}
-                  onClick={handleOpenRace}
-                  className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:bg-bg-hover cursor-pointer"
-                >
-                  <span
-                    className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold"
-                    style={{
-                      border: '1px solid var(--line)',
-                      background: 'var(--bg-input)',
-                      color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
-                    }}
+            {isDonePlan ? (
+              <div className="space-y-1">
+                {artifacts.map((a) => (
+                  <div
+                    key={a.kind}
+                    className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] hover:bg-bg-hover transition"
                   >
-                    {t(MOBILE_ROLE_SHORT_KEYS[role])}
-                  </span>
-                  {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
-                  <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
-                    {t(MOBILE_ROLE_KEYS[role])}
-                  </span>
-                  <span
-                    className="shrink-0 text-[10px]"
-                    style={{
-                      color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)',
-                      fontWeight: status === 'running' ? 500 : 400,
-                    }}
+                    <span className="text-[12px] leading-none shrink-0">{a.icon}</span>
+                    <span className="shrink-0 font-medium text-ink max-w-[130px] truncate">{a.title}</span>
+                    {a.roleLabel && (
+                      <span
+                        className="shrink-0 rounded px-1 py-0.2 text-[9px] text-ink-faint"
+                        style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                      >
+                        {a.roleLabel}
+                      </span>
+                    )}
+                    <span className="min-w-0 flex-1" />
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        haptics.impact('light');
+                        setViewArtifactKind(a.kind);
+                      }}
+                      className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-[10px] text-ink-soft active:bg-bg-hover transition active:scale-95"
+                      style={{ border: '1px solid var(--line)', background: 'var(--bg-input)' }}
+                    >
+                      <Eye size={10} />
+                      <span>{t('raceArtifactView')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        haptics.impact('light');
+                        handleQuoteKind(a.kind, a.title);
+                      }}
+                      className="flex h-5 shrink-0 items-center gap-0.5 rounded px-1.5 text-[10px] font-medium text-accent active:bg-accent/20 transition active:scale-95"
+                      style={{ background: 'color-mix(in srgb, var(--accent) 12%, transparent)' }}
+                    >
+                      <MessageSquarePlus size={10} />
+                      <span>{t('raceQuoteToChat')}</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              roles.map((role) => {
+                const view = race.roleViews[role];
+                const cfg = race.roles[role];
+                const hasSession = !!race.sessions[role];
+                const status = mobileMemberStatus(view, hasSession);
+                const statusText =
+                  status === 'finished'
+                    ? `${t('racePillFinished')} 🏁`
+                    : status === 'running'
+                      ? t('racePillRunningShort')
+                      : status === 'stopped'
+                        ? t('racePillStopped')
+                        : t('racePillWaiting');
+                return (
+                  <div
+                    key={role}
+                    onClick={handleOpenRace}
+                    className="flex items-center gap-2 rounded-lg px-2 py-1 text-[11px] active:bg-bg-hover cursor-pointer"
                   >
-                    {statusText}
-                  </span>
-                  <span className="min-w-0 flex-1 truncate text-[10px]" style={{ color: 'var(--ink-faint)' }}>
-                    {view?.activity ?? ''}
-                  </span>
-                </div>
-              );
-            })}
+                    <span
+                      className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold"
+                      style={{
+                        border: '1px solid var(--line)',
+                        background: 'var(--bg-input)',
+                        color: status === 'finished' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-soft)',
+                      }}
+                    >
+                      {t(MOBILE_ROLE_SHORT_KEYS[role])}
+                    </span>
+                    {cfg && <EngineIcon engine={cfg.engine} size={12} className="shrink-0 text-ink-faint" />}
+                    <span className="shrink-0 font-semibold" style={{ color: 'var(--ink)' }}>
+                      {t(MOBILE_ROLE_KEYS[role])}
+                    </span>
+                    <span
+                      className="shrink-0 text-[10px]"
+                      style={{
+                        color: status === 'running' ? 'var(--accent)' : status === 'stopped' ? 'var(--warn)' : 'var(--ink-faint)',
+                        fontWeight: status === 'running' ? 500 : 400,
+                      }}
+                    >
+                      {statusText}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-[10px]" style={{ color: 'var(--ink-faint)' }}>
+                      {view?.activity ?? ''}
+                    </span>
+                  </div>
+                );
+              })
+            )}
           </div>
         </div>
       </div>
 
-      {/* 最终方案查看器抽屉 */}
+      {/* 产物正文查看抽屉：点击具体产物的查看时弹出 */}
       {isDonePlan && (
         <RaceArtifactSheet
           race={race}
           raceId={race.id}
-          kind={viewPlan ? 'finalPlan' : null}
-          title={`${t('raceFinalPlanTitle')}${race.finalPlanVersion ? ` v${race.finalPlanVersion}` : ''}`}
+          kind={viewArtifactKind}
+          title={
+            viewArtifactKind
+              ? artifacts.find((a) => a.kind === viewArtifactKind)?.title ?? ''
+              : ''
+          }
+          fallbackText={
+            viewArtifactKind === 'audit'
+              ? auditSummaryFallback(race.audit, t)
+              : viewArtifactKind === 'preJudgeDetail'
+                ? race.preJudgeRecommendation?.summary
+                : undefined
+          }
           roleConfig={race.roles.judge}
           onQuote={handleQuote}
-          onClose={() => setViewPlan(false)}
+          onClose={() => setViewArtifactKind(null)}
           onOpenFile={onOpenFile}
         />
       )}

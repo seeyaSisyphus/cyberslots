@@ -619,7 +619,7 @@ export interface RemoteRaceResult {
  *  session.selectionSnapshot 按需拉取。 */
 export interface RemoteSelectionRef {
   id: string;
-  kind: 'code' | 'terminal' | 'annotation';
+  kind: 'code' | 'terminal' | 'annotation' | 'race_artifact';
   marker: string;
   name: string;
   rangeLabel?: string;
