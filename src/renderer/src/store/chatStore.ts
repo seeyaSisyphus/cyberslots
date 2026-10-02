@@ -7,6 +7,9 @@
 import { create } from 'zustand';
 
 import { useRaceStore } from './raceStore';
+// 瞬态操作反馈统一出口（契约 306）：失败/回执这类**一次性 UI 反馈**绝不落消息流，
+// 一律走全局轻量 Toast（严禁 announceSystem → sessionAppendNote 持久化落盘）。
+import { showToast } from './toastStore';
 // 非 hook 取词（store 内没有 React 上下文）：i18n.ts 反向 import 本 store 的
 // useChatStore.getState()，但只在 translate() 调用时读取 —— 初始化期互不触碰，
 // 循环 import 安全；本文件不新增任何顶层 useChatStore 依赖。
@@ -3256,7 +3259,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       rlog.error('chat', 'sessionForkEngine ipc failed', { sessionId: id, engine }, err);
       const raw = err instanceof Error ? err.message : String(err);
       const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      announceSystem(id, `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`);
+      showToast({ message: `⚠ 切换引擎失败：${(m?.[1] || raw).trim()}`, kind: 'warn' });
     } finally {
       set({ creating: false, creatingEngine: null, engineSwitch: null });
     }
@@ -3293,7 +3296,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         const raw = err instanceof Error ? err.message : String(err);
         const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
         // 走 i18n（契约 206）：与移动端同键同占位符（无占位符），细节换行附在第二行。
-        announceSystem(id, `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`);
+        showToast({ message: `${translate('engineSwitchPrecheckFailed')}\n${(m?.[1] || raw).trim()}`, kind: 'warn' });
       }
       if (plan?.tier === 'over') {
         // 不创建任何会话：把「有损裁剪」这个决定交还用户。**预检锁由 finally 释放** ——
@@ -3322,7 +3325,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
   },
 
   /** 决策框选「正文全留」：显式有损交接（用户自己选的档位，不是我们替他选的）→
-   *  真正 fork 并清决策态。清态放在 fork 之前：fork 失败时公告走 announceSystem，
+   *  真正 fork 并清决策态。清态放在 fork 之前：fork 失败时 Toast 已弹出，
    *  弹窗不该继续挂着（否则用户会以为还没执行）。
    *  2026-09-27：原先并列的「仅带最近 N 轮」已按用户口径删除（整轮丢弃正文）。 */
   /** 决策框选「正文全留」（唯一有损档）：取舍由主进程按预检同一个
@@ -3342,7 +3345,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     // **不发必败 IPC**，直接给明确文案（`!== false` 与移动端同解；undefined =
     // 会话未启动过，按支持处理，启动后快照纠正）。
     if (get().sessions.find((m) => m.id === activeSessionId)?.capabilities?.compact === false) {
-      announceSystem(activeSessionId, `⚠️ ${translate('compactUnsupported')}`);
+      showToast({ message: `⚠️ ${translate('compactUnsupported')}`, kind: 'warn' });
       return;
     }
     // 支持引擎的失败仍显性提示（剥掉 ipcRenderer.invoke 的包装前缀取主进程原消息）。
@@ -3351,7 +3354,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       const raw = err instanceof Error ? err.message : String(err);
       const m = /Error invoking remote method '[^']+':\s*(?:Error:\s*)?([\s\S]*)$/.exec(raw);
-      announceSystem(activeSessionId, `⚠️ ${(m?.[1] || raw).trim()}`);
+      showToast({ message: `⚠️ ${(m?.[1] || raw).trim()}`, kind: 'warn' });
     }
   },
 
@@ -3677,21 +3680,22 @@ export const useChatStore = create<ChatState>((set, get) => ({
       const res = await window.cyberslots.sessionCancel(sessionId);
       if (res?.goalPauseFailed) {
         const lang = get().settings?.language ?? 'zh';
-        announceSystem(
-          sessionId,
-          lang === 'zh'
-            ? '⚠ 已发停止，但 goal 暂停失败：引擎可能自动续跑；若再次运行请再点一次停止。'
-            : '⚠ Stop sent, but goal pause failed — the engine may auto-continue; press stop again if it resumes.',
-        );
+        showToast({
+          message:
+            lang === 'zh'
+              ? '⚠ 已发停止，但 goal 暂停失败：引擎可能自动续跑；若再次运行请再点一次停止。'
+              : '⚠ Stop sent, but goal pause failed — the engine may auto-continue; press stop again if it resumes.',
+          kind: 'warn',
+        });
       }
     } catch (err) {
       // 中止被引擎拒绝/请求失败必须显性化 — 静默吞掉的话「点停止没反应」无从排查。
       failed = true;
       const emsg = err instanceof Error ? err.message : String(err);
-      announceSystem(
-        sessionId,
-        (get().settings?.language ?? 'zh') === 'zh' ? `⚠ 中止失败：${emsg}` : `⚠ Cancel failed: ${emsg}`,
-      );
+      showToast({
+        message: (get().settings?.language ?? 'zh') === 'zh' ? `⚠ 中止失败：${emsg}` : `⚠ Cancel failed: ${emsg}`,
+        kind: 'warn',
+      });
     } finally {
       // 请求本身失败 → 立刻复位，允许用户重试；只有请求成功才进入「等待引擎收尾」。
       if (failed) {
@@ -3712,12 +3716,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         setTimeout(() => {
           if (!get().cancelling[sessionId]) return;
           const lang = get().settings?.language ?? 'zh';
-          announceSystem(
-            sessionId,
-            lang === 'zh'
-              ? '⚠ 引擎长时间未确认停止（回合可能仍在运行）；按钮已恢复，可再次停止或检查引擎。'
-              : '⚠ Engine did not confirm the stop for a long time (the turn may still be running); the button is back — stop again or check the engine.',
-          );
+          showToast({
+            message:
+              lang === 'zh'
+                ? '⚠ 引擎长时间未确认停止（回合可能仍在运行）；按钮已恢复，可再次停止或检查引擎。'
+                : '⚠ Engine did not confirm the stop for a long time (the turn may still be running); the button is back — stop again or check the engine.',
+            kind: 'warn',
+          });
           clearCancelling(set, sessionId);
         }, 15_000),
       );
@@ -3730,12 +3735,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
     } catch (err) {
       // 跳过请求失败要显性化；历史批若还在跑，按钮仍可再次点击。
       const emsg = err instanceof Error ? err.message : String(err);
-      announceSystem(
-        sessionId,
-        (get().settings?.language ?? 'zh') === 'zh'
-          ? `⚠ 跳过历史图片转写失败：${emsg}`
-          : `⚠ Failed to skip history image transcription: ${emsg}`,
-      );
+      showToast({
+        message:
+          (get().settings?.language ?? 'zh') === 'zh'
+            ? `⚠ 跳过历史图片转写失败：${emsg}`
+            : `⚠ Failed to skip history image transcription: ${emsg}`,
+        kind: 'warn',
+      });
     }
   },
 
@@ -3778,12 +3784,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }));
         get().hydrateSession(sessionId, { force: true });
       }
-      announceSystem(
-        sessionId,
-        (get().settings?.language ?? 'zh') === 'zh'
-          ? `⚠ 回退失败：${emsg}`
-          : `⚠ Undo failed: ${emsg}`,
-      );
+      showToast({
+        message:
+          (get().settings?.language ?? 'zh') === 'zh'
+            ? `⚠ 回退失败：${emsg}`
+            : `⚠ Undo failed: ${emsg}`,
+        kind: 'warn',
+      });
       throw err;
     } finally {
       set((s) => ({ undoing: { ...s.undoing, [sessionId]: false } }));
@@ -3837,7 +3844,8 @@ export const useChatStore = create<ChatState>((set, get) => ({
         }));
       }
       // 引擎拒绝/请求失败必须显性化 — 静默吞掉的话「切模型没反应」无从排查。
-      announceSystem(sessionId, `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`);
+      // 但它是**一次性操作反馈**（非会话事实），走瞬态 Toast 而非消息流落盘（契约 306）。
+      showToast({ message: `⚠ 切换模型失败（${modelId}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
     }
   },
 
@@ -3850,7 +3858,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
         // 设置页，主进程同口径也会抛错。这里**不再**替用户写 settings.subagentRoles
         // ——那把「会话内选一个模型」放大成整引擎角色表写入（跨端并发还会回滚另一端），
         // 且内置角色未存过时 map 不到任何行、整表原样写回等于静默无操作。
-        announceSystem(sessionId, '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改');
+        showToast({ message: '该引擎的子代理模型是引擎级设置，请在设置页「子代理角色」中修改', kind: 'warn' });
         return;
       }
       const prev = meta.subagentOverrides?.[engine]?.[slug];
@@ -3902,7 +3910,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
             },
           }));
         }
-        announceSystem(sessionId, `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`);
+        showToast({ message: `⚠ 设置子代理模型失败（${slug}）：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
       }
     },
 
@@ -3921,7 +3929,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, current: effective } }));
     } catch (err) {
       // Same as setModel: surface failures without optimistic UI updates.
-      announceSystem(activeSessionId, `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({ message: `⚠ 切换权限模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
       return;
     }
   },
@@ -3944,7 +3952,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       mutateUi(set, activeSessionId, (ui) => ({ ...ui, modes: { ...ui.modes, planMode: effective } }));
     } catch (err) {
       // Same as setMode: surface failures without optimistic UI updates.
-      announceSystem(activeSessionId, `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`);
+      showToast({ message: `⚠ 切换计划模式失败：${err instanceof Error ? err.message : String(err)}`, kind: 'warn' });
       return;
     }
   },
@@ -4270,12 +4278,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
     try {
       await window.cyberslots.sessionGoalControl(activeSessionId, action);
     } catch (err) {
-      // 失败显性化到消息流 — 静默吞掉「点了没反应」无从排查。
+      // 失败显性化 — 静默吞掉「点了没反应」无从排查；瞬态反馈走 Toast（契约 306）。
       const emsg = err instanceof Error ? err.message : String(err);
-      announceSystem(
-        activeSessionId,
-        (get().settings?.language ?? 'zh') === 'zh' ? `⚠ Goal 操作失败：${emsg}` : `⚠ Goal control failed: ${emsg}`,
-      );
+      showToast({
+        message: (get().settings?.language ?? 'zh') === 'zh' ? `⚠ Goal 操作失败：${emsg}` : `⚠ Goal control failed: ${emsg}`,
+        kind: 'warn',
+      });
     }
   },
 
@@ -4565,7 +4573,10 @@ type SetFn = (fn: (s: ChatState) => Partial<ChatState>) => void;
 type GetFn = () => ChatState;
 
 /** 向指定会话发一条系统公告：主进程 appendSystemText 落库 + noteAppended 回声
- *  进视图（渲染层不再本地插入、不再落盘）。切换失败/中止异常等提示共用。 */
+ *  进视图（渲染层不再本地插入、不再落盘）。
+ *  **适用面**：只承载「会话事实/持久成果」类公告（赛马交付、额度自动切号、
+ *  上下文降级披露等）。一次性的操作失败/回执属瞬态 UI 反馈，一律走
+ *  `showToast`（契约 306），严禁经此落盘。 */
 export function announceSystem(sessionId: string, text: string): void {
   // 主进程落库 + noteAppended 回声进视图；会话已删等拒绝静默（公告级，不打断调用方）。
   void window.cyberslots.sessionAppendNote(sessionId, text).catch(() => undefined);

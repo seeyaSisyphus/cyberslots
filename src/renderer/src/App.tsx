@@ -33,6 +33,7 @@ import NotificationCenterButton from './components/NotificationCenterButton';
 import { DeviceOverloadBadge } from './components/DeviceOverloadBadge';
 import NotificationBanner from './components/NotificationBanner';
 import SettingEffectToast from './components/SettingEffectToast';
+import Toast from './components/Toast';
 import ControlGlow from './components/ControlGlow';
 import WelcomeOverlay from './components/onboarding/WelcomeOverlay';
 import { installGlobalShortcuts, isEditableTarget } from './shortcuts';
@@ -350,6 +351,7 @@ export default function App(): JSX.Element {
       <ControlGlow />
       <NotificationBanner />
       <SettingEffectToast />
+      <Toast />
       <WelcomeOverlay />
 
       {/* 启动蒙层：全屏品牌拉霸仪式，盖住首帧未就绪的主界面；主题由 preload

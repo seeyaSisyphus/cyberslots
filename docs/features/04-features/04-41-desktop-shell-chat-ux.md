@@ -18,7 +18,7 @@
 
 - ChatView 标题「⋯」菜单新增「导出为 Markdown」；主进程弹保存对话框并写盘。
 - 导出内容：标题、会话 id、引擎、工作目录 / chat 模式、导出时间，以及用户 / AI / 思考 / 计划 / 工具 / 审批提问 / 错误 / 系统消息的完整可读摘要；工具只带文本摘要，不落原始 payload。
-- 取消 / 失败均结构化返回，成功在会话内显示目标路径。
+- 取消 / 失败均结构化返回；成功与失败回执经全局轻量 Toast（`showToast`）浮出目标路径或失败原因，**不再写进会话消息流**（瞬态 UI 反馈禁持久化，契约 306；2026-10-02 收口 —— 旧实现经 `announceSystem` 落盘，翻旧对话会看到一串与上下文无关的导出回执）。
 - IPC：`session:export`；测试：`src/main/engine/sessionExport.test.ts`。
 
 ## 四、MCP 测试连接 + 工具清单（`src/main/extension/mcpTest.ts`）

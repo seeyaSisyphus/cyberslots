@@ -13,6 +13,9 @@ scripts/_confirm-probe.bundle.js
 scripts/_confirm-probe.css
 scripts/_confirm-probe-run.html
 scripts/_confirm-probe*.png
+scripts/_toast-probe.bundle.js
+scripts/_toast-probe.css
+scripts/_toast-probe*.png
 scripts/_timepanel-probe.html
 scripts/_timepanel-probe.bundle.js
 .dev/

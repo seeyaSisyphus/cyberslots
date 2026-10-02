@@ -98,6 +98,7 @@ import { classifyTurnError, retryDelayMs, TURN_RETRY_TEXT } from './turnRetry';
 import { CONTEXT_OVERFLOW_CODE, parseContextOverflowError } from './contextOverflowError';
 import { resolveModelContextWindow } from './modelContextWindow';
 import { isLegacyContextOverflowNote } from '@shared/contextWindowNotice';
+import { isLegacyStrippedNote } from '@shared/legacyNotes';
 import { effectiveVisionDeadlineMs, isVisionTarget } from '@shared/vision';
 import { cleanGoalObjective, formatGoalDuration } from '@shared/goal';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
@@ -6471,7 +6472,11 @@ export class SessionManager {
         entries = cached.entries;
       } else {
         try {
-          const messages = source ?? (JSON.parse(readFileSync(this.messagesFile(meta.id), 'utf8')) as UnifiedMessage[]);
+          const disk = source ?? (JSON.parse(readFileSync(this.messagesFile(meta.id), 'utf8')) as UnifiedMessage[]);
+          // 未驻留会话读的是**磁盘快照**：加载期剥离只标脏、不等写盘，历史残留行
+          // 可能仍在文件里。搜索面必须同判据过滤（纯函数零成本），否则「搜得到、
+          // 点进去没有」——跨面不一致且永不重启自愈（见 legacyNotes 契约 306）。
+          const messages = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
           entries = [];
           let bytes = 0;
           for (const msg of messages) {
@@ -9519,6 +9524,18 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
     // 呈现 —— 旧实现写进消息流的那些行会让用户换回大模型后仍看到「已超过新模型窗口」。
     // 只清历史、不新增；幂等（判据只认开头，剥完再跑不再命中）。
     if (m.kind === 'system' && isLegacyContextOverflowNote(m.text)) {
+      changed = true;
+      continue;
+    }
+    // 历史误写入消息流的**瞬态 UI 反馈**公告剥离（2026-10-01 收口，契约 306）：
+    // 文件链接解析/打开失败 + 切引擎 / 压缩 / 中止 / 回退 / 切模型 / 子代理角色 /
+    // Goal 操作 / 导出回执等「只对刚刚那一次点击有意义」的句子，现归属全局 Toast
+    //（showToast），历史行必须清掉，否则翻旧对话是一串与上下文无关的报错。
+    // 判据只认精确前缀（@shared/legacyNotes 单一真源），用户正文里引用这些句子
+    // 不受影响；会话事实类公告（赛马交付 / 自动切号 / 上下文降级披露）刻意不在
+    // 清单内，见该模块的保留面说明。search 的磁盘直读路径用同一判据过滤（剥离
+    // 只标脏不等写盘，残留行会留在文件里）。
+    if (m.kind === 'system' && isLegacyStrippedNote(m.text)) {
       changed = true;
       continue;
     }

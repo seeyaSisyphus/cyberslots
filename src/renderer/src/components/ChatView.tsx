@@ -36,7 +36,8 @@ import {
   SquareTerminal,
 } from 'lucide-react';
 
-import { announceSystem, useChatStore, type TerminalTab } from '../store/chatStore';
+import { useChatStore, type TerminalTab } from '../store/chatStore';
+import { showToast } from '../store/toastStore';
 import { useRaceStore } from '../store/raceStore';
 import { useNotificationStore } from '../store/notificationStore';
 import { isRaceActive } from '@shared/race';
@@ -773,9 +774,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                           : r.error
                             ? t('exportFailed', { msg: r.error })
                             : t('exportSuccess', { path: r.path ?? '' });
-                        if (text) announceSystem(sessionId, text);
+                        // 导出回执是瞬态操作反馈（契约 306），走 Toast 不落消息流。
+                        if (text) showToast({ message: text, kind: r.error ? 'error' : 'success' });
                       })
-                      .catch((err) => announceSystem(sessionId, t('exportFailed', { msg: err instanceof Error ? err.message : String(err) })));
+                      .catch((err) =>
+                        showToast({
+                          message: t('exportFailed', { msg: err instanceof Error ? err.message : String(err) }),
+                          kind: 'error',
+                        }),
+                      );
                   },
                 },
                 {
@@ -791,9 +798,15 @@ export default function ChatView({ sessionId }: { sessionId: string }): JSX.Elem
                           : r.error
                             ? t('exportFailed', { msg: r.error })
                             : t('exportLogsSuccess', { path: r.path ?? '' });
-                        if (text) announceSystem(sessionId, text);
+                        // 同上：瞬态回执走 Toast。
+                        if (text) showToast({ message: text, kind: r.error ? 'error' : 'success' });
                       })
-                      .catch((err) => announceSystem(sessionId, t('exportFailed', { msg: err instanceof Error ? err.message : String(err) })));
+                      .catch((err) =>
+                        showToast({
+                          message: t('exportFailed', { msg: err instanceof Error ? err.message : String(err) }),
+                          kind: 'error',
+                        }),
+                      );
                   },
                 },
               ]}
