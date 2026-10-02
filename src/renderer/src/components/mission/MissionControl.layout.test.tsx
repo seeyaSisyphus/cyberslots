@@ -204,16 +204,33 @@ describe('MissionControl 顶栏与全局条带布局', () => {
     const board = container.querySelector('[data-mc-board]');
     expect(board).not.toBeNull();
 
-    // 双区结构：左区 flex-[68]，右区 flex-[32]
+    // 双区结构：左区 flex-[68]，右区 flex-[32]；外层面板移除横向 p-2，改用 pt-2 pb-1.5 overflow-hidden 允许滚动容器通铺右边框
     const zones = board!.children;
     expect(zones.length).toBe(2);
     expect(zones[0]!.className).toContain('flex-[68]');
+    expect(zones[0]!.className).toContain('overflow-hidden');
+    expect(zones[0]!.className).not.toContain('p-2');
     expect(zones[1]!.className).toContain('flex-[32]');
+    expect(zones[1]!.className).toContain('overflow-hidden');
+    expect(zones[1]!.className).not.toContain('p-2');
+
+    // 头部图标左缘内边距 pl-[22px] 与卡片内 EngineIcon 22px 轴线绝对贯通，右边距 pr-3.5
+    const leftHeader = zones[0]!.children[0]!;
+    expect(leftHeader.className).toContain('pl-[22px]');
+    expect(leftHeader.className).toContain('pr-3.5');
+
+    // 滚动容器 pl-2.5 pr-3.5：卡片与右侧滚动条保持 10px 呼吸间距，滚动条贴齐面板右边缘
+    const leftScroll = zones[0]!.children[1]!;
+    expect(leftScroll.className).toContain('pl-2.5');
+    expect(leftScroll.className).toContain('pr-3.5');
+
+    const rightScroll = zones[1]!.children[1]!;
+    expect(rightScroll.className).toContain('pl-2.5');
+    expect(rightScroll.className).toContain('pr-3.5');
 
     // 左区标题为「活跃工作台」，右区标题为「最近完成」
     expect(zones[0]!.textContent).toContain('活跃工作台');
     expect(zones[1]!.textContent).toContain('最近完成');
-
     // 活跃任务网格包含自适应网格类名
     const grid = zones[0]!.querySelector('div.grid');
     expect(grid).not.toBeNull();

@@ -270,8 +270,8 @@ export default function MissionControl(): JSX.Element {
       {/* 双区工作台：左区活跃工作台（自适应双列流式平铺） + 右区成果流水线（单列成果沉淀） */}
       <div data-mc-board className="flex min-h-0 flex-1 gap-4 px-6 pb-5">
         {/* 左区：活跃工作台（In-Action Zone） */}
-        <div className="flex min-h-0 flex-[68] flex-col rounded-2xl bg-bg-canvas/60 p-2">
-          <div className="flex shrink-0 items-center gap-2 pl-[14px] pr-2 py-1.5">
+        <div className="flex min-h-0 flex-[68] flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-2 pl-[22px] pr-3.5 py-1">
             <Zap size={13} className="text-accent" />
             <span className="text-[12px] font-semibold text-ink-soft">{t('mcColActive')}</span>
             <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
@@ -317,7 +317,7 @@ export default function MissionControl(): JSX.Element {
               </Tip>
             )}
           </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-0.5 pb-1 pt-0.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
             {columns.inbox.length + columns.interrupted.length + columns.running.length === 0 ? (
               <div className="px-2 py-12 text-center text-[12px] text-ink-faint">
                 {t('mcColActiveEmpty')}
@@ -354,8 +354,8 @@ export default function MissionControl(): JSX.Element {
         </div>
 
         {/* 右区：成果流水线（Completed Zone） */}
-        <div className="flex min-h-0 flex-[32] flex-col rounded-2xl bg-bg-canvas/60 p-2">
-          <div className="flex shrink-0 items-center gap-2 pl-[14px] pr-2 py-1.5">
+        <div className="flex min-h-0 flex-[32] flex-col rounded-2xl bg-bg-canvas/60 pt-2 pb-1.5 overflow-hidden">
+          <div className="flex shrink-0 items-center gap-2 pl-[22px] pr-3.5 py-1">
             <CircleCheck size={13} className="text-ok" />
             <span className="text-[12px] font-semibold text-ink-soft">{t('mcColDone')}</span>
             <span className="rounded-full bg-bg-hover px-1.5 text-[11px] tabular-nums text-ink-faint">
@@ -363,7 +363,7 @@ export default function MissionControl(): JSX.Element {
             </span>
             <span className="flex-1" />
           </div>
-          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-0.5 pb-1 pt-0.5">
+          <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto pl-2.5 pr-3.5 pb-1 pt-0.5">
             {columns.done.length === 0 ? (
               <div className="px-2 py-12 text-center text-[12px] text-ink-faint">{t('mcEmptyDone')}</div>
             ) : (

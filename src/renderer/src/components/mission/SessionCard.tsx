@@ -18,6 +18,7 @@ import {
   Pause,
   Play,
   RotateCcw,
+  Unplug,
 } from 'lucide-react';
 
 import type { GoalInfo, SessionMeta, UnifiedMessage } from '@shared/types';
@@ -29,7 +30,7 @@ import { BrandSpinner } from '../brand';
 import { EngineIcon } from '../EngineIcon';
 import { fmtShort, timeAgo } from '@shared/format';
 import { Tip } from '../Tip';
-
+import { WorkspaceFoldersTip } from '../Sidebar';
 // ------------------------------------------------------------- helpers
 
 /** 最后一条未应答的 permission/ask_user（卡面直批的数据源）。 */
@@ -82,6 +83,22 @@ function lastError(messages: UnifiedMessage[] | undefined): string | null {
     if (m.kind === 'user') break;
   }
   return null;
+}
+/** 错误卡双态分流守卫（契约：引擎失败 ≠ 回合失败）：
+ *  尾扫消息流——最后一条 user 之前存在 turn_end（含 error 收尾，见
+ *  messageFold：error/background 不产统计行、但「该提问已结案」不变）即
+ *  「已应答」；只有「发出提问但从未收到任何 turn_end」才是真正的未应答
+ *  回合，才允许重试提问。引擎启动/握手失败（reportRuntimeStartFailure）
+ *  落的 error 消息前面恒有 turn_end（上一轮问答已完结）——此时点重试
+ *  会把用户上一条提问原样再发一遍（重复提问事故根因），必须改为重连引擎。 */
+export function hasUnansweredUserTurn(messages: UnifiedMessage[] | undefined): boolean {
+  if (!messages) return false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const m = messages[i]!;
+    if (m.kind === 'turn_end') return false; // 该 user 之前已有回合收尾 → 已应答
+    if (m.kind === 'user') return true; // 从尾部到该 user 之间无 turn_end → 未应答
+  }
+  return false;
 }
 
 /** 文件变更统计：聚合本会话 edit 类工具调用（去重路径 + 行数增减）。 */
@@ -197,6 +214,7 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
   const [steerText, setSteerText] = useState('');
   const [steerTip, setSteerTip] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const [restarting, setRestarting] = useState(false);
   const [resuming, setResuming] = useState(false);
   const cardRef = useRef<HTMLDivElement>(null);
   const tipTimer = useRef<ReturnType<typeof setTimeout>>();
@@ -245,10 +263,15 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
     const ws = meta.workspaceId ? workspaces?.find((w) => w.id === meta.workspaceId) : undefined;
     const key = sessionProjectKey(meta);
     return ws
-      ? { name: ws.name, workspace: true }
+      ? { name: ws.name, workspace: true, workspaceInfo: ws }
       : { name: pathBaseName(key), workspace: false };
   }, [meta, workspaces]);
   const err = meta.status === 'error' ? lastError(messages) : null;
+  // 错误卡双态分流（hasUnansweredUserTurn 见上方注释）：未应答回合 → 重试提问；
+  // 已应答/纯启动失败 → 只重连引擎（warmUp → ensureRuntime → startRuntime），
+  // 绝不把上一条提问再发一遍。错误消息可能尚未入库（rendering 层 view 乐观
+  // error 卡），守卫只看已水合消息流，天然容忍该竞态（倾向「重连」侧，安全）。
+  const unanswered = hasUnansweredUserTurn(messages);
   const summary = column === 'done' ? finalReply(messages) : null;
   const stats = column === 'done' ? fileStats(messages) : null;
   const step = column === 'interrupted' ? lastStep(messages) : null;
@@ -297,6 +320,22 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       // 发送失败不弹错：卡片保留在「被打断」区块，按钮复位可重试。
     } finally {
       setResuming(false);
+    }
+  };
+
+  /** 引擎重连（已应答错误态）：session:warm-up → 主进程 warmUp() →
+   *  ensureRuntime()（adapter 为空时 startRuntime 重新 spawn+握手）。
+   *  成功：session.status 事件回 idle，红卡消失；失败：错误事件再落新 error
+   *  卡，按钮复位可再试。失败路径已由主进程捕获（warmUp 不抛），这里不再弹错。 */
+  const restartEngine = async (): Promise<void> => {
+    if (restarting) return;
+    setRestarting(true);
+    try {
+      await window.cyberslots.sessionWarmUp(meta.id);
+    } catch {
+      // warmUp 主进程侧已吞错（错误经 session.status/error 事件呈现），此处静默。
+    } finally {
+      setRestarting(false);
     }
   };
 
@@ -411,16 +450,30 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
       {/* 归属行：workspace/project 小字标识（弱化一档墨色，truncate 截断，hover 见全路径）。
           固定紧贴标题行（mt-1），全卡片同一 y 偏移，列内扫读时纵向对齐。 */}
       {origin && (
-        <Tip content={worktreeDisplayRoot(meta.worktree, meta.cwd)}>
-        <div className="mt-1 flex items-baseline gap-1 text-[10.5px] text-ink-faint">
-          {origin.workspace ? (
-            <FolderGit2 size={10} className="shrink-0 self-center" />
-          ) : (
-            <Folder size={10} className="shrink-0 self-center" />
-          )}
-          <span className="min-w-0 truncate">{origin.name}</span>
+        <div className="mt-1 flex">
+          <Tip
+            content={
+              origin.workspace && origin.workspaceInfo ? (
+                <WorkspaceFoldersTip workspace={origin.workspaceInfo} />
+              ) : (
+                worktreeDisplayRoot(meta.worktree, meta.cwd)
+              )
+            }
+            side="bottom"
+            align="start"
+            maxWidth={origin.workspace ? 380 : undefined}
+            interactive={Boolean(origin.workspace && origin.workspaceInfo)}
+          >
+            <div className="flex w-fit max-w-full items-baseline gap-1 text-[10.5px] text-ink-faint">
+              {origin.workspace ? (
+                <FolderGit2 size={10} className="shrink-0 self-center" />
+              ) : (
+                <Folder size={10} className="shrink-0 self-center" />
+              )}
+              <span className="min-w-0 truncate">{origin.name}</span>
+            </div>
+          </Tip>
         </div>
-        </Tip>
       )}
 
       {/* 「正在做什么」实时行（运行中 activity-text 双层流光——正文实色保 LCD 抗锯齿，
@@ -510,26 +563,38 @@ export default function SessionCard({ meta, column, selected, hydrate }: Session
         </div>
       )}
 
-      {/* 错误卡：错误首行 + 一键重试 */}
+      {/* 错误卡：错误首行 + 双态动作（未应答回合 → 重试提问；已应答/启动失败 → 重连引擎，
+          绝不重复发送旧提问）。 */}
       {err && (
         <div className="mt-2 flex items-start gap-2 rounded-lg border border-err/30 bg-err/10 px-2.5 py-2" onClick={(e) => e.stopPropagation()}>
           <span className="min-w-0 flex-1 text-[11.5px] leading-snug text-err" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
             {err}
           </span>
-          <button
-            disabled={retrying}
-            onClick={() => {
-              setRetrying(true);
-              void useChatStore
-                .getState()
-                .retryLast(meta.id)
-                .finally(() => setRetrying(false));
-            }}
-            className="flex shrink-0 items-center gap-1 rounded-md border border-err/40 px-2 py-0.5 text-[11.5px] text-err transition hover:bg-err/15 disabled:opacity-50"
-          >
-            {retrying ? <BrandSpinner size={11} color="var(--err)" /> : <RotateCcw size={11} />}
-            {t('mcRetry')}
-          </button>
+          {unanswered ? (
+            <button
+              disabled={retrying}
+              onClick={() => {
+                setRetrying(true);
+                void useChatStore
+                  .getState()
+                  .retryLast(meta.id)
+                  .finally(() => setRetrying(false));
+              }}
+              className="flex shrink-0 items-center gap-1 rounded-md border border-err/40 px-2 py-0.5 text-[11.5px] text-err transition hover:bg-err/15 disabled:opacity-50"
+            >
+              {retrying ? <BrandSpinner size={11} color="var(--err)" /> : <RotateCcw size={11} />}
+              {t('mcRetry')}
+            </button>
+          ) : (
+            <button
+              disabled={restarting}
+              onClick={() => void restartEngine()}
+              className="flex shrink-0 items-center gap-1 rounded-md border border-err/40 px-2 py-0.5 text-[11.5px] text-err transition hover:bg-err/15 disabled:opacity-50"
+            >
+              {restarting ? <BrandSpinner size={11} color="var(--err)" /> : <Unplug size={11} />}
+              {t('mcReconnectEngine')}
+            </button>
+          )}
         </div>
       )}
 
