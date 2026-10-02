@@ -1,4 +1,11 @@
 # 4.1 会话与侧栏
+- **删除对话的自管产物清理与归档守卫收口（2026-10-02，功能设计遗漏收口）**：
+  - **诉求与判据**：用户追问「归档后删除对话时，该对话的影子 git 等一系列产物都会删除吗？有残留吗？在原生引擎里的对话也被删除吗？」—— 全量审计确认三类会话级自管产物此前**无任何清理路径**（随会话数线性泄漏），且归档闸口存在双端不一致。均属「删除只规划了台账与消息、漏了会话自管的磁盘产物」与「归档拦截只规划了部分状态」的功能设计遗漏；
+  - **① `scratch/<id>/` 清理（`SessionManager.removeSessionArtifacts`，挂 `delete` 不挂 `close`）** —— 纯聊天会话的沙箱目录此前删对话后整目录留盘。判据取**末引用**：`isScratchChatDir(meta)` 且该 cwd 无其他存活会话引用（`workspacePathKey` 归一比较）才删 —— fork / sidechat / 换引擎分支都继承父 cwd，删父会话时分支可能仍在用；归档会话也占引用（`setArchived` 只改 meta、会话仍在 `sessions` 里）；
+  - **② `browser-payloads/<sid>/` 清理（同方法）** —— browser 大载荷落盘目录，此前只有目录**内**的 20 份 mtime 淘汰、目录本身无删除。**必须挂 `delete` 而非 `close`**：其绝对路径被写进工具结果正文（`BrowserService.spillPayloadResult`）随消息历史持久化，而 `close` 是 undo / 换引擎的重启路径（会话仍存活、产物仍被引用）；目录名 sanitize 与 `BrowserService.spillPayload` 同源（`[^A-Za-z0-9_-] → _` + `|| 'anon'`）；
+  - **③ `vision-mcp/claude-mcp-<sid>.json` 随会话回收（`VisionService.releaseSession` + `close` 接线）** —— vision 此前是三个 MCP 工具服务里**唯一没实现 `releaseSession`** 的（browser / computer 都有），而 `close()` 只对那两个调了回收，于是每开一个会话就漏一个文件。该文件是 claude 合并配置的**输入源**（传给 claude 的是合并产物 `claude-mcp/claude-mcp-<sid>.json`），每次 spawn 由 `claudeMergedMcpConfigPath` 重新物化，删之安全且自愈；`server.mjs` / `endpoint.json` 是全局单份，绝不在此删；
+  - **④ 归档闸口双端拉平（`raceId` + `awaiting` + `raceActive`）** —— `SessionManager.setArchived` 补三道主进程兜底：**赛马角色会话**不可归档（归档不停赛马，随后删除会让编排器 `runTurn` 等不到 `turn.ended` 而永久悬挂）、**`awaiting`** 不可归档（引擎正等用户应答，此刻归档不停引擎，随后删除同样让等待方永不到终态）、**名下有进行中赛马的宿主**不可归档（赛马照跑而宿主从侧栏消失、结果卡回流无处可见；经 `setRaceActiveResolver` 注入避免与 `RaceManager` 成环，`index.ts` 装配）。同步补齐 `rpcHandler.sessionSetArchived`（awaiting）、`ChatView.archiveBlocked`、`Sidebar.archiveBlocked` 与 SessionRow、`chatStore.archiveSession`（awaiting + raceId），并新增 i18n 键 `archiveBlockedAwaiting`（zh/en，双端文案链按 awaiting 分支取值，不复用「引擎启动中」以免误导用户去等一个不存在的启动过程）；
+  - **验证**：`src/main/engine/SessionManager.artifacts.test.ts` 17 例、`src/renderer/src/components/Sidebar.archiveGate.test.tsx` 4 例、`src/main/vision/VisionService.release.test.ts` 5 例全绿，含契约 203 可失败性反向自检（去掉 scratch 末引用判据 / 把清理误挂到 `close` / 去掉 raceActive 闸口 / 去掉空 id 守卫，各自精确转红）。
 - 三段分类：Workspaces（多目录工作区）/ Projects（单目录，按 cwd 分组）/ Chats（纯聊天）
 - Project 组常驻：组内会话全部归档（或被侧栏筛选器滤空）后项目头不消失，空置显示，仍保留 ⋯ 菜单与 + 新建入口；cwd 集合与排序时间戳从全量会话列表推导（谓词与分组规则一致），只有把归档会话在「已归档」页彻底删除后项目才真正消失
 - 目录组头用文件夹开合图标（闭 Folder / 开 FolderOpen），不用旋转箭头

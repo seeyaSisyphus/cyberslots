@@ -1,4 +1,11 @@
 # 4.20 大模型赛马（竞争式规划工作流，DAG 编排）
+- **角色会话被删除时的编排器级联与存活校验（2026-10-02，功能设计遗漏收口）**：
+  - **诉求与判据**：用户追问「归档后删除对话时……有残留吗？」—— 审计发现宿主对话被删后，赛马角色会话会变成 `parentId` 指向已删会话的孤儿，且编排器侧无任何运行期收敛，属「删除级联只规划了 cron 与后台挂起标记、漏了赛马编排器的在途等待与角色登记」的功能设计遗漏；
+  - **① 在途等待永久悬挂（`RaceOrchestrator.dropSession` + `RaceManager.onSessionDeleted`）** —— `runTurn` 的 `await` 只认 `turn.ended`，而会话销毁路径**刻意不 emit 终态**（`close` 注释写明）且 `delete` 会摘掉 `localListeners` → 该回调永不到来、Promise 永久悬挂（`settleRacers` 的 `Promise.allSettled` 永不合拢）。`onSessionDeleted` 原只 `unmarkBgDrain`，现扩展为调用新增的 `dropSession(sessionId)`：唤醒挂在该会话上的 `pendingTurns` 句柄（superseded 语义，与「剔除选手」同一路径）+ 从**全部角色槽位**摘除该 id；
+  - **② 复用死 id 造成永久报错循环（`ensureRole` / `ensurePreJudgeSession` 存活校验）** —— 阶段间删除空闲角色会话后，`g.sessions[role]` 仍缓存已删 id，原实现 `if (existing) return existing` 不校验存活 → prompt 抛 `unknown session` → 重试耗尽 → `race.error` → 「重试当前阶段」永远打同一个死 id。收口：经 `RaceSessionHost.isSessionAlive`（`RaceManager` 实现为 `sessions.hasSession()`，O(1) 且含归档会话）判活，死 id 丢弃并重 spawn；
+  - **③ 槽位覆盖完整性（易漏点）** —— `RaceRole` 共 **7** 个成员，而 `RACE_ROLES` 常量**只含 6 个**（`preJudge` 不在册，见 `@shared/race` 注释），故 `dropSession` 的全槽位遍历必须显式写 `[...RACE_ROLES, 'preJudge']`，漏写则初审链在 preJudge 会话被删后复用死 id；
+  - **收尾 UX 如实说明**：唤醒只在 `runTurn` 一层静默（`runRacerTurn` 吞 superseded），阶段层拿不到产出仍会按「缺少产出」抛出并 emit `race.error`（横幅），等用户点「重试当前阶段」—— 那时 `ensureRole` 已因摘除而重 spawn 新会话，可正常续跑；即**可恢复但会留一条错误横幅**，不是完全静默；
+  - **验证**：`src/main/race/RaceOrchestrator.dropSession.test.ts` 11 例全绿（含走真 `runTurn` 的集成用例锁住「**reject 而非 resolve**」语义、`preJudge` 槽位摘除），含契约 203 可失败性反向自检（把 wake 改为 `resolve('')` / 去掉 `preJudge` / 去掉存活校验，各自精确转红）。
 - **定位与铁律**：重要任务的多模型竞争式规划（烧 token 换方案质量）；每个角色 = 真实独立引擎会话（RaceGroup 编排层，非特殊会话）；**只有执行者写盘**（codex/opencode/omp 只读角色走 plan 沙箱；kimi 无只读模式 → 强制 auto 自动批准（防泳道无审批区的死锁）+ READONLY_GUARD 提示词护栏兑底）；收敛后角色会话“毕业”为普通会话可继续使用
 - **角色档位两轴表达（2026-08-12 两轴正交收口）**：`resolveRoleMode(role, cfg)` 返回 `{permissionMode, planMode}` 两轴——只读角色（racerA/B/preJudge/judge）用 `{permissionMode:'default', planMode:true}` 表达只读意图（codex/opencode/omp/claude）；kimi 与 antigravity 无真 plan、维持 `{permissionMode:'auto', planMode:false}`（泛化审批兜底）+ 提示词护栏；builder 覆盖为 `{permissionMode:'auto', planMode:false}`；旧配置 `permissionMode:'plan'` 字符串兼容翻译为 `default + planMode:true`；显式覆盖时两轴各自生效
 - **完整流程**：双/三选手盲跑并行规划（互不可见）→ 交叉反驳（单轮对称，方案冻结不改稿）→ 裁判（两道人工关口）→ 执行者实施 → 独立审计 → 修复回环（≤maxRepairRounds=3；执行者每轮先 `REPAIR_DECISION` 表态，全部拒绝即停等人工；超限终止未交付）

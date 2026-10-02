@@ -21,7 +21,7 @@
 import { app, nativeImage, screen } from 'electron';
 import { randomBytes } from 'node:crypto';
 import { createServer, type Server } from 'node:http';
-import { mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 
 import { sleep } from '../util/async';
 import { writeJsonAtomicSync } from '../util/atomicFile';
@@ -603,6 +603,25 @@ export class VisionService {
   /** 未接线的引擎面（opencode / antigravity / kimi-KAP）——降级记录。 */
   logDegraded(engine: EngineId): void {
     log.info('vision', 'engine MCP surface not wired, vision MCP degraded off for this engine', { engine });
+  }
+
+  /** 会话回收（SessionManager 会话销毁路径接线调用；幂等）。
+   *
+   *  只清**本会话物化的** `claude-mcp-<sid>.json`：它是 claude 合并配置的输入源
+   *  （见 `SessionManager.claudeMergedMcpConfigPath`），删掉不影响任何在跑进程 ——
+   *  传给 claude 的是**合并产物**（`claude-mcp/claude-mcp-<sid>.json`），本文件只被
+   *  SessionManager 自己「写完即读」用于合并，且每次 spawn 都会重新物化自愈。
+   *  `server.mjs` / `endpoint.json` 是**全局单份**（非会话键控），绝不能在此删。
+   *
+   *  与 BrowserService/ComputerService 的同名方法同构，补齐「每开一个会话漏一个
+   *  文件」的缺口（此前 vision 是三个 MCP 服务里唯一没实现 releaseSession 的）。 */
+  async releaseSession(sessionId: string): Promise<void> {
+    if (!sessionId) return;
+    try {
+      rmSync(join(this.mcpDir(), `claude-mcp-${sessionId}.json`), { force: true });
+    } catch {
+      /* 忽略：文件不存在/被占用都不影响会话销毁本身 */
+    }
   }
 
   private mcpEnv(sessionId: string): Record<string, string> {

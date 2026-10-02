@@ -810,6 +810,15 @@ export class SessionManager {
     this.raceById = lookup;
   }
 
+  /** 该会话名下是否有**进行中**的赛马（宿主归档闸口用）。同因注入：
+   *  依赖方向是 RaceManager → SessionManager，反向直接引用会成环。
+   *  惰性求值（每次归档现调），RaceManager 侧是纯内存查表。 */
+  private raceActiveForHost: (sessionId: string) => boolean = () => false;
+
+  setRaceActiveResolver(resolver: (sessionId: string) => boolean): void {
+    this.raceActiveForHost = resolver;
+  }
+
   /** 视觉 MCP 匹配用的模型 ID：claude 引擎把别名槽位（sonnet/haiku 等）解析为
    *  实际模型名（ANTHROPIC_DEFAULT_*_MODEL）—— 名单按实际模型名精确匹配，
    *  不解析别名永远匹配不上；其余引擎原样返回。 */
@@ -5176,6 +5185,17 @@ export class SessionManager {
     if (archived && (s.meta.status === 'running' || s.meta.status === 'starting' || s.meta.status === 'awaiting')) {
       throw new Error(L('会话执行中或等待应答，结束后才能归档', 'Finish the running turn (or answer the pending prompt) before archiving'));
     }
+    // 名下有**进行中**赛马的宿主不可归档（主进程兜底）：赛马照跑而宿主从侧栏
+    // 消失，结果卡回流无处可见、用户也找不到入口处理。渲染层三处（ChatView /
+    // Sidebar / chatStore）与手机 RPC 都拦了，唯独桌面 IPC 直通本方法 —— 这里
+    // 补上，防未来新入口绕过（经注入回调查，避免与 RaceManager 成环）。
+    if (archived && this.raceActiveForHost(sessionId)) {
+      throw new Error(L('名下赛马进行中，结束后才能归档', 'A race under this session is running — finish it before archiving'));
+    }
+    // 名下有**进行中**赛马的宿主不可归档（主进程兜底）：赛马照跑而宿主从侧栏
+    // 消失，结果卡回流无处可见、用户也找不到入口处理。渲染层三处（ChatView /
+    // Sidebar / chatStore）与手机 RPC 都拦了，唯独桌面 IPC 直通本方法 —— 这里
+    // 补上，防未来新入口绕过（经注入回调查，避免与 RaceManager 成环）。
     s.meta.archived = archived;
     s.meta.archivedAt = archived ? Date.now() : undefined;
     if (archived) {

@@ -69,6 +69,7 @@ import {
 } from './windowState';
 import type { AppSettings, EngineEventEnvelope, EngineId, PermissionMode, WindowAppearance } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { isRaceActive } from '@shared/race';
 import { IPC } from '@shared/ipc';
 
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
@@ -590,6 +591,10 @@ function startApp(): void {
       raceForUsage.list()
         .filter((g) => g.parentSessionId === parentSessionId)
         .flatMap((g) => Object.values(g.sessions).filter((sid): sid is string => !!sid)),
+    );
+    // 宿主归档闸口：名下有进行中赛马的会话不可归档（主进程兜底，同因注入）。
+    sessions.setRaceActiveResolver((sessionId) =>
+      raceForUsage.list().some((g) => g.parentSessionId === sessionId && isRaceActive(g)),
     );
     webBrowser = new WebBrowserService(settings);
     // 缩放落地回调：内置浏览器的弹出窗 chrome 让位与 dock 内嵌 view 都按 DIP 摆，
