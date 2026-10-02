@@ -1,0 +1,307 @@
+/**
+ * 赛马中断恢复的提示词口径回归测试（2026-09-29 用户报障）。
+ *
+ * 事故：执行阶段（building）被打断后点「继续」，执行者收到的又是**整份
+ * 【最终方案】**（`builderPrompt`），于是把已经在盘上做了一半的改动从头再做
+ * 一遍。根因是 `runBuilding` 无条件发首试文案 —— 它没有「本阶段是否已开跑过」
+ * 的判据（对比 `runRacerTurn` 有 `artifacts[key]` 跳过守卫）。修复回合
+ * （repairing）同形态：重发整份问题清单而非「从中断点继续」。
+ *
+ * 修法 = 持久化标记（`RaceGroup.buildingStartedFor` / `RaceRepairRound.builderStartedFor`，
+ * 存**会话 id**）：id 与当前 builder 会话一致 → 发「从中断点继续」；
+ * 不一致或为空 → 发整份方案 / 整份问题清单。
+ *
+ * 本文件锁这些边界：
+ *   T1 building 首次进入发整份方案，并落标记（= 当前会话 id）。
+ *   T2 building 中断恢复发「从中断点继续」，**不再**重发方案。
+ *   T3 切离 building 即清标记（否则回炉再进会只发「继续」而执行者手里没有方案）。
+ *   T3b 标记已作废时进入 building 必发整份方案。
+ *   T4 派发被安全门拦下且**本次是首发** → 标记撤回。
+ *   T4b repairing 首发被拦 → 撤回该轮标记（T4 的 repair 侧孪生）。
+ *   T5 repairing 中断恢复同口径发「继续」。
+ *   T6 resume 在途重入早退（双端同点不会双发、不会把错误写回正常场次）。
+ *   T7 **会话被换掉**（重 spawn 空白会话）时退回整份方案 —— 存 id 而非布尔的
+ *      全部意义所在。
+ *   T8 已送达过方案的会话被拦下 → **不得**抹掉标记（撤回只对首发成立）。
+ */
+
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const state = vi.hoisted(() => ({ dir: '' }));
+vi.mock('electron', () => ({ app: { getPath: () => state.dir } }));
+vi.mock('../log/logger', () => ({
+  log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import type { RaceGroup, RaceRoleConfigs } from '@shared/race';
+import { RaceOrchestrator, type RaceSessionHost } from './RaceOrchestrator';
+
+const dirs: string[] = [];
+beforeEach(() => {
+  state.dir = mkdtempSync(join(tmpdir(), 'race-resume-prompt-'));
+  dirs.push(state.dir);
+});
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+const ROLES: RaceRoleConfigs = {
+  racerA: { engine: 'codex', modelId: 'm' },
+  racerB: { engine: 'codex', modelId: 'm' },
+  judge: { engine: 'codex', modelId: 'm' },
+  builder: { engine: 'codex', modelId: 'm' },
+  auditor: { engine: 'codex', modelId: 'm' },
+};
+
+/** 带唯一标记的最终方案：断言「重发整份方案」时按它判定。 */
+const FINAL_PLAN = '## 目标\n把 X 改成 Y。\n## 实施步骤\n1. 改 a.ts；\n2. 改 b.ts。\n## 验收标准\n单测全绿。';
+const AUDIT_FAIL = '## 审计结论\n改动不完整。\n必须修复的问题\n- 改 b.ts 未完成\nVERDICT: FAIL';
+
+interface Sent {
+  sessionId: string;
+  text: string;
+}
+
+interface Harness {
+  host: RaceSessionHost;
+  sent: Sent[];
+  endTurn: (sessionId: string, stopReason?: string) => void;
+}
+
+function makeHarness(opts: { failPromptFor?: (sessionId: string, text: string) => boolean } = {}): Harness {
+  const listeners = new Map<string, (stopReason: string, usage?: unknown, quotaExhausted?: boolean, costUsd?: number) => void>();
+  const transcript = new Map<string, string>();
+  const sent: Sent[] = [];
+  let seq = 0;
+  const host: RaceSessionHost = {
+    spawn: async () => {
+      seq += 1;
+      return `role-${seq}`;
+    },
+    prompt: async (sessionId, text) => {
+      // 模拟自动化安全门：同步抛出且无重试（真实实现见 RaceManager.prompt）。
+      if (opts.failPromptFor?.(sessionId, text)) {
+        throw new Error('AUTOMATED_PROMPT_BLOCKED:running: 会话正在运行，自动发送已拦截');
+      }
+      sent.push({ sessionId, text });
+      transcript.set(sessionId, text);
+    },
+    cancelTurn: () => undefined,
+    transcript: (sessionId) => transcript.get(sessionId) ?? '',
+    changesDigest: async () => 'M a.ts (+1/-1)',
+    onTurnEnded: (sessionId, cb) => {
+      listeners.set(sessionId, cb as never);
+      return () => listeners.delete(sessionId);
+    },
+    emit: () => undefined,
+    persist: () => undefined,
+  };
+  return {
+    host,
+    sent,
+    endTurn: (sessionId, stopReason = 'end_turn') => listeners.get(sessionId)?.(stopReason, undefined, false, undefined),
+  };
+}
+
+async function flush(times = 80): Promise<void> {
+  for (let i = 0; i < times; i++) await Promise.resolve();
+}
+
+function makeGroup(extra: Partial<RaceGroup> = {}): RaceGroup {
+  return {
+    id: 'race-resume-prompt',
+    prompt: '把 X 改成 Y',
+    cwd: 'D:/repo',
+    roles: ROLES,
+    stage: 'building',
+    sessions: { builder: 'b1' },
+    finalPlan: FINAL_PLAN,
+    finalPlanVersion: 1,
+    annotations: [],
+    repairRound: 0,
+    maxRepairRounds: 3,
+    createdAt: 1,
+    updatedAt: 1,
+    ...extra,
+  };
+}
+
+/** 取发给 builder 的提示词（按发出顺序）。 */
+const builderTexts = (h: Harness): string[] =>
+  h.sent.filter((s) => s.sessionId === 'b1').map((s) => s.text);
+
+describe('赛马中断恢复的提示词口径', () => {
+  it('T1 building 首次进入发整份【最终方案】，并落 buildingStarted 标记', async () => {
+    const h = makeHarness();
+    const g = makeGroup();
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    const texts = builderTexts(h);
+    expect(texts).toHaveLength(1);
+    // 首次实施必须带整份方案（执行者手里没有任何上下文）
+    expect(texts[0]).toContain('【最终方案】');
+    expect(texts[0]).toContain(FINAL_PLAN);
+    expect(g.buildingStartedFor).toBe('b1');
+  });
+
+  it('T2 building 中断恢复发「从中断点继续」，不再重发整份方案', async () => {
+    const h = makeHarness();
+    // 已开跑过（模拟：首次进入时已发过方案、回合在飞时被打断）
+    const g = makeGroup({ buildingStartedFor: 'b1', interrupted: true });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    const texts = builderTexts(h);
+    expect(texts).toHaveLength(1);
+    // **不得**再出现整份方案 —— 这正是用户报障的实态
+    expect(texts[0]).not.toContain('【最终方案】');
+    expect(texts[0]).toContain('从中断点继续');
+  });
+
+  it('T3 切离 building 即清标记（否则回炉再进会只发「继续」而执行者手里没有方案）', async () => {
+    const h = makeHarness();
+    const g = makeGroup({ buildingStartedFor: 'b1' });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+    // 恢复链发的是「继续」（已开跑过）
+    expect(builderTexts(h)[0]).toContain('从中断点继续');
+
+    // 执行者收笔 → 编排器推进到 auditing → setStage 切离 building，标记必须作废
+    h.endTurn('b1');
+    await flush();
+    expect(g.stage).toBe('auditing');
+    expect(g.buildingStartedFor).toBeUndefined();
+  });
+
+  it('T3b 标记已作废时进入 building 必发整份方案（T3 清标记的目的）', async () => {
+    const h = makeHarness();
+    // buildingStarted 缺省（= 全新/已作废）→ 必须重发整份方案
+    const g = makeGroup({ buildingStartedFor: undefined });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    const texts = builderTexts(h);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toContain('【最终方案】');
+    expect(texts[0]).not.toContain('从中断点继续');
+  });
+
+  it('T4 派发被安全门拦下 = 指令从未到达引擎 → 标记撤回', async () => {
+    const h = makeHarness({ failPromptFor: (sid) => sid === 'b1' });
+    const g = makeGroup();
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    // prompt 被拦，无任何成功投递
+    expect(builderTexts(h)).toHaveLength(0);
+    // 标记必须撤回：否则下次恢复会发「继续」而模型手里根本没有方案
+    expect(g.buildingStartedFor).toBeUndefined();
+  });
+
+  it('T5 repairing 中断恢复同样发「继续」而非重发整份问题清单', async () => {
+    const h = makeHarness();
+    const g = makeGroup({
+      stage: 'repairing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+      repairHistory: [
+        {
+          round: 1,
+          trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+          startedAt: 1,
+          builderStartedFor: 'b1', // 本轮修复指令已发给该 builder（中断在收笔前）
+        },
+      ],
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    const texts = builderTexts(h);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toContain('从中断点继续');
+    // 整份问题清单不得重发
+    expect(texts[0]).not.toContain('改 b.ts 未完成');
+  });
+
+  it('T6 resume 在途重入早退：双端同点「继续」不会双发，也不把错误写回正常场次', async () => {
+    // 双端各有入口（对话页横条 / 赛马页横幅）。没有在途守卫时，第二条链会撞
+    // RaceManager.prompt 的 busy-guard 同步抛出 → safe() 把 interrupted/error
+    // 写回 —— 第一条链明明在正常跑，界面却被标成「已打断」并弹错误横幅。
+    const h = makeHarness();
+    const g = makeGroup({ buildingStartedFor: 'b1', interrupted: true });
+    const orch = new RaceOrchestrator(h.host, [g]);
+
+    orch.resume(g.id); // 第一条链（builder 回合保持「在飞」，不 endTurn）
+    await flush();
+    orch.resume(g.id); // 第二条（模拟另一端点同一按钮）
+    await flush();
+
+    // 只发出一条 prompt
+    expect(builderTexts(h)).toHaveLength(1);
+    // 且没有被回置成「已打断 + 错误」
+    expect(g.interrupted).toBe(false);
+    expect(g.error).toBeUndefined();
+  });
+
+  it('T7 会话被换掉（重 spawn 空白会话）时退回整份方案 —— 存 id 而非布尔的全部意义', async () => {
+    // 场景：标记记的是旧会话 'b1'，但 b1 已被删（外部删除/换配置重建），
+    // ensureRole 重 spawn 出空白会话。此时发「继续」= 让模型接着干一件它
+    // 没见过的活（手里没有方案）→ 必须退回整份方案。
+    const h = makeHarness();
+    const g = makeGroup({ buildingStartedFor: 'b1', sessions: {} }); // 会话登记已丢
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    // ensureRole 重 spawn（harness 返回 role-1），新会话收到的必须是整份方案
+    const texts = h.sent.map((s) => s.text);
+    expect(texts).toHaveLength(1);
+    expect(texts[0]).toContain('【最终方案】');
+    expect(texts[0]).not.toContain('从中断点继续');
+  });
+
+  it('T8 已送达过方案的会话被拦下 → **不得**抹掉标记（否则退回原始 bug）', async () => {
+    // 场景：标记 = 当前会话（方案确已送达），本次「继续」被 busy-gate 拦下。
+    // 若无条件撤回标记，下次恢复会重发整份【最终方案】—— 正是本次要修的
+    // 原始 bug（把已做了一半的改动从头再做一遍）。
+    const h = makeHarness({ failPromptFor: (sid) => sid === 'b1' });
+    const g = makeGroup({ buildingStartedFor: 'b1', interrupted: true });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    expect(builderTexts(h)).toHaveLength(0); // 被拦，无投递
+    // 标记必须保留：方案此前确已送达该会话
+    expect(g.buildingStartedFor).toBe('b1');
+  });
+
+  it('T4b repairing 首发被拦 → 撤回该轮标记（T4 的 repair 侧孪生）', async () => {
+    const h = makeHarness({ failPromptFor: (sid) => sid === 'b1' });
+    const g = makeGroup({
+      stage: 'repairing',
+      repairRound: 1,
+      audit: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL },
+      // 本轮尚无标记 = 首发（无 builderStartedFor）
+      repairHistory: [
+        { round: 1, trigger: { passed: false, issues: ['改 b.ts 未完成'], body: AUDIT_FAIL }, startedAt: 1 },
+      ],
+    });
+    const orch = new RaceOrchestrator(h.host, [g]);
+    orch.resume(g.id);
+    await flush();
+
+    expect(builderTexts(h)).toHaveLength(0); // 首发被拦
+    // 首发被拦 = 清单从未送达 → 必须撤回（否则下次发「继续」而模型没清单）
+    expect(g.repairHistory![0]!.builderStartedFor).toBeUndefined();
+  });
+});

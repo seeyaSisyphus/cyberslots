@@ -132,6 +132,20 @@ const RACE_ROLE_KEYS: Record<RaceRole, MsgKey> = {
 };
 export const raceRoleKey = (role: RaceRole): MsgKey => RACE_ROLE_KEYS[role];
 
+/** 角色徽标短名键（头像位/成员 chip）。**一律走这里，严禁 `t(raceRoleKey(r)).slice(-1)`** ——
+ *  中文全名取末字会得到「者」（执行者）/「计」（审计）这类无意义残字
+ *  （2026-09-30 用户报障「『者』是啥，显示不全啊」）。 */
+const RACE_ROLE_SHORT_KEYS: Record<RaceRole, MsgKey> = {
+  racerA: 'raceRoleShortRacerA',
+  racerB: 'raceRoleShortRacerB',
+  racerC: 'raceRoleShortRacerC',
+  judge: 'raceRoleShortJudge',
+  builder: 'raceRoleShortBuilder',
+  auditor: 'raceRoleShortAuditor',
+  preJudge: 'raceRoleShortPreJudge',
+};
+export const raceRoleShortKey = (role: RaceRole): MsgKey => RACE_ROLE_SHORT_KEYS[role];
+
 /** agy 额度时间窗名：主进程以「5小时/7天」作为稳定数据标识（chatStore
  *  阈值比较依赖），展示层经此映射本地化；未知窗口名原样透传。 */
 export function agyWindowLabel(t: (k: MsgKey, p?: TParams) => string, group: string): string {

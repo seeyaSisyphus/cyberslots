@@ -4,7 +4,7 @@
  * - done + 通过：退化为单行标识卡（shrink-0），无正文、无 ⤢
  * - done + 未通过：弹性占据剩余高度，结论行 + 正文卡内滚动 + ⤢ 放大
  * - ⤢ 打开 ArtifactZoom 全屏全文（issues 无 body 时以 md 列表兜底），Esc 关闭
- * - dock 现场态：审计中 BrandHero 等待无 ⤢；未通过出放行按钮；通过仅一行
+ * - dock 现场态：审计中展示**实时泳道**（不再是静态占位）无 ⤢；未通过出放行按钮；通过仅一行
  */
 
 import { act } from 'react';
@@ -13,6 +13,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
+import type { SessionMeta } from '@shared/types';
 
 import { AuditCard } from './RaceView';
 import { useChatStore } from '../../store/chatStore';
@@ -57,6 +58,99 @@ function race(partial: {
 
 const failedAudit = { passed: false, issues: ['问题一', '问题二'], body: '# 审计报告\n\n零写盘被违反。' };
 const passedAudit = { passed: true, issues: [], body: '一切正常。' };
+
+/**
+ * 审计中的**实时进展**回归锚点 —— 2026-09-29 用户报障「审计中怎么看不到实时进展」。
+ *
+ * 事故：审计卡在 `stage === 'auditing'` 时只渲染静态占位（BrandHero + 一行
+ * 「审计中（对照最终方案复查执行改动）…」），而执行者泳道有完整实时流。审计是
+ * 本流程里唯一完全依赖会话上下文、提示词不自包含的长回合，用户只能干等。
+ *
+ * 修法：审计中的正文区复用 `RaceLane`（与执行者同一条管线）。
+ * 本组锁两件事：① 审计员的实时输出**真的渲染出来**；② 静态占位文案彻底消失。
+ */
+describe('AuditCard · 审计中实时进展', () => {
+  const AUDITOR_SID = 'sess-auditor';
+
+  function liveAuditRace(): RaceGroup {
+    return {
+      id: 'r-live',
+      stage: 'auditing',
+      roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+      sessions: { auditor: AUDITOR_SID },
+      delivered: false,
+    } as unknown as RaceGroup;
+  }
+
+  function auditorMeta(status: SessionMeta['status']): SessionMeta {
+    return {
+      id: AUDITOR_SID,
+      engine: 'kimi',
+      title: '独立审计',
+      cwd: 'D:/repo',
+      chatMode: 'work',
+      modelId: 'k3-256k',
+      permissionMode: 'default',
+      planMode: true,
+      status,
+      createdAt: 1,
+      updatedAt: 1,
+      pinned: false,
+      raceId: 'r-live',
+    };
+  }
+
+  it('审计员的实时输出真的渲染出来（走 RaceLane 同一条管线）', async () => {
+    // 审计员正在读文件 + 已输出一段结论 —— 这两条都必须可见
+    useChatStore.setState({
+      sessions: [auditorMeta('running')],
+      ui: {
+        [AUDITOR_SID]: {
+          hydrated: true,
+          messages: [
+            { id: 'm1', kind: 'tool_call', turnId: 1, toolCallId: 'c1', title: 'Read', toolName: 'Read', toolKind: 'read', status: 'in_progress', createdAt: 10 },
+            { id: 'm2', kind: 'text', turnId: 1, text: '正在对照最终方案复查第 3 处越权写入…', streaming: true, createdAt: 11 },
+          ],
+        },
+      },
+    } as never);
+
+    const c = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+
+    // 实时输出可见
+    expect(c.textContent).toContain('正在对照最终方案复查第 3 处越权写入');
+    // 静态占位必须彻底消失（否则等于没接上实时流）
+    expect(c.textContent).not.toContain('对照最终方案复查执行改动');
+  });
+
+  it('有会话才给泳道：无会话时退回如实的等待态，绝不谎报「已停止」', async () => {
+    // `setStage('auditing')` 与 auditor 会话 spawn 之间有真实窗口（中间还夹着
+    // changesDigest 的影子快照扫描，可能数秒）。此窗口若无条件渲染 RaceLane，
+    // 它的 busy 判据（要求 `!!sessionId`）会落进「已停止」分支 —— 谎报已停止。
+    window.cyberslots = {
+      ...window.cyberslots,
+      sessionShadowRefusal: vi.fn().mockResolvedValue(undefined),
+      sessionMessagesGet: vi.fn().mockResolvedValue([]),
+    } as never;
+    useChatStore.setState({ sessions: [], ui: {} } as never);
+    const noSession = await mount(
+      <AuditCard
+        race={{ ...liveAuditRace(), sessions: {} } as unknown as RaceGroup}
+        layout="dock"
+      />,
+    );
+    expect(noSession.textContent).toContain('对照最终方案复查执行改动');
+    expect(noSession.textContent).not.toContain('已停止');
+
+    // 对照组：有会话时必须给实时泳道（而不是退回占位）
+    useChatStore.setState({
+      sessions: [auditorMeta('running')],
+      ui: { [AUDITOR_SID]: { hydrated: true, messages: [] } },
+    } as never);
+    const withSession = await mount(<AuditCard race={liveAuditRace()} layout="dock" />);
+    expect(withSession.textContent).not.toContain('对照最终方案复查执行改动');
+  });
+});
 
 describe('AuditCard · 完成页三态', () => {
   it('done + 通过：单行标识卡，无正文无放大按钮', async () => {
@@ -105,18 +199,23 @@ describe('AuditCard · 完成页三态', () => {
     expect(overlay).not.toBeNull();
     expect(overlay!.textContent).toContain('越权写入');
   });
-  it('dock 现场：审计中显示等待态且无放大按钮；未通过出放行按钮', async () => {
+  it('dock 现场：审计中无会话时给如实的等待态（不谎报已停止）；未通过出放行按钮', async () => {
     const waiting = await mount(
       <AuditCard race={race({ stage: 'auditing' })} layout="dock" />,
     );
+    // 该场次无 auditor 会话（`setStage('auditing')` 与 spawn 之间的真实窗口）：
+    // 必须退回静态等待态 —— 若硬塞 RaceLane，其 busy 判据要求有会话，会落进
+    // 「已停止」分支**谎报已停止**（2026-09-29 自查发现）。有会话的实时泳道由
+    // 下方「审计中实时进展」组锁。
     expect(waiting.textContent).toContain('对照最终方案复查执行改动');
+    expect(waiting.textContent).not.toContain('已停止');
     expect(waiting.querySelector('svg.lucide-maximize2')).toBeNull();
 
     const failedLive = await mount(
       <AuditCard race={race({ stage: 'repairing', audit: failedAudit })} layout="dock" />,
     );
     const card = failedLive.firstElementChild as HTMLElement;
-    expect(card.className).toContain('max-h-[60vh]');
+    expect(card.className).toContain('max-h-[50%]');
     expect(failedLive.textContent).toContain('接受当前实现并交付');
 
     const delivered = await mount(
@@ -158,4 +257,75 @@ describe('AuditCard · 完成页三态', () => {
     expect(c.querySelector('svg.lucide-maximize2')).not.toBeNull();
   });
 
+  it('回看优先于现场分支：重审进行中打开回环，必须展示被回看的 trigger 报告而非新一轮实时泳道', async () => {
+    // 2026-09-29 评审发现的组合：审计第 1 轮 FAIL → repairing → 重审进行中
+    // （stage='auditing' 且 auditor 会话已在跑）时点回环看「触发本轮的审计报告」。
+    // 若 stage 分支压过 audit 分支：会渲染**新一轮审计的实时泳道**（错内容），
+    // 且 `running={!review}=false` 让头部谎报「已冲线 🏁」（审计其实在跑）——
+    // 整个重审窗口（分钟级）trigger 报告无处可看。
+    useChatStore.setState({
+      sessions: [],
+      ui: { 's-auditor-live': { hydrated: true, messages: [] } },
+    } as never);
+    const c = await mount(
+      <AuditCard
+        race={
+          {
+            ...race({ stage: 'auditing', audit: failedAudit }),
+            sessions: { auditor: 's-auditor-live' },
+          } as unknown as RaceGroup
+        }
+        review
+        layout="dock"
+      />,
+    );
+    // 展示的是被回看的 trigger 报告（含其正文，而非新一轮实时流）
+    expect(c.textContent).toContain('✗ 未通过 · 2 处问题');
+    expect(c.textContent).toContain('零写盘被违反');
+    // 绝不谎报「已冲线」，也不是实时泳道
+    expect(c.textContent).not.toContain('已冲线');
+    expect(c.textContent).not.toContain('对照最终方案复查执行改动');
+    // 回看旧报告时 ⤢ 必须仍在（正文可放大；`zoomable` 里 `review ||` 那一项）
+    expect(c.querySelector('svg.lucide-maximize2')).not.toBeNull();
+  });
+});
+
+/**
+ * 审计卡的走针必须与两端 rail **同口径**（阶段累积 AI 时间）—— 2026-09-30 评审发现。
+ *
+ * 旧实现只吃 `stageAt`（当前这段运行窗）：中断恢复后 `resume` 清 `stageAt`，
+ * 这块表从 0:00 重走，而同屏 rail 与统计卡都显示累计值 → 同一阶段三块表三个数。
+ * 用户同日问的「继续后 rail 时间就是继续后的时间，合理吗」正是同一口径问题。
+ */
+describe('AuditCard · 审计走针口径', () => {
+  it('中断恢复后从**累计值**起算（不是从 0 重来）', async () => {
+    // 审计阶段此前已累计 90s；resume 后 stageAt 刚起表 2s。
+    // 旧实现只吃 stageAt → 显示 0:02，而同屏 rail/统计卡都显示累计值，
+    // 同一阶段三块表三个数（2026-09-30 评审发现，与用户第③问同源）。
+    const AUDITOR = 'sess-auditor-live';
+    const race = {
+      id: 'r-live',
+      stage: 'auditing',
+      roles: { auditor: { engine: 'kimi', modelId: 'k3-256k' } },
+      sessions: { auditor: AUDITOR },
+      delivered: false,
+      stats: { auditing: { durationMs: 90_000, inputTokens: 0, outputTokens: 0 } },
+      stageAt: Date.now() - 2_000,
+    } as unknown as RaceGroup;
+    useChatStore.setState({
+      sessions: [
+        {
+          id: AUDITOR, engine: 'kimi', title: '独立审计', cwd: 'D:/repo', chatMode: 'work',
+          modelId: 'k3-256k', permissionMode: 'default', planMode: true, status: 'running',
+          createdAt: 1, updatedAt: 1, pinned: false, raceId: 'r-live',
+        },
+      ],
+      ui: { [AUDITOR]: { hydrated: true, messages: [] } },
+    } as never);
+
+    const c = await mount(<AuditCard race={race} layout="dock" />);
+
+    // 累计 90s + 在飞 ~2s ≈ 1:32；旧实现只会显示 0:02
+    expect(c.textContent ?? '').toMatch(/1:3\d/);
+  });
 });

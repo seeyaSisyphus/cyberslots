@@ -25,7 +25,7 @@ import { ApprovalCard } from './ApprovalCard';
 import { BrandHero } from './BrandHero';
 import { BrandSpinner } from './BrandSpinner';
 import { EngineIcon } from './EngineIcon';
-import { MOBILE_ROLE_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
+import { MOBILE_ROLE_KEYS, MOBILE_ROLE_SHORT_KEYS, mobileMemberDotStyle, mobileMemberStatus } from './RaceStatusPill';
 import { PlanetOrbit } from './PlanetOrbit';
 import { fmtTokens } from '@shared/format';
 import { engineRoleModelLabel } from '@shared/claudeModelLabels';
@@ -180,7 +180,7 @@ export default function RaceLaneSheet({
                   <EngineIcon engine={cfg.engine} size={15} />
                 ) : (
                   <span className="text-[13px] font-semibold text-ink-soft">
-                    {roleLabel.slice(-1)}
+                    {shownRole ? t(MOBILE_ROLE_SHORT_KEYS[shownRole]) : ''}
                   </span>
                 )}
                 {state === 'running' && <PlanetOrbit targetSize={32} />}
