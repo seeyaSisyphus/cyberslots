@@ -1,4 +1,4 @@
-# 4.296 多目标批量自动任务编排与运行台账（双端同构 · 串行 Lazy Fork 与并发窗口信号量 · 目标集实时对账 · 退出中断常驻恢复卡 · 契约 30/32/98/184/286）
+# 4.296 多目标批量自动任务编排与运行台账（双端同构 · 串行 Lazy Fork 与并发窗口信号量 · 目标集实时对账 · 退出中断常驻恢复卡 · 运行详情取消剩余三阶段状态机 · 契约 30/32/98/184/286/312）
 
 ## 1. 用户诉求与设计根因
 
@@ -118,6 +118,18 @@
 
 双端用户可见界面与通知文案由原先狭隘的「定时任务」全量统一升级为「自动任务 / Automations」（单体 automation，手机底栏 Tab 保持精简 Crons），底层协议、存储数据与代码标识（`CronService`、`cron*`）保持稳定不变，零无益 churn。
 
+### ⑨ 运行详情「取消剩余」三阶段演进式状态机（契约 312）
+
+1. **业务背景与交互裂隙**：
+   - 自动任务主进程采用**温和取消（Gentle Cancel）**心智 —— 仅取消尚未派发的排队目标（置 `canceled`），对已经派发到引擎并在途执行的会话不强杀（保护上下文完整与落盘一致性）；
+   - 之前双端运行详情（`RunDetailSheet.tsx` / `RunDetailModal.tsx`）右侧仅以 `{run.status === 'running' && <button>取消剩余</button>}` 作为门禁；在多目标并发跑场景下，用户点击「取消剩余」成功后，未派发项全部变更为「已取消」，但由于在途项仍在运行，`run.status` 依然为 `'running'`；此时「取消剩余」按钮仍然赫然在目且保持可点击状态，用户再次点击毫无反应，产生严重认知困惑（“是不是坏了？到底生效没？”）。
+2. **演进式三阶段状态机架构（方案 C）**：
+   - **阶段 1：可操作态（`run.status === 'running' && pendingCount > 0`）**：展示可点击线框胶囊 `[ 取消剩余 ]`（点击在途呈现 11px `BrandSpinner` 并禁用防重）；
+   - **阶段 2：已生效只读态（`run.status === 'running' && pendingCount === 0 && canceledCount > 0`）**：原地无缝切换为不可点击中性弱墨徽标 `已取消剩余`（保持同宽同高无边框底衬，严禁仍显示可点按钮误导用户，亦严禁突兀消失造成视口坍塌；向用户如实提供取消成功的正反馈并解释下方条目的已取消状态）；
+   - **边界保护（`run.status === 'running' && pendingCount === 0 && canceledCount === 0`）**：初始全并发且无排队项（例如单目标启动即运行中）直接不渲染任何取消控件，杜绝误导用户可强杀在途会话；
+   - **阶段 3：终态（`run.status !== 'running'`）**：所有在途项收尾后取消相关控件全部隐退不占位（如有失败项由底部通栏按钮 `[ 重试失败项 (N) ]` 接管）。
+3. **双端同构与多语言四处对齐**：
+   - 移动端 `RunDetailSheet.tsx` 与桌面端 `RunDetailModal.tsx` 同源实现；新增 `cronRunCanceledRest` 词条（中文「已取消剩余」/ 英文「Rest canceled」），严格补齐桌面 `scheduled.ts` 与移动端 `zh.ts`/`en.ts`/`types.ts` 四处（契约 206）。
 ---
 
 ## 3. 关键文件与改动清单
@@ -142,6 +154,8 @@
 | **移动端** | `mobile/src/components/CronSheet.tsx` | 同构实现多目标表单、并发数配置、运行进度卡、中断恢复卡与运行详情联动 |
 | **移动端** | `mobile/src/components/cron/SessionPickerSheet.tsx` | 85vh 高抽屉会话选择器：血统分组、组头三态全选、时间筛选与滚动防穿透 |
 | **移动端** | `mobile/src/components/cron/RunDetailSheet.tsx` | 85vh 运行详情抽屉：多状态映射、温和取消与失败项一键重试 |
+| **移动端** | `mobile/src/components/cron/RunDetailSheet.cancel.test.tsx` | 新增运行详情「取消剩余」三阶段状态机与边界用例（4 项测试全绿） |
+| **桌面端** | `src/renderer/src/components/cron/RunDetailModal.cancel.test.tsx` | 新增桌面端运行详情「取消剩余」三阶段状态机与边界用例（4 项测试全绿） |
 | **移动端** | `mobile/src/components/cron/InterruptedCronCard.tsx` | 抽屉列表顶部常驻中断恢复卡 |
 | **多语言** | `src/renderer/src/i18n/` & `mobile/src/i18n/` | 模块正名「自动任务 / Automations」，补齐多目标、选择器、对账中英词条 |
 
@@ -155,6 +169,7 @@
 - **契约 125（悬浮提示动态内容重定位与全等防抖契约）**：Tip 组件在内容动态变化时在 `useLayoutEffect` 按最新尺寸重算锚定坐标，坐标未变保留旧引用防循环；
 - **契约 184（自动化任务体系正名与可见文案和底层标识解耦契约）**：全端用户可见界面与通知文案统一正名为「自动任务 / Automations」，底层数据与协议标识保持稳定不变；
 - **契约 286（OMP 引擎 resume 期望模型对齐契约）**：OMP 适配器在 `start()` 阶段通过 `reconcileModelAfterStart` 主动将引擎会话与期望模型对齐，防止 resume 读取持久化旧模型产生隐性漂移。
+- **契约 312（自动任务运行详情「取消剩余」三阶段演进式状态机契约）**：针对温和取消心智，运行详情右侧操作控件实现可操作态（`pending > 0`）→ 已生效只读态（`pending === 0 && canceled > 0`）→ 终态隐退的三阶段状态机，无剩余项时不暴露可点按钮，初始无排队不展示，彻底消除误导与布局跳变。
 
 ---
 
