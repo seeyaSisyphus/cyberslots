@@ -223,4 +223,21 @@
   - **③ 网格排版与视觉几何保持（`RacePage.tsx`）** —— 修正后的 `A 的反驳` 仅 4 字符，与左列 `方案 A`（3 字符）在双列等宽网格（`grid-cols-2 gap-1.5`）中保持高度对称，完全不挤占右侧模型名宽度，各端排版零抖动。
   - **④ 研发规范沉淀** —— 根目录 `AGENTS.md` 契约 177 补充反驳产物芯片属格规范：「各选手反驳产物芯片统一采用偏正属格表达（中文「`{letter} 的反驳`」、英文「`{letter}'s Rebuttal`」），严禁使用动宾式「反驳 {letter}」引发被反驳歧义」。
   - **⑤ 验证** —— 1) `mobile/src/pages/RacePage.test.tsx` 同步断言更新并通过（13/13 PASS）；2) `test/i18nParity.test.ts` 占位符双向核验全绿；3) `npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫）零错误全通过；4) `npm run scope:check` 通过。
+- **★ 移动端赛马产物引用与抽屉查看收口 · 单源本地审计摘要兜底 · 准入对齐与换场状态复位（2026-10-02，功能设计遗漏收口，契约 302，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **① 痛点与根因（功能设计遗漏收口）** —— 在产物引用（契约 302）落地后的深度对抗式代码审查与双端对齐核对中，揪出 4 处阻断性及体验缺陷：
+    1. **引用优先级倒置（致命逻辑缺陷）**：`RaceStatusPill` 的 `handleQuoteKind` 在缓存未命中时，先判断本地 issues 列表 / summary 并直接引用本地摘要，完全短路了本该调用的 `loadRaceArtifact` 异步全文拉取，导致凡有 issues 的未通过审计与初审详情永远无法引用全文；
+    2. **抽屉缺兜底致 issues-only 审计呈空态**：服务端 RPC `race.artifact` 对 `audit` 只回传 `body`，空正文归一化为空串；抽屉若无缓存且无 `fallbackText` 会判定为「暂无内容」空态。`RacePage` 传了本地 issues 生成的 fallbackText，而 Pill 抽屉漏传，导致从横条点「查看」呈现空白；
+    3. **条目准入与抽屉 Tab 门控脱节**：Pill 条目用 `if (race.audit)` 出行，而抽屉 Tab 用 `hasBody || issues.length`，导致出现点击后在抽屉内找不到对应 Tab 的死行；
+    4. **换场未复位导致幽灵抽屉弹出**：复位 effect 仅依赖 `race` 是否为空，`race.id` 切换（换场）但旧赛马仍在抽屉态时，`viewArtifactKind` 残留上一场的类别，新场无此类别时弹出空标题+空正文抽屉；
+    5. **标题标签跨层级割裂**：Pill 条目「方案 A/B/C」与抽屉 Tab「选手 A/B/C」名称不一，初审「初审」与抽屉 Tab「初审详情」不一。
+  - **② 解决方案与落地细节** ——
+    1. **引用优先级锁死（`RaceStatusPill.tsx`）**：重构 `handleQuoteKind` 流程为「缓存命中 → 异步拉取全文（`loadRaceArtifact`）→ 网络失败才降级本地摘要」，注释明确保留顺序；
+    2. **本地审计摘要单源纯函数（`auditSummaryFallback`）**：在 `RaceStatusPill.tsx` 提取并导出 `auditSummaryFallback(audit, t)`，`RacePage` 与 `RaceStatusPill` 抽屉共用该函数作为 `fallbackText`，消除重复实现与文案漂移；
+    3. **初审详情兜底对齐**：初审详情正文缺失时回落 `summary`，对齐桌面端 `detail || summary` 口径；
+    4. **准入门控同构**：条目准入对齐为 `race.audit.hasBody || race.audit.issues.length`，根除死行；
+    5. **换场原子复位**：复位 effect 依赖改为 `race?.id`，换场或退出时原子复位 `setOpen(false)` 与 `setViewArtifactKind(null)`；
+    6. **标签同源（`RaceArtifactSheet.tsx`）**：抽屉 Tab 标签统一为 `raceArtifactPlan`（方案 A/B/C）与 `racePreJudgeDetail`（初审详情），与横条条目 100% 同源；
+    7. **抽屉去硬线规范（契约 1）**：抽屉 Header、Tab 栏移除水平实线 `border-b`，依靠自然留白与字阶呼吸过渡；底部操作栏采用 35% 极细半透明微线与毛玻璃悬浮。
+  - **③ 研发规范沉淀** —— 根目录 `AGENTS.md` 契约 302 增补产物引用全文优先、本地摘要单源兜底、Tab 门控与标签同源规范。
+  - **④ 验证** —— 双端针对准入对齐、换场复位、全文拉取优先与本地摘要降级进行全链路代码审计；静态类型与多语言字典全面对齐；待并发依赖恢复后执行自动化测试套件。
 > [← 返回总览](../index.md)

@@ -67,13 +67,13 @@ export default function RaceArtifactSheet({
       });
     }
     if (race.artifacts?.planA) {
-      list.push({ kind: 'planA', label: t('raceRoleRacerA'), roleConfig: race.roles?.racerA });
+      list.push({ kind: 'planA', label: t('raceArtifactPlan', { letter: 'A' }), roleConfig: race.roles?.racerA });
     }
     if (race.artifacts?.planB) {
-      list.push({ kind: 'planB', label: t('raceRoleRacerB'), roleConfig: race.roles?.racerB });
+      list.push({ kind: 'planB', label: t('raceArtifactPlan', { letter: 'B' }), roleConfig: race.roles?.racerB });
     }
     if (race.artifacts?.planC && race.roles?.racerC) {
-      list.push({ kind: 'planC', label: t('raceRoleRacerC'), roleConfig: race.roles?.racerC });
+      list.push({ kind: 'planC', label: t('raceArtifactPlan', { letter: 'C' }), roleConfig: race.roles?.racerC });
     }
     if (race.artifacts?.rebuttalA) {
       list.push({ kind: 'rebuttalA', label: t('raceArtifactRebuttal', { letter: 'A' }), roleConfig: race.roles?.racerA });
@@ -139,7 +139,8 @@ export default function RaceArtifactSheet({
 
   return (
     <Sheet open={!!kind} onClose={onClose} dock>
-      <div className="flex items-center justify-between border-b px-4 py-2.5" style={{ borderColor: 'var(--line)' }}>
+      {/* 顶栏：去硬线规范，依赖自然留白与字阶过渡 */}
+      <div className="flex items-center justify-between px-5 pt-3.5 pb-1">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <span className="shrink-0 text-[14px] font-semibold text-ink">{lastTitleRef.current}</span>
           {currentCfg && (
@@ -158,11 +159,9 @@ export default function RaceArtifactSheet({
           <X size={15} />
         </button>
       </div>
+      {/* 多产物切换 Tab：去满宽硬线，无下划实线，自然留白 */}
       {availableTabs.length > 1 && (
-        <div
-          className="flex items-center gap-1.5 overflow-x-auto px-4 py-2 border-b no-scrollbar"
-          style={{ borderColor: 'var(--line)' }}
-        >
+        <div className="flex items-center gap-1.5 overflow-x-auto px-5 py-2 no-scrollbar">
           {availableTabs.map((tab) => (
             <button
               key={tab.kind}
@@ -179,9 +178,8 @@ export default function RaceArtifactSheet({
           ))}
         </div>
       )}
-      {/* pt-3：正文首元素若是标题，.md-body > :first-child 会把它的 margin-top 清零，
-      没有容器上边距就会贴住顶栏分隔线（实测事故）。 */}
-      <div data-testid="race-artifact-scroll" className="max-h-[70vh] overflow-y-auto px-4 pt-3 pb-4">
+      {/* pt-4 + px-5：大抽屉充裕留白（契约 1 去硬线 + 留白通透），首标题即使被清 margin-top 也有呼吸间距 */}
+      <div data-testid="race-artifact-scroll" className="max-h-[72vh] overflow-y-auto px-5 pt-4 pb-8">
         {text ? (
           <>
             {failed && (
@@ -224,8 +222,8 @@ export default function RaceArtifactSheet({
       </div>
       {text && onQuote && (
         <div
-          className="flex items-center justify-between border-t px-4 py-2 bg-bg-panel/95 backdrop-blur-md"
-          style={{ borderColor: 'var(--line)', paddingBottom: 'max(8px, env(safe-area-inset-bottom, 0px))' }}
+          className="flex items-center justify-between px-5 py-2.5 bg-bg-panel/90 backdrop-blur-lg border-t border-[color-mix(in_srgb,var(--line)_35%,transparent)]"
+          style={{ paddingBottom: 'max(10px, env(safe-area-inset-bottom, 0px))' }}
         >
           <span className="text-[11px] text-ink-faint truncate max-w-[180px]">
             {lastTitleRef.current}
