@@ -73,6 +73,10 @@ const REPEAT_DENYLIST = [
   'formatMtime',
   // 路径
   'baseName',
+  // 命名工作区显示名 / 空名兜底（真源 @shared/workspaceName；两端弹窗与主进程落库
+  // 三处曾各写一份：手机端被钉成首目录名、桌面端与主进程答案不一致）
+  'workspaceDisplayName',
+  'resolveWorkspaceName',
   // 用量 / 费用 / 数字
   'fmtInt',
   'fmtShort',

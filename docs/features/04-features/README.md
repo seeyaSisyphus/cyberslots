@@ -1,4 +1,4 @@
-本章 289 个功能模块（编号至 4.310）已按模块拆分为独立文件：
+本章 291 个功能模块（编号至 4.318）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -296,7 +296,10 @@
 | 4.303 移动端自动任务选择对话视觉层级重构与树形导轨同轴贯通体系（Project 组头独立圆角底衬 Section Header 卡片化 · 彻底移除同引擎 ↳ 根除分叉 · 导轨干线与父级 Checkbox 中心同轴贯通 · 拐角引线 12px 严密对接子级 Checkbox 方块 · 顶部垂线区间解耦彻底消除向下穿透尾巴 · 父节点展开下延垂线闭环） | [04-303-mobile-cron-session-picker-visual-hierarchy-and-branch-rail.md](04-303-mobile-cron-session-picker-visual-hierarchy-and-branch-rail.md) |
 | 4.304 硬件性能诊断扫描 skill（perf-diagnostics）（读时归一聚合告警事件流 + 诊断报告 · detected↔recovered 配对与阈值变更历史 · 归因分布与外部占用者 TOP 跨报告归并 · --live 现场诊断复用 processDiagnosis 纯逻辑并自动锚定应用主进程 · 内置「数据在哪 / 按钮在哪」速查表 · 18 项 selftest 含契约 203 可失败性自检） | [04-304-perf-diagnostics-scan-skill.md](04-304-perf-diagnostics-scan-skill.md) |
 | 4.305 子代理卡片（TaskCard）单行态无下方执行行时去除底边流光（消除单行卡片外框底边扫光重影与生硬切角 · hasBottomContent 动态分流 · 双端同构收口 · 契约 300） | [04-305-subagent-card-single-line-sweep-removal.md](04-305-subagent-card-single-line-sweep-removal.md) |
+| 4.306 命名工作区显示名与空名兜底单一真源（命名规则三处独立实现收敛至 `@shared/workspaceName` · 双端新建弹窗不再预填首目录名 · 留空一律落 `alpha + beta` · 提交原样下发由主进程单点裁决 · `check-reuse` R1 denylist 机制兜底 · 契约 318） | [04-306-workspace-naming-single-source-and-no-prefill.md](04-306-workspace-naming-single-source-and-no-prefill.md) |
 | 4.308 手机端长文字数限制移除与草稿持久化「整条跳过」口径（发送链路去业务闸仅留传输层护栏 `MAX_SEND_TEXT_CHARS` · 队列回传投影同口径 · 超长草稿绝不裁剪 · 发送超时纳入文本体积 · 契约 308） | [04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md](04-308-mobile-send-text-limit-removal-and-draft-persist-skip.md) |
 | 4.310 切换引擎分割线单行精炼与交接明细 ⓘ 弹层渐进式披露（居中分割线降噪 · 消除流内重复系统小作文 · 移动端防撑破溢出 · 历史长文本自愈 · 契约 310） | [04-310-engine-switch-divider-compact-and-info-detail-modal.md](04-310-engine-switch-divider-compact-and-info-detail-modal.md) |
 | 4.311 移动端流式渲染性能收口（消息流 memo 化 + ctx 身份稳定化 + 长正文自适应降拍 · 合成 300 条流式中 5.5→57.3 FPS · 长任务 305→0 · 打字回显 >8s→24~116ms · 契约 315） | [04-311-mobile-streaming-render-memo-and-adaptive-drip.md](04-311-mobile-streaming-render-memo-and-adaptive-drip.md) |
 | 4.315 聚合引擎目录各段独立降级与手机端目录态收口（分段硬预算 DSH 5s / OPENCODE 15s · opencode 段补 .catch 修并列根因 · 载荷契约段不可得即不下发 · 就绪自愈作废 · 加法参数 refresh 只绕聚合缓存 · CronSheet 四态与 defaultEfforts 兜底 · 契约 173 字面实现） | [04-315-aggregate-catalog-per-segment-degradation-and-mobile-catalog-states.md](04-315-aggregate-catalog-per-segment-degradation-and-mobile-catalog-states.md) |
+| 4.317 移动端模型切换即时乐观更新与主进程广播通知闭环（解决 omp 切模型点击无反应须回首页才刷新 · 契约 317） | [04-317-mobile-model-switch-optimistic-update-and-broadcast.md](04-317-mobile-model-switch-optimistic-update-and-broadcast.md) |
+| 4.318 Vite 工具链演进评估与升级路线（Vite 5 EOL 评估 · Vite 7 升级全链路验证 · Vitest 4 构造函数/fakeTimers/mock 恢复三项破损自愈 · 启动与稳态吞吐 A/B 性能基准 · 补丁就绪 · 契约 321） | [04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md) |
