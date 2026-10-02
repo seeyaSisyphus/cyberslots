@@ -15,15 +15,23 @@
  * 计数锚点：TailWindowed 给每个进 DOM 的条目套一层 `data-tx-item`（`contents`
  * 包裹，版式上等于不存在）。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 
 import { SubagentTranscript, SubagentTranscriptBody, TRANSCRIPT_ITEM_WINDOW, TRANSCRIPT_LONG_BODY_CHARS } from './SubagentTranscript';
 import { isLongSubagentBody, SUBAGENT_LONG_BODY_CHARS, SUBAGENT_TRANSCRIPT_WINDOW } from '@shared/subagentTranscript';
 import type { SubagentTranscriptEntry } from '@shared/types';
 
 const W = TRANSCRIPT_ITEM_WINDOW;
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
+afterEach(() => {
+  for (const root of roots.splice(0)) act(() => { root.unmount(); });
+  document.body.innerHTML = '';
+});
 
 /**
  * 交替「正文 / 独立工具」条目（n 条 → n 个渲染项）。
@@ -79,6 +87,7 @@ async function renderBody(
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(
       <SubagentTranscriptBody
@@ -130,6 +139,7 @@ async function renderCard(props: { taskPrompt?: string; summary?: string }): Pro
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(
       <SubagentTranscript
@@ -282,6 +292,7 @@ describe('桌面端子代理过程流条目层懒渲染（尾部窗口）', () =
     const cardHost = document.createElement('div');
     document.body.appendChild(cardHost);
     const cardRoot = createRoot(cardHost);
+    roots.push(cardRoot);
     await act(async () => {
       cardRoot.render(<SubagentTranscript entries={[]} closed={false} taskPrompt="ONLY_PROMPT" sessionId="sess-1" />);
     });
@@ -320,6 +331,7 @@ describe('桌面端子代理过程流超大正文块', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
+    roots.push(root);
     await renderIncremental(host, root, [{ seq: 1, kind: 'text', text: 'SHORT_START', ts: 1 }]);
     expect(host.textContent).toContain('SHORT_START'); // 首帧是短正文：直接平铺
 
@@ -340,6 +352,7 @@ describe('桌面端：追加新条目不右移窗口', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
+    roots.push(root);
     await renderIncremental(host, root, manyEntries(400)); // 窗口起点 = 280
     await clickText(host, `显示更早的 ${W} 条`); // 起点 → 160
     expect(domItems(host).length).toBe(W * 2);
