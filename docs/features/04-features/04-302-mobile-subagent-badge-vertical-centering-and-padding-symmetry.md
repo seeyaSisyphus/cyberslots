@@ -1,6 +1,6 @@
 # 4.302 移动端子代理后台状态徽标文字垂直居中与留白对称性优化
 
-> 对应源码：`mobile/src/components/TurnParts.tsx`、`mobile/src/components/TurnParts.taskCard.test.tsx`、`scripts/subagent-badge-probe.cjs`、`AGENTS.md`（契约 295）
+> 对应源码：`mobile/src/components/TurnParts.tsx`、`mobile/src/components/TurnParts.taskCard.test.tsx`、`src/renderer/src/components/MessageItem.tsx`、`src/renderer/src/components/MessageItem.subagentBadge.test.tsx`、`scripts/subagent-badge-probe.cjs`、`AGENTS.md`（契约 295）
 
 ---
 
@@ -75,3 +75,15 @@
    - `mobile/src/components/TurnParts.taskCard.test.tsx` 57/57 PASS；
    - `npm run typecheck`（Node + Web + Mobile + 4 道 AST 守卫）零错误全绿；
    - `npm run scope:check` 检查通过。
+
+
+---
+
+### 四、 2026-10-02 追加：金色描边外扩根治（`ring-1` → `ring-inset`，桌面端与移动端同源）
+
+用户附实拍截图反馈「这个后台标签没必要比旁边标签大吧？」—— 运行态「后台」微标肉眼可见比同排模型 / 角色 chip 各高出一圈。
+
+1. **根因（纯绘制层差异，布局盒完全一致）**：Tailwind 的 `ring-1` 是 `box-shadow`，**绘制在 border-box 之外**（每边 +1px）；同排 chip 没有 ring —— 于是同一行里微标的绘制盒比邻居高 2 CSS px。`getBoundingClientRect` 量到的布局盒完全相同（桌面 15px / 手机 18.25px），jsdom 无排版引擎更是量不到，只能按真实像素判（AGENTS.md 契约 9/10）。
+2. **收口（双端同源）**：`mobile/src/components/TurnParts.tsx` 与 `src/renderer/src/components/MessageItem.tsx` 的运行态微标统一改为 `ring-1 ring-inset ring-accent/25`（描边画进盒内），布局盒与绘制盒双双与相邻 chip 等高。
+3. **像素探针守卫（`scripts/subagent-badge-probe.cjs`）**：新增「绘制盒高与相邻 chip 一致（ring 未外扩）」判据 —— 沿卡面底色扫每个 chip 的实际绘制竖直跨度（device px）比对；配套 `--revert-ring` 可失败性自检（契约 203）：摘掉 DOM 上的 `ring-inset` 复刻修复前标记，双端绘制盒各外扩 +2 device px、判据精准转红（4 FAILED，双端各 2 条）。
+4. **实测**：全量探针双端 ALL PASS（桌面 badge=15 / 手机 badge=18，与相邻 chip delta=0 device px；`ringInset="inset"`）；`--revert-ring` 精准转红；`MessageItem.subagentBadge.test.tsx` 21 例（含 `ring-inset` 类名断言）与 `TurnParts.taskCard.test.tsx` 57 例全绿。
