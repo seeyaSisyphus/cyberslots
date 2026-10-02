@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties, type RefObject } from 'react';
 
 import type { PermissionMode, SessionRuntimeView, SubagentApplyStatus } from '../rpc/protocol';
-import { client, useRemoteStore } from '../store/remoteStore';
+import { client, loadRuntime, useRemoteStore } from '../store/remoteStore';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useKeyboardInset } from '../hooks/useKeyboardInset';
@@ -196,6 +196,8 @@ export function ModelPicker({
   const t = useT();
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
+  // 乐观更新写 store（hook 必须在 early return 之前 —— React #310 契约）。
+  const setRuntime = useRemoteStore((s) => s.setRuntime);
   if (!runtime) return null;
   const current = runtime.models?.current ?? '';
   const clean = runtime.models?.available?.filter(Boolean) ?? [];
@@ -226,11 +228,19 @@ export function ModelPicker({
         anchorRef={btnRef}
         onPick={(id) => {
           setOpen(false);
-          // ack 后才报成功——此前先弹成功、失败再补失败的双 toast 是假成功时序。
+          // 乐观更新选择器文字（桌面 chatStore.setModel 同款 rationale）：RPC
+          // 链路含目录水合，慢时体感「点了没反应」。失败不本地硬回滚 —— 改走
+          // loadRuntime 对账（服务端仍是旧模型），避免快速连点 A→B 时 A 的
+          // 失败回滚掉 B 的成功。
+          const prev = useRemoteStore.getState().runtimeBySession[sessionId];
+          if (prev?.models) setRuntime(sessionId, { ...prev, models: { ...prev.models, current: id } });
           void client
             .call('session.setModel', { sessionId, modelId: id }, 60_000)
             .then(() => onToast(t('success')))
-            .catch(() => onToast(t('failed')));
+            .catch(() => {
+              onToast(t('failed'));
+              void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v)).catch(() => undefined);
+            });
         }}
         onClose={() => setOpen(false)}
       />
@@ -667,10 +677,16 @@ export function ModelEffortPicker({
   const handlePickModel = (id: string): void => {
     haptics.impact('light');
     setView('dashboard');
+    // 同 ModelPicker.onPick：乐观更新 + 失败 loadRuntime 对账（不硬回滚）。
+    const prev = useRemoteStore.getState().runtimeBySession[sessionId];
+    if (prev?.models) setRuntime(sessionId, { ...prev, models: { ...prev.models, current: id } });
     void client
       .call('session.setModel', { sessionId, modelId: id }, 60_000)
       .then(() => onToast(t('success')))
-      .catch(() => onToast(t('failed')));
+      .catch(() => {
+        onToast(t('failed'));
+        void loadRuntime(sessionId).then((v) => setRuntime(sessionId, v)).catch(() => undefined);
+      });
   };
 
   /** 会话级子代理覆盖：'inherit' 是显式「不覆盖」真值（服务端按此清除该 slug），
