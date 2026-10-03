@@ -545,6 +545,52 @@ export interface RemoteTranscriptEntry {
   ts: number;
 }
 
+/** 动态工作流卡的子代理成员（桌面 WorkflowAgentView 同构，源 @shared/types）。 */
+export interface RemoteWorkflowAgentView {
+  id: string;
+  label: string;
+  phaseIndex?: number;
+  phaseTitle?: string;
+  state: 'queued' | 'running' | 'done' | 'failed' | 'cancelled';
+  model?: string;
+  attempt?: number;
+  lastToolName?: string;
+  lastToolSummary?: string;
+  promptPreview?: string;
+  resultPreview?: string;
+  tokens?: number;
+  toolCalls?: number;
+  durationMs?: number;
+  agentType?: string;
+  isolation?: 'worktree' | 'remote';
+  startedAt?: number;
+  lastProgressAt?: number;
+  cached?: boolean;
+  error?: string;
+  blocked?: boolean;
+}
+
+/** 动态工作流卡的阶段分组（桌面 WorkflowPhaseView 同构）。 */
+export interface RemoteWorkflowPhaseView {
+  title: string;
+  agents: RemoteWorkflowAgentView[];
+}
+
+/** 动态工作流聚合视图（桌面 WorkflowRunView 同构投影，契约 76 范式）：
+ *  仅 Claude Code 的 Workflow 工具调用携带；投影层不得剥离（否则手机端降级成普通工具行）。 */
+export interface RemoteWorkflowRunView {
+  taskId?: string;
+  name: string;
+  description?: string;
+  status: ToolCallStatus;
+  phases: RemoteWorkflowPhaseView[];
+  agentsTotal: number;
+  agentsDone: number;
+  usage?: { totalTokens: number; toolUses: number; durationMs: number };
+  summary?: string;
+  error?: string;
+}
+
 /** 子代理任务卡视图（桌面 TaskCard 同构投影）：仅 task 类工具调用携带。
  *  结果摘要复用既有 detail 字段（桌面 TaskCard 的 summary 同源 c.text）。 */
 export interface RemoteTaskCardView {
@@ -693,6 +739,8 @@ export type RemoteMessage =
       locations?: string[];
       /** 子代理任务卡视图（桌面 TaskCard 同构）：仅 task 类调用投影，普通工具缺省。 */
       task?: RemoteTaskCardView;
+      /** 动态工作流聚合视图（桌面 WorkflowCard 同构）：仅 Claude Workflow 工具调用投影。 */
+      workflow?: RemoteWorkflowRunView;
       /** 编辑类工具文件变更性质（A/M/D 徽章）。 */
       changeKind?: 'add' | 'modify' | 'delete';
       /** 行数变更统计（+N / -N 徽章）。 */
