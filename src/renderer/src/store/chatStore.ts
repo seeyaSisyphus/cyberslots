@@ -2342,7 +2342,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
       // 快照在册），这里从持久化消息尾部推导同一口径初值（共享实现
       //  usageSeedFromMessages）；已有实时值（引擎事件先到）不覆盖。
       if (!get().ui[id]?.usage) {
-        const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow);
+        const seed = usageSeedFromMessages(get().ui[id]?.messages ?? [], liveMeta?.contextWindow, liveMeta?.branchSeedTokens);
         if (seed && seed.size > 0) {
           mutateUi(set, id, (ui) => ({ ...ui, usage: { used: seed.used, size: seed.size } }));
           clearOverflowDismissIfResolved(set, get, id, seed);

@@ -43,4 +43,21 @@ describe('usageSeedFromMessages', () => {
     expect(usageSeedFromMessages([turnEnd(7000)], undefined)).toEqual({ used: 7000, size: 0 });
     expect(usageSeedFromMessages([turnEnd(7000)], 0)).toEqual({ used: 7000, size: 0 });
   });
+
+  it('branchSeedTokens 存在时短路尾扫：用交接量当 used（切引擎分支，父读数不可信）', () => {
+    // 切引擎分支的新会话消息库 = 父历史，尾扫会取到父的 contextUsed（旧引擎旧窗口的
+    // 读数）。keep-prose 档裁过历史后它可能远大于新窗口 → 假超窗。故有 branchSeedTokens
+    // 时必须短路，不看父历史。删掉短路分支（改回纯尾扫）此用例即红。
+    const parentHistory = [turnEnd(900_000, 1), turnEnd(950_000, 2)];
+    expect(usageSeedFromMessages(parentHistory, 200_000, 80_000)).toEqual({ used: 80_000, size: 200_000 });
+  });
+
+  it('branchSeedTokens 为 0/undefined 时回落尾扫（0 是缺省不是读数）', () => {
+    expect(usageSeedFromMessages([turnEnd(45_000, 1)], 200_000, undefined)).toEqual({ used: 45_000, size: 200_000 });
+    expect(usageSeedFromMessages([turnEnd(45_000, 1)], 200_000, 0)).toEqual({ used: 45_000, size: 200_000 });
+  });
+
+  it('branchSeedTokens 短路时窗口未知也返回（size 0，由窗口补齐管线接管）', () => {
+    expect(usageSeedFromMessages([], undefined, 80_000)).toEqual({ used: 80_000, size: 0 });
+  });
 });

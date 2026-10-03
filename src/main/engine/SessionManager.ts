@@ -2966,7 +2966,12 @@ export class SessionManager {
     // 预算与切引擎 keep-prose **同源**（`handoverSeedBudget(窗口)`）；窗口解析先看
     // `meta.contextWindow` 持久化值（该会话历史上解析成功过就不必再问目录），
     // 目录不可用时回落 40k 地板（声明值，非猜值）——此时仍有损但保住正文。
-    const forkBudget = useSeed ? await this.forkSeedBudgetFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : 0;
+    // **同一次解析同时取窗口**：窗口要落新会话 meta（否则分支会话无上下文环，
+    // 2026-10-02 报障），而 `forkWindowFor` 的解析结果若只取预算丢弃 size，
+    // 会在下面为窗口再解析一次（最坏多付 2.5s）。原生分叉路径不经此处（无种子），
+    // 其窗口直接拷父值（fork 不换引擎不换模型，父值即最佳已知）。
+    const forkWindow = useSeed ? await this.forkWindowFor(src.meta.engine, src.meta.modelId, src.meta.contextWindow) : undefined;
+    const forkBudget = useSeed ? handoverSeedBudget(forkWindow) : 0;
     const forkSeed = useSeed
       ? serializeHistoryFitted(history, seedImages, forkBudget)
       : undefined;
@@ -3033,6 +3038,10 @@ export class SessionManager {
       forkSeedCount: history.length, // 面板隐藏这段继承历史，仅显示分支内新问答
       forkAnchorId: forkAnchor?.id,
       forkAnchorText: forkAnchor?.text.replace(/\s+/g, ' ').trim().slice(0, 60) || undefined,
+      // 上下文窗口：fork 不换引擎不换模型 → 父会话已解析过的窗口即分支最佳已知值，
+      // 直接继承（否则分支无环，2026-10-02 报障）。父值缺失时用本次种子预算解析到的
+      // 窗口补齐；两者皆无 = 诚实未知（首回合引擎实报会经 usage.update 回填）。
+      contextWindow: src.meta.contextWindow ?? forkWindow,
       status: 'closed', // revived lazily on first prompt
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -3602,28 +3611,33 @@ export class SessionManager {
     return replaySeedBudget(size);
   }
 
-  /** fork 的种子预算（决策 B，2026-09-27）：**优先持久化窗口** → 目录解析（带超时）
-   *  → `handoverSeedBudget(undefined)` = 40k 地板。
+  /** fork 的**窗口解析**（决策 B，2026-09-27；2026-10-02 改为返回窗口本身而非预算）：
+   *  **优先持久化窗口** → 目录解析（带超时） → undefined（诚实未知）。
+   *
+   *  为什么返回窗口而不是预算：窗口既要算种子预算（`handoverSeedBudget(窗口)`），
+   *  又要落新会话 `meta.contextWindow`（否则分支无上下文环，2026-10-02 报障）。
+   *  若只返回预算，调用方为拿窗口得再解析一次（最坏多付 2.5s）。
    *
    *  为什么要「持久化优先」：opencode/dsh 的窗口来自运行时目录服务（`getCatalog`/`get`），
    *  服务未起或模型不在目录时都返回空目录 —— 此时只要该会话**历史上成功解析过一次**
    *  （值已落 `meta.contextWindow`），就不该白白落 40k 地板（「一次成功，长期受益」）。
    *  目录解析失败会留痕（区分「目录空」与「模型未命中」），这是排查「为何落 40k」的唯一线索。 */
-  private async forkSeedBudgetFor(engine: SessionMeta['engine'], modelId: string, persisted?: number): Promise<number> {
-    if (persisted && persisted > 0) return handoverSeedBudget(persisted);
+  private async forkWindowFor(engine: SessionMeta['engine'], modelId: string, persisted?: number): Promise<number | undefined> {
+    if (persisted && persisted > 0) return persisted;
     const size = await Promise.race([
       resolveModelContextWindow(engine, modelId, { opencodeHost: this.opencodeHost, dshCatalog: this.dshCatalog }),
       new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 2_500)),
     ]).catch(() => undefined);
     if (!size || size <= 0) {
       // 留痕：fork 落 40k 地板的原因（目录空 / 模型未命中 / 解析超时），供后续归因。
-      log.warn('session', 'fork seed budget fell back to the 40k floor (target window unresolved)', {
+      log.warn('session', 'fork window unresolved — seed budget falls back to the 40k floor', {
         engine,
         modelId,
         persistedWindow: persisted ?? null,
       });
+      return undefined;
     }
-    return handoverSeedBudget(size);
+    return size;
   }
 
   /**
@@ -3729,6 +3743,12 @@ export class SessionManager {
         src.meta.agentPreset = targetPreset;
       }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
+      // 上下文窗口**必须随引擎一起换**：旧引擎的窗口对新引擎是错的 —— 留着不只是
+      // 显示错，还会被 `replaySeedBudgetFor` / `startRuntimeInner` 的 knownWindow
+      // 拿去给新引擎算种子预算，旁路 40k 地板保护。解析到就写目标窗口，解析不到
+      // （目录未就绪 / 引擎不报）**显式清除**（留旧值比未知更危险）。
+      if (plan.window && plan.window > 0) src.meta.contextWindow = plan.window;
+      else delete src.meta.contextWindow;
       // 原地换引擎后，旧引擎喂过的模型/思考/模式快照全部失效；清掉后
       // buildRuntimeView 才会以新引擎 + 新模型重新兜底，而不是继续显示旧引擎残留。
       // 仅真正换引擎时清/推；切到同一引擎不丢已水合的目录/模式信息。
@@ -3737,6 +3757,8 @@ export class SessionManager {
         this.persistMetas();
         // 同步通知渲染层与远程旁路：engine/modelId/effort/agentPreset 已变，RemoteService
         // 据此清掉自己的 runtime 缓存并立即重推，手机端不用回首页再进才能刷新。
+        // contextWindow 一并下发（含清除语义：undefined 经 structured clone 保留，
+        // 渲染层 `{ ...m, ...patch }` 会把旧值覆盖为 undefined）。
         this.forward(src.meta.id, {
           type: 'session.meta',
           patch: {
@@ -3746,6 +3768,7 @@ export class SessionManager {
             permissionMode: src.meta.permissionMode,
             planMode: src.meta.planMode,
             agentPreset: src.meta.agentPreset,
+            contextWindow: src.meta.contextWindow,
           },
         });
       } else {
@@ -3831,6 +3854,10 @@ export class SessionManager {
     const keptOut = seed?.keptToolOutputs ?? 0;
     const droppedOut = seed?.droppedToolOutputs ?? 0;
     const keptSub = seed?.keptSubagentOutputs ?? 0;
+    // 交接量（token 估算）——**先算**：既进 meta.branchSeedTokens（首回合前的占用种子），
+    // 又是切换分割线 detail 的 tokens（下方 actualTokens 与之同源，勿各算一遍）。
+    // 原生档取预检的 IR 估算（产物真值只有字节数），文本档取种子字符数（1 token/字符）。
+    const handoverTokens = nativeish ? plan.estTokens : estimateSeedTokens(seedText.length);
     const meta: SessionMeta = {
       // Explicit field whitelist (was: ...src.meta spread -- same leak as fork()).
       id,
@@ -3869,6 +3896,14 @@ export class SessionManager {
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
       planMode: PLAN_MODE_SUPPORT[engine] ? src.meta.planMode : false,
+      // 上下文窗口：目标引擎 + 目标模型（切换后）的窗口 —— 分支会话没有它就没有
+      // 上下文环（2026-10-02 报障）。解析不到（目录未就绪 / 引擎不报）保持诚实
+      // 未知，首回合引擎实报会经 usage.update 回填（勿猜值）。
+      ...(plan.window && plan.window > 0 ? { contextWindow: plan.window } : {}),
+      // 首回合前的占用种子：**交接量**而非父会话读数（父的 contextUsed 是旧引擎
+      // 旧窗口的读数，keep-prose 档裁过历史后可能远大于新窗口 → 假超窗）。
+      // 首个 turn.ended 清除，此后尾扫拿到分支自己的真实读数。
+      branchSeedTokens: handoverTokens,
       status: 'closed',
       createdAt: Date.now(),
       updatedAt: Date.now(),
@@ -3944,7 +3979,7 @@ export class SessionManager {
     // 转写、也不含 codec 内联的 base64 图片）→ 图片多的会话会**低估**真实占用；文案用
     // 「≈」表述。该值只进**文本档**的分割线 detail —— 原生/协议级的 detail 报的是轮数与
     // 结构件数、不报 token（产物真值只有字节数，换算成 token 只是估算）。
-    const actualTokens = nativeish ? plan.estTokens : estimateSeedTokens(seedText.length);
+    const actualTokens = handoverTokens; // 与 meta.branchSeedTokens 同源（上方已算）
     // 轮内硬截断（保底轮次仍超预算）必须与整轮省略分开披露：droppedTurns 不反映它，
     // 只报轮数会让「仅带最近 N 轮」看起来一字未少。
     const truncZh = seed?.truncated ? '，尾部另有截断' : '';
@@ -6052,7 +6087,7 @@ export class SessionManager {
    *  满窗降切判定（种子是陈旧读数，不能触发自动切模型）。 */
   private seedUsageOnStart(s: LiveSession): void {
     if (this.lastUsageSnapshot.has(s.meta.id)) return;
-    const seed = usageSeedFromMessages(this.getMessages(s.meta.id), s.meta.contextWindow);
+    const seed = usageSeedFromMessages(this.getMessages(s.meta.id), s.meta.contextWindow, s.meta.branchSeedTokens);
     if (!seed) return;
     this.onEngineEvent(s.meta.id, { type: 'usage.update', used: seed.used, size: seed.size, origin: 'resume-seed' });
   }
@@ -6103,7 +6138,7 @@ export class SessionManager {
     if (hit && hit.stamp === stamp) {
       used = hit.used;
     } else {
-      used = usageSeedFromMessages(this.getMessages(sessionId), meta.contextWindow)?.used;
+      used = usageSeedFromMessages(this.getMessages(sessionId), meta.contextWindow, meta.branchSeedTokens)?.used;
       this.usageSeedCache.set(sessionId, { stamp, used });
       // 上限兜底（会话很多时按插入序淘汰最旧）：与 digestCache 同量级即可。
       if (this.usageSeedCache.size > 256) {
@@ -8488,12 +8523,20 @@ export class SessionManager {
         }
         if (event.size > 0) {
           this.lastUsageSnapshot.set(sessionId, { used: event.used, size: event.size });
+          // 分支占用种子退役：本会话已实报**真实**上下文占用，`branchSeedTokens`
+          // （交接量估算）完成使命 —— 不清会持续盖住尾扫的真实读数。
+          // **必须排除合成种子帧**（`origin:'resume-seed'`）：`seedUsageOnStart` 播的
+          // 那一帧 used 正是 branchSeedTokens、且会流经本处理器 —— 不排除会让种子帧
+          // **当场退役掉生成它自己的标记**并落盘，于是「首开分支看一眼 → 重启」后保护
+          // 失效、假超窗复活（2026-10-03 评审主要项 M1）。适配器实报帧一律**不带 origin**
+          //（claude/codex/dsh/kimi/omp/opencode 发射点均无 origin），故「无 origin = 引擎真值」。
+          const retireBranchSeed = s.meta.branchSeedTokens !== undefined && event.origin !== 'resume-seed';
+          if (retireBranchSeed) s.meta.branchSeedTokens = undefined;
           // 窗口落盘（变更守卫，防每回合 churn）：这是引擎**实报**的真值，比目录解析更可信。
           // 不落盘则重启后种子预算恒落 40k 地板（见 SessionMeta.contextWindow 注释）。
-          if (s.meta.contextWindow !== event.size) {
-            s.meta.contextWindow = event.size;
-            this.persistMetas();
-          }
+          const windowChanged = s.meta.contextWindow !== event.size;
+          if (windowChanged) s.meta.contextWindow = event.size;
+          if (windowChanged || retireBranchSeed) this.persistMetas();
         } else {
           this.lastUsageSnapshot.set(sessionId, { used: event.used, size: 0 });
           this.syncContextWindowForModel(sessionId, s.meta.modelId);
