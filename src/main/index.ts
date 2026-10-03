@@ -605,7 +605,14 @@ function startApp(): void {
     // mTLS 客户端证书（§7.3）：只处理内置浏览器 partition 的请求；
     // 唯一匹配证书自动选择，多证书不做猜测（Chromium 会继续走无证书流程）。
     app.on('select-client-certificate', (event, wc, url, list, callback) => {
-      if (!webBrowser?.ownsWebContents(wc.id)) { callback(); return; }
+      // Electron 44 起该事件也会为 net 模块请求与 utility process 请求派发，
+      // 此时 webContents 为 null（早期版本恒非 null）。无宿主视图即非内置浏览器
+      // partition 的请求，直接 callback() 放行。
+      //
+      // 注意 callback() 的语义是「**不提供**客户端证书继续请求」，不是「走 Chromium
+      // 默认证书选择」—— 本事件没有第二级默认选择，不选就是不选。对 net 请求而言这
+      // 正是升级前（事件不派发时）的行为，故语义与升级前一致。
+      if (!wc || !webBrowser?.ownsWebContents(wc.id)) { callback(); return; }
       if (list.length === 1 && list[0]) {
         event.preventDefault();
         log.info('web.cert', 'mTLS client certificate auto-selected', { url, subject: list[0].subjectName });

@@ -281,7 +281,8 @@ describe('共享依赖软链（create/ensureAlive 自动 junction node_modules�
     expect(existsSync(join(e.path, 'node_modules', 'own.txt'))).toBe(true);
     await worktreeService.cleanup(wt);
     await rm(repo, { recursive: true, force: true });
-  });
+    // 真 git worktree 子进程：全量并发实测 22.9~27.1s（超默认 20s），显式放宽到 60s。
+  }, 60000);
 
   it('ensureAlive 重建检出后链恢复', async () => {
     const repo = await makePkgRepo();
@@ -295,7 +296,8 @@ describe('共享依赖软链（create/ensureAlive 自动 junction node_modules�
     expect(existsSync(join(e.path, 'node_modules', 'marker.txt'))).toBe(true);
     await worktreeService.cleanup(wt);
     await rm(repo, { recursive: true, force: true });
-  });
+    // 真 git worktree 子进程：全量并发实测 22.9~27.1s（超默认 20s），显式放宽到 60s。
+  }, 60000);
 });
 
 describe('ensureAlive（重启/懒唤醒恢复）', () => {
@@ -320,7 +322,8 @@ describe('ensureAlive（重启/懒唤醒恢复）', () => {
     } finally {
       await rename(moved, repo);
     }
-  });
+    // 真 git worktree 子进程：全量并发实测 22.9~27.1s（超默认 20s），显式放宽到 60s。
+  }, 60000);
 });
 
 describe('错误类型', () => {

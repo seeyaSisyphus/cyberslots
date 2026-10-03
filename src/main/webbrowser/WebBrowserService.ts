@@ -1041,8 +1041,13 @@ export class WebBrowserService {
     // 本地文件闸门：页面自身发起的顶层导航（<a href="file://…">、相对链接、window.location、
     // 以及把文件拖到 view 上）命中不可渲染类型时直接 preventDefault，绝不放行 Chromium。
     // will-navigate 不覆盖 in-page（#hash）与程序化 loadURL，http(s) 导航同样不受影响。
-    wc.on('will-navigate', (event, url) => {
-      if (this.blockFileNavigation(g, url, tab)) event.preventDefault();
+    //
+    // Electron 35 起 will-navigate 改推 Event<WebContentsWillNavigateEventParams>（details.url），
+    // 旧的位置参数 (event, url, isInPlace, isMainFrame) 已标 @deprecated。与 console-message
+    // 同批迁移：旧参数当下仍被填充，但一旦移除，url 会变 undefined，本闸门会**静默失效**
+    // （不再拦 file: 导航）—— 这类失效不抛错，故必须提前收敛到新形态。
+    wc.on('will-navigate', (details) => {
+      if (this.blockFileNavigation(g, details.url, tab)) details.preventDefault();
     });
     wc.on('did-start-loading', () => {
       tab.status = 'loading';
@@ -1134,21 +1139,26 @@ export class WebBrowserService {
       log.error('web.preload', 'preload failed', { sessionId: id, preloadPath }, error);
     });
 
-    wc.on('console-message', (_e, level, message, line, sourceId) => {
-      // 全级别进调试抽屉缓冲（level 数字映射 0→log,1→info,2→warn,3→error，其余归 debug），
-      // 不按 ownership 区分（SIT/PRD 等外站调试是主场景）；发给 agent 前渲染层有确认闸。
+    // Electron 35 起 console-message 改推 Event<WebContentsConsoleMessageEventParams>
+    // （details.level 为字符串 'info'|'warning'|'error'|'debug'，对应旧数字档
+    // verbose/info/warning/error），旧的位置参数 (level:number, message, line,
+    // sourceId) 已标记 deprecated 并会发告警，故直接改用新形态。渲染层消费的
+    // WebConsoleEntry.level 仍是 5 档短名，此处只把 Electron 的 'warning' 收敛为
+    // 既有的 'warn'（WebDebugDrawer 的筛选与配色按 'warn' 建键），其余同名直传。
+    wc.on('console-message', (details) => {
+      const level = details.level === 'warning' ? 'warn' : details.level;
       const entry: WebConsoleEntry = {
         id: ++tab.consoleSeq,
-        level: (['log', 'info', 'warn', 'error'] as const)[level] ?? 'debug',
-        text: String(message).slice(0, 1024),
-        source: sourceId ? `${sourceId}:${line}` : undefined,
+        level,
+        text: String(details.message).slice(0, 1024),
+        source: details.sourceId ? `${details.sourceId}:${details.lineNumber}` : undefined,
         ts: Date.now(),
       };
       tab.consoleLog.push(entry);
       if (tab.consoleLog.length > 300) tab.consoleLog.shift();
       this.debugPush(g, tab, 'console', entry);
-      if (level !== 3) return; // 以下保持原 error 级缓冲逻辑不变
-      tab.consoleErrors.push(`${message} (${sourceId}:${line})`.slice(0, 500));
+      if (level !== 'error') return; // 以下保持原 error 级缓冲逻辑不变
+      tab.consoleErrors.push(`${details.message} (${details.sourceId}:${details.lineNumber})`.slice(0, 500));
       if (tab.consoleErrors.length > 20) tab.consoleErrors.shift();
       this.pushState(g);
     });
@@ -1349,8 +1359,9 @@ export class WebBrowserService {
     // 客窗再开客窗同样入组（did-create-window 挂在 opener 的 webContents 上）。
     // 客窗顶层导航（含 SSO 之后由页面改 location）同一不变量：不可渲染的本地文件一律
     // 拒绝；客窗没有错误占位 UI，命中只落日志不导航。
-    gwc.on('will-navigate', (event, url) => {
-      if (this.blockFileNavigation(g, url)) event.preventDefault();
+    // 同 tab：走 Electron 35+ 的 details 形态（见上方 will-navigate 注释）。
+    gwc.on('will-navigate', (details) => {
+      if (this.blockFileNavigation(g, details.url)) details.preventDefault();
     });
     gwc.on('did-create-window', (child) => this.trackGuestPopup(g, child));
     win.on('closed', () => {
@@ -1889,7 +1900,10 @@ export class WebBrowserService {
       await ses.clearStorageData();
     } else {
       await ses.clearStorageData({
-        storages: ['filesystem', 'indexdb', 'localstorage', 'serviceworkers', 'cachestorage', 'websql'],
+        // Electron 43 起 storages 联合类型不再含 'websql'（WebSQL 功能本身早在
+        // Electron 31 就被 Chromium 上游移除），继续传会被类型闸口拒绝且运行期无效，
+        // 故剔除。集差恰为 {websql}，无其他 storage 被顺手丢掉。
+        storages: ['filesystem', 'indexdb', 'localstorage', 'serviceworkers', 'cachestorage'],
       });
     }
   }

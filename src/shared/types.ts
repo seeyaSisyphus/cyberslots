@@ -379,9 +379,11 @@ export interface SessionMeta {
    * 假报超窗（`ContextOverflowRail` / `ContextOverflowPill` 只看 `used>size`，
    * 不认 origin）。故切引擎分支在首回合前用**交接量**而非父读数当 used。
    *
-   * 生命周期：fork 时写入 → **首个 `turn.ended` 清除**（此后尾扫拿到分支自己的
-   * 真实读数，引擎实报会经 `usage.update` 落盘覆盖）。重启持久（内存帧会随重启
-   * 复活父读数，故必须落盘）。同引擎 fork **不写**该字段（父读数即分支准确占用）。
+   * 生命周期：fork 时写入 → **引擎首个带窗口（size>0）的实报 `usage.update` 清除**
+   *（此后尾扫拿到分支自己的真实读数）。注意合成种子帧（`origin:'resume-seed'`，其 used
+   *  正是本字段、会流经 usage.update 处理器）**不得**触发清除 —— 否则种子帧会退役掉
+   *  生成它自己的标记，「首开分支 → 重启」后假超窗复活。重启持久（内存帧会随重启
+   *  复活父读数，故必须落盘）。同引擎 fork **不写**该字段（父读数即分支准确占用）。
    */
   branchSeedTokens?: number;
   /**

@@ -159,14 +159,64 @@ describe('device.logs — 手机端日志回传', () => {
     expect((navLines[0]![2] as Record<string, unknown>).deviceId).toBe('dev-authoritative');
   });
 
-  it('导航取证缺 at / 超 8 条被跳过与截断（有界 + 坏帧不崩）', async () => {
+  it('导航取证缺 at / 超上限被跳过与截断（有界 + 坏帧不崩）', async () => {
     await callLogs({
       entries: [],
       navTrail: [
         { alive: 1 }, // 缺 at → 跳过
-        ...Array.from({ length: 12 }, (_, i) => ({ at: i, alive: 0 })),
+        ...Array.from({ length: 60 }, (_, i) => ({ at: i, alive: 0 })),
       ],
     });
-    expect(infoCalls.filter((c) => c[1] === 'mobile nav trace').length).toBe(8);
+    // 上限 48（容纳 assetResult 后的容量），坏帧不占配额
+    expect(infoCalls.filter((c) => c[1] === 'mobile nav trace').length).toBe(48);
+  });
+
+  it('静态资源加载成败落成独立 warn 行（判定「bundle 下载失败 vs 执行失败」的唯一依据）', async () => {
+    await callLogs({
+      entries: [],
+      navTrail: [
+        { at: 1000, kind: 'assetResult', name: 'index-abc.js', status: 200, ok: true, ms: 2300 },
+        { at: 2000, kind: 'assetResult', name: 'react-vendor-x.js', failed: true, ms: 30010, err: 'net::ERR_TIMED_OUT' },
+      ],
+    });
+    const assets = warnCalls.filter((c) => c[1] === 'mobile asset result');
+    expect(assets.length).toBe(2);
+    expect((assets[0]![2] as Record<string, unknown>).ok).toBe(true);
+    expect((assets[0]![2] as Record<string, unknown>).name).toBe('index-abc.js');
+    const bad = assets[1]![2] as Record<string, unknown>;
+    expect(bad.failed).toBe(true);
+    expect(bad.err).toBe('net::ERR_TIMED_OUT');
+    // 不得混进 nav trace
+    expect(infoCalls.filter((c) => c[1] === 'mobile nav trace').length).toBe(0);
+  });
+
+  it('SW 导航请求成败落成独立 warn 行（页面侧唯一看不到的一段）', async () => {
+    await callLogs({
+      entries: [],
+      navTrail: [
+        { at: 1000, kind: 'navResult', status: 200, ms: 145 },
+        { at: 2000, kind: 'navResult', failed: true, ms: 30010, err1: 'net::ERR_TIMED_OUT', err2: 'net::ERR_FAILED' },
+      ],
+    });
+    const results = warnCalls.filter((c) => c[1] === 'mobile nav result');
+    expect(results.length).toBe(2);
+    const failed = results[1]![2] as Record<string, unknown>;
+    expect(failed.failed).toBe(true);
+    expect(failed.err1).toBe('net::ERR_TIMED_OUT');
+    expect(failed.ms).toBe(30010);
+    // 不得混进普通 nav trace
+    expect(infoCalls.filter((c) => c[1] === 'mobile nav trace').length).toBe(0);
+  });
+
+  it('navResult 与普通导航记录可共存，各自计数', async () => {
+    await callLogs({
+      entries: [],
+      navTrail: [
+        { at: 1, alive: 0, url: 'https://h/#home' },
+        { at: 1, kind: 'navResult', status: 200, ms: 100 },
+      ],
+    });
+    expect(infoCalls.filter((c) => c[1] === 'mobile nav trace').length).toBe(1);
+    expect(warnCalls.filter((c) => c[1] === 'mobile nav result').length).toBe(1);
   });
 });

@@ -1007,8 +1007,11 @@ export class RemoteService {
         // 影子 git 判拒 → runtime 投影（手机端 ShadowGitPill 数据源）。与 bg 同形：
         // 事件喂缓存 + 推 runtime；判拒不写消息、不动消息签名，故同样需要
         // markUpdated 驱动首页摘要刷新（否则手机端要等下一次无关刷新才见到）。
+        // `null` = 瞬时判拒已恢复（scan-timeout 冷却重扫成功）→ 必须显式清成
+        // undefined（pill 按 truthy 隐藏）。**不能写 `{ ...ev.refusal }`**：
+        // 展开 null 得到 `{}`，pill 会拿一个空对象去渲染出错误的文案。
         if (meta) {
-          this.runtimeFor(meta).shadowRefusal = { ...ev.refusal };
+          this.runtimeFor(meta).shadowRefusal = ev.refusal ? { ...ev.refusal } : undefined;
           this.markUpdated(meta.id);
           this.pushRuntime(meta);
         }
