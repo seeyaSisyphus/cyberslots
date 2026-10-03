@@ -56,6 +56,16 @@ describe('groupSessionsByProject', () => {
     expect(groups).toHaveLength(1);
     expect(groups[0]!.label).toBe('cyberslots');
     expect(groups[0]!.sessions).toHaveLength(2);
+    // cwd = 组内首个会话的原始路径（首个写法），不是归一化 key
+    expect(groups[0]!.cwd).toBe('D:/ai-agent/cyberslots');
+    expect(groups[0]!.cwd).not.toBe(groups[0]!.key);
+  });
+
+  it('cwd 保留组内首个会话的原始大小写与反斜杠写法，不从 key 反解', () => {
+    const groups = groupSessionsByProject([work('D:\\Repo\\Alpha'), work('d:/repo/alpha/')], []);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.key).toBe('d:/repo/alpha');
+    expect(groups[0]!.cwd).toBe('D:\\Repo\\Alpha');
   });
 
   it('worktree 会话与源目录普通会话同组（不单列隔离检出目录）', () => {
@@ -65,12 +75,23 @@ describe('groupSessionsByProject', () => {
     );
     expect(groups).toHaveLength(1);
     expect(groups[0]!.key).toBe('d:/ai-agent/cyberslots');
+    // 组 cwd = 组内首个会话（普通会话）的原始路径
+    expect(groups[0]!.cwd).toBe('D:/ai-agent/cyberslots');
+  });
+
+  it('worktree 会话作为组内首个会话时，cwd 取 worktreeSource 源仓库而非检出目录', () => {
+    const groups = groupSessionsByProject([work('C:\\wt\\cs-0906-ab12', 'D:\\ai-agent\\Cyberslots')], []);
+    expect(groups).toHaveLength(1);
+    expect(groups[0]!.kind).toBe('project');
+    expect(groups[0]!.cwd).toBe('D:\\ai-agent\\Cyberslots');
+    expect(groups[0]!.cwd).not.toBe('C:\\wt\\cs-0906-ab12');
   });
 
   it('纯聊天归聊天组，组序保持传入（已排序）列表的首见顺序', () => {
     const groups = groupSessionsByProject([work('D:\\repo\\a'), chat(), work('D:\\repo\\b')], [], 'Chats');
     expect(groups.map((g) => g.label)).toEqual(['a', 'Chats', 'b']);
     expect(groups[1]!.key).toBe('');
+    expect('cwd' in groups[1]!).toBe(false);
   });
 
   it('工作区会话按实体聚组：active 目录切到第二个成员也不分裂，组名取实体名', () => {
@@ -89,6 +110,7 @@ describe('groupSessionsByProject', () => {
     expect(groups[0]!.sessions).toHaveLength(2);
     // 组键带 ws: 前缀，与项目组路径键天然隔离（不会与名为 ws 的目录撞键）
     expect(groups[0]!.key).toBe('ws:ws-agents');
+    expect('cwd' in groups[0]!).toBe(false);
     expect(groups[1]!.sessions).toHaveLength(1);
   });
 

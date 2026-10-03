@@ -665,6 +665,14 @@ export interface MobileTranslations {
   workspaceMoreSessions: string;
   workspaceNoSessions: string;
   wsReleaseToSettings: string;
+  /** 在指定项目组/工作区中新建对话（组头右滑动作）。{name} 为组展示名。 */
+  newChatIn: string;
+  /** 工作区多目录提示：{first} 首个主目录显示名，{n} 目录总数。 */
+  newChatInWorkspaceHint: string;
+  startChat: string;
+  releaseToNewChat: string;
+  groupActions: string;
+  newChatHere: string;
   workspaceRenameTitle: string;
   workspaceRenameSync: string;
   workspaceRenamed: string;

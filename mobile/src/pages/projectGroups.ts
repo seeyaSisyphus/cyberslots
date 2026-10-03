@@ -38,6 +38,11 @@ export interface ProjectGroup<T> {
   /** 工作区实体 id（kind === 'workspace' 时有值）——消费侧据此定位实体，
    *  不必反解 key 的字符串格式。 */
   workspaceId?: string;
+  /** 项目组的真实目录路径（非归一化 key）：组头左滑「在此新建对话」直接下发
+   *  session.create 的 cwd。worktree 会话归源仓库（projectRawKey 的 worktreeSource 优先），
+   *  严禁从 key 反解（key 是 pathKey 归一化产物，大小写与分隔符已失真）。
+   *  kind === 'workspace'（走 workspaceId）与 kind === 'chat'（无目录）时缺省。 */
+  cwd?: string;
   /** 展示名：工作区取实体名；项目取组内首个（最新）原始路径的末段，保留原始
    *  大小写与写法；聊天取 chatLabel。 */
   label: string;
@@ -83,6 +88,7 @@ export function groupSessionsByProject<
     key,
     kind: g.kind,
     ...(g.workspaceId !== undefined ? { workspaceId: g.workspaceId } : {}),
+    ...(g.kind === 'project' && g.raw ? { cwd: g.raw } : {}),
     label: g.label ?? (g.kind === 'chat' ? chatLabel : baseName(g.raw)),
     ...(g.folderCount !== undefined ? { folderCount: g.folderCount } : {}),
     sessions: g.sessions,
