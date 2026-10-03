@@ -2355,7 +2355,14 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emitWorkflow(toolUseId);
   }
 
-  /** system/task_progress → 聚合后台工作流 token/工具/耗时。 */
+  /** system/task_progress → 聚合后台工作流 token/工具/耗时 + **内嵌** workflow_progress[]。
+   *
+   *  ⚠ 事件形状演进（2026-10-03 CLI 2.1.287 真机实测）：workflow 的 phase/agent 快照
+   *  **不再作为顶层 `workflow_agent` 帧**发出，而是内嵌在 `task_progress.workflow_progress[]`
+   *  数组里（元素 `{type:'workflow_phase'|'workflow_agent', ...}`，字段与旧顶层帧一致）。
+   *  旧实现只认顶层 `workflow_agent`（见 handleWorkflowAgent）→ 在 2.1.287 上 `view.phases`
+   *  永远为空，WorkflowCard 只剩卡头+用量行。此处按 `type` 分派消费内嵌数组；顶层帧路径
+   *  保留（2.1.220 及更早仍走顶层，两路幂等 upsert 同一 view，重复到达不会双计）。 */
   private handleWorkflowTaskProgress(ev: Record<string, unknown>): void {
     const taskId = str(ev.task_id);
     const toolUseId = taskId ? this.workflowTaskIdToToolUse.get(taskId) : undefined;
@@ -2369,6 +2376,16 @@ export class ClaudeAdapter implements EngineAdapter {
     if (totalTokens > 0 || toolUses > 0 || durationMs > 0) {
       view.usage = { totalTokens, toolUses, durationMs };
     }
+    // 内嵌 workflow_progress[]（2.1.287+）：逐条按 type 分派（phase 先建组、agent 后归位）。
+    const progress = ev.workflow_progress;
+    if (Array.isArray(progress)) {
+      for (const raw of progress) {
+        const entry = raw as Record<string, unknown>;
+        const t = str(entry.type);
+        if (t === 'workflow_phase') this.ensureWorkflowPhase(view, entry);
+        else if (t === 'workflow_agent') this.applyWorkflowAgentEntry(view, entry);
+      }
+    }
     this.emitWorkflow(toolUseId);
   }
 
@@ -2380,6 +2397,27 @@ export class ClaudeAdapter implements EngineAdapter {
     if (!toolUseId) return;
     const view = this.workflowViews.get(toolUseId);
     if (!view) return;
+    this.applyWorkflowAgentEntry(view, ev);
+    this.emitWorkflow(toolUseId);
+  }
+
+  /** 确保某个 phase 分组存在（供内嵌 `workflow_phase` 条目建空组）。 */
+  private ensureWorkflowPhase(view: WorkflowRunView, entry: Record<string, unknown>): void {
+    const phaseTitle = str(entry.title) || str(entry.phaseTitle);
+    const phaseIndex = num(entry.index) ?? num(entry.phaseIndex);
+    if (!phaseTitle && phaseIndex == null) return;
+    const exists = phaseTitle
+      ? view.phases.some((p) => p.title === phaseTitle)
+      : view.phases[phaseIndex!] != null;
+    if (exists) return;
+    view.phases.push({
+      title: phaseTitle || `Phase ${phaseIndex != null ? phaseIndex : view.phases.length + 1}`,
+      agents: [],
+    });
+  }
+
+  /** 把一个 workflow_agent 条目 upsert 进 view（顶层帧与内嵌数组共用，字段口径一致）。 */
+  private applyWorkflowAgentEntry(view: WorkflowRunView, ev: Record<string, unknown>): void {
     const agentId = str(ev.agentId) ?? str(ev.agent_id);
     if (!agentId) return;
     const phaseIndex = num(ev.phaseIndex);
@@ -2426,7 +2464,6 @@ export class ClaudeAdapter implements EngineAdapter {
     };
     workflowViewUpsertAgent(phase, patch);
     workflowViewRecount(view);
-    this.emitWorkflow(toolUseId);
   }
 
   /** system/task_notification（workflow）→ WorkflowCard 终态收尾。 */

@@ -1608,6 +1608,78 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     expect(close?.content?.workflow?.error).toContain('Review dynamic workflow');
     await adapter.dispose();
   });
+
+  /**
+   * 回归锚点（2026-10-03 CLI 2.1.287 真机实测）：workflow 的 phase/agent 快照
+   * **不再作为顶层 `workflow_agent` 帧**发出，而是内嵌在 `task_progress.workflow_progress[]`
+   * 数组里（元素 `{type:'workflow_phase'|'workflow_agent'}`）。本用例用**真实抓取帧**做
+   * fixture —— 若适配层只认顶层帧，phases 会恒空、本用例转红。
+   */
+  it('2.1.287 内嵌形状：task_progress.workflow_progress[] 的 phase/agent 被聚合（顶层帧不出现）', async () => {
+    const { adapter, as, events } = makeAdapter();
+    const t = adapter as unknown as TurnInternals;
+    armTurn(t);
+    as.handleLine(line({
+      type: 'assistant',
+      message: {
+        content: [{
+          type: 'tool_use',
+          id: 'wf-4',
+          name: 'Workflow',
+          input: { name: 'probe', description: 'minimal' },
+        }],
+      },
+    }));
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_started',
+      task_id: 'wgvzwbzha',
+      tool_use_id: 'wf-4',
+      task_type: 'local_workflow',
+      workflow_name: 'probe',
+      description: 'minimal',
+    }));
+    // 真实 2.1.287 帧：phase 声明 + 两个 agent 内嵌在 workflow_progress[]（无顶层 workflow_agent）。
+    as.handleLine(line({
+      type: 'system',
+      subtype: 'task_progress',
+      task_id: 'wgvzwbzha',
+      tool_use_id: 'tool_5bzMk6Kb3ZxiNtpUK4H1WQ3w',
+      description: 'A: beta',
+      usage: { total_tokens: 0, tool_uses: 0, duration_ms: 5197 },
+      workflow_progress: [
+        { type: 'workflow_phase', index: 1, title: 'A' },
+        { type: 'workflow_phase', index: 2, title: 'B' },
+        {
+          type: 'workflow_agent', index: 1, label: 'alpha', phaseIndex: 1, phaseTitle: 'A',
+          agentId: 'a63a07cc4f649a422', model: 'k3-256k[1m]', state: 'start',
+          startedAt: 1791001436312, queuedAt: 1791001436310, attempt: 1,
+          promptPreview: 'Return the single word ALPHA.', lastProgressAt: 1791001436325,
+        },
+        {
+          type: 'workflow_agent', index: 2, label: 'beta', phaseIndex: 1, phaseTitle: 'A',
+          agentId: 'ac35869aaaf54afc5', model: 'k3-256k[1m]', state: 'start',
+          startedAt: 1791001436325, queuedAt: 1791001436310, attempt: 1,
+          promptPreview: 'Return the single word BETA.', lastProgressAt: 1791001441350,
+        },
+      ],
+    }));
+
+    const latest = upserts(events).filter((e) => e.toolCallId === 'wf-4').at(-1);
+    const wf = latest?.content?.workflow;
+    // phase 分组来自内嵌 workflow_phase 条目（顶层帧从未出现）
+    expect(wf?.phases.map((p) => p.title)).toEqual(['A', 'B']);
+    // 两个 agent 归入 phase A
+    expect(wf?.phases[0]?.agents.map((a) => a.label)).toEqual(['alpha', 'beta']);
+    expect(wf?.agentsTotal).toBe(2);
+    // 字段保真：model / promptPreview / startedAt / attempt 逐字段到位
+    const a0 = wf?.phases[0]?.agents[0];
+    expect(a0?.model).toBe('k3-256k[1m]');
+    expect(a0?.promptPreview).toBe('Return the single word ALPHA.');
+    expect(a0?.startedAt).toBe(1791001436312);
+    expect(a0?.attempt).toBe(1);
+    await adapter.dispose();
+  });
 });
 
 // ---------------------------------------------------------------- 后台任务挂起账本
