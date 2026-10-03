@@ -15,13 +15,16 @@
     <script>
       // boot0 — 页面 JS 执行前的**最早探针**。覆盖「白屏/闪退发生在模块加载之前」的
       // 窗口：那时 main.tsx 根本不会跑，任何模块内的埋点都拿不到现场。
-      // 只做一次同步 localStorage 写（约 700B，不占 bundle、不阻塞首屏）。
+      // 必须**追加**到导航链（cs_mobile_navs）而非覆盖 cs_mobile_boot0 ——
+      // 只有链里保留了「上次导航」，才能发现中间某次启动根本没跑到 startBoot
+      // （死在 bundle 解析/执行阶段），那是最隐蔽的闪退形态。
+      // 只做一次同步 localStorage 写（不占 bundle、不阻塞首屏）。
       (function() {
         try {
           var nav = (performance.getEntriesByType && performance.getEntriesByType('navigation')[0]) || null;
           var prevId = null;
           try { prevId = sessionStorage.getItem('cs_mobile_boot_id'); } catch (e) {}
-          localStorage.setItem('cs_mobile_boot0', JSON.stringify({
+          var entry = {
             at: Date.now(),
             t0: Math.round(performance.now()),
             navType: nav ? nav.type : 'unknown',
@@ -31,9 +34,93 @@
             href: location.href.slice(0, 200),
             mode: (window.matchMedia && matchMedia('(display-mode: standalone)').matches) ? 'standalone' : 'browser',
             dpr: window.devicePixelRatio || 0,
-            mem: navigator.deviceMemory || 0,
+            deviceMemory: navigator.deviceMemory || 0,
             cpu: navigator.hardwareConcurrency || 0
-          }));
+          };
+          localStorage.setItem('cs_mobile_boot0', JSON.stringify(entry));
+          var chain = [];
+          try { chain = JSON.parse(localStorage.getItem('cs_mobile_navs') || '[]') || []; } catch (e) { chain = []; }
+          if (!(chain instanceof Array)) chain = [];
+          chain.push(entry);
+          // 上限必须与 @shared/bootTrace 的 NAVS_MAX 一致（消费端按它判饱和）。
+          // 内联脚本不能 import，故这里硬编码该值 —— 改 NAVS_MAX 时必须同步此处。
+          if (chain.length > 8) chain = chain.slice(-8);
+          localStorage.setItem('cs_mobile_navs', JSON.stringify(chain));
+
+          // ── 存活心跳（2026-10-02 补）─────────────────────────────────────
+          // 真机数据已收窄到「HTML 到了、入口三件套下载全 200、boot0 探针跑了、
+          // 但 startBoot() 从未执行，且零 JS 异常」—— 指向**进程被直接终止**而非抛错。
+          // 要坐实这一点，必须在页面还活着时**持续**留下「活到第几毫秒 + 当时内存」，
+          // 因为进程被杀时不会给任何回调机会。
+          // 心跳写在 index.html 内联脚本里（**独立于 bundle**）：bundle 执行失败时
+          // 它仍能跑，这正是要覆盖的窗口。
+          var HEARTBEAT_MS = 250;
+          var hb = { n: 0, lastAt: 0, heapPeakMb: 0 };
+          var writeHb = function() {
+            try {
+              var now = Math.round(performance.now());
+              var heap = 0;
+              try {
+                var pm = performance.memory;
+                if (pm && typeof pm.usedJSHeapSize === 'number') heap = pm.usedJSHeapSize / 1048576;
+              } catch (e) {}
+              hb.n += 1;
+              hb.lastAt = now;
+              if (heap > hb.heapPeakMb) hb.heapPeakMb = Math.round(heap * 10) / 10;
+              // 只在 boot0 仍是**本次**导航时写（防跨导航污染）
+              var b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0') || 'null');
+              if (b0 && b0.at === entry.at) {
+                b0.heartbeatAt = hb.lastAt;
+                b0.heartbeats = hb.n;
+                b0.heapPeakMb = hb.heapPeakMb;
+                localStorage.setItem('cs_mobile_boot0', JSON.stringify(b0));
+              } else {
+                clearInterval(hbTimer);   // 已被新导航取代：停表
+              }
+            } catch (e) {}
+          };
+          var hbTimer = setInterval(writeHb, HEARTBEAT_MS);
+          writeHb();
+          // 正常卸载时停表并标记（与「被杀」形成对照）
+          try {
+            window.addEventListener('pagehide', function(ev) {
+              clearInterval(hbTimer);
+              try {
+                var b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0') || 'null');
+                if (b0 && b0.at === entry.at) {
+                  b0.hbStopped = ev && ev.persisted ? 'bfcache' : 'unload';
+                  localStorage.setItem('cs_mobile_boot0', JSON.stringify(b0));
+                }
+              } catch (e) {}
+            });
+          } catch (e) {}
+
+          // buildAt 回填：内联脚本同步执行期拿不到构建号（它在 bundle 里由构建期注入），
+          // 但**版本号必须随闪退记录一起留下来** —— 否则无法回答「闪退是否只发生在某个
+          // 版本」。故异步拉站点根的 version.json（服务端 no-cache），回填进上面两条记录。
+          // 回填失败（离线/被 SW 拦）不影响任何判据，静默即可。
+          try {
+            fetch('./version.json?_t=' + Date.now(), { cache: 'no-store' })
+              .then(function (r) { return r.ok ? r.json() : null; })
+              .then(function (v) {
+                if (!v || typeof v.buildAt !== 'string') return;
+                try {
+                  var b0 = JSON.parse(localStorage.getItem('cs_mobile_boot0') || 'null');
+                  if (b0 && b0.at === entry.at) {
+                    b0.buildAt = v.buildAt;
+                    localStorage.setItem('cs_mobile_boot0', JSON.stringify(b0));
+                  }
+                  var c2 = JSON.parse(localStorage.getItem('cs_mobile_navs') || '[]');
+                  if (c2 instanceof Array) {
+                    for (var i = 0; i < c2.length; i++) {
+                      if (c2[i] && c2[i].at === entry.at) c2[i].buildAt = v.buildAt;
+                    }
+                    localStorage.setItem('cs_mobile_navs', JSON.stringify(c2));
+                  }
+                } catch (e) {}
+              })
+              .catch(function () {});
+          } catch (e) {}
         } catch (e) {}
       })();
     </script>

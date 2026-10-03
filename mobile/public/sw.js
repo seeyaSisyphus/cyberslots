@@ -11,7 +11,7 @@
 // 取证缓冲常量前置声明（SW 难调试，避免读者误判 TDZ）。
 const DIAG_DB = 'cyberslots-diag';
 const DIAG_STORE = 'nav';
-const DIAG_MAX = 32;
+const DIAG_MAX = 96;
 
 self.addEventListener('install', () => {
   // 推送专用 SW 无需等旧页签关闭：更新后立即接管 push 事件。
@@ -25,6 +25,47 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const url = new URL(event.request.url);
+  // ── 静态资源（assets/*）加载取证（2026-10-02 补）──────────────────────────
+  // 真机实测已收窄到「HTML 到了、bundle 没执行」：boot0 探针跑了、startBoot 从未执行，
+  // 且导航请求本身是成功的。剩下的唯一可能是**资源加载失败**（下载失败/被中断），
+  // 而 SW 此前只拦导航、不拦静态资源 —— 这条链路完全没有观测。
+  // 这里对 assets/* 做**纯透传 + 记录**：不改写响应、不加缓存，只记成败与耗时。
+  // 注意：失败时**不 respondWith 兜底**（保持浏览器原生行为），只旁观记录。
+  if (url.pathname.includes('/assets/')) {
+    event.respondWith(
+      (async () => {
+        const t0 = Date.now();
+        try {
+          const res = await fetch(event.request);
+          // 只记**入口级**资源（js/css），字体/图片量大且非启动必需，不记以免刷屏。
+          if (/\.(js|css)$/.test(url.pathname)) {
+            void idbPutNav({
+              at: t0,
+              kind: 'assetResult',
+              name: url.pathname.split('/').pop().slice(0, 80),
+              status: res.status,
+              ok: res.ok,
+              ms: Date.now() - t0,
+            });
+          }
+          return res;
+        } catch (err) {
+          if (/\.(js|css)$/.test(url.pathname)) {
+            void idbPutNav({
+              at: t0,
+              kind: 'assetResult',
+              name: url.pathname.split('/').pop().slice(0, 80),
+              failed: true,
+              ms: Date.now() - t0,
+              err: String((err && err.message) || err).slice(0, 120),
+            });
+          }
+          throw err;
+        }
+      })(),
+    );
+    return;
+  }
   // 关键入口与版本文件：强制网络请求，杜绝 WebAPK / PWA 磁盘缓存旧版本
   if (
     event.request.mode === 'navigate' ||
@@ -37,6 +78,7 @@ self.addEventListener('fetch', (event) => {
     // 就能观测到导航 —— 这是唯一能覆盖「死在模块加载前」的探针。
     // 记录导航发生时**还有几个同源 window client 存活**：>0 说明上一个页面没死，
     // 本次是「新页面顶掉旧页面」（桌面日志永远看不到这个信息）。
+    const navAt = Date.now();
     if (event.request.mode === 'navigate') {
       event.waitUntil(
         (async () => {
@@ -49,15 +91,54 @@ self.addEventListener('fetch', (event) => {
                 return false;
               }
             }).length;
-            await idbPutNav({ at: Date.now(), url: url.href.slice(0, 200), alive });
+            await idbPutNav({ at: navAt, url: url.href.slice(0, 200), alive });
           } catch {
             /* 取证失败绝不影响导航 */
           }
         })(),
       );
     }
+    // 导航请求的**成败**必须落盘（2026-10-01 补）：真机实测全部闪退都死在页面 JS
+    // 之前（boot0 探针跑了、模块没执行），而这条链路上**只有 SW 能看到现场** ——
+    // 页面侧连 startBoot 都没跑到，没有任何埋点能记录「导航请求是否成功」。
+    // 记录状态码/失败原因/耗时，供下次启动回传，用于区分：
+    //   · HTML 就没拿到（网络/缓存/部署窗口）→ 页面白屏
+    //   · HTML 拿到了但后续 bundle 失败 → 模块加载失败
     event.respondWith(
-      fetch(event.request, { cache: 'no-cache' }).catch(() => fetch(event.request)),
+      (async () => {
+        const t0 = Date.now();
+        try {
+          const res = await fetch(event.request, { cache: 'no-cache' });
+          if (event.request.mode === 'navigate') {
+            void idbPutNav({ at: navAt, kind: 'navResult', status: res.status, ms: Date.now() - t0 });
+          }
+          return res;
+        } catch (err) {
+          // 首次失败：原样重试一次（既有行为），并记录两次的失败原因。
+          try {
+            const res2 = await fetch(event.request);
+            if (event.request.mode === 'navigate') {
+              void idbPutNav({
+                at: navAt, kind: 'navResult', status: res2.status, ms: Date.now() - t0, retried: true,
+              });
+            }
+            return res2;
+          } catch (err2) {
+            if (event.request.mode === 'navigate') {
+              void idbPutNav({
+                at: navAt,
+                kind: 'navResult',
+                failed: true,
+                ms: Date.now() - t0,
+                err1: String((err && err.message) || err).slice(0, 120),
+                err2: String((err2 && err2.message) || err2).slice(0, 120),
+              });
+            }
+            // 两次都失败：抛回给浏览器（既有的「判定为网络错误」行为）。
+            throw err2;
+          }
+        }
+      })(),
     );
   }
 });
