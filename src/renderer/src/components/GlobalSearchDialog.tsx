@@ -30,6 +30,7 @@ import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
 import { timeAgoLong } from '@shared/format';
+import { isStaleSearch, searchEnterIntent } from '@shared/searchIntent';
 import { useChatStore } from '../store/chatStore';
 import { pathBaseName, worktreeDisplayRoot } from '../workspaceContext';
 import { useT } from '../i18n';
@@ -38,7 +39,6 @@ import { BrandSpinner } from './brand';
 import DialogFrame from './DialogFrame';
 import { Tip } from './Tip';
 
-const DEBOUNCE_MS = 120;
 let searchNonce = 0;
 
 type FilterMode = 'all' | 'titles' | 'messages';
@@ -134,12 +134,13 @@ export default function GlobalSearchDialog({
   const normalizedQuery = query.trim();
   const [filterMode, setFilterMode] = useState<FilterMode>('all');
   const [rawHits, setRawHits] = useState<SearchHit[]>([]);
+  // 已提交搜索词：两段式检索（打字零请求，回车才提交）——与移动端 SearchSheet 同口径
+  const [committedQuery, setCommittedQuery] = useState('');
   const [searching, setSearching] = useState(false);
   const [cursor, setCursor] = useState(0);
   // 折叠态按 sessionId 记录：折叠的分组只保留头部，命中行整段隐藏
   const [collapsedGroups, setCollapsedGroups] = useState<ReadonlySet<string>>(() => new Set<string>());
   const inputRef = useRef<HTMLInputElement>(null);
-  const debounceTimer = useRef<number | null>(null);
   const reqSeqRef = useRef(0);
   const listRef = useRef<HTMLDivElement>(null);
   // 自动落点标记：搜索词/过滤变化后把游标交给首条真实命中（分组头部只保留为可导航项），
@@ -153,7 +154,9 @@ export default function GlobalSearchDialog({
       const timer = setTimeout(() => inputRef.current?.focus(), 50);
       return () => clearTimeout(timer);
     } else {
+      reqSeqRef.current += 1; // 关闭时作废在途请求，防止迟到响应写回结果
       setQuery('');
+      setCommittedQuery('');
       setRawHits([]);
       setSearching(false);
       setCursor(0);
@@ -161,9 +164,8 @@ export default function GlobalSearchDialog({
     }
   }, [open]);
 
-  // 防抖搜索
-  const triggerSearch = useCallback((text: string) => {
-    if (debounceTimer.current !== null) window.clearTimeout(debounceTimer.current);
+  // 回车提交后执行一次搜索（打字零请求、无防抖）：seq 作废在途请求，慢响应不覆盖新结果
+  const runSearch = useCallback((text: string) => {
     const q = text.trim();
     if (!q) {
       setRawHits([]);
@@ -172,7 +174,7 @@ export default function GlobalSearchDialog({
     }
     setSearching(true);
     const seq = ++reqSeqRef.current;
-    debounceTimer.current = window.setTimeout(async () => {
+    void (async () => {
       try {
         const hits = await window.cyberslots.sessionSearch({ query: q, limit: 60 });
         if (seq !== reqSeqRef.current) return;
@@ -183,12 +185,19 @@ export default function GlobalSearchDialog({
       } finally {
         if (seq === reqSeqRef.current) setSearching(false);
       }
-    }, DEBOUNCE_MS);
+    })();
   }, []);
 
   const handleInputChange = (val: string): void => {
     setQuery(val);
-    triggerSearch(val);
+    // 打字零请求：仅更新输入框视觉值；输入清空立即复位到最近活跃列表态，不等回车
+    if (!val.trim()) {
+      reqSeqRef.current += 1; // 作废在途请求，防止慢响应把结果写回
+      setCommittedQuery('');
+      setRawHits([]);
+      setSearching(false);
+      setCollapsedGroups(new Set());
+    }
   };
 
   // 聚合逻辑：按会话聚合搜索结果
@@ -271,16 +280,17 @@ export default function GlobalSearchDialog({
     return buildGroupedSelectableItems(groups, filterMode, collapsedGroups);
   }, [normalizedQuery, recentSessions, groups, filterMode, collapsedGroups]);
 
-  // 搜索词变化时清空折叠态：结果集整体换血，旧分组的折叠不再有意义
+  // 已提交搜索词变化时清空折叠态：结果集整体换血，旧分组的折叠不再有意义
+  //（键在 committed 而非输入现值：打字不换血，回车提交才换血）
   useEffect(() => {
     setCollapsedGroups(new Set());
-  }, [normalizedQuery]);
+  }, [committedQuery]);
 
-  // 搜索词/过滤模式变化：先归零并标记「待自动落点」（折叠只改列表长度，不弹回顶部）
+  // 搜索词提交/过滤模式变化：先归零并标记「待自动落点」（折叠只改列表长度，不弹回顶部）
   useEffect(() => {
     autoCursorRef.current = true;
     setCursor(0);
-  }, [normalizedQuery, filterMode]);
+  }, [committedQuery, filterMode]);
 
   // 结果稳定（searching 收敛）后自动落到首条真实命中，保证「输入 → 回车」直达；
   // 分组头部仅作为可导航项留给 ↑/↓；已落点或用户已移动过则不再纠正
@@ -321,7 +331,7 @@ export default function GlobalSearchDialog({
         searchHighlight: {
           sessionId: item.sessionId,
           messageId: item.messageId,
-          query: query.trim(),
+          query: committedQuery,
           nonce: ++searchNonce,
         },
       });
@@ -363,6 +373,13 @@ export default function GlobalSearchDialog({
         setCursor((c) => (c - 1 + selectableItems.length) % selectableItems.length);
       }
     } else if (e.key === 'Enter') {
+      // 未提交的新词：回车先提交搜索，不消费当前游标（输入 → 回车直达的两段式）
+      if (searchEnterIntent(query, committedQuery) === 'run') {
+        e.preventDefault();
+        setCommittedQuery(query.trim());
+        runSearch(query);
+        return;
+      }
       const active = selectableItems[cursor];
       if (active) {
         e.preventDefault();
@@ -395,12 +412,14 @@ export default function GlobalSearchDialog({
     return { all: rawHits.length, titles, messages };
   }, [rawHits]);
 
+  // 脏态：输入框现值与已提交词不一致 → 当前结果属于旧搜索词（变暗 + 回车提示）
+  const stale = isStaleSearch(query, committedQuery);
+
   return (
     <DialogFrame
       open={open}
       onClose={onClose}
       className="flex h-[560px] max-h-[85vh] w-[768px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-modal border border-line/60 bg-bg shadow-2xl backdrop-blur-2xl"
-      closeOnBackdrop={true}
       ariaLabel={t('search')}
     >
       {/* ── 顶部大号搜索区 ── */}
@@ -446,7 +465,7 @@ export default function GlobalSearchDialog({
             }`}
           >
             <span>{t('searchAll')}</span>
-            {query.trim() && (
+            {committedQuery && (
               <span className="rounded-full bg-bg-active px-1.5 text-[10px] tabular-nums text-ink-faint">
                 {counts.all}
               </span>
@@ -464,7 +483,7 @@ export default function GlobalSearchDialog({
           >
             <FileText size={12} className="self-center" />
             <span>{t('searchTitlesOnly')}</span>
-            {query.trim() && (
+            {committedQuery && (
               <span className="rounded-full bg-bg-active px-1.5 text-[10px] tabular-nums text-ink-faint">
                 {counts.titles}
               </span>
@@ -482,7 +501,7 @@ export default function GlobalSearchDialog({
           >
             <MessageSquare size={12} className="self-center" />
             <span>{t('searchMessagesOnly')}</span>
-            {query.trim() && (
+            {committedQuery && (
               <span className="rounded-full bg-bg-active px-1.5 text-[10px] tabular-nums text-ink-faint">
                 {counts.messages}
               </span>
@@ -492,7 +511,7 @@ export default function GlobalSearchDialog({
 
         <div className="hidden items-center gap-1 text-[11px] text-ink-faint md:flex">
           <SlidersHorizontal size={11} className="self-center" />
-          <span>Tab 切换</span>
+          <span>{t('searchFilterTabHint')}</span>
         </div>
       </div>
 
@@ -554,30 +573,36 @@ export default function GlobalSearchDialog({
           </div>
         )}
 
+        {/* 脏态提示：输入未提交的新词，当前展示的内容属于旧搜索词/未提交态 */}
+        {stale && (
+          <div className="flex items-center justify-center gap-1.5 py-1 text-[11.5px] text-ink-faint">
+            <CornerDownLeft size={12} className="self-center" />
+            <span>{t('searchPressEnter')}</span>
+          </div>
+        )}
+
         {/* 2. 搜索中状态 */}
-        {searching && query.trim() && (
+        {searching && committedQuery && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-16">
             <BrandSpinner size={20} color="var(--brand-star)" />
-            <span className="text-xs text-ink-soft">正在全量检索…</span>
+            <span className="text-xs text-ink-soft">{t('searchSearching')}</span>
           </div>
         )}
 
         {/* 3. 搜索无结果状态 */}
-        {!searching && query.trim() && groups.length === 0 && (
+        {!searching && committedQuery && groups.length === 0 && (
           <div className="flex flex-col items-center justify-center gap-2.5 py-16 text-center">
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-bg-panel text-ink-faint">
               <Search size={18} />
             </div>
             <p className="text-sm font-medium text-ink-soft">{t('searchNoResults')}</p>
-            <p className="max-w-xs text-xs text-ink-faint">
-              请尝试输入更通用的关键词，或检查是否有输入法拼写笔误。
-            </p>
+            <p className="max-w-xs text-xs text-ink-faint">{t('searchNoResultsHint')}</p>
           </div>
         )}
 
-        {/* 4. 搜索结果呈现：按会话聚合渲染 */}
-        {!searching && query.trim() && groups.length > 0 && (
-          <div className="flex flex-col gap-3">
+        {/* 4. 搜索结果呈现：按会话聚合渲染（脏态微暗：结果属于旧搜索词） */}
+        {!searching && committedQuery && groups.length > 0 && (
+          <div className={`flex flex-col gap-3 transition-opacity ${stale ? 'opacity-55' : ''}`}>
             {groups.map((group) => {
               const meta = group.meta;
               const foldable = foldableBySession.get(group.sessionId) ?? false;
@@ -620,7 +645,7 @@ export default function GlobalSearchDialog({
                         ))}
                         <EngineIcon engine={meta.engine} size={14} className="shrink-0 self-center text-ink-faint" />
                         <span className="min-w-0 flex-1 truncate text-xs font-semibold text-ink">
-                          <HighlightText text={meta.title} query={query} />
+                          <HighlightText text={meta.title} query={committedQuery} />
                         </span>
                         {meta.cwd && (
                           <span className="hidden shrink-0 items-center gap-1 rounded bg-bg px-1.5 py-0.5 text-[10.5px] text-ink-faint sm:flex">
@@ -673,7 +698,7 @@ export default function GlobalSearchDialog({
                               {t('searchTitleMatch')}
                             </span>
                             <span className="min-w-0 flex-1 truncate text-xs text-ink-soft">
-                              <HighlightText text={meta.title} query={query} />
+                              <HighlightText text={meta.title} query={committedQuery} />
                             </span>
                           </div>
                           <div className="flex shrink-0 items-center pl-2">
@@ -682,7 +707,7 @@ export default function GlobalSearchDialog({
                                 isSelected ? 'opacity-100' : 'opacity-0'
                               }`}
                             >
-                              ↵ 打开
+                              ↵ {t('searchOpen')}
                             </span>
                           </div>
                         </button>
@@ -733,12 +758,12 @@ export default function GlobalSearchDialog({
                                   isSelected ? 'opacity-100' : 'opacity-0'
                                 }`}
                               >
-                                ↵ 直达正文
+                                ↵ {t('searchEnterJump')}
                               </span>
                             </div>
 
                             <div className="line-clamp-2 text-xs leading-relaxed text-ink-soft">
-                              <HighlightText text={hit.snippet} query={query} />
+                              <HighlightText text={hit.snippet} query={committedQuery} />
                             </div>
                           </button>
                         );
@@ -755,7 +780,7 @@ export default function GlobalSearchDialog({
       {/* ── 底部精致状态行 ── */}
       <div className="flex shrink-0 items-center justify-between border-t border-line/40 bg-bg-panel/40 px-4 py-2.5 text-xs text-ink-faint">
         <div>
-          {query.trim() ? (
+          {committedQuery ? (
             <span>
               {t('searchResultCount', {
                 sessions: groups.length,
@@ -763,7 +788,7 @@ export default function GlobalSearchDialog({
               })}
             </span>
           ) : (
-            <span>CyberSlots 全局聚焦检索</span>
+            <span>{t('searchFooterBrand')}</span>
           )}
         </div>
 

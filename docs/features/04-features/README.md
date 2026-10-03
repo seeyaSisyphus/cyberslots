@@ -1,4 +1,4 @@
-本章 292 个功能模块（编号至 4.320）已按模块拆分为独立文件：
+本章 293 个功能模块（编号至 4.321）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -36,7 +36,7 @@
 | 4.32 computer use 桌面控制（受管桌面自动化，Windows-only） | [04-32-computer-use.md](04-32-computer-use.md) |
 | 4.33 快捷键体系（应用内全局 / Composer / ChatView + 设置页说明） | [04-33-keyboard-shortcuts.md](04-33-keyboard-shortcuts.md) |
 | 4.34 统一扩展管理子系统（skill / MCP 注册表 + 会话投影） | [04-34-extension-management.md](04-34-extension-management.md) |
-| 4.35 全局会话搜索（跨会话检索标题 + 消息内容，Ctrl+F 跳转高亮） | [04-35-session-search.md](04-35-session-search.md) |
+| 4.35 全局会话搜索（跨会话检索标题 + 消息内容 · Ctrl+F 跳转高亮 · 三端回车提交制与脏态解耦 · 主进程异步分批让位与双闸 O(1) LRU 索引缓存 · 契约 329） | [04-35-session-search.md](04-35-session-search.md) |
 | 4.36 视觉 MCP 精确属性处理（感知/测量分离：sample_color / measure / compare + query-conditioned + claude 别名解析） | [04-36-vision-mcp.md](04-36-vision-mcp.md) |
 | 4.37 页面过渡动画体系（useOverlayTransition / useMenuAnimation + 统一 CSS 动画类，GPU 合成层提升 + useLayoutEffect 机制） | [04-37-page-transitions.md](04-37-page-transitions.md) |
 | 4.38 文档附件能力判定与本地文本提取（PDF / Word / Excel，引擎能力 ∩ 模型能力 + 用户覆盖 + 失败负缓存） | [04-38-document-attachments.md](04-38-document-attachments.md) |
@@ -305,3 +305,4 @@
 | 4.318 Vite 工具链演进评估与升级路线（Vite 5 EOL 评估 · Vite 7 升级全链路验证 · Vitest 4 构造函数/fakeTimers/mock 恢复三项破损自愈 · 启动与稳态吞吐 A/B 性能基准 · 补丁就绪 · 契约 322） | [04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md) |
 | 4.319 Claude Code 动态工作流卡双端接线与字段补齐（桌面分派误删复活 · WorkflowAgentView 补 7 字段 · card-sweep 门禁对齐 · 移动端 WorkflowCard 与跨端投影 · 契约 76/300） | [04-319-claude-code-dynamic-workflow-card.md](04-319-claude-code-dynamic-workflow-card.md) |
 | 4.320 用户主动停止回合过程块保留现场与已停止状态对齐（取消回合整轮不折叠 · 根除停止后工具卡蒸发 · 双端统计行 interrupted 收口 · 契约 328） | [04-320-user-stopped-turn-no-folding-and-stopped-status-parity.md](04-320-user-stopped-turn-no-folding-and-stopped-status-parity.md) |
+| 4.321 双端发送/中止按钮「翻面彩蛋」动效终态闪烁根治与移动端长按触屏自愈（消除 3D perspective GPU 图层退阶抗锯齿突变 · 纯 2D 拟真翻币 scaleX 正射投影 0 像素突变 · 补齐 both 填充模式消除 200ms 断崖 · 移动端单节点复用防手势丢失 · 触摸态 contextmenu 抑制 · 契约 330） | [04-321-send-button-flip-animation-anti-flash-and-mobile-touch-parity.md](04-321-send-button-flip-animation-anti-flash-and-mobile-touch-parity.md) |

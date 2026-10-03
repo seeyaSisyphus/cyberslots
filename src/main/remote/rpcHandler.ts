@@ -17,6 +17,8 @@ import { app } from 'electron';
 import type { CronRailActResult, SearchHit, WorktreeInspectResult, WorktreeMergeApplyResult, WorktreeMergeFinalizeResult } from '@shared/ipc';
 import type { AppSettings, ChatSelection, CronRun, CronTask, EngineConfigsSnapshot, EngineId, EngineSwitchHandover, EngineSwitchPlan, GoalControlAction, SessionMeta, SessionUsageCost, SubagentApplyStatus, UnifiedMessage, UsageStatsQuery, UsageStatsResult } from '@shared/types';
 import { ENGINE_LABELS } from '@shared/types';
+import { sanitizeCronTaskId } from '@shared/cronTaskId';
+import { inferDeathHypothesis } from '@shared/bootTrace';
 import { extractFileChips } from '@shared/fileChips';
 import { sanitizeDeviceThresholds } from '@shared/deviceMetrics';
 import {
@@ -126,7 +128,7 @@ const SCOPE = 'remote.rpc';
  *  把后面的好帧挤掉。 */
 const MAX_DEVICE_LOG_ENTRIES = 100;
 const MAX_DEVICE_BOOT_ENTRIES = 8;
-const MAX_DEVICE_NAV_ENTRIES = 8;
+const MAX_DEVICE_NAV_ENTRIES = 48;
 
 /** 远程终端 PTY key 前缀：与桌面 tab 的 uuid 隔离；同会话幂等复用同一 PTY。 */
 export const REMOTE_TERMINAL_PREFIX = 'remote:';
@@ -1583,8 +1585,10 @@ export class RpcHandler {
   }
 
   /** session.search  跨会话搜索。默认仍严格经过 isRemoteVisible 过滤；
-   *  手机归档页传入 sessionIds 时只搜该范围，并放行其中的已归档普通会话。 */
-  private sessionSearch(params: Record<string, unknown>): SearchHit[] {
+   *  手机归档页传入 sessionIds 时只搜该范围，并放行其中的已归档普通会话。
+   *  async：底层 search 已改 async 带让位（防冷启全库检索冻住主进程），
+   *  handle 的调用方（handleClientRpc）本就 await，链路天然兼容。 */
+  private async sessionSearch(params: Record<string, unknown>): Promise<SearchHit[]> {
     const query = str(params.query, 'query', 200).trim();
     if (!query) return [];
     const limit =
@@ -1599,7 +1603,7 @@ export class RpcHandler {
       scope = new Set(ids.slice(0, 1000));
     }
 
-    const hits = this.deps.sessions.search(scope ? { query, limit, sessionIds: [...scope] } : { query, limit });
+    const hits = await this.deps.sessions.search(scope ? { query, limit, sessionIds: [...scope] } : { query, limit });
     const sessionMap = new Map(this.deps.sessions.list().map((s) => [s.id, s]));
     return hits.filter((h) => {
       const meta = sessionMap.get(h.sessionId);
@@ -2154,7 +2158,9 @@ export class RpcHandler {
     }
     if (uploads.length) {
       const root = join(app.getPath('userData'), 'remote-attachments', 'cron-upload');
-      const safeTaskId = (taskId || 'new').replace(/[^a-zA-Z0-9_-]/g, '_') || 'new';
+      // 目录名与 CronService 的托管目录**共用同一真源**（原先是本文件手抄的一份
+      // sanitize，两处若分叉会出现「中转落在 A、物化读 B」的静默失配）。
+      const safeTaskId = sanitizeCronTaskId(taskId);
       const saved = await saveRemoteAttachments(root, safeTaskId, uploads);
       paths.push(...saved);
     }
@@ -3261,6 +3267,10 @@ export class RpcHandler {
       if (
         meta.status === 'starting' ||
         meta.status === 'running' ||
+        // awaiting（引擎正等用户应答）必须一并拦：此刻归档不停引擎，随后删除会让
+        // 等在 turn.ended 上的调用方永远等不到终态（与 SessionManager.setArchived
+        // 的主进程兜底同口径，双端拉平）。
+        meta.status === 'awaiting' ||
         sessions.isDispatching(meta.id) ||
         sessions.isUndoing(meta.id) ||
         raceActive
@@ -3539,6 +3549,15 @@ export class RpcHandler {
       }
     } else if (optionId != null) {
       throw new RemoteError(-32602, 'invalid_params: optionId');
+    } else if ('optionId' in params) {
+      // **显式 null = 取消该提问**（与桌面 IPC 传 `optionId: undefined` 同语义）。
+      // 必须用 `'optionId' in params` 而不是 `optionId == null` 来判定：JSON 里
+      // 字段缺失与显式 null 都会反序列化成 null，只有键存在性分得开两者。
+      // 仅提问卡可取消 —— 审批卡不设取消入口（桌面同规：审批必须明确「允许/拒绝」，
+      // 不替用户做沉默的拒绝决定），带 null 到达一律按参数错误拒收。
+      if (!card.isQuestion) throw new RemoteError(-32602, 'invalid_params: optionId required');
+      // 落到下方 answerPermission(…, optionId ?? undefined)，各引擎适配器的
+      // `!optionId` 分支即整批取消（claude 还会把 message 区分为「用户取消」）。
     } else if (!(card.isQuestion && note)) {
       // 自由文本提问允许缺省 optionId 只提交 note；其余必须有选项。
       throw new RemoteError(-32602, 'invalid_params: optionId required');
@@ -3722,7 +3741,7 @@ export class RpcHandler {
    *
    *  契约与 device.report 一致：只落日志、不回存、不参与任何业务判定。
    *  设备/连接信息由桌面侧权威覆盖（手机自报不可信）。 */
-  private deviceLogs(params: Record<string, unknown>, ctx: RpcCtx): { ok: true; n: number } {
+  private deviceLogs(params: Record<string, unknown>, ctx: RpcCtx): { ok: true; n: number; accepted: string[] } {
     // 运行期日志：形状校验后复用桌面落盘通道（自带脱敏与截断）。
     // **先过滤坏帧再截断** —— 反过来的话坏帧会占掉配额、把后面的好帧挤掉
     //（实测：12 条里 1 条坏帧时，先截后滤只得 7 条有效）。
@@ -3749,23 +3768,44 @@ export class RpcHandler {
     // 同 entries：先过滤无结论的坏帧，再受上限约束。
     const rawBoots = Array.isArray(params.boots) ? params.boots : [];
     let boots = 0;
+    /** 实际落盘的 bootId（回传给手机端用于精确 ack，见方法尾注释）。 */
+    const acceptedBootIds: string[] = [];
     for (const b of rawBoots) {
       if (boots >= MAX_DEVICE_BOOT_ENTRIES) break;
       const o = (b ?? {}) as Record<string, unknown>;
       const outcome = typeof o.outcome === 'string' ? o.outcome.slice(0, 24) : '';
       if (!outcome) continue;
       boots += 1;
+      const bootId = typeof o.bootId === 'string' ? o.bootId.slice(0, 64) : '';
+      if (bootId) acceptedBootIds.push(bootId);
       const lastMarkAt = typeof o.lastMarkAt === 'number' && Number.isFinite(o.lastMarkAt) ? o.lastMarkAt : null;
       // 用 warn 级：闪退是需要主动关注的事件，不该淹没在 info 里。
       log.warn(SCOPE, 'mobile boot verdict', {
         conn: ctx.connId,
         deviceId: ctx.deviceId,
         deviceName: ctx.deviceName,
-        bootId: typeof o.bootId === 'string' ? o.bootId.slice(0, 64) : '',
+        bootId,
         outcome,
         confidence: typeof o.confidence === 'string' ? o.confidence.slice(0, 8) : '',
         lastMark: typeof o.lastMark === 'string' ? o.lastMark.slice(0, 32) : '',
         lastMarkAt,
+        // 存活/内存证据：判定「被系统杀」vs「正常卸载后没建连」的关键。
+        // heartbeatAt 由独立定时器每 250ms 刷新（lastMarkAt 只在里程碑更新），
+        // heapPeakMb 逼近设备上限即可坐实内存压力回收。
+        heartbeatAt: typeof o.heartbeatAt === 'number' && Number.isFinite(o.heartbeatAt) ? o.heartbeatAt : null,
+        heartbeats: typeof o.heartbeats === 'number' && Number.isFinite(o.heartbeats) ? o.heartbeats : null,
+        heapPeakMb: typeof o.heapPeakMb === 'number' && Number.isFinite(o.heapPeakMb) ? o.heapPeakMb : null,
+        deviceMemory: typeof o.deviceMemory === 'number' && Number.isFinite(o.deviceMemory) ? o.deviceMemory : null,
+        // 死因假说（诊断辅助，不参与崩溃分类）：把上面几个数字直接收敛成结论，
+        // 免去每次人工比对。判据见 @shared/bootTrace 的 inferDeathHypothesis。
+        hypothesis: inferDeathHypothesis({
+          heartbeatAt: typeof o.heartbeatAt === 'number' ? o.heartbeatAt : undefined,
+          heartbeats: typeof o.heartbeats === 'number' ? o.heartbeats : undefined,
+          heapPeakMb: typeof o.heapPeakMb === 'number' ? o.heapPeakMb : undefined,
+          deviceMemory: typeof o.deviceMemory === 'number' ? o.deviceMemory : undefined,
+          lastMarkAt: lastMarkAt ?? undefined,
+          lastMark: typeof o.lastMark === 'string' ? o.lastMark : undefined,
+        }),
         navType: typeof o.navType === 'string' ? o.navType.slice(0, 16) : '',
         mode: typeof o.mode === 'string' ? o.mode.slice(0, 16) : '',
         buildAt: typeof o.buildAt === 'string' ? o.buildAt.slice(0, 40) : '',
@@ -3794,6 +3834,40 @@ export class RpcHandler {
       const at = typeof o.at === 'number' && Number.isFinite(o.at) ? o.at : null;
       if (at === null) continue;
       navs += 1;
+      // assetResult = SW 记录的**静态资源（js/css）加载成败**。
+      // 真机已收窄到「HTML 到了、bundle 没执行」，这条是判定「资源下载失败」
+      // 与「下载成功但执行失败」的唯一依据（页面侧跑不到，只有 SW 能看到）。
+      if (o.kind === 'assetResult') {
+        log.warn(SCOPE, 'mobile asset result', {
+          conn: ctx.connId,
+          deviceId: ctx.deviceId,
+          at,
+          name: typeof o.name === 'string' ? o.name.slice(0, 80) : '',
+          failed: o.failed === true,
+          ok: o.ok === true,
+          status: typeof o.status === 'number' && Number.isFinite(o.status) ? o.status : null,
+          ms: typeof o.ms === 'number' && Number.isFinite(o.ms) ? o.ms : null,
+          err: typeof o.err === 'string' ? o.err.slice(0, 120) : '',
+        });
+        continue;
+      }
+      // navResult = SW 记录的**导航请求成败**（页面侧唯一看不到的一段）。
+      // 与普通导航记录分开落成不同 msg，便于直接聚合「多少次导航请求失败」。
+      if (o.kind === 'navResult') {
+        log.warn(SCOPE, 'mobile nav result', {
+          conn: ctx.connId,
+          deviceId: ctx.deviceId,
+          at,
+          failed: o.failed === true,
+          status: typeof o.status === 'number' && Number.isFinite(o.status) ? o.status : null,
+          ms: typeof o.ms === 'number' && Number.isFinite(o.ms) ? o.ms : null,
+          retried: o.retried === true,
+          // 失败原因（两次 fetch 各自）—— 区分「HTML 没拿到」与「拿到但后续失败」。
+          err1: typeof o.err1 === 'string' ? o.err1.slice(0, 120) : '',
+          err2: typeof o.err2 === 'string' ? o.err2.slice(0, 120) : '',
+        });
+        continue;
+      }
       log.info(SCOPE, 'mobile nav trace', {
         conn: ctx.connId,
         deviceId: ctx.deviceId,
@@ -3811,7 +3885,10 @@ export class RpcHandler {
       boots,
       navs,
     });
-    return { ok: true, n: entries.length };
+    // 回传**实际接收**的 bootId 列表（审核 M5）：手机端只能按它 ack ——
+    // 若只回 `{ok:true}`，手机端会以为整批都被接受并清库，而坏帧/超限被丢弃的
+    // 那几条就永久丢失了（「发了但没到」不得被当成已送达）。
+    return { ok: true, n: entries.length, accepted: acceptedBootIds };
   }
 
   /** stt.getTencentSignedUrl — 桌面只签名（HMAC-SHA1 纯计算，不访问网络）；

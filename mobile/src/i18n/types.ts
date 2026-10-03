@@ -102,6 +102,7 @@ export interface MobileTranslations {
   searchSenderAssistant: string;
   searchRecent: string;
   searchSearching: string;
+  searchPressEnter: string;
   filterAll: string;
   filterRunning: string;
   filterAwaiting: string;
@@ -1142,6 +1143,11 @@ export interface MobileTranslations {
   cancel: string;
   save: string;
   close: string;
+  /** 收起不答复引擎（引擎保持等待，可从流内 Waiting 行重开）—— 与桌面 `decideLater` 同义。 */
+  decideLater: string;
+  decideLaterHint: string;
+  /** 关闭并取消该提问（真发应答，引擎收到「用户取消」）—— 与桌面 `dismissQuestion` 同义。 */
+  dismissQuestion: string;
   engineSwitchDetail: string;
   imagePrev: string;
   imageNext: string;

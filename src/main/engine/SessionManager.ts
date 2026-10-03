@@ -5642,7 +5642,7 @@ export class SessionManager {
     const rows = this.usageRows(sessionId, modelId, engine, deletedMeta.createdAt);
     this.usageRowCache.delete(sessionId);
     this.schedulePersistUsageRowCache();
-    this.searchIndexCache.delete(sessionId);
+    this.dropSearchIndex(sessionId);
     if (rows.length > 0) {
       await this.usageLedger.append(sessionId, engine, rows);
       // 卫生清理：被删消息文件覆盖到的回合若残留作废检查点（同 turnId），
@@ -6407,7 +6407,7 @@ export class SessionManager {
     } catch {
       this.usageRowCache.delete(sessionId);
     }
-    this.searchIndexCache.delete(sessionId);
+    this.dropSearchIndex(sessionId);
     return this.messageStore.whenIdle(sessionId);
   }
 
@@ -6434,39 +6434,34 @@ export class SessionManager {
     // `warmupUsageRowCache` 与异步写链调用，现取目录同样会让迟到写串到别的用例。
     return join(this.userDataDir, 'messages', `${sessionId}.json`);
   }
-
+  /** 搜索让位间隔：每解析 N 个会话 yield 一次事件循环，防止冷启全库检索冻住主进程。 */
+  private static readonly SEARCH_YIELD_EVERY = 8;
+  // -------------------------------------------------------- global search
   // -------------------------------------------------------- global search
 
-  /** 跨会话全文搜索：先匹配标题，再按家族时间戳降序扫描消息文件匹配内容
-   *  （家族宇宙取全量会话 —— scope 场景下祖先/子孙缺失会安全降级为自身时间）。
-   *  纯 CPU 同步搜索（消息文件已在内存），结果上限 limit（默认 50）。 */
-  search(req: SessionSearchRequest): SearchHit[] {
+  /** 跨会话全文搜索：先匹配标题，再按家族时间戳降序扫描消息文件匹配内容。
+   *  async 带让位（每 SEARCH_YIELD_EVERY 个冷会话解析后 setImmediate 一次），
+   *  冷启全库检索不再阻塞主进程事件循环；索引缓存命中路径零 IO 直出。 */
+  async search(req: SessionSearchRequest): Promise<SearchHit[]> {
     const q = req.query.trim().toLowerCase();
     if (!q) return [];
     const limit = req.limit ?? 50;
     const hits: SearchHit[] = [];
     const scope = req.sessionIds ? new Set(req.sessionIds) : undefined;
-
-    // 家族时间戳按全量会话计算（与 list() 同口径），再按 scope 取出待扫描集合。
     const allMetas = [...this.sessions.values()].map((s) => s.meta);
     const familyTimes = computeFamilyTimestamps(allMetas);
     const sorted = (scope ? allMetas.filter((meta) => scope.has(meta.id)) : allMetas).sort(
       (a, b) => (familyTimes.get(b.id) ?? b.updatedAt) - (familyTimes.get(a.id) ?? a.updatedAt),
     );
-
-    // 1. 标题匹配
     for (const meta of sorted) {
       if (hits.length >= limit) break;
       if (meta.title && meta.title.toLowerCase().includes(q)) {
         hits.push({ sessionId: meta.id, kind: 'title', snippet: meta.title });
       }
     }
-
-    // 2. 消息内容匹配（纯内存索引缓存，极速遍历）
+    let parsedSinceYield = 0;
     for (const meta of sorted) {
       if (hits.length >= limit) break;
-      // 驻留会话读内存（磁盘快照可能滞后一个回合）；未驻留会话磁盘快照必然完整
-      //（messageStore 不变式：淘汰必先快照）。缓存键随驻留态：驻留=store rev，否则=mtime。
       const resident = this.messageStore.isResident(meta.id);
       let stamp = 0;
       let source: UnifiedMessage[] | undefined;
@@ -6481,17 +6476,16 @@ export class SessionManager {
           continue;
         }
       }
-
       let entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
       const cached = this.searchIndexCache.get(meta.id);
       if (cached && cached.mtimeMs === stamp) {
         entries = cached.entries;
+        this.searchIndexCache.delete(meta.id);
+        cached.at = Date.now();
+        this.searchIndexCache.set(meta.id, cached);
       } else {
         try {
           const disk = source ?? (JSON.parse(readFileSync(this.messagesFile(meta.id), 'utf8')) as UnifiedMessage[]);
-          // 未驻留会话读的是**磁盘快照**：加载期剥离只标脏、不等写盘，历史残留行
-          // 可能仍在文件里。搜索面必须同判据过滤（纯函数零成本），否则「搜得到、
-          // 点进去没有」——跨面不一致且永不重启自愈（见 legacyNotes 契约 306）。
           const messages = source ? disk : disk.filter((m) => !(m.kind === 'system' && isLegacyStrippedNote(m.text)));
           entries = [];
           let bytes = 0;
@@ -6499,23 +6493,28 @@ export class SessionManager {
             const text = this.extractSearchText(msg);
             if (!text) continue;
             const lowerText = text.toLowerCase();
-            // 计量 text + lowerText 两份驻留体量（UTF-16 按字符近似，保守取 2 字节）。
             bytes += (text.length + lowerText.length) * 2;
             entries.push({ messageId: msg.id, kind: msg.kind, text, lowerText });
           }
+          const prev = this.searchIndexCache.get(meta.id);
+          if (prev) this._searchIndexBytesTotal -= prev.bytes;
+          this._searchIndexBytesTotal += bytes;
+          this.searchIndexCache.delete(meta.id);
           this.searchIndexCache.set(meta.id, { mtimeMs: stamp, at: Date.now(), bytes, entries });
-          // 写入后立即收口：搜索是唯一会把全库文本拉进堆的路径，必须自带闸门。
           this.pruneSearchIndex();
+          parsedSinceYield += 1;
+          if (parsedSinceYield >= SessionManager.SEARCH_YIELD_EVERY) {
+            parsedSinceYield = 0;
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
         } catch {
           continue;
         }
       }
-
       for (const entry of entries) {
         if (hits.length >= limit) break;
         const idx = entry.lowerText.indexOf(q);
         if (idx < 0) continue;
-        // 构造摘要：关键词前后各取 ~45 字
         const start = Math.max(0, idx - 45);
         const end = Math.min(entry.text.length, idx + q.length + 45);
         let snippet = '';
@@ -6757,26 +6756,35 @@ export class SessionManager {
     bytes: number;
     entries: Array<{ messageId: string; kind: string; text: string; lowerText: string }>;
   }>();
+ // 运行中的索引字节总数（与 Map 内各条目 sum(bytes) 同源同值，供 prune 免重算）
+ private _searchIndexBytesTotal = 0;
 
   /** 搜索索引预算（双闸）：全文索引是**派生缓存**，无落盘义务，可随时重建。
    *  按字节设主闸 —— 本机全库可索引文本 413.6M 字符（thinking 独占 367M），
    *  只按会话数封顶挡不住「一个大会话几十 MB × 12」这种形态。 */
-  private static readonly SEARCH_INDEX_MAX_SESSIONS = 12;
+  private static readonly SEARCH_INDEX_MAX_SESSIONS = 512;
   private static readonly SEARCH_INDEX_MAX_BYTES = 64 * 1024 * 1024;
 
-  /** 索引预算闸：先按 LRU 淘汰，直到同时满足会话数与字节双闸。 */
+  /** 索引预算闸：用插入序做 LRU（淘汰从队头、刷新移到尾部），O(1)。 */
+  private dropSearchIndex(sessionId: string): void {
+    const v = this.searchIndexCache.get(sessionId);
+    if (v) {
+      this._searchIndexBytesTotal -= v.bytes;
+      this.searchIndexCache.delete(sessionId);
+    }
+  }
   private pruneSearchIndex(): void {
-    let bytes = 0;
-    for (const v of this.searchIndexCache.values()) bytes += v.bytes;
     while (
-      (this.searchIndexCache.size > SessionManager.SEARCH_INDEX_MAX_SESSIONS ||
-        bytes > SessionManager.SEARCH_INDEX_MAX_BYTES) &&
-      this.searchIndexCache.size > 0
+      this.searchIndexCache.size > SessionManager.SEARCH_INDEX_MAX_SESSIONS ||
+      this._searchIndexBytesTotal > SessionManager.SEARCH_INDEX_MAX_BYTES
     ) {
-      const oldest = [...this.searchIndexCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+      if (this.searchIndexCache.size === 0) break;
+      // 取最旧（头部）、删头、更新计数器；Map 保持插入序 => O(1)
+      const oldest = this.searchIndexCache.keys().next().value;
       if (!oldest) break;
-      this.searchIndexCache.delete(oldest[0]);
-      bytes -= oldest[1].bytes;
+      const oldEntry = this.searchIndexCache.get(oldest)!;
+      this._searchIndexBytesTotal -= oldEntry.bytes;
+      this.searchIndexCache.delete(oldest);
     }
   }
 

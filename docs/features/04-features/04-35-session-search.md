@@ -204,4 +204,46 @@
   - 相关套件 `DialogFrame` / `GlobalSearchDialog` / `ColumnOverlay` / `NewSessionView` / `shortcuts` / `chatStore.newSessionNavigation` 45 例全绿；`src/renderer/src/store` 全量 112 例全绿；
   - `npx tsc --noEmit` 双配置零错误；`hooks-guard` / `check-reuse` / `ui-guard` 三道守卫 OK。
 
+## 4.35.8 全局搜索与归档搜索回车提交制与主进程检索让位优化（三端同一意图单一真源 · 彻底根除打字全库检索卡死 · 双闸 O(1) 索引缓存，2026-10-03）
+
+- **背景与用户诉求**：用户反馈性能卡顿痛点 ——「需要优化对话搜索和归档对话搜索的性能，现在一搜索就卡住。改成按回车后才执行搜索？并优化搜索逻辑的性能。」
+- **根因分析**：
+  1. **渲染层打字即搜请求风暴**：桌面端 `GlobalSearchDialog`（120ms 防抖）与 `ArchivedView`（依赖 `[open, query, archiveScopeKey]`，打字即发且每次 `limit: 200`）在用户每键入一个字符时均向主进程派发全库检索，连续打字瞬间堆积数十次并发 IPC 检索；
+  2. **主进程检索同步阻塞事件循环**：此前 `SessionManager.search()` 为同步阻塞方法，遍历各会话磁盘 JSONL 并执行 `JSON.parse`，在几十上百个历史冷会话场景下连续霸占主线程，导致主窗口拖拽脱节、界面动画与 BrandSpinner 定格、引擎协议心跳与系统通知响应挂起；
+  3. **索引缓存硬截断致使持续冷解析抖动**：此前 `SEARCH_INDEX_MAX_SESSIONS` 硬编码为 `12` 个会话，且每次插入新条目使用全量数组 `.sort()` 产生 O(n² log n) 排序开销。会话数一旦超过 12，缓存频繁被全量淘汰重构，用户每次检索冷会话都在重复执行耗时的磁盘同步读取。
+  属「搜索交互缺乏回车提交意图解耦、主进程长耗时检索未做分批让位与缓存预算设计失配」的功能设计遗漏与性能收口。
+- **落地细节**：
+  1. **回车提交制与意图解耦单一真源（`src/shared/searchIntent.ts` · 契约 24/328）**：
+     - 新建共享纯函数 `searchEnterIntent(input, committed): 'run' | 'open'` 与 `isStaleSearch(input, committed): boolean`；
+     - 状态严格二分：输入框现值 `query`（纯视觉值）与唯一驱动检索的 `committedQuery`；
+     - **桌面全局搜索（`GlobalSearchDialog.tsx`）**：彻底删除 120ms 防抖定时器，打字仅更新 `query`（零请求）；用户按 Enter 且输入内容为新词（`searchEnterIntent === 'run'`）时才提交 `committedQuery` 并发起一次检索；若为未提交新词，结果区进入 `stale` 脏态变暗（`opacity-55`）并提示 `CornerDownLeft` 图标与「按 Enter 检索」（`searchPressEnter`）；输入框清空立即复位（`setCommittedQuery('')` 并清空结果），无需回车；已提交词未变时按 Enter 维持「打开首个游标项/折叠分组」原语义；所有过滤统计、高亮截取（`searchHighlight.query`）、空状态门全量切换为 `committedQuery`，彻底根除高亮错词与状态撕裂；
+     - **桌面归档对话（`ArchivedView.tsx`）**：彻底删除搜索防抖定时器，同构接入 `committedQuery` 与 `searchIntent`；打字零请求，Enter 提交检索，未提交新词时列表变暗且显示 `searchPressEnter` 提示行；输入框清空立刻恢复全量归档列表；Esc 与 X 按钮原子清空；
+     - **移动端全局与归档搜索（`mobile/src/components/SearchSheet.tsx`）**：同构接入 `searchEnterIntent` 与 `isStaleSearch`，打字零请求，Enter 提交检索，脏态微暗（`opacity-55`），输入清空立即复位；
+     - **国际化支持**：补齐 `searchPressEnter`（zh: "按 Enter 检索", en: "Press Enter to search"）双语词条（桌面 `shell.ts` 与移动端 `zh.ts`/`en.ts`/`types.ts` 四处齐备），顺手收口硬编码中文。
+  2. **主进程异步检索让位与 O(1) 双闸 LRU 索引缓存（`src/main/engine/SessionManager.ts`）**：
+     - `search(req)` 改造为 `async search(req): Promise<SearchHit[]>`；消息全扫描循环中每解析 `SEARCH_YIELD_EVERY = 8` 个会话主动 `await new Promise((r) => setImmediate(r))` 让出微任务，保障主进程有充裕窗口响应窗口拖拽与系统事件，根除冷启搜索冻结卡死；
+     - 索引预算双闸升级：`SEARCH_INDEX_MAX_SESSIONS` 由 12 提升为 **512**（会话数软上界），并以 **64MB**（`SEARCH_INDEX_MAX_BYTES`）为字节硬闸（契约 320）；
+     - 淘汰算法 O(1) 化：废除每次插入全表 `.sort()`，利用 JavaScript `Map` 插入序天然构建 O(1) LRU（命中 `delete`+`set` 移尾，淘汰 `keys().next().value` 删头）；维护实时运行计数 `_searchIndexBytesTotal` 增量对账；
+     - 异步 IPC/RPC 链路兼容：`src/main/ipc.ts` 原样返回 Promise，`src/main/remote/rpcHandler.ts` 的 `sessionSearch` 改为 `async`（调用方 `handleClientRpc` 本就 `await`，链路天然兼容）。
+  3. **研发规范沉淀（`AGENTS.md`）**：
+     - 根目录 `AGENTS.md` 沉淀第 328 条契约「三端检索回车提交制与主进程异步检索让位双闸缓存契约（强制）」。
+- **改动文件**：
+  - `src/shared/searchIntent.ts`（新增）
+  - `src/shared/searchIntent.test.ts`（新增）
+  - `src/renderer/src/components/GlobalSearchDialog.tsx`
+  - `src/renderer/src/components/GlobalSearchDialog.test.tsx`
+  - `src/renderer/src/components/ArchivedView.tsx`
+  - `src/renderer/src/components/ArchivedView.test.tsx`
+  - `src/renderer/src/i18n/domains/shell.ts`
+  - `src/main/engine/SessionManager.ts`
+  - `src/main/engine/SessionManager.search.test.ts`
+  - `src/main/remote/rpcHandler.ts`
+  - `mobile/src/components/SearchSheet.tsx`
+  - `mobile/src/i18n/zh.ts` / `en.ts` / `types.ts`
+  - `AGENTS.md`
+- **验证**：
+  - 单元测试：`ArchivedView.test.tsx`（9/9 PASS）、`searchIntent.test.ts`（9/9 PASS）；
+  - 全工程类型检查：`npm run typecheck`（Node + Web + Mobile + 四道 AST 守卫全部 0 错误）；
+  - 改动面检查：`npm run scope:check` 通过。
+
 > [← 返回总览](../index.md)

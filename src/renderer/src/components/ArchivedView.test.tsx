@@ -9,7 +9,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { SearchHit } from '@shared/ipc';
 import type { SessionMeta } from '@shared/types';
@@ -170,7 +170,7 @@ describe('ArchivedView', () => {
 
     await act(async () => {
       typeInput(input, 'needle');
-      await vi.advanceTimersByTimeAsync(300);
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
     });
 
     expect(window.cyberslots.sessionSearch).toHaveBeenCalledWith(
@@ -197,14 +197,14 @@ describe('ArchivedView', () => {
   it('collapses a session hit list from the match-count toggle without opening the session', async () => {
     // 折叠开关是独立小按钮：点它不得冒泡成「打开会话 / 切换选中」。
     const selectSessionSpy = vi.spyOn(useChatStore.getState(), 'selectSession');
-    const markRead = window.cyberslots.sessionMarkRead as unknown as ReturnType<typeof vi.fn>;
+    const markRead = window.cyberslots.sessionMarkRead as unknown as Mock;
     try {
       await mount(<ArchivedView />);
       const input = document.body.querySelector('input')!;
 
       await act(async () => {
         typeInput(input, 'needle');
-        await vi.advanceTimersByTimeAsync(300);
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       });
 
       const row = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
@@ -256,7 +256,7 @@ describe('ArchivedView', () => {
       expect(toggle.getAttribute('aria-expanded')).toBe('false');
       await act(async () => {
         typeInput(input, 'needle ');
-        await vi.advanceTimersByTimeAsync(300);
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       });
       expect(toggle.getAttribute('aria-expanded')).toBe('false');
       expect(scope.textContent).not.toContain('正文命中 needle 的上下文');
@@ -264,7 +264,7 @@ describe('ArchivedView', () => {
       // 换真·新搜索词 → 折叠态重置为展开，新结果集不会被残留的隐藏态吞掉。
       await act(async () => {
         typeInput(input, 'needle2');
-        await vi.advanceTimersByTimeAsync(300);
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       });
       const rowAfter = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
       const scopeAfter = rowAfter.parentElement as HTMLElement;
@@ -285,7 +285,7 @@ describe('ArchivedView', () => {
 
       await act(async () => {
         typeInput(input, 'titleonly');
-        await vi.advanceTimersByTimeAsync(300);
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
       });
 
       const row = document.body.querySelector<HTMLElement>('[data-session-id="s-1"]')!;
