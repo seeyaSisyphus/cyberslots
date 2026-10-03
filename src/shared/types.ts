@@ -543,6 +543,20 @@ export interface WorkflowAgentView {
   tokens?: number;
   toolCalls?: number;
   durationMs?: number;
+  /** 子代理类型（CLI `workflow_agent` 快照下发）。 */
+  agentType?: string;
+  /** 隔离方式：'worktree'（独立检出）/ 'remote'（远端）。其它值归一为 undefined。 */
+  isolation?: 'worktree' | 'remote';
+  /** 该成员启动时刻（epoch ms，CLI `workflow_agent` 快照下发）。 */
+  startedAt?: number;
+  /** 最近一次进度更新时刻（epoch ms，CLI `workflow_agent` 快照下发）。 */
+  lastProgressAt?: number;
+  /** 是否命中缓存（未真正执行，CLI `workflow_agent` 快照下发）。 */
+  cached?: boolean;
+  /** 失败原因（CLI `workflow_agent` 快照下发）。 */
+  error?: string;
+  /** 是否被阻塞等待（CLI `workflow_agent` 快照下发）。 */
+  blocked?: boolean;
 }
 
 /** WorkflowCard 的一个阶段分组。 */

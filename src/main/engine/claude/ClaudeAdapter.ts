@@ -2359,6 +2359,10 @@ export class ClaudeAdapter implements EngineAdapter {
       view.phases.push(phase);
     }
     let agent = phase.agents.find((a) => a.id === agentId);
+    // isolation 只认白名单两值，其它（含 undefined / 未知值）一律归一为 undefined。
+    const rawIsolation = str(ev.isolation);
+    const isolation =
+      rawIsolation === 'worktree' || rawIsolation === 'remote' ? rawIsolation : undefined;
     const patch: WorkflowRunView['phases'][number]['agents'][number] = {
       id: agentId,
       label,
@@ -2374,6 +2378,13 @@ export class ClaudeAdapter implements EngineAdapter {
       tokens: num(ev.tokens),
       toolCalls: num(ev.toolCalls),
       durationMs: num(ev.durationMs),
+      agentType: str(ev.agentType) || undefined,
+      isolation,
+      startedAt: num(ev.startedAt),
+      lastProgressAt: num(ev.lastProgressAt),
+      cached: ev.cached === true ? true : undefined,
+      error: str(ev.error) || undefined,
+      blocked: ev.blocked === true ? true : undefined,
     };
     if (agent) Object.assign(agent, patch);
     else phase.agents.push(patch);

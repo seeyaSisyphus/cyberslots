@@ -132,8 +132,38 @@ function toolMsg(partial: Partial<Extract<UnifiedMessage, { kind: 'tool_call' }>
   } as Extract<UnifiedMessage, { kind: 'tool_call' }>;
 }
 
-describe('toRemoteMessages 子代理任务卡投影', () => {
-  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {
+describe('toRemoteMessages 动态工作流卡投影（契约 76）', () => {
+  it('workflow 类调用随投影下发 workflow 视图，不剥离（否则手机端降级成普通工具行）', () => {
+    const msg = toolMsg({
+      toolKind: 'workflow',
+      toolName: 'Workflow',
+      title: 'deep-research',
+      content: {
+        workflow: {
+          name: 'deep-research',
+          status: 'in_progress',
+          phases: [{ title: 'Scope', agents: [{ id: 'a1', label: 'scope', state: 'running', tokens: 12 }] }],
+          agentsTotal: 1,
+          agentsDone: 0,
+          usage: { totalTokens: 12, toolUses: 2, durationMs: 300 },
+        },
+      },
+    });
+    const out = toRemoteMessages([msg])[0];
+    if (!out || out.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(out.workflow?.name).toBe('deep-research');
+    expect(out.workflow?.phases[0]?.title).toBe('Scope');
+    expect(out.workflow?.phases[0]?.agents[0]?.label).toBe('scope');
+    expect(out.workflow?.usage?.totalTokens).toBe(12);
+    // 非 workflow 调用不得携带该字段（防误投影）。
+    const plain = toolMsg({ toolKind: 'read', toolName: 'Read' });
+    const outPlain = toRemoteMessages([plain])[0];
+    if (!outPlain || outPlain.kind !== 'tool_call') throw new Error('kind mismatch');
+    expect(outPlain.workflow).toBeUndefined();
+  });
+});
+
+describe('toRemoteMessages 子代理任务卡投影', () => {  it('task 类调用携带 task 视图：进度/模型/统计/免审批标，摘要在 detail', () => {
     const msg = toolMsg({
       content: {
         text: '审计结论：无重大问题',

@@ -294,6 +294,18 @@ export interface MobileTranslations {
   subagentLongBody: string;
   subagentLongBodyCollapse: string;
   subagentAutoApproved: string;
+  workflowTask: string;
+  workflowRunning: string;
+  workflowDone: string;
+  workflowFailed: string;
+  workflowCanceled: string;
+  workflowAgents: string;
+  workflowPhases: string;
+  workflowTokens: string;
+  workflowToolUses: string;
+  workflowNoAgents: string;
+  workflowShowPrompt: string;
+  workflowShowResult: string;
   toolCalls: string;
   copyAnswer: string;
   copyConclusion: string;

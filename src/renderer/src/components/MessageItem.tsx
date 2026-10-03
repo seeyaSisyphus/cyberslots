@@ -1614,6 +1614,7 @@ function TodoCard({ entries }: { entries: PlanEntry[] }): JSX.Element | null {
 /** 工具调用分派：编辑 → 矩形卡片；shell → 命令条；task 子代理 → 进度卡；
  *  其余（explore/todo/mcp）→ 无框明细行。explore 类在 MessageList 层已聚合成组。 */
 export function ToolCallItem({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'tool_call' }>; sessionId: string }): JSX.Element {
+  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
   if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
     return <CompactionCard title={msg.title} status={msg.status} />;
   }
@@ -2013,6 +2014,12 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
     0,
   );
   const usage = wf?.usage;
+  // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅 **运行态且卡头下方确有
+  // 分行内容**（展开态 或 用量行有值）时才挂 card-sweep；终态（完成/失败/取消）与单行紧凑态
+  // 一律不挂 —— 否则终态卡挂着持续游走的金线，会被误读成「仍在运行」。
+  const hasBottomContent =
+    open || (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0));
+  const showSweep = active && hasBottomContent;
   const statusText = active
     ? t('workflowRunning')
     : msg.status === 'failed'
@@ -2029,7 +2036,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
     >
       <button
         onClick={() => setOpen(!open)}
-        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${active ? 'card-sweep' : ''} hover:bg-bg-hover`}
+        className={`flex w-full items-baseline gap-2 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''} hover:bg-bg-hover`}
       >
         <Braces
           size={13}
@@ -2093,6 +2100,15 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                       )}
                     </span>
                     <span className="min-w-0 flex-1 truncate text-ink">{agent.label}</span>
+                    {agent.agentType && (
+                      <span className="shrink-0 rounded-sm bg-bg-active px-1 py-px text-[10px] text-ink-faint">{agent.agentType}</span>
+                    )}
+                    {(agent.isolation === 'worktree' || agent.isolation === 'remote') && (
+                      <span className="shrink-0 text-[10px] text-ink-faint">{agent.isolation}</span>
+                    )}
+                    {agent.cached && (
+                      <span className="shrink-0 text-[10px] text-ink-faint">cached</span>
+                    )}
                     {agent.model && (
                       <span className="shrink-0 max-w-[140px] truncate text-[10px] text-ink-faint">{agent.model}</span>
                     )}
@@ -2110,6 +2126,14 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                       <span className="shrink-0 font-mono text-[10px] text-ink-faint">
                         {fmtAgentDuration(agent.durationMs)}
                       </span>
+                    )}
+                    {agent.state === 'running' && agent.startedAt != null && agent.lastProgressAt != null && (
+                      <span className="shrink-0 font-mono text-[10px] text-ink-faint">
+                        {fmtAgentDuration(Math.max(0, agent.lastProgressAt - agent.startedAt))}
+                      </span>
+                    )}
+                    {agent.error && (
+                      <span className="shrink-0 max-w-[160px] truncate text-[10px] text-err">{agent.error}</span>
                     )}
                     {(agent.promptPreview || agent.resultPreview) && (
                       <ChevronRight

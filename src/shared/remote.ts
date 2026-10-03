@@ -31,6 +31,7 @@ import type {
   SessionStatus,
   SubagentRole,
   ToolCallStatus,
+  WorkflowRunView,
 } from './types';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
 import type { PublicSTTSettings } from './stt';
@@ -697,6 +698,10 @@ export type RemoteMessage =
       /** 派发回执：卡上 detail 是后台派发的受理回执而不是执行结果，
        *  手机端卡头显「dispatched receipt」正名（无终态事件的通道「派发即终态」）。 */
       receipt?: boolean;
+      /** 动态工作流聚合视图（桌面 WorkflowCard 同构投影，契约 76 范式）：
+       *  仅 Claude Code 的 Workflow 工具调用携带（toolKind/toolName='workflow'）。
+       *  phases/agents 内嵌为普通对象（类型同 @shared/types 的 WorkflowRunView）。 */
+      workflow?: WorkflowRunView;
     }
   | { kind: 'plan'; id: string; turnId: number; entries: PlanEntry[]; createdAt: number; sessionLevel?: boolean }
   | {

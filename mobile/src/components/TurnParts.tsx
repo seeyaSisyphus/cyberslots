@@ -20,7 +20,8 @@ type ToolCallMsg = Extract<RemoteMessage, { kind: 'tool_call' }>;
 type ToolGroupItem = ToolGroupItemOf<RemoteMessage>;
 type GroupEntry = GroupEntryOf<RemoteMessage>;
 type StreamItem = StreamItemOf<RemoteMessage>;
-import { fmtDurationShort, fmtElapsed, fmtTokens } from '@shared/format';
+import { fmtDurationShort, fmtElapsed, fmtInt, fmtTokens } from '@shared/format';
+import { Braces, Circle, CircleAlert, CircleCheck } from 'lucide-react';
 import { BODY_TOP_FADE_MASK, WINDOW_TOP_FADE_MASK } from '@shared/fadeMasks';
 import { normalizeInputTokens } from '@shared/usageSummary';
 import { subagentRoleBadge } from '@shared/subagentPresets';
@@ -496,9 +497,160 @@ export function ToolRow({ msg, inWindow }: { msg: ToolCallMsg; inWindow?: boolea
 
 // ------------------------------------------------- 独立工具明细（展开瀑布流）
 
+/** 动态工作流（Claude Code Workflow）工具判定（桌面 isWorkflowTool 同口径）。 */
+function isWorkflowTool(msg: ToolCallMsg): boolean {
+  return msg.toolKind === 'workflow' || (msg.toolName ?? '').toLowerCase() === 'workflow';
+}
+
+/** 动态工作流聚合卡（桌面 WorkflowCard 手机口径）：一次 Workflow 工具调用下的大量子代理
+ *  按 phase 分组展示，不拆成几十张 TaskCard。数据经主进程 toRemoteWorkflowView 投影
+ *  （契约 76：投影不得剥离，否则手机端把工作流降级成一行普通工具明细）。 */
+function WorkflowCard({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  const t = useT();
+  const [open, setOpen] = useState(true);
+  const [agentOpen, setAgentOpen] = useState<Record<string, boolean>>({});
+  const wf = msg.workflow;
+  const active = msg.status === 'in_progress' || msg.status === 'pending';
+  const phases = wf?.phases ?? [];
+  const agentsTotal = wf?.agentsTotal ?? phases.reduce((n, p) => n + p.agents.length, 0);
+  const agentsDone =
+    wf?.agentsDone ??
+    phases.reduce(
+      (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
+      0,
+    );
+  const usage = wf?.usage;
+  const statusText = active
+    ? t('workflowRunning')
+    : msg.status === 'failed'
+      ? t('workflowFailed')
+      : msg.status === 'canceled'
+        ? t('workflowCanceled')
+        : t('workflowDone');
+  // 底缘扫描线门禁（契约 300，与 TaskCard 的 showSweep 同范式）：仅**运行态且卡头下方确有
+  // 分行内容**（展开态 或 用量行有值）时才挂；终态与单行紧凑态一律不挂，防误导「仍在运行」。
+  const hasBottomContent =
+    open || (!!usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0));
+  const showSweep = active && hasBottomContent;
+
+  return (
+    <div
+      className={`overflow-hidden rounded-xl border transition-all duration-200 ${
+        active
+          ? 'border-accent/30 bg-bg-panel shadow-[0_2px_12px_rgba(212,168,83,0.06)]'
+          : 'border-line bg-bg-panel/60'
+      }`}
+    >
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className={`flex w-full items-center gap-2.5 px-3 py-2 text-left ${showSweep ? 'card-sweep' : ''}`}
+      >
+        <Braces
+          size={13}
+          className={`shrink-0 self-center ${active ? 'text-accent' : msg.status === 'failed' ? 'text-err' : 'text-ink-faint'}`}
+        />
+        <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-ink">{msg.title || t('workflowTask')}</span>
+        <span className="shrink-0 font-mono text-[9.5px] text-ink-faint">
+          {agentsDone}/{agentsTotal} · {t('workflowAgents', { n: agentsTotal })}
+        </span>
+        {active ? (
+          <span className="activity-text shrink-0 text-[11.5px] font-medium" data-text={statusText}>{statusText}</span>
+        ) : (
+          <span className="shrink-0 text-[11.5px] text-ink-faint">{statusText}</span>
+        )}
+        <Ic name={open ? 'chevD' : 'chevR'} size={12} className="shrink-0 self-center text-ink-faint" />
+      </button>
+
+      {active && usage && (usage.totalTokens > 0 || usage.toolUses > 0 || usage.durationMs > 0) && (
+        <div className="flex flex-wrap gap-x-3 border-t border-line bg-bg-panel px-3 py-1.5 font-mono text-[10.5px] text-ink-faint">
+          {usage.totalTokens > 0 && <span>{t('workflowTokens', { n: fmtTokens(usage.totalTokens) })}</span>}
+          {usage.toolUses > 0 && <span>{t('workflowToolUses', { n: fmtInt(usage.toolUses) })}</span>}
+          {usage.durationMs > 0 && <span>{fmtDurationShort(usage.durationMs)}</span>}
+        </div>
+      )}
+
+      <Collapsible open={open}>
+        <div className="max-h-80 overflow-auto border-t border-line bg-bg-panel px-3 py-2">
+          {phases.length === 0 && <div className="py-1 text-[11.5px] text-ink-faint">{t('workflowNoAgents')}</div>}
+          {phases.map((phase) => (
+            <div key={phase.title} className="mb-2 last:mb-0">
+              <div className="flex items-center gap-2 py-1 text-[11.5px] font-medium text-ink-soft">
+                <Ic name="chevR" size={11} className="shrink-0 text-ink-faint" />
+                <span className="min-w-0 flex-1 truncate">{phase.title}</span>
+                <span className="shrink-0 text-[10.5px] text-ink-faint">
+                  {phase.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length}/
+                  {phase.agents.length}
+                </span>
+              </div>
+              {phase.agents.map((agent) => (
+                <div key={agent.id} className="ml-3 border-l border-line pl-3">
+                  <button
+                    type="button"
+                    onClick={() => setAgentOpen((s) => ({ ...s, [agent.id]: !s[agent.id] }))}
+                    className="flex w-full items-center gap-2 py-1 text-left text-[11.5px]"
+                  >
+                    <span className="flex h-3.5 w-3.5 shrink-0 items-center justify-center self-center">
+                      {agent.state === 'running' ? (
+                        <BrandSpinner size={11} />
+                      ) : agent.state === 'done' ? (
+                        <CircleCheck size={11} className="text-ink-faint" />
+                      ) : agent.state === 'failed' ? (
+                        <CircleAlert size={11} className="text-err" />
+                      ) : (
+                        <Circle size={9} className="text-ink-faint" />
+                      )}
+                    </span>
+                    <span className="min-w-0 flex-1 truncate text-ink">{agent.label}</span>
+                    {agent.model && (
+                      <span className="shrink-0 max-w-[100px] truncate font-mono text-[9.5px] text-ink-faint">{agent.model}</span>
+                    )}
+                    {agent.tokens != null && (
+                      <span className="shrink-0 font-mono text-[9.5px] text-ink-faint">{fmtTokens(agent.tokens)}</span>
+                    )}
+                    {agent.durationMs != null && (
+                      <span className="shrink-0 font-mono text-[9.5px] text-ink-faint">{fmtDurationShort(agent.durationMs)}</span>
+                    )}
+                    {agent.error && (
+                      <span className="shrink-0 max-w-[120px] truncate text-[9.5px] text-err">{agent.error}</span>
+                    )}
+                    {(agent.promptPreview || agent.resultPreview) && (
+                      <Ic name={agentOpen[agent.id] ? 'chevD' : 'chevR'} size={10} className="shrink-0 self-center text-ink-faint" />
+                    )}
+                  </button>
+                  {agentOpen[agent.id] && (agent.promptPreview || agent.resultPreview) && (
+                    <div className="mb-1 ml-2 space-y-1">
+                      {agent.promptPreview && (
+                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10px] leading-4 text-ink-faint">
+                          {t('workflowShowPrompt')}: {agent.promptPreview}
+                        </pre>
+                      )}
+                      {agent.resultPreview && (
+                        <pre className="whitespace-pre-wrap border-l-2 border-line pl-2 font-mono text-[10px] leading-4 text-ink-faint">
+                          {t('workflowShowResult')}: {agent.resultPreview}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+          {wf?.summary && (
+            <pre className="mt-1 whitespace-pre-wrap border-t border-line pt-2 font-mono text-[11px] leading-5 text-ink-soft">
+              {wf.summary}
+            </pre>
+          )}
+        </div>
+      </Collapsible>
+    </div>
+  );
+}
+
 /** 独立工具分派（桌面 ToolCallItem 手机口径）：task → TaskCard（子代理高科技卡片）；
  *  execute → ShellCard（命令卡带输出查看器），其余 → ToolLine（可展开输出明细行）。 */
 export function ToolStandalone({ msg }: { msg: ToolCallMsg }): JSX.Element {
+  if (isWorkflowTool(msg)) return <WorkflowCard msg={msg} />;
   if (msg.toolKind === 'compact' || isCompactionTitle(msg.title)) {
     return <CompactionCard title={msg.title} status={msg.status} />;
   }
