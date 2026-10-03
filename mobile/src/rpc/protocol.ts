@@ -1288,7 +1288,7 @@ export type RemoteEngineSettingsCatalog = Partial<
       modelLabels?: Record<string, string>;
       /** agent preset 清单（仅 dsh 有；与模型目录各自降级）。与桌面
        *  shared/remote.ts 的 RemoteEngineSettingsCatalog 同构。 */
-      presets?: Array<{ id: string; label?: string; isDefault?: true }>;
+      presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
     }

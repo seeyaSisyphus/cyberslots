@@ -58,8 +58,9 @@ describe('SessionPage dsh 模式徽标', () => {
 
   beforeEach(() => {
     presets = [
-      { id: 'standard', label: '标准模式', isDefault: true },
-      { id: 'minimal', label: '极简模式' },
+      // 真实 roster 形态：内置档不带 label（名字走 @shared/dshPresets 字典）。
+      { id: 'standard', isDefault: true },
+      { id: 'minimal' },
     ];
     vi.spyOn(client, 'call').mockImplementation(async (method: string): Promise<unknown> => {
       if (method === 'session.getMessages' || method === 'session.getMessagesTail') {

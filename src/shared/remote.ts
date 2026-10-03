@@ -60,8 +60,10 @@ export type RemoteEngineSettingsCatalog = Partial<
       modelLabels?: Record<string, string>;
       /** agent preset 清单（仅 dsh 有；与模型目录各自降级）。
        *  手机端设置页的「默认模式」与新建页的模式选择据此渲染。
-       *  `isDefault` = 引擎侧 roster 默认（本程序未配时实际生效的那个）。 */
-      presets?: Array<{ id: string; label?: string; isDefault?: true }>;
+       *  `isDefault` = 引擎侧 roster 默认（本程序未配时实际生效的那个）。
+       *  `label`/`description` 只有**用户自建** preset 才有（dsh 内置四档在 roster
+       *  里不带这两项）—— 展示名走 `@shared/dshPresets` 按 id 解析，两端同源。 */
+      presets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
       /** preset 拉取失败原因（非空 = 清单可能不全，UI 可提示）。 */
       presetsDegraded?: string;
     }

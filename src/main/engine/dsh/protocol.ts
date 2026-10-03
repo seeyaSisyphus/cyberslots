@@ -263,6 +263,12 @@ export interface DshQuestion {
   detail?: string;
   options: Array<{ label: string; description?: string }>;
   multiSelect?: boolean;
+  /** 调用方声明的**呈现意图**（`AskUserQuestionIntent`，dsh 侧只读 `kind`/`approve`）。
+   *  目前唯一取值 `plan-review`（`exit_plan_mode` 提交计划评审）—— 它只改**呈现**、
+   *  不改协议：答案仍是选中的 option label。适配器据此把该提问渲染成计划评审
+   *  （标题本地化、正文取 `detail` 的纯计划 markdown、选项按 approve 语义着色），
+   *  而不是一张看不出是「计划评审」的通用提问卡。 */
+  intent?: { kind: string; approve?: string };
 }
 
 /** 模型路由选择（session/selectModel 请求与 modelSelection 投影共用面）。 */
@@ -1409,6 +1415,11 @@ function parseQuestions(value: unknown): DshQuestion[] {
       .filter(isObj)
       .map((o) => ({ label: strOr(o.label) ?? '', description: strOr(o.description) }))
       .filter((o) => !!o.label);
+    // 呈现意图：宽容读取（未知 kind 也带下去，由适配器决定认不认），
+    // `approve` 缺省时适配器不猜——它决定哪个选项是「批准」。
+    const rawIntent = isObj(item.intent) ? item.intent : undefined;
+    const intentKind = rawIntent ? strOr(rawIntent.kind) : undefined;
+    const intentApprove = rawIntent ? strOr(rawIntent.approve) : undefined;
     out.push({
       id: strOr(item.id) ?? '',
       question,
@@ -1416,6 +1427,7 @@ function parseQuestions(value: unknown): DshQuestion[] {
       detail: strOr(item.detail),
       options,
       multiSelect: item.multiSelect === true ? true : undefined,
+      ...(intentKind ? { intent: { kind: intentKind, ...(intentApprove ? { approve: intentApprove } : {}) } } : {}),
     });
   }
   return out;

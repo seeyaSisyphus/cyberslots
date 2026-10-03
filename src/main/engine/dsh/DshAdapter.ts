@@ -1697,19 +1697,50 @@ export class DshAdapter implements EngineAdapter {
     const q = flow.questions[idx]!;
     const requestId = `${flow.uiId}#${idx}`;
     this.questionSteps.set(requestId, { flow, idx });
-    const options: PermissionOptionView[] = q.options.map((o) => ({ optionId: o.label, name: o.label, kind: 'allow_once' }));
-    options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
     const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
-    const detail = [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
-      .filter(Boolean)
-      .join('\n');
+    // 计划评审（`exit_plan_mode` 的 `intent: {kind:'plan-review', approve}`）：
+    // 引擎问的是「批准这份计划吗」，但默认的通用提问卡把它渲染成一张普通选项列表
+    // —— 用户看不出这是**计划评审**，而 `detail` 里的整份计划 markdown 会被拼进
+    // body（夹在 header 与选项描述之间，既不像方案也不像问题）。
+    //
+    // 呈现改为：标题用本地化的「计划评审」（与**手机端** planReview 大抽屉的
+    // `planReviewTitle` 同词；桌面 planReview 卡的标题是引擎给的问句，不同词），
+    // body 只留**纯计划 markdown**（`q.detail`，不再把 header 与选项描述拼进来 ——
+    // 那样既不像方案也不像问题），选项按引擎声明的 `approve` 语义着色：批准项
+    // allow_once（两端渲染成主按钮）、其余 reject_once（渲染成拒绝项，手机端据此
+    // 出「拒绝」按钮、桌面 `isRejectKind` 据此过滤与着色）。
+    //
+    // **只改呈现**：optionId 仍是引擎的 option label，答案原样回传 —— 引擎按
+    // `APPROVE_LABEL` 匹配（见 deepseek-harness 的 plan-mode），协议零改动。
+    //
+    // 刻意**不**置 `planReview: true`：该标志会让桌面 messageFold 额外生成一条
+    // `planDoc` 正文卡（右侧大抽屉），而抽屉的「实施」按钮走的是「手动退 plan +
+    // 发实施指令」或 opencode 的 `planExitRequestId` 通道 —— 两条对 dsh 都不成立
+    // （dsh 无 planMode 轴、无 planExitRequestId），会造出一个按下去不生效的按钮。
+    // 代价是计划正文只在提问卡内以 `max-h-44` 的 `<pre>` 呈现，长计划需滚动查看；
+    // 换掉一个假动作按钮，这个代价是划算的。
+    const isPlanReview = q.intent?.kind === 'plan-review';
+    const approveLabel = isPlanReview ? q.intent?.approve : undefined;
+    const options: PermissionOptionView[] = q.options.map((o) => ({
+      optionId: o.label,
+      name: o.label,
+      kind: isPlanReview && approveLabel && o.label !== approveLabel ? 'reject_once' : 'allow_once',
+    }));
+    // 计划评审卡不追加「跳过」：引擎只给了批准/继续规划两个答案，塞第三个会把
+    // 「继续规划」的语义（把反馈带回模型）与「整批取消」混在一起。
+    if (!isPlanReview) options.push({ optionId: 'skip', name: L('跳过', 'Skip'), kind: 'reject_once' });
+    const detail = isPlanReview
+      ? q.detail ?? ''
+      : [q.header ?? '', q.detail ?? '', ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+          .filter(Boolean)
+          .join('\n');
     this.emit({
       type: 'permission.request',
       turnId: this.turnId,
       requestId,
       isQuestion: true,
       multiSelect: q.multiSelect,
-      title: `${prefix}${q.question}`,
+      title: isPlanReview ? L('计划评审', 'Plan review') : `${prefix}${q.question}`,
       body: detail || undefined,
       options,
     });

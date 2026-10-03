@@ -49,8 +49,9 @@ describe('HomePage 新建对话 DSH 模式一体化附翼测试', () => {
         return {
           dsh: {
             presets: [
-              { id: 'standard', label: '标准模式', isDefault: true },
-              { id: 'minimal', label: '极简模式' },
+              // 真实 roster 形态：内置档不带 label（名字走 @shared/dshPresets 字典）。
+              { id: 'standard', isDefault: true },
+              { id: 'minimal' },
             ],
           },
         };

@@ -10,8 +10,9 @@ import { isEditableTarget } from '../shortcuts';
 
 import type { EngineId, WorkspaceInfo } from '@shared/types';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { useChatStore } from '../store/chatStore';
-import { engineHintTooltip, enginePseudoWsKey, useT } from '../i18n';
+import { engineHintTooltip, enginePseudoWsKey, useLang, useT } from '../i18n';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
 import WorkspaceDialog from './WorkspaceDialog';
 import { FolderBrowserModal } from './FolderBrowserModal';
@@ -57,6 +58,7 @@ function useProjects(): Array<{ cwd: string; name: string }> {
 
 export default function NewSessionView(): JSX.Element {
   const t = useT();
+  const lang = useLang();
   const createSession = useChatStore((s) => s.createSession);
   const settings = useChatStore((s) => s.settings);
   const creating = useChatStore((s) => s.creating);
@@ -326,6 +328,9 @@ export default function NewSessionView(): JSX.Element {
   // 全引擎未装（04-48）：跳过了首启引导的用户在落地页仍有常驻出口 ——
   // 探测未返回（null）不算，避免探测慢时误报。
   const allMissing = !!availability && !engineOrder.some((id) => availability[id]);
+  // 当前选中的 dsh 模式项：胶囊 Tip 用它显示「名字 + 一句话描述」。清单未到/选中项
+  // 不在清单里 → undefined，Tip 回落通用提示（不猜、不空白）。
+  const selectedPreset = (dshCatalog?.presets ?? []).find((p) => p.id === agentPreset);
 
   return (
     <div className="view-enter flex h-full flex-col items-center justify-center gap-4 px-8">
@@ -420,7 +425,25 @@ export default function NewSessionView(): JSX.Element {
                     ...(presetLeft === null ? { left: '50%', transform: 'translateX(-50%)' } : {}),
                   }}
                 >
-                  <Tip content={dshCatalog?.presetsDegraded ? t('agentPresetDegraded') : t('agentPresetTip')}>
+                  <Tip
+                    content={
+                      <div className="space-y-1">
+                        <div className="text-ink">
+                          {selectedPreset ? dshPresetDisplay(selectedPreset, lang).label : t('agentPresetTip')}
+                        </div>
+                        {/* dsh 内置四档在 roster 里**没有描述**（只有 id），若不带这一行，
+                            用户看到的就是「ptc / cordis」两个词、完全不知道它们是什么。
+                            描述走 @shared/dshPresets（与 dsh 自家 display.ts 同口径）。
+                            清单降级时补一行说明（原先这段提示只在 presetsDegraded 时显示，
+                            改成常驻后不能把降级信息吞掉）。 */}
+                        {selectedPreset && dshPresetDisplay(selectedPreset, lang).description && (
+                          <div className="max-w-72 text-ink-faint">{dshPresetDisplay(selectedPreset, lang).description}</div>
+                        )}
+                        {dshCatalog?.presetsDegraded && <div className="max-w-72 text-warn">{t('agentPresetDegraded')}</div>}
+                        <div className="text-ink-faint">{t('agentPresetLocked')}</div>
+                      </div>
+                    }
+                  >
                     <div className="relative flex items-center gap-1 rounded-full border border-line/70 bg-bg-panel p-1">
                       {presetPill && (
                         <div
@@ -442,8 +465,8 @@ export default function NewSessionView(): JSX.Element {
                         >
                           {/* 隐形加粗占位（同引擎段）：选中变粗时不挤动相邻项 */}
                           <span className="grid">
-                            <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{p.label ?? p.id}</span>
-                            <span className="whitespace-nowrap [grid-area:1/1]">{p.label ?? p.id}</span>
+                            <span aria-hidden className="invisible whitespace-nowrap font-medium [grid-area:1/1]">{dshPresetLabel(p, lang)}</span>
+                            <span className="whitespace-nowrap [grid-area:1/1]">{dshPresetLabel(p, lang)}</span>
                           </span>
                         </button>
                       ))}

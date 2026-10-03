@@ -38,6 +38,7 @@ import { Ic } from '../components/TurnParts';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useI18nStore, useT, type MobileMsgKey } from '../i18n';
+import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import { haptics } from '../services/haptics';
 
 const SORT_OPTION_KEYS: Array<{ key: SessionSortKey; msgKey: MobileMsgKey }> = [
@@ -895,7 +896,7 @@ export default function HomePage(): JSX.Element {
   const [engines, setEngines] = useState<EngineInfo[]>(() => createCache.engines ?? []);
   const [enginesLoading, setEnginesLoading] = useState(false);
   // dsh 模式清单（仅选中 dsh 时拉；见下方 effect）。空数组 = 未拉到/该引擎无此概念。
-  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; isDefault?: true }>>([]);
+  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; description?: string; isDefault?: true }>>([]);
   const [agentPreset, setAgentPreset] = useState<string>('');
   const [projects, setProjects] = useState<RemoteProjectEntry[]>(() => createCache.projects ?? []);
   const [workspacesRpc, setWorkspaces] = useState<RemoteWorkspaceEntry[]>(() => createCache.workspaces ?? []);
@@ -2418,10 +2419,11 @@ function EnginePicker({
   engineId: string;
   onSelect: (id: string) => void;
   agentPreset?: string;
-  dshPresets?: Array<{ id: string; label?: string; isDefault?: true }>;
+  dshPresets?: Array<{ id: string; label?: string; description?: string; isDefault?: true }>;
   onSelectPreset?: (presetId: string) => void;
 }): JSX.Element {
   const t = useT();
+  const locale = useI18nStore((s) => s.locale);
   const availableEngines = useMemo(() => engines.filter((e) => e.available), [engines]);
   const options = useMemo(
     () =>
@@ -2512,13 +2514,22 @@ function EnginePicker({
             <span>{t('agentPreset')}</span>
           </div>
           {presetsToRender && presetsToRender.length > 0 && onSelectPreset && (
-            <Segmented
-              size="sm"
-              value={agentPreset ?? ''}
-              options={presetsToRender.map((p) => ({ id: p.id, label: p.label ?? p.id }))}
-              onChange={onSelectPreset}
-              className="shrink-0"
-            />
+            <div className="flex min-w-0 flex-1 flex-col gap-1">
+              <Segmented
+                size="sm"
+                value={agentPreset ?? ''}
+                options={presetsToRender.map((p) => ({ id: p.id, label: dshPresetLabel(p, locale) }))}
+                onChange={onSelectPreset}
+                className="shrink-0"
+              />
+              {/* 选中模式的一句话描述：手机端没有 hover，描述必须外显，否则用户只看到
+                  「PTC / 创造」两个词、不知道它们是什么（dsh 内置四档在 roster 里无描述）。 */}
+              {(() => {
+                const sel = presetsToRender.find((p) => p.id === (agentPreset ?? ''));
+                const desc = sel ? dshPresetDisplay(sel, locale).description : undefined;
+                return desc ? <span className="px-0.5 text-[11px] leading-4 text-ink-faint">{desc}</span> : null;
+              })()}
+            </div>
           )}
         </div>
       </CollapsibleGroup>

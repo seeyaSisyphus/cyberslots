@@ -169,3 +169,78 @@ describe('dsh 提问 · requestId 唯一性（同回合多次 ask_user 不得撞
     expect(JSON.stringify(responded)).not.toContain('__back__');
   });
 });
+
+/**
+ * 计划评审的**呈现**（`exit_plan_mode` 的 `intent: {kind:'plan-review', approve}`）。
+ *
+ * 引擎（`deepseek-harness/packages/plan/plan-mode`）发的提问带呈现意图：问题
+ * 「Approve this plan and leave plan mode?」、`detail` = 整份计划 markdown、
+ * 选项 `Approve` / `Keep planning`。意图只改呈现、不改协议 —— 答案仍是选中的
+ * option label，引擎按 `APPROVE_LABEL` 匹配。
+ *
+ * 若原样落进通用提问卡，用户看到的是「一张普通选项列表 + 混着 header/选项描述的
+ * 正文」，看不出这是计划评审，也读不到完整的计划 markdown。本组钉住四条：
+ *   ① 标题本地化为「计划评审」；
+ *   ② body = 纯计划 markdown（`detail`），不含 header/选项描述拼接；
+ *   ③ 选项按 `approve` 语义着色：批准项 allow_once，其余 reject_once；
+ *   ④ optionId 仍是引擎的 option label（呈现改造不得动答案编码）。
+ */
+describe('dsh 计划评审（plan-review intent）呈现', () => {
+  const PLAN_MD = '# 实施计划\n\n- 步骤 1\n- 步骤 2';
+  const PLAN_QUESTION = [
+    {
+      id: 'plan-review',
+      header: 'Plan review',
+      question: 'Approve this plan and leave plan mode?',
+      detail: PLAN_MD,
+      options: [
+        { label: 'Approve', description: 'Leave plan mode.' },
+        { label: 'Keep planning', description: 'Stay in plan mode.' },
+      ],
+      intent: { kind: 'plan-review', approve: 'Approve' },
+    },
+  ];
+
+  it('★ 标题本地化、正文只留计划 markdown、批准项 allow_once / 其余 reject_once', () => {
+    const { events, feed } = makeAdapter();
+    feed(waterfall('evt-plan', PLAN_QUESTION));
+    const card = asks(events)[0]!;
+    expect(card.title, '标题必须是本地化的「计划评审」，不是引擎的英文问句').toBe('计划评审');
+    expect(card.body, 'body 只装计划 markdown（桌面大抽屉/手机大抽屉直接吃这段）').toBe(PLAN_MD);
+    expect(card.body).not.toContain('Plan review');
+    expect(card.body).not.toContain('• ');
+    // 选项 kind 按 approve 语义分色：Approve → allow_once，Keep planning → reject_once。
+    expect(card.options).toEqual([
+      { optionId: 'Approve', name: 'Approve', kind: 'allow_once' },
+      { optionId: 'Keep planning', name: 'Keep planning', kind: 'reject_once' },
+    ]);
+    // 不追加「跳过」：引擎只给了两个答案，塞第三个会把「继续规划」与「整批取消」混淆。
+    expect(card.options.some((o) => o.optionId === 'skip')).toBe(false);
+  });
+
+  it('★ 作答仍以引擎的 option label 提交（呈现改造不得动答案编码）', () => {
+    const { events, feed } = makeAdapter();
+    const adapter = adapters.at(-1)!;
+    const responded: Array<{ eventId: string; outcome: unknown }> = [];
+    (adapter as unknown as { host: { respondEvent: (id: string, o: unknown) => Promise<unknown> } }).host.respondEvent =
+      async (eventId, outcome) => {
+        responded.push({ eventId, outcome });
+        return { ok: true };
+      };
+    feed(waterfall('evt-plan', PLAN_QUESTION));
+    adapter.answerPermission(asks(events)[0]!.requestId, 'Approve');
+    // 引擎按 `APPROVE_LABEL === 'Approve'` 匹配 `selected[0]`，故必须原样透传。
+    expect(JSON.stringify(responded)).toContain('"Approve"');
+    // 且**不得**出现「跳过」字样（那是通用提问的取消语义，引擎不认）。
+    expect(JSON.stringify(responded)).not.toContain('skip');
+  });
+
+  it('无 intent 的普通提问不受影响（回归：通用提问仍是原形）', () => {
+    const { events, feed } = makeAdapter();
+    feed(waterfall('evt-plain', QUESTION));
+    const card = asks(events)[0]!;
+    expect(card.title).toBe('选哪个？');
+    // 通用提问追加的「跳过」选项仍在。
+    expect(card.options.some((o) => o.optionId === 'skip' && o.kind === 'reject_once')).toBe(true);
+  });
+});

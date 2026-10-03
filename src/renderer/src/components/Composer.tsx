@@ -47,13 +47,14 @@ import type { ChatSelection, CodexCatalogModel, EngineId, GoalControlAction, Mcp
 import { MCP_TOOL_SUPPORT, OMP_RUNTIME_PROVIDERS, PLAN_MODE_SUPPORT } from '@shared/types';
 import { CLAUDE_SUBAGENT_MODEL_SLUGS, subagentCapability } from '@shared/subagentCapabilities';
 import { mergedSubagentRoles } from '@shared/subagentPresets';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { cleanGoalObjective } from '@shared/goal';
 import { fmtCtxWindow, fmtElapsedClock, fmtTokens } from '@shared/format';
 import { advanceGoalClock, type GoalClock } from '@shared/goalDuration';
 import { useChatStore, type DraftAttachment, type QueuedMessage } from '../store/chatStore';
 import { requestFilePreviewWithFeedback } from '../linkActions';
 import { useRaceStore } from '../store/raceStore';
-import { useT, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
+import { useT, useLang, type MsgKey, raceStageKey, subagentInheritLabel } from '../i18n';
 import { registerComposerHandler } from '../shortcuts';
 import { useEscClose } from '../hooks/useEscClose';
 import { useMenuAnimation } from '../hooks/useMenuAnimation';
@@ -1790,6 +1791,7 @@ export function EngineBadge({
   onSwitchEngine: () => void;
 }): JSX.Element | null {
   const t = useT();
+  const lang = useLang();
   const meta = useChatStore((s) => s.sessions.find((m) => m.id === sessionId));
   const beginEngineSwitch = useChatStore((s) => s.beginEngineSwitch);
   const openAgySwitch = useChatStore((s) => s.openAgySwitch);
@@ -1873,7 +1875,7 @@ export function EngineBadge({
                           className={`flex items-center gap-2 pl-4 ${unavailable ? 'cursor-not-allowed text-ink-faint opacity-40' : ''}`}
                         >
                           <EngineIcon engine="dsh" size={13} />
-                          {p.label ?? p.id}
+                          {dshPresetLabel(p, lang)}
                         </span>
                       </Tip>
                     </DropdownItem>

@@ -43,9 +43,10 @@ import type { AppLanguage, AppSettings, EngineId, SessionMeta, WorkspaceInfo } f
 import type { WorktreeInspectResult, WorktreePendingSummary } from '@shared/ipc';
 import { isRaceActive, raceAwaitingDecision, raceHostArchived, type RaceGroup } from '@shared/race';
 import { computeFamilyTimestamps } from '@shared/sessionFamily';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { timeAgo } from '@shared/format';
 import { pathBaseName, pathKey, sessionProjectKey } from '../workspaceContext';
-import { useT, type MsgKey } from '../i18n';
+import { useLang, useT, type MsgKey } from '../i18n';
 import WorkspaceDialog from './WorkspaceDialog';
 import { OpenInList } from './OpenInRail';
 import { EngineIcon, ENGINE_LABELS, PseudoWorkspaceBadge, useEngineOrder } from './EngineIcon';
@@ -957,6 +958,7 @@ function EnginePick({
   worktreeTarget?: { cwd?: string; workspaceId?: string };
 }): JSX.Element {
   const t = useT();
+  const lang = useLang();
   const [open, setOpen] = useState(false);
   const btnRef = useRef<HTMLButtonElement>(null);
   const availability = useChatStore((s) => s.engineAvailability);
@@ -1157,7 +1159,7 @@ function EnginePick({
                     }}
                     className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-ui text-ink transition hover:bg-bg-hover"
                   >
-                    <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                    <span className="min-w-0 flex-1 truncate">{dshPresetLabel(p, lang)}</span>
                     {/* 徽标 = 一级行那一步会走的模式（与主进程回退链同源）。 */}
                     {p.id === dshDefaultPresetId && (
                       <span className="shrink-0 rounded bg-accent/15 px-1.5 text-[10px] text-accent">

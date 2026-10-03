@@ -1636,8 +1636,10 @@ export const useChatStore = create<ChatState>((set, get) => ({
         dshCatalog: {
           models: [],
           presets: [
-            { id: 'standard', label: 'Standard' },
-            { id: 'minimal', label: 'Minimal' },
+            // 不带 label：展示名走 @shared/dshPresets 按 id 解析，与动态清单同口径
+            //（硬写 'Standard' 会让中文界面在兜底路径显示英文，见 DshCatalog 同处注释）。
+            { id: 'standard' },
+            { id: 'minimal' },
           ],
           error: message,
         },

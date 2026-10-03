@@ -37,6 +37,7 @@ import { client } from '../store/remoteStore';
 import { useRemoteStore } from '../store/remoteStore';
 import { useThemeStore, type MobileThemeMode } from '../theme';
 import { useT, useLocale, type MobileLocale, type MobileMsgKey } from '../i18n';
+import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import type { ContextFallbackRule, EngineId, PublicSettings, PublicSettingsPatch, PublicSTTSettings, RemoteEngineSettingsCatalog } from '../rpc/protocol';
 import { useHaptic, haptics } from '../hooks/useHaptic';
 import { copyText } from '../services/clipboard';
@@ -1330,7 +1331,15 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                         「跟随引擎默认」档的文案带上实际会用的那个（isDefault），
                         否则用户看不出未配置时到底跑哪种模式。 */}
                     {selectedEngine === 'dsh' && enginePresets.length > 0 && (
-                      <SettingRow label={t('agentPreset')}>
+                      <SettingRow
+                        label={t('agentPreset')}
+                        hint={(() => {
+                          // 描述必须外显（手机端无 hover）：dsh 内置四档在 roster 里
+                          // 没有 name/description，不显示这行用户只看到「PTC / 创造」。
+                          const sel = enginePresets.find((p) => p.id === (engineDef.agentPreset ?? defaultPreset?.id ?? ''));
+                          return sel ? dshPresetDisplay(sel, currentLocale).description : undefined;
+                        })()}
+                      >
                         <MobileSelect
                           title={t('agentPreset')}
                           value={engineDef.agentPreset ?? ''}
@@ -1338,10 +1347,10 @@ export default function SettingsPage({ focusEngine }: { focusEngine?: string } =
                             {
                               value: '',
                               label: defaultPreset
-                                ? t('agentPresetFollowNamed', { name: defaultPreset.label ?? defaultPreset.id })
+                                ? t('agentPresetFollowNamed', { name: dshPresetLabel(defaultPreset, currentLocale) })
                                 : t('engineDefaultFollow'),
                             },
-                            ...enginePresets.map((p) => ({ value: p.id, label: p.label ?? p.id })),
+                            ...enginePresets.map((p) => ({ value: p.id, label: dshPresetLabel(p, currentLocale) })),
                           ]}
                           onChange={(agentPreset) => {
                             // 空串 = 显式清空（回落 dsh 侧 roster 默认）：与服务端

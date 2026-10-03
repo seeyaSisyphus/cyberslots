@@ -322,12 +322,17 @@ function QuestionCard({
             </button>
           ) : (
             <span className="flex shrink-0 items-center gap-2">
-              <button
-                onClick={skip}
-                className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
-              >
-                Skip
-              </button>
+              {/* 引擎给了 reject 类选项时，Skip 按钮就是它（不再另造一个）。
+                  文案取**引擎自己的选项名**（不再硬写 "Skip"）—— 计划评审卡的
+                  reject 项叫「Keep planning」，硬写 "Skip" 会把它误标成「跳过」。 */}
+              {skipOption && (
+                <button
+                  onClick={skip}
+                  className="shrink-0 rounded-full border border-line px-3.5 py-1 text-[12px] text-ink-soft transition hover:bg-bg-hover hover:text-ink"
+                >
+                  {skipOption.name || t('skip')}
+                </button>
+              )}
               {multi && (
                 <button
                   onClick={confirmMulti}

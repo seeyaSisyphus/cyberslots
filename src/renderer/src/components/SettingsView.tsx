@@ -14,11 +14,12 @@ import { Tip } from './Tip';
 import type { AgyAccountsSnapshot, AgyImportCandidate, AgyQuotaInfo, AppSettings, ClaudeConfigSnapshot, CodexConfigSnapshot, CompatAuditKind, CompatAuditSnapshot, ContextFallbackRule, ContextMenuStatus, DshConfigSnapshot, EngineConfigsSnapshot, EngineId, FsGuardRule, KimiConfigSnapshot, NotificationSettings, OmpCatalog, OmpConfigSnapshot, OpencodeCatalog, OpencodeConfigSnapshot, OffpeakTimezone, OffpeakWindow, PricingCurrency, PricingEntry, PricingSourceEntry, RaceRoleDefaultSetting, TitleGenSettings } from '@shared/types';
 import { MCP_TOOL_SUPPORT } from '@shared/types';
 import { windowToDisplay, windowToUtc } from '@shared/offpeakWindow';
+import { dshPresetDisplay, dshPresetLabel } from '@shared/dshPresets';
 import type { DataDirInspect, DataDirMigrateProgress, StorageCategoryId, StorageUsage } from '@shared/ipc';
 import { isRaceActive, RACE_ROLES, type RaceAdoptStrategy, type RacePreJudgeMode } from '@shared/race';
 import { announceSystem, drainRaceRescue, useChatStore } from '../store/chatStore';
 import { useRaceStore } from '../store/raceStore';
-import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useT, type MsgKey } from '../i18n';
+import { adoptStrategyLabel, agyWindowLabel, engineHintKey, raceRoleKey, translate, useLang, useT, type MsgKey } from '../i18n';
 import { ENGINE_LABELS, EngineIcon, useEngineOrder } from './EngineIcon';
 import { RaceHorse } from './RaceHorse';
 import { BrandHero, BrandMark, BrandSpinner } from './brand';
@@ -3274,6 +3275,7 @@ export function sysPromptHintKey(engine: EngineId): MsgKey {
 
 function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | null {
   const t = useT();
+  const lang = useLang();
   const settings = useChatStore((s) => s.settings);
   const saveSettings = useChatStore((s) => s.saveSettings);
   const { modelOptions, effortOptions, dshCatalog } = useRoleCatalogs(true);
@@ -3352,9 +3354,16 @@ function EngineDefaultsCard({ engine }: { engine: EngineId }): JSX.Element | nul
             <div className="min-w-0 flex-1">
               <Segmented
                 value={def.agentPreset ?? dshDefaultPreset?.id ?? ''}
-                options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: p.label ?? p.id }))}
+                options={(dshCatalog?.presets ?? []).map((p) => ({ id: p.id, label: dshPresetLabel(p, lang) }))}
                 onChange={(id) => patch({ agentPreset: id })}
               />
+              {/* 选中项的一句话描述：dsh 内置四档在 roster 里没有 name/description，
+                  不显示这行用户就只看到「ptc / cordis」两个词。 */}
+              {(() => {
+                const sel = (dshCatalog?.presets ?? []).find((p) => p.id === (def.agentPreset ?? dshDefaultPreset?.id ?? ''));
+                const desc = sel ? dshPresetDisplay(sel, lang).description : undefined;
+                return desc ? <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{desc}</p> : null;
+              })()}
               <p className="mt-1.5 text-[11px] leading-4 text-ink-faint">{t('agentPresetLocked')}</p>
             </div>
           </div>

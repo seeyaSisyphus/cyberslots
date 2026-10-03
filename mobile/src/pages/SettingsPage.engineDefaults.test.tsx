@@ -545,8 +545,11 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     await openEngines();
     // 未配置时实际跑 isDefault（standard）→ 空值档必须显示它的名字，
     // 否则用户看不出「跟随默认」到底跟随到什么。
+    // **契约更新（2026-10-03）**：fixture 的 standard 项不带 label，此前回落到裸 id
+    //（'standard'）；现由 `@shared/dshPresets` 按 id 解析成「标准模式」—— 与动态清单
+    // 同一条口径（内置四档在 roster 里本就没有 name）。
     expect(host.textContent).toContain('模式');
-    expect(buttonsIn(host, '跟随引擎默认（standard）').length).toBeGreaterThan(0);
+    expect(buttonsIn(host, '跟随引擎默认（标准模式）').length).toBeGreaterThan(0);
   });
 
   it('dsh：选中具体模式提交该引擎条目（空串 = 显式清空，不是 undefined）', async () => {
@@ -554,13 +557,13 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     callSpy.mockResolvedValue(DSH_CATALOG);
     await openEngines();
 
-    await click(buttonsIn(host, '跟随引擎默认（standard）')[0]);
+    await click(buttonsIn(host, '跟随引擎默认（标准模式）')[0]);
     await click(sheetButtons('模式', '极简模式')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { dsh: { agentPreset: 'minimal' } } });
 
     // 改回「跟随引擎默认」：空串（undefined 会 JSON 丢键 → 服务端保留旧值 = 回弹）
     await click(buttonsIn(host, '极简模式')[0]);
-    await click(sheetButtons('模式', '跟随引擎默认（standard）')[0]);
+    await click(sheetButtons('模式', '跟随引擎默认（标准模式）')[0]);
     expect(updateSettings).toHaveBeenLastCalledWith({ engineDefaults: { dsh: { agentPreset: '' } } });
   });
 

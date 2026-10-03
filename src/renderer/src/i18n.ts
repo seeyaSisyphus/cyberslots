@@ -84,6 +84,11 @@ export function useT(): (key: MsgKey, params?: TParams) => string {
   return (key, params) => lookup(lang, key, params);
 }
 
+/** 当前语言（`@shared/dshPresets` 这类「共享字典 + 语言入参」的展示函数需要）。 */
+export function useLang(): Lang {
+  return useChatStore((s) => s.settings?.language ?? 'zh');
+}
+
 /**
  * Non-hook translate for use outside React (stores, event-time system
  * announcements). Reads the current language synchronously from settings;

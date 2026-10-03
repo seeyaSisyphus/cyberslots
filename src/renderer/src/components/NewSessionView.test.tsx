@@ -266,8 +266,11 @@ describe('NewSessionView dsh 宿主不可用的可见性', () => {
     // ① 提示条必须出现，且带上原因
     expect(container.textContent).toContain('dsh 宿主不可用');
     expect(container.textContent).toContain('dsh web 提前退出');
-    // ② 静态兜底胶囊仍在（catch 路径补的 —— 不能因 error 就整段不渲染）
-    expect(container.textContent).toContain('Standard');
+    // ② 静态兜底胶囊仍在（catch 路径补的 —— 不能因 error 就整段不渲染）。
+    //    **契约更新（2026-10-03）**：兜底项不再硬写 `label: 'Standard'`（那会让中文
+    //    界面在兜底路径显示英文，与动态清单的「标准模式」两种叫法），改由
+    //    `@shared/dshPresets` 按 id 解析 —— 故这里断言中文名。
+    expect(container.textContent).toContain('标准模式');
   });
 
   it('宿主正常时不显示提示条（不虚报）', async () => {
@@ -297,20 +300,22 @@ describe('NewSessionView dsh 模式选择器居中对齐与非顶起行为', () 
       dshCatalog: {
         models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
         presets: [
-          { id: 'standard', label: 'Standard', isDefault: true },
-          { id: 'ptc', label: 'PTC' },
-          { id: 'minimal', label: 'Minimal' },
-          { id: 'cordis', label: 'Cordis' },
+          // 真实 roster 形态：内置四档**不带** label（dsh 侧 patch.yml 不写 name）。
+          { id: 'standard', isDefault: true },
+          { id: 'ptc' },
+          { id: 'minimal' },
+          { id: 'cordis' },
         ],
       },
     });
     (window as unknown as { cyberslots: { dshCatalogGet?: unknown } }).cyberslots.dshCatalogGet = vi.fn().mockResolvedValue({
       models: [{ slug: 'deepseek-official/deepseek-flash', provider: 'deepseek-official', model: 'deepseek-flash' }],
       presets: [
-        { id: 'standard', label: 'Standard', isDefault: true },
-        { id: 'ptc', label: 'PTC' },
-        { id: 'minimal', label: 'Minimal' },
-        { id: 'cordis', label: 'Cordis' },
+        // 同上：内置档不带 label（走 @shared/dshPresets 字典）。
+        { id: 'standard', isDefault: true },
+        { id: 'ptc' },
+        { id: 'minimal' },
+        { id: 'cordis' },
       ],
     });
   });

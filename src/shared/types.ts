@@ -2308,8 +2308,12 @@ export interface DshModelEntry {
 export interface DshAgentPresetEntry {
   /** preset id —— 即 `session/create` 的 `agentPreset` 可接受值。 */
   id: string;
-  /** 引擎给的展示名；缺省/与 id 相同 → undefined（UI 回落 id）。 */
+  /** 引擎给的展示名。**只有用户/插件自建 preset 才有** —— dsh 内置四档
+   *  （standard/ptc/minimal/cordis）在自己的 patch.yml 里不写 name，文案在 dsh
+   *  客户端包内、不进 roster。展示名一律走 `@shared/dshPresets`（内置档按 id 查
+   *  本程序字典，自建档用此值，未知 id 回落 id），**不要就地 `label ?? id`**。 */
   label?: string;
+  /** 引擎给的描述（同 label 的可选面）。 */
   description?: string;
   /** 引擎侧标记的默认项（本程序不据此选值：默认走 settings.engineDefaults）。 */
   isDefault?: true;

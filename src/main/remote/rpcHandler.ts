@@ -905,7 +905,7 @@ export class RpcHandler {
         // 不新增 RPC/往返）。手机端设置页「默认模式」与新建页模式选择据此渲染。
         ...(engine === 'dsh' && dshCatalog
           ? {
-              presets: dshCatalog.presets.map((p) => ({ id: p.id, ...(p.label ? { label: p.label } : {}), ...(p.isDefault ? { isDefault: true as const } : {}) })),
+              presets: dshCatalog.presets.map((p) => ({ id: p.id, ...(p.label ? { label: p.label } : {}), ...(p.description ? { description: p.description } : {}), ...(p.isDefault ? { isDefault: true as const } : {}) })),
               ...(dshCatalog.presetsDegraded ? { presetsDegraded: dshCatalog.presetsDegraded } : {}),
             }
           : {}),
