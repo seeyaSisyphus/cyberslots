@@ -370,41 +370,39 @@ describe('NewSessionView dsh 模式选择器居中对齐与非顶起行为', () 
     }
   });
 
-  it('展开 dsh 模式时内容包装器向下补偿，抵消居中上浮且切回时复位', async () => {
-    const origOffsetHeight = Object.getOwnPropertyDescriptor(HTMLElement.prototype, 'offsetHeight');
-    Object.defineProperty(HTMLElement.prototype, 'offsetHeight', {
-      configurable: true,
-      get() {
-        return 34;
-      },
+  it('展开 dsh 模式时以手风琴网格优雅单向向下展开且顶部绝对无位移', async () => {
+    const { container } = await mount();
+    const accordion = container.querySelector('[data-testid="dsh-mode-accordion"]') as HTMLDivElement | null;
+    expect(accordion).toBeTruthy();
+    expect(accordion?.classList.contains('group-collapse')).toBe(true);
+    expect(accordion?.classList.contains('expanded')).toBe(false);
+    expect(accordion?.classList.contains('pointer-events-none')).toBe(true);
+
+    // 外层容器确立稳定的顶部基准（justify-start pt-12），不采用 justify-center 与 top 偏移抖动
+    const viewRoot = container.firstElementChild as HTMLDivElement | null;
+    expect(viewRoot?.className).toContain('justify-start');
+    expect(viewRoot?.className).toContain('pt-12');
+
+    const dshTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('DeepSeek Harness'),
+    );
+    await act(async () => {
+      dshTab?.click();
     });
 
-    try {
-      const { container } = await mount();
-      const wrapper = container.querySelector('.transition-\\[top\\]') as HTMLDivElement | null;
-      expect(wrapper).toBeTruthy();
-      expect(wrapper?.style.top).toBe('0px');
+    // 展开态挂载 expanded 触发 CSS Grid 0fr ↔ 1fr 平滑手风琴展开，且放开 pointer-events
+    expect(accordion?.classList.contains('expanded')).toBe(true);
+    expect(accordion?.classList.contains('pointer-events-none')).toBe(false);
 
-      const dshTab = Array.from(container.querySelectorAll('button')).find((b) =>
-        (b.textContent ?? '').includes('DeepSeek Harness'),
-      );
-      await act(async () => {
-        dshTab?.click();
-      });
+    const codexTab = Array.from(container.querySelectorAll('button')).find((b) =>
+      (b.textContent ?? '').includes('Codex'),
+    );
+    await act(async () => {
+      codexTab?.click();
+    });
 
-      // extraHeight = 34 + 4 = 38，向下补偿 top = 38 / 2 = 19px
-      expect(wrapper?.style.top).toBe('19px');
-
-      const codexTab = Array.from(container.querySelectorAll('button')).find((b) =>
-        (b.textContent ?? '').includes('Codex'),
-      );
-      await act(async () => {
-        codexTab?.click();
-      });
-
-      expect(wrapper?.style.top).toBe('0px');
-    } finally {
-      if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, 'offsetHeight', origOffsetHeight);
-    }
+    // 切回其他引擎时平滑收起
+    expect(accordion?.classList.contains('expanded')).toBe(false);
+    expect(accordion?.classList.contains('pointer-events-none')).toBe(true);
   });
 });
