@@ -153,7 +153,7 @@ export default function RaceLane({
   // `messages` 变化无条件钉底、跟随态只由 scroll 读数维护，用户上翻后一推流就被拽回。
   // resetKey 用会话 id：泳道实例跨赛马复用，换会话时复位跟随态。
   const stick = useStickToBottom(visible ?? EMPTY_MESSAGES, sessionId ?? '');
-  const { scrollRef } = stick;
+  const { scrollRef, contentRef } = stick;
 
   return (
     <div className={`flex min-w-0 flex-1 flex-col ${fill ? 'min-h-0' : ''}`}>
@@ -268,7 +268,7 @@ export default function RaceLane({
             )}
           </div>
         ) : (
-          <div className="flex min-w-0 flex-col gap-3 px-3 py-3 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
+          <div ref={contentRef} className="flex min-w-0 flex-col gap-3 px-3 pt-3 pb-6 text-[13px]" style={{ overflowWrap: 'anywhere' }}>
             <MessageList sessionId={sessionId} messages={visible} />
           </div>
         )}
