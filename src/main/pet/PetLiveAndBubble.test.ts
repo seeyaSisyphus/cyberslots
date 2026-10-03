@@ -17,7 +17,10 @@ vi.mock('electron', () => {
         workArea: mockWorkArea,
       }),
     },
-    BrowserWindow: vi.fn().mockImplementation(() => {
+    // vitest 4 起 vi.fn() 被 new 调用时按构造器语义执行：mockImplementation 必须是
+    // 可用 new 调用的普通函数（箭头函数没有 [[Construct]]，会抛 "is not a constructor"）。
+    // 构造器返回对象时该对象即为实例，故此处显式 return 假窗口。
+    BrowserWindow: vi.fn().mockImplementation(function () {
       let visible = false;
       return {
         isDestroyed: () => false,

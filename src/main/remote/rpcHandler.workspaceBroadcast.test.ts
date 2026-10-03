@@ -7,7 +7,7 @@
  * 「Projects」分组、工作区自定义名字消失，必须重启桌面才恢复。
  */
 
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type Mock } from 'vitest';
 
 vi.mock('electron', () => ({
   app: { getPath: () => 'C:/tmp/cyberslots-test', on: () => undefined, whenReady: () => Promise.resolve() },
@@ -81,7 +81,9 @@ function meta(partial: Partial<SessionMeta> = {}): SessionMeta {
 interface Harness {
   rpc: RpcHandler;
   push: ReturnType<typeof vi.fn>;
-  onSettingsChanged: ReturnType<typeof vi.fn>;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>
+  // （为支持 new 构造），不再能赋给 RpcHandler 依赖的 (settings) => void 形参。
+  onSettingsChanged: Mock<(settings: AppSettings) => void>;
   current(): AppSettings;
 }
 
@@ -97,7 +99,7 @@ function makeHarness(): Harness {
     },
   };
   const push = vi.fn();
-  const onSettingsChanged = vi.fn();
+  const onSettingsChanged: Mock<(settings: AppSettings) => void> = vi.fn();
   const sessions = {
     list: () => [meta()],
     isUndoing: () => false,

@@ -16,7 +16,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { AppSettings, WorkspaceInfo } from '@shared/types';
 import { useChatStore } from '../store/chatStore';
@@ -55,7 +55,9 @@ async function typeName(value: string): Promise<void> {
 }
 
 describe('WorkspaceDialog 工作区命名（不预填目录名，留空按目录集合自动命名）', () => {
-  let addWorkspace: ReturnType<typeof vi.fn>;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>，
+  // 不再能赋给 chatStore.addWorkspace 的 (name, folders) => Promise<WorkspaceInfo>。
+  let addWorkspace: Mock<(name: string, folders: string[]) => Promise<WorkspaceInfo>>;
 
   /** 挂载弹窗并经内置目录浏览器勾选确认 alpha + beta。 */
   async function mountAndPickTwoFolders(): Promise<void> {
@@ -97,7 +99,7 @@ describe('WorkspaceDialog 工作区命名（不预填目录名，留空按目录
 
   beforeEach(() => {
     localStorage.clear();
-    addWorkspace = vi.fn(async (name: string, folders: string[]) => {
+    addWorkspace = vi.fn<(name: string, folders: string[]) => Promise<WorkspaceInfo>>(async (name, folders) => {
       const ws: WorkspaceInfo = { id: 'ws-new', name: name || 'alpha + beta', folders, createdAt: 1 };
       useChatStore.setState({
         settings: { ...useChatStore.getState().settings, workspaces: [ws] } as AppSettings,

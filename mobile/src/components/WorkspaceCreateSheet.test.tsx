@@ -20,7 +20,7 @@
 
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type * as RpcClientModule from '../rpc/client';
 
@@ -28,7 +28,7 @@ vi.mock('../rpc/client', async (importOriginal) =>
   (await import('@test/rpcClientMock')).mockRpcClientModule(await importOriginal()),
 );
 
-import type { RemoteFsListing } from '../rpc/protocol';
+import type { RemoteFsListing, RemoteWorkspaceEntry } from '../rpc/protocol';
 import { WorkspaceCreateSheet } from './WorkspaceCreateSheet';
 import { client, useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
@@ -66,7 +66,9 @@ async function typeName(value: string): Promise<void> {
 }
 
 describe('WorkspaceCreateSheet 命名（不预填目录名，留空按目录集合自动命名）', () => {
-  let onCreated: ReturnType<typeof vi.fn>;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>，
+  // 不再能赋给 WorkspaceCreateSheet 的 onCreated 具名回调 prop。
+  let onCreated: Mock<(workspace: RemoteWorkspaceEntry, reused: boolean) => void | Promise<boolean | void>>;
   let lastCreateParams: Record<string, unknown> | null;
 
   /** 挂载抽屉并经 FolderBrowser 勾选确认 alpha + beta。 */
@@ -118,7 +120,9 @@ describe('WorkspaceCreateSheet 命名（不预填目录名，留空按目录集�
 
   beforeEach(() => {
     lastCreateParams = null;
-    onCreated = vi.fn().mockResolvedValue(undefined);
+    onCreated = vi
+      .fn<(workspace: RemoteWorkspaceEntry, reused: boolean) => void | Promise<boolean | void>>()
+      .mockResolvedValue(undefined);
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({ showToast: vi.fn() } as never);
     vi.spyOn(client, 'call').mockImplementation(async (method: string, params?: unknown): Promise<unknown> => {

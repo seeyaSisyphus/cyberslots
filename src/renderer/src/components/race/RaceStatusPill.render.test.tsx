@@ -6,7 +6,7 @@
 
 import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import type { RaceGroup } from '@shared/race';
 import RaceStatusPill from './RaceStatusPill';
@@ -334,12 +334,14 @@ describe('RaceStatusPill · 徽标短名 / loading 去重 / 阶段累积计时',
  */
 describe('RaceStatusPill · 「继续」一键直达', () => {
   let container: HTMLDivElement;
-  let resumeMock: ReturnType<typeof vi.fn>;
+  // 显式标注签名：vitest 4 起裸 vi.fn() 推导为 Mock<Procedure | Constructable>，
+  // 不再能赋给 window.cyberslots.raceResume 的 (raceId) => Promise<void>。
+  let resumeMock: Mock<(raceId: string) => Promise<void>>;
 
   beforeEach(() => {
     container = document.createElement('div');
     document.body.appendChild(container);
-    resumeMock = vi.fn().mockResolvedValue(undefined);
+    resumeMock = vi.fn<(raceId: string) => Promise<void>>().mockResolvedValue(undefined);
     window.cyberslots = {
       ...window.cyberslots,
       raceResume: resumeMock,
