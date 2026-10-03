@@ -16,6 +16,7 @@ import { agentMessageDetail, isUserStoppedTurn, toolLabel } from '@shared/turnFo
 import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
+import { errorCardView } from '@shared/errorDetail';
 import { CompactionCard } from './CompactionCard';
  import {
   ArrowUpRight,
@@ -242,12 +243,69 @@ function ErrorCard({ msg, sessionId }: { msg: Extract<UnifiedMessage, { kind: 'e
   const maxAttempts = retry?.maxAttempts ?? attempt ?? 0;
   const waiting = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt !== undefined && attempt !== undefined;
   const running = retry && !retry.exhausted && !retry.recovered && !retry.cancelled && retry.nextAt === undefined && attempt !== undefined;
+  // 分层诊断信息（来源徽标 / 错误码 / HTTP 状态 / 脱敏原文）。旧消息与无诊断信息的
+  // 错误没有 detail —— 此时卡面**完全维持旧观感**（只有 message + 重试行）。
+  //
+  // 展示判定走 `@shared/errorDetail.errorCardView`（契约 24 单一真源）：手机端
+  // `ErrorBubble` 消费同一函数，两端对同一份 detail 必然得出相同结论。
+  const view = errorCardView(msg.detail);
+  const [rawOpen, setRawOpen] = useState(false);
+  const { isCopied, copy } = useCopyFeedback();
   return (
     <div className="flex items-start gap-2 rounded-xl border border-err/30 bg-err/5 px-4 py-2.5 text-ui text-err">
       <CircleAlert size={15} className="mt-0.5 shrink-0" />
       <div className="min-w-0 flex-1">
         {/* 长 JSON/URL 无空格串强制任意点断行，否则撑破卡片边框 */}
         <span className="whitespace-pre-wrap [overflow-wrap:anywhere]">{msg.message}</span>
+        {view.hasMeta && (
+          <div
+            data-testid="error-meta"
+            className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-ink-faint"
+          >
+            {view.sourceKey && (
+              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.sourceKey)}</span>
+            )}
+            {view.code && <span className="font-mono [overflow-wrap:anywhere]">{view.code}</span>}
+            {view.status !== undefined && <span className="font-mono">HTTP {view.status}</span>}
+          </div>
+        )}
+        {/* 原文入口：**有内容才给**（无 raw 时不渲染，杜绝「点了展开一片空白」）。 */}
+        {view.rawText && (
+          <>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-faint">
+              <button
+                type="button"
+                onClick={() => setRawOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded border border-line px-1.5 py-px leading-4 transition hover:bg-bg-hover hover:text-ink"
+              >
+                <ChevronRight
+                  size={11}
+                  className={'transition-transform ' + (rawOpen ? 'rotate-90' : '')}
+                />
+                {rawOpen ? t('errRawHide') : t('errRawShow')}
+              </button>
+              {view.rawTruncated && <span>{t('errRawTruncated', { n: String(view.rawChars) })}</span>}
+            </div>
+            <Collapsible open={rawOpen}>
+              <div className="mt-1.5">
+                <pre className="max-h-44 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg bg-bg px-3 py-2 font-mono text-[12px] leading-5 text-ink-soft">
+                  {view.rawText}
+                </pre>
+                <div className="mt-1 flex justify-end">
+                  <Tip content={isCopied() ? t('copied') : t('errRawCopy')}>
+                    <button
+                      type="button"
+                      onClick={() => void copy(view.rawText!)}
+                      className="inline-flex items-center gap-1 rounded border border-line px-1.5 py-px text-[11px] leading-4 text-ink-faint transition hover:bg-bg-hover hover:text-ink"
+                    >
+                      {isCopied() ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
+                    </button>
+                  </Tip>
+                </div>
+              </div>
+            </Collapsible>
+          </>
+        )}
         {retry?.exhausted ? (
           <div className="mt-2 flex items-center gap-3 text-[11px] text-ink-soft">
             <span>

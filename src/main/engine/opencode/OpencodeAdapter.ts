@@ -55,6 +55,7 @@ import type {
   UsageInfo,
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
+import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { buildToolCard, buildToolContent, syntheticCardId, type ToolCardOpts } from '../toolCard';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
@@ -1363,12 +1364,22 @@ export class OpencodeAdapter implements EngineAdapter {
         this.turnHadError = true;
         // 用户主动中止时引擎也会报 failed —— 不落「供应商错误」卡（同 v1 口径）。
         if (!this.cancelRequested) {
+          // v2.0.22 起 `SessionError` 新增可选 `response: { body }`（上游原始响应体，
+          // 见 opencode `c14a1f5acf`）—— 透出它让「400 参数错」从一句话变可见原文。
+          // **必须在适配层出口完成脱敏 + 截断**（errorDetail.normalizeErrorRaw）：
+          // 错误体可能回显 prompt / URL 令牌，而消息随后会落盘并进 RPC，
+          // 一旦原样下去就是「凭据进 RPC」红线（契约 36）。
+          const raw = normalizeErrorRaw((err.response as Json | undefined)?.body);
           this.emit({
             type: 'error',
             turnId: this.turnId,
             source: 'provider',
             message: String(err.message ?? L('未知引擎错误', 'Unknown engine error')),
             code: firstString(err.type),
+            ...(normalizeErrorStatus(err.status) !== undefined
+              ? { status: normalizeErrorStatus(err.status) }
+              : {}),
+            ...(raw ? { raw } : {}),
           });
         }
         if (this.spontaneous) this.closeSpontaneousTurn();

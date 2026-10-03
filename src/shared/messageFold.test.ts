@@ -257,6 +257,109 @@ describe('foldMessages · 旧 foldMessage 分支', () => {
     const out = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
     expect(out[0]).toMatchObject({ kind: 'error', turnId: -1, message: 'boom' });
   });
+
+  /**
+   * 报错卡分层信息透传 —— 回归锚点。
+   *
+   * 旧实现在 fold 处**只取 message**，把适配层已经发出的 source/code 全丢了，
+   * 导致卡面无法区分「你的 API key 错了」与「引擎崩了」。本组用例钉住四个字段
+   * 的透传，以及「无诊断信息时不产出空 detail」这一防退化约束。
+   */
+  it('error：detail 透传 source/code/status/raw（旧实现只取 message 的回归锚点）', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        turnId: 3,
+        message: 'invalid_request_error: temperature must be <= 2',
+        source: 'provider',
+        code: 'invalid_request_error',
+        status: 400,
+        raw: '{"error":{"message":"bad temperature"}}',
+      },
+      ctx,
+    );
+    const card = out[0] as Extract<UnifiedMessage, { kind: 'error' }>;
+    expect(card.detail).toMatchObject({
+      source: 'provider',
+      code: 'invalid_request_error',
+      status: 400,
+    });
+    expect(card.detail?.raw?.text).toContain('bad temperature');
+  });
+
+  it('error：完全无诊断信息时不产出 detail（卡面维持旧观感）', () => {
+    // 只有 message（引擎未给任何分层字段）—— 例如旧适配器/无诊断信息的错误
+    const bare = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
+    expect((bare[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail).toEqual({ source: 'engine' });
+    // 全是无效值时同样不产出（防「空 meta 行 + 空展开区」）
+    const junk = fold(
+      [],
+      { type: 'error', message: 'boom', source: 'nope' as never, code: '   ', status: 0, raw: '  ' },
+      ctx,
+    );
+    expect((junk[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail).toBeUndefined();
+  });
+
+  it('error：仅 source 也产出 detail（来源徽标是有效诊断信息）', () => {
+    const out = fold([], { type: 'error', message: 'boom', source: 'engine' }, ctx);
+    expect((out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail).toEqual({ source: 'engine' });
+  });
+
+  it('error：raw 在 fold 处再次脱敏（纵深防御：绕过适配层直接喂原样 body 也不漏凭据）', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        message: 'boom',
+        source: 'provider',
+        raw: 'request failed: https://api.example.com/v1?api_key=sk-live-secret',
+      },
+      ctx,
+    );
+    const raw = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail?.raw?.text ?? '';
+    expect(raw).not.toContain('sk-live-secret');
+    expect(raw).toContain('api.example.com');
+  });
+
+  it('error：结构化 raw 的截断标记穿过 fold 不被洗掉（幂等红线）', () => {
+    const raw = { text: 'x'.repeat(20_000), chars: 25_000, truncated: true };
+    const out = fold([], { type: 'error', message: 'boom', source: 'provider', raw }, ctx);
+    const detail = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail;
+    // 若 fold 误用非幂等归一，这里会变成 { chars: 20000, truncated: false } —— 卡面谎报完整。
+    expect(detail?.raw).toEqual(raw);
+  });
+
+  /**
+   * ★ 端到端脱敏链（最坏情形）：模拟「适配层未脱敏、直接喂结构化 raw」。
+   *
+   * fold 是落盘与 RPC 之前的**最后一道**可拦截点 —— 此断言确保即使上游自律失效，
+   * 凭据也不会进入消息文件与手机端（契约 36 红线）。审核实测确认：修复前该路径
+   * 密钥原样穿透。
+   */
+  it('★ 端到端：结构化 raw 里的密钥与 URL 令牌在 fold 处被拦下', () => {
+    const out = fold(
+      [],
+      {
+        type: 'error',
+        message: 'upstream 400',
+        source: 'provider',
+        status: 400,
+        raw: {
+          text: 'api_key=sk-live-E2ESECRET https://api.x.com/v1?token=tok_E2E',
+          chars: 60,
+          truncated: false,
+        },
+      },
+      ctx,
+    );
+    const rawText = (out[0] as Extract<UnifiedMessage, { kind: 'error' }>).detail?.raw?.text ?? '';
+    expect(rawText).not.toContain('sk-live-E2ESECRET');
+    expect(rawText).not.toContain('tok_E2E');
+    // 诊断信息本身保留（只打码凭据，不毁掉报错原文）
+    expect(rawText).toContain('api_key=');
+    expect(rawText).toContain('api.x.com');
+  });
 });
 
 describe('foldMessages · 原 applyEnvelope 包裹层分支', () => {

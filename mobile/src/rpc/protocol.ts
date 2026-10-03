@@ -3,6 +3,8 @@
  * 修改桌面端协议时同步此文件（字段只增不改语义）。
  */
 
+import type { ErrorDetail } from '@shared/errorDetail';
+
 export const REMOTE_PROTOCOL_VERSION = 1;
 
 export interface RpcRequest {
@@ -733,7 +735,16 @@ export type RemoteMessage =
       answeredNote?: string;
       createdAt: number;
     }
-  | { kind: 'error'; id: string; turnId: number; message: string; createdAt: number }
+  | {
+      kind: 'error';
+      id: string;
+      turnId: number;
+      message: string;
+      createdAt: number;
+      /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）；旧消息与无诊断信息缺省。
+       *  形状单一真源在 `@shared/errorDetail`（与桌面同口径，双端同构渲染）。 */
+      detail?: ErrorDetail;
+    }
   | {
       kind: 'system';
       id: string;

@@ -11,6 +11,7 @@
 import type { RaceAdoptStrategy, RacePreJudgeMode } from './race';
 import type { STTSettings } from './stt';
 import type { WebBrowserSettings, WebRecordingStep } from './webBrowser';
+import type { ErrorDetail, ErrorRawDetail } from './errorDetail';
 
 // ---------------------------------------------------------------- engines
 
@@ -365,6 +366,24 @@ export interface SessionMeta {
    * 隐藏这段继承历史——分支面板只显示分支内新产生的问答，不重复渲染主对话。
    */
   forkSeedCount?: number;
+  /**
+   * **切引擎交接**产生新会话时，本次交接实际搬过去的历史量（token 估算，与切换
+   * 分割线披露的 `≈N tokens` 同源，见 SessionManager 的 `actualTokens`）。
+   *
+   * 为什么需要它（2026-10-02 用户报障「切引擎后没有上下文窗口」的配套修复）：
+   * 分支新会话的消息库 = 父历史（`saveMessages(id, history)`），故「免跑回合即显
+   * 上下文用量」的种子尾扫（`usageSeedFromMessages`）会把**父会话最后一次
+   * `turn_end.contextUsed`** 当成新会话占用 —— 而那是旧引擎旧窗口的读数。同引擎
+   * fork 时它恰好正确（同一份转录），但**切引擎**尤其 keep-prose 档（历史被裁到
+   * `handoverSeedBudget(window)`）时，父读数可能远大于新窗口 → 补上窗口后立即
+   * 假报超窗（`ContextOverflowRail` / `ContextOverflowPill` 只看 `used>size`，
+   * 不认 origin）。故切引擎分支在首回合前用**交接量**而非父读数当 used。
+   *
+   * 生命周期：fork 时写入 → **首个 `turn.ended` 清除**（此后尾扫拿到分支自己的
+   * 真实读数，引擎实报会经 `usage.update` 落盘覆盖）。重启持久（内存帧会随重启
+   * 复活父读数，故必须落盘）。同引擎 fork **不写**该字段（父读数即分支准确占用）。
+   */
+  branchSeedTokens?: number;
   /**
    * Fork 锚点：分叉时种子历史中最后一条 user 消息的 id 与摘要文本。
    * 供 SideChatPanel seam 行展示分叉位置、Tab tooltip 区分多分支、
@@ -837,6 +856,10 @@ export type UnifiedMessage =
       turnId: number;
       message: string;
       createdAt: number;
+      /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）。旧消息与无诊断信息的
+       *  错误缺省 —— 卡面据此决定是否渲染徽标、meta 行与「查看原文」入口。
+       *  形状单一真源在 `@shared/errorDetail`。 */
+      detail?: ErrorDetail;
       /** 回合级自动重试状态（由 turn.retry.* 事件回填；旧消息缺省）。 */
       retry?: {
         attempt?: number;
@@ -1856,6 +1879,14 @@ export type EngineEvent =
        *  （而多份代码注释明写「看门狗中止 ≠ 用户主动停止，应可自动重试」）。
        *  显式声明即真值 —— 文本嗅探只是没有声明时的兜底。 */
       transient?: boolean;
+      /** HTTP 状态码（provider 错误体常带）。归一在 `@shared/errorDetail.normalizeErrorStatus`。 */
+      status?: number;
+      /** provider 原始响应体（**适配层出口必须已归一：脱敏 + 截断**，见 `@shared/errorDetail`）。
+       *  卡面「查看原文」展开区的数据源；绝大多数引擎错误没有它。
+       *  接受两种形态：结构化 `ErrorRawDetail`（保住 `chars`/`truncated`，推荐）或裸字符串
+       *  （由 fold 兜底归一）。若只收裸字符串，fold 的二次归一会把截断标记洗掉、
+       *  卡面谎报「原文完整」；若只收结构化，则绕过适配层的调用方无法透传。 */
+      raw?: ErrorRawDetail | string;
       /** 坐实耗尽的账号邮箱与最长重置秒数（probe 坐实耗尽时随事件下发）——
        *  渲染层无需再为拿 resetTime/邮箱补一次真实 Google 查询。仅
        *  quotaExhausted=true 时可能出现；缺省即退回现状（无字段不解读）。 */

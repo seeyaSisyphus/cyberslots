@@ -34,6 +34,7 @@ import type {
   WorkflowRunView,
 } from './types';
 import type { RaceAdoptStrategy, RaceOutcome, RacePreJudgeMode, RaceRole, RaceStage, RaceStats } from './race';
+import type { ErrorDetail } from './errorDetail';
 import type { PublicSTTSettings } from './stt';
 import type { WorktreeMergeApplyResult, WorktreeMergeFinalizeResult, WorktreeMergePrecheck } from './ipc';
 export * from './stt';
@@ -735,7 +736,16 @@ export type RemoteMessage =
       answeredNote?: string;
       createdAt: number;
     }
-  | { kind: 'error'; id: string; turnId: number; message: string; createdAt: number }
+  | {
+      kind: 'error';
+      id: string;
+      turnId: number;
+      message: string;
+      createdAt: number;
+      /** 分层诊断信息（来源/错误码/HTTP 状态/脱敏原文摘录）；旧消息与无诊断信息缺省。
+       *  形状单一真源在 `@shared/errorDetail`（与桌面同口径，双端同构渲染）。 */
+      detail?: ErrorDetail;
+    }
   | {
       kind: 'system';
       id: string;

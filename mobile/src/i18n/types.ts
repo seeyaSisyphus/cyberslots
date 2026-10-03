@@ -802,6 +802,13 @@ export interface MobileTranslations {
   cronRunStatusRunning: string;
   cronRunStatusDone: string;
   cronRunStatusError: string;
+  // 报错卡分层信息（与桌面 MessageItem.ErrorCard 同文案口径）
+  errSourceProvider: string;
+  errSourceEngine: string;
+  errSourceClient: string;
+  errRawShow: string;
+  errRawHide: string;
+  errRawTruncated: string;
   cronRunStatusSkipped: string;
   cronRunStatusCanceled: string;
   cronRunOpen: string;

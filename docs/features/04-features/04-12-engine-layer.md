@@ -204,4 +204,13 @@
   - **验证** —— 真实数据探针（524 会话 / 1176MB）：**全量常驻基线 2081MB → 预算闸后遍历 524 会话仅 5MB 堆**、常驻 24 个受控；60 个大会话 710MB 场景峰值 1504→1019MB、GC 后 979→158MB；`messageStore.test.ts` **21→30 例全绿**（新增 LRU 预算 / 忙碌保护 / 淘汰复活 / rev 单调 / stamp 跨驻留态 / epoch 清账 / 峰值收敛锚点）；`npm run typecheck`（Node）零错误；主进程全量 `vitest` **3176 用例通过**。
   - **行为口诀**：**「常驻必须有上限，淘汰必须先落盘」** —— 懒加载不等于可以不释放；**「预热只许覆盖最近 K 个，读路径的缓存比对绝不许触发加载」** —— 一次 `revOf` 就把整份历史 JSON.parse 进堆并永久常驻，是本次 OOM 的直接成因。
 
+- **报错卡分层诊断信息透传与 provider 原文出口（2026-10-03 追加，功能设计遗漏收口，契约 331，详见 [00-changelog.md](../00-changelog.md) 与 [index.md](../index.md) 同日条目）**：
+  - **背景与根因（功能设计遗漏：错误面只规划了「一句话文案」单一层）**：`error` 事件在适配层早已携带 `source`（`client` / `engine` / `provider`）与 `code`，但 `messageFold` 的 `error` 分支只取 `message` / `turnId` / `id` / `createdAt` 四字段，**诊断信息在折叠处被整体丢弃** —— 卡面因此无法区分「你的 API key 错了」与「引擎崩了」，用户只能靠猜或翻日志。
+  - **改法（三处协同）** —— ① 数据形状与脱敏单一真源新增 `src/shared/errorDetail.ts`（四字段 + `normalizeError*` 归一 + `errorCardView` 展示判据，双端共用，契约 24）；② `messageFold` 的 `error` 分支接 `buildErrorDetail(...)` 透传（全空则不产出 `detail`，卡面维持旧观感）；③ 适配层补 `raw` 出口：`OpencodeAdapter` 消费 opencode v2.0.22 新增的 `SessionError.response.body`（上游原始响应体）。
+  - **脱敏红线（凭据不进 RPC / 不落盘）** —— `raw` 会落盘进会话消息文件并经 `toRemoteMessages` 下发手机端，故脱敏**必须在适配层出口完成**（不得依赖投影层）：Bearer / 键值 / JSON 字段 / 裸 JWT / 已知凭据前缀打码，任何 `scheme://` URL 剥 userinfo / query / fragment，URL path 内凭据另行打码；`ERROR_RAW_HARD_MAX = 20_000` 硬上限。**结构化 `raw` 分支同样过脱敏与上限** —— 纵深防御不得只靠上游自律（实测早期版本此路径可让 50k 字符原样穿透上限）。日志与 `compatAudit` 通道均不含 `raw`。
+  - **性能红线（主进程阻塞）** —— URL 脱敏正则 scheme 段必须有长度上界（`[a-z][a-z0-9+.-]{0,31}`）：无上界时长小写串触发 O(n²) 回溯，而脱敏跑在**截断之前**、调用点在**主进程同步 SSE 路径** —— 一个长错误体即可冻结整个 Electron 主进程（实测 100KB minified JSON 17.6s → 加界后 39ms）。
+  - **关键文件**：`src/shared/errorDetail.ts`、`src/shared/errorDetail.test.ts`、`src/shared/messageFold.ts`、`src/shared/types.ts`、`src/shared/remote.ts`、`src/main/engine/opencode/OpencodeAdapter.ts`、`src/main/remote/settingsProjection.ts`、`mobile/src/rpc/protocol.ts`。
+  - **验证** —— `errorDetail.test.ts` 47 例（脱敏广度扫描 17 种错误体形态零泄漏 + 性能红线 + 展示判据矩阵）、`OpencodeAdapter.test.ts` +2、`settingsProjection.test.ts` +2；`npm run typecheck` 三配置 0 错误。契约 203 可失败性自检：撤销 scheme 上界 → 性能用例转红（48,347ms > 8,000ms）。
+  - **行为口诀**：**「诊断信息在折叠处不许丢，原文出口必须先脱敏再截断」** —— 归一与截断的顺序不可颠倒（先截断会把敏感值切成两半逃过正则）。
+
 > [← 返回总览](../index.md)

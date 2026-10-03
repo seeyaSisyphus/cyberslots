@@ -657,3 +657,72 @@ describe('toRemoteMessages system 消息 detail 投影', () => {
     expect(out.detail).toBe('全部 39 轮都在场，较早 13 条工具输出精简。');
   });
 });
+
+describe('toRemoteMessages 报错卡分层信息投影', () => {
+  /**
+   * 手机端报错卡与桌面**同构**的信息基础：detail 不透传，手机就永远只能看到
+   * 一句话（本次改动的动机之一）。
+   */
+  it('★ detail 原样透传（source/code/status/raw），手机端与桌面同信息量', () => {
+    const out = toRemoteMessages([
+      {
+        kind: 'error',
+        id: 'err-1',
+        turnId: 3,
+        message: 'invalid_request_error: temperature must be <= 2',
+        createdAt: 1,
+        detail: {
+          source: 'provider',
+          code: 'invalid_request_error',
+          status: 400,
+          raw: { text: '{"error":{"message":"bad temperature"}}', chars: 34, truncated: false },
+        },
+      },
+    ])[0];
+    if (!out || out.kind !== 'error') throw new Error('kind mismatch');
+    expect(out.detail).toEqual({
+      source: 'provider',
+      code: 'invalid_request_error',
+      status: 400,
+      raw: { text: '{"error":{"message":"bad temperature"}}', chars: 34, truncated: false },
+    });
+  });
+
+  it('无 detail 的旧消息不带该字段（手机端维持旧观感）', () => {
+    const out = toRemoteMessages([
+      { kind: 'error', id: 'err-2', turnId: 1, message: 'boom', createdAt: 1 },
+    ])[0];
+    if (!out || out.kind !== 'error') throw new Error('kind mismatch');
+    expect(out.detail).toBeUndefined();
+    expect('detail' in out).toBe(false);
+  });
+});
+
+describe('toRemoteMessages 赛马结果卡投影（人工放行后手机端必须同构）', () => {
+  it('★ 交付态翻案后的卡字段原样带出（手机端不得降级为普通气泡）', () => {
+    const out = toRemoteMessages([
+      {
+        kind: 'user',
+        id: 'card-1',
+        turnId: 1,
+        text: '以下是刚完成的方案赛马结果，请阅读了解，后续我会就方案提问：\n\n【执行结果】审计未通过 · 修复 3 轮 · 已交付（人工放行）',
+        createdAt: 1,
+        raceResult: {
+          raceId: 'race-1',
+          prompt: '把闪烁修掉',
+          finalPlan: '# 方案\n步骤一',
+          version: 1,
+          delivered: true,
+          overridden: true,
+          auditPassed: false,
+          repairRound: 3,
+        },
+      } as UnifiedMessage,
+    ])[0];
+    if (!out || out.kind !== 'user') throw new Error('kind mismatch');
+    // 人工放行的两个字段都要在：手机端 overridden 派生判据依赖它们。
+    expect(out.raceResult).toMatchObject({ delivered: true, overridden: true, auditPassed: false, repairRound: 3 });
+    // 正文尾行同步翻案（导出/搜索/种子不再与卡片矛盾）。
+    expect(out.text).toContain('已交付（人工放行）');
+  });
+});

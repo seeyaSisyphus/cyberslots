@@ -25,6 +25,7 @@ import type {
 } from './types';
 import { PLAN_MODE_SUPPORT } from './types';
 import { pendingQuestionInsertIndex } from './messageOrder';
+import { buildErrorDetail } from './errorDetail';
 
 /** 折叠上下文：回合/会话级快照，由调用方（主进程 messageStore）按事件时刻构建。 */
 export interface FoldCtx {
@@ -658,11 +659,29 @@ export function foldMessages(messages: UnifiedMessage[], event: EngineEvent, ctx
       ];
     }
 
-    case 'error':
+    case 'error': {
+      // 分层诊断信息（source/code/status/raw）在此透传 —— 旧实现只取 message，
+      // 把适配层已经发出的 source/code 全丢了，导致卡面无法区分「你的 key 错了」
+      // 与「引擎崩了」。原文的脱敏与截断在适配层出口完成（见 @shared/errorDetail），
+      // 此处只做形状归一；全空则不带 detail（卡面维持现状，不渲染空 meta 行）。
+      const detail = buildErrorDetail({
+        source: event.source,
+        code: event.code,
+        status: event.status,
+        raw: event.raw,
+      });
       return [
         ...messages,
-        { kind: 'error', id: uuid(), turnId: event.turnId ?? -1, message: event.message, createdAt: now },
+        {
+          kind: 'error',
+          id: uuid(),
+          turnId: event.turnId ?? -1,
+          message: event.message,
+          ...(detail ? { detail } : {}),
+          createdAt: now,
+        },
       ];
+    }
 
     // ------------------------------------------------------------ 以下为原 applyEnvelope
     // 包裹层里「会改消息」的分支，并入折叠保证单一入口。

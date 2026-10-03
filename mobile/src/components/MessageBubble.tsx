@@ -20,6 +20,7 @@ import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { CompactionCard } from './CompactionCard';
 import { ConfirmDialog } from './ConfirmDialog';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
+import { errorCardView } from '@shared/errorDetail';
 
 const STATUS_LABEL: Record<string, string> = {
   pending: '排队',
@@ -130,25 +131,7 @@ export function MessageBubble({
     case 'plan':
       return <TodoCard entries={msg.entries} />;
     case 'error':
-      return (
-        <div
-          className="flex items-start gap-1.5 min-w-0 max-w-full rounded-xl px-3 py-2 text-[12px] leading-relaxed"
-          style={{
-            background: 'color-mix(in srgb, var(--err) 10%, transparent)',
-            color: 'var(--err)',
-            overflowWrap: 'anywhere',
-            wordBreak: 'break-word',
-          }}
-        >
-          <span className="shrink-0 select-none leading-relaxed">✗</span>
-          <div
-            className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] break-words leading-relaxed"
-            style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
-          >
-            {msg.message}
-          </div>
-        </div>
-      );
+      return <ErrorBubble msg={msg} />;
     case 'system':
       // 引擎切换分割线：居中横线样式 —— 视觉连续的“原地换引擎”标记。
       if (msg.text.startsWith('⇄')) {
@@ -176,6 +159,80 @@ export function MessageBubble({
       return null;
   }
 }
+/** 报错卡 — 与桌面 `MessageItem.ErrorCard` **同构**（信息分层：卡面 message +
+ *  来源徽标/错误码/HTTP 状态，可选就地展开脱敏原文）。
+ *
+ *  与桌面的**刻意不对称**（勿当 bug 修掉）：移动端窄屏 + 弱网，原文展开区
+ *  高度上限更紧（`max-h-40`），且不给「复制原文」按钮（长按选择已够用，
+ *  多一个按钮在 360px 视口下挤压正文）。信息本身两端完全一致。 */
+function ErrorBubble({ msg }: { msg: RemoteMessage & { kind: 'error' } }): JSX.Element {
+  const t = useT();
+  const [rawOpen, setRawOpen] = useState(false);
+  // 展示判定走 `@shared/errorDetail.errorCardView`（契约 24 单一真源）：桌面
+  // `ErrorCard` 消费同一函数，两端对同一份 detail 必然得出相同结论 —— 此前两端
+  // 各写一遍判据属禁止的分叉形态（一端微调就会造成同一故障两端信息量不一致）。
+  const view = errorCardView(msg.detail);
+  return (
+    <div
+      className="flex items-start gap-1.5 min-w-0 max-w-full rounded-xl px-3 py-2 text-[12px] leading-relaxed"
+      style={{
+        background: 'color-mix(in srgb, var(--err) 10%, transparent)',
+        color: 'var(--err)',
+        overflowWrap: 'anywhere',
+        wordBreak: 'break-word',
+      }}
+    >
+      <span className="shrink-0 select-none leading-relaxed">✗</span>
+      {/* 防溢出样式挂在**这一层**（而非内层正文）：本容器是卡片内首个 div，
+          长路径/堆栈/原文摘录全部落在此换行上下文里。MessageBubble.overflow
+          测试按 `errorCard.querySelector('div')` 取它 —— 换层会让该防溢出
+          断言失锚（实测踩到），故正文退化为 span 以保持层级契约。 */}
+      <div
+        className="min-w-0 flex-1 whitespace-pre-wrap [overflow-wrap:anywhere] break-words leading-relaxed"
+        style={{ overflowWrap: 'anywhere', wordBreak: 'break-word' }}
+      >
+        <span>{msg.message}</span>
+        {view.hasMeta && (
+          <div
+            data-testid="error-meta"
+            className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] text-ink-faint"
+          >
+            {view.sourceKey && (
+              <span className="rounded border border-line px-1.5 py-px leading-4">{t(view.sourceKey)}</span>
+            )}
+            {view.code && <span className="font-mono [overflow-wrap:anywhere]">{view.code}</span>}
+            {view.status !== undefined && <span className="font-mono">HTTP {view.status}</span>}
+          </div>
+        )}
+        {/* 原文入口：有内容才给（与桌面同判据 —— 无 raw 不渲染，杜绝空展开）。 */}
+        {view.rawText && (
+          <>
+            <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-ink-faint">
+              <button
+                type="button"
+                onClick={() => setRawOpen((v) => !v)}
+                className="inline-flex items-center gap-1 rounded border border-line px-1.5 py-px leading-4"
+              >
+                <ChevronRight size={11} className={'transition-transform ' + (rawOpen ? 'rotate-90' : '')} />
+                {rawOpen ? t('errRawHide') : t('errRawShow')}
+              </button>
+              {view.rawTruncated && <span>{t('errRawTruncated', { n: String(view.rawChars) })}</span>}
+            </div>
+            {rawOpen && (
+              <pre
+                className="mt-1.5 max-h-40 overflow-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg px-2.5 py-2 font-mono text-[11px] leading-5"
+                style={{ background: 'var(--bg)', color: 'var(--ink-soft)' }}
+              >
+                {view.rawText}
+              </pre>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 /** 引擎切换分割线 — 单行居中防溢出，带 ⓘ 弹层展示交接明细。 */
 function EngineSwitchDivider({ msg }: { msg: RemoteMessage & { kind: 'system' } }): JSX.Element {
   const [detailOpen, setDetailOpen] = useState(false);
@@ -211,6 +268,7 @@ function EngineSwitchDivider({ msg }: { msg: RemoteMessage & { kind: 'system' } 
           title={t('engineSwitchDetail')}
           message={switchView.detail}
           cancelLabel={t('close')}
+          portal
           onClose={() => setDetailOpen(false)}
         />
       )}

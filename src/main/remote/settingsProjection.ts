@@ -440,7 +440,17 @@ export function toRemoteMessages(msgs: UnifiedMessage[], lang: 'zh' | 'en' = 'zh
         });
         break;
       case 'error':
-        out.push({ kind: 'error', id: raw.id, turnId: raw.turnId, message: raw.message, createdAt: raw.createdAt });
+        // detail（source/code/status/raw）必须透传：手机端报错卡与桌面同构渲染分层
+        // 信息与「查看原文」。raw 在适配层出口**已脱敏 + 截断**（@shared/errorDetail），
+        // 故此处原样下发不触碰「凭据不进 RPC」红线；缺省不带（旧消息维持现状）。
+        out.push({
+          kind: 'error',
+          id: raw.id,
+          turnId: raw.turnId,
+          message: raw.message,
+          createdAt: raw.createdAt,
+          ...(raw.detail ? { detail: raw.detail } : {}),
+        });
         break;
       case 'system':
         // notice 必须透传：白名单重建会剥掉未知字段，而手机端就是靠它按**本机

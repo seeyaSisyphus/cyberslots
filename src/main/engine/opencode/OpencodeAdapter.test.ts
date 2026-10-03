@@ -156,6 +156,65 @@ describe('OpencodeAdapter v2 信封与事件路由', () => {
     await a.adapter.dispose();
   });
 
+  /**
+   * 报错卡分层信息：`response.body` 透传 —— 回归锚点。
+   *
+   * opencode v2.0.22 起 `SessionError` 新增可选 `response: { body }`（上游原始响应体，
+   * 见 opencode `c14a1f5acf`）。适配层透出它，让「400 参数错」从一句话变成可见原文。
+   *
+   * **安全断言是本用例的重点**：错误体可能回显 prompt / URL 令牌，而消息随后会落盘
+   * 并进 RPC —— 适配层出口必须已完成脱敏（契约 36「凭据永不进 RPC」）。
+   */
+  it('★ execution.failed：透传 response.body 与 status，且在适配层出口完成脱敏', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(
+      sse(
+        'session.execution.failed',
+        withSid({
+          error: {
+            type: 'invalid_request_error',
+            message: 'bad temperature',
+            status: 400,
+            response: {
+              body: 'POST https://api.example.com/v1/chat?api_key=sk-live-secret failed: temperature must be <= 2',
+            },
+          },
+        }),
+      ),
+    );
+    await p;
+    const errs = of(a.events, 'error');
+    expect(errs).toHaveLength(1);
+    expect(errs[0]).toMatchObject({
+      source: 'provider',
+      code: 'invalid_request_error',
+      status: 400,
+    });
+    const raw = (errs[0] as unknown as { raw?: { text: string; chars: number; truncated: boolean } }).raw;
+    expect(raw?.text).toContain('temperature must be <= 2');
+    // 脱敏：URL query 里的 key 不得原样出现（红线）
+    expect(raw?.text).not.toContain('sk-live-secret');
+    await a.adapter.dispose();
+  });
+
+  it('execution.failed：无 response.body 时不带 raw（绝大多数错误没有响应体）', async () => {
+    const a = makeAdapter();
+    (a.adapter as unknown as { sessionID: string }).sessionID = S;
+    const p = a.as.runTurn('/api/session/ses_1/prompt', { text: 'hi' });
+    await Promise.resolve();
+    a.as.onSse(sse('session.execution.failed', withSid({ error: { type: 'provider.error', message: 'boom' } })));
+    await p;
+    const errs = of(a.events, 'error');
+    expect(errs).toHaveLength(1);
+    expect((errs[0] as unknown as { raw?: unknown }).raw).toBeUndefined();
+    // status 缺失时也不带该字段（卡面不出现「HTTP undefined」）
+    expect((errs[0] as unknown as { status?: unknown }).status).toBeUndefined();
+    await a.adapter.dispose();
+  });
+
   it('★ 主动中止后 execution.failed 不落供应商错误卡（stop 提示由 turn.ended 统一呈现）', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;
