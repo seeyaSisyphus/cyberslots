@@ -561,6 +561,41 @@ export function codeCollapseMaxHeight(threshold: number): string {
   return `calc(${threshold} * 1lh + ${CODE_COLLAPSE_EXTRA_PX}px)`;
 }
 
+/* ─────────── 适用面：info 为空或非语言标识的已配平块（与审计不变量同口径） ─────────── */
+
+/** 适用面判定（与 `scripts/md-corpus-audit.mjs` 的 `codeNodeInScope` **逐字同口径**）：
+ *  围栏 info 为空（裸围栏）或不是合法语言标识（被粘上来的正文 / 工具回执）→ 在适用面内。
+ *  带合法语言标签的块（```ts / ```bash / …）**不在**适用面内 —— 显式语言标签是模型意图，
+ *  而 `#` 注释等会与正文结构同形，纳入会让真代码块永远违规（`--assert` 硬 0 不可达）。 */
+export function isProseScopeInfo(infoRaw: string | undefined): boolean {
+  const t = (infoRaw ?? '').trim();
+  if (t === '') return true; // 裸围栏
+  return !LANG_TAG_RE.test(t); // 非语言标识（粘上来的中文 / 回执）
+}
+
+/**
+ * 「适用面内存在正文块」判据 —— 审计不变量 `scanTextForViolations` 的**同口径实现**
+ * （本函数为唯一真源，脚本侧复用，杜绝第二份口径）。
+ *
+ * 语义：存在**已配平**的、info 在适用面内的代码块，其内容被判为正文结构 → true。
+ * 即「这段文本存在『正文被关进代码块』的嫌疑」。
+ *
+ * ⚠️ 只判**已配平块**（不含未配对开栏）——未配对开栏在流式期间是常态，判它会逐帧翻转。
+ * ⚠️ `lang` 传 **info 原文**（非 `langTokenOf`），与审计脚本 `detectProseSignals(n.body, n.lang)`
+ *    逐字对齐：多 token info 且首 token 命中 `#` 注释语言时（如 ```` ```py 示例 ````），
+ *    两者对 `#` 行的归类必须一致，否则本支自证与 `--assert` 计数会一红一绿（假绿/假红）。
+ */
+export function hasInScopeProseBlock(text: string): boolean {
+  const lines = text.split('\n');
+  const a = analyzeFences(text, lines);
+  for (const p of a.pairs) {
+    if (!isProseScopeInfo(p.open.info)) continue;
+    const body = lines.slice(p.open.index + 1, p.close.index).join('\n');
+    if (looksLikeProseBlock(body, p.open.info)) return true;
+  }
+  return false;
+}
+
 /* ─────────────── 报告行（裸围栏验证摘要 → 兜底降级的第 5 类信号） ─────────────── */
 
 /** 报告行：形如 `标签：值` 的一行（标签无空白、≤24 字）。
@@ -593,7 +628,7 @@ const REPORT_BAD_CHARS_RE = /["'`\[\]{}<>#=;$\\|&*]|\/\//;
  *  不可误修（把示意图 / 对齐日志降级成散段）。 */
 const MONO_GLYPH_RE = /[\u2500-\u259F\u2800-\u28FF]/;
 
-function isAlignmentDependent(body: string): boolean {
+export function isAlignmentDependent(body: string): boolean {
   if (MONO_GLYPH_RE.test(body)) return true;
   let multiSpace = 0;
   for (const line of body.split('\n')) if (/  +/.test(line) && ++multiSpace >= 2) return true;
@@ -1011,14 +1046,106 @@ export function endsWithToolCallEcho(text: string): boolean {
   return true;
 }
 
+/* ────────── 形态 D：错位外层围栏（bogus info 抢占内层闭栏 → 正文被吞） ────────── */
+
+/**
+ * 形态 D 修复：模型在**正文首句前**（或紧贴上一非空行处）多吐一个 ` ``` `，
+ * 且该开栏的 info 是**粘上来的正文**（非语言标识）——它按 CommonMark 与**内层某个
+ * 合法闭栏**错误配对，把中间整段正文吞进巨型代码块，内层后续围栏随之整体错位。
+ *
+ * 实测事故（2026-10-01 用户报障，会话 af0ab84c…／消息 7de407fc…，73 行 / 2422 字符）：
+ *   第 0 行 ` ```您观察得非常敏锐…`（info = 整句中文）与第 21 行**合法闭栏**配对，
+ *   吞掉 1–20 行正文；模型本意是两个 ASCII 线框图（21–27、43–49），全部错位。
+ *   **正确修法 = 只摘第 0 行那 3 个反引号** → 内层围栏自动重配为 `21/27`、`43/49`，
+ *   正文归位、示意图成为 5 行代码块。原文落库即如此（非适配层丢字）。
+ *
+ * 为什么既有三支修不动它（实测）：
+ *  · 支① `repairStrayFence` 只认「末尾未配对围栏」——本形态末尾第 49 行确实未配对，
+ *    于是它**摘错了对象**（摘第 49 行 = 第二个线框图的合法闭栏），正文块毫发无伤；
+ *  · 支② 内容判据**正确选中**第 0 行（bogus info + 正文块），却被自证断言③
+ *    `post ⊆ pre` 否决 —— 因为修好后两个示意图会从「正文」回到「代码」，
+ *    `post` 新增 {22–26, 44–48} ∉ `pre`。**这是本形态的结构性必然**：
+ *    正确修复本就是「让被误当正文的示意图回到代码块」，任何对原文的 post ⊆ pre
+ *    表述都与它不兼容（前任会话因此把本消息列入审计白名单 `b0f99108cdb71802`）。
+ *
+ * 故本支自证**不取 post ⊆ pre**，改用与审计不变量同口径的三断言（见下）——
+ * 对**真代码块**保护不破：真代码块不含正文结构 → `hasInScopeProseBlock` 为 false
+ * → 本支恒早退（全语料实测零误伤）。
+ *
+ * 判据（全部必要条件，缺一不动手）：
+ *  ① 存在已配平块，且**存在未配对开栏**（本形态签名：bogus 外层抢占闭栏 → 尾部残留
+ *     未配对围栏；此前置使既有固件 202deffe（unpaired=0）不被本支触碰，仍走支②）；
+ *  ② 候选 = 已配平块中 open 满足「info 非空 ∧ 非语言标识（bogus）∧（文首 ∨ 紧贴上一非空行）」；
+ *  ③ 候选**恰好 1 个**（保守：多候选不动手）；
+ *  ④ 候选**自身的对**内容为正文（收紧，防「bogus 真代码块 + 无关正文对」合谋）；
+ *  ⑤ 摘除该行围栏字符后重扫三断言全过：`unpaired==0` ∧ 被摘行不在 `after.codeLines`
+ *     ∧ `hasInScopeProseBlock(after)==false`。任一失败 → 返回原文（宁可漏修不可误修）。
+ *
+ * 必须在支① 之前：支① 先跑会摘第 49 行、破坏重配（本形态依赖「一个都不许先摘」）。
+ *
+ * ⚠️ 已知边界：
+ *   ① after 态正文检查只覆盖**适用面内**（info 空/bogus）的块；若重配平把正文
+ *      吞进**合法语言标签**的块则本支不可见（本事故重配平的对全是裸围栏，已覆盖）。
+ *   ② ⑤d 只认「等宽对齐依赖」的块为合法还原对象：bogus-info 的**数据块**
+ *      （如 ```` ```浏览器录制回执 ```` 包裹的 `## N Action:` 元数据行）若恰好满足全部判据
+ *      （含尾部未配对围栏星座），会被连同其结构一起还原为正文 —— 与审计白名单里
+ *      同类裸围栏数据块的处置方向一致（白名单条目均为裸围栏，本支碰不到；本机全语料
+ *      实测 0 命中此星座）。宁可视作已知边界，不为此再加判据（内容与示意图不可分）。
+ * 纯函数、零平台依赖。
+ */
+function stripMisplacedOuterFence(text: string): string {
+  if (!text.includes('`') && !text.includes('~')) return text;
+  const lines = text.split('\n');
+  const before = analyzeFences(text, lines);
+  if (before.pairs.length === 0) return text;
+  // ① 本形态签名：尾部存在未配对围栏（否则交既有三支，本支不越界）。
+  if (before.unpaired.length === 0) return text;
+  // ② 候选：bogus info（非空且非语言标识）∧（文首 ∨ 紧贴上一非空行）。
+  const candidates = before.pairs.filter((p) => {
+    const info = p.open.info.trim();
+    if (info === '' || LANG_TAG_RE.test(info)) return false;
+    const atTop = p.open.index === 0;
+    const glued = p.open.index > 0 && (lines[p.open.index - 1] ?? '').trim() !== '';
+    return atTop || glued;
+  });
+  // ③ 候选唯一才动手。
+  if (candidates.length !== 1) return text;
+  const { open, close } = candidates[0]!;
+  // ④ 候选自身的对必须是正文（否则可能是带 bogus info 的真代码块）。
+  const body = lines.slice(open.index + 1, close.index).join('\n');
+  if (!looksLikeProseBlock(body, open.info)) return text;
+  // ⑤ 摘除后自证。
+  const after = removeFenceChars(text, open.index);
+  const afterAnalysis = analyzeFences(after);
+  if (afterAnalysis.unpaired.length > 0) return text; // 内层未重新配对成功
+  if (afterAnalysis.codeLines.has(open.index)) return text; // 摘完自己反倒成了代码块内容（防御性，恒真见注释）
+  if (hasInScopeProseBlock(after)) return text; // 违规未归零
+  // ⑤d 新进入代码块的行必须落在**等宽对齐依赖**的块内 —— 把「还原示意图」（意图内）
+  //     与「顺带把薄正文吞进重配后的块」（意图外，如单行 `好的如下图所示：`）区分开。
+  //     无此断言时，重配后的裸块若恰好不呈 ≥2 类正文信号（单行/短行），会静默吞正文
+  //     （对抗评审构造的实证窗口；示意图恒含框线字符 → isAlignmentDependent 为真）。
+  const afterLines = after.split('\n');
+  for (const p of afterAnalysis.pairs) {
+    const b = afterLines.slice(p.open.index + 1, p.close.index).join('\n');
+    if (isAlignmentDependent(b)) continue;
+    for (let i = p.open.index + 1; i < p.close.index; i++) {
+      if (!before.codeLines.has(i)) return text; // 非对齐块内出现新行 → 可能吞正文，回退
+    }
+  }
+  return after;
+}
+
 /**
  * 渲染输入归一（**唯一入口**，双端渲染壳消费）。
  *
- * 三支合流（顺序不可换）：
+ * 四支合流（顺序不可换）：
  *  - **支⓪ 工具调用回执围栏（形态 C）**：`stripToolCallEchoFences` —— info 命中
  *    `call:<api>{` 签名且存在收尾令牌 → 摘围栏、块体归位正文。**必须排在支① 之前**：
  *    该形态的开栏常未配对/闭栏双写，旧口径对它要么不动手（bogusInfo 分支的 ③ 要求
  *    尾部有标题/表格，diff 回执形态没有），要么只摘一半。
+ *  - **支⓪′ 错位外层围栏（形态 D）**：`stripMisplacedOuterFence` —— 文首/紧贴处
+ *    bogus info 开栏抢占内层闭栏、尾部残留未配对围栏时，摘掉那一个错位开栏让内层重配。
+ *    **必须排在支① 之前**：支① 会先摘掉尾部未配对围栏、破坏重配（形态 D 依赖「一个都不许先摘」）。
  *  - **支① 旧口径 A/B 形态**：直接复用 `repairStrayFence`，语义逐字节一致。
  *    这是语料已验证的存量行为（未配对开栏的「漏写开栏」与「粘附小标题」签名），
  *    不再逐轮自证 —— 换掉它就会让既有 46 例与旧实现输出不再逐字节相等。
@@ -1028,7 +1155,7 @@ export function endsWithToolCallEcho(text: string): boolean {
  * 每轮「自证后生效」：自证失败 → 回退该轮（保留此前已通过的轮次）并记 rejection 事件；
  * 达上限仍有候选（未收敛）→ **整体放弃归一、保留原文**。
  *
- * 幂等：`normalize(normalize(x)) === normalize(x)` —— 收敛后三支都无候选，二次调用即恒等。
+ * 幂等：`normalize(normalize(x)) === normalize(x)` —— 收敛后四支都无候选，二次调用即恒等。
  *
  * 边界（契约）：只作用于**渲染输入**（不改落库、不进「复制回答」、不进导出、
  * 不进赛马 transcript() 交接）；只摘围栏行本身（不改行号、不动行内其余内容）；
@@ -1057,11 +1184,19 @@ export function normalizeMarkdownForRender(text: string, ctx?: MdFenceContext): 
   let changed = stripped !== text;
   if (changed) emitFenceEvent(ev('normalize', 0, text.length - stripped.length, 'call-echo'));
 
-  // 支① 旧口径 A/B 形态：唯一真源仍是 repairStrayFence（不抄第二份判据）。
-  const legacy = repairStrayFence(stripped);
-  if (legacy !== stripped) {
+  // 支⓪′ 错位外层围栏（形态 D）：必须在支① 之前 —— 支① 会先摘掉尾部未配对围栏、
+  // 破坏内层重配（本形态依赖「一个都不许先摘」）。只摘那一个 bogus 开栏。
+  const outerFixed = stripMisplacedOuterFence(stripped);
+  if (outerFixed !== stripped) {
     changed = true;
-    emitFenceEvent(ev('normalize', 0, stripped.length - legacy.length, 'legacy-ab'));
+    emitFenceEvent(ev('normalize', 0, stripped.length - outerFixed.length, 'outer-misplaced'));
+  }
+
+  // 支① 旧口径 A/B 形态：唯一真源仍是 repairStrayFence（不抄第二份判据）。
+  const legacy = repairStrayFence(outerFixed);
+  if (legacy !== outerFixed) {
+    changed = true;
+    emitFenceEvent(ev('normalize', 0, outerFixed.length - legacy.length, 'legacy-ab'));
   }
 
   // 支② 内容判据（主判据）∧ 错位签名：迭代到不动点，逐轮自证后生效。

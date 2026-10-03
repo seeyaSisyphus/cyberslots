@@ -1,4 +1,4 @@
-# 4.286 模型正文 Markdown 渲染唯一壳与围栏内容检验归一（正文误渲染代码块根治 · 形态 C 工具调用回执围栏剥除 · 裸围栏报告行兜底降级 · check-reuse R4 AST 门禁 · MdCodeBlock prose 降级 · 全语料不变量回归 · 契约 277）
+# 4.286 模型正文 Markdown 渲染唯一壳与围栏内容检验归一（正文误渲染代码块根治 · 形态 C 工具调用回执围栏剥除 · 形态 D 错位外层围栏剥除 · 裸围栏报告行兜底降级 · check-reuse R4 AST 门禁 · MdCodeBlock prose 降级 · 全语料不变量回归 · 契约 277）
 
 ## 1. 用户诉求与设计根因
 
@@ -12,6 +12,9 @@
 3. **裸围栏验证摘要被误当代码卡**：
    > **「这个对话那个代码块也不对吧？」**
    事故现场：会话 `60dfb146-3237-457b-93d3-00d04f06b00c` 回合 15。模型把测试/typecheck/scope 验证摘要包进裸围栏（```` ``` ````），三行纯文本正文被渲染成标题为「代码」的代码卡。
+4. **错位外层围栏吞没正文（形态 D，2026-10-01 判据升级）**：
+   > **「这个对话显示有问题」**
+   事故现场：会话 `af0ab84c-24c8-4c8c-8d3c-c9842f9f31a2` / 消息 `7de407fc-48e5-4324-bab7-7f4d82f683a0`（73 行 / 2422 字符，hash `b0f99108cdb71802`）。模型在**第 0 行**多吐一个 ```` ``` ````、**粘在正文首句**上（整句中文被 CommonMark 当成 info string），与第 21 行**合法闭栏**错误配对 → 吞掉 1–20 行正文，模型本意的两个 ASCII 线框图（21–27、43–49）整体错位。该消息此前被列为审计白名单「已知漏修」（`post ⊆ pre` 结构性阻断），本次判据升级后根治并删除白名单条目。
 
 ### 根因深度剖析：功能设计遗漏收口（配平早退 + 语法特征单一 + 站点接线失守）
 
@@ -42,6 +45,11 @@
   - 必须同时满足开栏命中回执签名 ∧ 存在收尾令牌（配对独立闭栏或末行粘尾段）才动作；
   - 仅物理摘除行首开栏段与闭栏令牌，回执行头与正文逐字节保留、行号不变，自证 $\text{post} \subseteq \text{pre}$；
   - 排在支① 之前执行，彻底解决 diff 回执未配平或双写闭栏无法被旧口径捕获的问题。
+- **支⓪′ 错位外层围栏剥除（形态 D，`stripMisplacedOuterFence`）**：
+  - 针对「文首/紧贴处 bogus info 开栏抢占内层合法闭栏 → 正文被吞」形态：判据 = 存在已配平块 ∧ **存在未配对开栏**（本形态签名）∧ 唯一 bogus-info 候选（info 非空且非语言标识 ∧ 文首或紧贴上一非空行）∧ 候选**自身的对**内容为正文；
+  - 摘除那一个错位开栏后重扫自证全过才生效：`unpaired == 0`（内层重新配对）∧ 被摘行不在 `codeLines` ∧ **`hasInScopeProseBlock(after) == false`**（与审计不变量同口径）∧ **新进入代码块的行须落在「等宽对齐依赖」的块内**（`isAlignmentDependent` —— 把「还原 ASCII 示意图」这一意图内行为与「顺带把薄正文吞进重配后的裸块」区分开）；
+  - **必须排在支① 之前**（支① 会先摘尾部未配对围栏、破坏内层重配）；自证**不取 `post ⊆ pre`** —— 形态 D 的正确修复本就是「让被误当正文的 ASCII 示意图还原为代码块」，该转变在结构上必然违反 `post ⊆ pre`（这正是前任会话列入白名单的原因）；
+  - 对真代码块保护不破：真代码块不含正文结构 → `hasInScopeProseBlock` 为 false → 本支恒早退（全语料实测零误伤）。
 - **内容判据作为主判据（`looksLikeProseBlock` / `detectProseSignals`）**：
   对被围栏包裹的块内容执行正文特征结构化打分：
   - 命中 ATX 标题（行首 `##`~`######` + 空格 + 中文/英文句子）；
@@ -69,7 +77,7 @@
 - **桌面端唯一壳**：`src/renderer/src/components/MdRender.tsx`；
 - **移动端唯一壳**：`mobile/src/components/MdBody.tsx`（`MdShell`）；
 - **壳内固定执行三部曲（时序绝对冻结）**：
-  1. `normalizeMarkdownForRender(text)` 执行内容级围栏归一化（支⓪ 回执剥除 $\to$ 支① 旧口径 $\to$ 支② 迭代自证归一，带 `useMemo` 缓存）；
+  1. `normalizeMarkdownForRender(text)` 执行内容级围栏归一化（支⓪ 回执剥除 $\to$ 支⓪′ 错位外层围栏剥除 $\to$ 支① 旧口径 $\to$ 支② 迭代自证归一，带 `useMemo` 缓存）；
   2. `MdFenceScope` 折叠上下文必须注入**归一后文本**（彻底根除折叠高度与正文错位）；
   3. `ReactMarkdown` 解析，`pre` 标签强制绑定为 `MdPre`。
 - **全站站点全量收口**：
@@ -120,7 +128,7 @@
 
 在根目录 `AGENTS.md` 沉淀第 277 条强制契约：
 
-> **277. 模型正文 Markdown 渲染唯一壳收敛与内容检验归一及 prose 兜底契约（强制）**：全应用模型正文渲染必须经过统一渲染壳（桌面 `MdRender` / 手机 `MdBody.MdShell`），严禁在业务站点编写裸 `<ReactMarkdown>` 或手写 `pre:` 覆写（由 `check-reuse` R4 规则在 AST 层面硬性守卫，仅允许带理由注释的数据白名单）；壳内按严格顺序执行：① `normalizeMarkdownForRender` 归一（`analyzeFences` 全扫描解耦未闭合前置，内容结构特征 `looksLikeProseBlock` 与开栏 info 非法或紧贴上文的错位签名双重合取，仅摘除围栏行本身，$\le 3$ 轮迭代自证 $\text{post} \subseteq \text{pre}$ 生效，真代码块 0 误改，保留未闭合保守处理）；② `MdFenceScope` 必须消费归一后文本；③ `pre` 固定挂载 `MdPre`；双端 `MdCodeBlock` 内建块级自检兜底，非豁免语言（非 markdown/diff/mermaid/html 等）若被判为正文则降级为细边框文本段落（`data-md-prose-fallback`，只改外观不改内容；裸围栏在内容呈报告行集合且不依赖等宽对齐时同样降级，ASCII 示意图与列对齐日志严格保持代码卡）；归一只作用于渲染输入，严禁污染复制原话、导出及赛马 transcript 交接。
+> **277. 模型正文 Markdown 渲染唯一壳收敛与内容检验归一及 prose 兜底契约（强制）**：全应用模型正文渲染必须经过统一渲染壳（桌面 `MdRender` / 手机 `MdBody.MdShell`），严禁在业务站点编写裸 `<ReactMarkdown>` 或手写 `pre:` 覆写（由 `check-reuse` R4 规则在 AST 层面硬性守卫，仅允许带理由注释的数据白名单）；壳内按严格顺序执行：① `normalizeMarkdownForRender` 归一（`analyzeFences` 全扫描解耦未闭合前置，内容结构特征 `looksLikeProseBlock` 与开栏 info 非法或紧贴上文的错位签名双重合取，仅摘除围栏行本身，$\le 3$ 轮迭代自证 $\text{post} \subseteq \text{pre}$ 生效，真代码块 0 误改，保留未闭合保守处理；形态 C 回执围栏（`call:` 签名 + 收尾令牌）与形态 D 错位外层围栏（bogus info 抢占内层闭栏、尾部残留未配对围栏，摘后重配自证 `hasInScopeProseBlock==false` 且新入块行须落在等宽对齐依赖的块内）各自在支① 前先剥除，形态 D 因「伪正文还原为真代码」在结构上违反 $\text{post} \subseteq \text{pre}$ 故其自证改用与审计不变量同口径的断言组）；② `MdFenceScope` 必须消费归一后文本；③ `pre` 固定挂载 `MdPre`；双端 `MdCodeBlock` 内建块级自检兜底，非豁免语言（非 markdown/diff/mermaid/html 等）若被判为正文则降级为细边框文本段落（`data-md-prose-fallback`，只改外观不改内容；裸围栏在内容呈报告行集合且不依赖等宽对齐时同样降级，ASCII 示意图与列对齐日志严格保持代码卡）；归一只作用于渲染输入，严禁污染复制原话、导出及赛马 transcript 交接。
 
 ---
 
@@ -133,6 +141,11 @@
    - 固件 `src/shared/mdFenceEchoIncident.ts` 固化配平（1763 字符）与未配平（2941 字符）两形态真实回执报文；
    - 桌面端 `MessageItem.echoFence.test.tsx` 与移动端 `MdBody.echoFence.test.tsx` 双端真实渲染路径断言围栏被摘除、正文归位、链接可点、代码卡彻底消除；
    - `mdFence.normalize.test.ts` 补齐形态 C 逐段剥离、嵌套防御与幂等性断言。
+2b. **形态 D（错位外层围栏）双端渲染与固件对账（2026-10-01）**：
+   - 固件 `src/shared/mdFenceOuterIncident.ts` 机械导出事故原文（73 行 / 2422 字符，hash `b0f99108cdb71802`，三重指纹钉死）与旧三支漏修证据（`repairStrayFence` 摘错第 49 行）；
+   - 桌面端 `MessageItem.incident.test.tsx` 与移动端 `MdBody.incident.test.tsx` 针对同一固件运行，共用同一 mdast 形状快照（`h3×3 / h4×2 / li×25 / pre×2`），确认标题与列表归位、两个 ASCII 线框图成为 `pre`、无巨型代码卡；
+   - `mdFence.normalize.test.ts` 补齐形态 D 归一结果（只摘第 0 行 3 反引号、重配为 `21/27`、`43/49`）、幂等、`post ⊄ pre` 结构性必然、观测路径 `outer-misplaced` 与零误伤用例；
+   - 审计脚本 `md-corpus-audit.mjs` 接入形态 D 固件自证、`scanTextForViolations` 复用 `hasInScopeProseBlock`（消第二份口径）、`post ⊆ pre` 检查细化为「新增代码行须落在内容非正文的块内」。
 3. **裸围栏报告行兜底自检双端同构锚点**：
    - 桌面端 `MdCodeBlock.test.tsx` 与移动端 `MdCodeBlock.test.tsx` 同构补充报告行降级断言（`测试：55 passed (8 files)` 三行摘要挂载 `[data-md-prose-fallback]`、无 pre、无 `.md-code-block`）与 ASCII 示意图（框线）保持代码卡断言；
    - `src/shared/mdFence.normalize.test.ts` 补充 `looksLikeReportBlock` / `isAlignmentDependent` 正反向用例。
@@ -142,7 +155,7 @@
    - 放宽代码味标点 $\to$ 注释/代码防护用例精准转红；
    - 报告行阈值降到 1 行 $\to$ 单行用例精准转红。
 5. **全语料库不变量断言**：
-   运行 `node scripts/md-corpus-audit.mjs --assert`，5.8 万条现存消息不变量违规数为 0，真代码块误改数为 0，形态 C 固件双形态对账通过，幂等性校验通过。
+   运行 `node scripts/md-corpus-audit.mjs --assert`，6.5 万条现存消息不变量违规数为 0、`post ⊆ pre` 违反数为 0、真代码块误改数为 0（939 条检查），形态 B/C/D 固件自证全部通过，幂等性校验通过，白名单 3 条（原 4 条，形态 D 条目 `b0f99108cdb71802` 已根治删除）。
 6. **门禁与静态检查**：
    - `node scripts/check-reuse.mjs` 与 `--selftest` 全部通过；
    - `npm run typecheck`（Node + Web + Mobile 三配置）全量通过。
