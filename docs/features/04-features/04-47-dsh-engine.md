@@ -90,6 +90,18 @@
   - **验证**：新增 `DshAdapter.question.test.ts`（4 例，真 wire 帧 → `normalizeEventsItem` → 真实 `DshAdapter`）—— ① 同回合**串行三轮** ask_user 三个 requestId 互不相同；② `eventsReset` 清账后重投仍唯一（同源吞卡路径）；③ 多问流 `#idx` 步进语义不被唯一化压平 + `permission.resolved` 携同 id 核销；④ `__back__` 不被当作字面答案提交。**防假绿**：回退 `uiId` 旧写法 → ①②转红（`Set size 1≠3` / `1≠2`）；删 `__back__` 分支 → ④转红。dsh 全量 137 例、conformance + messageFold 233 例全绿。
     - **一条踩过的假绿**：初版用例写「同回合**并发**两问（不答题）断言两 id 不同」—— 该用例**无区分力**：旧实现下两个流同时存活、size 分别是 0 和 1，id 本来就不同，测试照样通过。必须走**串行且中途作答**（那才会让 size 归零）才抓得住。已改为三轮串行并做变异复验。
 
+## 动态工作流卡（`workflow` 工具 → 复用 Claude 的 WorkflowCard）
+
+- **背景**：dsh 的 `standard` preset 挂载 `tool-workflow` + `workflow-ptc`，模型可调 `workflow` 工具执行 JS 编排脚本扇出子代理（`standard` 为 dsh 部署默认 preset，本机 CyberSlots 会话 header 实测 `agentPreset:"standard"`）。此前 CyberSlots 对它的四条持久事件**零归一化** → 落 `unknown` + compatAudit，运行树无数据源。
+- **数据源（对运行中 dsh-web 端到端抓帧实证）**：四条 **log-only** 持久会话事件走 `session/follow`（`$events` 转发白名单与 `SessionProjectionMap` **均无** workflow，亦无专用 Remote）——`tool-workflow/run-start{runId,name}`、`agent-start{runId,seq,label,phase?,childId}`、`agent-end{runId,seq,outcome}`、`run-end{runId,stopReason}`。仅**顶层**调用落盘（子代理内发起的不落盘）。
+- **归一化（`protocol.ts`）**：`DshNormalizedEvent` 新增 `workflowRunStart`/`workflowAgentStart`/`workflowAgentEnd`/`workflowRunEnd` 四成员 + `normalizeSessionEvent` 四 case。**成员序号归一为 `memberSeq`** —— 载荷里的 `seq` 是成员序号，与外层日志 `seq` 同名不同义，不换名会被 `normalizeWireEvent` 覆写。缺关键字段降级 `unknown`（不静默）。
+- **台账与折叠（`DshAdapter.ts`）**：`workflowViews`(callId→视图) / `pendingWorkflows` / `workflowRunToCallId` / `workflowMemberIds` / `workflowCallIds`。`toolCall` 命中 `workflow` → `openWorkflowCard` 开空卡并登记待认领；四事件 handler 认领 → 按 phase 分组 push 成员 → `emitWorkflow`。
+- **runId↔callId 关联（载荷无 callId）**：靠实测事实「`run-start` **紧邻**发起它的 `tool/call` 之后落盘（seq 740→741）+ `run-start.name` 与 `tool/call.arguments.meta.name` 逐字相等」，两级判据（name 精确匹配 → 最早未认领兜底）。
+- **终态权威与守卫（对抗审核逮出的真缺陷）**：前台 run 的 `run-end` 在 `finally` 里**先于**工具结算落盘，非 `completed` 一律 throw 成 `isError` 结果；不拦则紧随的 `tool/result` 会把 `canceled` 覆写成 `failed`（`messageFold` 是 `status ?? prev.status` 覆盖语义），后台模式的 "started…" 回执（isError=false）更会把刚开始的 run 提前翻 `completed`（并定格错误的 `durationMs`）。故 `workflowCallIds` 守卫**吞掉**已认领 workflow 的结果帧，终态由 `run-end` 权威写入；未认领（脚本校验失败、无 run-start）则放行收卡并摘除滞留 pending（否则同名重跑误认领旧卡）。
+- **收尾修复**：`run-end` 时把仍 `running`/`queued` 的成员按 run 终态**三态**收口（completed→done / cancelled→cancelled / error→failed），覆盖 agent-end 丢帧与 outcome 词表漂移两种场景。
+- **复用边界（本次核心结论）**：渲染层 `WorkflowCard`/`WorkflowRunView` 与 Claude 引擎**完全共用、零改动**（判据 `toolKind==='workflow' || toolName==='workflow'`，dsh 工具名恰为 `workflow`）；适配器折叠原语抽成 `src/main/engine/workflowView.ts`（start / phaseOf / upsert / setAgentState / recount / clone / 状态映射 / 工具名判据 / 终态映射），Claude 与 dsh 共调，消除两处实现漂移。事件解析仍各写（输入模型不同）。
+- **验证**：`DshAdapter.workflow.test.ts`（6 例，真 wire 帧直灌，非打桩）+ `workflowView.test.ts`（8 例）+ `protocol.wire.test.ts`（+3）；对运行中 dsh-web **端到端抓帧**实证四事件逐帧到达；`typecheck:node` 0 错、`check-reuse` 绿、`src/main/engine` 2010 例全绿。变异自检：删 `workflowCallIds` 守卫 → 2 例转红。
+
 ## ⏳ dsh 升级时必查清单（挂账项）
 
 > 以下各项**当前实现已按现有引擎能力定稿**，但受上游字段缺失所限留有降级；**每次 dsh 升级时必须逐条复核**，上游补齐即可摘除并改走真值。
