@@ -5,6 +5,7 @@
 
 import { app, BrowserWindow, dialog, ipcMain, nativeImage, shell } from 'electron';
 import { join } from 'node:path';
+import { DialogDirKey, rememberDirFrom, withRememberedDir } from './dialogDir';
 import { openPreviewExternal, publishPreview, releasePreview, savePreviewAs } from './preview/PreviewProtocol';
 
 import type { AnswerPermissionRequest, FsCreateKind, FsSearchRequest, HtmlPreviewPublishRequest, OpenTarget, SessionCreateRequest, SessionPromptRequest, SessionRaceResultPatchRequest, SessionSearchRequest, SessionWorkspaceUpdateRequest, SkillConflictAction, SlashListRequest, TrustCheckRequest, TrustConfirmRequest, WorktreeInspectRequest, WorktreeMergeFinalizeRequest, WorktreeMigrateRequest, WorkspaceCreateRequest } from '@shared/ipc';
@@ -604,11 +605,13 @@ export function registerIpc(
   handle(IPC.agyAccountsImportFile, async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
     const opts = {
+      ...withRememberedDir(DialogDirKey.ImportAccountFile),
       properties: ['openFile'] as Array<'openFile'>,
       filters: [{ name: 'JSON', extensions: ['json'] }],
     };
     const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
     if (result.canceled || !result.filePaths[0]) return null;
+    rememberDirFrom(DialogDirKey.ImportAccountFile, result);
     return importAgyAccountsFromFile(result.filePaths[0]);
   });
   handle(IPC.agyAccountRemove, (_e, id: string) => removeAgyAccount(id));
@@ -645,9 +648,11 @@ export function registerIpc(
 
   handle(IPC.dialogPickFolder, async (e) => {
     const win = BrowserWindow.fromWebContents(e.sender);
-    const result = win
-      ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
-      : await dialog.showOpenDialog({ properties: ['openDirectory'] });
+    // Electron 43 起不传 defaultPath 会强制从「下载」目录起，且 OS 不再记忆上次目录
+    // （见 dialogDir 模块注释）；这里回填本进程记住的上次选择，恢复旧行为。
+    const opts = { ...withRememberedDir(DialogDirKey.PickFolder), properties: ['openDirectory' as const] };
+    const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
+    rememberDirFrom(DialogDirKey.PickFolder, result);
     return result.canceled ? null : (result.filePaths[0] ?? null);
   });
   handle(IPC.fsBrowse, (_e, p?: string) => (p ? listDirs(p) : listRoots()));
@@ -739,10 +744,11 @@ export function registerIpc(
     let dir = path;
     if (!dir) {
       const win = BrowserWindow.fromWebContents(e.sender);
-      const result = win
-        ? await dialog.showOpenDialog(win, { properties: ['openDirectory'] })
-        : await dialog.showOpenDialog({ properties: ['openDirectory'] });
+      // 同 dialogPickFolder：回填上次选过的目录，绕开 Electron 43 的「下载目录」默认。
+      const opts = { ...withRememberedDir(DialogDirKey.PickFolder), properties: ['openDirectory' as const] };
+      const result = win ? await dialog.showOpenDialog(win, opts) : await dialog.showOpenDialog(opts);
       if (result.canceled || !result.filePaths[0]) return { ok: false, error: 'canceled' };
+      rememberDirFrom(DialogDirKey.PickFolder, result);
       dir = result.filePaths[0];
     }
     return skillService.install(dir);

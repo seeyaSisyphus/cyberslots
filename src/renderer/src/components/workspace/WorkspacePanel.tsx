@@ -145,7 +145,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
   const pendingPreview = useChatStore((s) => s.pendingFilePreview[sessionId]);
   useEffect(() => {
     if (!pendingPreview) return;
-    setWorkspaceView(sessionId, { file: { path: pendingPreview.path, ...(pendingPreview.line ? { line: pendingPreview.line } : {}) } });
+    setWorkspaceView(sessionId, { file: { path: pendingPreview.path, ...(pendingPreview.line ? { line: pendingPreview.line, lineNonce: pendingPreview.nonce } : {}) } });
     useChatStore.setState((s) => ({ pendingFilePreview: { ...s.pendingFilePreview, [sessionId]: undefined } }));
   }, [pendingPreview, sessionId, setWorkspaceView]);
 
@@ -235,7 +235,7 @@ export default function WorkspacePanel({ sessionId, roots, activeRoot, tab, tree
           className={`${tab === 'files' ? 'flex' : 'hidden'} min-h-0 min-w-0 shrink-0 sheet-in flex-col border-r border-line bg-bg-panel`}
           style={tab === 'files' ? { width: effectivePreviewWidth } : undefined}
         >
-          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
+          <FilePreview path={openFile.path} root={ownerRoot(openFile.path, roots)} showRootName={roots.length > 1} sessionId={sessionId} reloadKey={`${previewReloadKey}|${changesNonce}|${fsProbeNonce}`} initialLine={openFile.line} initialLineNonce={openFile.lineNonce} hidden={hidden || tab !== 'files'} onClose={() => setWorkspaceView(sessionId, { file: null })} />
         </aside>
       )}
       {openDiff && (

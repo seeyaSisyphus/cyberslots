@@ -229,6 +229,7 @@ export const IPC = {
   fsBrowse: 'fs:browse',
   fsTree: 'fs:tree',
   fsRead: 'fs:read',
+  fsSearch: 'fs:search',
   fsWrite: 'fs:write',
   fsGitStatus: 'fs:git-status',
   gitBaseContent: 'fs:git-base-content',
@@ -917,6 +918,41 @@ export interface GitBaseContent {
   status: string;
 }
 
+/** 工作区文本搜索请求（fs:search）：默认大小写不敏感字面子串；封顶参数可选。 */
+export interface FsSearchRequest {
+  query: string;
+  caseSensitive?: boolean;
+  regex?: boolean;
+  /** 命中文件数上限（默认 50），达限置结果 truncated。 */
+  maxFiles?: number;
+  /** 每文件命中行上限（默认 20），达限该文件 truncated。 */
+  maxHitsPerFile?: number;
+  /** 单文件大小上限（默认 1MB），超限跳过。 */
+  maxFileSize?: number;
+}
+
+/** 单行命中：line 为 1-based 行号，text 为命中行截窗文本（超长前后 …）。 */
+export interface FsSearchHit {
+  line: number;
+  text: string;
+}
+
+/** 单文件命中组：path 绝对路径；relPath 恒用 / 分隔；truncated = 每文件命中数达限。 */
+export interface FsSearchFileHits {
+  path: string;
+  relPath: string;
+  hits: FsSearchHit[];
+  truncated?: boolean;
+}
+
+/** 工作区文本搜索结果：truncated = 文件数上限或扫描时限触发；scanned = 实际读盘文件数。 */
+export interface FsSearchResult {
+  files: FsSearchFileHits[];
+  hitCount: number;
+  truncated: boolean;
+  scanned: number;
+}
+
 /** fsGitStatus 每根结果：状态码 map + 被忽略路径清单（文件树置灰用）。
  *  ignored 目录在 porcelain 里整条折叠（`node_modules/`），叶子文件逐条
  *  —— 前缀匹配两端语义同构，渲染层单靠字符串前缀即可判定。 */
@@ -1473,6 +1509,8 @@ export interface CyberSlotsApi {
   /** 目录只读浏览（盘符/子目录，内置目录选择器用） */
   fsBrowse(path?: string): Promise<RemoteFsListing>;
   fsTree(root: string, sub?: string): Promise<FsNode[]>;
+  /** 工作区文本搜索：主进程递归扫描（跳过 IGNORED / symlink / 二进制 / 超大文件）。 */
+  fsSearch(root: string, req?: FsSearchRequest): Promise<FsSearchResult>;
   /** full = true 时忽略 2MB 预览上限读全量（进入编辑态用，防截断草稿覆盖大文件）。
    *  默认（预览）读由主进程统一定口径：≤2MB 整篇读，>2MB 只回前 2MB 并置 truncated。 */
   fsRead(path: string, full?: boolean): Promise<FileContent>;
