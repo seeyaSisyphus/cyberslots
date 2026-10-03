@@ -38,6 +38,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   textRef.current = text;
   const attachmentsRef = useRef(attachments);
   attachmentsRef.current = attachments;
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
     return () => {
       // 会话已删除时不再回写，避免卸载清理把刚清掉的草稿/附件复活（同主 Composer）。
@@ -52,27 +53,62 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   // 恢复的图片草稿缺预览时（object URL 已失效）读盘转 data URL 回填，
   // 否则 ImageThumb 退化为空白图标占位（同主 Composer restorePaths）。
   const restoredPreviews = useRef(false);
+
+  /** 图片路径读盘回填预览：读盘失败登记 previewFailed（缩略图显「不可用」而非永久占位）。 */
+  const loadImagePreview = (path: string): void => {
+    window.cyberslots
+      .attachmentDataUrl(path)
+      .then((dataUrl) => {
+        setAttachments((prev) =>
+          prev.map((x) => {
+            if (x.path !== path || x.preview) return x;
+            return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
+          }),
+        );
+      })
+      .catch(() => {
+        setAttachments((prev) => prev.map((x) => (x.path === path && !x.preview ? { ...x, previewFailed: true } : x)));
+      });
+  };
+
   useEffect(() => {
     if (restoredPreviews.current) return;
     restoredPreviews.current = true;
     for (const a of attachmentsRef.current) {
       if (a.preview) continue;
-      // 读盘失败登记 previewFailed（灯箱显「不可用」而非永久占位）。
-      window.cyberslots
-        .attachmentDataUrl(a.path)
-        .then((dataUrl) => {
-          setAttachments((prev) =>
-            prev.map((x) => {
-              if (x.path !== a.path || x.preview) return x;
-              return dataUrl ? { ...x, preview: dataUrl, previewFailed: false } : { ...x, previewFailed: true };
-            }),
-          );
-        })
-        .catch(() => {
-          setAttachments((prev) => prev.map((x) => (x.path === a.path && !x.preview ? { ...x, previewFailed: true } : x)));
-        });
+      loadImagePreview(a.path);
     }
   }, []);
+
+  /** 回填图片附件（回退/投递中止共用）：按路径去重进附件行，逐张异步回填预览。 */
+  const restoreImageAttachments = (paths: string[]): void => {
+    const imgs = paths.filter((p) => IMAGE_RE.test(p));
+    if (!imgs.length) return;
+    setAttachments((prev) => {
+      const known = new Set(prev.map((a) => a.path));
+      const fresh = imgs
+        .filter((p) => !known.has(p))
+        .map((p) => ({ path: p, name: p.split(/[\\/]/).pop() ?? p, isImage: true }));
+      return fresh.length ? [...prev, ...fresh] : prev;
+    });
+    for (const p of imgs) loadImagePreview(p);
+  };
+
+  // 回退提问 / 投递期中止的回填通道（chatStore → composerDrafts，nonce 驱动、
+  // 消费即清）：主 Composer 按自己的 sessionId 消费主会话那一份；本面板必须消费
+  // 分支自己的这一份 —— 否则分支里回退后文本进了无人消费的格子，永远回不到
+  // 分支输入框（2026-10-02 用户报障）。分支消息只可能有图片附件（输入框不接受
+  // 文件胶囊/选区），文本直接回填 textarea。
+  const undoDraft = useChatStore((s) => s.composerDrafts[sessionId]);
+  useEffect(() => {
+    if (!undoDraft) return;
+    useChatStore.setState((s) => ({ composerDrafts: { ...s.composerDrafts, [sessionId]: undefined } }));
+    // 归档态只消费不回填（同主 Composer：只读会话不改输入框）。
+    if (useChatStore.getState().sessions.find((m) => m.id === sessionId)?.archived) return;
+    setText(undoDraft.text);
+    restoreImageAttachments(undoDraft.attachments ?? []);
+    textareaRef.current?.focus();
+  }, [undoDraft, sessionId]);
   const messages = ui?.messages ?? [];
   // 分支起始继承的历史仅作上下文（引擎侧仍完整可见），面板不重复渲染主对话——
   // 只显示分支内新产生的问答；forkSeedCount 为 fork 时的历史条数。
@@ -84,6 +120,8 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
   // 主进程投递在途（cron/赛马等来源）同样算忙：此时直发会撞上在途投递。
   const dispatching = useChatStore((s) => !!s.dispatching[sessionId]);
   const busy = meta?.status === 'running' || meta?.status === 'awaiting' || sending || dispatching;
+  // 注：本面板 busy 时**恒显中止钮**（不随草稿切换为排队），无主 Composer
+  // 「有草稿就摸不到中止」的死角，故不接右键翻面彩蛋。
 
   // 贴底跟随下沉到共享件（桌面唯一真源，含「输入层立即打断 + 位置归属校验 +
   // 粘性打断复挂门禁」三道闸）：本面板此前那份私有实现正是「流式输出时上滑又被
@@ -200,6 +238,7 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
             </div>
           )}
           <textarea
+            ref={textareaRef}
             value={text}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={onKeyDown}
@@ -243,15 +282,14 @@ export default function SideChatPanel({ sessionId, width }: { sessionId: string;
                 </button>
               </Tip>
             ) : (
-              <Tip content={t('send')}>
-                <button
-                  onClick={send}
-                  disabled={!text.trim() && attachments.length === 0}
-                  className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
-                >
-                  <ArrowUp size={15} />
-                </button>
-              </Tip>
+              <button
+                onClick={send}
+                disabled={!text.trim() && attachments.length === 0}
+                aria-label={t('send')}
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-accent text-white transition hover:opacity-90 disabled:opacity-30"
+              >
+                <ArrowUp size={15} />
+              </button>
             )}
           </div>
         </div>
