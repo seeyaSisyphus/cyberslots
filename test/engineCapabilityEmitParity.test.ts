@@ -90,7 +90,12 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
   it('★ 逐格：native 必须有发射证据；unsupported / emulated 必须没有', () => {
     const problems: string[] = [];
     for (const engine of ENGINES) {
-      const src = readSrc(engine);
+      // **必须剥注释再匹配**（对抗评审实证的假绿通道）：本文件顶部的事件型证据全是
+      // 「源码里出现 `type: 'xxx'`」这类正则，而注释里抄一遍同样命中 —— 实测把
+      // `this.emit({type:'steer.confirmed'…})` 整行注释掉、或把 command_lifecycle
+      // 的分发整段删掉（注释仍在），本门禁都照绿。与 `FREE_TEXT_EVIDENCE` 同款
+      // 处理（那里早已剥注释，事件型这一路当时漏了）。
+      const src = stripComments(readSrc(engine));
       for (const face of eventFaces) {
         const re = EMIT_EVIDENCE[face]!;
         const emitted = re.test(src);
@@ -107,6 +112,13 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
       }
     }
     expect(problems, problems.join('\n')).toEqual([]);
+  });
+
+  it('★ 剥注释有效（防「注释里抄一遍」冒充发射证据）', () => {
+    // 回归锚点：这两条正是对抗评审用来骗过本门禁的形态。
+    expect(EMIT_EVIDENCE.steerAck!.test(stripComments("// this.emit({ type: 'steer.confirmed' })"))).toBe(false);
+    expect(EMIT_EVIDENCE.steerAck!.test(stripComments("/* type: 'steer.confirmed' */"))).toBe(false);
+    expect(EMIT_EVIDENCE.steerAck!.test(stripComments("this.emit({ type: 'steer.confirmed' });"))).toBe(true);
   });
 
   it('★ 关键格复核（易错处，逐格钉死）', () => {
@@ -143,13 +155,18 @@ describe('事件型面 · 声明 ↔ 源码发射点对账', () => {
     // `stats.totalTokens` 的实参必须是 `detail.totalTokens`，不得编造/估算）。
     expect(readSrc('dsh')).toMatch(/progress:/);
     expect(readSrc('dsh')).toMatch(/stats:\s*\{/);
-    // steerAck：codex / dsh / **opencode** 声明 native（真发 steer.confirmed）。
+    // steerAck：codex / dsh / **opencode** / **claude** 声明 native（真发 steer.confirmed）。
     // opencode 2026-09-30 接入 v2 原生 steer：`session.inbox.delivered`（带 inboxID）
     // 即确认锚点 —— 该事件在 `KNOWN_IGNORED_SSE` 里已被移出并改为真处理。
+    // claude 2026-10-03 接入原生 steer：`command_lifecycle{state:'started'}`（命中本端
+    // 投出的 uuid）即确认锚点 —— 证据正则在下方逐条钉死（发射点 + 帧名都要在场）。
     expect(ENGINE_CAPABILITIES.codex.steerAck.state).toBe('native');
     expect(ENGINE_CAPABILITIES.dsh.steerAck.state).toBe('native');
     expect(ENGINE_CAPABILITIES.opencode.steerAck.state).toBe('native');
-    for (const e of ['kimi', 'omp', 'claude', 'antigravity'] as const) {
+    expect(ENGINE_CAPABILITIES.claude.steerAck.state).toBe('native');
+    expect(readSrc('claude')).toMatch(/type: 'steer\.confirmed'/);
+    expect(readSrc('claude')).toMatch(/command_lifecycle/);
+    for (const e of ['kimi', 'omp', 'antigravity'] as const) {
       expect(ENGINE_CAPABILITIES[e].steerAck.state, `${e}.steerAck`).toBe('emulated');
     }
   });

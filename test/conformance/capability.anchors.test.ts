@@ -1292,10 +1292,26 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     void adapter.dispose();
   });
 
-  it('claude 负锚点：不实现 steer（走 FIFO 排队降级）', () => {
-    const { adapter } = claude();
-    expect(adapter.steer).toBeUndefined();
-    void adapter.dispose();
+  it('claude.steer：带 uuid 的 user 消息写进 stream-json stdin 注入在途回合（返回 true）', async () => {
+    const { adapter, as, stdin } = claude();
+    // 前置：无在途回合 → false（调用方走 FIFO 排队降级）。
+    await expect(adapter.steer('补一句', undefined, 'q-0')).resolves.toBe(false);
+    // 前置：无 msg_lifecycle_v1 能力位（旧 CLI）→ false，不投出去白等 60s 超时。
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: [] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(false);
+    // 正例：引擎自报 msg_lifecycle_v1 + 在途回合 → 投递成功且上行带 uuid。
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    await expect(adapter.steer('补一句', undefined, 'q-2')).resolves.toBe(true);
+    const frame = stdin.writes
+      .map((w) => JSON.parse(w) as { type?: string; uuid?: string; message?: { content?: Array<{ text?: string }> } })
+      .filter((f) => f.type === 'user' && f.message?.content?.[0]?.text === '补一句');
+    expect(frame).toHaveLength(1);
+    // uuid 是确认锚点的**必要条件**（上游：无 uuid 的命令不发命运帧）——缺了它整条
+    // 确认链路静默失效（steer 永远等 60s 超时兜底），故必须钉死。
+    expect(typeof frame[0]!.uuid).toBe('string');
+    expect((frame[0]!.uuid ?? '').length).toBeGreaterThan(0);
+    await adapter.dispose();
   });
 
   it('claude 负锚点：不实现 adapter.fork（走转录复制通道）', () => {
@@ -1304,9 +1320,51 @@ describe('锚点 · emulated 负锚点（证明不产原生面）', () => {
     void adapter.dispose();
   });
 
-  it('claude 负锚点：不产 steer.confirmed（引擎无该事件）', () => {
-    const { adapter } = claude();
-    expect(adapter.steerConfirmable).toBeUndefined();
-    void adapter.dispose();
+  it('claude.steerAck：command_lifecycle{state:started} 命中本端 uuid → steer.confirmed', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    // 取回本端投出的 uuid（适配器自造，测试无法预知）。
+    const uuid = (adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids;
+    expect(uuid.size).toBe(1);
+    const issued = [...uuid.keys()][0]!;
+    // queued 不确认（只是入队）。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'queued' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    // started = 被回合消费 → 确认（messageId 必须是渲染层那条队列项 id）。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'started' }));
+    const confirms = of(events, 'steer.confirmed');
+    expect(confirms).toHaveLength(1);
+    expect(confirms[0]!.messageId).toBe('q-1');
+    // 幂等：重复帧不再发第二次确认。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'completed' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(1);
+    await adapter.dispose();
+  });
+
+  it('claude 负锚点：非本端投递的 command_lifecycle 不得冒充 steer.confirmed', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    // 引擎自排命令（cron / 自动续跑 / task 通知）走同一通道：uuid 不在本端台账，
+    // 认了就会张冠李戴（把别人的命令当成自己这条 steer 的确认）。
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: 'someone-else', state: 'started' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    await adapter.dispose();
+  });
+
+  it('claude 负锚点：steer 被 cancelled → 不确认（模型没看到，绝不冒充已送达）', async () => {
+    const { adapter, as, events } = claude();
+    as.handleLine(JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', capabilities: ['msg_lifecycle_v1'] }));
+    (adapter as unknown as { promptActive: boolean }).promptActive = true;
+    await expect(adapter.steer('补一句', undefined, 'q-1')).resolves.toBe(true);
+    const issued = [...(adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids.keys()][0]!;
+    as.handleLine(JSON.stringify({ type: 'command_lifecycle', command_uuid: issued, state: 'cancelled' }));
+    expect(of(events, 'steer.confirmed')).toHaveLength(0);
+    // 台账已清（否则会永久堆积）。
+    expect((adapter as unknown as { pendingSteerUuids: Map<string, string> }).pendingSteerUuids.size).toBe(0);
+    await adapter.dispose();
   });
 });

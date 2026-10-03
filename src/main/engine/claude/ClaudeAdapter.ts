@@ -114,6 +114,10 @@ const AGENT_SETTLE_FALLBACK_MS = 15_000;
  * （对齐 KimiKapAdapter 的 BG_PENDING_TIMEOUT_MS）。 */
 const BG_PENDING_TIMEOUT_MS = 30_000;
 
+/** 待确认 steer 台账的上界（防引擎既不消费也不发终态时无界增长；
+ *  超限丢最旧，被丢者由 SessionManager 的 60s 兜底回显收口 —— 消息不丢）。 */
+const MAX_PENDING_STEER_UUIDS = 64;
+
 /** resume 后补拉上下文用量（get_context_usage 控制请求）的响应超时：
  *  到点无回执静默放弃（用量环靠 SessionManager 种子兜底），绝不阻塞 resume。 */
 const RESUME_USAGE_TIMEOUT_MS = 8_000;
@@ -474,6 +478,28 @@ export class ClaudeAdapter implements EngineAdapter {
   private started = false;
   /** interrupt 落在 turn 未开跑的空窗：记账，回合一开立即补发。 */
   private cancelRequested = false;
+  /** 引擎自报的协议能力位（`system/init.capabilities` 字符串数组）。
+   *  **feature-detect 而非版本嗅探**（上游源码注释原文：`Protocol capabilities this CLI
+   *  supports, so SDK consumers can feature-detect instead of version-sniffing`）。
+   *  本适配器只消费与本端行为相关的一条：`msg_lifecycle_v1`（排队命令命运帧）。
+   *  每帧 init 覆盖（「newest frame wins」），旧 CLI 不带该字段 = 空集 = 走旧路径。 */
+  private engineCapabilities = new Set<string>();
+  /** 待确认的原生 steer（uuid → { 渲染层队列项 id, 是否已发过确认 }）。
+   *
+   *  claude 的 steer 是「把第二条 user 消息写进 stdin」：CLI 立刻回一条
+   *  `command_lifecycle{state:'queued'}`，真正**被当前回合消费**时才发 `started`
+   *  （探针实测：工具执行中写入 → queued → started（工具结束的边界）→ completed
+   *  （本回合 result 之前）⇒ 单 result、确为同回合插话）。
+   *
+   *  故 `started` 就是「模型真的会看到这条输入」的确认锚点（对齐 codex 的
+   *  `steer.confirmed` 语义）：命中即发 `steer.confirmed`。
+   *
+   *  **`confirmed` 位与台账寿命**（对抗评审 D1）：`started` 不是终态 —— 上游明载
+   *  `cancelled` 覆盖「consumed into a turn that was aborted (interrupt) or died on a
+   *  hard failure」⇒ `started → cancelled` 是合法序列。若在 `started` 就删台账，后续
+   *  那条 `cancelled` 会撞上「非本端 uuid」早退被无声丢弃，已发出的「已送达」宣称
+   *  就成了**不可撤回**的谎言。故条目保留 `confirmed` 位直到终态帧才清。 */
+  private readonly pendingSteerUuids = new Map<string, { messageId: string; confirmed: boolean }>();
   /** 是否已发出模型/模式列表（避免重复）。 */
   private announcedMeta = false;
   /** 新会话由我方生成确定性 session-id（传 --session-id）；续接/分叉不置。 */
@@ -712,6 +738,12 @@ export class ClaudeAdapter implements EngineAdapter {
     // （重）spawn = 新事件代际：旧进程的后台任务全部陪葬（exit 时已收卡），
     // 账本归零并广播 reset 自愈渲染层（对齐 kimi 两通道的启动归零语义）。
     this.resetBackgroundLedger();
+    // （重）spawn = 新事件代际：上一代的排队命令全部随进程消失，待确认 steer
+    // 永不兑现（新代的 command_lifecycle 不会带旧 uuid）—— 清账，防 uuid 台账
+    // 跨代堆积；`SessionManager` 的 60s 兜底负责如实回显 + 记 steer-unconfirmed。
+    this.pendingSteerUuids.clear();
+    // 能力位同代际作废：新进程的 init 会重新自报（旧代的值不可外推到新 CLI）。
+    this.engineCapabilities.clear();
     // 同理复位「用户停止杀树」标记：上一代 exit 已消费（或 dispose 竞态被守卫
     // 吞掉）—— 绝不带进新进程的退出判定，防真实意外退出被静默改判。
     this.stopKilling = false;
@@ -822,6 +854,9 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     this.questionFlows.clear();
     this.questionSteps.clear();
+    // 待确认 steer 清账（会话销毁）：不发确认 —— 引擎已随会话消失，那条 steer
+    // 永远不会被消费。`SessionManager` 的 60s 兜底会照常回显并记 steer-unconfirmed。
+    this.pendingSteerUuids.clear();
     if (this.turnDone) {
       this.turnDone();
       this.turnDone = undefined;
@@ -1062,8 +1097,35 @@ export class ClaudeAdapter implements EngineAdapter {
     if (fallback && fallback !== requested && this.child && !this.disposed) void this.applyEffort(fallback);
   }
 
+  /** 发 interrupt，并**连带撤销本端排队中的 steer**（对抗评审 D3）。
+   *
+   *  为什么必须带 `cancel_queued:true`：已写进 stdin 的 steer 会留在 CLI 的命令队列里，
+   *  用户点停止后它仍会在下一个边界被消费 —— 纯文本回合形态下引擎会**自起一个新回合**
+   *  去答它（探针实测帧序 `result → started → init`），用户看到的就是「点了停止它又跑起来
+   *  了」。`userStopLatch` 只拦渲染层的队列派发，拦不住已注入引擎的这条。
+   *
+   *  回执形状已实测（scripts/probe-claude-steer.mjs Q4）：
+   *  `{"subtype":"success","response":{"still_queued":[],"cancelled":["<uuid>"]}}`。
+   *  被撤的命令会收到 `command_lifecycle{state:'cancelled'}`。
+   *
+   *  仅在**确有**排队 steer 时带该字段：无 steer 时保持裸 interrupt 的原语义
+   *  （`cancel_queued` 会把队列里引擎自排的命令一并扫掉，不该在无必要时扩大影响面）。
+   *
+   *  ⚠ 这里**刻意不清台账**：引擎随后会为被扫掉的命令回 `command_lifecycle{cancelled}`，
+   *  而 `handleCommandLifecycle` 正是靠台账里那条（`confirmed` 位）判断要不要发
+   *  「先前已确认、现被撤销」的公告。先清台账会让撤销通知失去依据（用户明明被
+   *  告知过「已送达」，停止后却查不到这条被撤回）。台账由终态帧 / dispose /
+   *  换代 spawn / MAX_PENDING_STEER_UUIDS 上界四重收口，不会泄漏。 */
   private sendInterrupt(): void {
-    this.send({ type: 'control_request', request_id: `int-${randomUUID().slice(0, 8)}`, request: { subtype: 'interrupt' } });
+    const cancelQueued = this.pendingSteerUuids.size > 0;
+    this.send({
+      type: 'control_request',
+      request_id: `int-${randomUUID().slice(0, 8)}`,
+      request: cancelQueued ? { subtype: 'interrupt', cancel_queued: true } : { subtype: 'interrupt' },
+    });
+    if (cancelQueued) {
+      log.info('engine.claude', 'interrupt cancels queued steers', { count: this.pendingSteerUuids.size });
+    }
   }
 
   /** 挂起态用户停止的杀树宽限（见 cancel()）：宽限到点仍在挂起就杀进程树
@@ -1832,6 +1894,14 @@ export class ClaudeAdapter implements EngineAdapter {
       case 'system':
         this.handleSystem(ev);
         return;
+      // 排队命令命运帧（`msg_lifecycle_v1`）：本端用它判定 steer 是否真被当前回合消费。
+      // 上游把它列为**顶层 type**（探针实测 2.1.287：`{"type":"command_lifecycle",
+      // "command_uuid":…,"state":"queued|started|completed|cancelled|discarded|refused"}`）。
+      // 兼容 `system/command_lifecycle` 信封：上游同一语义在别处曾用 system 子类型承载，
+      // 两种都收，避免信封形态差异把确认锚点整条吞掉（吞掉的后果是 steer 永远等 60s 超时）。
+      case 'command_lifecycle':
+        this.handleCommandLifecycle(ev);
+        return;
       case 'workflow_agent':
         this.handleWorkflowAgent(ev);
         return;
@@ -1858,9 +1928,196 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
+  /** 排队命令命运帧（`msg_lifecycle_v1`）→ steer 确认。
+   *
+   *  只认本端**投过**的 uuid（`pendingSteerUuids`）：同一通道也会承载引擎自排的命令
+   *  （cron 触发、自动续跑、task 通知），把它们当成本端 steer 的确认会张冠李戴。
+   *
+   *  状态语义（上游 schema 原文 + 本机探针实测）：
+   *   · `queued`    —— 进入命令队列（仅记账，不确认）。
+   *   · `started`   —— **被回合消费**（`when it drains into a turn`）＝ 确认锚点。
+   *     工具执行中投的 steer 在**下一工具边界** started（实测：工具 sleep 25 结束处，
+   *     紧随其 tool_result），此刻模型下一条请求就会带上它 ⇒ 发 `steer.confirmed`。
+   *   · `completed` —— 消费它的**那个回合**收尾了。**不是确认锚点**，且上游明载
+   *     「Known gap: folds consumed by turns ending via max_turns / hook_stopped /
+   *     tool_deferred / background_requested report 'completed' even though their
+   *     content may only be answered on continuation/resume」—— 即 `completed`
+   *     并不保证内容已被模型看到。故**未见过 started 的 completed 绝不发确认**
+   *     （那会是假确认），只清账并让 `SessionManager` 的 60s 兜底走如实的
+   *     `steer-unconfirmed` 回显。
+   *   · `cancelled` —— 被撤。上游明载它覆盖「consumed into a turn that was aborted
+   *     (interrupt) or died on a hard failure」⇒ **`started → cancelled` 是合法序列**
+   *     （对抗评审 D1）：已确认过的 steer 若随后被撤，说明那条输入其实没进模型，
+   *     必须**撤销**先前「已送达」的宣称，而不是静默吞掉。
+   *   · `discarded` / `refused` —— 会话结束丢弃 / 被接收侧策略拒收（未进队列）。同 cancelled。
+   *
+   *  ⚠ **started 之后不得立即删台账**（D1）：`started` 非终态，删了后续 `cancelled`
+   *  会撞上「非本端 uuid」早退而无声丢弃，确认变成**不可撤回**的谎言。故台账条目
+   *  保留 `confirmed` 位直到**终态**（completed/cancelled/discarded/refused）才清。 */
+  private handleCommandLifecycle(ev: Record<string, unknown>): void {
+    // 会话号捕获（顶层信封不走 handleSystem，见 handleLine 的 case 注释）：
+    // 与其它帧同口径，缺了它会让「首个帧恰是命运帧」时漏掉会话号回填。
+    this.captureSession(ev.session_id);
+    const uuid = str(ev.command_uuid);
+    const state = String(ev.state ?? '');
+    if (!uuid || !state) return;
+    const entry = this.pendingSteerUuids.get(uuid);
+    // 非本端投递的命令（引擎自排）：只记日志，绝不冒充确认。
+    if (!entry) return;
+    const { messageId } = entry;
+    switch (state) {
+      case 'started': {
+        // 确认锚点：此刻起模型的下一次请求必然带上这条输入。
+        // **台账保留**（只翻 confirmed 位）—— 等终态帧来清（见方法头 D1 注释）。
+        entry.confirmed = true;
+        // turnId 归属（对抗评审 D3）：本端仍在跑回合（promptActive）⇒ 确认属于当前
+        // 回合，按当前号归属；否则 = 纯文本竞态（result 已收尾、引擎正要另起回合答它），
+        // 此刻 this.turnId 还是**上一个**回合 —— 发 0 哨兵让渲染层的 fold 回填按
+        // 实际承载它的那个回合归属（messageFold 只回填 -1/0，写死旧号不会被纠正）。
+        const turnId = this.promptActive ? this.turnId : 0;
+        this.emit({ type: 'steer.confirmed', turnId, messageId });
+        log.info('engine.claude', 'steer consumed by the running turn', { messageId, uuid, turnId });
+        return;
+      }
+      case 'cancelled':
+      case 'discarded':
+      case 'refused':
+        this.pendingSteerUuids.delete(uuid);
+        compatAudit.record('claude', 'rejected-method', 'steer:command_lifecycle', `state=${state}`);
+        if (entry.confirmed) {
+          // **撤销已发出的确认**（D1）：先前已告诉用户「已送达」（渲染层据此把队列项
+          // 移出并画了气泡），此刻引擎明说这条被撤/随中止回合死掉 = 模型没看到。
+          // 无法收回已画的气泡（消息仍在对话流里），故如实公告 + 留审计，绝不静默。
+          log.warn('engine.claude', 'steer confirmed earlier was revoked by engine', { messageId, uuid, state });
+          this.emit({
+            type: 'system.notice',
+            turnId: -1,
+            text: L(
+              '已注入的引导随后被引擎撤销（回合被中止或命令被取消），模型可能没有看到这条输入',
+              'A steer that was already injected was later revoked by the engine (turn aborted or command cancelled) — the model may not have seen it',
+            ),
+          });
+        } else {
+          log.warn('engine.claude', 'steer never reached the model', { messageId, uuid, state });
+          // **未确认即被撤**：引擎在 t≈0 就明说这条不会进模型，但本端对
+          // `SessionManager` 只有「确认 / 60s 超时兜底」两条路 —— 那条兜底会照常
+          // 回显 user.echo，渲染层据此把队列项移出（chatStore 的 user.echo 分支），
+          // 于是这段文字**既没送达、也不在队列里**（对抗评审 D2 点名的静默丢失）。
+          // 本适配器无法把已返回的 true 翻案，也没有跨引擎的「引导被拒」事件可发
+          // （EngineEvent 无该成员），故**至少在对话流里如实告知**：这条引导没送达。
+          this.emit({
+            type: 'system.notice',
+            turnId: -1,
+            text: L(
+              '这条引导未送达引擎（命令被取消或被拒），模型没有看到它，请重新发送',
+              'This steer was not delivered (the command was cancelled or refused) — the model never saw it; please send it again',
+            ),
+          });
+        }
+        return;
+      case 'completed':
+        // 终态清账。**仅在已见过 started 时才算确认**（D2）：未见过 started 的
+        // completed 按上游「Known gap」可能根本没被模型看到 —— 不冒充已送达，
+        // 交给 SessionManager 的 60s 兜底如实回显 + 记 steer-unconfirmed。
+        this.pendingSteerUuids.delete(uuid);
+        if (entry.confirmed) {
+          log.info('engine.claude', 'steer turn completed', { messageId, uuid });
+        } else {
+          log.warn('engine.claude', 'steer completed without a started frame — not confirming (content may be unanswered)', {
+            messageId,
+            uuid,
+          });
+        }
+        return;
+      default:
+        // queued 及其它未知态：不确认（等待 started / 终态）。
+        return;
+    }
+  }
+
+  /** 原生回合内插话（steer）—— 把第二条 user 消息写进 stream-json stdin。
+   *
+   *  **与 prompt() 的关键差异**：不碰 `promptActive` / `engineStdinBusy`，不建回合、
+   *  不 await 回合收尾。steer 属于**当前**回合：它消费在当前回合的工具边界，
+   *  若按 prompt 的互斥走会直接抛「回合进行中」或被排到回合之后（那就退化成排队了）。
+   *
+   *  协议面（本机 2.1.287 探针 scripts/probe-claude-steer.mjs 实测）：
+   *   · 上行 user 消息带 `uuid` ⇒ CLI 发 `command_lifecycle` 命运帧（不带 uuid 则
+   *     一条都不发 —— 上游明写 `Commands enqueued without a uuid emit no lifecycle
+   *     events`），故 uuid 是确认锚点的**必要条件**，必须随消息下发。
+   *   · 工具执行中投递 → 同回合内 `started` → 单条 result（真插话，本路径的正例）。
+   *   · 纯文本回合（无工具）投递 → 首回合 result 先到，随后 `started` + **新 init**
+   *     = 引擎**另起一个回合**答它（上游文档明载的例外；探针实测帧序：
+   *     `result` → `command_lifecycle:started` → `system/init`）。本端把这条 init
+   *     按既有的「注入回合」语义吸收（`beginInjectedTurn`：独立时间线段、正文可见），
+   *     故内容不丢、观感正常，只是**不在**用户点引导的那个回合里答。
+   *     **刻意不在这里发 `interrupt{cancel_queued:true}` 去撤它**：写入时刻无法预知
+   *     它会折进在飞回合还是另起回合，而 `cancel_queued` 是「扫掉当前队列里的一切」，
+   *     事后补发会连坐用户刚发的新提问。代价仅是「多一条回复」，远小于误杀。
+   *     （用户主动**停止**时的连带撤销另走 `sendInterrupt` 的 cancel_queued，那里
+   *     用户意图明确且无新提问风险 —— 见 D3。）
+   *
+   *  返回 true = 已写进 CLI 命令队列（**不代表模型已看到** —— 后者由
+   *  `steer.confirmed` 事件承载，`steerConfirmable = true`）。 */
+  async steer(text: string, attachments?: string[], messageId?: string): Promise<boolean> {
+    if (this.disposed) return false;
+    if (!this.child) return false;
+    // 无在途回合：没有可注入的对象。返回 false 让 SessionManager 走排队降级
+    // （渲染层把队列项留在原地，等回合结束后正常派发）——比在这里凭空起一个
+    // 无主回合干净（对齐 codex「无 activeTurnId 即 false」的口径）。
+    if (!this.promptActive && !this.injectedTurnActive) return false;
+    // 旧 CLI 无命运帧能力：投出去也拿不到 `started` 确认，只能靠 60s 超时兜底
+    // 冒充已送达。既然「确认」正是本次对接的价值，无此能力时如实返回 false，
+    // 让调用方走既有 FIFO 排队降级（如实提示「本轮结束后自动发送」）。
+    if (!this.engineCapabilities.has('msg_lifecycle_v1')) return false;
+    const uuid = randomUUID();
+    if (messageId) {
+      this.pendingSteerUuids.set(uuid, { messageId, confirmed: false });
+      // 上界（对齐 opencode 的 MAX_PENDING_STEER_ACKS）：引擎既不消费也不发终态的
+      // 病态/老版本情形下，台账不得无界增长。超限丢**最旧**（Map 保持插入序）——
+      // 只影响「迟迟不确认」的老 steer，被丢的那条仍由 SessionManager 的 60s 兜底
+      // 回显 + steer-unconfirmed 审计收口，消息不丢。
+      while (this.pendingSteerUuids.size > MAX_PENDING_STEER_UUIDS) {
+        const oldest = this.pendingSteerUuids.keys().next().value;
+        if (oldest === undefined) break;
+        this.pendingSteerUuids.delete(oldest);
+      }
+    }
+    // `send()` 的返回值**必须消费**：写入失败（管道已断/进程刚死）时如实返回 false，
+    // 并撤回台账 —— 否则会谎报「已注入」（渲染层把队列项留在「引导中」，实际什么都没发）
+    // 且留下一条永不兑现的待确认项（对抗评审实证：旧实现对抛错的 stdin.write 报 true）。
+    const written = this.send({
+      type: 'user',
+      message: { role: 'user', content: this.buildUserContent(text, attachments) },
+      uuid,
+    });
+    if (!written) {
+      if (messageId) this.pendingSteerUuids.delete(uuid);
+      log.warn('engine.claude', 'steer write failed — engine stdin unavailable', { messageId, uuid });
+      return false;
+    }
+    log.info('engine.claude', 'steer injected into the in-flight turn', {
+      messageId,
+      uuid,
+      turnId: this.turnId,
+      injectedTurn: this.injectedTurnActive,
+    });
+    return true;
+  }
+
+  /** steer 返回 true 后引擎会异步 emit `steer.confirmed`（见 handleCommandLifecycle）。 */
+  readonly steerConfirmable = true;
+
   private handleSystem(ev: Record<string, unknown>): void {
     const subtype = String(ev.subtype ?? '');
+    // `system/command_lifecycle` 信封兼容（见 handleLine 的 case 注释）：同一处理点。
+    // 会话号捕获**先于**分流（与下面的通用路径同口径）：命运帧同样带 session_id，
+    // 在早退前吞掉它会让「本代首个帧恰是命运帧」的极窄时序漏掉会话号回填。
     this.captureSession(ev.session_id);
+    if (subtype === 'command_lifecycle') {
+      this.handleCommandLifecycle(ev);
+      return;
+    }
     // 在途 LLM 请求置位：CLI 发出新请求时的单发帧（探针实测：`requesting` 只在
     // 请求开始出现，无配对结束帧 —— 结束靠 handleLine 的响应进度帧清零）。
     // 语义是「请求周期已开始、响应尚未开始」= TTFT 窗口，这段静默 lastActivityAt
@@ -1868,6 +2125,13 @@ export class ClaudeAdapter implements EngineAdapter {
     // 刻意挂在 compact 分支之外：压缩回合的请求同样在途。
     if (subtype === 'status' && ev.status === 'requesting') this.requestInFlight = true;
     if (subtype === 'init') {
+      // 协议能力位（见 engineCapabilities 字段注释）：每帧覆盖，缺字段 = 空集。
+      // 旧 CLI 不认这两条路径，故一律以「本帧自报」为准，绝不按版本号猜。
+      this.engineCapabilities = new Set(
+        (Array.isArray(ev.capabilities) ? (ev.capabilities as unknown[]) : [])
+          .map((c) => String(c))
+          .filter((c) => c.length > 0),
+      );
       // 后台子代理完成通知会驱动 CLI 自起一个迷你回合汇报（2.1.220 实测：
       // task_notification 后紧跟新 init → 主线程 commentary → result）。init 只在
       // 回合首到达（启动/重连后无 prompt 不会自发 init —— _probe-init-timing.mjs
@@ -4155,12 +4419,22 @@ export class ClaudeAdapter implements EngineAdapter {
     }
   }
 
-  private send(obj: Record<string, unknown>): void {
-    if (!this.child || this.disposed) return;
+  /** 写一帧到 stdin。返回 **false = 这一帧没有被交给引擎**（进程已不在 / 已销毁 /
+   *  写入同步抛错，如管道已断）。
+   *
+   *  为什么要有返回值（对抗评审实证）：旧实现把 `stdin.write` 的异常吞在空 catch 里，
+   *  调用方无从区分「写出去了」与「写失败了」—— `steer()` 因此会在**管道已断**时
+   *  照常返回 true（谎报已注入）并留下一条永不兑现的待确认台账。多数调用方确实
+   *  不关心（回合收尾由 exit 事件兜底），但**需要如实回报成功与否的调用方**
+   *  （steer）必须能看见失败。 */
+  private send(obj: Record<string, unknown>): boolean {
+    if (!this.child || this.disposed) return false;
     try {
       this.child.stdin.write(JSON.stringify(obj) + '\n');
+      return true;
     } catch {
       /* child gone — exit 事件会收尾回合 */
+      return false;
     }
   }
 }

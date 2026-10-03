@@ -876,10 +876,10 @@ export const ENGINE_CAPABILITIES = {
       'claude setGoal 等引擎静默（CLI 无「busy 时替换目标」语义），supportsLiveGoalEdit 缺省',
       'busy 时隐藏 goal 编辑入口；goal 提交退回 FIFO 队列',
     ),
-    steer: E(
-      'SessionManager.steerInner：无 adapter.steer 时返回 false，改走 FIFO 排队投递',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'claude 负锚点：不实现 steer（走 FIFO 排队降级）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    steer: N(
+      'test/conformance/capability.anchors.test.ts',
+      'claude.steer：带 uuid 的 user 消息写进 stream-json stdin 注入在途回合（返回 true）',
+      '本机探针 scripts/probe-claude-steer.mjs（CLI 2.1.287）实测：工具执行中写入 → command_lifecycle{queued} → {started}（工具边界）→ 单条 result ⇒ 同回合插话。协议能力位 msg_lifecycle_v1 为必要条件（无命运帧则无法确认消费，steer() 直接返回 false 走 FIFO 降级）。',
     ),
     fork: E(
       'SessionManager.forkSession：claude 走 forkClaudeTranscript 复制转录 + --fork-session（引擎侧真分支，但非 adapter.fork 通道）',
@@ -937,10 +937,10 @@ export const ENGINE_CAPABILITIES = {
       'claude 无档位值域事件（thinking.update）：档位走 --effort 启动旗标与 prompt 载荷，值域由 CLI 自报解析',
       '档位选择器用 CLI 解析出的值域，不等待事件回声',
     ),
-    steerAck: E(
-      'SessionManager.steerInner：无 adapter.steer 时不发 steer.confirmed，改走排队后由回合边界回显',
-      { file: 'test/conformance/capability.anchors.test.ts', title: 'claude 负锚点：不产 steer.confirmed（引擎无该事件）' },
-      { file: 'src/main/engine/SessionManager.remoteQueue.test.ts', title: '渲染层回执 ok=false（如 steer 未命中队列项）→ reject' },
+    steerAck: N(
+      'test/conformance/capability.anchors.test.ts',
+      'claude.steerAck：command_lifecycle{state:started} 命中本端 uuid → steer.confirmed',
+      '命运帧语义（上游 schema 原文）：started = 该命令被回合消费（drains into a turn），正是「模型真的会看到」的锚点；cancelled/discarded/refused = 未进模型（如实撤销确认并记 compat 审计），completed 仅表示消费它的回合收尾（折进在飞回合时早于 result，故不作确认锚点、仅兜底清账）。',
     ),
     contextLostSignal: U(
       'claude 无上下文丢失专用事件；会话丢失走 resume 失败 + 通用 error 通道',
