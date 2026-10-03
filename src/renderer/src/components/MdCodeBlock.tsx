@@ -11,7 +11,7 @@ import { useT } from '../i18n';
 import { useCopyFeedback } from '../hooks/useCopyFeedback';
 import { useChatStore } from '../store/chatStore';
 import { classifyHtmlFence } from '@shared/htmlPreview';
-import { shouldRenderCodeBlockAsProse } from '@shared/mdFence';
+import { codeCollapseMaxHeight, shouldRenderCodeBlockAsProse } from '@shared/mdFence';
 import MdMermaid from './MdMermaid';
 import { IconButton } from './IconButton';
 import MdHtmlPreview from './MdHtmlPreview';
@@ -169,7 +169,7 @@ export default function MdPre({ children }: { children?: ReactNode }): JSX.Eleme
       </div>
       <pre
         ref={preRef}
-        style={canCollapse && !expanded ? { maxHeight: `${threshold * 1.55 * 12.5 + 10}px`, overflowY: 'hidden' } : undefined}
+        style={canCollapse && !expanded ? { maxHeight: codeCollapseMaxHeight(threshold), overflowY: 'hidden' } : undefined}
       >
         <MdInPreContext.Provider value={true}>{codeBody}</MdInPreContext.Provider>
       </pre>

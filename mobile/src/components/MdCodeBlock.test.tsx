@@ -105,7 +105,10 @@ describe('MdCodeBlock & mdFence 移动端代码块与折叠', () => {
     expect(block?.classList.contains('can-collapse')).toBe(true);
 
     const pre = host.querySelector('pre');
-    expect(pre?.style.maxHeight).toBe('103px');
+    // 折叠高度 = calc(阈值 × 1lh + 13px)（1lh 由浏览器按 pre 真实行盒解析）
+    expect(pre?.style.maxHeight).toBe('calc(5lh + 13px)');
+    // 折叠态 DOM 保留全部行（仅被 maxHeight 裁剪）—— 块内 Ctrl+A / 框选不得丢行（契约 64）
+    expect(pre?.textContent).toContain('line 15');
     expect(host.textContent).toContain('展开剩余 10 行');
 
     // 点击底部展开按钮

@@ -533,6 +533,34 @@ export function shouldRenderCodeBlockAsProse(body: string, lang?: string): boole
   return looksLikeProseBlock(body, key);
 }
 
+/* ─────────── 代码块折叠高度（双端 MdCodeBlock 共用，2026-10-01 实测收口） ─────────── */
+
+/**
+ * 折叠态高度公式：`calc(N × 1lh + C)`。
+ *
+ * 为什么用 `1lh`：折叠态「可见 N 整行 + 第 N+1 行零露头」由 **pre 自身的行盒**
+ * 决定（行盒高度 = pre 的 font-size × 行高，两端不同：桌面 pre 不带 font-size、
+ * 行盒 25.5px；手机 pre font-size 12px、行盒 ≈21.36px）。任何把行高写死的 px
+ * 公式（如旧 `threshold × 1.55 × 12.5 + 10`）都会与实际排版脱节 —— 实测阈值 20
+ * 时只露约 15 行、第 16 行被拦腰切一半，按钮却按 20 行报「剩余 2 行」（2026-10-01
+ * 用户报障）。`1lh` 由浏览器按 pre 真实行盒解析，双端同一公式、随字体度量自适应。
+ *
+ * 为什么加常量 C：`max-height` 的裁剪边 = padding box 下沿 − 横向滚动条占用
+ * （`clientHeight` 口径）。要让「第 N 行完整、第 N+1 行零像素」，高度需补偿
+ * padding-top + border-bottom + 滚动条一半的几何间隙。C 的窗口由真实环境探针
+ * 实测（`scripts/_code-fold-probe.cjs` / `scripts/_code-fold-probe-mobile.cjs`，
+ * Electron 离屏 dpr=1 + 真实构建 CSS + 四类 22 行块 × 双滚动条态）：
+ *   - 桌面 C ∈ [9, 17]，手机 C ∈ [11, 15]（均为「恰 20 行 + 零露头」的实测窗口）；
+ *   - 交集 [11, 15] 取中心 → **13**。
+ * 改 C 前必须重跑双端探针（窗口随字号/内边距/滚动条宽度漂移）。
+ */
+export const CODE_COLLAPSE_EXTRA_PX = 13;
+
+/** 折叠态 maxHeight 的 CSS 值（双端唯一实现，严禁各端内联第二份公式）。 */
+export function codeCollapseMaxHeight(threshold: number): string {
+  return `calc(${threshold} * 1lh + ${CODE_COLLAPSE_EXTRA_PX}px)`;
+}
+
 /* ─────────────── 报告行（裸围栏验证摘要 → 兜底降级的第 5 类信号） ─────────────── */
 
 /** 报告行：形如 `标签：值` 的一行（标签无空白、≤24 字）。

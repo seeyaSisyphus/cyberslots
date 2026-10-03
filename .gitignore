@@ -18,6 +18,9 @@ scripts/_toast-probe.css
 scripts/_toast-probe*.png
 scripts/_timepanel-probe.html
 scripts/_timepanel-probe.bundle.js
+scripts/_code-fold-probe*.bundle.js
+scripts/_code-fold-probe*.css
+scripts/_code-fold-probe*.png
 .dev/
 .env
 .env.*

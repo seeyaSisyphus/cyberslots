@@ -74,8 +74,10 @@ describe('桌面端 MdCodeBlock 超长代码折叠契约', () => {
     expect(block?.classList.contains('can-collapse')).toBe(true);
 
     const pre = container.querySelector('pre');
-    // 5 行高度: 5 * 1.55 * 12.5 + 10 = 106.875px
-    expect(pre?.style.maxHeight).toBe('106.875px');
+    // 折叠高度 = calc(阈值 × 1lh + 13px)（1lh 由浏览器按 pre 真实行盒解析）
+    expect(pre?.style.maxHeight).toBe('calc(5lh + 13px)');
+    // 折叠态 DOM 保留全部行（仅被 maxHeight 裁剪）—— 块内 Ctrl+A / 框选不得丢行（契约 64）
+    expect(pre?.textContent).toContain('line 15');
     // 剩余行数: 15 - 5 = 10 行
     expect(container.textContent).toContain('展开剩余 10 行');
 
@@ -94,7 +96,7 @@ describe('桌面端 MdCodeBlock 超长代码折叠契约', () => {
     await act(async () => {
       bottomBtn.click();
     });
-    expect(pre?.style.maxHeight).toBe('106.875px');
+    expect(pre?.style.maxHeight).toBe('calc(5lh + 13px)');
     expect(container.textContent).toContain('展开剩余 10 行');
   });
 
