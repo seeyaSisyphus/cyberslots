@@ -153,9 +153,23 @@ body,
   -webkit-app-region: drag;
 }
 
+/* 交互控件豁免。**必须与 .drag 的继承性同口径**：
+   Chromium 152（Electron 44）起 -webkit-app-region 是**可继承**属性，故 .drag 子树内
+   一切元素都会拿到 drag，只有在此显式声明 no-drag 的才可点。
+   历史上这里只列了 button/input/select（当时 drag 不可继承，子元素默认为 none，够用）；
+   继承化之后这份名单就是**可点性的唯一闸门**，漏一类即「看着能点、点了变拖窗口」。
+   故补齐到全部原生可交互元素（2026-10-02 实测：textarea / a[href] / [contenteditable] /
+   [role=button] / label 在 .drag 内计算值均为 drag，只有上述三类是 no-drag）。
+   —— 标题条将来放入任何非 button 控件前，先确认它在本名单内。 */
 .drag button,
 .drag input,
 .drag select,
+.drag textarea,
+.drag a[href],
+.drag label,
+.drag [contenteditable],
+.drag [role='button'],
+.drag [tabindex],
 .no-drag {
   -webkit-app-region: no-drag;
 }

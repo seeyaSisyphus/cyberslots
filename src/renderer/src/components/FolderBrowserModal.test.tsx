@@ -1,11 +1,14 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import type { RemoteFsListing } from '@shared/remote';
 import { FolderBrowserModal } from './FolderBrowserModal';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
   let host: HTMLDivElement;
@@ -23,6 +26,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
     document.body.innerHTML = '';
   });
@@ -43,6 +47,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     const onPick = vi.fn();
     const onClose = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowserModal open={true} onClose={onClose} onPick={onPick} />);
@@ -72,6 +77,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     const onPick = vi.fn();
     const onClose = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowserModal open={true} onClose={onClose} onPick={onPick} />);
@@ -106,6 +112,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     vi.mocked(window.cyberslots.fsBrowse).mockResolvedValue(cListing);
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowserModal open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });
@@ -163,6 +170,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     });
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowserModal open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });
@@ -198,6 +206,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     const onPick = vi.fn();
     const onClose = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowserModal open={true} multi={false} onClose={onClose} onPick={onPick} />);
@@ -230,6 +239,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     const onPick = vi.fn();
     const onClose = vi.fn();
     const root = createRoot(host);
+    roots.push(root);
 
     await act(async () => {
       root.render(<FolderBrowserModal open={true} multi={false} onClose={onClose} onPick={onPick} />);
@@ -268,6 +278,7 @@ describe('FolderBrowserModal 桌面端自绘多选目录选择器', () => {
     vi.mocked(window.cyberslots.fsBrowse).mockResolvedValue(cListing);
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<FolderBrowserModal open={true} onClose={vi.fn()} onPick={vi.fn()} />);
     });
