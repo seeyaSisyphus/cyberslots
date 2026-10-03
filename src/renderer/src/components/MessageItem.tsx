@@ -2165,7 +2165,7 @@ function WorkflowCard({ msg }: { msg: Extract<UnifiedMessage, { kind: 'tool_call
                       <span className="shrink-0 text-[10px] text-ink-faint">{agent.isolation}</span>
                     )}
                     {agent.cached && (
-                      <span className="shrink-0 text-[10px] text-ink-faint">cached</span>
+                      <span className="shrink-0 text-[10px] text-ink-faint">{t('workflowCached')}</span>
                     )}
                     {agent.model && (
                       <span className="shrink-0 max-w-[140px] truncate text-[10px] text-ink-faint">{agent.model}</span>

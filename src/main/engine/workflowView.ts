@@ -129,7 +129,9 @@ export function mapWorkflowAgentState(state: string | undefined): WorkflowAgentS
   if (s === 'done' || s === 'completed') return 'done';
   if (s === 'failed' || s === 'error') return 'failed';
   if (s === 'cancelled' || s === 'canceled' || s === 'stopped') return 'cancelled';
-  if (s === 'progress' || s === 'running' || s === 'active') return 'running';
+  // 在途取值：2.1.220 用 'progress'，2.1.287 内嵌 workflow_progress[] 用 'start'（真机实测）
+  // —— 缺 'start' 会让运行中成员落到 'queued'，导致桌面/移动端的实时计时与 BrandSpinner 恒不显示。
+  if (s === 'progress' || s === 'running' || s === 'active' || s === 'start') return 'running';
   return 'queued';
 }
 

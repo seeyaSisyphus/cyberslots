@@ -73,6 +73,7 @@ describe('workflowView（引擎无关聚合原语）', () => {
     expect(mapWorkflowAgentState('cancelled')).toBe('cancelled');
     expect(mapWorkflowAgentState('canceled')).toBe('cancelled');
     expect(mapWorkflowAgentState('progress')).toBe('running');
+    expect(mapWorkflowAgentState('start')).toBe('running');
     expect(mapWorkflowAgentState(undefined)).toBe('queued');
     expect(mapWorkflowAgentState('garbage')).toBe('queued');
   });
