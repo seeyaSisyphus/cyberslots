@@ -156,6 +156,28 @@ describe('HomePage 折叠组左侧图标天体星轨动效 (PlanetOrbit)', () =>
     expect(iconSlot?.getAttribute('style')).toContain('color: inherit');
   });
 
+  it('项目组展开/折叠开合状态机：折叠态呈现 folder，展开态呈现 folderOpen', async () => {
+    useRemoteStore.setState({
+      sessions: [makeSession('s1', '任务一', 'D:\\projects\\alpha')],
+    });
+    await render();
+
+    const header = headerByLabel('alpha');
+    expect(header).toBeTruthy();
+
+    // 初始状态为展开态，左侧图标呈现 folderOpen 开盖
+    const openPath = header!.querySelector('svg path[d*="m6 14"]');
+    expect(openPath, '展开态应呈现 folderOpen 开盖文件夹').toBeTruthy();
+
+    // 点击折叠
+    await click(header);
+    expect(header!.getAttribute('aria-label')).toBe('展开');
+
+    // 折叠态呈现 folder 合上
+    const closedPath = header!.querySelector('svg path[d*="M20 20"]');
+    expect(closedPath, '折叠态应呈现 folder 合上文件夹').toBeTruthy();
+  });
+
   it('折叠态下组内有会话处于 running：左侧图标挂载 PlanetOrbit 星轨并点亮金色', async () => {
     useRemoteStore.setState({
       sessions: [

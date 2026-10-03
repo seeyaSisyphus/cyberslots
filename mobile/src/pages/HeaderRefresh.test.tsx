@@ -5,7 +5,7 @@
  *  - 首页：点击右上角刷新按钮触发 refreshAll + pingOnce，并联动拉霸动效；
  *  - 会话页：点击右上角刷新按钮触发尾窗 refetch + runtime 刷新 + pingOnce，并弹出同步胶囊。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -30,6 +30,9 @@ const probeAliveMock = vi.spyOn(client, 'probeAlive');
 
 
 const now = 1_700_000_000_000;
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('Header 右上角主动刷新与对账', () => {
   let container: HTMLDivElement | null = null;
@@ -81,6 +84,7 @@ describe('Header 右上角主动刷新与对账', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     if (container) {
       container.remove();
       container = null;
@@ -89,6 +93,7 @@ describe('Header 右上角主动刷新与对账', () => {
 
   it('HomePage 渲染右上角刷新按钮，点击触发 refreshAll 与 pingOnce', async () => {
     const root = createRoot(container!);
+    roots.push(root);
     await act(async () => {
       root.render(<HomePage />);
     });
@@ -106,6 +111,7 @@ describe('Header 右上角主动刷新与对账', () => {
 
   it('SessionPage 渲染右上角刷新按钮，点击触发增量对账', async () => {
     const root = createRoot(container!);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionPage sessionId="sess-1" />);
     });

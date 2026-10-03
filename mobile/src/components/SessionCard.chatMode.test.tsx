@@ -1,12 +1,15 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { describe, expect, it, beforeEach, afterEach } from 'vitest';
 import { SessionCard } from './SessionCard';
 import type { SessionSummary } from '../rpc/protocol';
 import { useRemoteStore } from '../store/remoteStore';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('SessionCard 普通对话与项目会话元数据行展示', () => {
   let host: HTMLDivElement;
@@ -21,6 +24,7 @@ describe('SessionCard 普通对话与项目会话元数据行展示', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
   });
 
@@ -40,6 +44,7 @@ describe('SessionCard 普通对话与项目会话元数据行展示', () => {
     };
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionCard session={chatSession} onOpen={() => {}} />);
     });
@@ -66,6 +71,7 @@ describe('SessionCard 普通对话与项目会话元数据行展示', () => {
     };
 
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<SessionCard session={workSession} onOpen={() => {}} />);
     });

@@ -299,7 +299,7 @@ export default function RaceLaneSheet({
             key={approvalCard.requestId}
             card={approvalCard}
             dock={planDock}
-            onClose={() => setApprovalOpen(false)}
+            onSnooze={() => setApprovalOpen(false)}
             onDone={() => undefined}
           />
         )}

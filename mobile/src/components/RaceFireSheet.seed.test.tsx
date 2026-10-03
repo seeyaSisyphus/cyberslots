@@ -7,7 +7,7 @@
  * 3. 发令时摘录随 race.create 上传（序列化格式含【我此前的历次要求】标题）；
  * 4. 关掉选项 → 上传空串（显式不携带），服务端不得回落自动生成。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -74,6 +74,9 @@ const type = (el: HTMLTextAreaElement, value: string): void => {
   });
 };
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('RaceFireSheet 摘录（携带我历次的要求）', () => {
   let host: HTMLDivElement;
 
@@ -86,11 +89,13 @@ describe('RaceFireSheet 摘录（携带我历次的要求）', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
   });
 
   async function render(messages: RemoteMessage[], historyIncomplete = false): Promise<void> {
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(
         <RaceFireSheet open onClose={() => undefined} sessionId="sess-1" messages={messages} historyIncomplete={historyIncomplete} />,

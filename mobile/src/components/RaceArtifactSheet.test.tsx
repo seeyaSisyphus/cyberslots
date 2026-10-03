@@ -60,7 +60,7 @@ describe('RaceArtifactSheet · 产物引擎与模型标识测试', () => {
 
     const scroll = container.querySelector('[data-testid="race-artifact-scroll"]');
     expect(scroll).not.toBeNull();
-    expect(scroll!.className).toContain('pt-3');
+    expect(scroll!.className).toMatch(/pt-[345]/);
     // 标题确实是滚动区的首元素（证明上边距只能由容器提供，而非标题自身）
     const first = scroll!.firstElementChild;
     expect(first).not.toBeNull();

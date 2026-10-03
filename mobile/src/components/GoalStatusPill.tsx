@@ -225,6 +225,7 @@ export default function GoalStatusPill({
         title={t('goalDetailTitle')}
         message={cleanObjective}
         cancelLabel={t('close')}
+        portal
         onClose={() => setDetailOpen(false)}
       />
       <ConfirmDialog
@@ -234,6 +235,7 @@ export default function GoalStatusPill({
         confirmLabel={t('goalDeleteConfirm')}
         danger
         busy={pendingAction === 'clear'}
+        portal
         onConfirm={confirmDelete}
         onClose={() => setDeleteOpen(false)}
       >

@@ -7,7 +7,7 @@
  *  2. 引擎真实 goal 状态（session.runtime 投影）在输入框上方渲染状态横条，
  *     plan 模式激活时隐藏（二者互斥，桌面 GoalBar 同语义）。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import React from 'react';
@@ -25,6 +25,9 @@ import type { SessionRuntimeView } from '../rpc/protocol';
 
 const callMock = vi.spyOn(client, 'call');
 const now = 1_700_000_000_000;
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 function seedSession(id: string, runtime?: Partial<SessionRuntimeView>): void {
   useRemoteStore.setState({
@@ -58,6 +61,7 @@ async function mountSession(id: string): Promise<HTMLElement> {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
+  roots.push(root);
   await act(async () => {
     root.render(<SessionPage sessionId={id} />);
   });
@@ -86,6 +90,7 @@ describe('SessionPage · Goal 模式', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     document.body.innerHTML = '';
   });
 

@@ -75,6 +75,7 @@ import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useDripText } from '../hooks/useDripText';
 import { useLinger } from '../hooks/useLinger';
 import { translate, useT, useI18nStore, type MobileMsgKey } from '../i18n';
+import { dshPresetLabel } from '@shared/dshPresets';
 import { copyText } from '../services/clipboard';
 import { emptyWindow, hasOlderMessages, mergeGapWindow, mergeOlderWindow, mergeTailWindow, olderPageAnchorId, renderItemHeadId, renderItemKey, renderItemMessageIds, type MessageWindow } from './messageWindow';
 import type { EngineInfo } from '../rpc/protocol';
@@ -323,7 +324,8 @@ function anchorPoint(el: HTMLElement | null): { top: number; left: number; botto
 
 export default function SessionPage({ sessionId, archivedView = false }: { sessionId: string; archivedView?: boolean }): JSX.Element {
   const t = useT();
-  const isZh = useI18nStore((s) => s.locale) === 'zh';
+  const locale = useI18nStore((s) => s.locale);
+  const isZh = locale === 'zh';
   const sessions = useRemoteStore((s) => (Array.isArray(s.sessions) ? s.sessions : (EMPTY_ARR as never)));
   const races = useRemoteStore((s) => (Array.isArray(s.races) ? s.races : (EMPTY_ARR as never)));
   const archivedSessions = useRemoteStore((s) => (Array.isArray(s.archivedSessions) ? s.archivedSessions : (EMPTY_ARR as never)));
@@ -512,7 +514,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   const [enqueuing, setEnqueuing] = useState(false);
   const [engines, setEngines] = useState<EngineInfo[]>([]);
   // dsh 模式清单（切引擎菜单把 dsh 展开为模式子项时用；懒拉，见下方 effect）。
-  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; isDefault?: true }>>([]);
+  const [dshPresets, setDshPresets] = useState<Array<{ id: string; label?: string; description?: string; isDefault?: true }>>([]);
   const [showEnginePicker, setShowEnginePicker] = useState(false);
   const [showWs, setShowWs] = useState(false);
   const [wsMeta, setWsMeta] = useState<SafeSessionMeta | null>(null);
@@ -1013,6 +1015,23 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     },
     [sessionApprovals],
   );
+  /** 取消该提问（卡片右上角 ✕）：**必须显式传 `optionId: null`**（不是省略字段）——
+   *  服务端靠 `'optionId' in params` 区分「显式取消」与「字段缺失」，省略会被判
+   *  `invalid_params: optionId required`。语义与桌面 IPC 传 `undefined` 等价：
+   *  适配器走 `!optionId` 分支整批取消（claude 记「用户取消」而非「用户跳过」）。 */
+  const respondApproval = useCallback(
+    (optionId: string | string[] | null, note?: string): Promise<unknown> => {
+      const req = sessionApprovals.find((a) => a.requestId === approvalId) ?? sessionApprovals[0];
+      if (!req) return Promise.resolve();
+      return client.call('approval.respond', {
+        sessionId: req.sessionId,
+        requestId: req.requestId,
+        optionId,
+        note,
+      });
+    },
+    [sessionApprovals, approvalId],
+  );
   /** 计划卡片「按此计划实施」：先落标（按钮置灰防重），有挂起审批则打开审批，否则退出 plan 模式并发送实施指令。 */
   const handleImplementPlan = useCallback((msgId?: string) => {
     if (msgId) {
@@ -1408,11 +1427,13 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
 
   const session = sessions.find((s) => s.id === sessionId) ?? (effectiveArchivedView ? archivedSessions.find((s) => s.id === sessionId) : undefined);
   // dsh 会话头部的模式徽标文案：模式是会话身份（引擎跑过首回合即锁死、无事后切换入口），
-  // 手机端没有 hover 可用 → 模式名必须外显。清单在场取友好名，缺席先显示 preset id
-  // （清单后台到达后自动升级），非 dsh / preset 未回填一律不渲染（不拿设置默认值冒充）。
+  // 手机端没有 hover 可用 → 模式名必须外显。名字走 `@shared/dshPresets`：内置四档在
+  // roster 里没有 name，由本程序按 id 查字典（清单缺席也能显示「极简模式」）；用户自建
+  // preset 用它自己的名字（需 roster 到达）；只有未知 id 才回落裸 id。
+  // 非 dsh / preset 未回填一律不渲染（不拿设置默认值冒充）。
   const dshModeLabel =
     session?.engine === 'dsh' && session.agentPreset
-      ? (dshPresets.find((p) => p.id === session.agentPreset)?.label ?? session.agentPreset)
+      ? dshPresetLabel(dshPresets.find((p) => p.id === session.agentPreset) ?? { id: session.agentPreset }, locale)
       : '';
   const runtime = runtimeBySession[sessionId];
   const isPlan = !!(runtime?.modes?.planMode ?? session?.planMode);
@@ -6624,7 +6645,7 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                               background: isCurrent && p.isDefault ? 'color-mix(in srgb, var(--accent) 8%, transparent)' : undefined,
                             }}
                           >
-                            <span className="min-w-0 flex-1 truncate">{p.label ?? p.id}</span>
+                            <span className="min-w-0 flex-1 truncate">{dshPresetLabel(p, locale)}</span>
                             {(forkingEngine === 'dsh' || engineSwitchPlanning === 'dsh') && <BrandSpinner size={12} color="var(--accent)" />}
                           </button>
                         ))}
@@ -6680,7 +6701,11 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
             card={currentApproval}
             dock={Boolean(currentApproval.planReview || currentApproval.planDocument)}
             onOpenFile={canOpenFileRef}
-            onClose={() => setShowApproval(false)}
+            // ▼ 收起：只关弹层、**不答复引擎**（引擎保持等待，可从流内 Waiting 行重开）。
+            onSnooze={() => setShowApproval(false)}
+            // ✕ 取消：**真发应答**（提问卡专属，组件内按 `card.isQuestion` 自守）——
+            // 与桌面提问卡 ✕「关闭（取消该提问）」同义，引擎收到「用户取消」。
+            onClose={() => void respondApproval(null)}
             onDone={() => {
               /* 应答成功：等 resolved 推送移除本卡（自动收起或切下一张）。 */
             }}

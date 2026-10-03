@@ -8,13 +8,16 @@
  * 4. 处于露出态时点按内容区：平滑收回原位，不触发其它点击；
  * 5. 贯穿长滑（dx <= -110px）：松手直接触发隐藏。
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { SwipeRail } from './SwipeRail';
 import { useRemoteStore } from '../store/remoteStore';
 import { useI18nStore } from '../i18n';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('SwipeRail 移动端行条横滑隐藏手势容器', () => {
   let host: HTMLDivElement;
@@ -26,8 +29,14 @@ describe('SwipeRail 移动端行条横滑隐藏手势容器', () => {
     document.body.appendChild(host);
   });
 
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    host.remove();
+  });
+
   const renderSwipeRail = (props: Partial<Parameters<typeof SwipeRail>[0]> = {}) => {
     const root = createRoot(host);
+    roots.push(root);
     const defaultProps = {
       children: <button className="test-content">主内容行条</button>,
       onDismiss: vi.fn(),

@@ -4,10 +4,12 @@
  * 替代移动端浏览器原生确认弹层 / 系统 AlertDialog，
  * 统一使用 CyberSlots 的毛玻璃遮罩 + 圆角卡片 + 主题变量样式。
  */
+import { createPortal } from 'react-dom';
 import { useEnterLeave } from '../hooks/useEnterLeave';
 import { useBackIntercept } from '../hooks/useBackIntercept';
 import { useT } from '../i18n';
 import { haptics } from '../services/haptics';
+
 export interface ConfirmDialogProps {
   open: boolean;
   title?: string;
@@ -28,6 +30,8 @@ export interface ConfirmDialogProps {
    *  整颗不渲染。摆一个点了没反应、或语义与取消重复的键比没有键更糟。 */
   onConfirm?: () => void;
   onClose: () => void;
+  /** 是否通过 createPortal 挂载到 document.body 顶层（契约 55 规范：防父级 transform / mask-image / overflow 裁剪导致遮罩断层或不铺满全屏）。默认 false（保持存量内联组件单测向后兼容）；内嵌于滚动列表/卡片内必须显式设为 true。 */
+  portal?: boolean;
 }
 
 export function ConfirmDialog({
@@ -43,6 +47,7 @@ export function ConfirmDialog({
   onSecondary,
   onConfirm,
   onClose,
+  portal = false,
 }: ConfirmDialogProps): JSX.Element | null {
   const t = useT();
   const { mounted, leaving } = useEnterLeave(open, 160);
@@ -69,7 +74,7 @@ export function ConfirmDialog({
     onSecondary();
   };
 
-  return (
+  const node = (
     <div
       className={`fixed inset-0 z-[60] flex items-center justify-center bg-black/45 px-8 backdrop-blur-sm ${
         leaving ? 'overlay-out' : 'overlay-in'
@@ -140,4 +145,6 @@ export function ConfirmDialog({
       </div>
     </div>
   );
+
+  return portal && typeof document !== 'undefined' ? createPortal(node, document.body) : node;
 }

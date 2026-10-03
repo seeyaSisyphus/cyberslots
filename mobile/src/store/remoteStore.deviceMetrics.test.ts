@@ -21,6 +21,7 @@ const OVERLOADED: DevicePerformanceMetrics = {
   isOverloaded: true,
   overloadDurationSec: 20,
   timestamp: 1_700_000_000_000,
+  thresholdPercent: 90,
 };
 
 describe('硬件告警投影的清理契约', () => {

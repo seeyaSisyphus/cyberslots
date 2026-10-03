@@ -2,9 +2,12 @@
  * @vitest-environment jsdom
  */
 import { act } from 'react';
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { BranchRail, BranchRailWrapper, computeMobileRailProps } from './sessionTree';
+
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
 
 describe('BranchRailWrapper 导轨平滑淡出测试', () => {
   let host: HTMLDivElement;
@@ -16,12 +19,14 @@ describe('BranchRailWrapper 导轨平滑淡出测试', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     vi.useRealTimers();
     host.remove();
   });
 
   it('depth 从 1 变为 0 时保持挂载并触发 opacity-0 淡出，200ms 后完全卸载', async () => {
     const root = createRoot(host);
+    roots.push(root);
 
     // 初始 depth = 1
     await act(async () => {
@@ -53,6 +58,7 @@ describe('BranchRailWrapper 导轨平滑淡出测试', () => {
 
   it('初始 depth = 0 时不渲染任何 DOM', async () => {
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<BranchRailWrapper depth={0} isLastChild={false} />);
     });
@@ -69,11 +75,13 @@ describe('BranchRail 祖先穿透线与连续性测试', () => {
   });
 
   afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
     host.remove();
   });
 
   it('depth=2 且 hasAncestorSibling=true 时，在 left: 1px 渲染贯穿全高的直垂线', async () => {
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<BranchRail depth={2} isLastChild={true} hasAncestorSibling={true} />);
     });
@@ -86,6 +94,7 @@ describe('BranchRail 祖先穿透线与连续性测试', () => {
 
   it('depth=2 且 hasAncestorSibling=false 时，不渲染 left: 1px 的多余贯穿线', async () => {
     const root = createRoot(host);
+    roots.push(root);
     await act(async () => {
       root.render(<BranchRail depth={2} isLastChild={true} hasAncestorSibling={false} />);
     });

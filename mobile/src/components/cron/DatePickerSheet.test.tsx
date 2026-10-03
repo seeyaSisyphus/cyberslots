@@ -1,14 +1,22 @@
 /**
  * @vitest-environment jsdom
  */
-import { createRoot } from 'react-dom/client';
+import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { DatePickerSheet } from './DatePickerSheet';
 import { useI18nStore } from '../../i18n';
 
+/** 模块级持有已挂载的 root：afterEach 先卸载再清场（防 React 在删 portal 容器时抛 NotFoundError）。 */
+const roots: Root[] = [];
+
 describe('DatePickerSheet 移动端日期选择抽屉', () => {
+  afterEach(() => {
+    for (const root of roots.splice(0)) act(() => { root.unmount(); });
+    document.body.innerHTML = '';
+  });
+
   it('正确渲染月份网格，支持切换月份与点选日期并点击确定返回', async () => {
     useI18nStore.setState({ locale: 'zh' });
     const onConfirm = vi.fn();
@@ -17,6 +25,7 @@ describe('DatePickerSheet 移动端日期选择抽屉', () => {
     const host = document.createElement('div');
     document.body.appendChild(host);
     const root = createRoot(host);
+    roots.push(root);
 
     // 固定时间：2026-09-04
     const fixedTs = new Date(2026, 8, 4, 10, 0, 0).getTime();
