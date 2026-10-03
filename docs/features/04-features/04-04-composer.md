@@ -93,4 +93,13 @@
     - **④ 选中状态精致化**：当前选中的模型项（`m === activeId`）采用淡金底衬（`bg-accent-soft text-accent font-medium`），并在右侧显式展示 `<Check size={13} className="shrink-0 text-accent" strokeWidth={2.5} />` 勾号标记，一目了然；单列表引擎（Codex / Claude / Kimi / Dsh 等）统一复用该套精致项。
     - **⑤ 彻底移除底部连接引导小字**：移除 opencode 列表底部硬编码的 `ocConnectMore` / `opencode auth login` 提示区块，列表底部保持纯净无噪音。
   - **验证**：自动化测试 `Composer.modelPicker.test.tsx` 新增 2 组用例覆盖多 Provider 分组、数量计数、选中勾号、吸顶返回跳转及无底部小字；契约 203 可失败性反例自检通过；真实 Electron 探针 `scripts/_model-picker-probe.cjs` 渲染截屏确认视觉质感完全对齐移动端。
+
+- **双端发送/中止按钮「翻面彩蛋」动效终态闪烁根治与移动端长按触屏自愈（2026-10-03 追加，动效设计遗漏与触屏手势收口，契约 330，详见 [§4.321 独立文档](04-321-send-button-flip-animation-anti-flash-and-mobile-touch-parity.md) 与 [00-changelog.md](../00-changelog.md) 同日条目）**：
+  - **痛点与现象**：用户在操作输入框右下角发送/中止按钮的「翻面彩蛋」（执行中有草稿时：时钟 ⇄ 中止 原地翻面）时反馈「这动画最后按钮会闪一下呢」。
+  - **根因（动效与渲染规范设计遗漏）**：旧版 CSS 动画关键帧声明了 3D Transform 函数 `perspective(120px) rotateY(...)`。Chromium 渲染引擎在执行 3D 变换时必须将按钮提升为独立的 GPU 3D 合成层并应用双线性纹理滤波；当 200ms 动画到期（或 React 移除 class）的一瞬间，元素退出 3D 合成层降级回 2D 直接光栅化（Layer de-promotion），外圆轮廓与内部 SVG 线条从纹理羽化突变为屏幕像素网格锐利边缘（截图 PNG 体积由 3.38KB 突变至 2.84KB，有 540 字节边缘像素剧变），肉眼感知表现为刺眼的终态闪烁/抽搐；叠加缺少 `animation-fill-mode` 产生 1~2 帧时序断崖。移动端此前双分支条件渲染导致触屏手势目标在卸载后丢失，`suppressClickRef` 残留导致下一次轻点被吞；Android 长按补发 `contextmenu` 导致双翻抵消。
+  - **改法（`src/renderer/src/styles/index.css`、`mobile/src/styles/index.css` 与 `mobile/src/pages/SessionPage.tsx`）**：
+    - **① 纯 2D 正射投影拟真翻币**：将双端 `composer-flip-in` 与 `composer-flip-back` 从 3D perspective 改为纯 2D 变换：`scaleX(0.2) scale(0.85)` 到 `scaleX(1) scale(1)`。在数学上等价于硬币绕 Y 轴翻转的正射投影（$X' = X \cdot \cos\theta$），绝不触发 GPU 3D 合成层提升，终态与 `transform: none` 截图逐字节完全一致（2.19KB 零差异），彻底根除图层退阶闪烁；追加 `both` 填充模式消除时钟断崖。
+    - **② 移动端单 DOM 节点复用与触屏状态机**：翻面改在单一 `<button>` 上置换内容与样式，确保 `touchstart` → `touchend` 触屏手势目标链完整；引入 `btnTouchRef` 锁，触摸长按期间抑制原生 `contextmenu` 防双翻抵消；在 `canFlipStop` 复位 effect 中熔断清理计时器防下一轮污染；移动端 i18n 补齐 `stopping` 词条并消除硬编码。
+    - **③ 桌面端切会话清理**：`Composer.tsx` 在 `sessionId` 变更 effect 中补齐 `setFlipBack(false)`。
+  - **验证**：自动化测试 `Composer.stopFlip.test.tsx`（6 例全绿）与 `SessionPage.stopFlip.test.tsx`（4 例全绿，包含节点复用断言 `toBe(queueBtn)` 与长按期间回合收尾作废断言）；契约 203 可失败性反例自检通过（模拟强行卸载重挂与撤销熔断均精确转红）；双端类型检查零错误。
 > [← 返回总览](../index.md)

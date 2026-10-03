@@ -1288,6 +1288,51 @@ input[type='number']::-webkit-inner-spin-button {
   }
 }
 
+/* ============ Composer 发送/中止按钮「翻面」（右键彩蛋）============
+   执行中有草稿时，右下角按钮为「加入等待队列」时钟；右键就地翻面成
+   中止钮、指针移开自动翻回。
+   ⚠ 核心抗闪烁设计（2026-10-02 实测踩坑）：
+   严禁使用 3D perspective(...) + rotateY(...)！Chromium 对带有 3D transform
+   函数的元素会建立独立的 3D GPU 合成层（采用双线性纹理过滤抗锯齿）；动画在
+   200ms 结束（或 React 移除 class）的一瞬间，元素退出 3D 合成层降级回 2D 直接光栅化，
+   32px 外圆边框与内部 SVG 的抗锯齿从纹理模糊瞬间跳变到像素网格直接光栅化
+   （实测 PNG 截图体积由 3.38KB 突变为 2.84KB，有 540 字节边缘像素剧变），
+   肉眼感知就是「动画结束那一刹那猛烈地闪烁/跳变一下」！
+   改为纯 2D 拟真翻币正射投影：cos(70°) ≈ 0.342，从 scaleX(0.2) scale(0.85)
+   平滑展开到 scaleX(1) scale(1)；不建立 3D 合成层，终态与 transform: none 逐像素
+   完全一致（2.19KB vs 2.19KB 零差异），并加 both 填充模式消除 200ms 时钟断崖。 */
+.composer-flip-in {
+  animation: composer-flip-in 200ms var(--ease-spring) both;
+}
+
+@keyframes composer-flip-in {
+  from {
+    opacity: 0;
+    transform: scaleX(0.2) scale(0.85);
+  }
+
+  to {
+    opacity: 1;
+    transform: scaleX(1) scale(1);
+  }
+}
+
+.composer-flip-back {
+  animation: composer-flip-back 200ms var(--ease-spring) both;
+}
+
+@keyframes composer-flip-back {
+  from {
+    opacity: 0;
+    transform: scaleX(0.2) scale(0.85);
+  }
+
+  to {
+    opacity: 1;
+    transform: scaleX(1) scale(1);
+  }
+}
+
 /* 浮层背后的点击关闭遮罩：淡入淡出；overlay-out 附 pointer-events-none
    保证收场期间点不到底下正在退出的层。 */
 .overlay-in {

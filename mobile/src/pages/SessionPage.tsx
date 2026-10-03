@@ -3929,6 +3929,138 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
   }, [awaitingStop, busy, clearStopWatchdog, showToast]);
   // 卸载 / 切会话：清掉兜底定时器，防「已离开页面还弹 toast」与定时器泄漏。
   useEffect(() => () => clearStopWatchdog(), [sessionId, clearStopWatchdog]);
+  // ── 移动端发送位按钮长按翻面中止（彩蛋，与桌面同构）──
+  // 执行中且输入框有草稿时，按钮常态为「加入等待队列」时钟；
+  // 长按 500ms（或桌面模拟器右键）就地 3D 翻面为「停止」；
+  // 点击空白处、滑屏、再次长按或回合收尾自动翻回；点击翻面后的停止即中止当前回合，草稿原样保留。
+  const hasDraft = !!(input.trim() || sttActive || images.length > 0 || fileChips.length > 0);
+  const canFlipStop = inFlight && hasDraft && !!(turnBusy && session && (session.status === 'running' || session.status === 'awaiting'));
+  const [stopFlipped, setStopFlipped] = useState(false);
+  const [flipBack, setFlipBack] = useState(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressPosRef = useRef<{ x: number; y: number } | null>(null);
+  const longPressedRef = useRef(false);
+  const suppressClickRef = useRef(false);
+  const btnTouchRef = useRef(false);
+  const actionBtnRef = useRef<HTMLButtonElement | null>(null);
+  // 翻面 = 同一 DOM 节点只换内容与样式（绝不卸载重挂）：
+  // 触屏事件目标在 touchstart 时锁定，卸载换节点会让 touchend 丢失 →
+  // suppressClickRef 残留 true 把用户下一次真实点按静默吞掉。
+  const canFlipStopRef = useRef(canFlipStop);
+  canFlipStopRef.current = canFlipStop;
+
+  const clearLongPress = useCallback((): void => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressPosRef.current = null;
+  }, []);
+
+  useEffect(() => () => clearLongPress(), [clearLongPress]);
+
+  useEffect(() => {
+    if (!canFlipStop) {
+      setStopFlipped(false);
+      setFlipBack(false);
+      // 回合恰在长按期间收尾：计时器必须作废 —— 否则它随后把
+      // stopFlipped 置回 true，等下一轮 busy 时凭空冒出停止钮。
+      clearLongPress();
+    }
+  }, [canFlipStop, clearLongPress]);
+
+  useEffect(() => {
+    setStopFlipped(false);
+    setFlipBack(false);
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!stopFlipped) return;
+    const onDocPointerDown = (e: PointerEvent): void => {
+      const btn = actionBtnRef.current;
+      if (btn && btn.contains(e.target as Node)) return;
+      if (!stopping) {
+        setStopFlipped(false);
+        setFlipBack(true);
+      }
+    };
+    window.addEventListener('pointerdown', onDocPointerDown, true);
+    return () => {
+      window.removeEventListener('pointerdown', onDocPointerDown, true);
+    };
+  }, [stopFlipped, stopping]);
+
+  const onActionTouchStart = (e: React.TouchEvent<HTMLButtonElement>): void => {
+    clearLongPress();
+    longPressedRef.current = false;
+    btnTouchRef.current = true;
+    if (!canFlipStop || stopping) return;
+    const t0 = e.touches[0];
+    if (!t0) return;
+    longPressPosRef.current = { x: t0.clientX, y: t0.clientY };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      // 触发时刻复核：500ms 内回合收尾/草稿清空则本翻面作废
+      // （canFlipStop 的复位 effect 已 clear 计时器，此处兜底自证）。
+      if (!canFlipStopRef.current) return;
+      longPressedRef.current = true;
+      suppressClickRef.current = true;
+      haptics.impact('medium');
+      // 长按两个面都能触发：停止面长按 = 翻回时钟（与桌面同语义）。
+      setStopFlipped((v) => !v);
+      setFlipBack(false);
+    }, 500);
+  };
+
+  const onActionTouchMove = (e: React.TouchEvent<HTMLButtonElement>): void => {
+    const t0 = e.touches[0];
+    if (t0 && longPressPosRef.current && longPressTimerRef.current !== null) {
+      if (Math.hypot(t0.clientX - longPressPosRef.current.x, t0.clientY - longPressPosRef.current.y) > 8) {
+        clearLongPress();
+      }
+    }
+  };
+
+  const onActionTouchEnd = (): void => {
+    btnTouchRef.current = false;
+    clearLongPress();
+    if (longPressedRef.current) {
+      suppressClickRef.current = true;
+      longPressedRef.current = false;
+      window.setTimeout(() => {
+        suppressClickRef.current = false;
+      }, 80);
+    }
+  };
+
+  const onActionContextMenu = (e: React.MouseEvent<HTMLButtonElement>): void => {
+    if (!canFlipStop) return;
+    e.preventDefault();
+    // 部分 Android 内核长按会先派发 contextmenu：此刻翻面权归长按计时器，
+    // 两条路径都 toggle 会「翻面后立即翻回」；只压制系统菜单，不翻面。
+    if (btnTouchRef.current) return;
+    haptics.impact('medium');
+    // 鼠标右键（桌面模拟器）按面单向：时钟面 → 翻向停止；停止面 → 翻回时钟。
+    // 长按路径用 toggle 覆盖两个方向，此处不再 toggle 以消除触摸双路径竞争。
+    if (stopFlipped) {
+      setStopFlipped(false);
+    } else {
+      setStopFlipped(true);
+    }
+    setFlipBack(false);
+  };
+
+  const onActionClick = (): void => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    if (stopFlipped) {
+      if (!stopping) void stopTurn();
+      return;
+    }
+    void send();
+  };
   // ── 「复制提问」与「回退到此处」 ──
   const [undoTarget, setUndoTarget] = useState<{ msgId: string; text: string } | null>(null);
   const [undoPreview, setUndoPreview] = useState<RemoteUndoPreview | null | undefined>(undefined);
@@ -5889,15 +6021,40 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
                 <BrandSpinner size={15} color="#fff" />
               </button>
             ) : inFlight ? (
-              (input.trim() || sttActive || images.length > 0 || fileChips.length > 0) ? (
+              hasDraft ? (
+                // 翻面彩蛋：同一 DOM 节点只换内容/样式/aria（卸载重挂会丢触屏
+                // 手势目标，见 onActionTouchStart 上方注释）。停止面停止钮禁用；
+                // 时钟面仅受 tailLoaded 门禁（禁用态不派发触屏事件，翻面手势
+                // 首屏加载期自然不可用，属预期）。
                 <button
-                  onClick={() => void send()}
-                  disabled={!tailLoaded}
-                  aria-label={queueBusy ? '排队' : '发送'}
-                  className="flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full text-white transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none"
-                  style={{ background: 'var(--accent)', opacity: !tailLoaded ? 0.3 : 1 }}
+                  ref={actionBtnRef}
+                  onClick={onActionClick}
+                  onTouchStart={onActionTouchStart}
+                  onTouchMove={onActionTouchMove}
+                  onTouchEnd={onActionTouchEnd}
+                  onTouchCancel={onActionTouchEnd}
+                  onContextMenu={onActionContextMenu}
+                  onAnimationEnd={() => setFlipBack(false)}
+                  disabled={stopFlipped ? stopping : !tailLoaded}
+                  aria-label={stopFlipped ? (stopping ? t('stopping') : t('stopTurn')) : queueBusy ? t('queue') : t('send')}
+                  className={`flex h-9 w-9 shrink-0 items-center justify-center self-center rounded-full transition-all duration-150 active:scale-90 disabled:opacity-30 disabled:pointer-events-none ${
+                    stopFlipped ? 'composer-flip-in' : flipBack ? 'composer-flip-back' : ''
+                  }`}
+                  style={
+                    stopFlipped
+                      ? { background: 'var(--ink)', color: 'var(--bg)', opacity: stopping ? 0.8 : 1 }
+                      : { background: 'var(--accent)', color: '#fff', opacity: !tailLoaded ? 0.3 : 1 }
+                  }
                 >
-                  <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
+                  {stopFlipped ? (
+                    stopping ? (
+                      <BrandSpinner size={14} color="currentColor" />
+                    ) : (
+                      <Ic name="stop" size={13} />
+                    )
+                  ) : (
+                    <Ic name={queueBusy ? 'clock' : 'send'} size={15} />
+                  )}
                 </button>
               ) : (turnBusy && session && (session.status === 'running' || session.status === 'awaiting')) ? (
                 <button
