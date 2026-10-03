@@ -2401,19 +2401,17 @@ export class ClaudeAdapter implements EngineAdapter {
     this.emitWorkflow(toolUseId);
   }
 
-  /** 确保某个 phase 分组存在（供内嵌 `workflow_phase` 条目建空组）。 */
+  /** 确保某个 phase 分组存在（供内嵌 `workflow_phase` 条目建空组）。
+   *  以**稳定身份键**（phaseTitle；无 title 时用确定性 `Phase N`）查重，**绝不按数组下标
+   *  直接索引** —— CLI 的 `index` 是 1-based 而 `view.phases` 是 0-based，`phases[index]`
+   *  会错位/越界；且键必须与创建路径同口径，否则每帧 upsert 会重复新建分组。 */
   private ensureWorkflowPhase(view: WorkflowRunView, entry: Record<string, unknown>): void {
-    const phaseTitle = str(entry.title) || str(entry.phaseTitle);
+    const rawTitle = str(entry.title) || str(entry.phaseTitle);
     const phaseIndex = num(entry.index) ?? num(entry.phaseIndex);
-    if (!phaseTitle && phaseIndex == null) return;
-    const exists = phaseTitle
-      ? view.phases.some((p) => p.title === phaseTitle)
-      : view.phases[phaseIndex!] != null;
-    if (exists) return;
-    view.phases.push({
-      title: phaseTitle || `Phase ${phaseIndex != null ? phaseIndex : view.phases.length + 1}`,
-      agents: [],
-    });
+    if (!rawTitle && phaseIndex == null) return;
+    const title = rawTitle || `Phase ${phaseIndex}`;
+    if (view.phases.some((p) => p.title === title)) return;
+    view.phases.push({ title, agents: [] });
   }
 
   /** 把一个 workflow_agent 条目 upsert 进 view（顶层帧与内嵌数组共用，字段口径一致）。 */
@@ -2423,16 +2421,13 @@ export class ClaudeAdapter implements EngineAdapter {
     const phaseIndex = num(ev.phaseIndex);
     const phaseTitle = str(ev.phaseTitle);
     const label = str(ev.label) || agentId;
-    let phase = phaseTitle
-      ? view.phases.find((p) => p.title === phaseTitle)
-      : phaseIndex != null
-        ? view.phases[phaseIndex]
-        : undefined;
+    // 按稳定身份键查找分组（phaseTitle；无 title 时退确定性 `Phase N`），**不按数组下标
+    // 索引** —— 与 `ensureWorkflowPhase` 同口径，既避 1-based/0-based 错位，又保证每帧
+    // upsert 不重复建组。
+    const title = phaseTitle || (phaseIndex != null ? `Phase ${phaseIndex}` : undefined);
+    let phase = title ? view.phases.find((p) => p.title === title) : undefined;
     if (!phase) {
-      phase = {
-        title: phaseTitle || `Phase ${phaseIndex != null ? phaseIndex : view.phases.length + 1}`,
-        agents: [],
-      };
+      phase = { title: title || `Phase ${view.phases.length + 1}`, agents: [] };
       view.phases.push(phase);
     }
     // isolation 只认白名单两值，其它（含 undefined / 未知值）一律归一为 undefined。
