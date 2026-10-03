@@ -1594,7 +1594,9 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
     const isAtBottomEdge = (el: HTMLElement): boolean => isNearBottom(el, BOTTOM_EDGE_PX);
 
   /** 记录前插锚点：
-   *  - 普通前插：取「旧窗口第一条渲染项」的内容坐标（插入点在它上方，它必然下移）；
+   *  - 普通前插：取**视口内最上方可见渲染项**的内容坐标（用户正在看的那条；
+   *    窗口首条的 worked/tools 组在前插补全其边界回合时会改座/换 key —— 它的位移
+   *    小于视口内容的真实位移，锚它实测欠补数千 px、视口被甩向历史方向）；
    *  - gap 回填：取「缺口右侧第一条可见渲染项」的视口坐标（插入点在它上方）。 */
   const capturePrependAnchor = (preferredKey?: string | null, viewport = false): void => {
     prependAnchorKeyRef.current = null;
@@ -1615,7 +1617,20 @@ export default function SessionPage({ sessionId, archivedView = false }: { sessi
         }
       }
     } else {
-      node = content.querySelector<HTMLElement>('[data-item-key]');
+      const nodes = Array.from(content.querySelectorAll<HTMLElement>('[data-item-key]'));
+      // 视口内首个可见项（底缘越过视口顶边；与 sampleViewAnchor 同一条判据线）。
+      const line = el.getBoundingClientRect().top + 1;
+      for (const n of nodes) {
+        if (n.getBoundingClientRect().bottom > line) {
+          node = n;
+          break;
+        }
+      }
+      // 窗口首条的折叠组/工具组会在边界回合被补全时改座（worked-* 同 key 上移）
+      // 或换 key（tools-* 吸收新条目）——唯独它不能代表视口内容的位移，顺延一项。
+      if (node && node === nodes[0] && /^(worked-|tools-)/.test(node.dataset.itemKey ?? '')) {
+        node = nodes[1] ?? null;
+      }
     }
     if (!node?.dataset.itemKey) return;
     const top = viewport ? node.getBoundingClientRect().top : itemTopInContent(node);
