@@ -48,3 +48,18 @@ export function assertAutomatedPromptAllowed(status: SessionStatus | undefined, 
   if (origin !== 'auto') return;
   if (automatedPromptBlockingStatus(status)) throw automatedPromptBlockedError(status);
 }
+
+/** 哨兵 + 内部会话 id 前缀正则：`AUTOMATED_PROMPT_BLOCKED:running: `。
+ *  展示前剥掉 —— 这两个是**程序间协议**（重试判定按它匹配），不是给用户看的。
+ *  会话 id 是内部 UUID，出现在错误横幅里既无意义又像故障。 */
+const BLOCKED_PREFIX = new RegExp(`^${AUTOMATED_PROMPT_BLOCKED}:[a-z]+:\\s*`);
+
+/** 把门拦截错误转成可直接展示给用户的文案（剥哨兵与内部 id）。
+ *  赛马横幅等**面向用户**的出口必须走它；重试/跳过等**程序判定**仍用原始
+ *  message（`includes(AUTOMATED_PROMPT_BLOCKED)`）。 */
+export function automatedPromptBlockedDisplayText(message: string): string {
+  return message
+    .replace(BLOCKED_PREFIX, '')
+    .replace(/\s*\[[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\]\s*$/i, '')
+    .trim();
+}
