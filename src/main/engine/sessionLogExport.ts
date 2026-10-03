@@ -15,6 +15,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import { join } from 'node:path';
 
+import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 import type { SessionExportResult } from '@shared/ipc';
 import type { AppSettings, SessionMeta, UnifiedMessage } from '@shared/types';
 
@@ -211,11 +212,13 @@ export async function exportSessionLogBundle(
     const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
     const options = {
       title: 'Export session logs',
-      defaultPath: join(app.getPath('documents'), `${safeFileName(meta.title)}-logs-${stamp}.json`),
+      // 同 sessionExport：Electron 43 起需自记目录（见 dialogDir 模块注释）。
+      ...withRememberedDir(DialogDirKey.ExportSessionLogs, join(app.getPath('documents'), `${safeFileName(meta.title)}-logs-${stamp}.json`)),
       filters: [{ name: 'JSON', extensions: ['json'] }],
     };
     const result = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
     if (result.canceled || !result.filePath) return { canceled: true };
+    rememberDirFrom(DialogDirKey.ExportSessionLogs, result);
     writeFileSync(result.filePath, json, 'utf8');
     const bytes = Buffer.byteLength(json, 'utf8');
     log.info('session', 'session log bundle exported', { sessionId: meta.id, path: result.filePath, bytes });

@@ -181,7 +181,7 @@ function seedLine(
       if (m.selections?.length)
         extras.push(
           `引用: ${m.selections
-            .map((s) => ('termId' in s ? `${s.cwd}（终端 ${s.text.split('\n').length} 行）` : 'path' in s ? `${s.path}#L${s.startLine}-${s.endLine}` : `${s.url}（网页批注）`))
+            .map((s) => ('termId' in s ? `${s.cwd}（终端 ${s.text.split('\n').length} 行）` : 'path' in s ? `${s.path}#L${s.startLine}-${s.endLine}` : s.kind === 'race_artifact' ? `赛马产物: ${s.title}` : `${s.url}（网页批注）`))
             .join(', ')}`,
         );
       return `【用户】${clip(m.text, uncapped ? UNCAPPED : full ? SEED_FULL_TEXT_CAP : SEED_OLD_TEXT_CAP)}${extras.length ? `\n（${extras.join('；')}）` : ''}`;

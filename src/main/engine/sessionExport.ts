@@ -9,6 +9,7 @@ import { app, BrowserWindow, dialog } from 'electron';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
+import { DialogDirKey, rememberDirFrom, withRememberedDir } from '../dialogDir';
 import type { SessionMeta, UnifiedMessage } from '@shared/types';
 
 export interface SessionExportResult {
@@ -288,11 +289,14 @@ export async function exportSessionToMarkdown(
   try {
     const options = {
       title: 'Export chat',
-      defaultPath: join(app.getPath('documents'), `${safeFileName(meta.title)}.md`),
+      // Electron 43 起不传 defaultPath 会强制从「下载」目录起且不再记忆上次目录；
+      // 这里默认给「文档」并回填上次导出目录（见 dialogDir 模块注释）。
+      ...withRememberedDir(DialogDirKey.ExportSessionMarkdown, join(app.getPath('documents'), `${safeFileName(meta.title)}.md`)),
       filters: [{ name: 'Markdown', extensions: ['md'] }],
     };
     const result = parent ? await dialog.showSaveDialog(parent, options) : await dialog.showSaveDialog(options);
     if (result.canceled || !result.filePath) return { canceled: true };
+    rememberDirFrom(DialogDirKey.ExportSessionMarkdown, result);
     const markdown = buildSessionMarkdown(meta, messages);
     writeFileSync(result.filePath, markdown, 'utf8');
     return { canceled: false, path: result.filePath, bytes: Buffer.byteLength(markdown, 'utf8') };
