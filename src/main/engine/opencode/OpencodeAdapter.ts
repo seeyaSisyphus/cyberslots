@@ -56,7 +56,7 @@ import type {
 } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
-import { buildToolCard, buildToolContent, type ToolCardOpts } from '../toolCard';
+import { buildToolCard, buildToolContent, syntheticCardId, type ToolCardOpts } from '../toolCard';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { BackgroundLedger } from '../backgroundLedger';
 import { L } from '../../i18n';
@@ -976,7 +976,7 @@ export class OpencodeAdapter implements EngineAdapter {
     const card = buildToolCard(
       {
         turnId: this.turnId,
-        toolCallId: (this.compactionCardId = 'compact-' + Date.now()),
+        toolCallId: (this.compactionCardId = syntheticCardId('compact')),
         title: L('正在压缩上下文', 'Compacting context'),
         toolKind: 'compact',
         status: 'in_progress',
@@ -1458,13 +1458,13 @@ export class OpencodeAdapter implements EngineAdapter {
       // -------------------------------------------- 压缩（v2 事件族）
       case 'session.compaction.started': {
         // **已有在跑的卡就复用它，绝不另建**（2026-10-01 真机实证的孤儿卡缺陷）：
-        // `compact()` 自己会先发一张 `compact-<t1>` 起跑卡（压缩在 v2 是异步 Inbox 项，
-        // 起跑帧由本端发），紧接着引擎又发本事件 —— 旧实现这里再建一张 `compact-<t2>`
-        // 并覆盖 `compactionCardId`，收尾只认 t2，于是 **t1 永久停在 in_progress**
+        // `compact()` 自己会先发一张起跑卡（压缩在 v2 是异步 Inbox 项，
+        // 起跑帧由本端发），紧接着引擎又发本事件 —— 旧实现这里再建一张新卡
+        // 并覆盖 `compactionCardId`，收尾只认新卡，于是 **旧卡永久停在 in_progress**
         //（真机连做两次压缩 → 孤儿 2 张）。引擎**自发**压缩（自动压缩，未经 `compact()`）
         // 时 id 为空，仍照常建卡 —— 两条来路都覆盖。
         if (!this.compactionCardId) {
-          this.compactionCardId = 'compact-' + Date.now();
+          this.compactionCardId = syntheticCardId('compact');
           const card = buildToolCard(
             {
               turnId: this.turnId,
@@ -1642,7 +1642,7 @@ export class OpencodeAdapter implements EngineAdapter {
     const card = buildToolCard(
       {
         turnId: this.turnId,
-        toolCallId: this.compactionCardId || 'compact-' + Date.now(),
+        toolCallId: this.compactionCardId || syntheticCardId('compact'),
         title: ok ? L('已压缩上下文', 'Context compacted') : L('压缩失败', 'Compaction failed'),
         toolKind: 'compact',
         status: ok ? 'completed' : 'failed',

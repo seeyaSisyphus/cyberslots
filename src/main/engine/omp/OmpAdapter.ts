@@ -70,6 +70,7 @@ import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../E
 import {
   SettledTools,
   buildToolCard,
+  syntheticCardId,
   buildToolContent,
   filterLocations,
   isVirtualPath,
@@ -308,6 +309,12 @@ export class OmpAdapter implements EngineAdapter {
   private compactTurnActive = false;
   /** 当前回合是否为 /compact 回合（收拢压缩结果统一格式化发射，防生硬原文流出）。 */
   private compactPromptActive = false;
+  /** 压缩卡的合成 id —— **跨适配器代唯一**（见 toolCard.syntheticCardId），按回合键控：
+   *  起跑/完成帧共享同一 id 配对，换回合自动重新取号。
+   *  为什么不能用 `compact-<turnId>`：适配器代每次唤醒重建、局部 turnId 从 1 重计，
+   *  而消息折叠只按 toolCallId 认卡 —— 撞号会把新压缩并进旧卡（2026-10-02 claude 事故同型）。
+   *  **按回合键控而非依赖 prompt() 复位**：直驱路径与异常早退都不会漏换号。 */
+  private compactCardId: { turnId: number; id: string } | undefined;
   private mode: PermissionMode;
   /** plan 独立开关（与 mode 的审批轴正交）：运行时 ACP set_mode 承载，
    *  不进审批桶；respawn 后由 start 尾部按此重新施加。 */
@@ -786,6 +793,7 @@ export class OmpAdapter implements EngineAdapter {
     // → 死循环。标 background 复用「自发回合不再触压缩」的现有防护。
     const compactTurn = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
     this.compactPromptActive = compactTurn;
+    // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor），此处不预取。
     const turnId = ++this.turnId;
     this.turnUsage.reset();
     this.turnToolCallIds.clear();
@@ -802,7 +810,7 @@ export class OmpAdapter implements EngineAdapter {
       const compactOpen = buildToolCard(
         {
           turnId,
-          toolCallId: 'compact-' + String(turnId),
+          toolCallId: this.compactCardIdFor(),
           title: L('正在压缩上下文…', 'Compacting context…'),
           toolKind: 'compact',
           status: 'in_progress',
@@ -868,7 +876,7 @@ export class OmpAdapter implements EngineAdapter {
           const done = buildToolCard(
             {
               turnId,
-              toolCallId: 'compact-' + String(turnId),
+              toolCallId: this.compactCardIdFor(),
               title: L(t.zh, t.en),
               toolKind: 'compact',
               status: 'completed',
@@ -880,7 +888,7 @@ export class OmpAdapter implements EngineAdapter {
           const done = buildToolCard(
             {
               turnId,
-              toolCallId: 'compact-' + String(turnId),
+              toolCallId: this.compactCardIdFor(),
               title: this.turnTextBuffer.trim(),
               toolKind: 'compact',
               status: 'completed',
@@ -1047,6 +1055,7 @@ export class OmpAdapter implements EngineAdapter {
       this.turnWatchdog.disarm();
       this.promptActive = false;
       this.compactPromptActive = false;
+
       if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
     }
   }
@@ -1064,6 +1073,15 @@ export class OmpAdapter implements EngineAdapter {
    * 空闲或重投窗口耗尽。用户中途停止（cancel）→ 立即放弃重投、由调用方按
    * cancelled 收尾；返回 undefined = 用户已停止。
    */
+  /** 本回合压缩卡 id（起跑/完成同 id 配对；换回合重新取号）。 */
+  private compactCardIdFor(): string {
+    const turnId = this.turnId;
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('compact') };
+    }
+    return this.compactCardId.id;
+  }
+
   private async promptWithBusyRetry(
     client: ClientSideConnection,
     blocks: Array<Record<string, unknown>>,

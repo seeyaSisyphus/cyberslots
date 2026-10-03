@@ -73,6 +73,43 @@ afterEach(async () => {
   for (const adapter of adapters.splice(0)) await adapter.dispose();
 });
 
+describe('dsh 兜底工具卡 id 唯一性（跨适配器代撞号回归）', () => {
+  /** 无 callId 的 tool/call 帧（v4 之前的旧形态 / 异常缺字段）。 */
+  function bareCall(seq: number, name: string): Record<string, unknown> {
+    return wire('tool/call', seq, { turn: 1, step: 1, name, arguments: '{}' });
+  }
+
+  it('★ 两代适配器（局部 turnId 都从 1 起）的兜底卡 id 必须互异 —— 2026-10-02 事故同族', () => {
+    // 旧实现 `call-<turnId>-<name>` / `result-<turnId>` 在代重建后逐字重号，
+    // 而消息折叠只按 toolCallId 认卡 → 新卡被并进旧卡（正文看不到新卡）。
+    const collect = (): string[] => {
+      const h = makeAdapter();
+      (h as unknown as { turnId: number }).turnId = 1; // 两代都从 1 起
+      h.feed(wire('turn/start', 1, { turn: 1 }));
+      h.feed(bareCall(2, 'pwsh'));
+      h.feed(wire('tool/result', 3, { turn: 1, step: 1, message: { id: 'r-3', role: 'tool', content: [{ type: 'text', text: 'out' }] } }));
+      return upserts(h.events).map((c) => c.toolCallId);
+    };
+    const a = collect();
+    const b = collect();
+    expect(a.length).toBeGreaterThan(0);
+    expect(a.every((id) => /^(call|result)-/.test(id))).toBe(true);
+    for (const id of a) expect(b).not.toContain(id); // 跨代不得重号
+  });
+
+  it('兜底 id 不与旧形态同名（call-<数字>-<name> / result-<数字> 不再出现）', () => {
+    const h = makeAdapter();
+    (h as unknown as { turnId: number }).turnId = 7;
+    h.feed(wire('turn/start', 1, { turn: 1 }));
+    h.feed(bareCall(2, 'pwsh'));
+    h.feed(wire('tool/result', 3, { turn: 1, step: 1, message: { id: 'r-3', role: 'tool', content: [{ type: 'text', text: 'out' }] } }));
+    const ids = upserts(h.events).map((c) => c.toolCallId);
+    for (const id of ids) {
+      expect(id).not.toMatch(/^call-\d+-/);
+      expect(id).not.toMatch(/^result-\d+$/);
+    }
+  });
+});
 describe('dsh 工具卡对账（session-format v4）', () => {
   const callId = 'call_00_ET_fYz3C4EUqLQzvSKFAHjl2282';
 

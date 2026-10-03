@@ -265,6 +265,41 @@ describe('dsh protocol（0.1.3+ wire 面）', () => {
       .toMatchObject({ kind: 'unknown', frameType: 'event:future/thing' });
   });
 
+  // 动态工作流四事件（运行树唯一载体）：实测载荷逐字（会话 session-a9e6949b）。
+  it('★ tool-workflow/* 四事件归一化（含成员序号与外层日志 seq 不撞键）', () => {
+    const at = (event: unknown) => normalizeFollowItem('ses1', { type: 'event', event });
+    expect(at({ type: 'tool-workflow/run-start', seq: 1074, time: 1, data: { runId: 'r1', name: 'audit' } }))
+      .toMatchObject({ kind: 'workflowRunStart', sessionId: 'ses1', runId: 'r1', name: 'audit', seq: 1074 });
+    // 载荷 seq=2 是**成员序号**，必须落到 memberSeq；外层日志 seq=1082 落到 seq（不互相覆写）。
+    expect(at({ type: 'tool-workflow/agent-start', seq: 1082, time: 2, data: { runId: 'r1', seq: 2, label: 'audit 35', phase: 'Per-version audit', childId: 'c1' } }))
+      .toMatchObject({ kind: 'workflowAgentStart', sessionId: 'ses1', runId: 'r1', memberSeq: 2, label: 'audit 35', phase: 'Per-version audit', childId: 'c1', seq: 1082 });
+    expect(at({ type: 'tool-workflow/agent-end', seq: 1093, time: 3, data: { runId: 'r1', seq: 2, outcome: 'failed' } }))
+      .toMatchObject({ kind: 'workflowAgentEnd', sessionId: 'ses1', runId: 'r1', memberSeq: 2, outcome: 'failed', seq: 1093 });
+    expect(at({ type: 'tool-workflow/run-end', seq: 1144, time: 4, data: { runId: 'r1', stopReason: 'error' } }))
+      .toMatchObject({ kind: 'workflowRunEnd', sessionId: 'ses1', runId: 'r1', stopReason: 'error', seq: 1144 });
+  });
+
+  it('★ tool-workflow/* 缺关键字段降级 unknown（不静默）', () => {
+    const at = (event: unknown) => normalizeFollowItem('ses1', { type: 'event', event });
+    expect(at({ type: 'tool-workflow/run-start', seq: 1, time: 1, data: { name: 'no-run-id' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/run-start:no-runId' });
+    expect(at({ type: 'tool-workflow/agent-start', seq: 2, time: 2, data: { runId: 'r1', label: 'x' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/agent-start:bad-payload' });
+    expect(at({ type: 'tool-workflow/agent-end', seq: 3, time: 3, data: { runId: 'r1' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/agent-end:bad-payload' });
+    expect(at({ type: 'tool-workflow/run-end', seq: 4, time: 4, data: { stopReason: 'completed' } }))
+      .toMatchObject({ kind: 'unknown', frameType: 'event:tool-workflow/run-end:no-runId' });
+  });
+
+  it('agent-start 无 phase：不塞 phaseTitle 键（缺失与空串可判）', () => {
+    const evt = normalizeFollowItem('ses1', {
+      type: 'event',
+      event: { type: 'tool-workflow/agent-start', seq: 9, time: 1, data: { runId: 'r1', seq: 1, label: 'solo', childId: 'c9' } },
+    });
+    expect(evt).toMatchObject({ kind: 'workflowAgentStart', memberSeq: 1, childId: 'c9' });
+    expect((evt as { phase?: string }).phase).toBeUndefined();
+  });
+
   // dsh goal（长任务模式）：`goal/change` 全量快照 → goal.update。
   it('goal/change create：归一为 goal 快照（phase → status 直传）', () => {
     expect(normalizeFollowItem('ses1', {

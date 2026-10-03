@@ -350,6 +350,27 @@ export type DshNormalizedEvent =
    *  **整表替换**（last-write-wins，无 id / 无稳定身份）→ 空数组 = 清空清单。
    *  映射到 CyberSlots 的 `plan.update`（待办行条），与其余 5 家引擎的 todo 工具同构。 */
   | { kind: 'todoWrite'; sessionId: string; todos: Array<{ content: string; status: 'pending' | 'in_progress' | 'completed' }>; seq?: number }
+  /** dsh 动态工作流（`workflow` 工具）的四条**持久**会话事件 —— 一次 run 的运行树
+   *  唯一载体（dsh 自家 ui-workflow-run 也只认这四条）。与 Claude 的 `workflow_agent`
+   *  快照不同：这里只有 label/phase/seq/childId/outcome，无 tokens/model 等富字段
+   *  （补全需另读子会话 childId）。四条**均无 callId** —— 与发起它的 `tool/call`
+   *  关联靠「`run-start` 紧邻 `tool/call` 之后落盘 + name 逐字相等」（实测 seq
+   *  740→741 之间无其它事件），台账在 DshAdapter。
+   *
+   *  事件族（`tool-workflow/*`，log-only 非 surface，只走 follow 不走 page）：
+   *  - `run-start{runId,name}` —— 开一条顶层 run 记录；
+   *  - `agent-start{runId,seq,label,phase?,childId}` —— 一个成员已发布；
+   *  - `agent-end{runId,seq,outcome}` —— 该成员结算（seq 回指 agent-start）；
+   *  - `run-end{runId,stopReason}` —— run 收尾。
+   *  仅**顶层**调用落盘（子代理内发起的 workflow 不落盘）。
+   *
+   *  ⚠ 载荷里的 `seq` 是**成员序号**（agent-start/agent-end 用它配对），与本类型
+   *  外层携带的**日志 seq**（由 `normalizeWireEvent` 注入）同名不同义 —— 故成员序号
+   *  归一为 `memberSeq`，避免被外层 seq 覆写。 */
+  | { kind: 'workflowRunStart'; sessionId: string; runId: string; name: string; seq?: number }
+  | { kind: 'workflowAgentStart'; sessionId: string; runId: string; memberSeq: number; label: string; phase?: string; childId: string; seq?: number }
+  | { kind: 'workflowAgentEnd'; sessionId: string; runId: string; memberSeq: number; outcome: string; seq?: number }
+  | { kind: 'workflowRunEnd'; sessionId: string; runId: string; stopReason: string; seq?: number }
   /** 逻辑流自身的错误/终结帧（impl 中途崩溃、session-not-found 等）。 */
   | { kind: 'streamError'; sessionId?: string; message: string }
   /** 未知帧 / 未知会话事件 / 未知 chunk — 调用方记 compatAudit。 */
@@ -596,6 +617,43 @@ function normalizeSessionEvent(sessionId: string, event: Record<string, unknown>
       return normalizeGoalChange(sessionId, data);
     case 'todo/write':
       return normalizeTodoWrite(sessionId, event, data);
+    // 动态工作流四事件（运行树唯一载体）：全部浅读，缺关键字段则降级 unknown
+    // （不静默 —— 静默会让「运行树不出来」在 compatAudit 里毫无痕迹）。
+    case 'tool-workflow/run-start': {
+      const runId = strOr(data.runId) ?? '';
+      if (!runId) return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/run-start:no-runId', raw: event };
+      return { kind: 'workflowRunStart', sessionId, runId, name: strOr(data.name) ?? '' };
+    }
+    case 'tool-workflow/agent-start': {
+      const runId = strOr(data.runId) ?? '';
+      const childId = strOr(data.childId) ?? '';
+      const memberSeq = numOr(data.seq);
+      if (!runId || !childId || memberSeq === undefined) {
+        return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/agent-start:bad-payload', raw: event };
+      }
+      return {
+        kind: 'workflowAgentStart',
+        sessionId,
+        runId,
+        memberSeq,
+        label: strOr(data.label) ?? '',
+        ...(strOr(data.phase) === undefined ? {} : { phase: strOr(data.phase) }),
+        childId,
+      };
+    }
+    case 'tool-workflow/agent-end': {
+      const runId = strOr(data.runId) ?? '';
+      const memberSeq = numOr(data.seq);
+      if (!runId || memberSeq === undefined) {
+        return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/agent-end:bad-payload', raw: event };
+      }
+      return { kind: 'workflowAgentEnd', sessionId, runId, memberSeq, outcome: strOr(data.outcome) ?? '' };
+    }
+    case 'tool-workflow/run-end': {
+      const runId = strOr(data.runId) ?? '';
+      if (!runId) return { kind: 'unknown', sessionId, frameType: 'event:tool-workflow/run-end:no-runId', raw: event };
+      return { kind: 'workflowRunEnd', sessionId, runId, stopReason: strOr(data.stopReason) ?? '' };
+    }
     default:
       if (KNOWN_IGNORED_SESSION_EVENTS.has(type)) return null;
       return { kind: 'unknown', sessionId, frameType: `event:${type}`, raw: event };

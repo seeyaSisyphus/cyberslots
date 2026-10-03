@@ -37,7 +37,7 @@ import { ASK_BACK_OPTION_ID } from '@shared/types';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { cleanGoalObjective } from '@shared/goal';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -241,6 +241,13 @@ export class KimiKapAdapter implements EngineAdapter {
   private bgTurn: { engineTurnId: number; localTurn: number } | undefined;
   /** 手动 compact 的合成回合（compaction.* 事件无 turn 边界）。 */
   private compactTurn: number | undefined;
+  /** 压缩卡的合成 id —— **每次压缩唯一**（见 toolCard.syntheticCardId），按回合键控：
+   *  起跑/完成/取消帧共享同一 id 配对，换回合自动重新取号。
+   *  为什么不能用常量 `kap-compact-turn`：消息折叠只按 toolCallId 认卡（跨回合配对是
+   *  刻意契约）—— 同一会话第二次压缩会把新数据并进第一张旧卡，正文里看不到新卡
+   *  （2026-10-02 claude 撞号事故同型）。
+   *  **按回合键控而非依赖收尾复位**：blocked/cancelled 等分支不保证走复位。 */
+  private compactCardId: { turnId: number; id: string } | undefined;
   /** 引擎后台任务挂起账本（background.task.* 精确链路）：存活任务数 / 已完成但
    *  结果接续回合尚未开始的任务数 —— 计数算术、广播快照与兜底保鲜期定时器的
    *  唯一实现见 `../backgroundLedger`；事件契约与「消停」延迟语义见 types.ts 的
@@ -1637,6 +1644,8 @@ export class KimiKapAdapter implements EngineAdapter {
           // 同样认领一个待接续结果（护 0，见 turn.started 分支注释）。
           this.bg.claimPending();
           this.compactTurn = ++this.turnId;
+          // 本张压缩卡取新号：跨代/跨次唯一，防并进历史卡。
+          // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor）。
           this.emit({ type: 'turn.started', turnId: this.compactTurn });
           this.emit({ type: 'session.status', status: 'running' });
           // 进度反馈走完成态工具行而非 text.delta：正文会触发 trackTurnText
@@ -1645,7 +1654,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.compactTurn,
-              toolCallId: 'kap-compact-turn',
+              toolCallId: this.compactCardIdFor(),
               title: L('正在压缩上下文…', 'Compacting context…'),
               toolKind: 'compact',
               status: 'in_progress',
@@ -1667,7 +1676,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.compactTurn,
-              toolCallId: 'kap-compact-turn',
+              toolCallId: this.compactCardIdFor(),
               title: L(t.zh, t.en),
               toolKind: 'compact',
               status: 'completed',
@@ -1677,6 +1686,7 @@ export class KimiKapAdapter implements EngineAdapter {
           if (card) this.emit(card);
           this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
+          // （id 按回合键控，无需手工复位）
           // 合成回合收尾：同清在途转录节流定时器。
           this.cancelSubagentCoalescers();
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
@@ -1688,7 +1698,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.turnId,
-              toolCallId: 'kap-compact-' + String(this.turnId),
+              toolCallId: syntheticCardId('kap-compact'),
               title: L(t.zh, t.en),
               toolKind: 'compact',
               status: 'completed',
@@ -1708,7 +1718,7 @@ export class KimiKapAdapter implements EngineAdapter {
           const card = buildToolCard(
             {
               turnId: this.compactTurn,
-              toolCallId: 'kap-compact-turn',
+              toolCallId: this.compactCardIdFor(),
               title: L('上下文压缩未执行（引擎端取消）', 'Context compaction was not performed (cancelled engine-side)'),
               toolKind: 'other',
               status: 'completed',
@@ -1718,6 +1728,7 @@ export class KimiKapAdapter implements EngineAdapter {
           if (card) this.emit(card);
           this.emit({ type: 'turn.ended', turnId: this.compactTurn, stopReason: 'background', backgroundKind: 'compact', backgroundPending: this.hasBackgroundPending() });
           this.compactTurn = undefined;
+          // （id 按回合键控，无需手工复位）
           // 合成回合收尾：同清在途转录节流定时器。
           this.cancelSubagentCoalescers();
           if (!this.active && !this.bgTurn) this.emit({ type: 'session.status', status: 'idle' });
@@ -2070,6 +2081,15 @@ export class KimiKapAdapter implements EngineAdapter {
         })),
       ],
     });
+  }
+
+  /** 本回合压缩卡 id（起跑/完成/取消同 id 配对；换回合重新取号）。 */
+  private compactCardIdFor(): string {
+    const turnId = this.compactTurn ?? this.turnId;
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('kap-compact') };
+    }
+    return this.compactCardId.id;
   }
 
   private async refreshStatus(): Promise<void> {

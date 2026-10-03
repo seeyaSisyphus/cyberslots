@@ -426,6 +426,27 @@ describe('OpencodeAdapter 压缩卡（v2 事件族）', () => {
     await a.adapter.dispose();
   });
 
+  it('★ 两次压缩（含同毫秒）绝不共用同一卡 id —— 墙钟 id 撞号回归', async () => {
+    // 旧实现 `'compact-' + Date.now()`：同一毫秒内的两次压缩（收尾清态后紧接引擎自发
+    // 压缩）会取到同一 id，被 messageFold 并成一张卡（正文看不到第二张）。
+    // 用假时钟把两次压缩压进**同一毫秒**，随机 id 下仍必须互异。
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-10-02T10:41:00.000Z'));
+      const a = makeAdapter();
+      (a.adapter as unknown as { sessionID: string }).sessionID = S;
+      a.as.onSse(sse('session.compaction.started', withSid({ reason: 'manual' })));
+      a.as.onSse(sse('session.compaction.ended', withSid({ reason: 'manual', tokens: { input: 10, output: 1, reasoning: 0, cache: { read: 0, write: 0 } } })));
+      a.as.onSse(sse('session.compaction.started', withSid({ reason: 'auto' })));
+      const cards = upserts(a.events).filter((e) => e.toolKind === 'compact');
+      const ids = [...new Set(cards.map((e) => e.toolCallId))];
+      expect(ids).toHaveLength(2); // 两次压缩两张卡（不并卡）
+      for (const id of ids) expect(id).toMatch(/^compact-[0-9a-f-]{36}$/);
+      await a.adapter.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
   it('compaction.failed → failed 收尾帧', async () => {
     const a = makeAdapter();
     (a.adapter as unknown as { sessionID: string }).sessionID = S;

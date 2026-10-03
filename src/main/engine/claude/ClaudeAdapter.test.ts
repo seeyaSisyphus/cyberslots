@@ -985,6 +985,7 @@ describe('ClaudeAdapter system prompt 注入（--append-system-prompt）', () =>
  */
 type CompactInternals = AdapterInternals & {
   compactPromptActive: boolean;
+  compactStatusSeen: boolean;
   lastContextSize: number;
   lastApiInputTokens: number;
   turnId: number;
@@ -1233,7 +1234,11 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
     const { as, events } = makeCompactAdapter();
     const internals = as as unknown as CompactCloseInternals;
     openCompactCard(internals);
-    expect(compactCards(events)).toMatchObject([{ toolCallId: 'compact-9', status: 'in_progress' }]);
+    const open = compactCards(events);
+    expect(open).toMatchObject([{ status: 'in_progress' }]);
+    // 合成 id 必须跨适配器代唯一（随机取号）：只钉「同轮四帧同 id」契约，不钉字面量。
+    const cardId = open[0]!.toolCallId;
+    expect(cardId).toMatch(/^compact-[0-9a-f-]{36}$/);
 
     as.handleLine(line({
       type: 'result',
@@ -1245,7 +1250,7 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
     }));
 
     const cards = compactCards(events);
-    expect(cards.at(-1)).toMatchObject({ toolCallId: 'compact-9', status: 'failed', title: '上下文压缩失败' });
+    expect(cards.at(-1)).toMatchObject({ toolCallId: cardId, status: 'failed', title: '上下文压缩失败' });
     // 进行中帧只此一帧，之后必被终态覆盖（渲染层 upsert 同 id）
     expect(cards.filter((c) => c.status === 'in_progress')).toHaveLength(1);
   });
@@ -1254,6 +1259,7 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
     const { as, events } = makeCompactAdapter();
     const internals = as as unknown as CompactCloseInternals;
     openCompactCard(internals);
+    const cardId = compactCards(events)[0]!.toolCallId;
     // 环上是另一条路由的陈旧读数（2026-09-30 实测同会话两条路由差 1.86×）。
     as.lastContextSize = 1_048_576;
     as.lastApiInputTokens = 602_400;
@@ -1270,7 +1276,7 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
 
     const cards = compactCards(events);
     expect(cards.map((c) => c.status)).toEqual(['in_progress', 'failed']);
-    expect(cards.at(-1)).toMatchObject({ toolCallId: 'compact-9', status: 'failed', title: '上下文压缩失败' });
+    expect(cards.at(-1)).toMatchObject({ toolCallId: cardId, status: 'failed', title: '上下文压缩失败' });
     // 拒收文案里的 token 数是这份路由下唯一可信的上下文真值 → 回灌占用环
     //（size 交 0，窗口由 SessionManager 补齐，与 provider error 收口同口径）。
     const ups = usageUpdates(events);
@@ -1287,11 +1293,105 @@ describe('ClaudeAdapter compact 卡兜底收尾', () => {
     const { as, events } = makeCompactAdapter();
     const internals = as as unknown as CompactCloseInternals;
     openCompactCard(internals);
+    const open = compactCards(events);
+    const cardId = open[0]!.toolCallId;
     as.handleLine(line({ type: 'result', subtype: 'success', is_error: false, session_id: 's-x', usage: { input_tokens: 10, output_tokens: 5 } }));
 
-    expect(compactCards(events).at(-1)).toMatchObject({ toolCallId: 'compact-9', status: 'canceled', title: '未发生压缩' });
+    expect(compactCards(events).at(-1)).toMatchObject({ toolCallId: cardId, status: 'canceled', title: '未发生压缩' });
   });
 
+  it('★ 两次压缩（模拟适配器代重建后局部 turnId 重计）绝不共用同一卡 id —— 2026-10-02 事故回归', () => {
+    // 事故形态：适配器代重建后局部 turnId 从 1 重计，`compact-<turnId>` 撞上几天前
+    // 的旧卡；messageFold 只按 toolCallId 认卡 → 新压缩被并进旧卡、正文看不到新卡。
+    // 这里用两个独立适配器实例（各自局部 turnId 都从 1 起）模拟两代。
+    const first = makeCompactAdapter();
+    const fi = first.as as unknown as CompactCloseInternals;
+    fi.promptActive = true;
+    fi.compactPromptActive = true;
+    fi.turnId = 1;
+    fi.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    fi.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    const idA = compactCards(first.events)[0]!.toolCallId;
+
+    const second = makeCompactAdapter();
+    const si = second.as as unknown as CompactCloseInternals;
+    si.promptActive = true;
+    si.compactPromptActive = true;
+    si.turnId = 1; // 同局部号 —— 旧实现必然撞号
+    si.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    si.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    const idB = compactCards(second.events)[0]!.toolCallId;
+
+    expect(idA).not.toBe(idB);
+    // 两代的同轮四帧仍各自同 id 配对（in_progress → completed 就地刷新）。
+    expect(compactCards(first.events).map((c) => c.toolCallId)).toEqual([idA, idA]);
+    expect(compactCards(second.events).map((c) => c.toolCallId)).toEqual([idB, idB]);
+    void first.adapter; void second.adapter;
+  });
+  it('★ auto-compact：换回合（turnId 递增）必须换号（防跨回合并卡）', () => {
+    const { as, events } = makeCompactAdapter();
+    as.lastContextSize = 1_000_000;
+    as.compactPromptActive = false;
+    as.turnId = 7;
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    as.turnId = 8;
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 500_000, post_tokens: 5_000 } }));
+    const ids = compactCards(events).map((c) => c.toolCallId);
+    expect(ids).toHaveLength(2);
+    expect(ids[0]).not.toBe(ids[1]);
+    expect(ids.every((id) => /^auto-compact-[0-9a-f-]{36}$/.test(id))).toBe(true);
+  });
+  it('★ auto-compact：同回合 boundary + result 双至必须并成一张卡（同 id），且与手动卡不共用 id', () => {
+    // 契约（见 ClaudeAdapter.autoCompactCardIdFor 注释）：自动压缩走普通回合，无配对
+    // 回合边界，但 CLI 变体可能同回合双发 compact_boundary 与 compact_result ——
+    // 若每帧新取号就会刷出两张卡（旧实现的 `auto-compact-<turnId>` 同回合天然同号）。
+    const { as, events } = makeCompactAdapter();
+    as.lastContextSize = 1_000_000;
+    as.compactPromptActive = false; // 普通回合内引擎自发压缩
+    as.turnId = 4;
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    as.handleLine(line({ type: 'system', subtype: 'compact_result', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    const autoIds = compactCards(events).map((c) => c.toolCallId);
+    expect(autoIds).toHaveLength(2);
+    expect(autoIds[0]).toBe(autoIds[1]); // 同回合双帧并一张卡
+    expect(autoIds[0]).toMatch(/^auto-compact-[0-9a-f-]{36}$/);
+
+    // 手动卡命名空间必须独立：把同一实例切到手动压缩回合，取号不得与 auto 相同。
+    as.compactPromptActive = true;
+    as.compactStatusSeen = false;
+    as.turnId = 5;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    const manualIds = compactCards(events).map((c) => c.toolCallId);
+    const lastManual = manualIds[manualIds.length - 1]!;
+    expect(lastManual).toMatch(/^compact-[0-9a-f-]{36}$/);
+    expect(lastManual).not.toBe(autoIds[0]);
+  });
+  it('★ 同一适配器实例内连续两次压缩（turnId 递增）也必须换新卡 id —— 键控回归锚点', () => {
+    // 为什么单列：上一条用例用两个**独立实例**，即使实现退化成「字段只取号一次、
+    // 从不换号」（memo 不按 turnId 键控），两实例各持自己的字段仍会取到不同 id ——
+    // 假绿。只有**同一实例 + turnId 递增**这条路径能钉死「换回合必须换号」。
+    const { as, events } = makeCompactAdapter();
+    const internals = as as unknown as CompactCloseInternals;
+    internals.promptActive = true;
+    internals.compactPromptActive = true;
+
+    internals.turnId = 1;
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 900_000, post_tokens: 9_000 } }));
+    const firstIds = compactCards(events).map((c) => c.toolCallId);
+
+    internals.turnId = 2; // 下一回合（真实路径由 prompt() 的 ++turnId 推进）
+    internals.compactStatusSeen = false; // prompt() 每回合复位该闩（直驱 handleLine 需手工镜像）
+    as.handleLine(line({ type: 'system', subtype: 'status', status: 'compacting' }));
+    as.handleLine(line({ type: 'system', subtype: 'compact_boundary', compact_metadata: { pre_tokens: 564_395, post_tokens: 7_511 } }));
+    const all = compactCards(events);
+    const secondIds = all.slice(firstIds.length).map((c) => c.toolCallId);
+
+    expect(firstIds).toEqual([firstIds[0], firstIds[0]]); // 同回合两帧同 id
+    expect(secondIds).toEqual([secondIds[0], secondIds[0]]);
+    expect(secondIds[0]).not.toBe(firstIds[0]); // 换回合必须换号（撞号即本缺陷）
+    void internals;
+  });
   it('正常压缩路径不被兜底覆盖：compact_boundary 的完成帧是最后一帧', () => {
     const { as, events } = makeCompactAdapter();
     const internals = as as unknown as CompactCloseInternals;

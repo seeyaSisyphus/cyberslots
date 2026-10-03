@@ -249,6 +249,53 @@ function makeEventAdapter(): { adapter: KimiKapAdapter; as: EventInternals; even
 const upserts = (events: EngineEvent[]) =>
   events.filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert');
 
+describe('KimiKapAdapter 压缩卡 id 唯一性（常量 id 撞号回归）', () => {
+  const compactIds = (events: EngineEvent[]): string[] =>
+    events
+      .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
+      .filter((e) => e.toolKind === 'compact')
+      .map((e) => e.toolCallId);
+
+  it('★ 同一会话连续两次手动压缩必须换号 —— 旧实现用常量 kap-compact-turn，第二次必并进第一张卡', () => {
+    const { as, events } = makeEventAdapter();
+    const idOf = (): string => (as as unknown as { compactCardIdFor(): string }).compactCardIdFor();
+
+    // 第一次压缩回合：起跑 + 完成（同 id 配对）
+    as.onEvent('compaction.started', {});
+    as.onEvent('compaction.completed', { result: { tokensBefore: 1_000, tokensAfter: 500 } });
+    const firstIds = compactIds(events);
+    expect(firstIds.length).toBeGreaterThan(0);
+    expect(new Set(firstIds).size).toBe(1); // 起跑/完成同 id
+    expect(firstIds[0]).toMatch(/^kap-compact-[0-9a-f-]{36}$/);
+
+    // 第二次压缩回合：必须是**新** id（旧实现常量 → 与首次相同，直接红）
+    const before = events.length;
+    as.onEvent('compaction.started', {});
+    as.onEvent('compaction.completed', { result: { tokensBefore: 2_000, tokensAfter: 800 } });
+    const secondIds = compactIds(events.slice(before));
+    expect(secondIds.length).toBeGreaterThan(0);
+    expect(new Set(secondIds).size).toBe(1);
+    expect(secondIds[0]).not.toBe(firstIds[0]);
+    void idOf;
+  });
+
+  it('取消/阻塞分支复用本回合起跑 id（成对收尾，不另起一张卡）', () => {
+    const { as, events } = makeEventAdapter();
+    const upsertsAll = (): Array<{ id: string; toolKind?: string; title?: string }> =>
+      events
+        .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
+        .map((e) => ({ id: e.toolCallId, toolKind: e.toolKind, title: e.title }));
+    as.onEvent('compaction.started', {});
+    const started = upsertsAll();
+    expect(started).toHaveLength(1);
+    as.onEvent('compaction.cancelled', {});
+    const all = upsertsAll();
+    expect(all).toHaveLength(2);
+    // 取消帧就地刷新同一张卡（toolKind 走 'other' 是既有语义：不落在压缩完成态上）。
+    expect(all[1]!.id).toBe(started[0]!.id);
+    expect(all[1]!.toolKind).toBe('other');
+  });
+});
 const agentCallDisplay = { kind: 'agent_call', agent_name: 'explore', prompt: '去调查' };
 
 describe('KimiKapAdapter 子代理卡归并（parentToolCallId）', () => {

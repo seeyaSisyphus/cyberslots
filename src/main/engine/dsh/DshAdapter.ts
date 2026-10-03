@@ -46,9 +46,21 @@ import type {
   PermissionMode,
   PermissionOptionView,
   SubagentTranscriptEntry,
+  WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
+import {
+  isWorkflowToolName,
+  mapWorkflowAgentState,
+  workflowPhaseOf,
+  workflowRunStatusFromTerminal,
+  workflowViewClone,
+  workflowViewRecount,
+  workflowViewSetAgentState,
+  workflowViewStart,
+  workflowViewUpsertAgent,
+} from '../workflowView';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
 import { TurnUsageAccumulator } from '../turnUsage';
@@ -70,6 +82,7 @@ import {
   jobSettlementStatus,
   normalizeSubagentMode,
   numOr,
+  strOr,
   parseCommandExecution,
   parseSessionCreated,
   parseSessionForked,
@@ -186,6 +199,15 @@ interface DshPendingSubagent {
   turnId: number;
 }
 
+/** 已开 workflow 卡、等待 `tool-workflow/run-start` 认领的工具调用。 */
+interface DshPendingWorkflow {
+  callId: string;
+  name: string;
+}
+
+/** 无 phase 的 workflow 成员分组标题（脚本未调 `phase()` 钩子时）。 */
+const WORKFLOW_PHASELESS_TITLE = 'Members';
+
 /** `subagent` 工具的**结果文本**形态（宿主 `tool-subagent` 的 render 逐字产出）：
  *  continuable 模式 = `started subagent <childId>`；one-shot 后台 = `started background subagent job <jobId>`。
  *  jobId 是**后台任务账本 id、不是会话 id**（one-shot 子代理没有子会话）—— 两者必须分开。 */
@@ -269,6 +291,35 @@ export class DshAdapter implements EngineAdapter {
   private readonly pendingSubagents: DshPendingSubagent[] = [];
   /** 子代理**子会话实时流**台账（childId → 流状态；认领即开、收卡即关，见 DshChildStreamState）。 */
   private readonly childStreams = new Map<string, DshChildStreamState>();
+  /** 动态工作流台账（runId → 聚合视图，key 为**发起它的 tool/call 的 callId**）。
+   *
+   *  DSH 的四条 `tool-workflow/*` 持久事件**都不带 callId**，而卡片必须落回那张
+   *  同 callId 的 workflow 工具卡。关联靠实测事实：`run-start` **紧邻**发起它的
+   *  `tool/call` 之后落盘（seq 740→741，其间无其它事件），且 `run-start.name` 与
+   *  `tool/call.arguments.meta.name` 逐字相等。故开卡时把 `{name,callId}` 入
+   *  `pendingWorkflows`，`run-start` 到达时按 name 认领（首个未认领兜底）。
+   *
+   *  子代理内发起的 workflow 不落盘（引擎 `recordsRun = exec.parent === undefined`），
+   *  故这里只会出现顶层 run。 */
+  private readonly workflowViews = new Map<string, WorkflowRunView>();
+  /** 已开卡、等待 `run-start` 认领的 workflow 工具调用（按到达顺序）。 */
+  private readonly pendingWorkflows: DshPendingWorkflow[] = [];
+  /** runId → callId（认领结果；agent-* / run-end 据此回填视图）。 */
+  private readonly workflowRunToCallId = new Map<string, string>();
+  /** runId → 成员序号(memberSeq) → 成员 id（childId）。DSH 的 `agent-end` 只带
+   *  成员序号，须经此映射回落到具体成员改状态。 */
+  private readonly workflowMemberIds = new Map<string, Map<number, string>>();
+  /** 已**认领** workflow 的 callId 集合。用途有二：
+   *  ① `tool/result` 守卫 —— 前台 run 的 `run-end` 在 `finally` 里**先于**工具结算
+   *     落盘（引擎源码 tool-workflow/index.ts:450-479），非 completed 一律 throw 成
+   *     `isError` 结果；若不拦，紧随的 `tool/result` 会把 run-end 写入的终态覆写
+   *     （`messageFold.ts:400` 是 `status: event.status ?? prev.status` 覆盖语义）——
+   *     例如 `run-end(cancelled)` 被翻成 `failed`，或后台模式的 "started in the
+   *     background as job…" 结果（isError=false）把刚开始的 run 提前翻成 `completed`。
+   *  ② 失败清理 —— 脚本校验失败（META_INVALID / 解析失败）时引擎**同步 throw、无
+   *     run-start**，故该 callId 永不在 `workflowRunToCallId` 里，须靠本集合区分
+   *     「未认领（放行收卡 + 摘 pending）」与「已认领（吞 result）」。 */
+  private readonly workflowCallIds = new Set<string>();
   private readonly catalog: DshCatalogService;
   private catalogModels: string[] = [];
 
@@ -394,6 +445,11 @@ export class DshAdapter implements EngineAdapter {
     this.pendingApprovals.clear();
     this.questionFlows.clear();
     this.questionSteps.clear();
+    this.workflowViews.clear();
+    this.pendingWorkflows.length = 0;
+    this.workflowRunToCallId.clear();
+    this.workflowMemberIds.clear();
+    this.workflowCallIds.clear();
     // goal 快照不跨适配器实例存活：新实例的首订会回放快照里的 goal 事件重建
     //（见 followSnapshot 分支的首订例外 —— 不回放则重启后 goal 显示与「停止即暂停」
     // 双双失效）。
@@ -604,6 +660,12 @@ export class DshAdapter implements EngineAdapter {
           } else if (todosProj !== null) {
             this.emit({ type: 'plan.update', turnId: this.turnId, entries: todosProj.map((t) => ({ content: t.content, status: t.status })) });
           }
+          // **工作流不在此回放**：`SessionProjectionMap` 无 workflow 键（源码+实测双证），
+          // 且首订回放 `tool/call` 会违反本分支的既有不变式（「首订不回放历史，本程序
+          // 自有消息存储，回放会重复渲染」）—— 回放会以一张**空** workflow 卡覆盖
+          // 存储里已恢复的完整运行树。故重启恢复依赖 CyberSlots 自有消息存储里的
+          // `content.workflow`（已 emit 的卡内容持久化），运行中的 run 由后续**实时**
+          // 事件继续推进（见 onWorkflowRunStart 的台账在首订时为空这一边界）。
         }
         if (evt.cursor > this.lastSeq) this.lastSeq = evt.cursor;
         // 模型路由投影：未显式选模型时采纳（adoptCurrentModel 的精化来源）。
@@ -715,12 +777,24 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'toolCall': {
         if (!this.turnDone || this.cancelRequested) return;
+        // 兜底 id 用 syntheticCardId（**跨适配器代唯一**）：`call-<turnId>-<name>` /
+        // `result-<turnId>` 会在适配器代重建（局部 turnId 重计）后与历史卡逐字撞号，
+        // 而消息折叠只按 toolCallId 认卡 → 新卡被并进旧卡（2026-10-02 压缩卡事故同族）。
+        // 注意兜底路径**本就无配对语义**（call 与 result 的兜底形态不同名，永远配不上），
+        // 故改成随机 id 不会丢任何配对能力。
         // 0.1.2 起无宿主 presenter view：卡片按原始事件派生（标题 = 工具名，
         // 正文 = 完整参数 JSON；与官方 UI 的客户端侧派生同策略）。
         const args = evt.argumentsText ?? '';
         // 子代理派发走**任务卡**（不是普通工具行）：见 openSubagentCard 的契约注释。
         if (isSubagentToolName(evt.name)) {
-          this.openSubagentCard(evt.callId || `call-${this.turnId}-${evt.name}`, evt.name, args);
+          this.openSubagentCard(evt.callId || syntheticCardId(`call-${evt.name}`), evt.name, args);
+          return;
+        }
+        // 动态工作流（`workflow` 工具）走**聚合卡**：先开一张空 WorkflowCard 并登记
+        // 待认领，真正的运行树由紧随其后的 `tool-workflow/*` 持久事件填充（见
+        // onWorkflowRunStart 等）。标题取 `arguments.meta.name`（与 run-start.name 同源）。
+        if (isWorkflowToolName(evt.name)) {
+          this.openWorkflowCard(evt.callId || syntheticCardId(`call-${evt.name}`), args);
           return;
         }
         // 标题：引擎把工具名当标题，两种形态都要展示清洗 ——
@@ -737,7 +811,7 @@ export class DshAdapter implements EngineAdapter {
         const opened = buildToolCard(
           {
             turnId: this.turnId,
-            toolCallId: evt.callId || `call-${this.turnId}-${evt.name}`,
+            toolCallId: evt.callId || syntheticCardId(`call-${evt.name}`),
             title: inner ?? evt.name,
             toolKind: kind,
             toolName: evt.name,
@@ -755,6 +829,31 @@ export class DshAdapter implements EngineAdapter {
       }
       case 'toolResult': {
         if (!this.turnDone || this.cancelRequested) return;
+        // 动态工作流的工具结算**不得**走通用收卡：
+        //   · 已认领（run-start 到过）→ 运行树的终态由 `run-end` 权威写入，而 dsh 的
+        //     `run-end` 在 finally 里先于工具结算落盘，且非 completed 一律 throw 成
+        //     `isError`（cancelled 也 throw）—— 放行会把 `canceled` 覆写成 `failed`；
+        //     后台模式的 "started in the background…"（isError=false）更会把刚开始的
+        //     run 提前翻成 `completed`（并定格错误的 durationMs）。故**吞掉**。
+        //   · 未认领（脚本校验失败 META_INVALID / 解析失败：引擎同步 throw、无 run-start）
+        //     → 放行走通用收卡（如实失败），并顺手摘除滞留的 pending，否则同名重跑会
+        //     被旧 pending 误认领（见 onWorkflowRunStart）。
+        //  注：**不能**改成「view 仍非终态就放行」的兜底 —— 前台丢 run-end 的结果帧与
+        //  后台模式的 "started…" 回执帧在适配器视角**完全同形**（view 在台账、status 非
+        //  终态、runToCallId 已映射、isError 可为 false），而后台是一等路径
+        //  （`enableRunInBackground` 默认 true）。既不可判，就只能一律吞；run-end 真丢帧
+        //  时由回合中断把卡收敛成 canceled（可接受的降级）。
+        if (this.workflowCallIds.has(evt.callId)) {
+          // 已认领：吞掉这一帧，并**此刻**才摘除守卫（run-end 不能摘 —— 结果帧在
+          // run-end 之后才到，提前摘会让它落进通用收卡、把终态覆写回 failed）。
+          this.workflowCallIds.delete(evt.callId);
+          return;
+        }
+        const pendingIdx = this.pendingWorkflows.findIndex((p) => p.callId === evt.callId);
+        if (pendingIdx >= 0) {
+          this.pendingWorkflows.splice(pendingIdx, 1);
+          this.workflowViews.delete(evt.callId);
+        }
         const meta = isObj(evt.meta) ? evt.meta : undefined;
         // 子代理派发的结果 = `started subagent <childId>` 回执：它**不是执行结果**，
         // 必须原样留作「派发回执」（`receipt: true`），卡仍保持 in_progress 等结算通知。
@@ -762,7 +861,7 @@ export class DshAdapter implements EngineAdapter {
         if (this.settleSubagentDispatch(evt.callId, evt.text, evt.isError)) return;
         const settled = buildToolCard({
           turnId: this.turnId,
-          toolCallId: evt.callId || `result-${this.turnId}`,
+          toolCallId: evt.callId || syntheticCardId('result'),
           status: evt.isError ? 'failed' : 'completed',
           content: buildToolContent({
             text: evt.text ? evt.text.slice(0, 20_000) : undefined,
@@ -773,6 +872,18 @@ export class DshAdapter implements EngineAdapter {
         if (settled) this.emit(settled);
         return;
       }
+      case 'workflowRunStart':
+        this.onWorkflowRunStart(evt);
+        return;
+      case 'workflowAgentStart':
+        this.onWorkflowAgentStart(evt);
+        return;
+      case 'workflowAgentEnd':
+        this.onWorkflowAgentEnd(evt);
+        return;
+      case 'workflowRunEnd':
+        this.onWorkflowRunEnd(evt);
+        return;
       case 'usage':
         this.liveUsageSeen = true;
         this.applyUsage(evt.usage);
@@ -961,6 +1072,143 @@ export class DshAdapter implements EngineAdapter {
     );
     if (opened) this.emit(opened);
     this.pendingSubagents.push({ callId, label: description, turnId: this.turnId });
+  }
+
+  // --------------------------------------------------------- workflow cards
+
+  /**
+   * 开一张**动态工作流聚合卡**（`toolKind: 'workflow'`）。
+   *
+   * 渲染层 `WorkflowCard` 的判据是 `toolKind==='workflow' || toolName==='workflow'`
+   * （DSH 工具名恰为 `workflow`，故本就走聚合卡），卡面数据全取 `content.workflow`
+   * —— 这里先给一张空视图占位（与 Claude 引擎同形），真正运行树由紧随的
+   * `tool-workflow/*` 持久事件填充。标题取 `arguments.meta.name`（与 `run-start.name` 同源）。
+   */
+  private openWorkflowCard(callId: string, argsText: string): void {
+    if (!callId) return;
+    const parsed = parseJsonObject(argsText);
+    const meta = isObj(parsed?.meta) ? parsed.meta : undefined;
+    const name = strOr(meta?.name) ?? 'workflow';
+    const description = strOr(meta?.description);
+    const view = workflowViewStart(name, description);
+    this.workflowViews.set(callId, view);
+    this.pendingWorkflows.push({ callId, name });
+    this.emitWorkflow(callId);
+  }
+
+  /**
+   * `tool-workflow/run-start` → 认领待派发的 workflow 卡并把 runId 记账。
+   *
+   * 关联判据**两级**（载荷无 callId）：① `name === pendingWorkflows[].name`（实测
+   * `run-start.name` 与 `tool/call.arguments.meta.name` 逐字相等）；② 兜底取最早未认领。
+   */
+  private onWorkflowRunStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunStart' }>): void {
+    const at = this.pendingWorkflows.findIndex((p) => p.name === evt.name);
+    const idx = at >= 0 ? at : 0;
+    const pending = this.pendingWorkflows[idx];
+    if (!pending) {
+      // 无对应卡：首订窗口外 / 跨代重建（本程序不在首订回放 workflow，见 followSnapshot）。
+      // **不静默丢** —— 否则「卡停在 in_progress」类报障在日志里毫无痕迹。
+      compatAudit.record('dsh', 'unknown-event', 'workflow-run-start:unclaimed', evt.runId);
+      return;
+    }
+    this.pendingWorkflows.splice(idx, 1);
+    this.workflowRunToCallId.set(evt.runId, pending.callId);
+    this.workflowCallIds.add(pending.callId);
+    this.workflowMemberIds.set(evt.runId, new Map());
+    const view = this.workflowViews.get(pending.callId);
+    if (view && evt.name) view.name = evt.name;
+    this.emitWorkflow(pending.callId);
+  }
+
+  /** `tool-workflow/agent-start` → 按 phase 分组 push 成员并记账 memberSeq→childId。 */
+  private onWorkflowAgentStart(evt: Extract<DshNormalizedEvent, { kind: 'workflowAgentStart' }>): void {
+    const callId = this.workflowRunToCallId.get(evt.runId);
+    if (!callId) return;
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    // 无 phase 的成员（脚本未用 `phase()` 钩子）归入一个稳定分组 —— 直接用空串会让
+    // 渲染层出现一行只有 chevron + 计数、没有标题的空白分组头（`MessageItem.tsx`
+    // 的 `{phase.title}` 是原样渲染、无占位兜底）。Claude 侧同款问题用 `Phase N` 兜底。
+    const phase = workflowPhaseOf(view, evt.phase || WORKFLOW_PHASELESS_TITLE);
+    workflowViewUpsertAgent(phase, {
+      id: evt.childId,
+      label: evt.label,
+      ...(evt.phase === undefined ? {} : { phaseTitle: evt.phase }),
+      state: 'running',
+    });
+    this.workflowMemberIds.get(evt.runId)?.set(evt.memberSeq, evt.childId);
+    workflowViewRecount(view);
+    this.emitWorkflow(callId);
+  }
+
+  /** `tool-workflow/agent-end` → 按 memberSeq 回找成员改状态。 */
+  private onWorkflowAgentEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowAgentEnd' }>): void {
+    const callId = this.workflowRunToCallId.get(evt.runId);
+    if (!callId) return;
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    const memberId = this.workflowMemberIds.get(evt.runId)?.get(evt.memberSeq);
+    if (!memberId) return;
+    workflowViewSetAgentState(view, memberId, mapWorkflowAgentState(evt.outcome));
+    workflowViewRecount(view);
+    this.emitWorkflow(callId);
+  }
+
+  /** `tool-workflow/run-end` → 终态收尾并清台账（卡保留，不回收）。 */
+  private onWorkflowRunEnd(evt: Extract<DshNormalizedEvent, { kind: 'workflowRunEnd' }>): void {
+    const callId = this.workflowRunToCallId.get(evt.runId);
+    if (!callId) {
+      // 跨代重建（run-start 是过去事件、不会重投）时唯一能留下痕迹的观测点 ——
+      // run-start 的 unclaimed 审计覆盖不到此场景。记一条便于排查「卡停在 in_progress」。
+      compatAudit.record('dsh', 'unknown-event', 'workflow-run-end:unmapped', evt.runId);
+      return;
+    }
+    const view = this.workflowViews.get(callId);
+    if (view) {
+      const terminal = evt.stopReason === 'completed' || evt.stopReason === 'cancelled' ? evt.stopReason : 'error';
+      view.status = workflowRunStatusFromTerminal(terminal);
+      if (terminal === 'error') view.error = view.error ?? 'workflow run failed';
+      // 收尾修复：run-end 是权威终态，此后不应再有 agent-end 到达（引擎在 run-end
+      // 前先 settle 全部成员 —— 前台 finally 与后台 job done 都是 `await run.dispose()`
+      // 落盘成员结局之后才 recorder.finish）。仍停在 running/queued 的成员 = 其
+      // agent-end 帧丢失 → 按 **run 终态三态**收口：completed→done、cancelled→cancelled、
+      // error→failed。不一律猜 failed —— 帧丢失时成员几乎必然已完成，标红叉会误导。
+      // （queued 只可能来自 agent-end 带未知 outcome 词表的词表漂移场景，同形收口。）
+      const settledState = terminal === 'completed' ? 'done' : terminal === 'cancelled' ? 'cancelled' : 'failed';
+      for (const phase of view.phases) {
+        for (const agent of phase.agents) {
+          if (agent.state === 'running' || agent.state === 'queued') agent.state = settledState;
+        }
+      }
+      workflowViewRecount(view);
+      this.emitWorkflow(callId);
+    }
+    this.workflowRunToCallId.delete(evt.runId);
+    this.workflowMemberIds.delete(evt.runId);
+    // 卡内容已在 emitWorkflow 里深拷贝落库，台账无需留存 —— 长会话不积累整棵运行树。
+    // **注意不摘 `workflowCallIds`**：守卫须活到紧随的 `tool/result` 被吞掉为止
+    //（结果帧在 run-end 之后才到），摘除在 toolResult 分支完成。
+    this.workflowViews.delete(callId);
+  }
+
+  /** 把聚合视图作为一帧 tool.upsert 发出去（标题/状态/内容与 Claude 引擎同形）。 */
+  private emitWorkflow(callId: string): void {
+    const view = this.workflowViews.get(callId);
+    if (!view) return;
+    const card = buildToolCard(
+      {
+        turnId: this.turnId,
+        toolCallId: callId,
+        title: view.name,
+        toolKind: 'workflow',
+        toolName: 'workflow',
+        status: view.status,
+        content: buildToolContent({ workflow: workflowViewClone(view) }),
+      },
+      { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
+    );
+    if (card) this.emit(card);
   }
 
   /**
@@ -2011,6 +2259,8 @@ function withDeadline<T>(p: Promise<T>, ms: number, onTimeout: () => Error): Pro
 /** 工具种类按名兜底（0.1.2 起无 view.kind 词表可透传）。 */
 function mapToolKind(name: string): string {
   const t = name.toLowerCase();
+  // 注：`workflow` 不在此判定 —— 唯一调用点（toolCall case）在 `isWorkflowToolName`
+  // 早退之后，workflow 卡由 openWorkflowCard 直接以 toolKind:'workflow' 建，走不到这里。
   if (t.includes('bash') || t.includes('shell') || t.includes('pwsh')) return 'execute';
   if (t.includes('edit') || t.includes('write') || t.includes('patch')) return 'edit';
   if (t.includes('grep') || t.includes('glob')) return 'search';

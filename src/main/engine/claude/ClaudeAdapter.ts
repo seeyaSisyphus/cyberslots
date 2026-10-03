@@ -60,7 +60,6 @@ import type {
   SubagentProgressEvent,
   ToolCallContent,
   UsageInfo,
-  WorkflowAgentState,
   WorkflowRunView,
 } from '@shared/types';
 import { ASK_BACK_OPTION_ID } from '@shared/types';
@@ -70,7 +69,15 @@ import { builtinAgentEnvOverrides, builtinAgentSwitchKey, engineBuiltinAgent, en
 import { shellCommandTitle } from '@shared/shellCommand';
 import { stripGatewaySegments } from '@shared/modelName';
 import type { EngineAdapter, EngineEventSink, InFlightUsageSnapshot } from '../EngineAdapter';
-import { buildToolCard, buildToolContent } from '../toolCard';
+import { buildToolCard, buildToolContent, syntheticCardId } from '../toolCard';
+import {
+  isWorkflowToolName,
+  mapWorkflowAgentState,
+  workflowViewClone,
+  workflowViewRecount,
+  workflowViewStart,
+  workflowViewUpsertAgent,
+} from '../workflowView';
 import { parseContextOverflowError } from '../contextOverflowError';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
 import { BackgroundLedger } from '../backgroundLedger';
@@ -306,6 +313,18 @@ export class ClaudeAdapter implements EngineAdapter {
    *  （2026-09-30 事故：手机端一直显示压缩中，落库卡在 in_progress，
    *  直到应用重启才被加载期收敛成 canceled）。 */
   private compactCardSettled = true;
+  /** 手动压缩卡的合成 id —— **跨适配器代唯一**（见 toolCard.syntheticCardId），
+   *  且按回合键控：四帧（in_progress / failed / completed / finishTurn 兜底）共享
+   *  同一 id 配对，换回合即自动重新取号。
+   *  为什么不能用 `compact-<turnId>`：适配器代每次唤醒重建、局部 turnId 从 1 重计，
+   *  而消息折叠只按 toolCallId 认卡（跨回合配对是刻意契约）—— 撞号会把新压缩
+   *  并进几天前的旧卡（2026-10-02 实测事故）。
+   *  **按回合键控而非依赖收尾复位**：finishTurn 有无回合早退分支，靠「轮末清空」
+   *  在早退路径上会漏清、把 id 泄漏给下一回合（键控让这条路径不存在）。 */
+  private compactCardId: { turnId: number; id: string } | undefined;
+  /** 引擎**自动**压缩卡（普通回合内触发，无配对回合边界）的合成 id —— 同回合内
+   *  复用（compact_boundary 与 compact_result 双至仍并一张卡），按回合键控。 */
+  private autoCompactCardId: { turnId: number; id: string } | undefined;
   /** result.modelUsage 里的 contextWindow（usage.update 的 size 来源，2.1.x 实测携带）。 */
   private lastContextSize = 0;
   /** 最近一次主线程 API 调用的上下文占用（assistant 消息 usage 的
@@ -893,6 +912,8 @@ export class ClaudeAdapter implements EngineAdapter {
       // 回合内部发生，不走这里。
       this.compactPromptActive = this.compactTurnActive || /^\/compact(?:\s|$)/.test(text.trim());
       this.compactStatusSeen = false;
+      // 压缩卡 id 按回合键控惰性取号（见 compactCardIdFor）—— 此处不预取，
+      // 避免与 ++turnId 的先后顺序耦合。
       const turnId = ++this.turnId;
       this.promptActive = true;
       // 新回合开跑：goal 完成推断窗口作废（引擎在活动，不是静默完成）。
@@ -1912,7 +1933,7 @@ export class ClaudeAdapter implements EngineAdapter {
         const card = buildToolCard(
           {
             turnId: this.turnId,
-            toolCallId: 'compact-' + String(this.turnId),
+            toolCallId: this.compactCardIdFor(),
             title: L('正在压缩上下文…', 'Compacting context…'),
             toolKind: 'compact',
             status: 'in_progress',
@@ -1934,7 +1955,7 @@ export class ClaudeAdapter implements EngineAdapter {
         const card = buildToolCard(
           {
             turnId: this.turnId,
-            toolCallId: 'compact-' + String(this.turnId),
+            toolCallId: this.compactCardIdFor(),
             title: L('上下文压缩失败', 'Context compaction failed'),
             toolKind: 'compact',
             status: 'failed',
@@ -1973,7 +1994,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const card = buildToolCard(
         {
           turnId: this.turnId,
-          toolCallId: 'compact-' + String(this.turnId),
+          toolCallId: this.compactCardIdFor(),
           title,
           toolKind: 'compact',
           status: 'completed',
@@ -2002,7 +2023,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const card = buildToolCard(
         {
           turnId: this.turnId,
-          toolCallId: 'auto-compact-' + String(this.turnId),
+          toolCallId: this.autoCompactCardIdFor(),
           title,
           toolKind: 'compact',
           status: 'completed',
@@ -2124,6 +2145,24 @@ export class ClaudeAdapter implements EngineAdapter {
    *  `reportedCw > 0` 赋值会照常覆盖本值（引擎优先级更高）。 */
   setContextWindow(size: number): void {
     if (size > 0) this.lastContextSize = size;
+  }
+
+  /** 本回合自动压缩卡 id（同回合复用；换回合重新取号）。 */
+  private autoCompactCardIdFor(): string {
+    const turnId = this.turnId;
+    if (this.autoCompactCardId?.turnId !== turnId) {
+      this.autoCompactCardId = { turnId, id: syntheticCardId('auto-compact') };
+    }
+    return this.autoCompactCardId.id;
+  }
+
+  /** 本回合压缩卡 id（四帧同 id 配对；换回合重新取号）。 */
+  private compactCardIdFor(): string {
+    const turnId = this.turnId;
+    if (this.compactCardId?.turnId !== turnId) {
+      this.compactCardId = { turnId, id: syntheticCardId('compact') };
+    }
+    return this.compactCardId.id;
   }
 
   private applyCompactTokens(post: number | undefined): void {
@@ -2358,7 +2397,6 @@ export class ClaudeAdapter implements EngineAdapter {
       };
       view.phases.push(phase);
     }
-    let agent = phase.agents.find((a) => a.id === agentId);
     // isolation 只认白名单两值，其它（含 undefined / 未知值）一律归一为 undefined。
     const rawIsolation = str(ev.isolation);
     const isolation =
@@ -2386,9 +2424,8 @@ export class ClaudeAdapter implements EngineAdapter {
       error: str(ev.error) || undefined,
       blocked: ev.blocked === true ? true : undefined,
     };
-    if (agent) Object.assign(agent, patch);
-    else phase.agents.push(patch);
-    this.recountWorkflow(view);
+    workflowViewUpsertAgent(phase, patch);
+    workflowViewRecount(view);
     this.emitWorkflow(toolUseId);
   }
 
@@ -2413,15 +2450,7 @@ export class ClaudeAdapter implements EngineAdapter {
   private ensureWorkflowView(toolUseId: string, name: string, description?: string): WorkflowRunView {
     let view = this.workflowViews.get(toolUseId);
     if (!view) {
-      view = {
-        taskId: undefined,
-        name: name || 'workflow',
-        description,
-        status: 'in_progress',
-        phases: [],
-        agentsTotal: 0,
-        agentsDone: 0,
-      };
+      view = workflowViewStart(name, description);
       this.workflowViews.set(toolUseId, view);
     }
     if (name && !view.name) view.name = name;
@@ -2440,19 +2469,11 @@ export class ClaudeAdapter implements EngineAdapter {
         toolKind: 'workflow',
         toolName: 'Workflow',
         status: view.status,
-        content: buildToolContent({ workflow: cloneWorkflowView(view) }),
+        content: buildToolContent({ workflow: workflowViewClone(view) }),
       },
       { cwd: this.opts.cwd, cleanTitle: 'execute-only' },
     );
     if (card) this.emit(card);
-  }
-
-  private recountWorkflow(view: WorkflowRunView): void {
-    view.agentsTotal = view.phases.reduce((n, p) => n + p.agents.length, 0);
-    view.agentsDone = view.phases.reduce(
-      (n, p) => n + p.agents.filter((a) => a.state === 'done' || a.state === 'failed' || a.state === 'cancelled').length,
-      0,
-    );
   }
 
   private cleanupWorkflow(toolUseId: string): void {
@@ -2896,7 +2917,7 @@ export class ClaudeAdapter implements EngineAdapter {
     }
     // 动态工作流（Workflow 工具）：开一张聚合卡；真实运行生命周期由
     // task_started / task_progress / workflow_agent / task_notification 驱动。
-    if (!subagentId && isWorkflowTool(name)) {
+    if (!subagentId && isWorkflowToolName(name)) {
       this.ensureWorkflowView(id, str(input.name) || 'Workflow', str(input.description));
       this.emitWorkflow(id);
       return;
@@ -3970,7 +3991,7 @@ export class ClaudeAdapter implements EngineAdapter {
       const card = buildToolCard(
         {
           turnId: this.turnId,
-          toolCallId: 'compact-' + String(this.turnId),
+          toolCallId: this.compactCardIdFor(),
           title: failed ? L('上下文压缩失败', 'Context compaction failed') : L('未发生压缩', 'No compaction happened'),
           toolKind: 'compact',
           status: failed ? 'failed' : 'canceled',
@@ -4132,32 +4153,7 @@ function isSubagentTool(name: string): boolean {
   return /^(task|agent)$/i.test(name);
 }
 
-/** 动态工作流工具判定（Claude Code 2.1.220 内置 Workflow 工具）。 */
-function isWorkflowTool(name: string): boolean {
-  return name === 'Workflow' || name === 'workflow';
-}
 
-/** workflow_agent.state（done/progress/…）→ 统一成员状态。 */
-function mapWorkflowAgentState(state: string | undefined): WorkflowAgentState {
-  if (!state) return 'queued';
-  const s = state.toLowerCase();
-  if (s === 'done' || s === 'completed') return 'done';
-  if (s === 'failed' || s === 'error') return 'failed';
-  if (s === 'cancelled' || s === 'canceled' || s === 'stopped') return 'cancelled';
-  if (s === 'progress' || s === 'running' || s === 'active') return 'running';
-  return 'queued';
-}
-
-/** 深度复制 WorkflowRunView，避免渲染层与适配器共享可变对象。 */
-function cloneWorkflowView(view: WorkflowRunView): WorkflowRunView {
-  return {
-    ...view,
-    phases: view.phases.map((p) => ({
-      ...p,
-      agents: p.agents.map((a) => ({ ...a })),
-    })),
-  };
-}
 
 /** 从工具参数提取展示主体（命令行 / 文件路径 / 查询词）。 */
 function toolSubject(name: string, input: Record<string, unknown>): string | undefined {

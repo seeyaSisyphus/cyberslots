@@ -36,6 +36,16 @@
  *   实测 19 个非测试站点里 `MessageItem.tsx` 赛马结果卡完全裸渲染、6 处缺 `pre`、
  *   手机 3 张卡把**未归一**原文喂给 MdFenceScope —— 漏一处破一处且无人拦得住。
  *   豁免只认「显式注释 + 一句话理由」（磁盘文件预览等），防门禁被加豁免架空。
+ *
+ * 规则 R6（合成 toolCallId 唯一性）：
+ *   `tool.upsert` 的 toolCallId 是**消息折叠的唯一认卡键**（`@shared/messageFold` 命中即
+ *   就地合并、不比对 turnId —— 跨回合配对是刻意契约）。若用「适配器局部计数器 / 墙钟」
+ *   拼 id，适配器代重建（空闲收口 / 崩溃热重启）后局部号重计 → 新卡并进历史旧卡：
+ *   2026-10-02 实测事故（用户手机端点压缩，正文没有新卡、几天前的旧卡标题被换成新数据，
+ *   原始记录永久丢失）。故禁止在引擎适配器里用 `'<前缀>-' + String(turnId)` /
+ *   `'<前缀>-' + Date.now()` 这类形态拼 toolCallId；合成 id 一律走
+ *   `toolCard.syntheticCardId(prefix)`（randomUUID，跨代/跨进程唯一）。
+ *   引擎原生 id（tool_use_id / callId / item.id）不在此列。
  */
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
@@ -475,6 +485,71 @@ export function checkSources(sources, { requireParityPairs = false } = {}) {
     };
     if (!isTest) r5visit(sf);
 
+    // ---- R6 合成 toolCallId 唯一性（见文件头 R6）
+    // 只在引擎适配器目录里判：其它层不产生 tool.upsert 的 id。
+    if (relPath.startsWith('src/main/engine/') && !isTest) {
+      const r6visit = (node) => {
+        if (ts.isPropertyAssignment(node)) {
+          const nm = node.name;
+          const key = ts.isIdentifier(nm) || ts.isStringLiteral(nm) ? nm.text : undefined;
+          if (key === 'toolCallId') {
+            const init = node.initializer;
+            // 只判「id 本身由局部号/墙钟拼出」，不判合法的兜底实参（如
+            // syntheticCardId(`agy-${String(step.step_index ?? this.turnId)}`) —— 局部号
+            // 仅作 suffix 兜底，唯一性由 randomUUID 保证）。
+            // 判据：模板/拼接的**前缀段**是字符串字面量且随后紧跟局部号/墙钟，
+            // 或整个表达式就是 `'前缀' + String(x)` / `'前缀' + Date.now()`。
+            const text = init.getText(sf);
+            /** `turnId` / `this.turnId` 的裸引用（不含被 ?? / String() 包住的兜底实参）。 */
+            const isBareTurnIdRef = (n) =>
+              ts.isIdentifier(n) && n.text === 'turnId' ||
+              ts.isPropertyAccessExpression(n) && n.getText(sf) === 'this.turnId';
+            // 形态 A：模板字面量里**直接**插值 turnId（`call-${turnId}-x` / `${turnId}:${i}`）
+            const templateInsertsTurnId =
+              ts.isTemplateExpression(init) && init.templateSpans.some((sp) => isBareTurnIdRef(sp.expression));
+            // 形态 B：`'prefix' + String(turnId)` / `'prefix' + turnId` 拼接
+            const concatLocalTurnId =
+              ts.isBinaryExpression(init) &&
+              init.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+              /['\"]/.test(init.left.getText(sf)) &&
+              (isBareTurnIdRef(init.right) ||
+                (ts.isCallExpression(init.right) && init.right.arguments.some((a) => isBareTurnIdRef(a))));
+            const buildsIdFromLocal = templateInsertsTurnId || concatLocalTurnId;
+            // 形态 D：**常量** id（同会话每次压缩都复用同一字符串 → 第二次起并进第一张卡，
+            // kimi 的 `kap-compact-turn` 即此形态）。只认「压缩/卡」语义的常量名，
+            // 避免把 `toolCallId: evt.callId` 之类的透传误判。
+            const constantCardId =
+              ts.isStringLiteral(init) && /compact|card/i.test(init.text);
+            // 形态 C：墙钟拼接 `'prefix' + Date.now()`（含模板 `${Date.now()}`）
+            const usesWallClock =
+              (ts.isBinaryExpression(init) &&
+                init.operatorToken.kind === ts.SyntaxKind.PlusToken &&
+                /Date\.now\(\)/.test(init.right.getText(sf))) ||
+              (ts.isTemplateExpression(init) &&
+                init.templateSpans.some((sp) => /^Date\.now\(\)$/.test(sp.expression.getText(sf))));
+            if (usesWallClock) {
+              violations.push(
+                `${relPath}:${at(node)}: R6 用墙钟拼 toolCallId — 同毫秒两次会撞号（messageFold 只按 id 认卡，新卡并进旧卡）；` +
+                  `请改走 toolCard.syntheticCardId(prefix)`,
+              );
+            } else if (constantCardId) {
+              violations.push(
+                `${relPath}:${at(node)}: R6 用常量字符串作 toolCallId — 同一会话每次复用同一 id，` +
+                  `第二次起会并进第一张卡（kimi \`kap-compact-turn\` 实证）；请改走 toolCard.syntheticCardId(prefix)`,
+              );
+            } else if (buildsIdFromLocal) {
+              violations.push(
+                `${relPath}:${at(node)}: R6 用适配器局部 turnId 拼 toolCallId — 适配器代重建后局部号重计，` +
+                  `新卡会并进历史旧卡（2026-10-02 压缩卡事故）；请改走 toolCard.syntheticCardId(prefix)`,
+              );
+            }
+          }
+        }
+        ts.forEachChild(node, r6visit);
+      };
+      r6visit(sf);
+    }
+
     // 收集 R3 协议 parity 样本（仅成对文件）：导出声明 + 该文件的「已知名字」集合。
     // 后两者用于前缀配对的安全判定（见 R3 段的 canonKnowsBare）。
     if (PARITY_PAIRS.some((p) => p.canonical === relPath || p.projection === relPath)) {
@@ -841,6 +916,39 @@ function selftest() {
     failures.push(`R4 在册豁免缺注释应命中 1 条（豁免不可成无声后门），实际 ${r4ExemptUnmarked.length} 条：\n${r4ExemptUnmarked.join('\n')}`);
   }
 
+  // R6 合成 toolCallId 唯一性（反例自检：局部 turnId / 墙钟拼 id 必须报红；正例不误报）
+  {
+    const r6Bad = [{
+      path: 'src/main/engine/__r6bad__/a.ts',
+      text: [
+        "import { buildToolCard } from '../toolCard';",
+        'export function f(turnId: number) {',
+        "  buildToolCard({ turnId, toolCallId: 'compact-' + String(turnId) });",
+        "  buildToolCard({ turnId, toolCallId: 'compact-' + Date.now() });",
+        '  buildToolCard({ turnId, toolCallId: `call-${turnId}-pwsh` });',
+        '  buildToolCard({ turnId, toolCallId: `result-${turnId}` });',
+        "  buildToolCard({ turnId, toolCallId: 'kap-compact-turn' });",
+        '}',
+      ].join('\n'),
+    }];
+    const r6BadViolations = checkSources(r6Bad);
+    if (r6BadViolations.length !== 5) {
+      failures.push(`R6 合成违例应命中 5 条，实际 ${r6BadViolations.length} 条：\n${r6BadViolations.join('\n')}`);
+    }
+    const r6Good = [{
+      path: 'src/main/engine/__r6good__/b.ts',
+      text: [
+        "import { buildToolCard, syntheticCardId } from '../toolCard';",
+        'export function f(turnId: number, step: any) {',
+        "  buildToolCard({ turnId, toolCallId: syntheticCardId('compact') });",
+        '  buildToolCard({ turnId, toolCallId: `agy-${String(step.step_index ?? turnId)}` });',
+        '  buildToolCard({ turnId, toolCallId: this.compactCardIdFor() });',
+        '}',
+      ].join('\n'),
+    }];
+    const r6GoodViolations = checkSources(r6Good);
+    if (r6GoodViolations.length) failures.push(`R6 合成正例不应报错：\n${r6GoodViolations.join('\n')}`);
+  }
   // R5「回到底部」唯一实现（反例自检：站点重抄那段锚定类名必须报红）
   const r5Bad = [
     {
@@ -950,7 +1058,7 @@ function selftest() {
     process.exit(1);
   }
   console.log(
-    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / R5 ${r5BadViolations.length} 条手写回底胶囊命中 / 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length} 条无误报）`,
+    `check-reuse --selftest: OK（R1/R2 ${badViolations.length} 条违例全部命中 / R3 ${parityBadViolations.length} 条分叉命中 + 缺文件 ${parityMissing.length} 条 + 过期条目 ${parityStale.length} 条 + 前缀配对 ${parityPrefixBad.length} 条 / R4 ${r4BadViolations.length} 条裸渲染命中 + 在册豁免缺注释 ${r4ExemptUnmarked.length} 条 / R5 ${r5BadViolations.length} 条手写回底胶囊命中 / R6 5 条合成 toolCallId 违例命中 / 正例 ${good.length + parityGood.length + 1 + r4Good.length + r5Good.length + 3} 条无误报）`,
   );
 }
 
@@ -975,7 +1083,7 @@ if (isMain) {
     // 覆盖面进摘要：只写「已登记 N 条分叉」会讓人以为 R3 管着全部声明。
     const skipped = parityStats.groups.reduce((n, g) => n + g.projOnly.length + g.canonOnly.length, 0);
     console.log(
-      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / R5 回底胶囊唯一实现：${R5_UNIQUE_IMPL.size} 处在册 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
+      `check-reuse: OK（${sources.length} 个文件 / R1 ${REPEAT_DENYLIST.length} 个符号 / R2 shared 纯净性 / R3 协议 parity：字段级比对 ${parityStats.compared} 条、两侧独有跳过 ${skipped} 条（--parity 看清单）/ R4 markdown 唯一渲染壳：在册豁免 ${R4_EXEMPTIONS.length} 处 / R5 回底胶囊唯一实现：${R5_UNIQUE_IMPL.size} 处在册 / R6 合成 toolCallId 唯一性 / 已登记 ${PARITY_ALLOWLIST.length} 条分叉，其中已知债 ${parityDebt} 条）`,
     );
   }
 }

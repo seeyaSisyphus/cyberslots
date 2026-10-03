@@ -53,6 +53,48 @@ function makeAdapter(): { adapter: OmpAdapter; as: AdapterInternals; events: Eng
 
 const upserts = (events: EngineEvent[]) => events.filter((e) => e.type === 'tool.upsert');
 
+describe('OmpAdapter 压缩卡 id 唯一性（跨适配器代撞号回归）', () => {
+  /** 压缩卡（toolKind=compact）的 id 序列。 */
+  const compactIds = (events: EngineEvent[]): string[] =>
+    events
+      .filter((e): e is Extract<EngineEvent, { type: 'tool.upsert' }> => e.type === 'tool.upsert')
+      .filter((e) => e.toolKind === 'compact')
+      .map((e) => e.toolCallId);
+
+  it('★ 两代适配器（各自局部 turnId 都从 1 起）压缩卡 id 必须互异 —— 2026-10-02 事故同型', () => {
+    // 事故机理：旧实现 `compact-<局部 turnId>`，适配器代重建后局部号重计 → 新压缩帧
+    // 被 messageFold 按 toolCallId 并进旧卡（正文看不到新卡）。omp 与 claude 同型同前缀。
+    const run = (): string => {
+      const { as } = makeAdapter();
+      as.turnId = 1; // 两代都从 1 起（模拟适配器重建后局部号重计）
+      return (as as unknown as { compactCardIdFor(): string }).compactCardIdFor();
+    };
+    const a = run();
+    const b = run();
+    expect(a).toMatch(/^compact-[0-9a-f-]{36}$/);
+    expect(b).toMatch(/^compact-[0-9a-f-]{36}$/);
+    expect(a).not.toBe(b);
+  });
+
+  it('★ 同一适配器实例内换回合（turnId 递增）必须换号，同回合内复用同号', () => {
+    const { as } = makeAdapter();
+    const inner = as as unknown as { compactCardIdFor(): string };
+    as.turnId = 1;
+    const t1a = inner.compactCardIdFor();
+    const t1b = inner.compactCardIdFor();
+    as.turnId = 2;
+    const t2 = inner.compactCardIdFor();
+    expect(t1a).toBe(t1b); // 同回合复用（起跑/完成配对）
+    expect(t2).not.toBe(t1a); // 换回合换号（防跨回合并卡）
+  });
+
+  it('压缩卡 id 不随回合局部号可预测（旧形态 compact-3 数字后缀不再出现）', () => {
+    const { as } = makeAdapter();
+    const inner = as as unknown as { compactCardIdFor(): string };
+    as.turnId = 3;
+    expect(inner.compactCardIdFor()).not.toMatch(/^compact-\d+$/);
+  });
+});
 describe('OmpAdapter task（子代理）卡识别', () => {
   it('引擎给的命令行标题过展示清洗：剥 pwsh 包装与自加的 cd <cwd> 前缀', async () => {
     // 实测（本机 store 2526 张）：omp 在 Windows 上用 `"…\pwsh.exe" -Command "cd <cwd> && …"`
