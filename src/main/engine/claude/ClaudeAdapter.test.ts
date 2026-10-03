@@ -1678,6 +1678,10 @@ describe('ClaudeAdapter 动态工作流（Workflow）', () => {
     expect(a0?.promptPreview).toBe('Return the single word ALPHA.');
     expect(a0?.startedAt).toBe(1791001436312);
     expect(a0?.attempt).toBe(1);
+    // state 保真（2.1.287 在途词汇 = 'start'）：必须归一为 'running' 而非 'queued'
+    // —— 否则双端 BrandSpinner 与实时计时恒不显示（`mapWorkflowAgentState` 补 'start' 前此处为假绿）。
+    expect(a0?.state).toBe('running');
+    expect(wf?.phases[0]?.agents[1]?.state).toBe('running');
     await adapter.dispose();
   });
 });
