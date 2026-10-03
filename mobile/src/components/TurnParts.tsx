@@ -11,7 +11,7 @@
 
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 
-import { agentMessageDetail, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
+import { agentMessageDetail, isUserStoppedTurn, toolLabel, type GroupEntryOf, type StreamItemOf, type ToolGroupItemOf } from '@shared/turnFold';
 import { orbitStarPath } from '@shared/starGlyphs';
 import type { RemoteMessage, RemoteMessageBody } from '../rpc/protocol';
 
@@ -2044,7 +2044,7 @@ export function TurnStats({
   const input = normalizeInputTokens(u?.inputTokens, cached);
 
   const metaParts: string[] = [];
-  if (msg.stopReason === 'cancelled') metaParts.push('已停止');
+  if (isUserStoppedTurn(msg.stopReason)) metaParts.push('已停止');
   if (msg.durationMs) metaParts.push(fmtDurationShort(msg.durationMs));
 
   const tokenParts: string[] = [];

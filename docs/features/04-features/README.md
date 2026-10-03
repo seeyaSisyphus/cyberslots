@@ -1,4 +1,4 @@
-本章 291 个功能模块（编号至 4.318）已按模块拆分为独立文件：
+本章 292 个功能模块（编号至 4.320）已按模块拆分为独立文件：
 
 | 模块 | 文件 |
 |---|---|
@@ -304,3 +304,4 @@
 | 4.317 移动端模型切换即时乐观更新与主进程广播通知闭环（解决 omp 切模型点击无反应须回首页才刷新 · 契约 317） | [04-317-mobile-model-switch-optimistic-update-and-broadcast.md](04-317-mobile-model-switch-optimistic-update-and-broadcast.md) |
 | 4.318 Vite 工具链演进评估与升级路线（Vite 5 EOL 评估 · Vite 7 升级全链路验证 · Vitest 4 构造函数/fakeTimers/mock 恢复三项破损自愈 · 启动与稳态吞吐 A/B 性能基准 · 补丁就绪 · 契约 322） | [04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md](04-318-vite-toolchain-evolution-evaluation-and-upgrade-path.md) |
 | 4.319 Claude Code 动态工作流卡双端接线与字段补齐（桌面分派误删复活 · WorkflowAgentView 补 7 字段 · card-sweep 门禁对齐 · 移动端 WorkflowCard 与跨端投影 · 契约 76/300） | [04-319-claude-code-dynamic-workflow-card.md](04-319-claude-code-dynamic-workflow-card.md) |
+| 4.320 用户主动停止回合过程块保留现场与已停止状态对齐（取消回合整轮不折叠 · 根除停止后工具卡蒸发 · 双端统计行 interrupted 收口 · 契约 328） | [04-320-user-stopped-turn-no-folding-and-stopped-status-parity.md](04-320-user-stopped-turn-no-folding-and-stopped-status-parity.md) |

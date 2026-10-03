@@ -12,7 +12,7 @@ import { sanitizeGoalSystemMessage } from '@shared/goal';
 import { subagentRoleBadge } from '@shared/subagentPresets';
 import { isVirtualPath } from '@shared/virtualPath';
 import { TASK_EXEC_BADGE_KEYS, taskExecBadge } from '@shared/taskExecBadge';
-import { agentMessageDetail, toolLabel } from '@shared/turnFold';
+import { agentMessageDetail, isUserStoppedTurn, toolLabel } from '@shared/turnFold';
 import { isSummaryRedundantByTranscript } from '@shared/subagentTranscript';
 import { isCompactionNotice, isCompactionTitle } from '@shared/compaction';
 import { parseEngineSwitchDivider } from '@shared/engineSwitch';
@@ -1006,7 +1006,7 @@ function TurnStats({
   }
   if (msg.durationMs) parts.push(fmtDuration(msg.durationMs));
   if (turnCost && turnCost.cost > 0) parts.push(fmtCostNative(turnCost.cost, turnCost.currency));
-  if (msg.stopReason === 'cancelled') parts.unshift(t('msgStopped'));
+  if (isUserStoppedTurn(msg.stopReason)) parts.unshift(t('msgStopped'));
   if (parts.length === 0) return null;
   // 统计行 tooltip：↑ 段两种口径易误读（累计上行+缓存命中率 vs 上下文占用），
   // 悬浮说明消除歧义（2026-08-13 用户实测把缓存率当成上下文占用百分比）。
