@@ -111,6 +111,35 @@ describe('锚点 · kimi', () => {
     await adapter.dispose();
   });
 
+  it('kimi.tower：setTower 写 agent_config.tower_mode/tower_base 并回声 tower.update', async () => {
+    const { adapter, events, calls } = kimi();
+    await adapter.setTower(true, 'main');
+    const body = calls.find((c) => (c.body?.agent_config as Json)?.tower_mode !== undefined)?.body
+      ?.agent_config as Json | undefined;
+    expect(body?.tower_mode).toBe(true);
+    // base 只在开启时下发（关塔携带基准分支无意义）。
+    expect(body?.tower_base).toBe('main');
+    expect(of(events, 'tower.update').map((e) => e.active)).toEqual([true]);
+    await adapter.dispose();
+  });
+
+  it('kimi.towerOff：关塔不带 tower_base（只发 tower_mode:false）', async () => {
+    const { adapter, calls } = kimi();
+    await adapter.setTower(false, 'main');
+    const body = calls.find((c) => (c.body?.agent_config as Json)?.tower_mode === false)?.body
+      ?.agent_config as Json | undefined;
+    expect(body?.tower_mode).toBe(false);
+    expect(body && 'tower_base' in body).toBe(false);
+    await adapter.dispose();
+  });
+
+  it('kimi.towerState：引擎自发退出塔经回声同步为 tower.update', async () => {
+    const { adapter, as, events } = kimi();
+    as.onEvent('agent.status.updated', { towerMode: true });
+    expect(of(events, 'tower.update').length).toBeGreaterThan(0);
+    await adapter.dispose();
+  });
+
   it('kimi.nativeDocumentAttach：nativeDocumentExtensions 声明原生可直发的扩展名集合', () => {
     const { adapter } = kimi();
     expect(adapter.nativeDocumentExtensions?.has('.pdf')).toBe(true);
@@ -503,14 +532,41 @@ describe('锚点 · opencode', () => {
     await adapter.dispose();
   });
 
-  it('opencode.askUserForm：form.created 出 permission.request 卡（v2 Form 机制）', async () => {
+  it('opencode.askUserForm：form.created 逐问出 permission.request 卡（题干取 description、载荷按 fields[].key）', async () => {
     const { adapter, as, events } = opencode();
+    // 真机字段形状（question 工具的 `toField`）：题干在 `description`、`title` 是
+    // header、选项 id 是 `value`、`type` 决定是否多选 —— **没有 `label` 字段**
+    //（旧夹具用 `label` 是编造的假形状，正是 `answerForm` 硬编码 `value` 键
+    // 能在锚点里全绿的根源）。
     as.onSse(
       ocSse('form.created', {
-        form: { id: 'frm_1', title: '范围', fields: [{ key: 'k', label: '是否需要命令面板？', options: [{ value: 'no', label: '暂不做' }] }] },
+        form: {
+          id: 'frm_1',
+          title: 'Questions',
+          fields: [
+            {
+              key: 'q0',
+              title: '范围',
+              description: '是否需要命令面板？',
+              type: 'string',
+              options: [{ value: 'no', label: '暂不做' }],
+              custom: true,
+            },
+          ],
+        },
       }),
     );
-    expect(of(events, 'permission.request').length).toBeGreaterThan(0);
+    const cards = of(events, 'permission.request');
+    expect(cards).toHaveLength(1);
+    expect(cards[0]!.isQuestion).toBe(true);
+    // 逐问出卡：requestId = `${formId}#${idx}`（多问表单共用一个服务端表单 id）。
+    expect(cards[0]!.requestId).toBe('frm_1#0');
+    // 题干取 description；`title` 是 header，进正文而非标题。
+    expect(cards[0]!.title).toBe('是否需要命令面板？');
+    expect(cards[0]!.body).toContain('范围');
+    // optionId 用 value（服务端白名单），末尾补 reject 类跳过项。
+    expect(cards[0]!.options.map((o) => o.optionId)).toEqual(['no', 'skip']);
+    expect(cards[0]!.options.at(-1)!.kind).toBe('reject_once');
     await adapter.dispose();
   });
 
@@ -1091,12 +1147,36 @@ describe('锚点 · askUserFreeText（自由文本回答回喂引擎）', () => 
     await adapter.dispose();
   });
 
-  it('opencode.askUserFreeText：note 原文进 form value 提交', async () => {
+  it('opencode.askUserFreeText：note 原文按服务端字段 key（q0）提交 form reply', async () => {
     const { adapter, as, calls } = opencode();
-    as.onSse(ocSse('form.created', { form: { id: 'frm_1', title: '范围', fields: [{ key: 'k', label: '选哪个？', options: [{ value: 'a', label: 'A' }] }] } }));
-    adapter.answerPermission('frm_1', undefined, '我的自定义回答');
+    // 真机实证（v2.0.22）：`Form.Answer` = `Record<fields[].key, Value>`，键由服务端
+    // 定（question 工具给 `q0/q1/…`）。**必须断言提交键就是 `q0`** —— 旧锚点只断言
+    // 「发出了 POST」，于是硬编码保留键 `value`（服务端回 400 `Unknown form field`）
+    // 在锚点里全绿，这正是本次事故的漏检形态。
+    as.onSse(
+      ocSse('form.created', {
+        form: {
+          id: 'frm_1',
+          title: 'Questions',
+          fields: [
+            {
+              key: 'q0',
+              title: '范围',
+              description: '选哪个？',
+              type: 'string',
+              options: [{ value: 'a', label: 'A' }],
+              custom: true,
+            },
+          ],
+        },
+      }),
+    );
+    adapter.answerPermission('frm_1#0', undefined, '我的自定义回答');
+    for (let i = 0; i < 20; i++) await Promise.resolve();
     const reply = calls.find((c) => c.path.includes('/form/frm_1/reply'));
-    expect(JSON.parse(reply?.body ?? '{}')).toEqual({ answer: { value: '我的自定义回答' } });
+    expect(JSON.parse(reply?.body ?? '{}')).toEqual({ answer: { q0: '我的自定义回答' } });
+    // 自由文本走 reply 而非 DELETE（取消判据只认「既无 note 也无选项」）。
+    expect(calls.some((c) => c.body === undefined && c.path.includes('/form/frm_1?'))).toBe(false);
     await adapter.dispose();
   });
 

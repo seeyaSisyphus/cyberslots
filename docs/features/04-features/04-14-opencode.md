@@ -17,4 +17,23 @@
 - **探针**：`scripts/probe-opencode.mjs` 全链路契约实测（端点/SSE 事件枚举/permission 应答/fork/resume，1.17.18 验证通过）；依赖 `@opencode-ai/sdk@^1.18.5`（与 openchamber 同版，仅作类型见，实现走裸 fetch 按探针实测的 legacy 端点）
 - **会话级待办回填 sessionLevel 隔离（2026-08-29，功能设计遗漏与渲染收口）**：opencode 引擎侧待办属于会话级持久状态（存储于引擎端 SQLite），仅在模型调用 `todowrite` 工具时推送 `todo.updated`。为避免恢复会话后输入框上方的 `PlanWidget` 空白，`OpencodeAdapter.backfillTodos` 在 resume 时通过 `GET /session/:id/todo` 主动拉账。此前该回填发普通 `plan.update`（`turnId=0`），渲染层 `foldMessage` 找不到既有卡片便追加到消息数组末尾并持久化，导致对话流在最后一回合统计行（`turn_end`）后尾随一张陈旧 To-dos 卡。属「引擎待办拉账只按数据同步规划、未按『会话级全局同步 vs 回合内内联卡片』分流规划」的功能设计遗漏。收口方案：① `types.ts` 的 `plan.update` 与 `UnifiedMessage` 的 `plan` 新增 `sessionLevel?: boolean`；② `OpencodeAdapter.backfillTodos` 声明 `sessionLevel: true`，回合内实时 `todo.updated` 保持无标记；③ `chatStore.ts` 的 `foldMessage` 针对 `sessionLevel` 将卡片重挂至消息数组末尾（保证 `PlanWidget` 尾扫取最新），不干扰回合内卡片刷新；④ `MessageList.tsx` 的 `buildStream` 跳过 `m.sessionLevel === true || m.turnId === 0`，会话级卡片仅供 `PlanWidget` 使用而不渲染进对话流，兼顾兼容清洗存量持久化历史中的无标记 0 号卡。
 
+## 4bis. 追加：提问卡（v2 Form / AskUserQuestion）全链路根治（2026-10-04，功能设计遗漏收口）
+
+**用户诉求**：opencode 会话里模型弹出「模型提问」卡，四条症状同时出现：① 点选项没反应；② 自己输入内容发送后内容没了、卡也没反应；③ 点 X 无法关闭；④ 中断输出后继续提问，旧提问卡仍在等待回答。
+
+**根因（功能设计遗漏）**：① opencode v1→v2 把 ask 面从 `/question/*` 换成 **Form**，`Form.Answer` 是 `Record<fields[].key, Value>`、**键由服务端定**（question 工具给 `q0/q1/…`），而适配器固定用保留键 `value` 提交 → 服务端 400 `Unknown form field: value`，且该失败被 `.catch(() => undefined)` 静默吞掉，于是「点了没反应」在现场无任何信号；② `form.cancelled` 被列进 `KNOWN_IGNORED_SSE` **显式忽略**，点 X 后永远拿不到卡片定格信号；③ `cancel()` 只清权限卡台账、从未覆盖提问表单，而引擎侧 pending 表单 Cache TTL 是 `infinity`，中断后永不回收。属「ask 面换机制后只接了出卡、没接应答与结算两头」的功能设计遗漏。
+
+**落地细节**（`src/main/engine/opencode/OpencodeAdapter.ts`）：
+
+1. **逐问出卡 + 收齐一次性提交** —— 服务端把一次 question 的全部子问题放进**同一个** Form 的 `fields[]`（不是每问一个 Form）。`adoptForm` 建立问题流台账（`formFlows`，按 `form.id` 记账），`surfaceFormStep` 逐问出 `ask_user` 卡（requestId = `${formId}#${idx}`）、题干取 `fields[].description`（question 工具的 `question.question`，`title` 只是 header 进正文），`buildFormAnswer` 按服务端字段 key 组装、**未答键整键缺席**，收齐后一次性 reply。
+2. **三种「非答案」严格分流** —— `__back__` = 回上一题（**绝不当字面答案上送**，同 requestId 重出前题依靠 `messageFold` 同 id 复位不追加重复卡）；skip = 该字段**整键缺席**（并**显式删除**回切遗留的旧答案，否则模型收到用户已明确跳过的旧值）；无值无 note = 点 X 取消整单（**带 message** 的 DELETE，引擎据此返回 `ToolFailure` 而非 `Effect.die(CancelledError)` 终结整步）。
+3. **值类型随服务端字段声明归一** —— `multiselect` 字段必须提交字符串**数组**；多选卡上的**自由文本**也要包成数组元素（`custom:true` 只跳选项白名单、**不跳数组类型**），否则该路会重复出现「输入内容发送后没了」。
+4. **失败显性化 + 在途互斥** —— 全部失败经 `reportFormFailure` 留痕（日志 + 兼容审计）并向用户出错误卡，卡片保留待重试；`submitForm` / `cancelFormFlow` 均设 `submitting` 闸，防双击双 reply、reply 与 DELETE 并发造成「界面显示与引擎实际答案相反」；409（`FormAlreadySettledError`）视为幂等成功收卡。
+5. **`form.cancelled` 改为权威结算** —— 从 `KNOWN_IGNORED_SSE` 移出，与 `form.replied` 同口径：置 `engineSettled`、逐卡发 `permission.resolved` 定格（他端作答时还按回帧 `answer` 回填卡面选项），涵盖「点 X 的回声」与「引擎自发取消」两条必达路径。
+6. **中断清账与看门狗配对** —— `cancel()` 逐卡发 resolved + 清台账 + 带 message 的 DELETE（`quiet` 归零，用户主动停止不再弹新错误卡），并**显式 resume 看门狗**（该路径绕开 `answerPermission`，不补 resume 会让「停止无效」时 onFire/onKill 永不触发）；提交/取消失败保留卡片时则重新 pause（防用户思考期被误判僵死）。
+7. **子会话（子代理）提问路由** —— 子代理调 question 时事件会话键是**子会话 id**，而服务端 `requireOwnedRequest` 按 `{sessionID}/{formId}` 校验归属（用父 id 回必 404）：`PendingFormFlow.sessionId` 记归属、`handlePermissionAsked` / `onChildSse` 同因接线，reply/DELETE/GET 均打到归属会话路由；台账缺失的恢复场景先向**全局表单清单**反查归属再作答（`resolveFormSession`）。
+8. **能力表与锚点** —— `src/shared/engineCapabilities.ts` 的 opencode `askUserForm` / `askUserFreeText` 两格描述同步为新口径（旧的 `unverified` 待核验备注清除）；`test/conformance/capability.anchors.test.ts` 两条锚点改用**真机字段形状**（`{key,title,description,type,options[{value,label}],custom}`，旧夹具用编造的 `label`、无 `type` —— 正是缺陷能在 CI 全绿的根源）并断言到**载荷键**与值类型。
+
+**验证**：`npx vitest run src/main/engine/opencode/ test/conformance/` 全绿（单测 101 例 + conformance 若干，含本次新增的六条回归锚点：多选自由文本包数组 / 回切后 skip 清旧答案 / 提交在途双击与 X 并发被忽略 / `cancel()` 恢复看门狗 / 提交失败重挂起）；`npm run typecheck:node` / `typecheck:web` 零错误。**防假绿**：把上述修复逐项回退，对应新增用例精准转红（实测：回退 5 项 → 5 条红；单独回退看门狗重挂起 → 1 条红）。**真机**：本地真 `opencode serve`（v2.0.22）下，真适配器端到端探针逐项对账通过（旧载荷 `{answer:{value:…}}` → 400 `Unknown form field`、按 `fields[].key` → 204、多选标量 → 400 `Expected string array`、取消带 message → 204 + `form.cancelled` 真帧）；**反证**：把修复回退到旧实现接真 server 重跑，三条症状均必红，证明探针具真判别力。
+
 > [← 返回总览](../index.md)

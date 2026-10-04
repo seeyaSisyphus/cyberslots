@@ -23,6 +23,9 @@
  *     应答 `POST …/permission/{requestID}/reply` body **`{decision}`**。
  *  6. **ask 面换机制**：v1 的 `/question/*` 已不在 v2 路由表 → **Form**
  *     （`form.created/replied/cancelled` + `POST …/form/{id}/reply` body `{answer}`）。
+ *     多问表单**逐问出卡**（`requestId = ${formId}#${idx}`，对齐 kimi 的 `qid#idx`），
+ *     收齐后一次性提交；`Form.Answer` 是 `Record<fields[].key, Value>` —— 键由服务端
+ *     定（question 工具给 `q0/q1/…`），**绝不可硬编码保留键**。
  *  7. **中断/压缩**：`/abort` → `/interrupt`；`/summarize`（必填模型）→ `/compact`（无参），
  *     并新增 `session.compaction.{started,delta,ended,failed}` 事件族。
  *  8. **子代理**：工具名 `task` → **`subagent`**；跑在**真子会话**里，事件自带子会话
@@ -54,6 +57,7 @@ import type {
   ToolCallStatus,
   UsageInfo,
 } from '@shared/types';
+import { ASK_BACK_OPTION_ID } from '@shared/types';
 import { captureTaskPrompt } from '@shared/subagentTranscript';
 import { normalizeErrorRaw, normalizeErrorStatus } from '@shared/errorDetail';
 import { SubagentStream, type SubagentProgressFrame } from '../subagentStream';
@@ -107,6 +111,69 @@ interface ChildSubagentView {
    *  逐步 75120 + 差分 73360，回合结算 162766 ≈ 父自身 + 2×子代理）。
    *  有逐步值时累计差分只作**兜底**（子代理只发累计、从不发逐步时才用它）。 */
   sawStepUsage?: boolean;
+}
+
+/** 表单跳过项的保留 optionId —— 与兄弟引擎同值（`CodexAdapter` / `OmpAdapter` 都用
+ *  `'skip'`），且 `reject_once` 前缀是渲染层的分流判据（`isRejectKind`）。 */
+const FORM_SKIP_OPTION_ID = 'skip';
+
+/** 子问题卡 requestId：`${formId}#${idx}`（对齐 kimi `qid#idx` / codex `uiId#idx`）。 */
+function formStepId(formId: string, idx: number): string {
+  return `${formId}#${idx}`;
+}
+
+/** 卡 requestId → 表单 id（`frm_x#0` → `frm_x`；无 `#` 时原样返回，兼容旧持久化卡片）。 */
+function formIdOf(requestId: string): string {
+  const i = requestId.indexOf('#');
+  return i < 0 ? requestId : requestId.slice(0, i);
+}
+
+/** 卡 requestId → 子问题序号（解析不出按 0）。 */
+function formStepIndexOf(requestId: string): number {
+  const i = requestId.indexOf('#');
+  const n = i < 0 ? 0 : Number(requestId.slice(i + 1));
+  return Number.isInteger(n) && n >= 0 ? n : 0;
+}
+
+/** v2 `Form.Info.fields[]` 的归一视图（只取本端消费的字段）。 */
+interface FormFieldView {
+  /** 服务端字段 key —— **`Form.Answer` 的键就是它**（question 工具给 `q0/q1/…`）。 */
+  key: string;
+  /** `fields[].title` = question 工具的 header（短标签）。 */
+  title?: string;
+  /** `fields[].description` = **真实题干**（question 工具的 `question.question`）。 */
+  description?: string;
+  /** `type === 'multiselect'` → 渲染层出复选卡，应答回 optionId 数组。 */
+  multiSelect: boolean;
+  options: Array<{ value: string; label: string; description?: string }>;
+  /** 服务端 `validateAnswer` 对 `required` 且缺席的字段报 400（question 工具从不设）。 */
+  required: boolean;
+}
+
+/**
+ * 一条 v2 Form 提问流 —— **逐问出卡、收齐后一次性 reply**。
+ *
+ * 为什么按「流」而不是按「卡」记账：服务端把多问做成**一个** `Form.Info`
+ * （question 工具一次 ask 的全部子问题 = `fields[]`），而 UI 需要逐问出卡（对齐
+ * codex/claude/omp）。故 flow 持共享的 `answers` 累加器，子问题卡只是它的视图。
+ */
+interface PendingFormFlow {
+  /** 服务端表单 id（`frm_…`）—— 也是 flow key（服务端自带全局唯一 id）。 */
+  formId: string;
+  /**
+   * 该表单所属的**引擎会话 id**。父会话表单 = `this.sessionID`；子代理（子会话）
+   * 发起的表单 = 子会话 id。reply / DELETE 必须打到该会话的路由 —— 服务端
+   * `requireOwnedRequest` 按 `{sessionID}/{formId}` 校验归属，用父 id 回子表单必 404
+   *（与 `permission.asked` 的子会话路由同因）。
+   */
+  sessionId: string;
+  questions: FormFieldView[];
+  /** 字段 key → 已作答值（未作答的键**缺席**，提交时整键省略）。 */
+  answers: Record<string, string | string[]>;
+  /** 提交在途：回帧（`form.replied`/`form.cancelled`）早到时据此判定本端是否已处理。 */
+  submitting: boolean;
+  /** 引擎侧已结算（回帧先于 HTTP 响应到达）—— 传输层失败时据此仍收卡。 */
+  engineSettled: boolean;
 }
 
 export interface OpencodeAdapterOptions {
@@ -175,9 +242,12 @@ const KNOWN_IGNORED_SSE = new Set([
   // 把审计面板淹掉、并让真正的协议漂移看不见（真机 e2e 实测，2026-09-30）。
   'session.execution.started', 'session.step.started', 'session.step.streamed',
   'session.step.failed', 'session.retry.scheduled',
-  // 本端不应答的回执（自己发的 resolved 已就地发过）
-  // 本端不应答的回执（自己发的 resolved 已就地发过）
-  'permission.replied', 'form.cancelled',
+  // 本端不应答的回执（自己发的 resolved 已就地发过）。
+  // ⚠ `form.cancelled` **不在**此表：它是引擎侧的权威结算（`core/form.ts` 的
+  // `bus.publish(Form.Event.Cancelled)`），承载「用户点 X 后 DELETE 的回声」与
+  // 「引擎自发取消（会话关闭 / 表单被 close）」两条必达路径。放进忽略表会让前端
+  // 永远收不到 `permission.resolved` → 提问卡定格在等待态、点 X 也关不掉。
+  'permission.replied',
 ]);
 
 /** 工具卡构造 opts：opencode 现状不做标题清洗（与 v1 口径一致，行为等价）。 */
@@ -220,16 +290,46 @@ export class OpencodeAdapter implements EngineAdapter {
   /** MiniMax-M3 等模型把 `<think>` 内联在 text 里（opencode 不拆），二次分流。 */
   private readonly splitter = new ThinkSplitter();
   /** 本回合最后一次已知的**会话累计** tokens（`session.usage.updated`）。
-   *  只作上下文水位与兜底来源，**不直接当回合值**（红线 #3）。 */
+   *  **只**作异常回合的兜底差分来源（`feedFallbackUsage` / `snapshotInFlightUsage`），
+   *  **不得**当上下文水位（那正是 45.15M 事故的成因，见 `lastStepTokens`）。 */
   private turnTokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
-  /** 上一帧 session.usage.updated 的累计值（差分用）。 */
+  /** 上一帧 session.usage.updated 的累计值（差分用；同时是下一回合兜底基准的来源）。 */
   private lastCumulative: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
+  /**
+   * **进程内「最近一次已知上下文水位」** —— 最后一次 LLM 调用的全量五桶
+   * （`session.step.ended` 或 resume 补拉刷新）。上下文环 / 压缩卡 before-after
+   * 的**唯一真源**；**刻意不随回合清理**（回合级清空会让空闲态手动压缩与引擎
+   * 自发压缩的 before 恒为 `?`）。
+   *
+   * 与 `turnTokens`（会话生命周期累计）严格区分：本字段是「当前上下文大小」，
+   * `turnTokens` 是「会话至今计费总量」，二者相差数量级（实测 37 万 vs 4515 万）。
+   */
+  private lastStepTokens: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
+  /** 水位代次：每次 `session.step.ended` 自增。resume 补拉是 fire-and-forget，
+   *  慢 HTTP 可能在**新回合已推进**之后才返回 —— 用旧快照回盖更新鲜的水位会让
+   *  环短暂偏低（下一回合自愈，但白屏一帧也是谎）。补拉入口捕获代次、落地前比对，
+   *  不匹配即弃（绝不回盖）。 */
+  private stepSeq = 0;
   /** 回合用量账：以 `session.step.ended` 的**逐步**值为准逐次入账。 */
   private readonly turnUsage = new TurnUsageAccumulator();
   /** 本回合是否已有逐步用量进账（决定收尾是否走累计差分兜底）。 */
   private hasStepUsage = false;
   private turnCost = 0;
   private readonly pendingPermissions = new Set<string>();
+  /**
+   * 子会话发起的权限请求路由表：`per_…` requestId → **子会话 id**。
+   *
+   * 子代理（子会话）命中 `external_directory` 等闸口时，引擎发的 `permission.asked`
+   * 会话键是**子会话 id**（经 hub 路由到 `onChildSse`）。reply 必须打到该子会话的
+   * 路由 —— 服务端按 `{sessionID}/{requestID}` 校验归属，用父会话 id 回子请求必 404。
+   * 缺了本表与 `onChildSse` 的对应分支，子代理工具会**永久挂起**（引擎侧 `Deferred.await`
+   * 永不解），父回合零事件 → 30 分钟看门狗误杀（2026-10-03 真机实证）。
+   */
+  private readonly childSessionByPermission = new Map<string, string>();
+  /** v2 Form 提问流台账（`form.id` → flow）。多问表单逐问出卡，收齐后一次性 reply。 */
+  private readonly formFlows = new Map<string, PendingFormFlow>();
+  /** 子问题卡 requestId（`${formId}#${idx}`）→ 所属流 + 序号（应答反查索引）。 */
+  private readonly formSteps = new Map<string, { flow: PendingFormFlow; idx: number }>();
   /** 服务端命令名拦截表（小写 → 清单原始名）。 */
   private serverCommands = new Map<string, string>();
   /** 后台子代理挂起账本（共享件）。 */
@@ -449,6 +549,13 @@ export class OpencodeAdapter implements EngineAdapter {
     this.hostExitUnsub?.();
     this.hostExitUnsub = undefined;
     this.pendingPermissions.clear();
+    this.childSessionByPermission.clear();
+    // 提问流同样清账：**只清本端台账，不向引擎发取消**。dispose 是「拆会话」，
+    // 共享 server 不随之停止（会话服务端持久化，下次 resume 还能续上）；此刻发
+    // DELETE 会把用户「稍后回这个会话继续答」的可能性一并抹掉。真正的「不再等应答」
+    // 由 cancel()（用户主动停止）与引擎侧的会话关闭兜底。
+    this.formSteps.clear();
+    this.formFlows.clear();
     this.turnWatchdog.disarm();
     this.turnDone?.();
     this.turnDone = undefined;
@@ -730,25 +837,73 @@ export class OpencodeAdapter implements EngineAdapter {
     return { files, pathNotes };
   }
 
-  /** 恢复既有会话后补推一帧真实上下文水位（ContextRing 免等首个回合）。
-   *  用 `GET /api/session/{id}` 的会话累计 tokens（形状比 /context 稳定）。
-   *  fire-and-forget：任何失败静默降级只记 debug，绝不影响 resume 主流程。 */
+  /**
+   * 恢复既有会话后补推一帧真实上下文水位（ContextRing 免等首个回合）。
+   *
+   * 口径 = 官方 TUI `contextUsage`（`packages/tui/src/util/session.ts:45-73`）：
+   * 取**最后一条** `type==='assistant' && tokens` 的消息五桶求和，**遇 completed
+   * 压缩即停**（只认压缩边界之后的 assistant）—— 压缩刚完成、尚未产生新回合就重启
+   * 时，压缩前的旧水位绝不能贴回环上（宁可本次不发帧，也不谎报）。
+   * 与 TUI 的两处细微分叉（如实标注，均偏「有值优于空」）：① 跳过零输出 assistant
+   * 继续找更旧一条（TUI 直接返回 undefined）；② 遇**非 completed** 压缩（running/
+   * failed）不停车 —— failed 压缩下旧上下文原样保留，取压缩前水位是对的。
+   *
+   * **`GET /api/session/{id}` 的 `.data.tokens` 是会话生命周期累计计费量**（每次 LLM
+   * 调用 `+=` 完整 prompt，`projector.ts:62-67`），拿它当水位就是 2026-10-03 的
+   * 「45.15M 已超出 1M 窗口」事故（回归提交 60f389c37）—— **严禁**再回落该字段。
+   *
+   * 形状：`{ data: PublicSessionMessage[] }`，元素**直接**是消息（无 v1 的 `.info`
+   * 包裹，v1 形状判据会让本方法静默早退、从不发帧）。`order=desc` 返回最新在前，
+   * 故**从索引 0 正序**扫。
+   *
+   * 命中时只写 `lastStepTokens`（水位真源，让重启后压缩卡的 before 有数）。
+   * **不写** `lastCumulative` / `turnTokens` —— 它们都是**会话累计计费量**口径
+   * （≈4500 万），而本端点取的是「某条消息的 tokens」（当前上下文 ≈38 万），
+   * 量纲不同；混用会让下一回合的兜底差分算出巨值。resume 后首回合无累计基准 →
+   * 兜底按「无基准跳过」处理（少计，契约 213）。
+   * fire-and-forget：任何失败静默降级只记 debug，绝不影响 resume 主流程。
+   */
   private async backfillContextUsage(): Promise<void> {
+    // 代次守卫：本补拉是 fire-and-forget，慢 HTTP 可能在新回合已推进（已有更新鲜的
+    // `step.ended`）之后才返回 —— 用旧快照回盖会让环短暂偏低。捕获入口代次，落地前比对。
+    const seq = this.stepSeq;
     try {
-      const res = await this.api(ocV2SessionRoute(this.sessionID));
+      const res = await this.api(`${ocV2SessionRoute(this.sessionID, 'message')}?limit=50&order=desc`);
       if (!res.ok) {
         log.debug('engine.opencode', 'resume usage backfill skipped (fetch failed)', { status: res.status });
         return;
       }
-      const data = (res.json as Json | undefined)?.data as Json | undefined;
-      const tokens = data?.tokens as Json | undefined;
-      if (!tokens) return;
-      const t = tokensOf(tokens);
-      const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
-      if (used <= 0 || this.disposed) return;
-      this.turnTokens = t;
-      this.lastCumulative = t;
-      this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
+      const rows = (res.json as Json | undefined)?.data;
+      if (!Array.isArray(rows)) return;
+      for (const row of rows as Json[]) {
+        const type = String(row?.type ?? '');
+        // 压缩边界：最后一条 completed 压缩之后的 assistant 才是当前上下文。
+        if (type === 'compaction') {
+          if (String((row as Json)?.status ?? '') === 'completed') return;
+          continue;
+        }
+        if (type !== 'assistant') continue;
+        const tokens = row?.tokens as Json | undefined;
+        if (!tokens) continue;
+        const t = tokensOf(tokens);
+        // 跳过夭折/未产出的 assistant（零输出），取更旧一条。
+        // **与 TUI 的分叉（如实标注）**：TUI 取到「最后一条带 tokens 的 assistant」
+        // 后若其和为 0 直接返回 undefined（不回落更旧一条）；本实现跳过它继续找。
+        // 差异仅在「最新一条是零输出夭折帧」的罕见窗口，方向偏「有值优于空」，
+        // 且下一帧 step.ended 即被真值覆盖，故保留。
+        if (t.output <= 0) continue;
+        const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
+        if (used <= 0 || this.disposed) return;
+        // 代次已变（本补拉在途期间已有更新鲜的 step.ended）→ 弃，绝不回盖。
+        if (seq !== this.stepSeq) return;
+        // 只播水位真源。**不写 `lastCumulative`** —— 本端点是「某条消息的 tokens」
+        // （当前上下文 ≈ 38 万），而 `lastCumulative` 的语义是**会话累计计费量**
+        // （≈ 4500 万），二者量纲不同；混用会让下一回合的兜底差分算出「45M − 38万」
+        // 的巨值。resume 后首个回合无累计基准 → 兜底按「无基准跳过」处理（少计）。
+        this.lastStepTokens = t;
+        this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
+        return;
+      }
     } catch (err) {
       log.debug('engine.opencode', 'resume usage backfill failed — skipped', { err: errMsg(err) });
     }
@@ -783,6 +938,10 @@ export class OpencodeAdapter implements EngineAdapter {
     this.cancelRequested = false;
     this.splitter.reset();
     this.turnTokens = undefined;
+    // 回合起跑基准 = 上一回合末的会话累计（异常回合兜底差分用）。
+    // **先捕获再清** `lastCumulative`：它是跨回合存活的「最近已知累计值」，
+    // 正是差分的基准来源；`lastStepTokens`（上下文水位）刻意不清（会话级读数）。
+    this.turnBaseCumulative = this.lastCumulative;
     this.lastCumulative = undefined;
     this.turnUsage.reset();
     this.hasStepUsage = false;
@@ -863,6 +1022,26 @@ export class OpencodeAdapter implements EngineAdapter {
     this.cancelRequested = true;
     // 挂起权限先拒掉：interrupt 停回合后若还挂着 permission，服务端可能继续等应答。
     for (const requestId of [...this.pendingPermissions]) this.answerPermission(requestId);
+    // 提问卡同理，但**刻意不走 answerPermission**（对齐 omp 的注释）：那条路会
+    // surface 下一问，取消途中反而再挂起一轮。这里直接逐卡定格 + 清账。
+    // 引擎侧必须一并取消：v2 的 pending 表单 Cache `timeToLive = infinity`
+    //（`core/form.ts`），不取消就永不回收，中断后模型仍卡在 question 工具上。
+    for (const [requestId] of [...this.formSteps]) this.emit({ type: 'permission.resolved', requestId });
+    this.formSteps.clear();
+    for (const flow of [...this.formFlows.values()]) {
+      this.formFlows.delete(flow.formId);
+      // 带 message 的 DELETE：question 工具据此返回 ToolFailure（模型可见反馈、继续），
+      // 无 message 会让它 `Effect.die(CancelledError)` 直接终结整个步骤。
+      // `quiet=true`：这是「用户主动停止」路径，DELETE 失败只留痕（log + 兼容审计），
+      // 不再往会话里塞一张「作答未能送达」错误卡 —— 与 dispose 同口径（用户想停，
+      // 此刻再弹错误卡没有可操作性）。
+      void this.deleteForm(flow.formId, L('用户中止了回合，未作答', 'Turn interrupted by the user before answering'), true, flow.sessionId);
+    }
+    // **必须显式 resume**：上面刻意绕开 answerPermission（避免 surface 下一问），
+    // 因而也跳过了它的 `turnWatchdog.resume()`。若挂起的是 form 卡（pendingPermissions
+    // 为空），看门狗会保持 paused → feed() 空转 → interrupt 无效时 onFire/onKill
+    // 永不触发，「停止无效」的兜底被关掉、回合可无限挂。
+    this.turnWatchdog.resume();
     await this.sendInterrupt();
   }
 
@@ -903,42 +1082,553 @@ export class OpencodeAdapter implements EngineAdapter {
    *   v1: `POST /session/{id}/permissions/{permissionID}` body `{response}`
    *   v2: `POST /api/session/{id}/permission/{requestID}/reply` body `{decision}`
    *
-   * 表单（v2 的 ask 面）：requestId 前缀 `frm_` 走 `…/form/{formID}/reply`
-   * body `{answer: Record}`；拒绝走 `DELETE …/form/{formID}`。
+   * 表单（v2 的 ask 面）走**逐问台账**：卡 requestId = `${formId}#${idx}`，
+   * 收齐后一次性 `POST …/form/{formID}/reply` body `{answer: {<fields[].key>: value}}`。
    */
   answerPermission(requestId: string, optionId?: string | string[], note?: string): void {
+    // 用户应答 = 离开等待态：恢复看门狗计时（多问流程 back/next 分支会再次
+    // surface → 再次 pause，净效果仍是暂停；terminal 分支则正常恢复）。
     this.turnWatchdog.resume();
+    // **必须先查逐问台账**：卡 requestId 是 `frm_x#0`，按前缀判会把整个
+    // `frm_x#0` 当表单 id 拼进 URL（`/form/frm_x%230/reply` → 404）。
+    const step = this.formSteps.get(requestId);
+    if (step) {
+      this.answerFormStep(step, optionId, note);
+      return;
+    }
+    // 台账里没有、但形如表单卡：本端没有该表单的字段清单（会话恢复/进程重启后
+    // 引擎侧表单仍 pending —— 服务端 pending 态 Cache 的 TTL 是 infinity；或旧版本
+    // 遗留的持久化卡片）。此时向服务端**读回字段清单**再作答 —— 按前缀盲目 DELETE
+    // 会把用户刚点的那个答案丢掉，正是「点了没反应」的另一种形态。
     if (requestId.startsWith('frm_')) {
-      this.answerForm(requestId, optionId, note);
+      void this.answerFormWithoutLedger(requestId, optionId, note);
       return;
     }
     const decision: OcPermissionReply =
       optionId === 'always' ? 'always' : optionId === 'reject' || optionId === undefined ? 'reject' : 'once';
+    // **路由归属**：子代理（子会话）发起的权限请求必须回子会话路由，否则服务端
+    // `requireOwnedRequest` 按 `{sessionID}/{requestID}` 判归属、用父 id 回必 404。
+    const routeSession = this.childSessionByPermission.get(requestId) ?? this.sessionID;
     this.pendingPermissions.delete(requestId);
+    this.childSessionByPermission.delete(requestId);
     this.emit({ type: 'permission.resolved', requestId, optionId: optionId ?? 'reject', note });
     if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
-    void this.api(ocV2SessionRoute(this.sessionID, `permission/${encodeURIComponent(requestId)}/reply`), {
+    void this.api(ocV2SessionRoute(routeSession, `permission/${encodeURIComponent(requestId)}/reply`), {
       method: 'POST',
       body: JSON.stringify(note ? { decision, message: note } : { decision }),
     }).catch(() => undefined);
   }
 
-  /** v2 Form 应答：`{answer: {<fieldKey>: value}}`；无选项（拒绝）= DELETE 取消整单。 */
-  private answerForm(formId: string, optionId?: string | string[], note?: string): void {
-    const route = ocV2SessionRoute(this.sessionID, `form/${encodeURIComponent(formId)}`);
-    const noteText = note?.trim();
-    // ⚠ 判据必须是「**既无 note 也无选项**」才算取消：只按 `optionId === undefined`
-    // 判会把「用户在提问卡上敲了自定义回答、没选任何预设项」当成取消整单 ——
-    // 用户以为答了、引擎收到取消（2026-10-01 实测；与桌面 PermissionSheet 的
-    // dsh 白名单漏项属同一缺陷类：自由文本这条通道没被单独立面钉住）。
-    if (!noteText && optionId === undefined) {
-      void this.api(route, { method: 'DELETE' }).catch(() => undefined);
+  /**
+   * `permission.asked` 唯一处理出口（父会话与子会话共用，防两处口径分叉）。
+   *
+   * `sessionId` = **请求归属的引擎会话**（父 `this.sessionID` / 子会话 id）：
+   *   · 子会话请求必须记入 `childSessionByPermission`，`answerPermission` 据此把
+   *     reply 打到子会话路由（否则服务端 404，子代理工具永久挂起 → 看门狗误杀）；
+   *   · 自动档（auto/yolo/unattended）直接放行，同样经 `answerPermission` 走该路由；
+   *   · 其余档位出卡。子会话的卡也走同一 `this.turnId`（父回合），与过程流同流。
+   */
+  private handlePermissionAsked(sessionId: string, d: Json): void {
+    const id = String(d.id ?? '');
+    if (!id) return;
+    if (sessionId !== this.sessionID) this.childSessionByPermission.set(id, sessionId);
+    if (this.mode === 'auto' || this.mode === 'yolo' || this.opts.unattended) {
+      this.pendingPermissions.add(id);
+      this.answerPermission(id, this.mode === 'yolo' ? 'always' : 'once');
       return;
     }
-    // 表单字段 key 由服务端定；未拿到字段清单时按保留键 `value` 提交
-    // （自由文本回答进 note，选项回答进 optionId）。
-    const answer: Record<string, unknown> = { value: noteText ?? (Array.isArray(optionId) ? optionId : optionId) };
-    void this.api(`${route}/reply`, { method: 'POST', body: JSON.stringify({ answer }) }).catch(() => undefined);
+    this.pendingPermissions.add(id);
+    const resources = Array.isArray(d.resources) ? (d.resources as unknown[]).map((r) => String(r)) : [];
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId: id,
+      isQuestion: false,
+      title: String(d.action ?? L('权限请求', 'Permission request')),
+      // v2 把动作与资源分开（resources 数组）——正文列出供用户判断。
+      body: resources.length ? resources.join('\n') : undefined,
+      options: permissionOptions(),
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
+  }
+
+  // ------------------------------------------------------------ 表单（ask 面）
+
+  /** 由服务端 `Form.Info` 建一条提问流（**不登记、不出卡** —— 两条来路各自决定下一步）。 */
+  private adoptForm(formId: string, form: Json, sessionId: string = this.sessionID): PendingFormFlow | undefined {
+    const raw = Array.isArray(form.fields) ? (form.fields as Json[]) : [];
+    const questions: FormFieldView[] = [];
+    for (const f of raw) {
+      const key = firstString(f.key);
+      if (!key) continue;
+      const opts = Array.isArray(f.options) ? (f.options as Json[]) : [];
+      questions.push({
+        key,
+        title: firstString(f.title),
+        description: firstString(f.description),
+        // 只有 `multiselect` 收字符串数组（服务端 `validateField` 对非数组直接
+        // 报 `Expected string array`）；question 工具按 `multiple:true` 给该类型。
+        multiSelect: f.type === 'multiselect',
+        options: opts
+          .map((o) => {
+            // optionId **必须**取 `value`：服务端 `validateField` 的白名单就是它，
+            // 用 label 提交会命中 `Invalid option for form field`。
+            const value = firstString(o.value);
+            return value ? { value, label: firstString(o.label) ?? value, description: firstString(o.description) } : undefined;
+          })
+          .filter((o): o is { value: string; label: string; description: string | undefined } => !!o),
+        required: f.required === true,
+      });
+    }
+    if (!questions.length) {
+      // 字段清单为空 = 这份帧不是可作答的表单（服务端 `validateFields` 也要求
+      // 至少一个字段）。如实记账，不出一个没有任何选项的空卡。
+      compatAudit.record('opencode', 'parse-error', 'form:fields-missing', form);
+      log.warn('engine.opencode', 'form.created without usable fields — ignored', { sessionId: this.sessionID, formId });
+      return undefined;
+    }
+    return { formId, sessionId, questions, answers: {}, submitting: false, engineSettled: false };
+  }
+
+  /**
+   * 逐问出卡：子问题 idx → 一张 ask_user 卡（多问时标题带 (n/N) 进度）。
+   *
+   * flow key 直接取**服务端表单 id**（对齐 kimi 的 `qid`）：服务端自带全局唯一 id，
+   * 不必再造 randomUUID —— 下游三处按 requestId 认卡且**只增不减**（手机端
+   * `seenApprovalIdsRef` 去重集 / ApprovalTracker 键 / messageFold 同 id 复位分支），
+   * 撞号即第二张卡静默不弹或覆盖第一张。
+   */
+  private surfaceFormStep(flow: PendingFormFlow, idx: number): void {
+    const q = flow.questions[idx];
+    if (!q) return;
+    const requestId = formStepId(flow.formId, idx);
+    this.formSteps.set(requestId, { flow, idx });
+    const options: PermissionOptionView[] = q.options.map((o) => ({
+      optionId: o.value,
+      name: o.label,
+      kind: 'allow_once',
+    }));
+    // 跳过项：`reject_once` 前缀是渲染层的分流判据（`isRejectKind`）—— 它被移出
+    // 选项列表、渲染成右下角 Skip 按钮。kind 写成别的值会掉进列表变成一行假答案；
+    // 缺了它则多问流程中途没有任何整单放弃入口。
+    options.push({ optionId: FORM_SKIP_OPTION_ID, name: L('跳过', 'Skip'), kind: 'reject_once' });
+    // **题干在 `description`**（question 工具 = `question.question`），`title` 只是
+    // header 短标签 —— 早期实现读反了，卡面于是显示「Questions」这种无信息标签。
+    const prefix = flow.questions.length > 1 ? `(${idx + 1}/${flow.questions.length}) ` : '';
+    const header = q.title && q.title !== q.description ? q.title : '';
+    const detail = [header, ...q.options.filter((o) => o.description).map((o) => `• ${o.label} — ${o.description}`)]
+      .filter(Boolean)
+      .join('\n');
+    this.emit({
+      type: 'permission.request',
+      turnId: this.turnId,
+      requestId,
+      isQuestion: true,
+      multiSelect: q.multiSelect || undefined,
+      // 多问流程第 2 题起可回上一题（前端出回切按钮，应答保留值 __back__）。
+      canBack: idx > 0,
+      title: `${prefix}${q.description ?? q.title ?? q.key}`,
+      body: detail || undefined,
+      options,
+    });
+    this.emit({ type: 'session.status', status: 'awaiting' });
+    this.turnWatchdog.pause();
+  }
+
+  /**
+   * 单问作答：选项 value / 多选数组 / note 原文；收齐后一次性 reply。
+   *
+   * 三种「非答案」语义严格分流（旧实现把前两者混为一谈）：
+   *   · `__back__` = 回上一题（本应用保留值，**绝不能当字面答案提交给引擎**）；
+   *   · `skip`     = 跳过本问（该字段整键缺席 → 模型侧显示 Unanswered，流程继续）；
+   *   · 无值无 note = X 关闭 = 取消整单（带 message 的 DELETE）。
+   */
+  private answerFormStep(step: { flow: PendingFormFlow; idx: number }, optionId?: string | string[], note?: string): void {
+    const { flow, idx } = step;
+    const requestId = formStepId(flow.formId, idx);
+    const noteText = note?.trim();
+    // 回上一题：收掉当前卡（不带 optionId → 前端按取消收卡），**同一 requestId**
+    // 重出前一题的卡（messageFold 的同 id 分支就地复位，不追加重复卡）；引擎侧
+    // 不感知，flow 挂起等改答。首题收到回切按取消兜底。
+    if (!noteText && optionId === ASK_BACK_OPTION_ID) {
+      if (idx > 0) {
+        this.formSteps.delete(requestId);
+        this.emit({ type: 'permission.resolved', requestId });
+        this.surfaceFormStep(flow, idx - 1);
+        return;
+      }
+      optionId = undefined;
+    }
+    const q = flow.questions[idx];
+    if (!q) {
+      this.formSteps.delete(requestId);
+      return;
+    }
+    // X（无 optionId 无 note）= 取消整单。
+    if (!noteText && optionId === undefined) {
+      void this.cancelFormFlow(flow, requestId, L('用户关闭了提问，未作答', 'User dismissed the question without answering'));
+      return;
+    }
+    // 分支次序即语义优先级：note 独占答案（跨引擎统一契约「Other: 原文即覆盖所选」）
+    // → 跳过 → 多选数组 → 单选字符串。
+    if (noteText) {
+      // 自由文本：question 工具把字段声明为 `custom:true` → 任意字符串合法。
+      // ⚠ 但 `multiselect` 字段的 Value **类型是字符串数组**（引擎 `validateField`
+      // 走 `isStringArray`，标量直接 400 `Expected string array`）——`custom:true`
+      // 只跳过选项白名单、不跳过数组类型。故多选卡上的自定义回答必须包成
+      // 数组元素（官方客户端同形）——裸字符串会让「输入内容发送后没了」
+      // 在 `multiple:true` 的提问上原样复发。
+      flow.answers[q.key] = q.multiSelect ? [noteText] : noteText;
+    } else if (optionId === FORM_SKIP_OPTION_ID) {
+      // 跳过：**该字段整键缺席**（Form.Answer 里没有这个 key = 未作答，服务端
+      // `validateAnswer` 对 undefined 放行），绝不替用户编一个选项值。
+      // ⚠ 必须显式删除已有答案：多问「回上一题」改答场景下该问可能已有旧值，
+      // 空操作会把用户已明确跳过的旧答案原样带进最终提交（模型收到的是 A
+      // 而非 Unanswered）。
+      delete flow.answers[q.key];
+    } else if (optionId === undefined) {
+      // 理论不可达（「无值无 note」已在上面按取消整单收口）；防御性返回，
+      // 绝不把 undefined 写进答案（那会变成「提交了一个空答案」）。
+      this.formSteps.delete(requestId);
+      return;
+    } else if (q.multiSelect) {
+      flow.answers[q.key] = Array.isArray(optionId) ? optionId : [optionId];
+    } else {
+      // 单选题只收字符串：数组（多选卡的形态）取首项，空数组退空串。
+      flow.answers[q.key] = Array.isArray(optionId) ? (optionId[0] ?? '') : optionId;
+    }
+    if (idx + 1 < flow.questions.length) {
+      this.formSteps.delete(requestId);
+      this.emit({ type: 'permission.resolved', requestId, optionId, note: noteText });
+      this.surfaceFormStep(flow, idx + 1);
+      return;
+    }
+    // 终问：**先提交、成功才定格**。失败时台账与卡片原样保留（用户可重试），
+    // 发 resolved 等于「假装答了」—— 正是本 bug 最初被掩盖的形态。
+    void this.submitForm(flow, { requestId, optionId, note: noteText });
+  }
+
+  /** 按服务端 `fields[].key` 组装 `Form.Answer`（**只放有答案的字段**，未答整键缺席）。 */
+  private buildFormAnswer(flow: PendingFormFlow): Record<string, string | string[]> {
+    const answer: Record<string, string | string[]> = {};
+    for (const q of flow.questions) {
+      const picked = flow.answers[q.key];
+      if (picked === undefined) continue;
+      answer[q.key] = picked;
+    }
+    return answer;
+  }
+
+  /** 收齐后的**一次性**提交（对齐 codex/claude/omp「多问共享一份 answers，末尾提交」）。 */
+  private async submitForm(
+    flow: PendingFormFlow,
+    settled: { requestId: string; optionId?: string | string[]; note?: string },
+  ): Promise<void> {
+    // **在途互斥**：上一笔提交/取消还没落地时再点，直接忽略本次意图 ——
+    // 没有这道闸时双击两个不同选项会并发两条 reply，服务端只认第一条、
+    // 第二条拿 409 却按**本地**选项收卡，界面/历史显示与引擎实际答案相反
+    // （reply 与 DELETE 并发更糟：一边记了答案、一边显示已取消）。
+    if (flow.submitting) {
+      log.debug('engine.opencode', 'form submit ignored (another request in flight)', {
+        sessionId: this.sessionID,
+        formId: flow.formId,
+      });
+      return;
+    }
+    const answer = this.buildFormAnswer(flow);
+    // 引擎侧已结算（回帧早于本次点击到达）：**不再发请求** —— 服务端必然回
+    // `FormAlreadySettledError`，白跑一趟还可能把「他端已答」误报成失败。
+    if (flow.engineSettled) {
+      this.settleFlowLocally(flow, settled);
+      this.emitFormSettled();
+      return;
+    }
+    // 整单一个键都没有（全部跳过）：`{answer:{}}` 对无 required 的表单是合法的
+    // （模型侧显示 Unanswered、步骤不终止）；但**含 required 字段时**服务端必然
+    // 回 400 `Missing required form field` —— 那条路直接降级为带 message 的 DELETE，
+    // 省一次注定失败的往返（required 由 MCP elicitation / websearch 表单设置，
+    // question 工具从不设）。
+    if (Object.keys(answer).length === 0 && flow.questions.some((q) => q.required)) {
+      log.info('engine.opencode', 'form skip degraded to cancel (required fields present)', {
+        sessionId: this.sessionID,
+        formId: flow.formId,
+        required: flow.questions.filter((q) => q.required).map((q) => q.key),
+      });
+      await this.cancelFormFlow(flow, settled.requestId, L('用户跳过了这次提问', 'User skipped the question'));
+      return;
+    }
+    flow.submitting = true;
+    let res: { ok: boolean; status: number; json: unknown };
+    try {
+      res = await this.api(ocV2SessionRoute(flow.sessionId, `form/${encodeURIComponent(flow.formId)}/reply`), {
+        method: 'POST',
+        body: JSON.stringify({ answer }),
+      });
+    } catch (err) {
+      // 传输层异常无法区分「没送到」与「已结算但响应丢了」—— 交给回帧判定
+      // （`form.replied` 早到会把 `engineSettled` 置位）。
+      flow.submitting = false;
+      if (flow.engineSettled) {
+        this.settleFlowLocally(flow, settled);
+        // 与成功分支同口径：卡收了就必须把会话状态从 awaiting 收回 running，
+        // 漏发会让状态停在 awaiting 直到回合收尾才被修正。
+        this.emitFormSettled();
+      } else {
+        this.reportFormFailure('POST reply', flow.formId, { message: errMsg(err) });
+        // 失败刻意保留卡片供重试 —— 引擎仍在等这次作答，看门狗必须回到挂起态，
+        // 否则用户思考期间会按「回合僵死」误 interrupt。
+        this.turnWatchdog.pause();
+      }
+      return;
+    }
+    // 409 = `FormAlreadySettledError`：表单已被结算（他端作答 / 本端重试）。
+    // 这不是失败 —— 卡片必须收掉，否则用户会对着一个引擎早已关闭的表单反复点。
+    if (res.ok || res.status === 409) {
+      this.settleFlowLocally(flow, settled);
+      this.emitFormSettled();
+      return;
+    }
+    // 回帧已自证引擎侧结算（早到的 `form.replied`/`form.cancelled`）：以引擎为准收卡。
+    // 引擎不可能既「已结算」又「拒绝这次作答」，故这里不把本端重试被拒报成用户可见错误。
+    if (flow.engineSettled) {
+      this.settleFlowLocally(flow, settled);
+      this.emitFormSettled();
+      return;
+    }
+    flow.submitting = false;
+    this.reportFormFailure('POST reply', flow.formId, {
+      status: res.status,
+      raw: rawOf(res),
+      message: formErrorText(res),
+    });
+    // 同上：卡片保留待答 = 引擎仍在等，看门狗回到挂起态防误杀。
+    this.turnWatchdog.pause();
+  }
+
+  /**
+   * 取消整单：`DELETE …/form/{id}?message=…`。
+   *
+   * **必须带 message**（依据在引擎源码 `packages/core/src/tool/plugin/question.ts`）：
+   * 该工具的收尾判据是 `state.status === 'cancelled' && state.message !== undefined`
+   * → 返回 `ToolFailure`（普通模型可见反馈，模型继续往下走）；**无 message 的
+   * dismissal 走 `Effect.die(CancelledError)`** —— 整个步骤失败，体验更差。
+   *
+   * 失败时**不定格卡片**（用户可重试），只把失败留痕并显性报错。
+   */
+  private async cancelFormFlow(flow: PendingFormFlow, requestId: string | undefined, message: string): Promise<void> {
+    // **在途互斥**（同 submitForm）：已有提交/取消在飞时忽略本次意图 ——
+    // reply 与 DELETE 并发会让「引擎记了答案 / 界面显示已取消」两头对不上。
+    if (flow.submitting) {
+      log.debug('engine.opencode', 'form cancel ignored (another request in flight)', {
+        sessionId: this.sessionID,
+        formId: flow.formId,
+      });
+      return;
+    }
+    // 引擎侧已结算：不再发 DELETE（服务端必回 409），直接收卡。
+    if (flow.engineSettled) {
+      this.settleFlowLocally(flow, requestId ? { requestId } : undefined);
+      this.emitFormSettled();
+      return;
+    }
+    flow.submitting = true;
+    const settled = await this.deleteForm(flow.formId, message, false, flow.sessionId);
+    // 传输层失败但回帧已自证结算（`form.cancelled` 早到）→ 引擎侧确实关了，照常收卡。
+    if (!settled && !flow.engineSettled) {
+      flow.submitting = false;
+      // 卡片保留（用户可重试）= 引擎仍在等，看门狗回挂起态防误判僵死。
+      this.turnWatchdog.pause();
+      return; // deleteForm 已留痕 + 报错
+    }
+    this.settleFlowLocally(flow, requestId ? { requestId } : undefined);
+    this.emitFormSettled();
+  }
+
+  /** 裸取消：`DELETE …/form/{id}?message=…`。返回服务端是否已结算（2xx 或 409）。
+   *
+   *  `quiet` = 拆会话路径（dispose）：失败只留痕不弹错误卡 —— 那时用户已经在关会话，
+   *  弹一张「取消失败」的卡没有可操作性，但**仍然留痕**（log + 兼容审计），不静默。 */
+  private async deleteForm(formId: string, message: string, quiet = false, sessionId: string = this.sessionID): Promise<boolean> {
+    const route = ocV2SessionRoute(sessionId, `form/${encodeURIComponent(formId)}`);
+    let res: { ok: boolean; status: number; json: unknown };
+    try {
+      res = await this.api(`${route}?message=${encodeURIComponent(message)}`, { method: 'DELETE' });
+    } catch (err) {
+      this.reportFormFailure('DELETE', formId, { message: errMsg(err) }, quiet);
+      return false;
+    }
+    // 409 = 早已结算，同样达成「服务端不再等应答」这一目的。
+    if (res.ok || res.status === 409) return true;
+    this.reportFormFailure('DELETE', formId, { status: res.status, raw: rawOf(res), message: formErrorText(res) }, quiet);
+    return false;
+  }
+
+  /**
+   * 本端结算一条提问流：清台账 + **逐卡**发 `permission.resolved`。
+   *
+   * `permission.resolved` 是前端定格卡片的**唯一信号**（`PermissionSheet` 按
+   * `answeredOptionId === undefined` 筛待处理卡，`messageFold` 靠它写
+   * `__note__`/`__cancelled__` 哨兵）—— 少发一张卡就永远挂在弹层里。
+   */
+  private settleFlowLocally(flow: PendingFormFlow, settled?: { requestId: string; optionId?: string | string[]; note?: string }): void {
+    const steps = [...this.formSteps].filter(([, s]) => s.flow === flow).map(([id]) => id);
+    for (const id of steps) this.formSteps.delete(id);
+    if (this.formFlows.get(flow.formId) === flow) this.formFlows.delete(flow.formId);
+    for (const id of steps) {
+      this.emit(
+        settled?.requestId === id
+          ? { type: 'permission.resolved', requestId: id, optionId: settled.optionId, note: settled.note }
+          : { type: 'permission.resolved', requestId: id },
+      );
+    }
+  }
+
+  /** 引擎侧/他端结算（`form.replied` / `form.cancelled`）：清账 + 按帧回填后逐卡定格。 */
+  private settleFlowFromEngine(flow: PendingFormFlow, answer?: Json): void {
+    const steps = [...this.formSteps].filter(([, s]) => s.flow === flow);
+    for (const [id] of steps) this.formSteps.delete(id);
+    if (this.formFlows.get(flow.formId) === flow) this.formFlows.delete(flow.formId);
+    for (const [id, s] of steps) {
+      // 他端作答（TUI / 官方 Web / MCP）时按帧里的 answer 回填该问的 optionId ——
+      // 卡片显示用户实际选的那一项，而不是笼统的「已取消」。
+      const v = answer?.[flow.questions[s.idx]?.key ?? ''];
+      const optionId =
+        typeof v === 'string' ? v : Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : undefined;
+      this.emit({ type: 'permission.resolved', requestId: id, optionId });
+    }
+    this.emitFormSettled();
+  }
+
+  /** 逐卡定格某表单仍在等待态的子问题卡（台账里已无 flow 的迟到回帧路径）。 */
+  private settleStepsOfForm(formId: string): void {
+    for (const [rid] of [...this.formSteps]) {
+      if (formIdOf(rid) !== formId) continue;
+      this.formSteps.delete(rid);
+      this.emit({ type: 'permission.resolved', requestId: rid });
+    }
+  }
+
+  /** 提问流结算后的状态回收（与审批同口径：回合在跑 → running，否则 idle）。 */
+  private emitFormSettled(): void {
+    if (this.turnDone || this.spontaneous) this.emit({ type: 'session.status', status: 'running' });
+    else if (!this.disposed) this.emit({ type: 'session.status', status: 'idle' });
+  }
+
+  /**
+   * 台账缺失时反查表单的**归属会话 id**（`GET /api/form` 全局清单，`Form.Info` 带
+   * `sessionID`）。子代理表单的 owner 是子会话 id，reply/DELETE 必须打子会话路由 ——
+   * 缺此反查会把子代理表单的作答打到父会话、服务端 `requireOwnedRequest` 404
+   *（「点了没反应」）。失败/未命中返回 undefined（调用方回落父会话）。
+   */
+  private async resolveFormSession(formId: string): Promise<string | undefined> {
+    try {
+      const res = await this.api(OC_V2_ROUTES.forms);
+      if (!res.ok) return undefined;
+      const j = res.json as Json | undefined;
+      const list = (j?.data ?? j) as unknown;
+      if (!Array.isArray(list)) return undefined;
+      const hit = (list as Json[]).find((f) => String(f.id ?? '') === formId);
+      const sid = firstString(hit?.sessionID);
+      return sid && sid !== 'global' ? sid : undefined;
+    } catch {
+      return undefined; // 反查失败静默降级为父会话（不阻断作答）
+    }
+  }
+
+  /**
+   * 台账无此表单卡时的兜底（会话恢复 / 进程重启后引擎侧表单仍 pending —— 服务端
+   * pending 态 Cache 的 TTL 是 infinity；或旧版本遗留的持久化卡片）。
+   *
+   * 作答路径**必须先向服务端读回字段清单**：`Form.Answer` 的键是服务端
+   * `fields[].key`，本端没有清单就无从组装；按前缀盲目 DELETE 会把用户刚点的那个
+   * 答案丢掉（「点了没反应」的另一种形态）。取消路径（无值无 note）不需要清单，
+   * 直接走带 message 的 DELETE。
+   */
+  private async answerFormWithoutLedger(requestId: string, optionId?: string | string[], note?: string): Promise<void> {
+    const formId = formIdOf(requestId);
+    const idx = formStepIndexOf(requestId);
+    // 归属会话：台账已有则用台账（子代理表单 reply 必须打子会话路由）；台账缺失
+    // （进程重启/会话恢复后引擎侧表单仍 pending —— 服务端 pending TTL = infinity）
+    // 时向**全局表单清单**反查 —— `Form.Info` 带 `sessionID`（子代理表单即子会话 id），
+    // 端点 `GET /api/form` 是全局的，不经会话路由。再不行才回落父会话。
+    const sessionId =
+      this.formFlows.get(formId)?.sessionId ?? (await this.resolveFormSession(formId)) ?? this.sessionID;
+    const noteText = note?.trim();
+    if (!noteText && optionId === undefined) {
+      const settled = await this.deleteForm(formId, L('用户关闭了提问，未作答', 'User dismissed the question without answering'), false, sessionId);
+      if (!settled) return; // deleteForm 已留痕 + 报错
+      this.emit({ type: 'permission.resolved', requestId });
+      this.emitFormSettled();
+      return;
+    }
+    let res: { ok: boolean; status: number; json: unknown };
+    try {
+      res = await this.api(ocV2SessionRoute(sessionId, `form/${encodeURIComponent(formId)}`));
+    } catch (err) {
+      this.reportFormFailure('GET', formId, { message: errMsg(err) });
+      return;
+    }
+    if (!res.ok) {
+      this.reportFormFailure('GET', formId, { status: res.status, raw: rawOf(res), message: formErrorText(res) });
+      return;
+    }
+    const form = ((res.json as Json | undefined)?.data ?? res.json) as Json | undefined;
+    if (!form || typeof form !== 'object') {
+      this.reportFormFailure('GET', formId, { status: res.status, message: L('表单详情形状不可识别', 'Unrecognized form payload') });
+      return;
+    }
+    // 引擎侧早已结算（他端作答 / 会话关闭取消）：卡片必须收掉，而不是报错。
+    if (String(((form.state ?? {}) as Json).status ?? '') !== 'pending') {
+      this.emit({ type: 'permission.resolved', requestId });
+      this.emitFormSettled();
+      return;
+    }
+    const flow = this.formFlows.get(formId) ?? this.adoptForm(formId, form, sessionId);
+    if (!flow) return; // adoptForm 已留痕
+    if (!this.formFlows.has(formId)) this.formFlows.set(formId, flow);
+    if (!flow.questions[idx]) {
+      this.reportFormFailure('answer', formId, { message: L(`表单没有第 ${idx + 1} 问`, `Form has no question #${idx + 1}`) });
+      return;
+    }
+    this.formSteps.set(requestId, { flow, idx });
+    this.answerFormStep({ flow, idx }, optionId, note);
+  }
+
+  /**
+   * 表单通道失败**必须留痕且用户可见**（红线 #1：绝不许把协议写错伪装成没发生）。
+   *
+   * 为什么不能 `.catch(() => undefined)`：本 bug 的原始形态正是如此 —— 服务端回的
+   * 400 响应体里明写 `Unknown form field: value`，却被吞掉，于是「点选项没反应」
+   * 在现场没有任何信号可查（用户看到的只是卡片不动）。失败时**刻意不发
+   * `permission.resolved`**：卡片留在待答态可重试；发 resolved 等于「假装答了」。
+   */
+  private reportFormFailure(
+    action: string,
+    formId: string,
+    detail: { status?: number; raw?: string; message: string },
+    quiet = false,
+  ): void {
+    compatAudit.record('opencode', 'rejected-method', `${action} form/${formId}`, detail.raw ?? detail.message);
+    log.warn('engine.opencode', 'form channel failed', {
+      sessionId: this.sessionID,
+      action,
+      formId,
+      status: detail.status,
+      message: detail.message,
+    });
+    if (quiet) return;
+    const raw = normalizeErrorRaw(detail.raw);
+    const status = normalizeErrorStatus(detail.status);
+    this.emit({
+      type: 'error',
+      turnId: this.turnId,
+      source: 'engine',
+      code: 'form-channel-failed',
+      message: L(`提问作答未能送达引擎：${detail.message}`, `Form answer was not delivered: ${detail.message}`),
+      ...(status !== undefined ? { status } : {}),
+      ...(raw ? { raw } : {}),
+    });
   }
 
   /** Native fork（服务端复制历史）— sidechat 直接续接。
@@ -1155,6 +1845,56 @@ export class OpencodeAdapter implements EngineAdapter {
       case 'session.created': {
         const agent = firstString(d.agent);
         if (agent) view.agentType = agent;
+        return;
+      }
+      // ---- 子会话权限请求（真机实证：子代理读外部目录必触发，旧实现 default 吞掉
+      //      → 引擎侧 Deferred 永不解 → 工具挂死 → 父回合零事件 → 看门狗 30 分钟误杀）。
+      case 'permission.asked': {
+        this.handlePermissionAsked(childSessionId, d);
+        return;
+      }
+      // ---- 子会话提问表单（子代理调 question 工具）：与 permission.asked 同因，
+      //      会话键是子会话 id；flow 记账归属子会话，reply/DELETE 才打得对路由。
+      case 'form.created': {
+        const form = (d.form ?? d) as Json;
+        const id = String(form.id ?? '');
+        if (!id) return;
+        if (this.opts.unattended) {
+          void this.deleteForm(id, L('无人值守会话自动跳过提问', 'Unattended session skipped the question'), true, childSessionId);
+          return;
+        }
+        const flow = this.adoptForm(id, form, childSessionId);
+        if (!flow) return;
+        this.formFlows.set(id, flow);
+        this.surfaceFormStep(flow, 0);
+        return;
+      }
+      case 'form.replied': {
+        const id = String(d.id ?? '');
+        const flow = id ? this.formFlows.get(id) : undefined;
+        if (!flow) {
+          if (id) this.settleStepsOfForm(id);
+          return;
+        }
+        flow.engineSettled = true;
+        if (flow.submitting) return;
+        this.settleFlowFromEngine(flow, (d.answer ?? {}) as Json);
+        return;
+      }
+      case 'form.cancelled': {
+        const id = String(d.id ?? '');
+        if (!id) return;
+        const flow = this.formFlows.get(id);
+        if (!flow) {
+          this.settleStepsOfForm(id);
+          return;
+        }
+        // 与父分支**逐行对齐**：引擎权威结算先置 `engineSettled`（提交在途时由
+        // submitForm 的响应分支据它吞掉「引擎已取消、服务端回 400」的假失败），
+        // 再判 submitting 早退。子分支漏置会让提交在途 + 引擎取消时弹假错误卡。
+        flow.engineSettled = true;
+        if (flow.submitting) return;
+        this.settleFlowFromEngine(flow);
         return;
       }
       default:
@@ -1447,7 +2187,10 @@ export class OpencodeAdapter implements EngineAdapter {
         );
         this.hasStepUsage = true;
         this.turnCost += num(d.cost);
-        // 上下文水位 = 本步全量（消息级口径，不是逐步累计总和）。
+        // 上下文水位 = **本步全量**（消息级口径，不是逐步累计总和）——唯一真源。
+        // 代次自增：让在途的 resume 补拉作废（绝不回盖更新鲜的水位）。
+        this.stepSeq++;
+        this.lastStepTokens = t;
         const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
         if (used > 0 && this.turnDone) {
           this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
@@ -1455,15 +2198,11 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'session.usage.updated': {
-        // **会话累计值** —— 只作水位与兜底差分来源，不直接当回合值（红线 #3）。
+        // **会话累计值** —— 只作异常回合的兜底差分来源（`feedFallbackUsage`），
+        // **绝不**当上下文水位（那正是 45.15M 事故的成因）。
         const t = tokensOf((d.tokens ?? {}) as Json);
         this.lastCumulative = t;
         this.turnTokens = t;
-        this.turnCost = num(d.cost) || this.turnCost;
-        const used = t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
-        if (used > 0 && this.turnDone && !this.hasStepUsage) {
-          this.emit({ type: 'usage.update', used, size: this.entryOf(this.modelId)?.contextWindow ?? 0 });
-        }
         return;
       }
       // -------------------------------------------- 压缩（v2 事件族）
@@ -1494,38 +2233,23 @@ export class OpencodeAdapter implements EngineAdapter {
         return;
       }
       case 'session.compaction.ended': {
+        // 压缩后上下文已变，但引擎**不发 `step.ended`**（Compaction 是独立命名空间）
+        // → 不清水位就会让 `after` 恒等于 `before`、卡面打出「400k → 400k · 释放 0」
+        // 这种干净谎话。**必须在收卡前清** → `after` 诚实显示 `?`，下一个 step 自然刷新。
+        this.lastStepTokens = undefined;
         this.emitCompactionCard(true, d);
         if (this.spontaneous) this.closeSpontaneousTurn();
         return;
       }
       case 'session.compaction.failed': {
+        this.lastStepTokens = undefined;
         this.emitCompactionCard(false, d);
         if (this.spontaneous) this.closeSpontaneousTurn();
         return;
       }
       // -------------------------------------------- 权限（v2 形状）
       case 'permission.asked': {
-        const id = String(d.id ?? '');
-        if (!id) return;
-        if (this.mode === 'auto' || this.mode === 'yolo' || this.opts.unattended) {
-          this.pendingPermissions.add(id);
-          this.answerPermission(id, this.mode === 'yolo' ? 'always' : 'once');
-          return;
-        }
-        this.pendingPermissions.add(id);
-        const resources = Array.isArray(d.resources) ? (d.resources as unknown[]).map((r) => String(r)) : [];
-        this.emit({
-          type: 'permission.request',
-          turnId: this.turnId,
-          requestId: id,
-          isQuestion: false,
-          title: String(d.action ?? L('权限请求', 'Permission request')),
-          // v2 把动作与资源分开（resources 数组）——正文列出供用户判断。
-          body: resources.length ? resources.join('\n') : undefined,
-          options: permissionOptions(),
-        });
-        this.emit({ type: 'session.status', status: 'awaiting' });
-        this.turnWatchdog.pause();
+        this.handlePermissionAsked(this.sessionID, d);
         return;
       }
       // -------------------------------------------- 表单（v2 的 ask 面）
@@ -1533,41 +2257,56 @@ export class OpencodeAdapter implements EngineAdapter {
         const form = (d.form ?? d) as Json;
         const id = String(form.id ?? '');
         if (!id) return;
-        // 无人值守（赛马）：直接取消，不造假答案、防死锁。
+        // 无人值守（赛马）：直接取消，不造假答案、防死锁。**必须带 message** ——
+        // 无 message 的 dismissal 会让 question 工具 `Effect.die(CancelledError)`
+        // 终结整个步骤（见 `cancelFormFlow` 的依据），带 message 才退化成模型可见
+        // 的 ToolFailure、让赛马角色会话继续往下跑。
         if (this.opts.unattended) {
-          void this.api(ocV2SessionRoute(this.sessionID, `form/${encodeURIComponent(id)}`), { method: 'DELETE' }).catch(() => undefined);
+          void this.deleteForm(id, L('无人值守会话自动跳过提问', 'Unattended session skipped the question'), true);
           return;
         }
-        const fields = Array.isArray(form.fields) ? (form.fields as Json[]) : [];
-        const options: PermissionOptionView[] = [];
-        for (const f of fields) {
-          const opts = Array.isArray(f.options) ? (f.options as Json[]) : [];
-          for (const o of opts) {
-            options.push({
-              optionId: String(o.value ?? o.id ?? o.label ?? ''),
-              name: String(o.label ?? o.value ?? ''),
-              kind: 'allow_once',
-            });
-          }
-        }
-        const labels = fields.map((f) => firstString(f.label, f.title, f.key)).filter((x): x is string => !!x);
-        this.emit({
-          type: 'permission.request',
-          turnId: this.turnId,
-          requestId: id,
-          isQuestion: true,
-          title: firstString(form.title) ?? L('模型提问', 'Model question'),
-          body: labels.length ? labels.join('\n') : undefined,
-          options: options.length ? options : permissionOptions(),
-        });
-        this.emit({ type: 'session.status', status: 'awaiting' });
-        this.turnWatchdog.pause();
+        const flow = this.adoptForm(id, form);
+        if (!flow) return;
+        this.formFlows.set(id, flow);
+        this.surfaceFormStep(flow, 0);
         return;
       }
       case 'form.replied': {
+        // 真帧形状（schema `form.ts`）：`data = {id, sessionID, answer}` —— 顶层 `id`
+        // 是表单 id（不是 `data.form.id`）。会话键也由 `sessionIdOf` 的顶层分支路由。
         const id = String(d.id ?? '');
-        if (id) this.emit({ type: 'permission.resolved', requestId: id });
-        if (this.turnDone) this.emit({ type: 'session.status', status: 'running' });
+        const flow = id ? this.formFlows.get(id) : undefined;
+        if (!flow) {
+          // 台账里没有 = 本端不是作答方（他端 TUI/Web 作答、或本端已提交）。
+          // 按 id 找不到流就不硬造一张；但若还有该表单的卡挂在等待态（重连后
+          // 卡片仍在等待），逐卡补发 resolved 收卡（与 form.cancelled 同口径）。
+          if (id) this.settleStepsOfForm(id);
+          return;
+        }
+        flow.engineSettled = true;
+        // 本端提交在途 → 由 submitForm 的响应分支统一收卡（避免重复 resolved 与
+        // 「响应 400 但回帧说已结算」两条结论打架）。否则是**他端**作答，立即收卡。
+        if (flow.submitting) return;
+        this.settleFlowFromEngine(flow, (d.answer ?? {}) as Json);
+        return;
+      }
+      case 'form.cancelled': {
+        // 引擎侧的**权威结算**（`core/form.ts` 的 `bus.publish(Form.Event.Cancelled)`）：
+        // 承载「用户点 X 后 DELETE 的回声」与「引擎自发取消（会话关闭 / close）」两条
+        // 必达路径。此前它在 KNOWN_IGNORED_SSE 里被显式忽略 → 前端拿不到
+        // permission.resolved → 卡片永久定格（点 X 也关不掉）。
+        const id = String(d.id ?? '');
+        if (!id) return;
+        const flow = this.formFlows.get(id);
+        if (!flow) {
+          // 台账已清（本端刚发的取消）或本端从未持有该表单：若有卡仍挂在等待态，
+          // 补发 resolved 收卡（幂等 —— 已收的卡再收一次无副作用）。
+          this.settleStepsOfForm(id);
+          return;
+        }
+        flow.engineSettled = true;
+        if (flow.submitting) return;
+        this.settleFlowFromEngine(flow);
         return;
       }
       // -------------------------------------------- 会话生命周期
@@ -1622,16 +2361,16 @@ export class OpencodeAdapter implements EngineAdapter {
   }
 
   /**
-   * 当前上下文水位（in + cache 读写）—— 压缩卡的「压缩前」基准。
+   * 当前上下文水位（**五桶**全量）—— 压缩卡的 before/after 基准，与 `usage.update`
+   * 的 `used` 同口径（官方 TUI `contextUsage` 亦为五桶）。
    *
-   * `turnTokens` 在压缩尚未开跑时可能还是 undefined（回合未走完一步），此时回落
-   * `lastCumulative`（同为**会话累计**口径，见 `session.step.ended` 分支），避免卡片
-   * 打出 `? → N` 这种坏前值（真机实测踩到：同一批帧里引擎自己有值，我们却显示 `?`）。
+   * 唯一来源是 `lastStepTokens`（进程内「最后已知水位」）。**绝不回落会话累计值** ——
+   * 那正是 45.15M 事故的成因（累计 4515 万 vs 真实 37 万）。
    */
   private contextUsed(): number | undefined {
-    const t = this.turnTokens ?? this.lastCumulative;
+    const t = this.lastStepTokens;
     if (!t) return undefined;
-    return t.input + t.cacheRead + t.cacheWrite;
+    return t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite;
   }
 
   /** 压缩卡片收尾（契约：before → after · 释放量，成对绑定百分比）。 */
@@ -1681,6 +2420,12 @@ export class OpencodeAdapter implements EngineAdapter {
   private onToolEvent(type: string, d: Json): void {
     const callId = String(d.id ?? '');
     if (!callId) return;
+    // **契约 247 在途工具账**（唯一早退点 = 上面的空 callId，其后无条件记账）：
+    // 工具在途期间墙钟静默**不判僵死**（前台长执行与真僵死在事件流上同形），改由
+    // 看门狗按 yieldMs 让位续等、maxHoldMs 兜底。出账必须钉在一切分支之前 ——
+    // 下面有 settled/子代理/普通终态等多条 return，放进任一分支都会漏账。
+    if (type === 'session.tool.called') this.turnWatchdog.holdTool(callId);
+    else if (type === 'session.tool.success' || type === 'session.tool.failed') this.turnWatchdog.releaseTool(callId);
     const name = firstString(d.name, this.toolNames.get(callId)) ?? 'tool';
     if (name !== 'tool') this.toolNames.set(callId, name);
     const turnId = this.turnId;
@@ -1918,12 +2663,17 @@ export class OpencodeAdapter implements EngineAdapter {
     const base = this.turnUsage.snapshot();
     const t = this.turnTokens;
     if (this.hasStepUsage || !t) return base;
-    // 兜底量折成同口径后**只并入这个视图**（周期检查点会中途调用，落账会算两遍）。
+    // 兜底差分（与 `feedFallbackUsage` **同口径**）：相对回合起跑基准 `turnBaseCumulative`。
+    // 无基准即不并入（少计方向，契约 213）——**绝不**把会话全量累计原样记进检查点行
+    // （与 45.15M 水位事故同源）。兜底量折成同口径后**只并入这个视图**（周期检查点会
+    // 中途调用，落账会算两遍）。
+    const cum = this.turnBaseCumulative;
+    if (!cum) return base;
     const fallback = bucketsToBreakdown({
-      input: t.input,
-      cacheRead: t.cacheRead,
-      cacheWrite: t.cacheWrite,
-      output: t.output + t.reasoning,
+      input: Math.max(0, t.input - cum.input),
+      cacheRead: Math.max(0, t.cacheRead - cum.cacheRead),
+      cacheWrite: Math.max(0, t.cacheWrite - cum.cacheWrite),
+      output: Math.max(0, t.output + t.reasoning - (cum.output + cum.reasoning)),
     });
     const cur = base ? breakdownOf(base.inputTokens, base.cachedInputTokens, base.outputTokens) : undefined;
     return snapshotFromBreakdown(addBreakdown(cur, fallback), base?.apiCalls ?? 0, base?.contextUsed);
@@ -1940,27 +2690,34 @@ export class OpencodeAdapter implements EngineAdapter {
    *
    * ⚠ v2 的 `session.usage.updated` 是**会话累计**（实测 101783 → 205393 → 205653），
    * 不是「本次调用」——直接当回合值会重复计（红线 #3）。故只在**完全没有**逐步
-   * 数据时作兜底，且用**累计差分**（相对回合起跑时的基准）。
+   * 数据时作兜底，且必须用**累计差分**（相对回合起跑时的基准 `turnBaseCumulative`，
+   * 由 `runTurn` / `openSpontaneousTurn` 起跑时捕获）。
+   *
+   * **无基准时直接跳过（少计方向，契约 213）**：绝不把会话全量累计原样记成本回合
+   * ——那会让 token 桶与费用同样虚高（与 45.15M 水位事故同源）。
    */
   private feedFallbackUsage(): void {
     const t = this.turnTokens;
     if (this.hasStepUsage || !t) return;
     const base = this.turnBaseCumulative;
-    const input = base ? Math.max(0, t.input - base.input) : t.input;
-    const cacheRead = base ? Math.max(0, t.cacheRead - base.cacheRead) : t.cacheRead;
-    const cacheWrite = base ? Math.max(0, t.cacheWrite - base.cacheWrite) : t.cacheWrite;
-    const output = base ? Math.max(0, t.output + t.reasoning - (base.output + base.reasoning)) : t.output + t.reasoning;
+    if (!base) return; // 无基准 = 无法差分 → 不记（少计优于虚增）
+    const input = Math.max(0, t.input - base.input);
+    const cacheRead = Math.max(0, t.cacheRead - base.cacheRead);
+    const cacheWrite = Math.max(0, t.cacheWrite - base.cacheWrite);
+    const output = Math.max(0, t.output + t.reasoning - (base.output + base.reasoning));
     if (input || output || cacheRead || cacheWrite) {
       this.turnUsage.addRaw({ input, cacheRead, cacheWrite, output });
     }
     this.hasStepUsage = true;
   }
 
-  /** 回合起跑时的会话累计基准（差分兜底用；无则退化为「首帧即本回合」）。 */
+  /** 回合起跑时的会话累计基准（差分兜底用；起跑时从 `lastCumulative` 捕获）。 */
   private turnBaseCumulative: { input: number; output: number; reasoning: number; cacheRead: number; cacheWrite: number } | undefined;
 
   private syncUsageContext(): void {
-    const t = this.turnTokens;
+    // 水位取 `lastStepTokens`（当前上下文全量，五桶）——**不再**用 `turnTokens`
+    // （那是会话生命周期累计，会经 turn_end.contextUsed 污染环与费率档）。
+    const t = this.lastStepTokens;
     const acc = t ? undefined : this.turnUsage.peek();
     const used = t
       ? t.input + t.output + t.reasoning + t.cacheRead + t.cacheWrite
@@ -2008,7 +2765,15 @@ export class OpencodeAdapter implements EngineAdapter {
     });
     this.turnStartedAt = 0;
     this.turnTokens = undefined;
-    this.lastCumulative = undefined;
+    // **刻意不清 `lastCumulative`**：它是跨回合存活的「最近已知会话累计」，
+    // 正是下一回合兜底差分的基准来源（见 `feedFallbackUsage`）。
+    // `lastStepTokens`（上下文水位）同样保留 —— 会话级读数，回合结束不失效。
+    //
+    // 与契约 218「(重)spawn 必须清差分快照」的关系（如实说明）：218 针对的是
+    // **进程级计数器**（claude `result.modelUsage`、omp `acc`）——新进程从零起跑，
+    // 旧快照会让首帧差分误判。opencode 的会话累计是**服务端持久化**（resume 后同一
+    // 会话续增），故保留 base 是正确的；若 `ensureLive` 真的新建了会话（累计从 0 起），
+    // `t − base` 为负被 `Math.max(0,…)` 钳成 0 → 少计，绝不产生多计。刻意不清。
     this.turnBaseCumulative = undefined;
     this.turnUsage.reset();
     this.hasStepUsage = false;
@@ -2036,6 +2801,10 @@ export class OpencodeAdapter implements EngineAdapter {
     this.turnUsage.reset();
     this.hasStepUsage = false;
     this.turnTokens = undefined;
+    // 自发回合同样捕获兜底差分基准（会话累计，跨回合存活）；与 `runTurn` 同口径
+    // **捕获后即清**，防同一份累计被两次开账重复消费。
+    this.turnBaseCumulative = this.lastCumulative;
+    this.lastCumulative = undefined;
     this.turnCost = 0;
     this.emit({ type: 'turn.started', turnId });
     this.emit({ type: 'session.status', status: 'running' });
@@ -2081,14 +2850,31 @@ export class OpencodeAdapter implements EngineAdapter {
     }));
   }
 
-  /** 新建会话（v2 路径 `/api/session`，body 带 permissions 预放行）。 */
+  /**
+   * 新建会话（v2 路径 `/api/session`，body 带 location + permissions 预放行）。
+   *
+   * **必须显式带 `location.directory = opts.cwd`**（2026-10-03 真机实证）：服务端
+   * `session.create` handler 用 `ctx.payload.location ?? { directory: process.cwd() }`
+   *（`packages/server/src/handlers/session.ts`），而 serve 进程 cwd = userData
+   *（`OpencodeServerHost` spawn `{ cwd: app.getPath('userData') }`）—— 不带 location
+   * 会把会话注册到 userData 项目，用户仓库整个变成「外部目录」，子代理读仓库文件
+   * 即触发 `external_directory` 权限（本次事故的源头）。`x-opencode-directory` 头
+   * 对该端点**无效**（handler 不读 Location.Service）。
+   * 子会话由引擎侧建（`parentID` 分支不带 location）→ 自动继承父 location，无需另处理。
+   */
   private async createSession(): Promise<string> {
     const rules = this.extraDirRules();
-    let res = await this.api(OC_V2_ROUTES.sessions, {
-      method: 'POST',
-      body: rules.length ? JSON.stringify({ permissions: rules }) : '{}',
+    const body = JSON.stringify({
+      location: { directory: this.opts.cwd },
+      ...(rules.length ? { permissions: rules } : {}),
     });
-    if (!res.ok && rules.length) res = await this.api(OC_V2_ROUTES.sessions, { method: 'POST', body: '{}' });
+    let res = await this.api(OC_V2_ROUTES.sessions, { method: 'POST', body });
+    if (!res.ok && rules.length) {
+      res = await this.api(OC_V2_ROUTES.sessions, {
+        method: 'POST',
+        body: JSON.stringify({ location: { directory: this.opts.cwd } }),
+      });
+    }
     if (!res.ok) throw new Error(L(`opencode 建会话失败 (HTTP ${res.status})`, `opencode session creation failed (HTTP ${res.status})`));
     const j = res.json as Json | undefined;
     // v2 信封：`{data:{id}}`（v1 裸 `{id}`）。
@@ -2299,6 +3085,27 @@ function num(v: unknown): number {
 function firstString(...vals: unknown[]): string | undefined {
   for (const v of vals) if (typeof v === 'string' && v) return v;
   return undefined;
+}
+
+/** 错误响应体原文（供 `normalizeErrorRaw` 脱敏 + 截断）—— 没有 body 时返回 undefined。 */
+function rawOf(res: { json: unknown }): string | undefined {
+  if (res.json === undefined) return undefined;
+  return typeof res.json === 'string' ? res.json : JSON.stringify(res.json);
+}
+
+/**
+ * v2 错误信封 → 可读文案。
+ *
+ * v2 的失败回 `{_tag, message}`（实测：`{"_tag":"FormInvalidAnswerError","message":
+ * "Unknown form field: value"}`）—— `message` 就是**服务端给的判据**，必须原样透出
+ * 给用户与日志（本 bug 的原始形态正是这句话被 `.catch(() => undefined)` 吞掉）。
+ */
+function formErrorText(res: { status: number; json: unknown }): string {
+  const j = res.json as Json | undefined;
+  const tag = firstString(j?._tag);
+  const message = firstString(j?.message);
+  if (message) return tag ? `${tag}: ${message}` : message;
+  return `HTTP ${res.status}`;
 }
 
 function errMsg(err: unknown): string {

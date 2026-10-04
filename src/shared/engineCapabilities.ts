@@ -127,6 +127,7 @@ export type CapabilityFaceId =
   | 'fork'
   | 'compact'
   | 'swarm'
+  | 'tower'
   | 'subagentRoles'
   | 'builtinAgentSwitches'
   | 'builtinAgentTakeovers'
@@ -145,6 +146,7 @@ export type CapabilityFaceId =
   | 'usageMetering'
   | 'goalState'
   | 'swarmState'
+  | 'towerState'
   | 'subagentCards'
   | 'subagentCardFields'
   | 'thinkingTier'
@@ -164,7 +166,7 @@ export interface CapabilityFaceMeta {
   snapshotBit?: keyof CapabilitySnapshotBits;
 }
 
-/** 现有 `SessionCapabilities` 的六个布尔位（投影形态保持不变）。 */
+/** 现有 `SessionCapabilities` 的七个布尔位（投影形态保持不变）。 */
 export interface CapabilitySnapshotBits {
   goal: boolean;
   steer: boolean;
@@ -172,6 +174,7 @@ export interface CapabilitySnapshotBits {
   compact: boolean;
   swarm: boolean;
   goalLiveEdit: boolean;
+  tower: boolean;
 }
 
 // ---------------------------------------------------------------- 面总表
@@ -222,6 +225,13 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     consumers: ['桌面 Composer（⚡ Swarm 开关）', '编排层 chatStore.setSwarm'],
     degradation: '无原生 swarm：不渲染该控件（委派交由模型自主决策），不写假开关',
     snapshotBit: 'swarm',
+  },
+  tower: {
+    seam: 'adapter-method',
+    normalized: 'setTower(active, base?) 下发；引擎回声经 tower.update；看板数据经只读快照通道（tower:snapshot → TowerSnapshot）',
+    consumers: ['桌面 Composer（🗼 塔 开关）', '桌面 TowerRail / 移动端 TowerPill（看板）', '编排层 chatStore.setTower'],
+    degradation: '无原生塔：不渲染开关与行条（多 Agent 编排交由引擎自身能力模型处理），不写假开关、不伪造看板',
+    snapshotBit: 'tower',
   },
   subagentRoles: {
     seam: 'adapter-method',
@@ -350,6 +360,12 @@ export const CAPABILITY_FACE_META: Record<CapabilityFaceId, CapabilityFaceMeta> 
     consumers: ['桌面 Composer ⚡ 开关回声'],
     degradation: '不发射该族：开关无回声（swarm 面必为 unsupported，两者同源）',
   },
+  towerState: {
+    seam: 'event-family',
+    normalized: 'tower.update（active）',
+    consumers: ['桌面 TowerRail / 移动端 TowerPill 开关回声', '编排层 chatStore（行条可见性 + 快照重读触发）'],
+    degradation: '不发射该族：开关无回声（tower 面必为 unsupported，两者同源）',
+  },
   subagentCards: {
     seam: 'event-family',
     normalized: 'subagents.update（applied/key/degraded）/ subagents.conflict（env/active）+ tool.upsert 的子代理卡',
@@ -427,6 +443,7 @@ export const ENGINE_CAPABILITIES = {
     fork: N('test/conformance/capability.anchors.test.ts', 'kimi.fork：POST /sessions/{id}:fork 取新会话 id'),
     compact: N('test/conformance/capability.anchors.test.ts', 'kimi.compact：POST /sessions/{id}:compact（一等 API）'),
     swarm: N('test/conformance/capability.anchors.test.ts', 'kimi.swarm：setSwarm 写 agent_config.swarm_mode 并回声 swarm.update'),
+    tower: N('test/conformance/capability.anchors.test.ts', 'kimi.tower：setTower 写 agent_config.tower_mode/tower_base 并回声 tower.update'),
     // kimi 是 **unified 单档**（引擎级 secondary_model），不是逐角色 adapter 方法：
     // 角色模型经 `KapServerHost.setSecondaryModelProvider` 写 server 配置（client-path）。
     // 故标 emulated（客户端有真实下发路径，但非 adapter.setSubagentModels 接缝）。
@@ -472,6 +489,7 @@ export const ENGINE_CAPABILITIES = {
     usageMetering: N('test/conformance/capability.anchors.test.ts', 'kimi.usageMetering：agent.status.updated 的 contextTokens 归一为 usage.update'),
     goalState: N('test/conformance/capability.anchors.test.ts', 'kimi.goalState：引擎 goal 快照归一为 goal.update'),
     swarmState: N('test/conformance/capability.anchors.test.ts', 'kimi.swarmState：引擎自发退出 swarm 经回声同步为 swarm.update'),
+    towerState: N('test/conformance/capability.anchors.test.ts', 'kimi.towerState：引擎自发退出塔经回声同步为 tower.update'),
     // kimi 不产 `subagents.update`（那是「角色配置已应用」的回执族），但产**子代理卡**
     // （tool.upsert）。本面语义 = 子代理可见卡片，故按卡锚点声明 native。
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'kimi.subagentCards：子代理活动出任务卡（tool.upsert）'),
@@ -506,6 +524,10 @@ export const ENGINE_CAPABILITIES = {
     swarm: U(
       'codex 无原生 swarm 模式开关（多代理由 collab 工具按需 spawn，非会话级模式位）',
       '桌面不渲染 ⚡ Swarm 控件（委派交由模型自主决策）',
+    ),
+    tower: U(
+      'codex 无原生塔模式：多 Agent 编排由 collab 工具按需 spawn，不存在会话级「控制塔 + mission + worktree」协议位',
+      '桌面不渲染 🗼 塔 控件与塔行条（编排交由引擎自身能力模型处理）',
     ),
     subagentRoles: N('test/conformance/capability.anchors.test.ts', 'codex.subagentRoles：setSubagentModels 记账并广播待生效'),
     builtinAgentSwitches: U(
@@ -545,11 +567,22 @@ export const ENGINE_CAPABILITIES = {
       'codex 无会话级 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件（与 swarm 面同为 unsupported）',
     ),
+    towerState: U(
+      'codex 无会话级塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
+    ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'codex.subagentCards：子代理线程事件映射为任务卡'),
     // 字段级细化：codex 是**唯一产 `subagent.modelSource`** 的引擎（engine/inherited/
     // configured 三值诚实标注）；不产 stats（子代理用量并入 thread/tokenUsage 汇总池，
     // 见 CodexAdapter.ts:351/:1559 注释）与 bgTracking。
-    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    // **multi-agent v2 的取证通道**（2026-10-04 实证）：v2 的 `spawn_agent` 只写私有
+    // analytics 通道不发公开 item、子线程 `thread/started` 不发给父连接、任务书走
+    // `InterAgentCommunication` 且被 history 投影排除 —— 三项元数据在通知面上全不可得。
+    // 适配器改走两条**正规协议面**：`thread/list { parentThreadId }` 取生效模型/角色/
+    // rollout 路径（实验面，initialize 已开 experimentalApi），rollout 头部按
+    // `Message Type: NEW_TASK` + `Task name ≡ agent_path` 信封认领任务书全文。
+    // 任一环节不可用（旧版引擎 / 读盘失败）即静默回落 inherited + taskPromptMissing。
+    subagentCardFields: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     // 经源码核实：codex 无 `thinking.update` 发射点；档位随 turn/start 的
     // collaborationMode.reasoning_effort 下发。故本面 = unsupported。
     thinkingTier: U(
@@ -584,6 +617,10 @@ export const ENGINE_CAPABILITIES = {
       'opencode 无会话级 swarm 模式开关（agent 由配置逐角色定义，无模式位）',
       '桌面不渲染 ⚡ Swarm 控件',
     ),
+    tower: U(
+      'opencode 无原生塔模式：子会话由 agent 配置逐角色定义，不存在「控制塔 + mission + worktree」协议位',
+      '桌面不渲染 🗼 塔 控件与塔行条',
+    ),
     subagentRoles: E(
       'SessionManager.buildAdapter：opencode 的角色模型经 spawn 级 OPENCODE_CONFIG_CONTENT 的 agent.<name>.model 下发（非 adapter 方法）',
       { file: 'test/conformance/capability.anchors.test.ts', title: 'opencode 负锚点：不实现 setSubagentModels（角色经 spawn 配置下发）' },
@@ -613,16 +650,19 @@ export const ENGINE_CAPABILITIES = {
       'opencode 的窗口由运行时目录/引擎自报，无 setContextWindow 接缝',
       '窗口只从引擎自报学；冷启动期占用环可能暂缺（自愈）',
     ),
-    askUserForm: N('test/conformance/capability.anchors.test.ts', 'opencode.askUserForm：form.created 出 permission.request 卡（v2 Form 机制）'),
+    askUserForm: N(
+      'test/conformance/capability.anchors.test.ts',
+      'opencode.askUserForm：form.created 逐问出 permission.request 卡（题干取 description、载荷按 fields[].key）',
+    ),
     askUserFreeText: N(
       'test/conformance/capability.anchors.test.ts',
-      'opencode.askUserFreeText：note 原文进 form value 提交',
-      // ⚠ 未决：真机 `Form.Answer` 是 `Record<string, Form.Value>`（key 由服务端 `fields[].key`
-      // 定，`.dev/ocv2-probe/openapi-schemas.json`），而适配器固定用保留键 `value` 提交
-      //（`answerForm` 注释自陈「未拿到字段清单时按保留键 value 提交」）。锚点走 stub，**未验真机**。
-      // 该形态是**选项路径既有的**猜测（非本次引入），列为待真机核验项：若真机 key 非 `value`，
-      // 选项作答与自由文本作答会**同时**失效，届时按真机回帧改成按 `fields[].key` 组装。
-      'unverified: Form.Answer key 由服务端 fields[].key 定，适配器固定用 `value`（stub 锚点未验真机）',
+      'opencode.askUserFreeText：note 原文按服务端字段 key（q0）提交 form reply',
+      // 真机实证（v2.0.22，探针 `scripts/probe-opencode-form.mjs`）：`Form.Answer` 是
+      // `Record<fields[].key, Value>`，键由**服务端**定（question 工具给 `q0/q1/…`）。
+      // 此前适配器固定用保留键 `value` 提交 → 服务端 `validateAnswer` 回
+      // 400 `Unknown form field: value`，选项与自由文本两条路同时失效（2026-10-01
+      // 用户报告的「点选项没反应 / 输入内容发出去就没了」）。现按 `fields[].key` 组装。
+      'native: note 原文作该字段的 string 值提交（question 工具声明 `custom:true`，任意字符串合法）',
     ),
     // **v1→v2 降级**：v2 把待办清单写入工具列入 REMOVED_TOOLS、该会话级待办端点
     // 返回 404、也没有对应的待办事件 —— 待办/计划面在 v2 协议里整体消失。
@@ -640,6 +680,10 @@ export const ENGINE_CAPABILITIES = {
     swarmState: U(
       'opencode 无 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件',
+    ),
+    towerState: U(
+      'opencode 无塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
     // opencode 不产 `subagents.update`（角色配置回执族），但产**子代理卡**（tool.upsert）。
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'opencode.subagentCards：子会话转录还原为父卡条目'),
@@ -683,6 +727,10 @@ export const ENGINE_CAPABILITIES = {
     swarm: U(
       'omp 无会话级 swarm 模式开关（task 工具按需派发，无模式位）',
       '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    tower: U(
+      'omp 无原生塔模式：task 工具按需派发子代理，不存在「控制塔 + mission + worktree」协议位与磁盘协议',
+      '桌面不渲染 🗼 塔 控件与塔行条',
     ),
     subagentRoles: E(
       'SessionManager.buildAdapter：omp 的角色模型经 spawn 级 task.agentModelOverrides 下发（非 adapter 方法）',
@@ -738,6 +786,10 @@ export const ENGINE_CAPABILITIES = {
       'omp 无 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件',
     ),
+    towerState: U(
+      'omp 无塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
+    ),
     // omp 不产 `subagents.update`（角色配置回执族），但产**子代理卡**（tool.upsert）。
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'omp.subagentCards：task 工具调用识别为子代理卡'),
     // 字段级细化：omp 产 taskPrompt/resultText/agentType/model，**不产
@@ -777,6 +829,10 @@ export const ENGINE_CAPABILITIES = {
     swarm: U(
       'agy 无会话级 swarm 模式开关（无模式位）',
       '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    tower: U(
+      'agy 无原生塔模式（无模式位，且该引擎已冻结：新功能一律不覆盖，保持现状）',
+      '桌面不渲染 🗼 塔 控件与塔行条',
     ),
     subagentRoles: U(
       'agy CLI 不暴露 agent 定义面，只有单层派发回执；注册会造出永不下发/永不出卡的假入口',
@@ -846,6 +902,10 @@ export const ENGINE_CAPABILITIES = {
       'agy 无 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件',
     ),
+    towerState: U(
+      'agy 无塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
+    ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'antigravity.subagentCards：派发帧出子代理卡（bgTracking=detached）'),
     // 字段级细化：agy 只产 `progress.line` + `receipt` + `bgTracking:'detached'` + `text`
     // （AntigravityAdapter.ts:546-547）；不产 taskPrompt（headless 无派发入参面，任务文本经
@@ -891,6 +951,10 @@ export const ENGINE_CAPABILITIES = {
       'claude 无会话级 swarm 模式开关（Task 工具按需派发，无模式位）',
       '桌面不渲染 ⚡ Swarm 控件',
     ),
+    tower: U(
+      'claude 无原生塔模式：Agent/Workflow/Agent Teams 各有多 Agent 面，但没有「控制塔 + mission 协议 + 逐 mission worktree」这一整套（其 worktree 隔离是单次调用参数，不是会话级模式）',
+      '桌面不渲染 🗼 塔 控件与塔行条（claude 的多 Agent 面各自已有专属可视化）',
+    ),
     subagentRoles: N('test/conformance/capability.anchors.test.ts', 'claude.subagentRoles：setSubagentModels 记账并广播待生效'),
     builtinAgentSwitches: N('test/conformance/capability.anchors.test.ts', 'claude.builtinAgentSwitches：开关变更记账并广播待生效'),
     builtinAgentTakeovers: N('test/conformance/capability.anchors.test.ts', 'claude.builtinAgentTakeovers：同名接管记账并广播待生效'),
@@ -925,6 +989,10 @@ export const ENGINE_CAPABILITIES = {
     swarmState: U(
       'claude 无 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件',
+    ),
+    towerState: U(
+      'claude 无塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'claude.subagentCards：Task 工具调用开子代理卡'),
     // 字段级细化：claude 是**唯一产 `subagent.stats`** 的引擎（totalTokens/
@@ -965,6 +1033,10 @@ export const ENGINE_CAPABILITIES = {
     swarm: U(
       'dsh 无 swarm 模式位：子代理派发由宿主的 spawn provider 决定，协议上没有可切换的并发/集群开关',
       '桌面不渲染 ⚡ Swarm 控件',
+    ),
+    tower: U(
+      'dsh 无塔模式位：子代理派发由宿主 spawn provider 决定，协议上没有控制塔/mission/worktree 编排层',
+      '桌面不渲染 🗼 塔 控件与塔行条',
     ),
     subagentRoles: U(
       'dsh 的子代理无逐角色模型定义面：`subagent` 工具只有 description/prompt 入参，角色（若有）由宿主的 spawn provider 决定且模型写在子会话的 descriptor 里，本端在父会话侧改不动',
@@ -1016,6 +1088,10 @@ export const ENGINE_CAPABILITIES = {
     swarmState: U(
       'dsh 无 swarm 模式位，不存在 swarm.update 事件源',
       '不渲染 swarm 回声控件',
+    ),
+    towerState: U(
+      'dsh 无塔模式位，不存在 tower.update 事件源',
+      '不渲染塔回声控件（与 tower 面同为 unsupported）',
     ),
     subagentCards: N('test/conformance/capability.anchors.test.ts', 'dsh.subagentCards：subagent 工具调用开子代理卡（toolKind=task）'),
     // dsh 的字段级映射：父流四项（任务书 / 结果落点 / 后台标 / 跟踪标）+ **结算后读
@@ -1118,20 +1194,20 @@ export const SUBAGENT_CARD_FIELDS = {
 
   // ---------------------------------------------------------------- codex（app-server）
   codex: {
-    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
-    transcript: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
-    resultText: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    taskPrompt: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
+    transcript: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
+    resultText: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     stats: U(
       'codex 子代理用量并入 thread/tokenUsage 汇总池（CodexAdapter.ts:351/:1559 注释），协议无逐子代理用量回传，卡上无 stats 可映射',
       '卡内不显用量区；终态卡展开区由 statsMissing 文案如实说明「用量不可得」',
     ),
-    background: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    background: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
     bgTracking: U(
       'codex 有子线程 turn/completed 逐任务终态事件，缺省即 live —— 无需显式标注，detached 仅无终态通道的引擎需要',
       '执行态微标按 background 渲染「后台」；不出现「不再跟踪」标',
     ),
-    agentType: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
-    model: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性）'),
+    agentType: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
+    model: N('test/conformance/capability.subagentCard.test.ts', 'codex.subagentCardFields：卡字段映射逐格钉死（含 modelSource 诚实性与 v2 thread/list 取证）'),
   },
 
   // ---------------------------------------------------------------- opencode
@@ -1254,7 +1330,7 @@ export const SUBAGENT_CARD_FIELDS = {
 /** 全部面 id（顺序稳定，供遍历/报告）。 */
 export const CAPABILITY_FACE_IDS = Object.keys(CAPABILITY_FACE_META) as CapabilityFaceId[];
 
-/** `SessionCapabilities` 的六个位 → 承载它的面。 */
+/** `SessionCapabilities` 的七个位 → 承载它的面。 */
 export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityFaceId> = {
   goal: 'goal',
   steer: 'steer',
@@ -1262,6 +1338,7 @@ export const SNAPSHOT_BIT_FACE: Record<keyof CapabilitySnapshotBits, CapabilityF
   compact: 'compact',
   swarm: 'swarm',
   goalLiveEdit: 'goalLiveEdit',
+  tower: 'tower',
 };
 
 /**
@@ -1299,6 +1376,7 @@ export const FACE_ADAPTER_MEMBER: Partial<Record<CapabilityFaceId, string>> = {
   fork: 'fork',
   compact: 'compact',
   swarm: 'setSwarm',
+  tower: 'setTower',
   subagentRoles: 'setSubagentModels',
   builtinAgentSwitches: 'setBuiltinAgentSwitches',
   builtinAgentTakeovers: 'setBuiltinAgentTakeovers',
@@ -1350,6 +1428,7 @@ export function projectSessionCapabilities(
     compact: bit('compact'),
     swarm: bit('swarm'),
     goalLiveEdit: bit('goalLiveEdit'),
+    tower: bit('tower'),
   };
 }
 

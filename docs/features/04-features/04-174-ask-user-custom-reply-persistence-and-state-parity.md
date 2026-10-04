@@ -118,7 +118,7 @@
 
 **验证**：`test/conformance/capability.anchors.test.ts`（含 7 条新锚点）、`test/engineCapabilityEmitParity.test.ts`、`test/engineCapabilities.test.ts`、`test/engineCapability.rules.test.ts`、`src/renderer/src/components/PermissionSheet.askFreeText.test.tsx`（3 例，含「dsh 走原生通道且不进队列」与「agy 维持降级」）、`src/main/engine/opencode/OpencodeAdapter.test.ts` 全绿；`npm run typecheck:node` / `typecheck:web` 零错误。**防假绿**：把 `PermissionSheet` 改回硬编码白名单 → dsh 条精准转红；把 opencode 判据改回 → 新用例转红。
 
-**待真机核验（如实留档，非本次引入）**：opencode v2 真机 `Form.Answer` 的字段 key 由服务端 `fields[].key` 定（见 `.dev/ocv2-probe/openapi-schemas.json`），而适配器固定用保留键 `value` 提交 —— 该形态是**选项路径既有的**猜测，本次锚点走 stub 未验真机，已在能力表 `evidence` 标注 `unverified`。
+**待真机核验已收口（2026-10-04，真机实证后替换）**：上述 `value` 保留键猜测经 opencode v2.0.22 真机探针坐实**错误** —— `Form.Answer` 是 `Record<fields[].key, Value>`，保留键 `value` 会被服务端回 400 `Unknown form field: value`，选项与自由文本两条路**同时失效**。已按服务端字段 key 重组装并改为逐问出卡 + 收齐一次性提交，能力表 `evidence` 的 `unverified` 标注同步清除；详见本文档「追加」章节与 [04-14-opencode.md](04-14-opencode.md)。
 
 ---
 
