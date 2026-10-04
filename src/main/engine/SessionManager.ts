@@ -5,16 +5,21 @@
  */
 
 import { app } from 'electron';
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Stats } from 'node:fs';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { mkdir as mkdirAsync, stat as statAsync } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
+import { promisify } from 'node:util';
 import type { WebContents } from 'electron';
 
-import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo } from '@shared/types';
-import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, PLAN_MODE_SUPPORT } from '@shared/types';
+import type { AppSettings, ChatSelection, CronRailDecision, CronRailState, EngineEvent, EngineEventEnvelope, EngineId, EngineSwitchFit, EngineSwitchHandover, EngineSwitchHandoverMode, EngineSwitchOptions, EngineSwitchPlan, EngineUsageRow, GoalControlAction, GoalInfo, McpServerEntry, ModelUsageRow, PermissionMode, PermissionOptionView, PricingCurrency, PricingEntry, PromptDeliveryResult, ResolvedSubagentDef, SessionMeta, SessionStatus, SessionUsageCost, SessionWorktree, ShadowRefusal, SlashCommandInfo, SubagentApplyStatus, TurnUsageCost, TurnUsageCostRequest, UnifiedMessage, UsageBucket, UsageModelSegment, UsageStatsQuery, UsageStatsResult, WebDebugCard, WorkspaceInfo,
+  WorkflowAgentTranscript,
+  TowerSnapshot,
+} from '@shared/types';
+import { AUTOMATED_PROMPT_BLOCKED, ENGINE_LABELS, OMP_BASE_EFFORTS, planModeSupported } from '@shared/types';
 import { hoistLateQuestionPreamble } from '@shared/messageOrder';
 import { isVirtualPath } from '@shared/virtualPath';
 import { SUBAGENT_CAPABLE_ENGINES, isValidSubagentModel, subagentCapability } from '@shared/subagentCapabilities';
@@ -28,15 +33,14 @@ import { SIDECHAT_GUARD } from '@shared/sidechat';
 import { isLegacyShadowRefusalNote } from '@shared/shadowGitNotice';
 import { raceOutcome, type RaceGroup, type RaceOutcome } from '@shared/race';
 import { rewriteRaceResultReportDelivery, type RaceResultReportInput } from '@shared/raceResultReport';
-import { usageSeedFromMessages } from '@shared/usageSeed';
+import { isImplausibleContextUsed, usageSeedFromMessages } from '@shared/usageSeed';
 import { stripEchoedCommand } from '@shared/shellCommand';
 import type { CancelSessionResult, SearchHit, SessionChangeDiff, SessionChangeEntry, SessionRevertResult, SessionSearchRequest, SessionWorkspaceUpdateRequest, SessionWorkspaceUpdateResult, ShadowGcResult, ShadowMaintResult, UndoPreview, WorktreeDeletePrecheck, WorktreeInspectRequest, WorktreeMergeApplyResult, WorktreeMergeFinalizeEntry, WorktreeMergeFinalizeRequest, WorktreeMergeFinalizeResult, WorktreeMergePrecheck, WorktreeMigrateRequest, WorktreeMigrateResult, WorktreePendingSummary, WorktreeQuickCommitResult, WorkspaceCreateRequest, WorkspaceCreateResult } from '@shared/ipc';
 import type { SessionCreateRequest } from '@shared/ipc';
 import type { SessionRaceResultPatchRequest } from '@shared/ipc';
 import { IPC } from '@shared/ipc';
 import type { McpServer, McpServerStdio } from '@agentclientprotocol/sdk';
-import type { EngineAdapter } from './EngineAdapter';
-import { KimiKapAdapter } from './kimi/KimiKapAdapter';
+import type { EngineAdapter } from './EngineAdapter';import { KimiKapAdapter } from './kimi/KimiKapAdapter';
 import type { KapServerHost } from './kimi/KapServerHost';
 import { CodexAdapter } from './codex/CodexAdapter';
 import { codexDirectCatalogArgs } from './codex/directExposureCatalog';
@@ -46,6 +50,7 @@ import { TurnOutputDurationTracker } from './outputDuration';
 import { compatAudit } from './compatAudit';
 import { auditAdapterCapabilities } from './engineCapabilityAudit';
 import { capabilityOf, projectSessionCapabilities } from '@shared/engineCapabilities';
+import { readTowerSnapshot } from '../tower/towerSnapshot';
 import { MessageStore } from './messageStore';
 import type { FoldCtx } from '@shared/messageFold';
 import type { MessageOp } from '@shared/messageOps';
@@ -107,6 +112,7 @@ import { formatEngineSwitchTitle, formatEngineSwitchDetail, type EngineSwitchDiv
 import { SEED_ABSOLUTE_MAX_CHARS, SEED_MAX_CHARS, SEED_RESERVE_RATIO, SEED_TIGHT_RATIO, estimateSeedTokens, handoverSeedBudget, replaySeedBudget, serializeHistory, serializeHistoryFitted, serializeHistoryWithStats, type SeedStats } from './historySeed';
 import { CWD_BOUND_SESSION_ENGINES, cwdBoundResumeBlocked } from './sessionCwdBinding';
 import { codecFor, type NativeCodec, type NativeCodecContext, type NativeCodecStats } from './codec';
+import { readWorkflowAgentTranscript } from './claude/workflowTranscript';
 
 /** shadow-git 安全 gc 的触发间隔（启动维护按此节流；手动压缩不受限）。 */
 const SHADOW_GC_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -729,6 +735,41 @@ export class SessionManager {
     this.settings.set({ workspaces: kept });
   }
 
+  /** 启动期残留自动 stash 扫描（只读）：崩溃/强杀/断电若落在自动 stash 通道的
+   *  push 与 apply 之间，用户未提交改动只在 stash 里、工作树已干净、且用户不会
+   *  收到任何提示 —— 一个 `git stash clear` 即永久丢失。这里扫各隔离会话源仓库，
+   *  对命中 marker 的残留条目落系统公告 + 通知中心（铃铛角标，不只藏会话流）+
+   *  恢复指引（绝不自动 pop：可能误并进已变化的源目录）。 */
+  async sweepStashResidues(): Promise<void> {
+    const roots = [...this.sessions.values()]
+      .flatMap((s) => (s.meta.worktree ? uniqueWorktreeEntries(s.meta.worktree).map((e) => e.repoRoot) : []))
+      .filter((r): r is string => !!r);
+    if (roots.length === 0) return;
+    const residues = await worktreeService.stashResidues(roots).catch((err) => {
+      log.warn('worktree', 'stash residue scan failed', undefined, err instanceof Error ? err : undefined);
+      return null;
+    });
+    if (residues === null) return; // 扫描整体失败：已记日志（不误报为「无残留」）
+    if (residues.length === 0) return;
+    const total = residues.reduce((n, r) => n + r.entries.length, 0);
+    const lines = residues.map((r) => `${r.repoRoot}: ${r.entries.map((e) => e.hash.slice(0, 12)).join(', ')}`).join('\n');
+    const text = L(
+      `⚠ 检测到 ${total} 条上次合流未完成的临时暂存（你的未提交改动仍完整保存在 git stash 中，未被丢弃）：\n${lines}\n请回电脑端在对应源目录执行 git stash pop 恢复。`,
+      `⚠ Found ${total} leftover temporary stash(es) from an unfinished merge — your uncommitted changes are fully preserved in git stash and were NOT discarded:\n${lines}\nRun git stash pop in the corresponding source folder to restore.`,
+    );
+    // 公告落在与残留仓库真实相关的会话（而非任意一个隔离会话）。
+    const residueRoots = new Set(residues.map((r) => r.repoRoot));
+    const host = [...this.sessions.values()].find(
+      (s) => s.meta.worktree && uniqueWorktreeEntries(s.meta.worktree).some((e) => residueRoots.has(e.repoRoot)),
+    );
+    if (host) {
+      await this.appendSystemNote(host.meta.id, { kind: 'system', id: randomUUID(), turnId: -1, text, createdAt: Date.now() }).catch(() => undefined);
+    }
+    // 通知中心兜底（不只依赖用户恰好打开那个会话）：铃铛角标 + 失焦悬浮窗。
+    notifyWithSession({ kind: 'error', title: L('未提交改动残留', 'Leftover uncommitted changes'), body: text, sessionId: host?.meta.id });
+    log.warn('worktree', 'leftover auto-stash residues found on startup', { repos: residues.length, entries: total });
+  }
+
   // ---------------------------------------------------------- workspaceTrust（kimi 桥）
 
   private async kimiTrustApi<T>(method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
@@ -1235,9 +1276,12 @@ export class SessionManager {
       effort: req.effort || (req.engine === 'antigravity' ? undefined : settings.engineDefaults?.[req.engine]?.effort) || undefined,
       // antigravity headless 无法交互式审批 → 默认自动放行（否则工作区外读写/shell 均被软拒）。
       permissionMode: req.permissionMode ?? (req.engine === 'antigravity' ? 'auto' : settings.defaultPermissionMode),
-      // dsh 恒不进 Plan：本程序未接其 plan 通道（PLAN_MODE_SUPPORT.dsh=false，
-      // 理由见该表注释），与 preset 无关 —— 无论全局默认还是请求显式指定都回落 false。
-      planMode: PLAN_MODE_SUPPORT[req.engine] ? (req.planMode ?? settings.defaultPlanMode) : false,
+      // dsh 会话按 preset 分档：minimal 未挂载 plan-mode，恒不进 Plan；
+      // 其余档位尊重请求/全局默认的 Plan 开关（dsh 的 /plan 通道已接通，见
+      // DshAdapter.setPlanMode）。非 dsh 引擎按矩阵判定。
+      planMode: planModeSupported(req.engine, req.engine === 'dsh' ? (req.agentPreset || settings.engineDefaults?.dsh?.agentPreset || undefined) : undefined)
+        ? (req.planMode ?? settings.defaultPlanMode)
+        : false,
       // dsh agent preset 回退链（同 modelId/effort 口径）：请求显式 → 每引擎默认
       // → undefined（由 dsh 侧 roster 默认兜底）。**不硬编码 'standard'** —— 否则
       // dsh 改默认时本程序会钉死旧值。非 dsh 引擎恒 undefined。
@@ -2738,11 +2782,20 @@ export class SessionManager {
    *  pending=0 表示该引擎已无待生效会话（已挂起 / 已重启 / 本就空闲）。 */
   onSubagentApplyStatus: ((status: SubagentApplyStatus) => void) | undefined;
 
-  /** 该引擎此刻是否「改得动但写不进对方进程」：仅 kimi 复用外部 web 实例、且
-   *  确实配了统一子代理模型（inherit 时没有要写的东西，不算降级）。 */
-  private subagentApplyDegradedFor(engine: EngineId): boolean {
-    if (engine !== 'kimi') return false;
-    return this.kimiSecondaryModelConfig(this.settings.get()) !== undefined && this.kapHost.adoptedExternal === true;
+  /** 该引擎此刻是否「改得动但写不进对方进程」/「想清除但清不掉」：
+   *
+   *  - `external`：kimi 复用用户自跑的 web 实例，且确实配了统一子代理模型
+   *    （inherit 时没有要写的东西，不算降级）。
+   *  - `residual`：本应用想要「跟随引擎默认」（未配），但引擎侧**仍残留**统一模型。
+   *    成因是引擎硬限制（POST /config 是 deepMerge，实测无任何 payload 能删掉
+   *    `[secondary_model]`，而 `default_model` 单独存在即构成隐式池）—— 一旦写过
+   *    就回不去。此时子代理仍绑定残留模型，UI 绝不能显示「跟随引擎默认」了事。 */
+  private subagentApplyDegradedFor(engine: EngineId): 'external' | 'residual' | undefined {
+    if (engine !== 'kimi') return undefined;
+    if (this.kimiSecondaryModelConfig(this.settings.get()) !== undefined) {
+      return this.kapHost.adoptedExternal === true ? 'external' : undefined;
+    }
+    return this.kapHost.hasResidualSecondary === true ? 'residual' : undefined;
   }
 
   /** 单引擎生效状态的唯一计算点（推送与快照共用：分两处各算一套必然漂移）。 */
@@ -2758,10 +2811,13 @@ export class SessionManager {
       pending = this.subagentApplyPending.get(engine)?.size ?? 0;
     }
     const evidence = this.subagentEvidence.get(engine);
+    const degraded = this.subagentApplyDegradedFor(engine);
     return {
       engine,
       pending,
-      degraded: this.subagentApplyDegradedFor(engine),
+      // degraded 保持布尔（既有线协议形状不变）；成因另附，旧端忽略即可。
+      degraded: degraded !== undefined,
+      ...(degraded ? { degradedReason: degraded } : {}),
       ...(evidence ? { evidence } : {}),
     };
   }
@@ -3016,7 +3072,7 @@ export class SessionManager {
         subagentOverrides: src.meta.subagentOverrides,
 
       permissionMode: src.meta.permissionMode,
-      planMode: PLAN_MODE_SUPPORT[src.meta.engine] ? src.meta.planMode : false,
+      planMode: planModeSupported(src.meta.engine, src.meta.agentPreset) ? src.meta.planMode : false,
       engineSessionId: claudeForkNewId ?? native?.engineSessionId, // undefined → fresh session on revive
       forkPendingFromId: claudeForkPending,
       title: `⑂ ${src.meta.title.replace(/^⑂ /, '')}`,
@@ -3741,6 +3797,10 @@ export class SessionManager {
       //（与 effort 同构）。非 dsh 目标由 resolveSwitchTarget 恒给 undefined。
       if (engineChanged || opts?.agentPreset !== undefined) {
         src.meta.agentPreset = targetPreset;
+        // 原地换 preset 也要重算 Plan 闸口：standard→minimal 后 meta 若留着
+        // planMode:true，窗口期内折叠层会把 minimal 的普通长正文提升成 planDoc 卡
+        //（按钮已按新 preset 隐藏，但态本身是错的）。
+        src.meta.planMode = src.meta.planMode === true && planModeSupported(engine, targetPreset);
       }
       src.meta.permissionMode = engine === 'antigravity' ? 'auto' : src.meta.permissionMode;
       // 上下文窗口**必须随引擎一起换**：旧引擎的窗口对新引擎是错的 —— 留着不只是
@@ -3895,7 +3955,7 @@ export class SessionManager {
       agentPreset: targetPreset,
       // antigravity headless 默认自动放行（同 create；无法交互式审批）。
       permissionMode: engine === 'antigravity' ? 'auto' : src.meta.permissionMode,
-      planMode: PLAN_MODE_SUPPORT[engine] ? src.meta.planMode : false,
+      planMode: planModeSupported(engine, targetPreset) ? src.meta.planMode : false,
       // 上下文窗口：目标引擎 + 目标模型（切换后）的窗口 —— 分支会话没有它就没有
       // 上下文环（2026-10-02 报障）。解析不到（目录未就绪 / 引擎不报）保持诚实
       // 未知，首回合引擎实报会经 usage.update 回填（勿猜值）。
@@ -4707,6 +4767,116 @@ export class SessionManager {
     await s.adapter.setSwarm(active);
   }
 
+  /** 原生塔模式开关（kimi KAP）。无原生面的引擎 UI 不渲染该控件与行条
+   *  （capabilities.tower 门控）。
+   *
+   *  **错误必须原样上抛**（不包不改）：塔是**工作区级单例**，enter() 的四种失败
+   *  （实验开关未开 / 特性未装配 / 非主 agent / 别的忙会话持有）都要如实到 UI，
+   *  由 store 回滚开关并按类型化特征展示原因 —— 吞错就是「界面说开了、引擎没开」。
+   *
+   *  成功后立刻重读一次快照：塔可能**已存在**（同一工作区之前开过），此时
+   *  `state.json` 里已有 mission/roster，行条不该等下一个 Tower* 工具调用才出数据。 */
+  async setTower(sessionId: string, active: boolean, base?: string): Promise<void> {
+    const s = this.require(sessionId);
+    await this.ensureRuntime(s);
+    if (!s.adapter?.setTower) throw new Error(L(`引擎 ${s.meta.engine} 不支持原生塔模式`, `Engine ${s.meta.engine} does not support native tower mode`));
+    // ⚠ 开塔前置校验（**必须在调引擎之前**，见 assertTowerBaseSafe 的注释）：
+    // 引擎对「base 分支不存在」不是报错而是**静默切走用户主检出并提交其未提交改动**。
+    if (active) await assertTowerBaseSafe(s.meta.cwd, base);
+    await s.adapter.setTower(active, base);
+    void this.refreshTowerSnapshot(sessionId).catch(() => undefined);
+  }
+
+  // ---------------------------------------------------------------- 塔（Tower）
+
+  /** 会话级塔快照缓存（进程内瞬态，不落盘）。
+   *  与影子 git 判拒同教训：**状态类数据必须有一条补拉通道**，否则切会话/
+   *  冷启动/重连后行条与看板丢失。 */
+  private readonly towerSnapshots = new Map<string, TowerSnapshot>();
+  /** 在途重读（单飞：塔一次动作可能连发多个 Tower* 结果，避免并发读盘风暴）。 */
+  private readonly towerSnapshotInFlight = new Map<string, Promise<TowerSnapshot>>();
+
+  /** 会话所属仓库的塔快照（null = 从未读过 / 会话不存在）。渲染层行条与手机端
+   *  runtime 投影的同一真源。 */
+  towerSnapshotFor(sessionId: string): TowerSnapshot | null {
+    return this.towerSnapshots.get(sessionId) ?? null;
+  }
+
+  /** 塔的实时在跑成员数（补拉用）。与 bg / shadowRefusal 同教训：**状态类数据必须
+   *  有补拉通道**，否则手机冷启动/重连后「N 在跑」显示 0，直到计数下次变化才修正
+   *  （而塔的成员可能整段运行期不再变化 —— 那就是持续的错误读数）。
+   *  真源是适配器台账，故走 adapter 的可选方法；无该面返回 undefined（不编造 0）。 */
+  towerRunningFor(sessionId: string): number | undefined {
+    const rec = this.sessions.get(sessionId);
+    return rec?.adapter?.towerRunningCount?.();
+  }
+
+  /** 主动把在跑成员数推给渲染层（IPC 补拉通道调用；见 towerRunningFor 的注释）。 */
+  pushTowerMemberCount(sessionId: string): void {
+    const running = this.towerRunningFor(sessionId);
+    if (running === undefined) return;
+    this.forward(sessionId, { type: 'tower.members', running, total: running });
+  }
+
+  /**
+   * 重读塔快照并推送（幂等、单飞、永不抛错）。
+   *
+   * 触发点：
+   *   · 会话水合 / 切会话（渲染层补拉走 towerSnapshotFor）
+   *   · `tower.update` 变 true
+   *   · **任意 `Tower*` 工具结果到达**（塔每次动作都会重写 state.json，而那个
+   *     调用我们已经看得见 —— 这就是免费的失效信号，不需要文件监听）
+   */
+  async refreshTowerSnapshot(sessionId: string): Promise<TowerSnapshot | null> {
+    const s = this.sessions.get(sessionId);
+    if (!s) return null;
+    const existing = this.towerSnapshotInFlight.get(sessionId);
+    if (existing) return existing;
+    // ⚠ 归属校验必须拿**引擎会话 id**（`session_<uuid>`），不是应用会话 id。
+    // 引擎 `store.adopt(this.sessionCtx.sessionId)` 写进 `state.json.sessionId` 的是
+    // **KAP 会话 id**（`sessionLifecycleService.createSessionId() = 'session_' + randomUUID()`），
+    // 而 `s.meta.id` 是本程序的 `randomUUID()`（无前缀）—— 两者永不可能相等，
+    // 传错会让每次读取恒返 `owned-by-other-session`，看板 100% 不可用**且显示假文案**
+    //（「塔属于另一个会话」）。本机 sessions.json 实证：
+    //   id=6af8211c-…  ⇄  engineSessionId=session_361b3804-…
+    // 引擎尚未建会话时 engineSessionId 为空 → 传 undefined（归属校验按「无主」放行，
+    // 不会误判成别人的塔）。
+    const ownerId = s.meta.engineSessionId || undefined;
+    const run = readTowerSnapshot(s.meta.cwd, ownerId)
+      .catch((err): TowerSnapshot => {
+        log.warn('tower', 'snapshot read failed', { sessionId }, err instanceof Error ? err : undefined);
+        return {
+          status: 'unreadable',
+          missions: [],
+          roster: [],
+          reviewGate: [],
+          inboxCount: 0,
+          findingsCount: 0,
+          readAt: Date.now(),
+        };
+      })
+      .then((snap) => {
+        this.towerSnapshotInFlight.delete(sessionId);
+        // 会话可能在读盘期间被删 —— 丢弃结果，不往已消失的会话推事件。
+        if (!this.sessions.has(sessionId)) return snap;
+        const prev = this.towerSnapshots.get(sessionId);
+        this.towerSnapshots.set(sessionId, snap);
+        // 只在**实质变化**时推送（readAt 每次都变，不能进比较）。
+        if (!prev || towerSnapshotChanged(prev, snap)) {
+          this.forward(sessionId, { type: 'tower.snapshot', snapshot: snap });
+        }
+        return snap;
+      });
+    this.towerSnapshotInFlight.set(sessionId, run);
+    return run;
+  }
+
+  /** 会话删除时清缓存（防进程内无界增长 + 防 id 复用时串数据）。 */
+  private dropTowerSnapshot(sessionId: string): void {
+    this.towerSnapshots.delete(sessionId);
+    this.towerSnapshotInFlight.delete(sessionId);
+  }
+
   async setModel(sessionId: string, modelId: string): Promise<void> {
     const s = this.require(sessionId);
     const prev = s.meta.modelId;
@@ -4846,14 +5016,20 @@ export class SessionManager {
   }
 
   /** kimi KAP 统一子代理模型  host ensure 参数（全局作用域、server 重启生效）。
-   *  force=false: {default_model, models:{alias:''}}；force=true: {default_model,force}。 */
+   *
+   *  这里给的是**语义态**，不是最终 wire 形态：wire 由 KapServerHost.patchSecondaryModel
+   *  按 server 现状自适应补全（引擎的 POST /config 是 deepMerge 语义，只覆盖不删除，
+   *  写错形态会留下非法配置）。 */
   private kimiSecondaryModelConfig(settings: AppSettings): { key: string; payload: Record<string, unknown> } | undefined {
     const cfg = settings.kimiSubagentModel;
     if (!cfg || !cfg.model || cfg.model === 'inherit') return undefined;
     const key = JSON.stringify(cfg);
-    const payload: Record<string, unknown> = cfg.force
-      ? { default_model: cfg.model, force: true }
-      : { default_model: cfg.model, models: { [cfg.model]: '' } };
+    // force **必须显式下发**（true 与 false 都要）：缺键 = deepMerge 不动旧值，
+    // 于是关掉「强制覆盖」后引擎侧 force 仍为 true —— 开关显示已关、子代理却
+    // 继续被强制钉住（显示≠实际，2026-10-04 实测确认）。
+    // models 池刻意**不在此处写**：引擎明确拒绝 force 与 models 并存
+    // （FORCE_EXCLUDES_MODELS），无脑写池会让「强制覆盖」永久不可达。
+    const payload: Record<string, unknown> = { default_model: cfg.model, force: cfg.force === true };
     return { key, payload };
   }
 
@@ -4987,10 +5163,9 @@ export class SessionManager {
   async setPlanMode(sessionId: string, active: boolean): Promise<boolean> {
     const s = this.require(sessionId);
     if (s.starting) await s.starting;
-    // dsh 恒 false（本程序未接其 plan 通道，见 PLAN_MODE_SUPPORT 表注释）：
-    // 请求 true 也只回落 false（UI 已禁用开关，这里是旧会话/外部 IPC 的兜底），
-    // 并让适配器复位权限断言。
-    const effective = active && PLAN_MODE_SUPPORT[s.meta.engine];
+    // dsh + minimal 收落 false（minimal 未挂载 plan-mode）：请求 true 也只回落
+    // false（UI 已禁用开关，这里是旧会话/外部 IPC 的兜底），并让适配器复位权限断言。
+    const effective = active && planModeSupported(s.meta.engine, s.meta.agentPreset);
     await s.adapter?.setPlanMode(effective);
     s.meta.planMode = effective;
     this.persistMetas();
@@ -5666,6 +5841,9 @@ export class SessionManager {
     this.seedPreserve.delete(sessionId);
     this.seedErroredTurns.delete(sessionId);
     this.seedInflight.delete(sessionId);
+    // 塔快照缓存：随会话删除一并清（进程级 Map，不清则每删一个会话泄漏一条目；
+    // 且会话 id 若被复用会把上一个会话的塔看板串过来）。
+    this.dropTowerSnapshot(sessionId);
     this.historyVisionSkips.delete(sessionId);
     this.runtimeSnaps.delete(sessionId);
     this.persistMetas();
@@ -5865,15 +6043,31 @@ export class SessionManager {
       const tips = new Map<string, string>();
       for (const e of uniqueWorktreeEntries(wt)) {
         try {
-          const tip = await worktreeService.mergeFinalizeEntry(e);
-          tips.set(e.path, tip);
-          rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'done', baseTip: tip });
+          const fin = await worktreeService.mergeFinalizeEntry(e);
+          tips.set(e.path, fin.tip);
+          rows.push({
+            sourceRepo: e.sourceRepo,
+            branch: e.branch,
+            status: 'done',
+            baseTip: fin.tip,
+            ...(fin.autoStashed?.length ? { autoStashCount: fin.autoStashed.length } : {}),
+          });
         } catch (err) {
           rows.push({ sourceRepo: e.sourceRepo, branch: e.branch, status: 'error', error: err instanceof Error ? err.message : String(err) });
         }
       }
       const ok = rows.every((r) => r.status === 'done');
       let returned = false;
+      // 自动 stash 披露口径：只要本次触发了临时收起，无论 cleanup 与否都必须如实告知
+      // 用户「源目录改动被临时动过」（cleanup=false 时下面没有「已合并」总结公告）。
+      const stashedTotal = rows.reduce((n, r) => n + (r.autoStashCount ?? 0), 0);
+      const stashNote =
+        stashedTotal > 0
+          ? L(
+              `\nℹ 源目录 ${stashedTotal} 个未提交改动已临时收起，合流后已自动恢复。`,
+              `\nℹ ${stashedTotal} uncommitted change(s) in the source checkout were temporarily stashed and restored after the merge.`,
+            )
+          : '';
       if (ok && req.cleanup) {
         const kept: string[] = [];
         for (const e of uniqueWorktreeEntries(wt)) {
@@ -5891,16 +6085,26 @@ export class SessionManager {
             ? L(
                 `✅ 隔离区改动已合并回源仓库（${summary}）。\n⚠ 检出仍有未提交改动，已保留未删：${kept.join('、')}`,
                 `✅ Merged back to the source repo (${summary}).\n⚠ Checkout(s) had uncommitted changes and were preserved: ${kept.join(', ')}`,
-              )
+              ) + stashNote
             : L(
                 `✅ 隔离区改动已合并回源仓库（${summary}），隔离检出与任务分支已清理。`,
                 `✅ Merged back to the source repo (${summary}); isolated checkout and task branch cleaned up.`,
-              );
+              ) + stashNote;
         const note: UnifiedMessage = {
           kind: 'system',
           id: randomUUID(),
           turnId: -1,
           text,
+          createdAt: Date.now(),
+        };
+        await this.appendSystemNote(s.meta.id, note);
+      } else if (ok && stashedTotal > 0) {
+        // 保留隔离区合并（cleanup=false）：无总结公告，但自动 stash 处置仍须披露。
+        const note: UnifiedMessage = {
+          kind: 'system',
+          id: randomUUID(),
+          turnId: -1,
+          text: stashNote.trimStart(),
           createdAt: Date.now(),
         };
         await this.appendSystemNote(s.meta.id, note);
@@ -6333,6 +6537,22 @@ export class SessionManager {
    *  会话始终驻留内存，天然跳过收敛——与旧「busy 时不收敛」同语义。 */
   getMessages(sessionId: string): UnifiedMessage[] {
     return this.messageStore.get(sessionId);
+  }
+
+  /** Workflow 子代理执行过程：按 (messageId, agentId) 读该 agent 的逐字转录。
+   *  读盘 + 尾部窗口 + 路径校验全在 `workflowTranscript`（纯函数可单测）；此处只做
+   *  「从消息库取卡 → 拿 transcriptDir → 委托读取」三件事，任何失败都降级为带标记的空结果。 */
+  async workflowAgentTranscript(
+    sessionId: string,
+    messageId: string,
+    agentId: string,
+  ): Promise<WorkflowAgentTranscript> {
+    const card = this.messageStore
+      .get(sessionId)
+      .find((m): m is Extract<UnifiedMessage, { kind: 'tool_call' }> => m.kind === 'tool_call' && m.id === messageId);
+    const dir = card?.content?.workflow?.transcriptDir;
+    if (!dir) return { entries: [], unavailable: true };
+    return readWorkflowAgentTranscript(dir, agentId);
   }
 
   /** 远程（手机端）标记计划消息「已实施」：主进程直写后立即同步渲染层内存
@@ -7371,9 +7591,14 @@ export class SessionManager {
     // 读时剥 = 旧台账/旧 usage-row-cache 里的 `[1M]` 一并归一（幂等），故无需升
     // USAGE_ROW_CACHE_VERSION —— 升版本会整份弃缓存，而本改动对已剥过的行零影响。
     const mainDisplay = stripModelVariantSuffix(row.display || row.model);
+    // **坏上下文水位读侧过滤**（opencode 回归期 60f389c37 把会话累计计费量当水位写进
+    // 台账，实测 15.5M~45.1M；见 `@shared/usageSeed` 判据）：命中即视同「未知」，
+    // `selectContextTier` 返回 undefined → 自然回落基准/错峰档。**只读侧过滤、绝不
+    // 回写台账行**（契约 216：台账落账值冻结）。台账行不带窗口，故只传绝对值下限。
+    const contextUsed = isImplausibleContextUsed(row.contextUsed) ? undefined : row.contextUsed;
     const segs = row.byModel;
     if (!segs?.length) {
-      return [{ model: mainModel, display: mainDisplay, input: row.input, output: row.output, cached: row.cached, calls: row.calls, contextUsed: row.contextUsed }];
+      return [{ model: mainModel, display: mainDisplay, input: row.input, output: row.output, cached: row.cached, calls: row.calls, contextUsed }];
     }
     const out = segs.map((s) => {
       const model = SessionManager.normalizeModelName(s.model);
@@ -7386,7 +7611,7 @@ export class SessionManager {
         output: s.outputTokens,
         cached: s.cachedInputTokens ?? 0,
         ...(s.calls != null ? { calls: s.calls } : {}),
-        ...(model === mainModel ? { contextUsed: row.contextUsed } : {}),
+        ...(model === mainModel ? { contextUsed } : {}),
       };
     });
     // **残差归行模型**：引擎可能只对「部分调用」知道模型名（opencode 子会话偶尔不自报、
@@ -7426,7 +7651,7 @@ export class SessionManager {
         output: Math.max(0, ro),
         cached: Math.max(0, rc),
         ...(restCalls > 0 ? { calls: restCalls } : {}),
-        contextUsed: row.contextUsed,
+        contextUsed,
       });
     }
     return out;
@@ -7915,8 +8140,10 @@ export class SessionManager {
     }
     if (meta.engine === 'dsh') {
       // 共享单例 `dsh web`（host 级单进程多会话，懒启动 ensure 驱动）；
-      // 模型/凭据完全委托 DSH 自身配置。dsh 为共享 server
-      // 进程：无 per-session MCP 注入面 → 浏览器/桌面/视觉工具对该引擎降级关闭。
+      // 模型/凭据完全委托 DSH 自身配置。dsh 的**官方 web 接口无 per-session
+      // MCP 注入面**（唯一的 MCP 通道是 ACP 的 newSession.mcpServers 与 profile
+      // 里的全局 mcp-client 插件，均非本程序可用的 per-session 通道）→
+      // 浏览器/桌面/视觉工具对该引擎降级关闭。dsh 上游提供官方接口后再接。
       browserTools?.logDegraded('dsh');
       computerTools?.logDegraded('dsh');
       visionTools?.logDegraded('dsh');
@@ -7934,6 +8161,9 @@ export class SessionManager {
           // dsh agent preset：meta → 适配器的唯一通路（漏了适配器永远拿不到值）。
           // meta 缺省时留 undefined，由适配器不带该字段请求 → dsh 侧默认兜底。
           agentPreset: meta.agentPreset,
+          // 初始 Plan 态：新建/恢复时若 meta 为 true，适配器 start() 发 `/plan`
+          // 把引擎侧拉进计划态（漏传则 UI 显示 plan、模型实际不在计划态）。
+          planMode: meta.planMode,
           resumeSessionId: effectiveResumeSessionId,
           quietResumeFallback,
           // 赛马角色会话无人值守（对齐 claude unattended）。
@@ -8551,7 +8781,13 @@ export class SessionManager {
         // 的 foldCtxFor 消费）。
         this.foldPrevPlanMode.set(sessionId, s.meta.planMode === true);
         s.meta.permissionMode = event.current;
-        s.meta.planMode = event.planMode === true && PLAN_MODE_SUPPORT[s.meta.engine];
+        const nextPlanMode = event.planMode === true && planModeSupported(s.meta.engine, s.meta.agentPreset);
+        // **态变化即落盘**：dsh 的退 plan 全靠这条路（exit_plan_mode 审批通过 →
+        // 引擎 append plan/mode:false → 仅此处回流 meta）。不落盘则崩溃后盘上仍是
+        // true，重启会经旧盘闸口保留、start() 再发一次 `/plan` —— 把用户已退出的
+        // 计划态悄悄复活。persistMetas 是 200ms 防抖，只在真变化时调。
+        if (nextPlanMode !== s.meta.planMode) this.persistMetas();
+        s.meta.planMode = nextPlanMode;
         this.noteRuntimeSnap(sessionId, { modes: { current: event.current, available: event.available, planMode: event.planMode } });
       } else if (event.type === 'commands.update') {
         this.noteRuntimeSnap(sessionId, { commands: event.commands });
@@ -8918,6 +9154,7 @@ export class SessionManager {
     return {
       engine: meta?.engine,
       modelId: meta?.modelId || undefined,
+      agentPreset: meta?.agentPreset,
       planMode,
       lang: this.settings.get().language === 'en' ? 'en' : 'zh',
       aborted:
@@ -8928,6 +9165,19 @@ export class SessionManager {
   }
 
   private forward(sessionId: string, event: EngineEvent): void {
+    // 塔的失效信号：**任意 Tower* 工具调用到达即重读快照**（塔每次动作都会重写
+    // `.tower/comms/`，而那个调用我们已经看得见 —— 免费的失效信号，无需文件监听）。
+    // 刻意在折叠**之前**触发且不阻塞：读盘是异步的，事件流照常走。
+    if (isTowerToolEvent(event)) {
+      void this.refreshTowerSnapshot(sessionId).catch(() => undefined);
+    }
+    // 塔开关翻转：开启时立即拉一次（塔可能**已存在**，mission 数据不该等下一个
+    // Tower* 调用才出现）；关闭时清缓存（行条按 active=false 自行消失，留着旧
+    // 快照会让下次开塔瞬间闪一帧陈旧看板）。
+    if (event.type === 'tower.update') {
+      if (event.active) void this.refreshTowerSnapshot(sessionId).catch(() => undefined);
+      else this.dropTowerSnapshot(sessionId);
+    }
     // 主进程权威折叠与落盘（messageStore）：渲染层只是同一份折叠的展示侧，
     // 它的健康状况从此与数据安全无关。ops 随信封下发，渲染层应用 ops 更新视图
     //（不再自行折叠/落盘）。会话已删除（竞态迟到事件）不折叠——防 ghost 重建。
@@ -9404,7 +9654,7 @@ export class SessionManager {
           meta.permissionMode = 'default';
           meta.planMode = true;
         }
-        meta.planMode = meta.planMode === true && PLAN_MODE_SUPPORT[meta.engine];
+        meta.planMode = meta.planMode === true && planModeSupported(meta.engine, meta.agentPreset);
         // 旧数据迁移：锁定字段缺省 = 未锁定。
         meta.locked = meta.locked === true;
         // 旧数据迁移：无会话级目录快照时，从工作区实体 / cwd 回填。
@@ -9609,6 +9859,25 @@ function reconcilePersistedMessages(messages: UnifiedMessage[]): UnifiedMessage[
     out.push(m);
   }
   const healed = out.map((m) => {
+    // opencode 回归期（60f389c37）落盘的坏上下文水位：把「会话生命周期累计计费量」
+    // 写进了 `turn_end.usage.contextUsed`（实测 15.5M~45.1M，窗口仅 1M）——那会被
+    // 种子尾扫（`usageSeedFromMessages`）当水位贴回上下文环，造成「45.15M 已超出
+    // 1M 窗口」假超窗。**只清历史、不新增**（契约 306），按**引擎定点**（仅
+    // opencode）+ 双条件判据（`@shared/usageSeed` 单一真源）。幂等：清完
+    // `contextUsed` 为 undefined，不再命中。
+    //
+    // 「turn_end 必带 engine」是**本机普查结论**（2026-10-04 扫 693 份消息文件
+    // 的 4,831 条 turn_end 全部带 engine），**非永久不变量** —— 故收敛不独赖它：
+    // 读侧还有两道**无引擎判定**的兜底（`usageSeedFromMessages` 尾扫跳过、
+    // `rowSegments` 绝对值过滤），engine 字段缺失的历史脏行对环与计价依然被拦。
+    if (
+      m.kind === 'turn_end' &&
+      m.engine === 'opencode' &&
+      isImplausibleContextUsed(m.usage?.contextUsed, m.usage?.contextMax)
+    ) {
+      changed = true;
+      return { ...m, usage: { ...m.usage, contextUsed: undefined, contextMax: undefined } };
+    }
     if (m.kind === 'tool_call' && (m.status === 'pending' || m.status === 'in_progress' || m.status === 'proposed')) {
       changed = true;
       // 被重启打断 ≠ 工具真的报错：用 canceled 与 failed 区分（灰色而非红色）。
@@ -9836,3 +10105,111 @@ function formatLiveTextSnippet(raw: string, maxLen = 60): string {
   if (!cleaned) return '';
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}…` : cleaned;
 }
+
+/**
+ * 开塔前置校验 —— **防止引擎静默改写用户主检出**。
+ *
+ * 引擎 `AgentTowerService.prepareUserBase` 对「base 分支不存在」的处理不是报错，
+ * 而是 `git checkout -b <base>` **切走用户当前主检出**，再把检出里所有未提交改动
+ * `commitPaths` 成一个 commit（`towerService.ts:391-410` 的 `createBaseBranch`）。
+ * 更狠的是 `store.ensureRepository`：目录**根本不是 git 仓库**时会 `git init`
+ * 并把所有文件提交（`store.ts:281-299`）。
+ *
+ * 这与本仓「主仓工作树零接触原则」（AGENTS.md：隔离检出必须落盘在源码仓库之外、
+ * 绝不污染用户主工作树）**直接冲突**。引擎侧唯一的校验 `assertLocalBaseBranch`
+ * 只在「塔已存在且 base 相同」时才调用（`towerService.ts:367-370`），**首次开塔
+ * 完全不校验** —— 故这道闸门必须由我们在下发之前把住。
+ *
+ * 校验两条（都只读 git，不碰工作树）：
+ *   ① 该目录是 git 仓库内 —— 否则拒绝（引擎会 git init + 全量提交）。
+ *   ② base 分支在本地**已存在** —— 否则拒绝并引导用户先建分支。
+ *      分支存在时引擎走 `store.init()` 分支，**不切检出、不提交任何东西**。
+ *
+ * 未提交改动**不阻断**（分支存在时引擎不会碰它）—— 只在拒绝时作为原因提示的一部分。
+ */
+async function assertTowerBaseSafe(cwd: string, base: string | undefined): Promise<void> {
+  const want = (base ?? '').trim();
+  const run = async (args: string[]): Promise<{ ok: boolean; out: string }> => {
+    try {
+      const { stdout } = await promisify(execFile)('git', ['-C', cwd, ...args], {
+        timeout: 8000,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      });
+      return { ok: true, out: String(stdout).trim() };
+    } catch (err) {
+      return { ok: false, out: err instanceof Error ? err.message : String(err) };
+    }
+  };
+
+  const inside = await run(['rev-parse', '--is-inside-work-tree']);
+  if (!inside.ok || inside.out !== 'true') {
+    throw new Error(
+      L(
+        '此目录不是 git 仓库：塔需要 git 工作树（每个任务一个独立检出）。引擎会在非仓库目录上自动 git init 并提交全部文件，本程序拒绝这样做 —— 请先在此目录执行 git init 并提交，或改用已有的 git 仓库。',
+        'This directory is not a git repository: the tower needs a git work tree (one checkout per mission). The engine would git init it and commit everything, which this app refuses to trigger — run git init and commit first, or use an existing repo.',
+      ),
+    );
+  }
+
+  // 不给 base = 引擎用当前分支（已存在）→ 安全，无需校验。
+  if (!want) return;
+
+  const exists = await run(['show-ref', '--verify', '--quiet', `refs/heads/${want}`]);
+  if (!exists.ok) {
+    // 分支名**先截断再进文案**：base 是自由文本输入，用户可能把整段正文误粘进来
+    //（实测：草稿经 IME/焦点切换进了那个输入框）。原样拼进错误里会甩出一大段
+    // 用户自己写的字，既吓人又看不出该做什么。渲染层另有就地校验兜底，这里只防
+    // 「漏网的长串」把提示撑爆。
+    const shown = want.length > 60 ? `${want.slice(0, 60)}…` : want;
+    throw new Error(
+      L(
+        `基准分支「${shown}」在本地不存在。塔不会自动建它 —— 引擎会切换你的主检出到新分支、并把当前所有未提交改动提交进去（本程序拒绝触发这种改写）。请先创建该分支（git branch <名字>）或改用一个已存在的分支；若这不是你想输入的分支名，请清空该输入框（留空 = 用当前分支）。`,
+        `Base branch "${shown}" does not exist locally. The tower will not create it — the engine would switch your main checkout to a new branch and commit all your uncommitted changes into it (this app refuses to trigger that rewrite). Create the branch first (git branch <name>) or pick an existing one; if this is not what you meant to type, clear the field (empty = use the current branch).`,
+      ),
+    );
+  }
+}
+
+/**
+ * 塔快照是否**实质变化**（决定要不要往渲染层推事件）。
+ *
+ * `readAt` 每次都变，**必须排除**在比较之外 —— 否则每次重读都算「变化」，
+ * 会把行条/看板刷成噪声，也会让用户的关闭记忆反复失效。
+ * 其余字段全量比较（塔的看板是低频数据，全量比较的代价可忽略，换来的是不漏更新）。
+ */
+function towerSnapshotChanged(a: TowerSnapshot, b: TowerSnapshot): boolean {
+  // **全量比较、只挖掉 readAt**。刻意不逐字段手写：手写清单会与类型漂移 ——
+  // 2026-10-04 对抗评审实测踩中（reviewGate 漏比 `merge`、mission 漏比 `title`/
+  // `kind`/`branch`/`worktree`，而这些**都是 UI 会渲染的字段**）→ 塔只改了合并判定
+  // 或任务标题时，看板**静默不刷新**，用户看到的是过期状态。
+  // 塔看板是低频数据，序列化整份的代价可忽略；换来的是「新增字段自动纳入比较」。
+  const strip = (s: TowerSnapshot): string => {
+    const { readAt: _ignored, ...rest } = s;
+    return JSON.stringify(rest);
+  };
+  return strip(a) !== strip(b);
+}
+
+/**
+ * 该引擎事件是否是「塔刚写过磁盘」的信号（→ 需要重读快照）。
+ *
+ * 塔的每一个动作（`TowerInit/Plan/Spawn/Merge/Teardown/Send/Inbox/Finding/
+ * Review/Mission`）都会重写 `state.json` 或追加 comms 文件，而**这些调用在
+ * 消息流里完全可见** —— 所以失效信号是免费的，不需要文件监听（比 watcher
+ * 简单一个数量级，且语义更准：不是「猜文件变了」，是「知道塔刚写过」）。
+ *
+ * **两帧都认**（`tool.call.started` 与 `tool.result`）—— 实测（对抗评审 F2）：
+ * kimi 适配器原本只在 started 卡上写 `toolName`，而引擎在**执行之前**就派发 started
+ *（`toolExecutorService.ts:434` vs `439`），故只认 started 会读到一个**动作前**的
+ * state.json，且 result 帧不再触发 → 看板恒滞后一次塔动作（TowerInit 之后仍显
+ * 「尚未初始化」）。修法：适配器 started 记名、result 复挂（`towerToolNames`），
+ * 本函数两帧都命中；结果帧才是写盘之后的权威失效点。
+ *
+ * 重复触发不成问题：单飞 + `towerSnapshotChanged` 实质变化去重已足够。
+ */
+function isTowerToolEvent(event: EngineEvent): boolean {
+  if (event.type !== 'tool.upsert') return false;
+  const name = event.toolName ?? '';
+  return /^Tower[A-Z]/.test(name);
+}
+

@@ -54,4 +54,16 @@
 
 **待用户实测**：本项目无法在此环境真机验收。最小复现：新建 opencode 会话（cwd 为某 git 仓库）→ yolo 模式 → 让它派 `general` 子代理读仓库文件。期望：不再挂 30 分钟、不再被看门狗中断；子代理权限/提问在需要时出卡、应答打到正确会话。
 
+## 4quater. 追加：上下文环错读「会话累计计费量」为水位根治（2026-10-04，契约 264 回归修复）
+
+- **用户报障**：opencode 会话输入框上方红条「⚠ 上下文占用 **45.15M** 已超出当前模型窗口 **1M**，继续使用可能报错」。三方对齐（opencode 引擎库 + 应用用量台账 + 会话消息文件）坐实：45,154,230 = **会话生命周期累计计费量**（引擎 `session.tokens_*` 每次 LLM 调用 `+=` 完整 prompt：input 4,562,605 + output 35,069 + reasoning 652,684 + cache.read 39,903,872），真实上下文仅 **≈386,727**（最后一条 assistant 五桶和，≈37% 窗口）。
+- **根因（回归提交 60f389c37）**：`backfillContextUsage()` 被从「读 `/message` 按官方 TUI 公式取最后一条 assistant」改成「读 `GET /api/session/{id}` 的会话累计 tokens」。原实现按 **v1 形状**解析（`res.json` 顶层数组 + `item.info.role`），v2 返回 `{data:[...]}` → `!Array.isArray` 静默早退、**从未发帧**；改读累计是为「让它有数」，错在拿错字段。判据：**回归修复**（与契约 264 原文「按原生 TUI 公式」不符），暴露 v2 迁移未重新验证该补拉。污染链：backfill 写 `turnTokens` → `session.usage.updated` 无条件写 → `syncUsageContext` 优先用 → `turn_end.contextUsed` 落盘 + 用量台账行 → 种子尾扫复活 + `pricing.selectContextTier` 费率分档按 45M 选档。
+- **① 水位真源与累计值解耦（`OpencodeAdapter.ts`）**：新增 `lastStepTokens`（本回合最后一次 LLM 调用的全量五桶，进程内「最后已知水位」，**不随回合清理**——否则空闲态手动压缩 / 引擎自发压缩的 `before` 恒 `?`）；`session.step.ended` 写它并 emit；`session.usage.updated` **删除** emit（`turnTokens` 仅留存作异常回合兜底差分源）；`contextUsed()` / `syncUsageContext()` 改用 `lastStepTokens` 五桶（原为三桶输入侧，与环读数不同源）。
+- **② resume 补拉回归契约 264（`backfillContextUsage`）**：端点改回 `/message?limit=50&order=desc`；desc 最新在前、**从索引 0 正序**扫（v1 服务端 reverse 回升序故当时从尾部倒序找，v2 不 reverse）；**遇 completed 压缩即停**（对齐 TUI `lastAssistantWithUsage` 的 `index > compactionIndex` 边界）；五桶求和。新增**代次守卫**（`stepSeq`）：补拉 fire-and-forget，慢 HTTP 在途期间若已有更新鲜的 `step.ended` 则弃帧，绝不回盖。两处与 TUI 的细微分叉如实标注（跳过零输出 assistant、非 completed 压缩不停车）。
+- **③ 压缩卡 before/after 诚实**：引擎压缩期间**不发 `step.ended`**（Compaction 是独立命名空间），收卡前清 `lastStepTokens` → `after` 诚实显示 `?`，根除「400k → 400k · 释放 0」谎话。
+- **④ 异常回合兜底改真差分（`feedFallbackUsage` / `snapshotInFlightUsage`）**：旧差分基 `turnBaseCumulative` **全仓无赋值点** → 把会话全量累计原样记成单回合（token 桶与费用同源虚高）。现起跑「捕获后即清」基准，无基准**跳过**（少计方向，契约 213）。
+- **⑤ 历史坏值三层收敛**：`@shared/usageSeed` 新增 `isImplausibleContextUsed`（**引擎定点 + 双条件**：绝对值 >3M **且** 有窗口时 >窗口×3；实测合法上限 893k、合法「模型切换瞬态」1.42×，零误伤）；`reconcilePersistedMessages` 按 `engine==='opencode'` 幂等清历史坏 `contextUsed`/`contextMax`（契约 210/306）；`rowSegments` 读侧过滤坏值（费率档回落基准档，**不回写台账**，契约 216）；种子尾扫跳过坏值。
+
+**验证**：`npm run typecheck`（node + web + mobile + 三道守卫）全绿；`OpencodeAdapter.test.ts` 101 例 + `usageSeed.test.ts` 13 例 + `SessionManager.contextUsedHeal.test.ts` 8 例全绿；**11 条变异自检**（逐条改坏实现精准转红、还原复绿）；更广 116 文件 / 1662 例全绿。**待用户实测**：打开该会话看环读数（≈370k 而非 45.15M）、重启后不复活、压缩卡数字正确（before 有值、after 诚实为 `?`）。
+
 > [← 返回总览](../index.md)
