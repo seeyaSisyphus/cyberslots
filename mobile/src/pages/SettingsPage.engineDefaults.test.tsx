@@ -251,6 +251,45 @@ describe('SettingsPage 引擎默认配置（模型 / 思考深度）', () => {
     expect(roleTrigger('强制覆盖')?.getAttribute('aria-pressed')).toBe('false');
   });
 
+  it('kimi 目录里的真别名（含空格/斜杠）必须可选且能保存 —— 2026-10-04「设置保存失败」回归', async () => {
+    // 事故形态：下拉把目录别名原样铺出（`wb/deepseek-flash`），用户一点就被主进程
+    // 的别名正则判非法 → RPC -32602 →「设置保存失败」。这里锁死「铺得出的就能存下」。
+    const REAL_ALIASES = ['wb/deepseek-flash', 'wb/g:deepseek-flash', 'GLM 5.3', 'Kimi K3'];
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: { model: 'inherit', force: false } }), updateSettings: realUpdateSettings });
+    callSpy.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'engine.settingsCatalog') {
+        return { kimi: { models: REAL_ALIASES.map((a) => ({ value: a, label: a })), defaultEfforts: [] } };
+      }
+      if (method === 'settings.update') return { ...useRemoteStore.getState().settings, ...params };
+      return {};
+    });
+    await openEngines();
+    for (const alias of REAL_ALIASES) {
+      await click(roleTrigger('子代理模型'));
+      const opt = sheetButtons('子代理模型', alias)[0];
+      expect(opt, `alias ${JSON.stringify(alias)} must be offered in the picker`).toBeTruthy();
+      await click(opt);
+      expect(callSpy).toHaveBeenLastCalledWith('settings.update', { kimiSubagentModel: { model: alias, force: false } });
+    }
+  });
+
+  it('kimi 候选项与写入准入同源：存不下的值不许出现在下拉里（防「点得出、存不下」）', async () => {
+    // 候选项过滤与主进程准入共用 @shared/subagentCapabilities：控制字符这类**确实存不下**
+    // 的目录脏值必须在下拉阶段就被挡掉 —— 否则用户点它必然又吃一次「设置保存失败」。
+    useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: { model: 'inherit', force: false } }), updateSettings: realUpdateSettings });
+    callSpy.mockImplementation(async (method: string, params: Record<string, unknown>) => {
+      if (method === 'engine.settingsCatalog') {
+        return { kimi: { models: [{ value: 'ok-alias', label: 'ok-alias' }, { value: 'bad\talias', label: 'bad\talias' }], defaultEfforts: [] } };
+      }
+      if (method === 'settings.update') return { ...useRemoteStore.getState().settings, ...params };
+      return {};
+    });
+    await openEngines();
+    await click(roleTrigger('子代理模型'));
+    expect(sheetButtons('子代理模型', 'ok-alias')[0]).toBeTruthy();
+    expect(sheetButtons('子代理模型', 'bad\talias')).toHaveLength(0);
+  });
+
   it('kimi 目录失败仍保留当前配置；保存失败不乐观覆盖且可重试', async () => {
     const initial = { model: 'offline-alias', force: true };
     useRemoteStore.setState({ settings: baseSettings({ engineOrder: ['kimi'], kimiSubagentModel: initial }), updateSettings: realUpdateSettings });

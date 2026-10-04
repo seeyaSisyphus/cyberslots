@@ -256,7 +256,11 @@ export function sanitizeKimiSubagentModel(raw: unknown): AppSettings['kimiSubage
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
   const model = typeof r.model === 'string' ? r.model.trim() : '';
-  if (!model || !(model === 'inherit' || /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(model))) return undefined;
+  // 准入语法**单一真源**在 @shared/subagentCapabilities：kimi 的值是用户自定义**别名**
+  // （config.toml 的 `[models.<alias>]` 键，实测含空格/斜杠：`GLM 5.3`、`wb/deepseek-flash`），
+  // 与逐角色引擎的模型 id 语法是两套。这里曾手写第二份正则（只收 `[A-Za-z0-9._:-]`）——
+  // 手机端下拉原样铺出目录别名、这里判非法 → RPC 回 -32602 →「设置保存失败」（2026-10-04）。
+  if (!model || !isValidSubagentModel('kimi', model)) return undefined;
   return { model, force: r.force === true };
 }
 

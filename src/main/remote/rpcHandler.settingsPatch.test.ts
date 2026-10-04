@@ -8,6 +8,7 @@ vi.mock('electron', () => ({
 }));
 
 import type { SettingsStore } from '../config/settings';
+import { sanitizeKimiSubagentModel } from '../config/settings';
 import type { SessionManager } from '../engine/SessionManager';
 import type { AppSettings } from '@shared/types';
 import { RpcHandler, sanitizeRemotePublicPatch, type RpcCtx } from './rpcHandler';
@@ -190,5 +191,53 @@ describe('settings.update — 内置代理开关（手机端写入链）', () =>
     const { rpc, refresh } = harness(settings());
     await expect(rpc.handle('settings.update', { builtinAgentSwitches: 'claude:Explore' }, ctx)).rejects.toThrow();
     expect(refresh).not.toHaveBeenCalled();
+  });
+});
+
+describe('settings.update — kimi 统一子代理模型（2026-10-04「设置保存失败」回归）', () => {
+  const ctx: RpcCtx = { connId: 'c1', deviceId: 'd1' };
+
+  /** 夹具：settings.set 走**真** sanitizeKimiSubagentModel，才能复现「入口判非法 →
+   *  patch 为 null → -32602」这条真实链路（假 set 会把事故掩盖成假绿）。 */
+  function harness(before: AppSettings): { rpc: RpcHandler; current: () => AppSettings } {
+    let current = before;
+    const rpc = new RpcHandler({
+      settings: {
+        get: () => current,
+        set: (p: Partial<AppSettings>) => {
+          const clean = { ...p };
+          if (p.kimiSubagentModel !== undefined) clean.kimiSubagentModel = sanitizeKimiSubagentModel(p.kimiSubagentModel);
+          current = { ...current, ...clean } as AppSettings;
+          return current;
+        },
+      } as unknown as SettingsStore,
+      sessions: { requestSubagentApply: vi.fn() } as unknown as SessionManager,
+      notifications: {} as never,
+      cron: {} as never,
+      registry: {} as never,
+      tracker: {} as never,
+      service: { push: vi.fn() } as unknown as RemoteService,
+      webPush: {} as never,
+      onSettingsChanged: vi.fn(),
+    });
+    return { rpc, current: () => current };
+  }
+
+  /** 用户机器上 config.toml 的**真实**别名 —— 手机端下拉铺的就是这些值。 */
+  const REAL_ALIASES = ['k3', 'k3-256k', 'm3', 'wb/deepseek-flash', 'wb/g:deepseek-flash', 'GLM 5.3', 'Kimi K3'];
+
+  it('真别名经 RPC 写入不报 -32602，且如实落库（手机端点一下就该成功）', async () => {
+    for (const model of REAL_ALIASES) {
+      const { rpc, current } = harness(settings());
+      const res = await rpc.handle('settings.update', { kimiSubagentModel: { model, force: false } }, ctx);
+      expect((res as { kimiSubagentModel: unknown }).kimiSubagentModel, `alias ${JSON.stringify(model)}`).toEqual({ model, force: false });
+      expect(current().kimiSubagentModel, `alias ${JSON.stringify(model)} must persist`).toEqual({ model, force: false });
+    }
+  });
+
+  it('控制字符仍走整包拒绝（-32602）—— 放行真别名不等于放开注入面', async () => {
+    const { rpc } = harness(settings());
+    await expect(rpc.handle('settings.update', { kimiSubagentModel: { model: 'bad\nmodel', force: false } }, ctx))
+      .rejects.toMatchObject({ code: -32602 });
   });
 });

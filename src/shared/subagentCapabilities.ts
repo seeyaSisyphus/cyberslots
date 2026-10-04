@@ -43,12 +43,31 @@ export function subagentCapability(engine: string | undefined): SubagentCapabili
 /** Claude 子代理模型合法槽位：主模型选择器的 'default' 不适用于 AgentDefinition。 */
 export const CLAUDE_SUBAGENT_MODEL_SLUGS = ['sonnet', 'opus', 'haiku', 'fable'] as const;
 
+/** kimi 统一子代理模型的值是**用户自定义别名**（config.toml 里 `[models.<alias>]`
+ *  的键），不是引擎模型 id —— 故**不能**套用逐角色那条 id 正则。
+ *
+ *  实测真别名含斜杠与空格（`wb/deepseek-flash`、`GLM 5.3`、`Kimi K3`）：那条正则
+ *  不收空格与斜杠，会把真别名判非法。2026-10-04 事故：手机端下拉原样铺出目录里的
+ *  `wb/deepseek-flash`，主进程 `sanitizeKimiSubagentModel` 手写的第二份正则判非法
+ *  → RPC 回 -32602 → 用户侧「设置保存失败」。
+ *
+ *  只排除**真会出事**的形态：控制字符（换行/制表/NUL）与空串/纯空白。该值只作为
+ *  JSON 键与 TOML 键下行（TOML 侧由引擎自己给非 bare key 加引号），不进 shell、
+ *  不进 env，故空格与斜杠安全。 */
+const KIMI_SUBAGENT_ALIAS_RE = /^[^\u0000-\u001F\u007F][^\u0000-\u001F\u007F]{0,127}$/;
+
 /**
  * 完整模型 ID 也允许（AgentDefinition.model 支持），但避免把任意注入字符写进
  * initialize 帧；custom 由主进程解析 ANTHROPIC_CUSTOM_MODEL_OPTION。
+ *
+ * **准入面单一真源**：UI 候选项过滤（桌面/手机）与全部写入入口
+ * （`SettingsStore.set` → `sanitizeKimiSubagentModel`、`setSubagentModel`）都走
+ * 这里。任何一端再手写第二份正则都会让「下拉给得出、入口存不下」重现。
  */
 export function isValidSubagentModel(engine: EngineId | undefined, model: string): boolean {
   if (!model || model === 'inherit' || model === 'custom') return true;
+  // kimi 判的是别名语法（见上），与逐角色引擎的模型 id 语法是两套。
+  if (engine === 'kimi') return KIMI_SUBAGENT_ALIAS_RE.test(model.trim());
   if (engine === 'claude') {
       if (model === 'default') return false;
     if ((CLAUDE_SUBAGENT_MODEL_SLUGS as readonly string[]).includes(model)) return true;

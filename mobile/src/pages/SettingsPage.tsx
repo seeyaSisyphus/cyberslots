@@ -478,10 +478,13 @@ function KimiSubagentSection({ models }: { models: ReadonlyArray<{ value: string
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
   const model = cfg?.model ?? 'inherit';
+  // 候选项与写入入口**同源同口径**（@shared/subagentCapabilities）：kimi 的值是用户自定义
+  // 别名，语法与逐角色引擎的模型 id 不同（实测含空格/斜杠的 `GLM 5.3`、`wb/deepseek-flash`）。
+  // 两端各写一份正则的后果就是「下拉给得出、主进程存不下」→ RPC -32602 →「设置保存失败」。
   const options = [
     { value: 'inherit', label: t('engineDefaultFollow') },
     ...(model !== 'inherit' && !models.some((m) => m.value === model) ? [{ value: model, label: model }] : []),
-    ...models.filter((m) => m.value !== 'inherit'),
+    ...models.filter((m) => m.value !== 'inherit' && isValidSubagentModel('kimi', m.value)),
   ];
   const save = async (patch: Partial<NonNullable<PublicSettings['kimiSubagentModel']>>): Promise<void> => {
     const current = useRemoteStore.getState();
