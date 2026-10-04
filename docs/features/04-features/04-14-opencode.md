@@ -36,4 +36,22 @@
 
 **验证**：`npx vitest run src/main/engine/opencode/ test/conformance/` 全绿（单测 101 例 + conformance 若干，含本次新增的六条回归锚点：多选自由文本包数组 / 回切后 skip 清旧答案 / 提交在途双击与 X 并发被忽略 / `cancel()` 恢复看门狗 / 提交失败重挂起）；`npm run typecheck:node` / `typecheck:web` 零错误。**防假绿**：把上述修复逐项回退，对应新增用例精准转红（实测：回退 5 项 → 5 条红；单独回退看门狗重挂起 → 1 条红）。**真机**：本地真 `opencode serve`（v2.0.22）下，真适配器端到端探针逐项对账通过（旧载荷 `{answer:{value:…}}` → 400 `Unknown form field`、按 `fields[].key` → 204、多选标量 → 400 `Expected string array`、取消带 message → 204 + `form.cancelled` 真帧）；**反证**：把修复回退到旧实现接真 server 重跑，三条症状均必红，证明探针具真判别力。
 
+## 4ter. 追加：子代理（子会话）权限请求被父适配器吞掉致看门狗误杀（2026-10-03 真机事故，功能设计遗漏收口）
+
+**事故**：opencode 会话（yolo 档）派 4 个**前台** `general` 子代理，4 张卡全 Canceled。时间线（主日志 + opencode 库 + 会话消息文件三方对齐）：父回合起跑 → 派 4 个前台 subagent → 子会话创建、子代理首批 `read`/`grep` 工具调用发出 → 这 4 个工具**整整挂 30 分钟**（`executed:false`）→ 看门狗开火「opencode 回合无响应（30 分钟无活动），已发送中断信号」→ 父回合 `cancelled`、4 个子会话 `interrupted`。**从父回合视角**是误判（它在等一个被静默卡住的子代理工具），**从系统视角**是真死锁被看门狗兜底终结。
+
+**根因（功能设计遗漏）**：① `createSession` 没带 `location` —— 服务端 handler 用 `payload.location ?? process.cwd()`，而 serve 进程 cwd 是 userData（`<userData>`）⇒ 会话被注册到 userData 项目、用户仓库整个成「外部目录」⇒ 子代理一读仓库文件就命中 `external_directory` 权限闸口（`x-opencode-directory` 头对该端点无效，handler 不读 Location.Service）；② 该 `permission.asked` 的会话键是**子会话 id**，父适配器只订阅父会话、且 `onChildSse` **没有** `permission.asked` 分支 ⇒ 事件被 default 静默丢弃（不弹卡也不自动应答）⇒ 引擎侧 `Deferred.await` 永不解 ⇒ 工具挂死、父回合零事件；③ 看门狗对「在途前台子代理」无让位账 ⇒ 父回合「静默 30 分钟」与「真僵死」同形 ⇒ 按设计开火。判据：**功能设计遗漏** —— 子会话事件面只规划了过程流/用量/终态，漏了**权限与提问**两个「需要应答」的面；且「会话注册到哪个目录」从未与「external_directory 闸口」打通。
+
+**落地细节**（`src/main/engine/opencode/OpencodeAdapter.ts`）：
+
+1. **治本：`createSession` 显式带 `location.directory = opts.cwd`** —— 会话不再注册到 userData，仓库读不再算「外部目录」，从源头消掉这一类 ask（回落分支同样带 location）。子会话由引擎侧建（`parentID` 分支不带 location）⇒ 自动继承父 location，无需另处理。**只惠及新建会话**，resume 的存量会话不受益（需 `session.move`，本轮未接）。
+2. **兜底：子会话权限路由** —— `onChildSse` 补 `permission.asked` 分支，抽公共出口 `handlePermissionAsked(sessionId, d)`（父/子共用防口径分叉）；子请求记 `childSessionByPermission`（`per_…` → 子会话 id），`answerPermission` 据此把 reply 打到**子会话**路由（服务端 `requireOwnedRequest` 按 `{sessionID}/{requestID}` 校验归属，用父 id 回必 404）；auto/yolo/unattended 直接按子路由放行。
+3. **兜底：子会话表单路由（与上条同因）** —— `onChildSse` 补 `form.created` / `form.replied` / `form.cancelled` 子分支（与父分支逐行同构，含 `engineSettled` 与 `submitting` 早退）；`PendingFormFlow.sessionId` 记归属，`submitForm` / `deleteForm` / `cancelFormFlow` / `answerFormWithoutLedger` 均打归属路由；台账缺失（进程重启/会话恢复后引擎侧表单仍 pending，TTL=infinity）时经 `GET /api/form` 全局清单的 `Form.Info.sessionID` 反查归属（`resolveFormSession`）。
+4. **安全网：看门狗在途工具账（契约 247）** —— `onToolEvent` 顶部接 `turnWatchdog.holdTool`（`session.tool.called`）/ `releaseTool`（`session.tool.success|failed`），**钉在一切早退分支之前**（`bgMeta.settled` / 子代理终态 / default 等多条 return 均在其后）；前台子代理阻塞期间静默不再直接判死，改由看门狗按 `TURN_WATCHDOG_YIELD_MS`（5 分钟）让位续等、`TURN_WATCHDOG_MAX_HOLD_MS`（6 小时）绝对上界兜底。**红线：本条必须与第 2/3 条同批** —— 只上让位账会把「30 分钟失败」放大成「6 小时挂死」。
+5. **跨引擎结论（为何只有 opencode 需此修）** —— 仅 opencode 同时满足「权限 reply 走**会话路由**（`/api/session/{sessionID}/permission/{requestID}/reply`）」+「子代理跑**真子会话**（独立 sessionID，经 hub 路由到子监听器）」；claude / codex / omp / kimi / dsh 的审批应答通道天然是 **requestId / eventId 全局键**，子代理帧的会话/线程信息只影响标题标注，不存在路由错配。判据 = 「应答是否按会话路由」+「子代理是否有独立 session id」。opencode 也**不需要**契约 247 的「② 在途请求标志」：它没有 claude 那种短窗静默收尾兜底（`armAgentSettleFallback`），只有 30 分钟看门狗，TTFT 远小于它，且 `onSse` 对每个事件（含 `execution.started` / `step.started`）都 `feed()`。
+
+**验证**：`npx vitest run src/main/engine/opencode/` 115 例全绿；`src/main/engine/` 全量 2144 例通过（唯一 "error" 是既有 worker teardown 噪声，非本次）；`typecheck:node` 零错误；`engineParity` 18/18。**能红自检**：子会话权限路由回退父会话 → 2 条红；删 `holdTool` → 1 条红；`location` 改常量 → 1 条红；`resolveFormSession` 改 `undefined` → 1 条红；`release` 被 settled 卡挡住 → 1 条红（均确认后回滚）。新增回归用例：子会话权限 yolo 自动放行路由 / default 出卡路由 / 子会话 `form.created` 出卡与 reply 路由 / `form.replied`·`form.cancelled` 定格 / `cancel()` 子会话 DELETE 路由 / 台账缺失经全局清单反查 / `dispose` 清路由表 / 在途工具账（含绕过早退分支）/ `createSession` location。
+
+**待用户实测**：本项目无法在此环境真机验收。最小复现：新建 opencode 会话（cwd 为某 git 仓库）→ yolo 模式 → 让它派 `general` 子代理读仓库文件。期望：不再挂 30 分钟、不再被看门狗中断；子代理权限/提问在需要时出卡、应答打到正确会话。
+
 > [← 返回总览](../index.md)
