@@ -9,7 +9,9 @@
  *  - merge 态：主按钮 → mergeApply，readyToFinalize 自动接 mergeFinalize(cleanup=true)；
  *    lastRef=false 时 cleanup 勾选置灰、finalize 携带 cleanup=false；
  *  - conflict 态：「放弃合并」行内两段确认（第一次点不 abort，第二次点才调 mergeAbort）；
- *  - blocked（baseDirtyFiles）：源目录指引文案 + 无主按钮。
+ *  - blocked（baseDirtyFiles）：源目录指引文案 + 无主按钮；
+ *  - dirty 键盘避让（契约 180）：标题输入与动作钮钉底在滚动区之外，键盘抬起时
+ *    卡片扣高只压缩文件清单滚动区，输入框与按钮不被顶出卡片下沿。
  */
 import { createRoot, type Root } from 'react-dom/client';
 import { act } from 'react';
@@ -85,6 +87,38 @@ function precheck(entries: WorktreeMergePrecheckEntry[], flags?: Partial<Worktre
   };
 }
 
+const FULL_HEIGHT = 844;
+
+/** visualViewport 替身：键盘弹出时只缩可视视口，布局盒（body 底）保持全高。 */
+class VisualViewportMock {
+  height: number;
+  offsetTop = 0;
+  private listeners = new Map<string, Set<() => void>>();
+
+  constructor(height: number) {
+    this.height = height;
+  }
+
+  addEventListener(type: string, cb: () => void): void {
+    const set = this.listeners.get(type) ?? new Set<() => void>();
+    set.add(cb);
+    this.listeners.set(type, set);
+  }
+
+  removeEventListener(type: string, cb: () => void): void {
+    this.listeners.get(type)?.delete(cb);
+  }
+
+  emit(type: string): void {
+    this.listeners.get(type)?.forEach((cb) => cb());
+  }
+}
+
+function restoreProperty(target: object, key: string, descriptor: PropertyDescriptor | undefined): void {
+  if (descriptor) Object.defineProperty(target, key, descriptor);
+  else delete (target as Record<string, unknown>)[key];
+}
+
 describe('WorktreeMergeSheet 合流抽屉', () => {
   let host: HTMLDivElement;
   let root: Root | null;
@@ -95,6 +129,9 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
   let onClose: ReturnType<typeof vi.fn>;
   let onChanged: ReturnType<typeof vi.fn>;
   let onFinalized: ReturnType<typeof vi.fn>;
+  let vv: VisualViewportMock;
+  let mockBodyBottom = 0;
+  const originals: Array<[object, string, PropertyDescriptor | undefined]> = [];
 
   beforeEach(() => {
     precheckResult = { precheck: null, lastRef: true };
@@ -116,6 +153,25 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
       if (method === 'worktree.quickCommit') return quickCommitResult;
       return {};
     });
+    // 键盘几何环境：布局盒（body 底）与可视视口分家，才能量出被键盘遮挡的高度。
+    // jsdom 原生无 visualViewport，不铺设时 useKeyboardInset() 恒 0，键盘路径不可测。
+    originals.length = 0;
+    const capture = (target: object, key: string): void => {
+      originals.push([target, key, Object.getOwnPropertyDescriptor(target, key)]);
+    };
+    capture(window, 'visualViewport');
+    capture(window, 'innerHeight');
+    capture(document.documentElement, 'clientHeight');
+    capture(document.body, 'getBoundingClientRect');
+    mockBodyBottom = 0;
+    Object.defineProperty(window, 'innerHeight', { configurable: true, get: () => FULL_HEIGHT });
+    Object.defineProperty(document.documentElement, 'clientHeight', { configurable: true, get: () => FULL_HEIGHT });
+    Object.defineProperty(document.body, 'getBoundingClientRect', {
+      configurable: true,
+      value: () => ({ bottom: mockBodyBottom }) as DOMRect,
+    });
+    vv = new VisualViewportMock(FULL_HEIGHT);
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: vv });
     useI18nStore.setState({ locale: 'zh' });
     useRemoteStore.setState({ sessions: [] });
     host = document.createElement('div');
@@ -132,6 +188,8 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     }
     host.remove();
     vi.restoreAllMocks();
+    // defineProperty 覆盖不在 vi.restoreAllMocks() 的还原范围内，必须显式还原
+    for (const [target, key, descriptor] of originals.reverse()) restoreProperty(target, key, descriptor);
   });
 
   async function mount(): Promise<void> {
@@ -493,5 +551,62 @@ describe('WorktreeMergeSheet 合流抽屉', () => {
     // 提交标题输入与动作钮仍在（限高滚动不挤压）
     expect(host.querySelector('input')).not.toBeNull();
     expect(btnByText('立即提交')).not.toBeNull();
+  });
+
+  it('dirty 态键盘抬起：标题输入与动作钮钉底常驻滚动区之外，卡片扣高只压缩文件清单', async () => {
+    // 真机复现（契约 180）：键盘抬起时 Sheet 把卡片扣成 82vh - inset。若标题输入框与
+    // 两枚动作钮仍留在滚动区内，max-h-[38vh] 的文件清单会把它们顶出卡片下沿 —— 正好
+    // 压在键盘后面，用户看不见也点不到。钉底后卡片高度压缩只作用于滚动区。
+    const files = Array.from(
+      { length: 34 },
+      (_, i) => `mobile/src/components/file-${String(i + 1).padStart(2, '0')}.tsx`,
+    );
+    precheckResult = { precheck: precheck([entry({ dirtyFiles: files })]), lastRef: true };
+    await mount();
+
+    const card = host.querySelector('.sheet-dock-in') as HTMLElement;
+    const input = host.querySelector('input') as HTMLInputElement;
+    const list = host.querySelector('[data-testid="worktree-file-list"]') as HTMLElement;
+    expect(card).not.toBeNull();
+    expect(input).not.toBeNull();
+    expect(list).not.toBeNull();
+
+    // 键盘未抬起：零补偿（不制造二次位移）
+    expect(card.style.marginBottom).toBe('');
+    expect(card.style.maxHeight).toBe('');
+
+    await act(async () => {
+      mockBodyBottom = FULL_HEIGHT;
+      vv.height = FULL_HEIGHT - 320;
+      vv.emit('resize');
+    });
+
+    // 卡片被抬到键盘上方并扣掉键盘高度 —— 此时卡片内可用高度只剩 82vh - 320px
+    expect(card.style.marginBottom).toBe('320px');
+    expect(card.style.maxHeight).toBe('calc(82vh - 320px)');
+
+    // 文件清单所在的可滚动容器（从清单往上找第一层 overflow 容器）
+    const scroll = list.parentElement!.closest('.overflow-y-auto') as HTMLElement;
+    expect(scroll).not.toBeNull();
+    expect(scroll.className).toContain('flex-1');
+    expect(scroll.className).toContain('min-h-0');
+
+    // 标题输入与两枚动作钮必须**不在**该滚动容器内 —— 否则卡片一扣高就被清单顶出下沿
+    const quickCommit = btnByText('立即提交')!;
+    const aiCommit = btnByText('让 AI 提交')!;
+    expect(quickCommit).not.toBeNull();
+    expect(aiCommit).not.toBeNull();
+    expect(scroll.contains(input)).toBe(false);
+    expect(scroll.contains(quickCommit)).toBe(false);
+    expect(scroll.contains(aiCommit)).toBe(false);
+
+    // 它们所在的容器是卡片的直接子节点，且 shrink-0（不参与 flex 压缩、不吃键盘扣高）
+    let actionBar: HTMLElement | null = input;
+    while (actionBar && actionBar.parentElement !== card) actionBar = actionBar.parentElement;
+    expect(actionBar).not.toBeNull();
+    expect(actionBar!.className).toContain('shrink-0');
+    expect(actionBar!.className).not.toContain('flex-1');
+    expect(actionBar!.contains(quickCommit)).toBe(true);
+    expect(actionBar!.contains(aiCommit)).toBe(true);
   });
 });
